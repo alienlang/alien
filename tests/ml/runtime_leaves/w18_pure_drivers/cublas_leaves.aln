@@ -1,0 +1,321 @@
+;;; The 52 exports of rt_w8a_cublas_leaves_{a,b,c}.aln and the seven older leaves their checks need. A leaf takes each byte
+;;; slice as an address and a length. Here a slice is a whole block of driver_kit.aln, so the length is always the one the
+;;; block was made with. The drivers cublas_*.aln share these names.
+
+(module w18_pure_drivers.cublas_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (export cb-stuck-bytes cb-stuck-cap cb-policy cb-ws-add cb-bmm-cfg reap-gid graph-freed drain-next recycle-ws
+          extract-sc claim-ws claim-sc prepare-sc buf-op warm-ws pending heur-scan heur-plan commit-algo
+          install-algo hot-tune sweep-step wait-step lt-policy cand-filter desc-attrs fam-order fam-warm
+          fam-fail sym-route launch-plan verb-parse fp8-caps fp8-capture fp8-reclaim fp8-scratch fp8-pick-ws
+          fp8-detach fp8-warm-mask fp8-heur fp8-collect fp8-algo fp8-pack fp8-attrs fp8-bind fp8-h2h fp8-path
+          fp4-caps fp4-desc fp4-scan fp4-commit fp4-ws desc-geom tbkt-push fp8-plan wire-tokens query-count
+          tune-now retry?)
+
+  (extern-c c-cb-stuck-bytes "w8a_cb_stuck_alloc_bytes" ((cap i64) (head i64) (size i64)) -> i64)
+  ;; Bytes of a stuck-workspace chunk with room for cap entries.
+  (def cb-stuck-bytes ((cap int) (head int) (size int)) -> int !ffi (c-cb-stuck-bytes cap head size))
+
+  (extern-c c-cb-stuck-cap "w8a_cb_stuck_grow_cap" ((cap i64) (need i64) (least i64)) -> i64)
+  ;; Entries the next chunk gets.
+  (def cb-stuck-cap ((cap int) (need int) (least int)) -> int !ffi (c-cb-stuck-cap cap need least))
+
+  (extern-c c-cb-policy "w8a_cb_init_policy"
+    ((off c-ptr) (off-n i64) (mock c-ptr) (mock-n i64) (path c-ptr) (path-n i64) (full c-ptr) (full-n i64) (flags i64)) -> i64)
+  ;; How the BLAS library is found, for four environment values and what is loaded.
+  (def cb-policy ((off int) (mock int) (path int) (full int) (flags int)) -> int !ffi
+    (c-cb-policy off (k/size off) mock (k/size mock) path (k/size path) full (k/size full) flags))
+
+  (extern-c c-cb-ws-add "w8a_cb_ws_add" ((ws c-ptr) (ws-n i64) (n i64) (cap i64) (stream i64) (ptr i64)) -> i64)
+  ;; Adds the workspace of a stream to a table with n of cap rows.
+  (def cb-ws-add ((ws int) (n int) (cap int) (stream int) (ptr int)) -> int !ffi
+    (c-cb-ws-add ws (k/size ws) n cap stream ptr))
+
+  (extern-c c-cb-bmm-cfg "w8a_cb_bmm_ex_cfg" ((mode i64) (tf32 i64) (da i64) (db i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Data and compute types of a batched product.
+  (def cb-bmm-cfg ((mode int) (tf32 int) (da int) (db int) (o int)) -> int !ffi
+    (c-cb-bmm-cfg mode tf32 da db o (k/size o)))
+
+  (extern-c c-reap-gid "w8a_lt_reap_gid"
+    ((lease c-ptr) (lease-n i64) (graphs c-ptr) (graphs-n i64) (gid i64) (geom i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Takes the buffers of dead graph gid out of the lease table.
+  (def reap-gid ((lease int) (graphs int) (gid int) (geom int) (o int)) -> int !ffi
+    (c-reap-gid lease (k/size lease) graphs (k/size graphs) gid geom o (k/size o)))
+
+  (extern-c c-graph-freed "w8a_lt_on_cgraph_free" ((lease c-ptr) (lease-n i64) (gid i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Notes that graph gid is gone.
+  (def graph-freed ((lease int) (gid int) (o int)) -> int !ffi (c-graph-freed lease (k/size lease) gid o (k/size o)))
+
+  (extern-c c-drain-next "w8a_lt_drain_next_tbkt_gid" ((tb c-ptr) (tb-n i64) (step i64) (from i64)) -> i64)
+  ;; Next graph with a buffer to take back, by size.
+  (def drain-next ((tb int) (step int) (from int)) -> int !ffi (c-drain-next tb (k/size tb) step from))
+
+  (extern-c c-recycle-ws "w8a_lt_recycle_ws"
+    ((lease c-ptr) (lease-n i64) (graphs c-ptr) (graphs-n i64) (geom i64)) -> i64)
+  ;; A workspace of a dead graph, or 0.
+  (def recycle-ws ((lease int) (graphs int) (geom int)) -> int !ffi
+    (c-recycle-ws lease (k/size lease) graphs (k/size graphs) geom))
+
+  (extern-c c-extract-sc "w8a_lt_extract_gid_sc"
+    ((lease c-ptr) (lease-n i64) (gid i64) (need i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Takes a scratch buffer of at least need bytes from graph gid.
+  (def extract-sc ((lease int) (gid int) (need int) (o int)) -> int !ffi
+    (c-extract-sc lease (k/size lease) gid need o (k/size o)))
+
+  (extern-c c-claim-ws "w8a_lt_claim_graph_ws"
+    ((lease c-ptr) (lease-n i64) (graphs c-ptr) (graphs-n i64) (gid i64) (stream i64) (geom i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Claims a spare workspace for graph gid on a stream.
+  (def claim-ws ((lease int) (graphs int) (gid int) (stream int) (geom int) (o int)) -> int !ffi
+    (c-claim-ws lease (k/size lease) graphs (k/size graphs) gid stream geom o (k/size o)))
+
+  (extern-c c-claim-sc "w8a_lt_claim_graph_sc"
+    ((lease c-ptr) (lease-n i64) (graphs c-ptr) (graphs-n i64) (spare c-ptr) (spare-n i64) (geom i64) (io c-ptr) (io-n i64)) -> i64)
+  ;; Claims a spare scratch buffer.
+  (def claim-sc ((lease int) (graphs int) (spare int) (geom int) (io int)) -> int !ffi
+    (c-claim-sc lease (k/size lease) graphs (k/size graphs) spare (k/size spare) geom io (k/size io)))
+
+  (extern-c c-prepare-sc "w8a_lt_prepare_sc_plan"
+    ((lease c-ptr) (lease-n i64) (need i64) (n i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Spare slots that need a larger scratch buffer.
+  (def prepare-sc ((lease int) (need int) (n int) (o int)) -> int !ffi
+    (c-prepare-sc lease (k/size lease) need n o (k/size o)))
+
+  (extern-c c-buf-op "w8a_lt_stream_buf_op"
+    ((bufs c-ptr) (bufs-n i64) (n i64) (stream i64) (op i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Finds, removes or grows a row of the stream table.
+  (def buf-op ((bufs int) (n int) (stream int) (op int) (o int)) -> int !ffi
+    (c-buf-op bufs (k/size bufs) n stream op o (k/size o)))
+
+  (extern-c c-warm-ws "w8a_lt_warm_ws_plan" ((have i64) (live i64) (streams i64) (flags i64)) -> i64)
+  ;; How many workspaces to allocate ahead, and why.
+  (def warm-ws ((have int) (live int) (streams int) (flags int)) -> int !ffi (c-warm-ws have live streams flags))
+
+  (extern-c c-pending "w8a_lt_cgraph_collect_pending"
+    ((entries c-ptr) (entries-n i64) (now i64) (all i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Cache entries that still have to be tuned.
+  (def pending ((entries int) (now int) (all int) (o int)) -> int !ffi
+    (c-pending entries (k/size entries) now all o (k/size o)))
+
+  (extern-c c-heur-scan "w8a_lt_heur_scan" ((hs c-ptr) (hs-n i64) (n i64) (cap i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; First usable and first workspace-free algorithm.
+  (def heur-scan ((hs int) (n int) (cap int) (o int)) -> int !ffi (c-heur-scan hs (k/size hs) n cap o (k/size o)))
+
+  (extern-c c-heur-plan "w8a_lt_heur_query_plan"
+    ((key c-ptr) (key-n i64) (flags i64) (free i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; How many algorithms to ask for.
+  (def heur-plan ((key int) (flags int) (free int) (o int)) -> int !ffi
+    (c-heur-plan key (k/size key) flags free o (k/size o)))
+
+  (extern-c c-commit-algo "w8a_lt_entry_commit_algo"
+    ((entry c-ptr) (entry-n i64) (best c-ptr) (best-n i64) (free c-ptr) (free-n i64) (flags i64)) -> i64)
+  ;; Stores the tuned algorithms in a cache entry.
+  (def commit-algo ((entry int) (best int) (free int) (flags int)) -> int !ffi
+    (c-commit-algo entry (k/size entry) best (k/size best) free (k/size free) flags))
+
+  (extern-c c-install-algo "w8a_lt_entry_install_checked"
+    ((entry c-ptr) (entry-n i64) (algo c-ptr) (algo-n i64) (ws i64) (free c-ptr) (free-n i64) (flags i64)) -> i64)
+  ;; Stores algorithms that the driver has checked.
+  (def install-algo ((entry int) (algo int) (ws int) (free int) (flags int)) -> int !ffi
+    (c-install-algo entry (k/size entry) algo (k/size algo) ws free (k/size free) flags))
+
+  (extern-c c-hot-tune "w8a_lt_hot_tune_step" ((entry c-ptr) (entry-n i64) (now i64) (least i64) (flags i64)) -> i64)
+  ;; Whether this call should tune its entry.
+  (def hot-tune ((entry int) (now int) (least int) (flags int)) -> int !ffi
+    (c-hot-tune entry (k/size entry) now least flags))
+
+  (extern-c c-sweep-step "w8a_lt_sweep_init_step"
+    ((tiles c-ptr) (tiles-n i64) (stages c-ptr) (stages-n i64) (state c-ptr) (state-n i64)) -> i64)
+  ;; Next tile and stage of an algorithm sweep.
+  (def sweep-step ((tiles int) (stages int) (state int)) -> int !ffi
+    (c-sweep-step tiles (k/size tiles) stages (k/size stages) state (k/size state)))
+
+  (extern-c c-wait-step "w8a_lt_wait_event_step" ((now i64) (deadline i64) (kind i64) (query i64) (spins i64)) -> i64)
+  ;; What to do next while waiting for an event.
+  (def wait-step ((now int) (deadline int) (kind int) (query int) (spins int)) -> int !ffi
+    (c-wait-step now deadline kind query spins))
+
+  (extern-c c-lt-policy "w8a_lt_init_policy"
+    ((mock c-ptr) (mock-n i64) (path c-ptr) (path-n i64) (off c-ptr) (off-n i64) (v13 i64)) -> i64)
+  ;; How the matmul library is found.
+  (def lt-policy ((mock int) (path int) (off int) (v13 int)) -> int !ffi
+    (c-lt-policy mock (k/size mock) path (k/size path) off (k/size off) v13))
+
+  (extern-c c-cand-filter "w8a_lt_cand_filter"
+    ((hs c-ptr) (hs-n i64) (n i64) (best i64) (cap i64) (seen c-ptr) (seen-n i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Algorithms worth timing.
+  (def cand-filter ((hs int) (n int) (best int) (cap int) (seen int) (o int)) -> int !ffi
+    (c-cand-filter hs (k/size hs) n best cap seen (k/size seen) o (k/size o)))
+
+  (extern-c c-desc-attrs "w8a_lt_desc_attr_plan"
+    ((geom c-ptr) (geom-n i64) (ld i64) (flags i64) (bias i64) (aux i64) (auxld i64) (attrs c-ptr) (attrs-n i64) (lays c-ptr) (lays-n i64)) -> i64)
+  ;; Attributes and layouts of a matmul descriptor.
+  (def desc-attrs ((geom int) (ld int) (flags int) (bias int) (aux int) (auxld int) (attrs int) (lays int)) -> int !ffi
+    (c-desc-attrs geom (k/size geom) ld flags bias aux auxld attrs (k/size attrs) lays (k/size lays)))
+
+  (extern-c c-fam-order "w8a_lt_fam_bucket_order" ((have i64) (want i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Order in which to try the size buckets of a family.
+  (def fam-order ((have int) (want int) (o int)) -> int !ffi (c-fam-order have want o (k/size o)))
+
+  (extern-c c-fam-warm "w8a_lt_fam_warm_filter"
+    ((fam c-ptr) (fam-n i64) (have i64) (algo c-ptr) (algo-n i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Buckets of a family with an algorithm of their own.
+  (def fam-warm ((fam int) (have int) (algo int) (o int)) -> int !ffi
+    (c-fam-warm fam (k/size fam) have algo (k/size algo) o (k/size o)))
+
+  (extern-c c-fam-fail "w8a_lt_fam_warm_fail" ((fam c-ptr) (fam-n i64) (have i64) (bucket i64)) -> i64)
+  ;; Drops a bucket whose algorithm the driver refused.
+  (def fam-fail ((fam int) (have int) (bucket int)) -> int !ffi (c-fam-fail fam (k/size fam) have bucket))
+
+  (extern-c c-sym-route "w8a_lt_sym_route_policy"
+    ((flags i64) (mode i64) (silu i64) (key c-ptr) (key-n i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Which of the two GEMM engines runs a product.
+  (def sym-route ((flags int) (mode int) (silu int) (key int) (o int)) -> int !ffi
+    (c-sym-route flags mode silu key (k/size key) o (k/size o)))
+
+  (extern-c c-launch-plan "w8a_lt_exec_launch_plan"
+    ((entry c-ptr) (entry-n i64) (key c-ptr) (key-n i64) (flags i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Algorithm, workspace and transpose bytes of a launch.
+  (def launch-plan ((entry int) (key int) (flags int) (o int)) -> int !ffi
+    (c-launch-plan entry (k/size entry) key (k/size key) flags o (k/size o)))
+
+  (extern-c c-verb-parse "w8a_lt_verb_parse"
+    ((verb c-ptr) (verb-n i64) (argc i64) (toks c-ptr) (toks-n i64) (spans c-ptr) (spans-n i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Numbers of a wire line.
+  (def verb-parse ((verb int) (argc int) (toks int) (spans int) (o int)) -> int !ffi
+    (c-verb-parse verb (k/size verb) argc toks (k/size toks) spans (k/size spans) o (k/size o)))
+
+  (extern-c c-fp8-caps "w8a_fp8_init_caps" ((major i64) (minor i64) (version i64) (off c-ptr) (off-n i64)) -> i64)
+  ;; FP8 features of a GPU and library.
+  (def fp8-caps ((major int) (minor int) (version int) (off int)) -> int !ffi
+    (c-fp8-caps major minor version off (k/size off)))
+
+  (extern-c c-fp8-capture "w8a_fp8_capture_classify"
+    ((known i64) (now i64) (status i64) (cid i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Which graph a stream is capturing.
+  (def fp8-capture ((known int) (now int) (status int) (cid int) (o int)) -> int !ffi
+    (c-fp8-capture known now status cid o (k/size o)))
+
+  (extern-c c-fp8-reclaim "w8a_fp8_reclaim_dead"
+    ((pool c-ptr) (pool-n i64) (graphs c-ptr) (graphs-n i64) (geom i64) (limit i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Takes back the buffers of dead graphs.
+  (def fp8-reclaim ((pool int) (graphs int) (geom int) (limit int) (o int)) -> int !ffi
+    (c-fp8-reclaim pool (k/size pool) graphs (k/size graphs) geom limit o (k/size o)))
+
+  (extern-c c-fp8-scratch "w8a_fp8_ensure_scratch_plan"
+    ((pool c-ptr) (pool-n i64) (graphs c-ptr) (graphs-n i64) (geom i64) (req c-ptr) (req-n i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Finds or installs scratch for a launch.
+  (def fp8-scratch ((pool int) (graphs int) (geom int) (req int) (o int)) -> int !ffi
+    (c-fp8-scratch pool (k/size pool) graphs (k/size graphs) geom req (k/size req) o (k/size o)))
+
+  (extern-c c-fp8-pick-ws "w8a_fp8_pick_workspace"
+    ((pool c-ptr) (pool-n i64) (graphs c-ptr) (graphs-n i64) (geom i64) (req c-ptr) (req-n i64)) -> i64)
+  ;; Workspace for a launch, or 0.
+  (def fp8-pick-ws ((pool int) (graphs int) (geom int) (req int)) -> int !ffi
+    (c-fp8-pick-ws pool (k/size pool) graphs (k/size graphs) geom req (k/size req)))
+
+  (extern-c c-fp8-detach "w8a_fp8_stream_detach" ((pool c-ptr) (pool-n i64) (row i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Takes the buffers of a stream row.
+  (def fp8-detach ((pool int) (row int) (o int)) -> int !ffi (c-fp8-detach pool (k/size pool) row o (k/size o)))
+
+  (extern-c c-fp8-warm-mask "w8a_fp8_warm_scratch_mask" ((pool c-ptr) (pool-n i64) (need i64)) -> i64)
+  ;; Spare slots without enough scratch.
+  (def fp8-warm-mask ((pool int) (need int)) -> int !ffi (c-fp8-warm-mask pool (k/size pool) need))
+
+  (extern-c c-fp8-heur "w8a_fp8_heur_select"
+    ((hs c-ptr) (hs-n i64) (n i64) (free c-ptr) (free-n i64) (have i64) (cap i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Algorithm with and without workspace.
+  (def fp8-heur ((hs int) (n int) (free int) (have int) (cap int) (o int)) -> int !ffi
+    (c-fp8-heur hs (k/size hs) n free (k/size free) have cap o (k/size o)))
+
+  (extern-c c-fp8-collect "w8a_fp8_tune_collect"
+    ((hs c-ptr) (hs-n i64) (n i64) (most i64) (all i64) (cap i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Algorithms worth timing.
+  (def fp8-collect ((hs int) (n int) (most int) (all int) (cap int) (o int)) -> int !ffi
+    (c-fp8-collect hs (k/size hs) n most all cap o (k/size o)))
+
+  (extern-c c-fp8-algo "w8a_fp8_exec_algo_plan" ((flags i64) (ws i64) (det i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Algorithm, workspace and accumulator of a launch.
+  (def fp8-algo ((flags int) (ws int) (det int) (o int)) -> int !ffi (c-fp8-algo flags ws det o (k/size o)))
+
+  (extern-c c-fp8-pack "w8a_fp8_pack_plan_req" ((desc c-ptr) (desc-n i64) (flags i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Plan request for a GEMM descriptor.
+  (def fp8-pack ((desc int) (flags int) (o int)) -> int !ffi (c-fp8-pack desc (k/size desc) flags o (k/size o)))
+
+  (extern-c c-fp8-attrs "w8a_fp8_desc_attr_plan"
+    ((key c-ptr) (key-n i64) (attrs c-ptr) (attrs-n i64) (lays c-ptr) (lays-n i64)) -> i64)
+  ;; Attributes and layouts of an FP8 descriptor.
+  (def fp8-attrs ((key int) (attrs int) (lays int)) -> int !ffi
+    (c-fp8-attrs key (k/size key) attrs (k/size attrs) lays (k/size lays)))
+
+  (extern-c c-fp8-bind "w8a_fp8_bind_attrs_plan"
+    ((key c-ptr) (key-n i64) (ptrs c-ptr) (ptrs-n i64) (attrs c-ptr) (attrs-n i64)) -> i64)
+  ;; Pointers to bind before a launch.
+  (def fp8-bind ((key int) (ptrs int) (attrs int)) -> int !ffi
+    (c-fp8-bind key (k/size key) ptrs (k/size ptrs) attrs (k/size attrs)))
+
+  (extern-c c-fp8-h2h "w8a_fp8_tune_h2h_step"
+    ((side i64) (i i64) (n i64) (best i64) (bits i64) (a c-ptr) (a-n i64) (b c-ptr) (b-n i64)) -> i64)
+  ;; Records one head-to-head timing.
+  (def fp8-h2h ((side int) (i int) (n int) (best int) (bits int) (a int) (b int)) -> int !ffi
+    (c-fp8-h2h side i n best bits a (k/size a) b (k/size b)))
+
+  (extern-c c-fp8-path "w8a_fp8_path_plan"
+    ((plan c-ptr) (plan-n i64) (path i64) (scratch i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Scratch parts of one execution path.
+  (def fp8-path ((plan int) (path int) (scratch int) (o int)) -> int !ffi
+    (c-fp8-path plan (k/size plan) path scratch o (k/size o)))
+
+  (extern-c c-fp4-caps "w8a_fp4_init_caps" ((major i64) (version i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Whether the GPU and library have FP4, with workspace sizes to try.
+  (def fp4-caps ((major int) (version int) (o int)) -> int !ffi (c-fp4-caps major version o (k/size o)))
+
+  (extern-c c-fp4-desc "w8a_fp4_desc_plan"
+    ((key c-ptr) (key-n i64) (sa i64) (sb i64) (attrs c-ptr) (attrs-n i64) (lays c-ptr) (lays-n i64)) -> i64)
+  ;; Attributes and layouts of an FP4 descriptor.
+  (def fp4-desc ((key int) (sa int) (sb int) (attrs int) (lays int)) -> int !ffi
+    (c-fp4-desc key (k/size key) sa sb attrs (k/size attrs) lays (k/size lays)))
+
+  (extern-c c-fp4-scan "w8a_fp4_heur_scan" ((hs c-ptr) (hs-n i64) (n i64) (cap i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Usable FP4 algorithms.
+  (def fp4-scan ((hs int) (n int) (cap int) (o int)) -> int !ffi (c-fp4-scan hs (k/size hs) n cap o (k/size o)))
+
+  (extern-c c-fp4-commit "w8a_fp4_entry_commit"
+    ((entry c-ptr) (entry-n i64) (hs c-ptr) (hs-n i64) (free c-ptr) (free-n i64) (req c-ptr) (req-n i64)) -> i64)
+  ;; Stores FP4 algorithms in a cache entry.
+  (def fp4-commit ((entry int) (hs int) (free int) (req int)) -> int !ffi
+    (c-fp4-commit entry (k/size entry) hs (k/size hs) free (k/size free) req (k/size req)))
+
+  (extern-c c-fp4-ws "w8a_fp4_ws_select"
+    ((flags i64) (ws i64) (det i64) (ptr i64) (graph i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Workspace and algorithm of an FP4 launch.
+  (def fp4-ws ((flags int) (ws int) (det int) (ptr int) (graph int) (o int)) -> int !ffi
+    (c-fp4-ws flags ws det ptr graph o (k/size o)))
+
+  (extern-c c-desc-geom "lt_as_desc_geom" ((key c-ptr) (key-n i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Layouts of a matmul key.
+  (def desc-geom ((key int) (o int)) -> int !ffi (c-desc-geom key (k/size key) o (k/size o)))
+
+  (extern-c c-tbkt-push "lt_as_tbkt_push" ((tb c-ptr) (tb-n i64) (gid i64) (bytes i64) (n i64)) -> i64)
+  ;; Files graph gid under the size of its scratch.
+  (def tbkt-push ((tb int) (gid int) (bytes int) (n int)) -> int !ffi (c-tbkt-push tb (k/size tb) gid bytes n))
+
+  (extern-c c-fp8-plan "fp8_as_plan_gemm" ((req c-ptr) (req-n i64) (o c-ptr) (o-n i64)) -> i64)
+  ;; Plan of an FP8 product.
+  (def fp8-plan ((req int) (o int)) -> int !ffi (c-fp8-plan req (k/size req) o (k/size o)))
+
+  (extern-c c-wire-tokens "lt_as_wire_tokens" ((verb c-ptr) (verb-n i64) (argc i64)) -> i64)
+  ;; Where the numbers of a wire line start and end.
+  (def wire-tokens ((verb int) (argc int)) -> int !ffi (c-wire-tokens verb (k/size verb) argc))
+
+  (extern-c c-query-count "lt_as_query_count" ((n i64) (cap i64)) -> i64)
+  ;; Heuristic count n within cap.
+  (def query-count ((n int) (cap int)) -> int !ffi (c-query-count n cap))
+
+  (extern-c c-tune-now "lt_as_tune_now" ((det i64) (prep i64) (nostall i64) (dry i64) (hits i64)) -> i64)
+  ;; Whether to tune at once.
+  (def tune-now ((det int) (prep int) (nostall int) (dry int) (hits int)) -> int !ffi
+    (c-tune-now det prep nostall dry hits))
+
+  (extern-c c-retry? "lt_as_matmul_retry" ((acc i64) (status i64) (ws i64) (free i64)) -> i64)
+  ;; Whether a failed product runs again without workspace.
+  (def retry? ((acc int) (status int) (ws int) (free int)) -> int !ffi (c-retry? acc status ws free)))

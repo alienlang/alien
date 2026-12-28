@@ -1,0 +1,244 @@
+;;; Unit checks of the 52 cuBLAS and cuBLASLt leaves, module by module, on structs laid out by the C compiler: stuck
+;;; workspaces, graph leases, stream tables, algorithm choice, descriptors, and the FP8 and FP4 engines.
+
+(module w18_pure_drivers.cublas_units
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w18_pure_drivers.c_abi :as c)
+  (import w18_pure_drivers.cublas_leaves :as l)
+  (export graphs graph-use! graph-geometry env policy-of lt-policy-of algo check-units)
+
+  ;; A table of all capture graphs, none in use.
+  (def graphs () -> int !ffi (k/zbuf (fx* (c/c-const "RT_MAX_CGRAPHS") (c/c-size "RtCudaGraph"))))
+
+  ;; Marks graph i as in use or not.
+  (def graph-use! ((gs int) (i i64) (on i64)) -> i64 !ffi (c/c-set! (+ gs (fx* i (c/c-size "RtCudaGraph"))) "RtCudaGraph.in_use" on))
+
+  ;; Size of a graph row and offset of its flag, packed the way the leaves take them.
+  (def graph-geometry () -> i64 !ffi (fx+ (c/c-size "RtCudaGraph") (fxshl (c/c-off "RtCudaGraph.in_use") 32)))
+
+  ;; The value s of an environment variable: its bytes without a terminator.
+  (def env ((s str)) -> int !ffi (k/bytes-of s))
+
+  ;; Library policy of cuBLAS for four environment values.
+  (def policy-of ((off str) (mock str) (path str) (full str) (flags i64)) -> int !ffi
+    (k/scope (l/cb-policy (env off) (env mock) (env path) (env full) flags)))
+
+  ;; Library policy of cuBLASLt for three.
+  (def lt-policy-of ((mock str) (path str) (off str) (v13 i64)) -> int !ffi
+    (k/scope (l/lt-policy (env mock) (env path) (env off) v13)))
+
+  ;; An algorithm whose first word is n.
+  (def algo ((n i64)) -> int !ffi (let ((a (k/zbuf (c/c-size "RtLtAlgo")))) (k/w32! a 0 n) a))
+
+  ;; Stuck workspaces, library choice, workspace table and batched products.
+  (def- check-cublas () -> bool !ffi
+    (k/chk! "bytes of an empty chunk" (= (l/cb-stuck-bytes 0 24 8) 32))
+    (k/chk! "bytes of a chunk" (= (l/cb-stuck-bytes 8 24 8) 88))
+    (k/chk! "bytes of a chunk that wrap" (= (l/cb-stuck-bytes 2305843009213693951 24 8) 0))
+    (k/chk! "first chunk" (= (l/cb-stuck-cap 0 0 256) 256))
+    (k/chk! "second chunk" (= (l/cb-stuck-cap 256 0 256) 512))
+    (k/chk! "least chunk" (= (l/cb-stuck-cap 0 100 256) 256))
+    (k/chk! "chunk for a need" (= (l/cb-stuck-cap 10 400 256) 640))
+    (k/chk! "cuBLAS off" (= (policy-of "1" "" "" "" 3) 0))
+    (k/chk! "mock cuBLAS" (= (policy-of "" "1" "m" "" 3) 1))
+    (k/chk! "cuBLAS 13" (= (policy-of "" "" "" "" 11) 2))
+    (let ((ws (k/zbuf (c/c-width "CublasApi.ws"))) (rows (c/c-const "RT_CUBLAS_MAX_WORKSPACES")) (o (k/buf 48))
+          (ptr (fx- (c/c-off "CublasApi.ws[0].ptr") (c/c-off "CublasApi.ws"))) (f32c (c/c-const "CUBLAS_COMPUTE_32F")))
+      (k/chk! "workspace added" (and (= (l/cb-ws-add ws 0 rows 256 512) 1) (= (ffi-read-u64 ws ptr) 512)))
+      (k/chk! "workspace table full" (= (l/cb-ws-add ws rows rows 1 2) -1))
+      (let ((h (c/c-const "CUDA_R_16BF")) (s (c/c-const "CUDA_R_32F")) (d (c/c-const "CUDA_R_64F")))
+        (k/chk! "bf16 product"
+          (and (= (l/cb-bmm-cfg 3 0 h h o) 2) (= (k/w o 0) 2) (= (k/w o 2) f32c) (= (k/w o 4) h)))
+        (k/chk! "tf32 product" (and (= (l/cb-bmm-cfg 1 1 s s o) 2) (= (k/w o 2) (c/c-const "CUBLAS_COMPUTE_32F_FAST_TF32"))))
+        (k/chk! "f64 product" (and (= (l/cb-bmm-cfg 2 0 d d o) 0) (= (k/w o 0) 0))))))
+
+  ;; Claims of a workspace and a scratch buffer by a live graph, then both given back when it is gone.
+  (def- check-lease ((lease int) (gs int) (geom i64)) -> bool !ffi
+    (graph-use! gs 1 1)
+    (c/c-set-at! lease "RtLtLeaseCore.spare_graph_ws[0]" 0 43520)
+    (c/c-set-at! lease "RtLtLeaseCore.spare_graph_ws[0]" 1 47872)
+    (let ((io (k/i64s (list 2 0))) (sc (k/i64s (list 1 85 2048 0 0 0))) (freed (k/i64s (list 0 0)))
+          (spare (k/zbuf (fx* (c/c-const "RT_LT_MAX_GRAPH_STREAMS") (c/c-size "RtLtStreamBufs")))))
+      (k/chk! "workspace claimed" (= (l/claim-ws lease gs 1 85 geom io) 47872))
+      (k/chk! "workspace claimed once" (and (= (k/w io 0) 1) (= (c/c-get lease "RtLtLeaseCore.live_graph_ws_total") 1)))
+      (c/c-set! spare "RtLtStreamBufs.scratch" 12288)
+      (c/c-set-at! lease "RtLtLeaseCore.spare_sc_bytes[0]" 0 4096)
+      (k/chk! "scratch claimed" (= (l/claim-sc lease gs spare geom sc) 2))
+      (k/chk! "spare scratch taken" (and (= (k/w sc 3) 12288) (= (c/c-get spare "RtLtStreamBufs.scratch") 0)))
+      (graph-use! gs 1 0)
+      (k/chk! "graph freed" (and (= (l/graph-freed lease 1 freed) 1) (= (k/w freed 0) 4096) (= (k/w freed 1) 1)))))
+
+  ;; A scratch buffer filed by size and found again, then taken back with the workspace. Counts of reclaimable graphs
+  ;; that no table holds must neither trap nor be read past.
+  (def- check-reclaim ((lease int) (gs int) (geom i64)) -> bool !ffi
+    (let ((tb (c/c-make "RtLtTbktState")) (ex (k/i64s (list 0 0 0))))
+      (l/tbkt-push tb 1 4096 1)
+      (let ((from (l/drain-next tb 0 0)))
+        (k/chk! "graph drained" (= (mod from 65536) 1))
+        (l/drain-next tb 1 from))
+      (k/chk! "scratch extracted" (and (= (l/extract-sc lease 1 1024 ex) 1) (= (k/w ex 0) 12288)))
+      (k/chk! "workspace recycled" (= (l/recycle-ws lease gs geom) 47872))
+      (c/c-set! lease "RtLtLeaseCore.live_graph_ws_total" 1)
+      (k/each (n (list 457 2147483647 -1))
+        (c/c-set! lease "RtLtLeaseCore.n_reclaimable_gids" n)
+        (k/chk! "reclaimable count out of range" (= (l/recycle-ws lease gs geom) 0)))
+      (c/c-set! lease "RtLtLeaseCore.n_reclaimable_gids" 0)
+      (c/c-set! lease "RtLtLeaseCore.live_graph_ws_total" 0))
+    (let ((tb (c/c-make "RtLtTbktState" "tbkt_mask" 33)))
+      (c/c-set-at! tb "RtLtTbktState.tbkt_head[0]" 0 300)
+      (c/c-set-at! tb "RtLtTbktState.tbkt_head[0]" 5 7)
+      (k/chk! "corrupt bucket skipped"
+        (and (= (l/drain-next tb 0 0) 327687) (= (mod (c/c-get tb "RtLtTbktState.tbkt_mask") 2) 0)
+             (= (c/c-get-at tb "RtLtTbktState.tbkt_head[0]" 0) 0)))))
+
+  ;; A dead graph with one slot is reaped, and larger scratch is planned for the spare slots.
+  (def- check-reap ((lease int) (gs int) (geom i64)) -> bool !ffi
+    (let ((row (+ lease (fx* 2 (c/c-width "RtLtLeaseCore.graph_ws[0]")))) (o (c/c-make "RtLtReapOut" "n_spare_ws" 1)))
+      (c/c-set! row "RtLtLeaseCore.graph_ws[0][0].ws" 52224)
+      (c/c-set! row "RtLtLeaseCore.graph_ws[0][0].scratch" 16384)
+      (c/c-set-at! lease "RtLtLeaseCore.n_graph_ws[0]" 2 1)
+      (c/c-set! lease "RtLtLeaseCore.total_graph_slots" (+ (c/c-get lease "RtLtLeaseCore.total_graph_slots") 1))
+      (c/c-set! lease "RtLtLeaseCore.live_graph_ws_total" (+ (c/c-get lease "RtLtLeaseCore.live_graph_ws_total") 1))
+      (k/chk! "graph reaped"
+        (and (= (l/reap-gid lease gs 2 geom o) 1) (= (c/c-get o "RtLtReapOut.n_spare_ws") 2) (= (c/c-get o "RtLtReapOut.n_sc") 1)))
+      (k/chk! "scratch prepared" (= (l/prepare-sc lease 8192 2 (k/buf (c/c-const "RT_LT_MAX_GRAPH_STREAMS"))) 2))))
+
+  ;; Stream table, workspaces to warm, and the one untuned cache entry.
+  (def- check-streams () -> bool !ffi
+    (let ((bufs (k/zbuf (fx* (c/c-const "RT_CUBLAS_MAX_WORKSPACES") (c/c-size "RtLtStreamBufs")))) (gone (c/c-make "RtLtStreamBufs"))
+          (grown (k/i64s (list 0 0))) (n (c/c-const "RT_LT_CACHE_SIZE")))
+      (c/c-fill! bufs "RtLtStreamBufs" "stream" 153 "workspace" 1911)
+      (k/chk! "stream found" (= (l/buf-op bufs 1 153 0 0) 0))
+      (k/chk! "stream removed" (and (= (l/buf-op bufs 1 153 1 gone) 0) (= (c/c-get gone "RtLtStreamBufs.workspace") 1911)))
+      (k/chk! "stream table grown" (and (= (l/buf-op 0 0 0 2 grown) 1) (= (k/w grown 0) 8)))
+      (k/chk! "workspaces to warm" (= (l/warm-ws 0 0 2 17) 303169538))
+      (let* ((size (c/c-size "RtLtEntry")) (entries (k/zbuf (fx* n size))) (o (k/buf (fx* 2 n))))
+        (c/c-fill! (+ entries (fx* 5 size)) "RtLtEntry" "op" 1 "used" 100 "key.m" 512 "key.n" 512 "key.k" 512 "key.ep" 1)
+        (k/chk! "untuned entry" (and (= (l/pending entries 105 0 o) 1) (= (ffi-read-u16 o 0) 5))))))
+
+  ;; Three heuristics: refused by the driver, with a workspace of 1 KiB, and without one, then rows zero rows.
+  (def- heuristics ((rows i64)) -> int !ffi
+    (let* ((size (c/c-size "RtLtHeuristic")) (hs (k/zbuf (fx* size (fx+ 3 rows)))))
+      (c/c-set! hs "RtLtHeuristic.state" 1)
+      (c/c-set! (+ hs size) "RtLtHeuristic.workspace_size" 1024)
+      hs))
+
+  ;; Row i of heuristics hs as a block of its own.
+  (def- heuristic ((hs int) (i i64)) -> int !ffi
+    (let ((size (c/c-size "RtLtHeuristic"))) (k/copy! (k/buf size) (+ hs (fx* i size)) size)))
+
+  ;; Choice, commit, check and tuning of algorithms.
+  (def- check-tuning ((key int)) -> bool !ffi
+    (let ((hs (heuristics 1)) (o (k/buf 32)) (p (k/buf 32)) (e (c/c-make "RtLtEntry")))
+      (k/chk! "heuristics scanned" (and (= (l/heur-scan hs 3 2048 o) 1) (= (k/w o 1) 2) (= (k/w o 2) 1024) (= (k/w o 3) 2)))
+      (k/chk! "heuristics to query" (and (= (l/heur-plan key 7 64 p) 1) (= (k/w p 0) 1) (= (k/w p 1) 64) (= (k/w p 2) 48)))
+      (k/copy! (c/c-in e "RtLtEntry.key") key (c/c-size "RtLtKey"))
+      (k/chk! "algorithms committed" (= (l/commit-algo e (heuristic hs 1) (heuristic hs 2) 3) 1))
+      (k/chk! "committed entry"
+        (and (= (c/c-get e "RtLtEntry.tune_done") 1) (= (c/c-get e "RtLtEntry.prefer_classic") 1)
+             (= (c/c-get e "RtLtEntry.has_det_algo") 1) (= (c/c-get e "RtLtEntry.det_workspace_size") 1024)))
+      (k/chk! "checked algorithms installed"
+        (and (= (l/install-algo e (algo 1) 4096 (algo 2) 5) 1) (= (c/c-get e "RtLtEntry.has_no_workspace_algo") 1)))
+      (c/c-fill! e "RtLtEntry" "tune_done" 0 "used" 10 "hot_calls" 1)
+      (k/chk! "hot entry tuned" (= (l/hot-tune e 12 2 0) 1))
+      (let ((st (c/c-make "RtLtSweepState" "nt" 2 "ns" 1 "splitk" 1 "swz" 0 "red_mask" 1)))
+        (k/chk! "sweep step" (and (= (l/sweep-step (k/u32s (list 10 20)) (k/u32s (list 3)) st) 1) (= (c/c-get st "RtLtSweepState.out_tile") 20))))
+      (k/chk! "wait step" (and (= (l/wait-step 100 200 1 0 0) 1) (= (l/wait-step 250 200 1 600 0) 0)))
+      (k/chk! "cuBLASLt off" (= (lt-policy-of "" "" "1" 0) 2))
+      (k/chk! "candidates" (= (l/cand-filter hs 3 0 2048 (k/buf 0) (k/buf 64)) 2))
+      (k/chk! "launch planned" (= (l/launch-plan e key 0 (k/buf 40)) 1))))
+
+  ;; Descriptor of a key with a bias, size buckets of a family, the engine choice and one wire verb.
+  (def- check-descriptors ((key int)) -> bool !ffi
+    (let ((geom (c/c-make "RtLtDescGeom")) (n (c/c-const "RT_LT_FAM_BUCKETS")) (a (algo 1)) (b (algo 2)) (out (c/c-make "RtLtVerbOut")))
+      (k/chk! "descriptor geometry" (= (l/desc-geom key geom) 0))
+      (k/chk! "descriptor attributes"
+        (> (l/desc-attrs geom 256 1 4096 0 0 (k/buf (fx* 10 (c/c-size "RtLtDescAttr"))) (k/buf (fx* 4 (c/c-size "RtLtDescLay")))) 0))
+      (let ((order (k/buf n)))
+        (k/chk! "buckets near 6"
+          (and (= (l/fam-order 648 6 order) 3) (fx= (ffi-read-u8 order 0) 7) (fx= (ffi-read-u8 order 1) 9) (fx= (ffi-read-u8 order 2) 3))))
+      (let ((fam (c/c-make "RtLtFamily" "have" 12)) (size (c/c-size "RtLtAlgo")) (o (k/buf n)))
+        (k/copy! (c/c-in-at fam "RtLtFamily.algo[0]" 2) a size)
+        (k/copy! (c/c-in-at fam "RtLtFamily.algo[0]" 3) b size)
+        (k/chk! "bucket with another algorithm" (and (= (l/fam-warm fam 12 a o) 1) (fx= (ffi-read-u8 o 0) 3)))
+        (k/chk! "refused bucket dropped" (and (= (l/fam-fail fam 12 3) 1) (= (mod (c/c-get fam "RtLtFamily.have") 16) 4))))
+      (k/chk! "engine choice" (>= (l/sym-route 0 1 0 key (k/buf 16)) 0))
+      (k/chk! "wire verb" (and (= (l/verb-parse (env "LT_SYM_PREPARE") 3 (k/buf 0) 0 out) 1) (= (c/c-get out "RtLtVerbOut.vid") 1)))))
+
+  ;; FP8 features, captures and the workspaces and scratch of streams and graphs.
+  (def- check-fp8-pool ((gs int) (geom i64)) -> bool !ffi
+    (k/chk! "FP8 on SM90" (= (l/fp8-caps 9 0 120900 (env "")) 3))
+    (k/chk! "FP8 switched off" (= (l/fp8-caps 9 0 120900 (env "1")) 0))
+    (let ((id (k/i64s (list 0))))
+      (k/chk! "capture active" (and (= (l/fp8-capture 1 0 1 777 id) 1) (= (k/w id 0) 777)))
+      (k/chk! "capture invalid" (and (= (l/fp8-capture 1 0 2 777 id) 1) (= (k/w id 0) 0)))
+      (k/chk! "no capture" (and (= (l/fp8-capture 1 0 0 777 id) 0) (= (k/w id 0) 0))))
+    (let ((pool (c/c-make "RtFp8PoolState" "n_streams" 1 "streams[0].stream" 17 "streams[0].workspace" 8704 "spare_graph_ws[0]" 13056
+                          "n_spare_graph_ws" 1))
+          (det (k/i64s (list 0 0))))
+      (graph-use! gs 2 1)
+      (k/chk! "graph workspace" (= (l/fp8-pick-ws pool gs geom (k/i64s (list 0 0 3 2 0 0))) 13056))
+      (graph-use! gs 2 0)
+      (k/chk! "dead graph reclaimed"
+        (and (>= (l/fp8-reclaim pool gs geom 3 (k/buf (fx* 8 (c/c-const "RT_MAX_CGRAPHS")))) 0)
+             (= (c/c-get pool "RtFp8PoolState.n_spare_graph_ws") 1)))
+      (k/chk! "scratch to allocate"
+        (= (l/fp8-scratch pool gs geom (k/i64s (list 0 4096 0 0 0 0 0)) (k/i64s (list 0 0))) 0))
+      (k/chk! "scratch to warm" (= (l/fp8-warm-mask pool 4096) 31))
+      (k/chk! "stream detached" (and (= (l/fp8-detach pool 0 det) 1) (= (k/w det 0) 8704)))))
+
+  ;; An FP8 product: algorithm choice, plan, descriptor and paths.
+  (def- check-fp8-launch () -> bool !ffi
+    (let* ((size (c/c-size "RtLtHeuristic")) (hs (k/zbuf (fx* 2 size))) (none (k/zbuf size)) (o (k/buf 24)) (a (k/buf 24)))
+      (c/c-set! hs "RtLtHeuristic.workspace_size" 512)
+      (k/chk! "FP8 algorithms" (and (= (l/fp8-heur hs 1 none 1 4096 o) 1) (= (k/w o 1) 0) (= (k/w o 2) 1)))
+      (k/chk! "FP8 candidates" (= (l/fp8-collect hs 1 2 1 4096 (k/buf 80)) 1))
+      (k/chk! "FP8 algorithm of a launch" (and (= (l/fp8-algo 20 512 512 a) 1) (= (k/w a 0) 0) (= (k/w a 2) 1))))
+    (let ((d (c/c-make "RtFp8GemmDesc" "m" 64 "n" 64 "k" 64 "a_dtype" (c/c-const "RT_FP8_DT_E4M3") "b_dtype" (c/c-const "RT_FP8_DT_E4M3")
+                       "d_dtype" (c/c-const "RT_FP8_DT_BF16") "a_ptr" 4096 "b_ptr" 8192 "d_ptr" 12288 "alpha" 1065353216))
+          (req (c/c-make "RtFp8PlanReq")) (plan (c/c-make "RtFp8PlanOut")) (attrs (k/buf (fx* 13 (c/c-size "RtLtDescAttr"))))
+          (ck (c/c-width "RtFp8PlanOut.ck_direct")))
+      (k/chk! "FP8 request" (and (= (l/fp8-pack d 1 req) 1) (= (c/c-get req "RtFp8PlanReq.m") 64)))
+      (k/chk! "FP8 plan" (= (l/fp8-plan req plan) 0))
+      (let ((key (k/copy! (k/buf ck) (c/c-in plan "RtFp8PlanOut.ck_direct") ck)))
+        (k/chk! "FP8 attributes" (>= (l/fp8-attrs key attrs (k/buf (fx* 4 (c/c-size "RtLtDescLay")))) 4)))
+      (c/c-fill! plan "RtFp8PlanOut" "ck_direct.has_bias" 1 "ck_direct.has_a_sc" 1)
+      (let ((key (k/copy! (k/buf ck) (c/c-in plan "RtFp8PlanOut.ck_direct") ck)) (p (k/i64s (list 0 0 0 0))))
+        (k/chk! "FP8 pointers" (= (l/fp8-bind key (k/i64s (list 1 2 3 4 5 6)) attrs) 2))
+        (k/chk! "FP8 path" (and (= (l/fp8-path plan 2 32768 p) 1) (> (k/w p 0) 0)))))
+    (let ((a (k/zbuf 16)) (b (k/zbuf 16)))
+      (k/chk! "FP8 timing" (and (= (l/fp8-h2h 0 0 1 2 1065353216 a b) 1) (fx= (k/w32 a 0) 1065353216)))))
+
+  ;; The FP4 engine: features, descriptor, algorithms and workspace.
+  (def- check-fp4 () -> bool !ffi
+    (let* ((ws (k/i64s (list 0 0 0))) (key (c/c-make "RtFp4LtKey" "m" 64 "n" 64 "k" 128 "d_cu_dt" (c/c-const "CUDA_R_16BF") "scale_mode" 5))
+           (size (c/c-size "RtLtHeuristic")) (hs (k/zbuf (fx* 2 size))) (e (c/c-make "RtFp4LtEntry")) (o (k/buf 24)))
+      (c/c-set! hs "RtLtHeuristic.workspace_size" 512)
+      (k/chk! "FP4 on SM100" (and (= (l/fp4-caps 10 120800 ws) 1) (> (k/w ws 0) 0)))
+      (k/chk! "FP4 on SM90" (= (l/fp4-caps 9 120800 ws) 0))
+      (k/chk! "FP4 descriptor"
+        (= (l/fp4-desc key 256 512 (k/buf (fx* 13 (c/c-size "RtLtDescAttr"))) (k/buf (fx* 4 (c/c-size "RtLtDescLay")))) 6))
+      (k/chk! "FP4 algorithms" (= (l/fp4-scan hs 1 4096 (k/buf 88)) 0))
+      (k/copy! (c/c-in e "RtFp4LtEntry.key") key (c/c-size "RtFp4LtKey"))
+      (k/chk! "FP4 entry"
+        (and (= (l/fp4-commit e hs (k/zbuf size) (k/i64s (list 0 0 -1 1 1))) 1) (= (c/c-get e "RtFp4LtEntry.valid") 1)
+             (= (c/c-get e "RtFp4LtEntry.has_no_ws") 1)))
+      (k/chk! "FP4 workspace" (and (= (l/fp4-ws 6 512 512 4096 0 o) 1) (= (k/w o 0) 2) (= (k/w o 1) 0)))))
+
+  ;; All three modules.
+  (def check-units () -> bool !ffi
+    (k/scope (check-cublas))
+    (k/scope
+      (let ((lease (c/c-make "RtLtLeaseCore")) (gs (graphs)) (geom (graph-geometry)))
+        (check-lease lease gs geom)
+        (check-reclaim lease gs geom)
+        (check-reap lease gs geom)))
+    (k/scope (check-streams))
+    (k/scope
+      (let ((key (c/c-make "RtLtKey" "m" 128 "n" 256 "k" 512 "lda" 512 "ldb" 256 "ldc" 256 "dtype" (c/c-const "DT_BF16")
+                           "ep" (c/c-const "RT_LT_BIAS"))))
+        (check-tuning key)
+        (check-descriptors key)))
+    (k/scope (check-fp8-pool (graphs) (graph-geometry)))
+    (k/scope (check-fp8-launch))
+    (k/scope (check-fp4))))

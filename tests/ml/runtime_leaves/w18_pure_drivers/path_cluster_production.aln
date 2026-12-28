@@ -1,0 +1,114 @@
+;;; The path guard, migration and RecSys code of ext/ml/alien_ml_rt.c on top of its leaves: the real static functions of the
+;;; unmodified source, which c_abi.aln makes callable. The NCCL entry points are Alien functions here.
+;;; m18_w10b_path_cluster_fs_test.aln builds the C source with trapping UBSan and once more for Valgrind.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.c_abi :as c)
+
+(extern-c c-mkdtemp "mkdtemp" ((template c-ptr)) -> c-ptr)
+(extern-c c-opendir "opendir" ((path c-ptr)) -> c-ptr)
+(extern-c c-dirfd "dirfd" ((dir c-ptr)) -> i32)
+(extern-c c-closedir "closedir" ((dir c-ptr)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-ptr)) -> i32)
+
+;; NCCL calls seen so far: tally 0 counts group starts, 1 group ends, 2 aborts, and 3 is what a transfer returns.
+(def- on-start () -> i64 !ffi (progn (k/tally! 0 (+ (k/tally 0) 1)) 0))
+;; Ends a group.
+(def- on-end () -> i64 !ffi (progn (k/tally! 1 (+ (k/tally 1) 1)) 0))
+;; Sends or receives with the planned result.
+(def- on-transfer ((_p int) (_n int) (_type i64) (_peer i64) (_comm int) (_stream int)) -> int !ffi (k/tally 3))
+;; Aborts a communicator, which no open group may see.
+(def- on-abort ((_comm int)) -> i64 !ffi
+  (k/hook-chk! "abort outside a group" (= (k/tally 0) (k/tally 1)))
+  (k/tally! 2 (+ (k/tally 2) 1))
+  0)
+
+;; One transfer in direction receive with NCCL result rc: the group is closed either way, and a failure aborts once.
+(def- check-transfer ((receive bool) (rc i64)) -> bool !ffi
+  (k/scope
+    (let ((pg (c/c-new "RtDistGroup")) (code (k/zbuf 64)) (msg (k/zbuf 128)) (starts (k/tally 0)) (aborts (k/tally 2)))
+      (k/tally! 3 rc)
+      (c/c-set! pg "RtDistGroup.send_fd" -1)
+      (c/c-set! pg "RtDistGroup.recv_fd" -1)
+      (c/c-set! pg "RtDistGroup.is_nccl" 1)
+      (c/c-set! pg "RtDistGroup.nccl_comm" 1)
+      (k/chk! "transfer result"
+        (eq (c/c-call "rt_mig_nccl_xfer" pg receive 0 4 1 (k/cstr "xfer") code msg 128) (fx= rc 0)))
+      (k/chk! "transfer group"
+        (and (= (k/tally 0) (+ starts 1)) (= (k/tally 1) (k/tally 0)) (= (k/tally 2) (+ aborts rc))))
+      (k/chk! "transfer error" (or (fx= rc 0) (equal (k/cstr-at code 64) "ERR_DIST_NCCL"))))))
+
+;; Transfers in both directions, with and without an error.
+(def- check-transfers () -> bool !ffi
+  (let ((api (c/c-addr "&g_nccl_p2p")))
+    (c/c-set! api "RtNcclP2pApi.ncclGroupStart" (c/c-callback "RtNcclP2pApi.ncclGroupStart" on-start))
+    (c/c-set! api "RtNcclP2pApi.ncclGroupEnd" (c/c-callback "RtNcclP2pApi.ncclGroupEnd" on-end))
+    (c/c-set! api "RtNcclP2pApi.ncclSend" (c/c-callback "RtNcclP2pApi.ncclSend" on-transfer))
+    (c/c-set! api "RtNcclP2pApi.ncclRecv" (c/c-callback "RtNcclP2pApi.ncclRecv" on-transfer))
+    (c/c-set! api "RtNcclP2pApi.ncclCommAbort" (c/c-callback "RtNcclP2pApi.ncclCommAbort" on-abort))
+    (k/each (receive (list nil t)) (k/each ((rc i64) (list 0 1)) (check-transfer receive rc)))
+    (k/fill-byte! api 0 (c/c-size "RtNcclP2pApi"))
+    t))
+
+;; A session whose directory is a new temporary one: names are resolved inside it, written, committed and cleaned up.
+(def- check-path-guard ((st int)) -> bool !ffi
+  (k/scope
+    (let* ((dir (k/cstr "/tmp/path_guard_XXXXXX")) (_made (k/chk! "session directory" (not (= (c-mkdtemp dir) 0))))
+           (_named (k/copy! (c/c-in st "RtState.session_dir") dir 23)) (d (c-opendir dir)))
+      (c/c-set! st "RtState.dir_fd" (if (= d 0) -1 (c-dirfd d)))
+      (k/chk! "session directory opened" (not (= d 0)))
+      (let ((ref (k/zbuf (c/c-size "RtPathRef"))) (code (k/zbuf 8)) (msg (k/zbuf 8)) (tmp (k/buf (c/c-const "NAME_MAX + 1"))))
+        (k/chk! "escape refused" (not (c/c-call "rt_pg_resolve" st (k/cstr "../escape.st") t ref code msg)))
+        (k/chk! "name resolved" (c/c-call "rt_pg_resolve" st (k/cstr "ok.st") t ref code msg))
+        (let ((fd (c/c-call "rt_pg_create_tmp" ref 7 tmp (c/c-const "NAME_MAX + 1"))))
+          (k/chk! "temporary file" (>= fd 0))
+          (c-close fd))
+        (k/chk! "commit" (c/c-call "rt_pg_commit_tmp" ref tmp msg))
+        (c/c-call "rt_pg_release" ref)
+        (k/chk! "one session name" (= (c/c-call "rt_pg_session_count") 1))
+        (c/c-call "rt_pg_cleanup_session" st)
+        (k/chk! "no session name left" (= (c/c-call "rt_pg_session_count") 0))
+        (c-closedir d)
+        (k/chk! "session directory empty" (fx= (c-rmdir dir) 0))))))
+
+;; A C array with the addresses of the strings ss.
+(def- argv ((ss (list str))) -> int !ffi (k/i64s (k/listing (lambda ((i i64)) -> any (k/cstr (nth i ss))) (len ss))))
+
+;; One accepted migration line and one malformed RecSys line through the verb dispatchers.
+(def- check-dispatch ((st int)) -> bool !ffi
+  (k/scope
+    (let ((reply (k/buf 256)) (code (k/zbuf 64)) (msg (k/zbuf 256)))
+      (k/chk! "migration info"
+        (fx= (c/c-call "rt_mig_try_dispatch" st (k/cstr "LLAMA3_MIG_INFO") (argv (list "1" "1" "LLAMA3_MIG_INFO")) 3 reply 256
+                       code msg 256) 1))
+      (ffi-write-u8 code 0 0)
+      (ffi-write-u8 msg 0 0)
+      (k/chk! "malformed lookup"
+        (fx= (c/c-call "rt_cuda_recsys_v2_try_dispatch" st (k/cstr "TBE_FWD_BF16") (argv (list "1" "1" "TBE_FWD_BF16" "bad")) 4
+                       reply 256 code msg 256) -1))
+      (k/chk! "malformed lookup error"
+        (and (equal (k/cstr-at code 64) "ERR_PARSE") (not (fx= (ffi-read-u8 msg 0) 0)))))))
+
+;; The table of 26 RecSys kernels: every row has a name and an offset inside the CUDA table.
+(def- check-kernel-table () -> bool !ffi
+  (let ((rows (c/c-addr "k_rt_rv2_fns")) (size (c/c-size "k_rt_rv2_fns[0]")))
+    (k/chk! "kernel table size" (fx= (c/c-size "k_rt_rv2_fns") (fx* 26 size)))
+    (k/chk! "kernel table row" (fx= size 16))
+    (k/times (i 0 26)
+      (k/chk! "kernel table entry"
+        (and (not (= (k/w rows (fx* 2 i)) 0)) (>= (k/w rows (fx+ (fx* 2 i) 1)) 0)
+             (< (k/w rows (fx+ (fx* 2 i) 1)) (c/c-size "CudaApi")))))))
+
+;; Every group over one zeroed session.
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (let ((st (c/c-new "RtState")))
+      (check-path-guard st)
+      (check-dispatch st)
+      (check-kernel-table)
+      (c/c-call "rt_mig_cleanup" st)))
+  (check-transfers)
+  (k/chk! "size of no blob" (= (c/c-call "rt_ptxz_blob_size" 0) 0))
+  (print (cat "PATH_CLUSTER_PRODUCTION_OK checks=" (str (k/checks))))
+  0)

@@ -1,0 +1,296 @@
+;;; Checks of the 21 path, PTX pool, migration and RecSys leaves of rt_w10b_path_cluster_leaves_{a,b,c}.aln through their C
+;;; ABI: one block of checks per module here, then the reference parsers and the fuzz rounds of path_cluster_refs.aln.
+;;; m18_w10b_path_cluster_fs_test.aln builds it, runs it as it is and under Valgrind, and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.path_cluster_leaves :as p)
+(import w18_pure_drivers.path_cluster_refs :as r)
+
+;; Reservation plans for new and existing slabs, with hostile headers.
+(def- check-slab-plans () -> bool !ffi
+  (k/scope
+    (let ((z (k/buf 1)) (pl (k/buf 24)) (h (k/zbuf 104)))
+      (k/times (op 0 9)
+        (k/chk! "slab plan from operation"
+          (= (p/pg-slab 0 2 op z 0 z 0) (if (or (fx= op 0) (fx= op 3) (fx= op 6) (fx= op 7)) 0 -2))))
+      (k/chk! "slab plan new" (and (= (p/pg-slab 0 1 -2 z 0 pl 24) 1) (k/same-words? pl (list 2 4 16))))
+      (k/w! h 0 8) (k/w! h 1 32) (k/w! h 4 1) (k/w! h 5 4)
+      (k/chk! "slab plan grow" (and (= (p/pg-slab 1 0 0 h 104 pl 24) 4) (k/same-words? pl (list 2 4 16))))
+      (k/w! h 4 2305843009213693952) (k/w! h 5 2305843009213693952)
+      (k/chk! "slab plan 2^61 records" (and (= (p/pg-slab 1 0 0 h 104 pl 24) 2305843009213693952) (= (k/w pl 0) 0)))
+      (k/w! h 4 (k/imax)) (k/w! h 5 -5)
+      (k/chk! "slab plan overflow" (and (= (p/pg-slab 1 0 0 h 104 pl 24) 0) (= (k/w pl 0) 0)))
+      (k/w! h 4 0)
+      (k/chk! "slab plan empty" (and (= (p/pg-slab 1 0 0 h 104 pl 24) 0) (= (k/w pl 0) 1)))
+      (k/w! h 0 4) (k/w! h 1 16) (k/w! h 4 4) (k/w! h 6 0) (k/w! h 7 16)
+      (k/chk! "slab plan names" (and (= (p/pg-slab 1 1 0 h 104 pl 24) 1) (k/same-words? pl (list 2 8 32))))
+      (k/chk! "slab plan kind" (= (p/pg-slab 1 9 0 h 104 pl 24) -1)))))
+
+;; Committed names of a slab with one parent and two entries, the second one uncommitted.
+(def- check-committed () -> bool !ffi
+  (k/scope
+    (let ((s (k/zbuf 704)) (o (k/buf 32)))
+      (k/w! s 0 1) (k/w! s 1 2) (k/w! s 9 104) (k/w! s 11 128) (k/w! s 14 1)
+      (ffi-write-i32 s 140 1) (ffi-write-i32 s 148 2) (ffi-write-bytes (ffi-ptr-add s 160) 4 "a.st")
+      (ffi-write-i32 s 428 0) (ffi-write-bytes (ffi-ptr-add s 448) 4 "b.st")
+      (k/chk! "committed names" (and (= (p/pg-collect s 704 0 o 32) 1) (= (k/w o 0) 160)))
+      (k/chk! "committed names short slab" (= (p/pg-collect (k/copy! (k/buf 32) s 32) 32 0 o 32) -1))
+      (k/w! s 0 2) (k/w! s 1 1) (k/w! s 9 9223372036854775803) (k/w! s 11 128)
+      (k/chk! "committed names wrapping table" (= (p/pg-collect s (k/imax) 0 o 32) -1))
+      (k/chk! "committed names wrapping table, skip" (= (p/pg-collect s (k/imax) 1 o 32) -1)))))
+
+;; Whether the parent directory of path at separator sep is want, with result rc.
+(def- dir-is? ((path str) (sep i64) (rc i64) (want str)) -> bool !ffi
+  (let ((d (k/buf 16)))
+    (and (= (p/pg-unsafe-dir (k/bytes-of path) (len path) sep d 16) rc) (equal (k/cstr-at d 16) want))))
+
+;; Parent directories, stat transitions and commit verdicts.
+(def- check-guards () -> bool !ffi
+  (k/scope
+    (k/chk! "parent of a bare name" (dir-is? "foo" -1 1 "."))
+    (k/chk! "parent of a root name" (dir-is? "/foo" 0 1 "/"))
+    (k/chk! "parent directory" (dir-is? "/tmp/x" 4 4 "/tmp"))
+    (k/chk! "parent bad separator"
+      (and (= (p/pg-unsafe-dir (k/bytes-of "/tmp/x") 6 99 (k/buf 16) 16) -1)
+           (= (p/pg-unsafe-dir (k/buf 1) -1 -1 (k/buf 16) 16) -1)))
+    (k/times (f 0 16)
+      (k/scope
+        (let ((s1 (k/i64s (list 10 20 10 20 30 40 f))) (s2 (k/i64s (list 30 40 10 20 30 40 f))))
+          (k/chk! "stat step unchanged" (= (p/pg-stat-step s1 56) (r/ref-stat-step s1)))
+          (k/chk! "stat step committed" (= (p/pg-stat-step s2 56) (r/ref-stat-step s2))))))
+    (k/times (f 0 256) (k/chk! "commit verdict" (= (p/pg-verdict f) (r/ref-commit-verdict f))))))
+
+;; A packed-PTX blob header of 40 bytes: magic, raw size, digest, packed size and window code.
+(def- check-blob-header () -> bool !ffi
+  (k/scope
+    (let ((b (k/zbuf 40)) (pl (k/buf 40)))
+      (ffi-write-bytes b 40 (cat (bytes-byte 127) "APTXZ1\n"))
+      (k/w32! b 2 1024) (k/w32! b 3 305419896) (k/w32! b 4 20) (ffi-write-u8 b 20 93)
+      (k/chk! "blob plan"
+        (and (= (p/z-plan b 40 40 1 pl 40) 0) (= (k/w pl 0) 40) (= (k/w pl 1) 1024) (> (k/w pl 4) 0)))
+      (k/chk! "blob plan sizes" (and (= (p/z-plan b 40 -1 0 pl 40) -1) (= (p/z-plan b 40 39 1 pl 40) -1)))
+      (k/chk! "blob plan truncated" (= (p/z-plan (k/copy! (k/buf 21) b 21) 21 0 1 pl 40) -1))
+      (ffi-write-u8 b 20 225)
+      (k/chk! "blob plan window" (= (p/z-plan b 40 40 1 pl 40) -1)))))
+
+;; The shared pool index, the module slots and the status map.
+(def- check-pool () -> bool !ffi
+  (k/scope
+    (let ((idx (k/u32s (list 0 40 20 80 99 80))) (ks (k/zbuf 32)) (vs (k/zbuf 32)) (nm "cuModuleLoadDataEx") (z (k/buf 1)))
+      (k/chk! "pool hit" (= (p/z-pool 1020 1000 100 idx 24 3) 80))
+      (k/chk! "pool past the end" (= (p/z-pool 1099 1000 100 idx 24 3) 0))
+      (k/chk! "pool miss" (= (p/z-pool 1041 1000 100 idx 24 3) 0))
+      (k/chk! "slot insert" (= (p/z-slot (k/bytes-of nm) 18 ks 32 z 0 4 4369 0 1) 0))
+      (k/chk! "slot again" (= (p/z-slot (k/bytes-of nm) 18 ks 32 z 0 4 4369 0 1) 0))
+      (k/chk! "slot value" (= (p/z-slot z 0 ks 32 vs 32 4 13107 777 1) 777))
+      (k/chk! "slot foreign name" (= (p/z-slot (k/bytes-of "other") 5 ks 32 z 0 4 8738 0 1) -1))
+      (k/chk! "slot negative name" (= (p/z-slot z -1 ks 32 z 0 4 4369 0 1) -1))
+      (k/chk! "slot negative values" (= (p/z-slot z 0 ks 32 z -1 4 4369 0 1) -1))
+      (k/each ((rc i64) (list -4 -3 -2 -1 0 1))
+        (k/each ((cu i64) (list 0 1))
+          (k/chk! "status same digest" (= (p/z-map-rc rc 123 123 cu) (r/ref-map-rc rc 123 123 cu)))
+          (k/chk! "status other digest" (= (p/z-map-rc rc 123 124 cu) (r/ref-map-rc rc 123 124 cu))))))))
+
+;; Migration verbs, each with its own argument count, inside and outside a batch.
+(def- check-mig-verbs () -> bool !ffi
+  (k/each (v (list (list "LLAMA3_CLOSE" 3 1) (list "LLAMA3_MIG_INFO" 3 2) (list "LLAMA3_MIG_SEND" 10 3)
+                   (list "LLAMA3_MIG_RECV" 8 4) (list "LLAMA3_MIG_RECV_COMMIT" 5 5) (list "LLAMA3_MIG_SET_BATCH" 4 6)
+                   (list "LLAMA3_MIG_SET_STEP" 4 7) (list "LLAMA3_MIG_RECLAIM" 5 8)))
+    (k/scope
+      (let ((nm (nth 0 v)) (n (nth 1 v)) (id (nth 2 v)))
+        (k/chk! "migration verb" (= (p/verb-of nm n 0) id))
+        (k/chk! "migration verb in a batch" (= (p/verb-of nm n 1) (if (fx= id 1) 0 -1)))
+        (k/chk! "migration verb arity" (= (p/verb-of nm (fx+ n 1) 0) (if (fx= id 1) 0 -2))))))
+  (k/scope (k/chk! "migration verb unknown" (= (p/verb-of "OTHER" 3 0) 0))))
+
+;; The default migration context: guests, ways, slots, capacity, vocabulary, batch, then four flags.
+(def- mig-ctx ((pending i64)) -> (list int) (list 16 8 4 1024 32000 4 0 pending 0 0))
+
+;; Whether migration verb v accepts toks and the result words from i on are want.
+(def- mig-ok? ((v i64) (toks (list str)) (pending i64) (i i64) (want (list int))) -> bool !ffi
+  (let ((o (k/buf 64)))
+    (and (= (p/parse-mig v toks (mig-ctx pending) o) 0) (k/same-words? (ffi-ptr-add o (fx* 8 i)) want))))
+
+;; Arguments of the six migration verbs that take any.
+(def- check-mig-args () -> bool !ffi
+  (k/scope
+    (k/chk! "send bulk_fp8" (mig-ok? 3 (list "0" "1" "2" "64" "123" "bulk_fp8" "1") 0 5 (list 1 1)))
+    (k/chk! "send bulk" (mig-ok? 3 (list "0" "1" "2" "64" "123" "bulk" "1") 0 5 (list 0)))
+    (k/chk! "send mode" (= (p/parse-mig 3 (list "0" "1" "2" "64" "123" "bad" "1") (mig-ctx 0) (k/buf 64)) -3))
+    (k/chk! "receive" (mig-ok? 4 (list "0" "1" "2" "1" "bulk") 0 3 (list 1)))
+    (k/chk! "commit without a receive" (= (p/parse-mig 5 (list "3" "2") (mig-ctx 0) (k/buf 64)) -1))
+    (k/chk! "commit" (mig-ok? 5 (list "3" "2") 1 0 (list 3 2)))
+    (k/chk! "set batch" (mig-ok? 6 (list "4") 0 0 (list 4)))
+    (k/chk! "set step" (mig-ok? 7 (list "1023") 0 0 (list 1023)))
+    (k/chk! "reclaim" (mig-ok? 8 (list "3" "64") 0 0 (list 3 64)))
+    (k/each ((v i64) (list 3 4 5 6 7 8))
+      (k/scope
+        (let ((m (k/imin)))
+          (k/chk! "hostile context"
+            (= (p/parse-mig v (list "3" "64") (list m m m m m m 0 (if (fx= v 5) 1 0) 0 0) (k/buf 64)) -2)))))))
+
+;; Wire headers of a migration and the match of a posted one.
+(def- check-mig-headers () -> bool !ffi
+  (k/scope
+    (let ((hi (k/i64s (list 32 4 64 123 2 8 4 128))) (h (k/buf 32)))
+      (k/chk! "migration header" (and (= (p/mig-hdr hi 64 h 32) 0) (fx= (k/w32 h 0) 1263949873) (fx= (k/w32 h 6) 2)))
+      (k/times (i 0 8)
+        (k/scope
+          (let ((bad (k/copy! (k/buf 64) hi 64)))
+            (k/w! bad i 4294967296)
+            (k/chk! "migration header range" (= (p/mig-hdr bad 64 (k/buf 32) 32) -1)))))
+      (k/chk! "posted header" (and (= (p/mig-async h 32 4 2) 1) (= (p/mig-async h 32 5 2) 0))))))
+
+;; State of one migration through its operations.
+(def- check-mig-state () -> bool !ffi
+  (k/scope
+    (let ((g (k/zbuf 832)) (a (k/i64s (list 4660 8 0 0 0 0))))
+      (k/chk! "state begin" (= (p/mig-state g 832 0 a 48) 8))
+      (k/w! a 0 4660) (k/w! a 1 0) (k/w! a 2 4)
+      (k/chk! "state batch" (= (p/mig-state g 832 1 a 48) 8))
+      (k/w! a 1 1)
+      (k/chk! "state step" (= (p/mig-state g 832 1 a 48) 1))
+      (k/w! a 0 2) (k/w! a 1 4) (k/w! a 2 64) (k/w! a 3 77) (k/w! a 4 4096) (k/w! a 5 15)
+      (k/chk! "state post" (= (p/mig-state g 832 4 a 48) 1))
+      (k/chk! "state sent" (= (p/mig-state g 832 2 a 48) 4))
+      (k/w! a 0 8192) (k/w! a 1 25)
+      (k/chk! "state received" (= (p/mig-state g 832 3 a 48) 4))
+      (k/chk! "state clear" (and (= (p/mig-state g 832 5 a 48) 1) (= (p/mig-state g 832 9 a 48) -1))))))
+
+;; The frame of a batch change.
+(def- check-set-batch () -> bool !ffi
+  (k/scope
+    (let ((b (k/i64s (list 0 1 0 4 0 4 9 -1 2 8 0 0))) (o (k/buf 32)))
+      (k/chk! "batch frame" (and (= (p/mig-batch b 96 o 32) 0) (fx= (k/i32-at o 1) 75)))
+      (k/w! b 10 1)
+      (k/chk! "batch frame poison" (and (= (p/mig-batch b 96 o 32) 0) (fx= (k/i32-at o 1) -1)))
+      (k/w! b 1 0)
+      (k/chk! "batch frame refused" (= (p/mig-batch b 96 o 32) -1)))))
+
+;; The sixteen RecSys verb names; two of them share a number.
+(def- check-rv2-verbs () -> bool !ffi
+  (k/each (v (list (cons "TBE_FWD_BF16" 1) (cons "TBE_FWD_F16" 2) (cons "TBE_BWD_ADAGRAD_BF16" 3)
+                   (cons "TBE_BWD_ADAGRAD_F16" 4) (cons "DLRM_INTERACT_FWD_BF16" 5) (cons "DLRM_INTERACT_BWD_BF16" 6)
+                   (cons "BIAS_RELU_BF16" 7) (cons "BIAS_RELU_FWD_BF16" 7) (cons "RELU_BIAS_BWD_BF16" 8)
+                   (cons "GEMM_INTO_BF16" 9) (cons "BCE_FWD_BWD_BF16" 10) (cons "ADAM_STEP_BF16" 11)
+                   (cons "COPY_2D_TO_3D_BF16" 12) (cons "COPY_3D_TO_2D_BF16" 13) (cons "COPY_2D_SLICE_BF16" 14)
+                   (cons "UNPACK_SHARDED_BF16" 15)))
+    (k/scope (k/chk! "recsys verb" (= (p/rv2-verb-of (car v)) (cdr v)))))
+  (k/scope (k/chk! "recsys verb unknown" (= (p/rv2-verb-of "NOPE") 0))))
+
+;; Argument count and slot count of RecSys verbs 1 to 15.
+(def- rv2-argc () -> (list i64) (list 11 11 22 22 8 7 6 7 8 6 12 6 6 8 8))
+;; Slots of those verbs.
+(def- rv2-slots () -> (list i64) (list 5 5 12 12 4 3 3 4 3 4 6 2 2 2 2))
+
+;; Every verb with the right and with one argument too few.
+(def- check-rv2-args () -> bool !ffi
+  (let ((toks (k/listing (lambda ((_i i64)) -> any "4") 22)))
+    (k/times (v 1 16)
+      (k/scope
+        (let ((n (nth (fx- v 1) (rv2-argc))) (cmd (k/buf 128)))
+          (k/chk! "recsys parse" (= (p/parse-rv2 v toks n cmd (k/buf 128)) 0))
+          (k/chk! "recsys command" (k/same-words? cmd (list v (nth (fx- v 1) (rv2-slots)))))
+          (k/chk! "recsys arity" (= (p/parse-rv2 v toks (fx- n 1) (k/buf 128) (k/buf 128)) -1)))))
+    (k/scope
+      (let ((cmd (k/buf 128)))
+        (k/chk! "slice copy with a scale" (and (= (p/parse-rv2 14 toks 9 cmd (k/buf 128)) 0) (= (k/w cmd 3) 1)))))))
+
+;; Zeros, subnormals, ordinary values, infinities and a NaN as float operands.
+(def- check-rv2-floats () -> bool !ffi
+  (k/each ((v i64) (list 3 4 10 11 14))
+    (k/each ((e i64) (list 0 2147483648 1 2147483649 1056964608 1065353216 3212836864 2139095040 4286578688 2143289345))
+      (k/scope
+        (let ((a (k/u32s (list e 1056964608 1056964608 981668463 1008981770)))
+              (b (k/u32s (list 1056964608 e e e e))))
+          (k/chk! "float operand 0" (= (p/rv2-f32 v a 20) (r/ref-val-f32 v a 20)))
+          (k/chk! "float operands 1 to 4" (= (p/rv2-f32 v b 20) (r/ref-val-f32 v b 20))))))))
+
+;; Twelve distinct slot addresses, 64 bytes apart.
+(def- slot-addrs () -> int !ffi (k/i64s (k/listing (lambda ((j i64)) -> any (fx+ 4096 (fx* 64 j))) 12)))
+
+;; The slot whose reuse of an input each verb must mark, or -1.
+(def- check-rv2-aliasing () -> bool !ffi
+  (k/times (v 1 16)
+    (k/scope
+      (let ((tag (nth (fx- v 1) (list 4 4 -1 -1 3 2 2 3 2 3 -1 1 1 1 1))) (n (nth (fx- v 1) (rv2-slots)))
+            (ps (slot-addrs)) (ws (k/zbuf 384)))
+        (k/chk! "aliasing distinct" (= (p/rv2-alias v ps 96 n ws 384) 0))
+        (if (fx>= tag 0)
+          (progn
+            (k/w! ps tag (k/w ps (if (or (fx= v 7) (fx= v 10)) 1 0)))
+            (k/chk! "aliasing shared" (= (p/rv2-alias v ps 96 n ws 384) 0))
+            (k/chk! "aliasing marked" (fx= (fxand (k/w32 ws (fx+ (fx* 8 tag) 7)) 4) 4)))
+          nil)))))
+
+;; Kernel index and launch words that verb v with plan flags fl must give, as (word value) pairs.
+(def- launch-want ((v i64) (fl i64)) -> (list (pair i64 i64))
+  (let ((one (fx= (fxand fl 1) 1)) (two (fx= (fxand fl 2) 2)))
+    (cond
+      ((fx= v 1) (list (cons 0 (if one 0 1)) (cons 1 4) (cons 2 2) (cons 4 128) (cons 5 5)))
+      ((fx= v 2) (list (cons 0 (if one 2 3)) (cons 1 4) (cons 2 2)))
+      ((or (fx= v 3) (fx= v 4))
+       (list (cons 0 4) (cons 7 5) (cons 14 6) (cons 21 (if one 8 7)) (cons 28 (if (fx= v 3) 9 12))
+             (cons 35 (cond (two 11) ((fx= v 3) 10) (t 13)))))
+      ((fx= v 5) (list (cons 0 14) (cons 1 10) (cons 4 256)))
+      ((fx= v 6) (list (cons 0 (if one 16 15)) (cons 1 10) (cons 4 (if one 256 12))))
+      ((or (fx= v 7) (fx= v 8)) (list (cons 0 (fx+ v 10)) (cons 1 4) (cons 4 (if (fx= v 7) 256 128))))
+      ((and (fx>= v 10) (fx<= v 13)) (list (cons 0 (fx+ v 9)) (cons 1 4) (cons 4 256)))
+      ((fx= v 14) (list (cons 0 24) (cons 1 4) (cons 2 2) (cons 4 256)))
+      (t (list (cons 0 25) (cons 1 4) (cons 4 256))))))
+
+;; Whether every (word value) pair of want holds in o.
+(def- words-at? ((o int) (want (list (pair i64 i64)))) -> bool !ffi
+  (or (null want) (and (= (k/w o (car (car want))) (cdr (car want))) (words-at? o (cdr want)))))
+
+;; Checks the n launches at o one by one and adds their kernels to the set seen.
+(def- launches-seen ((o int) (i i64) (n i64) (seen i64)) -> i64 !ffi
+  (if (fx>= i n) seen
+    (let ((f (k/wfx o (fx* 7 i))))
+      (k/chk! "launch words" (and (fx>= f 0) (fx< f 26) (= (k/w o (fx+ (fx* 7 i) 3)) 1) (= (k/w o (fx+ (fx* 7 i) 6)) 1)))
+      (launches-seen o (fx+ i 1) n (fxor seen (fxshl 1 f))))))
+
+;; Launches of verb v under every plan flag from fl on. Returns the kernels seen so far.
+(def- launch-flags ((v i64) (fl i64) (cmd int) (seen i64)) -> i64 !ffi
+  (if (fx= fl 4) seen
+    (launch-flags v (fx+ fl 1) cmd
+      (k/scope
+        (let* ((o (k/buf 336)) (n (p/rv2-launch v cmd 128 (k/i64s (list 4 2 3 128 5 64 7 fl 128 32 256 0)) 96 o 336)))
+          (if (fx= v 9)
+            (progn (k/chk! "no launch for GEMM" (fx= n -1)) seen)
+            (progn
+              (k/chk! "launch count" (fx= n (if (or (fx= v 3) (fx= v 4)) 6 1)))
+              (let ((s (launches-seen o 0 n seen)))
+                (k/chk! "launch plan" (words-at? o (launch-want v fl)))
+                s))))))))
+
+;; Launches of verbs v to 15. Returns the kernels seen so far.
+(def- launch-verbs ((v i64) (cmd int) (seen i64)) -> i64 !ffi
+  (if (fx= v 16) seen (launch-verbs (fx+ v 1) cmd (launch-flags v 0 cmd seen))))
+
+;; Launch plans of all verbs, which together use every kernel except number 23, then the GEMM configurations.
+(def- check-rv2-launches () -> bool !ffi
+  (k/scope
+    (let* ((cmd (k/i64s (list 0 0 0 0 0 0 10 11 12 0 0 0 0 0 0 0)))
+           (seen (launch-verbs 1 cmd 0))
+           (pl (k/i64s (list 4 2 3 128 5 64 7 3 128 32 256 0))) (g (k/buf 64)))
+      (k/chk! "every kernel launched" (fx= seen (fx- 67108863 8388608)))
+      (k/w! cmd 9 1) (k/w! cmd 10 0)
+      (k/chk! "GEMM config 1" (and (= (p/rv2-gemm cmd 128 pl 96 1 g 64) 0) (= (k/w g 0) 0)))
+      (k/chk! "GEMM config 2" (and (= (p/rv2-gemm cmd 128 pl 96 2 g 64) 1) (= (k/w g 7) 128)))
+      (k/chk! "GEMM config 0"
+        (and (= (p/rv2-gemm cmd 128 pl 96 0 g 64) 2) (= (k/w g 1) 0) (= (k/w g 2) 1) (= (k/w g 3) 1) (= (k/w g 4) 1)
+             (= (k/w g 7) 256)))
+      (k/chk! "GEMM config refused" (= (p/rv2-gemm cmd 128 pl 96 -1 g 64) -1)))))
+
+;; Every group in turn. The runner pins the count in the last line.
+(def main () -> i64 (!io !ffi)
+  (check-slab-plans) (check-committed) (check-guards) (check-blob-header) (check-pool)
+  (check-mig-verbs) (check-mig-args) (check-mig-headers) (check-mig-state) (check-set-batch)
+  (check-rv2-verbs) (check-rv2-args) (check-rv2-floats) (check-rv2-aliasing) (check-rv2-launches)
+  (print (cat "PATH_CLUSTER_UNITS checks=" (str (k/checks))))
+  (r/check-references)
+  (print (cat "PATH_CLUSTER_REFERENCES checks=" (str (k/checks))))
+  (r/check-fuzz)
+  (print (cat "PATH_CLUSTER_LEAVES_OK checks=" (str (k/checks))))
+  0)

@@ -1,0 +1,202 @@
+;;; Checks of the CPU padding, attention, convolution and inverse STFT leaves through their C ABI: exact results at the
+;;; edges here, then the random requests of cpu_pr1_plans.aln and the transform steps of cpu_pr1_istft.aln.
+;;; m18_w7c_cpu_pr1_fs_test.aln builds it, runs it as it is and under Valgrind, and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.cpu_pr1_leaves :as p)
+(import w18_pure_drivers.cpu_pr1_plans :as pl)
+(import w18_pure_drivers.cpu_pr1_istft :as ft)
+
+;; Smallest normal double as bits, which a runtime with DAZ passes as the least weight that counts.
+(def- min-normal () -> i64 4503599627370496)
+;; Infinity as bits.
+(def- inf-bits () -> int 9218868437227405312)
+
+;; Conv plans that must take the sparse or the dense kernel, decided by the taps that meet real input.
+(def- check-kernels () -> bool !ffi
+  (k/scope
+    (let ((o1 (k/buf 208)) (o2 (k/buf 208)) (o3 (k/buf 208)) (o4 (k/buf 208)))
+      (k/chk! "conv1d sparse"
+        (and (fx= (p/conv1 (k/i64s (list 1 2 1 1 64 1 63 1)) 64 0 0 -1 2 128 0 4 o1 208) 0) (= (k/w o1 0) 0) (= (k/w o1 2) 64)))
+      (k/chk! "conv1d dense" (and (fx= (p/conv1 (k/i64s (list 1 2 16 1 3 1 1 1)) 64 0 0 -1 32 6 0 4 o2 208) 0) (= (k/w o2 0) 2)))
+      (k/chk! "conv2d sparse"
+        (and (fx= (p/conv2 (k/i64s (list 1 1 1 1 1 32 32 1 1 31 31)) 88 0 0 -1 1 1024 0 0 4 o3 208) 0) (= (k/w o3 0) 0)))
+      (k/chk! "conv2d dense"
+        (and (fx= (p/conv2 (k/i64s (list 1 1 16 16 4 3 3 1 1 1 1)) 88 0 0 -1 256 36 0 0 4 o4 208) 0) (not (= (k/w o4 0) 0)))))))
+
+;; The window scan of the doubles ws with least weight mnz, and the block with its range.
+(def- scan ((ws (list f64)) (mnz int)) -> (pair i64 int) !ffi
+  (let ((o (k/buf 16))) (cons (p/scan-win (k/f64s ws) (fx* 8 (len ws)) (len ws) mnz o 16) o)))
+
+;; Window ranges: subnormal weights count only without DAZ, and the ratio decides the route at exactly 1e100.
+(def- check-window-ranges () -> bool !ffi
+  (k/scope
+    (let ((tiny (k/dbl-true-min)) (below (bits->f64 (- (f64->bits 1e-250) 1))))
+      (k/chk! "subnormal weight" (fx= (car (scan (list 1.0 tiny 1.0 1.0) 1)) 1))
+      (k/chk! "subnormal weight with DAZ" (fx= (car (scan (list 1.0 tiny 1.0 1.0) (min-normal))) 0))
+      (k/chk! "all subnormal with DAZ" (fx= (car (scan (list tiny tiny tiny tiny) (min-normal))) -2))
+      (k/chk! "ratio above 2^333" (fx= (car (scan (list 1e150 1e-200 1e150 1e150) 1)) 1))
+      (let ((r (scan (list 1e-150 below 1e-150 1e-150) 1)))
+        (k/chk! "ratio at the cut" (fx= (car r) 0))
+        (k/chk! "ratio as the runtime divides it"
+          (not (f64> (f64/ (ffi-read-f64 (cdr r) 0) (ffi-read-f64 (cdr r) 8)) 1e100)))))))
+
+;; Frames of nothing but subnormal bins, which DAZ turns into silence.
+(def- check-subnormal-frames () -> bool !ffi
+  (k/scope
+    (let ((re (k/f64s (list (k/dbl-true-min) (k/dbl-true-min)))) (im (k/f64s (list 0.0 0.0))) (dn (min-normal)))
+      (k/chk! "subnormal frame" (fx= (p/scan-frame re 16 im 16 2 1 (k/buf 24) 24) 1))
+      (k/chk! "subnormal frame with DAZ" (fx= (p/scan-frame re 16 im 16 2 dn (k/buf 24) 24) 0))
+      (k/chk! "subnormal band 1"
+        (fx= (p/band-mask re 16 im 16 2 1 1 (inf-bits) dn (k/buf 16) 16 (k/buf 16) 16 (k/buf 24) 24) 0))
+      (k/chk! "subnormal band 0"
+        (fx= (p/band-mask re 16 im 16 2 0 1 (inf-bits) dn (k/buf 16) 16 (k/buf 16) 16 (k/buf 24) 24) 0)))))
+
+;; An attention request for one element whose scale is the smallest subnormal, with the DAZ flag clear and set.
+(def- check-subnormal-scale () -> bool !ffi
+  (k/scope
+    (let ((r (k/i64s (list 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 0 0 1))))
+      (k/chk! "subnormal scale" (fx= (p/sdpa r 184 (k/buf 48) 48) 0))
+      (k/w! r 20 2)
+      (k/chk! "subnormal scale with DAZ" (fx= (p/sdpa r 184 (k/buf 48) 48) -3)))))
+
+;; Splits near 2^63, where a product or a rounded bound would wrap.
+(def- check-splits () -> bool !ffi
+  (k/scope
+    (let ((o (k/buf 16)) (top (k/imax)))
+      (k/chk! "one thread takes all" (and (fx= (p/co-bounds top 0 1 o 16) 0) (k/same-words? o (list 0 top))))
+      (k/chk! "second of two threads"
+        (and (fx= (p/co-bounds top 1 2 o 16) 0) (> (k/w o 0) 0) (= (k/w o 1) top) (< (k/w o 0) (k/w o 1))))
+      (k/chk! "next to last worker"
+        (and (fx= (p/range (- top 1) (- top 2) top o 16) 0) (k/same-words? o (list (- top 3) (- top 2)))))
+      (k/chk! "last worker" (and (fx= (p/range (- top 1) (- top 1) top o 16) 0) (= (k/w o 1) (- top 1))))
+      (k/chk! "exact 128-bit split"
+        (and (fx= (p/range 8589934591 2147483648 8589934592 o 16) 0) (k/same-words? o (list 2147483647 2147483648)))))))
+
+;; Extended-range sizes, seam slots past every frame, and a ConvTranspose2d whose work estimate passes 2^63.
+(def- check-limits () -> bool !ffi
+  (k/scope
+    (k/chk! "ext bins" (fx< (p/ext-plan 8 8 (k/imax) 16 (k/buf 32) 32) 0))
+    (k/chk! "ext size not a power of two" (fx< (p/ext-plan 6 6 4 16 (k/buf 32) 32) 0))
+    (k/chk! "ext plan" (fx= (p/ext-plan 8 8 5 16 (k/buf 32) 32) 0))
+    (let ((plan (k/zbuf 176)) (tab (k/zbuf 2048)) (slots (k/buf 32)))
+      (k/w! plan 1 8) (k/w! plan 6 2) (k/w! plan 8 (k/imax))
+      (k/w! tab 0 0) (k/w! tab 64 4) (k/w! tab 1 4) (k/w! tab 65 8)
+      (k/chk! "every frame is a seam" (fx= (p/seam-slots plan 176 tab 2048 slots 32) 8))
+      (k/times (i 0 8) (k/chk! "seam slot" (fx>= (k/i32-at slots i) 0))))
+    (let ((o (k/buf 112)))
+      (k/chk! "threads of a huge ConvTranspose2d"
+        (and (fx= (p/convt2 (k/i64s (list 2 1 2147483648 2 1 2147483648 1 0 0)) 72 0 0 -1 8589934592 2147483648 0 4 o 112) 0)
+             (= (k/w o 10) 2))))))
+
+;; Filters without a tap have no non-finite one, however many channels they claim.
+(def- check-empty-filters () -> bool !ffi
+  (k/scope
+    (let ((o1 (k/buf 32)) (o2 (k/buf 64)) (o3 (k/buf 64)))
+      (k/chk! "empty 1D filter" (and (fx= (p/nf-1d 0 0 o1 32 2 1000000000 0) 0) (= (k/w o1 1) -1) (= (k/w o1 3) -1)))
+      (k/chk! "empty one-row filter" (and (fx= (p/nf-2d 0 0 o2 64 2 1000000000 1 0) 0) (= (k/w o2 3) -1) (= (k/w o2 7) -1)))
+      (k/chk! "empty filter" (and (fx= (p/nf-2d 0 0 o3 64 2 1000000000 3 0) 0) (= (k/w o3 1) -1) (= (k/w o3 7) -1))))))
+
+;; One infinite tap in the second of two channels, and a plan of 256 frames with its seam slots.
+(def- check-boxes () -> bool !ffi
+  (k/scope
+    (let ((taps (k/f32s (k/listing (lambda ((i i64)) -> any (if (fx= i 34) (k/inf) (f64 i))) 36))) (o (k/buf 64)))
+      (k/chk! "scan of two channels" (fx= (p/nf-2d taps 144 o 64 2 2 3 3) 0))
+      (k/chk! "box of the infinite tap"
+        (and (= (k/w o 1) -1) (= (k/w o 4) 2) (= (k/w o 5) 2) (= (k/w o 6) 1) (= (k/w o 7) 1))))
+    (let ((plan (k/buf 176)) (tab (k/buf 2048)))
+      (k/chk! "plan of 256 frames"
+        (fx= (p/istft-plan (k/i64s (list 128 32 1 0)) 32 65793 16640 16640 128 8 plan 176 tab 2048) 0))
+      (k/chk! "its seam slots" (= (p/seam-slots plan 176 tab 2048 (k/buf 1024) 1024) (k/w plan 15))))
+    (let ((tab (k/buf 128)))
+      (k/chk! "largest weights"
+        (fx= (p/max-tabs (k/f64s (list 1e200 1.0 2.0 0.5)) 32 4 4 2 3 (k/buf 32) 32 tab 128) 0))
+      (k/chk! "largest weights of each sample"
+        (and (f64= (ffi-read-f64 tab 0) 1e200) (f64= (ffi-read-f64 tab 8) 1.0) (f64= (ffi-read-f64 tab 16) 1e200)
+             (f64= (ffi-read-f64 tab 24) 1.0) (f64= (ffi-read-f64 tab 48) 2.0) (f64= (ffi-read-f64 tab 56) 0.5))))))
+
+;; Lengths of -1, one byte short, and limits as lengths, for the planners.
+(def- check-hostile-plans () -> bool !ffi
+  (k/scope
+    (let ((v1 (k/i64s (list 2 4 1 1 0))) (v2 (k/i64s (list 1 2 2 1 1 0))) (vr (k/i64s (list 2 4 8 0)))
+          (c1 (k/i64s (list 1 2 6 2 3 1 1 1))) (c2 (k/i64s (list 1 3 8 8 4 3 3 1 1 1 1))) (ct (k/i64s (list 1 2 4 4 2 3 3 1 1)))
+          (o (k/buf 120)) (r (k/zbuf 184)))
+      (k/chk! "range" (and (fx< (p/range 10 0 1 o -1) 0) (fx< (p/range (k/imax) 0 1 o (k/imin)) 0)))
+      (k/chk! "pad 1D" (and (fx< (p/pad1 v1 -1 0 8 4 o 56) 0) (fx< (p/pad1 v1 40 0 8 4 o -1) 0) (fx< (p/pad1 v1 40 0 8 4 (k/buf 55) 55) 0)))
+      (k/chk! "pad 2D" (and (fx< (p/pad2 v2 -1 0 4 4 o 56) 0) (fx< (p/pad2 v2 48 0 4 4 o -1) 0) (fx< (p/pad2 v2 48 0 4 4 (k/buf 55) 55) 0)))
+      (k/chk! "rope" (and (fx< (p/rope vr -1 0 0 0 128 32 32 1 o 32) 0) (fx< (p/rope vr 32 0 0 0 128 32 32 1 o -1) 0)))
+      (k/chk! "attention"
+        (and (fx< (p/sdpa r -1 o 48) 0) (fx< (p/sdpa (k/zbuf 183) 183 o 48) 0) (fx< (p/sdpa r 184 o -1) 0)
+             (fx< (p/sdpa r 184 (k/buf 47) 47) 0) (fx< (p/sdpa 0 0 o 48) 0)))
+      (k/chk! "causal keys"
+        (and (fx= (p/causal-keys 1 -1 (k/imax) (k/imax)) 0) (fx= (p/causal-keys 1 -1 (k/imax) 8) 0)))
+      (k/chk! "any non-finite" (and (fx< (p/any-nf r -1 0) 0) (fx< (p/any-nf r (k/imin) 0) 0)))
+      (k/chk! "scan 1D" (and (fx< (p/nf-1d r -1 o 32 0 1 3) 0) (fx< (p/nf-1d r 32 o -1 0 1 3) 0)))
+      (k/chk! "scan one row" (and (fx< (p/nf-2d r -1 o 32 0 1 1 3) 0) (fx< (p/nf-2d r 32 o -1 0 1 1 3) 0)))
+      (k/chk! "scan 2D" (and (fx< (p/nf-2d r -1 o 32 0 1 3 3) 0) (fx< (p/nf-2d r 32 o -1 0 1 3 3) 0)))
+      (k/chk! "conv1d"
+        (and (fx< (p/conv1 c1 -1 0 0 -1 12 12 0 1 o 120) 0) (fx< (p/conv1 c1 64 0 0 -1 12 12 0 1 o -1) 0)
+             (fx< (p/conv1 c1 64 0 0 -1 12 12 0 1 (k/buf 119) 119) 0)))
+      (k/chk! "conv2d"
+        (and (fx< (p/conv2 c2 -1 0 0 -1 192 108 0 0 1 o 120) 0) (fx< (p/conv2 c2 88 0 0 -1 192 108 0 0 1 o -1) 0)
+             (fx< (p/conv2 c2 88 0 0 -1 192 108 0 0 1 (k/buf 119) 119) 0)))
+      (k/chk! "conv jobs" (and (fx< (p/co-bounds 8 0 1 o -1) 0) (fx< (p/job-coords 0 0 1 1 1 1 1 1 o -1) 0)))
+      (k/chk! "conv job past the rows" (fx< (p/job-coords 99 0 100 1 1 1 1 1 o 40) 0))
+      (k/chk! "conv transpose" (and (fx< (p/convt2 ct -1 0 0 -1 32 36 0 1 o 112) 0) (fx< (p/convt2 ct 72 0 0 -1 32 36 0 1 o -1) 0))))))
+
+;; The same for the leaves of the inverse STFT.
+(def- check-hostile-istft () -> bool !ffi
+  (k/scope
+    (let ((v (k/i64s (list 128 32 1 0))) (plan (k/buf 176)) (tab (k/buf 2048)) (slots (k/buf 1024)) (win (k/f64s (list 1e200 1.0 2.0 0.5)))
+          (o (k/buf 32)) (z (k/zbuf 16)) (one 4607182418800017408))
+      (k/chk! "a valid plan first" (fx= (p/istft-plan v 32 65793 16640 16640 128 8 plan 176 tab 2048) 0))
+      (k/chk! "plan request" (fx< (p/istft-plan v -1 65793 16640 16640 128 1 plan 176 tab 2048) 0))
+      (k/chk! "plan output" (fx< (p/istft-plan v 32 65793 16640 16640 128 1 plan -1 tab 2048) 0))
+      (k/chk! "plan tables" (fx< (p/istft-plan v 32 65793 16640 16640 128 1 plan 176 tab -1) 0))
+      (k/chk! "seam plan" (fx< (p/seam-slots plan -1 tab 2048 slots 1024) 0))
+      (k/chk! "seam tables" (fx< (p/seam-slots plan 176 tab -1 slots 1024) 0))
+      (k/chk! "seam output" (fx< (p/seam-slots plan 176 tab 2048 slots -1) 0))
+      (k/chk! "window scan"
+        (and (fx< (p/scan-win win -1 4 1 o 16) 0) (fx< (p/scan-win win 32 4 1 o -1) 0) (fx< (p/scan-win win 32 4 0 o 16) 0)))
+      (k/chk! "second pass" (and (fx< (p/pass2 tab -1 1 0 10 0 10 o 32) 0) (fx< (p/pass2 tab 2048 1 0 10 0 10 o -1) 0)))
+      (k/chk! "ext plan output" (fx< (p/ext-plan 8 8 5 16 o -1) 0))
+      (let ((wp (k/buf 32)) (mt (k/buf 128)))
+        (k/chk! "table window" (fx< (p/max-tabs win -1 4 4 2 3 wp 32 mt 128) 0))
+        (k/chk! "table padding" (fx< (p/max-tabs win 32 4 4 2 3 wp -1 mt 128) 0))
+        (k/chk! "table output" (fx< (p/max-tabs win 32 4 4 2 3 wp 32 mt -1) 0)))
+      (k/chk! "frame scan"
+        (and (fx< (p/scan-frame z -1 z 16 2 1 o 24) 0) (fx< (p/scan-frame z 16 z -1 2 1 o 24) 0)
+             (fx< (p/scan-frame z 16 z 16 2 1 o -1) 0) (fx< (p/scan-frame z 16 z 16 2 0 o 24) 0)))
+      (let ((rb (k/buf 16)) (ib (k/buf 16)) (hi (inf-bits)))
+        (k/chk! "band real output" (fx< (p/band-mask z 16 z 16 2 0 one hi 1 rb -1 ib 16 o 24) 0))
+        (k/chk! "band imaginary output" (fx< (p/band-mask z 16 z 16 2 0 one hi 1 rb 16 ib -1 o 24) 0))
+        (k/chk! "band real input" (fx< (p/band-mask z -1 z 16 2 1 one hi 1 rb 16 ib 16 o 24) 0))
+        (k/chk! "band imaginary input" (fx< (p/band-mask z 16 z -1 2 1 one hi 1 rb 16 ib 16 o 24) 0))
+        (k/chk! "band least weight" (fx< (p/band-mask z 16 z 16 2 1 one hi 0 rb 16 ib 16 o 24) 0))
+        (k/chk! "band range output" (fx< (p/band-mask z 16 z 16 2 1 one hi 1 rb 16 ib 16 o -1) 0))))))
+
+;; Packing, matrix and sparse kernels on four pixels, then null operands, bad geometry and lengths of -1.
+(def- check-panels () -> bool !ffi
+  (k/scope
+    (let ((g (k/i64s (list 1 1 1 4 1 1 1 1 1 0 0))) (nf (k/i64s (list 0 -1 0 -1))) (x (k/f32s (list 1.0 2.0 3.0 4.0)))
+          (u (k/f32s (list 2.0))) (y (k/buf 16)) (b (k/buf 16)))
+      (k/chk! "pack" (and (fx= (p/pack x b g 88 4 0 4 0 1) 0) (f64= (ffi-read-f32 b 12) 4.0)))
+      (k/chk! "gemm" (and (fx= (p/gemm u 1 b 4 y 4 u 1 1 4 1 1) 0) (f64= (ffi-read-f32 y 12) 10.0)))
+      (k/chk! "sparse" (and (fx= (p/sparse x u y g 88 nf 32 1 4 0.0) 0) (f64= (ffi-read-f32 y 12) 8.0)))
+      (k/chk! "gemm null operands" (and (fx< (p/gemm 0 1 b 4 y 4 u 1 1 4 1 1) 0) (fx< (p/gemm u 1 b 4 y 4 0 1 1 4 1 1) 0)))
+      (k/chk! "gemm no rows, pack null image" (and (fx< (p/gemm u 1 b 4 y 4 u 1 0 4 1 1) 0) (fx< (p/pack 0 b g 88 4 0 4 0 1) 0)))
+      (k/chk! "pack length, sparse null output" (and (fx< (p/pack x b g -1 4 0 4 0 1) 0) (fx< (p/sparse x u 0 g 88 nf 32 1 4 0.0) 0)))
+      (k/chk! "sparse box length and width" (and (fx< (p/sparse x u y g 88 nf -1 1 4 0.0) 0) (fx< (p/sparse x u y g 88 nf 32 1 3 0.0) 0)))
+      (k/w! g 6 0)
+      (k/chk! "no filter width" (and (fx< (p/pack x b g 88 4 0 4 0 1) 0) (fx< (p/sparse x u y g 88 nf 32 1 4 0.0) 0))))))
+
+;; Every group in turn. The runner pins the count in the last line.
+(def main () -> i64 (!io !ffi)
+  (check-kernels) (check-window-ranges) (check-subnormal-frames) (check-subnormal-scale) (check-splits) (check-limits)
+  (check-empty-filters) (check-boxes) (check-hostile-plans) (check-hostile-istft) (check-panels)
+  (print (cat "CPU_PR1_UNITS checks=" (str (k/checks))))
+  (pl/check-requests)
+  (print (cat "CPU_PR1_REQUESTS checks=" (str (k/checks))))
+  (ft/check-steps)
+  (print (cat "CPU_PR1_LEAVES_OK checks=" (str (k/checks))))
+  0)

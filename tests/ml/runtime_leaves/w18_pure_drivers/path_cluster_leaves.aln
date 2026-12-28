@@ -1,0 +1,111 @@
+;;; The 21 exports of rt_w10b_path_cluster_leaves_{a,b,c}.aln as the C callers see them: every byte slice is an address and
+;;; a length. The same names serve the unit, reference and fuzz checks of path_cluster_driver.aln.
+
+(module w18_pure_drivers.path_cluster_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (export pg-slab pg-collect pg-unsafe-dir pg-stat-step pg-verdict z-plan z-pool z-slot z-map-rc mig-verb mig-args mig-hdr
+          mig-async mig-state mig-batch rv2-verb rv2-cmd rv2-f32 rv2-alias rv2-launch rv2-gemm
+          verb-of rv2-verb-of tokens parse-mig parse-rv2)
+
+  (extern-c c-pg-slab "w10b_pg_slab_plan" ((a i64) (b i64) (op i64) (h c-ptr) (hn i64) (o c-ptr) (on i64)) -> i64)
+  ;; Plan of slab kind b for a new (a = 0) or an existing slab with header h: three words at o.
+  (def pg-slab ((a int) (b int) (op int) (h int) (hn int) (o int) (on int)) -> int !ffi (c-pg-slab a b op h hn o on))
+  (extern-c c-pg-collect "w10b_pg_collect_committed" ((p c-ptr) (n i64) (skip i64) (o c-ptr) (on i64)) -> i64)
+  ;; Offsets of the committed names of the slab at p. A skip of 1 leaves the names out.
+  (def pg-collect ((p int) (n int) (skip int) (o int) (on int)) -> i64 !ffi (c-pg-collect p n skip o on))
+  (extern-c c-pg-unsafe-dir "w10b_pg_unsafe_dir" ((p c-ptr) (n i64) (at i64) (o c-ptr) (on i64)) -> i64)
+  ;; Parent directory of path p, whose last separator is at.
+  (def pg-unsafe-dir ((p int) (n int) (at int) (o int) (on int)) -> i64 !ffi (c-pg-unsafe-dir p n at o on))
+  (extern-c c-pg-stat-step "w10b_pg_stat_step" ((p c-ptr) (n i64)) -> i64)
+  ;; What seven stat words say about a file.
+  (def pg-stat-step ((p int) (n int)) -> i64 !ffi (c-pg-stat-step p n))
+  (extern-c c-pg-verdict "w10b_pg_commit_verdict" ((flags i64)) -> i64)
+  ;; Outcome of a commit for its status bits.
+  (def pg-verdict ((flags int)) -> i64 !ffi (c-pg-verdict flags))
+  (extern-c c-z-plan "w10b_ptxz_plan_hdr" ((p c-ptr) (n i64) (avail i64) (strict i64) (o c-ptr) (on i64)) -> i64)
+  ;; Plan of the packed-PTX blob header at p: five words at o.
+  (def z-plan ((p int) (n int) (avail int) (strict int) (o int) (on int)) -> i64 !ffi
+    (c-z-plan p n avail strict o on))
+  (extern-c c-z-pool "w10b_ptxz_pool_lookup" ((at i64) (base i64) (size i64) (idx c-ptr) (n i64) (rows i64)) -> i64)
+  ;; Bytes of pool entry at in the pool index idx.
+  (def z-pool ((at int) (base int) (size int) (idx int) (n int) (rows int)) -> i64 !ffi
+    (c-z-pool at base size idx n rows))
+  (extern-c c-z-slot "w10b_ptxz_slot_op"
+    ((name c-ptr) (nn i64) (ks c-ptr) (kn i64) (vs c-ptr) (vn i64) (cap i64) (key i64) (val i64) (add i64)) -> i64)
+  ;; Finds or adds a module slot.
+  (def z-slot ((name int) (nn int) (ks int) (kn int) (vs int) (vn int) (cap int) (key int) (val int) (add int)) -> i64 !ffi
+    (c-z-slot name nn ks kn vs vn cap key val add))
+  (extern-c c-z-map-rc "w10b_ptxz_map_rc" ((rc i64) (got i64) (want i64) (cuda i64)) -> i64)
+  ;; Status of an unpacked module.
+  (def z-map-rc ((rc int) (got int) (want int) (cuda int)) -> int !ffi (c-z-map-rc rc got want cuda))
+  (extern-c c-mig-verb "w10b_mig_classify_verb" ((p c-ptr) (n i64) (argc i64) (batch i64)) -> i64)
+  ;; Number of a migration verb.
+  (def mig-verb ((p int) (n int) (argc int) (batch int)) -> i64 !ffi (c-mig-verb p n argc batch))
+  (extern-c c-mig-args "w10b_mig_parse_args"
+    ((verb i64) (toks c-ptr) (tn i64) (spans c-ptr) (sn i64) (ctx c-ptr) (cn i64) (o c-ptr) (on i64)) -> i64)
+  ;; Parses the arguments of a migration verb.
+  (def mig-args ((verb int) (toks int) (tn int) (spans int) (sn int) (ctx int) (cn int) (o int) (on int)) -> i64 !ffi
+    (c-mig-args verb toks tn spans sn ctx cn o on))
+  (extern-c c-mig-hdr "w10b_mig_fill_hdr" ((p c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)
+  ;; Writes a migration wire header.
+  (def mig-hdr ((p int) (n int) (o int) (on int)) -> i64 !ffi (c-mig-hdr p n o on))
+  (extern-c c-mig-async "w10b_mig_check_async_hdr" ((p c-ptr) (n i64) (batch i64) (slot i64)) -> i64)
+  ;; Whether a posted header is for this batch and slot.
+  (def mig-async ((p int) (n int) (batch int) (slot int)) -> i64 !ffi (c-mig-async p n batch slot))
+  (extern-c c-mig-state "w10b_mig_state_op" ((g c-ptr) (gn i64) (op i64) (a c-ptr) (an i64)) -> i64)
+  ;; State operation op on the migration at g.
+  (def mig-state ((g int) (gn int) (op int) (a int) (an int)) -> i64 !ffi (c-mig-state g gn op a an))
+  (extern-c c-mig-batch "w10b_mig_set_batch_prep" ((p c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)
+  ;; Frame of a batch change.
+  (def mig-batch ((p int) (n int) (o int) (on int)) -> i64 !ffi (c-mig-batch p n o on))
+  (extern-c c-rv2-verb "w10b_rv2_classify_verb" ((p c-ptr) (n i64)) -> i64)
+  ;; Number of a RecSys verb.
+  (def rv2-verb ((p int) (n int)) -> i64 !ffi (c-rv2-verb p n))
+  (extern-c c-rv2-cmd "w10b_rv2_parse_cmd"
+    ((verb i64) (toks c-ptr) (tn i64) (spans c-ptr) (sn i64) (argc i64) (cmd c-ptr) (cn i64) (req c-ptr) (rn i64)) -> i64)
+  ;; Parses the arguments of a RecSys verb.
+  (def rv2-cmd ((verb int) (toks int) (tn int) (spans int) (sn int) (argc int) (cmd int) (cn int) (req int) (rn int)) -> i64 !ffi
+    (c-rv2-cmd verb toks tn spans sn argc cmd cn req rn))
+  (extern-c c-rv2-f32 "w10b_rv2_validate_f32" ((verb i64) (p c-ptr) (n i64)) -> i64)
+  ;; Whether float operands are in range.
+  (def rv2-f32 ((verb int) (p int) (n int)) -> i64 !ffi (c-rv2-f32 verb p n))
+  (extern-c c-rv2-alias "w10b_rv2_mark_aliasing"
+    ((verb i64) (ps c-ptr) (pn i64) (slots i64) (ws c-ptr) (wn i64)) -> i64)
+  ;; Marks result slots that reuse an input.
+  (def rv2-alias ((verb int) (ps int) (pn int) (slots int) (ws int) (wn int)) -> i64 !ffi
+    (c-rv2-alias verb ps pn slots ws wn))
+  (extern-c c-rv2-launch "w10b_rv2_launch_desc"
+    ((verb i64) (cmd c-ptr) (cn i64) (plan c-ptr) (pn i64) (o c-ptr) (on i64)) -> i64)
+  ;; Kernel launches of a verb: seven words each at o.
+  (def rv2-launch ((verb int) (cmd int) (cn int) (plan int) (pn int) (o int) (on int)) -> i64 !ffi
+    (c-rv2-launch verb cmd cn plan pn o on))
+  (extern-c c-rv2-gemm "w10b_rv2_gemm_cfg"
+    ((cmd c-ptr) (cn i64) (plan c-ptr) (pn i64) (step i64) (o c-ptr) (on i64)) -> i64)
+  ;; GEMM configuration for one step.
+  (def rv2-gemm ((cmd int) (cn int) (plan int) (pn int) (step int) (o int) (on int)) -> i64 !ffi
+    (c-rv2-gemm cmd cn plan pn step o on))
+
+  ;; Migration verb number of s with argc arguments, in a batch or not.
+  (def verb-of ((s str) (argc i64) (batch i64)) -> i64 !ffi (mig-verb (k/bytes-of s) (len s) argc batch))
+
+  ;; RecSys verb number of s.
+  (def rv2-verb-of ((s str)) -> i64 !ffi (rv2-verb (k/bytes-of s) (len s)))
+
+  ;; Writes the offset and length of each token from pair i on.
+  (def- spans! ((sp int) (i i64) (pos i64) (toks (list str))) -> int !ffi
+    (if (null toks) sp
+      (progn (k/w32! sp (fx* 2 i) pos)
+             (k/w32! sp (fx+ (fx* 2 i) 1) (len (car toks)))
+             (spans! sp (fx+ i 1) (fx+ pos (len (car toks))) (cdr toks)))))
+
+  ;; The joined token bytes, their number, and a span table of sn bytes whose unused pairs stay undefined.
+  (def tokens ((toks (list str)) (sn i64)) -> (tuple int i64 int) !ffi
+    (let ((s (string-join toks ""))) (vec (k/bytes-of s) (len s) (spans! (k/buf sn) 0 0 toks))))
+
+  ;; Parses the arguments toks of migration verb v for context ctx into the eight words at o.
+  (def parse-mig ((v i64) (toks (list str)) (ctx (list int)) (o int)) -> i64 !ffi
+    (let ((tk (tokens toks 64))) (mig-args v (at tk 0) (at tk 1) (at tk 2) 64 (k/i64s ctx) 80 o 64)))
+
+  ;; Parses the arguments toks of RecSys verb v into the command at cmd and the request at req, sixteen words each.
+  (def parse-rv2 ((v i64) (toks (list str)) (argc i64) (cmd int) (req int)) -> i64 !ffi
+    (let ((tk (tokens toks 192))) (rv2-cmd v (at tk 0) (at tk 1) (at tk 2) 192 argc cmd 128 req 128))))

@@ -1,0 +1,209 @@
+;;; What the pure Alien drivers know about the C structs and functions of ext/ml/alien_ml_rt.c, as names only.
+;;;
+;;; c-source gives the few lines of C that a driver links to the unmodified runtime source: two tables, filled by the C
+;;; compiler from the rows below, so no offset, size or constant is copied by hand, and a function whose type differs
+;;; from its row does not compile. The functions are static in the runtime, so a driver calls them through their address.
+;;; c_abi.aln has the macros that use the tables.
+
+(module w18_pure_drivers.c_rows
+  (export c-source member-index const-index object-index fn-index fn-row hook-row)
+
+  ;; Members the drivers use, each as "type.member". An element [0] stands for the whole array.
+  (def- member-rows () -> (list str)
+    '("RtCudaGraph.in_use" "CublasApi.ws" "CublasApi.ws[0].ptr" "RtLtLeaseCore.spare_graph_ws[0]"
+      "RtLtLeaseCore.live_graph_ws_total" "RtLtLeaseCore.spare_sc_bytes[0]" "RtLtLeaseCore.n_reclaimable_gids"
+      "RtLtLeaseCore.graph_ws[0]" "RtLtLeaseCore.graph_ws[0][0].ws" "RtLtLeaseCore.graph_ws[0][0].scratch"
+      "RtLtLeaseCore.n_graph_ws[0]" "RtLtLeaseCore.total_graph_slots" "RtLtStreamBufs.scratch"
+      "RtLtStreamBufs.workspace" "RtLtStreamBufs.stream" "RtLtTbktState.tbkt_head[0]" "RtLtTbktState.tbkt_mask"
+      "RtLtReapOut.n_spare_ws" "RtLtReapOut.n_sc" "RtLtHeuristic.state" "RtLtHeuristic.workspace_size"
+      "RtLtEntry.key" "RtLtEntry.tune_done" "RtLtEntry.prefer_classic" "RtLtEntry.has_det_algo"
+      "RtLtEntry.det_workspace_size" "RtLtEntry.has_no_workspace_algo" "RtLtEntry.algo" "RtLtEntry.no_workspace_algo"
+      "RtLtEntry.op" "RtLtEntry.used" "RtLtEntry.key.m" "RtLtEntry.key.n" "RtLtEntry.key.k" "RtLtEntry.key.ep"
+      "RtLtEntry.hot_calls" "RtLtEntry.workspace_size" "RtLtEntry.key.dtype" "RtLtSweepState.out_tile"
+      "RtLtSweepState.nt" "RtLtSweepState.ns" "RtLtSweepState.splitk" "RtLtSweepState.swz" "RtLtSweepState.red_mask"
+      "RtLtSweepState.inited" "RtLtSweepState.ti" "RtLtSweepState.g" "RtLtSweepState.si" "RtLtSweepState.sw"
+      "RtLtFamily.algo[0]" "RtLtFamily.have" "RtLtVerbOut.vid" "RtLtVerbOut.v0" "RtLtVerbOut.v1" "RtLtVerbOut.v2"
+      "RtLtVerbOut.v4" "RtLtVerbOut.is_acc" "RtFp8PoolState.n_spare_graph_ws" "RtFp8PoolState.streams[0].sc_bytes"
+      "RtFp8PoolState.graph_scratch[0]" "RtFp8PoolState.graph_sc_bytes[0]" "RtFp8PoolState.graph_ws[0]"
+      "RtFp8PoolState.n_spare_graph_scratch" "RtFp8PoolState.n_streams" "RtFp8PoolState.streams[0].stream"
+      "RtFp8PoolState.streams[0].workspace" "RtFp8PoolState.spare_graph_ws[0]" "RtFp8PoolState.streams[0].scratch"
+      "RtFp8PlanOut.ck_direct" "RtFp8PlanOut.ck_direct.has_bias" "RtFp8PlanOut.ck_direct.has_a_sc"
+      "RtFp8PlanOut.need_tr_a" "RtFp8PlanOut.need_tr_b" "RtFp8PlanOut.tr_a_bytes" "RtFp8PlanOut.tr_b_bytes"
+      "RtFp8PlanOut.scr_direct" "RtFp8PlanOut.acc_bytes" "RtFp8PlanOut.a_f32_bytes" "RtFp8PlanOut.b_f32_bytes"
+      "RtFp8PlanOut.scr_hw_f32" "RtFp8PlanOut.scr_fallback" "RtFp8PlanReq.m" "RtFp4LtEntry.key" "RtFp4LtEntry.valid"
+      "RtFp4LtEntry.has_no_ws" "RtLtTokSpan.slen" "RtLtDescGeom.transpose_first" "RtLtDescAttr.attr"
+      "RtLtDescAttr.val" "RtLtDescLay.rows" "RtLtDescLay.cols" "RtLtDescLay.ld" "struct RtCublasLt.event_query"
+      "struct RtCublasLt.matmul" "struct RtCublasLt.lease.graph_ws[0]" "struct RtCublasLt.lease.n_reclaimable_gids"
+      "struct RtCublasLt.spare_transpose[0]" "struct RtCublasLt.spare_transpose[0].scratch"
+      "struct RtCublasLt.lease.graph_ws[0][0].scratch" "struct RtCublasLt.lease.n_graph_ws[0]"
+      "struct RtCublasLt.lease.total_graph_slots" "struct RtCublasLt.lease.spare_sc_bytes[0]"
+      "struct RtCublasLt.heuristic" "struct RtCublasLt.algo_check" "struct RtCublasLt.algo_cfg_set"
+      "struct RtCublasLt.sym.plain_hits" "struct RtCublasLt.lib" "RtState.poisoned" "RtState.cu.cuEventRecord"
+      "RtState.cu.cuEventSynchronize" "RtState.cu.cuEventElapsedTime" "RtState.cu.cuLaunchKernel"
+      "RtState.cublas_calls" "RtState.slots[0]" "RtState.session_dir" "RtState.dir_fd" "RtState.cublaslt"
+      "RtState.deterministic" "RtState.plan_warmup_dry" "RtState.lt_no_stall_cache_state"
+      "RtState.lt_tune_min_hits_cached" "RtState.is_cuda" "RtState.cu.loaded" "RtFp8LtEngine.pool.streams[0]"
+      "RtFp8LtEngine.pool.n_streams" "RtFp8LtEngine.pool.streams[0].stream" "RtFp8LtEngine.pool.streams[0].scratch"
+      "RtFp8LtEngine.pool.streams[0].sc_bytes" "RtLtScratch.bytes" "RtDistGroup.send_fd" "RtDistGroup.recv_fd"
+      "RtDistGroup.is_nccl" "RtDistGroup.nccl_comm" "RtNcclP2pApi.ncclGroupStart" "RtNcclP2pApi.ncclGroupEnd"
+      "RtNcclP2pApi.ncclSend" "RtNcclP2pApi.ncclRecv" "RtNcclP2pApi.ncclCommAbort" "RtFp8GemmDesc.m"
+      "RtFp8GemmDesc.n" "RtFp8GemmDesc.k" "RtFp8GemmDesc.a_dtype" "RtFp8GemmDesc.b_dtype" "RtFp8GemmDesc.d_dtype"
+      "RtFp8GemmDesc.a_ptr" "RtFp8GemmDesc.b_ptr" "RtFp8GemmDesc.d_ptr" "RtFp8GemmDesc.alpha" "RtFp8GemmDesc.trans_a"
+      "RtFp8GemmDesc.trans_b" "RtFp4LtKey.m" "RtFp4LtKey.n" "RtFp4LtKey.k" "RtFp4LtKey.d_cu_dt"
+      "RtFp4LtKey.scale_mode" "RtLtKey.m" "RtLtKey.n" "RtLtKey.k" "RtLtKey.lda" "RtLtKey.ldb" "RtLtKey.ldc"
+      "RtLtKey.dtype" "RtLtKey.ep" "RtLtKey.tf32" "RtLtKey.acc" "RtLtKey.tb" "RtLtKey.ta" "RtFp8CacheKey.m"
+      "RtFp8CacheKey.n" "RtFp8CacheKey.k" "RtFp8CacheKey.a_cu_dt" "RtFp8CacheKey.b_cu_dt" "RtFp8CacheKey.c_cu_dt"
+      "RtFp8CacheKey.d_cu_dt" "RtSlot.is_cuda" "RtSlot.dtype" "RtSlot.dev_ptr" "RtSlot.in_use" "RtSlot.gen"
+      "RtSlot.numel" "RtSlot.nbytes" "RtSlot.alloc_bytes" "RtSlot.host_ptr" "RtFp8ScratchNode.ptr"
+      "RtFp8ScratchNode.bytes"))
+
+  ;; C constants the drivers use.
+  (def- const-rows () -> (list str)
+    '("RT_MAX_CGRAPHS" "RT_CUBLAS_MAX_WORKSPACES" "CUBLAS_COMPUTE_32F" "CUDA_R_16BF" "CUDA_R_32F" "CUDA_R_64F"
+      "CUBLAS_COMPUTE_32F_FAST_TF32" "RT_LT_MAX_GRAPH_STREAMS" "RT_LT_CACHE_SIZE" "RT_LT_FAM_BUCKETS"
+      "RT_FP8_DT_E4M3" "RT_FP8_DT_BF16" "DT_BF16" "RT_LT_BIAS" "RT_LT_NONE" "RT_LT_RELU" "RT_LT_RELU_BIAS"
+      "RT_LT_GELU" "RT_LT_GELU_BIAS" "RT_LT_SILU" "RT_LT_SILU_BIAS" "RT_LT_BGRADB" "RT_LT_DRELU_BGRAD"
+      "RT_SYM_MODE_ON" "RT_SYM_MODE_OFF" "RT_SYM_MODE_AUTO" "RT_FP8_LT_OUTER_VEC_VER" "DT_F32" "RT_LT_RELU_AUX_BIAS"
+      "RT_LT_DESC_AUX_LD" "RT_LT_DESC_BIAS_POINTER" "RT_LT_DESC_AUX_POINTER" "RT_LT_BGRADA" "FE_INVALID"
+      "FE_ALL_EXCEPT" "RT_SYM_STATS_N" "DT_I64" "NAME_MAX + 1" "sizeof(RtCudaGraph)" "sizeof(RtLtAlgo)"
+      "sizeof(RtLtStreamBufs)" "sizeof(RtLtTbktState)" "sizeof(RtLtReapOut)" "sizeof(RtLtEntry)"
+      "sizeof(RtLtHeuristic)" "sizeof(RtLtKey)" "sizeof(RtLtSweepState)" "sizeof(RtLtDescGeom)" "sizeof(RtLtVerbOut)"
+      "sizeof(RtLtDescAttr)" "sizeof(RtLtDescLay)" "sizeof(RtLtFamily)" "sizeof(RtFp8PoolState)"
+      "sizeof(RtFp8GemmDesc)" "sizeof(RtFp8PlanReq)" "sizeof(RtFp8PlanOut)" "sizeof(RtFp4LtKey)"
+      "sizeof(RtFp4LtEntry)" "sizeof(RtLtLeaseCore)" "sizeof(RtLtTokSpan)" "sizeof(RtFp8CacheKey)"
+      "sizeof(struct RtCublasLt)" "sizeof(RtState)" "sizeof(RtSlot)" "sizeof(RtFp8ScratchNode)"
+      "sizeof(RtFp8LtEngine)" "sizeof(RtLtScratch)" "sizeof(RtDistGroup)" "sizeof(RtNcclP2pApi)" "sizeof(RtPathRef)"
+      "sizeof(k_rt_rv2_fns[0])" "sizeof(k_rt_rv2_fns)" "sizeof(CudaApi)"))
+
+  ;; Objects of the runtime whose address a driver needs.
+  (def- object-rows () -> (list str) '("&g_nccl_p2p" "k_rt_rv2_fns"))
+
+  ;; Functions of the runtime: name, result and parameters. The compiler checks each row against the function.
+  (def- fn-rows () -> (list any)
+    '(("rt_pg_resolve" "bool" ("const RtState *" "const char *" "bool" "RtPathRef *" "const char **" "const char **"))
+      ("rt_pg_create_tmp" "int" ("const RtPathRef *" "unsigned long long" "char *" "size_t"))
+      ("rt_pg_commit_tmp" "bool" ("const RtPathRef *" "const char *" "const char **"))
+      ("rt_pg_release" "void" ("RtPathRef *")) ("rt_pg_session_count" "size_t" ()) ("rt_pg_cleanup_session" "void" ("RtState *"))
+      ("rt_mig_try_dispatch" "int"
+       ("RtState *" "const char *" "char **" "int" "char *" "size_t" "char *" "char *" "size_t"))
+      ("rt_cuda_recsys_v2_try_dispatch" "int"
+       ("RtState *" "const char *" "char **" "int" "char *" "size_t" "char *" "char *" "size_t"))
+      ("rt_mig_cleanup" "void" ("RtState *"))
+      ("rt_mig_nccl_xfer" "bool"
+       ("RtDistGroup *" "bool" "CUdeviceptr" "size_t" "int" "const char *" "char *" "char *" "size_t"))
+      ("rt_lt_ep_forward" "bool" ("RtLtEpilogue")) ("rt_lt_monotonic_ns" "uint64_t" ())
+      ("rt_lt_wait_event" "bool" ("RtState *" "CUevent" "uint64_t")) ("rt_lt_should_tune_now" "bool" ("RtState *" "bool"))
+      ("rt_lt_parse_handle_off" "bool" ("const char *" "uint64_t *" "int64_t *" "bool *"))
+      ("rt_lt_pack_tok_spans" "uint32_t" ("char **" "int" "int" "uint8_t *" "size_t" "RtLtTokSpan *"))
+      ("rt_fp4_parse_toks" "bool" ("char **" "int" "uint64_t" "int64_t *"))
+      ("rt_lt_query" "cublasStatus_t"
+       ("struct RtCublasLt *" "const RtLtEntry *" "RtLtPreference" "int" "RtLtHeuristic *" "int *"))
+      ("rt_lt_algo_sweep" "void"
+       ("RtState *" "const RtLtStreamBufs *" "const RtLtEntry *" "const RtSlot *" "const RtSlot *" "const RtSlot *" "void *"
+        "size_t" "uint64_t" "uint64_t" "RtLtHeuristic *" "float *"))
+      ("rt_cublaslt_drain_reclaimable" "void" ("RtState *")) ("rt_cublaslt_reap_one_gid" "void" ("RtState *" "int"))
+      ("rt_cublaslt_try_dispatch" "int" ("RtState *" "const char *" "char **" "int" "char *" "char *" "size_t"))
+      ("rt_make_handle" "uint64_t" ("int" "uint64_t"))
+      ("rt_fp8_alloc_prep_nt" "bool"
+       ("RtState *" "RtFp8LtEngine *" "CUstream" "RtFp8StreamSlot *" "const RtFp8GemmDesc *" "const RtFp8PlanOut *" "int"
+        "uint64_t *" "bool" "uint64_t" "CUdeviceptr *" "CUdeviceptr *" "CUdeviceptr *" "char *" "char *" "size_t"))
+      ("alien_time_candidate" "float"
+       ("RtState *" "const RtLtStreamBufs *" "const RtLtEntry *" "RtSlot *const *" "const RtLtHeuristic *" "CUevent" "CUevent"))
+      ("alien_exec_launch" "int"
+       ("RtState *" "const RtLtStreamBufs *" "const RtLtEntry *" "const RtLtKey *" "RtSlot *const *" "bool *" "char *" "char *"
+        "size_t"))))
+
+  ;; C callers for the two functions that a call through a pointer cannot reach: one has more than 16 parameters and the
+  ;; other takes a struct by value, which each machine passes in its own way.
+  (def- caller-c () -> str
+    (cat "static float alien_time_candidate(RtState *s, const RtLtStreamBufs *b, const RtLtEntry *e, RtSlot *const *x, "
+         "const RtLtHeuristic *h, CUevent start, CUevent stop) {\n"
+         "    return rt_lt_time_cand(s, b, e, x[0], x[1], NULL, x[2], 0.0f, h, start, stop, 0, 1, 1, INFINITY, 0, true);\n}\n"
+         "static int alien_exec_launch(RtState *s, const RtLtStreamBufs *b, const RtLtEntry *e, const RtLtKey *k, RtSlot *const *x, "
+         "bool *launched, char *code, char *msg, size_t n) {\n"
+         "    return rt_lt_exec_launch(s, b, e, *k, x[0], x[1], x[2], x[3], NULL, NULL, NULL, launched, code, msg, n);\n}\n"))
+
+  ;; Functions of rt_ptx_codec.h, which only a build that includes that header first has.
+  (def- codec-rows () -> (list any) '(("rt_ptxz_blob_size" "size_t" ("const void *"))))
+
+  ;; All functions, those of the codec last.
+  (def- all-fns () -> (list any) (append (fn-rows) (codec-rows)))
+
+  ;; Function pointers in C structs that a driver replaces: "type.member", result and parameters.
+  (def- hook-rows () -> (list any)
+    '(("RtNcclP2pApi.ncclGroupStart" "ncclResult_t" ()) ("RtNcclP2pApi.ncclGroupEnd" "ncclResult_t" ())
+      ("RtNcclP2pApi.ncclSend" "ncclResult_t"
+       ("const void *" "size_t" "ncclDataType_t" "int" "ncclComm_t" "CUstream"))
+      ("RtNcclP2pApi.ncclRecv" "ncclResult_t" ("void *" "size_t" "ncclDataType_t" "int" "ncclComm_t" "CUstream"))
+      ("RtNcclP2pApi.ncclCommAbort" "ncclResult_t" ("ncclComm_t"))
+      ("RtState.cu.cuEventRecord" "CUresult" ("CUevent" "CUstream")) ("RtState.cu.cuEventSynchronize" "CUresult" ("CUevent"))
+      ("RtState.cu.cuEventElapsedTime" "CUresult" ("float *" "CUevent" "CUevent"))
+      ("RtState.cu.cuLaunchKernel" "CUresult"
+       ("CUfunction" "unsigned" "unsigned" "unsigned" "unsigned" "unsigned" "unsigned" "unsigned" "CUstream" "void **" "void **"))
+      ("struct RtCublasLt.event_query" "CUresult" ("CUevent"))
+      ("struct RtCublasLt.matmul" "cublasStatus_t"
+       ("RtLtHandle" "RtLtOp" "const void *" "const void *" "RtLtLayout" "const void *" "RtLtLayout" "const void *" "const void *"
+        "RtLtLayout" "void *" "RtLtLayout" "const RtLtAlgo *" "void *" "size_t" "CUstream"))
+      ("struct RtCublasLt.heuristic" "cublasStatus_t"
+       ("RtLtHandle" "RtLtOp" "RtLtLayout" "RtLtLayout" "RtLtLayout" "RtLtLayout" "RtLtPreference" "int" "RtLtHeuristic *" "int *"))
+      ("struct RtCublasLt.algo_check" "cublasStatus_t"
+       ("RtLtHandle" "RtLtOp" "RtLtLayout" "RtLtLayout" "RtLtLayout" "RtLtLayout" "const RtLtAlgo *" "RtLtHeuristic *"))
+      ("struct RtCublasLt.algo_cfg_set" "cublasStatus_t" ("RtLtAlgo *" "int" "const void *" "size_t"))))
+
+  ;; Position of the "." that ends the type in "type.member".
+  (def- dot-at ((s str) (i i64)) -> i64
+    (cond ((fx>= i (len s)) (error (cat "c_abi: no member in " s))) ((fx= (byte s i) 46) i) (t (dot-at s (fx+ i 1)))))
+
+  ;; The two table words of a member: its offset and its size.
+  (def- member-c ((s str)) -> str
+    (let* ((d (dot-at s 0)) (ty (sub s 0 d)) (m (sub s (fx+ d 1) (len s))))
+      (cat "offsetof(" ty ", " m "), sizeof(((" ty " *)0)->" m "), ")))
+
+  ;; The C function pointer type for a result and parameters.
+  (def- pointer-c ((ret str) (params (list str))) -> str
+    (cat ret " (*)(" (if (null params) "void" (string-join params ", ")) ")"))
+
+  ;; Applies f to each row and joins the results.
+  (def- joined ((f (fn (any) str)) (rows (list any))) -> str
+    (if (null rows) "" (cat (f (car rows)) (joined f (cdr rows)))))
+
+  ;; The C file for a driver: the runtime source, the tables and the check of the hook types. codec tells whether the
+  ;; build includes rt_ptx_codec.h.
+  (def c-source ((codec bool)) -> str
+    (cat "#include \"alien_ml_rt.c\"\n#include <fenv.h>\n" (caller-c)
+         (joined (lambda ((r any)) -> str
+                   (cat "_Static_assert(__builtin_types_compatible_p(__typeof__(((" (sub (car r) 0 (dot-at (car r) 0)) " *)0)->"
+                        (sub (car r) (fx+ (dot-at (car r) 0) 1) (len (car r))) "), " (pointer-c (nth 1 r) (nth 2 r)) "), \"hook\");\n"))
+                 (hook-rows))
+         "long long alien_c_word(int i) { static const long long w[] = {" (joined (lambda ((s any)) -> str (member-c s)) (member-rows))
+         (joined (lambda ((s any)) -> str (cat "(long long)(" s "), ")) (const-rows)) "0}; return w[i]; }\n"
+         "void *alien_c_entry(int i) { void *const p[] = {"
+         (joined (lambda ((s any)) -> str (cat "(void *)(" s "), ")) (object-rows))
+         (joined (lambda ((r any)) -> str (cat "(void *)(" (pointer-c (nth 1 r) (nth 2 r)) "){" (car r) "}, "))
+                 (if codec (all-fns) (fn-rows)))
+         "0}; return p[i]; }\n"))
+
+  ;; Index of s in xs.
+  (def- index-of ((s any) (xs (list any)) (i i64)) -> i64
+    (cond
+      ((null xs) (error (cat "c_abi: no row for " (str s))))
+      ((equal (if (pairp (car xs)) (car (car xs)) (car xs)) s) i)
+      (t (index-of s (cdr xs) (fx+ i 1)))))
+
+  ;; Table index of the offset of member s. Its size follows.
+  (def member-index ((s any)) -> i64 (fx* 2 (index-of s (member-rows) 0)))
+
+  ;; Table index of constant s.
+  (def const-index ((s any)) -> i64 (fx+ (fx* 2 (len (member-rows))) (index-of s (const-rows) 0)))
+
+  ;; Table index of the address of object s.
+  (def object-index ((s any)) -> i64 (index-of s (object-rows) 0))
+
+  ;; Table index of the address of function s.
+  (def fn-index ((s any)) -> i64 (fx+ (len (object-rows)) (index-of s (all-fns) 0)))
+
+  ;; The row of function s.
+  (def fn-row ((s any)) -> any (nth (index-of s (all-fns) 0) (all-fns)))
+
+  ;; The row of hook s.
+  (def hook-row ((s any)) -> any (nth (index-of s (hook-rows) 0) (hook-rows))))

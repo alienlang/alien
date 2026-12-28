@@ -1,0 +1,267 @@
+;;; Buffers, checks and random numbers for the pure Alien drivers of the freestanding ML leaves.
+;;;
+;;; Every buffer is a malloc block of its own with exactly the size the leaf is told, so Valgrind sees an access one byte
+;;; past it. A block from buf holds undefined bytes until someone writes them, so reading what a leaf forgot to store is
+;;; an error under Valgrind too. zbuf gives zeros, for inputs only.
+
+(module w18_pure_drivers.driver_kit
+  (export chk! checks hook-chk! tally tally! size claiming given take-back! buf zbuf dirty i64s u32s i32s f32s f64s
+          bytes-of cstr scope live-blocks drop-to each each-of times count-up listing size-of low32 low8
+          signed32 w w! f64! f32! wfx w32 w32! i32-at same-words? same-bytes? filled? fill-byte! copy!
+          cstr-at imin imax u64max two31 two32 seed64! next64 next-i64 below64 fill64! seed32! next32
+          dbl-true-min inf nan finite? nan? magnitude)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
+  (extern-c c-exit "_exit" ((status i32)) -> void)
+  (extern-c k-tally "kit_tally" ((i i64) (n i64)) -> i64)
+  (extern-c k-tally-set "kit_tally_set" ((i i64) (v i64)) -> i64)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c k-checks "kit_checks" ((n i64)) -> i64)
+  (extern-c k-seed64 "kit_seed64" ((v u64)) -> i64)
+  (extern-c k-next64 "kit_next64" () -> u64)
+  (extern-c k-below64 "kit_below64" ((n i64)) -> i64)
+  (extern-c k-fill64 "kit_fill64" ((p c-ptr) (n i64)) -> i64)
+  (extern-c k-seed32 "kit_seed32" ((v i64)) -> i64)
+  (extern-c k-next32 "kit_next32" ((mul i64) (add i64)) -> i64)
+  (extern-c k-push "kit_push" ((p c-ptr) (n i64)) -> i64)
+  (extern-c k-known "kit_known" ((p c-ptr)) -> i64)
+  (extern-c k-size "kit_size" ((p c-ptr)) -> i64)
+  (extern-c k-pop "kit_pop" ((keep i64)) -> c-ptr)
+  (extern-c k-live "kit_live" () -> i64)
+
+  ;; Counts one check and stops the driver when it failed.
+  (def chk! ((msg str) (ok bool)) -> bool !ffi
+    (k-checks 1)
+    (if ok t (error (cat "driver check failed: " msg))))
+
+  ;; Counts one check of a function that C calls. An error would only become its result there, so a failure ends the
+  ;; process, with status 97.
+  (def hook-chk! ((msg str) (ok bool)) -> bool !ffi
+    (k-checks 1)
+    (if ok t (progn (c-write 2 (cat "driver check failed in a callback: " msg "\n") (fx+ (len msg) 36)) (c-exit 97) nil)))
+
+  ;; Tally i, a number that callbacks from C can reach too.
+  (def tally ((i i64)) -> int !ffi (k-tally i 0))
+
+  ;; Sets tally i to v and returns v.
+  (def tally! ((i i64) (v int)) -> int !ffi (progn (k-tally-set i v) v))
+
+  ;; How many checks have run.
+  (def checks () -> i64 !ffi (k-checks 0))
+
+  ;; Remembers a new block of n bytes for the scope that made it.
+  (def- keep ((p int) (n int)) -> int !ffi
+    (if (or (= p 0) (fx< (k-push p n) 0)) (error "driver_kit: out of memory or blocks") p))
+
+  ;; Bytes of the block p, which must be one of these, or 0 for a null pointer.
+  (def size ((p int)) -> int !ffi
+    (cond ((= p 0) 0) ((fx= (k-known p) 0) (error "driver_kit: size of a foreign block")) (t (k-size p))))
+
+  ;; A block that claims n bytes, for hostile lengths: random bytes, and none at all when n is negative.
+  (def claiming ((n int)) -> int !ffi (let ((b (size-of n))) (fill64! (keep (c-malloc b) n) b)))
+
+  ;; n zeroed bytes that the code under test will free.
+  (def given ((n i64)) -> int !ffi (let ((p (c-calloc 1 n))) (if (= p 0) (error "driver_kit: out of memory") p)))
+
+  ;; Frees a given block that the code under test handed back.
+  (def take-back! ((p int)) -> i64 !ffi (progn (c-free p) 0))
+
+  ;; A block of n bytes whose contents are undefined. A block of no bytes still has an address.
+  (def buf ((n i64)) -> int !ffi (keep (c-malloc n) n))
+
+  ;; A block of n zeros.
+  (def zbuf ((n i64)) -> int !ffi (keep (c-calloc 1 n) n))
+
+  ;; A block of n defined bytes v, for checks that a leaf leaves a buffer alone.
+  (def dirty ((n i64) (v i64)) -> int !ffi (fill-byte! (buf n) v n))
+
+  ;; Sets n bytes at p to v and returns p.
+  (def fill-byte! ((p int) (v i64) (n i64)) -> int !ffi (progn (if (fx> n 0) (ffi-memset p v n) nil) p))
+
+  ;; How many blocks are in use.
+  (def live-blocks () -> i64 !ffi (k-live))
+
+  ;; Frees every block made since the scope began.
+  (def drop-to ((keep i64)) -> i64 !ffi
+    (let ((p (k-pop keep))) (if (= p 0) 0 (progn (c-free p) (drop-to keep)))))
+
+  ;; (scope body ...): runs the body and frees the buffers it made. An error ends the driver, so it frees nothing then.
+  (defmacro scope (&rest body)
+    `(let* ((mark# (live-blocks)) (r# (progn ,@body))) (drop-to mark#) r#))
+
+  ;; Calls f on each element of xs in order.
+  (def each-of ((f (fn (any) any !ffi)) (xs (list any))) -> bool !ffi
+    (if (null xs) t (progn (f (car xs)) (each-of f (cdr xs)))))
+
+  ;; (each (x xs) body ...): runs the body for every element of xs.
+  (defmacro each (bind &rest body)
+    `(each-of (lambda (,(car bind)) ,@body) ,(car (cdr bind))))
+
+  ;; Calls f on i to n - 1 in order.
+  (def count-up ((f (fn (i64) any !ffi)) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n) t (progn (f i) (count-up f (fx+ i 1) n))))
+
+  ;; (times (i from to) body ...): runs the body for i from one number up to, but not including, another.
+  (defmacro times (bind &rest body)
+    `(count-up (lambda ((,(car bind) i64)) -> any ,@body) ,(car (cdr bind)) ,(car (cdr (cdr bind)))))
+
+  ;; The list of (f i) for i from k to n - 1.
+  (def- listing-from ((f (fn (i64) any !ffi)) (k i64) (n i64) (acc (list any))) -> (list any) !ffi
+    (if (fx>= k n) (reverse acc) (listing-from f (fx+ k 1) n (cons (f k) acc))))
+
+  ;; The list of (f 0) to (f (n - 1)), made in that order.
+  (def listing ((f (fn (i64) any !ffi)) (n i64)) -> (list any) !ffi (listing-from f 0 n nil))
+
+  ;; Bytes to allocate for a slice that claims n: none when n is negative or no real size.
+  (def size-of ((n int)) -> i64 (if (and (> n 0) (< n 1048576)) (low32 n) 0))
+
+  ;; Low 32 bits of a 64-bit word, unsigned.
+  (def low32 ((v int)) -> i64 (mod (if (< v 0) (+ v 18446744073709551616) v) 4294967296))
+
+  ;; Low 8 bits of a 64-bit word.
+  (def low8 ((v int)) -> i64 (fxand (low32 v) 255))
+
+  ;; Low 32 bits of a 64-bit word as C's int32_t.
+  (def signed32 ((v int)) -> i64 (let ((u (low32 v))) (if (fx< u 2147483648) u (fx- u 4294967296))))
+
+  ;; Stores the 64-bit words vs from word i on.
+  (def- put-words! ((p int) (i i64) (vs (list int))) -> int !ffi
+    (if (null vs) p (progn (w! p i (car vs)) (put-words! p (fx+ i 1) (cdr vs)))))
+
+  ;; A block that holds exactly the 64-bit words vs.
+  (def i64s ((vs (list int))) -> int !ffi (put-words! (buf (fx* 8 (len vs))) 0 vs))
+
+  ;; Stores the 32-bit words vs from word i on.
+  (def- put-u32s! ((p int) (i i64) (vs (list i64))) -> int !ffi
+    (if (null vs) p (progn (w32! p i (car vs)) (put-u32s! p (fx+ i 1) (cdr vs)))))
+
+  ;; A block that holds exactly the unsigned 32-bit words vs.
+  (def u32s ((vs (list i64))) -> int !ffi (put-u32s! (buf (fx* 4 (len vs))) 0 vs))
+
+  ;; Stores the signed 32-bit words vs from word i on.
+  (def- put-i32s! ((p int) (i i64) (vs (list i64))) -> int !ffi
+    (if (null vs) p (progn (ffi-write-i32 p (fx* 4 i) (car vs)) (put-i32s! p (fx+ i 1) (cdr vs)))))
+
+  ;; A block that holds exactly the signed 32-bit words vs.
+  (def i32s ((vs (list i64))) -> int !ffi (put-i32s! (buf (fx* 4 (len vs))) 0 vs))
+
+  ;; Stores the floats vs from element i on.
+  (def- put-f32s! ((p int) (i i64) (vs (list f64))) -> int !ffi
+    (if (null vs) p (progn (f32! p i (car vs)) (put-f32s! p (fx+ i 1) (cdr vs)))))
+
+  ;; A block that holds exactly the floats vs.
+  (def f32s ((vs (list f64))) -> int !ffi (put-f32s! (buf (fx* 4 (len vs))) 0 vs))
+
+  ;; Stores the doubles vs from element i on.
+  (def- put-f64s! ((p int) (i i64) (vs (list f64))) -> int !ffi
+    (if (null vs) p (progn (f64! p i (car vs)) (put-f64s! p (fx+ i 1) (cdr vs)))))
+
+  ;; A block that holds exactly the doubles vs.
+  (def f64s ((vs (list f64))) -> int !ffi (put-f64s! (buf (fx* 8 (len vs))) 0 vs))
+
+  ;; A block that holds exactly the bytes of s.
+  (def bytes-of ((s str)) -> int !ffi
+    (let ((p (buf (len s)))) (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) nil) p))
+
+  ;; A block that holds s and its terminator.
+  (def cstr ((s str)) -> int !ffi
+    (let ((p (buf (fx+ (len s) 1))))
+      (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) nil)
+      (ffi-write-u8 p (len s) 0)
+      p))
+
+  ;; 64-bit word i of p with all its bits. Compare it with =, not with fx=.
+  (def w ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (fx* 8 i)))
+
+  ;; Stores a signed or unsigned 64-bit word.
+  (def w! ((p int) (i i64) (v int)) -> i64 !ffi
+    (if (< v 9223372036854775808) (ffi-write-i64 p (fx* 8 i) v) (ffi-write-u64 p (fx* 8 i) v))
+    0)
+
+  ;; 64-bit word i of p as a small number, which it must be.
+  (def wfx ((p int) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* 8 i)))
+
+  ;; Unsigned 32-bit word i of p.
+  (def w32 ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* 4 i)))
+
+  ;; Stores an unsigned 32-bit word.
+  (def w32! ((p int) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 p (fx* 4 i) v) 0))
+
+  ;; Signed 32-bit word i of p.
+  (def i32-at ((p int) (i i64)) -> i64 !ffi (ffi-read-i32 p (fx* 4 i)))
+
+  ;; Stores double i of p.
+  (def f64! ((p int) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 p (fx* 8 i) v) 0))
+
+  ;; Stores float i of p.
+  (def f32! ((p int) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* 4 i) v) 0))
+
+  ;; Whether p holds the 64-bit words vs from word i on.
+  (def- words-from? ((p int) (i i64) (vs (list int))) -> bool !ffi
+    (or (null vs) (and (= (w p i) (car vs)) (words-from? p (fx+ i 1) (cdr vs)))))
+
+  ;; Whether p starts with the 64-bit words vs.
+  (def same-words? ((p int) (vs (list int))) -> bool !ffi (words-from? p 0 vs))
+
+  ;; Whether the n bytes at a and b are equal.
+  (def same-bytes? ((a int) (b int) (n i64)) -> bool !ffi (or (fx<= n 0) (fx= (c-memcmp a b n) 0)))
+
+  ;; Whether bytes i to n - 1 of p are all v.
+  (def filled? ((p int) (v i64) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i n) (and (fx= (ffi-read-u8 p i) v) (filled? p v (fx+ i 1) n))))
+
+  ;; Copies n bytes and returns the destination.
+  (def copy! ((to int) (from int) (n i64)) -> int !ffi (progn (if (fx> n 0) (ffi-memcpy to from n) nil) to))
+
+  ;; The C string at p, at most n bytes long.
+  (def cstr-at ((p int) (n i64)) -> str !ffi (let ((s (ffi-read-cstr p n))) (if (null s) "" s)))
+
+  ;; Limits of C's integer types.
+  (def imin () -> int -9223372036854775808)
+  ;; INT64_MAX.
+  (def imax () -> int 9223372036854775807)
+  ;; UINT64_MAX.
+  (def u64max () -> int 18446744073709551615)
+  ;; 2^31.
+  (def two31 () -> i64 2147483648)
+  ;; 2^32.
+  (def two32 () -> i64 4294967296)
+
+  ;; Seeds the xorshift64 generator.
+  (def seed64! ((v int)) -> i64 !ffi (k-seed64 v))
+
+  ;; Next xorshift64 word, unsigned.
+  (def next64 () -> int !ffi (k-next64))
+
+  ;; Next xorshift64 word, signed.
+  (def next-i64 () -> int !ffi (let ((v (k-next64))) (if (< v 9223372036854775808) v (- v 18446744073709551616))))
+
+  ;; Next xorshift64 word modulo n.
+  (def below64 ((n i64)) -> i64 !ffi (k-below64 n))
+
+  ;; Fills n bytes at p with random bytes and returns p.
+  (def fill64! ((p int) (n i64)) -> int !ffi (progn (k-fill64 p n) p))
+
+  ;; Seeds the 32-bit linear congruential generator.
+  (def seed32! ((v i64)) -> i64 !ffi (k-seed32 v))
+
+  ;; Next state of that generator, times mul plus add.
+  (def next32 ((mul i64) (add i64)) -> i64 !ffi (k-next32 mul add))
+
+  ;; Smallest subnormal double.
+  (def dbl-true-min () -> f64 (bits->f64 1))
+  ;; Positive infinity.
+  (def inf () -> f64 (bits->f64 9218868437227405312))
+  ;; A quiet NaN.
+  (def nan () -> f64 (bits->f64 9221120237041090560))
+
+  ;; Absolute value of x.
+  (def magnitude ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Whether x is a NaN.
+  (def nan? ((x f64)) -> bool (not (f64= x x)))
+  ;; Whether x is neither infinite nor a NaN.
+  (def finite? ((x f64)) -> bool (f64= (- x x) 0.0)))

@@ -1,0 +1,280 @@
+;;; The C code of ext/ml/alien_ml_rt.c around the cuBLAS leaves, with Alien functions for the CUDA and cuBLASLt drivers:
+;;; waits and timings, scratch at the end of the address space, reclaimed graphs, clamped driver counts, the retry without
+;;; workspace, and wire lines through the verb dispatcher.
+;;;
+;;; Tallies that the callbacks share: 0 count the driver reports, 1 capacity it was given, 2 algorithms made, 3 products
+;;; run, 4 and 5 their statuses, 6 kernels launched, and from 10 on five words per product: algorithm, workspace, its
+;;; bytes, the factor beta and the accumulator operand.
+
+(module w18_pure_drivers.cublas_runtime
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w18_pure_drivers.c_abi :as c)
+  (import w18_pure_drivers.cublas_leaves :as l)
+  (import w18_pure_drivers.cublas_oracles :only (argv))
+  (export check-runtime)
+
+  (extern-c c-clear "feclearexcept" ((mask i32)) -> i32)
+  (extern-c c-raised "fetestexcept" ((mask i32)) -> i32)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-ptr)) -> c-ptr)
+
+  ;; A session with a cuBLASLt handle, as (session . handle).
+  (def- session () -> (pair int int) !ffi
+    (let* ((lt (c/c-make "struct RtCublasLt")) (st (c/c-make "RtState" "cublaslt" lt))) (cons st lt)))
+
+  ;; An event query that reports a lost device.
+  (def- on-query-lost ((_ev int)) -> i64 !ffi 700)
+  ;; Records an event.
+  (def- on-record ((_ev int) (_stream int)) -> i64 !ffi 0)
+  ;; Waits for an event.
+  (def- on-synchronize ((_ev int)) -> i64 !ffi 0)
+  ;; Reports a quiet NaN as the time between two events.
+  (def- on-elapsed ((ms int) (_a int) (_b int)) -> i64 !ffi (progn (ffi-write-i32 ms 0 2143289344) 0))
+  ;; A product that always works.
+  (def- on-matmul ((_h int) (_op int) (_alpha int) (_a int) (_la int) (_b int) (_lb int) (_beta int) (_c int) (_lc int) (_d int) (_ld int)
+                   (_algo int) (_ws int) (_n int) (_stream int)) -> i64 !ffi 0)
+
+  ;; A wait that meets a lost device poisons the session. A candidate whose time is NaN counts as infinitely slow, and
+  ;; the comparison raises no invalid operation.
+  (def- check-waits () -> bool !ffi
+    (let* ((s (session)) (st (car s)) (lt (cdr s)))
+      (c/c-set! lt "struct RtCublasLt.event_query" (c/c-callback "struct RtCublasLt.event_query" on-query-lost))
+      (k/chk! "lost device poisons the session"
+        (and (not (c/c-call "rt_lt_wait_event" st 1 (+ (c/c-call "rt_lt_monotonic_ns") 50000000))) (= (c/c-get st "RtState.poisoned") 1)))
+      (c/c-fill! st "RtState" "poisoned" 0 "cu.cuEventRecord" (c/c-callback "RtState.cu.cuEventRecord" on-record)
+                 "cu.cuEventSynchronize" (c/c-callback "RtState.cu.cuEventSynchronize" on-synchronize)
+                 "cu.cuEventElapsedTime" (c/c-callback "RtState.cu.cuEventElapsedTime" on-elapsed))
+      (c/c-fill! lt "struct RtCublasLt" "event_query" 0 "matmul" (c/c-callback "struct RtCublasLt.matmul" on-matmul))
+      (let* ((f32 (c/c-const "DT_F32")) (e (c/c-make "RtLtEntry" "key.m" 16 "key.n" 16 "key.k" 16 "key.dtype" f32))
+             (slot (lambda () -> int (c/c-make "RtSlot" "is_cuda" 1 "dtype" f32 "dev_ptr" 4096)))
+             (slots (k/i64s (list (slot) (slot) (slot)))) (invalid (c/c-const "FE_INVALID")))
+        (c-clear (c/c-const "FE_ALL_EXCEPT"))
+        (let ((ms (c/c-call "alien_time_candidate" st (c/c-make "RtLtStreamBufs") e slots (c/c-make "RtLtHeuristic") 1 2)))
+          (k/chk! "NaN time" (and (f64= ms (k/inf)) (fx= (c-raised invalid) 0)))))))
+
+  ;; Counts kernel launches.
+  (def- on-launch ((_f int) (_gx i64) (_gy i64) (_gz i64) (_bx i64) (_by i64) (_bz i64) (_shared i64) (_stream int) (_args int) (_extra int))
+      -> i64 !ffi
+    (k/tally! 6 (+ (k/tally 6) 1))
+    0)
+
+  ;; Scratch 256 bytes before the end of the address space cannot hold any part of a plan. The leaf refuses each path, and
+  ;; the runtime reports it before it launches a transpose.
+  (def- check-wrapping-scratch () -> bool !ffi
+    (let* ((plan (c/c-make "RtFp8PlanOut" "need_tr_a" 1 "need_tr_b" 1 "tr_a_bytes" 4096 "tr_b_bytes" 4096 "scr_direct" 8192 "acc_bytes" 16384
+                           "a_f32_bytes" 16384 "b_f32_bytes" 16384 "scr_hw_f32" 24576 "scr_fallback" 57344))
+           (end 18446744073709551360) (node (c/c-make "RtFp8ScratchNode" "ptr" end "bytes" 65536))
+           (eng (c/c-make "RtFp8LtEngine" "pool.n_streams" 1 "pool.streams[0].stream" 1 "pool.streams[0].scratch" node
+                          "pool.streams[0].sc_bytes" 65536))
+           (st (c/c-make "RtState" "cu.cuLaunchKernel" (c/c-callback "RtState.cu.cuLaunchKernel" on-launch)))
+           (desc (c/c-make "RtFp8GemmDesc" "m" 64 "n" 64 "k" 64 "trans_a" 1 "trans_b" 1 "a_ptr" 4096 "b_ptr" 8192 "d_ptr" 12288)))
+      (k/times (path 0 3) (k/chk! "path past the end" (= (l/fp8-path plan path -256 (k/zbuf 32)) 0)))
+      (k/times (path 0 3)
+        (k/tally! 6 0)
+        (let* ((code (k/zbuf 32)) (msg (k/zbuf 128))
+               (ok (c/c-call "rt_fp8_alloc_prep_nt" st eng 1 (c/c-in eng "RtFp8LtEngine.pool.streams[0]") desc plan path (k/zbuf 32) nil 0
+                             (k/zbuf 8) (k/zbuf 8) (k/zbuf 8) code msg 128)))
+          (k/chk! "refused before a launch"
+            (and (not ok) (equal (k/cstr-at code 32) "OVERFLOW") (= (k/tally 6) 0)))))))
+
+  ;; A scratch buffer of n bytes that the runtime owns.
+  (def- scratch ((n i64)) -> int !ffi (c/c-fill! (k/given (c/c-size "RtLtScratch")) "RtLtScratch" "bytes" n))
+
+  ;; Counts of reclaimable graphs that no table holds are cleared. A dead graph's small scratch must not displace the
+  ;; larger ones of the spare slots, although the table still says that those are empty.
+  (def- check-reclaim () -> bool !ffi
+    (let* ((s (session)) (st (car s)) (lt (cdr s)) (n (c/c-const "RT_LT_MAX_GRAPH_STREAMS"))
+           (row (+ lt (fx* 5 (c/c-width "struct RtCublasLt.lease.graph_ws[0]")))))
+      (k/each (v (list 457 2147483647 -5))
+        (c/c-set! lt "struct RtCublasLt.lease.n_reclaimable_gids" v)
+        (c/c-call "rt_cublaslt_drain_reclaimable" st)
+        (k/chk! "reclaimable count cleared" (= (c/c-get lt "struct RtCublasLt.lease.n_reclaimable_gids") 0)))
+      (k/times (i 0 n)
+        (c/c-set! (+ lt (fx* i (c/c-width "struct RtCublasLt.spare_transpose[0]"))) "struct RtCublasLt.spare_transpose[0].scratch" (scratch 16384)))
+      (c/c-set! row "struct RtCublasLt.lease.graph_ws[0][0].scratch" (scratch 4096))
+      (c/c-set-at! lt "struct RtCublasLt.lease.n_graph_ws[0]" 5 1)
+      (c/c-set! lt "struct RtCublasLt.lease.total_graph_slots" 1)
+      (c/c-call "rt_cublaslt_reap_one_gid" st 5)
+      (k/chk! "spare scratch kept"
+        (and (= (c/c-get-at lt "struct RtCublasLt.lease.spare_sc_bytes[0]" 0) 16384)
+             (= (c/c-get (c/c-get lt "struct RtCublasLt.spare_transpose[0].scratch") "RtLtScratch.bytes") 16384)))
+      (k/times (i 0 n)
+        (k/take-back! (c/c-get (+ lt (fx* i (c/c-width "struct RtCublasLt.spare_transpose[0]"))) "struct RtCublasLt.spare_transpose[0].scratch")))))
+
+  ;; Heuristics: reports the planned count and status.
+  (def- on-heuristic ((_h int) (_op int) (_a int) (_b int) (_c int) (_d int) (_pref int) (cap i64) (_out int) (n int)) -> int !ffi
+    (k/tally! 1 cap)
+    (ffi-write-i32 n 0 (k/tally 0))
+    (k/tally 4))
+  ;; Accepts every algorithm.
+  (def- on-check ((_h int) (_op int) (_a int) (_b int) (_c int) (_d int) (_algo int) (_r int)) -> i64 !ffi 0)
+  ;; Accepts every setting.
+  (def- on-configure ((_algo int) (_id i64) (_v int) (_n int)) -> i64 !ffi 0)
+  ;; Algorithm numbers 1000, 1001 and so on up to the capacity, with the planned count and status.
+  (def- on-ids ((_h int) (_ct i64) (_sc i64) (_a i64) (_b i64) (_c i64) (_d i64) (cap i64) (ids int) (n int)) -> int !ffi
+    (k/tally! 1 cap)
+    (k/times (i 0 cap) (ffi-write-i32 ids (fx* 4 i) (fx+ 1000 i)))
+    (ffi-write-i32 n 0 (k/tally 0))
+    (k/tally 4))
+  ;; Fails to make algorithm id, which must be the next one of the driver's list.
+  (def- on-make ((_h int) (_ct i64) (_sc i64) (_a i64) (_b i64) (_c i64) (_d i64) (id i64) (_out int)) -> i64 !ffi
+    (k/hook-chk! "algorithm inside the list" (and (< (k/tally 2) 64) (= id (+ 1000 (k/tally 2)))))
+    (k/tally! 2 (+ (k/tally 2) 1))
+    7)
+  ;; Knows no capability.
+  (def- on-capability ((_algo int) (_id i64) (_v int) (_n int) (_got int)) -> i64 !ffi 7)
+
+  ;; dlsym of the runtime: the three algorithm functions of cuBLASLt are the ones above, and any other name is looked up.
+  (def- on-dlsym ((lib int) (name int)) -> int !ffi
+    (let ((nm (k/cstr-at name 256)))
+      (cond
+        ((equal nm "cublasLtMatmulAlgoGetIds")
+         (ffi-callback on-ids ((h c-ptr) (ct i32) (sc i32) (a i32) (b i32) (c i32) (d i32) (cap i32) (ids c-ptr) (n c-ptr)) -> i32))
+        ((equal nm "cublasLtMatmulAlgoInit")
+         (ffi-callback on-make ((h c-ptr) (ct i32) (sc i32) (a i32) (b i32) (c i32) (d i32) (id i32) (out c-ptr)) -> i32))
+        ((equal nm "cublasLtMatmulAlgoCapGetAttribute")
+         (ffi-callback on-capability ((algo c-ptr) (id i32) (v c-ptr) (n u64) (got c-ptr)) -> i32))
+        (t (c-dlsym lib name)))))
+  (export-c "alien_test_dlsym" on-dlsym ((lib c-ptr) (name c-ptr)) -> c-ptr)
+
+  ;; n moved into the range from 0 to cap.
+  (def- clamped ((n i64) (cap i64)) -> i64 (cond ((fx< n 0) 0) ((fx> n cap) cap) (t n)))
+
+  ;; A driver may report any count of heuristics and algorithms. Only as many as there is room for are read, and none
+  ;; after an error.
+  (def- check-counts () -> bool !ffi
+    (let* ((s (session)) (st (car s)) (lt (cdr s)) (e (c/c-make "RtLtEntry" "key.m" 16 "key.n" 16 "key.k" 16 "key.dtype" (c/c-const "DT_F32")))
+           (hs (k/zbuf (fx* 4 (c/c-size "RtLtHeuristic")))))
+      (c/c-fill! lt "struct RtCublasLt" "lib" st "heuristic" (c/c-callback "struct RtCublasLt.heuristic" on-heuristic)
+                 "algo_check" (c/c-callback "struct RtCublasLt.algo_check" on-check)
+                 "algo_cfg_set" (c/c-callback "struct RtCublasLt.algo_cfg_set" on-configure))
+      (k/each ((n i64) (list -2147483648 -3 0 2 4 5 70 2147483647))
+        (k/each ((status i64) (list 0 7))
+          (k/tally! 0 n) (k/tally! 1 0) (k/tally! 2 0) (k/tally! 4 status)
+          (let* ((got (k/i32s (list 77))) (rc (c/c-call "rt_lt_query" lt e 0 4 hs got)))
+            (k/chk! "heuristic count" (and (= rc status) (= (k/tally 1) 4) (fx= (k/i32-at got 0) (clamped n 4)))))
+          (c/c-call "rt_lt_algo_sweep" st (c/c-make "RtLtStreamBufs") e 0 0 0 0 0 0 0 hs (k/f32s (list 1.0)))
+          (k/chk! "algorithm count" (and (= (k/tally 1) 64) (= (k/tally 2) (if (fx= status 0) (clamped n 64) 0))))))))
+
+  ;; When a miss is tuned at once: always for a warm-up, never in deterministic mode, and else on a dry run or a first hit
+  ;; unless stalls are forbidden.
+  (def- check-tune-policy () -> bool !ffi
+    (let ((st (car (session))))
+      (k/times (i 0 32)
+        (let ((on (lambda ((m i64)) -> bool (not (fx= (fxand i m) 0)))))
+          (c/c-fill! st "RtState" "deterministic" (fxand (fxshr i 1) 1) "plan_warmup_dry" (fxand (fxshr i 2) 1)
+                     "lt_no_stall_cache_state" (fx+ 1 (fxand (fxshr i 3) 1)) "lt_tune_min_hits_cached" (fx+ 1 (fxshr i 4)))
+          (k/chk! "tuning at once"
+            (eq (c/c-call "rt_lt_should_tune_now" st (fx= (fxand i 1) 1))
+                (and (fx= (fxand i 2) 0) (or (fx= (fxand i 1) 1) (and (fx= (fxand i 8) 0) (or (fx= (fxand i 4) 4) (fx= (fxand i 16) 0)))))))))))
+
+  ;; Records one product and returns its planned status. A second retry fails here.
+  (def- on-recorded ((_h int) (_op int) (_alpha int) (_a int) (_la int) (_b int) (_lb int) (beta int) (acc int) (_lc int) (_d int) (_ld int)
+                     (algo int) (ws int) (n int) (_stream int)) -> int !ffi
+    (let* ((i (k/low8 (k/tally 3))) (at (fx+ 10 (fx* 5 i))))
+      (k/hook-chk! "at most one retry" (fx< i 2))
+      (k/tally! at algo) (k/tally! (fx+ at 1) ws) (k/tally! (fx+ at 2) n)
+      (k/tally! (fx+ at 3) (ffi-read-u32 beta 0)) (k/tally! (fx+ at 4) acc)
+      (k/tally! 3 (fx+ i 1))
+      (k/tally (fx+ 4 i))))
+
+  ;; Checks product i: beta and the accumulator say whether it adds to the third operand.
+  (def- check-operand ((i i64) (acc bool)) -> bool !ffi
+    (k/chk! "accumulator operand"
+      (and (= (k/tally (fx+ 13 (fx* 5 i))) (if acc 1065353216 0)) (= (k/tally (fx+ 14 (fx* 5 i))) (if acc 12288 16384)))))
+
+  ;; One launch: status is what the first product returns, again what a second one would. Only an accumulation that used
+  ;; workspace, is not supported and has a workspace-free algorithm runs again, once.
+  (def- check-launch ((st int) (key int) (slots (list int)) (acc bool) (ws bool) (free bool) (again bool) (status i64)) -> bool !ffi
+    (k/scope
+      (let* ((e (c/c-make "RtLtEntry" "workspace_size" (if ws 4096 0) "has_no_workspace_algo" (if free 1 0))) (code (k/zbuf 64)) (msg (k/zbuf 256))
+             (launched (k/zbuf 1)) (before (c/c-get st "RtState.cublas_calls")) (retry (and (fx= status 15) acc ws free))
+             (ok (if retry again (fx= status 0))))
+        (k/copy! (c/c-in e "RtLtEntry.key") key (c/c-size "RtLtKey"))
+        (k/tally! 3 0) (k/tally! 4 status) (k/tally! 5 (if again 0 7))
+        (let ((rc (c/c-call "alien_exec_launch" st (c/c-make "RtLtStreamBufs" "workspace" 36864) e key
+                            (k/i64s (list (nth 0 slots) (nth 1 slots) (if acc (nth 2 slots) 0) (nth 3 slots))) launched code msg 256)))
+          (k/chk! "products run" (and (= (k/tally 3) (if retry 2 1)) (fx= (ffi-read-u8 launched 0) 1)))
+          (k/chk! "first product"
+            (and (= (k/tally 10) (c/c-in e "RtLtEntry.algo")) (= (k/tally 12) (if ws 4096 0)) (= (k/tally 11) (if ws 36864 0))))
+          (if retry
+            (k/chk! "retry without workspace"
+              (and (= (k/tally 15) (c/c-in e "RtLtEntry.no_workspace_algo")) (= (k/tally 17) 0) (= (k/tally 16) 0)))
+            nil)
+          (check-operand 0 acc)
+          (if retry (check-operand 1 acc) nil)
+          (k/chk! "launch result"
+            (and (= rc (if ok 1 -1)) (= (c/c-get st "RtState.cublas_calls") (+ before (if ok 1 0)))
+                 (or ok (equal (k/cstr-at code 64) "ERR_CUDA"))))))))
+
+  ;; All 64 combinations of operand, workspace, algorithm and driver status.
+  (def- check-retries () -> bool !ffi
+    (let* ((s (session)) (st (car s))
+           (key (c/c-make "RtLtKey" "m" 16 "n" 16 "k" 16 "dtype" (c/c-const "DT_F32") "ep" (c/c-const "RT_LT_NONE")))
+           (slots (list (c/c-make "RtSlot" "dev_ptr" 4096) (c/c-make "RtSlot" "dev_ptr" 8192) (c/c-make "RtSlot" "dev_ptr" 12288)
+                        (c/c-make "RtSlot" "dev_ptr" 16384))))
+      (c/c-set! (cdr s) "struct RtCublasLt.matmul" (c/c-callback "struct RtCublasLt.matmul" on-recorded))
+      (k/times (i 0 64)
+        (check-launch st key slots (fx= (fxand i 1) 1) (fx= (fxand i 2) 2) (fx= (fxand i 4) 4) (fx= (fxand i 8) 8)
+                      (nth (fxshr i 4) (list 0 7 14 15))))))
+
+  ;; Sends the first n of toks through the dispatcher and checks the result, the code and, unless empty, part of the message.
+  (def- wire! ((what str) (st int) (toks (list str)) (n i64) (rc i64) (want str) (part str)) -> bool !ffi
+    (k/scope
+      (let* ((code (k/zbuf 64)) (msg (k/zbuf 256))
+             (got (c/c-call "rt_cublaslt_try_dispatch" st (k/cstr (nth 2 toks)) (argv toks) n code msg 256)))
+        (k/chk! what
+          (and (= got rc) (equal (k/cstr-at code 64) want) (fx>= (string-find (k/cstr-at msg 256) part 0) 0))))))
+
+  ;; toks with token i replaced by s.
+  (def- with-token ((toks (list str)) (i i64) (s str)) -> (list str)
+    (if (fx= i 0) (cons s (cdr toks)) (cons (car toks) (with-token (cdr toks) (fx- i 1) s))))
+
+  ;; The wire line of a product: accumulating or not, prepared or run, for 64 by 32 by 16. The handles h carry offsets, so
+  ;; no neighbouring token can pass for a number, and two more tokens follow the last one that counts.
+  (def- line ((acc bool) (prepare bool) (h (list str))) -> (list str)
+    (append (list "0" "0" (cat (if acc "LT_GEMM_ACC" "LT_GEMM") (if prepare "_PREPARE" "")) "bias" (nth 0 h) (nth 1 h))
+            (append (if acc (list (nth 2 h) (nth 3 h) "0064" "32" "16" "0" "0" (nth 4 h)) (list (nth 3 h) "0064" "32" "16" "0" "0" (nth 4 h) "0"))
+                    (list "x+y" "x+y"))))
+
+  ;; Each line parses on a CPU session and then needs CUDA. With a device but no cuBLASLt every dimension is compared with
+  ;; the slots first. A bad number in any place, a dimension too large and a missing token are all told apart.
+  (def- check-line ((st int) (lt int) (acc bool) (toks (list str))) -> bool !ffi
+    (c/c-fill! st "RtState" "is_cuda" 0 "cu.loaded" 0 "cublaslt" 0)
+    (wire! "wire line without a device" st toks 14 -1 "ERR_UNSUPPORTED" "")
+    (c/c-fill! st "RtState" "is_cuda" 1 "cu.loaded" 1 "cublaslt" lt)
+    (wire! "wire line without cuBLASLt" st toks 14 -1 "ERR_UNSUPPORTED" "unavailable on this driver")
+    (let ((first (if acc 8 7)))
+      (k/times (i first (fx+ first 5)) (wire! "wire line with a bad number" st (with-token toks i "1x") 14 -1 "ERR_PARSE" ""))
+      (wire! "wire line with too many rows" st (with-token toks first "65") 14 -1 "ERR_INVALID_ARG" ""))
+    (wire! "wire line without its last token" st toks 13 -1 "ERR_PARSE" ""))
+
+  ;; Fills slot i of the session with a tensor and returns its handle.
+  (def- slot! ((st int) (i i64) (cuda i64) (dtype i64) (numel int) (nbytes int) (host int) (dev int)) -> str !ffi
+    (c/c-fill! (c/c-in-at st "RtState.slots[0]" i) "RtSlot" "in_use" 1 "gen" 1 "is_cuda" cuda "dtype" dtype "numel" numel "nbytes" nbytes
+               "alloc_bytes" (if (fx= cuda 1) nbytes 0) "host_ptr" host "dev_ptr" dev)
+    (str (c/c-call "rt_make_handle" i 1)))
+
+  ;; Lines of all four product verbs, then the statistics verb, whose handle and reset flag have places of their own.
+  (def- check-wire () -> bool !ffi
+    (let* ((s (session)) (st (car s)) (lt (cdr s)) (f32 (c/c-const "DT_F32")) (sizes (list 1024 512 2048 2048 32))
+           (h (k/listing (lambda ((i i64)) -> any
+                           (cat (slot! st (fx+ i 1) 1 f32 (nth i sizes) (fx* 4 (nth i sizes)) 0 (fx* 1048576 (fx+ i 1))) "+0")) 5)))
+      (k/each (acc (list nil t)) (k/each (prepare (list nil t)) (check-line st lt acc (line acc prepare h))))
+      (let* ((n (c/c-const "RT_SYM_STATS_N")) (stats (k/dirty (fx* 8 n) 90)) (sh (slot! st 6 0 (c/c-const "DT_I64") n (fx* 8 n) stats 0))
+             (toks (list "0" "0" "LT_SYM_STATS" sh "x+y" "x+y")))
+        (wire! "statistics handle" st toks 4 1 "" "")
+        (k/chk! "statistics written" (= (k/w stats 0) 0))
+        (c/c-set! lt "struct RtCublasLt.sym.plain_hits" 5)
+        (wire! "statistics reset" st (with-token toks 4 "1") 5 1 "" "")
+        (k/chk! "statistics cleared" (= (c/c-get lt "struct RtCublasLt.sym.plain_hits") 0))
+        (wire! "statistics reset flag" st (with-token toks 4 "2") 5 -1 "ERR_PARSE" ""))))
+
+  ;; Every group.
+  (def check-runtime () -> bool !ffi
+    (k/scope (check-waits))
+    (k/scope (check-wrapping-scratch))
+    (k/scope (check-reclaim))
+    (k/scope (check-counts))
+    (k/scope (check-tune-policy))
+    (k/scope (check-retries))
+    (k/scope (check-wire))))

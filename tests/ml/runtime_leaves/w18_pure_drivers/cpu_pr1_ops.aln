@@ -1,0 +1,193 @@
+;;; Requests to the built runtime: random convolutions against the direct sums of conv_reference.als, the exact reply to
+;;; every kind of rejected request, and pools that start fewer threads than planned (thread_limit.als).
+;;; Usage: cpu_pr1_ops <runtime library>
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.live_runtime :as rt)
+(import w18_pure_drivers.cpu_pr1_replies :as e)
+
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c thread-limit "thread_limit" ((n i64) (busy i64)) -> i64)
+(extern-c ref-conv "ref_conv"
+  ((x c-ptr) (xn i64) (ws c-ptr) (wn i64) (bias c-ptr) (bn i64) (want c-ptr) (n i64) (g c-ptr) (gn i64)) -> i64)
+(extern-c ref-conv-transposed "ref_conv_transposed"
+  ((x c-ptr) (xn i64) (ws c-ptr) (wn i64) (bias c-ptr) (bn i64) (want c-ptr) (n i64) (g c-ptr) (gn i64)) -> i64)
+(extern-c ref-mismatch "ref_mismatch" ((got c-ptr) (gn i64) (want c-ptr) (n i64)) -> i64)
+
+;; The pthread_create after this program's own one, which is the real one.
+(def- on-thread-create ((id int) (attr int) (start int) (arg int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) (c-dlsym 18446744073709551615 "pthread_create") id attr start arg))
+(export-c "driver_thread_create" on-thread-create ((id c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i64 :on-error 11)
+
+;; Random number from lo to hi.
+(def- rnd ((lo i64) (hi i64)) -> i64 !ffi (fx+ lo (fxmod (fxshr (k/next32 1103515245 12345) 8) (fx+ (fx- hi lo) 1))))
+
+;; n random floats, each made by draw.
+(def- floats ((n i64) (draw (fn () i64 !ffi))) -> int !ffi
+  (let ((p (k/buf (fx* 4 n)))) (k/times (i 0 n) (k/f32! p i (f64 (draw)))) p))
+
+;; Operands of a random convolution: image, filters and bias, small integers so that every sum is exact in any order.
+;; Sometimes one weight is infinite.
+(def- operands ((nx i64) (nw i64) (nb i64)) -> (tuple int int int) !ffi
+  (let* ((x (floats nx (lambda () -> i64 (let ((m (rnd 1 4))) (if (fx= (rnd 0 1) 1) m (fx- 0 m)))))) (ws (floats nw (lambda () -> i64 (rnd -3 3))))
+         (bias (floats nb (lambda () -> i64 (rnd -9 9)))))
+    (if (fx= (rnd 0 3) 0) (k/f32! ws (if (fx> (rnd 0 2) 0) (rnd 0 (fx- nw 1)) 0) (k/inf)) 0)
+    (vec x ws bias)))
+
+;; Joins numbers with spaces.
+(def- spaced ((xs (list int))) -> str (if (null xs) "" (cat " " (str (car xs)) (spaced (cdr xs)))))
+
+;; Runs verb on x, ws and bias, whose word is none when there is no bias, and compares the n floats with want.
+(def- compare! ((r rt/Runtime) (s int) (verb str) (dims (list i64)) (ops (tuple int int int)) (sizes (list i64)) (none str) (want int) (n i64))
+    -> bool !ffi
+  (let* ((hx (rt/upload! r s 0 (at ops 0) (nth 0 sizes))) (hw (rt/upload! r s 0 (at ops 1) (nth 1 sizes)))
+         (hb (rt/upload! r s 0 (at ops 2) (nth 2 sizes))) (y (k/buf (fx* 4 n)))
+         (req (cat verb " " (str hx) " " (str hw) " " (if (equal none "") (str hb) none) (spaced dims))))
+    (rt/run! r s req y (fx* 4 n))
+    (let ((bad (ref-mismatch y n want n)))
+      (if (fx>= bad 0)
+        (error (cat "driver check failed: " req " at " (str bad) ": got " (f64->str (ffi-read-f32 y (fx* 4 bad))) ", want "
+                    (f64->str (ffi-read-f32 want (fx* 4 bad)))))
+        (k/chk! "convolution" t)))
+    (k/chk! "operands freed" (and (rt/free! r s hx) (rt/free! r s hw) (rt/free! r s hb)))))
+
+;; A random or, when big is set, a fixed Conv1d or Conv2d large enough for threads. nine makes the ninth of the cases with more
+;; channels. A filter that does not fit is skipped.
+(def- check-conv ((r rt/Runtime) (s int) (two bool) (nine bool) (big bool)) -> bool !ffi
+  (k/scope
+    (let* ((tiny (fx= (rnd 0 2) 0)) (b0 (rnd 1 2)) (c0 (rnd 1 (if nine 16 4))) (o0 (rnd 1 (if nine 80 20)))
+           (dw (and (not two) (fx= (rnd 0 2) 0) (not big))) (h0 (if two (rnd 1 (if tiny 2 9)) 1)) (w0 (rnd 1 (if tiny 3 40)))
+           (kh0 (if two (rnd 1 4) 1)) (kw0 (rnd 1 (if tiny 24 7))) (sh0 (if two (rnd 1 2) 1)) (sw0 (rnd 1 3))
+           (ph0 (if two (rnd 0 (fx- kh0 1)) 0)) (pw0 (rnd 0 (fx- kw0 1))) (bias (rnd 0 1))
+           (b (if big 1 b0)) (c (if big 16 c0)) (co (cond (big 40) (dw c) (t o0))) (h (cond ((not big) h0) (two 9) (t 1)))
+           (w (cond ((not big) w0) (two 40) (t 300))) (kh (cond ((not big) kh0) (two 3) (t 1))) (kw (if big 5 kw0))
+           (sh (if big 1 sh0)) (sw (if big 1 sw0)) (ph (cond (big (fx/ kh 2)) (tiny (fx- kh 1)) (t ph0)))
+           (pw (cond (big 2) (tiny (fx- kw 1)) (t pw0))) (oh (fx+ (fx/ (fx- (fx+ h (fx* 2 ph)) kh) sh) 1))
+           (ow (fx+ (fx/ (fx- (fx+ w (fx* 2 pw)) kw) sw) 1)))
+      (if (or (fx< (fx+ h (fx* 2 ph)) kh) (fx< (fx+ w (fx* 2 pw)) kw)) t
+        (let* ((nx (fx* (fx* b c) (fx* h w))) (nw (fx* (fx* co (if dw 1 c)) (fx* kh kw))) (n (fx* (fx* b co) (fx* oh ow)))
+               (ops (operands nx nw co)) (want (k/buf (fx* 4 n)))
+               (g (k/i64s (list b c co h w kh kw sh sw ph pw (if dw 1 0) bias oh ow))))
+          (ref-conv (at ops 0) nx (at ops 1) nw (at ops 2) co want n g 120)
+          (compare! r s (if two "CPU_CONV2D_FWD" "CPU_CONV1D_FWD")
+                    (if two (list b c h w co kh kw sh sw ph pw) (list b c w co kw sw pw (if dw c 1))) ops (list nx nw co)
+                    (if (fx= bias 1) "" "none") want n))))))
+
+;; A random ConvTranspose2d with unequal filters and padding, or a fixed larger one.
+(def- check-transposed ((r rt/Runtime) (s int) (big bool)) -> bool !ffi
+  (k/scope
+    (let* ((b0 (rnd 1 2)) (c0 (rnd 1 5)) (h0 (rnd 1 9)) (w0 (rnd 1 9)) (o0 (rnd 1 12)) (kh0 (rnd 1 6)) (kw0 (rnd 1 6))
+           (ph0 (rnd 0 (fx- kh0 1))) (pw0 (rnd 0 (fx- kw0 1))) (bias (rnd 0 1))
+           (b (if big 1 b0)) (c (if big 8 c0)) (h (if big 9 h0)) (w (if big 9 w0)) (co (if big 16 o0)) (kh (if big 6 kh0)) (kw (if big 6 kw0))
+           (ph (if big 1 ph0)) (pw (if big 2 pw0)) (oh (fx- (fx+ h (fx- kh 1)) (fx* 2 ph))) (ow (fx- (fx+ w (fx- kw 1)) (fx* 2 pw))))
+      (if (or (fx< oh 1) (fx< ow 1)) t
+        (let* ((nx (fx* (fx* b c) (fx* h w))) (nw (fx* (fx* c co) (fx* kh kw))) (n (fx* (fx* b co) (fx* oh ow)))
+               (ops (operands nx nw co)) (want (k/zbuf (fx* 4 n)))
+               (g (k/i64s (list b c co h w kh kw 1 1 ph pw 0 bias oh ow))))
+          (ref-conv-transposed (at ops 0) nx (at ops 1) nw (at ops 2) co want n g 120)
+          (compare! r s "CPU_CONV_TRANSPOSE2D_FWD" (list b c h w co kh kw ph pw) ops (list nx nw co) (if (fx= bias 1) "" "0") want n))))))
+
+;; The operand letters of cpu_pr1_replies.aln and the handles of their tensors.
+(def- tensors ((r rt/Runtime) (s int)) -> (list (pair str int)) !ffi
+  (let ((big 1e308))
+    (cons (cons "F" (rt/upload! r s 0 (k/f32s (list 1.0 1.0 1.0 1.0)) 4))
+          (k/listing (lambda ((i i64)) -> any
+                       (let ((row (nth i (list (list "D" 1.0 1.0 1.0 1.0) (list "Z" 0.0 0.0 0.0 0.0) (list "N" 1.0 (k/nan) 1.0 1.0)
+                                               (list "T" 1e-4 1e-4 1e-4 1e-4) (list "H" big big big) (list "J" 1.0 (k/nan) 1.0)
+                                               (list "G" 1.0 0.0 1.0 1.0)))))
+                         (cons (car row) (rt/upload! r s 1 (k/f64s (cdr row)) (len (cdr row)))))) 7))))
+
+;; The arguments args with each operand letter replaced by its handle.
+(def- with-handles ((args (list str)) (hs (list (pair str int)))) -> str
+  (if (null args) ""
+    (let ((h (assoc (car args) hs))) (cat " " (if h (str (cdr h)) (car args)) (with-handles (cdr args) hs)))))
+
+;; The words of s.
+(def- words ((s str)) -> (list str)
+  (let ((sp (string-find s " " 0))) (if (fx< sp 0) (list s) (cons (sub s 0 sp) (words (sub s (fx+ sp 1) (len s)))))))
+
+;; First line of s from the text ERR_ on, or "".
+(def- error-line ((s str)) -> str
+  (let* ((i (string-find s "ERR_" 0)) (j (string-find s "\n" 0)))
+    (if (or (fx< i 0) (and (fx>= j 0) (fx< j i))) "" (sub s i (if (fx< j 0) (len s) j)))))
+
+;; Every refused request and its exact reply.
+(def- check-refusals ((r rt/Runtime) (s int)) -> bool !ffi
+  (k/scope
+    (let ((hs (tensors r s)))
+      (k/each (row (e/refusals))
+        (k/each (c (cdr row))
+          (let* ((a (rt/ask r s (cat (car row) (with-handles (words (at c 0)) hs)))) (want (cat (at c 1) " " (car row) ": " (at c 2))))
+            (if (equal (error-line a) want) (k/chk! "exact refusal" t)
+              (error (cat "driver check failed: " (car row) " " (at c 0) ": got " a ", want " want))))))
+      (k/each (h hs) (k/chk! "refused operand freed" (rt/free! r s (cdr h)))))))
+
+;; Handles of the operands of case bad for verb row v: one accepted request at -1, then each operand in turn with the
+;; other dtype, then each one value short. The transform gets one value too many, because its window may be short.
+(def- case-handles ((r rt/Runtime) (s int) (sizes (list i64)) (doubles bool) (bad i64)) -> (list int) !ffi
+  (let ((n (len sizes)))
+    (k/listing (lambda ((i i64)) -> any
+                 (let* ((wide (if (fx= bad i) (not doubles) doubles)) (extra (if (fx= bad (fx+ n i)) (if doubles 1 -1) 0))
+                        (num (fx+ (nth i sizes) extra)) (ones (k/listing (lambda ((_i i64)) -> any 1.0) num)))
+                   (rt/upload! r s (if wide 1 0) (if wide (k/f64s ones) (k/f32s ones)) num))) n)))
+
+;; One accepted request per verb, then the wrong operands.
+(def- check-operands ((r rt/Runtime) (s int)) -> bool !ffi
+  (k/each (row (list (list "CPU_ROPE_INTERLEAVED" "1 1 2 0" 4 2 2) (list "CPU_SDPA_BIAS_FWD" "1 2 2 2 0 1.0 4 2 1" 4 4 4 4)
+                     (list "CPU_CONV1D_FWD" "1 1 4 4 1 1 0 1" 4 4 4) (list "CPU_CONV2D_FWD" "1 1 2 2 4 1 1 1 1 0 0" 4 4 4)
+                     (list "CPU_CONV_TRANSPOSE2D_FWD" "1 1 2 2 4 1 1 0 0" 4 4 4) (list "CPU_ISTFT_F64" "4 4 0 0" 3 3 4)))
+    (let* ((sizes (cdr (cdr row))) (n (len sizes)))
+      (k/times (bad -1 (fx* 2 n))
+        (k/scope
+          (let* ((hs (case-handles r s sizes (equal (car row) "CPU_ISTFT_F64") bad)) (a (rt/ask r s (cat (car row) (spaced hs) " " (nth 1 row))))
+                 (want (cond ((fx< bad 0) "") ((fx< bad n) "ERR_DTYPE ") (t "ERR_INVALID_ARG "))) (got (error-line a)))
+            (if (if (equal want "") (equal got "") (and (fx>= (len got) (len want)) (equal (sub got 0 (len want)) want)))
+              (k/chk! "operand case" t)
+              (error (cat "driver check failed: " (car row) " operand case " (str bad) ": got " a ", want " (if (equal want "") "OK" want))))
+            (k/each (h hs) (k/chk! "case operand freed" (rt/free! r s h)))))))))
+
+;; Samples of an inverse STFT of 90 frames of 256 samples every 64: that many, and the bytes they take.
+(def- samples () -> i64 5952)
+
+;; The transform in a session of nt threads of which only started may start. Returns its samples.
+(def- transform ((r rt/Runtime) (re int) (im int) (ws int) (nt i64) (started i64) (busy i64) (out int)) -> int !ffi
+  (thread-limit started busy)
+  (let* ((s (rt/session! r nt)) (hr (rt/upload! r s 1 re 11610)) (hi (rt/upload! r s 1 im 11610)) (hw (rt/upload! r s 1 ws 256)))
+    (rt/run! r s (cat "CPU_ISTFT_F64" (spaced (list hr hi hw 256 64 0 0))) out (fx* 8 (samples)))
+    (rt/end-session! r s)
+    (thread-limit -1 busy)
+    out))
+
+;; A pool that starts fewer threads than planned must give the result of one thread, and the right convolutions. Only the
+;; first call that starts the pool can find it short, so each convolution gets a new session.
+(def- check-short-pool ((r rt/Runtime) (busy i64)) -> bool !ffi
+  (k/scope
+    (let* ((re (k/buf 92880)) (im (k/buf 92880)) (one (k/buf (fx* 8 (samples)))) (many (k/buf (fx* 8 (samples))))
+           (ws (k/f64s (k/listing (lambda ((i i64)) -> any (f64 (fx+ 1 (fxmod i 3)))) 256))))
+      (k/times (i 0 11610) (k/f64! re i (f64/ (f64 (rnd -99 99)) 7.0)) (k/f64! im i (f64/ (f64 (rnd -99 99)) 7.0)))
+      (k/times (started -1 7)
+        (transform r re im ws (if (fx< started 0) 1 8) started busy (if (fx< started 0) one many))
+        (if (fx< started 0) nil
+          (k/times (i 0 (samples))
+            (k/chk! "sample of a short pool"
+              (not (f64> (k/magnitude (f64- (ffi-read-f64 one (fx* 8 i)) (ffi-read-f64 many (fx* 8 i)))) 1e-12)))))
+        (k/times (j 0 24)
+          (thread-limit started busy)
+          (let ((s (rt/session! r 8)) (kind (fxmod j 3)))
+            (if (fx= kind 0) (check-transposed r s t) (check-conv r s (fx= kind 1) nil t))
+            (rt/end-session! r s)
+            (thread-limit -1 busy)))))))
+
+;; Every group for one, three and five threads, then the short pools. EAGAIN is 11 on Linux, the only host of this driver.
+(def main () -> i64 (!io !ffi)
+  (let ((r (rt/open-runtime! (rt/runtime-path))))
+    (k/seed32! 11)
+    (k/each ((nt i64) (list 1 3 5))
+      (let ((s (rt/session! r nt)))
+        (check-refusals r s)
+        (check-operands r s)
+        (k/times (it 0 1200) (check-conv r s (fx= (fxand it 1) 1) (fx= (fxmod it 9) 0) nil) (check-transposed r s nil))
+        (rt/end-session! r s)))
+    (check-short-pool r 11)
+    (print (cat "CPU_PR1_OPS_OK checks=" (str (k/checks))))
+    0))

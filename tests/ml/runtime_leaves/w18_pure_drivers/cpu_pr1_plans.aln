@@ -1,0 +1,251 @@
+;;; Plans of the CPU leaves for random requests, compared with taps counted one by one and with direct arithmetic, then
+;;; requests at the limits of 64-bit sizes. Only planners run, so no tensor is ever as big as a request says.
+
+(module w18_pure_drivers.cpu_pr1_plans
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w18_pure_drivers.cpu_pr1_leaves :as p)
+  (export request plan check-requests)
+
+  ;; A request of 23 words: up to eleven dimensions vs, four dtypes, four element counts, scale, flags, prefix, threads.
+  (def request ((vs (list int)) (dts (list int)) (ns (list int)) (nt int)) -> int !ffi
+    (let ((r (k/zbuf 184))) (set-words! r 0 vs) (set-words! r 11 dts) (set-words! r 15 ns) (k/w! r 22 nt) r))
+
+  ;; Stores vs in the words of r from i on.
+  (def- set-words! ((r int) (i i64) (vs (list int))) -> int !ffi
+    (if (null vs) r (progn (k/w! r i (car vs)) (set-words! r (fx+ i 1) (cdr vs)))))
+
+  ;; A copy of request r with word i set to v.
+  (def- with ((r int) (i i64) (v int)) -> int !ffi (let ((c (k/copy! (k/buf 184) r 184))) (k/w! c i v) c))
+
+  ;; The first n words of r in a block of their own.
+  (def- head ((r int) (n i64)) -> int !ffi (k/copy! (k/buf (fx* 8 n)) r (fx* 8 n)))
+
+  ;; Plans request r with verb op: 0 pad 1D, 1 pad 2D, 2 RoPE, 3 attention, 4 Conv1d, 5 Conv2d, 6 ConvTranspose2d. Returns
+  ;; the status and the n words of the plan.
+  (def plan ((op i64) (r int) (n i64)) -> (pair i64 int) !ffi
+    (let* ((o (k/buf (fx* 8 n))) (sz (fx* 8 n)) (nt (k/w r 22)) (d0 (k/w r 11)) (d1 (k/w r 12)) (d2 (k/w r 13)) (n0 (k/w r 15))
+           (n1 (k/w r 16)) (n2 (k/w r 17)))
+      (cons
+        (cond
+          ((fx= op 0) (p/pad1 (head r 5) 40 d0 n0 nt o sz))
+          ((fx= op 1) (p/pad2 (head r 6) 48 d0 n0 nt o sz))
+          ((fx= op 2) (p/rope (head r 4) 32 d0 d1 d2 n0 n1 n2 nt o sz))
+          ((fx= op 3) (p/sdpa r 184 o sz))
+          ((fx= op 4) (p/conv1 (head r 8) 64 d0 d1 d2 n0 n1 n2 nt o sz))
+          ((fx= op 5) (p/conv2 (head r 11) 88 d0 d1 d2 n0 n1 n2 (k/w r 21) nt o sz))
+          (t (p/convt2 (head r 9) 72 d0 d1 d2 n0 n1 n2 nt o sz)))
+        o)))
+
+  ;; Whether verb op answers request r with status rc.
+  (def- gives? ((op i64) (r int) (n i64) (rc i64)) -> bool !ffi (fx= (car (plan op r n)) rc))
+
+  ;; Whether verb op accepts r and its plan is exactly the words want.
+  (def- planned? ((op i64) (r int) (want (list int))) -> bool !ffi
+    (let ((a (plan op r (len want)))) (and (fx= (car a) 0) (k/same-words? (cdr a) want))))
+
+  ;; Random number from lo to hi.
+  (def- rnd ((lo i64) (hi i64)) -> i64 !ffi (fx+ lo (fxmod (fxshr (k/next32 1664525 1013904223) 8) (fx+ (fx- hi lo) 1))))
+
+  ;; Taps i of output o and the ones after them that meet one of len inputs.
+  (def- taps-from ((len i64) (kn i64) (st i64) (pad i64) (out i64) (o i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= o out) n)
+      ((fx>= i kn) (taps-from len kn st pad out (fx+ o 1) 0 n))
+      (t (let ((x (fx+ (fx- (fx* o st) pad) i)))
+           (taps-from len kn st pad out o (fx+ i 1) (if (and (fx>= x 0) (fx< x len)) (fx+ n 1) n))))))
+
+  ;; Taps of all windows along one axis that meet real input.
+  (def- taps ((len i64) (kn i64) (st i64) (pad i64) (out i64)) -> i64 (taps-from len kn st pad out 0 0 0))
+
+  ;; Outputs from i on of a depthwise convolution before and in the run whose windows lie inside the input.
+  (def- inner ((i i64) (out i64) (len i64) (kn i64) (st i64) (pad i64) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (fx>= i out) (cons lo hi)
+      (let ((in (and (fx>= (fx* i st) pad) (fx<= (fx+ (fx- (fx* i st) pad) kn) len))))
+        (inner (fx+ i 1) out len kn st pad (if (and (not in) (fx= hi 0)) (fx+ lo 1) lo) (if in (fx+ hi 1) hi)))))
+
+  ;; Paddings with random sides, reflected ones shorter than the input.
+  (def- check-pads ((o i64) (nt i64)) -> i64 !ffi
+    (let* ((h (rnd 1 9)) (w (rnd 1 9)) (refl (rnd 0 1)) (ph (rnd 0 (if (fx= refl 1) (fx- h 1) 6)))
+           (l (rnd 0 (if (fx= refl 1) (fx- w 1) 6))) (r (rnd 0 (if (fx= refl 1) (fx- w 1) 6)))
+           (ow (fx+ w (fx+ l r))) (oh (fx+ h (fx* 2 ph))) (ow2 (fx+ w (fx* 2 l))) (n (fx* o (fx* h w)))
+           (two (list o h w ph l refl)))
+      (k/chk! "random pad 1D"
+        (planned? 0 (request (list o w l r refl) nil (list (fx* o w)) nt)
+                  (list 4 1 ow (fx* o ow) o 1 (fx* (fx* o w) 4))))
+      (k/chk! "random pad 2D"
+        (planned? 1 (request two nil (list n) nt) (list 4 oh ow2 (fx* o (fx* oh ow2)) (fx* o oh) 1 (fx* n 4))))
+      (k/chk! "pad 2D of another size" (gives? 1 (request two nil (list (fx+ n 1)) nt) 7 -3))
+      0))
+
+  ;; The plan a of a depthwise Conv1d: its kernel, and the outputs that need no bounds check.
+  (def- check-depthwise ((a int) (out i64) (len i64) (kn i64) (st i64) (pad i64)) -> bool !ffi
+    (let ((run (inner 0 out len kn st pad 0 0)))
+      (k/chk! "depthwise kernel" (and (= (k/w a 0) 3) (= (k/w a 11) (if (fx> pad 0) 1 0)) (= (k/w a 10) 0)))
+      (if (fx> (cdr run) 0)
+        (k/chk! "depthwise inner run" (and (= (k/w a 13) (car run)) (= (k/w a 14) (fx+ (car run) (cdr run)))))
+        (k/chk! "depthwise no inner run" (= (k/w a 13) (k/w a 14))))))
+
+  ;; The plan a of an ordinary Conv1d against that of the same convolution r2 as a Conv2d one row high, with a prefix of
+  ;; 64 bytes before its scratch as well.
+  (def- check-one-row ((a int) (dense bool) (pad i64) (r2 int)) -> bool !ffi
+    (k/chk! "conv1d kernel"
+      (and (= (k/w a 0) (if dense 2 0)) (= (k/w a 11) (if (and (not dense) (fx> pad 0)) 1 0)) (= (k/w a 13) 0) (= (k/w a 14) 0)))
+    (let* ((b (plan 5 r2 15)) (q (cdr b)) (r3 (with (with (with r2 21 64) 11 -1) 15 -7)) (c (plan 5 r3 15)))
+      (k/chk! "conv2d of one row"
+        (and (fx= (car b) 0) (eq (= (k/w q 0) 0) (not dense)) (k/same-bytes? (+ a 8) (+ q 8) 40) (k/same-bytes? (+ a 104) (+ q 104) 16)))
+      (k/chk! "conv2d of a packed image"
+        (and (fx= (car c) 0) (= (k/w (cdr c) 10) (if (= (k/w q 10) 0) 0 (+ (k/w q 10) 64)))))))
+
+  ;; A random Conv1d. Returns its channels, or 0 when the filter does not fit the padded input.
+  (def- check-conv1 ((o i64) (nt i64)) -> i64 !ffi
+    (let* ((c (rnd 1 5)) (co0 (rnd 1 40)) (kn (rnd 1 24)) (st (rnd 1 4)) (len (rnd 1 30)) (pad (rnd 0 23)) (dw0 (fx= (rnd 0 3) 0))
+           (co (if dw0 c co0)) (dw (or dw0 (and (fx= c 1) (fx= co 1)))))
+      (if (fx< (fx+ len (fx* 2 pad)) kn) 0
+        (let* ((out (fx+ (fx/ (fx- (fx+ len (fx* 2 pad)) kn) st) 1)) (dense (fx>= (fx* 16 (taps len kn st pad out)) (fx* out kn)))
+               (ns (list (fx* o (fx* c len)) (fx* co (fx* (if dw 1 c) kn))))
+               (r (plan 4 (request (list o c len co kn st pad (if dw c 1)) (list 0 0 -1) ns nt) 15)) (a (cdr r)))
+          (k/chk! "random conv1d" (fx= (car r) 0))
+          (k/chk! "conv1d sizes"
+            (and (= (k/w a 1) 1) (= (k/w a 2) out) (= (k/w a 3) out) (= (k/w a 5) (fx* o (fx* co out))) (>= (k/w a 6) 1)
+                 (<= (k/w a 6) nt)))
+          (if dw (check-depthwise a out len kn st pad)
+            (check-one-row a dense pad (request (list o c 1 len co 1 kn 1 st 0 pad) (list 0 0 -1) ns nt)))
+          (fx+ (fx* 100 c) co)))))
+
+  ;; A random Conv2d of c to co channels, which is sparse only when few taps of both axes meet input.
+  (def- check-conv2 ((o i64) (nt i64) (c i64) (co i64)) -> bool !ffi
+    (let* ((h (rnd 1 7)) (w (rnd 1 7)) (kh (rnd 1 9)) (kw (rnd 1 9)) (sh (rnd 1 3)) (sw (rnd 1 3)) (qh (rnd 0 8)) (qw (rnd 0 8)))
+      (if (or (fx< (fx+ h (fx* 2 qh)) kh) (fx< (fx+ w (fx* 2 qw)) kw)) nil
+        (let* ((hh (fx+ (fx/ (fx- (fx+ h (fx* 2 qh)) kh) sh) 1)) (ww (fx+ (fx/ (fx- (fx+ w (fx* 2 qw)) kw) sw) 1))
+               (act (fx* (taps h kh sh qh hh) (taps w kw sw qw ww))) (all (fx* (fx* hh ww) (fx* kh kw)))
+               (r (request (list o c h w co kh kw sh sw qh qw) (list 0 0 -1) (list (fx* (fx* o c) (fx* h w)) (fx* (fx* co c) (fx* kh kw))) nt))
+               (a (plan 5 r 15)))
+          (k/chk! "random conv2d"
+            (and (fx= (car a) 0) (= (k/w (cdr a) 1) hh) (= (k/w (cdr a) 2) ww)
+                 (eq (= (k/w (cdr a) 0) 0) (or (fx= act 0) (fx< (fx* 16 act) all)))))
+          (k/chk! "conv2d bias dtype" (gives? 5 (with r 13 1) 15 -2))
+          (k/chk! "conv2d filter size" (gives? 5 (with r 16 (+ (k/w r 16) 1)) 15 -3))
+          (let ((g (k/buf 16)) (n (fx+ (fx* o 1000) c)))
+            (k/chk! "range of one worker" (and (fx= (p/range n 0 1 g 16) 0) (k/same-words? g (list 0 n)))))))))
+
+  ;; One round of random requests. A filter that does not fit ends it.
+  (def- round () -> bool !ffi
+    (k/scope
+      (let* ((nt (rnd 1 9)) (o (rnd 1 4)))
+        (check-pads o nt)
+        (let ((c (check-conv1 o nt))) (if (fx> c 0) (check-conv2 o nt (fx/ c 100) (fxmod c 100)) nil)))))
+
+  ;; 2^n.
+  (def- pow2 ((n i64)) -> i64 (fxshl 1 n))
+
+  ;; Element counts are checked products: a count that wraps to the size of the operand is refused, and the largest that
+  ;; fits is not.
+  (def- check-products () -> bool !ffi
+    (k/chk! "small product"
+      (let ((a (plan 0 (request (list 7 9) nil (list 63) 1) 7))) (and (fx= (car a) 0) (= (k/w (cdr a) 3) 63) (= (k/w (cdr a) 6) 252))))
+    (k/chk! "2^80 elements" (gives? 0 (request (list (pow2 40) (pow2 40)) nil (list 0) 1) 7 -3))
+    (k/chk! "2^63 elements" (gives? 0 (request (list (pow2 32) (pow2 31)) nil (list (k/imin)) 1) 7 -3))
+    (let ((p32 (pow2 32)) (p21 (pow2 21)))
+      (k/chk! "RoPE count that wraps" (gives? 2 (request (list p32 p32 1) nil (list 0 p32 p32) 1) 4 -3))
+      (let ((a (plan 2 (request (list 1 p21 1) nil (list (pow2 22) p21 p21) 1) 4)))
+        (k/chk! "large RoPE" (and (fx= (car a) 0) (= (k/w (cdr a) 1) (pow2 22)))))
+      (k/chk! "RoPE stride" (gives? 2 (request (list 3 1 1 1) nil (list 6 3 3) 1) 4 0))
+      (k/chk! "RoPE stride past the angles" (gives? 2 (request (list 3 1 1 1) nil (list 6 3 2) 1) 4 -3))
+      (k/chk! "conv1d count that wraps" (gives? 4 (request (list p32 1 p32 2 1 1 0 1) (list 0 0 -1) (list 0 2) 1) 15 -3))
+      (let ((a (plan 4 (request (list 1 1 p21 2 1 1 0 1) (list 0 0 -1) (list p21 2) 1) 15)))
+        (k/chk! "large conv1d" (and (fx= (car a) 0) (= (k/w (cdr a) 2) p21))))))
+
+  ;; Each planner skips its overflow checks below a size cutoff. These counts wrap just above a safe cutoff, and their
+  ;; neighbors are the largest that fit.
+  (def- check-cutoffs () -> bool !ffi
+    (let ((p20 (pow2 20)) (p22 (pow2 22)) (p19 (pow2 19)))
+      (k/chk! "RoPE above the cutoff" (gives? 2 (request (list p22 p22 p19) nil (list 0 (pow2 41) (pow2 41)) 1) 4 -3))
+      (let ((a (plan 2 (request (list p20 p20 p19) nil (list 1152921504606846976 (pow2 39) (pow2 39)) 1) 4)))
+        (k/chk! "RoPE of 2^60 elements" (and (fx= (car a) 0) (k/same-words? (cdr a) (list (pow2 40) 1152921504606846976)))))
+      (k/chk! "conv1d above the cutoff" (gives? 4 (request (list p22 1 1 p22 1 1 p19 1) (list 0 0 -1) (list p22 p22) 1) 15 -3))
+      (let ((a (plan 4 (request (list p20 1 1 p20 1 1 p19 1) (list 0 0 -1) (list p20 p20) 1) 15)))
+        (k/chk! "conv1d of 2^60 outputs"
+          (and (fx= (car a) 0) (= (k/w (cdr a) 2) (fx+ p20 1)) (= (k/w (cdr a) 5) (* (fx+ p20 1) (pow2 40))))))))
+
+  ;; Three middle-sized dimensions, then each checked one alone over the cutoff. Each count that must match an operand
+  ;; wraps to the value given here, so only the overflow check can refuse the request.
+  (def- check-single-dims () -> bool !ffi
+    (k/each (r (list (list 22 21 20 41) (list 21 21 21 42) (list 26 19 19 38) (list 19 26 19 45) (list 19 19 26 45)))
+      (let ((angles (pow2 (nth 3 r))))
+        (k/chk! "RoPE dimensions"
+          (gives? 2 (request (list (pow2 (nth 0 r)) (pow2 (nth 1 r)) (pow2 (nth 2 r))) nil (list 0 angles angles) 1) 4 -3))))
+    (let ((p19 (pow2 19)) (p21 (pow2 21)) (p26 (pow2 26)) (m (k/imin)))
+      (k/each (r (list (list (pow2 22) p21 p21 1 1 (pow2 30) 0 1 0 p21) (list p26 p19 p19 1 1 1 0 1 0 p19)
+                       (list p19 p26 p19 1 1 1 0 1 0 p26) (list p19 p19 p26 1 1 1 0 1 0 p19)
+                       (list 1 p19 p19 p26 p19 1 0 1 (pow2 38) 0) (list p19 1 1 p19 1 1 p26 1 p19 p19)
+                       (list p21 p21 p21 p21 p21 1 0 1 m m)))
+        (let ((q (k/zbuf 184)))
+          (k/times (i 0 8) (k/w! q i (nth i r)))
+          (k/w! q 13 -1) (k/w! q 15 (nth 8 r)) (k/w! q 16 (nth 9 r)) (k/w! q 22 1)
+          (k/chk! "conv1d dimensions" (gives? 4 q 15 -3))))))
+
+  ;; An attention request over dims and strides vs with element counts ns, scale bits sc and flags fl.
+  (def- attention ((vs (list int)) (ns (list int)) (sc int) (fl i64)) -> int !ffi
+    (let ((r (request vs nil ns 4))) (k/w! r 19 sc) (k/w! r 20 fl) r))
+
+  ;; Bits of 1.0.
+  (def- one () -> int 4607182418800017408)
+
+  ;; Which bias strides fit a bias of a random size.
+  (def- check-bias-strides () -> bool !ffi
+    (k/times (_it 0 5000)
+      (k/scope
+        (let* ((b (rnd 1 3)) (sq (rnd 1 5)) (sk (rnd 1 6)) (d (rnd 1 4)) (causal (rnd 0 1)) (sb (rnd 0 30)) (st (rnd 0 8)) (se (rnd 0 2))
+               (n0 (fx* b (fx* sq d))) (n1 (fx* b (fx* sk d))) (n3 (rnd 1 90))
+               (last (fx+ (fx* (fx- b 1) sb) (fx+ (fx* (fx- sq 1) st) (fx* (fx- sk 1) se))))
+               (ok (and (fx< se 2) (fx< last n3)))
+               (a (plan 3 (attention (list b sq sk d causal sb st se) (list n0 n1 n1 n3) (one) 0) 6)))
+          (k/chk! "random bias strides"
+            (if ok (and (fx= (car a) 0) (k/same-words? (cdr a) (list n0 (fx* b sq) 1 0))) (fx= (car a) -3)))))))
+
+  ;; RoPE, attention and ConvTranspose2d plans of ordinary requests, and what flags, scales and dtypes change in them.
+  (def- check-other-verbs () -> bool !ffi
+    (let* ((ro (list 2 4 8 0)) (a (plan 2 (request ro nil (list 128 32 32) 4) 4)) (b (k/buf 32)))
+      (k/chk! "RoPE plan"
+        (and (fx= (car a) 0) (fx= (p/rope (k/i64s ro) 32 0 0 0 128 32 32 4 b 32) 0) (k/same-bytes? (cdr a) b 32))))
+    (let ((dims (list 2 4 8 16 1 0 0 1)) (ns (list 128 256 256 8)))
+      (k/chk! "attention plan" (planned? 3 (attention dims ns (one) 0) (list 128 8 1 0 256 256)))
+      (check-bias-strides)
+      (k/each (e (list (cons 0 1792) (cons 1 7168)))
+        (k/chk! "scratch without and with AVX-512"
+          (let ((r (plan 3 (attention (list 1 1 100 8 0 0 0 1) (list 8 800 800 100) (one) (car e)) 6)))
+            (and (fx= (car r) 0) (= (k/w (cdr r) 4) (cdr e))))))
+      (k/chk! "subnormal scale" (gives? 3 (attention dims ns 1 0) 6 0))
+      (k/chk! "subnormal scale with DAZ" (gives? 3 (attention dims ns 1 2) 6 -3))
+      (k/chk! "bias dtype" (gives? 3 (with (attention dims ns 1 2) 14 1) 6 -2))))
+
+  ;; A dtype is checked as a whole word, not by its low byte.
+  (def- check-dtypes () -> bool !ffi
+    (let ((cv (request (list 1 1 4 4 1 3 3 1 1 1 1) (list 0 0 -1) (list 16 9) 1))
+          (at (request (list 1 1 1 1) nil (list 1 1 1 1) 1)))
+      (k/w! at 19 (one))
+      (k/chk! "conv2d of 4 by 4" (gives? 5 cv 15 0))
+      (k/chk! "attention of one element" (gives? 3 at 6 0))
+      (k/each (v (list -2 255 256 257 16843009 1099511627776 (k/imin) (k/imax)))
+        (k/times (j 0 3) (k/scope (k/chk! "wide conv2d dtype" (gives? 5 (with cv (fx+ 11 j) v) 15 -2))))
+        (k/times (j 0 4) (k/scope (k/chk! "wide attention dtype" (gives? 3 (with at (fx+ 11 j) v) 6 -2)))))
+      (k/chk! "filter without a dtype" (gives? 5 (with cv 12 -1) 15 -2))
+      (k/chk! "dtype before size"
+        (gives? 5 (request (list 1 1 4 4 1 3 3 1 1 1 1) (list 99 77 -2) (list -999 -888) 1) 15 -2))))
+
+  ;; ConvTranspose2d plans: a bias must be f32 and hold one value per output channel.
+  (def- check-transposed () -> bool !ffi
+    (let* ((v (list 1 2 4 4 2 3 3 1 1)) (r (request v (list 0 0 -1) (list 32 36) 4)) (a (plan 6 r 14)) (b (k/buf 112)))
+      (k/chk! "ConvTranspose2d plan"
+        (and (fx= (car a) 0) (fx= (p/convt2 (k/i64s v) 72 0 0 -1 32 36 0 4 b 112) 0) (k/same-bytes? (cdr a) b 112)))
+      (let ((biased (with (with r 17 2) 13 0)))
+        (k/chk! "transposed bias" (gives? 6 biased 14 0))
+        (k/chk! "transposed bias size" (gives? 6 (with biased 17 1) 14 -3))
+        (k/chk! "transposed bias dtype" (gives? 6 (with biased 13 1) 14 -2)))))
+
+  ;; 20,000 random rounds, then the limits.
+  (def check-requests () -> bool !ffi
+    (k/seed32! 11)
+    (k/times (_it 0 20000) (round))
+    (k/scope (check-products) (check-cutoffs) (check-single-dims) (check-other-verbs) (check-dtypes) (check-transposed))
+    t))

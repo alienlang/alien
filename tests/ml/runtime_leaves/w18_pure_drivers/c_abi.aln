@@ -1,0 +1,121 @@
+;;; Reads and writes C structs, and calls static functions of ext/ml/alien_ml_rt.c, by the names in c_rows.aln. The tables
+;;; behind the names are in the C file that c-source of that module gives.
+
+(module w18_pure_drivers.c_abi
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w18_pure_drivers.c_rows :only (member-index const-index object-index fn-index fn-row hook-row))
+  (export c-size c-const c-off c-get c-set! c-in c-get-at c-set-at! c-in-at c-addr c-call c-callback c-new
+          c-width c-make c-fill!
+          c-word c-entry load-field store-field! store-in! c-clear)
+
+  (extern-c c-word-at "alien_c_word" ((i i32)) -> i64)
+  (extern-c c-entry-at "alien_c_entry" ((i i32)) -> c-ptr)
+
+  ;; Word i of the first table.
+  (def c-word ((i i64)) -> i64 !ffi (c-word-at i))
+
+  ;; Entry i of the second table.
+  (def c-entry ((i i64)) -> int !ffi (c-entry-at i))
+
+  ;; (c-const "expression"): the value of a C constant.
+  (defmacro c-const (s) `(c-word ,(const-index s)))
+
+  ;; (c-size "type"): its size in bytes.
+  (defmacro c-size (s) `(c-word ,(const-index (cat "sizeof(" s ")"))))
+
+  ;; (c-off "type.member"): its offset.
+  (defmacro c-off (s) `(c-word ,(member-index s)))
+
+  ;; (c-width "type.member"): its size in bytes.
+  (defmacro c-width (s) `(c-word ,(fx+ (member-index s) 1)))
+
+  ;; Loads the member with table index i of the struct at p, or of its element n. Four- and eight-byte members are signed.
+  (def load-field ((p int) (i i64) (n i64)) -> int !ffi
+    (let* ((size (c-word (fx+ i 1))) (at (fx+ (c-word i) (fx* n size))))
+      (cond
+        ((fx= size 1) (ffi-read-u8 p at))
+        ((fx= size 2) (ffi-read-u16 p at))
+        ((fx= size 4) (ffi-read-i32 p at))
+        ((fx= size 8) (ffi-read-i64 p at))
+        (t (error (cat "c_abi: member " (str i) " is no number"))))))
+
+  ;; Stores v in the same place.
+  (def store-field! ((p int) (i i64) (n i64) (v int)) -> i64 !ffi
+    (let* ((size (c-word (fx+ i 1))) (at (fx+ (c-word i) (fx* n size))))
+      (cond
+        ((fx= size 1) (ffi-write-u8 p at v))
+        ((fx= size 2) (ffi-write-u16 p at v))
+        ((fx= size 4) (ffi-write-i32 p at v))
+        ((fx= size 8) (k/w! (ffi-ptr-add p at) 0 v))
+        (t (error (cat "c_abi: member " (str i) " is no number"))))
+      0))
+
+  ;; Stores v in the member with table index i of the struct at p and returns p.
+  (def store-in! ((p int) (i i64) (v int)) -> int !ffi (progn (store-field! p i 0 v) p))
+
+  ;; Code that stores the values after each member name of xs in the type struct that code p gives.
+  (def- filled ((p any) (type str) (xs (list any))) -> any
+    (if (null xs) p
+      (filled (list 'store-in! p (member-index (cat type "." (car xs))) (car (cdr xs))) type (cdr (cdr xs)))))
+
+  ;; (c-fill! p "type" "member" value ...): stores each value in its member of the struct at p, and gives p.
+  (defmacro c-fill! (p type &rest xs) (filled p type xs))
+
+  ;; (c-make "type" "member" value ...): a new block of the type's size, zeros but for those members.
+  (defmacro c-make (type &rest xs) (filled (list 'c-clear (const-index (cat "sizeof(" type ")"))) type xs))
+
+  ;; (c-get p "type.member"): that member of the struct at p.
+  (defmacro c-get (p s) `(load-field ,p ,(member-index s) 0))
+
+  ;; (c-set! p "type.member" v): stores v there.
+  (defmacro c-set! (p s v) `(store-field! ,p ,(member-index s) 0 ,v))
+
+  ;; (c-get-at p "type.array[0]" n): element n of an array member.
+  (defmacro c-get-at (p s n) `(load-field ,p ,(member-index s) ,n))
+
+  ;; (c-set-at! p "type.array[0]" n v): stores v in element n.
+  (defmacro c-set-at! (p s n v) `(store-field! ,p ,(member-index s) ,n ,v))
+
+  ;; (c-in p "type.member"): the address of that member.
+  (defmacro c-in (p s) (list '+ p (list 'c-word (member-index s))))
+
+  ;; (c-in-at p "type.array[0]" n): the address of element n.
+  (defmacro c-in-at (p s n)
+    (list '+ p (list '+ (list 'c-word (member-index s)) (list '* n (list 'c-word (fx+ (member-index s) 1))))))
+
+  ;; (c-addr "object"): the address of an object of the runtime.
+  (defmacro c-addr (s) `(c-entry ,(object-index s)))
+
+  ;; (c-new "type"): a zeroed block of exactly its size.
+  (defmacro c-new (s) `(c-clear ,(const-index (cat "sizeof(" s ")"))))
+
+  ;; A zeroed block whose size is word i of the first table.
+  (def c-clear ((i i64)) -> int !ffi (k/zbuf (c-word i)))
+
+  ;; The FFI type of C type c. An enum is an int, and what is not listed is a pointer.
+  (def- ffi-type ((c any)) -> any
+    (let ((r (assoc c '(("void" . void) ("bool" . bool) ("int" . i32) ("unsigned" . u32) ("uint32_t" . u32) ("int64_t" . i64)
+                        ("uint64_t" . u64) ("size_t" . u64) ("unsigned long long" . u64) ("float" . f32) ("CUdeviceptr" . u64)
+                        ("ncclResult_t" . i32) ("ncclDataType_t" . i32) ("ncclComm_t" . c-ptr) ("CUstream" . c-ptr) ("CUevent" . c-ptr)
+                        ("CUfunction" . c-ptr) ("CUresult" . i32) ("cublasStatus_t" . i32) ("RtLtEpilogue" . i32) ("RtLtHandle" . c-ptr)
+                        ("RtLtOp" . c-ptr) ("RtLtLayout" . c-ptr) ("RtLtPreference" . c-ptr)))))
+      (cond (r (cdr r)) ((equal (sub c (fx- (len c) 1) (len c)) "*") 'c-ptr) (t (error (cat "c_abi: no FFI type for " c))))))
+
+  ;; The FFI types of the parameters cs.
+  (def- ffi-types ((cs (list any))) -> (list any) (if (null cs) nil (cons (ffi-type (car cs)) (ffi-types (cdr cs)))))
+
+  ;; The parameters of FFI types ts with names from ns.
+  (def- named ((ts (list any)) (ns (list any))) -> (list any)
+    (if (null ts) nil (cons (list (car ns) (car ts)) (named (cdr ts) (cdr ns)))))
+
+  ;; (c-call "function" argument ...): calls a function of the runtime.
+  (defmacro c-call (s &rest args)
+    (let ((r (fn-row s)))
+      (append (list 'call-c-fn (list 'c-fn (ffi-types (nth 2 r)) '-> (ffi-type (nth 1 r)))
+                    (list 'c-entry (fn-index s)))
+              args)))
+
+  ;; (c-callback "type.member" f): a C function pointer to the Alien function f for that member.
+  (defmacro c-callback (s f)
+    (let ((r (hook-row s)))
+      (list 'ffi-callback f (named (ffi-types (nth 2 r)) '(a b c d e f g h i j k l m n o p)) '-> (ffi-type (nth 1 r))))))

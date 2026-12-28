@@ -1,0 +1,85 @@
+;;; Sessions of the built runtime library, libalien_ml_rt, which the drivers cpu_pr1_live.aln, cpu_pr1_ops.aln and
+;;; cpu_pr1_oom.aln load with dlopen like an application would.
+
+(module w18_pure_drivers.live_runtime
+  (import w18_pure_drivers.driver_kit :as k)
+  (export Runtime runtime-lib runtime-path open-runtime! close-runtime! session! end-session! upload! ask result-of download!
+          free! run!)
+
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; The library handle and its entry points.
+  (struct Runtime (lib int) (create int) (destroy int) (upload int) (exec int) (download int) (free int))
+
+  ;; The library that the first argument of the program names.
+  (def runtime-path () -> str !io (let ((av (sys-argv))) (if (fx< (len av) 2) (error "usage: driver <runtime library>") (nth 1 av))))
+
+  ;; Address of entry point nm, which the library must have.
+  (def- entry ((lib int) (nm str)) -> int !ffi (let ((p (c-dlsym lib nm))) (if (= p 0) (error (cat "runtime has no " nm)) p)))
+
+  ;; Loads the library and finds its entry points, as one check.
+  (def open-runtime! ((path str)) -> Runtime !ffi
+    (let ((lib (k/scope (c-dlopen (k/cstr path) 2))))
+      (k/chk! "runtime library loaded" (not (= lib 0)))
+      (make-runtime lib (entry lib "alien_ml_ffi_create") (entry lib "alien_ml_ffi_destroy") (entry lib "alien_ml_ffi_upload")
+                    (entry lib "alien_ml_ffi_exec_cmd") (entry lib "alien_ml_ffi_download") (entry lib "alien_ml_ffi_free"))))
+
+  ;; Unloads the library.
+  (def close-runtime! ((rt Runtime)) -> i64 !ffi (c-dlclose (runtime-lib rt)))
+
+  ;; A CPU session with nt threads.
+  (def session! ((rt Runtime) (nt i64)) -> int !ffi
+    (k/scope
+      (let ((s (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (runtime-create rt) (k/cstr "cpu") nt)))
+        (k/chk! "session created" (not (= s 0)))
+        s)))
+
+  ;; Ends session s.
+  (def end-session! ((rt Runtime) (s int)) -> bool !ffi
+    (k/chk! "session ended" (fx= (call-c-fn (c-fn (c-ptr) -> i32) (runtime-destroy rt) s) 0)))
+
+  ;; Copies n elements of dtype dt at p into the session and returns their handle.
+  (def upload! ((rt Runtime) (s int) (dt i64) (p int) (n i64)) -> int !ffi
+    (k/scope
+      (let* ((h (k/zbuf 8))
+             (rc (call-c-fn (c-fn (c-ptr i32 c-ptr i64 c-ptr) -> i32) (runtime-upload rt) s dt p n h)))
+        (k/chk! "upload" (fx= rc 0))
+        (ffi-read-u64 h 0))))
+
+  ;; Sends one request and returns the reply. A reply of no bytes fails.
+  (def ask ((rt Runtime) (s int) (req str)) -> str !ffi
+    (k/scope
+      (let* ((b (k/zbuf 512))
+             (n (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) (runtime-exec rt) s (k/cstr req) (len req) b 511)))
+        (k/chk! "reply" (> n 0))
+        (k/cstr-at b 512))))
+
+  ;; The number that starts at byte i of s, up to the next space or line end.
+  (def- number-at ((s str) (i i64) (acc int)) -> int
+    (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57)) acc
+      (number-at s (fx+ i 1) (+ (* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Handle of the result in the reply "OK request handle", or 0.
+  (def result-of ((reply str)) -> int
+    (if (or (fx< (len reply) 6) (not (equal (sub reply 0 3) "OK "))) 0
+      (let ((sp (string-find reply " " 3))) (if (fx< sp 0) 0 (number-at reply (fx+ sp 1) 0)))))
+
+  ;; Fills the block out of nb bytes with the value of handle h, which must have exactly that size.
+  (def download! ((rt Runtime) (s int) (h int) (out int) (nb i64)) -> bool !ffi
+    (k/scope
+      (let* ((got (k/zbuf 8))
+             (rc (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32) (runtime-download rt) s h out nb got)))
+        (k/chk! "download" (and (fx= rc 0) (= (k/w got 0) nb))))))
+
+  ;; Frees handle h. True when the session knew it.
+  (def free! ((rt Runtime) (s int) (h int)) -> bool !ffi
+    (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (runtime-free rt) s h) 0))
+
+  ;; Runs req and moves its result of nb bytes into the block out.
+  (def run! ((rt Runtime) (s int) (req str) (out int) (nb i64)) -> bool !ffi
+    (let* ((reply (ask rt s req)) (h (result-of reply)))
+      (if (= h 0) (error (cat "driver check failed: " req " -> " reply)) nil)
+      (download! rt s h out nb)
+      (k/chk! "result freed" (free! rt s h)))))

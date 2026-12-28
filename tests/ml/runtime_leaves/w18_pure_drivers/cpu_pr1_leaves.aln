@@ -1,0 +1,134 @@
+;;; The exports of rt_cpu_pr1_leaves.aln and rt_cpu_pr1_istft_leaves.aln as the C callers see them: every byte slice is an
+;;; address and a length in bytes. The drivers cpu_pr1_*.aln share these names.
+
+(module w18_pure_drivers.cpu_pr1_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (export range pad1 pad2 rope sdpa causal-keys any-nf nf-1d nf-2d conv1 conv2 co-bounds job-coords convt2 istft-plan seam-slots
+          scan-win pass2 ext-plan max-tabs scan-frame band-mask plan-all window setup ext-init ext-begin pack gemm sparse)
+
+  (extern-c c-range "pr1_as_worker_range" ((total i64) (tid i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Items of worker tid among nt, as first and end at o.
+  (def range ((total int) (tid int) (nt int) (o int) (on int)) -> i64 !ffi (c-range total tid nt o on))
+  (extern-c c-pad1 "pr1_as_pad1d_plan" ((v c-ptr) (vn i64) (dt i64) (n i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Plan of a 1D padding for the five words at v.
+  (def pad1 ((v int) (vn int) (dt int) (n int) (nt int) (o int) (on int)) -> i64 !ffi (c-pad1 v vn dt n nt o on))
+  (extern-c c-pad2 "pr1_as_pad2d_plan" ((v c-ptr) (vn i64) (dt i64) (n i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Plan of a 2D padding for the six words at v.
+  (def pad2 ((v int) (vn int) (dt int) (n int) (nt int) (o int) (on int)) -> i64 !ffi (c-pad2 v vn dt n nt o on))
+  (extern-c c-rope "pr1_as_rope_plan"
+    ((v c-ptr) (vn i64) (dx i64) (dc i64) (ds i64) (nx i64) (nc i64) (ns i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Plan of a rotary embedding for the four words at v.
+  (def rope ((v int) (vn int) (dx int) (dc int) (ds int) (nx int) (nc int) (ns int) (nt int) (o int) (on int)) -> i64 !ffi
+    (c-rope v vn dx dc ds nx nc ns nt o on))
+  (extern-c c-sdpa "pr1_as_sdpa_plan" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)
+  ;; Plan of an attention request of 23 words at r.
+  (def sdpa ((r int) (rn int) (o int) (on int)) -> i64 !ffi (c-sdpa r rn o on))
+  (extern-c c-causal-keys "pr1_as_sdpa_causal_nkeys" ((causal i64) (qe i64) (sq i64) (sk i64)) -> i64)
+  ;; Keys that query qe may see.
+  (def causal-keys ((causal int) (qe int) (sq int) (sk int)) -> i64 !ffi (c-causal-keys causal qe sq sk))
+  (extern-c c-any-nf "pr1_as_has_any_nf_f32" ((p c-ptr) (pn i64) (n i64)) -> i64)
+  ;; Whether the n floats at w hold a non-finite one.
+  (def any-nf ((p int) (pn int) (n int)) -> i64 !ffi (c-any-nf p pn n))
+  (extern-c c-nf-1d "pr1_as_scan_nf_1d" ((p c-ptr) (pn i64) (o c-ptr) (on i64) (co i64) (ci i64) (kn i64)) -> i64)
+  ;; First and last non-finite tap of each output channel.
+  (def nf-1d ((p int) (pn int) (o int) (on int) (co int) (ci int) (kn int)) -> i64 !ffi (c-nf-1d p pn o on co ci kn))
+  (extern-c c-nf-2d "pr1_as_scan_nf_2d"
+    ((p c-ptr) (pn i64) (o c-ptr) (on i64) (co i64) (ci i64) (kh i64) (kw i64)) -> i64)
+  ;; The same in both directions of a filter.
+  (def nf-2d ((p int) (pn int) (o int) (on int) (co int) (ci int) (kh int) (kw int)) -> i64 !ffi
+    (c-nf-2d p pn o on co ci kh kw))
+  (extern-c c-conv1 "pr1_as_conv1d_plan"
+    ((v c-ptr) (vn i64) (dx i64) (dw i64) (db i64) (nx i64) (nw i64) (nb i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Plan of a Conv1d for the eight words at v.
+  (def conv1 ((v int) (vn int) (dx int) (dw int) (db int) (nx int) (nw int) (nb int) (nt int) (o int) (on int)) -> i64 !ffi
+    (c-conv1 v vn dx dw db nx nw nb nt o on))
+  (extern-c c-conv2 "pr1_as_conv2d_plan"
+    ((v c-ptr) (vn i64) (dx i64) (dw i64) (db i64) (nx i64) (nw i64) (nb i64) (prefix i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Plan of a Conv2d for the eleven words at v.
+  (def conv2 ((v int) (vn int) (dx int) (dw int) (db int) (nx int) (nw int) (nb int) (prefix int) (nt int) (o int) (on int)) -> i64 !ffi
+    (c-conv2 v vn dx dw db nx nw nb prefix nt o on))
+  (extern-c c-co-bounds "pr1_as_conv2d_co_bounds" ((co i64) (ti i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Output channels of thread ti among nt.
+  (def co-bounds ((co int) (ti int) (nt int) (o int) (on int)) -> i64 !ffi (c-co-bounds co ti nt o on))
+  (extern-c c-job-coords "pr1_as_conv2d_job_coords"
+    ((job i64) (i1 i64) (nc i64) (ns i64) (co i64) (ct i64) (so i64) (st i64) (o c-ptr) (on i64)) -> i64)
+  ;; Output rows and channels of one job.
+  (def job-coords ((job int) (i1 int) (nc int) (ns int) (co int) (ct int) (so int) (st int) (o int) (on int)) -> i64 !ffi
+    (c-job-coords job i1 nc ns co ct so st o on))
+  (extern-c c-convt2 "pr1_as_conv_t2d_plan"
+    ((v c-ptr) (vn i64) (dx i64) (dw i64) (db i64) (nx i64) (nw i64) (nb i64) (nt i64) (o c-ptr) (on i64)) -> i64)
+  ;; Plan of a ConvTranspose2d for the nine words at v.
+  (def convt2 ((v int) (vn int) (dx int) (dw int) (db int) (nx int) (nw int) (nb int) (nt int) (o int) (on int)) -> i64 !ffi
+    (c-convt2 v vn dx dw db nx nw nb nt o on))
+  (extern-c c-istft-plan "pr1_as_istft_plan"
+    ((v c-ptr) (vn i64) (dts i64) (nr i64) (ni i64) (nw i64) (nt i64) (o c-ptr) (on i64) (tab c-ptr) (tn i64)) -> i64)
+  ;; Plan of an inverse STFT for the four words at v, with its thread tables.
+  (def istft-plan ((v int) (vn int) (dts int) (nr int) (ni int) (nw int) (nt int) (o int) (on int) (tab int) (tn int)) -> i64 !ffi
+    (c-istft-plan v vn dts nr ni nw nt o on tab tn))
+  (extern-c c-seam-slots "pr1_as_istft_fill_seam_slots"
+    ((pl c-ptr) (pn i64) (tab c-ptr) (tn i64) (o c-ptr) (on i64)) -> i64)
+  ;; Marks frames that touch another thread's samples.
+  (def seam-slots ((pl int) (pn int) (tab int) (tn int) (o int) (on int)) -> i64 !ffi
+    (c-seam-slots pl pn tab tn o on))
+  (extern-c c-scan-win "pr1_as_istft_scan_win" ((p c-ptr) (pn i64) (n i64) (mnz i64) (o c-ptr) (on i64)) -> i64)
+  ;; Range of the window weights, ignoring those below bits mnz.
+  (def scan-win ((p int) (pn int) (n int) (mnz int) (o int) (on int)) -> i64 !ffi (c-scan-win p pn n mnz o on))
+  (extern-c c-pass2 "pr1_as_istft_pass2_seg"
+    ((tab c-ptr) (tn i64) (ne i64) (ps i64) (pe i64) (il i64) (ih i64) (o c-ptr) (on i64)) -> i64)
+  ;; Part of the output that one thread normalizes.
+  (def pass2 ((tab int) (tn int) (ne int) (ps int) (pe int) (il int) (ih int) (o int) (on int)) -> i64 !ffi
+    (c-pass2 tab tn ne ps pe il ih o on))
+  (extern-c c-ext-plan "pr1_as_istft_ext_plan" ((nf i64) (ws i64) (nb i64) (el i64) (o c-ptr) (on i64)) -> i64)
+  ;; Buffer sizes of the extended-range transform.
+  (def ext-plan ((nf int) (ws int) (nb int) (el int) (o int) (on int)) -> i64 !ffi (c-ext-plan nf ws nb el o on))
+  (extern-c c-max-tabs "pr1_as_istft_ext_build_max_tabs"
+    ((p c-ptr) (pn i64) (ws i64) (nf i64) (hop i64) (fr i64) (wp c-ptr) (wn i64) (tab c-ptr) (tn i64)) -> i64)
+  ;; Largest weights around each sample.
+  (def max-tabs ((p int) (pn int) (ws int) (nf int) (hop int) (fr int) (wp int) (wn int) (tab int) (tn int)) -> i64 !ffi
+    (c-max-tabs p pn ws nf hop fr wp wn tab tn))
+  (extern-c c-scan-frame "pr1_as_istft_ext_scan_frame"
+    ((re c-ptr) (rn i64) (im c-ptr) (in i64) (nb i64) (mnz i64) (o c-ptr) (on i64)) -> i64)
+  ;; Range of the magnitudes of one frame.
+  (def scan-frame ((re int) (rn int) (im int) (in int) (nb int) (mnz int) (o int) (on int)) -> i64 !ffi
+    (c-scan-frame re rn im in nb mnz o on))
+  (extern-c c-band-mask "pr1_as_istft_ext_band_mask"
+    ((re c-ptr) (rn i64) (im c-ptr) (in i64) (nb i64) (mb i64) (fm i64) (hc i64) (mnz i64) (rb c-ptr) (rbn i64) (ib c-ptr) (ibn i64) (o c-ptr) (on i64)) -> i64)
+  ;; Bins of one frame in a band of magnitudes.
+  (def band-mask ((re int) (rn int) (im int) (in int) (nb int) (mb int) (fm int) (hc int) (mnz int) (rb int) (rbn int) (ib int) (ibn int) (o int) (on int)) -> i64 !ffi
+    (c-band-mask re rn im in nb mb fm hc mnz rb rbn ib ibn o on))
+  (extern-c c-plan-all "pr1_as_istft_plan_all" ((r c-ptr) (rn i64) (pl c-ptr) (pn i64) (tab c-ptr) (tn i64)) -> i64)
+  ;; Plan and all tables of an inverse STFT request.
+  (def plan-all ((r int) (rn int) (pl int) (pn int) (tab int) (tn int)) -> i64 !ffi (c-plan-all r rn pl pn tab tn))
+  (extern-c c-window "pr1_as_istft_window"
+    ((p c-ptr) (n i64) (r c-ptr) (rn i64) (pl c-ptr) (pn i64) (norm c-ptr) (nn i64) (pk c-ptr) (kn i64)) -> i64)
+  ;; Peak of the window and its place in the padded one.
+  (def window ((p int) (n int) (r int) (rn int) (pl int) (pn int) (norm int) (nn int) (pk int) (kn int)) -> i64 !ffi
+    (c-window p n r rn pl pn norm nn pk kn))
+  (extern-c c-setup "pr1_as_istft_setup"
+    ((r c-ptr) (rn i64) (pl c-ptr) (pn i64) (norm c-ptr) (nn i64) (en c-ptr) (enn i64) (inv c-ptr) (in i64) (sl c-ptr) (sn i64) (peak f64)) -> i64)
+  ;; Energy, inverse energy and seam slots.
+  (def setup ((r int) (rn int) (pl int) (pn int) (norm int) (nn int) (en int) (enn int) (inv int) (in int) (sl int) (sn int) (peak f64)) -> i64 !ffi
+    (c-setup r rn pl pn norm nn en enn inv in sl sn peak))
+  (extern-c c-ext-init "pr1_as_istft_ext_init" ((r c-ptr) (rn i64) (pl c-ptr) (pn i64) (st c-ptr) (sn i64)) -> i64)
+  ;; Layout of the extended-range buffers.
+  (def ext-init ((r int) (rn int) (pl int) (pn int) (st int) (sn int)) -> i64 !ffi (c-ext-init r rn pl pn st sn))
+  (extern-c c-ext-begin "pr1_as_istft_ext_begin"
+    ((st c-ptr) (sn i64) (p c-ptr) (n i64) (wp c-ptr) (wn i64) (tab c-ptr) (tn i64) (inv c-ptr) (in i64) (ex c-ptr) (en i64)) -> i64)
+  ;; Tables of the extended-range transform.
+  (def ext-begin ((st int) (sn int) (p int) (n int) (wp int) (wn int) (tab int) (tn int) (inv int) (in int) (ex int) (en int)) -> i64 !ffi
+    (c-ext-begin st sn p n wp wn tab tn inv in ex en))
+  (extern-c c-pack "pr1_as_pack"
+    ((x c-ptr) (y c-ptr) (v c-ptr) (vn i64) (wo i64) (s i64) (nc i64) (kn i64) (kc i64)) -> i64)
+  ;; Packs a panel of the image.
+  (def pack ((x int) (y int) (v int) (vn int) (wo int) (s int) (nc int) (kn int) (kc int)) -> i64 !ffi
+    (c-pack x y v vn wo s nc kn kc))
+  (extern-c c-gemm "pr1_as_gemm"
+    ((a c-ptr) (lda i64) (b c-ptr) (ldb i64) (y c-ptr) (ldc i64) (bias c-ptr) (add i64) (mc i64) (nc i64) (kc i64) (first i64)) -> i64)
+  ;; Multiplies packed panels.
+  (def gemm ((a int) (lda int) (b int) (ldb int) (y int) (ldc int) (bias int) (add int) (mc int) (nc int) (kc int) (first int)) -> i64 !ffi
+    (c-gemm a lda b ldb y ldc bias add mc nc kc first))
+  (extern-c c-sparse "pr1_as_sparse"
+    ((x c-ptr) (p c-ptr) (y c-ptr) (v c-ptr) (vn i64) (nf c-ptr) (nn i64) (ho i64) (wo i64) (bias f32)) -> i64)
+  ;; Convolves one output channel tap by tap.
+  (def sparse ((x int) (p int) (y int) (v int) (vn int) (nf int) (nn int) (ho int) (wo int) (bias f64)) -> i64 !ffi
+    (c-sparse x p y v vn nf nn ho wo bias)))
