@@ -1,0 +1,173 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
+;;; tests/ml/runtime_leaves/m18_leaf_seed_cache_test.aln -- --seed-dir leaf cache tests.
+;;;
+;;; Covers:
+;;;   1. runtime_build.aln skips --seed-dir for older checkouts whose builder lacks it,
+;;;      and passes --seed-dir when the builder supports it.
+;;;   2. --stamp-key never seeds across targets (AArch64 seed vs x86-64-none output).
+;;;   3. Read-only (0555) --seed-dir works without creating files, copies only the requested
+;;;      batch leaves (no extra .o pollution), and treats a missing .lock as a clean miss.
+;;;   4. Damaged seed object is rejected and rebuilt byte-identically; symlink and ".."
+;;;      --seed-dir paths fail closed.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+
+;; Aborts with a tagged failure message when ok is nil.
+(def- chk! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_leaf_seed_cache_test FAIL: " label))))
+
+;; Resolves build/<name> or PATH tool.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (cat "build/" name)))
+    (if (sh/file-p local)
+      local
+      (let ((w (sh/exec-cmd (list "which" name) "")))
+        (if (fx= (at w 0) 0) (s/trim (at w 1)) (error (cat "missing tool: " name)))))))
+
+;; Counts entries in xs ending with suf.
+(def- count-suffix-loop ((xs (list str)) (suf str) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (count-suffix-loop (cdr xs) suf (if (s/ends-with (car xs) suf) (fx+ acc 1) acc))))
+
+;; Counts files in dir whose name ends with suffix.
+(def- count-suffix ((dir str) (suf str)) -> i64 (!fs-ro)
+  (count-suffix-loop (sys-readdir dir) suf 0))
+
+;; Runs build_fs_leaf_obj.aln with extra args.
+(def- run-builder ((ar str) (args (list str))) -> any (!exec)
+  (sh/exec-cmd (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln") args) ""))
+
+;; Tests runtime_build.aln compatibility with older builders lacking --seed-dir (M1).
+(def- test-older-builder-compat! ((tmp str) (ar str)) -> bool (!fs !fs-ro !exec)
+  (let* ((fake-repo (sh/path-join tmp "fake_repo"))
+         (fake-kern (sh/path-join fake-repo "ext/ml/kernels"))
+         (fake-bld (sh/path-join fake-repo "ext/ml/build"))
+         (fake-bin (sh/path-join fake-repo "build"))
+         (out-dir (sh/path-join tmp "rb_out"))
+         (bldr (sh/path-join fake-kern "build_fs_leaf_obj.aln"))
+         (flag-log (sh/path-join tmp "seen_args.txt"))
+         (al (find-tool "alien"))
+         (vf (find-tool "alien-ir-verify")))
+    (sh/mkdir-p fake-kern)
+    (sh/mkdir-p fake-bld)
+    (sh/mkdir-p fake-bin)
+    (sh/mkdir-p out-dir)
+    (sh/exec-cmd (list "cp" ar (sh/path-join fake-bin "alien-run")) "")
+    (sh/exec-cmd (list "cp" al (sh/path-join fake-bin "alien")) "")
+    (sh/exec-cmd (list "cp" vf (sh/path-join fake-bin "alien-ir-verify")) "")
+    (sh/exec-cmd (list "cp" (find-tool "alien-compiler") (sh/path-join fake-bin "alien-compiler")) "")
+    ;; Older builder file does not mention the seed option; exits non-zero on unknown --seed-*.
+    (write-file bldr
+      (cat "(import str :as s)\n"
+           "(def xa-cli-main () -> i64 (!io !fs)\n"
+           "  (let* ((args (cdr (sys-argv)))\n"
+           "         (joined (string-join args \" \")))\n"
+           "    (write-file \"" flag-log "\" joined)\n"
+           "    (if (s/contains joined \"--seed-\") (error \"unknown option\") (progn (print \"-DOLD_BUILDER_OK\") 0))))\n"))
+    (let ((r1 (rb/emit-ptx-overlays-into fake-repo out-dir "w8a-cublas")))
+      (chk! (cat "older builder succeeds: " (str r1)) (eq (car r1) 'ok))
+      (chk! "older builder got no --seed-dir" (not (s/contains (read-file flag-log) "--seed-dir"))))
+    (write-file bldr
+      (cat "(import str :as s)\n"
+           "(def xa-cli-main () -> i64 (!io !fs)\n"
+           "  (let ((args (cdr (sys-argv))))\n"
+           "    (write-file \"" flag-log "\" (string-join args \" \"))\n"
+           "    (if (null (member \"--seed-dir\" args))\n"
+           "      (error \"expected --seed-dir\")\n"
+           "      (progn (print \"-DNEW_BUILDER_OK\") 0))))\n"))
+    (let ((r2 (rb/emit-ptx-overlays-into fake-repo out-dir "w8a-cublas")))
+      (chk! (cat "new builder succeeds: " (str r2)) (eq (car r2) 'ok))
+      (chk! "new builder got --seed-dir" (s/contains (read-file flag-log) "--seed-dir")))
+    t))
+
+;; Tests --stamp-key never seeds across targets (M2: AArch64 seed vs x86-64-none output).
+(def- test-stamp-key-cross-target! ((tmp str) (ar str)) -> bool (!fs !fs-ro !exec)
+  (let* ((seed-d (sh/path-join tmp "m2_seed"))
+         (out-d (sh/path-join tmp "m2_out"))
+         (src "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln")
+         (qdef "xa-vulkan-spirv-leaves-src")
+         (seed-o (sh/path-join seed-d "leaf_a.o"))
+         (out-o (sh/path-join out-d "leaf_a.o")))
+    (sh/mkdir-p seed-d)
+    (sh/mkdir-p out-d)
+    (let ((r1 (run-builder ar
+                (list "--src" src "--quoted-def" qdef "--out" seed-o
+                      "--target" "aarch64-none" "--format" "elf64" "--stamp-key" "m2-stamp-v1"))))
+      (chk! "m2 aarch64 seed build ok" (fx= (at r1 0) 0)))
+    (let ((r2 (run-builder ar
+                (list "--src" src "--quoted-def" qdef "--out" out-o
+                      "--target" "x86-64-none" "--format" "elf64" "--stamp-key" "m2-stamp-v1"
+                      "--seed-dir" seed-d))))
+      (chk! "m2 x86-64 build with aarch64 seed ok" (fx= (at r2 0) 0)))
+    (let ((b-seed (read-file seed-o))
+          (b-out (read-file out-o)))
+      (chk! "seed ELF e_machine is AArch64 (183)" (fx= (byte b-seed 18) 183))
+      (chk! "out ELF e_machine is x86-64 (62)" (fx= (byte b-out 18) 62)))
+    t))
+
+;; Tests read-only seed dir, exact batch set, missing .lock miss, damaged seed rebuild, symlink & ".." refusal.
+(def- test-seed-isolation-and-safety! ((tmp str) (ar str)) -> bool (!fs !fs-ro !exec)
+  (let* ((seed-d (sh/path-join tmp "s_seed"))
+         (out-ro (sh/path-join tmp "s_out_ro"))
+         (out-nl (sh/path-join tmp "s_out_nolock"))
+         (out-dm (sh/path-join tmp "s_out_dmg"))
+         (sym-d (sh/path-join tmp "s_sym"))
+         (leaf-a "rt_w8a_cublas_leaves_a.o"))
+    (sh/mkdir-p seed-d)
+    (sh/mkdir-p out-ro)
+    (sh/mkdir-p out-nl)
+    (sh/mkdir-p out-dm)
+    (let ((r0 (run-builder ar (list "--batch-w2" "w8a-cublas" "--out-dir" seed-d))))
+      (chk! "seed w8a-cublas build ok" (fx= (at r0 0) 0)))
+    (let ((clean-a (read-file (sh/path-join seed-d leaf-a))))
+      ;; Plant unrelated extra leaf in seed-d to ensure batch seeding copies ONLY requested leaves.
+      (write-file (sh/path-join seed-d "extra_unused.o") "extra")
+      (write-file (sh/path-join seed-d "extra_unused.o.sha256") "deadbeef")
+      (write-file (sh/path-join seed-d "extra_unused.o.lock") "")
+      (let ((n-before (length (sys-readdir seed-d))))
+        (sh/exec-cmd (list "chmod" "0555" seed-d) "")
+        (let ((r1 (run-builder ar (list "--batch-w2" "w8a-cublas" "--out-dir" out-ro "--seed-dir" seed-d))))
+          (sh/exec-cmd (list "chmod" "0755" seed-d) "")
+          (chk! "read-only 0555 seed-dir succeeds" (fx= (at r1 0) 0)))
+        (chk! "read-only seed-dir created 0 files" (fx= (length (sys-readdir seed-d)) n-before))
+        (chk! "exact 3 .o files in out-ro" (fx= (count-suffix out-ro ".o") 3))
+        (chk! "extra_unused.o not copied" (not (sh/file-p (sh/path-join out-ro "extra_unused.o"))))
+        (chk! "seeded leaf byte-identical" (equal (read-file (sh/path-join out-ro leaf-a)) clean-a)))
+      ;; Missing .lock in seed-dir must be a clean miss and must NOT recreate .lock in seed-dir.
+      (let ((lk-a (sh/path-join seed-d (cat leaf-a ".lock"))))
+        (sys-unlink lk-a)
+        (let ((r2 (run-builder ar (list "--batch-w2" "w8a-cublas" "--out-dir" out-nl "--seed-dir" seed-d))))
+          (chk! "missing seed .lock still builds ok" (fx= (at r2 0) 0))
+          (chk! "missing seed .lock not recreated" (not (sh/file-p lk-a)))
+          (chk! "rebuilt leaf byte-identical" (equal (read-file (sh/path-join out-nl leaf-a)) clean-a))))
+      ;; Damaged seed .o must fail digest verification and rebuild cleanly.
+      (write-file (sh/path-join seed-d (cat leaf-a ".lock")) "")
+      (write-file (sh/path-join seed-d leaf-a) (cat "CORRUPT" (sub clean-a 7 (len clean-a))))
+      (let ((r3 (run-builder ar (list "--batch-w2" "w8a-cublas" "--out-dir" out-dm "--seed-dir" seed-d))))
+        (chk! "damaged seed rebuilt ok" (fx= (at r3 0) 0))
+        (chk! "damaged seed output matches clean bytes" (equal (read-file (sh/path-join out-dm leaf-a)) clean-a)))
+      ;; Symlinked and ".." --seed-dir must fail closed.
+      (sh/exec-cmd (list "ln" "-s" seed-d sym-d) "")
+      (let ((r-sym (run-builder ar (list "--batch-w2" "w8a-cublas" "--out-dir" out-dm "--seed-dir" sym-d)))
+            (r-dot (run-builder ar (list "--batch-w2" "w8a-cublas" "--out-dir" out-dm
+                                         "--seed-dir" (cat seed-d "/../s_seed")))))
+        (chk! "symlink --seed-dir rejected" (not (fx= (at r-sym 0) 0)))
+        (chk! ".. --seed-dir rejected" (not (fx= (at r-dot 0) 0))))
+      t)))
+
+(let* ((ar (find-tool "alien-run"))
+       (tmp (sh/mktemp-dir "m18_leaf_seed_cache_"))
+       (tr (xa-try
+             (lambda () -> bool
+               (test-older-builder-compat! tmp ar)
+               (test-stamp-key-cross-target! tmp ar)
+               (test-seed-isolation-and-safety! tmp ar)
+               t))))
+  (sh/exec-cmd (list "chmod" "-R" "u+w" tmp) "")
+  (sh/exec-cmd (list "rm" "-rf" tmp) "")
+  (if (eq (at tr 0) 'ok)
+    (print "M18_LEAF_SEED_CACHE_OK")
+    (error (str (at tr 1)))))
