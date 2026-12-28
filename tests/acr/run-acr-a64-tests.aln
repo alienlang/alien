@@ -1,7 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/acr/run-acr-a64-tests.aln -- End-to-end AArch64 ACR compilation & QEMU verification suite
 ;;; Compiles t01..t07, t09..t22, t25 and t26 (plus t02 O2 and --coop starvation ablation) to Linux AArch64 ELF64
-;;; binaries using build/alien-compiler and build/alien, and executes every binary under qemu-aarch64.
+;;; binaries using build/alien-compiler and build/alien, and executes every binary under qemu-aarch64. The planner
+;;; turns every step into a numbered unit first; --jobs then runs independent units in supervised parallel sessions
+;;; and keeps timing-sensitive fixtures in a serial tail, while --jobs 1 runs the same plan in exact order.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln [options]
 
@@ -126,24 +128,18 @@
         (record-fail tly "xa-acr-selftest-a64"
           (cat "rc=" (str (at sr 0)) " " (head-diag (at sr 1) (at sr 2))))))))
 
-;; Verify each forged hook stub fixture is rejected by the AArch64 ACR compile entries at -O1 and -O2.
-(def- run-a64-hook-negatives ((tly Tally) (acr-comp str) (work-dir str) cases) -> Tally (!io !fs !exec)
-  (cond
-    ((null cases) tly)
-    ((not (shard-own-p tly))
-     (run-a64-hook-negatives (shard-next tly) acr-comp work-dir (cdr cases)))
-    (t
-     (let* ((tly (shard-next tly))
-            (c (car cases))
-            (src (fixture-src tly (car c)))
-            (e1 (hook-negative-one acr-comp work-dir (car c) src (cdr c) "xa-acr-compile-a64-elf-packed" "O1" t))
-            (e2 (if (equal e1 "")
-                  (hook-negative-one acr-comp work-dir (car c) src (cdr c) "xa-acr-compile-a64-elf-o2-packed" "O2" t)
-                  e1))
-            (tly2 (if (equal e2 "")
-                    (record-pass tly (cat "hook reject: " (car c) " [aarch64 O1+O2] (\"" (cdr c) "\", no ELF)"))
-                    (record-fail tly (cat "hook reject: " (car c) " [aarch64]") e2))))
-       (run-a64-hook-negatives tly2 acr-comp work-dir (cdr cases))))))
+;; Verify one forged hook stub fixture is rejected by the AArch64 ACR compile entries at -O1 and -O2. The tally
+;; already owns the case, because the planner gave each case its own shard slot.
+(def- run-a64-hook-one ((tly Tally) (acr-comp str) (work-dir str) c) -> Tally (!io !fs !exec)
+  (let* ((tly (shard-next tly))
+         (src (fixture-src tly (car c)))
+         (e1 (hook-negative-one acr-comp work-dir (car c) src (cdr c) "xa-acr-compile-a64-elf-packed" "O1" t))
+         (e2 (if (equal e1 "")
+               (hook-negative-one acr-comp work-dir (car c) src (cdr c) "xa-acr-compile-a64-elf-o2-packed" "O2" t)
+               e1)))
+    (if (equal e2 "")
+      (record-pass tly (cat "hook reject: " (car c) " [aarch64 O1+O2] (\"" (cdr c) "\", no ELF)"))
+      (record-fail tly (cat "hook reject: " (car c) " [aarch64]") e2))))
 
 ;; Build and run a module-importing ACR fixture via --target aarch64-linux --lib-dir lib --lib-dir tests/acr
 ;; with extra flags, environment overrides, label suffix tag-extra and argv prefix pre (e.g. an unshare wrapper) in front
@@ -186,17 +182,14 @@
   (cat "mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc"
        " && test ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 && exec \"$0\" \"$@\""))
 
-;; Run one AArch64 lib fixture as on a host without a binfmt_misc qemu-aarch64 entry: the fixture's self re-exec through
-;; /usr/bin/env then exits 126 (ENOEXEC) and must retry under qemu-aarch64 itself (Neon 80d90488 MEDIUM-4). Skips when
-;; unshare or a private binfmt_misc mount is unavailable.
-(def- run-a64-lib-case-nobinfmt ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (name str) (tsecs i64) (verbose bool))
-  -> Tally (!io !fs-ro !exec)
+;; The unshare prefix that runs a fixture as on a host without a binfmt_misc qemu-aarch64 entry, or nil when
+;; unshare or a private binfmt_misc mount isn't available. The planner probes this once: the fixture's self
+;; re-exec through /usr/bin/env then exits 126 (ENOEXEC) and must retry under qemu-aarch64 itself.
+(def- nobinfmt-prefix () -> any (!io !fs-ro !exec)
   (let* ((us (sh/which "unshare"))
          (pre (if (null us) nil (list us "-Urm" "/bin/sh" "-c" (nobinfmt-sh))))
          (probe (if (null pre) nil (sh/exec-timeout 20 nil (append pre (list "/bin/true")) ""))))
-    (if (or (null probe) (not (fx= (at probe 0) 0)))
-      (record-skip tly (cat name " [aarch64 no binfmt_misc]: unshare -Urm with a private binfmt_misc mount not available"))
-      (run-a64-lib-case tly acr-comp alien-cli qemu name "4" tsecs verbose nil nil " no binfmt_misc" pre))))
+    (if (or (null probe) (not (fx= (at probe 0) 0))) nil pre)))
 
 ;; Run tests/acr/codegen/t64_acr_dwarf_caps.aln --a64-only under alien-run with this suite's qemu-aarch64: `--acr -g` DWARF 4 /
 ;; CFI / .symtab, the static --caps matrix and --check-contracts traps inside green actors on AArch64.
@@ -579,23 +572,23 @@
             (lib-step "t_w14b_quic_tx_chunked" "4" 240 st2 nil " W=4" skip)
             (lib-step "t_w14b_quic_tx_chunked" "1" 240 st2 nil " W=1" quiet)))))
 
-;; Record a step's action when build/alien is missing (run-suite has already failed the run for it): a no-binfmt_misc
-;; case or a lib row carrying a no-CLI label records its `[SKIP] ... build/alien CLI not found` line, and every other
-;; CLI step passes through silently. Neither consumes a shard slot, so every shard reports the same skips.
-(def- a64-step-nocli ((tly Tally) kind (a (list any))) -> Tally !io
+;; The `[SKIP]` message for a step that needs build/alien when it is missing, or nil when the step passes through
+;; silently. Neither kind consumes a shard slot, so every shard reports the same skips.
+(def- a64-step-nocli-msg (kind (a (list any))) -> (? str)
   (cond
-    ((eq kind 'nobinfmt) (record-skip tly (cat (nth 0 a) " [aarch64 no binfmt_misc]: build/alien CLI not found")))
-    ((and (eq kind 'lib) (stringp (nth 6 a)))
-     (record-skip tly (cat (nth 0 a) (nth 6 a) " [aarch64]: build/alien CLI not found")))
-    (t tly)))
+    ((eq kind 'nobinfmt) (cat (nth 0 a) " [aarch64 no binfmt_misc]: build/alien CLI not found"))
+    ((and (eq kind 'lib) (stringp (nth 6 a))) (cat (nth 0 a) (nth 6 a) " [aarch64]: build/alien CLI not found"))
+    (t nil)))
 
-;; Run one suite step: a precompiled `bin` fixture, an `alien --acr` `lib` fixture, a no-binfmt_misc re-exec case or a
-;; named stage. Steps that need build/alien fall back to a64-step-nocli without it.
-(def- run-a64-step ((tly Tally) (acr-comp str) (alien-cli any) (qemu str) (work-dir str) (verbose bool) (step (list any)))
-  -> Tally (!io !fs !exec)
+;; Run one suite step against a tally that owns it: a precompiled `bin` fixture, an `alien --acr` `lib` fixture or
+;; a named stage. No-binfmt_misc cases arrive from the planner as plain lib actions, so they never reach here.
+(def- run-a64-step ((tly Tally) ctx (work-dir str) (step (list any))) -> Tally (!io !fs !exec !try)
   (let ((kind (car step))
         (a (cdr step))
-        (alien-ok (and (not (null alien-cli)) (sh/exec-p alien-cli))))
+        (acr-comp (at ctx 3))
+        (alien-cli (at ctx 4))
+        (qemu (at ctx 2))
+        (verbose (get (at ctx 0) "verbose")))
     (cond
       ((eq kind 'bin)
        (run-a64-case tly acr-comp qemu work-dir (nth 0 a) (nth 1 a)
@@ -603,77 +596,893 @@
          (nth 2 a) (nth 3 a) (nth 4 a) verbose))
       ((eq kind 'selftest) (run-a64-selftest tly acr-comp))
       ((eq kind 'ablation) (run-a64-fairness-ablation tly acr-comp qemu work-dir))
-      ((eq kind 'hooks) (run-a64-hook-negatives tly acr-comp work-dir (hook-negative-cases)))
       ((eq kind 'dwarf) (run-a64-dwarf-caps tly acr-comp alien-cli qemu))
       ((eq kind 'shake) (run-a64-tree-shake tly acr-comp alien-cli qemu))
-      ((not alien-ok) (a64-step-nocli tly kind a))
       ((eq kind 'lib)
        (run-a64-lib-case tly acr-comp alien-cli qemu (nth 0 a) (nth 1 a) (nth 2 a) verbose (nth 3 a) (nth 4 a) (nth 5 a) nil))
-      ((eq kind 'nobinfmt) (run-a64-lib-case-nobinfmt tly acr-comp alien-cli qemu (nth 0 a) (nth 1 a) verbose))
       (t (run-a64-t73-w96 tly acr-comp alien-cli qemu work-dir)))))
 
-;; Run every suite step in order, threading the tally.
-(def- run-a64-steps ((tly Tally) (acr-comp str) (alien-cli any) (qemu str) (work-dir str) (verbose bool) (steps (list any)))
-  -> Tally (!io !fs !exec)
-  (if (null steps)
-    tly
-    (run-a64-steps (run-a64-step tly acr-comp alien-cli qemu work-dir verbose (car steps))
-      acr-comp alien-cli qemu work-dir verbose (cdr steps))))
+;; True for fixtures that assert tight wall-clock, fairness or throughput numbers, print benchmark rates,
+;; sweep reclaim under a timer, or run the very largest fanouts. Under --jobs above 1 these share a short serial tail, so
+;; a 4-vCPU runner never judges them while three cross-compilers are also saturating the box. Deadlines of several
+;; seconds stay in the parallel phase: they already carry far more slack than qemu contention can eat.
+(def- serial-fixture-p ((name str)) -> bool
+  (not (null (member name
+               (list "t02_cpu_hog_fairness" "t04_recv_match_timers" "t09_work_stealing"
+                     "t20_acr_hardening_regress" "t39_acr_chaos"
+                     "t46_acr_rt_qos" "t48_acr_http_fastpath" "t49_acr_reactor_inline_timers"
+                     "t52_acr_timers_mbox_scale" "t53_acr_tls_crypto_perf" "t54_acr_dio_hol_isolation"
+                     "t57_acr_wire_raft_perf" "t59_acr_ring_handoff"
+                     "t66_acr_uring_p2"
+                     "t71_acr_fanout_glane_stress" "t72_acr_chaselev_steal_stress" "t73_acr_scale_500k_256w"
+                     "t77_acr_kill_blocking_waits" "t_perf_acr_http_home_rr"
+                     "t_r12_acr_kill_handoff" "t_r12_acr_perf_ws" "t_r15_acr_h2_tls_https_sec"
+                     "t_r15_acr_http_churn_rss" "t_r28_acr_idle_reclaim" "t_w11e_grpc_bidi_health"
+                     "t_w12a_dio_flock_mir" "t_w12c_raft_perf" "t_w14a_rss_scale"
+                     "t_w9b_runtime_perf" "t_w9e_tls_perf" "t_hunt_acr_cluster" "t58_acr_http_crown" "t35_acr_raft_kv" "t74_acr_ets_packed" "t_w65_peer_signal" "t_w11e_raft_wal_membership" "t_w11e_http_pool_psk" "t_r12_acr_net_sup_cluster" "t63_acr_quic_rfc9001" "t_w8f_ws_hardening" "t47_acr_grpc_h2_tls" "t67_acr_msg_mag_uring_send" "t55_acr_proto_hotpath" "t_w14b_quic_tx_chunked" "t_w12d_scale_footprint")))))
 
-;; Execute all AArch64 ACR QEMU tests inside work-dir and return 0 iff zero failures occurred.
-(def- run-suite ((opts (map str any)) (work-dir str) (idx reg/FixtureIndex)) -> i64 (!io !fs !exec !try)
-  (let* ((qemu (resolve-qemu (get opts "qemu")))
-         (acr-comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
-         (alien-cli (resolve-tool (get opts "cli") "alien"))
-         (sh-pair (or (parse-shard-spec (get opts "shard")) (cons 0 1)))
-         (si (car sh-pair))
-         (sn (cdr sh-pair)))
+;; A unit is #(name slot timeout serial-p cfg-p action). Planning every step into units first is what keeps the
+;; parallel and serial runs honest: both modes draw from this one plan, so shard slots, labels and counts cannot
+;; drift apart. Slot -1 marks work outside the shard numbering, namely the CFG pair and missing-tool skips.
+(def- mk-unit ((name str) (slot i64) (tsecs i64) (serial-p bool) (cfg-p bool) action) -> (vec any)
+  (vec name slot tsecs serial-p cfg-p action))
+
+;; The fixture or stage stem that names a step, for unit names and the serial-tail test above.
+(def- step-stem ((step (list any))) -> str
+  (if (and (pairp (cdr step)) (stringp (nth 1 step))) (nth 1 step) (str (car step))))
+
+;; A generous wall-clock bound for one step, covering its own inner timeouts plus runner startup. The pool also
+;; uses this bound as its scheduling hint, because the longest compiles should start first.
+(def- step-timeout ((step (list any))) -> i64
+  (let ((kind (car step)) (a (cdr step)))
     (cond
-      ((or (null qemu) (not (sh/exec-p qemu)))
-       (progn
-         (print-err (cat "ERROR: qemu-aarch64 is missing or not executable: " (if (null qemu) "(not on PATH)" qemu)))
-         1))
-      ((or (null acr-comp) (not (sh/exec-p acr-comp)))
-       (progn
-         (print-err "ERROR: build/alien-compiler not found (pass --stock-compiler or --acr-compiler)")
-         1))
+      ((eq kind 'bin) (fx+ 150 (nth 4 a)))
+      ((eq kind 'lib) (fx+ 30 (nth 2 a)))
+      ((eq kind 'nobinfmt) (fx+ 30 (nth 1 a)))
+      ((eq kind 'selftest) 120)
+      ((eq kind 'ablation) 330)
+      ((or (eq kind 'dwarf) (eq kind 'shake)) 960)
+      ((eq kind 't73-w96) 480)
+      (t 300))))
+
+;; The unit for a step the planner has given slot to, with the fairness ablation and the W=96 ceiling always in
+;; the serial tail alongside the tight-timing fixtures.
+(def- step-unit ((i i64) (slot i64) (step (list any))) -> (vec any)
+  (let ((stem (step-stem step)))
+    (mk-unit (cat "u" (s/pad-left (str i) 3 "0") "-" stem) slot (step-timeout step)
+      (or (serial-fixture-p stem) (eq (car step) 'ablation) (eq (car step) 't73-w96)) nil (list 'step step))))
+
+;; Plan the hook-rejection cases of step i, which take one shard slot each, returning #(reversed-units next-slot).
+(def- plan-hooks ((i i64) (cases (list any)) (j i64) (seq i64) (acc (list any))) -> (vec any)
+  (if (null cases)
+    (vec acc seq)
+    (plan-hooks i (cdr cases) (fx+ j 1) (fx+ seq 1)
+      (cons (mk-unit (cat "u" (s/pad-left (str i) 3 "0") "h" (str j) "-" (car (car cases))) seq 270 nil nil
+              (list 'hook (car cases))) acc))))
+
+;; Plan one step that isn't the hooks table, returning #(reversed-units next-slot). Missing build/alien turns CLI
+;; steps into their old skip lines or silence, and an unavailable binfmt_misc probe is skipped in every shard,
+;; exactly as the serial runner always did. Probing once per plan keeps the numbering stable within a run.
+(def- plan-one-step ((ctx (vec any)) (i i64) (step (list any)) (seq i64) (acc (list any))) -> (vec any) !fs-ro
+  (let* ((kind (car step))
+         (a (cdr step))
+         (alien-ok (and (not (null (at ctx 4))) (sh/exec-p (at ctx 4))))
+         (name (cat "u" (s/pad-left (str i) 3 "0") "-" (step-stem step))))
+    (cond
+      ((member kind (list 'bin 'selftest 'ablation 'dwarf 'shake))
+       (vec (cons (step-unit i seq step) acc) (fx+ seq 1)))
+      ((not alien-ok)
+       (let ((msg (a64-step-nocli-msg kind a)))
+         (vec (if (null msg) acc (cons (mk-unit name -1 60 nil nil (list 'skip msg)) acc)) seq)))
+      ((eq kind 'nobinfmt)
+       (if (null (at ctx 7))
+         (vec (cons (mk-unit name -1 60 nil nil
+                      (list 'skip (cat (nth 0 a) " [aarch64 no binfmt_misc]: unshare -Urm with a private binfmt_misc mount not available")))
+                acc) seq)
+         (vec (cons (mk-unit name seq (step-timeout step) (serial-fixture-p (nth 0 a)) nil
+                      (list 'nobinfmt (nth 0 a) (nth 1 a) (at ctx 7))) acc) (fx+ seq 1))))
+      (t (vec (cons (step-unit i seq step) acc) (fx+ seq 1))))))
+
+;; Plan every step in order, assigning shard slots just as the threaded tally used to, and return
+;; #(units-in-original-order total-slots).
+(def- plan-steps ((ctx (vec any)) (steps (list any)) (i i64) (seq i64) (acc (list any))) -> (vec any) !fs-ro
+  (if (null steps)
+    (vec (reverse acc) seq)
+    (let ((r (if (eq (car (car steps)) 'hooks)
+               (plan-hooks i (hook-negative-cases) 0 seq acc)
+               (plan-one-step ctx i (car steps) seq acc))))
+      (plan-steps ctx (cdr steps) (fx+ i 1) (at r 1) (at r 0)))))
+
+;; True when this run carries the CFG regression pair, which lives on shard 0 and needs qemu, the compiler and
+;; build/alien together.
+(def- cfg-ready-p ((ctx (vec any))) -> bool !fs-ro
+  (and (fx= (at ctx 5) 0) (not (null (at ctx 2))) (sh/exec-p (at ctx 2)) (not (null (at ctx 3))) (sh/exec-p (at ctx 3))
+       (not (null (at ctx 4))) (sh/exec-p (at ctx 4))))
+
+;; The CFG regression as two units outside the shard numbering. Their counts steer the exit code but stay out of
+;; the summary, which is how the runner has always treated this pair.
+(def- cfg-units ((ctx (vec any))) -> (list any) !fs-ro
+  (if (not (cfg-ready-p ctx))
+    nil
+    (list (mk-unit "cfg-o1-t_w11a_cfg_http_tls" -1 210 nil t (list 'cfg (list "--strict-types")))
+          (mk-unit "cfg-o2-t_w11a_cfg_http_tls" -1 210 nil t (list 'cfg (list "--strict-types" "-O2"))))))
+
+;; Keep the units this shard owns, plus every slot-less unit, in original order.
+(def- shard-units ((ctx (vec any)) (units (list any)) (acc (list any))) -> (list any)
+  (if (null units)
+    (reverse acc)
+    (let ((slot (at (car units) 1)))
+      (shard-units ctx (cdr units)
+        (if (or (fx< slot 0) (fx= (fxmod slot (at ctx 6)) (at ctx 5))) (cons (car units) acc) acc)))))
+
+;; The full plan for this shard, CFG pair first, as #(units total-slots).
+(def- plan-units ((ctx (vec any))) -> (vec any) !fs-ro
+  (let ((r (plan-steps ctx (append (a64-steps-core) (a64-steps-mid) (a64-steps-waves)) 0 0 nil)))
+    (vec (append (cfg-units ctx) (shard-units ctx (at r 0) nil)) (at r 1))))
+
+;; The first duplicated unit name in units, or nil. Names carry their step ordinal, so a duplicate can only mean
+;; the planner itself is broken, and the run should say so rather than run a unit twice.
+(def- duplicate-unit ((units (list any)) (seen (map str bool))) -> (? str)
+  (cond
+    ((null units) nil)
+    ((has seen (at (car units) 0)) (at (car units) 0))
+    (t (duplicate-unit (cdr units) (put seen (at (car units) 0) t)))))
+
+;; Look one unit up by name.
+(def- find-unit ((units (list any)) (name str)) -> any
+  (cond
+    ((null units) nil)
+    ((equal (at (car units) 0) name) (car units))
+    (t (find-unit (cdr units) name))))
+
+;; Validate the --unit selection against the plan, returning an error message or nil. Unknown names and repeats
+;; both fail here, before anything runs, so a typo can't quietly shrink coverage.
+(def- unit-selection-error ((units (list any)) (wanted (list str)) (seen (map str bool))) -> (? str)
+  (cond
+    ((null wanted) nil)
+    ((has seen (car wanted)) (cat "duplicate --unit " (car wanted)))
+    ((null (find-unit units (car wanted)))
+     (cat "unknown --unit " (car wanted) " for this shard (see --list-units)"))
+    (t (unit-selection-error units (cdr wanted) (put seen (car wanted) t)))))
+
+;; The units this run should execute: the whole plan, or the --unit picks in plan order.
+(def- select-units ((units (list any)) (wanted (list str)) (acc (list any))) -> (list any)
+  (cond
+    ((null wanted) units)
+    ((null units) (reverse acc))
+    (t (select-units (cdr units) wanted (if (member (at (car units) 0) wanted) (cons (car units) acc) acc)))))
+
+;; A fresh tally that owns whatever it runs, since the planner has already done the shard bookkeeping.
+(def- unit-tally ((ctx (vec any))) -> Tally
+  (mk-tally 0 1 (at ctx 1)))
+
+;; Run one unit's action in its private directory and return its tally.
+(def- execute-unit-inner ((ctx (vec any)) (unit (vec any)) (dir str)) -> Tally (!io !fs !exec !try)
+  (let* ((tly (unit-tally ctx))
+         (action (at unit 5))
+         (kind (car action)))
+    (cond
+      ((eq kind 'skip) (record-skip tly (nth 1 action)))
+      ((eq kind 'hook) (run-a64-hook-one tly (at ctx 3) dir (nth 1 action)))
+      ((eq kind 'cfg)
+       (run-a64-lib-case tly (at ctx 3) (at ctx 4) (at ctx 2) "t_w11a_cfg_http_tls" "4" 180 (get (at ctx 0) "verbose")
+         (nth 1 action) nil "" nil))
+      ((eq kind 'nobinfmt)
+       (run-a64-lib-case tly (at ctx 3) (at ctx 4) (at ctx 2) (nth 1 action) "4" (nth 2 action) (get (at ctx 0) "verbose")
+         nil nil " no binfmt_misc" (nth 3 action)))
+      (t (run-a64-step tly ctx dir (nth 1 action))))))
+
+;; Run one unit, turning a raised error into that unit's failure. The rest of the suite still runs, which the
+;; old threaded tally couldn't offer, and the label stays the same in every mode.
+(def- execute-unit ((ctx (vec any)) (unit (vec any)) (dir str)) -> Tally (!io !fs !exec !try)
+  (let ((r (xa-try (lambda () -> Tally (execute-unit-inner ctx unit dir)))))
+    (if (eq (at r 0) 'ok)
+      (at r 1)
+      (record-fail (unit-tally ctx) (cat "unit " (at unit 0) " aborted") (str (at r 1))))))
+
+;; Parse a run of decimal digits, saturating well below the fixnum ceiling so cgroup sentinels can't wrap. The
+;; result is -1 for anything that isn't a plain non-negative integer.
+(def- parse-nat-loop ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((d (fx- (byte txt i) 48)))
+      (if (and (fx>= d 0) (fx<= d 9))
+        (parse-nat-loop txt (fx+ i 1) n (if (fx> acc 1000000000000000) acc (fx+ (fx* acc 10) d)))
+        -1))))
+
+;; The saturated non-negative integer in txt, or -1 when txt isn't one.
+(def- parse-nat ((txt str)) -> i64
+  (if (fx= (len txt) 0) -1 (parse-nat-loop txt 0 (len txt) 0)))
+
+;; The trimmed value after prefix on its line, or nil when no line starts that way.
+(def- line-value ((lines (list str)) (prefix str)) -> (? str)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) prefix) (s/trim (sub (car lines) (len prefix) (len (car lines)))))
+    (t (line-value (cdr lines) prefix))))
+
+;; Set bits in one hex digit value, which is at most 15.
+(def- nibble-bits ((v i64)) -> i64
+  (fx+ (fxand v 1) (fx+ (fxand (fxshr v 1) 1) (fx+ (fxand (fxshr v 2) 1) (fxand (fxshr v 3) 1)))))
+
+;; CPUs in a Cpus_allowed mask such as "ff,ffffffff", or 0 when the mask holds anything unexpected.
+(def- mask-cpus ((txt str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len txt))
+    acc
+    (let ((c (byte txt i)))
+      (cond
+        ((fx= c 44) (mask-cpus txt (fx+ i 1) acc))
+        ((and (fx>= c 48) (fx<= c 57)) (mask-cpus txt (fx+ i 1) (fx+ acc (nibble-bits (fx- c 48)))))
+        ((and (fx>= c 97) (fx<= c 102)) (mask-cpus txt (fx+ i 1) (fx+ acc (nibble-bits (fx- c 87)))))
+        ((and (fx>= c 65) (fx<= c 70)) (mask-cpus txt (fx+ i 1) (fx+ acc (nibble-bits (fx- c 55)))))
+        (t 0)))))
+
+;; A cgroup path from /proc/self/cgroup as "" for the root or "/...". A path with traversal or empty components
+;; falls back to the mount root rather than dropping the limit, and only a non-absolute path is nil.
+(def- cg-clean-path ((raw str)) -> (? str)
+  (let ((p (s/trim raw)))
+    (cond
+      ((or (equal p "") (equal p "/")) "")
+      ((not (s/starts-with p "/")) nil)
+      ((or (s/contains p "/../") (s/ends-with p "/..") (s/contains p "/./") (s/ends-with p "/.") (s/contains p "//")) "")
+      ((s/ends-with p "/") (cg-clean-path (sub p 0 (fx- (len p) 1))))
+      (t p))))
+
+;; The cgroup v2 path from the "0::" line, or nil on a v1-only host.
+(def- cg-v2-path ((lines (list str))) -> (? str)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) "0::") (cg-clean-path (sub (car lines) 3 (len (car lines)))))
+    (t (cg-v2-path (cdr lines)))))
+
+;; The path of the v1 hierarchy that lists controller ctrl, splitting only the first two colons so a colon later
+;; in a path can't confuse the parse.
+(def- cg-v1-path ((lines (list str)) (ctrl str)) -> (? str)
+  (if (null lines)
+    nil
+    (let* ((ln (car lines))
+           (c1 (string-find ln ":" 0))
+           (c2 (if (fx< c1 0) -1 (string-find ln ":" (fx+ c1 1)))))
+      (if (and (fx> c2 c1) (not (s/starts-with ln "0:")) (member ctrl (s/split-char (sub ln (fx+ c1 1) c2) 44)))
+        (cg-clean-path (sub ln (fx+ c2 1) (len ln)))
+        (cg-v1-path (cdr lines) ctrl)))))
+
+;; Drop the last component of a cgroup path, reaching "" at the root.
+(def- cg-parent ((p str)) -> str
+  (let ((sl (s/last-index-of p "/")))
+    (if (fx<= sl 0) "" (sub p 0 sl))))
+
+;; Effective CPUs from one cgroup v2 cpu.max body, or -1 when it's unlimited or malformed. A fractional quota
+;; below one CPU still gets one job, because zero jobs would run nothing.
+(def- parse-cpu-max ((txt str)) -> i64
+  (let ((w (s/split-ws txt)))
+    (if (not (fx= (len w) 2))
+      -1
+      (let ((q (parse-nat (nth 0 w))) (per (parse-nat (nth 1 w))))
+        (cond
+          ((or (fx< q 0) (fx<= per 0)) -1)
+          ((fx< (fx/ q per) 1) 1)
+          (t (fx/ q per)))))))
+
+;; The tightest finite cpu.max from this cgroup up to the root, or -1.
+(def- cg2-cpu-walk ((p str) (best i64)) -> i64 (!fs-ro !try)
+  (let* ((v (parse-cpu-max (sh/read-file-or (cat "/sys/fs/cgroup" p "/cpu.max") "")))
+         (nb (if (and (fx>= v 1) (or (fx< best 1) (fx< v best))) v best)))
+    (if (equal p "") nb (cg2-cpu-walk (cg-parent p) nb))))
+
+;; Effective CPUs from one v1 quota and period pair, where a negative quota means unlimited.
+(def- parse-cpu-quota ((qtxt str) (ptxt str)) -> i64
+  (let ((q (parse-nat (s/trim qtxt))) (per (parse-nat (s/trim ptxt))))
+    (cond
+      ((or (fx< q 0) (fx<= per 0) (fx> q 1000000000000000)) -1)
+      ((fx< (fx/ q per) 1) 1)
+      (t (fx/ q per)))))
+
+;; The tightest finite v1 CPU quota under base, from this cgroup up to the root, or -1.
+(def- cg1-cpu-walk ((base str) (p str) (best i64)) -> i64 (!fs-ro !try)
+  (let* ((v (parse-cpu-quota (sh/read-file-or (cat base p "/cpu.cfs_quota_us") "")
+              (sh/read-file-or (cat base p "/cpu.cfs_period_us") "")))
+         (nb (if (and (fx>= v 1) (or (fx< best 1) (fx< v best))) v best)))
+    (if (equal p "") nb (cg1-cpu-walk base (cg-parent p) nb))))
+
+;; One memory limit file as KiB, or -1 for "max", a huge sentinel, or a missing file.
+(def- cg-mem-kb ((path str)) -> i64 (!fs-ro !try)
+  (let ((v (parse-nat (s/trim (sh/read-file-or path "")))))
+    (if (or (fx< v 0) (fx> v 1000000000000000)) -1 (fx/ v 1024))))
+
+;; The tightest finite memory limit under base, from this cgroup up to the root, as KiB or -1.
+(def- cg-mem-walk ((base str) (p str) (fname str) (best i64)) -> i64 (!fs-ro !try)
+  (let* ((v (cg-mem-kb (cat base p "/" fname)))
+         (nb (if (and (fx>= v 0) (or (fx< best 0) (fx< v best))) v best)))
+    (if (equal p "") nb (cg-mem-walk base (cg-parent p) fname nb))))
+
+;; The smaller of two limits where -1 means no limit, keeping -1 only when neither side has one.
+(def- tighter ((a i64) (b i64)) -> i64
+  (cond ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
+
+;; Cgroup limits as #(cpu-quota memory-kib), each -1 when unlimited. This follows the xao linker's reader:
+;; affinity alone lies inside a container, and OMP_NUM_THREADS has no say here at all.
+(def- cg-limits () -> (vec any) (!fs-ro !try)
+  (let* ((lines (s/split-lines (sh/read-file-or "/proc/self/cgroup" "")))
+         (v2 (cg-v2-path lines))
+         (cpu2 (if (null v2) -1 (cg2-cpu-walk v2 -1)))
+         (mem2 (if (null v2) -1 (cg-mem-walk "/sys/fs/cgroup" v2 "memory.max" -1)))
+         (cp (cg-v1-path lines "cpu"))
+         (cpu1 (if (null cp)
+                 -1
+                 (tighter (cg1-cpu-walk "/sys/fs/cgroup/cpu" cp -1) (cg1-cpu-walk "/sys/fs/cgroup/cpu,cpuacct" cp -1))))
+         (mp (cg-v1-path lines "memory"))
+         (mem1 (if (null mp) -1 (cg-mem-walk "/sys/fs/cgroup/memory" mp "memory.limit_in_bytes" -1))))
+    (vec (tighter cpu2 cpu1) (tighter mem2 mem1))))
+
+;; Default jobs from the CPUs this process may really use and the memory it may really touch. A strict
+;; cross-compile plus qemu wants roughly 2 GiB of headroom, and sixteen jobs is plenty even on a big host,
+;; since the longest unit sets the floor for the whole shard.
+(def- compute-default-jobs ((affinity i64) (cg-cpu i64) (avail-kb i64) (cg-mem-kb i64)) -> i64
+  (let* ((base (if (fx>= affinity 1) affinity 4))
+         (eff (if (and (fx>= cg-cpu 1) (fx< cg-cpu base)) cg-cpu base))
+         (mem (tighter avail-kb cg-mem-kb))
+         (ram-jobs (if (fx< mem 0) 4 (fx/ mem 2097152)))
+         (capped (if (fx< eff ram-jobs) eff ram-jobs))
+         (jobs (if (fx> capped 16) 16 capped)))
+    (if (fx< jobs 1) 1 jobs)))
+
+;; Read affinity, available memory and cgroup limits from /proc, then apply compute-default-jobs. Hosts without
+;; /proc fall back to the online CPU count with the cautious memory cap.
+(def- default-jobs () -> i64 (!fs-ro !exec !try)
+  (let* ((status (s/split-lines (sh/read-file-or "/proc/self/status" "")))
+         (mask (line-value status "Cpus_allowed:"))
+         (affinity (if (or (null mask) (equal mask "")) (sh/nproc) (mask-cpus (car (s/split-ws mask)) 0 0)))
+         (avail-s (line-value (s/split-lines (sh/read-file-or "/proc/meminfo" "")) "MemAvailable:"))
+         (avail (if (or (null avail-s) (equal avail-s "")) -1 (parse-nat (car (s/split-ws avail-s)))))
+         (cg (cg-limits)))
+    (compute-default-jobs affinity (at cg 0) avail (at cg 1))))
+
+;; The first half of the pool: session helpers and unit mode.
+(def- pool-script-a () -> str
+  (cat
+    "#!/bin/sh\n"
+    "# ACR AArch64 unit pool. Unit mode runs one runner child under a\n"
+    "# foreground timeout; pool mode keeps at most $jobs such sessions live.\n"
+    "unset IFS\n"
+    "# A dying runner closes the capture pipes. Cleanup must not die with it.\n"
+    "trap '' PIPE\n"
+    "proc_sig() {\n"
+    "  [ -r \"/proc/$1/stat\" ] || return 0\n"
+    "  read -r line <\"/proc/$1/stat\" || return 0\n"
+    "  rest=${line##*) }\n"
+    "  set -- $rest\n"
+    "  printf '%s %s' \"$1\" \"${20}\"\n"
+    "}\n"
+    "session_pids() {\n"
+    "  want=$1; out=\n"
+    "  if [ -x /usr/bin/ps ]; then\n"
+    "    /usr/bin/ps -eo pid=,sid=,stat= 2>/dev/null | while read -r pid sid stat; do\n"
+    "      case $stat in Z*) continue ;; esac\n"
+    "      [ \"$sid\" = \"$want\" ] && printf '%s ' \"$pid\"\n"
+    "    done\n"
+    "    return\n"
+    "  fi\n"
+    "  for st in /proc/[0-9]*/stat; do\n"
+    "    [ -r \"$st\" ] || continue\n"
+    "    read -r line <\"$st\" 2>/dev/null || continue\n"
+    "    pid=${line%% *}\n"
+    "    rest=${line##*) }\n"
+    "    set -- $rest\n"
+    "    if [ \"$4\" = \"$want\" ] && [ \"$1\" != Z ]; then out=\"$out $pid\"; fi\n"
+    "  done\n"
+    "  printf '%s' \"${out# }\"\n"
+    "}\n"
+    "drain_session() {\n"
+    "  # Loop until the session is empty, apart from an excluded wrapper.\n"
+    "  # One scan isn't enough, because a process can fork between the scan\n"
+    "  # and the kill, and that child would otherwise survive us.\n"
+    "  sid=$1; exclude=$2; start=$3; n=0\n"
+    "  if [ -n \"$exclude\" ] && [ -n \"$start\" ]; then\n"
+    "    cur=$(proc_sig \"$exclude\")\n"
+    "    # An empty signature means the wrapper was killed, so its unit still\n"
+    "    # needs draining. Only a different start time proves pid reuse.\n"
+    "    if [ -n \"$cur\" ] && [ \"${cur#* }\" != \"$start\" ]; then return 0; fi\n"
+    "  fi\n"
+    "  while [ $n -lt 200 ]; do\n"
+    "    pids=\n"
+    "    for pid in $(session_pids \"$sid\"); do\n"
+    "      [ \"$pid\" = \"$exclude\" ] || pids=\"$pids $pid\"\n"
+    "    done\n"
+    "    # The scan's own ps and subshells can appear in a self-drain, but\n"
+    "    # they're gone by now, so only still-live pids count as members.\n"
+    "    live=\n"
+    "    for pid in $pids; do kill -0 $pid 2>/dev/null && live=\"$live $pid\"; done\n"
+    "    pids=$live\n"
+    "    [ -z \"$pids\" ] && break\n"
+    "    kill -KILL $pids 2>/dev/null\n"
+    "    sleep 0.02; n=$((n + 1))\n"
+    "  done\n"
+    "}\n"
+    "finish_session() {\n"
+    "  sid=$1; wrapper=$2; start=$3\n"
+    "  if [ -n \"$start\" ]; then\n"
+    "    cur=$(proc_sig \"$wrapper\")\n"
+    "    if [ -n \"$cur\" ] && [ \"${cur#* }\" != \"$start\" ]; then return 0; fi\n"
+    "  fi\n"
+    "  # One pass over the other members first. The wrapper's pool check\n"
+    "  # spawns short children, so this pass must not loop for an empty set.\n"
+    "  pids=\n"
+    "  for pid in $(session_pids \"$sid\"); do [ \"$pid\" = \"$wrapper\" ] || pids=\"$pids $pid\"; done\n"
+    "  if [ -n \"$pids\" ]; then kill -STOP $pids 2>/dev/null; kill -KILL $pids 2>/dev/null; fi\n"
+    "  # The wrapper traps TERM after rc, so this ends it cleanly. The\n"
+    "  # session number dies with it, so never search the session again.\n"
+    "  kill -TERM \"$wrapper\" 2>/dev/null\n"
+    "  n=0\n"
+    "  while [ $n -lt 5 ]; do\n"
+    "    cur=$(proc_sig \"$wrapper\")\n"
+    "    if [ -z \"$cur\" ] || [ \"${cur%% *}\" = Z ] || { [ -n \"$start\" ] && [ \"${cur#* }\" != \"$start\" ]; }; then break; fi\n"
+    "    sleep 0.02; n=$((n + 1))\n"
+    "  done\n"
+    "  cur=$(proc_sig \"$wrapper\")\n"
+    "  if [ -n \"$cur\" ] && [ \"${cur%% *}\" != Z ] && { [ -z \"$start\" ] || [ \"${cur#* }\" = \"$start\" ]; }; then kill -KILL \"$wrapper\" 2>/dev/null; fi\n"
+    "}\n"
+    "if [ \"$1\" = unit ]; then\n"
+    "  shift\n"
+    "  tbin=$1; tsecs=$2; dir=$3; name=$4; pool_pid=$5; pool_start=$6; shift 6\n"
+    "  pool_alive() {\n"
+    "    cur=$(proc_sig \"$pool_pid\")\n"
+    "    [ -n \"$cur\" ] && [ \"${cur#* }\" = \"$pool_start\" ] && [ \"${cur%% *}\" != Z ]\n"
+    "  }\n"
+    "  \"$tbin\" -k 5 --foreground \"$tsecs\" \"$@\" --unit \"$name\" \\\n"
+    "    --counts-out \"$dir/counts\" --work-dir \"$dir\" >\"$dir/log\" 2>&1 </dev/null &\n"
+    "  child=$!\n"
+    "  # Watch the pool while the unit runs, so killing only the pool stops\n"
+    "  # this session promptly instead of leaving qemu to its own timeout.\n"
+    "  while kill -0 $child 2>/dev/null; do\n"
+    "    if ! pool_alive; then\n"
+    "      drain_session $$ $$ \"\"\n"
+    "      exit 143\n"
+    "    fi\n"
+    "    sleep 0.05\n"
+    "  done\n"
+    "  wait $child; rc=$?\n"
+    "  # A failed rc write can mean the pool died and scratch is gone: drain ours.\n"
+    "  printf '%s\\n' \"$rc\" >\"$dir/rc.tmp\" && mv \"$dir/rc.tmp\" \"$dir/rc\" || { drain_session $$ $$ \"\"; exit 3; }\n"
+    "  # Stay alive holding the session id until the pool ends the whole\n"
+    "  # session. Pool death at any point here self-drains instead.\n"
+    "  trap 'exit 0' TERM\n"
+    "  while pool_alive; do sleep 0.05; done\n"
+    "  drain_session $$ $$ \"\"\n"
+    "  exit 0\n"
+    "fi\n"))
+
+;; The second half of the pool: owner tracking, cleanup and the dispatch loop.
+(def- pool-script-b () -> str
+  (cat
+    "script=$0; jobs=$1; manifest=$2; rundir=$3; cleanup=$4; setsid=$5; tbin=$6\n"
+    "launcher=$7; launcher_start=$8\n"
+    "shift 8\n"
+    "# Detach stderr from the runner's pipe before anything can be killed:\n"
+    "# a process-group SIGTERM closes that pipe, and a shell that writes a\n"
+    "# job message into it would otherwise die halfway through cleanup.\n"
+    "exec 2>>\"$rundir/pool.err\"\n"
+    "stopping=\n"
+    "trap 'stopping=INT' INT\n"
+    "trap 'stopping=TERM' TERM\n"
+    "trap 'stopping=HUP' HUP\n"
+    "owner=$PPID\n"
+    "# The runner recorded its alien-run at startup and passed the pid and\n"
+    "# start time in, so a launcher that died during preparation is still\n"
+    "# the one we check before launching anything.\n"
+    "case $launcher in ''|*[!0-9]*|0|1) launcher= ;; esac\n"
+    "owner_sig=$(proc_sig \"$owner\")\n"
+    "pool_sig=$(proc_sig $$); pool_start=${pool_sig#* }\n"
+    "launcher_sig=\n"
+    "[ -z \"$launcher\" ] || launcher_sig=\"X $launcher_start\"\n"
+    "alive() {\n"
+    "  [ -n \"$2\" ] || return 1\n"
+    "  cur=$(proc_sig \"$1\")\n"
+    "  [ -n \"$cur\" ] && [ \"${cur#* }\" = \"${2#* }\" ] && [ \"${cur%% *}\" != Z ]\n"
+    "}\n"
+    "# Live unit logs go to the runner's own stdout when that's a pipe or a\n"
+    "# terminal. A regular file is different: the runner's offset wouldn't\n"
+    "# know about our appends, so its summary would overwrite the first\n"
+    "# logs. There the logs travel through the capture pipe instead, and\n"
+    "# the runner prints them itself at the end of the phase.\n"
+    "if [ -f \"/proc/$owner/fd/1\" ]; then\n"
+    "  exec 3>&1\n"
+    "elif (: >>\"/proc/$owner/fd/1\") 2>/dev/null; then\n"
+    "  exec 3>>\"/proc/$owner/fd/1\"\n"
+    "else\n"
+    "  exec 3>&1\n"
+    "fi\n"
+    "queue=\n"
+    "while read -r uname utime; do\n"
+    "  case $uname in ''|*[!A-Za-z0-9_-]*) continue ;; esac\n"
+    "  case $utime in ''|*[!0-9]*) continue ;; esac\n"
+    "  queue=\"$queue $uname:$utime\"\n"
+    "done <\"$manifest\"\n"
+    "queue=${queue# }\n"
+    "active=\n"
+    "running=0\n"
+    "signal_session() {\n"
+    "  pids=$(session_pids \"$2\")\n"
+    "  [ -z \"$pids\" ] || kill -\"$1\" $pids 2>/dev/null\n"
+    "  [ -n \"$pids\" ]\n"
+    "}\n"
+    "signal_active() {\n"
+    "  any=1\n"
+    "  for entry in $active; do\n"
+    "    signal_session \"$1\" \"${entry%%:*}\" && any=0\n"
+    "  done\n"
+    "  return $any\n"
+    "}\n"
+    "reap_active() {\n"
+    "  for entry in $active; do wait \"${entry%%:*}\" 2>/dev/null; done\n"
+    "}\n"
+    "stop_pool() {\n"
+    "  trap '' INT TERM HUP PIPE\n"
+    "  # Terminate every session, then drain whatever forks during the grace.\n"
+    "  # Inner timeouts lead their own process groups, but every descendant\n"
+    "  # of a unit keeps the session its wrapper created with setsid.\n"
+    "  signal_active TERM\n"
+    "  n=0\n"
+    "  while [ $n -lt 60 ] && signal_active 0; do sleep 0.05; n=$((n + 1)); done\n"
+    "  for entry in $active; do drain_session \"${entry%%:*}\" \"\" \"\"; done\n"
+    "  reap_active\n"
+    "  if [ -n \"$cleanup\" ] && [ \"$cleanup\" != / ]; then rm -rf -- \"$cleanup\"; fi\n"
+    "  case $stopping in INT) exit 130 ;; HUP) exit 129 ;; *) exit 143 ;; esac\n"
+    "}\n"
+    "launch() {\n"
+    "  first=${queue%% *}\n"
+    "  if [ \"$first\" = \"$queue\" ]; then queue=; else queue=${queue#* }; fi\n"
+    "  uname=${first%%:*}; utime=${first##*:}\n"
+    "  \"$setsid\" /bin/sh \"$script\" unit \"$tbin\" \"$utime\" \"$rundir/$uname\" \"$uname\" $$ \"$pool_start\" \"$@\" \\\n"
+    "    </dev/null >\"$rundir/$uname/wrapper.log\" 2>&1 3>&- &\n"
+    "  wpid=$!; wsig=$(proc_sig \"$wpid\")\n"
+    "  active=\"$active $wpid:${wsig#* }:$uname\"\n"
+    "  active=${active# }\n"
+    "  running=$((running + 1))\n"
+    "}\n"
+    "if ! alive \"$owner\" \"$owner_sig\"; then stopping=TERM; stop_pool; fi\n"
+    "if [ -n \"$launcher\" ] && ! alive \"$launcher\" \"$launcher_sig\"; then\n"
+    "  stopping=TERM; kill -TERM \"$owner\" 2>/dev/null; stop_pool\n"
+    "fi\n"
+    "while [ -n \"$queue\" ] || [ -n \"$active\" ]; do\n"
+    "  if [ -n \"$stopping\" ]; then stop_pool; fi\n"
+    "  if ! alive \"$owner\" \"$owner_sig\"; then stopping=TERM; stop_pool; fi\n"
+    "  if [ -n \"$launcher\" ] && ! alive \"$launcher\" \"$launcher_sig\"; then\n"
+    "    stopping=TERM\n"
+    "    kill -TERM \"$owner\" 2>/dev/null\n"
+    "    stop_pool\n"
+    "  fi\n"
+    "  while [ -n \"$queue\" ] && [ $running -lt \"$jobs\" ]; do launch \"$@\"; done\n"
+    "  done_list=\n"
+    "  still=\n"
+    "  for entry in $active; do\n"
+    "    if [ -f \"$rundir/${entry##*:}/rc\" ] || ! kill -0 \"${entry%%:*}\" 2>/dev/null; then\n"
+    "      # A wrapper that died without an rc file still finishes its unit:\n"
+    "      # the runner will reject the missing report instead of hanging.\n"
+    "      done_list=\"$done_list $entry\"\n"
+    "    else\n"
+    "      still=\"$still $entry\"\n"
+    "    fi\n"
+    "  done\n"
+    "  active=${still# }\n"
+    "  if [ -z \"$done_list\" ]; then\n"
+    "    sleep 0.05\n"
+    "    continue\n"
+    "  fi\n"
+    "  for entry in ${done_list# }; do\n"
+    "    running=$((running - 1))\n"
+    "    # Kill leaked session members while the wrapper is still alive\n"
+    "    # holding its session id, verifying its start time first. Only\n"
+    "    # then release the wrapper and wait on it.\n"
+    "    rest=${entry#*:}\n"
+    "    finish_session \"${entry%%:*}\" \"${entry%%:*}\" \"${rest%%:*}\"\n"
+    "    wait \"${entry%%:*}\" 2>/dev/null || true\n"
+    "    cat \"$rundir/${entry##*:}/log\" >&3 2>/dev/null\n"
+    "  done\n"
+    "done\n"
+    "exit 0\n"))
+
+;; The shell pool that supervises unit sessions; the comment at its head explains the contract.
+(def- pool-script () -> str
+  (cat (pool-script-a) (pool-script-b)))
+
+;; How to re-invoke this runner for one unit. The compiled script binary is the fast path and avoids any script
+;; cache lock; build/alien-run covers hosts where argv[0] isn't executable.
+(def- child-command () -> any (!io !fs-ro)
+  (let* ((exe (car (sys-argv)))
+         (runner (resolve-tool nil "alien-run")))
+    (cond
+      ((and (stringp exe) (sh/exec-p exe)) (list exe))
+      ((not (null runner)) (list runner "--lib-dir" "lib" "tests/acr/run-acr-a64-tests.aln"))
+      (t nil))))
+
+;; The arguments every unit child shares. Resolved tool paths go across explicitly, so a child can't resolve a
+;; different qemu or compiler than the parent planned with, and --jobs 1 keeps it from pooling again.
+(def- child-common-args ((ctx (vec any))) -> (list str)
+  (append (list "--jobs" "1" "--qemu" (at ctx 2) "--acr-compiler" (at ctx 3))
+    (if (null (at ctx 4)) nil (list "--cli" (at ctx 4)))
+    (list "--shard" (cat (str (at ctx 5)) "/" (str (at ctx 6))))
+    (if (get (at ctx 0) "verbose") (list "--verbose") nil)))
+
+;; Everything the pool needs from the host, as #(setsid timeout child-command), or nil when a piece is missing
+;; and the runner should simply stay in process.
+(def- pool-tools () -> any (!io !fs-ro !exec !try)
+  (let ((setsid (sh/which "setsid")) (tbin (sh/find-timeout)) (cmd (child-command)))
+    (if (and (not (null setsid)) (not (null tbin)) (not (null cmd)) (sh/dir-p "/proc"))
+      (vec setsid tbin cmd)
+      nil)))
+
+;; Create one private directory per unit under the run directory, answering false at the first failure.
+(def- make-unit-dirs ((units (list any)) (run-dir str)) -> bool (!fs !exec)
+  (or (null units)
+      (and (sh/mkdir-p (sh/path-join run-dir (at (car units) 0))) (make-unit-dirs (cdr units) run-dir))))
+
+;; The pool manifest, one "name timeout" line per unit in dispatch order. Names and bounds come from the
+;; planner, so nothing a fixture prints can reach this file.
+(def- manifest-text ((units (list any)) (acc (list str))) -> str
+  (if (null units)
+    (string-join (reverse acc) "")
+    (manifest-text (cdr units) (cons (cat (at (car units) 0) " " (str (at (car units) 2)) "\n") acc))))
+
+;; Run units through the supervised pool at the given width and return its exit code. Unit logs reach the
+;; terminal as whole blocks when each unit finishes, so the capture pipe here normally stays empty.
+(def- run-pool ((ctx (vec any)) (tools (vec any)) (units (list any)) (jobs i64) (run-dir str) (phase str) (cleanup str))
+  -> i64 (!io !fs !exec !try)
+  (let* ((script (sh/path-join run-dir "a64-pool.sh"))
+         (manifest (sh/path-join run-dir (cat "manifest-" phase)))
+         (ready (and (make-unit-dirs units run-dir)
+                     (or (sh/file-p script) (sh/write-atomic script (pool-script) 384))
+                     (sh/write-atomic manifest (manifest-text units nil) 384))))
+    (if (not ready)
+      (progn (print-err "ERROR: could not prepare the unit pool scratch directory") 1)
+      (let* ((r (sh/exec-cmd (append (list "/bin/sh" script (str jobs) manifest run-dir cleanup (at tools 0) (at tools 1)
+                                     (if (null (at ctx 8)) "0" (str (at (at ctx 8) 0)))
+                                     (if (null (at ctx 8)) "" (at (at ctx 8) 1)))
+                               (at tools 2) (child-common-args ctx)) nil))
+             (out (s/rstrip-nl (at r 1)))
+             (err (s/trim (cat (at r 2) (sh/read-file-or (sh/path-join run-dir "pool.err") ""))))
+             (_pe (if (sh/exists-p (sh/path-join run-dir "pool.err")) (sys-unlink (sh/path-join run-dir "pool.err")) nil)))
+        (if (fx> (len out) 0) (print out) nil)
+        (if (fx> (len err) 0) (print-err err) nil)
+        (at r 0)))))
+
+;; Read and strictly validate one unit's counts file as #(pass fail skip subskip), or nil. Fixture stdout plays
+;; no part in this: the child runner writes the file itself, inside a directory only this run knows.
+(def- read-counts ((unit (vec any)) (dir str)) -> any (!fs-ro !try)
+  (let ((w (s/split-ws (sh/read-file-or (sh/path-join dir "counts") ""))))
+    (if (not (and (fx= (len w) 6) (equal (nth 0 w) "acr-a64-counts-v1") (equal (nth 1 w) (at unit 0))))
+      nil
+      (let ((p (parse-nat (nth 2 w))) (f (parse-nat (nth 3 w))) (sk (parse-nat (nth 4 w))) (ss (parse-nat (nth 5 w))))
+        (if (or (fx< p 0) (fx< f 0) (fx< sk 0) (fx< ss 0) (fx> p 10000) (fx> f 10000) (fx> sk 10000) (fx> ss 10000)
+                (fx= (fx+ p (fx+ f sk)) 0))
+          nil
+          (vec p f sk ss))))))
+
+;; Fold one finished pool unit into #(tally cfg-failures cfg-passes). The child's exit code must agree with its counts
+;; exactly, which is what makes a crash or a pool timeout impossible to mistake for a pass.
+(def- aggregate-unit ((unit (vec any)) (run-dir str) (state (vec any))) -> (vec any) (!io !fs-ro !try)
+  (let* ((dir (sh/path-join run-dir (at unit 0)))
+         (rc (parse-nat (s/trim (sh/read-file-or (sh/path-join dir "rc") ""))))
+         (counts (read-counts unit dir))
+         (tly (at state 0)))
+    (cond
+      ((or (null counts) (not (fx= rc (if (fx> (at counts 1) 0) 1 0))))
+       (let ((detail (cat "rc=" (str rc) (if (null counts) ", no valid counts file" ", counts disagree with the exit code"))))
+         (if (at unit 4)
+           (progn (print (cat "[FAIL] unit " (at unit 0) " did not report cleanly"))
+                  (print (cat "       " detail))
+                  (vec tly (fx+ (at state 1) 1) (at state 2)))
+           (vec (record-fail tly (cat "unit " (at unit 0) " did not report cleanly") detail) (at state 1) (at state 2)))))
+      ((at unit 4) (vec tly (fx+ (at state 1) (at counts 1)) (fx+ (at state 2) (at counts 0))))
+      (t (vec (put (put (put (put tly 0 (fx+ (at tly 0) (at counts 0))) 1 (fx+ (at tly 1) (at counts 1)))
+                     2 (fx+ (at tly 2) (at counts 2))) 3 (fx+ (at tly 3) (at counts 3)))
+           (at state 1) (at state 2))))))
+
+;; Fold every pool unit into the running #(tally cfg-failures cfg-passes), in plan order whatever order they finished in.
+(def- aggregate-units ((units (list any)) (run-dir str) (state (vec any))) -> (vec any) (!io !fs-ro !try)
+  (if (null units) state (aggregate-units (cdr units) run-dir (aggregate-unit (car units) run-dir state))))
+
+;; Run units in this process, for hosts without setsid, timeout or /proc. The plan is the same one, so only the
+;; width and the signal supervision change.
+(def- run-units-in-process ((ctx (vec any)) (units (list any)) (run-dir str) (state (vec any)))
+  -> (vec any) (!io !fs !exec !try)
+  (if (null units)
+    state
+    (let* ((unit (car units))
+           (dir (sh/path-join run-dir (at unit 0)))
+           (_mk (sh/mkdir-p dir))
+           (u (execute-unit ctx unit dir))
+           (tly (at state 0)))
+      (run-units-in-process ctx (cdr units) run-dir
+        (if (at unit 4)
+          (vec tly (fx+ (at state 1) (at u 1)) (fx+ (at state 2) (at u 0)))
+          (vec (put (put (put (put tly 0 (fx+ (at tly 0) (at u 0))) 1 (fx+ (at tly 1) (at u 1)))
+                      2 (fx+ (at tly 2) (at u 2))) 3 (fx+ (at tly 3) (at u 3)))
+            (at state 1) (at state 2)))))))
+
+;; Split units into #(parallel serial-tail), each keeping plan order for now.
+(def- split-tail ((units (list any)) (par (list any)) (tail (list any))) -> (vec any)
+  (cond
+    ((null units) (vec (reverse par) (reverse tail)))
+    ((at (car units) 3) (split-tail (cdr units) par (cons (car units) tail)))
+    (t (split-tail (cdr units) (cons (car units) par) tail))))
+
+;; Insert a unit into a list ordered by falling time bound, keeping equals in plan order.
+(def- insert-by-bound ((unit (vec any)) (sorted (list any))) -> (list any)
+  (if (or (null sorted) (fx> (at unit 2) (at (car sorted) 2)))
+    (cons unit sorted)
+    (cons (car sorted) (insert-by-bound unit (cdr sorted)))))
+
+;; Order the parallel phase longest-bound first. A shard is only as fast as its last unit, and the DWARF, tree
+;; shake and strict TLS compiles shouldn't start after everything else has drained.
+(def- longest-first ((units (list any)) (sorted (list any))) -> (list any)
+  (if (null units) sorted (longest-first (cdr units) (insert-by-bound (car units) sorted))))
+
+;; State and start time of one /proc pid as #(state start), or nil. The start time keeps a reused pid from
+;; passing itself off as the process we recorded.
+(def- proc-sig ((pid i64)) -> any (!fs-ro !try)
+  (let* ((txt (sh/read-file-or (cat "/proc/" (str pid) "/stat") ""))
+         (cut (s/last-index-of txt ") ")))
+    (if (fx< cut 0)
+      nil
+      (let ((w (s/split-ws (sub txt (fx+ cut 2) (len txt)))))
+        (if (fx< (len w) 20) nil (vec (nth 0 w) (nth 19 w)))))))
+
+;; The alien-run that launched this script, recorded before anything else runs, as #(pid start) or nil. A
+;; signal can kill alien-run during startup or between pool phases, and only an early record can notice.
+(def- launcher-at-startup () -> any (!fs-ro !try)
+  (let* ((pp (line-value (s/split-lines (sh/read-file-or "/proc/self/status" "")) "PPid:"))
+         (pid (if (null pp) -1 (parse-nat pp))))
+    (if (or (fx<= pid 1) (not (equal (s/trim (sh/read-file-or (cat "/proc/" (str pid) "/comm") "")) "alien-run")))
+      nil
+      (let ((sig (proc-sig pid))) (if (null sig) nil (vec pid (at sig 1)))))))
+
+;; True when the alien-run recorded at startup is gone, a zombie, or no longer the same process.
+(def- launcher-dead-p ((ctx (vec any))) -> bool (!fs-ro !try)
+  (let ((l (at ctx 8)))
+    (and (not (null l))
+         (let ((sig (proc-sig (at l 0))))
+           (or (null sig) (equal (at sig 0) "Z") (not (equal (at sig 1) (at l 1))))))))
+
+;; Run the plan at the chosen width and return #(tally cfg-failures cfg-passes pool-rc). One job means one pool in exact
+;; plan order; wider runs get the parallel phase first and the timing-sensitive tail alone afterwards.
+(def- run-units ((ctx (vec any)) (units (list any)) (jobs i64) (run-dir str) (cleanup str) (state (vec any)))
+  -> (vec any) (!io !fs !exec !try)
+  (let ((tools (pool-tools)))
+    (cond
+      ((launcher-dead-p ctx) (vec (at state 0) (at state 1) (at state 2) 143))
+      ((null tools)
+       (print "[INFO] unit pool unavailable (setsid, timeout or /proc missing); running in process")
+       (let ((s (run-units-in-process ctx units run-dir state))) (vec (at s 0) (at s 1) (at s 2) 0)))
+      ((fx<= jobs 1)
+       (let ((rc (run-pool ctx tools units 1 run-dir "serial" cleanup)))
+         (if (fx= rc 0)
+           (let ((s (aggregate-units units run-dir state))) (vec (at s 0) (at s 1) (at s 2) 0))
+           (vec (at state 0) (at state 1) (at state 2) rc))))
       (t
-       (let* ((_sh-msg (if (fx> sn 1)
-                         (print (cat "=== ACR AArch64 shard " (str si) "/" (str sn) " ==="))
-                         nil))
-              ;; build/alien runs every lib fixture below: without it they would silently drop out of the summary.
-              (t0 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                    (mk-tally si sn idx)
-                    (record-fail (mk-tally si sn idx) "AArch64 lib fixtures: build/alien CLI not found (pass --cli)"
-                                 "the lib fixtures need build/alien and are not run")))
-              (final (run-a64-steps t0 acr-comp alien-cli qemu work-dir (get opts "verbose")
-                       (append (a64-steps-core) (a64-steps-mid) (a64-steps-waves)))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary"
-                     (if (fx> sn 1) (cat " [shard " (str si) "/" (str sn) ", total-slots=" (str (at final 4)) "]") "")
-                     ": PASS=" (str (at final 0)) " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
-         (if (and (fx= (at final 1) 0) (fx> (at final 0) 0)) 0 1))))))
+       (let* ((split (split-tail units nil nil))
+              (par (longest-first (at split 0) nil))
+              (tail (at split 1))
+              (_info (print (cat "[INFO] " (str (len par)) " parallel units, then " (str (len tail))
+                                 " timing-sensitive units in a serial tail")))
+              (rc1 (if (null par) 0 (run-pool ctx tools par jobs run-dir "parallel" cleanup)))
+              (s1 (if (fx= rc1 0) (aggregate-units (at split 0) run-dir state) state))
+              (rc2 (cond ((not (fx= rc1 0)) rc1) ((launcher-dead-p ctx) 143)
+                         ((null tail) 0) (t (run-pool ctx tools tail 1 run-dir "tail" cleanup)))))
+         (if (fx= rc2 0)
+           (let ((s (aggregate-units tail run-dir s1))) (vec (at s 0) (at s 1) (at s 2) 0))
+           (vec (at s1 0) (at s1 1) (at s1 2) rc2)))))))
 
-;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite (on shard 0).
-(def- run-a64-cfg-regression ((opts (map str any)) (idx reg/FixtureIndex)) -> i64 (!io !fs-ro !exec)
-  (let* ((sh-pair (or (parse-shard-spec (get opts "shard")) (cons 0 1))))
-    (if (not (fx= (car sh-pair) 0))
-      0
-      (let* ((qemu (resolve-qemu (get opts "qemu")))
-             (compiler (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
-             (cli (resolve-tool (get opts "cli") "alien"))
-             (verbose (get opts "verbose"))
-             (name "t_w11a_cfg_http_tls"))
-        (if (or (null qemu) (not (sh/exec-p qemu)) (null cli) (not (sh/exec-p cli))
-                (null compiler) (not (sh/exec-p compiler)))
-          (progn (print (cat "[SKIP] " name " [aarch64]: qemu-aarch64 or compiler/CLI not found")) 0)
-          (let* ((o1 (run-a64-lib-case (mk-tally 0 1 idx) compiler cli qemu name "4" 180 verbose
-                       (list "--strict-types") nil "" nil))
-                 (o2 (run-a64-lib-case o1 compiler cli qemu name "4" 180 verbose
-                       (list "--strict-types" "-O2") nil "" nil)))
-            (if (fx= (at o2 1) 0) 0 1)))))))
+;; Resolve tools and shard once into #(opts index qemu compiler cli shard-i shard-n nobinfmt-prefix launcher), probing the
+;; private binfmt_misc mount only when build/alien exists to use it.
+(def- make-ctx ((opts (map str any)) (idx reg/FixtureIndex)) -> (vec any) (!io !fs !exec !try)
+  (let* ((qemu (resolve-qemu (get opts "qemu")))
+         (comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
+         (cli (resolve-tool (get opts "cli") "alien"))
+         (pair (or (parse-shard-spec (get opts "shard")) (cons 0 1)))
+         (pre (if (and (not (null cli)) (sh/exec-p cli)) (nobinfmt-prefix) nil)))
+    (vec opts idx qemu comp cli (car pair) (cdr pair) pre (get opts "_launcher"))))
 
-;; Run the CFG regression and the suite in the --work-dir or an auto-created scratch directory, removing an auto-created
-;; one (unless --keep-tmp) even when the suite raises, so no failure leaks a scratch directory.
+;; Report a missing qemu or compiler, returning 1, or nil when both are usable.
+(def- missing-tools-rc ((ctx (vec any))) -> any (!io !fs-ro)
+  (cond
+    ((or (null (at ctx 2)) (not (sh/exec-p (at ctx 2))))
+     (print-err (cat "ERROR: qemu-aarch64 is missing or not executable: " (if (null (at ctx 2)) "(not on PATH)" (at ctx 2)))) 1)
+    ((or (null (at ctx 3)) (not (sh/exec-p (at ctx 3))))
+     (print-err "ERROR: build/alien-compiler not found (pass --stock-compiler or --acr-compiler)") 1)
+    (t nil)))
+
+;; The plan, checked for a broken planner and a bad --unit selection, as #(units total-slots error-or-nil).
+(def- checked-plan ((ctx (vec any))) -> (vec any) !fs-ro
+  (let* ((plan (plan-units ctx))
+         (dup (duplicate-unit (at plan 0) (make-map)))
+         (err (if (not (null dup))
+                (cat "internal error: the planner produced duplicate unit " dup)
+                (unit-selection-error (at plan 0) (or (get (at ctx 0) "unit") nil) (make-map)))))
+    (vec (at plan 0) (at plan 1) err)))
+
+;; Print one plan line per unit: name, shard slot, bound, and where the unit runs when jobs go above one.
+(def- list-units-loop ((units (list any))) -> i64 !io
+  (if (null units)
+    0
+    (let ((u (car units)))
+      (print (cat (at u 0) " slot=" (str (at u 1)) " timeout=" (str (at u 2))
+                  (if (at u 4) " cfg" "") (if (at u 3) " serial-tail" " parallel")))
+      (list-units-loop (cdr units)))))
+
+;; Print the plan and exit, which is also how a reviewer checks shard coverage without qemu on the host.
+(def- list-units-main ((ctx (vec any)) (units (list any)) (total i64)) -> i64 !io
+  (print (cat "[INFO] shard " (str (at ctx 5)) "/" (str (at ctx 6)) ": " (str (len units)) " units, total-slots=" (str total)))
+  (list-units-loop units))
+
+;; Run the one unit a pool child was given and write its counts file. The exit code mirrors the counts exactly,
+;; so the parent can tell a clean report from a crash, and a failed counts write exits 3 instead.
+(def- counts-unit-main ((ctx (vec any)) (units (list any)) (work-dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((unit (find-unit units (car (get (at ctx 0) "unit"))))
+         (tly (execute-unit ctx unit work-dir))
+         (text (cat "acr-a64-counts-v1 " (at unit 0) " " (str (at tly 0)) " " (str (at tly 1)) " "
+                    (str (at tly 2)) " " (str (at tly 3)) "\n")))
+    (if (sh/write-atomic (get (at ctx 0) "counts-out") text 384)
+      (if (fx> (at tly 1) 0) 1 0)
+      3)))
+
+;; A fresh run directory inside the work directory, so a reused --work-dir can never hand stale logs, counts or
+;; binaries to a new run, and parallel runs on one host stay out of each other's way.
+(def- make-run-dir ((work-dir str)) -> any (!fs !exec)
+  (let ((dir (sh/path-join work-dir (cat "units-" (sh/rand-hex 8)))))
+    (if (and (not (sh/exists-p dir)) (sh/mkdir-p dir)) dir nil)))
+
+;; Execute the suite and return 0 only when the CFG pair and every summary unit passed. The summary keeps its old
+;; shape, including total-slots from the full plan rather than from whichever units happened to run.
+(def- run-suite ((ctx (vec any)) (units (list any)) (total i64) (work-dir str) (cleanup str)) -> i64
+  (!io !fs !exec !try)
+  (let* ((opts (at ctx 0))
+         (wanted (or (get opts "unit") nil))
+         (picked (select-units units wanted nil))
+         (jobs (or (get opts "jobs") (default-jobs)))
+         (cli-ok (and (not (null (at ctx 4))) (sh/exec-p (at ctx 4)))))
+    (if (and (null wanted) (fx= (at ctx 5) 0) (not (cfg-ready-p ctx)))
+      (print "[SKIP] t_w11a_cfg_http_tls [aarch64]: qemu-aarch64 or compiler/CLI not found")
+      nil)
+    (if (fx> (at ctx 6) 1) (print (cat "=== ACR AArch64 shard " (str (at ctx 5)) "/" (str (at ctx 6)) " ===")) nil)
+    (print (cat "[INFO] jobs=" (str jobs) (if (get opts "jobs") "" " (default from affinity, cgroup quota and memory)")
+                ", " (str (len picked)) " units"))
+    (let* ((run-dir (make-run-dir work-dir))
+           (t0 (put (if cli-ok
+                      (unit-tally ctx)
+                      (record-fail (unit-tally ctx) "AArch64 lib fixtures: build/alien CLI not found (pass --cli)"
+                                   "the lib fixtures need build/alien and are not run")) 4 total)))
+      (if (null run-dir)
+        (progn (print-err "ERROR: failed to create the unit run directory") 1)
+        (let* ((pool-cleanup (cond ((not (equal cleanup "")) cleanup) ((get opts "keep-tmp") "") (t run-dir)))
+               (r (run-units ctx picked jobs run-dir pool-cleanup (vec t0 0 0)))
+               (final (at r 0)))
+          ;; An explicit --work-dir keeps its run directory; only the auto scratch goes away, in the caller.
+          (cond
+            ((not (fx= (at r 3) 0))
+             (print-err (cat "ERROR: the unit pool stopped early (rc=" (str (at r 3)) ")")) 1)
+            (t
+             (print (cat "=== ACR AArch64 QEMU Test Suite Summary"
+                         (if (fx> (at ctx 6) 1)
+                           (cat " [shard " (str (at ctx 5)) "/" (str (at ctx 6)) ", total-slots=" (str total) "]") "")
+                         ": PASS=" (str (at final 0)) " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
+             (if (and (fx= (at r 1) 0) (fx= (at final 1) 0) (fx> (fx+ (at final 0) (at r 2)) 0)) 0 1))))))))
+
+;; Dispatch on the mode the flags chose, after the plan has been checked once for all three.
+(def- run-mode ((opts (map str any)) (idx reg/FixtureIndex) (work-dir str) (cleanup str)) -> i64 (!io !fs !exec !try)
+  (let* ((ctx (make-ctx opts idx))
+         (plan (checked-plan ctx)))
+    (cond
+      ((not (null (at plan 2))) (print-err (cat "run-acr-a64-tests: " (at plan 2))) 2)
+      ((get opts "list-units") (list-units-main ctx (select-units (at plan 0) (or (get opts "unit") nil) nil) (at plan 1)))
+      ((not (null (missing-tools-rc ctx))) 1)
+      ((get opts "counts-out") (counts-unit-main ctx (at plan 0) work-dir))
+      ((launcher-dead-p ctx) (print-err "ERROR: alien-run died during startup; not running the suite") 1)
+      (t (run-suite ctx (at plan 0) (at plan 1) work-dir cleanup)))))
+
+;; Run in the --work-dir or an auto-created scratch directory, removing an auto-created one (unless --keep-tmp)
+;; even when the suite raises. The pool also gets that path as its signal cleanup, because a killed runner can't
+;; clean up after itself; an explicit --work-dir itself is never deleted by the pool.
 (def- run-in-work-dir ((opts (map str any)) (idx reg/FixtureIndex)) -> i64 (!io !fs !exec !try)
   (let* ((explicit-wd (get opts "work-dir"))
          (auto-wd (or (null explicit-wd) (fx= (len explicit-wd) 0)))
@@ -682,13 +1491,12 @@
       (progn
         (print-err "ERROR: failed to create scratch work directory")
         1)
-      (let ((r (xa-try (lambda () -> i64
-                         (let* ((cfg-rc (run-a64-cfg-regression opts idx))
-                                (rc (run-suite opts work-dir idx)))
-                           (if (fx= cfg-rc 0) rc cfg-rc))))))
-        (if (and auto-wd (not (get opts "keep-tmp")))
-          (sh/rm-rf work-dir)
-          (print (cat "[INFO] scratch outputs kept in: " work-dir)))
+      (let* ((cleanup (if (and auto-wd (not (get opts "keep-tmp"))) work-dir ""))
+             (r (xa-try (lambda () -> i64 (run-mode opts idx work-dir cleanup)))))
+        (cond
+          ((and auto-wd (not (get opts "keep-tmp"))) (sh/rm-rf work-dir))
+          ((get opts "counts-out") nil)
+          (t (print (cat "[INFO] scratch outputs kept in: " work-dir))))
         (if (eq (at r 0) 'ok)
           (at r 1)
           (progn
@@ -705,25 +1513,36 @@
     (list "shard" 'str nil nil "Run disjoint shard I/N (0 <= I < N; union of 0/N..(N-1)/N covers 100% of suite)")
     (list "work-dir" 'str nil nil "Scratch output directory (auto-created temp dir if omitted)")
     (list "keep-tmp" 'flag nil nil "Keep auto-created temporary scratch directory on exit")
+    (list "jobs" 'pos-int "-j" nil "Parallel units, 1..32 (default: from CPU affinity, cgroup quota and memory; 1 runs the plan serially in exact order)")
+    (list "unit" 'multi-str nil nil "Run only this planned unit; may repeat (see --list-units)")
+    (list "list-units" 'flag nil nil "Print the planned units for this shard and exit, without needing qemu")
+    (list "counts-out" 'str nil nil "Internal: with exactly one --unit, write that unit's counts file here")
     (list "verbose" 'flag "-v" nil "Print extra fixture diagnostics on pass")))
 
 ;; CLI entry point parsing flags, managing scratch work-dir lifecycle, and running the AArch64 suite.
 (def xa-cli-main () (!io !fs !exec !try)
-  (let* ((specs (cli-specs))
+  (let* ((launcher (launcher-at-startup))
+         (specs (cli-specs))
          (parsed (cli/parse-args (script-args) specs)))
     (cond
       ((not (cli/ok-p parsed))
        (print-err (cat "run-acr-a64-tests: " (cdr parsed)))
        2)
-      ;; The suite takes no fixture arguments: an unexpected positional argument is a usage error, never ignored.
+      ;; The suite takes no positional arguments: one is a usage error, never ignored.
       ((not (null (get-or (cdr parsed) "_pos" nil)))
        (print-err (cat "run-acr-a64-tests: unexpected argument(s): " (string-join (get (cdr parsed) "_pos") " ")
-                       " (no fixture filtering; see --help)"))
+                       " (use --unit; see --help)"))
        2)
       ((get (cdr parsed) "help")
        (print (cli/format-usage "tests/acr/run-acr-a64-tests.aln"
                 "End-to-end AArch64 ACR compilation & QEMU verification suite (t01..t07, t09..t22, t25, t26)." specs))
        0)
+      ((and (get (cdr parsed) "jobs") (fx> (get (cdr parsed) "jobs") 32))
+       (print-err (cat "run-acr-a64-tests: --jobs must be between 1 and 32: " (str (get (cdr parsed) "jobs"))))
+       2)
+      ((and (get (cdr parsed) "counts-out") (not (fx= (len (or (get (cdr parsed) "unit") nil)) 1)))
+       (print-err "run-acr-a64-tests: --counts-out needs exactly one --unit")
+       2)
       ((null (parse-shard-spec (get (cdr parsed) "shard")))
        (print-err (cat "run-acr-a64-tests: invalid --shard (expected I/N with 0 <= I < N): "
                        (str (get (cdr parsed) "shard"))))
@@ -735,6 +1554,6 @@
              (print-err (cat "run-acr-a64-tests: fixture preflight failed:\n  " (string-join (at pf 0) "\n  ")))
              2)
            (progn
-             (print (cat "[INFO] Preflight: " (str (len (at pf 2)))
-                         " ACR fixture sources resolved in " (str (len (reg/fixture-dirs))) " folders of tests/acr/"))
-             (run-in-work-dir (cdr parsed) (at pf 1)))))))))
+             (if (get (cdr parsed) "counts-out") nil (print (cat "[INFO] Preflight: " (str (len (at pf 2)))
+                         " ACR fixture sources resolved in " (str (len (reg/fixture-dirs))) " folders of tests/acr/")))
+             (run-in-work-dir (put (cdr parsed) "_launcher" launcher) (at pf 1)))))))))
