@@ -1,0 +1,127 @@
+;;; AMUIKitMockRuntime parity program, mutant spec tables and the raw-status mutant-kill matcher.
+
+(module uikit_fix_b.mock_mutants
+  (import ios_uikit_parity_refs :as refs)
+  (import sh :as sh)
+  (import str :as s)
+  (import helpers.ios_uikit_leaf_s_parity_fixtures :as parity)
+  (export mock-c-src uikit-mutant-specs uikit-host-mutant-specs mutant-run-raw mutant-killed-p mutant-matcher-selftest mutant-fail-lines)
+
+  ;; C11 source for AMUIKitMockRuntime parity against the mock leaf, whose index and child arrays share no code with the reconciler.
+  (def mock-c-src () -> str
+    (cat
+      "#include <pthread.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include \"AMUIKitMockRuntime.h\"\n"
+      "#define MCHK(c, k) do { if (!(c)) { fprintf(stderr, \"MOCK FAIL %d\\n\", (k)); return (k); } } while (0)\n"
+      "#define OK_(x) ((x) == AM_OK)\n#define BAD(x) ((x) == AM_ERR_INVALID)\n"
+      "#define F(id) am_mock_uikit_find(m, (id))\n"
+      "static int kids(const AmMockUIKit *m, uint32_t p, uint32_t n, uint32_t a, uint32_t b, uint32_t c) {\n"
+      "  const AmMockView *v = F(p); uint32_t w[3] = {a, b, c};\n"
+      "  if (!v || v->child_count != n) return 0;\n"
+      "  for (uint32_t i = 0; i < n; ++i) if (v->children[i] != w[i] || F(w[i])->parent_id != p) return 0;\n"
+      "  return 1;\n}\n"
+      (refs/mock-null-host-c)
+      "int main(void) {\n"
+      "  AmMockUIKit *m = (AmMockUIKit *)calloc(1, sizeof(*m)); MCHK(m != NULL, 1); am_mock_uikit_init(m);\n"
+      "  AMUIKitOps o = am_mock_uikit_ops();\n"
+      "  int nh = null_host(m, &o);\n"
+      "  MCHK(nh == 0, nh);\n"
+      "  for (uint32_t id = 1; id <= 4; ++id) MCHK(OK_(o.create_view(m, id, id == 1 ? AM_VIEW_VSTACK : AM_VIEW_TEXT)), "
+      "2);\n"
+      "  MCHK(BAD(o.create_view(m, 3, AM_VIEW_TEXT)) && BAD(o.create_view(m, 0, AM_VIEW_TEXT)), 3);\n"
+      "  MCHK(OK_(o.insert_child(m, 1, 2, 0)) && OK_(o.insert_child(m, 1, 3, 1)) && OK_(o.insert_child(m, 1, 4, 0)), "
+      "4);\n"
+      "  MCHK(kids(m, 1, 3, 4, 2, 3), 5);\n"
+      "  MCHK(BAD(o.insert_child(m, 1, 4, 0)) && BAD(o.insert_child(m, 9, 4, 0)), 6);\n"
+      "  MCHK(OK_(o.create_view(m, 5, AM_VIEW_TEXT)) && BAD(o.insert_child(m, 1, 5, 4)), 7);\n"
+      "  MCHK(BAD(o.insert_child(m, 1, 5, UINT32_MAX)) && F(5)->parent_id == 0, 8);\n"
+      "  MCHK(OK_(o.move_child(m, 1, 4, 2)) && kids(m, 1, 3, 2, 3, 4), 9);\n"
+      "  MCHK(OK_(o.move_child(m, 1, 4, 0)) && kids(m, 1, 3, 4, 2, 3), 10);\n"
+      "  MCHK(OK_(o.move_child(m, 1, 2, 1)) && kids(m, 1, 3, 4, 2, 3), 11);\n"
+      "  MCHK(BAD(o.move_child(m, 1, 4, 3)) && BAD(o.move_child(m, 1, 5, 0)), 12);\n"
+      "  MCHK(OK_(o.remove_child(m, 1, 2)) && kids(m, 1, 2, 4, 3, 0) && F(2)->parent_id == 0, 13);\n"
+      "  MCHK(BAD(o.remove_child(m, 1, 2)) && BAD(o.remove_child(m, 1, 5)), 14);\n"
+      "  MCHK(BAD(o.destroy_view(m, 4)) && OK_(o.destroy_view(m, 2)) && !F(2), 15);\n"
+      "  MCHK(OK_(o.create_view(m, 2, AM_VIEW_TEXT)) && F(2) != NULL, 16);\n"
+      "  /* AM_MOCK_MAX_CHILDREN cap, then index churn across all AM_MOCK_MAX_VIEWS slots (backward-shift erase). */\n"
+      "  for (uint32_t k = 0; k < AM_MOCK_MAX_CHILDREN - 2U; ++k) {\n"
+      "    MCHK(OK_(o.create_view(m, 100U + k, AM_VIEW_TEXT)), 17);\n"
+      "    MCHK(OK_(o.insert_child(m, 1, 100U + k, 2U + k)), 17);\n"
+      "  }\n"
+      "  MCHK(F(1)->child_count == AM_MOCK_MAX_CHILDREN && BAD(o.insert_child(m, 1, 5, 0)), 18);\n"
+      "  MCHK(F(1)->children[AM_MOCK_MAX_CHILDREN - 1U] == 100U + AM_MOCK_MAX_CHILDREN - 3U, 19);\n"
+      "  uint32_t next = 5000U;\n"
+      "  while (m->live_count < AM_MOCK_MAX_VIEWS) MCHK(OK_(o.create_view(m, next++, AM_VIEW_TEXT)), 20);\n"
+      "  MCHK(o.create_view(m, next, AM_VIEW_TEXT) == AM_ERR_OOM, 21);\n"
+      "  for (uint32_t id = 5000U; id < next; id += 2U) MCHK(OK_(o.destroy_view(m, id)), 22);\n"
+      "  for (uint32_t id = 5001U; id < next; id += 2U) MCHK(F(id) && F(id)->node_id == id, 23);\n"
+      "  for (uint32_t id = 5000U; id < next; id += 2U) MCHK(!F(id), 24);\n"
+      "  for (uint32_t k = 0; k < AM_MOCK_MAX_CHILDREN - 2U; ++k) MCHK(F(100U + k)->parent_id == 1U, 25);\n"
+      "  MCHK(OK_(o.reset_all(m)) && !F(1) && !F(5001) && m->live_count == 0, 26);\n"
+      "  MCHK(OK_(o.create_view(m, 7, AM_VIEW_TEXT)) && F(7)->node_id == 7, 27);\n"
+      "  free(m); printf(\"[OK] test_ios_leaf_s (AMUIKitMockRuntime index + child-array leaf parity)\\n\");\n"
+      "  return 0;\n}\n"))
+
+  ;; Wave 11Q / 12A / 12M / 12Q / 12R / 12T / 13A / 13E mutants (one rewrite per migrated decision of
+  ;; am_uikit_leaf_s.aln): label, the exact parity check id that must kill it, old and new source text. Each must still
+  ;; compile yet fail parity with exactly that id.
+  (def uikit-mutant-specs () -> (list (vec str))
+    (parity/uikit-mutant-specs))
+
+  ;; Wave 12T AMUIKitHost.m ui_str (b, bl) mutants: rewrites of the uikit-img-bytes-c lines, which the parity driver
+  ;; compiles verbatim (sf-header-scan pins them in AMUIKitHost.m), then Wave 13A rewrites of the driver's focus model
+  ;; and t_w13a coverage draws, then Wave 13E rewrites of the pinned node map / delta cap lines and the walker, guard,
+  ;; scroll snap, refresh bind and clear tint models: label, killing check id, old and new text.
+  (def uikit-host-mutant-specs () -> (list (vec str))
+    (parity/uikit-host-mutant-specs))
+
+  ;; Runs a mutant parity child via raw sys-exec (never sh/exec-cmd, whose norm-rc folds signal deaths into 128 + sig):
+  ;; returns (raw-status stdout stderr) with normal exit >= 0 and signal death -sig < 0.
+  (def mutant-run-raw ((argv (list str))) -> (list any) !exec
+    (let ((ex (sys-exec argv ""))) (list (car ex) (cadr ex) (nth 2 ex))))
+
+  ;; Mutant-kill predicate over the RAW sys-exec status `raw` (normal exit >= 0, signal death -sig < 0): exit status
+  ;; exactly id & 255 (any signal death is rejected even when 128 + sig == id & 255, e.g. SIGPIPE vs 141), exactly one
+  ;; untrimmed "UIKIT PARITY FAIL <id>" stdout line and no "[PASS]" anywhere in stdout/stderr.
+  (def mutant-killed-p ((raw i64) (out str) (err str) (id i64)) -> bool
+    (let ((fails (mutant-fail-lines (s/split-char out "\n") nil)))
+      (and (fx>= raw 0) (fx> id 0) (fx= raw (fxand id 255)) (fx= (len fails) 1)
+           (equal (car fails) (cat "UIKIT PARITY FAIL " (str id)))
+           (not (s/contains out "[PASS]")) (not (s/contains err "[PASS]")))))
+
+  ;; Matcher regression: a child printing "UIKIT PARITY FAIL 141" then dying from SIGPIPE (which sh/exec-cmd folds
+  ;; to 128 + 13 = 141) must be rejected, while a genuine exit(141) is accepted. Pure raw-status table first, then
+  ;; live sh children through mutant-run-raw (the helper uikit-mutant-one uses); returns 0, 1 when the live SIGPIPE
+  ;; arm is skipped (SIGPIPE ignored on entry), -1 on failure.
+  (def mutant-matcher-selftest () -> i64 (!io !exec)
+    (let* ((line "UIKIT PARITY FAIL 141\n")
+           (pure (and (fx= (sh/norm-rc -13) 141) (mutant-killed-p 141 line "" 141)
+                      (not (mutant-killed-p -13 line "" 141))
+                      (not (mutant-killed-p -9 "UIKIT PARITY FAIL 137\n" "" 137))
+                      (not (mutant-killed-p 141 (cat line line) "" 141))
+                      (not (mutant-killed-p 141 line "[PASS] uikit_leaf_s parity" 141))))
+           (sg (mutant-run-raw (list "sh" "-c" "echo 'UIKIT PARITY FAIL 141'; kill -PIPE $$")))
+           (ok (mutant-run-raw (list "sh" "-c" "echo 'UIKIT PARITY FAIL 141'; exit 141")))
+           (sg-raw (at sg 0))
+           (sg-rej (not (mutant-killed-p sg-raw (at sg 1) (at sg 2) 141)))
+           (ok-acc (and (fx= (at ok 0) 141) (mutant-killed-p (at ok 0) (at ok 1) (at ok 2) 141))))
+      (cond
+        ((not (and pure sg-rej ok-acc))
+         (progn (print-err (cat "[FAIL] uikit mutant matcher self-test (pure " (if pure "ok" "bad") ", SIGPIPE raw "
+                                (str sg-raw) (if sg-rej " rejected" " ACCEPTED") ", exit 141 raw " (str (at ok 0))
+                                (if ok-acc " accepted" " rejected") ")"))
+                -1))
+        ((not (fx= sg-raw -13))
+         (progn (print (cat "[SKIP] test_ios_leaf_s uikit mutant matcher live SIGPIPE arm: sh exited " (str sg-raw)
+                            " (SIGPIPE ignored on entry); pure raw-status table and exit(141) arm passed"))
+                1))
+        (t (progn (print (cat "[OK] test_ios_leaf_s uikit mutant matcher: SIGPIPE (raw -13 ~ 141) rejected,"
+                             " exit 141 accepted"))
+                  0)))))
+
+  ;; Untrimmed stdout lines of the mutant driver `ls` mentioning "UIKIT PARITY FAIL", in order (exact match later).
+  (def mutant-fail-lines ((ls (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ls) (reverse acc))
+      ((s/contains (car ls) "UIKIT PARITY FAIL") (mutant-fail-lines (cdr ls) (cons (car ls) acc)))
+      (t (mutant-fail-lines (cdr ls) acc))))
+)

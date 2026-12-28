@@ -1,0 +1,189 @@
+;;; Gesture wire parity program over the real reconciler sources, with its mutants and execution checks.
+
+(module uikit_fix_b.gesture_wire
+  (import sh :as sh)
+  (import str :as s)
+  (import helpers.ios_uikit_leaf_s_parity_fixtures :as parity)
+  (import uikit_fix_b.mock_mutants :only (mutant-run-raw mutant-killed-p))
+  (export uikit-wire-args-c gesture-wire-check)
+
+  ;; AMEV record args {a0, a1, a2, a4} of one recognizer event from the arguments of its removed am_ios_host_send_*
+  ;; call, compiled by the parity driver (leaf output) and by the gesture wire program (sent bytes).
+  (def uikit-wire-args-c () -> str
+    (parity/uikit-wire-args-c))
+
+  ;; C11 gesture wire program over the real am_ios_reconciler.c (am_app_step replaced by a byte recorder): for every
+  ;; recognizer event, am_ios_host_send_gesture with wire_args must send exactly the AMEV bytes and return code of the
+  ;; removed touchFired switch, and refuse any other event kind, NULL args, stale epochs / handlers and a NULL host.
+  (def gesture-wire-c () -> str
+    (cat
+      "#define am_app_step wire_step\n"
+      "#include \"am_ios_reconciler.c\"\n"
+      "#undef am_app_step\n"
+      "#include \"AMUIKitMockRuntime.h\"\n"
+      "#include <stdio.h>\n#include <string.h>\n"
+      "#define WCHK(c, k) \\\n"
+      "  do { \\\n"
+      "    if (!(c)) { \\\n"
+      "      printf(\"UIKIT PARITY FAIL %d\\n\", (k)); \\\n"
+      "      return (k) & 255; \\\n"
+      "    } \\\n"
+      "  } while (0)\n"
+      (uikit-wire-args-c)
+      "static uint8_t g_ev[128];\n"
+      "static size_t g_len;\n"
+      "int wire_step(AmApp *app, const uint8_t *b, size_t n, AmPatchEnvelope *p, AmMeasureEnvelope *m) {\n"
+      "  (void)app;\n  (void)p;\n  (void)m;\n"
+      "  g_len = n <= sizeof(g_ev) ? n : 0U;\n"
+      "  memcpy(g_ev, b, g_len);\n"
+      "  return AM_ERR_STALE;\n"
+      "}\n"
+      "typedef struct {\n  int32_t a, b, c;\n  int16_t vx, vy;\n  uint32_t ph;\n} WireIn;\n"
+      "/* The removed touchFired switch over the old leaf payload. */\n"
+      "static int old_send(AmIosHost *h, uint32_t ev, uint32_t id, uint32_t hd, uint32_t ep, const WireIn *w) {\n"
+      "  switch (ev) {\n"
+      "  case AM_EV_TAP: return am_ios_host_send_tap(h, id, hd, ep, 0);\n"
+      "  case AM_EV_DOUBLE_TAP: return am_ios_host_send_double_tap(h, id, hd, ep, w->a, w->b, 0);\n"
+      "  case AM_EV_PINCH: return am_ios_host_send_pinch(h, id, hd, ep, w->c, w->a, w->b, w->ph, 0);\n"
+      "  case AM_EV_PAN: return am_ios_host_send_pan(h, id, hd, ep, w->a, w->b, w->vx, w->vy, w->ph, 0);\n"
+      "  case AM_EV_LONG_PRESS: return am_ios_host_send_long_press(h, id, hd, ep, 0);\n"
+      "  case AM_EV_SWIPE: return am_ios_host_send_swipe(h, id, hd, ep, w->a, (uint32_t)w->c, w->b, 120, 0);\n"
+      "  case AM_EV_REFRESH: return am_ios_host_send_refresh(h, id, hd, ep, w->a, 0);\n"
+      "  default: return AM_ERR_INVALID;\n"
+      "  }\n"
+      "}\n"
+      "static uint32_t wrnd(void) {\n"
+      "  static uint64_t s = UINT64_C(0x9E3779B97F4A7C15);\n"
+      "  s ^= s << 13;\n  s ^= s >> 7;\n  s ^= s << 17;\n"
+      "  return (uint32_t)(s >> 16);\n"
+      "}\n"
+      "static int wire_run(AmIosHost *h) {\n"
+      "  int64_t sent = 0;\n"
+      "  for (int it = 0; it < 60000; it++) {\n"
+      "    uint32_t ev = (uint32_t)it % 21U, id = 1U + wrnd() % 4U, hd = 100U + ev, ep = 7U;\n"
+      "    WireIn w = {(int32_t)wrnd(), (int32_t)wrnd(), (int32_t)wrnd(), (int16_t)wrnd(), (int16_t)wrnd(), wrnd() % "
+      "4U};\n"
+      "    int32_t a[4];\n"
+      "    uint8_t want[128];\n"
+      "    hd += wrnd() % 16U == 0U;\n"
+      "    ep += wrnd() % 16U == 0U;\n"
+      "    wire_args((int64_t)ev, w.a, w.b, w.c, w.vx, w.vy, w.ph, a);\n"
+      "    g_len = 0U;\n"
+      "    int r = old_send(h, ev, id, hd, ep, &w);\n"
+      "    size_t n = g_len;\n"
+      "    memcpy(want, g_ev, n);\n"
+      "    g_len = 0U;\n"
+      "    WCHK(am_ios_host_send_gesture(h, (uint8_t)ev, id, hd, ep, a, 0) == r, 320);\n"
+      "    WCHK(g_len == n && memcmp(g_ev, want, n) == 0, 321);\n"
+      "    sent += n != 0U;\n"
+      "  }\n"
+      "  WCHK(sent > 10000, 322);\n"
+      "  g_len = 0U;\n"
+      "  const int32_t z[4] = {2, 0, 0, 0};\n"
+      "  WCHK(am_ios_host_send_gesture(h, AM_EV_TAP, 1, 102, 7, NULL, 0) == AM_ERR_INVALID, 323);\n"
+      "  WCHK(am_ios_host_send_gesture(NULL, AM_EV_TAP, 1, 102, 7, z, 0) == AM_ERR_INVALID, 323);\n"
+      "  for (uint32_t ev = 19; ev < 256U; ev++)\n"
+      "    WCHK(am_ios_host_send_gesture(h, (uint8_t)ev, 1, 0, 7, z, 0) == AM_ERR_INVALID, 324);\n"
+      "  WCHK(am_ios_host_send_gesture(h, AM_EV_SCROLL, 2, 106, 7, z, 0) == AM_ERR_INVALID && g_len == 0U, 325);\n"
+      "  return 0;\n"
+      "}\n"
+      "int main(void) {\n"
+      "  AmMockUIKit *m = (AmMockUIKit *)calloc(1, sizeof(*m));\n"
+      "  WCHK(m != NULL, 326);\n"
+      "  am_mock_uikit_init(m);\n"
+      "  AMUIKitOps o = am_mock_uikit_ops();\n"
+      "  AmIosHost *h = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, 0U, &o, m, &AM_SLAB_COMPACT);\n"
+      "  WCHK(h != NULL, 326);\n"
+      "  const uint8_t kind[4] = {AM_VIEW_BUTTON, AM_VIEW_SCROLL_VIEW, AM_VIEW_LAZY_LIST, AM_VIEW_IMAGE};\n"
+      "  uint8_t patch[256];\n"
+      "  AmPw w;\n"
+      "  am_pw_begin(&w, patch, sizeof(patch), false);\n"
+      "  for (uint32_t id = 1; id <= 4; id++)\n"
+      "    am_pw_create(&w, id, kind[id - 1U]);\n"
+      "  am_pw_list_window(&w, 3, 1, 0, 0, 0, 640, 0, 0, 0, 1, 0);\n"
+      "  am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 7, 1);\n"
+      "  AmPatchEnvelope env = {.patch_bytes = patch, .patch_len = w.len};\n"
+      "  WCHK(!w.overflow && am_ios_host_apply_patch(h, &env, NULL) == AM_OK, 326);\n"
+      "  for (uint32_t id = 1; id <= 4; id++) {\n"
+      "    WCHK(node_local(&h->live, id)->last_create == id, 326);\n"
+      "    for (uint32_t ev = 0; ev < IOS_EVENT_SLOTS; ev++)\n"
+      "      node_local(&h->live, id)->handlers[ev] = 100U + ev;\n"
+      "  }\n"
+      "  h->committed_frame_seq = 3U;\n"
+      "  int r = wire_run(h);\n"
+      "  am_ios_host_destroy(h);\n"
+      "  free(m);\n"
+      "  if (r == 0)\n"
+      "    printf(\"[PASS] gesture wire parity\\n\");\n"
+      "  return r;\n"
+      "}\n"))
+
+  ;; am_ios_reconciler_events.h mutants of am_ios_host_send_gesture (label, killing check id, old, new).
+  (def gesture-wire-mutants () -> (list (vec str))
+    (list (vec "send_gesture a1 / a2 order" "321" "a[0], a[1], a[2], a[3]);" "a[0], a[2], a[1], a[3]);")
+          (vec "send_gesture a4" "321" "a[0], a[1], a[2], a[3]);" "a[0], a[1], a[2], 0);")
+          (vec "send_gesture refresh admitted" "320" "1U << AM_EV_REFRESH |" "0U |")
+          (vec "send_gesture double tap admitted" "320" " | 1U << AM_EV_DOUBLE_TAP;" ";")
+          (vec "send_gesture scroll refused" "320" "const uint32_t evs = 1U << AM_EV_TAP |"
+               "const uint32_t evs = 1U << AM_EV_SCROLL | 1U << AM_EV_TAP |")
+          (vec "send_gesture event bound" "324" "ev > AM_EV_KIND_MAX_UI || !((evs >> ev) & 1U)"
+               "!((evs >> (ev & 31)) & 1U)")))
+
+  ;; Compile the gesture wire program against the reconciler sources in `ios-inc` and run it raw.
+  (def gesture-wire-run ((cc str) (wd str) (tag str) (flags (list str)) (ios-inc (list str)) (objs (list str)))
+                        -> (list any) (!fs !exec)
+    (let* ((exe (sh/path-join wd (cat "gesture_wire_" tag)))
+           (cr (sh/exec-cmd (cons cc (append flags (append ios-inc
+                                                           (cons (sh/path-join wd "gesture_wire.c")
+                                                                 (append objs (list "-lpthread" "-lm" "-o" exe))))))
+                            "")))
+      (if (= (at cr 0) 0) (mutant-run-raw (list exe)) (list 0 "" (at cr 2)))))
+
+  ;; Run each gesture-wire-mutants rewrite of events.h `ev` (beside a copy of am_ios_reconciler.c, which includes it
+  ;; from its own directory); returns the number of surviving, unbuildable or misattributed mutants.
+  (def gesture-wire-mutant-loop ((cc str) (wd str) (inc (list str)) (objs (list str)) (rec str) (ev str)
+                                 (xs (list (vec str))) (i i64) (bad i64)) -> i64 (!io !fs !exec)
+    (if (null xs) bad
+      (let* ((sp (car xs))
+             (old (at sp 2))
+             (dir (sh/path-join wd (cat "gesture_wire_mut_" (str i))))
+             (id (or (s/parse-pos-int (at sp 1)) -1))
+             (a (s/index-of ev old))
+             (once (and (>= a 0) (= a (s/last-index-of ev old))))
+             (_d (sh/mkdir-p dir))
+             (_r (write-file (sh/path-join dir "am_ios_reconciler.c") rec))
+             (_e (write-file (sh/path-join dir "am_ios_reconciler_events.h") (s/replace-all ev old (at sp 3))))
+             (rr (gesture-wire-run cc wd (cat "m" (str i)) (list "-std=c11" "-O1" "-w") (cons (cat "-I" dir) inc) objs))
+             (ok (and once (mutant-killed-p (at rr 0) (at rr 1) (at rr 2) id))))
+        (if ok
+          (print (cat "[OK] test_ios_leaf_s gesture wire mutant killed: " (at sp 0) " (UIKIT PARITY FAIL "
+                      (str id) ")"))
+          (print-err (cat "[FAIL] gesture wire mutant survived, failed to build or missed " (str id) ": " (at sp 0)
+                          " (exit " (str (at rr 0)) ", stdout " (at rr 1) ")\n" (at rr 2))))
+        (gesture-wire-mutant-loop cc wd inc objs rec ev (cdr xs) (+ i 1) (if ok bad (+ bad 1))))))
+
+  ;; Gesture wire parity: build the core + mock objects once (`cc -r`), run the program (under ASan/UBSan when `san`),
+  ;; then its am_ios_host_send_gesture mutants; 0 ok, -1 fail.
+  (def gesture-wire-check ((cc str) (root str) (wd str) (srcs (list str)) (leaves (list str)) (san bool))
+                          -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ios (sh/path-join root "ext/touch/ios"))
+           (inc (list (cat "-I" ios) (cat "-I" (sh/path-join root "ext/touch/core"))))
+           (core (sh/path-join wd "gesture_wire_core.o"))
+           (cr (sh/exec-cmd (cons cc (append (list "-std=c11" "-O2" "-r" "-nostdlib")
+                                             (append inc (append srcs (list "-o" core))))) ""))
+           (objs (cons core leaves))
+           (_w (write-file (sh/path-join wd "gesture_wire.c") (gesture-wire-c)))
+           (fl (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror")
+                       (if san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") nil)))
+           (rr (if (= (at cr 0) 0) (gesture-wire-run cc wd "ok" fl inc objs) (list 1 "" (at cr 2)))))
+      (cond
+        ((not (and (= (at rr 0) 0) (equal (at rr 1) "[PASS] gesture wire parity\n")))
+         (progn (print-err (cat "[FAIL] gesture wire parity (exit " (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) -1))
+        ((not (= 0 (gesture-wire-mutant-loop cc wd inc objs (read-file (sh/path-join ios "am_ios_reconciler.c"))
+                                             (read-file (sh/path-join ios "am_ios_reconciler_events.h"))
+                                             (gesture-wire-mutants) 0 0)))
+         -1)
+        (t (progn (print (cat "[OK] test_ios_leaf_s gesture wire parity: am_ios_host_send_gesture == the removed"
+                              " touchFired sends (7 events)" (if san " [ASan+UBSan]" "")))
+                  0)))))
+)

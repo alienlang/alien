@@ -1,0 +1,365 @@
+;;; Direct-pin JNI harness C, its runner and its mutant gate for the Android host leaf.
+
+(module android_helpers_mods.direct_pin
+  (import helpers.android_leaf_s_fixture_macros :only (sjoin code!))
+  (import helpers.android_leaf_s_host_probes :as host)
+  (import sh :as sh)
+  (import str :as s)
+  (export check-direct-pin)
+
+  ;; Direct-pin JNI harness C, part 1: mock JNIEnv pinning arrays in place and counting pins/copies.
+  (def- direct-pin-mock-c () -> str
+    (code!
+      "#define ALIEN_TOUCH_ANDROID_SHIM 1"
+      "#include \"am_android_leaf_jni.c\""
+      "#include <stdio.h>"
+      "#include <string.h>"
+      ""
+      "/* Mock JVM that always pins arrays in place (GetPrimitiveArrayCritical hands out the live storage,"
+      " * isCopy 0), the case JNI_ABORT cannot undo: a rejected call must leave caller bytes untouched. rin / rout"
+      " * count the bytes each array gives / takes through Get / Set*ArrayRegion. */"
+      "typedef struct {"
+      "  int kind;"
+      "  jsize n;"
+      "  void *data;"
+      "  int64_t pins, rin, rout;"
+      "} MockArr;"
+      "#define MA(k, n, d) {(k), (n), (d), 0, 0, 0}"
+      "static int mk_cls[4];"
+      "static int64_t pins, ndel, nelem, nrel;"
+      "static int exc, newl_inj;"
+      "static void *last_del;"
+      "static jboolean m_exc(void *e) { (void)e; return (jboolean)exc; }"
+      "static jsize m_len(void *e, void *a) { (void)e; return ((MockArr *)a)->n; }"
+      (:blk "static void *m_pin(void *e, void *a, jboolean *c) {"
+        "(void)e;"
+        "if (c) *c = 0;"
+        "pins++;"
+        "((MockArr *)a)->pins++;"
+        "return ((MockArr *)a)->data;")
+      "static void m_unpin(void *e, void *a, void *p, jint m) { (void)e; (void)a; (void)p; (void)m; }"
+      (:blk "static jclass m_find(void *e, const char *n) {"
+        "(void)e;"
+        "return &mk_cls[n[1] == 'B' ? 1 : n[1] == 'J' ? 2 : 3];")
+      "static jobject m_ref(void *e, jobject o) { (void)e; return o; }"
+      "static void m_del(void *e, jobject o) { (void)e; (void)o; }"
+      "static void m_dell(void *e, jobject o) { (void)e; ndel++; last_del = o; }"
+      (:blk "static jboolean m_inst(void *e, jobject o, jclass c) {"
+        "(void)e;"
+        "return ((MockArr *)o)->kind == (int *)c - mk_cls;")
+      "static jboolean m_same(void *e, jobject a, jobject b) { (void)e; return a == b; }"
+      (:blk "static void m_xfer(MockArr *m, jsize o, jsize n, int esz, void *p, int set) {"
+        "uint8_t *d = (uint8_t *)m->data + (size_t)o * (size_t)esz;"
+        (:blk "if (set) {"
+          "memcpy(d, p, (size_t)n * (size_t)esz);"
+          "m->rout += (int64_t)n * esz;"
+          "return;")
+        "memcpy(p, d, (size_t)n * (size_t)esz);"
+        "m->rin += (int64_t)n * esz;")
+      "static void m_getb(void *e, jbyteArray a, jsize o, jsize n, jbyte *d) { (void)e; m_xfer(a, o, n, 1, d, 0); }"
+      (:blk "static void m_setb(void *e, jbyteArray a, jsize o, jsize n, const jbyte *s) {"
+        "(void)e;"
+        "m_xfer(a, o, n, 1, (void *)(uintptr_t)s, 1);")
+      "static jsize m_slen(void *e, jstring s) { (void)e; (void)s; return 0; }"
+      (:blk "static void m_gets(void *e, jstring s, jsize o, jsize n, jchar *d) {"
+        "(void)e; (void)s; (void)o; (void)n; (void)d;")
+      "static void m_getl(void *e, jlongArray a, jsize o, jsize n, jlong *d) { (void)e; m_xfer(a, o, n, 8, d, 0); }"
+      (:blk "static void m_setl(void *e, jlongArray a, jsize o, jsize n, const jlong *s) {"
+        "(void)e;"
+        "m_xfer(a, o, n, 8, (void *)(uintptr_t)s, 1);")
+      "static MockArr news[4], inj;"
+      "/* NewLongArray attempts, counted on entry before any injected failure, so none goes unseen. */"
+      "static int64_t nnew;"
+      "/* newl_inj 1: NULL; 2: a local ref (inj, outside news) with a pending exception. */"
+      (:blk "static jlongArray m_newl(void *e, jsize n) {"
+        "static int64_t heap[8192];"
+        "const int64_t k = nnew++;"
+        "(void)e;"
+        "if (newl_inj == 1) return NULL;"
+        (:blk "if (newl_inj == 2) {"
+          "exc = 1;"
+          "inj = (MockArr)MA(2, n, heap);"
+          "return &inj;")
+        "if (n > 8192 || k >= 4) return NULL;"
+        "news[k] = (MockArr)MA(2, n, heap);"
+        "return &news[k];")
+      (:blk "static jlong *m_elem(void *e, jlongArray a, jboolean *c) {"
+        "(void)e;"
+        "if (c) *c = 0;"
+        "nelem++;"
+        "return ((MockArr *)a)->data;")
+      "static void m_relem(void *e, jlongArray a, jlong *p, jint m) { (void)e; (void)a; (void)p; (void)m; nrel++; }"
+      "static const struct JNINativeInterface_ m_fns = {"
+      "    .ExceptionCheck = m_exc, .GetArrayLength = m_len, .GetPrimitiveArrayCritical = m_pin,"
+      "    .ReleasePrimitiveArrayCritical = m_unpin, .FindClass = m_find, .NewGlobalRef = m_ref,"
+      "    .DeleteGlobalRef = m_del, .DeleteLocalRef = m_dell, .IsInstanceOf = m_inst, .IsSameObject = m_same,"
+      "    .GetByteArrayRegion = m_getb, .SetByteArrayRegion = m_setb, .GetStringLength = m_slen,"
+      "    .GetStringRegion = m_gets, .GetLongArrayRegion = m_getl, .SetLongArrayRegion = m_setl,"
+      "    .NewLongArray = m_newl, .GetLongArrayElements = m_elem, .ReleaseLongArrayElements = m_relem};"
+      "static JNIEnv m_env = &m_fns;"
+      ""
+      "#define CK(c, k)                                                     \\"
+      "  do {                                                               \\"
+      "    if (!(c)) {                                                      \\"
+      "      fprintf(stderr, \"DIRECT PIN FAIL %d line %d\\n\", (k), __LINE__); \\"
+      "      return (k);                                                    \\"
+      "    }                                                                \\"
+      "  } while (0)"
+      "static void fill(void *p, size_t n) { memset(p, 0x5A, n); }"
+      (:blk "static int same(const void *p, size_t n) {"
+        "const uint8_t *b = p;"
+        "for (size_t i = 0; i < n; i++) if (b[i] != 0x5A) return 0;"
+        "return 1;")
+      "static void le(uint8_t *p, uint64_t v, int n) { for (int i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i)); }"
+      "static void z(MockArr *m) { m->pins = m->rin = m->rout = 0; }"
+      "static jlong call(jint op, MockArr *a, jint alen, MockArr *b, MockArr *c, jlong s0, jlong s1, jlong s2,"
+      "                  jlong s3) {"
+      "  return Java_com_alien_touch_AlienJniBridge_nativeLeafCall(&m_env, NULL, op, a, 0, alen, b, c, s0, s1, s2,"
+      "                                                            s3, 0, 0);"
+      "}"
+      "static int64_t big[65536];"
+      "static uint8_t r[6168], pk[140040], q[64];"
+      "static int64_t recs[5];"
+      "static MockArr qa = MA(1, 40, q), ra = MA(2, 5, recs), mr = MA(1, 6168, r), mc = MA(2, 1536, big);"
+      "static MockArr tp = MA(2, 65536, big), pa = MA(1, 140040, pk);"
+      ""))
+
+  ;; Direct-pin JNI harness C, part 2: AMEF/AMBP/AMMQ wire bounds and OOM-injected header rejects.
+  (def- direct-pin-wire-reject-c () -> str
+    (code!
+      (:blk "static int dp_wire(void) {"
+        "/* AMEF v1 (code epoch 7, 2 records): record 0 \"ping\" is valid and record 1 overruns the packet,"
+        " * so the leaf writes out[0..2] in place and only then fails with -7. */"
+        "memset(q, 0, sizeof q);"
+        "le(q, 0x46454d41, 4); le(q + 4, 1, 2); le(q + 8, 7, 4); le(q + 12, 2, 4);"
+        "le(q + 16, 1, 4); q[20] = 1; le(q + 22, 4, 2); memcpy(q + 24, \"ping\", 4);"
+        "le(q + 28, 2, 4); q[32] = 1; le(q + 34, 100, 2);"
+        "fill(recs, sizeof recs);"
+        "CK(am_and_s_call(1, q, 40, (uint8_t *)recs, 40, NULL, 0, 40, 0, 0, 0, 0, 0, 0) == -7 && !same(recs, 40), 1);"
+        "fill(recs, sizeof recs);"
+        "CK(call(1, &qa, 40, &ra, NULL, 0, 0, 0, 0) == -7 && same(recs, 40) && ra.pins == 0 && ra.rin == 40 &&"
+        "   ra.rout == 0, 2);"
+        "le(q + 12, 1, 4);"
+        "z(&ra);"
+        "CK(call(1, &qa, 28, &ra, NULL, 0, 0, 0, 0) == 1 && recs[0] == 7 && recs[1] == 1 && same(recs + 3, 16) &&"
+        "   ra.pins == 0 && ra.rin == 24 && ra.rout == 24, 3);"
+        "/* 1-op AMBP v1 FULL_RESET patch (epoch 7, op 2 node 5), 65,536-word tape: only its 13-word extent moves"
+        " * (104 of 524,288 bytes, each way), a trailing byte (-281 after in-place tape writes) keeps the tape"
+        " * untouched, success keeps canaries. */"
+        "memset(q, 0, sizeof q);"
+        "le(q, 0x50424d41, 4); le(q + 4, 1, 2); le(q + 6, 1, 2); le(q + 8, 7, 4); le(q + 12, 1, 4);"
+        "le(q + 16, 1, 4); q[20] = 2; le(q + 21, 5, 4);"
+        "fill(big, sizeof big);"
+        "CK(am_and_s_call(2, q, 26, (uint8_t *)big, 8 * 65536, NULL, 0, 26, 0, 16, 0, 0, 0, 0) == -281 &&"
+        "   !same(big, 40), 8);"
+        "fill(big, sizeof big);"
+        "CK(call(2, &qa, 26, &tp, NULL, 0, 16, 0, 0) == -281 && same(big, sizeof big) && tp.pins == 0 &&"
+        "   tp.rin == 104 && tp.rout == 0, 9);"
+        "z(&tp);"
+        "CK(call(2, &qa, 25, &tp, NULL, 0, 16, 0, 0) == 1 && big[0] == 1 && big[1] == 7 && big[2] == 1 &&"
+        "   big[3] == 1 && big[4] == (2 | (int64_t)5 << 32) && same(big + 5, sizeof big - 40) && nnew == 0 &&"
+        "   tp.pins == 0 && tp.rin == 104 && tp.rout == 104, 10);"
+        "/* AMMQ v1 (token 9, round 3, env gen 2, 1 record) whose text overruns the packet: the leaf writes"
+        " * the AMMR header first and fails with -9. The 18,456-byte scratch pair moves only 36 + 24 bytes. */"
+        "memset(q, 0, sizeof q);"
+        "le(q, 0x514d4d41, 4); le(q + 4, 1, 2); le(q + 6, 3, 2); le(q + 8, 9, 8); le(q + 16, 2, 4);"
+        "le(q + 20, 1, 4); le(q + 42, 50, 2);"
+        "fill(r, sizeof r);"
+        "fill(big, sizeof big);"
+        "qa.n = 44;"
+        "CK(call(4, &qa, 44, &mr, &mc, 9, 3, 2, 2) == -9 && same(r, sizeof r) && same(big, sizeof big) &&"
+        "   mr.pins == 0 && mc.pins == 0 && mr.rin == 36 && mc.rin == 24 && mr.rout == 0 && mc.rout == 0, 4);"
+        "le(q + 42, 0, 2);"
+        "z(&mr);"
+        "z(&mc);"
+        "CK(call(4, &qa, 44, &mr, &mc, 9, 3, 2, 2) == 1 && r[0] == 0x41 && same(r + 36, sizeof r - 36) &&"
+        "   big[0] == (int64_t)44 << 32 && same(big + 3, sizeof big - 24) && nnew == 0 && mr.rout == 36 &&"
+        "   mc.rout == 24 && mr.pins == 0 && mc.pins == 0, 5);"
+        "/* A 512-record count over the same 44 bytes overruns the 20-byte record minimum: the content decides the"
+        " * leaf's exact -8, staged on the stack (6,168 + 12,288 bytes, 0 NewLongArray calls, 0 output pins). */"
+        "le(q + 20, 512, 4);"
+        "CK(am_and_s_call(4, q, 44, r, 6168, (uint8_t *)big, 12288, 44, 9, 3, 2, 2, 0, 0) == -8, 11);"
+        "fill(r, sizeof r);"
+        "fill(big, sizeof big);"
+        "z(&mr);"
+        "z(&mc);"
+        "CK(call(4, &qa, 44, &mr, &mc, 9, 3, 2, 2) == -8 && same(r, sizeof r) && same(big, sizeof big) &&"
+        "   nnew == 0 && mr.pins == 0 && mc.pins == 0 && mr.rout == 0 && mc.rout == 0, 12);"
+        "return 0;")
+      ""
+      (:blk "static int dp_reject(void) {"
+        "int64_t p0 = pins;"
+        "/* The hook counts an attempt that the injected OOM fails, so an extra one on a reject path is caught. */"
+        "newl_inj = 1;"
+        "CK(m_newl(NULL, 1) == NULL && nnew == 1, 32);"
+        "nnew = 0;"
+        "/* Truncated 512-record AMMQ with an empty or null b (-6) or c (-7): the direct leaf's code, nothing pinned"
+        " * or copied (input included). */"
+        "MockArr r0 = MA(1, 0, r), c0 = MA(2, 0, big);"
+        "CK(am_and_s_call(4, q, 44, r, 0, (uint8_t *)big, 12288, 44, 9, 3, 2, 2, 0, 0) == -6 &&"
+        "   am_and_s_call(4, q, 44, r, 6168, (uint8_t *)big, 0, 44, 9, 3, 2, 2, 0, 0) == -7, 22);"
+        "z(&mr);"
+        "z(&mc);"
+        "z(&qa);"
+        "CK(call(4, &qa, 44, &r0, &mc, 9, 3, 2, 2) == -6 && call(4, &qa, 44, NULL, &mc, 9, 3, 2, 2) == -6 &&"
+        "   call(4, &qa, 44, &mr, &c0, 9, 3, 2, 2) == -7 && call(4, &qa, 44, &mr, NULL, 9, 3, 2, 2) == -7 &&"
+        "   pins == p0 && qa.pins == 0 && mr.rin + mc.rin + mr.rout + mc.rout == 0 && nnew == 0, 23);"
+        "mr.n = 100;"
+        "CK(call(4, &qa, 44, &mr, &mc, 9, 3, 2, 2) == -6 && pins == p0 && mr.rin + mc.rin == 0 && nnew == 0, 13);"
+        "mr.n = 6168;"
+        "/* A framed 10,264-byte 512-record AMMQ packet: token / round (-4) and env gen (-5) rejects keep their exact"
+        " * code with 0 NewLongArray attempts; the valid one succeeds on the stack stage. */"
+        "memset(pk, 0, sizeof pk);"
+        "le(pk, 0x514d4d41, 4); le(pk + 4, 1, 2); le(pk + 6, 3, 2); le(pk + 8, 9, 8); le(pk + 16, 2, 4);"
+        "le(pk + 20, 512, 4);"
+        "for (int i = 0; i < 512; i++) le(pk + 24 + 20 * i, (uint64_t)i + 1, 4);"
+        "fill(r, sizeof r);"
+        "fill(big, sizeof big);"
+        "CK(call(4, &pa, 10264, &mr, &mc, 8, 3, 2, 2) == -4 && call(4, &pa, 10264, &mr, &mc, 9, 4, 2, 2) == -4 &&"
+        "   call(4, &pa, 10264, &mr, &mc, 9, 3, 3, 2) == -5 && call(4, &pa, 10264, &mr, &mc, 9, 3, 2, 3) == -5 &&"
+        "   pins == p0 && pa.pins == 0 && mr.rin + mc.rin == 0 && same(r, sizeof r) && same(big, sizeof big) &&"
+        "   nnew == 0, 24);"
+        "le(pk, 0x514d4d40, 4);"
+        "CK(call(4, &pa, 44, &mr, &mc, 9, 3, 2, 2) == -2 && pins == p0 && nnew == 0, 17);"
+        "le(pk, 0x514d4d41, 4);"
+        "CK(call(4, &pa, 10264, &mr, &mc, 9, 3, 2, 2) == 512 && r[0] == 0x41 && big[0] == (1 | (int64_t)44 << 32) &&"
+        "   big[3 * 511] == (512 | (int64_t)10264 << 32) && same(big + 1536, 8192) && nnew == 0 &&"
+        "   mr.pins == 0 && mc.pins == 0 && mr.rout == 6168 && mc.rout == 12288, 14);"
+        "/* AMBP headers over a 140,040-byte packet declaring 65,536 ops (a 4,718,624-byte extent): scale (-1),"
+        " * flags (-5), op_count 70,000 (-6), FULL_RESET (-7) and incremental (-8) freshness keep their code with 0"
+        " * pins and 0 NewLongArray attempts; only the fresh header (may succeed) makes exactly 1, failing with -1"
+        " * before any pin or tape copy. */"
+        "memset(pk, 0, sizeof pk);"
+        "le(pk, 0x50424d41, 4); le(pk + 4, 1, 2); le(pk + 6, 1, 2); le(pk + 8, 1, 4); le(pk + 12, 1, 4);"
+        "le(pk + 16, 65536, 4);"
+        "fill(big, sizeof big);"
+        "z(&tp);"
+        "z(&pa);"
+        "p0 = pins;"
+        "CK(call(2, &pa, 140040, &tp, NULL, 0, 15, 0, 0) == -1 &&"
+        "   call(2, &pa, 140040, &tp, NULL, 0, 16, 5, 0) == -7 && pins == p0 && nnew == 0, 18);"
+        "CK(call(2, &pa, 140040, &tp, NULL, 0, 16, 0, 0) == -1 && pins == p0 && nnew == 1, 33);"
+        "nnew = 0;"
+        "le(pk + 6, 2, 2);"
+        "CK(call(2, &pa, 140040, &tp, NULL, 0, 16, 0, 0) == -5, 25);"
+        "le(pk + 6, 0, 2);"
+        "CK(call(2, &pa, 140040, &tp, NULL, 0, 16, 0, 0) == -8, 26);"
+        "le(pk + 6, 1, 2);"
+        "le(pk + 16, 70000, 4);"
+        "CK(call(2, &pa, 140040, &tp, NULL, 0, 16, 0, 0) == -6 && pins == p0 && pa.pins == 0 && tp.pins == 0 &&"
+        "   tp.rin + tp.rout == 0 && nnew == 0 && same(big, sizeof big), 27);"
+        "/* op 8 over the same packet: am_and_s_plan stages only its header (24 bytes read, 0 pins) and a 4-word tape"
+        " * (32 bytes each way), with 0 NewLongArray attempts; a scale reject leaves the tape untouched. */"
+        "le(pk + 16, 65536, 4);"
+        "z(&tp);"
+        "z(&pa);"
+        "CK(call(8, &pa, 140040, &tp, NULL, 15, 0, 0, 0) == -1 && same(big, sizeof big) && tp.rin + tp.rout == 0,"
+        "   34);"
+        "CK(call(8, &pa, 140040, &tp, NULL, 16, 0, 0, 0) == 65536 && big[0] == 1 && big[1] == 1 && big[2] == 1 &&"
+        "   big[3] == 65536 && same(big + 4, sizeof big - 32) && pins == p0 && pa.pins == 0 && pa.rin == 48 &&"
+        "   tp.pins == 0 && tp.rin == 32 && tp.rout == 32 && nnew == 0, 35);"
+        "newl_inj = 0;"
+        "return 0;")
+      ""))
+
+  ;; Direct-pin JNI harness C, part 3: heap-staged 300-op AMBP, fixed ledger rejects, and alias checks.
+  (def- direct-pin-main-c () -> str
+    (code!
+      (:blk "static int dp_heap(void) {"
+        "int64_t p0 = pins, d0 = ndel;"
+        "memset(pk, 0, sizeof pk);"
+        "le(pk, 0x50424d41, 4); le(pk + 4, 1, 2); le(pk + 6, 1, 2); le(pk + 8, 7, 4); le(pk + 12, 1, 4);"
+        "le(pk + 16, 300, 4);"
+        (:blk "for (int i = 0; i < 300; i++) {"
+          "pk[20 + 5 * i] = 2;"
+          "le(pk + 21 + 5 * i, (uint64_t)i + 1, 4);")
+        "fill(big, sizeof big);"
+        "z(&tp);"
+        "newl_inj = 1;"
+        "CK(call(2, &pa, 1520, &tp, NULL, 0, 16, 0, 0) == -1 && pins == p0 && ndel == d0 && nnew == 1 &&"
+        "   tp.rin == 0 && same(big, sizeof big), 19);"
+        "newl_inj = 2;"
+        "CK(call(2, &pa, 1520, &tp, NULL, 0, 16, 0, 0) == -1 && exc == 1 && pins == p0 && ndel == d0 + 1 &&"
+        "   last_del == &inj && inj.pins == 0 && nelem == 0 && nnew == 2 && tp.rin == 0 &&"
+        "   same(big, sizeof big), 20);"
+        "newl_inj = 0;"
+        "exc = 0;"
+        "CK(call(2, &pa, 1521, &tp, NULL, 0, 16, 0, 0) == -(25 | 300 << 8) && same(big, sizeof big) && nnew == 3 &&"
+        "   nelem == 1 && nrel == 1 && tp.pins == 0 && tp.rin == 21632 && tp.rout == 0, 28);"
+        "CK(call(2, &pa, 1520, &tp, NULL, 0, 16, 0, 0) == 300 && big[0] == 1 && big[1] == 7 && big[2] == 1 &&"
+        "   big[3] == 300 && nnew == 4 && nelem == 2 && nrel == 2 && ndel == d0 + 3 && tp.pins == 0 &&"
+        "   tp.rout == 21632, 29);"
+        "for (int i = 0; i < 300; i++) CK(big[4 + i] == (2 | (int64_t)(i + 1) << 32), 30);"
+        "CK(same(big + 304, sizeof big - 8 * 304), 31);"
+        "return 0;")
+      ""
+      (:blk "int main(void) {"
+        "int rc = dp_wire();"
+        "if (rc || (rc = dp_reject()) || (rc = dp_heap())) return rc;"
+        "/* Oversized fixed ledgers (image 1,641 words, insets 23 words) return the leaf's own -1 before any pin or"
+        " * NewLongArray call, leaving the caller arrays untouched. */"
+        "int64_t p0 = pins, n0 = nnew;"
+        "MockArr il = MA(2, 1641, big), sl = MA(2, 23, big), e = MA(2, 16, big);"
+        "fill(big, sizeof big);"
+        "CK(am_and_s_call(9, NULL, 0, (uint8_t *)big, 8 * 1641, NULL, 0, 0, 0, 0, 0, 0, 0, 0) == -1 &&"
+        "   am_and_s_call(12, (uint8_t *)recs, 40, (uint8_t *)big, 8 * 23, NULL, 0, 5, 1, 0, 0, 0, 0, 0) == -1 &&"
+        "   same(big, sizeof big), 15);"
+        "CK(call(9, NULL, 0, &il, NULL, 0, 0, 0, 0) == -1 && call(12, &ra, 5, &sl, NULL, 1, 0, 0, 0) == -1 &&"
+        "   same(big, sizeof big) && pins == p0 && nnew == n0 && il.rin + sl.rin == 0, 16);"
+        "/* Aliased operands never touch the arrays: AMEV dst == str keeps the legacy -need (6,168-byte payload needs"
+        " * 6,232 bytes), a fitting mode-0 alias rejects (-1) before any region transfer, op 17 a == b rejects. */"
+        "fill(r, sizeof r);"
+        "fill(big, 128);"
+        "CK(Java_com_alien_touch_AlienJniBridge_nativeLeafAmev(&m_env, NULL, 1, &mr, &mr, 0, 0, 0, 0, 0, 0, 0,"
+        "                                                       0, 0, 0, 0, 0, 0) == -6232 && same(r, sizeof r), 6);"
+        "CK(Java_com_alien_touch_AlienJniBridge_nativeLeafAmev(&m_env, NULL, 0, &mr, &mr, 0, 0, 0, 0, 0, 0, 0,"
+        "                                                       0, 0, 0, 0, 0, 0) == -1 && same(r, sizeof r), 21);"
+        "CK(call(17, &e, 16, &e, NULL, 0, 0, 0, 0) == -1 && same(big, 128) && pins == p0, 7);"
+        "printf(\"[OK] direct-pin JNI harness\\n\");"
+        "return 0;")))
+
+  ;; Build and run the direct-pin JNI harness in dir against host leaf object obj.
+  (def- run-direct-pin ((cc str) (root str) (dir str) (obj str)) -> (tuple i64 str str) (!fs !exec)
+    (let* ((src (sh/path-join dir "direct_pin.c"))
+           (bin (sh/path-join dir "direct_pin"))
+           (_ (write-file src (cat (direct-pin-mock-c) (direct-pin-wire-reject-c) (direct-pin-main-c))))
+           (cb (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" (cat "-I" dir)
+                                  (cat "-I" root "/ext/touch/android")
+                                  (cat "-I" (sh/path-join root "ext/touch/core")) src obj "-o" bin) "")))
+      (if (= (at cb 0) 0) (sh/exec-cmd (list bin) "") cb)))
+
+  ;; Direct-pin harness mutant: extra NewLongArray attempt on every plan reject must fail at raw exit 23.
+  (def- check-direct-pin-mutant ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !fs !exec)
+    (let* ((dir (sh/path-join wd "dp_mut"))
+           (patched (host/replace-once (read-file (sh/path-join wd "am_android_leaf_jni.c"))
+                                  "    return pl < 0 ? pl : -1;\n"
+                                  "    return (void)(*env)->NewLongArray(env, 1), pl < 0 ? pl : -1;\n")))
+      (if (null patched)
+        (progn (print-err "[FAIL] test_android_leaf_s direct-pin mutant: plan reject return not found once") -1)
+        (let* ((_ (sh/mkdir-p dir))
+               (_w (write-file (sh/path-join dir "am_android_leaf_jni.c") patched))
+               (r (run-direct-pin cc root dir obj)))
+          (if (and (= (at r 0) 23) (s/contains (at r 2) "DIRECT PIN FAIL 23 "))
+            (progn (print (cat "[OK] test_android_leaf_s direct-pin mutant killed: extra NewLongArray attempt on a"
+                               " plan reject under injected OOM (exit 23, " (s/trim (at r 2)) ")"))
+                   0)
+            (progn (print-err (cat "[FAIL] test_android_leaf_s direct-pin mutant survived: exit " (str (at r 0)) "\n"
+                                   (at r 1) (at r 2)))
+                   -1))))))
+
+  ;; Run the direct-pin JNI harness against the generated wrappers and host leaf object obj, then its mutant.
+  (def check-direct-pin ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !fs !exec)
+    (let ((r (run-direct-pin cc root wd obj)))
+      (if (and (= (at r 0) 0) (s/contains (at r 1) "[OK] direct-pin JNI harness"))
+        (progn (print (sjoin "[OK] test_android_leaf_s (direct-pin JNI harness: failing AMEF / AMBP / AMMQ calls leave"
+                             " the caller arrays untouched with 0 output pins, bounded region copies move only the"
+                             " leaf's extents (104 of 524,288 tape bytes, 36 + 24 AMMQ bytes), header-decided rejects"
+                             " (empty / null AMMQ b or c, token / round / env gen, AMBP scale / flags / freshness /"
+                             " op_count, ledgers) keep the leaf's exact code with 0 pins, 0 region copies and 0"
+                             " NewLongArray attempts (counted even when the injected OOM fails them), op 8 stages only"
+                             " its 24-byte header and 4-word tape (0 pins), a complete 512-record AMMQ stages on the"
+                             " stack, a 300-op AMBP stages in 1 long[] (a NULL or exception-pending one fails before"
+                             " any pin), op 17 / AMEV aliases reject untouched)"))
+               (check-direct-pin-mutant cc root wd obj))
+        (progn (print-err (cat "[FAIL] test_android_leaf_s direct-pin JNI harness:\n" (at r 1) (at r 2))) -1))))
+)
