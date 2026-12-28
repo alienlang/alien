@@ -2129,44 +2129,58 @@
         (if (and (pairp b) (pairp (cdr b)))
           (let ((n (xa-list-len b))) (xa-air-rt-s-push-form b (if (fx>= n 3) 2 1) (cons (cons 'up n) rest)))
           (cons (cons 'lit b) rest))))))
-;; Expression-position-only substitution of `v -> k` inside a statement list (skips quotes, binders, and name slots).
-(def- xa-air-rt-s-subst-sym-stk (stmts v k)
-  (let ((w0 (xa-obj-wasm-bs (reverse (xa-air-rt-s-tag-form stmts 0 nil)) (list (cons 'up (xa-list-len stmts))))))
-    (xa-air-rt-s-subst-stk-loop w0 nil v k)))
-;; Stack machine for `xa-air-rt-s-subst-sym-stk`: `work` entries are `('down . node)`, `('lit . node)`, or `('up . n)`.
-(def- xa-air-rt-s-subst-stk-loop (work vals v k)
+;; Queue cond clauses separately: a clause's first child is a test, not an application head.
+(def- xa-air-rt-s-push-clauses (rev-cs rest)
+  (if (null rev-cs) rest (xa-air-rt-s-push-clauses (cdr rev-cs) (cons (cons 'clause (car rev-cs)) rest))))
+;; Substitute `v -> k` in a statement list. A non-nil `env` checks new constant field-array indexes.
+(def- xa-air-rt-s-subst-sym-stk (stmts v k env)
+  (let ((w0 (xa-air-rt-s-push-form stmts 0 (list (cons 'up (xa-list-len stmts))))))
+    (xa-air-rt-s-subst-stk-loop w0 nil v k env)))
+;; Rebuild the statement list, leaving every operand policy unchanged except for cond tests.
+(def- xa-air-rt-s-subst-stk-loop (work vals v k env)
   (if (null work)
     (car vals)
-    (let ((item (car work)) (rest (cdr work)))
+    (let* ((item (car work)) (rest (cdr work)) (tag (car item)) (nd (cdr item)))
       (cond
-        ((eq (car item) 'up)
-         (let ((r (xa-air-rt-s-pop-n vals (cdr item) nil)))
-           (xa-air-rt-s-subst-stk-loop rest (cons (car r) (cdr r)) v k)))
-        ((eq (car item) 'lit) (xa-air-rt-s-subst-stk-loop rest (cons (cdr item) vals) v k))
+        ((or (eq tag 'up) (eq tag 'field-up))
+         (let ((r (xa-air-rt-s-pop-n vals (if (eq tag 'up) nd (car nd)) nil)))
+           (if (and (eq tag 'field-up) (xa-fs-s3-subst-field-oob-p (cdr nd) (car r) (car nd) env))
+             nil
+             (xa-air-rt-s-subst-stk-loop rest (cons (car r) (cdr r)) v k env))))
+        ((eq tag 'lit) (xa-air-rt-s-subst-stk-loop rest (cons nd vals) v k env))
+        ((eq tag 'clause)
+         (if (not (and (pairp nd) (xa-air-proper-list-p nd)))
+           (xa-air-rt-s-subst-stk-loop rest (cons nd vals) v k env)
+           (let* ((keep (if (or (eq (car nd) 'else) (eq (car nd) t)) 1 0))
+                  (next (xa-air-rt-s-push-form nd keep (cons (cons 'up (xa-list-len nd)) rest))))
+             (xa-air-rt-s-subst-stk-loop next vals v k env))))
+        ((eq nd v) (xa-air-rt-s-subst-stk-loop rest (cons k vals) v k env))
+        ((not (pairp nd)) (xa-air-rt-s-subst-stk-loop rest (cons nd vals) v k env))
+        ((xa-air-rt-in-list-p (car nd) '(quote quasiquote sizeof alignof offsetof countof elem-sizeof))
+         (xa-air-rt-s-subst-stk-loop rest (cons nd vals) v k env))
+        ((eq (car nd) 'cond)
+         (let* ((up (cons (cons 'up (xa-list-len nd)) rest))
+                (w (xa-air-rt-s-push-clauses (reverse (cdr nd)) up)))
+           (xa-air-rt-s-subst-stk-loop (cons '(lit . cond) w) vals v k env)))
+        ((and (or (eq (car nd) 'let) (eq (car nd) 'let*)) (pairp (cdr nd)) (pairp (nth 1 nd)))
+         (let* ((w-body (xa-air-rt-s-push-form (cddr nd) 0 (cons (cons 'up (xa-list-len nd)) rest)))
+                (w-bnd (xa-air-rt-s-push-binds (nth 1 nd) w-body)))
+           (xa-air-rt-s-subst-stk-loop (cons (cons 'lit (car nd)) w-bnd) vals v k env)))
         (t
-         (let ((nd (cdr item)))
-           (cond
-             ((eq nd v) (xa-air-rt-s-subst-stk-loop rest (cons k vals) v k))
-             ((not (pairp nd)) (xa-air-rt-s-subst-stk-loop rest (cons nd vals) v k))
-             ((xa-air-rt-in-list-p (car nd) '(quote quasiquote sizeof alignof offsetof countof elem-sizeof))
-              (xa-air-rt-s-subst-stk-loop rest (cons nd vals) v k))
-             ((and (or (eq (car nd) 'let) (eq (car nd) 'let*)) (pairp (cdr nd)) (pairp (nth 1 nd)))
-              (let* ((w-body (xa-air-rt-s-push-form (cddr nd) 0 (cons (cons 'up (xa-list-len nd)) rest)))
-                     (w-bnd (xa-air-rt-s-push-binds (nth 1 nd) w-body)))
-                (xa-air-rt-s-subst-stk-loop (cons (cons 'lit (car nd)) w-bnd) vals v k)))
-             (t
-              (let ((w1 (xa-air-rt-s-push-form nd (xa-air-rt-s-subst-keep-n (car nd))
-                          (cons (cons 'up (xa-list-len nd)) rest))))
-                (xa-air-rt-s-subst-stk-loop w1 vals v k))))))))))
+         (let* ((op (car nd)) (n (xa-list-len nd))
+                (up (if (and env (or (eq op 'field-at) (eq op 'field-at-put!))) (cons 'field-up (cons n nd)) (cons 'up n)))
+                (next (xa-air-rt-s-push-form nd (xa-air-rt-s-subst-keep-n op) (cons up rest))))
+           (xa-air-rt-s-subst-stk-loop next vals v k env)))))))
 ;; Pops `n` values from `vals` into a list in order, returning `(list . remaining-vals)`.
 (def- xa-air-rt-s-pop-n (vals (n i64) acc)
   (if (fx<= n 0) (cons acc vals) (xa-air-rt-s-pop-n (cdr vals) (fx- n 1) (cons (car vals) acc))))
 ;; Builds the `N`-iteration unrolled statement list for `v = lo, lo+step, ..., lo+(n-1)*step` followed by `(set! v end)`.
-(def- xa-air-rt-s-unroll-build (prefix v (cur i64) (step i64) (rem i64) acc)
+(def- xa-air-rt-s-unroll-build (prefix v (cur i64) (step i64) (rem i64) env acc)
   (if (fx<= rem 0)
     (xa-append-fast (reverse acc) (list (list 'set! v cur)))
-    (xa-air-rt-s-unroll-build prefix v (+ cur step) step (fx- rem 1)
-      (xa-rev-prepend (xa-air-rt-s-subst-sym-stk prefix v cur) acc))))
+    (let ((copy (xa-air-rt-s-subst-sym-stk prefix v cur env)))
+      (if (null copy) nil
+        (xa-air-rt-s-unroll-build prefix v (+ cur step) step (fx- rem 1) env (xa-rev-prepend copy acc))))))
 ;; Fully unrolls a tiny constant-trip-count (2..8 iters) `(while (<|<= v HI) prefix... (set! v (+ v STEP)))`
 ;; when `fs` proves `v == LO` on entry and `prefix` is small, `v`/`HI` are unmutated, and `prefix` is exit/call/MMIO-free.
 (def- xa-air-rt-s-try-unroll-const (x env fs brk)
@@ -2198,10 +2212,11 @@
                      (xa-air-rt-s-unroll-body-ok-p prefix v 80))
               (let* ((lfsr (xa-air-rt-s-match-lfsr prefix v))
                      (unrolled (if (null lfsr)
-                                 (xa-air-rt-s-unroll-build prefix v lo step ntrips nil)
-                                 (xa-air-rt-s-lfsr-unroll (car lfsr) (cdr lfsr) ntrips v endv)))
-                     (r (xa-air-rt-s-stmts unrolled env fs brk nil nil)))
-                (list (cons 'progn (nth 0 r)) (nth 1 r) (nth 2 r) (nth 3 r)))
+                                 (xa-air-rt-s-unroll-build prefix v lo step ntrips env nil)
+                                 (xa-air-rt-s-lfsr-unroll (car lfsr) (cdr lfsr) ntrips v endv))))
+                (if (null unrolled) nil
+                  (let ((r (xa-air-rt-s-stmts unrolled env fs brk nil nil)))
+                    (list (cons 'progn (nth 0 r)) (nth 1 r) (nth 2 r) (nth 3 r)))))
               nil)))))))
 ;; True when expression worklist `stk` strictly evaluates a checked slice access at index `iv` with span >= `min-w`
 ;; (never descending into short-circuit/conditional `if`/`and`/`or` subexpressions).
@@ -2295,7 +2310,7 @@
 ;; Shared 2x stride-`2*k` bottom-tested loop builder; returns `(cons inv2 bot2)` when zero guards remain, else `nil`.
 (def- xa-air-rt-s-u2-build (i-sym k b-form b-atom brk-step env2 fs assigned depth)
   (let* ((k2 (fx* k 2))
-         (step1 (xa-air-rt-s-subst-sym-stk brk-step i-sym (list '+ i-sym k)))
+         (step1 (xa-air-rt-s-subst-sym-stk brk-step i-sym (list '+ i-sym k) nil))
          (u2-body (xa-append-fast brk-step (xa-append-fast step1 (list (list 'set! i-sym (list '+ i-sym k2))))))
          (x-u2 (cons 'while (xa-cl3 '<= i-sym (list '- b-form k2) u2-body)))
          (fs-u2 (xa-air-rt-s-fact-add fs (xa-air-rt-s-zero) b-atom (- 0 k2)))

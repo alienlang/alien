@@ -10,7 +10,6 @@
 (import xa_run_tests_lib :as exp-manifest)
 
 ;;; ---- Type Aliases ----
-
 ;; List of string tokens (argv, lines, file paths, tool names).
 (type xrt-str-list (list str))
 ;; Fixed-arity command result triple #(rc stdout stderr).
@@ -1824,6 +1823,7 @@
       (xrt-cmd-job "crypto-cabi-zero-copy" "" (xrt-aln-script repo "tests/crypto/cabi_zero_copy_test.aln" nil) env wd 240)
       (xrt-cmd-job "alien-s-s3-syscall" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_s3_syscall_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-freestanding-core" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_freestanding_core_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-unroll-cond" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_unroll_cond_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-s3-priv-isa" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_s3_priv_isa_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-s3-fpu-state" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_s3_fpu_state_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-freestanding-e2e" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_freestanding_e2e_test.aln" nil) env wd 180)

@@ -666,6 +666,17 @@
   (let ((lv (xa-air-rt-s-lit-val idx-src)))
     (if (not (null lv)) (cdr lv) (xa-air-rt-s-const-form-pub idx-src env))))
 
+;; Reject only a newly substituted constant that the normal field-array expander would diagnose.
+;; Leave other indexes unchanged so their ordinary bounds checks and lowering still apply.
+(def xa-fs-s3-subst-field-oob-p (src copy (n i64) env)
+  (let* ((ptr-arity (if (eq (car src) 'field-at) 5 6))
+         (slot (cond ((fx= n ptr-arity) 4) ((fx= n (fx+ ptr-arity 1)) 5) (t nil))))
+    (and (not (null slot)) (not (equal (nth slot src) (nth slot copy)))
+         (let ((idx (xa-fs-s3-const-idx (nth slot copy) env)))
+           (and (not (null idx))
+                (let ((cnt (xa-air-rt-s-const-form-pub (list 'countof (nth 1 src) (nth 2 src)) env)))
+                  (and (not (null cnt)) (or (< idx 0) (>= idx cnt)))))))))
+
 ;; Look up array field `(S, f)` in `env`, validating `(array T N)` and returning `(list foff count stride ety)`.
 (def- xa-fs-s3-lookup-array-field (sname fname env op-nm)
   (let* ((_w64 (xa-fs-s3-forbid-w64 op-nm env))
