@@ -52,6 +52,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   have already taken no longer count. A probe runs the shipped routines on x86-64 and AArch64, with one or two peers
   going idle at every step of 31 cases, and a check of the emitted code pins the memory barrier and the last look before
   each of the eight switches between actors.
+- `ALIEN_CACHE_PORTABLE=1` lets the `alien-run` script cache, the macro expansion cache and the module cache key
+  the configured tools by content alone, so a cache restored beside a fresh unpack of the same standalone binaries
+  hits in full instead of missing every entry because they landed at a new path with new inodes. Setting the
+  variable is the caller's statement that those tools do not invoke binaries or configs beside them, since no
+  inspection of a tool's bytes can show that. Without it, every tool keeps the local identity the caches always
+  used, its canonical path with the full kernel stamp, so identical launcher bytes in two directories and a folder
+  replaced in place both derive fresh entries. The module cache follows that same split, local by default and content-keyed under `ALIEN_CACHE_PORTABLE=1`. A tool portable mode cannot read returns to that local identity,
+  a cache restored from another user id has its owner sentinel repaired, and old entries are retired by a key
+  version bump, so the first run after the change recompiles once.
 - The AlienTouch UIKit host uses Typed Alien-S to compose VoiceOver traits and decide when a tapped container
   can inherit a child label. The UIKit leaf suite compares those decisions with the former host logic.
 - `sh/run-parallel` and `sh/exec-timed-rss` now start programs from ACR on Windows when the path uses backslashes, as every

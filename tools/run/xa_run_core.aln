@@ -1257,7 +1257,10 @@
         (reverse (cons (sub s start n) acc))
         (xar-split-byte-loop s (fx+ hit 1) n sep omit-final-empty (cons (sub s start hit) acc))))))
 
-;; Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str), or nil.
+;; Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str size-str), or nil.
+;; The fingerprint is a local kernel identity: with the canonical path it is the default cache identity for every
+;; tool, it also keys the memo below and detects a file changing under a run, and it stands in for a digest whenever
+;; portable mode cannot hash a tool.
 (def xar-parse-stat-rec ((line str)) -> any
   (let ((fs (xar-split-byte-loop line 0 (len line) 124 nil nil)))
     (if (not (fx= (length fs) 10))
@@ -1285,7 +1288,8 @@
                 (fx= (len cns-s) 0))
           nil
           (vec mode-i uid-s nlink-s
-               (cat dev-s ":" ino-s ":" sz-s ":" mt-s ":" ct-s ":" mns-s ":" cns-s ":" mode-s)))))))
+               (cat dev-s ":" ino-s ":" sz-s ":" mt-s ":" ct-s ":" mns-s ":" cns-s ":" mode-s)
+               sz-s))))))
 
 ;; Parse a list of stat output lines into parsed records, returning nil if any line is malformed.
 (def xar-parse-stat-lines-loop ((lines xar-StrList) (acc any)) -> any
@@ -1297,11 +1301,11 @@
         (xar-parse-stat-lines-loop (cdr lines) (cons rec acc))))))
 
 ;; Query authoritative kernel stat metadata (mode/uid/nlink/dev/ino/size/mtime/ctime) for paths in one direct stat call (no shell).
-;; macOS BSD stat prints the same ten fields via `stat [-L] -f` (%Xp hex mode, %l nlink, %z size, %m/%c and %Sm/%Sc).
+;; macOS BSD stat prints the same ten fields via `stat [-L] -f` (%Xp hex mode, %l nlink, %z size, %m/%c and sub-second %Fm/%Fc, so a same-second edit still moves ctime).
 (def xar-stat-batch ((follow-p bool) (paths xar-StrList)) -> xar-Result (!fs-ro !exec !try)
   (let* ((bsd (xar-host-is-macos-p))
          (flags (cond
-                  (bsd (if follow-p (list "-L" "-f" "%Xp|%u|%l|%d|%i|%z|%m|%c|%Sm|%Sc") (list "-f" "%Xp|%u|%l|%d|%i|%z|%m|%c|%Sm|%Sc")))
+                  (bsd (if follow-p (list "-L" "-f" "%Xp|%u|%l|%d|%i|%z|%m|%c|%Fm|%Fc") (list "-f" "%Xp|%u|%l|%d|%i|%z|%m|%c|%Fm|%Fc")))
                   (t (list (if follow-p "-Lc" "-c") "%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z"))))
          (cmd (cons "stat" (append flags (cons "--" paths))))
          (ex (sys-exec cmd ""))
@@ -1337,19 +1341,254 @@
   (and (not (null rec))
        (fx= (fxand (at rec 0) 61440) 32768)))
 
-;; Compute authoritative stat fingerprints (canonical-path:dev:ino:size:mtime:ctime:mode) for compiler and CLI binaries.
-(def xar-stat-fingerprint ((compiler str) (cli str)) -> xar-Result (!fs-ro !exec !try)
-  (let* ((rp1 (xar-realpath compiler))
-         (rp2 (xar-realpath cli))
-         (p1 (if (not (null rp1)) rp1 compiler))
-         (p2 (if (not (null rp2)) rp2 cli))
-         (sr (xar-stat-batch t (list compiler cli))))
-    (if (null (car sr))
-      (cons nil "failed to stat compiler/CLI binaries for cache fingerprint")
-      (let* ((recs (cdr sr))
-             (r1 (nth 0 recs))
-             (r2 (nth 1 recs)))
-        (cons t (cat p1 ":" (at r1 3) "\n" p2 ":" (at r2 3)))))))
+;; Return 32 lowercase hexadecimal characters from the kernel CSPRNG, or nil when it is unavailable.
+(def- xar-random-hex () -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-random-bytes 16)))))
+    (if (and (eq (vec-get-or r 0 'err) 'ok) (stringp (vec-get-or r 1 nil)) (fx= (len (vec-get-or r 1 "")) 16))
+      (xar-bytes-to-hex-loop (vec-get-or r 1 "") 0 16 nil)
+      nil)))
+
+;; True only when the caller explicitly opts in with `ALIEN_CACHE_PORTABLE=1`. Any other value, set or not, keeps
+;; the local identity this cache always used, because no inspection of a tool's bytes can show that the tool is
+;; standalone rather than a launcher that reads its own location. Setting the variable is the caller stating that
+;; the configured tools do not invoke binaries or configs beside them, which is what makes content alone sound.
+(def xar-cache-portable-p ((proc-env any)) -> bool !exec
+  (equal (xar-getenv proc-env "ALIEN_CACHE_PORTABLE") "1"))
+
+;; Read a tool memo tentatively, as `#(#(digest-or-nil stamp) lstat)` or nil. A portable run that hashed the tool
+;; records its SHA-256, while a default run records the word `local`, and both record the full kernel identity
+;; (device, inode, size, mtime and ctime, and mode) the tool carried then. Nothing trusts this yet: the caller
+;; verifies the owner, link count and identity against an authoritative stat before either field reaches any key.
+(def- xar-read-tool-memo ((path str)) -> any (!fs-ro !try)
+  (let ((st (xar-try-lstat path)))
+    (if (not (and (xar-reg-stat-p st) (fx= (fxand (nth 2 st) 4095) 384)
+                  (fx>= (nth 0 st) 16) (fx<= (nth 0 st) 512)))
+      nil
+      (let ((br (xar-try-mmap-file path)))
+        (if (not (and (car br) (equal st (xar-try-lstat path)) (fx= (len (cdr br)) (nth 0 st))))
+          nil
+          (let* ((s (cdr br)) (n (len s)) (nl (bytes-find-byte s 0 10))
+                 (head (if (fx> nl 0) (sub s 0 nl) ""))
+                 (stamp (if (and (fx> nl 0) (fx< (fx+ nl 1) n)) (sub s (fx+ nl 1) (fx- n 1)) "")))
+            (if (and (or (equal head "local") (xar-hex64-p head))
+                     (fx= (at s (fx- n 1)) 10) (fx> (len stamp) 0)
+                     (fx< (bytes-find-byte stamp 0 10) 0))
+              (vec (vec (if (equal head "local") nil head) stamp) st)
+              nil)))))))
+
+;; Locate one tool's memo and read it tentatively, as `#(memo-path value-or-nil memo-lstat-or-nil)`, without
+;; forking. `fd-fstatat` names the file well enough to FIND a candidate memo (device, inode, owner, mode, size and
+;; mtime in nanoseconds), which is what lets a warm hit verify the tools, their memos and the entry in a single
+;; authoritative stat call; the in-process identity has no ctime, so it never proves anything on its own, and the
+;; memo's recorded full stamp has to match that stat before the memo counts.
+(def xar-tool-memo-probe ((cache-dir str) (path str)) -> any (!fs-ro !try)
+  (let ((st (fd-fstatat -100 path 0)))
+    (if (not (and (vecp st) (fx= (fxand (at st 3) 61440) 32768)))
+      (vec nil nil nil)
+      (let* ((hint (cat (str (at st 0)) ":" (str (at st 1)) ":" (str (at st 2)) ":"
+                        (str (at st 3)) ":" (str (at st 4)) ":" (str (at st 5))))
+             (memo (xar-path-join cache-dir (cat ".tool-sha-" (xar-sha256-hex (cat "alien-run-tool-memo-v4\n" hint)))))
+             (rd (xar-read-tool-memo memo)))
+        (if rd (vec memo (at rd 0) (at rd 1)) (vec memo nil nil))))))
+
+;; True when the authoritative stat record `rec` shows the memo `probe` read is still a singly linked, mode-0600
+;; regular file owned by `uid-str`. A second hard link would let the digest be edited from outside the private cache
+;; directory, so the memo gets exactly the checks every other cache file already had.
+(def xar-tool-memo-verified-p ((probe any) (rec any) (uid-str str)) -> bool (!fs-ro !try)
+  (and (not (null (at probe 1))) (xar-stat-rec-reg-p rec uid-str 384)
+       (equal (at rec 4) (str (nth 0 (at probe 2))))
+       (equal (at probe 2) (xar-try-lstat (at probe 0)))))
+
+;; Collect the `.tool-sha-<64hex>` memo names in the cache directory for bounded pruning.
+(def- xar-tool-memo-names ((names xar-StrList) (acc xar-StrList)) -> xar-StrList
+  (if (null names)
+    acc
+    (let* ((name (car names))
+           (ok (and (fx= (len name) 74) (string-eq-at name 0 ".tool-sha-") (xar-hex64-p (sub name 10 74)))))
+      (xar-tool-memo-names (cdr names) (if ok (cons name acc) acc)))))
+
+;; Unlink excess tool memos beyond the per-directory cap, never removing `keep`. A racing run that loses a
+;; memo simply records the tool again on its next slow run.
+(def- xar-tool-memo-prune-loop ((cache-dir str) (names xar-StrList) (keep str) (excess i64)) -> any (!fs !try)
+  (if (or (null names) (fx<= excess 0))
+    nil
+    (let* ((path (xar-path-join cache-dir (car names)))
+           (rm (if (equal path keep)
+                 0
+                 (let ((r (xa-try (lambda () (sys-unlink path)))))
+                   (if (and (eq (vec-get-or r 0 'err) 'ok) (vec-get-or r 1 nil)) 1 0)))))
+      (xar-tool-memo-prune-loop cache-dir (cdr names) keep (fx- excess rm)))))
+
+;; Publish a tool memo by writing a private staging file and renaming it over the memo name, so parallel runs
+;; only ever observe a complete record, then cap the memos at 16. Publication is best effort: the identity in hand
+;; is already correct, and a lost memo only costs a later run the slow path.
+(def- xar-publish-tool-memo ((cache-dir str) (memo str) (text str)) -> any (!fs !try)
+  (let ((id (xar-random-hex)))
+    (if (null id)
+      nil
+      (let* ((tmp (xar-path-join cache-dir (cat ".tmp.tool-" id)))
+             (wr (xar-try-write-private text tmp))
+             (st (xar-try-lstat tmp))
+             (done (and (eq (vec-get-or wr 0 'err) 'ok)
+                        (xar-reg-stat-p st)
+                        (fx= (fxand (nth 2 st) 4095) 384)
+                        (let ((rn (xa-try (lambda () (sys-rename tmp memo)))))
+                          (and (eq (vec-get-or rn 0 'err) 'ok) (vec-get-or rn 1 nil)))))
+             (names (if done (xa-try (lambda () (sys-readdir cache-dir))) nil)))
+        (if (and names (eq (vec-get-or names 0 'err) 'ok))
+          (let* ((memos (xar-tool-memo-names (vec-get-or names 1 nil) nil)) (n (len memos)))
+            (if (fx> n 16) (xar-tool-memo-prune-loop cache-dir memos memo (fx- n 16)) nil))
+          nil)
+        (let ((_u (xa-try (lambda () (sys-unlink tmp))))) nil)))))
+
+;; Publish `#(digest-or-nil stamp)` as a tool memo, when the probe could name a memo path at all.
+(def- xar-publish-tool-value ((cache-dir str) (memo any) (value any)) -> any (!fs !try)
+  (if (stringp memo)
+    (xar-publish-tool-memo cache-dir memo
+      (cat (or (at value 0) "local") "\n" (at value 1) "\n"))
+    nil))
+
+;; Read `size` bytes from `fd`, looping over short positional reads; nil on an error or an early end.
+(def- xar-read-fd-all ((fd i64) (size i64) (off i64) (acc xar-StrList)) -> any (!fs-ro !try)
+  (if (fx>= off size)
+    (bytes-concat (reverse acc))
+    (let* ((r (xa-try (lambda () (fd-pread fd (fx- size off) off))))
+           (b (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
+      (if (fx> (len b) 0)
+        (xar-read-fd-all fd size (fx+ off (len b)) (cons b acc))
+        nil))))
+
+;; Read a tool through one descriptor whose `fstat` matches the authoritative record `rec` on device, inode, mode
+;; and size, before and after the read. Pinning the inode is what defeats the folder swap a pair of path stats can't
+;; see: with the tool's directory renamed away and another put in its place, the descriptor names the replacement's
+;; inode and fails here, however promptly the original comes back or what the closing path stat then shows.
+(def- xar-read-tool-fd ((path str) (rec any)) -> any (!fs !try)
+  (let ((fd (fd-open path 384 0)))
+    (if (fx< fd 0)
+      nil
+      (let* ((st (fd-fstat fd))
+             (ids (xar-split-byte-loop (at rec 3) 0 (len (at rec 3)) 58 nil nil))
+             (ok (and (vecp st) (fx>= (length ids) 3)
+                      (equal (str (at st 0)) (nth 0 ids)) (equal (str (at st 1)) (nth 1 ids))
+                      (fx= (at st 3) (at rec 0)) (equal (str (at st 4)) (at rec 4))))
+             (size (if ok (at st 4) 0))
+             (body (if ok (xar-read-fd-all fd size 0 nil) nil))
+             (same (and (stringp body) (equal st (fd-fstat fd))))
+             (_c (fd-close fd)))
+        (if same body nil)))))
+
+;; Hash one tool and memoize the result, reading it through `xar-read-tool-fd` and then proving with a second
+;; authoritative stat that the path still carries the full stamp `rec` recorded first, ctime included. The descriptor
+;; ties the bytes to the inode `rec` names and the closing stat ties that inode back to the path, so a swap, an
+;; in-place edit or a rename away and back between the two stats publishes nothing and returns nil. Nil too when the
+;; bytes cannot be read, which is how an execute-only tool reaches the local stat key instead. The self-test drives
+;; this directly with a stale record, which is the swap made deterministic.
+(def- xar-hash-tool ((cache-dir str) (path str) (rec any) (memo any)) -> any (!fs !exec !try)
+  (let ((body (xar-read-tool-fd path rec)))
+    (if (not (stringp body))
+      nil
+      (let* ((value (vec (xar-sha256-hex body) (at rec 3)))
+             (sr (xar-stat-batch t (list path))))
+        (if (not (and (car sr) (xar-stat-rec-any-reg-p (nth 0 (cdr sr)))
+                      (equal (at (nth 0 (cdr sr)) 3) (at rec 3))))
+          nil
+          (progn
+            (xar-publish-tool-value cache-dir memo value)
+            value))))))
+
+;; Resolve `#(digest-or-nil stamp)` for one tool. A verified memo whose stamp still matches the authoritative
+;; record `rec` stands either way, since a default run needs only the stamp and must not erase a digest a portable
+;; run paid to hash. Otherwise a portable run hashes the bytes, returning nil beyond 256 MiB (several times the
+;; compiler's size, and more than a run should read into memory) or when they cannot be read, while a default run
+;; records the stamp alone and never reads the tool at all. That stamp memo is what lets the warm path derive the
+;; local key in process and then prove everything in one stat call.
+(def- xar-resolve-tool-value ((cache-dir str) (path str) (rec any) (probe any) (memo-rec any) (uid-str str) (portable bool)) -> any (!fs !exec !try)
+  (cond
+    ((not (xar-stat-rec-any-reg-p rec)) nil)
+    ((and (xar-tool-memo-verified-p probe memo-rec uid-str) (equal (at (at probe 1) 1) (at rec 3))
+          (or (not portable) (stringp (at (at probe 1) 0))))
+     (at probe 1))
+    (portable
+     (if (or (fx> (len (at rec 4)) 9) (fx> (string-to-number (at rec 4)) 268435456))
+       nil
+       (xar-hash-tool cache-dir path rec (at probe 0))))
+    (t
+     (let ((value (vec nil (at rec 3))))
+       (progn (xar-publish-tool-value cache-dir (at probe 0) value) value)))))
+
+;; The portable fingerprint, available only after the caller has stated that the tools are standalone: each tool's
+;; SHA-256 and nothing about where it sits, so byte-identical tools key alike on any host. The tag keeps these
+;; entries apart from local ones, which means switching modes can never serve an entry the other mode published.
+(def xar-tool-content-fp ((v-comp any) (v-cli any)) -> str
+  (cat "portable-v1\ncompiler-sha256:" (at v-comp 0) "\ncli-sha256:" (at v-cli 0)))
+
+;; The local fingerprint: each tool's canonical path with its full kernel stamp (device, inode, size, mtime and
+;; ctime, and mode), length-prefixed so a path holding a colon can't blur into the stamp. This is the identity the
+;; cache used before portable mode existed, and the default for every tool, so identical launcher bytes in two
+;; directories and a folder replaced in place at the same path both derive fresh entries through the path, inode
+;; or ctime. It names one deterministic entry per script and tool state, and ordinary cache growth is the only
+;; bound it needs, since nothing here ever has to prune a program `--build-only` just handed back.
+(def xar-tool-stat-fp ((compiler str) (c-stamp str) (cli str) (l-stamp str)) -> str (!fs-ro !try)
+  (let ((c (or (xar-realpath compiler) compiler)) (l (or (xar-realpath cli) cli)))
+    (cat "stat-v1\ncompiler:" (str (len c)) ":" c ":" c-stamp
+         "\ncli:" (str (len l)) ":" l ":" l-stamp)))
+
+;; Identify the tools for the slow path as `#(fingerprint stamps)`. One stat call covers the cache directory, both
+;; tools and whichever memos the probes found, so a memo is never trusted on weaker evidence than the entry it
+;; points at; if a memo vanishes under that call the identity retries once without them. A tool that cannot be
+;; hashed in portable mode, because it is execute-only, oversized or moved during its read, drops both tools to
+;; the local stat key (`xar-tool-stat-fp`), since a half-content key would still never travel. Without the opt-in
+;; the local key is simply the answer, taken from the authoritative records rather than from any memo. The tools
+;; are stat'ed again afterwards and must not have moved, which the caller also rechecks after compiling. Nil when a tool is missing, is not a
+;; regular file, or changed while it was being identified.
+(def- xar-tool-identity-with ((cache-dir str) (compiler str) (cli str) (p-comp any) (p-cli any) (retry bool) (portable bool)) -> any (!fs !exec !try)
+  (let* ((memos (append (if (at p-comp 1) (list (at p-comp 0)) nil)
+                        (if (at p-cli 1) (list (at p-cli 0)) nil)))
+         (sr (xar-stat-batch t (append (list cache-dir compiler cli) memos))))
+    (cond
+      ((and (null (car sr)) retry (pairp memos))
+       (xar-tool-identity-with cache-dir compiler cli (vec (at p-comp 0) nil nil) (vec (at p-cli 0) nil nil) nil portable))
+      ((null (car sr)) nil)
+      (t
+       (let* ((recs (cdr sr)) (r-dir (nth 0 recs)) (r-comp (nth 1 recs)) (r-cli (nth 2 recs))
+              (uid-str (at r-dir 1))
+              (m-comp (if (at p-comp 1) (nth 3 recs) nil))
+              (m-cli (if (at p-cli 1) (nth (if (at p-comp 1) 4 3) recs) nil))
+              (v-comp (if (xar-stat-rec-dir-0700-p r-dir uid-str)
+                        (xar-resolve-tool-value cache-dir compiler r-comp p-comp m-comp uid-str portable)
+                        nil))
+              (v-cli (if (xar-stat-rec-dir-0700-p r-dir uid-str)
+                       (xar-resolve-tool-value cache-dir cli r-cli p-cli m-cli uid-str portable)
+                       nil))
+              (content (if (and portable v-comp v-cli (stringp (at v-comp 0)) (stringp (at v-cli 0)))
+                        (xar-tool-content-fp v-comp v-cli)
+                        nil))
+              (fp (cond
+                    ((stringp content) content)
+                    ((and (xar-stat-rec-dir-0700-p r-dir uid-str)
+                          (xar-stat-rec-any-reg-p r-comp) (xar-stat-rec-any-reg-p r-cli))
+                     (xar-tool-stat-fp compiler (at r-comp 3) cli (at r-cli 3)))
+                    (t nil)))
+              (sr2 (if (stringp fp) (xar-stat-batch t (list compiler cli)) nil)))
+         (if (and sr2 (car sr2)
+                  (equal (at (nth 0 (cdr sr2)) 3) (at r-comp 3))
+                  (equal (at (nth 1 (cdr sr2)) 3) (at r-cli 3)))
+           (vec fp (list (at r-comp 3) (at r-cli 3)))
+           nil))))))
+
+;; Identify the tools for the slow path, locating their memos in process before the authoritative stat call.
+(def xar-tool-identity ((cache-dir str) (compiler str) (cli str) (portable bool)) -> any (!fs !exec !try)
+  (xar-tool-identity-with cache-dir compiler cli
+    (xar-tool-memo-probe cache-dir compiler) (xar-tool-memo-probe cache-dir cli) t portable))
+
+;; True when the tools still carry the kernel identities `stamps` recorded before a compile, so the binary really
+;; came from the compiler and CLI the key names. A swap and restore during the compile (an A-B-A edit whose bytes
+;; match again) moves ctime and fails here, exactly as it does for sources, in both modes. A local key therefore
+;; cannot cache a binary under a tool state that never built it either.
+(def xar-tool-stamps-still-match-p ((compiler str) (cli str) (stamps any)) -> bool (!fs-ro !exec !try)
+  (let ((sr (xar-stat-batch t (list compiler cli))))
+    (and (car sr) (not (null stamps))
+         (equal (list (at (nth 0 (cdr sr)) 3) (at (nth 1 (cdr sr)) 3)) stamps))))
 
 ;; ---------------------------------------------------------------------------
 ;; Transitive (import ...) Scanner & Deterministic Cache Key Builder
@@ -2051,40 +2290,15 @@
   (let ((acc0 (list "\n" src ":" (str (len src)) "script:")))
     (bytes-concat (reverse (xar-key-push-mods-rev mods acc0)))))
 
-;; Pre-hash the shared `"script:<len>:<src>\n" + mods` payload once into a 64-hex SHA-256 digest so hint and real keys never hash sources twice.
+;; Pre-hash the shared `"script:<len>:<src>\n" + mods` payload once into a 64-hex SHA-256 digest so the key never hashes sources twice.
 (def- xar-build-key-body-sha ((src str) (mods (list xar-VecRes))) -> str
   (xar-sha256-hex (xar-build-key-body-blob src mods)))
 
-;; Compute an untrusted zero-fork speculative hint key reusing a precomputed 64-hex `body-sha`.
-(def- xar-compute-hint-key-sha ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (body-sha str)) -> str
-  (let* ((fast-fp (cat rp1 ":" (str (nth 0 st1)) ":" (str (nth 1 st1)) ":" (str (nth 2 st1)) "\n"
-                       rp2 ":" (str (nth 0 st2)) ":" (str (nth 1 st2)) ":" (str (nth 2 st2))))
-         (tier (if (get-or opts "o2" nil) "O2" "O1"))
-         (tc (cond ((get-or opts "no-typecheck" nil) "no-tc")
-                   ((get-or opts "strict-types" nil) "strict")
-                   (t "tc")))
-         (caps (get-or opts "caps" nil))
-         (caps-k (if (null caps) "-" (cat "=" caps)))
-         (cc-k (if (get-or opts "check-contracts" nil) "1" "0"))
-         (fast-k (if (get-or opts "fast" nil) "1" "0"))
-         (shake-k (if (get-or opts "shake" nil) "1" "0"))
-         (parts (list
-                  "alien-run-hint-v2\n"
-                  "tier:" (str (len tier)) ":" tier "\n"
-                  "tc:" (str (len tc)) ":" tc "\n"
-                  "caps:" (str (len caps-k)) ":" caps-k "\n"
-                  "contracts:" (str (len cc-k)) ":" cc-k "\n"
-                  "fast:" (str (len fast-k)) ":" fast-k "\n"
-                  "shake:" (str (len shake-k)) ":" shake-k "\n"
-                  "tools:" (str (len fast-fp)) ":" fast-fp "\n"
-                  "body:" body-sha "\n")))
-    (xar-sha256-hex (bytes-concat parts))))
-
-;; Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
-(def xar-compute-hint-key ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (src str) (mods (list xar-VecRes))) -> str
-  (xar-compute-hint-key-sha opts rp1 st1 rp2 st2 (xar-build-key-body-sha src mods)))
-
-;; Compute the alien-run-v4 SHA-256 hex cache key reusing a precomputed 64-hex `body-sha` (eliminating duplicate source hashing on warm hits).
+;; Compute the alien-run-v5 cache key reusing a precomputed 64-hex `body-sha`. The fields are the effective flags,
+;; the tool fingerprint and a digest of the script with every transitively imported module. By default that
+;; fingerprint holds each tool's canonical path and full kernel stamp. Under `ALIEN_CACHE_PORTABLE=1` it holds the
+;; compiler and CLI SHA-256 digests instead, unless a tool cannot be hashed, which returns both tools to the local
+;; fingerprint. Version 5 replaces the version 4 keys, whose entries simply stop being looked up.
 (def- xar-compute-cache-key-sha ((opts xar-Opts) (tool-fp str) (body-sha str)) -> str
   (let* ((tier (if (get-or opts "o2" nil) "O2" "O1"))
          (tc (cond ((get-or opts "no-typecheck" nil) "no-tc")
@@ -2096,7 +2310,7 @@
          (fast-k (if (get-or opts "fast" nil) "1" "0"))
          (shake-k (if (get-or opts "shake" nil) "1" "0"))
          (parts (list
-                  "alien-run-v4\n"
+                  "alien-run-v5\n"
                   "tier:" (str (len tier)) ":" tier "\n"
                   "tc:" (str (len tc)) ":" tc "\n"
                   "caps:" (str (len caps-k)) ":" caps-k "\n"
@@ -2107,6 +2321,7 @@
                   "body:" body-sha "\n")))
     (xar-sha256-hex (bytes-concat parts))))
 
-;; Compute the alien-run-v4 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+;; Compute the alien-run-v5 cache key covering all compilation flags, typecheck mode, the tool fingerprint,
+;; the script, and its transitive modules.
 (def xar-compute-cache-key ((opts xar-Opts) (tool-fp str) (src str) (mods (list xar-VecRes))) -> str
   (xar-compute-cache-key-sha opts tool-fp (xar-build-key-body-sha src mods)))

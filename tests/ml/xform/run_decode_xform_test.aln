@@ -686,16 +686,16 @@
     (tool! (list "rm" "--" file))))
 
 ;; Files that alien-run writes to its cache are subject to the limit too. It refuses to compile, but runs a compiled driver
-;; even when the hint file for the next start is missing and too long to be written.
+;; even when the tool memos are missing and too long to be written, identifying the tools on the slow path for that one start.
 (def- check-runner-cache ((c Ctx)) -> bool (!fs !exec)
   (let* ((cache (in-root c "cache")) (d (setting (setting c "MOCK_QUIET" "1") "ALIEN_SCRIPT_CACHE" cache))
          (r (invoke (under d (list "prlimit" "--fsize=33:" "--")) (in-root c "work") (list "--help"))))
     (require (and (fx= (at r 0) 1) (equal (at r 1) "") (string-eq-at (at r 2) 0 "alien-run: error: cannot stage "))
              (cat "compilation with a file size limit: status " (str (at r 0)) "\n" (at r 2)))
     (require (fx= (at (invoke d (in-root c "work") (list "--help")) 0) 0) "compilation without a file size limit")
-    (tool! (list "sh" "-c" "rm -- \"$1\"/.hint-*" "sh" cache))
+    (tool! (list "sh" "-c" "rm -- \"$1\"/.tool-sha-*" "sh" cache))
     (check-limited d nil (list "a") ">" "" 0 "" (cat (compile-report c) (lock c) (check-report c "a")) (padded "a"))
-    (tool! (list "sh" "-c" "for f in \"$1\"/.hint-* \"$1\"/.tmp.*; do [ ! -e \"$f\" ] || exit 1; done" "sh" cache))
+    (tool! (list "sh" "-c" "for f in \"$1\"/.tool-sha-* \"$1\"/.tmp.*; do [ ! -e \"$f\" ] || exit 1; done" "sh" cache))
     (tool! (list "rm" "-r" "--" cache))))
 
 ;; A working directory below one that cannot be searched. WT names the checkout, so the driver does not need it. Root

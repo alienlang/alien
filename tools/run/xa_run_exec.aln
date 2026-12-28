@@ -1,9 +1,12 @@
-
 ;; ---------------------------------------------------------------------------
-;; Mode-0700 Atomic Binary Cache (Single-Stat Warm Hit Path)
+;; Mode-0700 Atomic Binary Cache (Local and Portable Keys, Verified Warm Hit Path)
 ;; ---------------------------------------------------------------------------
 
-;; Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer.
+;; Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership
+;; sentinel enforcer. The sentinel's CONTENT counts as well as its metadata: a cache restored under another uid keeps
+;; files this user owns but names the old uid inside, and without the content check every run would miss the fast path
+;; and pay for this shell forever. A mismatch purges only foreign or linked files, keeps the restored entries that
+;; this user owns, and rewrites the sentinel, all before any memo or entry is written.
 (def xar-ensure-cache-dir-slow ((dir str)) -> xar-Result !exec
   (let* ((sh-cmd (cat "IFS=' \t\n'; set -f; unset -f '[' test true pwd umask id stat chmod mkdir rm mktemp printf mv readlink 2>/dev/null; "
                       "unset GLOBIGNORE; PATH=/usr/bin:/bin; d=\"$1\"; " (xar-sh-portable-fns)
@@ -37,9 +40,11 @@
                       "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; "
                       "[ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; "
                       "sent=\"$d/.alien-run-v2-owner\"; "
-                      "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(st '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; "
+                      "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(st '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; "
+                      "else sz=$(st '%s' -- \"$sent\" 2>/dev/null); case \"$sz\" in ''|*[!0-9]*) need_purge=1;; *) "
+                      "if [ \"$sz\" -ne $(( ${#me} + 1 )) ]; then need_purge=1; else sv=; IFS= read -r sv < \"$sent\" 2>/dev/null && [ \"$sv\" = \"$me\" ] || need_purge=1; fi;; esac; fi; "
                       "if [ \"$need_purge\" = 1 ]; then "
-                      "set +f; for f in \"$d\"/script-* \"$d\"/.hint-*; do set -f; "
+                      "set +f; for f in \"$d\"/script-* \"$d\"/.hint-* \"$d\"/.tool-sha-*; do set -f; "
                       "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; "
                       "if [ -L \"$f\" ] || [ \"$(st '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; "
                       "done; set -f; "
@@ -229,35 +234,6 @@
        (let ((st2 (sys-lstat path)))
          (and (xar-reg-stat-p st2) (fx= (fxand (nth 2 st2) 4095) want-mode)))))))
 
-;; Best-effort atomically write a mode-0600 speculative hint file inside stage-dir and rename it into cache-dir.
-(def xar-publish-hint-in-stage ((stage-dir str) (cache-dir str) (hint-key any) (full-key str)) -> any (!fs !exec !try)
-  (if (or (null hint-key) (fx= (len hint-key) 0))
-    nil
-    (let* ((staged-hint (xar-path-join stage-dir "script.hint"))
-           (hint-path (xar-path-join cache-dir (cat ".hint-" hint-key)))
-           (wh (xar-try-write-private (cat full-key "\n") staged-hint)))
-      (if (and (eq (vec-get-or wh 0 'err) 'ok) (xar-ensure-file-mode staged-hint 384 "00600"))
-        (let ((_r (xa-try (lambda () (sys-rename staged-hint hint-path)))))
-          nil)
-        nil))))
-
-;; Best-effort atomically refresh a missing or stale mode-0600 speculative hint file inside cache-dir without forking.
-(def xar-refresh-hint-best-effort ((cache-dir str) (hint-key any) (full-key str)) -> any (!io !fs !try)
-  (if (or (null hint-key) (fx= (len hint-key) 0))
-    nil
-    (let* ((hint-path (xar-path-join cache-dir (cat ".hint-" hint-key)))
-           (tmp-path (xar-path-join cache-dir (cat ".tmp.hint-" (str (sys-time-ns)))))
-           (wh (xar-try-write-private (cat full-key "\n") tmp-path)))
-      (if (eq (vec-get-or wh 0 'err) 'ok)
-        (let ((st (sys-lstat tmp-path)))
-          (if (and (xar-reg-stat-p st) (fx= (fxand (nth 2 st) 4095) 384))
-            (let ((rn (xa-try (lambda () (sys-rename tmp-path hint-path)))))
-              (if (and (eq (vec-get-or rn 0 'err) 'ok) (vec-get-or rn 1 nil))
-                nil
-                (let ((_u (xa-try (lambda () (sys-unlink tmp-path))))) nil)))
-            (let ((_u (xa-try (lambda () (sys-unlink tmp-path))))) nil)))
-        nil))))
-
 ;; True when the script and every transitively imported module still hash to key after compilation, proving the
 ;; compiler read the exact sources the key covers (a concurrent edit must never be cached under the old key).
 (def- xar-sources-still-match-p ((key str) (opts xar-Opts) (tool-fp str) (script-path str) (lib-dirs xar-StrList)) -> bool (!fs-ro !try)
@@ -334,11 +310,13 @@
           ((not (xar-snap-write entry src)) (cons nil (cat "cannot stage script file " entry)))
           (t (cons t entry)))))))
 
-;; True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, hint and owner temps).
+;; True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, memo, owner and
+;; retired hint temps).
 (def- xar-stale-temp-name-p ((name str)) -> bool
   (and (fx> (len name) 5)
        (string-eq-at name 0 ".tmp.")
-       (or (string-eq-at name 5 "stage.") (string-eq-at name 5 "hint-") (string-eq-at name 5 "owner."))))
+       (or (string-eq-at name 5 "stage.") (string-eq-at name 5 "hint-") (string-eq-at name 5 "tool-")
+           (string-eq-at name 5 "owner."))))
 
 ;; Remove listed alien-run temporaries whose mtime is over a day older than now-sec (no live compile runs that long).
 (def- xar-sweep-stale-loop ((cache-dir str) (names xar-StrList) (now-sec i64)) -> any (!fs !exec !try)
@@ -369,11 +347,11 @@
       nil)))
 
 ;; Compile a snapshot of exactly the script and module bytes `key` hashes (`src`, `mods`, see xar-write-snapshot) into a
-;; private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint, so the binary
-;; cached under `key` is always built from the sources `key` names. Returns #(changed) without publishing when a user
-;; source changed while compiling (its content no longer hashes to key, or its stamps moved or could not be read, see
-;; xar-source-stamps), so the caller re-hashes and compiles the new sources.
-(def xar-cache-compile-store ((cache-dir str) (key str) (hint-key any) (cli str) (compiler str) (lib-dirs xar-StrList) (opts xar-Opts) (script-path str) (tool-fp str) (src str) (mods (list xar-VecRes))) -> xar-VecRes (!fs !exec !try)
+;; private staging directory inside cache-dir and atomically publish sidecar and binary, so the binary cached under
+;; `key` is always built from the sources `key` names, by the tools `key` names. Returns #(changed) without
+;; publishing when a source or a tool changed while compiling (content no longer hashes to key, or a stamp moved or
+;; could not be read, see xar-source-stamps and xar-tool-stamps-still-match-p), so the caller re-identifies and retries.
+(def xar-cache-compile-store ((cache-dir str) (key str) (tool-stamps any) (cli str) (compiler str) (lib-dirs xar-StrList) (opts xar-Opts) (script-path str) (tool-fp str) (src str) (mods (list xar-VecRes))) -> xar-VecRes (!fs !exec !try)
   (xar-let-ok-with (e (vec 'sys-err e))
     ((stage-dir (xar-mktemp-dir-in cache-dir ".tmp.stage")))
     (let* ((_sw (xar-sweep-stale-temps cache-dir stage-dir))
@@ -393,15 +371,15 @@
            cres))
         ((not (and (not (null stamps))
                    (xar-sources-still-match-p key opts tool-fp script-path lib-dirs)
-                   (equal (xar-source-stamps script-path lib-dirs) stamps)))
+                   (equal (xar-source-stamps script-path lib-dirs) stamps)
+                   (xar-tool-stamps-still-match-p compiler cli tool-stamps)))
          (progn
            (xar-rm-temp-dir stage-dir)
            (vec 'changed nil)))
-        (t
-         (xar-cache-publish-staged stage-dir staged-bin staged-sha entry sidecar cache-dir hint-key key))))))
+        (t (xar-cache-publish-staged stage-dir staged-bin staged-sha entry sidecar))))))
 
-;; Verify the staged binary, write its mode-0600 SHA-256 sidecar, and publish sidecar, binary, and hint by atomic renames.
-(def- xar-cache-publish-staged ((stage-dir str) (staged-bin str) (staged-sha str) (entry str) (sidecar str) (cache-dir str) (hint-key any) (key str)) -> xar-VecRes (!fs !exec !try)
+;; Verify the staged binary, write its mode-0600 SHA-256 sidecar, and publish sidecar and binary by atomic renames.
+(def- xar-cache-publish-staged ((stage-dir str) (staged-bin str) (staged-sha str) (entry str) (sidecar str)) -> xar-VecRes (!fs !exec !try)
   (cond
     ((not (xar-regular-file-p staged-bin))
      (progn
@@ -438,7 +416,6 @@
                 (vec 'sys-err "failed to publish cached script binary")))
              (t
               (progn
-                (xar-publish-hint-in-stage stage-dir cache-dir hint-key key)
                 (xar-rm-temp-dir stage-dir)
                 (vec 'ok entry))))))))))
 
@@ -535,7 +512,7 @@
                 (xar-rm-temp-dir tmp-dir)
                 rc))))))))
 
-;; Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing.
+;; Compute the candidate raw cache directory path without creating or mutating anything, for warm-hit probing.
 (def xar-pick-fast-cache-dir ((explicit any) (repo-root any) (proc-env any) (proc-st xar-VecRes)) -> any !exec
   (cond
     ((not (null explicit)) explicit)
@@ -551,32 +528,6 @@
             (cat td "/alien-script-cache-" (vec-get-or proc-st 1 ""))))
          (t nil))))))
 
-;; Compute the speculative hint key for (opts, compiler, cli, src, mods) using zero-fork sys-lstat on canonical tool paths.
-(def xar-make-hint-key ((opts xar-Opts) (compiler str) (cli str) (src str) (mods (list xar-VecRes))) -> any (!fs-ro !try)
-  (let ((rp1 (xar-realpath compiler))
-        (rp2 (xar-realpath cli)))
-    (if (or (null rp1) (null rp2))
-      nil
-      (let ((st1 (sys-lstat rp1))
-            (st2 (sys-lstat rp2)))
-        (if (and (xar-reg-stat-p st1) (xar-reg-stat-p st2))
-          (xar-compute-hint-key opts rp1 st1 rp2 st2 src mods)
-          nil)))))
-
-;; Read an untrusted speculative 64-hex hint key from canon-dir/.hint-<hkey> when it is a small 0600 regular file.
-(def xar-read-valid-hint-key ((canon-dir str) (hkey str)) -> any (!fs-ro !try)
-  (let* ((hpath (xar-path-join canon-dir (cat ".hint-" hkey)))
-         (st-h (sys-lstat hpath)))
-    (if (not (and (xar-reg-stat-p st-h)
-                  (fx= (fxand (nth 2 st-h) 4095) 384)
-                  (fx<= (nth 0 st-h) 128)))
-      nil
-      (let ((hr (xar-try-mmap-file hpath)))
-        (if (null (car hr))
-          nil
-          (let ((cand-key (xar-trim (cdr hr))))
-            (if (xar-hex64-p cand-key) cand-key nil)))))))
-
 ;; Return `(cons canon-path lstat-tuple)` avoiding redundant ancestor `xar-realpath` walks when `p` is already clean & non-symlink.
 (def- xar-fast-canon-reg ((p str)) -> any (!fs-ro !try)
   (let ((st0 (if (xar-abs-clean-p p) (sys-lstat p) nil)))
@@ -588,9 +539,13 @@
           (let ((st (sys-lstat rp)))
             (if (xar-reg-stat-p st) (cons rp st) nil)))))))
 
-;; Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate.
-(def xar-verify-fast-warm-entry ((canon-dir str) (st-dir0 any) (sent str) (st-sent any) (rp-comp str) (st-c1 any) (rp-cli str) (st-c2 any) (cand-key str) (opts xar-Opts) (body-sha str) (uid-str str)) -> xar-TagResult (!fs-ro !exec !try)
-  (let* ((entry (xar-path-join canon-dir (cat "script-" cand-key)))
+;; Verify the entry the tentative key names, in the warm path's single stat call plus mmap checks. That one call
+;; covers the directory, sentinel, both tools, both memos and the entry pair, so a memo's stamp or digest only counts
+;; once their files show this owner's uid, one link and a private mode, and the stamps inside them still match the
+;; tools standing there now. The binary and sidecar get the same treatment and must hash consistently, because
+;; nothing here trusts a file for having the right name.
+(def xar-verify-fast-warm-entry ((canon-dir str) (st-dir0 any) (sent str) (st-sent any) (rp-comp str) (st-c1 any) (rp-cli str) (st-c2 any) (key str) (probes any) (uid-str str)) -> xar-TagResult (!fs-ro !exec !try)
+  (let* ((entry (xar-path-join canon-dir (cat "script-" key)))
          (sidecar (cat entry ".sha256"))
          (st-bin (sys-lstat entry))
          (st-sha (sys-lstat sidecar)))
@@ -599,7 +554,7 @@
                   (xar-reg-stat-p st-sha)
                   (fx= (fxand (nth 2 st-sha) 4095) 384)))
       (cons 'miss nil)
-      (let ((bs (xar-stat-batch nil (list canon-dir sent rp-comp rp-cli entry sidecar))))
+      (let ((bs (xar-stat-batch nil (list canon-dir sent rp-comp rp-cli (at (at probes 0) 0) (at (at probes 1) 0) entry sidecar))))
         (if (null (car bs))
           (cons 'miss nil)
           (let* ((recs (cdr bs))
@@ -607,38 +562,64 @@
                  (r-sent (nth 1 recs))
                  (r-comp (nth 2 recs))
                  (r-cli (nth 3 recs))
-                 (r-bin (nth 4 recs))
-                 (r-sha (nth 5 recs)))
+                 (r-bin (nth 6 recs))
+                 (r-sha (nth 7 recs)))
             (if (not (and (xar-stat-rec-dir-0700-p r-dir uid-str)
                           (xar-stat-rec-reg-p r-sent uid-str 384)
                           (xar-stat-rec-any-reg-p r-comp)
                           (xar-stat-rec-any-reg-p r-cli)
+                          (equal (at r-comp 3) (at (at (at probes 0) 1) 1))
+                          (equal (at r-cli 3) (at (at (at probes 1) 1) 1))
+                          (xar-tool-memo-verified-p (at probes 0) (nth 4 recs) uid-str)
+                          (xar-tool-memo-verified-p (at probes 1) (nth 5 recs) uid-str)
                           (xar-stat-rec-reg-p r-bin uid-str 448)
                           (xar-stat-rec-reg-p r-sha uid-str 384)))
               (cons 'miss nil)
-              (let* ((tool-fp (cat rp-comp ":" (at r-comp 3) "\n" rp-cli ":" (at r-cli 3)))
-                     (real-key (xar-compute-cache-key-sha opts tool-fp body-sha)))
-                (if (not (equal real-key cand-key))
-                  (cons 'miss nil)
-                  (let ((sent-r (xar-try-mmap-file sent))
-                        (sr (xar-try-mmap-file sidecar))
-                        (br (xar-try-mmap-file entry)))
-                    (if (and (car sent-r)
-                             (equal st-sent (sys-lstat sent))
-                             (equal (xar-trim (cdr sent-r)) uid-str)
-                             (car sr)
-                             (equal st-sha (sys-lstat sidecar))
-                             (xar-hex64-p (xar-trim (cdr sr)))
-                             (car br)
-                             (equal st-bin (sys-lstat entry))
-                             (equal st-c1 (sys-lstat rp-comp))
-                             (equal st-c2 (sys-lstat rp-cli))
-                             (equal st-dir0 (sys-lstat canon-dir))
-                             (equal (xar-trim (cdr sr)) (xar-sha256-hex (cdr br))))
-                      (cons 'hit entry)
-                      (cons 'miss nil))))))))))))
+              (let ((sent-r (xar-try-mmap-file sent))
+                    (sr (xar-try-mmap-file sidecar))
+                    (br (xar-try-mmap-file entry)))
+                (if (and (car sent-r)
+                         (equal st-sent (sys-lstat sent))
+                         (equal (xar-trim (cdr sent-r)) uid-str)
+                         (car sr)
+                         (equal st-sha (sys-lstat sidecar))
+                         (xar-hex64-p (xar-trim (cdr sr)))
+                         (car br)
+                         (equal st-bin (sys-lstat entry))
+                         (equal st-c1 (sys-lstat rp-comp))
+                         (equal st-c2 (sys-lstat rp-cli))
+                         (equal st-dir0 (sys-lstat canon-dir))
+                         (equal (at (at probes 0) 2) (sys-lstat (at (at probes 0) 0)))
+                         (equal (at (at probes 1) 2) (sys-lstat (at (at probes 1) 0)))
+                         (equal (xar-trim (cdr sr)) (xar-sha256-hex (cdr br))))
+                  (cons 'hit entry)
+                  (cons 'miss nil))))))))))
 
-;; Attempt a single-stat warm cache hit verifying cache-dir, sentinel (nlink=1), compiler/cli (dev/ino/ctime), entry (nlink=1), sidecar (nlink=1), and SHA-256.
+;; Derive `#(key probes)` tentatively, or nil when this host has no usable memo for a tool yet. Locating and reading
+;; the memos happens in process, so no stat fork is spent before the verifier, and the verifier's single call then
+;; proves or rejects everything read here. A default run keys on the recorded stamps, which a default slow run
+;; wrote without ever reading a tool. A portable run needs both digests instead, so a first run on a restored
+;; cache, and every run whose tool cannot be hashed, misses to the slow path rather than borrowing a local entry.
+(def- xar-fast-tool-key ((canon-dir str) (rp-comp str) (rp-cli str) (portable bool) (opts xar-Opts) (src str) (mods (list xar-VecRes))) -> any (!fs-ro !try)
+  (let* ((p-comp (xar-tool-memo-probe canon-dir rp-comp))
+         (p-cli (xar-tool-memo-probe canon-dir rp-cli))
+         (v-comp (at p-comp 1))
+         (v-cli (at p-cli 1))
+         (fp (cond
+               ((not (and v-comp v-cli)) nil)
+               (portable
+                (if (and (stringp (at v-comp 0)) (stringp (at v-cli 0)))
+                  (xar-tool-content-fp v-comp v-cli)
+                  nil))
+               (t (xar-tool-stat-fp rp-comp (at v-comp 1) rp-cli (at v-cli 1))))))
+    (if (stringp fp)
+      (vec (xar-compute-cache-key opts fp src mods) (vec p-comp p-cli))
+      nil)))
+
+;; Attempt a warm cache hit without forking a shell and without writing anything: check the sentinel names this
+;; user, derive a tentative key from the memos, then verify it all as xar-verify-fast-warm-entry describes. A cache
+;; directory that does not exist yet, a sentinel restored from another uid, tools this host has not memoized, and
+;; every failed check read as a miss for the slow path, which repairs, records or hashes as needed.
 ;; Returns ('hit . bin-path), ('sec . err-msg), or ('miss . nil).
 (def xar-try-fast-warm-hit ((raw-dir any) (opts xar-Opts) (compiler str) (cli str) (src str) (mods (list xar-VecRes)) (proc-env any) (proc-st xar-VecRes) (mnts any)) -> xar-TagResult (!fs-ro !exec !try)
   (if (or (null raw-dir) (fx= (len raw-dir) 0) (xar-has-bad-ctrl-p raw-dir))
@@ -659,7 +640,11 @@
                  (cons 'miss nil)
                  (let* ((sent (xar-path-join canon-dir ".alien-run-v2-owner"))
                         (st-sent (sys-lstat sent))
-                        (c1 (if (and (xar-reg-stat-p st-sent) (fx= (fxand (nth 2 st-sent) 4095) 384))
+                        (sent-r (if (and (xar-reg-stat-p st-sent) (fx= (fxand (nth 2 st-sent) 4095) 384)
+                                         (fx<= (nth 0 st-sent) 32))
+                                  (xar-try-mmap-file sent)
+                                  nil))
+                        (c1 (if (and sent-r (car sent-r) (equal (xar-trim (cdr sent-r)) uid-str))
                               (xar-fast-canon-reg compiler)
                               nil))
                         (c2 (if (not (null c1)) (xar-fast-canon-reg cli) nil)))
@@ -669,20 +654,22 @@
                             (st-c1 (cdr c1))
                             (rp-cli (car c2))
                             (st-c2 (cdr c2))
-                            (body-sha (xar-build-key-body-sha src mods))
-                            (hkey (xar-compute-hint-key-sha opts rp-comp st-c1 rp-cli st-c2 body-sha))
-                            (cand-key (xar-read-valid-hint-key canon-dir hkey)))
-                       (if (null cand-key)
+                            (kd (xar-fast-tool-key canon-dir rp-comp rp-cli (xar-cache-portable-p proc-env) opts src mods)))
+                       (if (null kd)
                          (cons 'miss nil)
                          (xar-verify-fast-warm-entry
                            canon-dir st-dir0 sent st-sent rp-comp st-c1 rp-cli st-c2
-                           cand-key opts body-sha uid-str))))))))))))))
+                           (at kd 0) (at kd 1) uid-str))))))))))))))
 
 ;; Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
 (def xar-run-cached ((opts xar-Opts) (cli str) (compiler str) (lib-dirs xar-StrList) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any)) -> i64 (!io !fs !exec !try)
   (xar-run-cached-try opts cli compiler lib-dirs repo-root proc-env proc-st mnts 1))
 
-;; One cached-mode attempt; re-hashes and recompiles (at most 3 attempts) when a source changed during compilation.
+;; One cached-mode attempt; re-identifies and recompiles (at most 3 attempts) when a source or a tool changed
+;; during compilation. Without `ALIEN_CACHE_PORTABLE=1` every tool takes the local path-and-stat key, and a tool
+;; portable mode cannot hash, typically because it is execute-only, returns both tools to that key. Either way
+;; `--build-only` hands back one ordinary entry per script and tool state, and nothing ever prunes a program a
+;; caller may still be holding.
 (def- xar-run-cached-try ((opts xar-Opts) (cli str) (compiler str) (lib-dirs xar-StrList) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any) (attempt i64)) -> i64 (!io !fs !exec !try)
   (let ((script-path (get-or opts "script" ""))
         (script-args (get-or opts "script-args" nil))
@@ -702,36 +689,40 @@
                (xar-run-compiled bin-path script-path script-args))))
           (t
            (xar-let-ok-with (e (xar-err e 1))
-             ((cache-dir (xar-resolve-cache-dir (get-or opts "cache-dir" nil) repo-root proc-env proc-st mnts))
-              (tool-fp (xar-stat-fingerprint compiler cli)))
-             (let* ((key (xar-compute-cache-key opts tool-fp src mods))
-                    (hkey (xar-make-hint-key opts compiler cli src mods))
-                    (hit (xar-cache-check cache-dir key proc-st mnts)))
-               (if (not (null hit))
-                 (let ((bin-path (cdr hit)))
-                   (xar-refresh-hint-best-effort cache-dir hkey key)
-                   (if build-only
-                     (progn (print bin-path) 0)
-                     (xar-run-compiled bin-path script-path script-args)))
-                 (let ((diag (xar-entry-diagnostic script-path src mods t)))
-                   (if (not (null diag))
-                     (xar-err diag 1)
-                     (let ((sres (xar-cache-compile-store cache-dir key hkey cli compiler lib-dirs opts script-path tool-fp src mods)))
-                       (cond
-                         ((eq (vec-get-or sres 0 'sys-err) 'ok)
-                          (let ((bin-path (vec-get-or sres 1 "")))
-                            (if build-only
-                              (progn (print bin-path) 0)
-                              (xar-run-compiled bin-path script-path script-args))))
-                         ((eq (vec-get-or sres 0 'sys-err) 'err)
-                          (xar-report-compile-fail sres))
-                         ((and (eq (vec-get-or sres 0 'sys-err) 'changed) (fx< attempt 3))
-                          (xar-run-cached-try opts cli compiler lib-dirs repo-root proc-env proc-st mnts (fx+ attempt 1)))
-                         ((eq (vec-get-or sres 0 'sys-err) 'changed)
-                          (xar-err (cat "script or imported module sources kept changing during compilation ("
-                                        (str attempt) " attempts); refusing to cache a binary that does not match them")
-                                   1))
-                         (t (xar-err (vec-get-or sres 1 "cache compile error") 1)))))))))))))))
+             ((cache-dir (xar-resolve-cache-dir (get-or opts "cache-dir" nil) repo-root proc-env proc-st mnts)))
+             (let ((tool-id (xar-tool-identity cache-dir compiler cli (xar-cache-portable-p proc-env))))
+               (if (and (null tool-id) (not build-only))
+                 (xar-run-no-cache opts cli compiler lib-dirs)
+                 (let* ((tool-fp (if tool-id (at tool-id 0) nil))
+                        (tool-stamps (if tool-id (at tool-id 1) nil)))
+                   (if (null tool-fp)
+                     (xar-err "cannot identify the compiler and CLI binaries for the script cache" 1)
+                     (let* ((key (xar-compute-cache-key opts tool-fp src mods))
+                            (hit (xar-cache-check cache-dir key proc-st mnts)))
+                       (if (not (null hit))
+                         (let ((bin-path (cdr hit)))
+                           (if build-only
+                             (progn (print bin-path) 0)
+                             (xar-run-compiled bin-path script-path script-args)))
+                         (let ((diag (xar-entry-diagnostic script-path src mods t)))
+                           (if (not (null diag))
+                             (xar-err diag 1)
+                             (let ((sres (xar-cache-compile-store cache-dir key tool-stamps cli compiler lib-dirs opts script-path tool-fp src mods)))
+                               (cond
+                                 ((eq (vec-get-or sres 0 'sys-err) 'ok)
+                                  (let ((bin-path (vec-get-or sres 1 "")))
+                                    (if build-only
+                                      (progn (print bin-path) 0)
+                                      (xar-run-compiled bin-path script-path script-args))))
+                                 ((eq (vec-get-or sres 0 'sys-err) 'err)
+                                  (xar-report-compile-fail sres))
+                                 ((and (eq (vec-get-or sres 0 'sys-err) 'changed) (fx< attempt 3))
+                                  (xar-run-cached-try opts cli compiler lib-dirs repo-root proc-env proc-st mnts (fx+ attempt 1)))
+                                 ((eq (vec-get-or sres 0 'sys-err) 'changed)
+                                  (xar-err (cat "script, imported module sources or tools kept changing during compilation ("
+                                                (str attempt) " attempts); refusing to cache a binary that does not match them")
+                                           1))
+                                 (t (xar-err (vec-get-or sres 1 "cache compile error") 1)))))))))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; CLI Option Parsing, Capability Validation & Help Text
@@ -1042,7 +1033,7 @@
                    (if ok17 "file/ -> nil, dir/ -> dir" "trailing-slash mismatch")
                    st16)))
 
-;; Check tool discovery, dev:ino:ctime fingerprinting, ALIEN_SCRIPT_PATH sanitizing, and hostile shell envs.
+;; Check tool discovery, tool fingerprinting, ALIEN_SCRIPT_PATH sanitizing, and hostile shell envs.
 (def- xar-st-audit-env-checks ((self-exe str) (cli str) (compiler str) (base xar-StrList) (work str) (cache-dir str) (fast-script str) (st17 (vec i64))) -> (vec i64) (!io !fs !exec !try)
   (let* (;; Tool discovery (F3): Untrusted CWD ./build/ tool hijack & ./lib/ auto-detection blocked
          (f3-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; "
@@ -1065,7 +1056,7 @@
          (st18 (xar-st-record ok18 "no untrusted CWD ./build/ tool or ./lib/ fallback (F3)"
                               (if ok18 "CWD hijack & lib injection blocked" (cat "rc=" (xar-m-rc-str r18) " " (vec-get-or r18 2 "")))
                               st17))
-         ;; Tool fingerprints (F4): Same-size same-mtime compiler swap invalidates cache (dev:ino:ctime fingerprint)
+         ;; Tool fingerprints (F4): Same-size same-mtime compiler swap invalidates the default cache, because the full kernel stamp moves
          (f4-sh (cat "set -eu; " (xar-sh-portable-fns) "w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; "
                      "mkdir -p \"$w/fp/build\"; "
                      "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; "
@@ -1078,7 +1069,7 @@
                      "exit 0"))
          (r19 (xar-st-exec (list "/bin/sh" "-c" f4-sh "_" work self-exe cli compiler)))
          (ok19 (xar-m-rc0 r19))
-         (st19 (xar-st-record ok19 "compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)"
+         (st19 (xar-st-record ok19 "compiler kernel identity invalidates same-size swap (F4)"
                               (if ok19 "same-size/mtime swap caused cache miss" (cat "rc=" (xar-m-rc-str r19)))
                               st18))
          ;; Script path (F11): Stale inherited ALIEN_SCRIPT_PATH is unset when script realpath cannot be resolved
@@ -1688,7 +1679,353 @@
                    (if ok32 "valid records parsed; notflags/truncated/trailing garbage rejected" "fdinfo parser mismatch")
                    st31)))
 
-;; Execute the 32-check built-in self-test suite in an isolated temporary workspace.
+;; Deterministic version of the memo publication race, plus the stamp-only memo a default run writes. A record
+;; taken before a tool of the same size and mode replaces it must fail at the descriptor itself, then hash to nil
+;; and publish nothing, while a fresh record hashes and publishes normally. The CLI runs the same descriptor
+;; check before its digest can count, which check 33 exercises through an execute-only macro compiler.
+(def- xar-st-tool-memo-race-p ((work str)) -> bool (!fs !exec !try)
+  (let* ((dir (xar-path-join work "portable-race"))
+         (_m (xa-try (lambda () (sys-mkdir dir))))
+         (tool (xar-path-join dir "alien-compiler"))
+         (tmp (xar-path-join dir "replacement"))
+         (memo (xar-path-join dir ".tool-sha-test"))
+         (local-memo (xar-path-join dir ".tool-sha-local"))
+         (_a (xar-try-write-private "#!/bin/sh\nexec sibling-a \"$@\"\n" tool))
+         (sr (xar-stat-batch t (list tool)))
+         (_b (xar-try-write-private "#!/bin/sh\nexec sibling-b \"$@\"\n" tmp))
+         (_r (xa-try (lambda () (sys-rename tmp tool))))
+         (stale (if (car sr) (xar-hash-tool dir tool (nth 0 (cdr sr)) memo) 'no-stat))
+         (absent (null (xar-try-lstat memo)))
+         (sr2 (xar-stat-batch t (list tool)))
+         (good (if (car sr2) (xar-hash-tool dir tool (nth 0 (cdr sr2)) memo) nil))
+         (fd-stale (if (car sr) (xar-read-tool-fd tool (nth 0 (cdr sr))) 'no-stat))
+         (_l (xar-publish-tool-value dir local-memo (vec nil "7:8:9:10:11")))
+         (local (xar-read-tool-memo local-memo)))
+    (and (car sr) (car sr2) (null stale) (null fd-stale) absent good
+         (xar-hex64-p (at good 0)) (equal (at good 1) (at (nth 0 (cdr sr2)) 3))
+         (not (null (xar-try-lstat memo)))
+         local (null (at (at local 0) 0)) (equal (at (at local 0) 1) "7:8:9:10:11"))))
+
+;; The replaced-in-place half of self-test check 33, which runs in the default mode. The same wrapper bytes come
+;; back at the same path with the same size and mtime, but the folder is new, so only the inode and ctime inside
+;; the full kernel stamp can tell the entries apart. Neither cache may serve the old entry.
+(def- xar-st-portable-replaced-sh () -> str
+  (cat
+       "# A tool folder replaced in place, in the default mode. The old folder stays aside, so the new wrapper can't\n"
+       "# reuse its inode, and the sibling it starts now leaves a marker that proves the new tool really ran.\n"
+       "mkdir -p \"$R/D/tool\"\n"
+       "printf '%s\\n' '#!/bin/sh' 'exec \"$(dirname \"$0\")/real-compiler\" \"$@\"' > \"$R/D/tool/alien-compiler\"\n"
+       "cp -- \"$R/B/build/alien-compiler\" \"$R/D/tool/real-compiler\"; chmod 755 \"$R/D/tool/alien-compiler\"\n"
+       "touch -t 202001010000 \"$R/D/tool/alien-compiler\"; dino=$(st %i -- \"$R/D/tool/alien-compiler\")\n"
+       "bld \"$R/D/scripts\" \"$R/D/derived\" \"$R/B/build/alien\" \"$R/D/tool/alien-compiler\" \"$R/d.1.path\"\n"
+       "if [ \"$macro\" = 1 ]; then ALIEN_DERIVED_CACHE=\"$R/D/mderived\" \"$R/B/build/alien\" --compiler \"$R/D/tool/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/small.aln\" > \"$R/d.1.exp\" || die \"replaced folder expand before\"; fi\n"
+       "mv \"$R/D/tool\" \"$R/D/tool.old\"; mkdir -p \"$R/D/tool\"\n"
+       "cp -- \"$R/D/tool.old/alien-compiler\" \"$R/D/tool/alien-compiler\"\n"
+       "printf '#!/bin/sh\\n: > \"$(dirname \"$0\")/used\"\\nexec \"%s\" \"$@\"\\n' \"$R/B/build/alien-compiler\" > \"$R/D/tool/real-compiler\"\n"
+       "chmod 755 \"$R/D/tool/alien-compiler\" \"$R/D/tool/real-compiler\"; touch -t 202001010000 \"$R/D/tool/alien-compiler\"\n"
+       "cmp -s \"$R/D/tool.old/alien-compiler\" \"$R/D/tool/alien-compiler\" || die \"replaced compiler bytes moved\"\n"
+       "[ \"$(st %i -- \"$R/D/tool/alien-compiler\")\" != \"$dino\" ] || die \"replaced compiler kept its inode\"\n"
+       "bld \"$R/D/scripts\" \"$R/D/derived\" \"$R/B/build/alien\" \"$R/D/tool/alien-compiler\" \"$R/d.2.path\"\n"
+       "[ -f \"$R/D/tool/used\" ] || die \"replaced compiler folder never ran\"\n"
+       "[ \"$(cat \"$R/d.1.path\")\" != \"$(cat \"$R/d.2.path\")\" ] || die \"replaced compiler folder shared a script entry\"\n"
+       "if [ \"$macro\" = 1 ]; then rm -f \"$R/D/tool/used\"\n"
+       "  ALIEN_DERIVED_CACHE=\"$R/D/mderived\" \"$R/B/build/alien\" --compiler \"$R/D/tool/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/small.aln\" > \"$R/d.2.exp\" || die \"replaced folder expand after\"\n"
+       "  [ -f \"$R/D/tool/used\" ] || die \"replaced compiler folder never expanded\"\n"
+       "  [ \"$(count \"$R/D/mderived/macros\" '^prog_')\" = 4 ] || die \"replaced compiler folder shared a macro entry\"\n"
+       "  cmp -s \"$R/d.1.exp\" \"$R/d.2.exp\" || die \"replaced folder expansions differ\"; fi\n"
+       "# The CLI gets the same treatment, since the script key carries both tools.\n"
+       "mkdir -p \"$R/E/tool\"\n"
+       "printf '%s\\n' '#!/bin/sh' 'exec \"$(dirname \"$0\")/real-alien\" \"$@\"' > \"$R/E/tool/alien\"\n"
+       "cp -- \"$R/B/build/alien\" \"$R/E/tool/real-alien\"; chmod 755 \"$R/E/tool/alien\"\n"
+       "touch -t 202001010000 \"$R/E/tool/alien\"; eino=$(st %i -- \"$R/E/tool/alien\")\n"
+       "bld \"$R/E/scripts\" \"$R/E/derived\" \"$R/E/tool/alien\" \"$R/B/build/alien-compiler\" \"$R/e.1.path\"\n"
+       "mv \"$R/E/tool\" \"$R/E/tool.old\"; mkdir -p \"$R/E/tool\"; cp -- \"$R/E/tool.old/alien\" \"$R/E/tool/alien\"\n"
+       "printf '#!/bin/sh\\n: > \"$(dirname \"$0\")/used\"\\nexec \"%s\" \"$@\"\\n' \"$R/B/build/alien\" > \"$R/E/tool/real-alien\"\n"
+       "chmod 755 \"$R/E/tool/alien\" \"$R/E/tool/real-alien\"; touch -t 202001010000 \"$R/E/tool/alien\"\n"
+       "cmp -s \"$R/E/tool.old/alien\" \"$R/E/tool/alien\" || die \"replaced CLI bytes moved\"\n"
+       "[ \"$(st %i -- \"$R/E/tool/alien\")\" != \"$eino\" ] || die \"replaced CLI kept its inode\"\n"
+       "bld \"$R/E/scripts\" \"$R/E/derived\" \"$R/E/tool/alien\" \"$R/B/build/alien-compiler\" \"$R/e.2.path\"\n"
+       "[ -f \"$R/E/tool/used\" ] || die \"replaced CLI folder never ran\"\n"
+       "[ \"$(cat \"$R/e.1.path\")\" != \"$(cat \"$R/e.2.path\")\" ] || die \"replaced CLI folder shared a script entry\"\n"))
+
+;; The native-launcher half of self-test check 33: identical compiled launchers beside different siblings don't
+;; share either cache by default, and neither do the real tools copied the same way. Those real tools then hit one
+;; entry under the explicit opt-in, which is the caller stating that they start nothing beside them.
+(def- xar-st-portable-launcher-sh () -> str
+  (cat
+       "# A native launcher is why bytes alone cannot decide this: one compiled binary, copied byte for byte beside\n"
+       "# different siblings, starts whichever compiler or CLI sits next to it. By default both caches keep it local,\n"
+       "# and the real tools copied the same way stay apart too, until the caller opts in and says that they are standalone.\n"
+       "mkdir -p \"$R/N/X\" \"$R/N/Y\" \"$R/N/U\" \"$R/N/V\" \"$R/N/A\" \"$R/N/B\"\n"
+       "printf '%s\\n' '(def- last-slash ((s str) (i i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (at s i) 47) i) (t (last-slash s (fx- i 1)))))' '(def xa-cli-main () (!io !fs !exec !try)' '  (let* ((argv (sys-argv)) (self (car argv)) (i (last-slash self (fx- (len self) 1)))' '         (sib (cat (sub self 0 (fx+ i 1)) \"real-compiler\"))' '         (r (sys-exec (cons sib (cdr argv)) \"\")))' '    (progn (write-stdout (nth 1 r)) (sys-fd-write-bytes 2 (nth 2 r) 0 (len (nth 2 r)))' '           (if (fx< (nth 0 r) 0) (fx+ 128 (fx- 0 (nth 0 r))) (nth 0 r)))))' > \"$R/N/launcher.aln\"\n"
+       "ALIEN_DERIVED_CACHE=\"$R/N/derived0\" \"$R/B/build/alien\" --compiler \"$R/B/build/alien-compiler\" --file \"$R/N/launcher.aln\" --bin \"$R/N/launcher\" > \"$R/n.build\" || die \"native launcher did not compile\"\n"
+       "cp -- \"$R/N/launcher\" \"$R/N/X/alien-compiler\"; cp -- \"$R/N/launcher\" \"$R/N/Y/alien-compiler\"\n"
+       "cp -- \"$R/N/launcher\" \"$R/N/U/alien\"; cp -- \"$R/N/launcher\" \"$R/N/V/alien\"; chmod 755 \"$R/N/X/alien-compiler\" \"$R/N/Y/alien-compiler\" \"$R/N/U/alien\" \"$R/N/V/alien\"\n"
+       "cmp -s \"$R/N/X/alien-compiler\" \"$R/N/Y/alien-compiler\" || die \"native compiler launchers are not identical\"\n"
+       "cp -- \"$R/B/build/alien-compiler\" \"$R/N/X/real-compiler\"; cp -- \"$R/B/build/alien\" \"$R/N/U/real-compiler\"\n"
+       "printf '#!/bin/sh\\n: > \"$(dirname \"$0\")/used\"\\nexec \"%s\" \"$@\"\\n' \"$R/B/build/alien-compiler\" > \"$R/N/Y/real-compiler\"\n"
+       "printf '#!/bin/sh\\n: > \"$(dirname \"$0\")/used\"\\nexec \"%s\" \"$@\"\\n' \"$R/B/build/alien\" > \"$R/N/V/real-compiler\"; chmod 755 \"$R/N/Y/real-compiler\" \"$R/N/V/real-compiler\"\n"
+       "bld \"$R/N/scripts\" \"$R/N/derived\" \"$R/B/build/alien\" \"$R/N/X/alien-compiler\" \"$R/n.x.path\"\n"
+       "bld \"$R/N/scripts\" \"$R/N/derived\" \"$R/B/build/alien\" \"$R/N/Y/alien-compiler\" \"$R/n.y.path\"\n"
+       "[ -f \"$R/N/Y/used\" ] || die \"second native compiler launcher never ran\"\n"
+       "[ \"$(cat \"$R/n.x.path\")\" != \"$(cat \"$R/n.y.path\")\" ] || die \"native compiler launchers shared a script entry\"\n"
+       "if [ \"$macro\" = 1 ]; then rm -f \"$R/N/Y/used\"\n"
+       "  ALIEN_DERIVED_CACHE=\"$R/N/mderived\" \"$R/B/build/alien\" --compiler \"$R/N/X/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/small.aln\" > \"$R/n.x.exp\" || die \"native launcher expand X\"\n"
+       "  ALIEN_DERIVED_CACHE=\"$R/N/mderived\" \"$R/B/build/alien\" --compiler \"$R/N/Y/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/small.aln\" > \"$R/n.y.exp\" || die \"native launcher expand Y\"\n"
+       "  [ -f \"$R/N/Y/used\" ] || die \"second native compiler launcher never expanded\"\n"
+       "  [ \"$(count \"$R/N/mderived/macros\" '^prog_')\" = 4 ] || die \"native compiler launchers shared a macro entry\"\n"
+       "  cmp -s \"$R/n.x.exp\" \"$R/n.y.exp\" || die \"native launcher expansions differ\"; fi\n"
+       "bld \"$R/N/cliscripts\" \"$R/N/cliderived\" \"$R/N/U/alien\" \"$R/B/build/alien-compiler\" \"$R/n.u.path\"\n"
+       "bld \"$R/N/cliscripts\" \"$R/N/cliderived\" \"$R/N/V/alien\" \"$R/B/build/alien-compiler\" \"$R/n.v.path\"\n"
+       "[ -f \"$R/N/V/used\" ] || die \"second native CLI launcher never ran\"\n"
+       "[ \"$(cat \"$R/n.u.path\")\" != \"$(cat \"$R/n.v.path\")\" ] || die \"native CLI launchers shared a script entry\"\n"
+       "cp -- \"$R/B/build/alien\" \"$R/B/build/alien-compiler\" \"$R/N/A/\"; cp -- \"$R/B/build/alien\" \"$R/B/build/alien-compiler\" \"$R/N/B/\"\n"
+       "touch -t 202001010000 \"$R/N/A/alien\" \"$R/N/A/alien-compiler\"; touch -t 202103040506 \"$R/N/B/alien\" \"$R/N/B/alien-compiler\"\n"
+       "bld \"$R/N/realscripts\" \"$R/N/realderived\" \"$R/N/A/alien\" \"$R/N/A/alien-compiler\" \"$R/n.da.path\"\n"
+       "bld \"$R/N/realscripts\" \"$R/N/realderived\" \"$R/N/B/alien\" \"$R/N/B/alien-compiler\" \"$R/n.db.path\"\n"
+       "[ \"$(cat \"$R/n.da.path\")\" != \"$(cat \"$R/n.db.path\")\" ] || die \"real tools copied elsewhere shared an entry by default\"\n"
+       "(ALIEN_CACHE_PORTABLE=1; export ALIEN_CACHE_PORTABLE; bld \"$R/N/realscripts\" \"$R/N/realderived\" \"$R/N/A/alien\" \"$R/N/A/alien-compiler\" \"$R/n.a.path\") || die \"portable real tools A\"\n"
+       "nino=$(st %i -- \"$(cat \"$R/n.a.path\")\")\n"
+       "(ALIEN_CACHE_PORTABLE=1; export ALIEN_CACHE_PORTABLE; bld \"$R/N/realscripts\" \"$R/N/realderived\" \"$R/N/B/alien\" \"$R/N/B/alien-compiler\" \"$R/n.b.path\") || die \"portable real tools B\"\n"
+       "[ \"$(cat \"$R/n.a.path\")\" = \"$(cat \"$R/n.b.path\")\" ] && [ \"$(st %i -- \"$(cat \"$R/n.b.path\")\")\" = \"$nino\" ] || die \"portable real tools lost their content key\"\n"
+       "# Only the exact value 1 opts in, so 0 lands back on the default local entry for the same tools.\n"
+       "(ALIEN_CACHE_PORTABLE=0; export ALIEN_CACHE_PORTABLE; bld \"$R/N/realscripts\" \"$R/N/realderived\" \"$R/N/B/alien\" \"$R/N/B/alien-compiler\" \"$R/n.z.path\") || die \"portable=0 real tools\"\n"
+       "[ \"$(cat \"$R/n.z.path\")\" = \"$(cat \"$R/n.db.path\")\" ] || die \"ALIEN_CACHE_PORTABLE=0 did not stay local\"\n"))
+
+;; The unhashable-tool half of self-test check 33: under the opt-in, the local stat key serves sequential and concurrent
+;; `--build-only` runs without ever pruning a program a caller still holds.
+(def- xar-st-portable-unhashable-sh () -> str
+  (cat
+       "# An execute-only compiler can't be hashed, so portable mode returns it to the local path-and-stat key. Twenty\n"
+       "# eight concurrent --build-only runs must all succeed and leave every program they returned standing on disk, which\n"
+       "# a capped namespace could not promise. A changed tool state then derives a fresh entry without losing the old one.\n"
+       "mkdir -p \"$R/X/build\" \"$R/X/src\"; cp -- \"$R/B/build/alien\" \"$R/B/build/alien-compiler\" \"$R/B/build/alien-run\" \"$R/X/build/\"\n"
+       "touch -t 202103040506 \"$R/X/build/alien-compiler\"; chmod 111 \"$R/X/build/alien-compiler\"\n"
+       "out=$(ALIEN_DERIVED_CACHE=\"$R/X/derived\" \"$R/X/build/alien-run\" --lib-dir \"$R/B/src/lib\" --cache-dir \"$R/X/scripts\" \"$R/B/src/s1.aln\") || die \"execute-only compiler run\"\n"
+       "[ \"$out\" = \"s1=43\" ] || die \"execute-only compiler printed $out\"\n"
+       "ALIEN_DERIVED_CACHE=\"$R/X/derived\" \"$R/X/build/alien-run\" --lib-dir \"$R/B/src/lib\" --cache-dir \"$R/X/scripts\" --build-only \"$R/B/src/s1.aln\" > \"$R/x.s1.path\" || die \"execute-only build-only\"\n"
+       "xino=$(st %i -- \"$(cat \"$R/x.s1.path\")\")\n"
+       "ALIEN_DERIVED_CACHE=\"$R/X/derived\" \"$R/X/build/alien-run\" --lib-dir \"$R/B/src/lib\" --cache-dir \"$R/X/scripts\" --build-only \"$R/B/src/s1.aln\" > \"$R/x.s2.path\" || die \"execute-only warm build-only\"\n"
+       "[ \"$(cat \"$R/x.s1.path\")\" = \"$(cat \"$R/x.s2.path\")\" ] && [ \"$(st %i -- \"$(cat \"$R/x.s2.path\")\")\" = \"$xino\" ] || die \"execute-only entry did not hit under its stat key\"\n"
+       "for i in $(seq 1 28); do printf '(def xa-cli-main () !io (print %s) 0)\\n' \"$i\" > \"$R/X/src/t$i.aln\"; done\n"
+       "for i in $(seq 1 20); do ALIEN_DERIVED_CACHE=\"$R/X/derived\" \"$R/X/build/alien-run\" --lib-dir \"$R/B/src/lib\" --cache-dir \"$R/X/scripts\" --no-typecheck --build-only \"$R/X/src/t$i.aln\" > \"$R/x.$i.path\" || die \"execute-only build-only $i\"; done\n"
+       "for i in $(seq 21 28); do (ALIEN_DERIVED_CACHE=\"$R/X/derived\" \"$R/X/build/alien-run\" --lib-dir \"$R/B/src/lib\" --cache-dir \"$R/X/scripts\" --no-typecheck --build-only \"$R/X/src/t$i.aln\" > \"$R/x.$i.path\" 2> \"$R/x.$i.err\"; printf %s \"$?\" > \"$R/x.$i.rc\") & done; wait\n"
+       "for i in $(seq 21 28); do [ \"$(cat \"$R/x.$i.rc\")\" = 0 ] || die \"concurrent execute-only build $i: $(cat \"$R/x.$i.err\")\"; done\n"
+       ": > \"$R/x.paths\"; for i in $(seq 1 28); do p=$(cat \"$R/x.$i.path\"); [ -x \"$p\" ] || die \"execute-only program $i was pruned away\"; [ \"$(\"$p\")\" = \"$i\" ] || die \"execute-only program $i printed the wrong value\"; printf '%s\\n' \"$p\" >> \"$R/x.paths\"; done\n"
+       "[ \"$(sort -u \"$R/x.paths\" | wc -l | tr -d ' ')\" = 28 ] || die \"execute-only scripts did not get one entry each\"\n"
+       "[ -x \"$(cat \"$R/x.s1.path\")\" ] || die \"execute-only growth pruned an older program\"\n"
+       "# The macro cache falls back the same way, rather than staying unused: the CLI can't open the compiler\n"
+       "# through its descriptor check, so both expansions take one local entry.\n"
+       "if [ \"$macro\" = 1 ]; then\n"
+       "  ALIEN_DERIVED_CACHE=\"$R/X/mderived\" \"$R/B/build/alien\" --compiler \"$R/X/build/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/B/src/s1.aln\" > \"$R/x.1.exp\" || die \"execute-only macro expand\"\n"
+       "  [ \"$(count \"$R/X/mderived/macros\" '^prog_')\" = 2 ] || die \"execute-only macro cache stayed unused\"\n"
+       "  ALIEN_DERIVED_CACHE=\"$R/X/mderived\" \"$R/B/build/alien\" --compiler \"$R/X/build/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/B/src/s1.aln\" > \"$R/x.2.exp\" || die \"execute-only macro re-expand\"\n"
+       "  [ \"$(count \"$R/X/mderived/macros\" '^prog_')\" = 2 ] || die \"execute-only macro entry did not hit\"\n"
+       "  cmp -s \"$R/x.1.exp\" \"$R/x.2.exp\" || die \"execute-only expansions differ\"; fi\n"
+       "chmod 755 \"$R/X/build/alien-compiler\"; flip_tool \"$R/X/build/alien-compiler\" z; touch -t 202103040506 \"$R/X/build/alien-compiler\"; chmod 111 \"$R/X/build/alien-compiler\"\n"
+       "ALIEN_DERIVED_CACHE=\"$R/X/derived\" \"$R/X/build/alien-run\" --lib-dir \"$R/B/src/lib\" --cache-dir \"$R/X/scripts\" --no-typecheck --build-only \"$R/X/src/t1.aln\" > \"$R/x.again.path\" || die \"changed execute-only compiler build\"\n"
+       "[ \"$(cat \"$R/x.again.path\")\" != \"$(cat \"$R/x.1.path\")\" ] || die \"changed execute-only compiler reused its stat key\"\n"
+       "[ -x \"$(cat \"$R/x.1.path\")\" ] && [ \"$(\"$(cat \"$R/x.again.path\")\")\" = 1 ] || die \"changed execute-only compiler lost a program\"\n"))
+
+;; The adversarial half of self-test check 33, kept apart so both definitions stay readable. It covers a repaired
+;; owner sentinel, hard-linked and edited memos, identical compiler and CLI wrappers in different directories for
+;; both caches, tool folders replaced in place, a compiler that swaps itself mid-compile, and a flipped --cli byte.
+(def- xar-st-portable-extra-sh () -> str
+  (cat
+       "# Adversarial half, on a small macro script. B holds the flipped compiler and the tagged CLI.\n"
+       "printf '%s\\n' '(defmacro bump (x) `(+ ,x 1))' '(def xa-cli-main () !io (print (bump 41)) 0)' > \"$R/small.aln\"\n"
+       "bld() { ALIEN_DERIVED_CACHE=\"$2\" \"$R/B/build/alien-run\" --cli \"$3\" --compiler \"$4\" --lib-dir \"$R/B/src/lib\" --cache-dir \"$1\" --build-only \"$R/small.aln\" > \"$5\" || die \"build $5\"; }\n"
+       "memo1() { for f in \"$1\"/.tool-sha-*; do printf %s \"$f\"; return; done; }\n"
+       "flip_memo() { c=$(dd if=\"$1\" bs=1 skip=0 count=1 2>/dev/null); if [ \"$c\" = 0 ]; then n=1; else n=0; fi; printf %s \"$n\" | dd of=\"$1\" bs=1 seek=0 conv=notrunc 2>/dev/null; }\n"
+       "# A sentinel restored from another uid is repaired before any memo is written, and the entry it guards still hits.\n"
+       "# A hard-linked memo is then rejected outright, while a cleanly edited one visibly moves the key, which proves the\n"
+       "# warm path really reads memos instead of quietly re-hashing the tools.\n"
+       "bld \"$R/G/scripts\" \"$R/G/derived\" \"$R/B/build/alien\" \"$R/B/build/alien-compiler\" \"$R/g.1.path\"\n"
+       "gino=$(st %i -- \"$(cat \"$R/g.1.path\")\"); me=$(id -u); fake=$(printf %s \"$me\" | tr 0123456789 9999999999); if [ \"$fake\" = \"$me\" ]; then fake=$(printf %s \"$me\" | tr 0123456789 1111111111); fi\n"
+       "[ \"${#fake}\" = \"${#me}\" ] && [ \"$fake\" != \"$me\" ] || die \"fake uid does not test sentinel content\"\n"
+       "printf '%s\\n' \"$fake\" > \"$R/G/scripts/.alien-run-v2-owner\"; chmod 600 \"$R/G/scripts/.alien-run-v2-owner\"\n"
+       "bld \"$R/G/scripts\" \"$R/G/derived\" \"$R/B/build/alien\" \"$R/B/build/alien-compiler\" \"$R/g.2.path\"\n"
+       "[ \"$(cat \"$R/G/scripts/.alien-run-v2-owner\")\" = \"$(id -u)\" ] || die \"foreign sentinel was not repaired\"\n"
+       "[ \"$(cat \"$R/g.1.path\")\" = \"$(cat \"$R/g.2.path\")\" ] && [ \"$(st %i -- \"$(cat \"$R/g.2.path\")\")\" = \"$gino\" ] || die \"sentinel repair lost the restored entry\"\n"
+       "{ printf %s \"$(id -u)\"; printf '\\000'; } > \"$R/G/scripts/.alien-run-v2-owner\"; chmod 600 \"$R/G/scripts/.alien-run-v2-owner\"\n"
+       "bld \"$R/G/scripts\" \"$R/G/derived\" \"$R/B/build/alien\" \"$R/B/build/alien-compiler\" \"$R/g.nul.path\"\n"
+       "printf '%s\\n' \"$(id -u)\" > \"$R/g.owner\"; cmp -s \"$R/g.owner\" \"$R/G/scripts/.alien-run-v2-owner\" || die \"trailing NUL sentinel was not repaired\"\n"
+       "[ \"$(cat \"$R/g.1.path\")\" = \"$(cat \"$R/g.nul.path\")\" ] && [ \"$(st %i -- \"$(cat \"$R/g.nul.path\")\")\" = \"$gino\" ] || die \"NUL sentinel repair lost the restored entry\"\n"
+       "m=$(memo1 \"$R/G/scripts\"); ln -- \"$m\" \"$R/g-memo-link\"; flip_memo \"$m\"\n"
+       "bld \"$R/G/scripts\" \"$R/G/derived\" \"$R/B/build/alien\" \"$R/B/build/alien-compiler\" \"$R/g.3.path\"\n"
+       "[ \"$(cat \"$R/g.1.path\")\" = \"$(cat \"$R/g.3.path\")\" ] || die \"hard-linked memo was trusted\"\n"
+       "m=$(memo1 \"$R/G/scripts\"); [ \"$(st %h -- \"$m\")\" = 1 ] || die \"hashing did not replace the linked memo\"; flip_memo \"$m\"\n"
+       "bld \"$R/G/scripts\" \"$R/G/derived\" \"$R/B/build/alien\" \"$R/B/build/alien-compiler\" \"$R/g.4.path\"\n"
+       "[ \"$(cat \"$R/g.1.path\")\" != \"$(cat \"$R/g.4.path\")\" ] || die \"memo reads are not observable in the key\"\n"
+       "[ \"$(\"$(cat \"$R/g.4.path\")\")\" = 42 ] || die \"memo-keyed binary printed the wrong value\"\n"
+       "# Everything below runs without the opt-in, which is the mode that has to stay sound for any tool at all.\n"
+       "unset ALIEN_CACHE_PORTABLE\n"
+       "# Identical wrapper bytes in two directories start different siblings, so neither cache may share their entries.\n"
+       "# The marker sibling proves the second tool really ran, and the CLI gets the same treatment as the compiler.\n"
+       "mkdir -p \"$R/W/X\" \"$R/W/Y\" \"$R/W/U\" \"$R/W/V\"\n"
+       "printf '%s\\n' '#!/bin/sh' 'exec \"$(dirname \"$0\")/real-compiler\" \"$@\"' > \"$R/W/X/alien-compiler\"\n"
+       "cp -- \"$R/W/X/alien-compiler\" \"$R/W/Y/alien-compiler\"; chmod 755 \"$R/W/X/alien-compiler\" \"$R/W/Y/alien-compiler\"\n"
+       "cp -- \"$R/B/build/alien-compiler\" \"$R/W/X/real-compiler\"\n"
+       "printf '#!/bin/sh\\n: > \"$(dirname \"$0\")/used\"\\nexec \"%s\" \"$@\"\\n' \"$R/B/build/alien-compiler\" > \"$R/W/Y/real-compiler\"; chmod 755 \"$R/W/Y/real-compiler\"\n"
+       "cmp -s \"$R/W/X/alien-compiler\" \"$R/W/Y/alien-compiler\" || die \"compiler wrappers are not identical\"\n"
+       "bld \"$R/W/scripts\" \"$R/W/derived\" \"$R/B/build/alien\" \"$R/W/X/alien-compiler\" \"$R/w.x.path\"\n"
+       "bld \"$R/W/scripts\" \"$R/W/derived\" \"$R/B/build/alien\" \"$R/W/Y/alien-compiler\" \"$R/w.y.path\"\n"
+       "[ -f \"$R/W/Y/used\" ] || die \"second compiler wrapper never ran\"\n"
+       "[ \"$(cat \"$R/w.x.path\")\" != \"$(cat \"$R/w.y.path\")\" ] || die \"compiler wrappers shared a script entry\"\n"
+       "if [ \"$macro\" = 1 ]; then rm -f \"$R/W/Y/used\"\n"
+       "  ALIEN_DERIVED_CACHE=\"$R/W/mderived\" \"$R/B/build/alien\" --compiler \"$R/W/X/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/small.aln\" > \"$R/w.x.exp\" || die \"wrapper expand X\"\n"
+       "  ALIEN_DERIVED_CACHE=\"$R/W/mderived\" \"$R/B/build/alien\" --compiler \"$R/W/Y/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/small.aln\" > \"$R/w.y.exp\" || die \"wrapper expand Y\"\n"
+       "  [ -f \"$R/W/Y/used\" ] || die \"second compiler wrapper never expanded\"\n"
+       "  [ \"$(count \"$R/W/mderived/macros\" '^prog_')\" = 4 ] || die \"compiler wrappers shared a macro entry\"\n"
+       "  cmp -s \"$R/w.x.exp\" \"$R/w.y.exp\" || die \"wrapper expansions differ\"; fi\n"
+       "printf '%s\\n' '#!/bin/sh' 'exec \"$(dirname \"$0\")/real-alien\" \"$@\"' > \"$R/W/U/alien\"\n"
+       "cp -- \"$R/W/U/alien\" \"$R/W/V/alien\"; chmod 755 \"$R/W/U/alien\" \"$R/W/V/alien\"; cp -- \"$R/B/build/alien\" \"$R/W/U/real-alien\"\n"
+       "printf '#!/bin/sh\\n: > \"$(dirname \"$0\")/used\"\\nexec \"%s\" \"$@\"\\n' \"$R/B/build/alien\" > \"$R/W/V/real-alien\"; chmod 755 \"$R/W/V/real-alien\"\n"
+       "bld \"$R/W/cliscripts\" \"$R/W/cliderived\" \"$R/W/U/alien\" \"$R/B/build/alien-compiler\" \"$R/w.u.path\"\n"
+       "bld \"$R/W/cliscripts\" \"$R/W/cliderived\" \"$R/W/V/alien\" \"$R/B/build/alien-compiler\" \"$R/w.v.path\"\n"
+       "[ -f \"$R/W/V/used\" ] || die \"second CLI wrapper never ran\"\n"
+       "[ \"$(cat \"$R/w.u.path\")\" != \"$(cat \"$R/w.v.path\")\" ] || die \"CLI wrappers shared a script entry\"\n"
+       (xar-st-portable-replaced-sh)
+       "# A compiler that replaces itself mid-compile must not cache its result under the identity it started with. The retry\n"
+       "# publishes exactly one entry, and the next run hits that entry, which the wrong identity could never have produced.\n"
+       "mkdir -p \"$R/S\"\n"
+       "printf '%s\\n' '#!/bin/sh' '# version two' 'exec \"$(dirname \"$0\")/real-compiler\" \"$@\"' > \"$R/S/wrapper-v2\"\n"
+       "printf '%s\\n' '#!/bin/sh' 'd=$(dirname \"$0\")' 'if [ -f \"$d/armed\" ]; then rm -f \"$d/armed\"; cp \"$d/wrapper-v2\" \"$d/.tmp.wrapper\"; chmod 755 \"$d/.tmp.wrapper\"; mv -f \"$d/.tmp.wrapper\" \"$0\"; fi' 'exec \"$d/real-compiler\" \"$@\"' > \"$R/S/alien-compiler\"\n"
+       "printf '#!/bin/sh\\nexec \"%s\" \"$@\"\\n' \"$R/B/build/alien-compiler\" > \"$R/S/real-compiler\"\n"
+       "chmod 755 \"$R/S/alien-compiler\" \"$R/S/real-compiler\" \"$R/S/wrapper-v2\"; : > \"$R/S/armed\"\n"
+       "bld \"$R/S/scripts\" \"$R/S/derived\" \"$R/B/build/alien\" \"$R/S/alien-compiler\" \"$R/s.1.path\"\n"
+       "[ ! -f \"$R/S/armed\" ] || die \"mid-compile swap never fired\"\n"
+       "cmp -s \"$R/S/alien-compiler\" \"$R/S/wrapper-v2\" || die \"compiler did not swap itself\"\n"
+       "[ \"$(count \"$R/S/scripts\" '^script-')\" = 2 ] || die \"swapped compiler cached under the wrong identity\"\n"
+       "sino=$(st %i -- \"$(cat \"$R/s.1.path\")\")\n"
+       "bld \"$R/S/scripts\" \"$R/S/derived\" \"$R/B/build/alien\" \"$R/S/alien-compiler\" \"$R/s.2.path\"\n"
+       "[ \"$(cat \"$R/s.1.path\")\" = \"$(cat \"$R/s.2.path\")\" ] && [ \"$(st %i -- \"$(cat \"$R/s.2.path\")\")\" = \"$sino\" ] || die \"swapped compiler entry does not hit under its own identity\"\n"
+       "[ \"$(\"$(cat \"$R/s.2.path\")\")\" = 42 ] || die \"swapped compiler binary printed the wrong value\"\n"
+       "# One flipped byte of the --cli binary, same size and mtime, invalidates the script key on its own.\n"
+       "mkdir -p \"$R/C/build\"; cp -- \"$R/B/build/alien\" \"$R/B/build/alien-compiler\" \"$R/C/build/\"\n"
+       "touch -t 202103040506 \"$R/C/build/alien\" \"$R/C/build/alien-compiler\"\n"
+       "bld \"$R/C/scripts\" \"$R/C/derived\" \"$R/C/build/alien\" \"$R/C/build/alien-compiler\" \"$R/c.1.path\"\n"
+       "flip_tool \"$R/C/build/alien\" b; touch -t 202103040506 \"$R/C/build/alien\"\n"
+       "bld \"$R/C/scripts\" \"$R/C/derived\" \"$R/C/build/alien\" \"$R/C/build/alien-compiler\" \"$R/c.2.path\"\n"
+       "[ \"$(cat \"$R/c.1.path\")\" != \"$(cat \"$R/c.2.path\")\" ] || die \"one-byte CLI change reused a stale key\"\n"
+       "[ \"$(count \"$R/C/scripts\" '^script-')\" = 4 ] || die \"CLI change did not publish a fresh entry\"\n"
+       "[ \"$(\"$(cat \"$R/c.2.path\")\")\" = 42 ] || die \"CLI change binary printed the wrong value\"\n"
+       (xar-st-portable-launcher-sh)))
+
+;; Run self-test check 33: simulate a second CI runner, which unpacks byte-identical tools at a new path with new
+;; inodes and timestamps before restoring both caches from a tar, with `ALIEN_CACHE_PORTABLE=1` stated by the
+;; caller. Script and macro entries must all hit, and the check then proves the other side of that bargain: one
+;; flipped compiler byte or one byte in a transitive leaf misses every entry at once, corruption compiles cold and
+;; repairs itself, eight cold runs racing one key publish one verified entry, and a compiler that cannot be read
+;; returns to the local stat key without ever losing a program. xar-st-portable-extra-sh adds the adversarial half,
+;; whose launcher cases run without the opt-in: shell and native launchers beside different siblings, tool folders
+;; replaced in place at the same path, a mid-compile swap, memo and sentinel tampering, and a flipped CLI byte.
+;; On macOS
+;; the macro cache is inactive, so its assertions skip while expansions still run, and
+;; native tools change by ad-hoc re-signing under a same-length identifier rather than by breaking their signature.
+(def- xar-st-run-portable-checks ((self-exe str) (cli str) (compiler str) (work str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
+  (let* ((sh (cat (xar-sh-portable-fns)
+                     "set -eu\n"
+                     "unset NO_CACHE ALIEN_NO_MACRO_CACHE ALIEN_NO_DERIVED_CACHE ALIEN_SCRIPT_NO_CACHE ALIEN_MACRO_CACHE ALIEN_MOD_CACHE ALIEN_SCRIPT_CACHE ALIEN_DERIVED_CACHE ALIEN_CACHE_PORTABLE\n"
+                     "# The runner simulation owns these tools and knows that they are standalone, so it states the opt-in.\n"
+                     "ALIEN_CACHE_PORTABLE=1; export ALIEN_CACHE_PORTABLE\n"
+                     "R=\"$1/portable\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"\n"
+                     "die() { printf 'portable cache: %s\\n' \"$1\" >&2; exit 1; }\n"
+                     "snap() { : > \"$3\"; ls \"$1\" | grep -E \"$2\" | sort | while IFS= read -r f; do\n"
+                     "  printf '%s %s %s\\n' \"$f\" \"$(st %i -- \"$1/$f\")\" \"$(sha256_ < \"$1/$f\" | cut -d' ' -f1)\" >> \"$3\"; done; }\n"
+                     "names() { cut -d' ' -f1,3 \"$1\" > \"$2\"; }\n"
+                     "lines() { n=$(wc -l < \"$1\" | tr -d ' '); [ \"$n\" -eq \"$2\" ] || die \"$3: $n files, want $2\"; }\n"
+                     "run3() { for n in 1 2 3; do\n"
+                     "  ALIEN_DERIVED_CACHE=\"$1/derived\" \"$1/build/alien-run\" --lib-dir \"$1/src/lib\" --cache-dir \"$1/.build_cache/scripts\" --build-only \"$1/src/s$n.aln\" > \"$R/$2.$n.path\" || die \"alien-run $2 s$n\"\n"
+                     "  \"$(cat \"$R/$2.$n.path\")\" > \"$R/$2.$n.out\" || die \"cached binary $2 s$n\"; done; }\n"
+                     "exp3() { for n in 1 2 3; do\n"
+                     "  ALIEN_DERIVED_CACHE=\"$1/derived\" \"$1/build/alien\" --compiler \"$1/build/alien-compiler\" --expand-macros --lib-dir \"$1/src/lib\" --file \"$1/src/s$n.aln\" > \"$R/$2.$n.exp\" || die \"expand $2 s$n\"; done; }\n"
+                     "keysame() { for n in 1 2 3; do [ \"$(basename \"$(cat \"$R/$1.$n.path\")\")\" = \"$(basename \"$(cat \"$R/$2.$n.path\")\")\" ] || die \"$3: s$n key changed\"; done; }\n"
+                     "keydiff() { for n in 1 2 3; do [ \"$(basename \"$(cat \"$R/$1.$n.path\")\")\" != \"$(basename \"$(cat \"$R/$2.$n.path\")\")\" ] || die \"$3: s$n reused a stale key\"; done; }\n"
+                     "outs() { for n in 1 2 3; do [ \"$(cat \"$R/$1.$n.out\")\" = \"s$n=$(($2 + n))\" ] || die \"$1 s$n printed $(cat \"$R/$1.$n.out\")\"; done; }\n"
+                     "same3() { for n in 1 2 3; do cmp -s \"$R/$1.$n.$3\" \"$R/$2.$n.$3\" || die \"$4: s$n differs\"; done; }\n"
+                     "macro=1; if xp_bsd; then macro=0; fi; signed=0; if xp_bsd && command -v codesign >/dev/null 2>&1; then signed=1; fi\n"
+                     "msnap() { if [ \"$macro\" = 1 ]; then snap \"$1\" '^prog_' \"$2\"; else : > \"$2\"; fi; }\n"
+                     "mlines() { if [ \"$macro\" = 1 ]; then lines \"$1\" \"$2\" \"$3\"; fi; }\n"
+                     "mcmp() { if [ \"$macro\" = 1 ]; then cmp -s \"$1\" \"$2\" || die \"$3\"; fi; }\n"
+                     "count() { ls \"$1\" | grep -E \"$2\" | wc -l | tr -d ' '; }\n"
+                     "sign_tool() { codesign -f -s - -i \"alien.cache.test.$2\" --preserve-metadata=entitlements,flags,runtime \"$1\" 2>/dev/null || codesign -f -s - -i \"alien.cache.test.$2\" \"$1\" >/dev/null 2>&1 || die \"codesign $1\"; }\n"
+                     "tag_tool() { if [ \"$signed\" = 1 ]; then sign_tool \"$1\" \"$2\"; else printf %s \"$2\" >> \"$1\"; fi; }\n"
+                     "flip_tool() { if [ \"$signed\" = 1 ]; then sign_tool \"$1\" \"$2\"; else sz=$(st %s -- \"$1\"); printf %s \"$2\" | dd of=\"$1\" bs=1 seek=$((sz - 1)) conv=notrunc 2>/dev/null; fi; }\n"
+                     "mkdir -p \"$R/A/build\" \"$R/A/src/lib/ab\" \"$R/A/derived\" \"$R/B/build\"\n"
+                     "cp -- \"$self\" \"$R/A/build/alien-run\"; cp -- \"$cli\" \"$R/A/build/alien\"; cp -- \"$comp\" \"$R/A/build/alien-compiler\"\n"
+                     "chmod 755 \"$R/A/build/alien\" \"$R/A/build/alien-compiler\" \"$R/A/build/alien-run\"; tag_tool \"$R/A/build/alien-compiler\" a; tag_tool \"$R/A/build/alien\" a\n"
+                     "touch -t 202001010000 \"$R/A/build/alien\" \"$R/A/build/alien-compiler\" \"$R/A/build/alien-run\"\n"
+                     "printf '%s\\n' '(module ab.leaf (export leaf) (def leaf () 1))' > \"$R/A/src/lib/ab/leaf.aln\"\n"
+                     "printf '%s\\n' '(module ab (export ab-val) (import ab.leaf) (def ab-val () (+ (leaf) 40)))' > \"$R/A/src/lib/ab.aln\"\n"
+                     "for n in 1 2 3; do printf '(import ab)\\n(defmacro bump (x) `(+ ,x %s))\\n(def xa-cli-main () !io (print (cat \"s%s=\" (str (bump (ab-val))))) 0)\\n' \"$n\" \"$n\" > \"$R/A/src/s$n.aln\"; done\n"
+                     "run3 \"$R/A\" a; outs a 41; exp3 \"$R/A\" a\n"
+                     "snap \"$R/A/.build_cache/scripts\" '^script-' \"$R/a.scripts\"; msnap \"$R/A/derived/macros\" \"$R/a.macros\"\n"
+                     "lines \"$R/a.scripts\" 6 \"cold script cache\"; mlines \"$R/a.macros\" 6 \"cold macro cache\"\n"
+                     "# A second runner: the same tool bytes unpacked elsewhere, plus a tar restore of both caches.\n"
+                     "cp -- \"$R/A/build/alien\" \"$R/A/build/alien-compiler\" \"$R/A/build/alien-run\" \"$R/B/build/\"\n"
+                     "touch -t 202103040506 \"$R/B/build/alien\" \"$R/B/build/alien-compiler\" \"$R/B/build/alien-run\"\n"
+                     "cp -r \"$R/A/src\" \"$R/B/src\"; (cd \"$R/A\" && tar cf - .build_cache derived) | (cd \"$R/B\" && tar xf -)\n"
+                     "[ \"$(st %i -- \"$R/A/build/alien-compiler\")\" != \"$(st %i -- \"$R/B/build/alien-compiler\")\" ] || die \"compiler inode did not move\"\n"
+                     "[ \"$(st %Y -- \"$R/A/build/alien-compiler\")\" != \"$(st %Y -- \"$R/B/build/alien-compiler\")\" ] || die \"compiler mtime did not move\"\n"
+                     "[ \"$(sha256_ < \"$R/A/build/alien-compiler\")\" = \"$(sha256_ < \"$R/B/build/alien-compiler\")\" ] || die \"compiler bytes moved\"\n"
+                     "snap \"$R/B/.build_cache/scripts\" '^script-' \"$R/b0.scripts\"; msnap \"$R/B/derived/macros\" \"$R/b0.macros\"\n"
+                     "run3 \"$R/B\" b; keysame a b \"cross-runner script cache\"; outs b 41; same3 a b out \"cross-runner results\"\n"
+                     "snap \"$R/B/.build_cache/scripts\" '^script-' \"$R/b1.scripts\"\n"
+                     "cmp -s \"$R/b0.scripts\" \"$R/b1.scripts\" || die \"cross-runner script entries were republished\"\n"
+                     "names \"$R/a.scripts\" \"$R/a.names\"; names \"$R/b1.scripts\" \"$R/b.names\"; cmp -s \"$R/a.names\" \"$R/b.names\" || die \"warm binaries differ from cold\"\n"
+                     "exp3 \"$R/B\" b; same3 a b exp \"cross-runner expansions\"\n"
+                     "msnap \"$R/B/derived/macros\" \"$R/b1.macros\"; mcmp \"$R/b0.macros\" \"$R/b1.macros\" \"cross-runner macro entries were republished\"\n"
+                     "# One flipped compiler byte (a fresh ad-hoc signature on macOS), same size, with the mtime put back:\n"
+                     "# sub-second ctime still moves, so every entry must miss at once.\n"
+                     "flip_tool \"$R/B/build/alien-compiler\" b\n"
+                     "touch -t 202103040506 \"$R/B/build/alien-compiler\"\n"
+                     "run3 \"$R/B\" c; keydiff b c \"one-byte compiler change\"; outs c 41\n"
+                     "snap \"$R/B/.build_cache/scripts\" '^script-' \"$R/c.scripts\"; lines \"$R/c.scripts\" 12 \"compiler change script cache\"\n"
+                     "exp3 \"$R/B\" c; same3 b c exp \"compiler change expansions\"\n"
+                     "msnap \"$R/B/derived/macros\" \"$R/c.macros\"; mlines \"$R/c.macros\" 12 \"compiler change macro cache\"\n"
+                     "# One byte in a transitively imported leaf, same size: again a total miss, with the new values.\n"
+                     "printf '%s\\n' '(module ab.leaf (export leaf) (def leaf () 2))' > \"$R/B/src/lib/ab/leaf.aln\"\n"
+                     "run3 \"$R/B\" d; keydiff c d \"one-byte leaf change\"; outs d 42\n"
+                     "exp3 \"$R/B\" d; msnap \"$R/B/derived/macros\" \"$R/d.macros\"; mlines \"$R/d.macros\" 18 \"leaf change macro cache\"\n"
+                     "# Corruption falls back to a cold compile and repairs the entry under the same key.\n"
+                     "entry=$(cat \"$R/d.1.path\"); ino=$(st %i -- \"$entry\"); printf X >> \"$entry\"\n"
+                     "ALIEN_DERIVED_CACHE=\"$R/B/derived\" \"$R/B/build/alien-run\" --lib-dir \"$R/B/src/lib\" --cache-dir \"$R/B/.build_cache/scripts\" --build-only \"$R/B/src/s1.aln\" > \"$R/e.1.path\" || die \"corrupt script entry\"\n"
+                     "[ \"$(cat \"$R/e.1.path\")\" = \"$entry\" ] || die \"corruption changed the script key\"\n"
+                     "[ \"$(st %i -- \"$entry\")\" != \"$ino\" ] || die \"corrupt script entry was served\"\n"
+                     "[ \"$(\"$entry\")\" = \"s1=43\" ] || die \"repaired script entry printed the wrong value\"\n"
+                     "mkdir -p \"$R/M\"; if [ \"$macro\" = 1 ]; then\n"
+                     "ALIEN_DERIVED_CACHE=\"$R/M/derived\" \"$R/B/build/alien\" --compiler \"$R/B/build/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/B/src/s1.aln\" > \"$R/m.1\" || die \"macro corruption setup\"\n"
+                     "prog=$(ls \"$R/M/derived/macros\" | grep -E '^prog_.*\\.aln$'); good=$(sha256_ < \"$R/M/derived/macros/$prog\")\n"
+                     "printf 'garbage\\n' > \"$R/M/derived/macros/$prog\"\n"
+                     "ALIEN_DERIVED_CACHE=\"$R/M/derived\" \"$R/B/build/alien\" --compiler \"$R/B/build/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/B/src/s1.aln\" > \"$R/m.2\" || die \"corrupt macro entry\"\n"
+                     "cmp -s \"$R/m.1\" \"$R/m.2\" || die \"corrupt macro entry was served\"\n"
+                     "[ \"$(sha256_ < \"$R/M/derived/macros/$prog\")\" = \"$good\" ] || die \"macro entry did not self-heal\"; fi\n"
+                     "# Eight cold runs racing one script key and one macro key publish one verified entry each.\n"
+                     "mkdir -p \"$R/P\"\n"
+                     "for i in 1 2 3 4 5 6 7 8; do (ALIEN_DERIVED_CACHE=\"$R/P/derived\" \"$R/B/build/alien-run\" --lib-dir \"$R/B/src/lib\" --cache-dir \"$R/P/scripts\" --build-only \"$R/B/src/s2.aln\" > \"$R/p.$i.path\" 2> \"$R/p.$i.err\"; printf '%s' \"$?\" > \"$R/p.$i.rc\") & done; wait\n"
+                     "for i in 1 2 3 4 5 6 7 8; do [ \"$(cat \"$R/p.$i.rc\")\" = 0 ] || die \"parallel alien-run $i: $(cat \"$R/p.$i.err\")\"\n"
+                     "  cmp -s \"$R/p.1.path\" \"$R/p.$i.path\" || die \"parallel alien-run $i named another entry\"; done\n"
+                     "snap \"$R/P/scripts\" '^script-' \"$R/p.scripts\"; lines \"$R/p.scripts\" 2 \"parallel script cache\"\n"
+                     "[ -z \"$(ls -a \"$R/P/scripts\" | grep '^\\.tmp\\.')\" ] || die \"parallel script cache left staging behind\"\n"
+                     "[ \"$(\"$(cat \"$R/p.1.path\")\")\" = \"s2=44\" ] || die \"parallel script entry printed the wrong value\"\n"
+                     "for i in 1 2 3 4 5 6 7 8; do (ALIEN_DERIVED_CACHE=\"$R/P/mderived\" \"$R/B/build/alien\" --compiler \"$R/B/build/alien-compiler\" --expand-macros --lib-dir \"$R/B/src/lib\" --file \"$R/B/src/s3.aln\" > \"$R/q.$i.exp\" 2> \"$R/q.$i.err\"; printf '%s' \"$?\" > \"$R/q.$i.rc\") & done; wait\n"
+                     "for i in 1 2 3 4 5 6 7 8; do [ \"$(cat \"$R/q.$i.rc\")\" = 0 ] || die \"parallel expand $i: $(cat \"$R/q.$i.err\")\"\n"
+                     "  cmp -s \"$R/q.1.exp\" \"$R/q.$i.exp\" || die \"parallel expand $i differs\"; done\n"
+                     "msnap \"$R/P/mderived/macros\" \"$R/q.macros\"; mlines \"$R/q.macros\" 2 \"parallel macro cache\"\n"
+                     "if [ \"$macro\" = 1 ] && [ -n \"$(ls -a \"$R/P/mderived/macros\" | grep '^\\.tmp\\.')\" ]; then die \"parallel macro cache left staging behind\"; fi\n"
+                     (xar-st-portable-unhashable-sh)
+                     (xar-st-portable-extra-sh)
+                     "printf 'portable-ok\\n'\n"))
+         (r (xar-st-exec (list "/bin/sh" "-c" sh "_" work self-exe cli compiler)))
+         (ok (and (xar-st-tool-memo-race-p work) (xar-m-ok-out r "portable-ok\n"))))
+    (xar-st-record ok "restored script and macro caches hit on a fresh runner, and one changed byte misses them all"
+                   (if ok
+                     "3/3 script and 3/3 macro hits after re-unpack under the opt-in; by default launchers and replaced folders stay local, 28 execute-only programs survive, and swaps, tampering, corruption and races fail closed"
+                     (cat "rc=" (xar-m-rc-str r) " " (vec-get-or r 2 "") (vec-get-or r 1 "")))
+                   st0)))
+
+;; Execute the 33-check built-in self-test suite in an isolated temporary workspace.
 (def xar-run-self-test ((opts xar-Opts) (self-exe str) (self-dir str) (mnts any)) -> i64 (!io !fs !exec !try)
   (xar-let-ok-with (e (xar-err e 1))
     ((cli (xar-resolve-tool (get-or opts "cli" nil) self-dir (list "alien") "alien CLI" "--cli" mnts))
@@ -1701,9 +2038,11 @@
            (cli-abs (if (not (null cli-rp)) cli-rp cli))
            (comp-abs (if (not (null comp-rp)) comp-rp compiler))
            (raw-base (xar-st-base-cmd self-exe cli-abs comp-abs gc-size))
-           (base (if (equal (xar-getenv proc-env "ALIEN_SCRIPT_NO_CACHE") "1")
-                   (append (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_NO_CACHE") raw-base)
-                   raw-base))
+           ;; Check 33 sets the opt-in for its own children, so an ambient value must not reach the other checks.
+           (base (append (if (equal (xar-getenv proc-env "ALIEN_SCRIPT_NO_CACHE") "1")
+                           (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_NO_CACHE" "-u" "ALIEN_CACHE_PORTABLE")
+                           (list "/usr/bin/env" "-u" "ALIEN_CACHE_PORTABLE"))
+                         raw-base))
            (lib-dir (xar-path-join work "lib"))
            (sub-dir (xar-path-join lib-dir "sub"))
            (cache-dir (xar-path-join work "cache"))
@@ -1739,7 +2078,7 @@
                (st23 (xar-st-run-audit-checks self-exe cli-abs comp-abs base work cache-dir (xar-path-join work "fast_hello.aln") st15s))
                (st30 (xar-st-run-snapshot-checks cli-abs base work
                        (xar-st-run-libcache-checks cli-abs base work (xar-st-run-entry-checks cli-abs base work st23))))
-               (st-final (xar-st-run-io-checks base work cache-dir st30)))
+               (st-final (xar-st-run-portable-checks self-exe cli-abs comp-abs work (xar-st-run-io-checks base work cache-dir st30))))
           (xar-rm-temp-dir work)
           (print (cat "alien-run self-test: " (str (vec-get-or st-final 0 0)) " passed, " (str (vec-get-or st-final 1 1)) " failed"))
           (if (fx= (vec-get-or st-final 1 1) 0) 0 1))))))
