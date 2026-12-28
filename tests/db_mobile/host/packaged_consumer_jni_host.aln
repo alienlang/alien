@@ -1,0 +1,647 @@
+;;; tests/db_mobile/host/packaged_consumer_jni_host.aln -- Mock JVM and mock database core for adm_jni.c.
+;;;
+;;; Builds the JNI function table in foreign memory from ffi-callback entries and exports every adm_* function that the
+;;; bridge calls, so packaged_consumer_jni_driver.aln can drive the compiled entry points without a JVM. The bridge is
+;;; compiled with its heap, slot-op and wipe calls renamed to the jm_* exports below, which count them, inject
+;;; allocation failures and inspect buffers. Built with --lib, so the entries also run on foreign threads.
+(module host.packaged_consumer_jni_host
+  (import host.packaged_consumer_jni_abi :as abi)
+  (export boot! g s! add! word-p off die env cs keep! scratch str-block free-kept! ints longs bytes byte-list
+          fill-bytes! like empty-bytes arr-len arr-len! arr-data i32-at i32-at! i64-at i64-at! text all-zero? key-probe! key-zeroed? m-del m-slen call-loss lock!
+          unlock! wake! wait! wipe-ops! op-count ops-sum unpins end-shell)
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+  (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
+  (extern-c c-strcmp "strcmp" ((a c-ptr) (b c-ptr)) -> i32)
+  (extern-c c-exit "_exit" ((rc i32)) -> void)
+  (extern-c mu-init "pthread_mutex_init" ((m c-ptr) (a c-ptr)) -> i32)
+  (extern-c mu-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c mu-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c cv-init "pthread_cond_init" ((c c-ptr) (a c-ptr)) -> i32)
+  (extern-c cv-wait "pthread_cond_wait" ((c c-ptr) (m c-ptr)) -> i32)
+  (extern-c cv-wake "pthread_cond_broadcast" ((c c-ptr)) -> i32)
+  (extern-c ctx-set "sdkb_ctx_ptr_set" ((p i64)) -> i64)
+  (extern-c ctx "sdkb_ctx_ptr_get" () -> i64)
+  (extern-c leaf-slot-op "adm_jni_s_slot_op"
+            ((b c-ptr) (l i64) (op i64) (a0 i64) (a1 i64) (io c-ptr)) -> i64)
+  (extern-c leaf-wipe "adm_jni_s_wipe" ((p c-ptr) (n i64)) -> i64)
+  (extern-c leaf-wipe-inputs "adm_jni_s_wipe_inputs" ((plan i64) (p c-ptr) (n i64) (k c-ptr) (kn i64)) -> i64)
+  (extern-c j-shell-destroy "Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy"
+            ((e c-ptr) (c c-ptr) (h i64)) -> i32)
+
+  ;; ---- State block ----
+
+  ;; Names of the 64-bit state words, in order from offset 0. The inject-* words arm one fault each:
+  ;; - inject-newba: 1 raises after allocating, 2 returns NULL.
+  ;; - inject-gbreg: the n-th GetByteArrayRegion raises instead of copying, or after copying with gbreg-copy-first.
+  ;; - inject-sireg: 1 raises on a successful three-int write, 2 on any write.
+  (def- words () -> (list sym)
+    '(exc inject-sireg inject-newba inject-sbreg inject-slreg inject-gbreg gbreg-copy-first gbreg-calls pending-calls
+      newba-calls del-calls live-arrays utflen-calls utfreg-calls forbid-region expected-root alen-fault watch reads
+      destroy-name key-probe key-n key-seen key-last-zero seal-req seal-req-len late-wipe
+      seal-src seal-copies seal-frees seal-dirty seal-wipes random-wipes random-dst last-rw last-mmap last-verify
+      last-segfmt last-set-segfmt last-defs-len total-cancel last-dbh probe-shell probe-locked
+      mapped-override live-shells live-dbs seal-calls open-sealed-calls seal-sync-len seal-group seal-min-gen sync-i32
+      sync-x sync-y ckpt-entered oom-size oom-hits resp-mallocs live-mallocs live-pins kept
+      sh st fl sp req defs))
+
+  ;; Stop the process with one exact code. Callbacks can't raise through C, so faults end here.
+  (def die ((rc i64)) -> i64 !ffi (progn (c-exit rc) rc))
+
+  ;; Byte offset of a state word. An unknown name is a bug in the driver.
+  (def- off-in ((ws (list sym)) (w sym) (o i64)) -> i64 !ffi
+    (cond ((null ws) (die 125)) ((eq (car ws) w) o) (t (off-in (cdr ws) w (fx+ o 8)))))
+
+  ;; Read or write a state word, or add to one and return its new value.
+  (def g ((w sym)) -> i64 !ffi (ffi-read-i64-fx (ctx) (off-in (words) w 0)))
+  (def s! ((w sym) (v int)) -> i64 !ffi (progn (ffi-write-i64 (ctx) (off-in (words) w 0) v) 0))
+  (def add! ((w sym) (n i64)) -> i64 !ffi (let ((v (fx+ (g w) n))) (s! w v) v))
+
+  ;; Address of a state word.
+  (def word-p ((w sym)) -> int !ffi (off (off-in (words) w 0)))
+
+  ;; Fixed areas behind the words.
+  (def off ((o i64)) -> int !ffi (ffi-ptr-add (ctx) o))
+  (def- ops-p () -> int !ffi (off 1024))
+  (def- unpins-p () -> int !ffi (off 1280))
+  (def env () -> int !ffi (off 1312))
+  (def- table-p () -> int !ffi (off 1328))
+  (def- mu () -> int !ffi (off 1536))
+  (def- cv () -> int !ffi (off 1664))
+  (def- tmp () -> int !ffi (off 1792))
+  (def- key-p () -> int !ffi (off 1808))
+  (def- kept-p () -> int !ffi (off 4096))
+  (def- kept-cap () -> i64 7680)
+
+  ;; ---- Memory ----
+
+  ;; Free p at the end of the run. Until then a stale pointer reads its last contents instead of a reused block.
+  (def keep! ((p int)) -> int !ffi
+    (let ((k (g 'kept)))
+      (if (or (= p 0) (fx>= k (kept-cap))) (die 125) (ffi-write-ptr (kept-p) (fx* 8 k) p))
+      (s! 'kept (fx+ k 1))
+      p))
+
+  ;; Free the kept blocks from index i on.
+  (def- free-from ((i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0 (progn (c-free (ffi-read-ptr (kept-p) (fx* 8 i))) (free-from (fx+ i 1) n))))
+  (def free-kept! () -> i64 !ffi (progn (free-from 0 (g 'kept)) (s! 'kept 0)))
+
+  ;; Zeroed block of n bytes for the rest of the run, sized exactly so AddressSanitizer guards both ends.
+  (def scratch ((n i64)) -> int !ffi (keep! (c-calloc 1 (if (fx= n 0) 1 n))))
+
+  ;; Zeroed block for a mock jstring of up to n bytes with its NUL. kind-of needs the low four address bits of a string
+  ;; to be zero, and some allocators align blocks below 16 bytes to 8 only.
+  (def str-block ((n i64)) -> int !ffi (scratch (if (fx< n 16) 16 n)))
+
+  ;; C copy of s, NUL-terminated. Mock jstrings are pointers to modified UTF-8.
+  (def cs ((s str)) -> int !ffi
+    (let ((p (str-block (fx+ (len s) 1)))) (if (equal s "") p (progn (ffi-write-bytes p (len s) s) p))))
+
+  ;; Read or write element i of an int or long buffer.
+  (def i32-at ((p int) (i i64)) -> i64 !ffi (ffi-read-i32 p (fx* 4 i)))
+  (def i32-at! ((p int) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 p (fx* 4 i) v) v))
+  (def i64-at ((p int) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* 8 i)))
+  (def i64-at! ((p int) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p (fx* 8 i) v) v))
+
+  ;; Store through a pointer that C supplied. libc's memcpy lets AddressSanitizer check the destination.
+  (def- put32! ((p int) (v i64)) -> i64 !ffi (progn (ffi-write-i32 (tmp) 0 v) (c-memcpy p (tmp) 4) v))
+  (def- put64! ((p int) (v int)) -> i64 !ffi (progn (ffi-write-i64 (tmp) 0 v) (c-memcpy p (tmp) 8) 0))
+
+  ;; Text at p, up to 4 KiB, or "" for NULL.
+  (def text ((p int)) -> str !ffi (or (ffi-read-cstr p 8192) ""))
+
+  ;; True when n bytes at p are zero. libc's memcmp lets AddressSanitizer check the span.
+  (def all-zero? ((p int) (n i64)) -> bool !ffi
+    (or (fx<= n 0) (and (fx= (ffi-read-u8 p 0) 0) (fx= (c-memcmp p (ffi-ptr-add p 1) (fx- n 1)) 0))))
+
+  ;; ---- Java arrays: a record with an i32 length at 0 and a data pointer at 8 ----
+
+  ;; Element size of an array reference, or 0 for a string. The bridge passes references through jobject, which is
+  ;; void *, so a compiler can't tell those apart. A reference to an array of k-byte elements is therefore the address of
+  ;; its record plus k.
+  (def- kind-of ((r int)) -> i64 (if (fixnump r) (fxand r 15) 0))
+
+  ;; The reference r, when it is an array of k-byte elements or, for k 0, a string. JNI would misread any other one.
+  (def- of-kind ((r int) (k i64)) -> int !ffi (if (and (not (= r 0)) (fx= (kind-of r) k)) r (die 201)))
+
+  ;; Record behind an array reference.
+  (def- record ((r int)) -> int !ffi (if (or (= r 0) (fx= (kind-of r) 0)) (die 201) (- r (kind-of r))))
+  (def arr-len ((r int)) -> i64 !ffi (ffi-read-i32 (record r) 0))
+  (def arr-len! ((r int) (n i64)) -> i64 !ffi (progn (ffi-write-i32 (record r) 0 n) n))
+  (def arr-data ((r int)) -> int !ffi (ffi-read-ptr (record r) 8))
+
+  ;; Reference to an array of n k-byte elements over a data block, with its record at a.
+  (def- array-at ((a int) (k i64) (n i64) (data int)) -> int !ffi
+    (progn (ffi-write-i32 a 0 n) (ffi-write-ptr a 8 data) (ffi-ptr-add a k)))
+  (def- array ((k i64) (n i64) (data int)) -> int !ffi (array-at (scratch 16) k n data))
+
+  ;; Array of the same type and data as r that claims n elements, and a byte[] that claims n over no data.
+  (def like ((r int) (n i64)) -> int !ffi (array (kind-of r) n (arr-data r)))
+  (def empty-bytes ((n i64)) -> int !ffi (array 1 n 0))
+
+  ;; Store vs from element i on.
+  (def fill-bytes! ((p int) (i i64) (vs (list i64))) -> int !ffi
+    (if (null vs) p (progn (ffi-write-u8 p i (car vs)) (fill-bytes! p (fx+ i 1) (cdr vs)))))
+  (def- fill-ints! ((p int) (i i64) (vs (list i64))) -> int !ffi
+    (if (null vs) p (progn (i32-at! p i (car vs)) (fill-ints! p (fx+ i 1) (cdr vs)))))
+  (def- fill-longs! ((p int) (i i64) (vs (list i64))) -> int !ffi
+    (if (null vs) p (progn (i64-at! p i (car vs)) (fill-longs! p (fx+ i 1) (cdr vs)))))
+
+  ;; An int[], a long[], and a byte[] filled with one value or holding given ones.
+  (def ints ((vs (list i64))) -> int !ffi (array 4 (len vs) (fill-ints! (scratch (fx* 4 (len vs))) 0 vs)))
+  (def longs ((vs (list i64))) -> int !ffi (array 8 (len vs) (fill-longs! (scratch (fx* 8 (len vs))) 0 vs)))
+  (def bytes ((n i64) (v i64)) -> int !ffi (let ((p (scratch n))) (c-memset p v n) (array 1 n p)))
+  (def byte-list ((vs (list i64))) -> int !ffi (array 1 (len vs) (fill-bytes! (scratch (len vs)) 0 vs)))
+
+  ;; ---- Locking for the thread cases ----
+
+  (def lock! () -> i64 !ffi (mu-lock (mu)))
+  (def unlock! () -> i64 !ffi (mu-unlock (mu)))
+  (def wake! () -> i64 !ffi (cv-wake (cv)))
+
+  ;; Under the lock, wait until the word at p is nonzero.
+  (def wait! ((p int)) -> i64 !ffi (if (fx= (ffi-read-i64-fx p 0) 0) (progn (cv-wait (cv) (mu)) (wait! p)) 0))
+
+  ;; ---- Wipe probes ----
+
+  ;; Copy target and source bytes of probed key k.
+  (def- key-dst ((k i64)) -> int !ffi (ffi-read-ptr (key-p) (fx* 16 k)))
+  (def- key-src ((k i64)) -> int !ffi (ffi-read-ptr (key-p) (fx+ (fx* 16 k) 8)))
+
+  ;; True when every probed key buffer from k on is zero.
+  (def- keys-zero? ((k i64)) -> bool !ffi
+    (or (fx>= k (g 'key-n)) (and (all-zero? (key-dst k) 32) (keys-zero? (fx+ k 1)))))
+
+  ;; True when a probed buffer from k on holds its key. The bridge leaves a buffer uninitialized until its copy, so
+  ;; nonzero bytes alone would prove nothing.
+  (def- key-held? ((k i64)) -> bool !ffi
+    (and (fx< k (g 'key-n)) (or (fx= (c-memcmp (key-dst k) (key-src k) 32) 0) (key-held? (fx+ k 1)))))
+
+  ;; Arm the key probe: GetByteArrayRegion records each 32-byte copy, and each ExceptionCheck samples whether a target
+  ;; holds its key and whether all of them are zero. The last sample follows the bridge's wipe.
+  (def key-probe! () -> i64 !ffi (progn (s! 'key-probe 1) (s! 'key-n 0) (s! 'key-seen 0) (s! 'key-last-zero 0)))
+
+  ;; Disarm it. True when n buffers were copy targets, held key bytes iff seen is 1, and were all zero at the end.
+  (def key-zeroed? ((n i64) (seen i64)) -> bool !ffi
+    (progn (s! 'key-probe 0) (and (fx= (g 'key-n) n) (fx= (g 'key-seen) seen) (fx= (g 'key-last-zero) 1))))
+
+  ;; NewByteArray, DB publish, callback registration and the request free must each see the probed keys and the tracked
+  ;; plaintext request already zeroed.
+  (def- boundary! () -> i64 !ffi
+    (progn
+      (if (and (fx= (g 'key-probe) 1) (not (keys-zero? 0))) (s! 'late-wipe 1) 0)
+      (if (and (not (fx= (g 'seal-req) 0)) (not (all-zero? (g 'seal-req) (g 'seal-req-len)))) (s! 'late-wipe 1) 0)))
+
+  ;; ---- JNI table entries ----
+
+  ;; Count, and reject, a call that JNI forbids while an exception is pending.
+  (def- pending? () -> bool !ffi (if (fx= (g 'exc) 0) nil (progn (add! 'pending-calls 1) t)))
+
+  ;; Raise when the word is armed, and disarm it.
+  (def- raise-once? ((w sym)) -> bool !ffi (if (fx= (g w) 0) nil (progn (s! w 0) (s! 'exc 1) t)))
+
+  (def m-exc ((e int)) -> bool !ffi
+    (progn
+      e
+      (if (fx= (g 'key-probe) 0) 0
+        (progn (if (key-held? 0) (s! 'key-seen 1) 0) (s! 'key-last-zero (if (keys-zero? 0) 1 0))))
+      (not (fx= (g 'exc) 0))))
+
+  ;; DeleteLocalRef frees the array. It is legal with an exception pending.
+  (def m-del ((e int) (r int)) -> i64 !ffi
+    (progn
+      e
+      (add! 'del-calls 1)
+      (if (= r 0) 0 (progn (add! 'live-arrays -1) (c-free (arr-data r)) (c-free (record r)) 0))))
+
+  ;; UTF-16 length of a C string: one lead byte per unit, even in a surrogate pair.
+  (def- units ((p int) (i i64) (n i64)) -> i64 !ffi
+    (let ((b (ffi-read-u8 p i)))
+      (if (fx= b 0) n (units p (fx+ i 1) (if (fx= (fxand b 192) 128) n (fx+ n 1))))))
+  (def m-slen ((e int) (s int)) -> i64 !ffi (progn e (if (pending?) 0 (units (of-kind s 0) 0 0))))
+  (def m-utflen ((e int) (s int)) -> i64 !ffi (progn e (add! 'utflen-calls 1) (if (pending?) 0 (c-strlen (of-kind s 0)))))
+
+  ;; GetStringUTFRegion. The bridge asks for whole strings only, and never for one that its bounds refused.
+  (def m-sreg ((e int) (s int) (st i64) (n i64) (buf int)) -> i64 !ffi
+    (if (pending?) 0
+      (progn
+        (add! 'utfreg-calls 1)
+        (if (= s (g 'forbid-region)) (die 111) 0)
+        (if (and (fx= st 0) (fx= n (m-slen e s))) 0 (die 110))
+        (c-memcpy buf (of-kind s 0) (c-strlen s))
+        0)))
+
+  ;; GetArrayLength. A string must never reach it.
+  (def m-alen ((e int) (a int)) -> i64 !ffi
+    (if (pending?) 0
+      (progn
+        e
+        (if (= a (g 'destroy-name)) (die 13) 0)
+        (if (= a (g 'watch)) (add! 'reads 1) 0)
+        (if (= a (g 'alen-fault)) (s! 'exc 1) 0)
+        (arr-len a))))
+
+  ;; GetByteArrayRegion. The bridge copies whole arrays only.
+  (def m-gbreg ((e int) (a int) (st i64) (n i64) (buf int)) -> i64 !ffi
+    (if (pending?) 0
+      (progn
+        e
+        (if (or (= (of-kind a 1) 0) (not (fx= st 0)) (not (fx= n (arr-len a))) (= (arr-data a) 0)) (die 71) 0)
+        (add! 'gbreg-calls 1)
+        (if (= a (g 'seal-src)) (progn (s! 'seal-req buf) (s! 'seal-req-len n) (add! 'seal-copies 1)) 0)
+        (let ((k (g 'key-n)))
+          (if (and (fx= (g 'key-probe) 1) (fx= n 32) (fx< k 3))
+            (progn
+              (ffi-write-ptr (key-p) (fx* 16 k) buf)
+              (ffi-write-ptr (key-p) (fx+ (fx* 16 k) 8) (arr-data a))
+              (s! 'key-n (fx+ k 1)))
+            0))
+        (let* ((armed (fx> (g 'inject-gbreg) 0)) (raise (and armed (fx= (add! 'inject-gbreg -1) 0))))
+          (if (or (not raise) (fx= (g 'gbreg-copy-first) 1)) (progn (c-memcpy buf (arr-data a) n) 0) 0)
+          (if raise (s! 'exc 1) 0)))))
+
+  (def m-newba ((e int) (n i64)) -> int !ffi
+    (if (pending?) 0
+      (let ((inject (g 'inject-newba)))
+        e
+        (add! 'newba-calls 1)
+        (boundary!)
+        (s! 'inject-newba 0)
+        (if (fx= inject 2) 0
+          (let ((a (c-calloc 1 16)))
+            (if (fx= inject 1) (s! 'exc 1) 0)
+            (add! 'live-arrays 1)
+            (array-at a 1 n (c-calloc 1 (if (fx> n 0) n 1))))))))
+
+  ;; Copy n elements of sz bytes into array a, which must have such elements, from element st on.
+  (def- set-region ((a int) (st i64) (n i64) (sz i64) (buf int)) -> i64 !ffi
+    (progn (c-memcpy (ffi-ptr-add (arr-data (of-kind a sz)) (fx* st sz)) buf (fx* n sz)) 0))
+  (def m-sbreg ((e int) (a int) (st i64) (n i64) (buf int)) -> i64 !ffi
+    (progn e (if (or (pending?) (raise-once? 'inject-sbreg)) 0 (set-region a st n 1 buf))))
+  (def m-slreg ((e int) (a int) (st i64) (n i64) (buf int)) -> i64 !ffi
+    (progn e (if (or (pending?) (raise-once? 'inject-slreg)) 0 (set-region a st n 8 buf))))
+  (def m-sireg ((e int) (a int) (st i64) (n i64) (buf int)) -> i64 !ffi
+    (progn
+      e
+      (if (or (pending?)
+              (and (or (fx= (g 'inject-sireg) 2) (and (fx= n 3) (fx= (i32-at buf 0) 0))) (raise-once? 'inject-sireg)))
+        0
+        (set-region a st n 4 buf))))
+
+  ;; Install one function in the table under its JNI name.
+  (def- slot! ((name str) (fn int)) -> i64 !ffi (progn (ffi-write-ptr (table-p) (abi/slot-off name) fn) 0))
+
+  ;; Allocate the state block and point its JNIEnv at a table of these entries.
+  (def boot! () -> i64 !ffi
+    (progn
+      (ctx-set (c-calloc 1 65536))
+      (mu-init (mu) 0)
+      (cv-init (cv) 0)
+      (ffi-write-ptr (env) 0 (table-p))
+      (slot! "ExceptionCheck" (ffi-callback m-exc ((e c-ptr)) -> bool))
+      (slot! "DeleteLocalRef" (ffi-callback m-del ((e c-ptr) (r c-ptr)) -> void))
+      (slot! "GetStringLength" (ffi-callback m-slen ((e c-ptr) (s c-ptr)) -> i32))
+      (slot! "GetStringUTFLength" (ffi-callback m-utflen ((e c-ptr) (s c-ptr)) -> i32))
+      (slot! "GetStringUTFRegion"
+             (ffi-callback m-sreg ((e c-ptr) (s c-ptr) (st i32) (n i32) (b c-ptr)) -> void))
+      (slot! "GetArrayLength" (ffi-callback m-alen ((e c-ptr) (a c-ptr)) -> i32))
+      (slot! "GetByteArrayRegion"
+             (ffi-callback m-gbreg ((e c-ptr) (a c-ptr) (st i32) (n i32) (b c-ptr)) -> void))
+      (slot! "NewByteArray" (ffi-callback m-newba ((e c-ptr) (n i32)) -> c-ptr))
+      (slot! "SetByteArrayRegion"
+             (ffi-callback m-sbreg ((e c-ptr) (a c-ptr) (st i32) (n i32) (b c-ptr)) -> void))
+      (slot! "SetIntArrayRegion"
+             (ffi-callback m-sireg ((e c-ptr) (a c-ptr) (st i32) (n i32) (b c-ptr)) -> void))
+      (slot! "SetLongArrayRegion"
+             (ffi-callback m-slreg ((e c-ptr) (a c-ptr) (st i32) (n i32) (b c-ptr)) -> void))))
+
+  ;; ---- Heap, slot-op and wipe calls of adm_jni.c ----
+
+  ;; malloc that fails requests of the armed size and counts the 4 MiB response buffers.
+  (def jm-malloc ((n int)) -> int !ffi
+    (if (and (not (fx= (g 'oom-size) 0)) (= n (g 'oom-size)))
+      (progn (add! 'oom-hits 1) 0)
+      (progn (if (= n 4194304) (add! 'resp-mallocs 1) 0) (add! 'live-mallocs 1) (c-malloc n))))
+
+  ;; free that checks the tracked plaintext request was wiped first.
+  (def jm-free ((p int)) -> i64 !ffi
+    (if (= p 0) 0
+      (progn
+        (if (= p (g 'seal-req))
+          (progn
+            (if (all-zero? p (g 'seal-req-len)) 0 (s! 'seal-dirty 1))
+            (add! 'seal-frees 1)
+            (s! 'seal-req 0))
+          0)
+        (add! 'live-mallocs -1)
+        (c-free p)
+        0)))
+
+  ;; Add one to word i of a counter table.
+  (def- tick! ((p int) (i i64)) -> i64 !ffi (i64-at! p i (fx+ (i64-at p i) 1)))
+
+  ;; Slot op of the real leaf, counted under the bridge's mutex. Op 5 pins a shell, 6 pins a DB, 7 unpins and 3
+  ;; publishes. An unpin's four words are handle, pointer, response and is_shell. A successful publish consumes its
+  ;; shell pin, and every unpin call, even a no-op one, must drop a live pin.
+  (def jm-slot-op ((b int) (l int) (op i64) (a0 int) (a1 int) (io int)) -> int !ffi
+    (let* ((unpin (and (= op 7) (not (= io 0)))) (live (and unpin (not (= (ffi-read-ptr io 8) 0))))
+           (shell (and live (not (= (ffi-read-ptr io 24) 0)))))
+      (tick! (ops-p) (fxand op 31))
+      (if (= op 3) (boundary!) 0)
+      (if (= op 7) (tick! (unpins-p) (cond (shell 1) (live 2) (t 0))) 0)
+      (let ((r (leaf-slot-op b l op a0 a1 io)))
+        (if (and (or (= op 5) (= op 6)) (= r 0)) (add! 'live-pins 1) 0)
+        (if (or (= op 7) (and (= op 3) (not (= r 0)))) (add! 'live-pins -1) 0)
+        r)))
+
+  ;; Count the real input wipes of the tracked request.
+  (def jm-wipe-inputs ((plan int) (p int) (n int) (k int) (kn int)) -> int !ffi
+    (let ((cleared (leaf-wipe-inputs plan p n k kn)))
+      (if (and (not (= p 0)) (= p (g 'seal-req)) (= cleared n) (> n 0)) (add! 'seal-wipes 1) 0)
+      cleared))
+
+  ;; Inspect the whole random scratch while its caller still owns it.
+  (def jm-wipe ((p int) (n int)) -> int !ffi
+    (let ((cleared (leaf-wipe p n)))
+      (if (and (not (= p 0)) (= p (g 'random-dst)))
+        (progn
+          (if (and (= n 4096) (= cleared n) (all-zero? p 4096)) (add! 'random-wipes 1) 0)
+          (s! 'random-dst 0))
+        0)
+      cleared))
+
+  (export-c "jm_malloc" jm-malloc ((n u64)) -> c-ptr)
+  (export-c "jm_free" jm-free ((p c-ptr)) -> void)
+  (export-c "jm_slot_op" jm-slot-op ((b c-ptr) (l i64) (op i64) (a0 i64) (a1 i64) (io c-ptr)) -> i64)
+  (export-c "jm_wipe" jm-wipe ((p c-ptr) (n i64)) -> i64)
+  (export-c "jm_wipe_inputs" jm-wipe-inputs ((plan i64) (p c-ptr) (n i64) (k c-ptr) (kn i64)) -> i64)
+
+  ;; Slot-op counters: reset, one op, their sum, and unpins as 0 no-op, 1 live shell, 2 live DB.
+  (def wipe-ops! () -> i64 !ffi (progn (c-memset (ops-p) 0 280) 0))
+  (def op-count ((op i64)) -> i64 !ffi (i64-at (ops-p) op))
+  (def- sum-ops ((i i64) (acc i64)) -> i64 !ffi (if (fx= i 32) acc (sum-ops (fx+ i 1) (fx+ acc (op-count i)))))
+  (def ops-sum () -> i64 !ffi (sum-ops 0 0))
+  (def unpins ((kind i64)) -> i64 !ffi (i64-at (unpins-p) kind))
+
+  ;; ---- Mock core: shells ----
+
+  ;; Every mock core function checks its handle here first. A closed shell or DB keeps its block until the end of the
+  ;; run, so its second use reads the cleared alive word at 0 and ends the process. A shell's mmap switch is at 8.
+  (def- live? ((p int)) -> bool !ffi
+    (cond ((= p 0) nil) ((fx= (i64-at p 0) 1) t) (t (progn (dead-handle) nil))))
+
+  ;; The sync-open leaf traps on a closed handle. The smoke test compiles it to call jm_dead then.
+  (def dead-handle () -> i64 !ffi (die 200))
+  (export-c "jm_dead" dead-handle () -> void)
+
+  ;; First 4 response bytes and their length.
+  (def- reply! ((r int) (rl int) (s str)) -> i64 !ffi
+    (progn (ffi-write-bytes (tmp) 8 s) (c-memcpy r (tmp) 4) (put64! rl 4) 0))
+
+  (def core-shell-create ((cfg int) (out int)) -> i64 !ffi
+    (let ((root (if (= cfg 0) 0 (ffi-read-ptr cfg 0))))
+      (cond ((or (= root 0) (= out 0)) (abi/st-bad-arg))
+            ((and (not (fx= (g 'expected-root) 0)) (not (fx= (c-strcmp root (g 'expected-root)) 0))) (abi/st-bad-arg))
+            ((equal (text root) "/no-shell") (abi/st-ok))
+            ((equal (text root) "/core-error") (abi/st-locked))
+            (t (let ((s (scratch 16)))
+                 (i64-at! s 0 1) (i64-at! s 1 1)
+                 (put64! out s)
+                 (add! 'live-shells 1)
+                 (abi/st-ok))))))
+  (def core-shell-destroy ((s int)) -> i64 !ffi
+    (if (live? s) (progn (i64-at! s 0 0) (add! 'live-shells -1) (abi/st-ok)) (abi/st-bad-arg)))
+  (def core-set-mmap ((s int) (on bool)) -> i64 !ffi
+    (if (live? s) (progn (i64-at! s 1 (if on 1 0)) (abi/st-ok)) (abi/st-bad-arg)))
+  (def core-mmap ((s int)) -> bool !ffi (and (live? s) (fx= (i64-at s 1) 1)))
+  (def core-class ((s int) (out int)) -> i64 !ffi
+    (if (and (live? s) (not (= out 0))) (progn (put32! out (abi/class-power)) (abi/st-ok)) (abi/st-bad-arg)))
+  (def core-free-space ((s int) (out int)) -> i64 !ffi
+    (if (and (live? s) (not (= out 0))) (progn (put64! out 123456789) (abi/st-ok)) (abi/st-bad-arg)))
+  (def core-profile ((s int)) -> i64 !ffi (if (live? s) 1 0))
+  (def core-random ((out int) (n int)) -> i64 !ffi
+    (if (or (= out 0) (= n 0)) (abi/st-bad-arg) (progn (s! 'random-dst out) (c-memset out 90 n) (abi/st-ok))))
+
+  (export-c "adm_shell_create" core-shell-create ((cfg c-ptr) (out c-ptr)) -> i32)
+  (export-c "adm_shell_destroy" core-shell-destroy ((s c-ptr)) -> i32)
+  (export-c "adm_shell_set_mmap_enabled" core-set-mmap ((s c-ptr) (on bool)) -> i32)
+  (export-c "adm_shell_mmap_enabled" core-mmap ((s c-ptr)) -> bool)
+  (export-c "adm_shell_detect_class" core-class ((s c-ptr) (out c-ptr)) -> i32)
+  (export-c "adm_shell_free_space" core-free-space ((s c-ptr) (out c-ptr)) -> i32)
+  (export-c "adm_shell_random_bytes" core-random ((out c-ptr) (n u64)) -> i32)
+  (export-c "adm_db_profile_level" core-profile ((s c-ptr)) -> i32)
+
+  ;; ---- Mock core: opening and creating databases ----
+
+  ;; Open a DB. Its words are 0 alive, 1 loss callback, 2 callback context, 3 loss on close, 4 mapped segments, 5 cancel
+  ;; calls, 6 checkpoint waits for a cancel, and 7..9 the sync-open mode, response address and capacity.
+  (def- new-db ((name str) (mapped i64)) -> int !ffi
+    (let ((h (scratch 80)))
+      (i64-at! h 0 1)
+      (i64-at! h 3 (if (equal name "loss_on_close") 1 0))
+      (i64-at! h 4 mapped)
+      (i64-at! h 6 (if (equal name "wait_ckpt") 1 0))
+      (add! 'live-dbs 1)
+      (s! 'last-dbh h)
+      h))
+
+  ;; Record a V2 options record and up to 128 bytes of its search definitions.
+  (def- record-opts! ((o int)) -> i64 !ffi
+    (let ((defs (ffi-read-ptr o 16)) (n (ffi-read-i64-fx o 24)))
+      (s! 'last-rw (ffi-read-i32 o 8))
+      (s! 'last-mmap (ffi-read-i32 o 12))
+      (s! 'last-verify (ffi-read-i32 o 32))
+      (s! 'last-segfmt (ffi-read-i32 o 36))
+      (s! 'last-defs-len n)
+      (c-memset (off 2048) 0 128)
+      (if (and (not (= defs 0)) (fx> n 0) (fx<= n 128)) (progn (c-memcpy (off 2048) defs n) 0) 0)))
+
+  ;; Open with a V2 record of 40 bytes. The DB "no_handle" is a broken core: success without a handle.
+  (def core-open ((s int) (name int) (o int) (oh int) (ow int) (od int)) -> i64 !ffi
+    (cond ((or (not (live? s)) (= name 0) (= o 0) (= oh 0) (= ow 0) (= od 0)
+               (not (fx= (ffi-read-u32 o 0) 40)) (not (fx= (ffi-read-u32 o 4) 2))) (abi/st-bad-arg))
+          ((equal (text name) "no_handle") (abi/st-ok))
+          (t (let ((mm (ffi-read-i32 o 12)))
+               (record-opts! o)
+               (put64! oh (new-db (text name) (if (or (fx= mm 1) (and (fx= mm 0) (fx= (i64-at s 1) 1))) 3 0)))
+               (put32! ow 1)
+               (put32! od 0)
+               (abi/st-ok)))))
+
+  ;; Record the 32-byte keys and the ids of a well-formed seal config. False for a bad one.
+  (def- seal-capture? ((k int)) -> bool !ffi
+    (if (or (= k 0) (not (fx= (i64-at k 1) 32)) (not (fx= (i64-at k 3) 32))
+            (not (eq (= (ffi-read-ptr k 40) 0) (fx= (i64-at k 6) 0))))
+      nil
+      (progn
+        (c-memset (off 2176) 0 96)
+        (c-memcpy (off 2176) (ffi-read-ptr k 0) 32)
+        (c-memcpy (off 2208) (ffi-read-ptr k 16) 32)
+        (if (= (ffi-read-ptr k 40) 0) 0 (progn (c-memcpy (off 2240) (ffi-read-ptr k 40) 32) 0))
+        (s! 'seal-group (i64-at k 4))
+        (s! 'seal-sync-len (i64-at k 6))
+        (s! 'seal-min-gen (i64-at k 7))
+        t)))
+
+  ;; True when a request span and a response span of at least need bytes are usable.
+  (def- spans? ((q int) (ql int) (r int) (rc int) (need int) (rl int)) -> bool
+    (and (not (= q 0)) (not (= ql 0)) (not (= r 0)) (>= rc need) (not (= rl 0))))
+
+  (def core-create ((s int) (n int) (dm i64) (hb int) (q int) (ql int) (r int) (rc int) (rl int)) -> i64 !ffi
+    (progn dm hb (if (and (live? s) (not (= n 0)) (spans? q ql r rc 4 rl)) (reply! r rl "ADMR") (abi/st-bad-arg))))
+  (def core-create-sealed ((s int) (n int) (dm i64) (hb int) (k int) (q int) (ql int) (r int) (rc int) (rl int)) -> i64 !ffi
+    (progn
+      dm hb
+      (if (and (live? s) (not (= n 0)) (spans? q ql r rc 4 rl) (seal-capture? k))
+        (progn (add! 'seal-calls 1) (reply! r rl "SEAL"))
+        (abi/st-bad-arg))))
+
+  ;; The DB "sealed" has no sealing engine. Any other name opens.
+  (def core-open-sealed ((s int) (n int) (rw i64) (k int) (oh int) (ow int) (od int)) -> i64 !ffi
+    (if (and (live? s) (not (= n 0)) (not (= oh 0)) (not (= ow 0)) (not (= od 0)) (seal-capture? k))
+      (progn
+        (add! 'open-sealed-calls 1)
+        (s! 'last-rw rw)
+        (if (equal (text n) "sealed")
+          (abi/st-bad-profile)
+          (progn (put64! oh (new-db "" 0)) (put32! ow rw) (put32! od 1) (abi/st-ok))))
+      (abi/st-bad-arg)))
+  (def core-destroy ((s int) (n int)) -> i64 !ffi
+    (if (and (live? s) (not (= n 0)) (not (equal (text n) ""))) (abi/st-ok) (abi/st-bad-arg)))
+
+  (export-c "adm_db_open_with_opts2" core-open
+            ((s c-ptr) (n c-ptr) (o c-ptr) (oh c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+  (export-c "adm_db_create" core-create
+            ((s c-ptr) (n c-ptr) (dm i32) (hb u64) (q c-ptr) (ql u64) (r c-ptr) (rc u64) (rl c-ptr)) -> i32)
+  (export-c "adm_db_create_sealed" core-create-sealed
+            ((s c-ptr) (n c-ptr) (dm i32) (hb u64) (k c-ptr) (q c-ptr) (ql u64) (r c-ptr) (rc u64) (rl c-ptr)) -> i32)
+  (export-c "adm_db_open_sealed" core-open-sealed
+            ((s c-ptr) (n c-ptr) (rw i32) (k c-ptr) (oh c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+  (export-c "adm_db_destroy" core-destroy ((s c-ptr) (n c-ptr)) -> i32)
+
+  ;; ---- Mock core: open databases ----
+
+  ;; Call a durability-loss callback with one LSN range.
+  (def call-loss ((cb int) (user int) (from int) (to int)) -> i64 !ffi
+    (progn (call-c-fn (c-fn (c-ptr u64 u64) -> void) cb user from to) 0))
+
+  ;; Cancel can run on any thread, so it touches the DB only under the lock. One that was already closed ends the run
+  ;; with the code of the cancel race.
+  (def core-cancel ((h int)) -> i64 !ffi
+    (if (= h 0) 0
+      (progn
+        (lock!)
+        (if (fx= (i64-at h 0) 1) 0 (die 57))
+        (tick! h 5)
+        (add! 'total-cancel 1)
+        (wake!)
+        (unlock!))))
+  (def core-mapped ((h int)) -> i64 !ffi
+    (cond ((not (live? h)) 0) ((not (fx= (g 'mapped-override) 0)) (g 'mapped-override)) (t (i64-at h 4))))
+  (def core-segfmt ((h int) (fmt i64)) -> i64 !ffi
+    (if (and (live? h) (or (fx= fmt 1) (fx= fmt 2))) (progn (s! 'last-set-segfmt fmt) (abi/st-ok)) (abi/st-bad-arg)))
+  (def core-manifest-gen ((h int) (out int)) -> i64 !ffi
+    (if (and (live? h) (not (= out 0))) (progn (put64! out 41) (abi/st-ok)) (abi/st-bad-arg)))
+
+  ;; Echo the request. The call plan must refuse a missing one first. A request that starts with L loses durability.
+  (def core-exec ((h int) (q int) (ql int) (r int) (rc int) (rl int)) -> i64 !ffi
+    (cond ((not (live? h)) (abi/st-bad-arg))
+          ((= q 0) (abi/st-corrupt))
+          ((not (spans? q ql r rc ql rl)) (abi/st-bad-arg))
+          ((and (fx= (ffi-read-u8 q 0) 76) (not (= (ffi-read-ptr h 8) 0)))
+           (progn (call-loss (ffi-read-ptr h 8) (ffi-read-ptr h 16) 10 12) (abi/st-lost)))
+          (t (progn (c-memcpy r q ql) (put64! rl ql) (abi/st-ok)))))
+  (def core-write ((h int) (q int) (ql int) (ef i64) (r int) (rc int) (rl int)) -> i64 !ffi
+    (if (and (live? h) (fx= ef 1) (spans? q ql r rc 4 rl)) (reply! r rl "WRIT") (abi/st-bad-arg)))
+  (def core-flush ((h int) (out int)) -> i64 !ffi
+    (if (live? h) (progn (if (= out 0) 0 (put64! out 7)) (abi/st-ok)) (abi/st-bad-arg)))
+
+  ;; The DB "wait_ckpt" blocks here until another thread cancels.
+  (def core-ckpt ((h int) (r int) (rc int) (rl int)) -> i64 !ffi
+    (cond ((not (and (live? h) (spans? h 1 r rc 4 rl))) (abi/st-bad-arg))
+          ((fx= (i64-at h 6) 1)
+           (progn (lock!) (s! 'ckpt-entered 1) (wake!) (wait! (ffi-ptr-add h 40)) (unlock!) (abi/st-busy)))
+          (t (reply! r rl "CKPT"))))
+  (def core-sync-step ((h int) (q int) (ql int) (r int) (rc int) (rl int)) -> i64 !ffi
+    (if (and (live? h) (spans? q ql r rc 4 rl)) (reply! r rl "SYNC") (abi/st-bad-arg)))
+
+  ;; Echo a sync-seal request, which must be the very buffer the bridge copied from the tracked array.
+  (def core-sync-seal ((h int) (d i64) (q int) (ql int) (r int) (rc int) (rl int)) -> i64 !ffi
+    (if (not (and (live? h) (spans? q ql r rc ql rl)))
+      (abi/st-bad-arg)
+      (progn
+        (s! 'sync-i32 d)
+        (if (and (not (fx= (g 'seal-src) 0)) (not (and (= q (g 'seal-req)) (= ql (g 'seal-req-len)))))
+          (abi/st-bad-arg)
+          (progn (c-memcpy r q ql) (put64! rl ql) (abi/st-ok))))))
+
+  ;; Record the arguments of a sealed sync op and report kind 2 and skew 5. The peer name lands at offset 2304.
+  (def- sync-capture! ((role i64) (peer int) (x int) (y int) (kind int) (skew int)) -> i64 !ffi
+    (let ((n (c-strlen peer)))
+      (s! 'sync-i32 role)
+      (c-memset (off 2304) 0 16)
+      (c-memcpy (off 2304) peer (if (> n 15) 15 n))
+      (s! 'sync-x x)
+      (s! 'sync-y y)
+      (put32! kind 2)
+      (put32! skew 5)
+      (abi/st-ok)))
+  (def core-pass-sealed ((h int) (peer int) (pass int) (rts int) (r int) (rc int) (rl int) (kind int) (skew int)) -> i64 !ffi
+    (if (and (live? h) (not (= peer 0)) (spans? h 1 r rc 4 rl) (not (= kind 0)) (not (= skew 0)))
+      (progn (reply! r rl "PASS") (sync-capture! -7 peer pass rts kind skew))
+      (abi/st-bad-arg)))
+  (def core-step-sealed ((h int) (role i64) (peer int) (q int) (ql int) (ms int) (rows int) (r int) (rc int) (rl int)
+                         (kind int) (skew int)) -> i64 !ffi
+    (if (and (live? h) (not (= peer 0)) (spans? q ql r rc ql rl) (not (= kind 0)) (not (= skew 0)))
+      (progn (c-memcpy r q ql) (put64! rl ql) (sync-capture! role peer ms rows kind skew))
+      (abi/st-bad-arg)))
+  (def core-loss-cb ((h int) (cb int) (user int)) -> i64 !ffi
+    (if (live? h)
+      (progn (if (= cb 0) 0 (boundary!)) (ffi-write-ptr h 8 cb) (ffi-write-ptr h 16 user) (abi/st-ok))
+      (abi/st-bad-arg)))
+
+  ;; nativeShellDestroy, which also runs from inside adm_db_close.
+  (def end-shell ((e int) (h i64)) -> i64 !ffi (j-shell-destroy e 0 h))
+
+  ;; Close a DB. An armed probe first tries to destroy its shell, which must still be locked. The DB "loss_on_close"
+  ;; then reports a final lost range.
+  (def core-close ((h int)) -> i64 !ffi
+    (if (not (live? h))
+      (abi/st-bad-arg)
+      (let ((lossy (and (fx= (i64-at h 3) 1) (not (= (ffi-read-ptr h 8) 0)))))
+        (if (and (not (fx= (g 'probe-shell) 0)) (fx= (end-shell 0 (g 'probe-shell)) (abi/st-locked)))
+          (s! 'probe-locked 1)
+          0)
+        (if lossy (call-loss (ffi-read-ptr h 8) (ffi-read-ptr h 16) 20 25) 0)
+        (lock!)
+        (i64-at! h 0 0)
+        (unlock!)
+        (add! 'live-dbs -1)
+        (if lossy (abi/st-lost) (abi/st-ok)))))
+
+  (export-c "adm_db_request_ckpt_cancel" core-cancel ((h c-ptr)) -> void)
+  (export-c "adm_db_mapped_segment_count" core-mapped ((h c-ptr)) -> u32)
+  (export-c "adm_db_set_seg_format" core-segfmt ((h c-ptr) (fmt i32)) -> i32)
+  (export-c "adm_db_manifest_generation" core-manifest-gen ((h c-ptr) (out c-ptr)) -> i32)
+  (export-c "adm_db_exec_raw" core-exec ((h c-ptr) (q c-ptr) (ql u64) (r c-ptr) (rc u64) (rl c-ptr)) -> i32)
+  (export-c "adm_db_write_raw" core-write
+            ((h c-ptr) (q c-ptr) (ql u64) (ef i32) (r c-ptr) (rc u64) (rl c-ptr)) -> i32)
+  (export-c "adm_db_flush" core-flush ((h c-ptr) (out c-ptr)) -> i32)
+  (export-c "adm_db_maintain_checkpoint" core-ckpt ((h c-ptr) (r c-ptr) (rc u64) (rl c-ptr)) -> i32)
+  (export-c "adm_db_sync_step_durable" core-sync-step
+            ((h c-ptr) (q c-ptr) (ql u64) (r c-ptr) (rc u64) (rl c-ptr)) -> i32)
+  (export-c "adm_db_sync_seal" core-sync-seal
+            ((h c-ptr) (d i32) (q c-ptr) (ql u64) (r c-ptr) (rc u64) (rl c-ptr)) -> i32)
+  (export-c "adm_db_sync_pass_sealed" core-pass-sealed
+            ((h c-ptr) (peer c-ptr) (pass i64) (rts i64) (r c-ptr) (rc u64) (rl c-ptr) (kind c-ptr) (skew c-ptr)) -> i32)
+  (export-c "adm_db_sync_step_sealed" core-step-sealed
+            ((h c-ptr) (role i32) (peer c-ptr) (q c-ptr) (ql u64) (ms i64) (rows i64) (r c-ptr) (rc u64) (rl c-ptr)
+             (kind c-ptr) (skew c-ptr)) -> i32)
+  (export-c "adm_db_set_durability_lost_cb" core-loss-cb ((h c-ptr) (cb c-ptr) (user c-ptr)) -> i32)
+  (export-c "adm_db_close" core-close ((h c-ptr)) -> i32))

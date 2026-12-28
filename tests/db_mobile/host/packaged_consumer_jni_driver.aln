@@ -1,1005 +1,1010 @@
-;;; tests/db_mobile/host/packaged_consumer_jni_driver.aln -- Ordered C11 checks for the packaged Android JNI consumer.
-(module host.packaged_consumer_jni_driver
-  (import host.packaged_consumer_jni_mocks :as mocks)
-  (export jni-driver-src)
+;;; tests/db_mobile/host/packaged_consumer_jni_driver.aln -- Ordered checks of the packaged Android JNI bridge.
+;;;
+;;; Calls the 34 native methods of the compiled ext/db_mobile/android/adm_jni.c over the mock JVM and mock core of
+;;; packaged_consumer_jni_host.aln. The first failed check ends the process with that check's exit code, and
+;;; packaged_consumer_smoke_test.aln expects one exact code from every bridge mutant. Compiled with
+;;; `build/alien --lib --lib-prefix h_`, because the entries also run on foreign threads. The export h_main is the C main.
 
-  ;; Mock JNI driver part 5: shell, create/open, byte ops, durability-loss polling, and owner-thread checks.
-  (def- jni-driver-basic () -> str
-    (cat
-      "static int drv_basic(void) {\n"
-      "  sh = Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate(&env, NULL,\n"
-      "      (jstring)\"/data/no_backup/AlienDB-Mobile-v1\", (jstring)\"/data\", 64*1024*1024, 4, &st);\n"
-      "  if (sh <= 0 || st_arr[0] != ADM_OK) return 1;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeProfileLevel(&env, NULL, sh) != 1) return 2;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDetectDurabilityClass(&env, NULL, sh, &st) != ADM_OK || st_arr[0] != ADM_DUR_CLASS_POWER) return 3;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeFreeSpaceBytes(&env, NULL, sh, &sp) != ADM_OK || sp_arr[0] != 123456789LL) return 4;\n"
-      "  MockBytes *cr = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbCreate(&env, NULL, sh, (jstring)\"notes\", ADM_DUR_MODE_FULL, 32*1024*1024, &req, &st);\n"
-      "  if (!cr || st_arr[0] != ADM_OK || cr->len != 4 || memcmp(cr->data, \"ADMR\", 4) != 0) return 5;\n"
-      "  m_del(&env, cr);\n"
-      "  jlong dbh = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh, (jstring)\"loss_on_close\", JNI_TRUE, &fl);\n"
-      "  if (dbh <= 0 || fl_arr[0] != ADM_OK || fl_arr[1] != 1 || fl_arr[2] != 0) return 6;\n"
-      "  /* A plain open is an all-default AdmOpenOptsV2 with the writable flag and no search defs. */\n"
-      "  if (g_last_require_writable != 1 || g_last_mmap_override != 0 || g_last_open_verify != 0) return 6;\n"
-      "  if (g_last_seg_format != 0 || g_last_defs_len != 0) return 6;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy(&env, NULL, sh) != ADM_ERR_LOCKED) return 7;\n"
-      "  MockBytes *er = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(&env, NULL, dbh, &req, &st);\n"
-      "  if (!er || st_arr[0] != ADM_OK || er->len != 4 || memcmp(er->data, \"ADMQ\", 4) != 0) return 8;\n"
-      "  m_del(&env, er);\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(&env, NULL, dbh, NULL, &st) != NULL) return 8;\n"
-      "  if (st_arr[0] != ADM_ERR_BAD_ARG) return 8;\n"
-      "  MockBytes *wr = JN(nativeDbWriteRaw)(&env, NULL, dbh, &req, (jboolean)255, &st);\n"
-      "  if (!wr || st_arr[0] != ADM_OK || wr->len != 4 || memcmp(wr->data, \"WRIT\", 4) != 0) return 33;\n"
-      "  m_del(&env, wr);\n"
-      "  /* A committed write whose response array cannot be allocated has an unknown outcome. */\n"
-      "  g_inject_newba_exc = 2;\n"
-      "  jbyteArray wu = Java_com_alien_dbmobile_AlienDBNative_nativeDbWriteRaw(&env, NULL, dbh, &req, JNI_TRUE, &st);\n"
-      "  if (wu != NULL || st_arr[0] != ADM_ERR_UNKNOWN_OUTCOME) return 33;\n"
-      "  jlong fl_val[1] = { 0 }; MockLongs fl_out = { 1, fl_val };\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbFlush(&env, NULL, dbh, &fl_out) != ADM_OK || fl_val[0] != 7) return 34;\n"
-      "  MockBytes *ck = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbMaintainCheckpoint(&env, NULL, dbh, &st);\n"
-      "  if (!ck || st_arr[0] != ADM_OK || ck->len != 4 || memcmp(ck->data, \"CKPT\", 4) != 0) return 35;\n"
-      "  m_del(&env, ck);\n"
-      "  MockBytes *sr = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepDurable(&env, NULL, dbh, &req, &st);\n"
-      "  if (!sr || st_arr[0] != ADM_OK || sr->len != 4 || memcmp(sr->data, \"SYNC\", 4) != 0) return 36;\n"
-      "  m_del(&env, sr);\n"
-      "  MockBytes *rb = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeRandomBytes(&env, NULL, 8);\n"
-      "  if (!rb || rb->len != 8 || rb->data[0] != 0x5A) return 37;\n"
-      "#ifdef ADM_JNI_WRAP\n"
-      "  if (g_random_wipes != 1) return 37;\n"
-      "#endif\n"
-      "  m_del(&env, rb);\n"
-      "  uint8_t loss_req_data[4] = { 'L', 'O', 'S', 'S' }; MockBytes lreq = { 4, loss_req_data };\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetDurabilityLostCallback(&env, NULL, dbh, JNI_TRUE) != ADM_OK) return 18;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(&env, NULL, dbh, &lreq, &st) != NULL || st_arr[0] != ADM_ERR_DURABILITY_LOST) return 19;\n"
-      "  jlong rng2[2] = { 0, 0 }; MockLongs lr2 = { 2, rng2 };\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativePollDurabilityLoss(&env, NULL, dbh, &lr2) != 1 || rng2[0] != 10 || rng2[1] != 12) return 20;\n"
-      "  g_inject_slreg_exc = 1;\n"
-      "  if (JN(nativePollDurabilityLoss)(&env, NULL, dbh, &lr2) != 0) return 21;\n"
-      "  if (!g_inject_slreg_exc || g_exc_pending || rng2[0] != 10 || rng2[1] != 12) return 21;\n"
-      "  g_inject_slreg_exc = 0;\n"
-      "  ThreadArg ta = { &env, dbh, 0 }; pthread_t th;\n"
-      "  if (pthread_create(&th, NULL, wrong_thread_fn, &ta) != 0) return 10;\n"
-      "  pthread_join(th, NULL);\n"
-      "  if (ta.rc != ADM_ERR_BAD_ARG) return 10;\n"
-      "  jlong closs[3] = { 0, 0, 0 }; MockLongs lcl = { 3, closs };\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseWithLoss(&env, NULL, dbh, &lcl) != ADM_ERR_DURABILITY_LOST) return 11;\n"
-      "  if (closs[0] != 1 || closs[1] != 20 || closs[2] != 25) return 22;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, dbh) != ADM_ERR_BAD_ARG) return 12;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbDestroy(&env, NULL, sh, (jstring)g_destroy_name) != ADM_OK)\n"
-      "    return 13;\n"
-      "  return 0;\n"
-      "}\n"))
+(import host.packaged_consumer_jni_abi :as a)
+(import host.packaged_consumer_jni_host :as m)
 
-  ;; Mock JNI driver part 6: full-slot overflow, mmap toggles, golden open-defs forwarding, and cancel races.
-  (def- jni-driver-slots () -> str
-    (cat
-      "static uint8_t golden_defs[90] = {\n"
-      "    7, 1, 0, 0, 0,\n"
-      "    7, 6, 0, 0, 0,\n"
-      "    3, 1, 0, 0, 0, 0, 0, 0, 0,\n"
-      "    3, 2, 0, 0, 0, 0, 0, 0, 0,\n"
-      "    7, 2, 0, 0, 0,\n"
-      "    7, 2, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 4, 64,\n"
-      "    7, 2, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 240, 63,\n"
-      "    2,\n"
-      "    3, 4, 0, 0, 0, 0, 0, 0, 0,\n"
-      "    2\n"
-      "};\n"
-      "static MockBytes defs = { 90, golden_defs };\n"
-      "static int drv_slots(void) {\n"
-      "  /* Full-slot (64 handles) + 65th unpublishable open must hold shell in_flight across adm_db_close. */\n"
-      "  jlong sh2 = Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate(&env, NULL, (jstring)\"/data/no_backup/AlienDB-Mobile-v1\", (jstring)\"/data\", 64*1024*1024, 4, &st);\n"
-      "  if (sh2 <= 0) return 23;\n"
-      "  jlong slots[64];\n"
-      "  for (int i = 0; i < 64; i++) {\n"
-      "    slots[i] = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, &fl);\n"
-      "    if (slots[i] <= 0 || fl_arr[0] != ADM_OK) return 24;\n"
-      "  }\n"
-      "  g_probe_shell_on_close = sh2; g_probe_close_saw_locked = 0;\n"
-      "  jlong overflow_h = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh2, (jstring)\"notes\", JNI_TRUE, &fl);\n"
-      "  g_probe_shell_on_close = 0;\n"
-      "  if (overflow_h != 0 || fl_arr[0] != ADM_ERR_CAPACITY_EXCEEDED || !g_probe_close_saw_locked) return 25;\n"
-      "  if (fl_arr[1] != 0 || fl_arr[2] != 0) return 25;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy(&env, NULL, sh2) != ADM_OK) return 26;\n"
-      "  for (int i = 0; i < 64; i++) {\n"
-      "    if (Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, slots[i]) != ADM_OK) return 27;\n"
-      "  }\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeMmapEnabled(&env, NULL, sh) != JNI_TRUE) return 38;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetMmapEnabled(&env, NULL, sh, JNI_FALSE) != ADM_OK) return 39;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeMmapEnabled(&env, NULL, sh) != JNI_FALSE) return 40;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 9, &defs, &fl) != 0 || fl_arr[0] != ADM_ERR_BAD_ARG) return 41;\n"
-      "  jlong db_opt = Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 1, &defs, &fl);\n"
-      "  if (db_opt <= 0 || fl_arr[0] != ADM_OK || g_last_mmap_override != 1 || g_last_defs_len != 90 || memcmp(g_last_defs_buf, golden_defs, 90) != 0) return 42;\n"
-      "  if (g_last_open_verify != 0 || g_last_seg_format != 0 || g_last_require_writable != 1) return 42;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeMappedSegmentCount(&env, NULL, db_opt) != 3) return 43;\n"
-      "  mapped_override = UINT32_MAX;\n"
-      "  if (JN(nativeMappedSegmentCount)(&env, NULL, db_opt) != INT32_MAX) return 43;\n"
-      "  mapped_override = 0;\n"
-      "  g_total_cancel_calls = 0;\n"
-      "  ThreadArg cta = { &env, db_opt, 0 }; pthread_t cth;\n"
-      "  if (pthread_create(&cth, NULL, cross_thread_cancel_fn, &cta) != 0) return 10;\n"
-      "  pthread_join(cth, NULL);\n"
-      "  if (cta.rc != -1 || g_total_cancel_calls != 1) return 45;\n"
-      "  Java_com_alien_dbmobile_AlienDBNative_nativeRequestCheckpointCancel(&env, NULL, db_opt);\n"
-      "  if (g_total_cancel_calls != 2) return 46;\n"
-      "  if (JN(nativeDbClose)(&env, NULL, db_opt) != ADM_OK) return 96;\n"
-      "  /* Mid-checkpoint cooperative cancel: block inside adm_db_maintain_checkpoint until worker cancels. */\n"
-      "  jlong db_ck = Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(&env, NULL, sh, (jstring)\"wait_ckpt\", JNI_TRUE, 0, NULL, &fl);\n"
-      "  if (db_ck <= 0 || fl_arr[0] != ADM_OK) return 73;\n"
-      "  g_ckpt_entered = 0;\n"
-      "  ThreadArg mca = { &env, db_ck, 0 }; pthread_t mcth;\n"
-      "  if (pthread_create(&mcth, NULL, mid_ckpt_cancel_fn, &mca) != 0) return 10;\n"
-      "  MockBytes *ck_busy = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbMaintainCheckpoint(&env, NULL, db_ck, &st);\n"
-      "  pthread_join(mcth, NULL);\n"
-      "  if (ck_busy != NULL || st_arr[0] != ADM_ERR_BUSY) return 51;\n"
-      "  if (JN(nativeDbClose)(&env, NULL, db_ck) != ADM_OK) return 96;\n"
-      "  /* Barrier-controlled cancel-vs-close + immediate slot-reuse race (zero UAF & zero stale cancel hit). */\n"
-      "  jlong db_old = Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 0, NULL, &fl);\n"
-      "  if (db_old <= 0 || fl_arr[0] != ADM_OK) return 73;\n"
-      "  BarrierCancelArg bca = { &env, db_old, 0, 0 }; pthread_t bth;\n"
-      "  if (pthread_create(&bth, NULL, barrier_cancel_race_fn, &bca) != 0) return 10;\n"
-      "  pthread_mutex_lock(&g_sync_mu);\n"
-      "  while (!bca.ready) { pthread_cond_wait(&g_sync_cv, &g_sync_mu); }\n"
-      "  bca.go = 1; pthread_cond_broadcast(&g_sync_cv);\n"
-      "  pthread_mutex_unlock(&g_sync_mu);\n"
-      "  if (JN(nativeDbClose)(&env, NULL, db_old) != ADM_OK) return 96;\n"
-      "  jlong db_new = Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 0, NULL, &fl);\n"
-      "  AdmDbHandle *new_dbh = g_last_opened_dbh;\n"
-      "  pthread_join(bth, NULL);\n"
-      "  Java_com_alien_dbmobile_AlienDBNative_nativeRequestCheckpointCancel(&env, NULL, db_old);\n"
-      "  if (db_new <= 0 || fl_arr[0] != ADM_OK || (db_old & 127) != (db_new & 127) || db_old == db_new) return 56;\n"
-      "  if (g_freed_cancel_hit != 0 || new_dbh == NULL || new_dbh->cancel_calls != 0) return 57;\n"
-      "  if (JN(nativeDbClose)(&env, NULL, db_new) != ADM_OK) return 96;\n"
-      "  return 0;\n"
-      "}\n"))
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c t-create "pthread_create" ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c t-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
 
-  ;; Mock JNI driver part 7: open-flags rollback, V2 open options, setSegFormat, and short out_flags parity.
-  (def- jni-driver-flags () -> str
-    (cat
-      "static int drv_flags(void) {\n"
-      "  /* Rollback on write_open_flags JNI exception must keep shell open_dbs counted across adm_db_close. */\n"
-      "  jlong sh_rb = Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate(&env, NULL, (jstring)\"/data/no_backup/AlienDB-Mobile-v1\", (jstring)\"/data\", 64*1024*1024, 4, &st);\n"
-      "  if (sh_rb <= 0) return 81;\n"
-      "  g_probe_shell_on_close = sh_rb; g_probe_close_saw_locked = 0; g_inject_sireg_exc = 1; g_exc_pending = 0;\n"
-      "  jlong rb_h = Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(&env, NULL, sh_rb, (jstring)\"notes\", JNI_TRUE, 1, &defs, &fl);\n"
-      "  g_probe_shell_on_close = 0; g_exc_pending = 0;\n"
-      "  if (rb_h != 0 || !g_probe_close_saw_locked) return 60;\n"
-      "  if (JN(nativeShellDestroy)(&env, NULL, sh_rb) != ADM_OK) return 14;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetMmapEnabled(&env, NULL, sh, JNI_TRUE) != ADM_OK) return 48;\n"
-      "  /* V2 open options & runtime setSegFormat JNI forwarding checks (Opus M5, Sol #14). */\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 1, 9, 2, &defs, &fl) != 0 || fl_arr[0] != ADM_ERR_BAD_ARG) return 62;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 1, 2, 3, &defs, &fl) != 0 || fl_arr[0] != ADM_ERR_BAD_ARG) return 63;\n"
-      "  jlong db_v2 = Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2(&env, NULL, sh, (jstring)\"notes\",\n"
-      "                                                                          JNI_TRUE, 1, 1, 2, &defs, &fl);\n"
-      "  if (db_v2 <= 0 || fl_arr[0] != ADM_OK || g_last_open_verify != 1 || g_last_seg_format != 2) return 64;\n"
-      "  if (g_last_mmap_override != 1 || g_last_defs_len != 90) return 64;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetSegFormat(&env, NULL, db_v2, 0) != ADM_ERR_BAD_ARG) return 65;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetSegFormat(&env, NULL, db_v2, 1) != ADM_OK || g_last_set_seg_fmt != 1) return 66;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetSegFormat(&env, NULL, db_v2, 2) != ADM_OK || g_last_set_seg_fmt != 2) return 67;\n"
-      "  /* Wave 12X: a loss-free close reports { 0, 0, 0 } over seeded sentinels. */\n"
-      "  jlong nl[3] = { 77, 77, 77 };\n"
-      "  MockLongs nlo = { 3, nl };\n"
-      "  jint nrc = Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseWithLoss(&env, NULL, db_v2, &nlo);\n"
-      "  if (nrc != ADM_OK || nl[0] != 0 || nl[1] != 0 || nl[2] != 0) return 68;\n"
-      "  /* Per-entrypoint out_flags parity: plain open ignores null/short flags; opts/opts2 leave short arrays untouched. */\n"
-      "  jint short_arr[1] = { -99 }; MockInts short_fl = { 1, short_arr };\n"
-      "  jlong db_nf = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, NULL);\n"
-      "  if (db_nf <= 0 || Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, db_nf) != ADM_OK) return 69;\n"
-      "  jlong db_sf = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, &short_fl);\n"
-      "  if (db_sf <= 0 || short_arr[0] != -99) return 70;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, db_sf) != ADM_OK) return 70;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 0,\n"
-      "      NULL, &short_fl) != 0 || short_arr[0] != -99) return 71;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, 0, 0,\n"
-      "      0, NULL, &short_fl) != 0 || short_arr[0] != -99) return 72;\n"
-      "  /* A core success without a DB handle opens nothing and reports ADM_ERR_IO. */\n"
-      "  jlong db_nh = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh, (jstring)\"no_handle\",\n"
-      "                                                                   JNI_TRUE, &fl);\n"
-      "  if (db_nh != 0 || fl_arr[0] != ADM_ERR_IO) return 72;\n"
-      "  return 0;\n"
-      "}\n"))
+(extern-c j-shell-create "Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate"
+          ((e c-ptr) (c c-ptr) (root c-ptr) (dir c-ptr) (budget i64) (slots i32) (out c-ptr)) -> i64)
+(extern-c j-set-mmap "Java_com_alien_dbmobile_AlienDBNative_nativeSetMmapEnabled"
+          ((e c-ptr) (c c-ptr) (h i64) (on u32)) -> i32)
+(extern-c j-mmap "Java_com_alien_dbmobile_AlienDBNative_nativeMmapEnabled" ((e c-ptr) (c c-ptr) (h i64)) -> u32)
+(extern-c j-create "Java_com_alien_dbmobile_AlienDBNative_nativeDbCreate"
+          ((e c-ptr) (c c-ptr) (h i64) (name c-ptr) (dur i32) (heap i64) (req c-ptr) (out c-ptr)) -> c-ptr)
+(extern-c j-open "Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen"
+          ((e c-ptr) (c c-ptr) (h i64) (name c-ptr) (rw u32) (out c-ptr)) -> i64)
+(extern-c j-open-opts "Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts"
+          ((e c-ptr) (c c-ptr) (h i64) (name c-ptr) (rw u32) (mm i32) (defs c-ptr) (out c-ptr)) -> i64)
+(extern-c j-open-opts2 "Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2"
+          ((e c-ptr) (c c-ptr) (h i64) (name c-ptr) (rw u32) (mm i32) (verify i32) (fmt i32) (defs c-ptr) (out c-ptr))
+          -> i64)
+(extern-c j-set-segfmt "Java_com_alien_dbmobile_AlienDBNative_nativeSetSegFormat"
+          ((e c-ptr) (c c-ptr) (h i64) (fmt i32)) -> i32)
+(extern-c j-cancel "Java_com_alien_dbmobile_AlienDBNative_nativeRequestCheckpointCancel"
+          ((e c-ptr) (c c-ptr) (h i64)) -> void)
+(extern-c j-mapped "Java_com_alien_dbmobile_AlienDBNative_nativeMappedSegmentCount"
+          ((e c-ptr) (c c-ptr) (h i64)) -> i32)
+(extern-c j-exec "Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw"
+          ((e c-ptr) (c c-ptr) (h i64) (req c-ptr) (out c-ptr)) -> c-ptr)
+(extern-c j-write "Java_com_alien_dbmobile_AlienDBNative_nativeDbWriteRaw"
+          ((e c-ptr) (c c-ptr) (h i64) (req c-ptr) (flush u32) (out c-ptr)) -> c-ptr)
+(extern-c j-flush "Java_com_alien_dbmobile_AlienDBNative_nativeDbFlush"
+          ((e c-ptr) (c c-ptr) (h i64) (out c-ptr)) -> i32)
+(extern-c j-ckpt "Java_com_alien_dbmobile_AlienDBNative_nativeDbMaintainCheckpoint"
+          ((e c-ptr) (c c-ptr) (h i64) (out c-ptr)) -> c-ptr)
+(extern-c j-sync-step "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepDurable"
+          ((e c-ptr) (c c-ptr) (h i64) (req c-ptr) (out c-ptr)) -> c-ptr)
+(extern-c j-random "Java_com_alien_dbmobile_AlienDBNative_nativeRandomBytes"
+          ((e c-ptr) (c c-ptr) (n i32)) -> c-ptr)
+(extern-c j-loss-cb "Java_com_alien_dbmobile_AlienDBNative_nativeSetDurabilityLostCallback"
+          ((e c-ptr) (c c-ptr) (h i64) (on u32)) -> i32)
+(extern-c j-poll "Java_com_alien_dbmobile_AlienDBNative_nativePollDurabilityLoss"
+          ((e c-ptr) (c c-ptr) (h i64) (out c-ptr)) -> i32)
+(extern-c j-close "Java_com_alien_dbmobile_AlienDBNative_nativeDbClose" ((e c-ptr) (c c-ptr) (h i64)) -> i32)
+(extern-c j-close-loss "Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseWithLoss"
+          ((e c-ptr) (c c-ptr) (h i64) (out c-ptr)) -> i32)
+(extern-c j-destroy "Java_com_alien_dbmobile_AlienDBNative_nativeDbDestroy"
+          ((e c-ptr) (c c-ptr) (h i64) (name c-ptr)) -> i32)
+(extern-c j-profile "Java_com_alien_dbmobile_AlienDBNative_nativeProfileLevel"
+          ((e c-ptr) (c c-ptr) (h i64)) -> i32)
+(extern-c j-store-id "Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId"
+          ((e c-ptr) (c c-ptr) (id c-ptr)) -> i32)
+(extern-c j-hint "Java_com_alien_dbmobile_AlienDBNative_nativeEmitLiveHint"
+          ((e c-ptr) (c c-ptr) (id c-ptr) (tag c-ptr) (gen i64)) -> i32)
+(extern-c j-class "Java_com_alien_dbmobile_AlienDBNative_nativeDetectDurabilityClass"
+          ((e c-ptr) (c c-ptr) (h i64) (out c-ptr)) -> i32)
+(extern-c j-free-space "Java_com_alien_dbmobile_AlienDBNative_nativeFreeSpaceBytes"
+          ((e c-ptr) (c c-ptr) (h i64) (out c-ptr)) -> i32)
+(extern-c j-create-sealed "Java_com_alien_dbmobile_AlienDBNative_nativeDbCreateSealed"
+          ((e c-ptr) (c c-ptr) (h i64) (name c-ptr) (dur i32) (heap i64) (did c-ptr) (ar c-ptr) (group i64) (sy c-ptr)
+           (req c-ptr) (out c-ptr)) -> c-ptr)
+(extern-c j-open-sealed "Java_com_alien_dbmobile_AlienDBNative_nativeDbOpenSealed"
+          ((e c-ptr) (c c-ptr) (h i64) (name c-ptr) (rw u32) (did c-ptr) (ar c-ptr) (group i64) (sy c-ptr) (gen i64)
+           (out c-ptr)) -> i64)
+(extern-c j-manifest "Java_com_alien_dbmobile_AlienDBNative_nativeDbManifestGeneration"
+          ((e c-ptr) (c c-ptr) (h i64) (out c-ptr)) -> i32)
+(extern-c j-sync-seal "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncSeal"
+          ((e c-ptr) (c c-ptr) (h i64) (d i32) (req c-ptr) (out c-ptr)) -> c-ptr)
+(extern-c j-sync-open "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncOpen"
+          ((e c-ptr) (c c-ptr) (h i64) (d i32) (req c-ptr) (out c-ptr)) -> c-ptr)
+(extern-c j-pass-sealed "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncPassSealed"
+          ((e c-ptr) (c c-ptr) (h i64) (peer c-ptr) (pass i64) (rts i64) (out c-ptr)) -> c-ptr)
+(extern-c j-step-sealed "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepSealed"
+          ((e c-ptr) (c c-ptr) (h i64) (role i32) (peer c-ptr) (req c-ptr) (ms i64) (rows i64) (out c-ptr)) -> c-ptr)
 
-  ;; Check full response wipes after core calls, untouched buffers on copy failure and local-reference cleanup.
-  (def- jni-driver-sync-open () -> str
-    (cat
-      "static int so_wiped(void) {\n"
-      "  return g_so_resp != NULL && g_so_cap == 4194304u && all_zero(g_so_resp, g_so_cap);\n"
-      "}\n"
-      "static int drv_sync_open(void) {\n"
-      "  jbyteArray (*sync_open)(JNIEnv *, jclass, jlong, jint, jbyteArray, jintArray) =\n"
-      "      Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncOpen;\n"
-      "  jlong db_so = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh, (jstring)\"notes\",\n"
-      "                                                                  JNI_TRUE, &fl);\n"
-      "  if (db_so <= 0) return 73;\n"
-      "  g_so_mode = 0;\n"
-      "  MockBytes *so = (MockBytes *)sync_open(&env, NULL, db_so, 1, &req, &st);\n"
-      "  if (!so || st_arr[0] != ADM_OK || so->len != 8 || so->data[7] != 0x5A || !so_wiped()) return 74;\n"
-      "  m_del(&env, so);\n"
-      "  for (g_so_mode = 1; g_so_mode <= 2; g_so_mode++) {\n"
-      "    st_arr[0] = -99;\n"
-      "    if (sync_open(&env, NULL, db_so, 1, &req, &st) != NULL) return 75;\n"
-      "    if (st_arr[0] != (g_so_mode == 1 ? ADM_ERR_AUTH_FAILED : ADM_ERR_CAPACITY_EXCEEDED)) return 75;\n"
-      "    if (!so_wiped()) return 76;\n"
-      "  }\n"
-      "  /* A post-NewByteArray exception frees the array via DeleteLocalRef and (pending) blocks the status write;\n"
-      "     a NULL NewByteArray without an exception reports ADM_ERR_CAPACITY_EXCEEDED. */\n"
-      "  g_so_mode = 0;\n"
-      "  st_arr[0] = -99;\n"
-      "  int del0 = g_del_calls;\n"
-      "  g_inject_newba_exc = 1;\n"
-      "  if (sync_open(&env, NULL, db_so, 1, &req, &st) != NULL) return 77;\n"
-      "  g_exc_pending = 0;\n"
-      "  if (g_del_calls != del0 + 1 || st_arr[0] != -99 || !so_wiped()) return 77;\n"
-      "  g_inject_newba_exc = 2;\n"
-      "  if (sync_open(&env, NULL, db_so, 1, &req, &st) != NULL) return 77;\n"
-      "  if (g_del_calls != del0 + 1 || st_arr[0] != ADM_ERR_CAPACITY_EXCEEDED || !so_wiped()) return 77;\n"
-      "  /* A failed request copy never reaches the core, so the slot's untouched response buffer is not scrubbed. */\n"
-      "  g_so_resp[0] = 0xA5;\n"
-      "  g_inject_gbreg_exc = 1;\n"
-      "  if (sync_open(&env, NULL, db_so, 1, &req, &st) != NULL) return 102;\n"
-      "  g_exc_pending = 0;\n"
-      "  if (g_inject_gbreg_exc != 0 || g_so_resp[0] != 0xA5) return 102;\n"
-      "  g_so_resp[0] = 0;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, db_so) != ADM_OK) return 78;\n"
-      "  /* finish_jbyte_resp: a pending exception skips NewByteArray; one raised after it frees the array. */\n"
-      "  int newba0 = g_newba_calls;\n"
-      "  g_exc_pending = 1;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeRandomBytes(&env, NULL, 8) != NULL) return 79;\n"
-      "  g_exc_pending = 0;\n"
-      "  if (g_newba_calls != newba0 || g_del_calls != del0 + 1) return 79;\n"
-      "  g_inject_newba_exc = 1;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeRandomBytes(&env, NULL, 8) != NULL) return 80;\n"
-      "  g_exc_pending = 0;\n"
-      "  if (g_newba_calls != newba0 + 1 || g_del_calls != del0 + 2) return 80;\n"
-      "#ifdef ADM_JNI_WRAP\n"
-      "  if (g_random_wipes != 3) return 80;\n"
-      "#endif\n"
-      "  return 0;\n"
-      "}\n"))
+;; Run steps in order and return 0. `(let x e)` binds x for the rest, `(need code test...)` returns code unless every
+;; test holds, `(step e)` returns e unless it is 0, and any other form runs for its effect.
+(defmacro drive (&rest fs)
+  (if (null fs)
+    0
+    (let ((f (car fs)) (rest (cdr fs)))
+      (cond ((eq (car f) 'let) `(let ((,(nth 1 f) ,(nth 2 f))) (drive ,@rest)))
+            ((eq (car f) 'need) `(if (and ,@(cddr f)) (drive ,@rest) ,(nth 1 f)))
+            ((eq (car f) 'step) `(let ((rc# ,(nth 1 f))) (if (fx= rc# 0) (drive ,@rest) rc#)))
+            (t `(progn ,f (drive ,@rest)))))))
 
-  ;; Mock JNI driver part 9a: mock sealed core (every AdmSealKeyConfig, sync-seal, sync-pass, and sync-step argument is
-  ;; recorded) plus the manifest-generation stub.
-  (def- jni-driver-core-sealed () -> str
-    (cat
-      "static int g_seal_calls = 0, g_open_sealed_calls = 0;\n"
-      "static uint8_t g_seal_keys[96];\n"
-      "static size_t g_seal_sync_len = 99;\n"
-      "static uint64_t g_seal_group = 0, g_seal_min_gen = 0;\n"
-      "static int32_t g_sync_i32 = -1;\n"
-      "static int64_t g_sync_x = -1, g_sync_y = -1;\n"
-      "static char g_sync_peer[16];\n"
-      "/* Record the 32-byte keys and ids of a well-formed config; false for a bad one. */\n"
-      "static bool seal_capture(const AdmSealKeyConfig *k) {\n"
-      "  if (!k || k->db_id_len != 32 || k->dek_atrest_len != 32) return false;\n"
-      "  if ((k->dek_sync == NULL) != (k->dek_sync_len == 0)) return false;\n"
-      "  memcpy(g_seal_keys, k->db_id, 32);\n"
-      "  memcpy(g_seal_keys + 32, k->dek_atrest, 32);\n"
-      "  memset(g_seal_keys + 64, 0, 32);\n"
-      "  if (k->dek_sync != NULL) memcpy(g_seal_keys + 64, k->dek_sync, 32);\n"
-      "  g_seal_sync_len = k->dek_sync_len;\n"
-      "  g_seal_group = k->group_id;\n"
-      "  g_seal_min_gen = k->min_generation;\n"
-      "  return true;\n"
-      "}\n"
-      "int32_t adm_db_create_sealed(AdmShell *s, const char *n, int32_t dm, uint64_t hb, const AdmSealKeyConfig *k,\n"
-      "                             const uint8_t *q, size_t ql, uint8_t *r, size_t rc, size_t *rl) {\n"
-      "  (void)dm;\n"
-      "  (void)hb;\n"
-      "  if (!s || !n || !q || ql == 0 || !r || rc < 4 || !rl || !seal_capture(k)) return ADM_ERR_BAD_ARG;\n"
-      "  g_seal_calls++;\n"
-      "  memcpy(r, \"SEAL\", 4);\n"
-      "  *rl = 4;\n"
-      "  return ADM_OK;\n"
-      "}\n"
-      "/* A DB named \"sealed\" has no sealing engine (UNSUPPORTED_PROFILE); any other name opens. */\n"
-      "int32_t adm_db_open_sealed(AdmShell *s, const char *n, int32_t rw, const AdmSealKeyConfig *k, AdmDbHandle **oh,\n"
-      "                           int32_t *ow, int32_t *od) {\n"
-      "  if (!s || !n || !oh || !ow || !od || !seal_capture(k)) return ADM_ERR_BAD_ARG;\n"
-      "  g_open_sealed_calls++;\n"
-      "  g_last_require_writable = rw;\n"
-      "  if (strcmp(n, \"sealed\") == 0) return ADM_ERR_UNSUPPORTED_PROFILE;\n"
-      "  *oh = (AdmDbHandle *)calloc(1, sizeof(AdmDbHandle));\n"
-      "  (*oh)->alive = 1;\n"
-      "  g_last_opened_dbh = *oh;\n"
-      "  *ow = rw;\n"
-      "  *od = 1;\n"
-      "  return ADM_OK;\n"
-      "}\n"
-      "int32_t adm_db_manifest_generation(AdmDbHandle *h, uint64_t *g) {\n"
-      "  if (!h || !g) return ADM_ERR_BAD_ARG;\n"
-      "  *g = 41;\n"
-      "  return ADM_OK;\n"
-      "}\n"
-      "int32_t adm_db_sync_seal(AdmDbHandle *h, int32_t d, const uint8_t *q, size_t ql, uint8_t *r, size_t rc,\n"
-      "                         size_t *rl) {\n"
-      "  if (!h || !q || ql == 0 || !r || rc < ql || !rl) return ADM_ERR_BAD_ARG;\n"
-      "  g_sync_i32 = d;\n"
-      "#ifdef ADM_JNI_WRAP\n"
-      "  if (g_seal_src && (q != g_seal_req || ql != g_seal_req_len)) return ADM_ERR_BAD_ARG;\n"
-      "#endif\n"
-      "  memcpy(r, q, ql);\n"
-      "  *rl = ql;\n"
-      "  return ADM_OK;\n"
-      "}\n"
-      "static int32_t sync_capture(int32_t role, const char *peer, int64_t x, int64_t y, int32_t *kind,\n"
-      "                            int32_t *skew) {\n"
-      "  g_sync_i32 = role;\n"
-      "  snprintf(g_sync_peer, sizeof(g_sync_peer), \"%s\", peer);\n"
-      "  g_sync_x = x;\n"
-      "  g_sync_y = y;\n"
-      "  *kind = 2;\n"
-      "  *skew = 5;\n"
-      "  return ADM_OK;\n"
-      "}\n"
-      "int32_t adm_db_sync_pass_sealed(AdmDbHandle *h, const char *peer, int64_t pass, int64_t rts, uint8_t *r,\n"
-      "                                size_t rc, size_t *rl, int32_t *kind, int32_t *skew) {\n"
-      "  if (!h || !peer || !r || rc < 4 || !rl || !kind || !skew) return ADM_ERR_BAD_ARG;\n"
-      "  memcpy(r, \"PASS\", 4);\n"
-      "  *rl = 4;\n"
-      "  return sync_capture(-7, peer, pass, rts, kind, skew);\n"
-      "}\n"
-      "int32_t adm_db_sync_step_sealed(AdmDbHandle *h, int32_t role, const char *peer, const uint8_t *q, size_t ql,\n"
-      "                                int64_t pt, int64_t rows, uint8_t *r, size_t rc, size_t *rl, int32_t *kind,\n"
-      "                                int32_t *skew) {\n"
-      "  if (!h || !peer || !q || ql == 0 || !r || rc < ql || !rl || !kind || !skew) return ADM_ERR_BAD_ARG;\n"
-      "  memcpy(r, q, ql);\n"
-      "  *rl = ql;\n"
-      "  return sync_capture(role, peer, pt, rows, kind, skew);\n"
-      "}\n"))
+;; ---- Shared values ----
 
-  ;; Exercise distinct seal keys, failed region copies and scalar output failures with pending exceptions.
-  (def- jni-driver-scalar-sealed () -> str
-    (cat
-      "extern jbyteArray JN(nativeDbCreateSealed)(JNIEnv *, jclass, jlong, jstring, jint, jlong, jbyteArray,\n"
-      "                                           jbyteArray, jlong, jbyteArray, jbyteArray, jintArray);\n"
-      "extern jint JN(nativeDbManifestGeneration)(JNIEnv *, jclass, jlong, jlongArray);\n"
-      "static int keys_are(uint8_t did, uint8_t ar, uint8_t sy) {\n"
-      "  for (int i = 0; i < 96; i++) {\n"
-      "    if (g_seal_keys[i] != (i < 32 ? did : i < 64 ? ar : sy)) return 0;\n"
-      "  }\n"
-      "  return 1;\n"
-      "}\n"
-      "static int drv_seal_routing(jlong s2) {\n"
-      "  jbyteArray (*create_sealed)(JNIEnv *, jclass, jlong, jstring, jint, jlong, jbyteArray, jbyteArray, jlong,\n"
-      "                              jbyteArray, jbyteArray, jintArray) = JN(nativeDbCreateSealed);\n"
-      "  uint8_t kd[32], ka[32], ks[32];\n"
-      "  memset(kd, 0x11, 32);\n"
-      "  memset(ka, 0x22, 32);\n"
-      "  memset(ks, 0x33, 32);\n"
-      "  MockBytes bd = { 32, kd }, ba = { 32, ka }, bs = { 32, ks };\n"
-      "  jstring nm = (jstring)\"sealed\";\n"
-      "  key_probe();\n"
-      "  MockBytes *sr = (MockBytes *)create_sealed(&env, NULL, s2, nm, 1, 1 << 20, &bd, &ba, 7, &bs, &req, &st);\n"
-      "  int wiped = key_zeroed(3, 1);\n"
-      "  if (!sr || !wiped || st_arr[0] != ADM_OK || sr->len != 4) return 82;\n"
-      "  if (g_seal_calls != 1 || g_seal_sync_len != 32) return 82;\n"
-      "  m_del(&env, sr);\n"
-      "  if (!keys_are(0x11, 0x22, 0x33)) return 82;\n"
-      "  key_probe();\n"
-      "  sr = (MockBytes *)create_sealed(&env, NULL, s2, nm, 1, 1 << 20, &bd, &ba, 7, NULL, &req, &st);\n"
-      "  wiped = key_zeroed(2, 1);\n"
-      "  if (!sr || !wiped || st_arr[0] != ADM_OK || g_seal_calls != 2 || g_seal_sync_len != 0) return 83;\n"
-      "  m_del(&env, sr);\n"
-      "  if (!keys_are(0x11, 0x22, 0)) return 83;\n"
-      "  /* The n-th GetByteArrayRegion (did, ar, sy, then the request after the shell pin) raising fails closed:\n"
-      "     no core call, no status write while pending, the shell pin is released, nothing leaks, and the real\n"
-      "     key buffer is zero by the last JNI call. With cp the failing call first copies its bytes (copy-then-throw),\n"
-      "     so even the first failure leaves non-zero key bytes to wipe. */\n"
-      "  for (int i = 0; i < 8; i++) {\n"
-      "    int nth = 1 + i % 4, cp = i / 4;\n"
-      "    st_arr[0] = -99;\n"
-      "    g_inject_gbreg_exc = nth;\n"
-      "    g_gbreg_copy_first = cp;\n"
-      "    key_probe();\n"
-      "    if (create_sealed(&env, NULL, s2, nm, 1, 1 << 20, &bd, &ba, 7, &bs, &req, &st) != NULL) return 84;\n"
-      "    wiped = key_zeroed(nth < 3 ? nth : 3, nth > 1 || cp);\n"
-      "    g_exc_pending = 0;\n"
-      "    g_gbreg_copy_first = 0;\n"
-      "    if (!wiped || g_inject_gbreg_exc != 0 || st_arr[0] != -99 || g_seal_calls != 2) return cp ? 100 : 84;\n"
-      "  }\n"
-      "  return 0;\n"
-      "}\n"
-      "static int drv_scalar_shell(jlong s2) {\n"
-      "  jlong one[1] = { -5 };\n"
-      "  MockLongs l1 = { 1, one }, l0 = { 0, one };\n"
-      "  jint cls[1] = { -5 };\n"
-      "  MockInts i1 = { 1, cls }, i0 = { 0, cls };\n"
-      "  if (JN(nativeFreeSpaceBytes)(&env, NULL, s2, &l0) != ADM_ERR_BAD_ARG) return 85;\n"
-      "  if (JN(nativeDetectDurabilityClass)(&env, NULL, s2, &i0) != ADM_ERR_BAD_ARG) return 85;\n"
-      "  if (one[0] != -5 || cls[0] != -5) return 85;\n"
-      "  if (JN(nativeDetectDurabilityClass)(&env, NULL, s2, &i1) != ADM_OK) return 86;\n"
-      "  if (cls[0] != ADM_DUR_CLASS_POWER) return 86;\n"
-      "  g_exc_pending = 1;\n"
-      "  int bad = JN(nativeFreeSpaceBytes)(&env, NULL, s2, &l1) != ADM_ERR_BAD_ARG ||\n"
-      "      JN(nativeSetMmapEnabled)(&env, NULL, s2, JNI_TRUE) != ADM_ERR_BAD_ARG ||\n"
-      "      JN(nativeMmapEnabled)(&env, NULL, s2) != JNI_FALSE ||\n"
-      "      JN(nativeDbDestroy)(&env, NULL, s2, (jstring)\"x\") != ADM_ERR_BAD_ARG ||\n"
-      "      JN(nativeProfileLevel)(&env, NULL, s2) != 1;\n"
-      "  g_exc_pending = 0;\n"
-      "  if (bad || one[0] != -5) return 87;\n"
-      "  if (JN(nativeProfileLevel)(NULL, NULL, s2) != 1) return 88;\n"
-      "  if (JN(nativeProfileLevel)(NULL, NULL, 0) != ADM_ERR_BAD_ARG) return 88;\n"
-      "  if (JN(nativeMmapEnabled)(&env, NULL, 0) != JNI_FALSE) return 88;\n"
-      "  /* A SetLongArrayRegion exception on the free-space write-back maps to ADM_ERR_IO. */\n"
-      "  g_inject_slreg_exc = 1;\n"
-      "  bad = JN(nativeFreeSpaceBytes)(&env, NULL, s2, &l1) != ADM_ERR_IO;\n"
-      "  g_exc_pending = 0;\n"
-      "  return bad ? 89 : 0;\n"
-      "}\n"))
+(def- env () -> int !ffi (m/env))
+(def- st () -> int !ffi (m/g 'st))
+(def- fl () -> int !ffi (m/g 'fl))
+(def- req () -> int !ffi (m/g 'req))
+(def- sh () -> i64 !ffi (m/g 'sh))
 
-  ;; Check key wipes on stale handles, sealed opens and failed key copies, plus the create heap precheck.
-  (def- jni-driver-seal-probe () -> str
-    (cat
-      "extern jlong JN(nativeDbOpenSealed)(JNIEnv *, jclass, jlong, jstring, jboolean, jbyteArray, jbyteArray, jlong,\n"
-      "                                    jbyteArray, jlong, jintArray);\n"
-      "static int drv_seal_probe(jlong s2) {\n"
-      "  uint8_t kd[32], ka[32], ks[32];\n"
-      "  memset(kd, 0x11, 32);\n"
-      "  memset(ka, 0x22, 32);\n"
-      "  memset(ks, 0x33, 32);\n"
-      "  MockBytes bd = { 32, kd }, ba = { 32, ka }, bs = { 32, ks };\n"
-      "  jstring nm = (jstring)\"sealed\";\n"
-      "  key_probe();\n"
-      "  int bad = JN(nativeDbCreateSealed)(&env, NULL, 0, nm, 1, 1 << 20, &bd, &ba, 7, &bs, &req, &st) != NULL;\n"
-      "  if (bad || !key_zeroed(3, 1) || st_arr[0] != ADM_ERR_BAD_ARG) return 98;\n"
-      "  st_arr[0] = 77;\n"
-      "  key_probe();\n"
-      "  bad = JN(nativeDbCreateSealed)(&env, NULL, s2, nm, 1, -1, &bd, &ba, 7, &bs, &req, &st) != NULL;\n"
-      "  if (bad || !key_zeroed(0, 0) || st_arr[0] != ADM_ERR_BAD_ARG || g_seal_calls != 2) return 98;\n"
-      "  /* A throwing length read is never an absent optional key. No copy may even be attempted. */\n"
-      "  g_alen_fault = &bs;\n"
-      "  fl_arr[0] = -99;\n"
-      "  int before = g_gbreg_calls, pending = g_pending_calls;\n"
-      "  jlong failed = JN(nativeDbOpenSealed)(&env, NULL, s2, nm, JNI_TRUE, &bd, &ba, 7, &bs, 0, &fl);\n"
-      "  if (failed || !g_exc_pending || g_pending_calls != pending) return 44;\n"
-      "  if (g_gbreg_calls != before || fl_arr[0] != -99) return 44;\n"
-      "  g_alen_fault = NULL;\n"
-      "  g_exc_pending = 0;\n"
-      "  for (int i = 0; i < 8; i++) {\n"
-      "    int nth = i % 4, cp = i / 4;\n"
-      "    fl_arr[0] = -99;\n"
-      "    g_inject_gbreg_exc = nth;\n"
-      "    g_gbreg_copy_first = cp;\n"
-      "    key_probe();\n"
-      "    jlong oh = JN(nativeDbOpenSealed)(&env, NULL, s2, nm, JNI_TRUE, &bd, &ba, 7, &bs, 0, &fl);\n"
-      "    int wiped = key_zeroed(nth == 0 ? 3 : nth, nth != 1 || cp);\n"
-      "    g_exc_pending = 0;\n"
-      "    g_gbreg_copy_first = 0;\n"
-      "    if (oh != 0 || !wiped || g_inject_gbreg_exc != 0) return cp ? 101 : 98;\n"
-      "    if (fl_arr[0] != (nth == 0 ? ADM_ERR_UNSUPPORTED_PROFILE : -99)) return 98;\n"
-      "  }\n"
-      "  /* A successful read-only sealed open routes every key, id, and flag, then wipes the key buffers. */\n"
-      "  if (g_open_sealed_calls != 2) return 47;\n"
-      "  /* A sealed open with a short out_flags still reports BAD_ARG in element 0. */\n"
-      "  MockInts one_fl = { 1, fl_arr };\n"
-      "  fl_arr[0] = -99;\n"
-      "  if (JN(nativeDbOpenSealed)(&env, NULL, s2, nm, JNI_TRUE, &bd, &ba, 7, &bs, 0, &one_fl) != 0) return 52;\n"
-      "  if (fl_arr[0] != ADM_ERR_BAD_ARG || g_open_sealed_calls != 2) return 52;\n"
-      "  key_probe();\n"
-      "  nm = (jstring)\"sealed_ok\";\n"
-      "  jlong oh = JN(nativeDbOpenSealed)(&env, NULL, s2, nm, JNI_FALSE, &bd, &ba, 7, &bs, 9, &fl);\n"
-      "  if (oh <= 0 || !key_zeroed(3, 1) || !keys_are(0x11, 0x22, 0x33) || g_open_sealed_calls != 3) return 47;\n"
-      "  if (g_seal_group != 7 || g_seal_min_gen != 9 || g_seal_sync_len != 32) return 47;\n"
-      "  if (g_last_require_writable != 0) return 47;\n"
-      "  if (fl_arr[0] != ADM_OK || fl_arr[1] != 0 || fl_arr[2] != 1) return 47;\n"
-      "  return JN(nativeDbClose)(&env, NULL, oh) == ADM_OK ? 0 : 96;\n"
-      "}\n"))
+;; Element 0 of the shared status array, and element i of the shared flags array.
+(def- st0 () -> i64 !ffi (m/i32-at (m/arr-data (st)) 0))
+(def- st0! ((v i64)) -> i64 !ffi (m/i32-at! (m/arr-data (st)) 0 v))
+(def- fl-at ((i i64)) -> i64 !ffi (m/i32-at (m/arr-data (fl)) i))
+(def- fl0! ((v i64)) -> i64 !ffi (m/i32-at! (m/arr-data (fl)) 0 v))
+(def- flags? ((x i64) (y i64) (z i64)) -> bool !ffi (and (fx= (fl-at 0) x) (fx= (fl-at 1) y) (fx= (fl-at 2) z)))
 
-  ;; Mock JNI driver part 9b2: sealed sync ops hand every argument to the core and { status, kind, skew } back to Java,
-  ;; and a sync-seal hands its plaintext request to the core (the part 1 probe checks its wipe).
-  (def- jni-driver-sync-sealed () -> str
-    (cat
-      "extern jbyteArray JN(nativeDbSyncSeal)(JNIEnv *, jclass, jlong, jint, jbyteArray, jintArray);\n"
-      "extern jbyteArray JN(nativeDbSyncPassSealed)(JNIEnv *, jclass, jlong, jstring, jlong, jlong, jintArray);\n"
-      "extern jbyteArray JN(nativeDbSyncStepSealed)(JNIEnv *, jclass, jlong, jint, jstring, jbyteArray, jlong, jlong,\n"
-      "                                             jintArray);\n"
-      "/* 1 iff r holds the 4 bytes `want`, the core saw role/peer/x/y, and the meta array reads { OK, 2, 5 }. */\n"
-      "static int sync_meta_ok(jbyteArray r, const char *want, int role, const char *peer, int64_t x, int64_t y) {\n"
-      "  MockBytes *b = (MockBytes *)r;\n"
-      "  int ok = b && b->len == 4 && memcmp(b->data, want, 4) == 0;\n"
-      "  ok = ok && g_sync_i32 == role && g_sync_x == x && g_sync_y == y && strcmp(g_sync_peer, peer) == 0;\n"
-      "  ok = ok && fl_arr[0] == ADM_OK && fl_arr[1] == 2 && fl_arr[2] == 5;\n"
-      "  m_del(&env, r);\n"
-      "  return ok;\n"
-      "}\n"
-      "static int drv_sync_sealed(jlong s2) {\n"
-      "  jlong db = JN(nativeDbOpen)(&env, NULL, s2, (jstring)\"notes\", JNI_TRUE, &fl);\n"
-      "  if (db <= 0) return 73;\n"
-      "#ifdef ADM_JNI_WRAP\n"
-      "  g_seal_src = &req;\n"
-      "#endif\n"
-      "  MockBytes *sr = (MockBytes *)JN(nativeDbSyncSeal)(&env, NULL, db, 2, &req, &st);\n"
-      "  if (!sr || st_arr[0] != ADM_OK || sr->len != 4 || memcmp(sr->data, \"ADMQ\", 4) != 0) return 55;\n"
-      "  if (g_sync_i32 != 2) return 55;\n"
-      "#ifdef ADM_JNI_WRAP\n"
-      "  if (g_seal_req || g_seal_copies != 1 || g_seal_frees != 1) return 49;\n"
-      "  if (g_seal_dirty) return 9;\n"
-      "  if (g_seal_wipes != 1) return 61;\n"
-      "  g_inject_gbreg_exc = 1;\n"
-      "  g_gbreg_copy_first = 1;\n"
-      "  st_arr[0] = -99;\n"
-      "  jbyteArray failed = JN(nativeDbSyncSeal)(&env, NULL, db, 3, &req, &st);\n"
-      "  if (failed || !g_exc_pending || g_sync_i32 != 2 || st_arr[0] != -99) return 55;\n"
-      "  if (g_seal_req || g_seal_copies != 2 || g_seal_frees != 2) return 53;\n"
-      "  if (g_seal_dirty) return 59;\n"
-      "  if (g_seal_wipes != 2) return 61;\n"
-      "  g_exc_pending = 0;\n"
-      "  g_gbreg_copy_first = 0;\n"
-      "  g_seal_src = NULL;\n"
-      "#endif\n"
-      "  m_del(&env, sr);\n"
-      "  jbyteArray r = JN(nativeDbSyncPassSealed)(&env, NULL, db, (jstring)\"peer-a\", 11, 12, &fl);\n"
-      "  if (fl_arr[1] != 2 || fl_arr[2] != 5) return 54;\n"
-      "  if (!sync_meta_ok(r, \"PASS\", -7, \"peer-a\", 11, 12)) return 58;\n"
-      "  r = JN(nativeDbSyncStepSealed)(&env, NULL, db, 1, (jstring)\"peer-b\", &req, 13, 14, &fl);\n"
-      "  if (!sync_meta_ok(r, \"ADMQ\", 1, \"peer-b\", 13, 14)) return 50;\n"
-      "  return JN(nativeDbClose)(&env, NULL, db) == ADM_OK ? 0 : 96;\n"
-      "}\n"))
+;; Element i of a long array.
+(def- long-at ((r int) (i i64)) -> i64 !ffi (m/i64-at (m/arr-data r) i))
+(def- longs? ((r int) (x i64) (y i64) (z i64)) -> bool !ffi
+  (and (fx= (long-at r 0) x) (fx= (long-at r 1) y) (fx= (long-at r 2) z)))
 
-  ;; Wrap allocation and slot operations on Linux to catch leaks, double releases and redundant locks at each step.
-  (def- jni-driver-wrap () -> str
-    (cat
-      "#ifdef ADM_JNI_WRAP\n"
-      "void *__real_malloc(size_t n);\n"
-      "void *__wrap_malloc(size_t n);\n"
-      "void __real_free(void *p);\n"
-      "void __wrap_free(void *p);\n"
-      "int64_t __real_adm_jni_s_slot_op(uint8_t *b, int64_t l, int64_t op, int64_t a0, int64_t a1, int64_t *io);\n"
-      "int64_t __wrap_adm_jni_s_slot_op(uint8_t *b, int64_t l, int64_t op, int64_t a0, int64_t a1, int64_t *io);\n"
-      "/* Fail allocations matching the armed size, count successful response allocations; g_ops counts slot\n"
-      "   ops by code (5 shell pin, 6 DB pin, 7 unpin), g_unpins counts unpins as no-op / live shell / live DB, and\n"
-      "   g_live_pins is the pin balance (a successful publish consumes its shell pin, and every unpin call, even a\n"
-      "   no-op one, must drop a live pin); all run under the adm_jni.c mutex. */\n"
-      "static size_t g_oom_size;\n"
-      "static int g_oom_hits, g_resp_mallocs, g_ops[32], g_unpins[3];\n"
-      "static long g_live_pins = 0;\n"
-      "/* Mirror of adm_jni.c's 32-byte AdmJniPin (handle, shell/dbh, resp, is_shell): an unpin's words are copied out\n"
-      "   by memcpy, so the counters never read the pin through an incompatible lvalue type or index past a member. */\n"
-      "typedef struct {\n"
-      "  int64_t handle;\n"
-      "  void *ptr;\n"
-      "  void *resp;\n"
-      "  int64_t is_shell;\n"
-      "} MockPin;\n"
-      "_Static_assert(sizeof(MockPin) == 32u, \"MockPin must mirror AdmJniPin\");\n"
-      "void *__wrap_malloc(size_t n) {\n"
-      "  if (g_oom_size && n == g_oom_size) {\n"
-      "    g_oom_hits++;\n"
-      "    return NULL;\n"
-      "  }\n"
-      "  if (n == 4194304u) g_resp_mallocs++;\n"
-      "  return __real_malloc(n);\n"
-      "}\n"
-      "void __wrap_free(void *p) {\n"
-      "  if (p != NULL && p == g_seal_req) {\n"
-      "    g_seal_dirty |= !all_zero(g_seal_req, g_seal_req_len);\n"
-      "    g_seal_frees++;\n"
-      "    g_seal_req = NULL;\n"
-      "  }\n"
-      "  __real_free(p);\n"
-      "}\n"
-      "int64_t __wrap_adm_jni_s_slot_op(uint8_t *b, int64_t l, int64_t op, int64_t a0, int64_t a1, int64_t *io) {\n"
-      "  MockPin p = {0, NULL, NULL, 0};\n"
-      "  if (op == 7 && io != NULL) memcpy(&p, io, sizeof(p));\n"
-      "  int live = p.ptr != NULL, shell = live && p.is_shell != 0;\n"
-      "  g_ops[op & 31]++;\n"
-      "  if (op == 3) boundary();\n"
-      "  if (op == 7) g_unpins[live ? (shell ? 1 : 2) : 0]++;\n"
-      "  int64_t r = __real_adm_jni_s_slot_op(b, l, op, a0, a1, io);\n"
-      "  if ((op == 5 || op == 6) && r == 0) g_live_pins++;\n"
-      "  if (op == 7 || (op == 3 && r != 0)) g_live_pins--;\n"
-      "  return r;\n"
-      "}\n"))
+;; The exact jboolean of nativeMmapEnabled. C defines only the low byte of the result register, and Java accepts no
+;; values but JNI_FALSE, 0, and JNI_TRUE, 1.
+(def- mmap ((h i64)) -> i64 !ffi (fxand (j-mmap (env) 0 h) 255))
 
-  ;; Mock JNI driver part 9d: Linux-only 4 MiB response-buffer OOM fault injection on all 8 DB byte entrypoints and
-  ;; both create paths, each checked against the part 9c pin counters.
-  (def- jni-driver-oom () -> str
-    (cat
-      "/* Zero the counters, seed non-error sentinels into both status arrays, and arm the 4 MiB OOM. */\n"
-      "static void oom_arm(void) {\n"
-      "  memset(g_ops, 0, sizeof(g_ops));\n"
-      "  memset(g_unpins, 0, sizeof(g_unpins));\n"
-      "  g_oom_hits = 0;\n"
-      "  g_resp_mallocs = 0;\n"
-      "  g_gbreg_calls = 0;\n"
-      "  st_arr[0] = 77;\n"
-      "  fl_arr[0] = 77;\n"
-      "  g_oom_size = 4194304u;\n"
-      "}\n"
-      "static int ops_sum(void) {\n"
-      "  int n = 0;\n"
-      "  for (int i = 0; i < 32; i++) n += g_ops[i];\n"
-      "  return n;\n"
-      "}\n"
-      "/* Disarm; 1 iff the call returned NULL with ADM_ERR_CAPACITY_EXCEEDED after exactly one failed malloc and\n"
-      "   `gbreg` GetByteArrayRegion calls, with exactly one pin of the right kind (`db`: DB pin op 6, else shell pin\n"
-      "   op 5), one unpin call that drops it live, and no other slot op. */\n"
-      "static int oom_ok(jbyteArray r, jint status, int db, int gbreg) {\n"
-      "  g_oom_size = 0;\n"
-      "  int acq = g_ops[db ? 6 : 5], rel = g_unpins[db ? 2 : 1], other = ops_sum() - acq - g_ops[7];\n"
-      "  int ok = r == NULL && status == ADM_ERR_CAPACITY_EXCEEDED && g_oom_hits == 1 && g_gbreg_calls == gbreg &&\n"
-      "      acq == 1 && rel == 1 && g_ops[7] == 1 && other == 0;\n"
-      "  if (!ok) {\n"
-      "    fprintf(stderr, \"OOM db=%d status=%d hits=%d gbreg=%d acq=%d rel=%d unpins=%d other=%d\\n\", db,\n"
-      "            (int)status, g_oom_hits, g_gbreg_calls, acq, rel, g_ops[7], other);\n"
-      "  }\n"
-      "  return ok;\n"
-      "}\n"
-      "static jbyteArray oom_db_call(int k, jlong db) {\n"
-      "  switch (k) {\n"
-      "    case 0: return JN(nativeDbExecRaw)(&env, NULL, db, &req, &st);\n"
-      "    case 1: return JN(nativeDbWriteRaw)(&env, NULL, db, &req, JNI_TRUE, &st);\n"
-      "    case 2: return JN(nativeDbMaintainCheckpoint)(&env, NULL, db, &st);\n"
-      "    case 3: return JN(nativeDbSyncStepDurable)(&env, NULL, db, &req, &st);\n"
-      "    case 4: return JN(nativeDbSyncSeal)(&env, NULL, db, 1, &req, &st);\n"
-      "    case 5: return JN(nativeDbSyncOpen)(&env, NULL, db, 1, &req, &st);\n"
-      "    case 6: return JN(nativeDbSyncPassSealed)(&env, NULL, db, (jstring)\"p\", 1, 1, &fl);\n"
-      "    default: return JN(nativeDbSyncStepSealed)(&env, NULL, db, 0, (jstring)\"p\", &req, 0, 0, &fl);\n"
-      "  }\n"
-      "}\n"
-      "/* Invalid lengths must stop before the first pin, allocation or copy. A JNI fault suppresses status. */\n"
-      "static int buffer_faults(jlong shell) {\n"
-      "  jlong db = JN(nativeDbOpen)(&env, NULL, shell, (jstring)\"notes\", JNI_TRUE, &fl);\n"
-      "  if (db <= 0) return 103;\n"
-      "  for (int fault = 0; fault <= 1; ++fault) {\n"
-      "    MockBytes bad = {fault ? 4 : 16777217, NULL};\n"
-      "    g_alen_fault = fault ? &bad : NULL;\n"
-      "    oom_arm();\n"
-      "    if (JN(nativeDbExecRaw)(&env, NULL, db, &bad, &st)) return 62;\n"
-      "    if (g_exc_pending != fault || st_arr[0] != (fault ? 77 : ADM_ERR_BAD_ARG)) return 62;\n"
-      "    g_exc_pending = 0;\n"
-      "    bad.len = fault ? 4 : 16777197;\n"
-      "    if (JN(nativeOpenWithOpts)(&env, NULL, shell, (jstring)\"notes\", JNI_TRUE, 1, &bad, &fl)) return 63;\n"
-      "    if (g_exc_pending != fault || fl_arr[0] != (fault ? 77 : ADM_ERR_BAD_ARG)) return 63;\n"
-      "    if (ops_sum() || g_gbreg_calls || g_oom_hits || g_resp_mallocs) return 64;\n"
-      "    g_alen_fault = NULL;\n"
-      "    g_exc_pending = 0;\n"
-      "  }\n"
-      "  /* A request OOM after allocating the response must return that buffer to the slot for retry. */\n"
-      "  oom_arm();\n"
-      "  g_oom_size = (size_t)req.len;\n"
-      "  jbyteArray r = JN(nativeDbExecRaw)(&env, NULL, db, &req, &st);\n"
-      "  if (!oom_ok(r, st_arr[0], 1, 0) || g_resp_mallocs != 1 || g_live_pins) return 65;\n"
-      "  r = JN(nativeDbExecRaw)(&env, NULL, db, &req, &st);\n"
-      "  if (!r || st_arr[0] || g_resp_mallocs != 1 || g_gbreg_calls != 1 || g_live_pins) return 66;\n"
-      "  m_del(&env, r);\n"
-      "  if (JN(nativeDbClose)(&env, NULL, db)) return 67;\n"
-      "  oom_arm();\n"
-      "  g_oom_size = (size_t)req.len;\n"
-      "  jlong h = JN(nativeOpenWithOpts)(&env, NULL, shell, (jstring)\"notes\", JNI_TRUE, 1, &req, &fl);\n"
-      "  if (h || !oom_ok(NULL, fl_arr[0], 0, 0) || g_resp_mallocs || g_live_pins) return 70;\n"
-      "  return 0;\n"
-      "}\n"
-      "/* Each DB op runs on a fresh slot (its response buffer attaches lazily); the released slot then serves an\n"
-      "   exec that attaches the buffer once. Creates skip the request copy once the private buffer fails. */\n"
-      "static int drv_oom(void) {\n"
-      "  jlong s3 = JN(nativeShellCreate)(&env, NULL, (jstring)\"/data/no_backup/AlienDB-Mobile-v1\",\n"
-      "                                   (jstring)\"/data\", 64*1024*1024, 4, &st);\n"
-      "  if (s3 <= 0) return 103;\n"
-      "  for (int k = 0; k < 8; k++) {\n"
-      "    jlong db = JN(nativeDbOpen)(&env, NULL, s3, (jstring)\"notes\", JNI_TRUE, &fl);\n"
-      "    if (db <= 0) return 103;\n"
-      "    oom_arm();\n"
-      "    jbyteArray r = oom_db_call(k, db);\n"
-      "    if (!oom_ok(r, k < 6 ? st_arr[0] : fl_arr[0], 1, 0)) return 104 + k;\n"
-      "    MockBytes *er = (MockBytes *)JN(nativeDbExecRaw)(&env, NULL, db, &req, &st);\n"
-      "    int bad = !er || st_arr[0] != ADM_OK || g_resp_mallocs != 1;\n"
-      "    m_del(&env, er);\n"
-      "    /* The unpin handed the buffer to the slot: a second exec allocates nothing. */\n"
-      "    er = (MockBytes *)JN(nativeDbExecRaw)(&env, NULL, db, &req, &st);\n"
-      "    bad = bad || !er || st_arr[0] != ADM_OK || g_resp_mallocs != 1;\n"
-      "    m_del(&env, er);\n"
-      "    if (bad || JN(nativeDbClose)(&env, NULL, db) != ADM_OK) return 112 + k;\n"
-      "  }\n"
-      "  oom_arm();\n"
-      "  jbyteArray r = JN(nativeDbCreate)(&env, NULL, s3, (jstring)\"notes\", 1, 1 << 20, &req, &st);\n"
-      "  if (!oom_ok(r, st_arr[0], 0, 0)) return 120;\n"
-      "  uint8_t k32[32];\n"
-      "  memset(k32, 0x44, 32);\n"
-      "  MockBytes bk = { 32, k32 };\n"
-      "  int calls0 = g_seal_calls;\n"
-      "  oom_arm();\n"
-      "  key_probe();\n"
-      "  r = JN(nativeDbCreateSealed)(&env, NULL, s3, (jstring)\"sealed\", 1, 1 << 20, &bk, &bk, 7, &bk, &req, &st);\n"
-      "  int wiped = key_zeroed(3, 1);\n"
-      "  if (!oom_ok(r, st_arr[0], 0, 3) || !wiped || g_seal_calls != calls0) return 121;\n"
-      "  int rc = buffer_faults(s3);\n"
-      "  if (rc) return rc;\n"
-      "  if (JN(nativeShellDestroy)(&env, NULL, s3) != ADM_OK) return 122;\n"
-      "  printf(\"[PASS] adm_jni OOM: 8 DB byte ops + 2 creates (4 MiB), exact-once pin release\\n\");\n"
-      "  return 0;\n"
-      "}\n"
-      "#else\n"
-      "static int drv_oom(void) {\n"
-      "  return 0;\n"
-      "}\n"
-      "#endif\n"))
+(def- drop! ((r int)) -> i64 !ffi (m/m-del (env) r))
 
-  ;; Mock JNI driver part 10: DB-pinned scalar entrypoints, SetByteArrayRegion raising inside finish_jbyte_resp, and
-  ;; the Wave 12N step runner over a dedicated shell.
-  (def- jni-driver-scalar-db () -> str
-    (cat
-      "static int drv_scalar_db(jlong s2) {\n"
-      "  jlong one[1] = { -5 };\n"
-      "  MockLongs l1 = { 1, one }, l0 = { 0, one };\n"
-      "  jlong db = JN(nativeDbOpen)(&env, NULL, s2, (jstring)\"notes\", JNI_TRUE, &fl);\n"
-      "  if (db <= 0) return 90;\n"
-      "  if (JN(nativeDbFlush)(&env, NULL, db, NULL) != ADM_OK) return 90;\n"
-      "  if (JN(nativeDbFlush)(&env, NULL, db, &l0) != ADM_OK) return 90;\n"
-      "  if (JN(nativeDbFlush)(NULL, NULL, db, &l1) != ADM_ERR_BAD_ARG) return 90;\n"
-      "  if (one[0] != -5) return 90;\n"
-      "  g_exc_pending = 1;\n"
-      "  int bad = JN(nativeDbFlush)(&env, NULL, db, &l1) != ADM_OK ||\n"
-      "      JN(nativeMappedSegmentCount)(&env, NULL, db) != -1 ||\n"
-      "      JN(nativeSetSegFormat)(&env, NULL, db, 1) != ADM_ERR_BAD_ARG;\n"
-      "  g_exc_pending = 0;\n"
-      "  if (bad || one[0] != -5) return 91;\n"
-      "  if (JN(nativeDbManifestGeneration)(&env, NULL, db, &l0) != ADM_ERR_BAD_ARG) return 92;\n"
-      "  if (one[0] != -5) return 92;\n"
-      "  if (JN(nativeDbManifestGeneration)(&env, NULL, db, &l1) != ADM_OK || one[0] != 41) return 92;\n"
-      "  if (JN(nativeSetSegFormat)(&env, NULL, db, 3) != ADM_ERR_BAD_ARG) return 93;\n"
-      "  if (JN(nativeDbFlush)(&env, NULL, db, &l1) != ADM_OK || one[0] != 7) return 93;\n"
-      "  g_inject_slreg_exc = 1;\n"
-      "  bad = JN(nativeDbFlush)(&env, NULL, db, &l1) != ADM_ERR_IO;\n"
-      "  g_exc_pending = 0;\n"
-      "  if (bad) return 94;\n"
-      "  /* SetByteArrayRegion raising inside finish_jbyte_resp frees the new array, skips the status write, and the\n"
-      "     sync-open plaintext response buffer is still wiped in full. */\n"
-      "  int del0 = g_del_calls;\n"
-      "  g_so_mode = 0;\n"
-      "  st_arr[0] = -99;\n"
-      "  g_inject_sbreg_exc = 1;\n"
-      "  bad = JN(nativeDbSyncOpen)(&env, NULL, db, 1, &req, &st) != NULL;\n"
-      "  g_exc_pending = 0;\n"
-      "  if (bad || g_inject_sbreg_exc != 0 || g_del_calls != del0 + 1 || st_arr[0] != -99 || !so_wiped()) return 95;\n"
-      "  if (JN(nativeDbClose)(&env, NULL, db) != ADM_OK) return 96;\n"
-      "  if (JN(nativeMappedSegmentCount)(&env, NULL, db) != -1) return 96;\n"
-      "  return 0;\n"
-      "}\n"
-      "static int drv_scalar_sealed(void) {\n"
-      "  jlong s2 = JN(nativeShellCreate)(&env, NULL,\n"
-      "      (jstring)\"/data/no_backup/AlienDB-Mobile-v1\", (jstring)\"/data\", 64*1024*1024, 4, &st);\n"
-      "  if (s2 <= 0) return 81;\n"
-      "  int rc = drv_seal_routing(s2);\n"
-      "  if (rc == 0) rc = drv_seal_probe(s2);\n"
-      "  if (rc == 0) rc = drv_sync_sealed(s2);\n"
-      "  if (rc == 0) rc = drv_scalar_shell(s2);\n"
-      "  if (rc == 0) rc = drv_scalar_db(s2);\n"
-      "  if (rc == 0 && JN(nativeShellDestroy)(&env, NULL, s2) != ADM_OK) rc = 97;\n"
-      "  return rc;\n"
-      "}\n"))
+;; True for a byte array that holds exactly these 4 ASCII bytes.
+(def- holds? ((r int) (want str)) -> bool !ffi
+  (and (not (= r 0)) (fx= (m/arr-len r) 4) (equal (ffi-read-str (m/arr-data r) 4) want)))
 
-  ;; Check handle-scoped durability loss across slot reuse, cross-thread range merges and close reports.
-  (def- jni-driver-loss-handle () -> str
-    (cat
-      "typedef struct {\n"
-      "  AdmDurabilityLostFn cb;\n"
-      "  void *ctx;\n"
-      "  uint64_t from, to;\n"
-      "} LossArg;\n"
-      "static void *loss_cb_fn(void *p) {\n"
-      "  LossArg *a = (LossArg *)p;\n"
-      "  a->cb(a->ctx, a->from, a->to);\n"
-      "  return NULL;\n"
-      "}\n"
-      "static int drv_loss_handle(void) {\n"
-      "  jlong s5 = JN(nativeShellCreate)(&env, NULL, (jstring)\"/data/no_backup/AlienDB-Mobile-v1\",\n"
-      "                                   (jstring)\"/data\", 64*1024*1024, 4, &st);\n"
-      "  jlong a = JN(nativeDbOpen)(&env, NULL, s5, (jstring)\"notes\", JNI_TRUE, &fl);\n"
-      "  if (s5 <= 0 || a <= 0) return 123;\n"
-      "  LossArg stale = { g_last_opened_dbh->cb, g_last_opened_dbh->cb_ctx, 1, UINT64_MAX };\n"
-      "  if (stale.cb == NULL || JN(nativeDbClose)(&env, NULL, a) != ADM_OK) return 123;\n"
-      "  jlong b = JN(nativeDbOpen)(&env, NULL, s5, (jstring)\"loss_on_close\", JNI_TRUE, &fl);\n"
-      "  if (b <= 0 || b == a || (b & 127) != (a & 127)) return 123;\n"
-      "  int check = drv_region_faults(s5, b);\n"
-      "  if (check) return check;\n"
-      "  loss_cb_fn(&stale);\n"
-      "  jlong rng[2] = { 77, 77 };\n"
-      "  MockLongs lr = { 2, rng };\n"
-      "  if (JN(nativePollDurabilityLoss)(&env, NULL, b, &lr) != 0 || rng[0] != 77) return 123;\n"
-      "  LossArg own = { g_last_opened_dbh->cb, g_last_opened_dbh->cb_ctx, 30, 31 };\n"
-      "  loss_cb_fn(&own);\n"
-      "  own.from = 28;\n"
-      "  own.to = 29;\n"
-      "  pthread_t th;\n"
-      "  if (pthread_create(&th, NULL, loss_cb_fn, &own) != 0) return 123;\n"
-      "  pthread_join(th, NULL);\n"
-      "  /* Refuse a short range before taking the loss. The next full poll must still try to write it. */\n"
-      "  MockLongs short_lr = { 1, rng };\n"
-      "  if (JN(nativePollDurabilityLoss)(&env, NULL, b, &short_lr) != ADM_ERR_BAD_ARG) return 109;\n"
-      "  if (rng[0] != 77 || rng[1] != 77) return 109;\n"
-      "  /* A failed write-back still consumes the range; then the close merges a new loss with its own. */\n"
-      "  g_inject_slreg_exc = 1;\n"
-      "  jint prc = JN(nativePollDurabilityLoss)(&env, NULL, b, &lr);\n"
-      "  g_exc_pending = 0;\n"
-      "  if (prc != ADM_ERR_IO || JN(nativePollDurabilityLoss)(&env, NULL, b, &lr) != 0) return 123;\n"
-      "  loss_cb_fn(&own);\n"
-      "  if (JN(nativePollDurabilityLoss)(&env, NULL, b, &lr) != 1 || rng[0] != 28 || rng[1] != 29) return 123;\n"
-      "  own.to = 21;\n"
-      "  own.from = 18;\n"
-      "  loss_cb_fn(&own);\n"
-      "  jlong cl[3] = { 0, 0, 0 };\n"
-      "  MockLongs clo = { 3, cl };\n"
-      "  if (JN(nativeDbCloseWithLoss)(&env, NULL, b, &clo) != ADM_ERR_DURABILITY_LOST) return 123;\n"
-      "  if (cl[0] != 1 || cl[1] != 18 || cl[2] != 25) return 123;\n"
-      "  return JN(nativeShellDestroy)(&env, NULL, s5) == ADM_OK ? 0 : 123;\n"
-      "}\n"))
+;; True when a byte call succeeded with these 4 bytes.
+(def- reply? ((r int) (want str)) -> bool !ffi (and (not (= r 0)) (fx= (st0) (a/st-ok)) (holds? r want)))
 
-  ;; Mock JNI driver part 10b: a shell create whose out_status length read or write raises must roll back, leaking
-  ;; neither its table slot nor its core shell across 20 faults of each kind; every free slot stays usable.
-  (def- jni-driver-shell-fault () -> str
-    (cat
-      "static jlong fault_shell_create(void) {\n"
-      "  return JN(nativeShellCreate)(&env, NULL, (jstring)\"/data/no_backup/AlienDB-Mobile-v1\",\n"
-      "                               (jstring)\"/data\", 64*1024*1024, 4, &st);\n"
-      "}\n"
-      "/* Fill the shell table, then destroy every new shell; returns the count, or -1 on a failed destroy. */\n"
-      "static int free_shell_slots(void) {\n"
-      "  jlong h[17];\n"
-      "  int n = 0;\n"
-      "  while (n < 17 && (h[n] = fault_shell_create()) > 0) n++;\n"
-      "  for (int i = 0; i < n; i++) {\n"
-      "    if (JN(nativeShellDestroy)(&env, NULL, h[i]) != ADM_OK) return -1;\n"
-      "  }\n"
-      "  return n;\n"
-      "}\n"
-      "static int drv_shell_fault(void) {\n"
-      "  int free0 = free_shell_slots(), live0 = g_live_shells;\n"
-      "  if (free0 < 1 || free0 > 16) return 117;\n"
-      "  jint untouched = 77;\n"
-      "  MockInts empty = { 0, &untouched };\n"
-      "  for (int i = 0; i < 2; i++) {\n"
-      "    g_inject_sireg_exc = 2; /* No write is permitted for either absent or empty status. */\n"
-      "    jlong h = JN(nativeShellCreate)(&env, NULL, (jstring)\"/root\", (jstring)\"/data\", 1 << 20, 4,\n"
-      "                                     i ? &empty : NULL);\n"
-      "    if (h <= 0 || g_exc_pending || untouched != 77 || g_inject_sireg_exc != 2) return i ? 114 : 113;\n"
-      "    g_inject_sireg_exc = 0;\n"
-      "    if (JN(nativeShellDestroy)(&env, NULL, h) != ADM_OK || g_live_shells != live0) return 115;\n"
-      "  }\n"
-      "  for (int i = 0; i < 40; i++) {\n"
-      "    if (i < 20) g_inject_sireg_exc = 2;\n"
-      "    else g_alen_fault = &st;\n"
-      "    jlong h = fault_shell_create();\n"
-      "    int raised = g_exc_pending;\n"
-      "    g_exc_pending = 0;\n"
-      "    g_alen_fault = NULL;\n"
-      "    g_inject_sireg_exc = 0;\n"
-      "    if (h != 0 || !raised) return 117;\n"
-      "    if (g_live_shells != live0) return 118;\n"
-      "  }\n"
-      "  if (free_shell_slots() != free0) return 119;\n"
-      "  if (st_arr[0] != ADM_ERR_CAPACITY_EXCEEDED || g_live_shells != live0) return 120;\n"
-      "  jlong missing = JN(nativeShellCreate)(&env, NULL, (jstring)\"/no-shell\", (jstring)\"/data\", 1, 1, &st);\n"
-      "  if (missing || st_arr[0] != ADM_ERR_IO || g_live_shells != live0) return 116;\n"
-      "  jlong failed = JN(nativeShellCreate)(&env, NULL, (jstring)\"/core-error\", (jstring)\"/data\", 1, 1, &st);\n"
-      "  if (failed || st_arr[0] != ADM_ERR_LOCKED || g_live_shells != live0) return 116;\n"
-      "  printf(\"[PASS] adm_jni shell create: 40 faulted out_status calls leaked 0 of %d free slots\\n\", free0);\n"
-      "  return 0;\n"
-      "}\n"))
+;; Open a shell on the usual directories.
+(def- new-shell () -> i64 !ffi
+  (j-shell-create (env) 0 (m/cs "/data/no_backup/AlienDB-Mobile-v1") (m/cs "/data") 67108864 4 (st)))
+(def- end-shell ((h i64)) -> i64 !ffi (m/end-shell (env) h))
 
-  ;; Mock JNI driver part 11: shell teardown, bridge store-id and live-hint validation, and the ordered step runner.
-  (def- jni-driver-bridge-main () -> str
-    (cat
-      "static int drv_bridge(void) {\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy(&env, NULL, sh) != ADM_OK) return 14;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(&env, NULL, (jstring)\"notes.v1\") != ADM_ERR_BAD_ARG) return 15;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(&env, NULL, (jstring)\"notes_v1\") != ADM_OK) return 28;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(&env, NULL, (jstring)\"a..b\") != ADM_ERR_BAD_ARG) return 16;\n"
-      "  char long65[66]; memset(long65, 'a', 65); long65[65] = '\\0';\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(&env, NULL, (jstring)long65) != ADM_ERR_BAD_ARG) return 17;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeEmitLiveHint(&env, NULL, (jstring)\"notes_v1\", (jstring)\"items.list:v1\", 7) != ADM_OK) return 29;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeEmitLiveHint(&env, NULL, (jstring)\"notes.v1\", (jstring)\"items\", 7) != ADM_ERR_BAD_ARG) return 30;\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeEmitLiveHint(&env, NULL, (jstring)\"notes_v1\", (jstring)\"a..b\", 7) != ADM_ERR_BAD_ARG) return 31;\n"
-      "  const char mod_utf8_nul[4] = { 'a', (char)0xC0, (char)0x80, '\\0' };\n"
-      "  if (Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(&env, NULL, (jstring)mod_utf8_nul) != ADM_ERR_BAD_ARG) return 32;\n"
-      "  return 0;\n"
-      "}\n"
-      "int main(void) {\n"
-      "  int (*const steps[])(void) = {\n"
-      "    drv_basic, drv_slots, drv_flags, drv_sync_open, drv_bridge, drv_scalar_sealed, drv_oom,\n"
-      "    drv_loss_handle, drv_shell_fault, drv_string_bounds\n"
-      "  };\n"
-      "  for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {\n"
-      "    int rc = steps[i]();\n"
-      "    /* _exit keeps the exact failing step code (LeakSanitizer would report the aborted run's live state). */\n"
-      "    if (rc != 0) _exit(rc);\n"
-      "    /* A sensitive buffer was still live at a wipe boundary. */\n"
-      "    if (g_late_wipe) _exit(9);\n"
-      "#ifdef ADM_JNI_WRAP\n"
-      "    /* Every pin taken during a step is dropped (or consumed by a publish) by the step's end. */\n"
-      "    if (g_live_pins != 0) _exit(97);\n"
-      "#endif\n"
-      "  }\n"
-      "  /* JNI exception hygiene: no rejected mock call ran while an exception was pending. */\n"
-      "  if (g_pending_calls != 0) _exit(99);\n"
-      "  printf(\"[PASS] adm_jni strict C11 compile and live mock-JNI harness\\n\");\n"
-      "  return 0;\n"
-      "}\n"))
+;; Plain writable open, option open without search definitions, and close.
+(def- open-db ((h i64) (name str)) -> i64 !ffi (j-open (env) 0 h (m/cs name) 1 (fl)))
+(def- open-mm ((name str) (mm i64) (defs int)) -> i64 !ffi (j-open-opts (env) 0 (sh) (m/cs name) 1 mm defs (fl)))
+(def- open-v2 ((mm i64) (verify i64) (fmt i64) (defs int) (out int)) -> i64 !ffi
+  (j-open-opts2 (env) 0 (sh) (m/cs "notes") 1 mm verify fmt defs out))
+(def- close-db ((h i64)) -> i64 !ffi (j-close (env) 0 h))
+(def- exec ((h i64)) -> int !ffi (j-exec (env) 0 h (req) (st)))
+(def- opened? ((h i64)) -> bool !ffi (and (fx> h 0) (fx= (fl-at 0) (a/st-ok))))
 
-  ;; A length fault must stop before a pin. Try both a pending exception and a negative mock length without one,
-  ;; then fail the final status write after a successful byte response and count local references.
-  (def- jni-driver-region-faults () -> str
-    (cat
-      "static int drv_region_faults(jlong shell, jlong db) {\n"
-      "  jint data[3] = { 77, 78, 79 };\n"
-      "  MockInts out = { 3, data };\n"
-      "  g_watch = &out;\n"
-      "  for (int raise = 0; raise < 2; raise++) {\n"
-      "    g_alen_fault = raise ? &out : NULL;\n"
-      "    out.len = raise ? 3 : -1;\n"
-      "    g_reads = 0;\n"
-      "#ifdef ADM_JNI_WRAP\n"
-      "    int ops = ops_sum();\n"
-      "#endif\n"
-      "    if (JN(nativeDbMaintainCheckpoint)(&env, NULL, db, &out)) return 105;\n"
-      "    if (g_reads != 1 || g_exc_pending != raise || data[0] != 77) return 105;\n"
-      "#ifdef ADM_JNI_WRAP\n"
-      "    if (ops_sum() != ops) return 105;\n"
-      "#endif\n"
-      "    g_exc_pending = 0;\n"
-      "    if (JN(nativeDbOpen)(&env, NULL, shell, (jstring)\"notes\", JNI_TRUE, &out)) return 106;\n"
-      "    if (g_reads != 2 || g_exc_pending != raise || data[0] != 77) return 106;\n"
-      "#ifdef ADM_JNI_WRAP\n"
-      "    if (ops_sum() != ops) return 106;\n"
-      "#endif\n"
-      "    g_exc_pending = 0;\n"
-      "  }\n"
-      "  g_alen_fault = NULL;\n"
-      "  out.len = 1;\n"
-      "  int del = g_del_calls, alloc = g_newba_calls;\n"
-      "  g_inject_sireg_exc = 2;\n"
-      "  if (JN(nativeDbExecRaw)(&env, NULL, db, &req, &out)) return 107;\n"
-      "  if (g_reads != 3 || !g_exc_pending || data[0] != 77 || g_newba_calls != alloc + 1) return 107;\n"
-      "  if (g_del_calls != del + 1) return 108;\n"
-      "  g_exc_pending = 0;\n"
-      "  g_watch = NULL;\n"
-      "  return 0;\n"
-      "}\n"))
+;; ---- Threads ----
 
-  ;; Reject strings without room for the NUL before walking UTF-8. Just below the cap both length and copy must run.
-  (def- jni-driver-string-bounds () -> str
-    (cat
-      "static int drv_string_bounds(void) {\n"
-      "  static char big[1048576 + 1];\n"
-      "  static const int len[4] = { 64, 65, 4096, 1048576 };\n"
-      "  for (int i = 0; i < 4; i++) {\n"
-      "    memset(big, 'a', (size_t)len[i]);\n"
-      "    big[len[i]] = '\\0';\n"
-      "    int ok = len[i] == 64;\n"
-      "    g_utflen_calls = g_utfreg_calls = 0;\n"
-      "    jint r = JN(nativeValidateBridgeStoreId)(&env, NULL, (jstring)big);\n"
-      "    if (r != (ok ? ADM_OK : ADM_ERR_BAD_ARG) || g_utflen_calls != ok || g_utfreg_calls != ok) return 100;\n"
-      "    if (len[i] < 4096) continue;\n"
-      "    g_utflen_calls = g_utfreg_calls = 0;\n"
-      "    jlong h = JN(nativeShellCreate)(&env, NULL, (jstring)big, (jstring)\"/data\", 1 << 20, 4, &st);\n"
-      "    if (h != 0 || st_arr[0] != ADM_ERR_BAD_ARG || g_utflen_calls || g_utfreg_calls) return 101;\n"
-      "  }\n"
-      "  /* U+20AC: 1365 units fit with the NUL; 1366 pass the unit check but overflow in bytes. */\n"
-      "  for (int n = 1365; n <= 1366; n++) {\n"
-      "    for (int j = 0; j < n; j++) memcpy(big + 3*j, \"\\xe2\\x82\\xac\", 3);\n"
-      "    big[3*n] = 0;\n"
-      "    if (m_slen(&env, (jstring)big) != n) return 110;\n"
-      "    g_forbid_region = n == 1366 ? (jstring)big : NULL;\n"
-      "    g_expected_root = big;\n"
-      "    g_utflen_calls = 0;\n"
-      "    g_utfreg_calls = 0;\n"
-      "    st_arr[0] = 77;\n"
-      "    jlong h = JN(nativeShellCreate)(&env, NULL, (jstring)big, (jstring)\"/data\", 1 << 20, 4, &st);\n"
-      "    g_forbid_region = NULL;\n"
-      "    g_expected_root = NULL;\n"
-      "    if (n == 1365) {\n"
-      "      if (h <= 0 || st_arr[0] != ADM_OK || g_utflen_calls != 2 || g_utfreg_calls != 2) return 110;\n"
-      "      if (JN(nativeShellDestroy)(&env, NULL, h) != ADM_OK) return 110;\n"
-      "    } else if (h || st_arr[0] != ADM_ERR_BAD_ARG || g_utflen_calls != 1 || g_utfreg_calls) return 111;\n"
-      "  }\n"
-      "  puts(\"[PASS] JNI shell: NULL/empty status and 1365/1366 three-byte path boundary\");\n"
-      "  return 0;\n"
-      "}\n"))
+;; Start fn on a new thread. Its block holds the pthread_t, a handle, a result, and ready and go words, in 8-byte steps.
+(def- start ((fn int) (h i64)) -> int !ffi
+  (let ((b (m/scratch 40)))
+    (m/i64-at! b 1 h)
+    (if (fx= (t-create b 0 fn b) 0) b 0)))
+(def- join! ((b int)) -> i64 !ffi (t-join (ffi-read-u64 b 0) 0))
 
-  ;; Full mock-JNI C11 driver source, assembled from its bounded parts in file order.
-  (def jni-driver-src () -> str
-    (cat (mocks/jni-driver-prefix) (jni-driver-basic) (jni-driver-slots) (jni-driver-flags) (jni-driver-sync-open)
-         (jni-driver-core-sealed) (jni-driver-scalar-sealed) (jni-driver-seal-probe) (jni-driver-sync-sealed)
-         (jni-driver-wrap) (jni-driver-oom) (jni-driver-scalar-db) (jni-driver-region-faults)
-         (jni-driver-loss-handle) (jni-driver-shell-fault)
-         (jni-driver-string-bounds) (jni-driver-bridge-main))))
+;; Close from a thread that does not own the DB.
+(def close-thread ((b int)) -> int !ffi (progn (m/i64-at! b 2 (j-close (env) 0 (m/i64-at b 1))) 0))
+
+;; Read the segment count, which only the owner may do, then cancel, which any thread may do.
+(def cancel-thread ((b int)) -> int !ffi
+  (progn (m/i64-at! b 2 (j-mapped (env) 0 (m/i64-at b 1))) (j-cancel (env) 0 (m/i64-at b 1)) 0))
+
+;; Cancel once the main thread is inside the checkpoint.
+(def ckpt-thread ((b int)) -> int !ffi
+  (progn (m/lock!) (m/wait! (m/word-p 'ckpt-entered)) (m/unlock!) (j-cancel (env) 0 (m/i64-at b 1)) 0))
+
+;; Cancel n times.
+(def- cancel-n ((h i64) (n i64)) -> i64 !ffi (if (fx= n 0) 0 (progn (j-cancel (env) 0 h) (cancel-n h (fx- n 1)))))
+
+;; Report ready, wait for go, then cancel 4000 times against the main thread's close and reopen.
+(def race-thread ((b int)) -> int !ffi
+  (progn
+    (m/lock!)
+    (m/i64-at! b 3 1)
+    (m/wake!)
+    (m/wait! (ffi-ptr-add b 32))
+    (m/unlock!)
+    (cancel-n (m/i64-at b 1) 4000)
+    0))
+
+;; ---- Steps ----
+
+;; Shell, create and open, byte ops, durability-loss polling, and owner-thread checks.
+(def- drv-basic () -> i64 !ffi
+  (drive
+    (m/s! 'sh (new-shell))
+    (need 1 (fx> (sh) 0) (fx= (st0) (a/st-ok)))
+    (need 2 (fx= (j-profile (env) 0 (sh)) 1))
+    (need 3 (fx= (j-class (env) 0 (sh) (st)) (a/st-ok)) (fx= (st0) (a/class-power)))
+    (need 4 (fx= (j-free-space (env) 0 (sh) (m/g 'sp)) (a/st-ok)) (fx= (long-at (m/g 'sp) 0) 123456789))
+    (let cr (j-create (env) 0 (sh) (m/cs "notes") (a/mode-full) 33554432 (req) (st)))
+    (need 5 (reply? cr "ADMR"))
+    (drop! cr)
+    (let db (open-db (sh) "loss_on_close"))
+    (need 6 (fx> db 0) (flags? (a/st-ok) 1 0))
+    ;; A plain open is an all-default V2 record with the writable flag and no search definitions.
+    (need 6 (fx= (m/g 'last-rw) 1) (fx= (m/g 'last-mmap) 0) (fx= (m/g 'last-verify) 0))
+    (need 6 (fx= (m/g 'last-segfmt) 0) (fx= (m/g 'last-defs-len) 0))
+    (need 7 (fx= (end-shell (sh)) (a/st-locked)))
+    (let er (exec db))
+    (need 8 (reply? er "ADMQ"))
+    (drop! er)
+    (need 8 (= (j-exec (env) 0 db 0 (st)) 0))
+    (need 8 (fx= (st0) (a/st-bad-arg)))
+    (let wr (j-write (env) 0 db (req) 255 (st)))
+    (need 33 (reply? wr "WRIT"))
+    (drop! wr)
+    ;; A committed write whose response array can't be allocated has an unknown outcome.
+    (m/s! 'inject-newba 2)
+    (need 33 (= (j-write (env) 0 db (req) 1 (st)) 0) (fx= (st0) (a/st-unknown)))
+    (let lsn (m/longs (list 0)))
+    (need 34 (fx= (j-flush (env) 0 db lsn) (a/st-ok)) (fx= (long-at lsn 0) 7))
+    (let ck (j-ckpt (env) 0 db (st)))
+    (need 35 (reply? ck "CKPT"))
+    (drop! ck)
+    (let sr (j-sync-step (env) 0 db (req) (st)))
+    (need 36 (reply? sr "SYNC"))
+    (drop! sr)
+    (let rb (j-random (env) 0 8))
+    (need 37 (not (= rb 0)) (fx= (m/arr-len rb) 8) (fx= (ffi-read-u8 (m/arr-data rb) 0) 90))
+    (need 37 (fx= (m/g 'random-wipes) 1))
+    (drop! rb)
+    (step (drv-loss-poll db))
+    (let b (start (ffi-callback close-thread ((b c-ptr)) -> c-ptr) db))
+    (need 10 (not (= b 0)))
+    (join! b)
+    (need 10 (fx= (m/i64-at b 2) (a/st-bad-arg)))
+    (let lost (m/longs (list 0 0 0)))
+    (need 11 (fx= (j-close-loss (env) 0 db lost) (a/st-lost)))
+    (need 22 (longs? lost 1 20 25))
+    (need 12 (fx= (close-db db) (a/st-bad-arg)))
+    (need 13 (fx= (j-destroy (env) 0 (sh) (m/g 'destroy-name)) (a/st-ok)))))
+
+;; A lossy request reports its range to the next poll once. A poll without a loss writes nothing.
+(def- drv-loss-poll ((db i64)) -> i64 !ffi
+  (drive
+    (need 18 (fx= (j-loss-cb (env) 0 db 1) (a/st-ok)))
+    (need 19 (= (j-exec (env) 0 db (m/byte-list (list 76 79 83 83)) (st)) 0) (fx= (st0) (a/st-lost)))
+    (let rng (m/longs (list 0 0)))
+    (need 20 (fx= (j-poll (env) 0 db rng) 1) (fx= (long-at rng 0) 10) (fx= (long-at rng 1) 12))
+    (m/s! 'inject-slreg 1)
+    (need 21 (fx= (j-poll (env) 0 db rng) 0))
+    (need 21 (fx= (m/g 'inject-slreg) 1) (fx= (m/g 'exc) 0) (fx= (long-at rng 0) 10) (fx= (long-at rng 1) 12))
+    (m/s! 'inject-slreg 0)))
+
+;; Open n DBs into the handles at p, or return 24.
+(def- open-all ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((h (m/i64-at! p i (open-db (sh) "notes")))) (if (opened? h) (open-all p (fx+ i 1) n) 24))))
+
+;; Close n DBs, or return 27.
+(def- close-all ((p int) (i i64) (n i64)) -> i64 !ffi
+  (cond ((fx= i n) 0) ((fx= (close-db (m/i64-at p i)) (a/st-ok)) (close-all p (fx+ i 1) n)) (t 27)))
+
+;; Full DB table, mmap switches, golden search definitions, and cancels from other threads.
+(def- drv-slots () -> i64 !ffi
+  (drive
+    ;; With all 64 slots taken, the 65th open can't publish. Its shell must stay pinned across adm_db_close.
+    (let sh2 (new-shell))
+    (need 23 (fx> sh2 0))
+    (let slots (m/scratch 512))
+    (step (open-all slots 0 64))
+    (m/s! 'probe-shell sh2)
+    (m/s! 'probe-locked 0)
+    (let over (open-db sh2 "notes"))
+    (m/s! 'probe-shell 0)
+    (need 25 (fx= over 0) (fx= (fl-at 0) (a/st-capacity)) (fx= (m/g 'probe-locked) 1))
+    (need 25 (fx= (fl-at 1) 0) (fx= (fl-at 2) 0))
+    (need 26 (fx= (end-shell sh2) (a/st-ok)))
+    (step (close-all slots 0 64))
+    (need 38 (fx= (mmap (sh)) 1))
+    (need 39 (fx= (j-set-mmap (env) 0 (sh) 0) (a/st-ok)))
+    (need 40 (fx= (mmap (sh)) 0))
+    (let defs (m/g 'defs))
+    (need 41 (fx= (open-mm "notes" 9 defs) 0) (fx= (fl-at 0) (a/st-bad-arg)))
+    (let db (open-mm "notes" 1 defs))
+    (need 42 (opened? db) (fx= (m/g 'last-mmap) 1) (fx= (m/g 'last-defs-len) 90)
+          (fx= (c-memcmp (m/off 2048) (m/arr-data defs) 90) 0))
+    (need 42 (fx= (m/g 'last-verify) 0) (fx= (m/g 'last-segfmt) 0) (fx= (m/g 'last-rw) 1))
+    (need 43 (fx= (j-mapped (env) 0 db) 3))
+    (m/s! 'mapped-override 4294967295)
+    (need 43 (fx= (j-mapped (env) 0 db) 2147483647))
+    (m/s! 'mapped-override 0)
+    (m/s! 'total-cancel 0)
+    (let b (start (ffi-callback cancel-thread ((b c-ptr)) -> c-ptr) db))
+    (need 10 (not (= b 0)))
+    (join! b)
+    (need 45 (fx= (m/i64-at b 2) -1) (fx= (m/g 'total-cancel) 1))
+    (j-cancel (env) 0 db)
+    (need 46 (fx= (m/g 'total-cancel) 2))
+    (need 96 (fx= (close-db db) (a/st-ok)))
+    (step (drv-ckpt-cancel))
+    (step (drv-cancel-race))))
+
+;; Block inside adm_db_maintain_checkpoint until another thread cancels.
+(def- drv-ckpt-cancel () -> i64 !ffi
+  (drive
+    (let db (open-mm "wait_ckpt" 0 0))
+    (need 73 (opened? db))
+    (m/s! 'ckpt-entered 0)
+    (let b (start (ffi-callback ckpt-thread ((b c-ptr)) -> c-ptr) db))
+    (need 10 (not (= b 0)))
+    (let busy (j-ckpt (env) 0 db (st)))
+    (join! b)
+    (need 51 (= busy 0) (fx= (st0) (a/st-busy)))
+    (need 96 (fx= (close-db db) (a/st-ok)))))
+
+;; Race 4000 cancels against a close and an immediate reuse of the slot. None may reach the closed DB or the new one.
+(def- drv-cancel-race () -> i64 !ffi
+  (drive
+    (let old (open-mm "notes" 0 0))
+    (need 73 (opened? old))
+    (let b (start (ffi-callback race-thread ((b c-ptr)) -> c-ptr) old))
+    (need 10 (not (= b 0)))
+    (m/lock!)
+    (m/wait! (ffi-ptr-add b 24))
+    (m/i64-at! b 4 1)
+    (m/wake!)
+    (m/unlock!)
+    (need 96 (fx= (close-db old) (a/st-ok)))
+    (let new (open-mm "notes" 0 0))
+    (let dbh (m/g 'last-dbh))
+    (join! b)
+    (j-cancel (env) 0 old)
+    (need 56 (opened? new) (fx= (fxand old 127) (fxand new 127)) (not (fx= old new)))
+    (need 57 (not (= dbh 0)) (fx= (m/i64-at dbh 5) 0))
+    (need 96 (fx= (close-db new) (a/st-ok)))))
+
+;; Rollback of a failed flags write, V2 open options, segment formats, loss-free closes, and short flag arrays.
+(def- drv-flags () -> i64 !ffi
+  (drive
+    ;; The write-back of an open raises. The rollback close must still count the DB against its shell.
+    (let sr (new-shell))
+    (need 81 (fx> sr 0))
+    (m/s! 'probe-shell sr)
+    (m/s! 'probe-locked 0)
+    (m/s! 'inject-sireg 1)
+    (m/s! 'exc 0)
+    (let rb (j-open-opts (env) 0 sr (m/cs "notes") 1 1 (m/g 'defs) (fl)))
+    (m/s! 'probe-shell 0)
+    (m/s! 'exc 0)
+    (need 60 (fx= rb 0) (fx= (m/g 'probe-locked) 1))
+    (need 14 (fx= (end-shell sr) (a/st-ok)))
+    (need 48 (fx= (j-set-mmap (env) 0 (sh) 1) (a/st-ok)))
+    (let defs (m/g 'defs))
+    (need 62 (fx= (open-v2 1 9 2 defs (fl)) 0) (fx= (fl-at 0) (a/st-bad-arg)))
+    (need 63 (fx= (open-v2 1 2 3 defs (fl)) 0) (fx= (fl-at 0) (a/st-bad-arg)))
+    (let db (open-v2 1 1 2 defs (fl)))
+    (need 64 (opened? db) (fx= (m/g 'last-verify) 1) (fx= (m/g 'last-segfmt) 2))
+    (need 64 (fx= (m/g 'last-mmap) 1) (fx= (m/g 'last-defs-len) 90))
+    (need 65 (fx= (j-set-segfmt (env) 0 db 0) (a/st-bad-arg)))
+    (need 66 (fx= (j-set-segfmt (env) 0 db 1) (a/st-ok)) (fx= (m/g 'last-set-segfmt) 1))
+    (need 67 (fx= (j-set-segfmt (env) 0 db 2) (a/st-ok)) (fx= (m/g 'last-set-segfmt) 2))
+    ;; A loss-free close writes zeros over the sentinels.
+    (let none (m/longs (list 77 77 77)))
+    (need 68 (fx= (j-close-loss (env) 0 db none) (a/st-ok)) (longs? none 0 0 0))
+    ;; A plain open ignores a null or short flags array. The option opens refuse a short one and leave it alone.
+    (let short (m/ints (list -99)))
+    (let nf (j-open (env) 0 (sh) (m/cs "notes") 1 0))
+    (need 69 (fx> nf 0) (fx= (close-db nf) (a/st-ok)))
+    (let sf (j-open (env) 0 (sh) (m/cs "notes") 1 short))
+    (need 70 (fx> sf 0) (fx= (m/i32-at (m/arr-data short) 0) -99))
+    (need 70 (fx= (close-db sf) (a/st-ok)))
+    (need 71 (fx= (j-open-opts (env) 0 (sh) (m/cs "notes") 1 0 0 short) 0) (fx= (m/i32-at (m/arr-data short) 0) -99))
+    (need 72 (fx= (open-v2 0 0 0 0 short) 0) (fx= (m/i32-at (m/arr-data short) 0) -99))
+    ;; Core success without a handle opens nothing.
+    (need 72 (fx= (open-db (sh) "no_handle") 0) (fx= (fl-at 0) (a/st-io)))))
+
+;; Sync-open mode of the newest DB, and whether its whole 4 MiB response was filled and then wiped.
+(def- so-mode! ((mode i64)) -> i64 !ffi (m/i64-at! (m/g 'last-dbh) 7 mode))
+(def- so-resp () -> int !ffi (m/i64-at (m/g 'last-dbh) 8))
+(def- so-wiped? () -> bool !ffi
+  (and (not (= (so-resp) 0)) (fx= (m/i64-at (m/g 'last-dbh) 9) 4194304) (m/all-zero? (so-resp) 4194304)))
+(def- sync-open ((db i64)) -> int !ffi (j-sync-open (env) 0 db 1 (req) (st)))
+
+;; A failed sync-open must report its status and wipe the response.
+(def- so-fails ((db i64) (mode i64) (want i64)) -> i64 !ffi
+  (drive
+    (so-mode! mode)
+    (st0! -99)
+    (need 75 (= (sync-open db) 0))
+    (need 75 (fx= (st0) want))
+    (need 76 (so-wiped?))))
+
+;; Response wipes after core calls, untouched buffers after a failed copy, and local-reference cleanup.
+(def- drv-sync-open () -> i64 !ffi
+  (drive
+    (let db (open-db (sh) "notes"))
+    (need 73 (fx> db 0))
+    (let so (sync-open db))
+    (need 74 (not (= so 0)) (fx= (st0) (a/st-ok)) (fx= (m/arr-len so) 8) (fx= (ffi-read-u8 (m/arr-data so) 7) 90)
+          (so-wiped?))
+    (drop! so)
+    (step (so-fails db 1 (a/st-auth)))
+    (step (so-fails db 2 (a/st-capacity)))
+    ;; An exception after NewByteArray frees the array and blocks the status write. A NULL array without an
+    ;; exception reports a capacity error.
+    (so-mode! 0)
+    (st0! -99)
+    (let del0 (m/g 'del-calls))
+    (m/s! 'inject-newba 1)
+    (need 77 (= (sync-open db) 0))
+    (m/s! 'exc 0)
+    (need 77 (fx= (m/g 'del-calls) (fx+ del0 1)) (fx= (st0) -99) (so-wiped?))
+    (m/s! 'inject-newba 2)
+    (need 77 (= (sync-open db) 0))
+    (need 77 (fx= (m/g 'del-calls) (fx+ del0 1)) (fx= (st0) (a/st-capacity)) (so-wiped?))
+    ;; A failed request copy never reaches the core, so the slot's response buffer isn't scrubbed.
+    (ffi-write-u8 (so-resp) 0 165)
+    (m/s! 'inject-gbreg 1)
+    (need 102 (= (sync-open db) 0))
+    (m/s! 'exc 0)
+    (need 102 (fx= (m/g 'inject-gbreg) 0) (fx= (ffi-read-u8 (so-resp) 0) 165))
+    (ffi-write-u8 (so-resp) 0 0)
+    (need 78 (fx= (close-db db) (a/st-ok)))
+    ;; A pending exception skips NewByteArray. One raised by it frees the array.
+    (let new0 (m/g 'newba-calls))
+    (m/s! 'exc 1)
+    (need 79 (= (j-random (env) 0 8) 0))
+    (m/s! 'exc 0)
+    (need 79 (fx= (m/g 'newba-calls) new0) (fx= (m/g 'del-calls) (fx+ del0 1)))
+    (m/s! 'inject-newba 1)
+    (need 80 (= (j-random (env) 0 8) 0))
+    (m/s! 'exc 0)
+    (need 80 (fx= (m/g 'newba-calls) (fx+ new0 1)) (fx= (m/g 'del-calls) (fx+ del0 2)))
+    (need 80 (fx= (m/g 'random-wipes) 3))))
+
+;; ---- Sealed databases ----
+
+;; Create the DB "sealed" in shell h with a heap budget. The keys come from the arrays kept by drv-sealed.
+(def- create-sealed ((h i64) (heap i64) (ks (list int)) (out int)) -> int !ffi
+  (j-create-sealed (env) 0 h (m/cs "sealed") 1 heap (nth 0 ks) (nth 1 ks) 7 (nth 2 ks) (req) out))
+(def- open-sealed ((h i64) (name str) (rw i64) (ks (list int)) (gen i64) (out int)) -> i64 !ffi
+  (j-open-sealed (env) 0 h (m/cs name) rw (nth 0 ks) (nth 1 ks) 7 (nth 2 ks) gen out))
+
+;; True when 32 bytes from offset o of the captured keys all equal v.
+(def- key-is? ((o i64) (v i64)) -> bool !ffi (fx= (c-memcmp (m/off (fx+ 2176 o)) (m/arr-data (m/bytes 32 v)) 32) 0))
+(def- keys-are? ((did i64) (ar i64) (sy i64)) -> bool !ffi (and (key-is? 0 did) (key-is? 32 ar) (key-is? 64 sy)))
+
+;; Creates whose n-th region copy (three keys, then the request behind the shell pin) raises, first without and then
+;; after copying its bytes. No core call, no status write while pending, no leaked pin, and no key bytes left at the end.
+(def- create-faults ((h i64) (ks (list int)) (i i64)) -> i64 !ffi
+  (if (fx= i 8) 0
+    (let* ((n (fx+ 1 (fxand i 3))) (cp (fxshr i 2)))
+      (drive
+        (st0! -99)
+        (m/s! 'inject-gbreg n)
+        (m/s! 'gbreg-copy-first cp)
+        (m/key-probe!)
+        (need 84 (= (create-sealed h 1048576 ks (st)) 0))
+        (let wiped (m/key-zeroed? (if (fx< n 3) n 3) (if (or (fx> n 1) (fx= cp 1)) 1 0)))
+        (m/s! 'exc 0)
+        (m/s! 'gbreg-copy-first 0)
+        (need (if (fx= cp 1) 100 84) wiped (fx= (m/g 'inject-gbreg) 0) (fx= (st0) -99) (fx= (m/g 'seal-calls) 2))
+        (step (create-faults h ks (fx+ i 1)))))))
+
+;; Sealed creates route each key to its own field, with and without the optional sync key.
+(def- drv-seal-routing ((h i64) (ks (list int))) -> i64 !ffi
+  (drive
+    (m/key-probe!)
+    (let sr (create-sealed h 1048576 ks (st)))
+    (let wiped (m/key-zeroed? 3 1))
+    (need 82 (not (= sr 0)) wiped (fx= (st0) (a/st-ok)) (fx= (m/arr-len sr) 4))
+    (need 82 (fx= (m/g 'seal-calls) 1) (fx= (m/g 'seal-sync-len) 32))
+    (drop! sr)
+    (need 82 (keys-are? 17 34 51))
+    (m/key-probe!)
+    (let s2 (create-sealed h 1048576 (list (nth 0 ks) (nth 1 ks) 0) (st)))
+    (let wiped2 (m/key-zeroed? 2 1))
+    (need 83 (not (= s2 0)) wiped2 (fx= (st0) (a/st-ok)) (fx= (m/g 'seal-calls) 2) (fx= (m/g 'seal-sync-len) 0))
+    (drop! s2)
+    (need 83 (keys-are? 17 34 0))
+    (step (create-faults h ks 0))))
+
+;; Sealed opens whose n-th key copy raises, or none when n is 0, in both copy modes.
+(def- open-faults ((h i64) (ks (list int)) (i i64)) -> i64 !ffi
+  (if (fx= i 8) 0
+    (let* ((n (fxand i 3)) (cp (fxshr i 2)))
+      (drive
+        (fl0! -99)
+        (m/s! 'inject-gbreg n)
+        (m/s! 'gbreg-copy-first cp)
+        (m/key-probe!)
+        (let oh (open-sealed h "sealed" 1 ks 0 (fl)))
+        (let wiped (m/key-zeroed? (if (fx= n 0) 3 n) (if (or (not (fx= n 1)) (fx= cp 1)) 1 0)))
+        (m/s! 'exc 0)
+        (m/s! 'gbreg-copy-first 0)
+        (need (if (fx= cp 1) 101 98) (fx= oh 0) wiped (fx= (m/g 'inject-gbreg) 0))
+        (need 98 (fx= (fl-at 0) (if (fx= n 0) (a/st-bad-profile) -99)))
+        (step (open-faults h ks (fx+ i 1)))))))
+
+;; Key wipes on stale handles, sealed opens and failed copies, plus the heap check that comes before any copy.
+(def- drv-seal-probe ((h i64) (ks (list int))) -> i64 !ffi
+  (drive
+    (m/key-probe!)
+    (need 98 (= (create-sealed 0 1048576 ks (st)) 0) (m/key-zeroed? 3 1) (fx= (st0) (a/st-bad-arg)))
+    (st0! 77)
+    (m/key-probe!)
+    (need 98 (= (create-sealed h -1 ks (st)) 0) (m/key-zeroed? 0 0) (fx= (st0) (a/st-bad-arg)) (fx= (m/g 'seal-calls) 2))
+    ;; A length read that raises is never an absent optional key, and no copy may follow it.
+    (m/s! 'alen-fault (nth 2 ks))
+    (fl0! -99)
+    (let before (m/g 'gbreg-calls))
+    (let pending (m/g 'pending-calls))
+    (let failed (open-sealed h "sealed" 1 ks 0 (fl)))
+    (need 44 (fx= failed 0) (fx= (m/g 'exc) 1) (fx= (m/g 'pending-calls) pending))
+    (need 44 (fx= (m/g 'gbreg-calls) before) (fx= (fl-at 0) -99))
+    (m/s! 'alen-fault 0)
+    (m/s! 'exc 0)
+    (step (open-faults h ks 0))
+    (need 47 (fx= (m/g 'open-sealed-calls) 2))
+    ;; A sealed open with a short flags array still reports its error in element 0.
+    (fl0! -99)
+    (need 52 (fx= (open-sealed h "sealed" 1 ks 0 (m/like (fl) 1)) 0))
+    (need 52 (fx= (fl-at 0) (a/st-bad-arg)) (fx= (m/g 'open-sealed-calls) 2))
+    ;; A read-only sealed open routes every key, id and flag.
+    (m/key-probe!)
+    (let oh (open-sealed h "sealed_ok" 0 ks 9 (fl)))
+    (need 47 (fx> oh 0) (m/key-zeroed? 3 1) (keys-are? 17 34 51) (fx= (m/g 'open-sealed-calls) 3))
+    (need 47 (fx= (m/g 'seal-group) 7) (fx= (m/g 'seal-min-gen) 9) (fx= (m/g 'seal-sync-len) 32))
+    (need 47 (fx= (m/g 'last-rw) 0))
+    (need 47 (flags? (a/st-ok) 0 1))
+    (need 96 (fx= (close-db oh) (a/st-ok)))))
+
+;; True when r holds these 4 bytes, the core saw this role, peer, x and y, and the meta array reads OK, 2, 5.
+(def- sync-meta? ((r int) (want str) (role i64) (peer str) (x i64) (y i64)) -> bool !ffi
+  (let ((ok (and (holds? r want) (fx= (m/g 'sync-i32) role) (fx= (m/g 'sync-x) x) (fx= (m/g 'sync-y) y)
+                 (equal (m/text (m/off 2304)) peer) (flags? (a/st-ok) 2 5))))
+    (drop! r)
+    ok))
+
+;; A sync-seal hands its plaintext request to the core, wipes it once and frees it, also when its copy raises.
+(def- drv-sync-seal ((db i64)) -> i64 !ffi
+  (drive
+    (m/s! 'seal-src (req))
+    (let sr (j-sync-seal (env) 0 db 2 (req) (st)))
+    (need 55 (reply? sr "ADMQ"))
+    (need 55 (fx= (m/g 'sync-i32) 2))
+    (need 49 (fx= (m/g 'seal-req) 0) (fx= (m/g 'seal-copies) 1) (fx= (m/g 'seal-frees) 1))
+    (need 9 (fx= (m/g 'seal-dirty) 0))
+    (need 61 (fx= (m/g 'seal-wipes) 1))
+    (m/s! 'inject-gbreg 1)
+    (m/s! 'gbreg-copy-first 1)
+    (st0! -99)
+    (let failed (j-sync-seal (env) 0 db 3 (req) (st)))
+    (need 55 (= failed 0) (fx= (m/g 'exc) 1) (fx= (m/g 'sync-i32) 2) (fx= (st0) -99))
+    (need 53 (fx= (m/g 'seal-req) 0) (fx= (m/g 'seal-copies) 2) (fx= (m/g 'seal-frees) 2))
+    (need 59 (fx= (m/g 'seal-dirty) 0))
+    (need 61 (fx= (m/g 'seal-wipes) 2))
+    (m/s! 'exc 0)
+    (m/s! 'gbreg-copy-first 0)
+    (m/s! 'seal-src 0)
+    (drop! sr)))
+
+;; Sealed sync ops pass every argument to the core and return its status, kind and skew.
+(def- drv-sync-sealed ((h i64)) -> i64 !ffi
+  (drive
+    (let db (open-db h "notes"))
+    (need 73 (fx> db 0))
+    (step (drv-sync-seal db))
+    (let r (j-pass-sealed (env) 0 db (m/cs "peer-a") 11 12 (fl)))
+    (need 54 (fx= (fl-at 1) 2) (fx= (fl-at 2) 5))
+    (need 58 (sync-meta? r "PASS" -7 "peer-a" 11 12))
+    (let r2 (j-step-sealed (env) 0 db 1 (m/cs "peer-b") (req) 13 14 (fl)))
+    (need 50 (sync-meta? r2 "ADMQ" 1 "peer-b" 13 14))
+    (need 96 (fx= (close-db db) (a/st-ok)))))
+
+;; ---- Scalar methods ----
+
+;; Shell-pinned scalars with short arrays, a pending exception, no env, a null handle, and a failed write-back.
+(def- drv-scalar-shell ((h i64)) -> i64 !ffi
+  (drive
+    (let l1 (m/longs (list -5)))
+    (let i1 (m/ints (list -5)))
+    (need 85 (fx= (j-free-space (env) 0 h (m/like l1 0)) (a/st-bad-arg)))
+    (need 85 (fx= (j-class (env) 0 h (m/like i1 0)) (a/st-bad-arg)))
+    (need 85 (fx= (long-at l1 0) -5) (fx= (m/i32-at (m/arr-data i1) 0) -5))
+    (need 86 (fx= (j-class (env) 0 h i1) (a/st-ok)))
+    (need 86 (fx= (m/i32-at (m/arr-data i1) 0) (a/class-power)))
+    (m/s! 'exc 1)
+    (let good (and (fx= (j-free-space (env) 0 h l1) (a/st-bad-arg)) (fx= (j-set-mmap (env) 0 h 1) (a/st-bad-arg))
+                   (fx= (mmap h) 0) (fx= (j-destroy (env) 0 h (m/cs "x")) (a/st-bad-arg))
+                   (fx= (j-profile (env) 0 h) 1)))
+    (m/s! 'exc 0)
+    (need 87 good (fx= (long-at l1 0) -5))
+    (need 88 (fx= (j-profile 0 0 h) 1))
+    (need 88 (fx= (j-profile 0 0 0) (a/st-bad-arg)))
+    (need 88 (fx= (mmap 0) 0))
+    (m/s! 'inject-slreg 1)
+    (let rc (j-free-space (env) 0 h l1))
+    (m/s! 'exc 0)
+    (need 89 (fx= rc (a/st-io)))))
+
+;; DB-pinned scalars, and a SetByteArrayRegion that raises after a sync-open.
+(def- drv-scalar-db ((h i64)) -> i64 !ffi
+  (drive
+    (let l1 (m/longs (list -5)))
+    (let l0 (m/like l1 0))
+    (let db (open-db h "notes"))
+    (need 90 (fx> db 0))
+    (need 90 (fx= (j-flush (env) 0 db 0) (a/st-ok)))
+    (need 90 (fx= (j-flush (env) 0 db l0) (a/st-ok)))
+    (need 90 (fx= (j-flush 0 0 db l1) (a/st-bad-arg)))
+    (need 90 (fx= (long-at l1 0) -5))
+    (m/s! 'exc 1)
+    (let good (and (fx= (j-flush (env) 0 db l1) (a/st-ok)) (fx= (j-mapped (env) 0 db) -1)
+                   (fx= (j-set-segfmt (env) 0 db 1) (a/st-bad-arg))))
+    (m/s! 'exc 0)
+    (need 91 good (fx= (long-at l1 0) -5))
+    (need 92 (fx= (j-manifest (env) 0 db l0) (a/st-bad-arg)))
+    (need 92 (fx= (long-at l1 0) -5))
+    (need 92 (fx= (j-manifest (env) 0 db l1) (a/st-ok)) (fx= (long-at l1 0) 41))
+    (need 93 (fx= (j-set-segfmt (env) 0 db 3) (a/st-bad-arg)))
+    (need 93 (fx= (j-flush (env) 0 db l1) (a/st-ok)) (fx= (long-at l1 0) 7))
+    (m/s! 'inject-slreg 1)
+    (let rc (j-flush (env) 0 db l1))
+    (m/s! 'exc 0)
+    (need 94 (fx= rc (a/st-io)))
+    ;; The new array is freed, the status is not written, and the plaintext response is still wiped.
+    (let del0 (m/g 'del-calls))
+    (st0! -99)
+    (m/s! 'inject-sbreg 1)
+    (let r (sync-open db))
+    (m/s! 'exc 0)
+    (need 95 (= r 0) (fx= (m/g 'inject-sbreg) 0) (fx= (m/g 'del-calls) (fx+ del0 1)) (fx= (st0) -99) (so-wiped?))
+    (need 96 (fx= (close-db db) (a/st-ok)))
+    (need 96 (fx= (j-mapped (env) 0 db) -1))))
+
+;; Sealed and scalar cases over one shell of their own.
+(def- drv-sealed () -> i64 !ffi
+  (drive
+    (let h (new-shell))
+    (need 81 (fx> h 0))
+    (let ks (list (m/bytes 32 17) (m/bytes 32 34) (m/bytes 32 51)))
+    (step (drv-seal-routing h ks))
+    (step (drv-seal-probe h ks))
+    (step (drv-sync-sealed h))
+    (step (drv-scalar-shell h))
+    (step (drv-scalar-db h))
+    (need 97 (fx= (end-shell h) (a/st-ok)))))
+
+;; ---- Allocation failures ----
+
+;; Zero the counters, seed both status arrays, and fail the next allocations of n bytes.
+(def- oom-arm! ((n i64)) -> i64 !ffi
+  (progn (m/wipe-ops!) (m/s! 'oom-hits 0) (m/s! 'resp-mallocs 0) (m/s! 'gbreg-calls 0) (st0! 77) (fl0! 77) (m/s! 'oom-size n)))
+
+;; Disarm. True when the call returned NULL with a capacity error after one failed allocation and gbreg region copies,
+;; with one pin of the right kind, one unpin that dropped it live, and no other slot op.
+(def- oom-ok? ((r int) (status i64) (db bool) (gbreg i64)) -> bool (!io !ffi)
+  (let* ((_ (m/s! 'oom-size 0)) (acq (m/op-count (if db 6 5))) (rel (m/unpins (if db 2 1))) (un (m/op-count 7))
+         (other (fx- (fx- (m/ops-sum) acq) un))
+         (ok (and (= r 0) (fx= status (a/st-capacity)) (fx= (m/g 'oom-hits) 1) (fx= (m/g 'gbreg-calls) gbreg)
+                  (fx= acq 1) (fx= rel 1) (fx= un 1) (fx= other 0))))
+    (if ok 0
+      (print-err (cat "OOM db=" (str db) " status=" (str status) " hits=" (str (m/g 'oom-hits)) " gbreg="
+                      (str (m/g 'gbreg-calls)) " acq=" (str acq) " rel=" (str rel) " unpins=" (str un) " other=" (str other))))
+    ok))
+
+;; DB byte method k of 8. The last two report through the flags array.
+(def- byte-op ((k i64) (db i64)) -> int !ffi
+  (cond ((fx= k 0) (exec db))
+        ((fx= k 1) (j-write (env) 0 db (req) 1 (st)))
+        ((fx= k 2) (j-ckpt (env) 0 db (st)))
+        ((fx= k 3) (j-sync-step (env) 0 db (req) (st)))
+        ((fx= k 4) (j-sync-seal (env) 0 db 1 (req) (st)))
+        ((fx= k 5) (sync-open db))
+        ((fx= k 6) (j-pass-sealed (env) 0 db (m/cs "p") 1 1 (fl)))
+        (t (j-step-sealed (env) 0 db 0 (m/cs "p") (req) 0 0 (fl)))))
+
+;; Fail the response buffer of each byte method on a fresh slot. The released slot then serves an exec that attaches
+;; the buffer once, and a second exec that allocates nothing.
+(def- oom-ops ((h i64) (k i64)) -> i64 (!io !ffi)
+  (if (fx= k 8) 0
+    (drive
+      (let db (open-db h "notes"))
+      (need 103 (fx> db 0))
+      (oom-arm! 4194304)
+      (let r (byte-op k db))
+      (need (fx+ 104 k) (oom-ok? r (if (fx< k 6) (st0) (fl-at 0)) t 0))
+      (let e1 (exec db))
+      (let ok1 (and (not (= e1 0)) (fx= (st0) (a/st-ok)) (fx= (m/g 'resp-mallocs) 1)))
+      (drop! e1)
+      (let e2 (exec db))
+      (let ok2 (and (not (= e2 0)) (fx= (st0) (a/st-ok)) (fx= (m/g 'resp-mallocs) 1)))
+      (drop! e2)
+      (need (fx+ 112 k) ok1 ok2 (fx= (close-db db) (a/st-ok)))
+      (step (oom-ops h (fx+ k 1))))))
+
+;; Refuse a request array before any pin, allocation or copy: one that is a byte too long, then one whose length read
+;; raises. The exception also suppresses the status write.
+(def- length-faults ((h i64) (db i64) (fault bool)) -> i64 !ffi
+  (drive
+    (let bad (m/empty-bytes (if fault 4 16777217)))
+    (let seeded (if fault 77 (a/st-bad-arg)))
+    (let exc (if fault 1 0))
+    (m/s! 'alen-fault (if fault bad 0))
+    (oom-arm! 4194304)
+    (need 62 (= (j-exec (env) 0 db bad (st)) 0))
+    (need 62 (fx= (m/g 'exc) exc) (fx= (st0) seeded))
+    (m/s! 'exc 0)
+    (m/arr-len! bad (if fault 4 16777197))
+    (need 63 (fx= (j-open-opts (env) 0 h (m/cs "notes") 1 1 bad (fl)) 0))
+    (need 63 (fx= (m/g 'exc) exc) (fx= (fl-at 0) seeded))
+    (need 64 (fx= (m/ops-sum) 0) (fx= (m/g 'gbreg-calls) 0) (fx= (m/g 'oom-hits) 0) (fx= (m/g 'resp-mallocs) 0))
+    (m/s! 'alen-fault 0)
+    (m/s! 'exc 0)))
+
+;; Bad request lengths, then a request buffer that can't be allocated on an exec and on an open.
+(def- drv-buffer-faults ((h i64)) -> i64 (!io !ffi)
+  (drive
+    (let db (open-db h "notes"))
+    (need 103 (fx> db 0))
+    (step (length-faults h db nil))
+    (step (length-faults h db t))
+    ;; The response was allocated first, so the slot keeps it for the retry.
+    (oom-arm! 4)
+    (let r (exec db))
+    (need 65 (oom-ok? r (st0) t 0) (fx= (m/g 'resp-mallocs) 1) (fx= (m/g 'live-pins) 0))
+    (let r2 (exec db))
+    (need 66 (not (= r2 0)) (fx= (st0) 0) (fx= (m/g 'resp-mallocs) 1) (fx= (m/g 'gbreg-calls) 1) (fx= (m/g 'live-pins) 0))
+    (drop! r2)
+    (need 67 (fx= (close-db db) 0))
+    (oom-arm! 4)
+    (let oh (j-open-opts (env) 0 h (m/cs "notes") 1 1 (req) (fl)))
+    (need 70 (fx= oh 0) (oom-ok? 0 (fl-at 0) nil 0) (fx= (m/g 'resp-mallocs) 0) (fx= (m/g 'live-pins) 0))))
+
+;; Failed 4 MiB response buffers on the 8 DB byte methods and both creates. A create skips the request copy then.
+(def- drv-oom () -> i64 (!io !ffi)
+  (drive
+    (let h (new-shell))
+    (need 103 (fx> h 0))
+    (step (oom-ops h 0))
+    (oom-arm! 4194304)
+    (let r (j-create (env) 0 h (m/cs "notes") 1 1048576 (req) (st)))
+    (need 120 (oom-ok? r (st0) nil 0))
+    (let k (m/bytes 32 68))
+    (let calls0 (m/g 'seal-calls))
+    (oom-arm! 4194304)
+    (m/key-probe!)
+    (let r2 (create-sealed h 1048576 (list k k k) (st)))
+    (let wiped (m/key-zeroed? 3 1))
+    (need 121 (oom-ok? r2 (st0) nil 3) wiped (fx= (m/g 'seal-calls) calls0))
+    (step (drv-buffer-faults h))
+    (need 122 (fx= (end-shell h) (a/st-ok)))
+    (print "[PASS] adm_jni OOM: 8 DB byte ops + 2 creates (4 MiB), exact-once pin release")))
+
+;; ---- Durability loss across handles and threads ----
+
+;; A length fault must stop before a pin, as a pending exception and as a negative length without one.
+(def- alen-faults ((h i64) (db i64) (out int) (raise bool)) -> i64 !ffi
+  (drive
+    (let exc (if raise 1 0))
+    (let first (m/arr-data out))
+    (m/s! 'alen-fault (if raise out 0))
+    (m/arr-len! out (if raise 3 -1))
+    (m/s! 'reads 0)
+    (let ops (m/ops-sum))
+    (need 105 (= (j-ckpt (env) 0 db out) 0))
+    (need 105 (fx= (m/g 'reads) 1) (fx= (m/g 'exc) exc) (fx= (m/i32-at first 0) 77))
+    (need 105 (fx= (m/ops-sum) ops))
+    (m/s! 'exc 0)
+    (need 106 (fx= (j-open (env) 0 h (m/cs "notes") 1 out) 0))
+    (need 106 (fx= (m/g 'reads) 2) (fx= (m/g 'exc) exc) (fx= (m/i32-at first 0) 77))
+    (need 106 (fx= (m/ops-sum) ops))
+    (m/s! 'exc 0)))
+
+;; Status array faults around a pin, then a failed status write after a successful byte response.
+(def- drv-region-faults ((h i64) (db i64)) -> i64 !ffi
+  (drive
+    (let out (m/ints (list 77 78 79)))
+    (m/s! 'watch out)
+    (step (alen-faults h db out nil))
+    (step (alen-faults h db out t))
+    (m/s! 'alen-fault 0)
+    (m/arr-len! out 1)
+    (let del0 (m/g 'del-calls))
+    (let new0 (m/g 'newba-calls))
+    (m/s! 'inject-sireg 2)
+    (need 107 (= (j-exec (env) 0 db (req) out) 0))
+    (need 107 (fx= (m/g 'reads) 3) (fx= (m/g 'exc) 1) (fx= (m/i32-at (m/arr-data out) 0) 77)
+          (fx= (m/g 'newba-calls) (fx+ new0 1)))
+    (need 108 (fx= (m/g 'del-calls) (fx+ del0 1)))
+    (m/s! 'exc 0)
+    (m/s! 'watch 0)))
+
+;; Loss callback and context of the newest DB, called with a range on this thread.
+(def- lose! ((cb int) (user int) (from int) (to int)) -> i64 !ffi (m/call-loss cb user from to))
+
+;; Report the range 28..29 through the newest DB's callback from a thread that owns nothing.
+(def loss-thread ((b int)) -> int !ffi
+  (progn (lose! (ffi-read-ptr b 8) (ffi-read-ptr b 16) 28 29) 0))
+
+;; Losses belong to one handle: a stale callback can't mark a reused slot, ranges merge across threads, and the close
+;; reports what no poll consumed.
+(def- drv-loss-handle () -> i64 !ffi
+  (drive
+    (let h (new-shell))
+    (let a1 (open-db h "notes"))
+    (need 123 (fx> h 0) (fx> a1 0))
+    (let cb0 (ffi-read-ptr (m/g 'last-dbh) 8))
+    (let user0 (ffi-read-ptr (m/g 'last-dbh) 16))
+    (need 123 (not (= cb0 0)) (fx= (close-db a1) (a/st-ok)))
+    (let b1 (open-db h "loss_on_close"))
+    (need 123 (fx> b1 0) (not (fx= b1 a1)) (fx= (fxand b1 127) (fxand a1 127)))
+    (step (drv-region-faults h b1))
+    (lose! cb0 user0 1 18446744073709551615)
+    (let rng (m/longs (list 77 77)))
+    (need 123 (fx= (j-poll (env) 0 b1 rng) 0) (fx= (long-at rng 0) 77))
+    (let cb (ffi-read-ptr (m/g 'last-dbh) 8))
+    (let user (ffi-read-ptr (m/g 'last-dbh) 16))
+    (lose! cb user 30 31)
+    (let b (m/scratch 40))
+    (ffi-write-ptr b 8 cb)
+    (ffi-write-ptr b 16 user)
+    (need 123 (fx= (t-create b 0 (ffi-callback loss-thread ((b c-ptr)) -> c-ptr) b) 0))
+    (join! b)
+    ;; A short range is refused before the loss is taken, so the next full poll still tries to write it.
+    (need 109 (fx= (j-poll (env) 0 b1 (m/like rng 1)) (a/st-bad-arg)))
+    (need 109 (fx= (long-at rng 0) 77) (fx= (long-at rng 1) 77))
+    ;; A failed write-back consumes the range.
+    (m/s! 'inject-slreg 1)
+    (let prc (j-poll (env) 0 b1 rng))
+    (m/s! 'exc 0)
+    (need 123 (fx= prc (a/st-io)) (fx= (j-poll (env) 0 b1 rng) 0))
+    (lose! cb user 28 29)
+    (need 123 (fx= (j-poll (env) 0 b1 rng) 1) (fx= (long-at rng 0) 28) (fx= (long-at rng 1) 29))
+    (lose! cb user 18 21)
+    (let cl (m/longs (list 0 0 0)))
+    (need 123 (fx= (j-close-loss (env) 0 b1 cl) (a/st-lost)))
+    (need 123 (longs? cl 1 18 25))
+    (need 123 (fx= (end-shell h) (a/st-ok)))))
+
+;; ---- Shell create rollback ----
+
+;; Fill the shell table from index n on, storing the handles at p. Returns the count.
+(def- fill-shells ((p int) (n i64)) -> i64 !ffi
+  (if (or (fx= n 17) (fx<= (m/i64-at! p n (new-shell)) 0)) n (fill-shells p (fx+ n 1))))
+
+;; Destroy the first n shells at p. False when one can't be destroyed.
+(def- end-shells? ((p int) (i i64) (n i64)) -> bool !ffi
+  (or (fx= i n) (and (fx= (end-shell (m/i64-at p i)) (a/st-ok)) (end-shells? p (fx+ i 1) n))))
+
+;; Free slots of the shell table, or -1 after a failed destroy.
+(def- free-shell-slots () -> i64 !ffi
+  (let* ((p (m/scratch 136)) (n (fill-shells p 0))) (if (end-shells? p 0 n) n -1)))
+
+;; 20 creates whose status write raises, then 20 whose status length read raises. Each must roll back.
+(def- create-rollbacks ((i i64) (live i64)) -> i64 !ffi
+  (if (fx= i 40) 0
+    (drive
+      (if (fx< i 20) (m/s! 'inject-sireg 2) (m/s! 'alen-fault (st)))
+      (let h (new-shell))
+      (let raised (m/g 'exc))
+      (m/s! 'exc 0)
+      (m/s! 'alen-fault 0)
+      (m/s! 'inject-sireg 0)
+      (need 117 (fx= h 0) (fx= raised 1))
+      (need 118 (fx= (m/g 'live-shells) live))
+      (step (create-rollbacks (fx+ i 1) live)))))
+
+;; Create a shell with an absent or empty status array, which must not be written.
+(def- quiet-create ((out int) (code i64) (live i64)) -> i64 !ffi
+  (drive
+    (m/s! 'inject-sireg 2)
+    (let h (j-shell-create (env) 0 (m/cs "/root") (m/cs "/data") 1048576 4 out))
+    (need code (fx> h 0) (fx= (m/g 'exc) 0) (or (= out 0) (fx= (m/i32-at (m/arr-data out) 0) 77))
+          (fx= (m/g 'inject-sireg) 2))
+    (m/s! 'inject-sireg 0)
+    (need 115 (fx= (end-shell h) (a/st-ok)) (fx= (m/g 'live-shells) live))))
+
+;; Create a shell whose core fails or yields no pointer.
+(def- core-failure ((root str) (want i64) (live i64)) -> i64 !ffi
+  (drive
+    (need 116 (fx= (j-shell-create (env) 0 (m/cs root) (m/cs "/data") 1 1 (st)) 0) (fx= (st0) want)
+          (fx= (m/g 'live-shells) live))))
+
+;; A failed status write or length read leaks neither the table slot nor the core shell.
+(def- drv-shell-fault () -> i64 (!io !ffi)
+  (drive
+    (let free0 (free-shell-slots))
+    (let live (m/g 'live-shells))
+    (need 117 (fx>= free0 1) (fx<= free0 16))
+    (step (quiet-create 0 113 live))
+    (step (quiet-create (m/like (m/ints (list 77)) 0) 114 live))
+    (step (create-rollbacks 0 live))
+    (need 119 (fx= (free-shell-slots) free0))
+    (need 120 (fx= (st0) (a/st-capacity)) (fx= (m/g 'live-shells) live))
+    (step (core-failure "/no-shell" (a/st-io) live))
+    (step (core-failure "/core-error" (a/st-locked) live))
+    (print (cat "[PASS] adm_jni shell create: 40 faulted out_status calls leaked 0 of " (str free0) " free slots"))))
+
+;; ---- Strings ----
+
+;; A string of n ASCII letters. Only 64 fit a store id. Longer ones must be refused before their bytes are walked.
+(def- ascii-bound ((big int) (n i64)) -> i64 !ffi
+  (let ((ok (if (fx= n 64) 1 0)))
+    (drive
+      (c-memset big 97 n)
+      (ffi-write-u8 big n 0)
+      (m/s! 'utflen-calls 0)
+      (m/s! 'utfreg-calls 0)
+      (need 100 (fx= (j-store-id (env) 0 big) (if (fx= ok 1) (a/st-ok) (a/st-bad-arg))) (fx= (m/g 'utflen-calls) ok)
+            (fx= (m/g 'utfreg-calls) ok))
+      (m/s! 'utflen-calls 0)
+      (m/s! 'utfreg-calls 0)
+      (need 101 (or (fx< n 4096)
+                    (and (fx= (j-shell-create (env) 0 big (m/cs "/data") 1048576 4 (st)) 0) (fx= (st0) (a/st-bad-arg))
+                         (fx= (m/g 'utflen-calls) 0) (fx= (m/g 'utfreg-calls) 0)))))))
+
+;; Store n copies of U+20AC at p.
+(def- euros! ((p int) (sign int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (c-memcpy (ffi-ptr-add p (fx* 3 i)) sign 3) (euros! p sign (fx+ i 1) n))))
+
+;; A path of n three-byte characters. 1365 fit with the NUL. 1366 pass the unit check but overflow in bytes.
+(def- euro-bound ((big int) (n i64)) -> i64 !ffi
+  (drive
+    (euros! big (m/fill-bytes! (m/scratch 3) 0 (list 226 130 172)) 0 n)
+    (ffi-write-u8 big (fx* 3 n) 0)
+    (need 110 (fx= (m/m-slen (env) big) n))
+    (m/s! 'forbid-region (if (fx= n 1366) big 0))
+    (m/s! 'expected-root big)
+    (m/s! 'utflen-calls 0)
+    (m/s! 'utfreg-calls 0)
+    (st0! 77)
+    (let h (j-shell-create (env) 0 big (m/cs "/data") 1048576 4 (st)))
+    (m/s! 'forbid-region 0)
+    (m/s! 'expected-root 0)
+    (step (if (fx= n 1365)
+            (drive
+              (need 110 (fx> h 0) (fx= (st0) (a/st-ok)) (fx= (m/g 'utflen-calls) 2) (fx= (m/g 'utfreg-calls) 2))
+              (need 110 (fx= (end-shell h) (a/st-ok))))
+            (drive
+              (need 111 (fx= h 0) (fx= (st0) (a/st-bad-arg)) (fx= (m/g 'utflen-calls) 1) (fx= (m/g 'utfreg-calls) 0)))))))
+
+;; Reject strings without room for the NUL before walking their UTF-8.
+(def- drv-string-bounds () -> i64 (!io !ffi)
+  (drive
+    (let big (m/str-block 1048577))
+    (step (ascii-bound big 64))
+    (step (ascii-bound big 65))
+    (step (ascii-bound big 4096))
+    (step (ascii-bound big 1048576))
+    (step (euro-bound big 1365))
+    (step (euro-bound big 1366))
+    (print "[PASS] JNI shell: NULL/empty status and 1365/1366 three-byte path boundary")))
+
+;; Shell teardown, bridge store ids and live hints.
+(def- drv-bridge () -> i64 !ffi
+  (drive
+    (need 14 (fx= (end-shell (sh)) (a/st-ok)))
+    (need 15 (fx= (j-store-id (env) 0 (m/cs "notes.v1")) (a/st-bad-arg)))
+    (need 28 (fx= (j-store-id (env) 0 (m/cs "notes_v1")) (a/st-ok)))
+    (need 16 (fx= (j-store-id (env) 0 (m/cs "a..b")) (a/st-bad-arg)))
+    (let long (m/str-block 66))
+    (c-memset long 97 65)
+    (need 17 (fx= (j-store-id (env) 0 long) (a/st-bad-arg)))
+    (need 29 (fx= (j-hint (env) 0 (m/cs "notes_v1") (m/cs "items.list:v1") 7) (a/st-ok)))
+    (need 30 (fx= (j-hint (env) 0 (m/cs "notes.v1") (m/cs "items") 7) (a/st-bad-arg)))
+    (need 31 (fx= (j-hint (env) 0 (m/cs "notes_v1") (m/cs "a..b") 7) (a/st-bad-arg)))
+    ;; Modified UTF-8 spells NUL as C0 80.
+    (need 32 (fx= (j-store-id (env) 0 (m/fill-bytes! (m/str-block 4) 0 (list 97 192 128))) (a/st-bad-arg)))))
+
+;; ---- Runner ----
+
+;; Golden OP-OPEN-DEFS list of packaged_consumer_smoke_test.aln, in byte form.
+(def- golden-defs () -> (list i64)
+  (list 7 1 0 0 0 7 6 0 0 0 3 1 0 0 0 0 0 0 0 3 2 0 0 0 0 0 0 0 7 2 0 0 0 7 2 0 0 0 3 1 0 0 0 0 0 0 0 4 0 0 0 0 0 0 4 64
+        7 2 0 0 0 3 3 0 0 0 0 0 0 0 4 0 0 0 0 0 0 240 63 2 3 4 0 0 0 0 0 0 0 2))
+
+;; Create the arrays that every step shares.
+(def- setup! () -> i64 !ffi
+  (progn
+    (m/boot!)
+    (m/s! 'st (m/ints (list -99)))
+    (m/s! 'fl (m/ints (list -99 0 0)))
+    (m/s! 'sp (m/longs (list 0)))
+    (m/s! 'req (m/byte-list (list 65 68 77 81)))
+    (m/s! 'defs (m/byte-list (golden-defs)))
+    (m/s! 'destroy-name (m/cs "notes"))))
+
+;; Exit with the code of a failed step. After a good one, no sensitive buffer may have been live at a wipe boundary,
+;; and every pin must have been dropped or consumed by a publish.
+(def- done! ((rc i64)) -> i64 !ffi
+  (cond ((not (fx= rc 0)) (m/die rc))
+        ((not (fx= (m/g 'late-wipe) 0)) (m/die 9))
+        ((not (fx= (m/g 'live-pins) 0)) (m/die 97))
+        (t 0)))
+
+;; Heap blocks of the bridge, shells, DBs and Java arrays still live after the last step.
+(def- leaks () -> (list i64) !ffi (list (m/g 'live-mallocs) (m/g 'live-shells) (m/g 'live-dbs) (m/g 'live-arrays)))
+
+;; Linked as the C main.
+(def host-main () -> i64 (!io !ffi)
+  (progn
+    (setup!)
+    (done! (drv-basic))
+    (done! (drv-slots))
+    (done! (drv-flags))
+    (done! (drv-sync-open))
+    (done! (drv-bridge))
+    (done! (drv-sealed))
+    (done! (drv-oom))
+    (done! (drv-loss-handle))
+    (done! (drv-shell-fault))
+    (done! (drv-string-bounds))
+    ;; No rejected JNI call ran while an exception was pending.
+    (if (fx= (m/g 'pending-calls) 0) 0 (m/die 99))
+    (if (equal (leaks) (list 0 0 0 0)) 0
+      (progn (print-err (cat "LEAK mallocs, shells, DBs, arrays: " (str (leaks)))) (m/die 127)))
+    (m/free-kept!)
+    (print "[PASS] adm_jni strict C11 compile and live JNI vtable harness")
+    0))
+(export-c "h_main" host-main () -> i32 :on-error 1)

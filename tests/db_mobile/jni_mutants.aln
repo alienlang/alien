@@ -1,6 +1,6 @@
 ;;; JNI fault catalogs for the leaf unit driver and the packaged consumer mock host.
 (module jni_mutants
-  (export leaf-cases host-cases)
+  (export leaf-cases host-cases decl-cases ref-cases)
   ;; adm_jni_s_seal_plan validation blocks as source text: the u60 id/floor check (at `ind` spaces) and the key checks.
   (def- seal-u60-src ((ind str)) -> str
     (cat ind "(if (u> (bit-or group_id min_gen) 1152921504606846975)\n"
@@ -516,7 +516,105 @@
           (vec "chars, n, cap)" "chars, n, cap - (n > chars))" "110")
           (vec "jarray_len(env, out_status) > 0" "jarray_len(env, out_status) >= 0" "113")
           (vec "jarray_len(env, out_status) > 0" "out_status && jarray_len(env, out_status) >= 0" "114")))
+  ;; Core calls on a closed DB through each kind of liveness check, a jboolean that is neither JNI_TRUE nor JNI_FALSE,
+  ;; and a reference of the wrong type. Codes 200 and 201 come from the mock host itself.
+  (def- misuse-mutants () -> (list (vec str))
+    (let ((free-resp "    free((void *)(uintptr_t)io[1]);\n") (dbh "(AdmDbHandle *)(uintptr_t)io[0]")
+          (mmap "ADM_SCALAR(jboolean, nativeMmapEnabled, MMAP, NULL, 0, jlong h)"))
+      (list (vec free-resp (cat "    (void)adm_db_mapped_segment_count(" dbh ");\n" free-resp) "200")
+            (vec free-resp (cat "    (void)adm_db_flush(" dbh ", NULL);\n" free-resp) "200")
+            (vec free-resp
+                 (cat "    (void)adm_db_sync_open(" dbh ", 1, (const uint8_t *)io, 8, (uint8_t *)io, 8, (size_t *)io);\n"
+                      free-resp)
+                 "200")
+            (vec free-resp (cat "    adm_db_request_ckpt_cancel(" dbh ");\n" free-resp) "57")
+            (vec mmap (cat "ADM_FORWARD(jboolean, nativeMmapEnabled, "
+                           "(jboolean)(2 * scalar_call(env, SC_MMAP, h, NULL, 0)), jlong h)") "38")
+            (vec mmap (cat "ADM_FORWARD(jboolean, nativeMmapEnabled, "
+                           "(jboolean)(0 - scalar_call(env, SC_MMAP, h, NULL, 0)), jlong h)") "38")
+            (vec mmap (cat "ADM_FORWARD(jboolean, nativeMmapEnabled, "
+                           "(jboolean)(3 - 2 * scalar_call(env, SC_MMAP, h, NULL, 0)), jlong h)") "40")
+            (vec "if (n > 0) (*env)->SetIntArrayRegion(env, arr, 0, n, vals);"
+                 "if (n > -2) (*env)->SetIntArrayRegion(env, arr, 0, n < 0 ? -2 * n : n, vals);" "201")
+            (vec "(*env)->GetStringUTFLength(env, s);" "(*env)->GetArrayLength(env, s);" "201"))))
+  ;; Mixed-up Java reference types on branches that no test reaches, as (text replacement). Only the C compiler sees them.
+  (def ref-cases () -> (list (vec str))
+    (let ((plan "    int64_t plan[5] = { 0 };\n") (ret "        if (!pending(env)) return out;\n"))
+      (list (vec plan (cat plan "    if (handle == -1234567) return out;\n"))
+            (vec plan (cat plan "    if (handle == -1234567) return name;\n"))
+            (vec ret (cat "        if (oom == -1234567) (*env)->SetIntArrayRegion(env, out, 0, 0, NULL);\n" ret)))))
+  ;; Faults in one declaration of the packaged JNI test, as (text pattern replacement message). The texts are c for the
+  ;; preprocessed bridge, kt for AlienDB.kt, and driver, host and leaf for the Alien sources. An empty message marks a
+  ;; harmless respelling that the check must accept.
+  (def decl-cases () -> (list (vec str)) (append (kotlin-decl-cases) (c-decl-cases) (alien-decl-cases)))
+  (def- kotlin-decl-cases () -> (list (vec str))
+    (let ((destroy "external fun nativeShellDestroy(shellHandle: Long): Int") (cancel "nativeRequestCheckpointCancel(dbHandle: Long)")
+          (object "internal object AlienDBNative {") (lost "nativeShellDestroy: only in adm_jni.c, not in AlienDB.kt"))
+      (list (vec "kt" destroy "external fun nativeShellDestroy(shellHandle: Long?): Int" "nativeShellDestroy: C has (jint jlong), Kotlin (jint jobject)")
+            (vec "kt" destroy "external fun nativeShellDestroy(shellHandle: Long): Int?" "Kotlin (jobject jlong)")
+            (vec "kt" "enabled: Boolean): Int" "enabled: Boolean ?): Int" "Kotlin (jint jlong jobject)")
+            (vec "kt" "nativeMmapEnabled(shellHandle: Long): Boolean" "nativeMmapEnabled(shellHandle: Long): Int" "nativeMmapEnabled: C has")
+            (vec "kt" cancel (cat cancel ": Unit?") "nativeRequestCheckpointCancel: C has")
+            (vec "kt" cancel "nativeRequestCheckpointCancel (dbHandle : Long) : Unit" "")
+            (vec "kt" destroy "external  fun\n nativeShellDestroy\n(shellHandle: /* a */ Long // b\n): Int" "")
+            (vec "kt" destroy (cat "// " destroy) lost)
+            (vec "kt" destroy (cat "/* /* nested */ " destroy " */") lost)
+            (vec "kt" destroy (cat "val s = \"" destroy "\"") lost)
+            (vec "kt" destroy "external suspend fun nativeShellDestroy(shellHandle: Long): Int" lost)
+            (vec "kt" destroy (cat destroy "\n    external fun nativeExtra(h: Long)") "nativeExtra: only in AlienDB.kt")
+            (vec "kt" destroy (cat destroy "\n    external fun nativeShellDestroy(h: Int): Int") "nativeShellDestroy: declared twice")
+            (vec "kt" object (cat "external fun nativeStray()\n" object) "1 external functions outside AlienDBNative")
+            (vec "kt" destroy (cat destroy "\n    object Inner { @JvmStatic " destroy " }")
+                 "1 external functions outside AlienDBNative")
+            (vec "kt" destroy (cat "private object Inner { " destroy " }") lost)
+            (vec "kt" "nativeRandomBytes(length: Int)" "nativeRandomBytes(vararg length: Int)"
+                 "nativeRandomBytes: C has (jbyteArray jint), Kotlin (jbyteArray Kotlin varargl")
+            (vec "kt" destroy (cat "@JvmName(\"nativeRenamed\")\n    " destroy) "JvmName external nativeShellDestroy: only in AlienDB.kt")
+            (vec "kt" destroy (cat "@kotlin.jvm.JvmName(\"nativeRenamed\") @JvmStatic\n    private " destroy) lost)
+            (vec "kt" destroy (cat "@[JvmStatic JvmName(\"nativeRenamed\")] " destroy) lost)
+            (vec "kt" destroy (cat "suspend private " destroy) "suspend external nativeShellDestroy: only in AlienDB.kt")
+            (vec "kt" destroy (cat "private " destroy) ""))))
+  (def- c-decl-cases () -> (list (vec str))
+    (let ((close "int32_t adm_db_close(AdmDbHandle *h);") (open "int32_t adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir,")
+          (owner "static _Thread_local int64_t g_thread_owner;") (length "jsize (*GetStringLength)(void *, jstring);")
+          (find "FindClass: only in the bridge's JNI calls, not in the mock table"))
+      (list (vec "c" owner (cat owner " void Java_com_alien_dbmobile_AlienDBNative_nativeExtra(JNIEnv *env, jclass c) {}")
+                 "nativeExtra: only in adm_jni.c, not in AlienDB.kt")
+            (vec "c" owner (cat owner " static void cold(JNIEnv *jni) { if (!jni) (void)(*jni)->FindClass(jni, \"x\"); }") find)
+            (vec "c" owner (cat owner " static void cold(JNIEnv *jni) { if (!jni) (void)(**jni).FindClass(jni, \"x\"); }") find)
+            (vec "c" owner (cat owner " static void cold(JNIEnv *jni) { JNIEnv e = *jni; if (!e) (void)e->FindClass(jni, \"x\"); }") find)
+            (vec "c" close "int32_t\nadm_db_close (AdmDbHandle\n*h);" "")
+            (vec "c" close "void\nadm_db_close(AdmDbHandle *h);" "adm_db_close: C has (void c-ptr)")
+            (vec "c" close "" "adm_db_close: C has nothing")
+            (vec "c" open "void adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir," "adm_db_sync_open: C has (void")
+            (vec "c" open "uint32_t adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir," "adm_db_sync_open: C has (u64")
+            (vec "c" open "double adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir," "adm_db_sync_open: C has (f64")
+            (vec "c" open "int32_t adm_db_sync_open(AdmDbHandle *h, double expected_dir," "adm_db_sync_open: C has (i64 c-ptr f64")
+            (vec "c" length "jlong (*GetStringLength)(void *, jstring);" "JNI GetStringLength: the shim has (i64")
+            (vec "c" length "jsize (*GetStringLength)(void *, jstring, jint);" "JNI GetStringLength: the shim has (i32 c-ptr c-ptr i32)"))))
+  (def- alien-decl-cases () -> (list (vec str))
+    (let ((join "(extern-c t-join ") (jni "Java_com_alien_dbmobile_AlienDBNative_"))
+      (list (vec "driver" join (cat "(extern-c j-again \"" jni "nativeDbClose\" ((e c-ptr) (c c-ptr) (h i64)) -> i32)\n" join)
+                 "nativeDbClose: declared twice")
+            (vec "driver" join (cat "(extern-c j-extra \"" jni "nativeExtra\" ((e c-ptr) (c c-ptr)) -> void)\n" join)
+                 "nativeExtra: only in the driver")
+            (vec "driver" "nativeMmapEnabled\" ((e c-ptr) (c c-ptr) (h i64)) -> u32)"
+                 "nativeMmapEnabled\" ((e c-ptr) (c c-ptr) (h i64)) -> bool)" "nativeMmapEnabled: C has")
+            (vec "host" "jm-malloc ((n u64)) -> c-ptr)" "jm-malloc ((n u32)) -> c-ptr)" "jm_malloc: C has")
+            (vec "host" "jm-free ((p c-ptr)) -> void)" "jm-free ((p c-ptr)) -> i64)" "jm_free: C has")
+            (vec "host" "jm-slot-op ((b c-ptr) (l i64) (op i64)" "jm-slot-op ((b c-ptr) (l i64) (op i32)" "jm_slot_op: C has")
+            (vec "host" "jm-wipe ((p c-ptr) (n i64)) -> i64)" "jm-wipe ((p c-ptr) (n i64)) -> i32)" "jm_wipe: C has")
+            (vec "host" "jm-wipe-inputs ((plan i64) (p c-ptr) (n i64) (k c-ptr) (kn i64))"
+                 "jm-wipe-inputs ((plan i64) (p c-ptr) (n i64) (k c-ptr))" "jm_wipe_inputs: C has")
+            (vec "host" "\"adm_jni_s_wipe\" ((p c-ptr) (n i64)) -> i64)" "\"adm_jni_s_wipe\" ((p c-ptr) (n i32)) -> i64)"
+                 "adm_jni_s_wipe: C has")
+            (vec "host" "m-exc ((e c-ptr)) -> bool)" "m-exc ((e c-ptr)) -> i32)" "JNI ExceptionCheck: the shim has (bool c-ptr)")
+            (vec "host" "m-newba ((e c-ptr) (n i32)) -> c-ptr)" "m-newba ((e c-ptr) (n i64)) -> c-ptr)" "JNI NewByteArray: ")
+            (vec "host" "(slot! \"DeleteLocalRef\" (ffi-callback m-del ((e c-ptr) (r c-ptr)) -> void))" ""
+                 "DeleteLocalRef: only in the bridge's JNI calls")
+            (vec "leaf" "(q (slice u8))" "(q (ptr u8))" "adm_db_sync_open: C has")
+            (vec "leaf" "(rc u64)" "(rc f64)" "adm_db_sync_open: C has"))))
   ;; Keep host fault order stable for the wrapped mock-JNI executable.
   (def host-cases () -> (list (vec str))
     (append (buffer-host-mutants) (region-host-mutants) (request-mutants) (jni-host-mutants)
-            (shell-rollback-mutants) (string-bound-mutants))))
+            (shell-rollback-mutants) (string-bound-mutants) (misuse-mutants))))
