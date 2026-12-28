@@ -291,10 +291,6 @@
     (if (and (fx> hi lo) (fx> (i32-vec-ref lms (fx- hi 1)) lim8))
       (lms-eof-cut lms lo (fx- hi 1) lim8) hi))
 
-  ;; Copies lms[lo+i..lo+cnt) into out[i..cnt) for the medium-n direct mkq path.
-  (def- copy-slice ((src &i32-vec) (lo i64) (i i64) (cnt i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= i cnt) out (copy-slice src lo (fx+ i 1) cnt (put out i (i32-vec-ref src (fx+ lo i))))))
-
   ;; Strictly self-tail-recursive (O(1) Wasm32 stack!) fused tie resolver + 8B multikey quicksort reusing ONE stack stk.
   ;; cntd packs cnt:26 | (d0<<26) where d0 is 8 (4-pass radix) or 12 (6-pass radix). Charges steps against global O(n) budget.
   (def- r16-resolve-ties ((arr !i32-vec) (stk !i32-vec) (x u8-vec) (i i64) (cntd i64) (budget i64)) -> !i32-vec
@@ -325,7 +321,8 @@
                                             (fxor (fxshl lo 22) (fx+ lo 1)) (fxor (fxshl d 22) hi)))
                          (lt (i32-vec-ref arr1 (fx- last 1))) (gt (i32-vec-ref arr1 last))
                          ((s3 !i32-vec) (mkq-push (mkq-push (mkq-push stk0 lo (fx- lt 1) d) (fx+ gt 1) hi d) lt gt (fx+ d 8))))
-                    (r16-resolve-ties arr1 s3 x i cntd (fx- budget (fx+ rc 1))))))))))
+                    (r16-resolve-ties arr1 s3 x i cntd
+                      (fx- budget (if (fx< (len x) 65536) (fx* rc (fx+ (fxshr d 4) 1)) (fx+ rc 1)))))))))))
         ((fx>= i cnt) (put arr last budget))
         (t
          (let ((t0 (r16-skip-unique arr x (fx+ i 1) cntd (u8-vec-u56-at x (i32-vec-ref arr i)))))
@@ -404,27 +401,30 @@
           (put arr (fx- (len arr) 1) 0)
           (lms-insert-eof (put (shift-right1 arr (fx- cnt 1) idx) idx val) eof x (fx+ k 1) ec (fx+ cnt 1))))))
 
-  ;; Exact O(n) general i32 SA-IS over raw bytes (used for n > 4,194,304, tiny n < 4096, or budget-exceeding repeats).
+  ;; Exact O(n) general i32 SA-IS over raw bytes (used for n > 4,194,304 or budget-exceeding repeats).
   (def- sais-bytes ((x u8-vec)) -> i32-vec
     (let ((n (len x)))
       (copy-order (sais (encode x 0 1 0 (i32-vec-make (fx+ n 1) 0)) 257) 1 0 (i32-vec-make n 0))))
 
   ;; Complete top-level byte SA-IS (n <= 4,194,304): O(1) sorted EOF cut + active-row 4- or 6-pass 16-bit LSD radix directly from
   ;; lms[lo..cut) (skipping lms-split-eof copy & empty byte rows!) + 8B tie mkq with median-of-3 pivots.
+  ;; The 16-bit passes pay from about 2,048 LMS positions, given 16 for each 256-lane histogram row. Shorter inputs go
+  ;; straight to mkq. lms has 7 spare lanes instead of 6 when the limits rule the histograms out.
   (def- suffix-order-run ((x u8-vec) (n i64) (lo i64) (half i64)
                           (lms !i32-vec) (counts i32-vec)) -> i32-vec
     (let ((m (fx- half lo)))
       (cond
         ((fx= m 0) (induce-u8 (i32-vec-make n 0) x counts))
-        ((and (fx>= n 4096) (fx>= m 16))
-         (let* ((use-r16 (and (fx>= n 65536) (fx>= m 16384)))
-                (bb (if use-r16 (byte-bounds counts 0 -1 0 0) 0))
+        (t
+         (let* ((floor (cond ((fx> (len lms) (fx+ half 6)) 33554432) ((fx< n 65536) 2048) (t 16384)))
+                (bb (if (fx< m floor) 0 (byte-bounds counts 0 -1 0 0)))
+                (use-r16 (and (fx>= m floor) (fx>= m (fxand (fxshr bb 12) 4080)))) ; 16 positions pay for a histogram row
                 (use12 (and use-r16 (fx<= (fxshr bb 32) 48)))
                 (d0 (if use12 12 8))
                 (cut (lms-eof-cut lms lo half (fx- n d0)))
                 (cnt (fx- cut lo)) (ec (fx- half cut))
                 (eof (if (fx= ec 0) (i32-vec-make 0 0) (copy-order lms cut 0 (i32-vec-make ec 0))))
-                ((stk !i32-vec) (i32-vec-make 3073 0))
+                ((stk !i32-vec) (i32-vec-make (if (fx< n 4096) 193 3073) 0))
                 ((res !i32-vec)
                  (if use-r16
                    (let* ((bmin (fxand bb 255)) (bmax (fxand (fxshr bb 16) 255))
@@ -437,7 +437,7 @@
                      (r16-resolve-ties
                        (r16-scatter-fused buf0 h0 h1 lms x (fxor lo (fxor (fxshl cut 24) (fxor (fxshl (fx- d0 4) 48) 4503599627370496))))
                        stk x 0 (fxor cnt (fxshl d0 26)) (fx* n 8)))
-                   (r16-resolve-ties (copy-slice lms lo 0 cnt (i32-vec-make (fx+ m 6) 0))
+                   (r16-resolve-ties (copy-order lms lo 0 (i32-vec-make (fx+ m 6) 0))
                      (mkq-push stk 0 (fx- cnt 1) 0) x cnt (fxor cnt (fxshl 8 26)) (fx* n 8)))))
            (if (fx> (i32-vec-ref res (fx- (len res) 1)) 0)
              (let ((full (if (fx= ec 0) res (lms-insert-eof res eof x 0 ec cnt))))
@@ -446,8 +446,7 @@
                         (seed-direct-u8 (i32-vec-make n 0) (cursors counts t 0 0 (i32-vec-make 256 0)) x full (fx- m 1) 0)))
                    (induce-u8 sa0 x counts))
                  (sais-bytes x)))
-             (sais-bytes x))))
-        (t (sais-bytes x)))))
+             (sais-bytes x)))))))
 
   ;; 4-byte word-unrolled branchless descending byte classifier using {-1,0} sign masks (zero fxand 1 / fxxor 1 per byte!).
   ;; lo >= 1 invariant holds for all n >= 2 because half = (n+1)>>1 exceeds max LMS count (n-1)>>1 by 1.
@@ -480,7 +479,7 @@
               ((c1 !i32-vec) (put counts a (fx+ (i32-vec-ref counts a) 1)))
               ((l1 !i32-vec) (put lms (fx- lo 1) (fx+ p 1))))
          (classify-u8 c1 l1 x (fx- p 1) (fx+ lo r) (fx+ (fxand s 256) a))))
-      (t (suffix-order-run x (len x) lo (fx- (len lms) 6) lms counts))))
+      (t (suffix-order-run x (len x) lo (fxshr (fx+ (len x) 1) 1) lms counts))))
 
   ;; Final S-type induction (sa at param 0 -> __pwf, descends j=last..0 directly without extra sub/len checks).
   ;; @opt-hot
@@ -670,21 +669,22 @@
   (def- copy-order ((sa &i32-vec) (lo i64) (i i64) (out !i32-vec)) -> !i32-vec
     (if (fx= i (len out)) out (copy-order sa lo (fx+ i 1) (put out i (i32-vec-ref sa (fx+ lo i))))))
 
-  ;; Top-level byte SA-IS: uses 22-bit+8-bit packed SA induction for n <= 4,194,304 and general i32 SA-IS above.
-  (def- suffix-order ((x u8-vec)) -> i32-vec
+  ;; Top-level byte SA-IS: uses 22-bit+8-bit packed SA induction for n <= 4,194,304 and general i32 SA-IS above. slack
+  ;; is the number of spare LMS lanes: 6, or 7 when the caller's limits have no room for a 16-bit histogram.
+  (def- suffix-order ((x u8-vec) (slack i64)) -> i32-vec
     (let ((n (len x)))
       (cond ((fx= n 0) (i32-vec-make 0 0))
             ((fx= n 1) (i32-vec-make 1 0))
             ((fx> n 4194304) (sais-bytes x))
             (t (let* ((last (fx- n 1)) (b-last (u8-vec-ref x last)) (half (fxshr (fx+ n 1) 1)))
-                 (classify-u8 (put (i32-vec-make 256 0) b-last 1) (i32-vec-make (fx+ half 6) 0)
+                 (classify-u8 (put (i32-vec-make 256 0) b-last 1) (i32-vec-make (fx+ half slack) 0)
                    x (fx- last 1) half b-last))))))
 
   ;; Check the sentinel and alphabet workspace before even converting strings.
   (def (textidx-suffix-array a) ((text TextIdxBytes) (limits a)) -> (r/Result i32-vec str)
     (let ((n (len text)))
       (if (and (textidx-budget? limits n (fx+ n 1)) (or (fx= n 0) (textidx-budget? limits n 257)))
-        (r/Ok (suffix-order (textidx-packed-bytes text))) (r/Err "textidx: suffix array exceeds limits"))))
+        (r/Ok (suffix-order (textidx-packed-bytes text) (if (textidx-budget? limits n 65547) 6 7))) (r/Err "textidx: suffix array exceeds limits"))))
 
   ;; Validate permutation into an owned rank buffer with 2-way L3 MLP and combined range/sentinel bit-checks (out at param 0 -> __pwf).
   ;; @opt-hot
@@ -907,51 +907,58 @@
              (and (i32-vecp order) (i32-vecp prefix)
                   (let* ((x (textidx-packed-bytes text)) (rank (checked-ranks x order)))
                     (and (i32-vecp rank) (certify-prefixes x order rank prefix 0 0))))))))
-  ;; Compare a suffix to the query, treating a query prefix as equal to the whole match interval.
+  ;; Compare a suffix to the query, treating a query prefix as equal to the whole match interval: in 8-byte SWAR
+  ;; steps, with single bytes finishing either tail.
   (def- compare-prefix ((x u8-vec) (q u8-vec) (p i64) (i i64)) -> i64
-    (cond ((fx= i (len q)) 0) ((fx= p (len x)) -1)
-          (t (let ((a (u8-vec-ref x p)) (b (u8-vec-ref q i)))
-               (if (fx= a b) (compare-prefix x q (fx+ p 1) (fx+ i 1)) (fx- a b))))))
-  ;; Long-query compare in 8-byte SWAR steps, with single bytes finishing either tail.
-  (def- compare-long ((x u8-vec) (q u8-vec) (p i64) (i i64)) -> i64
     (cond ((and (fx<= (fx+ i 8) (len q)) (fx<= (fx+ p 8) (len x)))
            (let ((d (u64-xor (u8-vec-u64-at x p) (u8-vec-u64-at q i))))
-             (if (u64= d 0) (compare-long x q (fx+ p 8) (fx+ i 8))
+             (if (u64= d 0) (compare-prefix x q (fx+ p 8) (fx+ i 8))
                (let ((k (fxshr (i64-ctz d) 3))) (fx- (u8-vec-ref x (fx+ p k)) (u8-vec-ref q (fx+ i k)))))))
           ((fx= i (len q)) 0) ((fx= p (len x)) -1)
           (t (let ((a (u8-vec-ref x p)) (b (u8-vec-ref q i)))
-               (if (fx= a b) (compare-long x q (fx+ p 1) (fx+ i 1)) (fx- a b))))))
-  ;; Two binary searches delimit all matching suffixes, including overlapping occurrences.
-  (def- bound ((x u8-vec) (sa i32-vec) (q u8-vec) (lo i64) (hi i64) (upper bool)) -> i64
-    (if (fx= lo hi) lo
+               (if (fx= a b) (compare-prefix x q (fx+ p 1) (fx+ i 1)) (fx- a b))))))
+  ;; First row of lo..hi that does not precede q (or, for upper, that follows every match of q) in the low 26 bits. The
+  ;; bits above hold the lowest row seen that follows every match, or top. It ends the range of the second search.
+  (def- bound ((x u8-vec) (sa i32-vec) (q u8-vec) (lo i64) (hi i64) (top i64) (upper bool)) -> i64
+    (if (fx= lo hi) (fxor (fxshl top 26) lo)
       (let* ((mid (fxshr (fx+ lo hi) 1)) (cmp (compare-prefix x q (i32-vec-ref sa mid) 0)))
-        (if (or (fx< cmp 0) (and upper (fx= cmp 0))) (bound x sa q (fx+ mid 1) hi upper)
-          (bound x sa q lo mid upper)))))
-  ;; Long-query binary search using the SWAR compare, so short queries keep the lean scalar bound above.
-  (def- bound-long ((x u8-vec) (sa i32-vec) (q u8-vec) (lo i64) (hi i64) (upper bool)) -> i64
-    (if (fx= lo hi) lo
-      (let* ((mid (fxshr (fx+ lo hi) 1)) (cmp (compare-long x q (i32-vec-ref sa mid) 0)))
-        (if (or (fx< cmp 0) (and upper (fx= cmp 0))) (bound-long x sa q (fx+ mid 1) hi upper)
-          (bound-long x sa q lo mid upper)))))
-  ;; Restore the max-heap below a root that may be smaller than its children.
-  (def- sift ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (let ((left (fx+ (fx* i 2) 1)))
-      (if (fx>= left n) v
-        (let* ((right (fx+ left 1)) (a (i32-vec-ref v left))
-               (j (if (and (fx< right n) (fx> (i32-vec-ref v right) a)) right left))
-               (b (i32-vec-ref v j)) (root (i32-vec-ref v i)))
-          (if (fx>= root b) v (sift (put (put v i b) j root) j n))))))
-  ;; Heapify bottom up in linear time.
-  (def- make-heap ((v !i32-vec) (i i64)) -> !i32-vec
-    (if (fx< i 0) v (let ((n (len v))) (make-heap (sift v i n) (fx- i 1)))))
-  ;; Emit each maximum at the end of the remaining heap.
-  (def- drain-heap ((v !i32-vec) (j i64)) -> i32-vec
-    (if (fx<= j 0) v
-      (let ((a (i32-vec-ref v 0)) (b (i32-vec-ref v j)))
-        (drain-heap (sift (put (put v j a) 0 b) 0 j) (fx- j 1)))))
-  ;; Sort an owned result buffer without extra allocation or unbounded recursion.
+        (if (or (fx< cmp 0) (and upper (fx= cmp 0))) (bound x sa q (fx+ mid 1) hi top upper)
+          (bound x sa q lo mid (if (fx> cmp 0) mid top) upper)))))
+  ;; Moves entries above x up one slot from v[j - 1] down, then stores x.
+  (def- insert-pos ((v !i32-vec) (x i64) (j i64)) -> !i32-vec
+    (let ((y (if (fx= j 0) x (i32-vec-ref v (fx- j 1)))))
+      (if (fx<= y x) (put v j x) (insert-pos (put v j y) x (fx- j 1)))))
+  ;; Insertion sort from slot i, for short results.
+  (def- insert-all ((v !i32-vec) (i i64)) -> !i32-vec
+    (if (fx>= i (len v)) v (let ((x (i32-vec-ref v i))) (insert-all (insert-pos v x i) (fx+ i 1)))))
+  ;; Digit of a signed entry at bit sh, biased so that digit order is numeric order. h has one slot for each digit.
+  (defmacro digit (p sh h) `(fxand (fxshr (fx+ ,p 2147483648) ,sh) (fx- (len ,h) 1)))
+  ;; Counts the digits at bit sh.
+  ;; @opt-hot
+  (def- digit-hist ((h !i32-vec) (v &i32-vec) (sh i64) (i i64)) -> !i32-vec
+    (if (fx= i (len v)) h
+      (let ((d (digit (i32-vec-ref v i) sh h))) (digit-hist (put h d (fx+ (i32-vec-ref h d) 1)) v sh (fx+ i 1)))))
+  ;; Stable scatter of v into out by the digit at bit sh.
+  (def- digit-scatter ((out !i32-vec) (cur !i32-vec) (v &i32-vec) (sh i64) (i i64)) -> !i32-vec
+    (if (fx= i (len v)) out
+      (let* ((p (i32-vec-ref v i)) (d (digit p sh cur)) (o (i32-vec-ref cur d)))
+        (digit-scatter (put out o p) (put cur d (fx+ o 1)) v sh (fx+ i 1)))))
+  ;; Low bits that radix must sort: up to the highest one set in any entry, or all 32 with a negative entry.
+  (def- used-bits ((v &i32-vec) (i i64) (all i64)) -> i64
+    (cond ((fx< all 0) 32) ((fx= i (len v)) (fx- 64 (i64-clz all)))
+          (t (used-bits v (fx+ i 1) (fxor all (i32-vec-ref v i))))))
+  ;; Radix sort of the bits sh..top - 1 with w-bit digits.
+  (def- radix ((v !i32-vec) (tmp !i32-vec) (sh i64) (w i64) (top i64)) -> !i32-vec
+    (if (fx>= sh top) v
+      (let (((out !i32-vec) (digit-scatter tmp (cursors (digit-hist (i32-vec-make (fxshl 1 w) 0) v sh 0) nil 0 0
+                                                 (i32-vec-make (fxshl 1 w) 0)) v sh 0)))
+        (radix out v (fx+ sh w) w top))))
+  ;; Sort an owned result buffer in linear time, with one scratch buffer of the same length for long results.
   (def textidx-sort-positions ((v !i32-vec)) -> i32-vec
-    (let ((n (len v))) (drain-heap (make-heap v (fx- (fxshr n 1) 1)) (fx- n 1))))
+    (let ((n (len v)))
+      (if (fx< n 64) (insert-all v 1)
+        (let ((top (used-bits v 0 0)))
+          (radix v (i32-vec-make n 0) 0 (cond ((fx< n 256) 5) ((fx< n 8192) 7) (t 11)) top)))))
   ;; Query an immutable order without rescanning or trusting caller-supplied positions.
   (def- (sa-query a) ((x u8-vec) (sa i32-vec) (query TextIdxBytes) (locate bool) (lim a))
     -> (r/Result (or int i32-vec) str)
@@ -962,8 +969,8 @@
                            (r/Err "textidx: locate exceeds limits"))
                          (r/Ok (fx+ n 1))))
             (t (let* ((q (textidx-packed-bytes query))
-                         (lo (if (fx>= m 8) (bound-long x sa q 0 n nil) (bound x sa q 0 n nil)))
-                         (hi (if (fx>= m 8) (bound-long x sa q lo n t) (bound x sa q lo n t))))
+                         (first (bound x sa q 0 n n nil)) (lo (fxand first 67108863))
+                         (hi (fxand (bound x sa q lo (fxshr first 26) 0 t) 67108863)))
                  (r/Ok (if locate (textidx-sort-positions (copy-order sa lo 0 (i32-vec-make (fx- hi lo) 0))) (fx- hi lo))))))))
   ;; Build the reusable exact-search handle once; parsing Lisp cannot manufacture a closure.
   (def (textidx-sa-build a) ((text TextIdxBytes) (lim a)) -> (r/Result TextIdxSA str)

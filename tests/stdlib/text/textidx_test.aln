@@ -564,10 +564,116 @@
          (band-pair? 1000 40 100 60 lim) (band-pair? 833 0 0 2 lim) (band-pair? 1100 300 0 1000 lim)
          (band-pair? 1300 0 1230 9 lim) (band-pair? 1900 40 1200 13 lim) (band-pair? 1500 0 1497 7 lim) (moved-run? lim) (edge-search? lim))))
 
+;; Texts that reach each suffix-sorting path: random over 2, 4, 47, 60 and 256 symbols, two sparse ones, a period of 50
+;; with rare changes, a constant with a last byte, and repeated lines with a counter.
+(def- tier-text ((kind i64) (i i64) (seed i64) (out !u8-vec)) -> u8-vec
+  (if (fx= i (len out)) out
+    (let* ((b (fxshr seed 24)) (old (if (fx< i 50) b (u8-vec-ref out (fx- i 50))))
+           (v (case kind ((0) (fxand b 1)) ((1) (fx+ 65 (fxand b 3))) ((2) (fxmod b 47)) ((3) (fx+ 32 (fxmod b 60))) ((4) b)
+                ((5) (if (fx= (fxand b 63) 0) 255 0)) ((6) (if (fx< b 24) 97 98))
+                ((7) (if (fx= (fxand (fxshr seed 12) 511) 0) b old)) ((8) (if (fx= i (fx- (len out) 1)) 1 0))
+                (t (if (fx< (fxmod i 41) 36) (fx+ 60 (fxmod i 41)) (fx+ 48 (fxmod b 10)))))))
+      (tier-text kind (fx+ i 1) (rng seed) (put out i v)))))
+
+;; Row of every position, or -1 for one that the order leaves out.
+(def- rows-of ((sa i32-vec) (i i64) (out !i32-vec)) -> i32-vec
+  (if (fx= i (len sa)) out (rows-of sa (fx+ i 1) (put out (i32-vec-ref sa i) i))))
+
+;; Rows from i on hold every position and ascend: by first byte, then by the row of the rest of the suffix.
+(def- order-ok? ((x u8-vec) (sa i32-vec) (rows i32-vec) (i i64)) -> bool
+  (or (fx= i (len sa))
+      (let* ((n (len x)) (b (i32-vec-ref sa i)) (a (if (fx= i 0) b (i32-vec-ref sa (fx- i 1)))) (ca (u8-vec-ref x a)) (cb (u8-vec-ref x b))
+             (ra (if (fx= a (fx- n 1)) -1 (i32-vec-ref rows (fx+ a 1)))) (rb (if (fx= b (fx- n 1)) -1 (i32-vec-ref rows (fx+ b 1)))))
+        (and (fx>= (i32-vec-ref rows i) 0) (or (fx= i 0) (fx< ca cb) (and (fx= ca cb) (fx< ra rb))) (order-ok? x sa rows (fx+ i 1))))))
+
+;; One text through the suffix array and its LCP, in linear time. Tight limits rule the 16-bit histograms out.
+(def- tier-ok? ((x u8-vec) (lim s/TextIdxLimits)) -> bool
+  (let* ((n (len x)) (tight (r/result-unwrap-or (s/textidx-limits n (if (fx< n 257) 257 (fx+ n 1))) lim)) (none (i32-vec-make 0 0))
+         (sa (r/result-unwrap-or (s/textidx-suffix-array x lim) none)))
+    (and (fx= (len sa) n) (order-ok? x sa (rows-of sa 0 (i32-vec-make n -1)) 0) (equal (s/textidx-suffix-array x tight) (r/Ok sa))
+         (s/textidx-verify-sa-lcp x sa (r/result-unwrap-or (s/textidx-lcp-array x sa lim) none) lim))))
+
+;; Every kind of text at every size.
+(def- tiers? ((kind i64) (ns (list i64)) (all (list i64)) (lim s/TextIdxLimits)) -> bool
+  (cond ((fx= kind 10) t) ((null ns) (tiers? (fx+ kind 1) all all lim))
+        (t (and (tier-ok? (tier-text kind 0 (fx+ 4242 (car ns)) (u8-vec-make (car ns) 0)) lim) (tiers? kind (cdr ns) all lim)))))
+
+;; Integers lo..hi - 1 before tail.
+(def- span ((lo i64) (hi i64) (tail (list i64))) -> (list i64)
+  (if (fx>= lo hi) tail (span lo (fx- hi 1) (cons (fx- hi 1) tail))))
+
+;; Entry i of n in a scrambled order of the n integers from low on, step apart. n is no multiple of 7,919.
+(def- scrambled ((low i64) (step i64) (i i64) (out !i32-vec)) -> !i32-vec
+  (let ((n (len out)))
+    (if (fx= i n) out (scrambled low step (fx+ i 1) (put out i (fx+ low (fx* step (fxmod (fx* i 7919) n))))))))
+
+;; Entry i is low + i * step.
+(def- ascending? ((v i32-vec) (low i64) (step i64) (i i64)) -> bool
+  (or (fx= i (len v)) (and (fx= (i32-vec-ref v i) (fx+ low (fx* step i))) (ascending? v low step (fx+ i 1)))))
+
+;; Position sort around its insertion, 5-, 7- and 11-bit limits: dense, wide, negative, full-range and equal entries.
+(def- sorts? ((ns (list i64))) -> bool
+  (or (null ns)
+      (let* ((n (car ns)) (wide (fx/ 2147483647 (fx+ n 1)))
+             (ok? (lambda ((low i64) (step i64)) -> bool
+                    (ascending? (s/textidx-sort-positions (scrambled low step 0 (i32-vec-make n 0))) low step 0))))
+        (and (ok? 0 1) (ok? 5 wide) (ok? -3 1) (ok? -2147483648 (fx* 2 wide)) (ok? 7 0) (ok? 0 0) (ok? -1 0) (sorts? (cdr ns))))))
+
+;; Slices x[i..i+m) for i = 0, step, .., each also with its last byte changed.
+(def- slices ((x u8-vec) (m i64) (i i64) (step i64) (out (list u8-vec))) -> (list u8-vec)
+  (if (fx> (fx+ i m) (len x)) out
+    (let ((q (cut x i 0 (u8-vec-make m 0))))
+      (slices x m (fx+ i step) step
+        (cons q (cons (put (cut x i 0 (u8-vec-make m 0)) (fx- m 1) (fxxor (u8-vec-ref q (fx- m 1)) 1)) out))))))
+
+;; Text over w = 16, 64 or 256 symbols. Its first w bytes hold each of them once, starting with w - 37 and 0, so the whole
+;; text is the first of several suffixes that start with w - 37. The rest is skewed, repeats w - 37 and never holds the
+;; last symbol, which therefore gets the last slot.
+(def- wide-text ((w i64) (i i64) (seed i64) (out !u8-vec)) -> u8-vec
+  (if (fx= i (len out)) out
+    (wide-text w (fx+ i 1) (rng seed)
+      (put out i (cond ((or (fx< i w) (fx= (fxmod i 29) 0)) (fxmod (fx+ 219 (fx* (if (fx< i w) i 0) 37)) w))
+                       (t (fxshr (fx* (fx* (fxshr seed 24) (fxand (fxshr seed 16) 255)) w) 16)))))))
+
+;; Each pattern after one more first byte.
+(def- after-byte ((b i64) (qs (list u8-vec)) (out (list u8-vec))) -> (list u8-vec)
+  (if (null qs) out
+    (let ((q (car qs))) (after-byte b (cdr qs) (cons (w3f-plant (u8-vec-make (fx+ (len q) 1) b) q 1 0 (len q)) out)))))
+
+;; Both indexes against the direct scan, for all one-byte patterns, pairs and longer slices, and for the last symbol before
+;; the short ones. This covers each rank end within a 128-row block, the sentinel row and the last, short load.
+(def- index-ok? ((x u8-vec) (last i64) (stride i64) (lim s/TextIdxLimits)) -> bool
+  (match (s/textidx-sa-build x lim)
+    ((r/Err _) nil)
+    ((r/Ok sa)
+     (match (f/textidx-fm-build x stride lim)
+       ((r/Err _) nil)
+       ((r/Ok fm)
+        (let ((short (slices x 1 0 1 (slices x 2 0 1 nil))))
+          (fx>= (query-oracles x sa fm
+                  (after-byte last short (slices x 7 0 5 (slices x 8 0 5 (slices x 9 0 5 (slices x 21 0 9 short))))) 0) 0)))))))
+
+;; Indexes with more than 32 symbols, and with fewer when the limits have no room for the seed tables.
+(def- wide-indexes? ((ns (list i64)) (lim s/TextIdxLimits)) -> bool
+  (or (null ns)
+      (let* ((n (car ns)) (x (wide-text 256 0 n (u8-vec-make n 0))) (y (wide-text 64 0 n (u8-vec-make n 0)))
+             (z (wide-text 16 0 n (u8-vec-make n 0))) (tight (r/result-unwrap-or (s/textidx-limits (fx+ n 1) (if (fx< n 258) 258 (fx+ n 1))) lim)))
+        (and (index-ok? x 255 1 lim) (index-ok? x 255 64 lim) (index-ok? y 63 7 lim) (index-ok? z 15 16 tight)
+             (index-ok? (tier-text 3 0 n (u8-vec-make n 0)) 91 4 lim) (wide-indexes? (cdr ns) lim)))))
+
+;; Name of the first group that fails over the size paths of the suffix sort, position sort and fallback index, or "".
+(def- size-paths ((lim s/TextIdxLimits)) -> str
+  (let ((ns (span 1 41 (list 63 64 65 128 255 256 257 600 2047 4095 4096 4097 6143 6200 9000 20000 65535 65536 66000))))
+    (cond ((not (tiers? 0 ns ns lim)) "FAIL suffix order size paths")
+          ((not (sorts? (span 0 70 (list 127 255 256 257 1000 8191 8192 8193 70000)))) "FAIL position sort")
+          ((not (wide-indexes? (list 1 14 15 16 17 100 126 127 128 129 255 256 257 300 383 384 385 700) lim)) "FAIL wide FM index")
+          (t ""))))
+
 ;; A pure transcript reports the case counts and ordered output digest on every target.
 (def main () -> str
-  (let* ((lim (s/textidx-default-limits)) (a (fixture-loop (fixed-fixtures) 0 927451 lim 0)))
+  (let* ((lim (s/textidx-default-limits)) (a (fixture-loop (fixed-fixtures) 0 927451 lim 0)) (paths (size-paths lim)))
     (cond ((fx< (cdr a) 0) (cat "FAIL suffix/FM fixture=" (str (car a))))
+          ((fx> (len paths) 0) paths)
           ((not (constants? 1 lim)) "FAIL constant NUL SA/LCP")
           ((not (substring-smoke? lim)) "FAIL longest substring")
           ((not (band-right-edge? 31 lim)) "FAIL Myers band right edge (31)")
