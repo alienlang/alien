@@ -1,0 +1,610 @@
+;;; Pure-Alien descriptor caching, launch ordering, and workspace ownership for
+;;; standard and FP8 cuBLASLt GEMM. An adapter owns native handles, ABI marshalling,
+;;; kernel loading, and CUDA effects; this module does not replace the C runtime's
+;;; dispatch, event-based autotuning, or graph lifecycle. The caller serializes the
+;;; context and threads the latest Session and driver out of every Outcome. Retire
+;;; streams through stream-destroy!, or call release-stream! before external destroy.
+
+(module cuda_cublaslt
+  (import cuda_cublaslt_model :as m)
+  (import cuda_cublaslt_cache :as c)
+  (import str :as text)
+  (export CublasLtDriver driver-call DriverReply make-DriverReply DriverReply-status DriverReply-payload
+    Session Session-handle Session-poison Session-closed Session-owned Session-workspaces Session-cache
+    Session-plain-cache Session-fp8-cache Session-graphs Reservation
+    Outcome make-Outcome Outcome-session Outcome-driver Outcome-error Outcome-value
+    session-new cuda-fatal? lt-fatal? boundary-call capture-gate drain-all initialize workspace-grow workspace-prewarm
+    scratch-for-launch scratch-or-rollback prepare reserve-launch submit-launch execute execute-gemm configure-fp32-reduction
+    shutdown retire-graph release-stream! stream-destroy! workspace-key
+    Buffer Buffer-ptr Buffer-bytes Reservation-buffer)
+
+  ;; A thin adapter marshals descriptor/effect operations. The stream inventory
+  ;; covers the whole context, and capture-state returns 0 or the live capture ID.
+  (trait (CublasLtDriver d !e)
+    (driver-call ((driver d) (op sym) (args (list any))) -> (pair d DriverReply) !e))
+  ;; Status is in the CUDA or cuBLASLt namespace according to the operation.
+  (struct DriverReply (status int) (payload any))
+  ;; A tracked device allocation, never shared across concurrent streams/graphs.
+  (struct Buffer (ptr int) (bytes int))
+  ;; A launch reserves a checked algorithm and workspace before any staging kernel.
+  (struct Reservation (alg c/Algorithm) (buffer (? Buffer)) (capture int))
+  ;; Graph pins survive capture end. The caller retires them after destroying the graph.
+  (struct Session (handle int) (poison int) (closed bool) (owned (map int sym))
+    (workspaces (map str Buffer)) (spares (map str Buffer)) (leases (map int (map str Buffer)))
+    (eager (map int (list int))) (detached (map int (list int)))
+    (graphs (map int bool)) (pending (list int)) (fp32-reduction bool)
+    (cache c/AlgoCache) (plain-cache c/AlgoCache) (fp8-cache c/AlgoCache))
+  ;; On error, value may carry the exact driver status. Never roll back to an old session.
+  (struct (Outcome d) (session Session) (driver d) (error (? sym)) (value any))
+
+  ;; A positive override is useful for bounded planner and eviction tests.
+  (def session-new ((capacity int)) -> Session
+    (make-Session 0 0 nil (make-map) (make-map) (make-map) (make-map)
+      (make-map) (make-map) (make-map) nil nil
+      (c/cache-new (if (> capacity 0) capacity 256))
+      (c/cache-new (if (> capacity 0) capacity 512))
+      (c/cache-new (if (> capacity 0) capacity 64))))
+  ;; The caller supplies ALIEN_ML_GEMM_FP32_REDUCTION (nil when unset). Only
+  ;; the exact string "1" selects FP32 split-K; keep the planner free of getenv.
+  (def configure-fp32-reduction ((s Session) (setting (? str))) -> Session
+    (Session-with-fp32-reduction s (equal setting "1")))
+  ;; These CUDA statuses invalidate the context or indicate a deferred execution fault.
+  (def cuda-fatal? ((rc int)) -> bool
+    (or (< rc 0) (not (null (member rc '(3 4 46 201 214 220 226 700 702 709 710 714 715 716 717 718 719 721 803 810 911 999))))))
+  ;; Unsupported algorithms and resource-pressure failures are not execution faults.
+  (def lt-fatal? ((rc int)) -> bool (or (< rc 0) (= rc 13) (= rc 14) (= rc 16)))
+  ;; Descriptor setup can reject a combination with INVALID_VALUE (7), ARCH_MISMATCH
+  ;; (8), or NOT_SUPPORTED (15). These are not interchangeable at matmul execution.
+  (def- lt-refused? ((rc int)) -> bool (or (= rc 15) (= rc 7) (= rc 8)))
+  ;; Disambiguate CUDA and Lt integer status codes at the point of return.
+  (def- cuda-op? ((op sym)) -> bool
+    (not (null (member op '(streams capture-state stream-sync stream-destroy alloc free transpose silu fp8-post dequant clear-amax pack-activation alien_fp8_qgemm)))))
+  ;; One protocol table; heuristic takes workspace cap, count, and reduction mask.
+  (def- arity ((op sym)) -> int
+    (case op (streams 0) (capture-state 1) (stream-sync 1) (stream-destroy 1) (alloc 1) (free 1)
+      (create 0) (destroy 1) (op-create 2) (op-set 4) (op-destroy 1)
+      (layout-create 4) (layout-destroy 1) (heuristic 9) (matmul 16) (classic-gemm 7)
+      (transpose 8) (silu 4) (fp8-post 16) (dequant 5) (clear-amax 2) (pack-activation 10) (alien_fp8_qgemm 11) (else -1)))
+  ;; Required scalar handles/pointers are never represented by zero or a signed i64.
+  (def- word? ((x any)) -> bool (and (integerp x) (m/handle-valid? x)))
+  ;; The typed planners validate operand lengths; the dispatcher also checks required words.
+  (def- args-valid? ((op sym) (xs (list any))) -> bool
+    (and (= (len xs) (arity op))
+      (cond ((or (eq op 'streams) (eq op 'create) (eq op 'op-create) (eq op 'layout-create)) t)
+        ((eq op 'matmul) (and (word? (nth 0 xs)) (word? (nth 1 xs)) (word? (nth 3 xs)) (word? (nth 4 xs))
+          (word? (nth 5 xs)) (word? (nth 6 xs)) (word? (nth 9 xs)) (word? (nth 10 xs)) (word? (nth 11 xs)) (word? (nth 15 xs))))
+        ((eq op 'classic-gemm) (and (word? (nth 0 xs)) (word? (nth 3 xs)) (word? (nth 4 xs)) (word? (nth 5 xs))))
+        ((eq op 'heuristic) (and (word? (nth 0 xs)) (word? (nth 1 xs)) (word? (nth 2 xs))
+          (word? (nth 3 xs)) (word? (nth 4 xs)) (word? (nth 5 xs))))
+        ((or (eq op 'transpose) (eq op 'dequant) (eq op 'fp8-post))
+         (and (word? (nth 0 xs)) (word? (nth 1 xs)) (word? (nth (if (eq op 'fp8-post) 3 2) xs))))
+        ((eq op 'alien_fp8_qgemm) (and (word? (nth 0 xs)) (word? (nth 1 xs)) (word? (nth 2 xs))
+          (word? (nth 3 xs)) (word? (nth 4 xs)) (or (= (nth 10 xs) 0) (word? (nth 10 xs)))))
+        ((eq op 'pack-activation) (and (word? (nth 0 xs)) (word? (nth 1 xs)) (word? (nth 2 xs))
+          (word? (nth 3 xs)) (word? (nth 4 xs)) (word? (nth 5 xs))))
+        ((or (eq op 'clear-amax) (eq op 'silu)) (and (word? (nth 0 xs)) (word? (nth 1 xs))))
+        (t (word? (car xs))))))
+  ;; All effectful calls go through this gate, including after a fault in cleanup.
+  ;; A fatal status poisons from any query, even one whose failure is otherwise optional.
+  (def (boundary-call d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (op sym) (args (list any))) -> (Outcome d) !e
+    (cond
+      ((not (= (Session-poison s) 0)) (make-Outcome s driver 'ERR_SESSION_POISONED nil))
+      ((Session-closed s) (make-Outcome s driver 'ERR_CLOSED nil))
+      ((not (args-valid? op args)) (make-Outcome s driver 'ERR_INVALID_ARG nil))
+      (t (let* ((r (driver-call driver op args)) (rc (DriverReply-status (cdr r)))
+                (fatal (or (if (cuda-op? op) (cuda-fatal? rc) (lt-fatal? rc))
+                  (and (not (= rc 0)) (member op '(stream-sync stream-destroy free destroy op-destroy layout-destroy))))))
+           (make-Outcome (if fatal (Session-with-poison s rc) s) (car r)
+             (cond (fatal 'ERR_SESSION_POISONED) ((= rc 0) nil)
+               ((eq op 'capture-state) 'ERR_CAPTURE) ((member op '(matmul classic-gemm)) 'ERR_CUDA) (t 'ERR_DRIVER))
+             (if (= rc 0) (DriverReply-payload (cdr r)) rc))))))
+  ;; Add only fresh live resources; already-owned addresses must not overwrite tracking.
+  (def- fresh? ((s Session) (h any)) -> bool
+    (and (word? h) (not (has (Session-owned s) h))))
+  ;; Query exactly one live stream and reject malformed IDs as unknown capture state.
+  (def (query-capture d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int)) -> (Outcome d) !e
+    (let ((r (boundary-call s driver 'capture-state (list stream))))
+      (if (or (Outcome-error r) (and (integerp (Outcome-value r))
+          (or (= (Outcome-value r) 0) (word? (Outcome-value r))))) r
+        (make-Outcome (Outcome-session r) (Outcome-driver r) 'ERR_CAPTURE nil))))
+  ;; Check every stream, not just the selected one or a cached local flag.
+  (def (capture-loop d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (streams (list int))) -> (Outcome d) !e
+    (if (null streams) (make-Outcome s driver nil nil)
+      (let ((r (query-capture s driver (car streams))))
+        (cond ((Outcome-error r) r)
+          ((not (= (Outcome-value r) 0)) (make-Outcome (Outcome-session r) (Outcome-driver r) 'ERR_CAPTURE 'active-capture))
+          (t (capture-loop (Outcome-session r) (Outcome-driver r) (cdr streams)))))))
+  ;; The adapter reports every live stream; use this same snapshot for a drain.
+  (def (capture-gate d !e :where (CublasLtDriver d !e)) ((s Session) (driver d)) -> (Outcome d) !e
+    (let ((r (boundary-call s driver 'streams nil)))
+      (if (Outcome-error r) r
+        (let ((q (capture-loop (Outcome-session r) (Outcome-driver r) (Outcome-value r))))
+          (if (Outcome-error q) q
+            (make-Outcome (Outcome-session q) (Outcome-driver q) nil (Outcome-value r)))))))
+  ;; Drain all streams before releasing any resource; any drain failure poisons.
+  (def (drain-loop d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (streams (list int))) -> (Outcome d) !e
+    (if (null streams) (make-Outcome s driver nil nil)
+      (let ((r (boundary-call s driver 'stream-sync (list (car streams)))))
+        (if (Outcome-error r) r (drain-loop (Outcome-session r) (Outcome-driver r) (cdr streams))))))
+  ;; Recheck capture after a potentially blocking drain, before any destruction.
+  (def (drain-then-check d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (streams (list int))) -> (Outcome d) !e
+    (let ((r (drain-loop s driver streams)))
+      (if (Outcome-error r) r (capture-gate (Outcome-session r) (Outcome-driver r)))))
+  ;; Refused capture leaves ownership and workspace maps intact.
+  (def (drain-all d !e :where (CublasLtDriver d !e)) ((s Session) (driver d)) -> (Outcome d) !e
+    (let ((r (capture-gate s driver)))
+      (if (Outcome-error r) r (drain-then-check (Outcome-session r) (Outcome-driver r) (Outcome-value r)))))
+  ;; Handle creation refuses success-with-zero, without publishing a broken session.
+  (def (initialize d !e :where (CublasLtDriver d !e)) ((s Session) (driver d)) -> (Outcome d) !e
+    (cond ((not (= (Session-poison s) 0)) (make-Outcome s driver 'ERR_SESSION_POISONED nil))
+      ((Session-closed s) (make-Outcome s driver 'ERR_CLOSED nil))
+      ((m/handle-valid? (Session-handle s)) (make-Outcome s driver nil (Session-handle s)))
+      (t (let ((g (capture-gate s driver)))
+           (if (Outcome-error g) g
+             (let* ((r (boundary-call (Outcome-session g) (Outcome-driver g) 'create nil)) (h (Outcome-value r)))
+               (cond ((Outcome-error r) r)
+                 ((not (fresh? (Outcome-session r) h)) (make-Outcome (Outcome-session r) (Outcome-driver r) 'ERR_INVALID_HANDLE nil))
+                 (t (make-Outcome (Session-with-handle (Outcome-session r) h) (Outcome-driver r) nil h)))))))))
+  ;; Workspace identity encodes stream, caller lease, and buffer kind. The pool
+  ;; uses lease zero within its separate eager, spare, and per-graph maps.
+  (def workspace-key ((stream int) (lease int) (kind sym)) -> str (str (list stream lease kind)))
+  ;; Grow geometrically without doubling past the u64 boundary.
+  (def- grow-cap ((cur int) (needed int)) -> int
+    (cond ((>= cur needed) cur) ((> cur 9223372036854775807) needed)
+      (t (grow-cap (* cur 2) needed))))
+  ;; Eager, spare (-1), and each graph have separate address maps by stream and kind.
+  (def- workspace-map ((s Session) (lease int)) -> (map str Buffer)
+    (cond ((= lease 0) (Session-workspaces s)) ((= lease -1) (Session-spares s))
+      (t (get-or (Session-leases s) lease (make-map)))))
+  ;; Publish a buffer in exactly one workspace slot.
+  (def- workspace-put ((s Session) (lease int) (key str) (buf Buffer)) -> Session
+    (let ((ws (put (workspace-map s lease) key buf)))
+      (cond ((= lease 0) (Session-with-workspaces s ws)) ((= lease -1) (Session-with-spares s ws))
+        (t (Session-with-leases s (put (Session-leases s) lease ws))))))
+  ;; Moving a spare removes it from the pool before another capture can claim it.
+  (def- claim-spare ((s Session) (lease int) (key str) (buf Buffer)) -> Session
+    (workspace-put (Session-with-spares s (del (Session-spares s) key)) lease key buf))
+  ;; Only eager generations are retained while possibly in flight. Replacing a
+  ;; spare or not-yet-pinned graph buffer drains before freeing that generation.
+  (def (allocate-workspace d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (lease int) (key str) (kind sym) (needed int) (old (? Buffer))) -> (Outcome d) !e
+    (let* ((replace (and old (not (= lease 0)))) (g (if replace (drain-all s driver) (capture-gate s driver))))
+      (if (Outcome-error g) g
+        (let* ((base (case kind (workspace 33554432) (fp8-scratch 65536) (else 256)))
+               (cap (grow-cap (if old (Buffer-bytes old) base) needed))
+               (r (boundary-call (Outcome-session g) (Outcome-driver g) 'alloc (list cap))) (p (Outcome-value r)))
+          (cond ((Outcome-error r) r)
+            ((not (and (fresh? (Outcome-session r) p) (m/range-valid? p cap) (m/aligned? p 256)))
+             (make-Outcome (Outcome-session r) (Outcome-driver r) 'ERR_INVALID_POINTER nil))
+            (t (let* ((buf (make-Buffer p cap))
+                      (s1 (Session-with-owned (Outcome-session r) (put (Session-owned (Outcome-session r)) p 'free)))
+                      (q (if (and replace old) (release-loop s1 (Outcome-driver r) (list (Buffer-ptr old)))
+                           (make-Outcome s1 (Outcome-driver r) nil nil))))
+                 (if (Outcome-error q) q
+                   (let* ((s2 (workspace-put (Outcome-session q) lease key buf)) (eager (Session-eager s2)))
+                     (make-Outcome (if (= lease 0) (Session-with-eager s2 (put eager stream (cons p (get eager stream)))) s2)
+                       (Outcome-driver q) nil buf))))))))))
+  ;; Exact held buffers need no allocation; new graph reservations may reuse a spare.
+  (def (workspace-ensure d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (lease int) (kind sym) (needed int)) -> (Outcome d) !e
+    (let* ((key (workspace-key stream 0 kind)) (old (get (workspace-map s lease) key))
+           (spare (get (Session-spares s) key)))
+      (cond ((not (= (Session-poison s) 0)) (make-Outcome s driver 'ERR_SESSION_POISONED nil))
+        ((Session-closed s) (make-Outcome s driver 'ERR_CLOSED nil))
+        ((or (not (m/handle-valid? stream)) (< lease -1) (>= lease (m/u64-limit))
+           (<= needed 0) (not (m/range-valid? 1 needed))) (make-Outcome s driver 'ERR_INVALID_ARG nil))
+        ((and old (>= (Buffer-bytes old) needed)) (make-Outcome s driver nil old))
+        ((and (> lease 0) (has (Session-graphs s) lease)) (make-Outcome s driver 'ERR_CAPTURE nil))
+        ((and (> lease 0) (null old) spare (>= (Buffer-bytes spare) needed))
+         (let ((g (capture-gate s driver)))
+           (if (Outcome-error g) g
+             (make-Outcome (claim-spare (Outcome-session g) lease key spare) (Outcome-driver g) nil spare))))
+        (t (allocate-workspace s driver stream lease key kind needed old)))))
+  ;; Lease zero grows eager storage; a positive ID reserves a particular graph.
+  (def (workspace-grow d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (lease int) (kind sym) (needed int)) -> (Outcome d) !e
+    (if (< lease 0) (make-Outcome s driver 'ERR_INVALID_ARG nil)
+      (workspace-ensure s driver stream lease kind needed)))
+  ;; Warm a ready spare eagerly, without guessing the future CUDA capture ID.
+  ;; Run the GEMM eagerly as well to populate the descriptor cache before capture.
+  (def (workspace-prewarm d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (kind sym) (needed int)) -> (Outcome d) !e
+    (workspace-ensure s driver stream -1 kind needed))
+  ;; Live capture may pin a ready spare, never a buffer still in eager use.
+  (def- captured-buffer ((s Session) (id int) (stream int) (kind sym) (needed int)) -> (pair Session (? Buffer))
+    (let* ((key (workspace-key stream 0 kind)) (old (get (workspace-map s id) key)) (spare (get (Session-spares s) key)))
+      (cond ((and old (>= (Buffer-bytes old) needed)) (cons s old))
+        ((and (null old) spare (>= (Buffer-bytes spare) needed)) (cons (claim-spare s id key spare) spare))
+        (t (cons s nil)))))
+  ;; Scratch is reserved before any staging kernel can write it.
+  (def (scratch-for-launch d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (lease int) (kind sym) (needed int)) -> (Outcome d) !e
+    (let ((r (query-capture s driver stream)))
+      (cond ((Outcome-error r) r)
+        ((= (Outcome-value r) 0) (workspace-grow (Outcome-session r) (Outcome-driver r) stream 0 kind needed))
+        ((and (> lease 0) (= (Outcome-value r) lease))
+         (let* ((pick (captured-buffer (Outcome-session r) lease stream kind needed)) (buf (cdr pick)))
+           (if buf (make-Outcome (Session-with-graphs (car pick) (put (Session-graphs (car pick)) lease t)) (Outcome-driver r) nil buf)
+             (make-Outcome (car pick) (Outcome-driver r) 'ERR_CAPTURE nil))))
+        (t (make-Outcome (Outcome-session r) (Outcome-driver r) 'ERR_CAPTURE nil)))))
+  ;; Refused scratch abandons the launch before any kernel. Undo just the workspace
+  ;; claim made since before; a buffer already leased to this graph stays leased.
+  (def (scratch-or-rollback d !e :where (CublasLtDriver d !e))
+      ((before Session) (s Session) (driver d) (stream int) (lease int) (kind sym) (needed int)) -> (Outcome d) !e
+    (let* ((r (scratch-for-launch s driver stream lease kind needed)) (s1 (Outcome-session r)))
+      (if (null (Outcome-error r)) r
+        (make-Outcome (Session-with-leases (Session-with-spares s1 (Session-spares before)) (Session-leases before))
+          (Outcome-driver r) (Outcome-error r) (Outcome-value r)))))
+  ;; Descriptor creation and attribute binding share the same fatal boundary.
+  (def (bind-attrs d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (op int) (attrs (list m/Attr)) (optional-fast bool)) -> (Outcome d) !e
+    (if (null attrs) (make-Outcome s driver nil op)
+      (let* ((a (car attrs)) (r (boundary-call s driver 'op-set (list op (m/Attr-id a) (m/Attr-width a) (m/Attr-value a)))))
+        (if (and (Outcome-error r)
+              (not (and optional-fast (= (m/Attr-id a) 25) (eq (Outcome-error r) 'ERR_DRIVER)))) r
+          (bind-attrs (Outcome-session r) (Outcome-driver r) op (cdr attrs) optional-fast)))))
+  ;; Descriptor handles remain provisional until their cache entry is committed.
+  (def- own-descriptor ((s Session) (h int) (release sym)) -> Session
+    (Session-with-pending (Session-with-owned s (put (Session-owned s) h release)) (cons h (Session-pending s))))
+  ;; Layout creation is ordered; partial resources remain tracked for cleanup.
+  (def (create-layouts d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (lays (list m/Layout)) (acc (list int))) -> (Outcome d) !e
+    (if (null lays) (make-Outcome s driver nil (reverse acc))
+      (let* ((a (car lays)) (r (boundary-call s driver 'layout-create
+                  (list (m/Layout-dtype a) (m/Layout-rows a) (m/Layout-cols a) (m/Layout-ld a)))) (h (Outcome-value r)))
+        (cond ((Outcome-error r) r)
+          ((not (fresh? (Outcome-session r) h)) (make-Outcome (Outcome-session r) (Outcome-driver r) 'ERR_INVALID_HANDLE nil))
+          (t (create-layouts
+               (own-descriptor (Outcome-session r) h 'layout-destroy)
+               (Outcome-driver r) (cdr lays) (cons h acc)))))))
+  ;; After a proven drain, update ownership only for confirmed successful releases.
+  (def (release-loop d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (hs (list int))) -> (Outcome d) !e
+    (if (null hs) (make-Outcome s driver nil nil)
+      (let* ((h (car hs)) (kind (get (Session-owned s) h)) (r (boundary-call s driver kind (list h))))
+        (if (Outcome-error r) r
+          (release-loop (Session-with-owned (Outcome-session r) (del (Session-owned (Outcome-session r)) h))
+            (Outcome-driver r) (cdr hs))))))
+  ;; A capture refusal can leave a partial descriptor. Reap it on the next
+  ;; safe cold prepare, or in shutdown, without retrying any unconfirmed free.
+  (def (discard-pending d !e :where (CublasLtDriver d !e)) ((s Session) (driver d)) -> (Outcome d) !e
+    (if (null (Session-pending s)) (make-Outcome s driver nil nil)
+      (let ((q (drain-all s driver)))
+        (if (Outcome-error q) q
+          (let ((r (release-loop (Outcome-session q) (Outcome-driver q) (Session-pending s))))
+            (if (Outcome-error r) r
+              (make-Outcome (Session-with-pending (Outcome-session r) nil) (Outcome-driver r) nil nil)))))))
+  ;; Native cache partitions do not evict one another.
+  (def- session-cache-for ((s Session) (kind sym)) -> c/AlgoCache
+    (cond ((eq kind 'fp8) (Session-fp8-cache s))
+      ((or (eq kind 'plain) (eq kind 'qgemm)) (Session-plain-cache s)) (t (Session-cache s))))
+  ;; Set just the partition that was looked up.
+  (def- session-cache-set ((s Session) (kind sym) (cache c/AlgoCache)) -> Session
+    (cond ((eq kind 'fp8) (Session-with-fp8-cache s cache))
+      ((or (eq kind 'plain) (eq kind 'qgemm)) (Session-with-plain-cache s cache))
+      (t (Session-with-cache s cache))))
+  ;; D has its own layout only for FP8 (standard layout 4 is transpose input).
+  (def- layout-d ((kind sym) (ls (list int))) -> int
+    (if (eq kind 'fp8) (nth 3 ls) (nth 2 ls)))
+  ;; A live capture query is required before each heuristic search, independently
+  ;; of the earlier descriptor creation gate.
+  (def (query-heuristics d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (kind sym) (op int) (ls (list int)) (ws int) (count int) (red int)) -> (Outcome d) !e
+    (let ((g (capture-gate s driver)))
+      (if (Outcome-error g) g
+        (let ((r (boundary-call (Outcome-session g) (Outcome-driver g) 'heuristic
+                  (list (Session-handle s) op (nth 0 ls) (nth 1 ls) (nth 2 ls) (layout-d kind ls) ws count red))))
+          (cond ((not (Outcome-error r))
+                 (make-Outcome (Outcome-session r) (Outcome-driver r) nil
+                   (let* ((p (Outcome-value r)) (n (at p 0)))
+                     (c/select-heuristics (at p 1) (if (< n count) n count) ws))))
+            ((eq (Outcome-error r) 'ERR_DRIVER)
+             (make-Outcome (Outcome-session r) (Outcome-driver r) nil (c/choice-rejected)))
+            (t r))))))
+  ;; Eviction is atomic from the cache's point of view. A capture refusal leaves
+  ;; the old entry intact. A failed destroy quarantines the partially released set.
+  (def (publish-choice d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (kind sym) (id str) (v c/Choice)) -> (Outcome d) !e
+    (let* ((q (c/cache-put (session-cache-for s kind) id v)) (old (c/CacheResult-evicted q)))
+      (if (or (null old) (= (c/Choice-op old) 0))
+        (make-Outcome (Session-with-pending (session-cache-set s kind (c/CacheResult-cache q)) nil) driver nil v)
+        (let ((g (drain-all s driver)))
+          (if (Outcome-error g) g
+            (let* ((s1 (Session-with-pending (session-cache-set (Outcome-session g) kind (c/CacheResult-cache q)) nil))
+                   (f (release-loop s1 (Outcome-driver g) (append (reverse (c/Choice-layouts old)) (list (c/Choice-op old))))))
+              (if (Outcome-error f) f (make-Outcome (Outcome-session f) (Outcome-driver f) nil v))))))))
+  ;; Half/bfloat16 compute is always FP32. In strict mode use only COMPUTE_TYPE
+  ;; reduction: this adapter has no API to rewrite and recheck split-K algorithms.
+  (def (main-heuristics d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (kind sym) (op int) (ls (list int)) (half bool)) -> (Outcome d) !e
+    (let* ((strict (and half (Session-fp32-reduction s)))
+           (dual (and half (not strict)))
+           (count (if (eq kind 'plain) (if dual 4 1) 64))
+           (n (if dual (- count (/ count 4)) count))
+           (a (query-heuristics s driver kind op ls 33554432 n (if (or dual (eq kind 'fp8)) 7 2))))
+      (if (or (Outcome-error a) (not dual) (and (= count 1) (c/Choice-valid (Outcome-value a)))) a
+        (let ((b (query-heuristics (Outcome-session a) (Outcome-driver a) kind op ls 33554432 count 2)))
+          (if (Outcome-error b) b
+            (make-Outcome (Outcome-session b) (Outcome-driver b) nil
+              (c/merge-no-workspace (Outcome-value a) (Outcome-value b))))))))
+  ;; Plain GEMM and FP8 remember unavailable paths. Explicit LT_GEMM does not
+  ;; install a negative entry; the next explicit request can try Lt again.
+  (def (reject-prepare d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (kind sym) (id str)) -> (Outcome d) !e
+    (let ((r (discard-pending s driver)))
+      (cond ((Outcome-error r) r)
+        ((eq kind 'epilogue) (make-Outcome (Outcome-session r) (Outcome-driver r) 'ERR_UNSUPPORTED nil))
+        (t (publish-choice (Outcome-session r) (Outcome-driver r) kind id (c/choice-rejected))))))
+  ;; Query the separate zero-workspace preference, never after poison.
+  (def (finish-prepare d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (kind sym) (id str) (op int) (ls (list int)) (half bool)) -> (Outcome d) !e
+    (let ((a (main-heuristics s driver kind op ls half)))
+      (if (Outcome-error a) a
+        (let* ((v (Outcome-value a)) (valid (c/Choice-valid v))
+               (fp8 (eq kind 'fp8)) (may-rescue (or fp8 (eq kind 'qgemm)))
+               (b (if (or (and (not valid) (not may-rescue)) (and (c/Choice-no-ws v) (not fp8))) a
+                    (query-heuristics (Outcome-session a) (Outcome-driver a) kind op ls 0 1 (if fp8 0 2)))))
+          (if (Outcome-error b) b
+            (let ((choice (c/merge-no-workspace v (Outcome-value b))))
+              (if (c/Choice-valid choice)
+                (publish-choice (Outcome-session b) (Outcome-driver b) kind id
+                  (c/Choice-with-layouts (c/Choice-with-op choice op) ls))
+                (reject-prepare (Outcome-session b) (Outcome-driver b) kind id))))))))
+  ;; Only cold descriptor setup participates in negative caching. A pointer bind
+  ;; on a prepared descriptor is a launch-time error, not a descriptor refusal.
+  (def (descriptor-failure d !e :where (CublasLtDriver d !e))
+      ((r (Outcome d)) (kind sym) (id str)) -> (Outcome d) !e
+    (if (and (eq (Outcome-error r) 'ERR_DRIVER)
+          (or (eq kind 'plain) (and (member kind '(fp8 qgemm)) (lt-refused? (Outcome-value r)))))
+      (reject-prepare (Outcome-session r) (Outcome-driver r) kind id) r))
+  ;; Create the descriptor once per cold identity before asking the driver for candidates.
+  (def (prepare-cold d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (kind sym) (id str) (plan m/DescPlan)) -> (Outcome d) !e
+    (let* ((r (boundary-call s driver 'op-create (list (m/DescPlan-compute plan) (m/DescPlan-scale plan)))) (op (Outcome-value r)))
+      (cond ((Outcome-error r) (descriptor-failure r kind id))
+        ((not (fresh? (Outcome-session r) op)) (make-Outcome (Outcome-session r) (Outcome-driver r) 'ERR_INVALID_HANDLE nil))
+        (t (let* ((s1 (own-descriptor (Outcome-session r) op 'op-destroy))
+                  (b (bind-attrs s1 (Outcome-driver r) op (m/DescPlan-attrs plan) (eq kind 'qgemm))))
+             (if (Outcome-error b) (descriptor-failure b kind id)
+               (let ((l (create-layouts (Outcome-session b) (Outcome-driver b) (m/DescPlan-layouts plan) nil)))
+                 (if (Outcome-error l) (descriptor-failure l kind id)
+                   (let ((dt (m/Layout-dtype (car (m/DescPlan-layouts plan)))))
+                     (finish-prepare (Outcome-session l) (Outcome-driver l) kind id op (Outcome-value l) (or (= dt 2) (= dt 14))))))))))))
+  ;; A negative entry is a real hit. Refuse a cold shape before any effects during capture.
+  (def (prepare d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (kind sym) (id str) (plan m/DescPlan)) -> (Outcome d) !e
+    (cond ((not (= (Session-poison s) 0)) (make-Outcome s driver 'ERR_SESSION_POISONED nil))
+      ((Session-closed s) (make-Outcome s driver 'ERR_CLOSED nil))
+      ((not (m/handle-valid? (Session-handle s))) (make-Outcome s driver 'ERR_INVALID_HANDLE nil))
+      ((equal id "") (make-Outcome s driver 'ERR_INVALID_ARG nil))
+      (t (let* ((hit (c/cache-get (session-cache-for s kind) id)) (s1 (session-cache-set s kind (c/CacheResult-cache hit))))
+           (if (c/CacheResult-value hit) (make-Outcome s1 driver nil (c/CacheResult-value hit))
+             (let ((g (capture-gate s1 driver)))
+               (if (Outcome-error g)
+                 (if (eq (Outcome-value g) 'active-capture)
+                   (make-Outcome (Outcome-session g) (Outcome-driver g) 'ERR_CAPTURE 'cold-descriptor) g)
+                 (let ((q (discard-pending (Outcome-session g) (Outcome-driver g))))
+                   (if (Outcome-error q) q
+                     (prepare-cold (Outcome-session q) (Outcome-driver q) kind id plan))))))))))
+  ;; Capture uses its own lease, a ready spare, or a zero-workspace algorithm.
+  (def (launch-workspace d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (lease int) (want int)) -> (Outcome d) !e
+    (let ((r (query-capture s driver stream)))
+      (cond ((Outcome-error r) r)
+        ((not (= (Outcome-value r) 0))
+         (let* ((id (Outcome-value r))
+                (pick (if (and (> want 0) (= lease id)) (captured-buffer (Outcome-session r) id stream 'workspace want)
+                        (cons (Outcome-session r) nil))))
+           (make-Outcome (car pick) (Outcome-driver r) nil (cons id (cdr pick)))))
+        ((= want 0) (make-Outcome (Outcome-session r) (Outcome-driver r) nil (cons 0 nil)))
+        (t (let ((w (workspace-grow (Outcome-session r) (Outcome-driver r) stream 0 'workspace want)))
+             (cond ((eq (Outcome-error w) 'ERR_DRIVER)
+                    (make-Outcome (Outcome-session w) (Outcome-driver w) nil (cons 0 nil)))
+               ((Outcome-error w) w)
+               (t (make-Outcome (Outcome-session w) (Outcome-driver w) nil (cons 0 (Outcome-value w))))))))))
+  ;; Scalar values, opaque algorithm words, addresses, and byte sizes retain ABI order.
+  (def (matmul d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (kind sym) (v c/Choice) (alg c/Algorithm) (buf (? Buffer))
+       (first int) (second int) (cin int) (out int) (alpha f64) (beta f64)) -> (Outcome d) !e
+    (let ((ls (c/Choice-layouts v)))
+      (boundary-call s driver 'matmul (list (Session-handle s) (c/Choice-op v) alpha first (nth 0 ls)
+        second (nth 1 ls) beta cin (nth 2 ls) out (layout-d kind ls) (c/Algorithm-words alg)
+        (if (and buf (> (c/Algorithm-workspace alg) 0)) (Buffer-ptr buf) 0) (c/Algorithm-workspace alg) stream))))
+  ;; Refuse a cold captured workspace before enqueueing transposes, clears, or packs.
+  (def (reserve-launch d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (lease int) (v c/Choice) (det bool)) -> (Outcome d) !e
+    (let ((main (if det (c/Choice-det v) (c/Choice-selected v))))
+      (if (or (not (c/Choice-valid v)) (null main)) (make-Outcome s driver 'ERR_UNSUPPORTED nil)
+        (let ((w (launch-workspace s driver stream lease (c/Algorithm-workspace main))))
+          (if (Outcome-error w) w
+            (let* ((cid (car (Outcome-value w))) (buf (cdr (Outcome-value w)))
+                   (alg (c/launch-algorithm v det (if buf (Buffer-bytes buf) 0))))
+              (if (null alg) (make-Outcome (Outcome-session w) (Outcome-driver w) (if (= cid 0) 'ERR_UNSUPPORTED 'ERR_CAPTURE) nil)
+                (make-Outcome (Outcome-session w) (Outcome-driver w) nil (make-Reservation alg buf cid)))))))))
+  ;; Bind addresses for each launch. C retries NOT_SUPPORTED only for an
+  ;; accumulating LT_GEMM using workspace, and does not invalidate the cache.
+  (def (submit-launch d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (kind sym) (v c/Choice) (ready Reservation)
+       (bindings (list m/Attr)) (first int) (second int) (cin int) (out int)
+       (alpha f64) (beta f64)) -> (Outcome d) !e
+    (let* ((cid (Reservation-capture ready)) (alg (Reservation-alg ready))
+           (b (bind-attrs s driver (c/Choice-op v) bindings nil)))
+      (if (Outcome-error b)
+        (if (eq (Outcome-error b) 'ERR_DRIVER)
+          (make-Outcome (Outcome-session b) (Outcome-driver b) 'ERR_CUDA (Outcome-value b)) b)
+        (let* ((s1 (Outcome-session b)) (s2 (if (= cid 0) s1 (Session-with-graphs s1 (put (Session-graphs s1) cid t))))
+               (r (matmul s2 (Outcome-driver b) stream kind v alg (Reservation-buffer ready) first second cin out alpha beta))
+               (nw (c/Choice-no-ws v)))
+          (if (and (eq kind 'epilogue) (not (f64= beta 0.0)) (eq (Outcome-error r) 'ERR_CUDA)
+                (= (Outcome-value r) 15) (> (c/Algorithm-workspace alg) 0) nw)
+            (matmul (Outcome-session r) (Outcome-driver r) stream kind v nw nil first second cin out alpha beta) r)))))
+  ;; Backward bias staging swaps physical shapes, not logical dimensions.
+  (def (stage-input d !e :where (CublasLtDriver d !e))
+      ((before Session) (s Session) (driver d) (stream int) (lease int) (plan m/DescPlan) (a int) (b int)) -> (Outcome d) !e
+    (let ((stage (m/DescPlan-stage plan)))
+      (if (= stage 0) (make-Outcome s driver nil (cons b a))
+        (let ((w (scratch-or-rollback before s driver stream lease 'transpose (m/DescPlan-stage-bytes plan))))
+          (if (Outcome-error w) w
+            (let* ((p (Buffer-ptr (Outcome-value w))) (src (nth 3 (m/DescPlan-layouts plan)))
+                   (dst (nth (if (= stage 1) 0 1) (m/DescPlan-layouts plan)))
+                   (r (boundary-call (Outcome-session w) (Outcome-driver w) 'transpose
+                        (list stream (if (= stage 1) b a) p (m/Layout-cols src) (m/Layout-rows src)
+                          (m/Layout-ld src) (m/Layout-ld dst) (m/dtype-bytes (if (= (m/Layout-dtype src) 0) 0 7))))))
+              (if (Outcome-error r) r
+                (make-Outcome (Outcome-session r) (Outcome-driver r) nil (if (= stage 1) (cons p a) (cons b p))))))))))
+  ;; Explicit LT_GEMM uses the epilogue cache, including epilogue none. An
+  ;; unavailable Lt algorithm is ERR_UNSUPPORTED, not a classic GEMM request.
+  (def (execute d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (lease int) (key m/LtKey) (a m/Tensor) (b m/Tensor)
+       (cin (? m/Tensor)) (out m/Tensor) (bias (? m/Tensor)) (aux (? m/Tensor)) (det bool)) -> (Outcome d) !e
+    (execute-standard s driver stream lease 'epilogue key a b cin out bias aux det))
+  ;; Plain GEMM tries its own Lt cache before calling classic cuBLAS. The
+  ;; adapter owns classic's stream, capture workspace, and math-mode handling.
+  (def (execute-gemm d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (lease int) (key m/LtKey) (a m/Tensor) (b m/Tensor)
+       (out m/Tensor) (det bool)) -> (Outcome d) !e
+    (if (and (= (m/LtKey-ep key) 1) (= (m/LtKey-acc key) 0))
+      (execute-standard s driver stream lease 'plain key a b nil out nil nil det)
+      (make-Outcome s driver 'ERR_INVALID_ARG nil)))
+  ;; Keep the public twelve-field native key intact; append the reduction
+  ;; policy to the planner's cache identity only when it affects this dtype.
+  (def- strict-reduction? ((s Session) (key m/LtKey)) -> bool
+    (and (not (= (m/LtKey-dtype key) 0)) (Session-fp32-reduction s)))
+  ;; Classic consumes packed geometry, logical A/B order and the FP32 policy.
+  ;; Its adapter marshals B then A and disallows reduced-precision reduction.
+  (def (classic-gemm d !e :where (CublasLtDriver d !e))
+      ((r (Outcome d)) (stream int) (lease int) (key m/LtKey) (a m/Tensor) (b m/Tensor) (out m/Tensor)) -> (Outcome d) !e
+    (boundary-call (Outcome-session r) (Outcome-driver r) 'classic-gemm
+      (list stream lease (m/packed-key key) (m/Tensor-ptr a) (m/Tensor-ptr b) (m/Tensor-ptr out)
+        (strict-reduction? (Outcome-session r) key))))
+  ;; Switch backends only before a launch, never after an execution fault.
+  (def (execute-standard d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int) (lease int) (kind sym) (key m/LtKey) (a m/Tensor) (b m/Tensor)
+       (cin (? m/Tensor)) (out m/Tensor) (bias (? m/Tensor)) (aux (? m/Tensor)) (det bool)) -> (Outcome d) !e
+    (let ((plain (eq kind 'plain)))
+      (cond ((not (= (Session-poison s) 0)) (make-Outcome s driver 'ERR_SESSION_POISONED nil))
+        ((not (and (m/handle-valid? stream)
+                (m/operands-valid-aligned? key a b cin out bias aux (if plain 1 256))))
+         (make-Outcome s driver 'ERR_INVALID_ARG nil))
+        ((and plain (not (and (m/aligned? (m/Tensor-ptr a) 256) (m/aligned? (m/Tensor-ptr b) 256)
+                           (m/aligned? (m/Tensor-ptr out) 256))))
+         (classic-gemm (make-Outcome s driver nil nil) stream lease key a b out))
+        (t (let* ((plan (m/descriptor-plan key bias aux))
+                (base (m/key-id (m/packed-key key))) (id (if (strict-reduction? s key) (cat base ":fp32") base))
+                (p (prepare s driver kind id plan)))
+           (if (Outcome-error p)
+             (if (and plain (or (eq (Outcome-error p) 'ERR_INVALID_HANDLE) (eq (Outcome-value p) 'cold-descriptor)))
+               (classic-gemm p stream lease key a b out) p)
+             (let ((w (reserve-launch (Outcome-session p) (Outcome-driver p) stream lease (Outcome-value p) det)))
+               (cond ((and plain (eq (Outcome-error w) 'ERR_UNSUPPORTED)) (classic-gemm w stream lease key a b out))
+                 ((Outcome-error w) w)
+                 (t (launch-standard p w kind plan key a b cin out stream lease))))))))))
+  ;; The reserved backend stages input, submits GEMM, then applies software SiLU.
+  (def (launch-standard d !e :where (CublasLtDriver d !e))
+      ((p (Outcome d)) (w (Outcome d)) (kind sym) (plan m/DescPlan) (key m/LtKey) (a m/Tensor) (b m/Tensor)
+       (cin (? m/Tensor)) (out m/Tensor) (stream int) (lease int)) -> (Outcome d) !e
+    (let ((r (stage-input (Outcome-session p) (Outcome-session w) (Outcome-driver w) stream lease plan (m/Tensor-ptr a) (m/Tensor-ptr b))))
+      (if (Outcome-error r) r
+        (let ((q (submit-launch (Outcome-session r) (Outcome-driver r) stream kind (Outcome-value p) (Outcome-value w)
+                   (pointer-bindings (m/DescPlan-attrs plan)) (car (Outcome-value r)) (cdr (Outcome-value r))
+                   (if cin (m/Tensor-ptr cin) (m/Tensor-ptr out)) (m/Tensor-ptr out) 1.0 (if cin 1.0 0.0))))
+          (if (or (Outcome-error q) (not (m/ep-silu? (m/LtKey-ep key)))) q
+            (boundary-call (Outcome-session q) (Outcome-driver q) 'silu (list stream (m/Tensor-ptr out) key out)))))))
+  ;; Layout and enum attributes are immutable; pointer attributes must rebind.
+  (def- pointer-bindings ((xs (list m/Attr))) -> (list m/Attr)
+    (if (null xs) nil
+      (let ((x (car xs)))
+        (if (or (= (m/Attr-id x) 8) (= (m/Attr-id x) 11)) (cons x (pointer-bindings (cdr xs)))
+          (pointer-bindings (cdr xs))))))
+  ;; Keep the largest ready spare per stream/kind; free the excess after a drain.
+  (def (recycle-graph d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (id int) (keys (list str))) -> (Outcome d) !e
+    (if (null keys) (make-Outcome (Session-with-graphs (Session-with-leases s (del (Session-leases s) id))
+                                   (del (Session-graphs s) id)) driver nil nil)
+      (let* ((key (car keys)) (buf (get (workspace-map s id) key)) (old (get (Session-spares s) key))
+             (keep (or (null old) (> (Buffer-bytes buf) (Buffer-bytes old))))
+             (excess (if keep old buf))
+             (q (if excess (release-loop s driver (list (Buffer-ptr excess))) (make-Outcome s driver nil nil))))
+        (if (Outcome-error q) q
+          (let* ((s1 (Outcome-session q)) (s2 (if keep (workspace-put s1 -1 key buf) s1))
+                 (s3 (Session-with-leases s2 (put (Session-leases s2) id (del (workspace-map s2 id) key)))))
+            (recycle-graph s3 (Outcome-driver q) id (cdr keys)))))))
+  ;; Call only after confirmed graph destruction. A failed drain or live capture
+  ;; leaves the lease unavailable for reuse; the caller can retry a capture refusal.
+  (def (retire-graph d !e :where (CublasLtDriver d !e)) ((s Session) (driver d) (id int)) -> (Outcome d) !e
+    (cond ((not (= (Session-poison s) 0)) (make-Outcome s driver 'ERR_SESSION_POISONED nil))
+      ((Session-closed s) (make-Outcome s driver 'ERR_CLOSED nil))
+      ((not (m/handle-valid? id)) (make-Outcome s driver 'ERR_INVALID_ARG nil))
+      ((not (or (has (Session-graphs s) id) (has (Session-leases s) id))) (make-Outcome s driver nil nil))
+      (t (let ((q (drain-all s driver)))
+           (if (Outcome-error q) q
+             (let* ((r (release-loop (Outcome-session q) (Outcome-driver q) (get (Session-detached s) id)))
+                    (s1 (Outcome-session r)))
+               (if (Outcome-error r) r
+                 (recycle-graph (Session-with-detached s1 (del (Session-detached s1) id))
+                   (Outcome-driver r) id (map-keys (workspace-map s1 id))))))))))
+  ;; Select only keys belonging to this exact stream, not numeric prefixes.
+  (def- split-stream ((ws (map str Buffer)) (keys (list str)) (prefix str) (ptrs (list int))) -> (pair (map str Buffer) (list int))
+    (cond ((null keys) (cons ws ptrs))
+      ((text/starts-with (car keys) prefix)
+       (split-stream (del ws (car keys)) (cdr keys) prefix (cons (Buffer-ptr (get ws (car keys))) ptrs)))
+      (t (split-stream ws (cdr keys) prefix ptrs))))
+  ;; Captured buffers live until graph destruction; detach their stream keys
+  ;; so graph retirement cannot repopulate a dead or reused stream's pool.
+  ;; Unused reservations can be freed now, along with eager buffers and spares.
+  (def- detach-leases ((s Session) (ids (list int)) (prefix str) (ptrs (list int))) -> (pair Session (list int))
+    (if (null ids) (cons s ptrs)
+      (let* ((id (car ids)) (ws (workspace-map s id)) (split (split-stream ws (map-keys ws) prefix nil))
+             (live (has (Session-graphs s) id)) (leases (Session-leases s)) (held (Session-detached s))
+             (s1 (Session-with-leases s (if (= (len (car split)) 0) (del leases id) (put leases id (car split)))))
+             (s2 (if (and live (cdr split)) (Session-with-detached s1 (put held id (append (cdr split) (get held id)))) s1)))
+        (detach-leases s2 (cdr ids) prefix (if live ptrs (append (cdr split) ptrs))))))
+  ;; The stream must still be live. Drain and recheck capture before releasing
+  ;; eager generations and spares; captured buffers remain graph-owned.
+  (def (release-stream! d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int)) -> (Outcome d) !e
+    (if (not (m/handle-valid? stream)) (make-Outcome s driver 'ERR_INVALID_ARG nil)
+      (let ((g (capture-gate s driver)))
+        (cond ((Outcome-error g) g)
+          ((not (member stream (Outcome-value g))) (make-Outcome (Outcome-session g) (Outcome-driver g) 'ERR_INVALID_ARG nil))
+          (t (let ((q (drain-then-check (Outcome-session g) (Outcome-driver g) (Outcome-value g))))
+               (if (Outcome-error q) q (release-stream-storage (Outcome-session q) (Outcome-driver q) stream))))))))
+  ;; Remove all eager generations and any spare for the retiring stream.
+  (def (release-stream-storage d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int)) -> (Outcome d) !e
+    (let* ((prefix (cat "(" (str stream) " ")) (ws (Session-workspaces s)) (sp (Session-spares s))
+           (eager (Session-eager s)) (x (split-stream ws (map-keys ws) prefix nil))
+           (y (split-stream sp (map-keys sp) prefix (get eager stream)))
+           (pending (detach-leases s (map-keys (Session-leases s)) prefix (cdr y)))
+           (r (release-loop s driver (cdr pending))))
+      (if (Outcome-error r) r
+        (let* ((s1 (Session-with-leases (Outcome-session r) (Session-leases (car pending))))
+               (s2 (Session-with-detached (Session-with-eager s1 (del eager stream)) (Session-detached (car pending)))))
+          (make-Outcome (Session-with-spares (Session-with-workspaces s2 (car x)) (car y)) (Outcome-driver r) nil nil)))))
+  ;; Teardown goes through the release hook before the native stream is gone.
+  (def (stream-destroy! d !e :where (CublasLtDriver d !e))
+      ((s Session) (driver d) (stream int)) -> (Outcome d) !e
+    (let ((r (release-stream! s driver stream)))
+      (if (Outcome-error r) r (boundary-call (Outcome-session r) (Outcome-driver r) 'stream-destroy (list stream)))))
+  ;; Capture refusal and failed drain leave all resource tracking intact. Destroy
+  ;; the Lt context handle last; failed releases cannot lead to double-free.
+  (def (shutdown d !e :where (CublasLtDriver d !e)) ((s Session) (driver d)) -> (Outcome d) !e
+    (cond ((not (= (Session-poison s) 0)) (make-Outcome s driver 'ERR_SESSION_POISONED nil))
+      ((Session-closed s) (make-Outcome s driver nil nil))
+      (t (let ((g (capture-gate s driver)))
+           (cond ((Outcome-error g) g)
+             ((> (len (Session-graphs s)) 0) (make-Outcome (Outcome-session g) (Outcome-driver g) 'ERR_LIVE_GRAPH nil))
+             (t (let ((q (drain-then-check (Outcome-session g) (Outcome-driver g) (Outcome-value g))))
+                  (if (Outcome-error q) q
+                    (let ((f (release-loop (Outcome-session q) (Outcome-driver q) (map-keys (Session-owned s)))))
+                      (if (Outcome-error f) f
+                        (let ((z (if (m/handle-valid? (Session-handle s))
+                                    (boundary-call (Outcome-session f) (Outcome-driver f) 'destroy (list (Session-handle s))) f)))
+                          (if (Outcome-error z) z
+                            (make-Outcome (Session-with-closed (session-new 0) t) (Outcome-driver z) nil nil)))))))))))))
+)
