@@ -5,7 +5,7 @@
   (import str :as s)
   (import c_core.c_core_objs :as co)
   (import c_core_wb.wb_build :as wb)
-  (import c_core_runner.c_core_suite_build :only (probe-san c11-cmd c11-link-run try-cmd host-objs))
+  (import c_core_runner.c_core_suite_build :only (probe-san c11-cmd try-cmd host-objs))
   (export run-check)
 
   ;; Compile assembly without debug strings so the shared rewriter can reject every residual wipe call.
@@ -46,6 +46,13 @@
             ((fx= (run-driver root wd cc tgt) 0) 0)
             (t -1))))
 
+  ;; Run argv and name the exit code on failure: a driver that exits non-zero silently must not leave a bare [FAIL] line.
+  (def- run-exe ((env (list (pair str str))) (argv (list str)) (pass-tag str)) -> i64 (!io !exec)
+    (let ((rr (if (null env) (sh/exec-cmd argv "") (sh/exec-env env argv nil))))
+      (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) pass-tag))
+        (progn (print (s/rstrip-nl (at rr 1))) 0)
+        (progn (print-err (cat "[FAIL] persist wipe run rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))) 1))))
+
   ;; Keep exact-size driver allocations visible to native instrumentation and reuse the shard's leaf objects.
   (def- run-driver ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((san (probe-san cc nil)) (use-cc (at san 0)) (flags (at san 1))
@@ -63,10 +70,9 @@
         (try-cmd (sh/exec-cmd cmd "") "persist wipe driver compile" 1
           (try-cmd (sh/exec-cmd (co/helper-argv root tgt "adm_test_state" state) "")
                    "persist wipe state compile" 1
-            (c11-link-run
-              (append (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") (list "-O1" "-g") flags)
-                      (append (list obj state (cat base ".o")
-                                    (sh/path-join root "ext/db_mobile/core/adm_store_posix.c"))
-                              (append (host-objs wd) (list "-pthread" "-lm" "-o" exe))))
-              (at san 2) (list exe (cat base ".txt")) "persist wipe link" "persist wipe run"
-              "[PASS] adm_core.c ckpt persist heap wipe" "")))))))
+            (try-cmd (sh/exec-cmd (append (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") (list "-O1" "-g") flags)
+                                (append (list obj state (cat base ".o")
+                                              (sh/path-join root "ext/db_mobile/core/adm_store_posix.c"))
+                                        (append (host-objs wd) (list "-pthread" "-lm" "-o" exe)))) "")
+                     "persist wipe link" 1
+              (run-exe (at san 2) (list exe (cat base ".txt")) "[PASS] adm_core.c ckpt persist heap wipe"))))))))
