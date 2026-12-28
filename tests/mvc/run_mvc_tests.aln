@@ -142,7 +142,7 @@
 (def- success-42 ((r command-result)) -> bool
   (and (fx= (at r 0) 0) (tk/has-output-line (at r 1) "42")))
 
-;; Build a native suite for aarch64-linux -O2 and run it under qemu-aarch64 ([SKIP], and not counted, without qemu).
+;; Build a native suite for aarch64-linux -O2 and run it under qemu-aarch64 ([SKIP] without qemu, counted by run-tests).
 (def- run-suite-a64 ((env runner) (dir str) (qemu (? str)) (name str) (failed i64)) -> i64 (!io !exec)
   (if (null qemu)
     (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) failed)
@@ -235,7 +235,7 @@
     (report "multi-module .xao build and run" (and (success-42 xao) linked built) xao next)))
 
 ;; Type alias for parallel AlienMVC sh/run-parallel jobs: #(case-meta argv env-vars cwd timeout-s).
-;; case-meta = #(label kind expect) where kind is 'ret42 | 'marker | 'neg | 'wasm.
+;; case-meta = #(label kind expect) where kind is 'ret42 | 'marker | 'marker-or-skip | 'neg | 'wasm.
 (type mvc-job (tuple (tuple str sym str) (list str) (? (list (pair str str))) str i64))
 ;; Captured result of one parallel AlienMVC job: #(case-meta rc stdout stderr elapsed-ms).
 (type mvc-res (tuple (tuple str sym str) i64 str str i64))
@@ -301,10 +301,20 @@
                       "--file" (mp/locate "." (cat "lib/mvc/" name ".aln")) "--out-obj" obj))))
       (mk-wasm-jobs env dir (cdr libs) (cons j acc)))))
 
-;; Evaluate and report parallel AlienMVC job results in deterministic order, returning failure count.
-(def- report-par-mvc ((results (list mvc-res)) (failed i64)) -> i64 (!io !fs-ro)
+;; True iff one of lines is a [SKIP] of the whole job called label.
+(def- job-skipped-p ((lines (list str)) (label str)) -> bool
+  (and (not (null lines)) (or (s/starts-with (car lines) (cat "[SKIP] " label ": ")) (job-skipped-p (cdr lines) label))))
+
+;; Print lines after indent; returns their number added to n.
+(def- print-skips ((lines (list str)) (indent str) (n i64)) -> i64 !io
+  (if (null lines) n (progn (print (cat indent (car lines))) (print-skips (cdr lines) indent (fx+ n 1)))))
+
+;; Evaluate and report parallel AlienMVC job results in deterministic order: #(failed jobs, skipped jobs, [SKIP] lines).
+;; Only a 'marker-or-skip job may be skipped, and only if stdout and stderr have no failure line (tk/fail-lines).
+;; The [SKIP] lines of a job that passed are printed below it.
+(def- report-par-mvc ((results (list mvc-res)) (failed i64) (left-out i64) (skips i64)) -> (tuple i64 i64 i64) (!io !fs-ro)
   (if (null results)
-    failed
+    (vec failed left-out skips)
     (let* ((r (car results))
            (meta (at r 0))
            (label (at meta 0))
@@ -315,11 +325,15 @@
            (err (at r 3))
            (ok (cond
                  ((eq kind 'ret42) (and (fx= rc 0) (tk/has-output-line out "42")))
-                 ((eq kind 'marker) (and (fx= rc 0) (s/contains out expect)))
+                 ((or (eq kind 'marker) (eq kind 'marker-or-skip)) (and (fx= rc 0) (s/contains out expect)))
                  ((eq kind 'neg) (and (fx> rc 0) (fx< rc 124) (s/contains (cat out err) expect)))
                  ((eq kind 'wasm) (and (fx= rc 0) (sh/file-p expect) (fx> (sh/file-size expect) 0)))
-                 (t nil))))
-      (report-par-mvc (cdr results) (report label ok (vec rc out err) failed)))))
+                 (t nil)))
+           (lines (if (fx= rc 0) (tk/skip-scan (cat out "\n" err)) nil)))
+      (if (and (not ok) (eq kind 'marker-or-skip) (job-skipped-p lines label) (null (tk/fail-lines (cat out "\n" err))))
+        (report-par-mvc (cdr results) failed (fx+ left-out 1) (print-skips lines "" skips))
+        (let ((failed1 (report label ok (vec rc out err) failed)))
+          (report-par-mvc (cdr results) failed1 left-out (if ok (print-skips lines "  " skips) skips)))))))
 
 ;; Build an AlienPic MVC platform job with its own isolated ALIEN_MVC_TEST_DIR subdirectory.
 (def- mk-ap-job ((env runner) (dir str) (sub str) (label str) (kind sym) (expect str) (flags (list str))) -> mvc-job !fs
@@ -334,6 +348,12 @@
        (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
              "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln")
        nil (at env 0) 905))
+
+;; Build the job for tests/mvc/mvc_w8_live_grant_ct_test.aln, which itself prints [SKIP] when it cannot use the verifier.
+(def- mk-grant-ct-job ((env runner)) -> mvc-job
+  (vec (vec "mvc_w8_live_grant_ct_test" 'marker-or-skip "LIVE_GRANT_CT_PASSED")
+       (list (at env 1) "-k" "2" "600" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" "tests/mvc/mvc_w8_live_grant_ct_test.aln")
+       nil (at env 0) 605))
 
 ;; Build all parallelizable pure, negative, wasm32, universal, and ACR MVC jobs (full vs --fast).
 (def- build-mvc-par-jobs ((env runner) (dir str) (fast bool)) -> (list mvc-job) (!fs !try)
@@ -457,7 +477,7 @@
                       (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/run_offline_sync.aln" "--run" "main"))
                     (mk-ap-job env dir "ap-priv" "alienpic/mvc/test_privacy_wh_ml" 'marker "ALL PRIVACY+WH+ML TESTS PASSED!"
                       (list "--acr" "-O2" "--file" "examples/alienpic/mvc/test_privacy_wh_ml.aln" "--run" "main"))))
-         (cli-job (if fast nil (list (mk-cli-job env)))))
+         (cli-job (if fast nil (list (mk-cli-job env) (mk-grant-ct-job env)))))
     ;; Schedule longest suites first (cli-job + acr-o2 + acr-o1 + ap-jobs + pure + neg + wasm) to minimize tail latency.
     (append cli-job (append acr-o2 (append acr-o1 (append ap-jobs (append pure-o2 (append pure-o1 (append negs wasms)))))))))
 
@@ -484,17 +504,19 @@
              (par-jobs (build-mvc-par-jobs env dir fast))
              (_ (print (cat "AlienMVC: running " (str (len par-jobs)) " parallel jobs + 5 serial integration suites (jobs="
                             (str jobs) (if fast ", --fast" ", --full") ")")))
-             (f0 (report-par-mvc (sh/run-parallel jobs par-jobs) 0))
-             (f1 (run-smoke env dir find f0))
+             (par (report-par-mvc (sh/run-parallel jobs par-jobs) 0 0 0))
+             (f1 (run-smoke env dir find (at par 0)))
              (f2 (run-board env dir f1))
              (f3 (run-saas env dir f2))
              (f4 (run-w7-gc-decode env dir f3))
              (qemu (if fast nil (sh/find-qemu-aarch64)))
              (failed (if fast f4 (run-suite-a64 env dir qemu "privacy_r63_regress_test.aln" f4)))
              (serial-n (fx+ 5 (if (null qemu) 0 1)))
-             (total (fx+ (len par-jobs) serial-n))
+             (total (fx- (fx+ (len par-jobs) serial-n) (at par 1)))
+             (skips (fx+ (at par 2) (if (and (not fast) (null qemu)) 1 0)))
              (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
-        (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed (" (str ms) " ms)"))
+        (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed, " (str skips) " skipped"
+                    (if (and (fx= failed 0) (fx> skips 0)) " [PASSED-WITH-SKIPS]" "") " (" (str ms) " ms)"))
         (if (fx= failed 0) 0 1)))))
 
 ;; Report missing tools before any test executes. All checks are required for this gate.

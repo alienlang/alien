@@ -2451,7 +2451,7 @@ test-web: build/alien-compiler build/alien build/alien-run build/alien-fmt
 
 # Run pure AlienMVC runtime, macro, wasm32 and incremental-compilation regressions.
 MVC_TEST_JOBS ?= 16
-test-mvc: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-mvc
+test-mvc: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-mvc build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln --jobs $(MVC_TEST_JOBS) $(MVC_TEST_ARGS)
 
 # Fast AlienMVC tier (-O2 suites + negative/wasm/integration in parallel; omits -O1 duplicates & QEMU aarch64).
