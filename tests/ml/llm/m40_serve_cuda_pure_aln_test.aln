@@ -31,8 +31,9 @@
 ;;;    publishes nothing, failed clear_seq_slot poisons the engine; RFC 8259 / RFC 3629 / contradictory-schema FSM
 ;;;    negatives, stack-safe 500KB const / 1MB enum caps and linear duplicate-prefix enum scaling; decoded NUL shard
 ;;;    names and incomplete / conflicting rope_scaling; honest TP self-test reporting.
-;;; 8. The real h100_cu_driver.c shim, the mock libcuda and the C caller are ALL built with Clang trapping UBSan
-;;;    (-fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize-recover=all) whenever clang is available.
+;;; 8. The real h100_cu_driver.c shim and the C caller are both built with Clang trapping UBSan
+;;;    (-fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize-recover=all) whenever clang is available. The mock
+;;;    libcuda is Typed Alien-S.
 ;;; 9. Round 9: the process quarantine is per device (two-device isolation, O(1) empty-device drain with 4096 foreign entries,
 ;;;    device ordinal 64, heap-exhausted records), keeps the caller-known size (transient cuMemGetAddressRange_v2 errors), drops
 ;;;    entries only for CUDA_ERROR_NOT_FOUND (500) / INVALID_VALUE (1) and never calls cuMemFree for an unknown state,
@@ -1565,8 +1566,7 @@
 ;; Builds strict mock libcuda.so.1, links real libalien_serve_cuda.so (+ real as_cu_drv.o!),
 ;; checks exact 48 exports, DF_1_NODELETE, zero libcudart, and runs the full C11 E2E suite.
 (def- check-pure-so-and-e2e ((td str) (cc str) (as-obj str) (pl-obj str) (fl-obj str) (drv-obj str)) -> i64 (!io !fs !exec)
-  (let* ((stub-c (cat td "/libcuda_strict.c"))
-         (stub-so (cat td "/libcuda.so.1"))
+  (let* ((stub-so (mlc/build-mock-libcuda! "build/alien" td))
          (so-p (cat td "/libalien_serve_cuda.so"))
          (map-p (cat td "/as_exports.map"))
          (test-c (cat td "/test_abi.c"))
@@ -1593,48 +1593,43 @@
                               "-DALIEN_H100_DRV_ONLY")
                         san (list "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-obj)) "")))
       (check! (cat "real h100_cu_driver.c build failed: " (at dr 2)) (fx= (at dr 0) 0)))
-    ;; Build strict mock libcuda.so.1
-    (write-file stub-c (mlc/mock-libcuda-src))
-    (let ((sr (sh/exec-timeout 60 nil (append (list ccomp "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" "-Werror") san
-                                                (list stub-c "-lm" "-lpthread" "-ldl" "-o" stub-so)) "")))
-      (check! (cat "strict mock libcuda.so.1 build failed: " (at sr 2)) (fx= (at sr 0) 0))
-      ;; Link REAL production libalien_serve_cuda.so with REAL as_cu_drv.o (h100_cu_driver.c)
-      (let ((lr (sh/exec-timeout 90 nil
-                  (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_serve_cuda.so"
-                        (cat "-Wl,--version-script=" map-p)
-                        as-obj pl-obj fl-obj drv-obj
-                        (cat "-L" td) (cat "-Wl,-rpath," td) "-l:libcuda.so.1" "-lpthread" "-ldl" "-lm" "-o" so-p) "")))
-        (check! (cat "libalien_serve_cuda.so link failed: " (at lr 2)) (fx= (at lr 0) 0))
-        (let* ((nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-p) ""))
-               (syms (at nm 1))
-               (re (sh/exec-timeout 30 nil (list "readelf" "-d" so-p) ""))
-               (dyn (at re 1)))
-          (check! (cat "nm failed: " (at nm 2)) (fx= (at nm 0) 0))
-          (check! (cat "expected 49 as_* exports, got " (str (count-sub syms " T as_" 0 0)))
-                  (fx= (count-sub syms " T as_" 0 0) 49))
-          (check! "libalien_serve_cuda.so must carry NODELETE" (has? dyn "NODELETE"))
-          (check! "libalien_serve_cuda.so must not depend on libcudart" (not (has? dyn "libcudart")))
-          (check! "libalien_serve_cuda.so must not depend on libcublas" (not (has? dyn "libcublas")))
-          (check! "libalien_serve_cuda.so must carry SONAME libalien_serve_cuda.so" (has? dyn "Library soname: [libalien_serve_cuda.so]"))
-          (print "[PASS] libalien_serve_cuda.so: exact 49 as_* exports, SONAME libalien_serve_cuda.so, DF_1_NODELETE, zero libcudart/libcublas"))
-        ;; Compile & run strict E2E C11 harness linked directly against REAL libalien_serve_cuda.so + strict libcuda.so.1
-        (write-file test-c (abih/abi-test-c-src))
-        (let ((cr (sh/exec-timeout 120 nil
-                    (append (list ccomp "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml/serve")
-                            san (list test-c so-p stub-so (cat "-Wl,-rpath," td) "-lpthread" "-ldl" "-lm" "-o" bin)) "")))
-          (check! (cat "C11 E2E compile failed: " (at cr 2)) (fx= (at cr 0) 0))
-          (let ((rr (sh/exec-timeout 180 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1")
-                                               (cons "GLIBC_TUNABLES" "glibc.malloc.tcache_count=0"))
-                      (list bin td) "")))
-            (check! (cat "C11 E2E run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
-                    (and (fx= (at rr 0) 0) (has? (at rr 1) "M40_SERVE_E2E_OK")))
-            (if (fx> (len (at rr 2)) 0) (print (s/trim (at rr 2))) nil)
-            (print (cat "[PASS] Strict Production-Shim E2E (real h100_cu_driver.c + mock libcuda + C caller, 49 exports"
-                        (if use-ubsan " + Clang trapping UBSan on all three" "") "): " (at rr 1)))
-            (check-tp-race! td ccomp san so-p stub-so)
-            (check-quar-probe! td ccomp san pl-obj fl-obj drv-obj stub-so)
-            (check-makefile-relink! td ccomp san)
-            0))))))
+    ;; Link REAL production libalien_serve_cuda.so with REAL as_cu_drv.o (h100_cu_driver.c)
+    (let ((lr (sh/exec-timeout 90 nil
+                (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_serve_cuda.so"
+                      (cat "-Wl,--version-script=" map-p)
+                      as-obj pl-obj fl-obj drv-obj
+                      (cat "-L" td) (cat "-Wl,-rpath," td) "-l:libcuda.so.1" "-lpthread" "-ldl" "-lm" "-o" so-p) "")))
+      (check! (cat "libalien_serve_cuda.so link failed: " (at lr 2)) (fx= (at lr 0) 0))
+      (let* ((nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-p) ""))
+             (syms (at nm 1))
+             (re (sh/exec-timeout 30 nil (list "readelf" "-d" so-p) ""))
+             (dyn (at re 1)))
+        (check! (cat "nm failed: " (at nm 2)) (fx= (at nm 0) 0))
+        (check! (cat "expected 49 as_* exports, got " (str (count-sub syms " T as_" 0 0)))
+                (fx= (count-sub syms " T as_" 0 0) 49))
+        (check! "libalien_serve_cuda.so must carry NODELETE" (has? dyn "NODELETE"))
+        (check! "libalien_serve_cuda.so must not depend on libcudart" (not (has? dyn "libcudart")))
+        (check! "libalien_serve_cuda.so must not depend on libcublas" (not (has? dyn "libcublas")))
+        (check! "libalien_serve_cuda.so must carry SONAME libalien_serve_cuda.so" (has? dyn "Library soname: [libalien_serve_cuda.so]"))
+        (print "[PASS] libalien_serve_cuda.so: exact 49 as_* exports, SONAME libalien_serve_cuda.so, DF_1_NODELETE, zero libcudart/libcublas"))
+      ;; Compile & run strict E2E C11 harness linked directly against REAL libalien_serve_cuda.so + strict libcuda.so.1
+      (write-file test-c (abih/abi-test-c-src))
+      (let ((cr (sh/exec-timeout 120 nil
+                  (append (list ccomp "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml/serve")
+                          san (list test-c so-p stub-so (cat "-Wl,-rpath," td) "-lpthread" "-ldl" "-lm" "-o" bin)) "")))
+        (check! (cat "C11 E2E compile failed: " (at cr 2)) (fx= (at cr 0) 0))
+        (let ((rr (sh/exec-timeout 180 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1")
+                                             (cons "GLIBC_TUNABLES" "glibc.malloc.tcache_count=0"))
+                    (list bin td) "")))
+          (check! (cat "C11 E2E run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
+                  (and (fx= (at rr 0) 0) (has? (at rr 1) "M40_SERVE_E2E_OK")))
+          (if (fx> (len (at rr 2)) 0) (print (s/trim (at rr 2))) nil)
+          (print (cat "[PASS] Strict Production-Shim E2E (real h100_cu_driver.c + mock libcuda + C caller, 49 exports"
+                      (if use-ubsan " + Clang trapping UBSan on both" "") "): " (at rr 1)))
+          (check-tp-race! td ccomp san so-p stub-so)
+          (check-quar-probe! td ccomp san pl-obj fl-obj drv-obj stub-so)
+          (check-makefile-relink! td ccomp san)
+          0)))))
 
 ;; Emits + verifies the 5 C-ABI modules of one architecture and applies the nullable-pointer guard gate; returns the
 ;; number of nullable-contract kernels that carried a checked guarded load (acc = running total).

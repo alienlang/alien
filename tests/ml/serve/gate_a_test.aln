@@ -368,8 +368,7 @@
     (tool! (list "mkdir" "-p" (cat base "/other")))
     (tool! (list "cp" "--" (cat base "/build/libalien_serve_cuda.so") (cat base "/other/libalien_serve_cuda.so")))
     (write-file (cat base "/build/libalien_serve_cuda.a") "")
-    (write-file (cat base "/mock.c") (mlc/mock-libcuda-src))
-    (tool! (list "cc" "-shared" "-fPIC" "-O2" "-Wl,-soname,libcuda.so.1" (cat base "/mock.c") "-lm" "-lpthread" "-ldl" "-o" (cat base "/libcuda.so.1")))
+    (mlc/build-mock-libcuda! "build/alien" base)
     (write-file (cat base "/stub.c") (stub-src))
     (tool! (list "cc" "-shared" "-fPIC" "-O2" (cat base "/stub.c") "-ldl" "-o" (cat base "/stub.so")))
     ;; Server that passes the broker self-test and then exits, for the rollback defect.

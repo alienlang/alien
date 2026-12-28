@@ -1602,13 +1602,10 @@
   (let* ((ldir (cat wdir "/lib"))
          (alien-bin (sh/getenv-or "ALIEN" ""))
          (alien-mk (if (fx> (len alien-bin) 0) (cat " ALIEN=" alien-bin) ""))
-         (mock-c (cat wdir "/libcuda_mock.c"))
          (icpt-c (cat wdir "/e2e_icpt.c")))
-    (write-file mock-c (mlc/mock-libcuda-src))
+    (mlc/build-mock-libcuda! (if (fx> (len alien-bin) 0) alien-bin "build/alien") wdir)
     (write-file icpt-c (e2e-interposer-src))
     (if (not (fx= (sh-rc (cat "make -C ext/ml/serve BUILD_DIR=" ldir " CUDA_LIBS= lib > " wdir "/make_lib.log 2>&1"
-                              " && cc -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-soname,libcuda.so.1 "
-                              mock-c " -lm -lpthread -ldl -o " wdir "/libcuda.so.1"
                               " && ln -sf libcuda.so.1 " wdir "/libcuda.so"
                               " && make -C ext/ml/serve BUILD_DIR=" ldir alien-mk
                               " CUDA_STUBS=" wdir " server > " wdir "/make_server.log 2>&1"
