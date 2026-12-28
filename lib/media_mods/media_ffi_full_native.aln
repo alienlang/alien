@@ -91,7 +91,7 @@
               (wenc/encode-with-opts im (wenc/webp-encode-opts 0 t t emout 0) clim)))
            ((fx= dst-fmt 3)
             (vp8e/webp-encode-vp8-opts im (vp8e/vp8-enc-opts quality -1 -1 emout 268435456)))
-           (t (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts (if (fx< quality 1) 1 quality) 'auto t 0 emout)))))))))
+           (t (jenc/jpeg-encode-optimal im (if (fx< quality 1) 1 quality) emout))))))))
 
 ;; Encodes raw pixels allocating output via amm_host_alloc and writing 24-byte meta_ptr; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-native-encode ((pix-ptr int) (pix-len int) (w int) (h int) (pix-fmt int) (dst-fmt int)

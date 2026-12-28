@@ -1,12 +1,14 @@
 ;;; JPEG encoder test cases wire.
-;;; The cases live in cases_wire_mods/: api_and_tables, restart and boundary_and_wire.
+;;; The cases live in cases_wire_mods/: api_and_tables, records_and_shards, restart and
+;;; boundary_and_wire.
 ;;; This facade keeps the jpeg_enc.cases_wire exports, in their original order, that callers already use.
 
 (module jpeg_enc.cases_wire
   (import jpeg_enc.cases_wire_mods.api_and_tables :as api)
+  (import jpeg_enc.cases_wire_mods.records_and_shards :as rs)
   (import jpeg_enc.cases_wire_mods.restart :as rst)
   (import jpeg_enc.cases_wire_mods.boundary_and_wire :as wire)
-  (export test-opts-api test-12-negatives test-chunked-parity test-dqt-and-dht-negatives test-strip-ycc-parity test-exhaustive-ycc test-restart-contracts test-boundary-dims test-wire-dht-and-partial-bottom test-parallel-band-caps be16)
+  (export test-opts-api test-12-negatives test-chunked-parity test-dqt-and-dht-negatives test-hufftbl-match test-shard-checks test-strip-ycc-parity test-exhaustive-ycc test-restart-contracts test-boundary-dims test-wire-dht-and-partial-bottom test-parallel-band-caps be16)
 
   ;; Verifies JpegEncOpts constructor, predicate, accessors, and updaters under --strict-types.
   (def test-opts-api () -> i64 (api/test-opts-api))
@@ -19,6 +21,12 @@
 
   ;; Verifies Figure A.6 zigzag (independent literal + live emitted Q50 DQT wire bytes), qscale grid, and DHT negatives.
   (def test-dqt-and-dht-negatives () -> i64 (api/test-dqt-and-dht-negatives))
+
+  ;; Verifies that clients can match on HuffTbl with both spellings of its name, and that its predicate and accessors agree.
+  (def test-hufftbl-match () -> i64 (rs/test-hufftbl-match))
+
+  ;; Verifies that the shard entry points reject what their loops cannot handle, and still accept good input.
+  (def test-shard-checks () -> i64 (rs/test-shard-checks))
 
   ;; Verifies production fdct/rgb-row-to-ycc! strip kernel against scalar rgb_ycc_convert across 10 boundary RGB triples
   ;; plus edge replication out to pad-w=16.

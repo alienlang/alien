@@ -14,12 +14,12 @@
   (import jpeg_enc.common :as h)
   (import jpeg_enc.cases_fast :as c)
 
-  ;; Requires jpeg-encode-portable to return exactly what jpeg-encode-opts returns (bytes or error) for im.
+  ;; Requires jpeg-encode-portable and jpeg-encode-optimal to return exactly what jpeg-encode-opts returns (bytes or error).
   (def- chk-portable ((im img/Image) (q i64) (max-out i64)) -> (res/Result str str)
     (let ((want (je/jpeg-encode-opts im (je/jpeg-enc-opts q 'auto t 0 max-out)))
           (got (je/jpeg-encode-portable im q max-out)))
-      (if (equal want got) got
-        (error (cat "portable JPEG differs at q=" (str q) " max-out=" (str max-out) " w=" (str (img/image-width im)))))))
+      (if (and (equal want got) (equal want (je/jpeg-encode-optimal im q max-out))) got
+        (error (cat "portable or optimal JPEG differs at q=" (str q) " max-out=" (str max-out) " w=" (str (img/image-width im)))))))
 
   ;; Compares both encoders for im at several qualities, on the tokenized (large cap) and the streaming (cap < 64 KiB) path,
   ;; and with the cap set exactly to and one byte below the encoded size.

@@ -51,11 +51,12 @@
               (idle-control-failure alien tmp eng js (cdr cs))
               (cat "control " (car c) ": " (at c 2) " was not reported: " (s/trim (cat (at r 2) (at r 1))))))))))
 
-  ;; The R5 direct JPEG encoders, their row loops and their table builder. They always bail on Wasm, so the full bundle
-  ;; uses jpeg-encode-portable instead; linking them again would add 16 KB.
+  ;; The R5 direct JPEG encoders, their row loops, their table builder and the Annex K Huffman tables. The direct encoders
+  ;; always bail on Wasm and the tables serve only the fast mode, so the full bundle uses jpeg-encode-portable instead;
+  ;; linking them again would add 17 KB.
   (def- direct-jpeg-fns () -> (list str)
-    (list "jpeg_enc/encode-opt-direct" "jpeg_enc/encode-opt-rows-r5!" "jpeg_enc/encode-fast-direct"
-          "jpeg_enc/encode-fast-rows-r5!" "jpeg_fdct/build-r5-enc-tab-u8"))
+    (list "jpeg_enc/encode-opt-direct" "jpeg_enc_r5/encode-opt-rows-r5!" "jpeg_enc_r5/encode-fast-direct"
+          "jpeg_enc_r5/encode-fast-rows-r5!" "jpeg_fdct/build-r5-enc-tab-u8" "jpeg_enc/resolve-std-huff"))
 
   ;; Positive control for forbid mode: first of names that the audit does not report in a module that reaches all of them.
   (def- first-unreported ((eng str) (js str) (stripped str) (named str) (names (list str))) -> str (!exec !fs-ro)

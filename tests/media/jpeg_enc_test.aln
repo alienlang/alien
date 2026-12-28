@@ -25,6 +25,8 @@
   (a/test-12-negatives)
   (a/test-chunked-parity)
   (a/test-dqt-and-dht-negatives)
+  (a/test-hufftbl-match)
+  (a/test-shard-checks)
   (a/test-exhaustive-ycc)
   (a/test-restart-contracts)
   (a/test-wire-dht-and-partial-bottom)
