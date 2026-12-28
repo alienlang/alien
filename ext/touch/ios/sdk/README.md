@@ -46,7 +46,7 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
      `ext/touch/core/am_native_service.als`. Both use the same integer flags as the reconciler leaf.
    - the C sources and headers under `ext/touch/core/`
    - one or both emitted `.ambc` files as Copy Bundle Resources
-3. Enable ARC, target iOS 17, and add `ext/touch/core` and `ext/touch/ios` to Header Search Paths.
+3. Enable ARC, target iOS 17, and add `ext/touch/core` and `ext/touch/ios` to Header Search Paths. If the target mixes `#import "AMUIKitHost.h"` with the `AlienTouchUIKit` module, define `ALIEN_TOUCH_RELEASE=1` in Release and `DEBUG=1` (or `ALIEN_TOUCH_DEBUG=1`) in Debug. Without a define, Xcode 16 stops with `'AMUIKitViewController' has different definitions in different modules`.
 
 Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework` and `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCoreLeafS` and `AlienTouchIosLeafS` transitively.
 Rebuild the XCFrameworks after changes to `am_ios_leaf_s.h` or any iOS or core leaf module.
