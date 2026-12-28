@@ -20,9 +20,25 @@
 (import db_mobile.sync_persist :as sp)
 (import sync_fixtures :as f)
 
-;; ---------------------------------------------------------------------------
-;; Tables, rows and replicas
-;; ---------------------------------------------------------------------------
+;; Tables, rows and replicas.
+
+;; Flat single-pass table validation: proper list of exact length n.
+(def- row-ok? (r n) (cond ((fx= n 0) (null r)) ((pairp r) (row-ok? (cdr r) (fx- n 1))) (t nil)))
+
+;; Single-pass flat conjunction; :check accepts (label bool) or (label expected got).
+;; Other heads require the declared row arity. All shapes are checked during expansion.
+(defmacro cases (head arity &rest rows)
+  (cond ((not (and (symbolp head) (fixnump arity) (fx> arity 0))) (error "cases: symbol head and positive arity"))
+        ((null rows) (error "cases: empty table"))
+        (t (let ((go (lambda (loop rs acc)
+                       (if (null rs) (cons 'and (reverse acc))
+                         (let* ((r (car rs))
+                                (op (if (equal head ':check)
+                                      (cond ((row-ok? r 2) 'f/chk) ((row-ok? r 3) 'f/want) (t nil))
+                                      (if (row-ok? r arity) head nil))))
+                           (if (null op) (error "cases: row shape mismatch")
+                             (loop loop (cdr rs) (cons (cons op r) acc))))))))
+             (go go rows nil)))))
 
 ;; Text of n letters, version and cell register at wall clock ms, and rows of version 100.
 (def- text ((n i64)) -> str (f/copies 120 n))
@@ -31,6 +47,7 @@
 (def- live-cell ((pk i64) (m (map i64 rg/CellReg))) -> sy/SyncRow (f/cell-row pk (ver 100) (rg/LiveAlive) m))
 (def- dead-cell ((pk i64) (m (map i64 rg/CellReg))) -> sy/SyncRow (f/cell-row pk (ver 100) (rg/LiveDeleted) m))
 (def- live-gran ((pk i64) (vs (vec dbt/DbVal))) -> sy/SyncRow (f/gran-row pk (ver 100) vs))
+(def- one-reg ((col i64) (ms i64) (v dbt/DbVal)) -> (map i64 rg/CellReg) (put (map) col (reg ms v)))
 
 ;; Table tid by cell or by row, confirmed empty replica rid of group 9, and header that rep accepts.
 (def- table ((tid i64) (cell? bool) (tys (list sym)) (mb i64)) -> val/MobileTable
@@ -52,9 +69,7 @@
 (def- with-rows ((rep sy/SyncReplica) (tid i64) (rows (list sy/SyncRow))) -> sy/SyncReplica
   (sy/syncmergeresult-replica (f/must "merge" (sy/sync-replica-merge-rows rep tid rows 1000))))
 
-;; ---------------------------------------------------------------------------
-;; Charged against encoded sizes
-;; ---------------------------------------------------------------------------
+;; Charged against encoded sizes.
 
 ;; Bytes charged for r.
 (def- charged ((mt val/MobileTable) (r sy/SyncRow)) -> i64 (sy/sync-row-frame-bytes mt r (sy/sync-row-est-bytes r)))
@@ -104,16 +119,16 @@
           (live-cell -1152921504606846976 (put (put m 2 (reg 300 (dbt/DbInt 1152921504606846975))) 5 (reg 100 (dbt/DbText ""))))
           (live-cell 1152921504606846975 (put m 6 (reg 150 (dbt/DbBytes (text 300)))))
           (live-cell 4 (put (put m 3 (reg 100 (dbt/DbNull))) 4 (reg 100 (dbt/DbNull))))
-          (live-cell 5 (put (map) 5 (reg 100 (dbt/DbText "only one register"))))
+          (live-cell 5 (one-reg 5 100 (dbt/DbText "only one register")))
           (live-cell 6 (map)))))
 
 ;; Cell rows with registers that the visible row hides, and deleted rows: never charged too little.
 (def- hidden-cells () -> (list sy/SyncRow)
   (let ((gone (rg/make-cellreg (ver 100) (rg/CellValErased))) (old (rg/make-cellreg (ver 50) (rg/CellValErased))))
-    (list (live-cell 7 (put (put (map) 5 (reg 50 (dbt/DbText "older than the row"))) 2 old))
+    (list (live-cell 7 (put (one-reg 5 50 (dbt/DbText "older than the row")) 2 old))
           (dead-cell 8 (put (put (put (map) 2 gone) 3 gone) 5 gone))
           (dead-cell 9 (map))
-          (dead-cell 10 (put (map) 5 (reg 200 (dbt/DbText "newer than the delete")))))))
+          (dead-cell 10 (one-reg 5 200 (dbt/DbText "newer than the delete"))))))
 
 ;; Row-granularity rows of every kind, with full, trimmed and empty tuples.
 (def- gran-rows () -> (list sy/SyncRow)
@@ -131,48 +146,44 @@
 
 ;; Every value kind, then pages of 1, 2 and 3 ADMC chunks split by rows and by bytes.
 (def- charge-bounds () -> bool
-  (let* ((mc (table 1 t (all-types) 40000)) (mg (table 1 nil (all-types) 40000)))
-    (and (each-bounded "visible cell row" mc (exact-cells) 0)
-         (each-bounded "partly hidden cell row" mc (hidden-cells) 40)
-         (each-bounded "row" mg (gran-rows) 0)
-         (each-bounded "deleted row" mg (list (f/gran-dead 6 (ver 100))) 2)
-         (page-bounded "mixed cell page" mc (exact-cells))
-         (page-bounded "mixed row page" mg (gran-rows))
-         (page-bounded "10,000 rows" mg
-                       (f/tabulate 1 10000 (lambda ((pk i64)) -> sy/SyncRow (live-gran pk (vec (dbt/DbInt pk))))))
-         (page-bounded "10,000 cell rows" mc
-                       (f/tabulate 1 10000
-                                   (lambda ((pk i64)) -> sy/SyncRow (live-cell pk (put (map) 2 (reg 100 (dbt/DbInt pk)))))))
-         (page-bounded "large cell rows" mc
-                       (f/tabulate 1 45
-                                   (lambda ((pk i64)) -> sy/SyncRow
-                                     (live-cell pk (put (map) 5 (reg 100 (dbt/DbText (text 39000)))))))))))
+  (let* ((mc (table 1 t (all-types) 40000)) (mg (table 1 nil (all-types) 40000)) (big (text 39000)))
+    (and (cases each-bounded 4
+           ("visible cell row" mc (exact-cells) 0) ("partly hidden cell row" mc (hidden-cells) 40)
+           ("row" mg (gran-rows) 0) ("deleted row" mg (list (f/gran-dead 6 (ver 100))) 2))
+         (cases page-bounded 3
+           ("mixed cell page" mc (exact-cells)) ("mixed row page" mg (gran-rows))
+           ("10,000 rows" mg (f/tabulate 1 10000 (lambda ((pk i64)) -> sy/SyncRow (live-gran pk (vec (dbt/DbInt pk))))))
+           ("10,000 cell rows" mc (f/tabulate 1 10000 (lambda ((pk i64)) -> sy/SyncRow (live-cell pk (one-reg 2 100 (dbt/DbInt pk))))))
+           ("large cell rows" mc (f/tabulate 1 45 (lambda ((pk i64)) -> sy/SyncRow (live-cell pk (one-reg 5 100 (dbt/DbText big))))))))))
 
 ;; Exact size function against the real frame that stores `rows`, tagged by table, in an empty replica; no row is visible.
+;; Compute the size estimate before encoding so `full` is dead during frame-bytes.
 (def- exact-frame ((name str) (tbls (list val/MobileTable)) (one (list sy/SyncRow)) (two (list sy/SyncRow))) -> bool
-  (let* ((rep (replica 1 tbls)) (full (with-rows (with-rows rep 1 one) 2 two)))
-    (f/want (cat name ": real frame") (frame-bytes "" (append (tagged 1 one) (tagged 2 two)))
-            (sy/sync-merge-frame-bytes rep (sy/syncreplica-tables full)))))
+  (let* ((rep (replica 1 tbls))
+         (got (sy/sync-merge-frame-bytes rep (sy/syncreplica-tables (with-rows (with-rows rep 1 one) 2 two)))))
+    (f/want (cat name ": real frame") (frame-bytes "" (append (tagged 1 one) (tagged 2 two))) got)))
 
-;; Hidden cell row (deleted, one later text write) of 58 + n estimated bytes.
-(def- unseen ((pk i64) (n i64)) -> sy/SyncRow (dead-cell pk (put (map) 2 (reg 200 (dbt/DbText (text n))))))
+;; Hidden cell row (deleted, one later text write) of 58 + n estimated bytes; unseen-s shares a prebuilt string.
+(def- unseen-s ((pk i64) (s str)) -> sy/SyncRow (dead-cell pk (one-reg 2 200 (dbt/DbText s))))
+(def- unseen ((pk i64) (n i64)) -> sy/SyncRow (unseen-s pk (text n)))
 
 ;; The exact size follows the encoder's chunks: at their row and byte limits and one beyond, over two tables, and with
 ;; more chunks than any page that a builder makes.
 (def- chunk-sizes () -> bool
-  (let* ((tbls (list (table 1 t (list 'str) 1000000) (table 2 t (list 'str) 1000000)))
+  (let* ((tbls (list (table 1 t (list 'str) 1000000) (table 2 t (list 'str) 1000000))) (s900 (text 900000))
          (tiny (lambda ((lo i64) (hi i64)) -> (list sy/SyncRow)
                  (f/tabulate lo hi (lambda ((pk i64)) -> sy/SyncRow (dead-cell pk (map))))))
          ;; Three rows of 2,097,152 estimated bytes together, plus `extra`.
          (bytes (lambda ((extra i64)) -> (list sy/SyncRow)
-                  (list (unseen 1 900000) (unseen 2 900000) (unseen 3 (fx+ 296978 extra))))))
-    (and (exact-frame "4,000 rows" tbls (tiny 1 4000) nil) (exact-frame "4,001 rows" tbls (tiny 1 4001) nil)
-         (exact-frame "full chunk" tbls (bytes 0) nil) (exact-frame "one byte over" tbls (bytes 1) nil)
-         (exact-frame "a chunk over two tables" tbls (tiny 1 10) (tiny 1 10))
-         (exact-frame "a chunk that ends in the second table" tbls (tiny 1 3000) (tiny 1 1500))
-         (exact-frame "many chunks in two tables" tbls
-                      (append (list (unseen 1 900000) (unseen 2 900000)) (tiny 3 9000))
-                      (append (tiny 1 9000) (list (unseen 9001 900000)))))))
+                  (list (unseen-s 1 s900) (unseen-s 2 s900) (unseen 3 (fx+ 296978 extra))))))
+    (cases exact-frame 4
+      ("4,000 rows" tbls (tiny 1 4000) nil) ("4,001 rows" tbls (tiny 1 4001) nil)
+      ("full chunk" tbls (bytes 0) nil) ("one byte over" tbls (bytes 1) nil)
+      ("a chunk over two tables" tbls (tiny 1 10) (tiny 1 10))
+      ("a chunk that ends in the second table" tbls (tiny 1 3000) (tiny 1 1500))
+      ("many chunks in two tables" tbls
+       (append (list (unseen-s 1 s900) (unseen-s 2 s900)) (tiny 3 9000))
+       (append (tiny 1 9000) (list (unseen-s 9001 s900)))))))
 
 ;; n symbols ty.
 (def- types ((n i64) (ty sym)) -> (list sym) (if (fx<= n 0) nil (cons ty (types (fx- n 1) ty))))
@@ -192,14 +203,13 @@
          (wire (f/must "ADMC" (syc/admc-encode-req (sy/make-syncreq hdr
                                                                     (list (sy/ReqPush 1 (list r)) (sy/ReqRowsFor 1 (list 1)))))))
          (body (pr/MvList (vec (pr/MvInt 1) (pr/MvBytes wire) (pr/MvBool t) (pr/MvInt 1) (pr/MvBytes "") (pr/MvBool t)))))
-    (and (f/chk "the step room follows the response limit" (fx= (sy/SYNC-STEP-ROOM) (fx- (pr/ADMR-MAX-BYTES) 262144)))
-         (f/chk "widest table is valid" (res/ok-p (val/validate-table mt)))
-         (f/chk "one more byte per column is not" (not (res/ok-p (val/validate-table (table 1 t (types n 'str) (fx+ mb 1))))))
-         (f/chk "its frame fits beside a message with rows" (fx<= (charged mt r) (sy/SYNC-DUPLEX-ROOM)))
-         (f/chk "its request fits beside the largest such frame"
-                (fx<= (fx+ (fx+ (pr/mv-encoded-size body) 20)
-                           (fx+ (sy/SYNC-DUPLEX-ROOM) (fx- (lg/ADML-MAX-FRAME-BYTES) (sy/SYNC-FRAME-ROOM))))
-                      (pr/ADMR-MAX-BYTES))))))
+    (cases f/chk 2
+      ("the step room follows the response limit" (fx= (sy/SYNC-STEP-ROOM) (fx- (pr/ADMR-MAX-BYTES) 262144)))
+      ("widest table is valid" (res/ok-p (val/validate-table mt)))
+      ("one more byte per column is not" (not (res/ok-p (val/validate-table (table 1 t (types n 'str) (fx+ mb 1))))))
+      ("its frame fits beside a message with rows" (fx<= (charged mt r) (sy/SYNC-DUPLEX-ROOM)))
+      ("its request fits beside the largest such frame" (fx<= (fx+ (fx+ (pr/mv-encoded-size body) 20)
+         (fx+ (sy/SYNC-DUPLEX-ROOM) (fx- (lg/ADML-MAX-FRAME-BYTES) (sy/SYNC-FRAME-ROOM)))) (pr/ADMR-MAX-BYTES))))))
 
 ;; Registers of m for even (part 0) or odd (part 1) columns.
 (def- half-regs ((ks (list i64)) (m (map i64 rg/CellReg)) (part i64) (acc (map i64 rg/CellReg))) -> (map i64 rg/CellReg)
@@ -219,23 +229,22 @@
                                 (list (sy/ReqPush 1 (list theirs)) (sy/ReqRowsFor 1 (list 1))) (ROOMY)))
                         (got (get (sy/synctable-cell-rows (get (sy/syncreplica-tables (sy/respondresult-replica r)) 1)) 1))
                         (row (rg/cell-row-read mt 0 got)))
-                   (and (f/want "join status" 0 (status r)) (f/want "both halves are stored" n (map-len (rg/cellrow-cols got)))
-                        (f/chk "the joined row is within the row limit"
-                               (and (not (null row)) (fx<= (val/row-encoded-size mt row) worst)
-                                    (fx<= worst (val/MAX-ROW-BYTES)))))))))
+                   (cases :check 2
+                     ("join status" 0 (status r)) ("both halves are stored" n (map-len (rg/cellrow-cols got)))
+                     ("the joined row is within the row limit"
+                      (and (not (null row)) (fx<= (val/row-encoded-size mt row) worst) (fx<= worst (val/MAX-ROW-BYTES)))))))))
     (and (into even odd) (into odd even))))
 
-;; ---------------------------------------------------------------------------
-;; Pages that fill a limit to the byte
-;; ---------------------------------------------------------------------------
+;; Pages that fill a limit to the byte.
 
 ;; Row-granularity table with one text column.
 (def- body-table () -> val/MobileTable (table 1 nil (list 'str) 900000))
 
-;; Text row pk, charged 62 + 2 n bytes, and rows lo..hi of that size.
-(def- body-row ((pk i64) (n i64)) -> sy/SyncRow (live-gran pk (vec (dbt/DbText (text n)))))
+;; Text row pk, charged 62 + 2 n bytes, and rows lo..hi sharing one text buffer.
+(def- body-row-s ((pk i64) (s str)) -> sy/SyncRow (live-gran pk (vec (dbt/DbText s))))
+(def- body-row ((pk i64) (n i64)) -> sy/SyncRow (body-row-s pk (text n)))
 (def- body-rows ((lo i64) (hi i64) (n i64)) -> (list sy/SyncRow)
-  (f/tabulate lo hi (lambda ((pk i64)) -> sy/SyncRow (body-row pk n))))
+  (let ((s (text n))) (f/tabulate lo hi (lambda ((pk i64)) -> sy/SyncRow (body-row-s pk s)))))
 
 ;; Rows 1..k that together charge `total` bytes (row k takes the remainder); an odd total starts with an empty row,
 ;; whose charge is odd.
@@ -286,13 +295,13 @@
   (let* ((tbls (list (body-table))) (none (replica 2 tbls)) (n 9) (size 285000)
          (rows (body-rows 1 12 size)) (a (with-rows (replica 1 tbls) 1 rows))
          (other (with-rows none 1 (list (body-row 500 3)))))
-    (and (f/chk "these pages exceed a log frame"
-                (fx> (sy/sync-merge-frame-bytes none (sy/syncreplica-tables (with-rows none 1 (f/take n rows))))
-                     (lg/ADML-MAX-FRAME-BYTES)))
-         (f/chk "a push ends at the message limit" (fx= (pushed (first-page a none)) n))
-         (f/chk "an answer ends at the message limit" (fx= (answered a (first-page none a)) n))
-         (f/chk "a rows-for answer ends at the message limit" (fx= (answered a (slice-of a)) n))
-         (f/chk "a slice ends at the message limit" (let ((k (pushed (first-page a other)))) (or (fx= k n) (fx= k (fx- n 1))))))))
+    (cases f/chk 2
+      ("these pages exceed a log frame" (fx> (sy/sync-merge-frame-bytes none
+         (sy/syncreplica-tables (with-rows none 1 (f/take n rows)))) (lg/ADML-MAX-FRAME-BYTES)))
+      ("a push ends at the message limit" (fx= (pushed (first-page a none)) n))
+      ("an answer ends at the message limit" (fx= (answered a (first-page none a)) n))
+      ("a rows-for answer ends at the message limit" (fx= (answered a (slice-of a)) n))
+      ("a slice ends at the message limit" (let ((k (pushed (first-page a other)))) (or (fx= k n) (fx= k (fx- n 1))))))))
 
 ;; Step after a refusal of the request in st with capacity-exceeded.
 (def- refused ((st sy/PassStep)) -> sy/PassStep
@@ -322,19 +331,17 @@
          (none (replica 2 tbls)) (s9 (first-page a none)) (s4 (refused s9)) (s2 (refused s4)) (s1 (refused s2))
          (small (with-rows (replica 1 tbls) 1 (body-rows 1 60 10)))
          (ks (ordered-keys small)) (big (with-rows small 1 (big-rows (f/take 3 ks)))) (all (first-page big none)))
-    (and (f/chk "9, 4, 2, 1 rows" (and (fx= (pushed s9) 9) (fx= (pushed s4) 4) (fx= (pushed s2) 2) (fx= (pushed s1) 1)))
-         (f/chk "a refusal uses a round trip"
-                (match (refused (summaries none (f/must "start" (sy/sync-pass-start a "b" 1 2)) 20)) ((sy/PassPaused _ _ _) t)
-                  (_ nil)))
-         (f/chk "one refused row ends the pass" (fx= (failed (refused s1)) 16))
-         (f/chk "a refused slice ends the pass"
-                (fx= (failed (refused (first-page a (with-rows (replica 2 tbls) 1 (list (body-row 500 3)))))) 16))
-         (f/chk "three large rows, then small ones" (fx= (pushed all) 60))
-         (f/chk "large rows one by one, all small ones in one push"
-                (equal (reverse (pushes (refused all) none 30 nil)) (list 1 1 58))))))
-;; Rows of 800,000 bytes with these keys, newer than those of body-row.
+    (cases f/chk 2
+      ("9, 4, 2, 1 rows" (and (fx= (pushed s9) 9) (fx= (pushed s4) 4) (fx= (pushed s2) 2) (fx= (pushed s1) 1)))
+      ("a refusal uses a round trip" (match (refused (summaries none (f/must "start" (sy/sync-pass-start a "b" 1 2)) 20))
+         ((sy/PassPaused _ _ _) t) (_ nil)))
+      ("one refused row ends the pass" (fx= (failed (refused s1)) 16))
+      ("a refused slice ends the pass" (fx= (failed (refused (first-page a (with-rows (replica 2 tbls) 1 (list (body-row 500 3)))))) 16))
+      ("three large rows, then small ones" (fx= (pushed all) 60))
+      ("large rows one by one, all small ones in one push" (equal (reverse (pushes (refused all) none 30 nil)) (list 1 1 58))))))
+;; Rows of 800,000 bytes with these keys, newer than those of body-row, sharing one text buffer.
 (def- big-rows ((ks (list i64))) -> (list sy/SyncRow)
-  (f/map-list (lambda ((k i64)) -> sy/SyncRow (f/gran-row k (ver 300) (vec (dbt/DbText (text 800000))))) ks))
+  (let ((s (text 800000))) (f/map-list (lambda ((k i64)) -> sy/SyncRow (f/gran-row k (ver 300) (vec (dbt/DbText s)))) ks)))
 
 ;; Manager and step of the pass with `peer`, started or resumed in mgr, up to its first request that pushes rows.
 (def- to-push ((mgr sy/SyncManager) (a sy/SyncReplica) (b sy/SyncReplica) (peer str)) -> (pair sy/SyncManager sy/PassStep)
@@ -361,13 +368,13 @@
                    (f/must "resume" (sy/sync-mgr-start-or-resume mgr a "x" 1 100)))))
         (and (f/want (cat "rows in push " (str n)) 64 (pushed (cdr r))) (repeated a b (car r) (fx+ n 1))))))
 
-;; ---------------------------------------------------------------------------
-;; Pushes that grow in the join
-;; ---------------------------------------------------------------------------
+;; Pushes that grow in the join.
 
-;; Cell row holding n bytes in column col only, and rows 1..12 of 90,000 bytes.
-(def- half ((pk i64) (col i64) (n i64)) -> sy/SyncRow (live-cell pk (put (map) col (reg 200 (dbt/DbText (text n))))))
-(def- halves ((col i64)) -> (list sy/SyncRow) (f/tabulate 1 12 (lambda ((pk i64)) -> sy/SyncRow (half pk col 90000))))
+;; Cell row holding text in column col only, and rows 1..12 sharing one 90,000-byte string.
+(def- half-s ((pk i64) (col i64) (s str)) -> sy/SyncRow (live-cell pk (one-reg col 200 (dbt/DbText s))))
+(def- half ((pk i64) (col i64) (n i64)) -> sy/SyncRow (half-s pk col (text n)))
+(def- halves ((col i64)) -> (list sy/SyncRow)
+  (let ((s (text 90000))) (f/tabulate 1 12 (lambda ((pk i64)) -> sy/SyncRow (half-s pk col s)))))
 
 ;; Keys of ks whose row in table tid of rep has both text columns, and how many they are.
 (def- joined-keys ((rep sy/SyncReplica) (tid i64) (ks (list i64)) (acc (list i64))) -> (list i64)
@@ -396,24 +403,21 @@
          (two (lambda ((n i64)) -> i64 (status (ask b (list (sy/ReqPush 1 (f/take 4 sorted)) (sy/ReqPush 2 (f/take n sorted)))
                                                     (ROOMY)))))
          (whole (ask b (list all) -1)))
-    (and (f/chk "part of the push is merged" (and (fx> merged 0) (fx< merged 12)))
-         (f/chk "the answer covers no key that is still unmerged"
-                (match (nth 1 (part-items part))
-                  ((sy/AnsRowsFor 1 its more)
-                   (and more (fx> (len its) 0) (fx<= (len its) merged)
-                        (fx= (joined-count rep (f/take (len its) order)) (len its))))
-                  (_ nil)))
-         (f/want "AnsPushOk says how many rows arrived, not how many were merged" 12
-                 (match (car (part-items part)) ((sy/AnsPushOk 1 n) n) (_ -1)))
-         (f/want "a push without a query is refused" 9 (status alone))
-         (f/chk "and changes nothing" (and (not (sy/respondresult-changed alone))
-                                           (fx= (joined-count (sy/respondresult-replica alone) order) 0)))
-         (f/chk "a query for another table does not help"
-                (and (fx= (status elsewhere) 9) (not (sy/respondresult-changed elsewhere))))
-         (f/chk "two tables share one frame" (and (fx= (two 5) 0) (fx= (two 9) 9)))
-         (f/want "no change is no frame" 0 (sy/sync-merge-frame-bytes b (sy/syncreplica-tables b)))
-         (f/chk "a caller without a log merges everything"
-                (and (fx= (status whole) 0) (fx= (joined-count (sy/respondresult-replica whole) order) 12))))))
+    (cases :check 2
+      ("part of the push is merged" (and (fx> merged 0) (fx< merged 12)))
+      ("the answer covers no key that is still unmerged" (match (nth 1 (part-items part))
+         ((sy/AnsRowsFor 1 its more) (and more (fx> (len its) 0) (fx<= (len its) merged)
+            (fx= (joined-count rep (f/take (len its) order)) (len its)))) (_ nil)))
+      ("AnsPushOk says how many rows arrived, not how many were merged" 12
+       (match (car (part-items part)) ((sy/AnsPushOk 1 n) n) (_ -1)))
+      ("a push without a query is refused" 9 (status alone))
+      ("and changes nothing" (and (not (sy/respondresult-changed alone))
+                                 (fx= (joined-count (sy/respondresult-replica alone) order) 0)))
+      ("a query for another table does not help" (and (fx= (status elsewhere) 9) (not (sy/respondresult-changed elsewhere))))
+      ("two tables share one frame" (and (fx= (two 5) 0) (fx= (two 9) 9)))
+      ("no change is no frame" 0 (sy/sync-merge-frame-bytes b (sy/syncreplica-tables b)))
+      ("a caller without a log merges everything"
+       (and (fx= (status whole) 0) (fx= (joined-count (sy/respondresult-replica whole) order) 12))))))
 
 ;; Random subset of ks, keeping order, seeded by x.
 (def- some-keys ((ks (list i64)) (x i64)) -> (list i64)
@@ -463,12 +467,13 @@
 (def- partial-push-queries () -> bool
   (let* ((b (half-full 2)) (order (ordered-keys b)) (sorted (map-rows order (halves 3)))
          (lost (lambda ((asked (list i64))) -> i64 (no-row-lost b order sorted asked))))
-    (f/want "a query for the first keys only merges nothing" 0 (lost (f/take 2 order)))
-    (f/want "a query that skips a pushed key merges nothing" 0 (lost (append (f/take 2 order) (list (f/last order)))))
-    (f/want "a query for all keys merges a part" 1 (lost order))
-    (f/chk "a query that starts at any later pushed key is safe too, and some of them merge a part"
-           (fx> (suffix-queries b order sorted (cdr order) 0) 0))
-    (f/chk "random queries reach both cases" (fx> (random-queries b order sorted 150 12345 0) 0))))
+    (cases :check 2
+      ("a query for the first keys only merges nothing" 0 (lost (f/take 2 order)))
+      ("a query that skips a pushed key merges nothing" 0 (lost (append (f/take 2 order) (list (f/last order)))))
+      ("a query for all keys merges a part" 1 (lost order))
+      ("a query that starts at any later pushed key is safe too, and some of them merge a part"
+       (fx> (suffix-queries b order sorted (cdr order) 0) 0))
+      ("random queries reach both cases" (fx> (random-queries b order sorted 150 12345 0) 0)))))
 
 ;; Mixed-key order of the keys that rep holds in table 1.
 (def- ordered-keys ((rep sy/SyncReplica)) -> (list i64)
@@ -489,18 +494,15 @@
   (let* ((b (half-full 3)) (order (ordered-keys b)) (other (list (half 500 2 3))) (all (ordered-keys (with-rows b 1 other)))
          (pull (after-growth b (first-page (replica 1 (pairs)) b) (halves 2))) (n (step-joined pull order))
          (slice (after-growth b (first-page (with-rows (replica 1 (pairs)) 1 other) b) (halves 2))) (m (step-joined slice order)))
-    (and (f/chk "part of a pull is merged" (and (fx> n 0) (fx< n 12) (fx= (step-joined pull (f/take n order)) n)))
-         (f/chk "the pull continues after the last merged row"
-                (match (asks pull)
-                  ((cons (sy/ReqRows 1 _ has-after after) _)
-                   (and has-after (fx= (rg/mixedkey-cmp after (rg/mix-pk (f/last (f/take n order)))) 0)))
-                  (_ nil)))
-         (f/chk "part of a slice is merged" (and (fx> m 0) (fx< m 12) (fx= (step-joined slice (f/take m order)) m)))
-         (f/chk "the slice continues at the first row left out"
-                (match (f/last (asks slice))
-                  ((sy/ReqRowsFor 1 ks)
-                   (and (fx= (car ks) (nth m order)) (fx= (len ks) (fx- (len all) (key-index (car ks) all 0)))))
-                  (_ nil))))))
+    (cases f/chk 2
+      ("part of a pull is merged" (and (fx> n 0) (fx< n 12) (fx= (step-joined pull (f/take n order)) n)))
+      ("the pull continues after the last merged row" (match (asks pull)
+         ((cons (sy/ReqRows 1 _ has-after after) _) (and has-after (fx= (rg/mixedkey-cmp after (rg/mix-pk (f/last (f/take n order)))) 0)))
+         (_ nil)))
+      ("part of a slice is merged" (and (fx> m 0) (fx< m 12) (fx= (step-joined slice (f/take m order)) m)))
+      ("the slice continues at the first row left out" (match (f/last (asks slice))
+         ((sy/ReqRowsFor 1 ks) (and (fx= (car ks) (nth m order)) (fx= (len ks) (fx- (len all) (key-index (car ks) all 0)))))
+         (_ nil))))))
 
 ;; Deliver `item`, after the acknowledgement of a push if req has one, to the pass of `asker`.
 (def- reply-with ((asker sy/SyncReplica) (p sy/SyncPass) (req sy/SyncReq) (item sy/SyncRespItem)) -> sy/PassStep
@@ -544,11 +546,12 @@
          (ending (lambda ((r rg/CellReg)) -> (list sy/SyncRow) (with-last good (live-cell k (put (map) 3 r)))))
          (check (lambda ((name str) (a sy/SyncReplica)) -> bool
                   (let ((st (first-page a b)))
-                    (and (f/want (cat "a " name " is merged in part") 0 (bad-reply st (halves 2) good))
-                         (f/want (cat "an invalid last row refuses the " name) 8
-                                 (bad-reply st (halves 2) (ending (reg 200 (dbt/DbInt 1)))))
-                         (f/want (cat "a stamp at the end of the clock refuses the " name) 7
-                                 (bad-reply st (halves 2) (ending (reg (fx- (rg/HLC-CEILING-MS) 1) (dbt/DbText "late"))))))))))
+                    (cases f/want 3
+                      ((cat "a " name " is merged in part") 0 (bad-reply st (halves 2) good))
+                      ((cat "an invalid last row refuses the " name) 8
+                       (bad-reply st (halves 2) (ending (reg 200 (dbt/DbInt 1)))))
+                      ((cat "a stamp at the end of the clock refuses the " name) 7
+                       (bad-reply st (halves 2) (ending (reg (fx- (rg/HLC-CEILING-MS) 1) (dbt/DbText "late"))))))))))
     (and (check "pull" (replica 1 (pairs))) (check "slice" (with-rows (replica 1 (pairs)) 1 (list (half 500 2 3)))))))
 
 ;; A push that fills the frame exactly stays accepted with a push for a second table that changes nothing, and that
@@ -558,8 +561,9 @@
          (b (with-rows (replica 2 (list mt (table 2 nil (list 'str) 900000))) 2 old))
          (push (lambda ((rows (list sy/SyncRow))) -> sy/RespondResult
                  (ask b (list (sy/ReqPush 1 full) (sy/ReqPush 2 rows)) (ROOMY)))) (same (push old)))
-    (and (f/chk "an unchanged row of a second table takes no room" (and (fx= (status same) 0) (sy/respondresult-changed same)))
-         (f/want "a changed one does" 9 (status (push (list (body-row 8 700))))))))
+    (cases :check 2
+      ("an unchanged row of a second table takes no room" (and (fx= (status same) 0) (sy/respondresult-changed same)))
+      ("a changed one does" 9 (status (push (list (body-row 8 700))))))))
 
 ;; Position of k in ks.
 (def- key-index ((k i64) (ks (list i64)) (i i64)) -> i64
@@ -582,14 +586,12 @@
          (rows (body-rows 1 4 100000)) (full (with-rows b 1 rows)) (ks (ordered-keys full)) (sorted (map-rows ks rows))
          (cap (sy/sync-replica-est-bytes (with-rows b 1 (f/take 1 sorted))))
          (r (ask b (list (sy/ReqPush 1 sorted) (sy/ReqRowsFor 1 ks)) cap)))
-    (and (f/chk "the full push exceeds the replica budget" (fx> (sy/sync-replica-est-bytes full) cap))
-         (f/chk "responder retries with a prefix that fits the heap"
-                (and (fx= (status r) 0) (sy/respondresult-changed r)
-                     (equal (ordered-keys (sy/respondresult-replica r)) (f/take 1 ks))))
-         (f/chk "responder answers only for that prefix"
-                (match (f/last (part-items r))
-                  ((sy/AnsRowsFor 1 (cons (sy/SyncGotRow row) nil) t) (fx= (sy/sync-row-pk row) (car ks)))
-                  (_ nil))))))
+    (cases f/chk 2
+      ("the full push exceeds the replica budget" (fx> (sy/sync-replica-est-bytes full) cap))
+      ("responder retries with a prefix that fits the heap" (and (fx= (status r) 0) (sy/respondresult-changed r)
+         (equal (ordered-keys (sy/respondresult-replica r)) (f/take 1 ks))))
+      ("responder answers only for that prefix" (match (f/last (part-items r))
+         ((sy/AnsRowsFor 1 (cons (sy/SyncGotRow row) nil) t) (fx= (sy/sync-row-pk row) (car ks))) (_ nil))))))
 
 ;; A partial receive leaves the next request to share its response with the already merged row. Three outgoing rows
 ;; would fit the wire limit alongside that frame, but only two fit the row budget that reserves room for headers.
@@ -607,15 +609,12 @@
               (next (cdr (sy/sync-mgr-on-resp-room (car first) a "b" ans 5000 1900000))))
          (match next
            ((sy/PassSendReq _ more merged _)
-            (and (f/chk "bounded receive merges only the first incoming row"
-                        (equal (ordered-keys merged) (cons (car ks) (f/drop 2 ks))))
-                 (f/chk "follow-up push leaves room for the partial receive frame" (match (car (sy/syncreq-items more))
-                        ((sy/ReqPush 1 rs) (fx= (len rs) 2))
-                        (_ nil)))
-                 (f/chk "follow-up query starts at the unmerged key"
-                        (match (f/last (sy/syncreq-items more))
-                          ((sy/ReqRowsFor 1 ask) (and (not (null ask)) (fx= (car ask) (car (cdr ks)))))
-                          (_ nil)))))
+            (cases f/chk 2
+              ("bounded receive merges only the first incoming row" (equal (ordered-keys merged) (cons (car ks) (f/drop 2 ks))))
+              ("follow-up push leaves room for the partial receive frame"
+               (match (car (sy/syncreq-items more)) ((sy/ReqPush 1 rs) (fx= (len rs) 2)) (_ nil)))
+              ("follow-up query starts at the unmerged key" (match (f/last (sy/syncreq-items more))
+                 ((sy/ReqRowsFor 1 ask) (and (not (null ask)) (fx= (car ask) (car (cdr ks))))) (_ nil)))))
            (_ (error "FAIL: no request after bounded receive")))))
       (_ (error "FAIL: no initial push")))))
 
