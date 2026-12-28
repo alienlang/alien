@@ -4,8 +4,10 @@
 (import result :as res)
 (import db.types :as dbt)
 (import db.store :as dbst)
+(import db.btree :as bt)
 (import dw.schema :as dws)
 (import dw.column :as dwc)
+(import dw.format :as dwf)
 (import dw.db_bridge :as dwb)
 (import db.dw_bridge :as br)
 (import testkit :as tk)
@@ -506,6 +508,429 @@
                    (and (dense-matches-general-p edge) (dense-matches-general-p safe)))))
     (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11)))
 
+;; Lane i of test pattern p: ascending, descending, constant, unsorted, plateaus both ways, alternating and leading
+;; 61-bit extremes, and a single order change at the last row of n.
+(def- pattern-lane ((p i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx= p 0) i)
+    ((fx= p 1) (fx- 0 i))
+    ((fx= p 2) 7)
+    ((fx= p 3) (fx- (fxmod (fx* (fx+ i 5) 7919) 1009) 500))
+    ((fx= p 4) (fx/ i 3))
+    ((fx= p 5) (fx- 9 (fx/ i 3)))
+    ((fx= p 6) (if (fx= (fxmod i 2) 0) 1152921504606846975 -1152921504606846976))
+    ((fx= p 7) (cond ((fx= i 0) 1152921504606846975) ((fx= i 1) -1152921504606846976) (t 0)))
+    ((fx= p 8) (if (fx= i (fx- n 1)) -1 i))
+    (t (if (fx= i (fx- n 1)) 1 (fx- 0 i)))))
+
+;; Fill v[i..n) with lanes of pattern p.
+(def- pattern-loop ((v !i64-vec) (p i64) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (pattern-loop (i64-vec-set v i (pattern-lane p i n)) p (fx+ i 1) n)))
+
+;; Validity lanes of mode m: all valid, some NULL (other lanes 1, 2 or -1), all NULL, only the last row NULL.
+(def- validity-loop ((v !i64-vec) (m i64) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (validity-loop
+      (i64-vec-set v i
+        (cond ((fx= m 0) 1) ((fx= m 1) (at (vec 1 2 0 -1 1 1 0) (fxmod i 7))) ((fx= m 2) 0) (t (if (fx= i (fx- n 1)) 0 1))))
+      m (fx+ i 1) n)))
+
+;; Reference bitmap of validity lanes, one dw-valid-set per row.
+(def- ref-bitmap ((v i64-vec) (i i64) (n i64) (bm !i64-vec)) -> i64-vec
+  (if (fx>= i n) bm (ref-bitmap v (fx+ i 1) n (dwc/dw-valid-set bm i (not (fx= (i64-vec-ref v i) 0))))))
+
+;; True when i64-vecs a and b hold the same lanes from i on.
+(def- lanes-eq-p ((a i64-vec) (b i64-vec) (i i64)) -> bool
+  (cond
+    ((not (fx= (i64-vec-len a) (i64-vec-len b))) nil)
+    ((fx>= i (i64-vec-len a)) t)
+    (t (and (fx= (i64-vec-ref a i) (i64-vec-ref b i)) (lanes-eq-p a b (fx+ i 1))))))
+
+;; True when the stripe of a ColSegment with pattern p, validity mode m and n rows has the bitmap that dw-valid-set and
+;; the zones that dw-zone-build-i64 give.
+(def- colseg-stripe-exact-p ((p i64) (m i64) (n i64)) -> bool
+  (let* ((pks (pattern-loop (i64-vec-make n 0) (fxmod (fx+ p 3) 10) 0 n))
+         (vals (pattern-loop (i64-vec-make n 0) p 0 n))
+         (valid (validity-loop (i64-vec-make n 0) m 0 n))
+         (ref (ref-bitmap valid 0 n (i64-vec-make (dwc/dw-valid-words n) 0)))
+         (bm
+           (cond
+             ((or (fx= m 0) (fx= n 0)) nil)
+             ((dwc/dw-valid-all-set-p ref n) nil)
+             (t ref)))
+         (cols (pvec-push (pvec-push (pvec-empty) (dws/make-dwcoldef "id" (dws/DwI64) nil)) (dws/make-dwcoldef "v" (dws/DwI64) t))))
+    (match (br/db-colseg->dw-stripe (dws/make-dwschema "s" cols (pvec-push (pvec-empty) 0) 0)
+                                    (dbst/make-colsegment "u" 1 1 1 pks vals valid))
+      ((res/Err _) nil)
+      ((res/Ok st)
+       (and (equal (pvec-ref (dwc/dwstripe-zones st) 0) (dwc/dw-zone-build-i64 pks nil))
+            (equal (pvec-ref (dwc/dwstripe-zones st) 1) (dwc/dw-zone-build-i64 vals bm))
+            (match (pvec-ref (dwc/dwchunk-cols (pvec-ref (dwc/dwstripe-chunks st) 0)) 1)
+              ((dwc/ChunkI64 d b) (and (lanes-eq-p d vals 0) (if (null bm) (null b) (and (not (null b)) (lanes-eq-p b bm 0)))))
+              (_ nil)))))))
+
+;; colseg-stripe-exact-p for every pattern and validity mode at each length of ns.
+(def- colseg-grid-ok-p ((ns (list i64)) (k i64)) -> bool
+  (cond
+    ((null ns) t)
+    ((fx>= k 40) (colseg-grid-ok-p (cdr ns) 0))
+    (t (and (colseg-stripe-exact-p (fx/ k 4) (fxmod k 4) (car ns)) (colseg-grid-ok-p ns (fx+ k 1))))))
+
+;; Cell i of a nullable column of type ty, NULL every fifth row; strings run from empty to past the 7-byte prefix.
+(def- typed-cell ((ty sym) (i i64)) -> dbt/DbVal
+  (cond
+    ((fx= (fxmod i 5) 3) (dbt/DbNull))
+    ((eq ty 'i64) (dbt/DbInt (fx- 40 i)))
+    ((eq ty 'f64) (dbt/DbReal (f64* 0.5 (f64 (fx- i 60)))))
+    ((eq ty 'bool) (dbt/DbBool (fx= (fxmod i 3) 0)))
+    ((eq ty 'str) (dbt/DbText (sub "bridge-string" 0 (fxmod i 14))))
+    (t (dbt/DbBytes (cat (bytes-byte 0) (bytes-u32 i))))))
+
+;; Put rows i..n with one typed-cell per type of tys after the pk.
+(def- seed-typed-loop ((snap dbst/DbSnap) (i i64) (n i64)) -> dbst/DbSnap
+  (if (fx>= i n)
+    snap
+    (let ((row (dbt/make-dbrow i (vec (dbt/DbInt i) (typed-cell 'i64 i) (typed-cell 'f64 i) (typed-cell 'bool i)
+                                      (typed-cell 'str i) (typed-cell 'bytes i)))))
+      (seed-typed-loop (res/result-unwrap-or (dbst/db-snap-put snap 1 row) snap) (fx+ i 1) n))))
+
+;; True when lane i.. of the prefixes pfx is dw-str-prefix7 of the string of row i, "" for NULL.
+(def- prefixes-exact-p ((pfx i64-vec) (i i64)) -> bool
+  (or (fx>= i (i64-vec-len pfx))
+      (and (fx= (i64-vec-ref pfx i) (dws/dw-str-prefix7 (match (typed-cell 'str i) ((dbt/DbText st) st) (_ ""))))
+           (prefixes-exact-p pfx (fx+ i 1)))))
+
+;; True when n rows of every column type reach the DwTable through DbRow extraction exactly as in AlienDB, with the
+;; zones of the row-wise dw-build-table-from-rows ingest.
+(def- typed-handoff-exact-p ((n i64)) -> bool
+  (let* ((cols (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "i" 'i64 t "") (dbt/make-coldef "f" 'f64 t "")
+                     (dbt/make-coldef "b" 'bool t "") (dbt/make-coldef "s" 'str t "") (dbt/make-coldef "y" 'bytes t "")))
+         (e (dbst/db-empty-snap "typed-handoff-01"))
+         (s0 (res/result-unwrap-or (dbst/db-create-table e (dbt/make-tableschema 1 "typed" 1 "id" cols nil 'local)) e))
+         (s1 (seed-typed-loop s0 0 n)) (s2 (res/result-unwrap-or (dbst/db-ensure-col-segment s1 1 0) s1)))
+    (match (br/db-snap->dw-table-fast s2 1)
+      ((res/Err _) nil)
+      ((res/Ok tbl)
+       (match (dwb/dw-db-ingest-snap (dws/dw-sbbf-make-table) s1 "typed")
+         ((res/Err _) nil)
+         ((res/Ok pr)
+          (and (dw-matches-dbsnap-p tbl s2 1)
+               (match (pvec-ref (dwc/dwchunk-cols (pvec-ref (dwc/dwstripe-chunks (pvec-ref (dwc/dwtable-stripes tbl) 0)) 0)) 4)
+                 ((dwc/ChunkStrView _ _ pfx _) (prefixes-exact-p pfx 0))
+                 (_ nil))
+               (equal (dw-table->rows tbl) (dw-table->rows (car pr)))
+               (equal (dwc/dwstripe-zones (pvec-ref (dwc/dwtable-stripes tbl) 0))
+                      (dwc/dwstripe-zones (pvec-ref (dwc/dwtable-stripes (car pr)) 0))))))))))
+
+;; True when both columns of a two-row stripe carry the SBBF of dw-sbbf-build-col exactly when blocks > 0.
+(def- colseg-blooms-exact-p ((blocks i64)) -> bool
+  (let* ((tab (dws/dw-sbbf-make-table)) (ty (dws/DwI64)) (lanes (lambda ((a i64) (b i64)) (i64-vec-from-list (list a b))))
+         (cols (pvec-push (pvec-push (pvec-empty) (dws/make-dwcoldef "id" ty nil)) (dws/make-dwcoldef "v" ty nil))))
+    (match (br/db-colseg->dw-stripe-opts tab (dws/make-dwschema "s" cols (pvec-push (pvec-empty) 1) 0)
+                                         (dbst/make-colsegment "u" 1 1 1 (lanes 3 4) (lanes 50 60) (lanes 1 1)) blocks)
+      ((res/Err _) nil)
+      ((res/Ok st)
+       (let ((want (lambda ((c i64)) (if (fx> blocks 0) (dwc/dw-sbbf-build-col tab ty (dwc/dwstripe-chunks st) c blocks) nil)))
+             (blooms (dwc/dwstripe-blooms st)))
+         (and (fx= (pvec-len blooms) 2)
+              (equal (null (pvec-ref blooms 0)) (fx<= blocks 0))
+              (equal (pvec-ref blooms 0) (want 0))
+              (equal (pvec-ref blooms 1) (want 1))))))))
+
+;; snap with a fresh ColSegment on each column of cs.
+(def- with-col-segments ((snap dbst/DbSnap) (cs (list i64))) -> dbst/DbSnap
+  (if (null cs) snap (with-col-segments (res/result-unwrap-or (dbst/db-ensure-col-segment snap 1 (car cs)) snap) (cdr cs))))
+
+;; Primary key index that lists exactly the keys ks, repeats included.
+(def- pk-ord-of ((ks (list i64))) -> bt/OrdTree
+  (if (null ks) (bt/ord-empty) (bt/OrdNode 1 (len ks) (bt/make-ordkey (dbt/DbInt (car ks)) (car ks)) (bt/ord-empty) (pk-ord-of (cdr ks)))))
+
+;; Snapshot of rows 1..3 of (id, n, s), s NULL in row 2, whose pk-ord lists keys ks instead, with fresh ColSegments on
+;; columns cs.
+(def- forged-pk-ord-snap ((ks (list i64)) (cs (list i64))) -> dbst/DbSnap
+  (let* ((e (dbst/db-empty-snap "forged-pk-ord-01"))
+         (sc (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "n" 'i64 t "")
+                                                      (dbt/make-coldef "s" 'str t "")) nil 'local))
+         (put-row (lambda ((sn dbst/DbSnap) (i i64))
+                    (res/result-unwrap-or
+                      (dbst/db-snap-put sn 1 (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fx* i 10))
+                                                                    (if (fx= i 2) (dbt/DbNull) (dbt/DbText "abc"))))) sn)))
+         (s1 (put-row (put-row (put-row (res/result-unwrap-or (dbst/db-create-table e sc) e) 1) 2) 3))
+         (s2 (with-col-segments s1 cs))
+         (td (get (dbst/dbsnap-tables s2) 1))
+         (td2 (dbst/make-tabledata sc (dbst/tabledata-rows td) (dbst/tabledata-hash-idxs td) (dbst/tabledata-ord-idxs td)
+                                   (pk-ord-of ks) (dbst/tabledata-col-segs td) 3 nil)))
+    (dbst/make-dbsnap (dbst/dbsnap-db-uuid s2) (dbst/dbsnap-tx-id s2) (dbst/dbsnap-lsn s2)
+                      (put (dbst/dbsnap-tables s2) 1 td2) (dbst/dbsnap-name-to-id s2))))
+
+;; Outcome of the fast handoff of forged-pk-ord-snap: its rows, or the error message.
+(def- forged-handoff ((ks (list i64)) (cs (list i64))) -> str
+  (match (br/db-snap->dw-table-fast (forged-pk-ord-snap ks cs) 1)
+    ((res/Ok tbl) (str (dw-table->rows tbl)))
+    ((res/Err e) (dws/dw-err-msg e))))
+
+;; 2b. A primary key index with fewer or more rows than the fresh ColSegment is rejected, never misaligned, padded with
+;; 0 or NULL, or trapped on, whichever columns need rows. Only then does pk-ord matter: matching lengths hand off.
+(def- test-pk-ord-length-mismatch () -> bool !io
+  (let* ((want "invalid-arg: AlienDB pk-ord and ColSegment length mismatch")
+         (good (str (list (dws/dw-pvec-from-list (list (dws/DwValI64 1) (dws/DwValI64 10) (dws/DwValStr "abc")))
+                          (dws/dw-pvec-from-list (list (dws/DwValI64 2) (dws/DwValI64 20) (dws/DwValNull)))
+                          (dws/dw-pvec-from-list (list (dws/DwValI64 3) (dws/DwValI64 30) (dws/DwValStr "abc"))))))
+         (rejected (lambda ((ks (list i64))) (and (equal (forged-handoff ks (list 0)) want)
+                                                  (equal (forged-handoff ks (list 1)) want))))
+         (c1 (chk "pk-ord-short-rejected" (and (rejected nil) (rejected (list 1)) (rejected (list 1 2)))))
+         (c2 (chk "pk-ord-long-rejected" (and (rejected (list 1 2 2 3)) (rejected (list 1 1 2 2 3 3)))))
+         ;; Key 9 has no row, so the index lists three keys but only two rows.
+         (c3 (chk "pk-ord-dangling-key-rejected" (rejected (list 1 2 9))))
+         (c4 (chk "pk-ord-equal-length-accepted"
+                  (and (equal (forged-handoff (list 1 2 3) (list 0)) good) (equal (forged-handoff (list 1 2 3) (list 1)) good))))
+         (c5 (chk "pk-ord-mismatch-fails-htap-open"
+                  (match (br/htap-open (forged-pk-ord-snap (list 1) (list 1)) 1) ((res/Err e) (equal (dws/dw-err-msg e) want)) (_ nil)))))
+    (and c1 c2 c3 c4 c5)))
+
+;; 2c. Handoff boundaries: 56-bit bitmap words, zone order flags at every kind of inversion, and all column types.
+(def- test-handoff-boundaries () -> bool !io
+  (let* ((c1 (chk "colseg-bitmap-and-zones-match-column-builders" (colseg-grid-ok-p (list 0 1 2 3 55 56 57 111 112 113 200) 0)))
+         (c2 (chk "typed-handoff-exact" (and (typed-handoff-exact-p 1) (typed-handoff-exact-p 56) (typed-handoff-exact-p 171))))
+         (c3 (chk "colseg-blooms-exact" (and (colseg-blooms-exact-p 0) (colseg-blooms-exact-p 2)))))
+    (and c1 c2 c3)))
+
+;; (id, g, v) schema with nullable g and v for tables built straight from DwVal rows.
+(def- gv-schema () -> dws/DwSchema
+  (dws/make-dwschema "gv" (dws/dw-pvec-from-list (list (dws/make-dwcoldef "id" (dws/DwI64) nil) (dws/make-dwcoldef "g" (dws/DwI64) t)
+                                                       (dws/make-dwcoldef "v" (dws/DwI64) t)))
+                     (pvec-push (pvec-empty) 0) 0))
+
+;; View over a base table of rows, split into 2,048-row chunks, with pending deletes dels.
+(def- gv-view ((rows (list (pvec dws/DwVal))) (dels (pvec dwf/DwDelEntry))) -> br/HtapView
+  (br/make-htapview 1 1 1 1 (dwc/dw-build-table-from-rows (i64-vec-make 0 0) (gv-schema) (dws/dw-pvec-from-list rows) 0) nil dels 2))
+
+;; Rows i..n: pk (i * step + base), group i mod 5, value i, NULL for all of group 2 and for every fourth row.
+(def- gv-rows ((i i64) (n i64) (step i64) (base i64) (acc (list (pvec dws/DwVal)))) -> (list (pvec dws/DwVal))
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((v (if (or (fx= (fxmod i 5) 2) (fx= (fxmod i 4) 0)) (dws/DwValNull) (dws/DwValI64 i))))
+      (gv-rows (fx+ i 1) n step base
+               (cons (dws/dw-pvec-from-list (list (dws/DwValI64 (fx+ (fx* i step) base)) (dws/DwValI64 (fxmod i 5)) v)) acc)))))
+
+;; One (id, g, v) row; a nil v is NULL.
+(def- gv-row ((id i64) (g i64) (v (? i64))) -> (pvec dws/DwVal)
+  (dws/dw-pvec-from-list (list (dws/DwValI64 id) (dws/DwValI64 g) (if (null v) (dws/DwValNull) (dws/DwValI64 v)))))
+
+;; SUM(v) of group g over rows by exact addition, or nil when every value is NULL.
+(def- gv-ref-sum ((rows (list (pvec dws/DwVal))) (g i64) (acc (? i64))) -> (? i64)
+  (if (null rows)
+    acc
+    (gv-ref-sum (cdr rows) g
+                (match (pvec-ref (car rows) 2)
+                  ((dws/DwValI64 v) (if (equal (pvec-ref (car rows) 1) (dws/DwValI64 g)) (fx+ v (if (null acc) 0 acc)) acc))
+                  (_ acc)))))
+
+;; Reference (g . SUM(v)) pairs of groups [0..g] of rows, with NULL for a group of NULLs.
+(def- gv-ref-pairs ((rows (list (pvec dws/DwVal))) (g i64) (acc (list (pair dws/DwVal dws/DwVal)))) -> (list (pair dws/DwVal dws/DwVal))
+  (if (fx< g 0)
+    acc
+    (let ((s (gv-ref-sum rows g nil)))
+      (gv-ref-pairs rows (fx- g 1) (cons (cons (dws/DwValI64 g) (if (null s) (dws/DwValNull) (dws/DwValI64 s))) acc)))))
+
+;; True when GROUP BY g SUM(v) over view gives groups 0..4 of rows.
+(def- gv-sums-exact-p ((view br/HtapView) (rows (list (pvec dws/DwVal)))) -> bool
+  (match (br/htap-query-sum-by-group view 1 2)
+    ((res/Ok ps) (equal ps (gv-ref-pairs rows 4 nil)))
+    (_ nil)))
+
+;; The stripes of a table holding just row.
+(def- one-stripe ((row (pvec dws/DwVal))) -> (pvec dwc/DwStripe)
+  (dwc/dwtable-stripes (dwc/dw-build-table-from-rows (i64-vec-make 0 0) (gv-schema) (pvec-push (pvec-empty) row) 0)))
+
+;; 2d. Dense GROUP BY over nullable values: NULLs add nothing, a group of NULLs sums to NULL, tags and sums merge across
+;; chunks and stripes, and an overflow that only such a merge reaches is still DwErrOverflow.
+(def- test-dense-nullable-values () -> bool !io
+  (let* ((big 1152921504606846975)
+         (rows (gv-rows 0 4100 1 0 nil))
+         (query (lambda ((xs (list (pvec dws/DwVal)))) (br/htap-query-sum-by-group (gv-view xs (pvec-empty)) 1 2)))
+         (two (lambda ((a i64) (b i64)) (append (gv-rows 0 2048 1 0 nil) (list (gv-row 5000 7 a) (gv-row 5001 7 b)))))
+         (c1 (chk "nullable-sums-exact-over-chunks" (gv-sums-exact-p (gv-view rows (pvec-empty)) rows)))
+         (c2 (chk "nullable-all-null-group"
+                  (match (query (list (gv-row 1 0 nil) (gv-row 2 0 nil) (gv-row 3 4095 6)))
+                    ((res/Ok ps) (equal ps (list (cons (dws/DwValI64 0) (dws/DwValNull)) (cons (dws/DwValI64 4095) (dws/DwValI64 6)))))
+                    (_ nil))))
+         ;; Row 1 is NULL over a stale lane 100; a NULL after a value keeps the group's sum.
+         (stale (dwc/make-dwchunk 2 (dws/dw-pvec-from-list (list (dwc/ChunkI64 (i64-vec-from-list (list 1 2)) nil)
+                                                                 (dwc/ChunkI64 (i64-vec-make 2 0) nil)
+                                                                 (dwc/ChunkI64 (i64-vec-from-list (list 5 100)) (i64-vec-make 1 1))))))
+         (stale-tbl (dwc/dw-table-from-stripes (gv-schema)
+                      (pvec-push (pvec-empty) (dwc/dw-stripe-from-chunks (i64-vec-make 0 0) (gv-schema) (pvec-push (pvec-empty) stale) 0))))
+         (c8 (chk "nullable-stale-lane-ignored"
+                  (match (br/htap-query-sum-by-group (br/make-htapview 1 1 1 1 stale-tbl nil (pvec-empty) 1) 1 2)
+                    ((res/Ok ps) (equal ps (list (cons (dws/DwValI64 0) (dws/DwValI64 5)))))
+                    (_ nil))))
+         (c3 (chk "nullable-overflow-is-dwerr" (sum-overflow-p (query (two big 1)))))
+         (c4 (chk "nullable-edge-sum-exact"
+                  (match (query (two (fx- big 1) 1)) ((res/Ok ps) (equal (car (reverse ps)) (cons (dws/DwValI64 7) (dws/DwValI64 big)))) (_ nil))))
+         (c5 (chk "overflow-across-chunks-is-dwerr"
+                  (sum-overflow-p (query (append (gv-rows 0 2047 1 0 nil) (list (gv-row 5000 7 big) (gv-row 5001 7 1)))))))
+         (stripes (lambda ((v i64)) (pvec-push (one-stripe (gv-row 1 7 big)) (pvec-ref (one-stripe (gv-row 2 7 v)) 0))))
+         (sum2 (lambda ((v i64)) (br/htap-query-sum-by-group (br/make-htapview 1 1 1 1 (dwc/dw-table-from-stripes (gv-schema) (stripes v)) nil (pvec-empty) 1) 1 2)))
+         (c6 (chk "overflow-across-zone-safe-stripes-is-dwerr" (sum-overflow-p (sum2 1))))
+         (c7 (chk "zone-safe-stripes-merge-exact"
+                  (match (sum2 -1) ((res/Ok ps) (equal ps (list (cons (dws/DwValI64 7) (dws/DwValI64 (fx- big 1)))))) (_ nil)))))
+    (and c1 c2 c3 c4 c5 c6 c7 c8)))
+
+;; One stripe per run of per rows.
+(def- split-stripes ((rows (list (pvec dws/DwVal))) (per i64) (run (pvec (pvec dws/DwVal))) (acc (pvec dwc/DwStripe))) -> (pvec dwc/DwStripe)
+  (if (or (null rows) (fx>= (pvec-len run) per))
+    (let ((acc2 (if (fx= (pvec-len run) 0)
+                  acc
+                  (pvec-push acc (pvec-ref (dwc/dwtable-stripes (dwc/dw-build-table-from-rows (i64-vec-make 0 0) (gv-schema) run 0)) 0)))))
+      (if (null rows) acc2 (split-stripes rows per (pvec-empty) acc2)))
+    (split-stripes (cdr rows) per (pvec-push run (car rows)) acc)))
+
+;; View over rows in stripes of per rows with pending deletes dels.
+(def- split-view ((rows (list (pvec dws/DwVal))) (per i64) (dels (pvec dwf/DwDelEntry))) -> br/HtapView
+  (br/make-htapview 1 1 1 1 (dwc/dw-table-from-stripes (gv-schema) (split-stripes rows per (pvec-empty) (pvec-empty))) nil dels 2))
+
+;; GROUP BY of one stripe of values vs in group 7 with value bitmap vbm, whose zone map claims rows non-NULL values in
+;; [0, 3], followed by stripes more: the SUM of its single group, or the error kind.
+(def- false-zone-sum ((vs (list i64)) (vbm (? i64-vec)) (rows i64) (more (pvec dwc/DwStripe))) -> str
+  (let* ((n (len vs))
+         (ch (dwc/make-dwchunk n (dws/dw-pvec-from-list (list (dwc/ChunkI64 (i64-vec-make n 1) nil) (dwc/ChunkI64 (i64-vec-make n 7) nil)
+                                                              (dwc/ChunkI64 (i64-vec-from-list vs) vbm)))))
+         (st (dwc/dw-stripe-from-chunks (i64-vec-make 0 0) (gv-schema) (pvec-push (pvec-empty) ch) 0))
+         (zs (dwc/dwstripe-zones st))
+         (lie (dws/dw-pvec-from-list (list (pvec-ref zs 0) (pvec-ref zs 1) (dwc/IntZone 0 3 rows 0 0))))
+         (st2 (dwc/make-dwstripe rows (dwc/dwstripe-chunks st) lie (dwc/dwstripe-blooms st) (dwc/dwstripe-dict-modes st)))
+         (sts (if (fx= (pvec-len more) 0) (pvec-push (pvec-empty) st2) (pvec-push (pvec-push (pvec-empty) st2) (pvec-ref more 0))))
+         (tbl (dwc/dw-table-from-stripes (gv-schema) sts)))
+    (match (br/htap-query-sum-by-group (br/make-htapview 1 1 1 1 tbl nil (pvec-empty) 1) 1 2)
+      ((res/Ok ps) (if (fx= (len ps) 1) (match (cdr (car ps)) ((dws/DwValI64 v) (str v)) (_ "null")) "groups"))
+      ((res/Err (dws/DwErrOverflow _)) "overflow")
+      (_ "err"))))
+
+;; 2d. Dense GROUP BY over many small stripes, whose chunks have fewer rows than groups, and under a zone map that lies.
+;; A zone map is trusted, with or without a bitmap: values it wrongly calls small wrap when their SUM leaves the 61-bit
+;; range. A NULL that it wrongly rules out selects the exact general path, and so does a NULL in any stripe for such SUMs.
+(def- test-dense-small-stripes-and-false-zones () -> bool !io
+  (let* ((big 1152921504606846975) (rows (gv-rows 0 97 1 0 nil)) (ones (i64-vec-make 1 7))
+         (sums (lambda ((per i64)) (gv-sums-exact-p (split-view rows per (pvec-empty)) rows)))
+         (c1 (chk "dense-small-stripes-exact" (and (sums 1) (sums 2) (sums 4) (sums 5) (sums 6) (sums 40))))
+         (c2 (chk "dense-repeated-group-in-short-chunk"
+                  (match (br/htap-query-sum-by-group (split-view (list (gv-row 1 9 4) (gv-row 2 9 5) (gv-row 3 0 1) (gv-row 4 9 6)) 3 (pvec-empty)) 1 2)
+                    ((res/Ok ps) (equal ps (list (cons (dws/DwValI64 0) (dws/DwValI64 1)) (cons (dws/DwValI64 9) (dws/DwValI64 15)))))
+                    (_ nil))))
+         (sum1 (lambda ((vs (list i64)) (vbm (? i64-vec)) (rows i64)) (false-zone-sum vs vbm rows (pvec-empty))))
+         (c3 (chk "false-zone-in-range-sum-exact"
+                  (and (equal (sum1 (list big -5 4) nil 3) (str (fx- big 1)))
+                       (equal (sum1 (list big -5 4) ones 3) (str (fx- big 1))))))
+         (c4 (chk "false-zone-overflow-wraps-with-and-without-bitmap"
+                  (and (equal (sum1 (list big 1 0) nil 3) "-1152921504606846976")
+                       (equal (sum1 (list big 1 0) ones 3) "-1152921504606846976")
+                       (equal (sum1 (list big 1 0) nil 1) "-1152921504606846976")
+                       (equal (sum1 (list big 1 0) ones 1) "-1152921504606846976"))))
+         (c5 (chk "false-zone-with-null-takes-general-path"
+                  (and (equal (sum1 (list big 1 0) (i64-vec-make 1 3) 3) "overflow")
+                       (equal (sum1 (list big 1 0) (i64-vec-make 1 5) 3) (str big)))))
+         ;; Another stripe that reports a NULL voids the promises of every zone map.
+         (c6 (chk "false-zone-beside-null-is-dwerr"
+                  (and (equal (false-zone-sum (list big 1 0) nil 3 (one-stripe (gv-row 9 7 nil))) "overflow")
+                       (equal (false-zone-sum (list big 1 0) ones 3 (one-stripe (gv-row 9 7 nil))) "overflow")
+                       (equal (false-zone-sum (list big -5 4) nil 3 (one-stripe (gv-row 9 7 nil))) (str (fx- big 1))))))
+         ;; So does a NULL that only the zone map of another stripe reports, or one that it hides, even with large values.
+         (forged (lambda ((v (? i64)) (mx i64) (nn i64) (nc i64))
+                   (let ((st (pvec-ref (one-stripe (gv-row 9 7 v)) 0)))
+                     (pvec-push (pvec-empty)
+                                (dwc/make-dwstripe 1 (dwc/dwstripe-chunks st)
+                                                   (pvec-set (dwc/dwstripe-zones st) 2 (dwc/IntZone 0 mx nn nc 0))
+                                                   (dwc/dwstripe-blooms st) (dwc/dwstripe-dict-modes st))))))
+         (hidden (lambda ((mx i64)) (forged nil mx 1 0)))
+         (c7 (chk "false-zone-beside-forged-null-count-is-dwerr"
+                  (and (equal (false-zone-sum (list big 1 0) nil 3 (forged 0 3 1 1)) "overflow")
+                       (equal (false-zone-sum (list big 1 0) nil 3 (hidden 3)) "overflow")
+                       (equal (false-zone-sum (list big 1 0) nil 3 (hidden big)) "overflow")
+                       (equal (false-zone-sum (list big -5 4) nil 3 (hidden big)) (str (fx- big 1)))))))
+    (and c1 c2 c3 c4 c5 c6 c7)))
+
+;; Canonical ALNDVD1 bytes of one i64 primary key.
+(def- pk-bytes ((pk int)) -> str (cat (bytes-byte 1) (bytes-byte 0) (bytes-u64 pk)))
+
+;; Delete entries (tx 2) for pks base, base + step, ... (k of them), each pushed twice.
+(def- del-run ((k i64) (base i64) (step i64) (acc (pvec dwf/DwDelEntry))) -> (pvec dwf/DwDelEntry)
+  (if (fx<= k 0)
+    acc
+    (let ((d (dwf/make-dwdelentry (pk-bytes base) 2 1)))
+      (del-run (fx- k 1) (fx+ base step) step (pvec-push (pvec-push acc d) d)))))
+
+;; Rows whose pk is not base + j * step for some 0 <= j < k.
+(def- keep-rows ((rows (list (pvec dws/DwVal))) (k i64) (base i64) (step i64) (acc (list (pvec dws/DwVal)))) -> (list (pvec dws/DwVal))
+  (if (null rows)
+    (reverse acc)
+    (let* ((off (match (pvec-ref (car rows) 0) ((dws/DwValI64 x) (fx- x base)) (_ -1)))
+           (hit (and (fx>= off 0) (fx= (fxmod off step) 0) (fx< (fx/ off step) k))))
+      (keep-rows (cdr rows) k base step (if hit acc (cons (car rows) acc))))))
+
+;; True when materializing a base of n rows (pk = i * rstep + rbase) under k deletes from base dbase by dstep keeps
+;; exactly the other rows and gives each stripe the zones that dw-stripe-from-chunks builds.
+(def- suppression-exact-p ((n i64) (rstep i64) (rbase i64) (k i64) (dbase i64) (dstep i64)) -> bool
+  (let ((rows (gv-rows 0 n rstep rbase nil)))
+    (match (br/htap-materialize-dw (gv-view rows (del-run k dbase dstep (pvec-empty))))
+      ((res/Err _) nil)
+      ((res/Ok tbl)
+       (let ((st (pvec-ref (dwc/dwtable-stripes tbl) 0)))
+         (and (equal (dw-table->rows tbl) (keep-rows rows k dbase dstep nil))
+              (equal (dwc/dwstripe-zones st)
+                     (dwc/dwstripe-zones (dwc/dw-stripe-from-chunks (i64-vec-make 0 0) (gv-schema) (dwc/dwstripe-chunks st) 0)))))))))
+
+;; 2e. Merge-on-read suppression: rows that share the low key bits of a deleted row survive at every filter size, for
+;; negative keys and at both ends of the 61-bit range; deleting every row leaves no stripe.
+(def- test-suppression-filter () -> bool !io
+  (let* ((c1 (chk "suppress-dense-keys" (suppression-exact-p 4100 1 -1000 40 -1000 97)))
+         (c2 (chk "suppress-low-bit-collisions" (suppression-exact-p 300 4096 -409600 3 0 8192)))
+         (c3 (chk "suppress-mid-filter" (suppression-exact-p 2500 65536 5 300 5 131072)))
+         (c4 (chk "suppress-large-filter" (suppression-exact-p 5000 3 0 4200 0 6)))
+         (c5 (chk "suppress-61-bit-ends"
+                  (and (suppression-exact-p 60 1 -1152921504606846976 1 -1152921504606846976 1)
+                       (suppression-exact-p 60 1 1152921504606846916 1 1152921504606846975 1))))
+         (c6 (chk "suppress-everything"
+                  (match (br/htap-materialize-dw (gv-view (gv-rows 0 90 1 0 nil) (del-run 90 0 1 (pvec-empty))))
+                    ((res/Ok tbl) (and (fx= (dwc/dwtable-total-rows tbl) 0) (fx= (pvec-len (dwc/dwtable-stripes tbl)) 0)))
+                    (_ nil))))
+         ;; Only an entry past (tx 1, seq 0), the base snapshot, suppresses; short and out-of-range keys are skipped.
+         (del (lambda ((bs str) (tx i64) (sq i64)) (dwf/make-dwdelentry bs tx sq)))
+         (rows (gv-rows 0 6 1 0 nil))
+         (c7 (chk "suppress-only-newer-than-base"
+                  (match (br/htap-materialize-dw
+                           (gv-view rows (dws/dw-pvec-from-list
+                                           (list (del (pk-bytes 0) 1 0) (del (pk-bytes 1) 0 9) (del (pk-bytes 2) 1 1) (del "short" 2 1)
+                                                 (del (pk-bytes 4611686018427387904) 2 1)))))
+                    ((res/Ok tbl) (equal (dw-table->rows tbl) (keep-rows rows 1 2 1 nil)))
+                    (_ nil))))
+         ;; Rows outside the bounds of the deletes share their low bits; tiny tables and one to three deletes.
+         (c8 (chk "suppress-outside-bounds-collisions"
+                  (and (suppression-exact-p 4100 1 -2000 1 5 1) (suppression-exact-p 4100 1 -2000 3 -7 200)
+                       (suppression-exact-p 3 1 0 1 1 1) (suppression-exact-p 1 1 0 3 4 8))))
+         ;; Bounds at both ends of the 61-bit range, whose difference wraps: rows -1 and 0 share the low bits of the deletes.
+         (rows2 (gv-rows 0 60 1 -30 nil))
+         (ends (dws/dw-pvec-from-list (list (del (pk-bytes -1152921504606846976) 2 1) (del (pk-bytes 1152921504606846975) 2 1)
+                                            (del (pk-bytes 7) 2 1))))
+         (c11 (chk "suppress-wrapped-span"
+                   (match (br/htap-materialize-dw (gv-view rows2 ends))
+                     ((res/Ok tbl) (equal (dw-table->rows tbl) (keep-rows rows2 1 7 1 nil)))
+                     (_ nil))))
+         ;; Deletes past the first stripes, over several of them, and past all of them, whose stripes stay as they are.
+         (split-exact (lambda ((k i64) (base i64) (step i64))
+                        (let ((rs (gv-rows 0 900 3 0 nil)))
+                          (match (br/htap-materialize-dw (split-view rs 100 (del-run k base step (pvec-empty))))
+                            ((res/Ok tbl) (equal (dw-table->rows tbl) (keep-rows rs k base step nil)))
+                            (_ nil)))))
+         (c9 (chk "suppress-across-stripes" (and (split-exact 40 1500 9) (split-exact 5 600 300000) (split-exact 300 0 3))))
+         (c10 (chk "suppress-no-overlap-keeps-stripes"
+                   (let ((view (split-view (gv-rows 0 90 1 0 nil) 30 (del-run 50 1000 1 (pvec-empty)))))
+                     (match (br/htap-materialize-dw view)
+                       ((res/Ok tbl) (equal (dwc/dwtable-stripes tbl) (dwc/dwtable-stripes (br/htapview-dw-table view))))
+                       (_ nil))))))
+    (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11)))
+
 ;; 3. Test live --acr HTAP background actor with concurrent OLTP writer + OLAP reader.
 (def- test-acr-htap-actor () -> bool (!io !actors)
   (let* ((e0 (dbst/db-empty-engine "1111222233334444" 100000))
@@ -588,6 +1013,11 @@
   (let ((ok (and (test-fast-columnar-handoff)
                  (test-cdc-stream-and-htap-queries)
                  (test-dense-group-sum-parity)
+                 (test-pk-ord-length-mismatch)
+                 (test-handoff-boundaries)
+                 (test-dense-nullable-values)
+                 (test-dense-small-stripes-and-false-zones)
+                 (test-suppression-filter)
                  (test-acr-htap-actor)
                  (test-acr-htap-stale-reply-isolation)
                  (test-forged-colseg-pk-idx))))
