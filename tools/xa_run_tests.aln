@@ -1834,6 +1834,7 @@
       (xrt-cmd-job "alien-s-neon-ml" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_neon_bf16_simd_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-s3-v128-licm" "" (xrt-aln-script repo "tests/multi_target/alien_s_s3_v128_licm_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-v512" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_v512_simd_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-v512-bf16" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_v512_bf16_test.aln" nil) env wd 180)
       (xrt-cmd-job "hidden-visibility" "" (xrt-aln-script repo "tests/multi_target/lib_objects/hidden_visibility_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-u32-atomics" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_u32_atomics_test.aln" nil) env wd 180)
       (xrt-cmd-job "ffi-cptr-atomics" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_cptr_atomics_test.aln" nil) env wd 180)

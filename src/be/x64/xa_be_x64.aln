@@ -485,12 +485,12 @@
            (let ((na (fx- (xa-list-len args) 1))) (if (fx= na 1) 0 (xa-be-x64-max2 0 na)))
            0))
         (t 0)))))
-;; True when `l.cpu.has` arguments `args` name a cached flag (`avx2-fma`, `avx512vl-dq`, `avx512-vnni`, `f16c`, `sse41`),
+;; True when `l.cpu.has` arguments `args` name a cached flag (`avx2-fma`, `avx512vl-dq`, `avx512-vnni`, `avx512-bf16`, `f16c`, `sse41`),
 ;; which lowers to one RIP load (no CPUID, so no fixed-register clobbers and no rbx save slot).
 (def xa-be-x64-cpu-has-flag-p (args)
   (and (pairp args) (pairp (car args)) (stringp (xa-air-v-op-arg1 (car args)))
        (let ((f (string-downcase (xa-air-v-op-arg1 (car args)))))
-         (or (equal f "avx2-fma") (equal f "avx512vl-dq") (equal f "avx512-vnni") (equal f "f16c") (equal f "sse41") (equal f "bmi2") (equal f "crc32c")))))
+         (or (equal f "avx2-fma") (equal f "avx512vl-dq") (equal f "avx512-vnni") (equal f "avx512-bf16") (equal f "f16c") (equal f "sse41") (equal f "bmi2") (equal f "crc32c")))))
 ;; Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 (def- xa-be-x64-inst-may-use-tmp-p (ins)
   (let ((op (str (xa-air-inst-op ins))))
@@ -1729,7 +1729,7 @@
 ;; and a `v.extract`/`v.widen`/`v.sqrt` reusing its dying source register needs no copy.
 (def- xa-be-x64-mir-v-tie-idx (opstr raw-args dsts vmap vrep-m)
   (cond
-    ((equal opstr "v.dpbusd") 0)
+    ((or (equal opstr "v.dpbusd") (equal opstr "v.dpbf16")) 0)
     ((equal opstr "v.select")
      (if (and (fx= (xa-list-len raw-args) 3) (eq (xa-air-v-op-tag (nth 0 raw-args)) 'var)
               (pairp dsts) (let ((tb (xa-air-type-bytes (xa-air-v-param-type (car dsts))))) (or (fx<= tb 16) (fx= tb 64))))
