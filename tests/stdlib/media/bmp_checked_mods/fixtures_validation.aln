@@ -1,0 +1,30 @@
+;;; Short metadata buffer checks and permissive validation.
+
+(module bmp_checked_mods.fixtures_validation
+  (export check-short-meta-range val-def)
+  (import bmp_checked :as bmp)
+
+  ;; Check that all elements m[i..n) equal v.
+  (def- all-i64-eq? ((m &i64-vec) (i i64) (n i64) (v i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (i64-vec-ref m i) v)) nil)
+      (t (all-i64-eq? m (fx+ i 1) n v))))
+
+  ;; Verify undersized meta buffers of every length k in 0..9 filled with 170 (0xAA) are cleared to -1.
+  (def check-short-meta-range ((ok u8-vec) (k i64)) -> bool
+    (if (fx> k 9)
+      t
+      (let* (((mh !i64-vec) (bmp/bmp-parse-header-into ok 0 70 0 16 256 1024 (i64-vec-make k 170)))
+             ((mv !i64-vec) (bmp/bmp-validate-into ok 0 70 0 16 256 1024 (i64-vec-make k 170))))
+        (and (fx= (bmp/bmp-meta-rc mh) -1)
+             (fx= (i64-vec-len mh) k)
+             (all-i64-eq? mh 0 k -1)
+             (fx= (bmp/bmp-meta-rc mv) -1)
+             (fx= (i64-vec-len mv) k)
+             (all-i64-eq? mv 0 k -1)
+             (check-short-meta-range ok (fx+ k 1))))))
+
+  ;; Default permissive validator wrapper over full buffer.
+  (def val-def ((buf u8-vec) (flags i64)) -> i64
+    (bmp/bmp-validate buf 0 (u8-vec-len buf) flags 16384 268435456 1073741824)))

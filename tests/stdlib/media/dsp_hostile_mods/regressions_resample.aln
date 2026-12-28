@@ -1,0 +1,31 @@
+;;; Serial/parallel resampling overflow and bit parity.
+
+(module dsp_hostile_mods.regressions_resample
+  (export reg-resample-par-parity)
+  (import result :as res)
+  (import num.dsp_filter :as df)
+  (import dsp_hostile_mods.regressions_signals :only (f64-vec-bits-eq? mk-par-sig))
+
+  ;; Fills a deterministic step +/-1.5e308 signal that overflows the Kaiser sinc overshoot on resampling.
+  (def- mk-ovf-sig ((dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) dst
+      (let ((u (if (fx= (fxand (fxshr i 4) 1) 0) 1.5e308 -1.5e308)))
+        (mk-ovf-sig (f64-vec-set dst i u) (fx+ i 1) n))))
+
+  ;; Verifies dsp-resample-poly-par matches dsp-resample-poly error text on overflow and bits across multi-subchunk workers.
+  (def reg-resample-par-parity () -> bool
+    (let* ((ovf (mk-ovf-sig (f64-vec-make 20000 0.0) 0 20000))
+           (e1 (match (df/dsp-resample-poly ovf 160 147) ((res/Err e) e) ((res/Ok _) "")))
+           (e3 (match (df/dsp-resample-poly-par ovf 160 147 3) ((res/Err e) e) ((res/Ok _) "")))
+           (e8 (match (df/dsp-resample-poly-par ovf 160 147 8) ((res/Err e) e) ((res/Ok _) "")))
+           (sig (mk-par-sig (f64-vec-make 190000 0.0) 0 190000))
+           (r1 (df/dsp-resample-poly sig 160 147))
+           (r2 (df/dsp-resample-poly-par sig 160 147 2)))
+      (and (fx> (len e1) 0) (equal e1 e3) (equal e1 e8)
+           (match r1
+             ((res/Err _) nil)
+             ((res/Ok v1)
+              (match r2
+                ((res/Err _) nil)
+                ((res/Ok v2) (and (fx= (f64-vec-len v1) (f64-vec-len v2))
+                                  (f64-vec-bits-eq? v1 v2 0 (f64-vec-len v1)))))))))))

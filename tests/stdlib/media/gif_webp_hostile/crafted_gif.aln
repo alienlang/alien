@@ -1,0 +1,53 @@
+;;; GIF dimensions, fold bombs, and LZW malformed streams.
+
+(module gif_webp_hostile.crafted_gif
+  (export crafted-gif)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_lzw :as lzw)
+  (import crypto :as crypto)
+  (import gif_webp_hostile.fixtures :only (ok err? repeat u16 count-fold))
+
+  ;; Tests GIF and LZW bombs: 65535x65535 dims, 10,000 sub-blocks, tiny-frame fold bombs (d1 & d2), bad LZW.
+  (def crafted-gif ((valid-gif str) (lim c/CodecLimits)) -> bool
+    (let* ((def-lim (c/codec-default-limits))
+           (gif-dims (cat "GIF89a" (bytes-u32 4294967295) (bytes-u32 0) ";"))
+           (many-blocks (cat (sub valid-gif 0 13) (u16 65057) (repeat (u16 16641) 10000)
+                             (bytes-byte 0) (sub valid-gif 13 (len valid-gif))))
+           ;; MEDIUM-2 fold bombs: 2.3 KB 16384x512 canvas + 100 1x1 frames (disposal 1 & disposal 2)
+           (bomb-hdr (cat "GIF89a" (u16 16384) (u16 512) (ok (crypto/hex-decode "f10000ff000000ff000000ffffff00"))))
+           (bomb-f1 (cat (ok (crypto/hex-decode "21f90404000000002c00000000010001000002024c0100"))))
+           (bomb-f2 (cat (ok (crypto/hex-decode "21f90408000000002c00000000010001000002024c0100"))))
+           (fold-bomb-d1 (cat bomb-hdr (repeat bomb-f1 100) ";"))
+           (fold-bomb-d2 (cat bomb-hdr (repeat bomb-f2 100) ";"))
+           ;; Small-limit fold bomb: 64x64 (16 KiB) x 100 frames under max-bytes=16384 must scale with CodecLimits!
+           (small-hdr (cat "GIF89a" (u16 64) (u16 64) (ok (crypto/hex-decode "f10000ff000000ff000000ffffff00"))))
+           (fold-bomb-small (cat small-hdr (repeat bomb-f1 100) ";"))
+           (small-lim (c/codec-limits 64 64 4096 16384 65536 2048 2048))
+           (invalid-lzw (ok (crypto/hex-decode "013c00")))
+           (lzw-too-long (ok (crypto/hex-decode "02840500")))
+           ;; Clear(4) followed immediately by code=6 (KwKwK with prev=-1): bits 100 110 -> 0x34 in 3-bit codes
+           (lzw-kwkwk-bad (ok (crypto/hex-decode "013400")))
+           ;; Repeated clear codes without EOI: 4, 4, 4, 4 -> truncated
+           (lzw-clear-loop (ok (crypto/hex-decode "0324499200")))
+           ;; Fill LZW table with 4500 literals (min-bits=8, raw garbage bytes with no clear) -> invalid code or missing EOI
+           (lzw-overflow (cat (repeat (cat (bytes-byte 255) (repeat (bytes-byte 255) 255)) 20) (bytes-byte 0)))
+           ;; Tile rectangle exceeding logical screen width
+           (bad-rect (cat "GIF89a" (u16 2) (u16 2) (bytes-byte 128) (bytes-byte 0) (bytes-byte 0)
+                          (repeat (bytes-byte 0) 6) "," (u16 1) (u16 0) (u16 2) (u16 2) (bytes-byte 0)
+                          (bytes-byte 2) (bytes-byte 1) (bytes-byte 4) (bytes-byte 0) ";")))
+      (and (err? (gif/gif-decode-opts gif-dims def-lim))
+           (err? (gif/gif-decode-opts gif-dims lim))
+           (err? (gif/gif-decode-frames-opts many-blocks lim))
+           (err? (gif/gif-decode-fold fold-bomb-d1 def-lim 0 count-fold))
+           (err? (gif/gif-decode-fold fold-bomb-d2 def-lim 0 count-fold))
+           (err? (gif/gif-decode-fold fold-bomb-small small-lim 0 count-fold))
+           (err? (gif/gif-decode-opts bad-rect lim))
+           (err? (lzw/lzw-decode invalid-lzw 0 3 1 1))
+           (err? (lzw/lzw-decode invalid-lzw 0 3 1 9))
+           (err? (lzw/lzw-decode invalid-lzw 0 3 1 255))
+           (err? (lzw/lzw-decode invalid-lzw 0 3 1 2))
+           (err? (lzw/lzw-decode lzw-too-long 0 4 1 2))
+           (err? (lzw/lzw-decode lzw-kwkwk-bad 0 3 4 2))
+           (err? (lzw/lzw-decode lzw-clear-loop 0 5 4 2))
+           (err? (lzw/lzw-decode lzw-overflow 0 (len lzw-overflow) 4096 8))))))

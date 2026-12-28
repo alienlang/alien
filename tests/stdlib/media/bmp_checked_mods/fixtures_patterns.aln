@@ -1,0 +1,18 @@
+;;; Deterministic RGB24 pattern buffers.
+
+(module bmp_checked_mods.fixtures_patterns
+  (export make-rgb-pattern)
+
+  ;; Build a deterministic pattern RGB24 buffer of size w * h * 3.
+  (def- fill-rgb-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((r (fxand (fx+ (fx* i 37) 13) 255))
+             (g (fxand (fx+ (fx* i 73) 91) 255))
+             (b (fxand (fx+ (fx* i 131) 211) 255))
+             (off (fx* i 3))
+             ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set out off r) (fx+ off 1) g) (fx+ off 2) b)))
+        (fill-rgb-loop o1 (fx+ i 1) n))))
+
+  (def make-rgb-pattern ((w i64) (h i64)) -> u8-vec
+    (fill-rgb-loop (u8-vec-make (fx* (fx* w h) 3) 0) 0 (fx* w h))))

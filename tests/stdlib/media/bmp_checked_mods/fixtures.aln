@@ -2,135 +2,47 @@
 ;;; Byte buffers and synthetic BMP builders for the checked BMP suite.
 
 (module bmp_checked_mods.fixtures
-  (export str-to-u8 u8-slice-to-str u8-eq? copy-bytes set-u16le set-u32le make-win-bmp make-os2-bmp
-          make-rle-bmp-imgsz make-rle-bmp check-short-meta-range val-def make-rgb-pattern)
-  (import bmp_checked :as bmp)
+  (export str-to-u8 u8-slice-to-str u8-eq? copy-bytes set-u16le set-u32le make-win-bmp make-os2-bmp make-rle-bmp-imgsz make-rle-bmp check-short-meta-range val-def make-rgb-pattern)
+  (import bmp_checked_mods.fixtures_bytes :as topic0)
+  (import bmp_checked_mods.fixtures_builders :as topic1)
+  (import bmp_checked_mods.fixtures_validation :as topic2)
+  (import bmp_checked_mods.fixtures_patterns :as topic3)
 
-  ;; ==========================================================================
-  ;; Byte / Buffer Test Helpers
-  ;; ==========================================================================
+  ;; Forward to bmp_checked_mods.fixtures_bytes for the str-to-u8 topic.
+  (def str-to-u8 ((s str)) -> u8-vec (topic0/str-to-u8 s))
 
-  ;; Convert str s[0..n) into u8-vec.
-  (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+  ;; Forward to bmp_checked_mods.fixtures_bytes for the u8-slice-to-str topic.
+  (def u8-slice-to-str ((b u8-vec) (off i64) (n i64)) -> str (topic0/u8-slice-to-str b off n))
 
-  (def str-to-u8 ((s str)) -> u8-vec
-    (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+  ;; Forward to bmp_checked_mods.fixtures_bytes for the u8-eq? topic.
+  (def u8-eq? ((a u8-vec) (b u8-vec)) -> bool (topic0/u8-eq? a b))
 
-  ;; Convert u8-vec slice b[off..off+n) into str.
-  (def- u8-to-str-loop ((sb !strbuf) (b u8-vec) (off i64) (i i64) (n i64)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (u8-to-str-loop (strbuf-push-byte! sb (u8-vec-ref b (fx+ off i))) b off (fx+ i 1) n)))
+  ;; Forward to bmp_checked_mods.fixtures_bytes for the copy-bytes topic.
+  (def copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec (topic0/copy-bytes dst dp src i n))
 
-  (def u8-slice-to-str ((b u8-vec) (off i64) (n i64)) -> str
-    (u8-to-str-loop (strbuf-new n) b off 0 n))
+  ;; Forward to bmp_checked_mods.fixtures_bytes for the set-u16le topic.
+  (def set-u16le ((out !u8-vec) (p i64) (v i64)) -> !u8-vec (topic0/set-u16le out p v))
 
-  ;; Compare two u8-vecs byte-for-byte.
-  (def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
-      (t (u8-eq-loop a b (fx+ i 1) n))))
+  ;; Forward to bmp_checked_mods.fixtures_bytes for the set-u32le topic.
+  (def set-u32le ((out !u8-vec) (p i64) (v i64)) -> !u8-vec (topic0/set-u32le out p v))
 
-  (def u8-eq? ((a u8-vec) (b u8-vec)) -> bool
-    (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+  ;; Forward to bmp_checked_mods.fixtures_builders for the make-win-bmp topic.
+  (def make-win-bmp ((bi-size i64) (w i64) (h-u32 i64) (planes i64) (bpp i64) (comp i64) (img-sz i64) (clr-used i64) (bf-off i64) (bf-size i64)) -> !u8-vec (topic1/make-win-bmp bi-size w h-u32 planes bpp comp img-sz clr-used bf-off bf-size))
 
-  ;; Copy src[0..n) into dst[dp..dp+n).
-  (def copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n)
-      dst
-      (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src i)) dp src (fx+ i 1) n)))
+  ;; Forward to bmp_checked_mods.fixtures_builders for the make-os2-bmp topic.
+  (def make-os2-bmp ((w i64) (h i64) (planes i64) (bpp i64) (bf-off i64) (bf-size i64)) -> !u8-vec (topic1/make-os2-bmp w h planes bpp bf-off bf-size))
 
-  ;; Write list of byte values into dst starting at p.
-  (def- write-byte-list ((dst !u8-vec) (p i64) (bs (list i64))) -> !u8-vec
-    (if (null bs)
-      dst
-      (write-byte-list (u8-vec-set dst p (car bs)) (fx+ p 1) (cdr bs))))
+  ;; Forward to bmp_checked_mods.fixtures_builders for the make-rle-bmp-imgsz topic.
+  (def make-rle-bmp-imgsz ((w i64) (h i64) (comp i64) (img-sz i64) (payload (list i64))) -> u8-vec (topic1/make-rle-bmp-imgsz w h comp img-sz payload))
 
-  ;; Write little-endian u16 v into out[p..p+2).
-  (def set-u16le ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (u8-vec-set (u8-vec-set out p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255)))
+  ;; Forward to bmp_checked_mods.fixtures_builders for the make-rle-bmp topic.
+  (def make-rle-bmp ((w i64) (h i64) (comp i64) (payload (list i64))) -> u8-vec (topic1/make-rle-bmp w h comp payload))
 
-  ;; Write little-endian u32 v into out[p..p+4).
-  (def set-u32le ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (u8-vec-set
-      (u8-vec-set
-        (u8-vec-set
-          (u8-vec-set out p (fxand v 255))
-          (fx+ p 1) (fxand (fxshr v 8) 255))
-        (fx+ p 2) (fxand (fxshr v 16) 255))
-      (fx+ p 3) (fxand (fxshr v 24) 255)))
+  ;; Forward to bmp_checked_mods.fixtures_validation for the check-short-meta-range topic.
+  (def check-short-meta-range ((ok u8-vec) (k i64)) -> bool (topic2/check-short-meta-range ok k))
 
-  ;; Build a synthetic Windows BMP (biSize >= 40) with given header fields and optional pixel payload.
-  (def make-win-bmp ((bi-size i64) (w i64) (h-u32 i64) (planes i64) (bpp i64)
-                      (comp i64) (img-sz i64) (clr-used i64) (bf-off i64) (bf-size i64)) -> !u8-vec
-    (let* (((b0 !u8-vec) (u8-vec-make bf-size 0))
-           ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 0 66) 1 77))
-           ((b2 !u8-vec) (set-u32le (set-u32le (set-u32le b1 2 bf-size) 6 0) 10 bf-off))
-           ((b3 !u8-vec) (set-u32le (set-u32le (set-u32le b2 14 bi-size) 18 w) 22 h-u32))
-           ((b4 !u8-vec) (set-u16le (set-u16le b3 26 planes) 28 bpp))
-           ((b5 !u8-vec) (set-u32le (set-u32le b4 30 comp) 34 img-sz)))
-      (set-u32le b5 46 clr-used)))
+  ;; Forward to bmp_checked_mods.fixtures_validation for the val-def topic.
+  (def val-def ((buf u8-vec) (flags i64)) -> i64 (topic2/val-def buf flags))
 
-  ;; Build a synthetic OS/2 BITMAPCOREHEADER (biSize == 12) BMP.
-  (def make-os2-bmp ((w i64) (h i64) (planes i64) (bpp i64) (bf-off i64) (bf-size i64)) -> !u8-vec
-    (let* (((b0 !u8-vec) (u8-vec-make bf-size 0))
-           ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 0 66) 1 77))
-           ((b2 !u8-vec) (set-u32le (set-u32le (set-u32le b1 2 bf-size) 6 0) 10 bf-off))
-           ((b3 !u8-vec) (set-u32le b2 14 12))
-           ((b4 !u8-vec) (set-u16le (set-u16le b3 18 w) 20 h)))
-      (set-u16le (set-u16le b4 22 planes) 24 bpp)))
-
-  ;; Build a BMP with an RLE8 (comp=1, bpp=8) or RLE4 (comp=2, bpp=4) payload list and explicit biSizeImage.
-  (def make-rle-bmp-imgsz ((w i64) (h i64) (comp i64) (img-sz i64) (payload (list i64))) -> u8-vec
-    (let* ((bpp (if (fx= comp 1) 8 4))
-           (clr-used 2)
-           (bf-off (fx+ 54 (fx* clr-used 4)))
-           (plen (length payload))
-           (bf-size (fx+ bf-off plen))
-           ((b0 !u8-vec) (make-win-bmp 40 w h 1 bpp comp img-sz clr-used bf-off bf-size)))
-      (write-byte-list b0 bf-off payload)))
-
-  ;; Build a BMP with an RLE8 (comp=1, bpp=8) or RLE4 (comp=2, bpp=4) payload list.
-  (def make-rle-bmp ((w i64) (h i64) (comp i64) (payload (list i64))) -> u8-vec
-    (make-rle-bmp-imgsz w h comp (length payload) payload))
-
-  ;; Check that all elements m[i..n) equal v.
-  (def- all-i64-eq? ((m &i64-vec) (i i64) (n i64) (v i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (i64-vec-ref m i) v)) nil)
-      (t (all-i64-eq? m (fx+ i 1) n v))))
-
-  ;; Verify undersized meta buffers of every length k in 0..9 filled with 170 (0xAA) are cleared to -1.
-  (def check-short-meta-range ((ok u8-vec) (k i64)) -> bool
-    (if (fx> k 9)
-      t
-      (let* (((mh !i64-vec) (bmp/bmp-parse-header-into ok 0 70 0 16 256 1024 (i64-vec-make k 170)))
-             ((mv !i64-vec) (bmp/bmp-validate-into ok 0 70 0 16 256 1024 (i64-vec-make k 170))))
-        (and (fx= (bmp/bmp-meta-rc mh) -1)
-             (fx= (i64-vec-len mh) k)
-             (all-i64-eq? mh 0 k -1)
-             (fx= (bmp/bmp-meta-rc mv) -1)
-             (fx= (i64-vec-len mv) k)
-             (all-i64-eq? mv 0 k -1)
-             (check-short-meta-range ok (fx+ k 1))))))
-
-  ;; Default permissive validator wrapper over full buffer.
-  (def val-def ((buf u8-vec) (flags i64)) -> i64
-    (bmp/bmp-validate buf 0 (u8-vec-len buf) flags 16384 268435456 1073741824))
-
-  ;; Build a deterministic pattern RGB24 buffer of size w * h * 3.
-  (def- fill-rgb-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n)
-      out
-      (let* ((r (fxand (fx+ (fx* i 37) 13) 255))
-             (g (fxand (fx+ (fx* i 73) 91) 255))
-             (b (fxand (fx+ (fx* i 131) 211) 255))
-             (off (fx* i 3))
-             ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set out off r) (fx+ off 1) g) (fx+ off 2) b)))
-        (fill-rgb-loop o1 (fx+ i 1) n))))
-
-  (def make-rgb-pattern ((w i64) (h i64)) -> u8-vec
-    (fill-rgb-loop (u8-vec-make (fx* (fx* w h) 3) 0) 0 (fx* w h))))
+  ;; Forward to bmp_checked_mods.fixtures_patterns for the make-rgb-pattern topic.
+  (def make-rgb-pattern ((w i64) (h i64)) -> u8-vec (topic3/make-rgb-pattern w h)))

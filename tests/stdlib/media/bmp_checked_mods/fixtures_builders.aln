@@ -1,0 +1,45 @@
+;;; Synthetic Windows, OS/2, and RLE BMP builders.
+
+(module bmp_checked_mods.fixtures_builders
+  (export make-win-bmp make-os2-bmp make-rle-bmp-imgsz make-rle-bmp)
+  (import bmp_checked_mods.fixtures_bytes :only (set-u16le set-u32le))
+
+  ;; Write list of byte values into dst starting at p.
+  (def- write-byte-list ((dst !u8-vec) (p i64) (bs (list i64))) -> !u8-vec
+    (if (null bs)
+      dst
+      (write-byte-list (u8-vec-set dst p (car bs)) (fx+ p 1) (cdr bs))))
+
+  ;; Build a synthetic Windows BMP (biSize >= 40) with given header fields and optional pixel payload.
+  (def make-win-bmp ((bi-size i64) (w i64) (h-u32 i64) (planes i64) (bpp i64)
+                      (comp i64) (img-sz i64) (clr-used i64) (bf-off i64) (bf-size i64)) -> !u8-vec
+    (let* (((b0 !u8-vec) (u8-vec-make bf-size 0))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 0 66) 1 77))
+           ((b2 !u8-vec) (set-u32le (set-u32le (set-u32le b1 2 bf-size) 6 0) 10 bf-off))
+           ((b3 !u8-vec) (set-u32le (set-u32le (set-u32le b2 14 bi-size) 18 w) 22 h-u32))
+           ((b4 !u8-vec) (set-u16le (set-u16le b3 26 planes) 28 bpp))
+           ((b5 !u8-vec) (set-u32le (set-u32le b4 30 comp) 34 img-sz)))
+      (set-u32le b5 46 clr-used)))
+
+  ;; Build a synthetic OS/2 BITMAPCOREHEADER (biSize == 12) BMP.
+  (def make-os2-bmp ((w i64) (h i64) (planes i64) (bpp i64) (bf-off i64) (bf-size i64)) -> !u8-vec
+    (let* (((b0 !u8-vec) (u8-vec-make bf-size 0))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 0 66) 1 77))
+           ((b2 !u8-vec) (set-u32le (set-u32le (set-u32le b1 2 bf-size) 6 0) 10 bf-off))
+           ((b3 !u8-vec) (set-u32le b2 14 12))
+           ((b4 !u8-vec) (set-u16le (set-u16le b3 18 w) 20 h)))
+      (set-u16le (set-u16le b4 22 planes) 24 bpp)))
+
+  ;; Build a BMP with an RLE8 (comp=1, bpp=8) or RLE4 (comp=2, bpp=4) payload list and explicit biSizeImage.
+  (def make-rle-bmp-imgsz ((w i64) (h i64) (comp i64) (img-sz i64) (payload (list i64))) -> u8-vec
+    (let* ((bpp (if (fx= comp 1) 8 4))
+           (clr-used 2)
+           (bf-off (fx+ 54 (fx* clr-used 4)))
+           (plen (length payload))
+           (bf-size (fx+ bf-off plen))
+           ((b0 !u8-vec) (make-win-bmp 40 w h 1 bpp comp img-sz clr-used bf-off bf-size)))
+      (write-byte-list b0 bf-off payload)))
+
+  ;; Build a BMP with an RLE8 (comp=1, bpp=8) or RLE4 (comp=2, bpp=4) payload list.
+  (def make-rle-bmp ((w i64) (h i64) (comp i64) (payload (list i64))) -> u8-vec
+    (make-rle-bmp-imgsz w h comp (length payload) payload)))

@@ -1,0 +1,39 @@
+;;; Deterministic full-animation and image mutation fuzzing.
+
+(module gif_webp_hostile.mutation_fuzz
+  (export fuzz)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import webp_lossless :as webp)
+  (import bmp :as bmp)
+  (import gif_webp_hostile.fixtures :only (err? noise lcg))
+
+  ;; Applies a systematic mutation, mostly after the header but also stresses length fields and magic.
+  (def- mutate ((s str) (state i64) (mode i64)) -> str
+    (let* ((n (len s)) (r (lcg state)) (q (fx- r (fx* (fx/ r n) n)))
+           (at0 (if (and (fx>= n 24) (fx< q 12) (fx< mode 6)) (fx+ q 12) q))
+           (tail0 (fx+ at0 1)) (b (byte s at0)) (v (fxshr state 24)))
+      (cond
+        ((fx= mode 0) (cat (sub s 0 at0) (bytes-byte (fxxor b (fxshl 1 (fxand v 7)))) (sub s tail0 n)))
+        ((fx= mode 1) (cat (sub s 0 at0) (bytes-byte v) (sub s tail0 n)))
+        ((fx= mode 2) (cat (sub s 0 at0) (sub s tail0 n)))
+        ((fx= mode 3) (cat (sub s 0 at0) (noise r (fx+ 1 (fxand v 7)) (strbuf-new 8)) (sub s at0 n)))
+        ((fx= mode 4) (sub s 0 at0))
+        ((fx= mode 5) (cat (sub s 0 at0) (bytes-u32 (if (fx= (fxand v 1) 0) 4294967295 2147483648)) (sub s tail0 n)))
+        ((fx= mode 6) (cat (sub s 0 at0) (sub s 0 (fxand at0 63)) (sub s tail0 n)))
+        (t (cat (sub s 0 (if (fx< n 12) n 12)) (noise r (fxand v 127) (strbuf-new 127)))))))
+
+  ;; Operates on the entire GIF animation, not only its first image.
+  (def- accepts ((kind i64) (raw str) (lim c/CodecLimits)) -> bool
+    (cond ((fx= kind 0) (not (err? (gif/gif-decode-frames-opts raw lim))))
+          ((fx= kind 1) (not (err? (webp/webp-lossless-decode-opts raw lim))))
+          ((fx= kind 2) (not (err? (bmp/bmp-decode-opts raw lim))))
+          (t (not (err? (bmp/pnm-decode-opts raw lim))))))
+
+  ;; Returns the number of successful mutations; any raise or hang fails the parent runner.
+  (def fuzz ((kind i64) (seeds (vec str)) (lim c/CodecLimits) (state i64) (i i64) (n i64) (ok-count i64)) -> i64
+    (if (fx= i n) ok-count
+      (let* ((v (lcg state)) (sz (len seeds)) (k (fx- i (fx* (fx/ i sz) sz)))
+             (raw (mutate (at seeds k) v (fxand (fxshr v 16) 7)))
+             (b (accepts kind raw lim)))
+        (fuzz kind seeds lim v (fx+ i 1) n (fx+ ok-count (if b 1 0)))))))
