@@ -1,0 +1,1460 @@
+;;; Keep GPU emitter coverage from the mixed runtime tests without building a host launcher.
+;;; Run the production GIR emitters in memory, then check the raw PTX, not its C-string wrapper.
+;;; Where text alone can't decide the semantics, the PTX interpreter executes the emitted code.
+;;;
+;;; This file verifies 271 entries and batch 4 verifies 107. The 17 Hopper WGMMA and
+;;; 4 Hopper SoC entries appear in both, so together they cover 357 distinct entries,
+;;; counting those 21 shared Hopper entries once. Assembly, spill, and warning
+;;; checks need a real assembler, so they stay in the separate ptxas gates.
+
+(import str :as s)
+(import ptx_emit_cabi :as cg)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import emit_recsys_v2 :as rec)
+(import emit_dw_stream :as dw)
+(import hopper_soc :as hs)
+(import emit_flash_attn :as fa)
+(import emit_flash_b128 :as b128)
+(import emit_flash_det :as fd)
+(import emit_xform_ops :as xf)
+(import emit_swish_ln :as sw)
+(import emit_swish_ln_util :as swu)
+(import emit_sm90a_wgmma :as wg)
+(import emit_nvfp4 :as nv)
+
+;; Fail the suite at the first broken PTX contract or simulator assertion.
+(def- check! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "emitter coverage batch 1: " label))))
+
+;; Count non-overlapping occurrences in a module or an isolated entry.
+(def- count-occ ((text str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find text needle pos)))
+    (if (fx< i 0) acc (count-occ text needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Slice exactly one entry; fail rather than falling through into a neighboring entry.
+(def- kernel-body ((ptx str) (name str)) -> str
+  (let* ((sig (cat ".visible .entry " name "("))
+         (start (string-find ptx sig 0))
+         (next (if (fx>= start 0) (string-find ptx ".visible .entry " (fx+ start (len sig))) -1))
+         (end (if (fx>= next 0) next (len ptx))))
+    (if (and (fx>= start 0) (fx< (string-find ptx sig (fx+ start (len sig))) 0))
+      (sub ptx start end)
+      (error (cat "missing or duplicate PTX entry: " name)))))
+
+;; Demand the intended module target and the exact verified entry count.
+(def- check-module! ((label str) (ptx str) (target str) (entries i64) (verify (fn (str) (pair sym any)))) -> i64
+  (let ((r (funcall verify ptx)))
+    (check! (cat label ": target " target) (s/contains ptx (cat "\n.target " target "\n")))
+    (check! (cat label ": expected " (str entries) " verified entries, got " (str r))
+            (and (eq (car r) 'ok) (equal (cdr r) entries)))
+    entries))
+
+;;; RecSys v2: row spans, dedup bag/index width, interaction pair bounds and Adagrad lane ownership.
+
+;; Asserts needle occurs exactly n times in the named kernel body.
+(def- count-is! ((kernel str) (body str) (needle str) (n i64)) -> bool
+  (let ((got (count-occ body needle 0 0)))
+    (check! (cat kernel ": expected " (str n) " '" needle "', got " (str got)) (fx= got n))))
+
+;; Asserts every needle occurs at least once in the named kernel body.
+(def- has-all! ((kernel str) (body str) (needles (list str))) -> bool
+  (if (null needles)
+    t
+    (let ((_c (check! (cat kernel ": missing '" (car needles) "'") (s/contains body (car needles)))))
+      (has-all! kernel body (cdr needles)))))
+
+;; Asserts no needle occurs in the named kernel body (the pre-fix instruction forms).
+(def- lacks-all! ((kernel str) (body str) (needles (list str))) -> bool
+  (if (null needles)
+    t
+    (let ((_c (check! (cat kernel ": still has '" (car needles) "'") (not (s/contains body (car needles))))))
+      (lacks-all! kernel body (cdr needles)))))
+
+;; MED-1: every guarded TBE kernel must bound row_off <= next_off <= total_rows and zero the span
+;; otherwise, so row_offs = [5, 4] cannot underflow the per-table row count to 2^64-1.
+(def- check-row-offs-guard! ((ptx str) (names (list str))) -> bool
+  (if (null names)
+    t
+    (let* ((kernel (car names))
+           (body (kernel-body ptx kernel))
+           (p1 (string-find body "setp.le.u64 " 0))
+           (p2 (if (fx>= p1 0) (string-find body "setp.le.u64 " (fx+ p1 12)) -1))
+           (pa (if (fx>= p2 0) (string-find body "and.pred " p2) -1))
+           (ps (if (fx>= pa 0) (string-find body "selp.u64 " pa) -1))
+           (se (if (fx>= ps 0) (string-find body ";" ps) -1))
+           (sln (if (fx> se ps) (sub body ps se) "")))
+      (check! (cat kernel ": missing two setp.le.u64 -> and.pred -> selp.u64 zero-span guard")
+             (and (fx>= p1 0) (fx> p2 p1) (fx> pa p2) (fx> ps pa)
+                  (s/contains body "sub.u64 ") (s/contains sln ", 0, ")))
+      (check-row-offs-guard! ptx (cdr names)))))
+
+;; Finds the last occurrence of needle in s strictly before limit (or -1 if none).
+(def- last-find-before ((s str) (needle str) (pos i64) (limit i64) (best i64)) -> i64
+  (let ((i (string-find s needle pos)))
+    (if (or (fx< i 0) (fx>= i limit))
+      best
+      (last-find-before s needle (fx+ i (len needle)) limit i))))
+
+;; Extracts destination register of `<pfx><dst>, <rhs>;` starting at or after pos (or "" if missing).
+(def- dst-of-inst ((s str) (pfx str) (rhs str) (pos i64)) -> str
+  (let ((i (string-find s pfx pos)))
+    (if (fx< i 0)
+      ""
+      (let* ((ds (fx+ i (len pfx)))
+             (cm (string-find s "," ds))
+             (se (if (fx> cm ds) (string-find s ";" cm) -1)))
+        (if (and (fx> se cm) (equal (s/trim (sub s (fx+ cm 1) se)) rhs))
+          (s/trim (sub s ds cm))
+          (dst-of-inst s pfx rhs ds))))))
+
+;; Extracts the s32 register holding %tid.x (following mov.u32 -> mov.b32 -> mov.s32).
+(def- extract-tid-s32-reg ((body str)) -> str
+  (let* ((u0 (dst-of-inst body "mov.u32 " "%tid.x" 0))
+         (p0 (if (fx> (len u0) 0) (string-find body (cat "mov.u32 " u0 ", %tid.x;") 0) -1))
+         (t0 (if (fx>= p0 0) (dst-of-inst body "mov.b32 " u0 p0) ""))
+         (p1 (if (fx> (len t0) 0) (string-find body (cat "mov.b32 " t0 ", " u0 ";") p0) -1)))
+    (if (fx>= p1 0) (dst-of-inst body "mov.s32 " t0 p1) "")))
+
+;; Extracts destination register of `<pfx><dst>, <rhs>;` where <rhs> starts with sub-pfx (mode 'pfx) or ends with sub-sfx (mode 'sfx).
+(def- dst-of-inst-match ((s str) (pfx str) (mode sym) (pat str) (pos i64)) -> str
+  (let ((i (string-find s pfx pos)))
+    (if (fx< i 0)
+      ""
+      (let* ((ds (fx+ i (len pfx)))
+             (cm (string-find s "," ds))
+             (se (if (fx> cm ds) (string-find s ";" cm) -1))
+             (rhs (if (fx> se cm) (s/trim (sub s (fx+ cm 1) se)) "")))
+        (if (and (fx> se cm)
+                 (if (eq mode 'pfx) (s/starts-with rhs pat) (s/ends-with rhs pat)))
+          (s/trim (sub s ds cm))
+          (dst-of-inst-match s pfx mode pat ds))))))
+
+;; Extracts the value operand of `st.global.f32 [<addr>], <val>;` starting at ps.
+(def- st-global-val ((body str) (ps i64)) -> str
+  (let* ((cm (string-find body "," ps))
+         (se (if (fx> cm ps) (string-find body ";" cm) -1)))
+    (if (fx> se cm) (s/trim (sub body (fx+ cm 1) se)) "")))
+
+;; Extracts (addr . val) from `st.shared.f32 [<addr>], <val>;` in s (or ("" . "") if missing).
+(def- st-shared-pair ((s str)) -> (pair str str)
+  (let ((i (string-find s "st.shared.f32 [" 0)))
+    (if (fx< i 0)
+      (cons "" "")
+      (let* ((rb (string-find s "]" (fx+ i 15)))
+             (cm (if (fx> rb 0) (string-find s "," rb) -1))
+             (se (if (fx> cm rb) (string-find s ";" cm) -1)))
+        (if (fx> se cm)
+          (cons (s/trim (sub s (fx+ i 15) rb)) (s/trim (sub s (fx+ cm 1) se)))
+          (cons "" ""))))))
+
+;; Traces the guarded Adagrad step `-lr / (sqrt(gval) + eps)` inside post-st, returning the neg.f32 destination register.
+(def- guarded-step-reg ((post-st str) (gval str)) -> str
+  (let* ((sq (if (fx> (len gval) 0) (dst-of-inst post-st "sqrt.rn.f32 " gval 0) ""))
+         (ad (if (fx> (len sq) 0) (dst-of-inst-match post-st "add.rn.f32 " 'pfx (cat sq ", ") 0) ""))
+         (dv (if (fx> (len ad) 0) (dst-of-inst-match post-st "div.rn.f32 " 'sfx (cat ", " ad) 0) "")))
+    (if (fx> (len dv) 0) (dst-of-inst post-st "neg.f32 " dv 0) "")))
+
+;; True iff tail contains a `ld.shared.f32 <dst>, [<sa>];` instruction.
+(def- has-ld-shared-addr-p ((tail str) (sa str) (pos i64)) -> bool
+  (let ((i (string-find tail "ld.shared.f32 " pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((cm (string-find tail "," (fx+ i 14)))
+             (se (if (fx> cm 0) (string-find tail ";" cm) -1)))
+        (if (and (fx> se cm) (equal (s/trim (sub tail (fx+ cm 1) se)) (cat "[" sa "]")))
+          t
+          (has-ld-shared-addr-p tail sa (fx+ i 14)))))))
+
+;; True iff lane-op in prefix (before shfl) is literal "0" or last assigned via `mov.u32 <lane-op>, 0;`.
+(def- lane-zero-p ((prefix str) (lane-op str)) -> bool
+  (if (equal lane-op "0")
+    t
+    (let* ((pat (cat "mov.u32 " lane-op ", "))
+           (i (last-find-before prefix pat 0 (len prefix) -1))
+           (se (if (fx>= i 0) (string-find prefix ";" i) -1)))
+      (and (fx> se (fx+ i (len pat)))
+           (equal (s/trim (sub prefix (fx+ i (len pat)) se)) "0")))))
+
+;; True iff tail broadcasts step-reg sr from lane 0 via `mov.b32 <br>, <sr>; ... shfl.sync.idx.b32 <d>, <br>, <lane0>, ...;`.
+(def- has-shfl-lane0-bcast-p ((tail str) (sr str)) -> bool
+  (let* ((si (string-find tail "shfl.sync.idx.b32 " 0))
+         (se (if (fx>= si 0) (string-find tail ";" si) -1)))
+    (if (or (fx< si 0) (fx<= se (fx+ si 18)))
+      nil
+      (let* ((pre (sub tail 0 si))
+             (ops (s/split-char (sub tail (fx+ si 18) se) 44)))
+        (if (fx< (len ops) 5)
+          nil
+          (let* ((src-op (s/trim (nth 1 ops)))
+                 (lane-op (s/trim (nth 2 ops)))
+                 (mv-i (last-find-before pre (cat "mov.b32 " src-op ", ") 0 (len pre) -1))
+                 (mv-e (if (fx>= mv-i 0) (string-find pre ";" mv-i) -1))
+                 (mv-rhs (if (fx> mv-e mv-i)
+                           (s/trim (sub pre (fx+ mv-i (len (cat "mov.b32 " src-op ", "))) mv-e))
+                           "")))
+            (and (equal mv-rhs sr) (lane-zero-p pre lane-op))))))))
+
+;; True iff body guards its single st.global.f32 directly inside `setp.eq.s32 <p>, <tid-reg>, 0; @!<p> bra <lbl>; ... <lbl>:`
+;; where <tid-reg> is the %tid.x s32 register, the guarded step is derived from the stored row_acc value, and the
+;; post-label broadcast (ld.shared.f32 from [<sa>] or shfl.sync.idx.b32 from lane 0) consumes that exact step value.
+(def- adagrad-lane0-guard-p ((body str) (bcast-op str)) -> bool
+  (let* ((ps (string-find body "st.global.f32 " 0))
+         (gval (if (fx>= ps 0) (st-global-val body ps) ""))
+         (tid-r (extract-tid-s32-reg body))
+         (eq-i (if (fx>= ps 0) (last-find-before body "setp.eq.s32 " 0 ps -1) -1))
+         (eq-e (if (fx>= eq-i 0) (string-find body ";" eq-i) -1))
+         (eq-ln (if (fx> eq-e eq-i) (sub body eq-i eq-e) ""))
+         (cm (if (fx>= eq-i 0) (string-find body "," (fx+ eq-i 12)) -1))
+         (pred (if (fx> cm (fx+ eq-i 12)) (s/trim (sub body (fx+ eq-i 12) cm)) ""))
+         (tid-ok (and (fx> (len tid-r) 0) (fx> (len pred) 0)
+                      (equal eq-ln (cat "setp.eq.s32 " pred ", " tid-r ", 0"))))
+         (bra-pfx (cat "@!" pred " bra "))
+         (br-i (if tid-ok (string-find body bra-pfx eq-e) -1))
+         (br-e (if (and (fx>= br-i 0) (fx< br-i ps)) (string-find body ";" br-i) -1))
+         (lbl (if (fx> br-e (fx+ br-i (len bra-pfx))) (s/trim (sub body (fx+ br-i (len bra-pfx)) br-e)) ""))
+         (lbl-i (if (fx> (len lbl) 0) (string-find body (cat lbl ":") ps) -1))
+         (post-st (if (and (fx>= ps 0) (fx> lbl-i ps)) (sub body ps lbl-i) ""))
+         (tail (if (fx> lbl-i ps) (sub body lbl-i (len body)) ""))
+         (ng (guarded-step-reg post-st gval))
+         (bcast-ok
+           (cond
+             ((fx= (len ng) 0) nil)
+             ((equal bcast-op "ld.shared.f32 ")
+              (let* ((sp (st-shared-pair post-st)) (sa (car sp)) (sv (cdr sp)))
+                (and (fx> (len sa) 0) (equal sv ng) (has-ld-shared-addr-p tail sa 0))))
+             (t
+              (let ((sr (dst-of-inst post-st "mov.f32 " ng 0)))
+                (and (fx> (len sr) 0) (has-shfl-lane0-bcast-p tail sr)))))))
+    (and tid-ok (fx>= br-i 0) (fx< br-i ps) (fx> lbl-i ps) bcast-ok)))
+
+;; Packs a list of i64 words into a pvec for ml.simt_sim.
+(def- list-to-pvec ((xs (list i64)) (pv any)) -> any
+  (if (null xs) pv (list-to-pvec (cdr xs) (pvec-push pv (car xs)))))
+
+;; Lowers `ld.shared.v4.f32 {r0, r1, r2, r3}, [addr];` to 4 scalar ld.shared.f32 lines for ml.ptx_interp.
+(def- lower-ld-shared-v4-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines)) (tl (s/trim ln)))
+      (if (s/starts-with tl "ld.shared.v4.f32 {")
+        (let* ((cb (string-find tl "}" 18))
+               (lb (string-find tl "[" cb))
+               (rb (string-find tl "]" lb))
+               (rs (s/split-char (sub tl 18 cb) 44))
+               (ad (s/trim (sub tl (fx+ lb 1) rb)))
+               (e0 (cat "ld.shared.f32 " (s/trim (nth 0 rs)) ", [" ad "];"))
+               (e1 (cat "ld.shared.f32 " (s/trim (nth 1 rs)) ", [" ad "+4];"))
+               (e2 (cat "ld.shared.f32 " (s/trim (nth 2 rs)) ", [" ad "+8];"))
+               (e3 (cat "ld.shared.f32 " (s/trim (nth 3 rs)) ", [" ad "+12];")))
+          (lower-ld-shared-v4-lines (cdr lines) (cons e3 (cons e2 (cons e1 (cons e0 acc))))))
+        (lower-ld-shared-v4-lines (cdr lines) (cons ln acc))))))
+
+;; Extracts one entry from ptx and rewrites pointer params + interp synonyms for ml.ptx_interp.
+(def- wrap-v2-entry ((ptx str) (kn str) (ptrs (list str)) (maxntid str)) -> str
+  (let* ((sig (cat ".visible .entry " kn "("))
+         (i0 (string-find ptx sig 0))
+         (p0 (if (fx>= i0 0) (fx+ i0 (len sig)) (error (cat "missing entry " kn))))
+         (p1 (string-find ptx ")" p0))
+         (b0 (fx+ (string-find ptx "{" p1) 1))
+         (b1 (string-find ptx "\n}\n" b0))
+         (raw-ps (s/split-lines (s/trim (sub ptx p0 p1))))
+         (body0 (s/replace-all (s/replace-all (sub ptx b0 b1) "shr.b32 " "shr.u32 ") "shr.b64 " "shr.u64 "))
+         (body1 (string-join (lower-ld-shared-v4-lines (s/split-lines (rewrite-v2-body body0 ptrs)) nil) "\n"))
+         (r-ps (rewrite-v2-params raw-ps ptrs nil)))
+    (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry " kn "(\n"
+         (string-join r-ps ",\n") "\n)\n.maxntid " maxntid "\n{\n" body1 "\n}\n")))
+
+;; Rewrites pointer .param lines into (_ptr, _len) pairs for ml.ptx_interp.
+(def- rewrite-v2-params ((lines (list str)) (ptrs (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (s/trim (car lines)))
+           (clean (if (s/ends-with ln ",") (sub ln 0 (fx- (len ln) 1)) ln))
+           (sp (last-find-before clean " " 0 (len clean) -1))
+           (nm (if (fx>= sp 0) (sub clean (fx+ sp 1) (len clean)) "")))
+      (if (member nm ptrs)
+        (rewrite-v2-params (cdr lines) ptrs
+          (cons (cat ".param .u64 " nm "_len") (cons (cat ".param .u64 " nm "_ptr") acc)))
+        (rewrite-v2-params (cdr lines) ptrs (cons clean acc))))))
+
+;; Rewrites [p_<nm>] param loads to [p_<nm>_ptr] for pointer parameters.
+(def- rewrite-v2-body ((body str) (ptrs (list str))) -> str
+  (if (null ptrs)
+    body
+    (rewrite-v2-body (s/replace-all body (cat "[" (car ptrs) "]") (cat "[" (car ptrs) "_ptr]")) (cdr ptrs))))
+
+;; Executes real shipped RT_CUDA_RECSYS_V2_PTX kernels on ml.ptx_interp to verify R10 MED-1, MED-2, and HIGH-1 guards.
+(def- test-v2-r10-interp! ((ptx str)) -> bool
+  ;; MED-1: alien_v2_tbe_fwd_bf16_scalar with non-monotonic row_offs=[5,4] zeros span (out=0) vs monotonic [2,5] (out=1.0 BF16).
+  (let* ((tbe-ptx (wrap-v2-entry ptx "alien_v2_tbe_fwd_bf16_scalar"
+                    '("p_tables" "p_row_offs" "p_indices" "p_offsets" "p_out") "32, 1, 1"))
+         (tbl (sim/make-simbuf 1 'i32 (list-to-pvec '(1065369472 1065369472 1065369472 1065369472 1065369472 1065369472) (pvec-empty))))
+         (ro-bad (sim/make-simbuf 2 'i32 (list-to-pvec '(5 0 4 0) (pvec-empty))))
+         (ro-ok (sim/make-simbuf 2 'i32 (list-to-pvec '(2 0 5 0) (pvec-empty))))
+         (idx (sim/make-simbuf 3 'i32 (list-to-pvec '(0 0) (pvec-empty))))
+         (off (sim/make-simbuf 4 'i32 (list-to-pvec '(0 1 1) (pvec-empty))))
+         (mk-args (lambda ((ro any))
+                    (list (sim/sim-arg-slice 'i32 tbl) (sim/sim-arg-slice 'i32 ro)
+                          (sim/sim-arg-slice 'i32 idx) (sim/sim-arg-slice 'i32 off)
+                          (sim/sim-arg-slice 'i32 (sim/make-simbuf 5 'i32 (list-to-pvec '(0 0 0 0) (pvec-empty))))
+                          (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 2)
+                          (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 0) (sim/sim-arg-scalar 'i32 0)
+                          (sim/sim-arg-scalar 'i64 10) (sim/sim-arg-scalar 'i32 2))))
+         (r-bad (pi/ptx-launch tbe-ptx '(1 1 1) '(2 1 1) (funcall mk-args ro-bad) 40000))
+         (r-ok (pi/ptx-launch tbe-ptx '(1 1 1) '(2 1 1) (funcall mk-args ro-ok) 40000))
+         (_m1 (check! (cat "R10 MED-1 SIMT non-monotonic row_offs=[5,4] zeros output: " (format-sexp r-bad))
+                     (and (eq (car r-bad) 'ok) (fx= (nth 0 (sim/buf-i32-to-list (map-get (nth 1 (cdr r-bad)) "out"))) 0))))
+         (_m1b (check! (cat "R10 MED-1 SIMT monotonic row_offs=[2,5] reads 1.0 BF16: " (format-sexp r-ok))
+                      (and (eq (car r-ok) 'ok) (fx= (nth 0 (sim/buf-i32-to-list (map-get (nth 1 (cdr r-ok)) "out"))) 1065369472))))
+         ;; MED-2: alien_v2_dlrm_interact_fwd_bf16 skips pair_i=99 >= F=2 while computing valid pair (0,1)=5.0 BF16 (0x40A0).
+         (int-ptx (wrap-v2-entry ptx "alien_v2_dlrm_interact_fwd_bf16"
+                    '("p_all_f" "p_pair_i" "p_pair_j" "p_out") "32, 1, 1"))
+         (af (sim/make-simbuf 11 'i32 (list-to-pvec '(1065369472 1077952512) (pvec-empty))))
+         (pi-b (sim/make-simbuf 12 'i32 (list-to-pvec '(0 99) (pvec-empty))))
+         (pj-b (sim/make-simbuf 13 'i32 (list-to-pvec '(1 0) (pvec-empty))))
+         (r-int (pi/ptx-launch int-ptx '(1 1 1) '(4 1 1)
+                  (list (sim/sim-arg-slice 'i32 af) (sim/sim-arg-slice 'i32 pi-b)
+                        (sim/sim-arg-slice 'i32 pj-b)
+                        (sim/sim-arg-slice 'i32 (sim/make-simbuf 14 'i32 (list-to-pvec '(0 0) (pvec-empty))))
+                        (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 2)
+                        (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 2)) 40000))
+         (i-out (if (eq (car r-int) 'ok) (sim/buf-i32-to-list (map-get (nth 1 (cdr r-int)) "out")) nil))
+         (_m2 (check! (cat "R10 MED-2 SIMT valid pair=5.0 (0x40A0) and OOB pair_i=99 skipped (0): " (format-sexp r-int))
+                     (and (eq (car r-int) 'ok) (fx= (nth 0 i-out) 1065369472) (fx= (nth 1 i-out) 16544))))
+         ;; HIGH-1: alien_v2_tbe_dedup_lookup at INT32_MAX (offsets=[2147483647,2147483647], nnz_cap=2147483647, block=16)
+         ;; puts k = cl_start + tid.x = 2147483648..2147483662 (> 2^31-1): s32 add would wrap negative & OOB-load indices; u64 exits cleanly.
+         ;; Also checks R11 Trigger A (offsets=[2147483640,4], nnz_cap=4).
+         (dd-ptx (wrap-v2-entry ptx "alien_v2_tbe_dedup_lookup"
+                   '("p_row_offs" "p_indices" "p_offsets" "p_ht_keys" "p_ht_slots" "p_nnz_slot") "16, 1, 1"))
+         (dd-ro (sim/make-simbuf 21 'i32 (list-to-pvec '(0 0) (pvec-empty))))
+         (dd-ix (sim/make-simbuf 22 'i32 (list-to-pvec '(0 1 2 3) (pvec-empty))))
+         (dd-of-hi (sim/make-simbuf 23 'i32 (list-to-pvec '(2147483647 2147483647) (pvec-empty))))
+         (dd-of-lo (sim/make-simbuf 27 'i32 (list-to-pvec '(2147483640 4) (pvec-empty))))
+         (dd-hk (sim/make-simbuf 24 'i32 (list-to-pvec '(-1 -1 -1 -1 -1 -1 -1 -1) (pvec-empty))))
+         (dd-hs (sim/make-simbuf 25 'i32 (list-to-pvec '(0 0 0 0) (pvec-empty))))
+         (mk-dd (lambda ((ofb any) (cap i64) (ns-id i64))
+                  (pi/ptx-launch dd-ptx '(1 1 1) '(16 1 1)
+                    (list (sim/sim-arg-slice 'i32 dd-ro) (sim/sim-arg-slice 'i32 dd-ix)
+                          (sim/sim-arg-slice 'i32 ofb) (sim/sim-arg-slice 'i32 dd-hk)
+                          (sim/sim-arg-slice 'i32 dd-hs)
+                          (sim/sim-arg-slice 'i32 (sim/make-simbuf ns-id 'i32 (list-to-pvec '(-99 -99 -99 -99) (pvec-empty))))
+                          (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 3)
+                          (sim/sim-arg-scalar 'i64 10) (sim/sim-arg-scalar 'i32 cap)) 40000)))
+         (r-dd-hi (funcall mk-dd dd-of-hi 2147483647 26))
+         (r-dd-lo (funcall mk-dd dd-of-lo 4 28))
+         (_h1a (check! (cat "R10 HIGH-1 SIMT k=2^31-1+tid.x (>2^31-1) stays u64 without s32 wrap OOB: " (format-sexp r-dd-hi))
+                      (and (eq (car r-dd-hi) 'ok)
+                           (equal (sim/buf-i32-to-list (map-get (nth 1 (cdr r-dd-hi)) "nnz_slot")) '(-99 -99 -99 -99)))))
+         (_h1b (check! (cat "R10 HIGH-1 SIMT Trigger A offsets=[2147483640,4] nnz_cap=4 clamped cleanly: " (format-sexp r-dd-lo))
+                      (and (eq (car r-dd-lo) 'ok)
+                           (equal (sim/buf-i32-to-list (map-get (nth 1 (cdr r-dd-lo)) "nnz_slot")) '(-99 -99 -99 -99))))))
+    t))
+
+;; Pin the RecSys v2 device guards instruction by instruction and exercise them in the PTX simulator.
+(def- test-v2-device-guards! ((ptx str)) -> bool
+  (check-row-offs-guard! ptx (list "alien_v2_tbe_fwd_bf16_vec" "alien_v2_tbe_fwd_bf16_scalar"
+                                   "alien_v2_tbe_fwd_f16_vec" "alien_v2_tbe_fwd_f16_scalar"
+                                   "alien_v2_tbe_dedup_insert" "alien_v2_tbe_dedup_lookup"))
+  ;; HIGH-1: both dedup kernels clamp 0 <= start <= end <= nnz in u64 and walk k as u64, so neither
+  ;; start + tid.x nor k + ntid.x can wrap into a negative 32-bit index.
+  (let ((insert (kernel-body ptx "alien_v2_tbe_dedup_insert"))
+        (lookup (kernel-body ptx "alien_v2_tbe_dedup_lookup")))
+    (count-is! "alien_v2_tbe_dedup_insert" insert "min.u64" 2)
+    (count-is! "alien_v2_tbe_dedup_lookup" lookup "min.u64" 2)
+    (count-is! "alien_v2_tbe_dedup_insert" insert "max.s32 " 2)
+    (count-is! "alien_v2_tbe_dedup_lookup" lookup "max.s32 " 2)
+    (has-all! "alien_v2_tbe_dedup_insert" insert (list "cvt.u64.s32 " "setp.lt.u64 " "add.u64 "))
+    (has-all! "alien_v2_tbe_dedup_lookup" lookup (list "cvt.u64.s32 " "setp.lt.u64 " "add.u64 "))
+    (lacks-all! "alien_v2_tbe_dedup_insert" insert (list "min.s32 "))
+    (lacks-all! "alien_v2_tbe_dedup_lookup" lookup (list "min.s32 ")))
+  ;; MED-2: pair_i / pair_j are bounds-checked against F on both interaction-forward paths, and
+  ;; ADAM_STEP_BF16 walks its elements with a 64-bit grid-stride index.
+  (let ((fwd (kernel-body ptx "alien_v2_dlrm_interact_fwd_bf16"))
+        (adam (kernel-body ptx "alien_v2_adam_step_bf16")))
+    (count-is! "alien_v2_dlrm_interact_fwd_bf16" fwd "setp.lt.u32 " 4)
+    (has-all! "alien_v2_dlrm_interact_fwd_bf16" fwd (list "and.pred "))
+    (count-is! "alien_v2_adam_step_bf16" adam "mul.wide.u32 " 2)
+    (has-all! "alien_v2_adam_step_bf16" adam (list "setp.ge.u64 " "setp.lt.u64 "))
+    (lacks-all! "alien_v2_adam_step_bf16" adam (list "mad.lo.u32")))
+  ;; LOW-1: exactly one thread (or lane) reads, updates and stores row_acc[row] inside an explicit
+  ;; setp.eq.s32 <p>, <tid>, 0; @!<p> bra <lbl>; ... st.global.f32 ... <lbl>: block followed by broadcast.
+  (let* ((bf16 (kernel-body ptx "alien_v2_tbe_adagrad_apply_bf16"))
+         (f16 (kernel-body ptx "alien_v2_tbe_adagrad_apply_f16"))
+         (vec (kernel-body ptx "alien_v2_tbe_adagrad_apply_bf16_vec"))
+         (bad-inv (s/replace-all bf16 "@!%tp0 bra L_6;" "@%tp0 bra L_6;"))
+         (bad-tid (s/replace-all bf16 "setp.eq.s32 %tp0, %vr3, 0;" "setp.eq.s32 %tp0, %vr0, 0;"))
+         (bad-shfl (s/replace-all vec "mov.b32 %trb1, %vf5;" "mov.b32 %trb1, %vf9;"))
+         (bad-lane (s/replace-all vec "mov.u32 %tru0, 0;" "mov.u32 %tru0, 1;"))
+         (bad-smem (s/replace-all bf16 "ld.shared.f32 %tf0, [%vru3];" "ld.shared.f32 %tf0, [%vru9];"))
+         (bad-sval (s/replace-all bf16 "st.shared.f32 [%vru3], %tf3;" "st.shared.f32 [%vru3], %vf0;")))
+    (count-is! "alien_v2_tbe_adagrad_apply_bf16" bf16 "st.global.f32" 1)
+    (count-is! "alien_v2_tbe_adagrad_apply_f16" f16 "st.global.f32" 1)
+    (count-is! "alien_v2_tbe_adagrad_apply_bf16_vec" vec "st.global.f32" 1)
+    (check! "alien_v2_tbe_adagrad_apply_bf16: lane-0 setp.eq.s32/bra directly guards st.global.f32 + smem broadcast"
+           (and (s/contains bf16 ".shared .align 4 .b8 s_step[4];") (s/contains bf16 "bar.sync 0;")
+                (adagrad-lane0-guard-p bf16 "ld.shared.f32 ")))
+    (check! "alien_v2_tbe_adagrad_apply_f16: lane-0 setp.eq.s32/bra directly guards st.global.f32 + smem broadcast"
+           (and (s/contains f16 ".shared .align 4 .b8 s_step[4];") (s/contains f16 "bar.sync 0;")
+                (adagrad-lane0-guard-p f16 "ld.shared.f32 ")))
+    (check! "alien_v2_tbe_adagrad_apply_bf16_vec: lane-0 setp.eq.s32/bra directly guards st.global.f32 + shfl broadcast"
+           (adagrad-lane0-guard-p vec "shfl.sync.idx.b32 "))
+    (check! "adagrad-lane0-guard-p rejects inverted lane-0 guard polarity"
+           (not (adagrad-lane0-guard-p bad-inv "ld.shared.f32 ")))
+    (check! "adagrad-lane0-guard-p rejects setp.eq.s32 on non-%tid.x register"
+           (not (adagrad-lane0-guard-p bad-tid "ld.shared.f32 ")))
+    (check! "adagrad-lane0-guard-p rejects untied shfl broadcast source register"
+           (not (adagrad-lane0-guard-p bad-shfl "shfl.sync.idx.b32 ")))
+    (check! "adagrad-lane0-guard-p rejects non-zero shfl lane index"
+           (not (adagrad-lane0-guard-p bad-lane "shfl.sync.idx.b32 ")))
+    (check! "adagrad-lane0-guard-p rejects untied smem broadcast address register"
+           (not (adagrad-lane0-guard-p bad-smem "ld.shared.f32 ")))
+    (check! "adagrad-lane0-guard-p rejects st.shared storing unrelated value (e.g. lr %vf0)"
+           (not (adagrad-lane0-guard-p bad-sval "ld.shared.f32 "))))
+  (test-v2-r10-interp! ptx))
+
+;; Check RecSys v2 emission before running the edge cases on the PTX simulator.
+(def- check-recsys! () -> i64
+  (let ((ptx (rec/emit-recsys-v2-ptx)))
+    (test-v2-device-guards! ptx)
+    (check-module! "RecSys v2" ptx "sm_80" 26 cg/verify-cabi-ptx)))
+
+;; Pin launcher-visible entry contracts (parameters and distinguishing instructions) to a single entry.
+(def- check-entry! ((ptx str) (name str) (needles (list str))) -> bool
+  (has-all! name (kernel-body ptx name) needles))
+
+;; Pin all three DW Stream entries, including the wide IDs and the UHM zero-padding path.
+(def- check-dw-stream! () -> i64
+  (let ((ptx (dw/emit-dw-stream-ptx)))
+    (check-entry! ptx "dw_stream_dense_preproc_bf16"
+      '(".maxntid 256, 1, 1" ".param .s64 p_x_n" "cvt.rn.bf16.f32 " "st.global.u16 "))
+    (check-entry! ptx "dw_stream_jagged_hash_mod"
+      '(".maxntid 256, 1, 1" ".param .u32 p_wide" "ld.global.u32 " "ld.global.u64 " "rem.u64 " "st.global.u64 "))
+    (check-entry! ptx "dw_stream_uhm_trunc_pad"
+      '(".maxntid 256, 1, 1" ".param .s64 p_maxlen" "min.u64 " "ld.global.u64 " "st.global.u64 "))
+    (check-module! "DW Stream" ptx "sm_80" 3 cg/verify-cabi-ptx)))
+
+;; Pin both Hopper SoC packs and the FA3 NaN/TMA contract formerly checked on the loaded module.
+(def- check-hopper-soc! () -> i64
+  (let ((rms (hs/hopper-soc-rms-ptx))
+        (ptx (hs/hopper-soc-sm90a-ptx)))
+    ;; The bundled FA3 uses its own cluster protocol; use the ISA/structure check, not the CABI async CFG model.
+    (check-entry! rms "alien_hopper_res_rmsnorm_bf16_d8192" '(".maxntid 512, 1, 1" "st.global.cs.v4.u32 "))
+    (check-entry! rms "alien_hopper_res_rmsnorm_bf16_gen" '(".maxntid 256, 1, 1" "st.global.cs.v4.u32 "))
+    (check-entry! ptx "alien_hopper_ggemm_bf16_c1" '(".f32.bf16.bf16" "wgmma.commit_group.sync.aligned;"))
+    (check-entry! ptx "alien_hopper_ggemm_fp8_c1" '(".f32.e4m3.e4m3" "wgmma.commit_group.sync.aligned;"))
+    (let ((bf16 (kernel-body ptx "alien_hopper_fa3_bf16_s2q2"))
+          (fp8 (kernel-body ptx "alien_hopper_fa3_fp8_bc128")))
+      (let ((ops '("min.NaN.f32 " "max.NaN.f32 "
+                   "cp.async.bulk.tensor.4d.shared::cluster.global" "cp.async.bulk.tensor.4d.global.shared::cta")))
+        (has-all! "Hopper BF16 FA3" bf16 (cons ".f32.bf16.bf16" ops))
+        (has-all! "Hopper FP8 FA3" fp8 (cons ".f32.e4m3.e4m3" ops)))
+      (lacks-all! "Hopper SoC NaN propagation" ptx '("min.f32 " "max.f32 ")))
+    (fx+ (check-module! "Hopper SoC RMSNorm" rms "sm_90a" 2 cg/verify-cabi-ptx) (check-module! "Hopper SoC grouped GEMM and FA3" ptx "sm_90a" 4 cg/verify-cabi-ptx-isa))))
+
+;; Protect deterministic variants against replacement by an atomic accumulation path.
+(def- check-nonatomic! ((label str) (ptx str)) -> bool
+  (lacks-all! label ptx '("atom.global." "red.global.")))
+
+;; Cover the attention variants used by the trace suite, independently of host dispatch.
+(def- check-flash! () -> i64
+  (let ((ptx (fa/emit-flash-attn-ptx))
+        (splitk (fa/emit-flash-splitk-ptx))
+        (gqa (fa/emit-flash-tc-gqa8-ptx))
+        (bf16 (b128/emit-flash-b128-bf16-ptx))
+        (fp8 (b128/emit-flash-b128-fp8-ptx))
+        (det (fd/emit-flash-det-ptx)))
+    (check-entry! ptx "flash_train_bwd_bf16_bshd_d128"
+      '(".param .u64 p_delta" ".param .u64 p_dv" "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" "st.global.v2.f32 "))
+    (check-entry! splitk "flash_decode_splitk_reduce_bf16_d128_g4"
+      '(".param .u32 p_ns" ".param .u64 p_lse" "ld.global.nc.f32 " "st.global.u16 "))
+    (check-entry! bf16 "flash_fwd_bf16_b128_bshd_d128"
+      '(".maxntid 256, 1, 1" ".param .u64 p_LSE" "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
+    (check-entry! fp8 "flash_fwd_fp8_b128_d128"
+      '(".param .u64 p_Vt" ".param .f32 p_v_scale" "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"))
+    (check-entry! det "flash_det_kv_bf16_bshd_d128"
+      '(".param .u64 p_dk" ".param .u64 p_dv" "st.global.v2.f32 "))
+    (check-nonatomic! "FlashAttention deterministic" det)
+    (check-gqa8-lse-pin! gqa)
+    (fx+ (check-module! "FlashAttention" ptx "sm_80" 37 cg/verify-cabi-ptx) (fx+ (check-module! "FlashAttention split-K" splitk "sm_80" 12 cg/verify-cabi-ptx) (fx+ (check-module! "FlashAttention GQA8/GQA16" gqa "sm_80" 3 cg/verify-cabi-ptx) (fx+ (check-module! "FlashAttention B128 BF16" bf16 "sm_80" 4 cg/verify-cabi-ptx) (fx+ (check-module! "FlashAttention B128 FP8" fp8 "sm_89" 2 cg/verify-cabi-ptx) (check-module! "FlashAttention deterministic" det "sm_80" 9 cg/verify-cabi-ptx))))))))
+
+;; Cover the fast XFORM entry and the separate deterministic embedding-gradient module.
+(def- check-xform! () -> i64
+  (let ((ptx (xf/emit-xform-ops-ptx))
+        (det (xf/emit-xform-ops-det-ptx)))
+    (check-entry! ptx "alien_xf_fast"
+      '(".param .u32 p_mode" ".maxntid 1024, 1, 1" ".maxnreg 40" "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
+    (check-entry! det "alien_xf_embed_bwd_det"
+      '(".param .s32 p_ids_ld" ".maxntid 128, 1, 1" "bar.sync " "st.global.f32 "))
+    (check-nonatomic! "XFORM deterministic embedding gradient" det)
+    (fx+ (check-module! "XFORM" ptx "sm_80" 34 cg/verify-cabi-ptx) (check-module! "XFORM deterministic" det "sm_80" 1 cg/verify-cabi-ptx))))
+
+;;; SwishLN: guarded Newton-Raphson refinement on both architecture variants.
+
+;; Extracts the trimmed token between start and first occurrence of sep (or "" if missing).
+(def- tok-until ((s str) (start i64) (sep str)) -> str
+  (let ((j (string-find s sep start)))
+    (if (fx> j start) (s/trim (sub s start j)) "")))
+
+;; Extracts the second comma-separated operand from a PTX instruction line (between ',' and ';').
+(def- second-op ((ln str)) -> str
+  (let* ((c1 (string-find ln "," 0))
+         (se (if (fx>= c1 0) (string-find ln ";" c1) -1)))
+    (if (fx> se (fx+ c1 1)) (s/trim (sub ln (fx+ c1 1) se)) "")))
+
+;; Extracts destination register of `<op> <dst>, <rhs>;` in s starting at pos (or "" if missing).
+(def- inst-dst-matching ((s str) (op str) (rhs str) (pos i64)) -> str
+  (let ((i (string-find s op pos)))
+    (if (fx< i 0)
+      ""
+      (let* ((ds (fx+ i (len op)))
+             (cm (string-find s "," ds))
+             (se (if (fx> cm ds) (string-find s ";" cm) -1)))
+        (if (and (fx> se cm) (equal (s/trim (sub s (fx+ cm 1) se)) rhs))
+          (s/trim (sub s ds cm))
+          (inst-dst-matching s op rhs ds))))))
+
+;; Scans backward from idx to the start of the current PTX statement (after \n, ;,).
+(def- stmt-prefix-start ((s str) (idx i64)) -> i64
+  (if (fx<= idx 0)
+    0
+    (let ((c (byte s (fx- idx 1))))
+      (if (or (fx= c 10) (fx= c 13) (fx= c 59))
+        idx
+        (stmt-prefix-start s (fx- idx 1))))))
+
+;; True iff inst appears in guarded either unpredicated or positively predicated with @<p2> (never negated @!...).
+(def- unpred-or-pos-pred-p ((guarded str) (p2 str) (inst str) (pos i64)) -> bool
+  (let ((i (string-find guarded inst pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((st (stmt-prefix-start guarded i))
+             (pfx (s/trim (sub guarded st i))))
+        (if (or (fx= (len pfx) 0) (equal pfx (cat "@" p2)))
+          t
+          (unpred-or-pos-pred-p guarded p2 inst (fx+ i (len inst))))))))
+
+;; Verifies one rsqrt.approx.f32 window has exact predicate-tied finite (<+Inf) and non-subnormal (>=FLT_MIN)
+;; guards whose @!%p bra <lbl>; encloses unpredicated (or @%p) NR refinement consuming and updating the rsqrt result register.
+(def- nr-site-valid-p ((win str)) -> bool
+  (let* ((rs-e (string-find win ";" 0))
+         (rs-ln (if (fx> rs-e 0) (sub win 0 (fx+ rs-e 1)) ""))
+         (rs-dst (tok-until rs-ln 17 ","))
+         (ssq (second-op rs-ln))
+         (lt-i (string-find win "setp.lt.f32 " 0))
+         (pre-lt (if (fx> lt-i rs-e) (sub win rs-e lt-i) ""))
+         (mv-r (if (fx> (len rs-dst) 0) (inst-dst-matching pre-lt "mov.f32 " rs-dst 0) ""))
+         (r-reg (if (fx> (len mv-r) 0) mv-r rs-dst))
+         (p0 (if (fx>= lt-i 0) (tok-until win (fx+ lt-i 12) ",") ""))
+         (lt-ok (and (fx> (len ssq) 0) (fx> (len r-reg) 0) (fx> (len p0) 0)
+                     (fx>= (string-find win (cat "setp.lt.f32 " p0 ", " ssq ", 0f7F800000;") lt-i) 0)))
+         (ge-i (if lt-ok (string-find win "setp.ge.f32 " lt-i) -1))
+         (p1 (if (fx>= ge-i 0) (tok-until win (fx+ ge-i 12) ",") ""))
+         (ge-ok (and (fx> (len p1) 0)
+                     (fx>= (string-find win (cat "setp.ge.f32 " p1 ", " ssq ", 0f00800000;") ge-i) 0)))
+         (ap-i (if ge-ok (string-find win "and.pred " ge-i) -1))
+         (p2 (if (fx>= ap-i 0) (tok-until win (fx+ ap-i 9) ",") ""))
+         (ap-ok (and (fx> (len p2) 0)
+                     (or (fx>= (string-find win (cat "and.pred " p2 ", " p0 ", " p1 ";") ap-i) 0)
+                         (fx>= (string-find win (cat "and.pred " p2 ", " p1 ", " p0 ";") ap-i) 0))))
+         (bra-pfx (cat "@!" p2 " bra "))
+         (br-i (if ap-ok (string-find win bra-pfx ap-i) -1))
+         (lbl (if (fx>= br-i 0) (tok-until win (fx+ br-i (len bra-pfx)) ";") ""))
+         (lbl-i (if (fx> (len lbl) 0) (string-find win (cat lbl ":") br-i) -1))
+         (guarded (if (and (fx>= br-i 0) (fx> lbl-i br-i)) (sub win br-i lbl-i) ""))
+         (mh (inst-dst-matching guarded "mul.rn.f32 " (cat ssq ", 0fBF000000") 0))
+         (r2 (inst-dst-matching guarded "mul.rn.f32 " (cat r-reg ", " r-reg) 0))
+         (c15 (inst-dst-matching guarded "mov.f32 " "0f3FC00000" 0))
+         (nf (if (and (fx> (len mh) 0) (fx> (len r2) 0) (fx> (len c15) 0))
+               (let ((f1 (inst-dst-matching guarded "fma.rn.f32 " (cat mh ", " r2 ", " c15) 0)))
+                 (if (fx> (len f1) 0) f1 (inst-dst-matching guarded "fma.rn.f32 " (cat r2 ", " mh ", " c15) 0)))
+               ""))
+         (nr (if (fx> (len nf) 0)
+               (let ((n1 (inst-dst-matching guarded "mul.rn.f32 " (cat r-reg ", " nf) 0)))
+                 (if (fx> (len n1) 0) n1 (inst-dst-matching guarded "mul.rn.f32 " (cat nf ", " r-reg) 0)))
+               ""))
+         (wb-ok (and (fx> (len nr) 0)
+                     (if (equal nr r-reg)
+                       (or (unpred-or-pos-pred-p guarded p2 (cat "mul.rn.f32 " r-reg ", " r-reg ", " nf ";") 0)
+                           (unpred-or-pos-pred-p guarded p2 (cat "mul.rn.f32 " r-reg ", " nf ", " r-reg ";") 0))
+                       (unpred-or-pos-pred-p guarded p2 (cat "mov.f32 " r-reg ", " nr ";") 0)))))
+    (and lt-ok ge-ok ap-ok wb-ok)))
+
+;; Verifies that every rsqrt.approx.f32 site in raw PTX is guarded by predicate-tied finite + non-subnormal NR guards.
+(def- check-nr-sites-loop ((hdr str) (pos i64) (seen i64)) -> i64
+  (let ((i (string-find hdr "rsqrt.approx.f32 " pos)))
+    (if (fx< i 0)
+      seen
+      (let* ((hl (len hdr))
+             (end (if (fx< (fx+ i 720) hl) (fx+ i 720) hl))
+             (win (sub hdr i end)))
+        (check! (cat "SwishLN rsqrt NR site #" (str seen) " fails strict predicate-tied finite/subnormal guard check")
+                (nr-site-valid-p win))
+        (check-nr-sites-loop hdr (fx+ i 17) (fx+ seen 1))))))
+
+;; Pins finite and non-subnormal ssq guards on every SwishLN forward NR rsqrt refinement in both raw modules.
+(def- check-nr-guards! ((sm80 str) (sm89 str)) -> bool
+  (let* ((good (cat "rsqrt.approx.f32 %tf0, %vf3;\nmov.f32 %vf15, %tf0;\n"
+                    "setp.lt.f32 %tp0, %vf3, 0f7F800000;\n"
+                    "setp.ge.f32 %tp1, %vf3, 0f00800000;\nand.pred %tp2, %tp0, %tp1;\n"
+                    "@!%tp2 bra L_6;\nmul.rn.f32 %tf0, %vf3, 0fBF000000;\n"
+                    "mul.rn.f32 %tf1, %vf15, %vf15;\nmov.f32 %tf2, 0f3FC00000;\n"
+                    "fma.rn.f32 %tf3, %tf0, %tf1, %tf2;\nmul.rn.f32 %tf4, %vf15, %tf3;\n"
+                    "mov.f32 %vf15, %tf4;\nL_6:\n"))
+         (bad-inv (s/replace-all good "@!%tp2 bra L_6;" "@%tp2 bra L_6;"))
+         (bad-lbl (s/replace-all good "L_6:\n" ""))
+         (bad-pred (s/replace-all good "@!%tp2 bra L_6;" "@!%tp9 bra L_6;"))
+         (bad-reg (s/replace-all good "mul.rn.f32 %tf1, %vf15, %vf15;" "mul.rn.f32 %tf1, %vf99, %vf99;"))
+         (bad-wb (s/replace-all good "mov.f32 %vf15, %tf4;\n" ""))
+         (bad-pred-wb (s/replace-all good "mov.f32 %vf15, %tf4;" "@!%tp2 mov.f32 %vf15, %tf4;"))
+         (nr80 (check-nr-sites-loop sm80 0 0))
+         (nr89 (check-nr-sites-loop sm89 0 0)))
+    (check! "nr-site-valid-p accepts canonical guarded NR site" (nr-site-valid-p good))
+    (check! "nr-site-valid-p rejects inverted-polarity NR guard" (not (nr-site-valid-p bad-inv)))
+    (check! "nr-site-valid-p rejects missing skip-label NR guard" (not (nr-site-valid-p bad-lbl)))
+    (check! "nr-site-valid-p rejects mismatched predicate NR guard" (not (nr-site-valid-p bad-pred)))
+    (check! "nr-site-valid-p rejects NR consuming unrelated register" (not (nr-site-valid-p bad-reg)))
+    (check! "nr-site-valid-p rejects NR not updating rsqrt register" (not (nr-site-valid-p bad-wb)))
+    (check! "nr-site-valid-p rejects negated-predicate NR writeback" (not (nr-site-valid-p bad-pred-wb)))
+    (check! "SwishLN has eight guarded rsqrt sites per module" (and (fx= nr80 8) (fx= nr89 8)))
+    (count-is! "SwishLN Ampere" sm80 "rsqrt.approx" nr80)
+    (count-is! "SwishLN Ada" sm89 "rsqrt.approx" nr89)))
+
+;; Build (f 0) .. (f n-1) in order.
+(def- fp8-ints ((i i64) (n i64) (f (fn (i64) i64)) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (fp8-ints (fx+ i 1) n f (cons (funcall f i) acc))))
+
+;; Map an i64 function over a list, in order.
+(def- fp8-map ((xs (list i64)) (f (fn (i64) i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (fp8-map (cdr xs) f (cons (funcall f (car xs)) acc))))
+
+;; Reinterpret a u32 word as the signed i32 the simulator buffers hold.
+(def- fp8-s32 ((u i64)) -> i64
+  (let ((m (fxand u 4294967295))) (if (fx>= m 2147483648) (fx- m 4294967296) m)))
+
+;; Build one simulator buffer from u32 words.
+(def- fp8-simbuf ((id i64) (xs (list i64))) -> any
+  (sim/make-simbuf id 'i32 (list-to-pvec (fp8-map xs fp8-s32 nil) (pvec-empty))))
+
+;; Independent RNE satfinite reference, parameterized by the format rather than the emitter's
+;; shifts: NaN becomes 127, Inf saturates, and exact halves go to the even code.
+(def- f8-ref ((u i64) (mbits i64) (bias i64) (emax i64) (maxc i64)) -> i64
+  (let* ((sign (fxand (fx/ u 16777216) 128)) (mag (fxand u 2147483647))
+         (e32 (fxand (fx/ mag 8388608) 255)) (frac (fxand mag 8388607))
+         (emin (fx- 1 bias)) (mcnt (fxshl 1 mbits))
+         (div0 (fxshl 1 (fx- 23 mbits))) (half0 (fx/ div0 2)))
+    (cond ((fx> mag 2139095040) 127)
+          ((fx= mag 2139095040) (fx+ sign maxc))
+          ((fx= mag 0) sign)
+          (t (let ((exp (fx- e32 127)))
+               (cond ((fx> exp emax) (fx+ sign maxc))
+                     ((fx< exp (fx- emin (fx+ mbits 1))) sign)
+                     ((fx>= exp emin)
+                      (let* ((e0 (fx+ exp bias)) (m0 (fx/ frac div0)) (rem (fxand frac (fx- div0 1)))
+                             (m1 (if (or (fx> rem half0) (and (fx= rem half0) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0))
+                             (e1 (if (fx= m1 mcnt) (fx+ e0 1) e0)) (m2 (if (fx= m1 mcnt) 0 m1))
+                             (code (fx+ (fx* e1 mcnt) m2)))
+                        (fx+ sign (if (fx> code maxc) maxc code))))
+                     (t (let* ((sig (fx+ 8388608 frac))
+                               (div (fxshl 1 (fx+ (fx- 23 mbits) (fx- emin exp)))) (half (fx/ div 2))
+                               (m0 (fx/ sig div)) (rem (fxmod sig div))
+                               (m1 (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0)))
+                          (fx+ sign (fxand m1 127))))))))))
+
+;; Pin the reference itself on known boundaries, so a shared mistake cannot pass unnoticed.
+(def- check-f8-ref! () -> bool
+  (check! "E4M3 reference zeros, saturation, and NaN"
+          (and (fx= (f8-ref 0 3 7 8 126) 0) (fx= (f8-ref 2147483648 3 7 8 126) 128)
+               (fx= (f8-ref 1138753536 3 7 8 126) 126) (fx= (f8-ref 2139095040 3 7 8 126) 126)
+               (fx= (f8-ref 4286578688 3 7 8 126) 254) (fx= (f8-ref 2143289344 3 7 8 126) 127)))
+  (check! "E4M3 reference half-min-subnormal rounding"
+          (and (fx= (f8-ref 981467136 3 7 8 126) 0) (fx= (f8-ref 981532672 3 7 8 126) 1)
+               (fx= (f8-ref 985661440 3 7 8 126) 1)))
+  (check! "E5M2 reference zeros, saturation, and NaN"
+          (and (fx= (f8-ref 0 2 15 15 123) 0) (fx= (f8-ref 2147483648 2 15 15 123) 128)
+               (fx= (f8-ref 1197473792 2 15 15 123) 123) (fx= (f8-ref 2139095040 2 15 15 123) 123)
+               (fx= (f8-ref 4286578688 2 15 15 123) 251) (fx= (f8-ref 2143289344 2 15 15 123) 127)))
+  (check! "E5M2 reference half-min-subnormal rounding"
+          (and (fx= (f8-ref 922746880 2 15 15 123) 0) (fx= (f8-ref 922812416 2 15 15 123) 1)
+               (fx= (f8-ref 926941184 2 15 15 123) 1))))
+
+;; The original codec suite's edge patterns, plus payloaded NaNs and f32 subnormals.
+;; Each entry also runs with its sign flipped, so both signs of every boundary are covered.
+(def- fp8-edge-bits () -> (list i64)
+  (list 0 2147483648 981467136 985661440 989855744 994050048 1006632960 1015021568
+        1138753536 1139277824 1139802112 922746880 926941184 931135488 935329792
+        947912704 1197473792 1198522368 1199570944 2139095040 4286578688 2143289344 4290772992
+        981532672 922812416 2147483647 2143289345 2139095041 1 4194304 8388607 2139095039))
+
+;; Pair each edge pattern with its sign-flipped twin.
+(def- fp8-twins ((es (list i64)) (acc (list i64))) -> (list i64)
+  (if (null es)
+    (reverse acc)
+    (fp8-twins (cdr es) (cons (fxxor (car es) 2147483648) (cons (car es) acc)))))
+
+;; Pack reference bytes into i32 lanes, four bytes each, matching the probe's u8 stores.
+(def- fp8-pack ((bs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null bs)
+    (reverse acc)
+    (let* ((b (lambda ((xs (list i64))) (if (null xs) 0 (car xs))))
+           (r1 (cdr bs)) (r2 (if (null r1) nil (cdr r1)))
+           (r3 (if (null r2) nil (cdr r2))) (r4 (if (null r3) nil (cdr r3))))
+      (fp8-pack r4
+        (cons (fp8-s32 (fxor (funcall b bs)
+                             (fxor (fxshl (funcall b r1) 8)
+                                   (fxor (fxshl (funcall b r2) 16) (fxshl (funcall b r3) 24))))) acc)))))
+
+;; Build the probe kernel through the production GIR builder, one input per thread.
+(def- fp8-probe-kernel () -> any
+  (cg/make-cabikernel "probe_sw_fp8"
+    (list (cg/cparam-ptr "in") (cg/cparam-ptr "e4") (cg/cparam-ptr "e5") (cg/cparam-scalar "n" 's64))
+    nil nil nil
+    (list
+      (cg/c-let "i" 'u64 (cg/c-binop 'u64 'add
+                             (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x)) (cg/c-lit 'u32 8))
+                             (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+      (cg/c-let "nu" 'u64 (cg/c-bitcast 'u64 's64 (cg/c-binop 's64 'max (cg/c-var 's64 "n") (cg/c-lit 's64 0))))
+      (cg/c-if (cg/c-cmp 'ge 'u64 (cg/c-var 'u64 "i") (cg/c-var 'u64 "nu")) (list (cg/c-return)) nil)
+      (cg/c-let "x" 'f32 (cg/c-ld 'f32 'global (cg/c-binop 'u64 'add (cg/c-var 'u64 "in") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "i") (cg/c-lit 'u32 2)))))
+      (cg/c-let "re4" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "re5" 'u32 (cg/c-lit 'u32 0))
+      (swu/gir-sw-f32-to-fp8 "re4" (cg/c-var 'f32 "x") t)
+      (swu/gir-sw-f32-to-fp8 "re5" (cg/c-var 'f32 "x") nil)
+      (cg/c-st 'global 'u8 (cg/c-binop 'u64 'add (cg/c-var 'u64 "e4") (cg/c-var 'u64 "i")) (cg/c-var 'u32 "re4"))
+      (cg/c-st 'global 'u8 (cg/c-binop 'u64 'add (cg/c-var 'u64 "e5") (cg/c-var 'u64 "i")) (cg/c-var 'u32 "re5")))))
+
+;; Execute both software FP8 codecs in the PTX interpreter over every BF16-aligned f32
+;; pattern plus the edge cases, so rounding, NaN, Inf, subnormals, and saturation all bite.
+(def- check-swish-fp8! () -> i64
+  (check-f8-ref!)
+  (let* ((r (cg/emit-cabi-module-ver 'sm_80 "7.8" (list (fp8-probe-kernel))))
+         (_ok (check! (cat "SwishLN software FP8 probe: " (str (car r))) (eq (car r) 'ok)))
+         (ptx (cdr r))
+         (inputs (append (fp8-ints 0 65536 (lambda ((i i64)) (fx* i 65536)) nil)
+                         (fp8-twins (fp8-edge-bits) nil)))
+         (n (len inputs)) (words (fx/ (fx+ n 3) 4))
+         (launch-ptx (s/replace-all ptx "\n)\n{" "\n)\n.maxntid 256, 1, 1\n{"))
+         (res (pi/ptx-launch launch-ptx (list (fx/ (fx+ n 255) 256) 1 1) '(256 1 1)
+                (list (pi/ptx-arg-ptr (fp8-simbuf 1 inputs))
+                      (pi/ptx-arg-ptr (fp8-simbuf 2 (fp8-ints 0 words (lambda ((i i64)) 0) nil)))
+                      (pi/ptx-arg-ptr (fp8-simbuf 3 (fp8-ints 0 words (lambda ((i i64)) 0) nil)))
+                      (sim/sim-arg-scalar 'i64 n)) 100000)))
+    (check-entry! ptx "probe_sw_fp8" '("1015021568" "947912704" ", 126;" ", 123;"))
+    (count-is! "SwishLN software FP8 probe" ptx "st.global.u8 " 2)
+    (check! "probe launch bound inserted" (s/contains launch-ptx ".maxntid 256, 1, 1"))
+    (check! (cat "probe_sw_fp8 interpreter launch: " (format-sexp (car res))) (eq (car res) 'ok))
+    (let ((out-m (nth 1 (cdr res))))
+      (check! "probe_sw_fp8 E4M3 bytes match the RNE satfinite reference on the full corpus"
+              (equal (sim/buf-i32-to-list (map-get out-m "e4"))
+                     (fp8-pack (fp8-map inputs (lambda ((u i64)) (f8-ref u 3 7 8 126)) nil) nil)))
+      (check! "probe_sw_fp8 E5M2 bytes match the RNE satfinite reference on the full corpus"
+              (equal (sim/buf-i32-to-list (map-get out-m "e5"))
+                     (fp8-pack (fp8-map inputs (lambda ((u i64)) (f8-ref u 2 15 15 123)) nil) nil)))
+    (check-module! "SwishLN software FP8 probe" ptx "sm_80" 1 cg/verify-cabi-ptx))));; Pin software vs. hardware FP8 in the forward (E4M3) and backward (E5M2) fast kernels.
+(def- check-swish! () -> i64
+  (let ((sm80 (sw/emit-swish-ln-sm80-ptx))
+        (sm89 (sw/emit-swish-ln-sm89-ptx)))
+    (check-nr-guards! sm80 sm89)
+    (check-entry! sm80 "alien_swishln_fwd_bf16_d256_sm_80" '("1015021568"))
+    (check-entry! sm80 "alien_swishln_bwd_dx_bf16_d256_sm_80" '("947912704"))
+    (lacks-all! "SwishLN Ampere" sm80 '("cvt.rn.satfinite.e4m3x2.f32 " "cvt.rn.satfinite.e5m2x2.f32 "))
+    (check-entry! sm89 "alien_swishln_fwd_bf16_d256_sm_89" '("cvt.rn.satfinite.e4m3x2.f32 "))
+    (check-entry! sm89 "alien_swishln_bwd_dx_bf16_d256_sm_89" '("cvt.rn.satfinite.e5m2x2.f32 "))
+    (fx+ (check-module! "SwishLN Ampere" sm80 "sm_80" 20 cg/verify-cabi-ptx) (fx+ (check-module! "SwishLN Ada" sm89 "sm_89" 16 cg/verify-cabi-ptx) (check-swish-fp8!)))));;; WGMMA: entry contracts, NaN semantics, GEMM epilogues and K double-buffering.
+
+;; True when the operand text ops occurs and every occurrence follows exactly the opcode op (any other opcode or
+;; modifier on those operands, such as max.ftz.f32 or setp.ge.f32, fails the pin).
+(def- all-ops-are? ((hdr str) (op str) (ops str)) -> bool
+  (let ((n (count-occ hdr ops 0 0)))
+    (and (fx> n 0) (fx= (count-occ hdr (cat op ops) 0 0) n))))
+
+;; Counts GELU clamp statements "setp.lt.f32 %p0, R, 0fC1400000; @%p0 mov.f32 %ft0, 0f00000000;" whose next statement is
+;; "mul.f32 R, R, %ft0;" with the same register R (scans every "  setp.lt.f32 %p0, " from i).
+;;   setp.lt.f32 %tp0, R, 0fC1400000; -> selp.f32 %tf0, 0f00000000, <S>, %tp0;
+;;   -> mul.rn.f32 %tf1, R, %tf0; -> mov.f32 R, %tf1;
+(def- gir-gelu-clamp-strict ((body str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find body "setp.lt.f32 %tp0, " i)))
+    (if (fx< j 0) acc
+      (let* ((wlen (len body))
+             (wend (if (fx< (fx+ j 260) wlen) (fx+ j 260) wlen))
+             (win (sub body j wend))
+             (c (string-find win ", 0fC1400000;" 18))
+             (ok (and (fx> c 18) (fx< (fx- c 18) 20)
+                      (let* ((reg (sub win 18 c))
+                             (s1 (string-find win "selp.f32 %tf0, 0f00000000, " c))
+                             (s1e (if (and (fx> s1 c) (fx< (fx- s1 c) 40)) (string-find win ", %tp0;" s1) -1))
+                             (s2 (if (and (fx> s1e s1) (fx< (fx- s1e s1) 48))
+                                   (string-find win (cat "mul.rn.f32 %tf1, " reg ", %tf0;") s1e) -1))
+                             (s3 (if (and (fx> s2 s1e) (fx< (fx- s2 s1e) 32))
+                                   (string-find win (cat "mov.f32 " reg ", %tf1;") s2) -1)))
+                        (and (fx> s3 s2) (fx< (fx- s3 s2) 56))))))
+        (gir-gelu-clamp-strict body (fx+ j 18) (if ok (fx+ acc 1) acc))))))
+
+;; Counts tightly sequenced 2-line GIR ReLU sites inside one raw entry slice in O(N) using a bounded window:
+;;   max.NaN.f32 %tf0, R, 0f00000000; -> mov.f32 R, %tf0;
+(def- gir-relu-strict ((body str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find body "max.NaN.f32 %tf0, " i)))
+    (if (fx< j 0) acc
+      (let* ((wlen (len body))
+             (wend (if (fx< (fx+ j 120) wlen) (fx+ j 120) wlen))
+             (win (sub body j wend))
+             (c (string-find win ", 0f00000000;" 18))
+             (ok (and (fx> c 18) (fx< (fx- c 18) 20)
+                      (let* ((reg (sub win 18 c))
+                             (m1 (string-find win (cat "mov.f32 " reg ", %tf0;") c)))
+                        (and (fx> m1 c) (fx< (fx- m1 c) 40))))))
+        (gir-relu-strict body (fx+ j 18) (if ok (fx+ acc 1) acc))))))
+
+;; Counts setp.gtu.f32 statements in body whose third operand ends with imm-tok (e.g. "0fFF000000;").
+(def- count-setp-gtu-imm ((body str) (imm-tok str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find body "setp.gtu.f32 " pos)))
+    (if (fx< i 0) acc
+      (let* ((e (string-find body ";" i))
+             (ln (if (fx> e i) (sub body i (fx+ e 1)) "")))
+        (count-setp-gtu-imm body imm-tok (fx+ i 13) (if (s/contains ln imm-tok) (fx+ acc 1) acc))))))
+
+;; Verifies all 5 converted sm_90a grouped GEMM kernels (128 ReLU max.NaN + 128 strict GELU clamp sites each).
+(def- check-sm90a-gir-gemms! ((hdr str) (names (list str))) -> bool
+  (if (null names)
+    t
+    (let* ((nm (car names)) (bd (kernel-body hdr nm)))
+      (check! (cat nm ": 128 strict GIR ReLU max.NaN.f32, 0 plain ReLU max.f32, 128 strict GIR GELU 0fC1400000 clamps")
+              (and (fx= (gir-relu-strict bd 0 0) 128)
+                   (fx= (count-occ bd "max.NaN.f32 " 0 0) 128)
+                   (fx= (count-occ bd "max.f32 " 0 0) 256)
+                   (fx= (count-occ bd ", 0fC2FC0000;" 0 0) 256)
+                   (fx= (gir-gelu-clamp-strict bd 0 0) 128)
+                   (fx= (count-occ bd "0fC1400000" 0 0) 128)))
+      (check-sm90a-gir-gemms! hdr (cdr names)))))
+
+;; Extracts comma-separated PTX operands from one unescaped line matching prefix pfx, or nil.
+(def- ptx-line-ops ((ln str) (pfx str)) -> (list str)
+  (let ((tln (s/trim ln)))
+    (if (not (s/starts-with tln pfx))
+      nil
+      (let* ((rest (sub tln (len pfx) (len tln)))
+             (semi (string-find rest ";" 0))
+             (body (if (fx>= semi 0) (sub rest 0 semi) rest)))
+        (s/split-str body ", ")))))
+
+;; Splits raw PTX module into list of (entry-name . entry-body-str) pairs in O(N).
+(def- split-ptx-entries ((ptx str) (pos i64) (acc (list any))) -> (list any)
+  (let ((i (string-find ptx ".visible .entry " pos)))
+    (if (fx< i 0)
+      (reverse acc)
+      (let* ((n0 (fx+ i 16))
+             (lp (string-find ptx "(" n0))
+             (nx (string-find ptx ".visible .entry " n0))
+             (end (if (fx< nx 0) (len ptx) nx))
+             (nm (if (fx> lp n0) (s/trim (sub ptx n0 lp)) "")))
+        (split-ptx-entries ptx end (cons (cons nm (sub ptx i end)) acc))))))
+
+;; Returns t iff list ls has at least k elements in O(k) time (never O(N) length).
+(def- has-k-p ((ls (list str)) (k i64)) -> bool
+  (cond ((fx<= k 0) t) ((null ls) nil) (t (has-k-p (cdr ls) (fx- k 1)))))
+
+;; Counts exact 5-instruction GIR GELU clamp dataflow sites across lines:
+;;   setp.lt.f32 P, R, 0fC1400000; selp.f32 T, 0f00000000, S, P; mov.f32 S, T; mul.rn.f32 M, R, S; mov.f32 R, M;
+(def- count-gir-gelu-lines ((ls (list str)) (acc i64)) -> i64
+  (if (not (has-k-p ls 5))
+    acc
+    (let* ((sp (ptx-line-ops (nth 0 ls) "setp.lt.f32 "))
+           (sl (ptx-line-ops (nth 1 ls) "selp.f32 "))
+           (m1 (ptx-line-ops (nth 2 ls) "mov.f32 "))
+           (ml (ptx-line-ops (nth 3 ls) "mul.rn.f32 "))
+           (m2 (ptx-line-ops (nth 4 ls) "mov.f32 "))
+           (ok (and (fx= (length sp) 3) (equal (nth 2 sp) "0fC1400000")
+                    (fx= (length sl) 4) (equal (nth 1 sl) "0f00000000") (equal (nth 3 sl) (nth 0 sp))
+                    (fx= (length m1) 2) (equal (nth 0 m1) (nth 2 sl)) (equal (nth 1 m1) (nth 0 sl))
+                    (fx= (length ml) 3) (equal (nth 1 ml) (nth 1 sp)) (equal (nth 2 ml) (nth 0 m1))
+                    (fx= (length m2) 2) (equal (nth 0 m2) (nth 1 sp)) (equal (nth 1 m2) (nth 0 ml)))))
+      (count-gir-gelu-lines (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Counts exact GIR ReLU NaN-propagating sites "max.NaN.f32 D, R, 0f00000000; mov.f32 R, D;".
+(def- count-gir-relu-lines ((ls (list str)) (acc i64)) -> i64
+  (if (not (has-k-p ls 2))
+    acc
+    (let* ((mx (ptx-line-ops (nth 0 ls) "max.NaN.f32 "))
+           (mv (ptx-line-ops (nth 1 ls) "mov.f32 "))
+           (ok (and (fx= (length mx) 3) (equal (nth 2 mx) "0f00000000")
+                    (fx= (length mv) 2) (equal (nth 0 mv) (nth 1 mx)) (equal (nth 1 mv) (nth 0 mx)))))
+      (count-gir-relu-lines (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Verifies all 17 entries of one GIR fallback module (12 attn softmax NaN + 5 GEMM 64x ReLU & 64x GELU).
+(def- check-fb-gir-entries ((ents (list any)) (n-attn i64) (n-gemm i64)) -> bool
+  (if (null ents)
+    (and (fx= n-attn 12) (fx= n-gemm 5))
+    (let* ((nm (car (car ents))) (body (cdr (car ents))) (ls (s/split-lines body)))
+      (cond
+        ((s/contains nm "_jag_attn_")
+         (if (and (fx= (count-occ body "max.NaN.f32 " 0 0) 22)
+                  (fx= (count-occ body "setp.gtu.f32 " 0 0) 4)
+                  (fx= (count-occ body "setp.gt.f32 " 0 0) 0))
+           (check-fb-gir-entries (cdr ents) (fx+ n-attn 1) n-gemm)
+           nil))
+        ((s/contains nm "_grouped_gemm_")
+         (if (and (fx= (count-gir-gelu-lines ls 0) 64)
+                  (fx= (count-occ body "0fC1400000" 0 0) 64)
+                  (fx= (count-gir-relu-lines ls 0) 64))
+           (check-fb-gir-entries (cdr ents) n-attn (fx+ n-gemm 1))
+           nil))
+        (t nil)))))
+
+;; Returns the end index of the register, label or capture-name word at i. Only a leading "%" belongs to the word.
+(def- pt-word-end ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (fx= (byte s i) 37))
+    (pt-name-end s (fx+ i 1))
+    (pt-name-end s i)))
+
+;; Skips letters, digits and underscores from i.
+(def- pt-name-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95))
+        (pt-name-end s (fx+ i 1))
+        i))))
+
+;; Looks up a capture name (by-reg nil) or an already captured register (by-reg t) in env.
+(def- pt-lookup ((env (list any)) (k str) (by-reg bool)) -> any
+  (cond ((null env) nil)
+        ((equal (if by-reg (cdr (car env)) (car (car env))) k) (car env))
+        (t (pt-lookup (cdr env) k by-reg))))
+
+;; Decides whether capture k may hold word v: ?L names take labels, all others take registers except "%t" temporaries.
+(def- pt-word-ok? ((k str) (v str)) -> bool
+  (if (s/starts-with k "L")
+    (s/starts-with v "L_")
+    (and (fx> (len v) 1) (s/starts-with v "%") (not (s/starts-with v "%t")))))
+
+;; Binds capture k to word v, or returns nil. Two captures never share a word, so aliased roles fail.
+(def- pt-bind ((env (list any)) (k str) (v str)) -> (list any)
+  (let ((hit (pt-lookup env k nil)))
+    (cond ((not (pt-word-ok? k v)) nil)
+          ((not (null hit)) (if (equal (cdr hit) v) env nil))
+          ((null (pt-lookup env v t)) (cons (cons k v) env))
+          (t nil))))
+
+;; Matches one whole PTX line against pattern p, where ?name captures a word. Returns the extended env or nil.
+(def- pt-line ((p str) (i i64) (ln str) (j i64) (env (list any))) -> (list any)
+  (cond
+    ((null env) nil)
+    ((fx>= i (len p)) (if (fx= j (len ln)) env nil))
+    ((fx>= j (len ln)) nil)
+    ((fx= (byte p i) 63)
+     (let ((pe (pt-word-end p (fx+ i 1))) (le (pt-word-end ln j)))
+       (pt-line p pe ln le (pt-bind env (sub p (fx+ i 1) pe) (sub ln j le)))))
+    ((fx= (byte p i) (byte ln j)) (pt-line p (fx+ i 1) ln (fx+ j 1) env))
+    (t nil)))
+
+;; Matches consecutive patterns against consecutive lines. Returns (env . remaining lines) or nil.
+(def- pt-seq ((ps (list str)) (ls (list str)) (env (list any))) -> any
+  (cond ((null env) nil)
+        ((null ps) (cons env ls))
+        ((null ls) nil)
+        (t (pt-seq (cdr ps) (cdr ls) (pt-line (car ps) 0 (car ls) 0 env)))))
+
+;; Finds the first place where every pattern matches without a gap.
+(def- pt-find ((ps (list str)) (ls (list str)) (env (list any))) -> any
+  (if (null ls)
+    nil
+    (let ((r (pt-seq ps ls env)))
+      (if (null r) (pt-find ps (cdr ls) env) r))))
+
+;; Finds the pattern blocks in order. Other code may stand between two blocks, but not inside one.
+(def- pt-blocks ((bs (list str)) (ls (list str)) (env (list any))) -> (list any)
+  (if (null bs)
+    env
+    (let ((r (pt-find (s/split-lines (car bs)) ls env)))
+      (if (null r) nil (pt-blocks (cdr bs) (cdr r) (car r))))))
+
+;; Replaces each ?name in pattern text p with its captured register or label.
+(def- pt-subst ((env (list any)) (p str) (i i64) (sb !strbuf)) -> str
+  (let ((q (string-find p "?" i)))
+    (if (fx< q 0)
+      (strbuf-to-str (strbuf-push-str! sb (sub p i (len p))))
+      (let ((e (pt-word-end p (fx+ q 1))))
+        (pt-subst env p e
+          (strbuf-push-str! (strbuf-push-str! sb (sub p i q))
+                            (cdr (pt-lookup env (sub p (fx+ q 1) e) nil))))))))
+
+;; Adds destination operands to acc. "_" discards the result, and anything but a plain register becomes "?".
+(def- pt-dest-toks ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    acc
+    (let ((x (s/trim (car xs))))
+      (pt-dest-toks (cdr xs)
+        (cond ((equal x "_") acc)
+              ((and (fx> (len x) 1) (s/starts-with x "%") (fx= (pt-word-end x 0) (len x))) (cons x acc))
+              (t (cons "?" acc)))))))
+
+;; Returns the end index of the opcode (as in max.NaN.f32) that starts at i.
+(def- pt-op-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 46) (fx<= b 58) (not (fx= b 47)))
+              (fx= b 95))
+        (pt-op-end s (fx+ i 1))
+        i))))
+
+;; Adds the registers that operands rest of opcode op write: "a", "a|b" or "{a, b}". Unknown forms add "?".
+(def- pt-operand-dests ((op str) (rest str) (acc (list str))) -> (list str)
+  (let* ((b (byte rest 0))
+         (c (string-find rest "," 0))
+         (k (string-find rest "}" 0)))
+    (cond
+      ((or (fx= b 91) (and (fx>= b 48) (fx<= b 57))) acc)
+      ((and (equal op "bra") (s/starts-with rest "L_") (fx= (pt-word-end rest 0) (len rest))) acc)
+      ((and (or (fx= b 37) (fx= b 95)) (fx> c 0)) (pt-dest-toks (s/split-str (sub rest 0 c) "|") acc))
+      ((and (fx= b 123) (fx> k 0) (s/starts-with (s/trim (sub rest (fx+ k 1) (len rest))) ","))
+       (pt-dest-toks (s/split-str (sub rest 1 k) ",") acc))
+      (t (cons "?" acc)))))
+
+;; Adds the registers that one statement (without its ";") writes. A statement that it cannot read adds "?".
+(def- pt-stmt-dests ((st0 str) (acc (list str))) -> (list str)
+  (let* ((st (s/trim st0))
+         (n (len st))
+         (g (cond ((s/starts-with st "@!%") (pt-word-end st 2)) ((s/starts-with st "@%") (pt-word-end st 1)) (t 0)))
+         (e (pt-op-end st 0)))
+    (cond
+      ((or (fx= n 0) (s/starts-with st ".")) acc)
+      ((and (fx> g 0) (fx< g n) (fx<= (byte st g) 32)) (pt-stmt-dests (sub st g n) acc))
+      ((fx= e 0) (cons "?" acc))
+      ((fx= e n) acc)
+      ((fx> (byte st e) 32) (cons "?" acc))
+      (t (pt-operand-dests (sub st 0 e) (s/trim (sub st e n)) acc)))))
+
+;; Adds the registers that one line's ";"-separated pieces write. The text after the last ";" must be blank, a label,
+;; a brace or part of the entry header.
+(def- pt-pieces-dests ((ps (list str)) (acc (list str))) -> (list str)
+  (if (null (cdr ps))
+    (let* ((x (s/trim (car ps))) (e (pt-word-end x 0)))
+      (if (or (equal x "") (equal x "{") (equal x "}") (equal x ")") (s/starts-with x ".")
+              (and (s/starts-with x "L_") (equal (sub x e (len x)) ":")))
+        acc
+        (cons "?" acc)))
+    (pt-pieces-dests (cdr ps) (pt-stmt-dests (car ps) acc))))
+
+;; Lists every register that PTX lines ls write, once per write.
+(def- pt-dests ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) acc (pt-dests (cdr ls) (pt-pieces-dests (s/split-str (car ls) ";") acc))))
+
+;; Counts the writes of register reg in destination list ds. A statement form that it cannot parse ("?") counts for every
+;; register. An unknown opcode in a known form does not.
+(def- pt-writes ((ds (list str)) (reg str) (acc i64)) -> i64
+  (if (null ds)
+    acc
+    (pt-writes (cdr ds) reg (if (or (equal (car ds) reg) (equal (car ds) "?")) (fx+ acc 1) acc))))
+
+;; Verifies that each captured register is written as often as (name count) in multi says, or once if not listed.
+(def- pt-writes-ok? ((env (list any)) (ds (list str)) (multi (list any))) -> bool
+  (if (null env)
+    t
+    (let* ((k (car (car env)))
+           (m (assoc k multi))
+           (want (if (null m) 1 (nth 1 m))))
+      (if (or (equal k "") (s/starts-with k "L") (fx= (pt-writes ds (cdr (car env)) 0) want))
+        (pt-writes-ok? (cdr env) ds multi)
+        nil))))
+
+;; Counts the whole-word occurrences of label w in PTX text s from i.
+(def- pt-uses ((s str) (w str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find s w i)))
+    (if (fx< j 0)
+      acc
+      (let ((e (pt-word-end s j)))
+        (pt-uses s w e (if (fx= e (fx+ j (len w))) (fx+ acc 1) acc))))))
+
+;; Verifies that each captured label occurs twice in the whole kernel: its definition and the one matched branch.
+(def- pt-labels-ok? ((env (list any)) (body str)) -> bool
+  (cond ((null env) t)
+        ((and (s/starts-with (car (car env)) "L") (not (fx= (pt-uses body (cdr (car env)) 0 0) 2))) nil)
+        (t (pt-labels-ok? (cdr env) body))))
+
+;; Verifies that no extra branch or return leaves or restarts the tile loop. Over the whole kernel there are 5 returns
+;; (4 argument checks and the end), no exit, and one branch per label. Counts opcodes without ";" to include suffixes.
+(def- pt-flow-ok? ((env (list any)) (body str)) -> bool
+  (and (fx= (count-occ body "ret" 0 0) 5)
+       (fx= (count-occ body "exit" 0 0) 0)
+       (fx= (count-occ body "bra" 0 0) (count-occ body ":\n" 0 0))
+       (pt-labels-ok? env body)))
+
+;; Verifies the write counter on each destination form, and the words that captures refuse.
+(def- check-pt-helpers! () -> bool
+  (let ((w (lambda ((ln str)) (pt-writes (pt-dests (list ln) nil) "%v1" 0))) (e0 '(("" . ""))))
+    (progn
+      (check! "PTX write counter sees guarded, indented, second-statement, pair and list destinations"
+       (and (fx= (w "mov.u32 %v1, %t0;") 1) (fx= (w "@!%p0 mov.u32 %v1, 0;") 1) (fx= (w " \tmov.u32\t%v1, 0;") 1)
+            (fx= (w "mov.u32 %t0, 0; mov.u32 %v1, 0;") 1) (fx= (w "setp.eq.u32 %v1|%p1, %t0, 0;") 1)
+            (fx= (w "setp.eq.u32 _|%v1, %t0, 0;") 1) (fx= (w "mov.b64 {%t0, %v1}, %q0;") 1)))
+      (check! "PTX write counter ignores reads, addresses, labels and declarations"
+       (and (fx= (w "mov.u32 %t0, %v1;") 0) (fx= (w "mov.u32 %v11, 0;") 0) (fx= (w "st.shared.u32 [%v1], %t0;") 0)
+            (fx= (w "@%v1 bra L_1;") 0) (fx= (w "L_1:") 0) (fx= (w ".reg .u32 %v1;") 0) (fx= (w "ret;") 0)))
+      (check! "PTX write counter fails closed on statements that it cannot read"
+       (and (fx= (w "call (%v1), f;") 1) (fx= (w "L_1: mov.u32 %v1, 0;") 1) (fx= (w "mov.u32 %v1") 1)
+            (fx= (w "mov.u32 %v1.x, 0;") 1) (fx= (w "{ mov.u32 %v1, 0; }") 1) (fx= (w "mov.u32 %t0, 0; // x") 1)))
+      (check! "PTX captures refuse literals, temporaries, wrong kinds and aliases"
+       (and (null (pt-bind e0 "t0" "0")) (null (pt-bind e0 "t0" "%")) (null (pt-bind e0 "t0" "%tp0"))
+            (null (pt-bind e0 "sm" "%tru0")) (null (pt-bind e0 "tile" "%trdu0")) (null (pt-bind e0 "t0" "L_1"))
+            (null (pt-bind e0 "La" "%v1")) (null (pt-bind '(("a" . "%v1")) "b" "%v1"))
+            (not (null (pt-bind e0 "t0" "%v1"))) (not (null (pt-bind e0 "La" "L_1"))))))))
+
+;; Builds the patterns for each 64-column slab of one load, from column col on.
+(def- pt-tma-slabs ((sl i64) (n i64) (off i64) (slab i64) (col i64) (mb str) (src str) (acc str)) -> str
+  (if (fx>= sl n)
+    acc
+    (pt-tma-slabs (fx+ sl 1) n off slab col mb src
+      (cat acc "add.u32 %tru0, ?sm, " (str (fx+ off (fx* sl slab))) ";\nmov.u32 %tru1, " (str (fx+ col (fx* sl 64)))
+           ";\ncp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%tru0], [" src "}], [" mb "];\n"))))
+
+;; Builds the patterns for one thread-0 load: arm the barrier for every byte, then load every slab. src is
+;; "map, {%tru1, head, row".
+(def- pt-tma ((skip str) (tot i64) (off i64) (slab i64) (col i64) (mb str) (src str)) -> str
+  (cat "@!?t0 bra " skip ";\nmov.u32 %tru0, " (str tot) ";\nmbarrier.arrive.expect_tx.shared::cta.b64 _, [" mb
+       "], %tru0;\n" (pt-tma-slabs 0 (fx/ tot slab) off slab col mb src "") skip ":\n"))
+
+;; Builds the patterns for one barrier wait: spin on the barrier, then flip its phase.
+(def- pt-wait ((lbl str) (mb str) (ph str)) -> str
+  (cat lbl ":\nmbarrier.try_wait.parity.shared::cta.b64 %tp0, [" mb "], " ph ", 10000000;\n@!%tp0 bra " lbl
+       ";\nxor.b32 %tru0, " ph ", 1;\nmov.u32 " ph ", %tru0;\n"))
+
+;; Builds the text "%ra_s_0,...,%ra_s_31" of the QK score registers.
+(def- pt-score-regs ((i i64) (acc str)) -> str
+  (if (fx>= i 32) acc (pt-score-regs (fx+ i 1) (cat acc (if (fx= i 0) "%ra_s_" ",%ra_s_") (str i)))))
+
+;; Builds the patterns for the QK WGMMAs: per MMAs in each of n slabs, each on the next Q and K columns.
+(def- pt-qk ((i i64) (n i64) (per i64) (regs str) (acc str)) -> str
+  (if (fx>= i (fx* n per))
+    acc
+    (let ((off (str (fx+ (fx* (fx/ i per) (fx* per 128)) (fx* 2 (fxmod i per))))))
+      (pt-qk (fx+ i 1) n per regs
+        (cat acc "add.u64 %trdu0, ?dq, " off ";\nadd.u64 %trdu1, ?dk, " off ";\nwgmma.mma_async.sync.aligned.m64n64k"
+             (if (fx= per 4) "16.f32.bf16.bf16 {" "32.f32.e4m3.e4m3 {") regs "}, %trdu0, %trdu1, " (if (fx= i 0) "0" "1")
+             (if (fx= per 4) ", 1, 1, 0, 0;\n" ", 1, 1;\n"))))))
+
+;; Builds the pattern blocks that define the tensor maps, thread-0 guard, shared base, descriptors, barriers, load
+;; coordinates and tile count.
+(def- pt-setup-blocks ((k0-off i64) (fp8 bool)) -> (list str)
+  (let ((tmap (lambda ((p str) (r str)) (cat "mov.u64 %trdu0, " p ";\ncvta.param.u64 %trdu1, %trdu0;\nmov.u64 " r ", %trdu1;\n")))
+        (mbar (lambda ((off str) (r str)) (cat "add.u32 %tru0, ?mbq, " off ";\nmov.u32 " r ", %tru0;\n")))
+        (init (lambda ((r str)) (cat "mov.u32 %tru0, 1;\nmbarrier.init.shared::cta.b64 [" r "], %tru0;\n")))
+        (kd (fx/ k0-off 16)))
+    (list
+      (cat (tmap "p_tmap_q" "?tmq") (tmap "p_tmap_k" "?tmk") (tmap "p_tmap_v" "?tmv"))
+      "mov.u32 %tru0, %tid.x;\nmov.u32 ?tid, %tru0;"
+      (cat "setp.eq.u32 %tp0, ?tid, 0;\nor.pred ?t0, %tp0, %tp0;\nmov.u64 %trdu0, dyn_smem;\ncvt.u32.u64 %tru0, %trdu0;\n"
+           "add.u32 %tru1, %tru0, 1023;\nand.b32 %tru2, %tru1, 4294966272;\nmov.u32 ?sm, %tru2;")
+      (cat "shr.b32 %tru0, ?sm, 4;\ncvt.u64.u32 %trdu0, %tru0;\nshl.b64 %trdu1, " (if fp8 "2147483680" "1073741888")
+           ", 32;\nor.b64 %trdu2, %trdu1, 65536;\nor.b64 %trdu3, %trdu0, %trdu2;\nmov.u64 ?dq, %trdu3;\n"
+           "add.u64 %trdu0, ?dq, " (str kd) ";\nmov.u64 ?dk0, %trdu0;\nadd.u64 %trdu0, ?dq, " (str (fx* 2 kd))
+           ";\nmov.u64 ?dk1, %trdu0;\nmov.u64 ?dk, ?dk0;\nmov.u64 %trdu0, mbar;\ncvt.u32.u64 %tru0, %trdu0;\n"
+           "mov.u32 ?mbq, %tru0;\n" (mbar "8" "?mbk0") (mbar "16" "?mbk1") (mbar "24" "?mbv")
+           "@!?t0 bra ?Linit;\n" (init "?mbq") (init "?mbk0") (init "?mbk1") (init "?mbv")
+           "?Linit:\nfence.mbarrier_init.release.cluster;\nbar.sync 0;\ncvt.u32.u64 %tru0, ?hq64;\nmov.u32 ?hq, %tru0;\n"
+           "cvt.u32.u64 %tru0, ?hkv64;\nmov.u32 ?hkv, %tru0;\nadd.u64 %trdu0, ?qs, ?qy;\ncvt.u32.u64 %tru0, %trdu0;\n"
+           "mov.u32 ?qrow, %tru0;\nmov.u64 ?kn, ?nk;\n@!?causal bra ?Ln;\nadd.u64 %trdu0, ?qy, 64;\n"
+           "add.u64 %trdu1, %trdu0, ?nk;\nmov.u64 ?kend, %trdu1;\nsetp.le.u64 %tp0, ?kend, ?nq;\n"
+           "sub.u64 %trdu0, ?kend, ?nq;\nmin.u64 %trdu1, ?nk, %trdu0;\nselp.u64 %trdu2, 0, %trdu1, %tp0;\n"
+           "mov.u64 ?kn, %trdu2;\n?Ln:\nadd.u64 %trdu0, ?kn, 63;\nshr.b64 %trdu1, %trdu0, 6;\nmov.u64 ?ntiles, %trdu1;"))))
+
+;; Builds one gap-free pattern block from the Q and tile 0 K loads through the stage select, the BF16 V load and the
+;; QK wait to the end of the next tile's prefetch.
+(def- pt-loop-block ((k0-off i64) (slab i64) (fp8 bool)) -> str
+  (let ((k-src "?tmk, {%tru1, ?hkv, "))
+    (cat "setp.ne.u64 %tp0, ?ntiles, 0;\n@!%tp0 bra ?Lnone;\n" (pt-tma "?Lq" k0-off 0 slab 0 "?mbq" "?tmq, {%tru1, ?hq, ?qrow")
+         "cvt.u32.u64 %tru0, ?ks;\nmov.u32 ?row0, %tru0;\n" (pt-tma "?La" k0-off k0-off slab 0 "?mbk0" (cat k-src "?row0"))
+         "mov.u32 %tru0, 0;\n?Lb:\nmbarrier.try_wait.parity.shared::cta.b64 %tp0, [?mbq], %tru0, 10000000;\n"
+         "@!%tp0 bra ?Lb;\nmov.u32 ?phk0, 0;\nmov.u32 ?phk1, 0;\nmov.u32 ?phv, 0;\nmov.u64 ?tile, 0;\n?Lhead:\n"
+         "setp.lt.u64 %tp0, ?tile, ?ntiles;\n@!%tp0 bra ?Lexit;\nshl.b64 %trdu0, ?tile, 6;\nmov.u64 ?k0, %trdu0;\n"
+         "add.u64 %trdu0, ?ks, ?k0;\ncvt.u32.u64 %tru0, %trdu0;\nmov.u32 ?row, %tru0;\n"
+         "and.b64 %trdu0, ?tile, 1;\nsetp.ne.u64 %tp0, %trdu0, 0;\nor.pred ?stg, %tp0, %tp0;\n@!?stg bra ?Lc;\n"
+         (pt-wait "?Ld" "?mbk1" "?phk1") "mov.u64 ?dk, ?dk1;\nbra ?Le;\n?Lc:\n"
+         (pt-wait "?Lf" "?mbk0" "?phk0") "mov.u64 ?dk, ?dk0;\n?Le:\n"
+         (if fp8 "" (pt-tma "?Lv" k0-off (fx* 3 k0-off) slab 0 "?mbv" "?tmv, {%tru1, ?hkv, ?row"))
+         "wgmma.fence.sync.aligned;\n" (pt-qk 0 (fx/ k0-off slab) (if fp8 2 4) (pt-score-regs 0 "") "")
+         "wgmma.commit_group.sync.aligned;\nwgmma.wait_group.sync.aligned 0;\nadd.u64 %trdu0, ?tile, 1;\n"
+         "mov.u64 ?k1, %trdu0;\nsetp.lt.u64 %tp0, ?k1, ?ntiles;\n@!%tp0 bra ?Lg;\nshl.b64 %trdu0, ?k1, 6;\n"
+         "add.u64 %trdu1, ?ks, %trdu0;\ncvt.u32.u64 %tru0, %trdu1;\nmov.u32 ?row1, %tru0;\n@!?stg bra ?Lh;\n"
+         (pt-tma "?Li" k0-off k0-off slab 0 "?mbk0" (cat k-src "?row1")) "bra ?Lj;\n?Lh:\n"
+         (pt-tma "?Lk" k0-off (fx* 2 k0-off) slab 0 "?mbk1" (cat k-src "?row1")) "?Lj:\n?Lg:")))
+
+;; Builds the patterns for the base addresses of one FP8 V transpose: from the staging buffer into slab sl of V.
+(def- pt-transpose ((sl i64) (k0-off i64)) -> str
+  (cat "add.u32 %tru0, ?sm, " (str (fx+ (fx* 3 k0-off) (fx* sl 4096)))
+       ";\nshl.b32 %tru1, ?col, 6;\nadd.u32 %tru2, %tru0, %tru1;\nmov.u32 ?vdst, %tru2;\nadd.u32 %tru0, ?sm, "
+       (str (fx* 4 k0-off)) ";\nadd.u32 %tru1, %tru0, ?col;\nmov.u32 ?vsrc, %tru1;"))
+
+;; Builds the V wait of a BF16 tile, or the load, wait and transpose bases of each FP8 V slab, then the tile end.
+(def- pt-tail-blocks ((sl i64) (n i64) (k0-off i64) (fp8 bool)) -> (list str)
+  (cond
+    ((fx>= sl n)
+     (list (cat "wgmma.commit_group.sync.aligned;\nwgmma.wait_group.sync.aligned 0;\nbar.sync 0;\n"
+                (if fp8 "fence.proxy.async.shared::cta;\nbar.sync 0;\n" "")
+                "add.u64 %trdu0, ?tile, 1;\nmov.u64 ?tile, %trdu0;\nbra ?Lhead;\n?Lexit:\n?Lnone:")))
+    (fp8
+     (cons (cat (if (fx= sl 0) "" "wgmma.wait_group.sync.aligned 0;\nbar.sync 0;\nfence.proxy.async.shared::cta;\n")
+                (pt-tma (cat "?Lv" (str sl)) 4096 (fx* 4 k0-off) 4096 (fx* 64 sl) "?mbv" "?tmv, {%tru1, ?hkv, ?row")
+                (pt-wait (cat "?Lw" (str sl)) "?mbv" "?phv"))
+           (cons (pt-transpose sl k0-off) (pt-tail-blocks (fx+ sl 1) n k0-off fp8))))
+    (t (cons (pt-wait "?Lw" "?mbv" "?phv") (pt-tail-blocks n n k0-off fp8)))))
+
+;; Matches every pattern block of one decoded entry and its number of loads, barrier arms and waits. Returns the
+;; register env or nil. Does not see extra register writes, branches or returns between the blocks.
+(def- match-attn-k-blocks ((body str) (k0-off i64) (slab i64)) -> (list any)
+  (let* ((fp8 (fx= slab 4096))
+         (n (fx/ k0-off slab))
+         (nv (if fp8 n 1)))
+    (if (and (fx= (count-occ body "cp.async." 0 0) (fx* 5 n))
+             (fx= (count-occ body "mbarrier.arrive." 0 0) (fx+ 4 nv))
+             (fx= (count-occ body "mbarrier.try_wait." 0 0) (fx+ 3 nv)))
+      (pt-blocks (append (pt-setup-blocks k0-off fp8) (cons (pt-loop-block k0-off slab fp8) (pt-tail-blocks 0 n k0-off fp8)))
+                 (s/split-lines body) '(("" . "")))
+      nil)))
+
+;; Matches the K double-buffer protocol of one decoded entry and returns its register env, or nil. Tile n waits on
+;; stage n&1 and prefetches row n+1 into the other one. Every captured register has its expected number of writes, and
+;; the kernel has no extra branch, return or exit.
+;; Captured registers may be renumbered, but "%t" temporaries, "%ra_s_" scores and instruction order are literal text.
+;; Row bases, row counts, heads and the causal flag have only their writes counted. The PV WGMMAs are not matched.
+(def- match-attn-k-stages ((body str) (k0-off i64) (slab i64)) -> (list any)
+  (let ((env (match-attn-k-blocks body k0-off slab))
+        (nv (if (fx= slab 4096) (fx/ k0-off slab) 1)))
+    (if (and (not (null env))
+             (pt-flow-ok? env body)
+             (pt-writes-ok? env (pt-dests (s/split-lines body) nil)
+               (list '("dk" 3) '("kn" 2) '("phk0" 2) '("phk1" 2) (list "phv" (fx+ 1 nv)) '("tile" 2)
+                     (list "col" nv) (list "vdst" nv) (list "vsrc" nv) '("ks" 3) '("nk" 3) '("qs" 3) '("nq" 3))))
+      env
+      nil)))
+
+;; Breaks a real emitted kernel one (label old new) rule at a time. Each rule must change the PTX and be rejected.
+;; With writes-only, the blocks must still match, so that only the write, branch and return counts can reject it.
+(def- check-k-stage-mutants! ((nm str) (body str) (k0-off i64) (slab i64) (env (list any)) (writes-only bool) (rules (list any))) -> bool
+  (if (null rules)
+    t
+    (let* ((r (car rules))
+           (bad (s/replace-all body (pt-subst env (nth 1 r) 0 (strbuf-new 128)) (pt-subst env (nth 2 r) 0 (strbuf-new 128)))))
+      (check! (cat nm ": K stage mutant not applied: " (nth 0 r)) (not (equal bad body)))
+      (check! (cat nm ": K stage mutant accepted: " (nth 0 r)) (null (match-attn-k-stages bad k0-off slab)))
+      (check! (cat nm ": K stage mutant does not isolate the counts: " (nth 0 r))
+              (or (not writes-only) (not (null (match-attn-k-blocks bad k0-off slab)))))
+      (check-k-stage-mutants! nm body k0-off slab env writes-only (cdr rules)))))
+
+;; Lists the (label old new) faults that the pattern blocks reject.
+(def- k-stage-block-faults ((k0-off i64) (fp8 bool)) -> (list any)
+  (let ((v-dst (lambda ((off i64)) (cat "add.u32 %tru0, ?sm, " (str off) ";\nmov.u32 %tru1, 0;\ncp.async."))))
+    (append
+      (cons (list "V load lands on K stage 0" (v-dst (fx* (if fp8 4 3) k0-off)) (v-dst k0-off))
+            (if fp8
+              (list (list "first V transpose lands on K stage 0" (cat "add.u32 %tru0, ?sm, " (str (fx* 3 k0-off)) ";")
+                          (cat "add.u32 %tru0, ?sm, " (str k0-off) ";")))
+              nil))
+      '(("prefetch overwrites the active stage" "@!?stg bra ?Lh;" "@?stg bra ?Lh;")
+        ("inverted stage select" "setp.ne.u64 %tp0, %trdu0, 0;\nor.pred ?stg," "setp.eq.u64 %tp0, %trdu0, 0;\nor.pred ?stg,")
+        ("stage from the wrong tile bit" "and.b64 %trdu0, ?tile, 1;" "and.b64 %trdu0, ?tile, 2;")
+        ("stage changed before prefetch" "add.u64 %trdu0, ?tile, 1;\nmov.u64 ?k1," "not.pred ?stg, ?stg;\nadd.u64 %trdu0, ?tile, 1;\nmov.u64 ?k1,")
+        ("stage changed after its select" "@!?stg bra ?Lc;" "@!?stg bra ?Lc;\n@%tp0 not.pred ?stg, ?stg;")
+        ("stage 0 phase never flips" "xor.b32 %tru0, ?phk0, 1;" "xor.b32 %tru0, ?phk0, 0;")
+        ("stage 1 phase never flips" "xor.b32 %tru0, ?phk1, 1;" "xor.b32 %tru0, ?phk1, 0;")
+        ("stages share a phase" "?phk1" "?phk0")
+        ("prefetch repeats the current row" "shl.b64 %trdu0, ?k1, 6;" "shl.b64 %trdu0, ?tile, 6;")
+        ("prefetch past the last tile" "setp.lt.u64 %tp0, ?k1, ?ntiles;" "setp.le.u64 %tp0, ?k1, ?ntiles;")
+        ("first load arms the wrong stage" "?row0}], [?mbk0];" "?row0}], [?mbk1];")
+        ("no QK wait" "wgmma.wait_group.sync.aligned 0;\nadd.u64 %trdu0, ?tile, 1;\nmov.u64 ?k1," "add.u64 %trdu0, ?tile, 1;\nmov.u64 ?k1,")
+        ("no bar.sync between tiles" "bar.sync 0;\nadd.u64 %trdu0, ?tile, 1;" "add.u64 %trdu0, ?tile, 1;")
+        ("tile step keeps one stage" "add.u64 %trdu0, ?tile, 1;\nmov.u64 ?tile," "add.u64 %trdu0, ?tile, 2;\nmov.u64 ?tile,")
+        ("every tile reads K stage 0" "?Le:\n" "?Le:\nmov.u64 ?dk, ?dk0;\n")
+        ("32 threads issue each load" "setp.eq.u32 %tp0, ?tid, 0;" "setp.lt.u32 %tp0, ?tid, 32;")
+        ("partial last tile dropped" "add.u64 %trdu0, ?kn, 63;" "add.u64 %trdu0, ?kn, 0;")
+        ("K loads use the V map" "mov.u64 %trdu0, p_tmap_k;" "mov.u64 %trdu0, p_tmap_v;")
+        ("K stage descriptors are equal" "mov.u64 ?dk1, %trdu0;" "mov.u64 ?dk1, ?dk0;")
+        ("K stages share a barrier" "add.u32 %tru0, ?mbq, 16;" "add.u32 %tru0, ?mbq, 8;")
+        ("guard is a temporary" "?t0" "%tp4")
+        ("extra load after the prefetch" "?Lg:\n"
+         "?Lg:\ncp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [?sm], [?tmk, {%tru1, ?hkv, ?row1}], [?mbk0];\n")))))
+
+;; Lists the (label old new) faults in the unmatched code between the prefetch and the V wait, one per destination form,
+;; and the branches and returns that leave the tile loop there. Only the counts reject them.
+(def- k-stage-write-faults () -> (list any)
+  '(("stage 0 phase flips twice" "?Lg:\n" "?Lg:\nxor.b32 ?phk0, ?phk0, 1;\n")
+    ("indented second statement resets a phase" "?Lg:\n" "?Lg:\n \tmov.u32 %tru0, 0; mov.u32 ?phk1, 0;\n")
+    ("guarded write moves the K base row" "?Lg:\n" "?Lg:\n@!?stg add.u64 ?ks, ?ks, 64;\n")
+    ("second predicate replaces the thread-0 guard" "?Lg:\n" "?Lg:\nsetp.eq.u32 %tp0|?t0, ?tid, 1;\n")
+    ("register pair replaces a barrier" "?Lg:\n" "?Lg:\nmov.b64 {%tru0, ?mbk1}, ?dk0;\n")
+    ("unreadable statement" "?Lg:\n" "?Lg:\ncall (?phk0), next_phase;\n")
+    ("branch out of the tile loop" "?Lg:\n" "?Lg:\nbra ?Lexit;\n")
+    ("branch to an unmatched label" "?Lg:\n" "?Lg:\nbra L_0;\n")
+    ("return from the tile loop" "?Lg:\n" "?Lg:\nret;\n")
+    ("exit from the tile loop" "?Lg:\n" "?Lg:\nexit;\n")))
+
+;; Verifies K stage alternation on each (name k0-off) one-warpgroup kernel, and the PTX mutants on one single-slab
+;; BF16 kernel and one three-slab FP8 kernel.
+(def- check-attn-k-stages! ((ents (list any)) (specs (list any))) -> bool
+  (if (null specs)
+    t
+    (let* ((nm (nth 0 (car specs)))
+           (k0-off (nth 1 (car specs)))
+           (slab (if (s/contains nm "_fwd_bf16_") 8192 4096))
+           (hit (pt-lookup ents nm nil))
+           (body (if (null hit) "" (cdr hit)))
+           (env (match-attn-k-stages body k0-off slab)))
+      (check! (cat nm ": K stages alternate, and prefetch targets the inactive stage's next row") (not (null env)))
+      (if (or (s/ends-with nm "_bf16_bf16_d64") (s/ends-with nm "_e4m3_e4m3_d192"))
+        (progn
+          (check-k-stage-mutants! nm body k0-off slab env nil (k-stage-block-faults k0-off (fx= slab 4096)))
+          (check-k-stage-mutants! nm body k0-off slab env t (k-stage-write-faults)))
+        t)
+      (check-attn-k-stages! ents (cdr specs)))))
+
+;; Verifies GQA-8 TC decode reduce LSE lg2 is guarded on f_gl >u 0.0 (matches ns==1 sentinel).
+;; Names and stage-0 K offsets (one K stage in bytes) of the one-warpgroup sm_90a attention kernels.
+(def- sm90a-1wg-attns () -> (list any)
+  '(("alien_sm90a_jag_attn_fwd_bf16_bf16_d64"  8192)
+    ("alien_sm90a_jag_attn_fwd_bf16_bf16_d192" 24576)
+    ("alien_sm90a_jag_attn_fwd_bf16_bf16_d256" 32768)
+    ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d64"  4096)
+    ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d192" 12288)
+    ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d256" 16384)
+    ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d64"  4096)
+    ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d192" 12288)
+    ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d256" 16384)))
+
+;; Pins NaN propagation in every attention kernel's online softmax, ReLU NaN propagation & GELU large-negative
+
+;; Verifies GQA-8 TC decode reduce LSE lg2 is guarded on f_gl >u 0.0 (matches ns==1 sentinel).
+(def- check-gqa8-lse-pin! ((ptx str)) -> bool
+  (let* ((body (kernel-body ptx "flash_decode_tc_gqa8_reduce_d128_bf16"))
+         (lg (string-find body "lg2.approx.ftz.f32 " 0))
+         (lgc (if (fx>= lg 0) (string-find body ", " lg) -1))
+         (lgs (if (fx>= lgc 0) (string-find body ";" lgc) -1))
+         (lg-dst (if (fx> lgc (fx+ lg 19)) (sub body (fx+ lg 19) lgc) ""))
+         (f-gl (if (fx> lgs (fx+ lgc 2)) (sub body (fx+ lgc 2) lgs) ""))
+         (gtu-pat (cat ", " f-gl ", 0f00000000;"))
+         (gp-end (if (fx> (len f-gl) 0) (string-find body gtu-pat 0) -1))
+         (gp0 (if (fx> gp-end 18) (string-find body "setp.gtu.f32 " (fx- gp-end 24)) -1))
+         (gtu-tmp (if (and (fx>= gp0 0) (fx> gp-end (fx+ gp0 13))) (sub body (fx+ gp0 13) gp-end) ""))
+         (cp-pat (cat ", " gtu-tmp ", " gtu-tmp ";"))
+         (cp-end (if (fx> (len gtu-tmp) 0) (string-find body cp-pat gp-end) -1))
+         (cp0 (if (fx> cp-end 16) (string-find body "or.pred " (fx- cp-end 18)) -1))
+         (gtu-pred (if (and (fx>= cp0 0) (fx> cp-end (fx+ cp0 8))) (sub body (fx+ cp0 8) cp-end) gtu-tmp))
+         (w1 (if (fx>= lg 0) (if (fx< (fx+ lg 260) (len body)) (fx+ lg 260) (len body)) 0))
+         (post (if (fx>= lg 0) (sub body lg w1) ""))
+         (ap0 (string-find post "add.rn.f32 " 0))
+         (ap1 (if (fx>= ap0 0) (string-find post "," (fx+ ap0 11)) -1))
+         (aps (if (fx>= ap0 0) (string-find post ";" ap0) -1))
+         (add-dst (if (fx> ap1 (fx+ ap0 11)) (sub post (fx+ ap0 11) ap1) ""))
+         (add-ln (if (fx> aps ap0) (sub post ap0 (fx+ aps 1)) ""))
+         (add-src-pat (cat ", " lg-dst ", "))
+         (ms0 (if (fx> (len add-ln) 0) (string-find add-ln add-src-pat 0) -1))
+         (m-gl (if (and (fx>= ms0 0) (fx> (len add-ln) (fx+ (fx+ ms0 (len add-src-pat)) 1)))
+                 (sub add-ln (fx+ ms0 (len add-src-pat)) (fx- (len add-ln) 1)) ""))
+         (mp0 (string-find post "mul.rn.f32 " 0))
+         (mp1 (if (fx>= mp0 0) (string-find post "," (fx+ mp0 11)) -1))
+         (mps (if (fx>= mp0 0) (string-find post ";" mp0) -1))
+         (mul-dst (if (fx> mp1 (fx+ mp0 11)) (sub post (fx+ mp0 11) mp1) ""))
+         (mul-ln (if (fx> mps mp0) (sub post mp0 (fx+ mps 1)) ""))
+         (sp0 (string-find post "selp.f32 " 0))
+         (sp1 (if (fx>= sp0 0) (string-find post ";" sp0) -1))
+         (selp-ln (if (fx> sp1 sp0) (sub post sp0 (fx+ sp1 1)) "")))
+    (check! "GQA-8 TC decode reduce guards LSE lg2 on f_gl >u 0.0 (matches ns==1 sentinel)"
+            (and (fx>= lg 0) (fx> (len lg-dst) 0) (fx> (len f-gl) 0)
+                 (fx> (len gtu-pred) 0) (fx> (len add-dst) 0) (fx> (len m-gl) 0) (fx> (len mul-dst) 0)
+                 (s/contains body (cat "mov.f32 " m-gl ", 0fFF800000;"))
+                 (s/contains body (cat "max.NaN.f32 %tf0, " m-gl ", "))
+                 (s/contains add-ln (cat ", " lg-dst ", " m-gl ";"))
+                 (s/contains mul-ln (cat ", " add-dst ", 0f3F317218;"))
+                 (s/contains selp-ln (cat ", " mul-dst ", 0fFF800000, " gtu-pred ";"))))))
+
+
+;; Verify the nine one-warpgroup variants for all three dtype pairs before checking their staged loads.
+(def- check-wgmma-softmax! ((ptx str) (specs (list any))) -> bool
+  (if (null specs)
+    t
+    (let* ((name (nth 0 (car specs)))
+           (body (kernel-body ptx name)))
+      (count-is! name body "max.NaN.f32 " 38)
+      (count-is! name body "setp.gtu.f32 " 4)
+      (check! (cat name ": both max validity and sum validity use unordered comparisons")
+              (and (fx= (count-setp-gtu-imm body ", 0fFF000000;" 0 0) 2)
+                   (fx= (count-setp-gtu-imm body ", 0f00000000;" 0 0) 2)))
+      (lacks-all! name body '("setp.gt.f32 "))
+      (count-is! name body "mbarrier.init.shared::cta.b64" 4)
+      (check-wgmma-softmax! ptx (cdr specs)))))
+
+;; Pin one D=128 kernel's online softmax: every row-max and new-max site propagates NaNs,
+;; and every validity predicate is unordered, at the exact site counts the emitter produces.
+(def- check-d128-softmax! ((ptx str) (specs (list (pair str bool)))) -> bool
+  (if (null specs)
+    t
+    (let* ((name (car (car specs))) (fp8 (cdr (car specs))) (body (kernel-body ptx name)))
+      (count-is! name body " %f_rm0, %f_rm0, " 114)
+      (count-is! name body " %f_rm1, %f_rm1, " 114)
+      (count-is! name body " %f_nm0, %f_m0, %f_rm0" 6)
+      (count-is! name body " %f_nm1, %f_m1, %f_rm1" 6)
+      (count-is! name body " %p_v0, %f_nm0, 0fFF000000" 6)
+      (count-is! name body " %p_v1, %f_nm1, 0fFF000000" 6)
+      (count-is! name body " %p_l0v, %f_l0, 0f00000000" 1)
+      (count-is! name body " %p_l1v, %f_l1, 0f00000000" 1)
+      (check! (cat name ": row max, new max, and validity preserve NaNs")
+              (and (all-ops-are? body "max.NaN.f32" " %f_rm0, %f_rm0, ")
+                   (all-ops-are? body "max.NaN.f32" " %f_rm1, %f_rm1, ")
+                   (all-ops-are? body "max.NaN.f32" " %f_nm0, %f_m0, %f_rm0")
+                   (all-ops-are? body "max.NaN.f32" " %f_nm1, %f_m1, %f_rm1")
+                   (all-ops-are? body "setp.gtu.f32" " %p_v0, %f_nm0, 0fFF000000")
+                   (all-ops-are? body "setp.gtu.f32" " %p_v1, %f_nm1, 0fFF000000")
+                   (all-ops-are? body "setp.gtu.f32" " %p_l0v, %f_l0, 0f00000000")
+                   (all-ops-are? body "setp.gtu.f32" " %p_l1v, %f_l1, 0f00000000")))
+      (lacks-all! name body '("max.f32 %f_rm" "max.f32 %f_nm" "setp.gt.f32 %p_v" "setp.gt.f32 %p_l"))
+      ;; The FP8 branch of the row-max update rescales by 8.0 where BF16 negates, six times each.
+      ;; Pinning both lines per entry is what keeps an FP8-only edit from hiding behind BF16.
+      (count-is! name body "sub.f32 %f_nml0, 0f41000000, %f_m0; sub.f32 %f_nml1, 0f41000000, %f_m1;"
+                 (if fp8 6 0))
+      (count-is! name body "neg.f32 %f_nml0, %f_m0; neg.f32 %f_nml1, %f_m1;" (if fp8 0 6))
+      (check-d128-softmax! ptx (cdr specs)))))
+
+;; Keep the original unordered softmax pins on all three D=128 entries, not just BF16, since
+;; the module-wide original also caught the FP8 branch. The overflow guards are BF16-only.
+(def- check-wgmma-persistent! ((ptx str)) -> bool
+  (check-d128-softmax! ptx
+    (list (cons "alien_sm90a_jag_attn_fwd_bf16_bf16_d128" nil)
+          (cons "alien_sm90a_jag_attn_fwd_e4m3_bf16_d128" t)
+          (cons "alien_sm90a_jag_attn_fwd_e4m3_e4m3_d128" t)))
+  (let ((body (kernel-body ptx "alien_sm90a_jag_attn_fwd_bf16_bf16_d128")))
+    (has-all! "persistent FA3 overflow guards" body
+      '("mul.lo.u64 %rd_t0, %rd_B, %rd_H; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;"
+        "mul.lo.u64 %rd_t0, %rd_t0, %rd_nqt; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;"))))
+
+;; Check Hopper and both fallback modules, including staged K operands and the live PTX fault variants.
+(def- check-wgmma! () -> i64
+  (let ((sm90a (wg/emit-sm90a-wgmma-ptx))
+        (sm80 (wg/emit-sm80-wgmma-fb-ptx))
+        (sm89 (wg/emit-sm89-wgmma-fb-ptx))
+        (specs (sm90a-1wg-attns)))
+    ;; The ISA verifier checks every entry; the K-stage checks below cover the specialized Hopper protocol.
+    (check-wgmma-persistent! sm90a)
+    (check-wgmma-softmax! sm90a specs)
+    (check-pt-helpers!)
+    (check-attn-k-stages! (split-ptx-entries sm90a 0 nil) specs)
+    (check-sm90a-gir-gemms! sm90a
+      '("alien_sm90a_grouped_gemm_bf16_bf16" "alien_sm90a_grouped_gemm_bf16_f32"
+        "alien_sm90a_grouped_gemm_e4m3_bf16" "alien_sm90a_grouped_gemm_e4m3_f32" "alien_sm90a_grouped_gemm_e4m3_e4m3"))
+    (check! "Ampere fallback: all 12 attention and 5 GEMM epilogues" (check-fb-gir-entries (split-ptx-entries sm80 0 nil) 0 0))
+    (check! "Ada fallback: all 12 attention and 5 GEMM epilogues" (check-fb-gir-entries (split-ptx-entries sm89 0 nil) 0 0))
+    (check! "GELU does not consume an unrelated multiply source"
+            (fx= (count-gir-gelu-lines '("setp.lt.f32 %tp0, %ra_acc_0, 0fC1400000;"
+                                         "selp.f32 %tf0, 0f00000000, %vf5, %tp0;"
+                                         "mov.f32 %vf5, %tf0;"
+                                         "mul.rn.f32 %tf0, %ra_acc_1, %vf5;"
+                                         "mov.f32 %ra_acc_0, %tf0;") 0) 0))
+    (fx+ (check-module! "WGMMA Hopper" sm90a "sm_90a" 17 cg/verify-cabi-ptx-isa) (fx+ (check-module! "WGMMA Ampere fallback" sm80 "sm_80" 17 cg/verify-cabi-ptx) (check-module! "WGMMA Ada fallback" sm89 "sm_89" 17 cg/verify-cabi-ptx)))));; Pin the 64 BF16x2 product contributions in the NVFP4 GEMV entry used by the WGMMA test.
+(def- check-nvfp4! () -> i64
+  (let ((ptx (nv/emit-nvfp4-ptx)))
+    (count-is! "NVFP4 BF16 GEMV M=8" (kernel-body ptx "nvfp4_gemv_m8_bf16") "add.rn.f32 %tf4, %vf0, %tf3;" 64)
+    (check-module! "NVFP4" ptx "sm_80" 46 cg/verify-cabi-ptx)))
+
+;; Run one fail-closed group per mixed source; shared emitter modules are only emitted once.
+(def main () -> i64 !io
+  (let ((entries (fx+ (check-recsys!) (fx+ (check-dw-stream!) (fx+ (check-flash!) (fx+ (check-xform!) (fx+ (check-swish!) (fx+ (check-wgmma!) (fx+ (check-nvfp4!) (check-hopper-soc!))))))))))
+    (print (cat "[PASS] emitter coverage batch 1: 8 groups, 19 PTX modules, "
+                (str entries) " verified entries"))
+    0))

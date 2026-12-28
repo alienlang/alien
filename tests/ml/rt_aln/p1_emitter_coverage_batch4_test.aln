@@ -1,0 +1,655 @@
+;;; Exercise the production GIR -> PTX emitters in memory, without a runtime or assembler.
+;;; M12 and CR15 share the complete RecSys plan module. W4B and CR6 also pin the
+;;; SR and fast HSTU groups within it, and the SR kernels run in the PTX interpreter
+;;; below. W32B's Hopper fixture used mock launches; check the actual BF16 and FP8
+;;; entries behind that dispatch here. The bulk overlay builds in W32B and M20's CPU
+;;; selftest were fixture setup, not PTX audits. Legacy W4B keeps its alignment,
+;;; exited-lane, shuffle, weight-decay, and FTZ checks until they are separately moved; nothing
+;;; here deletes those legacy tests.
+;;;
+;;; This file verifies 107 entries and batch 1 verifies 271. The 17 Hopper WGMMA and
+;;; 4 Hopper SoC entries appear in both, so together they cover 357 distinct entries,
+;;; counting those 21 shared Hopper entries once. Assembly, spill, and warning
+;;; checks need a real assembler, so they stay in the separate ptxas gates.
+
+(import str :as s)
+(import ptx_emit_cabi :as cg)
+(import ml.philox :as ph)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import emit_p1b_util :as pu)
+(import emit_plan_ops :as plan)
+(import emit_tbe_fast :as tbe)
+(import emit_hstu_fast :as hstu)
+(import emit_topk_fast :as topk)
+(import emit_sm90a_wgmma :as wg)
+(import hopper_soc :as hs)
+
+;; Count one successful assertion or stop with the failing contract.
+(def- check! ((label str) (pass bool)) -> i64
+  (if pass 1 (error (cat "batch 4 emitter: " label))))
+
+;; Verify the module with the backend's Oracle 2 checks and pin its target and entry count.
+(def- check-module! ((ptx str) (target str) (entries i64) (verify (fn (str) (pair sym any)))) -> i64
+  (let* ((r (verify ptx))
+         (n (check! (cat target " module: expected " (str entries) " verified entries, got " (format-sexp r))
+                    (and (eq (car r) 'ok) (equal (cdr r) entries))))
+         (arch (check! (cat "missing .target " target) (s/contains ptx (cat "\n.target " target "\n")))))
+    (fx+ n arch)))
+
+;; Isolate one complete entry, stopping before the next entry so op checks cannot match a neighboring kernel.
+(def- entry ((ptx str) (name str)) -> str
+  (let* ((start (string-find ptx (cat ".visible .entry " name "(") 0))
+         (_found (if (fx< start 0) (error (cat "missing PTX entry: " name)) t))
+         (next (string-find ptx "\n.visible .entry " (fx+ start 1))))
+    (sub ptx start (if (fx< next 0) (len ptx) next))))
+
+;; Count nonoverlapping token occurrences starting at pos.
+(def- count-token ((text str) (token str) (pos i64) (n i64)) -> i64
+  (let ((i (string-find text token pos)))
+    (if (fx< i 0) n (count-token text token (fx+ i (len token)) (fx+ n 1)))))
+
+;; Pin each expected entry name and arity independently of the emitter's registry.
+(def- check-abis! ((ptx str) (specs (list (pair str i64))) (n i64)) -> i64
+  (if (null specs)
+    n
+    (let* ((name (car (car specs))) (want (cdr (car specs)))
+           (seg (entry ptx name)) (close (string-find seg ")" 0))
+           (got (if (fx< close 0) -1 (count-token (sub seg 0 close) ".param " 0 0)))
+           (a (check! (cat name " expected " (str want) " params, got " (str got)) (fx= got want))))
+      (check-abis! ptx (cdr specs) (fx+ n a)))))
+
+;; Count each required token independently for precise failure diagnostics.
+(def- check-tokens! ((label str) (text str) (tokens (list str)) (n i64)) -> i64
+  (if (null tokens)
+    n
+    (let ((a (check! (cat label " missing " (car tokens)) (s/contains text (car tokens)))))
+      (check-tokens! label text (cdr tokens) (fx+ n a)))))
+
+;; CR15: CSR decoders must load both widths and sign-extend i32 before using it as i64.
+(def- check-csr! ((ptx str) (names (list str)) (load-op str) (n i64)) -> i64
+  (if (null names)
+    n
+    (let* ((name (car names))
+           (a (check-tokens! name (entry ptx name) (list (cat load-op ".s32 ") (cat load-op ".s64 ") "cvt.s64.s32 ") n)))
+      (check-csr! ptx (cdr names) load-op a))))
+
+;; M12 R16: split one instruction's operands, rejecting any different mnemonic.
+(def- operands ((ln str) (mnemonic str)) -> (list str)
+  (let* ((line (s/trim ln)) (pfx (cat mnemonic " ")) (semi (string-find line ";" 0)))
+    (if (and (s/starts-with line pfx) (fx>= semi (len pfx)))
+      (s/split-str (sub line (len pfx) semi) ", ")
+      nil)))
+
+;; Match the full 12-instruction dense-bias address chain, including register flow
+;; from wide b * H through h, S * S and the FP32 byte stride to the final address.
+(def- dense-bias-chain? ((ls (list str))) -> bool
+  (if (null (nth 11 ls))
+    nil
+    (let* ((mw (operands (nth 0 ls) "mul.wide.u32"))
+           (cv (operands (nth 1 ls) "cvt.u64.u32"))
+           (ad (operands (nth 2 ls) "add.u64"))
+           (mv (operands (nth 3 ls) "mov.u64"))
+           (sq (operands (nth 4 ls) "mul.lo.s64"))
+           (sm (operands (nth 5 ls) "mov.s64"))
+           (b1 (operands (nth 6 ls) "mov.b64"))
+           (ml (operands (nth 7 ls) "mul.lo.s64"))
+           (b2 (operands (nth 8 ls) "mov.b64"))
+           (sh (operands (nth 9 ls) "shl.b64"))
+           (mo (operands (nth 10 ls) "mov.u64"))
+           (pa (operands (nth 11 ls) "add.u64")))
+      (if (and (fx= (length mw) 3) (s/starts-with (nth 1 mw) "%") (s/starts-with (nth 2 mw) "%")
+               (fx= (length cv) 2) (fx= (length ad) 3) (fx= (length mv) 2)
+               (equal (nth 1 ad) (nth 0 mw)) (equal (nth 2 ad) (nth 0 cv)) (equal (nth 1 mv) (nth 0 ad))
+               (fx= (length sq) 3) (equal (nth 1 sq) (nth 2 sq))
+               (fx= (length sm) 2) (equal (nth 1 sm) (nth 0 sq))
+               (fx= (length b1) 2) (equal (nth 1 b1) (nth 0 mv))
+               (fx= (length ml) 3) (equal (nth 1 ml) (nth 0 b1)) (equal (nth 2 ml) (nth 0 sm))
+               (fx= (length b2) 2) (equal (nth 1 b2) (nth 0 ml))
+               (fx= (length sh) 3) (equal (nth 1 sh) (nth 0 b2)) (equal (nth 2 sh) "2")
+               (fx= (length mo) 2) (equal (nth 1 mo) (nth 0 sh))
+               (fx= (length pa) 3) (equal (nth 2 pa) (nth 0 mo)))
+        t
+        (dense-bias-chain? (cdr ls))))))
+
+;; Replay the R16 truncation control against each live kernel, not a synthetic positive fixture.
+(def- check-dense-bias! ((ptx str) (names (list str)) (n i64)) -> i64
+  (if (null names)
+    n
+    (let* ((name (car names)) (seg (entry ptx name))
+           (wide (check! (cat name " must compute the 64-bit dense-bias address") (dense-bias-chain? (s/split-lines seg))))
+           (no-mad (check! (cat name " uses 32-bit mad.lo.s32") (not (s/contains seg "mad.lo.s32 "))))
+           (mutant (s/replace-all seg "mul.wide.u32 " "mul.lo.u32 "))
+           (reject (check! (cat name " widening audit must reject truncation") (not (dense-bias-chain? (s/split-lines mutant))))))
+      (check-dense-bias! ptx (cdr names) (fx+ n (fx+ wide (fx+ no-mad reject)))))))
+
+;; Pin the 15 base RecSys entries and the CR15 CSR path in the four affected base TBE kernels.
+(def- check-recsys-core! ((ptx str)) -> i64
+  (->>
+    (check-abis! ptx
+      '(("alien_pr_tbe_fwd" . 16) ("alien_pr_tbe_insert" . 12) ("alien_pr_tbe_assign" . 7)
+        ("alien_pr_tbe_accum" . 18) ("alien_pr_tbe_adagrad" . 13) ("alien_pr_tbe_quant_fwd" . 18)
+        ("alien_pr_interact_fwd" . 6) ("alien_pr_interact_bwd" . 7) ("alien_pr_gemm_epi" . 8)
+        ("alien_pr_p2j_bsearch" . 9) ("alien_pr_hstu_fwd" . 23) ("alien_pr_hstu_dq" . 23) ("alien_pr_hstu_dkv" . 23)
+        ("alien_pr_interact_fwd_smem" . 6) ("alien_pr_interact_bwd_smem" . 7)) 0)
+    (check-csr! ptx
+      '("alien_pr_tbe_fwd" "alien_pr_tbe_quant_fwd" "alien_pr_tbe_insert" "alien_pr_tbe_accum")
+      "ld.global")
+    (check-dense-bias! ptx
+      '("alien_pr_hstu_fwd" "alien_pr_hstu_dq" "alien_pr_hstu_dkv"))))
+
+;; Pin all F32, BF16 and FP16 fast TBE entry ABIs and the non-caching CSR loads.
+(def- check-tbe-fast! ((ptx str)) -> i64
+  (let ((n (check-abis! ptx
+             '(("alien_tbe_fwd_v4" . 16) ("alien_tbe_fwd_v8" . 16) ("alien_tbe_fwd_bf16" . 16) ("alien_tbe_fwd_f16" . 16)
+               ("alien_tbe_bwd_owner" . 9) ("alien_tbe_bwd_keys" . 15) ("alien_tbe_bwd_heads" . 5)
+               ("alien_tbe_rs_hist" . 5) ("alien_tbe_rs_scan" . 2) ("alien_tbe_rs_scatter" . 8)
+               ("alien_tbe_bwd_update_v4" . 16) ("alien_tbe_bwd_update_v8" . 16)
+               ("alien_tbe_bwd_update_v4_bf16" . 16) ("alien_tbe_bwd_update_v8_bf16" . 16)
+               ("alien_tbe_bwd_update_v4_f16" . 16) ("alien_tbe_bwd_update_v8_f16" . 16)
+               ("alien_tbe_bwd_long_v4" . 15) ("alien_tbe_bwd_long_v8" . 15)
+               ("alien_tbe_bwd_long_v4_bf16" . 15) ("alien_tbe_bwd_long_v8_bf16" . 15)
+               ("alien_tbe_bwd_long_v4_f16" . 15) ("alien_tbe_bwd_long_v8_f16" . 15) ("alien_cr8_silu_ip" . 3)) 0)))
+    (check-csr! ptx '("alien_tbe_fwd_v4" "alien_tbe_fwd_v8" "alien_tbe_fwd_bf16" "alien_tbe_fwd_f16"
+                      "alien_tbe_bwd_owner" "alien_tbe_bwd_keys") "ld.global.nc" n)))
+
+;; Require the Philox multipliers and Weyl increments in each SR kernel, with its dtype tag(s).
+(def- check-philox! ((ptx str) (names (list str)) (tags (list str)) (n i64)) -> i64
+  (if (null names)
+    n
+    (let* ((name (car names))
+           (a (check-tokens! name (entry ptx name) (append '("3528531795" "3449720151" "2654435769" "3144134277") tags) n)))
+      (check-philox! ptx (cdr names) tags a))))
+
+;; Build (f 0) .. (f n-1) in order.
+(def- ints ((i i64) (n i64) (f (fn (i64) i64)) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (ints (fx+ i 1) n f (cons (funcall f i) acc))))
+
+;; Extract one verbatim entry and give the interpreter its launch bound.
+(def- sr-entry-ptx ((ptx str) (kn str)) -> str
+  (let* ((sig (cat ".visible .entry " kn "("))
+         (i0 (string-find ptx sig 0))
+         (_c (check! (cat "missing entry " kn) (fx>= i0 0)))
+         (p1 (string-find ptx ")" i0))
+         (b0 (string-find ptx "{" p1))
+         (b1 (string-find ptx "\n}\n" b0)))
+    (cat ".version 7.0\n.target sm_80\n.address_size 64\n" (sub ptx i0 (fx+ p1 1))
+         "\n.maxntid 32, 1, 1\n" (sub ptx b0 (fx+ b1 3)))))
+
+;; Reinterpret a u32 word as the signed i32 the simulator buffers hold.
+(def- u32-to-s32 ((u i64)) -> i64
+  (let ((m (fxand u 4294967295))) (if (fx>= m 2147483648) (fx- m 4294967296) m)))
+
+;; Pack u32 words into a persistent vector of signed lanes.
+(def- pvec-of ((xs (list i64)) (pv any)) -> any
+  (if (null xs) pv (pvec-of (cdr xs) (pvec-push pv (u32-to-s32 (car xs))))))
+
+;; Build one simulator buffer from u32 words.
+(def- simbuf-u32 ((id i64) (xs (list i64))) -> any
+  (sim/make-simbuf id 'i32 (pvec-of xs (pvec-empty))))
+
+;; Derive the per-step Philox key exactly as the runtime does, in pure Alien.
+(def- sr-step-keys ((seed i64) (step i64)) -> (pair i64 i64)
+  (let ((r (ph/philox-4x32-10
+             (list (fxand step 4294967295) (fxand (fxshr step 32) 4294967295) 1397771348 1262836016)
+             (ph/rng-key (fxand seed 4294967295) (fxand (fxshr seed 32) 4294967295)))))
+    (cons (nth 0 r) (nth 1 r))))
+
+;; Reference BF16 stochastic rounding: NaN canonicalizes, Inf stays Inf, finite adds the low random word.
+(def- bf16-sr-ref ((u i64) (rnd i64)) -> i64
+  (let ((a (fxand u 2147483647)))
+    (cond ((fx> a 2139095040) 32704)
+          ((fx= a 2139095040) (fxshr u 16))
+          (t (fxand (fxshr (fx+ u (fxand rnd 65535)) 16) 65535)))))
+
+;; Reference FP16 subnormal stochastic rounding, covering the shallow, deep, and underflow shifts.
+(def- f16-sr-sub-ref ((sign i64) (a i64) (rnd i64)) -> i64
+  (let* ((exp (fxshr a 23)) (r24 (fxshr rnd 8)) (sig (fxor 8388608 (fxand a 8388607))) (sh (fx- 126 exp)))
+    (cond ((fx= exp 0) (fxor sign (if (fx= r24 0) 1 0)))
+          ((fx<= sh 24)
+           (let* ((q (fxshr sig sh))
+                  (rem (fxand sig (fx- (fxshl 1 sh) 1)))
+                  (sc (fxshl rem (fx- 24 sh))))
+             (fxor sign (if (fx> sc r24) (fx+ q 1) q))))
+          ((fx<= sh 47) (fxor sign (if (fx> sig (fxshl r24 (fx- sh 24))) 1 0)))
+          (t (fxor sign (if (fx= r24 0) 1 0))))))
+
+;; Reference FP16 stochastic rounding: canonical NaN, signed Inf and zero, saturation, normals, subnormals.
+(def- f16-sr-ref ((u i64) (rnd i64)) -> i64
+  (let ((sign (fxand (fxshr u 16) 32768)) (a (fxand u 2147483647)))
+    (cond ((fx> a 2139095040) 32256)
+          ((fx= a 2139095040) (fxor sign 31744))
+          ((fx= a 0) sign)
+          ((fx>= a 1199570944) (fxor sign 31744))
+          ((fx>= a 947912704)
+           (let* ((rn (fx+ a (fxand rnd 8191))) (e (fxand (fxshr rn 23) 255)))
+             (if (fx>= e 143)
+               (fxor sign 31744)
+               (fxor sign (fxor (fxshl (fx- e 112) 10) (fxand (fxshr rn 13) 1023))))))
+          (t (f16-sr-sub-ref sign a rnd)))))
+
+;; Decode an FP16 word to f32 bits (the test's weights include Inf, NaN, zeros, and normals).
+(def- f16-to-f32-bits ((u i64)) -> i64
+  (let ((sign (fxshl (fxand u 32768) 16)) (exp (fxand (fxshr u 10) 31)) (frac (fxand u 1023)))
+    (cond ((fx= exp 31) (fxor sign (if (fx= frac 0) 2139095040 2143289344)))
+          ((and (fx= exp 0) (fx= frac 0)) sign)
+          ((fx= exp 0) (f64->f32-bits (if (fx= sign 0) (f64/ (f64 frac) 16777216.0) (f64/ (f64- 0.0 (f64 frac)) 16777216.0))))
+          (t (fxor sign (fxor (fxshl (fx+ exp 112) 23) (fxshl frac 13)))))))
+
+;; Widen a stored BF16 or FP16 weight to f32 bits, as the kernel loads do.
+(def- w-to-f32-bits ((bf16 bool) (u i64)) -> i64
+  (if bf16 (fxshl u 16) (f16-to-f32-bits u)))
+
+;; Initial weight word: Inf, -Inf, a payloaded NaN, and the largest finite value lead each row.
+;; Tiny-magnitude columns start at zero, and the rest are ordinary signed normals.
+(def- sr-weight ((bf16 bool) (row i64) (col i64)) -> i64
+  (cond ((fx= col 0) (if bf16 32640 31744))
+        ((fx= col 1) (if bf16 65408 64512))
+        ((fx= col 2) 32767)
+        ((fx= col 3) (if bf16 32639 31743))
+        ((fx= col 8) 32768)
+        ((or (fx= col 12) (fx= col 13)) 0)
+        ((fx< col 9) 0)
+        (t (let ((mag (if bf16
+                        (fx+ 15936 (fxmod (fx+ (fx* col 37) (fx* row 11)) 256))
+                        (fx+ 13312 (fxmod (fx+ (fx* col 53) (fx* row 17)) 512)))))
+             (if (fx= (fxmod col 3) 0) (fx+ mag 32768) mag)))))
+
+;; Two crafted mask probe columns: the gradient negates a value whose low bits make an
+;; off-by-one random mask carry into the kept bits on a kernel whose Philox word is odd.
+;; Special columns act on the first occurrence only; ordinary columns carry rich low
+;; mantissa bits, so the random word shows in the stored result.
+(def- sr-grad-bits ((occ i64) (col i64) (ks (pair i64 i64))) -> i64
+  (cond ((and (fx< col 9) (fx> occ 0)) 0)
+        ((and (or (fx= col 12) (fx= col 13)) (fx> occ 0)) 0)
+        ((fx= col 0) (f64->f32-bits 0.5))
+        ((fx= col 1) (f64->f32-bits -0.5))
+        ((fx= col 2) (f64->f32-bits 0.25))
+        ((fx= col 3) (f64->f32-bits -100.0))
+        ((fx= col 4) (fxor 2147483648 (fxor (fxshl 111 23) 5592405)))
+        ((fx= col 5) (fxor 2147483648 (fxor (fxshl 97 23) 2796202)))
+        ((fx= col 6) (fxor 2147483648 (fxor (fxshl 67 23) 699050)))
+        ((fx= col 7) (fxor 2147483648 (fxor (fxshl 113 23) 1193046)))
+        ((fx= col 8) 0)
+        ((fx= col 12)
+         (let ((r0 (fxand (nth 0 (ph/philox-4x32-10 (list 3 1 0 1397899846) ks)) 65535)))
+           (fxor 2147483648 (fxor 1065353216 (fxand (fx- 65536 r0) 65535)))))
+        ((fx= col 13)
+         (let ((r0 (fxand (nth 1 (ph/philox-4x32-10 (list 3 1 0 1397900849) ks)) 8191)))
+           (fxor 2147483648 (fxor 1065353216 (fxand (fx- 8192 r0) 8191)))))
+        (t (let* ((m (fx+ 8388608 (fxmod (fx+ (fx* (fx+ col (fx* occ 131)) 499979) 123457) 8388608)))
+                  (g (f64/ (f64 m) 33554432.0)))
+             (f64->f32-bits (if (fx= (fxmod (fx+ col occ) 3) 1) (f64- 0.0 g) g))))))
+
+;; Round one f64 that holds an exact f32 operation back to f32.
+(def- f32-of ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; Total gradient the kernel accumulates: occurrence weights are powers of two (1, 1/2, 1/4),
+;; so each product is exact and only the additions round, exactly as they do in the PTX.
+(def- sr-grad-total ((b i64) (occ i64) (col i64) (acc f64) (ks (pair i64 i64))) -> f64
+  (if (fx>= occ b)
+    acc
+    (sr-grad-total b (fx+ occ 1) col
+      (f32-of (f64+ acc (f64* (f32-bits->f64 (sr-grad-bits occ col ks))
+                              (if (fx= occ 0) 1.0 (if (fx= occ 1) 0.5 0.25)))))
+      ks)))
+
+;; Expected stored word: the 2^60 accumulator cannot move, eps is zero, and lr is 2^30, so the
+;; step is exactly one and one f32 subtraction feeds stochastic rounding by the Philox word.
+(def- sr-expect ((bf16 bool) (b i64) (row i64) (col i64) (ks (pair i64 i64))) -> i64
+  (let* ((w (f32-bits->f64 (w-to-f32-bits bf16 (sr-weight bf16 row col))))
+         (u (f64->f32-bits (f64- w (sr-grad-total b 0 col 0.0 ks))))
+         (rnd (nth (fxmod col 4)
+                   (ph/philox-4x32-10 (list (fx/ col 4) row 0 (if bf16 1397899846 1397900849)) ks))))
+    (if bf16 (bf16-sr-ref u rnd) (f16-sr-ref u rnd))))
+
+;; Pack two rows of u16 words into signed i32 lanes, updating only the target row when want-p.
+(def- sr-w-words ((bf16 bool) (b i64) (d i64) (target i64) (ks (pair i64 i64)) (want-p bool)) -> (list i64)
+  (ints 0 (fx* 2 (fx/ d 2))
+    (lambda ((i i64))
+      (let* ((row (fx/ i (fx/ d 2))) (col (fx* 2 (fxmod i (fx/ d 2))))
+             (word (lambda ((c i64))
+                     (if (and want-p (fx= row target)) (sr-expect bf16 b row c ks) (sr-weight bf16 row c)))))
+        (u32-to-s32 (fxor (funcall word col) (fxshl (funcall word (fx+ col 1)) 16)))))
+    nil))
+
+;; Both rows start at 2^60, which is what pins the Adagrad step to exactly one.
+(def- sr-acc () -> (list f64) (list 1152921504606846976.0 1152921504606846976.0))
+
+;; Compare one launch's weights and accumulator against the reference, bit for bit.
+(def- sr-check-out! ((label str) (res any) (want-w (list i64))) -> i64
+  (let* ((ok (check! (cat label ": " (format-sexp res)) (eq (car res) 'ok)))
+         (out-m (nth 1 (cdr res)))
+         (got-w (sim/buf-i32-to-list (map-get out-m "w")))
+         (got-a (sim/buf-f32-to-list (map-get out-m "acc")))
+         (a (check! (cat label " weights bit-exact got=" (format-sexp got-w) " want=" (format-sexp want-w))
+                    (equal got-w want-w)))
+         (c (check! (cat label " accumulator stays 2^60 got=" (format-sexp got-a))
+                    (equal got-a (sr-acc)))))
+    (fx+ ok (fx+ a c))))
+
+;; Execute alien_pr_tbe_adagrad_sr for one dtype and target row.
+(def- sr-check-pr! ((ptx str) (bf16 bool) (target i64) (seed i64) (step i64)) -> i64
+  (let* ((d 16) (ks (sr-step-keys seed step)) (dt (if bf16 "bf16" "f16"))
+         (res (pi/ptx-launch (sr-entry-ptx ptx "alien_pr_tbe_adagrad_sr") '(1 1 1) '(32 1 1)
+                (list (pi/ptx-arg-ptr (simbuf-u32 1 (sr-w-words bf16 1 d target ks nil)))
+                      (pi/ptx-arg-ptr (sim/buf-f32-from-list (sr-acc)))
+                      (pi/ptx-arg-ptr (simbuf-u32 3 (list target 0)))
+                      (pi/ptx-arg-ptr (simbuf-u32 4 (ints 0 d (lambda ((c i64)) (sr-grad-bits 0 c ks)) nil)))
+                      (pi/ptx-arg-ptr (simbuf-u32 5 '(1 0)))
+                      (sim/sim-arg-scalar 'i64 d) (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 2)
+                      (sim/sim-arg-scalar 'f32 1073741824.0) (sim/sim-arg-scalar 'f32 0.0)
+                      (sim/sim-arg-scalar 'f32 0.0) (sim/sim-arg-scalar 'f32 (f64/ 1.0 (f64 d)))
+                      (sim/sim-arg-scalar 'i32 (if bf16 1 2))
+                      (sim/sim-arg-scalar 'u32 (car ks)) (sim/sim-arg-scalar 'u32 (cdr ks)))
+                400000)))
+    (sr-check-out! (cat "pr_sr " dt " row=" (str target)) res (sr-w-words bf16 1 d target ks t))))
+
+;; Execute one fast update or long SR kernel over two rows, with the target repeated b times.
+;; Per-occurrence weights are 1 and 1/2, plus 1/4 on the long path, as the runtime feeds it.
+(def- sr-check-fast! ((ptx str) (kn str) (bf16 bool) (d i64) (lg i64) (long-p bool)
+                      (seed i64) (step i64)) -> i64
+  (let* ((b (if long-p 3 2)) (target 1) (ks (sr-step-keys seed step))
+         (keys-b (simbuf-u32 3 (ints 0 b (lambda ((i i64)) target) nil)))
+         (vals-b (simbuf-u32 4 (if long-p
+                                 (list 0 (f64->f32-bits 1.0) 1 (f64->f32-bits 0.5) 2 (f64->f32-bits 0.25))
+                                 (list 0 (f64->f32-bits 1.0) 1 (f64->f32-bits 0.5)))))
+         (dout (ints 0 (fx* b d) (lambda ((i i64)) (sr-grad-bits (fx/ i d) (fxmod i d) ks)) nil))
+         (base (list (pi/ptx-arg-ptr (simbuf-u32 1 (sr-w-words bf16 b d target ks nil)))
+                     (pi/ptx-arg-ptr (sim/buf-f32-from-list (sr-acc)))
+                     (pi/ptx-arg-ptr keys-b) (pi/ptx-arg-ptr vals-b)
+                     (pi/ptx-arg-ptr (simbuf-u32 5 (list 0 target)))
+                     (pi/ptx-arg-ptr (simbuf-u32 6 (if long-p '(1) '(1 0))))
+                     (pi/ptx-arg-ptr (simbuf-u32 7 dout))
+                     (sim/sim-arg-scalar 'u32 b) (sim/sim-arg-scalar 'u32 d)
+                     (sim/sim-arg-scalar 'f32 1073741824.0) (sim/sim-arg-scalar 'f32 0.0)
+                     (sim/sim-arg-scalar 'f32 0.0) (sim/sim-arg-scalar 'f32 (f64/ 1.0 (f64 d)))
+                     (sim/sim-arg-scalar 'i32 lg)))
+         (args (if long-p
+                 (append base (list (sim/sim-arg-scalar 'u32 4)
+                                    (sim/sim-arg-scalar 'u32 (car ks)) (sim/sim-arg-scalar 'u32 (cdr ks))))
+                 (append base (list (pi/ptx-arg-ptr (simbuf-u32 8 '(0 0)))
+                                    (pi/ptx-arg-ptr (simbuf-u32 9 '(0)))
+                                    (sim/sim-arg-scalar 'u32 (car ks)) (sim/sim-arg-scalar 'u32 (cdr ks))))))
+         (res (pi/ptx-launch (sr-entry-ptx ptx kn) '(1 1 1) '(32 1 1) args 600000)))
+    (sr-check-out! kn res (sr-w-words bf16 b d target ks t))))
+
+;; Execute the general kernel on payloaded NaN gradients: every stored word must be the
+;; canonical quiet NaN, whatever payload or sign the gradient carried.
+(def- sr-check-nan! ((ptx str) (bf16 bool)) -> i64
+  (let* ((ks (sr-step-keys 777 1))
+         (want (if bf16 32704 32256))
+         (pair (u32-to-s32 (fxor want (fxshl want 16))))
+         (res (pi/ptx-launch (sr-entry-ptx ptx "alien_pr_tbe_adagrad_sr") '(1 1 1) '(32 1 1)
+                (list (pi/ptx-arg-ptr (simbuf-u32 1 '(0 0)))
+                      (pi/ptx-arg-ptr (sim/buf-f32-from-list '(1.0)))
+                      (pi/ptx-arg-ptr (simbuf-u32 3 '(0 0)))
+                      (pi/ptx-arg-ptr (simbuf-u32 4 '(2147483647 2143289345 4290777652 2139095041)))
+                      (pi/ptx-arg-ptr (simbuf-u32 5 '(1 0)))
+                      (sim/sim-arg-scalar 'i64 4) (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 1)
+                      (sim/sim-arg-scalar 'f32 0.05) (sim/sim-arg-scalar 'f32 1.0e-5)
+                      (sim/sim-arg-scalar 'f32 0.0) (sim/sim-arg-scalar 'f32 0.25)
+                      (sim/sim-arg-scalar 'i32 (if bf16 1 2))
+                      (sim/sim-arg-scalar 'u32 (car ks)) (sim/sim-arg-scalar 'u32 (cdr ks)))
+                200000))
+         (ok (check! (cat "pr_sr NaN launch: " (format-sexp res)) (eq (car res) 'ok)))
+         (got (sim/buf-i32-to-list (map-get (nth 1 (cdr res)) "w"))))
+    (fx+ ok (check! (cat "pr_sr NaN canonical " (if bf16 "bf16" "f16") " got=" (format-sexp got))
+                    (equal got (list pair pair))))))
+
+;; Ordinary-value Adagrad gradients: every column is exactly +2 or -2 on occ 0 and
+;; zero on later occs, so every sum is exact and mean_g2 is exactly 4.
+(def- ord-grad-bits ((occ i64) (col i64)) -> i64
+  (cond ((fx> occ 0) 0)
+        ((fx= (fxmod col 2) 0) (f64->f32-bits 2.0))
+        (t (f64->f32-bits -2.0))))
+
+;; Per-column total gradient is exactly the occ-0 term: later terms are zero and
+;; every FP32 mul/add here is exact, so this f64 equals the PTX register.
+(def- ord-grad-total ((col i64)) -> f64
+  (f32-bits->f64 (ord-grad-bits 0 col)))
+
+;; Ordinary-value stored word with exact step 2/(sqrt(5+4)+1) = 1/2, then Philox SR.
+(def- ord-expect ((bf16 bool) (row i64) (col i64) (ks (pair i64 i64))) -> i64
+  (let* ((w (f32-bits->f64 (w-to-f32-bits bf16 (sr-weight bf16 row col))))
+         (u (f64->f32-bits (f64- w (f64* (ord-grad-total col) 0.5))))
+         (rnd (nth (fxmod col 4)
+                   (ph/philox-4x32-10 (list (fx/ col 4) row 0 (if bf16 1397899846 1397900849)) ks))))
+    (if bf16 (bf16-sr-ref u rnd) (f16-sr-ref u rnd))))
+
+;; Pack two weight rows like sr-w-words, but with the ordinary expectation.
+(def- ord-w-words ((bf16 bool) (d i64) (target i64) (ks (pair i64 i64)) (want-p bool)) -> (list i64)
+  (ints 0 (fx* 2 (fx/ d 2))
+    (lambda ((i i64))
+      (let* ((row (fx/ i (fx/ d 2))) (col (fx* 2 (fxmod i (fx/ d 2))))
+             (word (lambda ((c i64))
+                     (if (and want-p (fx= row target)) (ord-expect bf16 row c ks) (sr-weight bf16 row c)))))
+        (u32-to-s32 (fxor (funcall word col) (fxshl (funcall word (fx+ col 1)) 16)))))
+    nil))
+
+;; Ordinary accumulators start at 5, so the exact update on the target row is 5+4 = 9.
+(def- ord-acc () -> (list f64) (list 5.0 5.0))
+
+;; Exact accumulator after one ordinary launch: target row is 9, the other stays 5.
+(def- ord-acc-want ((target i64)) -> (list f64)
+  (if (fx= target 0) (list 9.0 5.0) (list 5.0 9.0)))
+
+;; Compare one ordinary launch: weights bit-exact and acc exactly old plus mean_g2.
+(def- ord-check-out! ((label str) (res any) (want-w (list i64)) (want-a (list f64))) -> i64
+  (let* ((ok (check! (cat label ": " (format-sexp res)) (eq (car res) 'ok)))
+         (out-m (nth 1 (cdr res)))
+         (got-w (sim/buf-i32-to-list (map-get out-m "w")))
+         (got-a (sim/buf-f32-to-list (map-get out-m "acc")))
+         (a (check! (cat label " weights bit-exact got=" (format-sexp got-w) " want=" (format-sexp want-w))
+                    (equal got-w want-w)))
+         (c (check! (cat label " accumulator is exact old+mean_g2 got=" (format-sexp got-a) " want=" (format-sexp want-a))
+                    (equal got-a want-a))))
+    (fx+ ok (fx+ a c))))
+
+;; Launch alien_pr_tbe_adagrad_sr with ordinary acc (5), lr 2, eps 1, wd 0.
+(def- ord-launch-pr ((ptx str) (bf16 bool) (target i64) (ks (pair i64 i64))) -> any
+  (pi/ptx-launch (sr-entry-ptx ptx "alien_pr_tbe_adagrad_sr") '(1 1 1) '(32 1 1)
+    (list (pi/ptx-arg-ptr (simbuf-u32 1 (ord-w-words bf16 16 target ks nil)))
+          (pi/ptx-arg-ptr (sim/buf-f32-from-list (ord-acc)))
+          (pi/ptx-arg-ptr (simbuf-u32 3 (list target 0)))
+          (pi/ptx-arg-ptr (simbuf-u32 4 (ints 0 16 (lambda ((c i64)) (ord-grad-bits 0 c)) nil)))
+          (pi/ptx-arg-ptr (simbuf-u32 5 '(1 0)))
+          (sim/sim-arg-scalar 'i64 16) (sim/sim-arg-scalar 'i64 1) (sim/sim-arg-scalar 'i64 2)
+          (sim/sim-arg-scalar 'f32 2.0) (sim/sim-arg-scalar 'f32 1.0)
+          (sim/sim-arg-scalar 'f32 0.0) (sim/sim-arg-scalar 'f32 (f64/ 1.0 (f64 16)))
+          (sim/sim-arg-scalar 'i32 (if bf16 1 2))
+          (sim/sim-arg-scalar 'u32 (car ks)) (sim/sim-arg-scalar 'u32 (cdr ks)))
+    400000))
+
+;; Execute alien_pr_tbe_adagrad_sr with ordinary values for one dtype and target row.
+(def- ord-check-pr! ((ptx str) (bf16 bool) (target i64) (seed i64) (step i64)) -> i64
+  (let* ((ks (sr-step-keys seed step)) (dt (if bf16 "bf16" "f16")))
+    (ord-check-out! (cat "pr_sr_ord " dt " row=" (str target))
+                    (ord-launch-pr ptx bf16 target ks)
+                    (ord-w-words bf16 16 target ks t) (ord-acc-want target))))
+
+;; Execute one fast update or long SR kernel with ordinary acc 5, lr 2, eps 1.
+(def- ord-check-fast! ((ptx str) (kn str) (bf16 bool) (d i64) (lg i64) (long-p bool)
+                      (seed i64) (step i64)) -> i64
+  (let* ((b (if long-p 3 2)) (target 1) (ks (sr-step-keys seed step))
+         (keys-b (simbuf-u32 3 (ints 0 b (lambda ((i i64)) target) nil)))
+         (vals-b (simbuf-u32 4 (if long-p
+                                 (list 0 (f64->f32-bits 1.0) 1 (f64->f32-bits 0.5) 2 (f64->f32-bits 0.25))
+                                 (list 0 (f64->f32-bits 1.0) 1 (f64->f32-bits 0.5)))))
+         (dout (ints 0 (fx* b d) (lambda ((i i64)) (ord-grad-bits (fx/ i d) (fxmod i d))) nil))
+         (base (list (pi/ptx-arg-ptr (simbuf-u32 1 (ord-w-words bf16 d target ks nil)))
+                     (pi/ptx-arg-ptr (sim/buf-f32-from-list (ord-acc)))
+                     (pi/ptx-arg-ptr keys-b) (pi/ptx-arg-ptr vals-b)
+                     (pi/ptx-arg-ptr (simbuf-u32 5 (list 0 target)))
+                     (pi/ptx-arg-ptr (simbuf-u32 6 (if long-p '(1) '(1 0))))
+                     (pi/ptx-arg-ptr (simbuf-u32 7 dout))
+                     (sim/sim-arg-scalar 'u32 b) (sim/sim-arg-scalar 'u32 d)
+                     (sim/sim-arg-scalar 'f32 2.0) (sim/sim-arg-scalar 'f32 1.0)
+                     (sim/sim-arg-scalar 'f32 0.0) (sim/sim-arg-scalar 'f32 (f64/ 1.0 (f64 d)))
+                     (sim/sim-arg-scalar 'i32 lg)))
+         (args (if long-p
+                 (append base (list (sim/sim-arg-scalar 'u32 4)
+                                    (sim/sim-arg-scalar 'u32 (car ks)) (sim/sim-arg-scalar 'u32 (cdr ks))))
+                 (append base (list (pi/ptx-arg-ptr (simbuf-u32 8 '(0 0)))
+                                    (pi/ptx-arg-ptr (simbuf-u32 9 '(0)))
+                                    (sim/sim-arg-scalar 'u32 (car ks)) (sim/sim-arg-scalar 'u32 (cdr ks))))))
+         (res (pi/ptx-launch (sr-entry-ptx ptx kn) '(1 1 1) '(32 1 1) args 600000)))
+    (ord-check-out! kn res (ord-w-words bf16 d target ks t) (ord-acc-want target))))
+
+;; True iff dropping the accumulator store is caught: weights stay right but acc stays 5.
+(def- ord-acc-mutant-fails-p ((ptx str)) -> bool
+  (let* ((mut (s/replace-all ptx "st.global.f32 [%vrdu6], %vf9;" "mov.f32 %vf9, %vf9;"))
+         (ks (sr-step-keys 9101 3))
+         (want-w (ord-w-words t 16 0 ks t))
+         (res (ord-launch-pr mut t 0 ks)))
+    (and (not (equal mut ptx)) (eq (car res) 'ok)
+         (equal (sim/buf-i32-to-list (map-get (nth 1 (cdr res)) "w")) want-w)
+         (not (equal (sim/buf-f32-to-list (map-get (nth 1 (cdr res)) "acc")) (ord-acc-want 0))))))
+
+;; True iff zeroing eps in the PTX is caught: acc stays right (9) but weights move.
+(def- ord-eps-mutant-fails-p ((ptx str)) -> bool
+  (let* ((mut (s/replace-all ptx "ld.param.f32 %vf1, [p_eps];" "mov.f32 %vf1, 0f00000000;"))
+         (ks (sr-step-keys 9101 3))
+         (want-w (ord-w-words t 16 0 ks t))
+         (res (ord-launch-pr mut t 0 ks)))
+    (and (not (equal mut ptx)) (eq (car res) 'ok)
+         (equal (sim/buf-f32-to-list (map-get (nth 1 (cdr res)) "acc")) (ord-acc-want 0))
+         (not (equal (sim/buf-i32-to-list (map-get (nth 1 (cdr res)) "w")) want-w)))))
+
+;; Run ordinary-value launches on all nine SR kernels plus the two mutant guards.
+(def- check-tbe-sr-ord! ((ptx str)) -> i64
+  (fx+ (fx+ (ord-check-pr! ptx t 0 9101 3) (ord-check-pr! ptx t 1 9101 3))
+       (fx+ (fx+ (ord-check-pr! ptx nil 0 9102 4) (ord-check-pr! ptx nil 1 9102 4))
+            (fx+ (check! "ordinary accumulator-store mutant must fail" (ord-acc-mutant-fails-p ptx))
+                 (fx+ (check! "ordinary eps-zero mutant must fail" (ord-eps-mutant-fails-p ptx))
+                      (fx+ (fx+ (ord-check-fast! ptx "alien_tbe_bwd_update_v4_bf16_sr" t 16 2 nil 9201 1)
+                                (ord-check-fast! ptx "alien_tbe_bwd_update_v8_bf16_sr" t 136 5 nil 9202 2))
+                           (fx+ (fx+ (ord-check-fast! ptx "alien_tbe_bwd_update_v4_f16_sr" nil 16 2 nil 9203 3)
+                                     (ord-check-fast! ptx "alien_tbe_bwd_update_v8_f16_sr" nil 136 5 nil 9204 4))
+                                (fx+ (fx+ (ord-check-fast! ptx "alien_tbe_bwd_long_v4_bf16_sr" t 16 2 t 9301 5)
+                                          (ord-check-fast! ptx "alien_tbe_bwd_long_v8_bf16_sr" t 136 5 t 9302 6))
+                                     (fx+ (ord-check-fast! ptx "alien_tbe_bwd_long_v4_f16_sr" nil 16 2 t 9303 7)
+                                          (ord-check-fast! ptx "alien_tbe_bwd_long_v8_f16_sr" nil 136 5 t 9304 8))))))))))
+
+;; Execute all nine SR kernels in the interpreter, as gate 1b of the original TBE SR suite did,
+;; but against the pure-Alien reference above rather than a host runtime.
+(def- check-tbe-sr-exec! ((ptx str)) -> i64
+  (fx+ (fx+ (sr-check-pr! ptx t 0 9011 3) (sr-check-pr! ptx t 1 9011 3))
+       (fx+ (fx+ (sr-check-pr! ptx nil 0 9012 4) (sr-check-pr! ptx nil 1 9012 4))
+            (fx+ (fx+ (sr-check-nan! ptx t) (sr-check-nan! ptx nil))
+                 (fx+ (fx+ (sr-check-fast! ptx "alien_tbe_bwd_update_v4_bf16_sr" t 16 2 nil 9021 1)
+                           (sr-check-fast! ptx "alien_tbe_bwd_update_v8_bf16_sr" t 136 5 nil 9022 2))
+                      (fx+ (fx+ (sr-check-fast! ptx "alien_tbe_bwd_update_v4_f16_sr" nil 16 2 nil 9023 3)
+                                (sr-check-fast! ptx "alien_tbe_bwd_update_v8_f16_sr" nil 136 5 nil 9024 4))
+                           (fx+ (fx+ (sr-check-fast! ptx "alien_tbe_bwd_long_v4_bf16_sr" t 16 2 t 9031 5)
+                                     (sr-check-fast! ptx "alien_tbe_bwd_long_v8_bf16_sr" t 136 5 t 9032 6))
+                                (fx+ (sr-check-fast! ptx "alien_tbe_bwd_long_v4_f16_sr" nil 16 2 t 9033 7)
+                                     (sr-check-fast! ptx "alien_tbe_bwd_long_v8_f16_sr" nil 136 5 t 9034 8)))))))))
+
+;; W4B: execute all nine SR kernels, then retain determinism, ABI, and Philox checks.
+(def- check-tbe-sr! ((ptx str)) -> i64
+  (let* ((n (check-module! ptx "sm_80" 9 cg/verify-cabi-ptx))
+         (det (check! "TBE SR PTX is not byte-deterministic" (equal ptx (tbe/emit-tbe-sr-ptx))))
+         (exec (check-tbe-sr-exec! ptx))
+         (ord (check-tbe-sr-ord! ptx)))
+    (->>
+      (check-abis! ptx
+        '(("alien_pr_tbe_adagrad_sr" . 15)
+          ("alien_tbe_bwd_update_v4_bf16_sr" . 18) ("alien_tbe_bwd_update_v8_bf16_sr" . 18)
+          ("alien_tbe_bwd_update_v4_f16_sr" . 18) ("alien_tbe_bwd_update_v8_f16_sr" . 18)
+          ("alien_tbe_bwd_long_v4_bf16_sr" . 17) ("alien_tbe_bwd_long_v8_bf16_sr" . 17)
+          ("alien_tbe_bwd_long_v4_f16_sr" . 17) ("alien_tbe_bwd_long_v8_f16_sr" . 17)) (fx+ exec (fx+ ord (fx+ n det))))
+      (check-philox! ptx
+        '("alien_pr_tbe_adagrad_sr")
+        '("1397899846" "1397900849"))
+      (check-philox! ptx
+        '("alien_tbe_bwd_update_v4_bf16_sr" "alien_tbe_bwd_update_v8_bf16_sr"
+          "alien_tbe_bwd_long_v4_bf16_sr" "alien_tbe_bwd_long_v8_bf16_sr")
+        '("1397899846"))
+      (check-philox! ptx
+        '("alien_tbe_bwd_update_v4_f16_sr" "alien_tbe_bwd_update_v8_f16_sr"
+          "alien_tbe_bwd_long_v4_f16_sr" "alien_tbe_bwd_long_v8_f16_sr")
+        '("1397900849")))))
+
+;; Require an opcode in every entry of a kernel family.
+(def- check-family-op! ((ptx str) (specs (list (pair str i64))) (op str) (n i64)) -> i64
+  (if (null specs)
+    n
+    (let* ((name (car (car specs)))
+           (a (check-tokens! name (entry ptx name) (list op) n)))
+      (check-family-op! ptx (cdr specs) op a))))
+
+;; CR6: protect the 12 standalone FF entries plus the six TC entries included in the full RecSys module.
+(def- check-hstu-fast! ((ptx str)) -> i64
+  (let* ((ff '(("alien_hstu_ff_fwd_r2" . 23) ("alien_hstu_ff_fwd_r4" . 23) ("alien_hstu_ff_fwd_r8" . 23)
+               ("alien_hstu_ff_dq_r2" . 23) ("alien_hstu_ff_dq_r4" . 23) ("alien_hstu_ff_dq_r8" . 23)
+               ("alien_hstu_ff_dkv_r2" . 23) ("alien_hstu_ff_dkv_r4" . 23) ("alien_hstu_ff_dkv_r8" . 23)
+               ("alien_hstu_ff_dbrel" . 7) ("alien_hstu_ff_dbdense" . 13) ("alien_hstu_ff_prep" . 8)))
+         (tc '(("alien_hstu_tc_fwd_t2" . 23) ("alien_hstu_tc_fwd_t4" . 23) ("alien_hstu_tc_dq_t2" . 23)
+               ("alien_hstu_tc_dq_t4" . 23) ("alien_hstu_tc_dkv_t2" . 23) ("alien_hstu_tc_dkv_t4" . 23))))
+    (->> (check-abis! ptx (append ff tc) 0)
+      (check-tokens! "fast HSTU" ptx '(".b8 smem_hff[];" ".b8 smem_htc[];"))
+      (check-family-op! ptx tc "mma.sync.aligned"))))
+
+;; Emit the same seven groups as the RecSys runtime module, with just one PTX preamble.
+(def- check-recsys! () -> i64
+  (let* ((core (plan/emit-plan-recsys-ptx))
+         (radix (plan/emit-topk-f32-entries))
+         (copy (plan/emit-batch-copy-entries))
+         (fast (tbe/emit-tbe-fast-ptx))
+         (sr (tbe/emit-tbe-sr-ptx))
+         (hf (hstu/emit-hstu-fast-ptx))
+         (tf (topk/emit-topk-fast-ptx))
+         (ptx (cat core radix copy (pu/strip-ptx-preamble fast) (pu/strip-ptx-preamble sr)
+                   (pu/strip-ptx-preamble hf) (pu/strip-ptx-preamble tf)))
+         (verified (check-module! ptx "sm_80" 69 cg/verify-cabi-ptx))
+         (divergence (check! "RecSys module contains bra.uni" (not (s/contains ptx "bra.uni"))))
+         (base (check-recsys-core! core))
+         (fast-tbe (check-tbe-fast! fast))
+         (sr-tbe (check-tbe-sr! sr))
+         (fast-hstu (check-hstu-fast! hf))
+         (tail (check-abis! ptx '(("alien_topk_f32_radix" . 6) ("alien_plan_batch_copy" . 2)
+                                  ("alien_topk_f32_stage1" . 7) ("alien_topk_f32_merge" . 7)) 0)))
+    (fx+ (fx+ verified divergence) (fx+ (fx+ base fast-tbe) (fx+ (fx+ sr-tbe fast-hstu) tail)))))
+
+;; Verify the other module emitted by plan-ops: base plan ops, multi-table ops, and Muon.
+(def- check-plan-ops! () -> i64
+  (let* ((ptx (plan/emit-plan-ops-ptx))
+         (n (check-module! ptx "sm_80" 17 cg/verify-cabi-ptx)))
+    (check-abis! ptx
+      '(("alien_plan_embedding_bag_f32" . 13) ("alien_plan_embedding_bag_bwd_f32" . 13)
+        ("alien_plan_rowwise_adagrad_state_f32" . 7) ("alien_plan_rowwise_adagrad_param_f32" . 9)
+        ("alien_plan_jagged_to_padded_f32" . 9) ("alien_plan_padded_to_jagged_f32" . 9)
+        ("alien_plan_bucketize_f32_i64" . 6) ("alien_plan_argsort_i64_rank" . 5) ("alien_plan_unique_consecutive_i64" . 6)
+        ("alien_plan_emb_bag_multi_f32" . 3) ("alien_plan_emb_bag_bwd_multi_f32" . 3) ("alien_plan_emb_bag_bwd_atom_f32" . 3)
+        ("alien_plan_rwad_multi_f32" . 7) ("alien_plan_muon_pre_sum_bf16" . 4) ("alien_plan_muon_pre_norm_bf16" . 4)
+        ("alien_plan_muon_gns_gemm_bf16" . 4) ("alien_plan_muon_post_bf16" . 4)) n)))
+
+;; W32B: the D=128 Hopper attention routes use TMA and the matching BF16 or FP8 WGMMA instruction.
+(def- check-hopper! () -> i64
+  (let* ((wg-ptx (wg/emit-sm90a-wgmma-ptx))
+         (soc-ptx (hs/hopper-soc-sm90a-ptx))
+         (wn (check-module! wg-ptx "sm_90a" 17 cg/verify-cabi-ptx-isa))
+         (sn (check-module! soc-ptx "sm_90a" 4 cg/verify-cabi-ptx-isa))
+         (bf "alien_sm90a_jag_attn_fwd_bf16_bf16_d128")
+         (fp "alien_sm90a_jag_attn_fwd_e4m3_bf16_d128"))
+    (->> (check-abis! wg-ptx (list (cons bf 15) (cons fp 15)) (fx+ wn sn))
+      (check-tokens! bf
+        (entry wg-ptx bf)
+        '("cp.async.bulk.tensor.3d" ".f32.bf16.bf16"))
+      (check-tokens! fp
+        (entry wg-ptx fp)
+        '("cp.async.bulk.tensor.3d" ".f32.e4m3.e4m3"))
+      (check-tokens! "Hopper SoC BF16 FA3"
+        (entry soc-ptx "alien_hopper_fa3_bf16_s2q2")
+        '("cp.async.bulk.tensor.4d" ".f32.bf16.bf16"))
+      (check-tokens! "Hopper SoC FP8 FA3"
+        (entry soc-ptx "alien_hopper_fa3_fp8_bc128")
+        '("cp.async.bulk.tensor.4d" ".f32.e4m3.e4m3")))))
+
+;; Run every contract and report the number of assertions actually executed.
+(def main () -> i64 !io
+  (let* ((recsys (check-recsys!)) (plan-ops (check-plan-ops!)) (hopper (check-hopper!))
+         (checks (fx+ recsys (fx+ plan-ops hopper))))
+    (print (cat "[PASS] Batch 4 GPU emitters: " (str checks) " checks, 107 entries"))
+    0))
