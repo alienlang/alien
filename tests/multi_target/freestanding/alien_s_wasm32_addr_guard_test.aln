@@ -10,7 +10,7 @@
 ;;;      - `-O2` inline guard sharing, zero calls, non-zero `v128` memarg offsets.
 ;;;      - Live differential execution parity (`-O2` == `-Os` == reference) across `n = 0,1,7,16,17,35,64`.
 ;;;      - Independent `alien-ir-verify --verify-wasm-fs` on every `.o` and linked `.wasm`.
-;;;   2. Adversarial soundness negative & boundary tests (live Node.js across `-O2` and `-Os`):
+;;;   2. Adversarial soundness negative & boundary tests (live Node.js across `-O1`, `-O2`, and `-Os`):
 ;;;      - `base = 0xFFFFFFF0, off = 0x20` MUST trap (scalar, `v.load`, `v.store`, affine `off + K`).
 ;;;      - `base = 0x1000, idx = -1, scale = 4, disp = 4` MUST NOT false-trap (exact value at `0x1000`).
 ;;;      - `idx = 0x4000000000000000` (`2^62`), `scale = 4` (64-bit wraparound) and
@@ -799,7 +799,8 @@
     (write-file gc6 (ag-gc6-guards-src))
     (write-file thr (ag-thresh-src))
     (write-file js (ag-node-sound-js))
-    ;; Test both -Os and -O2 live soundness + verifier + native i32.add check
+    ;; Check live results and traps at every optimization level.
+    (ag-run-sound-mode alien irv wld node dir src js exps "-O1" "o1")
     (ag-run-sound-mode alien irv wld node dir src js exps "-Os" "os")
     (ag-run-sound-mode alien irv wld node dir src js exps "-O2" "o2")
     ;; Small < 6 guard module and 6-fn (1 guard each) single-export --gc-sections must stay inline (0 B regression)
@@ -868,15 +869,16 @@
                          (src str) (js str) (exps (list str)) (opt str) (tag str)) -> bool (!io !fs !exec)
   (let ((oo (cat dir "/sound_" tag ".o")) (ww (cat dir "/sound_" tag ".wasm")))
     (ag-ok (cat "2: compile soundness module (" opt ")")
-      (list alien "--alien-s" "--target" "wasm32-none" "--allow-fp-simd" opt "--file" src "--out-obj" oo))
+      (list alien "--alien-s" "--target" "wasm32-none" "--allow-fp-simd" opt "--verify-ir" "--file" src "--out-obj" oo))
     (ag-ok (cat "2: --verify-wasm-fs soundness .o (" opt ")")
       (list irv "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--verify-wasm-fs" oo "--wasm-kind" "obj"))
     (ag-ok (cat "2: link soundness .wasm (" opt ")")
       (append (list wld "--no-entry" "--gc-sections") (append exps (list oo "-o" ww))))
     (ag-ok (cat "2: --verify-wasm-fs linked soundness .wasm (" opt ")")
       (list irv "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--verify-wasm-fs" ww))
-    (let ((au (ag-audit-wasm ww)))
-      (ag-check (cat "2: proven-u32 sum emits native i32.add (" opt ")") (fx>= (at au 6) 1)))
+    (if (equal opt "-O1") t
+      (let ((au (ag-audit-wasm ww)))
+        (ag-check (cat "2: proven-u32 sum emits native i32.add (" opt ")") (fx>= (at au 6) 1))))
     (let ((out (ag-ok (cat "2: Node live soundness & negative traps (" opt ")") (list node js ww))))
       (ag-check (cat "2: soundness marker (" opt ")") (s/contains out "SOUNDNESS_OK")))))
 
@@ -888,6 +890,7 @@
     (write-file js (ag-node-ext-js))
     (ag-ok "3: clang external trap C harness"
       (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-O2" "-c" csrc "-o" co))
+    (ag-run-ext-mode alien irv wld node dir src co js "-O1" "o1")
     (ag-run-ext-mode alien irv wld node dir src co js "-Os" "os")
     (ag-run-ext-mode alien irv wld node dir src co js "-O2" "o2")))
 
@@ -896,7 +899,7 @@
   (let ((oo (cat dir "/ext_" tag ".o")) (ww (cat dir "/ext_" tag ".wasm")))
     (ag-ok (cat "3: compile ext-trap + commit-sp (" opt ")")
       (list alien "--alien-s" "--target" "wasm32-none" "--allow-fp-simd" "--trap-mode" "sym:my_ag_trap"
-            opt "--file" src "--out-obj" oo))
+            opt "--verify-ir" "--file" src "--out-obj" oo))
     (ag-ok (cat "3: --verify-wasm-fs ext-trap + commit-sp .o (" opt ")")
       (list irv "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--wasm-trap-import" "my_ag_trap"
             "--verify-wasm-fs" oo "--wasm-kind" "obj"))

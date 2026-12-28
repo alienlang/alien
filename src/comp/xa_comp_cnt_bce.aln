@@ -2650,9 +2650,9 @@
 
 ;; Compact a function body: dead-store elimination, then dense local numbering grouped by valtype (one run each),
 ;; enforcing the 50000-local engine limit on the final count. Returns `(list locals-fwd body-toks-fwd)`.
-(def xa-fs-wasm-renum (toks np vts fname)
-  (let* ((t1 (xa-fs-wasm-dse-fix toks np 8))
-         (g (xa-fs-wasm-lgroups t1 np vts '(126 127 124 125 123) (map) np nil))
+(def xa-fs-wasm-renum (toks np vts fname reuse-p)
+  (let* ((t1 (xa-fs-wasm-dse-fix toks np 8)) (ws '(126 127 124 125 123))
+         (g (if reuse-p (xa-fs-wasm-size-locals t1 np vts ws) (xa-fs-wasm-lgroups t1 np vts ws (map) np nil)))
          (tot (nth 1 g))
          (_lcap (if (fx<= tot 50000) t
                   (error (cat "freestanding wasm32-none: function "

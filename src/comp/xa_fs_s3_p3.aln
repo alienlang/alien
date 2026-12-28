@@ -2289,3 +2289,167 @@
                        (fx> (xa-fs-p3-non-alloca-spill-bytes (xa-air-mod-funcs lmod1-opt) (nth 0 r1) (vec-ref cfg 2) 0)
                             (xa-fs-p3-non-alloca-spill-bytes (xa-air-mod-funcs lmod0) (nth 0 r0) (vec-ref cfg 2) 0)))))
         (if (and (fx<= sz1 sz0) (not sp-bad)) (list lmod1-opt leaves1 r1) (list lmod0 leaves0 r0))))))
+
+;;; Size-oriented instruction selection for freestanding Wasm32 leaves.
+
+;; Inverse of a Wasm i64 or i32 comparison (eq/ne, lt/ge, gt/le).
+(def xa-fs-wasm-inv-cmp (c)
+  (cond ((fx= c 81) 82) ((fx= c 82) 81) ((fx= c 83) 89) ((fx= c 89) 83) ((fx= c 84) 90) ((fx= c 90) 84)
+        ((fx= c 85) 87) ((fx= c 87) 85) ((fx= c 86) 88) ((fx= c 88) 86)
+        ((fx= c 70) 71) ((fx= c 71) 70) ((fx= c 72) 78) ((fx= c 78) 72) ((fx= c 73) 79) ((fx= c 79) 73)
+        ((fx= c 74) 76) ((fx= c 76) 74) ((fx= c 75) 77) ((fx= c 77) 75)
+        (t (error (cat "freestanding wasm32-none: no inverse for comparison opcode " (str c))))))
+
+;; Canonical sign-extended value of integer literal `k` in AIR type `ty`.
+(def xa-fs-wasm-wrap-imm (k ty)
+  (let ((w (cond ((equal ty "i8") 256) ((equal ty "i16") 65536) ((equal ty "i32") 4294967296) (t 0))))
+    (if (fx= w 0) k (let ((m (mod k w))) (if (>= m (/ w 2)) (- m w) m)))))
+
+;; Get a deferred definition without consuming an operand that is already on the Wasm stack.
+(def- xa-fs-wasm-size-def (op fx)
+  (if (eq (xa-air-v-op-tag op) 'var) (get (get fx "dfr") (xa-air-v-op-arg1 op)) nil))
+
+;; A deferred `ptr + K` with a u32 root cannot wrap at 64 bits. Move K to the non-wrapping memarg, and
+;; let the usual base emitter check the *combined* access extent when traps must run a handler or unwind.
+(def xa-fs-wasm-size-memarg (base off nb fx)
+  (let* ((ins (xa-fs-wasm-size-def base fx))
+         (args (if (and ins (equal (str (xa-air-inst-op ins)) "l.ptr.add")) (xa-air-inst-args ins) nil)))
+    (if (and args (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
+      (let ((k (xa-air-v-op-arg1 (nth 1 args))) (root (car args)))
+        (if (and (> k 0) (<= k (- 4294967296 off nb)) (xa-fs-wasm-u32-op-p root fx))
+          (cons root (+ k off)) nil))
+      nil)))
+
+;; Find the raw input of a deferred integer conversion that preserves at least `bits` low bits.
+(def- xa-fs-wasm-size-low-source (op bits fx)
+  (let* ((ins (xa-fs-wasm-size-def op fx)) (ty (if ins (xa-fs-wasm-op-aty op fx) ""))
+         (width (cond ((equal ty "i8") 8) ((equal ty "i16") 16) ((equal ty "i32") 32)
+                      ((equal ty "i64") 64) (t 0)))
+         (name (if (>= width bits) (str (xa-air-inst-op ins)) ""))
+         (args (if (equal name "") nil (xa-air-inst-args ins))))
+    (cond
+      ((or (equal name "l.trunc") (equal name "l.zext") (equal name "l.sext"))
+       (let* ((src (if (eq (xa-air-v-op-tag (car args)) 'imm-type) (nth 1 args) (car args)))
+              (sty (xa-fs-wasm-op-aty src fx)))
+         (if (or (equal name "l.trunc") (equal sty "i64") (equal sty "i32")
+                 (and (<= bits 16) (equal sty "i16")) (and (<= bits 8) (equal sty "i8"))) src nil)))
+      ((and (equal name "l.and") (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
+       (let ((modulus (fxshl 1 bits)))
+         (if (= (mod (xa-air-v-op-arg1 (nth 1 args)) modulus) (fx- modulus 1)) (car args) nil)))
+      ((and (fx= width 64) (or (equal name "l.sar") (equal name "l.shr")) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
+       (let* ((s (xa-air-v-op-arg1 (nth 1 args))) (shl (xa-fs-wasm-size-def (car args) fx))
+              (xs (if (and shl (equal (str (xa-air-inst-op shl)) "l.shl") (equal (xa-fs-wasm-op-aty (car args) fx) "i64"))
+                    (xa-air-inst-args shl) nil)))
+         (if (and xs (>= s 0) (<= s (- 64 bits)) (equal (nth 1 xs) (nth 1 args))) (car xs) nil)))
+      (t nil))))
+
+;; Remove deferred conversions the narrow store cannot observe. Other consumers keep full semantics.
+(def xa-fs-wasm-size-store (op ty fx acc)
+  (let* ((bits (cond ((equal ty "i8") 8) ((equal ty "i16") 16) ((equal ty "i32") 32) (t 0)))
+         (src (if (and (fx> bits 0) (get fx "opt-size")) (xa-fs-wasm-size-low-source op bits fx) nil)))
+    (if src (xa-fs-wasm-size-store src ty fx acc)
+      (xa-fs-wasm-push-op op (xa-fs-wasm-air-vt ty (get fx "allow-fp")) fx acc))))
+
+;; A contiguous low-bit mask is an identity once the input's unsigned range fits it.
+(def xa-fs-wasm-size-mask-id-p (src mask fx)
+  (and (eq (xa-air-v-op-tag mask) 'imm-i)
+       (let ((k (xa-air-v-op-arg1 mask)) (m (xa-fs-wasm-cur-ub src fx)))
+         (and m (or (= k 255) (= k 65535) (= k 4294967295)) (<= m k)))))
+
+;; Only a literal or an original Wasm i32 parameter can certainly avoid adding a wrap.
+(def- xa-fs-wasm-size-cheap32-p (op fx)
+  (or (eq (xa-air-v-op-tag op) 'imm-i) (not (null (xa-fs-wasm-i32-src op fx)))))
+
+;; The low 32 bits commute with modular integer operations. Do not move a lone right shift through
+;; a truncation, or change how a value already on the stack was computed.
+(def xa-fs-wasm-size-low32 (op fx acc)
+  (let* ((ins (xa-fs-wasm-size-def op fx))
+         (oty (if ins (xa-fs-wasm-op-aty op fx) ""))
+         (name (if (and (stringp oty) (xa-set-has oty " i32 i64 ptr ")) (str (xa-air-inst-op ins)) ""))
+         (code (cond ((or (equal name "l.add") (equal name "l.ptr.add")) 106)
+                     ((equal name "l.sub") 107) ((equal name "l.mul") 108)
+                     ((equal name "l.and") 113) ((equal name "l.or") 114) ((equal name "l.xor") 115)
+                     (t nil)))
+         (src (if ins (xa-fs-wasm-size-low-source op 32 fx) nil)))
+    (cond
+      (src (xa-fs-wasm-push-op src 127 fx acc))
+      (code
+       (let ((a (car (xa-air-inst-args ins))) (b (nth 1 (xa-air-inst-args ins))))
+         (if (or (xa-fs-wasm-size-cheap32-p a fx) (xa-fs-wasm-size-cheap32-p b fx))
+           (cons code (xa-fs-wasm-push-op b 127 fx (xa-fs-wasm-push-op a 127 fx acc))) nil)))
+      (t nil))))
+
+;; Turn a provably constant unsigned comparison into i32.const, without leaving a stackified input behind.
+(def- xa-fs-wasm-size-ucmp-const (a0 a1 op64 fx)
+  (if (and (eq (xa-air-v-op-tag a1) 'imm-i)
+           (not (and (eq (xa-air-v-op-tag a0) 'var) (has (get fx "stk") (xa-air-v-op-arg1 a0)))))
+    (let ((m (xa-fs-wasm-cur-ub a0 fx)) (k (xa-air-v-op-arg1 a1)))
+      (cond
+        ((or (null m) (< k 0) (> k 18446744073709551615)) nil)
+        ((and (<= m k) (fx= op64 86)) 0) ((and (< m k) (fx= op64 90)) 0)
+        ((and (< m k) (fx= op64 84)) 1) ((and (<= m k) (fx= op64 88)) 1)
+        (t nil)))
+    nil))
+
+;; Select i32 for comparisons of an AIR i32 or two zero-extended words. For the latter, signed i64
+;; order agrees with unsigned i32 order, not signed i32 order (in particular at bit 31).
+(def xa-fs-wasm-size-cmp (a0 a1 op64 op32 oty fx acc)
+  (let* ((wide-p (or (equal oty "ptr") (equal oty "i64")))
+         (k (if (and wide-p (case op64 ((84 86 88 90) t) (else nil))) (xa-fs-wasm-size-ucmp-const a0 a1 op64 fx) nil))
+         (cheap (and (xa-fs-wasm-size-cheap32-p a0 fx) (xa-fs-wasm-size-cheap32-p a1 fx)))
+         (w32 (and wide-p cheap (xa-fs-wasm-u32-op-p a0 fx) (xa-fs-wasm-u32-op-p a1 fx)))
+         (code (if w32 (case op32 (72 73) (74 75) (76 77) (78 79) (else op32)) op32)))
+    (cond
+      ((not (null k)) (xa-obj-wasm-i32-const k acc))
+      ((and (or w32 (and (equal oty "i32") (or cheap (case op64 ((84 86 88 90) t) (else nil)))))
+            (not (and (or (fx= op64 81) (fx= op64 82)) (equal a1 '(imm-i 0)))))
+       (cons code (xa-fs-wasm-push-op a1 127 fx (xa-fs-wasm-push-op a0 127 fx acc))))
+      (t nil))))
+
+;; Record local references in instruction order. A new region starts wherever a branch can enter or leave;
+;; skipping whole immediates is essential because their bytes can look like control opcodes.
+(def- xa-fs-wasm-size-local-refs (xs region acc)
+  (if (null xs) (reverse acc)
+    (let ((x (car xs)) (rest (cdr xs)))
+      (if (pairp x)
+        (xa-fs-wasm-size-local-refs rest region (if (eq (car x) 'lc) (cons (cons region x) acc) acc))
+        (xa-fs-wasm-size-local-refs (car (xa-fs-wasm-diet-copy-imm x rest nil))
+          (case x (0 (fx+ region 1)) (2 (fx+ region 1)) (3 (fx+ region 1)) (4 (fx+ region 1))
+                  (5 (fx+ region 1)) (11 (fx+ region 1)) (12 (fx+ region 1)) (13 (fx+ region 1))
+                  (14 (fx+ region 1)) (15 (fx+ region 1)) (else region)) acc)))))
+
+;; Only a local first written and then referenced entirely within the same straight-line region can
+;; share a slot. Everything else keeps its own slot, including zero-initialized and loop-carried locals.
+(def- xa-fs-wasm-size-local-ends (rs pos np m)
+  (if (null rs) m
+    (let* ((r (car rs)) (i (nth 3 r)) (prev (get m i)) (rg (car r))
+           (reuse (if prev (equal (car prev) rg) (not (fx= (nth 2 r) 32)))))
+      (xa-fs-wasm-size-local-ends (cdr rs) (fx+ pos 1) np
+        (if (fx< i np) m (put m i (cons (if reuse rg -1) pos)))))))
+
+;; First-use numbering within one type group. Only release a slot at the last reference to a
+;; shareable local, and never offer a parameter or a slot belonging to a cross-region local.
+(def- xa-fs-wasm-size-local-assign (rs pos np vts want ends m next free)
+  (if (null rs) (cons m next)
+    (let ((i (nth 3 (car rs))))
+      (if (or (fx< i np) (not (fx= (vec-ref vts (fx- i np)) want)))
+        (xa-fs-wasm-size-local-assign (cdr rs) (fx+ pos 1) np vts want ends m next free)
+        (let* ((e (get ends i)) (reuse (fx>= (car e) 0)) (old (get m i))
+               (take (and reuse (null old) (pairp free)))
+               (slot (cond (old old) (take (car free)) (t next)))
+               (free0 (if take (cdr free) free))
+               (free1 (if (and reuse (fx= pos (cdr e))) (cons slot free0) free0)))
+          (xa-fs-wasm-size-local-assign (cdr rs) (fx+ pos 1) np vts want ends
+            (if old m (put m i slot)) (if (or old take) next (fx+ next 1)) free1))))))
+
+;; Allocate typed local slots after dead-store elimination; parameters retain their ABI indices.
+(def- xa-fs-wasm-size-local-groups (rs np vts ends ws m next lrev)
+  (if (null ws) (list m next lrev)
+    (let ((r (xa-fs-wasm-size-local-assign rs 0 np vts (car ws) ends m next nil)))
+      (xa-fs-wasm-size-local-groups rs np vts ends (cdr ws) (car r) (cdr r)
+        (xa-fs-wasm-rep (car ws) (fx- (cdr r) next) lrev)))))
+
+;; Entry point for size-only local allocation. The caller excludes the atomic opcode prefix.
+(def xa-fs-wasm-size-locals (toks np vts ws)
+  (let* ((rs (xa-fs-wasm-size-local-refs toks 0 nil)) (ends (xa-fs-wasm-size-local-ends rs 0 np (map))))
+    (xa-fs-wasm-size-local-groups rs np vts ends ws (map) np nil)))

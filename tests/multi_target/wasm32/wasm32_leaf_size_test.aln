@@ -1,6 +1,8 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; Freestanding leaf Code section size, execution and trap parity under Node at -O2 and -Os, plus white-box checks of
+;;; Freestanding leaf Code section size, execution and trap parity under Node at -O1, -O2 and -Os, plus white-box checks of
 ;;; unbalanced leaf bodies and the near-linear structured CFG planner.
+(import audio_rt.wasm_dec :as wd)
+(import result :as res)
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
@@ -95,8 +97,46 @@
     (def probe ((xs (slice u8)) (n i64)) -> i64
       (return (call-leaf walk xs n 0)))))
 
-;; Every fixture, in the order the Node checks receive its module path.
-(def- case-names () -> (list str) '("codec" "reload" "reconcile" "section-copy" "scan" "rodata-v128" "recursion"))
+;; Exercise both consumers of narrow values without narrowing an unchecked memory address or a signed i64 comparison.
+(def narrowing ()
+  '((def probe ((dst (ptr u8 mut)) (p (ptr u32)) (n usize) (i usize) (bias i64)) -> isize
+      (if (or (ptr-null? p) (u>= i n)) (return -1))
+      (let ((v i64 (ptr-load-u32 p i)))
+        (ptr-put-u8! dst 0 (bit-and v 255))
+        (return (sar (shl (+ v bias) 32) 32))))
+    (def signed_less ((x i64) (n usize)) -> isize
+      (return (if (< x n) 1 0)))))
+
+;; Boundary cases for the size-only selector, outside the eight Code section budgets.
+(def size_edges ()
+  '((struct-layout Edge (pad u64) (byte u8))
+    (def usize_order ((a usize) (b usize)) -> i64
+      (return (+ (+ (if (< a b) 1 0) (if (<= a b) 2 0))
+                 (+ (if (> a b) 4 0) (if (>= a b) 8 0)))))
+    (def masked_order ((a i64)) -> i64
+      (return (+ (+ (if (u>= (bit-and a 255) 255) 1 0) (if (u< (bit-and a 255) 255) 2 0))
+                 (+ (if (u>= (bit-and a 255) 256) 4 0) (if (u< (bit-and a 255) 256) 8 0)))))
+    ;; Keep the record and field offsets separate until backend selection.
+    (def probe ((buf (slice u8))) -> i64
+      (let ((off i64 (* 2 4)))
+        (let ((v i64 (field-get Edge byte buf off))) (return v))))
+    (def- read-scratch ((buf (slice u8))) -> i64
+      (return (load-u64 buf 0)))
+    (def framed ((buf (slice u8)) (x i64)) -> i64
+      (local-buf scratch 8)
+      (put-u64! scratch 0 x)
+      (let ((off i64 (* 2 4)))
+        (let ((v i64 (field-get Edge byte buf off)))
+          ;; The call keeps scratch live across the field read and makes the frame commit its stack pointer.
+          (return (+ v (call-leaf read-scratch scratch))))))
+    (def shift33 ((a i64)) -> isize
+      (return (sar (shl a 33) 33)))
+    (def mask255 ((a i64)) -> i64
+      (if (u> a 256) (return -1))
+      (return (bit-and a 255)))))
+
+;; Every size-budget fixture, in the order the Node checks receive its module path.
+(def- case-names () -> (list str) '("codec" "reload" "reconcile" "section-copy" "scan" "rodata-v128" "recursion" "narrowing"))
 
 ;; Run one tool and report both streams on failure. The suite runner bounds the total time.
 (def- run-tool ((args (list str))) -> str !exec
@@ -107,7 +147,7 @@
 (def- compile-case ((dir str) (opt str) (name str)) -> str !exec
   (let ((obj (cat dir "/" name opt ".o")))
     (run-tool (append (list "./build/alien" "--alien-s" "--target" "wasm32-none" opt "--allow-fp-simd" "--verify-ir")
-                (if (equal name "codec") (list "--trap-mode" "sym:trap") nil)
+                (if (member name '("codec" "size_edges")) (list "--trap-mode" "sym:trap") nil)
                 (if (equal name "recursion") (list "--allow-bounded-recursion" "--max-stack-bytes" "4096") nil)
                 (list "--quoted-def" name "--file" "tests/multi_target/wasm32/wasm32_leaf_size_test.aln" "--out-obj" obj)))
     obj))
@@ -117,14 +157,17 @@
 (def- link-case ((dir str) (ld str) (opt str) (name str)) -> str !exec
   (let ((wasm (cat dir "/" name opt ".wasm")))
     (run-tool (append (list ld "--no-entry" "--strip-all" "--compress-relocations" "--stack-first" "--export=probe")
-                (if (equal name "codec") (list "--allow-undefined") nil)
-                (if (member name '("codec" "recursion")) (list "--export=__stack_pointer") nil)
+                (if (member name '("codec" "size_edges")) (list "--allow-undefined") nil)
+                (if (member name '("codec" "recursion" "size_edges")) (list "--export=__stack_pointer") nil)
+                (if (equal name "narrowing") (list "--export=signed_less") nil)
+                (if (equal name "size_edges")
+                  (list "--export=usize_order" "--export=masked_order" "--export=framed" "--export=shift33" "--export=mask255") nil)
                 (list (cat dir "/" name opt ".o") "-o" wasm)))
     wasm))
 
 ;; Code section payload caps in bytes, in fixture order. Linker-synthesized globals and exports fall outside them.
 (def- code-caps ((opt str)) -> (list i64)
-  (if (equal opt "-O2") '(373 200 255 176 606 382 268) '(413 198 230 173 409 201 284)))
+  (if (equal opt "-O2") '(373 200 255 176 606 382 268 140) '(413 198 230 173 409 201 284 111)))
 
 ;; Payload length of section `id` in module bytes `b`, walking section frames from offset `p` (-1 when absent).
 (def- section-size ((b str) (p i64) (id i64)) -> i64
@@ -143,6 +186,23 @@
     (let ((n (code-size (car paths))) (cap (car caps)))
       (if (fx> n cap) (error (cat "[FAIL] " (car paths) " Code section has " (str n) " bytes, cap=" (str cap)))
         (check-code (cdr paths) (cdr caps) (cons (cat (str n) "/" (str cap)) acc))))))
+
+;; Check decoded opcodes, not raw bytes that can also occur in immediates.
+(def- field-load16-p ((insns (list wd/WInsn))) -> bool
+  (and (pairp insns)
+       (match (car insns)
+         ((wd/WiMemLoad 49 0 16 1) t) ; i64.load8_u 16
+         (_ (field-load16-p (cdr insns))))))
+
+;; `probe` is the third definition in `size_edges`. The base emits i64.add and i64.load8_u 8 here.
+(def- check-field-fold ((obj str)) -> i64 (!fs-ro !io)
+  (match (wd/decode-module (read-file obj))
+    ((res/Err msg) (error (cat "[FAIL] -Os field fold: " msg)))
+    ((res/Ok m)
+     (let ((insns (wd/decfunc-insns (nth 2 (wd/decmod-funcs m)))))
+       (if (and (field-load16-p insns) (not (member (wd/WiOp 124) insns))) ; i64.add
+         (progn (print "[PASS] -Os field fold: probe uses i64.load8_u 16 without i64.add") 0)
+         (error "[FAIL] -Os field fold: probe must use i64.load8_u 16 without i64.add"))))))
 
 ;; True on a Darwin host, where the Linux-only `build/alien-compiler-selftest` is unavailable.
 (def- darwin-p () -> bool !exec
@@ -194,7 +254,7 @@
 ;; Compare exact return values and written bytes, including repeated traps with a live frame.
 (def- test-js () -> str
   (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
-       "const opt = process.argv[2], [codec,reload,reconcile,copy,scan,rodata,recursion] = process.argv.slice(3);\n"
+       "const opt = process.argv[2], [codec,reload,reconcile,copy,scan,rodata,recursion,narrowing] = process.argv.slice(3);\n"
        "function load(path, imports = {}) {\n"
        "  const b = fs.readFileSync(path);\n"
        "  assert(WebAssembly.validate(b), path);\n"
@@ -235,8 +295,62 @@
        "sb[132] = 1; sb[137] = 1;\n"
        "assert.equal(s.probe(64, 10n, 128, 10n), 0x42100000n);\n"
        "traps(() => s.probe(64, 10n, 128, 5n));\n"
-       (recursion-js)
-       "process.stdout.write('[PASS] ' + opt + ': seven linked leaves give exact results and traps');\n"))
+       (recursion-js) (narrowing-js)
+       "process.stdout.write('[PASS] ' + opt + ': eight linked fixtures give exact results and traps');\n"))
+
+;; Use in-bounds low aliases for the adversarial high addresses so silently wrapping would not trap.
+(def- narrowing-js () -> str
+  (cat "const [u, uv] = load(narrowing); uv.setUint32(68, 0x800001cd, true);\n"
+       "assert.equal(u.probe(96, 64, 2, 1, 0x500000003n), -2147483184);\n"
+       "assert.equal(uv.getUint8(96), 0xcd);\n"
+       "assert.equal(u.probe(96, 64, 0x7fffffff, 0x80000000, 0n), -1);\n"
+       "assert.equal(u.probe(96, 0, 2, 1, 0n), -1);\n"
+       "traps(() => u.probe(96, -4, 2, 1, 0n));\n"
+       "traps(() => u.probe(96, 64, -1, 0x40000001, 0n));\n"
+       "traps(() => u.probe(0, 64, 2, 1, 0n));\n"
+       "assert.equal(u.signed_less(-1n, 0), 1);\n"
+       "assert.equal(u.signed_less(0x100000000n, -1), 0);\n"))
+
+;; Run both orders at bit 31, both sides of the masked bound, and explicit traps with and without a live frame.
+(def- size-edges-js () -> str
+  (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "let traps = 0;\n"
+       "const e = new WebAssembly.Instance(new WebAssembly.Module(bytes), {env:{trap(){\n"
+       "  ++traps; assert.equal(e.__stack_pointer.value, top, 'stack restored before handler');\n"
+       "}}}).exports;\n"
+       "const top = e.__stack_pointer.value;\n"
+       "const lo = 0x7fffffff, hi = 0x80000000;\n"
+       "assert.equal(e.usize_order(lo, hi), 3n, 'usize lo/hi: < and <=');\n"
+       "assert.equal(e.usize_order(hi, lo), 12n, 'usize hi/lo: > and >=');\n"
+       "assert.equal(e.usize_order(hi, hi), 10n, 'usize equality: <= and >=');\n"
+       "for (const [a, want] of [[254n, 10n], [255n, 9n], [256n, 10n]])\n"
+       "  assert.equal(e.masked_order(a), want, 'masked order at input ' + a);\n"
+       "new Uint8Array(e.memory.buffer)[80] = 41; // base 64 + record offset 8 + field offset 8\n"
+       "for (const [name, read, want] of [['frameless', p => e.probe(p, 32n), 41n],\n"
+       "                                  ['framed', p => e.framed(p, 32n, 7n), 48n]]) {\n"
+       "  assert.equal(read(64), want, name + ' in-bounds field');\n"
+       "  for (const addr of [0x100000000, 0x100000001]) {\n"
+       "    const before = traps, context = name + ' field at 0x' + addr.toString(16);\n"
+       "    assert.throws(() => read(addr - 16), WebAssembly.RuntimeError, context);\n"
+       "    assert.equal(traps, before + 1, context + ': handler called');\n"
+       "    assert.equal(e.__stack_pointer.value, top, context + ': stack restored after trap');\n"
+       "  }\n"
+       "  assert.equal(read(64), want, name + ' remains usable after traps');\n"
+       "}\n"
+       "for (const [a, want] of [[0x3fffffffn, 1073741823], [0x40000000n, -1073741824], [0x80000000n, 0]])\n"
+       "  assert.equal(e.shift33(a), want, '33-bit isize shift pair at input ' + a);\n"
+       "assert.equal(e.mask255(255n), 255n, 'mask at its limit');\n"
+       "assert.equal(e.mask255(256n), 0n, 'mask must clear bit 8 when input reaches 256');\n"
+       "assert.equal(e.mask255(257n), -1n, 'guard above the input range');\n"
+       "process.stdout.write('[PASS] -Os: five boundary regressions give exact results and traps');\n"))
+
+;; Link and run the behavioral fixture separately so only the original eight fixtures get Code budgets.
+(def- run-size-edges ((dir str) (ld str) (node str)) -> i64 (!io !fs !exec)
+  (let ((js (cat dir "/size-edges.cjs")) (wasm (link-case dir ld "-Os" "size_edges")))
+    (write-file js (size-edges-js))
+    (print (run-tool (list node js wasm)))
+    0))
 
 ;; Check relocated vector loads, then unwind of every live frame after bounds and depth traps.
 (def- recursion-js () -> str
@@ -267,7 +381,9 @@
 ;; Link one optimization level, cap every Code section, then execute the modules.
 (def- run-level ((dir str) (ld str) (ver str) (node str) (js str) (opt str)) -> i64 (!io !fs-ro !exec)
   (let ((wasms (link-all dir ld opt (case-names) nil)))
-    (print (cat "[PASS] " opt ": Code section bytes within caps with " ver " (" (check-code wasms (code-caps opt) nil) ")"))
+    (if (not (equal opt "-O1"))
+      (print (cat "[PASS] " opt ": Code section bytes within caps with " ver " (" (check-code wasms (code-caps opt) nil) ")"))
+      nil)
     (print (run-tool (cons node (cons js (cons opt wasms)))))
     0))
 
@@ -276,10 +392,12 @@
   (let ((msg (cat "wasm32 leaf size " what ": " tool " not found")))
     (if (no-skip-strict-mode-p) (error (cat "[FAIL] " msg)) (progn (print (cat "[SKIP] " msg)) 0))))
 
-;; Compile first, validate objects with Node, then link and execute both levels.
+;; Compile first, validate objects with Node, then link and execute all optimization levels.
 (def- suite ((dir str) (ld (? str)) (node (? str))) -> i64 (!fs !fs-ro !io !exec)
   (let* ((js (cat dir "/test.cjs")) (vjs (cat dir "/validate.cjs"))
-         (objs (append (compile-all dir "-O2" (case-names) nil) (compile-all dir "-Os" (case-names) nil))))
+         (edges (compile-case dir "-Os" "size_edges"))
+         (objs (append (compile-all dir "-O1" (case-names) nil) (compile-all dir "-O2" (case-names) nil)
+                 (compile-all dir "-Os" (case-names) nil) (list edges))))
     (print (cat "[PASS] " (str (len objs)) " fixtures compile and pass IR verification"))
     (leaf-kit-selftest)
     (write-file vjs (validate-js))
@@ -289,7 +407,9 @@
         (print (run-tool (cons node (cons vjs objs))))
         (if (null ld) (missing-tool "linked execution" "wasm-ld")
           (let ((ver (s/trim (run-tool (list ld "--version")))))
-            (run-level dir ld ver node js "-O2") (run-level dir ld ver node js "-Os")))))))
+            (run-level dir ld ver node js "-O1") (run-level dir ld ver node js "-O2") (run-level dir ld ver node js "-Os")
+            (run-size-edges dir ld node)))))
+    (check-field-fold edges)))
 
 ;; `bin` directories under the two Homebrew prefixes that can hold `wasm-ld`. The `llvm` formula bundles LLD only through
 ;; version 18; later releases ship it in `lld`. None of the `llvm` kegs is linked onto the default PATH.

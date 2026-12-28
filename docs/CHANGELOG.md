@@ -67,6 +67,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   object build of the Lean tool sheds 1.5% of its bytes and 2.2% of its text, and its AArch64 executable sheds
   1.7%; `-Os` shrinks the same way with unchanged answers.
 
+- Freestanding Wasm32 Alien-S `-Os` uses i32 for proven narrow comparisons and low-bit arithmetic, folds
+  constant pointer displacements into memory operands where the 64-bit address cannot wrap, and reuses
+  same-type locals confined to straight-line code. Bounds and configured trap behavior are preserved.
 - Added a Linux shared-library test that audits all 92 ML runtime exports and checks all 79 public FFI and DLPack
   calls against the CPU contract. When a candidate is supplied, it also compares results and diagnostics with the C library.
 - Native Alien CPU tests now check fused math, HSTU, table-batched embeddings, BF16 packed logits and pack lifetime,
