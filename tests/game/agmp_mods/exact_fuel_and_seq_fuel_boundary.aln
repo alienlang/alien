@@ -1,0 +1,48 @@
+;;; tests/game/agmp_mods/exact_fuel_and_seq_fuel_boundary.aln -- Fuel limit checks for every node kind.
+
+(module agmp_mods.exact_fuel_and_seq_fuel_boundary
+  (import result :as r)
+  (import game.agmp_ast :as gast)
+  (import game.agmp_eval :as geval)
+  (import agmp_mods.exact_fuel_and_seq_fuel_costs :only (ref-cost))
+  (import agmp_mods.exact_fuel_and_seq_fuel_programs :only (fuel-prog))
+  (export test-exact-fuel-per-node)
+
+  ;; Exit code of evaluating ast over zero frames: 0 on success, else the error code.
+  (def- eval-rc ((ast gast/AgmpExpr)) -> i64
+    (let ((zero (f64-vec-make 64 0.0)))
+      (match (geval/agmp-eval-ast ast zero zero 1)
+        ((r/Err rc) rc)
+        ((r/Ok _) 0))))
+
+  ;; Spending 249,999 fuel succeeds and one more unit fails with the fuel error, for every node kind as the repeated
+  ;; body. Any node that skips or doubles its charge moves the boundary by at least a hundred units.
+  (def- check-fuel-boundary ((body gast/AgmpExpr) (code i64)) -> i64
+    (let ((ok-prog (fuel-prog body 249999 nil))
+          (leaf-over (fuel-prog body 249999 (list (gast/AgmpNum 1.0))))
+          (rep-over (fuel-prog body 249998 (list (gast/AgmpRepeat 1 (gast/AgmpNum 1.0)))))
+          (rep-zero (fuel-prog body 249998 (list (gast/AgmpRepeat 0 (gast/AgmpNum 1.0))))))
+      (cond
+        ((not (fx= (ref-cost ok-prog) 249999)) (fx+ code 1))
+        ((not (fx= (eval-rc ok-prog) 0)) (fx+ code 2))
+        ((not (fx= (eval-rc leaf-over) -10)) (fx+ code 3))
+        ((not (fx= (eval-rc rep-over) -10)) (fx+ code 4))
+        ((not (fx= (eval-rc rep-zero) 0)) (fx+ code 5))
+        (t 0))))
+
+  ;; Runs check-fuel-boundary over a list of bodies, numbering failures in steps of ten from code.
+  (def- check-fuel-bodies ((bs (list gast/AgmpExpr)) (code i64)) -> i64
+    (if (null bs)
+      0
+      (let ((rc (check-fuel-boundary (car bs) code)))
+        (if (fx= rc 0) (check-fuel-bodies (cdr bs) (fx+ code 10)) rc))))
+
+  ;; Every node kind charges exactly one fuel unit, and each repeat iteration two more.
+  (def test-exact-fuel-per-node () -> i64
+    (let ((n (gast/AgmpNum 1.0)))
+      (check-fuel-bodies
+        (list n (gast/AgmpTel 1) (gast/AgmpParam 1) (gast/AgmpSeq nil)
+              (gast/AgmpLet "a" n (gast/AgmpVar "a")) (gast/AgmpIf n n n) (gast/AgmpSeq (list n n))
+              (gast/AgmpUnOp 1 n) (gast/AgmpBinOp 1 n n) (gast/AgmpClamp n n n) (gast/AgmpSetParam 2 n)
+              (gast/AgmpSpawn 1 2 n n n n n) (gast/AgmpFx 1 2 n n n) (gast/AgmpRepeat 2 n))
+        800))))

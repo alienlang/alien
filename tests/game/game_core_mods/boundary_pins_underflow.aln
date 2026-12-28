@@ -1,0 +1,28 @@
+;;; tests/game/game_core_mods/boundary_pins_underflow.aln -- Subnormal, tangency and overflow pins.
+
+(module game_core_mods.boundary_pins_underflow
+  (import game.collide :as gcol)
+  (import game.soa :as gsoa)
+  (export check-underflow-miss-pins)
+
+  ;; Pin subnormal-squaring containment, circle-circle tangency/overflow miss, and tiny scaled chase-hit strictness.
+  (def check-underflow-miss-pins () -> i64
+    (let* ((tx 9.44237562045309e-156)
+           (ty 1.907783581318271e-155)
+           (tr 2.1286668989592615e-155)
+           (sc 2.8451311993408992e-160)
+           (h-tan (gsoa/soa-chase-hits! (f64-vec-make 1 (f64* 3.0 sc))
+                                        (f64-vec-make 1 (f64* 4.0 sc))
+                                        0.0 0.0 (f64* 5.0 sc) 1)))
+      (cond
+        ;; 830: tiny circle containing (0,0) with subnormal d^2 > r^2 must hit in circle-aabb-test
+        ((not (gcol/circleaabbhit-hit (gcol/circle-aabb-test tx ty tr 0.0 0.0 0.0 0.0))) 830)
+        ;; 831: same tiny containment must hit in circle-circle-hit?
+        ((not (gcol/circle-circle-hit? 0.0 0.0 0.0 tx ty tr)) 831)
+        ;; 832: exact 3-4-5 circle-circle tangency in normal range must hit
+        ((not (gcol/circle-circle-hit? 0.0 0.0 2.0 3.0 4.0 3.0)) 832)
+        ;; 833: overflowed radius sum with exact distance > r0+r1 must miss
+        ((gcol/circle-circle-hit? 0.0 0.0 0.9e308 1.414e308 1.414e308 0.9e308) 833)
+        ;; 834: exact tiny 3-4-5 chase-hit boundary uses strict < matching fast path (0 hits)
+        ((not (fx= (at h-tan 2) 0)) 834)
+        (t 0)))))
