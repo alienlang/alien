@@ -258,7 +258,7 @@
     (if vg
       (progn (need-run (vgs/valgrind-argv vg od
                          (list "--quiet" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all"
-                               "--error-exitcode=97" (cat "--log-file=" od "/valgrind.log") bin)) 0)
+                               "--error-exitcode=97" bin)) 0)
              (print (cat "[PASS] layout_v2 leaf Valgrind " opt ": 0 errors, 0 leaks")) 0)
       (skip (cat "leaf Valgrind " opt ": valgrind not found")))))
 

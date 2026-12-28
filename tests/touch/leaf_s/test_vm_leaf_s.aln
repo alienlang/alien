@@ -110,7 +110,7 @@
 (def- hosted ((dir str) (tgt str) (opt str) (cc str) (driver (list str)) (san (pair sym str))) -> i64 (!exec !io !fs-ro)
   (let* ((obj (leaf dir tgt ".o")) (vg (sh/which "valgrind")) (exe (link-host cc driver obj (cat dir "/vm") nil)))
     (parity (cat "native " opt) (list exe "200000" "1"))
-    (+ (if (null vg) (skip "Valgrind not found")
+    (+ (if (null vg) (skip (cat "Valgrind " opt ": valgrind not found"))
          (parity (cat "Valgrind " opt) (vgs/valgrind-argv vg dir (list "-q" "--error-exitcode=99" "--leak-check=full" exe "5000" "7"))))
        (if (eq (car san) 'ok)
          (let ((bin (link-host (cdr san) driver obj (cat dir "/vm-san") (sp/sanitizer-flags 'asan-ubsan))))

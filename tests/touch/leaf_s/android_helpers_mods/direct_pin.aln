@@ -11,13 +11,14 @@
   (def- pin-ok? ((r (tuple i64 str str))) -> bool
     (and (= (at r 0) 0) (equal (at r 1) "[OK] direct-pin JNI harness\n") (equal (at r 2) "")))
 
-  ;; Compile the independent exact-allocation mock once; the baseline, sanitizer and mutant links share its objects.
-  (def- build-driver ((root str) (wd str)) -> (tuple i64 str str) !exec
+  ;; Compile the independent exact-allocation mock once for the bridge's target, since the compiler's default is x86-64 on
+  ;; every host; the baseline, sanitizer and mutant links share its objects.
+  (def- build-driver ((root str) (wd str) (target str)) -> (tuple i64 str str) !exec
     (let* ((alien (cat root "/build/alien")) (drivers (cat root "/tests/touch/leaf_s/pure_drivers/"))
-           (d (sh/exec-cmd (list alien "--no-macro-cache" "--strict-types" "--caps" "ffi,io" "-O2"
+           (d (sh/exec-cmd (list alien "--no-macro-cache" "--strict-types" "--caps" "ffi,io" "--target" target "-O2"
                                 "--file" (cat drivers "android_pin_driver.aln") "--out-obj" (cat wd "/pin_driver.o")) "")))
       (if (= (at d 0) 0)
-        (sh/exec-cmd (list alien "--alien-s" "--allow-extern-c" "-O2"
+        (sh/exec-cmd (list alien "--alien-s" "--allow-extern-c" "--target" target "-O2"
                           "--file" (cat drivers "android_pin_pointer.als") "--out-obj" (cat wd "/pin_pointer.o")) "") d)))
 
   ;; Link the mock to an actual Alien JNI bridge object, never an emitted C wrapper, and run it.
@@ -72,7 +73,7 @@
 
   ;; Baseline, Memcheck, sanitizer and mutant legs; an absent optional tool skips only its own leg.
   (def check-direct-pin ((cc str) (root str) (wd str) (target str) (obj str) (san? bool)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((d (build-driver root wd)) (r (if (= (at d 0) 0) (run-direct-pin cc wd (cat wd "/direct_pin") obj (cat wd "/am_touch_jni_host.o")) d)))
+    (let* ((d (build-driver root wd target)) (r (if (= (at d 0) 0) (run-direct-pin cc wd (cat wd "/direct_pin") obj (cat wd "/am_touch_jni_host.o")) d)))
       (chain-ok!
         (gate! (pin-ok? r)
                "(pure Alien direct-pin JNI: 35 verdicts + pointer round-trip, exact heap extents and loan returns, bounded copies, 0 output pins)"
