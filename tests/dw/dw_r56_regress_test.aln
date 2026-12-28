@@ -1088,6 +1088,213 @@
     (and (dw-reserved-words-ok) ddl-ok empty-plans-ok
          (dw-win-and-agg-guards-ok tabs s1) (dw-cte-guards-ok tabs s1))))
 
+;; Fail unless pl renders under dialect d to exactly the SQL (or "ERR <message>") want with exactly the bound values
+;; ps: compared as values, so integer 3 and string "3" differ.
+(def- sr-pin-ps ((label str) (d sr/SqlDialect) (tabs (map str c/DwTable)) (pl p/DwPlan) (want str) (ps (list s/DwVal))) -> bool
+  (let* ((r (sr/dw-render-query d tabs pl))
+         (got (match r ((res/Ok rs) (sr/renderedsql-sql rs)) ((res/Err e) (cat "ERR " (s/dw-err-msg e)))))
+         (got-ps (match r ((res/Ok rs) (sr/renderedsql-params rs)) (_ nil))))
+    (if (and (equal got want) (equal got-ps ps)) t
+      (error (cat "sql_render " label ":\n got  " got " | " (str got-ps) "\n want " want " | " (str ps))))))
+
+;; sr-pin-ps for an error or for SQL without bound values.
+(def- sr-pin ((label str) (d sr/SqlDialect) (tabs (map str c/DwTable)) (pl p/DwPlan) (want str)) -> bool
+  (sr-pin-ps label d tabs pl want nil))
+
+;; Bound integer values xs, in order.
+(def- sr-ints ((xs (list i64))) -> (list s/DwVal)
+  (if (null xs) nil (cons (s/DwValI64 (car xs)) (sr-ints (cdr xs)))))
+
+;; Persistent vector of the elements of xs.
+(def- (pv a) ((xs (list a))) -> (pvec a) (s/dw-pvec-from-list xs))
+
+;; Integer literal expression.
+(def- sr-int ((x i64)) -> p/DwExpr (p/ExprLit (s/DwValI64 x)))
+
+;; Column i = integer x.
+(def- sr-eq ((i i64) (x i64)) -> p/DwPred (p/PredCmp (p/CmpEq) (p/ExprCol i) (sr-int x)))
+
+;; Catalog: t(id, "Sel", x_1, x), u(a, id) and bad(ok, <TAB in name>, <empty name>).
+(def- sr-cat () -> (map str c/DwTable)
+  (let ((mk (lambda ((nm str) (cols (list str))) -> c/DwTable
+              (c/dw-table-from-stripes
+                (s/make-dwschema nm (pv (map-list-cols cols nil)) (pvec-empty) 0) (pvec-empty)))))
+    (map "t" (mk "t" (list "id" "Sel" "x_1" "x")) "u" (mk "u" (list "a" "id"))
+         "bad" (mk "bad" (list "ok" (cat "b" (bytes-byte 9)) "")))))
+
+;; BIGINT NOT NULL column definitions for names, in order.
+(def- map-list-cols ((names (list str)) (acc (list s/DwColDef))) -> (list s/DwColDef)
+  (if (null names) (reverse acc) (map-list-cols (cdr names) (cons (s/make-dwcoldef (car names) (s/DwI64) nil) acc))))
+
+;; Projected scans feed join keys, residuals (both sides, first and last column), dedup and parents.
+(def- sr-join-pins ((tabs (map str c/DwTable)) (st p/DwPlan) (su p/DwPlan)) -> bool
+  (let* ((k0 (pv (list 0))) (pg (sr/DialectPostgres))
+         (jn (lambda ((jk p/DwJoinKind) (resid (? p/DwPred))) -> p/DwPlan (p/PlanHashJoin jk st su k0 (pv (list 1)) resid t)))
+         (cmp (lambda ((a i64) (b i64)) -> p/DwPred (p/PredCmp (p/CmpLt) (p/ExprCol a) (p/ExprCol b)))))
+    (and (sr-pin "join residual spans both sides" pg tabs
+                 (p/PlanSort (jn (p/JoinLeft) (p/PredAnd (cmp 0 3) (cmp 1 2))) (pv (list (p/make-dwsortkey 3 t t))))
+                 (cat "SELECT * FROM (SELECT _l.x AS x, _l.id AS id, _r.a AS a, _r.id AS id_1 FROM (SELECT x, id FROM t) AS _l "
+                      "LEFT JOIN (SELECT a, id FROM u) AS _r ON (_l.x = _r.id AND ((_l.x < _r.id) AND (_l.id < _r.a)))) AS _s "
+                      "ORDER BY id_1 DESC NULLS FIRST"))
+         (sr-pin "semi residual" pg tabs (jn (p/JoinSemi) (cmp 1 2))
+                 (cat "SELECT _l.* FROM (SELECT x, id FROM t) AS _l WHERE EXISTS (SELECT 1 FROM (SELECT a, id FROM u) AS _r "
+                      "WHERE (_l.x = _r.id AND (_l.id < _r.a)))"))
+         (sr-pin "anti" pg tabs (jn (p/JoinAnti) nil)
+                 (cat "SELECT _l.* FROM (SELECT x, id FROM t) AS _l WHERE NOT EXISTS (SELECT 1 FROM (SELECT a, id FROM u) AS _r "
+                      "WHERE _l.x = _r.id)"))
+         (sr-pin "residual past the right side" pg tabs (jn (p/JoinInner) (cmp 0 4)) "ERR corrupt: column index out of range")
+         (sr-pin "residual before the left side" pg tabs (jn (p/JoinInner) (cmp -1 0)) "ERR corrupt: column index out of range")
+         (sr-pin "right key out of range" pg tabs (p/PlanHashJoin (p/JoinInner) st su k0 (pv (list 2)) nil t)
+                 "ERR corrupt: column index out of range"))))
+
+;; WITH lists: shadowing, a list nested below another node, a list inside a CTE, and reuse of a name across lists.
+(def- sr-with-pins ((tabs (map str c/DwTable)) (st p/DwPlan) (su p/DwPlan)) -> bool
+  (let* ((pg (sr/DialectPostgres)) (none (pvec-empty)) (scan (lambda ((n str)) -> p/DwPlan (p/PlanScan n (pvec-empty) nil))))
+    (and (sr-pin-ps "CTE shadows its table" pg tabs
+                 (p/PlanWith "u" (pv (list "K" "v")) (p/PlanFilter su (sr-eq 0 7)) (p/PlanProject (scan "u") (pv (list (p/ExprCol 0))) (pv (list "k"))))
+                 "WITH u (\"K\", v) AS (SELECT a, id FROM u WHERE (a = $1)) SELECT \"K\" AS k FROM (SELECT * FROM u) AS _p"
+                 (sr-ints (list 7)))
+         (sr-pin "nested lists stay separate" pg tabs
+                 (p/PlanWith "c" none (p/PlanWith "c" none su (scan "c"))
+                             (p/PlanLimit (p/PlanWith "c" none st (scan "c")) 5 2))
+                 (cat "WITH c AS (WITH c AS (SELECT a, id FROM u) SELECT * FROM c) SELECT * FROM "
+                      "(WITH c AS (SELECT x, id FROM t) SELECT * FROM c) AS _m LIMIT 5 OFFSET 2"))
+         (sr-pin "duplicate in one list" pg tabs (p/PlanWith "c" none su (p/PlanWith "C" none st (scan "C")))
+                 "ERR corrupt: sql_render: duplicate CTE name: C")
+         (sr-pin "unquoted table columns stay legal behind *" pg tabs (p/PlanWith "c" none (scan "bad") (scan "c"))
+                 "WITH c AS (SELECT * FROM bad) SELECT * FROM c")
+         (sr-pin "CTE without columns" (sr/DialectSqlite) tabs
+                 (p/PlanWith "e" none (p/PlanEmpty 0) (p/PlanProject (scan "e") (pv (list (p/ExprCol 0))) (pv (list "k"))))
+                 "ERR corrupt: column index out of range"))))
+
+;; Expression text, placeholder numbering and parameter order across dialects, with every special byte of a prefix.
+(def- sr-expr-pins ((tabs (map str c/DwTable)) (st p/DwPlan)) -> bool
+  (let* ((pg (sr/DialectPostgres)) (lite (sr/DialectSqlite)) (c0 (p/ExprCol 0))
+         (fil (lambda ((pr p/DwPred)) -> p/DwPlan (p/PlanFilter (p/PlanDistinct st) pr)))
+         (f (lambda ((nm str) (args (list p/DwExpr))) -> p/DwPlan
+              (p/PlanProject st (pv (list (p/ExprFunc nm (pv args)))) (pv (list "f")))))
+         (hd "SELECT * FROM (SELECT DISTINCT * FROM (SELECT x, id FROM t) AS _d) AS _f WHERE ")
+         (in-pr (p/PredAnd (p/PredIn c0 (pv (list (s/DwValI64 8) (s/DwValI64 9))) nil)
+                           (p/PredOr (p/PredIn (sr-int 1) (pv (list (s/DwValI64 5))) t) (sr-eq 1 6)))))
+    (and (sr-pin-ps "IN numbering pg" pg tabs (fil in-pr)
+                    (cat hd "((x IN ($1, $2)) AND (($3 NOT IN ($4)) OR (id = $5)))") (sr-ints (list 8 9 1 5 6)))
+         (sr-pin-ps "IN numbering sqlite" lite tabs (fil in-pr)
+                    (cat hd "((x IN (?1, ?2)) AND ((?3 NOT IN (?4)) OR (id = ?5)))") (sr-ints (list 8 9 1 5 6)))
+         (sr-pin-ps "BETWEEN bound order" pg tabs (fil (p/PredAnd (sr-eq 1 9) (p/PredBetween c0 (sr-int 3) (sr-int 7))))
+                    (cat hd "((id = $1) AND (x BETWEEN $2 AND $3))") (sr-ints (list 9 3 7)))
+         (sr-pin-ps "BETWEEN bound types" lite tabs (fil (p/PredAnd (sr-eq 1 3) (p/PredBetween c0 (sr-int 3) (p/ExprLit (s/DwValStr "3")))))
+                    (cat hd "((id = ?1) AND (x BETWEEN ?2 AND ?3))") (list (s/DwValI64 3) (s/DwValI64 3) (s/DwValStr "3")))
+         (sr-pin-ps "LIKE prefix" pg tabs (fil (p/PredPrefix 1 "%a_!b%%")) (cat hd "(id LIKE $1 ESCAPE '!')") (list (s/DwValStr "!%a!_!!b!%!%%")))
+         (sr-pin-ps "LIKE plain prefix" pg tabs (fil (p/PredPrefix 1 "a*[?")) (cat hd "(id LIKE $1 ESCAPE '!')") (list (s/DwValStr "a*[?%")))
+         (sr-pin-ps "GLOB prefix" lite tabs (fil (p/PredPrefix 1 "*a?[b**")) (cat hd "(id GLOB ?1)") (list (s/DwValStr "[*]a[?][[]b[*][*]*")))
+         (sr-pin-ps "GLOB plain and empty prefix" lite tabs (fil (p/PredAnd (p/PredPrefix 1 "a%_!") (p/PredPrefix 0 "")))
+                 (cat hd "((id GLOB ?1) AND (x GLOB ?2))") (list (s/DwValStr "a%_!*") (s/DwValStr "*")))
+         (sr-pin-ps "LIKE escape 127" pg tabs (fil (p/PredAnd (p/PredLike 0 "p" 127) (p/PredLike 1 "q" 0)))
+                 (cat hd "((x LIKE $1 ESCAPE $2) AND (id LIKE $3 ESCAPE ''))") (list (s/DwValStr "p") (s/DwValStr (bytes-byte 127)) (s/DwValStr "q")))
+         (sr-pin "bad column wins over bad escape" pg tabs (fil (p/PredLike 9 "p" 128)) "ERR corrupt: column index out of range")
+         (sr-pin "LIKE escape 128" pg tabs (fil (p/PredLike 0 "p" 128)) "ERR invalid-arg: LIKE escape byte must be ASCII (<= 127)")
+         (sr-pin "function without arguments" pg tabs (f "Concat" nil) "SELECT concat() AS f FROM (SELECT x, id FROM t) AS _p")
+         (sr-pin-ps "function argument order" pg tabs (f "SUBSTR" (list c0 (sr-int 2) (sr-int 3)))
+                 "SELECT substr(x, $1, $2) AS f FROM (SELECT x, id FROM t) AS _p" (sr-ints (list 2 3)))
+         (sr-pin-ps "ilike sqlite" lite tabs (f "ILIKE" (list c0 (sr-int 2)))
+                 "SELECT (LOWER(x) LIKE LOWER(?1)) AS f FROM (SELECT x, id FROM t) AS _p" (sr-ints (list 2)))
+         (sr-pin "ilike arity" pg tabs (f "ilike" (list c0)) "ERR unsupported: unsupported SQL render function: ilike")
+         (sr-pin-ps "case and safe division" pg tabs
+                 (p/PlanProject st (pv (list (p/ExprCase (p/PredIsNull c0) (p/ExprBin (p/BinDivSafe) (sr-int 1) c0) (p/ExprNeg (p/ExprCastF64 c0)))
+                                             (p/ExprLit (s/DwValNull))))
+                                (pv (list "q" "Order")))
+                 (cat "SELECT CASE WHEN (x IS NULL) THEN ($1 / NULLIF(x, 0)) ELSE (-CAST(x AS DOUBLE PRECISION)) END AS q, NULL AS \"Order\" "
+                      "FROM (SELECT x, id FROM t) AS _p") (sr-ints (list 1))))))
+
+;; Aggregates, windows and limits: shared GROUP BY text, frame bounds, defaults, and which of two errors is reported.
+(def- sr-node-pins ((tabs (map str c/DwTable)) (st p/DwPlan)) -> bool
+  (let* ((pg (sr/DialectPostgres)) (big (fx- (fxshl 1 59) 1))
+         (agg (lambda ((op p/DwAggOp) (ci i64) (e (? p/DwExpr)) (al str)) -> p/DwAggSpec (p/make-dwaggspec op ci e al)))
+         (win (lambda ((op p/DwWinOp) (ci i64) (pcs (list i64)) (off i64) (al str)) -> p/DwPlan
+                (p/PlanWindow st (pv (list (p/make-dwwinspec op ci (pv pcs) (pv (list (p/make-dwsortkey 1 nil nil))) 2 -1 off (s/DwValI64 4) al)))))))
+    (and (sr-pin-ps "aggregate" pg tabs
+                 (p/PlanFilter (p/PlanHashAgg st (pv (list 1 0)) (pv (list (agg (p/AggCountStar) 9 nil "n") (agg (p/AggSum) 0 (sr-int 3) "Total"))))
+                               (sr-eq 3 4))
+                 (cat "SELECT * FROM (SELECT id, x, COUNT(*) AS n, SUM($1) AS \"Total\" FROM (SELECT x, id FROM t) AS _a GROUP BY id, x) "
+                      "AS _f WHERE (\"Total\" = $2)") (sr-ints (list 3 4)))
+         (sr-pin "group columns only" pg tabs (p/PlanHashAgg st (pv (list 0)) (pvec-empty)) "SELECT x FROM (SELECT x, id FROM t) AS _a GROUP BY x")
+         (sr-pin "bad aggregate column before bad alias" pg tabs (p/PlanHashAgg st (pvec-empty) (pv (list (agg (p/AggMin) 5 nil ""))))
+                 "ERR corrupt: column index out of range")
+         (sr-pin "window sum" pg tabs (win (p/WinSum) 0 (list 0 1) 0 "w")
+                 (cat "SELECT _w.*, SUM(x) OVER (PARTITION BY x, id ORDER BY id ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) "
+                      "AS w FROM (SELECT x, id FROM t) AS _w"))
+         (sr-pin-ps "window lag default" pg tabs (p/PlanFilter (win (p/WinLag) 0 nil 2 "w") (sr-eq 2 6))
+                 (cat "SELECT * FROM (SELECT _w.*, LAG(x, 2, $1) OVER (ORDER BY id ASC NULLS LAST) AS w FROM (SELECT x, id FROM t) AS _w) "
+                      "AS _f WHERE (w = $2)") (sr-ints (list 4 6)))
+         (sr-pin "bad window alias before bad partition column" pg tabs (win (p/WinRank) 0 (list 7) 0 "") "ERR corrupt: empty SQL identifier")
+         (sr-pin "child error before empty sort keys" pg tabs (p/PlanSort (p/PlanScan "" (pvec-empty) nil) (pvec-empty)) "ERR corrupt: empty SQL identifier")
+         (sr-pin "expression error before alias error" pg tabs
+                 (p/PlanProject st (pv (list (p/ExprCol 0) (p/ExprCol 2))) (pv (list "ok" ""))) "ERR corrupt: column index out of range")
+         (sr-pin "alias error before the next expression" pg tabs
+                 (p/PlanProject st (pv (list (p/ExprCol 0) (p/ExprCol 2))) (pv (list "" "ok"))) "ERR corrupt: empty SQL identifier")
+         (sr-pin "limit all" pg tabs (p/PlanLimit st big 3) "SELECT * FROM (SELECT x, id FROM t) AS _m LIMIT ALL OFFSET 3")
+         (sr-pin "limit below all" pg tabs (p/PlanLimit st (fx- big 1) 0)
+                 (cat "SELECT * FROM (SELECT x, id FROM t) AS _m LIMIT " (str (fx- big 1))))
+         (sr-pin "negative limit" (sr/DialectSqlite) tabs (p/PlanLimit st -5 -5) "SELECT * FROM (SELECT x, id FROM t) AS _m LIMIT 0"))))
+
+;; Byte-at-a-time reference for quoted identifiers: every '"' doubled inside one pair of outer quotes.
+(def- ref-quote-lp ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s)) (cat "\"" acc "\"")
+    (ref-quote-lp s (fx+ i 1) (cat acc (if (fx= (byte s i) 34) "\"\"" (sub s i (fx+ i 1)))))))
+
+;; Byte b placed first, in the middle, last and alone must be bare, quoted or rejected exactly as its class demands.
+(def- ident-byte-ok ((b i64)) -> bool
+  (let* ((ch (bytes-byte b)) (lower (or (and (fx>= b 97) (fx<= b 122)) (fx= b 95))) (digit (and (fx>= b 48) (fx<= b 57)))
+         (ck (lambda ((nm str) (bare bool)) -> bool
+               (match (sr/sql-quote-ident nm)
+                 ((res/Ok q) (and (fx>= b 32) (fx< b 127) (equal q (if bare nm (ref-quote-lp nm 0 "")))))
+                 ((res/Err e) (equal (s/dw-err-msg e)
+                                     (cond ((fx>= b 128) "corrupt: invalid UTF-8 in SQL identifier")
+                                           ((or (fx< b 32) (fx= b 127)) "corrupt: control byte in SQL identifier")
+                                           (t "unexpected"))))))))
+    (and (ck ch lower) (ck (cat ch "zq") lower) (ck (cat "zq" ch "z") (or lower digit)) (ck (cat "zqz" ch) (or lower digit))
+         (ck (cat ch "Z\"") nil))))
+
+;; Run ident-byte-ok for bytes b..255, naming the first byte that fails.
+(def- ident-bytes-lp ((b i64)) -> bool
+  (cond ((fx> b 255) t) ((ident-byte-ok b) (ident-bytes-lp (fx+ b 1))) (t (error (cat "sql-quote-ident byte " (str b))))))
+
+;; The depth cap admits 64 nested nodes and rejects 65 on the left, right, argument and predicate paths.
+(def- sr-depth-ok ((tabs (map str c/DwTable)) (st p/DwPlan)) -> bool
+  (let ((spine (lambda ((k i64) (wrap (fn (p/DwExpr) p/DwExpr)) (want str)) -> bool
+                 (equal want (match (sr/dw-render-query (sr/DialectDuckDb) tabs
+                                      (p/PlanProject st (pv (list (sr-spine k wrap (p/ExprCol 0)))) (pv (list "v"))))
+                               ((res/Ok _) "ok") ((res/Err e) (s/dw-err-msg e))))))
+        (left (lambda ((e p/DwExpr)) -> p/DwExpr (p/ExprBin (p/BinAdd) e (p/ExprCol 1))))
+        (right (lambda ((e p/DwExpr)) -> p/DwExpr (p/ExprBin (p/BinSub) (p/ExprCol 1) e)))
+        (arg (lambda ((e p/DwExpr)) -> p/DwExpr (p/ExprFunc "abs" (pv (list e)))))
+        (too-deep "corrupt: SQL expression exceeds max depth")
+        (not-pl (lambda ((k i64)) -> p/DwPlan (p/PlanFilter (p/PlanDistinct st) (nest-not-pred k (p/PredTrue))))))
+    (and (spine 64 left "ok") (spine 64 right "ok") (spine 64 arg "ok")
+         (spine 65 left too-deep) (spine 65 right too-deep) (spine 65 arg too-deep)
+         (res/ok-p (sr/dw-render-query (sr/DialectPostgres) tabs (not-pl 64)))
+         (sr-pin "predicate depth 65" (sr/DialectPostgres) tabs (not-pl 65) "ERR corrupt: SQL predicate exceeds max depth"))))
+
+;; Apply wrap k times to e.
+(def- sr-spine ((k i64) (wrap (fn (p/DwExpr) p/DwExpr)) (e p/DwExpr)) -> p/DwExpr
+  (if (fx<= k 0) e (sr-spine (fx- k 1) wrap (wrap e))))
+
+;; Exact DDL text for quoted, nullable and parameterized columns; a bad name is reported before a bad type.
+(def- sr-ddl-ok () -> bool
+  (let ((ddl (lambda ((d sr/SqlDialect) (nm str) (ty s/DwType)) -> str
+               (match (sr/dw-render-ddl d (s/make-dwschema "T\"1" (pv (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef nm ty t))) (pvec-empty) 0))
+                 ((res/Ok x) x) ((res/Err e) (s/dw-err-msg e))))))
+    (and (equal (ddl (sr/DialectPostgres) "group" (s/DwDec64 18)) "CREATE TABLE \"T\"\"1\" (id BIGINT NOT NULL, \"group\" DECIMAL(18,18));")
+         (equal (ddl (sr/DialectPostgres) "v" (s/DwFixedF32 3)) "CREATE TABLE \"T\"\"1\" (id BIGINT NOT NULL, v VECTOR(3));")
+         (equal (ddl (sr/DialectSqlite) "v" (s/DwBool)) "CREATE TABLE \"T\"\"1\" (id BIGINT NOT NULL, v INTEGER);")
+         (equal (ddl (sr/DialectSqlite) "" (s/DwDec64 19)) "corrupt: empty SQL identifier"))))
+
+;; Exact text, parameters and errors of every plan node over projected scans, plus the identifier byte sweep.
+(def sql-render-exact-pins-regress () -> bool
+  (let* ((tabs (sr-cat)) (st (p/PlanScan "t" (pv (list 3 0)) nil)) (su (p/PlanScan "u" (pv (list 0 1)) nil)))
+    (and (sr-join-pins tabs st su) (sr-with-pins tabs st su) (sr-expr-pins tabs st) (sr-node-pins tabs st)
+         (ident-bytes-lp 0) (sr-depth-ok tabs st) (sr-ddl-ok))))
+
 ;; Build 2*ng rows (g in 0..ng-1, nullable v) for partitioned COUNT(DISTINCT) regression checks.
 (def- cd-rows ((i i64) (ng i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
   (if (fx>= i ng) acc
@@ -1277,7 +1484,7 @@
            (sql-render-regress) (sql-render-security-regress)
            (sql-render-empty-and-chain-regress) (sql-render-cols-and-keep-schema-regress)
            (sql-render-cte-dedup-and-pins-regress)
-           (sql-render-reserved-and-fail-closed-regress)
+           (sql-render-reserved-and-fail-closed-regress) (sql-render-exact-pins-regress)
            (cd-and-semi-hardening-regress)
            (exec-helper-smoke) (p2-multijoin-regress)
            (aql-wire-regress) (r3-regress) (cd-merge-ok 3) (cd-merge-ok 90) (agg-num-ok)
