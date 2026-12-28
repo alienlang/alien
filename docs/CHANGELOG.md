@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Typed Alien-S adds opt-in `v128` multiply-add, signed and unsigned byte dot products, horizontal
+  reductions, widening, and packed BF16 and FP16 conversions on x86-64, AArch64, and Wasm32.
+  AArch64 uses baseline NEON by default and emits `SDOT` and `UDOT` with `--a64-dotprod`.
+  x86-64 and Wasm32 use packed SIMD for dot products, widening, and widening conversions.
+
 - **Standalone `export-c` and `ffi-callback` stack-range thread-context check (`--out-obj`):** `rt_lib_enter` now
   matches `rsp`/`sp` against each thread's fixed startup stack bounds (`[TC[73808] - 64 KiB, top)`, rejecting limits
   below `64 KiB`) instead of the mutable `TC[504]` stack guard, which is zeroed during error unwinds and switched inside

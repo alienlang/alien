@@ -1783,6 +1783,7 @@
          ((xa-air-v-typing-vec-b-op-p opstr)
           (xa-air-v-check-inst-typing-vec-b inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
          ((xa-air-v-typing-w13-op-p opstr) (xa-air-v-check-inst-typing-w13 inst valtbl fn-name blk-name errs))
+         ((equal opstr "v.neon") (xa-s3-neon-verify-air inst valtbl fn-name blk-name errs))
          ((xa-s3-v128-air-op-p opstr)
           (xa-s3-v128-verify-air opstr (xa-air-inst-dsts inst) (xa-air-inst-args inst) valtbl fn-name blk-name (xa-air-inst-src inst) errs))
          (t (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "No typing rule for AIR opcode " opstr)))))

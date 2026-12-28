@@ -953,9 +953,17 @@
                  (xav-fs-collect-local-jtbls (cdr jtbls) llbls (put acc tlbl (if ok 1 0))))
                (xav-fs-collect-local-jtbls (cdr jtbls) llbls acc))))))
 
+;; Transfer explicit machine feature choices into the standalone verifier policy.
+(def xav-rt-with-a64-fs-features ((cfg xai-cfg-map) (rt-tbls list)) -> list
+  (cond
+    ((get cfg "smap") (xav-rt-with-smap rt-tbls))
+    ((get cfg "a64-dotprod") (append rt-tbls (list 'a64-dotprod)))
+    (t rt-tbls)))
+
 ;; True when AArch64 FP/NEON opcode `op` is in the strict positive ARMv8 baseline `--allow-fp-simd` allowlist.
 (def- xav-a64-fs-neon-ok-p (op) -> bool
   (case op
+    ((v-fmla v-fcvtl-h v-fcvtn-h v-fcvtn2-h v-addp-s4 v-saddlp-s4 v-uaddlp-s4 v-faddp-s4 v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16) t)
     ((fmov-dx fmov-xd fmov-sx fmov-xs fmov-dd fmov-ss fmov-di fmov-si fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcmp-d0 fcsel-d
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcmp-s0 fcsel-s fcvt-ds fcvt-sd scvtf-dx fcvtzs-xd
       ldr-d str-d ldur-d stur-d ldr-rd str-rd stp-d-off ldp-d-off ldr-s str-s ldur-s stur-s ldr-rs str-rs
@@ -976,13 +984,13 @@
           v-sxtl v-ushr v-usra v-sshr v-shl v-zip1-s4 v-zip2-s4 v-uzp1-s4 v-rev32 v-rev64 v-rev32-h v-rev64-s4
           v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
           v-aese v-aesd v-aesmc v-aesimc v-pmull v-pmull2 v-ext v-rbit v-sha512h v-sha512h2 v-sha512su1 v-sha512su0
-          v-eor3 v-bcax v-rax1 v-xar v-shl-s4 v-sri-s4 v-addp-s4 v-sdot-s4 v-umull-s2 v-smull-s2 v-smull-s4 v-smull2-s4
+          v-eor3 v-bcax v-rax1 v-xar v-shl-s4 v-sri-s4 v-addp-s4 v-faddp-s4 v-sdot-s4 v-udot-s4 v-umull-s2 v-smull-s2 v-smull-s4 v-smull2-s4
           v-smull-h8 v-smull2-h8 v-saddlp-s4 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-shll-s2 v-uaddlp-h8
           v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-ins-s v-shl-d2 v-shl-s2 v-tbl1-16b) t)
         (else nil))))
 
 ;; Scan one AArch64 MIR instruction list enforcing freestanding `--allow-fp-simd`, `(attrs isr)`, and no FP pools.
-(def- xav-a64-check-fs-fp-insts ((insts list) (fn-name str) (idx i64) (allow-fp bool) (isr-p bool)) -> (? str)
+(def- xav-a64-check-fs-fp-insts ((insts list) (fn-name str) (idx i64) (allow-fp bool) (dotprod bool) (isr-p bool)) -> (? str)
   (if (not (pairp insts)) nil
     (let* ((ins (car insts)) (op (if (pairp ins) (car ins) nil)))
       (cond
@@ -990,11 +998,13 @@
         ((and (or (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x))
               (pairp (cdr ins)) (pairp (cddr ins)) (xav-fs-fp-pool-lbl-p (nth 2 ins)))
          (cat fn-name "@" (str idx) ": forbidden FP constant-pool label reference in freestanding/Alien-S MIR: " (str (nth 2 ins))))
-        ((not (xav-a64-fp-op-p op)) (xav-a64-check-fs-fp-insts (cdr insts) fn-name (fx+ idx 1) allow-fp isr-p))
+        ((not (xav-a64-fp-op-p op)) (xav-a64-check-fs-fp-insts (cdr insts) fn-name (fx+ idx 1) allow-fp dotprod isr-p))
         (isr-p (cat fn-name "@" (str idx) ": forbidden FP/SIMD instruction in (attrs isr) function: " (str op)))
         ((not allow-fp) (cat fn-name "@" (str idx) ": forbidden FP/SIMD instruction in freestanding/Alien-S MIR without --allow-fp-simd: " (str op)))
-        ((not (xav-a64-fs-neon-ok-p op)) (cat fn-name "@" (str idx) ": disallowed non-baseline FP/SIMD instruction under --allow-fp-simd: " (str op)))
-        (t (xav-a64-check-fs-fp-insts (cdr insts) fn-name (fx+ idx 1) allow-fp isr-p))))))
+        ((and (or (eq op 'v-sdot-s4) (eq op 'v-udot-s4)) (not dotprod))
+         (cat fn-name "@" (str idx) ": DotProd instruction requires --a64-dotprod: " (str op)))
+        ((not (or (eq op 'v-sdot-s4) (eq op 'v-udot-s4) (xav-a64-fs-neon-ok-p op))) (cat fn-name "@" (str idx) ": disallowed non-baseline FP/SIMD instruction under --allow-fp-simd: " (str op)))
+        (t (xav-a64-check-fs-fp-insts (cdr insts) fn-name (fx+ idx 1) allow-fp dotprod isr-p))))))
 
 ;; True when any aligned 8-byte frame word `< 0` overlapped by `[o, hi)` is `'undef` in A-CSP frame map `fm`.
 (def xav-a64-csp-load-undef-p ((fm map) defv (o i64) (hi i64)) -> bool
@@ -1050,7 +1060,7 @@
          (t (xav-a64-check-isr-edges (cdr insts) fn-name (fx+ idx 1) next-bs imap llbls isr-set local-jtbls)))))))
 
 ;; Pass 1 of AArch64 freestanding FP/SIMD audit: validate direct ops/pools and collect `'isr` function set in O(V+I).
-(def- xav-a64-check-fs-fp-pass1 ((mir-fns list) (allow-fp bool) (isr-set xai-str-set)) -> (values (? str) xai-str-set)
+(def- xav-a64-check-fs-fp-pass1 ((mir-fns list) (allow-fp bool) (dotprod bool) (isr-set xai-str-set)) -> (values (? str) xai-str-set)
   (if (not (pairp mir-fns)) (values nil isr-set)
     (let* ((f (car mir-fns)) (ok-f (and (pairp f) (fx>= (xav-list-len f) 5) (pairp (nth 4 f))))
            (e (if ok-f
@@ -1059,10 +1069,10 @@
                   ((not (or (null (nth 3 f)) (eq (nth 3 f) t) (eq (nth 3 f) 'isr) (eq (nth 3 f) 'fpu-xfer)))
                    (cat (str (car f)) ": invalid AArch64 MIR function mode tag (expected t, nil, isr, or fpu-xfer): " (str (nth 3 f))))
                   ((eq (nth 3 f) 'fpu-xfer) nil)
-                  (t (xav-a64-check-fs-fp-insts (nth 4 f) (str (car f)) 0 allow-fp (eq (nth 3 f) 'isr))))
+                  (t (xav-a64-check-fs-fp-insts (nth 4 f) (str (car f)) 0 allow-fp dotprod (eq (nth 3 f) 'isr))))
                 nil)))
       (if (not (null e)) (values e isr-set)
-        (xav-a64-check-fs-fp-pass1 (cdr mir-fns) allow-fp (if (and ok-f (eq (nth 3 f) 'isr)) (put isr-set (str (car f)) t) isr-set))))))
+        (xav-a64-check-fs-fp-pass1 (cdr mir-fns) allow-fp dotprod (if (and ok-f (eq (nth 3 f) 'isr)) (put isr-set (str (car f)) t) isr-set))))))
 
 ;; Pass 2 of AArch64 freestanding FP/SIMD audit: prove every `'isr` function only transfers to verified `'isr` targets in O(V+I+T).
 (def- xav-a64-check-isr-graph ((mir-fns list) (isr-set xai-str-set)) -> (? str)
@@ -1088,8 +1098,8 @@
 
 ;; Scan all AArch64 MIR functions enforcing `--allow-fp-simd`, no FP pools, and closed ISR reachability
 ;; (module-wide jtbl uniqueness is enforced once upfront by `xav-a64-dup-jtbl-fns` in `xav-a64-verify-air-form-rt`).
-(def xav-a64-check-fs-fp-fns ((mir-fns list) (allow-fp bool)) -> (? str)
-  (bind (e isr-set) (xav-a64-check-fs-fp-pass1 mir-fns allow-fp (map))
+(def xav-a64-check-fs-fp-fns ((mir-fns list) (allow-fp bool) (dotprod bool)) -> (? str)
+  (bind (e isr-set) (xav-a64-check-fs-fp-pass1 mir-fns allow-fp dotprod (map))
     (cond ((not (null e)) e) ((fx= (map-len isr-set) 0) nil) (t (xav-a64-check-isr-graph mir-fns isr-set)))))
 
 ;; Catch edge of throw point `ins` at index `idx`, stepped from `st` to `nst` (moved from `xa_irv_mir.aln` for LOC budget).
@@ -1180,8 +1190,8 @@
     ((fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmov-dd fmov-dx scvtf-dx fsqrt-s fneg-s fabs-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b
               fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1
               fmadd-d fmadd-s fmsub-d fmsub-s fcsel-d fcsel-s ldr-d ldr-s ldr-q ldur-d ldur-s ldur-q ldr-rd ldr-rs ldr-rq
-              v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-rev32 v-sha1h v-sha1su1 v-sha256su0 v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
-              v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-sdot-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e
+              v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32 v-sha1h v-sha1su1 v-sha256su0 v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
+              v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-sdot-s4 v-udot-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e
               v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2)
      (xav-a64-vbit (xav-i1 ins)))
     ((ldp-d-off ldp-q-off) (fxor (xav-a64-vbit (xav-i1 ins)) (xav-a64-vbit (xav-i2 ins))))

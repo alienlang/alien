@@ -2274,3 +2274,23 @@
            nil "v.extract sub-vector out of range, element mismatch, or not 4, 8, 16 or 32 bytes")))
       ((and (equal d0 (car sp)) (< (nth 1 k) (cdr sp))) nil)
       (t "v.extract lane out of range or element mismatch"))))
+
+;; Independently verify the exact native NEON AIR signatures.
+(def xav-air-neon-typing-err ((dsts xai-str-pair-list) args (val-ty xai-str-str-map)) -> (? str)
+  (let* ((tag (xav-air-nth-opnd args 0))
+         (kind (if (xav-air-sym-opnd-p tag) (xav-air-id (nth 1 tag)) ""))
+         (sig (cond ((equal kind "udot") '("vec:i32:4" "vec:i32:4" "vec:i8:16" "vec:i8:16"))
+                    ((or (equal kind "add-f32") (equal kind "max-f32") (equal kind "min-f32")) '("f32" "vec:f32:4"))
+                    ((equal kind "add-i32") '("i64" "vec:i32:4"))
+                    ((or (equal kind "lo-i16") (equal kind "hi-i16")) '("vec:i32:4" "vec:i16:8"))
+                    ((or (equal kind "lo-i8") (equal kind "hi-i8") (equal kind "lo-u8") (equal kind "hi-u8"))
+                     '("vec:i16:8" "vec:i8:16"))
+                    (t nil))))
+    (if (and (pairp sig) (equal (len args) (len sig))
+             (null (xav-air-dst1-err dsts (car sig) "v.neon"))
+             (equal (nth 1 sig) (xav-air-opnd-ty (xav-air-nth-opnd args 1) val-ty))
+             (or (not (equal kind "udot"))
+                 (and (equal "vec:i8:16" (xav-air-opnd-ty (xav-air-nth-opnd args 2) val-ty))
+                      (equal "vec:i8:16" (xav-air-opnd-ty (xav-air-nth-opnd args 3) val-ty)))))
+      nil
+      "invalid v.neon operands or result")))

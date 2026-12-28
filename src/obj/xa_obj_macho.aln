@@ -2563,7 +2563,7 @@
 
 ;; True when `op` is a Typed Alien-S scalar FP or `v128` SIMD expression operator.
 (def- xa-air-rt-s-fp-expr-op-p (op)
-  (or (xa-s3-v128-expr-op-p op)
+  (or (xa-s3-neon-expr-op-p op) (xa-s3-v128-expr-op-p op)
       (and (symbolp op)
            (xa-set-has (symbol-to-string op)
              " f32 f64 f32+ f32- f32* f32/ f32-neg f32-abs f32-min f32-max f32-sqrt f32-eq f32-ne f32-lt f32-le f32-gt f32-ge f64+ f64- f64* f64/ f64-neg f64-abs f64-min f64-max f64-sqrt f64-eq f64-ne f64-lt f64-le f64-gt f64-ge f32->f64 f64->f32 i64->f32 f32->i64 i64->f64 f64->i64 f32->bits bits->f32 f64->bits bits->f64 load-f32 load-f64 ptr-load-f32 ptr-load-f64 load-v128 load-v128-f32 load-v128-u8 ptr-load-v128 ptr-load-v128-f32 ptr-load-v128-u8 v128-splat-f32 v128-splat-u8 v128-f32x4-add v128-f32x4-sub v128-f32x4-mul v128-f32x4-min v128-f32x4-max v128-f32x4-extract v128-f32x4-hsum v128-u8x16-add-sat v128-u8x16-sub-sat v128-u8x16-and v128-u8x16-or v128-u8x16-xor v128-u8x16-min v128-u8x16-max "))))
@@ -2680,9 +2680,10 @@
 
 ;; Expand any Typed Alien-S scalar FP or `v128` SIMD expression into `(cons ty v2-ast)`.
 (def- xa-air-rt-s-expand-fp-expr (x env fs)
-  (if (xa-s3-v128-expr-op-p (car x))
-    (xa-s3-v128-expand-expr x env fs)
-    (let* ((op (car x)) (n (xa-list-len x))
+  (cond
+    ((xa-s3-neon-expr-op-p (car x)) (xa-s3-neon-expand x env fs))
+    ((xa-s3-v128-expr-op-p (car x)) (xa-s3-v128-expand-expr x env fs))
+    (t (let* ((op (car x)) (n (xa-list-len x))
          (ci (xa-air-rt-s-fp-cmp-info op))
          (vi (xa-air-rt-s-v128-bin-info op)))
     (cond
@@ -2718,7 +2719,7 @@
       ((and (fx= n 3) (or (eq op 'load-v128) (eq op 'load-v128-f32) (eq op 'load-v128-u8)
                           (eq op 'ptr-load-v128) (eq op 'ptr-load-v128-f32) (eq op 'ptr-load-v128-u8)))
        (xa-air-rt-s-expand-v128-load op (nth 1 x) (nth 2 x) env fs))
-      (t (error (cat "Alien-S: invalid operand count for FP/SIMD op " (symbol-to-string op))))))))
+      (t (error (cat "Alien-S: invalid operand count for FP/SIMD op " (symbol-to-string op)))))))))
 
 ;;; ---- Scalar FP & v128 SIMD Store Statement Expansion ----
 
@@ -2917,14 +2918,14 @@
 ;; True when AIR-L opcode `op` is in the strict positive opt-in `--allow-fp-simd` freestanding allowlist.
 (def- xa-fs-air-op-fp-p (op)
   (or (xa-s3-v128-air-op-p op)
-      (xa-set-has op " l.popcnt l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f64.f32 l.cvt.f32.f64 l.bitcast v.load v.store v.add v.sub v.mul v.min v.max v.umin v.umax v.uadd.sat v.usub.sat v.and v.or v.xor v.broadcast v.extract v.reduce ")))
+      (xa-set-has op " v.neon v.fma v.sdot v.f16.widen v.f16.narrow l.popcnt l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f64.f32 l.cvt.f32.f64 l.bitcast v.load v.store v.add v.sub v.mul v.min v.max v.umin v.umax v.uadd.sat v.usub.sat v.and v.or v.xor v.cmpgt v.select v.broadcast v.extract v.reduce ")))
 
 ;; True when x86-64 MIR instruction `ins` is in the strict positive baseline SSE/SSE2/SSSE3 `--allow-fp-simd` allowlist.
 (def- xa-fs-x64-op-fp-ok-p (ins)
   (let ((op (car ins)))
     (case op
       ((69 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 114 115 116 117 118 119 151 152 153 154 155 156 168 169 170 179 181 184 185
-        192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 218 219 220 221 222 223 224 319 320 362 363 364 411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454 476 477) t)
+        192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 217 218 219 220 221 222 223 224 319 320 362 363 364 411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454 476 477) t)
       ((210 211) (let ((k (nth 6 ins))) (and (numberp k) (or (fx= k 0) (fx= k 1) (and (fx= op 211) (or (fx= k 9) (fx= k 10)))))))
       (else nil))))
 
@@ -2932,6 +2933,7 @@
 (def- xa-fs-a64-op-fp-ext-p (op)
   (or (xa-s3-v128-a64-fp-op-p op)
       (case op
+        ((v-fmla v-fcvtl-h v-fcvtn-h v-fcvtn2-h v-sdot-s4 v-udot-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-s4 v-faddp-s4 v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16) t)
         ((fmov-dx fmov-xd fmov-sx fmov-xs fmov-dd fmov-ss fmov-di fmov-si
           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcmp-d0 fcsel-d
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcmp-s0 fcsel-s
@@ -2952,6 +2954,7 @@
   (let ((op (car ins)))
     (if (xa-s3-v128-a64-fp-op-p op) nil
       (case op
+        ((v-fmla v-fcvtl-h v-fcvtn-h v-fcvtn2-h v-sdot-s4 v-udot-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-s4 v-faddp-s4 v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16) nil)
         ((fmov-dd fmov-ss fmov-di fmov-si fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcmp-d0 fcsel-d
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcmp-s0 fcsel-s fcvt-ds fcvt-sd
           cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt

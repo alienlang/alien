@@ -1,0 +1,320 @@
+;;; Typed Alien-S v128 ML operations.
+;;; Portable fallbacks use ordinary AIR-L. Only the AArch64 lowering introduces NEON-specific AIR.
+
+;; Describe each unary or accumulate operation by its result and operand types.
+(def- xa-s3-neon-signature (op)
+  (case op
+    (v128-fma-f32 '(v128-f32 v128-f32 v128-f32 v128-f32))
+    (v128-fma-f64 '(v128-f64 v128-f64 v128-f64 v128-f64))
+    ((v128-sdot-i8->i32 v128-udot-u8->i32) '(v128-i32 v128-i32 v128-u8 v128-u8))
+    ((v128-reduce-add-f32 v128-reduce-max-f32 v128-reduce-min-f32) '(f32 v128-f32))
+    (v128-reduce-add-i32 '(i64 v128-i32))
+    ((v128-widen-lo-i16->i32 v128-widen-hi-i16->i32) '(v128-i32 v128-i16))
+    ((v128-widen-lo-u8->i16 v128-widen-hi-u8->i16 v128-widen-lo-i8->i16 v128-widen-hi-i8->i16)
+     '(v128-i16 v128-u8))
+    ((v128-bf16x4->f32x4 v128-f16x4->f32x4) '(v128-f32 v128-i16))
+    ((v128-f32x4->bf16x4 v128-f32x4->f16x4) '(v128-i16 v128-f32))
+    (else nil)))
+
+;; Recognize the new forms in both Typed Alien-S expansion and the FP/SIMD source audit.
+(def xa-s3-neon-expr-op-p (op)
+  (and (symbolp op) (not (null (xa-s3-neon-signature op)))))
+
+;; Expand operands exactly once and in source order, using the v128 bitcast rules.
+(def- xa-s3-neon-expand-args (xs tys env fs op acc)
+  (if (null tys) (reverse acc)
+    (xa-s3-neon-expand-args (cdr xs) (cdr tys) env fs op
+      (cons (xa-v3-arg (car xs) (car tys) env fs op) acc))))
+
+;; Keep target selection in the routine lowerer, where the canonical target is available.
+(def xa-s3-neon-expand (x env fs)
+  (let* ((op (car x)) (sig (xa-s3-neon-signature op)))
+    (if (not (fx= (xa-list-len x) (xa-list-len sig)))
+      (error (cat "Alien-S: wrong arity for " (str op)))
+      (cons (car sig) (cons 'vneon (cons op (xa-s3-neon-expand-args (cdr x) (cdr sig) env fs op nil)))))))
+
+;; Embed an already evaluated, typed AIR operand in a generated routine expression.
+(def- xa-s3-neon-value (val) (list 'vneon-value val))
+
+;; Extract and sign-extend an integer lane into an i64 expression.
+(def- xa-s3-neon-lane (ty v k)
+  (list 'sext 'i64 (list 'vget ty v k)))
+
+;; Interleave each input lane with zero and reinterpret the widened lanes.
+(def- xa-s3-neon-unpack (op ty v zero)
+  (list 'vbitcast ty (list op v zero)))
+
+;; Sum adjacent i32 pairs from each input, preserving the order of the two halves.
+(def- xa-s3-neon-pair-sums (lo hi)
+  (list 'vneon-bind 'lo (list 'vbitcast '(vec f32 4) lo)
+    (list 'vneon-bind 'hi (list 'vbitcast '(vec f32 4) hi)
+      '(vadd (vbitcast (vec i32 4) (vshuf32 lo hi 136))
+             (vbitcast (vec i32 4) (vshuf32 lo hi 221))))))
+
+;; Unsigned byte products fit in i16 but their sums need zero extension to i32.
+(def- xa-s3-neon-udot-half (op a b)
+  (list 'vneon-bind 'products (list op '(vec i16 8) a b)
+    (xa-s3-neon-pair-sums
+      (xa-s3-neon-unpack 'vunpacklo '(vec i32 4) 'products '(vzero (vec i16 8)))
+      (xa-s3-neon-unpack 'vunpackhi '(vec i32 4) 'products '(vzero (vec i16 8))))))
+
+;; Reduce groups of four byte products and add the original accumulator modulo 2^32.
+(def- xa-s3-neon-udot (acc a b)
+  (list 'vadd acc
+    (xa-s3-neon-pair-sums (xa-s3-neon-udot-half 'vumulllo a b) (xa-s3-neon-udot-half 'vumullhi a b))))
+
+;; Widen signed lanes by multiplying by one, using the same half selection as the public multiplies.
+(def- xa-s3-neon-widen-signed (op ty sty v)
+  (list op ty v (list 'vbcast sty 1)))
+
+;; Pack two scalar halfwords into one i32 lane with truncation of each source.
+(def- xa-s3-neon-pack16 (lo hi)
+  (list 'or (list 'and lo 65535) (list 'shl (list 'and hi 65535) 16)))
+
+;; Form f32 IEEE min/max, preserving NaN and giving signed zero a deterministic ordering.
+(def- xa-s3-neon-minmax (a b min-p)
+  (list 'vneon-bind 'a a
+    (list 'vneon-bind 'b b
+      (list 'vneon-bind 'ab '(zext i64 (f32->bits a))
+        (list 'vneon-bind 'bb '(zext i64 (f32->bits b))
+          (list 'bits->f32 (list 'trunc 'i32
+            (list 'select '(> (and ab 2147483647) 2139095040) '(or ab 4194304)
+              (list 'select '(> (and bb 2147483647) 2139095040) '(or bb 4194304)
+                (list 'select '(f== a b) (list (if min-p 'or 'and) 'ab 'bb)
+                  (list 'select (list (if min-p 'f< 'f>) 'a 'b) 'ab 'bb)))))))))))
+
+;; Match NEON's pairwise FP sum and full-width signed integer sum.
+(def- xa-s3-neon-reduce (op v)
+  (if (eq op 'v128-reduce-add-i32)
+    (list '+ (xa-s3-neon-lane 'i32 v 0) (xa-s3-neon-lane 'i32 v 1)
+      (xa-s3-neon-lane 'i32 v 2) (xa-s3-neon-lane 'i32 v 3))
+    (let ((a (list 'vget 'f32 v 0)) (b (list 'vget 'f32 v 1))
+          (c (list 'vget 'f32 v 2)) (d (list 'vget 'f32 v 3))
+          (min-p (eq op 'v128-reduce-min-f32)))
+      (if (eq op 'v128-reduce-add-f32)
+        (list 'f32-add (list 'f32-add a b) (list 'f32-add c d))
+        (xa-s3-neon-minmax (xa-s3-neon-minmax a b min-p) (xa-s3-neon-minmax c d min-p) min-p)))))
+
+;; A BF16 halfword already holds the top 16 bits of its f32 representation.
+(def- xa-s3-neon-bfloat-widen (v)
+  (xa-s3-neon-unpack 'vunpacklo '(vec f32 4) '(vzero (vec i16 8)) v))
+
+;; Convert four binary16 lanes in parallel. For subnormals, adding the mantissa bits
+;; to 0.5 and subtracting 0.5 gives mantissa * 2^-24 exactly, even with FP32 flush-to-zero.
+;; The normal/special ranges rebase the exponent by 112/224. Restore the original sign last.
+(def- xa-s3-neon-half-widen (v)
+  (list 'vneon-bind 'h v
+    '(vneon-bind sign (vand (vbitcast (vec i32 4) (vunpacklo (vzero (vec i16 8)) h))
+                           (vbcast (vec i32 4) -2147483648))
+       (vneon-bind mag (vmulllo (vec i32 4) (vand h (vbcast (vec i16 8) 32767))
+                               (vbcast (vec i16 8) 8192))
+         (vneon-bind mant (vand (vbitcast (vec i32 4) (vunpacklo h (vzero (vec i16 8))))
+                               (vbcast (vec i32 4) 1023))
+           (vbitcast (vec f32 4)
+             (vor sign
+               (vneon-select (vgt (vbcast (vec i32 4) 8388608) mag)
+                 (vand (vbcast (vec i32 4) 2147483647)
+                   (vbitcast (vec i32 4)
+                     (vsub (vbitcast (vec f32 4) (vor mant (vbcast (vec i32 4) 1056964608)))
+                           (vbitcast (vec f32 4) (vbcast (vec i32 4) 1056964608)))))
+                 (vneon-select (vgt mag (vbcast (vec i32 4) 260046847))
+                   (vor (vadd mag (vbcast (vec i32 4) 1879048192))
+                        (vand (vgt mag (vbcast (vec i32 4) 260046848)) (vbcast (vec i32 4) 4194304)))
+                   (vadd mag (vbcast (vec i32 4) 939524096)))))))))))
+
+;; Round a normal or subnormal binary16 magnitude to nearest, with ties to even.
+(def- xa-s3-neon-half-round ()
+  '(vneon-bind he (- e 112)
+     (vneon-bind n (select (> he 0) 13 (- 14 he))
+       (vneon-bind sig (or m 8388608)
+         (vneon-bind q (shr sig n)
+           (vneon-bind half (shl 1 (- n 1))
+             (vneon-bind r (and sig (- (shl half 1) 1))
+               (+ (select (> he 0) (shl (- he 1) 10) 0)
+                  q (select (> r half) 1 (select (== r half) (and q 1) 0))))))))))
+
+;; Form a binary16 narrowing expression with the runtime's canonical quiet NaN.
+(def- xa-s3-neon-half-narrow (bits)
+  (list 'vneon-bind 'x bits
+    (list 'vneon-bind 's '(and (shr x 16) 32768)
+      (list 'vneon-bind 'e '(and (shr x 23) 255)
+        (list 'vneon-bind 'm '(and x 8388607)
+          (list 'select '(> (and x 2147483647) 2139095040) 32256
+            (list 'or 's (list 'select '(>= e 143) 31744
+                                  (list 'select '(< e 102) 0 (xa-s3-neon-half-round))))))))))
+
+;; Narrow BF16 in the integer domain to avoid rounding a NaN to infinity.
+(def- xa-s3-neon-bfloat-narrow (bits)
+  (list 'vneon-bind 'x bits
+    '(vneon-bind hi (shr x 16)
+       (select (> (and x 2147483647) 2139095040)
+         (or hi 64)
+         (shr (+ x 32767 (and hi 1)) 16)))))
+
+;; Convert one FP32 lane to a halfword with the requested rounding and NaN rules.
+(def- xa-s3-neon-narrow-lane (v k half-p)
+  (let ((bits (list 'zext 'i64 (list 'f32->bits (list 'vget 'f32 v k)))))
+    (if half-p (xa-s3-neon-half-narrow bits) (xa-s3-neon-bfloat-narrow bits))))
+
+;; Assemble the four narrowed values, keeping the upper half zero.
+(def- xa-s3-neon-narrow (v half-p k out)
+  (if (fx= k 2) (list 'vbitcast '(vec i16 8) out)
+    (let* ((j (fx* k 2))
+           (lane (xa-s3-neon-pack16 (xa-s3-neon-narrow-lane v j half-p)
+                   (xa-s3-neon-narrow-lane v (fx+ j 1) half-p))))
+      (xa-s3-neon-narrow v half-p (fx+ k 1) (list 'vinsert '(vec i32 4) out k lane)))))
+
+;; Use ordinary scalar and vector AIR to implement the parts without a native lowering.
+(def- xa-s3-neon-portable (op vals)
+  (let ((v (xa-s3-neon-value (car vals))) (zero '(vzero (vec i32 4))))
+    (case op
+      ((v128-fma-f32 v128-fma-f64)
+       (list 'vadd v (list 'vmul (xa-s3-neon-value (nth 1 vals)) (xa-s3-neon-value (nth 2 vals)))))
+      (v128-udot-u8->i32
+       (xa-s3-neon-udot v (xa-s3-neon-value (nth 1 vals)) (xa-s3-neon-value (nth 2 vals))))
+      ((v128-reduce-add-i32 v128-reduce-add-f32 v128-reduce-min-f32 v128-reduce-max-f32)
+       (xa-s3-neon-reduce op v))
+      (v128-widen-lo-i16->i32 (xa-s3-neon-widen-signed 'vmulllo '(vec i32 4) '(vec i16 8) v))
+      (v128-widen-hi-i16->i32 (xa-s3-neon-widen-signed 'vmullhi '(vec i32 4) '(vec i16 8) v))
+      (v128-widen-lo-i8->i16 (xa-s3-neon-widen-signed 'vmulllo '(vec i16 8) '(vec i8 16) v))
+      (v128-widen-hi-i8->i16 (xa-s3-neon-widen-signed 'vmullhi '(vec i16 8) '(vec i8 16) v))
+      (v128-widen-lo-u8->i16 (xa-s3-neon-unpack 'vunpacklo '(vec i16 8) v '(vzero (vec i8 16))))
+      (v128-widen-hi-u8->i16 (xa-s3-neon-unpack 'vunpackhi '(vec i16 8) v '(vzero (vec i8 16))))
+      (v128-bf16x4->f32x4 (xa-s3-neon-bfloat-widen v))
+      (v128-f16x4->f32x4 (xa-s3-neon-half-widen v))
+      (v128-f32x4->bf16x4 (xa-s3-neon-narrow v nil 0 zero))
+      (v128-f32x4->f16x4 (xa-s3-neon-narrow v t 0 zero))
+      (else (error "xa-s3-neon: unsupported operation")))))
+
+;; Map native-only AIR operations to the public signatures used to validate them.
+(def- xa-s3-neon-air-kind (op)
+  (case op
+    (v128-udot-u8->i32 "udot")
+    (v128-reduce-add-f32 "add-f32")
+    (v128-reduce-max-f32 "max-f32")
+    (v128-reduce-min-f32 "min-f32")
+    (v128-reduce-add-i32 "add-i32")
+    (v128-widen-lo-i16->i32 "lo-i16")
+    (v128-widen-hi-i16->i32 "hi-i16")
+    (v128-widen-lo-i8->i16 "lo-i8")
+    (v128-widen-hi-i8->i16 "hi-i8")
+    (v128-widen-lo-u8->i16 "lo-u8")
+    (v128-widen-hi-u8->i16 "hi-u8")
+    (else nil)))
+
+;; Select AArch64-native FMA, FP16, and v.neon operations.
+(def- xa-s3-neon-native (op vals st)
+  (let* ((a (car (car vals))) (b (car (nth 1 vals))) (c (car (nth 2 vals)))
+         (ty (xa-air-rt-parse-ty (xa-s3-v128-v2-ty (car (xa-s3-neon-signature op)))))
+         (kind (xa-s3-neon-air-kind op)))
+    (case op
+      ((v128-fma-f32 v128-fma-f64) (xa-air-rt-emit1 "ne_" ty "v.fma" (list b c a) st))
+      (v128-f16x4->f32x4 (xa-air-rt-emit1 "ne_" ty "v.f16.widen" (list a (xa-air-iop 0)) st))
+      (v128-f32x4->f16x4
+       (let* ((zt '(vec "f32" 4))
+              (z (xa-air-rt-emit1 "ne_" zt "v.broadcast" (list (xa-air-top zt) '(imm-f "0.0")) st)))
+         (xa-air-rt-emit1 "ne_" ty "v.f16.narrow" (list a (car (car z))) (cdr z))))
+      (else
+       (if (null kind) nil
+         (xa-air-rt-emit1 "ne_" ty "v.neon"
+           (cons (list 'imm-sym kind) (if (equal kind "udot") (list a b c) (list a))) st))))))
+
+;; Lower a v128 ML intrinsic after every source argument has been evaluated.
+(def xa-s3-neon-rt-finish (op vals kstk st)
+  (let ((native (cond
+                  ((eq op 'v128-sdot-i8->i32)
+                   (xa-air-rt-emit1 "ne_" '(vec "i32" 4) "v.sdot"
+                     (list (car (car vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
+                  ((xa-air-rt-st-is-a64 st) (xa-s3-neon-native op vals st))
+                  (t nil))))
+    (if (null native)
+      (xa-air-rt-step-expr (xa-s3-neon-portable op vals) kstk st)
+      (xa-air-rt-apply-k-val (car native) kstk (cdr native)))))
+
+;; Emit packed select after its mask and both vector operands are ready.
+(def xa-s3-neon-rt-select (vals st)
+  (xa-air-rt-emit1 "ne_" (cdr (nth 1 vals)) "v.select"
+    (list (car (car vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
+
+;; Handle the generated v128 ML forms and private fallback bindings.
+(def xa-s3-neon-rt-step (hd form kstk st)
+  (cond
+    ((equal hd "vneon") (xa-air-rt-eval-args 's3-neon (nth 1 form) (cddr form) nil kstk st))
+    ((equal hd "vneon-select") (xa-air-rt-eval-args 'neon-select nil (cdr form) nil kstk st))
+    ((equal hd "vneon-value") (xa-air-rt-apply-k-val (nth 1 form) kstk st))
+    (t (xa-air-rt-step-expr (nth 2 form) (cons (list 'k-neon-bind (str (nth 1 form)) (nth 3 form)) kstk) st))))
+
+;; Restore the outer lexical environment when the generated expression completes.
+(def xa-s3-neon-rt-bind (kt k val kstk st)
+  (if (eq kt 'k-neon-bind)
+    (xa-air-rt-step-expr (nth 2 k)
+      (cons (list 'k-neon-unbind (xa-air-rt-st-env st) (xa-air-rt-st-asids st)) kstk)
+      (xa-air-rt-bind-slot (nth 1 k) (cdr val) (car val) st))
+    (xa-air-rt-apply-k-val val kstk
+      (xa-air-rt-st-set-vars st (xa-air-rt-st-sid st) (nth 1 k) (xa-air-rt-st-stys st)
+        (xa-air-rt-st-svals st) (nth 2 k)))))
+
+;; Check the exact native-only AIR form including the operation selector.
+(def xa-s3-neon-verify-air (inst valtbl fn-name blk-name errs)
+  (let* ((args (xa-air-inst-args inst)) (dsts (xa-air-inst-dsts inst))
+         (tag (car args)) (kind (xa-air-v-op-arg1 tag))
+         (sig (if (eq (xa-air-v-op-tag tag) 'imm-sym)
+                  (cond ((equal kind "udot") '((vec "i32" 4) (vec "i32" 4) (vec "i8" 16) (vec "i8" 16)))
+                        ((xa-set-has kind " add-f32 max-f32 min-f32 ") '("f32" (vec "f32" 4)))
+                        ((equal kind "add-i32") '("i64" (vec "i32" 4)))
+                        ((xa-set-has kind " lo-i16 hi-i16 ") '((vec "i32" 4) (vec "i16" 8)))
+                        ((xa-set-has kind " lo-i8 hi-i8 lo-u8 hi-u8 ") '((vec "i16" 8) (vec "i8" 16)))
+                        (t nil)) nil)))
+    (if (and (pairp sig) (pairp dsts) (null (cdr dsts))
+             (xa-air-type-eq-p (car sig) (xa-air-v-param-type (car dsts)))
+             (xa-s3-neon-check-args (cdr args) (cdr sig) valtbl))
+      errs
+      (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) "invalid v.neon operands or result"))))
+
+;; Match AIR value types without implicit lane reinterpretation.
+(def- xa-s3-neon-check-args (args types valtbl)
+  (if (null types) (null args)
+    (and (pairp args) (xa-air-type-eq-p (car types) (xa-air-v-op-type (car args) valtbl))
+         (xa-s3-neon-check-args (cdr args) (cdr types) valtbl))))
+
+;; Select the AArch64 two-register instruction for a unary reduction or widening.
+(def- xa-s3-neon-a64-unary (kind)
+  (cond
+    ((equal kind "add-f32") 'v-faddp-s)
+    ((equal kind "max-f32") 'v-fmaxv-s)
+    ((equal kind "min-f32") 'v-fminv-s)
+    ((equal kind "add-i32") 'v-saddlv-s4)
+    ((equal kind "lo-i16") 'v-sxtl-h4)
+    ((equal kind "hi-i16") 'v-sxtl2-h8)
+    ((equal kind "lo-i8") 'v-sxtl-b8)
+    ((equal kind "hi-i8") 'v-sxtl2-b16)
+    ((equal kind "lo-u8") 'v-uxtl-b8)
+    ((equal kind "hi-u8") 'v-uxtl2-b16)
+    (t (error "xa-s3-neon: invalid AArch64 unary opcode"))))
+
+;; Lower native reductions, widening and unsigned dot with normal spill handling.
+(def xa-s3-neon-a64-emit (args dst valtbl lm vm fr dm st)
+  (let ((kind (xa-air-v-op-arg1 (car args))))
+    (if (equal kind "udot")
+      (xa-be-a64-emit-vdot t dst (cdr args) valtbl lm vm fr dm st)
+      (let* ((p (xa-be-a64-v-src (nth 1 args) 30 lm vm fr dm st))
+             (r (car p)) (s (cdr p)) (mn (xa-s3-neon-a64-unary kind)))
+        (if (eq mn 'v-saddlv-s4)
+          (let* ((rg (xa-be-x64-op-gpr-id dst)) (rd (if (fx>= rg 0) rg 16)))
+            (->> s (xa-be-a64-e3 mn 31 r) (xa-be-a64-e3 'fmov-xd rd 31) (xa-be-a64-store-gpr dst rd)))
+          (let* ((rd (xa-be-a64-v-dst-reg dst 30))
+                 (s1 (if (eq mn 'v-faddp-s) (xa-be-a64-e4 'v-faddp-s4 30 r r s) s)))
+            (xa-be-a64-v-put dst rd fr (xa-be-a64-e3 mn rd (if (eq mn 'v-faddp-s) 30 r) s1))))))))
+
+;; ARM ARM fixed opcode bits for the NEON forms used above.
+(def xa-s3-neon-a64-word (op a1 a2 a3)
+  (let ((b (case op
+             (v-faddp-s4 1847645184) (v-faddp-s 2117130240) (v-fmaxv-s 1848702976)
+             (v-fminv-s 1857091584) (v-saddlv-s4 1320171520)
+             (v-sxtl-h4 252748800) (v-sxtl2-h8 1326490624)
+             (v-sxtl-b8 252224512) (v-sxtl2-b16 1325966336)
+             (v-uxtl-b8 789095424) (v-uxtl2-b16 1862837248)
+             (v-udot-s4 1853920256)
+             (else nil))))
+    (if (null b) nil
+      (xa-be-a64-dproc2-word b a1 a2 (if (or (eq op 'v-faddp-s4) (eq op 'v-udot-s4)) a3 0)))))

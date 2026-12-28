@@ -110,7 +110,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if
   the final live set needs a family the selection did not see.
 - **`make tools`:** Builds all 18 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`, `alien-surface`.
-- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 275 modules in `COMPILER_MODULES` (`255` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
+- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 276 modules in `COMPILER_MODULES` (`256` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
   ([`tests/u64/oracle_check_test.aln`](../tests/u64/oracle_check_test.aln) and
@@ -1820,7 +1820,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - Auto-enabled on `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` with `--minos >= 26` (Apple A12+ floor matching Apple Clang); disabled on iOS `< 26` (default `16.0` and `17.x`/`18.x`), `aarch64-linux`, and `aarch64-linux-android`.
   - Static ARMv8.0 CRC32 requires `--minos >= 17` on iOS (A10+ floor; iOS `< 17` uses software CRC32C).
 - **`--a64-dotprod` / `--no-a64-dotprod`:**
-  - Emit ARMv8.2-A `+dotprod` `sdot vD.4s, vA.16b, vB.16b` (`--a64-dotprod`) or baseline ARMv8.0-A NEON `smull`/`saddlp`/`addp` (`--no-a64-dotprod`) for signed-byte `v.sdot` on AArch64 targets.
+  - Emit ARMv8.2-A `+dotprod` `sdot` and `udot` (`--a64-dotprod`) or their baseline ARMv8.0-A NEON widening-multiply and pairwise-add sequences (`--no-a64-dotprod`) on AArch64.
+  - The compiler rejects combining these flags.
   - Disabled by default on every AArch64 target (including `aarch64-linux`, `aarch64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios`) so default builds stay portable across ARMv8.0-A and A10/A11/A12-class devices without `FEAT_DotProd`.
 - **`--fp-contract=<fast\|off>`:** `off` (default) preserves separate multiply and add/subtract rounding; `fast` may fuse eligible single-use products. Explicit FMA builtins always fuse, XAO isolates `fast` cache keys, and JIT accepts `off` only.
 - **`--acr`:**
