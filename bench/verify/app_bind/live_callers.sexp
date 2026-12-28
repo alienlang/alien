@@ -307,6 +307,15 @@
     (call "lib/acr_crdt.aln" gcounter-inc (put _ _ (sat-add cur delta)))
     (call "lib/acr_crdt.aln" gcounter-value (lambda ((acc i64) (_k str) (v i64)) -> _ (sat-add acc v)))
     (call "lib/acr_crdt.aln" prep-vc-loop (prep-vc-loop _ _ _ _ _ (sat-add sum v) _ _)))
+  (root "acr_crdt/merge-i64-step"
+    (call "lib/acr_crdt.aln" merge-i64-maps ((fx>= (len a) (len b)) (map-fold merge-i64-step a b)))
+    (call "lib/acr_crdt.aln" merge-i64-maps (t (map-fold merge-i64-step b a))))
+  (root "acr_crdt/gcounter-inc"
+    (call "lib/acr_crdt.aln" pncounter-inc (make-pncounter (gcounter-inc (pncounter-pos pn) replica delta) (pncounter-neg pn)))
+    (call "lib/acr_crdt.aln" pncounter-dec (make-pncounter (pncounter-pos pn) (gcounter-inc (pncounter-neg pn) replica delta))))
+  (root "acr_crdt/union-bool-step"
+    (call "lib/acr_crdt.aln" union-bool-maps ((fx>= (len a) (len b)) (map-fold union-bool-step a b)))
+    (call "lib/acr_crdt.aln" union-bool-maps (t (map-fold union-bool-step b a))))
   (copy "lib/acr_swim.aln" str-lt-at ((fx> _ _) nil)))
 
 ("AcrSupervisorExtracted"

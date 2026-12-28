@@ -753,7 +753,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     tests across 21 buckets. Set `PDF_MUTANT_JOBS` to control parallelism (default `2`).
 - **`make verify-tv`:** Kernel-checks and `#print axioms`-audits all 8 Init-only Lean 4.36.0 Translation Validation kernel modules under [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`; 183 public / 513 total theorems, `0 sorry` (zero skipped proof steps inside Lean), standard axioms only; also run by `make verify` and `make check`; see [Translation Validation](translation-validation.md)).
 - **`make verify-acr` / `verify-ml` / `verify-moe` / `verify-diffusion` / `verify-crypto-lean` / `verify-crypto` / `verify-mvc` / `verify-wave6`:**
-  - `verify-acr` (`bench/verify/acr/*.lean`, 35 files, 1,902 public / 2,374 total theorems), `verify-ml` (`bench/verify/ml/*.lean`, 19 files, 1,030 public / 1,116 total theorems,
+  - `verify-acr` (`bench/verify/acr/*.lean`, 35 files, 1,914 public / 2,403 total theorems), `verify-ml` (`bench/verify/ml/*.lean`, 19 files, 1,030 public / 1,116 total theorems,
     including `ServingSafetyProofs.lean`, `RecSysProofs.lean`, the extracted RecSys serving,
     static and dynamic DCN-V2 launch helpers (74 public / 80 total theorems plus three generated
     bridges, 17 live training plans with 54 launches, and eight wiring faults), wide DCN-V2 geometry

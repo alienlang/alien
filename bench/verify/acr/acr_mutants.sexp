@@ -209,6 +209,15 @@ theorem voterInj {a b : List Int64} (h : voterVal a = voterVal b) : a = b :=
 theorem ok (t : Int64) (v r : Array UInt8) (h1 : -1000 < t.toInt /\\ t.toInt < 1000)
     (h2 : v.toList.length < 8) (h3 : r.toList.length < 8) : Ok 9 (mk t v r) := by
   unfold Ok mk alienInFix61I64 alienInFix61 aFxHalf; simp only; omega
+theorem none1 : Counts [] := by
+  intro e m; cases m
+theorem two1 : Counts [([1], 2)] := by
+  intro e m; cases m with | head => decide | tail _ m => cases m
+theorem unit1 : 0 <= (1 : Int64).toInt /\\ (1 : Int64).toInt <= 1152921504606846975 := by decide
+theorem pair1 {j k : List UInt8} : Counts [(j, 1), (k, 1)] := by
+  intro e m; cases m with | head => exact unit1 | tail _ m => cases m with | head => exact unit1 | tail _ m => cases m
+theorem only1 {k : List UInt8} : Counts [(k, 1)] := by
+  intro e m; cases m with | head => exact unit1 | tail _ m => cases m
 "
   ("crdt-01-word-order" "lib/acr_tls_mods/acr_crdt.aln" "(u64< (u64-bswap wa) (u64-bswap wb))"
     "(u64< wa wb)"
@@ -241,8 +250,31 @@ theorem ok (t : Int64) (v r : Array UInt8) (h1 : -1000 < t.toInt /\\ t.toInt < 1
     ("counter_add_exact" "h 1152921504606846975 1 (by decide) (by decide)"))
   ("crdt-11-value-tie-reversed" "lib/acr_tls_mods/acr_crdt.aln" "(str-lt-bytes va vb)" "(str-lt-bytes vb va)"
     ("lww_merge_exact" "!have k := h 9 (mk 1 #[1] #[]) (mk 1 #[2] #[]) (ok _ _ _ (by decide) (by decide) (by decide)) (ok _ _ _ (by decide) (by decide) (by decide))\n  have e1 : acr_crdt_str_lt_bytes 9 (AVal.str [2]) (AVal.str [1]) = AVal.nil := rfl\n  simp [merge, acr_crdt_lww_merge, acr_crdt_lww_lt, regVal, mk, AlienNative.aOf_AcrCrdtLwwregister, aOfI64, aOfStr, aFxHalf, lexLt, e1] at k"))
+  ("crdt-12-drop-arriving-count" "lib/acr_tls_mods/acr_crdt.aln" "(if (fx= mv dv) dst (put dst k mv))" "dst"
+    ("counter_step_exact" "!exact (h [] [1] 1 none1 (by decide)).elim fun l2 e => by\n    have k := e.2.2 [1]\n    rw [<- e.1] at k\n    exact absurd k (by decide)")
+    ("counter_step_never_falls" "(h [] [1] [1] 1 none1 (by decide)).2"))
+  ("crdt-13-overwrite-count" "lib/acr_tls_mods/acr_crdt.aln" "(mv (fx-max sv dv))" "(mv sv)"
+    ("counter_step_never_falls" "(h [([1], 2)] [1] [1] 1 two1 (by decide)).1")
+    ("counter_step_order" "h [] [1] [1] 1 2 none1 (by decide) (by decide) [1]"))
+  ("crdt-14-add-counts" "lib/acr_tls_mods/acr_crdt.aln" "(mv (fx-max sv dv))" "(mv (sat-add sv dv))"
+    ("counter_step_stale" "!have k := congrArg (fun m => count m [1]) (h [([1], 2)] [1] 2 two1 (by decide))\n  exact absurd k (by decide)")
+    ("counter_step_exact" "!exact (h [([1], 2)] [1] 2 two1 (by decide)).elim fun l2 e => by\n    have k := e.2.2 [1]\n    rw [<- e.1] at k\n    exact absurd k (by decide)")
+    ("counter_fold_same_entries" "!have k := h [] [([1], 1), ([1], 1)] [([1], 1)] none1 pair1 (fun e => Iff.intro (fun m => by cases m with | head => exact List.Mem.head _ | tail _ m => exact m) (List.Mem.tail _)) [1]\n  exact absurd k (by decide)"))
+  ("crdt-15-forget-count" "lib/acr_tls_mods/acr_crdt.aln" "(put m replica (sat-add cur delta))" "(put m replica delta)"
+    ("increment_exact" "!exact (h [([1], 2)] [1] 1 two1 (by unfold alienInFix61I64 alienInFix61; decide)).elim fun l2 e => by\n    have k := e.2.2 [1]\n    have f : cells l2 = acr_crdt_gcounter_counts (counter l2) := rfl\n    rw [f, <- e.1] at k\n    exact absurd k (by decide)"))
+  ("crdt-16-drop-dot" "lib/acr_tls_mods/acr_crdt.aln" "(if (has dst k) dst (put dst k t))" "(if (fx= (len dst) 0) (put dst k t) dst)"
+    ("union_step_exact" "!exact (h [[1]] [2]).elim fun l2 e => by\n    have k := (e.2 [2]).2 (Or.inl rfl)\n    rw [<- e.1] at k\n    exact absurd k (by decide)")
+    ("union_step_order" "!have k := (h [] [1] [2] [1]).1 (by decide)\n  exact absurd k (by decide)")
+    ("union_fold_exact" "!exact (h [] [[1], [2]]).elim fun l2 e => by\n    have k := (e.2 [2]).2 (Or.inr (by decide))\n    rw [<- e.1] at k\n    exact absurd k (by decide)"))
+  ("crdt-17-toggle-dot" "lib/acr_tls_mods/acr_crdt.aln" "(if (has dst k) dst (put dst k t))" "(if (has dst k) (del dst k) (put dst k t))"
+    ("union_step_present" "!have k := congrArg (fun m => aTruth (aMapHas m (AVal.str [1]))) (h [[1]] [1] (by decide))\n  exact absurd k (by decide)"))
+  ("crdt-18-forget-other-replicas" "lib/acr_tls_mods/acr_crdt.aln" "(if (fx= mv dv) dst (put dst k mv))" "(if (fx= mv dv) dst (put (map) k mv))"
+    ("counter_fold_exact" "!exact (h [] [([1], 1), ([2], 1)] none1 pair1).elim fun l2 e => by\n    have k := (e.2.2 [1]).2.1 1 (List.Mem.head _)\n    rw [<- e.1] at k\n    exact absurd k (by decide)")
+    ("counter_fold_same_entries" "!have k := h [] [([1], 1), ([2], 1)] [([2], 1), ([1], 1)] none1 pair1 (fun e => (List.Perm.swap _ _ _).mem_iff) [1]\n  exact absurd k (by decide)")
+    ("counter_fold_pointwise_max" "!have k := ((h [([1], 1)] [([2], 1)] only1 only1 (by unfold Distinct; decide) (by unfold Distinct; decide)).2 [1]).1\n  exact absurd k (by decide)"))
   (control "crdt-90-tie-from-left" "lib/acr_tls_mods/acr_crdt.aln" "(if (fx> a b) a b))" "(if (fx>= a b) a b))"
-    (same ("AlienNative.acr_crdt_fx_max" "funext a b\n  simp only [AcrCrdtExtracted.AlienNative.acr_crdt_fx_max, GateEdited.AlienNative.acr_crdt_fx_max, aFx61Gt, aFx61Ge, decide_eq_true_eq]\n  apply Int64.toInt_inj.mp\n  split <;> split <;> omega"))
+    (same ("AlienNative.acr_crdt_fx_max" "funext a b\n  simp only [AcrCrdtExtracted.AlienNative.acr_crdt_fx_max, GateEdited.AlienNative.acr_crdt_fx_max, aFx61Gt, aFx61Ge, decide_eq_true_eq]\n  apply Int64.toInt_inj.mp\n  split <;> split <;> omega")
+      ("acr_crdt_fx_max" "funext a b\n  cases a with\n  | int x =>\n    cases b with\n    | int y =>\n      simp only [AcrCrdtExtracted.acr_crdt_fx_max, GateEdited.acr_crdt_fx_max]\n      by_cases g : x = y\n      case pos => subst g; simp only [ite_self]\n      case neg =>\n        have e : aFxGt (AVal.int x) (AVal.int y) = aFxGe (AVal.int x) (AVal.int y) := by\n          have q : decide (x > y) = decide (x >= y) := decide_eq_decide.mpr (by omega)\n          simp only [aFxGt, aFxGe, q]\n        rw [e]\n    | _ => rfl\n  | _ => rfl"))
     ("counter_join_exact" "h 1 2")))
 ("AcrSupervisorExtracted"
   "theorem oneClock : forall t, List.Mem t [(5 : Int64)] -> Clock t := by

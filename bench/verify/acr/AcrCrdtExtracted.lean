@@ -162,6 +162,18 @@ def acr_crdt_sat_add (__xal_var_a : AVal) (__xal_var_b : AVal) : AVal :=
 @[simp] def acr_crdt_sat_add_typed (__xal_var_a : Int) (__xal_var_b : Int) : Int :=
   (if _h : (aFxWrap __xal_var_b) > (aFxWrap (aFxSubInt acr_crdt_crdt_fx_cap_typed __xal_var_a)) then acr_crdt_crdt_fx_cap_typed else (aFxAddInt __xal_var_a __xal_var_b))
 
+/-- Alien type: (dst : AVal) -> (k : List UInt8) -> (sv : Int) -> AVal -/
+def acr_crdt_merge_i64_step (__xal_var_dst : AVal) (__xal_var_k : AVal) (__xal_var_sv : AVal) : AVal :=
+  (aGuardTy (aIsMap __xal_var_dst) __xal_var_dst (aGuardTy (aIsStr __xal_var_k) __xal_var_k (aGuard (aIn61 __xal_var_sv) (let __xal_ret := (let __xal_var_dv := (aMapGetOr __xal_var_dst __xal_var_k (AVal.int 0)); (let __xal_var_mv := (acr_crdt_fx_max __xal_var_sv __xal_var_dv); (if aTruth (aFxEq __xal_var_mv __xal_var_dv) then __xal_var_dst else (aPut __xal_var_dst __xal_var_k __xal_var_mv)))); (aGuardTy (aIsMap __xal_ret) __xal_ret __xal_ret)))))
+
+/-- Alien type: (dst : AVal) -> (k : List UInt8) -> (_v : Bool) -> AVal -/
+def acr_crdt_union_bool_step (__xal_var_dst : AVal) (__xal_var_k : AVal) (__xal_var__95_v : AVal) : AVal :=
+  (aGuardTy (aIsMap __xal_var_dst) __xal_var_dst (aGuardTy (aIsStr __xal_var_k) __xal_var_k (let __xal_ret := (if aTruth (aMapHas __xal_var_dst __xal_var_k) then __xal_var_dst else (aPut __xal_var_dst __xal_var_k aTrue)); (aGuardTy (aIsMap __xal_ret) __xal_ret __xal_ret))))
+
+/-- Alien type: (gc : AcrCrdtGcounter) -> (replica : List UInt8) -> (delta : Int) -> AcrCrdtGcounter -/
+def acr_crdt_gcounter_inc (__xal_var_gc : AVal) (__xal_var_replica : AVal) (__xal_var_delta : AVal) : AVal :=
+  (aGuardTy ((aIsBoxedStruct "__struct_acr_crdt/gcounter" 1) __xal_var_gc) __xal_var_gc (aGuardTy (aIsStr __xal_var_replica) __xal_var_replica (aGuard (aIn61 __xal_var_delta) (let __xal_ret := (if aTruth (aFxLe __xal_var_delta (AVal.int 0)) then __xal_var_gc else (let __xal_var_m := (acr_crdt_gcounter_counts __xal_var_gc); (let __xal_var_cur := (aMapGetOr __xal_var_m __xal_var_replica (AVal.int 0)); (acr_crdt_make_gcounter (aPut __xal_var_m __xal_var_replica (acr_crdt_sat_add __xal_var_cur __xal_var_delta)))))); (aGuardTy ((aIsBoxedStruct "__struct_acr_crdt/gcounter" 1) __xal_ret) __xal_ret __xal_ret)))))
+
 mutual
 /-- Alien type: (a : List UInt8) -> (b : List UInt8) -> (i : Int) -> (lim : Int) -> (la : Int) -> (lb : Int) -> Bool -/
 def acr_crdt_str_lt_tail (fuel : Nat) (__xal_var_a : AVal) (__xal_var_b : AVal) (__xal_var_i : AVal) (__xal_var_lim : AVal) (__xal_var_la : AVal) (__xal_var_lb : AVal) : AVal :=
@@ -300,6 +312,9 @@ def acr_crdt_sat_add (__xal_var_a : _root_.Int64) (__xal_var_b : _root_.Int64) :
 
 -- [unbridged: manual conditional AVal bridge required; reason: acr_crdt_sat_add outside total auto-bridge fragment]
 
+-- [alien-lean --typed] omitted AcrCrdtExtracted.AlienNative.acr_crdt_merge_i64_step: unsupported body expression or callee
+-- [alien-lean --typed] omitted AcrCrdtExtracted.AlienNative.acr_crdt_union_bool_step: unsupported body expression or callee
+-- [alien-lean --typed] omitted AcrCrdtExtracted.AlienNative.acr_crdt_gcounter_inc: unsupported body expression or callee
 def acr_crdt_str_lt_tail (fuel : _root_.Nat) (__xal_var_a : (_root_.Array _root_.UInt8)) (__xal_var_b : (_root_.Array _root_.UInt8)) (__xal_var_i : _root_.Int64) (__xal_var_lim : _root_.Int64) (__xal_var_la : _root_.Int64) (__xal_var_lb : _root_.Int64) : _root_.Bool :=
   match fuel with
   | 0 => false

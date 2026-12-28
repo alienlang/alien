@@ -519,6 +519,10 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
     that accepts a dot above its clock.
   - The later write wins in a register (proved for all inputs; no test noticed the opposite before).
   - Values of different types: equal ranks, or the first argument wins.
+  - For maps of any size, `AcrCrdtProof.lean` proves a whole counter increment and the step of the counter, tombstone and
+    dot merges: over any list of entries it gives the pointwise maximum or the union, in any order and with repetitions.
+    Left unproved, because `alien-lean` extracts neither `map-fold` nor `eq` on maps: that `map-fold` visits each entry
+    of the map once, and which map the tests around it pick.
 - References: `verify-acr`; `R6828`; `docs/acr.md:474`; `docs/designs/compiler/lean-provenance-audit.md:151`;
   `docs/designs/db/alien-db-design.md:561`; `docs/verification-and-security.md:706`.
 

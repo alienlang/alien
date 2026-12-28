@@ -873,7 +873,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**472** Lean 4 proof files prove **17,665 public / 25,660 total deduplicated theorems** with
+**472** Lean 4 proof files prove **17,677 public / 25,689 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -882,7 +882,7 @@ That total mixes proofs that say something about shipped code with proofs that d
 [provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
 [`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
 not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
-- **Bound to shipped code:** 150 files, 5,918 public theorems. Each file proves facts about definitions that
+- **Bound to shipped code:** 150 files, 5,930 public theorems. Each file proves facts about definitions that
   `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
   such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
   test.
@@ -1052,10 +1052,11 @@ the approved recovery process.
   - **Total Theorems:** 13
   - **Make Target / Notes:** `make verify-contracts` (via `verify-domains`)
 - **ACR Green-Actor Runtime:**
-  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (16 generated and proof modules for decision rules of 8 protocols, extracted from `lib/acr_*.aln` and checked by [`check-acr-extraction.aln`](../bench/verify/app_bind/check-acr-extraction.aln) with 89 production faults and an alarm for edits of the live callers, and 19 hand-written models that do not detect regressions in shipped code: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `LifecycleWave2Safety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
+  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (16 generated and proof modules for decision rules of 8 protocols, extracted from `lib/acr_*.aln` and checked by [`check-acr-extraction.aln`](../bench/verify/app_bind/check-acr-extraction.aln) with 96 production faults and an alarm for edits of the live callers, and 19 hand-written models that do not detect regressions in shipped code: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `LifecycleWave2Safety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
   - **Files:** 35
-  - **Public Theorems:** 1,902 (1,774 over hand-written models, 86 claims over extracted code, 42 generated bridges)
-  - **Total Theorems:** 2,374
+  - **Public Theorems:** 1,914 (1,774 over hand-written models, 98 claims over extracted code, 42 generated bridges)
+  - **Total Theorems:** 2,403
+  - **Limit of the CRDT claims:** The whole register merge, a whole counter increment, and the step of the counter and dot-set merges, once and over any list of entries, are proved. It is not proved that the merge loop visits every entry, or that the tests around it pick the right map. The counter claims speak about counts, not about which replicas a map holds.
   - **Make Target / Notes:** `make verify-acr` (also run by `make verify`; atomic-step SC transition models including [`ChaseLevDequeSafety.lean`](../bench/verify/acr/ChaseLevDequeSafety.lean) with hardware x86-64/AArch64 barriers verified separately via `objdump`)
 - **Cryptography & TLS/ASN.1:**
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `Asn1Der*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicKeyUpdate*`, `Scalar25519*`, `SlhDsa*`, `TlsQuicHelpers*`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
@@ -4628,8 +4629,8 @@ the approved recovery process.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **472**
-  - **Public Theorems:** **17,665**
-  - **Total Theorems:** **25,660**
+  - **Public Theorems:** **17,677**
+  - **Total Theorems:** **25,689**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
