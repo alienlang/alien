@@ -1,0 +1,50 @@
+;;; tests/media/png_rows_mods/steps_limits_inflate.aln -- Inflate step parity checks between CPU kernel and plain decoder.
+
+(module png_rows_mods.steps_limits_inflate
+  (import deflate :as defl)
+  (import png_zlib :as pz)
+  (import media_mutant_helpers :as mh)
+  (import png_rows_mods.support :only (check each raw-of fill-str rep imax))
+  (export test-steps)
+
+  ;; ---------------------------------------------------------------------------
+  ;; The two inflate steps
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decodes the first Huffman block of z into a window with the CPU kernel (step 1) or plain code (step 0). The result is the
+  ;; bit position, output length and outcome, then the bytes.
+  (def- first-block ((z str) (step i64)) -> str
+    (let* ((n (len z)) (wcap 131072) (emp (u8-vec-make 0 0)))
+      (bind ((p i64) (b i64) (c i64)) (pz/r5-refill z n 2 0 0)
+        (bind ((p1 i64) (b1 i64) (c1 i64) (sh pz/StreamHuff)) (pz/r5-open-huff z n p b c (pz/no-huff 0 1000000) 0)
+          (let* (((tab !u8-vec) (pz/r5-load-tab! sh t (u8-vec-make 32768 0)))
+                 ((w !u8-vec) (pz/stream-huff-run (pz/make-streamspec z n 1000000 0 0 step emp 0 0 wcap 0) p1 b1 c1 (u8-vec-make (fx+ wcap 40) 0) 0 0 0 sh tab))
+                 (o (pz/get-i64-le w (fx+ wcap 24))))
+            (cat (str (fx- (fx* 8 (pz/get-i64-le w wcap)) (pz/get-i64-le w (fx+ wcap 16)))) " " (str o) " " (str (pz/get-i64-le w (fx+ wcap 32))) " "
+                 (bytes-from-tvec w 0 o)))))))
+
+  ;; Compares both steps on k damaged copies of z, whose header stays whole.
+  (def- step-mutants ((k i64) (z str) (s i64)) -> i64 (!io)
+    (if (fx<= k 0) 0
+      (let* ((s1 (mh/lcg s)) (m (mh/flip-bits z (fx+ 1 (fxmod k 3)) 120 (if (fx= (fxmod k 2) 0) (len z) 400) s1)))
+        (check (equal (first-block m 0) (first-block m 1)) (cat "inflate steps differ on mutant " (str k)))
+        (step-mutants (fx- k 1) z (mh/lcg s1)))))
+
+  ;; The plain step must leave exactly what the kernel leaves, for whole blocks, for input cut at any byte and for damaged input.
+  ;; Without a kernel (ALIEN_NO_HW_MEDIA=1, or a target that has none) there is nothing to compare.
+  (def test-steps () -> i64 (!io)
+    (let ((texts (list (raw-of 211 97 8 2 0 nil 255) (raw-of 211 97 8 2 0 nil 7) (rep "abcabcabdabcabcabe" 900 nil) (fill-str 60000 7) (fill-str 400000 7)
+                       (cat (raw-of 40 40 8 0 0 nil 255) (fill-str 9000 0) (raw-of 40 40 8 0 0 nil 255)))))
+      (if (not (pz/r5-hw-inflate-ok? (u8-vec-make 16384 0))) 0
+        (each texts
+          (lambda ((s str)) -> i64
+            (each '(1 6 9)
+              (lambda ((lv i64)) -> i64
+                (let ((z (defl/zlib-compress-level s lv)))
+                  (check (equal (first-block z 0) (first-block z 1)) (cat "inflate steps differ at level " (str lv)))
+                  (if (fx> (len z) 1000) (step-mutants 150 z (fx+ lv (len z))) 0)
+                  (each '(1 2 3 5 7 8 9 64 65 1000)
+                    (lambda ((cut i64)) -> i64
+                      (let ((c (sub z 0 (imax 2 (fx- (len z) cut)))))
+                        (if (fx> (len c) 400) (check (equal (first-block c 0) (first-block c 1)) "inflate steps differ on cut input") 0))))))))))))
+)

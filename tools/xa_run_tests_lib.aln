@@ -1651,7 +1651,15 @@
       "tests/game/game_core_mods/collision_extreme_scale.aln"
       "tests/game/game_core_mods/soa_hardening.aln"
       "tests/game/replay_mods/hex_edges.aln"
-      "tests/game/replay_mods/wire_roundtrip.aln"))
+      "tests/game/replay_mods/wire_roundtrip.aln"
+      "tests/game/wasm_ops_b_mods/slab_canvas_render_pacer.aln"
+      "tests/game/wasm_ops_b_mods/slab_canvas_slab_share.aln"
+      "tests/media/core_boundary/mods/harness_model_mods/heap_model_oracle.aln"
+      "tests/media/core_boundary/mods/harness_model_mods/heap_model_tracker.aln"
+      "tests/media/png_rows_mods/steps_limits_budgets.aln"
+      "tests/media/png_rows_mods/steps_limits_inflate.aln"
+      "tests/stdlib/media/raster_hostile/overflow_mods/finite_guards_buf_svg.aln"
+      "tests/stdlib/media/raster_hostile/overflow_mods/finite_guards_ttf_stroke.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

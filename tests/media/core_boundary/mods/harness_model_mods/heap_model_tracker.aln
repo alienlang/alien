@@ -1,0 +1,57 @@
+;;; tests/media/core_boundary/mods/harness_model_mods/heap_model_tracker.aln -- Includes, RNG helpers, and tracked malloc/free for harness_model_mods.heap_model.
+
+(module mods.harness_model_mods.heap_model_tracker
+  (export heap-model-tracker-c)
+
+  ;; Includes, assertion macros, RNG/endian helpers, and tracked heap wrappers for the core boundary harness.
+  (def heap-model-tracker-c () -> str
+    (cat
+      "#include <stdint.h>\n"
+      "#include <stdio.h>\n"
+      "#include <stdlib.h>\n"
+      "#include <string.h>\n"
+      "#include <pthread.h>\n"
+      "#include <stdatomic.h>\n"
+      "#include \"amm_core.h\"\n"
+      "#include \"amm_leaf_s.h\"\n"
+      "#include \"amm_native.h\"\n"
+      "void amm_test_set_fail_meta_slot(int slot);\n"
+      "/* The hidden entry the Android bridge submits through, with kind as int64_t. */\n"
+      "AmmError amm_run(int64_t, const int64_t *, const AmmLimits *, void *, int64_t, size_t *);\n"
+      "static long g_cases;\n"
+      "static void die(const char *m, long long a, long long b) {\n"
+      "  fprintf(stderr, \"MISMATCH %s (%lld vs %lld) case=%ld\\n\", m, a, b, g_cases); exit(42);\n"
+      "}\n"
+      "#define CHK(c, m) do { if (!(c)) die(m, __LINE__, 0); } while (0)\n"
+      "static uint64_t g_rng = 0x9e3779b97f4a7c15ULL;\n"
+      "static uint64_t rnd64(void) { uint64_t x=g_rng; x^=x<<13; x^=x>>7; x^=x<<17; g_rng=x; return x; }\n"
+      "static unsigned rnd(unsigned n) { return (unsigned)(rnd64() % n); }\n"
+      "static void put32(uint8_t *p, uint32_t v) { memcpy(p,&v,4); }\n"
+      "static void put64(uint8_t *p, uint64_t v) { memcpy(p,&v,8); }\n"
+      "static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v,p,8); return v; }\n"
+      "/* The wrapper build renames malloc and free, so leaks and extra frees are visible here. */\n"
+      "struct ent { void *p; size_t n; int live; };\n"
+      "static struct ent g_ents[8192]; static int g_nent; static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;\n"
+      "static _Atomic int g_fail_malloc;\n"
+      "void *amm_track_malloc(size_t n) {\n"
+      "  if (atomic_exchange(&g_fail_malloc, 0)) return NULL;\n"
+      "  void *p = malloc(n); if (!p) return NULL;\n"
+      "  pthread_mutex_lock(&g_tmu);\n"
+      "  if (g_nent >= 8192) die(\"tracker full\", g_nent, 0);\n"
+      "  g_ents[g_nent++] = (struct ent){p,n,1};\n"
+      "  pthread_mutex_unlock(&g_tmu); return p;\n"
+      "}\n"
+      "void amm_track_free(void *p) {\n"
+      "  if (!p) return;\n"
+      "  pthread_mutex_lock(&g_tmu);\n"
+      "  for (int i=g_nent-1;i>=0;i--) if (g_ents[i].p==p && g_ents[i].live) {\n"
+      "    g_ents[i].live=0; pthread_mutex_unlock(&g_tmu); free(p); return; }\n"
+      "  pthread_mutex_unlock(&g_tmu); die(\"free of unknown or dead block\", 0, 0);\n"
+      "}\n"
+      "static int live_count(void) { int n=0; pthread_mutex_lock(&g_tmu);\n"
+      "  for (int i=0;i<g_nent;i++) n+=g_ents[i].live;\n"
+      "  pthread_mutex_unlock(&g_tmu); return n; }\n"
+      "static size_t tracked_size(const void *p) { size_t n=0; pthread_mutex_lock(&g_tmu);\n"
+      "  for (int i=0;i<g_nent;i++) if (g_ents[i].p==p && g_ents[i].live) n=g_ents[i].n;\n"
+      "  pthread_mutex_unlock(&g_tmu); return n; }\n"))
+)
