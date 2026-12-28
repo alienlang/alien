@@ -4,12 +4,16 @@
 ;;; The shared regression fixture used to crash the compiler with
 ;;; `Expected integer`: its shifted scrutinee reached a fixnum comparison in
 ;;; the -O2 equality bitmask fold, its vector loop reached one in the x86-64
-;;; scaled-offset fold, and its raw f32 constants reached `fxand` in the
-;;; AArch64 quieting scan. This suite runs that fixture at -O1, -O2, and -Os
-;;; on x86-64, AArch64, and Wasm32, then calls the four guarded helpers
-;;; directly. The direct checks matter because source programs cannot
-;;; currently push a BigInt shift through the Wasm32 leaf untagger, nor a
-;;; BigInt constant into a direct f32 bitcast.
+;;; scaled-offset fold, its raw f32 constants reached `fxand` in the
+;;; AArch64 quieting scan, and its i32 vector loops shifting by 2^62 + 4 (and
+;;; the negative and fixnum-boundary counts) crashed the -O2 loop vectorizer
+;;; on every target. This suite runs that fixture at -O1, -O2, and -Os on
+;;; x86-64, AArch64, and Wasm32, then calls every guarded helper directly.
+;;; The direct checks matter because source programs cannot currently push a
+;;; BigInt constant through synthetic or fuzzed AIR shapes such as a Wasm32
+;;; leaf pattern, a direct f32 bitcast, or a bogus external-call arg count.
+;;; AArch64 compilation with --verify-ir always runs; only its execution is
+;;; skipped when qemu-aarch64 is absent, exactly as Wasm32 treats Node.
 
 (import sh :as sh)
 (import str :as s)
@@ -24,21 +28,24 @@
     (progn (print (cat "[PASS] " tag)) 0)
     (progn (print (cat "[FAIL] " tag ": rc=" (str (at r 0)) " " (at r 1) (at r 2))) 1)))
 
-;; Compile one native build and run it, keeping a compile failure distinct.
+;; Compile one native build, then run it unless `skip` names a missing launcher.
 (def- native ((alien str) (src str) (out str) (flags (list str)) (launcher (list str))
-              (want str) (tag str)) -> i64 (!exec !io)
+              (skip any) (want str) (tag str)) -> i64 (!exec !io)
   (let ((n (report (cat tag " compile")
              (sh/exec-cmd (append (list alien "--file" src "--out-elf" out) flags) "") nil)))
-    (if (fx= n 0) (report tag (sh/exec-cmd (append launcher (list out)) "") want) n)))
+    (cond
+      ((not (fx= n 0)) n)
+      (skip (progn (print (cat "[SKIP] " tag " execution: " skip " not found")) 0))
+      (t (report tag (sh/exec-cmd (append launcher (list out)) "") want)))))
 
-;; Run one native target at every level, or say plainly why it was skipped.
+;; Compile one native target at every level, skipping only execution without a launcher.
 (def- native-levels ((alien str) (src str) (wd str) (nm str) (target (list str))
-                     (launcher (list str)) (want str) (opts (list str))) -> i64 (!exec !io)
+                     (launcher (list str)) (skip any) (want str) (opts (list str))) -> i64 (!exec !io)
   (if (null opts)
     0
     (fx+ (native alien src (cat wd "/" nm (car opts)) (append target (list (car opts) "--verify-ir"))
-           launcher want (cat nm " " (car opts)))
-         (native-levels alien src wd nm target launcher want (cdr opts)))))
+           launcher skip want (cat nm " " (car opts)))
+         (native-levels alien src wd nm target launcher skip want (cdr opts)))))
 
 ;; Compile one Wasm32 level and execute it under Node WASI when Node exists.
 (def- wasm-one ((alien str) (src str) (wd str) (node any) (want str) (opt str)) -> i64 (!exec !io)
@@ -67,10 +74,9 @@
     (write-file src (cat (read-file (fixture))
                       "\n(def xa-cli-main () -> i64 !io (print (format-sexp (main))) 0)\n"))
     (+ (report "source evaluator" (sh/exec-cmd (list eval "--eval-file" (fixture) "--call" "main") "") want)
-       (native-levels alien src wd "x86-64" nil nil want opts)
-       (if qemu
-         (native-levels alien src wd "aarch64" (list "--target" "aarch64-linux") (list qemu) want opts)
-         (progn (print "[SKIP] aarch64 levels: qemu-aarch64 not found") 0))
+       (native-levels alien src wd "x86-64" nil nil nil want opts)
+       (native-levels alien src wd "aarch64" (list "--target" "aarch64-linux")
+         (if qemu (list qemu) nil) (if qemu nil "qemu-aarch64") want opts)
        (wasm-levels alien src wd node want opts)
        (report "direct BigInt immediate helper selftest"
          (sh/exec-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-bigint-imm-selftest-cli") "")

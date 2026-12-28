@@ -2855,7 +2855,7 @@
   (cond ((null facts) nil)
         ((and (pairp (car facts)) (eq (car (car facts)) 'range) (pairp (cdr (car facts))) (pairp (cdr (cdr (car facts)))))
          (let ((lo (nth 1 (car facts))) (hi (nth 2 (car facts))))
-           (and (numberp lo) (numberp hi) (fx>= lo 0) (fx<= hi mask))))
+           (and (xa-air-s3-fixnum-p lo) (xa-air-s3-fixnum-p hi) (fx>= lo 0) (fx<= hi mask))))
         (t (xa-air-opt-h-u8f-rng-p (cdr facts) mask))))
 
 ;; True when defining instruction `ins` proves its result lies in `[0, mask]` via mask, range fact, or `h.const`.
@@ -2864,7 +2864,7 @@
        (or (xa-air-opt-h-u8f-mask-p ins mask ci-m) (xa-air-opt-h-u8f-rng-p (xa-air-inst-facts ins) mask)
            (let ((as (xa-air-inst-args ins)))
              (and (equal (xa-air-opt-h-u8f-s (xa-air-inst-op ins)) "h.const") (pairp as)
-                  (eq (xa-air-v-op-tag (car as)) 'imm-i)
+                  (eq (xa-air-v-op-tag (car as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (car as)))
                   (fx>= (xa-air-v-op-arg1 (car as)) 0) (fx<= (xa-air-v-op-arg1 (car as)) mask))))))
 
 ;; Scans `iv[i..n)` collecting either `h.const` ints into `m` (`gci == nil`) or `[0, 7]` proved vars into `m` (`gci != nil`).
@@ -2926,11 +2926,13 @@
                                               (xa-air-opt-h-u8f-m7-blks blocks 0 nb nil (map)) (map))) m7)))
                                (cons (has m7a s0v) m7a))))))))))))))))
 
-;; Resolves operand `op` to a constant integer via `imm-i` or `ci-m`, else nil.
+;; Resolves operand `op` to a fixnum constant via `imm-i` or `ci-m`, else nil (every caller feeds the
+;; result to a fixnum comparison, so a wider BigInt constant declines the u8-fill proof here).
 (def xa-air-opt-h-u8f-ci (op ci-m)
-  (cond ((eq (xa-air-v-op-tag op) 'imm-i) (xa-air-v-op-arg1 op))
-        ((and (eq (xa-air-v-op-tag op) 'var) (has ci-m (xa-air-v-op-arg1 op))) (get ci-m (xa-air-v-op-arg1 op)))
-        (t nil)))
+  (let ((k (cond ((eq (xa-air-v-op-tag op) 'imm-i) (xa-air-v-op-arg1 op))
+                 ((and (eq (xa-air-v-op-tag op) 'var) (has ci-m (xa-air-v-op-arg1 op))) (get ci-m (xa-air-v-op-arg1 op)))
+                 (t nil))))
+    (if (xa-air-s3-fixnum-p k) k nil)))
 
 ;; Single-pass O(N) block summary collecting `(ci-m slen-m sp1-m dm ovw-m)` with zero opcode string allocations.
 (def xa-air-opt-h-u8f-meta (iv (i i64) (n i64) ci-m slen-m sp1-m dm ovw-m)

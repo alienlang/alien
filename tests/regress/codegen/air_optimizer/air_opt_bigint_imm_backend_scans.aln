@@ -1,7 +1,9 @@
 ;; regress: modes=o1,o2,gc64k,eval,a64,notc
 ;; BigInt integer immediates must not reach fixnum operations in the x86-64
-;; vector-offset fold, the -O2 equality bitmask fold, or the AArch64 f32
-;; quieting scan. Normal shifts and f32 constants keep their exact results.
+;; vector-offset fold, the -O2 equality bitmask fold, the AArch64 f32
+;; quieting scan, or the -O2 i32 loop vectorizer, whose shift and division
+;; matchers crashed on a 32-bit vector loop shifting by 2^62 + 4. Normal
+;; shifts, divisions, and f32 constants keep their exact results.
 
 ;; Sum an i64 vector so the x86-64 vector-offset fold scans the caller.
 (def big-sm ((v &i64-vec) (i i64) (acc i64)) -> i64
@@ -40,9 +42,71 @@
         (f64+ (f64+ (f32-vec-ref a i) (f32-bits->f64 (u64+ 4611686019492741120 0)))
               (f32-bits->f64 (u64+ 4611686020574871552 0)))))))
 
+;; Narrow a dynamically typed integer through a checked `i64` return contract.
+(def- big-as-fix ((x any)) -> i64 x)
+
+;; Shift an i32 vector by 2^62 + 4 (the live -O2 crash: count masks to 4).
+(def- big-shr-p ((dst !i32-vec) (a i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx< i n) (big-shr-p (i32-vec-set dst i (big-as-fix (u64-shr (i32-vec-ref a i) 4611686018427387908))) a (fx+ i 1) n) dst))
+
+;; Shift by -(2^62) + 8, which masks to 8.
+(def- big-shr-n ((dst !i32-vec) (a i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx< i n) (big-shr-n (i32-vec-set dst i (big-as-fix (u64-shr (i32-vec-ref a i) -4611686018427387896))) a (fx+ i 1) n) dst))
+
+;; Shift by exactly 2^62 and by exactly -(2^62); both mask to 0.
+(def- big-shr-b ((dst !i32-vec) (a i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx< i n)
+    (let ((x (i32-vec-ref a i)))
+      (big-shr-b (i32-vec-set dst i (fx+ (big-as-fix (u64-shr x 4611686018427387904))
+                                         (big-as-fix (u64-shr x -4611686018427387904)))) a (fx+ i 1) n))
+    dst))
+
+;; Shift by 2^60 + 4 (one past the fixnum top, masks to 4) and -2^60 - 1 (masks to 63).
+(def- big-shr-f ((dst !i32-vec) (a i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx< i n)
+    (let ((x (i32-vec-ref a i)))
+      (big-shr-f (i32-vec-set dst i (fx+ (big-as-fix (u64-shr x 1152921504606846980))
+                                         (big-as-fix (u64-shr x -1152921504606846977)))) a (fx+ i 1) n))
+    dst))
+
+;; Shift left and arithmetically right by 2^62 + 4.
+(def- big-shl-sar ((dst !i32-vec) (a i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx< i n)
+    (let ((x (i32-vec-ref a i)))
+      (big-shl-sar (i32-vec-set dst i (fx+ (big-as-fix (u64-shl x 4611686018427387908))
+                                           (big-as-fix (u64-sar x 4611686018427387908)))) a (fx+ i 1) n))
+    dst))
+
+;; Ordinary in-range shift and constant division, which must keep vectorizing.
+(def- big-ordinary ((dst !i32-vec) (a i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx< i n)
+    (let ((x (i32-vec-ref a i)))
+      (big-ordinary (i32-vec-set dst i (fx+ (big-as-fix (u64-shr x 2)) (fx/ x 7))) a (fx+ i 1) n))
+    dst))
+
+;; Sum the first `n` elements of an i32 vector.
+(def- big-sum32 ((a i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx< i n) (big-sum32 a (fx+ i 1) n (fx+ acc (i32-vec-ref a i))) acc))
+
+;; Run every i32 loop at each runtime length so no trip count is a compile-time constant.
+(def- big-loops ((a i32-vec) (ns (list i64)) (acc (list any))) -> (list any)
+  (if (null ns)
+    acc
+    (let ((n (fx+ (car ns) 0)))
+      (big-loops a (cdr ns)
+        (cons (list (big-sum32 (big-shr-p (i32-vec-make 260 0) a 0 n) 0 n 0)
+                    (big-sum32 (big-shr-n (i32-vec-make 260 0) a 0 n) 0 n 0)
+                    (big-sum32 (big-shr-b (i32-vec-make 260 0) a 0 n) 0 n 0)
+                    (big-sum32 (big-shr-f (i32-vec-make 260 0) a 0 n) 0 n 0)
+                    (big-sum32 (big-shl-sar (i32-vec-make 260 0) a 0 n) 0 n 0)
+                    (big-sum32 (big-ordinary (i32-vec-make 260 0) a 0 n) 0 n 0))
+              acc)))))
+
 ;; Run every BigInt immediate shape and return exact integer and f32 bits.
 (def main ()
   (let ((r (big-f32 0 4 (f32-vec-from-list (list 1.0 2.0 3.0 4.0)) (f32-vec-make 4 0.0))))
     (list (big-h (i64-vec-from-list (list 10 20 12)) 3)
           (list (big-mask 7) (big-mask 15) (big-mask 1) (big-mask 23))
-          (list (f64->f32-bits (f32-vec-ref r 0)) (f64->f32-bits (f32-vec-ref r 3))))))
+          (list (f64->f32-bits (f32-vec-ref r 0)) (f64->f32-bits (f32-vec-ref r 3)))
+          (big-loops (i32-vec-from-list (list 10 2000 30 4000 50 60000 70 800 90 100000 110 1200 130 14000 150 160 170000 180 1900))
+                     (list 8 16 19) nil))))

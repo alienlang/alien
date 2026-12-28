@@ -3864,9 +3864,152 @@
 ; Arguments of a direct `l.bitcast (type f32) (i k)`.
 (def- xa-bigint-imm-bc-args (k) (list (list 'imm-type "f32") (list 'imm-i k)))
 
-;; CLI self-test (`--call xa-bigint-imm-selftest-cli`) covering backend scans that source
-;; programs cannot always reach: a BigInt shift or f32 constant must decline the fold or
-;; stay unknown, while the ordinary in-range immediate keeps the old answer.
+;; Short operand and instruction builders for the synthetic BigInt immediate checks.
+(def- xa-bigint-imm-v (n) (list 'var n))
+(def- xa-bigint-imm-i (k) (list 'imm-i k))
+(def- xa-bigint-imm-inst (dst op args)
+  (xa-air-mk-inst (if dst (list (list dst "i64")) nil) op args nil nil nil))
+
+;; Value table locating `ns` in order in block 0, all as raw i64 values.
+(def- xa-bigint-imm-vt (ns (i i64) m)
+  (if (null ns) m (xa-bigint-imm-vt (cdr ns) (fx+ i 1) (put m (car ns) (list (car ns) "i64" nil 0 i)))))
+
+;; One-block loop-vectorizer context whose block is outside the loop, so leaves read as invariants.
+(def- xa-bigint-imm-cx (insts ns)
+  (let ((blk (xa-air-mk-blk 0 "b" nil (xa-air-list-to-vec insts) nil nil)))
+    (vec (vec 0 (map)) (vec (vec blk) nil (xa-bigint-imm-vt ns 0 (map))) nil (map) "iv" nil (map))))
+
+;; i32 DAG node the loop vectorizer builds for `r`, or nil when it declines.
+(def- xa-bigint-imm-node (r tag-p insts ns)
+  (let ((x (xa-air-opt-lv-vt-i32-op r tag-p (xa-bigint-imm-cx insts ns) (map) (map) 0)))
+    (if x (car x) nil)))
+
+;; Instructions for `s = op x k` over an invariant i64 `x`.
+(def- xa-bigint-imm-shift (op k)
+  (list (xa-bigint-imm-inst "x" "l.mul" (list (xa-bigint-imm-v "y") (xa-bigint-imm-i 2)))
+        (xa-bigint-imm-inst "s" op (list (xa-bigint-imm-v "x") (xa-bigint-imm-i k)))))
+
+;; The i32 shift, tagged-division, linear-multiple, and signed-division matchers must decline
+;; BigInt counts without crashing, while ordinary counts keep their exact nodes.
+(def- xa-bigint-imm-loop-ok-p (big neg)
+  (let* ((leaf (list 'ii32 (xa-bigint-imm-v "x") nil))
+         (div (lambda (k) (xa-bigint-imm-node (xa-bigint-imm-v "s") t
+                            (list (xa-bigint-imm-inst "x" "l.mul" (list (xa-bigint-imm-v "y") (xa-bigint-imm-i 2)))
+                                  (xa-bigint-imm-inst "a" "l.sar" (list (xa-bigint-imm-v "x") (xa-bigint-imm-i k)))
+                                  (xa-bigint-imm-inst "s" "l.and" (list (xa-bigint-imm-v "a") (xa-bigint-imm-i -8))))
+                            (list "x" "a" "s"))))
+         (sdiv (lambda (k) (let ((insts (list (xa-bigint-imm-inst "x" "l.mul" (list (xa-bigint-imm-v "y") (xa-bigint-imm-i 2)))
+                                              (xa-bigint-imm-inst "adj" "l.shr" (list (xa-bigint-imm-v "x") (xa-bigint-imm-i 63)))
+                                              (xa-bigint-imm-inst "sum" "l.add" (list (xa-bigint-imm-v "x") (xa-bigint-imm-v "adj")))
+                                              (xa-bigint-imm-inst "s" "l.sar" (list (xa-bigint-imm-v "sum") (xa-bigint-imm-i k))))))
+                             (xa-air-opt-lv-match-sdiv (xa-bigint-imm-v "s")
+                               (xa-bigint-imm-cx insts (list "x" "adj" "sum" "s"))))))
+         (mulh (lambda (k) (let ((insts (list (xa-bigint-imm-inst "x" "l.mul" (list (xa-bigint-imm-v "y") (xa-bigint-imm-i 2)))
+                                              (xa-bigint-imm-inst "mh" "l.mul" (list (xa-bigint-imm-v "x") (xa-bigint-imm-i 2)))
+                                              (xa-bigint-imm-inst "sh" "l.sar" (list (xa-bigint-imm-v "mh") (xa-bigint-imm-i k))))))
+                             (xa-air-opt-lv-match-sdiv-mulh (xa-bigint-imm-v "sh") (xa-bigint-imm-v "x")
+                               (xa-bigint-imm-cx insts (list "x" "mh" "sh"))))))
+         (lin (lambda (k) (xa-air-opt-lv-lin-mul (xa-bigint-imm-v "s") (xa-bigint-imm-v "x")
+                            (xa-bigint-imm-cx (xa-bigint-imm-shift "l.shl" k) (list "x" "s")) 0))))
+    (and (null (xa-bigint-imm-node (xa-bigint-imm-v "s") nil (xa-bigint-imm-shift "l.shr" big) (list "x" "s")))
+         (null (xa-bigint-imm-node (xa-bigint-imm-v "s") nil (xa-bigint-imm-shift "l.shr" neg) (list "x" "s")))
+         (null (xa-bigint-imm-node (xa-bigint-imm-v "s") nil (xa-bigint-imm-shift "l.shl" big) (list "x" "s")))
+         (null (xa-bigint-imm-node (xa-bigint-imm-v "s") nil (xa-bigint-imm-shift "l.sar" big) (list "x" "s")))
+         (equal (xa-bigint-imm-node (xa-bigint-imm-v "s") nil (xa-bigint-imm-shift "l.shr" 2) (list "x" "s"))
+                (list 'ish "v.shr" leaf 2))
+         (equal (xa-bigint-imm-node (xa-bigint-imm-v "s") nil (xa-bigint-imm-shift "l.shl" 2) (list "x" "s"))
+                (list 'ish "v.shl" leaf 2))
+         (equal (xa-bigint-imm-node (xa-bigint-imm-v "s") nil (xa-bigint-imm-shift "l.sar" 2) (list "x" "s"))
+                (list 'ish "v.sar" leaf 2))
+         (null (div big)) (null (div neg))
+         (equal (div 2) (list 'idv 'fdiv (list 'ii32 (xa-bigint-imm-v "x") t) 4))
+         (null (sdiv big)) (null (sdiv neg)) (equal (sdiv 1) (cons (xa-bigint-imm-v "x") 2))
+         (null (mulh big)) (null (mulh neg)) (null (mulh 2))
+         (null (lin big)) (null (lin neg)) (equal (lin 2) 4))))
+
+;; Normal form of a vector length plus `k`, through the width-proof add matcher.
+(def- xa-bigint-imm-wproof (k)
+  (let* ((blk (xa-air-mk-blk 0 "b" nil
+                (vec (xa-bigint-imm-inst "len" "l.load"
+                       (list (list 'imm-type "i64") (xa-bigint-imm-v "x") (xa-bigint-imm-i 3))))
+                nil nil))
+         (vt (put (put (map) "x" (list "x" "val" (list (list "kind" "i64-vec")) 0 -1))
+                  "len" (list "len" "i64" nil 0 0)))
+         (fi (vec nil (vec blk) vt (map) nil nil nil nil -1)))
+    (xa-air-wproof-l-ieval-add fi "l.add" (list (xa-bigint-imm-v "len") (xa-bigint-imm-i k)) 8)))
+
+;; The width proof and the u8-fill overwrite proof must decline BigInt constants (direct,
+;; through the constant map, and in range facts), while ordinary constants still prove.
+(def- xa-bigint-imm-proof-ok-p (big neg)
+  (let ((mask (lambda (k) (xa-air-opt-h-u8f-mask-p
+                            (xa-bigint-imm-inst "s" "h.fx.and" (list (xa-bigint-imm-v "x") (xa-bigint-imm-i k))) 7 (map))))
+        (const (lambda (k) (xa-air-opt-h-u8f-in-mask-p (xa-bigint-imm-inst "s" "h.const" (list (xa-bigint-imm-i k))) 7 (map)))))
+    (and (null (xa-bigint-imm-wproof big)) (null (xa-bigint-imm-wproof neg)) (pairp (xa-bigint-imm-wproof 5))
+         (null (xa-air-opt-h-u8f-ci (xa-bigint-imm-i big) (map)))
+         (null (xa-air-opt-h-u8f-ci (xa-bigint-imm-v "x") (put (map) "x" neg)))
+         (equal (xa-air-opt-h-u8f-ci (xa-bigint-imm-i 7) (map)) 7)
+         (equal (xa-air-opt-h-u8f-ci (xa-bigint-imm-v "x") (put (map) "x" 7)) 7)
+         (null (mask big)) (mask 7)
+         (null (xa-air-opt-h-u8f-rng-p (list (list 'range 0 big)) 7))
+         (null (xa-air-opt-h-u8f-rng-p (list (list 'range neg 7)) 7))
+         (xa-air-opt-h-u8f-rng-p (list (list 'range 0 7)) 7)
+         (null (const big)) (null (const neg)) (const 5))))
+
+;; A direct f32 bitcast must materialize the exact low 32 bits on both native backends,
+;; because declining would leave dirty upper bits in the destination register.
+(def- xa-bigint-imm-bitcast-ok-p ()
+  (let* ((a64 (lambda (k) (xa-be-a64-emit-bitcast (xa-bigint-imm-bc-args k) "f32" (cons 'fpr 0)
+                            (map) (map) (map) nil nil (list nil nil nil))))
+         (fr (vec 0 0 0 0 0 0 0 0 0 0 0))
+         (x64 (lambda (k) (xa-be-x64-lower-inst-op-lb nil 0 nil nil (list nil nil nil) "l.bitcast" 0 0
+                            (xa-bigint-imm-bc-args k) nil nil (map) (map) fr (map) t nil "f32" (cons 'xmm 0)))))
+    (and (equal (a64 4611686019492741120) (a64 1065353216))
+         (equal (a64 -4611686019492741120) (a64 3229614080))
+         (equal (x64 4611686019492741120) (x64 1065353216))
+         (equal (x64 -4611686019492741120) (x64 3229614080)))))
+
+;; Whether the Wasm32 strbuf matcher accepts a constant byte store against the known value.
+(def- xa-bigint-imm-sbpush (payload known)
+  (let* ((store (xa-air-mk-inst nil "l.storex"
+                  (list (list 'imm-type "i8") (xa-bigint-imm-v "sb") (xa-bigint-imm-v "nr")
+                        (xa-bigint-imm-i 1) (xa-bigint-imm-i 19) (xa-bigint-imm-i payload)) nil nil nil))
+         (len-ins (xa-air-mk-inst nil "l.store"
+                    (list (list 'imm-type "i64") (xa-bigint-imm-v "sb") (xa-bigint-imm-i 3) (xa-bigint-imm-v "end"))
+                    nil nil nil))
+         (blk (xa-air-mk-blk 0 "bst" nil (vec store len-ins)
+                (xa-air-mkt1 "jump" (xa-air-bref "j" (list (xa-bigint-imm-v "sb"))) nil nil) nil))
+         (uc (put (put (map) "nr" 2) "end" 2)))
+    (xa-be-wasm-dm-sbpush-store-p blk "sb" "xv" "nr" "end" 1 "j" nil uc (put (map) "xv" known) (map) (map) (map))))
+
+;; Synthetic Wasm32 leaf patterns and bogus external-call counts must decline or report an
+;; error, while the exact ordinary patterns still match.
+(def- xa-bigint-imm-leaf-ok-p (big neg)
+  (let* ((alloc (lambda (a b) (xa-be-wasm-f64box-alloc-dst
+                                (xa-bigint-imm-inst "p" "l.alloc" (list (xa-bigint-imm-i a) (xa-bigint-imm-i b))))))
+         (store (lambda (k) (xa-be-wasm-f64box-store-x
+                              (xa-air-mk-inst nil "l.store"
+                                (list (list 'imm-type "f64") (xa-bigint-imm-v "p") (xa-bigint-imm-i k) (xa-bigint-imm-v "x"))
+                                nil nil nil) "p")))
+         (tag (lambda (k) (xa-be-wasm-f64box-tag-dst
+                            (xa-bigint-imm-inst "bv" "l.tag" (list (xa-bigint-imm-v "p") (xa-bigint-imm-i k))) "p")))
+         (vt (put (map) "fp" (list "fp" "i64" nil 0 -1)))
+         (ext (lambda (k) (xa-air-v-check-ext-call (list (list 'imm-sym "f") (xa-bigint-imm-i k))
+                            nil (map) "f" "b" nil "call.ext" nil)))
+         (ind (lambda (k) (xa-air-v-check-ext-ind-call
+                            (list (list 'imm-str "->void") (xa-bigint-imm-i k) (xa-bigint-imm-v "fp"))
+                            nil vt "f" "b" nil nil))))
+    (and (null (xa-bigint-imm-sbpush big 65)) (null (xa-bigint-imm-sbpush 65 neg))
+         (xa-bigint-imm-sbpush 65 65) (null (xa-bigint-imm-sbpush 66 65))
+         (null (alloc big 4312)) (null (alloc 16 neg)) (equal (alloc 16 4312) "p")
+         (null (store big)) (equal (store 8) (xa-bigint-imm-v "x"))
+         (null (tag neg)) (equal (tag 5) "bv")
+         (pairp (ext big)) (pairp (ext neg)) (null (ext 0))
+         (pairp (ind big)) (pairp (ind neg)) (null (ind 0)))))
+
+;; CLI self-test (`--call xa-bigint-imm-selftest-cli`) covering optimizer, verifier, and
+;; backend scans that source programs cannot always reach: a BigInt immediate must decline
+;; the pattern, stay unknown, report an error, or materialize its exact low bits, while
+;; the ordinary in-range immediate keeps the old answer.
 (def xa-bigint-imm-selftest-cli () !io
   (let* ((big 4611686018427387908)
          (neg -4611686018427387908)
@@ -3885,6 +4028,8 @@
                   (fx= (xa-be-a64-fq-sf32-const-bits "l.bitcast" (xa-bigint-imm-bc-args 1065353216) (map)) 1065353216)
                   (not (has (xa-bigint-imm-a64-i32m 4611686019492741120) "t"))
                   (not (has (xa-bigint-imm-a64-i32m -4611686019492741120) "t"))
-                  (fx= (get (xa-bigint-imm-a64-i32m 1065353216) "t") 1065353216))))
+                  (fx= (get (xa-bigint-imm-a64-i32m 1065353216) "t") 1065353216)
+                  (xa-bigint-imm-loop-ok-p big neg) (xa-bigint-imm-proof-ok-p big neg)
+                  (xa-bigint-imm-bitcast-ok-p) (xa-bigint-imm-leaf-ok-p big neg))))
     (print (if ok "[PASS] xa-bigint-imm-selftest-cli" "[FAIL] xa-bigint-imm-selftest-cli"))
     (if ok 0 1)))
