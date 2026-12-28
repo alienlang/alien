@@ -386,6 +386,10 @@
   (root "xa-air-cap-allowed-p"
     (call "src/acr/xa_acr_pass.aln" xa-acr-p-fn-declares-cap-p
       (and (numberp c) (fx> b 0) (xa-air-cap-allowed-p b c)))
+    (call "src/acr/xa_acr_pass.aln" xa-acr-src-stub-bad
+      ((not (let ((req (xa-acr-p-hook-cap-mask (nth 1 hk))) (held (xa-acr-p-hook-cap-mask (if (pairp ce) (car ce) nil))))
+             (and (fx> req 0) (xa-air-cap-allowed-p req held))))
+       (xa-cat4 "acr-pass: hook stub " nm " must declare !" (xa-acr-p-hook-cap-str (nth 1 hk)))))
     (call "src/air/opt/xa_air_opt_airh.aln" xa-air-opt-h-inline-insts
       (and (xa-air-cap-allowed-p callee-caps caller-caps) _ _ (xa-air-opt-h-inline-args-match-p cargs cparams cur-vt) _ (xa-air-opt-h-inline-fbip-args-ok-p cargs callee) _ _))
     (call "src/air/opt/xa_air_opt_airh.aln" xa-air-opt-h-tc-devirt-ok-p
