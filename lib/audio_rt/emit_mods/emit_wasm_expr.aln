@@ -272,13 +272,13 @@
       ((ir/IConst c) (we/sb-i32-c! sb c))
       ((ir/IVar n) (we/sb-lget! sb (pool-lookup pl n)))
       ((ir/IAdd a b)
-       (let ((neg-b (match b ((ir/IMulc c y) (if (= c -1) y nil)) (_ nil)))
-             (neg-a (match a ((ir/IMulc c y) (if (= c -1) y nil)) (_ nil))))
+       (let ((neg-b (when-match (ir/IMulc c y) b (and (= c -1) y)))
+             (neg-a (when-match (ir/IMulc c y) a (and (= c -1) y))))
          (cond
            ((not (null neg-b)) (we/sb-op! (emit-iexpr! (emit-iexpr! sb pl a) pl neg-b) (we/OP-I32-SUB)))
            ((not (null neg-a)) (we/sb-op! (emit-iexpr! (emit-iexpr! sb pl b) pl neg-a) (we/OP-I32-SUB)))
-           ((match b ((ir/IConst c) (= c 0)) (_ nil)) (emit-iexpr! sb pl a))
-           ((match a ((ir/IConst c) (= c 0)) (_ nil)) (emit-iexpr! sb pl b))
+           ((when-match (ir/IConst c) b (= c 0)) (emit-iexpr! sb pl a))
+           ((when-match (ir/IConst c) a (= c 0)) (emit-iexpr! sb pl b))
            (t (we/sb-op! (emit-iexpr! (emit-iexpr! sb pl a) pl b) (we/OP-I32-ADD))))))
       ((ir/IMulc c a)
        (let ((sh (pow2-sh c)))
@@ -779,7 +779,7 @@
   ;; Emit fused 0-ULP `pmax(denan(x, b), b)` or `pmin(denan(x, b), b)` for finite non-NaN leaf `b`. For SIMD types with non-zero finite `b`, `f32x4/f64x2.pmax(b, x)` / `.pmin(b, x)` is 1 single 0-ULP instruction!
   (def- emit-pm-denan! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool)
                         (ty ir/Ty) (x ir/Expr) (b ir/Expr) (is-max bool)) -> !strbuf
-    (let ((nz (if-some (bv (es/finite-float-lit ty b)) (not (f64= bv 0.0)) nil)))
+    (let ((nz (when-some (bv (es/finite-float-lit ty b)) (not (f64= bv 0.0)))))
       (if (and nz (or (equal ty (ir/TF32x4)) (equal ty (ir/TF64x2))))
         (let* (((s1 !strbuf) (emit-expr! sb p wml pl b))
                ((s2 !strbuf) (emit-expr! s1 p wml pl x)))
@@ -836,33 +836,28 @@
         ((and (equal op (ir/FPmin)) (not (null (es/finite-float-lit ty b))) (not (null (ec/denan-match-bound ty a b))))
          (emit-pm-denan! sb p wml pl ty (or (ec/denan-match-bound ty a b) a) b nil))
         ((and (equal op (ir/FPmin)) (not (null (es/finite-float-lit ty b)))
-              (match a
-                ((ir/XFBin (ir/FPmax) pty pa plo)
-                 (and (equal pty ty)
-                      (not (null (es/finite-float-lit ty plo)))
-                      (not (f64> (or (es/finite-float-lit ty plo) 0.0) (or (es/finite-float-lit ty b) 0.0)))
-                      (not (null (ec/denan-match-bound ty pa b)))))
-                (_ nil)))
-         (match a
-           ((ir/XFBin (ir/FPmax) _ pa plo)
-            (emit-pm-denan! sb p wml pl ty (ir/XFBin (ir/FPmax) ty (or (ec/denan-match-bound ty pa b) pa) plo) b nil))
-           (_ sb)))
+              (when-match (ir/XFBin (ir/FPmax) pty pa plo) a
+                (and (equal pty ty)
+                     (not (null (es/finite-float-lit ty plo)))
+                     (not (f64> (or (es/finite-float-lit ty plo) 0.0) (or (es/finite-float-lit ty b) 0.0)))
+                     (not (null (ec/denan-match-bound ty pa b))))))
+         (if-match (ir/XFBin (ir/FPmax) _ pa plo) a
+           (emit-pm-denan! sb p wml pl ty (ir/XFBin (ir/FPmax) ty (or (ec/denan-match-bound ty pa b) pa) plo) b nil)
+           sb))
         ((and (equal ty (ir/TF32)) (or (equal op (ir/FPmin)) (equal op (ir/FPmax))) (scratch-free-leaf-p b))
          (emit-f32-pm-leaf! sb p wml pl a b (equal op (ir/FPmin))))
         (t (emit-fbin! (emit-expr! (emit-expr! sb p wml pl a) p wml pl b) pl op ty)))))
 
   ;; True when `e` is an `XIn` port proven `safe32` from an upstream step's `SOut` (`pt` in typed `safe-ins`).
   (def- wasm-safe-in-p ((safe-ins (map i64 bool)) (e ir/Expr)) -> bool
-    (match e ((ir/XIn pt) (or (map-get safe-ins pt) nil)) (_ nil)))
+    (when-match (ir/XIn pt) e (or (map-get safe-ins pt) nil)))
 
   ;; True when `e` is a `TF32` expr proven strictly finite (`BitsIF` of finite-exponent mask/var or `safe32` `XIn`).
   (def- wasm-finite-f32-p ((safe-ins (map i64 bool)) (bfin (map str bool)) (e ir/Expr)) -> bool
     (or (wasm-safe-in-p safe-ins e)
-        (match e
-          ((ir/XCvt (ir/BitsIF) (ir/TI32) (ir/TF32) a)
-           (or (opt/bits-if-finite-p a)
-               (match a ((ir/XVar nm) (or (map-get bfin nm) nil)) (_ nil))))
-          (_ nil))))
+        (when-match (ir/XCvt (ir/BitsIF) (ir/TI32) (ir/TF32) a) e
+          (or (opt/bits-if-finite-p a)
+              (when-match (ir/XVar nm) a (or (map-get bfin nm) nil))))))
 
   ;; True when vector expression `e` is a compile-time all-zero `v128` splat (`+0.0f`/`+0.0`/`0`).
   (def- wasm-zero-vec-p ((e ir/Expr)) -> bool
@@ -884,23 +879,25 @@
         ((ir/XIdx idx) (emit-iexpr! sb pl idx))
         ((ir/XFBin op ty a b) (emit-xfbin! sb p wml pl op ty a b))
         ((ir/XFUn op ty a)
-         (cond
-           ((and (equal op (ir/FCanon)) (equal ty (ir/TF32))
-                 (opt/expr-nonnan-f32-p (PoolRec-nn-f32 pl) a))
-            (emit-expr! sb p wml pl a))
-           ((and (equal op (ir/FFlush)) (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
-            (match a
-              ((ir/XGuard _ inner rst)
-               (let ((is-z (match rst
-                             ((or (ir/XF32 b) (ir/XSplat _ (ir/XF32 b))) (fx= b 0))
-                             (_ nil))))
-                 (cond
-                   ((and is-z (equal ty (ir/TF32)) (wasm-safe-in-p (PoolRec-safe-ins pl) inner))
-                    (emit-expr! sb p wml pl inner))
-                   (is-z (emit-safe-f32! (emit-expr! sb p wml pl inner) pl ty))
-                   (t (emit-fun! (emit-expr! sb p wml pl a) pl op ty)))))
-              (_ (emit-fun! (emit-expr! sb p wml pl a) pl op ty))))
-           (t (emit-fun! (emit-expr! sb p wml pl a) pl op ty))))
+          (cond
+            ((and (equal op (ir/FCanon)) (equal ty (ir/TF32))
+                  (opt/expr-nonnan-f32-p (PoolRec-nn-f32 pl) a))
+             (emit-expr! sb p wml pl a))
+            ((and (equal op (ir/FFlush)) (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
+             (match a
+               ((ir/XGuard _ inner rst)
+                 (let ((is-z
+                         (when-match
+                           (or (ir/XF32 b) (ir/XSplat _ (ir/XF32 b)))
+                           rst
+                           (fx= b 0))))
+                   (cond
+                     ((and is-z (equal ty (ir/TF32)) (wasm-safe-in-p (PoolRec-safe-ins pl) inner))
+                      (emit-expr! sb p wml pl inner))
+                     (is-z (emit-safe-f32! (emit-expr! sb p wml pl inner) pl ty))
+                     (t (emit-fun! (emit-expr! sb p wml pl a) pl op ty)))))
+               (_ (emit-fun! (emit-expr! sb p wml pl a) pl op ty))))
+            (t (emit-fun! (emit-expr! sb p wml pl a) pl op ty))))
         ((ir/XFma _ _ _ _) sb) ; unreachable: emit-wasm rejects fused programs
         ((ir/XFCmp op ty a b) (emit-fcmp! (emit-expr! (emit-expr! sb p wml pl a) p wml pl b) op ty))
         ((ir/XIBin op ty a b) (emit-ibin! (emit-expr! (emit-expr! sb p wml pl a) p wml pl b) pl op ty))
@@ -910,10 +907,8 @@
          (let ((is-dn (and (or (equal ty (ir/TF32)) (equal ty (ir/TF64))
                                (equal ty (ir/TF32x4)) (equal ty (ir/TF64x2)))
                            (scratch-free-leaf-p b)
-                           (match m
-                             ((ir/XFCmp op cty ca cb)
-                              (and (equal op (ir/FEq)) (equal cty ty) (ec/expr-bit-eq-p ca cb) (ec/expr-bit-eq-p ca a)))
-                             (_ nil)))))
+                           (when-match (ir/XFCmp op cty ca cb) m
+                             (and (equal op (ir/FEq)) (equal cty ty) (ec/expr-bit-eq-p ca cb) (ec/expr-bit-eq-p ca a))))))
            (cond
              (is-dn (emit-denan! sb p wml pl ty a b))
              ((and (ir/ty-vector-p ty) (wasm-zero-vec-p b))
@@ -935,40 +930,41 @@
            (we/sb-op! (emit-expr! sb p wml pl a) (we/OP-I32-REINT-F32))
            (emit-cvt! (emit-expr! sb p wml pl a) pl op from to)))
         ((ir/XSplat ty a)
-         (let ((zv (ConstLocs-zv (PoolRec-clocs pl))))
-           (cond
-             ((and (equal ty (ir/TF32x4)) (match a ((ir/XF32 _) t) (_ nil)))
-              (match a
-                ((ir/XF32 b)
+          (let ((zv (ConstLocs-zv (PoolRec-clocs pl))))
+            (cond
+              ((and (equal ty (ir/TF32x4)) (when-match (ir/XF32 _) a t))
+               (if-match (ir/XF32 b) a
                  (let* ((u (fxand b 4294967295)) (cl (PoolRec-clocs pl)))
                    (cond
                      ((and (fx= u 0) (fx>= zv 0)) (we/sb-lget! sb zv))
                      ((and (fx= u 1065353216) (fx>= (ConstLocs-vf1 cl) 0)) (we/sb-lget! sb (ConstLocs-vf1 cl)))
                      ((and (fx= u 1073741824) (fx>= (ConstLocs-vf2 cl) 0)) (we/sb-lget! sb (ConstLocs-vf2 cl)))
                      ((and (fx= u 1082130432) (fx>= (ConstLocs-vf4 cl) 0)) (we/sb-lget! sb (ConstLocs-vf4 cl)))
-                     (t (we/sb-v128-c-u32x4! sb u u u u)))))
-                (_ sb)))
-             ((and (fx>= zv 0) (equal ty (ir/TI32x4))
-                   (match a ((ir/XInt _ v) (= v 0)) (_ nil)))
-              (we/sb-lget! sb zv))
-             ((and (fx>= zv 0) (equal ty (ir/TF64x2))
-                   (match a ((ir/XF64 v) (= (f64->bits v) 0)) (_ nil)))
-              (we/sb-lget! sb zv))
-             ((and (fx>= zv 0) (equal ty (ir/TI16x8)) (match a ((ir/XInt _ v) (= v 0)) (_ nil)))
-              (we/sb-lget! sb zv))
-             (t
-              (let (((sb1 !strbuf) (emit-expr! sb p wml pl a)))
-                (match ty
-                  ((ir/TF32x4) (we/sb-simd! sb1 (we/SIMD-F32X4-SPLAT)))
-                  ((ir/TF64x2) (we/sb-simd! sb1 (we/SIMD-F64X2-SPLAT)))
-                  ((ir/TI32x4) (we/sb-simd! sb1 (we/SIMD-I32X4-SPLAT)))
-                  ((ir/TI16x8) (we/sb-simd! sb1 (we/SIMD-I16X8-SPLAT)))
-                  ((ir/TMask4) (we/sb-simd! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/SIMD-I32X4-SPLAT)))
-                  ((ir/TMask2)
-                   (we/sb-simd! (we/sb-op! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/OP-I64-EXTEND-I32-S))
-                                (we/SIMD-I64X2-SPLAT)))
-                  ((ir/TMask8) (we/sb-simd! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/SIMD-I16X8-SPLAT)))
-                  (_ sb1)))))))
+                     (t (we/sb-v128-c-u32x4! sb u u u u))))
+                 sb))
+              ((and (fx>= zv 0) (equal ty (ir/TI32x4))
+                    (when-match (ir/XInt _ v) a (= v 0)))
+               (we/sb-lget! sb zv))
+              ((and (fx>= zv 0) (equal ty (ir/TF64x2))
+                    (when-match (ir/XF64 v) a (= (f64->bits v) 0)))
+               (we/sb-lget! sb zv))
+              ((and (fx>= zv 0)
+                 (equal ty (ir/TI16x8))
+                 (when-match (ir/XInt _ v) a (= v 0)))
+               (we/sb-lget! sb zv))
+              (t
+               (let (((sb1 !strbuf) (emit-expr! sb p wml pl a)))
+                 (match ty
+                   ((ir/TF32x4) (we/sb-simd! sb1 (we/SIMD-F32X4-SPLAT)))
+                   ((ir/TF64x2) (we/sb-simd! sb1 (we/SIMD-F64X2-SPLAT)))
+                   ((ir/TI32x4) (we/sb-simd! sb1 (we/SIMD-I32X4-SPLAT)))
+                   ((ir/TI16x8) (we/sb-simd! sb1 (we/SIMD-I16X8-SPLAT)))
+                   ((ir/TMask4) (we/sb-simd! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/SIMD-I32X4-SPLAT)))
+                   ((ir/TMask2)
+                    (we/sb-simd! (we/sb-op! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/OP-I64-EXTEND-I32-S))
+                                 (we/SIMD-I64X2-SPLAT)))
+                   ((ir/TMask8) (we/sb-simd! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/SIMD-I16X8-SPLAT)))
+                   (_ sb1)))))))
         ((ir/XExtract ty lane a)
          (let (((sb1 !strbuf) (emit-expr! sb p wml pl a)))
            (match ty
@@ -1007,14 +1003,16 @@
   ;; Emit a delay-line read `XDelayRead ln d` using step-local cursor `dcur` and write flag `dwr`.
   ;; Fast path: when `d` is a literal constant in `1 .. cap - 1`, it is strictly in range regardless of
   ;; read-before-write vs write-before-read order, so skip runtime `[lo, hi]` clamping!
-  (def- emit-delay-read! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (ln str) (d ir/Expr))
-      -> !strbuf
+  (def- emit-delay-read! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (ln str) (d ir/Expr)) -> !strbuf
     (let* ((sc (pool-scr pl))
            (r (ir/kernel-find-region (sc/program-kernel p) ln))
            (cap (if (null r) 1 (ir/region-count r)))
            (addr (wl/wasm-region-addr p wml ln))
            (cur-l (or (map-get (pool-dcur pl) ln) -1))
-           (const-d (match d ((ir/XInt _ v) (if (and (fixnump v) (fx>= v 1) (fx< v cap)) v -1)) (_ -1))))
+           (const-d
+             (if-match (ir/XInt _ v) d
+               (if (and (fixnump v) (fx>= v 1) (fx< v cap)) v -1)
+               -1)))
       (if (fx>= const-d 1)
         (let (((sb1 !strbuf) (we/sb-op!
                                (we/sb-i32-c!
@@ -1093,16 +1091,13 @@
     (if (null ss)
       (cons (join-bytes (reverse acc)) pl)
       (let* ((st (car ss))
-             (pr (emit-stmt p wml pl st))
-             (bs (car pr))
-             (pl1 (cdr pr))
+             (bs-p (emit-stmt p wml pl st)) (bs (car bs-p)) (pl1 (cdr bs-p))
              (pf1 (if (not recycle) pf
-                    (match st
-                      ((ir/SLet nm ty _)
-                       (let ((li (ih/assoc-offset (pool-env pl1) nm)))
-                         (if (fx>= li 0) (w-sched-free pf (or (map-get lu idx) idx) (cons (ir-ty-to-wt ty) li)) pf)))
-                      (_ pf))))
-             (dying (if recycle (or (map-get pf1 idx) nil) nil))
+                    (if-match (ir/SLet nm ty _) st
+                      (let ((li (ih/assoc-offset (pool-env pl1) nm)))
+                        (if (fx>= li 0) (w-sched-free pf (or (map-get lu idx) idx) (cons (ir-ty-to-wt ty) li)) pf))
+                      pf)))
+             (dying (and recycle (or (map-get pf1 idx) nil)))
              (pl2 (if (null dying) pl1 (pool-free-pairs pl1 dying))))
         (emit-stmts-loop p wml pl2 (cdr ss) (fx+ idx 1) recycle lu pf1 (cons bs acc)))))
 
@@ -1220,8 +1215,7 @@
       (let* ((ln (car lns))
              (promo-lc (or (map-get seg-dcur ln) -1)))
         (if (fx>= promo-lc 0)
-          (let* ((ap2 (pool-alloc pl (we/WT-I32)))
-                 (lw (car ap2)) (pl2 (cdr ap2))
+          (let* ((lw-p (pool-alloc pl (we/WT-I32))) (lw (car lw-p)) (pl2 (cdr lw-p))
                  (pl3 (PoolRec-with-dwr (PoolRec-with-dcur pl2 (map-put (pool-dcur pl2) ln promo-lc))
                                         (cons (cons ln lw) (pool-dwr pl2))))
                  (bs (strbuf-to-str (we/sb-lset! (we/sb-i32-c! (strbuf-new 8) 0) lw))))
@@ -1231,8 +1225,7 @@
                  (cap (if (null r) 1 (ir/region-count r)))
                  (soff (fx+ (wl/wasm-region-addr p wml (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
                  (ap1 (pool-alloc pl (we/WT-I32))) (lc (car ap1))
-                 (ap2 (pool-alloc (cdr ap1) (we/WT-I32))) (lw (car ap2))
-                 (pl2 (cdr ap2))
+                 (lw-p (pool-alloc (cdr ap1) (we/WT-I32))) (lw (car lw-p)) (pl2 (cdr lw-p))
                  (pl3 (PoolRec-with-dwr (PoolRec-with-dcur pl2 (map-put (pool-dcur pl2) ln lc))
                                         (cons (cons ln lw) (pool-dwr pl2))))
                  (bs (strbuf-to-str

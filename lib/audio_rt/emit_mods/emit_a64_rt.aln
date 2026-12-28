@@ -41,9 +41,7 @@
     (let* ((lay (sc/program-layout p))
            (al (lay/layout-slab-align lay))
            (sb (lay/layout-slab-bytes lay))
-           (lh (es/layout-hash-halves p))
-           (lh-lo (car lh))
-           (lh-hi (cdr lh))
+           (lh-lo-p (es/layout-hash-halves p)) (lh-lo (car lh-lo-p)) (lh-hi (cdr lh-lo-p))
            (b1 (buf/buf-cbz b 1 r-slab l-err))
            (b2 (buf/b-mov-u32 b1 1 11 (fx- al 1)))
            (b3 (buf/buf-cbnz (buf/buf-emit b2 (enc/enc-and-reg 1 10 r-slab 11)) 1 10 l-err))
@@ -93,8 +91,8 @@
                (b10 (buf/buf-emit (buf/buf-emit b9 (enc/enc-fcmp-d r-val r-val)) (enc/enc-fcsel-d 3 r-val 3 (enc/CC-VC))))
                (b11 (buf/buf-emit (buf/buf-emit b10 (enc/enc-fcmp-d 3 1)) (enc/enc-fcsel-d 3 1 3 (enc/CC-MI))))
                (b12 (buf/buf-emit (buf/buf-emit b11 (enc/enc-fcmp-d 2 3)) (enc/enc-fcsel-d 3 2 3 (enc/CC-MI))))
-               (lf64-p (buf/buf-new-lbl b12)) (l-f64 (car lf64-p)) (b13 (cdr lf64-p))
-               (ldn-p (buf/buf-new-lbl b13)) (l-dn (car ldn-p)) (b14 (cdr ldn-p))
+               (l-f64-p (buf/buf-new-lbl b12)) (l-f64 (car l-f64-p)) (l-dn-p (buf/buf-new-lbl (cdr l-f64-p)))
+               (l-dn (car l-dn-p)) (b14 (cdr l-dn-p))
                (b15 (buf/buf-cbz b14 0 12 l-f64))
                (b16 (buf/buf-emit (buf/buf-emit b15 (enc/enc-fcvt-d-to-s 4 3)) (enc/enc-str-fp-reg 4 4 r-slab 11)))
                (b17 (buf/buf-def-lbl (buf/buf-b b16 l-dn) l-f64))
@@ -266,7 +264,7 @@
   ;; Emit `<p>_prefault(const void *slab) -> i32`.
   (def emit-prefault ((p sc/Program)) -> buf/A64Buf
     (let* ((b0 (buf/buf-new))
-           (le-p (buf/buf-new-lbl b0)) (l-err (car le-p)) (b1 (cdr le-p))
+           (l-err-p (buf/buf-new-lbl b0)) (l-err (car l-err-p)) (b1 (cdr l-err-p))
            (b2 (emit-check-slab b1 p 0 l-err))
            (b3 (emit-prefault-consts b2 p (sc/program-consts p)))
            (b3p (if (null (sc/program-params p)) b3
@@ -280,8 +278,8 @@
   ;; Emit `<p>_position(const void *slab, uint32_t *pos) -> i32`.
   (def emit-position ((p sc/Program)) -> buf/A64Buf
     (let* ((b0 (buf/buf-new))
-           (ls-p (buf/buf-new-lbl b0)) (l-slab (car ls-p)) (b1 (cdr ls-p))
-           (la-p (buf/buf-new-lbl b1)) (l-arg (car la-p)) (b2 (cdr la-p))
+           (l-slab-p (buf/buf-new-lbl b0)) (l-slab (car l-slab-p)) (l-arg-p (buf/buf-new-lbl (cdr l-slab-p)))
+           (l-arg (car l-arg-p)) (b2 (cdr l-arg-p))
            (b3 (emit-check-slab b2 p 0 l-slab))
            (b4 (buf/buf-cbz b3 1 1 l-arg))
            (b5 (buf/buf-cbnz (buf/buf-emit b4 (enc/enc-and-imm-mask 1 10 1 2)) 1 10 l-arg))
@@ -322,9 +320,8 @@
         (let* ((b1 (buf/b-load-sym b 10 "Lparam_meta"))
                (b2 (buf/b-mov-u32 b1 1 11 0))
                (b3 (buf/b-mov-u32 b2 1 12 np))
-               (lt-p (buf/buf-new-lbl b3)) (lt (car lt-p)) (b4 (cdr lt-p))
-               (lf-p (buf/buf-new-lbl b4)) (lf64 (car lf-p)) (b5 (cdr lf-p))
-               (ln-p (buf/buf-new-lbl b5)) (lnext (car ln-p)) (b6 (cdr ln-p))
+               (lt-p (buf/buf-new-lbl b3)) (lt (car lt-p)) (lf64-p (buf/buf-new-lbl (cdr lt-p))) (lf64 (car lf64-p))
+               (lnext-p (buf/buf-new-lbl (cdr lf64-p))) (lnext (car lnext-p)) (b6 (cdr lnext-p))
                (b7 (buf/buf-def-lbl b6 lt))
                (b8 (buf/buf-emit b7 (enc/enc-add-lsl 1 13 10 11 5)))
                (b9 (buf/buf-emit b8 (enc/enc-ldr-fp-imm 8 0 13 16))) ;; d0 = def
@@ -391,9 +388,8 @@
            (lh (es/layout-hash-halves p))
            (sched-off (es/slab-off "emit_a64_rt" p (sc/program-sched p)))
            (b0 (buf/buf-new))
-           (ls-p (buf/buf-new-lbl b0)) (l-slab (car ls-p)) (b1 (cdr ls-p))
-           (la-p (buf/buf-new-lbl b1)) (l-arg (car la-p)) (b2 (cdr la-p))
-           (lo-p (buf/buf-new-lbl b2)) (l-ok (car lo-p)) (b3 (cdr lo-p))
+           (l-slab-p (buf/buf-new-lbl b0)) (l-slab (car l-slab-p)) (l-arg-p (buf/buf-new-lbl (cdr l-slab-p)))
+           (l-arg (car l-arg-p)) (l-ok-p (buf/buf-new-lbl (cdr l-arg-p))) (l-ok (car l-ok-p)) (b3 (cdr l-ok-p))
            ;; Slab NULL / alignment check
            (b4 (buf/buf-cbz b3 1 0 l-slab))
            (b5 (buf/b-mov-u32 b4 1 11 (fx- al 1)))
@@ -427,7 +423,7 @@
 
   ;; Save/clear FPCR (`ADSP_A64_FPCR_CLEAR_MASK = 0x07C8BF07 = 130596615`) into `x[r-fpcr]` and FPSR into `x[r-fpsr]`. Skips `msr fpcr` when clean. Clobbers `x10`, `x11`.
   (def- emit-fp-enter-regs ((b buf/A64Buf) (r-fpcr i64) (r-fpsr i64)) -> buf/A64Buf
-    (let* ((l-p (buf/buf-new-lbl b)) (l-ok (car l-p)) (b1 (cdr l-p))
+    (let* ((l-ok-p (buf/buf-new-lbl b)) (l-ok (car l-ok-p)) (b1 (cdr l-ok-p))
            (b2 (buf/buf-emit b1 (enc/enc-mrs-fpcr r-fpcr)))
            (b3 (buf/buf-emit b2 (enc/enc-mrs-fpsr r-fpsr)))
            (b4 (buf/buf-emit (buf/b-mov-u32 b3 1 11 130596615) (enc/enc-bic-reg 1 10 r-fpcr 11)))
@@ -436,7 +432,7 @@
 
   ;; Restore FPCR (if dirty) from `x[r-fpcr]` and FPSR from `x[r-fpsr]`. Clobbers `x10`, `x11`.
   (def- emit-fp-leave-regs ((b buf/A64Buf) (r-fpcr i64) (r-fpsr i64)) -> buf/A64Buf
-    (let* ((l-p (buf/buf-new-lbl b)) (l-sk (car l-p)) (b1 (cdr l-p))
+    (let* ((l-sk-p (buf/buf-new-lbl b)) (l-sk (car l-sk-p)) (b1 (cdr l-sk-p))
            (b2 (buf/buf-emit (buf/b-mov-u32 b1 1 11 130596615) (enc/enc-and-reg 1 10 r-fpcr 11)))
            (b3 (buf/buf-cbz b2 1 10 l-sk))
            (b4 (buf/buf-def-lbl (buf/buf-emit b3 (enc/enc-msr-fpcr r-fpcr)) l-sk)))
@@ -449,9 +445,8 @@
   ;; Emit `<p>_param_set(void *slab, uint32_t id, double value) -> i32`.
   (def emit-param-set ((p sc/Program)) -> buf/A64Buf
     (let* ((b0 (buf/buf-new))
-           (ls-p (buf/buf-new-lbl b0)) (l-slab (car ls-p)) (b1 (cdr ls-p))
-           (la-p (buf/buf-new-lbl b1)) (l-arg (car la-p)) (b2 (cdr la-p))
-           (lr-p (buf/buf-new-lbl b2)) (l-ret (car lr-p)) (b3 (cdr lr-p))
+           (l-slab-p (buf/buf-new-lbl b0)) (l-slab (car l-slab-p)) (l-arg-p (buf/buf-new-lbl (cdr l-slab-p)))
+           (l-arg (car l-arg-p)) (l-ret-p (buf/buf-new-lbl (cdr l-arg-p))) (l-ret (car l-ret-p)) (b3 (cdr l-ret-p))
            (b4 (emit-check-slab b3 p 0 l-slab))
            (b5 (emit-fp-enter-regs b4 7 8))
            (b6 (emit-apply-param-inline b5 p 0 1 0 l-arg))
@@ -483,7 +478,7 @@
              (tlen (sc/tablespec-length tb))
              (mir (sc/tablespec-mirror tb))
              (toff (es/slab-off "emit_a64_rt" p (sc/tablespec-region tb)))
-             (ln-p (buf/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
+             (l-next-p (buf/buf-new-lbl b)) (l-next (car l-next-p)) (b1 (cdr l-next-p))
              (b5 (emit-set-dispatch b1 tid tlen l-next l-arg))
              (dst (buf/b-add-off b5 10 0 toff 16))
              (copied (emit-copy-words dst 2 10 (fx* tlen 4)))
@@ -497,8 +492,8 @@
   ;; Emit `<p>_table_set(void *slab, uint32_t table_id, const float *data, uint32_t n) -> i32`.
   (def emit-table-set ((p sc/Program)) -> buf/A64Buf
     (let* ((b0 (buf/buf-new))
-           (ls-p (buf/buf-new-lbl b0)) (l-slab (car ls-p)) (b1 (cdr ls-p))
-           (la-p (buf/buf-new-lbl b1)) (l-arg (car la-p)) (b2 (cdr la-p))
+           (l-slab-p (buf/buf-new-lbl b0)) (l-slab (car l-slab-p)) (l-arg-p (buf/buf-new-lbl (cdr l-slab-p)))
+           (l-arg (car l-arg-p)) (b2 (cdr l-arg-p))
            (b3 (emit-check-slab b2 p 0 l-slab))
            (b4 (buf/buf-cbz b3 1 2 l-arg))
            (b5 (buf/buf-cbnz (buf/buf-emit b4 (enc/enc-and-imm-mask 1 10 2 2)) 1 10 l-arg))
@@ -553,7 +548,7 @@
              (sz (sc/bankspec-size bk))
              (aoff (es/slab-off "emit_a64_rt" p (sc/bankspec-active bk)))
              (boff (fx+ (es/slab-off "emit_a64_rt" p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 id)) 4)))
-             (ln-p (buf/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
+             (l-next-p (buf/buf-new-lbl b)) (l-next (car l-next-p)) (b1 (cdr l-next-p))
              (b5 (emit-set-dispatch b1 id sz l-next l-arg))
              ;; Validate host `coeffs` directly without mutating slab `stage`!
              (b6 (emit-validate-bank-coeffs b5 bk l-unst))
@@ -581,10 +576,9 @@
   ;; Emit `<p>_bank_set(void *slab, uint32_t bank_id, const double *coeffs, uint32_t n) -> i32`.
   (def emit-bank-set ((p sc/Program)) -> buf/A64Buf
     (let* ((b0 (buf/buf-new))
-           (ls-p (buf/buf-new-lbl b0)) (l-slab (car ls-p)) (b1 (cdr ls-p))
-           (la-p (buf/buf-new-lbl b1)) (l-arg (car la-p)) (b2 (cdr la-p))
-           (laf-p (buf/buf-new-lbl b2)) (l-arg-fp (car laf-p)) (b2a (cdr laf-p))
-           (lu-p (buf/buf-new-lbl b2a)) (l-unst (car lu-p)) (b3 (cdr lu-p))
+           (l-slab-p (buf/buf-new-lbl b0)) (l-slab (car l-slab-p)) (l-arg-p (buf/buf-new-lbl (cdr l-slab-p)))
+           (l-arg (car l-arg-p)) (l-arg-fp-p (buf/buf-new-lbl (cdr l-arg-p))) (l-arg-fp (car l-arg-fp-p))
+           (l-unst-p (buf/buf-new-lbl (cdr l-arg-fp-p))) (l-unst (car l-unst-p)) (b3 (cdr l-unst-p))
            (b4 (emit-check-slab b3 p 0 l-slab))
            (b5 (buf/buf-cbz b4 1 2 l-arg))
            (b6 (buf/buf-cbnz (buf/buf-emit b5 (enc/enc-and-imm-mask 1 10 2 3)) 1 10 l-arg))
@@ -611,7 +605,7 @@
   (def- emit-custom-checks ((b buf/A64Buf) (cs (list (pair i64 i64))) (l-ok i64)) -> buf/A64Buf
     (if (null cs) b
       (let* ((c (car cs))
-             (ln-p (buf/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
+             (l-next-p (buf/buf-new-lbl b)) (l-next (car l-next-p)) (b1 (cdr l-next-p))
              (b2 (buf/b-mov-u32 b1 0 15 (car c)))
              (b3 (buf/buf-bcond (buf/buf-emit b2 (enc/enc-subs-reg 0 (enc/REG-ZR) 10 15)) (enc/CC-NE) l-next))
              (b4 (buf/b-mov-u32 b3 0 15 (cdr c)))
@@ -622,7 +616,7 @@
   (def- emit-bank-meta ((b buf/A64Buf) (bs (list sc/BankSpec)) (l-got i64) (l-bad i64)) -> buf/A64Buf
     (if (null bs) (buf/buf-b b l-bad)
       (let* ((bk (car bs))
-             (ln-p (buf/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
+             (l-next-p (buf/buf-new-lbl b)) (l-next (car l-next-p)) (b1 (cdr l-next-p))
              (b2 (buf/b-mov-u32 b1 0 15 (sc/bankspec-id bk)))
              (b3 (buf/buf-bcond (buf/buf-emit b2 (enc/enc-subs-reg 0 (enc/REG-ZR) 11 15)) (enc/CC-NE) l-next))
              (b4 (buf/b-mov-u32 b3 0 5 (sc/bankspec-size bk)))
@@ -636,16 +630,16 @@
     (if (fx= (len (sc/program-banks p)) 0)
       (buf/buf-b b l-bad)
       (let* ((ba (buf/buf-bcond (buf/buf-emit b (enc/enc-subs-imm 0 (enc/REG-ZR) 10 3 0)) (enc/CC-NE) l-bad))
-             (lg-p (buf/buf-new-lbl ba)) (l-got (car lg-p)) (bb (cdr lg-p))
+             (l-got-p (buf/buf-new-lbl ba)) (l-got (car l-got-p)) (bb (cdr l-got-p))
              (bc (buf/buf-def-lbl (emit-bank-meta bb (sc/program-banks p) l-got l-bad) l-got))
              ;; `w5=bsz, w6=bus, w7=bpart`, `w8 = nm = gr - 1`
              (bd (buf/buf-emit bc (enc/enc-sub-imm 0 8 13 1 0)))
-             (lp2-p (buf/buf-new-lbl bd)) (l-part (car lp2-p)) (be (cdr lp2-p))
+             (l-part-p (buf/buf-new-lbl bd)) (l-part (car l-part-p)) (be (cdr l-part-p))
              (bf (buf/buf-cbnz be 0 7 l-part))
              ;; Whole-bank: `nm == bsz`, members `j = 0 .. bsz - 1` have flags=2, kind=4, group=0, when=wh, target=j
              (bg (buf/buf-bcond (buf/buf-emit bf (enc/enc-subs-reg 0 (enc/REG-ZR) 8 5)) (enc/CC-NE) l-bad))
              (bh (buf/b-mov-u32 bg 0 7 0))
-             (lw-p (buf/buf-new-lbl bh)) (l-wl (car lw-p)) (bi (cdr lw-p))
+             (l-wl-p (buf/buf-new-lbl bh)) (l-wl (car l-wl-p)) (bi (cdr l-wl-p))
              (bj (buf/buf-def-lbl bi l-wl))
              (bk (buf/buf-bcond (buf/buf-emit bj (enc/enc-subs-reg 0 (enc/REG-ZR) 7 5)) (enc/CC-CS) l-ok))
              (bl (buf/buf-emit (buf/buf-emit bk (enc/enc-add-reg 0 15 r-off 7)) (enc/enc-add-imm 0 15 15 1 0)))
@@ -665,7 +659,7 @@
              (bs3 (buf/buf-cbnz bs2 0 15 l-bad))
              (bs4 (buf/b-mov-u64 bs3 14 4294967295 4294967295))
              (bs5 (buf/b-mov-u32 bs4 0 7 0))
-             (lpo-p (buf/buf-new-lbl bs5)) (l-po (car lpo-p)) (bs6 (cdr lpo-p))
+             (l-po-p (buf/buf-new-lbl bs5)) (l-po (car l-po-p)) (bs6 (cdr l-po-p))
              (bs7 (buf/buf-def-lbl bs6 l-po))
              (bs8 (buf/buf-bcond (buf/buf-emit bs7 (enc/enc-subs-reg 0 (enc/REG-ZR) 7 8)) (enc/CC-CS) l-ok))
              (bs9 (buf/buf-emit (buf/buf-emit bs8 (enc/enc-add-reg 0 15 r-off 7)) (enc/enc-add-imm 0 15 15 1 0)))
@@ -677,8 +671,8 @@
              (bs14 (buf/buf-bcond (buf/buf-emit (buf/buf-emit bs13 (enc/enc-add-reg 1 15 10 6))
                                                 (enc/enc-subs-reg 1 (enc/REG-ZR) 15 5)) (enc/CC-HI) l-bad))
              (bs15 (buf/b-mov-u32 bs14 0 11 0))
-             (lpi-p (buf/buf-new-lbl bs15)) (l-pi (car lpi-p)) (bs16 (cdr lpi-p))
-             (lpe-p (buf/buf-new-lbl bs16)) (l-pe (car lpe-p)) (bs17 (cdr lpe-p))
+             (l-pi-p (buf/buf-new-lbl bs15)) (l-pi (car l-pi-p)) (l-pe-p (buf/buf-new-lbl (cdr l-pi-p)))
+             (l-pe (car l-pe-p)) (bs17 (cdr l-pe-p))
              (bs18 (buf/buf-def-lbl bs17 l-pi))
              (bs19 (buf/buf-bcond (buf/buf-emit bs18 (enc/enc-subs-reg 0 (enc/REG-ZR) 11 6)) (enc/CC-CS) l-pe))
              (bs20 (buf/buf-emit (buf/buf-emit (buf/buf-emit bs19 (enc/enc-add-reg 0 15 r-off 7))
@@ -708,15 +702,9 @@
            (gg (ir/kernel-group-g k))
            (np (len (sc/program-params p)))
            (nb (len (sc/program-banks p)))
-           (lo-p (buf/buf-new-lbl b))
-           (l-ok (car lo-p))
-           (b1 (cdr lo-p))
-           (lh-p (buf/buf-new-lbl b1))
-           (l-head (car lh-p))
-           (b2 (cdr lh-p))
-           (lbg-p (buf/buf-new-lbl b2))
-           (l-bgrp (car lbg-p))
-           (b3 (cdr lbg-p))
+           (l-ok-p (buf/buf-new-lbl b)) (l-ok (car l-ok-p)) (l-head-p (buf/buf-new-lbl (cdr l-ok-p)))
+           (l-head (car l-head-p)) (l-bgrp-p (buf/buf-new-lbl (cdr l-head-p))) (l-bgrp (car l-bgrp-p))
+           (b3 (cdr l-bgrp-p))
            ;; `avail == 0` -> l-bad
            (b4 (buf/buf-cbz b3 0 r-avail l-bad))
            ;; Load head event at `x9 = r-arr + r-off * stride`: `w10 = kind (u16@0)`, `w14 = flags (u16@2)`, `w11 = target (u32@4)`, `w12 = when (u32@8)`, `w13 = group (u32@12)`
@@ -737,9 +725,7 @@
            (b17 (buf/b-mov-u32 b16 0 13 1)) ;; w13 = sz = 1 (w12 already holds wh)
            (b18 b17)
            ;; Check `kind == 1` (EV_PARAM) vs custom events
-           (lc-p (buf/buf-new-lbl b18))
-           (l-cust (car lc-p))
-           (b19 (cdr lc-p))
+           (l-cust-p (buf/buf-new-lbl b18)) (l-cust (car l-cust-p)) (b19 (cdr l-cust-p))
            (b20 (buf/buf-bcond (buf/buf-emit b19 (enc/enc-subs-imm 0 (enc/REG-ZR) 10 1 0)) (enc/CC-NE) l-cust))
            (b21 (if (fx= np 0) (buf/buf-b b20 l-bad)
                   (buf/buf-bcond (buf/buf-emit (buf/b-mov-u32 b20 0 15 np) (enc/enc-subs-reg 0 (enc/REG-ZR) 11 15))
@@ -796,10 +782,9 @@
            (rmask (fx- rcap 1))
            (roff (es/slab-off "emit_a64_rt" p (sc/program-ring p)))
            (b0 (buf/buf-new))
-           (ls-p (buf/buf-new-lbl b0)) (l-slab (car ls-p)) (b1 (cdr ls-p))
-           (la-p (buf/buf-new-lbl b1)) (l-arg (car la-p)) (b2 (cdr la-p))
-           (lm-p (buf/buf-new-lbl b2)) (l-malf (car lm-p)) (b3 (cdr lm-p))
-           (lf-p (buf/buf-new-lbl b3)) (l-full (car lf-p)) (b4 (cdr lf-p))
+           (l-slab-p (buf/buf-new-lbl b0)) (l-slab (car l-slab-p)) (l-arg-p (buf/buf-new-lbl (cdr l-slab-p)))
+           (l-arg (car l-arg-p)) (l-malf-p (buf/buf-new-lbl (cdr l-arg-p))) (l-malf (car l-malf-p))
+           (l-full-p (buf/buf-new-lbl (cdr l-malf-p))) (l-full (car l-full-p)) (b4 (cdr l-full-p))
            (b5 (emit-check-slab b4 p 0 l-slab))
            ;; Zero-extend `w2` (`n`) per AAPCS64 before any 64-bit addressing/comparisons
            (b5z (buf/buf-emit b5 (enc/enc-orr-reg 0 2 (enc/REG-ZR) 2)))
@@ -811,8 +796,8 @@
                               (enc/CC-HI) l-arg))
            ;; Validate all units in `evs[0..n)`: `w3 = off = 0`, `w4 = avail = n - off`
            (b10 (buf/b-mov-u32 b9 0 3 0))
-           (lv-p (buf/buf-new-lbl b10)) (l-val (car lv-p)) (b11 (cdr lv-p))
-           (lvd-p (buf/buf-new-lbl b11)) (l-vdn (car lvd-p)) (b12 (cdr lvd-p))
+           (l-val-p (buf/buf-new-lbl b10)) (l-val (car l-val-p)) (l-vdn-p (buf/buf-new-lbl (cdr l-val-p)))
+           (l-vdn (car l-vdn-p)) (b12 (cdr l-vdn-p))
            (b13 (buf/buf-def-lbl b12 l-val))
            (b14 (buf/buf-bcond (buf/buf-emit b13 (enc/enc-subs-reg 0 (enc/REG-ZR) 3 2)) (enc/CC-CS) l-vdn))
            (b15 (buf/buf-emit b14 (enc/enc-sub-reg 0 4 2 3))) ;; avail = n - off
@@ -834,8 +819,8 @@
            (b27 (buf/b-add-off b26 6 0 roff 16))
            (b28 (buf/b-mov-u32 b27 0 7 rmask))
            (b29 (buf/b-mov-u32 b28 0 8 0)) ;; k = 0
-           (lcp-p (buf/buf-new-lbl b29)) (l-cp (car lcp-p)) (b30 (cdr lcp-p))
-           (lcd-p (buf/buf-new-lbl b30)) (l-cd (car lcd-p)) (b31 (cdr lcd-p))
+           (l-cp-p (buf/buf-new-lbl b29)) (l-cp (car l-cp-p)) (l-cd-p (buf/buf-new-lbl (cdr l-cp-p)))
+           (l-cd (car l-cd-p)) (b31 (cdr l-cd-p))
            (b32 (buf/buf-def-lbl b31 l-cp))
            (b33 (buf/buf-bcond (buf/buf-emit b32 (enc/enc-subs-reg 0 (enc/REG-ZR) 8 2)) (enc/CC-CS) l-cd))
            (b34 (emit-ev-ptr b33 9 1 8 24)) ;; src = evs + k*24
@@ -879,9 +864,8 @@
            (b8 (buf/b-str-sp b7 1 (enc/REG-ZR) (fx+ tmp-off 16) 16))
            (b9 (buf/b-str-sp b8 1 (enc/REG-ZR) (fx+ tmp-off 24) 16))
            (b10 (buf/b-mov-u32 b9 0 26 0)) ;; w26 = staged = 0
-           (ltop-p (buf/buf-new-lbl b10)) (l-top (car ltop-p)) (b11 (cdr ltop-p))
-           (ldn-p (buf/buf-new-lbl b11)) (l-dn (car ldn-p)) (b12 (cdr ldn-p))
-           (lbad-p (buf/buf-new-lbl b12)) (l-bad (car lbad-p)) (b13 (cdr lbad-p))
+           (l-top-p (buf/buf-new-lbl b10)) (l-top (car l-top-p)) (l-dn-p (buf/buf-new-lbl (cdr l-top-p)))
+           (l-dn (car l-dn-p)) (l-bad-p (buf/buf-new-lbl (cdr l-dn-p))) (l-bad (car l-bad-p)) (b13 (cdr l-bad-p))
            (b14 (buf/buf-def-lbl b13 l-top))
            ;; `if (rem == 0 || budget == 0) break`
            (b15 (buf/b-ldr-sp b14 0 2 (fx+ tmp-off 4) 16)) ;; rem
@@ -897,8 +881,8 @@
            (b23 (buf/b-add-off b22 6 19 esoff 16)) ;; x6 = ev_stage base (also used by classify-unit!)
            (b24 (buf/b-mov-u32 b23 0 7 rmask))
            (b25 (buf/b-mov-u32 b24 0 8 0)) ;; k = 0
-           (lcp-p (buf/buf-new-lbl b25)) (l-cp (car lcp-p)) (b26 (cdr lcp-p))
-           (lcd-p (buf/buf-new-lbl b26)) (l-cd (car lcd-p)) (b27 (cdr lcd-p))
+           (l-cp-p (buf/buf-new-lbl b25)) (l-cp (car l-cp-p)) (l-cd-p (buf/buf-new-lbl (cdr l-cp-p)))
+           (l-cd (car l-cd-p)) (b27 (cdr l-cd-p))
            (b28 (buf/buf-def-lbl b27 l-cp))
            (b29 (buf/buf-bcond (buf/buf-emit b28 (enc/enc-subs-reg 0 (enc/REG-ZR) 8 4)) (enc/CC-CS) l-cd))
            (b30 (buf/buf-emit (buf/buf-emit b29 (enc/enc-add-reg 0 9 1 8)) (enc/enc-and-reg 0 9 9 7)))
@@ -928,15 +912,15 @@
            (b50 (buf/buf-emit (buf/buf-emit b49 (enc/enc-subs-reg 0 (enc/REG-ZR) 7 8)) (enc/enc-csel 0 7 7 8 (enc/CC-HI))))
            ;; If `(i64)(u64)fr > (i64)(i32)delta`: `late += 1`
            (b51 (buf/buf-emit b50 (enc/enc-sxtw 9 5)))
-           (lnl-p (buf/buf-new-lbl b51)) (l-nl (car lnl-p)) (b52 (cdr lnl-p))
+           (l-nl-p (buf/buf-new-lbl b51)) (l-nl (car l-nl-p)) (b52 (cdr l-nl-p))
            (b53 (buf/buf-bcond (buf/buf-emit b52 (enc/enc-subs-reg 1 (enc/REG-ZR) 7 9)) (enc/CC-LE) l-nl))
            (b54 (buf/b-str-sp (buf/buf-emit (buf/b-ldr-sp b53 1 10 (fx+ tmp-off 24) 16) (enc/enc-add-imm 1 10 10 1 0))
                               1 10 (fx+ tmp-off 24) 16))
            (b55 (buf/buf-def-lbl b54 l-nl))
            ;; Stamp `fr` @ +24 and `(k==0 ? sz : 0)` @ +28 for `k = 0 .. sz - 1`
            (b56 (buf/b-mov-u32 b55 0 8 0))
-           (lst-p (buf/buf-new-lbl b56)) (l-st (car lst-p)) (b57 (cdr lst-p))
-           (lsd-p (buf/buf-new-lbl b57)) (l-sd (car lsd-p)) (b58 (cdr lsd-p))
+           (l-st-p (buf/buf-new-lbl b56)) (l-st (car l-st-p)) (l-sd-p (buf/buf-new-lbl (cdr l-st-p)))
+           (l-sd (car l-sd-p)) (b58 (cdr l-sd-p))
            (b59 (buf/buf-def-lbl b58 l-st))
            (b60 (buf/buf-bcond (buf/buf-emit b59 (enc/enc-subs-reg 0 (enc/REG-ZR) 8 1)) (enc/CC-CS) l-sd))
            (b61 (emit-ev-ptr (buf/buf-emit b60 (enc/enc-add-reg 0 9 26 8)) 10 0 9 32))

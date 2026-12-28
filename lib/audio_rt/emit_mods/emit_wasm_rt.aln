@@ -99,11 +99,11 @@
   ;; Emit a single store of `v` at dynamic index expression on stack + static `off` for element `el`.
   (def- emit-reset-st! ((sb !strbuf) (el ir/Elem) (v ev/Val) (off i64)) -> !strbuf
     (match el
-      ((ir/EF32) (we/sb-f32-st! (we/sb-f32-c! sb (match v ((ev/VF x) (fe/f32-bits x)) (_ 0))) 2 off))
-      ((ir/EF64) (we/sb-f64-st! (we/sb-f64-c! sb (match v ((ev/VF x) (fe/f64-bits-u x)) (_ 0))) 3 off))
-      ((ir/EI32) (we/sb-i32-st! (we/sb-i32-c! sb (match v ((ev/VI x) x) (_ 0))) 2 off))
-      ((ir/EI64) (we/sb-i64-st! (we/sb-i64-c! sb (match v ((ev/VI x) x) (_ 0))) 3 off))
-      ((ir/EI16) (we/sb-i32-st16! (we/sb-i32-c! sb (match v ((ev/VI x) x) (_ 0))) 1 off))))
+      ((ir/EF32) (we/sb-f32-st! (we/sb-f32-c! sb (if-match (ev/VF x) v (fe/f32-bits x) 0)) 2 off))
+      ((ir/EF64) (we/sb-f64-st! (we/sb-f64-c! sb (if-match (ev/VF x) v (fe/f64-bits-u x) 0)) 3 off))
+      ((ir/EI32) (we/sb-i32-st! (we/sb-i32-c! sb (if-match (ev/VI x) v x 0)) 2 off))
+      ((ir/EI64) (we/sb-i64-st! (we/sb-i64-c! sb (if-match (ev/VI x) v x 0)) 3 off))
+      ((ir/EI16) (we/sb-i32-st16! (we/sb-i32-c! sb (if-match (ev/VI x) v x 0)) 1 off))))
 
   ;; Emit `n` unrolled stores of `v` starting at `addr` (used for short runs of 1..2 elements).
   (def- emit-reset-unroll! ((sb !strbuf) (el ir/Elem) (v ev/Val) (addr i64) (eb i64) (n i64)) -> !strbuf
@@ -116,9 +116,7 @@
     (if (null vs) sb
       (let* ((v0 (car vs))
              (bits (ec/reset-val-bits el v0))
-             (rr (ec/count-reset-run el bits (cdr vs) 1))
-             (cnt (car rr))
-             (rest (cdr rr))
+             (cnt-p (ec/count-reset-run el bits (cdr vs) 1)) (cnt (car cnt-p)) (rest (cdr cnt-p))
              (eb (ir/elem-bytes el))
              (eb-sh (match el ((ir/EI16) 1) ((ir/EF64) 3) ((ir/EI64) 3) (_ 2)))
              (addr (fx+ (wl/wasm-region-addr p wml rn) (fx* i eb)))
@@ -706,16 +704,15 @@
   ;; True when any wire in `ws` is NOT a direct `(sc/WireIn _)`.
   (def has-nonin-wire-p ((ws (list sc/Wire))) -> bool
     (cond ((null ws) nil)
-          ((match (car ws) ((sc/WireIn _) nil) (_ t)) t)
+          ((if-match (sc/WireIn _) (car ws) nil t) t)
           (t (has-nonin-wire-p (cdr ws)))))
 
   ;; True when no `SKBlock` step in `sts` has a non-`WireIn` input wire.
   (def all-blk-wirein-p ((sts (list ir/Step)) (sws (list (list sc/Wire)))) -> bool
     (cond
       ((null sts) t)
-      ((match (ir/step-kind (car sts))
-         ((ir/SKBlock _) (has-nonin-wire-p (car sws)))
-         (_ nil))
+      ((when-match (ir/SKBlock _) (ir/step-kind (car sts))
+         (has-nonin-wire-p (car sws)))
        nil)
       (t (all-blk-wirein-p (cdr sts) (cdr sws)))))
 
@@ -756,11 +753,10 @@
   (def emit-blk-in-bulk! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (rns (list str)) (ws (list sc/Wire))
                           (l-segs i64) (l-seglen i64) (l-b0 i64) (l-foff i64)) -> !strbuf
     (if (or (null rns) (null ws)) sb
-      (let (((next !strbuf) (match (car ws)
-                             ((sc/WireIn ch)
+      (let (((next !strbuf) (if-match (sc/WireIn ch) (car ws)
                               (emit-f32-copy! sb (wl/wasm-io-in-addr p wml ch) (wl/wasm-region-addr p wml (car rns))
-                                               l-segs l-b0 l-seglen l-foff))
-                             (_ sb))))
+                                               l-segs l-b0 l-seglen l-foff)
+                              sb)))
         (emit-blk-in-bulk! next p wml (cdr rns) (cdr ws) l-segs l-seglen l-b0 l-foff))))
 
   ;; True when expression `e` has no per-frame side effects/inputs/loads (pure over promoted locals/constants).
@@ -771,11 +767,12 @@
 
   ;; True when statements `ss` are pure segment-invariant computations + `SOut 0` writes (no loads/stores/delays/inputs).
   (def stmts-seg-pure-p ((ss (list ir/Stmt))) -> bool
-    (if (null ss) t
-      (and (match (car ss)
-             ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SOut 0 e)) (expr-seg-pure-p e))
-             (_ nil))
-           (stmts-seg-pure-p (cdr ss)))))
+    (if (null ss)
+      t
+      (and
+        (when-match (or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SOut 0 e)) (car ss)
+          (expr-seg-pure-p e))
+        (stmts-seg-pure-p (cdr ss)))))
 
   ;; Match ring-drain `SKFrame` pattern (`ri = ks; out 0 = rn[clamp(0, B-1, ri)]; [optional cursor-independent pure out 1]; rn = ri+1; ks = rn<B ? rn : 0`).
   ;; Returns `(cons (cons out-rn B) (cons l-ks (cons pre-stmts opt-out1-var)))` or `nil`.
@@ -791,36 +788,29 @@
            (v1 (car (car (cdr split-p))))
            (v1-e (cdr (car (cdr split-p))))
            (rest (cdr (cdr split-p))))
-      (match rest
-        ((cons (ir/SLet ri-n (ir/TI32) (ir/XVar ks-n))
-          (cons (ir/SOut 0 (ir/XLoad (ir/TF32) out-rn (ir/IClamp 0 b-m1 (ir/IVar ri-n2))))
-           tail0))
-          (let* ((o1-ok (or (equal v1 "") (and (not (equal v1 ks-n)) (not (ih/expr-uses-var-p v1-e ks-n t)))))
-                 (tail1
-                   (cond
-                     ((not o1-ok) (cons "BAD" nil))
-                     ((equal v1 "") (cons "" tail0))
-                     (t
-                      (match tail0
-                        ((cons (ir/SOut 1 (ir/XVar v1b)) t1) (if (equal v1 v1b) (cons v1 t1) (cons "BAD" nil)))
-                        (_ (cons "BAD" nil))))))
-                 (o1 (car tail1))
-                 (t2 (cdr tail1))
-                 (l-ks (ih/assoc-offset henv ks-n)))
-            (if (or (equal o1 "BAD") (not (equal ri-n ri-n2)) (fx< l-ks 0) (fx< b-m1 0))
-              nil
-              (match t2
-                ((cons (ir/SLet rn-n (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar ri-n3) (ir/XInt (ir/TI32) 1)))
-                  (cons (ir/SSet ks-n2
-                          (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar rn-n2) (ir/XInt (ir/TI32) b-lim))
-                                      (ir/XVar rn-n3) (ir/XInt (ir/TI32) 0)))
-                   nil))
-                 (if (and (equal ri-n ri-n3) (equal rn-n rn-n2) (equal rn-n rn-n3)
-                          (equal ks-n ks-n2) (= b-lim (+ b-m1 1)))
-                   (cons (cons out-rn (fx+ b-m1 1)) (cons l-ks (cons pre o1)))
-                   nil))
-                (_ nil)))))
-        (_ nil))))
+      (when-match (cons (ir/SLet ri-n (ir/TI32) (ir/XVar ks-n))
+                   (cons (ir/SOut 0 (ir/XLoad (ir/TF32) out-rn (ir/IClamp 0 b-m1 (ir/IVar ri-n2))))
+                    tail0)) rest
+        (let* ((o1-ok (or (equal v1 "") (and (not (equal v1 ks-n)) (not (ih/expr-uses-var-p v1-e ks-n t)))))
+               (o1-p (cond
+                       ((not o1-ok) (cons "BAD" nil))
+                       ((equal v1 "") (cons "" tail0))
+                       (t
+                        (if-match (cons (ir/SOut 1 (ir/XVar v1b)) t1) tail0
+                          (if (equal v1 v1b) (cons v1 t1) (cons "BAD" nil))
+                          (cons "BAD" nil)))))
+               (o1 (car o1-p)) (t2 (cdr o1-p))
+               (l-ks (ih/assoc-offset henv ks-n)))
+          (if (or (equal o1 "BAD") (not (equal ri-n ri-n2)) (fx< l-ks 0) (fx< b-m1 0))
+            nil
+            (when-match (cons (ir/SLet rn-n (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar ri-n3) (ir/XInt (ir/TI32) 1)))
+                         (cons (ir/SSet ks-n2
+                                 (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar rn-n2) (ir/XInt (ir/TI32) b-lim))
+                                             (ir/XVar rn-n3) (ir/XInt (ir/TI32) 0)))
+                          nil)) t2
+              (and (equal ri-n ri-n3) (equal rn-n rn-n2) (equal rn-n rn-n3)
+                   (equal ks-n ks-n2) (= b-lim (+ b-m1 1))
+                   (cons (cons out-rn (fx+ b-m1 1)) (cons l-ks (cons pre o1))))))))))
 
   ;; Emit 4-wide `v128` splat fill (+ scalar tail) of `_adsp_io_out[ch][l-segs .. l-segs + l-seglen - 1]` with `l-val`.
   (def emit-const-out-fill! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (lv i64) (ch i64)

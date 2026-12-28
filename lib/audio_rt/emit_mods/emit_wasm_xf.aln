@@ -71,9 +71,8 @@
                       (xf-st (xf/step-subst-regions fstep (sc/bankspec-active bk) (sc/bankspec-target bk) sa sb-rn))
                       (ap-in (ex/pool-alloc-n pl1 (we/WT-F32) chans nil))
                       (in-ls (car ap-in))
-                      (ap-out (ex/pool-alloc-n (cdr ap-in) (we/WT-F32) chans nil))
-                      (out-ls (car ap-out))
-                      (pl2 (cdr ap-out))
+                      (out-ls-p (ex/pool-alloc-n (cdr ap-in) (we/WT-F32) chans nil)) (out-ls (car out-ls-p))
+                      (pl2 (cdr out-ls-p))
                       (lp-hd
                         (let* (((w0 !strbuf) (we/sb-lset!
                                                (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 128) 0) 2 boff)

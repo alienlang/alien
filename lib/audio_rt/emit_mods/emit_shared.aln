@@ -77,18 +77,14 @@
 
   ;; O(1) lookup whether output wire `w` is statically non-NaN in precomputed `nn-outs`.
   (def wire-nonnan-from-map-p ((nn-outs (map i64 (map i64 bool))) (w sc/Wire)) -> bool
-    (match w
-      ((sc/WireOut si pt)
-       (if-some (pm (map-get nn-outs si)) (map-has pm pt) nil))
-      (_ nil)))
+    (when-match (sc/WireOut si pt) w
+      (when-some (pm (map-get nn-outs si)) (map-has pm pt))))
 
   ;; True when output wire `w` is statically guaranteed non-NaN (skip redundant canonicalization).
   (def wire-nonnan-p ((p sc/Program) (w sc/Wire)) -> bool
-    (match w
-      ((sc/WireOut si pt)
-       (and (null (sc/step-xf-bank p si))
-            (opt/step-out-nonnan-p (nth si (ir/kernel-steps (sc/program-kernel p))) pt)))
-      (_ nil)))
+    (when-match (sc/WireOut si pt) w
+      (and (null (sc/step-xf-bank p si))
+           (opt/step-out-nonnan-p (nth si (ir/kernel-steps (sc/program-kernel p))) pt))))
 
   ;; Find the buffer regions assigned to block step `si`, or nil if absent.
   (def block-buffer-regions ((bs (list (pair i64 (list str)))) (si i64)) -> (list str)
@@ -145,14 +141,17 @@
   ;; Decode finite scalar or splat literals without accepting NaNs or infinities.
   (def finite-float-lit ((ty ir/Ty) (e ir/Expr)) -> (? f64)
     (match ty
-      ((ir/TF32) (match e ((ir/XF32 b) (if (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b) nil)) (_ nil)))
+      ((ir/TF32)
+        (when-match (ir/XF32 b) e
+          (and (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b))))
       ((ir/TF32x4)
-       (match e
-         ((ir/XSplat (ir/TF32x4) (ir/XF32 b)) (if (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b) nil))
-         (_ nil)))
-      ((ir/TF64) (match e ((ir/XF64 v) (if (and (f64= v v) (f64= (f64- v v) 0.0)) v nil)) (_ nil)))
+       (when-match (ir/XSplat (ir/TF32x4) (ir/XF32 b)) e
+         (and (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b))))
+      ((ir/TF64)
+        (when-match (ir/XF64 v) e (and (f64= v v) (f64= (f64- v v) 0.0) v)))
       ((ir/TF64x2)
-       (match e ((ir/XSplat (ir/TF64x2) (ir/XF64 v)) (if (and (f64= v v) (f64= (f64- v v) 0.0)) v nil)) (_ nil)))
+        (when-match (ir/XSplat (ir/TF64x2) (ir/XF64 v)) e
+          (and (f64= v v) (f64= (f64- v v) 0.0) v)))
       (_ nil)))
 
   ;; Map the active bank and state regions to instance B's target regions.
@@ -196,23 +195,22 @@
 
   ;; Constant-fold `(XICmp op (TI32|TI64) (XInt _ a) (XInt _ b))` -> `1` (true), `0` (false), or `-1` (dynamic).
   (def const-icmp-val ((e ir/Expr)) -> i64
-    (match e
-      ((ir/XICmp op ty (ir/XInt _ a) (ir/XInt _ b))
-       (if (and (or (equal ty (ir/TI32)) (equal ty (ir/TI64))) (fixnump a) (fixnump b))
-         (let* ((is32 (equal ty (ir/TI32)))
-                (ua (if is32 (fxand a 4294967295) a))
-                (ub (if is32 (fxand b 4294967295) b))
-                (sa (if (and is32 (fx>= ua 2147483648)) (fx- ua 4294967296) ua))
-                (sb (if (and is32 (fx>= ub 2147483648)) (fx- ub 4294967296) ub)))
-           (if (match op
-                 ((ir/IEqI) (fx= ua ub))
-                 ((ir/ILtS) (fx< sa sb))
-                 ((ir/ILeS) (fx<= sa sb))
-                 ((ir/ILtU) (cond (is32 (fx< ua ub)) ((fx< (fxxor a b) 0) (fx>= a 0)) (t (fx< a b))))
-                 ((ir/ILeU) (cond (is32 (fx<= ua ub)) ((fx< (fxxor a b) 0) (fx>= a 0)) (t (fx<= a b)))))
-             1 0))
-         -1))
-      (_ -1)))
+    (if-match (ir/XICmp op ty (ir/XInt _ a) (ir/XInt _ b)) e
+      (if (and (or (equal ty (ir/TI32)) (equal ty (ir/TI64))) (fixnump a) (fixnump b))
+        (let* ((is32 (equal ty (ir/TI32)))
+               (ua (if is32 (fxand a 4294967295) a))
+               (ub (if is32 (fxand b 4294967295) b))
+               (sa (if (and is32 (fx>= ua 2147483648)) (fx- ua 4294967296) ua))
+               (sb (if (and is32 (fx>= ub 2147483648)) (fx- ub 4294967296) ub)))
+          (if (match op
+                ((ir/IEqI) (fx= ua ub))
+                ((ir/ILtS) (fx< sa sb))
+                ((ir/ILeS) (fx<= sa sb))
+                ((ir/ILtU) (cond (is32 (fx< ua ub)) ((fx< (fxxor a b) 0) (fx>= a 0)) (t (fx< a b))))
+                ((ir/ILeU) (cond (is32 (fx<= ua ub)) ((fx< (fxxor a b) 0) (fx>= a 0)) (t (fx<= a b)))))
+            1 0))
+        -1)
+      -1))
 
   ;; Infer result type of `e` using variable-type lookup callback `var-ty`.
   (def expr-ty ((var-ty (fn (str) ir/Ty)) (e ir/Expr)) -> ir/Ty
@@ -223,7 +221,8 @@
       ((ir/XIdx _) (ir/TI32))
       ((ir/XICmp _ _ _ _) (ir/TMask))
       ((ir/XFCmp _ ty _ _) (match ty ((ir/TF32x4) (ir/TMask4)) ((ir/TF64x2) (ir/TMask2)) (_ (ir/TMask))))
-      ((ir/XIBin op ty _ _) (match op ((or (ir/IMul64S) (ir/IMul64U)) (ir/TI64)) (_ ty)))
+      ((ir/XIBin op ty _ _)
+        (if-match (or (ir/IMul64S) (ir/IMul64U)) op (ir/TI64) ty))
       ((or (ir/XExtract ty _ _) (ir/XHadd ty _)) (ir/ty-scalar ty))
       ((or (ir/XInt ty _) (ir/XLoad ty _ _) (ir/XFBin _ ty _ _) (ir/XFUn _ ty _) (ir/XFma ty _ _ _) (ir/XIUn _ ty _)
            (ir/XSelect ty _ _ _) (ir/XGuard ty _ _) (ir/XCvt _ _ ty _) (ir/XSplat ty _) (ir/XInsert ty _ _ _))
@@ -294,14 +293,14 @@
   (def- add-opt-bnds ((ba (? (pair i64 i64))) (bb (? (pair i64 i64)))) -> (? (pair i64 i64))
     (if (or (null ba) (null bb)) nil
       (let ((lo (+ (car ba) (car bb))) (hi (+ (cdr ba) (cdr bb))))
-        (if (and (fits-i32-p lo) (fits-i32-p hi)) (cons lo hi) nil))))
+        (and (fits-i32-p lo) (fits-i32-p hi) (cons lo hi)))))
 
   ;; Scale an optional `[lo, hi]` bound by constant `c` in O(1).
   (def- mulc-opt-bnds ((c i64) (ba (? (pair i64 i64)))) -> (? (pair i64 i64))
     (if (null ba) nil
       (let* ((p0 (* c (car ba))) (p1 (* c (cdr ba)))
              (lo (if (< p0 p1) p0 p1)) (hi (if (> p0 p1) p0 p1)))
-        (if (and (fits-i32-p lo) (fits-i32-p hi)) (cons lo hi) nil))))
+        (and (fits-i32-p lo) (fits-i32-p hi) (cons lo hi)))))
 
   ;; Single-pass O(|ix|) `IExpr` simplifier returning `(simplified-expr . optional-bounds)` with zero subtree rescans.
   (def- simplify-iexpr-bnds ((ib (map str (pair i64 i64))) (var-fn (fn (str) ir/IExpr))
@@ -310,39 +309,43 @@
     (match ix
       ((ir/IConst c) (cons ix (cons c c)))
       ((ir/IVar nm)
-       (let ((v (funcall var-fn nm)))
-         (match v
-           ((ir/IConst c) (cons v (cons c c)))
-           (_ (cons v (funcall bnds-fn ib v))))))
+        (let ((v (funcall var-fn nm)))
+          (if-match (ir/IConst c) v
+            (cons v (cons c c))
+            (cons v (funcall bnds-fn ib v)))))
       ((ir/IClamp lo hi a)
        (let* ((pa (simplify-iexpr-bnds ib var-fn bnds-fn a))
               (a1 (car pa)) (ba (cdr pa)))
          (if (and (not (null ba)) (fx>= (car ba) lo) (fx<= (cdr ba) hi))
            pa
-           (cons (ir/IClamp lo hi a1) (if (fx<= lo hi) (cons lo hi) nil)))))
+           (cons (ir/IClamp lo hi a1) (and (fx<= lo hi) (cons lo hi))))))
       ((ir/IAdd a b)
-       (let* ((pa (simplify-iexpr-bnds ib var-fn bnds-fn a))
-              (pb (simplify-iexpr-bnds ib var-fn bnds-fn b))
-              (a1 (car pa)) (b1 (car pb)) (bb (add-opt-bnds (cdr pa) (cdr pb)))
-              (res
-                (match a1
-                  ((ir/IConst ca)
-                   (match b1
-                     ((ir/IConst cb) (if (fits-i32-p (+ ca cb)) (ir/IConst (fx+ ca cb)) (ir/IAdd a1 b1)))
-                     ((or (ir/IAdd (ir/IConst c2) r) (ir/IAdd r (ir/IConst c2)))
-                      (if (fits-i32-p (+ ca c2))
-                        (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
-                        (ir/IAdd a1 b1)))
-                     (_ (if (fx= ca 0) b1 (ir/IAdd a1 b1)))))
-                  ((or (ir/IAdd (ir/IConst c2) r) (ir/IAdd r (ir/IConst c2)))
-                   (match b1
-                     ((ir/IConst cb)
+        (let* ((pa (simplify-iexpr-bnds ib var-fn bnds-fn a))
+               (pb (simplify-iexpr-bnds ib var-fn bnds-fn b))
+               (a1 (car pa))
+               (b1 (car pb))
+               (bb (add-opt-bnds (cdr pa) (cdr pb)))
+               (res
+                 (match a1
+                   ((ir/IConst ca)
+                    (match b1
+                      ((ir/IConst cb) (if (fits-i32-p (+ ca cb)) (ir/IConst (fx+ ca cb)) (ir/IAdd a1 b1)))
+                      ((or (ir/IAdd (ir/IConst c2) r) (ir/IAdd r (ir/IConst c2)))
+                       (if (fits-i32-p (+ ca c2))
+                         (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
+                         (ir/IAdd a1 b1)))
+                      (_ (if (fx= ca 0) b1 (ir/IAdd a1 b1)))))
+                   ((or (ir/IAdd (ir/IConst c2) r) (ir/IAdd r (ir/IConst c2)))
+                    (if-match (ir/IConst cb) b1
                       (if (fits-i32-p (+ c2 cb))
                         (if (fx= (fx+ c2 cb) 0) r (ir/IAdd (ir/IConst (fx+ c2 cb)) r))
-                        (ir/IAdd a1 b1)))
-                     (_ (ir/IAdd a1 b1))))
-                  (_ (match b1 ((ir/IConst cb) (if (fx= cb 0) a1 (ir/IAdd a1 b1))) (_ (ir/IAdd a1 b1)))))))
-         (cons res bb)))
+                        (ir/IAdd a1 b1))
+                      (ir/IAdd a1 b1)))
+                   (_
+                     (if-match (ir/IConst cb) b1
+                       (if (fx= cb 0) a1 (ir/IAdd a1 b1))
+                       (ir/IAdd a1 b1))))))
+          (cons res bb)))
       ((ir/IMulc c a)
        (let* ((pa (simplify-iexpr-bnds ib var-fn bnds-fn a))
               (a1 (car pa)) (bm (mulc-opt-bnds c (cdr pa))))
@@ -350,25 +353,24 @@
            ((ir/IConst ca) (if (fits-i32-p (* c ca)) (cons (ir/IConst (fx* c ca)) bm) (cons (ir/IMulc c a1) bm)))
            (_ (cons (if (fx= c 1) a1 (ir/IMulc c a1)) bm)))))
       ((ir/IMask k a)
-       (let* ((pa (simplify-iexpr-bnds ib var-fn bnds-fn a))
-              (a1 (car pa)) (ba (cdr pa)))
+       (let* ((a1-p (simplify-iexpr-bnds ib var-fn bnds-fn a)) (a1 (car a1-p)) (ba (cdr a1-p)))
          (if (or (fx< k 1) (fx> k 30)) (cons (ir/IMask k a1) nil)
            (let* ((mask (fx- (fxshl 1 k) 1))
-                  (p2 (match a1
-                        ((ir/IAdd x (ir/IConst c))
-                         (let* ((cm (fxand c mask)) (d (- cm c))
-                                (b2 (if (null ba) nil
-                                      (let ((lo (+ (car ba) d)) (hi (+ (cdr ba) d)))
-                                        (if (and (fits-i32-p lo) (fits-i32-p hi)) (cons lo hi) nil)))))
-                           (cons (if (fx= cm 0) x (ir/IAdd x (ir/IConst cm))) b2)))
-                        ((ir/IAdd (ir/IConst c) x)
-                         (let* ((cm (fxand c mask)) (d (- cm c))
-                                (b2 (if (null ba) nil
-                                      (let ((lo (+ (car ba) d)) (hi (+ (cdr ba) d)))
-                                        (if (and (fits-i32-p lo) (fits-i32-p hi)) (cons lo hi) nil)))))
-                           (cons (if (fx= cm 0) x (ir/IAdd (ir/IConst cm) x)) b2)))
-                        (_ (cons a1 ba))))
-                  (a2 (car p2)) (ba2 (cdr p2)))
+                  (a2-p (match a1
+                          ((ir/IAdd x (ir/IConst c))
+                           (let* ((cm (fxand c mask)) (d (- cm c))
+                                  (b2 (if (null ba) nil
+                                        (let ((lo (+ (car ba) d)) (hi (+ (cdr ba) d)))
+                                          (and (fits-i32-p lo) (fits-i32-p hi) (cons lo hi))))))
+                             (cons (if (fx= cm 0) x (ir/IAdd x (ir/IConst cm))) b2)))
+                          ((ir/IAdd (ir/IConst c) x)
+                           (let* ((cm (fxand c mask)) (d (- cm c))
+                                  (b2 (if (null ba) nil
+                                        (let ((lo (+ (car ba) d)) (hi (+ (cdr ba) d)))
+                                          (and (fits-i32-p lo) (fits-i32-p hi) (cons lo hi))))))
+                             (cons (if (fx= cm 0) x (ir/IAdd (ir/IConst cm) x)) b2)))
+                          (_ (cons a1 ba))))
+                  (a2 (car a2-p)) (ba2 (cdr a2-p)))
              (match a2
                ((ir/IConst c) (let ((cm (fxand c mask))) (cons (ir/IConst cm) (cons cm cm))))
                (_ (if (and (not (null ba2)) (fx>= (car ba2) 0) (fx<= (cdr ba2) mask))
@@ -385,26 +387,22 @@
   ;; Match contiguous 4-float `XInsert` chain loading `rn[ix0..ix0+3]` -> `(rn . ix0)` using simplifier `simp`.
   (def match-pack4-load-with ((simp (fn ((map str (pair i64 i64)) ir/IExpr) ir/IExpr))
                               (ib (map str (pair i64 i64))) (e ir/Expr)) -> (? (pair str ir/IExpr))
-    (match e
-      ((ir/XInsert (ir/TF32x4) 3
-         (ir/XInsert (ir/TF32x4) 2
-           (ir/XInsert (ir/TF32x4) 1
-             (ir/XInsert (ir/TF32x4) 0 _ (ir/XLoad (ir/TF32) r0 i0))
-             (ir/XLoad (ir/TF32) r1 i1))
-           (ir/XLoad (ir/TF32) r2 i2))
-         (ir/XLoad (ir/TF32) r3 i3))
-       (if (and (equal r0 r1) (equal r0 r2) (equal r0 r3))
-         (let* ((s0 (funcall simp ib i0)) (s1 (funcall simp ib i1))
-                (s2 (funcall simp ib i2)) (s3 (funcall simp ib i3))
-                (p0 (peel-add-const s0)) (p1 (peel-add-const s1))
-                (p2 (peel-add-const s2)) (p3 (peel-add-const s3)))
-           (if (and (equal (car p0) (car p1)) (equal (car p0) (car p2)) (equal (car p0) (car p3))
-                    (fx= (cdr p1) (fx+ (cdr p0) 1))
-                    (fx= (cdr p2) (fx+ (cdr p0) 2))
-                    (fx= (cdr p3) (fx+ (cdr p0) 3)))
-             (cons r0 s0) nil))
-         nil))
-      (_ nil)))
+    (when-match (ir/XInsert (ir/TF32x4) 3
+                  (ir/XInsert (ir/TF32x4) 2
+                    (ir/XInsert (ir/TF32x4) 1
+                      (ir/XInsert (ir/TF32x4) 0 _ (ir/XLoad (ir/TF32) r0 i0))
+                      (ir/XLoad (ir/TF32) r1 i1))
+                    (ir/XLoad (ir/TF32) r2 i2))
+                  (ir/XLoad (ir/TF32) r3 i3)) e
+      (and (equal r0 r1) (equal r0 r2) (equal r0 r3)
+           (let* ((s0 (funcall simp ib i0)) (s1 (funcall simp ib i1))
+                  (s2 (funcall simp ib i2)) (s3 (funcall simp ib i3))
+                  (p0 (peel-add-const s0)) (p1 (peel-add-const s1))
+                  (p2 (peel-add-const s2)) (p3 (peel-add-const s3)))
+             (and (equal (car p0) (car p1)) (equal (car p0) (car p2)) (equal (car p0) (car p3))
+                  (fx= (cdr p1) (fx+ (cdr p0) 1))
+                  (fx= (cdr p2) (fx+ (cdr p0) 2))
+                  (fx= (cdr p3) (fx+ (cdr p0) 3)) (cons r0 s0))))))
 
   ;; ---- Shared GEMV / XCorr Loop Matchers ----
 
@@ -438,9 +436,8 @@
 
   ;; True when `rn` is a `KConst` `EF32` region (emitted in `.rodata` as `Lconst_<rn>`).
   (def const-f32-p ((p sc/Program) (rn str)) -> bool
-    (if-some (r (find-reg-loop (ir/kernel-regions (sc/program-kernel p)) rn))
-      (and (equal (ir/region-elem r) (ir/EF32)) (ir/rkind-const-p (ir/region-kind r)))
-      nil))
+    (when-some (r (find-reg-loop (ir/kernel-regions (sc/program-kernel p)) rn))
+      (and (equal (ir/region-elem r) (ir/EF32)) (ir/rkind-const-p (ir/region-kind r)))))
 
   ;; True when `ix` does not mention `vn`.
   (def ix-free-p ((ix ir/IExpr) (vn str)) -> bool
@@ -457,79 +454,60 @@
       ((ir/IVar nm)
        (if (equal nm vn) (cons (ir/IConst 0) (cons 1 0)) (cons ix (cons 0 0))))
       ((ir/IMulc c a)
-       (if (ix-free-p a vn)
-         (cons ix (cons 0 0))
-         (match a
-           ((ir/IVar nm) (if (and (equal nm vn) (fx>= c 0)) (cons (ir/IConst 0) (cons c 0)) nil))
-           (_ nil))))
+        (if (ix-free-p a vn)
+          (cons ix (cons 0 0))
+          (when-match (ir/IVar nm) a
+            (and (equal nm vn) (fx>= c 0) (cons (ir/IConst 0) (cons c 0))))))
       ((ir/IAdd a b)
-       (if-some (pa (split-lin-ix a vn))
-         (if-some (pb (split-lin-ix b vn))
-           (let* ((ia (car pa)) (sa (car (cdr pa))) (ca (cdr (cdr pa)))
-                  (ib (car pb)) (sb (car (cdr pb))) (cb (cdr (cdr pb)))
-                  (inv (cond ((equal ia (ir/IConst 0)) ib)
-                             ((equal ib (ir/IConst 0)) ia)
-                             (t (ir/IAdd ia ib)))))
-             (cons inv (cons (fx+ sa sb) (fx+ ca cb))))
-           nil)
-         nil))
+       (when-some ((pa (split-lin-ix a vn)) (pb (split-lin-ix b vn)))
+         (let* ((ia (car pa)) (sa (car (cdr pa))) (ca (cdr (cdr pa)))
+                (ib (car pb)) (sb (car (cdr pb))) (cb (cdr (cdr pb)))
+                (inv (cond ((equal ia (ir/IConst 0)) ib)
+                           ((equal ib (ir/IConst 0)) ia)
+                           (t (ir/IAdd ia ib)))))
+           (cons inv (cons (fx+ sa sb) (fx+ ca cb))))))
       (_ nil)))
 
   ;; Match `(XLoad TF32x4 wrn ix)` paired with `(XVar xnm)` in either operand order.
   (def match-mul-pair ((xnm str) (a ir/Expr) (b ir/Expr)) -> (? (pair str ir/IExpr))
     (match a
       ((ir/XVar nm)
-       (if (equal nm xnm) (match b ((ir/XLoad (ir/TF32x4) wrn ix) (cons wrn ix)) (_ nil)) nil))
+        (and (equal nm xnm)
+          (when-match (ir/XLoad (ir/TF32x4) wrn ix) b (cons wrn ix))))
       ((ir/XLoad (ir/TF32x4) wrn ix)
-       (match b ((ir/XVar nm) (if (equal nm xnm) (cons wrn ix) nil)) (_ nil)))
+       (when-match (ir/XVar nm) b (and (equal nm xnm) (cons wrn ix))))
       (_ nil)))
 
   ;; Match one GEMV accumulator update `(SSet anm (XFma|FAdd(FMul) ...))` using `v4-reg` lookup and stride/coff bounds.
   (def match-gemv-stmt ((v4-reg (fn (str) i64)) (align4 bool) (max-st i64) (max-co i64)
                         (vn str) (xnm str) (st ir/Stmt)) -> (? GemvStep)
-    (match st
-      ((ir/SSet anm rhs)
-        (if (or (equal anm xnm) (equal anm vn))
-          nil
-          (let ((reg (funcall v4-reg anm)))
-            (if (fx< reg 0)
-              nil
-              (let ((pr
-                      (match rhs
-                        ((ir/XFma (ir/TF32x4) u v (ir/XVar a2))
-                          (if (equal a2 anm)
-                            (if-some (mp (match-mul-pair xnm u v))
-                              (cons mp t)
-                              nil)
-                            nil))
-                        ((ir/XFBin (ir/FAdd) (ir/TF32x4) u v)
-                          (cond
-                            ((match v ((ir/XVar a2) (equal a2 anm)) (_ nil))
-                             (match u
-                               ((ir/XFBin (ir/FMul) (ir/TF32x4) m1 m2)
-                                 (if-some (mp (match-mul-pair xnm m1 m2))
-                                   (cons mp nil)
-                                   nil))
-                               (_ nil)))
-                            ((match u ((ir/XVar a2) (equal a2 anm)) (_ nil))
-                             (match v
-                               ((ir/XFBin (ir/FMul) (ir/TF32x4) m1 m2)
-                                 (if-some (mp (match-mul-pair xnm m1 m2))
-                                   (cons mp nil)
-                                   nil))
-                               (_ nil)))
-                            (t nil)))
-                        (_ nil))))
-                (if-some (p0 pr)
-                  (if-some (sp (split-lin-ix (cdr (car p0)) vn))
-                    (let ((inv (car sp)) (stride (car (cdr sp))) (coff (cdr (cdr sp))))
-                      (if (and (fx>= stride 0) (or (not align4) (fx= (fxand stride 3) 0)) (fx<= (fx* stride 4) max-st)
-                               (fx>= coff 0) (or (not align4) (fx= (fxand coff 3) 0)) (fx<= (fx* coff 4) max-co))
-                        (make-GemvStep reg (car (car p0)) inv stride coff (cdr p0))
-                        nil))
-                    nil)
-                  nil))))))
-      (_ nil)))
+    (when-match (ir/SSet anm rhs) st
+      (if (or (equal anm xnm) (equal anm vn))
+        nil
+        (let ((reg (funcall v4-reg anm)))
+          (if (fx< reg 0)
+            nil
+            (let ((pr
+                    (match rhs
+                      ((ir/XFma (ir/TF32x4) u v (ir/XVar a2))
+                        (and (equal a2 anm)
+                          (when-some (mp (match-mul-pair xnm u v)) (cons mp t))))
+                      ((ir/XFBin (ir/FAdd) (ir/TF32x4) u v)
+                        (cond
+                          ((when-match (ir/XVar a2) v (equal a2 anm))
+                           (when-match (ir/XFBin (ir/FMul) (ir/TF32x4) m1 m2) u
+                             (when-some (mp (match-mul-pair xnm m1 m2))
+                               (cons mp nil))))
+                          ((when-match (ir/XVar a2) u (equal a2 anm))
+                           (when-match (ir/XFBin (ir/FMul) (ir/TF32x4) m1 m2) v
+                             (when-some (mp (match-mul-pair xnm m1 m2))
+                               (cons mp nil))))))
+                      (_ nil))))
+              (when-some ((p0 pr) (sp (split-lin-ix (cdr (car p0)) vn)))
+                (let ((inv (car sp)) (stride (car (cdr sp))) (coff (cdr (cdr sp))))
+                  (and (fx>= stride 0) (or (not align4) (fx= (fxand stride 3) 0)) (fx<= (fx* stride 4) max-st)
+                       (fx>= coff 0) (or (not align4) (fx= (fxand coff 3) 0)) (fx<= (fx* coff 4) max-co)
+                       (make-GemvStep reg (car (car p0)) inv stride coff (cdr p0)))))))))))
 
   ;; Parse GEMV accumulator statements sharing `(wrn, inv, stride, fused)` with distinct regs.
   (def parse-gemv-steps ((v4-reg (fn (str) i64)) (align4 bool) (max-st i64) (max-co i64)
@@ -537,8 +515,8 @@
                          (wrn str) (inv (? ir/IExpr)) (stride i64) (fused-opt i64)
                          (seen (list i64)) (acc (list GemvStep))) -> (? (list GemvStep))
     (if (null ss)
-      (if (fx>= (len acc) 2) (reverse acc) nil)
-      (if-some (gs (match-gemv-stmt v4-reg align4 max-st max-co vn xnm (car ss)))
+      (and (fx>= (len acc) 2) (reverse acc))
+      (when-some (gs (match-gemv-stmt v4-reg align4 max-st max-co vn xnm (car ss)))
         (let ((r (GemvStep-reg gs)) (w (GemvStep-wrn gs)) (iv (GemvStep-inv gs))
               (st (GemvStep-stride gs)) (fu (if (GemvStep-fused gs) 1 0)))
           (if (or (not (null (member r seen)))
@@ -547,24 +525,22 @@
                   (and (fx>= stride 0) (not (fx= st stride)))
                   (and (fx>= fused-opt 0) (not (fx= fu fused-opt))))
             nil
-            (parse-gemv-steps v4-reg align4 max-st max-co vn xnm (cdr ss) w iv st fu (cons r seen) (cons gs acc))))
-        nil)))
+            (parse-gemv-steps v4-reg align4 max-st max-co vn xnm (cdr ss) w iv st fu (cons r seen) (cons gs acc)))))))
 
   ;; Match one splat-load `(SLet nm TF32x4 (XSplat TF32x4 (XLoad TF32 src-rn ix)))` with `ix == 4*vn + want-c`.
   (def match-splat4-let ((vn str) (want-c i64) (st ir/Stmt)) -> (pair str str)
-    (match st
-      ((ir/SLet nm (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XLoad (ir/TF32) src-rn ix)))
-       (if-some (sp (split-lin-ix ix vn))
-         (if (and (equal (car sp) (ir/IConst 0)) (fx= (car (cdr sp)) 4) (fx= (cdr (cdr sp)) want-c))
-           (cons nm src-rn) (cons "" ""))
-         (cons "" "")))
-      (_ (cons "" ""))))
+    (if-match (ir/SLet nm (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XLoad (ir/TF32) src-rn ix))) st
+      (if-some (sp (split-lin-ix ix vn))
+        (if (and (equal (car sp) (ir/IConst 0)) (fx= (car (cdr sp)) 4) (fx= (cdr (cdr sp)) want-c))
+          (cons nm src-rn) (cons "" ""))
+        (cons "" ""))
+      (cons "" "")))
 
   ;; Parse leading `k` (`2..4`) contiguous scalar-broadcast `SLet`s: `s_i = splat(src[4*vn + i])`.
   (def parse-splat-head ((vn str) (ss (list ir/Stmt)) (src-rn str) (k i64) (acc (list str)))
       -> (? (pair str (pair (list str) (list ir/Stmt))))
     (if (or (null ss) (fx>= k 4))
-      (if (fx>= k 2) (cons src-rn (cons (reverse acc) ss)) nil)
+      (and (fx>= k 2) (cons src-rn (cons (reverse acc) ss)))
       (match (car ss)
         ((ir/SLet nm (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XLoad (ir/TF32) rn ix)))
          (if-some (sp (split-lin-ix ix vn))
@@ -572,10 +548,9 @@
              ((and (equal (car sp) (ir/IConst 0)) (fx= (car (cdr sp)) 4) (fx= (cdr (cdr sp)) k)
                    (or (equal src-rn "") (equal rn src-rn)))
               (parse-splat-head vn (cdr ss) rn (fx+ k 1) (cons nm acc)))
-             ((fx>= k 2) (cons src-rn (cons (reverse acc) ss)))
-             (t nil))
-           (if (fx>= k 2) (cons src-rn (cons (reverse acc) ss)) nil)))
-        (_ (if (fx>= k 2) (cons src-rn (cons (reverse acc) ss)) nil)))))
+             ((fx>= k 2) (cons src-rn (cons (reverse acc) ss))))
+           (and (fx>= k 2) (cons src-rn (cons (reverse acc) ss)))))
+        (_ (and (fx>= k 2) (cons src-rn (cons (reverse acc) ss)))))))
 
   ;; Match one `m`-way group of `SSet` updates on one accumulator `anm` across `splats[0..m-1]`.
   (def- parse-xcorr-grp ((v4-reg (fn (str) i64)) (align4 bool) (max-st i64) (max-co i64)
@@ -584,26 +559,22 @@
       -> (? (pair (pair i64 (pair ir/IExpr (pair i64 (pair (list str) bool)))) (list ir/Stmt)))
     (cond
       ((null splats)
-       (if (and (fx>= reg 0) (not (null inv)) (fx>= coff 0) (fx>= fused-opt 0))
-         (cons (cons reg (cons inv (cons coff (cons (reverse wrns) (fx= fused-opt 1))))) ss)
-         nil))
+       (and (fx>= reg 0) (not (null inv)) (fx>= coff 0) (fx>= fused-opt 0)
+            (cons (cons reg (cons inv (cons coff (cons (reverse wrns) (fx= fused-opt 1))))) ss)))
       ((null ss) nil)
       (t
        (let ((st (car ss)) (snm (car splats)))
-         (match st
-           ((ir/SSet a1 _)
-            (if (and (not (equal anm "")) (not (equal a1 anm))) nil
-              (if-some (gs (match-gemv-stmt v4-reg align4 max-st max-co vn snm st))
-                (if (or (not (fx= (GemvStep-stride gs) 4))
-                        (and (not (null inv)) (not (equal (GemvStep-inv gs) inv)))
-                        (and (fx>= coff 0) (not (fx= (GemvStep-coff gs) coff)))
-                        (and (fx>= fused-opt 0) (not (fx= (if (GemvStep-fused gs) 1 0) fused-opt))))
-                  nil
-                  (parse-xcorr-grp v4-reg align4 max-st max-co vn (cdr splats) (cdr ss) a1 (GemvStep-reg gs)
-                                   (GemvStep-inv gs) (GemvStep-coff gs) (if (GemvStep-fused gs) 1 0)
-                                   (cons (GemvStep-wrn gs) wrns)))
-                nil)))
-           (_ nil))))))
+         (when-match (ir/SSet a1 _) st
+           (if (and (not (equal anm "")) (not (equal a1 anm))) nil
+             (when-some (gs (match-gemv-stmt v4-reg align4 max-st max-co vn snm st))
+               (if (or (not (fx= (GemvStep-stride gs) 4))
+                       (and (not (null inv)) (not (equal (GemvStep-inv gs) inv)))
+                       (and (fx>= coff 0) (not (fx= (GemvStep-coff gs) coff)))
+                       (and (fx>= fused-opt 0) (not (fx= (if (GemvStep-fused gs) 1 0) fused-opt))))
+                 nil
+                 (parse-xcorr-grp v4-reg align4 max-st max-co vn (cdr splats) (cdr ss) a1 (GemvStep-reg gs)
+                                  (GemvStep-inv gs) (GemvStep-coff gs) (if (GemvStep-fused gs) 1 0)
+                                  (cons (GemvStep-wrn gs) wrns))))))))))
 
   ;; Parse consecutive `m`-way accumulator groups in a multi-splat xcorr loop.
   (def parse-xcorr-grps ((v4-reg (fn (str) i64)) (align4 bool) (max-st i64) (max-co i64)
@@ -612,10 +583,8 @@
                          (acc (list (pair i64 i64))))
       -> (? (pair ir/IExpr (pair (list str) (pair bool (list (pair i64 i64))))))
     (if (null ss)
-      (if (and (not (null inv)) (fx>= (len acc) 2))
-        (cons inv (cons wrns (cons (fx= fused-opt 1) (reverse acc))))
-        nil)
-      (if-some (gr (parse-xcorr-grp v4-reg align4 max-st max-co vn splats ss "" -1 nil -1 -1 nil))
+      (and (not (null inv)) (fx>= (len acc) 2) (cons inv (cons wrns (cons (fx= fused-opt 1) (reverse acc)))))
+      (when-some (gr (parse-xcorr-grp v4-reg align4 max-st max-co vn splats ss "" -1 nil -1 -1 nil))
         (let* ((info (car gr)) (rest (cdr gr))
                (r (car info)) (iv (car (cdr info))) (co (car (cdr (cdr info))))
                (ws (car (cdr (cdr (cdr info))))) (fu (if (cdr (cdr (cdr (cdr info)))) 1 0)))
@@ -624,8 +593,7 @@
                   (and (not (null wrns)) (not (equal ws wrns)))
                   (and (fx>= fused-opt 0) (not (fx= fu fused-opt))))
             nil
-            (parse-xcorr-grps v4-reg align4 max-st max-co vn splats rest iv ws fu (cons r seen) (cons (cons r co) acc))))
-        nil)))
+            (parse-xcorr-grps v4-reg align4 max-st max-co vn splats rest iv ws fu (cons r seen) (cons (cons r co) acc)))))))
 
   ;; Parse 4-phase aligned xcorr groups (`s0*y0, s1*y1, s2*y2, s3*y3` at `inv+4*vn+coff`).
   (def parse-xcorr4x4-groups ((v4-reg (fn (str) i64)) (align4 bool) (max-st i64) (max-co i64)
@@ -635,7 +603,7 @@
       -> (? (pair (list str) (list GemvStep)))
     (cond
       ((null ss)
-       (if (fx>= (len acc) 2) (cons (list y0 y1 y2 y3) (reverse acc)) nil))
+       (and (fx>= (len acc) 2) (cons (list y0 y1 y2 y3) (reverse acc))))
       ((or (null (cdr ss)) (null (cdr (cdr ss))) (null (cdr (cdr (cdr ss))))) nil)
       (t
        (let ((g0 (match-gemv-stmt v4-reg align4 max-st max-co vn s0 (nth 0 ss)))
@@ -666,13 +634,17 @@
 
   ;; True when every wire in `ws` is `(sc/WireIn _)`.
   (def ro-wires-in-p ((ws (list sc/Wire))) -> bool
-    (cond ((null ws) t) ((match (car ws) ((sc/WireIn _) t) (_ nil)) (ro-wires-in-p (cdr ws))) (t nil)))
+    (cond ((null ws) t) ((when-match (sc/WireIn _) (car ws) t) (ro-wires-in-p (cdr ws)))))
 
   ;; True when all `SKBlock` steps in `sts`/`sws` read only `WireIn` (no `WireOut` feedback).
   (def- ro-all-blk-wire-in-p ((sts (list ir/Step)) (sws (list (list sc/Wire)))) -> bool
-    (if (null sts) t
-      (and (match (ir/step-kind (car sts)) ((ir/SKBlock _) (ro-wires-in-p (car sws))) (_ t))
-           (ro-all-blk-wire-in-p (cdr sts) (cdr sws)))))
+    (if (null sts)
+      t
+      (and
+        (if-match (ir/SKBlock _) (ir/step-kind (car sts))
+          (ro-wires-in-p (car sws))
+          t)
+        (ro-all-blk-wire-in-p (cdr sts) (cdr sws)))))
 
   ;; Find the index of the sole `SKFrame` step in `sts`, or `-1`.
   (def- ro-find-sole-frame ((sts (list ir/Step)) (si i64) (found i64)) -> i64
@@ -687,17 +659,16 @@
     (cond
       ((fx>= c co) (null ows))
       ((null ows) nil)
-      (t (match (car ows)
-           ((sc/WireOut si pt) (and (fx= si fsi) (fx= pt c) (ro-direct-outs-p (cdr ows) fsi (fx+ c 1) co)))
-           (_ nil)))))
+      (t (when-match (sc/WireOut si pt) (car ows)
+           (and (fx= si fsi) (fx= pt c) (ro-direct-outs-p (cdr ows) fsi (fx+ c 1) co))))))
 
   ;; True when input wires connect in order to all input channels.
   (def- direct-inputs-p ((ws (list sc/Wire)) (ch i64) (ci i64)) -> bool
     (cond
       ((null ws) (fx= ch ci))
-      (t (match (car ws)
-           ((sc/WireIn c) (and (fx= c ch) (direct-inputs-p (cdr ws) (fx+ ch 1) ci)))
-           (_ nil)))))
+      (t
+       (when-match (sc/WireIn c) (car ws)
+         (and (fx= c ch) (direct-inputs-p (cdr ws) (fx+ ch 1) ci))))))
 
   ;; Backward branches emitted for cascade channels `cs`: 6 per lockstep pair, 4 per widened channel, else 2.
   (def cas-chans-loops ((hoist (list ir/Stmt)) (cs (list opt/CascadeChan)) (acc i64)) -> i64
@@ -723,16 +694,15 @@
            (sts (ir/kernel-steps k))
            (ci (ir/kernel-chans-in k))
            (co (ir/kernel-chans-out k)))
-      (if (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
-               (null (sc/program-delays p)) (null (sc/program-banks p))
-               (equal (ir/step-kind (car sts)) (ir/SKFrame))
-               (ro-direct-outs-p (sc/program-out-wires p) 0 0 co))
-        (let* ((sp (if budgeted (car (opt/step-split-licm-budget k (car sts) 512))
-                               (opt/step-split-licm k (car sts))))
-               (pl (opt/step-match-sfor-interchange k co (car sp) (cdr sp))))
-          (if (or (null pl) (and (fx>= max-flush 0) (fx> (len (opt/sfi-vg-flush pl)) max-flush)))
-            nil (cons (car sp) pl)))
-        nil)))
+      (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
+           (null (sc/program-delays p)) (null (sc/program-banks p))
+           (equal (ir/step-kind (car sts)) (ir/SKFrame))
+           (ro-direct-outs-p (sc/program-out-wires p) 0 0 co)
+           (let* ((sp (if budgeted (car (opt/step-split-licm-budget k (car sts) 512))
+                                  (opt/step-split-licm k (car sts))))
+                  (pl (opt/step-match-sfor-interchange k co (car sp) (cdr sp))))
+             (if (or (null pl) (and (fx>= max-flush 0) (fx> (len (opt/sfi-vg-flush pl)) max-flush)))
+               nil (cons (car sp) pl))))))
 
   ;; Match the single-frame cascade eligible for stage interchange in all backends.
   (def match-single-frame-cascade ((p sc/Program)) -> (? opt/CascadePlan)
@@ -742,32 +712,35 @@
            (co (ir/kernel-chans-out k))
            (xb (sc/step-xf-bank p 0))
            (xf-id (if (null xb) -1 (sc/bankspec-id xb))))
-      (if (and (fx= (len sts) 1) (fx>= ci 1) (fx>= co 1)
-               (null (sc/program-delays p))
-               (other-banks-noxf-p (sc/program-banks p) xf-id)
-               (equal (ir/step-kind (car sts)) (ir/SKFrame))
-               (direct-inputs-p (car (sc/program-step-wires p)) 0 ci)
-               (ro-direct-outs-p (sc/program-out-wires p) 0 0 co))
-        (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts)))
-        nil)))
+      (and (fx= (len sts) 1) (fx>= ci 1) (fx>= co 1)
+           (null (sc/program-delays p))
+           (other-banks-noxf-p (sc/program-banks p) xf-id)
+           (equal (ir/step-kind (car sts)) (ir/SKFrame))
+           (direct-inputs-p (car (sc/program-step-wires p)) 0 ci)
+           (ro-direct-outs-p (sc/program-out-wires p) 0 0 co)
+           (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts))))))
 
   ;; True when any statement in `ss` writes `rn` at a non-const index, non-TI32 type, or out-of-`[0, bsz)` value.
   (def- ro-stmts-bad-cursor-p ((ss (list ir/Stmt)) (rn str) (idx-off i64) (bsz i64)) -> bool
-    (if (null ss) nil
-      (let ((hit (match (car ss)
-                   ((ir/SStore ty srn ix val)
-                    (cond
-                      ((not (equal srn rn)) nil)
-                      ((not (equal ty (ir/TI32))) t)
-                      (t (match ix
-                           ((ir/IConst off)
-                            (if (not (fx= off idx-off)) nil
-                              (match val ((ir/XInt _ c) (or (not (fixnump c)) (fx< c 0) (fx>= c bsz))) (_ t))))
-                           (_ t)))))
-                   ((ir/SIf _ th el)
-                    (or (ro-stmts-bad-cursor-p th rn idx-off bsz) (ro-stmts-bad-cursor-p el rn idx-off bsz)))
-                   ((or (ir/SFor _ _ body) (ir/SLoopExit _ _ _ body)) (ro-stmts-bad-cursor-p body rn idx-off bsz))
-                   (_ nil))))
+    (if (null ss)
+      nil
+      (let ((hit
+              (match (car ss)
+                ((ir/SStore ty srn ix val)
+                  (cond
+                    ((not (equal srn rn)) nil)
+                    ((not (equal ty (ir/TI32))) t)
+                    (t
+                     (if-match (ir/IConst off) ix
+                       (and (fx= off idx-off)
+                         (if-match (ir/XInt _ c) val
+                           (or (not (fixnump c)) (fx< c 0) (fx>= c bsz))
+                           t))
+                       t))))
+                ((ir/SIf _ th el)
+                 (or (ro-stmts-bad-cursor-p th rn idx-off bsz) (ro-stmts-bad-cursor-p el rn idx-off bsz)))
+                ((or (ir/SFor _ _ body) (ir/SLoopExit _ _ _ body)) (ro-stmts-bad-cursor-p body rn idx-off bsz))
+                (_ nil))))
         (or hit (ro-stmts-bad-cursor-p (cdr ss) rn idx-off bsz)))))
 
   ;; True when any step other than `fsi` can write an out-of-`[0, bsz)` value into `rn[idx-off]`.
@@ -784,10 +757,11 @@
 
   ;; Split leading `SOut` statements from trailing cursor-update statements.
   (def- ro-split-souts ((ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) (list ir/Stmt))
-    (if (null ss) (cons (reverse acc) nil)
-      (match (car ss)
-        ((ir/SOut _ _) (ro-split-souts (cdr ss) (cons (car ss) acc)))
-        (_ (cons (reverse acc) ss)))))
+    (if (null ss)
+      (cons (reverse acc) nil)
+      (if-match (ir/SOut _ _) (car ss)
+        (ro-split-souts (cdr ss) (cons (car ss) acc))
+        (cons (reverse acc) ss))))
 
   ;; Backend-agnostic readout channel descriptor (`is-ring = t`: ring slice; `nil`: constant word).
   (struct RoChan (is-ring bool) (ch i64) (rn str) (off i64))
@@ -801,71 +775,53 @@
     (match e
       ((ir/XLoad (ir/TF32) rn (ir/IConst off))
        (if (equal rn io-out) nil
-         (if-some (r (ir/kernel-find-region k rn))
-           (if (and (equal (ir/region-elem r) (ir/EF32)) (not (equal (ir/region-kind r) (ir/KConst)))
-                    (fx>= off 0) (fx< off (ir/region-count r)))
-             (make-RoChan nil ch rn off) nil)
-           nil)))
+         (when-some (r (ir/kernel-find-region k rn))
+           (and (equal (ir/region-elem r) (ir/EF32)) (not (equal (ir/region-kind r) (ir/KConst)))
+                (fx>= off 0) (fx< off (ir/region-count r)) (make-RoChan nil ch rn off)))))
       ((ir/XLoad (ir/TF32) rn (ir/IClamp lo hi (ir/IVar v)))
        (if (or (equal rn io-out) mask-p (not (fx= lo 0)) (not (fx= hi (fx- blk-sz 1))) (not (equal v ri-v))) nil
-         (if-some (r (ir/kernel-find-region k rn))
-           (if (and (equal (ir/region-elem r) (ir/EF32)) (not (equal (ir/region-kind r) (ir/KConst)))
-                    (fx>= (ir/region-count r) blk-sz))
-             (make-RoChan t ch rn 0) nil)
-           nil)))
+         (when-some (r (ir/kernel-find-region k rn))
+           (and (equal (ir/region-elem r) (ir/EF32)) (not (equal (ir/region-kind r) (ir/KConst)))
+                (fx>= (ir/region-count r) blk-sz) (make-RoChan t ch rn 0)))))
       ((ir/XLoad (ir/TF32) rn (ir/IMask bits (ir/IVar v)))
        (if (or (equal rn io-out) (not mask-p) (not (equal v ri-v)) (not (fx= (fxshl 1 bits) blk-sz))) nil
-         (if-some (r (ir/kernel-find-region k rn))
-           (if (and (equal (ir/region-elem r) (ir/EF32)) (not (equal (ir/region-kind r) (ir/KConst)))
-                    (fx>= (ir/region-count r) blk-sz))
-             (make-RoChan t ch rn 0) nil)
-           nil)))
+         (when-some (r (ir/kernel-find-region k rn))
+           (and (equal (ir/region-elem r) (ir/EF32)) (not (equal (ir/region-kind r) (ir/KConst)))
+                (fx>= (ir/region-count r) blk-sz) (make-RoChan t ch rn 0)))))
       (_ nil)))
 
   ;; Match list of `SOut` statements against `ro-match-out-expr`, verifying ports `0..co-1` in order.
   (def- ro-match-souts ((k ir/Kernel) (io-out str) (ri-v str) (blk-sz i64) (mask-p bool)
                        (ss (list ir/Stmt)) (c i64) (co i64) (acc (list RoChan))) -> (? (list RoChan))
     (cond
-      ((fx>= c co) (if (null ss) (reverse acc) nil))
+      ((fx>= c co) (and (null ss) (reverse acc)))
       ((null ss) nil)
-      (t (match (car ss)
-           ((ir/SOut pt e)
-            (if (not (fx= pt c)) nil
-              (if-some (rc (ro-match-out-expr k io-out ri-v blk-sz mask-p e c))
-                (ro-match-souts k io-out ri-v blk-sz mask-p (cdr ss) (fx+ c 1) co (cons rc acc))
-                nil)))
-           (_ nil)))))
+      (t (when-match (ir/SOut pt e) (car ss)
+           (and (fx= pt c)
+                (when-some (rc (ro-match-out-expr k io-out ri-v blk-sz mask-p e c))
+                  (ro-match-souts k io-out ri-v blk-sz mask-p (cdr ss) (fx+ c 1) co (cons rc acc))))))))
 
   ;; Match ring cursor update tail (`clamp+select` or `bitmask`), returning `(blk-sz . mask-p)` or `nil`.
   (def- ro-match-tail ((ri-v str) (idx-rn str) (idx-off i64) (tail (list ir/Stmt))) -> (? (pair i64 bool))
     (cond
       ((fx= (len tail) 2)
-       (match (car tail)
-         ((ir/SLet rn-v (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar v0) (ir/XInt (ir/TI32) 1)))
-          (if (not (equal v0 ri-v)) nil
-            (match (car (cdr tail))
-              ((ir/SStore (ir/TI32) srn (ir/IConst soff)
-                 (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar v1) (ir/XInt (ir/TI32) bsz))
-                             (ir/XVar v2) (ir/XInt (ir/TI32) 0)))
-               (if (and (equal srn idx-rn) (fx= soff idx-off) (equal v1 rn-v) (equal v2 rn-v)
-                        (fixnump bsz) (fx>= bsz 1))
-                 (cons bsz nil) nil))
-              (_ nil))))
-         (_ nil)))
+       (when-match (ir/SLet rn-v (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar v0) (ir/XInt (ir/TI32) 1)))
+                   (car tail)
+         (and (equal v0 ri-v)
+              (when-match (ir/SStore (ir/TI32) srn (ir/IConst soff)
+                            (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar v1) (ir/XInt (ir/TI32) bsz))
+                                        (ir/XVar v2) (ir/XInt (ir/TI32) 0))) (car (cdr tail))
+                (and (equal srn idx-rn) (fx= soff idx-off) (equal v1 rn-v) (equal v2 rn-v)
+                     (fixnump bsz) (fx>= bsz 1) (cons bsz nil))))))
       ((fx= (len tail) 1)
-       (match (car tail)
-         ((ir/SStore (ir/TI32) srn (ir/IConst soff)
-            (ir/XIBin (ir/IAnd) (ir/TI32)
-                      (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar v0) (ir/XInt (ir/TI32) 1))
-                      (ir/XInt (ir/TI32) msk)))
-          (if (fixnump msk)
-            (let ((bsz (fx+ msk 1)))
-              (if (and (equal srn idx-rn) (fx= soff idx-off) (equal v0 ri-v)
-                       (fx>= bsz 2) (fx= (fxand bsz msk) 0))
-                (cons bsz t) nil))
-            nil))
-         (_ nil)))
-      (t nil)))
+       (when-match (ir/SStore (ir/TI32) srn (ir/IConst soff)
+                     (ir/XIBin (ir/IAnd) (ir/TI32)
+                               (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar v0) (ir/XInt (ir/TI32) 1))
+                               (ir/XInt (ir/TI32) msk))) (car tail)
+         (and (fixnump msk)
+              (let ((bsz (fx+ msk 1)))
+                (and (equal srn idx-rn) (fx= soff idx-off) (equal v0 ri-v)
+                     (fx>= bsz 2) (fx= (fxand bsz msk) 0) (cons bsz t))))))))
 
   ;; True when any channel in `cs` has `is-ring = t`.
   (def- ro-any-ring-p ((cs (list RoChan))) -> bool
@@ -885,29 +841,27 @@
               (not (ro-direct-outs-p (sc/program-out-wires p) fsi 0 co)))
         nil
         (let ((body (ir/step-body (nth fsi sts))))
-          (if (null body) nil
+          (if (null body)
+            nil
             (match (car body)
               ((ir/SOut _ _)
-               (if-some (cs (ro-match-souts k io-out "" 0 nil body 0 co nil))
-                 (make-RoPlan "" 0 0 nil cs) nil))
+                (when-some
+                  (cs (ro-match-souts k io-out "" 0 nil body 0 co nil))
+                  (make-RoPlan "" 0 0 nil cs)))
               ((ir/SLet ri-v (ir/TI32) (ir/XLoad (ir/TI32) idx-rn (ir/IConst idx-off)))
-               (if-some (irg (ir/kernel-find-region k idx-rn))
+               (when-some (irg (ir/kernel-find-region k idx-rn))
                  (if (or (not (equal (ir/region-elem irg) (ir/EI32)))
                          (equal (ir/region-kind irg) (ir/KConst))
                          (fx< idx-off 0) (fx>= idx-off (ir/region-count irg)))
                    nil
                    (let ((sp (ro-split-souts (cdr body) nil)))
-                     (if-some (tm (ro-match-tail ri-v idx-rn idx-off (cdr sp)))
+                     (when-some (tm (ro-match-tail ri-v idx-rn idx-off (cdr sp)))
                        (if (and (not (cdr tm))
                                 (or (and req-node-owned (not (ir/rkind-node-owned-p (ir/region-kind irg))))
                                     (ro-other-step-bad-cursor-p sts fsi 0 idx-rn idx-off (car tm))
                                     (ro-has-reset-p (sc/program-resets p) idx-rn)))
                          nil
-                         (if-some (cs (ro-match-souts k io-out ri-v (car tm) (cdr tm) (car sp) 0 co nil))
-                           (if (or (not req-ring) (ro-any-ring-p cs))
-                             (make-RoPlan idx-rn idx-off (car tm) (cdr tm) cs)
-                             nil)
-                           nil))
-                       nil)))
-                 nil))
+                         (when-some (cs (ro-match-souts k io-out ri-v (car tm) (cdr tm) (car sp) 0 co nil))
+                           (and (or (not req-ring) (ro-any-ring-p cs))
+                                (make-RoPlan idx-rn idx-off (car tm) (cdr tm) cs)))))))))
               (_ nil))))))))
