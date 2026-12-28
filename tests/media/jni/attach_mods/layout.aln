@@ -25,5 +25,5 @@
   ;; Stops the program when a step of the test itself fails.
   (def must ((ok bool) (what str)) -> i64 (if ok 0 (error (cat "attach_driver: " what))))
 
-  ;; JNI functions. Each counts its call. Every slot without a function of its own gets jni-other, which returns NULL.
+  ;; Adds one to the count of JNI calls in the state block.
   (def count! ((b int)) -> i64 !ffi (progn (ffi-write-i64 b (o-calls) (fx+ (ffi-read-i64-fx b (o-calls)) 1)) 0)))

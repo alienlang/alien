@@ -32,18 +32,26 @@
   (def- canonical-decimal ((s str)) -> i64
     (if (or (fx= (len s) 0) (and (fx> (len s) 1) (fx= (byte s 0) 48))) -1 (decimal-value s 0 0)))
 
-  ;; The raw last line of out when out ends with exactly that line and a newline, else "". Unlike
-  ;; terminal-record this strips no quotes, because the pool record never carries any.
+  ;; Number of lines of out from pos that start with MEDIA_UNIT_RESULT.
+  (def- count-terminals ((out str) (pos i64) (n i64)) -> i64
+    (let ((hit (string-find out "MEDIA_UNIT_RESULT" pos)))
+      (if (fx< hit 0) n
+        (count-terminals out (fx+ hit 17) (if (or (fx= hit 0) (fx= (byte out (fx- hit 1)) 10)) (fx+ n 1) n)))))
+
+  ;; The raw last line of out when out ends with exactly that line and a newline and holds exactly one
+  ;; MEDIA_UNIT_RESULT line, else "". Unlike terminal-record this strips no quotes, because the pool
+  ;; record never carries any.
   (def- raw-terminal ((out str)) -> str
-    (if (or (fx= (len out) 0) (not (fx= (byte out (fx- (len out) 1)) 10)))
+    (if (or (fx= (len out) 0) (not (fx= (byte out (fx- (len out) 1)) 10)) (not (fx= (count-terminals out 0 0) 1)))
       ""
       (let ((nl (last-byte out 10 (fx- (len out) 2)))) (sub out (fx+ nl 1) (fx- (len out) 1)))))
 
   ;; (failures skips) of a unit child whose exit code and record agree exactly: the last stdout line is
   ;; byte-for-byte "MEDIA_UNIT_RESULT <name> <fails> <skips>" with single spaces and canonical decimals,
-  ;; exit is 0 exactly when fails is 0 (and 1 otherwise, so a crash or timeout never passes as a clean
-  ;; failure report), and the reported skips never exceed the [SKIP] lines actually printed. The parent
-  ;; counts the printed skips, so a unit can neither invent nor hide one. Anything else is (-1 printed).
+  ;; no other stdout line starts with MEDIA_UNIT_RESULT, exit is 0 exactly when fails is 0 (and 1
+  ;; otherwise, so a crash or timeout never passes as a clean failure report), and the reported skips
+  ;; never exceed the [SKIP] lines actually printed. The parent counts the printed skips, so a unit can
+  ;; neither invent nor hide one. Anything else is (-1 printed).
   (def unit-verdict ((r any) (name str)) -> (list i64)
     (let* ((line (raw-terminal (at r 2)))
            (pre (cat "MEDIA_UNIT_RESULT " name " "))

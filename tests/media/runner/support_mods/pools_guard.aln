@@ -9,9 +9,10 @@
 
   ;; True when every pool judge guard rejects the child or inventory it exists for: a nonzero exit that
   ;; is not the clean failure exit, a wrong unit name, a crash confused with exit 0 (and a failure
-  ;; report confused with success), an inventory that drops, repeats or invents a unit, and a missing
-  ;; result line or missing pool result. Exact-spelling cases ride along because the record is
-  ;; machine-written. The runner self-check calls this, so removing a guard fails every run.
+  ;; report confused with success), an inventory that drops, repeats or invents a unit, a missing or
+  ;; repeated result line, a missing pool result, and a stage width below 1. Exact-spelling cases ride
+  ;; along because the record is machine-written. The runner self-check calls this, so removing a guard
+  ;; fails every run.
   (def pool-guard-ok? () -> bool (!io !fs-ro !exec !actors !try)
     (let ((ok (vec "u" 0 "[PASS] x\n[SKIP] y\nMEDIA_UNIT_RESULT u 0 1\n" ""))
           (bad (list (vec "u" 2 "MEDIA_UNIT_RESULT u 0 0\n" "")
@@ -25,7 +26,10 @@
                      (vec "u" 0 "MEDIA_UNIT_RESULT u 00 0\n" "")
                      (vec "u" 0 "MEDIA_UNIT_RESULT u 0 0 \n" "")
                      (vec "u" 0 "MEDIA_UNIT_RESULT u 0 1\n" "")
-                     (vec "u" 0 "MEDIA_UNIT_RESULT u 0 0" ""))))
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 0 0" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 0 0\nMEDIA_UNIT_RESULT u 0 0\n" "")
+                     (vec "u" 0 "[PASS] x\nMEDIA_UNIT_RESULT u 1 0\n\nMEDIA_UNIT_RESULT u 0 0\n" "")))
+          (u-spec (vec "u" (list "sh" "-c" "printf '\\nMEDIA_UNIT_RESULT u 0 0\\n'") nil "." 60)))
       (and (equal (unit-verdict ok "u") (list 0 1))
            (equal (unit-verdict (vec "u" 1 "[SKIP] y\nMEDIA_UNIT_RESULT u 2 0\n" "") "u") (list 2 1))
            (all-rejected? bad)
@@ -45,7 +49,10 @@
            (fx> (nth 0 (collect-units* (list (vec "u" 1 "MEDIA_UNIT_RESULT u 2 0\n" "")) (list "u") 0 0 nil)) 0)
            (fx> (nth 0 (collect-units* (list (vec "u" 0 "MEDIA_UNIT_RESULT v 0 0\n" "")) (list "u") 0 0 nil)) 0)
            (fx> (nth 0 (collect-units* (list (vec "v" 0 "MEDIA_UNIT_RESULT v 0 0\n" "")) (list "u") 0 0 nil)) 0)
-           (fx> (nth 0 (run-unit-stages* "self-check" (list "u") (list (vec 1 (list (vec "u" (list "sh" "-c" "printf '\\nMEDIA_UNIT_RESULT u 0 0\\n'") nil "." 60) (vec "v" (list "true") nil "." 60)))) nil)) 0))))
+           (fx> (nth 0 (run-unit-stages* "self-check" (list "u") (list (vec 1 (list u-spec (vec "v" (list "true") nil "." 60)))) nil)) 0)
+           ;; The same clean unit passes at width 1, so only the width can reject it at width 0.
+           (equal (run-unit-stages* "self-check" (list "u") (list (vec 1 (list u-spec))) nil) (list 0 0))
+           (equal (run-unit-stages* "self-check" (list "u") (list (vec 0 (list u-spec))) nil) (list 1 0)))))
 
   ;; True when the unit judge rejects every child in rs.
   (def- all-rejected? ((rs (list any))) -> bool

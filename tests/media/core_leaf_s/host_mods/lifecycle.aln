@@ -29,6 +29,10 @@
         (progn (print "[OK] core_leaf_s_test (teardown runs after a clean startup and not after a failed one)") 0)
         (progn (print-err (cat "[FAIL] teardown after failed startup rc=" (str (at failed 0)) ":\n" (at failed 1) (at failed 2))) -1))))
 
+  ;; The exact line the driver prints after visiting every world. A smaller count means that some mix of callers was left
+  ;; out, so update it only after a deliberate change of the mixes, the plans or the leaf.
+  (def- lifecycle-record () -> str "SDK_LIFECYCLE_OK worlds=52984")
+
   ;; Explore every schedule of the worker lifecycle against this leaf object.
   (def check-lifecycle ((alien str) (cc str) (root str) (wd str) (tgt str) (obj str)) -> i64 (!io !exec)
     (let* ((o (sh/path-join wd "sdk_lifecycle_driver.o")) (bin (sh/path-join wd "sdk_lifecycle_driver"))
@@ -37,6 +41,6 @@
                                  "--out-obj" o) ""))
            (c (if (fx= (at b 0) 0) (sh/exec-cmd (list cc o obj "-lm" "-lpthread" "-o" bin) "") b))
            (e (if (fx= (at c 0) 0) (sh/exec-cmd (list bin) "") c)))
-      (if (and (fx= (at e 0) 0) (s/starts-with (at e 1) "SDK_LIFECYCLE_OK worlds="))
+      (if (and (fx= (at e 0) 0) (equal (at e 1) (cat (lifecycle-record) "\n")))
         (progn (print (cat "[OK] core_leaf_s_test (every lifecycle schedule: " (s/trim (at e 1)) ")")) 0)
-        (progn (print-err (cat "[FAIL] sdk_lifecycle_driver:\n" (at e 1) (at e 2))) -1)))))
+        (progn (print-err (cat "[FAIL] sdk_lifecycle_driver rc=" (str (at e 0)) ": expected " (lifecycle-record) ", actual:\n" (at e 1) (at e 2))) -1)))))
