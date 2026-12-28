@@ -1,0 +1,168 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_events.aln -- CLAP events, event lists, and process blocks in foreign memory.
+
+(module plugin_shim.plugin_shim_driver_events
+  (import plugin_shim.plugin_shim_driver_clap_native :only (b-clap-destroy s-clap-create s-clap-flush s-clap-init s-clap-pcount s-clap-pid s-clap-process))
+  (export mk-note proc-new proc-outs proc-events b-clap-proc-audio b-clap-proc-evs b-clap-pause-race b-clap-flush1 b-clap-create b-clap-pinfo)
+
+  ;; ---- CLAP events, event lists, and process blocks in foreign memory (LP64 CLAP v1.2 ABI) ----
+
+  ;; Fill a 40-byte `clap_event_note_t` at `e` (core space, port 0).
+  (def mk-note ((e int) (ty i64) (t i64) (nid i64) (ch i64) (key i64) (vel f64)) -> i64 !ffi
+    (ffi-write-i32 e 0 40) (ffi-write-i32 e 4 t) (ffi-write-u16 e 8 0) (ffi-write-u16 e 10 ty)
+    (ffi-write-i32 e 16 nid) (ffi-write-u16 e 20 0) (ffi-write-u16 e 22 (fxand ch 65535))
+    (ffi-write-u16 e 24 (fxand key 65535)) (ffi-write-f64 e 32 vel)
+    0)
+
+  ;; Fill a 56-byte `clap_event_param_value_t` at `e` (cookie NULL, note_id/port/channel/key = -1).
+  (def- mk-param ((e int) (t i64) (pid i64) (val f64)) -> i64 !ffi
+    (ffi-write-i32 e 0 56) (ffi-write-i32 e 4 t) (ffi-write-u16 e 8 0) (ffi-write-u16 e 10 5)
+    (ffi-write-i32 e 16 pid) (ffi-write-ptr e 24 (ffi-null-ptr)) (ffi-write-i32 e 32 -1)
+    (ffi-write-u16 e 36 65535) (ffi-write-u16 e 38 65535) (ffi-write-u16 e 40 65535) (ffi-write-f64 e 48 val)
+    0)
+
+  ;; Allocate a zeroed process block: clap_process_t @0, in buffer @64, out buffer @96, in/out/f64 channel
+  ;; pointer pairs @128/@144/@160, clap_input_events_t @176, `{items, count}` list @200, two 64-double planes @224.
+  (def proc-new () -> int !ffi (c-calloc 1 1248))
+
+  ;; Wire 2-channel f32 outputs `ol`/`or-b` and `nf` frames into process block `pb`.
+  (def proc-outs ((pb int) (nf i64) (ol int) (or-b int)) -> i64 !ffi
+    (ffi-write-i32 pb 8 nf)
+    (ffi-write-ptr pb 144 ol) (ffi-write-ptr pb 152 or-b)
+    (ffi-write-ptr pb 96 (ffi-ptr-add pb 144)) (ffi-write-i32 pb 112 2)
+    (ffi-write-ptr pb 32 (ffi-ptr-add pb 96)) (ffi-write-i32 pb 44 1)
+    0)
+
+  ;; Attach `n` event header pointers `items` to process block `pb` through the bridge RT event-list callbacks.
+  (def proc-events ((pb int) (items int) (n i64)) -> i64 !ffi
+    (ffi-write-ptr pb 200 items) (ffi-write-i32 pb 208 n)
+    (ffi-write-ptr pb 176 (ffi-ptr-add pb 200)) (s-ev-bind (ffi-ptr-add pb 176))
+    (ffi-write-ptr pb 48 (ffi-ptr-add pb 176))
+    0)
+
+  ;; Process `nf` frames with optional stereo input, in-place aliasing, constant-mask I/O, and data64-only buffers.
+  (def b-clap-proc-audio ((p int) (nf i64) (il int) (ir int) (ol int) (or-b int) (cm int) (f64p i64)) -> i64 !ffi
+    (let ((pb (proc-new)))
+      (if (= pb 0) -98 (proc-audio-on p pb nf il ir ol or-b cm f64p))))
+
+  ;; Fill process block `pb` for `b-clap-proc-audio`, run it, write back the constant mask, and free `pb`.
+  (def- proc-audio-on ((p int) (pb int) (nf i64) (il int) (ir int) (ol int) (or-b int) (cm int) (f64p i64)) -> i64 !ffi
+    (progn
+      (proc-outs pb nf ol or-b)
+      (ffi-write-ptr pb 128 il) (ffi-write-ptr pb 136 ir)
+      (ffi-write-ptr pb 160 (ffi-ptr-add pb 224)) (ffi-write-ptr pb 168 (ffi-ptr-add pb 736))
+      (if (fx= f64p 1)
+        (progn (ffi-write-ptr pb 96 (ffi-null-ptr)) (ffi-write-ptr pb 104 (ffi-ptr-add pb 160)) (ffi-write-ptr pb 72 (ffi-ptr-add pb 160)))
+        (ffi-write-ptr pb 64 (ffi-ptr-add pb 128)))
+      (ffi-write-i32 pb 80 2)
+      (if (not (= cm 0)) (ffi-write-u64 pb 120 (ffi-read-u64 cm 0)))
+      (if (and (not (= il 0)) (not (= ir 0)))
+        (progn (ffi-write-ptr pb 24 (if (and (= il ol) (= ir or-b)) (ffi-ptr-add pb 96) (ffi-ptr-add pb 64)))
+               (ffi-write-i32 pb 40 1)))
+      (let ((st (s-clap-process p pb)))
+        (if (not (= cm 0)) (ffi-write-u64 cm 0 (ffi-read-u64 pb 120)))
+        (c-free pb)
+        st)))
+
+  ;; Number of event headers for `b-clap-proc-evs` kind (1 note, 2 auto, 3 note batch, 4 auto + tail, 5 note pair).
+  (def- evs-count ((kind i64) (cnt i64)) -> i64
+    (cond
+      ((fx= kind 1) 1)
+      ((fx= kind 2) cnt)
+      ((fx= kind 3) (if (fx> cnt 16) 16 cnt))
+      ((fx= kind 4) (fx+ cnt 1))
+      ((fx= kind 5) 2)
+      (t 0)))
+
+  ;; Fill `cnt` PARAM_VALUE headers: distinct ramped events (time i % 128) up to 300, else one shared 0.8 event.
+  (def- fill-params ((e int) (items int) (i i64) (cnt i64) (pid i64)) -> i64 !ffi
+    (if (fx>= i cnt)
+      0
+      (let ((ev (if (fx<= cnt 300) (ffi-ptr-add e (fx* 56 i)) e)))
+        (cond
+          ((fx<= cnt 300) (mk-param ev (mod i 128) pid (f64+ 0.25 (f64* 0.001 (f64 (mod i 50))))))
+          ((fx= i 0) (mk-param ev 0 pid 0.8))
+          (t 0))
+        (ffi-write-ptr items (fx* 8 i) ev)
+        (fill-params e items (fx+ i 1) cnt pid))))
+
+  ;; Fill `n` NOTE_ON headers with ids `nid + i` and keys `36 + ((key + i) % 48)` (or `key`, `key + 4` when `pair`).
+  (def- fill-note-ons ((e int) (items int) (i i64) (n i64) (nid i64) (key i64) (vel f64) (pair bool)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((ev (ffi-ptr-add e (fx* 40 i))))
+        (mk-note ev 0 0 (fx+ nid i) 0 (if pair (fx+ key (fx* 4 i)) (fx+ 36 (mod (fx+ key i) 48))) vel)
+        (ffi-write-ptr items (fx* 8 i) ev)
+        (fill-note-ons e items (fx+ i 1) n nid key vel pair))))
+
+  ;; Process one 128-frame stereo synth block with an event batch of `kind` (0 = no events).
+  (def b-clap-proc-evs ((p int) (ol int) (or-b int) (kind i64) (cnt i64) (nty i64) (nid i64) (key i64) (vel f64) (pid i64))
+    -> i64 !ffi
+    (let* ((pb (proc-new))
+           (n (evs-count kind cnt))
+           (np (if (fx<= cnt 300) cnt 1))
+           (e (c-calloc 1 (fx+ (fx* 56 np) (fx* 40 (fx+ n 1)))))
+           (items (c-calloc (fx+ n 1) 8))
+           (tail (if (= e 0) 0 (ffi-ptr-add e (fx* 56 np)))))
+      (if (or (= pb 0) (= e 0) (= items 0))
+        (progn (c-free items) (c-free e) (c-free pb) -98)
+        (proc-evs-on p pb e items tail ol or-b kind cnt n nty nid key vel pid))))
+
+  ;; Fill events of `kind` into `e`/`items`, attach them to `pb`, run one process call, and free all three blocks.
+  (def- proc-evs-on ((p int) (pb int) (e int) (items int) (tail int) (ol int) (or-b int) (kind i64) (cnt i64) (n i64)
+                     (nty i64) (nid i64) (key i64) (vel f64) (pid i64)) -> i64 !ffi
+    (progn
+      (proc-outs pb 128 ol or-b)
+      (cond
+        ((fx= kind 1) (progn (mk-note e nty 0 nid 0 key vel) (ffi-write-ptr items 0 e)))
+        ((fx= kind 3) (fill-note-ons e items 0 n nid key vel nil))
+        ((fx= kind 5) (fill-note-ons e items 0 2 nid key vel t))
+        ((or (fx= kind 2) (fx= kind 4))
+         (progn
+           (fill-params e items 0 cnt pid)
+           (mk-note tail nty (if (fx<= cnt 300) 64 0) nid 0 key 0.0)
+           (if (fx= kind 4) (ffi-write-ptr items (fx* 8 cnt) tail))))
+        (t 0))
+      (if (fx> n 0) (proc-events pb items n))
+      (let ((st (s-clap-process p pb)))
+        (c-free items) (c-free e) (c-free pb)
+        st)))
+
+  ;; Run the paused load-before-enter race over a 128-frame output-only process block.
+  (def b-clap-pause-race ((p int)) -> i64 !ffi
+    (let* ((pb (proc-new))
+           (ol (c-calloc 128 4))
+           (or-b (c-calloc 128 4))
+           (st (if (or (= pb 0) (= ol 0) (= or-b 0)) -1 (progn (proc-outs pb 128 ol or-b) (s-clap-pause-race p pb)))))
+      (c-free or-b)
+      (c-free ol)
+      (c-free pb)
+      st))
+
+  ;; Flush one PARAM_VALUE event through `clap_plugin_params::flush`.
+  (def b-clap-flush1 ((p int) (pid i64) (val f64)) -> i64 !ffi
+    (let ((pb (proc-new)))
+      (if (= pb 0)
+        -98
+        (progn
+          (mk-param (ffi-ptr-add pb 224) 0 pid val)
+          (ffi-write-ptr pb 0 (ffi-ptr-add pb 224))
+          (proc-events pb pb 1)
+          (s-clap-flush p (ffi-ptr-add pb 176))
+          (c-free pb)
+          0))))
+
+  ;; Create + init a CLAP plugin by descriptor id from an opened `.so` (destroying it if init fails).
+  (def b-clap-create ((h int) (id (? str))) -> int !ffi
+    (let ((p (if (null id) 0 (s-clap-create h id))))
+      (cond
+        ((= p 0) 0)
+        ((fx= (s-clap-init p) 1) p)
+        (t (progn (b-clap-destroy p) 0)))))
+
+  ;; Write parameter count to `cp` and the descriptor id of `slot` to `idp`; returns 1 on success.
+  (def b-clap-pinfo ((p int) (slot i64) (cp int) (idp int)) -> i64 !ffi
+    (let ((id (s-clap-pid p slot)))
+      (ffi-write-i32 cp 0 (s-clap-pcount p))
+      (if (fx< id 0) 0 (progn (ffi-write-i32 idp 0 id) 1))))
+
+)

@@ -1,0 +1,125 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_atomic_cases.aln -- CLAP atomic multi-parameter note batching over the real adapter and synth.
+
+(module plugin_shim.plugin_shim_driver_atomic_cases
+  (import plugin_shim.plugin_shim_driver_events :only (mk-note proc-events proc-outs))
+  (import plugin_shim.plugin_shim_driver_common :only (chk))
+  (import plugin_shim.plugin_shim_driver_clap_native :only (b-clap-act b-clap-deact b-clap-destroy s-clap-init s-clap-process))
+  (export test-clap-atomic)
+
+  ;; ---- CLAP atomic multi-parameter note batching over the real adapter and synth ----
+  ;; The bridge spy wraps the real W3 ring push, so these checks see the exact batches
+  ;; the adapter submits. A note-on must reach the ring as one frequency, velocity and
+  ;; gate batch, a saturated ring must refuse it without a partial push or a mask
+  ;; change, and a refused note-off or choke must arm the pending mask and drain later.
+  ;; Block layout: process block at 0, output planes at 1248, event pointers at 2272,
+  ;; event scratch at 2336, the deliberately four-byte-aligned buffer at 2848, and
+  ;; descriptors at 2976.
+
+  ;; Address of event scratch slot `i`.
+  (def- ab-ev ((m int) (i i64)) -> int !ffi (ffi-ptr-add m (fx+ 2336 (fx* i 64))))
+
+  ;; Write a zeroed note event into scratch slot `i`.
+  (def- ab-note ((m int) (i i64) (ty i64) (nid i64) (key i64) (vel f64)) -> i64 !ffi
+    (ffi-memset (ab-ev m i) 0 40) (mk-note (ab-ev m i) ty 0 nid 0 key vel))
+
+  ;; Write a zeroed 40-byte note-expression event at `e`, which may be unaligned.
+  (def- ab-expr ((e int) (nid i64) (ch i64) (key i64) (v f64)) -> i64 !ffi
+    (ffi-memset e 0 40) (ffi-write-i32 e 0 40) (ffi-write-u16 e 10 4)
+    (ffi-write-i32 e 20 nid) (ffi-write-u16 e 26 (fxand ch 65535))
+    (ffi-write-u16 e 28 (fxand key 65535)) (ffi-write-f64 e 32 v)
+    0)
+
+  ;; Point event slot `i` at `e`.
+  (def- ab-item ((m int) (i i64) (e int)) -> i64 !ffi (ffi-write-ptr m (fx+ 2272 (fx* i 8)) e) 0)
+
+  ;; Process one block with the first `n` event pointers, or with no events at all.
+  (def- ab-run ((p int) (m int) (n i64)) -> i64 !ffi
+    (if (fx= n 0) (ffi-write-ptr m 48 (ffi-null-ptr)) (proc-events m (ffi-ptr-add m 2272) n))
+    (s-clap-process p m))
+
+  ;; Arm the spy fields a phase resets: capacity, calls and total pushed.
+  (def- ab-arm ((cap i64) (calls i64) (total i64)) -> i64 !ffi
+    (s-spy-set 0 cap) (s-spy-set 1 calls) (s-spy-set 3 total) 0)
+
+  ;; Three free slots hold a whole note-on, submitted as one ordered batch of three.
+  (def- ab-full ((p int) (m int)) -> bool (!io !ffi)
+    (ab-arm 3 0 0) (ab-note m 0 0 1 60 0.75) (ab-item m 0 (ab-ev m 0))
+    (fx= (chk (and (fx= (ab-run p m 1) 1) (fx= (s-spy-get 1) 1) (fx= (s-spy-get 2) 3) (fx= (s-spy-get 3) 3)
+                   (fx= (s-spy-get 5) 0) (fx= (s-spy-get 6) 1) (fx= (s-spy-get 7) 2)
+                   (= (c-clap-act-mask p) 1))
+              "atomic note-on in one ring_push_n(3)") 0))
+
+  ;; Two slots can't hold three events, so nothing lands and no voice changes.
+  (def- ab-saturated ((p int) (m int)) -> bool (!io !ffi)
+    (ab-arm 2 0 0) (ab-note m 0 0 2 64 0.9) (ab-item m 0 (ab-ev m 0))
+    (fx= (chk (and (fx= (ab-run p m 1) 1) (fx= (s-spy-get 1) 1) (fx= (s-spy-get 2) 3) (fx= (s-spy-get 3) 0)
+                   (fx= (s-spy-get 0) 2) (= (c-clap-act-mask p) 1) (= (c-clap-pend-mask p) 0))
+              "saturated note-on refused whole") 0))
+
+  ;; A note-off on a full ring only arms the pending mask. Once the ring opens, the
+  ;; next block sends it and clears both masks.
+  (def- ab-pending ((p int) (m int)) -> bool (!io !ffi)
+    (s-spy-set 0 0) (s-spy-set 1 0) (ab-note m 0 1 1 60 0.0) (ab-item m 0 (ab-ev m 0))
+    (and (fx= (chk (and (fx= (ab-run p m 1) 1) (= (c-clap-act-mask p) 1) (= (c-clap-pend-mask p) 1))
+                   "saturated note-off arms the pending mask") 0)
+         (progn (s-spy-set 0 16)
+                (fx= (chk (and (fx= (ab-run p m 0) 1) (= (c-clap-act-mask p) 0) (= (c-clap-pend-mask p) 0))
+                          "pending note-off drains and clears both masks") 0))))
+
+  ;; CLAP only promises four-byte alignment for event headers. A note and an
+  ;; expression at offsets 4 and 52 must process cleanly, which is what catches an
+  ;; adapter that loads a header as an aligned C struct under the UBSan trap build.
+  (def- ab-unaligned ((p int) (m int)) -> bool (!io !ffi)
+    (ffi-memset (ffi-ptr-add m 2848) 0 128)
+    (ab-note m 0 0 9 62 0.8)
+    (ffi-memcpy (ffi-ptr-add m 2852) (ab-ev m 0) 40)
+    (ab-expr (ab-ev m 1) 9 0 62 0.5)
+    (ffi-memcpy (ffi-ptr-add m 2900) (ab-ev m 1) 40)
+    (ab-item m 0 (ffi-ptr-add m 2852)) (ab-item m 1 (ffi-ptr-add m 2900))
+    (s-spy-set 0 16) (s-spy-set 3 0)
+    (fx= (chk (and (fx= (ab-run p m 2) 1) (fx= (s-spy-get 3) 4) (= (c-clap-act-mask p) 1))
+              "four-byte-aligned note and expression") 0))
+
+  ;; A wildcard expression and note-off over four voices degrade into batches the
+  ;; group cap allows. Refusing a batch of four must not silently drop either event.
+  (def- ab-degrade ((p int) (m int)) -> bool (!io !ffi)
+    (ab-note m 0 0 10 60 0.7) (ab-note m 1 0 11 61 0.7) (ab-note m 2 0 12 62 0.7)
+    (ab-item m 0 (ab-ev m 0)) (ab-item m 1 (ab-ev m 1)) (ab-item m 2 (ab-ev m 2))
+    (s-spy-set 0 32) (s-spy-set 4 64)
+    (and (fx= (chk (and (fx= (ab-run p m 3) 1) (= (c-clap-act-mask p) 15)) "four voices for the wildcard phase") 0)
+         (progn
+           (ab-expr (ab-ev m 0) -1 -1 -1 0.25)
+           (ffi-memset (ab-ev m 1) 0 40) (mk-note (ab-ev m 1) 1 0 -1 -1 -1 0.0)
+           (ab-item m 0 (ab-ev m 0)) (ab-item m 1 (ab-ev m 1))
+           (s-spy-set 0 32) (s-spy-set 4 2) (s-spy-set 3 0)
+           (fx= (chk (and (fx= (ab-run p m 2) 1) (fx= (s-spy-get 3) 8)
+                          (= (c-clap-act-mask p) 0) (= (c-clap-pend-mask p) 0))
+                     "wildcard expression and note-off under a group cap of two") 0))))
+
+  ;; Create the synth plugin whose note map spends three parameters per voice, which
+  ;; is what makes a note-on a batch rather than a single event.
+  (def- ab-create ((m int)) -> int !ffi
+    (let ((d (ffi-ptr-add m 2976)) (id (ffi-ptr-add m 3168)) (name (ffi-ptr-add m 3232)))
+      (ffi-write-bytes id 31 "org.alien.test.atomic_batch") (ffi-write-bytes name 15 "AtomicBatch")
+      (ffi-write-i32 d 0 16) (ffi-write-i32 d 8 3) (ffi-write-i32 d 12 2)
+      (ffi-write-i32 d 20 1) (ffi-write-i32 d 24 1)
+      (ffi-write-i32 d 32 1) (ffi-write-ptr d 40 id) (ffi-write-ptr d 48 name)
+      (ffi-write-ptr d 72 d) (ffi-write-i32 d 80 1)
+      (ffi-write-i32 d 96 1) (ffi-write-i32 d 100 2) (ffi-write-ptr d 112 id) (ffi-write-ptr d 120 name)
+      (c-clap-plugin-create (s-vt 3) (ffi-ptr-add d 32) (ffi-ptr-add d 96) (ffi-null-ptr) 500000000)))
+
+  ;; Run every atomic phase in order over one plugin, stopping at the first failure.
+  (def test-clap-atomic () -> i64 (!io !ffi)
+    (let ((m (c-calloc 1 4096)))
+      (if (= m 0)
+        (chk nil "atomic batching alloc")
+        (let ((p (ab-create m)))
+          (if (or (= p 0) (not (fx= (s-clap-init p) 1)) (not (fx= (b-clap-act p 48000.0 1 128) 1)))
+            (progn (if (not (= p 0)) (b-clap-destroy p) 0) (c-free m) (chk nil "atomic batching plugin create"))
+            (progn
+              (proc-outs m 128 (ffi-ptr-add m 1248) (ffi-ptr-add m 1760))
+              (let ((ok (and (ab-full p m) (ab-saturated p m) (ab-pending p m) (ab-unaligned p m) (ab-degrade p m))))
+                (b-clap-deact p) (b-clap-destroy p) (c-free m)
+                (if ok 0 1))))))))
+
+)

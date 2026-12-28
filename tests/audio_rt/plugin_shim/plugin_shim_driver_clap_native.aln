@@ -1,0 +1,102 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_clap_native.aln -- CLAP entry/factory/plugin vtable calls and parameter/state extensions.
+
+(module plugin_shim.plugin_shim_driver_clap_native
+  (import bridges.leaf_abi :as abi)
+  (import plugin_shim.layout :as ly)
+  (export b-clap-close b-clap-open b-clap-desc-id s-clap-create s-clap-init b-clap-destroy b-clap-act b-clap-deact b-clap-reset s-clap-process s-clap-pcount s-clap-pid b-clap-pget b-clap-pt2v s-clap-flush s-clap-state-io)
+
+  ;; ---- Direct CLAP entry/factory/plugin/extension vtable calls via `call-c-fn` (LP64 offsets checked by the runner against `plugin_shim/layout.aln`) ----
+
+  ;; Release a `b-clap-open` handle `{dl@0, entry@8, factory@16, clap_host_t@24, host name@112}` (NULL-safe).
+  (def b-clap-close ((h int)) -> i64 !ffi
+    (if (= h 0)
+      0
+      (progn (abi/call (c-fn () -> void) (ffi-read-ptr (ffi-read-ptr h 8) 24))
+             (c-dlclose (ffi-read-ptr h 0)) (c-free h) 0)))
+
+  ;; dlopen `so` (mode 2 is `RTLD_NOW | RTLD_LOCAL`), init `clap_entry`, fetch its plugin factory, and write the plugin count.
+  (def b-clap-open ((so str) (out-cnt int)) -> int !ffi
+    (let* ((h (c-calloc 1 128))
+           (dl (if (= h 0) 0 (c-dlopen so 2)))
+           (e (if (= dl 0) 0 (c-dlsym dl "clap_entry"))))
+      (cond
+        ((= dl 0) (progn (c-free h) 0))
+        ((or (= e 0) (fx< (ffi-read-u32 e 0) 1) (not (abi/call (c-fn (c-str) -> bool) (ffi-read-ptr e 16) so)))
+         (progn (c-dlclose dl) (c-free h) 0))
+        (t (clap-open-factory h dl e out-cnt)))))
+
+  ;; Bind factory + `clap_host_t {1.2.0, name "adsp-test-host"}` into handle `h` (or deinit, dlclose, and free).
+  (def- clap-open-factory ((h int) (dl int) (e int) (out-cnt int)) -> int !ffi
+    (let ((fac (abi/call (c-fn (c-str) -> c-ptr) (ffi-read-ptr e 32) (ly/clap-id "CLAP_PLUGIN_FACTORY_ID"))))
+      (if (= fac 0)
+        (progn (abi/call (c-fn () -> void) (ffi-read-ptr e 24)) (c-dlclose dl) (c-free h) 0)
+        (progn
+          (ffi-write-ptr h 0 dl) (ffi-write-ptr h 8 e) (ffi-write-ptr h 16 fac)
+          (ffi-write-i32 h 24 1) (ffi-write-i32 h 28 2)
+          (ffi-write-bytes (ffi-ptr-add h 112) 15 "adsp-test-host") (ffi-write-ptr h 48 (ffi-ptr-add h 112))
+          (ffi-write-i32 out-cnt 0 (abi/call (c-fn (c-ptr) -> u32) (ffi-read-ptr fac 0) fac))
+          h))))
+
+  ;; Descriptor id of factory plugin `idx` ("" when the factory returns no descriptor).
+  (def b-clap-desc-id ((h int) (idx i64)) -> (? str) !ffi
+    (let* ((fac (ffi-read-ptr h 16))
+           (d (abi/call (c-fn (c-ptr u32) -> c-ptr) (ffi-read-ptr fac 8) fac idx)))
+      (if (= d 0) "" (ffi-read-cstr (ffi-read-ptr d 16) 128))))
+
+  ;; `factory->create_plugin(factory, &host, id)`.
+  (def s-clap-create ((h int) (id str)) -> int !ffi
+    (let ((fac (ffi-read-ptr h 16)))
+      (abi/call (c-fn (c-ptr c-ptr c-str) -> c-ptr) (ffi-read-ptr fac 16) fac (ffi-ptr-add h 24) id)))
+
+  ;; `clap_plugin_t` lifecycle slots: init@16, destroy@24, activate@32, deactivate@40, reset@64, process@72.
+  (def s-clap-init ((p int)) -> i64 !ffi (if (abi/call (c-fn (c-ptr) -> bool) (ffi-read-ptr p 16) p) 1 0))
+  (def b-clap-destroy ((p int)) -> i64 !ffi (progn (abi/call (c-fn (c-ptr) -> void) (ffi-read-ptr p 24) p) 0))
+  (def b-clap-act ((p int) (sr f64) (mn i64) (mx i64)) -> i64 !ffi
+    (if (abi/call (c-fn (c-ptr f64 u32 u32) -> bool) (ffi-read-ptr p 32) p sr mn mx) 1 0))
+  (def b-clap-deact ((p int)) -> i64 !ffi (progn (abi/call (c-fn (c-ptr) -> void) (ffi-read-ptr p 40) p) 0))
+  (def b-clap-reset ((p int)) -> i64 !ffi (progn (abi/call (c-fn (c-ptr) -> void) (ffi-read-ptr p 64) p) 0))
+  (def s-clap-process ((p int) (pr int)) -> i64 !ffi (abi/call (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr p 72) p pr))
+
+  ;; `plugin->get_extension(plugin, id)` (slot @80).
+  (def- clap-ext ((p int) (id str)) -> int !ffi (abi/call (c-fn (c-ptr c-str) -> c-ptr) (ffi-read-ptr p 80) p id))
+
+  ;; `clap_plugin_params_t::count` (slot @0), or 0 without the params extension.
+  (def s-clap-pcount ((p int)) -> i64 !ffi
+    (let ((pm (clap-ext p (ly/clap-id "CLAP_EXT_PARAMS"))))
+      (if (= pm 0) 0 (abi/call (c-fn (c-ptr) -> u32) (ffi-read-ptr pm 0) p))))
+
+  ;; Param id of `slot` via `get_info` (slot @8) into a 1320-byte `clap_param_info_t`, or -1.
+  (def s-clap-pid ((p int) (slot i64)) -> i64 !ffi
+    (let* ((pm (clap-ext p (ly/clap-id "CLAP_EXT_PARAMS")))
+           (info (c-calloc 1 1320))
+           (id (if (and (not (= pm 0)) (not (= info 0))
+                        (abi/call (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr pm 8) p slot info))
+                 (ffi-read-u32 info 0)
+                 -1)))
+      (c-free info)
+      id))
+
+  ;; `get_value` (slot @16) into `*ov`; 1 on success.
+  (def b-clap-pget ((p int) (pid i64) (ov int)) -> i64 !ffi
+    (let ((pm (clap-ext p (ly/clap-id "CLAP_EXT_PARAMS"))))
+      (if (and (not (= pm 0)) (abi/call (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr pm 16) p pid ov)) 1 0)))
+
+  ;; `text_to_value` (slot @32) into `*ov`; 1 on success.
+  (def b-clap-pt2v ((p int) (pid i64) (txt str) (ov int)) -> i64 !ffi
+    (let ((pm (clap-ext p (ly/clap-id "CLAP_EXT_PARAMS"))))
+      (if (and (not (= pm 0)) (abi/call (c-fn (c-ptr u32 c-str c-ptr) -> bool) (ffi-read-ptr pm 32) p pid txt ov)) 1 0)))
+
+  ;; `flush(plugin, in, NULL)` (slot @40) when the params extension exists.
+  (def s-clap-flush ((p int) (in int)) -> i64 !ffi
+    (let ((pm (clap-ext p (ly/clap-id "CLAP_EXT_PARAMS"))))
+      (if (= pm 0) 0 (progn (abi/call (c-fn (c-ptr c-ptr c-ptr) -> void) (ffi-read-ptr pm 40) p in (ffi-null-ptr)) 0))))
+
+  ;; `clap_plugin_state_t` load (slot @8, `is-ld` 1) or save (slot @0) over stream `st`; -1 without the extension.
+  (def s-clap-state-io ((p int) (st int) (is-ld i64)) -> i64 !ffi
+    (let ((sx (clap-ext p (ly/clap-id "CLAP_EXT_STATE"))))
+      (cond
+        ((= sx 0) -1)
+        ((abi/call (c-fn (c-ptr c-ptr) -> bool) (ffi-read-ptr sx (if (fx= is-ld 0) 0 8)) p st) 1)
+        (t 0))))
+
+)

@@ -1,0 +1,127 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_atomic_batch.aln -- CLAP atomic multi-parameter note batching regression over the real adapter and synth.
+
+(module plugin_shim.plugin_shim_driver_atomic_batch
+  (import plugin_shim.plugin_shim_driver_clap_native :only (b-clap-act b-clap-deact b-clap-destroy s-clap-init s-clap-process))
+  (import plugin_shim.plugin_shim_driver_events :only (mk-note proc-events proc-new proc-outs))
+  (import plugin_shim.plugin_shim_driver_state :only (create-batch-plugin))
+  (export test-clap-atomic-batch)
+
+
+  ;; Fill the fixture's 40-byte core-space note-expression record.
+  (def- mk-note-expression ((event int) (id i64) (channel i64) (key i64) (value f64)) -> i64 !ffi
+    (ffi-memset event 0 40)
+    (ffi-write-i32 event 0 40)
+    (ffi-write-i32 event 4 0)
+    (ffi-write-u16 event 8 0)
+    (ffi-write-u16 event 10 4)
+    (ffi-write-i32 event 16 0)
+    (ffi-write-i32 event 20 id)
+    (ffi-write-u16 event 24 0)
+    (ffi-write-u16 event 26 (fxand channel 65535))
+    (ffi-write-u16 event 28 (fxand key 65535))
+    (ffi-write-f64 event 32 value)
+    0)
+
+  ;; Dispatch through the real CLAP plugin vtable with both voice masks observed.
+  (def- batch-masks-match ((p int) (active i64) (pending i64)) -> bool !ffi
+    (and (= (c-clap-act-mask p) active) (= (c-clap-pend-mask p) pending)))
+
+  ;; Check whole-batch admission, saturated rejection and pending Note-Off retry.
+  (def- batch-capacity-cases ((p int) (pb int) (items int) (event int)) -> i64 !ffi
+    (s-batch-config 3 64 1 1)
+    (mk-note event 0 0 1 0 60 0.75)
+    (ffi-write-ptr items 0 event)
+    (proc-events pb items 1)
+    (cond
+      ((not (fx= (s-clap-process p pb) 1)) 11)
+      ((not (and (fx= (s-batch-word 1) 1) (fx= (s-batch-word 2) 3) (fx= (s-batch-word 3) 3))) 12)
+      ((not (and (fx= (s-batch-word 5) 0) (fx= (s-batch-word 6) 1) (fx= (s-batch-word 7) 2))) 13)
+      ((not (= (c-clap-act-mask p) 1)) 14)
+      (t
+       (s-batch-config 2 64 1 1)
+       (mk-note event 0 0 2 0 64 0.9)
+       (cond
+         ((not (fx= (s-clap-process p pb) 1)) 21)
+         ((not (and (fx= (s-batch-word 1) 1) (fx= (s-batch-word 2) 3)
+                    (fx= (s-batch-word 3) 0) (fx= (s-batch-word 0) 2))) 22)
+         ((not (= (c-clap-act-mask p) 1)) 23)
+         ((not (= (c-clap-pend-mask p) 0)) 24)
+         (t
+          (s-batch-config 0 64 1 0)
+          (mk-note event 1 0 1 0 60 0.0)
+          (cond
+            ((not (fx= (s-clap-process p pb) 1)) 31)
+            ((not (batch-masks-match p 1 1)) 32)
+            (t
+             (s-batch-config 16 64 0 0)
+             (ffi-write-ptr pb 48 0)
+             (cond
+               ((not (fx= (s-clap-process p pb) 1)) 41)
+               ((not (batch-masks-match p 0 0)) 42)
+               (t 0)))))))))
+
+  ;; Copy aligned notes into 4-byte-aligned event storage before trapping UBSan dispatch.
+  (def- batch-misaligned-case ((p int) (pb int) (items int) (note int) (storage int)) -> i64 !ffi
+    (let ((on (+ storage 4)) (expression (+ storage 52)))
+      (if (not (and (= (mod on 8) 4) (= (mod expression 8) 4)))
+        50
+        (progn
+          (mk-note note 0 0 9 0 62 0.8)
+          (ffi-memcpy on note 40)
+          (mk-note-expression note 9 0 62 0.5)
+          (ffi-memcpy expression note 40)
+          (ffi-write-ptr items 0 on)
+          (ffi-write-ptr items 8 expression)
+          (proc-events pb items 2)
+          (s-batch-config 16 64 0 1)
+          (cond
+            ((not (fx= (s-clap-process p pb) 1)) 51)
+            ((not (and (fx= (s-batch-word 3) 4) (= (c-clap-act-mask p) 1))) 52)
+            (t 0))))))
+
+  ;; Force ADSP_ERR_ARG on the group push and check all wildcard events are delivered.
+  (def- batch-group-case ((p int) (pb int) (items int) (notes int)) -> i64 !ffi
+    (let ((b (+ notes 40)) (c (+ notes 80)))
+      (ffi-memset notes 0 40)
+      (mk-note notes 0 0 10 0 60 0.7)
+      (mk-note b 0 0 11 0 61 0.7)
+      (mk-note c 0 0 12 0 62 0.7)
+      (ffi-write-ptr items 0 notes)
+      (ffi-write-ptr items 8 b)
+      (ffi-write-ptr items 16 c)
+      (proc-events pb items 3)
+      (s-batch-config 32 64 0 0)
+      (cond
+        ((not (and (fx= (s-clap-process p pb) 1) (= (c-clap-act-mask p) 15))) 61)
+        (t
+         (mk-note-expression notes -1 -1 -1 0.25)
+         (mk-note b 1 0 -1 -1 -1 0.0)
+         (proc-events pb items 2)
+         (s-batch-config 32 2 0 1)
+         (cond
+           ((not (fx= (s-clap-process p pb) 1)) 62)
+           ((not (and (fx= (s-batch-word 3) 8) (batch-masks-match p 0 0))) 63)
+           (t 0))))))
+
+  ;; Run the regression separately so the original suite's other CLAP cases start with a fresh context.
+  (def test-clap-atomic-batch () -> i64 !ffi
+    (let* ((work (c-calloc 1 1536))
+           (pb (proc-new))
+           (p (if (or (= work 0) (= pb 0)) 0 (create-batch-plugin work)))
+           (active (and (not (= p 0)) (fx= (s-clap-init p) 1) (fx= (b-clap-act p 48000.0 1 128) 1)))
+           (rc (if (not active)
+                 10
+                 (let ((items (+ work 224)) (notes (+ work 256)))
+                   (proc-outs pb 128 (+ work 512) (+ work 1024))
+                   (let ((early (batch-capacity-cases p pb items notes)))
+                     (if (not (fx= early 0))
+                       early
+                       (let ((aligned (batch-misaligned-case p pb items notes (+ work 384))))
+                         (if (fx= aligned 0) (batch-group-case p pb items notes) aligned))))))))
+      (if active (b-clap-deact p))
+      (if (not (= p 0)) (b-clap-destroy p))
+      (c-free pb)
+      (c-free work)
+      rc))
+
+)

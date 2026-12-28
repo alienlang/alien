@@ -1,0 +1,132 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_state.aln -- CLAP state streams and plugin descriptors.
+
+(module plugin_shim.plugin_shim_driver_state
+  (import plugin_shim.plugin_shim_driver_clap_native :only (b-clap-destroy s-clap-init s-clap-state-io))
+  (export b-clap-ms-new b-clap-save b-clap-load b-clap-hostile put-param put-plugin-desc b-create-s64 create-batch-plugin)
+
+  ;; ---- CLAP state streams (memory + hostile) as `ffi-callback` clap_ostream/clap_istream ----
+
+  ;; Memory-stream write callback over ctx `{data, len, pos, cap}`; rejects overflow with -1.
+  (def- cb-ms-write ((s int) (b int) (sz int)) -> int !ffi
+    (let* ((c (ffi-read-ptr s 0)) (n (ffi-read-u64 c 8)))
+      (if (> (+ n sz) (ffi-read-u64 c 24))
+        -1
+        (progn (ffi-memcpy (ffi-ptr-add (ffi-read-ptr c 0) n) b sz) (ffi-write-u64 c 8 (+ n sz)) sz))))
+
+  ;; Memory-stream read callback over ctx `{data, len, pos}`; rejects short reads with -1.
+  (def- cb-ms-read ((s int) (b int) (sz int)) -> int !ffi
+    (let* ((c (ffi-read-ptr s 0)) (pos (ffi-read-u64 c 16)))
+      (if (> (+ pos sz) (ffi-read-u64 c 8))
+        -1
+        (progn (ffi-memcpy b (ffi-ptr-add (ffi-read-ptr c 0) pos) sz) (ffi-write-u64 c 16 (+ pos sz)) sz))))
+
+  ;; Hostile read: mode 0 overshoots (`sz + 1`); mode 1 returns 1 byte then INT64_MAX.
+  (def- cb-hostile-read ((s int) (b int) (sz int)) -> int !ffi
+    (let* ((c (ffi-read-ptr s 0)) (n (ffi-read-u64 c 0)))
+      (ffi-write-u64 c 0 (+ n 1))
+      (cond
+        ((= (ffi-read-u64 c 8) 0) (progn (if (> sz 0) (ffi-write-u8 b 0 0)) (+ sz 1)))
+        ((= n 0) (progn (if (> sz 0) (ffi-write-u8 b 0 65)) 1))
+        (t 9223372036854775807))))
+
+  ;; Hostile write: mode 0 overshoots (`sz + 1`); mode 1 returns 1 then INT64_MAX.
+  (def- cb-hostile-write ((s int) (b int) (sz int)) -> int !ffi
+    (let* ((c (ffi-read-ptr s 0)) (n (ffi-read-u64 c 0)))
+      (ffi-write-u64 c 0 (+ n 1))
+      (cond
+        ((= (ffi-read-u64 c 8) 0) (+ sz 1))
+        ((= n 0) 1)
+        (t 9223372036854775807))))
+
+  ;; Save (`is-ld` 0) or load (1) plugin state through a 16-byte stream `{ctx, fn}`.
+  (def- state-io ((p int) (ctx int) (fnp int) (is-ld i64)) -> i64 !ffi
+    (let ((st (c-calloc 1 16)))
+      (if (or (= st 0) (= ctx 0))
+        (progn (c-free st) -1)
+        (progn (ffi-write-ptr st 0 ctx) (ffi-write-ptr st 8 fnp)
+               (let ((r (s-clap-state-io p st is-ld))) (c-free st) r)))))
+
+  ;; Allocate a 4 KiB memory stream ctx `{data, len, pos, cap}` + payload.
+  (def b-clap-ms-new () -> int !ffi
+    (let ((c (c-calloc 1 4128)))
+      (if (= c 0) 0 (progn (ffi-write-ptr c 0 (ffi-ptr-add c 32)) (ffi-write-u64 c 24 4096) c))))
+
+  (def b-clap-save ((p int) (ms int)) -> i64 !ffi
+    (state-io p ms (ffi-callback cb-ms-write ((s c-ptr) (b c-ptr) (sz u64)) -> i64) 0))
+
+  ;; Load state from a fresh reader over `ms` truncated to `trunc` bytes when `0 < trunc < len`.
+  (def b-clap-load ((p int) (ms int) (trunc i64)) -> i64 !ffi
+    (let* ((rd (c-calloc 1 24)) (n (ffi-read-u64 ms 8)))
+      (if (not (= rd 0)) (progn (ffi-write-ptr rd 0 (ffi-read-ptr ms 0))
+                                (ffi-write-u64 rd 8 (if (and (fx> trunc 0) (< trunc n)) trunc n))))
+      (let ((r (state-io p rd (ffi-callback cb-ms-read ((s c-ptr) (b c-ptr) (sz u64)) -> i64) 1))) (c-free rd) r)))
+
+  ;; Run a hostile save/load (`mode` 0 overshoot, 1 INT64_MAX wrap).
+  (def b-clap-hostile ((p int) (mode i64) (is-ld i64)) -> i64 !ffi
+    (let ((hc (c-calloc 1 16)))
+      (if (not (= hc 0)) (ffi-write-u64 hc 8 mode))
+      (let ((r (if (fx= is-ld 1)
+                 (state-io p hc (ffi-callback cb-hostile-read ((s c-ptr) (b c-ptr) (sz u64)) -> i64) 1)
+                 (state-io p hc (ffi-callback cb-hostile-write ((s c-ptr) (b c-ptr) (sz u64)) -> i64) 0))))
+        (c-free hc)
+        r)))
+
+  ;; ---- Plugin descriptors (adsp_param_desc / adsp_note_map / adsp_plugin_desc / clap_plugin_descriptor_t) ----
+
+  ;; Write one 40-byte `adsp_param_desc` (name copied into the 16-byte slot at `nm`).
+  (def put-param ((d int) (i i64) (id i64) (nm int) (name str) (mn f64) (mx f64) (df f64)) -> i64 !ffi
+    (let ((o (fx* 40 i)))
+      (ffi-write-bytes nm 15 name)
+      (ffi-write-i32 d o id) (ffi-write-ptr d (fx+ o 8) nm)
+      (ffi-write-f64 d (fx+ o 16) mn) (ffi-write-f64 d (fx+ o 24) mx) (ffi-write-f64 d (fx+ o 32) df)
+      0))
+
+  ;; Write the 64-voice gate-only note map `{64, 0, 1, 64, 0, NONE, DT_NORM}` and plugin desc at `pd`.
+  (def put-plugin-desc ((nmap int) (pd int) (id int) (name int) (np i64) (params int)) -> i64 !ffi
+    (ffi-write-i32 nmap 0 64) (ffi-write-i32 nmap 8 1) (ffi-write-i32 nmap 12 64)
+    (ffi-write-i32 nmap 20 -1) (ffi-write-i32 nmap 24 1)
+    (ffi-write-i32 pd 0 1) (ffi-write-ptr pd 8 id) (ffi-write-ptr pd 16 name) (ffi-write-i32 pd 24 np)
+    (ffi-write-ptr pd 32 params) (ffi-write-ptr pd 40 nmap) (ffi-write-i32 pd 48 1)
+    0)
+
+  ;; Fill 64 `p_<i>` params (id i, [0.00001, 0.45], default 0.01) into slots64 block `dm`.
+  (def- put-s64-params ((dm int) (i i64)) -> i64 !ffi
+    (if (fx>= i 64)
+      0
+      (progn
+        (put-param dm i i (ffi-ptr-add dm (fx+ 2560 (fx* 16 i))) (cat "p_" (str i)) 0.00001 0.45 0.01)
+        (put-s64-params dm (fx+ i 1)))))
+
+  ;; Create + init the 64-slot synth plugin over fault-injecting W3 (descriptor memory in caller-owned 4 KiB `dm`).
+  (def b-create-s64 ((dm int)) -> int !ffi
+    (let ((id (ffi-ptr-add dm 3776)) (name (ffi-ptr-add dm 3808)) (cd (ffi-ptr-add dm 3680)))
+      (put-s64-params dm 0)
+      (ffi-write-bytes id 31 "org.alien.test.slots64") (ffi-write-bytes name 15 "Slots64")
+      (put-plugin-desc (ffi-ptr-add dm 3584) (ffi-ptr-add dm 3616) id name 64 dm)
+      (ffi-write-i32 cd 0 1) (ffi-write-i32 cd 4 2) (ffi-write-ptr cd 16 id) (ffi-write-ptr cd 24 name)
+      (let ((p (c-clap-plugin-create (s-vt 2) (ffi-ptr-add dm 3616) cd (ffi-null-ptr) 500000000)))
+        (cond
+          ((= p 0) 0)
+          ((fx= (s-clap-init p) 1) p)
+          (t (progn (b-clap-destroy p) 0))))))
+
+  ;; Create the three-parameter synth over the batch-spy vtable.
+  (def create-batch-plugin ((work int)) -> int !ffi
+    (let ((id (+ work 176)) (name (+ work 208)) (cd (+ work 88)) (desc (+ work 32))
+          (vt (s-atomic-vt)))
+      (if (= vt 0)
+        0
+        (progn
+          (ffi-write-bytes id 31 "org.alien.test.atomic_batch")
+          (ffi-write-bytes name 15 "AtomicBatch")
+          (put-plugin-desc work desc id name 0 0)
+          (ffi-write-i32 work 0 16)
+          (ffi-write-i32 work 8 3)
+          (ffi-write-i32 work 12 2)
+          (ffi-write-i32 work 20 1)
+          (ffi-write-i32 cd 0 1)
+          (ffi-write-i32 cd 4 2)
+          (ffi-write-ptr cd 16 id)
+          (ffi-write-ptr cd 24 name)
+          (c-clap-plugin-create vt desc cd (ffi-null-ptr) 500000000)))))
+)
