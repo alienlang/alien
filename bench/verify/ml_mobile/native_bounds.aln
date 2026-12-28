@@ -247,7 +247,7 @@
     (let* ((name (if dp "dotprod" "i8mm")) (path (cat dir "/" name))
            (march (if dp "-march=armv8.2-a+dotprod" "-march=armv8.2-a+dotprod+i8mm")))
       (if (build (list cc "--target=aarch64-linux-gnu" march "-O2" "-ffreestanding" "-ffp-contract=off"
-                       "-fno-stack-protector" "-fstack-usage" "-Iext/ml_mobile/include" "-c" (cat "ext/ml_mobile/ampk_tier_" name ".c")
+                       "-fno-stack-protector" "-fstack-usage" "-Iext/ml_mobile/include" "-c" (cat "ext/ml_mobile/ampk_tier_" (if dp "neon" name) ".c")
                        "-o" (cat path ".o")))
         (frames (s/split-lines (sh/read-file-or (cat path ".su") "")) dp acc) (vec -1))))
 

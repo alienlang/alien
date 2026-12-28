@@ -66,10 +66,8 @@
 (def- compile-argv ((cl str) (src str) (opt str) (extra (list str)) (relaxed bool) (out str))
   -> (list str) !fs-ro
   (let ((flags (cond
-                 ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
                  ((and relaxed (s/contains src "ampk_cpu"))
                   (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
-                 ((s/contains src "ampk_wasi") (append extra (list "-DAMPK_WASI")))
                  (t extra))))
     (cons cl (append (tc/base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
                      flags (list "-c" src "-o" out)))))
@@ -197,25 +195,6 @@
          (pr (pio/pack-gguf-file-ex gp ap 1 1 16 1 128)))
     (if (car pr) (cons t ap) (cons nil (cdr pr)))))
 
-;; Compile a list of C units for wasm32 with per-unit ISA flags.
-(def- compile-units ((cl str) (us (list str)) (opt str) (extra (list str)) (relaxed bool) (dir str) (tag str) (acc (list
-    str)))
-  -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
-  (if (null us)
-    (cons (reverse acc) nil)
-    (let* ((src (car us))
-           (o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename src) ".o"))))))
-           (uext (cond
-                   ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
-                   ((and relaxed (s/contains src "ampk_cpu"))
-                    (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
-                   ((s/contains src "ampk_wasi") (append extra (list "-DAMPK_WASI")))
-                   (t extra)))
-           (c (sh/exec-cmd (cons cl (append (tc/prod-flags)
-                                            (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
-                                                    (append uext (list "-I" dir "-c" src "-o" o))))) "")))
-      (if (fx= (at c 0) 0) (compile-units cl (cdr us) opt extra relaxed dir tag (cons o acc)) (cons nil c)))))
-
 ;; Verify shipping browser modules have strictly 0 imports and WASI declares only fd_filestat_get + fd_pread.
 (def- check-wasm-imports ((ws str) (wr str) (ww str)) -> i64 (!io !fs-ro)
   (let* ((is (wwa/wasm-imports-of (read-file ws)))
@@ -297,11 +276,19 @@
 ;; Native C units compiled fresh in scratch dir for the isolated scalar oracle (no dependency on
 ;; build/ml_mobile/libampk.a).
 (def- native-oracle-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
-        "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_cpu.c"
+  (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"
         "ext/ml_mobile/ampk_fenv.c"))
+
+;; Compile the DotProd and I8MM tiers with their own -march. The rest of the oracle gets baseline flags, because a
+;; compiler that enables DotProd by default would turn ampk_tier_neon.c into a second DotProd tier.
+(def- oracle-tier-objs ((cl str) (dir str)) -> (pair (list str) (vec any)) (!io !fs-ro !exec)
+  (let* ((dp (cat dir "/oracle_dotprod.o")) (i8 (cat dir "/oracle_i8mm.o"))
+         (one (lambda ((feat str) (src str) (out str)) -> (vec any)
+                (sh/exec-cmd (cons cl (append (tc/prod-flags) (tc/host-isa-feat feat) (list "-O2" "-c" src "-o" out))) "")))
+         (c (one "dotprod" "ext/ml_mobile/ampk_tier_neon.c" dp)))
+    (cons (list dp i8) (if (fx= (at c 0) 0) (one "i8mm" "ext/ml_mobile/ampk_tier_i8mm.c" i8) c))))
 
 ;; Compute native C scalar oracle hash for wasm_llama.ampk from fresh sources in dir (forces scalar tier).
 (def- compute-native-hash ((dir str) (llama-p str)) -> (pair bool str) (!io !fs !fs-ro !exec)
@@ -331,11 +318,12 @@
                                      "}\n")))
              (c0 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native")
                                             (tc/host-alien-target) dir))
-             (c (if (fx= (at c0 0) 0)
-                  (sh/exec-cmd (cons cl (append (tc/prod-flags)
+             (tiers (if (fx= (at c0 0) 0) (oracle-tier-objs cl dir) (cons nil c0)))
+             (c (if (fx= (at (cdr tiers) 0) 0)
+                  (sh/exec-cmd (cons cl (append (tc/prod-flags) (tc/host-isa nil)
                                                 (append (cons "-O2" (cons src (tc/open-native-objs dir)))
-                                  (append (native-oracle-srcs) (list "-pthread" "-lm" "-o" bin))))) "")
-                  c0))
+                                  (append (native-oracle-srcs) (car tiers) (list "-pthread" "-lm" "-o" bin))))) "")
+                  (cdr tiers)))
              (r (if (fx= (at c 0) 0) (sh/exec-cmd (list bin llama-p) "") c)))
         (if (fx= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat (at r 1) (at r 2))))))))
 
@@ -544,19 +532,18 @@
              (protocol (mwb/protocol-obj dir))
              (f-fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
              (simd (wasm-text-spec))
-             (relaxed (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os") simd))
+             ;; The relaxed tier is a second object of the SIMD128 tier's source, the only one with -mrelaxed-simd.
+             (relaxed (append (compile-specs cl (list (car simd)) (append f-fl (list "-mrelaxed-simd")) t jobs-dir "rt")
+                              (compile-specs cl simd f-fl t jobs-dir "r")))
              (c-s (compiled-objects (sh/run-parallel jobs (compile-specs cl simd f-fl nil jobs-dir "s")) nil))
-             (c-r (compiled-objects (sh/run-parallel jobs (compile-specs cl relaxed f-fl t jobs-dir "r")) nil))
-             (c-w (compiled-objects (sh/run-parallel jobs
-                                      (compile-specs cl (list (cons "ext/ml_mobile/ampk_wasi.c" "-Oz")) f-fl nil jobs-dir "w"))
-                                    nil))
+             (c-r (compiled-objects (sh/run-parallel jobs relaxed) nil))
              (ws (cat dir "/ampk_text_simd128.wasm"))
              (wr (cat dir "/ampk_text_relaxed.wasm"))
              (ww (cat dir "/ampk_wasi_text.wasm"))
              (lbase (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
                             (cons (tc/wasm-fp-obj dir)
                                   (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
-             (e10r (let ((ce (or (cdr c-s) (cdr c-r) (cdr c-w))))
+             (e10r (let ((ce (or (cdr c-s) (cdr c-r))))
                      (if (null ce) (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_") (cons ce nil))))
              (e10w (cdr e10r))
              (s-objs (append (car c-s) (cons protocol e10w)))
@@ -571,7 +558,7 @@
                    (sh/exec-cmd (cons ld (append lbase
                                   (append (append (wasm-exports) (list "--export=ampk_wasi_open_fd"
                                       "--export=ampk_wasi_load_image_rgb8"))
-                                                         (append (list "-o" ww) (append s-objs (car c-w)))))) "")
+                                                         (append (list "-o" ww) s-objs)))) "")
                    lr)))
         (if (not (fx= (at lw 0) 0))
           (progn (print-err (cat "[FAIL] wasm build/link: " (at lw 2))) 1)

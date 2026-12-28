@@ -60,7 +60,7 @@
                "ext/ml_mobile/ampk_fenv.c" "-o" obj))) "") ca))
            (c2 (if (fx= (at c1 0) 0)
                  (sh/exec-cmd (cons cc (append flags (append (tc/host-isa-feat "dotprod") (append extra (list "-c"
-                                               "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "")
+                                               "ext/ml_mobile/ampk_tier_neon.c" "-o" dp))))) "")
                  c1))
            (c3 (if (fx= (at c2 0) 0)
                  (sh/exec-cmd (cons cc (append flags (append (tc/host-isa-feat "i8mm") (append extra (list "-c"
@@ -226,7 +226,7 @@
            (ca (ensure-kh-aln-obj inputs "aarch64-linux" al-o))
            (c1 (if (fx= (at ca 0) 0) (a64-obj cl "-march=armv8-a" (list "-frounding-math") flags
                "ext/ml_mobile/ampk_fenv.c" fenv) ca))
-           (c2 (if (fx= (at c1 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod" nil flags "ext/ml_mobile/ampk_tier_dotprod.c"
+           (c2 (if (fx= (at c1 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod" nil flags "ext/ml_mobile/ampk_tier_neon.c"
                dp) c1))
            (c3 (if (fx= (at c2 0) 0)
                  (a64-obj cl "-march=armv8.2-a+dotprod+i8mm" nil flags "ext/ml_mobile/ampk_tier_i8mm.c" i8) c2))
@@ -327,7 +327,7 @@
 
   ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
   (def- wasm-srcs ((dir str)) -> (list str) !fs
-    (append (kernel-srcs) (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c"
+    (append (kernel-srcs) (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_i8mm.c"
                                 "ext/ml_mobile/ampk_fenv.c" (cp/probe "typed" dir) (cp/probe "math" dir))))
 
   ;; Compile each source for wasm32 at opt with extra ISA flags into dir; returns (objects . first failing result or nil).
@@ -339,8 +339,6 @@
       (let* ((src (car srcs))
              (o (cat dir (cat "/w" (cat tag (cat opt (cat "-" (cat (sh/basename src) ".o")))))))
              (uflags (cond
-                       ((and relaxed (s/contains src "ampk_tier_wasm_relaxed"))
-                        (append extra (list "-mrelaxed-simd")))
                        ((and relaxed (s/contains src "ampk_cpu"))
                         (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
                        (t extra)))
@@ -353,10 +351,16 @@
   ;; Build one wasm32 harness variant (scalar, simd128, or relaxed) at opt.
   (def- build-wasm-var ((inputs HarnessInputs) (cl str) (ld str) (opt str) (tag str) (extra (list str)) (relaxed bool) (dir str) (wasm str))
     -> (vec any) (!io !fs !fs-ro !exec)
-    (let* ((srcs (append (wasm-srcs dir) (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_wasm_relaxed.c")))
-           (objs (wasm-objs-ext cl opt tag extra relaxed srcs dir
-                                (cons (tc/fenv-obj (HarnessInputs-fenv inputs) "wasm32-none" dir)
-                                      (tc/wasm-mem-objs (HarnessInputs-mem inputs) (HarnessInputs-wasm-region inputs) dir))))
+    (let* ((mem (cons (tc/fenv-obj (HarnessInputs-fenv inputs) "wasm32-none" dir)
+                      (tc/wasm-mem-objs (HarnessInputs-mem inputs) (HarnessInputs-wasm-region inputs) dir)))
+           ;; The relaxed tier is a second object of the SIMD128 tier's source, the only one with -mrelaxed-simd.
+           (tier (if relaxed
+                   (wasm-objs-ext cl opt (cat tag "-tier") (append extra (list "-mrelaxed-simd")) nil
+                                  (list "ext/ml_mobile/ampk_tier_wasm.c") dir nil)
+                   (cons nil nil)))
+           (objs (if (null (cdr tier))
+                   (wasm-objs-ext cl opt tag extra relaxed (wasm-srcs dir) dir (append (car tier) mem))
+                   tier))
            (err (cdr objs))
            (wasm-fp (if (pairp extra) (list (tc/wasm-fp-obj dir)) nil))
            (e10r (if (null err) (tc/build-e10-leaves-pfx "wasm32-none" "rows" dir "khw32_") (cons err nil)))

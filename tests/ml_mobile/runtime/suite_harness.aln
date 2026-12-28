@@ -74,7 +74,7 @@
            (c2 (if (fx= (at c1 0) 0)
                  (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append
                      extra
-                                               (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp-o)))))) "")
+                                               (list "-c" "ext/ml_mobile/ampk_tier_neon.c" "-o" dp-o)))))) "")
                  c1))
            (c2b (if (fx= (at c2 0) 0)
                   (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
@@ -544,7 +544,7 @@
                       (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu"
                           "-march=armv8.2-a+dotprod"
                                                     "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-O2"
-                                                    "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "")
+                                                    "-c" "ext/ml_mobile/ampk_tier_neon.c" "-o" dp))) "")
                       c1))
                 (c2b (if (fx= (at c2 0) 0)
                        (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu"

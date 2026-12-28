@@ -726,7 +726,7 @@
              ""))
          (c1 (if (fx= (at c0 0) 0)
                (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append
-                   extra (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp)))))) "")
+                   extra (list "-c" "ext/ml_mobile/ampk_tier_neon.c" "-o" dp)))))) "")
                c0))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
@@ -1173,7 +1173,7 @@
                     "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
                 (c1 (if (fx= (at c0 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list
                     "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector" "-c"
-                    "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "") c0))
+                    "ext/ml_mobile/ampk_tier_neon.c" "-o" dp))) "") c0))
                 (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list
                     "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector"
                     "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "") c1))
@@ -1217,12 +1217,13 @@
     (fx+ (check-field (cat "a64 vision " (car tiers)) (list qemu "-cpu" "max" bin pkg (car tiers)) "sig=" want)
         (a64-tiers qemu bin pkg (cdr tiers) want))))
 
-;; Compile wasm32 units (src . flags) into objects with prefix: (objs . error result or nil).
+;; Compile wasm32 units (src . flags) into objects with prefix: (objs . error result or nil). The relaxed tier is a
+;; second object of the SIMD128 tier's source, so each name also has the number of units left.
 (def- wasm-objs ((cl str) (us (list (pair str (list str)))) (dir str) (pfx str) (acc (list str))) -> (pair (list str) (?
     (vec any))) (!io !fs-ro !exec)
   (if (null us)
     (cons (reverse acc) nil)
-    (let* ((src (car (car us))) (o (cat dir (cat "/" (cat pfx (cat (sh/basename src) ".o")))))
+    (let* ((src (car (car us))) (o (cat dir "/" pfx (str (len us)) "_" (sh/basename src) ".o"))
            (c (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=wasm32-unknown-unknown"
                "-ffreestanding"
                                   "-ffunction-sections" "-fdata-sections" "-msimd128")
@@ -1264,16 +1265,15 @@
         (cat out (cat ": " (at l 2))))) -1))))
 
 ;; Compile the wasm objects (wasm-objs results): text units, the three ampk_run.c builds (text, full, standalone
-;; vision), the relaxed tier and the WASI glue; nil when one fails.
+;; vision) and the relaxed tier; nil when one fails.
 (def- wasm-obj-sets ((cl str) (dir str)) -> (? (list (list str))) (!io !fs-ro !exec)
   (let ((rs (list (wasm-objs cl (wasm-text-units nil) dir "wt_" nil)
-                  (wasm-objs cl (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" (list "-Os" "-mrelaxed-simd"))
+                  (wasm-objs cl (cons (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os" "-mrelaxed-simd"))
                                       (wasm-text-units (list "-DAMPK_WASM_RELAXED_BUILD"))) dir "wr_" nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Oz" "-DAMPK_SPEECH_STRONG=1"
                       "-DAMPK_VISION_STRONG=1"))) dir "wf_" nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Oz" "-DAMPK_VISION_STRONG=1"))) dir "wv_"
-                      nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_wasi.c" (list "-Oz" "-DAMPK_WASI"))) dir "ww_" nil))))
+                      nil))))
     (if (all-objs-p rs) (car-objs rs nil) nil)))
 
 ;; Every wasm-objs result compiled.
@@ -1301,7 +1301,7 @@
              (run-f (car (at-l os 2))) (run-v (car (at-l os 3)))
              (ao (list (nth 7 e10)))
              (so (list (tc/wt-obj "whisper" "wasm32-none" dir) (nth 4 e10)))
-             (vo (list (nth 3 e10))) (wo (at-l os 4))
+             (vo (list (nth 3 e10)))
              (bo-f (tc/with-run-obj bo run-f)) (bo-v (tc/with-run-obj bo run-v))
              (full (append bo-f ao so vo))
              (rel-full (append (tc/with-run-obj ro run-f) ao so vo))
@@ -1313,11 +1313,11 @@
              (p-v (cat dir "/ampk_vision_simd128.wasm")) (p-vr (cat dir "/ampk_vision_relaxed.wasm")) (p-vw (cat dir
                  "/ampk_vision_wasi.wasm"))
              (z1 (wasm-link wld full t t nil p-s)) (z2 (wasm-link wld rel-full t t nil p-r))
-             (z3 (wasm-link wld (append full wo) t t wasi-ex p-w))
+             (z3 (wasm-link wld full t t wasi-ex p-w))
              (zt (wasm-link wld bo nil nil nil p-t))
              (zv (wasm-link wld vis-s nil t nil p-v))
              (zvr (wasm-link wld vis-r nil t nil p-vr))
-             (zvw (wasm-link wld (append vis-s wo) nil t wasi-ex p-vw))
+             (zvw (wasm-link wld vis-s nil t wasi-ex p-vw))
              (group (tc/wasm-ld-has-flag-p wld "--start-lib"))
              (ar (if group nil (tc/find-llvm-bin "LLVM_AR" "llvm-ar")))
              (lazy-skip (and (not group) (null ar)))

@@ -338,7 +338,7 @@
   (list
     (cons "text-kernels"
           (list (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
-                (list "ext/ml_mobile/ampk_tier_dotprod.c" "-O2" "-march=armv8.2-a+dotprod")
+                (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8.2-a+dotprod")
                 (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
                 (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")))
     (cons "attn-norms-ops"
@@ -956,9 +956,7 @@
                         (idir str) (obj str)) -> (list str)
   (let* ((src (car u)) (opt (cdr u))
          (xfl (cond
-                ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (list "-msimd128" "-mrelaxed-simd"))
                 ((and relaxed (s/contains src "ampk_cpu")) (list "-msimd128" "-DAMPK_WASM_RELAXED_BUILD"))
-                ((s/contains src "ampk_wasi") (list "-msimd128" "-DAMPK_WASI"))
                 ((s/contains src "ampk_run.c")
                  (append (list "-msimd128")
                          (if speech (list "-DAMPK_SPEECH_STRONG=1") nil)
@@ -966,7 +964,8 @@
                 (t (list "-msimd128")))))
     (cons cl (append (base-flags)
                      (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
-                                   "-ffunction-sections" "-fdata-sections" opt "-I" idir)
+                                   "-ffunction-sections" "-fdata-sections" "-I" idir)
+                             (s/split-ws opt)
                              (append xfl (list "-c" src "-o" obj)))))))
 
 ;; Plan isolated jobs for an ordered list of wasm32 C units.
@@ -1048,15 +1047,15 @@
          (all-comps (append (wasm-components) (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
          (cp-pair (plan-wasm-comp-jobs cl wdir all-comps 0 nil nil))
          (base-us (flatten-wasm (wasm-components)))
-         (rel (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os"))
-         (wasi (list (cons "ext/ml_mobile/ampk_wasi.c" "-Oz")))
+         ;; The relaxed tier is a second object of the SIMD128 tier's source, the only one with -mrelaxed-simd.
+         (rel (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os -mrelaxed-simd"))
          (profiles (list (make-wasmprofile "text" base-us (wasm-exports) 200)
                          (make-wasmprofile "speech" base-us (wasm-speech-exports) 400)
                          (make-wasmprofile "vision" base-us (wasm-vision-exports) 500)
                          (make-wasmprofile "full" base-us (wasm-full-exports) 600)))
-         (all-specs (append (wasm-target-specs profiles "simd128" rel wasi)
-                            (wasm-target-specs profiles "relaxed" rel wasi)
-                            (wasm-target-specs profiles "wasi" rel wasi)))
+         (all-specs (append (wasm-target-specs profiles "simd128" rel)
+                            (wasm-target-specs profiles "relaxed" rel)
+                            (wasm-target-specs profiles "wasi" rel)))
          (pp-pair (plan-wasm-prof-jobs cl wdir all-specs nil nil))
          (plan (make-wasmplan wdir (at e10 1) (at e10 2)
                               "w32_view" view-out "w32_piece" piece-out "w32_layout" layout-out
@@ -1227,21 +1226,21 @@
 ;; One wasm32 profile module: units, relaxed-SIMD flag, exports, name, object index, and E10 profile.
 (struct WSpec (us (list (pair str str))) (rel bool) (exps (list str)) (name str) (idx i64) (prof str))
 
-;; One profile before adding the browser/WASI target-specific units and exports.
+;; One profile before adding the relaxed tier and the WASI exports.
 (struct WasmProfile (name str) (units (list (pair str str))) (exports (list str)) (idx i64))
 
 ;; Preserve the original object indices, link order and per-target export lists.
-(def- wasm-target-specs ((profiles (list WasmProfile)) (target str) (rel (pair str str)) (wasi (list (pair str str))))
+(def- wasm-target-specs ((profiles (list WasmProfile)) (target str) (rel (pair str str)))
   -> (list WSpec)
   (if (null profiles) nil
     (let* ((p (car profiles)) (name (wasmprofile-name p)) (us (wasmprofile-units p))
            (exports (wasmprofile-exports p)) (idx (wasmprofile-idx p))
            (sp (cond
                  ((equal target "wasi")
-                  (make-wspec (append us wasi) nil (with-wasi-exports exports) (cat "wasi_" name) (fx+ idx 80) name))
+                  (make-wspec us nil (with-wasi-exports exports) (cat "wasi_" name) (fx+ idx 80) name))
                  ((equal target "relaxed") (make-wspec (cons rel us) t exports (cat name "_relaxed") (fx+ idx 40) name))
                  (t (make-wspec us nil exports (cat name "_simd128") idx name)))))
-      (cons sp (wasm-target-specs (cdr profiles) target rel wasi)))))
+      (cons sp (wasm-target-specs (cdr profiles) target rel)))))
 
 ;; Element i of a fixnum list.
 (def- at-i ((xs (list i64)) (i i64)) -> i64 (if (fx<= i 0) (car xs) (at-i (cdr xs) (fx- i 1))))
@@ -1261,7 +1260,7 @@
 ;; All C11 runtime source files linked into Apple & Android profiles (speech/vision differ by leaves and defines).
 (def- shipping-c-units () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_tier_dotprod.c" "-O2" "-march=armv8.2-a+dotprod")
+        (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8.2-a+dotprod")
         (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
         (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_fenv.c" "-Oz" "-march=armv8-a")

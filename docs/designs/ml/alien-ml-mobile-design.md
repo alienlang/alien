@@ -76,7 +76,12 @@ included.
 
 ## 7. The Executor
 
-- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{cpu,fenv,ops_text,run,pool,tok,wasm,wasi}.c`, `ampk_tier_{neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
+- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{cpu,fenv,ops_text,run,pool,tok,wasm}.c`, `ampk_tier_{neon,i8mm,wasm}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
+  - `ampk_tier_neon.c` builds the NEON and DotProd tiers, and `ampk_tier_wasm.c` the SIMD128 and Relaxed-SIMD tiers. The ISA flags of each object select its tier.
+  - `ampk_wasm.c` also has the WASI preview1 adapter, which imports `fd_filestat_get` and `fd_pread`. Link a browser module
+    with `--gc-sections` and an explicit export list that leaves out `ampk_wasi_*`. `wasm-ld` then drops the adapter and
+    both imports. With `--export-all` or without section GC, the module keeps them and won't
+    instantiate unless the host supplies both.
   - Metal is opt-in at link time. `libampk.a` holds no Objective-C or Metal object, and its weak stubs report the
     backend as unsupported. `ext/ml_mobile/metal/build_metal.aln` builds `ampk_metal_s.o`, which holds the Metal qualification
     probes, the STEP scheduler, the bridge that sequences the SDK calls of `ampk_metal.m` and the shader emitted from `lib/ml_mobile/metal_kernels_gpu.aln`. It also builds the

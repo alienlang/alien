@@ -7,7 +7,7 @@
   (import str :as s)
   (import mlm_test_common :as tc)
   (import common.mlm_symbols :as sym)
-  (import kernel_builds.common :only (units base-flags skip compile-alien-kobj host-arm-p resolve-cc host-isa))
+  (import kernel_builds.common :only (units unit-name base-flags skip compile-alien-kobj host-arm-p resolve-cc host-isa))
   (import kernel_builds.runtime :only (native-expected-tier fenv-report-want fenv-report))
 
   ;; The index of the first "." or "/" in o (a lane or predicate suffix), or its length.
@@ -119,7 +119,7 @@
   (def- member-names ((us (list (pair str str)))) -> (list str)
     (if (null us)
       nil
-      (let ((b (sh/basename (car (car us))))) (cons (cat (sub b 0 (fx- (len b) 2)) ".o") (member-names (cdr us))))))
+      (let ((b (unit-name (car us)))) (cons (cat (sub b 0 (fx- (len b) 2)) ".o") (member-names (cdr us))))))
 
   ;; Build the host library with make into dir (extra make arguments appended), check that libampk.a holds exactly
   ;; one member per unit, extract those members and count their forbidden decoded instructions: (count . error

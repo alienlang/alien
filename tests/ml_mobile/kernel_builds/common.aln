@@ -1,6 +1,6 @@
 ;;; Shared unit inventory, production flags and build helpers.
 (module kernel_builds.common
-  (export units base-flags mk-flags fails-of skips-of skip compile-alien-kobj tier-call-inputs host-arm-p resolve-cc host-os-arch host-isa host-dotprod native-tiers cold-unit-p file-bytes check-unit-lists)
+  (export units wasm-units unit-name base-flags mk-flags fails-of skips-of skip compile-alien-kobj tier-call-inputs host-arm-p resolve-cc host-os-arch host-isa host-dotprod native-tiers cold-unit-p file-bytes check-unit-lists)
 
   (import sh :as sh)
   (import test_kernel_asm :as ka)
@@ -8,19 +8,30 @@
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
 
-  ;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none).
+  ;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none). The
+  ;; NEON source builds two units, one per -march.
   (def units () -> (list (pair str str))
     (list (cons "ext/ml_mobile/ampk_tier_neon.c" "")
-          (cons "ext/ml_mobile/ampk_tier_dotprod.c" "dotprod") (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
-          (cons "ext/ml_mobile/ampk_tier_wasm.c" "") (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "")
+          (cons "ext/ml_mobile/ampk_tier_neon.c" "dotprod") (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
+          (cons "ext/ml_mobile/ampk_tier_wasm.c" "")
           (cons "ext/ml_mobile/ampk_cpu.c" "")
           (cons "ext/ml_mobile/ampk_ops_text.c" "")
           (cons "ext/ml_mobile/ampk_run.c" "")
           (cons "ext/ml_mobile/ampk_tok.c" "")
           (cons "ext/ml_mobile/ampk_pool.c" "")
           (cons "ext/ml_mobile/ampk_wasm.c" "")
-          (cons "ext/ml_mobile/ampk_wasi.c" "")
           (cons "ext/ml_mobile/ampk_fenv.c" "")))
+
+  ;; The units of a wasm32 module. A relaxed one adds the second object of the wasm source, with -mrelaxed-simd.
+  (def wasm-units ((relaxed bool)) -> (list (pair str str))
+    (if relaxed (cons (cons "ext/ml_mobile/ampk_tier_wasm.c" "relaxed") (units)) (units)))
+
+  ;; The name of a unit's object without its suffix. A source that builds two units has one name per tier.
+  (def unit-name ((u (pair str str))) -> str
+    (let ((base (sh/basename (car u))))
+      (cond ((equal (cdr u) "relaxed") "ampk_tier_wasm_relaxed.c")
+            ((and (equal (cdr u) "dotprod") (equal base "ampk_tier_neon.c")) "ampk_tier_dotprod.c")
+            (t base))))
 
   ;; The production flags every build uses (the Makefile's MLM_CFLAGS, Section 5.1) plus the include paths.
   (def base-flags () -> (list str) !fs-ro (tc/prod-flags))
@@ -88,12 +99,12 @@
   (def- ext-c-files () -> (list str) !fs-ro (s/sort-strings (c-only (sys-readdir "ext/ml_mobile"))))
 
   ;; Every ext/ml_mobile/*.c must be an audited unit here and a unit the Makefile builds (MLM_UNITS, the cold
-  ;; MLM_COLD_UNITS, or the DotProd and I8MM units), so no new unit escapes the audits. Returns the failure count.
+  ;; MLM_COLD_UNITS, or the I8MM unit), so no new unit escapes the audits. Returns the failure count.
   (def check-unit-lists () -> i64 (!io !fs-ro)
     (let* ((audited (unit-paths (units)))
            (built (append (append (mk-unit-paths (mk-flags "" "MLM_UNITS")) (mk-unit-paths (mk-flags ""
                "MLM_COLD_UNITS")))
-                          (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c")))
+                          (list "ext/ml_mobile/ampk_tier_i8mm.c")))
            (fails (fx+ (missing-units (ext-c-files) audited built) (check-cold-units))))
       (if (fx= fails 0) (print
           "[PASS] unit lists: every ext/ml_mobile/*.c is audited and built by the Makefile, the cold units at -Oz") nil)
@@ -110,7 +121,7 @@
           (hot (mk-flags "" "MLM_UNITS"))
           (mk (read-file "Makefile"))
           (want (list "ampk_cpu" "ampk_run"
-              "ampk_tok" "ampk_pool" "ampk_wasm" "ampk_wasi" "ampk_fenv"))
+              "ampk_tok" "ampk_pool" "ampk_wasm" "ampk_fenv"))
           (rule
               (cat "COLD_F=\"$(MLM_COLD_FLAGS)\"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o"
                    " /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do"
@@ -122,7 +133,7 @@
                          "\t\t\t$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file \"$$src\" \\\n"
                          "\t\t\t--out-obj $(MLM_BUILD)/$${u%_*}_native.o || exit 1; \\\n"
                          "\tdone"))
-          (dp-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_dotprod.c")
+          (dp-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_neon.c -o $(MLM_BUILD)/ampk_tier_dotprod.o\n")
           (i8-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_i8mm.c"))
       (cond
         ((not (equal cold want))

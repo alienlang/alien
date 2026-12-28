@@ -8,12 +8,12 @@
   (import str :as s)
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
-  (import kernel_builds.common :only (units base-flags mk-flags skip cold-unit-p))
+  (import kernel_builds.common :only (units wasm-units unit-name base-flags mk-flags skip cold-unit-p))
   (import kernel_builds.runtime :only (fenv-report))
 
   ;; One wasm32 object path per unit with tag prefix.
   (def wasm-objs-tag ((us (list (pair str str))) (dir str) (tag str)) -> (list str)
-    (if (null us) nil (cons (cat dir (cat "/w" (cat tag (cat "-" (cat (sh/basename (car (car us))) ".o")))))
+    (if (null us) nil (cons (cat dir (cat "/w" (cat tag (cat "-" (cat (unit-name (car us)) ".o")))))
         (wasm-objs-tag (cdr us) dir tag))))
 
   ;; The wasm32 object of a standalone profile's ampk_run.c for one tier (tag "s" SIMD128, "r" Relaxed-SIMD).
@@ -22,7 +22,7 @@
   ;; One wasm32 object path per unit (scalar prototype).
   (def- wasm-objs ((us (list (pair str str))) (dir str)) -> (list str) (wasm-objs-tag us dir ""))
 
-  ;; Compile each unit for wasm32 with per-unit SIMD/relaxed isolation (-mrelaxed-simd ONLY on ampk_tier_wasm_relaxed.c).
+  ;; Compile each unit for wasm32 with per-unit SIMD/relaxed isolation (-mrelaxed-simd ONLY on the relaxed tier).
   (def- wasm-compile-var ((cl str) (flags (list str)) (extra (list str)) (relaxed bool)
                           (us (list (pair str str))) (objs (list str))) -> (vec any) (!io !fs-ro !exec)
     (if (null us)
@@ -32,7 +32,7 @@
                          ((and (pairp extra) (s/contains src "ampk_cpu")) (list "-Oz"))
                          ((and (pairp extra) (s/contains src "ampk_tier_wasm")) (list "-Os")) (t nil)))
              (uext (cond
-                     ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
+                     ((equal (cdr (car us)) "relaxed") (append extra (list "-mrelaxed-simd")))
                      ((and relaxed (s/contains src "ampk_cpu"))
                       (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
                      (t extra)))
@@ -146,7 +146,7 @@
                (cmn (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_fenv.c"))
                (s-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_cpu.c"
                    ""))))
-               (r-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "")
+               (r-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "relaxed")
                                     (cons "ext/ml_mobile/ampk_cpu.c" ""))))
                (mem (tc/wasm-mem-objs mem-src region-src dir))
                (typed (cp/probe "typed" dir))
@@ -209,10 +209,10 @@
         (let* ((flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-I" dir "-c")))
                (objs (wasm-objs (units) dir))
                (leaves (cons (mwb/protocol-obj dir) (tc/runtime-leaves open-src "wasm32-none" dir nil)))
-               (sobjs (wasm-objs-tag (units) dir "s")) (robjs (wasm-objs-tag (units) dir "r"))
+               (sobjs (wasm-objs-tag (units) dir "s")) (robjs (wasm-objs-tag (wasm-units t) dir "r"))
                (c0 (wasm-compile-var cl flags nil nil (units) objs))
                (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") nil (units) sobjs) c0))
-               (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl flags (list "-msimd128") t (units) robjs) c1))
+               (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl flags (list "-msimd128") t (wasm-units t) robjs) c1))
                (jobs (list (cons "s" "text") (cons "s" "speech") (cons "s" "vision")
                            (cons "r" "text") (cons "r" "speech") (cons "r" "vision")))
                (c3 (if (fx= (at c2 0) 0) (wasm-run-objs cl flags dir jobs) c2)))

@@ -184,7 +184,7 @@ It provides reusable conditional refinement and dispatch laws that future and re
 - **`ml-mobile-cpu-tiers`** (bit-exact 0-ULP):
   - **Ref:** [`lib/ml_mobile/ref_numerics.aln`](../lib/ml_mobile/ref_numerics.aln), [`lib/ml_mobile/ref_layout.aln`](../lib/ml_mobile/ref_layout.aln), [`lib/ml_mobile/ref_speech.aln`](../lib/ml_mobile/ref_speech.aln)
   - **Fast:** [`ext/ml_mobile/runtime/ampk_cpu_tiers_s.als`](../ext/ml_mobile/runtime/ampk_cpu_tiers_s.als),
-    [`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als), `ampk_tier_{neon,dotprod,i8mm,wasm}.c`
+    [`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als), `ampk_tier_{neon,i8mm,wasm}.c`
   - **Probe / Switch:** `ampk_find_tier`
   - **Domain Lean Proofs:** `make verify-ml-mobile` checks the quantization, layout, plan, vision and
     [control proofs](../bench/verify/ml_mobile/MlMobileControlProofs.lean) across 10 files (132 public

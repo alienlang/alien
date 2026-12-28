@@ -73,7 +73,7 @@
                       "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
                   (c1 (if (fx= (at c0 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list
                       "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector" "-c"
-                      "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "") c0))
+                      "ext/ml_mobile/ampk_tier_neon.c" "-o" dp))) "") c0))
                   (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list
                       "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector"
                       "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "") c1))
@@ -197,20 +197,13 @@
                               "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
                               "--export=ampk_metal_active_profile"
                               "--export=ampk_audio_encode" "--export=ampk_vad_step" "--export=ampk_vad_reset"))
-                  (r-us (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os") us))
+                  (r-us (cons (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os -mrelaxed-simd") us))
                   (rco (if (null cerr) (wasm-speech-rel-objs cl r-us dir nil) co))
-                  (wco (let ((re (cdr rco)))
-                         (if (null re)
-                           (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                                         (list "--target=wasm32-unknown-unknown" "-ffreestanding"
-                                                               "-ffunction-sections" "-fdata-sections" "-Oz" "-msimd128"
-                                                               "-I" dir "-DAMPK_WASI" "-c" "ext/ml_mobile/ampk_wasi.c"
-                                                               "-o" (cat dir "/wsp_wasi.o")))) "")
-                           re)))
+                  (rerr (cdr rco))
                   (wasm-r (cat dir "/ampk_speech_relaxed.wasm"))
                   (wasm-w (cat dir "/ampk_speech_wasi.wasm"))
-                  (e10wr (if (fx= (at wco 0) 0)
-                           (tc/build-e10-leaves-pfx "wasm32-none" "speech" dir "spw32_") (cons wco nil)))
+                  (e10wr (if (null rerr)
+                           (tc/build-e10-leaves-pfx "wasm32-none" "speech" dir "spw32_") (cons rerr nil)))
                   (e10w (cdr e10wr))
                   (lk (if (fx= (at (car e10wr) 0) 0)
                         (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-p) (append (car co) e10w)))) "")
@@ -219,9 +212,8 @@
                          (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-r) (append (car rco) e10w)))) "")
                          lk))
                   (wexps (append exps (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
-                  (wobjs (append (car co) (append e10w (list (cat dir "/wsp_wasi.o")))))
                   (lkw (if (fx= (at lkr 0) 0)
-                         (sh/exec-cmd (cons wld (append wexps (append (list "-o" wasm-w) wobjs))) "")
+                         (sh/exec-cmd (cons wld (append wexps (append (list "-o" wasm-w) (append (car co) e10w)))) "")
                          lkr)))
              (if (not (fx= (at lkw 0) 0))
                (progn (print-err (cat "[FAIL] speech wasm32 link: " (at lkw 2))) 1)
@@ -234,22 +226,22 @@
                      wasm-w)))
                       (fx+ (run-wasm-js "node" nd args) (run-wasm-js "bun" bn args))))))))))
 
-  ;; Compile speech Relaxed-SIMD objects in exact size_report.aln order (-mrelaxed-simd on relaxed tier;
-  ;; -DAMPK_WASM_RELAXED_BUILD on tiers/cpu).
+  ;; Compile speech Relaxed-SIMD objects in exact size_report.aln order (-mrelaxed-simd on the relaxed tier only;
+  ;; -DAMPK_WASM_RELAXED_BUILD on cpu). The tier source gives two objects, so each name starts with its unit number.
   (def- wasm-speech-rel-objs ((cl str) (us (list (pair str str))) (dir str) (acc (list str)))
     -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
     (if (null us)
       (cons (reverse acc) nil)
       (let* ((src (car (car us))) (opt (cdr (car us)))
-             (o (cat dir (cat "/wspr_" (cat (sh/basename src) ".o"))))
+             (o (cat dir "/wspr" (str (len us)) "_" (sh/basename src) ".o"))
              (xfl (cond ((s/ends-with src "/ampk_run.c") (list "-DAMPK_SPEECH_STRONG=1"))
-                        ((s/contains src "relaxed") (list "-mrelaxed-simd"))
                         ((s/contains src "ampk_cpu") (list
                             "-DAMPK_WASM_RELAXED_BUILD"))
                         (t nil)))
              (c (sh/exec-cmd (cons cl (append (tc/base-flags)
                                               (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
-                                                            "-ffunction-sections" "-fdata-sections" opt "-msimd128")
+                                                            "-ffunction-sections" "-fdata-sections" "-msimd128")
+                                                      (s/split-ws opt)
                                                       (append xfl (list "-I" dir "-c" src "-o" o))))) "")))
         (if (fx= (at c 0) 0) (wasm-speech-rel-objs cl (cdr us) dir (cons o acc)) (cons nil c)))))
 

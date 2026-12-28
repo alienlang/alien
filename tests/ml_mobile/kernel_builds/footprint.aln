@@ -6,7 +6,7 @@
   (import harness.mlm_a64_audit :as a64)
   (import str :as s)
   (import mlm_test_common :as tc)
-  (import kernel_builds.common :only (units base-flags mk-flags skip cold-unit-p file-bytes))
+  (import kernel_builds.common :only (units wasm-units unit-name base-flags mk-flags skip cold-unit-p file-bytes))
   (import kernel_builds.wasm :only (wasm-objs-tag wasm-run-obj wasm-kernel-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports))
 
   ;; Host-sysroot-stubbed Apple/Android glue reserve (Section 7.11, 4,000 B).
@@ -153,7 +153,7 @@
     (if (null us)
       nil
       (let* ((u (car us))
-             (o (cat dir "/fp-" prof "-" (sh/basename (car u)) ".o"))
+             (o (cat dir "/fp-" prof "-" (unit-name u) ".o"))
              (extra (if (cold-unit-p (car u)) (mk-flags "" "MLM_COLD_FLAGS") nil))
              (c (sh/exec-cmd (cons cl (append (base-flags) (append (cons "--target=aarch64-linux-gnu" (a64/unit-isa "aarch64"
                  (cdr u)))
@@ -191,7 +191,7 @@
            (flags (list wld "--no-entry" "--strip-all" "--compress-relocations" "-O2" (tc/wasm-fp-obj dir)))
            (wbase (append flags (cons (cat dir "/ampk_wasm_s.o") (tc/runtime-leaves open-src "wasm32-none" dir nil))))
            (wspeech (append wbase (list (tc/wt-obj "whisper" "wasm32-none" dir))))
-           (e10 (tc/e10-shipping-objs (cat dir "/e10w"))) (us (units))
+           (e10 (tc/e10-shipping-objs (cat dir "/e10w"))) (us (wasm-units (equal tag "r")))
            (vo (tc/with-run-obj (wasm-objs-tag us dir tag) (wasm-run-obj dir tag "vision")))
            (to (tc/with-run-obj (wasm-objs-tag us dir tag) (wasm-run-obj dir tag "text")))
            (so (tc/with-run-obj (wasm-objs-tag us dir tag) (wasm-run-obj dir tag "speech")))

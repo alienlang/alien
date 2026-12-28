@@ -79,7 +79,7 @@
                (c0 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" obj)))
                    ""))
                (c1 (if (fx= (at c0 0) 0) (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat
-                   "dotprod") (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "") c0))
+                   "dotprod") (list "-c" "ext/ml_mobile/ampk_tier_neon.c" "-o" dp))))) "") c0))
                (c1b (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat
                    "i8mm") (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "") c1))
                (has-al (not (equal tgt "")))
@@ -146,7 +146,7 @@
                "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
            (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu"
                "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector") (append extra (list "-c"
-               "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "") c1))
+               "ext/ml_mobile/ampk_tier_neon.c" "-o" dp))))) "") c1))
            (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu"
                "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector") (append extra (list "-c"
                "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "") c2))

@@ -7,7 +7,7 @@
   (import test_kernel_asm :as ka)
   (import str :as s)
   (import mlm_test_common :only (run-defs))
-  (import kernel_builds.common :only (units base-flags mk-flags fails-of skip))
+  (import kernel_builds.common :only (units unit-name base-flags mk-flags fails-of skip))
   (import kernel_builds.objects :only (decode-insn scan-objs find-a64-objdump reassemblable))
 
   ;; The flags Sections 5.1 and 7.1 require of the Makefile, as (condition name required words).
@@ -178,8 +178,8 @@
   (def- audit-a64 ((cl str) (tgt (pair str (list str))) (u (pair str str)) (opt str) (dir str)) -> i64 (!io !fs !fs-ro
       !exec)
     (let* ((flags (with-features (cdr tgt) (cdr u)))
-           (label (cat (sh/basename (car u)) (cat " " (cat (car tgt) opt))))
-           (s-path (cat dir (cat "/" (cat (car tgt) (cat opt (cat "-" (cat (sh/basename (car u)) ".s")))))))
+           (label (cat (unit-name u) (cat " " (cat (car tgt) opt))))
+           (s-path (cat dir (cat "/" (cat (car tgt) (cat opt (cat "-" (cat (unit-name u) ".s")))))))
            (su-path (cat (sub s-path 0 (fx- (len s-path) 2)) ".su"))
            (extra (unit-audit-extra (car u) opt t))
            (c (a64/to-asm cl (append (base-flags) (append flags (cons opt (cons "-nostdlibinc" (cons
@@ -585,7 +585,7 @@
 
   ;; The compiled cross-scan object filenames of the units (ampk_x.c.o).
   (def- cross-obj-names ((us (list (pair str str)))) -> (list str)
-    (if (null us) nil (cons (cat (sh/basename (car (car us))) ".o") (cross-obj-names (cdr us)))))
+    (if (null us) nil (cons (cat (unit-name (car us)) ".o") (cross-obj-names (cdr us)))))
 
   ;; One target and level: compile every unit into dir/xscan-<tgt><opt>/<unit>.o and scan those exact objects.
   (def- cross-scan-opts ((cl str) (od str) (tgt (pair str (list str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro
@@ -620,7 +620,7 @@
     (if (null us)
       0
       (let* ((u (car us))
-             (obj (cat dir (cat "/" (cat (sh/basename (car u)) ".o"))))
+             (obj (cat dir (cat "/" (cat (unit-name u) ".o"))))
              (macho (s/contains (car (cdr tgt)) "apple"))
              (d (sh/exec-cmd (if macho (list od "-d" "--triple=aarch64-linux-gnu" obj) (list od "-d" obj)) ""))
              (s-path (cat obj ".reasm.s"))
@@ -713,5 +713,5 @@
              (extra (unit-audit-extra (car u) opt nil))
              (c (sh/exec-cmd (cons cl (append (base-flags) (append (with-features (cdr tgt) (cdr u))
                                     (append extra (list opt "-nostdlibinc" "-c" (car u) "-o"
-                                    (cat dir (cat "/" (cat (sh/basename (car u)) ".o")))))))) "")))
+                                    (cat dir (cat "/" (cat (unit-name u) ".o")))))))) "")))
         (fx+ (if (fx= (at c 0) 0) 0 1) (cross-objs cl tgt opt (cdr us) dir))))))

@@ -76,8 +76,6 @@ ext/ml_mobile/ampk_ops_full_attn_leaf_s.aln
 ext/ml_mobile/ampk_sample.c
 ext/ml_mobile/ampk_sample_leaf_s.aln
 ext/ml_mobile/ampk_scalar_s.aln
-ext/ml_mobile/ampk_tier_dotprod.c
-ext/ml_mobile/ampk_tier_dotprod_leaf_s.aln
 ext/ml_mobile/ampk_tier_i8mm.c
 ext/ml_mobile/ampk_tier_i8mm_leaf_s.aln
 ext/ml_mobile/ampk_tier_neon.c
@@ -85,8 +83,6 @@ ext/ml_mobile/ampk_tier_neon_leaf_s.aln
 ext/ml_mobile/ampk_tier_scalar.c
 ext/ml_mobile/ampk_tier_wasm.c
 ext/ml_mobile/ampk_tier_wasm_leaf_s.aln
-ext/ml_mobile/ampk_tier_wasm_relaxed.c
-ext/ml_mobile/ampk_tier_wasm_relaxed_leaf_s.aln
 ext/ml_mobile/ampk_tiers.c
 ext/ml_mobile/ampk_tiers_leaf_s.aln
 ext/ml_mobile/include/ampk_fenv.h
