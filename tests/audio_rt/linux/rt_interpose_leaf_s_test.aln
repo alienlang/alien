@@ -2,11 +2,10 @@
 ;;; interposer dispatch leaves in `ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln`. The suite compiles
 ;;; the leaves for the host and for AArch64 under `--alien-s --hidden -O2 --verify-ir`, which runs the
 ;;; independent `--strict-unpriv` IR verifier, and audits hidden symbols and undefined references when
-;;; the binutils for that are present. One C oracle then checks every flag combination, the size and
-;;; errno boundaries, and deterministic fuzz against the linked object and against the copies a
-;;; standalone `adsp_rt_interpose.c` build actually compiles. Ten one-site source mutants, one per
-;;; leaf, must each fail that same oracle with the exit code of the leaf they broke. A separate
-;;; preload probe exercises the C wrappers and checks six one-site wrapper faults in both modes.
+;;; the binutils for that are present. The Alien oracle runs the same flag, boundary and fuzz cases
+;;; against the compiled leaf object and the dispatch functions compiled by standalone
+;;; `adsp_rt_interpose.c`. Ten leaf mutants must fail with the corresponding leaf's exit code.
+;;; The preload probes also catch six C wrapper faults in each build mode.
 
 (import sh :as sh)
 (import str :as s)
@@ -40,96 +39,6 @@
 (def- count-text ((src str) (needle str) (from i64) (n i64)) -> i64
   (let ((p (string-find src needle from)))
     (if (fx< p 0) n (count-text src needle (fx+ p 1) (fx+ n 1)))))
-
-;; The oracle on its own, without includes, so both builds run exactly the same checks. The linked
-;; build puts its headers in front of it, while the standalone build appends it to the interposer
-;; itself and lets the C preprocessor choose which definitions are active. Each leaf owns an exit
-;; code, which is what lets a mutant be pinned on the leaf it broke rather than on a broken fixture.
-(def- oracle-main () -> str
-  (cat
-       "/* Reference routes in the shape the wrappers had before the leaves existed, so parity means the\n"
-       " * precedence survived rather than that two transcriptions of one expression agree. */\n"
-       "static int64_t ip_ref_alloc(int64_t r, int64_t h) { return (r || !h) ? 1 : 0; }\n"
-       "static int64_t ip_ref_calloc(int64_t r, int64_t h, int64_t ov) {\n"
-       "  if (r || !h) return ov ? 2 : 1;\n"
-       "  return 0;\n"
-       "}\n"
-       "static int64_t ip_ref_realloc(int64_t b, int64_t r, int64_t h, int64_t p) {\n"
-       "  if (b) return 3;\n"
-       "  return (r || !h) ? (p ? 2 : 1) : 0;\n"
-       "}\n"
-       "static int64_t ip_ref_reallocarray(int64_t ov, int64_t b, int64_t r, int64_t p, int64_t a, int64_t re) {\n"
-       "  if (ov) return 4;\n"
-       "  if (b) return 3;\n"
-       "  if (r) return p ? 2 : 1;\n"
-       "  return a ? 0 : (re ? 5 : 2);\n"
-       "}\n"
-       "static int64_t ip_ref_free(int64_t p, int64_t b) { return (!p || b) ? 1 : 0; }\n"
-       "static int64_t ip_ref_copy(int64_t n, int64_t o) { return (int64_t)((uint64_t)n < (uint64_t)o ? (uint64_t)n : (uint64_t)o); }\n"
-       "static int64_t ip_ref_chk(int64_t c, int64_t ok) {\n"
-       "  if (c) return 0;\n"
-       "  if (!ok) return 6;\n"
-       "  return 7;\n"
-       "}\n"
-       "static int64_t ip_ref_chain(int64_t a, int64_t b) { return a ? 0 : (b ? 5 : 2); }\n"
-       "static int64_t ip_ref_fixed(int64_t f, int64_t m) { return (f & m) != 0 ? 1 : 0; }\n"
-       "static int64_t ip_ref_clock(int64_t rc, int64_t e, int64_t en) { return rc == 0 ? 0 : (e ? e : en); }\n"
-       "static int64_t ip_cases;\n"
-       "#define IP_CHECK(code, got, want) do { ip_cases++; if ((got) != (want)) return (code); } while (0)\n"
-       "static uint64_t ip_rng_state = 0x9E3779B97F4A7C15ull;\n"
-       "static uint64_t ip_rng(void) {\n"
-       "  uint64_t x = ip_rng_state; x ^= x << 13; x ^= x >> 7; x ^= x << 17; ip_rng_state = x; return x;\n"
-       "}\n"
-       "int main(void) {\n"
-       "  /* Flags arrive as 0 or 1 today, but the leaves read any nonzero value as set, so the sweep uses\n"
-       "   * negative and high-bit spellings too and covers every combination each leaf can see. */\n"
-       "  static const int64_t F[4] = {0, 1, -3, (int64_t)1 << 62};\n"
-       "  for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) {\n"
-       "    IP_CHECK(11, adsp_rt_ip_alloc_route(F[a], F[b]), ip_ref_alloc(F[a], F[b]));\n"
-       "    IP_CHECK(15, adsp_rt_ip_free_early(F[a], F[b]), ip_ref_free(F[a], F[b]));\n"
-       "    IP_CHECK(17, adsp_rt_ip_chk_route(F[a], F[b]), ip_ref_chk(F[a], F[b]));\n"
-       "    IP_CHECK(18, adsp_rt_ip_chain_route(F[a], F[b]), ip_ref_chain(F[a], F[b]));\n"
-       "  }\n"
-       "  for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) for (int c = 0; c < 4; c++)\n"
-       "    IP_CHECK(12, adsp_rt_ip_calloc_route(F[a], F[b], F[c]), ip_ref_calloc(F[a], F[b], F[c]));\n"
-       "  for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) for (int c = 0; c < 4; c++) for (int d = 0; d < 4; d++)\n"
-       "    IP_CHECK(13, adsp_rt_ip_realloc_route(F[a], F[b], F[c], F[d]), ip_ref_realloc(F[a], F[b], F[c], F[d]));\n"
-       "  for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) for (int c = 0; c < 4; c++)\n"
-       "  for (int d = 0; d < 4; d++) for (int e = 0; e < 4; e++) for (int g = 0; g < 4; g++)\n"
-       "    IP_CHECK(14, adsp_rt_ip_reallocarray_route(F[a], F[b], F[c], F[d], F[e], F[g]),\n"
-       "             ip_ref_reallocarray(F[a], F[b], F[c], F[d], F[e], F[g]));\n"
-       "  /* Sizes around the arena, the recorded-size limit and the signed boundary a huge size_t crosses. */\n"
-       "  static const int64_t SZ[] = {0, 1, 15, 16, 17, 31, 32, 65503, 65520, 65536, 65537, 2147483647,\n"
-       "    (int64_t)1 << 31, ((int64_t)1 << 32) - 1, (int64_t)1 << 32, ((int64_t)1 << 62), INT64_MAX,\n"
-       "    INT64_MIN, INT64_MIN + 1, -65536, -2, -1};\n"
-       "  for (unsigned a = 0; a < sizeof(SZ) / sizeof(SZ[0]); a++)\n"
-       "    for (unsigned b = 0; b < sizeof(SZ) / sizeof(SZ[0]); b++)\n"
-       "      IP_CHECK(16, adsp_rt_ip_copy_len(SZ[a], SZ[b]), ip_ref_copy(SZ[a], SZ[b]));\n"
-       "  /* mremap flags and clock results, including empty masks, multi-bit masks and a clear errno. */\n"
-       "  static const int64_t FL[] = {0, 1, 2, 3, 4, 5, 7, 16, 0x7fffffff, -1, INT64_MIN, (int64_t)1 << 40};\n"
-       "  static const int64_t MK[] = {0, 1, 2, 3, 4, 16, -1, INT64_MIN};\n"
-       "  for (unsigned a = 0; a < sizeof(FL) / sizeof(FL[0]); a++)\n"
-       "    for (unsigned b = 0; b < sizeof(MK) / sizeof(MK[0]); b++)\n"
-       "      IP_CHECK(19, adsp_rt_ip_mremap_fixed(FL[a], MK[b]), ip_ref_fixed(FL[a], MK[b]));\n"
-       "  static const int64_t RC[] = {0, 1, -1, 22, -22, 38, INT64_MIN, INT64_MAX};\n"
-       "  static const int64_t ER[] = {0, 1, 4, 22, 38, -1, 133, INT64_MAX};\n"
-       "  for (unsigned a = 0; a < sizeof(RC) / sizeof(RC[0]); a++)\n"
-       "    for (unsigned b = 0; b < sizeof(ER) / sizeof(ER[0]); b++)\n"
-       "      IP_CHECK(20, adsp_rt_ip_clock_nanosleep_result(RC[a], ER[b], 38), ip_ref_clock(RC[a], ER[b], 38));\n"
-       "  /* Deterministic fuzz over the arithmetic leaves, where the input space isn't a small flag cube. */\n"
-       "  for (int i = 0; i < 3000; i++) {\n"
-       "    int64_t a = (int64_t)ip_rng(), b = (int64_t)ip_rng(), c = (int64_t)ip_rng();\n"
-       "    if (i % 3 == 0) a &= 0xfffff;\n"
-       "    if (i % 5 == 0) b = (int64_t)(ip_rng() % 131072);\n"
-       "    IP_CHECK(16, adsp_rt_ip_copy_len(a, b), ip_ref_copy(a, b));\n"
-       "    IP_CHECK(19, adsp_rt_ip_mremap_fixed(a, b), ip_ref_fixed(a, b));\n"
-       "    IP_CHECK(20, adsp_rt_ip_clock_nanosleep_result(i % 7 == 0 ? 0 : a, i % 4 == 0 ? 0 : b, c),\n"
-       "             ip_ref_clock(i % 7 == 0 ? 0 : a, i % 4 == 0 ? 0 : b, c));\n"
-       "  }\n"
-       "  if (ip_cases < 2000) return 90;\n"
-       "  printf(\"cases=%lld\\n\", (long long)ip_cases);\n"
-       "  return 0;\n"
-       "}\n"))
 
 ;; Expected hidden leaves, in source order.
 (def- leaf-syms () -> (list str)
@@ -177,17 +86,32 @@
                        (cat label " doesn't define exactly the 10 hidden dispatch leaves:\n" (at r 1)))))
       0)))
 
-;; Build and run the oracle against leaf object obj, returning its exit code and stdout. Compile
-;; failures fail the suite here, since a mutant that doesn't build proves nothing about the oracle.
-(def- run-oracle-obj ((cc str) (tdir str) (tag str) (obj str)) -> (vec any) (!fs !exec)
-  (let* ((src (sh/path-join tdir (cat tag ".c")))
-         (bin (sh/path-join tdir tag))
-         (_ (write-file src (cat "#include <stdint.h>\n#include <stdio.h>\n#include <adsp_rt_interpose_leaf_s.h>\n"
-                                 (oracle-main))))
-         (r (sh/exec-cmd (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" tdir) src obj "-o" bin) "")))
-    (progn
-      (assert-true (fx= (at r 0) 0) (cat "compile oracle " tag " failed:\n" (at r 1) (at r 2)))
-      (sh/exec-cmd (list bin) ""))))
+;; Build the Alien program and its lookup adapter as separate link units. The adapter needs
+;; to live in the preload DSO for glibc's RTLD_NEXT lookup to start from that DSO.
+(def- compile-driver ((root str) (tdir str) (target str)) -> str (!fs !fs-ro !exec)
+  (let* ((src (read-file (sh/path-join root "tests/audio_rt/bridges/rt_interpose_leaf_driver.aln")))
+         (marker "\n;;; dlsym adapter link unit\n")
+         (split (string-find src marker 0))
+         (_ (assert-true (fx> split 0) "missing driver link-unit boundary"))
+         (driver (sh/path-join tdir "driver.aln"))
+         (lookup (sh/path-join tdir "lookup.aln"))
+         (obj (sh/path-join tdir "driver.o"))
+         (base (list (sh/path-join root "build/alien") "-O2" "--target" target)))
+    (write-file driver (sub src 0 split))
+    (write-file lookup (sub src (fx+ split (len marker)) (len src)))
+    (let ((r (sh/exec-cmd (append base (list "--caps" "ffi,io" "--file" driver "--out-obj" obj)) "")))
+      (assert-true (fx= (at r 0) 0) (cat "compile Alien driver failed:\n" (at r 1) (at r 2))))
+    (let ((r (sh/exec-cmd (append base (list "--lib" "--lib-prefix" "ip_probe" "--caps" "ffi" "--file" lookup
+                                           "--out-obj" (sh/path-join tdir "lookup.o"))) "")))
+      (assert-true (fx= (at r 0) 0) (cat "compile Alien lookup adapter failed:\n" (at r 1) (at r 2))))
+    obj))
+
+;; Link and run the same oracle against one real dispatch object. A link failure cannot kill a mutant.
+(def- run-oracle-obj ((cc str) (tdir str) (driver str) (tag str) (obj str)) -> (vec any) !exec
+  (let* ((bin (sh/path-join tdir tag))
+         (r (sh/exec-cmd (list cc "-Wl,-z,defs" driver obj "-ldl" "-pthread" "-o" bin) "")))
+    (assert-true (fx= (at r 0) 0) (cat "link oracle " tag " failed:\n" (at r 1) (at r 2)))
+    (sh/exec-env (list (cons "ADSP_TEST_PROBE" nil)) (list bin) "")))
 
 ;; One-site mutants as (label anchor replacement want-exit). Anchors carry enough context to match a
 ;; single site, and the replacements break precedence or a boundary rather than the syntax, so each
@@ -211,7 +135,7 @@
     (vec "clock" "(return (if (!= err 0) err enosys))" "(return (if (!= err 0) enosys err))" "20")))
 
 ;; Compile and run every mutant in rows, requiring each one to fail with its own leaf's exit code.
-(def- run-mutants ((root str) (cc str) (tdir str) (target str) (src-txt str) (rows (list (vec str))) (n i64)) -> i64 (!io !fs !exec)
+(def- run-mutants ((root str) (cc str) (tdir str) (target str) (driver str) (src-txt str) (rows (list (vec str))) (n i64)) -> i64 (!io !fs !exec)
   (if (null rows)
     n
     (let* ((row (car rows)) (label (at row 0)) (anchor (at row 1))
@@ -223,101 +147,44 @@
            (rc (compile-leaf root msrc mobj target "")))
       (progn
         (assert-true (fx= (at rc 0) 0) (cat "mutant " label " didn't compile:\n" (at rc 1) (at rc 2)))
-        (let ((rr (run-oracle-obj cc tdir (cat "oracle_mutant_" label) mobj)))
+        (let ((rr (run-oracle-obj cc tdir driver (cat "oracle_mutant_" label) mobj)))
           (assert-true (equal (str (at rr 0)) (at row 3))
                        (cat "mutant " label " must fail with rc=" (at row 3) ", got rc=" (str (at rr 0)))))
-        (run-mutants root cc tdir target src-txt (cdr rows) (fx+ n 1))))))
+        (run-mutants root cc tdir target driver src-txt (cdr rows) (fx+ n 1))))))
 
-;; Run the oracle against the standalone interposer, plain and fortified. The translation unit is
-;; adsp_rt_interpose.c itself with the oracle appended, because glibc rejects the interposer's
-;; vprintf and putchar definitions when they arrive through an include under -Werror.
-(def- run-standalone ((root str) (cc str) (tdir str)) -> str (!io !fs !fs-ro !exec)
-  (let* ((inc-dir (sh/path-join root "ext/audio_rt/linux"))
-         (tu (sh/path-join tdir "ip_standalone_dispatch.c"))
-         (body (cat (read-file (sh/path-join inc-dir "adsp_rt_interpose.c")) "\n" (oracle-main)))
-         (_ (write-file tu body))
-         (_2 (assert-true (equal (read-file tu) body) "standalone unit isn't the interposer plus the oracle"))
-         (base (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC" "-Wl,-z,defs"))
-         (r0 (sh/exec-cmd (append base (list (cat "-I" inc-dir) tu "-ldl" "-pthread" "-o" (sh/path-join tdir "oracle_standalone"))) ""))
-         (r1 (sh/exec-cmd (append base (list "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_STANDALONE=1" (cat "-I" inc-dir) tu
-                                             "-ldl" "-pthread" "-o" (sh/path-join tdir "oracle_standalone_fortified"))) "")))
-    (progn
-      (assert-true (fx= (at r0 0) 0) (cat "compile standalone interposer unit failed:\n" (at r0 1) (at r0 2)))
-      (assert-true (fx= (at r1 0) 0) (cat "compile fortified standalone interposer unit failed:\n" (at r1 1) (at r1 2)))
-      (let ((a (sh/exec-cmd (list (sh/path-join tdir "oracle_standalone")) ""))
-            (b (sh/exec-cmd (list (sh/path-join tdir "oracle_standalone_fortified")) "")))
-        (progn
-          (assert-true (fx= (at a 0) 0) (cat "standalone dispatch parity failed rc=" (str (at a 0))))
-          (assert-true (fx= (at b 0) 0) (cat "fortified standalone dispatch parity failed rc=" (str (at b 0))))
-          (s/trim (at a 1)))))))
+;; Use the same symbol list for object audits and the standalone link.
+(def- globalize-flags ((names (list str)) (args (list str))) -> (list str)
+  (if (null names)
+    args
+    (globalize-flags (cdr names) (cons (cat "--globalize-symbol=" (car names)) args))))
 
-;; Wrap only the interposer's dlsym calls to simulate a libc with missing optional entries.
-;; This shim links into the interposer so RTLD_NEXT still starts from the interposer's DSO.
-(def- wrapper-lookup () -> str
-  (cat "#define _GNU_SOURCE\n#include <stdlib.h>\n#include <string.h>\n"
-       "extern void *__real_dlsym(void *, const char *);\n"
-       "void *__wrap_dlsym(void *handle, const char *name) {\n"
-       "  if (!strcmp(name, \"__fread_unlocked_chk\") || !strcmp(name, \"reallocarray\") ||\n"
-       "      !strcmp(name, \"clock_nanosleep\")) return NULL;\n"
-       "  if (!strcmp(name, \"fread_unlocked\") && getenv(\"ADSP_TEST_NO_UNLOCKED\")) return NULL;\n"
-       "  return __real_dlsym(handle, name);\n"
-       "}\n"))
+;; Expose just the ten compiled dispatch functions to the Alien driver. Marking inline used makes the
+;; selected compiler emit the actual static bodies from the original TU, on GCC and Clang alike.
+;; Objcopy then changes their binding without changing code.
+(def- run-standalone-mode ((cc str) (objcopy str) (src str) (tdir str) (driver str) (tag str)
+                           (flags (list str))) -> i64 !exec
+  (let* ((obj (sh/path-join tdir (cat tag ".o")))
+         (base (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC" "-Dinline=__attribute__((used))"))
+         (r (sh/exec-cmd (append base flags (list "-c" src "-o" obj)) "")))
+    (assert-true (fx= (at r 0) 0) (cat "compile " tag " failed:\n" (at r 1) (at r 2)))
+    (let ((expose (sh/exec-cmd (cons objcopy (globalize-flags (leaf-syms) (list obj))) "")))
+      (assert-true (fx= (at expose 0) 0) (cat "expose " tag " dispatch symbols failed:\n" (at expose 1) (at expose 2))))
+    (let ((out (run-oracle-obj cc tdir driver tag obj)))
+      (assert-true (and (fx= (at out 0) 0) (equal (at out 1) "cases=14124\n"))
+                   (cat tag " dispatch parity failed rc=" (str (at out 0)) ":\n" (at out 1) (at out 2))))))
 
-;; The executable's exported fread_unlocked forwards to the checked entry. A second entry detects
-;; the old PLT recursion without exhausting the stack. The direct preload call also tests the
-;; plain wrapper with and without libc's unlocked symbol.
-(def- wrapper-main () -> str
-  (cat "#define _GNU_SOURCE\n"
-       "#include <dlfcn.h>\n#include <errno.h>\n#include <malloc.h>\n#include <signal.h>\n"
-       "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n"
-       "extern size_t __fread_unlocked_chk(void *, size_t, size_t, size_t, FILE *);\n"
-       "size_t (fread_unlocked)(void *p, size_t sz, size_t n, FILE *stream) {\n"
-       "  static int active;\n"
-       "  if (active) _Exit(41);\n"
-       "  active = 1;\n"
-       "  size_t result = __fread_unlocked_chk(p, sz * n, sz, n, stream);\n"
-       "  active = 0;\n"
-       "  return result;\n"
-       "}\n"
-       "static void expected_abort(int signum) { (void)signum; _Exit(0); }\n"
-       "static int read_case(int bounds) {\n"
-       "  char input[] = \"abcd\", buf[8] = {0};\n"
-       "  FILE *stream = fmemopen(input, 4, \"r\");\n"
-       "  if (!stream) return 60;\n"
-       "  if (bounds) {\n"
-       "    if (signal(SIGABRT, expected_abort) == SIG_ERR) return 61;\n"
-       "    (void)__fread_unlocked_chk(buf, 3, 1, 4, stream);\n"
-       "    return 42;\n"
-       "  }\n"
-       "  size_t n = (fread_unlocked)(buf, 1, 4, stream);\n"
-       "  if (n != 4 || memcmp(buf, input, 4)) return 43;\n"
-       "  size_t (*plain)(void *, size_t, size_t, FILE *) = dlsym(RTLD_NEXT, \"fread_unlocked\");\n"
-       "  if (!plain) return 62;\n"
-       "  rewind(stream);\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  if (plain(buf, 1, 4, stream) != 4 || memcmp(buf, input, 4)) return 44;\n"
-       "  if (fclose(stream)) return 63;\n"
-       "  printf(\"OK read=%zu\\n\", n);\n"
-       "  return 0;\n"
-       "}\n"
-       "static int route_case(void) {\n"
-       "  volatile size_t huge = SIZE_MAX / 2 + 1;\n"
-       "  errno = 0;\n"
-       "  if (reallocarray(NULL, huge, 2) != NULL || errno != ENOMEM) return 45;\n"
-       "  void *p = reallocarray(NULL, 31, 132);\n"
-       "  if (!p || malloc_usable_size(p) < 31 * 132) return 46;\n"
-       "  free(p);\n"
-       "  struct timespec bad = {0, -1};\n"
-       "  if (clock_nanosleep(CLOCK_MONOTONIC, 0, &bad, NULL) != EINVAL) return 47;\n"
-       "  return 0;\n"
-       "}\n"
-       "int main(int argc, char **argv) {\n"
-       "  if (argc != 2) return 64;\n"
-       "  if (!strcmp(argv[1], \"read\")) return read_case(0);\n"
-       "  if (!strcmp(argv[1], \"bounds\")) return read_case(1);\n"
-       "  if (!strcmp(argv[1], \"routes\")) return route_case();\n"
-       "  return 65;\n"
-       "}\n"))
+;; The original C translation unit must pass the full sweep both plain and with fortify requested.
+;; Without objcopy the static bodies can't be linked, so only these sweeps skip and the rest still runs.
+(def- run-standalone ((root str) (cc str) (tdir str) (driver str)) -> i64 (!io !exec)
+  (let ((objcopy (or (sh/which "objcopy") (sh/which "llvm-objcopy")))
+        (src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")))
+    (if (null objcopy)
+      (progn (print "[SKIP] rt_interpose_leaf_s_test (standalone dispatch sweeps): objcopy not found") 0)
+      (progn
+        (run-standalone-mode cc objcopy src tdir driver "oracle_standalone" nil)
+        (run-standalone-mode cc objcopy src tdir driver "oracle_standalone_fortified"
+                             (list "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_STANDALONE=1"))
+        1))))
 
 ;; Mutate C call sites only. Each row names its probe and exact exit status.
 (def- wrapper-faults () -> (list (vec str))
@@ -338,7 +205,7 @@
 ;; Build the preload library with the selected production leaf mode and the wrapped lookup.
 (def- build-preload ((base (list str)) (tdir str) (tag str) (src str)) -> str !exec
   (let* ((so (sh/path-join tdir (cat tag ".so")))
-         (r (sh/exec-cmd (append base (list src (sh/path-join tdir "wrapper_lookup.c")
+         (r (sh/exec-cmd (append base (list src (sh/path-join tdir "lookup.o")
                                            "-ldl" "-pthread" "-o" so)) "")))
     (progn
       (assert-true (fx= (at r 0) 0) (cat "build preload " tag " failed:\n" (at r 1) (at r 2)))
@@ -346,8 +213,8 @@
 
 ;; Apply the preload only inside the test process, with a time limit even on mutated code.
 (def- check-wrapper ((bin str) (so str) (probe str) (no-unlocked bool) (rc str) (stdout str)) -> i64 (!fs-ro !exec)
-  (let* ((env (list (cons "LD_PRELOAD" so) (cons "ADSP_TEST_NO_UNLOCKED" (if no-unlocked "1" nil))))
-         (r (sh/exec-timeout 5 env (list bin probe) "")))
+  (let* ((env (list (cons "LD_PRELOAD" so) (cons "ADSP_TEST_PROBE" probe) (cons "ADSP_TEST_NO_UNLOCKED" (if no-unlocked "1" nil))))
+         (r (sh/exec-timeout 5 env (list bin) "")))
     (assert-true (and (equal (str (at r 0)) rc) (equal (at r 1) stdout))
                  (cat so " " probe " expected exit " rc " and stdout " stdout
                       ", got exit " (str (at r 0)) ":\n" (at r 1) (at r 2)))))
@@ -372,7 +239,7 @@
   (let* ((bin (sh/path-join tdir "wrapper_probe"))
          (base (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC"
                              "-fsemantic-interposition" "-shared"
-                             "-D_FORTIFY_SOURCE=2" "-Wl,-z,defs" "-Wl,--wrap=dlsym" (cat "-I" (sh/dirname src)))
+                             "-D_FORTIFY_SOURCE=2" "-Wl,-z,defs" "-Wl,--wrap=dlsym" "-Wl,--defsym,__wrap_dlsym=ip_probe_lookup" (cat "-I" (sh/dirname src)))
                        leaf-args))
          (so (build-preload base tdir mode src)))
     (progn
@@ -382,26 +249,34 @@
       (check-wrapper bin so "routes" t "0" "")
       (run-wrapper-faults base tdir bin (read-file src) mode (wrapper-faults)))))
 
-;; Compile the fixtures and run the preload probes against both production dispatch builds.
-(def- check-wrappers ((root str) (cc str) (tdir str) (target str) (leaf str)) -> i64 (!io !fs !fs-ro !exec)
+;; Layout constants the generated arena header has to carry, and the only ones it may carry. The
+;; interposer pins each against C sizeof or offsetof, so an unlisted layout would go unpinned.
+(def- arena-layout () -> (list str)
+  (list "block_t_SIZEOF 32" "block_t_OFF_size 0" "block_t_OFF_payload 16" "cursor_t_SIZEOF 8" "cursor_t_OFF_used 0"
+        "gate_t_SIZEOF 8" "gate_t_OFF_state 0" "report_t_SIZEOF 64" "report_t_OFF_prefix 0" "report_t_OFF_name 20"
+        "report_t_OFF_suffix 34"))
+
+;; Export fread_unlocked from the probe executable so the preload's PLT can bind to it.
+(def- check-wrappers ((root str) (cc str) (tdir str) (target str) (leaf str) (driver str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c"))
          (arena (sh/path-join tdir "adsp_interpose_s.o"))
          (rs (compile-leaf root (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln") arena target
                            (sh/path-join tdir "adsp_interpose_s.h")))
-         (main-src (sh/path-join tdir "wrapper_probe.c"))
          (bin (sh/path-join tdir "wrapper_probe")))
-    (progn
-      (assert-true (fx= (at rs 0) 0) (cat "compile interposer arena leaves failed:\n" (at rs 1) (at rs 2)))
-      (write-file (sh/path-join tdir "wrapper_lookup.c") (wrapper-lookup))
-      (write-file main-src (wrapper-main))
-      (let ((r (sh/exec-cmd (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fno-builtin"
-                                 "-rdynamic" main-src "-ldl" "-o" bin) "")))
-        (assert-true (fx= (at r 0) 0) (cat "build wrapper probe failed:\n" (at r 1) (at r 2))))
-      (let ((linked (check-wrapper-mode cc tdir src "linked" (list "-DADSP_INTERPOSE_USE_S=1" (cat "-I" tdir) arena leaf)))
-            (standalone (check-wrapper-mode cc tdir src "standalone" (list "-DADSP_INTERPOSE_STANDALONE=1"))))
-        (print (cat "[OK] rt_interpose_leaf_s_test: preload regression exited 0 with OK read=4 in both modes; "
-                    (str linked) " linked and " (str standalone) " standalone C wrapper faults killed"))
-        0))))
+    (assert-true (fx= (at rs 0) 0) (cat "compile interposer arena leaves failed:\n" (at rs 1) (at rs 2)))
+    (let ((hdr (read-file (sh/path-join tdir "adsp_interpose_s.h"))))
+      (assert-true (and (equal (first-missing hdr (arena-layout) "#define adsp_ip_" "\n") "")
+                        (fx= (count-text hdr "#define adsp_ip_" 0 0) 11))
+                   "generated arena header doesn't match the pinned block, cursor, gate and report layouts"))
+    (let ((r (sh/exec-cmd (list cc "-rdynamic" "-Wl,--defsym,fread_unlocked=ip_probe_unlocked"
+                                driver leaf "-ldl" "-o" bin) "")))
+      (assert-true (fx= (at r 0) 0) (cat "link wrapper probe failed:\n" (at r 1) (at r 2))))
+    (let ((linked (check-wrapper-mode cc tdir src "linked" (list "-DADSP_INTERPOSE_USE_S=1" (cat "-I" tdir) arena leaf)))
+          (standalone (check-wrapper-mode cc tdir src "standalone" (list "-DADSP_INTERPOSE_STANDALONE=1"))))
+      (assert-true (and (fx= linked 6) (fx= standalone 6)) "expected all twelve wrapper faults")
+      (print (cat "[OK] rt_interpose_leaf_s_test: preload regression exited 0 with OK read=4 in both modes; "
+                  (str linked) " linked and " (str standalone) " standalone C wrapper faults killed"))
+      0)))
 
 ;; Compile and audit both targets, then run parity and the mutants inside temp directory tdir.
 (def- run-in-tmp ((root str) (cc str) (target str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -422,17 +297,20 @@
                      "generated header doesn't declare exactly the 10 dispatch leaves"))
       (audit-obj (sh/path-join tdir "adsp_rt_interpose_leaf_s_x64.o") "x86-64")
       (audit-obj a64-o "AArch64")
-      (let* ((rr (run-oracle-obj cc tdir "oracle_leaf" obj))
-             (_ (assert-true (fx= (at rr 0) 0) (cat "dispatch leaf parity failed rc=" (str (at rr 0)) ":\n" (at rr 2))))
-             (cases (s/trim (at rr 1)))
-             (sa (run-standalone root cc tdir))
-             (_2 (assert-true (equal sa cases) (cat "standalone ran " sa " but the leaf object ran " cases)))
-             (killed (run-mutants root cc tdir target (read-file src) (mutants) 0)))
-        (progn
-          (check-wrappers root cc tdir target obj)
+      (let* ((driver (compile-driver root tdir target))
+             (rr (run-oracle-obj cc tdir driver "oracle_leaf" obj)))
+        (assert-true (and (fx= (at rr 0) 0) (equal (at rr 1) "cases=14124\n"))
+                     (cat "dispatch leaf parity failed rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
+        (let* ((standalone (run-standalone root cc tdir driver))
+               (killed (run-mutants root cc tdir target driver (read-file src) (mutants) 0)))
+          (assert-true (fx= killed 10) "expected all ten dispatch leaf mutants")
+          (check-wrappers root cc tdir target obj driver)
           (print (cat "[OK] rt_interpose_leaf_s_test: 10 dispatch leaves verified on x86-64 and AArch64 "
-                      "(--verify-ir, header 10/10), " cases " differential cases green on the linked object and "
-                      "the standalone interposer, " (str killed) " mutants killed"))
+                      "(--verify-ir, header 10/10), " (s/trim (at rr 1)) " differential cases green on "
+                      (if (fx= standalone 1)
+                        "each of the linked, plain standalone and fortified standalone builds"
+                        "the linked build (standalone sweeps skipped)")
+                      ", " (str killed) " mutants killed"))
           0)))))
 
 ;; Suite entry point: skips cleanly off Linux or without a C compiler, and otherwise runs everything.

@@ -3,6 +3,16 @@
 ;;; `--alien-s --hidden -O2 --verify-ir --emit-header adsp_interpose_s.h`, which generates the only C
 ;;; declaration of these leaves. Builds without the object use the copies in `adsp_rt_interpose.c` itself.
 
+;; One arena block at its smallest: the recorded size, then a 16-byte-aligned payload that is never empty.
+(struct-layout adsp_ip_block_t (size i64) (payload (array u8 16) :align 16))
+
+;; The two words C owns and only these leaves touch: the arena bump offset and the three-state init gate.
+(struct-layout adsp_ip_cursor_t (used u64))
+(struct-layout adsp_ip_gate_t (state u64))
+
+;; Shortest report buffer the formatter accepts: both fixed texts and 14 bytes of the function name.
+(struct-layout adsp_ip_report_t (prefix (array u8 20)) (name (array u8 14)) (suffix (array u8 30)))
+
 ;; Return 1 iff unsigned address `ptr_addr` lies in `[lo, lo + cap)` without wraparound.
 (def adsp_s_ip_boot_in_range ((ptr_addr i64) (lo i64) (cap i64)) -> i64
   (if (or (<= cap 0) (u< ptr_addr lo)) (return 0))
@@ -12,17 +22,17 @@
 ;; Writes 8-byte size tag, optionally zeroes payload, and returns payload byte offset or -1 on exhaustion.
 (def adsp_s_ip_boot_alloc ((arena (slice u8 mut)) (off_sl (slice u8 mut)) (sz i64) (zero i64)) -> i64
   (let ((cap i64 (len arena)))
-    (if (or (< cap 32) (< (len off_sl) 8) (u> sz (- cap 32))) (return -1))
-    (let* ((req i64 (if (= sz 0) 16 sz))
-           (total i64 (+ 16 (bit-and (+ req 15) -16))))
+    (if (or (< cap (sizeof adsp_ip_block_t)) (< (len off_sl) (sizeof adsp_ip_cursor_t)) (u> sz (- cap (sizeof adsp_ip_block_t)))) (return -1))
+    (let* ((req i64 (if (= sz 0) (countof adsp_ip_block_t payload) sz))
+           (total i64 (+ (offsetof adsp_ip_block_t payload) (bit-and (+ req (- (alignof adsp_ip_block_t) 1)) (- 0 (alignof adsp_ip_block_t))))))
       (if (u> total cap) (return -1))
       (while (= 1 1)
-        (let ((cur i64 (atomic-load-acq-u64 off_sl 0)))
+        (let ((cur i64 (atomic-load-acq-u64 off_sl (offsetof adsp_ip_cursor_t used))))
           (if (u> cur (- cap total)) (return -1))
-          (if (= (atomic-cas-u64! off_sl 0 cur (+ cur total)) cur)
+          (if (= (atomic-cas-u64! off_sl (offsetof adsp_ip_cursor_t used) cur (+ cur total)) cur)
             (progn
-              (put-u64! arena cur sz)
-              (let ((pay i64 (+ cur 16)))
+              (field-put! adsp_ip_block_t size arena cur sz)
+              (let ((pay i64 (+ cur (offsetof adsp_ip_block_t payload))))
                 (if (!= zero 0)
                   (let ((i i64 0))
                     (while (< i req)
@@ -31,13 +41,13 @@
                 (return pay)))))))
     (return -1)))
 
-;; Return the recorded allocation size for bootstrap pointer `ptr_addr` in `[lo + 16, lo + len(arena))`, or 0.
+;; Return the recorded allocation size for bootstrap pointer `ptr_addr` past the first header, or 0.
 (def adsp_s_ip_boot_size ((arena (slice u8)) (ptr_addr i64) (lo i64)) -> i64
   (let ((cap i64 (len arena)))
-    (if (or (< cap 16) (u< ptr_addr lo)) (return 0))
+    (if (or (< cap (offsetof adsp_ip_block_t payload)) (u< ptr_addr lo)) (return 0))
     (let ((rel i64 (- ptr_addr lo)))
-      (if (or (u< rel 16) (u>= rel cap)) (return 0))
-      (return (load-u64 arena (- rel 16))))))
+      (if (or (u< rel (offsetof adsp_ip_block_t payload)) (u>= rel cap)) (return 0))
+      (return (field-get adsp_ip_block_t size arena (- rel (offsetof adsp_ip_block_t payload)))))))
 
 ;; Copy `n` bytes from `src` to disjoint `dst` without libc `memcpy@PLT`.
 (def adsp_s_ip_copy_u8 ((dst (ptr u8 mut)) (src (ptr u8)) (n i64)) -> i64
@@ -60,23 +70,23 @@
 ;; Single-writer 3-state atomic init gate (0=uninit, 1=resolving, 2=ready):
 ;; returns 2 if ready, 0 if caller acquired writer token (0->1), or 1 if another thread is resolving.
 (def adsp_s_ip_init_try ((st (slice u8 mut))) -> i64
-  (if (< (len st) 8) (return 1))
-  (let ((cur i64 (atomic-load-acq-u64 st 0)))
+  (if (< (len st) (sizeof adsp_ip_gate_t)) (return 1))
+  (let ((cur i64 (atomic-load-acq-u64 st (offsetof adsp_ip_gate_t state))))
     (if (= cur 2) (return 2))
     (if (= cur 0)
-      (if (= (atomic-cas-u64! st 0 0 1) 0) (return 0)))
+      (if (= (atomic-cas-u64! st (offsetof adsp_ip_gate_t state) 0 1) 0) (return 0)))
     (return 1)))
 
 ;; Publish init gate ready state (2) with release semantics.
 (def adsp_s_ip_init_finish ((st (slice u8 mut))) -> i64
-  (if (< (len st) 8) (return -1))
-  (atomic-store-rel-u64! st 0 2)
+  (if (< (len st) (sizeof adsp_ip_gate_t)) (return -1))
+  (atomic-store-rel-u64! st (offsetof adsp_ip_gate_t state) 2)
   (return 0))
 
 ;; Return 1 iff atomic init gate has reached ready state (2) with acquire semantics.
 (def adsp_s_ip_init_is_ready ((st (slice u8))) -> i64
-  (if (< (len st) 8) (return 0))
-  (return (if (= (atomic-load-acq-u64 st 0) 2) 1 0)))
+  (if (< (len st) (sizeof adsp_ip_gate_t)) (return 0))
+  (return (if (= (atomic-load-acq-u64 st (offsetof adsp_ip_gate_t state)) 2) 1 0)))
 
 ;; Step callback depth (`delta > 0` enter, `delta < 0` leave saturating at 0, `delta == 0` in-callback query).
 (def adsp_s_ip_depth_step ((depth i64) (delta i64)) -> i64
@@ -95,15 +105,12 @@
   (return 0))
 
 ;; Async-signal-safe, zero-libc formatter for `"[ADSP_RT_VIOLATION] <fn_name> called inside audio callback\n"`.
-;; Returns exact byte count written into `out` (or 0 if `len(out) < 64`).
+;; Returns exact byte count written into `out` (or 0 if `out` is shorter than one `adsp_ip_report_t`).
 (def adsp_s_ip_fmt_violation ((out (slice u8 mut)) (fn_name (ptr u8))) -> i64
   (let ((cap i64 (len out)))
-    (if (< cap 64) (return 0))
-    ;; Prefix: "[ADSP_RT_VIOLATION] " (20 bytes)
-    (put-u64! out 0 6076023645875224923)
-    (put-u64! out 8 5283920058815960671)
-    (put-u32! out 16 542985807)
-    (let ((pos i64 20) (lim i64 (- cap 30)))
+    (if (< cap (sizeof adsp_ip_report_t)) (return 0))
+    (slice-memcpy! out (offsetof adsp_ip_report_t prefix) (bytes "[ADSP_RT_VIOLATION] ") 0 (countof adsp_ip_report_t prefix))
+    (let ((pos i64 (offsetof adsp_ip_report_t name)) (lim i64 (- cap (countof adsp_ip_report_t suffix))))
       (if (not (ptr-null? fn_name))
         (let ((i i64 0))
           (while (< pos lim)
@@ -112,10 +119,5 @@
               (put! out pos ch)
               (set! pos (+ pos 1))
               (set! i (+ i 1))))))
-      ;; Suffix: " called inside audio callback\n" (30 bytes)
-      (put-u64! out pos 2334102023233954592)
-      (put-u64! out (+ pos 8) 6998705302874058345)
-      (put-u64! out (+ pos 16) 7809632219796431989)
-      (put-u32! out (+ pos 24) 1667326572)
-      (put-u16! out (+ pos 28) 2667)
-      (return (+ pos 30)))))
+      (slice-memcpy! out pos (bytes " called inside audio callback\n") 0 (countof adsp_ip_report_t suffix))
+      (return (+ pos (countof adsp_ip_report_t suffix))))))
