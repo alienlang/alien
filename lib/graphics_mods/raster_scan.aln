@@ -130,14 +130,16 @@
                 (ci (if (f64> x (f64 ti)) (fx+ ti 1) ti)))
            (cond ((fx< ci lo) lo) ((fx> ci hi) hi) (t ci))))))
 
-  ;; Local unboxed f64 floor for finite values (zero rt_b_f64 calls via fixnum-narrowed ti).
-  (def- loc-floor-f ((x f64)) -> f64
-    (cond
-      ((not (f64= (f64- x x) 0.0)) 0.0)
-      ((or (not (f64< x 4503599627370496.0)) (not (f64> x -4503599627370496.0))) x)
-      (t (let* ((ti0 (f64->int (f64* x 1.0)))
-                (ft (f64 (if (fixnump ti0) (fx+ ti0 0) 0))))
-           (if (f64< x ft) (f64- ft 1.0) ft)))))
+  ;; Offset of x above floor(x) in [0.0, 1.0], measured down from 1.0 over odd floors when mirror is set. Every x beyond
+  ;; 2^59 is an even integer, so those give 0.0, as non-finite x does.
+  (def- unit-frac ((x f64) (mirror bool)) -> f64
+    (if (and (f64> x -576460752303423488.0) (f64< x 576460752303423488.0))
+      (let* ((k0 (f64->int x))
+             (k1 (if (fixnump k0) (fx+ k0 0) 0))
+             (k (if (f64< x (f64 k1)) (fx- k1 1) k1))
+             (frac (f64- x (f64 k))))
+        (if (and mirror (fx= (fxand k 1) 1)) (f64- 1.0 frac) frac))
+      0.0))
 
   ;; Allocates an affine packed RGBA !i32-vec initialized to color c in one memset/fill pass (empty on overflow/bad dims).
   (def px32-make ((w i64) (h i64) (c Color)) -> !i32-vec
@@ -303,29 +305,22 @@
           (t
            (build-grad-lut-walk prev rest (fx+ i 1) (i64-vec-set lut i (lut-word-i k i)) k))))))
 
-  ;; Builds a 256-entry packed RGBA gradient LUT in O(n + 256) time with SVG-spec monotonic stop clamping.
+  ;; Builds a 256-entry packed RGBA gradient LUT in O(n + 256) time with SVG-spec monotonic stop clamping. Two stops at
+  ;; finite offsets o0 <= 0.0 and o1 >= 1.0 cover the whole LUT and need no walk.
   (def build-grad-lut ((stops (list GradStop))) -> i64-vec
-    (if (and (pairp stops) (pairp (cdr stops)) (null (cdr (cdr stops))))
-      (let* ((s0 (car stops))
-             (s1 (car (cdr stops)))
-             (o0 (gradstop-offset s0))
-             (o1 (gradstop-offset s1)))
-        (if (and (f64= (f64- o0 o0) 0.0) (f64= (f64- o1 o1) 0.0)
-                 (not (f64> o0 0.0)) (not (f64< o1 1.0)))
-          (let* ((c0 (gradstop-color s0))
-                 (c1 (gradstop-color s1))
-                 (a0 (clamp-u8 (color-a c0)))
-                 (a1 (clamp-u8 (color-a c1))))
-            (if (and (fx= a0 a1) (fx> a0 0))
-              (build-lut-2stop-eqa! (i64-vec-make 256 0) 0 a0
-                                    (clamp-u8 (color-r c0)) (clamp-u8 (color-g c0)) (clamp-u8 (color-b c0))
-                                    (clamp-u8 (color-r c1)) (clamp-u8 (color-g c1)) (clamp-u8 (color-b c1)))
-              (build-lut-2stop-gen! (i64-vec-set (i64-vec-make 256 0) 0 (pack-lut-word c0)) 1
-                (lut-seg-consts (make-gradstop 0.0 (rgba (color-r c0) (color-g c0) (color-b c0) a0))
-                                (make-gradstop 1.0 (rgba (color-r c1) (color-g c1) (color-b c1) a1))))))
-          (let ((ns (normalize-stops stops 0.0 4096 nil)))
-            (build-grad-lut-walk (car ns) (cdr ns) 0 (i64-vec-make 256 0)
-                                 (lut-seg-consts (car ns) (car (cdr ns)))))))
+    (if (and (pairp stops) (pairp (cdr stops)) (null (cdr (cdr stops)))
+             (let ((o0 (gradstop-offset (car stops))) (o1 (gradstop-offset (car (cdr stops)))))
+               (and (f64= (f64- o0 o0) 0.0) (f64= (f64- o1 o1) 0.0) (not (f64> o0 0.0)) (not (f64< o1 1.0)))))
+      (let* ((c0 (gradstop-color (car stops)))
+             (c1 (gradstop-color (car (cdr stops))))
+             (a0 (clamp-u8 (color-a c0))))
+        (if (and (fx= a0 (clamp-u8 (color-a c1))) (fx> a0 0))
+          (build-lut-2stop-eqa! (i64-vec-make 256 0) 0 a0
+                                (clamp-u8 (color-r c0)) (clamp-u8 (color-g c0)) (clamp-u8 (color-b c0))
+                                (clamp-u8 (color-r c1)) (clamp-u8 (color-g c1)) (clamp-u8 (color-b c1)))
+          (let ((ns (normalize-stops stops 0.0 2 nil)))
+            (build-lut-2stop-gen! (i64-vec-set (i64-vec-make 256 0) 0 (pack-lut-word c0)) 1
+                                  (lut-seg-consts (car ns) (car (cdr ns)))))))
       (let ((ns (normalize-stops stops 0.0 4096 nil)))
         (if (null ns)
           (i64-vec-make 256 0)
@@ -351,25 +346,16 @@
         ((not (f64> op1 0.0)) (i64-vec-make 256 0))
         (t (scale-lut-loop lut 0 op1 (i64-vec-make 256 0))))))
 
-  ;; Applies gradient spread method ('pad, 'reflect, 'repeat) and maps t into 0..255 LUT index.
-  (def- spread-index ((tval f64) (spread sym)) -> i64
-    (cond
-      ((not (f64= (f64- tval tval) 0.0)) 0)
-      ((eq spread 'repeat)
-       (let ((idx (f64->int (f64+ (f64* (f64- tval (loc-floor-f tval)) 255.0) 0.5))))
-         (cond ((fx< idx 0) 0) ((fx> idx 255) 255) (t idx))))
-      ((eq spread 'reflect)
-       (let* ((k (loc-floor-f tval))
-              (frac (f64- tval k))
-              (m2 (f64- k (f64* 2.0 (loc-floor-f (f64* k 0.5)))))
-              (idx (if (f64> m2 0.5)
-                     (f64->int (f64+ (f64* (f64- 1.0 frac) 255.0) 0.5))
-                     (f64->int (f64+ (f64* frac 255.0) 0.5)))))
-         (cond ((fx< idx 0) 0) ((fx> idx 255) 255) (t idx))))
-      (t (cond
-           ((not (f64> tval 0.0)) 0)
-           ((not (f64< tval 1.0)) 255)
-           (t (f64->int (f64+ (f64* tval 255.0) 0.5)))))))
+  ;; Applies the spread method of mode and maps t into 0..255 LUT index (0 for a non-finite t).
+  (def- spread-index ((tval f64) (mode i64)) -> i64
+    (let* ((frac (cond
+                   ((fx>= mode 4) (unit-frac tval (fx>= mode 8)))
+                   ((not (f64> tval 0.0)) 0.0)
+                   ((f64< tval 1.0) tval)
+                   ((f64= (f64- tval tval) 0.0) 1.0)
+                   (t 0.0)))
+           (idx (f64->int (f64+ (f64* frac 255.0) 0.5))))
+      (if (fixnump idx) idx 0)))
 
   ;; Composites one straight-RGBA pixel (sr, sg, sb, eff-a) over packed px[pi] via Porter-Duff source-over.
   (def- blend-px32! ((px !i32-vec) (pi i64) (sr i64) (sg i64) (sb i64) (eff-a i64)) -> !i32-vec
@@ -401,14 +387,11 @@
                        (ob1 (fx/ (fx+ (fx+ (fx* sb eff-a) (fx* db da-rem)) half) oa)))
                   (i32-vec-set px pi (pack-rgba-i32 or1 og1 ob1 oa)))))))))
 
-  ;; Converts signed winding accumulator acc into pixel coverage in [0.0, 1.0] for even-odd rule (NaN/Inf safe).
-  (def- evenodd-cov ((acc f64)) -> f64
+  ;; Pixel coverage of winding acc under the even-odd or the nonzero rule: an infinite acc gives 0.0 under even-odd and
+  ;; 1.0 under nonzero. Both keep NaN, which fails every coverage test and paints nothing.
+  (def- wind-cov ((acc f64) (eo bool)) -> f64
     (let ((a (if (f64< acc 0.0) (f64- 0.0 acc) acc)))
-      (cond
-        ((not (f64= (f64- a a) 0.0)) 0.0)
-        ((not (f64> a 1.0)) a)
-        (t (let ((r (f64- a (f64* 2.0 (loc-floor-f (f64* a 0.5))))))
-             (if (f64> r 1.0) (f64- 2.0 r) r))))))
+      (cond ((not (f64> a 1.0)) a) (eo (unit-frac a t)) (t 1.0))))
 
   ;; Low field of a packed pixel-coordinate pair lo | hi << 28 (both in [0, 2^28): i32-vec lanes stay below 2^27).
   (def- pk-lo ((p i64)) -> i64 (fxand p 268435455))
@@ -530,13 +513,10 @@
              (f64-vec-set delta row-off (f64+ (f64-vec-ref delta row-off) sh))))
           ((not (f64< mid (f64 bx1))) delta)
           (t (let* ((ix (loc-floor-i mid bx0 (fx- bx1 1))) (fx0 (f64- mid (f64 ix))) (idx (fx+ row-off (fx- ix bx0)))
-                    ((delta !f64-vec) (mark-row-full! delta row-off bxp)))
-               (cond
-                 ((not (f64> fx0 0.0)) (f64-vec-set delta idx (f64+ (f64-vec-ref delta idx) sh)))
-                 ((not (f64< fx0 1.0)) (f64-vec-set delta (fx+ idx 1) (f64+ (f64-vec-ref delta (fx+ idx 1)) sh)))
-                 (t (let* ((a-in (f64* sh (f64- 1.0 fx0))) (r-in (f64- (f64* sh 1.0) a-in))
-                           ((delta !f64-vec) (f64-vec-set delta idx (f64+ (f64-vec-ref delta idx) a-in))))
-                      (f64-vec-set delta (fx+ idx 1) (f64+ (f64-vec-ref delta (fx+ idx 1)) r-in)))))))))))
+                    (a-in (f64* sh (f64- 1.0 fx0)))
+                    ((delta !f64-vec) (mark-row-full! delta row-off bxp))
+                    ((delta !f64-vec) (f64-vec-set delta idx (f64+ (f64-vec-ref delta idx) a-in))))
+               (f64-vec-set delta (fx+ idx 1) (f64+ (f64-vec-ref delta (fx+ idx 1)) (f64- sh a-in)))))))))
 
   ;; Floor of a finite f64 well inside the fixnum range, clamped to [lo, hi].
   (defmacro dep-floor (x lo hi)
@@ -719,23 +699,29 @@
         (if (f64= (f64-vec-ref delta (fx+ base i)) z) (fxor acc (fxshl 1 i)) acc))))
 
   ;; Vectorized 56-cell (multiple-of-4) chunk scanner returning exact first non-zero index via O(1) i64-ctz;
-  ;; rounding cnt down to multiple of 4 skips find-eq-mask's scalar remainder loop on every chunk!
-  (def- find-nz-simd ((delta &f64-vec) (di i64) (end i64) (z f64)) -> i64
+  ;; rounding cnt down to multiple of 4 skips find-eq-mask's scalar remainder loop on every chunk! A positive probe
+  ;; (at most end - di) first tests that many cells one by one, which is faster for the short gaps of small shapes.
+  (def- find-nz-simd ((delta &f64-vec) (di i64) (end i64) (z f64) (probe i64)) -> i64
     (let ((rem (fx- end di)))
-      (if (fx< rem 4)
-        (find-nz-1 delta di end z)
-        (let* ((cnt (if (fx< rem 56) (fxand rem -4) 56))
-               (m (fxxor (fx- (fxshl 1 cnt) 1) (find-eq-mask delta di 0 cnt z 0))))
-          (if (fx= m 0) (find-nz-simd delta (fx+ di cnt) end z) (fx+ di (i64-ctz m)))))))
+      (cond
+        ((fx> probe 0)
+         (let ((nz (find-nz-1 delta di (fx+ di probe) z)))
+           (if (fx< nz (fx+ di probe)) nz (find-nz-simd delta nz end z 0))))
+        ((fx< rem 4) (find-nz-1 delta di end z))
+        (t
+         (let* ((cnt (if (fx< rem 56) (fxand rem -4) 56))
+                (m (fxxor (fx- (fxshl 1 cnt) 1) (find-eq-mask delta di 0 cnt z 0))))
+           (if (fx= m 0) (find-nz-simd delta (fx+ di cnt) end z 0) (fx+ di (i64-ctz m))))))))
 
-  ;; Dispatches delta[di .. end) non-zero scan to AVX2 bitmask (>= 18 cells) after 2-cell inline check.
-  (def- find-nz-delta ((delta &f64-vec) (di i64) (end i64) (z f64)) -> i64
+  ;; Dispatches delta[di .. end) non-zero scan to AVX2 bitmask (>= 18 cells) after 2-cell inline check; probe (0..16) is
+  ;; passed on to find-nz-simd.
+  (def- find-nz-delta ((delta &f64-vec) (di i64) (end i64) (z f64) (probe i64)) -> i64
     (cond
       ((fx>= di end) end)
       ((not (f64= (f64-vec-ref delta di) z)) di)
       ((fx>= (fx+ di 1) end) end)
       ((not (f64= (f64-vec-ref delta (fx+ di 1)) z)) (fx+ di 1))
-      ((fx>= (fx- end di) 18) (find-nz-simd delta (fx+ di 2) end z))
+      ((fx>= (fx- end di) 18) (find-nz-simd delta (fx+ di 2) end z probe))
       (t (find-nz-1 delta (fx+ di 2) end z))))
 
   ;; Non-inlined active local column interval packed as rlo | (rhi << 28) in [0, bw] from delta[row-off - 2 .. row-off - 1];
@@ -967,6 +953,15 @@
       (fill-span-semi-range! px pi (fx+ pi rem) (fxand cpack 4294967295) (fxand (fxshr cpack 32) 65535)
                              (fxshr cpack 48) opw dst-opq)))
 
+  ;; Paints pixels [pi, pend) with the color of LUT word pw at alpha ea (once-guard stops inlining into the row loops).
+  (def- fill-word-span! ((px !i32-vec) (pi i64) (pend i64) (pw i64) (ea i64) (dst-opq bool) (once i64)) -> !i32-vec
+    (cond
+      ((fx> once 0) (fill-word-span! px pi pend pw ea dst-opq (fx- once 1)))
+      ((fx<= ea 0) px)
+      ((fx>= ea 255) (fill-span-opaque! px pi pend (fx- (fxand pw 16777215) 16777216)))
+      (t (fill-span-semi-range! px pi pend (fx+ (fx* (fxand pw 16711935) ea) 8388736)
+                                (fx+ (fx* (fxand (fxshr pw 8) 255) ea) 128) (fx- 255 ea) pw dst-opq))))
+
   ;; Blends one solid pixel onto an opaque destination pixel using 1-multiply SWAR RB pre-scaling (routes non-opaque
   ;; destinations to non-inlined blend-word-cold!).
   (defmacro paint-solid-ea-fast! (px pi opw ea dst-opq)
@@ -1019,7 +1014,7 @@
         (sweep-row-dopq-semi! px delta di row-end row-end pi cpack opw acc fsa) px)
       (let ((d (f64-vec-ref delta di)))
         (if (and (f64= d 0.0) (or (and (f64> acc -0.00195) (f64< acc 0.00195)) (not (and (f64> acc -0.99805) (f64< acc 0.99805)))))
-          (let* ((di1 (find-nz-delta delta (fx+ di 1) dend 0.0)) (span (fx- di1 di))
+          (let* ((di1 (find-nz-delta delta (fx+ di 1) dend 0.0 0)) (span (fx- di1 di))
                  ((px !i32-vec)
                   (cond ((and (f64> acc -0.00195) (f64< acc 0.00195)) px)
                         ((f64= (f64- acc acc) 0.0)
@@ -1043,7 +1038,7 @@
         (sweep-row-dopq! px delta di row-end row-end pi cpd opw acc fsa) px)
       (let ((d (f64-vec-ref delta di)))
         (if (and (f64= d 0.0) (or (and (f64> acc -0.00195) (f64< acc 0.00195)) (not (and (f64> acc -0.99805) (f64< acc 0.99805)))))
-          (let* ((di1 (find-nz-delta delta (fx+ di 1) dend 0.0)) (span (fx- di1 di))
+          (let* ((di1 (find-nz-delta delta (fx+ di 1) dend 0.0 0)) (span (fx- di1 di))
                  ((px !i32-vec)
                   (cond ((and (f64> acc -0.00195) (f64< acc 0.00195)) px)
                         ((f64= (f64- acc acc) 0.0)
@@ -1055,7 +1050,26 @@
           (let* ((acc1 (f64+ acc d)) ((px !i32-vec) (dopq-blend1! px pi cpd opw acc1 fsa)))
             (sweep-row-dopq! px delta (fx+ di 1) dend row-end (fx+ pi 1) cpd opw acc1 fsa))))))
 
-  ;; Row driver for solid non-zero strips dispatching opaque-dst semi rows to sweep-row-dopq-semi!, else sweep-row-dopq!.
+  ;; Even-odd solid row over delta[di .. dend) in LUT word pw: a run of three or more zero cells is one span (shorter ones
+  ;; cost more as a span), any other cell one pixel. Its alpha is 0 up to coverage 0.00195 and the paint's from 0.99805.
+  (def- sweep-row-solid-eo! ((px !i32-vec) (delta &f64-vec) (di i64) (dend i64) (pi i64)
+                             (acc f64) (pw i64) (dst-opq bool)) -> !i32-vec
+    (if (fx>= di dend)
+      px
+      (let* ((d (f64-vec-ref delta di))
+             (acc1 (f64+ acc d))
+             (cov (wind-cov acc1 t)))
+        (if (and (f64= d 0.0) (fx< (fx+ di 2) dend) (f64= (f64-vec-ref delta (fx+ di 1)) 0.0)
+                 (f64= (f64-vec-ref delta (fx+ di 2)) 0.0))
+          (let* ((ea (if (f64> cov 0.00195) (f64->int (f64+ (f64* (f64 (fxshr pw 24)) cov) 0.5)) 0))
+                 (span (fx- (find-nz-delta delta (fx+ di 3) dend 0.0 16) di))
+                 ((px !i32-vec) (fill-word-span! px pi (fx+ pi span) pw ea dst-opq 0)))
+            (sweep-row-solid-eo! px delta (fx+ di span) dend (fx+ pi span) acc1 pw dst-opq))
+          (sweep-row-solid-eo! (if (f64> cov 0.00195) (blend-lut-one! px pi pw cov dst-opq) px)
+                               delta (fx+ di 1) dend (fx+ pi 1) acc1 pw dst-opq)))))
+
+  ;; Row driver for solid strips dispatching opaque-dst semi rows to sweep-row-dopq-semi!, else sweep-row-dopq!. Packed
+  ;; pixel opw is negative; even-odd strips pass the paint's unsigned LUT word there instead.
   (def- sweep-strip-solid-dopq! ((px !i32-vec) (delta &f64-vec) (cfg &i64-vec) (ry i64) (rh i64)
                                  (cpd i64) (opw i64) (fsa f64)) -> !i32-vec
     (if (fx>= ry rh)
@@ -1067,11 +1081,15 @@
               (if (fx>= rlo rhi) px
                 (let* ((pi0 (fx+ (fx* (fx+ (i64-vec-ref cfg 4) ry) (i64-vec-ref cfg 3)) bx0))
                        (cpack (fxand cpd 72057594037927935)))
-                  (if (and (not (fx= (fxshr cpd 56) 0)) (fx> (fxshr cpack 48) 0))
-                    (sweep-row-dopq-semi! px delta (fx+ roff rlo) (fx+ roff rhi) (fx+ roff bw)
-                                          (fx+ pi0 rlo) cpack opw 0.0 fsa)
-                    (sweep-row-dopq! px delta (fx+ roff rlo) (fx+ roff rhi) (fx+ roff bw)
-                                     (fx+ pi0 rlo) cpd opw 0.0 fsa))))))
+                  (cond
+                    ((fx>= opw 0)
+                     (sweep-row-solid-eo! px delta (fx+ roff rlo) (fx+ roff bw) (fx+ pi0 rlo) 0.0 opw
+                                          (not (fx= (fxshr cpd 56) 0))))
+                    ((and (not (fx= (fxshr cpd 56) 0)) (fx> (fxshr cpack 48) 0))
+                     (sweep-row-dopq-semi! px delta (fx+ roff rlo) (fx+ roff rhi) (fx+ roff bw)
+                                           (fx+ pi0 rlo) cpack opw 0.0 fsa))
+                    (t (sweep-row-dopq! px delta (fx+ roff rlo) (fx+ roff rhi) (fx+ roff bw)
+                                        (fx+ pi0 rlo) cpd opw 0.0 fsa)))))))
         (sweep-strip-solid-dopq! px delta cfg (fx+ ry 1) rh cpd opw fsa))))
 
   ;; Lean packed-param strip+row solid sweep strictly for dst-opq semi-transparent wide fills (16px/zmm, O(L) 256px chunks),
@@ -1097,12 +1115,10 @@
                  (or (and (f64> acc -0.00195) (f64< acc 0.00195))
                      (not (and (f64> acc -0.99805) (f64< acc 0.99805)))))
           (let* ((snz (fxshr rym 28))
-                 (di1-raw (if (fx> snz di) snz (find-nz-delta delta (fx+ di 1) dend 0.0)))
+                 (di1-raw (if (fx> snz di) snz (find-nz-delta delta (fx+ di 1) dend 0.0 0)))
                  (span-raw (fx- di1-raw di)) (rym0 (fxand rym 268435455)))
             (cond
-              ((and (f64> acc -0.00195) (f64< acc 0.00195))
-               (sweep-strip-solid-zmm! px tmp delta bxw stw syr rym0 di1-raw dend (fx+ pi span-raw) acc cpack opw fsa))
-              ((f64= (f64- acc acc) 0.0)
+              ((and (f64= (f64- acc acc) 0.0) (not (and (f64> acc -0.00195) (f64< acc 0.00195))))
                (let* ((chunked (fx> span-raw 256)) (span (if chunked 256 span-raw)) (di1 (fx+ di span))
                       (rym1 (if chunked (fxor rym0 (fxshl di1-raw 28)) rym0))
                       (m (fxshr span 1)) (mcap (fxand (fxshr rym 16) 4095)))
@@ -1125,41 +1141,14 @@
           (let* ((acc1 (f64+ acc d)) ((px !i32-vec) (dopq-semi1! px pi cpack opw acc1 fsa)))
             (sweep-strip-solid-zmm! px tmp delta bxw stw syr (fxand rym 268435455) (fx+ di 1) dend (fx+ pi 1) acc1 cpack opw fsa))))))
 
-  ;; Scanline sweep for solid RGBA paint with even-odd winding on packed !i32-vec (uses non-inlined blend-word-cold!).
-  (def- sweep-row-solid-eo! ((px !i32-vec) (delta &f64-vec) (di i64) (pi i64) (rem i64)
-                             (acc f64) (opw i64) (sa i64) (fsa f64)) -> !i32-vec
-    (if (fx<= rem 0)
-      px
-      (let* ((acc1 (f64+ acc (f64-vec-ref delta di)))
-             (cov (evenodd-cov acc1))
-             ((px !i32-vec)
-              (if (f64> cov 0.00195)
-                (blend-word-cold! px pi opw (if (f64< cov 0.99805) (f64->int (f64+ (f64* fsa cov) 0.5)) sa) 1)
-                px)))
-        (sweep-row-solid-eo! px delta (fx+ di 1) (fx+ pi 1) (fx- rem 1) acc1 opw sa fsa))))
-
-  ;; Sweeps all rows of an even-odd solid strip, skipping empty rows.
-  (def- sweep-strip-solid-eo-rows! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64)
-                                    (sy0 i64) (ry i64) (rh i64) (sa i64) (opw i64) (fsa f64)) -> !i32-vec
-    (if (fx>= ry rh)
-      px
-      (let* ((pi0 (fx+ (fx* (fx+ sy0 ry) w) bx0))
-             (roff (fx+ (fx* ry stride) 2))
-             ((px !i32-vec)
-              (if (f64= (f64-vec-ref delta (fx- roff 1)) 0.0)
-                px
-                (sweep-row-solid-eo! px delta roff pi0 bw 0.0 opw sa fsa))))
-        (sweep-strip-solid-eo-rows! px delta stride w bx0 bw sy0 (fx+ ry 1) rh sa opw fsa))))
-
   ;; Sweeps all rows of a solid strip: routes wide semi-transparent fills (ecnt <= 300) to 16px/zmm,
-  ;; non-eo strokes/opaque fills to strip+row sweep-strip-solid-dopq! via borrowed cfg (64x fewer wr_slow!).
+  ;; strokes, opaque and even-odd fills to strip+row sweep-strip-solid-dopq! via borrowed cfg (64x fewer wr_slow!).
   (def- sweep-strip-solid! ((px !i32-vec) (cfg &i64-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64)
                             (sy0 i64) (rh i64) (eo bool) (ecnt i64)
                             (sa i64) (cpack i64) (opw i64) (fsa f64) (dst-opq bool)) -> !i32-vec
     (cond
       ((fx<= rh 0) px)
-      (eo (sweep-strip-solid-eo-rows! px delta stride w bx0 bw sy0 0 rh sa opw fsa))
-      ((and dst-opq (fx< sa 255) (fx>= bw 24) (fx<= ecnt 300)
+      ((and dst-opq (not eo) (fx< sa 255) (fx>= bw 24) (fx<= ecnt 300)
             (fx< w 268435456) (fx< stride 268435456))
        (let* ((m0 (fxshr bw 1))
               (mcap (fxand (fx+ (if (fx> m0 128) 128 m0) 7) -8))
@@ -1172,32 +1161,31 @@
                                  (fxor sy0 (fxshl rh 28)) (fxshl mcap 16)
                                  (fx+ 2 rlo) (fx+ 2 rhi) (fx+ pi0 rlo) 0.0 cpack opw fsa)))
       (t
-       (sweep-strip-solid-dopq! px delta cfg 0 rh (fxor cpack (if dst-opq 72057594037927936 0)) opw fsa))))
+       (sweep-strip-solid-dopq! px delta cfg 0 rh (fxor cpack (if dst-opq 72057594037927936 0))
+                                (if eo (fxor (fxand opw 16777215) (fxshl sa 24)) opw) fsa))))
 
-  ;; Out-of-line helper blending one LUT pixel at partial coverage or onto a non-opaque destination.
-  (def- blend-lut-one! ((px !i32-vec) (pi i64) (pw i64) (cov f64) (full bool) (dst-opq bool)) -> !i32-vec
+  ;; Out-of-line helper blending one LUT pixel at coverage cov: direct store of an opaque result or onto a zero-alpha
+  ;; destination, inline SWAR onto an opaque one.
+  (def- blend-lut-one! ((px !i32-vec) (pi i64) (pw i64) (cov f64) (dst-opq bool)) -> !i32-vec
     (let* ((sa (fxand (fxshr pw 24) 255))
-           (ea (if full sa (f64->int (f64+ 0.5 (f64* (f64 sa) cov))))))
-      (if (fx<= ea 0) px
-        (let ((dp (i32-vec-ref px pi)))
-          (if (or dst-opq (fx= (fxshr dp 24) -1))
-            (let ((sr (fxand pw 255)) (sg (fxand (fxshr pw 8) 255)) (sb (fxand (fxshr pw 16) 255)))
+           (ea0 (if (f64< cov 0.99805) (f64->int (f64+ 0.5 (f64* (f64 sa) cov))) sa))
+           (ea (if (fixnump ea0) ea0 0)))
+      (cond
+        ((fx<= ea 0) px)
+        ((fx>= ea 255) (i32-vec-set px pi (fx- (fxand pw 16777215) 16777216)))
+        (t
+         (let* ((dp (i32-vec-ref px pi)) (ds (fxshr dp 24)))
+           (cond
+             ((or dst-opq (fx= ds -1))
               (i32-vec-set px pi
-                (blend-rbg dp (fxor (fx+ (fx* sr ea) 128) (fxshl (fx+ (fx* sb ea) 128) 16))
-                           (fx+ (fx* sg ea) 128) (fx- 255 ea))))
-            (blend-word-cold! px pi pw ea 1))))))
+                (blend-rbg dp (fx+ (fx* (fxand pw 16711935) ea) 8388736)
+                           (fx+ (fx* (fxand (fxshr pw 8) 255) ea) 128) (fx- 255 ea))))
+             ((fx= ds 0) (i32-vec-set px pi (fx+ (fxand pw 16777215) (fxshl (fx- (fxxor ea 128) 128) 24))))
+             (t (blend-px32! px pi (fxand pw 255) (fxand (fxshr pw 8) 255) (fxand (fxshr pw 16) 255) ea))))))))
 
   ;; Writes straight-alpha LUT entry pw directly onto a zero-alpha destination pixel px[pi] (no-op when sa == 0).
   (def- store-lut-da0! ((px !i32-vec) (pi i64) (pw i64)) -> !i32-vec
     (if (fx< pw 16777216) px (i32-vec-set px pi (if (fx>= pw 2147483648) (fx- pw 4294967296) pw))))
-
-  ;; Blends one full-coverage LUT entry idx onto px[pi]: inline opaque-dst SWAR, opaque-src / zero-dst direct store.
-  (def- blend-lut-full! ((px !i32-vec) (pi i64) (cpl i64-vec) (lut i64-vec) (idx i64) (dst-opq bool)) -> !i32-vec
-    (let* ((dp (i32-vec-ref px pi)) (ds (fxshr dp 24)))
-      (cond
-        ((or dst-opq (fx= ds -1)) (i32-vec-set px pi (blend-cp dp (i64-vec-ref cpl (fx+ 256 idx)))))
-        ((fx= ds 0) (store-lut-da0! px pi (i64-vec-ref lut idx)))
-        (t (blend-lut-one! px pi (i64-vec-ref lut idx) 1.0 t nil)))))
 
   ;; Q30 LUT index of pad linear parameter tfp.
   (defmacro lin-lut-idx (tfp)
@@ -1227,18 +1215,10 @@
                (fill-lin-clamped-opq! (blend-word-cold! px pi pw (fxand (fxshr pw 24) 255) 1)
                                       (fx+ pi 1) pend (fx+ tfp dtfp) dtfp cpl lut)))))))
 
-  ;; Paints solid clamped LUT endpoint lidx over [pi, pend) using fill-span-opaque! or fill-span-semi-range!.
-  (def- fill-lut-solid! ((px !i32-vec) (pi i64) (pend i64) (cpl i64-vec) (lut i64-vec)
-                         (lidx i64) (dst-opq bool)) -> !i32-vec
-    (let* ((cp (i64-vec-ref cpl (fx+ 256 lidx)))
-           (inv (fxshr cp 48)))
-      (cond
-        ((fx= inv 255) px)
-        ((fx= inv 0)
-         (let ((pw (i64-vec-ref lut lidx)))
-           (fill-span-opaque! px pi pend (fx- (fxand pw 16777215) 16777216))))
-        (t (fill-span-semi-range! px pi pend (fxand cp 4294967295) (fxand (fxshr cp 32) 65535)
-                                  inv (i64-vec-ref lut lidx) dst-opq)))))
+  ;; Paints clamped LUT endpoint lidx over [pi, pend).
+  (def- fill-lut-solid! ((px !i32-vec) (pi i64) (pend i64) (lut i64-vec) (lidx i64) (dst-opq bool)) -> !i32-vec
+    (let ((pw (i64-vec-ref lut lidx)))
+      (fill-word-span! px pi pend pw (fxand (fxshr pw 24) 255) dst-opq 0)))
 
   ;; Dispatches a full-coverage linear-gradient span [pi, pi + span) to solid clamp, all-opaque direct store, or scalar.
   (def- fill-lin-cp-full! ((px !i32-vec) (pi i64) (span i64) (tfp i64) (dtfp i64) (cpl i64-vec)
@@ -1248,21 +1228,28 @@
       (let ((pend (fx+ pi span))
             (tlast (fx+ tfp (fx* (fx- span 1) dtfp))))
         (cond
-          ((and (fx<= tfp 0) (fx<= tlast 0)) (fill-lut-solid! px pi pend cpl lut 0 dst-opq))
-          ((and (fx>= tfp 1073741824) (fx>= tlast 1073741824)) (fill-lut-solid! px pi pend cpl lut 255 dst-opq))
+          ((and (fx<= tfp 0) (fx<= tlast 0)) (fill-lut-solid! px pi pend lut 0 dst-opq))
+          ((and (fx>= tfp 1073741824) (fx>= tlast 1073741824)) (fill-lut-solid! px pi pend lut 255 dst-opq))
           ((and (fx= (i64-vec-ref cpl 512) 0)
                 (fx> tfp 0) (fx< tfp 1073741824) (fx> tlast 0) (fx< tlast 1073741824))
            (store-lin-opq! px lut pi pend (fx+ (fx* tfp 255) 536870912) (fx* dtfp 255)))
           (t (fill-lin-clamped-opq! px pi pend tfp dtfp cpl lut))))))
 
-  ;; Single-pixel LUT blend helper for linear/radial ZMM sweeps (shared by direct post-find-nz step and non-zero pixel).
+  ;; Blends LUT entry idx onto a winding-change pixel of a pad gradient at coverage cov. Full coverage takes the
+  ;; premultiplied cpl word onto an opaque destination and the raw LUT word onto a zero-alpha one, as the span fills do.
+  (def- blend-lut-edge! ((px !i32-vec) (pi i64) (cpl i64-vec) (lut i64-vec) (idx i64) (cov f64) (dst-opq bool)) -> !i32-vec
+    (let ((ds (cond ((f64< cov 0.99805) 1) (dst-opq -1) (t (fxshr (i32-vec-ref px pi) 24)))))
+      (cond
+        ((fx= ds -1) (i32-vec-set px pi (blend-cp (i32-vec-ref px pi) (i64-vec-ref cpl (fx+ 256 idx)))))
+        ((fx= ds 0) (store-lut-da0! px pi (i64-vec-ref lut idx)))
+        (t (blend-lut-one! px pi (i64-vec-ref lut idx) cov dst-opq)))))
+
+  ;; Single-pixel LUT blend helper for linear/radial ZMM sweeps at winding acc1 (a non-finite one paints nothing).
   (defmacro lut-edge1! (px pi idx-expr cpl lut dst-opq acc1)
-    `(cond
-       ((and (f64> ,acc1 -0.00195) (f64< ,acc1 0.00195)) ,px)
-       ((and (f64> ,acc1 -0.99805) (f64< ,acc1 0.99805))
-        (blend-lut-one! ,px ,pi (i64-vec-ref ,lut ,idx-expr) (if (f64< ,acc1 0.0) (f64- 0.0 ,acc1) ,acc1) nil ,dst-opq))
-       ((f64= (f64- ,acc1 ,acc1) 0.0) (blend-lut-full! ,px ,pi ,cpl ,lut ,idx-expr ,dst-opq))
-       (t ,px)))
+    `(let ((lcov (if (f64< ,acc1 0.0) (f64- 0.0 ,acc1) ,acc1)))
+       (if (and (f64> lcov 0.00195) (f64= (f64- lcov lcov) 0.0))
+         (blend-lut-edge! ,px ,pi ,cpl ,lut ,idx-expr lcov ,dst-opq)
+         ,px)))
 
   ;; Unified packed-param strip+row pad linear sweep (16px/zmm in O(L) 256px L1D chunks + direct post-find-nz stepping!).
   (def- sweep-strip-lin-zmm! ((px !i32-vec) (tmp !i64-vec) (sg !i64-vec) (delta &f64-vec)
@@ -1290,13 +1277,10 @@
                  (or (and (f64> acc -0.00195) (f64< acc 0.00195))
                      (not (and (f64> acc -0.99805) (f64< acc 0.99805)))))
           (let* ((snz (fxshr rym 28))
-                 (di1-raw (if (fx> snz di) snz (find-nz-delta delta (fx+ di 1) dend 0.0)))
+                 (di1-raw (if (fx> snz di) snz (find-nz-delta delta (fx+ di 1) dend 0.0 0)))
                  (span-raw (fx- di1-raw di)) (rym0 (fxand rym 268435455)))
             (cond
-              ((and (f64> acc -0.00195) (f64< acc 0.00195))
-               (sweep-strip-lin-zmm! px tmp sg delta bxw stw syr rym0 di1-raw dend (fx+ pi span-raw)
-                                     (fx+ tfp (fx* span-raw dtfp)) dtfp cpl lut dst-opq acc t0-row dtdy))
-              ((f64= (f64- acc acc) 0.0)
+              ((and (f64= (f64- acc acc) 0.0) (not (and (f64> acc -0.00195) (f64< acc 0.00195))))
                (let* ((mcap (fxand (fxshr rym 16) 4095)) (chunked (and (fx> mcap 0) (fx> span-raw 256)))
                       (span (if chunked 256 span-raw)) (di1 (fx+ di span))
                       (rym1 (if chunked (fxor rym0 (fxshl di1-raw 28)) rym0))
@@ -1326,39 +1310,104 @@
             (sweep-strip-lin-zmm! px tmp sg delta bxw stw syr (fxand rym 268435455) (fx+ di 1) dend (fx+ pi 1)
                                   (fx+ tfp dtfp) dtfp cpl lut dst-opq acc1 t0-row dtdy))))))
 
-  ;; General scanline sweep for linear gradient supporting reflect/repeat spread and even-odd winding.
-  (def- sweep-row-linear! ((px !i32-vec) (delta &f64-vec) (di i64) (pi i64) (rem i64)
-                           (acc f64) (eo bool) (tcur f64) (dtdx f64)
-                           (lut i64-vec) (spread sym)) -> !i32-vec
-    (if (fx<= rem 0)
-      px
-      (let* ((acc1 (f64+ acc (f64-vec-ref delta di)))
-             (cov (if eo (evenodd-cov acc1) (let ((a (if (f64< acc1 0.0) (f64- 0.0 acc1) acc1)))
-                                              (if (f64> a 1.0) 1.0 a))))
-             ((px !i32-vec)
-              (if (not (f64> cov 0.00195))
-                px
-                (let* ((pw (i64-vec-ref lut (spread-index tcur spread)))
-                       (sa (fxand (fxshr pw 24) 255))
-                       (ea (if (f64< cov 0.99805) (f64->int (f64+ (f64* (f64 sa) cov) 0.5)) sa)))
-                  (blend-word-cold! px pi pw ea 1)))))
-        (sweep-row-linear! px delta (fx+ di 1) (fx+ pi 1) (fx- rem 1) acc1 eo (f64+ tcur dtdx) dtdx lut spread))))
+  ;; Overflow-safe scale-invariant radial gradient solver for extreme finite focal/radius magnitudes.
+  (def- radial-t-scaled ((dx f64) (dy f64) (dfx f64) (dfy f64) (r f64)) -> f64
+    (let* ((s0 (m/f64-max (m/f64-max (m/f64-abs dx) (m/f64-abs dy)) (m/f64-max (m/f64-abs dfx) (m/f64-abs dfy))))
+           (sc (m/f64-max s0 r)))
+      (if (or (not (m/f64-finite? sc)) (not (f64> sc 0.0)))
+        1.0
+        (let* ((ux (f64/ dx sc)) (uy (f64/ dy sc)) (ufx (f64/ dfx sc)) (ufy (f64/ dfy sc)) (ur (f64/ r sc))
+               (a (f64+ (f64* ux ux) (f64* uy uy)))
+               (b (f64+ (f64* ux ufx) (f64* uy ufy)))
+               (c (f64- (f64+ (f64* ufx ufx) (f64* ufy ufy)) (f64* ur ur))))
+          (if (f64< a 1.0e-30)
+            0.0
+            (let ((disc (f64- (f64* b b) (f64* a c))))
+              (if (f64< disc 0.0)
+                1.0
+                (let ((s (f64/ (f64+ (f64- 0.0 b) (f64sqrt disc)) a)))
+                  (if (f64> s 1.0e-12) (f64/ 1.0 s) 1.0)))))))))
 
-  ;; Row-by-row general linear strip fallback (even-odd, non-pad spread, or extreme slopes).
-  (def- sweep-strip-linear-gen! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64)
-                                 (sy0 i64) (ry i64) (rh i64) (eo bool)
-                                 (x0 f64) (y0 f64) (dtdx f64) (dtdy f64)
-                                 (lut i64-vec) (spread sym)) -> !i32-vec
+  ;; Evaluates SVG radial gradient parameter t at offset (dx, dy) from the origin of constants k (the center for
+  ;; kind 1, the focal point for kind 2). A finite discriminant implies that all of its terms are finite.
+  (def- radial-t ((dx f64) (dy f64) (k f64-vec) (kind i64)) -> f64
+    (let ((a (f64+ (f64* dx dx) (f64* dy dy))))
+      (cond
+        ((fx= kind 2)
+         (let* ((b (f64+ (f64* dx (f64-vec-ref k 3)) (f64* dy (f64-vec-ref k 4))))
+                (disc (f64- (f64* b b) (f64* a (f64-vec-ref k 5)))))
+           (cond
+             ((not (f64= (f64- disc disc) 0.0))
+              (radial-t-scaled dx dy (f64-vec-ref k 3) (f64-vec-ref k 4) (f64-vec-ref k 6)))
+             ((f64< a 1.0e-18) 0.0)
+             ((f64< disc 0.0) 1.0)
+             (t
+              (let ((s (f64/ (f64+ (f64- 0.0 b) (f64sqrt disc)) a)))
+                (if (f64> s 1.0e-12) (f64/ 1.0 s) 1.0))))))
+        ((fx= kind 1) (f64/ (if (f64= (f64- a a) 0.0) (f64sqrt a) (m/f64-hypot dx dy)) (f64-vec-ref k 6)))
+        (t 1.0))))
+
+  ;; General scanline sweep over delta[di .. dend) for reflect/repeat spread, focal points or even-odd winding: x is t
+  ;; for a linear gradient, else the pixel center, and cov is the coverage of acc.
+  (def- sweep-row-grad! ((px !i32-vec) (delta &f64-vec) (di i64) (dend i64) (pi i64) (acc f64) (cov f64)
+                         (x f64) (step f64) (dy f64) (k f64-vec) (mode i64) (lut i64-vec) (eo bool)) -> !i32-vec
+    (if (fx>= di dend)
+      px
+      (let* ((d (f64-vec-ref delta di))
+             (acc1 (f64+ acc d))
+             (cov1 (if (f64= d 0.0) cov (wind-cov acc1 eo))))
+        (if (f64> cov1 0.00195)
+          (let ((tv (if (fx= (fxand mode 3) 0) x (radial-t (f64- x (f64-vec-ref k 1)) dy k (fxand mode 3)))))
+            (sweep-row-grad! (blend-lut-one! px pi (i64-vec-ref lut (spread-index tv mode)) cov1 nil)
+                             delta (fx+ di 1) dend (fx+ pi 1) acc1 cov1 (f64+ x step) step dy k mode lut eo))
+          (let ((span (fx- (find-nz-delta delta (fx+ di 1) dend 0.0 16) di)))
+            (if (fx>= (fx+ di span) dend)
+              px
+              (sweep-row-grad! px delta (fx+ di span) dend (fx+ pi span) acc1 cov1 (step-lin-t0 x step span) step dy
+                               k mode lut eo)))))))
+
+  ;; Sweeps rows [ry .. rh) of a general gradient strip that starts at canvas row sy0 and buffer row py0 (the two differ
+  ;; only in bands).
+  (def- sweep-strip-grad! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64)
+                           (sy0 i64) (py0 i64) (ry i64) (rh i64) (eo bool)
+                           (k f64-vec) (mode i64) (lut i64-vec)) -> !i32-vec
     (if (fx>= ry rh)
       px
-      (let* ((y (fx+ sy0 ry))
-             (t0 (f64+ (f64* (f64- (f64+ (f64 bx0) 0.5) x0) dtdx)
-                       (f64* (f64- (f64+ (f64 y) 0.5) y0) dtdy))))
-        (sweep-strip-linear-gen!
-          (sweep-row-linear! px delta (fx+ (fx* ry stride) 2) (fx+ (fx* y w) bx0) bw 0.0 eo t0 dtdx lut spread)
-          delta stride w bx0 bw sy0 (fx+ ry 1) rh eo x0 y0 dtdx dtdy lut spread))))
+      (let* ((roff (fx+ (fx* ry stride) 2))
+             (x (f64+ (f64 bx0) 0.5))
+             (dy (f64- (f64+ (f64 (fx+ sy0 ry)) 0.5) (f64-vec-ref k 2)))
+             (x0 (if (fx= (fxand mode 3) 0)
+                   (f64+ (f64* (f64- x (f64-vec-ref k 1)) (f64-vec-ref k 0)) (f64* dy (f64-vec-ref k 3)))
+                   x)))
+        (sweep-strip-grad!
+          (sweep-row-grad! px delta roff (fx+ roff bw) (fx+ (fx* (fx+ py0 ry) w) bx0) 0.0 0.0 x0
+                           (f64-vec-ref k 0) dy k mode lut eo)
+          delta stride w bx0 bw sy0 py0 (fx+ ry 1) rh eo k mode lut))))
+
+  ;; Packs the constants k and the mode of a general gradient for sweep-strip-grad!. The constants are the step per pixel
+  ;; (dtdx or 1.0), the origin, then dtdy of a linear gradient or the focal offset from the center, dfx^2 + dfy^2 - r^2 and
+  ;; r of a radial one. Bits 0..1 of the mode are kind (0 linear, 1 centered radial, 2 focal radial, 3 constant t = 1),
+  ;; bit 2 is repeat and bit 3 reflect.
+  (def- sweep-strip-gen! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64)
+                          (sy0 i64) (py0 i64) (ry i64) (rh i64) (eo bool) (kind i64) (step f64) (ox f64) (oy f64)
+                          (k3 f64) (k4 f64) (r f64) (lut i64-vec) (spread sym)) -> !i32-vec
+    (let* (((k !f64-vec) (f64-vec-set (f64-vec-make 7 step) 1 ox))
+           ((k !f64-vec) (f64-vec-set (f64-vec-set k 2 oy) 3 k3))
+           ((k !f64-vec) (f64-vec-set (f64-vec-set k 4 k4) 5 (f64- (f64+ (f64* k3 k3) (f64* k4 k4)) (f64* r r)))))
+      (sweep-strip-grad! px delta stride w bx0 bw sy0 py0 ry rh eo (f64-vec-set k 6 r)
+                         (cond ((eq spread 'repeat) (fx+ kind 4)) ((eq spread 'reflect) (fx+ kind 8)) (t kind)) lut)))
+
+  ;; Sweeps rows [ry .. rh) of a general (focal, non-pad, or even-odd) radial gradient strip.
+  (def- sweep-strip-radial-gen! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64)
+                                 (sy0 i64) (py0 i64) (ry i64) (rh i64) (eo bool)
+                                 (cx f64) (cy f64) (r f64) (fx f64) (fy f64) (centered bool)
+                                 (lut i64-vec) (spread sym)) -> !i32-vec
+    (sweep-strip-gen! px delta stride w bx0 bw sy0 py0 ry rh eo
+                      (cond ((not (and (m/f64-finite? r) (f64> r 1.0e-12))) 3) (centered 1) (t 2))
+                      1.0 (if centered cx fx) (if centered cy fy) (f64- fx cx) (f64- fy cy) r lut spread))
 
   ;; Sweeps all rows of a linear gradient strip, routing pad non-eo fills to sweep-strip-lin-zmm! (16px/zmm when eligible).
+  ;; Only those fills have a 513-entry cpl.
   (def- sweep-strip-linear! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64)
                              (sy0 i64) (rh i64) (eo bool)
                              (x0 f64) (y0 f64) (dtdx f64) (dtdy f64)
@@ -1368,8 +1417,8 @@
       (let* ((t0 (f64+ (f64* (f64- (f64+ (f64 bx0) 0.5) x0) dtdx)
                        (f64* (f64- (f64+ (f64 sy0) 0.5) y0) dtdy)))
              (tlast (f64+ t0 (f64* (f64 (fx- rh 1)) dtdy))))
-        (if (and (not eo) (eq spread 'pad) (fx<= bw 4194304)
-                 (fx= (i64-vec-len cpl) 513) (fx< w 268435456) (fx< stride 268435456)
+        (if (and (fx= (i64-vec-len cpl) 513) (fx<= bw 4194304)
+                 (fx< w 268435456) (fx< stride 268435456)
                  (f64> t0 -1000.0) (f64< t0 1000.0) (f64> tlast -1000.0) (f64< tlast 1000.0)
                  (f64> dtdx -100.0) (f64< dtdx 100.0))
           (let* ((inv64 (if dst-opq (i64-vec-ref cpl 512) -1))
@@ -1387,7 +1436,7 @@
                                   (fx+ 2 rlo) (fx+ 2 rhi) (fx+ pi0 rlo)
                                   (fx+ (f64->int (f64* t0 1073741824.0)) (fx* rlo dtfp)) dtfp
                                   cpl lut dst-opq 0.0 t0 dtdy))
-          (sweep-strip-linear-gen! px delta stride w bx0 bw sy0 0 rh eo x0 y0 dtdx dtdy lut spread)))))
+          (sweep-strip-gen! px delta stride w bx0 bw sy0 sy0 0 rh eo 0 dtdx x0 y0 dtdy 0.0 0.0 lut spread)))))
 
   ;; Exact pad radial LUT index 0..255 matching sqrt(d2)/r*255+0.5 bit-for-bit, with c255 in an XMM register.
   (defmacro rad-idx-fast-c (dxe dy2 r2 r c255 half)
@@ -1469,17 +1518,14 @@
                  (or (and (f64> acc -0.00195) (f64< acc 0.00195))
                      (not (and (f64> acc -0.99805) (f64< acc 0.99805)))))
           (let* ((snz (fxshr rym 28))
-                 (di1-raw (if (fx> snz di) snz (find-nz-delta delta (fx+ di 1) dend 0.0)))
+                 (di1-raw (if (fx> snz di) snz (find-nz-delta delta (fx+ di 1) dend 0.0 0)))
                  (span-raw (fx- di1-raw di)) (rym0 (fxand rym 268435455)))
             (cond
-              ((and (f64> acc -0.00195) (f64< acc 0.00195))
-               (sweep-strip-rad-cp! px tmp sg rad-u iota delta bxw stw syr rym0 di1-raw dend (fx+ pi span-raw)
-                                    cpl lut dst-opq acc (f64+ dx (f64 span-raw)) dx0-row dy-row dy2 r r2))
-              ((f64= (f64- acc acc) 0.0)
+              ((and (f64= (f64- acc acc) 0.0) (not (and (f64> acc -0.00195) (f64< acc 0.00195))))
                (let* ((chunked (fx> span-raw 256)) (span (if chunked 256 span-raw)) (di1 (fx+ di span))
                       (rym1 (if chunked (fxor rym0 (fxshl di1-raw 28)) rym0))
                       (ib (rad-interior-bounds span dx dy2 r2)) (in-lo (fxand ib 65535)) (in-hi (fxshr ib 16))
-                      ((px !i32-vec) (if (fx> in-lo 0) (fill-lut-solid! px pi (fx+ pi in-lo) cpl lut 255 dst-opq) px))
+                      ((px !i32-vec) (if (fx> in-lo 0) (fill-lut-solid! px pi (fx+ pi in-lo) lut 255 dst-opq) px))
                       (in-n (fx- in-hi in-lo)) (p-in (fx+ pi in-lo)) (dx-in (f64+ dx (f64 in-lo)))
                       (m (fxshr in-n 1)) (q2 (fxshl m 1)) (mcap (fxand (fxshr rym 16) 4095))
                       (inv64 (i64-vec-ref cpl 512)))
@@ -1493,7 +1539,7 @@
                            (if (fx< q2 in-n)
                              (fill-rad-opq1! px (fx+ p-in q2) (fx+ p-in in-n) cpl lut (f64+ dx-in (f64 q2)) dy2 r2 r 1.0 0.5 255.0)
                              px))
-                          ((px !i32-vec) (if (fx< in-hi span) (fill-lut-solid! px (fx+ pi in-hi) (fx+ pi span) cpl lut 255 dst-opq) px)))
+                          ((px !i32-vec) (if (fx< in-hi span) (fill-lut-solid! px (fx+ pi in-hi) (fx+ pi span) lut 255 dst-opq) px)))
                      (sweep-strip-rad-cp! px tmp sg rad-u iota delta bxw stw syr rym1 di1 dend (fx+ pi span)
                                           cpl lut dst-opq acc (f64+ dx (f64 span)) dx0-row dy-row dy2 r r2))
                    (let* ((use-opq (and (fx= inv64 0) (fx>= in-n 8) (fx<= in-n (fxshl mcap 1))))
@@ -1502,7 +1548,7 @@
                            (cond (use-opq (store-rad-opq! px rad-u lut p-in 0 in-n))
                                  ((fx> in-n 0) (fill-rad-opq1! px p-in (fx+ p-in in-n) cpl lut dx-in dy2 r2 r 1.0 0.5 255.0))
                                  (t px)))
-                          ((px !i32-vec) (if (fx< in-hi span) (fill-lut-solid! px (fx+ pi in-hi) (fx+ pi span) cpl lut 255 dst-opq) px)))
+                          ((px !i32-vec) (if (fx< in-hi span) (fill-lut-solid! px (fx+ pi in-hi) (fx+ pi span) lut 255 dst-opq) px)))
                      (sweep-strip-rad-cp! px tmp sg rad-u iota delta bxw stw syr rym1 di1 dend (fx+ pi span)
                                           cpl lut dst-opq acc (f64+ dx (f64 span)) dx0-row dy-row dy2 r r2)))))
               (t (sweep-strip-rad-cp! px tmp sg rad-u iota delta bxw stw syr rym0 di1-raw dend (fx+ pi span-raw)
@@ -1511,84 +1557,8 @@
             (sweep-strip-rad-cp! px tmp sg rad-u iota delta bxw stw syr (fxand rym 268435455) (fx+ di 1) dend (fx+ pi 1)
                                  cpl lut dst-opq acc1 (f64+ dx 1.0) dx0-row dy-row dy2 r r2))))))
 
-  ;; Overflow-safe scale-invariant radial gradient solver for extreme finite focal/radius magnitudes.
-  (def- radial-t-scaled ((dx f64) (dy f64) (dfx f64) (dfy f64) (r f64)) -> f64
-    (let* ((s0 (m/f64-max (m/f64-max (m/f64-abs dx) (m/f64-abs dy)) (m/f64-max (m/f64-abs dfx) (m/f64-abs dfy))))
-           (sc (m/f64-max s0 r)))
-      (if (or (not (m/f64-finite? sc)) (not (f64> sc 0.0)))
-        1.0
-        (let* ((ux (f64/ dx sc)) (uy (f64/ dy sc)) (ufx (f64/ dfx sc)) (ufy (f64/ dfy sc)) (ur (f64/ r sc))
-               (a (f64+ (f64* ux ux) (f64* uy uy)))
-               (b (f64+ (f64* ux ufx) (f64* uy ufy)))
-               (c (f64- (f64+ (f64* ufx ufx) (f64* ufy ufy)) (f64* ur ur))))
-          (if (f64< a 1.0e-30)
-            0.0
-            (let ((disc (f64- (f64* b b) (f64* a c))))
-              (if (f64< disc 0.0)
-                1.0
-                (let ((s (f64/ (f64+ (f64- 0.0 b) (f64sqrt disc)) a)))
-                  (if (f64> s 1.0e-12) (f64/ 1.0 s) 1.0)))))))))
-
-  ;; Evaluates SVG radial gradient parameter t at pixel center (px, py) with general focal point (fx, fy).
-  (def- radial-t ((px f64) (py f64) (cx f64) (cy f64) (r f64) (fx f64) (fy f64) (centered bool)) -> f64
-    (cond
-      ((or (not (m/f64-finite? r)) (not (f64> r 1.0e-12))) 1.0)
-      (centered
-       (let* ((dx (f64- px cx)) (dy (f64- py cy))
-              (d2 (f64+ (f64* dx dx) (f64* dy dy))))
-         (if (m/f64-finite? d2) (f64/ (f64sqrt d2) r) (f64/ (m/f64-hypot dx dy) r))))
-      (t
-       (let* ((dx (f64- px fx)) (dy (f64- py fy))
-              (dfx (f64- fx cx)) (dfy (f64- fy cy))
-              (a (f64+ (f64* dx dx) (f64* dy dy)))
-              (b (f64+ (f64* dx dfx) (f64* dy dfy)))
-              (c (f64- (f64+ (f64* dfx dfx) (f64* dfy dfy)) (f64* r r))))
-         (cond
-           ((not (and (m/f64-finite? a) (m/f64-finite? b) (m/f64-finite? c))) (radial-t-scaled dx dy dfx dfy r))
-           ((f64< a 1.0e-18) 0.0)
-           (t
-            (let ((disc (f64- (f64* b b) (f64* a c))))
-              (cond
-                ((not (m/f64-finite? disc)) (radial-t-scaled dx dy dfx dfy r))
-                ((f64< disc 0.0) 1.0)
-                (t (let ((s (f64/ (f64+ (f64- 0.0 b) (f64sqrt disc)) a)))
-                     (if (f64> s 1.0e-12) (f64/ 1.0 s) 1.0)))))))))))
-
-  ;; General scanline sweep for radial gradients with focal point, spread modes, or even-odd winding.
-  (def- sweep-row-radial! ((px !i32-vec) (delta &f64-vec) (di i64) (pi i64) (rem i64)
-                           (acc f64) (eo bool) (pxf f64) (pyf f64)
-                           (cx f64) (cy f64) (r f64) (fx f64) (fy f64) (centered bool)
-                           (lut i64-vec) (spread sym)) -> !i32-vec
-    (if (fx<= rem 0)
-      px
-      (let* ((acc1 (f64+ acc (f64-vec-ref delta di)))
-             (cov (if eo (evenodd-cov acc1) (let ((a (if (f64< acc1 0.0) (f64- 0.0 acc1) acc1)))
-                                              (if (f64> a 1.0) 1.0 a))))
-             ((px !i32-vec)
-              (if (not (f64> cov 0.00195))
-                px
-                (let* ((tv (radial-t pxf pyf cx cy r fx fy centered))
-                       (pw (i64-vec-ref lut (spread-index tv spread)))
-                       (sa (fxand (fxshr pw 24) 255))
-                       (ea (if (f64< cov 0.99805) (f64->int (f64+ (f64* (f64 sa) cov) 0.5)) sa)))
-                  (blend-word-cold! px pi pw ea 1)))))
-        (sweep-row-radial! px delta (fx+ di 1) (fx+ pi 1) (fx- rem 1) acc1 eo (f64+ pxf 1.0) pyf
-                           cx cy r fx fy centered lut spread))))
-
-  ;; Sweeps all rows of a general (focal, non-pad, or even-odd) radial gradient strip.
-  (def- sweep-strip-radial-gen! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64)
-                                 (sy0 i64) (ry i64) (rh i64) (eo bool)
-                                 (cx f64) (cy f64) (r f64) (fx f64) (fy f64) (centered bool)
-                                 (lut i64-vec) (spread sym)) -> !i32-vec
-    (if (fx>= ry rh)
-      px
-      (let ((y (fx+ sy0 ry)))
-        (sweep-strip-radial-gen!
-          (sweep-row-radial! px delta (fx+ (fx* ry stride) 2) (fx+ (fx* y w) bx0) bw 0.0 eo
-                             (f64+ (f64 bx0) 0.5) (f64+ (f64 y) 0.5) cx cy r fx fy centered lut spread)
-          delta stride w bx0 bw sy0 (fx+ ry 1) rh eo cx cy r fx fy centered lut spread))))
-
   ;; Sweeps all rows of a strip for a radial gradient paint, using 8-wide zmm vsqrtpd/vdivpd + 16px/zmm opaque blend.
+  ;; Only centered pad non-eo fills have a 513-entry cpl, and iota always has 256 entries here.
   (def- sweep-strip-radial! ((px !i32-vec) (iota &f64-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64)
                              (sy0 i64) (rh i64) (eo bool)
                              (cx f64) (cy f64) (r f64) (r2 f64) (fx f64) (fy f64) (centered bool)
@@ -1600,13 +1570,12 @@
              (dy1 (f64+ dy0 (f64 (fx- rh 1))))
              (dy20 (f64* dy0 dy0))
              (dy21 (f64* dy1 dy1)))
-        (if (and centered (not eo) (eq spread 'pad) (f64> r 1.0e-12) (f64< r 1.0e140)
-                 (fx= (i64-vec-len cpl) 513) (fx< w 268435456) (fx< stride 268435456)
-                 (f64= (f64- dx0 dx0) 0.0) (f64= (f64- dy20 dy20) 0.0) (f64= (f64- dy21 dy21) 0.0)
+        (if (and (fx= (i64-vec-len cpl) 513) (f64> r 1.0e-12) (f64< r 1.0e140)
+                 (fx< w 268435456) (fx< stride 268435456)
                  (f64< (f64* dx0 dx0) 1.0e150) (f64< dy20 1.0e150) (f64< dy21 1.0e150))
           (let* ((inv64 (i64-vec-ref cpl 512))
-                 (use-opq (and (fx= inv64 0) (fx>= bw 8) (fx>= (f64-vec-len iota) 256)))
-                 (use-semi (and dst-opq (fx> inv64 0) (fx>= bw 16) (fx>= (f64-vec-len iota) 256)))
+                 (use-opq (and (fx= inv64 0) (fx>= bw 8)))
+                 (use-semi (and dst-opq (fx> inv64 0) (fx>= bw 16)))
                  (m0 (cond (use-opq (fxshr (fx+ bw 1) 1)) (use-semi (fxshr bw 1)) (t 0)))
                  (mcap (fxand (fx+ (if (fx> m0 128) 128 m0) 7) -8))
                  (pi0 (fx+ (fx* sy0 w) bx0))
@@ -1620,7 +1589,7 @@
                                  (fxor sy0 (fxshl rh 28)) (fxshl mcap 16)
                                  (fx+ 2 rlo) (fx+ 2 rhi) (fx+ pi0 rlo) cpl lut dst-opq 0.0
                                  (f64+ dx0 (f64 rlo)) dx0 dy0 dy20 r r2))
-          (sweep-strip-radial-gen! px delta stride w bx0 bw sy0 0 rh eo cx cy r fx fy centered lut spread)))))
+          (sweep-strip-radial-gen! px delta stride w bx0 bw sy0 sy0 0 rh eo cx cy r fx fy centered lut spread)))))
 
   ;; One batched rasterization op (edges, fill-rule, paint, clip) for zero-alloc delta reuse across multi-shape scenes.
   (struct FillOp
@@ -1640,22 +1609,13 @@
               (cx f64) (cy f64) (r f64) (r2 f64) (fx f64) (fy f64) (centered bool)
               (lut i64-vec) (cpl i64-vec) (spread sym)))
 
-  ;; Cold overflow/underflow-safe linear gradient step vector (dtdx, dtdy) when dx^2 + dy^2 overflows or underflows.
-  (def- linear-step-scaled ((x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> (values bool f64 f64)
-    (if (not (and (m/f64-finite? x0) (m/f64-finite? y0) (m/f64-finite? x1) (m/f64-finite? y1)))
-      (values nil 0.0 0.0)
-      (let* ((hdx (f64- (f64* 0.5 x1) (f64* 0.5 x0)))
-             (hdy (f64- (f64* 0.5 y1) (f64* 0.5 y0)))
-             (hd (m/f64-hypot hdx hdy)))
-        (if (or (not (m/f64-finite? hd)) (not (f64> hd 5.0e-10)))
-          (values nil 0.0 0.0)
-          (let ((dtdx (f64* 0.5 (f64/ (f64/ hdx hd) hd)))
-                (dtdy (f64* 0.5 (f64/ (f64/ hdy hd) hd))))
-            (if (and (m/f64-finite? dtdx) (m/f64-finite? dtdy))
-              (values t dtdx dtdy)
-              (values nil 0.0 0.0)))))))
+  ;; Gradient step along one axis: d * inv when direct, else from half the axis difference h scaled twice by length hd.
+  (def- linear-step ((direct bool) (d f64) (inv f64) (h f64) (hd f64)) -> f64
+    (if direct (f64* d inv) (f64* 0.5 (f64/ (f64/ h hd) hd))))
 
-  ;; Prepares a linear gradient OpWork descriptor from an already-built 256-entry packed RGBA LUT.
+  ;; Prepares a linear gradient OpWork descriptor from an already-built 256-entry packed RGBA LUT. When dx^2 + dy^2
+  ;; overflows or underflows, the step comes from half-size differences hdx and hdy scaled by their length hd, which is
+  ;; not finite when an endpoint is not. A gradient without a usable step paints its last color.
   (def- prep-linear-lut ((edata f64-vec) (ecnt i64) (bx0 i64) (bx1 i64) (bw i64) (stride i64)
                          (by0 i64) (by1 i64) (eo bool) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                          (lut i64-vec) (spread sym)) -> OpWork
@@ -1663,22 +1623,23 @@
       (OpSkip)
       (let* ((dx (f64- x1 x0)) (dy (f64- y1 y0))
              (len2 (f64+ (f64* dx dx) (f64* dy dy)))
-             (fast (and (not eo) (eq spread 'pad))))
-        (if (and (f64= (f64- len2 len2) 0.0) (not (f64< len2 1.0e-18)))
-          (let ((inv (f64/ 1.0 len2)))
-            (OpLinear edata ecnt bx0 bx1 bw stride by0 by1 eo x0 y0 (f64* dx inv) (f64* dy inv) lut
-                      (if fast (m/build-cp-lut lut) (i64-vec-make 0 0)) spread))
-          (bind (ok dtdx dtdy) (linear-step-scaled x0 y0 x1 y1)
-            (if ok
-              (OpLinear edata ecnt bx0 bx1 bw stride by0 by1 eo x0 y0 dtdx dtdy lut
-                        (if fast (m/build-cp-lut lut) (i64-vec-make 0 0)) spread)
-              (let* ((pw (i64-vec-ref lut 255))
-                     (sa (fxand (fxshr pw 24) 255)))
-                (if (fx<= sa 0)
-                  (OpSkip)
-                  (let ((sr (fxand pw 255)) (sg (fxand (fxshr pw 8) 255)) (sb (fxand (fxshr pw 16) 255)))
-                    (OpSolid edata ecnt bx0 bx1 bw stride by0 by1 eo sr sg sb sa (cp-word sr sg sb sa)
-                             (fxor -16777216 (fxand pw 16777215)) (f64 sa)))))))))))
+             (direct (and (f64= (f64- len2 len2) 0.0) (not (f64< len2 1.0e-18))))
+             (inv (f64/ 1.0 len2))
+             (hdx (f64- (f64* 0.5 x1) (f64* 0.5 x0)))
+             (hdy (f64- (f64* 0.5 y1) (f64* 0.5 y0)))
+             (hd (if direct 1.0 (m/f64-hypot hdx hdy)))
+             (dtdx (linear-step direct dx inv hdx hd))
+             (dtdy (linear-step direct dy inv hdy hd)))
+        (if (and (m/f64-finite? hd) (f64> hd 5.0e-10) (m/f64-finite? dtdx) (m/f64-finite? dtdy))
+          (OpLinear edata ecnt bx0 bx1 bw stride by0 by1 eo x0 y0 dtdx dtdy lut
+                    (if (and (not eo) (eq spread 'pad)) (m/build-cp-lut lut) (i64-vec-make 0 0)) spread)
+          (let* ((pw (i64-vec-ref lut 255))
+                 (sa (fxand (fxshr pw 24) 255)))
+            (if (fx<= sa 0)
+              (OpSkip)
+              (let ((sr (fxand pw 255)) (sg (fxand (fxshr pw 8) 255)) (sb (fxand (fxshr pw 16) 255)))
+                (OpSolid edata ecnt bx0 bx1 bw stride by0 by1 eo sr sg sb sa (cp-word sr sg sb sa)
+                         (fxor -16777216 (fxand pw 16777215)) (f64 sa)))))))))
 
   ;; Prepares a radial gradient OpWork descriptor from an already-built 256-entry packed RGBA LUT.
   (def- prep-radial-lut ((edata f64-vec) (ecnt i64) (bx0 i64) (bx1 i64) (bw i64) (stride i64)
@@ -1691,7 +1652,7 @@
              (dfx (if halved (f64- (f64* fx 0.5) (f64* cx 0.5)) dfx0))
              (dfy (if halved (f64- (f64* fy 0.5) (f64* cy 0.5)) dfy0))
              (dist (m/f64-hypot dfx dfy))
-             (centered (and (not halved) (m/f64-finite? dfx) (m/f64-finite? dfy) (f64< dist 1.0e-6)))
+             (centered (and (not halved) (f64< dist 1.0e-6)))
              (r2 (if (f64> r 1.0e-150) (f64* r r) (f64/ 1.0 0.0)))
              (r998 (f64* 0.998 r))
              (need-clamp (and (not centered) (m/f64-finite? r) (f64> r 1.0e-12) (f64> dist 0.0)
@@ -1919,12 +1880,6 @@
   ;; Steps linear gradient t0 by k exact additions of dtdy (0-ULP sequential strip-offset parity).
   (def- step-lin-t0 ((t0 f64) (dtdy f64) (k i64)) -> f64 (if (fx<= k 0) t0 (step-lin-t0 (f64+ t0 dtdy) dtdy (fx- k 1))))
 
-  ;; Sweeps general linear band rows [sy0..sy0+rh) from strip offset r0 into local band rows [py0..py0+rh).
-  (def- sweep-lin-gen-band! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (sy0 i64) (py0 i64) (r0 i64) (ry i64) (rh i64) (eo bool) (x0 f64) (y0 f64) (dtdx f64) (dtdy f64) (lut i64-vec) (spread sym)) -> !i32-vec
-    (if (fx>= ry rh) px
-      (let ((t0 (f64+ (f64* (f64- (f64+ (f64 bx0) 0.5) x0) dtdx) (f64* (f64- (f64+ (f64 (fx+ sy0 ry)) 0.5) y0) dtdy))))
-        (sweep-lin-gen-band! (sweep-row-linear! px delta (fx+ (fx* (fx+ r0 ry) stride) 2) (fx+ (fx* (fx+ py0 ry) w) bx0) bw 0.0 eo t0 dtdx lut spread) delta stride w bx0 bw sy0 py0 r0 (fx+ ry 1) rh eo x0 y0 dtdx dtdy lut spread))))
-
   ;; Sweeps rows [dr..dr1) of a mid-strip linear pad gradient band via single-row sweep-strip-lin-zmm! calls.
   (def- sweep-lin-zmm-rows! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (dr i64) (dr1 i64) (pr i64) (tc f64) (dtfp i64) (dtdy f64) (lut i64-vec) (cpl i64-vec)) -> !i32-vec
     (if (fx>= dr dr1) px
@@ -1935,16 +1890,12 @@
   ;; Sweeps one linear gradient band strip [sy0..sy0+rh) from full scalar strip [s0..s0+srh) with 0-ULP parity.
   (def- sweep-lin-band! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (sy0 i64) (py0 i64) (rh i64) (s0 i64) (srh i64) (eo bool) (x0 f64) (y0 f64) (dtdx f64) (dtdy f64) (lut i64-vec) (cpl i64-vec) (spread sym)) -> !i32-vec
     (let* ((ts0 (f64+ (f64* (f64- (f64+ (f64 bx0) 0.5) x0) dtdx) (f64* (f64- (f64+ (f64 s0) 0.5) y0) dtdy))) (tlast (f64+ ts0 (f64* (f64 (fx- srh 1)) dtdy))) (r0 (fx- sy0 s0)))
-      (if (and (not eo) (eq spread 'pad) (fx<= bw 4194304) (fx= (i64-vec-len cpl) 513) (fx< w 268435456) (fx< stride 268435456) (f64> ts0 -1000.0) (f64< ts0 1000.0) (f64> tlast -1000.0) (f64< tlast 1000.0) (f64> dtdx -100.0) (f64< dtdx 100.0))
+      (if (and (fx= (i64-vec-len cpl) 513) (fx<= bw 4194304) (fx< w 268435456) (fx< stride 268435456) (f64> ts0 -1000.0) (f64< ts0 1000.0) (f64> tlast -1000.0) (f64< tlast 1000.0) (f64> dtdx -100.0) (f64< dtdx 100.0))
         (let* ((t0 (step-lin-t0 ts0 dtdy r0)) (dtfp (f64->int (f64* dtdx 1073741824.0))))
           (if (fx> r0 0) (sweep-lin-zmm-rows! px delta stride w bx0 bw r0 (fx+ r0 rh) py0 t0 dtfp dtdy lut cpl)
             (let* ((pi0 (fx+ (fx* py0 w) bx0)) (rb (row-active-bounds delta 2 bx0 bw 0)) (rlo (pk-lo rb)) (rhi (fxshr rb 28)))
               (sweep-strip-lin-zmm! px (i64-vec-make 0 0) (i64-vec-make 0 0) delta (fxor bx0 (fxshl bw 28)) (fxor stride (fxshl w 28)) (fxor py0 (fxshl rh 28)) 0 (fx+ 2 rlo) (fx+ 2 rhi) (fx+ pi0 rlo) (fx+ (f64->int (f64* t0 1073741824.0)) (fx* rlo dtfp)) dtfp cpl lut nil 0.0 t0 dtdy))))
-        (sweep-lin-gen-band! px delta stride w bx0 bw sy0 py0 r0 0 rh eo x0 y0 dtdx dtdy lut spread))))
-
-  ;; Sweeps general radial band rows [sy0..sy0+rh) from strip offset r0 into local band rows [py0..py0+rh).
-  (def- sweep-rad-gen-band! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (sy0 i64) (py0 i64) (r0 i64) (ry i64) (rh i64) (eo bool) (cx f64) (cy f64) (r f64) (fx f64) (fy f64) (centered bool) (lut i64-vec) (spread sym)) -> !i32-vec
-    (if (fx>= ry rh) px (sweep-rad-gen-band! (sweep-row-radial! px delta (fx+ (fx* (fx+ r0 ry) stride) 2) (fx+ (fx* (fx+ py0 ry) w) bx0) bw 0.0 eo (f64+ (f64 bx0) 0.5) (f64+ (f64 (fx+ sy0 ry)) 0.5) cx cy r fx fy centered lut spread) delta stride w bx0 bw sy0 py0 r0 (fx+ ry 1) rh eo cx cy r fx fy centered lut spread)))
+        (sweep-strip-gen! px delta stride w bx0 bw s0 (fx- py0 r0) r0 (fx+ r0 rh) eo 0 dtdx x0 y0 dtdy 0.0 0.0 lut spread))))
 
   ;; Sweeps rows [dr..dr1) of a mid-strip radial pad gradient band via single-row sweep-strip-rad-cp! calls.
   (def- sweep-rad-cp-rows! ((px !i32-vec) (iota &f64-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (dr i64) (dr1 i64) (pr i64) (mcap i64) (dx0 f64) (dyc f64) (r f64) (r2 f64) (lut i64-vec) (cpl i64-vec)) -> !i32-vec
@@ -1956,12 +1907,13 @@
   ;; Sweeps one radial gradient band strip [sy0..sy0+rh) from full scalar strip [s0..s0+srh) with 0-ULP parity.
   (def- sweep-rad-band! ((px !i32-vec) (iota &f64-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (sy0 i64) (py0 i64) (rh i64) (s0 i64) (srh i64) (eo bool) (cx f64) (cy f64) (r f64) (r2 f64) (fx f64) (fy f64) (centered bool) (lut i64-vec) (cpl i64-vec) (spread sym)) -> !i32-vec
     (let* ((dx0 (f64- (f64+ (f64 bx0) 0.5) cx)) (ds0 (f64- (f64+ (f64 s0) 0.5) cy)) (ds1 (f64+ ds0 (f64 (fx- srh 1)))) (dy2s0 (f64* ds0 ds0)) (dy2s1 (f64* ds1 ds1)) (r0 (fx- sy0 s0)))
-      (if (and centered (not eo) (eq spread 'pad) (f64> r 1.0e-12) (f64< r 1.0e140) (fx= (i64-vec-len cpl) 513) (fx< w 268435456) (fx< stride 268435456) (f64= (f64- dx0 dx0) 0.0) (f64= (f64- dy2s0 dy2s0) 0.0) (f64= (f64- dy2s1 dy2s1) 0.0) (f64< (f64* dx0 dx0) 1.0e150) (f64< dy2s0 1.0e150) (f64< dy2s1 1.0e150))
-        (let* ((dy0 (step-lin-t0 ds0 1.0 r0)) (m0 (if (and (fx= (i64-vec-ref cpl 512) 0) (fx>= bw 8) (fx>= (f64-vec-len iota) 256)) (fxshr (fx+ bw 1) 1) 0)) (mcap (fxand (fx+ (if (fx> m0 128) 128 m0) 7) -8)))
+      (if (and (fx= (i64-vec-len cpl) 513) (f64> r 1.0e-12) (f64< r 1.0e140) (fx< w 268435456) (fx< stride 268435456) (f64< (f64* dx0 dx0) 1.0e150) (f64< dy2s0 1.0e150) (f64< dy2s1 1.0e150))
+        (let* ((dy0 (step-lin-t0 ds0 1.0 r0)) (m0 (if (and (fx= (i64-vec-ref cpl 512) 0) (fx>= bw 8)) (fxshr (fx+ bw 1) 1) 0)) (mcap (fxand (fx+ (if (fx> m0 128) 128 m0) 7) -8)))
           (if (fx> r0 0) (sweep-rad-cp-rows! px iota delta stride w bx0 bw r0 (fx+ r0 rh) py0 mcap dx0 dy0 r r2 lut cpl)
             (let* ((pi0 (fx+ (fx* py0 w) bx0)) (rb (row-active-bounds delta 2 bx0 bw 0)) (rlo (pk-lo rb)) (rhi (fxshr rb 28)))
               (sweep-strip-rad-cp! px (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make (if (fx> mcap 0) 256 0) 0.0) iota delta (fxor bx0 (fxshl bw 28)) (fxor stride (fxshl w 28)) (fxor py0 (fxshl rh 28)) (fxshl mcap 16) (fx+ 2 rlo) (fx+ 2 rhi) (fx+ pi0 rlo) cpl lut nil 0.0 (f64+ dx0 (f64 rlo)) dx0 dy0 (f64* dy0 dy0) r r2))))
-        (sweep-rad-gen-band! px delta stride w bx0 bw sy0 py0 r0 0 rh eo cx cy r fx fy centered lut spread))))
+        (sweep-strip-radial-gen! px delta stride w bx0 bw s0 (fx- py0 r0) r0 (fx+ r0 rh) eo
+                                 cx cy r fx fy centered lut spread))))
 
   ;; Self-tail-recursive band rasterizer over ops for canvas rows [band-y0..band-y1) into local w*(band-y1-band-y0) !i32-vec.
   (def- fill-ops-band-loop! ((ops (list FillOp)) (work OpWork) (sy0 i64) (need-zero bool) (px !i32-vec) (delta !f64-vec) (cfg !i64-vec) (iota f64-vec) (w i64) (h i64) (band-y0 i64) (band-y1 i64)) -> !i32-vec
@@ -1975,7 +1927,7 @@
          (if (fx>= sy0 ey1) (fill-ops-band-loop! ops (OpSkip) 0 t px delta cfg iota w h band-y0 band-y1)
            (let* ((sh (strip-height stride)) (s0 (fx- sy0 (fxmod (fx- sy0 oby0) sh))) (s1 (let ((t1 (fx+ s0 sh))) (if (fx< t1 oby1) t1 oby1))) (sy1 (if (fx< s1 ey1) s1 ey1)) (r0 (fx- sy0 s0)) (r1 (fx- sy1 s0)) (bpy (fx- s0 band-y0))
                   ((delta !f64-vec) (prep-strip-delta! delta need-zero edata ecnt bx0 bx1 stride s0 s1)) ((c2 !i64-vec) (set-cfg! cfg bx0 bw stride w bpy (fx- sy1 sy0)))
-                  ((px1 !i32-vec) (if eo (sweep-strip-solid-eo-rows! px delta stride w bx0 bw bpy r0 r1 sa opw fsa) (sweep-strip-solid-dopq! px delta c2 r0 r1 cpack opw fsa))))
+                  ((px1 !i32-vec) (sweep-strip-solid-dopq! px delta c2 r0 r1 cpack (if eo (fxor (fxand opw 16777215) (fxshl sa 24)) opw) fsa)))
              (fill-ops-band-loop! ops work sy1 t px1 delta c2 iota w h band-y0 band-y1)))))
       ((OpLinear edata ecnt bx0 bx1 bw stride oby0 oby1 eo x0 y0 dtdx dtdy lut cpl spread)
        (let ((ey1 (if (fx< oby1 band-y1) oby1 band-y1)))

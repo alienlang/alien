@@ -538,6 +538,7 @@
     (list
       "tests/stdlib/media/raster_hostile/fixtures.aln"
       "tests/stdlib/media/raster_hostile/crafted.aln"
+      "tests/stdlib/media/raster_hostile/extreme_gradients.aln"
       "tests/stdlib/media/raster_hostile/fuzz.aln"
       "tests/stdlib/media/raster_hostile/overflow_deep.aln"
       "tests/stdlib/media/raster_hostile/regressions.aln"
@@ -1100,6 +1101,7 @@
       "tests/stdlib/media/raster/coverage.aln"
       "tests/stdlib/media/raster/fonts_svg.aln"
       "tests/stdlib/media/raster/fill_ops.aln"
+      "tests/stdlib/media/raster/sweep_model.aln"
       "tests/stdlib/media/raster/svg_math.aln"
       "tests/stdlib/media/raster/parallel_paths.aln"
       "tests/stdlib/media/raster/scenes_boundaries.aln"

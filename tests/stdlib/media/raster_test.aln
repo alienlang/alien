@@ -22,6 +22,7 @@
 (import raster.fill_ops :only (test-review-correctness test-scan-safety test-affine-buffer-edges
         test-affine-clear-alpha test-affine-buffer-fill test-fill-ops-parity test-round-joins
         test-fill-ops-deep-batch))
+(import raster.sweep_model :only (test-sweep-model))
 (import raster.svg_math :only (test-svg-grad-href-inheritance test-svg-opacity-and-f64-strict
         test-math-stroke-grad-regress test-atan-accuracy))
 (import raster.parallel_paths :only (test-raster-parallel-w3f5 test-svg-colon-names check-canvas-copy
@@ -62,7 +63,8 @@
          (_24 (test-affine-buffer-edges))
          (_25 (test-affine-clear-alpha))
          (_26 (test-affine-buffer-fill))
-         (_27 (test-cmap-choice)))
+         (_27 (test-cmap-choice))
+         (_28 (test-sweep-model)))
     (cat "PIXEL_SHA256=" (cat sha " ALL_TESTS_PASSED"))))
 
 ;; Real-world asset test entry point receiving (svg-bytes ttf-bytes) via --file-arg.

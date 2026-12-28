@@ -6,6 +6,7 @@
 
 (import raster_hostile.fixtures :only (assert!))
 (import raster_hostile.crafted :only (test-crafted-hostile test-review-regressions))
+(import raster_hostile.extreme_gradients :only (test-extreme-fills test-huge-gradient-parameters))
 (import raster_hostile.fuzz :only (run-fuzz-count))
 (import raster_hostile.overflow_deep :only (test-overflow-and-finite-regressions test-svg-deep-o1-stack))
 (import raster_hostile.regressions :only (test-ttf-flag-prealloc-bomb test-canvas-and-subpath-wrap
@@ -24,6 +25,8 @@
          (_ms (assert! (test-math-stroke-svg-regressions) "math, stroke, and svg_parse regressions"))
          (_cr (assert! (test-ttf-cmap-and-rgb-regressions) "ttf cmap slen and svg rgb regressions"))
          (_ga (assert! (test-ttf-glyph-advance-parity) "ttf-glyph-advance parity"))
+         (_ef (assert! (test-extreme-fills) "extreme gradient fills"))
+         (_hg (assert! (test-huge-gradient-parameters) "huge gradient parameters"))
          (msg (run-fuzz-count 2000)))
     (cat msg " ALL_TESTS_PASSED")))
 
