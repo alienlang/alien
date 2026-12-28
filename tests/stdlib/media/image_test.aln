@@ -585,6 +585,98 @@
          (f32-vec-bits-eq? nc-f nc-c 0 (f32-vec-len nc-f))
          (f32-vec-bits-eq? n16-f n16-c 0 (f32-vec-len n16-f)))))
 
+;; True iff out holds (77*R + 150*G + 29*B + 128) >> 8 for every packed ch-channel pixel of src.
+(def- gray8-matches? ((out u8-vec) (src u8-vec) (i i64) (n i64) (ch i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((o (fx* i ch))
+           (lv (fxshr (fx+ (fx+ (fx* 77 (u8-vec-ref src o)) (fx* 150 (u8-vec-ref src (fx+ o 1))))
+                           (fx+ (fx* 29 (u8-vec-ref src (fx+ o 2))) 128)) 8)))
+      (if (fx= (u8-vec-ref out i) lv) (gray8-matches? out src (fx+ i 1) n ch) nil))))
+
+;; Colorspace for a 3- or 4-channel gray8 check.
+(def- gray8-cs ((ch i64)) -> sym (if (fx= ch 4) 'rgba 'rgb))
+
+;; True iff a flat w x h ch-channel image converts to exactly the reference gray8 bytes.
+(def- check-gray8-flat ((w i64) (h i64) (ch i64)) -> bool
+  (let* ((n (fx* w h))
+         (src (fill-det-bytes (u8-vec-make (fx* n ch) 0) 0 (fx* n ch)))
+         (out (at (ops/convert-to-gray w h ch 8 (gray8-cs ch) src (vec) 0) 0)))
+    (and (fx= (u8-vec-len out) n) (gray8-matches? out src 0 n ch))))
+
+;; Checks every width from w to 64 at a short height and a tall one, where even a 1-pixel row
+;; reaches the 128-pixel macc span, so both paths see every row alignment.
+(def- check-gray8-widths ((w i64) (ch i64)) -> bool
+  (if (fx> w 64)
+    t
+    (and (check-gray8-flat w 3 ch)
+         (check-gray8-flat w 200 ch)
+         (check-gray8-widths (fx+ w 1) ch))))
+
+;; Splits flat rows [y, h) of src, rb bytes each, into row-aligned chunks of crows rows.
+(def- gray8-chunks ((src u8-vec) (rb i64) (y i64) (h i64) (crows i64) (acc (list u8-vec))) -> (vec u8-vec)
+  (if (fx>= y h)
+    (let ((rev (reverse acc))) (if (null rev) (vec) (apply vec rev)))
+    (let ((nr (if (fx< crows (fx- h y)) crows (fx- h y))))
+      (gray8-chunks src rb (fx+ y nr) h crows
+                    (cons (copy-sub src (fx* y rb) (u8-vec-make (fx* nr rb) 0) 0 (fx* nr rb)) acc)))))
+
+;; True iff a chunked w x h image matches both the flat conversion and the reference formula.
+(def- check-gray8-chunked ((w i64) (h i64) (ch i64) (crows i64)) -> bool
+  (let* ((n (fx* w h))
+         (src (fill-det-bytes (u8-vec-make (fx* n ch) 0) 0 (fx* n ch)))
+         (flat (at (ops/convert-to-gray w h ch 8 (gray8-cs ch) src (vec) 0) 0))
+         (cks (gray8-chunks src (fx* w ch) 0 h crows nil))
+         (out (at (ops/convert-to-gray w h ch 8 (gray8-cs ch) (u8-vec-make 0 0) cks crows) 0)))
+    (and (fx= (u8-vec-len out) n)
+         (u8-vec-eq-range flat 0 out 0 n)
+         (gray8-matches? out src 0 n ch))))
+
+;; Writes one ch-channel pixel, alpha included only for RGBA.
+(def- gray8-set-px ((dst !u8-vec) (i i64) (ch i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+  (let* ((o (fx* i ch))
+         ((d1 !u8-vec) (u8-vec-set dst o r))
+         ((d2 !u8-vec) (u8-vec-set d1 (fx+ o 1) g))
+         ((d3 !u8-vec) (u8-vec-set d2 (fx+ o 2) b)))
+    (if (fx= ch 4) (u8-vec-set d3 (fx+ o 3) a) d3)))
+
+;; Pins literal gray8 values inside one 256-pixel macc span: the corners, each pure channel, a
+;; rounding boundary (0,0,128), where 77*R+150*G+29*B+128 lands exactly on a step, and the tail.
+(def- check-gray8-literals ((ch i64)) -> bool
+  (let* (((d0 !u8-vec) (gray8-set-px (u8-vec-make (fx* 256 ch) 0) 0 ch 0 0 0 0))
+         ((d1 !u8-vec) (gray8-set-px d0 1 ch 255 255 255 0))
+         ((d2 !u8-vec) (gray8-set-px d1 2 ch 255 0 0 255))
+         ((d3 !u8-vec) (gray8-set-px d2 3 ch 0 255 0 17))
+         ((d4 !u8-vec) (gray8-set-px d3 4 ch 0 0 255 240))
+         ((d5 !u8-vec) (gray8-set-px d4 127 ch 0 0 128 99))
+         ((d6 !u8-vec) (gray8-set-px d5 128 ch 10 200 60 3))
+         ((src !u8-vec) (gray8-set-px d6 255 ch 255 255 0 128))
+         (out (at (ops/convert-to-gray 256 1 ch 8 (gray8-cs ch) src (vec) 0) 0)))
+    (and (fx= (u8-vec-ref out 0) 0) (fx= (u8-vec-ref out 1) 255)
+         (fx= (u8-vec-ref out 2) 77) (fx= (u8-vec-ref out 3) 149) (fx= (u8-vec-ref out 4) 29)
+         (fx= (u8-vec-ref out 127) 15) (fx= (u8-vec-ref out 128) 127) (fx= (u8-vec-ref out 255) 226))))
+
+;; Exact 8-bit RGB/RGBA gray parity: all widths 0..64, the 127/128/129 span threshold, literal
+;; boundaries, chunk seams on both sides of the threshold, and a width past the 1M frame guard,
+;; which image rows may exceed, so the conversion must not inherit that limit.
+(def- check-gray8-parity () -> bool
+  (and (check-gray8-widths 0 3)
+       (check-gray8-widths 0 4)
+       (check-gray8-flat 127 1 3) (check-gray8-flat 128 1 3) (check-gray8-flat 129 1 3)
+       (check-gray8-flat 127 1 4) (check-gray8-flat 128 1 4) (check-gray8-flat 129 1 4)
+       (check-gray8-flat 0 5 4) (check-gray8-flat 5 0 3)
+       (check-gray8-literals 3) (check-gray8-literals 4)
+       (check-gray8-chunked 37 29 4 5)
+       (check-gray8-chunked 37 29 3 1)
+       (check-gray8-chunked 127 9 4 8)
+       (check-gray8-chunked 128 9 3 8)
+       (check-gray8-chunked 129 17 4 3)
+       (check-gray8-chunked 1 300 4 7)
+       (check-gray8-chunked 65 31 3 100)
+       (check-gray8-chunked 64 64 4 64)
+       (check-gray8-chunked 63 65 3 16)
+       (check-gray8-flat 1048577 1 4)))
+
 ;; Regression tests for depth 8->16, to-gray, and normalize-to-f32 fast paths and errors.
 (def- test-ops-fast-paths () -> bool
   (let* ((ws (list 0 1 2 3 4 5 15 16 17 33))
@@ -601,6 +693,7 @@
          (check-depth-widths ws 4)
          (check-cmyk-exact)
          (check-ops-chunked-parity)
+         (check-gray8-parity)
          n0 n-nan n-inf n-cap)))
 
 ;; Runs all image pure tests.
