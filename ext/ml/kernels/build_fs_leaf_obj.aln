@@ -1643,7 +1643,7 @@
                     nil))
          (c-specs (if (or want-all (equal sel "w4c") (equal sel "w4c-leaves"))
                     (list (list "ext/ml/kernels/rt_w4c_mla_serve_leaves.aln" "xa-w4c-mla-serve-leaves-src" "rt_w4c_mla_serve_leaves.o")
-                          (list "ext/ml/kernels/rt_w4c_omni_mamba2_leaves.aln" "xa-w4c-omni-mamba2-leaves-src" "rt_w4c_omni_mamba2_leaves.o")
+                          (list "ext/ml/kernels/rt_w4c_omni_mamba2_leaves.aln" "xa-w4c-omni-mamba2-leaves-src,xa-w4c-om-frame-src" "rt_w4c_omni_mamba2_leaves.o")
                           (list "ext/ml/kernels/rt_w4c_mig_recsysv2_leaves.aln" "xa-w4c-mig-recsysv2-leaves-src" "rt_w4c_mig_recsysv2_leaves.o")
                           (list "ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln" "xa-w4c-qwen3-dcn-leaves-src" "rt_w4c_qwen3_dcn_leaves.o"))
                     nil)))

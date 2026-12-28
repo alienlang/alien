@@ -12,8 +12,6 @@
  * ext/ml/kernels/emit_omni.aln (0 .local, 0 spills, 0 B stack).
  * ------------------------------------------------------------------------- */
 
-#include <math.h>
-#include <stdarg.h>
 #include <stddef.h>
 #include "rt_common.h"
 #include "rt_path_guard.h"
@@ -33,6 +31,8 @@ _Static_assert(sizeof(W4cWavOut) == 24 && offsetof(W4cWavOut, data_off) == 0 && 
 extern int64_t w4c_om_parse_wav(const uint8_t *buf, int64_t len, uint8_t *out, int64_t out_len);
 extern int64_t w4c_om_plan_op(const uint8_t *req, int64_t req_len, const uint8_t *slots, int64_t slots_len,
                               uint8_t *out, int64_t out_len);
+extern int64_t w4c_om_frame(const uint8_t *spec, int64_t splen, const uint8_t *req, int64_t req_len,
+                            const uint8_t *slots, int64_t slots_len, uint8_t *out, int64_t out_len);
 #endif
 
 #ifdef ALIEN_ML_HAVE_C8B_LEAVES
@@ -56,12 +56,7 @@ extern int64_t c8b_om_check_moe_expert(const uint8_t *meta, int64_t mlen, int64_
 extern int64_t c8b_om_plan_w4_tensors(const uint8_t *meta, int64_t mlen, int64_t nnames, uint8_t *out, int64_t olen);
 #endif
 
-enum {
-    RT_OMNI_FN_MEL_POWER = 0, RT_OMNI_FN_MEL_NORM, RT_OMNI_FN_CONV1, RT_OMNI_FN_IM2COL,
-    RT_OMNI_FN_FEAT_CF, RT_OMNI_FN_POS, RT_OMNI_FN_WIN_ATTN, RT_OMNI_FN_MOE_GROUP,
-    RT_OMNI_FN_MOE_GU, RT_OMNI_FN_MOE_DOWN, RT_OMNI_FN_MOE_REDUCE, RT_OMNI_FN_VIT_POS,
-    RT_OMNI_FN_QUANT_MSE, RT_OMNI_FN_COUNT
-};
+enum { RT_OMNI_FN_QUANT_MSE = 12, RT_OMNI_FN_COUNT = 13 };
 
 static const char *const k_rt_omni_names[RT_OMNI_FN_COUNT] = {
     "omni_mel_power", "omni_mel_norm", "omni_audio_conv1", "omni_im2col_s2", "omni_feat_cf",
@@ -69,14 +64,11 @@ static const char *const k_rt_omni_names[RT_OMNI_FN_COUNT] = {
     "omni_moe_reduce", "omni_vit_pos", "omni_quant_w4_mse"
 };
 
-/* Kernel ordinals emitted as fn1 / fn2 by c8b_om_classify_verb. */
-_Static_assert(RT_OMNI_FN_MEL_POWER == 0 && RT_OMNI_FN_MEL_NORM == 1 && RT_OMNI_FN_CONV1 == 2 && RT_OMNI_FN_IM2COL == 3 &&
-               RT_OMNI_FN_FEAT_CF == 4 && RT_OMNI_FN_POS == 5 && RT_OMNI_FN_WIN_ATTN == 6 && RT_OMNI_FN_MOE_GROUP == 7 &&
-               RT_OMNI_FN_MOE_GU == 8 && RT_OMNI_FN_MOE_DOWN == 9 && RT_OMNI_FN_MOE_REDUCE == 10 &&
-               RT_OMNI_FN_VIT_POS == 11 && RT_OMNI_FN_COUNT == 13, "RT_OMNI_FN_* order must match rt_c8b_audio_omni_leaves.aln");
+/* Kernel ordinals come from rt_c8b_audio_omni_leaves.aln and index k_rt_omni_names. */
 
 typedef struct { CUcontext owner_ctx; CUmodule mod; CUfunction fn[RT_OMNI_FN_COUNT]; } RtOmniState;
-typedef struct { RtSlot *s; uint64_t h; CUdeviceptr p; } RtOmniArg;
+typedef struct { uint32_t fn, gx, gy, bx, n_params, cap0, capn, ok; } RtOmniLaunchDesc;
+_Static_assert(sizeof(RtOmniLaunchDesc) == 32, "omni call frame must match rt_w4c_omni_mamba2_leaves.aln");
 
 static void rt_omni_shutdown(RtState *st) {
     RtOmniState *os = st ? (RtOmniState *)st->omni_state : NULL;
@@ -88,46 +80,49 @@ static void rt_omni_shutdown(RtState *st) {
     st->omni_state = NULL;
 }
 
-static int rt_omni_err(char *errcode, const char *code, char *errbuf, size_t errsz, const char *fmt, ...) {
-    if (errcode) snprintf(errcode, 64, "%s", code);
-    if (errbuf && errsz > 0) { va_list ap; va_start(ap, fmt); vsnprintf(errbuf, errsz, fmt, ap); va_end(ap); }
-    return -1;
-}
+/* rt_op_errf returns false, so this reports the error and evaluates to -1. */
+#define rt_omni_err(ec, code, eb, esz, ...) (rt_op_errf(ec, eb, esz, code, __VA_ARGS__) - 1)
 #define RT_OMNI_BAD(...) rt_omni_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, __VA_ARGS__)
 
-static inline bool rt_omni_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+static bool rt_omni_load_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
-        rt_omni_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "OMNI kernels require a physical CUDA backend");
+        (void)rt_omni_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "OMNI kernels require a physical CUDA backend");
         return false;
     }
     RtOmniState *os = (RtOmniState *)st->omni_state;
     if (os && os->mod && os->owner_ctx == st->cu.ctx) return true;
-    if (st->cu.is_capturing) { rt_omni_err(errcode, "ERR_CAPTURE", errbuf, errsz, "call OMNI_PREPARE before CUDA Graph capture"); return false; }
+    if (st->cu.is_capturing) { (void)rt_omni_err(errcode, "ERR_CAPTURE", errbuf, errsz, "call OMNI_PREPARE before CUDA Graph capture"); return false; }
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    rt_omni_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "omni built without generated PTX overlay");
+    (void)rt_omni_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "omni built without generated PTX overlay");
     return false;
 #else
     if (!os) {
         os = (RtOmniState *)calloc(1, sizeof(*os));
-        if (!os) { rt_omni_err(errcode, "ERR_OOM", errbuf, errsz, "OMNI state allocation failed"); return false; }
+        if (!os) { (void)rt_omni_err(errcode, "ERR_OOM", errbuf, errsz, "OMNI state allocation failed"); return false; }
         st->omni_state = os;
     }
     if (os->mod && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(os->mod);
     memset(os, 0, sizeof(*os));
     CUresult r = st->cu.cuModuleLoadDataEx(&os->mod, RT_OMNI_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS || !os->mod) { rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleLoadDataEx(omni) failed: %d", (int)r); return false; }
+    if (r != CUDA_SUCCESS || !os->mod) { (void)rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleLoadDataEx(omni) failed: %d", (int)r); return false; }
     for (int i = 0; i < RT_OMNI_FN_COUNT; ++i) {
         r = st->cu.cuModuleGetFunction(&os->fn[i], os->mod, k_rt_omni_names[i]);
         if (r != CUDA_SUCCESS || !os->fn[i]) {
             st->cu.cuModuleUnload(os->mod);
             memset(os, 0, sizeof(*os));
-            rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", k_rt_omni_names[i], (int)r);
+            (void)rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", k_rt_omni_names[i], (int)r);
             return false;
         }
     }
     os->owner_ctx = st->cu.ctx;
     return true;
 #endif
+}
+
+static inline bool rt_omni_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    RtOmniState *os = (RtOmniState *)st->omni_state;
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_mock && os && os->mod && os->owner_ctx == st->cu.ctx) return true;
+    return rt_omni_load_module(st, errcode, errbuf, errsz);
 }
 
 #ifdef ALIEN_ML_HAVE_W4C_LEAVES
@@ -145,14 +140,14 @@ static inline bool rt_omni_parse_wav(const unsigned char *buf, size_t len, const
 #endif
 
 #if defined(ALIEN_ML_HAVE_W4C_LEAVES) && defined(ALIEN_ML_HAVE_C8B_LEAVES)
-static bool rt_omni_lookup_args(RtState *st, char **a, int n, RtOmniArg *o, W4cSlot *ws) {
+static bool rt_omni_lookup_args(RtState *st, char **a, int n, uint64_t *hs, W4cSlot *ws) {
     for (int i = 0; i < n; ++i) {
         uint64_t h = 0;
-        o[i] = (RtOmniArg){0, 0, 0};
+        hs[i] = 0;
         if (!rt_parse_u64(a[i], &h) || h == 0) return false;
         RtSlot *s = rt_lookup_handle(st, h);
         if (!s || !s->is_cuda || !s->dev_ptr) return false;
-        o[i] = (RtOmniArg){s, h, s->dev_ptr};
+        hs[i] = h;
         ws[i] = w4c_pack_slot(s, false);
     }
     return true;
@@ -169,21 +164,28 @@ static int64_t rt_omni_plan(const W4cReq *req, const W4cSlot *ws, int ns, W4cPla
     int64_t rc = w4c_om_plan_op((const uint8_t *)req, (int64_t)sizeof(*req),
                                 (const uint8_t *)ws, (int64_t)((size_t)ns * sizeof(W4cSlot)),
                                 (uint8_t *)pl, (int64_t)sizeof(*pl));
-    if (rc < 0) RT_OMNI_BAD("%s", msg);
+    if (rc < 0) (void)RT_OMNI_BAD("%s", msg);
     return rc;
 }
 
-static int rt_omni_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned bx, void **params,
-                          const RtOmniArg *ops, int nops, char *errcode, char *errbuf, size_t errsz) {
-    uint64_t hs[8];
-    if (nops > 8) return rt_omni_err(errcode, "ERR_INTERNAL", errbuf, errsz, "too many captured operands");
-    for (int i = 0; i < nops; ++i) hs[i] = ops[i].h;
-    if (gx == 0 || gx > 0x7fffffffu || gy == 0 || gy > 65535u) return RT_OMNI_BAD("%s: empty or oversized grid", k_rt_omni_names[fn]);
-    if (!rt_cuda_flash_capture_slots(st, hs, nops, errcode, errbuf, errsz)) return -1;
-    RtOmniState *os = (RtOmniState *)st->omni_state;
-    CUresult r = st->cu.cuLaunchKernel(os->fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) return rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "omni kernel %s launch failed: %d", k_rt_omni_names[fn], (int)r);
-    st->cuda_launches++;
+/* Submits a call frame: capture recording and the driver call stay in C, in the parent's order,
+ * so a bad second grid still lets the first kernel run. */
+static inline __attribute__((always_inline)) int rt_omni_run(RtState *st, const uint64_t *fr, uint64_t *hs, void **params,
+                       char *errcode, char *errbuf, size_t errsz) {
+    const uint64_t *p = fr + 1;
+    for (uint32_t i = 0; i < fr[0]; ++i) {
+        RtOmniLaunchDesc ld; memcpy(&ld, p, sizeof(ld)); const RtOmniLaunchDesc *l = &ld;
+        const uint64_t *w = p + sizeof(*l) / 8;
+        if (l->capn > 8) return rt_omni_err(errcode, "ERR_INTERNAL", errbuf, errsz, "too many captured operands");
+        if (!l->ok) return RT_OMNI_BAD("%s: empty or oversized grid", k_rt_omni_names[l->fn]);
+        if (!rt_cuda_flash_capture_slots(st, hs + l->cap0, (int)l->capn, errcode, errbuf, errsz)) return -1;
+        for (uint32_t j = 0; j < l->n_params; ++j) params[j] = (void *)&w[j];
+        CUresult r = st->cu.cuLaunchKernel(((RtOmniState *)st->omni_state)->fn[l->fn], l->gx, l->gy, 1u,
+                                           l->bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+        if (r != CUDA_SUCCESS) return rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "omni kernel %s launch failed: %d", k_rt_omni_names[l->fn], (int)r);
+        st->cuda_launches++;
+        p += sizeof(*l) / 8 + l->n_params;
+    }
     return 1;
 }
 
@@ -231,7 +233,7 @@ static int rt_omni_wav_load(RtState *st, char **a, char *payload, size_t psz, ch
 
 static int rt_omni_mel_filters(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.is_capturing) return rt_omni_err(errcode, "ERR_CAPTURE", errbuf, errsz, "OMNI_MEL_FILTERS outside capture");
-    W4cReq req = {.op = 0}; W4cSlot ws[1]; RtOmniArg fb[1]; W4cPlan pl;
+    W4cReq req = {.op = 0}; W4cSlot ws[1]; uint64_t fb[1]; W4cPlan pl;
     if (!rt_omni_raw_ints(a + 1, 4, req.p) || !rt_omni_lookup_args(st, a, 1, fb, ws))
         return RT_OMNI_BAD("OMNI_MEL_FILTERS expects fb n_fft(400) n_mels sample_rate fmax");
     if (rt_omni_plan(&req, ws, 1, &pl, errcode, errbuf, errsz, "OMNI_MEL_FILTERS: invalid params or f32 fb slot") < 0) return -1;
@@ -239,7 +241,7 @@ static int rt_omni_mel_filters(RtState *st, char **a, char *errcode, char *errbu
     uint8_t *bank = (uint8_t *)malloc(bsz);
     if (!bank) return rt_omni_err(errcode, "ERR_OOM", errbuf, errsz, "OMNI_MEL_FILTERS: host allocation failed");
     int64_t ok = c8b_om_fill_mel_filters(req.p[0], req.p[1], req.p[2], req.p[3], bank, (int64_t)bsz);
-    CUresult r = (ok == 0) ? st->cu.cuMemcpyHtoD_v2(fb[0].p, bank, bsz) : (CUresult)1;
+    CUresult r = (ok == 0) ? st->cu.cuMemcpyHtoD_v2((CUdeviceptr)ws[0].dev_ptr, bank, bsz) : (CUresult)1;
     free(bank);
     return r == CUDA_SUCCESS ? 1 : rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "OMNI_MEL_FILTERS upload failed: %d", (int)r);
 }
@@ -253,39 +255,17 @@ static int rt_omni_exec_device(RtState *st, const C8bOmVerbSpecDesc *sp, int64_t
         "inter pdn sdn topk_w offs pairs dtmp out T D I E K", "x pos grid_h grid_w merge side D"
     };
     W4cReq req = {.op = sp->w4c_op};
-    W4cSlot ws[8];
-    RtOmniArg o[8];
-    W4cPlan pl;
-    if (!rt_omni_raw_ints(a + sp->n_slots, sp->n_ints, req.p) || !rt_omni_lookup_args(st, a, sp->n_slots, o, ws))
+    union { W4cSlot ws[8]; void *params[11]; } u;
+    uint64_t hs[8], fr[23];
+    if (!rt_omni_raw_ints(a + sp->n_slots, sp->n_ints, req.p) || !rt_omni_lookup_args(st, a, sp->n_slots, hs, u.ws))
         return RT_OMNI_BAD("%s expects %s", verb, k_usage[vid - 1]);
-    if (rt_omni_plan(&req, ws, sp->n_slots, &pl, errcode, errbuf, errsz, "") < 0)
+    if (w4c_om_frame((const uint8_t *)sp, (int64_t)sizeof(*sp), (const uint8_t *)&req, (int64_t)sizeof(req),
+                     (const uint8_t *)u.ws, (int64_t)((size_t)sp->n_slots * sizeof(W4cSlot)),
+                     (uint8_t *)fr, (int64_t)sizeof(fr)) < 0)
         return RT_OMNI_BAD("%s: dims/dtype/shape/aliasing mismatch", verb);
     if (!rt_omni_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    uint32_t up[5] = {(uint32_t)req.p[0], (uint32_t)req.p[1], (uint32_t)req.p[2], (uint32_t)req.p[3], (uint32_t)req.p[4]};
-    uint32_t uv[3] = {(uint32_t)pl.v[0], (uint32_t)pl.v[1], (uint32_t)pl.v[2]};
-    float f_aux = 0.125f;
-    if (sp->w4c_op == 5u) {
-        uint32_t nb = (uint32_t)c8b_om_audio_pos_ninc(req.p[1]);
-        memcpy(&f_aux, &nb, 4);
-    }
-    void *p1[12], *p2[4];
-    for (int i = 0; i < sp->n_p1; ++i) {
-        uint8_t c = sp->p1[i];
-        p1[i] = (c < 8u) ? (void *)&o[c].p : (c < 20u ? (void *)&up[c - 10u] : (c < 30u ? (void *)&uv[c - 20u] : (void *)&f_aux));
-    }
-    unsigned gx1 = (sp->gy1_mode == 2u) ? 1u : (unsigned)pl.gx;
-    unsigned gy1 = (sp->gy1_mode == 1u) ? (unsigned)pl.gy : 1u;
-    if (rt_omni_launch(st, sp->fn1, gx1, gy1, 1u << sp->bx1_sh, p1, o, sp->cap1, errcode, errbuf, errsz) < 0) return -1;
-    if (sp->n_p2 > 0u) {
-        for (int i = 0; i < sp->n_p2; ++i) {
-            uint8_t c = sp->p2[i];
-            p2[i] = (c < 8u) ? (void *)&o[c].p : (c < 20u ? (void *)&up[c - 10u] : (void *)&uv[c - 20u]);
-        }
-        unsigned gx2 = (sp->w4c_op == 10u) ? (unsigned)pl.gz : 1u;
-        unsigned gy2 = (sp->w4c_op == 10u) ? (unsigned)req.p[0] : 1u;
-        return rt_omni_launch(st, sp->fn2, gx2, gy2, 1u << sp->bx2_sh, p2, o + (sp->cap2 >> 4), sp->cap2 & 15u, errcode, errbuf, errsz);
-    }
-    return 1;
+    if (sp->w4c_op == 5u) fr[9] = (uint32_t)c8b_om_audio_pos_ninc(req.p[1]);
+    return rt_omni_run(st, fr, hs, u.params, errcode, errbuf, errsz); /* descriptors are dead now */
 }
 
 static int rt_omni_load_moe_layer_w4(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
@@ -295,7 +275,7 @@ static int rt_omni_load_moe_layer_w4(RtState *st, char **a, char *errcode, char 
         return rt_omni_err(errcode, "ERR_UNSUPPORTED", errbuf, errsz, "OMNI_LOAD_MOE_LAYER_W4 requires an sm_80+ CUDA device");
     RtStState *s = rt_st_state(st);
     RtStFile *f = s ? rt_st_file(s, a[0]) : NULL;
-    W4cReq req = {.op = 7}; W4cSlot ws[4]; RtOmniArg o[4]; W4cPlan pl;
+    W4cReq req = {.op = 7}; W4cSlot ws[4]; uint64_t o[4]; W4cPlan pl;
     if (!f || !rt_omni_raw_ints(a + 1, 5, req.p) || !rt_omni_lookup_args(st, a + 6, 4, o, ws))
         return RT_OMNI_BAD("OMNI_LOAD_MOE_LAYER_W4 expects fid prefix(0|1) layer E I D pgu sgu pdn sdn");
     if (rt_omni_plan(&req, ws, 4, &pl, errcode, errbuf, errsz, "OMNI_LOAD_MOE_LAYER_W4: destination shape/aliasing mismatch") < 0) return -1;
@@ -309,9 +289,9 @@ static int rt_omni_load_moe_layer_w4(RtState *st, char **a, char *errcode, char 
     size_t raw_alloc = 0, cbuf_alloc = 0, err_alloc = 0;
     bool ok = rt_cuda_alloc_dev(st, (size_t)pl.gx, &raw, &raw_alloc) &&
               rt_cuda_alloc_dev(st, (size_t)(pl.gy * 4u), &cbuf, &cbuf_alloc) && rt_cuda_alloc_dev(st, 4, &err, &err_alloc);
-    if (!ok) rt_omni_err(errcode, "ERR_OOM", errbuf, errsz, "OMNI_LOAD_MOE_LAYER_W4: temporary allocation failed");
+    if (!ok) (void)rt_omni_err(errcode, "ERR_OOM", errbuf, errsz, "OMNI_LOAD_MOE_LAYER_W4: temporary allocation failed");
     if (ok && st->cu.cuMemsetD32Async(err, 0u, 1, st->cu.stream) != CUDA_SUCCESS) {
-        rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "OMNI_LOAD_MOE_LAYER_W4: cuMemsetD32Async failed"); ok = false;
+        (void)rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "OMNI_LOAD_MOE_LAYER_W4: cuMemsetD32Async failed"); ok = false;
     }
     char nm[3][192];
     static const char *const proj[3] = {"gate", "up", "down"};
@@ -333,17 +313,17 @@ static int rt_omni_load_moe_layer_w4(RtState *st, char **a, char *errcode, char 
             meta[p * 4 + 3] = (int64_t)ten[p]->shape[1];
         }
         if (idx[0] < 0 || idx[1] < 0 || idx[2] < 0) {
-            rt_omni_err(errcode, "ERR_NOT_FOUND", errbuf, errsz, "OMNI_LOAD_MOE_LAYER_W4: missing expert %d of layer %d", e, layer);
+            (void)rt_omni_err(errcode, "ERR_NOT_FOUND", errbuf, errsz, "OMNI_LOAD_MOE_LAYER_W4: missing expert %d of layer %d", e, layer);
             ok = false;
             break;
         }
         if (c8b_om_check_moe_expert((const uint8_t *)meta, (int64_t)sizeof(meta), uI, uD, e,
                                     (const uint8_t *)words, (int64_t)sizeof(words), (uint8_t *)offs, (int64_t)sizeof(offs)) != 0) {
-            RT_OMNI_BAD("OMNI_LOAD_MOE_LAYER_W4: bad shape/dtype for expert %d of layer %d", e, layer);
+            (void)RT_OMNI_BAD("OMNI_LOAD_MOE_LAYER_W4: bad shape/dtype for expert %d of layer %d", e, layer);
             ok = false;
             break;
         }
-        CUdeviceptr dgu = o[0].p + offs[0], dsgu = o[1].p + offs[1], ddn = o[2].p + offs[2], dsdn = o[3].p + offs[3];
+        CUdeviceptr dgu = ws[0].dev_ptr + offs[0], dsgu = ws[1].dev_ptr + offs[1], ddn = ws[2].dev_ptr + offs[2], dsdn = ws[3].dev_ptr + offs[3];
         CUfunction fnq = ((RtOmniState *)st->omni_state)->fn[RT_OMNI_FN_QUANT_MSE];
         for (int p = 0; ok && p < 2; ++p) {
             const RtStShard *sh = &f->shards[ten[p]->shard];
@@ -374,8 +354,8 @@ static int rt_omni_load_moe_layer_w4(RtState *st, char **a, char *errcode, char 
     if (ok) {
         bool cp = st->cu.cuMemcpyDtoHAsync_v2 && st->cu.cuMemcpyDtoHAsync_v2(&flag, err, 4, st->cu.stream) == CUDA_SUCCESS;
         CUresult sr = cp ? rt_cuda_sync(st) : CUDA_SUCCESS;
-        if (!cp || sr != CUDA_SUCCESS) { st->poisoned = true; rt_omni_err(errcode, "ERR_SESSION_POISONED", errbuf, errsz, "OMNI_LOAD_MOE_LAYER_W4: error-flag readback failed"); ok = false; }
-        else if (flag) { RT_OMNI_BAD("OMNI_LOAD_MOE_LAYER_W4: non-finite expert weights in layer %d", layer); ok = false; }
+        if (!cp || sr != CUDA_SUCCESS) { st->poisoned = true; (void)rt_omni_err(errcode, "ERR_SESSION_POISONED", errbuf, errsz, "OMNI_LOAD_MOE_LAYER_W4: error-flag readback failed"); ok = false; }
+        else if (flag) { (void)RT_OMNI_BAD("OMNI_LOAD_MOE_LAYER_W4: non-finite expert weights in layer %d", layer); ok = false; }
     }
     if (!ok && !st->poisoned && (raw || cbuf || err)) (void)rt_cuda_sync(st);
     if (raw) rt_cuda_free_dev(st, raw, raw_alloc);
@@ -391,7 +371,7 @@ static int rt_omni_load_w4(RtState *st, char **a, int nnames, char *errcode, cha
         return rt_omni_err(errcode, "ERR_UNSUPPORTED", errbuf, errsz, "OMNI_LOAD_W4 requires an sm_80+ CUDA device");
     RtStState *s = rt_st_state(st);
     RtStFile *f = s ? rt_st_file(s, a[0]) : NULL;
-    W4cSlot ws[2]; RtOmniArg o[2];
+    W4cSlot ws[2]; uint64_t o[2];
     if (!f || nnames < 1 || nnames > 8 || !rt_omni_lookup_args(st, a + 1, 2, o, ws))
         return RT_OMNI_BAD("OMNI_LOAD_W4 expects fid packed scales name1 [.. name8]");
     int idx[8], found = 0;
@@ -424,11 +404,11 @@ static int rt_omni_load_w4(RtState *st, char **a, int nnames, char *errcode, cha
     size_t raw_alloc = 0, cbuf_alloc = 0, err_alloc = 0;
     bool ok = rt_cuda_alloc_dev(st, (size_t)max_bytes, &raw, &raw_alloc) && rt_cuda_alloc_dev(st, 4, &err, &err_alloc) &&
               rt_cuda_alloc_dev(st, (size_t)(code_words * 4u), &cbuf, &cbuf_alloc);
-    if (!ok) rt_omni_err(errcode, "ERR_OOM", errbuf, errsz, "OMNI_LOAD_W4: temporary allocation failed");
+    if (!ok) (void)rt_omni_err(errcode, "ERR_OOM", errbuf, errsz, "OMNI_LOAD_W4: temporary allocation failed");
     if (ok && st->cu.cuMemsetD32Async(err, 0u, 1, st->cu.stream) != CUDA_SUCCESS) {
-        rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "OMNI_LOAD_W4: cuMemsetD32Async failed"); ok = false;
+        (void)rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "OMNI_LOAD_W4: cuMemsetD32Async failed"); ok = false;
     }
-    CUdeviceptr ps = o[1].p, pp = o[0].p;
+    CUdeviceptr ps = ws[1].dev_ptr, pp = ws[0].dev_ptr;
     uint32_t row_off = 0;
     for (int i = 0; ok && i < nnames; ++i) {
         const RtStTensor *t = &f->tensors[idx[i]]; const RtStShard *sh = &f->shards[t->shard];
@@ -445,8 +425,8 @@ static int rt_omni_load_w4(RtState *st, char **a, int nnames, char *errcode, cha
     if (ok) {
         bool cp = st->cu.cuMemcpyDtoHAsync_v2 && st->cu.cuMemcpyDtoHAsync_v2(&flag, err, 4, st->cu.stream) == CUDA_SUCCESS;
         CUresult sr = cp ? rt_cuda_sync(st) : CUDA_SUCCESS;
-        if (!cp || sr != CUDA_SUCCESS) { st->poisoned = true; rt_omni_err(errcode, "ERR_SESSION_POISONED", errbuf, errsz, "OMNI_LOAD_W4: error-flag readback failed"); ok = false; }
-        else if (flag) { RT_OMNI_BAD("OMNI_LOAD_W4: non-finite weights"); ok = false; }
+        if (!cp || sr != CUDA_SUCCESS) { st->poisoned = true; (void)rt_omni_err(errcode, "ERR_SESSION_POISONED", errbuf, errsz, "OMNI_LOAD_W4: error-flag readback failed"); ok = false; }
+        else if (flag) { (void)RT_OMNI_BAD("OMNI_LOAD_W4: non-finite weights"); ok = false; }
     }
     if (!ok && !st->poisoned && (raw || cbuf || err)) (void)rt_cuda_sync(st);
     if (raw) rt_cuda_free_dev(st, raw, raw_alloc);
@@ -465,7 +445,7 @@ static int rt_cuda_omni_try_dispatch(RtState *st, const char *verb, char **toks,
     (void)st; (void)toks; (void)ntoks; (void)psz;
     return rt_omni_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "omni requires -DALIEN_ML_HAVE_W4C_LEAVES and -DALIEN_ML_HAVE_C8B_LEAVES");
 #else
-    C8bOmVerbSpecDesc sp = {0};
+    C8bOmVerbSpecDesc sp;
     int64_t vid = c8b_om_classify_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 23u), ntoks, (uint8_t *)&sp, (int64_t)sizeof(sp));
     if (vid == 0) return 0;
     if (vid == -1) return rt_omni_err(errcode, "ERR_PARSE", errbuf, errsz, "unknown OMNI verb");

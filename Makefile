@@ -1953,7 +1953,7 @@ $(ML_W4B_HSTU_LEAVES_O): $(ML_RT_DIR)/kernels/rt_hstu_prefix_leaves.aln $(ML_FS_
 $(ML_W4C_MLA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4c_mla_serve_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4c-mla-serve-leaves-src)
 $(ML_W4C_OMNI_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4c_omni_mamba2_leaves.aln $(ML_FS_LEAF_DEPS)
-	$(call ML_BUILD_FS_LEAF_CMD,xa-w4c-omni-mamba2-leaves-src)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w4c-omni-mamba2-leaves-src xa-w4c-om-frame-src)
 $(ML_W4C_MIG_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4c_mig_recsysv2_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4c-mig-recsysv2-leaves-src)
 $(ML_W4C_Q3_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4c_qwen3_dcn_leaves.aln $(ML_FS_LEAF_DEPS)
@@ -2230,7 +2230,7 @@ $(ML_C7B_INTERACT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_c7b_interact_leaves.aln $(M
 $(ML_C7B_RECSYS_LEAVES_O): $(ML_RT_DIR)/kernels/rt_c7b_recsys_e2e_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
-# Freestanding Typed Alien-S Wave C8B leaves (Conv1D/TTS/Whisper/Omni/Omni-Talker, 27 hidden globals, --allow-fp-simd).
+# Freestanding Typed Alien-S Wave C8B leaves (Conv1D/TTS/Whisper/Omni/Omni-Talker, 30 hidden globals, --allow-fp-simd).
 $(ML_C8B_CONV1D_LEAVES_O): $(ML_RT_DIR)/kernels/rt_c8b_conv1d_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto,--allow-fp-simd)
 $(ML_C8B_TTS_LEAVES_O): $(ML_RT_DIR)/kernels/rt_c8b_tts_leaves.aln $(ML_FS_LEAF_DEPS)
