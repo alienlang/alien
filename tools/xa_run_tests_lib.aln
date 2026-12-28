@@ -1551,6 +1551,23 @@
       "tests/db_mobile/direct/walk_driver_readback.aln"
       "tests/db_mobile/direct/walk_driver_rotation.aln"
       "tests/db_mobile/direct/walk_driver_world.aln"
+      "tests/stdlib/media/bmp_checked_mods/fixtures_builders.aln"
+      "tests/stdlib/media/bmp_checked_mods/fixtures_bytes.aln"
+      "tests/stdlib/media/bmp_checked_mods/fixtures_patterns.aln"
+      "tests/stdlib/media/bmp_checked_mods/fixtures_validation.aln"
+      "tests/stdlib/media/dsp_hostile_mods/regressions_edges.aln"
+      "tests/stdlib/media/dsp_hostile_mods/regressions_resample.aln"
+      "tests/stdlib/media/dsp_hostile_mods/regressions_runner.aln"
+      "tests/stdlib/media/dsp_hostile_mods/regressions_signals.aln"
+      "tests/stdlib/media/dsp_hostile_mods/regressions_spectral.aln"
+      "tests/stdlib/media/gif_webp_hostile/crafted_bmp_pnm.aln"
+      "tests/stdlib/media/gif_webp_hostile/crafted_gif.aln"
+      "tests/stdlib/media/gif_webp_hostile/crafted_vp8l.aln"
+      "tests/stdlib/media/gif_webp_hostile/mutation_fuzz.aln"
+      "tests/stdlib/media/gif_webp_hostile/stack_bmp_gif.aln"
+      "tests/stdlib/media/gif_webp_hostile/stack_bmp_rle.aln"
+      "tests/stdlib/media/gif_webp_hostile/stack_vp8l_decode.aln"
+      "tests/stdlib/media/gif_webp_hostile/stack_vp8l_encode.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

@@ -1,0 +1,29 @@
+;;; Constant-stack RLE escapes and GIF extensions.
+
+(module gif_webp_hostile.stack_bmp_gif
+  (export crafted-bmp-gif-o1-stack)
+  (import result :as res)
+  (import gif :as gif)
+  (import bmp_rle :as rle)
+  (import gif_webp_hostile.fixtures :only (u16))
+
+  ;; Repeats byte string s n times using an affine strbuf.
+  (def- rep-strbuf ((sb !strbuf) (s str) (n i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-strbuf (strbuf-push-str! sb s) s (fx- n 1))))
+
+  ;; Regressions: 4,000 RLE8 EOL escapes (bmp_rle) and 4,000 GIF comment extensions (gif_decode)
+  ;; must decode in O(1) stack on Wasm32 --wasm-no-tail-call without RangeError.
+  (def crafted-bmp-gif-o1-stack () -> bool
+    (let* ((rle-s (cat (rep-strbuf (strbuf-new 8192) (cat (bytes-byte 0) (bytes-byte 0)) 4000)
+                       (bytes-byte 0) (bytes-byte 1)))
+           (bmp-ok (match (rle/decode-rle rle-s 0 (len rle-s) 1 4001 nil 8192)
+                     ((res/Ok v) (fx= (u8-vec-len v) 4001))
+                     ((res/Err _) nil)))
+           (gif-hdr (cat "GIF89a" (u16 1) (u16 1) (bytes-byte 128) (bytes-byte 0) (bytes-byte 0)
+                         (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)))
+           (gif-ext (cat (bytes-byte 33) (bytes-byte 254) (bytes-byte 0)))
+           (gif-raw (cat gif-hdr (rep-strbuf (strbuf-new 16384) gif-ext 4000) (bytes-byte 59)))
+           (gif-ok (match (gif/gif-decode-frames gif-raw)
+                     ((res/Ok _) nil)
+                     ((res/Err e) (equal e "gif: no images")))))
+      (and bmp-ok gif-ok))))

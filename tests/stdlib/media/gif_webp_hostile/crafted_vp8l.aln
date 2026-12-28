@@ -1,0 +1,33 @@
+;;; VP8L dimensions, transforms, and Huffman/cache bombs.
+
+(module gif_webp_hostile.crafted_vp8l
+  (export crafted-vp8l)
+  (import webp_lossless :as webp)
+  (import gif_webp_hostile.fixtures :only (err? vp8l))
+
+  ;; Tests VP8L bombs: huge dims, duplicate/recursive transforms, bad Huffman trees, bad cache, bad LZ77, lossy/anim chunks.
+  (def crafted-vp8l () -> bool
+    (let* ((anim-riff (cat "RIFF" (bytes-u32 16) "WEBPANIM" (bytes-u32 4) (bytes-u32 0)))
+           (lossy-riff (cat "RIFF" (bytes-u32 16) "WEBPVP8 " (bytes-u32 4) (bytes-u32 0)))
+           ;; Cache flag=1 with cache_bits=0 (invalid) and cache_bits=12 (invalid, >11): bit0=0(no tr), bit1=1(cache)
+           (cache-zero (vp8l 0 (bytes-u32 2)))
+           (cache-twelve (vp8l 0 (bytes-u32 (fxor 2 (fxshl 12 2)))))
+           ;; Oversubscribed normal Huffman code-length alphabet: normal(0), k=0(4 entries), cl lengths all 1 (sum=4*0.5=2>1)
+           (bad-huff-over (vp8l 0 (bytes-u32 (fxshl (fxor (fxshl 1 5) (fxor (fxshl 1 8) (fxor (fxshl 1 11) (fxshl 1 14)))) 2))))
+           ;; Incomplete normal Huffman code-length alphabet: k=0, cl lengths [2, 2, 0, 0] (sum=0.5<1)
+           (bad-huff-inc (vp8l 0 (bytes-u32 (fxshl (fxor (fxshl 2 5) (fxshl 2 8)) 2))))
+           ;; Empty code-length alphabet: all zeros
+           (bad-huff-empty (vp8l 0 (bytes-u32 0)))
+           ;; Duplicate Subtract-Green transform: bit0=1, kind=2 (10), bit3=1, kind=2 (10) -> 0b101101 = 45
+           (dup-sg (vp8l 0 (bytes-u32 45)))
+           ;; Huge 16384x16384 dimensions (exceeds 8M pixel default cap)
+           (huge-dims (vp8l 268435455 (bytes-u32 0))))
+      (and (err? (webp/webp-lossless-decode huge-dims))
+           (err? (webp/webp-lossless-decode dup-sg))
+           (err? (webp/webp-lossless-decode bad-huff-empty))
+           (err? (webp/webp-lossless-decode bad-huff-over))
+           (err? (webp/webp-lossless-decode bad-huff-inc))
+           (err? (webp/webp-lossless-decode cache-zero))
+           (err? (webp/webp-lossless-decode cache-twelve))
+           (err? (webp/webp-lossless-decode anim-riff))
+           (err? (webp/webp-lossless-decode lossy-riff))))))

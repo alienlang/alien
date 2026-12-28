@@ -1,0 +1,43 @@
+;;; Forged SOS and extreme sinc/mel inputs.
+
+(module dsp_hostile_mods.regressions_edges
+  (export reg-forged-sos-a0 reg-sinc-and-mel-collapsed)
+  (import result :as res)
+  (import num.dsp_core :as dc)
+  (import num.dsp_filter :as df)
+  (import num.dsp_spectral :as dsx)
+
+  ;; Forges one slot of a struct via an erased vector view under --strict-types.
+  (def- (forge-put a b) ((x a) (i i64) (v b)) -> a
+    (let ((z (if (eq 0 1) (vec) x))) (put z i v)))
+
+  ;; Verifies forged Sos records with a0 != 1.0 are rejected across filter, zi, and stability checks.
+  (def reg-forged-sos-a0 () -> bool
+    (match (df/dsp-sos-new (f64-vec-from-list (list 1.0 0.0 0.0 1.0 0.0 0.0)))
+      ((res/Err _) nil)
+      ((res/Ok s)
+       (let ((bad-zero (forge-put s 2 (f64-vec-from-list (list 1.0 0.0 0.0 0.0 0.0 0.0))))
+             (bad-two (forge-put s 2 (f64-vec-from-list (list 1.0 0.0 0.0 2.0 0.0 0.0))))
+             (sig (f64-vec-from-list (list 1.0 2.0 3.0 4.0))))
+         (and (res/err-p (df/dsp-sos-filter bad-zero sig))
+              (res/err-p (df/dsp-sos-filter bad-two sig))
+              (fx= (f64-vec-len (df/dsp-sos-zi bad-zero)) 0)
+              (not (df/dsp-sos-stable-p bad-zero))
+              (res/ok-p (df/dsp-sos-filter s sig)))))))
+
+  ;; Verifies dsp-sinc avoids pi*x overflow for finite |x| > 5e307 and dsp-mel-filterbank handles collapsed edges without NaN or bogus weights.
+  (def reg-sinc-and-mel-collapsed () -> bool
+    (let* ((inf (f64/ 1.0 0.0))
+           (s-pos (dc/dsp-sinc 1.0e308))
+           (s-neg (dc/dsp-sinc -1.0e308))
+           (s-inf (dc/dsp-sinc inf))
+           (m-bin (match (dsx/dsp-mel-filterbank 48000.0 512 2 937.5 (f64+ 937.5 1.1368683772161603e-13) nil nil)
+                    ((res/Err _) nil)
+                    ((res/Ok fb) (f64= (f64-vec-sum (dsx/dspframes-data fb)) 0.0))))
+           (m-sl (match (dsx/dsp-mel-filterbank 48000.0 512 64 1000.0 (f64+ 1000.0 1.0e-12) nil t)
+                   ((res/Err _) nil)
+                   ((res/Ok fb) (f64= (f64-vec-sum (dsx/dspframes-data fb)) 0.0))))
+           (m-sub (match (dsx/dsp-mel-filterbank 48000.0 512 64 0.0 1.0e-320 nil t)
+                    ((res/Err _) nil)
+                    ((res/Ok fb) (f64= (f64-vec-sum (dsx/dspframes-data fb)) 0.0)))))
+      (and (f64= s-pos 0.0) (f64= s-neg 0.0) (not (f64= s-inf s-inf)) m-bin m-sl m-sub))))

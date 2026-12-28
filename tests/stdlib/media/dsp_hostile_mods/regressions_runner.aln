@@ -1,0 +1,18 @@
+;;; Named regression verdicts.
+
+(module dsp_hostile_mods.regressions_runner
+  (export reg-run)
+
+  ;; Runs one named regression under xa-try (a raise counts as a failure) and prints its verdict.
+  (def reg-run ((name str) (f (fn () bool))) -> i64 (!io !try)
+    (let* ((r (xa-try f))
+           (ok (and (eq (at r 0) 'ok) (at r 1))))
+      (print
+        (cat "[REGRESS] "
+          name
+          ": "
+          (cond
+            (ok "PASS")
+            ((eq (at r 0) 'ok) "FAIL")
+            (t (cat "FAIL (raised: " (str (at r 1)) ")")))))
+      (if ok 0 1))))

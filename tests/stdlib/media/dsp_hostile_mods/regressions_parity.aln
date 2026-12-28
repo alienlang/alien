@@ -2,143 +2,22 @@
 
 (module dsp_hostile_mods.regressions_parity
   (export reg-run reg-forged-sos-a0 reg-sinc-and-mel-collapsed reg-resample-par-parity reg-swing236-fused-ola-and-sparse-mel)
-  (import result :as res)
-  (import num.dsp_core :as dc)
-  (import num.dsp_filter :as df)
-  (import num.dsp_spectral :as dsx)
-  (import dsp_hostile_mods.regressions_wasm :only (fill-ramp))
+  (import dsp_hostile_mods.regressions_runner :as topic0)
+  (import dsp_hostile_mods.regressions_edges :as topic1)
+  (import dsp_hostile_mods.regressions_resample :as topic3)
+  (import dsp_hostile_mods.regressions_spectral :as topic4)
 
-  ;; Runs one named regression under xa-try (a raise counts as a failure) and prints its verdict.
-  (def reg-run ((name str) (f (fn () bool))) -> i64 (!io !try)
-    (let* ((r (xa-try f))
-           (ok (and (eq (at r 0) 'ok) (at r 1))))
-      (print
-        (cat "[REGRESS] "
-          name
-          ": "
-          (cond
-            (ok "PASS")
-            ((eq (at r 0) 'ok) "FAIL")
-            (t (cat "FAIL (raised: " (str (at r 1)) ")")))))
-      (if ok 0 1)))
+  ;; Forward to dsp_hostile_mods.regressions_runner for the reg-run topic.
+  (def reg-run ((name str) (f (fn () bool))) -> i64 (!io !try) (topic0/reg-run name f))
 
-  ;; Forges one slot of a struct via an erased vector view under --strict-types.
-  (def- (forge-put a b) ((x a) (i i64) (v b)) -> a
-    (let ((z (if (eq 0 1) (vec) x))) (put z i v)))
+  ;; Forward to dsp_hostile_mods.regressions_edges for the reg-forged-sos-a0 topic.
+  (def reg-forged-sos-a0 () -> bool (topic1/reg-forged-sos-a0))
 
-  ;; Verifies forged Sos records with a0 != 1.0 are rejected across filter, zi, and stability checks.
-  (def reg-forged-sos-a0 () -> bool
-    (match (df/dsp-sos-new (f64-vec-from-list (list 1.0 0.0 0.0 1.0 0.0 0.0)))
-      ((res/Err _) nil)
-      ((res/Ok s)
-       (let ((bad-zero (forge-put s 2 (f64-vec-from-list (list 1.0 0.0 0.0 0.0 0.0 0.0))))
-             (bad-two (forge-put s 2 (f64-vec-from-list (list 1.0 0.0 0.0 2.0 0.0 0.0))))
-             (sig (f64-vec-from-list (list 1.0 2.0 3.0 4.0))))
-         (and (res/err-p (df/dsp-sos-filter bad-zero sig))
-              (res/err-p (df/dsp-sos-filter bad-two sig))
-              (fx= (f64-vec-len (df/dsp-sos-zi bad-zero)) 0)
-              (not (df/dsp-sos-stable-p bad-zero))
-              (res/ok-p (df/dsp-sos-filter s sig)))))))
+  ;; Forward to dsp_hostile_mods.regressions_edges for the reg-sinc-and-mel-collapsed topic.
+  (def reg-sinc-and-mel-collapsed () -> bool (topic1/reg-sinc-and-mel-collapsed))
 
-  ;; Verifies dsp-sinc avoids pi*x overflow for finite |x| > 5e307 and dsp-mel-filterbank handles collapsed edges without NaN or bogus weights.
-  (def reg-sinc-and-mel-collapsed () -> bool
-    (let* ((inf (f64/ 1.0 0.0))
-           (s-pos (dc/dsp-sinc 1.0e308))
-           (s-neg (dc/dsp-sinc -1.0e308))
-           (s-inf (dc/dsp-sinc inf))
-           (m-bin (match (dsx/dsp-mel-filterbank 48000.0 512 2 937.5 (f64+ 937.5 1.1368683772161603e-13) nil nil)
-                    ((res/Err _) nil)
-                    ((res/Ok fb) (f64= (f64-vec-sum (dsx/dspframes-data fb)) 0.0))))
-           (m-sl (match (dsx/dsp-mel-filterbank 48000.0 512 64 1000.0 (f64+ 1000.0 1.0e-12) nil t)
-                   ((res/Err _) nil)
-                   ((res/Ok fb) (f64= (f64-vec-sum (dsx/dspframes-data fb)) 0.0))))
-           (m-sub (match (dsx/dsp-mel-filterbank 48000.0 512 64 0.0 1.0e-320 nil t)
-                    ((res/Err _) nil)
-                    ((res/Ok fb) (f64= (f64-vec-sum (dsx/dspframes-data fb)) 0.0)))))
-      (and (f64= s-pos 0.0) (f64= s-neg 0.0) (not (f64= s-inf s-inf)) m-bin m-sl m-sub)))
+  ;; Forward to dsp_hostile_mods.regressions_resample for the reg-resample-par-parity topic.
+  (def reg-resample-par-parity () -> bool (topic3/reg-resample-par-parity))
 
-  ;; Bit-exact equality check on two f64-vec values (including signed zero bits).
-  (def- f64-vec-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))) nil)
-      (t (f64-vec-bits-eq? a b (fx+ i 1) n))))
-
-  ;; Fills a deterministic step +/-1.5e308 signal that overflows the Kaiser sinc overshoot on resampling.
-  (def- mk-ovf-sig ((dst !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) dst
-      (let ((u (if (fx= (fxand (fxshr i 4) 1) 0) 1.5e308 -1.5e308)))
-        (mk-ovf-sig (f64-vec-set dst i u) (fx+ i 1) n))))
-
-  ;; Fills a bounded deterministic signal of length n for serial vs multi-subchunk parallel resample parity.
-  (def- mk-par-sig ((dst !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) dst
-      (mk-par-sig (f64-vec-set dst i (f64* 0.1 (f64- (f64 (fxand i 63)) 31.5))) (fx+ i 1) n)))
-
-  ;; Verifies dsp-resample-poly-par matches dsp-resample-poly error text on overflow and bits across multi-subchunk workers.
-  (def reg-resample-par-parity () -> bool
-    (let* ((ovf (mk-ovf-sig (f64-vec-make 20000 0.0) 0 20000))
-           (e1 (match (df/dsp-resample-poly ovf 160 147) ((res/Err e) e) ((res/Ok _) "")))
-           (e3 (match (df/dsp-resample-poly-par ovf 160 147 3) ((res/Err e) e) ((res/Ok _) "")))
-           (e8 (match (df/dsp-resample-poly-par ovf 160 147 8) ((res/Err e) e) ((res/Ok _) "")))
-           (sig (mk-par-sig (f64-vec-make 190000 0.0) 0 190000))
-           (r1 (df/dsp-resample-poly sig 160 147))
-           (r2 (df/dsp-resample-poly-par sig 160 147 2)))
-      (and (fx> (len e1) 0) (equal e1 e3) (equal e1 e8)
-           (match r1
-             ((res/Err _) nil)
-             ((res/Ok v1)
-              (match r2
-                ((res/Err _) nil)
-                ((res/Ok v2) (and (fx= (f64-vec-len v1) (f64-vec-len v2))
-                                  (f64-vec-bits-eq? v1 v2 0 (f64-vec-len v1))))))))))
-
-  ;; Max |a[i] - b[i]| across [i, n) for numeric parity checks.
-  (def- f64-vec-max-diff ((a f64-vec) (b f64-vec) (i i64) (n i64) (m f64)) -> f64
-    (if (fx>= i n) m
-      (let ((d (dc/dsp-fabs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
-        (f64-vec-max-diff a b (fx+ i 1) n (if (f64> d m) d m)))))
-
-  ;; Verifies fused mode-4 OLA (m=16384 vs direct, m=65536 seq==par) and sparse mel (2048/512 quarter-reuse + non-pow2 seq==par).
-  (def reg-swing236-fused-ola-and-sparse-mel () -> bool
-    (let* ((x16 (mk-par-sig (f64-vec-make 10000 0.0) 0 10000))
-           (h16 (fill-ramp (f64-vec-make 4097 0.0) 0 4097))
-           (ola16-ok (match (dsx/dsp-fft-convolve x16 h16)
-                       ((res/Err _) nil)
-                       ((res/Ok yf)
-                        (match (dsx/dsp-convolve-direct x16 h16)
-                          ((res/Err _) nil)
-                          ((res/Ok yd)
-                           (and (fx= (f64-vec-len yf) (f64-vec-len yd))
-                                (f64< (f64-vec-max-diff yf yd 0 (f64-vec-len yd) 0.0) 1.0e-9)))))))
-           (x64 (fill-ramp (f64-vec-make 120000 0.0) 0 120000))
-           (h64 (fill-ramp (f64-vec-make 8192 0.0) 0 8192))
-           (ola64-ok (match (dsx/dsp-fft-convolve x64 h64)
-                       ((res/Err _) nil)
-                       ((res/Ok ys)
-                        (match (dsx/dsp-fft-convolve-par x64 h64 4)
-                          ((res/Err _) nil)
-                          ((res/Ok yp) (and (fx= (f64-vec-len ys) (f64-vec-len yp))
-                                            (f64-vec-bits-eq? ys yp 0 (f64-vec-len ys))))))))
-           (xm (mk-par-sig (f64-vec-make 36000 0.0) 0 36000))
-           (mel512-ok (match (dsx/dsp-mel-spectrogram xm 48000.0 2048 512 128 0.0 24000.0 nil)
-                        ((res/Err _) nil)
-                        ((res/Ok fs)
-                         (match (dsx/dsp-mel-spectrogram-par xm 48000.0 2048 512 128 0.0 24000.0 nil 4)
-                           ((res/Err _) nil)
-                           ((res/Ok fp)
-                            (let ((ds (dsx/dspframes-data fs)) (dp (dsx/dspframes-data fp)))
-                              (and (fx= (dsx/dspframes-rows fs) (dsx/dspframes-rows fp))
-                                   (fx= (f64-vec-len ds) (f64-vec-len dp))
-                                   (f64-vec-bits-eq? ds dp 0 (f64-vec-len ds)))))))))
-           (xm2 (mk-par-sig (f64-vec-make 6000 0.0) 0 6000))
-           (melnp2-ok (match (dsx/dsp-mel-spectrogram xm2 48000.0 600 200 40 0.0 24000.0 nil)
-                        ((res/Err _) nil)
-                        ((res/Ok fs)
-                         (match (dsx/dsp-mel-spectrogram-par xm2 48000.0 600 200 40 0.0 24000.0 nil 3)
-                           ((res/Err _) nil)
-                           ((res/Ok fp)
-                            (let ((ds (dsx/dspframes-data fs)) (dp (dsx/dspframes-data fp)))
-                              (and (fx= (f64-vec-len ds) (f64-vec-len dp))
-                                   (f64-vec-bits-eq? ds dp 0 (f64-vec-len ds))))))))))
-      (and ola16-ok ola64-ok mel512-ok melnp2-ok))))
+  ;; Forward to dsp_hostile_mods.regressions_spectral for the reg-swing236-fused-ola-and-sparse-mel topic.
+  (def reg-swing236-fused-ola-and-sparse-mel () -> bool (topic4/reg-swing236-fused-ola-and-sparse-mel)))

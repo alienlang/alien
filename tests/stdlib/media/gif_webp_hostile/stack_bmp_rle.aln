@@ -1,0 +1,33 @@
+;;; RLE offset wraparound and preallocation rejection.
+
+(module gif_webp_hostile.stack_bmp_rle
+  (export crafted-bmp-rle-wrap crafted-bmp-rle-prealloc-bomb)
+  (import result :as res)
+  (import bmp :as bmp)
+  (import bmp_rle :as rle)
+  (import gif_webp_hostile.fixtures :only (make-bmp))
+
+  ;; Regression: bmp_rle/decode-rle must reject 61-bit p+2 wraparound without raising.
+  (def crafted-bmp-rle-wrap () -> bool
+    (let ((fxmax 1152921504606846975))
+      (and (res/err-p (rle/decode-rle "abcd" (fx- fxmax 1) 4 1 1 nil 10))
+           (res/err-p (rle/decode-rle "abcd" fxmax 4 1 1 nil 10))
+           (res/err-p (rle/decode-rle "abcd" -1 4 1 1 nil 10))
+           (res/err-p (rle/decode-rle "abcd" 0 10 1 1 nil 10)))))
+
+  ;; Regression: malformed/truncated 4096x2048 RLE8/RLE4 streams must reject in validate-rle BEFORE allocating the
+  ;; 8 MiB index vector (otherwise a 60-byte truncated BMP OOM-crashes a 4 MiB Wasm32 sandbox).
+  (def crafted-bmp-rle-prealloc-bomb () -> bool
+    (let* ((pal (bytes-u32 0))
+           (trunc-rle8 (make-bmp 4096 2048 8 1 1 pal (cat (bytes-byte 0) (bytes-byte 0))))
+           (oob-rle4 (make-bmp 4096 2048 4 2 1 pal (cat (bytes-byte 0) (bytes-byte 2) (bytes-byte 1))))
+           (bad-abs (cat (bytes-byte 0) (bytes-byte 10) (bytes-byte 1) (bytes-byte 2))))
+      (and (match (bmp/bmp-decode trunc-rle8)
+             ((res/Err e) (equal e "bmp: truncated or oversized RLE stream"))
+             (_ nil))
+           (match (bmp/bmp-decode oob-rle4)
+             ((res/Err e) (equal e "bmp: truncated RLE delta"))
+             (_ nil))
+           (match (rle/decode-rle bad-abs 0 (len bad-abs) 4096 2048 nil 100)
+             ((res/Err e) (equal e "bmp: invalid RLE absolute run"))
+             (_ nil))))))

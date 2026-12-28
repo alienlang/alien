@@ -1,0 +1,16 @@
+;;; Deterministic signals and bit-exact vector parity.
+
+(module dsp_hostile_mods.regressions_signals
+  (export f64-vec-bits-eq? mk-par-sig)
+
+  ;; Bit-exact equality check on two f64-vec values (including signed zero bits).
+  (def f64-vec-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))) nil)
+      (t (f64-vec-bits-eq? a b (fx+ i 1) n))))
+
+  ;; Fills a bounded deterministic signal of length n for serial vs multi-subchunk parallel resample parity.
+  (def mk-par-sig ((dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) dst
+      (mk-par-sig (f64-vec-set dst i (f64* 0.1 (f64- (f64 (fxand i 63)) 31.5))) (fx+ i 1) n))))
