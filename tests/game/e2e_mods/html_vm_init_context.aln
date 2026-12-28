@@ -1,0 +1,68 @@
+;;; tests/game/e2e_mods/html_vm_init_context.aln -- Fake browser globals, fetch responses, and game services for HTML VM tests.
+
+(module e2e_mods.html_vm_init_context
+  (import game_bridge :as b)
+  (import e2e_mods.html_vm_init_actors :only (need-core))
+  (export html-vm-context)
+
+  ;; Build the globals supplied to the page script, with hooks for the scenario fakes.
+  (def html-vm-context ((noop any) (fake-worker-ctor (map str any)) (fake-host-ctor (map str any))) -> (map str any)
+    (b/jmap (list
+      (cons "document" (b/jmap (list
+        (cons "getElementById" (b/r "el")) (cons "activeElement" (b/jn))
+        (cons "querySelectorAll" (b/jfn nil nil (b/jvec)))
+        (cons "createElement" (b/jfn nil nil (b/jmap (list
+          (cons "className" "") (cons "textContent" "") (cons "innerHTML" "") (cons "type" "")
+          (cons "min" "") (cons "max" "") (cons "step" "") (cons "value" "")
+          (cons "classList" (b/jmap (list (cons "add" noop) (cons "remove" noop) (cons "toggle" noop))))
+          (cons "addEventListener" noop) (cons "appendChild" noop))))))))
+      (cons "window" (b/jmap (list (cons "addEventListener" noop) (cons "devicePixelRatio" 1)
+                                   (cons "location" (b/jmap (list (cons "href" "") (cons "search" "")))))))
+      (cons "location" (b/jmap (list (cons "href" "") (cons "search" ""))))
+      (cons "console" (b/r "console"))
+      (cons "setTimeout" (b/jfn (list "f" "ms")
+        (list (b/s-inc "tid" 1)
+              (b/s-call0 (list "timers" "set") (list (b/r "tid") (b/jmap (list (cons "f" (b/r "f")) (cons "at" (b/jadd (b/r "now") (b/r "ms"))))))))
+        (b/r "tid")))
+      (cons "clearTimeout" (b/jfn (list "id") (list (b/s-call0 (list "timers" "delete") (list (b/r "id")))) (b/jundef)))
+      (cons "requestAnimationFrame" (b/jfn (list "f") (list (b/s-push "rafs" (b/r "f"))) (b/jlen (b/r "rafs"))))
+      (cons "performance" (b/jmap (list (cons "now" (b/jfn nil nil (b/r "now"))))))
+      (cons "fetch" (b/jafn (list "url")
+        (list
+          (b/s-let "isLv" (b/jinc (b/sstr (b/r "url")) "livec"))
+          (b/s-if (b/jand (list (b/rp (list "opts" "fetchThrow")) (b/r "isLv")))
+            (list (b/s-throw "Failed to fetch" "TypeError")))
+          (b/s-let "bad" (b/jand (list (b/jeq (b/rp (list "opts" "fetchOk")) (b/jf)) (b/r "isLv")))))
+        (b/jmap (list (cons "ok" (b/jnot (b/r "bad"))) (cons "status" (b/jcond (b/r "bad") 404 200))
+                      (cons "arrayBuffer" (b/jafn nil (list (b/s-new "ab8" "ArrayBuffer" (list 8))) (b/r "ab8")))))))
+      (cons "Worker" fake-worker-ctor) (cons "AlienGameHost" fake-host-ctor)
+      (cons "FramePacer" (b/jfn nil
+        (list (need-core)
+              (b/s-set "$this" "tick" (b/jfn nil nil 16.67))
+              (b/s-set "$this" "record" noop)
+              (b/s-set "$this" "formatBadge" (b/jfn nil nil "60 FPS"))) (b/jundef)))
+      (cons "pollGamepadMask" (b/jfn nil nil 0)) (cons "prefersReducedMotion" (b/jfn nil nil (b/jf)))
+      (cons "AlienAudio" (b/jfn nil
+        (list (b/s-set "$this" "muted" (b/jt)) (b/s-set "$this" "unlock" noop) (b/s-set "$this" "setMusicEnabled" noop)) (b/jundef)))
+      (cons "AlienAudioRtEngine" (b/jfn nil
+        (list (b/s-set "$this" "muted" (b/jt)) (b/s-set "$this" "unlock" noop) (b/s-set "$this" "setMusicEnabled" noop)
+              (b/s-set "$this" "initWasm" (b/jafn nil nil (b/jundef)))
+              (b/s-set "$this" "loadWasm" (b/jafn nil nil (b/jundef)))
+              (b/s-set "$this" "dispatchFrame" noop) (b/s-set "$this" "dispatchAgdl" noop)) (b/jundef)))
+      (cons "AlienGameStore" (b/jfn nil
+        (list (b/s-set "$this" "init" (b/jafn nil nil "memory"))
+              (b/s-set "$this" "open" (b/jafn nil nil "memory"))
+              (b/s-set "$this" "getJson" (b/jafn (list "_k" "d") nil (b/r "d")))
+              (b/s-set "$this" "recordHighScore" noop)) (b/jundef)))
+      (cons "Agmp1StreamGate" noop) (cons "buildAgmp1CanonicalMsg" (b/jfn nil nil (b/u8 0)))
+      (cons "encodeAgin" (b/jfn nil nil (b/u8 0))) (cons "renderAgdlToCanvas2D" noop)
+      (cons "encodeAgmpShareUrl" (b/jfn nil nil "")) (cons "decodeAgmpFromLocation" (b/jfn nil nil (b/jn)))
+      (cons "encodeReplayShareUrl" (b/jfn nil nil "")) (cons "decodeReplayFromLocation" (b/jfn nil nil (b/jn)))
+      (cons "crypto" (b/jmap nil))
+      (cons "URLSearchParams" (b/r "URLSearchParams")) (cons "Uint8Array" (b/r "Uint8Array"))
+      (cons "Float64Array" (b/r "Float64Array")) (cons "ArrayBuffer" (b/r "ArrayBuffer"))
+      (cons "BigInt" (b/r "BigInt")) (cons "Math" (b/r "Math")) (cons "Error" (b/r "Error"))
+      (cons "Promise" (b/r "Promise")) (cons "Map" (b/r "Map")) (cons "Set" (b/r "Set"))
+      (cons "Number" (b/r "Number")) (cons "String" (b/r "String"))
+      (cons "parseFloat" (b/r "parseFloat")) (cons "queueMicrotask" (b/r "queueMicrotask")))))
+)

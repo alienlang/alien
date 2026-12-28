@@ -1,0 +1,75 @@
+;;; tests/game/e2e_mods/html_vm_init_actors.aln -- FakeWorker messaging and FakeHost lifecycle constructors for HTML VM tests.
+
+(module e2e_mods.html_vm_init_actors
+  (import game_bridge :as b)
+  (export mk-fake-worker-ctor need-core mk-fake-host-ctor)
+
+  ;; Build FakeWorker constructor expression for HTML VM scenarios.
+  (def mk-fake-worker-ctor () -> (map str any)
+    (b/jfn (list "url")
+      (list
+        (b/s-let "w" (b/r "$this"))
+        (b/s-set "w" "url" (b/r "url")) (b/s-set "w" "sent" (b/jvec))
+        (b/s-set "w" "terminated" (b/jf)) (b/s-set "w" "onmessage" (b/jn)) (b/s-set "w" "onerror" (b/jn))
+        (b/s-set "w" "reply" (b/jfn (list "data")
+          (list (b/s-if (b/jand (list (b/jnot (b/rp (list "w" "terminated"))) (b/rp (list "w" "onmessage"))))
+                  (list (b/s-call0 (list "w" "onmessage") (list (b/jmap (list (cons "data" (b/r "data")))))))))
+          (b/jundef)))
+        (b/s-set "w" "fail" (b/jfn (list "message")
+          (list (b/s-if (b/jand (list (b/jnot (b/rp (list "w" "terminated"))) (b/rp (list "w" "onerror"))))
+                  (list (b/s-call0 (list "w" "onerror") (list (b/jmap (list (cons "message" (b/r "message")))))))))
+          (b/jundef)))
+        (b/s-set "w" "terminate" (b/jfn nil (list (b/s-set "w" "terminated" (b/jt))) (b/jundef)))
+        (b/s-set "w" "postMessage" (b/jfn (list "msg")
+          (list (b/s-if (b/jnot (b/rp (list "w" "terminated")))
+                  (list
+                    (b/s-push (list "w" "sent") (b/r "msg"))
+                    (b/s-if (b/jeq (b/rp (list "msg" "type")) "init")
+                      (list
+                        (b/s-let "lb" (b/rp (list "msg" "livecBytes")))
+                        (b/s-let "hasLb" (b/jf))
+                        (b/s-if (b/r "lb")
+                          (list (b/s-new "u" "Uint8Array" (list (b/r "lb")))
+                                (b/s-mut "hasLb" (b/jgt (b/rp (list "u" "byteLength")) 0))))
+                        (b/s-if2 (b/jnot (b/r "hasLb"))
+                          (list (b/s-call0 "queueMicrotask" (list (b/jfn nil
+                            (list (b/s-call0 (list "w" "reply") (list (b/jmap (list
+                              (cons "type" "error") (cons "id" (b/rp (list "msg" "id")))
+                              (cons "error" "CompileError: missing livecBytes")))))) (b/jundef)))))
+                          (list (b/s-if (b/jne (b/rp (list "opts" "autoReady")) (b/jf))
+                            (list (b/s-call0 "queueMicrotask" (list (b/jfn nil
+                              (list (b/s-call0 (list "w" "reply") (list (b/jmap (list
+                                (cons "type" "init_ok") (cons "id" (b/rp (list "msg" "id")))
+                                (cons "version" 1)))))) (b/jundef)))))))))))))
+          (b/jundef)))
+        (b/s-push "workers" (b/r "w")))
+      (b/jundef)))
+
+  ;; Throw as the real host and frame pacer do when the scenario runs without a web core.
+  (def need-core () -> (vec any)
+    (b/s-if (b/rp (list "opts" "noCore")) (list (b/s-throw "AlienGames requires a current alien_games_web_core.wasm" "Error"))))
+
+  ;; Build FakeHost constructor expression for HTML VM scenarios.
+  (def mk-fake-host-ctor ((noop any)) -> (map str any)
+    (b/jfn nil
+      (list
+        (b/s-let "h" (b/r "$this"))
+        (b/s-set "h" "mutatorGen" 0)
+        (b/s-new "p64" "Float64Array" (list 64))
+        (b/s-set "h" "params" (b/r "p64")) (b/s-set "h" "lastTick" 0) (b/s-set "h" "lastFrame" (b/jn))
+        (b/s-set "h" "historyEpoch" 0) (b/s-set "h" "audio" (b/jmap (list (cons "muted" (b/jt)))))
+        (b/s-set "h" "lifecycleState" "running") (b/s-set "h" "ovrs" (b/jvec))
+        (b/s-set "h" "contract" (b/jmap (list (cons "slots" (b/jfill 16 (b/jmap (list (cons "min" 0) (cons "max" 500) (cons "def" 100))))))))
+        (b/s-set "h" "boot" (b/jafn nil (list (need-core)) (b/jmap (list (cons "tick" 0) (cons "commitSeq" 0)))))
+        (b/s-set "h" "stepAndRender" (b/jafn (list "_a" "_d" "ovr")
+          (list (b/s-if (b/r "ovr") (list (b/s-push (list "h" "ovrs") (b/r "ovr"))))
+                (b/s-set "h" "lastTick" (b/jadd (b/rp (list "h" "lastTick")) 1))
+                (b/s-set "h" "lastFrame" (b/jmap (list (cons "commitSeq" (b/rp (list "h" "lastTick")))))))
+          (b/jmap (list (cons "tick" (b/rp (list "h" "lastTick"))) (cons "commitSeq" (b/rp (list "h" "lastTick")))))))
+        (b/s-set "h" "render" noop) (b/s-set "h" "destroy" noop) (b/s-set "h" "setParam" noop)
+        (b/s-set "h" "resetParams" noop) (b/s-set "h" "resetParamsToDefault" noop)
+        (b/s-set "h" "readTelemetry" (b/jfn nil (list (b/s-new "t64" "Float64Array" (list 64))) (b/r "t64")))
+        (b/s-push "hosts" (b/r "h")))
+      (b/jundef)))
+
+)
