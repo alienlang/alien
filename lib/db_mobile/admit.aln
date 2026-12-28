@@ -204,15 +204,17 @@
           ((fx> committed free-bytes) (fx- committed free-bytes))
           (t 0)))))
 
-  ;; Conservative storage reserve for the mandatory sequence following a frame producing resulting-ckpt-bytes:
-  ;; unwritten remainder of any active checkpoint attempt + max(resulting-ckpt-bytes, max-recoverable-ckpt)
-  ;; + one log rotation overhead (no credit for space the attempt may later free). Returns -1 on invalid/overflow.
+  ;; Reserve for a validated ledger (unwritten is zero when inactive), without credit for future reclamation.
+  (def- storage-reserve-valid ((sl StorageLedger) (resulting-ckpt-bytes i64)) -> i64
+    (add3-u60 (storageledger-ckpt-unwritten sl)
+              (_cu/max-i64 resulting-ckpt-bytes (storageledger-max-recoverable-ckpt sl))
+              (ADMIT-ROTATION-OVERHEAD)))
+
+  ;; Reserve the unwritten checkpoint, the worst recoverable checkpoint, and one log rotation.
   (def storage-reserve ((sl StorageLedger) (resulting-ckpt-bytes i64)) -> i64
     (if (or (not (storage-ledger-valid-p sl)) (fx< resulting-ckpt-bytes 0))
       -1
-      (let* ((rem (if (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl) 0))
-             (worst-ckpt (_cu/max-i64 resulting-ckpt-bytes (storageledger-max-recoverable-ckpt sl))))
-        (add3-u60 rem worst-ckpt (ADMIT-ROTATION-OVERHEAD)))))
+      (storage-reserve-valid sl resulting-ckpt-bytes)))
 
   ;; True iff the active log has reached the 8 MiB rotation target and an operating log slot (< 12) is available.
   (def needs-rotation-p ((sl StorageLedger)) -> bool
@@ -244,7 +246,7 @@
                       (tot (add-u60 base-gain net)))
                  (and (fx>= tot 0) (fx>= tot shortfall)))))))))
 
-  ;; True iff a dispatchable reclamation sequence closes `shortfall > 0` given `avail` and `deficit` (section 6.11):
+  ;; True iff a dispatchable reclamation sequence closes the positive shortfall for a validated ledger (section 6.11):
   ;; (1) extra obsolete files exist beyond inspect's retained batch (has-more-obsolete), OR
   ;; (2) deleting known obsolete + settling abandoned-checkpoint bytes (obs0) and, when no checkpoint is active,
   ;;     optionally running a positive-net fresh checkpoint closes shortfall, OR
@@ -259,7 +261,6 @@
   ;; Overflow in gain calculation fails closed (nil).
   (def- can-reclaim-p ((sl StorageLedger) (avail i64) (deficit i64) (shortfall i64)) -> bool
     (cond
-      ((or (not (storage-ledger-valid-p sl)) (fx< avail 0) (fx< deficit 0) (fx<= shortfall 0)) nil)
       ((storageledger-has-more-obsolete sl) t)
       (t
        (let ((obs0 (add-u60 (storageledger-known-obsolete-bytes sl) (storageledger-abandoned-in-flight sl)))
@@ -301,23 +302,24 @@
             (fx> frame-bytes (ADMIT-MAX-FRAME-BYTES)) (fx< resulting-ckpt-bytes 0))
       (res/Err (AdmitBadInput))
       (let ((next-log (add-u60 (storageledger-active-log-bytes sl) frame-bytes))
-            (avail (available-space sl free-bytes))
-            (def (storage-deficit sl free-bytes))
-            (rsv (storage-reserve sl resulting-ckpt-bytes)))
+            (committed (committed-bytes sl))
+            (rsv (storage-reserve-valid sl resulting-ckpt-bytes)))
         (cond
-          ((or (fx< next-log 0) (fx< avail 0) (fx< def 0) (fx< rsv 0)) (res/Err (AdmitStorageFull)))
-          ((fx> (storageledger-listed-logs sl) (ADMIT-MAX-OP-LOGS)) (res/Err (AdmitMaintenanceRequired)))
-          ((fx> next-log (ADMIT-LOG-HARD-BYTES)) (res/Err (AdmitMaintenanceRequired)))
-          (t (let ((need (add-u60 frame-bytes rsv)))
+          ((or (fx< next-log 0) (fx< committed 0) (fx< rsv 0)) (res/Err (AdmitStorageFull)))
+          ((or (fx> (storageledger-listed-logs sl) (ADMIT-MAX-OP-LOGS)) (fx> next-log (ADMIT-LOG-HARD-BYTES)))
+           (res/Err (AdmitMaintenanceRequired)))
+          ;; Both operands of room are non-negative i64s, so the signed difference fits.
+          (t (let ((need (add-u60 frame-bytes rsv)) (room (fx- free-bytes committed)))
                (cond
                  ((fx< need 0) (res/Err (AdmitStorageFull)))
-                 ((and (fx= def 0) (fx<= need avail)) (res/Ok (fx- avail need)))
-                 (t (let ((sf (add-u60 (if (fx> need avail) (fx- need avail) 0) def)))
-                      (cond
-                        ((and (fx< sf 0) (storageledger-has-more-obsolete sl)) (res/Err (AdmitMaintenanceRequired)))
-                        ((fx< sf 0) (res/Err (AdmitStorageFull)))
-                        ((can-reclaim-p sl avail def sf) (res/Err (AdmitMaintenanceRequired)))
-                        (t (res/Err (AdmitStorageFull)))))))))))))
+                 ((fx<= need room) (res/Ok (fx- room need)))
+                 ;; A failed fit has need >= avail and a positive shortfall before the checked sum.
+                 (t (let* ((avail (_cu/max-i64 0 room))
+                           (deficit (if (fx< room 0) (fx- 0 room) 0))
+                           (sf (add-u60 (fx- need avail) deficit)))
+                      (if (if (fx< sf 0) (storageledger-has-more-obsolete sl) (can-reclaim-p sl avail deficit sf))
+                        (res/Err (AdmitMaintenanceRequired))
+                        (res/Err (AdmitStorageFull))))))))))))
 
   ;; Consolidated StorageLedger checkpoint/in-flight updater (shared across all 11 ledger transitions).
   (def- sl-upd-ckpt ((sl StorageLedger) (su i64) (cif i64) (ab i64) (act bool) (unw i64) (wp i64) (mrc i64))
@@ -373,13 +375,14 @@
             (al (add-u60 (storageledger-active-log-bytes sl) frame-bytes)))
         (if (or (fx< su 0) (fx< al 0))
           (res/Err (AdmitStorageFull))
-          (res/Ok (sl-upd-lay (sl-upd-ckpt sl su (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
-                                           (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
-                                           (storageledger-ckpt-written-partial sl)
-                                           (_cu/max-i64 (storageledger-max-recoverable-ckpt sl) resulting-ckpt-bytes))
-                              al (storageledger-listed-logs sl) (storageledger-listed-segs sl)
-                              (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
-                              (storageledger-reclaimable-log-bytes sl) (storageledger-replaceable-seg-bytes sl)))))))
+          (res/Ok (make-storageledger su (storageledger-writes-in-flight sl)
+                                     (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
+                                     (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
+                                     (storageledger-ckpt-written-partial sl)
+                                     (_cu/max-i64 (storageledger-max-recoverable-ckpt sl) resulting-ckpt-bytes)
+                                     al (storageledger-listed-logs sl) (storageledger-listed-segs sl)
+                                     (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
+                                     (storageledger-reclaimable-log-bytes sl) (storageledger-replaceable-seg-bytes sl)))))))
 
   ;; Ledger transition: staged frame bytes finished appending on disk (removes from staged-unappended; disk free-bytes
   ;; now reflects them directly).
