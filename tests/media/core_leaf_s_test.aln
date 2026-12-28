@@ -7,7 +7,6 @@
 
 (import sh :as sh)
 (import str :as s)
-(import mock_jni :as mj)
 (import memcheck.support :as mcs)
 
 ;; Walk upward from `dir` looking for `lib/media_mods/media_core_leaf_s.aln`.
@@ -305,14 +304,13 @@
         t
         (has-dynsym-export-p (cdr lines) sym)))))
 
-;; Build -shared -fPIC .so (amm_core.c + amm_jni.c + stubs + leaf .o) for one AMM_PROFILE and verify 0 JUMP_SLOT & 0 exported amm_s_*.
+;; Build -shared -fPIC .so (amm_core.c + stubs + leaf .o) for one AMM_PROFILE and verify 0 JUMP_SLOT & 0 exported amm_s_*.
 (def- check-one-so ((cc str) (re str) (root str) (wd str) (stub str) (obj str) (prof str)) -> i64 (!io !exec)
   (let* ((so (sh/path-join wd (cat "libamm_leaf_p" prof ".so")))
          (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-DAMM_PROFILE=" prof) (cat "-I" (sh/path-join root "ext/media_mobile/core"))
                                 (cat "-I" wd)
                                 (sh/path-join root "ext/media_mobile/core/amm_core.c")
-                                (sh/path-join root "ext/media_mobile/android/jni/amm_jni.c")
                                 stub obj "-lpthread" "-o" so) ""))
          (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
          (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
@@ -585,6 +583,11 @@
     "  char w[96]; uint8_t *const wp = (uint8_t *)w; const int64_t wn = (int64_t)sizeof(w);\n"
     "#define WHY(call, code, text) ((call) == -(code) && strcmp(w, \"amm_jni: \" text) == 0)\n"
     "#define ADMIT(k, a, b, c, d, e) amm_s_jni_admit((k), (const uint8_t *)(const int32_t[5]){ (a), (b), (c), (d), (e) }, 20, wp, wn)\n"
+    "  CHK(WHY(amm_s_jni_error(wp, wn, 11), 5, \"input allocation failed\") && WHY(amm_s_jni_error(wp, wn, 12), 5, \"NewByteArray returned NULL\")\n"
+    "      && WHY(amm_s_jni_error(wp, wn, 13), 5, \"FindClass([B) returned NULL\") && WHY(amm_s_jni_error(wp, wn, 14), 5, \"NewObjectArray returned NULL\")\n"
+    "      && WHY(amm_s_jni_error(wp, wn, 15), 5, \"copy_out returned NULL\") && WHY(amm_s_jni_error(wp, wn, 16), 1, \"outMeta6 must have length >= 6\")\n"
+    "      && WHY(amm_s_jni_error(wp, wn, 17), 1, \"outMeta7 must have length >= 7\") && WHY(amm_s_jni_error(wp, wn, 18), 1, \"outProbe8 must have length >= 8\")\n"
+    "      && amm_s_jni_error(wp, wn, 19) == -8, 111);\n"
     "  CHK(WHY(amm_s_jni_check_in_len(0, wp, wn), 1, \"invalid input byte array\") && WHY(amm_s_jni_check_in_len(-5, wp, wn), 1, \"invalid input byte array\")\n"
     "      && amm_s_jni_check_in_len(67108864, wp, wn) == 0 && WHY(amm_s_jni_check_in_len(67108865, wp, wn), 3, \"input exceeds 64 MiB limit\"), 87);\n"
     "  CHK(amm_s_jni_check_out_span(0, 0, wp, wn) == 0 && WHY(amm_s_jni_check_out_span(0, 4, wp, wn), 8, \"null output buffer with nonzero length\")\n"
@@ -677,7 +680,6 @@
                (obj (sh/path-join wd (cat "amm_core_leaf_s_" htgt ".o")))
                (stub (sh/path-join wd "amm_so_stubs.c"))
                (_ (write-amm-stubs stub))
-               (_ (write-file (sh/path-join wd "jni.h") (mj/mock-jni-header)))
                (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
                (r-lay (if (fx= (at c99 0) 0) (check-layouts alien leaf cc root wd htgt) -1))
                (r-lc (if (fx= r-lay 0) (check-lifecycle alien cc root wd htgt obj) -1))

@@ -45,7 +45,10 @@ budgets. For now, try a full decode and resize the pixels.
   - `AlienMedia.decodeThumbnail` accepts `preferEmbeddedPreview` in the overload that also returns `source`.
   - `AlienMedia.extractMeta(_ data: Data) throws -> AlienMediaMeta` (raw `icc`, normalized TIFF `exif`, and NUL-free UTF-8 `xmp` `Data?` with unconditional `amm_meta_free`, plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, `xmpString`, and `exifOrientation`).
   - `AlienMediaError.profileDisabled` maps `AMM_ERR_PROFILE_DISABLED` (7) when called against an `AMM_PROFILE=0` binary.
-- **Android Kotlin / zero-pin JNI (`ext/media_mobile/android/kotlin/AlienMedia.kt` + `jni/amm_jni.c`):**
+- **Android Kotlin / zero-pin JNI (`ext/media_mobile/android/kotlin/AlienMedia.kt` + `lib/media_mods/media_jni.aln`):**
+  - The bridge is Alien code inside the one media library. Each Java thread that calls it stays attached to the runtime until it exits.
+  - `AlienMedia.shutdown()` stops the worker and frees its heap. This is irreversible for the lifetime of the process: about 0.4 MB of runtime state stays loaded, and the library never unloads. Loading the library again with `dlclose` and `dlopen` returns the same stopped runtime, and decodes fail with `amm_error=9`.
+  - When the runtime could not run a call (out of memory or stack), `shutdown()` returns `8` (`AMM_ERR_TRAPPED`) and stops nothing. The other nine methods throw an `IllegalStateException` that starts with `amm_error=8:`. This can also happen on a thread that is already attached.
   - `AlienMedia.probe(data: ByteArray): ProbeInfo` via `nativeProbe` (zero-pin `GetByteArrayRegion` + `SetIntArrayRegion`).
   - `AlienMedia.decodeRegion(data: ByteArray, x: Int, y: Int, width: Int, height: Int): DecodedImage` via `nativeDecodeRegion` (stored-orientation ROI decode for PNG and single-scan `SOF0`/`SOF1` JPEG).
   - `AlienMedia.decodeThumbnail` accepts `preferEmbeddedPreview` in the overload that returns a `Thumbnail` with its source.

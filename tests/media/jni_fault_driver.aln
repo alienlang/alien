@@ -1,6 +1,6 @@
-;;; tests/media/jni_fault_driver.aln -- Fault-injection model of the JVM and media core for amm_jni.c.
+;;; tests/media/jni_fault_driver.aln -- Fault-injection model of the JVM and media core for media_jni.aln.
 ;;;
-;;; Supplies the JNI function table and every amm_* function that ext/media_mobile/android/jni/amm_jni.c calls, then runs
+;;; Supplies the JNI function table and every amm_* function that lib/media_mods/media_jni.aln calls, then runs
 ;;; each entry point through every reachable sequence of outcomes: each fallible call can succeed, return NULL, raise an
 ;;; exception, or raise one and still return a reference, and malloc and each SDK call can fail. A depth-first search
 ;;; over those choices visits every path once. Every path must:
@@ -251,7 +251,7 @@
 (def- live-blocks ((c int) (k i64) (n i64)) -> i64 !ffi
   (if (fx>= k (g c (o-blocks))) n (live-blocks c (fx+ k 1) (if (fx> (block-kind c k) 0) (fx+ n 1) n))))
 
-;; malloc and free for amm_jni.c (see the prelude in jni_fault_test.aln). A bad free is recorded and not carried out.
+;; malloc and free for media_jni.aln (jni_fault_test.aln renames its imports). A bad free is recorded and not carried out.
 (def jm-malloc ((n int)) -> int !ffi
   (let* ((c (ctx-get)) (k (pick c 2)))
     (tr c (cat " malloc " (str n) (if (fx= k 0) ";" "->NULL;")))
@@ -408,6 +408,7 @@
     (disown c "meta_free xmp" (ffi-read-ptr p 40) (k-meta)) (init-rec p 56)))
 (def jm-last-error () -> int !ffi (progn (tr (ctx-get) " last_error;") (ffi-ptr-add (ctx-get) 12800)))
 (def jm-abi () -> i64 1)
+(def jm-profile () -> i64 !ffi (g (ctx-get) (o-profile)))
 (def jm-shutdown () -> i64 !ffi (let* ((c (ctx-get)) (k (pick c 2))) (tr c " shutdown;") (fx* k 8)))
 (export-c "amm_image_init" jm-image-init ((p c-ptr)) -> void)
 (export-c "amm_probe_init" jm-probe-init ((p c-ptr)) -> void)
@@ -417,6 +418,7 @@
 (export-c "amm_meta_free" jm-meta-free ((p c-ptr)) -> void)
 (export-c "amm_last_error" jm-last-error () -> c-ptr)
 (export-c "amm_abi_version" jm-abi () -> u32)
+(export-c "amm_profile" jm-profile () -> i64)
 (export-c "amm_shutdown" jm-shutdown () -> i32)
 
 ;; Installs the 11 callbacks at their specification slots. Every other slot stays NULL, so an unexpected call crashes.

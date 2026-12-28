@@ -23,6 +23,12 @@ enum {
     AMM_EV_SUBMIT = 1, AMM_EV_AWAIT = 2, AMM_EV_SHUTDOWN = 3, AMM_EV_TAKE = 4, AMM_EV_DONE = 5, AMM_EV_INIT = 7,
     AMM_EV_TRAP = 9, AMM_EV_SPAWN_FAILED = 10
 };
+/* Set in the Android build, where Java threads attach to the runtime too, through media_jni.aln. The runtime cannot shut
+ * down while a thread is attached, so amm_shutdown then stops the worker and keeps the runtime loaded. */
+#if defined(AMM_KEEP_RUNTIME) && AMM_KEEP_RUNTIME
+#define amm_alien_lib_shutdown() 0
+__attribute__((visibility("hidden"))) int64_t amm_profile(void) { return AMM_PROFILE; }
+#endif
 /* Contexts of the two exported allocator callbacks. */
 typedef struct { void *buf; size_t len; } AmmAllocCtx;
 typedef struct { void *buf[3]; size_t len[3]; } AmmMetaAllocCtx;

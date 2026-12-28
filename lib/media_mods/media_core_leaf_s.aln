@@ -748,7 +748,7 @@
       (put! dst (+ 13 i) 0)
       (return (+ 13 i)))))
 
-;; Codes and texts for argument, length and range failures found by the Android bridge itself.
+;; Codes and texts for the failures that the Android bridge finds itself. media_jni.aln names rows 11 to 18.
 (const-bytes AMM_JNI_ERRORS
   "1amm_jni: invalid region coordinates or dimensions
 1amm_jni: invalid thumbnail max dimensions
@@ -759,10 +759,18 @@
 3amm_jni: output exceeds JVM array limit
 8amm_jni: null output buffer with nonzero length
 3amm_jni: decoded metadata exceeds signed jint range
-3amm_jni: probe dimensions exceed signed jint range")
+3amm_jni: probe dimensions exceed signed jint range
+5amm_jni: input allocation failed
+5amm_jni: NewByteArray returned NULL
+5amm_jni: FindClass([B) returned NULL
+5amm_jni: NewObjectArray returned NULL
+5amm_jni: copy_out returned NULL
+1amm_jni: outMeta6 must have length >= 6
+1amm_jni: outMeta7 must have length >= 7
+1amm_jni: outProbe8 must have length >= 8")
 
-;; Write one bridge diagnostic to err and return its negative AmmError.
-(def- amm_s_jni_error ((err (slice u8 mut)) (index i64)) -> i64
+;; Write one bridge diagnostic, by its row above, to err and return its negative AmmError.
+(def amm_s_jni_error ((err (slice u8 mut)) (index i64)) -> i64
   (return (call-leaf amm_s_reject err AMM_JNI_ERRORS index)))
 
 ;; Read signed jint i from a jint array.

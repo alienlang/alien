@@ -1,0 +1,253 @@
+;;; lib/media_mods/media_jni.aln -- Zero-pin JNI bridge of dev.alien.media.AlienMedia for Android 15.
+;;;
+;;; ext/media_mobile/android/build_aar.aln links it into the one media library next to a media_ffi_*_native profile, so the
+;;; bridge adds no second runtime. It copies arrays with GetByteArrayRegion and SetByteArrayRegion only (no pinning), checks
+;;; for an exception after every JNI call that can raise, and leaves argument, range and length checks, their texts and the
+;;; command layout to media_core_leaf_s.aln.
+;;; Every Java thread that calls it attaches to the runtime until the thread exits. The runtime cannot unload before that,
+;;; so the library links with -z nodelete and amm_core.c is built with AMM_KEEP_RUNTIME=1.
+;;; When the runtime could not run a call (out of memory or stack), on a new thread or an attached one, the caller gets the
+;;; :on-error value, with no JNI call and no Java exception. nativeShutdown then returns 8 (AMM_ERR_TRAPPED) without calling
+;;; amm_shutdown, and AlienMedia.shutdown() passes that on. For the other nine, nativeProbe leaves outProbe8 unwritten, the
+;;; rest return 0 or NULL, and AlienMedia.kt throws IllegalStateException.
+
+(module media_jni
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c amm-profile "amm_profile" () -> i64)
+  (extern-c amm-abi "amm_abi_version" () -> u32)
+  (extern-c amm-shutdown "amm_shutdown" () -> i32)
+  (extern-c amm-run "amm_run" ((kind i64) (args c-ptr) (lim c-ptr) (out c-ptr) (size i64) (olen c-ptr)) -> i32)
+  (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c amm-last-error "amm_last_error" () -> c-ptr)
+  (extern-c amm-image-free "amm_image_free" ((img c-ptr)) -> void)
+  (extern-c amm-buffer-free "amm_buffer_free" ((buf c-ptr)) -> void)
+  (extern-c amm-meta-free "amm_meta_free" ((meta c-ptr)) -> void)
+  (extern-c s-limits "amm_s_limits_default" ((out c-ptr) (n i64)) -> i64)
+  (extern-c s-zero "amm_s_zero_struct" ((out c-ptr) (n i64)) -> i64)
+  (extern-c s-format "amm_s_jni_format_error" ((dst c-ptr) (n i64) (code i64) (msg c-ptr)) -> i64)
+  (extern-c s-error "amm_s_jni_error" ((err c-ptr) (n i64) (index i64)) -> i64)
+  (extern-c s-shape "amm_s_jni_shape" ((op i64)) -> i64)
+  (extern-c s-admit "amm_s_jni_admit" ((op i64) (args c-ptr) (an i64) (err c-ptr) (n i64)) -> i64)
+  (extern-c s-in-len "amm_s_jni_check_in_len" ((len i64) (err c-ptr) (n i64)) -> i64)
+  (extern-c s-out-span "amm_s_jni_check_out_span" ((src c-ptr) (len i64) (err c-ptr) (n i64)) -> i64)
+  (extern-c s-command "amm_s_jni_command"
+    ((op i64) (args c-ptr) (an i64) (in c-ptr) (n i64) (lim c-ptr) (out c-ptr) (olen c-ptr) (profile i64) (cmd c-ptr) (cn i64)) -> i64)
+  (extern-c s-pack "amm_s_jni_pack" ((op i64) (rec c-ptr) (rn i64) (fields c-ptr) (fn i64) (err c-ptr) (n i64)) -> i64)
+
+  ;; Native record of one call: the SDK result (AmmImage, AmmProbe, AmmMeta or the encoded pointer) at +0, then these parts.
+  (def- frame-bytes () -> i64 1024)
+  (def- o-limits () -> i64 64)
+  (def- o-olen () -> i64 112)
+  (def- o-args () -> i64 120)
+  (def- o-cmd () -> i64 144)
+  (def- o-fields () -> i64 232)
+  (def- o-class () -> i64 264)
+  (def- o-why () -> i64 304)
+  (def- o-text () -> i64 400)
+
+  ;; Diagnostics of the bridge itself, by row of AMM_JNI_ERRORS in media_core_leaf_s.aln.
+  (def- e-malloc () -> i64 11)
+  (def- e-byte-array () -> i64 12)
+  (def- e-find-class () -> i64 13)
+  (def- e-object-array () -> i64 14)
+  (def- e-copy-out () -> i64 15)
+  (def- e-meta6 () -> i64 16)
+  (def- e-meta7 () -> i64 17)
+  (def- e-probe8 () -> i64 18)
+
+  ;; JNI function `slot` of the caller's table, called with up to four more arguments. Every JNI function used here takes
+  ;; its arguments in integer registers, so one signature serves all of them and spare registers are ignored.
+  (def- jni-fn ((env int) (slot i64)) -> int !ffi (ffi-read-ptr (ffi-read-ptr env 0) (fx* 8 slot)))
+  (def- jni-ref ((env int) (slot i64) (a int) (b int) (c int)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> c-ptr) (jni-fn env slot) env a b c))
+  (def- jni-int ((env int) (slot i64) (a int) (b int) (c int) (d int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr) -> i32) (jni-fn env slot) env a b c d))
+
+  ;; Function table slots of the JNI specification.
+  (def- find-class ((env int) (f int) (name str)) -> int !ffi
+    (let ((p (ffi-ptr-add f (o-class)))) (ffi-write-bytes p 39 name) (ffi-write-u8 p (len name) 0) (jni-ref env 6 p 0 0)))
+  (def- pending? ((env int)) -> bool !ffi (not (fx= (fxand (jni-int env 228 0 0 0 0) 255) 0)))
+  (def- drop-ref ((env int) (r int)) -> i64 !ffi (if (ffi-ptr-null? r) 0 (jni-int env 23 r 0 0 0)))
+  (def- array-length ((env int) (a int)) -> i64 !ffi (jni-int env 171 a 0 0 0))
+
+  ;; Raises code with the text msg, or the SDK's last error when msg is NULL. Code 0 selects the JVM's own out-of-memory
+  ;; error. An exception that is already pending wins.
+  (def- throw ((env int) (f int) (code i64) (msg int)) -> i64 !ffi
+    (if (pending? env)
+      0
+      (let ((cls (find-class env f (if (fx= code 0) "java/lang/OutOfMemoryError" "java/lang/IllegalStateException")))
+            (text (ffi-ptr-add f (o-text))))
+        (cond
+          ((or (pending? env) (ffi-ptr-null? cls)) nil)
+          ((fx= code 0) (jni-int env 14 cls msg 0 0))
+          (t
+           (progn (s-format text 600 code (if (ffi-ptr-null? msg) (amm-last-error) msg)) (jni-int env 14 cls text 0 0))))
+        (drop-ref env cls))))
+  ;; Raises the diagnostic in the record for a leaf's negative status. Returns NULL.
+  (def- throw-why ((env int) (f int) (status i64)) -> int !ffi
+    (progn (throw env f (fx- 0 status) (ffi-ptr-add f (o-why))) 0))
+  ;; Raises row `index`. An allocation failure that raised nothing falls back to the JVM's own error. Returns NULL.
+  (def- throw-row ((env int) (f int) (index i64)) -> int !ffi
+    (let ((why (ffi-ptr-add f (o-why))))
+      (throw-why env f (s-error why 96 index))
+      (if (and (fx>= index (e-byte-array)) (fx<= index (e-copy-out))) (throw env f 0 why) 0)
+      0))
+
+  ;; A length that the leaf already checked against its array limit.
+  (def- small ((n int)) -> i64 (if (fixnump n) (fx+ n 0) 0))
+
+  ;; Copies a Java byte array into a malloc buffer: its address and length, or NULL with an exception pending.
+  (def- copy-in ((env int) (f int) (arr int)) -> (values int i64) !ffi
+    (let ((n (if (or (pending? env) (ffi-ptr-null? arr)) 0 (array-length env arr))))
+      (if (pending? env) (values 0 0)
+        (let* ((bad (s-in-len n (ffi-ptr-add f (o-why)) 96)) (buf (if (fx= bad 0) (c-malloc n) 0)))
+          (cond
+            ((not (fx= bad 0)) (values (throw-why env f bad) 0))
+            ((ffi-ptr-null? buf) (values (throw-row env f (e-malloc)) 0))
+            (t (jni-int env 200 arr 0 n buf)
+               (if (pending? env) (progn (c-free buf) (values 0 0)) (values buf n))))))))
+
+  ;; New Java byte array of the bytes at the address and length stored at f + off, or NULL with an exception pending.
+  (def- copy-out ((env int) (f int) (off i64) (len-off i64)) -> int !ffi
+    (if (pending? env) 0
+      (let* ((src (ffi-read-ptr f off)) (n (ffi-read-i64 f len-off)) (bad (s-out-span src n (ffi-ptr-add f (o-why)) 96)))
+        (if (not (fx= bad 0)) (throw-why env f bad)
+          (let ((out (jni-ref env 176 (small n) 0 0)))
+            (cond
+              ((pending? env) (drop-ref env out) 0)
+              ((ffi-ptr-null? out) (throw-row env f (e-byte-array)))
+              ((= n 0) out)
+              (t (jni-int env 208 out 0 (small n) src)
+                 (if (pending? env) (progn (drop-ref env out) 0) out))))))))
+
+  ;; Fills slots i..2 of the metadata array, leaving absent spans null. Returns 0, or the row of the failure.
+  (def- meta-slots ((env int) (f int) (out int) (i i64)) -> i64 !ffi
+    (let ((off (fx+ 8 (fx* 16 i))))
+      (cond
+        ((fx>= i 3) 0)
+        ((or (ffi-ptr-null? (ffi-read-ptr f off)) (= (ffi-read-i64 f (fx+ off 8)) 0)) (meta-slots env f out (fx+ i 1)))
+        (t (let ((slot (copy-out env f off (fx+ off 8))))
+             (if (ffi-ptr-null? slot) (e-copy-out)
+               (let ((failed (progn (jni-int env 174 out i slot 0) (pending? env))))
+                 (drop-ref env slot)
+                 (if failed (e-copy-out) (meta-slots env f out (fx+ i 1))))))))))
+
+  ;; byte[3][] of ICC, EXIF and XMP, and the row of a failure that raised nothing, to report once the spans are freed.
+  (def- meta-array ((env int) (f int)) -> (values int i64) !ffi
+    (let* ((cls (find-class env f "[B")) (out (if (or (pending? env) (ffi-ptr-null? cls)) 0 (jni-ref env 172 3 cls 0)))
+           (failed (or (pending? env) (ffi-ptr-null? out))))
+      (drop-ref env cls)
+      (let ((row (cond ((not failed) (meta-slots env f out 0)) ((ffi-ptr-null? cls) (e-find-class)) (t (e-object-array)))))
+        (if (fx= row 0) (values out 0)
+          (let ((raised (pending? env))) (drop-ref env out) (values 0 (if raised 0 row)))))))
+
+  ;; True when the caller's int array holds `need` elements. Otherwise an exception is pending.
+  (def- ints-ok? ((env int) (f int) (ints int) (need i64)) -> bool !ffi
+    (let ((n (if (ffi-ptr-null? ints) -1 (array-length env ints))))
+      (cond ((pending? env) nil)
+            ((fx>= n need) t)
+            (t (throw-row env f (cond ((fx= need 6) (e-meta6)) ((fx= need 7) (e-meta7)) (t (e-probe8)))) nil))))
+
+  ;; Bytes of the SDK record behind a result kind: image, probe, encoded bytes or metadata.
+  (def- record-bytes ((kind i64)) -> i64 (cond ((fx= kind 0) 48) ((fx= kind 1) 24) ((fx= kind 2) 8) (t 56)))
+
+  ;; Calls the SDK, frees the input copy in[0..n), and turns the result into a Java object and the caller's ints.
+  (def- run-command ((env int) (f int) (op i64) (shape i64) (in int) (n i64) (ints int)) -> int !ffi
+    (let* ((kind (fxand shape 3)) (n-ints (fxshr shape 2)) (size (record-bytes kind))
+           (cmd (ffi-ptr-add f (o-cmd))) (fields (ffi-ptr-add f (o-fields)))
+           (olen (if (fx= kind 2) (ffi-ptr-add f (o-olen)) 0))
+           (lim (if (and (fx= kind 0) (not (ffi-ptr-null? in))) (ffi-ptr-add f (o-limits)) 0))
+           (tag (s-command op (ffi-ptr-add f (o-args)) 20 in n lim f olen (amm-profile) cmd 88))
+           (status (amm-run tag cmd lim f size olen))
+           (packs (and (fx= status 0) (fx> n-ints 0)))
+           (rc (progn (c-free in) (if packs (fx- 0 (s-pack op f size fields 32 (ffi-ptr-add f (o-why)) 96)) status))))
+      (bind (out row)
+            (cond ((not (fx= rc 0)) (values 0 0))
+                  ((fx= kind 0) (values (copy-out env f 8 16) 0))
+                  ((fx= kind 2) (values (copy-out env f 0 (o-olen)) 0))
+                  ((fx= kind 3) (meta-array env f))
+                  (t (values 0 0)))
+        (cond ((fx= kind 0) (amm-image-free f))
+              ((fx= kind 2) (amm-buffer-free (ffi-read-ptr f 0)))
+              ((fx= kind 3) (amm-meta-free f))
+              (t nil))
+        (if (fx= rc 0) 0 (throw env f rc (if packs (ffi-ptr-add f (o-why)) 0)))
+        (if (fx= row 0) 0 (throw-row env f row))
+        (if (or (not (fx= rc 0)) (fx= n-ints 0) (and (fx= kind 0) (ffi-ptr-null? out))) out
+          (progn (jni-int env 211 ints 0 n-ints fields)
+                 (if (and (pending? env) (not (ffi-ptr-null? out))) (progn (drop-ref env out) 0) out))))))
+
+  ;; True when this build has the operation: decode-only builds have just decode (2).
+  (def- has-op? ((op i64)) -> bool !ffi (or (fx= op 2) (not (fx= (amm-profile) 0))))
+
+  ;; One call inside its record: check the int array and arguments, copy in, run. An operation that the build lacks skips
+  ;; the checks, and the SDK refuses it.
+  (def- run-in ((env int) (f int) (op i64) (data int) (orient bool) (ints int)) -> int !ffi
+    (let* ((shape (s-shape op)) (kind (fxand shape 3)) (args (ffi-ptr-add f (o-args))) (lim (ffi-ptr-add f (o-limits))))
+      (cond
+        ((pending? env) 0)
+        ((and (fx> shape 3) (not (ints-ok? env f ints (fxshr shape 2)))) 0)
+        (t (if (fx= kind 2) 0 (s-zero f (record-bytes kind)))
+           (if (not (has-op? op))
+             (run-command env f op shape 0 0 ints)
+             (let ((bad (s-admit op args 20 (ffi-ptr-add f (o-why)) 96)))
+               (if (not (fx= bad 0)) (throw-why env f bad)
+                 (bind (in n) (copy-in env f data)
+                   (if (ffi-ptr-null? in) 0
+                     (progn
+                       (s-limits lim 48)
+                       (if (fx= op 7) nil (ffi-write-u8 lim 44 (if orient 1 0)))
+                       (run-command env f op shape in n ints)))))))))))
+
+  ;; Shared path of every operation that returns an object or fills ints. a..e are its Java int arguments.
+  (def- run ((env int) (op i64) (data int) (a i64) (b i64) (c i64) (d i64) (e i64) (orient bool) (ints int)) -> int !ffi
+    (let* ((f (ffi-alloc-buf (frame-bytes))) (args (ffi-ptr-add f (o-args))))
+      (if (has-op? op)
+        (progn (ffi-write-i32 args 0 a) (ffi-write-i32 args 4 b) (ffi-write-i32 args 8 c) (ffi-write-i32 args 12 d)
+               (ffi-write-i32 args 16 e))
+        nil)
+      (let ((out (run-in env f op data orient ints))) (ffi-free-buf f (frame-bytes)) out)))
+
+  (def- abi-version ((_env int) (_cls int)) -> i64 !ffi (amm-abi))
+  (def- shutdown ((_env int) (_cls int)) -> i64 !ffi (amm-shutdown))
+  (def- exif-orientation ((env int) (_cls int) (data int)) -> i64 !ffi
+    (let ((f (ffi-alloc-buf (frame-bytes))))
+      (ffi-write-u8 f 0 1)
+      (bind (in n) (copy-in env f data)
+        (let* ((rc (if (ffi-ptr-null? in) 0 (amm-exif in n f)))
+               (_ (c-free in))
+               (out (if (fx= rc 0) (ffi-read-u8 f 0) (progn (throw env f rc 0) 1))))
+          (ffi-free-buf f (frame-bytes))
+          out))))
+  (def- decode ((env int) (_cls int) (data int) (orient bool) (meta6 int)) -> int !ffi
+    (run env 2 data 0 0 0 0 0 orient meta6))
+  (def- decode-region ((env int) (_cls int) (data int) (x i64) (y i64) (w i64) (h i64) (meta6 int)) -> int !ffi
+    (run env 7 data x y w h 0 nil meta6))
+  (def- decode-thumbnail ((env int) (_cls int) (data int) (w i64) (h i64) (orient bool) (meta6 int)) -> int !ffi
+    (run env 9 data w h 0 0 0 orient meta6))
+  (def- decode-thumbnail-ex ((env int) (_cls int) (data int) (w i64) (h i64) (orient bool) (preview bool) (meta7 int)) -> int !ffi
+    (run env 10 data w h (if preview 1 0) 0 0 orient meta7))
+  (def- encode ((env int) (_cls int) (pixels int) (w i64) (h i64) (pix-fmt i64) (dst-fmt i64) (quality i64)) -> int !ffi
+    (run env 3 pixels w h pix-fmt dst-fmt quality nil 0))
+  (def- probe ((env int) (_cls int) (data int) (probe8 int)) -> int !ffi (run env 6 data 0 0 0 0 0 nil probe8))
+  (def- extract-meta ((env int) (_cls int) (data int)) -> int !ffi (run env 8 data 0 0 0 0 0 nil 0))
+
+  (export-c "Java_dev_alien_media_AlienMedia_nativeAbiVersion" abi-version ((env c-ptr) (cls c-ptr)) -> i32 :on-error 0)
+  (export-c "Java_dev_alien_media_AlienMedia_nativeShutdown" shutdown ((env c-ptr) (cls c-ptr)) -> i32 :on-error 8)
+  (export-c "Java_dev_alien_media_AlienMedia_nativeExifOrientation" exif-orientation
+            ((env c-ptr) (cls c-ptr) (data c-ptr)) -> i32 :on-error 0)
+  (export-c "Java_dev_alien_media_AlienMedia_nativeDecode" decode
+            ((env c-ptr) (cls c-ptr) (data c-ptr) (orient bool) (meta6 c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_dev_alien_media_AlienMedia_nativeDecodeRegion" decode-region
+            ((env c-ptr) (cls c-ptr) (data c-ptr) (x i32) (y i32) (w i32) (h i32) (meta6 c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_dev_alien_media_AlienMedia_nativeDecodeThumbnail" decode-thumbnail
+            ((env c-ptr) (cls c-ptr) (data c-ptr) (w i32) (h i32) (orient bool) (meta6 c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_dev_alien_media_AlienMedia_nativeDecodeThumbnailEx" decode-thumbnail-ex
+            ((env c-ptr) (cls c-ptr) (data c-ptr) (w i32) (h i32) (orient bool) (preview bool) (meta7 c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_dev_alien_media_AlienMedia_nativeEncode" encode
+            ((env c-ptr) (cls c-ptr) (pixels c-ptr) (w i32) (h i32) (pix-fmt i32) (dst-fmt i32) (quality i32)) -> c-ptr :on-error 0)
+  (export-c "Java_dev_alien_media_AlienMedia_nativeProbe" probe
+            ((env c-ptr) (cls c-ptr) (data c-ptr) (probe8 c-ptr)) -> void)
+  (export-c "Java_dev_alien_media_AlienMedia_nativeExtractMeta" extract-meta
+            ((env c-ptr) (cls c-ptr) (data c-ptr)) -> c-ptr :on-error 0))
