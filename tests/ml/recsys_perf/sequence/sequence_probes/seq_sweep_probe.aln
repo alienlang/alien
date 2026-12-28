@@ -1,0 +1,205 @@
+;; Raw CUDA alignment, bounds and sanitizer probe for sequence kernels.
+(import cuda_probe :as cu)
+(import seq_sweep_oracle :as o)
+(import seq_sweep_traps :as traps)
+(import str :as s)
+
+;; Fill only the live elements; the original padded inputs were calloc'd.
+(def- fill! ((p i64) (n i64) (i i64) (half bool) (sample (fn (i64) f64))) -> i64 !ffi
+  (if (fx= i n) p
+    (progn (o/put-half! p i (sample i) half) (fill! p n (fx+ i 1) half sample))))
+
+;; Preserve an independent trailing guard, plus a leading guard on a +2B view.
+(def- guards! ((p i64) (bytes i64) (off i64) (n i64)) -> i64 !ffi
+  (cu/zero! p bytes)
+  (if (fx= off 0) nil (progn (ffi-write-u8 p 0 90) (ffi-write-u8 p 1 90)))
+  (let ((i (fx* 2 (fx+ off n)))) (ffi-write-u8 p i 165) (ffi-write-u8 p (fx+ i 1) 165))
+  p)
+
+;; Upload all n+8 values, relocating the live values by one u16 when selected.
+(def- upload-input! ((lib i64) (d i64) (src i64) (n i64) (mask i64) (bit i64)) -> i64 !ffi
+  (let* ((off (if (fx= 0 (fxand mask bit)) 0 2)) (bytes (fx* 2 (fx+ n 8))) (p (cu/host! bytes t)))
+    (cu/copy! (fx+ p off) src (fx* n 2))
+    (cu/upload! lib d p bytes)
+    (cu/release p)
+    (fx+ d off)))
+
+;; Allocate every device span separately, preserving per-buffer padding.
+(def- device-vec ((lib i64) (bytes (list i64))) -> (list i64) !ffi
+  (if (null bytes) nil (cons (cu/device! lib (car bytes)) (device-vec lib (cdr bytes)))))
+
+;; Free the base pointers, never the offset views used in launch parameters.
+(def- device-free-all! ((lib i64) (ptrs (list i64))) -> i64 !ffi
+  (if (null ptrs) 0 (progn (cu/device-free! lib (car ptrs)) (device-free-all! lib (cdr ptrs)))))
+
+;; Release independent host allocations.
+(def- host-free-all! ((ptrs (list i64))) -> i64 !ffi
+  (if (null ptrs) 0 (progn (cu/release (car ptrs)) (host-free-all! (cdr ptrs)))))
+
+;; Keep asynchronous failures distinct from successful launch submission.
+(def- sync! ((lib i64) (label str) (rc i64)) -> i64 !ffi
+  (cu/need! (cat label " launch") rc)
+  (cu/need! (cat label " synchronize") (cu/stream-sync lib)))
+
+;; One forward launch per mask; save the aligned result and check both maxima.
+(def- fwd-masks! ((lib i64) (fn i64) (name str) (half bool) (rows i64) (cols i64)
+                  (hs (vec i64)) (ds (list i64)) (masks (list i64))) -> i64 !ffi
+  (if (null masks) 0
+    (let* ((m (car masks)) (label (cat name " mask=" (str m))) (n (fx* rows cols)) (bytes (fx* 2 (fx+ n 8)))
+           (x (upload-input! lib (at ds 0) (at hs 0) n m 1))
+           (w (upload-input! lib (at ds 1) (at hs 1) cols m 2))
+           (b (upload-input! lib (at ds 2) (at hs 2) cols m 4))
+           (oy (if (fx= 0 (fxand m 8)) 0 1)) (dy (at ds 3)) (hy (guards! (at hs 3) bytes oy n)))
+      (cu/upload! lib dy hy bytes)
+      (sync! lib label (cu/launch! lib fn (fx/ (fx+ rows 7) 8) 1 1 256
+                        (traps/fwd-args (vec x w b (fx+ dy (fx* 2 oy))) (vec n cols cols n) rows cols)))
+      (cu/download! lib hy dy bytes)
+      (o/canaries! label hy oy n)
+      (o/verify-errors! label (o/errors! hy (at hs 4) (at hs 5) half t oy n 0 (fx= m 0) 0.0 0.0)
+                        (if half 5e-3 2.5e-2))
+      (fwd-masks! lib fn name half rows cols hs ds (cdr masks)))))
+
+;; Retain all four padded half buffers and both f64 reference spans.
+(def- fwd! ((lib i64) (dir str) (dt str) (rows i64) (cols i64)) -> i64 (!ffi !fs-ro)
+  (let* ((tag (cat dt "_" (str cols))) (name (cat "alien_pk_swish_ln_fwd_w32_" dt "_c" (str cols)))
+         (mf (cu/load! lib (read-file (cat dir "/slnf_" tag ".ptx")) name))
+         (half (equal dt "f16")) (n (fx* rows cols)) (nb (fx* 2 (fx+ n 8))) (cb (fx* 2 (fx+ cols 8)))
+         (x (fill! (cu/host! nb t) n 0 half o/sample-x))
+         (w (fill! (cu/host! cb t) cols 0 half o/sample-w))
+         (b (fill! (cu/host! cb t) cols 0 half o/sample-b))
+         (y (cu/host! nb t)) (ref (cu/host! (fx* 8 n) t)) (alg (cu/host! (fx* 8 n) t))
+         (ds (device-vec lib (list nb cb cb nb))))
+    (o/fwd! x w b ref half rows cols 0)
+    (fwd-masks! lib (cdr mf) name half rows cols (vec x w b y ref alg) ds (list 0 1 2 4 8 15))
+    (device-free-all! lib ds)
+    (cu/unload! lib (car mf))
+    (host-free-all! (list x w b y ref alg))))
+
+;; Zero the old f32 padded span and set the first post-split element.
+(def- partial-guard! ((p i64) (bytes i64) (np i64)) -> i64 !ffi
+  (cu/zero! p bytes)
+  (ffi-write-f32 p (fx* np 4) 7.25)
+  p)
+
+;; Reduce every f32 split in f64 before testing the two gradient maxima.
+(def- partial-parity! ((label str) (p i64) (ref i64) (alg i64) (cols i64) (sp i64) (m i64) (tol f64)) -> i64 !ffi
+  (let ((out (cu/host! (fx* 8 cols) nil)))
+    (o/reduce-partials! p out cols sp 0)
+    (o/verify-errors! label (o/errors! out ref alg nil nil 0 cols 0 (fx= m 0) 0.0 0.0) tol)
+    (cu/release out)))
+
+;; One backward launch per mask: canaries and all six strict error bounds.
+(def- bwd-masks! ((lib i64) (fn i64) (name str) (half bool) (rows i64) (cols i64) (sp i64)
+                  (hs (vec i64)) (ds (list i64)) (masks (list i64))) -> i64 !ffi
+  (if (null masks) 0
+    (let* ((m (car masks)) (label (cat name " mask=" (str m))) (n (fx* rows cols)) (np (fx* sp cols))
+           (nb (fx* 2 (fx+ n 8))) (pb (fx* 4 (fx+ np 4)))
+           (dy (upload-input! lib (at ds 0) (at hs 0) n m 1))
+           (x (upload-input! lib (at ds 1) (at hs 1) n m 2))
+           (w (upload-input! lib (at ds 2) (at hs 2) cols m 4))
+           (off (if (fx= 0 (fxand m 8)) 0 1)) (dx (at ds 3)) (pw (at ds 4)) (p-bias (at ds 5))
+           (hdx (guards! (at hs 3) nb off n)) (hpw (partial-guard! (at hs 4) pb np))
+           (hpb (partial-guard! (at hs 5) pb np)) (rps (fx/ (fx+ rows (fx- sp 1)) sp))
+           (tdx (if half 5e-3 2.5e-2)) (tdw (if half 1e-2 4e-2)))
+      (cu/upload! lib dx hdx nb)
+      (cu/upload! lib pw hpw pb)
+      (cu/upload! lib p-bias hpb pb)
+      (sync! lib label (cu/launch! lib fn sp 1 1 256
+                        (traps/bwd-args (vec dy x w (fx+ dx (fx* off 2)) pw p-bias)
+                                        (vec n n cols n np np) rows cols rps)))
+      (cu/download! lib hdx dx nb)
+      (cu/download! lib hpw pw pb)
+      (cu/download! lib hpb p-bias pb)
+      (o/canaries! label hdx off n)
+      (if (not (and (f64= 7.25 (ffi-read-f32 hpw (fx* np 4))) (f64= 7.25 (ffi-read-f32 hpb (fx* np 4)))))
+        (error (cat label " partial canary")) nil)
+      (o/verify-errors! (cat label " dx") (o/errors! hdx (at hs 6) (at hs 9) half t off n 0 (fx= m 0) 0.0 0.0) tdx)
+      (partial-parity! (cat label " dw") hpw (at hs 7) (at hs 10) cols sp m tdw)
+      (partial-parity! (cat label " db") hpb (at hs 8) (at hs 11) cols sp m tdw)
+      (bwd-masks! lib fn name half rows cols sp hs ds (cdr masks)))))
+
+;; Use two splits except for the one-row edge case, and independent dw/db.
+(def- bwd! ((lib i64) (dir str) (dt str) (rows i64) (cols i64) (swish bool)) -> i64 (!ffi !fs-ro)
+  (let* ((name (cat "alien_pk_" (if swish "swish_" "") "ln_bwd_w32_" dt "_c" (str cols)))
+         (path (cat dir "/" (if swish "slnb_" "lnb_") dt "_" (str cols) ".ptx"))
+         (mf (cu/load! lib (read-file path) name)) (half (equal dt "f16"))
+         (n (fx* rows cols)) (sp (if (fx> rows 1) 2 1))
+         (nb (fx* 2 (fx+ n 8))) (cb (fx* 2 (fx+ cols 8))) (pb (fx* 4 (fx+ (fx* sp cols) 4)))
+         (rn (fx* n 8)) (rc (fx* cols 8))
+         (dy (fill! (cu/host! nb t) n 0 half o/sample-dy))
+         (x (fill! (cu/host! nb t) n 0 half o/sample-x))
+         (w (fill! (cu/host! cb t) cols 0 half o/sample-w))
+         (dx (cu/host! nb t)) (pw (cu/host! pb t)) (p-bias (cu/host! pb t))
+         (rdx (cu/host! rn t)) (rdw (cu/host! rc t)) (rdb (cu/host! rc t))
+         (adx (cu/host! rn t)) (adw (cu/host! rc t)) (adb (cu/host! rc t))
+         (ds (device-vec lib (list nb nb cb nb pb pb))))
+    (o/bwd! (vec dy x w) (vec rdx rdw rdb) half swish rows cols 0)
+    (bwd-masks! lib (cdr mf) name half rows cols sp (vec dy x w dx pw p-bias rdx rdw rdb adx adw adb) ds (list 0 1 2 4 8 15))
+    (device-free-all! lib ds)
+    (cu/unload! lib (car mf))
+    (host-free-all! (list dy x w dx pw p-bias rdx rdw rdb adx adw adb))))
+
+;; Run all three kernels for each requested width.
+(def- run-cols! ((lib i64) (dir str) (dt str) (r i64) (cols (list i64))) -> i64 (!ffi !fs-ro)
+  (if (null cols) 0
+    (let ((c (car cols)))
+      (fwd! lib dir dt r c)
+      (bwd! lib dir dt r c nil)
+      (bwd! lib dir dt r c t)
+      (run-cols! lib dir dt r (cdr cols)))))
+
+;; Both dtype orders and every partial-CTA row count from the C probe.
+(def- run-rows! ((lib i64) (dir str) (rows (list i64)) (cols (list i64))) -> i64 (!ffi !fs-ro)
+  (if (null rows) 0
+    (progn (run-cols! lib dir "bf16" (car rows) cols)
+           (run-cols! lib dir "f16" (car rows) cols)
+           (run-rows! lib dir (cdr rows) cols))))
+
+;; Constant x, weight 1 and bias 1/4 yield y=1/4, dx=dw=0 and db=sum(dy).
+(def- selftest-dtype! ((half bool)) -> i64 (!ffi !try)
+  (let ((x (cu/host! 8 nil)) (dy (cu/host! 8 nil)) (w (cu/host! 4 nil)) (b (cu/host! 4 nil))
+        (y (cu/host! 32 t)) (dx (cu/host! 32 t)) (dw (cu/host! 16 t)) (db (cu/host! 16 t))
+        (p (cu/host! 14 nil)) (alg (cu/host! 32 t)))
+    (fill! x 4 0 half (lambda ((i i64)) 0.5))
+    (fill! dy 4 0 half (lambda ((i i64)) (if (fx< i 2) 1.0 3.0)))
+    (fill! w 2 0 half (lambda ((i i64)) 1.0))
+    (fill! b 2 0 half (lambda ((i i64)) 0.25))
+    (o/fwd! x w b y half 2 2 0)
+    (o/bwd! (vec dy x w) (vec dx dw db) half t 2 2 0)
+    (if (not (and (f64= (ffi-read-f64 y 0) 0.25) (f64= (ffi-read-f64 y 24) 0.25)
+                  (f64= (ffi-read-f64 dx 24) 0.0) (f64= (ffi-read-f64 dw 8) 0.0)
+                  (f64= (ffi-read-f64 db 0) 4.0) (f64= (ffi-read-f64 db 8) 4.0)))
+      (error (cat "sequence constant-row oracle: "
+               (str (list half (ffi-read-f64 y 0) (ffi-read-f64 y 24) (ffi-read-f64 dx 24)
+                          (ffi-read-f64 dw 8) (ffi-read-f64 db 0) (ffi-read-f64 db 8))))) nil)
+    (guards! p 14 1 4)
+    (fill! (fx+ p 2) 4 0 half (lambda ((i i64)) 0.25))
+    (o/canaries! "selftest +2B" p 1 4)
+    (o/verify-errors! "selftest aligned output" (o/errors! p y alg half t 1 4 0 t 0.0 0.0) 5e-3)
+    (o/put-half! p 4 0.375 half)
+    (let* ((errs (o/errors! p y alg half t 1 4 0 nil 0.0 0.0))
+           (r (xa-try (lambda () (o/verify-errors! "selftest nonzero error" errs 5e-3)))))
+      (if (and (f64= (car errs) 0.125) (f64= (cdr errs) 0.125) (eq (at r 0) 'err)) nil
+        (error "sequence parity must reject the last wrong half")))
+    (host-free-all! (list x dy w b y dx dw db p alg))))
+
+;; Parse modes without creating a CUDA context for the CPU-only host checks.
+(def xa-cli-main () -> i64 (!ffi !fs-ro !io !try)
+  (let* ((av (sys-argv)) (mode (if (fx< (len av) 2) "" (at av 1))))
+    (cond
+      ((equal mode "selftest")
+       (selftest-dtype! nil) (selftest-dtype! t)
+       (traps/expect-719! "selftest" 719)
+       (let ((r (xa-try (lambda () (traps/expect-719! "selftest wrong status" 700)))))
+         (if (not (eq (at r 0) 'err)) (error "sequence trap must reject status 700") nil))
+       (print "[PASS] Sequence alignment probe host checks") 0)
+      ((and (equal mode "trap") (fx>= (len av) 5)) (traps/run! (at av 2) (at av 3) (at av 4)))
+      ((or (and (equal mode "parity") (fx>= (len av) 4)) (and (equal mode "sanitize") (fx>= (len av) 3)))
+       (let ((api (cu/open! 2)) (dir (at av 2)))
+         (if (equal mode "parity")
+           (let ((rows (s/parse-int-strict (at av 3))))
+             (if (and (not (null rows)) (fx> rows 0)) (run-rows! (car api) dir (list rows) (list 128 256 384 512))
+               (error "sequence probe needs a positive row count")))
+           (run-rows! (car api) dir (list 1 3 7 9 17) (list 384)))
+         (cu/close! api)))
+      (t 7))))

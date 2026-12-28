@@ -1,0 +1,139 @@
+;; Independent FP64 reference for the raw f16/bf16 CUDA probe.
+(module seq_sweep_oracle
+  (export sample-x sample-dy sample-w sample-b put-half! get-half
+          fwd! bwd! canaries! errors! reduce-partials! verify-errors!)
+  (import ml.bin_codec :as bc)
+
+  (extern-c c-exp "exp" ((x f64)) -> f64)
+  (extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+
+  ;; Signed multiples of an eighth are exact in both packed formats.
+  (def sample-x ((i i64)) -> f64 (f64* 0.125 (f64 (fx- (fxmod (fx+ (fx* i 37) 11) 17) 8))))
+  (def sample-dy ((i i64)) -> f64 (f64* 0.125 (f64 (fx- (fxmod (fx+ (fx* i 19) 7) 17) 8))))
+  (def sample-w ((i i64)) -> f64 (f64+ 0.5 (f64* 0.125 (f64 (fx- (fxmod i 7) 3)))))
+  (def sample-b ((i i64)) -> f64 (f64* 0.125 (f64 (fx- (fxmod i 5) 2))))
+
+  ;; Match the old probe's truncation, including its flush of f16 subnormals.
+  (def- pack-half ((v f64) (half bool)) -> i64
+    (let ((u (bc/f32-to-bits v)))
+      (if (not half) (fxshr u 16)
+        (let ((s (fxand (fxshr u 16) 32768)) (e (fx- (fxand (fxshr u 23) 255) 112)))
+          (if (fx<= e 0) s (fxor s (fxor (fxshl e 10) (fxand (fxshr u 13) 1023))))))))
+
+  ;; Store one raw CUDA half value, indexed by element instead of byte.
+  (def put-half! ((p i64) (i i64) (v f64) (half bool)) -> i64 !ffi
+    (let ((u (pack-half v half)) (off (fx* i 2)))
+      (ffi-write-u8 p off (fxand u 255))
+      (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+      p))
+
+  ;; Decode the exact values uploaded and downloaded by the original test.
+  (def get-half ((p i64) (i i64) (half bool)) -> f64 !ffi
+    (let ((h (ffi-read-u16 p (fx* i 2))))
+      (bc/bits-to-f32
+        (if (not half) (fxshl h 16)
+          (let ((s (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)))
+            (if (fx= e 0) s (fxor s (fxor (fxshl (fx+ e 112) 23) (fxshl (fxand h 1023) 13)))))))))
+
+  ;; Stable sigmoid, even for large negative arguments.
+  (def- sigmoid ((x f64)) -> f64 !ffi
+    (if (not (f64< x 0.0)) (f64/ 1.0 (f64+ 1.0 (c-exp (f64- 0.0 x))))
+      (f64/ (c-exp x) (f64+ 1.0 (c-exp x)))))
+
+  ;; Convert from stored precision before optional pre-normalization SiLU.
+  (def- xval ((x i64) (i i64) (half bool) (swish bool)) -> f64 !ffi
+    (let ((v (get-half x i half))) (if swish (f64* v (sigmoid v)) v)))
+
+  ;; Accumulate the row sum or centered sum of squares in the original order.
+  (def- moment ((x i64) (base i64) (j i64) (cols i64) (half bool) (swish bool) (center (? f64)) (sum f64)) -> f64 !ffi
+    (if (fx= j cols) sum
+      (let* ((v (xval x (fx+ base j) half swish))
+             (term (if (null center) v (let ((d (f64- v center))) (f64* d d)))))
+        (moment x base (fx+ j 1) cols half swish center (f64+ sum term)))))
+
+  ;; Epsilon is f64 in the reference, f32 only in the kernel arguments.
+  (def- norm ((x i64) (base i64) (cols i64) (half bool) (swish bool)) -> (pair f64 f64) !ffi
+    (let* ((n (f64 cols)) (mu (f64/ (moment x base 0 cols half swish nil 0.0) n))
+           (ss (moment x base 0 cols half swish mu 0.0)))
+      (cons mu (f64/ 1.0 (c-sqrt (f64+ (f64/ ss n) 1e-5))))))
+
+  ;; Store the forward affine-normalization oracle as consecutive doubles.
+  (def- fwd-row! ((x i64) (w i64) (b i64) (ref i64) (half bool) (base i64) (nrm (pair f64 f64)) (j i64) (cols i64)) -> i64 !ffi
+    (if (fx= j cols) ref
+      (let* ((i (fx+ base j)) (xh (f64* (f64- (xval x i half t) (car nrm)) (cdr nrm)))
+             (y (f64+ (f64* xh (get-half w j half)) (get-half b j half))))
+        (ffi-write-f64 ref (fx* 8 i) y)
+        (fwd-row! x w b ref half base nrm (fx+ j 1) cols))))
+
+  ;; Compute every row independently, preserving the reference's f64 output.
+  (def fwd! ((x i64) (w i64) (b i64) (ref i64) (half bool) (rows i64) (cols i64) (r i64)) -> i64 !ffi
+    (if (fx= r rows) ref
+      (let ((base (fx* r cols)))
+        (fwd-row! x w b ref half base (norm x base cols half t) 0 cols)
+        (fwd! x w b ref half rows cols (fx+ r 1)))))
+
+  ;; Sum g and g*xhat in the old row traversal order.
+  (def- grads ((dy i64) (x i64) (w i64) (half bool) (swish bool) (base i64) (nr (pair f64 f64))
+               (j i64) (cols i64) (a f64) (b f64)) -> (pair f64 f64) !ffi
+    (if (fx= j cols) (cons (f64/ a (f64 cols)) (f64/ b (f64 cols)))
+      (let* ((i (fx+ base j)) (xh (f64* (f64- (xval x i half swish) (car nr)) (cdr nr)))
+             (g (f64* (get-half dy i half) (get-half w j half))))
+        (grads dy x w half swish base nr (fx+ j 1) cols (f64+ a g) (f64+ b (f64* g xh))))))
+
+  ;; Accumulate dw/db by column; apply the SiLU derivative only on dx.
+  (def- bwd-row! ((ins (vec i64)) (out (vec i64)) (half bool) (swish bool) (base i64)
+                  (nr (pair f64 f64)) (g (pair f64 f64)) (j i64) (cols i64)) -> i64 !ffi
+    (if (fx= j cols) 0
+      (let* ((i (fx+ base j)) (dv (get-half (at ins 0) i half)) (xv (get-half (at ins 1) i half))
+             (xh (f64* (f64- (xval (at ins 1) i half swish) (car nr)) (cdr nr)))
+             (du (f64* (cdr nr) (f64- (f64* dv (get-half (at ins 2) j half)) (f64+ (car g) (f64* xh (cdr g))))))
+             (s (if swish (sigmoid xv) 0.0))
+             (dx (if swish (f64* du (f64* s (f64+ 1.0 (f64* xv (f64- 1.0 s))))) du))
+             (p (fx* 8 j)))
+        (ffi-write-f64 (at out 0) (fx* 8 i) dx)
+        (ffi-write-f64 (at out 1) p (f64+ (ffi-read-f64 (at out 1) p) (f64* dv xh)))
+        (ffi-write-f64 (at out 2) p (f64+ (ffi-read-f64 (at out 2) p) dv))
+        (bwd-row! ins out half swish base nr g (fx+ j 1) cols))))
+
+  ;; Run the backward f64 oracle over all rows, with no device dependency.
+  (def bwd! ((ins (vec i64)) (out (vec i64)) (half bool) (swish bool) (rows i64) (cols i64) (r i64)) -> i64 !ffi
+    (if (fx= r rows) 0
+      (let* ((base (fx* r cols)) (nr (norm (at ins 1) base cols half swish)))
+        (bwd-row! ins out half swish base nr (grads (at ins 0) (at ins 1) (at ins 2) half swish base nr 0 cols 0.0 0.0) 0 cols)
+        (bwd! ins out half swish rows cols (fx+ r 1)))))
+
+  ;; If aligned is false, inspect the leading guard as well as the trailing one.
+  (def canaries! ((label str) (p i64) (off i64) (n i64)) -> i64 !ffi
+    (if (and (or (fx= off 0) (fx= (ffi-read-u16 p 0) 23130))
+             (fx= (ffi-read-u16 p (fx* 2 (fx+ off n))) 42405)) 0
+      (error (cat label " output canary"))))
+
+  ;; Fold using the same ordered comparisons as the C maximum-error loops.
+  (def- max-error ((a f64) (b f64) (mx f64)) -> f64
+    (let* ((diff (f64- a b)) (abs (if (f64< diff 0.0) (f64- 0.0 diff) diff)))
+      (if (f64> abs mx) abs mx)))
+
+  ;; Compare each output against both references and save the mask-0 result.
+  (def errors! ((p i64) (ref i64) (alg i64) (half bool) (packed bool) (off i64) (n i64) (i i64)
+                (aligned bool) (er f64) (ea f64)) -> (pair f64 f64) !ffi
+    (if (fx= i n) (cons er ea)
+      (let* ((v (if packed (get-half p (fx+ off i) half) (ffi-read-f64 p (fx* 8 i)))) (bytes (fx* i 8)))
+        (if aligned (ffi-write-f64 alg bytes v) nil)
+        (errors! p ref alg half packed off n (fx+ i 1) aligned
+          (max-error v (ffi-read-f64 ref bytes) er) (max-error v (ffi-read-f64 alg bytes) ea)))))
+
+  ;; Sum the f32 device partials in split order into one f64 per column.
+  (def- sum-partials ((p i64) (cols i64) (j i64) (s i64) (sp i64) (acc f64)) -> f64 !ffi
+    (if (fx= s sp) acc
+      (sum-partials p cols j (fx+ s 1) sp (f64+ acc (ffi-read-f32 p (fx* 4 (fx+ (fx* s cols) j)))))))
+
+  ;; The reduction never consumes the post-output canary.
+  (def reduce-partials! ((p i64) (out i64) (cols i64) (sp i64) (j i64)) -> i64 !ffi
+    (if (fx= j cols) out
+      (progn (ffi-write-f64 out (fx* 8 j) (sum-partials p cols j 0 sp 0.0))
+             (reduce-partials! p out cols sp (fx+ j 1)))))
+
+  ;; The old parity test required BOTH maxima to be strictly below tolerance.
+  (def verify-errors! ((label str) (errs (pair f64 f64)) (tol f64)) -> i64
+    (if (and (f64< (car errs) tol) (f64< (cdr errs) tol)) 0
+      (error (cat label " err=" (str (car errs)) " vs_aligned=" (str (cdr errs)) " tol=" (str tol))))))
