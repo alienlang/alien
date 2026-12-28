@@ -1,8 +1,8 @@
 ;;; lib/image_ops.aln -- Pure pixel-buffer operations for image (conversions, crop, resize, f32 normalize, orientation)
-;;; Internal shard imported by image and jpeg_color; compiles with --caps none --strict-types.
+;;; Internal shard imported by image, jpeg_color, and jpeg_color_r5; compiles with --caps none --strict-types.
 
 (module image_ops
-  (export max-u8-vec-bytes chunk-target-bytes
+  (export max-u8-vec-bytes chunk-target-bytes imin
           row-u8-ref read-sample write-sample
           alloc-image-storage freeze-u8-local
           convert-depth-16-to-8 convert-depth-8-to-16
@@ -30,7 +30,7 @@
     v)
 
   ;; Smaller of two fixnums.
-  (def- imin ((a i64) (b i64)) -> i64
+  (def imin ((a i64) (b i64)) -> i64
     (if (fx< a b) a b))
 
   ;; Larger of two fixnums.

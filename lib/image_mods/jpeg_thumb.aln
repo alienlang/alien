@@ -16,6 +16,8 @@
   (import jpeg_thumb_geom :as jtg)
   (import jpeg_idct :as idct)
   (import jpeg_color :as jcol)
+  (import jpeg_color_r5 :as jcr5)
+  (import jpeg_color_prog :as jcpp)
 
   ;; Output of a scaled baseline scan: next stream offset, pending marker byte, and 4 packed planes.
   (struct ScaledScanOut (pos i64) (mk i64) (planes (vec i32-vec)))
@@ -1010,7 +1012,7 @@
                   ((res/Ok rw2) (verify-eoi data n (fx+ pos slen) 0 rw2 lenient)))))))
         ((fx>= pos n) (if lenient (res/Ok (cons t rw)) (jt-err "jpeg: truncated stream (missing EOI marker)")))
         ((fx<= rw 0) (jt-err "jpeg: work budget exceeded"))
-        (t (bind ((p1 i64) (m1 i64)) (scan-to-rst-loop data (jcol/prog-budget-end n pos rw) pos 0)
+        (t (bind ((p1 i64) (m1 i64)) (scan-to-rst-loop data (jcpp/prog-budget-end n pos rw) pos 0)
              (verify-eoi data n p1 m1 (fx- rw (fx- p1 pos)) lenient))))))
 
   ;; Assembles final Image from scaled planes and geometry table.
@@ -1198,7 +1200,7 @@
            ((res/Err e) (jt-err e))
            ((res/Ok pp)
             (let* ((cost (prog-render-cost pp eff-s 0 out)) (rw0 (jpg/jpegprogparsed-rem-work pp)) (rw1 (fx- rw0 cost))
-                   (rw2 (fx- rw1 (fx+ cost (fx* 2 (scans-price (jpg/jpegprogparsed-scans pp) 0))))) (native (or whole (jcol/prog-ac-r5-hw-ok?))))
+                   (rw2 (fx- rw1 (fx+ cost (fx* 2 (scans-price (jpg/jpegprogparsed-scans pp) 0))))) (native (or whole (jcr5/prog-ac-r5-hw-ok?))))
               (cond
                 ((fx= (jpg/jpegprogparsed-stop pp) 2) (decode-prog-scaled data lay eff-s lim rw0 lenient t))
                 ((fx< rw1 0) (jt-err "jpeg: work budget exceeded"))
@@ -1542,8 +1544,8 @@
                  (qy (vec-ref qts (i64-vec-ref cqt 0))) (qc (vec-ref qts q1))
                  (w (jpg/jpegheader-w hdr)) (h (jpg/jpegheader-h hdr)))
             (match (if (fx= h0 2)
-                     (jcol/decode-420-scaled-r5-direct data sos full-n w h eff-s max-bytes dc0 ac0 dc1 ac1 qy qc)
-                     (jcol/decode-444-scaled-r5-direct data sos full-n w h eff-s max-bytes dc0 ac0 dc1 ac1 qy qc))
+                     (jcr5/decode-420-scaled-r5-direct data sos full-n w h eff-s max-bytes dc0 ac0 dc1 ac1 qy qc)
+                     (jcr5/decode-444-scaled-r5-direct data sos full-n w h eff-s max-bytes dc0 ac0 dc1 ac1 qy qc))
               ((res/Err e) (jt-err e))
               ((res/Ok pr) (res/Ok (cons (car pr) (fx+ (cdr pr) (jpg/jpeg-marker-work)))))))))))
 
@@ -1582,7 +1584,7 @@
                (jt-err "jpeg: work budget exceeded")
                (let* ((full-n (len data)) (sos (jpg/jpegheader-sos-pos hdr))
                       (rw0 (fx- rw1 scan-cost))
-                      (scan-end (jcol/prog-budget-end full-n sos rw0))
+                      (scan-end (jcpp/prog-budget-end full-n sos rw0))
                       (tot-blks (if (fx= nf 1)
                                   (fx* (i64-vec-ref (jpg/jpegheader-comp-cbw hdr) 0)
                                        (i64-vec-ref (jpg/jpegheader-comp-cbh hdr) 0))

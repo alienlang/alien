@@ -177,7 +177,8 @@
 ;;;   dw_codec Nimble jagged-CSR codec + 500-mutant fuzz, radix_sort @opt-hot/suite/error checks, and Gate S PTX structure/ptxas.
 ;;;   png      png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), bomb/fixture scale gate,
 ;;;            and png_checked RFC 2083 anti-CVE conformance (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact).
-;;;   jpeg     jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
+;;;   jpeg     jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), bomb/fixture scale gate,
+;;;            and dual-target @opt-hot fallback gates verifying each named hot loop in the jpeg_color shards.
 ;;;   image    image zero-caps strict compile, pure Image/resize/normalize/PNM suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   gif      gif, webp_lossless, bmp and image_pnm (P1-P6): zero-caps strict compiles of all 13 codec modules,
 ;;;            pure conformance suite (tests/stdlib/media/gif_webp_test.aln: GIF87a/89a interlaced/4-disposal/delta/quantizer, VP8L all 4 transforms +
@@ -664,6 +665,48 @@
 ;; Runs strict zero-caps -O2 --opt-notes --fail-on-opt-fallback on module file for both x86-64-linux and aarch64-linux.
 (def- run-opt-fallback-dual ((repo-dir str) (alien str) (label str) (file str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (run-opt-fallback-dual-fn repo-dir alien label file nil tally))
+
+;; True when target_status in an --opt-notes --json report out lists exact qualified function name as active.
+(def- opt-hot-fn-active? ((out str) (name str)) -> bool
+  (let ((ts (s/split-str out "\"target_status\":[")))
+    (if (null (cdr ts))
+      nil
+      (let* ((body (car (cdr ts)))
+             (pat (cat "\"function\":\"" name "\","))
+             (parts (s/split-str body pat)))
+        (if (null (cdr parts))
+          nil
+          (let ((entry (car (s/split-str (car (cdr parts)) "}"))))
+            (not (null (cdr (s/split-str entry "\"status\":\"active\""))))))))))
+
+;; Returns the subset of expected qualified @opt-hot function names missing or non-active in report out.
+(def- opt-hot-missing ((out str) (names (list str))) -> (list str)
+  (if (null names)
+    nil
+    (let ((rest (opt-hot-missing out (cdr names))))
+      (if (opt-hot-fn-active? out (car names)) rest (cons (car names) rest)))))
+
+;; Runs the zero-caps -O2 --fail-on-opt-fallback gate on one target and also fails unless every named module/fn
+;; @opt-hot loop is present and active in target_status, so swapping files or moving markers cannot bypass the gate.
+(def- run-opt-hot-names ((repo-dir str) (alien str) (label str) (file str) (target str) (names (list str))
+                         (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((res (sh/exec-in-dir repo-dir nil
+                (list alien "-O2" "--target" target "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json"
+                      "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file) ""))
+         (miss (opt-hot-missing (at res 1) names))
+         (desc (cat label " " target " -O2 --opt-notes --fail-on-opt-fallback (" (str (len names)) " named @opt-hot)")))
+    (if (and (fx= (at res 0) 0) (not (null miss)))
+      (progn
+        (print (cat "[FAIL] " desc ": missing active @opt-hot in " file ": " (str miss)))
+        (cons (car tally) (fx+ (cdr tally) 1)))
+      (check-exec-result desc res nil nil tally))))
+
+;; Runs run-opt-hot-names on file for both x86-64-linux and aarch64-linux.
+(def- run-opt-fallback-dual-names ((repo-dir str) (alien str) (label str) (file str) (names (list str))
+                                   (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (->> tally
+    (run-opt-hot-names repo-dir alien label file "x86-64-linux" names)
+    (run-opt-hot-names repo-dir alien label file "aarch64-linux" names)))
 
 ;; Runs dual-target -O2 --opt-notes --fail-on-opt-fallback checking BOTH module @opt-hot targets (JSON marker) AND pinned --opt-notes-fn targets.
 (def- run-opt-fallback-dual-pinned ((repo-dir str) (alien str) (label str) (file str) (x64-fns str) (a64-fns str)
@@ -5514,7 +5557,15 @@
       (rat run-pure-a64 "jpeg" "tests/stdlib/media/jpeg_test.aln")
       (ra run-modes "image_scale JPEG fixtures (incl. 256x256 prog 4:2:0), DRI/H3 gates" "tests/stdlib/media/image_scale_test.aln"
         ("--strict-types" "--caps" "io,fs" "--args" "(\"jpeg\")") "JPEG_SCALE_OK" (o2))
-      (ra run-opt-fallback-dual "jpeg_color" "lib/image_mods/jpeg_color.aln") (ra run-opt-fallback-dual "jpeg_thumb" "lib/image_mods/jpeg_thumb.aln")))
+      (ra run-opt-fallback-dual-names "jpeg_color" "lib/image_mods/jpeg_color.aln"
+        ("jpeg_color/render-ycc-420-r4-loop" "jpeg_color/render-ycc-h-r5-loop" "jpeg_color/row-gray-u8"))
+      (ra run-opt-fallback-dual-names "jpeg_color_r5" "lib/image_mods/jpeg_color_r5.aln"
+        ("jpeg_color_r5/jdec-420-r5-rows" "jpeg_color_r5/jdec-420-scaled-r5-rows"
+              "jpeg_color_r5/prog-dc-row!" "jpeg_color_r5/prog-render-420-scaled-loop!"))
+      (ra run-opt-fallback-dual-names "jpeg_color_prog" "lib/image_mods/jpeg_color_prog.aln"
+        ("jpeg_color_prog/prog-copy-dc-loop!" "jpeg_color_prog/prog-scatter-dc-loop!"
+              "jpeg_color_prog/prog-skip-ac-loop"))
+      (ra run-opt-fallback-dual "jpeg_thumb" "lib/image_mods/jpeg_thumb.aln")))
     (sec (list "jpeg" "jpeg_checked") '((rat run-checked-codec "jpeg_checked" "tests/stdlib/media/jpeg_checked_test.aln"
                                           "JPEG_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section image: zero-caps strict compile of image, pure suite across all modes and AArch64, plus resize/normalize scale gate.

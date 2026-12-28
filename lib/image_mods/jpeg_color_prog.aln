@@ -1,0 +1,116 @@
+;;; lib/image_mods/jpeg_color_prog.aln -- Progressive scan helpers: work-budget bounds, AC skip framing, and DC plane transfers
+;;; Internal shard imported by jpeg, jpeg_color, jpeg_scan, and jpeg_thumb; compiles with --caps none --strict-types.
+
+(module jpeg_color_prog
+  (export prog-dc-scatter-r5!
+          prog-budget-end find-ff-in prog-skip-ac prog-skip-ac-count
+          prog-scatter-dc! prog-copy-dc!)
+
+  ;; Scatters n s16 DCs from dc_buf[src-off..] into !u8-vec coef plane u[0, 128, 256, ...] via flt=19 mode=4.
+  (def prog-dc-scatter-r5! ((u !u8-vec) (dc-buf u8-vec) (src-off i64) (n i64) (refine bool)) -> !u8-vec
+    (u8-vec-png-unfilter-row 19 4 u 0 dc-buf src-off dc-buf (if refine 1 0) n))
+
+  ;; Bounds entropy/restart searches by remaining byte work without overflowing even for maximum fixnum budgets.
+  (def prog-budget-end ((n i64) (pos i64) (rw i64)) -> i64
+    (cond ((or (fx< n 0) (fx< pos 0) (fx> pos n)) -1)
+      ((and (fx>= rw 0) (fx< rw (fx- n pos))) (fx+ pos rw)) (t n)))
+
+  ;; Scans data[pos..stop) for byte 255 using SIMD bytes-find-byte when unbounded and 4-byte SWAR when bounded.
+  (def find-ff-in ((data str) (pos i64) (stop i64)) -> i64
+    (cond
+      ((fx>= pos stop) -1)
+      ((fx= stop (len data)) (bytes-find-byte data pos 255))
+      ((and (fx<= (fx+ pos 4) stop)
+            (let ((w (bytes-u32-at data pos)))
+              (fx= (fxand (fxand (fx- (fxxor w 4294967295) 16843009) w) 2155905152) 0)))
+       (find-ff-in data (fx+ pos 4) stop))
+      ((fx= (byte data pos) 255) pos)
+      (t (find-ff-in data (fx+ pos 1) stop))))
+
+  ;; Finds the marker code after an FF run, staying inside the paid window.
+  (def- prog-skip-ac-fill ((data str) (pos i64) (limit i64)) -> i64
+    (cond
+      ((fx>= pos limit) pos)
+      ((and (fx>= (fx- limit pos) 4) (fx= (bytes-u32-at data pos) 4294967295))
+       (prog-skip-ac-fill data (fx+ pos 4) limit))
+      ((fx= (byte data pos) 255) (prog-skip-ac-fill data (fx+ pos 1) limit))
+      (t pos)))
+
+  ;; On a framing error, reserve the rest of the file without losing work already spent.
+  (def- prog-skip-ac-error ((n i64) (pos i64) (rw i64)) -> (values i64 i64)
+    (values -1
+      (cond
+        ((fx< rw 0) -1)
+        ((fx> rw (fx- n pos)) (fx- rw (fx- n pos)))
+        (t 0))))
+
+  ;; Skips unused AC symbols without Huffman validation, checking framing and exact restart count in bounded spans.
+  ;; @opt-hot Returns the marker prefix unconsumed, -1 for bad framing/truncation, or -3 for exhausted work, plus work left.
+  (def- prog-skip-ac-loop ((data str) (n i64) (pos i64) (dri i64) (rst i64) (seen bool) (rw i64) (need i64)) -> (values i64 i64)
+    (if (or (fx< pos 0) (fx< n pos) (fx> n (len data)) (fx< dri 0) (fx> dri 65535) (fx< rst 0) (fx> rst 7))
+      (values -1 0)
+      (let* ((limit (prog-budget-end n pos rw))
+             (ff (find-ff-in data pos limit))
+             (code (if (fx< ff 0) limit (prog-skip-ac-fill data (fx+ ff 1) limit))))
+        (if (fx>= code limit)
+          (if (fx< limit n) (values -3 0) (prog-skip-ac-error n pos rw))
+          (let* ((mk (byte data code))
+                 (next (fx+ code 1))
+                 (rw1 (if (fx>= rw 0) (fx- rw (fx- next pos)) -1))
+                 (had (or seen (fx> ff pos))))
+            (cond
+              ;; Stuffing adds a framing iteration even though the entropy is discarded.
+              ((fx= mk 0)
+               (let ((left (fx- rw1 16)))
+                 (if (and (fx>= rw 0) (fx< left 0)) (values -3 0)
+                   (prog-skip-ac-loop data n next dri rst t (if (fx>= rw 0) left -1) need))))
+              ((and (fx>= mk 208) (fx<= mk 215))
+               (let ((left (if (fx>= rw 0) (fx- rw1 16) -1)))
+                 (cond
+                   ((and (fx>= rw 0) (fx< left 0)) (values -3 0))
+                   ((or (fx= dri 0) (fx= need 0) (not (fx= mk (fx+ 208 rst))) (not had)) (prog-skip-ac-error n next left))
+                   (t (prog-skip-ac-loop data n next dri (fxand (fx+ rst 1) 7) nil left (if (fx> need 0) (fx- need 1) -1))))))
+              ((or (not had) (fx> need 0)
+                   (not (or (fx= mk 217) (fx= mk 218) (fx= mk 196) (fx= mk 219) (fx= mk 221)
+                            (and (fx>= mk 224) (fx<= mk 239)) (fx= mk 254)))) (prog-skip-ac-error n next rw1))
+              (t (values (fx- code 1) (if (fx>= rw 0) (fx+ rw1 2) -1)))))))))
+
+  ;; Framing-only skip for direct callers that do not know the scan's block count; entropy symbols are discarded.
+  (def prog-skip-ac ((data str) (n i64) (pos i64) (dri i64) (rst i64) (seen bool) (rw i64)) -> (values i64 i64)
+    (prog-skip-ac-loop data n pos dri rst seen rw -1))
+
+  ;; Validates the exact number and order of restart markers while discarding an unused AC scan.
+  (def prog-skip-ac-count ((data str) (n i64) (pos i64) (dri i64) (rw i64) (nblks i64)) -> (values i64 i64)
+    (if (or (fx< nblks 1) (fx> nblks 16777216) (fx< dri 0) (fx> dri 65535)) (values -1 0)
+      (prog-skip-ac-loop data n pos dri 0 nil rw (if (fx> dri 0) (fx/ (fx- nblks 1) dri) 0))))
+
+  ;; @opt-hot Stores first-pass or refinement DC values into 2-byte (sh=1) or 128-byte (sh=7) blocks via u16 loads/stores.
+  (def- prog-scatter-dc-loop! ((dc i32-vec) (coef !u8-vec) (i i64) (n i64) (refine bool) (sh i64)) -> !u8-vec
+    (if (fx>= i n) coef
+      (let* ((o (fxshl i sh)) (dv (i32-vec-ref dc i))
+             (v (fxand (if refine (fxor (u8-vec-u16-at coef o) dv) dv) 65535)))
+        (prog-scatter-dc-loop! dc (u8-vec-set-u16 coef o v) (fx+ i 1) n refine sh))))
+
+  ;; Rejects invalid scatter ranges without mutation; valid calls preserve exact signed DC and OR refinement.
+  (def prog-scatter-dc! ((dc i32-vec) (coef !u8-vec) (i i64) (n i64) (refine bool) (stride i64)) -> !u8-vec
+    (let ((sh (cond ((fx= stride 2) 1) ((fx= stride 128) 7) (t 0))))
+      (if (or (fx= sh 0) (fx< i 0) (fx< n i) (fx> n (len dc)) (fx> n (fxshr (len coef) sh))) coef
+        (prog-scatter-dc-loop! dc coef i n refine sh))))
+
+  ;; @opt-hot Transfers native DC output into compact planes via u16 loads/stores (bulk u8-vec-copy when non-refine).
+  (def- prog-copy-dc-loop! ((coef !u8-vec) (dc &u8-vec) (src i64) (i i64) (n i64) (refine bool)) -> !u8-vec
+    (if (fx>= i n) coef
+      (let* ((o (fxshl i 1))
+             (v (u8-vec-u16-at dc (fx+ src o)))
+             (nv (if refine (fxor v (u8-vec-u16-at coef o)) v)))
+        (prog-copy-dc-loop! (u8-vec-set-u16 coef o nv) dc src (fx+ i 1) n refine))))
+
+  ;; Bounds-checks compact native DC transfers before mutation, including offsets and partial trailing lanes.
+  (def prog-copy-dc! ((coef !u8-vec) (dc &u8-vec) (src i64) (i i64) (n i64) (refine bool)) -> !u8-vec
+    (cond
+      ((or (fx< i 0) (fx< n i) (fx< src 0) (fx> src (len dc))
+           (fx> n (fxshr (fx- (len dc) src) 1)) (fx> n (fxshr (len coef) 1)))
+       coef)
+      ((and (not refine) (fx< i n))
+       (u8-vec-copy coef (fxshl i 1) dc (fx+ src (fxshl i 1)) (fxshl (fx- n i) 1)))
+      (t (prog-copy-dc-loop! coef dc src i n refine)))))
