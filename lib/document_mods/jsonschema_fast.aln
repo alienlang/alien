@@ -14,11 +14,8 @@
   (import jsonschema_dfa :as pd)
   (import jsonschema_format :as fmt)
 
-  ;; Typed string-keyed map lookup lowering to inline 1-level HAMT probe.
-  (def- smg ((m (map str jp/JVal)) (k str)) -> (? jp/JVal) (get m k))
-
-  ;; Typed map length helper.
-  (def- sml ((m (map str jp/JVal))) -> i64 (map-len m))
+  ;; Inline 1-level HAMT probe. Generic because a jp/JVal result adds an ADT check that every caller's match repeats.
+  (def- (smg v) ((m (map str v)) (k str)) -> (? v) (get m k))
 
   ;; Pointer-equality short-circuit string comparison.
   (def- str-same? ((a str) (b str)) -> bool (or (eq a b) (equal a b)))
@@ -294,13 +291,16 @@
             (else 1))))))
 
   ;; Compact single-match inline dispatch with direct tag-16 SWAR3, zero-frame bv-str-leaf, and 2-cmp Tag-6 JInt fast paths.
+  ;; Tags below 15 go straight to bv-str-slow, which decides tag 2 identically because a tag-2 plan never has mask == 0.
   (defmacro bv-chk (kp x)
     `(let ((kp# ,kp) (x# ,x))
        (match x#
          ((jp/JStr xs#)
-          (if (fx= (sc/fplan-tag kp#) 16)
-            (bv-swar3 kp# xs#)
-            (let ((r# (bv-str-leaf kp# xs#))) (if (fx= r# 2) (bv-str-slow kp# xs#) r#))))
+          (let ((tg# (sc/fplan-tag kp#)))
+            (cond
+              ((fx= tg# 16) (bv-swar3 kp# xs#))
+              ((fx< tg# 15) (bv-str-slow kp# xs#))
+              (t (let ((r# (bv-str-leaf kp# xs#))) (if (fx= r# 2) (bv-str-slow kp# xs#) r#))))))
          ((jp/JInt xi#)
           (if (and (fx= (sc/fplan-tag kp#) 6) (fx= (sc/fplan-b kp#) 0) (not (fx= (fxand (sc/fplan-mask kp#) 12) 0)))
             (if (or (fx< xi# (sc/fplan-d kp#)) (fx> xi# (sc/fplan-e kp#))) 0 1)
@@ -321,7 +321,7 @@
     (let ((mask (sc/fplan-mask p)))
       (if (and (not (fx= mask 0)) (fx= (fxand mask 64) 0))
         0
-        (let* ((ml (sml m)) (pd (sc/fplan-d p)) (rcnt (fxand pd 255)) (nn (fxshr pd 8)))
+        (let* ((ml (map-len m)) (pd (sc/fplan-d p)) (rcnt (fxand pd 255)) (nn (fxshr pd 8)))
           (cond
             ((fx< ml rcnt) 0)
             ((fx>= ml 65535) -1)
@@ -336,7 +336,7 @@
     (case (sc/fplan-tag p)
       ((7) (match v ((jp/JObj m) (bv-obj p m)) (_ (bv-mask-ok p v))))
       ((8) (match v ((jp/JArr xs) (bv-arr p xs)) (_ (bv-mask-ok p v))))
-      ((14) (match v ((jp/JObj m) (if (fx>= (sml m) 65535) -1 (bv-disc p m))) (_ 0)))
+      ((14) (match v ((jp/JObj m) (if (fx>= (map-len m) 65535) -1 (bv-disc p m))) (_ 0)))
       ((12) (bv-val (at (sc/fplan-kids p) 0) v))
       ((2 3 15 16 17 18) (bv-mask-ok p v))
       ((1) 1)
@@ -414,7 +414,7 @@
         1
         (match (at xs i)
           ((jp/JObj m)
-            (let* ((ml (sml m))
+            (let* ((ml (map-len m))
                    (ipd (sc/fplan-d ip))
                    (rcnt (fxand ipd 255)))
               (cond
@@ -452,7 +452,7 @@
         1
         (match (at xs i)
           ((jp/JObj m)
-           (let ((ml (sml m)) (rcnt (fxand (fxshr info 24) 255)))
+           (let ((ml (map-len m)) (rcnt (fxand (fxshr info 24) 255)))
              (cond
                ((fx< ml rcnt) 0)
                ((fx>= ml 65535) -1)
@@ -565,23 +565,4 @@
     (case (sc/fplan-tag p)
       ((7) (match v ((jp/JObj m) (bv-obj p m)) (_ (if (fx= (sc/fplan-mask p) 64) 0 (bv-mask-ok p v)))))
       ((8) (match v ((jp/JArr xs) (bv-arr p xs)) (_ (if (fx= (sc/fplan-mask p) 32) 0 (bv-mask-ok p v)))))
-      ((6)
-       (match v
-         ((jp/JInt xi)
-          (if (and (fx= (sc/fplan-b p) 0) (not (fx= (fxand (sc/fplan-mask p) 12) 0)))
-            (if (or (fx< xi (sc/fplan-d p)) (fx> xi (sc/fplan-e p))) 0 1)
-            (bv-int-slow p v xi)))
-         (_ (bv-val p v))))
-      ((5) (match v ((jp/JStr s) (let ((xn (string-length s))) (if (fx> xn 4095) -1 (bv-enum-ph p s xn)))) (_ 0)))
-      ((4)
-       (let ((m (sc/fplan-mask p)))
-         (if (and (not (fx= m 0)) (fx= (fxand m 16) 0))
-           0
-           (match v
-             ((jp/JStr s)
-              (cond
-                ((fx> (string-length s) 4095) -1)
-                ((str-same? s (sc/fplan-s0 p)) 1)
-                (t 0)))
-             (_ 0)))))
       (else (bv-val p v)))))
