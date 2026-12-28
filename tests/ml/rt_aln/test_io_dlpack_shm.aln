@@ -3,6 +3,7 @@
 (import io.path_guard :as pg)
 (import io.dlpack :as dl)
 (import io.shm :as shm)
+(import str :as s)
 
 (extern-c t-mkdtemp "mkdtemp" ((name c-ptr)) -> c-ptr)
 (extern-c t-open "open" ((name c-str) (flags i32) (mode u32)) -> i32)
@@ -44,6 +45,23 @@
       (let ((name (ffi-read-str p n)))
         (ffi-free-buf p (fx+ n 1))
         name))))
+
+;; Check that all byte values obey the lexical control-byte rule, including delimiters and non-ASCII.
+(def- path-bytes! ((b i64)) -> bool
+  (if (fx= b 256) t
+    (progn
+      (check! (equal (pg/path-validate (cat "a/" (bytes-byte b) "/f"))
+                     (and (fx>= b 32) (not (fx= b 127)))) "lexical byte rule")
+      (path-bytes! (fx+ b 1)))))
+
+;; Cover component and path limits without reaching filesystem filename limits.
+(def- path-limits! () -> bool
+  (let* ((c (s/repeat "a" 255)) (prefix (s/repeat (cat c "/") 15)) (limit (cat prefix c)))
+    (check! (and (pg/path-validate c) (pg/path-validate (cat c "/file"))
+                 (not (pg/path-validate (cat c "a"))) (not (pg/path-validate (cat c "a/file")))
+                 (pg/path-validate limit) (not (pg/path-validate (cat "//" (sub limit 1 (len limit)))))
+                 (pg/path-validate ".../file") (not (pg/path-validate "dir//../file"))
+                 (not (pg/path-validate "dir/.")) (not (pg/path-validate "dir/"))) "lexical path limits")))
 
 ;; Check both lexical rejection and the actual descriptor walk, including replacement races.
 (def- path-cases! ((root str)) -> bool !ffi
@@ -343,8 +361,10 @@
          (reg (shm/register-shm-verbs! (dl/register-dlpack-verbs! (rt/verb-registry-new))))
          (out (xa-try (lambda ()
            (check! (= (length (rt/verb-names reg)) 9) "all nine verbs registered")
+           (path-bytes! 0)
+           (path-limits!)
            (path-cases! root)
-           (print "PASS path guard: traversal, NUL, confinement, symlinks, file types, exclusive temp")
+           (print "PASS path guard: byte and component limits, traversal, confinement, symlinks, file types, exclusive temp")
            (err! (rt/verb-dispatch reg st "DLPACK_IMPORT" (list "999999")) "ERR_NOT_FOUND" "reject unknown DLPack ID")
            (err! (rt/verb-dispatch reg st "DLPACK_EXPORT" (list "1" "2.0")) "ERR_INVALID_ARG" "reject unsupported DLPack version")
            (dl-suite! reg st (list (cons (rt/DT-F32) 2) (cons (rt/DT-F64) 2) (cons (rt/DT-I64) 0)

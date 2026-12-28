@@ -24,23 +24,25 @@
   ;; A stage owns both descriptors until publication or discard, either of which consumes it.
   (struct PathTemp (ref PathRef) (fd i64) (leaf str))
 
-  ;; Check every byte before splitting components or converting to a libc string.
-  (def- clean-bytes? ((path str) (i i64)) -> bool
-    (or (fx= i (len path))
-        (let ((b (byte path i)))
-          (and (fx>= b 32) (not (fx= b 127)) (clean-bytes? path (fx+ i 1))))))
+  ;; Reject overlong and parent components directly in their source span.
+  (def- component-ok? ((path str) (lo i64) (hi i64)) -> bool
+    (let ((width (fx- hi lo)))
+      (and (fx<= width 255) (not (and (fx= width 2) (string-eq-at path lo ".."))))))
 
-  ;; Reject dangerous components before any libc string conversion.
-  (def- components-ok? ((parts (list str))) -> bool
-    (or (null parts)
-        (let ((p (car parts)))
-          (and (not (equal p "..")) (fx<= (len p) 255) (components-ok? (cdr parts))))))
+  ;; Validate bytes and component boundaries in one pass, before any libc string conversion.
+  (def- lexical-bytes? ((path str) (lo i64) (i i64) (n i64)) -> bool
+    (if (fx= i n)
+      (component-ok? path lo i)
+      (let ((b (byte path i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127)) nil)
+          ((fx= b 47) (and (component-ok? path lo i) (lexical-bytes? path (fx+ i 1) (fx+ i 1) n)))
+          (t (lexical-bytes? path lo (fx+ i 1) n))))))
 
   ;; Both root and candidate paths use the same byte and component limits.
   (def- lexical? ((path str)) -> bool
-    (and (fx> (len path) 0) (fx< (len path) 4096)
-         (clean-bytes? path 0)
-         (components-ok? (s/split-char path 47))))
+    (let ((n (len path)))
+      (and (fx> n 0) (fx< n 4096) (lexical-bytes? path 0 0 n))))
 
   ;; Unlike a root, a candidate must end with an unambiguous file name.
   (def path-validate ((path str)) -> bool
