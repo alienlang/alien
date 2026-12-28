@@ -53,7 +53,6 @@
 (def- w-hash () -> int !ffi (s-hash))
 (def- w-xrun ((u int) (s int)) -> i64 !ffi (s-xrun u s))
 (def- w-fr ((u int) (s int)) -> int !ffi (s-fr u s))
-(def- w-pair-close ((u int) (s int)) -> i64 !ffi (s-pair-close u s))
 (def- w-ok4 ((s int) (b i64) (c int) (d i64)) -> i64 !ffi (s-ok4 s b c d))
 (def- w-bs ((s int) (b i64) (c int) (d i64)) -> i64 !ffi (s-bs s b c d))
 (def- w-pi ((s int) (a int) (b int) (n i64)) -> i64 !ffi (s-pi s a b n))
@@ -73,6 +72,16 @@
 ;; Mock AAudio capture read over the driver's mock block.
 (def- mock-aa-read ((u int) (s int) (d int) (n i64)) -> i64 !ffi
   (s-read u u s d n))
+
+;; Record each pair close in call order in the log (i32 count at 0, stream to fail at 8, streams at 16..40).
+;; The Typed Alien-S leaf still owns the count, so the driver also sees a close the log cannot hold.
+(def- w-pair-close ((u int) (s int)) -> i64 !ffi
+  (if (= u 0)
+    -895
+    (let ((n (ffi-read-i32 u 0)))
+      (if (and (fx>= n 0) (fx< n 4)) (ffi-write-ptr u (fx+ 16 (fx* n 8)) s))
+      (s-pair-close u s)
+      (if (and (not (= (ffi-read-ptr u 8) 0)) (= s (ffi-read-ptr u 8))) -895 0))))
 
 ;; One sine sample, with each C float step rounded through the destination word:
 ;; 0.25f * sinf(0.1f * (float)(seq + i)).
@@ -203,6 +212,7 @@
          (progn
            (slot c 36 enter)
            (slot c 37 leave)
+           (slot c 38 inside)
            (call-c-fn (c-fn () -> void) enter)
            (let ((active (call-c-fn (c-fn () -> i32) inside)))
              (call-c-fn (c-fn () -> void) leave)
@@ -219,7 +229,7 @@
 
 ;; Build and publish the two vtables and optional interposer hooks on the driver thread.
 (def dup-setup ((interpose i64)) -> i64 !ffi
-  (let ((c (c-calloc 1 304)))
+  (let ((c (c-calloc 1 312)))
     (if (and (not (= c 0)) (or (fx= interpose 0) (setup-rt c)))
       (progn
         (build-spy c)
@@ -237,6 +247,16 @@
   (let ((fn (ffi-read-ptr (ab-ctx-get) (if (fx= enter 0) 296 288))))
     (if (not (= fn 0)) (call-c-fn (c-fn () -> void) fn))
     0))
+
+;; Report whether the interposer thinks a callback is active, or -1 without the preload.
+;; The driver compares it around a callback, so legs without the preload need a value of their own.
+(def dup-rt-inside () -> i64 !ffi
+  (let ((fn (ffi-read-ptr (ab-ctx-get) 304)))
+    (if (= fn 0) -1 (call-c-fn (c-fn () -> i32) fn))))
+
+;; Acquire load of the callback gate word at offset 0 of a duplex context.
+(def dup-gate-word ((c int)) -> i64 !ffi
+  (ab-ld32-acq c))
 
 ;; Packing fixture callbacks report hostile u32 channel counts verbatim.
 (def- pack-65539 () -> i64 65539)
@@ -380,6 +400,8 @@
 
 (export-c "dup_setup" dup-setup ((interpose i32)) -> i32)
 (export-c "dup_rt_scope" dup-rt-scope ((enter i32)) -> void)
+(export-c "dup_rt_inside" dup-rt-inside () -> i32)
+(export-c "dup_gate_word" dup-gate-word ((c c-ptr)) -> u32)
 (export-c "dup_pack_vt" dup-pack-vt ((v c-ptr) (k i32)) -> void)
 (export-c "dup_pack_fn" dup-pack-fn ((k i32)) -> c-ptr)
 (export-c "dup_get_vt" dup-get-vt ((is-w9 i32)) -> c-ptr)

@@ -9,6 +9,9 @@
 ;;;      AAudio leaf's counter adds are checked by the two-thread race in
 ;;;      android/aaudio_duplex_leaf_s_test.aln;
 ;;;   5. Android NDK API-29 cross-compile check (`aarch64-linux-android29-clang -Wall -Wextra -Werror`).
+;;; This runner holds no C source text of its own. Clang gets the real headers through `-include` on
+;;; `/dev/null` for layout, signature and macro checks, and the linker gets the real C shims plus the
+;;; W9 kernel that the Alien C11 emitter generates, never a hand-written test string.
 (import audio_rt_host_helpers :only (compile-aa-duplex-leaf))
 (import result :as res)
 (import sh :as sh)
@@ -114,7 +117,8 @@
       (list (cons "[sizeof" 384) (cons "cap_frames" 8) (cons "chans" 12)
             (cons "mask" 16) (cons "wr_idx" 128) (cons "rd_idx" 256)))
     (cons "shim_stats"
-      (list (cons "[sizeof" 96) (cons "frames_rendered" 72)
+      (list (cons "[sizeof" 96) (cons "callbacks_admitted" 0)
+            (cons "callbacks_rejected_held" 24) (cons "frames_rendered" 72)
             (cons "min_callback_frames" 88) (cons "max_callback_frames" 92)))
     (cons "ca_duplex_stats"
       (list (cons "[sizeof" 48) (cons "ts_discontinuities" 24)
@@ -129,7 +133,9 @@
             (cons "discarded_resync_frames" 56) (cons "resync_events" 64)
             (cons "xrun_delta_sum" 72) (cons "far_end_underflows" 80)
             (cons "send_drops" 88) (cons "capture_read_errors" 104)))
-    (cons "aa_duplex_ctx" (list (cons "[sizeof" 400) (cons "teardown_req" 12) (cons "gate" 0)))
+    (cons "aa_duplex_ctx"
+      (list (cons "[sizeof" 400) (cons "teardown_req" 12) (cons "gate" 0)
+            (cons "gate.word" 0) (cons "h_max" 16)))
     (cons "aa_duplex_manager"
       (list (cons "[sizeof" 336) (cons "ops.user" 0) (cons "ops.stop_and_close_stream" 24)
             (cons "prod_gate" 64) (cons "active_ctx" 280) (cons "active_ctx_owned" 288)
@@ -269,7 +275,8 @@
       (cat "p##_" (sub name (len "adsp_w9_aec_16k_") (len name))
            (if (null (cdr pins)) "" (cat ", " (w9-vtable-macro (cdr pins))))))))
 
-;; Pin the C vtable initializer and enabled RT scope hooks used by the C shims.
+;; Pin the C vtable initializer, the enabled RT scope hooks, and the gate bits
+;; and callback results the driver checks empty callbacks and teardown against.
 (def- check-header-macros ((dump str) (pins (list (pair str str)))) -> bool !io
   (let ((ls (s/split-lines dump)))
     (if (and (equal (line-containing ls "#define ADSP_KERNEL_VTABLE(")
@@ -277,9 +284,14 @@
              (equal (line-containing ls "#define ADSP_RT_SCOPE_ENTER(")
                     "#define ADSP_RT_SCOPE_ENTER() adsp_rt_enter_callback()")
              (equal (line-containing ls "#define ADSP_RT_SCOPE_LEAVE(")
-                    "#define ADSP_RT_SCOPE_LEAVE() adsp_rt_leave_callback()"))
+                    "#define ADSP_RT_SCOPE_LEAVE() adsp_rt_leave_callback()")
+             (equal (line-containing ls "#define ADSP_GATE_B ") "#define ADSP_GATE_B (1u << 0)")
+             (equal (line-containing ls "#define ADSP_GATE_C ") "#define ADSP_GATE_C (1u << 1)")
+             (equal (line-containing ls "#define ADSP_GATE_GAP ") "#define ADSP_GATE_GAP (1u << 2)")
+             (equal (line-containing ls "#define ADSP_AA_CONTINUE ") "#define ADSP_AA_CONTINUE 0")
+             (equal (line-containing ls "#define ADSP_AA_STOP ") "#define ADSP_AA_STOP 1"))
       t
-      (progn (print-err "[FAIL] ADSP vtable or RT scope macro drift") nil))))
+      (progn (print-err "[FAIL] ADSP vtable, RT scope, gate or callback-result macro drift") nil))))
 
 ;; Parse the real C11 headers for matching sizes, offsets and callback prototypes.
 (def- check-headers ((clang str) (root str) (tmp str) (w9-source str)) -> bool (!io !exec)
@@ -294,7 +306,7 @@
                "-S" "-emit-llvm" "-x" "c" "/dev/null" "-o" "-")) ""))
          (w (sh/exec-cmd (append cc (append ast (list "-Xclang" "adsp_w9_aec_16k_" "-fsyntax-only"
                                                       "-x" "c" "-"))) w9-source))
-         (m (sh/exec-cmd (append cc (list "-DADSP_USE_RT_INTERPOSE" "-include" "native/adsp_gate.h"
+         (m (sh/exec-cmd (append cc (list "-DADSP_USE_RT_INTERPOSE" "-include" "android/adsp_aaudio_duplex.h"
                "-dM" "-E" "-x" "c" "/dev/null")) "")))
     (cond
       ((not (and (fx= (at r 0) 0) (fx= (at a 0) 0) (fx= (at p 0) 0) (fx= (at w 0) 0) (fx= (at m 0) 0)))
