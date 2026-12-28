@@ -395,7 +395,8 @@
         xa-tr-chk-macro-collide xa-tr-chk-macro-set xa-tr-chk-unqual-imports xa-tr-macro-names xa-umac-allow
         xa-umac-batch-fuel xa-umac-bundle-advance xa-umac-cache-bundle xa-umac-chk-fn-macro-clash xa-umac-chk-no-xam-defs xa-umac-chk-scope-traits
         xa-umac-chk-trait-names xa-umac-chunk-disps xa-umac-decl-cand-p xa-umac-depth-err-p xa-umac-fmr-run
-        xa-umac-fuel-cap xa-umac-fuel-err-p xa-umac-fw-al-map xa-umac-fw-ctx xa-umac-fw-def-ctx xa-umac-fw-derived-bud
+        xa-umac-fuel-cap xa-umac-fuel-err-p xa-umac-fw-al-map xa-umac-fw-bf xa-umac-fw-bf-co xa-umac-fw-ctx xa-umac-fw-def-ctx
+        xa-umac-fw-derived-bud
         xa-umac-fw-exp-ps xa-umac-fw-exp-rest xa-umac-fw-match-cl xa-umac-fw-ok-bi-p xa-umac-fw-priv-map
         xa-umac-fw-qq-ev xa-umac-fw-rmap xa-umac-fw-sym-in-p xa-umac-fw-tstep xa-umac-fw-wrap-mtop
         xa-umac-has-defmacro-p xa-umac-is-oom-err-p xa-umac-mentions-fast-spine xa-umac-nt-candidate

@@ -37,6 +37,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   call is refused at each level even when the leaf uses only 128-bit operations.
 - The Touch clean AOT benchmark uses a shared Pure Alien UIKit entry point for both iOS backends and adds a host-only
   Linux C11 link and first-frame parity self-check. The Swift and Kotlin compiler comparators remain unchanged.
+- **Fast expansion of user macros inside binding forms:** A user macro inside `if-some`, `when-some`, `if-match`,
+  `when-match` or a `record` pattern no longer sends its whole expansion wave to a freshly compiled sandbox image. The
+  direct host walker now expands these forms itself, with the output, gensym ids and scoping of the sandbox walker. For
+  20 to 100 call sites macro expansion takes about 5 ms instead of 170 ms (about 30 times faster). Self-tests compare
+  27 shapes with the sandbox walker and check one expansion per call in a single wave.
 - **Per-wave checked macro image reuse:** Macro sandbox batches now reuse one checked image per expansion wave instead
   of recompiling it at every 512-form boundary or depth/OOM retry. Cache state is returned purely in a fresh slot of
   `xa-jit-sandbox-stats` only after a valid image installs and is threaded functionally across batches -- the runtime

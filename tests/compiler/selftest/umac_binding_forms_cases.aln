@@ -1,0 +1,130 @@
+;;; User macros inside `if-some`, `when-some`, `if-match`, `when-match` and `record` patterns: compiled with the compiler,
+;;; never imported into user programs. The direct host walker must expand them itself, in one wave and with the exact
+;;; output of the sandbox walker. One such form used to send its whole wave to a freshly compiled sandbox image.
+
+;; Fail with a named assertion.
+(def- umbf-check (ok msg)
+  (if ok t (error (cat "macro binding forms: " msg))))
+
+;; Plan one wave of `forms`; returns the plan fields of `xa-umac-plan-pass-lazy`.
+(def- umbf-plan (forms)
+  (let ((plan (xa-umac-plan-pass-lazy forms nil nil)))
+    (umbf-check (car plan) (cat "plan failed: " (format-sexp (cdr plan))))
+    (cdr plan)))
+
+;; Expand the planned wave `pi` on the direct host path; nil means that production would compile a sandbox image.
+(def- umbf-host (pi) !try
+  (xa-umac-fast-exec-wave (nth 0 pi) (nth 1 pi) (nth 3 pi) (nth 12 pi) 1 (nth 5 pi) (nth 9 pi) (nth 10 pi) (nth 4 pi)
+    (nth 13 pi) (nth 11 pi) nil (xa-umac-total-fuel)))
+
+;; Expand the planned wave `pi` in the sandbox; returns `(amap next-id total fuel)`.
+(def- umbf-sandbox (pi) !jit
+  (let ((r (xa-umac-exec-batches
+             (xa-umac-build-bundle (nth 0 pi) (nth 1 pi) (nth 5 pi) (nth 6 pi) (nth 7 pi) (nth 8 pi) (nth 10 pi))
+             (nth 3 pi) 1 0 nil t 512 (xa-umac-total-fuel) (nth 4 pi) nil)))
+    (umbf-check (car r) (cat "sandbox expansion failed: " (format-sexp (cdr r))))
+    (cdr r)))
+
+;; Check that the host path expands `forms` in one wave with the forms and gensym ids of the sandbox; returns the number
+;; of macro calls expanded.
+(def- umbf-same (what forms) (!jit !try)
+  (let* ((pi (umbf-plan forms))
+         (h (umbf-host pi))
+         (_host (umbf-check h (cat what ": the wave left the direct host path")))
+         (b (umbf-sandbox pi))
+         (hf (xa-umac-splice-skel (nth 2 pi) (nth 0 h) nil))
+         (bf (xa-umac-splice-skel (nth 2 pi) (nth 0 b) nil)))
+    (umbf-check (equal hf bf) (cat what ": host " (format-sexp hf) " sandbox " (format-sexp bf)))
+    (umbf-check (equal (list (nth 1 h) (nth 2 h)) (list (nth 1 b) (nth 2 b))) (cat what ": gensym ids or counts differ"))
+    (umbf-check (null (xa-umac-has-defmacro-p hf)) (cat what ": a second wave is needed"))
+    (nth 2 h)))
+
+;; `m` adds one; `n` expands to a binding form that calls `m` again.
+(def- umbf-macros ()
+  '((defmacro m (a) `(let ((t# ,a)) (+ t# 1)))
+    (defmacro n (a) `(if-some (q# ,a) (m q#) (m 0)))))
+
+;; `(calls . expression)` rows: every position, scoping, record defaults, and shapes that only the compiler rejects.
+(def- umbf-rows ()
+  '((2 . (if-some (v (m x)) (m v)))
+    (4 . (if-some (v (m x)) (m v) (m 1) (m 2)))
+    (4 . (if-some ((a (m x)) (b (m a))) (+ a (m b)) (m 0)))
+    (1 . (if-some ((m (g x)) (b (m a))) (m b) (m 0)))
+    (0 . (when-some (m (g x)) (m 1) (m 2)))
+    (3 . (when-some (v (m x)) (m 1) (m v)))
+    (3 . (if-some (((v i64) (m x)) q) (m v) (m q)))
+    (1 . (if-some (v (m x) 3) (m v) 1))
+    (2 . (if-some (&rest (m x)) (m &rest) 1))
+    (0 . (if-some v (m 1) (m 2)))
+    (4 . (if-match (some v) (g (m x)) (m v) (m 2) (m 3)))
+    (2 . (if-match (some m) (g (m x)) (m 1) (m 2)))
+    (1 . (if-match (some v) (m x)))
+    (0 . (if-match (some v)))
+    (0 . (if-match 5 (m 4) (m 1) (m 2)))
+    (3 . (when-match (some v) (g (m x)) (m 1) (m v)))
+    (3 . (if-match '(m 1) (m x) (m 1) (m 2)))
+    (2 . (when-match (record (:a p) (:b :opt q (m 7)) (:m) &open) (g (m x)) (m p) q))
+    (3 . (if-match (some (record (:a (record (:c :opt z (m 1)))) (:b :opt m))) (m x) (m 1) (m 2)))
+    (3 . (if-match (: (some v) (box (m 3))) (m x) (m v) (m 2)))
+    (4 . (if-match (: (record (:k :opt v (m 3))) box) (m x) (m v) (m 2)))
+    (4 . (if-match ((record (:k :opt v (m 3))) z) (m x) (m v) (m 2)))
+    (5 . (match (m x) ((record (:a :opt a (m 5))) :when (m a) (m a)) ((record (:m)) (m 1)) (_ (m 2))))
+    (4 . (recv-match ((record (:a :opt a (m 5))) (m a)) ((:after (m 3)) (m 4))))
+    (5 . (if-some (v (if-match (some w) (m x) (when-some (u (m w)) (m u)) (m 4)))
+           (if-match (some m) v (m 1) (g v)) (m v)))
+    (4 . `(a ,(if-some (v (m x)) (m v) (m 0)) ,@(when-match (some v) (m x) (g v))))
+    (11 . (if-some (v (n (if-some (v 1) (m v) (m 2)))) (n v) (n 3)))))
+
+;; Compare every row in its own wave, then all rows together.
+(def- umbf-corpus (rows acc) (!jit !try)
+  (if (null rows)
+    (umbf-same "all rows" (append (umbf-macros) acc))
+    (let* ((e (cdr (car rows))) (d (list 'def (sym (cat "f" (str (length acc)))) '(x) e))
+           (got (umbf-same (format-sexp e) (append (umbf-macros) (list d)))))
+      (umbf-check (= got (car (car rows))) (cat (format-sexp e) ": macro calls expanded: " (str got)))
+      (umbf-corpus (cdr rows) (cons d acc)))))
+
+;; `n` definitions, each with four macro calls through nested binding forms.
+(def- umbf-sites (n acc)
+  (if (<= n 0)
+    acc
+    (umbf-sites (- n 1)
+      (cons (list 'def (sym (cat "s" (str n))) '(x)
+              '(if-some (v (g (m x)))
+                 (when-match (some w) (g (m v)) (when-some (u (g w)) (m u)))
+                 (if-match (some w) (g x) w (m 0))))
+        acc))))
+
+;; Shortest of `k` host expansions of `pi`, in nanoseconds.
+(def- umbf-best (pi k best) (!io !try)
+  (if (<= k 0)
+    best
+    (let* ((t0 (sys-time-ns)) (r (umbf-host pi)) (dt (- (sys-time-ns) t0)))
+      (umbf-check r "a repeated wave left the direct host path")
+      (umbf-best pi (- k 1) (if (< dt best) dt best)))))
+
+;; Evaluator steps of one host wave over `n` call sites.
+(def- umbf-steps (n) !try
+  (- (xa-umac-total-fuel) (nth 4 (umbf-host (umbf-plan (append (umbf-macros) (umbf-sites n nil)))))))
+
+;; Each macro call expands exactly once, so steps grow with the number of calls, and the host path beats the sandbox image
+;; it replaces by a wide margin.
+(def- umbf-scale (n) (!jit !io !try)
+  (let* ((forms (append (umbf-macros) (umbf-sites n nil)))
+         (calls (umbf-same (cat (str n) " sites") forms))
+         (_calls (umbf-check (= calls (* 4 n)) (cat (str n) " sites expanded " (str calls) " calls")))
+         (_lin (umbf-check (= (umbf-steps (* 2 n)) (* 2 (umbf-steps n))) "steps are not linear in the call sites"))
+         (pi (umbf-plan forms))
+         (host (umbf-best pi 5 1000000000000))
+         (t0 (sys-time-ns)) (_s (umbf-sandbox pi)) (sandbox (- (sys-time-ns) t0)))
+    (umbf-check (< (* 4 host) sandbox)
+      (cat (str n) " sites: host " (str host) " ns is not 4 times faster than sandbox " (str sandbox) " ns"))
+    (print (cat "[PASS] macro binding forms: " (str n) " sites, " (str calls) " calls, 1 wave, 0 sandbox images, host "
+             (str (/ host 1000)) " us vs sandbox " (str (/ sandbox 1000)) " us"))))
+
+;; Parity over the corpus, then 20, 100 and 1000 call sites.
+(def umac-binding-forms-selftest () (!jit !io !try)
+  (umbf-corpus (umbf-rows) nil)
+  (print (cat "[PASS] macro binding forms: " (str (length (umbf-rows))) " shapes expand as in the sandbox walker"))
+  (umbf-scale 20) (umbf-scale 100) (umbf-scale 1000)
+  0)
