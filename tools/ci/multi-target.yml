@@ -41,7 +41,8 @@
 #                             6-way sharded `test-lib`, whose five `media_*` sections partition `test-media`
 #                             (enforced fail-closed by `tools/ci/check_ci_coverage.aln`).
 #                             Shards are packed by measured duration. Fixed places: `test-db` on 1 (sql.js step),
-#                             `test-touch*` on 7 (JDK 21 check), `test-tv` on 12 (Lean), git-history checks on 13.
+#                             `test-touch-native-codegen` on 6 and `test-touch` on 7 (JDK 21 check), `test-tv` on 12 (Lean),
+#                             git-history checks on 13.
 #                             Suites that run extra Lean checks when `lean` is on PATH must stay off shard 12.
 #   linux-acr                 6 parallel matrix shards (`--shard 0/6 .. 5/6`) of the x86-64 ACR suite + compile perf.
 #   linux-acr-a64             3 parallel matrix shards (`--shard 0/3 .. 2/3`) of the AArch64 ACR QEMU suite.
@@ -998,8 +999,8 @@ jobs:
             fi
             printf 'JAVA_HOME=%s\n' "$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
             printf '%s\n' "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
-          elif [ "${{ matrix.shard }}" = "7" ]; then
-            echo "FAIL: JAVA_HOME_21_X64 JDK 21 (java+jar) not found on runner (required by test-touch-native-codegen)" >&2
+          elif [ "${{ matrix.shard }}" = "6" ] || [ "${{ matrix.shard }}" = "7" ]; then
+            echo "FAIL: JAVA_HOME_21_X64 JDK 21 (java+jar) not found on runner (required by test-touch and test-touch-native-codegen)" >&2
             exit 1
           fi
           if [ "${{ matrix.shard }}" = "12" ]; then
@@ -1248,15 +1249,15 @@ jobs:
               echo "::group::make test-quick"
               if ! make test-quick QUICK_TEST_JOBS=4; then FAILED+=("test-quick"); fi
               echo "::endgroup::"
+              echo "::group::make test-touch-native-codegen"
+              if ! make test-touch-native-codegen; then FAILED+=("test-touch-native-codegen"); fi
+              echo "::endgroup::"
               ;;
             7)
               echo "::group::make test-touch"
               # The runner image has kotlinc, swiftc, JDK 21 and Android SDK 35, so here host_sources_test must compile
               # every Swift, Kotlin and Java host file.
               if ! ALIEN_TOUCH_SLOW_HOST=1 ALIEN_REQUIRE_HOST_COMPILERS=1 make test-touch; then FAILED+=("test-touch"); fi
-              echo "::endgroup::"
-              echo "::group::make test-touch-native-codegen"
-              if ! make test-touch-native-codegen; then FAILED+=("test-touch-native-codegen"); fi
               echo "::endgroup::"
               ;;
             8)
