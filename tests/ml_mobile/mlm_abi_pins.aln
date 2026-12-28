@@ -1,7 +1,7 @@
 ;;; tests/ml_mobile/mlm_abi_pins.aln -- The C constants and struct layouts that the ml_mobile harnesses under
 ;;; tests/ml_mobile/ spell as literals, one table for every host. Rows are data; render-row alone knows C and C++.
 ;;; mlm_abi_check.aln compiles them against the ext/ml_mobile headers. A constants row is "NAME value ..." and a struct
-;;; row is (type . "size field offset width ..."). harness/format_bridge.c pins its own staging arena.
+;;; row is (type . "size field offset width ...").
 
 (module mlm_abi_pins
   (import str :as s)

@@ -1,4 +1,4 @@
-;; Barrier counters, accessed only while the C++ threadgroup mutex is held.
+;; Barrier counters, accessed only while the native threadgroup mutex is held.
 ;; Each scope has three words: arrivals, generation, and exited lanes.
 ;; Scope 0 is the threadgroup; scopes 1 through 8 are its SIMD groups.
 

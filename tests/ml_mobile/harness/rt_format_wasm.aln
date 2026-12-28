@@ -6,12 +6,11 @@
 (import rt_wasm_alloc :as wa)
 
 (extern-c x-wasm-buf "hx_wasm_buffer" () -> c-ptr)
-(extern-c x-arena "fh_wasm_arena" () -> c-ptr)
 (extern-c x-plan-full "ampk_validate_plan_full"
   ((plan c-ptr) (pllen u64) (mem c-ptr) (mlen u64) (ten c-ptr) (tlen u64) (pi c-ptr) (work c-ptr) (r1-ws u32)
    (diag c-ptr)) -> i32)
 
-;; Byte offset of static arena slot (0..5) or total arena end (6); -1 otherwise.
+;; Byte offset of staging arena slot (0..5) or total arena end (6); -1 otherwise.
 (def- slot-off ((slot i64)) -> i64
   (cond
     ((fx= slot 0) 0)
@@ -37,19 +36,15 @@
           (if (fx>= slot 4) (ffi-memset p 0 bytes) nil)
           p)))))
 
-;; Return the 16-byte-aligned slice of the static arena for slot when bytes fits its pinned extent, or 0.
-(def- arena-slot ((slot i64) (bytes i64)) -> int !ffi
-  (arena-slot-at (x-arena) slot bytes))
-
 ;; Verify slots 0..5 reject cap+1 cleanly without touching arena contents.
-(def- check-slots-loop ((slot i64)) -> bool !ffi
+(def- check-slots-loop ((base int) (slot i64)) -> bool !ffi
   (if (fx>= slot 6)
     t
     (let* ((off (slot-off slot))
            (cap (fx- (slot-off (fx+ slot 1)) off)))
-      (if (not (= (arena-slot slot (fx+ cap 1)) 0))
+      (if (not (= (arena-slot-at base slot (fx+ cap 1)) 0))
         nil
-        (check-slots-loop (fx+ slot 1))))))
+        (check-slots-loop base (fx+ slot 1))))))
 
 ;; Verify every valid slot returns its exact 16-byte-aligned slice at exact capacity.
 (def- check-slots-valid ((base int) (slot i64)) -> bool !ffi
@@ -57,15 +52,14 @@
     t
     (let* ((off (slot-off slot))
            (cap (fx- (slot-off (fx+ slot 1)) off))
-           (p (arena-slot slot cap)))
+           (p (arena-slot-at base slot cap)))
       (if (and (= p (ffi-ptr-add base off)) (= (mod p 16) 0))
         (check-slots-valid base (fx+ slot 1))
         nil))))
 
 ;; Negative and positive self-tests for arena-slot bounds, alignment, negative-size, overflow, and cursor safety.
-(def- check-arena-slots () -> bool !ffi
-  (let* ((base (x-arena))
-         (live0 (wa/wasm-alloc-live))
+(def- check-arena-slots ((base int)) -> bool !ffi
+  (let* ((live0 (wa/wasm-alloc-live))
          (hwm0 (wa/wasm-alloc-hwm)))
     (if (or (<= base 0) (not (= (mod base 16) 0)))
       nil
@@ -74,15 +68,15 @@
         (ffi-write-u8 base 7390768 165)
         (ffi-write-u8 base 7391344 165)
         (let* ((neg-ok
-                 (and (= (arena-slot -1 16) 0)
-                      (= (arena-slot 6 16) 0)
-                      (= (arena-slot 999 16) 0)
-                      (= (arena-slot 0 0) 0)
-                      (= (arena-slot 4 0) 0)
-                      (= (arena-slot 0 -1) 0)
-                      (= (arena-slot 5 -16) 0)
-                      (= (arena-slot 0 1152921504606846975) 0)
-                      (check-slots-loop 0)
+                 (and (= (arena-slot-at base -1 16) 0)
+                      (= (arena-slot-at base 6 16) 0)
+                      (= (arena-slot-at base 999 16) 0)
+                      (= (arena-slot-at base 0 0) 0)
+                      (= (arena-slot-at base 4 0) 0)
+                      (= (arena-slot-at base 0 -1) 0)
+                      (= (arena-slot-at base 5 -16) 0)
+                      (= (arena-slot-at base 0 1152921504606846975) 0)
+                      (check-slots-loop base 0)
                       (= (arena-slot-at 0 0 16) 0)
                       (= (arena-slot-at -16 0 16) 0)
                       (= (arena-slot-at (+ base 1) 0 16) 0)
@@ -113,11 +107,16 @@
 
 ;; Wasm32 entry called by wasm_harness.js --dual with loaded fixture byte length flen.
 (def wasm-format-run ((arg-ptr int) (flen i64)) -> i64 !ffi
-  (cond
-    ((or (fx<= flen 0) (< arg-ptr -1)) 2)
-    ((not (check-arena-slots))
-     (x-puts 2 "[FAIL] rt_format_wasm: arena-slot guard self-test failed\n")
-     2)
-    (t (fc/format-run-buf wa/wasm-buf-alloc wa/wasm-buf-free arena-slot plan-full (x-wasm-buf) flen))))
+  (if (or (fx<= flen 0) (< arg-ptr -1))
+    2
+    (let* ((cap (slot-off 6))
+           (base (wa/wasm-buf-alloc cap))
+           (rc (if (check-arena-slots base)
+                 (fc/format-run-buf wa/wasm-buf-alloc wa/wasm-buf-free
+                                   (lambda (slot bytes) (arena-slot-at base slot bytes))
+                                   plan-full (x-wasm-buf) flen)
+                 (progn (x-puts 2 "[FAIL] rt_format_wasm: arena-slot guard self-test failed\n") 2))))
+      (wa/wasm-buf-free base cap)
+      rc)))
 
 (export-c "aln_wasm_run_arg" wasm-format-run ((arg-ptr c-ptr) (flen i64)) -> i64)

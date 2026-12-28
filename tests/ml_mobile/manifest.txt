@@ -27,6 +27,7 @@
 # source-checks: ext/ml_mobile/metal/ampk_metal_apple_e3_s.als fmt,size
 # source-checks: tests/ml_mobile/msl/msl_ftz.als fmt,size
 # source-checks: tests/ml_mobile/msl/msl_barrier.als fmt,size
+# source-checks: tests/ml_mobile/msl/msl_lane.als fmt,size
 suites: manifest pure fmt size abi kernels builds format plan runtime packer tokenizer mobile wasm metal_emu metal_host speech vision w7_kernels bench_protocol
 tests/ml_mobile/manifest.txt manifest
 tests/ml_mobile/run_ml_mobile_tests.aln manifest,fmt,size
@@ -106,13 +107,13 @@ tests/ml_mobile/test_wasm.aln wasm,fmt,size
 tests/ml_mobile/wasm_protocol_test.aln wasm,fmt,size
 tests/ml_mobile/harness/wasm_protocol_shim.mjs wasm
 tests/ml_mobile/test_metal_emu.aln metal_emu,fmt,size
-tests/ml_mobile/msl/msl_tg_rt.h metal_emu,size
-tests/ml_mobile/msl/msl_kernels.h metal_emu,size
 tests/ml_mobile/msl_emu_bridge.cpp metal_emu
 tests/ml_mobile/msl/msl_ftz.als metal_emu
 tests/ml_mobile/msl_instrument.aln metal_emu,fmt,size
 tests/ml_mobile/msl/msl_barrier.als metal_emu
+tests/ml_mobile/msl/msl_lane.als metal_emu
 tests/ml_mobile/msl/rt_msl_common.aln metal_emu,fmt,size
+tests/ml_mobile/msl/rt_msl_dispatch.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_dump.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_cpu_emu_ops.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_cpu_emu.aln metal_emu,fmt,size
@@ -170,7 +171,6 @@ tests/ml_mobile/common/mlm_interpose.aln builds,runtime,tokenizer,speech,vision,
 tests/ml_mobile/runtime/alloc_interpose.als runtime,tokenizer,speech,vision
 tests/ml_mobile/runtime/rt_interpose.aln runtime,tokenizer,speech,vision,fmt,size
 tests/ml_mobile/runtime/rt_ip_control.aln runtime,speech,vision,fmt,size
-tests/ml_mobile/harness/format_bridge.c format,plan,size
 tests/ml_mobile/harness/rt_format_core.aln format,plan,fmt,size
 tests/ml_mobile/harness/rt_format_harness.aln format,plan,fmt,size
 tests/ml_mobile/harness/rt_format_wasm.aln format,plan,fmt,size
