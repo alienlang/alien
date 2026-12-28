@@ -82,7 +82,8 @@
   (def- derive-lines-loop ((src f64-vec) (ax s/SplineAxis) (n i64) (stride i64) (i i64) (nlines i64)
                            (line !f64-vec) (rhs !f64-vec) (out !f64-vec)) -> f64-vec
     (if (fx= i nlines) out
-      (let* ((base (fx+ (fx* (fx/ i stride) (fx* n stride)) (fxmod i stride)))
+      (let* ((row (fx/ i stride))
+             (base (fx+ (fx* row (fx* n stride)) (fx- i (fx* row stride))))
              ((l1 !f64-vec) (gather! src base stride 0 n line))
              ((d !f64-vec) (s/interp-axis-solve! ax l1 rhs)))
         (if (fx= (f64-vec-len d) n)
@@ -370,10 +371,10 @@
   ;; Batch queries are row-major coordinates with one common partial derivative order vector.
   (def (interp-grid-batch a) ((g a) (points f64-vec) (derivs i64-vec)) -> (r/Result f64-vec str)
     (if (not (grid-valid? g)) (r/Err "interp: invalid grid record")
-      (let* ((d (len (slot g 1))) (k (slot g 3)) (lanes (f64-vec-len points)))
-        (if (and (fixnump k) (fx= (fxmod lanes d) 0) (fx<= lanes (s/interp-lane-cap (slot g 5)))
+      (let* ((d (len (slot g 1))) (k (slot g 3)) (lanes (f64-vec-len points)) (n (fx/ lanes d)))
+        (if (and (fixnump k) (fx= (fx* n d) lanes) (fx<= lanes (s/interp-lane-cap (slot g 5)))
                  (fx= (i64-vec-len derivs) d) (orders-valid? derivs 0 d k))
-          (let* ((n (fx/ lanes d)) ((m InterpGrid) (slot (vec g) 0)) (e (interpgrid-exps m))
+          (let* (((m InterpGrid) (slot (vec g) 0)) (e (interpgrid-exps m))
                  (wl (fxshl d 2))
                  (st (grid-steps m))
                  (out (if (zero-frame? e 0)
@@ -648,7 +649,7 @@
   ;; Returns packed [value, fx, fy, fxy] rows after checking both input and output extents.
   (def (interp-bicubic-gradient-batch a) ((g a) (points f64-vec)) -> (r/Result f64-vec str)
     (let* ((lanes (f64-vec-len points)) (n (fx/ lanes 2)))
-      (if (and (bicubic-valid? g) (fx= (fxmod lanes 2) 0) (fx<= n (fx/ (s/interp-lane-cap (slot g 5)) 4)))
+      (if (and (bicubic-valid? g) (fx= (fxand lanes 1) 0) (fx<= n (fx/ (s/interp-lane-cap (slot g 5)) 4)))
         (let* (((m InterpGrid) (slot (vec g) 0)) (a (interpgrid-axes m)) (f (interpgrid-fields m))
                (out (if (zero-frame? (interpgrid-exps m) 0)
                       (patch-batch (at a 0) (at a 1) (at f 0) (at f 1) (at f 2) (at f 3) (interpgrid-policy m)

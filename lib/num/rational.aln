@@ -63,6 +63,10 @@
          (fxshl (gcd-euclid (fxshr a ta) (fxshr b tb)) tz)))
       (t (gcd-euclid a b))))
 
+  ;; The integer remainder primitive avoids allocating a quotient and multiplying it back.
+  (def- gcd-rem ((a int) (b int)) -> int
+    (mod a b))
+
   ;; Bounded right-shift by 2^sh (0 <= sh <= 305, strictly <= 10 u32 rt_w1n_div_big_fixnum steps; O(1) iterations).
   (def- rshift-small ((v int) (sh i64)) -> int
     (cond ((fx<= sh 0) v)
@@ -85,26 +89,39 @@
               (values u00 u01 u10 u11)
               (lehmer-coseq ylo yhi nylo nyhi u10 u11 nu10 nu11)))))))
 
+  ;; Parity on exact signed integers, with a single bit test for fixnums.
+  (def- int-odd? ((n int)) -> bool
+    (if (fixnump n) (fx= (fxand n 1) 1) (not (= n (* (/ n 2) 2)))))
+
   ;; Shared 2^300 threshold for O(1) limb-count gating of bounded Interval-Lehmer (matches Lehmer/Euclid crossover).
   (def- lim300 () -> int
     2037035976334486086268445688409378161051468393665936250636140449354381299763336706183397376)
 
-  ;; Euclid on exact integers (a >= b >= 0): O(1) limb-count guard (< 2^300) gates bounded Interval-Lehmer so
-  ;; >= 300-bit GCDs run pure O(n^2) Euclid with zero shift overhead while 60..300-bit BigInts stay accelerated.
+  ;; A positive fixnum divisor bounds the remainder to a fixnum.
+  (def- gcd-big-fix ((a int) (b i64)) -> i64
+    (let ((r (mod a b)))
+      (cond ((fx= r 0) b)
+            ((fx= r 1) 1)
+            (t (gcd-fix b r)))))
+
+  ;; Euclid handles a fixnum divisor or a skewed pair in one remainder step.
+  ;; The size guard bounds the shifts used by Interval-Lehmer on similarly sized BigInts.
   (def- gcd-big ((a int) (b int)) -> int
-    (cond
-      ((= b 0) a)
-      ((and (fixnump a) (fixnump b)) (gcd-fix a b))
-      ((fixnump b) (gcd-fix b (ix (mod a b))))
-      (t (let* ((sh (if (< a (lim300)) (fx- (nbits a) 55) 0))
-                (bh (if (fx> sh 0) (ix (rshift-small b sh)) 0)))
-           (if (fx> bh 0)
-             (let ((ah (ix (rshift-small a sh))))
-               (bind ((u00 i64) (u01 i64) (u10 i64) (u11 i64))
-                 (lehmer-coseq ah (fx+ ah 1) bh (fx+ bh 1) 1 0 0 1)
-                 (if (fx= u10 0) (gcd-big b (mod a b))
-                   (gcd-big (+ (* u00 a) (* u01 b)) (+ (* u10 a) (* u11 b))))))
-             (gcd-big b (mod a b)))))))
+    (if (fixnump b)
+      (cond
+        ((fx= b 0) a)
+        ((fx= b 1) 1)
+        ((fixnump a) (gcd-fix a b))
+        (t (gcd-big-fix a b)))
+      (let* ((sh (if (< a (lim300)) (fx- (nbits a) 55) 0))
+             (bh (if (fx> sh 0) (ix (rshift-small b sh)) 0)))
+        (if (fx> bh 0)
+          (let ((ah (ix (rshift-small a sh))))
+            (bind ((u00 i64) (u01 i64) (u10 i64) (u11 i64))
+              (lehmer-coseq ah (fx+ ah 1) bh (fx+ bh 1) 1 0 0 1)
+              (if (fx= u10 0) (gcd-big b (gcd-rem a b))
+                (gcd-big (+ (* u00 a) (* u01 b)) (+ (* u10 a) (* u11 b))))))
+          (gcd-big b (gcd-rem a b))))))
 
   ;; The greatest common divisor of |a| and |b| (gcd(0, 0) = 0).
   (def igcd ((a int) (b int)) -> int
@@ -125,17 +142,19 @@
   ;; Construction
   ;; ---------------------------------------------------------------------------
 
-  ;; The canonical num/den for den != 0, with exact integer (d == 1) and fixnum fast paths.
+  ;; The canonical num/den for den != 0. A positive unit fraction is already reduced.
   (def- canon ((n int) (d int)) -> Rat
     (cond
       ((= n 0) (make-rat 0 1))
       ((eq d 1) (make-rat n 1))
+      ((and (eq n 1) (> d 0)) (make-rat 1 d))
       ((and (fixnump n) (fixnump d) (fx> n -1152921504606846975) (fx> d -1152921504606846975))
-       (let* ((g (gcd-fix (fxabs n) (fxabs d)))
-              (qn (fx/ n g)) (qd (fx/ d g)))
-         (if (fx< qd 0) (make-rat (fx- 0 qn) (fx- 0 qd)) (make-rat qn qd))))
-      (t (let* ((g (igcd n d)) (s (if (< d 0) -1 1)))
-           (make-rat (* s (/ n g)) (* s (/ d g)))))))
+       (let ((g (gcd-fix (fxabs n) (fxabs d))))
+         (if (and (fx= g 1) (fx> d 0)) (make-rat n d)
+           (let ((qn (fx/ n g)) (qd (fx/ d g)))
+             (if (fx< qd 0) (make-rat (fx- 0 qn) (fx- 0 qd)) (make-rat qn qd))))))
+      (t (let* ((g (igcd n d)) (qn (if (eq g 1) n (/ n g))) (qd (if (eq g 1) d (/ d g))))
+           (if (< qd 0) (make-rat (- 0 qn) (- 0 qd)) (make-rat qn qd))))))
 
   ;; num/den in lowest terms; Err for a zero denominator.
   (def rat-make ((n int) (d int)) -> (r/Result Rat str)
@@ -237,7 +256,7 @@
   ;; n^k for k >= 0 by squaring.
   (def- ipow ((n int) (k int)) -> int
     (cond ((= k 0) 1) ((= k 1) n)
-          (t (let* ((h (ipow n (/ k 2))) (sq (* h h))) (if (= (mod k 2) 1) (* sq n) sq)))))
+          (t (let* ((h (ipow n (/ k 2))) (sq (* h h))) (if (int-odd? k) (* sq n) sq)))))
 
   ;; |n| for an exact integer.
   (def iabs-int ((n int)) -> int (iabs n))
@@ -277,7 +296,7 @@
       (cond
         ((= k 0) (r/Ok (make-rat 1 1)))
         ((= n 0) (if (< k 0) (r/Err "rational: ZeroDivisionError: zero to a negative power") (r/Ok (make-rat 0 1))))
-        ((and (= d 1) (or (= n 1) (= n -1))) (r/Ok (make-rat (if (and (= n -1) (= (mod ak 2) 1)) -1 1) 1)))
+        ((and (= d 1) (or (= n 1) (= n -1))) (r/Ok (make-rat (if (and (= n -1) (int-odd? ak)) -1 1) 1)))
         ((> (* (* ak bits) 301029) (* 1000000 mx)) (r/Err "rational: limit: power too large"))
         (t
          (let ((pn (ipow n ak))
@@ -340,7 +359,7 @@
   ;; round(a): nearest integer, ties to even (Python round(Fraction)).
   (def rat-round ((a Rat)) -> int
     (let* ((n (rat-num a)) (d (rat-den a)) (fl (/ n d)) (rem (- n (* fl d))) (twice (* 2 rem)))
-      (cond ((< twice d) fl) ((> twice d) (+ fl 1)) ((= (mod fl 2) 0) fl) (t (+ fl 1)))))
+      (cond ((< twice d) fl) ((> twice d) (+ fl 1)) ((not (int-odd? fl)) fl) (t (+ fl 1)))))
 
   ;; The sum of a list.
   (def rat-sum ((xs (list Rat))) -> Rat (sum-loop xs (rat-zero)))
@@ -477,7 +496,7 @@
   (def rat-to-fixed ((lim RatLimits) (a Rat) (places i64)) -> (r/Result str str)
     (if (or (fx< places 0) (fx> places (ratlimits-max-digits lim))) (r/Err "rational: limit: places out of range")
       (let* ((n (* (rat-num a) (dc/pow10 places))) (d (rat-den a)) (q0 (/ (+ n (/ d 2)) d))
-             (rr (- (+ n (/ d 2)) (* q0 d))) (q (if (and (= rr 0) (= (mod d 2) 0) (= (mod q0 2) 1)) (- q0 1) q0))
+             (rr (- (+ n (/ d 2)) (* q0 d))) (q (if (and (= rr 0) (not (int-odd? d)) (int-odd? q0)) (- q0 1) q0))
              (digits (str (iabs q))) (sign (if (< n 0) "-" "")))
         (r/Ok (if (fx= places 0) (cat sign digits)
                 (let* ((pad (if (fx<= (len digits) places) (cat (zeros (fx+ (fx- places (len digits)) 1)) digits) digits))
@@ -550,7 +569,7 @@
            (sh (fx- (fx- prec 1) ex))
            (num (if (fx>= sh 0) (* n (pow2 sh)) n)) (den (if (fx>= sh 0) d (* d (pow2 (fx- 0 sh)))))
            (q (/ num den)) (rr (- num (* q den))) (twice (* 2 rr))
-           (q2 (cond ((< twice den) q) ((> twice den) (+ q 1)) ((= (mod q 2) 0) q) (t (+ q 1)))))
+           (q2 (cond ((< twice den) q) ((> twice den) (+ q 1)) ((not (int-odd? q)) q) (t (+ q 1)))))
       (cond
         ((fx< prec 0) (r/Ok 0.0))
         ((fx> (fx+ ex (if (= q2 (pow2 (if (fx> prec 0) prec 0))) 1 0)) 1023) (r/Err "rational: OverflowError: too large for an f64"))
