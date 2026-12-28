@@ -186,16 +186,18 @@
 
   ;; Execute a planned bulk command against the caller-owned runtime state.
   (def run-bulk-io! ((st rt/RtState) (cmd IoCommand)) -> (pair sym any) (!ffi !fs !fs-ro)
-    (let ((verb (iocommand-verb cmd)) (args (iocommand-args cmd)))
-      (cond
-        ((equal verb "BULK_FILE_READ") (file-verb! st args nil))
-        ((equal verb "BULK_FILE_WRITE") (file-verb! st args t))
-        ((equal verb "BULK_COPY_SLOTS") (copy-verb! st args))
-        ((equal verb "BULK_STAGE_STATS")
-         (if (null args)
-           (rt/ok-val (map "mode" "direct-host" "staging_buffers" 0 "staging_bytes" 0))
-           (rt/err-val "ERR_INVALID_ARG" "BULK_STAGE_STATS takes no arguments")))
-        (t (rt/err-val "ERR_UNKNOWN_VERB" verb)))))
+    (if (rt/rt-poisoned? st)
+      (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+      (let ((verb (iocommand-verb cmd)) (args (iocommand-args cmd)))
+        (cond
+          ((equal verb "BULK_FILE_READ") (file-verb! st args nil))
+          ((equal verb "BULK_FILE_WRITE") (file-verb! st args t))
+          ((equal verb "BULK_COPY_SLOTS") (copy-verb! st args))
+          ((equal verb "BULK_STAGE_STATS")
+           (if (null args)
+             (rt/ok-val (map "mode" "direct-host" "staging_buffers" 0 "staging_bytes" 0))
+             (rt/err-val "ERR_INVALID_ARG" "BULK_STAGE_STATS takes no arguments")))
+          (t (rt/err-val "ERR_UNKNOWN_VERB" verb))))))
 
   ;; Register the four CPU bulk IO planners in the frozen registry.
   (def register-bulk-io-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry

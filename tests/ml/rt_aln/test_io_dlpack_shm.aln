@@ -354,6 +354,20 @@
         (value! (dl/dlpack-release! st last) "release last export")))
     t))
 
+;; Poisoning bars new native access without preventing release of existing resources.
+(def- dl-poisoned! ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn !try)
+  (let* ((src (value! (rt/rt-tensor-alloc! st (rt/DT-U8) (list 1) nil) "poison source"))
+         (id (rt/tensorslot-handle src)) (code "ERR_SESSION_POISONED")
+         (lease (value! (rt/verb-dispatch reg st "DLPACK_EXPORT" (list (str id))) "export before poisoning"))
+         (mt (value! (dl/dlpack-export-pointer st lease) "get pointer before poisoning")))
+    (rt/rt-set-poisoned! st)
+    (err! (dl/dlpack-export-pointer st lease) code "poisoned pointer view")
+    (err! (dl/dlpack-import-native! st mt 10 nil) code "poisoned native import")
+    (err! (dl/dlpack-export-native! st id 0) code "poisoned native export before version validation")
+    (value! (dl/dlpack-release! st lease) "release lease while poisoned")
+    (value! (dl/dlpack-free-tensor! st id) "free tensor while poisoned")
+    t))
+
 ;; Exercise the compiled suite and always close states and remove test namespace on assertion failure.
 (def main () -> i64 (!io !ffi !dyn !try)
   (let* ((root (fixture-dir!)) (name (cat "/alien_ml_io_test_" (sub root (fx- (len root) 6) (len root))))
@@ -379,7 +393,7 @@
            (print "PASS SHM: create, export, attach, import, close, unlink, truncation, multichunk I/O and aggregate limit")
            (id-boundary! reg st peer name)
            (print "PASS session IDs: FFI exhaustion, cleanup, DLPack and SHM rollover, peer isolation")
-           t)))
+           (dl-poisoned! reg st))))
          (peer-clean (dl/dlpack-close-all! peer)) (st-clean (dl/dlpack-close-all! st)))
     (shm/shm-close-all! st)
     (shm/shm-close-all! peer)

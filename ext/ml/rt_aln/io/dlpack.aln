@@ -229,14 +229,18 @@
   ;; Import a trusted in-process descriptor. With take? true exclusive deleter ownership transfers
   ;; on success only. Otherwise the descriptor and data must stay live until slot release.
   (def dlpack-import-native! ((st rt/RtState) (mt int) (version i64) (take? bool)) -> (pair sym any) !ffi
-    (import! st mt version (if take? 3 2) 0))
+    (if (rt/rt-poisoned? st)
+      (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+      (import! st mt version (if take? 3 2) 0)))
 
   ;; Borrow the native descriptor from a live export ID; do not call its deleter on this view.
   (def dlpack-export-pointer ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
-    (let ((link (locate (anchor st) id)))
-      (if (and (not (= link 0)) (fx= (ffi-read-i64-fx (ffi-read-ptr link 0) 32) 0))
-        (rt/ok-val (ffi-read-ptr (ffi-read-ptr link 0) 16))
-        (rt/err-val "ERR_NOT_FOUND" "unknown DLPack export"))))
+    (if (rt/rt-poisoned? st)
+      (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+      (let ((link (locate (anchor st) id)))
+        (if (and (not (= link 0)) (fx= (ffi-read-i64-fx (ffi-read-ptr link 0) 32) 0))
+          (rt/ok-val (ffi-read-ptr (ffi-read-ptr link 0) 16))
+          (rt/err-val "ERR_NOT_FOUND" "unknown DLPack export")))))
 
   ;; Retire leases for slots freed directly, but never free an owning slot through an import entry.
   (def- detach-slot! ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
@@ -329,8 +333,10 @@
   ;; Export a descriptor for a native consumer. Its deleter is an Alien callback:
   ;; standalone executables require a runtime-managed thread, not a foreign pthread.
   (def dlpack-export-native! ((st rt/RtState) (handle i64) (version i64)) -> (pair sym any) (!ffi !try)
-    (let ((r (rt/rt-tensor-get st handle)))
-      (if (eq (car r) 'err) r (export! st (cdr r) version t))))
+    (if (rt/rt-poisoned? st)
+      (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+      (let ((r (rt/rt-tensor-get st handle)))
+        (if (eq (car r) 'err) r (export! st (cdr r) version t)))))
 
   ;; Version defaults to v1.0; accepts legacy v0.8 explicitly.
   (def- export-verb ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)

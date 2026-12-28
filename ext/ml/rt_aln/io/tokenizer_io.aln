@@ -347,16 +347,19 @@
         ((equal verb "TOK_VOCAB_SIZE") (cons ctx (rt/ok-val (map-len (tokenizer-bytes tok)))))
         (t (cons (make-tokenizerio (tokenizerio-next ctx) (map-del live id)) (rt/ok-val t))))))
 
-  ;; Complete a registered tokenizer command and return the next session context.
+  ;; Complete a tokenizer command; direct TOK_CLOSE remains available for teardown.
   (def run-tokenizer-io! ((ctx TokenizerIo) (st rt/RtState) (cmd io/IoCommand))
     -> (pair TokenizerIo (pair sym any)) (!ffi !fs !fs-ro !try)
-    (let ((verb (io/iocommand-verb cmd)) (args (io/iocommand-args cmd)))
-      (cond
-        ((equal verb "TOK_LOAD_BPE") (load-verb ctx args nil))
-        ((equal verb "TOK_LOAD_TIKTOKEN") (load-verb ctx args t))
-        ((or (equal verb "TOK_ENCODE") (equal verb "TOK_DECODE") (equal verb "TOK_VOCAB_SIZE") (equal verb "TOK_CLOSE"))
-         (use-tokenizer! ctx st verb args))
-        (t (cons ctx (rt/err-val "ERR_UNKNOWN_VERB" verb))))))
+    (let ((verb (io/iocommand-verb cmd)))
+      (if (and (rt/rt-poisoned? st) (not (equal verb "TOK_CLOSE")))
+        (cons ctx (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned"))
+        (let ((args (io/iocommand-args cmd)))
+          (cond
+            ((equal verb "TOK_LOAD_BPE") (load-verb ctx args nil))
+            ((equal verb "TOK_LOAD_TIKTOKEN") (load-verb ctx args t))
+            ((or (equal verb "TOK_ENCODE") (equal verb "TOK_DECODE") (equal verb "TOK_VOCAB_SIZE") (equal verb "TOK_CLOSE"))
+             (use-tokenizer! ctx st verb args))
+            (t (cons ctx (rt/err-val "ERR_UNKNOWN_VERB" verb))))))))
 
   ;; Install the six tokenizer planners in the frozen registry.
   (def register-tokenizer-io-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry
