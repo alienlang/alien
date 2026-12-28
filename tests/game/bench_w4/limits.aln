@@ -1,0 +1,97 @@
+;;; tests/game/bench_w4/limits.aln -- Exact RLIMIT_FSIZE boundaries for bench_w4_test.aln.
+
+(module bench_w4.limits
+  (import bench_w4_core :as core)
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-mock-worker ctx-node ctx-wasm ExecRes in-root invoke
+                                  require skip-check tool! under))
+  (import bench_w4.preflight :only (Tools tools-prlimit))
+  (export check-rlimit-fsize)
+
+  ;; Exercises exact N vs N-1 RLIMIT_FSIZE boundaries on --out-json, stdout (>, >>, 1<>), --help, /dev/full, EPIPE, stderr=0,
+  ;; and parent alien-run stdout/shared-inode (>file 2>&1) RLIMIT_FSIZE guards.
+  (def check-rlimit-fsize ((c Ctx) (c-run Ctx) (tools Tools) (want-json str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((pr (tools-prlimit tools)))
+      (if (null pr)
+        (skip-check "rlimit-fsize" "prlimit")
+        (let* ((work (in-root c "work"))
+               (fdir (in-root c "fsize"))
+               (out-f (cat fdir "/out.json"))
+               (std-f (cat fdir "/std.out"))
+               (fifo-ep (cat fdir "/epipe.fifo"))
+               (rep-sz (len want-json))
+               (help-sz (len (core/help-text)))
+               (base (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c))))
+          (tool! (list "mkdir" "-p" "--" fdir))
+          ;; --out-json exact N vs N-1 (never SIGXFSZ 153!).
+          (write-file out-f "untouched")
+          (let ((r-lo (invoke (under c (list pr (cat "--fsize=" (str (fx- rep-sz 1)) ":") "--")) work
+                        (append base (list "--out-json" out-f))))
+                (r-eq (invoke (under c (list pr (cat "--fsize=" (str rep-sz) ":") "--")) work
+                        (append base (list "--out-json" out-f)))))
+            (require (fx= (at r-lo 0) 1) (cat "out-json fsize N-1 expected rc 1, got " (str (at r-lo 0))))
+            (require (and (fx= (at r-eq 0) 0) (equal (read-file out-f) want-json)) "out-json fsize exact N ok"))
+          ;; Verify N-1 leaves old file untouched & 0 temp files.
+          (write-file out-f "untouched2")
+          (let ((r-lo2 (invoke (under c (list pr (cat "--fsize=" (str (fx- rep-sz 1)) ":") "--")) work
+                         (append base (list "--out-json" out-f)))))
+            (require (and (fx= (at r-lo2 0) 1) (equal (read-file out-f) "untouched2"))
+              "out-json fsize N-1 preserved old file")
+            (check-dir-entries fdir (list "out.json") "out-json fsize N-1 zero temp files"))
+          ;; Stdout redirections >, >>, 1<> at exact N and N-1.
+          (let ((run-redir
+                  (lambda ((lim i64) (op str) (init str)) -> ExecRes
+                    (progn
+                      (write-file std-f init)
+                      (invoke (under c (list pr (cat "--fsize=" (str lim) ":") "--"
+                                             "/bin/sh" "-c" (cat "f=$1; shift; exec \"$@\" " op "\"$f\"") "sh" std-f))
+                        work base)))))
+            (let ((r1 (run-redir rep-sz ">" "")))
+              (require (and (fx= (at r1 0) 0) (equal (read-file std-f) want-json)) "stdout > exact N"))
+            (let ((r2 (run-redir (fx- rep-sz 1) ">" "")))
+              (require (and (fx= (at r2 0) 1) (equal (read-file std-f) "")) "stdout > N-1 no SIGXFSZ"))
+            (let ((r3 (run-redir rep-sz ">>" "")))
+              (require (and (fx= (at r3 0) 0) (equal (read-file std-f) want-json)) "stdout >> empty exact N"))
+            (let ((r4 (run-redir rep-sz ">>" "x")))
+              (require (and (fx= (at r4 0) 1) (equal (read-file std-f) "x")) "stdout >> 1B existing over limit"))
+            (let ((r5 (run-redir rep-sz "1<>" (cat want-json "TAIL"))))
+              (require (and (fx= (at r5 0) 0) (equal (read-file std-f) (cat want-json "TAIL"))) "stdout 1<> exact N"))
+            (let ((r6 (run-redir (fx- rep-sz 1) "1<>" "KEEP")))
+              (require (and (fx= (at r6 0) 1) (equal (read-file std-f) "KEEP")) "stdout 1<> N-1 preserved")))
+          ;; --help stdout exact N vs N-1 (check rh-ok before rh-lo truncates std-f!).
+          (let ((rh-ok (invoke (under c (list pr (cat "--fsize=" (str help-sz) ":") "--"
+                                              "/bin/sh" "-c" "f=$1; shift; exec \"$@\" >\"$f\"" "sh" std-f))
+                         work (list "--help"))))
+            (require (and (fx= (at rh-ok 0) 0) (fx= (len (read-file std-f)) help-sz)) "--help fsize exact N"))
+          (let ((rh-lo (invoke (under c (list pr (cat "--fsize=" (str (fx- help-sz 1)) ":") "--"
+                                              "/bin/sh" "-c" "f=$1; shift; exec \"$@\" >\"$f\"" "sh" std-f))
+                         work (list "--help"))))
+            (require (and (fx= (at rh-lo 0) 1) (equal (read-file std-f) "")) "--help fsize N-1 no SIGXFSZ"))
+          ;; /dev/full, closed pipe (EPIPE), and RLIMIT_FSIZE=0 on stderr for --bogus & runtime errors.
+          (let ((rf (invoke (under c (list "/bin/sh" "-c" "exec \"$@\" >/dev/full" "sh")) work base))
+                (rp (invoke (under c (list "/bin/sh" "-c"
+                                           (cat "set -eu; f=$1; shift; rm -f -- \"$f\"; mkfifo -m 600 -- \"$f\"; "
+                                                "(: <\"$f\") & pid=$!; exec >\"$f\"; wait \"$pid\"; rm -f -- \"$f\"; exec \"$@\"")
+                                           "sh" fifo-ep))
+                      work base)))
+            (require (fx= (at rf 0) 1) "stdout /dev/full exit 1")
+            (require (fx= (at rp 0) 1) "stdout closed pipe exit 1"))
+          (let ((re-cli (invoke (under c (list pr "--fsize=0:" "--"
+                                               "/bin/sh" "-c" "f=$1; shift; exec \"$@\" 2>\"$f\"" "sh" std-f))
+                          work (list "--bogus"))))
+            (require (and (fx= (at re-cli 0) 2) (equal (read-file std-f) "")) "cli stderr fsize=0 exit 2"))
+          (let ((re-rt (invoke (under c (list pr "--fsize=0:" "--"
+                                              "/bin/sh" "-c" "f=$1; shift; exec \"$@\" 2>\"$f\"" "sh" std-f))
+                         work (list "--wasm" (cat fdir "/no_such.wasm")))))
+            (require (and (fx= (at re-rt 0) 1) (equal (read-file std-f) "")) "runtime stderr fsize=0 exit 1"))
+          ;; Parent alien-run RLIMIT_FSIZE exact N vs N-1 (including shared-inode >file 2>&1, never SIGXFSZ 153!).
+          (let ((ra-ok (invoke (under c-run (list pr (cat "--fsize=" (str help-sz) ":") "--"
+                                                  "/bin/sh" "-c" "f=$1; shift; exec \"$@\" >\"$f\" 2>&1" "sh" std-f))
+                         work (list "--help"))))
+            (require (and (fx= (at ra-ok 0) 0) (fx= (len (read-file std-f)) help-sz)) "alien-run >file 2>&1 exact N"))
+          (let ((ra-lo (invoke (under c-run (list pr (cat "--fsize=" (str (fx- help-sz 1)) ":") "--"
+                                                  "/bin/sh" "-c" "f=$1; shift; exec \"$@\" >\"$f\" 2>&1" "sh" std-f))
+                         work (list "--help"))))
+            (require (and (fx= (at ra-lo 0) 1) (not (fx= (at ra-lo 0) 153)))
+              (cat "alien-run >file 2>&1 N-1 no SIGXFSZ, got rc=" (str (at ra-lo 0)))))
+          (tool! (list "rm" "-rf" "--" fdir))
+          0)))))

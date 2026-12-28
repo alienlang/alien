@@ -1,0 +1,152 @@
+;;; tests/game/v10_wasm_simd/self_test.aln -- Decoder and frame analysis checks on hand-made bytes for
+;;; test_games_v10_wasm_simd.aln.
+
+(module v10_wasm_simd.self_test
+  (import v10_wasm_simd.support :only (bytes-of chk chk-eq-i chk-throws sort-i64))
+  (import v10_wasm_simd.parser :only (parse-wasm-module WasmBody-bytes WasmMod-imported-funcs))
+  (import v10_wasm_simd.decoder :only (any-f64x2-p count-simd-bodies DecBody-call-sites DecBody-global-gets
+                                       DecBody-global-sets DecBody-simd-offs DecBody-simd-ops decode-func-body-full
+                                       get-named-body-info NamedBody-body NamedBody-fidx NamedBody-mod OffIdx-idx
+                                       OffIdx-off))
+  (import v10_wasm_simd.frames :only (FrameAct-fg-gets FrameAct-fg-sets FrameAct-min-pro-off FrameAct-pro-offs
+                                      get-called-frame-helpers get-frame-activity get-frame-global-indices))
+  (export self-test-decoder-core self-test-decoder-frame)
+
+  ;; Encode a short ASCII string (< 128 bytes) with 1-byte ULEB128 length prefix.
+  (def- enc-str-b ((s str)) -> str
+    (cat (bytes-of (list (len s))) s))
+
+  ;; Encode a short Wasm section (< 128 bytes) with id and 1-byte length.
+  (def- enc-sec-b ((id i64) (payload str)) -> str
+    (cat (bytes-of (list id (len payload))) payload))
+
+  ;; Encode a short Wasm body (< 128 bytes) with 1-byte length prefix.
+  (def- enc-body-b ((body str)) -> str
+    (cat (bytes-of (list (len body))) body))
+
+  ;; Assert every (vec bytes needle msg) entry throws when decoded via decode-func-body-full (mode=0) or parse-wasm-module (mode=1).
+  (def- chk-throws-list ((mode i64) (cases (list (vec any)))) -> bool !try
+    (if (null cases) t
+      (let ((c (car cases)))
+        (chk-throws (lambda () (if (fx= mode 0) (decode-func-body-full (str (at c 0))) (parse-wasm-module (str (at c 0)))))
+          (str (at c 1)) (str (at c 2)))
+        (chk-throws-list mode (cdr cases)))))
+
+  ;; Self-test group 1 & 2: immediates, multi-byte memidx, invalid opcodes/SLEB/nesting/headers/v128.
+  (def self-test-decoder-core () -> bool !try
+    (let* ((hdr (bytes-of (list 0 97 115 109 1 0 0 0)))
+           (synth (bytes-of (list 0 210 253 73 26 68 253 73 253 196 1 0 0 0 26 65 0 40 66 0 253 73 26
+                                  65 0 40 66 0 253 196 1 26 63 128 0 26 65 0 64 128 0 26 11)))
+           (resume (bytes-of (list 0 63 128 1 26 65 0 64 253 1 26 253 73 26 11)))
+           (dup-nm (cat hdr (bytes-of (list 10 7 2 2 0 11 2 0 11 0 14 4 110 97 109 101 1 7 2 0 1 102 1 1 102))))
+           (v128-loc (cat hdr (bytes-of (list 10 6 1 4 1 1 123 11))))
+           (v128-blk (cat hdr (bytes-of (list 10 9 1 7 0 2 123 0 11 26 11))))
+           (v128-glb (cat hdr (bytes-of (list 6 22 1 123 0 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 11)))))
+      (chk-eq-i (len (map-keys (DecBody-simd-ops (decode-func-body-full synth)))) 0 "ignore target bytes in immediates")
+      (chk (has (DecBody-simd-ops (decode-func-body-full resume)) 73) "resume after multi-byte memory.size/grow")
+      (chk-eq-i (len (map-keys (DecBody-simd-ops (decode-func-body-full (bytes-of (list 0 63 254 1 26 11)))))) 0 "multi-byte memory.size")
+      (chk (has (DecBody-simd-ops (decode-func-body-full (bytes-of (list 0 253 140 1 11)))) 140) "accept i16x8.shr_s")
+      (chk-throws-list 0 (list
+        (vec (bytes-of (list 0 254 11)) "Unsupported Wasm opcode" "0xfe")
+        (vec (bytes-of (list 1 1 99 253 73 11)) "Unsupported valtype" "0x63 local")
+        (vec (bytes-of (list 0 28 1 100 253 73 11)) "Unsupported valtype" "0x64 select")
+        (vec (bytes-of (list 0 2 99 253 73 11 11)) "negative SLEB33" "0x63 block")
+        (vec (bytes-of (list 0 2 100 253 73 11 11)) "negative SLEB33" "0x64 block")
+        (vec (bytes-of (list 0 253 154 1 11)) "Unsupported 0xfd SIMD" "reserved 0x9a")
+        (vec (bytes-of (list 0 253 201 128 128 128 128 0 11)) "overlong ULEB128" "overlong uleb")
+        (vec (bytes-of (list 0 65 128 128 128 128 128 0 11)) "overlong SLEB32" "overlong sleb")
+        (vec (bytes-of (list 0 253 12)) "truncated fixed immediate" "trunc v128.const")
+        (vec (bytes-of (list 0 2 64 11)) "unbalanced control nesting" "unbalanced")
+        (vec (bytes-of (list 0 2 64 24 0 11)) "delegate outside try" "del in blk")
+        (vec (bytes-of (list 0 6 64 7 0 24 0 11)) "delegate outside try" "del in catch")
+        (vec (bytes-of (list 0 5 11)) "else outside if" "else")))
+      (chk-throws-list 1 (list
+        (vec (bytes-of (list 0 97)) "invalid Wasm magic" "short hdr")
+        (vec (bytes-of (list 0 97 115 110 1 0 0 0)) "invalid Wasm magic" "bad magic")
+        (vec (bytes-of (list 0 97 115 109 2 0 0 0)) "invalid Wasm magic" "bad ver")
+        (vec (cat hdr (bytes-of (list 10 2 0 255))) "trailing bytes in code" "code trail")
+        (vec (cat hdr (bytes-of (list 0 2 5 97 10 1 0))) "truncated fixed immediate" "sec overread")))
+      (chk-throws (lambda () (get-named-body-info dup-nm "f")) "Ambiguous duplicate Wasm name" "dup name")
+      (chk (and (fx> (at (count-simd-bodies v128-loc 73 196) 1) 0) (fx> (at (count-simd-bodies v128-blk 73 196) 1) 0)
+                (fx> (at (count-simd-bodies v128-glb 73 196) 1) 0)) "v128 local/block/global count as SIMD")
+      t))
+
+  ;; Self-test group 3 & 4: f64x2 classification + synthetic 1-import frame-global/activity unit test.
+  (def self-test-decoder-frame () -> bool
+    (let* ((f64-cases (list (cons 33 (list 0 253 33 0 11)) (cons 34 (list 0 253 34 0 11))
+                            (cons 94 (list 0 253 94 11)) (cons 95 (list 0 253 95 11))
+                            (cons 116 (list 0 253 116 11)) (cons 117 (list 0 253 117 11))
+                            (cons 122 (list 0 253 122 11)) (cons 148 (list 0 253 148 1 11))
+                            (cons 252 (list 0 253 252 1 11)) (cons 253 (list 0 253 253 1 11))
+                            (cons 254 (list 0 253 254 1 11)) (cons 255 (list 0 253 255 1 11))))
+           (_ (check-f64-cases f64-cases))
+           (hdr (bytes-of (list 0 97 115 109 1 0 0 0)))
+           (nm-sub (cat (bytes-of (list 5))
+                        (cat (bytes-of (list 0)) (enc-str-b "imp_fn")
+                             (cat (bytes-of (list 1)) (enc-str-b "__wasm_pro")
+                                  (cat (bytes-of (list 2)) (enc-str-b "__wasm_epi1")
+                                       (cat (bytes-of (list 3)) (enc-str-b "caller_fn")
+                                            (cat (bytes-of (list 4)) (enc-str-b "inline_pro_fn"))))))))
+           (nm-sec (cat (enc-str-b "name") (cat (bytes-of (list 1 (len nm-sub))) nm-sub)))
+           (synth-mod
+            (cat hdr
+                 (cat (enc-sec-b 1 (bytes-of (list 1 96 0 0)))
+                      (cat (enc-sec-b 2 (cat (bytes-of (list 1)) (cat (enc-str-b "e") (cat (enc-str-b "i") (bytes-of (list 0 0))))))
+                           (cat (enc-sec-b 3 (bytes-of (list 4 0 0 0 0)))
+                                (cat (enc-sec-b 10
+                                       (cat (bytes-of (list 4))
+                                            (cat (enc-body-b (bytes-of (list 0 35 2 36 2 35 3 36 3 11)))
+                                                 (cat (enc-body-b (bytes-of (list 0 65 1 36 4 35 2 36 2 11)))
+                                                      (cat (enc-body-b (bytes-of (list 0 16 1 253 73 65 1 36 4 35 3 36 3 16 0 11)))
+                                                           (enc-body-b (bytes-of (list 0 35 3 36 3 253 73 11))))))))
+                                     (enc-sec-b 0 nm-sec)))))))
+           (sc (get-named-body-info synth-mod "caller_fn"))
+           (sfg (get-frame-global-indices (NamedBody-mod sc)))
+           (sc-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body sc))))
+           (sc-fr (get-frame-activity (NamedBody-mod sc) sc-dec sfg))
+           (si (get-named-body-info synth-mod "inline_pro_fn"))
+           (si-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body si))))
+           (si-fr (get-frame-activity (NamedBody-mod si) si-dec sfg)))
+      (chk-eq-i (WasmMod-imported-funcs (NamedBody-mod sc)) 1 "synth 1 import")
+      (chk-eq-i (NamedBody-fidx sc) 3 "caller_fn fidx 3")
+      (chk (equal (sort-i64 (map-keys sfg) nil) (list 2 3)) "frame globals [2, 3] excluding __wasm_epi1 $mvn")
+      (chk (equal (get-called-frame-helpers (NamedBody-mod sc) sc-dec) (list "__wasm_pro")) "called frame helpers")
+      (chk (and (fx= (len (DecBody-call-sites sc-dec)) 2)
+                (fx= (OffIdx-off (car (DecBody-call-sites sc-dec))) 1)
+                (fx= (OffIdx-idx (car (DecBody-call-sites sc-dec))) 1)
+                (fx= (OffIdx-off (car (cdr (DecBody-call-sites sc-dec)))) 13)
+                (fx= (OffIdx-idx (car (cdr (DecBody-call-sites sc-dec)))) 0)) "callSites exact")
+      (chk (and (fx= (len (DecBody-global-gets sc-dec)) 1)
+                (fx= (OffIdx-off (car (DecBody-global-gets sc-dec))) 9)
+                (fx= (OffIdx-idx (car (DecBody-global-gets sc-dec))) 3)
+                (fx= (len (DecBody-global-sets sc-dec)) 2)
+                (fx= (OffIdx-off (car (DecBody-global-sets sc-dec))) 7)
+                (fx= (OffIdx-idx (car (DecBody-global-sets sc-dec))) 4)
+                (fx= (OffIdx-off (car (cdr (DecBody-global-sets sc-dec)))) 11)
+                (fx= (OffIdx-idx (car (cdr (DecBody-global-sets sc-dec)))) 3)) "globalGets/globalSets exact")
+      (chk (and (fx= (len (FrameAct-pro-offs sc-fr)) 1) (fx= (car (FrameAct-pro-offs sc-fr)) 1)
+                (fx= (len (FrameAct-fg-gets sc-fr)) 1) (fx= (OffIdx-off (car (FrameAct-fg-gets sc-fr))) 9)
+                (fx= (len (FrameAct-fg-sets sc-fr)) 1) (fx= (OffIdx-off (car (FrameAct-fg-sets sc-fr))) 11)
+                (fx= (FrameAct-min-pro-off sc-fr) 1)
+                (fx< (FrameAct-min-pro-off sc-fr) (fx- (car (get (DecBody-simd-offs sc-dec) 73)) 1)))
+           "caller_fn outlined prologue before f64x2.lt")
+      (chk (null (get-called-frame-helpers (NamedBody-mod si) si-dec)) "inline_pro_fn 0 helper calls")
+      (chk (and (fx= (len (DecBody-global-gets si-dec)) 1)
+                (fx= (OffIdx-off (car (DecBody-global-gets si-dec))) 1)
+                (fx= (OffIdx-idx (car (DecBody-global-gets si-dec))) 3)
+                (fx= (len (DecBody-global-sets si-dec)) 1)
+                (fx= (OffIdx-off (car (DecBody-global-sets si-dec))) 3)
+                (fx= (OffIdx-idx (car (DecBody-global-sets si-dec))) 3)) "inline_pro_fn globalGets/globalSets exact")
+      (chk (and (fx= (len (FrameAct-fg-sets si-fr)) 1) (fx= (OffIdx-off (car (FrameAct-fg-sets si-fr))) 3)
+                (fx< (FrameAct-min-pro-off si-fr) (fx- (car (get (DecBody-simd-offs si-dec) 73)) 1)))
+           "inline_pro_fn inline global.set before f64x2.lt")
+      t))
+
+  ;; Verify each f64x2 synthetic body decodes and classifies as f64x2-or-mask.
+  (def- check-f64-cases ((cs (list (pair i64 (list i64))))) -> bool
+    (if (null cs)
+      t
+      (let* ((sub-op (car (car cs)))
+             (ops (DecBody-simd-ops (decode-func-body-full (bytes-of (cdr (car cs)))))))
+        (chk (and (has ops sub-op) (any-f64x2-p (map-keys ops))) (cat "f64x2 classify " (str sub-op)))
+        (check-f64-cases (cdr cs))))))

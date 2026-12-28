@@ -1,0 +1,243 @@
+;;; tests/game/bench_runner/reports.aln -- Reports and commands that must match the former JavaScript runner, for
+;;; test_games_bench_runner.aln.
+
+(module bench_runner.reports
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Ctx ctx-elf has-text Out pass swap swap-all swaps))
+  (import bench_runner.checkout :only (bun-json g4-json g4-partial go-json kernel node-json payloads run-elf run-env
+                                       run-logged suite-json write-outputs))
+  (export check-forwarding check-full check-go-lookup check-goldens check-skips digest full-digest g4-digest goldens
+          untimed)
+
+  ;; ---- Digests ----
+
+  ;; SHA-256 of text.
+  (def digest ((text str)) -> str !exec
+    (let ((r (sh/exec-cmd (list "sha256sum") text))) (if (fx= (at r 0) 0) (sub (at r 1) 0 64)
+                                                         (error "sha256sum failed"))))
+
+  ;; results.json with its time replaced, after checking that time's shape.
+  (def untimed ((text str)) -> str
+    (let* ((key "\"timestamp_utc\": \"") (from (fx+ (string-find text key 0) (len key)))
+           (to (string-find text "\"" from)))
+      (if (and (fx= (fx- to from) 24) (string-eq-at text (fx- to 5) ".000Z") (string-eq-at text (fx+ from 10) "T"))
+        (cat (sub text 0 from) "TIME" (sub text to (len text)))
+        (error (cat "bad timestamp_utc: " (sub text from to))))))
+
+  ;; Require a passing run whose stdout and reports in dir have the digests the JavaScript runner gave.
+  (def- expect-golden ((label str) (r Out) (dir str) (want str) (want-g4 str)) -> bool (!io !fs-ro !exec)
+    (and (chk (fx= (at r 0) 0) (cat label ": " (at r 2)))
+         (let* ((report (read-file (sh/path-join dir "results.json")))
+                (got (digest (untimed report)))
+                (got-g4 (digest (read-file (sh/path-join dir "results_g4.json")))))
+           (and (chk (equal (at r 1) report) (cat label ": stdout differs from results.json"))
+                (chk (equal got want) (cat label ": results.json is " got ", the JavaScript runner wrote " want "\n"
+                                           report))
+                (chk (equal got-g4 want-g4) (cat label ": results_g4.json is " got-g4 ", want " want-g4))))))
+
+  ;; Commands of a full run in order, as the JavaScript runner issued them, except that the bridge replaces node -e and
+  ;; bench_g4.aln replaces bench_g4.mjs. Each follows the arguments of its timeout command, which end with the
+  ;; limit in seconds.
+  (def- expected-log ((root str)) -> str
+    (cat "-k 1 -- "
+         (string-join
+           (list "1800 alien-run tools/scripts/build-games-site.aln"
+                 (cat "600 alien --target wasm32-web -O2 --lib --strict-types --wasm-strip --wasm-no-eh "
+                      "--wasm-min-pages 16 --wasm-max-pages 512 --lib-dir lib --file bench/games/bench_kernels_wasm.aln "
+                      "--out-obj build/games/bench_kernels.wasm")
+                 "900 node bench/games/bench_w4.mjs"
+                 "900 bun bench/games/bench_w4.mjs"
+                 "60 go env GOROOT"
+                 "900 go build -o build/games/bench_go.wasm bench/games/g1_g2_go.go"
+                 (cat "900 node bench/games/games_v8_bridge.mjs go-wasm " root "/goroot/lib/wasm/wasm_exec.js "
+                      "build/games/bench_go.wasm 20 300 7")
+                 "900 alien-run --lib-dir lib bench/games/bench_g4.aln --no-write"
+                 (cat "900 node bench/games/games_v8_bridge.mjs sizes " (string-join (payloads) " "))
+                 "900 node bench/games/games_v8_bridge.mjs sizes build/games/bench_go.wasm")
+           "\n-k 1 -- ")
+         "\n"))
+
+  ;; Digest of results.json for node-json, bun-json, go-json and g4-json.
+  (def full-digest () -> str "34628f75cecd3eb35890919a20be818b79c9bffe7c3adf30d73af0a8d344c95b")
+
+  ;; Digest of results_g4.json for g4-json.
+  (def g4-digest () -> str "f8f263a73961a0c1d22fff1010221876fec8f6844373d11bb15bef35219f0bc0")
+
+  ;; ---- Start directories and absent comparators ----
+
+  ;; Reports with all comparators, from the checkout root, a subdirectory, a foreign locale and a program inside the
+  ;; checkout started elsewhere.
+  (def check-full ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((games (cat root "/bench/games"))
+           (want (full-digest))
+           (want-g4 (g4-digest))
+           (at-root (run-logged ctx root))
+           (log (read-file (cat root "/log")))
+           (inside (cat root "/build/games_bench")))
+      (write-file (cat root "/tmpdirs") "")
+      (and (expect-golden "root" at-root games want want-g4)
+           (chk (equal log (expected-log root)) (cat "commands differ:\n" log))
+           (chk (equal (read-file (cat root "/go.env")) "js wasm C unset\n")
+                "go build did not get GOOS=js GOARCH=wasm LC_ALL=C and an unset LANGUAGE")
+           (expect-golden "subdirectory, foreign locale and relative TMPDIR"
+                          (run-elf ctx root (cat games "/deep")
+                                   (list (cons "LC_ALL" "de_DE.UTF-8") (cons "LANGUAGE" "fr")
+                                         (cons "TMPDIR" "../deep/it's")
+                                         (cons "ALIEN_SCRIPT_PATH" "/nonexistent/other.aln"))
+                                   (list "--out-dir" "../../../user"))
+                          (cat root "/user") want want-g4)
+           (chk (equal (read-file (cat root "/g4.env")) (cat root "/bin/node|" games "/deep/../deep/it's\n"))
+                (cat "bench_g4.aln did not get this run's Node and an absolute TMPDIR: "
+                     (read-file (cat root "/g4.env"))))
+           (chk (equal (swap-all (read-file (cat root "/tmpdirs")) (cat games "/deep/../deep/it's\n") "." 0) "..........")
+                (cat "a child did not get an absolute TMPDIR: " (read-file (cat root "/tmpdirs"))))
+           (progn (sys-unlink (cat root "/tmpdirs")) t)
+           (chk (null (sys-readdir (cat games "/deep/it's"))) "a run left files in TMPDIR")
+           (chk (sh/cp-file (ctx-elf ctx) inside) "copy into the checkout")
+           (expect-golden "program inside the checkout, started in /"
+                          (sh/exec-in-dir "/" (run-env root nil) (list "timeout" "-k" "5" "--" "120" inside)
+                                          "") games want
+                          want-g4)
+           (expect-golden "ALIEN_SCRIPT_PATH, started in /"
+                          (run-elf ctx root "/" (list (cons "ALIEN_SCRIPT_PATH" (cat games "/run_all_benchmarks.aln")))
+                                   nil)
+                          games want want-g4)
+           (pass "reports and commands match the JavaScript runner from every start directory"))))
+
+  ;; Reports when comparators are absent and few edits apply. Checksums are huge, tiny or negative zero.
+  (def check-skips ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((games (cat root "/bench/games")) (hide (cat root "/hidden")))
+      (sh/mkdir-p hide)
+      (write-file (cat root "/node.json")
+        (suite-json "Node v24.0.0" (kernel "1" "1" "1" "1.2345678901234568e21")
+                    (kernel "1" "1.005" "2" "1234567890123456800000") (kernel "0.001" "0.0015" "0.002" "-0.0")
+                    (kernel "0.001" "0.001" "0.001" "0")))
+      (write-file (cat root "/g4.json") (g4-partial "49" "51" "0.49" "4.5" "0.241"))
+      (sys-rename (cat root "/bin/go") (cat hide "/go"))
+      (sys-rename (cat root "/bin/bun") (cat hide "/bun"))
+      (let ((none (expect-golden "no Bun, no Go, 49 edits" (run-elf ctx root root nil nil) games
+                                 "a153e87101a236b43a73f0a34173f63429a5b0b27c64a9e58e5d3cd6dfd839d1"
+                                 "60c1e90fecf5065cc748a4b3eb90dc5c729ff17efa93da157a9aefb037b9f457")))
+        (sys-rename (cat hide "/go") (cat root "/bin/go"))
+        (sys-rename (cat hide "/bun") (cat root "/bin/bun"))
+        (write-file (cat root "/node.json")
+          (suite-json "Node v24.0.0" (kernel "2" "3" "4" "123456789012345680000")
+                      (kernel "1" "2" "3" "123456789012345680000")
+                      (kernel "2" "3" "4" "-1.5e-7") (kernel "1" "2" "3" "-1.5e-7")))
+        (write-file (cat root "/bun.json")
+          (suite-json "Bun 1.3.0" (kernel "2" "3" "4" "123456789012345680000")
+                      (kernel "1" "4" "5" "123456789012345680000")
+                      (kernel "2" "3" "4" "-1.5e-7") (kernel "1" "2" "3" "0.00005")))
+        (write-file (cat root "/g4.json") (g4-partial "0" "100" "0" "\"not-reached (> 250 ms)\"" "null"))
+        (sys-rename (cat root "/goroot/lib/wasm/wasm_exec.js") (cat hide "/wasm_exec.js"))
+        (let ((zero (expect-golden "Go without wasm_exec.js, 0 edits" (run-elf ctx root root nil nil) games
+                                   "796d0e378c12e342ca00d20538ceaa391818a119e3d827094d67afb2ac154164"
+                                   "589bbd4f35bb7c04c3e208b9e80d7d64ccae2ad9cecb70e39d75a597b3d0d218")))
+          (sys-rename (cat hide "/wasm_exec.js") (cat root "/goroot/lib/wasm/wasm_exec.js"))
+          (write-outputs root)
+          (and none zero
+               (pass "reports match with absent comparators, 0 and 49 applied edits, -0 and 21-digit checksums"))))))
+
+  ;; ---- Edge values ----
+
+  ;; One run whose reports the JavaScript runner fixed: child outputs, both digests, and texts results.json must hold.
+  (struct Golden (label str) (node str) (bun str) (go str) (g4 str) (want str) (want-g4 str) (texts (list str)))
+
+  ;; Kernel record with checksum 1 whose runs all took ms.
+  (def- flat ((ms str)) -> str (kernel ms ms ms "1"))
+
+  ;; Go reply with checksum 1 whose samples are all g1 and all g2 ms.
+  (def- flat-go ((g1 str) (g2 str)) -> str
+    (let ((ones "[1, 1, 1, 1, 1, 1, 1]"))
+      (cat "{\"g1\": {\"samples\": " (swap-all ones "1" g1 0) ", \"checksums\": " ones "}, \"g2\": {\"samples\": "
+           (swap-all ones "1" g2 0) ", \"checksums\": " ones "}}\n")))
+
+  ;; Runs at the edges of the number range and of the rules. A median of 1e308 ms overflows us_per_tick, and one of 5e-324
+  ;; ms overflows the ratio to JavaScript. In binary, 0.29 of 100 edits is a little under 29, so the count needs rounding.
+  ;; The compile median may exceed p50_ms by the slack of 0.001 ms.
+  (def goldens () -> (list Golden)
+    (list
+      (make-golden "ties are not wins" (suite-json "Node v24.0.0" (flat "8.125") (flat "8.125") (flat "9") (flat "10"))
+                   (suite-json "Bun 1.3.0" (flat "8") (flat "9") (flat "9.5") (flat "9.5")) (flat-go "9" "9") (g4-json)
+                   "2327c9ee34aece985ac076d9f84784e611cb3eeb4b9f2c90d1cc2b4ce4ab4dee" (g4-digest)
+                   (list "\"compiler_ceiling_note\": \"1/4 #1 vs"))
+      (make-golden "median 1e308"
+                   (suite-json "Node v24.0.0" (flat "1e308") (flat "1e308") (flat "1e308") (flat "1.5e308"))
+                   (suite-json "Bun 1.3.0" (flat "1") (flat "1e308") (flat "2") (flat "3"))
+                   (flat-go "1e308" "7") (g4-json)
+                   "3134f76db864c72c59aad657cd00e44a0b397ecaceb78b5e30264b37d55311ba" (g4-digest)
+                   (list "\"us_per_tick\": null" "Node G2A 1e+308 ms (1.50x JS)"))
+      (make-golden "median 5e-324" (suite-json "Node v24.0.0" (flat "5e-324") (flat "2") (flat "5e-324") (flat "2"))
+                   (suite-json "Bun 1.3.0" (flat "5e-324") (flat "5e-324") (flat "5e-324") (flat "1e308"))
+                   (flat-go "1" "2") (g4-json)
+                   "49cc7b1eefbce07825476e24c500f23b9a29f777290a4cd728fe8a3fe86e5616" (g4-digest)
+                   (list "\"speedup_alien_vs_js\": null"
+                         "Node G2A 0.00 ms (Infinityx JS); Bun G2A 0.00 ms (Infinityx JS)."))
+      (make-golden "status inside records"
+                   (swap-all (node-json) "{\"ticks\"" "{\"status\": \"SKIP\", \"ticks\"" 0)
+                   (swap (bun-json) "{\"alien_wasm_o2\"" "{\"status\": \"FAIL\", \"alien_wasm_o2\"") (go-json)
+                   (swaps (g4-json) (list (cons "{\"opt\"" "{\"status\": \"SKIP\", \"opt\"")
+                                          (cons "{\"obs_window_ms\"" "{\"status\": \"FAIL\", \"obs_window_ms\"")))
+                   (full-digest) (g4-digest) nil)
+      (make-golden "leap day" (node-json) (bun-json) (go-json) (swap (g4-json) "2026-01-02T03" "2024-02-29T03")
+                   (full-digest) "e067c20cea13a6aba9f277cbe34a5d17c8d480e90e79c56a4a5c1058df7332e9" nil)
+      (make-golden "29 edits" (node-json) (bun-json) (go-json) (g4-partial "29" "71" "0.29" "4.5" "0.241")
+                   "28cf8bc32dce3c2063d3482247fe1466574d8df42c9b7fbadc0f38eca1511c9a"
+                   "0d4bc142e46a63d21c49a26e55dc4ddba450fc491cd0920ae81801d6046f08a5"
+                   (list "\"applied_fraction_16_67ms_all_submitted\": 0.29,"))
+      (make-golden "compile median within the slack" (node-json) (bun-json) (go-json)
+                   (swap (g4-json) "\"livec_compile_p50_ms\": 0.25" "\"livec_compile_p50_ms\": 1.501")
+                   "39c09f0657fd050ca177b2a2fbc205f1cbb526cf19b6573d12b1fb1ac9cb66a5"
+                   "994e9ef6cefb5ab9fe692aae5737cd2f6c637dafac56e6443382299d84a3e173"
+                   (list "\"livec_compile_p50_ms\": 1.501,"))))
+
+  ;; True when text has each of the needles.
+  (def- has-all ((text str) (needles (list str))) -> bool !io
+    (or (null needles)
+        (and (chk (has-text text (car needles)) (cat "results.json lacks " (car needles))) (has-all text (cdr needles)))))
+
+  ;; Run each fixture and compare its reports.
+  (def check-goldens ((ctx Ctx) (root str) (gs (list Golden)) (n i64)) -> bool (!io !fs !fs-ro !exec)
+    (if (null gs)
+      (progn
+        (write-outputs root)
+        (pass (cat "reports match for " (str n)
+                   " runs with ties, infinite ratios, nested status, a leap day, 29 edits and compile slack")))
+      (let ((g (car gs)) (games (cat root "/bench/games")))
+        (write-file (cat root "/node.json") (golden-node g))
+        (write-file (cat root "/bun.json") (golden-bun g))
+        (write-file (cat root "/go.json") (golden-go g))
+        (write-file (cat root "/g4.json") (golden-g4 g))
+        (and (expect-golden (golden-label g) (run-elf ctx root root nil nil) games (golden-want g) (golden-want-g4 g))
+             (has-all (read-file (cat games "/results.json")) (golden-texts g))
+             (check-goldens ctx root (cdr gs) (fx+ n 1))))))
+
+  ;; ---- Go lookup and forwarded warnings ----
+
+  ;; Go before 1.24 keeps wasm_exec.js in misc/wasm, and a go that cannot run hides none that can.
+  (def check-go-lookup ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((new (cat root "/goroot/lib/wasm/wasm_exec.js")) (old (cat root "/goroot/misc/wasm/wasm_exec.js"))
+          (blocked (cat root "/blocked")))
+      (sh/mkdir-p (cat root "/goroot/misc/wasm"))
+      (sh/mkdir-p blocked)
+      (write-file (cat blocked "/go") "")
+      (sys-rename new old)
+      (write-file (cat root "/log") "")
+      (let ((r (run-elf ctx root root (list (cons "PATH" (cat blocked ":" root "/bin"))) nil)))
+        (sys-rename old new)
+        (and (expect-golden "misc/wasm and a blocked go" r (cat root "/bench/games") (full-digest) (g4-digest))
+             (chk (equal (read-file (cat root "/log"))
+                         (swap (expected-log root) "/goroot/lib/wasm/wasm_exec.js" "/goroot/misc/wasm/wasm_exec.js"))
+                  "the bridge did not get misc/wasm/wasm_exec.js")
+             (pass "Go is found past a go that cannot run, with wasm_exec.js in misc/wasm")))))
+
+  ;; What a successful child prints on stderr reaches the caller, and its stdout stays out of the report.
+  (def check-forwarding ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (cat root "/build/alien-run"))
+           (saved (read-file path))
+           (_noisy (write-file path (cat saved "echo building games\necho stale cache >&2\n")))
+           (r (run-elf ctx root root nil nil)))
+      (write-file path saved)
+      (and (expect-golden "build with a warning" r (cat root "/bench/games") (full-digest) (g4-digest))
+           (chk (has-text (at r 2) "stale cache\n") (cat "the warning of a successful child is lost: " (at r 2)))
+           (pass "warnings of a successful child reach stderr")))))

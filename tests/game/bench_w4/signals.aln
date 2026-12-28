@@ -1,0 +1,92 @@
+;;; tests/game/bench_w4/signals.aln -- Cleanup after SIGINT, SIGHUP, SIGTERM and SIGKILL for bench_w4_test.aln.
+
+(module bench_w4.signals
+  (import sh :as sh)
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-cmd ctx-env ctx-mock-worker ctx-node ctx-repo ctx-root
+                                  ctx-wasm ctx-worker in-root make-ctx require StrList tool!))
+  (export check-signal-cleanup)
+
+  ;; Sends one signal (group or direct PID) while the worker and a grandchild are running, then verifies
+  ;; that worker, grandchild and TMPDIR scratch dir are gone and that the output directory is as before.
+  (def- signal-cleanup-case ((c Ctx) (sig str) (direct-pid bool) (tag str)) -> bool (!fs !fs-ro !exec)
+    (let* ((sdir (in-root c (cat "sig_" tag "_" sig (if direct-pid "_pid" "_grp"))))
+           (odir (cat sdir "/out"))
+           (tiso (cat sdir "/tmp"))
+           (out-f (cat odir "/out.json"))
+           (pids-f (cat sdir "/pids"))
+           (eng (cat sdir "/hang_eng.sh"))
+           (eng-src (cat "#!/bin/sh\n"
+                         "sleep 100 &\n"
+                         "gpid=$!\n"
+                         "echo \"$$ $gpid\" >\"$SIG_PIDS.new\"\n"
+                         "mv \"$SIG_PIDS.new\" \"$SIG_PIDS\"\n"
+                         "exec sleep 100\n"))
+           (driver
+             (cat "set -eu\n"
+                  "tiso=$1; pids=$2; sig=$3; direct=$4; shift 4\n"
+                  "rm -f -- \"$pids\" \"$pids.new\"\n"
+                  "has_scratch() { for d in \"$tiso\"/alien-w4.*; do [ -e \"$d\" ] && return 0; done; return 1; }\n"
+                  "if [ \"$direct\" = 1 ]; then\n"
+                  "  env --default-signal=INT --default-signal=HUP --default-signal=TERM --default-signal=QUIT "
+                  "TMPDIR=\"$tiso\" SIG_PIDS=\"$pids\" \"$@\" >/dev/null 2>&1 &\n"
+                  "else\n"
+                  "  env --default-signal=INT --default-signal=HUP --default-signal=TERM --default-signal=QUIT "
+                  "TMPDIR=\"$tiso\" SIG_PIDS=\"$pids\" timeout -k 5 -- 60 \"$@\" >/dev/null 2>&1 &\n"
+                  "fi\n"
+                  "rpid=$!\n"
+                  "n=0; while [ $n -lt 200 ]; do\n"
+                  "  [ -s \"$pids\" ] && break\n"
+                  "  kill -0 \"$rpid\" 2>/dev/null || { echo \"runner_exited_early\"; exit 1; }\n"
+                  "  sleep 0.02; n=$((n + 1))\n"
+                  "done\n"
+                  "if [ ! -s \"$pids\" ]; then\n"
+                  "  kill -s KILL \"$rpid\" 2>/dev/null || true; echo \"timeout_waiting_start\"; exit 1\n"
+                  "fi\n"
+                  "read -r wpid gpid <\"$pids\"\n"
+                  "if [ \"$direct\" = 1 ]; then kill -s \"$sig\" \"$rpid\"; else kill -s \"$sig\" -- \"-$rpid\"; fi\n"
+                  "wait \"$rpid\" 2>/dev/null || true\n"
+                  "n=0; while [ $n -lt 100 ]; do\n"
+                  "  if ! kill -0 \"$wpid\" 2>/dev/null && ! kill -0 \"$gpid\" 2>/dev/null "
+                  "     && ! has_scratch; then echo \"cleaned\"; exit 0; fi\n"
+                  "  sleep 0.05; n=$((n + 1))\n"
+                  "done\n"
+                  "echo \"leaked w=$(kill -0 $wpid 2>/dev/null && echo alive || echo dead) "
+                  "g=$(kill -0 $gpid 2>/dev/null && echo alive || echo dead) "
+                  "scratch=$(has_scratch && echo leaked || echo clean)\"\n"
+                  "kill -s KILL \"$wpid\" \"$gpid\" 2>/dev/null || true\n"
+                  "exit 1\n")))
+      (tool! (list "mkdir" "-p" "--" odir tiso))
+      (write-file out-f "untouched")
+      (write-file eng eng-src)
+      (tool! (list "chmod" "755" "--" eng))
+      (let ((r (sh/exec-in-dir (in-root c "work") (ctx-env c)
+                 (append (list "timeout" "-k" "2" "45" "/bin/sh" "-c" driver "sh"
+                               tiso pids-f sig (if direct-pid "1" "0"))
+                   (append (ctx-cmd c)
+                     (list "--engine" eng "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c)
+                           "--out-json" out-f "--timeout-sec" "60")))
+                 "")))
+        (require (and (fx= (at r 0) 0) (equal (at r 1) "cleaned\n"))
+          (cat "signal cleanup " tag " SIG" sig ": rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))
+        (require (equal (read-file out-f) "untouched") (cat "signal cleanup " tag " SIG" sig " preserved out"))
+        (check-dir-entries odir (list "out.json") (cat "signal cleanup " tag " SIG" sig " zero temps"))
+        (check-dir-entries tiso nil (cat "signal cleanup " tag " SIG" sig " zero scratch dirs"))
+        (tool! (list "rm" "-rf" "--" sdir)))))
+
+  ;; Iterates over a list of signal names for one runner mode.
+  (def- signal-cleanup-loop ((c Ctx) (tag str) (sigs StrList)) -> bool (!fs !fs-ro !exec)
+    (if (null sigs)
+      t
+      (and (signal-cleanup-case c (car sigs) nil tag)
+           (signal-cleanup-loop c tag (cdr sigs)))))
+
+  ;; Runs signal cleanup checks on the ELF, alien-run and the Node shim. A signal to one PID only has to work for the runner
+  ;; itself: Ctrl-C and timeout signal the whole group, which includes the launchers.
+  (def check-signal-cleanup ((c-elf Ctx) (c-run Ctx)) -> bool (!fs !fs-ro !exec)
+    (let ((c-shim (make-ctx (ctx-repo c-elf) (ctx-root c-elf) (ctx-wasm c-elf) (ctx-worker c-elf)
+                    (ctx-mock-worker c-elf) (ctx-node c-elf) (list (ctx-node c-elf) (ctx-worker c-elf)) (ctx-env c-elf))))
+      (and (signal-cleanup-loop c-elf "elf" (list "INT" "HUP" "TERM" "KILL"))
+           (signal-cleanup-loop c-run "run" (list "INT" "HUP" "TERM" "KILL"))
+           (signal-cleanup-loop c-shim "shim" (list "INT" "KILL"))
+           (signal-cleanup-case c-elf "TERM" t "elf")
+           (signal-cleanup-case c-elf "KILL" t "elf")))))

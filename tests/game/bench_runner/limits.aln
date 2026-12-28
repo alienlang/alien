@@ -1,0 +1,175 @@
+;;; tests/game/bench_runner/limits.aln -- Runs under RLIMIT_FSIZE, and with a bad /proc/self/limits or fdinfo, for
+;;; test_games_bench_runner.aln.
+
+(module bench_runner.limits
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Ctx ctx-dir ctx-elf expect-fail has-text Out src strict-build))
+  (import bench_runner.checkout :only (run-env))
+  (export check-high-fsize check-proc-trunc run-redir)
+
+  ;; ---- Bind-mounted /proc files ----
+
+  ;; Run a shell snippet inside the stand-in checkout environment.
+  (def run-redir ((root str) (snippet str) (args (list str))) -> Out !exec
+    (sh/exec-in-dir root (run-env root nil)
+      (append (list "timeout" "-k" "5" "--" "120" "/bin/sh" "-c" (cat "PATH=/usr/bin:/bin\n" snippet) "_") args) ""))
+
+  ;; Verify compiled run_all_benchmarks --self-test fails closed (exit 1, 0 stdout bytes, output unchanged) when
+  ;; /proc/self/limits is bind-mounted to content.
+  (def- bind-limits-refuses ((root str) (unshare str) (elf str) (label str) (content str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((lim (cat root "/bad.limits"))
+           (out (cat root "/badlim.out"))
+           (_prep (progn (write-file lim content) (write-file out "keep")))
+           (r (run-redir root
+                (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" || exit 91; "
+                     "exec \"$2\" --self-test >>\"$3\"' _ \"$2\" \"$3\" \"$4\"")
+                (list unshare lim elf out))))
+      (and (expect-fail label r 1 "/proc/self/limits")
+           (chk (has-text (at r 2) "[FAIL] run_all_benchmarks: ") (cat label " stderr: " (at r 2)))
+           (chk (equal (read-file out) "keep") (cat label ": modified output")))))
+
+  ;; Verify compiled run_all_benchmarks --self-test fails closed (exit 1, 0 stdout bytes, output unchanged) when
+  ;; /proc/self/fdinfo/1 is bind-mounted to info on an append-opened stdout file with initial content init under
+  ;; prlimit --fsize=fsize.
+  (def- bind-fdinfo-refuses ((root str) (unshare str) (elf str) (label str) (info str) (fsize str) (init str))
+      -> bool (!io !fs !fs-ro !exec)
+    (let* ((dir (cat root "/bad-fdinfo"))
+           (out (cat root "/badfd.out"))
+           (_prep (progn (sh/mkdir-p dir) (write-file (cat dir "/1") info) (write-file out init)))
+           (r (run-redir root
+                (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/fdinfo\" || exit 91; "
+                     "exec prlimit --fsize=\"$2\" \"$3\" --self-test >>\"$4\"' _ \"$2\" \"$3\" \"$4\" \"$5\"")
+                (list unshare dir fsize elf out))))
+      (and (expect-fail label r 1 "/proc/self/fdinfo")
+           (chk (has-text (at r 2) "[FAIL] run_all_benchmarks: ") (cat label " stderr: " (at r 2)))
+           (chk (equal (read-file out) init) (cat label ": modified output")))))
+
+  ;; Verify compiled run_all_benchmarks --self-test fails closed (exit 1, 0 stdout bytes, output unchanged) on malformed,
+  ;; truncated, soft > hard, overwide and indented-duplicate /proc/self/limits and truncated or > u32 /proc/self/fdinfo/1
+  ;; (via unshare -rm mount-bind), while accepting finite 64-bit u64_max-1 hard limits.
+  (def check-proc-trunc ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((elf (ctx-elf ctx))
+           (unshare (or (sh/sys-which "unshare") "/usr/bin/unshare"))
+           (trunc-lim (cat root "/trunc.limits"))
+           (good-lim (cat root "/good.limits"))
+           (fdinfo-dir (cat root "/trunc-fdinfo"))
+           (f-good (cat root "/goodlim.out"))
+           (seed60 "012345678901234567890123456789012345678901234567890123456789")
+           (seed100 (cat "01234567890123456789012345678901234567890123456789"
+                         "01234567890123456789012345678901234567890123456789"))
+           (_prep (progn
+                    (sh/mkdir-p fdinfo-dir)
+                    (write-file trunc-lim "Max file size             unlimited ")
+                    (write-file good-lim "Max file size             4096                 18446744073709551614 bytes\n")
+                    (write-file (cat fdinfo-dir "/1") "pos:\t0\nflags:\t010")
+                    (write-file f-good "")))
+           (able (sh/exec-timeout 20 nil
+                   (list unshare "-rm" "/bin/sh" "-c"
+                         (cat "PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" && "
+                              "mount --bind \"$2\" \"/proc/$$/fdinfo\"")
+                         "_" trunc-lim fdinfo-dir)
+                   "")))
+      (if (not (fx= (at able 0) 0))
+        (progn (print (cat "[SKIP] games_bench_runner: /proc mount-bind truncation checks: " (at able 2))) t)
+        (let* ((r-good
+                 (run-redir root
+                   (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" || exit 91; "
+                        "exec \"$2\" --self-test >>\"$3\"' _ \"$2\" \"$3\" \"$4\"")
+                   (list unshare good-lim elf f-good))))
+          (and (bind-limits-refuses root unshare elf "--self-test truncated /proc/self/limits"
+                                    "Max file size             unlimited ")
+               (bind-limits-refuses root unshare elf "--self-test soft > hard /proc/self/limits"
+                                    "Max file size             4096                 10                   bytes\n")
+               (bind-limits-refuses root unshare elf "--self-test unlimited > finite hard /proc/self/limits"
+                                    "Max file size             unlimited            7                    bytes\n")
+               (bind-limits-refuses root unshare elf "--self-test hard >= UINT64_MAX /proc/self/limits"
+                                    "Max file size             4096                 18446744073709551615 bytes\n")
+               (bind-limits-refuses root unshare elf "--self-test indented duplicate /proc/self/limits"
+                                    (cat "Max file size             4096                 4096                 bytes\n"
+                                         " Max file size            100                  100                  bytes\n"))
+               (chk (and (fx= (at r-good 0) 0) (equal (at r-good 1) "") (equal (at r-good 2) "")
+                         (equal (read-file f-good) "[PASS] run_all_benchmarks validator self-test\n"))
+                    (cat "--self-test valid u64_max-1 hard /proc/self/limits: rc=" (str (at r-good 0)) " "
+                         (at r-good 1) (at r-good 2)))
+               (bind-fdinfo-refuses root unshare elf "--self-test truncated /proc/self/fdinfo"
+                                    "pos:\t0\nflags:\t010" "100" seed60)
+               (bind-fdinfo-refuses root unshare elf "--self-test overwide flags on append file at RLIMIT_FSIZE"
+                                    "pos:\t0\nflags:\t040000000000\n" "100" seed100)
+               (bind-fdinfo-refuses root unshare elf "--self-test overwide flags on empty append file"
+                                    "pos:\t0\nflags:\t040000000000\n" "100" ""))))))
+
+  ;; ---- Limits above INT64_MAX ----
+
+  ;; Program that calls host/publish on argv[1] with a 100-byte JSON document ("<97 digits>"\n), exiting 0 on success
+  ;; or 1 with stderr on failure.
+  (def- pubprobe-source () -> str
+    (string-join
+      (list "(import games_bench_host :as host)"
+            "(import games_bench_json :as js)"
+            "(import result :as res)"
+            "(import result_io :as rio)"
+            "(def- body97 () -> str"
+            "  (cat \"01234567890123456789012345678901234567890123456789\""
+            "       \"01234567890123456789012345678901234567890123456\"))"
+            "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)"
+            "  (let ((path (nth 1 (sys-argv))))"
+            "    (match (rio/try-result (lambda () -> bool (host/publish path (js/JStr (body97)))))"
+            "      ((res/Ok _) 0)"
+            "      ((res/Err e) (progn (host/write-stderr (cat \"[FAIL] pubprobe: \" e \"\\n\")) 1)))))\n")
+      "\n"))
+
+  ;; Verify live prlimit with finite soft RLIMIT_FSIZE > INT64_MAX fails closed (exit 1/2, never 153 SIGXFSZ, 0 bytes
+  ;; written, 0 .tmp.* leftovers, old report intact).
+  (def- check-high-fsize-refuses ((root str) (elf str) (pub-elf str) (specs (list str)) (i i64))
+      -> bool (!io !fs !fs-ro !exec)
+    (if (null specs)
+      t
+      (let* ((spec (car specs))
+             (tag (str i))
+             (out (cat root "/hi-" tag ".out"))
+             (err (cat root "/hi-" tag ".err"))
+             (pdir (cat root "/hi-pub-" tag))
+             (pfile (cat pdir "/report.json"))
+             (_prep (progn (sh/mkdir-p pdir) (write-file pfile "old")))
+             (r-out (run-redir root "prlimit --fsize=\"$1\" \"$2\" --self-test >\"$3\"" (list spec elf out)))
+             (r-err (run-redir root "prlimit --fsize=\"$1\" \"$2\" --bogus 2>\"$3\"" (list spec elf err)))
+             (r-pub (run-redir root "prlimit --fsize=\"$1\" \"$2\" \"$3\"" (list spec pub-elf pfile))))
+        (and (expect-fail (cat "--self-test > under RLIMIT_FSIZE=" spec) r-out 1 "exceeds RLIMIT_FSIZE")
+             (chk (has-text (at r-out 2) "[FAIL] run_all_benchmarks: ") (cat "--self-test > stderr: " (at r-out 2)))
+             (chk (equal (read-file out) "") (cat "--self-test > under RLIMIT_FSIZE=" spec " wrote bytes"))
+             (chk (and (fx= (at r-err 0) 2) (equal (at r-err 1) "") (equal (read-file err) ""))
+                  (cat "--bogus 2> under RLIMIT_FSIZE=" spec ": rc=" (str (at r-err 0)) " " (at r-err 1) (at r-err 2)))
+             (expect-fail (cat "publish under RLIMIT_FSIZE=" spec) r-pub 1 "exceeds RLIMIT_FSIZE")
+             (chk (has-text (at r-pub 2) "[FAIL] pubprobe: ") (cat "publish stderr: " (at r-pub 2)))
+             (chk (and (equal (read-file pfile) "old") (equal (sys-readdir pdir) (list "report.json")))
+                  (cat "publish under RLIMIT_FSIZE=" spec " modified target or left .tmp.* files"))
+             (check-high-fsize-refuses root elf pub-elf (cdr specs) (fx+ i 1))))))
+
+  ;; Verify live prlimit with finite soft RLIMIT_FSIZE > INT64_MAX fails closed and 4096:9223372036854775808 succeeds.
+  (def check-high-fsize ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((elf (ctx-elf ctx))
+           (pub-src (sh/path-join (ctx-dir ctx) "pubprobe.aln"))
+           (pub-elf (sh/path-join (ctx-dir ctx) "pubprobe"))
+           (want100 (cat "\"01234567890123456789012345678901234567890123456789"
+                         "01234567890123456789012345678901234567890123456\"\n"))
+           (ok-out (cat root "/hi-ok.out"))
+           (ok-dir (cat root "/hi-pub-ok"))
+           (ok-file (cat ok-dir "/report.json"))
+           (_prep (progn (write-file pub-src (pubprobe-source)) (sh/mkdir-p ok-dir) (write-file ok-file "old")))
+           (built (strict-build ctx pub-src (list "--lib-dir" (src ctx "bench/games") "--out-elf" pub-elf))))
+      (and built
+           (check-high-fsize-refuses root elf pub-elf
+                                     (list "9223372036854775808:unlimited" "9223372036854775808:18446744073709551614") 0)
+           (let ((r-ok (run-redir root "prlimit --fsize=4096:9223372036854775808 \"$1\" --self-test >\"$2\""
+                                  (list elf ok-out)))
+                 (r-pok (run-redir root "prlimit --fsize=4096:9223372036854775808 \"$1\" \"$2\""
+                                   (list pub-elf ok-file))))
+             (and (chk (and (fx= (at r-ok 0) 0) (equal (at r-ok 1) "") (equal (at r-ok 2) "")
+                            (equal (read-file ok-out) "[PASS] run_all_benchmarks validator self-test\n"))
+                       (cat "--self-test > under RLIMIT_FSIZE=4096:9223372036854775808: rc=" (str (at r-ok 0)) " "
+                            (at r-ok 1) (at r-ok 2)))
+                  (chk (and (fx= (at r-pok 0) 0) (equal (at r-pok 1) "") (equal (at r-pok 2) "")
+                            (equal (read-file ok-file) want100)
+                            (equal (sys-readdir ok-dir) (list "report.json")))
+                       (cat "publish under RLIMIT_FSIZE=4096:9223372036854775808: rc=" (str (at r-pok 0)) " "
+                            (at r-pok 1) (at r-pok 2)))))))))

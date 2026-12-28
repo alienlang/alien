@@ -1,0 +1,132 @@
+;;; tests/game/v10_wasm_simd/frames.aln -- Shadow-frame globals, prologue and epilogue helpers of decoded bodies for
+;;; test_games_v10_wasm_simd.aln.
+
+(module v10_wasm_simd.frames
+  (import str :as s)
+  (import v10_wasm_simd.parser :only (WasmBody-bytes WasmMod WasmMod-bodies WasmMod-func-names
+                                      WasmMod-imported-funcs))
+  (import v10_wasm_simd.decoder :only (DecBody DecBody-call-sites DecBody-calls DecBody-global-gets
+                                       DecBody-global-sets decode-func-body-full OffIdx OffIdx-idx OffIdx-off))
+  (export FrameAct-epi-helpers FrameAct-epi-offs FrameAct-fg-gets FrameAct-fg-sets FrameAct-min-pro-off
+          FrameAct-pro-helpers FrameAct-pro-offs get-called-frame-helpers get-frame-activity
+          get-frame-global-indices)
+
+  ;; ---- Frame globals and helper calls ----
+
+  ;; Add all global indices from OffIdx list into map.
+  (def- add-gidxs ((xs (list OffIdx)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null xs) acc (add-gidxs (cdr xs) (put acc (OffIdx-idx (car xs)) t))))
+
+  ;; Scan one helper's function indices to collect shadow-frame globals.
+  (def- collect-helper-globals ((mod WasmMod) (idxs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null idxs)
+      acc
+      (let* ((li (fx- (car idxs) (WasmMod-imported-funcs mod)))
+             (bodies (WasmMod-bodies mod)))
+        (if (or (fx< li 0) (fx>= li (len bodies)))
+          (collect-helper-globals mod (cdr idxs) acc)
+          (let* ((dec (decode-func-body-full (WasmBody-bytes (at bodies li))))
+                 (acc1 (add-gidxs (DecBody-global-sets dec) acc))
+                 (acc2 (add-gidxs (DecBody-global-gets dec) acc1)))
+            (collect-helper-globals mod (cdr idxs) acc2))))))
+
+  ;; Walk function-name map to discover $fp/$ssp shadow-frame globals from __wasm_pro* and non-__wasm_epi1 __wasm_epi*.
+  (def- frame-globals-loop ((mod WasmMod) (names (list str)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null names)
+      acc
+      (let ((nm (car names)))
+        (if (or (s/starts-with nm "__wasm_pro")
+                (and (s/starts-with nm "__wasm_epi") (not (equal nm "__wasm_epi1"))))
+          (frame-globals-loop mod (cdr names) (collect-helper-globals mod (get (WasmMod-func-names mod) nm) acc))
+          (frame-globals-loop mod (cdr names) acc)))))
+
+  ;; Dynamically discover compacted shadow-frame global indices ($fp/$ssp).
+  (def get-frame-global-indices ((mod WasmMod)) -> (map i64 bool)
+    (frame-globals-loop mod (map-keys (WasmMod-func-names mod)) (map)))
+
+  ;; Collect names of __wasm_pro* and __wasm_epi* helpers called by dec.
+  (def- called-frame-helpers-loop ((fnames (map str (list i64))) (names (list str)) (calls (map i64 bool))
+                                   (acc (list str))) -> (list str)
+    (if (null names)
+      (reverse acc)
+      (let ((nm (car names)))
+        (if (or (s/starts-with nm "__wasm_pro") (s/starts-with nm "__wasm_epi"))
+          (called-frame-helpers-loop fnames (cdr names) calls (add-if-called nm (get fnames nm) calls acc))
+          (called-frame-helpers-loop fnames (cdr names) calls acc)))))
+
+  ;; Append nm once per matching called index.
+  (def- add-if-called ((nm str) (idxs (list i64)) (calls (map i64 bool)) (acc (list str))) -> (list str)
+    (if (null idxs)
+      acc
+      (add-if-called nm (cdr idxs) calls (if (has calls (car idxs)) (cons nm acc) acc))))
+
+  ;; Return list of __wasm_pro* / __wasm_epi* helper names called by dec.
+  (def get-called-frame-helpers ((mod WasmMod) (dec DecBody)) -> (list str)
+    (called-frame-helpers-loop (WasmMod-func-names mod) (map-keys (WasmMod-func-names mod)) (DecBody-calls dec) nil))
+
+  ;; ---- Frame activity ----
+
+  ;; Summary of outlined/inline frame prologue and global activity inside a Wasm body.
+  (struct FrameAct
+    (pro-helpers (list str))
+    (epi-helpers (list str))
+    (pro-offs (list i64))
+    (epi-offs (list i64))
+    (fg-gets (list OffIdx))
+    (fg-sets (list OffIdx))
+    (min-pro-off i64))
+
+  ;; Populate index -> name maps for __wasm_pro* and __wasm_epi* helpers.
+  (def- map-idxs-to-name ((idxs (list i64)) (nm str) (m (map i64 str))) -> (map i64 str)
+    (if (null idxs) m (map-idxs-to-name (cdr idxs) nm (put m (car idxs) nm))))
+
+  ;; Build (pro-map . epi-map) from module function-name map.
+  (def- build-frame-helper-maps ((fnames (map str (list i64))) (names (list str))
+                                 (pm (map i64 str)) (em (map i64 str))) -> (pair (map i64 str) (map i64 str))
+    (if (null names)
+      (cons pm em)
+      (let ((nm (car names)))
+        (cond
+          ((s/starts-with nm "__wasm_pro")
+           (build-frame-helper-maps fnames (cdr names) (map-idxs-to-name (get fnames nm) nm pm) em))
+          ((s/starts-with nm "__wasm_epi")
+           (build-frame-helper-maps fnames (cdr names) pm (map-idxs-to-name (get fnames nm) nm em)))
+          (t (build-frame-helper-maps fnames (cdr names) pm em))))))
+
+  ;; Filter OffIdx entries whose idx is in frame-globals.
+  (def- filter-fg ((xs (list OffIdx)) (fgs (map i64 bool)) (acc (list OffIdx))) -> (list OffIdx)
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (filter-fg (cdr xs) fgs (if (has fgs (OffIdx-idx x)) (cons x acc) acc)))))
+
+  ;; Compute minimum offset across integer list (or 999999999 when empty).
+  (def- min-off ((xs (list i64)) (cur i64)) -> i64
+    (if (null xs) cur (min-off (cdr xs) (if (fx< (car xs) cur) (car xs) cur))))
+
+  ;; Extract offsets from OffIdx list.
+  (def- offidx-offs ((xs (list OffIdx)) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (offidx-offs (cdr xs) (cons (OffIdx-off (car xs)) acc))))
+
+  ;; Partition call-sites into prologue and epilogue helpers + offsets.
+  (def- scan-frame-calls ((cs (list OffIdx)) (pm (map i64 str)) (em (map i64 str))
+                          (ph (list str)) (eh (list str)) (po (list i64)) (eo (list i64))) -> (vec any)
+    (if (null cs)
+      (vec (reverse ph) (reverse eh) (reverse po) (reverse eo))
+      (let* ((c (car cs))
+             (fidx (OffIdx-idx c))
+             (off (OffIdx-off c)))
+        (cond
+          ((has pm fidx) (scan-frame-calls (cdr cs) pm em (cons (get pm fidx) ph) eh (cons off po) eo))
+          ((has em fidx) (scan-frame-calls (cdr cs) pm em ph (cons (get em fidx) eh) po (cons off eo)))
+          (t (scan-frame-calls (cdr cs) pm em ph eh po eo))))))
+
+  ;; Inspect both outlined and inline shadow-frame activity with exact byte offsets.
+  (def get-frame-activity ((mod WasmMod) (dec DecBody) (fgs (map i64 bool))) -> FrameAct
+    (let* ((maps (build-frame-helper-maps (WasmMod-func-names mod) (map-keys (WasmMod-func-names mod)) (map) (map)))
+           (sc (scan-frame-calls (DecBody-call-sites dec) (car maps) (cdr maps) nil nil nil nil))
+           (po (at sc 2))
+           (fgg (filter-fg (DecBody-global-gets dec) fgs nil))
+           (fgs2 (filter-fg (DecBody-global-sets dec) fgs nil))
+           (all-pro (append po (offidx-offs fgs2 nil))))
+      (make-FrameAct (at sc 0) (at sc 1) po (at sc 3) fgg fgs2 (min-off all-pro 999999999)))))

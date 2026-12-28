@@ -1,0 +1,88 @@
+;;; tests/game/bench_w4/preflight.aln -- Optional host tools of bench_w4_test.aln, probed once at startup.
+
+(module bench_w4.preflight
+  (import sh :as sh)
+  (import bench_w4.support :only (ExecRes has-text StrList tool!))
+  (export preflight-tools Tools tools-bun tools-chroot tools-is-root tools-node tools-prlimit tools-setpriv
+          tools-strace tools-unshare)
+
+  ;; Optional host tools preflighted once at suite startup.
+  (struct Tools (node (? str)) (bun (? str)) (strace (? str)) (prlimit (? str)) (unshare (? str))
+                (chroot (? str)) (setpriv (? str)) (is-root bool))
+
+  ;; True when effective uid is 0 (root or inside unshare -r).
+  (def- root-user-p () -> bool !exec
+    (equal (at (sh/exec-cmd (list "id" "-u") "") 1) "0\n"))
+
+  ;; Resolves a tool strictly on current PATH via `command -v`, returning its path or nil.
+  (def- path-which ((name str)) -> (? str) !exec
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v \"$1\"" "sh" name) "")))
+      (if (and (fx= (at r 0) 0) (fx> (len (at r 1)) 0))
+        (let* ((s (at r 1))
+               (n (len s)))
+          (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s))
+        nil)))
+
+  ;; Resolves bun from PATH or $HOME/bin/bun (matching run_all_benchmarks.aln), or nil.
+  (def- find-bun () -> (? str) (!fs-ro !exec)
+    (let ((p (path-which "bun")))
+      (if (not (null p))
+        p
+        (let ((home (sh/getenv-or "HOME" "")))
+          (if (equal home "")
+            nil
+            (let ((cand (cat home "/bin/bun")))
+              (if (and (sh/file-p cand) (sh/exec-p cand)) cand nil)))))))
+
+  ;; Checks whether an optional external probe succeeds within 15s.
+  (def- probe-ok? ((argv StrList)) -> bool !exec
+    (fx= (at (sh/exec-cmd (append (list "timeout" "-k" "2" "15") argv) "") 0) 0))
+
+  ;; True when strace really injects into a real fsync, both ways this suite uses it. dd reports the injected EIO and
+  ;; dies from the injected SIGKILL, while the same command succeeds without strace, so a strace that only accepts the
+  ;; options, or cannot trace here, does not count.
+  (def- strace-injects? ((strace str) (file str)) -> bool !exec
+    (let* ((sync-cmd (list "dd" "if=/dev/null" (cat "of=" file) "conv=fsync"))
+           (wrap (lambda ((inj str)) -> ExecRes
+                   (sh/exec-cmd (append (list "timeout" "-k" "2" "15" "env" "LC_ALL=C" strace "--quiet=all" "-o" "/dev/null"
+                                              "-e" inj "--")
+                                  sync-cmd) "")))
+           (r (wrap "inject=fsync:error=EIO"))
+           (k (wrap "inject=fsync:signal=SIGKILL")))
+      (and (probe-ok? sync-cmd) (not (fx= (at r 0) 0)) (has-text (at r 2) "Input/output error")
+           (fx= (at k 0) 137))))
+
+  ;; Preflights all optional host tools once at suite startup.
+  (def preflight-tools ((root str)) -> Tools (!fs !fs-ro !exec)
+    (let* ((probe-dir (cat root "/probeproc"))
+           (n0 (path-which "node"))
+           (node-bin (if (and (not (null n0)) (probe-ok? (list n0 "-e" "process.exit(0)"))) n0 nil))
+           (bn0 (find-bun))
+           (bun-bin (if (and (not (null bn0)) (probe-ok? (list bn0 "-e" "process.exit(0)"))) bn0 nil))
+           (s0 (path-which "strace"))
+           (strace-bin (if (and (not (null s0)) (strace-injects? s0 (cat root "/strace_probe"))) s0 nil))
+           (p0 (path-which "prlimit"))
+           (prlimit-bin (if (and (not (null p0)) (probe-ok? (list p0 "--fsize=64:" "--" "true"))) p0 nil))
+           (is-root (root-user-p))
+           (sp0 (if is-root (path-which "setpriv") nil))
+           (setpriv-bin (if (and (not (null sp0))
+                                 (probe-ok? (list sp0 "--bounding-set=-dac_override,-dac_read_search" "true")))
+                          sp0 nil))
+           (u0 (path-which "unshare"))
+           (c0 (path-which "chroot")))
+      (tool! (list "mkdir" "-p" "--" (cat probe-dir "/self")))
+      (write-file (cat probe-dir "/self/limits") "probe\n")
+      (let* ((unshare-bin
+               (if (and (not (null u0))
+                        (probe-ok? (list u0 "-r" "-m" "/bin/sh" "-c"
+                                         "mount --bind \"$1\" /proc && [ \"$(cat /proc/self/limits)\" = probe ]"
+                                         "sh" probe-dir)))
+                 u0 nil))
+             (chroot-bin
+               (if (and (not (null unshare-bin)) (not (null c0))
+                        (probe-ok? (list unshare-bin "-r" "-m" "/bin/sh" "-c"
+                                         "mount -t tmpfs tmpfs \"$1\" && exec \"$2\" / true"
+                                         "sh" probe-dir c0)))
+                 c0 nil)))
+        (tool! (list "rm" "-rf" "--" probe-dir (cat root "/strace_probe")))
+        (make-tools node-bin bun-bin strace-bin prlimit-bin unshare-bin chroot-bin setpriv-bin is-root)))))

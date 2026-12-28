@@ -1,0 +1,97 @@
+;;; tests/game/bench_runner/live.aln -- Unusual temporary directories and one real run for
+;;; test_games_bench_runner.aln.
+
+(module bench_runner.live
+  (import sh :as sh)
+  (import sjson :as j)
+  (import bench_runner.support :only (chk Ctx ctx-dir ctx-elf ctx-root has-text pass src))
+  (export check-live check-tmpdir-in-checkout check-tmpdir-with-spaces)
+
+  ;; ---- Unusual temporary directories ----
+
+  ;; Identity, size, time and digest of the files that a benchmark run would replace in this checkout.
+  (def- real-outputs ((ctx Ctx)) -> str !exec
+    (let ((files (list (src ctx "bench/games/results.json") (src ctx "bench/games/results_g4.json")
+                       (src ctx "build/games/bench_go.wasm"))))
+      (cat (at (sh/exec-cmd (append (list "stat" "-c" "%n %i %s %y" "--") files) "") 1)
+           (at (sh/exec-cmd (append (list "sha256sum" "--") files) "") 1))))
+
+  ;; Run this suite's stand-in groups again from dir with another TMPDIR.
+  (def- run-stand-in ((ctx Ctx) (dir str) (tmpdir str)) -> bool (!io !exec)
+    (let ((r (sh/exec-in-dir dir
+               (list (cons "TMPDIR" tmpdir)
+                     (cons "ALIEN_SCRIPT_PATH" (src ctx "tests/game/test_games_bench_runner.aln")))
+               (list "timeout" "-k" "5" "--" "900" (sh/path-join (ctx-dir ctx) "suite") "--stand-in"
+                     (ctx-elf ctx))
+               "")))
+      (chk (and (fx= (at r 0) 0) (has-text (at r 1) "stand-in checks passed\n"))
+           (cat "with TMPDIR=" tmpdir ": " (at r 1) (at r 2)))))
+
+  ;; With TMPDIR inside this checkout, the stand-in groups must leave the published reports and the Go module alone.
+  (def check-tmpdir-in-checkout ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((tmpdir (src ctx (cat "build/games-bench-tmp-" (sh/rand-hex 8))))
+           (_made (sh/mkdir-p tmpdir))
+           (before (real-outputs ctx))
+           (ran (run-stand-in ctx (ctx-root ctx) tmpdir))
+           (after (real-outputs ctx))
+           (left (len (sys-readdir tmpdir))))
+      (sh/rm-rf tmpdir)
+      (and ran
+           (chk (has-text before "bench/games/results_g4.json\n") "cannot read the published reports")
+           (chk (equal before after) (cat "a stand-in run changed this checkout:\n" before "became\n" after))
+           (chk (fx= left 0) "the stand-in groups left files in TMPDIR")
+           (pass "TMPDIR inside the checkout: published reports and bench_go.wasm untouched"))))
+
+  ;; TMPDIR as a relative path with spaces and a quote. An unquoted word would create a file called rel beside it.
+  (def check-tmpdir-with-spaces ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((base (sh/path-join (ctx-dir ctx) "names")) (cwd (sh/path-join base "cwd")) (name "rel space's"))
+      (sh/mkdir-p cwd)
+      (sh/mkdir-p (sh/path-join base name))
+      (and (run-stand-in ctx cwd (cat "../" name))
+           (chk (and (fx= (len (sys-readdir base)) 2) (fx= (len (sys-readdir cwd)) 0)
+                     (fx= (len (sys-readdir (sh/path-join base name))) 0))
+                (cat "stray files beside TMPDIR: " (string-join (sys-readdir base) ", ")))
+           (pass "relative TMPDIR with spaces and a quote: no stray file"))))
+
+  ;; ---- Live run ----
+
+  ;; Object keys of JSON text in order: every string that a colon follows.
+  (def- keys-of ((text str) (pos i64) (acc (list str))) -> (list str)
+    (let ((colon (string-find text "\":" pos)))
+      (if (fx< colon 0) (reverse acc)
+        (keys-of text (fx+ colon 2) (cons (sub text (fx+ (quote-before text (fx- colon 1)) 1) colon) acc)))))
+
+  ;; Index of the closest double quote at or before i.
+  (def- quote-before ((text str) (i i64)) -> i64 (if (fx= (byte text i) 34) i (quote-before text (fx- i 1))))
+
+  ;; One real run through alien-run. The published results.json came from the JavaScript runner, so with every comparator
+  ;; present both must have the same keys in the same order, and checksums must agree to 4 decimals.
+  (def check-live ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((out (sh/path-join (ctx-dir ctx) "live"))
+           (_dir (sh/mkdir-p out))
+           (r (sh/exec-timeout 1800 (list (cons "TMPDIR" (ctx-dir ctx)))
+                (list (src ctx "build/alien-run") "--lib-dir" (src ctx "lib")
+                      (src ctx "bench/games/run_all_benchmarks.aln")
+                      "--out-dir" out)
+                ""))
+           (ran (chk (fx= (at r 0) 0) (cat "live run: " (at r 2))))
+           (report (if ran (read-file (sh/path-join out "results.json")) ""))
+           (old (read-file (src ctx "bench/games/results.json"))))
+      (cond
+        ((not ran) nil)
+        ((not (and (chk (equal (at r 1) report) "live stdout differs from results.json")
+                   (chk (eq (car (j/decode report)) 'ok) "live results.json is not JSON")
+                   (chk (has-text report "\"checksum\": 6801931.0691,") "live G1 checksum")
+                   (chk (has-text report "\"checksum\": 335502.0419,") "live G2A checksum")
+                   (chk (fx= (len (sys-readdir out)) 2) "live run left a temporary file")))
+         nil)
+        ((has-text report "\"status\": \"SKIP\"")
+         (print "[SKIP] games_bench_runner: live key comparison: Go or Bun not found")
+         (pass "live run"))
+        (t
+         (and (chk (equal (keys-of report 0 nil) (keys-of old 0 nil))
+                   "live results.json keys differ from the published ones")
+              (chk (equal (keys-of (read-file (sh/path-join out "results_g4.json")) 0 nil)
+                          (keys-of (read-file (src ctx "bench/games/results_g4.json")) 0 nil))
+                   "live results_g4.json keys differ from the published ones")
+              (pass "live run has the published keys and checksums on Node, Bun and Go")))))))

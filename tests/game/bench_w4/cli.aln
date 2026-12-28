@@ -1,0 +1,304 @@
+;;; tests/game/bench_w4/cli.aln -- Number rounding, exact JSON parity, worker faults, checkout discovery and TMPDIR
+;;; for bench_w4_test.aln.
+
+(module bench_w4.cli
+  (import bench_w4_core :as core)
+  (import sh :as sh)
+  (import str :as st)
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-cmd ctx-env ctx-mock-worker ctx-node ctx-repo ctx-root
+                                  ctx-wasm ctx-worker has-text in-root invoke make-ctx require tool! under))
+  (export check-cli-and-parity check-discovery-and-env check-number-oracle check-tmpdir mock-expected-json
+          mock-worker-source)
+
+  ;; ---- Mock worker ----
+
+  ;; Deterministic mock worker script controlled via environment variables for exact parity & fault tests.
+  (def mock-worker-source () -> str
+    (cat "import fs from 'node:fs';\n"
+         "const mode = process.env.MOCK_W4_MODE || 'ok';\n"
+         "if (process.env.MOCK_W4_TOUCH) fs.writeFileSync(process.env.MOCK_W4_TOUCH, 'ran');\n"
+         "if (mode === 'exit1') { console.error('mock worker fail'); process.exit(1); }\n"
+         "if (mode === 'sleep') { await new Promise((r) => setTimeout(r, 5000)); process.exit(0); }\n"
+         "if (mode === 'raw') { fs.writeSync(1, process.env.MOCK_W4_RAW || ''); process.exit(0); }\n"
+         "const [, , flag, , w, t, r] = process.argv;\n"
+         "if (flag !== '--worker') process.exit(9);\n"
+         "const runs = Number(r);\n"
+         "const rep = (v) => Array.from({ length: runs }, () => v);\n"
+         "const out = {\n"
+         "  runtime: 'Node v24.0.0', warmup: Number(w), ticks: Number(t), runs,\n"
+         "  alien_g1: { samples: runs === 7 ? [9.5, 8.0, 7.5, 8.0, 8.25, 7.75, 8.0] : rep(8.0), checksums: rep(6801931.069121754) },\n"
+         "  js_g1: { samples: runs === 7 ? [9.0, 9.5, 8.5, 9.0, 9.25, 8.75, 9.0] : rep(9.0), checksums: rep(6801931.069121756) },\n"
+         "  alien_g2: { samples: runs === 7 ? [10.0, 10.005, 11.0, 9.75, 10.005, 10.5, 9.9] : rep(10.005), checksums: rep(335502.04191720847) },\n"
+         "  js_g2: { samples: runs === 7 ? [12.0, 14.175, 15.0, 13.0, 14.175, 14.5, 14.0] : rep(14.175), checksums: rep(335502.04191720847) },\n"
+         "};\n"
+         "fs.writeSync(1, JSON.stringify(out) + '\\n');\n"))
+
+  ;; Node oracle computing the output of the original bench_w4.mjs from the mock worker's 7-run numbers.
+  (def mock-expected-json ((node-bin str)) -> str !exec
+    (let* ((script
+             (cat "function mk(samples, v, ticks) {\n"
+                  "  const s = [...samples].sort((a, b) => a - b);\n"
+                  "  const med = s[Math.floor(s.length / 2)];\n"
+                  "  return { ticks, runs: s.length, median_ms: +med.toFixed(3),\n"
+                  "    us_per_tick: +((med * 1000) / ticks).toFixed(2), min_ms: +s[0].toFixed(3),\n"
+                  "    max_ms: +s[s.length - 1].toFixed(3), checksum: +v.toFixed(4), checksum_raw: v };\n"
+                  "}\n"
+                  "const ag1 = mk([9.5, 8.0, 7.5, 8.0, 8.25, 7.75, 8.0], 6801931.069121754, 300);\n"
+                  "const jg1 = mk([9.0, 9.5, 8.5, 9.0, 9.25, 8.75, 9.0], 6801931.069121756, 300);\n"
+                  "const ag2 = mk([10.0, 10.005, 11.0, 9.75, 10.005, 10.5, 9.9], 335502.04191720847, 300);\n"
+                  "const jg2 = mk([12.0, 14.175, 15.0, 13.0, 14.175, 14.5, 14.0], 335502.04191720847, 300);\n"
+                  "console.log(JSON.stringify({ runtime: 'Node v24.0.0',\n"
+                  "  g1_swarm_5k: { alien_wasm_o2: ag1, js_float64array: jg1, speedup_alien_vs_js: +(jg1.median_ms / ag1.median_ms).toFixed(2) },\n"
+                  "  g2a_collide_200: { alien_wasm_o2: ag2, js_float64array: jg2, speedup_alien_vs_js: +(jg2.median_ms / ag2.median_ms).toFixed(2) }\n"
+                  "}, null, 2));\n"))
+           (r (sh/exec-cmd (list node-bin "-e" script) "")))
+      (require (fx= (at r 0) 0) (cat "mock-expected-json failed: " (at r 2)))
+      (at r 1)))
+
+  ;; ---- Number rounding against Node ----
+
+  ;; Verifies core/fixed-js-text & core/round-js against Node Number.toFixed & JSON.stringify on 1,200+ values.
+  (def check-number-oracle ((c Ctx)) -> bool (!fs !exec)
+    (let* ((pdir (in-root c "num_oracle"))
+           (probe-aln (cat pdir "/probe.aln"))
+           (probe-bin (cat pdir "/probe_bin"))
+           (probe-src
+             (cat "(import bench_w4_core :as core)\n"
+                  "(import games_bench_json :as js)\n"
+                  "(def- emit ((x f64)) -> bool !io\n"
+                  "  (progn (print (cat (str (f64->bits x)) \" \" (core/fixed-js-text x 2) \" \"\n"
+                  "                     (core/fixed-js-text x 3) \" \" (core/fixed-js-text x 4) \" \"\n"
+                  "                     (js/num-text (core/round-js x 3)))) t))\n"
+                  "(def- loop ((n i64) (seed int)) -> i64 !io\n"
+                  "  (if (fx= n 0) 0\n"
+                  "    (let* ((next (mod (+ (* seed 6364136223846793005) 1442695040888963407) 18446744073709551616))\n"
+                  "           (x (bits->f64 next)) (k (f64 (- (mod (/ next 4294967296) 200001) 100000))))\n"
+                  "      (emit x) (emit (f64/ k 2000.0)) (emit (f64/ k 1024.0)) (emit (f64/ k 16.0))\n"
+                  "      (loop (fx- n 1) next))))\n"
+                  "(def- edges ((xs (list f64))) -> i64 !io\n"
+                  "  (if (null xs) (loop 300 20261225) (progn (emit (car xs)) (edges (cdr xs)))))\n"
+                  "(def xa-cli-main () -> i64 !io\n"
+                  "  (edges (list 0.0 -0.0 -1.0e-9 5.0e-324 -5.0e-324 1.7976931348623157e308 1.0e21 -1.0e21\n"
+                  "               999999999999999900000.0 0.125 -0.125 0.0625 1.125 1.005 -1.005 2.675 0.0005\n"
+                  "               6801931.069121755 335502.04191720847 (bits->f64 9218868437227405312)\n"
+                  "               (bits->f64 18442240474082181120) (bits->f64 9221120237041090560))))\n"))
+           (oracle-js
+             (cat "const lines = require('fs').readFileSync(0, 'utf8').trim().split('\\n');\n"
+                  "for (const line of lines) {\n"
+                  "  const bits = line.split(' ')[0];\n"
+                  "  const x = new Float64Array(new BigUint64Array([BigInt.asUintN(64, BigInt(bits))]).buffer)[0];\n"
+                  "  const want = [bits, x.toFixed(2), x.toFixed(3), x.toFixed(4), JSON.stringify(+x.toFixed(3))].join(' ');\n"
+                  "  if (line !== want) { console.error(`diff: got=${line} want=${want}`); process.exit(1); }\n"
+                  "}\n"
+                  "if (lines.length < 1200) process.exit(2);\n")))
+      (tool! (list "mkdir" "-p" "--" pdir))
+      (write-file probe-aln probe-src)
+      (tool! (list (cat (ctx-repo c) "/build/alien") "--lib-dir" (cat (ctx-repo c) "/lib")
+                   "--lib-dir" (cat (ctx-repo c) "/bench/games") "--strict-types" "-O2" "--verify-ir"
+                   "--file" probe-aln "--bin" probe-bin))
+      (let* ((rp (sh/exec-cmd (list "timeout" "-k" "2" "60" probe-bin) ""))
+             (ro (sh/exec-cmd (list "timeout" "-k" "2" "60" (ctx-node c) "-e" oracle-js) (at rp 1))))
+        (require (fx= (at rp 0) 0) (cat "number probe failed: " (at rp 2)))
+        (require (fx= (at ro 0) 0) (cat "number oracle diff vs Node: " (at ro 2)))
+        (tool! (list "rm" "-rf" "--" pdir)))))
+
+  ;; ---- Command line, report bytes and worker faults ----
+
+  ;; Runs a single planted mock-worker fault and asserts exit 1, preserved old --out-json, and zero temp files.
+  (def- mock-fault-case ((c Ctx) (odir str) (out-f str) (label str) (mode str) (raw str) (want-err str))
+    -> bool (!fs !fs-ro !exec)
+    (let* ((extra-env (list (cons "MOCK_W4_MODE" mode) (cons "MOCK_W4_RAW" raw)))
+           (c2 (make-ctx (ctx-repo c) (ctx-root c) (ctx-wasm c) (ctx-worker c) (ctx-mock-worker c) (ctx-node c)
+                 (ctx-cmd c) (append (ctx-env c) extra-env)))
+           (to-s (if (equal mode "sleep") "1" "15"))
+           (args (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c)
+                       "--out-json" out-f "--warmup" "0" "--ticks" "10" "--runs" "1" "--timeout-sec" to-s)))
+      (write-file out-f "untouched")
+      (let ((r (invoke c2 (in-root c "work") args)))
+        (require (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) want-err))
+          (cat "mock fault " label ": rc=" (str (at r 0)) " err=" (at r 2)))
+        (require (equal (read-file out-f) "untouched") (cat "mock fault " label " preserved out"))
+        (check-dir-entries odir (list "out.json") (cat "mock fault " label " zero temps")))))
+
+  ;; Exercises CLI validation, exact JSON parity, worker faults, timeout, and checkout discovery on ELF and alien-run.
+  (def check-cli-and-parity ((c Ctx) (want-json str) (tag str)) -> bool (!fs !fs-ro !exec)
+    (let* ((work (in-root c "work"))
+           (odir (in-root c (cat "out_" tag)))
+           (out-f (cat odir "/out.json"))
+           (fdir (in-root c (cat "flt_" tag)))
+           (fout (cat fdir "/out.json")))
+      (tool! (list "mkdir" "-p" "--" odir fdir))
+      ;; --help and -h exit 0.
+      (let ((rh1 (invoke c work (list "--help")))
+            (rh2 (invoke c work (list "-h"))))
+        (require (and (fx= (at rh1 0) 0) (has-text (at rh1 1) "usage: bench_w4.aln ") (equal (at rh1 2) ""))
+          (cat tag ": --help"))
+        (require (and (fx= (at rh2 0) 0) (equal (at rh2 1) (at rh1 1))) (cat tag ": -h")))
+      ;; Invalid flags/values/paths fail BEFORE --help with exit 2.
+      (let ((r1 (invoke c work (list "--bogus" "--help")))
+            (r2 (invoke c work (list "--ticks=0" "--help")))
+            (r3 (invoke c work (list "--out-json" (cat odir "/") "--help")))
+            (r4 (invoke c work (list "--out-json" (cat odir "/..") "--help")))
+            (r5 (invoke c work (list "--out-json" (cat odir "/a\nb"))))
+            (r6 (invoke c work (list "--runs" "3" "--runs" "5")))
+            (r7 (invoke c work (list "--out" out-f "--out-json" out-f)))
+            (r8 (invoke c work (list "extra_pos"))))
+        (require (and (fx= (at r1 0) 2) (equal (at r1 1) "")) (cat tag ": --bogus --help exit 2"))
+        (require (and (fx= (at r2 0) 2) (equal (at r2 1) "")) (cat tag ": --ticks=0 --help exit 2"))
+        (require (and (fx= (at r3 0) 2) (equal (at r3 1) "")) (cat tag ": trailing / --help exit 2"))
+        (require (and (fx= (at r4 0) 2) (equal (at r4 1) "")) (cat tag ": dotdot --help exit 2"))
+        (require (and (fx= (at r5 0) 2) (equal (at r5 1) "")) (cat tag ": LF path exit 2"))
+        (require (and (fx= (at r6 0) 2) (equal (at r6 1) "")) (cat tag ": repeated --runs exit 2"))
+        (require (and (fx= (at r7 0) 2) (equal (at r7 1) "")) (cat tag ": --out/--out-json conflict exit 2"))
+        (require (and (fx= (at r8 0) 2) (equal (at r8 1) "")) (cat tag ": positional exit 2")))
+      ;; Exact byte-for-byte JSON parity with the Node oracle on stdout AND --out-json!
+      (let ((rm (invoke c work (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c)
+                                     "--worker-script" (ctx-mock-worker c) "--out-json" out-f))))
+        (require (and (fx= (at rm 0) 0) (equal (at rm 1) want-json) (equal (read-file out-f) want-json) (equal (at rm 2) ""))
+          (cat tag ": exact JSON parity mismatch:\ngot=" (at rm 1) "\nwant=" want-json "\nerr=" (at rm 2)))
+        (check-dir-entries odir (list "out.json") (cat tag ": exact parity zero temps")))
+      ;; Stdout failure AFTER atomic --out-json publish notes --out-json already written in stderr.
+      (let* ((after-f (cat odir "/after_pub.json"))
+             (rafter (invoke (under c (list "/bin/sh" "-c" "exec \"$@\" >/dev/full" "sh")) work
+                       (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c)
+                             "--worker-script" (ctx-mock-worker c) "--out-json" after-f))))
+        (require (and (fx= (at rafter 0) 1) (equal (read-file after-f) want-json)
+                      (if (equal tag "elf")
+                        (has-text (at rafter 2) "--out-json already written")
+                        (or (has-text (at rafter 2) "--out-json already written")
+                            (has-text (at rafter 2) "Cannot write to stdout"))))
+          (cat tag ": stdout fail after publish: rc=" (str (at rafter 0)) " err=" (at rafter 2))))
+      ;; Sub-0.0005 ms and 0 ms timings preserve legacy 0 printing (and null speedup when alien median rounds to 0).
+      (let* ((c-zero (make-ctx (ctx-repo c) (ctx-root c) (ctx-wasm c) (ctx-worker c) (ctx-mock-worker c) (ctx-node c)
+                       (ctx-cmd c) (append (ctx-env c)
+                                     (list (cons "MOCK_W4_MODE" "raw")
+                                           (cons "MOCK_W4_RAW"
+                                             "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[0.0004],\"checksums\":[100]},\"js_g1\":{\"samples\":[1],\"checksums\":[100]},\"alien_g2\":{\"samples\":[1],\"checksums\":[100]},\"js_g2\":{\"samples\":[0],\"checksums\":[100]}}")))))
+             (rz (invoke c-zero work (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c)
+                                           "--worker-script" (ctx-mock-worker c) "--warmup" "0" "--ticks" "10" "--runs" "1"))))
+        (require (and (fx= (at rz 0) 0) (has-text (at rz 1) "\"median_ms\": 0,")
+                      (has-text (at rz 1) "\"speedup_alien_vs_js\": null")
+                      (has-text (at rz 1) "\"speedup_alien_vs_js\": 0"))
+          (cat tag ": legacy 0 timing failed: rc=" (str (at rz 0)) " out=" (at rz 1) " err=" (at rz 2))))
+      ;; Even run count (runs=4) selects upper-mid sample index floor(n/2) matching legacy JS measureRuns.
+      (let* ((c-even (make-ctx (ctx-repo c) (ctx-root c) (ctx-wasm c) (ctx-worker c) (ctx-mock-worker c) (ctx-node c)
+                       (ctx-cmd c) (append (ctx-env c)
+                                     (list (cons "MOCK_W4_MODE" "raw")
+                                           (cons "MOCK_W4_RAW"
+                                             "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":4,\"alien_g1\":{\"samples\":[10,2,8,4],\"checksums\":[100,100,100,100]},\"js_g1\":{\"samples\":[10,2,8,4],\"checksums\":[100,100,100,100]},\"alien_g2\":{\"samples\":[10,2,8,4],\"checksums\":[100,100,100,100]},\"js_g2\":{\"samples\":[10,2,8,4],\"checksums\":[100,100,100,100]}}")))))
+             (re4 (invoke c-even work (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c)
+                                            "--worker-script" (ctx-mock-worker c) "--warmup" "0" "--ticks" "10" "--runs" "4"))))
+        (require (and (fx= (at re4 0) 0) (has-text (at re4 1) "\"median_ms\": 8,")
+                      (has-text (at re4 1) "\"min_ms\": 2,") (has-text (at re4 1) "\"max_ms\": 10,"))
+          (cat tag ": even runs=4 median failed: rc=" (str (at re4 0)) " out=" (at re4 1) " err=" (at re4 2))))
+      ;; Planted mock-worker faults (exit 1, timeout, malformed JSON, bad runtime, neg sample, bidirectional parity drift).
+      (mock-fault-case c fdir fout "exit1" "exit1" "" "exit 1 from ")
+      (mock-fault-case c fdir fout "timeout" "sleep" "" "timed out after 1 s")
+      (mock-fault-case c fdir fout "bad json" "raw" "{bad" "malformed JSON")
+      (mock-fault-case c fdir fout "dup key" "raw" "{\"runtime\":\"Node v1\",\"runtime\":\"Node v1\"}" "malformed JSON")
+      (mock-fault-case c fdir fout "bad runtime" "raw"
+        "{\"runtime\":\"Python 3\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[1],\"checksums\":[1]},\"js_g1\":{\"samples\":[1],\"checksums\":[1]},\"alien_g2\":{\"samples\":[1],\"checksums\":[1]},\"js_g2\":{\"samples\":[1],\"checksums\":[1]}}"
+        "invalid runtime")
+      (mock-fault-case c fdir fout "neg sample" "raw"
+        "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[-0.5],\"checksums\":[1]},\"js_g1\":{\"samples\":[1],\"checksums\":[1]},\"alien_g2\":{\"samples\":[1],\"checksums\":[1]},\"js_g2\":{\"samples\":[1],\"checksums\":[1]}}"
+        "samples[0]")
+      (mock-fault-case c fdir fout "G1 parity alien < js" "raw"
+        "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[1],\"checksums\":[100.0]},\"js_g1\":{\"samples\":[1],\"checksums\":[100.0001]},\"alien_g2\":{\"samples\":[1],\"checksums\":[1]},\"js_g2\":{\"samples\":[1],\"checksums\":[1]}}"
+        "G1 parity mismatch")
+      (mock-fault-case c fdir fout "G1 parity alien > js" "raw"
+        "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[1],\"checksums\":[100.0001]},\"js_g1\":{\"samples\":[1],\"checksums\":[100.0]},\"alien_g2\":{\"samples\":[1],\"checksums\":[1]},\"js_g2\":{\"samples\":[1],\"checksums\":[1]}}"
+        "G1 parity mismatch")
+      (mock-fault-case c fdir fout "G2A parity alien > js" "raw"
+        "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[1],\"checksums\":[1]},\"js_g1\":{\"samples\":[1],\"checksums\":[1]},\"alien_g2\":{\"samples\":[1],\"checksums\":[100.0001]},\"js_g2\":{\"samples\":[1],\"checksums\":[100.0]}}"
+        "G2A parity mismatch")
+      (tool! (list "rm" "-rf" "--" odir fdir))))
+
+  ;; ---- Checkout discovery and TMPDIR ----
+
+  ;; Verifies checkout auto-discovery: script/exe's own checkout beats cwd, plus root/sub/locale/PATH EACCES.
+  (def check-discovery-and-env ((c Ctx) (want-json str)) -> bool (!fs !fs-ro !exec)
+    (let* ((co (in-root c "fake_co"))
+           (co2 (in-root c "fake_co_cwd"))
+           (subd (cat co "/bench/games/sub"))
+           (badbin (in-root c "badbin"))
+           (badnode (cat badbin "/node"))
+           (own-elf (cat co "/bench/games/bench_w4_own"))
+           (mk-v (lambda ((ver str)) -> str
+                   (cat "import fs from 'node:fs';\n"
+                        "const [, , , , w, t, r] = process.argv;\n"
+                        "const rep = (v) => Array.from({ length: Number(r) }, () => v);\n"
+                        "fs.writeSync(1, JSON.stringify({ runtime: '" ver "', warmup: Number(w), ticks: Number(t), runs: Number(r),\n"
+                        "  alien_g1: { samples: rep(8.0), checksums: rep(100.0) }, js_g1: { samples: rep(9.0), checksums: rep(100.0) },\n"
+                        "  alien_g2: { samples: rep(10.0), checksums: rep(100.0) }, js_g2: { samples: rep(14.0), checksums: rep(100.0) } }) + '\\n');\n"))))
+      (tool! (list "mkdir" "-p" "--" subd (cat co "/build/games") (cat co2 "/bench/games") (cat co2 "/build/games") badbin))
+      (write-file (cat co "/bench/games/bench_w4.aln") "")
+      (write-file (cat co "/bench/games/bench_w4.mjs") (mock-worker-source))
+      (write-file (cat co "/build/games/bench_kernels.wasm") "stub")
+      (write-file (cat co2 "/bench/games/bench_w4.aln") "")
+      (write-file (cat co2 "/bench/games/bench_w4.mjs") (mk-v "Node v99.9.9"))
+      (write-file (cat co2 "/build/games/bench_kernels.wasm") "stub")
+      (tool! (list "cp" "--" (car (ctx-cmd c)) own-elf))
+      (write-file badnode "#!/bin/sh\nexit 0\n")
+      (tool! (list "chmod" "644" "--" badnode))
+      ;; From fake checkout root & deep subdirectory with foreign locale (LC_ALL=de_DE.UTF-8, LANGUAGE=fr).
+      (let ((r1 (sh/exec-in-dir co (list (cons "NODE_BIN" (ctx-node c)) (cons "LC_ALL" "de_DE.UTF-8") (cons "LANGUAGE" "fr"))
+                  (append (list "timeout" "-k" "2" "60") (ctx-cmd c)) ""))
+            (r2 (sh/exec-in-dir subd (list (cons "NODE_BIN" (ctx-node c)) (cons "LC_ALL" "de_DE.UTF-8"))
+                  (append (list "timeout" "-k" "2" "60") (ctx-cmd c)) ""))
+            ;; ALIEN_SCRIPT_PATH in co beats cwd checkout co2.
+            (r3 (sh/exec-in-dir co2 (list (cons "NODE_BIN" (ctx-node c))
+                                          (cons "ALIEN_SCRIPT_PATH" (cat co "/bench/games/bench_w4.aln")))
+                  (append (list "timeout" "-k" "2" "60") (ctx-cmd c)) ""))
+            ;; Compiled ELF inside co beats cwd checkout co2.
+            (r3b (sh/exec-in-dir co2 (list (cons "NODE_BIN" (ctx-node c)) (cons "ALIEN_SCRIPT_PATH" nil))
+                   (list "timeout" "-k" "2" "60" own-elf) ""))
+            (r4 (sh/exec-in-dir co (list (cons "PATH" badbin) (cons "NODE_BIN" nil))
+                  (append (list "timeout" "-k" "2" "60") (ctx-cmd c)) "")))
+        (require (and (fx= (at r1 0) 0) (equal (at r1 1) want-json)) (cat "discovery root failed: " (at r1 2)))
+        (require (and (fx= (at r2 0) 0) (equal (at r2 1) want-json)) (cat "discovery sub failed: " (at r2 2)))
+        (require (and (fx= (at r3 0) 0) (equal (at r3 1) want-json))
+          (cat "ALIEN_SCRIPT_PATH checkout must beat cwd checkout: " (at r3 1) (at r3 2)))
+        (require (and (fx= (at r3b 0) 0) (equal (at r3b 1) want-json))
+          (cat "exe own checkout must beat cwd checkout: " (at r3b 1) (at r3b 2)))
+        (require (and (fx= (at r4 0) 1) (has-text (at r4 2) "EACCES"))
+          (cat "non-executable node in PATH must fail with EACCES: " (at r4 2))))
+      (tool! (list "rm" "-rf" "--" co co2 badbin))))
+
+  ;; Runs from <root>/tmpdirs/sub with TMPDIR=value. The worker's stdout must be a file in a scratch directory directly
+  ;; below want-dir, or, when that is nil, the run must fail before the worker starts.
+  (def- tmpdir-case ((c Ctx) (value str) (want-dir (? str)) (want-json str)) -> bool (!fs !fs-ro !exec)
+    (let* ((log (in-root c "tmpdir.log"))
+           (_l (write-file log ""))
+           (r (sh/exec-in-dir (in-root c "tmpdirs/sub")
+                (append (ctx-env c) (list (cons "TMPDIR" value) (cons "W4_LOG" log)))
+                (append (list "timeout" "-k" "2" "90")
+                  (append (ctx-cmd c) (list "--engine" (in-root c "tmpdir_eng.sh") "--wasm" (ctx-wasm c)
+                                            "--worker-script" (ctx-mock-worker c)))) ""))
+           (used (read-file log)))
+      (require (if (null want-dir)
+                 (and (fx= (at r 0) 1) (equal used ""))
+                 (and (fx= (at r 0) 0) (equal (at r 1) want-json) (string-eq-at used 0 (cat want-dir "/alien-w4."))))
+        (cat "TMPDIR=" (core/excerpt value) ": rc=" (str (at r 0)) " worker output in " (core/excerpt used) " " (at r 2)))))
+
+  ;; TMPDIR is a directory, not a file path: '.', '..', trailing '/' and any byte are fine, and only the kernel limits it.
+  (def check-tmpdir ((c Ctx) (want-json str)) -> bool (!fs !fs-ro !exec)
+    (let* ((base (in-root c "tmpdirs"))
+           (sub-d (cat base "/sub"))
+           (odd (cat base "/it's a\n\"dir\" " (bytes-byte 255)))
+           (eng (in-root c "tmpdir_eng.sh")))
+      (tool! (list "mkdir" "-p" "--" sub-d odd))
+      ;; readlink looks at its own fd 3, because dash redirects its own fd 1 while it runs a command.
+      (write-file eng (cat "#!/bin/sh\nreadlink /proc/self/fd/3 3>&1 >\"$W4_LOG\"\nexec '" (ctx-node c) "' \"$@\"\n"))
+      (tool! (list "chmod" "755" "--" eng))
+      (tmpdir-case c "." sub-d want-json)
+      (tmpdir-case c ".." base want-json)
+      (tmpdir-case c (cat base "/.") base want-json)
+      (tmpdir-case c (cat base "///") base want-json)
+      (tmpdir-case c (cat "../" (sh/basename odd)) odd want-json)
+      (tmpdir-case c (cat base "/absent") nil want-json)
+      (tmpdir-case c eng nil want-json)
+      ;; Longer than PATH_MAX: refused as given, not shortened one '/' at a time (which took quadratic time).
+      (tmpdir-case c (cat base (st/repeat "/" 100000)) nil want-json)
+      (check-dir-entries sub-d nil "TMPDIR sub")
+      (check-dir-entries odd nil "TMPDIR odd")
+      (tool! (list "rm" "-rf" "--" base eng (in-root c "tmpdir.log"))))))

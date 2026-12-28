@@ -1,0 +1,67 @@
+;;; tests/game/v10_wasm_simd/fixtures.aln -- Isolated Alien sources and their Wasm32 builds for
+;;; test_games_v10_wasm_simd.aln.
+
+(module v10_wasm_simd.fixtures
+  (import sh :as sh)
+  (import v10_wasm_simd.support :only (chk))
+  (export compile-wasm write-isolated-sources)
+
+  ;; Compile one Alien source file to a wasm32 --lib --caps none --strict-types -O2 module.
+  (def compile-wasm ((src-path str) (out-path str) (extra (list str))) -> str (!fs-ro !exec)
+    (let* ((argv (append (list "build/alien" "--target" "wasm32" "--lib" "--caps" "none" "--strict-types" "-O2")
+                         (append extra (list "--lib-dir" "lib" "--file" src-path "--out-obj" out-path))))
+           (rr (sh/exec-cmd argv "")))
+      (chk (fx= (at rr 0) 0) (cat "compile-wasm failed for " src-path ": " (at rr 2)))
+      (read-file out-path)))
+
+  ;; Write the 7 isolated test .aln sources into tmp directory.
+  (def write-isolated-sources ((tmp str)) -> bool !fs
+    (let ((mk-vecs "  (let ((xs (f64-vec-set (f64-vec-make 9 100.0) 3 0.0)) (ys (f64-vec-set (f64-vec-make 9 100.0) 3 0.0))) ")
+          (cold-fn "(def- cold-alloc ((n i64)) -> i64 (let ((v (f64-vec-make (if (fx> n 0) n 1) 0.0))) (f64-vec-len v)))\n"))
+      (write-file (cat tmp "/only_find_hit.aln")
+        (cat "(def- find-hit-9 ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64) (flag i64)) -> i64\n"
+             "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi)) (c (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0))) (if c (if (fx= flag 0) j (fx+ j 100)) (find-hit-9 xs ys (fx+ j 1) n xi yi flag))) n))\n"
+             "(def- run-pos ((flag i64)) -> i64\n" mk-vecs "(find-hit-9 xs ys 0 9 0.0 0.0 flag)))\n"
+             "(export-c \"run_pos\" run-pos ((flag i32)) -> i32)\n"))
+      (write-file (cat tmp "/only_rejected.aln")
+        (cat "(def- find-hit-rej ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64) (flag i64)) -> i64\n"
+             "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi)) (c (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0))) (if (not (fx= flag 0)) (if c j (fx+ j 100)) (find-hit-rej xs ys (fx+ j 1) n xi yi flag))) n))\n"
+             "(def- run-rej ((flag i64)) -> i64\n" mk-vecs "(find-hit-rej xs ys 0 9 0.0 0.0 flag)))\n"
+             "(export-c \"run_rej\" run-rej ((flag i32)) -> i32)\n"))
+      (write-file (cat tmp "/only_dir_ret.aln")
+        (cat "(def- find-hit-dir ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64\n"
+             "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi))) (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j (find-hit-dir xs ys (fx+ j 1) n xi yi))) n))\n"
+             "(def- run-dir () -> i64\n" mk-vecs "(find-hit-dir xs ys 0 9 0.0 0.0)))\n"
+             "(export-c \"run_dir\" run-dir () -> i32)\n"))
+      (write-file (cat tmp "/only_cold_dir.aln")
+        (cat cold-fn "(def- find-hit-cold ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64\n"
+             "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi))) (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j (find-hit-cold xs ys (fx+ j 1) n xi yi))) (fx+ (cold-alloc n) 1)))\n"
+             "(def- cold-loop ((xs &f64-vec) (ys &f64-vec) (i i64) (iters i64) (acc i64)) -> i64\n"
+             "  (if (fx< i iters) (let ((xi (if (fx= (fxand i 63) 0) 1000.0 0.0))) (cold-loop xs ys (fx+ i 1) iters (fx+ acc (fx+ 1 (find-hit-cold xs ys 0 9 xi 0.0))))) acc))\n"
+             "(def- run-cold () -> i64\n" mk-vecs "(find-hit-cold xs ys 0 9 0.0 0.0)))\n"
+             "(def- run-cold-loop ((iters i64)) -> i64\n" mk-vecs "(cold-loop xs ys 0 iters 0)))\n"
+             "(export-c \"run_cold\" run-cold () -> i32)\n(export-c \"run_cold_loop\" run-cold-loop ((iters i32)) -> i32)\n"))
+      (write-file (cat tmp "/only_framed_dir.aln")
+        (cat cold-fn "(def- find-hit-framed ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64\n"
+             "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi))) (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j (find-hit-framed xs ys (fx+ j 1) n xi yi))) (fx+ (cold-alloc n) (f64->int (f64-vec-ref xs 0)))))\n"
+             "(def- framed-loop ((xs &f64-vec) (ys &f64-vec) (i i64) (iters i64) (acc i64)) -> i64\n"
+             "  (if (fx< i iters) (let ((xi (if (fx= (fxand i 63) 0) 1000.0 0.0))) (framed-loop xs ys (fx+ i 1) iters (fx+ acc (fx+ 1 (find-hit-framed xs ys 0 9 xi 0.0))))) acc))\n"
+             "(def- run-framed () -> i64\n" mk-vecs "(find-hit-framed xs ys 0 9 0.0 0.0)))\n"
+             "(def- run-framed-loop ((iters i64)) -> i64\n" mk-vecs "(framed-loop xs ys 0 iters 0)))\n"
+             "(export-c \"run_framed\" run-framed () -> i32)\n(export-c \"run_framed_loop\" run-framed-loop ((iters i32)) -> i32)\n"))
+      (write-file (cat tmp "/only_rec_dir.aln")
+        (cat "(def- cold-rec ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (cold-rec (fx- n 1)))))\n"
+             "(def- find-hit-rec ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64\n"
+             "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi))) (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j (find-hit-rec xs ys (fx+ j 1) n xi yi))) (fx+ (cold-rec n) 1)))\n"
+             "(def- run-rec () -> i64\n" mk-vecs "(find-hit-rec xs ys 0 9 0.0 0.0)))\n"
+             "(export-c \"run_rec\" run-rec () -> i32)\n"))
+      (write-file (cat tmp "/only_ptw2.aln")
+        (cat "(def- ro-peek ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64)) -> i64\n"
+             "  (if (fx< j n) (if (f64< (f64+ (f64-vec-ref xs j) (f64-vec-ref ys j)) 0.0) j (ro-peek xs ys (fx+ j 1) n)) n))\n"
+             "(def- bump2-inner ((xs !f64-vec) (ys !f64-vec) (i i64) (n i64) (t i64) (ticks i64)) -> f64\n"
+             "  (let ((h (ro-peek xs ys i n))) (if (fx>= h n) (bump2-outer xs ys (fx+ i 1) n t ticks) (bump2-inner (f64-vec-set xs h (f64+ (f64-vec-ref xs h) 1.0)) (f64-vec-set ys h (f64+ (f64-vec-ref ys h) 2.0)) (fx+ h 1) n t ticks))))\n"
+             "(def- bump2-outer ((xs !f64-vec) (ys !f64-vec) (i i64) (n i64) (t i64) (ticks i64)) -> f64\n"
+             "  (if (fx< i n) (bump2-inner (f64-vec-set xs i (f64+ (f64-vec-ref xs i) 1.0)) (f64-vec-set ys i (f64+ (f64-vec-ref ys i) 2.0)) (fx+ i 1) n t ticks) (if (fx< (fx+ t 1) ticks) (bump2-outer xs ys 0 n (fx+ t 1) ticks) (f64+ (f64-vec-ref xs 0) (f64-vec-ref ys 0)))))\n"
+             "(def- run-ptw2 ((n i64) (ticks i64)) -> i64 (f64->int (bump2-outer (f64-vec-make n -5.0) (f64-vec-make n -5.0) 0 n 0 ticks)))\n"
+             "(export-c \"run_ptw2\" run-ptw2 ((n i32) (ticks i32)) -> i32)\n"))
+      t)))

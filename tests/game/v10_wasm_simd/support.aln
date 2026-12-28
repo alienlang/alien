@@ -1,0 +1,42 @@
+;;; tests/game/v10_wasm_simd/support.aln -- Assertions, byte strings and patches for test_games_v10_wasm_simd.aln.
+
+(module v10_wasm_simd.support
+  (import str :as s)
+  (export bytes-of chk chk-eq-i chk-throws patch-byte patch-span-nop sort-i64)
+
+  ;; Raise failure when cond-ok is false.
+  (def chk ((cond-ok bool) (msg str)) -> bool (if cond-ok t (error (cat "FAIL: " msg))))
+
+  ;; Assert exact integer equality with diagnostic message.
+  (def chk-eq-i ((got i64) (want i64) (msg str)) -> bool
+    (if (fx= got want) t (error (cat "FAIL: " msg " got=" (str got) " want=" (str want)))))
+
+  ;; Assert thunk raises an error whose text contains needle.
+  (def chk-throws ((thunk (fn () any)) (needle str) (msg str)) -> bool !try
+    (let ((r (xa-try (lambda () (funcall thunk)))))
+      (if (eq (at r 0) 'ok) (error (cat "FAIL: " msg " did not throw"))
+        (let ((em (str (at r 1)))) (if (s/contains em needle) t (error (cat "FAIL: " msg " error=" em " missing=" needle)))))))
+
+  ;; Build a raw byte string from a list of byte values 0..255.
+  (def- bytes-of-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (bytes-of-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; Build a raw byte string from a list of byte values 0..255.
+  (def bytes-of ((xs (list i64))) -> str (bytes-of-loop xs (strbuf-new (len xs))))
+
+  ;; Return a copy of byte string buf with byte at index idx replaced by val.
+  (def patch-byte ((buf str) (idx i64) (val i64)) -> str (cat (sub buf 0 idx) (bytes-of (list val)) (sub buf (fx+ idx 1) (len buf))))
+
+  ;; Replace span [start, start + span-len) of buf with repl padded with 0x01 nop bytes.
+  (def patch-span-nop ((buf str) (start i64) (span-len i64) (repl str)) -> str
+    (let* ((rl (len repl)) (_ (chk (fx<= rl span-len) "patch-span-nop: replacement longer than span")))
+      (cat (sub buf 0 start) repl (s/repeat (bytes-of (list 1)) (fx- span-len rl)) (sub buf (fx+ start span-len) (len buf)))))
+
+  ;; Return true when integer x appears in integer list xs.
+  (def- int-in-list ((xs (list i64)) (x i64)) -> bool (cond ((null xs) nil) ((fx= (car xs) x) t) (t (int-in-list (cdr xs) x))))
+
+  ;; Sort an integer list ascending via insertion sort (small lists like global indices).
+  (def- insert-i64 ((x i64) (xs (list i64))) -> (list i64) (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (insert-i64 x (cdr xs))))))
+
+  ;; Sort an integer list ascending.
+  (def sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) acc (sort-i64 (cdr xs) (insert-i64 (car xs) acc)))))

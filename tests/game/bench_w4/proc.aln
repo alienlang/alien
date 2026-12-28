@@ -1,0 +1,220 @@
+;;; tests/game/bench_w4/proc.aln -- Synthetic, poisoned and empty /proc, and a spoofed SystemVersion.plist, for
+;;; bench_w4_test.aln.
+
+(module bench_w4.proc
+  (import bench_w4_core :as core)
+  (import games_bench_host :as host)
+  (import result :as res)
+  (import sh :as sh)
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-cmd ctx-env ctx-mock-worker ctx-node ctx-wasm ExecRes
+                                  has-text in-root invoke require skip-check StrList tool! under))
+  (import bench_w4.preflight :only (Tools tools-chroot tools-prlimit tools-strace tools-unshare))
+  (export check-bind-mounted-proc)
+
+  ;; ---- Runs under another /proc ----
+
+  ;; Runs compiled ELF against a bind-mounted synthetic /proc with custom limits and fdinfo/1.
+  (def- run-fake-proc ((c Ctx) (unshare-bin str) (fakeproc str) (limits str) (fdinfo str)
+                       (args StrList) (redir-out str)) -> ExecRes (!fs !exec)
+    (let* ((pdir (cat fakeproc "/self/fdinfo"))
+           (script (cat "set -eu; fp=$1; out=$2; shift 2; "
+                        "mount --bind \"$fp\" /proc; "
+                        "if [ -n \"$out\" ]; then exec \"$@\" >\"$out\"; else exec \"$@\"; fi")))
+      (tool! (list "mkdir" "-p" "--" pdir))
+      (write-file (cat fakeproc "/self/limits") limits)
+      (write-file (cat pdir "/1") fdinfo)
+      (write-file (cat pdir "/2") "pos:\t0\nflags:\t02\n")
+      (invoke (under c (list unshare-bin "-r" "-m" "/bin/sh" "-c" script "sh" fakeproc redir-out))
+        (in-root c "work") args)))
+
+  ;; Runs compiled ELF against a bind-mounted empty/partial /proc with optional prlimit wrapper.
+  (def- run-empty-proc ((c Ctx) (unshare-bin str) (empty-proc str) (redir str) (redir-path str)
+                        (pre StrList) (args StrList)) -> ExecRes !exec
+    (let* ((script (cat "set -eu; fp=$1; out=$2; shift 2; "
+                        "mount --bind \"$fp\" /proc; "
+                        (if (equal redir "") "exec \"$@\"" (cat "exec \"$@\" " redir "\"$out\""))))
+           (wrap (append (list unshare-bin "-r" "-m" "/bin/sh" "-c" script "sh" empty-proc redir-path) pre)))
+      (invoke (under c wrap) (in-root c "work") args)))
+
+  ;; Iterates poisoned /proc/self/limits payloads and asserts --help >out fails closed without writing.
+  (def- check-bad-proc-limits ((c Ctx) (unshare-bin str) (fp str) (cases (list (pair str str)))
+                               (ok-fdi str) (out-f str)) -> bool (!fs !fs-ro !exec)
+    (if (null cases)
+      t
+      (let* ((item (car cases))
+             (r (run-fake-proc c unshare-bin fp (cdr item) ok-fdi (list "--help") out-f)))
+        (require (and (fx= (at r 0) 1) (equal (read-file out-f) ""))
+          (cat "fake /proc bad limits (" (car item) "): rc=" (str (at r 0))))
+        (check-bad-proc-limits c unshare-bin fp (cdr cases) ok-fdi out-f))))
+
+  ;; Iterates poisoned /proc/self/fdinfo/1 payloads and asserts --help >out fails closed without writing.
+  (def- check-bad-proc-fdinfos ((c Ctx) (unshare-bin str) (fp str) (ok-lim str) (cases (list (pair str str)))
+                                (out-f str)) -> bool (!fs !fs-ro !exec)
+    (if (null cases)
+      t
+      (let* ((item (car cases))
+             (r (run-fake-proc c unshare-bin fp ok-lim (cdr item) (list "--help") out-f)))
+        (require (and (fx= (at r 0) 1) (equal (read-file out-f) ""))
+          (cat "fake /proc bad fdinfo (" (car item) "): rc=" (str (at r 0))))
+        (check-bad-proc-fdinfos c unshare-bin fp ok-lim (cdr cases) out-f))))
+
+  ;; ---- Spoofed SystemVersion.plist ----
+
+  ;; Verifies spoofed /System/Library/CoreServices/SystemVersion.plist with empty tmpfs /proc fails closed & never stats plist.
+  (def- check-spoofed-macos-marker ((c Ctx) (tools Tools) (unshare-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((chroot-bin (tools-chroot tools)))
+      (if (null chroot-bin)
+        (skip-check "spoofed-macos-marker" "chroot")
+        (let* ((sr (in-root c "spoof_root"))
+               (out-f (cat sr "/w/out.txt"))
+               (err-f (cat sr "/w/err.txt"))
+               (pr (tools-prlimit tools))
+               (lim0 (if (null pr) nil (list pr "--fsize=0:" "--")))
+               (strace-bin (tools-strace tools))
+               (run-ch
+                 (lambda ((redir str) (rpath str) (pre StrList) (args StrList)) -> ExecRes
+                   (let ((sc (cat "set -eu; r=$1; out=$2; shift 2; "
+                                  "mount -t tmpfs tmpfs \"$r/proc\"; mount --bind /dev/null \"$r/dev/null\"; "
+                                  (if (equal redir "") "exec \"$@\"" (cat "exec \"$@\" " redir "\"$out\"")))))
+                     (sh/exec-in-dir (in-root c "work") (ctx-env c)
+                       (append (list "timeout" "-k" "2" "60" unshare-bin "-r" "-m" "/bin/sh" "-c" sc "sh" sr rpath)
+                         (append pre (append (list chroot-bin sr "/w/w4_bin") args))) "")))))
+          (tool! (list "mkdir" "-p" "--" (cat sr "/System/Library/CoreServices") (cat sr "/proc") (cat sr "/dev") (cat sr "/w")))
+          (write-file (cat sr "/System/Library/CoreServices/SystemVersion.plist") "fake plist\n")
+          (write-file (cat sr "/dev/null") "")
+          (tool! (list "cp" "--" (car (ctx-cmd c)) (cat sr "/w/w4_bin")))
+          (write-file out-f "")
+          (write-file err-f "")
+          ;; Under spoofed plist + empty tmpfs /proc, redirected stdout/stderr fail closed (rc 1/2, NEVER 153!).
+          (let ((r1 (run-ch ">" out-f nil (list "--help")))
+                (r2 (run-ch ">" out-f lim0 (list "--help")))
+                (r3 (run-ch "2>" err-f lim0 (list "--bogus")))
+                (r4 (run-ch "2>" err-f lim0 (list "--wasm" "/w/missing.wasm"))))
+            (require (and (fx= (at r1 0) 1) (equal (read-file out-f) ""))
+              (cat "spoofed plist --help >out rc=" (str (at r1 0))))
+            (require (and (fx= (at r2 0) 1) (equal (read-file out-f) ""))
+              (cat "spoofed plist --help >out fsize=0 rc=" (str (at r2 0))))
+            (require (and (fx= (at r3 0) 2) (equal (read-file err-f) ""))
+              (cat "spoofed plist --bogus 2>err fsize=0 rc=" (str (at r3 0))))
+            (require (and (fx= (at r4 0) 1) (equal (read-file err-f) ""))
+              (cat "spoofed plist runtime 2>err fsize=0 rc=" (str (at r4 0)))))
+          ;; With strace, verify /proc/self/limits IS probed and SystemVersion.plist is NEVER touched!
+          (if (not (null strace-bin))
+            (let* ((tr-f (in-root c "spoof_file.trace"))
+                   (od (in-root c "spoof_enc"))
+                   (of (cat od "/out.json")))
+              (tool! (list "mkdir" "-p" "--" od))
+              (write-file of "untouched")
+              (let ((r5 (run-empty-proc c unshare-bin (cat sr "/proc") "" ""
+                          (list strace-bin "-e" "trace=%file" "-o" tr-f "--")
+                          (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c)
+                                "--out-json" of)))
+                    (tr (read-file tr-f)))
+                (require (and (fx= (at r5 0) 1) (equal (read-file of) "untouched"))
+                  (cat "strace empty /proc out-json rc=" (str (at r5 0)) " err=" (at r5 2)))
+                (require (and (has-text tr "/proc/self/limits") (not (has-text tr "SystemVersion.plist")))
+                  (cat "strace must probe /proc/self/limits and NEVER SystemVersion.plist:\n" tr))
+                (check-dir-entries od (list "out.json") "strace empty /proc zero temp files")
+                (tool! (list "rm" "-rf" "--" tr-f od)))))
+          (tool! (list "rm" "-rf" "--" sr))
+          0))))
+
+  ;; ---- Parsers and bind-mounted /proc ----
+
+  ;; Direct unit checks on reused games_bench_host /proc parsers and effective-fsize clamp.
+  (def- check-host-proc-parsers () -> bool
+    (and
+      (require (= (host/effective-fsize -1) -1) "host effective-fsize unlimited")
+      (require (= (host/effective-fsize 0) 0) "host effective-fsize 0")
+      (require (= (host/effective-fsize 9223372036854775807) 9223372036854775807) "host effective-fsize INT64_MAX")
+      (require (= (host/effective-fsize 9223372036854775808) 0) "host effective-fsize INT64_MAX+1 -> 0")
+      (require (= (host/effective-fsize 18446744073709551614) 0) "host effective-fsize 2^64-2 -> 0")
+      (match (host/parse-fsize-limit "Max file size 100 100 bytes\n")
+        ((res/Ok v) (require (= v 100) "host parse-fsize-limit 100"))
+        ((res/Err e) (require nil (cat "host parse-fsize-limit 100 failed: " e))))
+      (match (host/parse-fsize-limit (cat "Max file size 100 100 bytes" (bytes-byte 0) "\n"))
+        ((res/Err _) t) ((res/Ok _) (require nil "host parse-fsize-limit NUL rejected")))
+      (match (host/parse-fdinfo "pos:\t5\nflags:\t02\n")
+        ((res/Ok pf) (require (and (= (car pf) 5) (= (cdr pf) 2)) "host parse-fdinfo ok"))
+        ((res/Err e) (require nil (cat "host parse-fdinfo failed: " e))))
+      (match (host/parse-fdinfo " pos:\t0\nflags:\t02\n")
+        ((res/Err _) t) ((res/Ok _) (require nil "host parse-fdinfo indented pos rejected")))))
+
+  ;; Exercises valid, clamped (soft > INT64_MAX -> 0), high-hard (2^64-2), poisoned, and empty /proc (regular files AND
+  ;; pipes across BOTH ELF and alien-run) under unshare -r -m.
+  (def check-bind-mounted-proc ((c Ctx) (c-run Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+    (check-host-proc-parsers)
+    (let ((unshare-bin (tools-unshare tools)))
+      (if (null unshare-bin)
+        (skip-check "bind-mounted /proc" "unshare -r -m")
+        (let* ((fp (in-root c "fakeproc"))
+               (ep (in-root c "emptyproc"))
+               (nofdi (in-root c "nofdiproc"))
+               (out-f (in-root c "proc_help.out"))
+               (enc-dir (in-root c "proc_enc"))
+               (enc-out (cat enc-dir "/out.json"))
+               (ok-lim "Max file size             unlimited            unlimited            bytes     \n")
+               (hi-hard-lim "Max file size             10000                18446744073709551614 bytes     \n")
+               (clamp-lim "Max file size             9223372036854775808  unlimited            bytes     \n")
+               (ok-fdi "notflags: ok\npos:\t0\nflags:\t02\nscm_fds: 0\n")
+               (base-args (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c))))
+          (tool! (list "mkdir" "-p" "--" ep (cat nofdi "/self") enc-dir))
+          (write-file (cat nofdi "/self/limits") ok-lim)
+          (write-file enc-out "untouched")
+          ;; Valid synthetic /proc & hard=2^64-2 soft=10000 succeed!
+          (let ((r1 (run-fake-proc c unshare-bin fp ok-lim ok-fdi (list "--help") out-f)))
+            (require (and (fx= (at r1 0) 0) (equal (read-file out-f) (core/help-text)))
+              (cat "fake /proc valid failed: " (at r1 2))))
+          (let ((r2 (run-fake-proc c unshare-bin fp hi-hard-lim ok-fdi (list "--help") out-f)))
+            (require (and (fx= (at r2 0) 0) (equal (read-file out-f) (core/help-text)))
+              (cat "fake /proc hard=2^64-2 failed: " (at r2 2))))
+          ;; Signed loff_t clamp: soft = INT64_MAX + 1 -> effective-fsize 0 -> fails closed with exit 1 & 0 bytes written!
+          (let ((r3 (run-fake-proc c unshare-bin fp clamp-lim ok-fdi (list "--help") out-f)))
+            (require (and (fx= (at r3 0) 1) (equal (read-file out-f) ""))
+              (cat "fake /proc soft=INT64_MAX+1 must clamp to 0 and fail closed: rc=" (str (at r3 0)))))
+          ;; Poisoned limits & fdinfo fail closed.
+          (let ((bad-lims
+                  (list
+                    (cons "indented dup" (cat ok-lim "  Max file size 100 100 bytes\n"))
+                    (cons "unlimited finite" "Max file size unlimited 100 bytes\n")
+                    (cons "hard u64_max" "Max file size 100 18446744073709551615 bytes\n")
+                    (cons "soft u64_max" "Max file size 18446744073709551615 unlimited bytes\n")
+                    (cons "soft > hard" "Max file size 101 100 bytes\n")
+                    (cons "crlf limits" "Max file size 100 100 bytes\r\n")
+                    (cons "missing bytes" "Max file size 100 100\n")
+                    (cons "truncated" "Max file size 100 100 bytes")))
+                (bad-fdis
+                  (list
+                    (cons "pos space" "pos: 0\npos:\t0\nflags:\t02\n")
+                    (cons "flags space" "flags: 02\npos:\t0\nflags:\t02\n")
+                    (cons "dup flags" "pos:\t0\nflags:\t02\nflags:\t02\n")
+                    (cons "flags u32 overflow" "pos:\t0\nflags:\t040000000000\n")
+                    (cons "crlf fdinfo" "pos:\t0\r\nflags:\t02\r\n"))))
+            (check-bad-proc-limits c unshare-bin fp bad-lims ok-fdi out-f)
+            (check-bad-proc-fdinfos c unshare-bin fp ok-lim bad-fdis out-f))
+          ;; Empty-/proc jail under BOTH ELF and alien-run, testing BOTH regular file AND pipe stdout.
+          (let ((re1 (run-empty-proc c unshare-bin ep ">" out-f nil (list "--help")))
+                (re2 (run-empty-proc c unshare-bin nofdi ">" out-f nil (list "--help")))
+                (re3 (run-empty-proc c unshare-bin ep "" "" nil (append base-args (list "--out-json" enc-out))))
+                ;; ELF --help on pipe (S_ISFIFO non-regular stdout exemption) succeeds cleanly.
+                (re-pipe-help (run-empty-proc c unshare-bin ep "" "" nil (list "--help")))
+                ;; ELF benchmark run on pipe (NO --out-json) STILL fails closed because /proc/self/limits is probed!
+                (re-pipe-run (run-empty-proc c unshare-bin ep "" "" nil base-args))
+                ;; alien-run in empty-/proc jail fails closed on regular file, pipe, AND --out-json!
+                (ra1 (run-empty-proc c-run unshare-bin ep ">" out-f nil (list "--help")))
+                (ra2 (run-empty-proc c-run unshare-bin ep "" "" nil (list "--help")))
+                (ra3 (run-empty-proc c-run unshare-bin ep "" "" nil (append base-args (list "--out-json" enc-out)))))
+            (require (and (fx= (at re1 0) 1) (equal (read-file out-f) "")) "ELF empty /proc --help >out rc 1")
+            (require (and (fx= (at re2 0) 1) (equal (read-file out-f) "")) "ELF missing fdinfo/1 --help >out rc 1")
+            (require (and (fx= (at re3 0) 1) (equal (read-file enc-out) "untouched")) "ELF empty /proc out-json rc 1")
+            (require (and (fx= (at re-pipe-help 0) 0) (equal (at re-pipe-help 1) (core/help-text)))
+              (cat "ELF empty /proc --help pipe exemption failed: rc=" (str (at re-pipe-help 0)) " err=" (at re-pipe-help 2)))
+            (require (and (fx= (at re-pipe-run 0) 1) (equal (at re-pipe-run 1) ""))
+              (cat "ELF empty /proc benchmark pipe must fail closed: rc=" (str (at re-pipe-run 0))))
+            (require (and (fx= (at ra1 0) 1) (equal (read-file out-f) "")) "alien-run empty /proc --help >out rc 1")
+            (require (and (fx= (at ra2 0) 1) (equal (at ra2 1) "")) "alien-run empty /proc --help pipe rc 1")
+            (require (and (fx= (at ra3 0) 1) (equal (read-file enc-out) "untouched")) "alien-run empty /proc out-json rc 1")
+            (check-dir-entries enc-dir (list "out.json") "empty /proc out-json zero temps"))
+          (let ((skips (check-spoofed-macos-marker c tools unshare-bin)))
+            (tool! (list "rm" "-rf" "--" fp ep nofdi out-f enc-dir))
+            skips))))))
