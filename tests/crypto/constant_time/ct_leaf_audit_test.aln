@@ -63,7 +63,9 @@
         "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw"
         "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
         "rt_aead_chacha20_avx2" "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_pqc_hw_probe" "rt_keccak1x_hw"
-        "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64" "rt_ecc_hw_probe" "rt_x25519_ladder_hw"))
+        "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64" "rt_ecc_hw_probe" "rt_x25519_ladder_hw"
+        "rt_fe25519_mul_hw" "rt_fe25519_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw" "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw"
+        "rt_ecc_lookup_hw"))
 
 ;; "--leaf" arguments for every name.
 (def- leaf-args ((names (list str))) -> (list str)
@@ -423,6 +425,13 @@
     ;; The shape of a verdict is not enough on AArch64: the leaf must be a reviewed build (`xcl-reviewed`).
     (list "a64 single OR-fold verdict in unreviewed code" "010440f9 240040f9 250440f9 840005aa 240000b4 c0035fd6" "F" "not a reviewed build of the leaf"
           "rt_aead_aes128_gcm_hw")
+    ;; The sign of rt_fe25519_ed_add_hw is x2 and the index of rt_ecc_lookup_hw is x4; both are secret, the entry count x3 is not.
+    (list "a64 branch on the sign of an addition" "420000b4 c0035fd6 c0035fd6" "F" "conditional branch on secret data" "rt_fe25519_ed_add_hw")
+    (list "a64 branch on a lookup index" "440000b4 c0035fd6 c0035fd6" "F" "conditional branch on secret data" "rt_ecc_lookup_hw")
+    (list "a64 load at a lookup index" "227864f8 c0035fd6" "F" "secret-indexed memory access" "rt_ecc_lookup_hw")
+    (list "a64 branch on a lookup count" "630000b4 040080d2 c0035fd6 040080d2 c0035fd6" "P" "" "rt_ecc_lookup_hw")
+    (list "a64 lookup leaves a table word" "260040f9 040080d2 c0035fd6" "F" "secret left in x6" "rt_ecc_lookup_hw")
+    (list "a64 field leaf leaves a limb" "240040f9 c0035fd6" "F" "secret left in x4" "rt_fe25519_mul_hw")
     (list "a64 ldrsb scales its offset by the memory width" "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6" "F" "conditional branch on secret data")
     (list "a64 ldrsb sign extension drops the unsigned bound"
           "ff0304d1 021080d2 e20300f9 e1038039 0000c03d e06ba13c 00e4006f e003803d e007803d e00b803d e00f803d e013803d e017803d e01b803d e01f803d e023803d ff030491 c0035fd6" "F" "unbounded offset")

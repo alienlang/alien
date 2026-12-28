@@ -571,6 +571,130 @@
                     (s/contains ps tc-tok) (s/contains ps "jb") (s/contains ps "<rt_sb_stack_err>"))))
       (csg-chk st (cat label ": 18K/9K pre-checks, 5 large-alloca TC[504] guards & real rt_fbip_i64_vec_ecc") ok ""))))
 
+;; `s` with every `from` replaced by `to`.
+(def- csg-replace ((s str) (from str) (to str)) -> str
+  (let ((i (string-find s from 0)))
+    (if (fx< i 0) s (cat (sub s 0 i) to (csg-replace (sub s (fx+ i (len from)) (len s)) from to)))))
+
+;; Instructions of an objdump symbol body as (address text), with one space between fields and no comment.
+(def- csg-insns ((lines (list str))) -> (list (list str))
+  (if (null lines) nil
+    (let* ((ln (car lines)) (c (string-find ln ":\t" 0)) (e (string-find ln "//" 0)))
+      (if (fx< c 0) (csg-insns (cdr lines))
+        (cons (list (s/trim (sub ln 0 c)) (s/trim (csg-replace (sub ln (fx+ c 2) (if (fx< e 0) (len ln) e)) "\t" " ")))
+              (csg-insns (cdr lines)))))))
+
+;; Position of `txt` among the first n instructions, or -1.
+(def- csg-insn-pos ((is (list (list str))) (txt str) (i i64) (n i64)) -> i64
+  (cond ((or (null is) (fx>= i n)) -1) ((equal (at (car is) 1) txt) i) (t (csg-insn-pos (cdr is) txt (fx+ i 1) n))))
+
+;; Drop the first n instructions.
+(def- csg-insn-drop ((is (list (list str))) (n i64)) -> (list (list str))
+  (if (or (null is) (fx<= n 0)) is (csg-insn-drop (cdr is) (fx- n 1))))
+
+;; True when `is` starts with exactly the instructions `want`; one that ends in "<" is a branch and is compared up to there.
+(def- csg-insns-are ((is (list (list str))) (want (list str))) -> bool
+  (or (null want)
+      (and (not (null is))
+           (if (s/ends-with (car want) " <") (s/starts-with (at (car is) 1) (car want)) (equal (at (car is) 1) (car want)))
+           (csg-insns-are (cdr is) (cdr want)))))
+
+;; Address of instruction k of `all`, or "none".
+(def- csg-insn-addr ((all (list (list str))) (k i64)) -> str
+  (let ((to (csg-insn-drop all k))) (if (null to) "none" (at (car to) 0))))
+
+;; Text of a branch `op` to instruction k of `all`, up to the "<" of the symbol that objdump prints after the address.
+(def- csg-branch ((op str) (all (list (list str))) (k i64)) -> str (cat op " " (csg-insn-addr all k) " <"))
+
+;; `s` without its leading zeros.
+(def- csg-strip-zeros ((s str)) -> str (if (s/starts-with s "0") (csg-strip-zeros (sub s 1 (len s))) s))
+
+;; Address and name of `rt_sb_stack_err` as objdump prints them after a branch, without leading zeros, or "none".
+(def- csg-stack-err ((dis str)) -> str
+  (let ((i (string-find dis " <rt_sb_stack_err>:\n" 0)))
+    (if (fx< i 16) "none" (cat (csg-strip-zeros (sub dis (fx- i 16) i)) " <rt_sb_stack_err>"))))
+
+;; True when the AArch64 body of `rt_w1d_ecc_scrub_stack` is exactly these 34 instructions and nothing else. No line may be left
+;; over, so there is one way out after the frame is set up: through the whole wipe and the fence to the only `ret`.
+;;    0..6   stack guard: a zero limit goes on to instruction 7, and both failing compares go to `rt_sb_stack_err`
+;;    7..11  frame of 0x1c50 bytes
+;;   12..17  in any order that respects dependencies: x0 = buffer = x29 - 0x1c50 = sp, x2 = 7168, x3 = 8 * the byte x1 = 0
+;;   18..28  store 8 bytes, advance x0 by 8 and count x2 down by 8; then the byte tail; then the fence
+;;   29..33  return value, clear of the multi-value mark TC[224], epilogue and the only `ret`
+(def- csg-a64-scrub-ok ((body str) (err str)) -> bool
+  (let* ((lines (s/split-lines (s/trim body))) (all (csg-insns lines)) (is (csg-insn-drop all 12))
+         (at6 (lambda ((txt str)) -> i64 (csg-insn-pos is txt 0 6)))
+         (hi (at6 "sub x0, x29, #0x1, lsl #12")) (lo (at6 "sub x0, x0, #0xc50")) (n (at6 "mov x2, #0x1c00"))
+         (z (at6 "mov x1, #0x0")) (k (at6 "mov x16, #0x101010101010101")) (m (at6 "mul x3, x1, x16")))
+    (and (fx= (len all) 34) (fx= (len lines) 35)
+         (csg-insns-are all
+           (list "ldr x16, [x28, #504]" (csg-branch "cbz x16," all 7) "mov x17, #0x1c60" "adds x16, x16, x17" (cat "b.cs " err)
+                 "cmp sp, x16" (cat "b.ls " err)
+                 "stp x29, x30, [sp, #-16]!" "mov x29, sp" "sub sp, sp, #0x1, lsl #12" "sub sp, sp, #0xc50" "stur xzr, [x29, #-8]"))
+         (fx>= hi 0) (fx> lo hi) (fx>= n 0) (fx>= z 0) (fx>= k 0) (fx> m z) (fx> m k)
+         (csg-insns-are (csg-insn-drop is 6)
+           (list "str x3, [x0]" "add x0, x0, #0x8" "sub x2, x2, #0x8" "cmp x2, #0x8" (csg-branch "b.cs" all 18)
+                 (csg-branch "cbz x2," all 28)
+                 "strb w1, [x0]" "add x0, x0, #0x1" "subs x2, x2, #0x1" (csg-branch "b.ne" all 24)
+                 "dmb ish"
+                 "mov x0, #0x7" "str xzr, [x28, #224]" "mov sp, x29" "ldp x29, x30, [sp], #16" "ret")))))
+
+;; Faults (from to) in the wipe itself: they leave bytes of the 7168 unwiped, wipe the wrong ones, or drop the fence. A counter
+;; step of 16 and a size of 0xe00 each wipe only 3584 bytes.
+(def- csg-a64-wipe-faults () -> (list (list str))
+  (list (list "sub\tx2, x2, #0x8" "sub\tx2, x2, #0x10") (list "#0x1c00" "#0xe00") (list "add\tx0, x0, #0x8" "add\tx0, x0, #0x10")
+        (list "cmp\tx2, #0x8" "cmp\tx2, #0xe00") (list "str\tx3, [x0]" "str\tw3, [x0]") (list "str\tx3, [x0]" "ldr\tx3, [x0]")
+        (list "mov\tx1, #0x0" "mov\tx1, #0x1") (list "sub\tx0, x0, #0xc50" "sub\tx0, x0, #0xc40")
+        (list "dmb\tish" "nop")))
+
+;; Faults (from to) in the control flow: each guard branch goes to the epilogue or to `ret` and so skips the wipe, a `ret` stands
+;; before the wipe or in place of the fence, or a branch of the wipe leaves early or jumps past the fence.
+(def- csg-a64-flow-faults ((all (list (list str))) (err str)) -> (list (list str))
+  (let* ((a (lambda ((k i64)) -> str (cat (csg-insn-addr all k) " <")))
+         (epi (cat (a 31) "rt_w1d_ecc_scrub_stack+0x7c>")) (ret (cat (a 33) "rt_w1d_ecc_scrub_stack+0x84>")))
+    (list (list (cat "b.cs\t" err) (cat "b.cs\t" epi)) (list (cat "b.cs\t" err) (cat "b.cs\t" ret))
+          (list (cat "b.ls\t" err) (cat "b.ls\t" epi)) (list (cat "b.ls\t" err) (cat "b.ls\t" ret))
+          (list (cat "cbz\tx16, " (a 7)) (cat "cbz\tx16, " (a 31))) (list (cat "cbz\tx16, " (a 7)) (cat "cbz\tx16, " (a 33)))
+          (list "#0x1c60" "#0x60") (list "[x28, #504]" "[x28, #496]")
+          (list "stur\txzr, [x29, #-8]" "ret") (list "mov\tx1, #0x0" (cat "b\t" epi)) (list "dmb\tish" "ret")
+          (list (cat "b.cs\t" (a 18)) (cat "b.eq\t" (a 18))) (list (cat "b.cs\t" (a 18)) (cat "b.cs\t" (a 29)))
+          (list (cat "cbz\tx2, " (a 28)) (cat "cbz\tx2, " (a 29))) (list (cat "cbz\tx2, " (a 28)) (cat "cbz\tx2, " (a 33)))
+          (list (cat "b.ne\t" (a 24)) (cat "b.ne\t" (a 29))))))
+
+;; The first fault that is not in the text or that the check accepts, or "".
+(def- csg-a64-scrub-missed ((body str) (err str) (fs (list (list str)))) -> str
+  (if (null fs) ""
+    (let ((bad (csg-replace body (at (car fs) 0) (at (car fs) 1))))
+      (if (or (equal bad body) (csg-a64-scrub-ok bad err)) (cat (at (car fs) 0) " -> " (at (car fs) 1))
+        (csg-a64-scrub-missed body err (cdr fs))))))
+
+;; The first line from byte `i` of `body` on where the check accepts the body with a `ret` put before that line, with `nop` in its
+;; place or without the line, or "".
+(def- csg-a64-line-missed ((body str) (err str) (i i64)) -> str
+  (if (fx>= i (len body)) ""
+    (let* ((nl (string-find body "\n" i)) (e (if (fx< nl 0) (len body) nl)) (ln (sub body i e))
+           (ad (sub ln 0 (fx+ (string-find ln ":\t" 0) 2)))
+           (ok (lambda ((mid str)) -> bool (csg-a64-scrub-ok (cat (sub body 0 i) mid (sub body e (len body))) err))))
+      (if (or (ok (cat ad "ret\n" ln)) (ok (cat ad "nop")) (ok "")) ln
+        (csg-a64-line-missed body err (fx+ e 1))))))
+
+;; Check the ECC stack scrub in an AArch64 object, and that the same check rejects every fault put into that disassembly.
+(def- csg-audit-a64-scrub ((st (list i64)) (od (? str)) (obj str) (lvl str)) -> (list i64) (!io !exec)
+  (if (null od)
+    (csg-skip st (cat "aarch64 " lvl " ECC stack scrub") "aarch64-capable objdump not found")
+    (let* ((r (sh/exec-cmd (list od "-d" "--no-show-raw-insn" obj) ""))
+           (body (csg-sym-body (at r 1) "rt_w1d_ecc_scrub_stack")) (err (csg-stack-err (at r 1)))
+           (s1 (csg-chk st (cat "aarch64 " lvl ": all 34 instructions of rt_w1d_ecc_scrub_stack: guard, 7168-byte wipe, dmb ish, one ret")
+                 (and (fx= (at r 0) 0) (csg-a64-scrub-ok body err)) body))
+           (m1 (csg-a64-scrub-missed body err (csg-a64-wipe-faults)))
+           (m2 (csg-a64-scrub-missed body err (csg-a64-flow-faults (csg-insns (s/split-lines body)) err)))
+           (m3 (if (equal body "") "no body" (csg-a64-line-missed body err (fx+ (string-find body "\n" 0) 1))))
+           (s2 (csg-chk s1 (cat "aarch64 " lvl ": scrub check rejects 9 faults in the wipe") (equal m1 "") m1))
+           (s3 (csg-chk s2 (cat "aarch64 " lvl ": scrub check rejects 16 control-flow faults (guard to epilogue or ret, early ret, past dmb)")
+                 (equal m2 "") m2)))
+      (csg-chk s3 (cat "aarch64 " lvl ": scrub check rejects a ret before, a nop for and the loss of each instruction")
+        (equal m3 "") m3))))
+
 ;; Verify AArch64 disassembly of 18 KiB/9 KiB pre-checks, large-alloca prologues, and real FBIP ECC call.
 (def- csg-audit-a64-disasm ((st (list i64)) (od (? str)) (obj str)) -> (list i64) (!io !exec)
   (if (null od)
@@ -853,18 +977,22 @@
   (let* ((alien (or (sh/getenv "ALIEN_BIN") "build/alien"))
          (lsrc (sh/path-join dir "csg.aln")) (hdr (sh/path-join dir "csg.h"))
          (o-gs (sh/path-join dir "csg_gs.o")) (o-r15 (sh/path-join dir "csg_r15.o"))
-         (o-a64 (sh/path-join dir "csg_a64.o")) (hc (sh/path-join dir "host.c"))
+         (o-a64 (sh/path-join dir "csg_a64.o")) (o-a1 (sh/path-join dir "csg_a64_o1.o")) (hc (sh/path-join dir "host.c"))
          (_1 (write-file lsrc (csg-lib-src)))
          (_2 (write-file hc (cat (csg-host-c-p1) (cat (csg-host-c-p2) (cat (csg-host-c-p3) (csg-host-c-p4))))))
          (b-gs (sh/exec-cmd (list alien "--file" lsrc "--lib" "--out-obj" o-gs "--emit-header" hdr "-O2") ""))
          (b-r15 (sh/exec-cmd (list alien "--file" lsrc "--lib" "--lib-tc=r15" "--out-obj" o-r15 "-O2") ""))
          (b-a64 (sh/exec-cmd (list alien "--file" lsrc "--target" "aarch64-linux" "--lib" "--out-obj" o-a64 "-O2") ""))
-         (s0 (csg-chk (list 0 0 0) "build --lib objects (x86-64 gs, x86-64 r15, aarch64)"
-               (and (fx= (at b-gs 0) 0) (fx= (at b-r15 0) 0) (fx= (at b-a64 0) 0))
-               (cat (at b-gs 2) (at b-r15 2) (at b-a64 2))))
+         (b-a1 (sh/exec-cmd (list alien "--file" lsrc "--target" "aarch64-linux" "--lib" "--out-obj" o-a1 "-O1") ""))
+         (s0 (csg-chk (list 0 0 0) "build --lib objects (x86-64 gs, x86-64 r15, aarch64 -O1 and -O2)"
+               (and (fx= (at b-gs 0) 0) (fx= (at b-r15 0) 0) (fx= (at b-a64 0) 0) (fx= (at b-a1 0) 0))
+               (cat (at b-gs 2) (at b-r15 2) (at b-a64 2) (at b-a1 2))))
          (s1 (csg-audit-x64-disasm s0 (csg-find-x64-objdump) o-gs "x86-64 gs" "%gs:0x1f8"))
          (s2 (csg-audit-x64-disasm s1 (csg-find-x64-objdump) o-r15 "x86-64 r15" "0x1f8(%r15)"))
-         (s3 (csg-audit-a64-disasm s2 (csg-find-a64-objdump) o-a64))
+         (a-od (csg-find-a64-objdump))
+         (s3a (csg-audit-a64-disasm s2 a-od o-a64))
+         (s3b (csg-audit-a64-scrub s3a a-od o-a1 "-O1"))
+         (s3 (csg-audit-a64-scrub s3b a-od o-a64 "-O2"))
          (res-want (csg-run-hosts s3 dir hc o-gs o-r15))
          (s4 (car res-want)) (want (cdr res-want))
          (s5 (if (fx> (len want) 0)

@@ -1364,7 +1364,7 @@
 ;;; 2 ADD, 3 SUB, 4 CSWAP slots a, b (c slots) if lane d, 5 CMOV d=a (c slots) if lane b, 6 PACK five 52-bit lanes at
 ;;; a (radix 2^51 or 2^52) into d, 7 UNPACK canonical limbs of a into lanes d..d+4, 8 LDC c code slots from block a,
 ;;; 9 LOOKUP entry lane-b of e entries of c slots at code block a (full masked scan), 10 COPY c slots, 11 CNEG d=-a if
-;;; lane b. MUL and SQR run the BMI2 + ADX leaves when the lazily probed flags allow (unless ALIEN_NO_HW_ECC=1).
+;;; lane b. The hardware leaves (BMI2 + ADX, or AArch64) run when the lazily probed flags allow (unless ALIEN_NO_HW_ECC=1).
 
 ;; The cached ECC HW flag word and the field VM error string.
 (def xa-air-rt-w1d-ecc-data ()
@@ -1488,7 +1488,8 @@
 ;; Field VM HW flag cache and non-arithmetic op dispatcher (ops 4..11).
 (def- xa-air-rt-w1d-ecc-vm-ops ()
   '(
-    ;; Cached probe result: mask 2 = field, point and lookup leaves, mask 4 = the X25519 ladder leaf, 1 = neither.
+    ;; Cached probe result: mask 2 = all field, point and lookup leaves, mask 4 = the X25519 ladder leaf, mask 8 = the
+    ;; GF(2^255 - 19), Edwards and lookup leaves without those for P-256 and P-384, 1 = none. x86-64 gives 7, AArch64 13.
     (routine "rt_w1d_ecc_hw_flags" () -> (i64) (attrs noguard no-tc)
       (let*
         ((p ptr (i64->ptr (val->i64 (data "rt_d_ecc_hw_flags")))) (f i64 (load-acq i64 p 0)))
@@ -1506,7 +1507,7 @@
             (apple
               (let ((no i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_ecc_no_hw")) 14))))
                 (if (and (!= no 0) (== ($x5 (i64->ptr no) 0) 49) (== ($x5 (i64->ptr no) 1) 0)) (set! v 1)
-                  (set! v (if (== (arch-id) 1) 5 1)))))
+                  (set! v (if (== (arch-id) 1) 13 1)))))
             (aarch64
               (if (!= ($x6 (sym-addr "rt_cli_envp") 0) 0) (set! v (call "rt_ecc_hw_probe" 0))
                 (let ((no i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_ecc_no_hw")) 14))))
@@ -1761,11 +1762,11 @@
         ("rt_aead_aes128_ecb_hw" 1 0 t t) ("rt_aead_aes128_gcm_hw" 1 0 t t) ("rt_aead_aes256_gcm_hw" 1 0 t t)
         ("rt_aead_chacha20_avx2" 1 0 t t) ("rt_pqc_hw_probe" 1 1 t nil) ("rt_keccak4x_hw" 2 0 nil nil)
         ("rt_keccak1x_hw" 2 0 t nil) ("rt_ntt_avx2" 4 0 t nil) ("rt_pqmul_avx2" 6 0 t nil)
-        ("rt_ecc_hw_probe" 1 1 t nil) ("rt_fe25519_mul_hw" 3 0 nil nil) ("rt_fe25519_sq_hw" 3 0 nil nil)
-        ("rt_p256_mont_mul_hw" 3 0 nil nil) ("rt_p256_mont_sq_hw" 3 0 nil nil) ("rt_fe25519_add_hw" 3 0 nil nil)
-        ("rt_fe25519_sub_hw" 3 0 nil nil) ("rt_p256_add_hw" 3 0 nil nil) ("rt_p256_sub_hw" 3 0 nil nil)
-        ("rt_p256_dbl_hw" 2 0 nil nil) ("rt_p256_madd_hw" 4 0 nil nil) ("rt_fe25519_ed_dbl_hw" 3 0 nil nil)
-        ("rt_fe25519_ed_add_hw" 4 0 nil nil) ("rt_x25519_ladder_hw" 2 0 t t) ("rt_ecc_lookup_hw" 5 0 nil nil))
+        ("rt_ecc_hw_probe" 1 1 t nil) ("rt_fe25519_mul_hw" 3 0 t t) ("rt_fe25519_sq_hw" 3 0 t t)
+        ("rt_p256_mont_mul_hw" 3 0 nil nil) ("rt_p256_mont_sq_hw" 3 0 nil nil) ("rt_fe25519_add_hw" 3 0 t t)
+        ("rt_fe25519_sub_hw" 3 0 t t) ("rt_p256_add_hw" 3 0 nil nil) ("rt_p256_sub_hw" 3 0 nil nil)
+        ("rt_p256_dbl_hw" 2 0 nil nil) ("rt_p256_madd_hw" 4 0 nil nil) ("rt_fe25519_ed_dbl_hw" 3 0 t t)
+        ("rt_fe25519_ed_add_hw" 4 0 t t) ("rt_x25519_ladder_hw" 2 0 t t) ("rt_ecc_lookup_hw" 5 0 t t))
       mode nil)))
 
 ;; Portable stubs for the 27 x86-64 HW leaf labels on targets without hand-written leaves (WASM, Windows).
