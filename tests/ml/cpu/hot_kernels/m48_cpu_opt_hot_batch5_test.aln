@@ -545,22 +545,38 @@
     (print "  [PASS] ml.ptx_opt unroll, scalarize, fresh LICM name parity, DSU liveness & cap")
     t))
 
-;; Runs all 10 parallel @opt-hot gates (85 targets, 0 fallbacks) and all 10 Batch 5 parity/edge suites.
-(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (print "=== M48 Wave 10C Batch 5 CPU @opt-hot & Big-O Gate ===")
+;; Runs every @opt-hot gate, four compiler processes at a time, and requires the exact target count. Their flags do not
+;; depend on the mode of this file.
+(def- opt-gate () -> bool (!io !fs-ro !exec !actors !try)
   (let* ((specs (opt-hot-specs))
          (res (sh/run-parallel 4 (make-opt-jobs specs nil)))
          (tot (check-opt-results specs res 0)))
-    (chk "exact 85 active @opt-hot targets across 10 Batch 5 modules" (fx= tot 85))
-    (test-bpe)
-    (test-data)
-    (test-eval-recsys)
-    (test-gguf)
-    (test-parquet)
-    (test-quant)
-    (test-safetensors)
-    (test-ensemble-recsys)
-    (test-ptx-parse)
-    (test-ptx-opt)
-    (print "M48_CPU_OPT_HOT_BATCH5_OK")
-    0))
+    (chk "exact 85 active @opt-hot targets across 10 Batch 5 modules" (fx= tot 85))))
+
+;; The checks that execute inside this process.
+(def- in-process () -> bool (!io !fs !fs-ro !exec !try)
+  (test-bpe)
+  (test-data)
+  (test-eval-recsys)
+  (test-gguf)
+  (test-parquet)
+  (test-quant)
+  (test-safetensors)
+  (test-ensemble-recsys)
+  (test-ptx-parse)
+  (test-ptx-opt))
+
+;; Runs all 10 parallel @opt-hot gates (85 targets, 0 fallbacks) and all 10 Batch 5 parity/edge suites.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (print "=== M48 Wave 10C Batch 5 CPU @opt-hot & Big-O Gate ===")
+  (opt-gate)
+  (in-process)
+  (print "M48_CPU_OPT_HOT_BATCH5_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !fs !fs-ro !exec !try)
+  (print "[SKIP] m48 compiler checks: 10 @opt-hot gates not run by this entry, only by main")
+  (in-process)
+  (print "M48_CPU_OPT_HOT_BATCH5_IN_PROCESS_OK")
+  0)
