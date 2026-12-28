@@ -482,6 +482,13 @@
              "--lib-dir" "lib" "tests/mvc/mvc_token_mint_ct_test.aln")
        (thread-vars env) (at env 0) 905))
 
+;; Build the job for the test of the MFA secrets, which starts its own compiler and verifier runs and prints
+;; "<marker>-WITH-SKIPS" when qemu-aarch64 is missing.
+(def- mk-mfa-job ((env runner)) -> mvc-job
+  (vec (vec "mvc_mfa_ct_test" 'line "MVC_MFA_CT_PASSED")
+       (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" "tests/mvc/constant_time/mvc_mfa_ct_test.aln")
+       (thread-vars env) (at env 0) 905))
+
 ;; Join plans in order.
 (def- join-plans ((plans (list mvc-plan))) -> mvc-plan
   (if (null plans) (cons nil nil)
@@ -638,7 +645,7 @@
 ;; minimize tail latency. compile-plan limits the number of memory-heavy ACR builds independently of the other jobs.
 (def- build-plan ((env runner) (dir str) (fast bool) (a64 bool)) -> mvc-plan (!io !exec !fs !fs-ro !try)
   (let ((tools (if fast nil
-                 (append (mk-cli-jobs env) (list (cons "" (mk-token-job env)) (cons "" (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED"))
+                 (append (mk-cli-jobs env) (list (cons "" (mk-token-job env)) (cons "" (mk-mfa-job env)) (cons "" (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED"))
                       (cons "" (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED"))
                       (cons "" (mk-ct-job env "mvc_stream_ct_test" "MVC_STREAM_CT_PASSED")))))))
     (join-plans

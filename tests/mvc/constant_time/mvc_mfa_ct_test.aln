@@ -1,0 +1,651 @@
+#!/usr/bin/env alien-run
+;;; tests/mvc/constant_time/mvc_mfa_ct_test.aln -- checks how the MFA code handles its secrets: TOTP secrets and codes, recovery codes and
+;;; their digests, and the owner tag of a session, in lib/mvc/auth_mfa_core.aln and lib/secret_mods/webauth.aln.
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/mvc/constant_time/mvc_mfa_ct_test.aln
+;;; This file is also the program that it compiles, with the modules under lib/, for x86-64 and AArch64 at -O1 and -O2.
+;;; 1. Static: alien-ir-verify --ct-check on the imported functions in (rows) has to pass with exit code 0. With copies of the
+;;; modules that have one leak in each of these functions, it has to report every one of them, with exit code 1 and with the
+;;; class of violation that belongs to the leak. Every line of a report has to be an expected one.
+;;; 2. Results: with "probe-sites" the program prints the verdict or the whole error text for matching and wrong values. With
+;;; "probe-sweep" it changes every digit, character, bit and length, and compares the codes, the Base32 text and the digests of
+;;; recovery codes with separate references.
+;;; 3. Callers: --ct-check does not model closures, lists of rows and general cat, so it cannot pass for hotp-*, totp-*,
+;;; totp-verify-*, totp-match-step, rc-match, plan-rotation, totp-enroll-uri, rc-code-from-bytes, rc-display and rc-digest.
+;;; "probe-sites" therefore runs with two more sets of copies:
+;;; - opposite: crypto/ct-eq, equal-mask and or-bytes give the opposite answer, rc-b32-p accepts one more text, base32-encode-ct,
+;;;   otp-reduce and otp-string change their results, and HMAC-SHA256 raises an error for one message. Here equal-mask also
+;;;   selects other bytes of the MAC and every code matches, so this run cannot show how the window reduces the word;
+;;; - reduce: only otp-reduce changes its result, so every generator and every verifier has to follow it.
+;;; A caller that replaces one of these functions, or adds a second comparison to it, then gives another output, and so does
+;;; one that stops at the first match. Work whose result is not used does not change the output and is not noticed.
+;;; Public: all lengths, verdicts, the matched step and row, counters, uid, generation, issuer and account, and whether each
+;;; character of a submitted code is a digit. The branches of rc-scan on its verdict are allowed by --ct-declassify; what
+;;; happens before that verdict is checked in secret_text_ct_test.aln, too.
+;;; Scope: the static part reads compiler dumps at -O1 and -O2. -Os is not covered, and nothing here is a statement about
+;;; timing. rc-display and the joining of the enrollment URI have results tests only.
+
+(import sh :as sh)
+(import str :as s)
+(import result :as res)
+(import crypto :as crypto)
+(import webauth :as wa)
+(import mvc.auth_core :as ac)
+(import mvc.auth_mfa_core :as mf)
+
+;; ==== 1. The program under test ====
+
+;; RFC 6238 seed for SHA-256, a secret of the enrolled length, the salt and the 10 bytes of a recovery code.
+(def- seed () -> str "12345678901234567890123456789012")
+(def- secret20 () -> str "12345678901234567890")
+(def- salt16 () -> str "0123456789abcdef")
+(def- code16 () -> str "GEZDGNBVGY3TQOJQ")
+
+;; Step of RFC 6238 time 1111111109, whose code is 084774.
+(def- step0 () -> i64 37037036)
+
+;; Counter whose eight bytes end in "TRAP": the changed HMAC raises an error for it.
+(def- trap-step () -> i64 1414676816)
+
+;; "yes" or "no".
+(def- yes ((b bool)) -> str (if b "yes" "no"))
+
+;; The text or the error of a result.
+(def- outcome ((r (res/Result str str))) -> str (match r ((res/Ok v) v) ((res/Err e) e)))
+
+;; The value of a call that has to succeed.
+(def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error (cat "PROBE_SETUP " e)))))
+
+;; Matched step or error of totp-match-step.
+(def- step ((secret str) (now i64) (code str)) -> str
+  (match (mf/totp-match-step secret now code) ((res/Ok m) (str m)) ((res/Err e) e)))
+
+;; The codes of f with 6, 7 and 8 digits.
+(def- widths ((f (fn (i64) (res/Result str str)))) -> str (cat (outcome (funcall f 6)) " " (outcome (funcall f 7)) " " (outcome (funcall f 8))))
+
+;; Verdicts of a verifier for the right code of 6 digits and for the one that otp-reduce of the reduce copy gives.
+(def- two ((f (fn (str) (res/Result bool str))) (right str) (other str)) -> str
+  (let ((v (lambda ((c str)) -> str (match (funcall f c) ((res/Ok b) (yes b)) ((res/Err e) e))))) (cat (funcall v right) " " (funcall v other))))
+
+;; Verdict or error of totp-verify-sha256 with a period of 30 s and 6 digits.
+(def- verify-code ((now i64) (skew i64) (code str)) -> str
+  (match (wa/totp-verify-sha256 (seed) now 30 6 skew code) ((res/Ok b) (yes b)) ((res/Err e) e)))
+
+;; Text of totp-enroll-uri: the secret in Base32 and the URI.
+(def- enroll ((issuer str) (account str) (secret str)) -> str
+  (match (mf/totp-enroll-uri issuer account secret) ((res/Ok p) (cat (car p) " " (cdr p))) ((res/Err e) e)))
+
+;; Key schedule for the recovery codes.
+(def- keys () -> ac/AuthKeys (must (ac/auth-keys-derive (seed) 1 nil 0)))
+
+;; Digest of a code of uid in generation gen, and of uid 7 in generation 2.
+(def- digest-of ((ks ac/AuthKeys) (uid i64) (gen i64) (salt str) (code str)) -> str
+  (mf/rc-digest (ac/authkeyset-rc (ac/authkeys-cur ks)) uid gen salt code))
+(def- digest ((ks ac/AuthKeys) (salt str) (code str)) -> str (digest-of ks 7 2 salt code))
+
+;; Matched row of a code for uid 7 in generation 2.
+(def- rc ((ks ac/AuthKeys) (rows (list mf/RcRow)) (code str)) -> str (str (mf/rc-match ks 7 2 rows code)))
+
+;; Outcome of plan-rotation for a session slot whose owner tag is own and a request that names want.
+(def- rotate ((own str) (want str)) -> str
+  (match (mf/plan-rotation
+           (mf/make-rotin 900 7 "sid-1" 101 want (mf/make-slotobs 4 own nil nil nil 5000) 7 5000 nil 7 3 nil 118 "own2" nil nil 5000 nil (mf/plan-empty)))
+    ((res/Ok _) "ok") ((res/Err e) e)))
+
+;; The text of f, or the text of the error that it raises.
+(def- caught ((f (fn () str))) -> str !try (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (str (at r 1)) (cat "raised " (str (at r 1))))))
+
+;; Print one line.
+(def- line ((what str) (got str)) -> i64 !io (progn (print (cat what ": " got)) 0))
+
+;; Every comparison and encoder with matching and wrong values. site-rows has the expected text.
+(def- sites () -> i64 (!io !try)
+  (let* ((ks (keys)) (t0 (fx* 30 (step0))) (tt (fx* 30 (trap-step))) (salt (salt16)) (code (code16)) (other "GEZDGNBVGY3TQOJR")
+         (row (lambda ((pk i64) (gen i64) (c str)) -> mf/RcRow (mf/make-rcrow pk gen 1 salt (digest ks salt c) 1)))
+         (trap (mf/make-rcrow 9 2 1 "TRAP-salt-16byte" (seed) 1)))
+    (line "base32-encode" (outcome (wa/base32-encode (secret20))))
+    (line "totp-enroll-uri" (enroll "Acme Corp" "a@b" (secret20)))
+    (line "totp-enroll-uri all-zero" (enroll "Acme Corp" "a@b" (fill 0 20 (strbuf-new 20))))
+    (line "rc-code-from-bytes" (outcome (mf/rc-code-from-bytes "1234567890")))
+    (line "rc-display" (mf/rc-display code))
+    (line "hotp-sha1" (widths (lambda ((d i64)) -> (res/Result str str) (wa/hotp-sha1 (seed) (step0) d))))
+    (line "totp-sha1" (widths (lambda ((d i64)) -> (res/Result str str) (wa/totp-sha1 (seed) t0 30 d))))
+    (line "hotp-sha256" (widths (lambda ((d i64)) -> (res/Result str str) (wa/hotp-sha256 (seed) (step0) d))))
+    (line "totp-sha256" (widths (lambda ((d i64)) -> (res/Result str str) (wa/totp-sha256 (seed) t0 30 d))))
+    (line "hotp-sha512" (widths (lambda ((d i64)) -> (res/Result str str) (wa/hotp-sha512 (seed) (step0) d))))
+    (line "totp-sha512" (widths (lambda ((d i64)) -> (res/Result str str) (wa/totp-sha512 (seed) t0 30 d))))
+    (line "totp-verify-sha1" (two (lambda ((c str)) -> (res/Result bool str) (wa/totp-verify-sha1 (seed) t0 30 6 0 c)) "138967" "138966"))
+    (line "totp-verify-sha256" (two (lambda ((c str)) -> (res/Result bool str) (wa/totp-verify-sha256 (seed) t0 30 6 0 c)) "084774" "084775"))
+    (line "totp-verify-sha512" (two (lambda ((c str)) -> (res/Result bool str) (wa/totp-verify-sha512 (seed) t0 30 6 0 c)) "199770" "199771"))
+    (line "totp-verify right" (verify-code t0 0 "084774"))
+    (line "totp-verify wrong" (verify-code t0 0 "084775"))
+    (line "totp-match-step previous" (step (seed) (fx+ t0 30) "084774"))
+    (line "totp-match-step current" (step (seed) t0 "084774"))
+    (line "totp-match-step next" (step (seed) (fx- t0 1) "084774"))
+    (line "totp-match-step wrong" (step (seed) t0 "084775"))
+    (line "rc-match right" (rc ks (list (funcall row 3 1 code) (funcall row 4 2 code)) code))
+    (line "rc-match wrong" (rc ks (list (funcall row 3 1 code) (funcall row 4 2 code)) other))
+    (line "rc-match second row" (rc ks (list (funcall row 5 2 other) (funcall row 6 2 code)) code))
+    (line "rc-match generation 3" (cat (str (mf/rc-match ks 7 3 (list (mf/make-rcrow 8 3 1 salt (digest-of ks 7 3 salt code) 1)) code)) " "
+                                       (str (mf/rc-match ks 7 3 (list (mf/make-rcrow 8 3 1 salt (digest ks salt code) 1)) code))))
+    (line "rc-match not Base32" (rc ks (list (funcall row 3 2 code)) "not-base32-code!"))
+    (line "plan-rotation right owner" (rotate "own1" "own1"))
+    (line "plan-rotation wrong owner" (rotate "own1" "own0"))
+    (line "all steps, last" (caught (lambda () -> str (step (seed) (fx- tt 30) "123456"))))
+    (line "all steps, middle" (caught (lambda () -> str (step (seed) tt "123456"))))
+    (line "all steps, first" (caught (lambda () -> str (step (seed) (fx+ tt 30) "123456"))))
+    (line "whole window, last" (caught (lambda () -> str (verify-code (fx- tt 30) 1 "123456"))))
+    (line "whole window, middle" (caught (lambda () -> str (verify-code tt 1 "123456"))))
+    (line "whole window, first" (caught (lambda () -> str (verify-code (fx+ tt 30) 1 "123456"))))
+    (line "all rows" (caught (lambda () -> str (rc ks (list (funcall row 1 2 code) (funcall row 2 2 other) trap) code))))))
+
+;; ---- Sweep ----
+
+;; Count one check; raise when got is not want.
+(def- expect ((what str) (got str) (want str)) -> i64 (if (equal got want) 1 (error (cat "PROBE_DIFFERS " what ": " got " instead of " want))))
+
+;; s with byte i replaced by b.
+(def- with-byte ((s str) (i i64) (b i64)) -> str (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+;; Offer f the text s with character i replaced by each other byte that ok accepts, and so on to the last character.
+(def- bytes-at ((f (fn (str) str)) (ok (fn (i64) bool)) (s str) (want str) (i i64) (b i64) (n i64)) -> i64
+  (cond ((fx>= i (len s)) n)
+        ((fx> b 255) (bytes-at f ok s want (fx+ i 1) 0 n))
+        ((or (fx= b (byte s i)) (not (funcall ok b))) (bytes-at f ok s want i (fx+ b 1) n))
+        (t (bytes-at f ok s want i (fx+ b 1) (fx+ n (expect "byte" (funcall f (with-byte s i b)) want))))))
+
+;; Offer f the text s with bit k changed, and so on to the last bit.
+(def- bits ((f (fn (str) str)) (s str) (want str) (k i64) (n i64)) -> i64
+  (let ((i (fxshr k 3)))
+    (if (fx>= i (len s)) n
+      (bits f s want (fx+ k 1) (fx+ n (expect "bit" (funcall f (with-byte s i (fxxor (byte s i) (fxshl 1 (fxand k 7))))) want))))))
+
+;; Offer f the first k bytes of s for every k up to its length except skip.
+(def- lengths ((f (fn (str) str)) (s str) (skip i64) (want str) (k i64) (n i64)) -> i64
+  (cond ((fx> k (len s)) n) ((fx= k skip) (lengths f s skip want (fx+ k 1) n))
+        (t (lengths f s skip want (fx+ k 1) (fx+ n (expect "length" (funcall f (sub s 0 k)) want))))))
+
+;; True for a digit, and for a character of the Base32 alphabet.
+(def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+(def- b32-p ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 50) (fx<= b 55))))
+
+;; n bytes of value b.
+(def- fill ((b i64) (n i64) (out !strbuf)) -> str (if (fx= n 0) (strbuf-to-str out) (fill b (fx- n 1) (strbuf-push-byte! out b))))
+
+;; Reference for Base32 with padding: a table, bit by bit. acc has the low nb bits not written yet.
+(def- b32-ref ((s str) (i i64) (acc i64) (nb i64) (out !strbuf)) -> str
+  (let ((abc "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"))
+    (cond ((fx>= nb 5) (b32-ref s i (fxand acc (fx- (fxshl 1 (fx- nb 5)) 1)) (fx- nb 5) (strbuf-push-byte! out (byte abc (fxshr acc (fx- nb 5))))))
+          ((fx< i (len s)) (b32-ref s (fx+ i 1) (fxor (fxshl acc 8) (byte s i)) (fx+ nb 8) out))
+          ((fx> nb 0) (b32-ref s i (fxshl acc (fx- 5 nb)) 5 out))
+          (t (let ((x (strbuf-to-str out))) (cat x (sub "=======" 0 (fxand (fx- 0 (len x)) 7))))))))
+
+;; Base32 of s compared with the reference.
+(def- b32-check ((s str)) -> i64 (expect "base32" (outcome (wa/base32-encode s)) (b32-ref s 0 0 0 (strbuf-new 64))))
+
+;; b32-check for each value of each byte of a 20-byte secret.
+(def- b32-grid ((i i64) (b i64) (n i64)) -> i64
+  (cond ((fx= i 20) n) ((fx> b 255) (b32-grid (fx+ i 1) 0 n)) (t (b32-grid i (fx+ b 1) (fx+ n (b32-check (with-byte (secret20) i b)))))))
+
+;; b32-check for all lengths up to 40.
+(def- b32-lengths ((k i64) (n i64)) -> i64 (if (fx> k 40) n (b32-lengths (fx+ k 1) (fx+ n (b32-check (sub (cat (seed) (seed)) 0 k))))))
+
+;; Reference for a code: RFC 4226 truncation of mac with a remainder, and str with leading zeroes.
+(def- otp-ref ((mac str) (m i64) (digits i64)) -> str
+  (let* ((o (fxand (byte mac (fx- (len mac) 1)) 15)) (s (str (fxmod (fxand (bytes-u32be-at mac o) 2147483647) m)))) (cat (sub "00000000" 0 (fx- digits (len s))) s)))
+
+;; Codes of counter c with 6, 7 and 8 digits for the three hash functions compared with the reference, for all counters below end.
+(def- otp-sweep ((c i64) (end i64) (n i64)) -> i64
+  (if (fx= c end) n
+    (let* ((k (seed)) (msg (ac/u64be c)) (m1 (bytes-hmac-sha1 k msg)) (m2 (crypto/hmac-sha256 k msg)) (m5 (crypto/hmac-sha512 k msg))
+           (one (lambda ((digits i64) (m i64)) -> i64
+                  (+ (expect "hotp-sha1" (outcome (wa/hotp-sha1 k c digits)) (otp-ref m1 m digits))
+                     (expect "hotp-sha256" (outcome (wa/hotp-sha256 k c digits)) (otp-ref m2 m digits))
+                     (expect "totp-sha256" (outcome (wa/totp-sha256 k (fx+ 29 (fx* c 30)) 30 digits)) (otp-ref m2 m digits))
+                     (expect "hotp-sha512" (outcome (wa/hotp-sha512 k c digits)) (otp-ref m5 m digits))))))
+      (otp-sweep (fx+ c 1) end (+ n (funcall one 6 1000000) (funcall one 7 10000000) (funcall one 8 100000000))))))
+
+;; Counters whose 31-bit word, close to the largest one, is just at or just below a multiple of the modulus, found by a search:
+;; 2124000000, 2104999999, 2100000000, 2129999999, 2100000000 and 2099999999.
+(def- otp-edges () -> i64
+  (let ((one (lambda ((c i64) (digits i64) (want str)) -> i64
+               (fx+ (expect "edge" (outcome (wa/hotp-sha256 (seed) c digits)) want)
+                    (expect "edge verify" (match (wa/totp-verify-sha256 (seed) (fx* c 30) 30 digits 0 want) ((res/Ok b) (yes b)) ((res/Err e) e)) "yes")))))
+    (+ (funcall one 77087996 6 "000000") (funcall one 19206580 6 "999999") (funcall one 222022208 7 "0000000") (funcall one 115304248 7 "9999999")
+       (funcall one 222022208 8 "00000000") (funcall one 2414582270 8 "99999999"))))
+
+;; Step matched for the code of step0 when the clock is d steps away, and whether a replay is accepted.
+(def- window ((d i64) (n i64)) -> i64
+  (if (fx> d 3) n
+    (let ((want (if (and (fx>= d -1) (fx<= d 1)) (step0) -1)))
+      (window (fx+ d 1)
+        (+ n (expect "window" (step (seed) (fx* 30 (fx+ (step0) d)) "084774") (str want))
+             (expect "window end" (step (seed) (fx+ 29 (fx* 30 (fx+ (step0) d))) "084774") (str want))
+             (expect "first use" (yes (mf/totp-accept-p want (fx- (step0) 1))) (yes (fx> want 0)))
+             (expect "replay" (yes (mf/totp-accept-p want (step0))) "no"))))))
+
+;; Eight big-endian bytes of n, the last k of them, written without mvc.auth_core.
+(def- be-ref ((n i64) (k i64)) -> str (if (fx= k 0) "" (cat (be-ref (fx/ n 256) (fx- k 1)) (bytes-byte (fxmod n 256)))))
+
+;; rc-digest compared with an HMAC of a message put together here.
+(def- digest-check ((ks ac/AuthKeys) (uid i64) (gen i64) (salt str) (code str)) -> i64
+  (expect "rc-digest" (crypto/hex-encode (digest-of ks uid gen salt code))
+    (crypto/hex-encode (crypto/hmac-sha256 (ac/authkeyset-rc (ac/authkeys-cur ks)) (bytes-concat (list "aw8/rc/v2" (be-ref uid 8) (be-ref gen 8) salt code))))))
+
+;; digest-check for uid 7 and each generation g with bit k set or not, and for the same with uid and generation exchanged.
+(def- digest-bits ((ks ac/AuthKeys) (k i64) (n i64)) -> i64
+  (if (fx> k 59) n
+    (let ((g (fxshl 1 k)))
+      (digest-bits ks (fx+ k 1) (+ n (digest-check ks 7 g (salt16) (code16)) (digest-check ks 7 (fx- g 1) (salt16) (code16))
+                                    (digest-check ks g 7 (salt16) (code16)) (digest-check ks (fx- g 1) 7 (salt16) (code16)))))))
+
+;; For all pairs of generations a, b from 0 to 5: the digests are equal only when a = b, and a code stored with the digest of
+;; generation a in a row of generation b > 0 is accepted for b only when a = b.
+(def- generations ((ks ac/AuthKeys) (a i64) (b i64) (n i64)) -> i64
+  (cond ((fx> a 5) n) ((fx> b 5) (generations ks (fx+ a 1) 0 n))
+        (t (let ((da (digest-of ks 7 a (salt16) (code16))) (same (fx= a b)))
+             (generations ks a (fx+ b 1)
+               (+ n (expect "generations" (yes (equal da (digest-of ks 7 b (salt16) (code16)))) (yes same))
+                    (expect "row of a generation" (str (mf/rc-match ks 7 b (list (mf/make-rcrow 4 b 1 (salt16) da 1)) (code16)))
+                            (if (and same (fx> b 0)) "4" "-1"))))))))
+
+;; Changes of a recovery code and of its stored row; each of them has to give -1.
+(def- rc-sweep () -> i64 !io
+  (let* ((ks (keys)) (salt (salt16)) (code (code16)) (dig (digest ks salt code)) (all (lambda ((_b i64)) -> bool t))
+         (with-row (lambda ((sa str) (di str)) -> str (rc ks (list (mf/make-rcrow 4 2 1 sa di 1)) code)))
+         (rows (list (mf/make-rcrow 4 2 1 salt dig 1))) (try-code (lambda ((c str)) -> str (rc ks rows c))))
+    (line "rc right" (str (fx+ (expect "rc" (funcall try-code code) "4") (expect "rc typed" (rc ks rows (or (mf/rc-normalize "gezd-gnbv gy3t-qojq") "")) "4"))))
+    (line "rc code characters" (str (bytes-at try-code b32-p code "-1" 0 0 0)))
+    (line "rc code bytes" (str (bytes-at try-code all code "-1" 0 0 0)))
+    (line "rc code lengths" (str (lengths try-code (cat code code) 16 "-1" 0 0)))
+    (line "rc digest bits" (str (bits (lambda ((x str)) -> str (funcall with-row salt x)) dig "-1" 0 0)))
+    (line "rc digest lengths" (str (lengths (lambda ((x str)) -> str (funcall with-row salt x)) (cat dig dig) 32 "-1" 0 0)))
+    (line "rc salt bits" (str (bits (lambda ((x str)) -> str (funcall with-row x dig)) salt "-1" 0 0)))
+    (line "rc salt lengths" (str (lengths (lambda ((x str)) -> str (funcall with-row x dig)) (cat salt salt) 16 "-1" 0 0)))
+    (line "rc digests" (str (digest-bits ks 0 0)))
+    (line "rc generations" (str (generations ks 0 0 0)))
+    (line "rc other uid, generation, key" (cat (str (mf/rc-match ks 8 2 rows code)) " " (str (mf/rc-match ks 7 3 rows code)) " "
+                                               (str (mf/rc-match (must (ac/auth-keys-derive (sub (cat "x" (seed)) 0 32) 1 nil 0)) 7 2 rows code)) " "
+                                               (str (mf/rc-match (must (ac/auth-keys-derive (seed) 2 nil 0)) 7 2 rows code))))))
+
+;; Error texts of the encoders and verifiers.
+(def- errors () -> i64 !io
+  (let ((k (seed)) (s20 (secret20)))
+    (line "enroll short secret" (enroll "a" "b" (sub s20 0 19)))
+    (line "enroll long secret" (enroll "a" "b" (cat s20 "x")))
+    (line "enroll all-zero secret" (enroll "a" "b" (fill 0 20 (strbuf-new 20))))
+    (line "enroll issuer" (enroll "a:b" "b" s20))
+    (line "enroll account" (enroll "a" "" s20))
+    (line "enroll order" (enroll "" "" (fill 0 20 (strbuf-new 20))))
+    (line "rc 9 bytes" (outcome (mf/rc-code-from-bytes "123456789")))
+    (line "rc 11 bytes" (outcome (mf/rc-code-from-bytes "12345678901")))
+    (line "rc-display 15" (mf/rc-display (sub (code16) 0 15)))
+    (line "totp short secret" (step "123456789012345" 59 "119246"))
+    (line "totp early clock" (step k 29 "119246"))
+    (line "verify code" (verify-code 59 0 "11924a"))
+    (line "verify code length" (verify-code 59 0 "1192460"))
+    (line "verify parameters" (verify-code 59 65 "119246"))
+    (line "hotp digits" (outcome (wa/hotp-sha256 k 1 5)))
+    (line "totp period" (outcome (wa/totp-sha256 k 1 0 6)))
+    (line "base32 kind" (outcome (wa/base32-encode 7)))
+    (line "base32 size" (outcome (wa/base32-encode (fill 65 40961 (strbuf-new 40961)))))))
+
+;; Every change, with the number of checks, and the error texts. sweep-text has the expected output.
+(def- sweep () -> i64 !io
+  (let* ((k (seed)) (t0 (fx* 30 (step0))) (bad "totp: malformed input") (try-code (lambda ((c str)) -> str (step (seed) t0 c)))
+         (code20 (otp-ref (crypto/hmac-sha256 (secret20) (ac/u64be (step0))) 1000000 6)) (zero (fill 0 20 (strbuf-new 20))))
+    (line "totp digits" (str (bytes-at try-code digit-p "084774" "-1" 0 0 0)))
+    (line "totp other bytes" (str (bytes-at try-code (lambda ((b i64)) -> bool (not (digit-p b))) "084774" bad 0 0 0)))
+    (line "totp lengths" (str (lengths try-code "0847740847740847" 6 bad 0 0)))
+    (line "totp 32-byte secret bits" (str (fx+ (expect "seed" (funcall try-code "084774") (str (step0))) (bits (lambda ((x str)) -> str (step x t0 "084774")) k "-1" 0 0))))
+    (line "totp 20-byte secret bits" (str (fx+ (expect "secret" (step (secret20) t0 code20) (str (step0))) (bits (lambda ((x str)) -> str (step x t0 code20)) (secret20) "-1" 0 0))))
+    (line "totp window" (str (window -3 0)))
+    (line "enroll one bit set" (str (bits (lambda ((x str)) -> str (yes (string-eq-at (enroll "a" "b" x) 0 (cat (b32-ref x 0 0 0 (strbuf-new 32)) " otpauth://totp/a:b?secret=")))) zero "yes" 0 0)))
+    (line "base32" (str (fx+ (b32-grid 0 0 0) (b32-lengths 0 0))))
+    (line "otp" (str (otp-sweep 0 400 0)))
+    (line "otp edges" (str (otp-edges)))
+    (rc-sweep)
+    (errors)))
+
+;; ==== 2. Expected output ====
+
+;; A line whose value does not depend on otp-reduce: name, value, and value with the opposite copies.
+(def- site ((name str) (v str) (opposite str)) -> (tuple str str str str) (vec name v opposite v))
+
+;; Name of a line of sites, its value, and its values with the opposite and with the reduce copies.
+(def- site-rows () -> (list (tuple str str str str))
+  (let ((b "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ") (a "#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") (zero "totp: all-zero secret") (trap "raised TRAP")
+        (uri (lambda ((x str)) -> str (cat x " otpauth://totp/Acme%20Corp:a%40b?secret=" x "&issuer=Acme%20Corp&algorithm=SHA256&digits=6&period=30"))))
+    (list (site "base32-encode" b (cat "#" (sub b 1 32)))
+          (site "totp-enroll-uri" (funcall uri b) zero) (site "totp-enroll-uri all-zero" zero (funcall uri a))
+          (site "rc-code-from-bytes" "GEZDGNBVGY3TQOJQ" "#EZDGNBVGY3TQOJQ") (site "rc-display" "GEZD-GNBV-GY3T-QOJQ" "GEZD-GNBV-GY3T-QOJQ")
+          (vec "hotp-sha1" "138967 2138967 82138967" "#483646 #7483646 #47483646" "138966 2138966 82138966")
+          (vec "totp-sha1" "138967 2138967 82138967" "#483646 #7483646 #47483646" "138966 2138966 82138966")
+          (vec "hotp-sha256" "084774 8084774 68084774" "#483646 #7483646 #47483646" "084775 8084775 68084775")
+          (vec "totp-sha256" "084774 8084774 68084774" "#483646 #7483646 #47483646" "084775 8084775 68084775")
+          (vec "hotp-sha512" "199770 1199770 81199770" "#483646 #7483646 #47483646" "199771 1199771 81199771")
+          (vec "totp-sha512" "199770 1199770 81199770" "#483646 #7483646 #47483646" "199771 1199771 81199771")
+          (vec "totp-verify-sha1" "yes no" "yes yes" "no yes")
+          (vec "totp-verify-sha256" "yes no" "yes yes" "no yes")
+          (vec "totp-verify-sha512" "yes no" "yes yes" "no yes")
+          (vec "totp-verify right" "yes" "yes" "no") (vec "totp-verify wrong" "no" "yes" "yes")
+          (vec "totp-match-step previous" "37037036" "37037038" "-1") (vec "totp-match-step current" "37037036" "37037037" "-1")
+          (vec "totp-match-step next" "37037036" "37037036" "-1") (vec "totp-match-step wrong" "-1" "37037037" "37037036")
+          (site "rc-match right" "4" "-1") (site "rc-match wrong" "-1" "4") (site "rc-match second row" "6" "5")
+          (site "rc-match generation 3" "8 -1" "-1 8") (site "rc-match not Base32" "-1" "3")
+          (site "plan-rotation right owner" "ok" "revoked") (site "plan-rotation wrong owner" "revoked" "ok")
+          (site "all steps, last" "-1" trap) (site "all steps, middle" "-1" trap) (site "all steps, first" "-1" trap)
+          (site "whole window, last" "no" trap) (site "whole window, middle" "no" trap) (site "whole window, first" "no" trap)
+          (site "all rows" "1" trap))))
+
+;; Lines of rows with value k.
+(def- site-text ((rows (list (tuple str str str str))) (k i64)) -> str
+  (if (null rows) ""
+    (let ((x (car rows))) (cat (at x 0) ": " (cond ((fx= k 1) (at x 1)) ((fx= k 2) (at x 2)) (t (at x 3))) "\n" (site-text (cdr rows) k)))))
+
+;; What sweep prints.
+(def- sweep-text () -> str
+  (cat "totp digits: 54\ntotp other bytes: 1476\ntotp lengths: 16\ntotp 32-byte secret bits: 257\ntotp 20-byte secret bits: 161\n"
+       "totp window: 28\nenroll one bit set: 160\nbase32: 5161\notp: 4800\notp edges: 12\n"
+       "rc right: 2\nrc code characters: 496\nrc code bytes: 4080\nrc code lengths: 32\nrc digest bits: 256\nrc digest lengths: 64\n"
+       "rc salt bits: 128\nrc salt lengths: 32\nrc digests: 240\nrc generations: 72\nrc other uid, generation, key: -1 -1 -1 -1\n"
+       "enroll short secret: totp: secret must be 20 bytes\nenroll long secret: totp: secret must be 20 bytes\n"
+       "enroll all-zero secret: totp: all-zero secret\nenroll issuer: totp: invalid issuer\nenroll account: totp: invalid account\n"
+       "enroll order: totp: all-zero secret\nrc 9 bytes: rc: need 10 bytes\nrc 11 bytes: rc: need 10 bytes\nrc-display 15: \n"
+       "totp short secret: totp: malformed input\ntotp early clock: totp: malformed input\n"
+       "verify code: webauth: invalid TOTP code\nverify code length: webauth: invalid TOTP code\n"
+       "verify parameters: webauth: invalid TOTP verification parameters\nhotp digits: webauth: invalid HOTP key, counter, or digits\n"
+       "totp period: webauth: invalid TOTP time or period\nbase32 kind: webauth: expected bytes for Base32\n"
+       "base32 size: webauth: Base32 exceeds byte limit\n"))
+
+;; ==== 3. Reports of alien-ir-verify --ct-check ====
+
+;; A checked function with its secret parameters, whether the check has to pass, and the class of violation that its leak has
+;; to show at both levels when it does not. A "secret division" is refused in a row whose leak is of another class.
+(struct Row (spec str) (ok bool) (class str))
+
+;; The checked functions. In the copies with leaks each of them has to be reported.
+(def- rows ((ok bool)) -> (list Row)
+  (let ((index "secret memory index") (branch "secret branch") (call "unaudited call"))
+    (list (make-row "webauth/base32-encode:0s" ok index) (make-row "webauth/secret-all-zero-p:0s" ok branch)
+          (make-row "webauth/equal-mask:0x,1x" ok branch) (make-row "webauth/otp-reduce:0x" ok "secret division")
+          (make-row "webauth/otp-truncate:0s" ok index) (make-row "webauth/otp-string:0x" ok call)
+          (make-row "mvc.auth_mfa_core/or-bytes:0s" ok branch) (make-row "mvc.auth_mfa_core/rc-normalize:0s" ok index)
+          (make-row "mvc.auth_mfa_core/rc-b32-p:0s" ok branch) (make-row "crypto/ct-eq:0s,1s" ok call))))
+
+;; t0[i..j) without bytes up to 32 at its end.
+(def- trim-end ((t0 str) (i i64) (j i64)) -> str (if (and (fx> j i) (fx<= (byte t0 (fx- j 1)) 32)) (trim-end t0 i (fx- j 1)) (sub t0 i j)))
+
+;; t0[i..) without bytes up to 32 at both ends.
+(def- trim ((t0 str) (i i64)) -> str (if (and (fx< i (len t0)) (fx<= (byte t0 i) 32)) (trim t0 (fx+ i 1)) (trim-end t0 i (len t0))))
+
+;; The trimmed lines of out from i on without empty ones. Text after the last newline is a line too.
+(def- lines-of ((out str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len out)) (reverse acc)
+    (let* ((k (string-find out "\n" i)) (e (if (fx< k 0) (len out) k)) (ln (trim (sub out i e) 0)))
+      (lines-of out (fx+ e 1) (if (equal ln "") acc (cons ln acc))))))
+
+;; "#0:str,#1:fix" for the parameters "0s,1x" of a spec.
+(def- secret-field ((ps (list str))) -> str
+  (if (null ps) ""
+    (let ((n (fx- (len (car ps)) 1)))
+      (cat "#" (sub (car ps) 0 n) (if (fx= (byte (car ps) n) 115) ":str" ":fix") (if (null (cdr ps)) "" ",") (secret-field (cdr ps))))))
+
+;; The whole first line of the report for r on arch at opt (O1 or O2).
+(def- header ((r Row) (arch str) (opt str)) -> str
+  (let* ((spec (row-spec r)) (k (string-find spec ":" 0)) (level (if (row-ok r) "pass" "fail")))
+    (cat "CT-CHECK " (if (row-ok r) "PASS" "FAIL") " [" (if (equal arch "aarch64") "a64-" "") opt "] " spec " levelA=" level " levelB=" level
+         " isa=" arch " opt=-" opt " fn=" (sub spec 0 k) " secret=" (secret-field (s/split-str (sub spec (fx+ k 1) (len spec)) ",")))))
+
+;; First lines for xs at opt, in front of rest.
+(def- headers ((xs (list Row)) (arch str) (opt str) (rest (list str))) -> (list str)
+  (if (null xs) rest (cons (header (car xs) arch opt) (headers (cdr xs) arch opt rest))))
+
+;; Number of rows that have to pass, added to n.
+(def- passing ((xs (list Row)) (n i64)) -> i64 (if (null xs) n (passing (cdr xs) (if (row-ok (car xs)) (fx+ n 1) n))))
+
+;; The last line of a report for xs.
+(def- summary ((xs (list Row)) (arch str)) -> str
+  (let* ((n (fx* 2 (len xs))) (p (fx* 2 (passing xs 0))))
+    (cat "CT-CHECK SUMMARY " (if (fx= p n) "PASS" "FAIL") ": " (str p) " of " (str n) " checks passed, " (str (fx- n p)) " failed (isa=" arch
+         ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")))
+
+;; xs without its first x.
+(def- without ((xs (list str)) (x str)) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) x) (cdr xs)) (t (cons (car xs) (without (cdr xs) x)))))
+
+;; Class that a class line names, or "" when it names none or is another line.
+(def- class-of ((ln str)) -> str
+  (if (s/starts-with ln "class:") (let ((k (string-find ln ";" 0))) (trim (sub ln 6 (if (fx< k 0) (len ln) k)) 0)) ""))
+
+;; Class of the leak of the row whose first line is ln.
+(def- class-for ((ln str) (xs (list Row))) -> str
+  (cond ((null xs) "") ((s/contains ln (cat "] " (row-spec (car xs)) " ")) (row-class (car xs))) (t (class-for ln (cdr xs)))))
+
+;; "" when the lines ls are exactly the expected report for xs, else what is wrong. want has the first lines not seen yet.
+;; need has the levels, of "AB", at which the current row still has to show its class; class is "" outside a row that fails.
+(def- problem ((ls (list str)) (xs (list Row)) (want (list str)) (end str) (need str) (class str)) -> str
+  (if (null ls) "no summary"
+    (let ((ln (car ls)))
+      (cond
+        ((and (not (equal class "")) (or (s/starts-with ln "violation: [A] ") (s/starts-with ln "violation: [B] ")))
+         (let ((c (if (null (cdr ls)) "" (class-of (cadr ls)))))
+           (cond ((equal c "") (cat "no class below: " ln))
+                 ((and (equal c "secret division") (not (equal c class))) (cat "a division where the leak is another one: " ln))
+                 (t (problem (cddr ls) xs want end (if (equal c class) (s/replace-all need (sub ln 12 13) "") need) class)))))
+        ((not (equal need "")) (cat "row without " class " at level " need))
+        ((not (null (member ln want)))
+         (let ((bad (s/starts-with ln "CT-CHECK FAIL "))) (problem (cdr ls) xs (without want ln) end (if bad "AB" "") (if bad (class-for ln xs) ""))))
+        ((not (equal ln end)) (cat "unexpected line: " ln))
+        ((not (null want)) (cat "missing: " (car want)))
+        ((not (null (cdr ls))) (cat "text after the summary: " (cadr ls)))
+        (t "")))))
+
+;; "" when out is exactly the report for xs on arch.
+(def- report-problem ((out str) (xs (list Row)) (arch str)) -> str
+  (problem (lines-of out 0 nil) xs (headers xs arch "O1" (headers xs arch "O2" nil)) (summary xs arch) "" ""))
+
+;; The lines xs, each with pre before it and post after it.
+(def- joined ((xs (list str)) (pre str) (post str)) -> str (if (null xs) "" (cat pre (car xs) post (joined (cdr xs) pre post))))
+
+;; Two rows for the parser cases, of which the first one fails.
+(def- sample-rows () -> (list Row) (list (make-row "m/leaky:0s,1x" nil "secret branch") (make-row "m/fine:0s,2s" t "secret branch")))
+
+;; A good report for sample-rows on arch.
+(def- sample ((arch str)) -> (list str)
+  (let* ((a (car (sample-rows))) (b (cadr (sample-rows)))
+         (viols (list "violation: [A] m/leaky: call" "class: unaudited call; hint: h" "violation: [A] m/leaky: br" "class: secret branch; hint: h"
+                      "violation: [B] m/leaky: jcc" "class: secret branch")))
+    (append (cons (header a arch "O1") viols)
+      (append (list (header b arch "O1")) (append (cons (header a arch "O2") viols) (list (header b arch "O2") (summary (sample-rows) arch)))))))
+
+;; The parser accepts text, or refuses it when good is nil.
+(def- sample-ok ((what str) (text str) (good bool)) -> i64
+  (let ((p (report-problem text (sample-rows) "aarch64"))) (if (eq good (equal p "")) 1 (error (cat "FAIL: report parser: " what ": " p)))))
+
+;; Every fault below, put into a good report, is refused. The number of cases.
+(def- test-parser () -> i64
+  (let* ((xs (sample "aarch64")) (good (joined xs "" "\n")) (end (nth 15 xs)) (fine (cadr (sample-rows)))
+         (edit (lambda ((from str) (to str)) -> str
+                 (let ((k (string-find good from 0)))
+                   (if (fx< k 0) (error (cat "FAIL: report parser: no text " from)) (cat (sub good 0 k) to (sub good (fx+ k (len from)) (len good))))))))
+    (+ (sample-ok "good" good t)
+       (sample-ok "blanks" (joined xs " \t " "\t \r\n\r\n") t)
+       (sample-ok "no newline at the end" (sub good 0 (fx- (len good) 1)) t)
+       (sample-ok "text after the end" (cat good "x") nil)
+       (sample-ok "no summary" (sub good 0 (fx- (len good) (fx+ (len end) 1))) nil)
+       (sample-ok "two summaries" (cat good end) nil)
+       (sample-ok "empty" "" nil)
+       (sample-ok "other target" (joined (sample "x86-64") "" "\n") nil)
+       (sample-ok "other isa" (funcall edit "isa=aarch64" "isa=x86-64") nil)
+       (sample-ok "other optimization level" (funcall edit "opt=-O1" "opt=-O2") nil)
+       (sample-ok "other function" (funcall edit "fn=m/leaky" "fn=m/fine") nil)
+       (sample-ok "other parameter" (funcall edit "secret=#0:str,#1:fix" "secret=#0:str") nil)
+       (sample-ok "other kind of parameter" (funcall edit "#1:fix" "#1:str") nil)
+       (sample-ok "level A passes" (funcall edit "levelA=fail" "levelA=pass") nil)
+       (sample-ok "level B skipped" (funcall edit "levelB=pass" "levelB=skipped") nil)
+       (sample-ok "more text in a row" (funcall edit "#2:str" "#2:str x") nil)
+       (sample-ok "row twice" (cat (header fine "aarch64" "O1") "\n" good) nil)
+       (sample-ok "row missing" (funcall edit (cat (header fine "aarch64" "O2") "\n") "") nil)
+       (sample-ok "error line" (funcall edit "violation: [A] m/leaky" "error: m/leaky") nil)
+       (sample-ok "no class line" (funcall edit "class: secret branch\n" "") nil)
+       (sample-ok "other class at level A" (funcall edit "class: secret branch; hint" "class: secret memory index; hint") nil)
+       (sample-ok "other class at level B" (funcall edit "class: secret branch\n" "class: secret memory index\n") nil)
+       (sample-ok "division beside the leak" (funcall edit "class: unaudited call" "class: secret division") nil)
+       (sample-ok "class without a name" (funcall edit "class: secret branch\n" "class: \t\n") nil)
+       (sample-ok "class with a hint only" (funcall edit "class: unaudited call; hint: h" "class: ; hint: h") nil)
+       (sample-ok "no violation of level B" (funcall edit "violation: [B] m/leaky: jcc\nclass: secret branch\n" "") nil)
+       (sample-ok "violation in a row that passes" (funcall edit "#2:str\n" "#2:str\nviolation: [A] x\nclass: y\n") nil)
+       (sample-ok "other count" (funcall edit "2 of 4" "3 of 4") nil))))
+
+;; ==== 4. Changed copies of modules ====
+
+;; src with each (from . to) of xs replaced; each has to occur exactly once.
+(def- swap-each ((src str) (xs (list (pair str str)))) -> str
+  (if (null xs) src
+    (let* ((from (car (car xs))) (k (string-find src from 0)))
+      (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+        (error (cat "FAIL: text missing or repeated in a module: " from))
+        (swap-each (cat (sub src 0 k) (cdr (car xs)) (sub src (fx+ k (len from)) (len src))) (cdr xs))))))
+
+;; Write a copy of the module file src with these changes to dir/name.
+(def- write-copy ((dir str) (name str) (src str) (xs (list (pair str str)))) -> bool (!fs !fs-ro)
+  (let ((out (cat dir "/" name))) (sh/mkdir-p (sh/dirname out)) (write-file out (swap-each (read-file src) xs))))
+
+;; Copies with one leak in each function of rows: a table, a branch, an early exit, a division or equal. otp-truncate calls
+;; the shipped reduction here, so its only leak is the secret index into the MAC, and otp-number
+;; calls the leaking one, because a function without a caller is not compiled.
+(def- write-leaks ((dir str)) -> bool (!fs !fs-ro)
+  (write-copy dir "base32.aln" "lib/algorithms_mods/base32.aln"
+    (list (cons "(fx- (fx+ v 65) (fxand (fxshr (fx- 25 v) 60) 41))" "(byte \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\" (fxand v 31))")))
+  (write-copy dir "webauth.aln" "lib/secret_mods/webauth.aln"
+    (list (cons "(if (fx>= i n) (fx= acc 0) (zero-fold" "(if (or (fx>= i n) (not (fx= acc 0))) (fx= acc 0) (zero-fold")
+          (cons "(let ((difference (fxxor a b)))" "(let ((difference (if (fx= a b) (len (bytes-byte 0)) (fxxor a b))))")
+          (cons "(def- otp-reduce ((w i64) (digits i64)) -> i64"
+                (cat "(def- otp-reduce ((w i64) (digits i64)) -> i64 (fxmod w (case digits (6 1000000) (7 10000000) (else 100000000))))\n\n"
+                     "  (def- otp-reduce-shipped ((w i64) (digits i64)) -> i64"))
+          (cons "(otp-reduce (otp-select mac (fxand (byte mac (fx- (len mac) 1)) 15) 0 0) digits)"
+                "(otp-reduce-shipped (fxand (bytes-u32be-at mac (fxand (byte mac (fx- (len mac) 1)) 15)) 2147483647) digits)")
+          (cons "(otp-truncate (funcall mac-fn key (counter-bytes counter)) digits)"
+                "(otp-reduce (otp-truncate (funcall mac-fn key (counter-bytes counter)) digits) digits)")
+          (cons "(strbuf-to-str (otp-digits (strbuf-new digits) n digits))" "(let ((s (str n))) (cat (sub \"00000000\" 0 (fx- digits (len s))) s))")))
+  (write-copy dir "mvc/auth_mfa_core.aln" "lib/mvc/auth_mfa_core.aln"
+    (list (cons "(if (fx>= i (len s)) acc (or-bytes" "(if (or (fx>= i (len s)) (not (fx= acc 0))) acc (or-bytes")
+          (cons "(fx- (fx+ v 65) (fxand (rc-in v 26 31) 41))" "(byte \"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567\" v)")
+          (cons "(if (fx>= i (len s)) bad (rc-invalid" "(if (or (fx< bad 0) (fx>= i (len s))) bad (rc-invalid")))
+  (write-copy dir "crypto.aln" "lib/crypto.aln" (list (cons "(ct-eq-loop a b 0 na 0)" "(equal a b)"))))
+
+;; Copies for part 3. The comparison of crypto with zero bytes keeps its answer, because deriving the keys needs it.
+(def- write-opposites ((dir str)) -> bool (!fs !fs-ro)
+  (let ((eq "(def ct-eq ((a str) (b str)) -> bool") (mask "(def- equal-mask ((a i64) (b i64)) -> i64")
+        (enc "(def base32-encode-ct ((data str) (pad? bool)) -> str") (mac "(def hmac-sha256 ((key str) (msg str)) -> str")
+        (red "(def- otp-reduce ((w i64) (digits i64)) -> i64") (txt "(def- otp-string ((n i64) (digits i64)) -> str")
+        (ors "(def- or-bytes ((s str) (i i64) (acc i64)) -> i64") (b32 "(def- rc-b32-p ((s str)) -> bool"))
+    (write-copy dir "crypto.aln" "lib/crypto.aln"
+      (list (cons eq (cat eq " (if (equal b (zero-bytes (len b))) (ct-eq-shipped a b) (not (ct-eq-shipped a b))))\n\n"
+                          "  (def- ct-eq-shipped ((a str) (b str)) -> bool"))
+            (cons mac (cat mac " (if (fx>= (string-find msg \"TRAP\" 0) 0) (error \"TRAP\") (hmac-sha256-shipped key msg)))\n\n"
+                           "  (def- hmac-sha256-shipped ((key str) (msg str)) -> str"))))
+    (write-copy dir "webauth.aln" "lib/secret_mods/webauth.aln"
+      (list (cons mask (cat mask " (fxxor -1 (equal-mask-shipped a b)))\n\n  (def- equal-mask-shipped ((a i64) (b i64)) -> i64"))
+            (cons red (cat red " (fxxor 1 (otp-reduce-shipped w digits)))\n\n  (def- otp-reduce-shipped ((w i64) (digits i64)) -> i64"))
+            (cons txt (cat txt " (cat \"#\" (otp-string-shipped n digits)))\n\n  (def- otp-string-shipped ((n i64) (digits i64)) -> str"))))
+    (write-copy dir "mvc/auth_mfa_core.aln" "lib/mvc/auth_mfa_core.aln"
+      (list (cons ors (cat ors " (if (fx= (or-bytes-shipped s i acc) 0) 1 0))\n\n  (def- or-bytes-shipped ((s str) (i i64) (acc i64)) -> i64"))
+            (cons "acc (or-bytes s" "acc (or-bytes-shipped s")
+            (cons b32 (cat b32 " (or (equal s \"not-base32-code!\") (rc-b32-shipped s)))\n\n  (def- rc-b32-shipped ((s str)) -> bool"))))
+    (write-copy dir "base32.aln" "lib/algorithms_mods/base32.aln"
+      (list (cons enc (cat enc " (let ((s (base32-encode-ct-shipped data pad?))) (cat \"#\" (sub s 1 (len s)))))\n\n"
+                           "  (def- base32-encode-ct-shipped ((data str) (pad? bool)) -> str"))))))
+
+;; The copy in which only otp-reduce changes: it inverts the last bit of every result.
+(def- write-reduce ((dir str)) -> bool (!fs !fs-ro)
+  (let ((red "(def- otp-reduce ((w i64) (digits i64)) -> i64"))
+    (write-copy dir "webauth.aln" "lib/secret_mods/webauth.aln"
+      (list (cons red (cat red " (fxxor 1 (otp-reduce-shipped w digits)))\n\n  (def- otp-reduce-shipped ((w i64) (digits i64)) -> i64"))))))
+
+;; ==== 5. Jobs ====
+
+;; A job for sh/run-parallel: label, command, environment, directory and time limit in seconds.
+(type job (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
+;; Its result: label, exit code, stdout, stderr and milliseconds.
+(type result (tuple str i64 str str i64))
+;; What a job has to show: its exit code, and "" from the check of its output.
+(struct Want (code i64) (check (fn (str) str)))
+
+;; This file.
+(def- self-file () -> str "tests/mvc/constant_time/mvc_mfa_ct_test.aln")
+
+;; "--ct-check spec" for each row.
+(def- ct-args ((xs (list Row))) -> (list str) (if (null xs) nil (cons "--ct-check" (cons (row-spec (car xs)) (ct-args (cdr xs))))))
+
+;; Check of part 1 on arch, with the shipped modules or with the leaks.
+(def- static-job ((ivf str) (comp str) (dir str) (arch str) (leaky bool)) -> (pair job Want)
+  (cons (vec (cat "static check (" arch ", -O1 and -O2" (if leaky ", all 10 leaks reported)" ")"))
+             (append (list ivf "--compiler" comp "--arch" arch "--file" (self-file) "--lib-dir" (if leaky (cat dir "/leaks") "lib") "--lib-dir" "lib"
+                           "--ct-declassify" "mvc.auth_mfa_core/rc-scan")
+                     (ct-args (rows t)))
+             nil nil 580)
+        (make-want (if leaky 1 0) (lambda ((out str)) -> str (report-problem out (rows (not leaky)) arch)))))
+
+;; Job that builds this file and runs it. copies is "" for the shipped modules, which also run sweep, or the folder of the
+;; changed copies: "opposite" or "reduce".
+(def- run-job ((alien str) (dir str) (arch str) (opt str) (qemu str) (copies str)) -> (pair job Want)
+  (let* ((shipped (equal copies "")) (label (cat (if shipped "results (" (cat "callers with the " copies " copies (")) arch ", " opt ")"))
+         (bin (cat dir "/probe-" copies arch opt))
+         (want (cond (shipped (cat (site-text (site-rows) 1) (sweep-text))) ((equal copies "opposite") (site-text (site-rows) 2)) (t (site-text (site-rows) 3)))))
+    (cons (vec label
+               (append (list "/bin/sh" "-c" "b=$1; q=$2; more=$3; shift 3; \"$@\" --bin \"$b\" >&2 && $q \"$b\" probe-sites && { [ -z \"$more\" ] || $q \"$b\" probe-sweep; }"
+                             "sh" bin qemu (if shipped "sweep" "") alien opt "--file" (self-file))
+                       (append (if shipped (list "--lib-dir" "lib") (list "--lib-dir" (cat dir "/" copies) "--lib-dir" "lib"))
+                               (if (equal arch "aarch64") (list "--target" "aarch64-linux") nil)))
+               nil nil 580)
+          (make-want 0 (lambda ((out str)) -> str (if (equal out want) "" "the output is not the expected text"))))))
+
+;; The runs of parts 2 and 3 on arch.
+(def- run-jobs ((alien str) (dir str) (arch str) (qemu str)) -> (list (pair job Want))
+  (list (run-job alien dir arch "-O1" qemu "") (run-job alien dir arch "-O2" qemu "")
+        (run-job alien dir arch "-O1" qemu "opposite") (run-job alien dir arch "-O2" qemu "opposite")
+        (run-job alien dir arch "-O1" qemu "reduce") (run-job alien dir arch "-O2" qemu "reduce")))
+
+;; The jobs of pairs.
+(def- jobs-of ((xs (list (pair job Want)))) -> (list job) (if (null xs) nil (cons (car (car xs)) (jobs-of (cdr xs)))))
+
+;; What the job named label has to show.
+(def- want-of ((label str) (xs (list (pair job Want)))) -> Want
+  (cond ((null xs) (error (cat "FAIL: no job " label))) ((equal (at (car (car xs)) 0) label) (cdr (car xs))) (t (want-of label (cdr xs)))))
+
+;; Print a verdict for each result and count the failures.
+(def- judge ((rs (list result)) (xs (list (pair job Want))) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let* ((r (car rs)) (w (want-of (at r 0) xs)) (out (if (s/starts-with (at r 0) "static") (cat (at r 2) (at r 3)) (at r 2)))
+           (why (if (fx= (at r 1) (want-code w)) (funcall (want-check w) out) "wrong exit code")))
+      (print (if (equal why "") (cat "[PASS] " (at r 0)) (cat "[FAIL] " (at r 0) ": " why "; exit " (str (at r 1)) "\n" (at r 2) (at r 3))))
+      (judge (cdr rs) xs (if (equal why "") bad (fx+ bad 1))))))
+
+;; Run all jobs, at most four at a time, and print the verdict: the marker, with -WITH-SKIPS when the runs on AArch64 are missing.
+(def- run-all ((ivf str) (comp str) (alien str) (dir str) (cases i64)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((_l (write-leaks (cat dir "/leaks"))) (_o (write-opposites (cat dir "/opposite"))) (_r (write-reduce (cat dir "/reduce"))) (qemu (sh/find-qemu-aarch64)) (cpus (sh/nproc))
+         (static (list (static-job ivf comp dir "x86-64" nil) (static-job ivf comp dir "aarch64" nil)
+                       (static-job ivf comp dir "x86-64" t) (static-job ivf comp dir "aarch64" t)))
+         (xs (append static (append (run-jobs alien dir "x86-64" "") (if (null qemu) nil (run-jobs alien dir "aarch64" qemu)))))
+         (rs (sh/run-parallel (cond ((fx< cpus 1) 1) ((fx< cpus 4) cpus) (t 4)) (jobs-of xs))))
+    (if (null qemu) (print "[SKIP] mvc_mfa_ct_test: 6 runs on AArch64: qemu-aarch64 not found") nil)
+    (cond ((or (fx> (judge rs xs 0) 0) (not (fx= (len rs) (len xs)))) 1)
+          (t (print (cat "mvc_mfa_ct_test: " (str (len xs)) " jobs and " (str cases) " parser cases, skipped=" (if (null qemu) "6" "0")))
+             (print (if (null qemu) "MVC_MFA_CT_PASSED-WITH-SKIPS" "MVC_MFA_CT_PASSED"))
+             0))))
+
+;; Check the parser, find the tools and run the jobs. Without a usable verifier or compiler nothing is checked, so that is a
+;; failure. Only qemu-aarch64 may be missing.
+(def- run-test () -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((cases (test-parser)) (ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler"))
+        (alien (sh/realpath-existing "build/alien")))
+    (if (or (null ivf) (null comp) (null alien) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)) (not (sh/safe-exe-p alien)))
+      (progn (print "[FAIL] mvc_mfa_ct_test: build/alien-ir-verify, build/alien-compiler or build/alien not found or not safe to run") 1)
+      (sh/with-temp-dir "mvc-mfa-ct" (lambda ((dir str)) -> i64 (run-all ivf comp alien dir cases))))))
+
+;; Without an argument run the test; the jobs above call the compiled file with one.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((null args) (run-test)) ((equal (car args) "probe-sites") (sites)) ((equal (car args) "probe-sweep") (sweep))
+          (t (print-err "Usage: mvc_mfa_ct_test.aln") 2))))
