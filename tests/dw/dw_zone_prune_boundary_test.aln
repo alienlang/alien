@@ -58,12 +58,16 @@
   (list (s/DwValNull) (s/DwValI64 0) (s/DwValI32 1) (s/DwValF64 0.5) (s/DwValF32 0.5) (s/DwValBool t) (s/DwValDec64 5 1)
         (s/DwValStr "a") (s/DwValBytes "a")))
 
-;; Every predicate on column 0 for the ordered literal pair (a, b): six comparisons, both literal sides, and BETWEEN.
-(def- preds ((a s/DwVal) (b s/DwVal)) -> (list p/DwPred)
+;; The eight comparisons on column 0 that mention only literal a: six comparisons and both literal sides.
+;; The pair loop in block used to judge these once per second literal too, although no second literal
+;; occurs in them, so block now judges each one once and weights its tally by the number of pairs it covers.
+(def- cmp-preds ((a s/DwVal)) -> (list p/DwPred)
   (let ((x (p/ExprCol 0)) (la (p/ExprLit a)))
     (list (p/PredCmp (p/CmpEq) x la) (p/PredCmp (p/CmpNe) x la) (p/PredCmp (p/CmpLt) x la) (p/PredCmp (p/CmpLe) x la)
-          (p/PredCmp (p/CmpGt) x la) (p/PredCmp (p/CmpGe) x la) (p/PredCmp (p/CmpLt) la x) (p/PredCmp (p/CmpGe) la x)
-          (p/PredBetween x la (p/ExprLit b)) (p/PredIsNull x) (p/PredIsNotNull x))))
+          (p/PredCmp (p/CmpGt) x la) (p/PredCmp (p/CmpGe) x la) (p/PredCmp (p/CmpLt) la x) (p/PredCmp (p/CmpGe) la x))))
+
+;; The two NULL predicates on column 0, which mention neither literal of a pair.
+(def- null-preds () -> (list p/DwPred) (list (p/PredIsNull (p/ExprCol 0)) (p/PredIsNotNull (p/ExprCol 0))))
 
 ;; Rows of the block that satisfy pred.
 (def- matches ((pred p/DwPred) (rows (list s/DwVal)) (n i64)) -> i64
@@ -73,13 +77,15 @@
         ((res/Ok tv) (if (es/dw-tri-true-p tv) (fx+ n 1) n))
         ((res/Err e) (error (cat "FAIL: zone prune: row evaluation " (s/dw-err-msg e))))))))
 
-;; Compare the planner's verdict on one stripe and one predicate with the rows themselves.
-(def- judge ((sc s/DwSchema) (st c/DwStripe) (rows (list s/DwVal)) (label str) (pred p/DwPred) (acc Tally)) -> Tally
+;; Compare the planner's verdict on one stripe and one predicate with the rows themselves, counting it
+;; w times in the tally: w is how many ordered literal pairs ask exactly this predicate about this stripe.
+;; The failure text is built only on failure, since formatting every predicate costs more than judging it.
+(def- judge ((sc s/DwSchema) (st c/DwStripe) (rows (list s/DwVal)) (label str) (w i64) (pred p/DwPred) (acc Tally)) -> Tally
   (let* ((n (matches pred rows 0)) (pruned (es/dw-stripe-pruned-p sc st pred)) (full (es/dw-stripe-all-match-p sc st pred)))
     (progn
-      (chk (cat label ": pruned stripe holds " (str n) " matching rows for " (str pred)) (or (not pruned) (fx= n 0)))
-      (chk (cat label ": fully matching stripe misses a row for " (str pred)) (or (not full) (fx= n (len rows))))
-      (make-tally (fx+ (tally-asked acc) 1) (fx+ (tally-pruned acc) (if pruned 1 0)) (fx+ (tally-full acc) (if full 1 0))))))
+      (if (or (not pruned) (fx= n 0)) t (chk (cat label ": pruned stripe holds " (str n) " matching rows for " (str pred)) nil))
+      (if (or (not full) (fx= n (len rows))) t (chk (cat label ": fully matching stripe misses a row for " (str pred)) nil))
+      (make-tally (fx+ (tally-asked acc) w) (fx+ (tally-pruned acc) (if pruned w 0)) (fx+ (tally-full acc) (if full w 0))))))
 
 ;; pre with n copies of the one-column row v in front.
 (def- pad ((v s/DwVal) (n i64) (pre (list s/DwVal))) -> (list s/DwVal)
@@ -90,14 +96,19 @@
 (def- block ((tbl i64-vec) (sc s/DwSchema) (label str) (lits (list s/DwVal)) (rows (list s/DwVal)) (extra i64) (acc Tally)) -> Tally
   (let* ((cells (pad (car rows) extra rows))
          (tab (c/dw-build-table-from-rows tbl sc (th/rows-pvec (map-list (lambda ((v s/DwVal)) -> (list s/DwVal) (list v)) cells)) 0))
-         (st (pvec-ref (c/dwtable-stripes tab) 0)))
+         (st (pvec-ref (c/dwtable-stripes tab) 0))
+         ;; Only BETWEEN mentions both literals. Every other predicate is judged once per distinct form and
+         ;; weighted by the pairs that ask it, which keeps every pinned total exactly what the pair loop counted.
+         (nl (len lits)))
     (fold-list
       (lambda ((a s/DwVal) (t1 Tally)) -> Tally
         (fold-list
           (lambda ((b s/DwVal) (t2 Tally)) -> Tally
-            (fold-list (lambda ((pr p/DwPred) (t3 Tally)) -> Tally (judge sc st rows label pr t3)) (preds a b) t2))
-          lits t1))
-      lits acc)))
+            (judge sc st rows label 1 (p/PredBetween (p/ExprCol 0) (p/ExprLit a) (p/ExprLit b)) t2))
+          lits
+          (fold-list (lambda ((pr p/DwPred) (t3 Tally)) -> Tally (judge sc st rows label nl pr t3)) (cmp-preds a) t1)))
+      lits
+      (fold-list (lambda ((pr p/DwPred) (t0 Tally)) -> Tally (judge sc st rows label (fx* nl nl) pr t0)) (null-preds) acc))))
 
 ;; Every one-row and two-row block over vals plus NULL, for a column of type ty (extra as in block).
 (def- column ((tbl i64-vec) (label str) (ty s/DwType) (vals (list s/DwVal)) (extra i64) (want Tally)) -> i64
@@ -176,5 +187,5 @@
                    (column tbl "str dict merged" (s/DwStrDict) strs3 2048 (make-tally 55770 13770 0))) 0))
          (sp (fold-list (lambda ((l i64) (a i64)) -> i64 (span-lim l a)) (list 1 2 4096 131072 524288 576460752303423488) 0)))
     (progn
-      (chk (cat "wide group: " (wide-group)) (equal (wide-group) "[-1152921504606846976,2][0,1][1152921504606846975,1]"))
+      (chk "wide group" (equal (wide-group) "[-1152921504606846976,2][0,1][1152921504606846975,1]"))
       (cat "PASS dw_zone_prune_boundary_test " (str n) " predicates, " (str sp) " spans"))))
