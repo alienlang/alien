@@ -4,322 +4,245 @@
 (module web_host_opfs
   (export web-opfs-inspect-ed web-opfs-plan-lifecycle)
   (import web_host_codec :as wc)
+  (import web_host_codec :only (flag-p bit write-u32-le! read-u8 read-u16 read-u32 read-u64 ptr-at
+                                write-u8 write-u16 write-u64 write-i64 zeroize!))
   (import web_host_state :as ws)
-
-  ;; Read little-endian u16 from ffi pointer ptr at byte offset off.
-  (def- read-u16 ((ptr int) (off i64)) -> i64 !ffi
-    (fxor (ffi-read-u8 ptr off) (fxshl (ffi-read-u8 ptr (fx+ off 1)) 8)))
 
   ;; Decode optional record kind (0=cre, 1=stb, 2=dest) at ptr+off[0..rlen) against exp[0..elen) into 32B tmp.
   (def- try-rec ((kind i64) (ptr int) (off i64) (rlen i64) (exp int) (elen i64) (tmp int)) -> bool !ffi
-    (if (fx<= rlen 0)
-      nil
-      (fx= (wc/web-rec-decode kind (ffi-ptr-add ptr off) rlen exp elen tmp 32) 0)))
+    (and (fx> rlen 0) (fx= (wc/web-rec-decode kind (ptr-at ptr off) rlen exp elen tmp 32) 0)))
 
-  ;; Copy 2-byte (mode, cls) from src into dst at byte offset off when flag is true.
+  ;; Copy the 2-byte (mode, cls) at src+src-off into dst+dst-off when that record decoded.
   (def- put-mc! ((ok bool) (src int) (src-off i64) (dst int) (dst-off i64)) -> i64 !ffi
-    (if ok
-      (progn (ffi-write-u8 dst dst-off (ffi-read-u8 src src-off))
-             (ffi-write-u8 dst (fx+ dst-off 1) (ffi-read-u8 src (fx+ src-off 1))) 1)
-      0))
+    (if ok (wc/copy-b! dst dst-off src src-off 0 2) 0))
 
-  ;; Inspect one edition from packed buffer ptr[0..in-len) using scratch[0..512); writes 32B summary to out.
+  ;; Inspect one edition from packed buffer ptr[0..in-len) using scratch[0..512); writes the 32B summary to
+  ;; out. A decoded .destroying wins, then any unreadable declared read, and only clean evidence reaches the
+  ;; classifier; the destruction gate always resolves from the same decoded records.
   (def web-opfs-inspect-ed ((ptr int) (in-len i64) (scratch int) (out int) (out-cap i64)) -> i64 !ffi
     (if (or (ffi-ptr-null? ptr) (ffi-ptr-null? scratch) (ffi-ptr-null? out) (fx< in-len 32) (fx< out-cap 32))
       -1
-      (let* ((fl (ffi-read-u32 ptr 0))
-             (a-cls (ffi-read-u8 ptr 4))
-             (s-cls (ffi-read-u8 ptr 5))
-             (ed-l (ffi-read-u8 ptr 6))
-             (nm-l (ffi-read-u8 ptr 7))
-             (l1-sz (ffi-read-u64 ptr 8))
-             (d-l (read-u16 ptr 16))
-             (c-l (read-u16 ptr 18))
-             (t-l (read-u16 ptr 20))
-             (h0 (not (fx= (ffi-read-u8 ptr 22) 0)))
-             (h1 (not (fx= (ffi-read-u8 ptr 23) 0)))
-             (hl1h (not (fx= (ffi-read-u8 ptr 30) 0)))
-             (o-ed 32)
-             (o-nm (fx+ o-ed ed-l))
-             (o-d (fx+ o-nm nm-l))
-             (o-c (fx+ o-d d-l))
-             (o-t (fx+ o-c c-l))
-             (o-s0 (fx+ o-t t-l))
-             (o-s1 (fx+ o-s0 (if h0 65536 0)))
-             (need (fx+ o-s1 (if h1 65536 0))))
-        (if (or (fx> ed-l 16) (fx> nm-l 240) (fx> need in-len))
+      (let* ((fl (read-u32 ptr 0)) (ed-l (read-u8 ptr 6)) (nm-l (read-u8 ptr 7))
+             (d-l (read-u16 ptr 16)) (c-l (read-u16 ptr 18)) (t-l (read-u16 ptr 20))
+             (h0 (not (fx= (read-u8 ptr 22) 0))) (h1 (not (fx= (read-u8 ptr 23) 0)))
+             (hl1h (not (fx= (read-u8 ptr 30) 0)))
+             (o-d (fx+ 32 (fx+ ed-l nm-l))) (o-c (fx+ o-d d-l)) (o-t (fx+ o-c c-l))
+             (o-s0 (fx+ o-t t-l)) (o-s1 (fx+ o-s0 (bit h0 65536))))
+        (if (or (fx> ed-l 16) (fx> nm-l 240) (fx> (fx+ o-s1 (bit h1 65536)) in-len))
           -1
-          (let* ((exp scratch)
-                 (r-d (ffi-ptr-add scratch 272))
-                 (r-c (ffi-ptr-add scratch 304))
-                 (r-t (ffi-ptr-add scratch 336))
-                 (r-s0 (ffi-ptr-add scratch 368))
-                 (r-s1 (ffi-ptr-add scratch 400))
-                 (pkt (ffi-ptr-add scratch 432))
+          (let* ((r-d (ptr-at scratch 272)) (r-c (ptr-at scratch 304)) (r-t (ptr-at scratch 336))
+                 (r-s0 (ptr-at scratch 368)) (r-s1 (ptr-at scratch 400)) (pkt (ptr-at scratch 432))
                  (elen (fx+ 4 (fx+ ed-l nm-l))))
-            (ffi-write-u16 exp 0 ed-l)
-            (ffi-write-u16 exp 2 nm-l)
-            (wc/copy-b! exp 4 ptr o-ed 0 (fx+ ed-l nm-l))
-            (let* ((d-ok (try-rec 2 ptr o-d d-l exp elen r-d))
-                   (c-ok (try-rec 0 ptr o-c c-l exp elen r-c))
-                   (t-ok (try-rec 1 ptr o-t t-l exp elen r-t))
-                   (s0-ok (and h0 (fx= (wc/web-admn-slot-header (ffi-ptr-add ptr o-s0) 65536 r-s0 24) 0)))
-                   (s1-ok (and h1 (fx= (wc/web-admn-slot-header (ffi-ptr-add ptr o-s1) 65536 r-s1 24) 0)))
-                   (any-unr (not (fx= (fxand fl 255) 0)))
+            (write-u16 scratch 0 ed-l) (write-u16 scratch 2 nm-l)
+            (wc/copy-b! scratch 4 ptr 32 0 (fx+ ed-l nm-l))
+            (let* ((d-ok (try-rec 2 ptr o-d d-l scratch elen r-d))
+                   (c-ok (try-rec 0 ptr o-c c-l scratch elen r-c))
+                   (t-ok (try-rec 1 ptr o-t t-l scratch elen r-t))
+                   (s0-ok (and h0 (fx= (wc/web-admn-slot-header (ptr-at ptr o-s0) 65536 r-s0 24) 0)))
+                   (s1-ok (and h1 (fx= (wc/web-admn-slot-header (ptr-at ptr o-s1) 65536 r-s1 24) 0)))
                    (st-id
                     (cond
                       (d-ok 0)
-                      (any-unr 1)
+                      ((flag-p fl 255) 1)
                       (t
-                       (ffi-zeroize! pkt 48)
-                       (let ((cf (fxor (if c-ok 4 0)
-                                   (fxor (if t-ok 8 0)
-                                     (fxor (if s0-ok 16 0)
-                                       (fxor (if s1-ok 32 0)
-                                         (fxor (if (not (fx= (fxand fl 256) 0)) 64 0)
-                                           (fxor (if (not (fx= (fxand fl 512) 0)) 256 0) (if hl1h 512 0)))))))))
-                         (wc/write-u32-le! pkt 0 cf)
-                         (put-mc! c-ok r-c 0 pkt 4)
-                         (put-mc! t-ok r-t 0 pkt 6)
-                         (ffi-write-u64 pkt 8 (if s0-ok (ffi-read-u64 r-s0 0) 0))
-                         (ffi-write-u64 pkt 16 l1-sz)
-                         (if c-ok (ffi-write-u64 pkt 24 (ffi-read-u64 r-c 8)) 0)
-                         (if t-ok (ffi-write-u64 pkt 32 (ffi-read-u64 r-t 8)) 0)
-                         (if hl1h (wc/copy-b! pkt 40 ptr 24 0 6) 0)
-                         (ws/web-classify-edition pkt (if hl1h 48 40)))))))
-              (ffi-zeroize! out 32)
-              (ffi-write-u8 out 0 st-id)
+                       (zeroize! pkt 48)
+                       (write-u32-le! pkt 0 (fxor (bit c-ok 4) (fxor (bit t-ok 8)
+                                              (fxor (bit s0-ok 16) (fxor (bit s1-ok 32)
+                                                (fxor (bit (flag-p fl 256) 64)
+                                                  (fxor (bit (flag-p fl 512) 256) (bit hl1h 512))))))))
+                       (put-mc! c-ok r-c 0 pkt 4) (put-mc! t-ok r-t 0 pkt 6)
+                       (write-u64 pkt 8 (if s0-ok (read-u64 r-s0 0) 0))
+                       (write-u64 pkt 16 (read-u64 ptr 8))
+                       (if c-ok (write-u64 pkt 24 (read-u64 r-c 8)) 0)
+                       (if t-ok (write-u64 pkt 32 (read-u64 r-t 8)) 0)
+                       (if hl1h (wc/copy-b! pkt 40 ptr 24 0 6) 0)
+                       (ws/web-classify-edition pkt (if hl1h 48 40))))))
+              (zeroize! out 32) (write-u8 out 0 st-id)
               (cond
                 ((and (or (fx= st-id 2) (fx= st-id 3)) c-ok)
-                 (ffi-write-u8 out 1 1)
-                 (put-mc! t r-c 0 out 2)
-                 (ffi-write-u64 out 16 (ffi-read-u64 r-c 8)))
-                ((and (fx= st-id 0) d-ok)
-                 (ffi-write-u8 out 1 2)
-                 (put-mc! t r-d 0 out 2)))
-              (ffi-write-u8 out 4 (if t-ok 1 0))
-              (ffi-zeroize! pkt 16)
-              (let ((df (fxor (if (not (fx= (fxand fl 1) 0)) 1 0)
-                          (fxor (if d-ok 2 0)
-                            (fxor (if c-ok 4 0)
-                              (fxor (if t-ok 8 0)
-                                (fxor (if (not (fx= (fxand fl 8) 0)) 16 0)
-                                  (fxor (if (not (fx= (fxand fl 16) 0)) 32 0)
-                                    (fxor (if s0-ok 64 0) (if s1-ok 128 0))))))))))
-                (wc/write-u32-le! pkt 0 df)
-                (ffi-write-u8 pkt 4 a-cls)
-                (ffi-write-u8 pkt 5 s-cls)
-                (put-mc! d-ok r-d 0 pkt 6)
-                (put-mc! c-ok r-c 0 pkt 8)
-                (put-mc! t-ok r-t 0 pkt 10)
-                (put-mc! s0-ok r-s0 8 pkt 12)
-                (put-mc! s1-ok r-s1 8 pkt 14)
-                (if (fx= (ws/web-resolve-destroy-gate pkt 16 (ffi-ptr-add out 6) 3) 0)
-                  (ffi-write-u8 out 5 1)
-                  0))
+                 (write-u8 out 1 1) (put-mc! t r-c 0 out 2) (write-u64 out 16 (read-u64 r-c 8)))
+                ((and (fx= st-id 0) d-ok) (write-u8 out 1 2) (put-mc! t r-d 0 out 2)))
+              (write-u8 out 4 (bit t-ok 1))
+              (zeroize! pkt 16)
+              (write-u32-le! pkt 0 (fxor (bit (flag-p fl 1) 1) (fxor (bit d-ok 2)
+                                     (fxor (bit c-ok 4) (fxor (bit t-ok 8)
+                                       (fxor (bit (flag-p fl 8) 16)
+                                         (fxor (bit (flag-p fl 16) 32)
+                                           (fxor (bit s0-ok 64) (bit s1-ok 128)))))))))
+              (wc/copy-b! pkt 4 ptr 4 0 2)
+              (put-mc! d-ok r-d 0 pkt 6) (put-mc! c-ok r-c 0 pkt 8) (put-mc! t-ok r-t 0 pkt 10)
+              (put-mc! s0-ok r-s0 8 pkt 12) (put-mc! s1-ok r-s1 8 pkt 14)
+              (if (fx= (ws/web-resolve-destroy-gate pkt 16 (ptr-at out 6) 3) 0) (write-u8 out 5 1) 0)
               0))))))
 
-  ;; Append one 8-byte OPFS action (u8 op, u8 a0, u8 a1, u8 0, u32 idx) after the 16-byte plan header at
-  ;; out+16+cnt*8; returns cnt+1 or -6.
-  (def- emit-act ((out int) (out-cap i64) (cnt i64) (op i64) (idx i64) (a0 i64) (a1 i64)) -> i64 !ffi
+  ;; Planner editions are 12B rows: 0 stateId, 1 rec mode, 2 rec cls, 3 gate ok, 4 gate mode, 5 gate cls,
+  ;; 6 already destroying, 7 file flags, 8 destroy mode, 9 destroy cls. Actions are 8B after a 16B header.
+
+  ;; Byte off of packed edition i.
+  (def- ed-u8 ((ed int) (i i64) (off i64)) -> i64 !ffi (read-u8 ed (fx+ (fx* i 12) off)))
+
+  ;; Append one 8B action (u8 op, u8 a0, u8 a1, u8 0, u32 idx) at out+16+cnt*8; cnt+1, the sticky error, or -6.
+  (def- emit-act ((out int) (cap i64) (cnt i64) (op i64) (idx i64) (a0 i64) (a1 i64)) -> i64 !ffi
     (let ((off (fx+ 16 (fx* cnt 8))))
       (cond
         ((fx< cnt 0) cnt)
-        ((fx> (fx+ off 8) out-cap) -6)
-        (t
-         (ffi-write-u8 out off op) (ffi-write-u8 out (fx+ off 1) a0)
-         (ffi-write-u8 out (fx+ off 2) a1) (ffi-write-u8 out (fx+ off 3) 0)
-         (wc/write-u32-le! out (fx+ off 4) idx)
-         (fx+ cnt 1)))))
+        ((fx> (fx+ off 8) cap) -6)
+        (t (write-u8 out off op) (write-u8 out (fx+ off 1) a0)
+           (write-u8 out (fx+ off 2) a1) (write-u8 out (fx+ off 3) 0)
+           (write-u32-le! out (fx+ off 4) idx) (fx+ cnt 1)))))
 
-  ;; Record the plan continuation (next pass nx, -1 = done, at out+4 as nx + 1; carry c at out+8); passes r through.
+  ;; Append an action only when b holds, so conditional steps still thread the sticky count.
+  (def- emit-if ((b bool) (out int) (cap i64) (cnt i64) (op i64) (idx i64) (a0 i64) (a1 i64)) -> i64 !ffi
+    (if b (emit-act out cap cnt op idx a0 a1) cnt))
+
+  ;; Record the continuation (next pass nx, -1 = done, stored as nx + 1; carry c); passes r through.
   (def- set-next! ((out int) (nx i64) (c i64) (r i64)) -> i64 !ffi
-    (if (fx< r 0) r (progn (wc/write-u32-le! out 4 (fx+ nx 1)) (ffi-write-i64 out 8 c) r)))
+    (if (fx< r 0) r (progn (write-u32-le! out 4 (fx+ nx 1)) (write-i64 out 8 c) r)))
 
-  ;; Append RM_GARBAGE actions for every edition with stateId == 5 in ed-ptr[i..n).
-  (def- emit-garbage ((ed-ptr int) (i i64) (n i64) (be i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
-    (cond
-      ((or (fx< cnt 0) (fx>= i n)) cnt)
-      ((fx= (ffi-read-u8 ed-ptr (fx* i 12)) 5)
-       (emit-garbage ed-ptr (fx+ i 1) n be out cap (emit-act out cap cnt 2 i be 0)))
-      (t (emit-garbage ed-ptr (fx+ i 1) n be out cap cnt))))
+  ;; One edition's action(s) for a scan pass: 0 removes garbage (be = best-effort), 1 finishes a destroying
+  ;; edition during CREATE, 2 marks a non-garbage edition destroying (dropping a stale marker first), and 3
+  ;; finishes every non-garbage edition during DESTROY.
+  (def- emit-ed ((ed int) (i i64) (mode i64) (be i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
+    (let ((st (ed-u8 ed i 0)) (alr (not (fx= (ed-u8 ed i 6) 0))))
+      (case mode
+        (0 (emit-if (fx= st 5) out cap cnt 2 i be 0))
+        (1 (emit-if (fx= st 0) out cap cnt 1 i 0 (bit (not (fx= (ed-u8 ed i 8) 0)) 1)))
+        (2 (if (or (fx= st 5) alr)
+             cnt
+             (emit-act out cap (emit-if (flag-p (ed-u8 ed i 7) 1) out cap cnt 3 i 0 0)
+                       5 i (ed-u8 ed i 4) (ed-u8 ed i 5))))
+        (else (emit-if (not (fx= st 5)) out cap cnt 1 i (bit (not alr) 1)
+                       (bit (and alr (not (fx= (ed-u8 ed i 4) 0))) 1))))))
 
-  ;; CREATE check over ed-ptr[i..n): -1 persist-failed and -2 exists fail at once; a destroying edition the adapter
-  ;; class cannot finish only sets has-dur (returned as 1, else 0), raised as -5 after the last chunk.
-  (def- chk-create ((ed-ptr int) (i i64) (n i64) (a-cls i64) (has-dur bool)) -> i64 !ffi
+  ;; Run scan pass mode over editions i..n, stopping at the sticky -6.
+  (def- emit-scan ((ed int) (i i64) (n i64) (mode i64) (be i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
+    (if (or (fx< cnt 0) (fx>= i n))
+      cnt
+      (emit-scan ed (fx+ i 1) n mode be out cap (emit-ed ed i mode be out cap cnt))))
+
+  ;; Check pass over editions i..n. CREATE (op 0) fails at once on unreadable (-1) or existing (-2) and only
+  ;; remembers a destroying edition the adapter cannot finish; DESTROY (op 2) fails at once when a gate needs
+  ;; a stronger class (-5) and only remembers an unreadable gate. The remembered flag returns as 1, so the
+  ;; caller can raise it after the last chunk with the right precedence.
+  (def- chk ((op i64) (ed int) (i i64) (n i64) (a-cls i64) (has bool)) -> i64 !ffi
     (if (fx>= i n)
-      (if has-dur 1 0)
-      (let* ((o (fx* i 12)) (st (ffi-read-u8 ed-ptr o))
-             (dm (ffi-read-u8 ed-ptr (fx+ o 8))) (dc (ffi-read-u8 ed-ptr (fx+ o 9))))
+      (bit has 1)
+      (let ((st (ed-u8 ed i 0)))
         (cond
-          ((fx= st 1) -1)
-          ((or (fx= st 2) (fx= st 3) (fx= st 4)) -2)
-          ((and (fx= st 0) (not (fx= dm 0)) (fx< a-cls dc))
-           (chk-create ed-ptr (fx+ i 1) n a-cls t))
-          (t (chk-create ed-ptr (fx+ i 1) n a-cls has-dur))))))
+          ((fx= op 0)
+           (cond
+             ((fx= st 1) -1)
+             ((and (fx>= st 2) (fx<= st 4)) -2)
+             (t (chk op ed (fx+ i 1) n a-cls
+                     (or has (and (fx= st 0) (not (fx= (ed-u8 ed i 8) 0)) (fx< a-cls (ed-u8 ed i 9))))))))
+          ((fx= st 5) (chk op ed (fx+ i 1) n a-cls has))
+          ((fx= (ed-u8 ed i 3) 0) (chk op ed (fx+ i 1) n a-cls t))
+          ((and (not (fx= (ed-u8 ed i 4) 0)) (fx< a-cls (ed-u8 ed i 5))) -5)
+          (t (chk op ed (fx+ i 1) n a-cls has))))))
 
-  ;; Emit FINISH_DESTROY actions for every stateId == 0 edition in ed-ptr[i..n).
-  (def- emit-create-dest ((ed-ptr int) (i i64) (n i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
-    (cond
-      ((or (fx< cnt 0) (fx>= i n)) cnt)
-      ((fx= (ffi-read-u8 ed-ptr (fx* i 12)) 0)
-       (let ((fl (if (not (fx= (ffi-read-u8 ed-ptr (fx+ (fx* i 12) 8)) 0)) 1 0)))
-         (emit-create-dest ed-ptr (fx+ i 1) n out cap (emit-act out cap cnt 1 i 0 fl))))
-      (t (emit-create-dest ed-ptr (fx+ i 1) n out cap cnt))))
-
-  ;; OPEN scan of ed-ptr[i..n) at global index base into carry c: bits 0-1 count non-garbage editions (capped at 2),
-  ;; and the first one records its stateId (bits 2-4), durability-unavailable (bit 5), mode != 0 (bit 6) and global
-  ;; index (bits 7+).
-  (def- scan-open ((ed-ptr int) (i i64) (n i64) (base i64) (a-cls i64) (c i64)) -> i64 !ffi
+  ;; OPEN scan of editions i..n at global index base into carry c: bits 0-1 count non-garbage editions (capped
+  ;; at 2), and the first records its stateId (bits 2-4), durability-unavailable (bit 5), mode != 0 (bit 6)
+  ;; and global index (bits 7+).
+  (def- scan-open ((ed int) (i i64) (n i64) (base i64) (a-cls i64) (c i64)) -> i64 !ffi
     (if (fx>= i n)
       c
-      (let* ((o (fx* i 12)) (s (ffi-read-u8 ed-ptr o)) (k (fxand c 3))
-             (dm (ffi-read-u8 ed-ptr (fx+ o 8))) (dc (ffi-read-u8 ed-ptr (fx+ o 9))))
-        (scan-open ed-ptr (fx+ i 1) n base a-cls
+      (let ((s (ed-u8 ed i 0)) (k (fxand c 3)) (dm (ed-u8 ed i 8)))
+        (scan-open ed (fx+ i 1) n base a-cls
                    (cond
                      ((fx= s 5) c)
-                     ((fx> k 0) (if (fx= k 1) (fx+ c 1) c))
-                     (t (fx+ (fx+ 1 (fxshl s 2)) (fx+ (if (and (not (fx= dm 0)) (fx< a-cls dc)) 32 0)
-                                                       (fx+ (if (fx= dm 0) 0 64) (fxshl (fx+ base i) 7))))))))))
+                     ((fx> k 0) (fx+ c (bit (fx= k 1) 1)))
+                     (t (fx+ 1 (fx+ (fxshl s 2)
+                                 (fx+ (bit (and (not (fx= dm 0)) (fx< a-cls (ed-u8 ed i 9))) 32)
+                                   (fx+ (bit (not (fx= dm 0)) 64) (fxshl (fx+ base i) 7)))))))))))
 
-  ;; Resolve the OPEN scan carry c after the last chunk: -4 corrupt (several, or one corrupt edition), -1 unreadable,
-  ;; select (act 7 at the global index, done), -5 when a destroying edition needs a stronger class, else the cleanup
-  ;; pass with carry 2 * (index + 1) + modeFlag for a destroying edition, or 0 when there is none.
+  ;; Resolve the OPEN carry after the last chunk: -4 corrupt (several editions, or one corrupt), -1 unreadable,
+  ;; select (act 7 at the global index, done), -5 when a destroying edition needs a stronger class, else the
+  ;; cleanup pass carrying 2 * (index + 1) + modeFlag for a destroying edition, or 0 when there is none.
   (def- open-resolve ((c i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
     (let ((k (fxand c 3)) (st (fxand (fxshr c 2) 7)) (g (fxshr c 7)))
       (cond
-        ((fx> k 1) -4)
+        ((or (fx> k 1) (and (fx= k 1) (fx= st 4))) -4)
         ((fx= k 0) (set-next! out 1 0 cnt))
         ((fx= st 1) -1)
-        ((fx= st 4) -4)
         ((not (fx= st 0)) (set-next! out -1 0 (emit-act out cap cnt 7 g 0 0)))
-        ((fx= (fxand c 32) 32) -5)
+        ((flag-p c 32) -5)
         (t (set-next! out 1 (fx+ (fx* (fx+ g 1) 2) (fxand (fxshr c 6) 1)) cnt)))))
 
-  ;; OPEN cleanup pass: the first chunk finishes the destroying edition named by carry c (if any), every chunk removes
-  ;; its garbage (best-effort only after finishing a destroying edition, else strict), and the last chunk raises
-  ;; not-found (act 8, code 3).
+  ;; OPEN cleanup: the first chunk finishes the destroying edition named by carry c (if any), every chunk
+  ;; removes its garbage (best-effort only after finishing one, else strict), and the last raises not-found.
   (def- open-clean ((ed int) (n i64) (base i64) (last bool) (c i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
-    (let* ((c1 (if (and (fx= base 0) (fx> c 1)) (emit-act out cap cnt 1 (fx- (fxshr c 1) 1) 0 (fxand c 1)) cnt))
-           (c2 (emit-garbage ed 0 n (if (fx> c 1) 1 0) out cap c1)))
-      (if last (emit-act out cap c2 8 3 0 0) c2)))
+    (emit-if last out cap
+             (emit-scan ed 0 n 0 (bit (fx> c 1) 1) out cap
+                        (emit-if (and (fx= base 0) (fx> c 1)) out cap cnt 1 (fx- (fxshr c 1) 1) 0 (fxand c 1)))
+             8 3 0 0))
 
-  ;; DESTROY check over ed-ptr[i..n): -5 durability-unavailable fails at once; an unreadable gate only sets has-unr
-  ;; (returned as 1, else 0), raised as -1 after the last chunk.
-  (def- chk-destroy ((ed-ptr int) (i i64) (n i64) (a-cls i64) (has-unr bool)) -> i64 !ffi
-    (if (fx>= i n)
-      (if has-unr 1 0)
-      (let* ((o (fx* i 12)) (st (ffi-read-u8 ed-ptr o)))
-        (if (fx= st 5)
-          (chk-destroy ed-ptr (fx+ i 1) n a-cls has-unr)
-          (let ((gok (not (fx= (ffi-read-u8 ed-ptr (fx+ o 3)) 0)))
-                (gm (ffi-read-u8 ed-ptr (fx+ o 4))) (gc (ffi-read-u8 ed-ptr (fx+ o 5))))
-            (cond
-              ((not gok) (chk-destroy ed-ptr (fx+ i 1) n a-cls t))
-              ((and (not (fx= gm 0)) (fx< a-cls gc)) -5)
-              (t (chk-destroy ed-ptr (fx+ i 1) n a-cls has-unr))))))))
+  ;; STABILIZE the selected edition (index 0): barrier-flush .created (and a valid .stable), drop an invalid
+  ;; .stable, and rewrite it when the edition is unstable or its .stable is not valid.
+  (def- emit-stabilize ((ed int) (out int) (cap i64)) -> i64 !ffi
+    (let* ((fl (ed-u8 ed 0 7)) (do-fl (bit (not (fx= (ed-u8 ed 0 1) 0)) 1))
+           (stb-ok (flag-p fl 2)) (rw (or (fx= (ed-u8 ed 0 0) 3) (not stb-ok))))
+      (emit-if rw out cap
+               (emit-if (and rw (flag-p fl 4)) out cap
+                        (emit-if (and (fx= do-fl 1) stb-ok) out cap
+                                 (emit-if (fx= do-fl 1) out cap 0 4 0 2 1) 4 0 1 1)
+                        3 0 1 0)
+               6 0 do-fl 0)))
 
-  ;; Emit WRITE_DESTROYING (and optional RM_FILE .destroying) for non-garbage editions not already destroying.
-  (def- emit-dest-mark ((ed-ptr int) (i i64) (n i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
-    (if (or (fx< cnt 0) (fx>= i n))
-      cnt
-      (let* ((o (fx* i 12)) (st (ffi-read-u8 ed-ptr o))
-             (alr (not (fx= (ffi-read-u8 ed-ptr (fx+ o 6)) 0))))
-        (if (or (fx= st 5) alr)
-          (emit-dest-mark ed-ptr (fx+ i 1) n out cap cnt)
-          (let* ((fl (ffi-read-u8 ed-ptr (fx+ o 7)))
-                 (gm (ffi-read-u8 ed-ptr (fx+ o 4))) (gc (ffi-read-u8 ed-ptr (fx+ o 5)))
-                 (c1 (if (not (fx= (fxand fl 1) 0)) (emit-act out cap cnt 3 i 0 0) cnt)))
-            (emit-dest-mark ed-ptr (fx+ i 1) n out cap (emit-act out cap c1 5 i gm gc)))))))
-
-  ;; Emit FINISH_DESTROY for every non-garbage edition during DESTROY.
-  (def- emit-dest-fin ((ed-ptr int) (i i64) (n i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
-    (if (or (fx< cnt 0) (fx>= i n))
-      cnt
-      (let* ((o (fx* i 12)) (st (ffi-read-u8 ed-ptr o)))
-        (if (fx= st 5)
-          (emit-dest-fin ed-ptr (fx+ i 1) n out cap cnt)
-          (let* ((alr (not (fx= (ffi-read-u8 ed-ptr (fx+ o 6)) 0)))
-                 (gm (ffi-read-u8 ed-ptr (fx+ o 4)))
-                 (skip-b (if alr 0 1))
-                 (fl-b (if (and alr (not (fx= gm 0))) 1 0)))
-            (emit-dest-fin ed-ptr (fx+ i 1) n out cap (emit-act out cap cnt 1 i skip-b fl-b)))))))
-
-  ;; STABILIZE the selected edition (index 0 of the first chunk): barrier-flush .created (and a valid .stable), drop
-  ;; an invalid .stable and rewrite it when unstable or invalid.
-  (def- emit-stabilize ((ed-ptr int) (out int) (cap i64)) -> i64 !ffi
-    (let* ((st (ffi-read-u8 ed-ptr 0)) (fl (ffi-read-u8 ed-ptr 7)) (do-fl (if (fx= (ffi-read-u8 ed-ptr 1) 0) 0 1))
-           (stb-ok (not (fx= (fxand fl 2) 0))) (rw (or (fx= st 3) (not stb-ok)))
-           (c1 (if (fx= do-fl 1) (emit-act out cap 0 4 0 2 1) 0))
-           (c2 (if (and (fx= do-fl 1) stb-ok) (emit-act out cap c1 4 0 1 1) c1))
-           (c3 (if (and rw (not (fx= (fxand fl 4) 0))) (emit-act out cap c2 3 0 1 0) c2)))
-      (if rw (emit-act out cap c3 6 0 do-fl 0) c3)))
-
-  ;; Plan pass of lifecycle op over chunk ed[0..n) at global index base (last = final chunk), appending after cnt
-  ;; actions and recording the continuation via set-next!; returns the action count or an error rc < 0.
-  ;; Passes: CREATE check, finish-destroy, garbage; DESTROY check, mark, finish, garbage; OPEN scan, cleanup;
-  ;; STABILIZE one pass. A check pass carries has-dur / has-unr across chunks. The caller has bounded op to 0..3 and
-  ;; pass to max-pass, so an even op is CREATE or DESTROY.
+  ;; Plan one pass of lifecycle op over chunk ed[0..n) at global index base, appending after cnt actions and
+  ;; recording the continuation. Passes: CREATE check, finish-destroy, garbage; DESTROY check, mark, finish,
+  ;; garbage; OPEN scan, cleanup; STABILIZE one pass. The caller bounded op to 0..3 and pass to max-pass.
   (def- plan-pass ((op i64) (pass i64) (a-cls i64) (n i64) (ed int) (base i64) (last bool) (c i64)
                    (out int) (cap i64) (cnt i64)) -> i64 !ffi
     (cond
       ((and (fx= pass 0) (fx= (fxand op 1) 0))
-       (let ((r (if (fx= op 0) (chk-create ed 0 n a-cls (fx= c 1)) (chk-destroy ed 0 n a-cls (fx= c 1)))))
+       (let ((r (chk op ed 0 n a-cls (fx= c 1))))
          (cond ((fx< r 0) r) ((and last (fx= r 1)) (if (fx= op 0) -5 -1)) (t (set-next! out 1 r cnt)))))
-      ((fx= op 0)
-       (set-next! out (if (fx= pass 2) -1 2) 0
-                  (if (fx= pass 1) (emit-create-dest ed 0 n out cap cnt) (emit-garbage ed 0 n 0 out cap cnt))))
-      ((fx= op 2)
-       (set-next! out (if (fx= pass 3) -1 (fx+ pass 1)) 0
-                  (cond ((fx= pass 1) (emit-dest-mark ed 0 n out cap cnt))
-                        ((fx= pass 2) (emit-dest-fin ed 0 n out cap cnt))
-                        (t (emit-garbage ed 0 n 0 out cap cnt)))))
-      ((and (fx= op 1) (fx= pass 0))
-       (let ((c2 (scan-open ed 0 n base a-cls c))) (if last (open-resolve c2 out cap cnt) (set-next! out 1 c2 cnt))))
-      ((fx= op 1) (set-next! out -1 c (open-clean ed n base last c out cap cnt)))
-      (t
-       (set-next! out -1 0 (if (fx= base 0)
-                             (if (fx< n 1) -6 (emit-garbage ed 1 n 1 out cap (emit-stabilize ed out cap)))
-                             (emit-garbage ed 0 n 1 out cap cnt))))))
+      ((fx< op 3)
+       (if (fx= op 1)
+         (if (fx= pass 0)
+           (let ((c2 (scan-open ed 0 n base a-cls c)))
+             (if last (open-resolve c2 out cap cnt) (set-next! out 1 c2 cnt)))
+           (set-next! out -1 c (open-clean ed n base last c out cap cnt)))
+         ;; CREATE passes 1..2 and DESTROY passes 1..3 are scan modes 1,0 and 2,3,0 respectively.
+         (let ((done (fx= pass (if (fx= op 0) 2 3))))
+           (set-next! out (if done -1 (fx+ pass 1)) 0
+                      (emit-scan ed 0 n (if done 0 (if (fx= op 0) 1 (fx+ pass 1))) 0 out cap cnt)))))
+      (t (set-next! out -1 0 (cond ((not (fx= base 0)) (emit-scan ed 0 n 0 1 out cap cnt))
+                                   ((fx< n 1) -6)
+                                   (t (emit-scan ed 1 n 0 1 out cap (emit-stabilize ed out cap))))))))
 
-  ;; True iff carry c (>= 0) is a resume state pass (<= max-pass) of op can produce: a CREATE/DESTROY check flag
-  ;; (<= 1), an OPEN scan word (none, or 1-2 non-garbage editions with first stateId <= 4, durability-unavailable
-  ;; (bit 5) only with mode != 0 (bit 6), and a u32 global index), an OPEN cleanup word 2 * (index + 1) + modeFlag
-  ;; (or 0), else 0.
+  ;; True iff carry c (>= 0) is a resume state this pass can produce: a CREATE/DESTROY check flag (<= 1), an
+  ;; OPEN scan word (none, or 1-2 non-garbage editions with stateId <= 4, durability-unavailable only with
+  ;; mode != 0, and a u32 global index), an OPEN cleanup word 2 * (index + 1) + modeFlag (or 0), else 0.
   (def- carry-ok-p ((op i64) (pass i64) (c i64)) -> bool
     (cond
-      ((not (fx= op 1)) (fx<= c (if (and (fx= pass 0) (fx< op 3)) 1 0)))
+      ((not (fx= op 1)) (fx<= c (bit (and (fx= pass 0) (fx< op 3)) 1)))
       ((fx= pass 0)
        (or (fx= c 0)
-           (and (fx> (fxand c 3) 0) (fx< (fxand c 3) 3) (fx<= (fxand (fxshr c 2) 7) 4) (not (fx= (fxand c 96) 32))
-                (fx<= (fxshr c 7) 4294967295))))
+           (and (fx> (fxand c 3) 0) (fx< (fxand c 3) 3) (fx<= (fxand (fxshr c 2) 7) 4)
+                (not (fx= (fxand c 96) 32)) (fx<= (fxshr c 7) 4294967295))))
       (t (or (fx= c 0) (and (fx>= c 2) (fx<= c 8589934593))))))
 
   ;; Highest pass of lifecycle op (0..3), or -1 for an unknown op so that every pass >= 0 is rejected.
-  (def- max-pass ((op i64)) -> i64
-    (cond ((fx= op 0) 2) ((fx= op 1) 1) ((fx= op 2) 3) ((fx= op 3) 0) (t -1)))
+  (def- max-pass ((op i64)) -> i64 (case op (0 2) (1 1) (2 3) (3 0) (else -1)))
 
-  ;; True iff every packed edition in ed-ptr[i..n) has a known stateId (<= 5), so it fits the 3-bit OPEN scan field.
-  (def- states-ok-p ((ed-ptr int) (i i64) (n i64)) -> bool !ffi
-    (cond ((fx>= i n) t) ((fx> (ffi-read-u8 ed-ptr (fx* i 12)) 5) nil) (t (states-ok-p ed-ptr (fx+ i 1) n))))
+  ;; True iff every packed edition in ed[i..n) has a known stateId (<= 5), so it fits the 3-bit OPEN field.
+  (def- states-ok-p ((ed int) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i n) (and (fx<= (ed-u8 ed i 0) 5) (states-ok-p ed (fx+ i 1) n))))
 
-  ;; Plan one chunk of OPFS edition lifecycle op (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE) at pass/carry into out:
-  ;; 16-byte header (u32 action count, u32 next pass + 1 with 0 = done, i64 carry) then 8B actions whose idx are
-  ;; chunk-local except select (7, global) and raise (8, error code); returns the byte length or an error < 0
-  ;; (-6 on a bad pointer/length, more than 4096 editions, op, pass, carry, base, or stateId > 5); every check
-  ;; but stateId is O(1) and precedes the edition scan.
-  (def web-opfs-plan-lifecycle ((op i64) (a-cls i64) (n-eds i64) (ed-ptr int) (ed-len i64) (pass i64) (c i64)
-                                (base i64) (last bool) (out int) (out-cap i64)) -> i64 !ffi
-    (cond
-      ;; n-eds is bounded (<= 4096) before n-eds * 12 or base + n-eds, base + i stays a u32 global index (so
-      ;; (base + i) << 7 never wraps), and the resume state must be valid.
-      ((or (ffi-ptr-null? out) (fx< out-cap 16) (fx< n-eds 0) (fx> n-eds 4096) (fx< pass 0) (fx< c 0) (fx< base 0)
-           (and (fx> n-eds 0) (or (ffi-ptr-null? ed-ptr) (fx< ed-len (fx* n-eds 12))))
-           (fx> base 4294967295) (fx> (fx+ base n-eds) 4294967296) (fx< (max-pass op) pass)
-           (not (carry-ok-p op pass c))
-           (not (states-ok-p ed-ptr 0 n-eds)))
-       -6)
-      (t
-       (ffi-zeroize! out 16)
-       (let ((cnt (plan-pass op pass a-cls n-eds ed-ptr base last c out out-cap 0)))
-         (if (fx< cnt 0) cnt (progn (wc/write-u32-le! out 0 cnt) (fx+ 16 (fx* cnt 8)))))))))
+  ;; Plan one chunk of lifecycle op (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE) at pass/carry into out: a 16B
+  ;; header (action count, next pass + 1 with 0 = done, carry) then 8B actions whose indexes are chunk-local
+  ;; except select (7, global) and raise (8, error code). Returns the byte length or an error; -6 covers a bad
+  ;; pointer/length, more than 4096 editions, op, pass, carry, base, or stateId > 5, with every O(1) check
+  ;; before the edition scan. n-eds is bounded before any product, and base + i stays a u32 global index.
+  (def web-opfs-plan-lifecycle ((op i64) (a-cls i64) (n-eds i64) (ed int) (ed-len i64) (pass i64) (c i64)
+                                (base i64) (last bool) (out int) (cap i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? out) (fx< cap 16) (fx< n-eds 0) (fx> n-eds 4096) (fx< pass 0) (fx< c 0) (fx< base 0)
+            (and (fx> n-eds 0) (or (ffi-ptr-null? ed) (fx< ed-len (fx* n-eds 12))))
+            (fx> base 4294967295) (fx> (fx+ base n-eds) 4294967296) (fx< (max-pass op) pass)
+            (not (carry-ok-p op pass c)) (not (states-ok-p ed 0 n-eds)))
+      -6
+      (progn
+        (zeroize! out 16)
+        (let ((cnt (plan-pass op pass a-cls n-eds ed base last c out cap 0)))
+          (if (fx< cnt 0) cnt (progn (write-u32-le! out 0 cnt) (fx+ 16 (fx* cnt 8)))))))))
