@@ -11,7 +11,7 @@
 ;;;      1); the exact HuggingFace inventories of google/siglip-base-patch16-224 and openai/clip-vit-base-patch32
 ;;;      (header only); packer negatives (unsupported dtype and missing or misshaped tensors named, Q8_0 block rule,
 ;;;      head-size rule, F16 overflow, non-finite weights); and the lowered op inventories of both towers.
-;;;   1. Bit-exact differential ops (ref_vision.aln vs C11 ampk_ops_vision.c): RESIZE (SigLIP and CLIP, non-square,
+;;;   1. Bit-exact differential ops (ref_vision.aln vs ampk_ops_vision_s.als): RESIZE (SigLIP and CLIP, non-square,
 ;;;      boundary sizes, padded rows), IMAGE_NORM, PATCH_EMBED (+ NaN weight), CLS_PREPEND, POOL class token, mean
 ;;;      (+ overflow) and attention probe (> 64 tile), L2_NORM (zero, 2^-80, 2^100, NaN, Inf, in place), quick and
 ;;;      tanh GELU (+ non-finite inputs and intermediates), and LAYERNORM (F32 and fused A8_32).
@@ -464,6 +464,10 @@
          (wn (cons (cons (vv/qnan) (cdr (car w))) (cdr w)))
          (rows (car (vv/gen-mat 5 32 1.0 13 nil))) (cls (car (vv/gen-f32s 32 1.0 17 nil)))
          (pm (rv/ref-pool-mean rows 32))
+         ;; Widths which are not a multiple of four reach the scalar copy and the last partial output group.
+         (wo (car (vv/gen-mat 35 48 0.25 61 nil))) (bo (car (vv/gen-f32s 35 0.5 67 nil)))
+         (peo (rv/ref-patch-embed img 8 4 4 wo bo))
+         (odd (car (vv/gen-mat 3 35 1.0 71 nil))) (clso (car (vv/gen-f32s 35 1.0 73 nil)))
          (lr (car (vv/gen-mat 23 35 1.7 4242 nil))) (pm23 (rv/ref-pool-mean lr 35))
          (ovf (list (rep-f 32 (rn/r32 3.0e38)) (rep-f 32 (rn/r32 3.0e38))))
          (q (car (vv/gen-f32s 64 0.5 23 nil))) (k (car (vv/gen-mat 70 64 0.5 29 nil))) (v (car (vv/gen-mat 70 64 0.5 31
@@ -479,6 +483,11 @@
           (bytes-concat (list "PATCH_EMBED 8 4 2 32 0 5\n" (vv/f32s->hex img nil) "\n" (vv/mat->hex wn)))
           (bytes-concat (list "CLS_PREPEND 5 32\n" (vv/mat->hex rows) "\n" (vv/f32s->hex cls nil) "\n" (vv/mat->hex
               (rv/ref-cls-prepend rows cls))))
+          (bytes-concat (list "PATCH_EMBED 8 4 4 35 1 0\n" (vv/f32s->hex img nil) "\n" (vv/mat->hex wo) "\n"
+              (vv/f32s->hex bo nil) "\n" (vv/mat->hex (cdr peo))))
+          (bytes-concat (list "CLS_PREPEND 3 35\n" (vv/mat->hex odd) "\n" (vv/f32s->hex clso nil) "\n" (vv/mat->hex
+              (rv/ref-cls-prepend odd clso))))
+          (bytes-concat (list "POOL 0 3 1 35 0 0\n" (vv/mat->hex odd) "\n" (vv/f32s->hex (car odd) nil)))
           (bytes-concat (list "POOL 0 5 1 32 0 0\n" (vv/mat->hex rows) "\n" (vv/f32s->hex (car rows) nil)))
           (bytes-concat (list "POOL 1 5 1 32 0 0\n" (vv/mat->hex rows) "\n" (vv/f32s->hex (cdr pm) nil)))
           (bytes-concat (list "POOL 1 23 1 35 0 0\n" (vv/mat->hex lr) "\n" (vv/f32s->hex (cdr pm23) nil)))
@@ -662,7 +671,7 @@
 (def- hosted-c-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_neon.c"
       "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_vision.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
             "ext/ml_mobile/ampk_run.c"
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
         "ext/ml_mobile/ampk_metal_meta.c"))
@@ -755,10 +764,10 @@
                  ", want " (str want))))))) 1))
            (check-c-hdr-consts lines (cdr xs))))))
 
-;; Pin ext/ml_mobile/ampk.h and ampk_vision_abi.h constants against tests/ml_mobile/runtime/rt_vision_e2e.aln.
+;; Pin ext/ml_mobile/ampk.h and ampk_rt_internal.h constants against tests/ml_mobile/runtime/rt_vision_e2e.aln.
 (def- check-vis-header-constants () -> i64 (!io !fs-ro)
   (let* ((hdr (s/split-lines (read-file "ext/ml_mobile/ampk.h")))
-         (vhdr (s/split-lines (read-file "ext/ml_mobile/include/ampk_vision_abi.h")))
+         (vhdr (s/split-lines (read-file "ext/ml_mobile/include/ampk_rt_internal.h")))
          (lines (s/split-lines (read-file (input-of "rt-vis"))))
          (c-cs (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_UNSUPPORTED" 4)
                      (cons "AMPK_ERR_NONFINITE" 5) (cons "AMPK_WEIGHTS_COPY" 0)))
@@ -768,7 +777,7 @@
          (rc (fx+ (check-c-hdr-consts hdr c-cs) (check-c-hdr-consts vhdr v-cs)))
          (ra (check-vis-aln-consts lines a-cs)))
     (if (and (fx= rc 0) (fx= ra 0))
-      (progn (print "[PASS] vision runtime constants: rt_vision_e2e.aln matches ampk.h and ampk_vision_abi.h") 0)
+      (progn (print "[PASS] vision runtime constants: rt_vision_e2e.aln matches ampk.h and ampk_rt_internal.h") 0)
       1)))
 
 ;; Build pure-Alien rt_vision_e2e.aln and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status .
@@ -1137,7 +1146,6 @@
                 (srcs (list "ext/ml_mobile/ampk_tier_neon.c"
                             "ext/ml_mobile/ampk_cpu.c"
                             "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
-                            "ext/ml_mobile/ampk_ops_vision.c"
                             "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
                             (cp/probe "meta" dir)))
                 (e10r (if (fx= (at c2b 0) 0)
@@ -1178,7 +1186,9 @@
                "-ffreestanding"
                                   "-ffunction-sections" "-fdata-sections" "-msimd128")
                                   (append (cdr (car us)) (list "-I" dir "-c" src "-o" o))))) "")))
-      (if (fx= (at c 0) 0) (wasm-objs cl (cdr us) dir pfx (cons o acc)) (cons nil c)))))
+      (if (fx= (at c 0) 0)
+        (wasm-objs cl (cdr us) dir pfx (cons o acc))
+        (progn (print-err (cat "[FAIL] Wasm compile " src ": " (at c 2))) (cons nil c))))))
 
 ;; C units shared by the Wasm text, vision and full profiles.
 (def- wasm-text-units ((defs (list str))) -> (list (pair str (list str)))
@@ -1213,7 +1223,7 @@
         (cat out (cat ": " (at l 2))))) -1))))
 
 ;; Compile the wasm objects (wasm-objs results): text units, the three ampk_run.c builds (text, full, standalone
-;; vision), full attention, speech + Whisper, vision, the relaxed tier and the WASI glue; nil when one fails.
+;; vision), full attention, speech + Whisper, the relaxed tier and the WASI glue; nil when one fails.
 (def- wasm-obj-sets ((cl str) (dir str)) -> (? (list (list str))) (!io !fs-ro !exec)
   (let ((rs (list (wasm-objs cl (wasm-text-units nil) dir "wt_" nil)
                   (wasm-objs cl (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" (list "-Os" "-mrelaxed-simd"))
@@ -1223,7 +1233,6 @@
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Oz" "-DAMPK_VISION_STRONG=1"))) dir "wv_"
                       nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_full_attn.c" (list "-O2"))) dir "wf_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_vision.c" (list "-Oz"))) dir "wf_" nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_wasi.c" (list "-Oz" "-DAMPK_WASI"))) dir "ww_" nil))))
     (if (all-objs-p rs) (car-objs rs nil) nil)))
 
@@ -1235,7 +1244,7 @@
 (def- car-objs ((rs (list (pair (list str) (? (vec any))))) (acc (list (list str)))) -> (list (list str))
   (if (null rs) (reverse acc) (car-objs (cdr rs) (cons (car (car rs)) acc))))
 
-;; Replace ampk_run.c.o in a base object list with a STRONG-defined ampk_run.o (for weak/strong pruning audit only).
+;; Replace the text ampk_run.c.o in a base object list with one built with the STRONG defines of a larger profile.
 (def- swap-run ((os (list str)) (r-o str)) -> (list str)
   (cond ((null os) nil)
         ((s/ends-with (car os) "ampk_run.c.o") (cons r-o (cdr os)))
@@ -1254,16 +1263,16 @@
       (let* ((e10 (cdr e10r))
              (leaves (cons protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))
              (e-t (tc/e10-prof-objs e10 "text"))
-             (e-vi (list (nth 3 e10)))
              (bo (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
              (run-f (car (at-l os 2))) (run-v (car (at-l os 3)))
              (ao (at-l os 4))
              (so (list (tc/wt-obj "whisper" "wasm32-none" dir) (nth 4 e10)))
-             (vo (append (at-l os 5) e-vi)) (wo (at-l os 6))
-             (full (append (swap-run bo run-f) (append ao (append so vo))))
-             (rel-full (append (swap-run ro run-f) (append ao (append so vo))))
-             (vis-s (append bo (append ao vo)))
-             (vis-r (append ro (append ao vo)))
+             (vo (list (nth 3 e10))) (wo (at-l os 5))
+             (bo-f (swap-run bo run-f)) (bo-v (swap-run bo run-v))
+             (full (append bo-f ao so vo))
+             (rel-full (append (swap-run ro run-f) ao so vo))
+             (vis-s (append bo-v ao vo))
+             (vis-r (append (swap-run ro run-v) ao vo))
              (wasi-ex (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8"))
              (p-s (cat dir "/ampk_full_simd128.wasm")) (p-r (cat dir "/ampk_full_relaxed.wasm"))
              (p-w (cat dir "/ampk_full_wasi.wasm")) (p-t (cat dir "/ampk_text_simd128.wasm"))
@@ -1275,9 +1284,6 @@
              (zv (wasm-link wld vis-s nil t nil p-v))
              (zvr (wasm-link wld vis-r nil t nil p-vr))
              (zvw (wasm-link wld (append vis-s wo) nil t wasi-ex p-vw))
-             (bo-f (swap-run bo run-f)) (bo-v (swap-run bo run-v))
-             (z1s (wasm-link wld (append bo-f (append ao (append so vo))) t t nil (cat dir "/ampk_full_strong.wasm")))
-             (zvs (wasm-link wld (append bo-v (append ao vo)) nil t nil (cat dir "/ampk_vision_strong.wasm")))
              (group (tc/wasm-ld-has-flag-p wld "--start-lib"))
              (ar (if group nil (tc/find-llvm-bin "LLVM_AR" "llvm-ar")))
              (lazy-skip (and (not group) (null ar)))
@@ -1287,7 +1293,7 @@
                     (link-lazy wld group ar (append bo-f ao so) vo t t (cat dir "/ampk_full_lazy.wasm"))))
              (zvl (if lazy-skip 0
                     (link-lazy wld group ar (append bo-v ao vo) so nil t (cat dir "/ampk_vision_lazy.wasm"))))
-             (prune-ok (and (fx> zt 0) (fx> z1s 0) (fx> zvs 0) (fx= zta zt) (fx= zfl z1s) (fx= zvl zvs)
+             (prune-ok (and (fx> zt 0) (fx> z1 0) (fx> zv 0) (fx= zta zt) (fx= zfl z1) (fx= zvl zv)
                             (fx> zv zt) (fx< zv z1)))
              (prune-rc
                (cond
@@ -1297,17 +1303,16 @@
                     (print (bytes-concat (list
                         "[PASS] vision weak/strong pruning: text links 0 B of full attention, speech and vision ("
                         (str zt) " B lazy), standalone vision links 0 B of speech ("
-                        (str zvs) " B lazy), full ampk_run.o pulls vision (" (str z1s) " B)")))
+                        (str zv) " B lazy), full ampk_run.o pulls vision (" (str z1) " B)")))
                     0))
                  (t
                   (progn
                     (print-err (bytes-concat (list "[FAIL] vision weak/strong pruning: text " (str zt) " B, text+lazy "
-                        (str zta) " B, vision " (str zvs) " B, vision+lazy speech " (str zvl)
-                        " B, full " (str z1s) " B, full lazy " (str zfl) " B")))
+                        (str zta) " B, vision " (str zv) " B, vision+lazy speech " (str zvl)
+                        " B, full " (str z1) " B, full lazy " (str zfl) " B")))
                     1)))))
         (cons (list p-s p-r p-w p-t p-v p-vr p-vw)
-              (fx+ (if (and (fx> z1 0) (fx> z2 0) (fx> z3 0) (fx> zt 0) (fx> zv 0) (fx> zvr 0) (fx> zvw 0)
-                            (fx> z1s 0) (fx> zvs 0))
+              (fx+ (if (and (fx> z1 0) (fx> z2 0) (fx> z3 0) (fx> zt 0) (fx> zv 0) (fx> zvr 0) (fx> zvw 0))
                      0 1)
                    prune-rc))))))
 

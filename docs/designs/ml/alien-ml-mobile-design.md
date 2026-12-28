@@ -125,8 +125,11 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
       Q4_K and Q6_K dots. ELF64 builds include the `const-ptr-table` in `ampk_tier_scalar_s.als`.
       Mach-O and Wasm32 define the table in `ampk_cpu.c`.
     - `sample_e10_native.o` from `ext/ml_mobile/ampk_sample_s.als` implements greedy and top-k sampling.
-    - `math_e10_native.o` builds from `ext/ml_mobile/ampk_math_e10_s.als`. `vision_e10_native.o` builds from
-      `ext/ml_mobile/leaves/ampk_vision_e10_s.als`. The runtime also links
+    - `ampk_ops_vision_s.o` from `ext/ml_mobile/ampk_ops_vision_s.als` checks image requests, drives the AMPK-RS1
+      resize and runs IMAGE_NORM, CLS_PREPEND, POOL (class token and mean) and L2_NORM. `ampk_run.c` keeps the row
+      provider, the worker pool for PATCH_EMBED and the attention probe, and the FP bracket. Only the vision and full
+      profiles link it, with `-DAMPK_VISION_STRONG=1` on `ampk_run.c`.
+    - `math_e10_native.o` builds from `ext/ml_mobile/ampk_math_e10_s.als`. The runtime also links
       `ampk_ops_speech_s.o` (`ext/ml_mobile/ampk_ops_speech_s.als`): speech and VAD program runner plus STFT,
       log-mel, LSTM and VAD row kernels. Standalone text and vision profiles leave it out.
       - A bridge in `ampk_run.c` stays in C because Typed Alien-S has neither `leaf-addr` nor
@@ -197,7 +200,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
     native faults and one re-extracted sampler fault. It does not verify floating-point arithmetic.
   - [Vision proofs](../../../bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean) use the typed extract to prove
     signed resize rounding and tensor bounds. Linux x86-64 replay rejects 30 native faults.
-  - AArch64 and Wasm SIMD rows of at least 4 bytes use C `vi_vrow4_simd`, outside the `ampk_vis_e10_vrow` ring proof.
+  - Every target resamples rows with `ampk_vis_e10_vrow`, which the ring proof covers.
 - **Fail-closed gate (`make verify-ml-mobile`):** Requires `lean`, checks byte-exact extraction freshness and
   verifies `0 sorry` (zero skipped proof steps inside Lean). Across 10 files it audits 132 public theorems
   (179 total including private helpers) against the [manifest](../../../bench/verify/ml_mobile/theorems.txt)

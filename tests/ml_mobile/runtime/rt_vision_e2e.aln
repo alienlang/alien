@@ -53,7 +53,7 @@
 ;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
 (def- wb-interpose-total ((ca int) (cm int) (ct int)) -> int (!ffi) (md/ip-total ca cm ct))
 
-;; Mirrored from ext/ml_mobile/ampk.h and ext/ml_mobile/include/ampk_vision_abi.h (pinned in test_vision.aln & mlm_abi_pins.aln).
+;; Mirrored from ext/ml_mobile/ampk.h and ext/ml_mobile/include/ampk_rt_internal.h (pinned in test_vision.aln & mlm_abi_pins.aln).
 (def- k-ok () -> i64 0)
 (def- k-err-arg () -> i64 1)
 (def- k-err-unsup () -> i64 4)
@@ -231,6 +231,13 @@
          (d1 (ffi-read-i32 out-d 0)))
     (and (fx= rc (k-err-arg)) (= e1 16) (fx= d1 -7) (mem-eq-loop emb0 snap 0 dbytes))))
 
+;; A buffer length above INT64_MAX is clamped, not wrapped: the image still embeds to the same bytes.
+(def- check-huge-len ((m int) (img int) (len int) (w0 i64) (h0 i64) (str0 i64)
+                      (out-e int) (out-d int) (err int) (snap int) (dbytes i64)) -> bool (!ffi)
+  (and (fx= (c-image-embed m img len w0 h0 str0 out-e out-d err) (k-ok))
+       (fx= (fx* 4 (ffi-read-i32 out-d 0)) dbytes)
+       (mem-eq-loop (ffi-read-ptr out-e 0) snap 0 dbytes)))
+
 ;; Verify null out-emb / null out-dim rejections leave the remaining sentinel and prior embedding intact.
 (def- check-null-outs ((m int) (img int) (buf-n i64) (w0 i64) (h0 i64) (str0 i64)
                        (out-e int) (out-d int) (err int) (emb0 int) (snap int) (dbytes i64)) -> bool (!ffi)
@@ -246,7 +253,8 @@
                (e-nd (ffi-read-ptr out-e 0)))
           (and (fx= r-nd (k-err-arg)) (= e-nd 16) (mem-eq-loop emb0 snap 0 dbytes)))))))
 
-;; Exercise all 12 Section 7.2 AMPK_ERR_ARG preconditions with sentinel + prior-embedding preservation checks.
+;; Exercise all 12 Section 7.2 AMPK_ERR_ARG preconditions with sentinel + prior-embedding preservation checks, then the
+;; two unsigned lengths on either side of a wrap.
 (def- check-arg-errors ((m int) (s i64) (img int) (snap int) (out-e int) (out-d int) (err int)) -> bool (!ffi)
   (let* ((w0 97) (h0 61) (str0 (fx+ (fx* 3 w0) 5)) (buf-n (fx* str0 h0))
          (edge-over (fx+ (k-max-edge) 1))
@@ -272,7 +280,9 @@
                (check-arg-case m img buf-n 1 edge-over 3 out-e out-d err emb0 snap dbytes)
                (check-arg-case m img buf-n 1 1 stride-over out-e out-d err emb0 snap dbytes)
                (check-null-outs m img buf-n w0 h0 str0 out-e out-d err emb0 snap dbytes)
-               (check-arg-case 0 img buf-n w0 h0 str0 out-e out-d err emb0 snap dbytes)))))))
+               (check-arg-case 0 img buf-n w0 h0 str0 out-e out-d err emb0 snap dbytes)
+               (check-huge-len m img 9223372036854775808 w0 h0 str0 out-e out-d err snap dbytes)
+               (check-huge-len m img 18446744073709551615 w0 h0 str0 out-e out-d err snap dbytes)))))))
 
 ;; When the allocation wrappers are linked, every counter must see its control calls.
 (def- check-interpose-canary () -> bool (!io !ffi)

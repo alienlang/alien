@@ -13,7 +13,6 @@
 #include "ampk_plan.h"
 #include "ampk_speech_abi.h"
 #include "ampk_validate.h"
-#include "ampk_vision_abi.h"
 /* Raw-path FFI binding can coexist with callers declaring ampk_open_path as c-str. */
 AMPK_INTERNAL int ampk_open_path_raw(const char *path, const ampk_open_opts *opts, ampk_model **out, ampk_err *err);
 
@@ -34,6 +33,9 @@ enum { AMPK_STATE_EMPTY = 0, AMPK_STATE_READY = 1, AMPK_STATE_NO_LOGITS = 2, AMP
 #define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)
 #define AMPK_MIN_WORKER_STACK 65536u
 #define AMPK_STACK_TOUCH_BYTES 16384u
+#define AMPK_VIS_MAX_EDGE 4096u
+#define AMPK_VIS_MAX_STRIDE 1048576u
+#define AMPK_POOL_PROBE 2u
 typedef int (*ampk_par_task_fn)(void *ctx, uint32_t tid, uint32_t begin, uint32_t end);
 typedef int (*ampk_par_run_fn)(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx);
 typedef struct {
@@ -223,7 +225,6 @@ AMPK_INTERNAL int ampk_exec_encoder_common_op(const ampk_model *m, const ampk_op
 typedef const uint8_t *(*ampk_img_row_fn)(void *ctx, uint32_t y, uint8_t *scratch);
 int ampk_exec_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, int32_t h, int32_t stride, const float **out_embedding, int32_t *out_dim, ampk_err *e);
 int ampk_image_embed_rows(ampk_model *m, ampk_img_row_fn row, void *ctx, int32_t w, int32_t h, const float **out_embedding, int32_t *out_dim, ampk_err *e);
-int ampk_vis_resize(uint32_t arch, uint32_t s, uint8_t *ws, uint64_t ws_size, ampk_img_row_fn row, void *ctx, uint32_t w, uint32_t h, uint8_t *out);
 static inline int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t vocab) {
     if (!s || vocab == 0u || !ampk_f64_is_finite(s->temperature)) return 0;
     if (!(s->temperature == 0.0 || (s->temperature >= 0.001 && s->temperature <= 100.0))) return 0;

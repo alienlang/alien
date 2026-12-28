@@ -38,7 +38,7 @@
                           "--visibility" "hidden" "--platform" (nth 2 sp) "--minos" (nth 3 sp) "--out" out)))
           (sh/exec-cmd (append args
                                (if (equal qdef "") (list "--file" src) (list "--src" src "--quoted-def" qdef))
-                               (cond ((equal (sh/basename src) "ampk_whisper_s.als") (list "--optimize-size" "--allow-fp-simd"))
+                               (cond ((member (sh/basename src) (list "ampk_whisper_s.als" "ampk_ops_vision_s.als")) (list "--optimize-size" "--allow-fp-simd"))
                                      ((or (equal qdef (validator-defs))
                                           (equal (sh/basename src) "ampk_xxh64_e11_s.als")) (list "--optimize-size"))
                                      (t nil))
@@ -212,7 +212,7 @@
           (sc (list "ext/ml_mobile/ampk_scalar_s.als" "" "ampk_scalar_s.o"))
           (sm (list "ext/ml_mobile/ampk_sample_s.als" "" "sample_e10_native.o"))
           (ma (list "ext/ml_mobile/ampk_math_e10_s.als" "" "math_e10_native.o"))
-          (vi (list "ext/ml_mobile/leaves/ampk_vision_e10_s.als" "" "vision_e10_native.o"))
+          (vi (list "ext/ml_mobile/ampk_ops_vision_s.als" "" "ampk_ops_vision_s.o"))
           (sp (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "ampk_ops_speech_s.o")))
       (cond
         ((equal prof "scalar") (list sc ma cpu))
@@ -236,7 +236,9 @@
                      (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" etgt "--hidden" "-Os"
                                    "--verify-ir" "--file" (car sp) "--out-obj" out)
                              (if (equal qdef "") nil (list "--quoted-def" qdef)))))
-             (r (sh/exec-cmd (append args minos) "")))
+             (r (if (and (equal (car sp) "ext/ml_mobile/ampk_ops_vision_s.als") (pairp (open-leaf-spec etgt)))
+                  (build-open-leaf-one (car sp) qdef etgt out)
+                  (sh/exec-cmd (append args minos) ""))))
         (if (fx= (at r 0) 0)
           (build-e10-loop (cdr specs) etgt dir pfx (cons out acc))
           (cons r nil)))))

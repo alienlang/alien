@@ -120,7 +120,7 @@
         ((s/contains path "ampk_tier_") (append su (if (equal opt "-O0") (list "-Wcast-align") (list "-Wcast-align"
             "-Wframe-larger-than=768"))))
         ((and (s/contains path "ampk_ops_text") (not (equal opt "-O0"))) (list "-Wframe-larger-than=3072"))
-        (t nil))))
+        (t (a64/run-defines path)))))
 
   ;; Parse decimal non-negative integer from s, returning -1 on empty or non-digit input.
   (def- parse-su-int ((s str) (i i64) (acc i64)) -> i64
@@ -473,7 +473,7 @@
       (let* ((s-path (cat dir (cat "/x64-" (cat (sh/basename cc) (cat opt (cat "-" (cat (sh/basename (car (car us)))
           ".s")))))))
              (tgt (if (s/contains (sh/basename cc) "clang") (list "--target=x86_64-linux-gnu" "-nostdlibinc") nil))
-             (c (a64/to-asm cc (append (base-flags) (append tgt (list "-march=x86-64-v3" opt))) (car (car us)) s-path))
+             (c (a64/to-asm cc (append (base-flags) (append tgt (a64/run-defines (car (car us))) (list "-march=x86-64-v3" opt))) (car (car us)) s-path))
              (n (if (fx= (at c 0) 0) (ka/count-x64-fma (s/split-lines (read-file s-path))) 0))
              (bad (or (not (fx= (at c 0) 0)) (fx> n 0))))
         (if bad

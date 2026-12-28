@@ -1,49 +1,161 @@
 ;;; tests/ml_mobile/runtime/rt_vision_diff.aln -- Pure-Alien Wave 6 vision single-op differential tester.
-;;; Executes all 8 vision op families
-;;; through the white-box mini_env bridge against ref_vision.aln vectors.
+;;; Executes all 8 vision op families through the white-box mini_env bridge against ref_vision.aln vectors.
 
 (module rt_vision_diff
   (import rt_ffi_common :as fc)
   (import rt_mini_diff :as md)
-  (import ml_mobile.ampk_defs :as ad)
-  (import ml_mobile.ref_vision :as rv)
   (export cmd-diff-ops)
 
   (extern-c c-exec-image "ampk_exec_image_encode" ((m c-ptr)) -> i32)
-  (extern-c c-vis-resize-raw "ampk_vis_resize"
-            ((arch u32) (s u32) (ws c-ptr) (ws-sz u64) (row c-ptr) (ctx c-ptr)
-             (w u32) (h u32) (out c-ptr)) -> i32)
+  (extern-c c-vis-ws-size "ampk_open_vis_ws" ((s i64)) -> i64)
+  (extern-c c-admit "ampk_vis_admit"
+            ((ready i64) (w i64) (h i64) (edge i64) (raw i64) (stride i64) (len i64) (gap i64) (cap i64)) -> i64)
+  (extern-c c-vis-step "ampk_vis_resize_step"
+            ((st c-ptr) (st-n i64) (ws c-ptr) (ws-n i64) (ring c-ptr) (ring-n i64) (src c-ptr) (src-n i64)
+             (out c-ptr) (out-n i64)) -> i64)
 
-  ;; Callback returning base + y * stride from 16-byte row context {base, stride}.
-  (def- vis-row-cb ((ctx int) (y i64) (scratch int)) -> int (!ffi)
-    (ffi-ptr-add (ffi-read-ptr ctx 0) (fx* y (ffi-read-i64 ctx 8))))
+  (extern-c c-vis-op "ampk_vis_op"
+            ((op c-ptr) (op-n i64) (meta c-ptr) (meta-n i64) (src c-ptr) (src-n i64)
+             (x c-ptr) (x-n i64) (cls c-ptr) (cls-n i64) (out c-ptr) (out-n i64)
+             (lut c-ptr) (lut-n i64) (sin i64) (sout i64)) -> i64)
 
-  ;; AMPK-RS1 workspace: x starts, x lengths, x and y coefficients, RGB ring, then one source row.
-  (def- vis-ws-size ((s i64)) -> i64
-    (let* ((km (rv/vis-kmax s)) (sk (fx* s km)) (axis (ad/align-up (fx* 4 s) 64)))
-      (fx+ (fx+ (fx* 2 axis) (ad/align-up (fx* 4 sk) 64))
-           (fx+ (ad/align-up (fx* 4 km) 64) (fx+ (ad/align-up (fx* 3 sk) 64) (fx* 3 4096))))))
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (advice i32)) -> i32)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
 
-  ;; Bounds-check and run ampk_vis_resize with Pure-Alien workspace and row callback.
-  (def- c-vis-resize ((arch i64) (s i64) (rgb int) (w i64) (h i64) (stride i64) (out int)) -> i64 (!ffi)
+  ;; Expected result, then the nine admission arguments: both sides of every limit, and the first failure when several
+  ;; apply. A 10 x 4 image with a 32-byte stride spans 126 bytes.
+  (def- admit-cases () -> (list (list i64))
+    '((0 1 10 4 4096 1 32 126 0 126) (1 0 0 0 1 1 0 0 -1 0) (2 1 0 4 4096 1 32 126 0 126) (2 1 10 0 4096 1 32 126 0 126)
+      (2 1 -1 4 4096 0 0 0 0 0) (2 1 4097 4 8192 0 0 0 0 0) (2 1 10 4097 8192 0 0 0 0 0) (0 1 4096 4096 4096 0 0 0 0 0)
+      (0 1 2048 2048 2048 0 0 0 0 0) (3 1 2049 1 2048 0 0 0 0 0) (3 1 1 2049 2048 1 0 0 0 0) (4 1 10 4 4096 1 29 126 0 126)
+      (0 1 10 4 4096 1 30 120 0 120) (4 1 10 4 4096 1 0 126 0 126) (4 1 10 4 4096 1 -32 126 0 126)
+      (0 1 1 1 4096 1 1048576 3 0 3) (4 1 1 1 4096 1 1048577 3 0 3) (5 1 10 4 4096 1 32 125 0 125)
+      (5 1 10 4 4096 1 32 -1 0 126) (6 1 10 4 4096 1 32 126 0 125) (6 1 10 4 4096 1 32 126 -1 126)
+      (0 1 10 4 4096 1 32 126 7 133) (6 1 10 4 4096 1 32 126 8 133) (6 1 10 4 4096 1 32 126 134 133)))
+
+  ;; Report every admission row whose result differs.
+  (def- check-admit ((cs (list (list i64))) (ok bool)) -> bool (!io !ffi)
+    (if (null cs)
+      ok
+      (let* ((c (car cs))
+             (got (c-admit (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c) (nth 7 c) (nth 8 c) (nth 9 c)))
+             (good (fx= got (car c))))
+        (if good nil (print-err (cat "[FAIL] vision admission: got " (str got) " want " (str (car c)))))
+        (check-admit (cdr cs) (and ok good)))))
+
+  ;; Feed one row per request until the leaf finishes (0) or fails (negative).
+  (def- feed-rows ((r i64) (st int) (ws int) (wsz i64) (rgb int) (w i64) (stride i64) (out int) (out-n i64)) -> i64 (!ffi)
+    (if (fx<= r 0)
+      r
+      (feed-rows (c-vis-step st 64 ws wsz ws wsz (ffi-ptr-add rgb (fx* (fx- r 1) stride)) (fx* 3 w) out out-n)
+                 st ws wsz rgb w stride out out-n)))
+
+  ;; Zero the 64-byte state and set its geometry. stride = 0 selects one row per request.
+  (def- init-state ((st int) (arch i64) (s i64) (w i64) (h i64) (stride i64)) -> i64 (!ffi)
+    (ffi-memset st 0 64)
+    (md/wr-u32 st 0 arch)
+    (md/wr-u32 st 4 s)
+    (md/wr-u32 st 8 w)
+    (md/wr-u32 st 12 h)
+    (md/wr-u32 st 16 stride))
+
+  ;; Supply the same live storage while varying the lengths that the raw dispatch sees.
+  (def- call-vis-op ((o int) (a int) (cls int) (out int) (on i64) (an i64) (src int) (in-n i64)
+                     (cls-n i64) (out-n i64) (sin i64) (sout i64)) -> i64 !ffi
+    (c-vis-op o on a an src in-n src 8 cls cls-n out out-n 0 0 sin sout))
+
+  ;; Reset the scratch state before exercising one malformed request.
+  (def- bad-resize ((st int) (st0 int) (st-n i64) (ws int) (wn i64) (rn i64)
+                   (src int) (in-n i64) (out int) (out-n i64) (stride i64)) -> bool !ffi
+    (init-state st 7 2 2 2 stride)
+    (= (c-vis-step st0 st-n ws wn ws rn src in-n out out-n) -8))
+
+  ;; Each invalid resize request starts with fresh state and must leave the output sentinel alone.
+  (def- resize-boundaries ((st int) (ws int) (sz i64) (src int) (out int)) -> bool (!ffi)
+    (ffi-memset out 165 12)
+    (and (bad-resize st 0 64 ws sz sz src 12 out 12 6)
+         (bad-resize st st 63 ws sz sz src 12 out 12 6)
+         (bad-resize st st 64 0 sz sz src 12 out 12 6)
+         (bad-resize st st 64 ws sz (fx- sz 1) src 12 out 12 6)
+         (bad-resize st st 64 ws (fx- sz 1) (fx- sz 1) src 12 out 12 6)
+         (bad-resize st st 64 ws sz sz 0 12 out 12 6)
+         (bad-resize st st 64 ws sz sz src 12 0 12 6)
+         (bad-resize st st 64 ws sz sz src 11 out 12 6)
+         (bad-resize st st 64 ws sz sz src 12 out 11 6)
+         (bad-resize st st 64 ws sz sz src 12 out 0 6)
+         (bad-resize st st 64 ws sz sz src 12 out -1 6)
+         ;; The same short output in row-callback mode is refused before it asks for a row, and also on resumption.
+         (bad-resize st st 64 ws sz sz src 0 out 11 0)
+         (progn (init-state st 7 2 2 2 0) (= (c-vis-step st 64 ws sz ws sz src 0 out 12) 1))
+         (= (c-vis-step st 64 ws sz ws sz src 6 out 11) -8)
+         (bad-resize st st 64 ws sz sz src 12 out 12 -1)
+         (bad-resize st st 64 ws sz sz src 12 out 12 5)
+         (= (ffi-read-u8 out 0) 165)
+         (= (ffi-read-u8 out 11) 165)))
+
+  ;; Validate the raw PLAN dispatch with deliberately short, strided and null byte spans.
+  (def- op-boundaries ((o int) (a int) (buf int) (out int)) -> bool (!ffi)
+    (ffi-memset o 0 64)
+    (ffi-memset a 0 100)
+    (md/wr-u32 a 44 5)
+    (md/wr-u32 a 88 2)
+    (md/wr-u32 o 0 32)
+    (md/wr-u32 o 32 2)
+    (ffi-memset buf 0 64)
+    (ffi-memset out 165 64)
+    (and (= (call-vis-op o a buf out 63 100 buf 40 20 15 20 20) 8)
+         (= (call-vis-op o a buf out 64 99 buf 40 20 15 20 20) 8)
+         (= (call-vis-op o a buf out 64 100 buf 40 19 15 20 20) 8)
+         (= (call-vis-op o a buf out 64 100 buf 39 20 15 20 20) 8)
+         (= (call-vis-op o a buf out 64 100 buf 40 20 14 20 20) 8)
+         (= (call-vis-op o a buf out 64 100 buf 40 20 15 -20 20) 8)
+         (= (call-vis-op o a buf out 64 100 buf 40 20 15 20 -20) 8)
+         (= (call-vis-op o a buf out 64 100 buf 41 20 15 21 20) 8)
+         (= (call-vis-op o a buf out 64 100 buf 40 20 16 20 21) 8)
+         (= (call-vis-op o a buf out 64 100 0 40 20 15 20 20) 8)
+         (= (ffi-read-u8 out 0) 165)
+         (= (call-vis-op o a buf out 64 100 buf 40 20 15 20 20) 0)
+         (progn (md/wr-u32 o 0 33) (= (call-vis-op o a buf out 64 100 buf 39 0 5 20 0) 1))
+         (= (call-vis-op o a buf out 64 100 buf 40 0 5 -4 0) 1)
+         (= (call-vis-op o a buf out 64 100 buf 40 0 5 20 0) 0)
+         (progn (md/wr-u32 o 32 0) (= (call-vis-op o a buf out 64 100 buf 19 0 5 0 0) 8))
+         (progn (md/wr-u32 o 0 34) (= (call-vis-op o a buf out 64 100 buf 31 0 8 0 0) 8))))
+
+  ;; Allocate only the small scratch spans needed by the raw ABI boundary cases.
+  (def- check-vision-boundaries () -> bool (!io !ffi)
+    (let* ((sz (c-vis-ws-size 2))
+           (ws (fc/xalloc sz)) (st (fc/xalloc 64)) (buf (fc/xalloc 64))
+           (out (fc/xalloc 64)) (a (fc/xalloc 100))
+           (ok (and (not (= ws 0)) (not (= st 0)) (not (= buf 0)) (not (= out 0)) (not (= a 0))
+                    (resize-boundaries st ws sz buf out) (op-boundaries st a buf out))))
+      (fc/xfree a) (fc/xfree out) (fc/xfree buf) (fc/xfree st) (fc/xfree ws)
+      (if ok t (progn (print-err "[FAIL] vision raw ABI boundaries") nil))))
+
+  ;; Resize from the strided image, then again row by row. Both must succeed and write the same bytes. A workspace
+  ;; one byte short must be refused.
+  (def- c-vis-resize ((arch i64) (s i64) (rgb int) (w i64) (h i64) (stride i64) (out int)) -> i64 (!io !ffi)
     (if (or (= rgb 0) (= out 0) (fx<= s 0) (fx> s 4096) (fx<= w 0) (fx<= h 0)
             (fx> w 4096) (fx> h 4096) (fx< stride (fx* 3 w)) (fx> stride 1048576))
       (md/k-err-arg)
-      (let ((wsz (vis-ws-size s)))
+      (let ((wsz (c-vis-ws-size s)))
         (if (<= wsz 0)
           (md/k-err-arg)
-          (let ((ws (fc/xalloc wsz)) (ctx (fc/xalloc 16)))
-            (if (or (= ws 0) (= ctx 0))
-              (progn (fc/xfree ctx) (fc/xfree ws) 3)
+          (let* ((n (fx* 3 (fx* s s))) (ws (fc/xalloc wsz)) (st (fc/xalloc 64)) (rows (fc/xalloc n)))
+            (if (or (= ws 0) (= st 0) (= rows 0))
+              (progn (fc/xfree rows) (fc/xfree st) (fc/xfree ws) 3)
               (progn
-                (ffi-write-ptr ctx 0 rgb)
-                (ffi-write-i64 ctx 8 stride)
-                (let ((rc (c-vis-resize-raw arch s ws wsz
-                                            (ffi-callback vis-row-cb ((ctx c-ptr) (y u32) (scratch c-ptr)) -> c-ptr)
-                                            ctx w h out)))
-                  (fc/xfree ctx)
+                (init-state st arch s w h 0)
+                (let* ((short (c-vis-step st 64 ws (fx- wsz 1) ws (fx- wsz 1) rgb 0 rows n))
+                       (_ (init-state st arch s w h 0))
+                       (r1 (feed-rows (c-vis-step st 64 ws wsz ws wsz rgb 0 rows n) st ws wsz rgb w stride rows n))
+                       (_2 (init-state st arch s w h stride))
+                       (r2 (c-vis-step st 64 ws wsz ws wsz rgb (fx+ (fx* stride (fx- h 1)) (fx* 3 w)) out n))
+                       (ok (and (fx= short -8) (fx= r1 0) (fx= r2 0) (md/check-u8-exact "RESIZE rows" rows out n))))
+                  (fc/xfree rows)
+                  (fc/xfree st)
                   (fc/xfree ws)
-                  rc))))))))
+                  (if ok 0 (md/k-err-arg))))))))))
 
   ;; Pack one PLAN op record in Pure Alien and execute it via image_encode.
   (def- c-vis-exec-op ((e int) (op i64) (fl i64) (n-ops i64) (vs int) (ints int) (f0-bits i64)) -> i64 (!ffi)
@@ -480,6 +592,145 @@
                 (fc/xfree want)
                 ok)))))))
 
+  ;; Rows of the largest strided view: at 512 KiB apart they span 2 GiB, so the input and output fill a 4 GiB region.
+  (def- sparse-rows () -> i64 4096)
+  ;; Byte stride of the sparse views.
+  (def- sparse-stride () -> i64 524288)
+  ;; Floats in each sparse row: one vector group and one scalar tail.
+  (def- sparse-emb () -> i64 5)
+
+  ;; Store k + j in the floats j.. of row k (check = nil), or require them there.
+  (def- sparse-row ((p int) (k i64) (j i64) (check bool)) -> bool !ffi
+    (if (fx>= j (sparse-emb)) t
+      (let ((v (f64 (fx+ k j))) (off (fx* 4 j)))
+        (and (if check (f64= (ffi-read-f32 p off) v) (progn (ffi-write-f32 p off v) t))
+             (sparse-row p k (fx+ j 1) check)))))
+
+  ;; Visit rows i..n-1 of a sparse view whose row i holds the values of logical row i + bias.
+  (def- sparse-rows-loop ((p int) (i i64) (n i64) (bias i64) (check bool)) -> bool !ffi
+    (or (fx>= i n)
+        (and (sparse-row (ffi-ptr-add p (fx* i (sparse-stride))) (fx+ i bias) 0 check)
+             (sparse-rows-loop p (fx+ i 1) n bias check))))
+
+  ;; Run one op over views v0, v1 and, for CLS_PREPEND, v2.
+  (def- sparse-op ((e int) (vs int) (ints int) (op i64) (v0 i64) (v1 i64) (v2 i64) (i0 i64)) -> i64 !ffi
+    (md/write-u32-3 vs v0 v1 v2)
+    (md/write-u32-6 ints i0 0 0 0 0 0)
+    (c-vis-exec-op e op 0 (if (fx= op (op-cls-prepend)) 3 2) vs ints 0))
+
+  ;; Give MEMPLAN buffer id the byte range [off, off + n) of the static region.
+  (def- place-buf ((e int) (id i64) (off i64) (n i64)) -> i64 !ffi
+    (let ((b (ffi-ptr-add (ffi-read-ptr (md/mini-model e) 2136) (fx+ 16 (fx* 32 id)))))
+      (ffi-write-i64 b 8 off)
+      (ffi-write-i64 b 16 n)
+      0))
+
+  ;; IMAGE_NORM of a 2 x 2 white-over-black image into a view with 2 GiB behind it. SigLIP maps the ends to 1 and -1.
+  (def- sparse-norm-ok ((e int) (vs int) (ints int) (lo int) (hi int) (vi i64) (vo i64)) -> bool !ffi
+    (ffi-memset hi 255 6)
+    (ffi-memset (ffi-ptr-add hi 6) 0 6)
+    (and (fx= (sparse-op e vs ints (op-image-norm) vi vo 0 0) 0)
+         (sparse-plane-ok lo 0)))
+
+  ;; Each output plane holds two white pixels, then two black ones.
+  (def- sparse-plane-ok ((p int) (i i64)) -> bool !ffi
+    (or (fx>= i 12)
+        (and (fx= (ffi-read-u32 p (fx* 4 i)) (if (fx< (fxand i 3) 2) 1065353216 3212836864))
+             (sparse-plane-ok p (fx+ i 1)))))
+
+  ;; Run the memory ops over the 4 GiB region at r2. Rows of small integers keep every sum and quotient exact.
+  (def- sparse-ops-ok ((e int) (vs int) (ints int) (pp int) (r2 int)) -> bool (!ffi)
+    (let* ((n (sparse-rows)) (st (sparse-stride)) (rb (fx* 4 (sparse-emb))) (half (fx* n st)) (hi (ffi-ptr-add r2 half))
+           (_ (vis-init e 7 2 1 (sparse-emb) n 1 32 (sparse-emb)))
+           (b0 (md/mini-add-buf e 64 0)) (b1 (md/mini-add-buf e 64 0))
+           (tc (md/mini-add-ten e (md/k-dt-f32) (sparse-emb) 1 rb pp)))
+      (ffi-write-ptr (md/mini-model e) 2144 r2)
+      (place-buf e b0 0 half)
+      (place-buf e b1 half half)
+      (sparse-row (ffi-read-ptr pp 0) 0 0 nil)
+      (sparse-rows-loop r2 0 (fx- n 1) 1 nil)
+      (let ((v0 (md/mini-add-view e b0 (fx- n 1) st rb)) (vt (md/tview e tc 1 rb)) (v1 (md/mini-add-view e b1 n st rb)))
+        (and (fx>= v0 0) (fx>= vt 0) (fx>= v1 0)
+             ;; Row n of the output ends exactly at its buffer. One byte less must be refused before any write.
+             (progn (place-buf e b1 half (fx+ (fx* (fx- n 1) st) (fx- rb 1)))
+                    (fx= (sparse-op e vs ints (op-cls-prepend) v0 vt v1 (fx- n 1)) 8))
+             (fx= (ffi-read-u32 hi 4) 0)
+             (progn (place-buf e b1 half (fx+ (fx* (fx- n 1) st) rb))
+                    (fx= (sparse-op e vs ints (op-cls-prepend) v0 vt v1 (fx- n 1)) 0))
+             (sparse-rows-loop hi 0 n 0 t)
+             (progn (place-buf e b1 half half)
+                    (fx= (sparse-op e vs ints (op-cls-prepend) v0 vt v1 (fx- n 1)) 0))
+             ;; The mean of k + j over k = 0..4095 is 2047.5 + j.
+             (fx= (sparse-op e vs ints (op-pool) v1 v0 0 1) 0)
+             (f64= (ffi-read-f32 r2 0) 2047.5) (f64= (ffi-read-f32 r2 12) 2050.5) (f64= (ffi-read-f32 r2 16) 2051.5)
+             (fx= (sparse-op e vs ints (op-pool) v1 v0 0 0) 0)
+             (sparse-row r2 0 0 t)
+             (progn (ffi-memset hi 0 rb) (ffi-write-f32 hi 0 3.0) (ffi-write-f32 hi 16 4.0)
+                    (fx= (sparse-op e vs ints (op-l2-norm) v1 v0 0 (sparse-emb)) 0))
+             (fx= (ffi-read-u32 r2 0) 1058642330) (fx= (ffi-read-u32 r2 16) 1061997773)
+             (sparse-norm-ok e vs ints r2 hi v1 v0)))))
+
+  ;; Opcode, int argument 0, the bytes that one op reads and writes for a 1 x 1 image, two patches and five floats, then
+  ;; its result when the input view or the output view overruns: 8 from the dispatcher, 1 from a kernel's own check.
+  (def- offset-cases () -> (list (list i64))
+    '((30 0 3 12 1 1) (32 1 20 40 8 8) (33 0 20 20 8 8) (33 1 40 20 1 1) (34 5 20 20 8 1)))
+
+  ;; True when bytes i..n-1 at p still hold the 0xA5 sentinel.
+  (def- sentinel-ok ((p int) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i n) (and (fx= (ffi-read-u8 p i) 165) (sentinel-ok p (fx+ i 1) n))))
+
+  ;; Add a view of the 64-byte buffer b that starts off bytes in and returns its id.
+  (def- offset-view ((e int) (b i64) (off i64)) -> i64 !ffi
+    (let ((v (md/mini-add-view e b 2 20 20)))
+      (ffi-write-i64 (ffi-ptr-add (ffi-read-ptr (md/mini-model e) 2128) (fx+ 32 (fx* 32 v))) 8 off)
+      v))
+
+  ;; Run case c with its input and output views at byte offsets oi and oo, and require result want. A refused call must
+  ;; leave every byte of the output buffer and of the buffer after it alone. A good one writes only [oo, oo + need).
+  (def- offset-op-ok ((e int) (vs int) (ints int) (pp int) (c (list i64)) (oi i64) (oo i64) (want i64)) -> bool (!io !ffi)
+    (vis-init e 7 1 1 5 2 1 32 5)
+    (let* ((op (car c)) (need (nth 3 c)) (cls (fx= op (op-cls-prepend)))
+           (bi (md/mini-add-buf e 64 pp)) (src (ffi-read-ptr pp 0))
+           (bo (md/mini-add-buf e 64 pp)) (out (ffi-read-ptr pp 0)) (_ (md/mini-add-buf e 64 0))
+           (tc (md/mini-add-ten e (md/k-dt-f32) 5 1 20 0))
+           (vi (offset-view e bi oi)) (vo (offset-view e bo oo)) (vt (md/tview e tc 1 20)))
+      (md/fill-bytes src 63 64)
+      (let* ((rc (sparse-op e vs ints op vi (if cls vt vo) (if cls vo 0) (nth 1 c)))
+             (ok (and (fx= rc want)
+                      (if (fx= want 0)
+                        (and (sentinel-ok out 0 oo) (not (sentinel-ok out oo (fx+ oo need)))
+                             (sentinel-ok out (fx+ oo need) 128))
+                        (sentinel-ok out 0 128)))))
+        (if ok nil
+          (print-err (cat "[FAIL] vision view offset: op " (str op) " at " (str oi) "/" (str oo) " rc=" (str rc) " want="
+                          (str want) (if (sentinel-ok out 0 128) "" ", output written"))))
+        ok)))
+
+  ;; Views may start inside their buffers. Each op must accept the last offset that fits and refuse the next element.
+  (def- check-view-offsets ((cs (list (list i64))) (e int) (vs int) (ints int) (pp int) (ok bool)) -> bool (!io !ffi)
+    (if (null cs)
+      (progn (if ok (print "[PASS] vision view offsets: 5 ops fit at the end of a buffer, 10 overruns fail and write nothing") nil)
+             ok)
+      (let* ((c (car cs)) (oi (fx- 64 (nth 2 c))) (oo (fx- 64 (nth 3 c)))
+             (fits (offset-op-ok e vs ints pp c oi oo 0))
+             (in-ok (offset-op-ok e vs ints pp c (fx+ oi (if (fx= (car c) (op-image-norm)) 1 4)) oo (nth 4 c)))
+             (out-ok (offset-op-ok e vs ints pp c oi (fx+ oo 4) (nth 5 c))))
+        (check-view-offsets (cdr cs) e vs ints pp (and ok fits in-ok out-ok)))))
+
+  ;; Map the largest region a validated package may have. Only the pages of the 8191 rows are ever touched.
+  (def- check-sparse-region ((e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (let* ((n (fx* 2 (fx* (sparse-rows) (sparse-stride)))) (mac (fc/is-darwin-p))
+           ;; MAP_PRIVATE | MAP_ANON | MAP_NORESERVE.
+           (p (c-mmap 0 n 3 (if mac 4162 16418) -1 0)))
+      (if (or (= p 0) (= p -1) (= p 18446744073709551615))
+        (progn (print-err "[FAIL] vision sparse region: mmap of 4 GiB failed") nil)
+        ;; MADV_NOHUGEPAGE: with 2 MiB pages each touched row would commit four rows' worth of zeros.
+        (let* ((_ (if mac 0 (c-madvise p n 15))) (ok (sparse-ops-ok e vs ints pp p)) (rc (c-munmap p n)))
+          (if (and ok (fx= rc 0))
+            (progn (print (cat "[PASS] vision sparse region: CLS_PREPEND, POOL, L2_NORM and IMAGE_NORM over "
+                               (str (sparse-rows)) " rows " (str (sparse-stride)) " B apart in " (str n) " B")) t)
+            (progn (print-err "[FAIL] vision sparse region: an op over a view above 1 GiB differs") nil))))))
+
   ;; Dispatch one named vision differential op case.
   (def- dispatch-vision-op ((op str) (buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
     (cond
@@ -541,6 +792,9 @@
                         (progn (print-err "[FAIL] mini_env Pure-Alien builder selftest failed") 1))
                        ((or (not (equal hdr "COUNT")) (not (md/ok-p okp)) (fx<= cnt 0))
                         (progn (print-err "[FAIL] vision diff-ops invalid COUNT header") 1))
+                       ((not (and (check-admit (admit-cases) t) (check-vision-boundaries)
+                                  (check-view-offsets (offset-cases) env vs ints pp t)
+                                  (check-sparse-region env vs ints pp))) 1)
                        ((run-cases-loop 0 cnt buf blen cur okp env vs ints pp)
                         (progn (print (bytes-concat (list "[PASS] vision diff-ops: " (str cnt) " cases bit-exact with ref_vision.aln"))) 0))
                        (t 1))))))

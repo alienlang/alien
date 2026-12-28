@@ -1411,7 +1411,7 @@ Typed Alien-S `.als` files under `ext/ml_mobile/`:
   measures the tokenizer footprint and checks the shared argument guard against the shipped view leaf.
 - Floating-point and SIMD leaves (6): [`ampk_sample_s.als`](../ext/ml_mobile/ampk_sample_s.als) selects tokens,
   [`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als) handles scalar-tier kernels,
-  [`ampk_vision_e10_s.als`](../ext/ml_mobile/leaves/ampk_vision_e10_s.als) processes images and pools embeddings,
+  [`ampk_ops_vision_s.als`](../ext/ml_mobile/ampk_ops_vision_s.als) processes images and pools embeddings,
   [`ampk_math_e10_s.als`](../ext/ml_mobile/ampk_math_e10_s.als) supplies binary32 math for inference and Metal parity checks.
   Speech and voice activity detection run in [`ampk_ops_speech_s.als`](../ext/ml_mobile/ampk_ops_speech_s.als).
   [`ampk_whisper_s.als`](../ext/ml_mobile/ampk_whisper_s.als) handles Whisper META, grammar and timestamp masks.

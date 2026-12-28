@@ -140,7 +140,6 @@
     (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
-          "ext/ml_mobile/ampk_ops_vision.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
           "ext/ml_mobile/ampk_metal_meta.c")))
 
@@ -202,13 +201,14 @@
 (def- dbm-alien-s-spec ((wd str) (stem str) (src str)) -> any !exec
   (alien-s-leaf-job (cat "db_mobile " stem ".o build") src (sh/path-join wd (cat stem ".o"))))
 
-;; Compile job for one freestanding Typed Alien-S ml_mobile leaf object (shared across sanitizer tiers).
+;; Compile job for one freestanding Typed Alien-S ml_mobile leaf object (shared across sanitizer tiers). An empty qdef
+;; selects a standalone .als.
 (def- mlm-fs-leaf-spec ((wd str) (label str) (src str) (qdef str) (out-name str)) -> any !exec
   (vec label
        (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                      "--visibility" "hidden" "--out" (sh/path-join wd out-name))
                (if (equal qdef "") (list "--file" src) (list "--src" src "--quoted-def" qdef))
-               (cond ((equal src "ext/ml_mobile/ampk_whisper_s.als") (list "--optimize-size" "--allow-fp-simd"))
+               (cond ((member (sh/basename src) (list "ampk_whisper_s.als" "ampk_ops_vision_s.als")) (list "--optimize-size" "--allow-fp-simd"))
                      ((or (equal qdef (mlm-validator-defs))
                           (equal src "ext/ml_mobile/leaves/ampk_view_leaf_s.als")
                           (equal src "ext/ml_mobile/ampk_xxh64_e11_s.als")) (list "--optimize-size"))
@@ -219,23 +219,23 @@
 (def- mlm-fp-jobs ((wd str) (host str) (names (list str))) -> (list any) (!exec !fs-ro)
   (if (null names) nil
     (let* ((name (car names))
-           (src (cond ((or (equal name "sample") (equal name "scalar"))
-                       (cat "ext/ml_mobile/ampk_" name "_s.als"))
-                      ((equal name "speech") "ext/ml_mobile/ampk_ops_speech_s.als")
-                      ((equal name "vision") "ext/ml_mobile/leaves/ampk_vision_e10_s.als")
-                      (t "ext/ml_mobile/ampk_math_e10_s.als")))
+           (source (cond
+                     ((equal name "speech") "ext/ml_mobile/ampk_ops_speech_s.als")
+                     ((equal name "math") "ext/ml_mobile/ampk_math_e10_s.als")
+                     (t "ext/ml_mobile/ampk_sample_s.als")))
            (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
                          ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))
            (out (sh/path-join wd (cat "mlm_fp_" name ".o")))
-           (args (cond
-                   ((equal name "scalar")
-                    (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln"
-                                  (car target) out) (cdr target)))
-                   (t (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
-                                    "--file" src
-                                    "--out-obj" out "--target") target))))
+           (args (if (equal name "scalar")
+                   (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln"
+                                 (car target) out) (cdr target))
+                   (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir" "--file")
+                           (list source "--out-obj" out "--target") target)))
            (job (vec (cat "ml_mobile " name " FP/SIMD build") args nil nil 300)))
-      (cons job (mlm-fp-jobs wd host (cdr names))))))
+      (cons (if (equal name "vision")
+              (mlm-fs-leaf-spec wd "ml_mobile vision ops" "ext/ml_mobile/ampk_ops_vision_s.als" "" "mlm_fp_vision.o")
+              job)
+            (mlm-fp-jobs wd host (cdr names))))))
 
 ;; Include only the FP leaves required by each harness.
 (def- mlm-fp-objs ((wd str) (names (list str))) -> (list str)

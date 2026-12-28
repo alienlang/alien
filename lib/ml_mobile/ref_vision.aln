@@ -1,7 +1,7 @@
 ;;; lib/ml_mobile/ref_vision.aln -- Normative pure-Alien bit-exact reference for AMPK vision preprocessing and ops
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.2, 5.5, 5.6, 6.1, 7.2 and 9.4).
 ;;;
-;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/include/ampk_vision_abi.h and ext/ml_mobile/ampk_ops_vision.c
+;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/ampk_ops_vision_s.als
 ;;; bit for bit: the AMPK-RS1 integer bicubic resize and centre crop into RGB_IN, IMAGE_NORM, PATCH_EMBED,
 ;;; CLS_PREPEND, POOL (class token, mean, attention probe), L2_NORM, the GELU variants with the executor's check
 ;;; points, LAYERNORM, and an interpreter that runs a package's IMAGE_ENCODE program on these references (with the
@@ -19,7 +19,7 @@
           ref-resize ref-image-norm ref-patch-embed ref-cls-prepend ref-pool-mean ref-l2-norm
           ref-gelu-row ref-layernorm ref-matmul-f32 ref-image-encode ref-image-embed)
 
-  ;; ---- Pinned normalization constants (ampk_vision_abi.h) ----
+  ;; ---- Pinned normalization constants (ampk_ops_vision_s.als) ----
   ;; Mean of channel c for architecture arch (8 = CLIP, otherwise SigLIP).
   (def norm-mean ((arch i64) (c i64)) -> f64 (norm-c arch c 1056342330 1055549534 1053884671))
   ;; Standard deviation of channel c for architecture arch.
@@ -29,10 +29,10 @@
     (rn/f32-from-bits (if (fx= arch 8) (cond ((fx= c 0) b0) ((fx= c 1) b1) (t b2)) 1056964608)))
 
   ;; ---- AMPK-RS1 fixed-point resize ----
-  ;; Largest tap count of one output sample for image_size s (ampk_vis_kmax).
+  ;; Largest tap count of one output sample for image_size s (vi_resize_open).
   (def vis-kmax ((s i64)) -> i64
     (if (fx<= s 0) 5 (let ((k (fx+ (fx/ 16384 s) 1))) (if (fx< k 5) 5 k))))
-  ;; Full resize target and crop origin (W H x0 y0) of a w x h image (ampk_vis_geometry).
+  ;; Full resize target and crop origin (W H x0 y0) of a w x h image (vi_resize_open).
   (def vis-geometry ((arch i64) (s i64) (w i64) (h i64)) -> (list i64)
     (if (or (fx<= s 0) (fx<= w 0) (fx<= h 0))
       (list 0 0 0 0)
