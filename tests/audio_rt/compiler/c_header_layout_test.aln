@@ -1,6 +1,6 @@
 ;;; Compile and inspect the same ELF objects that are passed to the linker.
 ;;; Run with build/alien-run --lib-dir lib --lib-dir tests/audio_rt
-;;; tests/audio_rt/compiler/c_header_layout_test.aln. CC selects the compiler (default cc).
+;;; tests/audio_rt/compiler/c_header_layout_test.aln. CC selects the compiler. Without it, both GCC and Clang are checked.
 
 (import bridges.c_header_layout :as layout)
 (import audio_rt_host_helpers :as chl-host)
@@ -115,7 +115,18 @@
     (chl-reject (xa-try (lambda () (layout/assert-bitfield object "ide_task_request_s" "data_phase" 0 "0-15" "int")))
                 "C field ide_task_request_s.data_phase is an ordinary field")
     (chl-reject (xa-try (lambda () (layout/assert-struct-size object "__dirstream" 4)))
-                "incomplete C record __dirstream")))
+                "incomplete C record __dirstream")
+    (chl-check-unnamed object)))
+
+;; Pin an untagged record through its typedef, a typedef chain, and an enumeration constant that is also a macro.
+(def- chl-check-unnamed (object) -> bool !try
+  (layout/assert-struct-size object "__fsid_t" 8)
+  (layout/assert-field-type object "__fsid_t" "__val" "int[2]")
+  (chl-reject (xa-try (lambda () (layout/assert-struct-size object "__fsid_t" 4))) "size of __fsid_t expected 4, got 8")
+  (chl-assert-equal "type behind __loff_t" (layout/typedef-type object "__loff_t") "long")
+  (chl-reject (xa-try (lambda () (layout/typedef-type object "missing_t"))) "missing C typedef missing_t")
+  (chl-assert-equal "value of DT_REG" (layout/enumerator-value object "DT_REG") 8)
+  (chl-assert-equal "value of a missing constant" (layout/enumerator-value object "DT_MISSING") nil))
 
 ;; A packed field crossing bit 32 has a legacy DW_AT_bit_offset of -1 on little-endian hosts.
 (def- chl-check-packed-bitfield ((cc str) (dir str) (producer str)) -> bool !exec
@@ -139,6 +150,65 @@
     (let ((object (layout/read-layouts pair)))
       (chl-reject (xa-try (lambda () (layout/assert-struct-size object "union ide_reg_valid_s" 4)))
                   "ambiguous C record union ide_reg_valid_s"))))
+
+;; Compile C text from standard input with debug info that keeps every declaration.
+(def- chl-compile-text ((cc str) (obj str) (source str)) -> str !exec
+  (let ((r (chl-sh/exec-cmd (list cc "-g" "-O0" "-fno-eliminate-unused-debug-types" "-x" "c" "-c" "-" "-o" obj) source)))
+    (if (fx= (at r 0) 0) obj (error (cat cc " failed for " obj "\n" (at r 2))))))
+
+;; Declarations inside functions and blocks must not answer for the file scope, whatever order they come in.
+(def- chl-check-scopes ((cc str) (dir str)) -> bool (!exec !try)
+  (let ((object (layout/read-layouts (chl-compile-text cc (chl-sh/path-join dir "scopes.o")
+                  (cat "int before(void) { enum { SH_VAL = 2 }; typedef long scoped_t; scoped_t x = SH_VAL; return (int)x; }\n"
+                       "enum { SH_VAL = 1 };\n"
+                       "typedef int scoped_t;\n"
+                       "struct shape { int a; };\n"
+                       "struct other { long a, b; };\n"
+                       "int after(int n) {\n"
+                       "  { enum { SH_VAL = 3, LOCAL_VAL = 4 }; typedef char scoped_t; typedef short local_t;\n"
+                       "    typedef struct other shape; shape s = {0, 0}; scoped_t c = SH_VAL; local_t d = LOCAL_VAL; n += c + d + (int)s.a; }\n"
+                       "  return n + SH_VAL;\n"
+                       "}\n"
+                       "struct shape file_shape; struct other file_other; scoped_t file_value = SH_VAL;\n")))))
+    (chl-assert-equal "file-scope SH_VAL" (layout/enumerator-value object "SH_VAL") 1)
+    (chl-assert-equal "file-scope scoped_t" (layout/typedef-type object "scoped_t") "int")
+    (chl-assert-equal "function-local LOCAL_VAL" (layout/enumerator-value object "LOCAL_VAL") nil)
+    (chl-reject (xa-try (lambda () (layout/typedef-type object "local_t"))) "missing C typedef local_t")
+    (layout/assert-struct-size object "shape" 4)))
+
+;; Two units that declare one name differently must be reported, and so must a name that a tag and a typedef share.
+(def- chl-check-ambiguous ((cc str) (dir str)) -> bool (!exec !try)
+  (let* ((one (chl-compile-text cc (chl-sh/path-join dir "one.o") "enum { SH_VAL = 1, ONLY_ONE = 5 }; typedef int shared_t; shared_t one = SH_VAL;\n"))
+         (two (chl-compile-text cc (chl-sh/path-join dir "two.o") "enum { SH_VAL = 2 }; typedef long shared_t; shared_t two = SH_VAL;\n"))
+         (both (chl-sh/path-join dir "both.o"))
+         (clash (layout/read-layouts (chl-compile-text cc (chl-sh/path-join dir "clash.o")
+                  (cat "struct clash { int a; }; typedef struct { long a, b; } clash;\n"
+                       "struct named { int a; }; struct wide { long a, b, c; }; typedef const struct wide named;\n"
+                       "union both { int a; }; typedef struct wide both;\n"
+                       "typedef struct same { int a; } same; typedef same again;\n"
+                       "struct clash s1; clash t1; struct named s2; named t2; union both s3; both t3; same s4; again t4;\n")))))
+    (chl-run (list cc "-r" one two "-o" both) both)
+    (let ((object (layout/read-layouts both)))
+      (chl-reject (xa-try (lambda () (layout/enumerator-value object "SH_VAL"))) "ambiguous C enumerator SH_VAL")
+      (chl-reject (xa-try (lambda () (layout/typedef-type object "shared_t"))) "ambiguous C typedef shared_t")
+      (chl-assert-equal "ONLY_ONE of the first unit" (layout/enumerator-value object "ONLY_ONE") 5))
+    (chl-reject (xa-try (lambda () (layout/record-layout clash "clash"))) "ambiguous C record clash")
+    (chl-reject (xa-try (lambda () (layout/record-layout clash "named"))) "ambiguous C record named")
+    (chl-reject (xa-try (lambda () (layout/record-layout clash "both"))) "ambiguous C record both")
+    (layout/assert-struct-size clash "struct clash" 4)
+    (layout/assert-struct-size clash "typedef clash" 16)
+    (layout/assert-struct-size clash "typedef named" 24)
+    (layout/assert-struct-size clash "union both" 4)
+    (layout/assert-struct-size clash "same" 4)
+    (layout/assert-struct-size clash "again" 4)))
+
+;; A packed union keeps its size and its member types, so only its own alignment tells it from the normal one.
+(def- chl-check-alignment ((cc str) (dir str)) -> bool !exec
+  (let ((obj (chl-sh/path-join dir "align.o")) (body "{ char bytes[32]; long word; }"))
+    (chl-assert-equal "alignment of a union" (layout/type-alignment cc obj nil (cat "union " body)) 8)
+    (chl-assert-equal "alignment of a packed union" (layout/type-alignment cc obj nil (cat "union __attribute__((packed)) " body)) 1)
+    (chl-assert-equal "alignment of an aligned union"
+                      (layout/type-alignment cc obj nil (cat "union __attribute__((aligned(64))) " body)) 64)))
 
 ;; Pin real audio records, including a nested callback and an array of inline structs.
 (def- chl-check-audio ((cc str) (root str) (dir str)) -> i64 (!io !exec !try)
@@ -177,21 +247,39 @@
     (layout/assert-field-type rack "adsp_swap_rack" "slots" "struct adsp_swap_slot[2]")
     (chl-check-dwarf-fixtures cc dir)
     (chl-check-packed-bitfield cc dir producer)
+    (chl-check-scopes cc dir)
+    (chl-check-ambiguous cc dir)
+    (chl-check-alignment cc dir)
     (print (cat "c_header_layout self-test (" producer "): ALL PASSED"))
     0))
 
-;; Run the assertions with the selected compiler and isolate all generated files.
+;; The compilers to check: CC alone when it is set, or else GCC and Clang, each skipped by name when missing.
+(def- chl-compilers () -> (list str) (!io !exec !fs-ro)
+  (let ((requested (or (chl-sh/getenv "CC") "")))
+    (if (equal requested "") (append (chl-find-compiler "gcc") (chl-find-compiler "clang")) (list requested))))
+
+;; One compiler's path, or nothing with a note.
+(def- chl-find-compiler ((name str)) -> (list str) (!io !exec !fs-ro)
+  (let ((path (chl-sh/which name)))
+    (if (null path) (progn (print (cat "[SKIP] c_header_layout (" name "): " name " not found")) nil) (list path))))
+
+;; Run the assertions under each compiler, isolating all generated files.
+(def- chl-check-each ((compilers (list str)) (root str)) -> i64 (!io !exec !fs-ro !try)
+  (if (null compilers) 0
+    (progn
+      (chl-sh/with-temp-dir "c-header-layout"
+        (lambda ((dir str)) -> i64 (chl-check-audio (car compilers) root dir)))
+      (chl-check-each (cdr compilers) root))))
+
+;; Check the macro parser once, then everything else per compiler.
 (def- chl-check-suite () -> i64 (!io !exec !fs-ro !try)
-  (let* ((requested (chl-sh/getenv "CC"))
-         (cc (if (or (null requested) (equal requested "")) (chl-sh/which "cc") requested))
-         (root (chl-host/repo-root)))
+  (let ((compilers (chl-compilers)))
     (cond
-      ((null cc) (print "[SKIP] c_header_layout: cc not found") 0)
+      ((null compilers) (print "[SKIP] c_header_layout: no C compiler found") 0)
       ((null (chl-sh/which "readelf")) (print "[SKIP] c_header_layout: readelf not found") 0)
       (t
        (chl-test-macros)
-       (chl-sh/with-temp-dir "c-header-layout"
-         (lambda ((dir str)) -> i64 (chl-check-audio cc root dir)))))))
+       (chl-check-each compilers (chl-host/repo-root))))))
 
 ;; Re-read the compiled fixture in a child process with a different message locale.
 (def xa-cli-main () -> i64 (!io !exec !fs-ro !try)

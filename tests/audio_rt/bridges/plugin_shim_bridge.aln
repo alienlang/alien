@@ -1,8 +1,7 @@
 ;;; tests/audio_rt/bridges/plugin_shim_bridge.aln -- Pure-Alien bridge for plugin_shim_driver.aln.
 ;;; Built as a `--lib` object so its RT event-list callbacks, fault-injecting and
-;;; spy kernel wrappers, and paused-race pthread can run on foreign threads. The runner generates
-;;; only the public-header boundary: layout assertions, kernel-vtable macros, private
-;;; offsets, and the AUv3 static-inline lifecycle thunks.
+;;; spy kernel wrappers, and paused-race pthread can run on foreign threads. The unmodified kernel
+;;; vtables come from plugin_shim/clap_bundle_s.aln.
 
 (import bridges.leaf_abi :as abi)
 (import driver_common :only (memory-api pthread-api signed-u32 start-thread join-thread def-c-fixture))
@@ -15,7 +14,7 @@
 (abi/leaf ab-ld32-seq "ab_ld32_seq" ((p c-ptr)) -> i64)
 (abi/leaf ab-st32-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
 (abi/leaf ab-st32-seq "ab_st32_seq" ((p c-ptr) (v i64)) -> i64)
-(extern-c hdr-base-vt "ps_base_vt" ((k i32) (out c-ptr)) -> void)
+(extern-c base-vt "ps_base_vt" ((k i64) (out c-ptr)) -> i64)
 (abi/leaf c-w3-rp "adsp_w3_synth64_ring_push_n" ((s c-ptr) (e c-ptr) (n u32)) -> i32)
 (abi/leaf c-set-hook "adsp_clap_set_load_hook" ((p c-ptr) (fn c-ptr) (u c-ptr)) -> void)
 
@@ -89,18 +88,18 @@
 
 ;; Kernel vtables: 0 is the biquad, 1 is the synth, 2 is the synth with the
 ;; fault-injecting ring push at slot 15, and 3 is the synth with the spy ring push.
-;; Every call rebuilds all four from the header macros, so a caller can't mutate a
+;; Every call rebuilds all four from the linked tables, so a caller can't mutate a
 ;; later test's table. The spy words sit past the tables and keep their values.
 (def-c-fixture ps-vt "ps_vt" ((k i32)) c-ptr !ffi
   (let ((c (ctx)))
     (if (= c 0)
       0
       (progn
-        (hdr-base-vt 0 (+ c 16))
-        (hdr-base-vt 1 (+ c 160))
-        (hdr-base-vt 1 (+ c 304))
+        (base-vt 0 (+ c 16))
+        (base-vt 1 (+ c 160))
+        (base-vt 1 (+ c 304))
         (ffi-write-ptr c 424 (ffi-callback w3-fault-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
-        (hdr-base-vt 1 (+ c 448))
+        (base-vt 1 (+ c 448))
         (ffi-write-ptr c 568 (ffi-callback w3-spy-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
         (if (or (fx< k 0) (fx> k 3)) 0 (+ c (fx+ 16 (fx* k 144))))))))
 

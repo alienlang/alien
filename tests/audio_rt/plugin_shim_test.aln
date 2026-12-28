@@ -1,6 +1,7 @@
 ;;; tests/audio_rt/plugin_shim_test.aln -- effectful runner compiling and verifying Phase 3 Track A3
 ;;; industry plugin adapters & Windows WASAPI shim (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 4.2-4.4):
-;;;   1. Builds a real loadable `.so` CLAP v1.2 plugin wrapping W1 (`biquad8`), W3 (`synth64`), W5 (`freeverb`);
+;;;   1. Builds a real loadable `.so` CLAP v1.2 plugin (Typed Alien-S) wrapping W1 (`biquad8`), W3 (`synth64`), W5
+;;;      (`freeverb`), and checks every C layout, signature and constant the suite assumes against debug info;
 ;;;   2. Symbol-audits `adsp_auv3_render_c.o` (`nm -u`: zero ObjC/ARC/Swift/heap/locks/`__atomic_*` libcalls);
 ;;;   3. Runs the Alien driver (CLAP, atomic note batching, AUv3 render helper, WASAPI
 ;;;      mock COM harness, and plugin leaves with the CLAP copies beside them) under:
@@ -22,6 +23,7 @@
 (import audio_rt.kernels_w4 :as kw4)
 (import audio_rt.emit_c11 :as c11)
 (import audio_rt_host_helpers :only (find-root-at find-tool expose-i64-inlines compile-driver-object))
+(import plugin_shim.header_checks :as headers)
 (import plugin_shim.native_checks :as native)
 (import plugin_shim.web_checks :as web)
 
@@ -36,69 +38,6 @@
     (match (lw/lower-graph g2)
       ((res/Ok p) p)
       ((res/Err m) (error m)))))
-
-;; Generate the real loadable CLAP v1.2 `.so` plugin C source wrapping W1, W3, and W5.
-(def- clap-so-source () -> str
-  (cat
-    "#include <string.h>\n"
-    "#include \"adsp_abi.h\"\n"
-    "#include \"native/adsp_gate.h\"\n"
-    "#include \"clap/adsp_clap_adapter.h\"\n\n"
-    "ADSP_DECLARE_KERNEL(adsp_w1_biquad8);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w3_synth64);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w5_freeverb);\n\n"
-    "static const char *const k_fx_feats[] = {\"audio-effect\", NULL};\n"
-    "static const char *const k_syn_feats[] = {\"instrument\", \"synthesizer\", NULL};\n\n"
-    "static const struct adsp_param_desc k_w3_params[6] = {\n"
-    "  {128u, \"svf_g\", 0.01, 1.5, 0.25}, {129u, \"svf_k\", 0.1, 2.0, 0.8},\n"
-    "  {130u, \"atk\", 0.0001, 1.0, 0.01}, {131u, \"dec\", 0.0001, 1.0, 0.002},\n"
-    "  {132u, \"sus\", 0.0, 1.0, 0.7},     {133u, \"rel\", 0.0001, 1.0, 0.005}\n"
-    "};\n"
-    "static const struct adsp_note_map k_w3_notes = {64u, 0u, 1u, 64u, 0u, ADSP_PARAM_NONE, ADSP_PITCH_DT_NORM};\n"
-    "static const struct adsp_param_desc k_w5_params[6] = {\n"
-    "  {0u, \"room_size\", 0.0, 1.0, 0.5}, {1u, \"damping\", 0.0, 1.0, 0.5},\n"
-    "  {2u, \"wet_level\", 0.0, 1.0, 0.33}, {3u, \"dry_level\", 0.0, 1.0, 0.4},\n"
-    "  {4u, \"width\", 0.0, 1.0, 1.0}, {5u, \"freeze\", 0.0, 1.0, 0.0}\n"
-    "};\n"
-    "static const struct adsp_plugin_desc k_descs[3] = {\n"
-    "  {ADSP_ABI_VERSION_V1, \"org.alien.audio_rt.w1_biquad8\", \"W1 Biquad8\", 0u, NULL, NULL, 1u},\n"
-    "  {ADSP_ABI_VERSION_V1, \"org.alien.audio_rt.w3_synth64\", \"W3 Synth64\", 6u, k_w3_params, &k_w3_notes, 1u},\n"
-    "  {ADSP_ABI_VERSION_V1, \"org.alien.audio_rt.w5_freeverb\", \"W5 Freeverb\", 6u, k_w5_params, NULL, 1u}\n"
-    "};\n"
-    "static const clap_plugin_descriptor_t k_cdescs[3] = {\n"
-    "  {{1u, 2u, 0u}, \"org.alien.audio_rt.w1_biquad8\", \"W1 Biquad8\", \"Alien\", \"\", \"\", \"\", \"1.0\", \"EQ8\", k_fx_feats},\n"
-    "  {{1u, 2u, 0u}, \"org.alien.audio_rt.w3_synth64\", \"W3 Synth64\", \"Alien\", \"\", \"\", \"\", \"1.0\", \"Synth64\", k_syn_feats},\n"
-    "  {{1u, 2u, 0u}, \"org.alien.audio_rt.w5_freeverb\", \"W5 Freeverb\", \"Alien\", \"\", \"\", \"\", \"1.0\", \"Freeverb\", k_fx_feats}\n"
-    "};\n"
-    "static uint32_t fac_count(const clap_plugin_factory_t *f) { (void)f; return 3u; }\n"
-    "static const clap_plugin_descriptor_t *fac_desc(const clap_plugin_factory_t *f, uint32_t i) {\n"
-    "  (void)f; return (i < 3u) ? &k_cdescs[i] : NULL;\n"
-    "}\n"
-    "static const clap_plugin_t *fac_create(const clap_plugin_factory_t *f, const clap_host_t *h, const char *id) {\n"
-    "  (void)f; if (!id) return NULL;\n"
-    "  if (strcmp(id, k_cdescs[0].id) == 0) {\n"
-    "    struct adsp_kernel_vtable vt = ADSP_KERNEL_VTABLE(adsp_w1_biquad8);\n"
-    "    return adsp_clap_plugin_create(&vt, &k_descs[0], &k_cdescs[0], h, 500000000ull);\n"
-    "  }\n"
-    "  if (strcmp(id, k_cdescs[1].id) == 0) {\n"
-    "    struct adsp_kernel_vtable vt = ADSP_KERNEL_VTABLE(adsp_w3_synth64);\n"
-    "    return adsp_clap_plugin_create(&vt, &k_descs[1], &k_cdescs[1], h, 500000000ull);\n"
-    "  }\n"
-    "  if (strcmp(id, k_cdescs[2].id) == 0) {\n"
-    "    struct adsp_kernel_vtable vt = ADSP_KERNEL_VTABLE(adsp_w5_freeverb);\n"
-    "    return adsp_clap_plugin_create(&vt, &k_descs[2], &k_cdescs[2], h, 500000000ull);\n"
-    "  }\n"
-    "  return NULL;\n"
-    "}\n"
-    "static const clap_plugin_factory_t k_factory = {fac_count, fac_desc, fac_create};\n"
-    "static bool entry_init(const char *p) { (void)p; return true; }\n"
-    "static void entry_deinit(void) {}\n"
-    "static const void *entry_get_factory(const char *id) {\n"
-    "  return (id && strcmp(id, CLAP_PLUGIN_FACTORY_ID) == 0) ? &k_factory : NULL;\n"
-    "}\n"
-    "__attribute__((visibility(\"default\"))) const clap_plugin_entry_t clap_entry = {\n"
-    "  {1u, 2u, 0u}, entry_init, entry_deinit, entry_get_factory\n"
-    "};\n"))
 
 ;; Run the independent CLAP atomic lane on both existing sanitizer builds.
 (def- run-atomic-batch-suite ((tmp str) (iso-so str) (supp str)) -> i64 (!io !fs-ro !exec)
@@ -175,88 +114,6 @@
   (compile-driver-object root (sh/path-join root src) "" (sh/path-join tmp out)
                          (list "--lib-dir" (sh/path-join root "tests/audio_rt"))))
 
-;; The generated public-header boundary, compiled in every mode's clang invocation. It
-;; holds only what Alien can't spell against the C headers: _Static_assert layout and
-;; constant pins, the kernel-vtable macros, private AUv3 and WASAPI offsets, and the
-;; AUv3 static-inline lifecycle thunks.
-(def- header-boundary-source () -> str
-  (cat
-    "#define _POSIX_C_SOURCE 200809L\n"
-    "#include <dlfcn.h>\n"
-    "#include <pthread.h>\n"
-    "#include <stddef.h>\n"
-    "#include <stdint.h>\n"
-    "#include \"adsp_abi.h\"\n"
-    "#include \"native/adsp_gate.h\"\n"
-    "#include \"clap/adsp_clap_adapter.h\"\n"
-    "#include \"apple/adsp_auv3.h\"\n"
-    "#include \"windows/adsp_wasapi.h\"\n"
-    "ADSP_DECLARE_KERNEL(adsp_w1_biquad8);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w3_synth64);\n"
-    "const struct adsp_kernel_vtable *ps_vt(int32_t k);\n"
-    "#define OF(T, f, v) (offsetof(T, f) == (v))\n"
-    "_Static_assert(sizeof(void *) == 8 && sizeof(clap_event_note_t) == 40 &&\n"
-    "  sizeof(clap_event_param_value_t) == 56 && sizeof(clap_process_t) == 64 &&\n"
-    "  offsetof(clap_process_t, in_events) == 48 && sizeof(clap_audio_buffer_t) == 32 &&\n"
-    "  offsetof(clap_audio_buffer_t, constant_mask) == 24 && sizeof(clap_input_events_t) == 24 &&\n"
-    "  sizeof(clap_istream_t) == 16 && sizeof(clap_ostream_t) == 16 &&\n"
-    "  sizeof(clap_plugin_descriptor_t) == 88 && offsetof(clap_plugin_descriptor_t, id) == 16 &&\n"
-    "  sizeof(struct adsp_plugin_desc) == 56 && offsetof(struct adsp_plugin_desc, state_version) == 48 &&\n"
-    "  sizeof(struct adsp_param_desc) == 40 && sizeof(struct adsp_note_map) == 28 &&\n"
-    "  sizeof(struct adsp_au_buffer) == 16 && sizeof(struct adsp_au_buffer_list) == 16 &&\n"
-    "  sizeof(struct adsp_au_render_event) == 40 && offsetof(struct adsp_au_render_event, param_value) == 32 &&\n"
-    "  offsetof(struct adsp_au_render_event, midi_data) == 36 && sizeof(clap_version_t) == 12 &&\n"
-    "  OF(clap_version_t, minor, 4) && sizeof(clap_plugin_entry_t) == 40 &&\n"
-    "  OF(clap_plugin_entry_t, init, 16) && OF(clap_plugin_entry_t, deinit, 24) &&\n"
-    "  OF(clap_plugin_entry_t, get_factory, 32) && sizeof(clap_plugin_factory_t) == 24 &&\n"
-    "  OF(clap_plugin_factory_t, get_plugin_count, 0) && OF(clap_plugin_factory_t, get_plugin_descriptor, 8) &&\n"
-    "  OF(clap_plugin_factory_t, create_plugin, 16) && sizeof(clap_host_t) == 88 &&\n"
-    "  OF(clap_host_t, name, 24) && sizeof(clap_plugin_t) == 96 &&\n"
-    "  OF(clap_plugin_t, init, 16) && OF(clap_plugin_t, destroy, 24) &&\n"
-    "  OF(clap_plugin_t, activate, 32) && OF(clap_plugin_t, deactivate, 40) &&\n"
-    "  OF(clap_plugin_t, reset, 64) && OF(clap_plugin_t, process, 72) &&\n"
-    "  OF(clap_plugin_t, get_extension, 80) && sizeof(clap_process_status) == 4 &&\n"
-    "  sizeof(clap_plugin_params_t) == 48 && OF(clap_plugin_params_t, count, 0) &&\n"
-    "  OF(clap_plugin_params_t, get_info, 8) && OF(clap_plugin_params_t, get_value, 16) &&\n"
-    "  OF(clap_plugin_params_t, text_to_value, 32) && OF(clap_plugin_params_t, flush, 40) &&\n"
-    "  sizeof(clap_param_info_t) == 1320 && OF(clap_param_info_t, id, 0) &&\n"
-    "  sizeof(clap_id) == 4 && sizeof(clap_plugin_state_t) == 16 &&\n"
-    "  OF(clap_plugin_state_t, save, 0) && OF(clap_plugin_state_t, load, 8) &&\n"
-    "  sizeof(struct adsp_kernel_vtable) == 144 && offsetof(struct adsp_kernel_vtable, ring_push_n) == 120 &&\n"
-    "  offsetof(struct adsp_kernel_vtable, process) == 128 && OF(clap_input_events_t, ctx, 0) &&\n"
-    "  OF(clap_input_events_t, size, 8) && OF(clap_input_events_t, get, 16) &&\n"
-    "  sizeof(pthread_t) == 8 && ADSP_ERR_FULL == -3,\n"
-    "  \"plugin shim foreign-memory layout mismatch\");\n"
-    "void ps_base_vt(int32_t k, struct adsp_kernel_vtable *o) {\n"
-    "  *o = (struct adsp_kernel_vtable)(k == 0 ? (struct adsp_kernel_vtable)ADSP_KERNEL_VTABLE(adsp_w1_biquad8)\n"
-    "                                            : (struct adsp_kernel_vtable)ADSP_KERNEL_VTABLE(adsp_w3_synth64));\n"
-    "}\n"
-    "int32_t ps_auv3_init(struct adsp_auv3_adapter *ad, const struct adsp_plugin_desc *d, int32_t k) { return adsp_auv3_adapter_init(ad, ps_vt(k), d, 500000000ull); }\n"
-    "int32_t ps_auv3_alloc(struct adsp_auv3_adapter *ad, uint32_t sr, uint32_t hm) { return adsp_auv3_adapter_allocate(ad, sr, hm); }\n"
-    "void ps_auv3_dealloc(struct adsp_auv3_adapter *ad) { adsp_auv3_adapter_deallocate(ad); }\n"
-    "void ps_auv3_destroy(struct adsp_auv3_adapter *ad) { adsp_auv3_adapter_destroy(ad); }\n"
-    "int32_t ps_auv3_locked(struct adsp_auv3_adapter *ad, int32_t mode, int64_t ts, uint32_t nf, struct adsp_au_buffer_list *ol) {\n"
-    "  struct adsp_auv3_active_ctx *ctx = ad->active_ctx;\n"
-    "  int gap = 0;\n"
-    "  if (!ctx || adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) return -99;\n"
-    "  int32_t rc = (mode == 4) ? adsp_auv3_render_c_locked(ad, ctx, ts, nf, NULL, NULL, ol)\n"
-    "                           : adsp_auv3_render_ctx_c(ad, ctx, ts, nf, NULL, 1, NULL, ol);\n"
-    "  adsp_gate_exit(&ctx->gate);\n"
-    "  return rc;\n"
-    "}\n"
-    "uint64_t ps_off(int32_t k) {\n"
-    "  static const uint64_t t[] = {\n"
-    "    sizeof(struct adsp_auv3_adapter), offsetof(struct adsp_auv3_adapter, active_ctx), offsetof(struct adsp_auv3_active_ctx, voices),\n"
-    "    sizeof(struct adsp_wasapi_shim), offsetof(struct adsp_wasapi_shim, active_ctx),\n"
-    "    offsetof(struct adsp_wasapi_shim, stats) + offsetof(struct adsp_shim_stats, ts_discontinuities),\n"
-    "    offsetof(struct adsp_wasapi_shim, stats) + offsetof(struct adsp_shim_stats, gap_frames_marked),\n"
-    "    offsetof(struct adsp_wasapi_shim, stats) + offsetof(struct adsp_shim_stats, frames_rendered),\n"
-    "    offsetof(struct adsp_wasapi_active_ctx, last_clean_frames), offsetof(struct adsp_wasapi_active_ctx, last_discontinuity_frames),\n"
-    "    offsetof(struct adsp_wasapi_active_ctx, channels_in), offsetof(struct adsp_wasapi_active_ctx, in_chunk_buf), RTLD_NOW | RTLD_LOCAL\n"
-    "  };\n"
-    "  return (k >= 0 && (size_t)k < sizeof(t) / sizeof(t[0])) ? t[k] : 0u;\n"
-    "}\n"))
-
 ;; Preprocess the shipped Win32 inlines and export them beside the Alien leaves.
 (def- write-win32-fallback ((clang str) (root str) (out str)) -> bool (!io !fs !exec)
   (let* ((r (sh/exec-cmd (list clang "-E" "-x" "c" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1"
@@ -268,16 +125,14 @@
       (progn (write-file out source) t))))
 
 ;; Compile the Pure-Alien bridge library and its Typed Alien-S atomics, then write
-;; the generated header and Win32 boundaries.
+;; the preprocessed Win32 boundary.
 (def- compile-bridge-objs ((clang str) (root str) (tmp str)) -> (? (list str)) (!io !fs !fs-ro !exec)
   (let ((tgt (native/host-alien-target)))
     (if (equal tgt "")
       nil
       (let* ((bridge (sh/path-join tmp "psb_bridge.o"))
              (atom (sh/path-join tmp "audio_bridge_atomic.o"))
-             (hdr (sh/path-join tmp "psb_header_boundary.c"))
              (w32 (sh/path-join tmp "plg_leaf_win32.i"))
-             (_ (write-file hdr (header-boundary-source)))
              (w32-ok (write-win32-fallback clang root w32))
              (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
                                     "--lib-dir" (sh/path-join root "tests/audio_rt")
@@ -287,10 +142,9 @@
              (ra (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--allow-static-mut"
                                     "--verify-ir" "--target" tgt
                                     "--file" (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
-                                    "--out-obj" atom) ""))
-             )
+                                    "--out-obj" atom) "")))
         (if (and w32-ok (fx= (at rb 0) 0) (fx= (at ra 0) 0))
-          (list bridge atom hdr w32)
+          (list bridge atom w32)
           (progn (print-err (cat "[FAIL] compile bridge objects:\n" (at rb 1) (at rb 2) (at ra 1) (at ra 2))) nil))))))
 
 ;; Check the generated prototypes of the plugin leaves called from Alien.
@@ -337,9 +191,16 @@
                  (progn (print-err (cat "[FAIL] plugin_fp_leaf valgrind:\n" (at r 2))) 1)))
              (progn (print "[SKIP] plugin_shim_test (plugin FP leaves): valgrind not found") 0))))))))
 
+;; The compile-time part of a mode's flags. The header object is only compiled, so linker inputs don't apply.
+(def- compile-only ((flags (list str))) -> (list str)
+  (cond ((null flags) nil)
+        ((or (s/starts-with (car flags) "-Wl,") (not (s/starts-with (car flags) "-"))) (compile-only (cdr flags)))
+        (t (cons (car flags) (compile-only (cdr flags))))))
+
 ;; Build both the loadable CLAP `.so` plugin (NO version script: `--hidden` alone seals `.dynsym` & PLT!)
-;; and the Pure-Alien test driver binary, then run under optional `LD_PRELOAD`.
-(def- build-and-run-mode ((clang str) (root str) (tmp str) (k1 str) (k3 str) (k5 str) (bsrc str) (drv-obj str)
+;; and the Pure-Alien test driver binary, then run under optional `LD_PRELOAD`. `bundle` is the plugin's object
+;; and its linker argument.
+(def- build-and-run-mode ((clang str) (root str) (tmp str) (k1 str) (k3 str) (k5 str) (bundle (list str)) (drv-obj str)
                           (leaf-obj str) (plg-obj str) (clap-obj str) (xtra (list str)) (tgt str) (probe (list str)) (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (clap-so (sh/path-join tmp (cat "libadsp_clap_" tag ".so")))
@@ -347,28 +208,29 @@
          (so-srcs (list leaf-obj plg-obj clap-obj (sh/path-join tmp "adsp_native_core_leaf_s.o")
                         (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                         (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
-                        bsrc k1 k3 k5))
+                        k1 k3 k5))
          (so-cmd (append (list clang "-shared" "-fPIC" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                "-Wno-unused-parameter" (cat "-I" inc) (cat "-I" tmp))
-                         (append extra-cc (append so-srcs (list "-pthread" "-lm" "-o" clap-so)))))
+                         (append extra-cc (append so-srcs bundle (list "-pthread" "-lm" "-o" clap-so)))))
          (r-so (sh/exec-cmd so-cmd "")))
     (cond
       ((not (fx= (at r-so 0) 0))
        (progn (print-err (cat "[FAIL] compile CLAP .so (" tag "):\n" (at r-so 2))) 1))
       ((not (fx= (native/audit-clap-so-relocs clap-so tag) 0)) 1)
       (t
-       (let* ((bin-srcs (list drv-obj leaf-obj plg-obj clap-obj (sh/path-join tmp "adsp_native_core_leaf_s.o") (at xtra 0) (at xtra 1)
+       (let* ((header-obj (headers/compile-header-object clang root tmp tag (compile-only extra-cc)))
+              (bin-srcs (list header-obj drv-obj leaf-obj plg-obj clap-obj (sh/path-join tmp "adsp_native_core_leaf_s.o") (at xtra 0) (at xtra 1)
                               (sh/path-join tmp "adsp_auv3_render_leaf_s.o")
                               (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                               (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                               (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                               (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c")
                               (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c") (sh/path-join tmp "adsp_wasapi_leaf_s.o")
-                              (at xtra 2) (at xtra 3)
+                              (at xtra 2)
                               k1 k3 k5))
               (bin-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                      "-Wno-unused-parameter" (cat "-I" inc) (cat "-I" tmp))
-                               (append extra-cc (append bin-srcs probe (list "-ldl" "-pthread" "-lm" "-o" bin)))))
+                               (append extra-cc (append bin-srcs bundle probe (list "-ldl" "-pthread" "-lm" "-o" bin)))))
               (r-bin (sh/exec-cmd bin-cmd "")))
          (if (not (fx= (at r-bin 0) 0))
            (progn (print-err (cat "[FAIL] compile plugin_shim (" tag "):\n" (at r-bin 2))) 1)
@@ -413,12 +275,20 @@
             (progn (print-err (cat "[FAIL] Apple SDK adsp_auv3.m:\n" (at r 2))) 1)))))
     (progn (print "[SKIP] plugin_shim_test (Apple SDK adsp_auv3.m): xcrun not found") 0)))
 
+;; The checks that don't need an ELF host. The rest never ran on macOS: it starts by building the RT interposer, whose
+;; <malloc.h> and <sys/epoll.h> only Linux has, and links with `--no-as-needed`, which only an ELF linker takes. The CLAP
+;; plugin's tables also use ELF relocations (`extern-object` and `link-addr`).
+(def- run-off-linux ((root str)) -> i64 (!io !fs !exec !try)
+  (print (cat "[SKIP] plugin_shim_test (CLAP plugin, driver, AUv3, WASAPI and header checks): Linux only. They need the glibc"
+              " interposer, an ELF linker for --no-as-needed, and ELF relocations for the plugin's extern-object and link-addr tables"))
+  (fx+ (native/run-disasm-ret-selftest) (probe-apple-auv3 root)))
+
 ;; Entry point: emit W1/W3/W5 C11, build RT interposer, audit AUv3 render symbols, run interposer/UBSan/Valgrind.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((root (find-root-at (sh/cwd) "ext/audio_rt/clap/adsp_clap_adapter.h"))
         (tgt (native/host-alien-target)))
-    (if (equal tgt "")
-      (progn (print "[SKIP] plugin_shim_test: unsupported host target for --out-obj") 0)
+    (if (not (s/ends-with tgt "-linux"))
+      (run-off-linux root)
       (if-some (clang (find-tool "clang"))
       (sh/with-temp-dir "adsp-plugin-shim"
         (lambda ((tmp str)) -> i64
@@ -438,12 +308,10 @@
                             (k1 (sh/path-join abs-tmp "adsp_w1_biquad8.c"))
                             (k3 (sh/path-join abs-tmp "adsp_w3_synth64.c"))
                             (k5 (sh/path-join abs-tmp "adsp_w5_freeverb.c"))
-                            (bsrc (sh/path-join abs-tmp "adsp_clap_bundle.c"))
                             (iso-so (sh/path-join abs-tmp "libadsp_rt_interpose.so"))
                             (_ (write-file k1 c1))
                             (_ (write-file k3 c3))
                             (_ (write-file k5 c5))
-                            (_ (write-file bsrc (clap-so-source)))
                             (iso (sh/exec-cmd (list clang "-shared" "-fPIC" "-O2" "-Wall" "-Wextra"
                                                     (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
                                                     "-ldl" "-pthread" "-o" iso-so) "")))
@@ -456,32 +324,39 @@
                                 (r-au (fx+ (compile-auv3-render-leaf root abs-tmp tgt) (compile-wasapi-leaf root abs-tmp tgt)))
                                 (r-sym (if (or (null plg-obj) (not (fx= r-au 0))) 1 (audit-auv3-render-symbols clang root abs-tmp)))
                                 (xtra (compile-bridge-objs clang root abs-tmp))
+                                (bundle (headers/compile-bundle clang root abs-tmp tgt))
                                 (probe (probe/build-probe root abs-tmp clang "plugin_shim"
                                          (list "adsp_clap_plugin_create" "adsp_clap_set_param_offthread"
                                                "adsp_clap_get_active_voice_mask" "adsp_clap_get_pending_note_off_mask"
                                                "adsp_auv3_clamp_event_time" "adsp_auv3_render_c" "adsp_auv3_set_param_offthread"
-                                               "adsp_auv3_get_param" "adsp_wasapi_init" "adsp_wasapi_start"
+                                               "adsp_auv3_get_param" "adsp_auv3_render_c_locked" "adsp_auv3_render_ctx_c"
+                                               "adsp_auv3_adapter_init" "adsp_auv3_adapter_allocate"
+                                               "adsp_auv3_adapter_deallocate" "adsp_auv3_adapter_destroy"
+                                               "adsp_gate_try_enter" "adsp_gate_exit" "adsp_wasapi_init" "adsp_wasapi_start"
                                                "adsp_wasapi_pump_once" "adsp_wasapi_stop" "adsp_wasapi_destroy"
                                                "adsp_w3_synth64_ring_push_n" "adsp_clap_set_load_hook"
                                                "ab_ctx_get" "ab_ctx_set" "ab_ld32_acq" "ab_ld32_seq"
                                                "ab_st32_rel" "ab_st32_seq")))
                                 (supp (probe/write-memcheck-suppression abs-tmp))
-                                (r-int (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null clap-obj) (null xtra) (not (fx= r-au 0))) 1
-                                         (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj clap-obj xtra tgt probe "rt_interpose"
+                                (r-int (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null clap-obj) (null xtra) (null bundle) (not (fx= r-au 0))) 1
+                                         (build-and-run-mode clang root abs-tmp k1 k3 k5 bundle drv-obj leaf-obj plg-obj clap-obj xtra tgt probe "rt_interpose"
                                                              (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so
                                                                    (cat "-Wl,-rpath," abs-tmp))
                                                              iso-so)))
-                                (r-ub (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null clap-obj) (null xtra) (not (fx= r-au 0))) 1
-                                        (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj clap-obj xtra tgt probe "ubsan_trap"
+                                (r-ub (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null clap-obj) (null xtra) (null bundle) (not (fx= r-au 0))) 1
+                                        (build-and-run-mode clang root abs-tmp k1 k3 k5 bundle drv-obj leaf-obj plg-obj clap-obj xtra tgt probe "ubsan_trap"
                                                             (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
+                                (headers-o (sh/path-join abs-tmp "plugin_headers_ubsan_trap.o"))
+                                (r-hdr (if (or (null bundle) (not (sh/file-p headers-o))) 1
+                                         (headers/check-headers clang root abs-tmp tgt headers-o (car bundle))))
                                 (r-vg (if (fx= r-ub 0)
                                         (run-valgrind (sh/path-join abs-tmp "plugin_shim_ubsan_trap")
                                                       (sh/path-join abs-tmp "libadsp_clap_ubsan_trap.so") tgt supp)
                                         1))
                                 (r-ab (run-atomic-batch-suite abs-tmp iso-so supp))
                                 (r-pu (if (or (null plg-obj) (null xtra)) 1
-                                        (run-plugin-fp-suite clang root abs-tmp plg-obj (at xtra 3) supp)))
+                                        (run-plugin-fp-suite clang root abs-tmp plg-obj (at xtra 2) supp)))
                                 (r-wr (fx+ (web/run-web-r2-regress root abs-tmp) (native/run-disasm-ret-selftest)))
                                 (r-apl (probe-apple-auv3 root)))
-                           (fx+ r-sym (fx+ r-int (fx+ r-ub (fx+ (fx+ r-vg (fx+ r-ab r-pu)) (fx+ r-wr r-apl)))))))))))))))))
+                           (fx+ r-sym (fx+ r-int (fx+ (fx+ r-ub r-hdr) (fx+ (fx+ r-vg (fx+ r-ab r-pu)) (fx+ r-wr r-apl)))))))))))))))))
       (progn (print "[SKIP] plugin_shim_test: clang not found") 0)))))

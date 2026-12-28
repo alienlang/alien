@@ -1,0 +1,67 @@
+;;; tests/audio_rt/linux/fp_env_parity_driver.aln -- compares Typed Alien-S `fp-env-enter!` and `fp-env-leave!` with
+;;; the MXCSR functions of ext/audio_rt/adsp_oracle_x64.h under seven hostile host states. linux/fp_env_parity_s.aln
+;;; runs each state, and this driver judges the results. A wrong subnormal product exits with 10 plus the state, a
+;;; wrong MXCSR with 20 plus the state, and a wrong rounding with 40 plus the state. With `--reserved` the process
+;;; has to die in `fp-env-leave!`, which must not load a reserved bit, so exit code 30 means that nothing trapped.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-case "fp_env_case" ((state i64) (in c-ptr) (save c-ptr) (len i64) (out c-ptr) (after c-ptr)) -> i64)
+(extern-c c-leave "fp_guard_leave" ((save c-ptr) (len i64)) -> i64)
+
+;; 0x1f80 rounds to nearest, 0x7f80 toward zero, 0x3f80 down and 0x5f80 up. 0x9f80 flushes to zero, 0xff80 does
+;; that and rounds toward zero, and 0xffa1 is the same with two exception flags already set.
+(def- states () -> (list i64) (list 8064 32640 16256 24448 40832 65408 65441))
+
+;; The factors: the smallest subnormal times one, and two values whose squares are inexact, 0x3f800001 and
+;; 0x3fc00001.
+(def- factors () -> (list i64) (list 1 1065353216 1065353217 1069547521))
+
+;; The products under round-to-nearest: the subnormal, 0x3f800002 and 0x40100002. Upward gives 0x3f800003 for the
+;; second. Downward and toward zero give 0x40100001 for the third.
+(def- products () -> (list i64) (list 1 1065353218 1074790402))
+
+;; Write 32-bit words at `p`.
+(def- put-words ((p int) (i i64) (words (list i64))) -> i64 !ffi
+  (if (null words) 0 (progn (ffi-write-i32 p (fx* i 4) (car words)) (put-words p (fx+ i 1) (cdr words)))))
+
+;; True when both the C product `i` and the leaf's equal `want`.
+(def- product? ((out int) (i i64) (want i64)) -> bool !ffi
+  (and (fx= (ffi-read-u32 out (fx* i 4)) want) (fx= (ffi-read-u32 out (fx* (fx+ i 3) 4)) want)))
+
+;; Report a mismatch in state `i` and return its exit code.
+(def- bad ((what str) (i i64) (base i64)) -> i64 !io
+  (print-err (cat "[FAIL] fp_env_parity: " what " mismatch at state " (str i)))
+  (fx+ base i))
+
+;; Run every state from `i` on. The scratch block holds the factors at 0, the save area at 16, the products at 40
+;; and the three MXCSR values at 64.
+(def- run-states ((m int) (xs (list i64)) (i i64)) -> i64 (!io !ffi)
+  (if (null xs) 0
+    (let* ((out (ffi-ptr-add m 40)) (after (ffi-ptr-add m 64)) (want (products))
+           (_ (progn (ffi-memset (ffi-ptr-add m 16) 0 60) (c-case (car xs) m (ffi-ptr-add m 16) 24 out after))))
+      (cond ((not (product? out 0 (nth 0 want))) (bad "subnormal/mxcsr" i 10))
+            ((not (and (product? out 1 (nth 1 want)) (product? out 2 (nth 2 want)))) (bad "rounding" i 40))
+            ((not (and (fx= (ffi-read-u32 after 0) (car xs)) (fx= (ffi-read-u32 after 4) (car xs)) (fx= (ffi-read-u32 after 8) (car xs))))
+             (bad "mxcsr restore" i 20))
+            (t (run-states m (cdr xs) (fx+ i 1)))))))
+
+;; Leave with a good save area first, so that a trap can only come from the reserved bit 31.
+(def- run-reserved ((save int)) -> i64 (!io !ffi)
+  (ffi-write-i32 save 0 8064)
+  (c-leave save 24)
+  (print "fp_env_parity: left with a valid MXCSR")
+  (ffi-write-u8 save 3 128)
+  (c-leave save 24)
+  (print-err "[FAIL] fp_env_parity: reserved MXCSR bit did not trap")
+  30)
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let ((m (c-calloc 1 80)))
+    (if (= m 0) 2
+      (let ((rc (if (equal (cdr (sys-argv)) (list "--reserved")) (run-reserved m)
+                  (progn (put-words m 0 (factors)) (run-states m (states) 0)))))
+        (c-free m)
+        (if (fx= rc 0) (print "[OK] fp_env_parity: 7/7 hostile MXCSR states bit-exact with adsp_oracle_x64.h, including inexact rounding"))
+        rc))))

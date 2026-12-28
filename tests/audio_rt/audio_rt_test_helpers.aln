@@ -3,7 +3,8 @@
 ;;; pure suites' --caps none --strict-types, and keeps the exact behavior of the local copies it replaced.
 
 (module audio_rt_test_helpers
-  (export first-fail rep-f hex32 hex64 mini-model u32-at has any-has fabs take-n)
+  (export first-fail rep-f hex32 hex64 mini-model u32-at has any-has fabs take-n
+          fld record record-fields record-size record-offset)
 
   ;; Return 0 when all checks pass, else the 1-based index of the first false result (counting from i).
   (def first-fail ((xs (list bool)) (i i64)) -> i64
@@ -51,4 +52,37 @@
 
   ;; Take the first `n` elements of list `xs` (reversed onto acc, then restored).
   (def take-n ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
-    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc)))))
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; A field a driver touches in a C record: its path, byte offset and type with typedefs resolved.
+  (type c-field (tuple str i64 str))
+  ;; A C record by struct tag, with its byte size. `check-records` in core_header_pins compares these rows with DWARF.
+  (type c-record (pair str (pair i64 (list c-field))))
+
+  ;; One field row.
+  (def fld ((name str) (off i64) (type str)) -> c-field (vec name off type))
+
+  ;; One record and the fields its driver touches.
+  (def record ((tag str) (size i64) (fields (list c-field))) -> c-record (cons tag (cons size fields)))
+
+  ;; Find a record, failing on a tag that no check covers.
+  (def- record-of ((records (list c-record)) (tag str)) -> c-record
+    (cond ((null records) (error (cat "unchecked C record " tag)))
+          ((equal (car (car records)) tag) (car records))
+          (t (record-of (cdr records) tag))))
+
+  ;; Byte size of a checked record.
+  (def record-size ((records (list c-record)) (tag str)) -> i64 (car (cdr (record-of records tag))))
+
+  ;; Fields of a checked record.
+  (def record-fields ((records (list c-record)) (tag str)) -> (list c-field) (cdr (cdr (record-of records tag))))
+
+  ;; Byte offset of a checked field.
+  (def record-offset ((records (list c-record)) (tag str) (path str)) -> i64
+    (field-offset-in (record-fields records tag) tag path))
+
+  ;; Find the field, failing on a path that no check covers.
+  (def- field-offset-in ((fields (list c-field)) (tag str) (path str)) -> i64
+    (cond ((null fields) (error (cat "unchecked C field " tag "." path)))
+          ((equal (at (car fields) 0) path) (at (car fields) 1))
+          (t (field-offset-in (cdr fields) tag path)))))

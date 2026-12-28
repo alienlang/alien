@@ -8,9 +8,12 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.manifest :as man)
+(import adsp_linux_abi :as linux)
 (import bridges.periodic_abi :as abi)
 (import bridges.leaf_abi_build :as probe)
-(import audio_rt_host_helpers :only (first-defined-dynsym))
+(import bridges.c_header_layout :as dwarf)
+(import bridges.core_header_pins :as pins)
+(import audio_rt_host_helpers :only (c-callee-args check-clang-prototypes first-defined-dynsym))
 
 ;; Fail immediately with a diagnostic message.
 (def- fail ((msg str)) -> i64
@@ -226,12 +229,28 @@
                          "")))
     (progn (assert-true (fx= (at r 0) 0) (cat "compile adsp_linux_periodic_leaf_s.aln failed:\n" (at r 1) (at r 2))) 0)))
 
-;; Expected 13 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_interpose_s.aln`.
-(def- interpose-s-syms () -> (list str)
-  (list "adsp_s_ip_boot_in_range" "adsp_s_ip_boot_alloc" "adsp_s_ip_boot_size" "adsp_s_ip_copy_u8"
-        "adsp_s_ip_mul_ovf" "adsp_s_ip_chk_bounds" "adsp_s_ip_init_try" "adsp_s_ip_init_finish"
-        "adsp_s_ip_init_is_ready" "adsp_s_ip_depth_step" "adsp_s_ip_should_trap"
-        "adsp_s_ip_open_needs_mode" "adsp_s_ip_fmt_violation"))
+;; The 13 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_interpose_s.aln`, with their C types.
+(def- interpose-s-types () -> (list (list str))
+  (list (list "adsp_s_ip_boot_in_range" "int64_t (int64_t, int64_t, int64_t)")
+        (list "adsp_s_ip_boot_alloc" "int64_t (uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t)")
+        (list "adsp_s_ip_boot_size" "int64_t (const uint8_t *, int64_t, int64_t, int64_t)")
+        (list "adsp_s_ip_copy_u8" "int64_t (uint8_t *, const uint8_t *, int64_t)")
+        (list "adsp_s_ip_mul_ovf" "int64_t (int64_t, int64_t)")
+        (list "adsp_s_ip_chk_bounds" "int64_t (int64_t, int64_t, int64_t)")
+        (list "adsp_s_ip_init_try" "int64_t (uint8_t *, int64_t)")
+        (list "adsp_s_ip_init_finish" "int64_t (uint8_t *, int64_t)")
+        (list "adsp_s_ip_init_is_ready" "int64_t (const uint8_t *, int64_t)")
+        (list "adsp_s_ip_depth_step" "int64_t (int64_t, int64_t)")
+        (list "adsp_s_ip_should_trap" "int64_t (int64_t, int64_t)")
+        (list "adsp_s_ip_open_needs_mode" "int64_t (int64_t, int64_t, int64_t)")
+        (list "adsp_s_ip_fmt_violation" "int64_t (uint8_t *, int64_t, const uint8_t *)")))
+
+;; The leaves' names.
+(def- interpose-s-syms () -> (list str) (map-str (lambda ((row (list str))) -> str (car row)) (interpose-s-types)))
+
+;; Map rows to strings.
+(def- map-str ((f (fn ((list str)) str)) (rows (list (list str)))) -> (list str)
+  (if (null rows) nil (cons (f (car rows)) (map-str f (cdr rows)))))
 
 ;; True when `lines` contains a `GLOBAL HIDDEN` `readelf -sW` row ending with exact symbol `sym`.
 (def- ip-has-hidden ((lines (list str)) (sym str)) -> bool
@@ -345,63 +364,11 @@
         (print "[OK] linux_rt_test (periodic leaf: 19 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym)")))
     0))
 
-;; The oracle's `main` on its own, with no includes, so both builds below run the very same checks.
-;; The Alien-S unit puts its headers in front of it, while the standalone unit appends it to the
-;; interposer itself. Nothing in `main` needs a header the interposer hasn't already included, and
-;; each check keeps its own return code. Code 25 is `adsp_s_ip_fmt_violation` at `cap == 64`, which
-;; the negative control relies on.
-(def- ip-leaf-unit-main () -> str
-  (cat
-       "int main(void) {\n"
-       "  _Alignas(16) uint8_t ar[256]; _Alignas(8) uint64_t off = 0, st = 0;\n"
-       "  memset(ar, 0xA5, sizeof(ar));\n"
-       "  if (adsp_s_ip_boot_in_range(100, 100, 64) != 1 || adsp_s_ip_boot_in_range(164, 100, 64) != 0) return 1;\n"
-       "  if (adsp_s_ip_boot_in_range(-10, -20, 64) != 1) return 2;\n"
-       "  int64_t p0 = adsp_s_ip_boot_alloc(ar, sizeof(ar), (uint8_t *)&off, 8, 24, 1);\n"
-       "  if (p0 != 16 || adsp_s_ip_boot_size(ar, sizeof(ar), (int64_t)(uintptr_t)(ar + p0), (int64_t)(uintptr_t)ar) != 24) return 3;\n"
-       "  for (int i = 0; i < 24; i++) if (ar[p0 + i] != 0) return 4;\n"
-       "  if (adsp_s_ip_boot_alloc(ar, sizeof(ar), (uint8_t *)&off, 8, 240, 0) != -1) return 5;\n"
-       "  if (adsp_s_ip_boot_alloc(ar, sizeof(ar), (uint8_t *)&off, 8, 200, 0) != -1 || off != 48u) return 16;\n"
-       "  if (adsp_s_ip_boot_alloc(ar, sizeof(ar), (uint8_t *)&off, 8, 8, 0) != 64 || off != 80u) return 17;\n"
-       "  uint8_t dst[8] = {0}, s8[8] = {1,2,3,4,5,6,7,8};\n"
-       "  if (adsp_s_ip_copy_u8(dst, s8, 8) != 8 || memcmp(dst, s8, 8) != 0) return 6;\n"
-       "  if (adsp_s_ip_copy_u8(NULL, s8, 8) != 0 || adsp_s_ip_copy_u8(dst, NULL, 8) != 0) return 18;\n"
-       "  if (adsp_s_ip_copy_u8(dst, s8, 0) != 0 || adsp_s_ip_copy_u8(dst, s8, -4) != 0) return 19;\n"
-       "  if (adsp_s_ip_mul_ovf(4, 16) != 0 || adsp_s_ip_mul_ovf(-1, 2) != 1) return 7;\n"
-       "  if (adsp_s_ip_mul_ovf(INT64_C(0x100000000), INT64_C(0x100000000)) != 1 || adsp_s_ip_mul_ovf(INT64_C(0x100000000), INT64_C(0xFFFFFFFF)) != 0) return 20;\n"
-       "  if (adsp_s_ip_mul_ovf(-1, 1) != 0 || adsp_s_ip_mul_ovf(0, -1) != 0) return 21;\n"
-       "  if (adsp_s_ip_chk_bounds(4, 8, 32) != 1 || adsp_s_ip_chk_bounds(5, 8, 32) != 0 || adsp_s_ip_chk_bounds(-1, 2, 100) != 0) return 8;\n"
-       "  if (adsp_s_ip_init_is_ready((const uint8_t *)&st, 8) != 0 || adsp_s_ip_init_try((uint8_t *)&st, 8) != 0) return 9;\n"
-       "  if (adsp_s_ip_init_try((uint8_t *)&st, 8) != 1 || adsp_s_ip_init_finish((uint8_t *)&st, 8) != 0) return 10;\n"
-       "  if (adsp_s_ip_init_is_ready((const uint8_t *)&st, 8) != 1 || adsp_s_ip_init_try((uint8_t *)&st, 8) != 2) return 11;\n"
-       "  if (adsp_s_ip_depth_step(0, 1) != 1 || adsp_s_ip_depth_step(0, -1) != 0 || adsp_s_ip_depth_step(2, 0) != 1) return 12;\n"
-       "  if (adsp_s_ip_depth_step(2147483647, 1) != 2147483647 || adsp_s_ip_depth_step(2147483646, 1) != 2147483647) return 22;\n"
-       "  if (adsp_s_ip_should_trap(1, 0) != 1 || adsp_s_ip_should_trap(1, 1) != 0 || adsp_s_ip_should_trap(0, 0) != 0) return 13;\n"
-       "  if (adsp_s_ip_open_needs_mode(0x40, 0x40, 0) != 1 || adsp_s_ip_open_needs_mode(0, 0x40, 0) != 0) return 14;\n"
-       "  if (adsp_s_ip_open_needs_mode(O_TMPFILE | O_RDWR, O_CREAT, O_TMPFILE) != 1 || adsp_s_ip_open_needs_mode(O_DIRECTORY, O_CREAT, O_TMPFILE) != 0) return 23;\n"
-       "  if (adsp_s_ip_open_needs_mode(O_TMPFILE, O_CREAT, 0) != 0) return 24;\n"
-       "  uint8_t msg[128]; int64_t n = adsp_s_ip_fmt_violation(msg, sizeof(msg), (const uint8_t *)\"malloc\");\n"
-       "  const char *exp = \"[ADSP_RT_VIOLATION] malloc called inside audio callback\\n\";\n"
-       "  if (n != (int64_t)strlen(exp) || memcmp(msg, exp, (size_t)n) != 0) return 15;\n"
-       "  const char *lng = \"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN\";\n"
-       "  if (adsp_s_ip_fmt_violation(msg, 64, (const uint8_t *)lng) != 64 || memcmp(msg + 20, lng, 14) != 0) return 25;\n"
-       "  if (memcmp(msg + 34, \" called inside audio callback\\n\", 30) != 0 || adsp_s_ip_fmt_violation(msg, 63, (const uint8_t *)lng) != 0) return 26;\n"
-       "  return 0;\n}\n"))
-
-;; C11 unit oracle over all 13 `adsp_s_ip_*` leaves in the linked Typed Alien-S object, declared by
-;; the generated header. It covers exhaustion, O_TMPFILE, truncation, saturation, and NULL edges.
-(def- ip-leaf-unit-src () -> str
-  (cat "#define _GNU_SOURCE\n#include <fcntl.h>\n#include <stdint.h>\n#include <string.h>\n"
-       "#include <adsp_interpose_s.h>\n"
-       "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
-       "#error \"ip_leaf_unit requires a little-endian target\"\n#endif\n"
-       (ip-leaf-unit-main)))
-
 ;; The C flags the standalone unit and the mode-selection shared builds share, so the unit can't
-;; drift onto easier flags than the library it stands in for. Callers add only `-shared`, the
-;; defines for the mode they want, an include path, and the sources.
+;; drift onto easier flags than the library it stands in for. Callers add only the defines for the
+;; mode they want, an include path, the sources, and linker flags.
 (def- ip-interpose-c-flags ((cc str)) -> (list str)
-  (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC" "-Wl,-z,defs"))
+  (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC"))
 
 ;; Count every occurrence of `needle` in `src` at or after `from`, overlapping ones included.
 (def- ip-count-text ((src str) (needle str) (from i64) (n i64)) -> i64
@@ -430,45 +397,58 @@
          (s/replace-all leaves cap-check "if (cap <= 64) return 0;")
          (sub src (fx+ e 1) (len src)))))
 
-;; Write `src` plus the oracle's `main` to `path`, and read it back to prove the interposer went
-;; in byte for byte. The test never slices anything out of it for the parity check, so the C
-;; preprocessor decides which definitions are active, exactly as it does for the shared library.
-(def- ip-write-standalone-tu ((path str) (src str)) -> i64 (!fs !fs-ro)
-  (let ((body (cat src "\n" (ip-leaf-unit-main))))
-    (progn
-      (write-file path body)
-      (assert-true (equal (read-file path) body)
-                   (cat "standalone unit " path " is not its source byte for byte plus the oracle"))
-      0)))
+;; The arguments of ip_leaf_driver.aln: O_CREAT, O_RDWR, O_DIRECTORY and O_TMPFILE, as <fcntl.h> defines them
+;; for the interposer.
+(def- ip-open-flags ((cc str)) -> (list str) !exec
+  (let ((macros (dwarf/read-defines cc "/dev/null" "" (list "-D_GNU_SOURCE" "-include" "fcntl.h"))))
+    (list (str (pins/macro-flags macros "O_CREAT")) (str (pins/macro-flags macros "O_RDWR"))
+          (str (pins/macro-flags macros "O_DIRECTORY")) (str (pins/macro-flags macros "O_TMPFILE")))))
 
-;; Compile one standalone translation unit as an executable and return the oracle's exit code.
-;; A compile failure is a test failure here rather than a code the caller can mistake for the
-;; oracle catching something. The include path holds only the interposer's own directory, for its
-;; public header, so the generated header in the temp directory is out of reach and the linked
-;; object's branch couldn't compile by accident. The unit is the primary source file instead of a
-;; harness that `#include`s the interposer, because glibc declares `vprintf` and `putchar` as
-;; extern inline and clang then rejects the interposer's definitions of them under `-Werror`
-;; when they arrive through an include. Compiling the file itself needs no warning turned off.
-(def- ip-standalone-unit-rc ((cc str) (tu str) (inc-dir str) (extra (list str)) (bin str) (label str)) -> i64 (!io !exec)
-  (let ((rc (sh/exec-cmd (append (append (ip-interpose-c-flags cc) extra)
-                                 (list (cat "-I" inc-dir) tu "-ldl" "-pthread" "-o" bin))
-                         "")))
-    (progn
-      (assert-true (fx= (at rc 0) 0) (cat "compile standalone interposer unit (" label ") failed:\n" (at rc 1) (at rc 2)))
-      (at (sh/exec-cmd (list bin) "") 0))))
+;; Compile the oracle, and assemble the register probe it calls every leaf through.
+(def- compile-ip-oracle ((root str) (clang str) (tdir str)) -> (list str) (!io !fs-ro !exec)
+  (let ((obj (sh/path-join tdir "ip_leaf_driver.o")))
+    (compile-aln-driver root (sh/path-join root "tests/audio_rt/linux/ip_leaf_driver.aln") obj)
+    (cons obj (probe/build-probe root tdir clang "ip_leaf" (interpose-s-syms)))))
+
+;; Link the oracle with one object that defines the leaves, and return its exit code. A link failure is a test
+;; failure here rather than a code the caller can mistake for the oracle catching something.
+(def- ip-oracle-rc ((cc str) (oracle (list str)) (leaves str) (bin str) (flags (list str)) (label str)) -> i64 (!io !exec)
+  (let ((rc (sh/exec-cmd (cons cc (append oracle (list leaves "-Wl,-z,defs" "-ldl" "-pthread" "-o" bin))) "")))
+    (assert-true (fx= (at rc 0) 0) (cat "link the interposer oracle (" label ") failed:\n" (at rc 1) (at rc 2)))
+    (at (sh/exec-cmd (cons bin flags) "") 0)))
+
+;; What it takes to test one standalone interposer source: compiler, objcopy, source, include path, and the
+;; oracle's link inputs and arguments.
+(type ip-unit (tuple str str str str (list str) (list str)))
+
+;; Compile one standalone interposer source and return the oracle's exit code on it. The leaves are static inlines
+;; there, so the build keeps their bodies (`used`) and objcopy gives the 13 names external linkage. No source line
+;; changes, and the C preprocessor decides which definitions are active, exactly as it does for the shared
+;; library. The include path holds only the interposer's own directory, for its public header, so the generated
+;; header in the temp directory is out of reach and the linked object's branch couldn't compile by accident. The
+;; interposer is the primary source file, because glibc declares `vprintf` and `putchar` as extern inline and
+;; clang rejects the interposer's definitions of them under `-Werror` when they arrive through an include.
+(def- ip-standalone-unit-rc ((unit ip-unit) (extra (list str)) (bin str) (label str)) -> i64 (!io !exec)
+  (let* ((obj (cat bin ".o"))
+         (rc (sh/exec-cmd (append (ip-interpose-c-flags (at unit 0)) extra
+                                  (list "-g" "-Dinline=__attribute__((used))" (cat "-I" (at unit 3)) "-c" (at unit 2) "-o" obj)) ""))
+         (_ (assert-true (fx= (at rc 0) 0) (cat "compile standalone interposer unit (" label ") failed:\n" (at rc 1) (at rc 2))))
+         (rg (sh/exec-cmd (cons (at unit 1) (append (map-str (lambda ((row (list str))) -> str (cat "--globalize-symbol=" (car row)))
+                                                         (interpose-s-types))
+                                                (list obj))) "")))
+    (assert-true (fx= (at rg 0) 0) (cat "expose standalone interposer leaves (" label ") failed:\n" (at rg 2)))
+    (ip-oracle-rc (at unit 0) (at unit 4) obj bin (at unit 5) label)))
 
 ;; Run the oracle against the standalone interposer under one compiler. The three modes cover no
 ;; defines at all, fortified with `ADSP_INTERPOSE_STANDALONE=1`, and that last one with the public
 ;; header force-included first, which is the mode-selection check's hardest shared build minus
 ;; `-shared`.
-(def- run-ip-standalone-positive ((cc str) (name str) (tdir str) (tu str) (inc-dir str) (hdr str)) -> i64 (!io !exec)
+(def- run-ip-standalone-positive ((unit ip-unit) (name str) (tdir str) (hdr str)) -> i64 (!io !exec)
   (let* ((fort (list "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_STANDALONE=1"))
-         (r0 (ip-standalone-unit-rc cc tu inc-dir nil (sh/path-join tdir (cat "ip_standalone_" name)) (cat name ", no defines")))
-         (r1 (ip-standalone-unit-rc cc tu inc-dir fort (sh/path-join tdir (cat "ip_standalone_" name "_fortified"))
-                                    (cat name ", fortified")))
-         (r2 (ip-standalone-unit-rc cc tu inc-dir (append fort (list "-include" hdr))
-                                    (sh/path-join tdir (cat "ip_standalone_" name "_preincluded"))
-                                    (cat name ", fortified, header force-included"))))
+         (bin (sh/path-join tdir (cat "ip_standalone_" name)))
+         (r0 (ip-standalone-unit-rc unit nil bin (cat name ", no defines")))
+         (r1 (ip-standalone-unit-rc unit fort (cat bin "_fortified") (cat name ", fortified")))
+         (r2 (ip-standalone-unit-rc unit (append fort (list "-include" hdr)) (cat bin "_preincluded") (cat name ", fortified, header force-included"))))
     (progn
       (assert-true (fx= r0 0) (cat "standalone interposer parity (" name ", no defines) failed rc=" (str r0)))
       (assert-true (fx= r1 0) (cat "standalone interposer parity (" name ", fortified) failed rc=" (str r1)))
@@ -481,12 +461,11 @@
 ;; Run the oracle against the mutated copy under one compiler, plain and fortified. Both builds
 ;; have to compile cleanly and then fail with code 25, which pins the failure on `cap == 64`
 ;; rather than on a broken fixture.
-(def- run-ip-standalone-negative ((cc str) (name str) (tdir str) (mut str) (inc-dir str)) -> i64 (!io !exec)
-  (let* ((rm (ip-standalone-unit-rc cc mut inc-dir nil (sh/path-join tdir (cat "ip_standalone_" name "_mutant"))
-                                    (cat name ", inactive-copy negative control")))
-         (rf (ip-standalone-unit-rc cc mut inc-dir (list "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_STANDALONE=1")
-                                    (sh/path-join tdir (cat "ip_standalone_" name "_mutant_fortified"))
-                                    (cat name ", fortified inactive-copy negative control"))))
+(def- run-ip-standalone-negative ((unit ip-unit) (name str) (tdir str)) -> i64 (!io !exec)
+  (let* ((bin (sh/path-join tdir (cat "ip_standalone_" name "_mutant")))
+         (rm (ip-standalone-unit-rc unit nil bin (cat name ", inactive-copy negative control")))
+         (rf (ip-standalone-unit-rc unit (list "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_STANDALONE=1") (cat bin "_fortified")
+                  (cat name ", fortified inactive-copy negative control"))))
     (progn
       (assert-true (fx= rm 25)
                    (cat "inactive-copy negative control (" name ") must fail with rc=25 at cap == 64, got rc=" (str rm)))
@@ -496,37 +475,52 @@
                   " failed with rc=25, plain and fortified"))
       0)))
 
-;; Build and run the `ip_leaf_unit` oracle against Typed Alien-S `obj`, and run the same oracle
-;; against the leaves the standalone interposer actually compiles. That second build is
-;; `adsp_rt_interpose.c` itself with the oracle appended, so no inactive duplicate, however it's
-;; marked, can answer for the copies the library ships. The parity builds run before the test
-;; even looks at the file to make its mutated copy, so it's the compiled interposer that catches
-;; a regressed active copy, rather than anything the fixture builder assumes about the source.
+;; Check the leaves' C types in the generated header and in the standalone interposer's debug info, since the Alien
+;; oracle declares them on its own.
+(def- check-ip-types ((root str) (clang str) (tdir str) (standalone-obj (? str))) -> i64 (!io !exec)
+  (let ((ast (sh/exec-cmd (list clang "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                "-include" (sh/path-join tdir "adsp_interpose_s.h") "-x" "c" "/dev/null"
+                                "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=adsp_s_ip_") "")))
+    (assert-true (and (fx= (at ast 0) 0) (check-clang-prototypes (s/split-lines (at ast 1)) (interpose-s-types)))
+                 (cat "generated adsp_interpose_s.h has the wrong prototypes:\n" (at ast 2)))
+    (if (null standalone-obj)
+      0
+      (assert-true (pins/check-pins clang (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c") standalone-obj nil (host-alien-target)
+                                    (list (map-str (lambda ((row (list str))) -> str (cat (car row) ": " (nth 1 row))) (interpose-s-types))))
+                   "the standalone interposer's leaves have other types"))))
+
+;; Run the oracle against Typed Alien-S `obj`, and against the leaves the standalone interposer actually compiles.
+;; That second build is `adsp_rt_interpose.c` itself, so no inactive duplicate, however it's marked, can answer for
+;; the copies the library ships. The parity builds run before the test even looks at the file to make its mutated
+;; copy, so it's the compiled interposer that catches a regressed active copy, rather than anything the fixture
+;; builder assumes about the source.
 (def- run-ip-leaf-unit ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((u-src (sh/path-join tdir "ip_leaf_unit.c"))
-         (u-bin (sh/path-join tdir "ip_leaf_unit"))
-         (inc-dir (sh/path-join root "ext/audio_rt/linux"))
+  (let* ((inc-dir (sh/path-join root "ext/audio_rt/linux"))
          (hdr (sh/path-join inc-dir "adsp_rt_interpose.h"))
-         (tu (sh/path-join tdir "ip_standalone_unit.c"))
-         (src (read-file (sh/path-join inc-dir "adsp_rt_interpose.c")))
-         (_ (write-file u-src (ip-leaf-unit-src)))
-         (_2 (ip-write-standalone-tu tu src))
-         (rcu (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                 (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) u-src obj "-o" u-bin)
-                           "")))
+         (src (sh/path-join inc-dir "adsp_rt_interpose.c"))
+         (mut (sh/path-join tdir "ip_standalone_mutant.c"))
+         (bin (sh/path-join tdir "ip_leaf_unit"))
+         (flags (ip-open-flags clang))
+         (oracle (compile-ip-oracle root clang tdir))
+         (rc (ip-oracle-rc clang oracle obj bin flags "Typed Alien-S"))
+         (gcc (sh/which "gcc"))
+         (objcopy (or (sh/which "objcopy") (sh/which "llvm-objcopy")))
+         (unit (lambda ((cc str) (c-src str)) -> ip-unit (vec cc (or objcopy "") c-src inc-dir oracle flags))))
     (progn
-      (assert-true (fx= (at rcu 0) 0) (cat "compile ip_leaf_unit failed:\n" (at rcu 2)))
-      (let ((rru (sh/exec-cmd (list u-bin) "")))
-        (assert-true (fx= (at rru 0) 0) (cat "ip_leaf_unit failed rc=" (str (at rru 0)) ":\n" (at rru 2))))
-      (let ((gcc (sh/which "gcc")))
-        (run-ip-standalone-positive clang "clang" tdir tu inc-dir hdr)
-        (if (null gcc)
-          (print "[SKIP] linux_rt_test (standalone interposer unit under gcc): gcc not found")
-          (run-ip-standalone-positive gcc "gcc" tdir tu inc-dir hdr))
-        (let ((mut (sh/path-join tdir "ip_standalone_mutant.c")))
-          (ip-write-standalone-tu mut (ip-mutated-interpose-src src))
-          (run-ip-standalone-negative clang "clang" tdir mut inc-dir)
-          (if (null gcc) 0 (run-ip-standalone-negative gcc "gcc" tdir mut inc-dir))))
+      (assert-true (fx= rc 0) (cat "ip_leaf_unit failed rc=" (str rc)))
+      (probe/check-trap bin "ip_leaf_unit")
+      (if (null objcopy)
+        (progn (check-ip-types root clang tdir nil)
+               (print "[SKIP] linux_rt_test (standalone interposer unit): objcopy not found"))
+        (progn
+          (run-ip-standalone-positive (unit clang src) "clang" tdir hdr)
+          (check-ip-types root clang tdir (sh/path-join tdir "ip_standalone_clang.o"))
+          (if (null gcc)
+            (print "[SKIP] linux_rt_test (standalone interposer unit under gcc): gcc not found")
+            (run-ip-standalone-positive (unit gcc src) "gcc" tdir hdr))
+          (write-file mut (ip-mutated-interpose-src (read-file src)))
+          (run-ip-standalone-negative (unit clang mut) "clang" tdir)
+          (if (null gcc) 0 (run-ip-standalone-negative (unit gcc mut) "gcc" tdir))))
       0)))
 
 ;; Check both leaf objects are required with ADSP_INTERPOSE_USE_S=1, regardless of STANDALONE.
@@ -536,7 +530,7 @@
 (def- check-interpose-mode-selection ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !exec)
   (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c"))
          (hdr (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.h"))
-         (base (append (ip-interpose-c-flags clang) (list "-shared" (cat "-I" tdir))))
+         (base (append (ip-interpose-c-flags clang) (list "-Wl,-z,defs" "-shared" (cat "-I" tdir))))
          (r0 (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=0" src "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_use_sa0.so"))) ""))
          (r1 (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=1" src "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_use_sa1.so"))) ""))
          (missing-dispatch (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=1"
@@ -560,7 +554,7 @@
       0)))
 
 ;; Compile and strictly audit `ext/audio_rt/native/adsp_interpose_s.aln` (host + AArch64, generated header
-;; 13/13, optional-tool ELF/disasm audits with honest `[SKIP]`, and the Alien-S + standalone C11 unit oracle),
+;; 13/13, optional-tool ELF/disasm audits with honest `[SKIP]`, and the unit oracle over the Alien-S and standalone C leaves),
 ;; and compile the dispatch leaves in `ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln` beside it, since a
 ;; USE_S build links both objects.
 (def- compile-and-audit-interpose-s ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
@@ -592,44 +586,100 @@
                     (s/join-nonempty (append ran (list "generated header 13/13" "unit oracle (Alien-S + active standalone translation unit + inactive-copy negative control)")) ", ") ")"))
         0))))
 
-;; Type-check an ABI unit `src` and return the diagnostics. The compile has to succeed when `clean` is t and fail when
-;; it is nil. `extra` turns source excerpts off, since those would repeat the message text.
-;; One line per failed assertion makes the failures countable.
-(def- abi-errors ((root str) (cc str) (extra (list str)) (tdir str) (clean bool) (src str)) -> str (!io !fs !fs-ro !exec)
-  (let ((path (sh/path-join tdir "linux_rt_abi_bad.c")))
-    (write-file path src)
-    (let ((rc (sh/exec-cmd (append (list cc "-fsyntax-only" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                         (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" (sh/path-join tdir "emitted")))
-                                   (append extra (list path)))
-                           "")))
-      (assert-true (equal clean (fx= (at rc 0) 0))
-                   (cat (if clean "the real ABI unit failed to compile under " "ABI unit with a wrong layout compiled under ") cc ":\n" (at rc 2)))
-      (at rc 2))))
+;; The value of a C constant: a plain integer macro, the null pointer, or an enumeration constant, which glibc also
+;; defines as a macro that names itself. Nil when it is none of these.
+(def- constant-value (object (macros (map str str)) (name str)) -> (? i64)
+  (let ((text (map-get-or macros name name)))
+    (cond ((equal text name) (dwarf/enumerator-value object name))
+          ((equal text "((void *) 0)") 0)
+          (t (s/parse-uint text)))))
 
-;; Layout negative control. Shifting every expected offset by one has to trip every offset assertion
-;; and no size assertion, and shifting every expected size the reverse. Shifting every libc and leaf value
-;; the harness relies on has to trip each of those alone. So no assertion is vacuous. The unshifted unit has to compile
-;; under the same compiler first, so an error that only this compiler reports can't hide among the expected ones.
-(def- check-abi-controls ((root str) (cc str) (name str) (extra (list str)) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((_ (abi-errors root cc extra tdir t (abi/c-unit 0 0 0)))
-         (offs (abi-errors root cc extra tdir nil (abi/c-unit 1 0 0)))
-         (sizes (abi-errors root cc extra tdir nil (abi/c-unit 0 1 0)))
-         (libc (abi-errors root cc extra tdir nil (abi/c-unit 0 0 1)))
-         (nf (abi/field-count))
-         (nl (abi/linux-count)))
-    (assert-true (and (fx> nf 0) (fx= (ip-count-text offs "[layout] offsetof " 0 0) nf) (fx= (ip-count-text offs "[layout] sizeof " 0 0) 0))
-                 (cat "shifted offsets must fail exactly " (str nf) " offset assertions under " name ":\n" offs))
-    (assert-true (and (fx= (ip-count-text sizes "[layout] sizeof " 0 0) (fx+ nf (abi/struct-count)))
-                      (fx= (ip-count-text sizes "[layout] offsetof " 0 0) 0))
-                 (cat "shifted sizes must fail exactly " (str (fx+ nf (abi/struct-count))) " size assertions under " name ":\n" sizes))
-    (assert-true (and (fx> nl 0) (fx= (ip-count-text libc "[layout] linux " 0 0) nl) (fx= (ip-count-text libc "[layout] " 0 0) nl))
-                 (cat "shifted libc and leaf values must fail exactly " (str nl) " assertions under " name ":\n" libc))
-    (print (cat "[OK] linux_rt_test: ABI unit under " name " compiled unshifted, and rejected " (str nf) " shifted offsets and "
-                (str (fx+ nf (abi/struct-count))) " shifted sizes, and " (str nl) " shifted libc and leaf values"))
-    0))
+;; The names in `rows` whose C value isn't the expected one moved by `shift`.
+(def- constant-drift (object (macros (map str str)) (rows (list (pair str i64))) (shift i64)) -> (list str)
+  (if (null rows) nil
+    (let ((rest (constant-drift object macros (cdr rows) shift)) (name (car (car rows))))
+      (if (equal (constant-value object macros name) (fx+ (cdr (car rows)) shift)) rest (cons name rest)))))
 
-;; Run the ABI unit and its negative controls under every compiler in the PATH, which needs no more than one. The unit
-;; includes the emitted kernels' headers and the one generated with the periodic leaf, so make those first.
+;; Require every libc typedef to hide the type that the harness's FFI signatures assume.
+(def- check-typedefs (object (rows (list (pair str str)))) -> i64
+  (if (null rows) 0
+    (let ((type (dwarf/typedef-type object (car (car rows)))))
+      (assert-true (equal type (cdr (car rows))) (cat (car (car rows)) " is " type ", want " (cdr (car rows))))
+      (check-typedefs object (cdr rows)))))
+
+;; Require the exact macro text of every kernel status code.
+(def- check-status-codes ((macros (map str str)) (rows (list (pair str str)))) -> i64
+  (if (null rows) 0
+    (progn
+      (assert-true (equal (map-get-or macros (car (car rows)) "") (cdr (car rows))) (cat (car (car rows)) " isn't " (cdr (car rows))))
+      (check-status-codes macros (cdr rows)))))
+
+;; The headers behind the periodic harness: libc's, the kernel vtable's and the one generated with the periodic leaf.
+(def- periodic-headers () -> (list str)
+  (append (list "-D_GNU_SOURCE" "-include" "dlfcn.h" "-include" "errno.h" "-include" "pthread.h" "-include" "sched.h")
+          (list "-include" "semaphore.h" "-include" "signal.h" "-include" "sys/resource.h" "-include" "time.h")
+          (list "-include" "native/adsp_gate.h" "-include" "adsp_linux_periodic_leaf_s.h")))
+
+;; Require the alignment of every libc type that the harness places inside its own memory. A packed copy of each has to be
+;; rejected: it keeps the size and the member types, and only its alignment falls to 1. The macro packs `__align`, the
+;; member that gives glibc's unions their alignment, inside the real header.
+(def- check-alignments ((cc str) (name str) (obj str) (flags (list str)) (rows (list (pair str i64)))) -> i64 (!io !exec)
+  (if (null rows) 0
+    (let* ((type (car (car rows))) (want (cdr (car rows)))
+           (got (dwarf/type-alignment cc obj flags type))
+           (packed (dwarf/type-alignment cc obj (cons "-D__align=__align __attribute__((packed))" flags) type)))
+      (assert-true (fx= got want) (cat "_Alignof(" type ") is " (str got) " under " name ", want " (str want)))
+      (assert-true (not (fx= packed want)) (cat "a packed " type " went unnoticed under " name))
+      (print (cat "[OK] linux_rt_test: _Alignof(" type ") is " (str want) " under " name ", a packed one with " (str packed) " rejected"))
+      (check-alignments cc name obj flags (cdr rows)))))
+
+;; Compare the headers with what the harness and its drivers assume, under one compiler. They have to compile cleanly
+;; there. Every size, offset, field type and constant is then planted wrong, and each has to be noticed.
+(def- check-periodic-abi ((root str) (cc str) (name str) (tdir str)) -> i64 (!io !exec)
+  (let* ((flags (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir))
+                        (periodic-headers)))
+         (obj (dwarf/compile-object cc "/dev/null" (sh/path-join tdir (cat "periodic_abi_" name ".o"))
+                (append flags (list "-fno-eliminate-unused-debug-types" "-x" "c"))))
+         (macros (dwarf/read-defines cc "/dev/null" "" flags)))
+    (check-status-codes macros (abi/status-codes))
+    (assert-true (pins/check-kernel-macros (cat "linux_rt_test (" name ")") cc flags) (cat "the kernel macros drifted under " name))
+    (check-alignments cc name (sh/path-join tdir (cat "alignment_" name ".o")) flags (linux/alignments))
+    (if (null (sh/which "readelf"))
+      (progn (print (cat "[SKIP] linux_rt_test (periodic ABI under " name "): readelf not found")) 0)
+      (let* ((object (dwarf/read-layouts obj)) (rows (abi/constants)) (drift (constant-drift object macros rows 0)))
+        (assert-true (pins/check-records (cat "periodic harness (" name ")") obj (abi/records)) (cat "periodic ABI drifted under " name))
+        (check-typedefs object (linux/typedefs))
+        (assert-true (null drift) (cat "constants drifted under " name ": " (string-join drift " ")))
+        (assert-true (fx= (len (constant-drift object macros rows 1)) (len rows)) "a shifted constant went unnoticed")
+        (print (cat "[OK] linux_rt_test: " (str (len rows)) " constants, " (str (len (linux/typedefs))) " typedefs and "
+                    (str (len (abi/status-codes))) " status codes match under " name ", every shifted constant rejected"))
+        0))))
+
+;; Every emitted function whose address goes into a vtable slot must have that slot's type.
+(def- check-kernel-types ((root str) (clang str) (tdir str) (kernels (list str))) -> i64 (!io !exec)
+  (if (null kernels)
+    0
+    (let* ((k (car kernels))
+           (src (sh/path-join tdir (cat "emitted/" k ".c")))
+           (obj (sh/path-join tdir (cat k ".debug.o")))
+           (inc (list "-std=c11" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" (sh/path-join tdir "emitted")))))
+      (dwarf/compile-object clang src obj inc)
+      (assert-true (pins/check-pins clang src obj inc (host-alien-target) (list (pins/kernel-function-pins k (linux/vtable-slots))))
+                   (cat "wrong types in " src))
+      (check-kernel-types root clang tdir (cdr kernels)))))
+
+;; Compile the allocating and the failing callback, and assemble the getters for their addresses and for every kernel
+;; function's. Returns the inputs that the periodic driver links besides its own object and the leaves.
+(def- build-kernel-inputs ((root str) (clang str) (tdir str)) -> (list str) (!io !fs-ro !exec)
+  (let* ((obj (sh/path-join tdir "periodic_bad_process.o"))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-static-mut" "-O2" "--verify-ir"
+                               "--allow-extern-leaf" "malloc:1,free:1" "--target" (host-alien-target)
+                               "--file" (sh/path-join root "tests/audio_rt/linux/periodic_bad_process_s.aln") "--out-obj" obj) "")))
+    (assert-true (fx= (at r 0) 0) (cat "compile the bad callbacks failed:\n" (at r 1) (at r 2)))
+    (cons obj (append (c-callee-args obj (list "malloc" "free")) (probe/build-probe root tdir clang "linux_rt" (abi/kernel-symbols))))))
+
+;; Check the ABI under every compiler in the PATH, which needs no more than one. That includes the header generated with
+;; the periodic leaf, so make the leaf first, and the emitted kernels that the rest of the suite links.
 (def- run-abi-checks ((root str) (clang (? str)) (gcc (? str)) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((emit-dir (sh/path-join tdir "emitted")))
     (test-emit-one root emit-dir "gain_mix" "adsp_w1_gain_mix")
@@ -638,11 +688,11 @@
     (test-emit-one root emit-dir "delay" "adsp_w1_delay")
     (compile-periodic-leaf-obj root (sh/path-join tdir "adsp_linux_periodic_leaf_s.o"))
     (if (null clang)
-      (print "[SKIP] linux_rt_test (ABI unit controls under clang): clang not found")
-      (check-abi-controls root clang "clang" (list "-ferror-limit=0" "-fno-caret-diagnostics") tdir))
+      (print "[SKIP] linux_rt_test (periodic ABI under clang): clang not found")
+      (check-periodic-abi root clang "clang" tdir))
     (if (null gcc)
-      (print "[SKIP] linux_rt_test (ABI unit controls under gcc): gcc not found")
-      (check-abi-controls root gcc "gcc" (list "-fno-diagnostics-show-caret") tdir))
+      (print "[SKIP] linux_rt_test (periodic ABI under gcc): gcc not found")
+      (check-periodic-abi root gcc "gcc" tdir))
     0))
 
 ;; Link the periodic driver, which holds the harness, with the emitted kernels and `extra` flags.
@@ -923,27 +973,21 @@
         (assert-true (equal bad "") (cat label " has unexpected UND symbol row: " bad "\n" (at r 1)))
         t))))
 
-;; Compile the C hooks around the harness's libc calls and the Typed Alien-S leaf that decides what they do, and return the
-;; objects and the linker flags. The hooks have to stay within `fault-unit-max` lines, so their policy stays in Alien.
-(def- compile-fault-unit ((root str) (clang str) (tdir str) (tgt str)) -> (list str) (!fs !fs-ro !exec)
-  (let* ((src (sh/path-join tdir "periodic_probe_faults.c"))
-         (obj (sh/path-join tdir "periodic_probe_faults.o"))
-         (leaf (sh/path-join tdir "periodic_fault_s.o"))
-         (unit (abi/c-fault-unit tgt))
-         (lines (ip-count-text unit "\n" 0 0))
-         (_ (assert-true (fx<= lines (abi/fault-unit-max))
-                         (cat "the C fault unit has " (str lines) " lines, want at most " (str (abi/fault-unit-max)))))
+;; Compile the Typed Alien-S hooks around the harness's libc calls and assemble the jumps that lead to and from them.
+;; Returns the objects and the linker flags.
+(def- compile-fault-hooks ((root str) (clang str) (tdir str) (tgt str)) -> (list str) (!fs-ro !exec)
+  (let* ((leaf (sh/path-join tdir "periodic_fault_s.o"))
+         (jumps (sh/path-join tdir "periodic_fault_jumps.o"))
          (rl (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--allow-static-mut" "--allow-tls" "-O2" "--verify-ir"
-                                "--target" tgt "--file" (sh/path-join root "tests/audio_rt/periodic_fault_s.als")
-                                "--out-obj" leaf "--emit-header" (sh/path-join tdir "periodic_fault_s.h")) ""))
+                                "--allow-extern-leaf" (abi/hook-externs) "--target" tgt
+                                "--file" (sh/path-join root "tests/audio_rt/periodic_fault_s.als") "--out-obj" leaf) ""))
          (_ (assert-true (fx= (at rl 0) 0) (cat "compile periodic_fault_s.als failed:\n" (at rl 1) (at rl 2))))
-         (_ (write-file src unit))
-         (rc (sh/exec-cmd (list clang "-c" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" tdir) src "-o" obj) "")))
-    (assert-true (fx= (at rc 0) 0) (cat "compile the fault unit failed:\n" (at rc 2)))
-    (list obj leaf (cat "-Wl,--wrap=" (s/join-nonempty (abi/wrapped) ",--wrap=")))))
+         (ra (sh/exec-cmd (list clang "-x" "assembler" "-c" "-" "-o" jumps) (abi/hook-asm tgt))))
+    (assert-true (fx= (at ra 0) 0) (cat "assemble the hook jumps failed:\n" (at ra 2)))
+    (append (list leaf jumps (abi/hook-flag)) (c-callee-args leaf (abi/hook-symbols)))))
 
-;; Build and run Pure-Alien periodic_probe_driver.aln + Typed Alien-S periodic_probe_s.als, with the fault unit that
-;; plants system faults and counts what a run does about them, then check that it catches each planted bug.
+;; Build and run Pure-Alien periodic_probe_driver.aln + Typed Alien-S periodic_probe_s.als, with the hooks that
+;; plant system faults and count what a run does about them, then check that it catches each planted bug.
 (def- run-periodic-probe ((root str) (clang str) (tdir str) (shim-obj str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((probe-obj (sh/path-join tdir "periodic_probe_driver.o"))
          (cb-obj (sh/path-join tdir "audio_test_cb_s.o"))
@@ -964,7 +1008,7 @@
                                  "--target" tgt "--file" (sh/path-join root "tests/audio_rt/audio_test_cb_s.aln")
                                  "--out-obj" cb-obj "--emit-header" (sh/path-join tdir "audio_test_cb_s.h")) ""))
          (_ (assert-true (fx= (at rcb 0) 0) (cat "compile audio_test_cb_s.aln failed:\n" (at rcb 2))))
-         (flt (compile-fault-unit root clang tdir tgt))
+         (flt (compile-fault-hooks root clang tdir tgt))
          (rc (sh/exec-cmd (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-rdynamic"
                                         (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
                                         probe-obj shim-obj periodic-obj cb-obj ps-obj)
@@ -1110,23 +1154,26 @@
                     (if (and u1 u2) " (0 UND)" " (0-UND check skipped: readelf not found)"))))
       0)))
 
-;; Link the faulty leaf object `mo` with the parity caller `csrc` and require exit code `lo` to `lo` + 6 (one per MXCSR
+;; Link the parity driver's `parts` with the object `leaf` that defines the tested leaves.
+(def- link-fp-env ((clang str) (parts (list str)) (leaf str) (bin str) (tag str)) -> i64 !exec
+  (let ((r (sh/exec-cmd (cons clang (append parts (list leaf "-o" bin))) "")))
+    (assert-true (fx= (at r 0) 0) (cat "link fp_env_parity " tag " failed:\n" (at r 2)))))
+
+;; Link the faulty leaf object `mo` with the parity driver and require exit code `lo` to `lo` + 6 (one per MXCSR
 ;; state) and the diagnostic `want-err`.
-(def- check-fp-env-mutant ((root str) (clang str) (tdir str) (csrc str) (mo str) (tag str) (lo i64) (want-err str)) -> i64 (!fs-ro !exec)
-  (let* ((mb (sh/path-join tdir (cat "fp_env_mut_" tag "_bin")))
-         (rm (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-frounding-math"
-                                (cat "-I" (sh/path-join root "ext/audio_rt")) csrc mo "-o" mb) ""))
-         (_ (assert-true (fx= (at rm 0) 0) (cat "compile fp_env_mut " tag " failed:\n" (at rm 2))))
-         (rr (sh/exec-cmd (list mb) "")))
-    (assert-true (and (fx>= (at rr 0) lo) (fx<= (at rr 0) (fx+ lo 6)) (s/contains (at rr 2) want-err))
-                 (cat "fp_env_parity mutation " tag " expected rc in " (str lo) ".." (str (fx+ lo 6)) " + '" want-err
-                      "', got rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
-    0))
+(def- check-fp-env-mutant ((clang str) (tdir str) (parts (list str)) (mo str) (tag str) (lo i64) (want-err str)) -> i64 (!fs-ro !exec)
+  (let ((mb (sh/path-join tdir (cat "fp_env_mut_" tag "_bin"))))
+    (link-fp-env clang parts mo mb tag)
+    (let ((rr (sh/exec-cmd (list mb) "")))
+      (assert-true (and (fx>= (at rr 0) lo) (fx<= (at rr 0) (fx+ lo 6)) (s/contains (at rr 2) want-err))
+                   (cat "fp_env_parity mutation " tag " expected rc in " (str lo) ".." (str (fx+ lo 6)) " + '" want-err
+                        "', got rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
+      0)))
 
 ;; Copy the x86-64 object `raw`, changing the one `mov $0x1f80, %eax` that `fp-env-enter!` loads into MXCSR so that it
 ;; selects another rounding mode (`mode-hex` is the second byte: 3f down, 5f up, 7f toward zero), and require the
 ;; inexact products to catch it.
-(def- check-fp-env-rounding ((root str) (clang str) (tdir str) (csrc str) (raw str) (tag str) (mode-hex str)) -> i64 (!fs !fs-ro !exec)
+(def- check-fp-env-rounding ((clang str) (tdir str) (parts (list str)) (raw str) (tag str) (mode-hex str)) -> i64 (!fs !fs-ro !exec)
   (let* ((pat (s/hex-to-bytes "b8801f0000"))
          (p (s/index-of raw pat))
          (_ (assert-true (fx>= p 0) "fp-env-enter! MXCSR load not found in fp_env_x64.o"))
@@ -1134,7 +1181,37 @@
          (mo (sh/path-join tdir (cat "fp_env_mut_" tag ".o"))))
     (assert-true (fx< (s/index-of rest pat) 0) "fp-env-enter! MXCSR load found more than once in fp_env_x64.o")
     (write-file mo (cat (sub raw 0 p) (s/hex-to-bytes (cat "b880" mode-hex "0000")) rest))
-    (check-fp-env-mutant root clang tdir csrc mo tag 40 "[FAIL] fp_env_parity: rounding mismatch")))
+    (check-fp-env-mutant clang tdir parts mo tag 40 "[FAIL] fp_env_parity: rounding mismatch")))
+
+;; Build everything of the parity driver but the leaf under test: the driver, the Typed Alien-S code that runs one
+;; state, and the MXCSR functions of adsp_oracle_x64.h, which are static inlines, with external linkage.
+(def- build-fp-env-parts ((root str) (clang str) (tdir str)) -> (list str) (!io !fs-ro !exec)
+  (let* ((drv (sh/path-join tdir "fp_env_parity_driver.o"))
+         (case-o (sh/path-join tdir "fp_env_parity_case.o"))
+         (hdr-o (sh/path-join tdir "fp_env_oracle_x64.o"))
+         (rs (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                                "--allow-extern-leaf" "adsp_x64_get_mxcsr:0,adsp_x64_set_mxcsr:1,adsp_x64_fp_enter:0,adsp_x64_fp_leave:1,fp_guard_mul:2:fp:2"
+                                "--target" "x86-64-linux" "--file" (sh/path-join root "tests/audio_rt/linux/fp_env_parity_s.aln")
+                                "--out-obj" case-o) "")))
+    (assert-true (fx= (at rs 0) 0) (cat "compile fp_env_parity_s.aln failed:\n" (at rs 1) (at rs 2)))
+    (compile-aln-driver root (sh/path-join root "tests/audio_rt/linux/fp_env_parity_driver.aln") drv)
+    (dwarf/compile-object clang "/dev/null" hdr-o
+      (list "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-frounding-math" "-Dstatic=" "-Dinline="
+            "-include" (sh/path-join root "ext/audio_rt/adsp_oracle_x64.h") "-x" "c"))
+    (assert-true (pins/check-pins clang "/dev/null" hdr-o (list "-include" (sh/path-join root "ext/audio_rt/adsp_oracle_x64.h"))
+                   "x86-64-linux"
+                   (list (list "adsp_x64_get_mxcsr: uint32_t (void)" "adsp_x64_set_mxcsr: void (uint32_t)"
+                               "adsp_x64_fp_enter: uint32_t (void)" "adsp_x64_fp_leave: void (uint32_t)")))
+                 "adsp_oracle_x64.h has other MXCSR functions")
+    (append (list drv case-o hdr-o)
+            (c-callee-args case-o (list "adsp_x64_get_mxcsr" "adsp_x64_set_mxcsr" "adsp_x64_fp_enter" "adsp_x64_fp_leave" "fp_guard_mul")))))
+
+;; A reserved MXCSR bit in the save area has to kill the process inside `fp-env-leave!`, by SIGILL or SIGTRAP and
+;; only after the same call returned with a valid area.
+(def- check-fp-env-reserved ((bin str)) -> i64 !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" --reserved" "sh" bin) "")))
+    (assert-true (and (or (fx= (at r 0) 132) (fx= (at r 0) 133)) (equal (s/trim (at r 1)) "fp_env_parity: left with a valid MXCSR"))
+                 (cat "reserved MXCSR bit must trap in fp-env-leave!, got rc=" (str (at r 0)) ":\n" (at r 1) (at r 2)))))
 
 ;; Verify hosted Typed Alien-S fp-env-enter!/leave!. On x86-64, run them against ext/audio_rt/adsp_oracle_x64.h. For
 ;; AArch64, only inspect the emitted MIR for the mask and FPCR/FPSR ops of ext/audio_rt/adsp_fp_a64.h; that header isn't run.
@@ -1169,59 +1246,14 @@
                    "AArch64 fp-env-enter!/leave! MIR missing ADSP_A64_FPCR_CLEAR_MASK or FPCR/FPSR ops"))
     (if (not (equal (host-alien-target) "x86-64-linux"))
       (progn (print "[OK] fp_env_parity: dual-target strict MIR; A64 FPCR/FPSR ops and mask 0x07C8BF07 MIR-inspected, adsp_fp_a64.h not run") 0)
-      (let* ((csrc (sh/path-join tdir "fp_env_parity_caller.c"))
-             (cbin (sh/path-join tdir "fp_env_parity_bin"))
-             (code (cat "#define _POSIX_C_SOURCE 200809L\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
-                        "#include <signal.h>\n#include <setjmp.h>\n#include \"adsp_oracle_x64.h\"\n"
-                        "extern float fp_guard_mul(uint8_t *save, int64_t len, float a, float b);\n"
-                        "extern int64_t fp_guard_leave(const uint8_t *save, int64_t len);\n"
-                        "static sigjmp_buf g_jb;\n"
-                        "static void on_trap(int s){ siglongjmp(g_jb, s ? s : 1); }\n"
-                        "static uint32_t f2u(float x){ uint32_t u=0; memcpy(&u,&x,4); return u; }\n"
-                        "static float u2f(uint32_t u){ float x=0; memcpy(&x,&u,4); return x; }\n"
-                        "int main(void){\n"
-                        "  signal(SIGILL, on_trap); signal(SIGTRAP, on_trap);\n"
-                        "  uint32_t orig = adsp_x64_get_mxcsr();\n"
-                        "  const uint32_t states[7] = { 0x1F80u, 0x7F80u, 0x3F80u, 0x5F80u, 0x9F80u, 0xFF80u, 0xFF80u|0x0021u };\n"
-                        "  float sub = u2f(1u), one = 1.0f;\n"
-                        "  /* Inexact squares. Round-to-nearest gives rwant; upward gives 0x3f800003 for the first,\n"
-                        "     downward and toward zero give 0x40100001 for the second. */\n"
-                        "  const uint32_t rin[2] = { 0x3f800001u, 0x3fc00001u }, rwant[2] = { 0x3f800002u, 0x40100002u };\n"
-                        "  _Alignas(8) uint8_t sv[24];\n"
-                        "  for(int i=0;i<7;i++){\n"
-                        "    uint32_t h = states[i];\n"
-                        "    adsp_x64_set_mxcsr(h); uint32_t c_sv = adsp_x64_fp_enter();\n"
-                        "    volatile float va = sub, vb = one; float r_c = va * vb;\n"
-                        "    volatile float v0 = u2f(rin[0]), v1 = u2f(rin[1]); float q0 = v0 * v0, q1 = v1 * v1;\n"
-                        "    adsp_x64_fp_leave(c_sv); uint32_t after_c = adsp_x64_get_mxcsr();\n"
-                        "    memset(sv, 0, sizeof(sv)); adsp_x64_set_mxcsr(h);\n"
-                        "    float r_s = fp_guard_mul(sv, 24, sub, one);\n"
-                        "    uint32_t after_s = adsp_x64_get_mxcsr();\n"
-                        "    float s0 = fp_guard_mul(sv, 24, u2f(rin[0]), u2f(rin[0])), s1 = fp_guard_mul(sv, 24, u2f(rin[1]), u2f(rin[1]));\n"
-                        "    uint32_t after_r = adsp_x64_get_mxcsr();\n"
-                        "    adsp_x64_set_mxcsr(orig);\n"
-                        "    if(f2u(r_c)!=1u || f2u(r_s)!=f2u(r_c)){ fprintf(stderr, \"[FAIL] fp_env_parity: subnormal/mxcsr mismatch at state %d\\n\", i); return 10+i; }\n"
-                        "    if(f2u(q0)!=rwant[0] || f2u(s0)!=rwant[0] || f2u(q1)!=rwant[1] || f2u(s1)!=rwant[1]){ fprintf(stderr, \"[FAIL] fp_env_parity: rounding mismatch at state %d\\n\", i); return 40+i; }\n"
-                        "    if(after_c!=h || after_s!=after_c || after_r!=h){ fprintf(stderr, \"[FAIL] fp_env_parity: mxcsr restore mismatch at state %d\\n\", i); return 20+i; }\n"
-                        "  }\n"
-                        "  /* Negative: reserved MXCSR bit 31 in save buffer must trap fail-closed. */\n"
-                        "  uint32_t bad = 0x80001F80u; memset(sv, 0, sizeof(sv)); memcpy(sv, &bad, 4);\n"
-                        "  int trapped = 0;\n"
-                        "  if(sigsetjmp(g_jb, 1) == 0){ (void)fp_guard_leave(sv, 24); } else { trapped = 1; }\n"
-                        "  adsp_x64_set_mxcsr(orig);\n"
-                        "  if(!trapped){ fprintf(stderr, \"[FAIL] fp_env_parity: reserved MXCSR bit did not trap\\n\"); return 30; }\n"
-                        "  printf(\"[OK] fp_env_parity: 7/7 hostile MXCSR states bit-exact with adsp_oracle_x64.h, including inexact rounding, + reserved-bit trap; A64 FPCR/FPSR ops and mask 0x07C8BF07 MIR-inspected only\\n\");\n"
-                        "  return 0;\n"
-                        "}\n"))
-             (_ (write-file csrc code))
-             (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-frounding-math"
-                                    (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                    csrc x64-o "-o" cbin) ""))
-             (_ (assert-true (fx= (at rc 0) 0) (cat "compile fp_env_parity failed:\n" (at rc 2))))
-             (rr (sh/exec-cmd (list cbin) "")))
+      (let* ((bin (sh/path-join tdir "fp_env_parity_bin"))
+             (parts (build-fp-env-parts root clang tdir))
+             (_ (link-fp-env clang parts x64-o bin "driver"))
+             (rr (sh/exec-cmd (list bin) "")))
         (assert-true (and (fx= (at rr 0) 0) (s/contains (at rr 1) "7/7 hostile MXCSR states bit-exact"))
                      (cat "fp_env_parity failed:\n" (at rr 1) (at rr 2)))
-        (print (s/rstrip-nl (at rr 1)))
+        (check-fp-env-reserved bin)
+        (print (cat (s/rstrip-nl (at rr 1)) ", + reserved-bit trap; A64 FPCR/FPSR ops and mask 0x07C8BF07 MIR-inspected only"))
         ;; Planted faults: drop fp-env-enter!, which leaks exception flags to the caller, or make its enter path select
         ;; each other rounding mode.
         (let* ((msrc (sh/path-join tdir "fp_env_mut_s.als"))
@@ -1230,10 +1262,10 @@
           (write-file msrc (cat "(def fp_guard_mul ((save (slice u8 mut)) (a f32) (b f32)) -> f32 (return (f32* a b)))\n"
                                 "(def fp_guard_leave ((save (slice u8))) -> i64 (fp-env-leave! save) (return 0))\n"))
           (compile-verify-s-fp root "x86-64-linux" msrc mo (sh/path-join tdir "fp_env_mut.mir"))
-          (check-fp-env-mutant root clang tdir csrc mo "no_enter" 20 "[FAIL] fp_env_parity: mxcsr restore mismatch")
-          (check-fp-env-rounding root clang tdir csrc x64-raw "round_up" "5f")
-          (check-fp-env-rounding root clang tdir csrc x64-raw "round_down" "3f")
-          (check-fp-env-rounding root clang tdir csrc x64-raw "round_zero" "7f")
+          (check-fp-env-mutant clang tdir parts mo "no_enter" 20 "[FAIL] fp_env_parity: mxcsr restore mismatch")
+          (check-fp-env-rounding clang tdir parts x64-raw "round_up" "5f")
+          (check-fp-env-rounding clang tdir parts x64-raw "round_down" "3f")
+          (check-fp-env-rounding clang tdir parts x64-raw "round_zero" "7f")
           (print "[OK] fp_env_parity: 4/4 planted faults caught (no_enter, round_up, round_down, round_zero)"))
         0))))
 
@@ -1247,7 +1279,6 @@
          (neg-bin (sh/path-join tdir "interpose_neg"))
          (neg-gcc-bin (sh/path-join tdir "interpose_neg_gcc"))
          (drv-bin (sh/path-join tdir "linux_rt_driver"))
-         (abi-c (sh/path-join tdir "linux_rt_abi.c"))
          (gcc (sh/which "gcc")))
     (progn
       ;; 1. Test emit_kernel.aln on the unfused variant + negative CLI & symlink cases. `run-abi-checks` did the 4 fused kernels.
@@ -1295,20 +1326,21 @@
       (print "[OK] linux_rt_test: LD_PRELOAD interposer passed positive + forwarding checks and caught all 32 fortified RT violations")
 
       ;; 4b. Compile shared Typed Alien-S shim leaf object and run NaN poisoning + span-overflow regression checks.
-      (let ((shim-obj (sh/path-join tdir "adsp_shim_leaf_s.o"))
-            (periodic-obj (sh/path-join tdir "adsp_linux_periodic_leaf_s.o")))
+      (let* ((shim-obj (sh/path-join tdir "adsp_shim_leaf_s.o"))
+             (periodic-obj (sh/path-join tdir "adsp_linux_periodic_leaf_s.o"))
+             (drv-obj (sh/path-join tdir "linux_rt_driver.o"))
+             (inputs (cons drv-obj (cons periodic-obj (build-kernel-inputs root clang tdir)))))
         (compile-shim-leaf-obj root shim-obj)
+        (check-kernel-types root clang tdir (abi/kernels))
         (audit-periodic-leaf clang tdir periodic-obj)
         (run-periodic-oracle root clang tdir periodic-obj)
         (run-periodic-probe root clang tdir shim-obj periodic-obj)
         (run-fp-env-parity root clang tdir)
 
-        ;; 5. Build and run Pure-Alien linux_rt_driver.aln with the C unit that checks its struct offsets and holds the hidden kernels and the bad callback, on all 4 emitted Wave 1 kernels + bracketing negative test.
-        (write-file abi-c (abi/c-unit 0 0 0))
-        (let ((drv-obj (sh/path-join tdir "linux_rt_driver.o")))
-          (compile-aln-driver root (sh/path-join root "tests/audio_rt/linux_rt_driver.aln") drv-obj)
-          (link-rt-driver root clang tdir (list drv-obj periodic-obj abi-c) nil drv-bin)
-          (check-bad-callback-clean drv-bin))
+        ;; 5. Build and run Pure-Alien linux_rt_driver.aln on all 4 emitted Wave 1 kernels + bracketing negative test.
+        (compile-aln-driver root (sh/path-join root "tests/audio_rt/linux_rt_driver.aln") drv-obj)
+        (link-rt-driver root clang tdir inputs nil drv-bin)
+        (check-bad-callback-clean drv-bin)
         (let ((r-run (sh/exec-env (list (cons "LD_PRELOAD" so-path))
                                   (list drv-bin "--require-interpose" "--periods" "48") ""))
               (r-bad (sh/exec-env (list (cons "LD_PRELOAD" so-path))
@@ -1353,7 +1385,7 @@
             (print "[OK] linux_rt_test: bench/audio_rt/probe/run_probe.aln per-row and negative checks passed")))
 
         ;; 7. Run RealtimeSanitizer positive + negative verification when runtime is present (section 6.7).
-        (check-rtsan root clang tdir (list (sh/path-join tdir "linux_rt_driver.o") periodic-obj abi-c)))
+        (check-rtsan root clang tdir inputs))
       0)))
 
 ;; Suite entry point: skips cleanly on non-Linux hosts, and returns 0 when all checks pass. The ABI checks run with whatever

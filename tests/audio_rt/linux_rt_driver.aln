@@ -1,28 +1,29 @@
 ;;; tests/audio_rt/linux_rt_driver.aln -- Pure-Alien driver exercising all four Wave 1 certified
 ;;; kernels through ext/audio_rt/linux/adsp_linux_periodic.aln under the LD_PRELOAD RT-safety
 ;;; interposer (or RTSan), plus `--bad-callback` negative bracketing control. The parameter setup
-;;; lives here. Event offsets come from tests/audio_rt/bridges/periodic_abi.aln, and the C unit the test
-;;; renders from that module checks them and hands over the kernels' vtables, whose functions hidden
-;;; visibility keeps out of `dlsym`'s reach. The bad callback has to reach libc's `malloc` on the harness's
-;;; audio thread, where the interposer and RealtimeSanitizer can see it, so the same C unit holds it, with
-;;; the exact type of a `process` function. Without a checker `--bad-callback` has to run to the end
+;;; and the kernels' vtables live here. Struct offsets come from tests/audio_rt/bridges/periodic_abi.aln,
+;;; which the test compares with the headers' debug info. The kernels' hidden visibility keeps them out of
+;;; `dlsym`'s reach, so the linker supplies their addresses. The bad callback has to reach libc's `malloc`
+;;; on the harness's audio thread, where the interposer and RealtimeSanitizer can see it, so it is a Typed
+;;; Alien-S leaf in linux/periodic_bad_process_s.aln. Without a checker `--bad-callback` has to run to the end
 ;;; without errors, which shows that a failure under a checker comes from the `malloc` and nothing else.
 ;;; `--fault` spoils one outcome of that clean run: `c` makes the callback fail in every timed period, by
-;;; running the C unit's failing kernel instead, and `r`, `e` and `p` change only the status, the
+;;; running the failing callback beside it instead, and `r`, `e` and `p` change only the status, the
 ;;; error count or the period count before `run-bad` checks them.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io,actors,try`.
 
+(import adsp_linux_abi :as linux)
 (import adsp_linux_periodic :as periodic)
 (import bridges.periodic_abi :as abi)
 (import audio_rt_test_helpers :only (hex64))
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-kernel "adsp_lrt_kernel" ((kind i32)) -> c-ptr)
 (extern-c c-gm-param "adsp_w1_gain_mix_param_set" ((s c-ptr) (id u32) (v f64)) -> i32)
 (extern-c c-bq-bank "adsp_w1_biquad8_bank_set" ((s c-ptr) (id u32) (c c-ptr) (n u32)) -> i32)
 (extern-c c-svf-param "adsp_w2_svf16_param_set" ((s c-ptr) (id u32) (v f64)) -> i32)
 (extern-c c-dly-param "adsp_w1_delay_param_set" ((s c-ptr) (id u32) (v f64)) -> i32)
+(abi/define-kernel-lookup kernel-address)
 
 ;; Parse a positive bounded decimal integer in [1, 1000000], returning fallback on invalid or out-of-range input.
 (def- parse-pos-u32 ((s str) (fallback i64)) -> i64
@@ -59,7 +60,7 @@
   (not (fx= (fxand u 2139095040) 2139095040)))
 
 ;; The harness calls a setup on this thread after each `init`, so it sets the parameters that the warm-up and
-;; the timed run must both see. `ADSP_ERR_ARG` is -2, pinned in C.
+;; the timed run must both see. `ADSP_ERR_ARG` is -2, which the test checks.
 (def- rep-gm ((s int) (sr i64)) -> i64 !ffi
   (if (and (fx= (c-gm-param s 0 0.75) 0) (fx= (c-gm-param s 1 0.5) 0))
     0
@@ -96,14 +97,36 @@
   (cond ((fx= kind 1) (rep-bq s sr)) ((fx= kind 2) (rep-svf s sr)) ((fx= kind 3) (rep-dly s sr)) (t (rep-gm s sr))))
 
 ;; Byte offset of `name` in a producer event.
-(def- ev-off ((name str)) -> i64 (abi/offset-of "struct adsp_event" name))
+(def- ev-off ((name str)) -> i64 (abi/offset-of "adsp_event" name))
+
+;; Write the functions of `kind` into their vtable slots, from slot `i` on. Kinds past the last kernel are the first
+;; one with another `process`. Returns nil when an address is null.
+(def- put-kernel ((vt int) (kind i64) (slots (list str)) (i i64)) -> bool !ffi
+  (if (null slots)
+    t
+    (let* ((n (len (linux/vtable-slots))) (all (fx* n (len (abi/kernels)))) (extra (fx- kind (len (abi/kernels))))
+           (fn (kernel-address (cond ((fx< extra 0) (fx+ (fx* kind n) i))
+                                     ((equal (car slots) "process") (fx+ all extra))
+                                     (t i)))))
+      (if (= fn 0) nil
+        (progn (ffi-write-ptr vt (linux/vtable-offset (car slots)) fn) (put-kernel vt kind (cdr slots) (fx+ i 1)))))))
+
+;; Build the vtable of `kind`, or null for an unknown kind.
+(def- build-kernel ((kind i64)) -> int !ffi
+  (let ((vt (c-calloc 1 (linux/vtable-bytes))))
+    (if (and (not (= vt 0)) (fx>= kind 0) (fx<= kind (fx+ (len (abi/kernels)) 1)) (put-kernel vt kind (linux/vtable-slots) 0))
+      vt
+      (progn (c-free vt) 0))))
 
 ;; Run kernel `kind` for `periods` blocks of 128 frames, one per millisecond, with `ev-cnt` producer events.
 ;; Kinds are gain_mix, biquad8, svf16 and delay, then the bad and the failing callback over gain_mix. The
 ;; harness reports an unknown kind's null vtable as status -1.
 (def- run-periodic ((kind i64) (name str) (periods i64) (evs int) (ev-cnt i64)) -> periodic/Result (!io !ffi !actors !try)
-  (periodic/run name (c-kernel kind) (lambda ((s int) (sr i64)) -> i64 (rep-kind kind s sr))
-                (periodic/make-config 48000 128 periods 1000000 50 evs ev-cnt)))
+  (let* ((vt (build-kernel kind))
+         (r (periodic/run name vt (lambda ((s int) (sr i64)) -> i64 (rep-kind kind s sr))
+                          (periodic/make-config 48000 128 periods 1000000 50 evs ev-cnt))))
+    (c-free vt)
+    r))
 
 ;; Print one failed check of kernel `name` and return the failure pair.
 (def- bad-run ((name str) (what str)) -> (pair i64 int) !io
@@ -159,7 +182,7 @@
 
 ;; Write one standalone parameter event using the native field widths.
 (def- write-param-ev ((evs int) (i i64) (tgt i64) (val f64)) -> i64 !ffi
-  (let ((o (fx* i (abi/size-of "struct adsp_event"))))
+  (let ((o (fx* i (abi/size-of "adsp_event"))))
     (ffi-write-u16 evs (fx+ o (ev-off "kind")) 1)
     (ffi-write-u16 evs (fx+ o (ev-off "flags")) 0)
     (ffi-write-i32 evs (fx+ o (ev-off "target")) tgt)
@@ -185,7 +208,7 @@
          (cfg-v (parse-args (if (null av) nil (cdr av)) 0 0 48 0))
          (req-int (at cfg-v 0))
          (periods (at cfg-v 2))
-         (evs (c-calloc 4 (abi/size-of "struct adsp_event"))))
+         (evs (c-calloc 4 (abi/size-of "adsp_event"))))
     (cond
       ((= evs 0) 1)
       ((fx= (at cfg-v 1) 1) (let ((rc (run-bad (at cfg-v 3)))) (c-free evs) rc))

@@ -1,0 +1,99 @@
+;;; tests/audio_rt/plugin_shim/clap_bundle_tables.aln -- the constant half of the CLAP plugin in clap_bundle_s.aln:
+;;; kernel vtables, names, parameters and descriptors. The plugin is a DSO without an Alien runtime, so the linker
+;;; fills these tables. Every table word is one 8-byte slot of the C struct it stands for, and plugin_shim/layout.aln
+;;; has those structs. Typed Alien-S has no macros, so plugin_shim/header_checks.aln expands this file, puts it in
+;;; front of the leaves, and checks the order of the vtable slots in the object. Before that it puts the C headers'
+;;; values in place of the upper-case CLAP_ and ADSP_ names. Every other number and string is the plugin's own data.
+
+;; A C string with its NUL, as a byte table.
+(defmacro cstr (name text)
+  (let ((go (lambda (self i) (if (= i (len text)) (list 0) (cons (byte text i) (self self (+ i 1)))))))
+    `(const-table ,name (array u8 ,(+ (len text) 1)) ,(go go 0))))
+
+;; The vtable of a kernel whose C functions start with `prefix`, in the order of `struct adsp_kernel_vtable`.
+(defmacro kernel-vtable (name prefix)
+  (let ((go (lambda (self slots)
+              (if (null slots) nil
+                (cons (list 'link-addr (sym (cat prefix "_" (car slots)))) (self self (cdr slots)))))))
+    `(const-ptr-table ,name
+       ,(go go '("abi_version" "layout_hash" "slab_bytes" "slab_align" "max_frames" "channels_in" "channels_out"
+                 "latency_frames" "ring_capacity" "init" "param_set" "table_set" "bank_set" "prefault" "position"
+                 "ring_push_n" "process" "process_interleaved")))))
+
+;; An array of `struct adsp_param_desc` from (id name minimum maximum default) rows. The macro reader quotes
+;; floating-point literals, so take each value out of its quote.
+(defmacro param-table (name &rest rows)
+  (let* ((bits (lambda (x) (f64->bits (nth 1 x))))
+         (go (lambda (self rs)
+               (if (null rs) nil
+                 (let ((r (car rs)))
+                   (append (list (car r) (list 'const-addr (nth 1 r)) (bits (nth 2 r)) (bits (nth 3 r)) (bits (nth 4 r)))
+                           (self self (cdr rs))))))))
+    `(const-ptr-table ,name ,(go go rows))))
+
+;; A `clap_plugin_descriptor_t`: the CLAP version in two slots, then id, name, vendor, three empty URLs, plugin
+;; version, description and features.
+(defmacro clap-descriptor (name id title text features)
+  `(const-ptr-table ,name
+     (CLAP_VERSION_WORD CLAP_VERSION_REV (const-addr ,id) (const-addr ,title) (const-addr vendor) (const-addr empty) (const-addr empty)
+      (const-addr empty) (const-addr version) (const-addr ,text) (const-addr ,features))))
+
+(kernel-vtable w1_vt "adsp_w1_biquad8")
+(kernel-vtable w3_vt "adsp_w3_synth64")
+(kernel-vtable w5_vt "adsp_w5_freeverb")
+
+(cstr w1_id "org.alien.audio_rt.w1_biquad8")
+(cstr w1_name "W1 Biquad8")
+(cstr w1_text "EQ8")
+(cstr w3_id "org.alien.audio_rt.w3_synth64")
+(cstr w3_name "W3 Synth64")
+(cstr w3_text "Synth64")
+(cstr w5_id "org.alien.audio_rt.w5_freeverb")
+(cstr w5_name "W5 Freeverb")
+(cstr w5_text "Freeverb")
+(cstr vendor "Alien")
+(cstr version "1.0")
+(cstr empty "")
+(cstr factory_id CLAP_PLUGIN_FACTORY_ID)
+(cstr audio_effect "audio-effect")
+(cstr instrument "instrument")
+(cstr synthesizer "synthesizer")
+(cstr svf_g "svf_g")
+(cstr svf_k "svf_k")
+(cstr atk "atk")
+(cstr dec "dec")
+(cstr sus "sus")
+(cstr rel "rel")
+(cstr room_size "room_size")
+(cstr damping "damping")
+(cstr wet_level "wet_level")
+(cstr dry_level "dry_level")
+(cstr width "width")
+(cstr freeze "freeze")
+
+;; Null-terminated CLAP feature lists.
+(const-ptr-table effect_features ((const-addr audio_effect) null))
+(const-ptr-table synth_features ((const-addr instrument) (const-addr synthesizer) null))
+
+(param-table w3_params
+  (128 svf_g 0.01 1.5 0.25) (129 svf_k 0.1 2.0 0.8) (130 atk 0.0001 1.0 0.01) (131 dec 0.0001 1.0 0.002)
+  (132 sus 0.0 1.0 0.7) (133 rel 0.0001 1.0 0.005))
+(param-table w5_params
+  (0 room_size 0.0 1.0 0.5) (1 damping 0.0 1.0 0.5) (2 wet_level 0.0 1.0 0.33) (3 dry_level 0.0 1.0 0.4)
+  (4 width 0.0 1.0 1.0) (5 freeze 0.0 1.0 0.0))
+
+;; `struct adsp_note_map`: 64 voices from parameter 0 with stride 1, gates at +64, pitches at +0, no velocity
+;; parameter, and pitches as phase steps.
+(const-table w3_notes (array u32 7) (64 0 1 64 0 ADSP_PARAM_NONE ADSP_PITCH_DT_NORM))
+
+;; `struct adsp_plugin_desc`: ABI version, id, name, parameter count, parameters, note map, state version.
+(const-ptr-table w1_desc (ADSP_ABI_VERSION_V1 (const-addr w1_id) (const-addr w1_name) 0 null null 1))
+(const-ptr-table w3_desc (ADSP_ABI_VERSION_V1 (const-addr w3_id) (const-addr w3_name) 6 (const-addr w3_params) (const-addr w3_notes) 1))
+(const-ptr-table w5_desc (ADSP_ABI_VERSION_V1 (const-addr w5_id) (const-addr w5_name) 6 (const-addr w5_params) null 1))
+(clap-descriptor w1_clap_desc w1_id w1_name w1_text effect_features)
+(clap-descriptor w3_clap_desc w3_id w3_name w3_text synth_features)
+(clap-descriptor w5_clap_desc w5_id w5_name w5_text effect_features)
+
+;; Descriptor addresses by plugin index.
+(const-ptr-table clap_descs ((const-addr w1_clap_desc) (const-addr w3_clap_desc) (const-addr w5_clap_desc)))
+(const-ptr-table plugin_descs ((const-addr w1_desc) (const-addr w3_desc) (const-addr w5_desc)))

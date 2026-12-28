@@ -7,11 +7,13 @@
 ;;; plugin leaves directly (the CLAP leaves beside their Win32 inline copies), and checks atomic CLAP
 ;;; note batching through a bridge spy on the real ring push. The CLAP `.so` is driven directly
 ;;; (`dlopen`/`dlsym` + `call-c-fn` over entry/factory/plugin/params/state vtables). The Pure-Alien
-;;; `plugin_shim_bridge.aln` holds the RT event list, kernel vtables, and pthread race, while the
-;;; runner generates only the layout assertions and AUv3 static-inline thunks.
+;;; `plugin_shim_bridge.aln` holds the RT event list, kernel vtables, and pthread race. The AUv3 lifecycle and
+;;; gate functions are static inlines in the C headers, so the runner links them from an object that exports
+;;; them. It also checks the offsets used here against debug info (`plugin_shim/layout.aln`).
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
 
 (import bridges.leaf_abi :as abi)
+(import plugin_shim.layout :as ly)
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (abi/leaf c-clap-plugin-create "adsp_clap_plugin_create" ((vt c-ptr) (d c-ptr) (cd c-ptr) (h c-ptr) (q u64)) -> c-ptr)
@@ -37,14 +39,18 @@
 (extern-c s-batch-config "ps_batch_config" ((remaining i64) (max-batch i64) (reset-calls i64) (reset-total i64)) -> i64)
 (extern-c s-batch-word "ps_batch_word" ((slot i64)) -> i64)
 (extern-c s-vt "ps_vt" ((k i32)) -> c-ptr)
-(extern-c s-off "ps_off" ((k i32)) -> u64)
-(extern-c s-auv3-init "ps_auv3_init" ((ad c-ptr) (d c-ptr) (k i32)) -> i32)
+(abi/leaf c-auv3-init "adsp_auv3_adapter_init" ((ad c-ptr) (vt c-ptr) (d c-ptr) (q u64)) -> i32)
 (abi/leaf c-auv3-set-off "adsp_auv3_set_param_offthread" ((ad c-ptr) (pid u32) (val f64)) -> i32)
 (abi/leaf c-auv3-get "adsp_auv3_get_param" ((ad c-ptr) (pid u32) (out c-ptr)) -> i32)
-(extern-c s-auv3-alloc "ps_auv3_alloc" ((ad c-ptr) (sr u32) (hm u32)) -> i32)
-(extern-c s-auv3-dealloc "ps_auv3_dealloc" ((ad c-ptr)) -> void)
-(extern-c s-auv3-destroy "ps_auv3_destroy" ((ad c-ptr)) -> void)
-(extern-c s-auv3-locked "ps_auv3_locked" ((ad c-ptr) (mode i32) (ts i64) (nf u32) (ol c-ptr)) -> i32)
+(abi/leaf c-auv3-alloc "adsp_auv3_adapter_allocate" ((ad c-ptr) (sr u32) (hm u32)) -> i32)
+(abi/leaf c-auv3-dealloc "adsp_auv3_adapter_deallocate" ((ad c-ptr)) -> void)
+(abi/leaf c-auv3-destroy "adsp_auv3_adapter_destroy" ((ad c-ptr)) -> void)
+(abi/leaf c-auv3-locked "adsp_auv3_render_c_locked"
+          ((ad c-ptr) (ctx c-ptr) (ts i64) (nf u32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> i32)
+(abi/leaf c-auv3-ctx "adsp_auv3_render_ctx_c"
+          ((ad c-ptr) (ctx c-ptr) (ts i64) (nf u32) (ev c-ptr) (overflow i32) (in c-ptr) (out c-ptr)) -> i32)
+(abi/leaf c-gate-enter "adsp_gate_try_enter" ((g c-ptr) (gap c-ptr)) -> i32)
+(abi/leaf c-gate-exit "adsp_gate_exit" ((g c-ptr)) -> void)
 
 (extern-c s-spy-get "ps_spy_get" ((k i32)) -> i32)
 (extern-c s-spy-set "ps_spy_set" ((k i32) (v i32)) -> void)
@@ -77,7 +83,7 @@
 (extern-c lf-decode "adsp_s_plg_clap_ev_decode" ((e c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)
 (extern-c w32-decode "w32_call_ev_decode" ((e c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)
 (extern-c w32-clap-sr "w32_call_clap_sr" ((sr f64)) -> i64)
-;; ---- Direct CLAP entry/factory/plugin/extension vtable calls via `call-c-fn` (LP64 offsets pinned by the runner header boundary) ----
+;; ---- Direct CLAP entry/factory/plugin/extension vtable calls via `call-c-fn` (LP64 offsets checked by the runner against `plugin_shim/layout.aln`) ----
 
 ;; Release a `b-clap-open` handle `{dl@0, entry@8, factory@16, clap_host_t@24, host name@112}` (NULL-safe).
 (def- b-clap-close ((h int)) -> i64 !ffi
@@ -86,10 +92,10 @@
     (progn (abi/call (c-fn () -> void) (ffi-read-ptr (ffi-read-ptr h 8) 24))
            (c-dlclose (ffi-read-ptr h 0)) (c-free h) 0)))
 
-;; dlopen `so` (host `RTLD_NOW | RTLD_LOCAL` from `ps_off` 12), init `clap_entry`, fetch its plugin factory, and write the plugin count.
+;; dlopen `so` (mode 2 is `RTLD_NOW | RTLD_LOCAL`), init `clap_entry`, fetch its plugin factory, and write the plugin count.
 (def- b-clap-open ((so str) (out-cnt int)) -> int !ffi
   (let* ((h (c-calloc 1 128))
-         (dl (if (= h 0) 0 (c-dlopen so (s-off 12))))
+         (dl (if (= h 0) 0 (c-dlopen so 2)))
          (e (if (= dl 0) 0 (c-dlsym dl "clap_entry"))))
     (cond
       ((= dl 0) (progn (c-free h) 0))
@@ -99,7 +105,7 @@
 
 ;; Bind factory + `clap_host_t {1.2.0, name "adsp-test-host"}` into handle `h` (or deinit, dlclose, and free).
 (def- clap-open-factory ((h int) (dl int) (e int) (out-cnt int)) -> int !ffi
-  (let ((fac (abi/call (c-fn (c-str) -> c-ptr) (ffi-read-ptr e 32) "clap.plugin-factory")))
+  (let ((fac (abi/call (c-fn (c-str) -> c-ptr) (ffi-read-ptr e 32) (ly/clap-id "CLAP_PLUGIN_FACTORY_ID"))))
     (if (= fac 0)
       (progn (abi/call (c-fn () -> void) (ffi-read-ptr e 24)) (c-dlclose dl) (c-free h) 0)
       (progn
@@ -134,12 +140,12 @@
 
 ;; `clap_plugin_params_t::count` (slot @0), or 0 without the params extension.
 (def- s-clap-pcount ((p int)) -> i64 !ffi
-  (let ((pm (clap-ext p "clap.params")))
+  (let ((pm (clap-ext p (ly/clap-id "CLAP_EXT_PARAMS"))))
     (if (= pm 0) 0 (abi/call (c-fn (c-ptr) -> u32) (ffi-read-ptr pm 0) p))))
 
 ;; Param id of `slot` via `get_info` (slot @8) into a 1320-byte `clap_param_info_t`, or -1.
 (def- s-clap-pid ((p int) (slot i64)) -> i64 !ffi
-  (let* ((pm (clap-ext p "clap.params"))
+  (let* ((pm (clap-ext p (ly/clap-id "CLAP_EXT_PARAMS")))
          (info (c-calloc 1 1320))
          (id (if (and (not (= pm 0)) (not (= info 0))
                       (abi/call (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr pm 8) p slot info))
@@ -150,22 +156,22 @@
 
 ;; `get_value` (slot @16) into `*ov`; 1 on success.
 (def- b-clap-pget ((p int) (pid i64) (ov int)) -> i64 !ffi
-  (let ((pm (clap-ext p "clap.params")))
+  (let ((pm (clap-ext p (ly/clap-id "CLAP_EXT_PARAMS"))))
     (if (and (not (= pm 0)) (abi/call (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr pm 16) p pid ov)) 1 0)))
 
 ;; `text_to_value` (slot @32) into `*ov`; 1 on success.
 (def- b-clap-pt2v ((p int) (pid i64) (txt str) (ov int)) -> i64 !ffi
-  (let ((pm (clap-ext p "clap.params")))
+  (let ((pm (clap-ext p (ly/clap-id "CLAP_EXT_PARAMS"))))
     (if (and (not (= pm 0)) (abi/call (c-fn (c-ptr u32 c-str c-ptr) -> bool) (ffi-read-ptr pm 32) p pid txt ov)) 1 0)))
 
 ;; `flush(plugin, in, NULL)` (slot @40) when the params extension exists.
 (def- s-clap-flush ((p int) (in int)) -> i64 !ffi
-  (let ((pm (clap-ext p "clap.params")))
+  (let ((pm (clap-ext p (ly/clap-id "CLAP_EXT_PARAMS"))))
     (if (= pm 0) 0 (progn (abi/call (c-fn (c-ptr c-ptr c-ptr) -> void) (ffi-read-ptr pm 40) p in (ffi-null-ptr)) 0))))
 
 ;; `clap_plugin_state_t` load (slot @8, `is-ld` 1) or save (slot @0) over stream `st`; -1 without the extension.
 (def- s-clap-state-io ((p int) (st int) (is-ld i64)) -> i64 !ffi
-  (let ((sx (clap-ext p "clap.state")))
+  (let ((sx (clap-ext p (ly/clap-id "CLAP_EXT_STATE"))))
     (cond
       ((= sx 0) -1)
       ((abi/call (c-fn (c-ptr c-ptr) -> bool) (ffi-read-ptr sx (if (fx= is-ld 0) 0 8)) p st) 1)
@@ -579,7 +585,7 @@
 
 ;; Allocate + init an AUv3 adapter over kernel vtable `k` in a 48-byte env: W3 (6 params 128..133, 64-voice note map), or W1 (0) without either.
 (def- b-auv3-new ((k i64)) -> int !ffi
-  (let* ((env (c-calloc 1 48)) (d (c-calloc 1 512)) (ad (c-calloc 1 (s-off 0))))
+  (let* ((env (c-calloc 1 48)) (d (c-calloc 1 512)) (ad (c-calloc 1 (ly/size "adsp_auv3_adapter"))))
     (if (or (= env 0) (= d 0) (= ad 0))
       (progn (c-free ad) (c-free d) (c-free env) 0)
       (auv3-new-on env d ad k))))
@@ -597,28 +603,28 @@
     (put-plugin-desc (ffi-ptr-add d 336) (ffi-ptr-add d 368) (ffi-ptr-add d 424) (ffi-ptr-add d 456) (if (fx= k 0) 0 6) d)
     (if (fx= k 0) (ffi-write-ptr d 408 (ffi-null-ptr)))
     (ffi-write-ptr env 0 ad) (ffi-write-ptr env 8 d)
-    (if (fx= (s-auv3-init ad (ffi-ptr-add d 368) k) 1)
+    (if (fx= (c-auv3-init ad (s-vt k) (ffi-ptr-add d 368) 500000000) 1)
       env
       (progn (c-free ad) (c-free d) (c-free env) 0))))
 
 (def- b-auv3-free ((env int)) -> i64 !ffi
-  (s-auv3-destroy (ffi-read-ptr env 0)) (c-free (ffi-read-ptr env 0)) (c-free (ffi-read-ptr env 8)) (c-free env) 0)
+  (c-auv3-destroy (ffi-read-ptr env 0)) (c-free (ffi-read-ptr env 0)) (c-free (ffi-read-ptr env 8)) (c-free env) 0)
 
 ;; Forget renderer-assigned reused output buffers (they belong to the active context).
 (def- auv3-forget ((env int)) -> i64 !ffi
   (ffi-memset (ffi-ptr-add env 16) 0 32) 0)
 
 (def- b-auv3-alloc ((env int) (sr i64) (hm i64)) -> i64 !ffi
-  (auv3-forget env) (s-auv3-alloc (ffi-read-ptr env 0) sr hm))
+  (auv3-forget env) (c-auv3-alloc (ffi-read-ptr env 0) sr hm))
 
 (def- b-auv3-dealloc ((env int)) -> i64 !ffi
-  (auv3-forget env) (s-auv3-dealloc (ffi-read-ptr env 0)) 0)
+  (auv3-forget env) (c-auv3-dealloc (ffi-read-ptr env 0)) 0)
 
 ;; Read the active context's voice block {active_voice_mask, pending_note_off_mask} into `act`/`pend`.
 (def- b-auv3-masks ((env int) (act int) (pend int)) -> i64 !ffi
-  (let ((ctx (ffi-read-ptr (ffi-read-ptr env 0) (s-off 1))))
-    (ffi-write-u64 act 0 (if (= ctx 0) 0 (ffi-read-u64 ctx (s-off 2))))
-    (ffi-write-u64 pend 0 (if (= ctx 0) 0 (ffi-read-u64 ctx (fx+ (s-off 2) 8))))
+  (let ((ctx (ffi-read-ptr (ffi-read-ptr env 0) (ly/off "adsp_auv3_adapter" "active_ctx"))))
+    (ffi-write-u64 act 0 (if (= ctx 0) 0 (ffi-read-u64 ctx (ly/off "adsp_auv3_active_ctx" "voices.active_voice_mask"))))
+    (ffi-write-u64 pend 0 (if (= ctx 0) 0 (ffi-read-u64 ctx (ly/off "adsp_auv3_active_ctx" "voices.pending_note_off_mask"))))
     0))
 
 ;; Fill a 40-byte AURenderEvent node (`ty` 1 param / 8 MIDI) linked to `nxt`.
@@ -634,6 +640,17 @@
     (t (progn (au-ev (ffi-ptr-add ch (fx* 40 i)) (ffi-ptr-add ch (fx* 40 (fx+ i 1))) ts 1 128 0.3 0 0 0)
               (au-chain ch (fx+ i 1) ts)))))
 
+;; Render from inside the gate, as the Objective-C block does around its input pull: the plain locked entry point
+;; (mode 4), or the context one after a truncated event list. `gap` is scratch for the gate. Returns -99 when closed.
+(def- auv3-locked ((ad int) (mode i64) (ts int) (nf i64) (gap int) (ol int)) -> i64 !ffi
+  (let* ((ctx (ffi-read-ptr ad (ly/off "adsp_auv3_adapter" "active_ctx")))
+         (gate (if (= ctx 0) 0 (+ ctx (ly/off "adsp_auv3_active_ctx" "gate")))))
+    (if (or (= ctx 0) (not (fx= (c-gate-enter gate gap) 0)))
+      -99
+      (let ((rc (if (fx= mode 4) (c-auv3-locked ad ctx ts nf 0 0 ol) (c-auv3-ctx ad ctx ts nf 0 1 0 ol))))
+        (c-gate-exit gate)
+        rc))))
+
 ;; Render modes: 0 host bufs, 1 MIDI Note-On (NULL mData; saves reused), 2 301-ev chain (reuses), 3 bad ch1,
 ;; 4 locked (host bufs), 5 render_ctx suffix_overflow (reuses), 6 empty (reuses 1024 B); writes info[3].
 (def- b-auv3-render ((env int) (mode i64) (ts int) (nf i64) (info int)) -> i64 !ffi
@@ -642,7 +659,7 @@
          (ob (if (= m 0) 0 (ffi-ptr-add m 16))) (ev (if (= m 0) 0 (ffi-ptr-add m 48)))
          (hb (if (= m 0) 0 (ffi-ptr-add m 96))) (ch (if (= m 0) 0 (ffi-ptr-add m 2144)))
          (bytes (fx* 4 (if (fx<= nf 256) nf 256))))
-    (if (or (= m 0) (= (ffi-read-ptr ad (s-off 1)) 0))
+    (if (or (= m 0) (= (ffi-read-ptr ad (ly/off "adsp_auv3_adapter" "active_ctx")) 0))
       (progn (c-free m) -99)
       (progn
         (ffi-write-i32 m 0 2) (ffi-write-ptr m 8 ob) (ffi-write-i32 ob 0 1) (ffi-write-i32 ob 16 1)
@@ -658,7 +675,7 @@
         (let ((rc (cond
                     ((fx= mode 1) (progn (au-ev ev (ffi-null-ptr) ts 8 0 0.0 144 60 100) (c-auv3-render ad ts nf ev (ffi-null-ptr) m)))
                     ((fx= mode 2) (progn (au-chain ch 0 ts) (c-auv3-render ad ts nf ch (ffi-null-ptr) m)))
-                    ((or (fx= mode 4) (fx= mode 5)) (s-auv3-locked ad mode ts nf m))
+                    ((or (fx= mode 4) (fx= mode 5)) (auv3-locked ad mode ts nf ev m))
                     (t (c-auv3-render ad ts nf (ffi-null-ptr) (ffi-null-ptr) m)))))
           (if (and (fx= mode 1) (fx= rc 0))
             (progn (ffi-write-ptr env 16 (ffi-read-ptr ob 8)) (ffi-write-u64 env 32 (ffi-read-u32 ob 4))
@@ -707,7 +724,7 @@
 
 ;; Allocate the mock env + shim: render/capture ctl 300 frames (render pad 44), render & capture clients.
 (def- b-wasapi-new () -> int !ffi
-  (let ((e (c-calloc 1 (fx+ 12576 (s-off 3)))))
+  (let ((e (c-calloc 1 (fx+ 12576 (ly/size "adsp_wasapi_shim")))))
     (if (= e 0) 0 (wasapi-new-on e))))
 
 ;; Install the mock COM vtables and objects into the zeroed env `e`.
@@ -756,15 +773,15 @@
 
 ;; Snapshot 9 u64 diagnostics + 3 f32 samples (render buf[0], frame-0/frame-1 validity channel).
 (def- b-wasapi-get ((e int) (o9 int) (of3 int)) -> i64 !ffi
-  (let* ((sh (ffi-ptr-add e 12576)) (ctx (ffi-read-ptr sh (s-off 4)))
-         (ci (if (= ctx 0) 0 (ffi-read-u32 ctx (s-off 10))))
-         (cb (if (= ctx 0) 0 (ffi-read-ptr ctx (s-off 11)))))
+  (let* ((sh (ffi-ptr-add e 12576)) (ctx (ffi-read-ptr sh (ly/off "adsp_wasapi_shim" "active_ctx")))
+         (ci (if (= ctx 0) 0 (ffi-read-u32 ctx (ly/off "adsp_wasapi_active_ctx" "channels_in"))))
+         (cb (if (= ctx 0) 0 (ffi-read-ptr ctx (ly/off "adsp_wasapi_active_ctx" "in_chunk_buf")))))
     (ffi-write-u64 o9 0 (ffi-read-u32 e 48)) (ffi-write-u64 o9 8 (if (= ctx 0) 0 1))
     (ffi-write-u64 o9 16 (ffi-read-u32 e 104))
-    (ffi-write-u64 o9 24 (if (= ctx 0) 0 (ffi-read-u32 ctx (s-off 8))))
-    (ffi-write-u64 o9 32 (if (= ctx 0) 0 (ffi-read-u32 ctx (s-off 9))))
-    (ffi-write-u64 o9 40 (ffi-read-u64 sh (s-off 5))) (ffi-write-u64 o9 48 (ffi-read-u64 sh (s-off 6)))
-    (ffi-write-u64 o9 56 (ffi-read-u64 sh (s-off 7))) (ffi-write-u64 o9 64 ci)
+    (ffi-write-u64 o9 24 (if (= ctx 0) 0 (ffi-read-u32 ctx (ly/off "adsp_wasapi_active_ctx" "last_clean_frames"))))
+    (ffi-write-u64 o9 32 (if (= ctx 0) 0 (ffi-read-u32 ctx (ly/off "adsp_wasapi_active_ctx" "last_discontinuity_frames"))))
+    (ffi-write-u64 o9 40 (ffi-read-u64 sh (ly/off "adsp_wasapi_shim" "stats.ts_discontinuities"))) (ffi-write-u64 o9 48 (ffi-read-u64 sh (ly/off "adsp_wasapi_shim" "stats.gap_frames_marked")))
+    (ffi-write-u64 o9 56 (ffi-read-u64 sh (ly/off "adsp_wasapi_shim" "stats.frames_rendered"))) (ffi-write-u64 o9 64 ci)
     (ffi-write-f32 of3 0 (ffi-read-f32 e 112))
     (ffi-write-f32 of3 4 (if (fx> ci 0) (ffi-read-f32 cb (fx* 4 (fx- ci 1))) -1.0))
     (ffi-write-f32 of3 8 (if (fx> ci 0) (ffi-read-f32 cb (fx* 4 (fx- (fx* 2 ci) 1))) -1.0))

@@ -1,0 +1,23 @@
+;;; tests/audio_rt/linux/periodic_bad_process_s.aln -- the callbacks behind `linux_rt_driver --bad-callback`: a
+;;; well-behaved `process` function apart from allocating on the audio thread, and one that fails once the warm-up is
+;;; over. The first calls the real `malloc` and `free` through the PLT, where the interposer and RealtimeSanitizer can
+;;; see them. A hosted Alien callback could do that too, but would run the callback entry code of Alien's runtime as
+;;; well. From here, the `malloc` is the only thing that either checker can object to.
+
+;; libc's heap. The compiler treats external calls as effects, so it can't drop an unused allocation.
+(extern-leaf malloc ((size i64)) -> i64)
+(extern-leaf free ((p i64)) -> i64)
+
+;; Allocate and release 64 bytes. Returns ADSP_OK, or ADSP_ERR_ARG when the allocation failed.
+(def adsp_lrt_bad_process ((slab i64) (inputs i64) (outputs i64) (frames i64)) -> i64
+  (let ((p i64 (call-leaf malloc 64)))
+    (if (= p 0) (return -2))
+    (call-leaf free p)
+    (return 0)))
+
+;; Calls of the failing callback. The driver runs it only once per process.
+(static-i64 fail_calls 0 :atomic)
+
+;; Return ADSP_OK for the warm-up and ADSP_ERR_ARG for every timed period.
+(def adsp_lrt_fail_timed ((slab i64) (inputs i64) (outputs i64) (frames i64)) -> i64
+  (return (if (= (static-atomic-xadd! fail_calls 1) 0) 0 -2)))
