@@ -1,0 +1,105 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compile the allocation probe for Linux and Win64 ACR. Run each Windows binary three times.
+;;; WIN64_RUN and WINESERVER override Wine. WIN64_LINK is a linker wrapper taking an object and executable.
+;;; Otherwise lld-link and the MinGW import libraries are used. --expect-unsupported checks Wine's ENOSYS path.
+
+(import mt_test_helpers :only (first-exe mingw-import-libs which-or-empty))
+(import sh :as sh)
+(import str :as s)
+
+;; Stop the private Wine server on suite exit, including incomplete startup.
+(def- stop-wine (dir vars server) !exec
+  (sh/exec-in-dir dir vars (list "timeout" "15" server "-k") "")
+  (sh/exec-in-dir dir vars (list "timeout" "30" server "-w") ""))
+
+;; Keep stdout a pipe for the ESPIPE check, even when the test runner captures it in a file.
+(def- checked-run (dir vars cmd label) (!io !fs-ro !exec !try)
+  (let* ((pipe "status=run.status; (timeout -k 5 60 \"$@\"; echo $? > \"$status\") | cat; test -s \"$status\" && exit \"$(cat \"$status\")\"; exit 1")
+         (r (sh/exec-in-dir dir vars (append (list "sh" "-c" pipe "sh") cmd) "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 1) "fallocate-keep-size OK\n"))
+      (print (cat "[PASS] " label))
+      (error (cat label ": exit " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Execute a bounded compiler or linker and report its diagnostics on failure.
+(def- checked-command (label cmd) (!exec !try)
+  (let ((r (sh/exec-cmd (append (list "timeout" "-k" "5" "180") cmd) "")))
+    (if (fx= (at r 0) 0) t (error (cat label ": exit " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Compile both targets even when the Wine tools are missing.
+(def- compile-one (source opt out win) (!exec !try)
+  (checked-command (cat "compile " opt)
+    (append (list "build/alien" "--acr" opt "--lib-dir" "lib" "--lib-dir" "tests/acr" "--file" source)
+      (if win (list "--target" "win64" "--out-obj" out) (list "--bin" out)))))
+
+;; Use the same entry and stack size as the production CLI.
+(def- link-one (wrapper lld libs obj exe) (!exec !try)
+  (checked-command "link Win64"
+    (if (equal wrapper "")
+      (append (list lld "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608" (cat "/out:" exe) obj) libs)
+      (list wrapper obj exe))))
+
+;; Each invocation must complete on the first attempt.
+(def- run-wine (dir vars cmd opt run) (!io !fs-ro !exec !try)
+  (checked-run dir vars cmd (cat "Win64 ACR " opt " run " (str run)))
+  (if (fx< run 3) (run-wine dir vars cmd opt (fx+ run 1))))
+
+;; Compile and link one optimization level, then run it three times with the same private Wine server.
+(def- run-level (dir source opt wine vars wrapper lld libs mode live) (!io !fs !exec !try)
+  (let* ((out (cat dir "/probe" opt)) (obj (cat out ".obj")) (exe (cat out ".exe")))
+    (compile-one source opt out nil)
+    (compile-one source opt obj t)
+    (checked-run dir nil (list out) (cat "Linux ACR " opt))
+    (if live
+      (progn
+        (link-one wrapper lld libs obj exe)
+        (run-wine dir vars (list wine exe mode ".\\fallocate-host.exe") opt 1)))))
+
+;; Each optimization level gets a Linux control and three Windows runs in order.
+(def- suite (dir source wine server wrapper lld libs mode) (!io !fs !exec !try)
+  (let* ((prefix (cat dir "/prefix"))
+         (vars (list (cons "WINEPREFIX" prefix) (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")))
+         (live (and (not (equal wine "")) (not (equal server ""))
+                 (or (not (equal wrapper "")) (and (not (equal lld "")) (pairp libs))))))
+    (unwind-protect
+      (progn
+        (if live
+          (checked-command "start private Wine prefix"
+            (list "sh" "-c" "log=$1; shift; exec \"$@\" >\"$log\" 2>&1" "sh" (cat dir "/wineboot.log")
+              "env" (cat "WINEPREFIX=" prefix) "WINEDEBUG=-all" "WINEDLLOVERRIDES=mscoree,mshtml=" wine "cmd" "/c" "exit" "0")))
+        (if live
+          (let ((obj (cat dir "/fallocate-host.obj")) (exe (cat dir "/fallocate-host.exe")))
+            (checked-command "compile native file host"
+              (list "build/alien" "--target" "win64" "--file"
+                "tests/multi_target/win64_parity/fallocate_keep_size_host.aln" "--out-obj" obj))
+            (link-one (or (first-exe (list (sh/getenv-or "WIN64_STOCK_LINK" ""))) wrapper) lld libs obj exe)))
+        (run-level dir source "-O1" wine vars wrapper lld libs mode live)
+        (run-level dir source "-O2" wine vars wrapper lld libs mode live)
+        live)
+      (if live
+        (let ((r (stop-wine dir vars server)))
+          (if (not (fx= (at r 0) 0)) (error "private wineserver failed to stop")))))))
+
+;; Run independently from the repository root, with --no-skip for the live gate.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv))) (strict (or (member "--no-skip" args) (equal (sh/getenv-or "ALIEN_REQUIRE_WINE" "") "1")
+                                          (and (equal (sh/getenv-or "ALIEN_NO_SKIP" "") "1") (not (equal (sh/getenv-or "CI" "") "true")))))
+         (enosys (member "--expect-unsupported" args))
+         (instrumented (member "--instrumented" args))
+         (wine (first-exe (list (sh/getenv-or "WIN64_RUN" "") (sh/getenv-or "ALIEN_WINE" "") (sh/getenv-or "WINE" "") "wine")))
+         (server (first-exe (list (sh/getenv-or "WINESERVER" "") (cat (sh/dirname wine) "/wineserver") "wineserver")))
+         (wrapper (first-exe (list (sh/getenv-or "WIN64_LINK" ""))))
+         (lld (first-exe (list (sh/getenv-or "LLD_LINK" "") "lld-link")))
+         (libs (or (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" ""))
+                 (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc") (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil)))
+         (src "tests/acr/win64/fallocate_keep_size.aln"))
+    (cond
+      ((or (and enosys instrumented)
+           (not (equal (length args) (+ (if (member "--no-skip" args) 1 0)
+                                         (if enosys 1 0) (if instrumented 1 0)))))
+       (print-err "usage: win64_fallocate_keep_size_test.aln [--no-skip] [--expect-unsupported | --instrumented]") 2)
+      ((sh/with-temp-dir "alien-win64-fallocate"
+         (lambda (dir) (suite (sh/path-join (sh/cwd) dir) src wine server wrapper lld libs
+                         (cond (enosys "enosys") (instrumented "instrumented") (t "native")))))
+       (print (if enosys "[PASS] Wine FileAllocationInfo ENOSYS path" "[PASS] Win64 FileAllocationInfo success path")) 0)
+      (strict (print-err "[FAIL] Wine, wineserver, or Win64 linker/import libraries missing") 1)
+      (t (print "[SKIP] Wine, wineserver, or Win64 linker/import libraries missing") 0))))

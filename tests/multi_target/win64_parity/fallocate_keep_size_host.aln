@@ -1,0 +1,58 @@
+;;; Hold locks and read allocation through a separate process and native handle.
+
+;; Abort before replying if a native operation fails.
+(def- expect (name actual want) !try
+  (if (equal actual want) t (error (cat name ": got " (str actual) ", expected " (str want)))))
+
+(extern-c alloc-wide "MultiByteToWideChar" ((cp u32) (flags u32) (path c-str) (n i32) (out c-ptr) (cap i32)) -> i32)
+(extern-c alloc-open "CreateFileW" ((path c-ptr) (access u32) (share u32) (sa c-ptr) (disposition u32)
+                                     (flags u32) (template c-ptr)) -> i64)
+(extern-c alloc-close "CloseHandle" ((handle i64)) -> i32)
+(extern-c alloc-lock "LockFileEx" ((handle i64) (flags u32) (res u32) (lo u32) (hi u32) (ov c-ptr)) -> i32)
+(extern-c alloc-unlock "UnlockFileEx" ((handle i64) (res u32) (lo u32) (hi u32) (ov c-ptr)) -> i32)
+(extern-c alloc-info "GetFileInformationByHandleEx" ((handle i64) (class i32) (info c-ptr) (size u32)) -> i32)
+;; Open a native handle independent of the ACR descriptor table.
+(def- open-native ((path str) (access i64) (share i64)) -> i64 (!ffi !try)
+  (let ((wide (ffi-alloc-buf 65536)))
+    (unwind-protect
+      (progn
+        (expect "UTF-16 path" (fx> (alloc-wide 65001 8 path -1 wide 32768) 0) t)
+        (let ((h (alloc-open wide access share 0 3 128 0)))
+          (expect "open native handle" (not (fx= h -1)) t)
+          h))
+      (ffi-free-buf wide 65536))))
+
+;; Return the kernel's allocation size through a separate handle.
+(def- allocated ((h i64)) -> i64 (!ffi !try)
+  (let ((info (ffi-alloc-buf 24)))
+    (unwind-protect
+      (progn
+        (expect "FileStandardInfo" (alloc-info h 1 info 24) 1)
+        (ffi-read-i64 info 0))
+      (ffi-free-buf info 24))))
+
+;; Apply one command. A lock remains held across requests until unlock or close.
+(def- host-command ((h i64) (ov int) (cmd str)) (!ffi !try)
+  (cond
+    ((equal cmd "allocation") (allocated h))
+    ((equal cmd "unlock") (alloc-unlock h 0 1 0 ov))
+    ((or (equal cmd "flock") (equal cmd "tail"))
+     (let ((high (equal cmd "flock")))
+       (ffi-write-i64 ov 0 0) (ffi-write-i64 ov 8 0)
+       (ffi-write-i32 ov 16 (if high 0 32))
+       (ffi-write-i32 ov 20 (if high 1073741824 0)) (ffi-write-i64 ov 24 0)
+       (alloc-lock h 3 0 1 0 ov)))
+    (t (error (cat "unknown lock command " cmd)))))
+
+;; The EOF on the control pipe ends the host and releases any outstanding lock.
+(def- serve ((h i64) (ov int)) (!io !ffi !try)
+  (let ((line (read-line)))
+    (if (stringp line)
+      (progn (write-stdout (cat (str (host-command h ov line)) "\n"))
+             (serve h ov)))))
+
+;; Open the probe file once and process commands on the inherited pipes.
+(def xa-cli-main () (!io !ffi !try)
+  (let ((h (open-native "reserve.tmp" 3221225472 7)) (ov (ffi-alloc-buf 32)))
+    (unwind-protect (serve h ov) (alloc-close h) (ffi-free-buf ov 32))
+    0))

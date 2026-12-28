@@ -1530,7 +1530,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
       "sys_rename" "sys_unlink" "sys_lstat" "sys_readlink" "sys_getcwd" "sys_readdir" "sys_exec"
       "proc_spawn" "proc_write" "proc_read_line" "proc_wait" "fd_fdatasync" "fd_open" "fd_close"
       "sys_fd_read_bytes" "sys_fd_write_bytes" "write_stdout" "read_line"
-      "sys_readdir_result" "sys_rename_noreplace" "fd_fsync" "fd_pread" "fd_pwrite" "fd_size" "fd_mmap_ro" "fd_munmap")
+      "sys_readdir_result" "sys_rename_noreplace" "fd_fsync" "fd_pread" "fd_pwrite" "fd_size" "fd_mmap_ro" "fd_munmap" "fd_fallocate_keep_size")
     (xa-acr-win-dio-bclo-fn-lbls (xa-acr-all-bclo-fn-lbls (map)))
     (xa-acr-index-asm-roots (xa-acr-parse-sigs
       (cat "rt_acr_poll_slow:: rt_acr_send_move:vv:v rt_acr_recv_deadline:v:v rt_acr_sys_time_ns::v rt_acr_sys_wall_seconds::v "
@@ -1545,6 +1545,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
     ("rt_b_write_stdout" . "rt_acr_io_write_stdout") ("rt_b_fd_open" . "rt_acr_io_fd_open")
     ("rt_b_fd_close" . "rt_acr_io_fd_close") ("rt_b_sys_fd_read_bytes" . "rt_acr_io_sys_fd_read_bytes")
     ("rt_b_sys_fd_write_bytes" . "rt_acr_io_sys_fd_write_bytes") ("rt_b_fd_fsync" . "rt_acr_io_fd_fsync")
+    ("rt_b_fd_fallocate_keep_size" . "rt_acr_io_fd_fallocate_keep_size")
     ("rt_b_sys_readdir_result" . "rt_acr_io_sys_readdir_result")
     ("rt_b_sys_rename_noreplace" . "rt_acr_io_sys_rename_noreplace")
     ("rt_b_fd_pread" . "rt_acr_io_fd_pread") ("rt_b_fd_pwrite" . "rt_acr_io_fd_pwrite")

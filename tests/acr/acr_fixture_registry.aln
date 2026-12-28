@@ -310,10 +310,11 @@
   (def a64-only-fixtures () -> StrList
     (list))
 
-  ;; Files that only .github/workflows/windows-acr.yml builds and runs: the live suite's builder of instrumented objects,
-  ;; its runner and the Windows-only tests. No Linux or Darwin runner schedules them.
+  ;; Fixtures owned by .github/workflows/windows-acr.yml: the live suite's builder, runner and test drivers.
+  ;; A standalone parity test can reuse a driver without adding it to the general x64 or AArch64 ACR suites.
   (def win64-fixtures () -> StrList
-    (list "win64_acr_build"
+    (list "fallocate_keep_size"
+          "win64_acr_build"
           "win64_acr_live"
           "win64_dirty_cancel"
           "win64_fault_paths"

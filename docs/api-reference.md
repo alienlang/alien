@@ -2714,7 +2714,19 @@ Low-level positional file-descriptor operations and generation-pinned read-only 
 - **`fd-fallocate-keep-size`:**
   - **Signature:** `(fd-fallocate-keep-size fd off len)`
   - **Cap:** `!fs`
-  - **Description:** Reserve blocks via `fallocate(2)` with `FALLOC_FL_KEEP_SIZE` without moving EOF; returns `0` or `-errno`.
+  - **Description:** Reserve blocks without moving EOF. Returns `0` or `-errno`. Linux uses `FALLOC_FL_KEEP_SIZE`.
+    Windows x64 ACR uses `FileAllocationInfo` and skips byte-range locking if enough space is already allocated.
+    For standard descriptors 0, 1, and 2, ACR reopens the file under a gate shared with ACR standard disk writes.
+    Reopen failures return the mapped error. To grow the allocation, ACR locks the range from EOF up to the byte
+    before `2^62` and checks EOF again. The lock allows reads and writes wholly below EOF. Writers outside the
+    gate, including writers in other processes, can still get Windows error 33 (`ERROR_LOCK_VIOLATION`) for
+    writes or appends that overlap this tail during reservation. Reads that reach the locked tail can get the
+    same error. Reservation returns `-EAGAIN` after bounded retries if the tail stays contended or EOF keeps
+    shrinking. Byte-range locks do not block `SetEndOfFile` or memory-mapped writes from other processes.
+    Windows reserves space from the start of the file through the requested end. A small request near the end
+    of a large sparse file can therefore fail with `-ENOSPC`. Existing sparse holes remain unallocated, and
+    Windows releases unused space beyond EOF when the last handle closes. An unsupported allocation API
+    returns `-ENOSYS`. A zero or negative length returns `-EINVAL`.
 - **`fd-flock`:**
   - **Signature:** `(fd-flock fd op)`
   - **Cap:** `!fs`

@@ -785,6 +785,20 @@ nv)) (job i64 (ptr->i64 (alloca 128)))) (call-void \"rt_w1s_chk_cap\" (if (u<= i
           (call-void "rt_w1u_unlock")
           (ret (fix-word (shl rc 3))))))))
 
+;; Match the Linux validation order and carry just the requested end in the native job.
+(def- xa-acr-win-dio-allocate-abi ()
+  '((routine "rt_acr_io_fd_fallocate_keep_size" ((fd_v val) (off_v val) (len_v val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 4)
+      (if (!= (and (or (or (val->i64 fd_v) (val->i64 off_v)) (val->i64 len_v)) 7) 0)
+        (tailcall "rt_err_not_num_val"))
+      (let ((fd i64 (sar (val->i64 fd_v) 3)) (off i64 (sar (val->i64 off_v) 3))
+            (n i64 (sar (val->i64 len_v) 3)))
+        (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
+        (if (or (< off 0) (<= n 0)) (ret (fix-word (shl -22 3))))
+        (let* ((job ptr (alloca 128))
+               (rc i64 (call "rt_acr_win_dio_job" (ptr->i64 job) 36 (nil) (nil) 0 (+ off n) fd)))
+          (ret (fix-word (shl rc 3))))))))
+
 ;; Match the stock argc/argv and specialized string entry ABIs. Format each argument on
 ;; the actor into one linear-time native buffer and submit one serialized op-29 write.
 (def- xa-acr-win-dio-console-abi ()
@@ -1133,7 +1147,7 @@ i64 (i64->ptr job) 56)))))))"))
     ("fd_open" . 3) ("fd_close" . 1) ("sys_fd_read_bytes" . 2) ("sys_fd_write_bytes" . 4)
     ("write_stdout" . 1) ("read_line" . 0)
     ("sys_readdir_result" . 1) ("sys_rename_noreplace" . 2) ("fd_fsync" . 1)
-    ("fd_pread" . 3) ("fd_pwrite" . 3) ("fd_size" . 1) ("fd_mmap_ro" . 3) ("fd_munmap" . 1)))
+    ("fd_pread" . 3) ("fd_pwrite" . 3) ("fd_size" . 1) ("fd_mmap_ro" . 3) ("fd_munmap" . 1) ("fd_fallocate_keep_size" . 3)))
 
 ;; Keep the lane words aligned through the last native wake, separately from closure data.
 ;; Layout: +0..+63 state, +64..+127 slow lane, +128..+191 fast lane, +192..+255 stdout slot,
@@ -1141,7 +1155,7 @@ i64 (i64->ptr job) 56)))))))"))
 ;; +336..+399 stdin slot (first word: sticky error after a partial read fails), +400 running class 1 ops (at most
 ;; 56 of 64 slow workers), +408 process table lock, +416 process table, +424 process generation, +432 running
 ;; class 2 ops, +440 requests that hold a process whose end is unconfirmed, +448 and +456 FIFO of runnable class 1
-;; requests, +464 last ticket.
+;; requests, +464 last ticket, +472 standard disk write/reservation gate.
 (def- xa-acr-win-dio-data-ir ()
   (reverse (xa-asm nil (align8) (label "acr_win_dio") (xa-acr-dio-quad-zeros 60)
              (label "acr_win_dio_rings") (xa-acr-dio-quad-zeros 128)
@@ -1173,7 +1187,7 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
 \"acr_win_sexec_post2\" \"string\" \"'\\n\")")
       (xa-acr-win-dio-pool-routines) (xa-acr-win-dio-path-policy) (xa-acr-win-dio-stage)
       (xa-acr-win-dio-results) (xa-acr-win-dio-path-abi) (xa-acr-win-dio-fd-abi)
-      (xa-acr-win-dio-pos-abi) (xa-acr-win-dio-mmap-abi)
+      (xa-acr-win-dio-pos-abi) (xa-acr-win-dio-mmap-abi) (xa-acr-win-dio-allocate-abi)
       (xa-acr-win-dio-ring-lifecycle) (xa-acr-win-dio-ring-abi) (xa-acr-win-dio-ring-writer)
       (xa-acr-win-dio-console-abi) (xa-acr-win-dio-stdin-abi) (xa-acr-win-dio-argv-abi)
       (xa-acr-win-dio-subproc-abi) (xa-acr-win-dio-proc-abi))))
@@ -1194,7 +1208,7 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       "rt_acr_win_dio_detach:iii:i rt_acr_win_dio_wait:iii: rt_acr_win_dio_submit:iii:i rt_acr_win_dio_complete:ii: "
       "rt_acr_win_dio_worker:i: rt_acr_win_dio_errno::i rt_acr_win_dio_bool:i:i rt_acr_win_dio_close:ii:i "
       "rt_acr_win_dio_disk:i:i rt_acr_win_dio_metadata:iii:i rt_acr_win_dio_read:iiii:i "
-      "rt_acr_win_dio_write:iii:i rt_acr_win_dio_std:iii:i rt_acr_win_dio_open:iiii:i rt_acr_win_dio_fd:ii:i "
+      "rt_acr_win_dio_write:iii:i rt_acr_win_dio_std:iii:i rt_acr_win_dio_std_write:iii:i rt_acr_win_dio_open:iiii:i rt_acr_win_dio_fd:ii:i "
       "rt_acr_win_dio_owned:i:i rt_acr_win_dio_xpause:iiii:i rt_acr_win_dio_xstep:iiiii:i rt_acr_win_dio_xend:ii: "
       "rt_acr_win_dio_xreap:i: rt_acr_win_dio_xgrow:i: "
       "rt_acr_win_dio_xclose:ii:i rt_acr_win_dio_xopen:i:i rt_acr_win_dio_xread:i:i rt_acr_win_dio_xfer:i:i "
@@ -1212,6 +1226,11 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       "rt_acr_io_sys_readdir_result:v:v rt_acr_io_sys_rename_noreplace:vv:v rt_acr_io_fd_fsync:v:v "
       "rt_acr_win_dio_mutate:vvi:v rt_acr_io_write_file:vv:v rt_acr_io_append_file:vv:v rt_acr_io_bytes_write_file:vvv:v "
       "rt_acr_io_sys_mkdir:v:v rt_acr_io_sys_rename:vv:v rt_acr_io_sys_unlink:v:v rt_acr_io_fd_open:vvv:v "
+      "rt_acr_win_dio_alloc_error::i rt_acr_win_dio_alloc_errno:i:i rt_acr_win_dio_alloc_query:ii:i "
+      "rt_acr_win_dio_alloc_locked:iiii:i rt_acr_win_dio_alloc_event:pi:i rt_acr_win_dio_alloc_lock_result:iii:i rt_acr_win_dio_alloc_attempt:iiii:i "
+      "rt_acr_win_dio_alloc_file:iii:i rt_acr_win_dio_alloc_std:ii:i rt_acr_win_dio_alloc_probe_write:i:i "
+      "rt_acr_win_dio_alloc_gate_take:i:i rt_acr_win_dio_alloc_gate_release:i: rt_acr_win_dio_alloc_reopen_handle:i:i "
+      "rt_acr_win_dio_alloc_reopen:ii:i rt_acr_win_dio_allocate:iii:i rt_acr_io_fd_fallocate_keep_size:vvv:v "
       "rt_acr_win_dio_control:vi:v rt_acr_io_fd_close:v:v rt_acr_io_fd_fdatasync:v:v rt_acr_io_sys_fd_read_bytes:vv:v "
       "rt_acr_io_sys_fd_write_bytes:vvvv:v rt_acr_win_dio_put:iv: rt_acr_win_dio_put_req:iiii: rt_acr_io_write_stdout:v:v rt_acr_win_dio_line:iv:v "
       "rt_acr_io_print_str:v:v rt_acr_io_print_err_str:v:v rt_acr_win_dio_print:iip:v rt_acr_io_print:ip:v rt_acr_io_print_err:ip:v "

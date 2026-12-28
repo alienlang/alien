@@ -1539,6 +1539,7 @@
       (plain "dirty/uring-pwrite-w4-budget1" dirty '("uring-pwrite" "@dir") (sched 4 1 64 0) 60000
         "PASS win64_dirty_cancel: mode=uring-pwrite positions=ok errors=ok actors=8 cancel=ok high=ok append=ok fallback=ok\n")
       (plain "stock/files" "win64_fs_parity.exe" '("files" "@dir" "@links") (sched 0 0 0 0) 90000 "ok empty directory\n*")
+      (plain "dirty/fallocate-keep-size" "fallocate_keep_size.exe" '("captured" "@dir") (sched 1 0 0 0) 60000 "fallocate-keep-size OK\n")
       (plain "dirty/cleanup-w1" dirty '("cleanup" "@dir") (sched 1 0 0 0) 60000
         "PASS win64_dirty_cancel: mode=cleanup kills=2 storm=32\n")
       (make-LiveCase "dirty/stdin-w1" dirty '("stdin")

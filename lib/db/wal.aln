@@ -1151,12 +1151,15 @@
   (def- wal-lock-handoff ((old i64) (fresh i64)) -> i64 (!fs-ro)
     (if (fx= (fd-munmap old) 0) fresh (let ((_ (fd-munmap fresh))) -1)))
 
-  ;; Reserve WAL file extents ahead of end using KEEP_SIZE fallocate so pwrite avoids per-write extent growth.
+  ;; Reserve WAL file extents ahead of end so pwrite avoids per-write extent growth. Retry on the next write after EAGAIN.
   (def- wal-writer-prealloc ((fd i64) (end i64) (aend i64) (chunk i64)) -> i64 (!fs)
     (if (or (fx< aend 0) (fx<= (fx+ end 4096) aend))
       aend
-      (let ((new-end (fx* (fx+ (fx/ (fx+ end 4096) chunk) 1) chunk)))
-        (if (fx< (fd-fallocate-keep-size fd end (fx- new-end end)) 0) -1 new-end))))
+      (let* ((new-end (fx* (fx+ (fx/ (fx+ end 4096) chunk) 1) chunk))
+             (rc (fd-fallocate-keep-size fd end (fx- new-end end))))
+        (cond ((fx= rc -11) aend)
+              ((fx< rc 0) -1)
+              (t new-end)))))
 
   ;; Atomically fence shared token, close fd once (skipping close on -EBADF), and return a fenced WalWriteErr.
   (def- wal-writer-fail ((w WalWriter) (rc i64) (msg str)) -> WalWriteOut (!fs)

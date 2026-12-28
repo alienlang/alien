@@ -8,6 +8,7 @@
 ;;; 4. disk-db-put-row-fast commits survive reopen in Tier 1 and Tier 2, the Tier 2 KEEP_SIZE preallocation keeps the
 ;;;    WAL file size equal to the logical WAL offset, and recovery classifies zero tails and torn last frames (CRC slot
 ;;;    lost) as torn tails but a complete frame with a bad CRC as corruption.
+;;; 5. Both storage and positional writers retry KEEP_SIZE allocation after a transient EAGAIN.
 
 (import result :as res)
 (import db.types :as dbt)
@@ -234,15 +235,69 @@
                   (and (not (null mq)) oq-err))
          (w51-chk "a bad header CRC before a valid frame is corruption" (and (not (null mc)) oc-err)))))
 
+;; Drive two real writes through the positional WAL writer.
+(def- w51-writer-append-two ((path str)) -> bool (!fs !fs-ro)
+  (let* ((_ (write-file path "header"))
+         (fd (fd-open path 2 0))
+         (w (wal/wal-writer-open fd 6 (wal/WalSyncAlways) 32768)))
+    (match (wal/wal-writer-append w "a" nil)
+      ((res/Err _) nil)
+      ((res/Ok w1)
+       (match (wal/wal-writer-append w1 "b" nil)
+         ((res/Err _) nil)
+         ((res/Ok w2)
+          (let* ((ok (fx= (wal/wal-writer-disk-offset w2) 8))
+                 (closed (wal/wal-writer-close w2)))
+            (match closed ((res/Ok _) ok) (_ nil)))))))))
+
+;; Run the selected WAL path in the syscall-injected child.
+(def- w51-reservation-child ((kind str) (path str)) -> i64 (!io !fs !fs-ro !try)
+  (let ((ok (if (equal kind "storage")
+              (match (w51-make path (stor/DurableTier2Sync) 3) (nil nil) (pr (cdr pr)))
+              (w51-writer-append-two path))))
+    (if ok (progn (print "W51_RESERVATION_CHILD_OK") 0) (error (cat kind " WAL writes failed")))))
+
+;; Inject EAGAIN once and require a successful second reservation on the next write.
+(def- w51-reservation-retry ((strace str) (root str) (kind str)) -> bool (!io !exec)
+  (let* ((r (sys-exec (list strace "-qq" "-e" "trace=fallocate" "-e" "inject=fallocate:error=EAGAIN:when=1"
+                            (car (sys-argv)) "--reservation-child" kind (cat root "/" kind "-retry"))
+                      ""))
+         (trace (nth 2 r))
+         (again (string-find trace "EAGAIN" 0))
+         (next (if (fx>= again 0) (string-find trace "fallocate(" again) -1))
+         (ok (and (fx= (car r) 0) (fx>= (string-find (nth 1 r) "W51_RESERVATION_CHILD_OK" 0) 0)
+                  (fx>= next 0) (fx>= (string-find trace "= 0" next) 0))))
+    (if (w51-chk (cat kind " WAL must retry after EAGAIN
+" (nth 1 r) trace) ok)
+      (progn (print (cat "[PASS] " kind " WAL retries preallocation after EAGAIN")) t)
+      nil)))
+
+;; Run fault injection where strace is available and the host permits tracing.
+(def- w51-reservation-retries ((root str)) -> bool (!io !fs-ro !exec)
+  (let ((strace (sh/which "strace")))
+    (if (and (stringp strace) (fx= (car (sys-exec (list strace "-qq" "-o" "/dev/null" "/bin/true") "")) 0))
+      (let ((storage-ok (w51-reservation-retry strace root "storage"))
+            (writer-ok (w51-reservation-retry strace root "writer")))
+        (and storage-ok writer-ok))
+      (progn (print "[SKIP] WAL preallocation retry: strace unavailable") t))))
+
 ;; Runs every case in a private scratch directory and returns the process exit code.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+(def- w51-suite () -> i64 (!io !fs !fs-ro !try !exec)
   (let ((ok (sh/with-temp-dir "alien_w51_wal"
               (lambda ((root str)) -> bool
                 (let* ((c1 (w51-crc))
                        (c2 (w51-fallocate root))
                        (c3 (w51-frames))
-                       (c4 (w51-storage root)))
-                  (and c1 c2 c3 c4))))))
+                       (c4 (w51-storage root))
+                       (c5 (w51-reservation-retries root)))
+                  (and c1 c2 c3 c4 c5))))))
     (if ok
       (progn (print "[PASS] w51_wal_crc32c: CRC32C builtins, fd-fallocate, fast-path frames, zero-tail recovery") 0)
       (progn (print "[FAIL] w51_wal_crc32c") 1))))
+
+;; Dispatch traced children directly so they never launch another strace.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (equal (car args) "--reservation-child")
+      (w51-reservation-child (nth 1 args) (nth 2 args))
+      (w51-suite))))

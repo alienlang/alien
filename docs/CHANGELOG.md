@@ -155,6 +155,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   store. Now no change writes to the live slot. `backup` and `restore` refuse a backup file inside the store directory. See
   [Store File Permissions](os/os-vault.md#store-file-permissions-toolsalienkeyaln).
 
+- Windows x64 ACR now supports `fd-fallocate-keep-size` on writable files for WAL preallocation.
+
 - Moved 33 benchmark files from `bench/ml/` into its `h100/`, `a100/` and `standalone/` folders. Seven
   standalone files changed only the paths in their usage text and commands, and the rest did not change a byte. The H100 certs and collectors now find each source by its recorded name, scan `bench/ml/` and
   every direct subfolder, hash the file on disk, and fail when it is missing, misplaced, linked or has a second copy. New tests
