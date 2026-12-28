@@ -64,13 +64,13 @@
 (def- dist-stale? (got) -> bool
   (and (pairp got) (eq (car got) 'err) (h/stale? (d/rterr-code (cdr got)) (d/rterr-msg (cdr got)))))
 
-;; Both files open at once: each side refuses the id of the other and lists and closes its own file only. Both count
-;; their files from one, so without separate ranges the two ids would be equal. The file on disk loses its name once
-;; it is open.
+;; Both files open at once: each side issues its own file id, refuses the id of the other, and lists and closes its
+;; own file only. io/register.aln draws safetensors ids from a per-context generation block, while the dist wire uses
+;; its own range. The file on disk loses its name once it is open.
 (def- files ((reg rt/VerbRegistry) (host rt/RtState) st (path str)) -> bool (!ffi !dyn !actors)
   (let* ((a (host-id "open a" (host-rpc reg host (cat "SAFETENSORS_OPEN " path))))
          (_ (x-unlink path)) (b (h/first-word "open b" (dist st "DIST_SAFETENSORS_OPEN /data/b"))))
-    (h/check "both are the first file of their side" (equal b (h/twin a)))
+    (h/check "each side issues a distinct file id" (not (equal a b)))
     (h/check "dist refuses the plain id" (and (dist-stale? (dist st (cat "DIST_SAFETENSORS_LIST " a " 0 9")))
                                               (dist-stale? (dist st (cat "DIST_SAFETENSORS_INFO " a " #0")))
                                               (dist-stale? (dist st (cat "DIST_SAFETENSORS_LOAD " a " #0 raw")))
