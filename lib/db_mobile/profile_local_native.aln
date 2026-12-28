@@ -12,10 +12,13 @@
 (def- local-init-cb () -> loc/LocalState
   (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)))
 
+;; Adapt the step result to the native ABI callbacks.
+(def- local-step-result ((out loc/LocalStepOut)) -> (pair loc/LocalState (pair str bool))
+  (cons (loc/local-stepout-state out) (cons (loc/local-stepout-resp out) (loc/local-stepout-poisoned out))))
+
 ;; Step callback bridging LocalState to local-step-raw.
 (def- local-step-cb ((st loc/LocalState) (raw str)) -> (pair loc/LocalState (pair str bool))
-  (let ((out (loc/local-step-raw st raw)))
-    (cons (loc/local-stepout-state out) (cons (loc/local-stepout-resp out) (loc/local-stepout-poisoned out)))))
+  (local-step-result (loc/local-step-raw st raw)))
 
 ;; Return the compiled profile level (0 = local).
 (def adm-profile-level () -> i64 (sc/PROFILE-LOCAL))
@@ -61,14 +64,12 @@
 ;; Pure ext-bytes open-load callback bridging LocalState to step-load-ext.
 (def- local-load-ext-cb ((st loc/LocalState) (nm str) (eb ext-bytes) (hm bool))
     -> (pair loc/LocalState (pair str bool))
-  (let ((out (sopen/step-load-ext st nm eb hm)))
-    (cons (loc/local-stepout-state out) (cons (loc/local-stepout-resp out) (loc/local-stepout-poisoned out)))))
+  (local-step-result (sopen/step-load-ext st nm eb hm)))
 
 ;; Pure ext-bytes checkpoint-attach callback bridging LocalState to step-ckpt-attach-ext.
 (def- local-ckpt-attach-cb ((st loc/LocalState) (nm str) (eb ext-bytes) (hm bool))
     -> (pair loc/LocalState (pair str bool))
-  (let ((out (loc/step-ckpt-attach-ext st nm eb hm)))
-    (cons (loc/local-stepout-state out) (cons (loc/local-stepout-resp out) (loc/local-stepout-poisoned out)))))
+  (local-step-result (loc/step-ckpt-attach-ext st nm eb hm)))
 
 ;; Attach a host-mapped ext-bytes segment during open on per-thread R1 handle h.
 (def adm-load-ext-r1 ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi

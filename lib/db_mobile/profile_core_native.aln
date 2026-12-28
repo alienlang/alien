@@ -13,10 +13,13 @@
 (def- core-init-cb () -> core/CoreState
   (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
 
+;; Adapt the step result to the native ABI callbacks.
+(def- core-step-result ((out core/StepOut)) -> (pair core/CoreState (pair str bool))
+  (cons (core/stepout-state out) (cons (core/stepout-resp out) (core/stepout-poisoned out))))
+
 ;; Step callback bridging CoreState to core-step-raw.
 (def- core-step-cb ((st core/CoreState) (raw str)) -> (pair core/CoreState (pair str bool))
-  (let ((out (core/core-step-raw st raw)))
-    (cons (core/stepout-state out) (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+  (core-step-result (core/core-step-raw st raw)))
 
 ;; Return the compiled profile level (1 = core).
 (def adm-profile-level () -> i64 (sc/PROFILE-CORE))
@@ -40,10 +43,8 @@
 ;; Zero-64KiB-copy OP-OPEN-SELECT prefix callback bridging CoreState to fast-step-open-select-prefix.
 (def- core-open-select-cb ((st core/CoreState) (sl i64) (prefix str))
     -> (? (pair core/CoreState (pair str bool)))
-  (let ((out (sopen/fast-step-open-select-prefix st sl prefix (pr/ADMP-MAX-HEAP-BYTES))))
-    (if (null out)
-      nil
-      (cons (core/stepout-state out) (cons (core/stepout-resp out) (core/stepout-poisoned out))))))
+  (when-some (out (sopen/fast-step-open-select-prefix st sl prefix (pr/ADMP-MAX-HEAP-BYTES)))
+    (core-step-result out)))
 
 ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap).
 (def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
@@ -62,22 +63,26 @@
 ;; Pure ext-bytes open-load callback bridging CoreState to step-load-ext.
 (def- core-load-ext-cb ((st core/CoreState) (nm str) (eb ext-bytes) (hm bool))
     -> (pair core/CoreState (pair str bool))
-  (let ((out (sopen/step-load-ext st nm eb hm)))
-    (cons (core/stepout-state out) (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+  (core-step-result (sopen/step-load-ext st nm eb hm)))
 
 ;; Pure ext-bytes checkpoint-attach callback bridging CoreState to step-ckpt-attach-ext.
 (def- core-ckpt-attach-cb ((st core/CoreState) (nm str) (eb ext-bytes) (hm bool))
     -> (pair core/CoreState (pair str bool))
-  (let ((out (loc/step-ckpt-attach-ext st nm eb hm)))
-    (cons (core/stepout-state out) (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+  (core-step-result (loc/step-ckpt-attach-ext st nm eb hm)))
+
+;; Validate and attach a host-mapped slot for open or checkpoint.
+(def- core-attach-ext ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int) (checkpoint? bool))
+    -> i64 !ffi
+  (fext/r1-adm-attach-ext h name-ptr name-len slot-tok dst cap
+    (if checkpoint? core-ckpt-attach-cb core-load-ext-cb)))
 
 ;; Attach a host-mapped ext-bytes segment during open on per-thread R1 handle h.
 (def adm-load-ext-r1 ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
-  (fext/r1-adm-attach-ext h name-ptr name-len slot-tok dst cap core-load-ext-cb))
+  (core-attach-ext h name-ptr name-len slot-tok dst cap nil))
 
 ;; Attach a host-mapped ext-bytes replacement segment during checkpoint on per-thread R1 handle h.
 (def adm-ckpt-attach-ext-r1 ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
-  (fext/r1-adm-attach-ext h name-ptr name-len slot-tok dst cap core-ckpt-attach-cb))
+  (core-attach-ext h name-ptr name-len slot-tok dst cap t))
 
 ;; Close and free per-thread R1 handle h.
 (def adm-close-r1 ((h int)) -> i64 !ffi
