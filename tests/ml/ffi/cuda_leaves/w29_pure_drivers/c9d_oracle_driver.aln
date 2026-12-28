@@ -1,20 +1,22 @@
-;;; tests/ml/ffi/cuda_leaves/w29_pure_drivers/c9d_oracle_driver.aln -- Pure-Alien differential oracle for Wave C9D.
-;;; Calls the freestanding Typed Alien-S leaves behind ext/ml/dw_gpu/dw_guards.h (ext/ml/kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln)
-;;; directly through the C ABI and compares every result with the independent Typed Alien-S reference and corpus
-;;; (m18_c9d_reference.aln and m18_c9d_corpus.aln). The dw_*_inline wrappers in dw_guards.h are thin casts around
-;;; the same c9d_* leaves with sizeof(DwConfig)==176 and sizeof(DwArenaPlan)==216; the host whitebox
-;;; (dw_host_whitebox_cabi.aln through dw_test_fn) covers those wrappers, while this driver covers the leaves
-;;; with hostile lengths, overlapping slices, guard pages, and 17M scale patterns. No C is compiled for this
-;;; oracle: the header guard and shared-library probes stay in the main suite as small C-ABI smoke callers.
+;;; tests/ml/ffi/cuda_leaves/w29_pure_drivers/c9d_oracle_driver.aln -- Differential oracle for Wave C9D, in Alien.
+;;;
+;;; Every sweep goes through the static inline wrappers of ext/ml/dw_gpu/dw_guards.h (see dw_guard_calls.aln), so a wrong
+;;; cast, size, constant or argument order in the header fails here. The wrappers call the Typed Alien-S leaves in
+;;; ext/ml/kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln. Expected values come from the independent reference and
+;;; corpus in m18_c9d_reference.aln and m18_c9d_corpus.aln. The c9d_* leaves are called directly only with arguments that no
+;;; wrapper can pass: hostile lengths, byte-shifted overlapping slices and high bits above a narrow C type.
+;;;
+;;;   c9d_oracle_driver           the full sweep; prints C9D_ORACLE_OK
+;;;   c9d_oracle_driver --short   fewer random plans and scale patterns, for Memcheck and the planted header faults; prints
+;;;                                C9D_ORACLE_SHORT_OK
 (import native_buffers :as n)
+(import w29_pure_drivers.dw_guard_calls :as dw)
 
 (extern-c c9d_validate_config "c9d_validate_config" ((cfg c-ptr) (len i64)) -> i64)
 (extern-c c9d_arena_plan "c9d_arena_plan" ((cfg c-ptr) (cn i64) (out c-ptr) (on i64)) -> i64)
 (extern-c c9d_plan_equal "c9d_plan_equal" ((a c-ptr) (an i64) (b c-ptr) (bn i64)) -> i64)
 (extern-c c9d_dense_hint "c9d_dense_hint" ((hmin u64) (hmax u64) (cap u64) (signed i64) (out c-ptr) (on i64)) -> i64)
 (extern-c c9d_mask_valid_tail "c9d_mask_valid_tail" ((words c-ptr) (bw i64) (rows u64)) -> i64)
-(extern-c c9d_sort_flags "c9d_sort_flags" ((flags u64) (dtype u64)) -> i64)
-(extern-c c9d_scale_f32_ok "c9d_scale_f32_ok" ((s f32)) -> i64)
 (extern-c c9d_bf16_bits_ok "c9d_bf16_bits_ok" ((bits u64)) -> i64)
 (extern-c test_c9d_validate "test_c9d_validate" ((cfg c-ptr) (len i64)) -> i64)
 (extern-c test_c9d_plan "test_c9d_plan" ((cfg c-ptr) (cn i64) (out c-ptr) (on i64)) -> i64)
@@ -91,15 +93,7 @@
     (chk! "ref_plan rc range" (and (>= rc 0) (<= rc 3)))
     rc))
 
-;; Calls the production leaf planner exactly as dw_compute_plan_inline does.
-(def- leaf-plan ((c int) (p int)) -> int !ffi
-  (c9d_arena_plan c (cfg-bytes) p (plan-bytes)))
-
-;; Calls the production leaf validator exactly as dw_validate_config does.
-(def- leaf-validate ((c int)) -> int !ffi
-  (c9d_validate_config c (cfg-bytes)))
-
-;; Checks leaf plan against the reference plan, untouched bytes on error, and validate parity.
+;; Checks the header planner against the reference plan, untouched bytes on error, and validate parity.
 (def- same! ((c int)) -> bool !ffi
   (let ((a (n/buffer (plan-bytes))))
     (defer (n/native-free a))
@@ -107,26 +101,18 @@
       (defer (n/native-free b))
       (let ((was (n/buffer (plan-bytes))))
         (defer (n/native-free was))
-        (fill! a 165 (plan-bytes))
-        (copy! was a (plan-bytes))
-        (copy! b a (plan-bytes))
-        (let* ((want (ref-plan c b))
-               (got (leaf-plan c a)))
-          (chk! "same plan" (and (= got want) (mem-eq a b (plan-bytes))))
-          (chk! "same untouched on error" (or (= want (dw-ok)) (mem-eq a was (plan-bytes))))
-          (chk! "same validate" (= (leaf-validate c) (test_c9d_validate c (cfg-bytes))))
-          t)))))
+        (same-scratch! c a b was)))))
 
-;; Checks leaf against reference reusing caller scratch, avoiding per-call allocation.
+;; The same checks on scratch blocks of the caller, without an allocation per call.
 (def- same-scratch! ((c int) (a int) (b int) (was int)) -> bool !ffi
   (fill! a 165 (plan-bytes))
   (copy! was a (plan-bytes))
   (copy! b a (plan-bytes))
   (let* ((want (ref-plan c b))
-         (got (leaf-plan c a)))
+         (got (dw/plan! c a)))
     (chk! "same plan" (and (= got want) (mem-eq a b (plan-bytes))))
     (chk! "same untouched on error" (or (= want (dw-ok)) (mem-eq a was (plan-bytes))))
-    (chk! "same validate" (= (leaf-validate c) (test_c9d_validate c (cfg-bytes))))
+    (chk! "same validate" (= (dw/validate c) (test_c9d_validate c (cfg-bytes))))
     t))
 
 ;; Returns the next corpus draw and advances the seed cell in place.
@@ -179,7 +165,7 @@
     (n/write-word! c 168 budget)
     (same-scratch! c a b was)
     (chk! "fuzz budget"
-      (= (leaf-plan c pl) (if (< k 0) (err-budget) (dw-ok))))
+      (= (dw/plan! c pl) (if (< k 0) (err-budget) (dw-ok))))
     t))
 
 ;; Eight hostile mutations per fuzz config, tallying the reference status.
@@ -213,17 +199,17 @@
     (progn
       (fill-base-cfg! seed vec c)
       (if (= vec 1) (n/write-u32! c 72 32))
-      (field-sweep-i! seed c m a b was 0)
+      (field-sweep-i! c m a b was 0)
       (field-sweep-vec! seed (+ vec 1) c m a b was))))
 
 ;; Recursive sweep over the 4224 bit-boundary edits of one config.
-(def- field-sweep-i! ((seed int) (c int) (m int) (a int) (b int) (was int) (i int)) -> bool !ffi
+(def- field-sweep-i! ((c int) (m int) (a int) (b int) (was int) (i int)) -> bool !ffi
   (if (>= i 4224) t
     (progn
       (copy! m c (cfg-bytes))
       (chk! "field rc" (= (test_c9d_field m (cfg-bytes) i) 0))
       (same-scratch! m a b was)
-      (field-sweep-i! seed c m a b was (+ i 1)))))
+      (field-sweep-i! c m a b was (+ i 1)))))
 
 ;; Checks every nonempty overlap of out against cfg at an exact expected image.
 (def- check-overlaps! ((c int) (want int)) -> bool !ffi
@@ -234,11 +220,11 @@
       (defer (n/native-free buf))
       (let ((exp (n/buffer (+ (* 2 (plan-bytes)) (cfg-bytes)))))
         (defer (n/native-free exp))
-        (overlap-delta! c plan buf exp want (+ 1 (- (plan-bytes))) 0)
+        (overlap-delta! c plan buf exp want (+ 1 (- (plan-bytes))))
         t))))
 
 ;; Recursive overlap scan over delta in [1-plan, cfg).
-(def- overlap-delta! ((c int) (plan int) (buf int) (exp int) (want int) (delta int) (n int)) -> bool !ffi
+(def- overlap-delta! ((c int) (plan int) (buf int) (exp int) (want int) (delta int)) -> bool !ffi
   (if (>= delta (cfg-bytes)) t
     (progn
       (fill! buf 165 (+ (* 2 (plan-bytes)) (cfg-bytes)))
@@ -247,8 +233,8 @@
       (if (= want (dw-ok)) (copy! (ffi-ptr-add exp (+ (plan-bytes) delta)) plan (plan-bytes)))
       (let ((got (c9d_arena_plan (ffi-ptr-add buf (plan-bytes)) (cfg-bytes) (ffi-ptr-add buf (+ (plan-bytes) delta)) (plan-bytes))))
         (if (not (and (= got want) (mem-eq buf exp (+ (* 2 (plan-bytes)) (cfg-bytes)))))
-          (error (cat "tables=" (str n) " delta=" (str delta) " want=" (str want))))
-        (overlap-delta! c plan buf exp want (+ delta 1) n)))))
+          (error (cat "C9D_FAIL: overlap tables=" (str (n/read-u32 c 24)) " delta=" (str delta) " want=" (str want))))
+        (overlap-delta! c plan buf exp want (+ delta 1))))))
 
 ;; Relational layouts with zero and failing budgets plus invalid-program cases.
 (def- planner-overlaps! () -> bool !ffi
@@ -334,15 +320,15 @@
 ;; NULL and short-call results plus the exact short-output refusal.
 (def- edges-priority! ((c int) (p int) (q int)) -> bool !ffi
   (chk! "short out" (= (c9d_arena_plan c (cfg-bytes) p (- (plan-bytes) 1)) 1))
-  (chk! "null validate" (and (= (leaf-validate 0) 1) (= (c9d_validate_config 0 9223372036854775807) 1)))
-  (chk! "null plan" (and (= (leaf-plan 0 p) 1) (= (leaf-plan c 0) 1)))
+  (chk! "null validate" (and (= (dw/validate 0) 1) (= (c9d_validate_config 0 9223372036854775807) 1)))
+  (chk! "null plan" (and (= (dw/plan! 0 p) 1) (= (dw/plan! c 0) 1)))
   (chk! "untouched bad" (mem-eq p q (plan-bytes)))
   (n/write-u32! c 36 4294967295)
-  (chk! "cfg wins over null" (= (leaf-plan c 0) (err-plan)))
+  (chk! "cfg wins over null" (= (dw/plan! c 0) (err-plan)))
   (n/write-u32! c 36 1)
   (n/write-word! c 168 1)
-  (chk! "null over budget" (= (leaf-plan c 0) (err-arg)))
-  (chk! "budget" (= (leaf-plan c p) (err-budget)))
+  (chk! "null over budget" (= (dw/plan! c 0) (err-arg)))
+  (chk! "budget" (= (dw/plan! c p) (err-budget)))
   (chk! "untouched priority" (mem-eq p q (plan-bytes)))
   (n/write-word! c 168 0)
   t)
@@ -406,7 +392,7 @@
   (let ((u (n/zero-buffer 1 216)))
     (defer (n/native-free u))
     (copy! u c (cfg-bytes))
-    (chk! "overlay" (and (= (ref-plan c q) 0) (= (leaf-plan u u) 0)))
+    (chk! "overlay" (and (= (ref-plan c q) 0) (= (dw/plan! u u) 0)))
     (chk! "overlay bytes" (mem-eq u q (plan-bytes)))
     t))
 
@@ -441,25 +427,23 @@
   (n/write-u32! c 104 1)
   (largest-rows! c 0)
   (same! c)
-  (chk! "largest" (and (= (leaf-plan c p) 0) (u64< (u64 (rd-u64 p 208)) 36028797018963968)))
+  (chk! "largest" (and (= (dw/plan! c p) 0) (u64< (u64 (rd-u64 p 208)) 36028797018963968)))
   t)
 
 ;; Fills the six build rows at the plan limit.
 (def- largest-rows! ((c int) (i int)) -> bool !ffi
   (if (>= i 6) t (progn (n/write-word! c (+ 112 (* i 8)) 536870911) (largest-rows! c (+ i 1)))))
 
-;; Equality ignores exactly the padding bytes [8, 16).
+;; Equality ignores exactly the padding bytes [8, 16). Only the leaf takes lengths, so those checks call it directly.
 (def- edges-equality! ((seed int)) -> bool !ffi
   (let ((base (base-cfg seed 1)))
     (defer (n/native-free base))
     (let ((a (n/buffer (plan-bytes))))
       (defer (n/native-free a))
-      (chk! "eq plan" (= (leaf-plan base a) 0))
+      (chk! "eq plan" (= (dw/plan! base a) 0))
       (eq-byte! a 0)
-      (chk! "eq self" (= (c9d_plan_equal a (plan-bytes) a (plan-bytes)) 1))
-      (chk! "eq null" (and (= (c9d_plan_equal 0 (plan-bytes) a (plan-bytes)) 0)
-                           (= (c9d_plan_equal a (plan-bytes) 0 (plan-bytes)) 0)
-                           (= (c9d_plan_equal 0 (plan-bytes) 0 (plan-bytes)) 0)))
+      (chk! "eq self" (= (dw/plan-equal a a) 1))
+      (chk! "eq null" (and (= (dw/plan-equal 0 a) 0) (= (dw/plan-equal a 0) 0) (= (dw/plan-equal 0 0) 0)))
       (chk! "eq badlen" (and (= (c9d_plan_equal a (- (plan-bytes) 1) a (plan-bytes)) 0)
                              (= (c9d_plan_equal a (plan-bytes) a -9223372036854775808) 0)
                              (= (c9d_plan_equal a -1 a (plan-bytes)) 0)
@@ -481,11 +465,10 @@
         (let ((byte (u64->i64 (u64-and (u64 (ffi-read-u8 b i)) 255))))
           (ffi-write-u8 b i (u64->i64 (u64-xor (u64 (u64-and (u64 byte) 255)) (u64-shl 1 bit))))
           (let ((want (if (and (>= i 8) (< i 16)) 1 0)))
-            (chk! "eq bit" (and (= (c9d_plan_equal a (plan-bytes) b (plan-bytes)) want)
-                                  (= (c9d_plan_equal b (plan-bytes) a (plan-bytes)) want)))
+            (chk! "eq bit" (and (= (dw/plan-equal a b) want) (= (dw/plan-equal b a) want)))
             (eq-bit! a i (+ bit 1))))))))
 
-;; Integer wrappers against the exact unsigned span formula.
+;; Dense hints against the exact unsigned span formula.
 (def- hints! () -> bool !ffi
   (let ((v (n/zero-buffer 14 8)))
     (defer (n/native-free v))
@@ -506,15 +489,15 @@
     (hints-null!)
     (hints-i! v 0)))
 
-;; Null and negative-length dense hints, checked once outside the triple sweep.
+;; Null spans and hostile span lengths, checked once outside the triple sweep.
 (def- hints-null! () -> bool !ffi
   (let ((s2 (n/buffer 8)))
     (defer (n/native-free s2))
     (n/write-word! s2 0 77)
-    (chk! "hint null" (and (= (c9d_dense_hint 1 2 9 0 0 8) 0)
-                           (= (c9d_dense_hint 1 2 9 0 s2 7) 0)))
-    (chk! "hint neglen" (and (= (c9d_dense_hint 1 2 9 1 s2 -9223372036854775808) 0)
-                             (= (rd-u64 s2 0) 77)))
+    (chk! "hint null" (and (= (dw/hint-u64 1 2 9 0) 0) (= (dw/hint-i64 1 2 9 0) 0)))
+    (chk! "hint span length" (and (= (c9d_dense_hint 1 2 9 0 s2 7) 0)
+                                  (= (c9d_dense_hint 1 2 9 1 s2 -9223372036854775808) 0)
+                                  (= (rd-u64 s2 0) 77)))
     t))
 
 ;; Recursive dense-hint triple sweep over the 2744 value triples.
@@ -538,7 +521,7 @@
           (let* ((d (u64->i64 (u64- (u64 hi) (u64 lo))))
                  (fits (and (not (= (u64 cap) 0)) (u64< (u64 d) (u64 cap))))
                  (want (and (or (u64< (u64 lo) (u64 hi)) (= (u64 lo) (u64 hi))) fits)))
-            (chk! "hint u64" (and (= (c9d_dense_hint lo hi cap 0 s 8) (if want 1 0))
+            (chk! "hint u64" (and (= (dw/hint-u64 lo hi cap s) (if want 1 0))
                                   (u64= (u64 (rd-u64 s 0)) (if want (u64+ (u64 d) 1) 77))))))
         (hints-sgn! v i j k))
       (hints-k! v i j (+ k 1)))))
@@ -552,11 +535,11 @@
       (let* ((d (u64->i64 (u64- (u64 hi) (u64 lo))))
              (fits (and (not (= (u64 cap) 0)) (u64< (u64 d) (u64 cap))))
              (want (and (<= (to-s64 lo) (to-s64 hi)) fits)))
-        (chk! "hint i64" (and (= (c9d_dense_hint lo hi cap 1 s 8) (if want 1 0))
+        (chk! "hint i64" (and (= (dw/hint-i64 (to-s64 lo) (to-s64 hi) cap s) (if want 1 0))
                               (u64= (u64 (rd-u64 s 0)) (if want (u64+ (u64 d) 1) 77))))))
       t))
 
-;; Validity-bitmap tails with direct leaf and wrapper byte accounting.
+;; Validity-bitmap tails: the header derives the byte length from the rows, the leaf takes it from the caller.
 (def- tails! ((seed int)) -> bool !ffi
   (let ((w (n/buffer 32)))
     (defer (n/native-free w))
@@ -574,7 +557,7 @@
         (let* ((idx (u64->i64 (u64-shr (u64 n0) 5)))
                (mask (u64->i64 (u64- (u64-shl 1 (u64-and (u64 n0) 31)) 1))))
           (n/write-u32! r (* idx 4) (u64->i64 (u64-and (u64 (n/read-u32 r (* idx 4))) (u64 mask))))))
-      (mask-tail-wrapper! w n0)
+      (dw/mask-tail! w n0)
       (chk! "tail" (mem-eq w r 32))
       (chk! "tail short"
         (= (c9d_mask_valid_tail w (+ (* (u64->i64 (u64-shr (u64 n0) 5)) 4) 3) n0)
@@ -593,9 +576,9 @@
 
 ;; Hostile row counts and negative slice lengths.
 (def- tails-hostile! ((w int) (r int)) -> bool !ffi
-  (mask-tail-wrapper! 0 0)
-  (mask-tail-wrapper! 0 33)
-  (mask-tail-wrapper! 0 -1)
+  (dw/mask-tail! 0 0)
+  (dw/mask-tail! 0 33)
+  (dw/mask-tail! 0 18446744073709551615)
   (let ((h (n/zero-buffer 5 8)))
     (defer (n/native-free h))
     (n/write-word! h 0 9223372036854775807)
@@ -626,75 +609,101 @@
   (chk! "final tail" (mem-eq w r 32))
   t)
 
-;; Applies the dw_mask_valid_tail wrapper byte formula to one call.
-(def- mask-tail-wrapper! ((words int) (rows int)) -> bool !ffi
-  (let ((bw (u64->i64 (u64* (u64+ (u64-shr (u64 rows) 5) 1) 4))))
-    (c9d_mask_valid_tail words bw (u64 rows))
-    t))
-
-;; Sort flags, BF16 bits, and the full f32 scale sweep.
-(def- scalars! ((seed int)) -> bool !ffi
+;; Sort flags, dictionaries, narrow float bits, and the first scales patterns of the f32 scale sweep.
+(def- scalars! ((seed int) (scales i64)) -> bool !ffi
   (scalars-sort! seed 0)
+  (scalars-join! 0)
   (scalars-bf16! 0)
-  (scalars-scale! 0 17152383)
-  t)
+  (scalars-fp16! 0)
+  (scalars-fp8! 0)
+  (scalars-scale! 0 scales))
 
-;; Sort-flag sweep over 32 base flags and 40 hostile dtypes.
-(def- scalars-sort! ((seed int) (f int)) -> bool !ffi
-  (if (>= f 32) t
-    (progn (scalars-sort-t! seed f 0) (scalars-sort! seed (+ f 1)))))
+;; Sort-flag sweep over 32 base flags and 88 dtypes.
+(def- scalars-sort! ((seed int) (f i64)) -> bool !ffi
+  (if (fx>= f 32) t
+    (progn (scalars-sort-t! seed f 0) (scalars-sort! seed (fx+ f 1)))))
 
-;; Inner sort-flag loop over one dtype.
-(def- scalars-sort-t! ((seed int) (f int) (t0 int)) -> bool !ffi
-  (if (>= t0 40) t
+;; The i-th dtype: 0 to 19, single bits 12 to 31, then F32 and F64 with one stray bit from 8 to 31, which a narrowing cast
+;; would drop.
+(def- sort-dtype ((i i64)) -> i64
+  (cond
+    ((fx< i 20) i)
+    ((fx< i 40) (fxshl 1 (fx- i 8)))
+    (t (fx+ (fxshl 1 (fx+ 8 (fxshr (fx- i 40) 1))) (fx+ 5 (fxand i 1))))))
+
+;; The low 27 bits of the next corpus draw.
+(def- rnd27! ((seed int)) -> i64 !ffi
+  (let ((x (u64-and (u64 (rnd! seed)) 134217727))) (if (fixnump x) x (error "unreachable: 27-bit value"))))
+
+;; Inner sort-flag loop over one dtype, with 27 random bits above the five base flags.
+(def- scalars-sort-t! ((seed int) (f i64) (t0 i64)) -> bool !ffi
+  (if (fx>= t0 88) t
     (progn
-      (let* ((dt (if (< t0 20) t0 (u64->i64 (u64-shl 1 (u64- (u64 t0) 8)))))
-             (fl (u64->i64 (u64-or (u64 f) (u64-and (u64-shl (u64 (rnd! seed)) 5) 4294967295))))
-             (flt (or (= dt 5) (= dt 6)))
-             (bad (and (not (= (u64-and (u64 fl) 2) 0))
-                       (or (= (u64-and (u64 fl) 1) 0) (not flt)))))
-        (chk! "sort flags" (= (c9d_sort_flags fl dt) (if bad 1 0)))
-        (scalars-sort-t! seed f (+ t0 1))))))
+      (let* ((dt (sort-dtype t0))
+             (fl (fx+ f (fxshl (rnd27! seed) 5)))
+             (flt (or (fx= dt 5) (fx= dt 6)))
+             (bad (and (not (fx= (fxand fl 2) 0)) (or (fx= (fxand fl 1) 0) (not flt)))))
+        (chk! "sort flags" (= (dw/sort-flags fl dt) (if bad (err-arg) (dw-ok)))))
+      (scalars-sort-t! seed f (fx+ t0 1)))))
 
-;; All 65536 BF16 bit patterns against the exact magnitude domain.
-(def- scalars-bf16! ((b int)) -> bool !ffi
-  (if (>= b 65536) t
+;; Every pair of the 64 single-bit dictionary ids and 0: only equal ids join.
+(def- scalars-join! ((i int)) -> bool !ffi
+  (if (> i 64) t (progn (scalars-join-r! i 0) (scalars-join! (+ i 1)))))
+
+;; Dictionary id i of the join sweep.
+(def- dict-id ((i int)) -> int (if (= i 64) 0 (u64-shl 1 i)))
+
+;; Inner join loop over the right id.
+(def- scalars-join-r! ((i int) (j int)) -> bool !ffi
+  (if (> j 64) t
     (progn
-      (let* ((bits (u64->i64 (u64-shl (u64 b) 16)))
-             (mag (u64->i64 (u64-shl (u64-and (u64 b) 32767) 16)))
-             (finite (not (= (u64-and (u64-shr (u64 bits) 23) 255) 255)))
-             (want (and finite (or (= mag 0)
-                                   (and (>= (u64 mag) 730643660) (<= (u64 mag) 1399379109))))))
-        (chk! "bf16 bits" (and (= (c9d_bf16_bits_ok b) (if want 1 0))
-                               (= (c9d_bf16_bits_ok (u64-or (u64-shl (u64 -1) 16) (u64 b)))
-                                  (if want 1 0))))
-        (scalars-bf16! (+ b 1))))))
+      (chk! "join dictionaries" (= (dw/join-dicts (dict-id i) (dict-id j)) (if (= i j) (dw-ok) (err-arg))))
+      (scalars-join-r! i (+ j 1)))))
 
-;; Full f32 scale sweep with the thresholds rounded to f32 exactly.
-(def- scalars-scale! ((i int) (n int)) -> bool !ffi
-  (if (>= i n)
-    t
+;; All 65536 BF16 bit patterns against the exact magnitude domain. The leaf must ignore bits above 16.
+(def- scalars-bf16! ((b i64)) -> bool !ffi
+  (if (fx>= b 65536) t
     (progn
-      (let* ((bits (u64->i64 (u64-and (u64 (test_c9d_scale_bits i)) 4294967295)))
-             (f (f32-bits->f64 bits)))
-        (chk! "scale bits"
-          (= (c9d_scale_f32_ok f)
-             (if (and (not (= (u64-and (u64-shr (u64 bits) 23) 255) 255))
-                      (>= bits 730643660) (<= bits 1399379109))
-               1 0)))
-        (scalars-scale! (+ i 1) n)))))
+      (let* ((mag (fxshl (fxand b 32767) 16))
+             (want (if (or (fx= mag 0) (and (fx>= mag 730643660) (fx<= mag 1399379109))) 1 0)))
+        (chk! "bf16 bits" (= (dw/bf16-ok b) want))
+        (chk! "bf16 high bits" (= (c9d_bf16_bits_ok (+ 18446744073709486080 b)) want)))
+      (scalars-bf16! (fx+ b 1)))))
 
-;; Synthetic 0xb4-tagged ARM64 pointer check: unsigned equality and
-;; pointer addition keep the high bit without a signed round-trip.
+;; All 65536 FP16 bit patterns: magnitudes from 0x7C00 on are infinities and NaNs.
+(def- scalars-fp16! ((b i64)) -> bool !ffi
+  (if (fx>= b 65536) t
+    (progn (chk! "fp16 bits" (= (dw/fp16-ok b) (if (fx< (fxand b 32767) 31744) 1 0)))
+           (scalars-fp16! (fx+ b 1)))))
+
+;; All 256 FP8 E4M3 bit patterns: only magnitude 0x7F is a NaN.
+(def- scalars-fp8! ((b i64)) -> bool !ffi
+  (if (fx>= b 256) t
+    (progn (chk! "fp8 bits" (= (dw/fp8-ok b) (if (fx= (fxand b 127) 127) 0 1)))
+           (scalars-fp8! (fx+ b 1)))))
+
+;; f32 scale sweep. Positive finite f32 bits have the order of their values, and 730643660 and 1399379109 are 1e-12f and
+;; 1e12f, so the range also refuses negative, infinite and NaN patterns.
+(def- scalars-scale! ((i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n) t
+    (progn
+      (let ((bits (test_c9d_scale_bits i)))
+        (chk! "scale bits" (= (dw/scale-ok bits) (if (and (fx>= bits 730643660) (fx<= bits 1399379109)) 1 0))))
+      (scalars-scale! (fx+ i 1) n))))
+
+;; A tagged pointer with bit 63 set, as Android on arm64 returns, must survive a round trip through memory as an unsigned
+;; address. A signed load would make it negative, and a null or MAP_FAILED test would misread it.
 (def- high-bit-test! () -> bool !ffi
-  (let ((tagged 12970366926827028480))
-    (chk! "high-bit not failed" (not (= (u64 tagged) (u64 -1))))
-    (chk! "high-bit add" (= (ffi-ptr-add tagged 4096) 12970366926827032576))
-    (chk! "high-bit unsigned order" (u64< (u64 tagged) (u64 -1)))
-    t))
+  (let ((cell (n/buffer 8)) (tagged 12970366926827028480))
+    (defer (n/native-free cell))
+    (n/write-word! cell 0 tagged)
+    (let ((p (ffi-read-ptr cell 0)))
+      (chk! "high-bit load" (and (= p tagged) (= (ffi-read-u64 cell 0) tagged)))
+      (chk! "high-bit order" (and (u64< 0 (u64 p)) (> p 0) (u64< (u64 p) 18446744073709551615)))
+      (chk! "high-bit add" (= (ffi-ptr-add p 4096) 12970366926827032576)))))
 
-;; Runs every oracle section in C order and prints the success marker.
-(def main () -> i64 (!io !ffi)
+;; Runs every section on one corpus. fuzz counts base plans and scales counts f32 patterns.
+(def- run-all! ((fuzz int) (scales i64)) -> bool !ffi
   (let ((seed (n/zero-buffer 1 8)))
     (defer (n/native-free seed))
     (n/write-u32! seed 0 2135587861)
@@ -703,9 +712,15 @@
     (planner-edges! seed)
     (planner-overlaps!)
     (field-sweep! seed)
-    (fuzz-plans! seed 100000)
+    (fuzz-plans! seed fuzz)
     (hints!)
     (tails! seed)
-    (scalars! seed)
-    (print "C9D_ORACLE_OK")
-    0))
+    (scalars! seed scales)))
+
+;; Runs the full or the short sweep and prints its marker. The first 40960 scale patterns surround the ten edge values.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) (run-all! 100000 17152383) (print "C9D_ORACLE_OK") 0)
+      ((equal args (list "--short")) (run-all! 1000 40960) (print "C9D_ORACLE_SHORT_OK") 0)
+      (t (error "usage: c9d_oracle_driver [--short]")))))

@@ -9,6 +9,7 @@
 ;;; registry and engine run against a mock driver in tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln.
 ;;;
 ;;; This is a --lib object, so the drain workers can run on plain pthreads. Exit status: 0 pass, 1 failed check.
+(import w29_pure_drivers.dw_guard_calls :as dw)
 
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -23,7 +24,6 @@
 (extern-c cv-broadcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
 (extern-c th-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn (c-fn ((a c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
 (extern-c th-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
-(extern-c dw-fn "dw_test_fn" ((i i32)) -> c-ptr)
 
 ;; Raises unless ok holds; host-main reports the message.
 (def- chk! ((msg str) (ok bool)) -> bool (if ok t (error (cat "test_dw_host_whitebox: " msg))))
@@ -45,56 +45,6 @@
 ;; sizeof(DwConfig) and sizeof(DwArenaPlan).
 (def- cfg-bytes () -> i64 176)
 (def- plan-bytes () -> i64 216)
-
-;; ---------------------------------------------------------------------------
-;; The header's functions
-;; ---------------------------------------------------------------------------
-
-;; int dw_compute_plan_inline(cfg, plan).
-(def- plan! ((c int) (p int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (dw-fn 0) c p))
-
-;; int dw_arena_plan_equal_inline(a, b).
-(def- plan-equal ((a int) (b int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (dw-fn 1) a b))
-
-;; int dw_validate_dense_hint_i64(lo, hi, cap, &span) and its unsigned twin.
-(def- hint-i64 ((lo int) (hi int) (cap int) (span int)) -> i64 !ffi
-  (call-c-fn (c-fn (int int u64 c-ptr) -> i32) (dw-fn 2) lo hi cap span))
-(def- hint-u64 ((lo int) (hi int) (cap int) (span int)) -> i64 !ffi
-  (call-c-fn (c-fn (u64 u64 u64 c-ptr) -> i32) (dw-fn 3) lo hi cap span))
-
-;; void dw_mask_valid_tail(words, rows).
-(def- mask-tail! ((words int) (rows i64)) -> bool !ffi
-  (call-c-fn (c-fn (c-ptr u64) -> void) (dw-fn 4) words rows)
-  t)
-
-;; int dw_validate_sort_flags(flags, dtype) and int dw_validate_join_dicts(left, right).
-(def- sort-flags ((flags i64) (ty i64)) -> i64 !ffi (call-c-fn (c-fn (u32 u32) -> i32) (dw-fn 5) flags ty))
-(def- join-dicts ((l i64) (r i64)) -> i64 !ffi (call-c-fn (c-fn (u64 u64) -> i32) (dw-fn 6) l r))
-
-;; int dw_validate_{bf16,fp16}_bits(uint16_t), int dw_validate_fp8_e4m3_bits(uint8_t).
-(def- bf16-ok ((b i64)) -> i64 !ffi (call-c-fn (c-fn (u16) -> i32) (dw-fn 7) b))
-(def- fp16-ok ((b i64)) -> i64 !ffi (call-c-fn (c-fn (u16) -> i32) (dw-fn 8) b))
-(def- fp8-ok ((b i64)) -> i64 !ffi (call-c-fn (c-fn (u8) -> i32) (dw-fn 9) b))
-
-;; int dw_validate_scale_f32(s) of the f32 with these bits.
-(def- scale-ok ((bits i64)) -> i64 !ffi (call-c-fn (c-fn (f32) -> i32) (dw-fn 10) (f32-bits->f64 bits)))
-
-;; int dw_validate_config(cfg).
-(def- validate ((c int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (dw-fn 11) c))
-
-;; Config validation wrapper matches the planner admission for admitted and hostile configs.
-(def- validate-configs! ((c int) (p int)) -> bool !ffi
-  (rel-only! c)
-  (chk! "validate admitted" (fx= (validate c) (dw-ok)))
-  (chk! "validate null" (fx= (validate 0) (err-arg)))
-  (hybrid-vec! c)
-  (put-u32s! c '((0 99)))
-  (chk! "validate bad abi" (fx= (validate c) (err-arg)))
-  (rel-only! c)
-  (put-u32s! c '((28 3)))
-  (chk! "validate bad parts" (fx= (validate c) (err-plan)))
-  (chk! "validate matches plan" (fx= (plan! c p) (validate c)))
-  t)
 
 ;; ---------------------------------------------------------------------------
 ;; Configurations
@@ -133,26 +83,26 @@
 ;; Exact region sizes of both configurations and plan determinism.
 (def- planner-parity! ((c int) (p int) (q int)) -> bool !ffi
   (rel-only! c)
-  (chk! "relational plan" (and (fx= (plan! c p) (dw-ok)) (fx= (plan! c q) (dw-ok))))
-  (chk! "equal plans compare equal" (fx= (plan-equal p q) 1))
+  (chk! "relational plan" (and (fx= (dw/plan! c p) (dw-ok)) (fx= (dw/plan! c q) (dw-ok))))
+  (chk! "equal plans compare equal" (fx= (dw/plan-equal p q) 1))
   (chk! "relational sz_r2" (= (ffi-read-u64 p 56) 0))
   (chk! "relational sz_r3" (= (ffi-read-u64 p 72) 2048))
   (chk! "relational slab bytes" (= (ffi-read-u64 p 208) 278654976))
   (hybrid-vec! c)
-  (chk! "hybrid plan" (fx= (plan! c q) (dw-ok)))
-  (chk! "different plans compare unequal" (fx= (plan-equal p q) 0))
+  (chk! "hybrid plan" (fx= (dw/plan! c q) (dw-ok)))
+  (chk! "different plans compare unequal" (fx= (dw/plan-equal p q) 0))
   (chk! "hybrid sz_r2" (= (ffi-read-u64 q 56) 119410432))
   (chk! "hybrid sz_vec_work" (= (ffi-read-u64 q 200) 135398400))
   (chk! "hybrid slab bytes" (= (ffi-read-u64 q 208) 260806912))
   ;; One query: regions whose sizes are not multiples of 256 are padded to 256 bytes, not less.
   (put-u32s! c '((52 1)))
-  (chk! "one-query plan" (fx= (plan! c q) (dw-ok)))
+  (chk! "one-query plan" (fx= (dw/plan! c q) (dw-ok)))
   (chk! "one-query sz_r2" (= (ffi-read-u64 q 56) 119341056)))
 
 ;; Requires status want for the config at c after storing the u32 fields kv.
 (def- plan-status! ((msg str) (c int) (p int) (kv (list (list i64))) (want i64)) -> bool !ffi
   (put-u32s! c kv)
-  (chk! msg (fx= (plan! c p) want)))
+  (chk! msg (fx= (dw/plan! c p) want)))
 
 ;; One field at a time leaves the admitted range.
 (def- negative-configs! ((c int) (p int)) -> bool !ffi
@@ -163,33 +113,47 @@
   (plan-status! "one query with k = 0" (hybrid-vec! c) p '((52 1) (56 0)) (err-plan))
   (plan-status! "base-only vectors with q = k = 0" (hybrid-vec! c) p '((52 0) (56 0)) (dw-ok))
   (ffi-write-u64 (rel-only! c) 168 1024)
-  (chk! "1024-byte VRAM budget" (fx= (plan! c p) (err-budget))))
+  (chk! "1024-byte VRAM budget" (fx= (dw/plan! c p) (err-budget))))
+
+;; Config validation wrapper matches the planner admission for admitted and hostile configs.
+(def- validate-configs! ((c int) (p int)) -> bool !ffi
+  (rel-only! c)
+  (chk! "validate admitted" (fx= (dw/validate c) (dw-ok)))
+  (chk! "validate null" (fx= (dw/validate 0) (err-arg)))
+  (hybrid-vec! c)
+  (put-u32s! c '((0 99)))
+  (chk! "validate bad abi" (fx= (dw/validate c) (err-arg)))
+  (rel-only! c)
+  (put-u32s! c '((28 3)))
+  (chk! "validate bad parts" (fx= (dw/validate c) (err-plan)))
+  (chk! "validate matches plan" (fx= (dw/plan! c p) (dw/validate c)))
+  t)
 
 ;; Dense hints that wrap the full 64-bit range are refused; the span is hi - lo + 1.
 (def- dense-hints! ((span int)) -> bool !ffi
   (let ((i64-min -9223372036854775808) (i64-max 9223372036854775807))
-    (chk! "full i64 range" (fx= (hint-i64 i64-min i64-max 4096 span) 0))
-    (chk! "full u64 range" (fx= (hint-u64 0 18446744073709551615 4096 span) 0))
-    (chk! "[-10, 53] spans 64" (and (fx= (hint-i64 -10 53 64 span) 1) (= (ffi-read-u64 span 0) 64)))))
+    (chk! "full i64 range" (fx= (dw/hint-i64 i64-min i64-max 4096 span) 0))
+    (chk! "full u64 range" (fx= (dw/hint-u64 0 18446744073709551615 4096 span) 0))
+    (chk! "[-10, 53] spans 64" (and (fx= (dw/hint-i64 -10 53 64 span) 1) (= (ffi-read-u64 span 0) 64)))))
 
 ;; Bitmap words keep every bit of a whole word: only the partial last word is masked.
 (def- valid-tail! ((w int)) -> bool !ffi
   (ffi-write-u64 w 0 18446744073709551615)
-  (mask-tail! w 32)
+  (dw/mask-tail! w 32)
   (chk! "32 rows keep word 0" (= (ffi-read-u32 w 0) 4294967295))
-  (mask-tail! w 64)
+  (dw/mask-tail! w 64)
   (chk! "64 rows keep both words" (= (ffi-read-u64 w 0) 18446744073709551615))
-  (mask-tail! w 35)
+  (dw/mask-tail! w 35)
   (chk! "35 rows keep 3 bits of word 1" (and (= (ffi-read-u32 w 4) 7) (= (ffi-read-u32 w 0) 4294967295))))
 
 ;; Canonical output needs SQL canonical order and a float key; joins need one dictionary.
 (def- sort-and-join! () -> bool !ffi
   (let ((both (fxor (sql-canonical) (canonical-output))))
-    (chk! "canonical output alone" (fx= (sort-flags (canonical-output) (ty-f32)) (err-arg)))
-    (chk! "canonical output of U32" (fx= (sort-flags both (ty-u32)) (err-arg)))
-    (chk! "canonical output of F32" (fx= (sort-flags both (ty-f32)) (dw-ok)))
-    (chk! "different dictionaries" (fx= (join-dicts 0 1) (err-arg)))
-    (chk! "same dictionary" (fx= (join-dicts 7 7) (dw-ok)))))
+    (chk! "canonical output alone" (fx= (dw/sort-flags (canonical-output) (ty-f32)) (err-arg)))
+    (chk! "canonical output of U32" (fx= (dw/sort-flags both (ty-u32)) (err-arg)))
+    (chk! "canonical output of F32" (fx= (dw/sort-flags both (ty-f32)) (dw-ok)))
+    (chk! "different dictionaries" (fx= (dw/join-dicts 0 1) (err-arg)))
+    (chk! "same dictionary" (fx= (dw/join-dicts 7 7) (dw-ok)))))
 
 ;; Requires (fn bits) = want for every bit pattern.
 (def- bits! ((msg str) (fn (fn (i64) i64 !ffi)) (want i64) (xs (list i64))) -> bool !ffi
@@ -200,16 +164,16 @@
 ;; Raw BF16, FP16, FP8 and f32 scale boundaries: the last value inside [1e-12, 1e12] and its neighbor outside, and nonfinite
 ;; patterns. 730643660 and 1399379109 are 1e-12f and 1e12f.
 (def- numeric-guards! () -> bool !ffi
-  (bits! "admitted BF16" bf16-ok 1 '(11149 21352 43917 54120))
-  (bits! "refused BF16" bf16-ok 0 '(11148 21353 43916 54121 32640))
-  (bits! "refused FP16" fp16-ok 0 '(31744))
-  (bits! "admitted FP16" fp16-ok 1 '(31743))
-  (bits! "refused FP8" fp8-ok 0 '(127 255))
-  (bits! "admitted FP8" fp8-ok 1 '(126))
+  (bits! "admitted BF16" dw/bf16-ok 1 '(11149 21352 43917 54120))
+  (bits! "refused BF16" dw/bf16-ok 0 '(11148 21353 43916 54121 32640))
+  (bits! "refused FP16" dw/fp16-ok 0 '(31744))
+  (bits! "admitted FP16" dw/fp16-ok 1 '(31743))
+  (bits! "refused FP8" dw/fp8-ok 0 '(127 255))
+  (bits! "admitted FP8" dw/fp8-ok 1 '(126))
   (chk! "scale bounds are 1e-12f and 1e12f"
         (and (fx= (f64->f32-bits 1.0e-12) 730643660) (fx= (f64->f32-bits 1.0e12) 1399379109)))
-  (bits! "admitted scale" scale-ok 1 '(730643660 1399379109))
-  (bits! "refused scale" scale-ok 0 '(730643659 1399379110 2143289344)))
+  (bits! "admitted scale" dw/scale-ok 1 '(730643660 1399379109))
+  (bits! "refused scale" dw/scale-ok 0 '(730643659 1399379110 2143289344)))
 
 ;; ---------------------------------------------------------------------------
 ;; Destroy drain model on real pthreads

@@ -6,26 +6,36 @@
 ;;;           relocations between defined symbols in the same __TEXT,__text section.
 ;;;   Gate 3: export auditors for linked ELF64 / Mach-O64 images with synthetic positive and negative controls, a live shared
 ;;;           library linked from the leaves, existing runtime libraries, and the daemon named by ALIEN_ML_RT_BIN.
-;;;   Gate 4: pure-Alien differential oracle (w29_pure_drivers/c9d_oracle_driver.aln) for the independent Typed Alien-S
-;;;           planner and hostile corpus through the real C ABI, plus the dw_host_whitebox host program covering
-;;;           every dw_guards.h wrapper including dw_validate_config, all under trapping UBSan with a verified overflow control.
+;;;   Gate 4: differential oracle (w29_pure_drivers/c9d_oracle_driver.aln) that runs every dw_guards.h wrapper against an
+;;;           independent Typed Alien-S planner and hostile corpus, and the dw_host_whitebox host program. Both link the header
+;;;           compiled with trapping UBSan by every installed compiler. Each planted header fault in
+;;;           w29_pure_drivers/dw_guard_faults.aln must fail the oracle. A short sweep runs under Memcheck.
+;;; Run: build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/cuda_leaves/m18_c9d_dw_arena_guards_fs_test.aln
+;;;      (as tests/ml/run_ml_tests.aln does; the second directory holds w36_pure_drivers). ALIEN_BIN selects the compiler.
 ;;; All outputs go to a private temporary directory. ext/ml/build and ext/ml/dw_gpu/build are optional read-only inputs.
-(import w29_pure_drivers.native_driver_build :as driver)
+(import w29_pure_drivers.dw_guard_faults :as gf)
+(import w36_pure_drivers.driver_build :only (must-run! host-target))
+(import ml.cabi_harness :as ch)
+(import valgrind_support :as vgs)
 (import sh :as sh)
-(import ml.cabi_harness :only (host-target))
 (import str :as s)
 (import result :as r)
 (import elf :as elf)
 (import macho :as macho)
 
-;; Resolves a repo-local tool under build/ or falls back to PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) ""))))
-
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "C9D FAIL: " msg))))
+
+;; The variable that overrides where a tool is.
+(def- tool-key ((name str)) -> str
+  (case name ("alien" "ALIEN_BIN") ("alien-run" "ALIEN_RUN_BIN") ("alien-compiler" "ALIEN_COMPILER_BIN") (else "ALIEN_IR_VERIFY_BIN")))
+
+;; The tool that its variable selects, else the one under build/, else the one on PATH, else "".
+(def- find-tool ((name str)) -> str (!fs-ro !exec !try)
+  (let* ((key (tool-key name)) (hit (ch/find-tool key (sh/path-join "build" name) name)))
+    (chk! (cat key " is not an executable") (or (not (null hit)) (equal (sh/getenv-or key "") "")))
+    (or hit "")))
 
 ;; Reads little-endian u16 from byte string b at offset off.
 (def- rd-u16-le ((b str) (off i64)) -> i64
@@ -268,7 +278,7 @@
   (audit-macho-bytes! tag (read-file obj) want))
 
 ;; Compile a freestanding production or test module with the same MIR verification and target flags.
-(def- build-module! ((tmp str) (tgt str) (vis (list str)) (name str) (src str)) -> str (!io !fs-ro !exec)
+(def- build-module! ((tmp str) (tgt str) (vis (list str)) (name str) (src str)) -> str (!io !fs-ro !exec !try)
   (let* ((out (sh/path-join tmp name))
          (r (sh/exec-cmd (append (list (find-tool "alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt
                                        "--file" src "--out-obj" out) vis) "")))
@@ -276,11 +286,11 @@
     out))
 
 ;; Only the production object goes through the exact eight-symbol audit and shared-library controls.
-(def- build-leaf! ((tmp str) (tgt str) (vis (list str)) (name str)) -> str (!io !fs-ro !exec)
+(def- build-leaf! ((tmp str) (tgt str) (vis (list str)) (name str)) -> str (!io !fs-ro !exec !try)
   (build-module! tmp tgt vis name (leaf-src)))
 
 ;; Audits the three object formats a host may link.
-(def- targets! ((tmp str)) -> bool (!io !fs-ro !exec)
+(def- targets! ((tmp str)) -> bool (!io !fs-ro !exec !try)
   (let ((hid (list "--hidden")))
     (audit-elf-obj-pure! "x86-64 ELF64" (build-leaf! tmp "x86-64-none" hid "x.o") (leaf-names) 62)
     (audit-elf-obj-pure! "AArch64 ELF64" (build-leaf! tmp "aarch64-none" hid "a.o") (leaf-names) 183)
@@ -763,10 +773,10 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Link inputs of the host whitebox: its C table of the headers' inline functions and the compiled host program.
-(def- whitebox! ((tmp str)) -> (list str) (!fs-ro !exec)
+(def- whitebox! ((tmp str)) -> (list str) (!fs-ro !exec !try)
   (let ((r (sh/exec-env (list (cons "ALIEN" (find-tool "alien")))
                         (list (find-tool "alien-run") "--lib-dir" "lib" "tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln"
-                              "--harness" tmp) "")))
+                              "--harness" tmp (host-target)) "")))
     (chk! (cat "host whitebox build failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
     (list (sh/path-join tmp "dw_whitebox_table.c") (sh/path-join tmp "dw_whitebox_cabi.o"))))
 
@@ -798,12 +808,56 @@
         (print (cat "[PASS] Gate 4: " cc " signed overflow -> " (if (fx= status 132) "SIGILL" "SIGTRAP")))
         t))))
 
-;; Builds the oracle driver with trapping UBSan and requires its marker.
-(def- run-ubsan-driver! ((cc str) (tmp str) (clang bool) (leaf-o str) (refs (list str))) -> bool (!io !fs-ro !exec)
-  (let* ((bin (driver/build-with! cc tmp "tests/ml/ffi/cuda_leaves/w29_pure_drivers" "c9d_oracle_driver"
-                                 (append (list leaf-o) refs) (trap-flags clang))))
-    (driver/run! (list bin) "C9D_ORACLE_OK")
-    (print (cat "[PASS] Gate 4: " cc " driver under trapping UBSan clean"))
+;; Compiles the oracle driver once. Returns the objects that every oracle program links.
+(def- oracle-objects! ((tmp str) (leaf-o str)) -> (list str) (!io !fs-ro !exec !try)
+  (let ((obj (sh/path-join tmp "c9d_oracle_driver.o")) (here "tests/ml/ffi/cuda_leaves"))
+    (must-run! "compile c9d_oracle_driver"
+      (list (find-tool "alien") "--verify-ir" "--target" (host-target) "-O2" "--lib-dir" "lib" "--lib-dir" here
+            "--lib-dir" "tests/ml/runtime_leaves/w14_pure_drivers" "--file" (cat here "/w29_pure_drivers/c9d_oracle_driver.aln")
+            "--out-obj" obj))
+    (list obj leaf-o
+          (build-module! tmp (host-target) (list "--hidden") "reference.o" (cat here "/m18_c9d_reference.aln"))
+          (build-module! tmp (host-target) (list "--hidden") "corpus.o" (cat here "/m18_c9d_corpus.aln")))))
+
+;; Compiles the C table of the header's wrappers with flags, where hdr is the directory of dw_guards.h, and links the oracle.
+(def- build-oracle! ((cc str) (tmp str) (name str) (flags (list str)) (hdr str) (objects (list str))) -> str !exec
+  (let ((bin (sh/path-join tmp name)))
+    (must-run! (cat cc " " name)
+      (append (list cc) flags (list "-Wall" "-Wextra" "-Werror" "-DDW_TABLE_ONLY" (leaf-def) (cat "-I" hdr) (inc)
+                                    (sh/path-join tmp "dw_whitebox_table.c"))
+              objects (list "-lm" "-o" bin)))
+    bin))
+
+;; Runs the program and requires marker as its whole output.
+(def- expect-marker! ((argv (list str)) (marker str)) -> bool !exec
+  (let ((out (s/trim (must-run! (string-join argv " ") argv))))
+    (chk! (cat "unexpected oracle output: " out) (equal out marker))))
+
+;; Builds the oracle against the header with fault f and requires exactly the failure that the fault names. A trap must not
+;; leave a core file.
+(def- fault! ((cc str) (tmp str) (flags (list str)) (objects (list str)) (hdr str) (f gf/Fault)) -> bool (!io !fs !exec)
+  (let ((dir (sh/path-join tmp "fault")) (want (gf/fault-want f)))
+    (sh/mkdir-p dir)
+    (write-file (sh/path-join dir "dw_guards.h") (gf/plant hdr f))
+    (let* ((bin (build-oracle! cc tmp "oracle_fault" flags dir objects))
+           (r (sh/exec-cmd (list "/bin/sh" "-c" "ulimit -c 0; exec \"$1\" --short" "_" bin) "")) (rc (at r 0)))
+      (chk! (cat cc ": planted fault in " (gf/fault-fn f) " not caught by \"" want "\": " (str r))
+            (if (equal want "") (or (fx= rc 132) (fx= rc 133))
+              (and (fx= rc 1) (s/contains (cat (at r 1) (at r 2)) (cat "C9D_FAIL: " want "\n")))))
+      (print (cat "[PASS] Gate 4: planted fault in " (gf/fault-fn f) ": " (if (equal want "") "UBSan trap" want))))))
+
+;; Plants every fault of fs in turn.
+(def- faults! ((cc str) (tmp str) (flags (list str)) (objects (list str)) (hdr str) (fs (list gf/Fault))) -> bool (!io !fs !exec)
+  (or (null fs) (progn (fault! cc tmp flags objects hdr (car fs)) (faults! cc tmp flags objects hdr (cdr fs)))))
+
+;; Runs the full sweep on the wrappers under trapping UBSan, then the short sweep on every planted header fault.
+(def- run-ubsan-oracle! ((cc str) (tmp str) (clang bool) (objects (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((flags (trap-flags clang)) (hdr (read-file "ext/ml/dw_gpu/dw_guards.h")) (gap (gf/unplanted hdr 0)))
+    (chk! (cat "dw_guards.h wrappers without a planted fault: " (string-join gap " ")) (null gap))
+    (expect-marker! (list (build-oracle! cc tmp "oracle_ubsan" flags "ext/ml/dw_gpu" objects)) "C9D_ORACLE_OK")
+    (print (cat "[PASS] Gate 4: " cc " full oracle sweep through the dw_guards.h wrappers under trapping UBSan"))
+    (faults! cc tmp flags objects hdr (gf/faults))
+    (print (cat "[PASS] Gate 4: " cc " all " (str (length (gf/faults))) " planted dw_guards.h faults caught"))
     t))
 
 ;; Builds the host whitebox with trapping UBSan and requires its pass line.
@@ -819,40 +873,47 @@
       (print (cat "[PASS] Gate 4: " cc " whitebox under trapping UBSan clean"))
       t)))
 
-;; Runs driver and whitebox with one compiler; false when it cannot trap.
-(def- ubsan-with! ((cc str) (tmp str) (clang bool) (leaf-o str) (refs (list str)) (wbox (list str))) -> bool (!io !fs !fs-ro !exec)
+;; Runs oracle and whitebox with one compiler; false when it cannot trap.
+(def- ubsan-with! ((cc str) (tmp str) (clang bool) (leaf-o str) (objects (list str)) (wbox (list str))) -> bool (!io !fs !fs-ro !exec)
   (if (not (trap-probe! cc tmp clang)) nil
     (progn
-      (run-ubsan-driver! cc tmp clang leaf-o refs)
+      (run-ubsan-oracle! cc tmp clang objects)
       (run-ubsan-whitebox! cc tmp clang wbox leaf-o)
       t)))
 
-;; Every installed compiler is tried, and at least one must trap once any is installed.
-(def- run-ubsan! ((tmp str) (leaf-o str) (refs (list str)) (wbox (list str))) -> bool (!io !fs !fs-ro !exec)
-  (let* ((clang (or (sh/which "clang") (sh/which "clang.par"))) (gcc (sh/which "gcc"))
-         (a (if clang (ubsan-with! clang tmp t leaf-o refs wbox) (progn (print "[SKIP] Gate 4: clang not found") nil)))
-         (b (if gcc (ubsan-with! gcc tmp nil leaf-o refs wbox) (progn (print "[SKIP] Gate 4: gcc not found") nil))))
-    (chk! "no installed compiler has a working trapping UBSan" (or a b (and (null clang) (null gcc))))
+;; Every installed compiler is tried, and at least one must trap. Only a host whose sole compiler is cc uses that name.
+(def- run-ubsan! ((tmp str) (leaf-o str) (objects (list str)) (wbox (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((clang (or (sh/which "clang") (sh/which "clang.par"))) (gcc (or (sh/which "gcc") (if clang nil (sh/which "cc"))))
+         (a (if clang (ubsan-with! clang tmp t leaf-o objects wbox) (progn (print "[SKIP] Gate 4: clang not found") nil)))
+         (b (if gcc (ubsan-with! gcc tmp nil leaf-o objects wbox) (progn (print "[SKIP] Gate 4: gcc not found") nil))))
+    (chk! "no installed compiler has a working trapping UBSan" (or a b))
     t))
 
-;; Runs the pure-Alien oracle driver plus the host whitebox (dw_host_whitebox_cabi.aln on the headers inline wrappers).
-(def- run-driver! ((cc str) (tmp str) (leaf-o str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((refs (list (build-module! tmp (host-target) (list "--hidden") "reference.o" "tests/ml/ffi/cuda_leaves/m18_c9d_reference.aln")
-                     (build-module! tmp (host-target) (list "--hidden") "corpus.o" "tests/ml/ffi/cuda_leaves/m18_c9d_corpus.aln")))
-         (wbox (whitebox! tmp))
-         (bin (driver/build! cc tmp "c9d_oracle_driver" (append (list leaf-o) refs)))
-         (marker "C9D_ORACLE_OK")
-         (vg (sh/which "valgrind")))
-    (driver/run! (list bin) marker)
+;; Runs the short sweep under Memcheck and requires its own summary to report no error and no block left.
+(def- memcheck! ((tmp str) (bin str)) -> bool (!io !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
     (if (null vg)
-      (print "[SKIP] Gate 4 Valgrind Memcheck: valgrind not found")
-      (driver/memcheck! (str vg) bin marker))
-    (run-ubsan! tmp leaf-o refs wbox)
-    (print "[PASS] Gate 4: 8/8 leaves match independent references on 1.2M plans, 65536 BF16 and 17M scale patterns, hostile lengths and guard pages; dw_host_whitebox_cabi.aln clean under trapping UBSan")
+      (print "[SKIP] Gate 4: Valgrind Memcheck: valgrind not found")
+      (let* ((r (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                               (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" bin "--short")) "")))
+        (chk! (cat "Memcheck: " (str r))
+              (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "C9D_ORACLE_SHORT_OK")
+                   (s/contains (at r 2) "ERROR SUMMARY: 0 errors from 0 contexts")
+                   (s/contains (at r 2) "All heap blocks were freed -- no leaks are possible")))
+        (print "[PASS] Gate 4: Valgrind Memcheck short oracle sweep: 0 errors, 0 leaks")))
+    t))
+
+;; Runs the oracle and the host whitebox. The build without sanitizers is the one that Memcheck checks.
+(def- run-oracle! ((cc str) (tmp str) (leaf-o str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((objects (oracle-objects! tmp leaf-o)) (wbox (whitebox! tmp)))
+    (memcheck! tmp (build-oracle! cc tmp "oracle_plain" (list "-std=c11" "-O2" "-g") "ext/ml/dw_gpu" objects))
+    (run-ubsan! tmp leaf-o objects wbox)
+    (print (cat "[PASS] Gate 4: 12/12 dw_guards.h wrappers and 8/8 leaves match independent references on 1.2M plans, 65536 BF16 "
+                "and 17M scale patterns, hostile lengths and guard pages"))
     t))
 
 ;; Reports every missing build tool, then whether the leaf can be compiled at all.
-(def- available! ((names (list str))) -> bool (!io !fs-ro !exec)
+(def- available! ((names (list str))) -> bool (!io !fs-ro !exec !try)
   (if (null names) t
     (let ((ok (not (equal (find-tool (car names)) ""))))
       (if (not ok) (print (cat "[SKIP] Gates 2 to 4: missing " (car names))))
@@ -877,7 +938,7 @@
         (if (and ready cc)
           (let ((leaf-o (build-leaf! tmp (host-target) (list "--hidden") "host.o")))
             (live-link! cc tmp leaf-o)
-            (run-driver! cc tmp leaf-o))
+            (run-oracle! cc tmp leaf-o))
           (print "[SKIP] Gate 4: needs the alien toolchain and a C compiler"))
         (if isolated (clean-tree!))
         (print "M18_C9D_DW_ARENA_GUARDS_FS_OK\n")
