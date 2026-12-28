@@ -114,22 +114,33 @@
                                       (r/none-p (a/oid-encode "2.42.")) (r/none-p (a/oid-encode "2.42.+2"))
                                       (r/none-p (a/oid-encode 'not-text)))))))
 
+;; Read one forged value from its printed form; parse-lisp returns the list of all forms in the text.
+(def- (forged a) ((text str)) -> a (car (parse-lisp text)))
+
 ;; Exercise malformed vectors, exact BigInts, and improper tails without a try capability.
 (def- forged-cases ((errors (list str))) -> (list str)
-  (let* ((bad-opts (parse-lisp "#(asn1-options 4611686018427387904 128 200000 of)"))
-         (bad-node (parse-lisp "#(__struct_asn1/der 0 -4611686018427387904 \"\")"))
-         (bad-child (parse-lisp "#(__struct_asn1/der 0 16 (#(__struct_asn1/der 0 5 \"\") . 4))"))
-         (bad-boolean (parse-lisp "#(__struct_asn1/der 0 1 \"x\")"))
-         (bad-view (parse-lisp "#(x509-view -4611686018427387904 nil nil nil nil nil nil nil nil)"))
-         (big 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000))
+  (let* ((bad-opts (forged "#(asn1-options 4611686018427387904 128 200000 of)"))
+         (bad-node (forged "#(__struct_asn1/der 0 -4611686018427387904 \"\")"))
+         (bad-child (forged "#(__struct_asn1/der 0 16 (#(__struct_asn1/der 0 5 \"\") . 4))"))
+         (bad-boolean (forged "#(__struct_asn1/der 0 1 \"x\")"))
+         (bad-view (forged "#(x509-view -4611686018427387904 nil nil nil nil nil nil nil nil)"))
+         (big 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)
+         (refused? (lambda ((fields str)) (r/none-p (a/der-encode (forged (cat "#(__struct_asn1/der " fields ")")))))))
     (->> errors
       (check "forged opts" (and (r/none-p (a/asn1opts-max-bytes bad-opts)) (r/none-p (a/der-decode-opts "" bad-opts))
                              (r/none-p (a/der-encode-opts bad-node bad-opts)) (r/none-p (a/asn1opts-with-max-nodes bad-opts 7))))
-      (check "forged arity and fields" (and (r/none-p (a/asn1-content (parse-lisp "#(__struct_asn1/der 0 5)")))
+      (check "forged arity and fields" (and (r/none-p (a/asn1-content (forged "#(__struct_asn1/der 0 5)")))
                                         (r/none-p (a/asn1-tag bad-node)) (r/none-p (a/der-encode bad-view))
                                         (r/none-p (a/x509-version bad-view)) (r/none-p (a/x509-san-dns bad-view))
                                         (r/none-p (a/spki-key-bytes 'spki-view)) (r/none-p (a/pem-bytes (cons 1 2)))))
+      (check "a well-formed handle read from text encodes"
+        (and (equal (a/der-encode (forged "#(__struct_asn1/der 0 16 (#(__struct_asn1/der 0 5 \"\")))")) (r/Some (hex-bytes "30020500")))
+             (r/some-p (a/der-decode-opts (hex-bytes "0500") (forged "#(asn1-options 2 1 1 of)")))))
       (check "forged nested shape" (and (r/none-p (a/der-encode bad-child)) (r/none-p (a/der-encode bad-boolean))))
+      (check "forged primitive contents, tags, forms and classes"
+        (and (refused? "0 2 \"\"") (refused? "0 5 \"x\"") (refused? "0 0 \"\"") (refused? "0 16 \"\"") (refused? "0 2 nil") (refused? "0 4 (1)") (refused? "4 1 \"\"")
+             (refused? "-1 1 \"\"") (refused? "2 -1 \"\"") (refused? "2 4503599627370496 \"\"") (refused? "2 1 7") (refused? "0 16 7") (refused? "0 8 nil") (refused? "0 11 nil")
+             (refused? "2 1.0 \"\"") (not (refused? "2 4503599627370495 \"\"")) (not (refused? "2 1 nil"))))
       (check "limits never narrow large values" (and (r/none-p (a/asn1opts-with-max-bytes (a/asn1-opts) big))
                                                  (r/none-p (a/asn1opts-with-max-depth (a/asn1-opts) (- 0 big)))
                                                  (r/none-p (a/asn1-primitive big 0 "")))))))
@@ -173,8 +184,8 @@
 ;; Test text canonicality and the exact signed DER boundary independently of the decimal checker.
 (def- forged-basic-cases ((errors (list str))) -> (list str)
   (let* ((oid (hex-bytes "551d13"))
-         (zeroes (parse-lisp "#(basic-view t \"0001\")"))
-         (not-ca (parse-lisp "#(basic-view nil \"1\")"))
+         (zeroes (forged "#(basic-view t \"0001\")"))
+         (not-ca (forged "#(basic-view nil \"1\")"))
          (node (r/some-val (a/asn1-primitive 0 2 (cat (bytes-byte 127) (fill (bytes-byte 255) 1023)))))
          (largest (r/some-val (a/der-integer-value node)))
          (limit (vec 'basic-view t (str largest)))
@@ -386,7 +397,7 @@
          ((r/None) (r/None))))
       ((r/None) (r/None)))))
 
-;; Verify O(1)-stack DER SEQUENCE decode and encode at depths 127, 128 (accept) and 129 (reject).
+;; Verify depth-bounded DER SEQUENCE decode and encode at depths 127, 128 (accept) and 129 (reject).
 (def- deep-seq-cases ((errors (list str))) -> (list str)
   (let* ((null-der (hex-bytes "0500"))
          (empty-seq (hex-bytes "3000"))
@@ -481,10 +492,10 @@
          (cert-sib-ok (wrap-der-tlv 48 (cat tbs-sib alg-sib-a sig)))
          (cert-sib-bad (wrap-der-tlv 48 (cat tbs-sib alg-sib-b sig)))
          (cert-sib-len (wrap-der-tlv 48 (cat tbs-sib alg-sib-c sig)))
-         (bad-elem (parse-lisp "#(__struct_asn1/der 0 16 (42))"))
-         (bad-nested-tail (parse-lisp "#(__struct_asn1/der 0 16 (#(__struct_asn1/der 0 16 (#(__struct_asn1/der 0 5 \"\"))) . 4))")))
+         (bad-elem (forged "#(__struct_asn1/der 0 16 (42))"))
+         (bad-nested-tail (forged "#(__struct_asn1/der 0 16 (#(__struct_asn1/der 0 16 (#(__struct_asn1/der 0 5 \"\"))) . 4))")))
     (->> errors
-      (check "deep AlgorithmIdentifier equality in x509-parse (O(1) stack)"
+      (check "deep AlgorithmIdentifier equality in x509-parse"
         (and (r/some-p (a/x509-parse cert-ok)) (r/none-p (a/x509-parse cert-bad))))
       (check "deep AlgorithmIdentifier equal first child with unequal following sibling"
         (and (r/some-p (a/x509-parse cert-sib-ok))
@@ -493,9 +504,9 @@
       (check "forged non-Der child and nested improper tail rejected without trap"
         (and (r/none-p (a/der-encode bad-elem)) (r/none-p (a/der-encode bad-nested-tail))))
       (check "nil child, junk EXTERNAL child, and 1..200B short-label PEM roundtrips"
-        (and (r/none-p (a/der-encode (parse-lisp "#(__struct_asn1/der 0 16 (nil))")))
-             (r/none-p (a/der-encode (parse-lisp "#(__struct_asn1/der 0 16 (#(__struct_asn1/der 0 5 \"\") nil #(__struct_asn1/der 0 5 \"\")))")))
-             (r/none-p (a/der-encode (parse-lisp "#(__struct_asn1/der 0 8 (1 2))")))
+        (and (r/none-p (a/der-encode (forged "#(__struct_asn1/der 0 16 (nil))")))
+             (r/none-p (a/der-encode (forged "#(__struct_asn1/der 0 16 (#(__struct_asn1/der 0 5 \"\") nil #(__struct_asn1/der 0 5 \"\")))")))
+             (r/none-p (a/der-encode (forged "#(__struct_asn1/der 0 8 (1 2))")))
              (pem-label-a-ok? 1))))))
 
 ;; Verifies PEM encode/decode round-trips with 1-byte label "A" for every payload length 1..200.
@@ -516,6 +527,10 @@
 ;; Encodes a constructed node built from mixed Der and DerView children under explicit Asn1Opts.
 (def- (wrap-enc-opts a b) ((c i64) (t0 i64) (ks (list a)) (o b)) -> (r/Option str)
   (match (a/asn1-constructed c t0 ks) ((r/Some v) (a/der-encode-opts v o)) ((r/None) (r/None))))
+
+;; True when a wire view forged from these octets is no node and does not encode.
+(def- not-view? ((hex str)) -> bool
+  (let ((v (vec '__struct_asn1/derview (hex-bytes hex)))) (and (not (a/asn1-node-p v)) (r/none-p (a/der-encode v)))))
 
 ;; Verifies decoded DerView values compose cleanly inside constructed DER nodes and forged high-tag DerViews fail closed.
 (def- derview-compose-and-forged-cases ((errors (list str))) -> (list str)
@@ -588,12 +603,479 @@
              (r/none-p (a/der-encode-opts fg-hi o-fields))
              (r/none-p (wrap-enc 0 16 (list fg-hi)))
              (r/none-p (wrap-enc 0 16 (list fg-bad)))
+             (not-view? "") (not-view? "05") (not-view? "0501") (not-view? "05000500") (not-view? "5f024141") (not-view? "1000") (not-view? "0000") (not-view? "2200")
+             (not (a/asn1-node-p 7)) (not (a/asn1-node-p (forged "#(__struct_asn1/derview 7)"))) (r/none-p (a/der-encode (forged "#(__struct_asn1/derview 7)")))
+             (r/none-p (a/der-encode (forged "#(__struct_asn1/derview nil)")))
              (r/none-p (wrap-enc 0 16 (list fg-set))))))))
+
+;; One AttributeTypeAndValue: OID 2.5.4.arc and a string value under the given tag.
+(def- atv-tlv ((arc i64) (tag i64) (text str)) -> str
+  (wrap-der-tlv 48 (cat (hex-bytes "06035504") (bytes-byte arc) (wrap-der-tlv tag text))))
+
+;; One Extension: OID 2.5.29.arc, an optional critical flag, and the DER payload in an OCTET STRING.
+(def- ext-tlv ((arc i64) (critical bool) (payload str)) -> str
+  (wrap-der-tlv 48 (cat (hex-bytes "0603551d") (bytes-byte arc) (if critical (hex-bytes "0101ff") "") (wrap-der-tlv 4 payload))))
+
+;; A Name with a two-attribute RDN, a repeated attribute, an unknown attribute, and four string types.
+(def- rich-name () -> str
+  (wrap-der-tlv 48
+    (cat (wrap-der-tlv 49 (atv-tlv 6 19 "US")) (wrap-der-tlv 49 (cat (atv-tlv 3 12 "a") (atv-tlv 10 12 "Acme")))
+         (wrap-der-tlv 49 (atv-tlv 11 30 (hex-bytes "004100e9"))) (wrap-der-tlv 49 (atv-tlv 11 28 (hex-bytes "0001f600")))
+         (wrap-der-tlv 49 (atv-tlv 5 19 "serial")) (wrap-der-tlv 49 (atv-tlv 3 20 (hex-bytes "e9"))))))
+
+;; An ECDSA P-256 v3 certificate with long lengths and both unique IDs. alg2 is the outer AlgorithmIdentifier, san the
+;; SubjectAltName contents, and tail follows the four inspected extensions.
+(def- rich-certificate ((alg2 str) (san str) (tail str)) -> str
+  (let* ((exts (cat (ext-tlv 17 t (wrap-der-tlv 48 san)) (ext-tlv 15 nil (hex-bytes "03020780"))
+                    (ext-tlv 19 nil (hex-bytes "3000")) (ext-tlv 37 nil (hex-bytes "300606042a030405")) tail))
+         (key (wrap-der-tlv 3 (cat (hex-bytes "0004") (fill (bytes-byte 7) 64))))
+         (spki (wrap-der-tlv 48 (cat (hex-bytes "301306072a8648ce3d020106082a8648ce3d030107") key)))
+         (tbs (cat (hex-bytes "a0030201020202008f300a06082a8648ce3d040302") (rich-name)
+                   (hex-bytes "3020170d3439303130313030303030305a180f32303530303130313030303030305a") (rich-name) spki
+                   (hex-bytes "81020001820200fe") (wrap-der-tlv 163 (wrap-der-tlv 48 exts)))))
+    (wrap-der-tlv 48 (cat (wrap-der-tlv 48 tbs) alg2 (wrap-der-tlv 3 (cat (bytes-byte 0) (fill (bytes-byte 9) 71)))))))
+
+;; One GeneralName of each supported kind, including otherName, directoryName and registeredID.
+(def- rich-san () -> str
+  (cat (hex-bytes "a00906022a03a0030c0178") (wrap-der-tlv 129 "a@b.c") (wrap-der-tlv 130 "*.b.test") (wrap-der-tlv 164 (rich-name))
+       (wrap-der-tlv 134 "urn:x:y") (wrap-der-tlv 135 (hex-bytes "0a000001")) (wrap-der-tlv 136 (hex-bytes "2a8648"))))
+
+;; True when the rich certificate with these SubjectAltName contents and trailing extensions is accepted.
+(def- rich-ok? ((san str) (tail str)) -> bool
+  (r/some-p (a/x509-parse (rich-certificate (hex-bytes "300a06082a8648ce3d040302") san tail))))
+
+;; True when a GeneralName with this identifier octet is accepted for every one of the texts.
+(def- all-ok? ((id i64) (texts (list str))) -> bool
+  (or (null texts) (and (rich-ok? (wrap-der-tlv id (car texts)) "") (all-ok? id (cdr texts)))))
+
+;; True when a GeneralName with this identifier octet is refused for every one of the texts.
+(def- none-ok? ((id i64) (texts (list str))) -> bool
+  (or (null texts) (and (not (rich-ok? (wrap-der-tlv id (car texts)) "")) (none-ok? id (cdr texts)))))
+
+;; Record two result bits for every single-bit change of der: 0 refused, 1 valid DER but no certificate, 3 a certificate.
+;; 2 marks a fault that no correct build produces: accepted DER that does not re-encode to its own bytes, or a
+;; certificate that is not valid DER.
+(def- flip-map ((der str) (i i64) (bit i64) (acc i64) (sb !strbuf)) -> str
+  (cond
+    ((fx= i (len der)) (strbuf-to-str sb))
+    ((fx= bit 8) (flip-map der (fx+ i 1) 0 0 (strbuf-push-u16! sb acc)))
+    (t
+     (let* ((m (cat (sub der 0 i) (bytes-byte (fxxor (byte der i) (fxshl 1 bit))) (sub der (fx+ i 1) (len der))))
+            (d (match (a/der-decode m) ((r/Some v) (if (equal (a/der-encode v) (r/Some m)) 1 2)) ((r/None) 0)))
+            (x (if (r/some-p (a/x509-parse m)) 2 0)))
+       (flip-map der i (fx+ bit 1) (fxor (fxshl acc 2) (if (fx= d 2) 2 (fxor d x))) sb)))))
+
+;; Hex SHA-256 of the acceptance map of every single-bit change of der.
+(def- flip-digest ((der str)) -> str
+  (crypto/hex-encode (crypto/sha256 (flip-map der 0 0 0 (strbuf-new 2048)))))
+
+;; Inspect certificates by offset: exact fields of a certificate that uses every supported form, rejection of each
+;; malformed variant, and a pinned accept/reject decision for every single-bit change of two certificates.
+(def- offset-x509-cases ((errors (list str))) -> (list str)
+  (let* ((alg (hex-bytes "300a06082a8648ce3d040302")) (san (rich-san)) (der (rich-certificate alg san ""))
+         (dn (map "CN" (list "a" (hex-bytes "e9")) "O" '("Acme") "OU" (list (hex-bytes "41c3a9") (hex-bytes "f09f9880"))
+                  "C" '("US") "ST" nil "L" nil)))
+    (->> errors
+      (check "rich certificate fields"
+        (match (a/x509-parse der)
+          ((r/Some v)
+           (and (equal (a/x509-issuer v) (r/Some dn)) (equal (a/x509-subject v) (r/Some dn)) (equal (a/x509-serial-hex v) (r/Some "008f"))
+                (equal (a/x509-sig-alg-oid v) (r/Some "1.2.840.10045.4.3.2")) (equal (a/x509-spki-alg-oid v) (r/Some "1.2.840.10045.2.1"))
+                (equal (a/x509-not-before v) (r/Some "20490101000000Z")) (equal (a/x509-not-after v) (r/Some "20500101000000Z"))
+                (equal (a/x509-san-dns v) (r/Some '("*.b.test"))) (equal (a/x509-san-ips v) (r/Some '("10.0.0.1")))
+                (equal (a/x509-san-uris v) (r/Some '("urn:x:y"))) (equal (a/x509-key-usage v) (r/Some 1))
+                (equal (a/x509-ext-key-usage v) (r/Some '("1.2.3.4.5")))
+                (match (a/x509-basic-constraints v) ((r/Some b) (equal (a/basic-constraints-ca? b) (r/Some nil))) ((r/None) nil))))
+          ((r/None) nil)))
+      (check "long-length certificate round-trips as DER" (match (a/der-decode der) ((r/Some v) (equal (a/der-encode v) (r/Some der))) ((r/None) nil)))
+      (check "outer algorithm must equal the signed one, with the same or another length"
+        (and (r/none-p (a/x509-parse (rich-certificate (hex-bytes "300a06082a8648ce3d040303") san "")))
+             (r/none-p (a/x509-parse (rich-certificate (hex-bytes "300c06082a8648ce3d0403020500") san "")))))
+      (check "GeneralName contents stay strict"
+        (and (not (rich-ok? (wrap-der-tlv 164 (cat (rich-name) (hex-bytes "0500"))) "")) (rich-ok? (wrap-der-tlv 136 (hex-bytes "2a03")) "") (not (rich-ok? (wrap-der-tlv 136 (hex-bytes "2a80")) ""))
+             (not (rich-ok? (wrap-der-tlv 136 (hex-bytes "2a8003")) "")) (not (rich-ok? (wrap-der-tlv 136 "") ""))
+             (not (rich-ok? (hex-bytes "a00406022a03") "")) (not (rich-ok? (hex-bytes "a30530030c0178") ""))
+             (not (rich-ok? (hex-bytes "a402310000") "")) (not (rich-ok? (wrap-der-tlv 129 "a b") "")) (not (rich-ok? "" ""))))
+      (check "GeneralName text characters and label borders"
+        (and (all-ok? 129 (list "!" "~" "a@b.c")) (none-ok? 129 (list "" " " (bytes-byte 127) (bytes-byte 128) "a b" (hex-bytes "6100")))
+             (all-ok? 130 (list "0" "9" "A" "Z" "a" "z" "a-b" "a--b" "a.b" "a." "*.a" (fill "a" 63) (cat (fill "a" 63) ".b")))
+             (none-ok? 130 (list "" "/" ":" "@" "[" "`" "{" "_" "-a" "a-" "a-.b" "a.-b" "a..b" "." ".a" "*" "*." "a.*" "*a" (fill "a" 64) (cat (fill "a" 64) ".b") (cat (fill (cat (fill "a" 63) ".") 3) (fill "a" 61) ".a")))
+             (all-ok? 134 (list "A:x" "Z:x" "a:x" "z:x" "a0:x" "a9:x" "aZ:x" "a+b:x" "a-b:x" "a.b:x" "http://h/x"))
+             (none-ok? 134 (list "" "x" ":x" "a:" "@:x" "[:x" "`:x" "{:x" "0a:x" "+a:x" "a/b:x" "a,b:x" "a*b:x" "a@b:x" "a[b:x" "http:///x"))
+             (all-ok? 135 (list "abcd" (fill "a" 16))) (none-ok? 135 (list "" "abc" "abcde" (fill "a" 15) (fill "a" 17)))))
+      (check "extension list stays strict"
+        (and (rich-ok? san (ext-tlv 14 nil (hex-bytes "0400"))) (not (rich-ok? san (ext-tlv 14 t (hex-bytes "0400"))))
+             (not (rich-ok? san (ext-tlv 15 nil (hex-bytes "03020780")))) (not (rich-ok? san (ext-tlv 14 nil (hex-bytes "0401"))))
+             (rich-ok? san (ext-tlv 14 nil (hex-bytes "280906022a03a003020101"))) (not (rich-ok? san (ext-tlv 14 nil (hex-bytes "2805a003020101"))))))
+      (check "every single-bit change of the Ed25519 certificate" (equal (flip-digest (certificate-fixture)) "45ac20b2a6fdd7bc5b01722b23736c0556207c69feef119e882fca4e8ea93616"))
+      (check "every single-bit change of the P-256 certificate" (equal (flip-digest der) "1c42b6755b62993fd0879a6fb5a57a8a685e5fb709b13b46c4dbcd304e4aa32c")))))
+
+;; Round-trip 2^k + d and its negation for |d| <= 2 through DER INTEGER, requiring canonical wire bytes.
+(def- (power-ints a) ((k i64) (p a)) -> bool
+  (or (fx> k 200)
+      (and (int-trip (+ (int p) -2)) (int-trip (+ (int p) -1)) (int-trip p) (int-trip (+ (int p) 1)) (int-trip (+ (int p) 2))
+           (int-trip (- 1 (int p))) (int-trip (- 0 (int p))) (int-trip (- -1 (int p))) (int-trip (- (/ (int p) 3) (int p)))
+           (power-ints (fx+ k 1) (* (int p) 2)))))
+
+;; True when n survives der-integer and der-integer-value, and its encoding is accepted by the strict decoder.
+(def- (int-trip a) ((n a)) -> bool
+  (match (a/der-integer n)
+    ((r/Some v)
+     (and (equal (a/der-integer-value v) (r/Some n))
+          (match (a/der-encode v) ((r/Some b) (r/some-p (a/der-decode b))) ((r/None) nil))))
+    ((r/None) nil)))
+
+;; The value of a positive INTEGER whose n content octets are all 0x7f, folded one octet at a time.
+(def- (sevens a b) ((n i64) (acc a)) -> b
+  (if (fx= n 0) (let ((i 1)) (vec-ref (vec 0 acc) i)) (sevens (fx- n 1) (+ (* (int acc) 256) 127))))
+
+;; Check the wide INTEGER paths against bytewise folding at every length that changes their grouping, and the size cap.
+(def- wide-integer-cases ((errors (list str))) -> (list str)
+  (let ((ok? (lambda ((n i64))
+               (let ((s (fill (bytes-byte 127) n)) (v (sevens n 0)))
+                 (and (equal (a/der-integer v) (a/asn1-primitive 0 2 s))
+                      (equal (a/der-integer-value (r/some-val (a/asn1-primitive 0 2 s))) (r/Some v)))))))
+    (->> errors
+      (check "powers of two and neighbors" (power-ints 0 1))
+      (check "wide INTEGER grouping" (and (ok? 6) (ok? 7) (ok? 8) (ok? 9) (ok? 10) (ok? 11) (ok? 12) (ok? 13) (ok? 14) (ok? 255) (ok? 256) (ok? 1023) (ok? 1024)))
+      (check "1025-octet INTEGER conversion refused"
+        (and (r/none-p (a/der-integer (sevens 1025 0))) (r/none-p (a/der-integer (sevens 1030 0)))
+             (r/none-p (a/der-integer-value (r/some-val (a/asn1-primitive 0 2 (fill (bytes-byte 127) 1025))))))))))
+
+;; Whether NULL encodes, both as a tree and as a wire view, under these byte, depth and node limits.
+(def- encodes? ((b i64) (d i64) (n i64)) -> bool
+  (let* ((o1 (r/some-val (a/asn1opts-with-max-bytes (a/asn1-opts) b))) (o (r/some-val (a/asn1opts-with-max-nodes (r/some-val (a/asn1opts-with-max-depth o1 d)) n)))
+         (tree (r/some-p (a/der-encode-opts (r/some-val (a/asn1-primitive 0 5 "")) o))) (view (r/some-p (a/der-encode-opts (r/some-val (a/der-decode (hex-bytes "0500"))) o))))
+    (if (eq tree view) tree (error "tree and wire view limits differ"))))
+
+;; Check budgets, SET order and high tags where the view scanner skips recursion, uses its Name path, or needs a tree.
+(def- scanner-cases ((errors (list str))) -> (list str)
+  (let* ((o (a/asn1-opts)) (name (rich-name)) (rdns (wrap-der-tlv 48 (cat (wrap-der-tlv 49 (atv-tlv 3 12 "a")) (wrap-der-tlv 49 (atv-tlv 3 12 "b")))))
+         (two (wrap-der-tlv 48 (cat rdns (hex-bytes "0500"))))
+         (fits (lambda ((s str) (d i64) (n i64))
+                 (r/some-p (a/der-decode-opts s (r/some-val (a/asn1opts-with-max-nodes (r/some-val (a/asn1opts-with-max-depth o d)) n))))))
+         (nulls (hex-bytes "050005000500")) (seq130 (wrap-der-tlv 48 (wrap-der-tlv 4 (fill "z" 130)))))
+    (->> errors
+      (check "a single value needs one node and one level"
+        (and (fits (hex-bytes "0500") 1 1) (not (fits (hex-bytes "0500") 0 1)) (not (fits (hex-bytes "0500") 1 0)) (not (fits (hex-bytes "3000") 0 1))
+             (encodes? 2 1 1) (not (encodes? 2 0 1)) (not (encodes? 2 1 0)) (not (encodes? 1 1 1)) (not (encodes? 0 1 1))))
+      (check "certificate path node and depth budgets"
+        (and (fits (certificate-fixture) 6 89) (not (fits (certificate-fixture) 6 88)) (not (fits (certificate-fixture) 5 89))))
+      (check "Name path node and depth budgets" (and (fits two 5 11) (not (fits two 5 10)) (not (fits two 4 11)) (fits rdns 4 9) (not (fits rdns 4 8)) (not (fits rdns 3 9))))
+      (check "SET OF node and depth budgets" (and (fits (wrap-der-tlv 49 nulls) 2 4) (not (fits (wrap-der-tlv 49 nulls) 2 3)) (not (fits (wrap-der-tlv 49 nulls) 1 4))))
+      (check "long-length node and depth budgets" (and (fits seq130 2 2) (not (fits seq130 2 1)) (not (fits seq130 1 2))))
+      (check "nested SET OF order in first, middle and last position"
+        (and (not (r/some-p (a/der-decode (hex-bytes "300a31060201020201010500")))) (r/some-p (a/der-decode (hex-bytes "300a31060201010201020500")))
+             (r/none-p (a/der-decode (hex-bytes "30083106020102020101"))) (r/none-p (a/der-decode (hex-bytes "a00a31060201020201010500")))
+             (r/none-p (a/der-decode (wrap-der-tlv 49 (cat (wrap-der-tlv 4 (fill "b" 130)) (wrap-der-tlv 4 (fill "a" 130))))))
+             (r/some-p (a/der-decode (wrap-der-tlv 49 (cat (wrap-der-tlv 4 (fill "a" 130)) (wrap-der-tlv 4 (fill "b" 130))))))))
+      (check "high tags and built-in schemas after other siblings"
+        (and (r/some-p (a/der-decode (hex-bytes "300605005f1f0141"))) (r/none-p (a/der-decode (hex-bytes "300605005f1e0141"))) (r/none-p (a/der-decode (hex-bytes "300605005f801f00")))
+             (r/some-p (a/der-decode (hex-bytes "300b280906022a03a003020101"))) (r/none-p (a/der-decode (hex-bytes "30072805a003020101")))
+             (r/none-p (a/der-decode (hex-bytes "300331005f"))) (r/none-p (a/der-decode (hex-bytes "310305005f")))
+             (r/none-p (a/der-decode (hex-bytes "05000500")))))
+      (check "rejects non-minimal lengths at every depth"
+        (and (r/none-p (a/der-decode (hex-bytes "300430810100"))) (r/none-p (a/der-decode (cat (hex-bytes "30820080") (fill (hex-bytes "0500") 64))))
+             (r/some-p (a/der-decode (cat (hex-bytes "308180") (fill (hex-bytes "0500") 64)))) (r/none-p (a/der-decode (cat (hex-bytes "30818204817f") (fill "z" 127)))) (r/some-p (a/der-decode (cat (hex-bytes "308181047f") (fill "z" 127))))
+             (r/some-p (a/der-decode name)))))))
+
+;; Accept or reject a certificate built from its version, serial number, issuer, validity, subject, SubjectPublicKeyInfo,
+;; trailing TBS fields and signature BIT STRING.
+(def- parts-ok? ((version str) (serial str) (issuer str) (validity str) (subject str) (spki str) (tail str) (sig str)) -> bool
+  (let* ((alg (hex-bytes "300506032b6570")) (tbs (cat version (wrap-der-tlv 2 serial) alg issuer validity subject spki tail)))
+    (r/some-p (a/x509-parse (wrap-der-tlv 48 (cat (wrap-der-tlv 48 tbs) alg sig))))))
+
+;; An Ed25519 SubjectPublicKeyInfo with an all-zero key.
+(def- ed-spki () -> str (cat (hex-bytes "302a300506032b6570032100") (fill (bytes-byte 0) 32)))
+
+;; Accept or reject a v3 Ed25519 certificate built from its serial, issuer, notBefore TLV, subject and trailing TBS fields.
+(def- schema-ok? ((serial str) (issuer str) (before str) (subject str) (tail str)) -> bool
+  (parts-ok? (hex-bytes "a003020102") serial issuer (wrap-der-tlv 48 (cat before (hex-bytes "180f39393939313233313233353935395a")))
+    subject (ed-spki) tail (hex-bytes "03020001")))
+
+;; Check the serial, name, time, unique ID, otherName, SET field and shared-node rules on both sides of their boundaries.
+(def- schema-cases ((errors (list str))) -> (list str)
+  (let* ((one "1") (utc (hex-bytes "170d3236313230353139333930365a")) (cn (wrap-der-tlv 48 (wrap-der-tlv 49 (atv-tlv 3 12 "a"))))
+         (serial? (lambda ((v str)) (schema-ok? v cn utc cn ""))) (issuer? (lambda ((v str)) (schema-ok? one v utc cn "")))
+         (before? (lambda ((v str)) (schema-ok? one cn v cn ""))) (tail? (lambda ((v str)) (schema-ok? one cn utc cn v)))
+         (rdn? (lambda ((v str)) (issuer? (wrap-der-tlv 48 (wrap-der-tlv 49 v)))))
+         (fields (r/some-val (a/asn1opts-with-set-order (a/asn1-opts) 'fields)))
+         (few (r/some-val (a/asn1opts-with-max-nodes (a/asn1-opts) 3))) (nul (r/some-val (a/asn1-primitive 0 5 ""))))
+    (->> errors
+      (check "serial number sign and 20-octet cap"
+        (and (serial? one) (serial? (bytes-byte 127)) (serial? (fill (bytes-byte 1) 20)) (not (serial? (fill (bytes-byte 1) 21))) (serial? (hex-bytes "00ff"))
+             (not (serial? (bytes-byte 0))) (not (serial? (bytes-byte 255)))))
+      (check "issuer is a nonempty Name of nonempty RDNs with exact attributes"
+        (and (issuer? cn) (not (issuer? (hex-bytes "3000"))) (not (issuer? (hex-bytes "30023100"))) (not (issuer? (hex-bytes "30023000")))
+             (not (rdn? (hex-bytes "30050603550403"))) (not (rdn? (hex-bytes "300a06035504030c01610500"))) (not (rdn? (hex-bytes "30050c01610500")))
+             (rdn? (atv-tlv 6 19 "US")) (not (rdn? (atv-tlv 6 19 "USA"))) (not (rdn? (atv-tlv 6 12 "US"))) (not (rdn? (atv-tlv 3 12 "")))
+             (not (rdn? (atv-tlv 3 22 "a"))) (rdn? (atv-tlv 5 22 "a")) (rdn? (atv-tlv 12 22 "a")) (rdn? (atv-tlv 70 12 "USA"))
+             (rdn? (hex-bytes "300806032a03060c0161")) (not (rdn? (hex-bytes "310806035504030c0161"))) (not (issuer? (hex-bytes "310c310a300806035504030c0161")))))
+      (check "GeneralizedTime only outside 1950 through 2049"
+        (and (before? utc) (not (before? (wrap-der-tlv 24 "20491231235959Z"))) (before? (wrap-der-tlv 24 "20500101000000Z"))
+             (not (before? (wrap-der-tlv 24 "19500101000000Z"))) (before? (wrap-der-tlv 24 "19491231235959Z")) (not (before? (hex-bytes "0500")))))
+      (check "unique IDs are optional, ordered and unrepeated"
+        (and (tail? "") (tail? (hex-bytes "81020001")) (tail? (hex-bytes "82020001")) (tail? (hex-bytes "8102000182020001"))
+             (not (tail? (hex-bytes "8202000181020001"))) (not (tail? (hex-bytes "8102000181020001"))) (not (tail? (hex-bytes "81020101")))
+             (not (tail? (hex-bytes "a103020101"))) (not (tail? (hex-bytes "84020001"))) (not (tail? (hex-bytes "a3023000")))))
+      (check "otherName holds exactly one explicit value"
+        (and (rich-ok? (hex-bytes "a00806022a03a0020500") "") (not (rich-ok? (hex-bytes "a00a06022a03a00405000500") ""))
+             (not (rich-ok? (hex-bytes "a00606022a03a000") "")) (not (rich-ok? (hex-bytes "a00a06022a03a00205000500") ""))))
+      (check "SET fields decode rejects duplicate tags"
+        (and (r/none-p (a/der-decode-opts (hex-bytes "3106020101020102") fields)) (r/some-p (a/der-decode-opts (hex-bytes "3106010100020102") fields))
+             (r/none-p (a/der-decode-opts (hex-bytes "3106020101010100") fields))))
+      (check "SET fields decode orders by tag, and only SETs"
+        (and (r/some-p (a/der-decode-opts (hex-bytes "310430001300") fields)) (r/none-p (a/der-decode (hex-bytes "310430001300"))) (r/none-p (a/der-decode-opts (hex-bytes "310413003000") fields))
+             (r/some-p (a/der-decode-opts (hex-bytes "3006020101010100") fields)) (r/some-p (a/der-decode-opts (hex-bytes "b106020101010100") fields)) (r/some-p (a/der-decode (hex-bytes "b106020101010100")))
+             (r/none-p (a/der-decode-opts (hex-bytes "a0083106020101020102") fields)) (r/none-p (a/der-decode-opts (hex-bytes "300a31060201010201020500") fields))))
+      (check "shared children count against the node budget"
+        (and (equal (wrap-enc-opts 0 16 (list nul nul) few) (r/Some (hex-bytes "300405000500"))) (r/none-p (wrap-enc-opts 0 16 (list nul nul nul) few)))))))
+
+;; Decode each node whose contents are at most n members from all, in every order, and compare the result with the encoder,
+;; which checks the same rules on nodes: input is accepted if and only if its members encode to it. wrap maps the members to
+;; the contents of the node with octet id. Returns the number accepted << 31 | a hash of the decisions, or -1.
+(def- (rule-walk o) ((id i64) (wrap (fn (str) str)) (all (list str)) (opts o) (n i64) (rest (list str)) (members str) (acc i64)) -> i64
+  (cond
+    ((fx< acc 0) -1)
+    ((or (fx= n 0) (null rest)) acc)
+    (t
+     (let* ((ms (cat members (hex-bytes (car rest)))) (body (wrap ms)) (der (wrap-der-tlv id body))
+            (kids (r/some-val (a/asn1-children (r/some-val (a/der-decode (wrap-der-tlv 48 body))))))
+            (ok (r/some-p (a/der-decode-opts der opts)))
+            (same (eq ok (equal (a/der-encode-opts (r/some-val (a/asn1-constructed 0 (fxand id 31) kids)) opts) (r/Some der))))
+            (hash (fxmod (fx+ (fx* (fxand acc 2147483647) 31) (if ok 2 1)) 2147483647))
+            (acc1 (if same (fxor (fxshl (fx+ (fxshr acc 31) (if ok 1 0)) 31) hash) -1)))
+       (rule-walk id wrap all opts n (cdr rest) members (rule-walk id wrap all opts (fx- n 1) all ms acc1))))))
+
+;; Whether each input decodes to a node with four slots that encodes to the input.
+(def- all-trees? ((xs (list str))) -> bool
+  (or (null xs)
+      (let* ((der (hex-bytes (car xs))) (v (r/some-val (a/der-decode der))))
+        (and (fx= (len v) 4) (equal (a/der-encode v) (r/Some der)) (all-trees? (cdr xs))))))
+
+;; Check the EXTERNAL, EMBEDDED PDV and CHARACTER STRING schemas and both SET orders on every short list of members.
+;; The counts and hashes of the decisions are those of the code before the one-pass validator.
+(def- built-in-cases ((errors (list str))) -> (list str)
+  (let* ((of (a/asn1-opts)) (fields (r/some-val (a/asn1opts-with-set-order of 'fields))) (same (lambda ((s str)) s)) (want (lambda ((count i64) (hash i64)) (fxor (fxshl count 31) hash)))
+         (walk (lambda ((id i64) (wrap (fn (str) str)) (all (list str)) (n i64)) (rule-walk id wrap all of n all "" 0)))
+         (choice (lambda ((s str)) (cat (wrap-der-tlv 160 s) (hex-bytes "820100"))))
+         (syntaxes (lambda ((id i64)) (lambda ((s str)) (choice (wrap-der-tlv id s)))))
+         (refs '("06012a" "020105" "070141" "0500" "a0020500" "a000" "a00405000500" "8100" "820100" "8200" "820101" "8000"))
+         (ids '("81012a" "8100" "810180" "820105" "8200" "82020005" "84012a" "840180" "8500" "850100" "800105" "8600" "a100" "0500" "a00380012a"))
+         (parts '("80012a" "800180" "80020005" "81012a" "810180" "a000" "82012a"))
+         (outer '("a00381012a" "a000" "a005050081012a" "820100" "8200" "a2020500" "8100" "81012a" "300381012a"))
+         (tags '("0500" "020105" "3000" "4000" "8000" "a000" "9f1f00" "9f810000" "bf1f00" "c000"))
+         (pdv (lambda ((id i64)) (list (walk id same outer 3) (walk id choice ids 2) (walk id (syntaxes 160) parts 3) (walk id (syntaxes 163) parts 3) (walk id (syntaxes 161) parts 2)))))
+    (->> errors
+      (check "a value that holds a built-in schema decodes to a tree, not a wire view"
+        (all-trees? '("280506012a8100" "2b08a00381012a820100" "3d08a00381012a820100" "3007280506012a8100" "a00a2b08a00381012a820100")))
+      (check "EXTERNAL accepts exactly its schema" (fx= (walk 40 same refs 4) (want 18 1597198315)))
+      (check "EMBEDDED PDV and CHARACTER STRING accept exactly their schema"
+        (let ((sums (list (want 2 786209548) (want 4 522822959) (want 2 1339534082) (want 2 1325150728) (want 0 1198750636)))) (and (equal (pdv 43) sums) (equal (pdv 61) sums))))
+      (check "SET OF accepts exactly the encoder's order" (fx= (walk 49 same tags 3) (want 285 1031720892)))
+      (check "SET fields accept exactly the encoder's order" (fx= (rule-walk 49 same tags fields 3 tags "" 0) (want 157 2089459530))))))
+
+;; The first n of the short TLVs concatenated in s, from offset p on.
+(def- take-tlvs ((s str) (p i64) (n i64)) -> str
+  (if (fx= n 0) (sub s 0 p) (take-tlvs s (fx+ p (fx+ 2 (byte s (fx+ p 1)))) (fx- n 1))))
+
+;; Check the version, extension, key and signature rules of a certificate on both sides of their boundaries.
+(def- profile-cases ((errors (list str))) -> (list str)
+  (let* ((cn (wrap-der-tlv 48 (wrap-der-tlv 49 (atv-tlv 3 12 "a")))) (v3 (hex-bytes "a003020102")) (sig (hex-bytes "03020001"))
+         (t0 (hex-bytes "170d3236313230353139333930365a")) (t1 (hex-bytes "170d3236313230353139333930375a"))
+         (span (lambda ((v str)) (wrap-der-tlv 48 v))) (year (wrap-der-tlv 48 (cat t0 t1))) (exts (lambda ((v str)) (wrap-der-tlv 163 (wrap-der-tlv 48 v))))
+         (skid (ext-tlv 14 nil (hex-bytes "0400"))) (uid (hex-bytes "81020001"))
+         (version? (lambda ((v str) (tail str)) (parts-ok? v "1" cn year cn (ed-spki) tail sig)))
+         (tail? (lambda ((v str)) (parts-ok? v3 "1" cn year cn (ed-spki) v sig)))
+         (ext? (lambda ((arc i64) (hex str)) (tail? (exts (ext-tlv arc nil (hex-bytes hex))))))
+         (raw? (lambda ((hex str)) (tail? (exts (wrap-der-tlv 48 (hex-bytes hex))))))
+         (nameless? (lambda ((v str)) (parts-ok? v3 "1" cn year (hex-bytes "3000") (ed-spki) v sig)))
+         (time? (lambda ((v str)) (parts-ok? v3 "1" cn (span v) cn (ed-spki) "" sig)))
+         (sig? (lambda ((hex str)) (parts-ok? v3 "1" cn year cn (ed-spki) "" (hex-bytes hex))))
+         (spki? (lambda ((v str)) (parts-ok? v3 "1" cn year cn v "" sig)))
+         (key? (lambda ((alg str) (hex str)) (spki? (wrap-der-tlv 48 (cat (hex-bytes alg) (wrap-der-tlv 3 (hex-bytes hex)))))))
+         (rsa "300d06092a864886f70d0101010500") (ec "301306072a8648ce3d020106082a8648ce3d030107") (ed "300506032b6570")
+         (z31 "00000000000000000000000000000000000000000000000000000000000000")
+         (cut? (lambda ((n i64))
+                 (r/none-p (a/x509-parse (wrap-der-tlv 48 (cat (wrap-der-tlv 48 (take-tlvs (cat v3 (hex-bytes "020101300506032b6570") cn year cn (ed-spki)) 0 n)) (hex-bytes ed) sig)))))))
+    (->> errors
+      (check "only v3 has extensions, only v2 and v3 have unique IDs, and v1 is never explicit"
+        (and (version? "" "") (not (version? "" uid)) (not (version? "" (exts skid)))
+             (version? (hex-bytes "a003020101") "") (version? (hex-bytes "a003020101") uid) (not (version? (hex-bytes "a003020101") (exts skid)))
+             (version? v3 (exts skid)) (version? v3 (cat uid (exts skid))) (not (version? v3 (cat (exts skid) uid)))
+             (not (version? (hex-bytes "a003020100") "")) (not (version? (hex-bytes "a003020103") "")) (not (version? (hex-bytes "a0030a0102") ""))
+             (not (version? (hex-bytes "a203020102") "")) (not (version? (hex-bytes "80020102") "")) (not (version? (hex-bytes "a006020102020102") ""))))
+      (check "extensions fill one explicit SEQUENCE of exact Extension fields"
+        (and (tail? (exts skid)) (not (tail? (exts ""))) (not (tail? (wrap-der-tlv 163 skid))) (not (tail? (cat (exts skid) (hex-bytes "0500"))))
+             (not (tail? (wrap-der-tlv 163 (wrap-der-tlv 49 skid)))) (not (tail? (wrap-der-tlv 163 (cat (wrap-der-tlv 48 skid) (hex-bytes "0500"))))) (not (tail? (wrap-der-tlv 163 (cat (wrap-der-tlv 48 skid) (ext-tlv 35 nil (hex-bytes "3000"))))))
+             (not (tail? (exts (cat skid skid)))) (tail? (exts (cat skid (ext-tlv 35 nil (hex-bytes "3000")))))
+             (raw? "06022a0304020500") (not (raw? "06022a030101ff04020500")) (not (raw? "06022a0301010004020500")) (not (raw? "06022a03040205000500"))
+             (not (raw? "06022a0303020000")) (not (raw? "0d022a0304020500")) (not (raw? "06022a03")) (not (raw? "06022a030400"))))
+      (check "KeyUsage has one to nine bits and no trailing zero bit"
+        (and (ext? 15 "03020780") (ext? 15 "0303070080") (not (ext? 15 "0303060040")) (not (ext? 15 "0303000001")) (not (ext? 15 "030407000080"))
+             (not (ext? 15 "03020680")) (not (ext? 15 "030100")) (not (ext? 15 "04020780"))))
+      (check "BasicConstraints omits FALSE and allows a path length only for an authority"
+        (and (ext? 19 "3000") (ext? 19 "30030101ff") (ext? 19 "30060101ff020100") (not (ext? 19 "3003010100")) (not (ext? 19 "3003020100"))
+             (not (ext? 19 "30060101ff0201ff")) (not (ext? 19 "30080101ff0201010500")) (ext? 19 "30060101ff02017f") (ext? 19 "30070101ff02020080") (not (ext? 19 "30050101ff0500")) (not (ext? 19 "3100"))))
+      (check "ExtendedKeyUsage and SubjectAltName are nonempty SEQUENCEs of their own items"
+        (and (ext? 37 "300406022a03") (not (ext? 37 "3000")) (not (ext? 37 "310406022a03")) (not (ext? 37 "300606022a030500"))
+             (ext? 17 "3003820161") (not (ext? 17 "3000")) (not (ext? 17 "3103820161")) (not (ext? 17 "3003830161")) (not (ext? 17 "30058201610500"))))
+      (check "an empty subject needs a critical SubjectAltName"
+        (and (nameless? (exts (ext-tlv 17 t (hex-bytes "3003820161")))) (not (nameless? (exts (ext-tlv 17 nil (hex-bytes "3003820161")))))
+             (not (nameless? "")) (not (nameless? (exts (ext-tlv 19 t (hex-bytes "3000")))))))
+      (check "validity is exactly two ordered times"
+        (and (time? (cat t0 t1)) (time? (cat t0 t0)) (not (time? (cat t1 t0))) (not (time? t0)) (not (time? "")) (not (time? (cat t0 t1 t1)))
+             (not (time? (cat t0 (hex-bytes "0500")))) (not (parts-ok? v3 "1" cn (wrap-der-tlv 49 (cat t0 t1)) cn (ed-spki) "" sig))))
+      (check "RSA key is exactly two positive INTEGERs with NULL parameters"
+        (and (key? rsa "003006020103020103") (key? rsa "00300702020080020103") (not (key? rsa "0030080201030201030500")) (not (key? rsa "003009020103020103020103"))
+             (not (key? rsa "0030060201030201030500")) (not (key? rsa "003003020103")) (not (key? rsa "003000")) (not (key? rsa "003106020103020103"))
+             (not (key? rsa "003006020100020103")) (not (key? rsa "003006020103020100")) (not (key? rsa "003006020180020103")) (not (key? rsa "003006020103020180"))
+             (not (key? rsa "003006040103020103")) (not (key? rsa "003006020103040103")) (not (key? rsa "0030800201030201030000")) (not (key? rsa "00ff")) (not (key? rsa "00300702020001020103")) (not (key? rsa "00308106020103020103"))
+             (not (key? "300b06092a864886f70d010101" "003006020103020103")) (not (key? "300f06092a864886f70d01010105000500" "003006020103020103"))))
+      (check "EC, Ed25519, X25519, Ed448 and X448 keys match their algorithm"
+        (and (key? ec "000201") (key? ec "000301") (key? ec "000401") (not (key? ec "000101")) (not (key? ec "000501")) (not (key? ec "0004"))
+             (not (key? "300906072a8648ce3d0201" "000401")) (not (key? "300b06072a8648ce3d02010500" "000401"))
+             (key? ed (cat "00" z31 "00")) (not (key? ed (cat "00" z31))) (not (key? ed (cat "00" z31 "0000"))) (not (key? "300706032b65700500" (cat "00" z31 "00")))
+             (key? "300506032b656e" (cat "00" z31 "00")) (not (key? "300506032b656e" (cat "00" z31)))
+             (key? "300506032b6571" (cat "00" z31 (sub z31 0 52))) (not (key? "300506032b6571" (cat "00" z31 (sub z31 0 50)))) (not (key? "300706032b65710500" (cat "00" z31 (sub z31 0 52))))
+             (key? "300506032b656f" (cat "00" z31 (sub z31 0 50))) (not (key? "300506032b656f" (cat "00" z31 (sub z31 0 52)))) (not (key? "300706032b656f0500" (cat "00" z31 (sub z31 0 50))))))
+      (check "every certificate field is present, and each input is a string of one complete value"
+        (and (cut? 0) (cut? 1) (cut? 2) (cut? 3) (cut? 4) (cut? 5) (cut? 6) (not (cut? 7)) (r/none-p (a/x509-parse 7)) (r/none-p (a/spki-parse 7)) (r/none-p (a/x509-parse nil))
+             (r/some-p (a/spki-parse (ed-spki))) (r/none-p (a/spki-parse (cat (ed-spki) (bytes-byte 0)))) (r/none-p (a/spki-parse (sub (ed-spki) 0 43)))
+             (r/none-p (a/spki-parse (hex-bytes "30810a300406022a0303020001"))) (r/some-p (a/spki-parse (hex-bytes "300a300406022a0303020001")))))
+      (check "key and signature are nonempty and use whole octets"
+        (and (not (key? ed (cat "01" z31 "00"))) (not (key? ed (cat "07" z31 "00"))) (key? "300406022a03" "0001") (key? "300806022a035f1f0141" "0001") (not (key? "300a06022a035f1f01410500" "0001")) (not (key? "300406022a03" "00")) (not (key? "300406022a03" "0100"))
+             (not (spki? (wrap-der-tlv 48 (hex-bytes "300406022a03030200010500")))) (not (spki? (hex-bytes "3006300406022a03"))) (not (spki? (hex-bytes "310a300406022a0303020001")))
+             (not (spki? (hex-bytes "300a300406022a0304020001"))) (not (spki? (hex-bytes "300a310406022a0303020001")))
+             (sig? "03020001") (not (sig? "030100")) (not (sig? "03020100")) (not (sig? "04020001")) (not (sig? "030200010500")) (not (sig? "")))))))
+
+;; A TLV with a two-octet length whose whole encoding has n octets, for n from 260 through 65539.
+(def- sized-tlv ((n i64)) -> str
+  (let ((k (fx- n 4))) (cat (hex-bytes "0482") (bytes-byte (fxshr k 8)) (bytes-byte (fxand k 255)) (fill "z" k))))
+
+;; Check the exact encoded size a byte budget admits, and the 65,535-octet border between wire views and trees.
+(def- size-border-cases ((errors (list str))) -> (list str)
+  (let* ((within? (lambda ((class i64) (tag i64) (n i64) (cap i64))
+                    (r/some-p (a/der-encode-opts (r/some-val (a/asn1-primitive class tag (fill "z" n))) (r/some-val (a/asn1opts-with-max-bytes (a/asn1-opts) cap))))))
+         (kid (r/some-val (a/asn1-primitive 0 4 (fill "z" 126)))) (kid2 (r/some-val (a/asn1-primitive 0 4 (fill "z" 124))))
+         (none (r/some-val (a/asn1-constructed 2 31 nil)))
+         (wrap? (lambda ((n i64) (cap i64)) (r/some-p (wrap-enc-opts 0 16 (if (fx= n 128) (list kid) (list kid2)) (r/some-val (a/asn1opts-with-max-bytes (a/asn1-opts) cap))))))
+         (none? (lambda ((cap i64)) (r/some-p (a/der-encode-opts none (r/some-val (a/asn1opts-with-max-bytes (a/asn1-opts) cap))))))
+         (below (sized-tlv 65535)) (above (sized-tlv 65536)) (view (lambda ((v str)) (vec '__struct_asn1/derview v)))
+         (decoded (lambda ((v str)) (r/some-val (a/der-decode v)))))
+    (->> errors
+      (check "byte budget admits exactly the encoded size of a primitive"
+        (and (within? 0 4 0 2) (within? 0 4 5 7) (not (within? 0 4 5 6)) (not (within? 0 4 5 5)) (within? 0 4 127 129) (not (within? 0 4 127 128))
+             (within? 0 4 128 131) (not (within? 0 4 128 130)) (within? 0 4 256 260) (not (within? 0 4 256 259)) (within? 2 31 5 8) (not (within? 2 31 5 7))))
+      (check "byte budget admits exactly the encoded size of a constructed node"
+        (and (wrap? 126 128) (not (wrap? 126 127)) (wrap? 128 131) (not (wrap? 128 130)) (not (wrap? 128 129)) (none? 3) (not (none? 2))))
+      (check "65,535 octets decode to a wire view and 65,536 to a tree"
+        (and (equal (decoded below) (view below)) (not (equal (decoded above) (view above))) (equal (a/der-encode (decoded below)) (r/Some below))
+             (equal (a/der-encode (decoded above)) (r/Some above))))
+      (check "a wire view above 65,535 octets is refused"
+        (and (a/asn1-node-p (view below)) (not (a/asn1-node-p (view above))) (equal (a/der-encode (view below)) (r/Some below)) (r/none-p (a/der-encode (view above)))
+             (r/some-p (a/asn1-content (view below))) (r/none-p (a/asn1-content (view above))) (r/some-p (wrap-enc 0 16 (list (view below)))) (r/none-p (wrap-enc 0 16 (list (view above)))))))))
+
+;; Check decoding of 2a.b.c for every pair of one-octet arcs, which the formatter may append together.
+(def- oid-pairs? ((b i64) (d i64)) -> bool
+  (cond ((fx= b 128) t) ((fx= d 128) (oid-pairs? (fx+ b 1) 0))
+        (t (and (equal (a/oid-decode (cat (bytes-byte 42) (bytes-byte b) (bytes-byte d))) (r/Some (cat "1.2." (str b) "." (str d))))
+                (oid-pairs? b (fx+ d 1))))))
+
+;; Check arc widths at each formatting boundary and the first-subidentifier split above one octet.
+(def- oid-width-cases ((errors (list str))) -> (list str)
+  (->> errors
+    (check "every pair of one-octet arcs" (oid-pairs? 0 0))
+    (check "arcs of 64 octets convert and arcs of 65 do not, first or later"
+      (let ((ok? (lambda ((head str) (n i64)) (r/some-p (a/oid-decode (cat (hex-bytes head) (fill (bytes-byte 255) (fx- n 1)) (bytes-byte 1)))))))
+        (and (ok? "" 64) (not (ok? "" 65)) (ok? "2a" 64) (not (ok? "2a" 65)))))
+    (check "first subidentifier above one octet"
+      (and (equal (a/oid-decode (hex-bytes "8100")) (r/Some "2.48")) (equal (a/oid-decode (hex-bytes "883703")) (r/Some "2.999.3"))
+           (equal (a/oid-decode (hex-bytes "81808080808080808000")) (r/Some "2.9223372036854775728"))
+           (r/none-p (a/oid-decode (hex-bytes "8001"))) (r/none-p (a/oid-decode (hex-bytes "2a8001"))) (r/none-p (a/oid-decode (hex-bytes "81")))
+           (r/none-p (a/oid-decode (hex-bytes "2a0181")))))))
+
+;; Refuse a SET in fields mode, or with id 48 a SEQUENCE, of each list of members followed by a malformed REAL.
+(def- real-last? ((id i64) (order sym) (heads (list str))) -> bool
+  (or (null heads)
+      (let* ((body (hex-bytes (cat (car heads) "0901ff"))) (opts (r/some-val (a/asn1opts-with-set-order (a/asn1-opts) order))))
+        (and (r/none-p (a/der-decode-opts (cat (bytes-byte id) (bytes-byte (len body)) body) opts)) (real-last? id order (cdr heads))))))
+
+;; Every refusal returns None, so tests/run_pkg_test.aln counts calls of the REAL validator to see which member caused it.
+;; Here an earlier member is out of order, repeated or a malformed built-in type, or the REAL itself is out of order:
+;; no call.
+(def real-unvisited () -> str
+  (if (and (real-last? 49 'fields '("0a0100010100" "010100010100" "0a0100" "0101000a0100"))
+           (real-last? 49 'of '("28020500" "2b020500" "3d020500")) (real-last? 48 'of '("28020500" "2b020500" "3d020500")))
+    "REAL_REFUSED" "FAIL: malformed REAL accepted"))
+
+;; The same places with valid earlier members, where the REAL causes each of the seven refusals: seven calls.
+(def real-visited () -> str
+  (if (and (real-last? 49 'fields '("010100020105")) (real-last? 49 'of '("280506012a8100" "2b07a00381012a8200" "3d07a00381012a8200"))
+           (real-last? 48 'of '("280506012a8100" "2b07a00381012a8200" "3d07a00381012a8200")))
+    "REAL_REFUSED" "FAIL: malformed REAL accepted"))
+
+;; Whether every value decodes and encodes back to its own octets.
+(def- trips? ((hexes (list str))) -> bool
+  (or (null hexes)
+      (let ((b (hex-bytes (car hexes)))) (and (match (a/der-decode b) ((r/Some v) (equal (a/der-encode v) (r/Some b))) ((r/None) nil)) (trips? (cdr hexes))))))
+
+;; Decode and encode five short values that need a tree (a built-in type at the root or nested, and a high tag).
+;; tests/run_pkg_test.aln requires five calls of the scanner: each input is checked once, and the encoder reads the tree.
+(def scan-once () -> str
+  (if (trips? '("280506012a8100" "2b07a00381012a8200" "3d07a00381012a8200" "3009280706012aa0020500" "bf1f020500")) "SCANNED" "FAIL: valid value refused"))
+
+;; Encode a wire view of each value under default and explicit options. The view is built without the decoder, so that only
+;; the encoder's scans are counted.
+(def- views-encode? ((ders (list str))) -> bool
+  (or (null ders)
+      (let ((v (vec '__struct_asn1/derview (car ders))) (want (r/Some (car ders))))
+        (and (equal (a/der-encode v) want) (equal (a/der-encode-opts v (a/asn1-opts)) want) (views-encode? (cdr ders))))))
+
+;; A certificate in the form that the straight-line certificate scanner accepts: two-octet lengths outside, short ones inside.
+(def- plain-certificate () -> str
+  (let* ((alg (hex-bytes "300506032b6570")) (rdn (wrap-der-tlv 49 (atv-tlv 3 12 (fill "a" 32)))) (name (wrap-der-tlv 48 (cat rdn rdn)))
+         (year (hex-bytes "301e170d3236313230353139333930365a170d3236313230353139333930375a")))
+    (wrap-der-tlv 48 (cat (wrap-der-tlv 48 (cat (hex-bytes "a003020102020101") alg name year name (ed-spki))) alg (hex-bytes "03020001")))))
+
+;; Encode wire views of four short values and a certificate, each twice. tests/run_pkg_test.aln requires ten calls of the
+;; view scanner and eight of the general one, which the certificate does not need: the encoder scans a view once.
+(def encode-views () -> str
+  (if (views-encode? (list (plain-certificate) (hex-bytes "0500") (hex-bytes "020105") (hex-bytes "30060201010101ff") (hex-bytes "3106020101020102")))
+    "SCANNED" "FAIL: valid view refused"))
+
+;; Encode an EXTERNAL and a SEQUENCE whose five children are wire views. tests/run_pkg_test.aln requires five calls of the
+;; scanner: each child is checked once, also when its parent has a built-in schema.
+(def encode-view-kids () -> str
+  (let ((view (lambda ((h str)) (vec '__struct_asn1/derview (hex-bytes h)))))
+    (if (and (equal (wrap-enc 0 8 (list (view "06012a") (view "a0020500"))) (r/Some (hex-bytes "280706012aa0020500")))
+             (equal (wrap-enc 0 16 (list (view "0500") (view "020105") (view "3000"))) (r/Some (hex-bytes "300705000201053000"))))
+      "SCANNED" "FAIL: valid view refused")))
+
+;; n octets of 0x81, which continue a base-128 arc, between head and a last octet 0x00.
+(def- open-arc ((head str) (n i64)) -> str
+  (cat (hex-bytes head) (fill (bytes-byte 129) n) (bytes-byte 0)))
+
+;; Refuse a 200-octet OID that is one arc, and others where the long arc comes later, never ends, or has 65 octets.
+;; tests/run_pkg_test.aln requires 256 calls of arc-end, 64 for each arc: no octet after the 64th is read. The inputs of
+;; this case and the next are short because a traced call holds a copy of its input until it returns.
+(def oid-long-arcs () -> str
+  (if (and (r/none-p (a/oid-decode (open-arc "" 199))) (r/none-p (a/oid-decode (open-arc "2a" 199)))
+           (r/none-p (a/oid-decode (fill (bytes-byte 129) 200))) (r/none-p (a/oid-decode (open-arc "" 64))))
+    "ARC_REFUSED" "FAIL: long arc accepted"))
+
+;; Refuse OIDs of 200, 2 and 1 octets with an arc that starts with 0x80, which is never minimal: nothing after it is
+;; read, so arc-end is not called. A reader that went on to the end of the arcs would call it hundreds of times.
+(def oid-zero-arcs () -> str
+  (if (and (r/none-p (a/oid-decode (open-arc "80" 198))) (r/none-p (a/oid-decode (open-arc "2a80" 197)))
+           (r/none-p (a/oid-decode (hex-bytes "8001"))) (r/none-p (a/oid-decode (hex-bytes "80"))))
+    "ARC_REFUSED" "FAIL: arc with a leading zero group accepted"))
 
 ;; Run all zero-capability conformance and forged-input tests.
 (def main () -> str
   (let ((errors (->> nil wire-suite extra-types integer-cases ordering-cases oid-cases deep-oid-cases
                     deep-seq-cases deep-set-cases deep-x509-and-forged-cases forged-cases
                     forged-x509-lists forged-basic-cases dns-length-cases bounds pem-cases cert-cases
-                    derview-compose-and-forged-cases)))
+                    derview-compose-and-forged-cases offset-x509-cases wide-integer-cases scanner-cases schema-cases built-in-cases
+                    profile-cases size-border-cases oid-width-cases)))
     (if (null errors) "ALL_TESTS_PASSED" (cat "FAIL: " (string-join (reverse errors) ", ")))))
