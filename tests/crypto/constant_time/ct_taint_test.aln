@@ -19,11 +19,13 @@
 ;;; field list that does not match the struct layout; synthetic AIR-L and MIR cases cover exact field slots and every
 ;;; write shape that collapses them (dynamic, narrow, unaligned, through the heap pointer).
 ;;; Prints "CT_TAINT_TESTS_PASSED <n> checks" or "FAIL: <labels>" (then main raises, so the exit status is nonzero);
-;;; a missing tool prints [SKIP] and exits 0. Uses builtins plus siblings ct_taint_zc_cases, ct_live_specs and ct_kem_specs (no lib imports) under --strict-types.
+;;; a missing tool prints [SKIP] and exits 0. Uses builtins, siblings ct_taint_zc_cases, ct_live_specs and ct_kem_specs, and sh for the one pair of
+;;; verifier runs that go side by side, under --strict-types.
 
 (import ct_taint_zc_cases :as zc)
 (import ct_live_specs :as lv)
 (import ct_kem_specs :as km)
+(import sh :as sh)
 
 ;; True iff needle occurs in s.
 (def- str-has ((s str) (needle str)) -> bool
@@ -2575,15 +2577,33 @@
   (list (list "neg-xeddsa-sign-br:0s,2s" "secret branch")
         (list "neg-blake3-keyed-br:0s,1s" "secret branch")))
 
-;; Run one library-importing audit with `--lib-dir <repo>/lib` so unused module functions stay shaken.
-(def- check-audit-lib ((ivf str) (comp str) (repo str) (path str) (src str) (pass (list str)) (finds (list (list str))) (a64-p bool))
-  -> (pair (list str) i64) (!fs !exec)
-  (let* ((_w (write-file path src))
-         (r (run-verify ivf (ct-args (append pass (map-firsts finds))
-                              (arch-args a64-p (list "--compiler" comp "--lib-dir" (cat repo "/lib") "--file" path)))))
+;; A verifier run for sh/run-parallel (target, argv, environment, directory, time limit), and what comes back (target, exit code, stdout, stderr, ms).
+(type VerifyJob (tuple str (list str) (? (list (pair str str))) (? str) (? i64)))
+(type VerifyRes (tuple str i64 str str i64))
+
+;; The ct_xb3 verifier run on one target. It has its own source file, uses `--lib-dir <repo>/lib` so that unused module
+;; functions stay shaken, and has no time limit, like every other run here.
+(def- xb3-job ((ivf str) (comp str) (repo str) (dir str) (a64-p bool)) -> VerifyJob !fs
+  (let* ((path (cat dir (if a64-p "/ct_xb3_a64.aln" "/ct_xb3_x64.aln")))
+         (_w (write-file path (xb3-fixture))))
+    (vec path
+         (cons ivf (ct-args (append (xb3-pass-specs) (map-firsts (xb3-findings)))
+                     (arch-args a64-p (list "--compiler" comp "--lib-dir" (cat repo "/lib") "--file" path))))
+         nil nil nil)))
+
+;; Output and exit code of the ct_xb3 run on x86-64 and on AArch64, in that order. Each takes minutes of one core, by far
+;; the longest of this suite, so the two go side by side.
+(def- xb3-runs ((ivf str) (comp str) (repo str) (dir str)) -> (list (pair str i64)) (!io !fs-ro !fs !exec !actors !try)
+  (let* ((rs (sh/run-parallel 2 (list (xb3-job ivf comp repo dir nil) (xb3-job ivf comp repo dir t))))
+         (one (lambda ((r VerifyRes)) -> (pair str i64) (cons (cat (at r 2) (at r 3)) (at r 1)))))
+    (list (funcall one (nth 0 rs)) (funcall one (nth 1 rs)))))
+
+;; Check the output and exit code r of the ct_xb3 run on one target: (pair fails count).
+(def- check-xb3 ((r (pair str i64)) (a64-p bool)) -> (pair (list str) i64)
+  (let* ((pass (xb3-pass-specs)) (finds (xb3-findings))
          (out (car r))
          (tg (arch-tags a64-p))
-         (f0 (if (fx= (cdr r) (if (null finds) 0 1)) nil (list (cat path " (" (car tg) "): unexpected verifier exit " (str (cdr r)) ": " (head-of (no-ct-lines out) 400)))))
+         (f0 (if (fx= (cdr r) 1) nil (list (cat "ct_xb3 (" (car tg) "): unexpected verifier exit " (str (cdr r)) ": " (head-of (no-ct-lines out) 400)))))
          (f1 (fold-specs out pass (car tg) (fold-specs out pass (nth 1 tg) f0)))
          (f2 (fold-neg out finds (car tg) (fold-neg out finds (nth 1 tg) f1))))
     (cons f2 (fx+ 1 (fx* 2 (fx+ (len pass) (len finds)))))))
@@ -2664,8 +2684,8 @@
              (f (cli-chk (and (fx= (cdr r12) 1) (str-has (car r12) "is never used beyond its type test")) "the boxed word at the same join does not" f)))
         (cons (append (car s) f) (fx+ 14 (cdr s)))))))
 
-;; All live crypto audits on one target: (pair fails count).
-(def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
+;; All live crypto audits on one target, with xb3 the finished ct_xb3 run on it: (pair fails count).
+(def- check-audits ((ivf str) (comp str) (dir str) (repo str) (xb3 (pair str i64)) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
   (sum-groups
     (list (check-audit ivf comp (cat dir "/ct_pq.aln") (pq-fixture repo) (pq-pass-specs) (pq-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_x509.aln") (x509-fixture repo) (x509-pass-specs) nil a64-p)
@@ -2676,7 +2696,7 @@
           (check-audit ivf comp (cat dir "/ct_sampler.aln") (sampler-fixture repo) (sampler-pass-specs) (sampler-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_struct.aln") (st-fixture repo) (st-pass-specs) (st-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_newb.aln") (newb-fixture repo) (newb-pass-specs) (newb-findings) a64-p)
-          (check-audit-lib ivf comp repo (cat dir "/ct_xb3.aln") (xb3-fixture) (xb3-pass-specs) (xb3-findings) a64-p)
+          (check-xb3 xb3 a64-p)
           ;; The fixtures above are still on disk; AIR-L is shared by both targets, so one check covers them.
           (if a64-p (cons nil 0)
             (cons (append (hollow-in comp (cat dir "/ct_pq.aln") (pq-pass-specs))
@@ -3397,10 +3417,10 @@
       nil 0)))
 
 ;; Run every group inside a private temporary directory: (pair fails count).
-(def- run-all ((repo str) (ivf str) (comp str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+(def- run-all ((repo str) (ivf str) (comp str)) -> (pair (list str) i64) (!io !fs-ro !fs !exec !actors !try)
   (in-temp-dir
     (lambda ((dir str)) -> (pair (list str) i64)
-      (sum-groups
+      (let ((xb3 (xb3-runs ivf comp repo dir))) (sum-groups
         (list (check-real ivf comp dir repo nil) (check-real ivf comp dir repo t)
               (check-neg ivf comp dir nil) (check-neg ivf comp dir t)
               (check-synth ivf dir (mir-cases) "xfn_t:0" "x64" nil 0)
@@ -3475,21 +3495,21 @@
               (check-synth ivf dir (no-sec-cases (range-a64-neg-cases)) "xfn_t:" "a64" nil 0)
               (check-synth ivf dir (range-a64-raw-cases) "xfn_t:0" "raw" nil 0)
               (check-synth ivf dir (no-sec-cases (range-a64-raw-cases)) "xfn_t:" "raw" nil 0)
-              (check-audits ivf comp dir repo nil) (check-audits ivf comp dir repo t)
+              (check-audits ivf comp dir repo (nth 0 xb3) nil) (check-audits ivf comp dir repo (nth 1 xb3) t)
               (check-cli ivf) (check-levels ivf dir) (check-x64-align ivf dir)
               (check-spec-validation ivf comp dir)
               (check-w4j-sib-disp-ct ivf comp dir)
               (zc/check-ct-r1-soundness ivf dir)
               (zc/check-ct-r1-cert ivf comp dir)
               (zc/check-zc-cabi-ct ivf comp dir))
-        nil 0))))
+        nil 0)))))
 
 ;; Sum a list of (pair fails count) group results.
 (def- sum-groups ((gs (list (pair (list str) i64))) (fails (list str)) (n i64)) -> (pair (list str) i64)
   (if (null gs) (cons fails n) (sum-groups (cdr gs) (append fails (car (car gs))) (fx+ n (cdr (car gs))))))
 
 ;; Entry point: preflight the verifier and compiler, then run all groups from the repository root.
-(def- run-suite () -> i64 (!io !fs-ro !fs !exec !try)
+(def- run-suite () -> i64 (!io !fs-ro !fs !exec !actors !try)
   (let* ((repo (or (cwd-abs) "."))
          (ivf (cat repo "/build/alien-ir-verify"))
          (comp (cat repo "/build/alien-compiler")))
@@ -3505,5 +3525,5 @@
            (progn (print (cat "FAIL: " (string-join (reverse (car r)) ", "))) 1)))))))
 
 ;; Typed `--run main` entry point: runs the suite and raises on failure so the process exit status is nonzero.
-(def main () -> str (!io !fs-ro !fs !exec !try)
+(def main () -> str (!io !fs-ro !fs !exec !actors !try)
   (if (fx= (run-suite) 0) "ok" (error "ct_taint_test failed")))

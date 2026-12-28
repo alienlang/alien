@@ -23,10 +23,12 @@
 (def- assert-true ((label str) (ok bool)) -> bool
   (if ok t (error (cat "first-class crypto check failed: " label))))
 
-;; n bytes 'A' and then tail. Unlike `cat`, a buffer may hold more than 64 MiB.
-(def- fill-a ((sb !strbuf) (n i64)) -> !strbuf
-  (cond ((fx>= n 8) (fill-a (strbuf-push-str! sb "AAAAAAAA") (fx- n 8))) ((fx> n 0) (fill-a (strbuf-push-byte! sb 65) (fx- n 1))) (t sb)))
-(def- as ((n i64) (tail str)) -> str (strbuf-to-str (strbuf-push-str! (fill-a (strbuf-new (fx+ n (len tail))) n) tail)))
+;; n bytes 'A' and then tail. Unlike `cat`, a buffer may hold more than 64 MiB. Whole blocks keep the big inputs cheap.
+(def- fill-a ((sb !strbuf) (blk str) (n i64)) -> !strbuf
+  (cond ((fx>= n (len blk)) (fill-a (strbuf-push-str! sb blk) blk (fx- n (len blk)))) ((fx> n 0) (fill-a (strbuf-push-byte! sb 65) blk (fx- n 1))) (t sb)))
+(def- as ((n i64) (tail str)) -> str
+  (let ((blk (strbuf-to-str (fill-a (strbuf-new 4096) "AAAAAAAA" 4096))))
+    (strbuf-to-str (strbuf-push-str! (fill-a (strbuf-new (fx+ n (len tail))) blk n) tail))))
 
 ;; Length of a decoded value, -1 for a rejected one.
 (def- ok-len ((x (res/Result str str))) -> i64 (match x ((res/Ok v) (len v)) ((res/Err _) -1)))
