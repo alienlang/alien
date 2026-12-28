@@ -122,7 +122,7 @@
   (def- hex-byte ((n i64)) -> i64 (if (fx< n 10) (fx+ n 48) (fx+ n 87)))
 
   ;; Input channel (((i * mul + add) mod 16) - 7.5) * 0.1 of 128 frames, built from frame i down. It needs no libm,
-  ;; so bench_native.c and run_bench.aln compute the same samples.
+  ;; so bench_native.aln and run_bench.aln compute the same samples.
   (def- signal ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
     (if (fx< i 0)
       acc

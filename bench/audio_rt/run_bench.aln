@@ -79,7 +79,7 @@
 (def- fmt-ref-line ((tag str) (xs (list f64))) -> str
   (fmt-ref-loop xs (list tag)))
 
-;; Deterministic rational input channel matching `bench_native.c` and `wasm_bench_plan.aln`.
+;; Deterministic rational input channel matching `bench_native.aln` and `wasm_bench_plan.aln`.
 (def- make-sig ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
   (if (fx>= i 128) (reverse acc)
     (let* ((m (fx- (fx* 2 (mod (fx+ (fx* i mul) add) 16)) 15))
@@ -232,16 +232,35 @@
       (if (fx< pos 0) base-json
         (cat (sub base-json 0 pos) ",\n    " extra (sub base-json pos (len base-json)))))))
 
+;; Alien --target for the driver object, which clang links against the host's own kernel and C++
+;; objects, or "" on a host the compiler can't make that object for. Both halves of uname matter
+;; here, because Darwin reports arm64 where Linux reports aarch64, and guessing from either half
+;; alone would hand clang an object for the wrong system.
+(def- host-driver-target () -> str !exec
+  (let ((os (try-line (list "uname" "-s") ""))
+        (arch (try-line (list "uname" "-m") "")))
+    (cond
+      ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+      ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-linux")
+      ((and (equal os "Darwin") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-apple-darwin")
+      (t ""))))
+
 ;; Build and execute the native benchmark (`alien_c11` + audited `alien_x64_avx2` + C++ matched/fast-math),
 ;; returning `(pair json-or-null nm-audited-bool)`.
 (def- run-native ((root str) (tdir str) (ref-path str) (iters i64) (warmup i64) (rounds i64))
     -> (pair str bool) (!io !fs !fs-ro !exec)
   (let ((cc (sh/which "clang"))
         (cxx (sh/which "clang++"))
-        (nm-bin (find-nm)))
-    (if (or (null cc) (equal cc "") (null cxx) (equal cxx ""))
-      (progn (print "[SKIP] native benchmark (native_x86_64): clang/clang++ not found") (cons "null" nil))
-      (let* ((has-fma (host-cpu-flag "fma"))
+        (nm-bin (find-nm))
+        (driver-target (host-driver-target)))
+    (cond
+      ((equal driver-target "")
+       (progn (print "[SKIP] native benchmark (native_x86_64): host is not x86-64 Linux, AArch64 Linux, or AArch64 Darwin")
+              (cons "null" nil)))
+      ((or (null cc) (equal cc "") (null cxx) (equal cxx ""))
+       (progn (print "[SKIP] native benchmark (native_x86_64): clang/clang++ not found") (cons "null" nil)))
+      (t
+       (let* ((has-fma (host-cpu-flag "fma"))
              (has-avx2 (host-cpu-flag "avx2"))
              (hw-flags (append (if has-fma (list "-mfma") nil)
                                (if has-avx2 (list "-mavx2") nil)))
@@ -284,12 +303,18 @@
                                            "-Wall" "-Wextra" "-Werror")
                                      (append hw-flags (list "-c" cpp-src "-o" (sh/path-join tdir "cpp_fm.o"))))
                              "clang++ fast-math"))
+             ;; The driver is one Alien object for both native runs; --arm names whichever kernel set it
+             ;; links against. Kernels come first on the link line, which keeps their code layout close to
+             ;; what it was when a small C driver preceded them instead of the Alien runtime.
+             (driver (sh/path-join tdir "bench_native.o"))
+             (_dr (must-exec (list (sh/path-join root "build/alien") "--target" driver-target
+                                   "--strict-types" "-O2" "--verify-ir" "--lib-dir" (sh/path-join root "lib")
+                                   "--file" (sh/path-join root "bench/audio_rt/bench_native.aln")
+                                   "--out-obj" driver)
+                             "alien bench_native"))
              (bin (sh/path-join tdir "bench_native"))
-             (_lk (must-exec (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror"
-                                   (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-                                   (sh/path-join root "bench/audio_rt/bench_native.c")
-                                   o1 o2 o3 o6 (sh/path-join tdir "cpp_m.o") (sh/path-join tdir "cpp_fm.o")
-                                   "-lm" "-o" bin)
+             (_lk (must-exec (list cc o1 o2 o3 o6 (sh/path-join tdir "cpp_m.o") (sh/path-join tdir "cpp_fm.o")
+                                   driver "-pthread" "-lm" "-o" bin)
                              "link bench_native"))
              (out-c11 (s/trim (must-exec (list bin "--iters" (str iters) "--warmup" (str warmup)
                                                "--rounds" (str rounds) "--ref" ref-path)
@@ -297,18 +322,14 @@
              (out-x64
                (if (and has-avx2 has-fma)
                  (let* ((xbin (sh/path-join tdir "bench_native_x64"))
-                        (_lx (must-exec (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror"
-                                              "-DADSP_ALIEN_ARM_NAME=\"alien_x64_avx2\""
-                                              (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-                                              (sh/path-join root "bench/audio_rt/bench_native.c")
-                                              xo1 xo2 xo3 xo6 (sh/path-join tdir "cpp_m.o") (sh/path-join tdir "cpp_fm.o")
-                                              "-lm" "-o" xbin)
+                        (_lx (must-exec (list cc xo1 xo2 xo3 xo6 (sh/path-join tdir "cpp_m.o")
+                                              (sh/path-join tdir "cpp_fm.o") driver "-pthread" "-lm" "-o" xbin)
                                         "link bench_native_x64")))
                    (s/trim (must-exec (list xbin "--iters" (str iters) "--warmup" (str warmup)
-                                            "--rounds" (str rounds) "--ref" ref-path "--alien-only")
+                                            "--rounds" (str rounds) "--ref" ref-path "--alien-only" "--arm" "alien_x64_avx2")
                                       "bench_native_x64")))
                  (progn (print "[SKIP] native direct x86-64 AVX2/FMA arm (alien_x64_avx2): host lacks AVX2/FMA") ""))))
-        (cons (splice-json-results out-c11 out-x64) nm-ok)))))
+         (cons (splice-json-results out-c11 out-x64) nm-ok))))))
 
 ;; Run the wasm32 benchmark on the engine at `bin`, or fail with its diagnostics.
 (def- wasm-report ((root str) (bin str) (eng-name str) (run wi/Run)) -> str (!io !fs !fs-ro !exec !try)
