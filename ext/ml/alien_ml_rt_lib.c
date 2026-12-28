@@ -1155,7 +1155,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
      * idempotent and rt_cuda_shutdown will observe 0 live graphs). */
     if (cu_live) rt_cgraph_shutdown_all_prepare(st);
     if (st->is_cuda && st->dlpack_stream_active) {
-        st->cu.stream = st->dlpack_saved_stream;
+        rt_select_stream(st, st->dlpack_saved_stream);
         st->dlpack_stream_active = false;
     }
     if (cu_live) rt_cgraph_shutdown_all(st);

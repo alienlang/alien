@@ -22,16 +22,23 @@
 #define SMP_WS_DYN           ((size_t)1536 * 1024)
 #define SMP_WS_SLOTS         (RT_MAX_STREAMS + 2)
 #define SMP_NKERNELS         23
+#define SMP_PER_THREAD       ((CUstream)(uintptr_t)2u) /* CU_STREAM_PER_THREAD: another stream in each host thread. */
 
+/* The scratch of one stream, or one parked entry of the graveyard. ev is recorded on ev_stream after each use; pending is
+ * cleared once it is known to be done. Moving scratch to another stream or freeing it needs only the event, so it does
+ * not matter whether the stream still exists. epoch tells a stream from a later one with the same handle. */
 typedef struct {
-    bool used;
-    bool captured;
-    struct RtSmpGraphUses { uint64_t first, last; } uses;
+    bool used, captured, pending; /* The table scan reads only the first 64 bytes. */
+    uint32_t epoch;
     CUstream stream;
     CUdeviceptr ws;
     size_t ws_bytes;
     CUdeviceptr tpz;
     size_t tpz_bytes;
+    CUevent ev;
+    CUstream ev_stream;
+    struct RtSmpGraphUses { uint64_t first, last; } uses;
+    uint64_t graphs[RT_MAX_CGRAPHS / 64 + 1]; /* Graph slots within uses that captured this scratch. */
     int32_t tpz_rows;
 } RtSmpWorkspace;
 
@@ -39,8 +46,10 @@ typedef struct {
     CUmodule mod;
     CUfunction fn[SMP_NKERNELS];
     RtSmpWorkspace wss[SMP_WS_SLOTS];
-    CUdeviceptr *grave;
-    struct RtSmpGraphUses *grave_uses;
+    RtSmpWorkspace *grave;
+    uint32_t epoch; /* Counts stream switches. */
+    int n_new;       /* Blocks that the running request replaced, at the end of grave. */
+    bool null_graph; /* A graph sampled on the NULL stream, which its sampling_stream cannot show. */
     int n_grave;
     int cap_grave;
 } RtCudaSamplingCtx;
@@ -183,25 +192,99 @@ static inline void rt_smp_req_init(W4bSmpReq *rq, uint32_t op) {
     rq->slots[1].dev_ptr = rq->slots[3].dev_ptr = rq->slots[4].dev_ptr = 0u;
 }
 
+/* True once all work that used w is done. Never waits. A capture needs no answer: it only uses its own stream's scratch. */
+static bool rt_smp_done(RtState *st, RtSmpWorkspace *w) {
+    if (!w->pending || st->cu.is_capturing) return !w->pending;
+    rt_nccl_p2p_resolve(st);
+    if (g_nccl_p2p.cuEventQuery && g_nccl_p2p.cuEventQuery(w->ev) == CUDA_SUCCESS) w->pending = false;
+    return !w->pending;
+}
+
+/* Waits for ev, or for s without one, up to ALIEN_ML_NCCL_TIMEOUT_MS or the teardown deadline. False: the session is
+ * poisoned, also if the driver has no query to bound the wait. */
+static bool rt_smp_wait(RtState *st, CUstream s, CUevent ev) {
+    rt_nccl_p2p_resolve(st);
+    if (!rt_p2p_poll_cu(s, ev, rt_nccl_timeout_override(5000), 1, NULL, NULL)) return true;
+    st->poisoned = true;
+    return false;
+}
+
+/* Orders the session stream after every use of w. The per-thread handle never counts as the stream of the last use, as
+ * another thread may have run that. False: the session is poisoned. */
+static bool rt_smp_order(RtState *st, const RtCudaSamplingCtx *cx, const RtSmpWorkspace *w) {
+    const CUstream s = st->cu.stream;
+    if (!w->pending || (w->ev_stream == s && w->epoch == cx->epoch && s != SMP_PER_THREAD)) return true;
+    return (st->cu.cuStreamWaitEvent && st->cu.cuStreamWaitEvent(s, w->ev, 0u) == CUDA_SUCCESS) ||
+           rt_smp_wait(st, NULL, w->ev);
+}
+
+/* Records a use of w on the session stream. False: there is no event, also if it could not be queried. */
+static bool rt_smp_mark(RtState *st, const RtCudaSamplingCtx *cx, RtSmpWorkspace *w) {
+    w->ev_stream = st->cu.stream;
+    w->epoch = cx->epoch;
+    if (!w->ev) rt_nccl_p2p_resolve(st);
+    if (!w->ev && (!rt_has_events(st) || st->cu.cuEventCreate(&w->ev, 2u) != CUDA_SUCCESS)) w->ev = NULL;
+    return w->pending = w->ev && st->cu.cuEventRecord(w->ev, st->cu.stream) == CUDA_SUCCESS;
+}
+
+/* True if graph slot g captured w. */
+static bool rt_smp_captured_by(const RtState *st, const RtSmpWorkspace *w, int g) {
+    const uint64_t seq = st->cgraphs[g].cap_seq;
+    return w->uses.first && seq >= w->uses.first && seq <= w->uses.last && (w->graphs[g / 64] >> g % 64 & 1u);
+}
+
+/* A replay of cg uses all scratch that it captured, on any stream: order it before the launch, record it after. */
+static inline bool rt_smp_replay(RtState *st, const RtCudaGraph *cg, bool launched) {
+    RtCudaSamplingCtx *cx = st->cu.sampling;
+    if (!cx || !(cg->sampling_stream || cx->null_graph)) return true;
+    bool all = true;
+    for (int i = 0; i < SMP_WS_SLOTS + cx->n_grave; ++i) {
+        RtSmpWorkspace *w = i < SMP_WS_SLOTS ? &cx->wss[i] : &cx->grave[i - SMP_WS_SLOTS];
+        if (!rt_smp_captured_by(st, w, (int)(cg - st->cgraphs))) continue;
+        if (launched) all &= rt_smp_mark(st, cx, w);
+        else if (!rt_smp_order(st, cx, w)) return false;
+    }
+    return all || rt_smp_wait(st, st->cu.stream, NULL);
+}
+
+/* The only way to change the session stream, except where a function switches back before it returns and samples nothing in
+ * between. A stream can only get the handle of an earlier one after a switch away from that one, or if a DLPack caller
+ * passes the current handle again. So scratch from before the last switch is ordered by its event, not by the handle. */
+static inline void rt_select_stream(RtState *st, CUstream s) {
+    RtCudaSamplingCtx *cx = st->cu.sampling;
+    st->cu.stream = s;
+    if (cx) cx->epoch++;
+}
+
+/* Gives up h: counted with the stuck handles unless rc says that the driver released it. */
+static void rt_smp_drop(void *h, CUresult rc) {
+    if (rc != CUDA_SUCCESS) (void)rt_cublas_defer_stuck_handle(h);
+}
+
 static inline void rt_cuda_sampling_teardown(void *vst) {
     RtState *st = (RtState *)vst;
     RtCudaSamplingCtx *cx = (RtCudaSamplingCtx *)st->cu.sampling;
     if (!cx) return;
-    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
-    if (st->cu.loaded && !st->poisoned && !cap_blocked) {
-        for (int i = 0; i < SMP_WS_SLOTS; ++i) {
-            if (cx->wss[i].ws && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->wss[i].ws);
-            if (cx->wss[i].tpz && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->wss[i].tpz);
-        }
-        for (int i = 0; i < cx->n_grave; ++i) {
-            if (cx->grave[i] && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->grave[i]);
-        }
-        if (cx->mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->mod);
-    } else if (cap_blocked && cx->mod) {
-        (void)rt_cublas_defer_stuck_handle((void *)cx->mod);
+    static const RtDistGroup no_group;
+    const CUresult kept = (CUresult)RT_CUDA_ERROR_NOT_READY;
+    const int n = SMP_WS_SLOTS + cx->n_grave;
+    bool sound = st->cu.loaded && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck;
+    const int64_t prev = rt_teardown_begin(&no_group, -1); /* One deadline for all events. */
+    for (int i = 0; sound && i < n; ++i) {
+        RtSmpWorkspace *w = i < SMP_WS_SLOTS ? &cx->wss[i] : &cx->grave[i - SMP_WS_SLOTS];
+        sound = rt_smp_done(st, w) || rt_smp_wait(st, NULL, w->ev);
     }
+    g_rt_teardown_deadline_ms = prev;
+    /* If a kernel may still run, nothing is released. */
+    for (int i = 0; st->cu.loaded && i < n; ++i) {
+        RtSmpWorkspace *w = i < SMP_WS_SLOTS ? &cx->wss[i] : &cx->grave[i - SMP_WS_SLOTS];
+        if (w->ws) rt_smp_drop((void *)(uintptr_t)w->ws, sound ? st->cu.cuMemFree_v2(w->ws) : kept);
+        if (w->tpz) rt_smp_drop((void *)(uintptr_t)w->tpz, sound ? st->cu.cuMemFree_v2(w->tpz) : kept);
+        if (w->ev) rt_smp_drop((void *)w->ev, sound && st->cu.cuEventDestroy_v2 ? st->cu.cuEventDestroy_v2(w->ev) : kept);
+    }
+    if (st->cu.loaded && cx->mod)
+        rt_smp_drop((void *)cx->mod, sound && st->cu.cuModuleUnload ? st->cu.cuModuleUnload(cx->mod) : kept);
     free(cx->grave);
-    free(cx->grave_uses);
     free(cx);
     st->cu.sampling = NULL;
     st->cu.sampling_teardown = NULL;
@@ -265,28 +348,32 @@ static bool rt_smp_launch(RtState *st, CUfunction fn, unsigned gx, unsigned gy, 
 }
 
 static bool rt_smp_grave_reserve(RtCudaSamplingCtx *cx, int extra) {
-    if (!cx || extra <= 0) return true;
-    int64_t nc64 = w4b_smp_grave_next_cap(cx->n_grave, cx->cap_grave, extra);
-    if (nc64 < 0) return false;
-    if (nc64 == 0) return true;
-    int nc = (int)nc64;
-    if ((size_t)nc > SIZE_MAX / sizeof(CUdeviceptr) ||
-        (size_t)nc > SIZE_MAX / sizeof(*cx->grave_uses)) return false;
-    CUdeviceptr *ng = (CUdeviceptr *)realloc(cx->grave, (size_t)nc * sizeof(CUdeviceptr));
+    int64_t cap = w4b_smp_grave_next_cap(cx->n_grave, cx->cap_grave, extra);
+    if (cap <= 0) return cap == 0;
+    RtSmpWorkspace *ng = realloc(cx->grave, (size_t)cap * sizeof(*ng));
     if (!ng) return false;
     cx->grave = ng;
-    struct RtSmpGraphUses *nu = realloc(cx->grave_uses, (size_t)nc * sizeof(*nu));
-    if (!nu) return false;
-    cx->grave_uses = nu;
-    cx->cap_grave = nc;
+    cx->cap_grave = (int)cap;
     return true;
 }
 
-/* Parks one retired block until no live graph can replay it; the caller has reserved the entry. */
+/* Parks a replaced block; the caller has reserved the entry. Its event is recorded with that of the request. */
 static void rt_smp_bury(RtCudaSamplingCtx *cx, const RtSmpWorkspace *w, CUdeviceptr p) {
     if (!p) return;
-    cx->grave_uses[cx->n_grave] = w->uses;
-    cx->grave[cx->n_grave++] = p;
+    RtSmpWorkspace *g = &cx->grave[cx->n_grave++];
+    *g = *w;
+    g->ws = p; g->tpz = 0; g->ev = NULL; g->pending = false;
+    cx->n_new++;
+}
+
+static bool rt_smp_graph_uses_live(const RtState *st, const RtSmpWorkspace *w) {
+    if (!w->uses.first) return false;
+    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
+        const RtCudaGraph *cg = &st->cgraphs[i];
+        if (cg->in_use && cg->cap_seq >= w->uses.first && cg->cap_seq <= w->uses.last &&
+            (cg->sampling_stream || rt_smp_captured_by(st, w, i))) return true;
+    }
+    return false;
 }
 
 static bool rt_smp_stream_live(RtState *st, CUstream s) {
@@ -296,15 +383,6 @@ static bool rt_smp_stream_live(RtState *st, CUstream s) {
     if (s == ss->default_stream || s == ss->comm_stream) return true;
     for (int i = 1; i < RT_MAX_STREAMS; ++i) {
         if (ss->stream_used[i] && ss->streams[i] == s) return true;
-    }
-    return false;
-}
-
-static bool rt_smp_graph_uses_live(const RtState *st, struct RtSmpGraphUses uses) {
-    if (!uses.first) return false;
-    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
-        const RtCudaGraph *cg = &st->cgraphs[i];
-        if (cg->in_use && cg->sampling_stream && cg->cap_seq >= uses.first && cg->cap_seq <= uses.last) return true;
     }
     return false;
 }
@@ -325,6 +403,10 @@ static bool rt_smp_alloc_zero(RtState *st, RtCudaSamplingCtx *cx, size_t nb, CUd
     return true;
 }
 
+static bool rt_smp_lost(char *errcode, char *errbuf, size_t errsz) {
+    return rt_smp_fail(errcode, "ERR_SESSION_POISONED", errbuf, errsz, "could not order sampling workspace");
+}
+
 static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, RtSmpWorkspace **out,
                               char *errcode, char *errbuf, size_t errsz) {
     size_t need = SMP_WS_DYN + dyn;
@@ -332,27 +414,32 @@ static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, Rt
     if (st->cu.is_capturing && gid != 0 && (gid < 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].cap_seq))
         return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "sampling requires a managed CUDA Graph capture");
     if (!st->cu.is_capturing) {
-        bool drained = false;
         for (int i = 0; i < cx->n_grave;) {
-            if (rt_smp_graph_uses_live(st, cx->grave_uses[i])) { ++i; continue; }
-            if (!drained && !rt_streams_drain_all(st, false))
-                return rt_smp_fail(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT",
-                                   errbuf, errsz, "could not drain sampling workspace");
-            drained = true;
-            if (st->cu.cuMemFree_v2(cx->grave[i]) != CUDA_SUCCESS)
+            if (rt_smp_graph_uses_live(st, &cx->grave[i])) { ++i; continue; }
+            if (st->poisoned) return rt_smp_fail(errcode, "ERR_SESSION_POISONED", errbuf, errsz, "could not drain sampling workspace");
+            if (!rt_smp_done(st, &cx->grave[i])) { ++i; continue; }
+            RtSmpWorkspace *g = &cx->grave[i];
+            bool freed = !g->ws || st->cu.cuMemFree_v2(g->ws) == CUDA_SUCCESS;
+            if (freed) { g->ws = 0; freed = !g->tpz || st->cu.cuMemFree_v2(g->tpz) == CUDA_SUCCESS; }
+            if (!freed)
                 return rt_smp_fail(errcode, "ERR_CUDA", errbuf, errsz, "could not retire sampling workspace");
+            if (g->ev) rt_smp_drop((void *)g->ev, st->cu.cuEventDestroy_v2 ? st->cu.cuEventDestroy_v2(g->ev) : CUDA_SUCCESS);
             cx->grave[i] = cx->grave[--cx->n_grave];
-            cx->grave_uses[i] = cx->grave_uses[cx->n_grave];
         }
     }
-    /* Slots fill in order and stay used, so the leaf never picks one after the first unused slot. */
+    /* Slots fill in order and stay used, so the leaf never picks one after the first unused slot. A stream takes over a slot
+     * with pending work only if there is no other left. */
     W4bSmpWsEnt ents[SMP_WS_SLOTS];
+    bool held = false, force = false;
+retry:;
     int n_ents = SMP_WS_SLOTS;
     for (int i = 0; i < n_ents; ++i) {
-        const RtSmpWorkspace *e = &cx->wss[i];
+        RtSmpWorkspace *e = &cx->wss[i];
         if (!e->used) { ents[i] = (W4bSmpWsEnt){0}; n_ents = i + 1; break; }
-        uint32_t fl = 1u | (e->captured ? 2u : 0u) | ((e->captured && rt_smp_graph_uses_live(st, e->uses)) ? 4u : 0u) |
-                      (rt_smp_stream_live(st, e->stream) ? 8u : 0u);
+        bool live = rt_smp_stream_live(st, e->stream);
+        if (!live && !force && !rt_smp_done(st, e)) live = held = true;
+        uint32_t fl = 1u | (e->captured ? 2u : 0u) | ((e->captured && rt_smp_graph_uses_live(st, e)) ? 4u : 0u) |
+                      (live ? 8u : 0u);
         ents[i] = (W4bSmpWsEnt){ fl, e->tpz ? 1u : 0u, (uint64_t)(uintptr_t)e->stream, (uint64_t)e->ws, e->ws_bytes };
     }
     W4bSmpWsIo io = { (uint32_t)n_ents, st->cu.is_capturing ? 1u : 0u, (uint64_t)(uintptr_t)st->cu.stream, need, 0, -1, 0, 0 };
@@ -362,16 +449,23 @@ static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, Rt
     }
     if (act == -1) return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                                       "sampling workspace must grow: run the op once eagerly on this stream at this shape before CUDA Graph capture");
+    if (act < 0 && held && !force) { force = true; goto retry; }
     if (act < 0 || io.slot_idx < 0 || io.slot_idx >= n_ents)
         return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling workspace table full");
     RtSmpWorkspace *w = &cx->wss[io.slot_idx];
-    *out = w;
+    /* From here to *out = w nothing is launched on w, and its event stays that of the last use. */
+    if (act != 3 && !st->cu.is_capturing && !rt_smp_order(st, cx, w)) return rt_smp_lost(errcode, errbuf, errsz);
+    if (act < 2) *out = w;
     if (act == 0) {
         if (st->cu.is_capturing) {
             w->captured = true;
             if (gid > 0 && gid < RT_MAX_CGRAPHS) {
                 RtCudaGraph *cg = &st->cgraphs[gid];
                 cg->sampling_stream = st->cu.stream;
+                cx->null_graph |= !st->cu.stream;
+                for (int i = 1; i < RT_MAX_CGRAPHS; ++i) /* Slots that later graphs reused. */
+                    if (st->cgraphs[i].cap_seq > w->uses.last) w->graphs[i / 64] &= ~(1ULL << i % 64);
+                w->graphs[gid / 64] |= 1ULL << gid % 64;
                 if (!w->uses.first) w->uses.first = cg->cap_seq;
                 w->uses.last = cg->cap_seq;
             }
@@ -379,24 +473,21 @@ static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, Rt
         return true;
     }
     if (act == 1) { w->used = true; w->stream = st->cu.stream; return true; }
-    if (act == 3) {
-        if (!rt_smp_grave_reserve(cx, 2))
-            return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
-        rt_smp_bury(cx, w, w->ws);
-        rt_smp_bury(cx, w, w->tpz);
-        w->tpz = 0; w->tpz_bytes = 0; w->tpz_rows = 0;
-        w->ws = 0; w->ws_bytes = 0; w->captured = false; w->uses = (struct RtSmpGraphUses){0};
-    }
-    w->used = true;
-    w->stream = st->cu.stream;
-    if (!rt_smp_grave_reserve(cx, 1))
+    if ((act == 3 || w->ws) && !rt_smp_grave_reserve(cx, 1))
         return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
+    if (!w->used) { w->used = true; w->stream = st->cu.stream; }
     CUdeviceptr p = 0;
     if (!rt_smp_alloc_zero(st, cx, (size_t)io.alloc_bytes, &p, "sampling workspace zero", errcode, errbuf, errsz))
         return false;
+    if (act == 3) { /* Its stream may be gone, so the entry takes the event along. */
+        cx->grave[cx->n_grave++] = *w;
+        *w = (RtSmpWorkspace){ .used = true };
+    }
     rt_smp_bury(cx, w, w->ws);
+    w->stream = st->cu.stream;
     w->ws = p;
     w->ws_bytes = (size_t)io.alloc_bytes;
+    *out = w;
     if (!w->tpz) { w->captured = false; w->uses = (struct RtSmpGraphUses){0}; }
     return true;
 }
@@ -409,7 +500,7 @@ static bool rt_smp_tpz_reserve(RtState *st, RtCudaSamplingCtx *cx, RtSmpWorkspac
                                    "sampling workspace must grow: run the op once eagerly on this stream at this shape before CUDA Graph capture");
     int32_t rows = (int32_t)(pr >> 32);
     size_t nb = (size_t)(pr & 0xFFFFFFFFULL) << 20;
-    if (!rt_smp_grave_reserve(cx, 1))
+    if (w->tpz && !rt_smp_grave_reserve(cx, 1))
         return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
     CUdeviceptr p = 0;
     if (!rt_smp_alloc_zero(st, cx, nb, &p, "sampling top-p state zero", errcode, errbuf, errsz)) return false;
@@ -420,7 +511,7 @@ static bool rt_smp_tpz_reserve(RtState *st, RtCudaSamplingCtx *cx, RtSmpWorkspac
 
 /* Plans a request, reserves its scratch and runs the launches the leaf lays out. Temperature errors come before
  * the module loads. */
-static bool rt_smp_exec(RtState *st, W4bSmpReq *rq, char *errcode, char *errbuf, size_t errsz) {
+static inline __attribute__((always_inline)) bool rt_smp_exec_on(RtState *st, W4bSmpReq *rq, RtSmpWorkspace **ws, char *errcode, char *errbuf, size_t errsz) {
     W4bSmpPlan pl;
     pl.subflags = 0u;
     int64_t rc;
@@ -433,10 +524,13 @@ static bool rt_smp_exec(RtState *st, W4bSmpReq *rq, char *errcode, char *errbuf,
     rc = w4b_smp_plan_op((const uint8_t *)rq, (int64_t)sizeof(*rq), (uint8_t *)&pl, (int64_t)sizeof(pl));
     if (rc != 0) return rc > 0 || rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, rt_smp_err_msg(rc));
     if (rq->op <= 1u) {
-        RtSmpWorkspace *w = NULL;
-        if (!rt_smp_ws_reserve(st, cx, (size_t)pl.dyn, &w, errcode, errbuf, errsz) ||
-            ((pl.subflags & 4u) && !rt_smp_tpz_reserve(st, cx, w, (int32_t)rq->p[0], errcode, errbuf, errsz)))
+        if (st->cu.stream == SMP_PER_THREAD)
+            return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                               "sampling requires an explicit CUDA stream, not CU_STREAM_PER_THREAD");
+        if (!rt_smp_ws_reserve(st, cx, (size_t)pl.dyn, ws, errcode, errbuf, errsz) ||
+            ((pl.subflags & 4u) && !rt_smp_tpz_reserve(st, cx, *ws, (int32_t)rq->p[0], errcode, errbuf, errsz)))
             return false;
+        const RtSmpWorkspace *w = *ws;
         rq->ws = (uint64_t)w->ws;
         rq->tpz = (uint64_t)w->tpz;
         rq->tpz_rows = w->tpz_rows;
@@ -456,6 +550,23 @@ static bool rt_smp_exec(RtState *st, W4bSmpReq *rq, char *errcode, char *errbuf,
                            RT_SMP_KERNELS[l->fn].label, errcode, errbuf, errsz)) return false;
     }
     return true;
+}
+
+/* Records a request: its scratch w and the blocks it replaced, or one join of the stream if an event is missing. A capture
+ * launches nothing, so it records nothing: each replay does. False: the session is poisoned. */
+static bool rt_smp_record(RtState *st, RtCudaSamplingCtx *cx, RtSmpWorkspace *w) {
+    if (st->cu.is_capturing || st->poisoned) { cx->n_new = 0; return true; }
+    bool all = rt_smp_mark(st, cx, w);
+    for (; cx->n_new > 0; --cx->n_new) all &= rt_smp_mark(st, cx, &cx->grave[cx->n_grave - cx->n_new]);
+    return all || rt_smp_wait(st, st->cu.stream, NULL);
+}
+
+/* Runs a request, then records its use of the scratch, also if a launch failed halfway. A request that got no scratch
+ * records nothing. */
+static bool rt_smp_exec(RtState *st, W4bSmpReq *rq, char *errcode, char *errbuf, size_t errsz) {
+    RtSmpWorkspace *w = NULL;
+    bool ok = rt_smp_exec_on(st, rq, &w, errcode, errbuf, errsz);
+    return w && !rt_smp_record(st, st->cu.sampling, w) ? rt_smp_lost(errcode, errbuf, errsz) : ok;
 }
 #endif /* ALIEN_ML_HAVE_W4B_LEAVES */
 

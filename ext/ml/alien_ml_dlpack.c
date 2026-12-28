@@ -271,6 +271,19 @@ static bool dlp_switch_stream(RtState *st, CUstream target) {
     return true;
 }
 
+/* Back to the session stream after work on another one. If cuBLAS stays on that one, the session is poisoned. A poisoned
+ * session replies so, whatever went wrong before. */
+static int32_t dlp_restore_stream(RtState *st, CUstream saved, int32_t rc) {
+    const bool back = dlp_switch_stream(st, saved);
+    if (!back) {
+        st->cu.stream = saved;
+        st->poisoned = true;
+    }
+    if (!st->poisoned || (back && rc == RT_FFI_E_POISONED)) return rc;
+    return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED %s", back ? "plan run poisoned the session"
+                                                                       : "cublasSetStream failed for session stream");
+}
+
 /* Validates caller input/output pointer descriptors via freestanding Typed Alien-S and fills synthetic RtSlots. */
 static int32_t dlp_validate_ptr_args(const RtState *st, const RtCompiledPlan *pl, RtDlpackScratch *ds,
                                      int32_t n_in, const RtDlPtrArg *inputs,
@@ -560,7 +573,7 @@ static int32_t dlp_cap_abort(RtState *st, RtCompiledPlan *pl, const CudaPoolEntr
     dlp_restore_pool(st, saved_pool, saved_len, saved_bytes, true);
     (void)rt_plan_cg_destroy(st, pl);
     pl->cg_disabled = true;
-    (void)dlp_switch_stream(st, saved_stream);
+    (void)dlp_restore_stream(st, saved_stream, RT_FFI_OK);
     *fallback_eager = !st->poisoned;
     return st->poisoned ? ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED %s", poison_msg) : RT_FFI_OK;
 }
@@ -738,7 +751,8 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
                                        : "ERR_CUDA first CUDA Graph launch after capture failed");
     }
 restore_ret:
-    (void)dlp_switch_stream(st, saved_stream);
+    pre_rc = dlp_restore_stream(st, saved_stream, pre_rc);
+    if (st->poisoned) *fallback_eager = false; /* The caller must return the reply, not run the plan. */
     return pre_rc;
 }
 
@@ -902,6 +916,7 @@ static bool dlp_collect_merged_ref_ranges(RtState *st, const RtCompiledPlan *pl,
 static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_stream,
                               int32_t n_in, RtSlot *const *in_ptrs, int32_t n_out,
                               const RtDlPtrArg *outputs, const size_t *out_nbytes, bool async) {
+    if (st->poisoned) return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED eager plan refused");
     RtDlpackScratch *ds = dlp_ensure_scratch(st);
     if (!ds) return ffi_fail(RT_FFI_E_OOM, "ERR_OOM DLPack eager scratch allocation failed");
     memset(ds->eager_reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
@@ -981,7 +996,7 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
         size_t cap_bytes = 0;
         if (dlp_should_trim_pool(st, &cap_bytes) && !dlp_trim_pool_to_cap(st, cap_bytes) && rc == RT_FFI_OK)
             rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED CUDA pool trim failed");
-        (void)dlp_switch_stream(st, saved_stream);
+        rc = dlp_restore_stream(st, saved_stream, rc);
     }
     if (rc == RT_FFI_OK) pl->run_count++;
     return rc;
@@ -1076,6 +1091,7 @@ RT_FFI_API int32_t alien_ml_dlpack_set_stream(RtFfiState *handle, uint64_t cu_st
     if (!dlp_switch_stream(st, (CUstream)(uintptr_t)plan[0]))
         return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cublasSetStream failed"));
     rt_track_detach(st, old);
+    rt_select_stream(st, st->cu.stream); /* Also if the handle is the same: it may be a new stream. */
     st->dlpack_saved_stream = (CUstream)(uintptr_t)plan[1];
     st->dlpack_stream_active = plan[2] != 0u;
     return ffi_leave(RT_FFI_OK);

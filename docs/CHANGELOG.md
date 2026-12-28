@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed CUDA sampling scratch that two unordered streams could share or free too early, on forked auxiliary streams,
+  streams adopted through DLPack and replayed graphs. Each request now records one CUDA event after its launches, and
+  scratch changes hands or is freed only in the order that the event gives.
+  `SAMPLE_ARGMAX` and `SAMPLE_TOPK_TOPP` now refuse `CU_STREAM_PER_THREAD`.
 - CUDA sampling, SwiGLU and FP4 quantize verbs lay out their kernel, grid and parameter cells in Typed Alien-S leaves.
   Driver calls, replies, `errno` and floating-point exception flags match the replaced C on a fake driver. Accepted
   argmax, top-k and top-p requests take 12% to 35% less host time on one stream and 3% to 6% less on 18 streams with

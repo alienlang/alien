@@ -6,12 +6,16 @@
 ;;; A fake driver takes each kernel's parameter widths from the PTX that the runtime embeds, then records every load,
 ;;; launch (grid, block and all parameter bytes), allocation, free, sync, reply, errno, floating-point exception flag
 ;;; (except inexact) and workspace change. A fake cuBLASLt does the same for FP4_LT_GEMM. The digests below were
-;;; recorded with the C implementation that the leaves replaced, under gcc and clang: clang narrows a float before it
-;;; checks the next token and gcc -O2 after, which changes the flags of rejected requests. Requests are random but mostly
-;;; valid, with broken slots and tokens, captures, stream switches, teardowns, and driver and host-allocation faults.
-;;; FP4_LT_GEMM autotuning is off, because it reads the clock.
+;;; recorded with the C implementation that the leaves replaced, then again when sampling began to record an event after each
+;;; request. There are two per run, for gcc and clang: clang narrows a float before it checks the next token and gcc -O2
+;;; after, which changes the flags of rejected requests.
+;;; Requests are random but mostly valid, with broken slots and tokens, captures, stream switches, teardowns, and driver
+;;; and host-allocation faults. FP4_LT_GEMM autotuning is off, because it reads the clock.
 ;;;
 ;;; A second program covers a build without the sampling leaves, where every sampling verb must still parse first.
+;;;
+;;; A second fake driver tracks which work is ordered, and fails if sampling scratch is reused or freed while another
+;;; stream may still use it.
 ;;;
 ;;; If a verb, error message or kernel signature changes on purpose, compare the text traces of the old and new trees
 ;;; (third argument of the program) before recording new digests. No GPU is used, so kernels do not run.
@@ -35,7 +39,7 @@
       "#include <string.h>"
       "/* Host allocation number g_hfail of a request fails; 0 disables the fault. */"
       "static int g_hfail, g_hcalls;"
-      "static bool hf(void) { return g_hfail && ++g_hcalls == g_hfail; }"
+      "static bool g_hit; static bool hf(void) { bool bad = g_hfail && ++g_hcalls == g_hfail; g_hit |= bad; return bad; }"
       "static void *hf_malloc(size_t n) { return hf() ? NULL : malloc(n); }"
       "static void *hf_calloc(size_t a, size_t b) { return hf() ? NULL : calloc(a, b); }"
       "static void *hf_realloc(void *p, size_t n) { return hf() ? NULL : realloc(p, n); }"
@@ -115,6 +119,12 @@
       "  *p = (CUdeviceptr)g_next; g_next += (n + 0xFFFFF) & ~(size_t)0xFFFFF; say(\" alloc %zu\\n\", n); return 0;"
       "}"
       "static CUresult f_free(CUdeviceptr p) { say(\" free %llx\\n\", X(p)); return fault(\"free\") ? 5 : 0; }"
+      "static int g_evs[4096], g_nev;"
+      "static CUresult f_evnew(CUevent *e, unsigned f) { *e = NULL; if (fault(\"evnew\")) return 9; if (g_nev == 4096) g_nev = 0; *e = (CUevent)&g_evs[g_nev++]; say(\" evnew %u\\n\", f); return 0; }"
+      "static CUresult f_evdel(CUevent e) { say(\" evdel %d\\n\", (int)((int *)e - g_evs)); return 0; }"
+      "static CUresult f_evrec(CUevent e, CUstream s) { say(\" evrec %d %llx\\n\", (int)((int *)e - g_evs), X(s)); return fault(\"evrec\") ? 10 : 0; }"
+      "static CUresult f_evwait(CUstream s, CUevent e, unsigned f) { say(\" evwait %llx %d %u\\n\", X(s), (int)((int *)e - g_evs), f); return fault(\"evwait\") ? 11 : 0; }"
+      "static CUresult f_evq(CUevent e) { static unsigned n; bool busy = ++n % 3 == 0; say(\" evq %d %d\\n\", (int)((int *)e - g_evs), busy); return busy ? 600 : 0; }"
       "static CUresult f_sync(CUstream s) { say(\" sync %llx\\n\", X(s)); return fault(\"sync\") ? 6 : 0; }"
       "static CUresult f_attr(int *v, int a, CUdevice d) {"
       "  (void)d; if (fault(\"attr\")) return 8;"
@@ -265,7 +275,337 @@
       "}")
     "\n"))
 
-;; Mutations, session events, the retired-workspace scenario and the main loop: SEED CASES [TRACE_PATH].
+;; A driver model that orders streams by events and host syncs, and the scenarios that must keep sampling scratch apart.
+(def- race-c-src () -> str
+  (string-join
+    (list
+      "/* Stream-order model: a launch may use a scratch block only if every earlier use on another stream is ordered"
+      " * before it by an event wait or a host sync, and a block may be freed only once the host has joined its users. */"
+      "enum { NQ = 128, NB = 512, NU = 32768, NE = 2048 };"
+      "static struct { uint64_t p, n; } g_blk[NB];"
+      "static struct { int s, at; uint64_t p; } g_use[NU];"
+      "static struct { int seen[NQ]; } g_evt[NE]; static int g_evq[NE];"
+      "static CUstream g_q[NQ]; static int g_nq, g_nblk, g_nuse, g_nevt, g_tick[NQ], g_see[NQ][NQ], g_host[NQ], g_race, g_early;"
+      "static int g_thread; /* Handle 2, CU_STREAM_PER_THREAD, is another queue in each host thread. */"
+      "static int q_of(CUstream s) {"
+      "  if (s == SMP_PER_THREAD) s = (CUstream)(uintptr_t)(0x200 + g_thread);"
+      "  for (int i = 0; i < g_nq; ++i) if (g_q[i] == s) return i;"
+      "  if (g_nq == NQ) abort();"
+      "  g_q[g_nq] = s; return g_nq++;"
+      "}"
+      "static void see(int *to, const int *from) { for (int i = 0; i < NQ; ++i) if (from[i] > to[i]) to[i] = from[i]; }"
+      "static int g_nofail, g_slow, g_nowait; static bool g_smp; static int g_nodev, g_joins; /* Events: 1 in g_nofail sampling calls fails, busy g_slow percent, never done. */"
+      "/* An allocation or a launch of a sampling request fails 1 in g_nodev times. */"
+      "static bool dev_bad(void) { bool bad = g_smp && g_nodev && rn() % (unsigned)g_nodev == 0; g_hit |= bad; return bad; }"
+      "static CUresult m_alloc(CUdeviceptr *p, size_t n) {"
+      "  *p = 0; if (dev_bad()) return 2;"
+      "  if (g_nblk == NB) abort();"
+      "  g_next += (n + 0xFFFFF) & ~(size_t)0xFFFFF; *p = (CUdeviceptr)(g_next - ((n + 0xFFFFF) & ~(size_t)0xFFFFF));"
+      "  g_blk[g_nblk].p = (uint64_t)*p; g_blk[g_nblk++].n = n; return 0;"
+      "}"
+      "static CUresult m_free(CUdeviceptr p) {"
+      "  for (int i = 0; i < g_nuse; ++i) if (g_use[i].p == (uint64_t)p && g_host[g_use[i].s] < g_use[i].at) ++g_early;"
+      "  for (int i = 0; i < g_nblk; ++i) if (g_blk[i].p == (uint64_t)p) g_blk[i].n = 0;"
+      "  return 0;"
+      "}"
+      "/* A graph node uses its blocks when the graph runs, not when it is captured. */"
+      "static uint64_t g_node[NB]; static int g_nnode, g_ngone, g_waits, g_queued; static CUstream g_gone[NQ]; /* g_waits: waits for another stream, g_queued: all. */"
+      "static void touch(int q, uint64_t p) {"
+      "  for (int u = 0; u < g_nuse; ++u) if (g_use[u].p == p && g_use[u].s != q && g_see[q][g_use[u].s] < g_use[u].at) { ++g_race; break; }"
+      "  if (g_nuse == NU) abort();"
+      "  g_use[g_nuse].s = q; g_use[g_nuse].at = g_tick[q]; g_use[g_nuse++].p = p;"
+      "}"
+      "static CUresult m_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,"
+      "                         unsigned sm, CUstream s, void **p, void **e) {"
+      "  const Fn *k = (const Fn *)f; int q = q_of(s); (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)sm; (void)e;"
+      "  if (!st->cu.is_capturing && dev_bad()) return 7; see(g_see[q], g_host); g_see[q][q] = ++g_tick[q];"
+      "  for (int i = 0; i < k->n; ++i) {"
+      "    uint64_t v = 0; memcpy(&v, p[i], (size_t)k->sz[i]);"
+      "    for (int b = 0; k->sz[i] == 8 && b < g_nblk; ++b) {"
+      "      if (v < g_blk[b].p || v - g_blk[b].p >= g_blk[b].n) continue;"
+      "      if (!st->cu.is_capturing) touch(q, g_blk[b].p); else if (g_nnode < NB) g_node[g_nnode++] = g_blk[b].p;"
+      "    }"
+      "  }"
+      "  return 0;"
+      "}"
+      "/* Driver rules: a captured stream cannot be joined, a captured event cannot be queried or joined, and a destroyed stream"
+      " * cannot be used at all. Sampling must make no event or join call while a graph is captured. */"
+      "static bool misuse(CUstream s, bool on_stream) {"
+      "  bool bad = st->cu.is_capturing;"
+      "  for (int i = 0; on_stream && i < g_ngone; ++i) bad |= g_gone[i] == s;"
+      "  g_early += bad; return bad;"
+      "}"
+      "static bool ev_bad(void) { return g_smp && g_nofail && rn() % (unsigned)g_nofail == 0; }"
+      "static CUresult m_sync(CUstream s) { if (misuse(s, true)) return 400; int q = q_of(s); see(g_host, g_see[q]); ++g_joins; return 0; }"
+      "static CUresult m_squery(CUstream s) { return g_nowait ? 600 : m_sync(s); }"
+      "/* The driver reuses the handles of destroyed streams, no matter who destroyed them. */"
+      "static CUresult m_stream(CUstream *s, unsigned f) {"
+      "  static int n; (void)f; *s = (CUstream)(uintptr_t)(0x100000 + ++n * 16);"
+      "  if (g_ngone && rn() % 3) { int k = (int)(rn() % (unsigned)g_ngone); *s = g_gone[k]; g_gone[k] = g_gone[--g_ngone]; }"
+      "  (void)q_of(*s); return 0;"
+      "}"
+      "static CUresult m_event(CUevent *e, unsigned f) { (void)f; *e = NULL; if (misuse(NULL, false) || ev_bad()) return 2; if (g_nevt == NE) abort(); *e = (CUevent)&g_evt[g_nevt++]; return 0; }"
+      "static CUresult m_evdel(CUevent e) { (void)e; return 0; }"
+      "static CUresult m_record(CUevent e, CUstream s) { if (misuse(s, true)) return 400; if (ev_bad()) return 3; memcpy(e, g_see[q_of(s)], sizeof(g_evt[0])); g_evq[(int)(((char *)e - (char *)g_evt) / (long)sizeof(g_evt[0]))] = q_of(s); return 0; }"
+      "static CUresult m_wait(CUstream s, CUevent e, unsigned f) { (void)f; if (misuse(s, true)) return 400; if (ev_bad()) return 3; ++g_queued; see(g_see[q_of(s)], (const int *)e); g_waits += g_evq[(int)(((char *)e - (char *)g_evt) / (long)sizeof(g_evt[0]))] != q_of(s); return 0; }"
+      "static CUresult m_evsync(CUevent e) { (void)e; ++g_early; return 400; } /* Blocks without a limit, so nothing may call it. */"
+      "static CUresult m_evquery(CUevent e) { if (misuse(NULL, false)) return 400; if (g_nowait || (g_slow && (int)(rn() % 100) < g_slow)) return 600; see(g_host, (const int *)e); return 0; }"
+      "/* Queues one top-p sample of n rows on the session stream. */"
+      "static void sample_n(const char *what, int n) {"
+      "  char pay[64], ec[64] = \"-\", eb[256] = \"-\";"
+      "  V(\"SAMPLE_TOPK_TOPP\"); H(1, DT_F32, 32000LL * n); H(2, DT_I32, n); H(3, DT_I64, 1); N(n); N(32000); N(0); S(\"0.9\"); S(\"0.7\"); N(1); N(1);"
+      "  if (st->cu.stream == SMP_PER_THREAD) { /* Refused, without any driver call. */"
+      "    int r = rt_cuda_sampling_try_dispatch(st, g_verb, g_tk, g_nt, pay, sizeof(pay), ec, eb, sizeof(eb));"
+      "    if (r != -1 || !strstr(eb, \"CU_STREAM_PER_THREAD\")) { printf(\"%s: handle 2 gave %d %s\\n\", what, r, eb); ++g_early; }"
+      "    return;"
+      "  }"
+      "  g_smp = true; g_hit = false; g_hcalls = 0; g_hfail = g_nodev && rn() % 8 == 0 ? 1 : 0;"
+      "  if (rt_cuda_sampling_try_dispatch(st, g_verb, g_tk, g_nt, pay, sizeof(pay), ec, eb, sizeof(eb)) != 1 && !g_hit) { printf(\"%s: %s %s\\n\", what, ec, eb); ++g_early; }"
+      "  g_smp = false; g_hfail = 0;"
+      "}"
+      "static void sample(const char *what) { sample_n(what, 4); }"
+      "/* The stream switch of alien_ml_dlpack_set_stream. */"
+      "static void adopt(CUstream s) {"
+      "  CUstream old = st->cu.stream; rt_select_stream(st, s); rt_track_detach(st, old);"
+      "  if (!st->dlpack_stream_active) st->dlpack_saved_stream = old;"
+      "  st->dlpack_stream_active = true;"
+      "}"
+      "static void restore(void) {"
+      "  if (!st->dlpack_stream_active) return;"
+      "  CUstream old = st->cu.stream; rt_select_stream(st, st->dlpack_saved_stream); rt_track_detach(st, old); st->dlpack_stream_active = false;"
+      "}"
+      "static int race_report(const char *what) {"
+      "  int bad = g_race + g_early; printf(\"RACE %-34s unordered=%d early_free=%d\\n\", what, g_race, g_early);"
+      "  for (int i = 0; i < g_nq; ++i) (void)m_sync(g_q[i]);"
+      "  if (st->cu.sampling) rt_cuda_sampling_teardown(st);"
+      "  g_race = g_early = g_nuse = g_nblk = 0; return bad;"
+      "}"
+      "static int walks(int n);"
+      "static int race(void) {"
+      "  char ec[64], eb[256]; int bad = 0; RtCudaStreamsState *pool = st->streams_state; CUstream own = st->cu.stream;"
+      "  st->cu.cuLaunchKernel = m_launch; st->cu.cuMemAlloc_v2 = m_alloc; st->cu.cuMemFree_v2 = m_free; st->cu.cuStreamSynchronize = m_sync;"
+      "  st->cu.cuStreamCreate = m_stream; st->cu.cuEventCreate = m_event; st->cu.cuEventRecord = m_record; st->cu.cuStreamWaitEvent = m_wait;"
+      "  st->cu.cuEventDestroy_v2 = m_evdel; st->cu.cuEventSynchronize = m_evsync; g_nccl_p2p.cuEventQuery = m_evquery; g_nccl_p2p.cuStreamQuery = m_squery;"
+      "  for (int k = 0; k < 6; ++k) {"
+      "    /* With and without the stream pool, and once with the NULL default stream as the session stream. */"
+      "    st->streams_state = k & 1 ? pool : NULL; st->cu.stream = pool->default_stream = k >= 4 ? NULL : own;"
+      "    if (k & 2) {"
+      "      sample(\"adopt own\"); adopt(g_str[4]); sample(\"adopt caller\"); sample(\"adopt caller\"); restore(); sample(\"adopt back\");"
+      "      bad += race_report(k & 1 ? \"DLPack caller stream, pool\" : \"DLPack caller stream\");"
+      "      continue;"
+      "    }"
+      "    sample(\"fork before\"); if (!rt_cu_aux_fork(st, ec, eb, sizeof(eb))) { printf(\"fork: %s %s\\n\", ec, eb); return 1; }"
+      "    sample(\"fork main\"); if (!rt_cu_aux_use(st, 1, ec, eb, sizeof(eb))) return 1;"
+      "    sample(\"fork aux\"); if (!rt_cu_aux_use(st, 0, ec, eb, sizeof(eb))) return 1;"
+      "    sample(\"fork main\"); if (!rt_cu_aux_use(st, 1, ec, eb, sizeof(eb))) return 1;"
+      "    sample(\"fork aux\"); if (!rt_cu_aux_join(st, ec, eb, sizeof(eb))) return 1;"
+      "    sample(\"fork joined\");"
+      "    bad += race_report(k >= 4 ? (k & 1 ? \"forked NULL stream, pool\" : \"forked NULL stream\") : k & 1 ? \"forked auxiliary stream, pool\" : \"forked auxiliary stream\");"
+      "  }"
+      "  for (int k = 0; k < 6; ++k) {"
+      "    /* A workspace that grows on a side stream is freed by a later sample on another stream. */"
+      "    st->streams_state = k & 1 ? pool : NULL; st->cu.stream = pool->default_stream = own;"
+      "    if (k < 2) {"
+      "      sample(\"grow main\"); if (!rt_cu_aux_fork(st, ec, eb, sizeof(eb)) || !rt_cu_aux_use(st, 1, ec, eb, sizeof(eb))) return 1;"
+      "      sample(\"grow aux\"); sample_n(\"grow aux\", 64); if (!rt_cu_aux_use(st, 0, ec, eb, sizeof(eb))) return 1;"
+      "      sample(\"grow main\"); if (!rt_cu_aux_join(st, ec, eb, sizeof(eb))) return 1;"
+      "    } else if (k >= 4) {"
+      "      /* The fork starts on a caller stream, which works on after it and then retires a block that only it used. */"
+      "      adopt(g_str[4]); sample(\"grow origin\"); if (!rt_cu_aux_fork(st, ec, eb, sizeof(eb))) return 1;"
+      "      sample(\"grow origin\"); sample_n(\"grow origin\", 64); if (!rt_cu_aux_use(st, 1, ec, eb, sizeof(eb))) return 1;"
+      "      sample(\"grow aux\"); if (!rt_cu_aux_use(st, 0, ec, eb, sizeof(eb)) || !rt_cu_aux_join(st, ec, eb, sizeof(eb))) return 1;"
+      "      restore();"
+      "    } else {"
+      "      sample(\"grow own\"); sample_n(\"grow own\", 64); adopt(g_str[4]); sample(\"grow caller\");"
+      "      sample_n(\"grow caller\", 64); sample(\"grow caller\"); restore();"
+      "    }"
+      "    bad += race_report(k < 2 ? \"grown on auxiliary stream\" : k < 4 ? \"grown before DLPack switch\" : \"grown on forked caller stream\");"
+      "  }"
+      "  /* Every live stream samples at once: the pool's 15 user streams, default and comm, a caller stream, and a fork from an"
+      "   * earlier caller stream. The table must hold them all without taking a busy slot. */"
+      "  st->streams_state = pool; st->cu.stream = pool->default_stream = own; sample(\"full default\");"
+      "  for (int i = 1; i < RT_MAX_STREAMS; ++i) { pool->streams[i] = (CUstream)(uintptr_t)(0x7000 + i * 16); pool->stream_used[i] = true; st->cu.stream = pool->streams[i]; sample(\"full user\"); }"
+      "  pool->comm_stream = (CUstream)(uintptr_t)0x7800; pool->has_comm_stream = true; st->cu.stream = pool->comm_stream; sample(\"full comm\");"
+      "  st->cu.stream = own; adopt((CUstream)(uintptr_t)0x7900); sample(\"full caller 1\"); if (!rt_cu_aux_fork(st, ec, eb, sizeof(eb)) || !rt_cu_aux_use(st, 1, ec, eb, sizeof(eb))) return 1;"
+      "  sample(\"full aux\"); adopt((CUstream)(uintptr_t)0x7A00); sample(\"full caller 2\");"
+      "  for (int i = 1; i < RT_MAX_STREAMS; ++i) { st->cu.stream = pool->streams[i]; sample(\"full user again\"); }"
+      "  bad += race_report(\"every live stream\");"
+      "  bad += walks(60000); printf(\"RACE_%s\\n\", bad ? \"FOUND\" : \"NONE\"); return bad ? 1 : 0;"
+      "}")
+    "\n"))
+
+;; Random walks over everything that changes the session stream, with samples and growth in between. A caller destroys a
+;; stream as soon as the session has left it, and the driver may hand out its handle again for a new queue. Each walk ends
+;; with the real drain and teardown. A pool opened after a RESTORE inside a fork can keep a caller stream as its default;
+;; the walk does not destroy that one.
+(def- walk-c-src () -> str
+  (string-join
+    (list
+      "static CUresult m_destroy(CUstream s) {"
+      "  for (int i = 0; i < g_nq; ++i) if (g_q[i] == s) { g_q[i] = (CUstream)(uintptr_t)(0xF0000 + i * 16); if (g_ngone < NQ) g_gone[g_ngone++] = s; }"
+      "  return 0;"
+      "}"
+      "static void rpc(const char *verb, int id) {"
+      "  char pay[64], ec[64] = \"-\", eb[256] = \"-\"; V(verb); if (id >= 0) N(id);"
+      "  (void)rt_cuda_streams_try_dispatch(st, g_verb, g_tk, g_nt, pay, sizeof(pay), ec, eb, sizeof(eb));"
+      "}"
+      "/* Captures a sample on the session stream, and on the other leg of an open fork, or runs or destroys that graph. */"
+      "static struct { int n; uint64_t p[NB]; } g_graph[5];"
+      "static CUresult m_run(CUgraphExec x, CUstream s) {"
+      "  if (misuse(s, true)) return 400;"
+      "  int g = (int)(uintptr_t)x, q = q_of(s); see(g_see[q], g_host); g_see[q][q] = ++g_tick[q];"
+      "  for (int i = 0; i < g_graph[g].n; ++i) touch(q, g_graph[g].p[i]);"
+      "  return 0;"
+      "}"
+      "static bool capture(int g, bool both) {"
+      "  static uint64_t seq = 1000; RtCudaGraph *cg = &st->cgraphs[g]; char pay[64], ec[64], eb[256]; bool ok = true; CUstream cur = st->cu.stream;"
+      "  if (!cur) return false; /* The runtime supports no graph calls on the NULL stream, but a fork can lead to it. */"
+      "  *cg = (RtCudaGraph){.in_use = true, .id = g, .exec = (CUgraphExec)(uintptr_t)g, .cap_seq = ++seq}; g_nnode = 0; st->cu.is_capturing = true; st->cu.capturing_gid = g;"
+      "  V(\"SAMPLE_TOPK_TOPP\"); H(1, DT_F32, 32000LL * 4); H(2, DT_I32, 4); H(3, DT_I64, 1); N(4); N(32000); N(0); S(\"0.9\"); S(\"0.7\"); N(1); N(1);"
+      "  CUstream other = cur == st->cu.aux_stream ? st->cu.aux_saved_stream : st->cu.aux_stream; int legs = both && st->cu.aux_forked ? 2 : 1, first = (int)rr(0, 1);"
+      "  for (int k = 0; ok && k < legs; ++k) { st->cu.stream = legs == 2 && k == first ? other : cur; ok = rt_cuda_sampling_try_dispatch(st, g_verb, g_tk, g_nt, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1; }"
+      "  st->cu.stream = cur;"
+      "  st->cu.is_capturing = false; st->cu.capturing_gid = 0; g_graph[g].n = g_nnode; memcpy(g_graph[g].p, g_node, sizeof(g_node));"
+      "  return cg->in_use = ok;"
+      "}"
+      "/* A replay with a full embedding history is refused, and that before it queues any wait. */"
+      "static void full_history(int g) {"
+      "  char ec[64] = \"\", eb[256]; RtCudaGraph *cg = &st->cgraphs[g]; if (!cg->in_use || !st->cu.stream) return;"
+      "  const int before = g_queued; cg->emb_hist_handle = 77; cg->emb_hist_pushes = 1; cg->emb_hist_cap = 0;"
+      "  if (rt_cgraph_run(st, g, false, 1, false, ec, eb, sizeof(eb)) || !strstr(eb, \"history full\") || g_queued != before) { printf(\"full history: %s waits=%d\\n\", ec, g_queued - before); ++g_early; }"
+      "  cg->emb_hist_handle = 0; cg->emb_hist_pushes = 0;"
+      "}"
+      "static bool g_any; /* The daemon replays a graph only on its last capture stream, the FFI on any. */"
+      "static void run_graph(int g) {"
+      "  char ec[64], eb[256]; const RtCudaGraph *cg = &st->cgraphs[g];"
+      "  if (cg->in_use && st->cu.stream && (!cg->sampling_stream || cg->sampling_stream == st->cu.stream || g_any)) {"
+      "    g_smp = true; if (!rt_cgraph_run(st, g, false, 1, false, ec, eb, sizeof(eb))) { printf(\"run: %s %s\\n\", ec, eb); ++g_early; }"
+      "    g_smp = false;"
+      "  }"
+      "}"
+      "static void set_comm(void) { char pay[64], ec[64], eb[256]; V(\"STREAM_SET\"); N(-1); (void)rt_cuda_streams_try_dispatch(st, g_verb, g_tk, g_nt, pay, sizeof(pay), ec, eb, sizeof(eb)); }"
+      "/* The daemon refuses to free a stream that a graph sampled on. The walk also spares the origin of an open fork, because"
+      " * the join would go back to it. */"
+      "static bool free_refused(int id) {"
+      "  const RtCudaStreamsState *ss = st->streams_state; if (ss && ss->streams[id] && ss->streams[id] == st->cu.aux_saved_stream) return true;"
+      "  V(\"STREAM_FREE\"); N(id); return rt_smp_stream_has_graph(st, g_verb, g_tk, g_nt);"
+      "}"
+      "/* One walk; returns the first step that broke the order, or 0. */"
+      "static int walk(uint64_t seed, int steps, char *log) {"
+      "  char ec[64], eb[256]; int bad = 0; CUstream own = st->cu.stream, theirs[3] = {NULL, NULL, NULL}; g_rng = seed * 0x9E3779B97F4A7C15ULL + 1;"
+      "  st->streams_state = NULL; st->has_user_streams = false; st->cu.aux_stream = NULL; st->cu.aux_ev_fork = st->cu.aux_ev_join = NULL;"
+      "  /* Kinds: 1 in 4 starts with a full pool, 1 in 5 on the NULL stream, 1 in 6 has a driver whose events fail or are missing,"
+      "   * and 1 in 7 one that fails allocations and launches. */"
+      "  if (seed % 5 == 0) st->cu.stream = NULL;"
+      "  g_slow = 50; g_nofail = seed % 6 == 1 ? 3 : 0; g_nodev = 0; g_nccl_p2p.cuEventQuery = seed % 12 == 7 ? NULL : m_evquery;"
+      "  g_nq = g_nevt = g_nuse = g_nblk = g_ngone = 0; memset(g_tick, 0, sizeof(g_tick)); memset(g_see, 0, sizeof(g_see)); memset(g_host, 0, sizeof(g_host));"
+      "  for (int g = 1; g < RT_MAX_CGRAPHS; ++g) st->cgraphs[g].in_use = false;"
+      "  if (seed % 4 == 0) {"
+      "    sample_n(\"walk\", 4); for (int k = 1; k < RT_MAX_STREAMS; ++k) { rpc(\"STREAM_CREATE\", 0); rpc(\"STREAM_SET\", k); sample_n(\"walk\", 4); }"
+      "    RtCudaStreamsState *full = st->streams_state; (void)m_stream(&full->comm_stream, 0); full->has_comm_stream = true; set_comm(); sample_n(\"walk\", 4); rpc(\"STREAM_SET\", 0);"
+      "  }"
+      "  g_nodev = seed % 7 == 3 ? 6 : 0;"
+      "  for (int i = 1; i <= steps && !bad; ++i) {"
+      "    if (pc(20)) g_thread ^= 1;"
+      "    int op = (int)rr(0, 19); log[i - 1] = (char)('a' + op); log[i] = 0;"
+      "    if (op < 5) sample_n(\"walk\", op ? 4 : 64);"
+      "    else if (op == 5 || op == 6) {"
+      "      int c = (int)rr(0, 2); if (c && !theirs[c] && g_nq < NQ - 8) (void)m_stream(&theirs[c], 0);"
+      "      if (pc(15)) adopt(SMP_PER_THREAD); else if (!c || theirs[c]) adopt(theirs[c]);"
+      "    }"
+      "    else if (op == 7) restore();"
+      "    else if (op == 8) (void)rt_cu_aux_fork(st, ec, eb, sizeof(eb));"
+      "    else if (op == 9 || op == 10) (void)rt_cu_aux_use(st, op - 9, ec, eb, sizeof(eb));"
+      "    else if (op == 11) (void)rt_cu_aux_join(st, ec, eb, sizeof(eb));"
+      "    else if (op == 12) rpc(\"STREAM_CREATE\", 0);"
+      "    else if (op == 13) { int id = (int)rr(-1, 3); if (id < 0) set_comm(); else rpc(\"STREAM_SET\", id); }"
+      "    else if (op == 14) { int id = (int)rr(1, 3); if (!free_refused(id)) rpc(\"STREAM_FREE\", id); }"
+      "    else if (op == 16 || op == 17) (void)capture((int)rr(1, 2), op == 17);"
+      "    else if (op == 18) st->cgraphs[rr(1, 2)].in_use = false;"
+      "    else if (op == 19) { int g = (int)rr(1, 2); if (pc(20)) full_history(g); g_any = pc(50); run_graph(g); g_any = false; }"
+      "    else rpc(pc(50) ? \"STREAM_GET\" : \"STREAM_SYNC\", -1);"
+      "    const RtCudaStreamsState *ss = st->streams_state;"
+      "    for (int c = 1; c < 3; ++c) {"
+      "      CUstream s = theirs[c]; /* The caller destroys it at some point after the session left it, busy or not. */"
+      "      if (s && s != st->cu.stream && s != st->cu.aux_saved_stream && s != st->dlpack_saved_stream && !(ss && s == ss->default_stream) && pc(60)) { (void)m_destroy(s); theirs[c] = NULL; }"
+      "    }"
+      "    if (g_race || g_early || st->poisoned) bad = i;"
+      "  }"
+      "  /* The shutdown of a session: the real drain, then the teardown. Only that may free the scratch. */"
+      "  if (!bad) {"
+      "    g_slow = g_nodev = 0; for (int g = 1; g < 3; ++g) st->cgraphs[g].in_use = false;"
+      "    rt_cgraph_shutdown_all_prepare(st); rt_cuda_sampling_teardown(st); if (g_early || st->poisoned) bad = steps + 1;"
+      "  }"
+      "  g_ngone = g_nodev = 0; rt_cuda_sampling_teardown(st); free(st->streams_state); st->streams_state = NULL; g_race = g_early = 0;"
+      "  st->cu.stream = own; st->cu.aux_saved_stream = st->dlpack_saved_stream = NULL; st->cu.aux_forked = st->dlpack_stream_active = false; st->poisoned = false;"
+      "  return bad;"
+      "}"
+      "/* Present only so that graph replay counts as supported; the walk never calls them. */"
+      "static CUresult m_begin(CUstream s, CUstreamCaptureMode m) { (void)s; (void)m; ++g_early; return 1; }"
+      "static CUresult m_end(CUstream s, CUgraph *g) { (void)s; (void)g; ++g_early; return 1; }"
+      "static CUresult m_inst(CUgraphExec *x, CUgraph g, unsigned long long f) { (void)x; (void)g; (void)f; ++g_early; return 1; }"
+      "static CUresult m_xdel(CUgraphExec x) { (void)x; return 0; }"
+      "static CUresult m_gdel(CUgraph g) { (void)g; return 0; }"
+      "static CUresult m_qerr(CUevent e) { (void)e; return 999; }"
+      "static int g_once; static CUresult m_free1(CUdeviceptr p) { return g_once-- > 0 ? 5 : m_free(p); }"
+      "static CUresult m_evdel1(CUevent e) { (void)e; return g_once-- > 0 ? 5 : 0; }"
+      "/* Two workspaces hold 4 blocks, 2 events and the module. A teardown frees what it can and counts exactly the rest. */"
+      "static int limits(CUstream a, CUstream b) {"
+      "  static const struct { const char *what; int keep; } k[7] = {{\"clean\", 0}, {\"timeout\", 7}, {\"poisoned before\", 7}, {\"capture stuck\", 7}, {\"query error\", 7}, {\"one free fails\", 1}, {\"one event destroy fails\", 1}};"
+      "  int bad = 0; char ec[64], eb[256], pay[64]; setenv(\"ALIEN_ML_NCCL_TIMEOUT_MS\", \"20\", 1);"
+      "  for (int i = 0; i < 7; ++i) {"
+      "    g_slow = 100; g_ngone = 0; rt_select_stream(st, a); sample(\"limits\"); rt_select_stream(st, b); sample(\"limits\"); rt_select_stream(st, a);"
+      "    g_slow = 0; g_nowait = i == 1; st->poisoned = i == 2; st->cu.capture_stuck = i == 3; g_once = i > 4;"
+      "    if (i == 4) g_nccl_p2p.cuEventQuery = m_qerr;"
+      "    if (i == 5) st->cu.cuMemFree_v2 = m_free1;"
+      "    if (i == 6) st->cu.cuEventDestroy_v2 = m_evdel1;"
+      "    int live = 0; for (int j = 0; j < g_nblk; ++j) live += g_blk[j].n != 0;"
+      "    size_t n = rt_cublas_stuck_handle_count(); rt_cuda_sampling_teardown(st); int kept = (int)(rt_cublas_stuck_handle_count() - n);"
+      "    for (int j = 0; j < g_nblk; ++j) live -= g_blk[j].n != 0;"
+      "    bool ok = kept == k[i].keep && live == (k[i].keep == 7 ? 0 : i == 5 ? 3 : 4) && !g_early; bad += !ok; printf(\"TEARDOWN %s kept=%d freed=%d%s\\n\", k[i].what, kept, live, ok ? \"\" : \" WRONG\");"
+      "    g_nowait = 0; st->poisoned = st->cu.capture_stuck = false; g_nccl_p2p.cuEventQuery = m_evquery; st->cu.cuMemFree_v2 = m_free; st->cu.cuEventDestroy_v2 = m_evdel; g_early = 0;"
+      "    for (int j = 0; j < g_nblk; ++j) g_blk[j].n = 0;"
+      "  }"
+      "  /* Without events, a request that replaces both of its blocks joins its stream once. */"
+      "  g_nccl_p2p.cuEventQuery = NULL; sample(\"join\"); g_joins = 0; sample_n(\"join\", 64); bad += g_joins != 1; printf(\"NO_EVENTS joins=%d\\n\", g_joins); rt_cuda_sampling_teardown(st); g_nccl_p2p.cuEventQuery = m_evquery;"
+      "  /* Without events and without a stream query no wait can be bounded, so the session is poisoned. */"
+      "  g_nccl_p2p.cuEventQuery = NULL; g_nccl_p2p.cuStreamQuery = NULL; g_joins = 0; V(\"SAMPLE_ARGMAX\"); H(1, DT_F32, 32000); H(2, DT_I32, 1); N(1); N(32000);"
+      "  int nq = rt_cuda_sampling_try_dispatch(st, g_verb, g_tk, g_nt, pay, sizeof(pay), ec, eb, sizeof(eb)); bad += nq != -1 || !st->poisoned || g_joins || strcmp(ec, \"ERR_SESSION_POISONED\"); printf(\"NO_QUERY rc=%d %s joins=%d\\n\", nq, ec, g_joins);"
+      "  g_nccl_p2p.cuEventQuery = m_evquery; g_nccl_p2p.cuStreamQuery = m_squery; rt_cuda_sampling_teardown(st); st->poisoned = false;"
+      "  /* If the GPU cannot wait for an event that never comes, the host gives up in time. */"
+      "  sample(\"bound\"); g_nowait = 1; st->cu.cuStreamWaitEvent = NULL; rt_select_stream(st, b); rt_select_stream(st, a); int64_t t0 = dist_now_ms();"
+      "  V(\"SAMPLE_TOPK_TOPP\"); H(1, DT_F32, 32000LL * 4); H(2, DT_I32, 4); H(3, DT_I64, 1); N(4); N(32000); N(0); S(\"0.9\"); S(\"0.7\"); N(1); N(1);"
+      "  int rc = rt_cuda_sampling_try_dispatch(st, g_verb, g_tk, g_nt, pay, sizeof(pay), ec, eb, sizeof(eb)); int64_t ms = dist_now_ms() - t0;"
+      "  bad += rc != -1 || strcmp(ec, \"ERR_SESSION_POISONED\") || !st->poisoned || ms > 2000 || g_early; printf(\"BOUNDED rc=%d %s in_time=%d\\n\", rc, ec, ms <= 2000);"
+      "  st->cu.cuStreamWaitEvent = m_wait; g_nowait = 0; rt_cuda_sampling_teardown(st); st->poisoned = false; return bad;"
+      "}"
+      "/* Two replays wait for each other only if they share scratch. */"
+      "static int replays(void) {"
+      "  char ec[64], eb[256]; int bad = 0; CUstream a = st->cu.stream; g_slow = 100; g_waits = 0; g_nccl_p2p.cuEventQuery = m_evquery;"
+      "  sample(\"warm\"); if (!rt_cu_aux_fork(st, ec, eb, sizeof(eb)) || !rt_cu_aux_use(st, 1, ec, eb, sizeof(eb))) return 1;"
+      "  sample(\"warm\"); CUstream b = st->cu.stream; g_waits = 0;"
+      "  st->cu.stream = a; bad += !capture(1, false); st->cu.stream = b; bad += !capture(2, false); st->cu.stream = a; bad += !capture(3, false);"
+      "  run_graph(1); st->cu.stream = b; run_graph(2); st->cu.stream = a; run_graph(3);"
+      "  /* Graph 1 is now another one, and the scratch of stream a must not remember it. */"
+      "  st->cu.stream = b; bad += !capture(1, false); st->cu.stream = a; bad += !capture(3, false); run_graph(3); st->cu.stream = b; run_graph(1); bad += g_waits != 0; printf(\"REPLAY independent waits=%d\\n\", g_waits);"
+      "  st->cu.stream = b; bad += !capture(4, true); const bool on_b = st->cgraphs[4].sampling_stream == b; st->cu.stream = on_b ? b : a; run_graph(4); bad += g_waits != 1;"
+      "  st->cu.stream = on_b ? a : b; sample(\"other leg\"); bad += g_waits != 2 || g_race || g_early; printf(\"REPLAY shared waits=%d unordered=%d\\n\", g_waits, g_race);"
+      "  st->cu.stream = a; for (int g = 1; g < 5; ++g) st->cgraphs[g].in_use = false;"
+      "  g_slow = 0; rt_cuda_sampling_teardown(st); st->cu.aux_forked = false; st->cu.aux_saved_stream = NULL; bad += limits(a, b);"
+      "  unsetenv(\"ALIEN_ML_NCCL_TIMEOUT_MS\"); g_nowait = g_slow = 0; st->poisoned = false; st->cu.aux_forked = false; st->cu.aux_saved_stream = NULL;"
+      "  for (int g = 1; g < 5; ++g) st->cgraphs[g].in_use = false;"
+      "  g_race = g_early = g_nuse = g_nblk = 0; return bad;"
+      "}"
+      "static int walks(int n) {"
+      "  char log[64]; int bad = 0; RtCudaStreamsState *pool = st->streams_state; st->cu.cuStreamDestroy_v2 = m_destroy;"
+      "  st->cu.cuGraphLaunch = m_run; st->cu.cuStreamBeginCapture_v2 = m_begin; st->cu.cuStreamEndCapture = m_end; st->cu.cuGraphInstantiateWithFlags = m_inst; st->cu.cuGraphExecDestroy = m_xdel; st->cu.cuGraphDestroy = m_gdel;"
+      "  st->cu.aux_saved_stream = NULL; st->cu.aux_forked = st->dlpack_stream_active = false;"
+      "  for (int i = 1; i <= n; ++i) { int at = walk((uint64_t)i, 60, log); if (at && ++bad <= 5) printf(\"WALK %d step %d %s\\n\", i, at, log); }"
+      "  bad += replays(); printf(\"WALKS %d bad=%d\\n\", n, bad); st->streams_state = pool; return bad;"
+      "}")
+    "\n"))
+
+;; Mutations, session events, the retired-workspace scenario and the main loop: SEED CASES [TRACE_PATH], or "race".
 (def- main-c-src () -> str
   (string-join
     (list
@@ -335,7 +675,7 @@
       "      say(\" [%d %d%d %llu-%llu %llx %llx %zu %llx %zu %d]\", i, w->used, w->captured, (unsigned long long)w->uses.first, (unsigned long long)w->uses.last,"
       "          X(w->stream), X(w->ws), w->ws_bytes, X(w->tpz), w->tpz_bytes, w->tpz_rows);"
       "  }"
-      "  for (int i = 0; cx && i < cx->n_grave; ++i) say(\" g%llx:%llu\", X(cx->grave[i]), (unsigned long long)cx->grave_uses[i].last);"
+      "  for (int i = 0; cx && i < cx->n_grave; ++i) say(\" g%llx:%llu\", X(cx->grave[i].ws), (unsigned long long)cx->grave[i].uses.last);"
       "  for (int i = 0; kv && i < kv->n_sws; ++i) say(\" (%llx %llx %zu)\", X(kv->sws[i].stream), X(kv->sws[i].ws), kv->sws[i].ws_bytes);"
       "  for (int i = 1; i < 6; ++i) say(\" %llx\", X(st->cgraphs[i].sampling_stream));"
       "  say(\"\\n\");"
@@ -382,7 +722,7 @@
       "#define COMPILER \"gcc\""
       "#endif"
       "int main(int argc, char **argv) {"
-      "  long n = argc > 2 ? atol(argv[2]) : 0; int retired = 0;"
+      "  bool racing = argc > 1 && !strcmp(argv[1], \"race\"); long n = racing ? 1 : argc > 2 ? atol(argv[2]) : 0; int retired = 0;"
       "  if (n <= 0 || !(st = calloc(1, sizeof(*st)))) return 2;"
       "  g_rng = 88172645463325252ULL ^ (strtoull(argv[1], NULL, 10) * 0x9E3779B97F4A7C15ULL);"
       "  if (argc > 3 && !(g_out = fopen(argv[3], \"w\"))) return 2;"
@@ -392,8 +732,10 @@
       "  st->cu.stream = ss->default_stream = g_str[0];"
       "  st->cu.cuModuleLoadDataEx = f_load; st->cu.cuModuleUnload = f_unload; st->cu.cuModuleGetFunction = f_getfn; st->cu.cuLaunchKernel = f_launch;"
       "  st->cu.cuMemAlloc_v2 = f_alloc; st->cu.cuMemFree_v2 = f_free; st->cu.cuStreamSynchronize = f_sync; st->cu.cuDeviceGetAttribute = f_attr;"
+      "  st->cu.cuEventCreate = f_evnew; st->cu.cuEventDestroy_v2 = f_evdel; st->cu.cuEventRecord = f_evrec; st->cu.cuStreamWaitEvent = f_evwait; g_nccl_p2p.cuEventQuery = f_evq; g_nccl_p2p.cuStreamQuery = f_sync;"
       "  for (int g = 1; g < 6; ++g) { st->cgraphs[g].in_use = true; st->cgraphs[g].cap_seq = (uint64_t)g; }"
       "  lt_attach();"
+      "  if (racing) return race();"
       "  for (long i = 0; i < n; ++i) {"
       "    size_t ez = pc(90) ? 256 : (size_t)rr(0, 40);"
       "    if (i % 1000 == 500) { int most = retire_round((int)(i / 1000 % 4)); if (most > retired) retired = most; }"
@@ -465,7 +807,7 @@
 (def- check-trace! ((label str) (out str) (kernels str) (digests (list (list str)))) -> bool !io
   (cond
     ((null digests) (error (cat "m18_gpu_launch_trace_fs_test FAIL: " label ": no digest recorded for this compiler matches, got " out)))
-    ((s/contains out (cat " retired=8 kernels=" kernels " compiler=" (car (car digests)) " digest=" (cadr (car digests)) "\n"))
+    ((s/contains out (cat " retired=4 kernels=" kernels " compiler=" (car (car digests)) " digest=" (cadr (car digests)) "\n"))
      (print (cat "[PASS] " label ": " (s/trim out)))
      t)
     (t (check-trace! label out kernels (cdr digests)))))
@@ -498,25 +840,133 @@
       (progn (print "[PASS] sampling replies without the leaves") t)
       (error (cat "m18_gpu_launch_trace_fs_test FAIL: build without sampling leaves:\n" out)))))
 
+;; DLPack plans through the public call while cuBLAS refuses the stream that the session must return to: from a capture that
+;; falls back to an eager run, from an aborted capture and from an eager run, also after an op error.
+(def- return-c-src () -> str
+  (string-join
+    (list
+      "#include \"alien_ml_rt_lib.c\""
+      "#include <sys/wait.h>"
+      "/* A driver on which cuBLAS refuses one stream. g_after counts work that starts after the refusal. */"
+      "static CUstream g_refuse, g_bound; static bool g_refused; static int g_ops, g_after, g_load_rc, g_cap_rc, g_op_rc; static uint64_t g_mem = 1ULL << 40;"
+      "static void work(void) { ++g_ops; g_after += g_refused; }"
+      "static cublasStatus_t b_stream(cublasHandle_t h, CUstream s) { (void)h; if (g_refuse && s == g_refuse) { g_refused = true; return (cublasStatus_t)7; } g_bound = s; return CUBLAS_STATUS_SUCCESS; }"
+      "static cublasStatus_t b_sgemm(cublasHandle_t h, cublasOperation_t a, cublasOperation_t b, int m, int n, int k, const float *al, const float *x, int lx,"
+      "                              const float *y, int ly, const float *be, float *z, int lz) {"
+      "  (void)h; (void)a; (void)b; (void)m; (void)n; (void)k; (void)al; (void)x; (void)lx; (void)y; (void)ly; (void)be; (void)z; (void)lz; work(); return (cublasStatus_t)g_op_rc; }"
+      "static CUresult d_launch(CUfunction f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g, unsigned s, CUstream q, void **p, void **x) {"
+      "  (void)f; (void)a; (void)b; (void)c; (void)d; (void)e; (void)g; (void)s; (void)q; (void)p; (void)x; work(); return (CUresult)g_op_rc; }"
+      "static CUresult d_alloc(CUdeviceptr *p, size_t n) { *p = (CUdeviceptr)g_mem; g_mem += (n + 4095) & ~(size_t)4095; return 0; }"
+      "static CUresult d_free(CUdeviceptr p) { (void)p; return 0; }"
+      "static CUresult d_sync(CUstream s) { (void)s; return 0; }"
+      "static CUresult d_load(CUmodule *m, const void *i, unsigned n, CUjit_option *o, void **v) { (void)i; (void)n; (void)o; (void)v; *m = g_load_rc ? NULL : (CUmodule)(uintptr_t)8; return (CUresult)g_load_rc; }"
+      "static CUresult d_fn(CUfunction *f, CUmodule m, const char *s) { (void)m; (void)s; *f = (CUfunction)(uintptr_t)8; return 0; }"
+      "static CUresult d_attr(int *v, int a, CUdevice d) { (void)d; *v = a == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR ? 8 : 108; return 0; }"
+      "static CUresult d_dd(CUdeviceptr a, CUdeviceptr b, size_t n, CUstream s) { (void)a; (void)b; (void)n; (void)s; return 0; }"
+      "static CUresult d_begin(CUstream s, CUstreamCaptureMode m) { (void)s; (void)m; return (CUresult)g_cap_rc; }"
+      "static CUresult d_end(CUstream s, CUgraph *g) { (void)s; *g = NULL; return (CUresult)1; }"
+      "static CUresult d_inst(CUgraphExec *x, CUgraph g, unsigned long long f) { (void)g; (void)f; *x = NULL; return (CUresult)1; }"
+      "static CUresult d_run(CUgraphExec x, CUstream s) { (void)x; (void)s; work(); return 0; }"
+      "static CUresult d_gx(CUgraphExec x) { (void)x; return 0; }"
+      "static CUresult d_gd(CUgraph x) { (void)x; return 0; }"
+      "static CUresult d_info(CUstream s, int *st, uint64_t *i, void **g, void *const **d, size_t *n) { (void)s; if (st) *st = 0; if (i) *i = 0; if (g) *g = NULL; if (d) *d = NULL; if (n) *n = 0; return 0; }"
+      "static RtFfiState *hd; static RtState *st;"
+      "static const CUstream k_own = (CUstream)(uintptr_t)0x5000, k_caller = (CUstream)(uintptr_t)0x6000;"
+      "/* GEMM, then an op of a built-in module (which the capture loads first) or not. */"
+      "static int64_t plan(bool mod) {"
+      "  char r[256] = \"\"; const char *c = mod ? \"PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 2;GEMM p:0 p:1 32 32 64 0 0;BUCKETIZE r:0 p:0 0\""
+      "                                          : \"PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 1;NOPS 2;GEMM p:0 p:1 32 32 64 0 0;EW_UNARY silu r:0\";"
+      "  long long n = alien_ml_ffi_exec_cmd(hd, c, strlen(c), r, sizeof(r)); long long id = -1; const char *q = strstr(r, \"OK\");"
+      "  if (n < 0 || !q || sscanf(q, \"OK %*d %lld\", &id) != 1) { printf(\"plan: %s %s\\n\", r, alien_ml_ffi_last_error()); exit(3); }"
+      "  return id;"
+      "}"
+      "static int run(int64_t id, CUstream s, uint32_t flags) {"
+      "  RtDlPtrArg in[2] = {{0}}, out[1] = {{0}};"
+      "  in[0].dev_ptr = 0x10000000; in[0].numel = 32 * 64; in[0].dtype = DT_F32; in[1].dev_ptr = 0x20000000; in[1].numel = 64 * 32; in[1].dtype = DT_F32;"
+      "  out[0].dev_ptr = 0x30000000; out[0].numel = 32 * 32; out[0].dtype = DT_F32;"
+      "  return alien_ml_dlpack_plan_run_ptrs(hd, id, (uint64_t)(uintptr_t)s, 2, in, 1, out, flags);"
+      "}"
+      "enum { FALLBACK, ABORT, EAGER, EAGER_ERROR, NCASE };"
+      "static int one(int k) {"
+      "  static const char *const name[NCASE] = {\"capture with fallback\", \"capture abort\", \"eager\", \"eager after an op error\"};"
+      "  static const char *const text[NCASE] = {\"cublasSetStream failed\", \"capture begin failed\", \"cublasSetStream failed\", \"cublasSetStream failed\"};"
+      "  hd = alien_ml_ffi_create(\"cpu\", 1); if (!hd || ffi_enter(hd, false, &st)) return 3;"
+      "  (void)ffi_leave(0); st->is_cuda = st->cu.loaded = st->cublas.loaded = true; st->cu.stream = g_bound = k_own; st->cublas.handle = (cublasHandle_t)(uintptr_t)8;"
+      "  st->cublas.cublasSetStream_v2 = b_stream; st->cublas.cublasSgemm_v2 = b_sgemm; snprintf(st->sm_arch, sizeof(st->sm_arch), \"sm_80\");"
+      "  st->cu.cuLaunchKernel = d_launch; st->cu.cuMemAlloc_v2 = d_alloc; st->cu.cuMemFree_v2 = d_free; st->cu.cuStreamSynchronize = d_sync; st->cu.cuModuleLoadDataEx = d_load;"
+      "  st->cu.cuModuleGetFunction = d_fn; st->cu.cuDeviceGetAttribute = d_attr; st->cu.cuMemcpyDtoDAsync_v2 = d_dd; st->cu.cuStreamBeginCapture_v2 = d_begin; st->cu.cuStreamEndCapture = d_end;"
+      "  st->cu.cuGraphInstantiateWithFlags = d_inst; st->cu.cuGraphLaunch = d_run; st->cu.cuGraphExecDestroy = d_gx; st->cu.cuGraphDestroy = d_gd; st->cu.cuStreamGetCaptureInfo_v2 = d_info;"
+      "  int64_t id = plan(k == FALLBACK); const bool cap = k <= ABORT; CUstream home = cap ? k_caller : k_own;"
+      "  /* A capture runs on the private stream while a caller stream is adopted, an eager plan on the caller stream. */"
+      "  if (cap && alien_ml_dlpack_set_stream(hd, (uint64_t)(uintptr_t)k_caller)) return 4;"
+      "  g_load_rc = k == FALLBACK ? 200 : 0; g_cap_rc = k == ABORT ? 1 : 0; g_op_rc = k == EAGER_ERROR ? 3 : 0; g_refuse = home;"
+      "  int rc = run(id, k_caller, cap ? 0u : RT_DLPACK_RUN_NO_CGRAPH); char msg[512]; snprintf(msg, sizeof(msg), \"%s\", alien_ml_ffi_last_error());"
+      "  int before = g_ops; bool tried = g_refused; int again = run(id, k_caller, 0u);"
+      "  bool ok = tried && rc == RT_FFI_E_POISONED && strstr(msg, text[k]) && g_after == 0 && st->cu.stream == home && st->poisoned && again == RT_FFI_E_POISONED && g_ops == before && (cap || before > 0);"
+      "  printf(\"RETURN %s: rc=%d again=%d ops=%d after=%d home=%d poisoned=%d %s%s\\n\", name[k], rc, again, before, g_after, st->cu.stream == home, st->poisoned, msg, ok ? \"\" : \" WRONG\");"
+      "  return ok ? 0 : 1;"
+      "}"
+      "/* A plan never runs on a poisoned session, whoever asks. */"
+      "static int guard(void) {"
+      "  hd = alien_ml_ffi_create(\"cpu\", 1); if (!hd || ffi_enter(hd, false, &st)) return 3;"
+      "  RtCompiledPlan *pl = calloc(1, sizeof(*pl)); if (!pl) return 3;"
+      "  (void)ffi_leave(0); (void)plan(false); st->poisoned = true; int rc = dlp_exec_eager(st, pl, NULL, 0, NULL, 0, NULL, NULL, false); free(pl);"
+      "  bool ok = rc == RT_FFI_E_POISONED && strstr(alien_ml_ffi_last_error(), \"eager plan refused\"); printf(\"RETURN guard: rc=%d%s\\n\", rc, ok ? \"\" : \" WRONG\"); return ok ? 0 : 1;"
+      "}"
+      "int main(void) {"
+      "  int bad = 0;"
+      "  for (int k = 0; k <= NCASE; ++k) { fflush(stdout); pid_t p = fork(); if (p == 0) { int r = k < NCASE ? one(k) : guard(); fflush(stdout); _exit(r); } int w = 0; if (p < 0 || waitpid(p, &w, 0) != p || w) { ++bad; printf(\"RETURN case %d status %d\\n\", k, w); } }"
+      "  printf(\"RETURN_%s\\n\", bad ? \"WRONG\" : \"OK\"); return bad ? 1 : 0;"
+      "}")
+    "\n"))
+
+;; The session must be back on its own stream and poisoned, say so, and start no further work.
+(def- check-dlpack-return! ((cc str) (tmp str) (flags (list str))) -> bool (!io !fs !exec)
+  (let* ((_ (run-ok! "FFI leaves" (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--repo" "." "--alien" "build/alien"
+                                        "--out-dir" (or (sh/realpath tmp) tmp))))
+         (objs (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")))
+         (out (run-ok! "dlpack return" (list (build-c! cc tmp "dlpack_return" (return-c-src) objs flags)))))
+    (if (s/contains out "RETURN_OK\n")
+      (progn (print "[PASS] a DLPack plan that cannot return to the session stream poisons the session and runs nothing more") t)
+      (error (cat "m18_gpu_launch_trace_fs_test FAIL: dlpack return:\n" out)))))
+
+;; Checks that the session stream changes only through rt_select_stream. The other writes listed here switch back before
+;; their function returns and sample nothing in between, or belong to the stream copy of the Shampoo FFI.
+(def- check-stream-writes! () -> bool (!io !exec)
+  (let ((out (run-ok! "stream writes" (list "sh" "-c" "grep -cE 'cu(\\.|->)stream = ' ext/ml/*.h ext/ml/*.c | grep -v ':0$' | LC_ALL=C sort")))
+        (want (string-join
+                (list "ext/ml/alien_ml_dlpack.c:10" "ext/ml/rt_cuda_flux.h:2" "ext/ml/rt_cuda_llama3_overlap.h:2" "ext/ml/rt_cuda_pretrain.h:2"
+                      "ext/ml/rt_cuda_sampling.h:1" "ext/ml/rt_ffi_shampoo.h:6" "ext/ml/rt_nccl_p2p.h:2" "")
+                "\n")))
+    (if (equal out want)
+      (progn (print "[PASS] the session stream changes only through rt_select_stream") t)
+      (error (cat "m18_gpu_launch_trace_fs_test FAIL: a write to the session stream was added or removed. Use rt_select_stream for a lasting change:\n" out)))))
+
 ;; Builds the PTX overlays and leaves once, then checks the plain, trapping-UBSan and Memcheck runs.
 (def- run-traces! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((ov (rb/emit-ptx-overlays-into "." (or (sh/realpath tmp) tmp) "ptx"))
          (flags (if (eq (car ov) 'ok) (cdr ov) (error (cat "emit-ptx-overlays failed: " (str (cdr ov))))))
-         (src (cat (driver-c-src) "\n" (requests-c-src) "\n" (gemm-c-src) "\n" (main-c-src) "\n"))
+         (src (cat (driver-c-src) "\n" (requests-c-src) "\n" (gemm-c-src) "\n" (race-c-src) "\n" (walk-c-src) "\n" (main-c-src) "\n"))
          (bin (build-c! cc tmp "trace" src nil flags))
          (clang (sh/which "clang"))
          (vg (sh/which "valgrind")))
-    (check-trace! "trace" (run-ok! "trace" (list bin "1" "200000")) "72" (list (list "gcc" "7cb37917accb907f") (list "clang" "3135985eb0a17103")))
+    (check-trace! "trace" (run-ok! "trace" (list bin "1" "200000")) "72" (list (list "gcc" "50a4b46e38cdb024") (list "clang" "68f547d23b4329e4")))
+    (let ((out (run-ok! "race" (list bin "race"))))
+      (if (s/contains out "RACE_NONE\n")
+        (print "[PASS] sampling scratch stays apart across forked, caller and pooled streams")
+        (error (cat "m18_gpu_launch_trace_fs_test FAIL: race:\n" out))))
     (check-noleaf! cc tmp flags)
+    (check-stream-writes!)
+    (check-dlpack-return! cc tmp flags)
     (if (stringp clang)
       (let ((ub (build-c! (str clang) tmp "trace_ubsan" src (list "-fsanitize=undefined" "-fsanitize-trap=undefined") flags)))
-        (check-trace! "Clang trapping-UBSan trace" (run-ok! "trace_ubsan" (list ub "2" "20000")) "72" (list (list "clang" "666ff39f89c7fde5"))))
+        (check-trace! "Clang trapping-UBSan trace" (run-ok! "trace_ubsan" (list ub "2" "20000")) "72" (list (list "clang" "77d6be0f14a300c6"))))
       (print "[SKIP] Clang trapping-UBSan trace: clang not found"))
     (if (stringp vg)
       (check-trace! "Valgrind Memcheck trace"
                     (run-ok! "valgrind" (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
                                               "--errors-for-leak-kinds=definite" bin "3" "9000"))
-                    "72" (list (list "gcc" "37f643eacc095255") (list "clang" "37f643eacc095255")))
+                    "72" (list (list "gcc" "0f69b5339c7590dd") (list "clang" "0f69b5339c7590dd")))
       (print "[SKIP] Valgrind Memcheck trace: valgrind not found"))
     t))
 

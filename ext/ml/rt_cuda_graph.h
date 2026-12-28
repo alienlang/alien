@@ -508,6 +508,7 @@ static bool rt_cu_aux_rebind_cublas(RtState *st, CUstream target) {
            rt_cublas_set_stream(st, target) == CUBLAS_STATUS_SUCCESS;
 }
 
+static inline void rt_select_stream(RtState *st, CUstream s); /* rt_cuda_sampling.h */
 static void rt_cu_aux_force_join(RtState *st) {
     if (!st || !st->cu.aux_forked) return;
     if (!st->cu.is_capturing &&
@@ -518,7 +519,7 @@ static void rt_cu_aux_force_join(RtState *st) {
         (void)st->cu.cuEventRecord(st->cu.aux_ev_join, st->cu.aux_stream);
         (void)st->cu.cuStreamWaitEvent(st->cu.aux_saved_stream, st->cu.aux_ev_join, 0u);
     }
-    if (st->cu.aux_saved_stream) { st->cu.stream = st->cu.aux_saved_stream; (void)rt_cu_aux_rebind_cublas(st, st->cu.stream); }
+    if (st->cu.aux_saved_stream) { rt_select_stream(st, st->cu.aux_saved_stream); (void)rt_cu_aux_rebind_cublas(st, st->cu.stream); }
     st->cu.aux_saved_stream = NULL; st->cu.aux_forked = false;
 }
 
@@ -543,7 +544,7 @@ static bool rt_cu_aux_use(RtState *st, int which, char *errcode, char *errbuf, s
     CUstream target = (which == 1) ? st->cu.aux_stream : st->cu.aux_saved_stream;
     if (!rt_cu_aux_rebind_cublas(st, target))
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "cublasSetStream_v2 failed during aux stream switch");
-    st->cu.stream = target;
+    rt_select_stream(st, target);
     return true;
 }
 
@@ -552,7 +553,7 @@ static bool rt_cu_aux_join(RtState *st, char *errcode, char *errbuf, size_t errs
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "aux stream is not forked");
     CUresult r1 = st->cu.cuEventRecord(st->cu.aux_ev_join, st->cu.aux_stream);
     CUresult r2 = (r1 == CUDA_SUCCESS) ? st->cu.cuStreamWaitEvent(st->cu.aux_saved_stream, st->cu.aux_ev_join, 0u) : r1;
-    st->cu.stream = st->cu.aux_saved_stream;
+    rt_select_stream(st, st->cu.aux_saved_stream);
     bool blas_ok = rt_cu_aux_rebind_cublas(st, st->cu.stream);
     st->cu.aux_saved_stream = NULL; st->cu.aux_forked = false;
     if (r2 != CUDA_SUCCESS || !blas_ok) {
@@ -795,6 +796,7 @@ static bool rt_cgraph_handles_live(RtState *st, RtCudaGraph *cg) {
                                (int64_t)st->comp_epoch) != 0;
 }
 
+static inline bool rt_smp_replay(RtState *st, const RtCudaGraph *cg, bool launched); /* rt_cuda_sampling.h */
 static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool profile,
                           char *errcode, char *errbuf, size_t errsz) {
     int slot = rt_cgraph_lookup_slot(st, id);
@@ -816,9 +818,13 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
                rt_optim_cgraph_check_and_note(st, cg, repeat, false, lec, leb, sizeof(leb));
     if (is_dist) {
         if (local_ok) local_ok = rt_dma_cap_graph_wait_ev(st, slot, st->cu.stream, lec, leb, sizeof(leb));
+        if (local_ok && !rt_smp_replay(st, cg, false))
+            local_ok = rt_cgraph_fail(lec, leb, sizeof(leb), "ERR_SESSION_POISONED", "could not order sampling workspace");
         bool ok = rt_dist_graph_run(st, slot, repeat, profile, local_ok ? NULL : lec, local_ok ? NULL : leb, errcode, errbuf, errsz);
         if (ok && !rt_dma_cap_graph_post_launch(st, slot, st->cu.stream, errcode, errbuf, errsz)) return false;
         if (ok && !rt_dma_cap_check_poison(st, -1, errcode, errbuf, errsz)) return false;
+        if (ok && !rt_smp_replay(st, cg, true))
+            return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "could not order sampling workspace");
         return ok;
     }
     if (!local_ok) return rt_cgraph_fail(errcode, errbuf, errsz, lec, leb);
@@ -833,6 +839,8 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
     if (do_sync) st->last_batch_ms = 0.0;
     CUgraphExec exec = cg->exec; CUstream stream = st->cu.stream;
     if (!rt_dma_cap_graph_wait_ev(st, slot, stream, errcode, errbuf, errsz)) return false;
+    if (!rt_smp_replay(st, cg, false))
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "could not order sampling workspace");
     bool use_ev = do_sync && profile && st->cu.has_batch_events && st->cu.cuEventRecord && st->cu.cuEventElapsedTime &&
                   st->cu.cuEventRecord(st->cu.ev_start, stream) == CUDA_SUCCESS;
     CUresult (*launch)(CUgraphExec, CUstream) = st->cu.cuGraphLaunch;
@@ -847,6 +855,8 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
         }
     }
     st->cuda_launches += (uint64_t)repeat;
+    if (!rt_smp_replay(st, cg, true))
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "could not order sampling workspace");
     (void)rt_optim_cgraph_check_and_note(st, cg, repeat, true, NULL, NULL, 0);
     if (eh_slot) eh_slot->rel_steps += cg->emb_hist_pushes * repeat;
     st->comp_any_slot_epoch = st->comp_epoch ? st->comp_epoch : 1u;
