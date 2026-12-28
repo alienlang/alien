@@ -12,7 +12,7 @@
   (let ((r (xa-try f)))
     (if (and (vecp r) (eq (at r 0) 'err))
       (let ((msg (str (at r 1))))
-        (if (or (equal substr "") (not (null (string-find msg substr 0))))
+        (if (>= (string-find msg substr 0) 0)
           t
           (error (cat "WS1 FAIL (" (cat label (cat "): expected error containing '" (cat substr (cat "', got: " msg))))))))
       (error (cat "WS1 FAIL (" (cat label "): expected error, but succeeded"))))))
@@ -126,7 +126,7 @@
                "undefined target function" "undefined export-c target"))
          ;; Negative: generic target
          (_8 (ws1-assert-err
-               (lambda () (ws1-analyze "(def (gid T) ((x T)) -> T x) (export-c \"ef\" gid ((x i64)) -> i64)" nil "x86-64-linux" t t ""))
+               (lambda () (ws1-analyze "(def (gid a) ((x a)) -> a x) (export-c \"ef\" gid ((x i64)) -> i64)" nil "x86-64-linux" t t ""))
                "cannot be generic" "generic export-c target rejected"))
          ;; Negative: affine !vec target
          (_9 (ws1-assert-err
@@ -278,12 +278,497 @@
          (_w2 (write-file (cat dir "/ws1_hdr_pfx.h") h2)))
     t))
 
+;; Capability summary value recorded under `key` (such as the ` ?xi ` flag) by the checks of `ws1-analyze` on `src`.
+(def ws1-cap-fact (src key)
+  (xa-sb-get-val key (xa-cmod-xcmglobs (ws1-analyze src nil "x86_64-linux" nil nil ""))))
+
+;; Asserts each `(label src key want)` capability summary fact.
+(def ws1-chk-facts (rows)
+  (if (null rows)
+    t
+    (let* ((r (car rows)) (got (ws1-cap-fact (nth 1 r) (nth 2 r))))
+      (ws1-assert (equal got (nth 3 r)) (cat (nth 0 r) ": got " (str got)))
+      (ws1-chk-facts (cdr rows)))))
+
+;; Asserts the indirection marker join is a semilattice on every triple of markers (`i` counts them down from 26):
+;; commutative, associative, idempotent, with an untracked call (`t`) on top and `nil` at the bottom.
+(def ws1-chk-ind-join (i)
+  (if (< i 0)
+    t
+    (let* ((ms (list nil 'tracked t))
+           (a (nth (fxmod i 3) ms))
+           (b (nth (fxmod (fx/ i 3) 3) ms))
+           (c (nth (fx/ i 9) ms)))
+      (ws1-assert (and (eq (xa-fncap-ind-join a a) a) (eq (xa-fncap-ind-join a t) t) (eq (xa-fncap-ind-join a nil) a)) "ind-join bounds")
+      (ws1-assert (eq (xa-fncap-ind-join a b) (xa-fncap-ind-join b a)) "ind-join commutes")
+      (ws1-assert (eq (xa-fncap-ind-join a (xa-fncap-ind-join b c)) (xa-fncap-ind-join (xa-fncap-ind-join a b) c)) "ind-join associates")
+      (ws1-chk-ind-join (- i 1)))))
+
+;; Module whose function `f` holds the closures `body`: `s` publishes its effect in its type, `g` publishes none.
+(def ws1-ind-src (body)
+  (cat "(struct (Slot !e) (run (fn (i64) i64 !e)))
+(def (hold !e) ((k (fn () i64 !e))) -> i64 !e (funcall k))
+(def (f !e) ((s (Slot !e)) (g any)) -> i64 !e " body ")"))
+
+;; Definitions the typed-charge modules share: a handler slot publishing its effect and an effect-polymorphic call of it.
+(def ws1-slot-src ()
+  "(struct (Slot !e) (run (fn (i64) i64 !e)))
+(struct (Acc !e) (step (fn (i64 str i64) i64 !e)))
+(struct (Job !e) (go (fn () i64 !e)))
+(struct Bay (slot (Slot !io)))
+(data Pick (One (s (Slot !io))) (Nil0))
+(def (fire !e) ((s (Slot !e)) (x i64)) -> i64 !e (funcall (Slot-run s) x))
+(def (fire2 !e) ((s (Slot !e)) (x i64)) -> i64 !e (fire s x))
+(def (run2 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))
+(def (run3 !e) ((s (Slot !e)) (x i64)) -> i64 !e (run2 (lambda ((y i64)) -> i64 (fire s y)) x))
+(def (delay !e) ((s (Slot !e))) -> (Slot !e) !e (make-Slot (lambda ((y i64)) -> i64 (fire s y))))
+(def (mkf !e) ((f (fn (i64) i64 !e))) -> (Slot !e) !e (make-Slot (lambda ((y i64)) -> i64 (f y))))
+(def (thunk !e) ((s (Slot !e)) (x i64)) -> (fn () i64 !e) !e (lambda () (fire s x)))
+(def (both2 !e) ((f (fn (i64) i64 !e)) (x i64)) -> (Slot !e) !e (progn (f x) (mkf f)))
+(def (try2 !e) ((s (Slot !e)) (x i64)) -> any (!try !e) (xa-try (lambda () (fire s x))))
+(def (rebuild !e) ((s (Slot !e))) -> (Slot !e) !e (Slot-with-run s (Slot-run s)))
+")
+
+;; Module of the typed-charge facts: every function declares the effect it has, and only types name most of them.
+(def ws1-typed-src ()
+  (cat (ws1-slot-src)
+"(type NetSlot (Slot (!net)))
+(def (fire-log !e) ((s (Slot !e)) (x i64)) -> i64 (!io !e) (funcall (Slot-run s) x))
+(def direct ((s (Slot !io)) (x i64)) -> i64 !io (funcall (Slot-run s) x))
+(def wrapped ((s (Slot !io)) (x i64)) -> i64 !io (fire s x))
+(def twice ((s (Slot !io)) (x i64)) -> i64 !io (wrapped s (wrapped s x)))
+(def field ((b Bay) (x i64)) -> i64 !io (fire (Bay-slot b) x))
+(def aliased ((s NetSlot) (x i64)) -> i64 !net (fire s x))
+(def picked ((p Pick)) -> i64 !io (match p ((One s) (fire s 1)) ((Nil0) 0)))
+(def indexed ((b Bay)) -> i64 !io (fire (at b 1) 1))
+(def fetch () -> (Slot !io) (error \"none\"))
+(def unret () (fetch))
+(def inferred () -> i64 !io (fire (unret) 1))
+(def named () -> i64 !io (progn \"!io\" (fire (fetch) 1)))
+(def quoted () -> i64 !io (progn '!io '(fetch !io) (fire (fetch) 1)))
+(def mentions () -> i64 !io (progn \"!io\" '(fire (Slot !io)) 1))
+(def broad ((s (Slot !io)) (x i64)) -> i64 (!io !net) (fire s x))
+(def holds ((s (Slot !io)) (x i64)) -> i64 !io (+ x 1))
+(def both ((l (Slot !io)) (q (Slot !pure)) (x i64)) -> i64 !io (fire q x))
+(def log-calm ((q (Slot !pure)) (x i64)) -> i64 !io (fire-log q x))
+(def calm ((s (Slot !pure)) (x i64)) -> i64 (fire s x))
+(def built ((s (Slot !io))) -> (Slot !io) !io (make-Slot (Slot-run s)))
+(def delayed ((s (Slot !io))) -> (Slot !io) !io (delay s))
+(def wrapf ((s (Slot !io))) -> (Slot !io) !io (mkf (Slot-run s)))
+(def thunked ((s (Slot !io))) -> (fn () i64 !io) !io (thunk s 1))
+(def rebuilt ((s (Slot !io))) -> (Slot !io) !io (rebuild s))
+(def ranmk ((s (Slot !io))) -> (Slot !io) !io (both2 (Slot-run s) 1))
+(def updated ((s (Slot !io))) -> (Slot !io) !io (Slot-with-run s (Slot-run s)))
+(def varied ((s (Slot !io))) -> Pick !io (One (make-Slot (Slot-run s))))
+(def read ((s (Slot !io))) -> i64 !io (progn (Slot-run s) 1))
+(def handed ((s (Slot !io)) (x i64)) -> i64 !io (run2 (Slot-run s) x))
+(def strings ((s (Slot !io)) (x i64)) -> i64 !io (progn \"direct\" (cat \"wrapped\" \"fetch\") x))
+(def shadows ((q (Slot !pure)) (x i64)) -> i64 !io (let ((direct x) (fetch 2)) (fire q (+ direct fetch))))
+(def rests ((l (Slot !io)) (q (Slot !pure))) -> i64 (both l q 1))
+"))
+
+;; Deferred generic check `(gtyp names funs tops ft2 st0 msets wlim)` of the module `src`.
+(def ws1-gtyp (src)
+  (let ((chk (cdr (xa-infer-types-mod-core (xa-infer-fixparams (ws1-analyze src nil "x86_64-linux" nil nil "")) t nil t))))
+    (ws1-assert (eq (car chk) 'gtyp) "typed module defers its generic check")
+    chk))
+
+;; Asserts that once the check of `src` settles, the type of each `(fn mask)` of `rows` used as a value, and of a lambda
+;; calling it on `args`, carries exactly that effect.
+(def ws1-chk-value-effs (src args rows)
+  (let* ((c (ws1-gtyp src)) (ns (nth 1 c)))
+    (ws1-chk-value-rows (xa-gtyp-check-rounds ns ns nil nil nil (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c) (nth 7 c) 0)
+      (nth 2 c) (nth 4 c) args rows)))
+
+;; Worker of `ws1-chk-value-effs` over the settled table `st0`.
+(def ws1-chk-value-rows (st0 funs ft2 args rows)
+  (if (null rows)
+    t
+    (let* ((fn (car (car rows)))
+           (want (nth 1 (car rows)))
+           (state (xa-gtyp-make-state "ws1" funs ft2 st0 nil nil nil nil nil))
+           (fty (car (xa-gtyp-fn-ref-type fn state (cons nil 1))))
+           (leff (xa-gtyp-lam-eff-body (list (cons (string-to-symbol fn) args)) (cons nil nil) state nil)))
+      (ws1-assert (equal (nth 1 (xa-gtyp-fn-eff fty)) want) (cat "effect of " fn " as a value: " (str fty)))
+      (ws1-assert (equal (nth 1 leff) want) (cat "effect of a lambda calling " fn ": " (str leff)))
+      (ws1-chk-value-rows st0 funs ft2 args (cdr rows)))))
+
+;; Settles the generic check of `src` as if `n` repeats had passed in a sandbox, which allows 8.
+(def ws1-settle-from (src n)
+  (let* ((c (ws1-gtyp src)) (ns (nth 1 c)))
+    (xa-gtyp-check-rounds ns ns nil nil nil (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c) 1000000000 n)))
+
+;; Asserts that the generic check repeats exactly when it may read a mask that grew: `tell`'s, once a lambda calls it or
+;; a value names it, but not for plain calls.
+(def ws1-chk-repeats () (!try !dyn)
+  (let* ((tell (cat (ws1-slot-src) "(def tell ((s (Slot !io)) (x i64)) -> i64 !io (fire s x))
+"))
+         (plain (cat tell "(def far ((s (Slot !io))) -> i64 !io (let ((k (tell s 1))) (tell s k)))
+"))
+         (in-lam (cat tell "(def far ((s (Slot !io))) -> (Slot !io) !io (make-Slot (lambda ((x i64)) -> i64 (tell s x))))
+"))
+         (as-val (cat tell "(def far () -> (fn ((Slot !io) i64) i64 !io) (!io !dyn) tell)
+")))
+    (ws1-assert (ws1-settle-from plain 8) "plain calls need no repeat")
+    (ws1-assert (ws1-settle-from in-lam 7) "one repeat settles a call in a lambda")
+    (ws1-assert (ws1-settle-from as-val 7) "one repeat settles a function used as a value")
+    (ws1-assert-err (lambda () (ws1-settle-from in-lam 8)) "sandbox work budget" "a call in a lambda repeats the check")
+    (ws1-assert-err (lambda () (ws1-settle-from as-val 8)) "sandbox work budget" "a function used as a value repeats the check")))
+
+;; Capability context and charges of the checked module `src`: `(cx . charges)`.
+(def ws1-charges (src)
+  (let* ((chk (ws1-gtyp src)) (names (nth 1 chk)) (st0 (nth 5 chk)))
+    (cons (xa-sb-get-val " ?capctx" st0)
+      (xa-gtyp-check-charges names names nil nil nil (nth 2 chk) (nth 3 chk) (nth 4 chk) st0 (nth 6 chk) (nth 7 chk)))))
+
+;; Asserts each `(fn mask)` of `rows` against the final capability summaries of `src`.
+(def ws1-chk-masks (src rows)
+  (let* ((cc (ws1-charges src)) (info (xa-fncap-charged-info (car cc) (cdr cc))))
+    (xa-fncap-recheck-charged (car cc) (cdr cc) nil)
+    (ws1-chk-mask-rows info src rows)))
+
+;; Worker of `ws1-chk-masks`.
+(def ws1-chk-mask-rows (info src rows)
+  (if (null rows)
+    t
+    (let* ((r (car rows)) (got (car (xa-sb-get-val (car r) info))))
+      (ws1-assert (equal got (nth 1 r)) (cat "mask of " (car r) ": got " (str got) " in " src))
+      (ws1-chk-mask-rows info src (cdr rows)))))
+
+;; Asserts that a call in each position of `bodies` is charged exactly the effect of the slot it calls: `hot` calls the
+;; `!io` one and `cold` the pure one, and each also takes the other.
+(def ws1-chk-positions (bodies)
+  (if (null bodies)
+    t
+    (let ((b (car bodies)))
+      (ws1-chk-masks
+        (cat (ws1-slot-src) "(def hot ((s (Slot !io)) (j (Job !io)) (c (Acc !io)) (l (Slot !pure)) (n i64)) -> any (!io !actors !try) " b ")
+(def cold ((s (Slot !pure)) (j (Job !pure)) (c (Acc !pure)) (l (Slot !io)) (n i64)) -> any (!io !actors !try) " b ")
+")
+        (let ((own (cond ((>= (string-find b "try" 0) 0) 128) ((>= (string-find b "(spawn" 0) 0) 32) (t 0))))
+          (list (list "hot" (fxor own 1)) (list "cold" own))))
+      (ws1-chk-positions (cdr bodies)))))
+
+;; Call positions of `ws1-chk-positions`.
+(def ws1-positions ()
+  (list "(fire s n)" "(funcall (Slot-run s) n)" "((Slot-run s) n)" "(progn (fire s n) 0)" "(progn 0 (fire s n))"
+    "(+ 1 (fire s n))" "(if (> (fire s n) 0) 1 2)" "(if (> n 0) (fire s n) 2)" "(if (> n 0) 2 (fire s n))"
+    "(cond ((> n 0) 1) (t (fire s n)))" "(cond ((> (fire s n) 0) 1) (t 2))" "(case n (1 (fire s n)) (else 0))"
+    "(case (fire s n) (1 2) (else 0))" "(and (> n 0) (fire s n))" "(or (> (fire s n) 0) nil)" "(let ((a (fire s n))) 0)"
+    "(let* ((a s) (b (fire a n))) b)" "(let ((a 1)) (fire s a))" "(let (((a i64) (fire s n))) a)"
+    "(mv-let (a b) (values (fire s n) 1) b)" "(list (fire s n))" "(cons 1 (list (fire s n)))" "(vec (fire s n))" "(tuple 1 (fire s n))"
+    "(let ((k (lambda ((x i64)) -> i64 (fire s x)))) (k n))" "(let ((k (lambda (x) (fire s x)))) (k n))"
+    "(let (((k (fn (i64) i64)) (lambda ((x i64)) -> i64 (fire s x)))) (k n))"
+    "(let ((g (Slot-run s))) (g n))" "(let ((g (Slot-run s))) (funcall g n))" "(apply (Slot-run s) (list n))"
+    "(funcall (lambda ((x i64)) -> i64 (fire s x)) n)" "(funcall (lambda (x) (fire s x)) n)"
+    "(map-fold (lambda ((acc i64) (k str) (v i64)) -> i64 (+ acc (fire s v))) 0 (put (map) \"a\" n))"
+    "(fire (if (> n 0) s s) n)" "(fire (car (list s)) n)" "(fire (at (vec s) 0) n)" "(fire (let ((z s)) z) n)"
+    "(xa-try (lambda () (fire s n)))" "(xa-try (Job-go j))" "(let ((k (Job-go j))) (xa-try k))" "(xa-try (thunk s n))" "(xa-try (if (> n 0) (Job-go j) (Job-go j)))"
+    "((Job-go j))" "(funcall (Job-go j))" "(apply (Job-go j) nil)" "(spawn (Slot-run s) (list n))" "(apply (Slot-run s) n nil)"
+    "(map-fold (Acc-step c) 0 (put (map) \"a\" n))" "(let ((k (Acc-step c))) (map-fold k 0 (put (map) \"a\" n)))"
+    "(let ((k (Slot-run s))) (map-fold (lambda ((a i64) (q str) (v i64)) -> i64 (k v)) 0 (put (map) \"a\" n)))" "(with-arena (fire s n))" "(spawn (lambda () (fire s n)) nil)"
+    "(return-val (fire s n))" "(map-put (map) 'a (fire s n))" "(lambda ((x i64)) -> i64 (fire s x))"
+    "(let ((f (if (> n 0) (Slot-run s) (Slot-run s)))) (f n))" "(funcall (car (list (Slot-run s))) n)"
+    "(fire (make-Slot (Slot-run s)) n)" "(fire (Slot-with-run s (Slot-run s)) n)" "(fire (rebuild s) n)" "(fire2 s n)" "(run3 s n)" "(fire (delay s) n)" "(fire (mkf (Slot-run s)) n)" "((thunk s n))" "(both2 (Slot-run s) n)" "(let ((k (mkf (Slot-run s)))) (fire k n))" "(run2 (Slot-run s) n)" "(try2 s n)" "(let ((k (lambda ((h i64)) -> i64 (let ((j (lambda ((x i64)) -> i64 (fire s x)))) (j h))))) (k n))"))
+
+;; Module whose builder `b0` reaches a constructor through `n` further builders, and `r0` a call through as many.
+(def ws1-deep-src (n)
+  (cat (ws1-slot-src) (ws1-deep-defs n "")
+    "(def top ((s (Slot !io))) -> (Slot !io) !io (b0 s))
+(def run-top ((s (Slot !io))) -> i64 !io (r0 s))
+"))
+
+;; Definitions of `ws1-deep-src`, last ones first in `acc`.
+(def ws1-deep-defs (i acc)
+  (if (< i 0)
+    acc
+    (let ((k (str (+ i 1))) (last (equal acc "")))
+      (ws1-deep-defs (- i 1)
+        (cat "(def (b" (str i) " !e) ((s (Slot !e))) -> (Slot !e) !e " (if last "(make-Slot (Slot-run s))" (cat "(b" k " s)")) ")
+(def (r" (str i) " !e) ((s (Slot !e))) -> i64 !e " (if last "(fire s 1)" (cat "(r" k " s)")) ")
+" acc)))))
+
+;; Source of a chain of `n` functions without result types, each calling the next and the last calling an `!io` slot,
+;; written in the order `i`, `i + step`, ... modulo `n`: `step` 1 puts callers first, `n - 1` callees first, and a
+;; stride coprime to `n` shuffles them.
+(def ws1-chain-src (n step i left acc)
+  (if (= left 0)
+    (string-join (cons (ws1-slot-src) acc) "")
+    (ws1-chain-src n step (mod (+ i step) n) (- left 1)
+      (cons
+        (cat "(def f" (str i) " ((s (Slot !io)) (x i64)) !io (" (if (= i (- n 1)) "fire s x" (cat "f" (str (+ i 1)) " s x")) "))
+")
+        acc))))
+
+;; Nanoseconds the charge of the last function of an `n`-function chain takes to reach the first one.
+(def ws1-chain-ns (n step) !io
+  (let* ((cc (ws1-charges (ws1-chain-src n step 0 n nil)))
+         (t0 (sys-time-ns))
+         (info (xa-fncap-charged-info (car cc) (cdr cc)))
+         (t1 (sys-time-ns)))
+    (ws1-assert (and (equal (cdr cc) (list (cons (cat "f" (str (- n 1))) 1))) (equal (car (xa-sb-get-val "f0" info)) 1)) "chain charge")
+    (- t1 t0)))
+
+;; Charges cross a chain of `n` functions in about the same time in any source order; a sweep per call level would make
+;; the slower ones thousands of times slower.
+(def ws1-chk-chain (n) !io
+  (let ((a (ws1-chain-ns n 1)) (b (ws1-chain-ns n (- n 1))) (c (ws1-chain-ns n 3001)))
+    (ws1-assert (and (< a (* 100 b)) (< b (* 100 a)) (< a (* 100 c)) (< c (* 100 a)) (< b (* 100 c)) (< c (* 100 b)))
+      (cat "chain order: " (str (list a b c)) " ns"))))
+
+;; Asserts the capability records `(key want)` of `rows` in module `m`, the result of a front-end type pass named `tag`.
+(def ws1-chk-records (tag m rows)
+  (if (null rows)
+    t
+    (let* ((r (car rows)) (got (xa-sb-get-val (car r) (xa-cmod-xcmglobs m))))
+      (ws1-assert (equal got (nth 1 r)) (cat tag " leaves" (car r) " = " (str got)))
+      (ws1-chk-records tag m (cdr rows)))))
+
+;; Asserts the capability records of the module each type pass returns, which object files are written from: `tell`
+;; only has an effect its type names, so its mask and the escape of `hand`'s closure over it settle in that pass.
+(def ws1-chk-installed () (!jit !try)
+  (let* ((src (cat (ws1-slot-src) "(def tell ((s (Slot !io)) (x i64)) -> i64 !io (fire s x))
+(def hand ((s (Slot !io))) -> any (!io !dyn) (list (lambda ((x i64)) -> i64 (tell s x))))
+(def idle ((s (Slot !pure))) -> any (list (lambda ((x i64)) -> i64 (fire s x))))
+"))
+         (calm (cat (ws1-slot-src) "(def idle ((s (Slot !pure))) -> any (list (lambda ((x i64)) -> i64 (fire s x))))
+"))
+         (prep (lambda (x) (xa-infer-fixparams (ws1-analyze x nil "x86_64-linux" nil nil ""))))
+         (o2 (lambda (m) (xa-air-prep-cmod-canon-tail m (xa-o2-mres-build (xa-cmod-xcmfunord m) (xa-cmod-xcmfuns m) nil) t)))
+         (want '((" ?xf tell" 1) (" ?xf hand" 257) (" ?xf idle" 0) (" ?xe " 1))))
+    (ws1-chk-records "the capability pass" (prep src) '((" ?xf tell" 0) (" ?xe " 0)))
+    (ws1-chk-records "the type pass" (xa-infer-types-mod-opts (prep src) t t) want)
+    (ws1-chk-records "the replaying type pass" (xa-infer-types-mod-opts-try (prep src) t t) want)
+    (ws1-chk-records "the -O2 front end" (o2 (prep src)) want)
+    (ws1-chk-records "the type pass of a calm module" (xa-infer-types-mod-opts (prep calm) t t) '((" ?xf idle" 0) (" ?xe " 0)))
+    (ws1-chk-records "the -O2 front end of a calm module" (o2 (prep calm)) '((" ?xf idle" 0) (" ?xe " 0)))))
+
+;; Asserts the records the repeated checks bring up to date besides masks: whether an unknown closure is called (` ?xi `) and
+;; which functions only call the pure closures they are given (` ?xsafe `), a mark a module needs once an effectful closure
+;; escapes. `tell`'s charge settles in the type pass, and so does the escape in `hand`; the one in `leak` is there before.
+(def ws1-chk-refreshed () (!jit !try)
+  (let* ((defs (cat (ws1-slot-src) "(def tell ((s (Slot !io)) (x i64)) -> i64 !io (fire s x))
+(def call-it ((f any)) -> i64 (funcall f 41))
+(def one () -> i64 (call-it (lambda (x) x)))
+"))
+         (leak (cat defs "(def leak () -> any (!io !dyn) (list (lambda () (print 1))))
+"))
+         (hand (cat defs "(def hand ((s (Slot !io))) -> any (!io !dyn) (list (lambda ((x i64)) -> i64 (tell s x))))
+"))
+         (prep (lambda (x) (xa-infer-fixparams (ws1-analyze x nil "x86_64-linux" nil nil ""))))
+         (typed (lambda (x) (xa-infer-types-mod-opts (prep x) t t))))
+    (ws1-chk-records "the capability pass" (prep defs) '((" ?xf tell" 0) (" ?xi " 1)))
+    (ws1-chk-records "the type pass beside an unknown call" (typed defs) '((" ?xf tell" 1) (" ?xi " 1) (" ?xe " 0) (" ?xsafe call-it" nil)))
+    (ws1-chk-records "the capability pass beside an escape" (prep leak) '((" ?xe " 1) (" ?xsafe call-it" (0))))
+    (ws1-chk-records "the type pass beside an escape" (typed leak) '((" ?xf tell" 1) (" ?xe " 1) (" ?xsafe call-it" (0))))
+    (ws1-chk-records "the capability pass before an escape" (prep hand) '((" ?xe " 0) (" ?xi " 1) (" ?xsafe call-it" nil)))
+    (ws1-chk-records "the type pass that finds an escape" (typed hand) '((" ?xe " 1) (" ?xi " 0) (" ?xsafe call-it" (0))))))
+
+;; Asserts the records `globs` of a module without escapes in which `c` was charged `!io` and marked safe before: the mask
+;; is there and the old mark is gone.
+(def ws1-chk-refreshed-globs (globs)
+  (ws1-assert (equal (list (xa-sb-get-val " ?xf c" globs) (xa-sb-has-p " ?xsafe c" globs)) (list 1 nil)) "a repeat drops old marks"))
+
+;; Asserts that charges handed to the capability checks reach callers, escapes and workers of a plain module.
+(def ws1-chk-charge-checks () (!try !dyn)
+  (let* ((cx (car (ws1-charges
+                    (cat (ws1-slot-src) "(def a ((x i64)) -> i64 !io x)
+(def b ((x i64)) -> i64 (a x))
+(def c ((x i64)) -> i64 !io (a x))
+(def w ((v (vec i64))) -> any (pmap-vec d v))
+(def d ((x i64)) -> i64 !net x)
+(def p ((x i64)) -> i64 !fs x)
+(def q () -> any (list p))
+"))))
+         (run (lambda (chg) (lambda () (xa-fncap-recheck-charged cx chg nil)))))
+    (ws1-assert (eq (car (xa-fncap-recheck-charged cx nil nil)) cx) "no charge changes nothing")
+    (ws1-assert (xa-fncap-recheck-charged cx (list (cons "c" 1)) nil) "a declared charge passes")
+    (ws1-chk-refreshed-globs (cdr (xa-fncap-recheck-charged cx (list (cons "c" 1)) (xa-sb-put " ?xsafe c" (list 0) nil))))
+    (ws1-assert-err (run (list (cons "a" 1))) "Capability error in b: requires !io" "a charge reaches the caller")
+    (ws1-assert-err (run (list (cons "d" 8))) "Capability error in w: pmap target d must be pure" "a charge reaches a worker")
+    (ws1-assert-err (run (list (cons "p" 6))) "effectful function p cannot escape" "a charge reaches an escape")))
+
+;; Asserts the indirection marker `want` the scan records for `f` in `ws1-ind-src` holding the closures `body`.
+(def ws1-chk-ind (label body want)
+  (let* ((m (xa-scan-top-loop (parse-lisp (ws1-ind-src body)) (ws1-mk-cmod nil "x86_64-linux" nil nil "")))
+         (rec (car (xa-fncap-init-one "f" (xa-cmod-fncaps m) (xa-cmod-xcmfuns m) nil (car (cdr (xa-cmod-typtbl m))) nil nil))))
+    (ws1-assert (eq (nth 1 rec) want) (cat label ": got " (str (nth 1 rec))))))
+
+;; Definitions of the whole-program cases: `noisy` prints, and `tell`, `fold` and `relay` have an effect only a type names.
+(def ws1-prog-src ()
+  "(struct (Slot !e) (run (fn (i64) i64 !e)))
+(struct (Acc !e) (step (fn (i64 str i64) i64 !e)))
+(struct (Job !e) (go (fn () i64 !e)))
+(struct (Box !e) (f (fn ((Slot !io) i64) i64 !e)))
+(def (fire !e) ((s (Slot !e)) (x i64)) -> i64 !e (funcall (Slot-run s) x))
+(def (run2 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))
+(def (mkf !e) ((f (fn (i64) i64 !e))) -> (Slot !e) !e (make-Slot (lambda ((y i64)) -> i64 (f y))))
+(def noisy ((x i64)) -> i64 !io (progn (print x) x))
+(def noisy-acc () -> (Acc !io) !io (make-Acc (lambda ((a i64) (k str) (v i64)) -> i64 (noisy v))))
+(def noisy-job () -> (Job !io) !io (make-Job (lambda () -> i64 (noisy 1))))
+(def tell ((s (Slot !io)) (x i64)) -> i64 !io (fire s x))
+(def fold ((c (Acc !io)) (m (map str i64))) -> i64 !io (map-fold (Acc-step c) 0 m))
+(def relay ((j (Job !io))) -> i64 (!io !try !dyn) (len (xa-try (Job-go j))))
+(def calm ((s (Slot !pure)) (x i64)) -> i64 (fire s x))
+(def unbox ((b (Box !pure)) (s (Slot !io)) (x i64)) -> i64 (funcall (Box-f b) s x))
+")
+
+;; Whole programs `(label definitions want)`: `want` is part of the error that refuses the program, or nil for one that
+;; compiles.
+(def ws1-prog-rows ()
+  (let ((undecl "Capability error in quiet: requires !io"))
+    (list
+      (list "direct call" "(def quiet ((s (Slot !io))) -> i64 (tell s 1))
+(def main () -> i64 !io (quiet (make-Slot noisy)))" undecl)
+      (list "function as a value" "(def main () -> i64 !io (unbox (make-Box tell) (make-Slot noisy) 1))" "argument to unbox expected")
+      (list "closure" "(def quiet ((s (Slot !io))) -> i64 (calm (make-Slot (lambda ((x i64)) -> i64 (tell s x))) 1))
+(def main () -> i64 !io (quiet (make-Slot noisy)))" "Capability error in quiet")
+      (list "closure of a declared function" "(def main () -> i64 !io (let ((s (make-Slot noisy))) (calm (make-Slot (lambda ((x i64)) -> i64 (tell s x))) 1)))"
+        "argument to calm expected")
+      (list "worker closure" "(def quiet ((s (Slot !io)) (v (vec i64))) -> i64 !io (len (pmap-vec (lambda ((x i64)) -> i64 (tell s x)) v)))
+(def main () -> i64 !io (quiet (make-Slot noisy) (vec 1 2)))" "worker function must be pure")
+      (list "xa-try of a slot" "(def quiet ((j (Job !io))) -> i64 (!try !dyn) (relay j))
+(def main () -> i64 (!io !try !dyn) (quiet (noisy-job)))" "Capability error in quiet: requires !io not in (!try !dyn)")
+      (list "map-fold of a slot" "(def quiet ((c (Acc !io)) (m (map str i64))) -> i64 (map-fold (Acc-step c) 0 m))
+(def main () -> i64 !io (quiet (noisy-acc) (put (map) \"a\" 1)))" "Capability error in quiet: calling map-fold requires effect !io")
+      (list "caller of map-fold of a slot" "(def quiet ((c (Acc !io)) (m (map str i64))) -> i64 (fold c m))
+(def main () -> i64 !io (quiet (noisy-acc) (put (map) \"a\" 1)))" undecl)
+      (list "unused caller" "(def quiet ((s (Slot !io))) -> i64 (tell s 1))
+(def main () -> i64 !io (tell (make-Slot noisy) 1))" undecl)
+      (list "unused private caller" "(def- quiet ((s (Slot !io))) -> i64 (tell s 1))
+(def main () -> i64 !io (tell (make-Slot noisy) 1))" undecl)
+      (list "function as a value in an unused private function" "(def- quiet ((s (Slot !io))) -> i64 !io (unbox (make-Box tell) s 1))
+(def main () -> i64 !io (tell (make-Slot noisy) 1))" "Type error in quiet: argument to unbox expected")
+      (list "closure in an unused private function" "(def- quiet ((s (Slot !io))) -> i64 !io (calm (make-Slot (lambda ((x i64)) -> i64 (tell s x))) 1))
+(def main () -> i64 !io (tell (make-Slot noisy) 1))" "Type error in quiet: argument to calm expected")
+      (list "function whose own closure is charged, in an unused private function"
+        "(def tell2 ((s (Slot !io)) (x i64)) -> i64 !io (fire (make-Slot (lambda ((y i64)) -> i64 (tell s y))) x))
+(def- quiet ((s (Slot !io))) -> i64 !io (unbox (make-Box tell2) s 1))
+(def main () -> i64 !io (tell2 (make-Slot noisy) 1))" "Type error in quiet: argument to unbox expected")
+      (list "error of a kept function beside an unused private one" "(def- quiet ((s (Slot !io))) -> i64 !io (tell s 1))
+(def main () -> i64 !io (unbox (make-Box tell) (make-Slot noisy) 1))" "Type error in main: argument to unbox expected")
+      (list "declared uses in an unused private function" "(def- quiet ((s (Slot !io))) -> i64 !io
+  (+ (run2 (lambda ((x i64)) -> i64 (tell s x)) 1) (fire (make-Slot (lambda ((x i64)) -> i64 (tell s x))) 1)))
+(def main () -> i64 !io (tell (make-Slot noisy) 1))" nil)
+      (list "unused caller beside an export list" "(export main)
+(def quiet ((s (Slot !io))) -> i64 (tell s 1))
+(def main () -> i64 !io (tell (make-Slot noisy) 1))" nil)
+      (list "exported caller" "(export main quiet)
+(def quiet ((s (Slot !io))) -> i64 (tell s 1))
+(def main () -> i64 !io (tell (make-Slot noisy) 1))" undecl)
+      (list "declared callers" "(def loud ((s (Slot !io)) (c (Acc !io))) -> i64 !io (+ (tell s 1) (fold c (map))))
+(def main () -> i64 !io (loud (make-Slot noisy) (noisy-acc)))" nil)
+      (list "pure instances" "(def quiet () -> i64 (calm (mkf (lambda ((x i64)) -> i64 (+ x 1))) 1))
+(def main () -> i64 (quiet))" nil)
+      (list "builders" "(def built ((s (Slot !io))) -> (Slot !io) !io (Slot-with-run (mkf (Slot-run s)) (Slot-run s)))
+(def quiet ((s (Slot !io))) -> i64 (let ((_b (built s))) 1))
+(def main () -> i64 !io (quiet (make-Slot noisy)))" nil)
+      (list "deep builder" (cat (ws1-deep-defs 80 "") "(def built ((s (Slot !io))) -> (Slot !io) !io (b0 s))
+(def quiet ((s (Slot !io))) -> i64 (let ((_b (built s))) 1))
+(def main () -> i64 !io (quiet (make-Slot noisy)))") nil)
+      (list "deep call" (cat (ws1-deep-defs 80 "") "(def deep ((s (Slot !io))) -> i64 !io (r0 s))
+(def quiet ((s (Slot !io))) -> i64 (deep s))
+(def main () -> i64 !io (quiet (make-Slot noisy)))") undecl))))
+
+;; Compiles `forms` the way `mode` names: the whole `-O1` or `-O2` build, the same with `--no-shake`, the front end under
+;; `--strict-types`, the front end of an object file, or the one of `--jit-aln`.
+(def ws1-prog-build (forms mode) (!io !fs !jit !try)
+  (cond
+    ((eq mode 'o1) (xa-compile-air-m4b-elf-full forms "all" t t nil))
+    ((eq mode 'o2) (xa-compile-air-m4b-elf-full forms "all" t t t))
+    ((eq mode 'o1-no-shake) (xa-compile-air-m4b-elf-full forms "all" nil t nil))
+    ((eq mode 'o2-no-shake) (xa-compile-air-m4b-elf-full forms "all" nil t t))
+    ((eq mode 'jit) (xa-be-x64-jit-frontend forms))
+    ((eq mode 'strict) (xa-air-prep-cmod-tc forms "all" t nil t nil nil nil t 'strict nil))
+    (t (xa-air-prep-cmod-mt-otel forms "all" t nil nil nil (xa-mt-opts-mk (xa-tgt-lookup "x86_64-linux") t t "" 0 0) nil nil))))
+
+;; Asserts what the compiler answers for the program of row `r` in each of `modes`.
+(def ws1-chk-prog (r forms modes) (!io !fs !jit !try)
+  (if (null modes)
+    t
+    (let* ((res (xa-try (lambda () (ws1-prog-build forms (car modes)))))
+           (msg (if (equal (at res 0) 'ok) "" (str (at res 1))))
+           (want (nth 2 r)))
+      (ws1-assert (if (null want) (equal (at res 0) 'ok) (>= (string-find msg want 0) 0))
+        (cat "program, " (nth 0 r) ", " (str (car modes)) ": wanted " (if (null want) "no error" want) ", got '" msg "'"))
+      (ws1-chk-prog r forms (cdr modes)))))
+
+;; Asserts that every mode refuses an unknown closure call (`--strict-types` has no untyped callback) in a program where
+;; only an unused private function lets a closure escape, whose effect another unused one gives it. With `extra`, a newtype
+;; definition, the unused functions are checked first instead of along with the others.
+(def ws1-chk-dead-escape (extra) (!io !fs !jit !try)
+  (let ((r (list (cat "escape in an unused private function " extra) "(struct (Slot !e) (run (fn (i64) i64 !e)))
+(def- (fire !e) ((s (Slot !e)) (x i64)) -> i64 !e (funcall (Slot-run s) x))
+(def- call-it (f) -> i64 (funcall f 41))
+(def- hush ((s (Slot !io)) (x i64)) -> i64 !io (fire s x))
+(def- hand ((s (Slot !io))) -> any (!io !dyn) (list (lambda ((x i64)) -> i64 (hush s x))))
+(def main (g) -> i64 (call-it g))" "Capability error in call-it: dynamic closure call requires !dyn")))
+    (ws1-chk-prog r (parse-lisp (cat extra (nth 1 r))) '(o1 o2 object o1-no-shake o2-no-shake jit))))
+
+;; Asserts what the compiler answers for each program of `rows`.
+(def ws1-chk-progs (rows) (!io !fs !jit !try)
+  (if (null rows)
+    t
+    (progn
+      (ws1-chk-prog (car rows) (parse-lisp (cat (ws1-prog-src) (nth 1 (car rows)))) '(o1 o2 strict object o1-no-shake o2-no-shake jit))
+      (ws1-chk-progs (cdr rows)))))
+
+;; Group 6: Capability summaries: merged indirection facts keep the strongest part in either order, and an effect only a
+;; type names is part of the summary of the function declaring it, without charging one it cannot have.
+(def ws1-test-cap-summary () (!io !fs !jit !try !dyn)
+  (let* ((trk "(lambda () (funcall (Slot-run s) 1))")
+         (raw "(lambda () (funcall g 1))")
+         (xi (lambda (label body want) (list label (ws1-ind-src body) " ?xi " want))))
+    (ws1-chk-ind-join 26)
+    (ws1-chk-ind "no dynamic call" "(len (list (lambda () 1)))" nil)
+    (ws1-chk-ind "tracked closure only" (cat "(len (list " trk "))") 'tracked)
+    (ws1-chk-ind "sibling closures, tracked first" (cat "(len (list " trk " " raw "))") t)
+    (ws1-chk-ind "sibling closures, untracked first" (cat "(len (list " raw " " trk "))") t)
+    (ws1-chk-ind "nested closure, tracked outside" (cat "(len (list (lambda () (progn (funcall (Slot-run s) 1) (len (list " raw "))))))") t)
+    (ws1-chk-ind "nested closure, untracked outside" (cat "(len (list (lambda () (progn (funcall g 1) (len (list " trk "))))))") t)
+    (ws1-chk-ind "effect-typed arguments, tracked first" (cat "(fx+ (hold " trk ") (hold " raw "))") t)
+    (ws1-chk-ind "effect-typed arguments, untracked first" (cat "(fx+ (hold " raw ") (hold " trk "))") t)
+    (ws1-chk-ind "argument of a closure, tracked outside"
+      (cat "(len (list (lambda () (progn (funcall (Slot-run s) 1) (hold " raw ")))))") t)
+    (ws1-chk-ind "argument of a closure, untracked outside"
+      (cat "(len (list (lambda () (progn (funcall g 1) (hold " trk ")))))") t)
+    (ws1-chk-ind "workers, tracked first" (cat "(fx+ (len (pmap-vec " trk " (vec))) (len (pmap-vec " raw " (vec))))") t)
+    (ws1-chk-ind "workers, untracked first" (cat "(fx+ (len (pmap-vec " raw " (vec))) (len (pmap-vec " trk " (vec))))") t)
+    (ws1-chk-ind "nested worker, tracked outside"
+      (cat "(len (pmap-vec (lambda () (progn (funcall (Slot-run s) 1) (len (pmap-vec " raw " (vec))))) (vec)))") t)
+    (ws1-chk-ind "nested worker, untracked outside"
+      (cat "(len (pmap-vec (lambda () (progn (funcall g 1) (len (pmap-vec " trk " (vec))))) (vec)))") t)
+    (ws1-chk-facts
+      (list
+        (xi "exported flag, tracked only" (cat "(len (list " trk "))") 0)
+        (xi "exported flag, tracked first" (cat "(len (list " trk " " raw "))") 1)
+        (xi "exported flag, untracked first" (cat "(len (list " raw " " trk "))") 1)))
+    (ws1-chk-masks (ws1-typed-src)
+      '(("fire" 0) ("fire-log" 0) ("direct" 1) ("wrapped" 1) ("twice" 1) ("field" 1) ("aliased" 8) ("picked" 1) ("indexed" 1)
+        ("inferred" 1) ("named" 1) ("quoted" 1) ("mentions" 0) ("broad" 1) ("holds" 0) ("both" 0) ("log-calm" 0) ("calm" 0) ("rests" 0)
+        ("built" 0) ("delayed" 0) ("wrapf" 0)
+        ("thunked" 0) ("rebuilt" 0) ("ranmk" 1) ("updated" 0) ("varied" 0) ("read" 0) ("handed" 1) ("strings" 0) ("shadows" 0)))
+    (ws1-chk-positions (ws1-positions))
+    (ws1-chk-value-effs (ws1-typed-src) '(s 1)
+      '(("direct" 1) ("wrapped" 1) ("twice" 1) ("aliased" 8) ("broad" 1) ("holds" 0) ("log-calm" 0) ("calm" 0)))
+    (ws1-chk-masks (ws1-deep-src 200) '(("top" 0) ("run-top" 1)))
+    (ws1-chk-ind "a function named to apply" "(apply hold (list (lambda () 1)))" t)
+    (ws1-chk-charge-checks)
+    (ws1-chk-installed)
+    (ws1-chk-repeats)
+    (ws1-chk-refreshed)
+    (ws1-chk-progs (ws1-prog-rows))
+    (ws1-chk-dead-escape "")
+    (ws1-chk-dead-escape "(newtype Meters i64) (def far ((m Meters)) -> Meters m) ")
+    (ws1-chk-chain 8000)))
+
 ;; Entry point executing all WS-1 frontend, validation, AIR lowering, and C99 header tests.
-(def xa-ws1-run-tests () (!io !fs-rw !try !dyn)
+(def xa-ws1-run-tests () (!io !fs !jit !try !dyn)
   (let* ((_1 (ws1-test-caps))
          (_2 (ws1-test-parsing))
          (_3 (ws1-test-validation))
          (_4 (ws1-test-air-lowering))
-         (_5 (ws1-test-header-gen (ws1-tmp-dir))))
+         (_5 (ws1-test-header-gen (ws1-tmp-dir)))
+         (_6 (ws1-test-cap-summary)))
     (print "WS-1 ALL TESTS PASSED!")
     0))

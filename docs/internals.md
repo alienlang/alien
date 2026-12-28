@@ -372,7 +372,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
 - **Type alias expansion (`xa-ta-*`)**: Runs **before [`xa-mac-collect-structs`](../src/comp/macro/xa_comp_mac_struct.aln#L1194)**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, `lambda`, `bind`/`mv-let`, and `let`/`let*`/`par-let` annotations before macro/struct expansion.
 - **Declaration and expression validation**: The frontend rejects duplicate `struct` or `data` type names and collisions between them. Dotted lists are valid data, but an application or `recv-match` clause list must have a proper argument list. The macro and validation passes diagnose malformed syntax before code generation.
 - **Unified generic, nullable, tuple, future, multi-value & effect checker (`xa-gtyp-*`)**: Runs
-  unification-based checking ([`xa-gtyp-check-mod-lim`](../src/comp/types/xa_comp_types_chk.aln#L1399)) over
+  unification-based checking ([`xa-gtyp-check-mod-lim`](../src/comp/types/xa_comp_types_chk.aln#L1412)) over
   parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(pair A B)`, `(!vec T)`,
   `(!map K V)`), nullable `(? T)` (collapsing `(? (? T))`) with flow-sensitive predicate narrowing
   (`xa-gtyp-narrow-env-loop` / `xa-gtyp-narrow-pred-type`), fixed-arity heterogeneous `(tuple T1 T2 ...)`
@@ -453,7 +453,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
   - [`xa-cflags-with-tc`](../src/xa_comp_mod.aln#L95) manages `cflags` slot 6 (`no-tc`) and slot 8 (`strict-tc`) while preserving slots `0..5` and slot 7 (`pend`). Setting both slot 6 and slot 8 raises `CLI error: --strict-types cannot be combined with --no-typecheck`. `--strict-types` is also whitelisted in portable AIR [`rt_cli_is_bool_flag`](../src/xa_air_rt_w1_sys.aln#L450) ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)).
   - `--no-typecheck` ([`xa-cmod-no-typecheck-p`](../src/xa_comp_mod.aln#L242)) skips offline type-inference
     rounds ([`xa-typ-infer-round`](../src/comp/types/xa_comp_types.aln#L1019)), `XIF1` type merges, static
-    typechecking ([`xa-typ-chk-defuns`](../src/comp/types/xa_comp_types_chk.aln#L1429), the `xa-gtyp-*` checker,
+    typechecking ([`xa-typ-chk-defuns`](../src/comp/types/xa_comp_types_chk.aln#L1442), the `xa-gtyp-*` checker,
     and the `-O2` type precheck), and the `-O2` `f64` dual-entry signature table
     ([`xa-o2-attach-f64abi`](../src/comp/xa_comp_o2_rewrite.aln#L1593)); it also turns off closed-world
     `def-` guard elision and the unboxed `f64` internal calling convention (dual entries included), while

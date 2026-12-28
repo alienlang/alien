@@ -2194,6 +2194,15 @@
                   t
                   (error (cat "Capability error in " (cat curfn (cat ": calling " (cat callee (cat " requires effect " (cat (xa-gtyp-fmt-eff feff) (cat " not declared on " curfn)))))))))))))))))
 
+;; `xa-gtyp-chk-call-eff-allowed`, returning `dyn` with the capabilities `feff` names added to the enclosing function's
+;; charge under `" ?effchg"` in its substitution (`!dyn`, bit 256, is a permission rather than an effect).
+(def xa-gtyp-note-call-eff (callee feff state dyn)
+  (let* ((_ok (xa-gtyp-chk-call-eff-allowed callee feff state)) (m (if (null feff) 0 (fxand (nth 1 feff) 1791))))
+    (if (or (fx= m 0) (not (null (vec-ref state 6))))
+      dyn
+      (let* ((s0 (car dyn)) (h (if (null s0) nil (get s0 " ?effchg"))) (old (if (null h) 0 h)))
+        (if (fx= (fxand old m) m) dyn (cons (xa-avl-put " ?effchg" (fxor old m) s0) (cdr dyn)))))))
+
 ;; Effect parameters of the function being checked. They are rigid inside its body, so a call through a callback
 ;; typed with one is charged that very variable instead of instantiating it from the call's own arguments (which
 ;; would let `(funcall (R2-h x) pure-router)` read `x`'s `!e` as `!pure`).
@@ -2256,9 +2265,9 @@
                   (dyn2 (xa-gtyp-refine-lambda-args callee args_orig arg_vals fps1 env state dyn1))
                   (emap (if has-ev (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-pairs fps arg_vals nil nil) evs (car dyn2) nil nil) nil))
                   (feff2 (if (null emap) feff (xa-gtyp-eff-subst-one feff evs emap 'subst nil)))
-                  (_efok (xa-gtyp-chk-call-eff-allowed callee feff2 state))
+                  (dyn3 (xa-gtyp-note-call-eff callee feff2 state dyn2))
                   (fret2 (if (null emap) fret (xa-gtyp-rw-eff-eval fret evs emap 'substt nil))))
-             (cons (xa-vlu-widen-call-ret (xa-gtyp-resolve-eval fret2 (car dyn2) nil) (cons fret2 fps1)) dyn2)))))
+             (cons (xa-vlu-widen-call-ret (xa-gtyp-resolve-eval fret2 (car dyn3) nil) (cons fret2 fps1)) dyn3)))))
       ((and (pairp ft) (equal (car ft) "uv"))
        (let* ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn))
               (gid (cdr dyn))

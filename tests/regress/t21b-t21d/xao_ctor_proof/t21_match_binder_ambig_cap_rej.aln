@@ -14,4 +14,4 @@
 
 ;; Build an `!io` variant cleanly in `!io` `main` and hand it to pure `escape`.
 (def main () -> i64 !io
-  (escape (A-B (lambda () -> i64 !io (progn (print "boom") 1)))))
+  (escape (A-B (lambda () -> i64 (progn (print "boom") 1)))))

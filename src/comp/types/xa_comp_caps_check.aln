@@ -260,8 +260,122 @@
           (xa-sb-put (cat " ?xsafe " (string-downcase (car names))) (cdr ce) acc)
           acc)))))
 
+;; Verifies the capability summaries `info` of the module context `cx`, `#(names fncaps funs globs0 stypes check-mod-p allowed
+;; hasmc tops objpfx trec depnames info runs whole)` (`runs`: `xa-fncap-runs-set`, `whole`: `xa-fncap-ctx-whole`), against
+;; declarations, effect-typed bounds, `!dyn` isolation and worker purity; returns `#(globs1 has-ee has-pi safe-info)`.
+(def- xa-fncap-verify (cx info)
+  (let* ((names (at cx 0)) (fncaps (at cx 1)) (funs (at cx 2)) (globs0 (at cx 3)) (stypes (at cx 4))
+         (tops (at cx 8)) (trec (at cx 10))
+         (p1 (xa-fncap-pass1-loop names fncaps funs info globs0 stypes (at cx 5) (at cx 6) (at cx 7) nil))
+         (_ttg (xa-fncap-check-targs-loop "<top-level>" nil (nth 10 trec) funs fncaps info globs0 stypes))
+         (_tpf (xa-fncap-check-pmapfns "<top-level>" (nth 6 trec) funs info globs0))
+         (_tpl (xa-fncap-check-pelams "<top-level>" (nth 7 trec) funs info globs0 fncaps stypes))
+         (ee2 (xa-fncap-check-escbis "<top-level>" nil t (nth 8 trec) (car p1)))
+         (ee3 (xa-fncap-check-escfns "<top-level>" nil t (nth 4 trec) funs info globs0 ee2))
+         (ee4 (xa-fncap-check-elams "<top-level>" nil t (nth 5 trec) funs info globs0 fncaps stypes ee3))
+         (has-ee (or ee4
+                   (xa-fncap-targs-dyn-ee-p (nth 10 trec) funs fncaps info globs0 stypes)
+                   (xa-fncap-deps-ext-dyneff-p (nth 2 trec) info globs0)
+                   (xa-fncap-targs-cont-ee-p (nth 10 trec) nil funs info globs0 stypes)
+                   (xa-fncap-any-cont-ee-p names funs info globs0 stypes)))
+         (pi0 (xa-fncap-check-pmap-ind "<top-level>" (nth 6 trec) (nth 7 trec) info stypes has-ee nil))
+         (_tind (if (and (eq (nth 1 trec) t) has-ee)
+                  (error "Capability error: top-level dynamic closure call not allowed when module has escaping effectful closures")
+                  (let* ((tmask0 (xa-fncap-merge-deps (nth 2 trec) info globs0 (nth 0 trec)))
+                         (tmask (xa-fncap-merge-targs (nth 10 trec) fncaps info globs0 stypes tmask0)))
+                    (if (not (equal (fxand tmask 256) 0))
+                      (error "Capability error in <top-level>: requires !dyn (top-level has no !dyn declaration)")
+                      t))))
+         (safe-info (if (and has-ee (equal (at cx 9) ""))
+                      (xa-fncap-safe-ind-info names funs info globs0 fncaps stypes tops)
+                      nil))
+         (pi1 (xa-fncap-pass2-loop names fncaps info stypes has-ee pi0 safe-info)))
+    (vec (cdr p1) has-ee (or pi1 (eq (nth 1 trec) t)) safe-info)))
+
+;; Adds each `(fn . mask)` charge of `chg` to that function's summary in `info`.
+(def- xa-fncap-charge-info (chg info)
+  (if (null chg)
+    info
+    (let* ((fn (car (car chg))) (rec (xa-sb-get-val fn info)))
+      (xa-fncap-charge-info (cdr chg)
+        (if (null rec) info (xa-sb-put fn (cons (fxor (cdr (car chg)) (car rec)) (cdr rec)) info))))))
+
+;; Capability summaries of the context `cx` (`xa-fncap-verify`) once the charges `chg` have reached every caller.
+(def xa-fncap-charged-info (cx chg)
+  (xa-fncap-fp-loop (at cx 11) (at cx 1) (xa-fncap-charge-info chg (at cx 12)) (at cx 3) (at cx 4) 4))
+
+;; Repeats the capability checks with the charges `chg` (`(fn . mask)`) the type checker found: effects a call performs
+;; that only the type of what it calls names, which the scan of the bodies cannot see. Returns `(cx . globs)`: the context
+;; with the final masks, and the module's capability globals `globs` brought up to date with them.
+(def xa-fncap-recheck-charged (cx chg globs)
+  (if (null chg)
+    (cons cx globs)
+    (let* ((info (xa-fncap-charged-info cx chg)) (vr (xa-fncap-verify cx info)))
+      (cons (put cx 12 info) (xa-fncap-refresh-globs cx info vr globs)))))
+
+;; Capability context `cx` over the functions in the set `keep` alone, which are the ones the type checker read; dropped ones
+;; it never sees stay as the first checks left them. A `whole` context (`xa-fncap-ctx-whole`) keeps all.
+(def xa-fncap-ctx-keep (cx (keep map))
+  (if (at cx 14)
+    cx
+    (put (put cx 0 (xa-gtyp-filter-in (at cx 0) keep t nil)) 11 (xa-gtyp-filter-in (at cx 11) keep t nil))))
+
+;; Module `mod`, whose dropped functions were type checked on their own, with a capability context that still covers them
+;; and starts from the charges `chg` (`((fn . mask) ...)`) that check settled on (`xa-fncap-ctx-seeds`).
+(def xa-fncap-ctx-whole (mod chg)
+  (let* ((ut (xa-cmod-utbl mod)) (cx (xa-sb-get-val " ?capctx" ut)))
+    (if (null cx) mod (xa-cmod-set-utbl mod (xa-sb-put " ?capctx" (put cx 14 (cons t chg)) ut)))))
+
+;; Charges a `whole` context `cx` starts from, before the generic check finds its own.
+(def xa-fncap-ctx-seeds (cx)
+  (let ((w (if (null cx) nil (at cx 14)))) (if (null w) nil (cdr w))))
+
+;; Charges `((fn . mask) ...)` by which the masks of `names` grew from the summaries `old` to `info`.
+(def xa-fncap-grown-charges (names old info acc)
+  (if (null names)
+    acc
+    (let* ((r0 (xa-sb-get-val (car names) old)) (r1 (xa-sb-get-val (car names) info))
+           (m (if (or (null r0) (null r1)) 0 (fxand (fx- 65535 (car r0)) (car r1)))))
+      (xa-fncap-grown-charges (cdr names) old info (if (fx= m 0) acc (cons (cons (car names) m) acc))))))
+
+;; Capability globals `globs` with the mask (` ?xf`) of every function in `names` grown as its summary did from `old` to
+;; `info`, and no ` ?xsafe` mark, which depends on whether effectful closures escape.
+(def- xa-fncap-globs-regrown (names old info globs)
+  (if (null names)
+    globs
+    (let* ((fn (car names))
+           (low (string-downcase fn))
+           (k (cat " ?xf " low))
+           (m (fxand (fx- 65535 (car (xa-sb-get-val fn old))) (car (xa-sb-get-val fn info))))
+           (g1 (if (xa-sb-has-p (cat " ?xsafe " low) globs) (del globs (cat " ?xsafe " low)) globs)))
+      (xa-fncap-globs-regrown (cdr names) old info
+        (if (fx= m 0) g1 (let ((h (xa-sb-get-val k g1))) (xa-sb-put k (fxor m (if (null h) 0 h)) g1)))))))
+
+;; The records other passes and sibling units read (` ?xf`, ` ?xcok`, ` ?xsafe`, ` ?xe`, ` ?xi`) after a repeat of the
+;; capability checks of `cx` answered `vr` for the summaries `info`.
+(def- xa-fncap-refresh-globs (cx info vr globs)
+  (let* ((names (at cx 0)) (safe (at vr 3))
+         (g1 (xa-fncap-globs-regrown (xa-fncap-known names info nil) (at cx 12) info globs))
+         (g2 (xa-fncap-mark-targs-clo-ok (nth 10 (at cx 10)) info (at cx 3) (xa-fncap-mark-all-clo-ok names info (at cx 3) g1)))
+         (g3 (if (null safe) g2 (xa-fncap-mark-safe (map-keys safe) safe g2))))
+    (xa-sb-put " ?xi " (if (at vr 2) 1 0) (xa-sb-put " ?xe " (if (at vr 1) 1 0) g3))))
+
+;; The functions of `names` that have a summary in `info`.
+(def- xa-fncap-known (names info acc)
+  (cond
+    ((null names) acc)
+    ((xa-sb-has-p (car names) info) (xa-fncap-known (cdr names) info (cons (car names) acc)))
+    (t (xa-fncap-known (cdr names) info acc))))
+
+;; Module `mod` with the capability globals of `src`, the module a generic check of it returned (nil when none ran).
+(def xa-cmod-take-globs (src mod)
+  (if (or (null src) (eq (xa-cmod-xcmglobs src) (xa-cmod-xcmglobs mod)))
+    mod
+    (xa-cmod-with-v mod (put (cdr (cdr (cdr mod))) 2 (xa-cmod-xcmglobs src)))))
+
 ;; Top-level per-function capability verifier enforcing pure-by-default, effect-annotated/polymorphic function
-;; bounds, `!dyn` isolation, worker purity, and `.xao2` ` ?xf`/` ?xe`/` ?xi` metadata.
+;; bounds, `!dyn` isolation, worker purity, and `.xao2` ` ?xf`/` ?xe`/` ?xi` metadata. Unless
+;; `--no-typecheck` turns it off, the generic checker finds the first summaries under `" ?capctx"` (`xa-fncap-recheck-charged`).
 (def xa-check-fn-caps-mod (mod check-mod-p)
   "Enforce pure-by-default functions, effect-checked closures, !dyn, and cross-XAO2 caps across module."
   (let* ((_cbv (xa-ffi-check-callbacks-early mod))
@@ -273,57 +387,32 @@
          (stypes (if (null tt0) nil (car (cdr tt0))))
          (modcaps (xa-cmod-caps mod))
          (hasmc (not (null modcaps)))
-         (allowed (if hasmc (cdr modcaps) nil))
          (notc (not (null (xa-nth-safe 6 (xa-cmod-cflags mod)))))
-         (ut-pre (xa-uq-build-tbl funs (xa-cmod-utbl mod) globs0))
-         (upstr (xa-fncap-build-upstr ut-pre))
+         (upstr (xa-fncap-build-upstr (xa-uq-build-tbl funs (xa-cmod-utbl mod) globs0)))
          (fidx (xa-fncap-build-idx stypes upstr))
          (ir (xa-fncap-init-info-par names fncaps funs globs0 stypes notc fidx (xa-cmod-sandbox-p mod)))
-         (info0 (nth 0 ir))
          (depnames (nth 1 ir))
-         (hasu0 (nth 2 ir))
          (uqfns (nth 3 ir))
          (lafns (nth 4 ir))
-         (sqfns (nth 5 ir))
-         (info1 (xa-fncap-fp-loop depnames fncaps info0 globs0 stypes))
+         (info1 (xa-fncap-fp-loop depnames fncaps (nth 0 ir) globs0 stypes 4))
          (trec (xa-fncap-scan-exprs (xa-cmod-xcmtops mod) nil funs globs0 (vec stypes "<top-level>" nil notc nil nil fidx)))
-         (hasu (fxor hasu0 (nth 9 trec)))
-         (p1 (xa-fncap-pass1-loop names fncaps funs info1 globs0 stypes check-mod-p allowed hasmc nil))
-         (ee1 (car p1))
-         (globs1 (cdr p1))
-         (_ttg (xa-fncap-check-targs-loop "<top-level>" nil (nth 10 trec) funs fncaps info1 globs0 stypes))
-         (_tpf (xa-fncap-check-pmapfns "<top-level>" (nth 6 trec) funs info1 globs0))
-         (_tpl (xa-fncap-check-pelams "<top-level>" (nth 7 trec) funs info1 globs0 fncaps stypes))
-         (ee2 (xa-fncap-check-escbis "<top-level>" nil t (nth 8 trec) ee1))
-         (ee3 (xa-fncap-check-escfns "<top-level>" nil t (nth 4 trec) funs info1 globs0 ee2))
-         (ee4 (xa-fncap-check-elams "<top-level>" nil t (nth 5 trec) funs info1 globs0 fncaps stypes ee3))
-         (has-ee (or ee4
-                   (xa-fncap-targs-dyn-ee-p (nth 10 trec) funs fncaps info1 globs0 stypes)
-                   (xa-fncap-deps-ext-dyneff-p (nth 2 trec) info1 globs0)
-                   (xa-fncap-targs-cont-ee-p (nth 10 trec) nil funs info1 globs0 stypes)
-                   (xa-fncap-any-cont-ee-p names funs info1 globs0 stypes)))
-         (pi0 (xa-fncap-check-pmap-ind "<top-level>" (nth 6 trec) (nth 7 trec) info1 stypes has-ee nil))
-         (_tind (if (and (eq (nth 1 trec) t) has-ee)
-                  (error "Capability error: top-level dynamic closure call not allowed when module has escaping effectful closures")
-                  (let* ((tmask0 (xa-fncap-merge-deps (nth 2 trec) info1 globs0 (nth 0 trec)))
-                         (tmask (xa-fncap-merge-targs (nth 10 trec) fncaps info1 globs0 stypes tmask0)))
-                    (if (not (equal (fxand tmask 256) 0))
-                      (error "Capability error in <top-level>: requires !dyn (top-level has no !dyn declaration)")
-                      t))))
-         (safe-info (if (and has-ee (equal (xa-cmod-xcmobjpfx mod) ""))
-                      (xa-fncap-safe-ind-info names funs info1 globs0 fncaps stypes (xa-cmod-xcmtops mod))
-                      nil))
-         (pi1 (xa-fncap-pass2-loop names fncaps info1 stypes has-ee pi0 safe-info))
-         (has-pi (or pi1 (eq (nth 1 trec) t)))
+         (hasu (fxor (nth 2 ir) (nth 9 trec)))
+         (cx (vec names fncaps funs globs0 stypes check-mod-p (if hasmc (cdr modcaps) nil) hasmc (xa-cmod-xcmtops mod)
+               (xa-cmod-xcmobjpfx mod) trec depnames info1 nil nil))
+         (vr (xa-fncap-verify cx info1))
+         (safe-info (at vr 3))
          (globs1b (xa-fncap-mark-targs-clo-ok (nth 10 trec) info1 globs0
-                    (xa-fncap-mark-all-clo-ok names info1 globs0 globs1)))
+                    (xa-fncap-mark-all-clo-ok names info1 globs0 (at vr 0))))
          (globs1c (if (null safe-info) globs1b (xa-fncap-mark-safe (map-keys safe-info) safe-info globs1b)))
-         (globs2 (xa-sb-put " ?xi " (if has-pi 1 0) (xa-sb-put " ?xe " (if has-ee 1 0) globs1c)))
+         (globs2 (xa-sb-put " ?xi " (if (at vr 2) 1 0) (xa-sb-put " ?xe " (if (at vr 1) 1 0) globs1c)))
          (mod1 (xa-cmod-with-v mod (put (cdr (cdr (cdr mod))) 2 globs2)))
          (has-real-u (not (equal (fxand hasu 1) 0)))
          (has-let-ann (not (equal (fxand hasu 2) 0)))
          (has-otel (not (fx= (fxand hasu 32) 0)))
-         (ut0 (xa-cmod-utbl mod1))
+         (ut00 (xa-cmod-utbl mod1))
+         (ut0 (if (or notc (xa-sb-has-p " ?capctx" ut00))
+                ut00
+                (xa-sb-put " ?capctx" (put cx 13 (xa-fncap-runs-set names info1 stypes)) ut00)))
          (ut1 (if (xa-sb-has-p " ?saw_uq_scan" ut0) ut0 (xa-sb-put " ?saw_uq_scan" t ut0)))
          (ut2 (if (and has-real-u (null (xa-sb-has-p " ?has_uniq_use" ut1))) (xa-sb-put " ?has_uniq_use" t ut1) ut1))
          (ut3 (if (and (null globs0) (null (xa-sb-has-p " ?no_xu" ut2))) (xa-sb-put " ?no_xu" t ut2) ut2))
@@ -332,7 +421,7 @@
                   (xa-sb-put " ?saw_uq_mentions" t
                     (xa-sb-put " ?uq_hasu_funs" (if (fx= (map-len uqfns) 0) nil uqfns)
                       (xa-sb-put " ?saw_uq_hasu" t
-                        (xa-sb-put " ?setq_fns" sqfns (xa-sb-put " ?saw_setq_scan" t ut3))))))))
+                        (xa-sb-put " ?setq_fns" (nth 5 ir) (xa-sb-put " ?saw_setq_scan" t ut3))))))))
          (mod2 (xa-cmod-set-utbl mod1 ut4)))
     (if has-let-ann
       (let* ((tt (xa-cmod-typtbl mod2)) (ft (if (null tt) nil (car tt))))

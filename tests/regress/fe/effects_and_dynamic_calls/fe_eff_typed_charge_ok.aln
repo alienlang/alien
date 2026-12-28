@@ -1,0 +1,61 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; An effect only a type names (`!io` of `(Slot !io)`) belongs to the function declaring it, and callers that declare it
+;; too compile. A declared capability no call accounts for is not charged, so an effect-polymorphic builder may still
+;; return a closure over an effect-tracked call without `!dyn`, and a pure caller may use a function that only takes,
+;; names, quotes or builds something `!io`.
+
+;; Handler slot whose `!e` publishes the handler's effect.
+(struct (Slot !e) (run (fn (i64) i64 !e)))
+
+;; Effect-polymorphic dispatch; `!io` is declared for a caller's sake and no type names it.
+(def (fire !e) ((s (Slot !e)) (x i64)) -> i64 (!io !e)
+  (funcall (Slot-run s) x))
+
+;; Returns a closure over `fire`: neither it nor `fire` has an effect beyond `!e`.
+(def (bind-slot !e) ((s (Slot !e))) -> (fn (i64) i64 !e) (!io !e)
+  (lambda ((x i64)) -> i64 (fire s x)))
+
+;; `!io` comes from the type of `s` alone.
+(def relay ((s (Slot !io)) (x i64)) -> i64 !io
+  (fire s x))
+
+;; Declares what `relay` has.
+(def relay-twice ((s (Slot !io)) (x i64)) -> i64 !io
+  (relay s (relay s x)))
+
+;; A pure slot needs no capability, so neither does this function.
+(def calm ((s (Slot !pure)) (x i64)) -> i64
+  (funcall (Slot-run s) x))
+
+;; Logs and increments.
+(def tick ((x i64)) -> i64 !io
+  (progn (print-err "tick") (+ x 1)))
+
+;; Calls only the pure slot; the `!io` one is passed along.
+(def both ((l (Slot !io)) (q (Slot !pure)) (x i64)) -> i64 !io
+  (fire q x))
+
+;; Text, quoted data and locals that share a name with an effect or a function call nothing.
+(def named ((q (Slot !pure)) (x i64)) -> i64 !io
+  (let ((relay (len "relay !io")) (tick (len '(relay !io))))
+    (fire q (+ x (+ relay tick)))))
+
+;; Building a value that carries an effect does not run it.
+(def rebuild ((s (Slot !io))) -> (Slot !io) !io
+  (make-Slot (Slot-run s)))
+
+;; A trait method may declare more than one of its instances does.
+(trait (Step a) (step ((b a) (x i64)) -> i64 !io))
+(struct Bag (q (Slot !pure)) (l (Slot !io)))
+(impl (Step Bag) (def step ((b Bag) (x i64)) -> i64 !io (fire (Bag-q b) x)))
+
+;; Pure callers of the functions above.
+(def pure-caller ((l (Slot !io)) (q (Slot !pure))) -> (list i64)
+  (let ((_r (rebuild l)))
+    (list (both l q 1) (named q 1) (step (make-Bag q l) 4))))
+
+;; Expected: 7 from two ticks, 21 from the pure slot, 11 through the built closure, then the pure caller's results.
+(def main () -> (list i64) !io
+  (let ((quiet (make-Slot (lambda ((x i64)) -> i64 (* x 2)))))
+    (append (list (relay-twice (make-Slot tick) 5) (+ 1 (calm quiet 10)) (+ 1 (funcall (bind-slot quiet) 5)))
+      (pure-caller (make-Slot tick) quiet))))

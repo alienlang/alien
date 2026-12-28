@@ -13,20 +13,20 @@
       ((102 109 112 120) (xa-gtyp-eval-ho-bi-core hn argc args_orig arg_vals env state dyn))
       (else nil))))
 
-;; Checks that every callable member of `ft` (a single `fn` or a union of functions) has an effect allowed in `state`.
-(def- xa-gtyp-chk-fn-eff-list (hn ms state subst)
+;; Checks that every callable member of `ms` (the members of a union) has an effect allowed in `state`, noting each in `dyn`.
+(def- xa-gtyp-chk-fn-eff-list (hn ms state dyn)
   (if (null ms)
-    t
-    (let ((_ok (xa-gtyp-chk-fn-eff-val hn (car ms) state subst)))
-      (xa-gtyp-chk-fn-eff-list hn (cdr ms) state subst))))
+    dyn
+    (xa-gtyp-chk-fn-eff-list hn (cdr ms) state (xa-gtyp-chk-fn-eff-val hn (car ms) state dyn))))
 
-;; Checks that `ft` (a function type or closed union containing function types) only uses effects allowed in `state`.
-(def- xa-gtyp-chk-fn-eff-val (hn ft state subst)
-  (let ((d (xa-gtyp-deref ft subst)))
+;; Checks that `ft` (a function type or closed union containing function types) only uses effects allowed in `state`;
+;; returns `dyn` with them charged (`xa-gtyp-note-call-eff`).
+(def- xa-gtyp-chk-fn-eff-val (hn ft state dyn)
+  (let ((d (xa-gtyp-deref ft (car dyn))))
     (cond
-      ((xa-gtyp-tag-p d "fn") (xa-gtyp-chk-call-eff-allowed hn (xa-gtyp-fn-eff d) state))
-      ((xa-gtyp-or-p d) (xa-gtyp-chk-fn-eff-list hn (nth 1 d) state subst))
-      (t t))))
+      ((xa-gtyp-tag-p d "fn") (xa-gtyp-note-call-eff hn (xa-gtyp-fn-eff d) state dyn))
+      ((xa-gtyp-or-p d) (xa-gtyp-chk-fn-eff-list hn (nth 1 d) state dyn))
+      (t dyn))))
 
 ;; True when `d` is a pair tagged with string `tg` (`(and (pairp d) (equal (car d) tg))`).
 (def xa-gtyp-tag-p (d tg) (and (pairp d) (equal (car d) tg)))
@@ -655,8 +655,8 @@
              (t (xa-gtyp-fold-err "argument to map-fold" state (cat " expected map, got " (xa-gtyp-fmt-eval tm (car dyn0) nil))))))
          (ipr (xa-gtyp-fold-prep-init uacc (nth 1 arg_vals) lam-p dyn1a))
          (exps (list fexp uacc (if is-gmap (list "g" "map" (list uk uv)) nil)))
-         (dyn3 (xa-gtyp-ho-chk-args hn args_orig arg_vals exps env state (xa-gtyp-fold-work-charge (cdr ipr))))
-         (_efok (xa-gtyp-chk-fn-eff-val hn (xa-gtyp-deref (car arg_vals) (car dyn3)) state (car dyn3)))
+         (dyn2 (xa-gtyp-ho-chk-args hn args_orig arg_vals exps env state (xa-gtyp-fold-work-charge (cdr ipr))))
+         (dyn3 (xa-gtyp-chk-fn-eff-val hn (car arg_vals) state dyn2))
          (s3 (car dyn3)))
     (xa-gtyp-fold-finish hn (car args_orig) (car arg_vals) (car ipr) uacc uret
       (list (xa-gtyp-resolve-eval uk s3 nil) (xa-gtyp-resolve-eval uv s3 nil)) env state dyn3)))
@@ -726,7 +726,8 @@
          (xa-gtyp-eval-apply-like "apply" args_orig arg_vals env state dyn))))
     ((and (equal hn "spawn") (fx= argc 2) (pairp arg_vals)) (xa-gtyp-eval-apply-like "spawn" args_orig arg_vals env state dyn))
     ((and (equal hn "xa-try") (fx= argc 1))
-     (let* ((_tk (xa-gtyp-chk-xatry-thunk (car arg_vals) state (car dyn))) (dyn1 (xa-gtyp-chk-any-args hn arg_vals state dyn)))
+     (let* ((_tk (xa-gtyp-chk-xatry-thunk (car arg_vals) state (car dyn)))
+            (dyn1 (xa-gtyp-chk-fn-eff-val hn (car arg_vals) state (xa-gtyp-chk-any-args hn arg_vals state dyn))))
        (cons (xa-gtyp-xatry-ret (car arg_vals) state (car dyn1)) dyn1)))
     ((and (or (equal hn "pmap-vec") (equal hn "pmap")) (fx= argc 2))
      (let* ((ctor (if (equal hn "pmap-vec") "vec" "list")) (gid (cdr dyn))
@@ -1144,15 +1145,21 @@
          (iptypes (if (null fneff) iptypes0 (xa-gtyp-inst-eff-ptypes iptypes0 fneff nil))))
     (list tmap1 (cons (car dyn) (cdr fr)) iptypes0 iptypes)))
 
+;; `xa-gtyp-note-call-eff` of a call to the effect-polymorphic function `hn`, charging nothing when the call only builds
+;; or reads values (`xa-fncap-inert-p`), as a constructor or a function returning a closure does.
+(def- xa-gtyp-note-gen-eff (hn feff state dyn)
+  (let* ((dyn1 (xa-gtyp-note-call-eff hn feff state dyn)) (cx (if (eq dyn1 dyn) nil (xa-sb-get-val " ?capctx" (vec-ref state 3)))))
+    (if (and (not (null cx)) (xa-fncap-inert-p hn cx (vec-ref state 3))) dyn dyn1)))
+
 ;; Checks effect-polymorphic capability bounds and computes the resolved return `(ret . dyn)` of a generic call,
 ;; shared between `xa-gtyp-gen-union-eval` and `xa-gtyp-apcv-gen`.
-(def- xa-gtyp-apcv-gen-ret (hn rawps rawret fhit fneff tmap1 iptypes0 iptypes av grhit curfn st0 isinf grtbl state dyn2)
+(def- xa-gtyp-apcv-gen-ret (hn rawps rawret fhit fneff tmap1 iptypes0 iptypes av grhit curfn st0 isinf grtbl state dyn1)
   (let* ((emap (if (null fneff) nil
                  (xa-gtyp-bind-ret-only hn rawps fneff st0
-                   (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-pairs iptypes0 av nil nil) fneff (car dyn2) nil nil))))
-         (_effok (if (null fneff) t
-                   (xa-gtyp-chk-call-eff-allowed hn
-                     (xa-gtyp-eff-subst-one (xa-gtyp-fn-cap-eff hn st0) fneff emap 'subst nil) state))))
+                   (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-pairs iptypes0 av nil nil) fneff (car dyn1) nil nil))))
+         (dyn2 (if (null fneff) dyn1
+                 (xa-gtyp-note-gen-eff hn
+                   (xa-gtyp-eff-subst-one (xa-gtyp-fn-cap-eff hn st0) fneff emap 'subst nil) state dyn1))))
     (cond
       ((not (null rawret))
        (let* ((rtmap (xa-gtyp-call-ret-tmap hn rawret tmap1 iptypes av (car dyn2) grtbl state))

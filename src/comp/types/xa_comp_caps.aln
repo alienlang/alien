@@ -132,6 +132,15 @@
 (def- xa-fncap-st-evars ((st vec) evs) -> vec
   (if (null evs) st (vec-set st 12 (xa-fncap-union-caps evs (vec-ref st 12)))))
 
+;; Charges the call of a callback of effect `pe` (`("eff" mask evars)`): its capabilities, its effect variables, and, when
+;; it has any, `hasu` bit 64, which tells calling such a callback apart from only passing or returning it.
+(def- xa-fncap-st-invoke ((st vec) pe) -> vec
+  (let ((st1 (xa-fncap-st-evars (xa-fncap-st-mask st (nth 1 pe)) (nth 2 pe))))
+    (if (null (nth 2 pe)) st1 (xa-fncap-st-uniq-bit st1 64))))
+
+;; Marks a call through a value of unknown origin: untracked indirection that also runs a callback (`hasu` bit 64).
+(def- xa-fncap-st-dcall ((st vec)) -> vec (xa-fncap-st-uniq-bit (xa-fncap-st-ind st) 64))
+
 ;; Records a typed-effect call-site argument entry in slot 11 (`targs`) of the capability scan state.
 (def- xa-fncap-st-targ ((st vec) item) -> vec
   (vec-set st 11 (cons item (vec-ref st 11))))
@@ -682,7 +691,7 @@
             (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8))))
        (cons st2 (xa-push-exprs-with nbnd sr (nth 4 lh)))))
     ((and (symbolp targ) (string-eq-at (str targ) 0 "__df_")) (cons st sr))
-    (t (cons (xa-fncap-st-ind st) (cons (cons targ nbd) sr)))))
+    (t (cons (xa-fncap-st-dcall st) (cons (cons targ nbd) sr)))))
 
 ;; Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`, `unwind-protect`)
 ;; for caps, indirection, and worker purity.
@@ -699,13 +708,13 @@
                 (p0 (xa-fncap-scan-up-arg (car args) bnd nbd st0 sr0))
                 (p1 (xa-fncap-scan-up-arg (nth 1 args) bnd nbd (car p0) (cdr p0))))
            (xa-fncap-scan-loop (cdr p1) funs (car p1) effctx))
-         (xa-fncap-scan-loop (xa-push-exprs-with nbd rem args) funs (xa-fncap-st-ind st0) effctx)))
+         (xa-fncap-scan-loop (xa-push-exprs-with nbd rem args) funs (xa-fncap-st-dcall st0) effctx)))
       ((equal kind 10)
        (if (pairp (cdr args))
          (let* ((sr0 (cons (cons (car args) nbd) (xa-push-exprs-with nbd rem (cdr (cdr args)))))
                 (p1 (xa-fncap-scan-up-arg (nth 1 args) bnd nbd st0 sr0)))
            (xa-fncap-scan-loop (cdr p1) funs (car p1) effctx))
-         (xa-fncap-scan-loop (xa-push-exprs-with nbd rem args) funs (xa-fncap-st-ind st0) effctx)))
+         (xa-fncap-scan-loop (xa-push-exprs-with nbd rem args) funs (xa-fncap-st-dcall st0) effctx)))
       ((equal kind 7)
        (let ((a0 (car args)))
          (if (and (null (cdr args)) (pairp a0) (symbolp (car a0)) (equal (str (car a0)) "__xa_par_vec"))
@@ -731,7 +740,7 @@
            ((and (symbolp targ) (not (null (xa-fncap-bnd-peff (str targ) bnd))))
             (let* ((pe (xa-fncap-bnd-peff (str targ) bnd))
                    (_evok (xa-fncap-chk-evars-decl (nth 2 pe) (vec-ref effctx 2) (vec-ref effctx 1) (cat "calling " (str targ)))))
-              (xa-fncap-scan-loop sr funs (xa-fncap-st-evars (xa-fncap-st-mask st0 (nth 1 pe)) (nth 2 pe)) effctx)))
+              (xa-fncap-scan-loop sr funs (xa-fncap-st-invoke st0 pe) effctx)))
            ((and (symbolp targ) (null (xa-sb-has-p (str targ) bnd)))
             (let ((tn (str targ)))
               (if (xa-sb-has-p tn funs)
@@ -748,12 +757,12 @@
                      (if (equal thk 2)
                        (error "Capability error: indirect pmap call cannot verify worker purity")
                        (let* ((st1 (xa-fncap-st-cap st0 rc))
-                              (st2 (if (or ext-p (not (null thk))) (xa-fncap-st-ind st1) st1)))
+                              (st2 (if (or ext-p (not (null thk))) (xa-fncap-st-dcall st1) st1)))
                          (xa-fncap-scan-loop sr funs st2 effctx))))
                     ((or (equal thk 4) (equal thk 5) (equal thk 6) (equal thk 7))
                      (error (cat "Capability error: " (cat tn " cannot be used as first-class value (worker purity requires direct call)"))))
                     ((or (not (null thk)) (null (xa-builtin-info tn)))
-                     (xa-fncap-scan-loop sr funs (xa-fncap-st-ind (xa-fncap-mark-otel-name st0 tn)) effctx))
+                     (xa-fncap-scan-loop sr funs (xa-fncap-st-dcall (xa-fncap-mark-otel-name st0 tn)) effctx))
                     (t (xa-fncap-scan-loop sr funs st0 effctx)))))))
            ((xa-fncap-is-inline-lam-p targ)
             (let* ((lh (xa-parse-lambda-hdr (cdr targ)))
@@ -768,8 +777,8 @@
            (t
             (xa-fncap-scan-loop (cons (cons targ nbd) sr) funs
               (if (and (equal kind 3) (null (vec-ref effctx 3)) (xa-fncap-eff-tracked-ctx-p targ bnd effctx))
-                (xa-fncap-st-ind-tracked st0)
-                (xa-fncap-st-ind st0))
+                (xa-fncap-st-uniq-bit (xa-fncap-st-ind-tracked st0) 64)
+                (xa-fncap-st-dcall st0))
               effctx))))))))
 
 ;; Checks direct call arguments against a callee's effect-annotated parameters, expanding an inline
@@ -1071,10 +1080,10 @@
               (cond
                 ((and (pairp bv) (equal (car bv) "eff") (null (xa-nth-safe 3 bv)))
                  (let* ((_evok (xa-fncap-chk-evars-decl (nth 2 bv) (vec-ref effctx 2) (vec-ref effctx 1) (cat "calling " hn)))
-                        (st1 (xa-fncap-st-evars (xa-fncap-st-mask st (nth 1 bv)) (nth 2 bv))))
+                        (st1 (xa-fncap-st-invoke st bv)))
                    (xa-fncap-scan-loop s1 funs st1 effctx)))
                 ((eq bv 'local-lam) (xa-fncap-scan-loop s1 funs st effctx))
-                (t (xa-fncap-scan-loop s1 funs (xa-fncap-st-ind st) effctx)))))
+                (t (xa-fncap-scan-loop s1 funs (xa-fncap-st-dcall st) effctx)))))
            ;; Lowering resolves an `extern-c` binding before any builtin it shadows (`print`, `xa-try`, `fx+`): its call
            ;; is a foreign call, `!ffi` with plain arguments, never the builtin's capability or higher-order rule.
            ((xa-extern-c-p hn stypes) (xa-fncap-scan-loop s1 funs (xa-fncap-st-cap st "ffi") effctx))
@@ -1092,7 +1101,7 @@
                        (xa-fncap-scan-loop s1 funs st1 effctx)
                        (let ((pr (xa-fncap-scan-eff-args hn args 0 eps abnd funs stypes (vec-ref effctx 3) st1 rem)))
                          (xa-fncap-scan-loop (cdr pr) funs (car pr) effctx))))
-                   (xa-fncap-scan-loop s1 funs (xa-fncap-st-ind st) effctx)))
+                   (xa-fncap-scan-loop s1 funs (xa-fncap-st-dcall st) effctx)))
                 ;; Both capability and higher-order tables require at least four bytes. Resolve
                 ;; all shadowing first, and keep `not` on the effect-tracked test path.
                 ((and (fx< (len hn) 4) (not (equal hn "not")))
@@ -1413,7 +1422,7 @@
         (t
          (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
-             (xa-fncap-scan-loop (xa-push-exprs-with bnd rem expr) funs (xa-fncap-st-ind st) effctx)
+             (xa-fncap-scan-loop (xa-push-exprs-with bnd rem expr) funs (xa-fncap-st-dcall st) effctx)
              (case hd
                (quote
                 (let ((st1 (if (and (pairp args) (symbolp (car args)) (not (null (car args))))
@@ -1536,7 +1545,7 @@
         nwork
         funs
         (fxor (vec-ref lst 0) caps)
-        (or ind (vec-ref lst 3))
+        (xa-fncap-ind-join ind (vec-ref lst 3))
         (or effesc (vec-ref lst 4))
         (xa-fncap-union-caps (vec-ref lst 2) callist)
         (xa-fncap-union-caps (vec-ref lst 5) escfns)
@@ -1564,7 +1573,7 @@
             ntodo
             funs
             effctx
-            (or ind (nth 1 lr))
+            (xa-fncap-ind-join ind (nth 1 lr))
             (or effesc (nth 2 lr))
             (xa-fncap-union-caps (nth 4 lr) escfns)
             (xa-fncap-union-caps (nth 5 lr) pmapfns)
@@ -1585,7 +1594,7 @@
                  (list nil nil nil 0 nil nil nil nil nil)
                  (xa-fncap-analyze-targs-loop (nth 9 r0) funs effctx nil nil nil nil nil nil 0 nil nil)))
            (atargs (nth 4 tr))
-           (r (list (nth 0 r0) (or (nth 1 r0) (nth 0 tr)) (or (nth 2 r0) (nth 5 tr)) (nth 3 r0)
+           (r (list (nth 0 r0) (xa-fncap-ind-join (nth 1 r0) (nth 0 tr)) (or (nth 2 r0) (nth 5 tr)) (nth 3 r0)
                     (xa-fncap-union-caps (nth 6 tr) (nth 4 r0)) (xa-fncap-union-caps (nth 1 tr) (nth 5 r0))
                     (xa-append-fast (nth 2 tr) (nth 6 r0)) (xa-fncap-union-caps (nth 7 tr) (nth 7 r0))
                     (fxor (nth 8 r0) (nth 3 tr)) atargs (nth 10 r0))))
@@ -1593,7 +1602,7 @@
         (cdr lams)
         funs
         (fxor (nth 0 r) caps)
-        (or ind (nth 1 r))
+        (xa-fncap-ind-join ind (nth 1 r))
         (xa-fncap-union-caps (nth 3 r) callist)
         (xa-fncap-union-caps (nth 4 r) escfns)
         (xa-fncap-union-caps (nth 5 r) pmapfns)
@@ -1622,7 +1631,7 @@
       (xa-fncap-collect-plams-loop
         (nth 5 pr)
         funs
-        (or ind (nth 1 pr))
+        (xa-fncap-ind-join ind (nth 1 pr))
         (xa-fncap-union-caps (nth 4 pr) pmapfns)
         (xa-append-fast (nth 7 pr) pelams)
         (fxor hasu (nth 6 pr))
@@ -1645,13 +1654,13 @@
     (xa-push-exprs-with bnd nil exprs)
     (xa-fncap-push-body-loop bnd (xa-fncap-noret bnd effctx) exprs nil)))
 
-;; Scans an expression list and all nested escaping/worker/typed-effect lambdas into an 11-slot function capability summary record.
+;; Scans an expression list and all nested escaping/worker/typed-effect lambdas into a 12-slot function capability summary record.
 (def xa-fncap-scan-exprs (exprs bnd0 funs globs (effctx vec))
   (let (((st0 vec) (xa-fncap-scan-loop (xa-fncap-push-body bnd0 exprs effctx) funs (xa-fncap-st-new 0) effctx)))
     (if (and (null (vec-ref st0 6)) (null (vec-ref st0 8)) (null (vec-ref st0 11)))
       (let* ((prop0 (xa-fncap-union-caps (xa-trdyn-drop-thunks (vec-ref st0 5) nil) (vec-ref st0 2)))
              (own-ind (xa-fncap-ind-join (vec-ref st0 3) (if (xa-fncap-has-unknown-ext-p prop0 funs globs) t nil))))
-        (list (vec-ref st0 0) own-ind prop0 (vec-ref st0 4) (vec-ref st0 5) nil (vec-ref st0 7) nil (vec-ref st0 9) (vec-ref st0 10) nil))
+        (list (vec-ref st0 0) own-ind prop0 (vec-ref st0 4) (vec-ref st0 5) nil (vec-ref st0 7) nil (vec-ref st0 9) (vec-ref st0 10) nil (xa-fncap-own-calls st0)))
       (let* ((tr (xa-fncap-analyze-targs-loop (vec-ref st0 11) funs effctx nil nil nil nil nil nil 0 nil nil))
              (all-elam-raw (xa-append-fast (nth 8 tr) (vec-ref st0 6)))
              (er (xa-fncap-analyze-lams all-elam-raw funs 0 nil nil nil nil nil 0 nil effctx nil))
@@ -1670,7 +1679,7 @@
              (caps0 (fxor (xa-fncap-escbis-mask (nth 7 tr) (vec-ref effctx 0) 0) (fxor (nth 0 er) (vec-ref st0 0))))
              (all-pfns (xa-fncap-union-caps (nth 1 tr) (xa-fncap-union-caps (nth 1 pr) (xa-fncap-union-caps (nth 4 er) (vec-ref st0 7)))))
              (hasu (fxor (vec-ref st0 10) (fxor (nth 6 er) (fxor (nth 3 tr) (nth 3 pr))))))
-        (list caps0 own-ind prop0 all-effesc all-escfns (nth 7 er) all-pfns (nth 2 pr) all-escbis hasu all-targs)))))
+        (list caps0 own-ind prop0 all-effesc all-escfns (nth 7 er) all-pfns (nth 2 pr) all-escbis hasu all-targs (xa-fncap-own-calls st0))))))
 
 ;; Collects every effect variable a raw type expression mentions, so an escaping effect-polymorphic value
 ;; is allowed exactly when the function's declared return type publishes that effect to its caller.
@@ -1761,8 +1770,7 @@
              (cspec (xa-sb-get-val fn fncaps))
              (dcaps (if (null cspec) nil (car cspec)))
              (rec1 (if (xa-str-in-list-p "dyn" dcaps)
-                     (let ((c1 (fxor 256 (nth 0 rec))))
-                       (list c1 (nth 1 rec) (nth 2 rec) (nth 3 rec) (nth 4 rec) (nth 5 rec) (nth 6 rec) (nth 7 rec) (nth 8 rec) (nth 9 rec) (nth 10 rec)))
+                     (cons (fxor 256 (car rec)) (cdr rec))
                      rec)))
         (cons rec1 (not (null (cdr (cdr (cdr (cdr frec)))))))))))
 
@@ -2041,16 +2049,104 @@
                (ncaps0 (xa-fncap-merge-deps (nth 2 rec) info globs ocaps))
                (ncaps (xa-fncap-merge-targs (nth 10 rec) fncaps info globs stypes ncaps0)))
           (if (not (equal ncaps ocaps))
-            (let ((nrec (list ncaps (nth 1 rec) (nth 2 rec) (nth 3 rec) (nth 4 rec) (nth 5 rec) (nth 6 rec) (nth 7 rec) (nth 8 rec) (nth 9 rec) (nth 10 rec))))
-              (xa-fncap-fp-step (cdr names) fncaps (xa-sb-put fn nrec info) globs stypes t))
+            (xa-fncap-fp-step (cdr names) fncaps (xa-sb-put fn (cons ncaps (cdr rec)) info) globs stypes t)
             (xa-fncap-fp-step (cdr names) fncaps info globs stypes changed)))))))
 
-;; Iterates `xa-fncap-fp-step` to a least fixpoint computing transitive capability masks across the call graph.
-(def xa-fncap-fp-loop (names fncaps info globs stypes)
+;; Pushes the callee of every typed-effect argument in `targs` onto `stk`.
+(def- xa-fncap-push-targ-callees (targs stk)
+  (if (null targs) stk (xa-fncap-push-targ-callees (cdr targs) (cons (car (car targs)) stk))))
+
+;; Summary slot 11: `'runs` when the scanned body itself calls through a value or an effect-typed callback (`hasu` bit
+;; 64), else the functions it calls. A closure it only builds is left out: calling one later is a call through a value.
+(def- xa-fncap-own-calls ((st vec))
+  (if (fx= (fxand (vec-ref st 10) 64) 0) (xa-fncap-push-targ-callees (vec-ref st 11) (vec-ref st 2)) 'runs))
+
+;; True when function `c`, not defined in this module, may run a callback: it declares an effect variable. An interface says
+;; nothing about a body, so a sibling's constructor or builder counts too.
+(def- xa-fncap-ext-runs-p (c stypes)
+  (xa-sb-has-p (cat " ?fneffdecl:" c) stypes))
+
+;; Adds the calls `cs` of `fn` to `acc`, `(callers-of . seeds)`; one that may run a callback elsewhere seeds `fn`.
+(def- xa-fncap-runs-add (fn cs info stypes acc)
+  (if (null cs)
+    acc
+    (let* ((c (car cs)) (m (car acc)))
+      (xa-fncap-runs-add fn (cdr cs) info stypes
+        (cond
+          ((xa-sb-has-p c info) (cons (xa-sb-put c (cons fn (xa-sb-get-val c m)) m) (cdr acc)))
+          ((xa-fncap-ext-runs-p c stypes) (cons m (cons fn (cdr acc))))
+          (t acc))))))
+
+;; `(callers-of . seeds)` of `names`: the reversed call graph and the functions that run a callback themselves.
+(def- xa-fncap-runs-graph (names info stypes acc)
   (if (null names)
+    acc
+    (let* ((fn (car names)) (rec (xa-sb-get-val fn info)) (cs (if (null rec) nil (nth 11 rec))))
+      (xa-fncap-runs-graph (cdr names) info stypes
+        (if (eq cs 'runs) (cons (car acc) (cons fn (cdr acc))) (xa-fncap-runs-add fn cs info stypes acc))))))
+
+;; Set of the functions in `names` whose call may run a callback or call through a value, itself or in a function it
+;; calls; nil for a module without effect variables. One walk of the reversed call graph.
+(def xa-fncap-runs-set (names info stypes)
+  (if (null (xa-sb-has-p " ?has_fneffdecl" stypes))
+    nil
+    (let ((g (xa-fncap-runs-graph names info stypes (cons nil nil))))
+      (xa-gtyp-rev-reach (cdr g) (if (null (car g)) (map) (car g)) (map)))))
+
+;; True when a call of effect-polymorphic `hn` of this module only builds or reads values: its `!e` then names what the
+;; result carries, not what the call does (a constructor, or a function returning a closure). `cx` is the capability context.
+(def xa-fncap-inert-p (hn cx stypes)
+  (if (xa-sb-has-p hn (at cx 12)) (null (xa-sb-has-p hn (at cx 13))) (null (xa-fncap-ext-runs-p hn stypes))))
+
+;; Pushes onto `acc` every function whose mask the summary of a function with typed-effect arguments `targs` reads.
+(def- xa-fncap-targ-deps (targs acc)
+  (if (null targs)
+    acc
+    (let* ((ta (car targs)) (k (nth 3 ta)) (av (nth 4 ta)) (acc1 (cons (car ta) acc)))
+      (cond
+        ((eq k 'fn) (xa-fncap-targ-deps (cdr targs) (cons av acc1)))
+        ((eq k 'lamrec)
+         (xa-fncap-targ-deps (xa-append-fast (nth 9 av) (cdr targs)) (xa-append-fast (nth 3 av) (xa-append-fast (nth 4 av) acc1))))
+        (t (xa-fncap-targ-deps (cdr targs) acc1))))))
+
+;; Adds `fn` to the readers `m` of each function in `deps`.
+(def- xa-fncap-readers-add (fn deps m)
+  (if (null deps) m (xa-fncap-readers-add fn (cdr deps) (xa-sb-put (car deps) (cons fn (xa-sb-get-val (car deps) m)) m))))
+
+;; Map from each function to the functions of `names` whose summaries read its mask.
+(def- xa-fncap-readers (names info m)
+  (if (null names)
+    m
+    (let ((rec (xa-sb-get-val (car names) info)))
+      (xa-fncap-readers (cdr names) info
+        (if (null rec) m (xa-fncap-readers-add (car names) (xa-fncap-targ-deps (nth 10 rec) (nth 2 rec)) m))))))
+
+;; Pushes each function of `fns` not already waiting in `inq` onto `stk`; returns `(stk . inq)`.
+(def- xa-fncap-enqueue (fns stk inq)
+  (cond
+    ((null fns) (cons stk inq))
+    ((xa-sb-has-p (car fns) inq) (xa-fncap-enqueue (cdr fns) stk inq))
+    (t (xa-fncap-enqueue (cdr fns) (cons (car fns) stk) (xa-sb-put (car fns) t inq)))))
+
+;; Finishes the capability fixpoint from the worklist `q` (`xa-fncap-enqueue`): a function is summed up again only when
+;; a mask it reads grew, so the work is linear in the call graph in any source order.
+(def- xa-fncap-fp-work (q readers fncaps info globs stypes)
+  (if (null (car q))
     info
-    (let ((st (xa-fncap-fp-step names fncaps info globs stypes nil)))
-      (if (car st) (xa-fncap-fp-loop names fncaps (cdr st) globs stypes) (cdr st)))))
+    (let* ((fn (car (car q))) (rest (cdr (car q))) (inq (del (cdr q) fn))
+           (st (xa-fncap-fp-step (list fn) fncaps info globs stypes nil)))
+      (xa-fncap-fp-work (if (car st) (xa-fncap-enqueue (xa-sb-get-val fn readers) rest inq) (cons rest inq))
+        readers fncaps (cdr st) globs stypes))))
+
+;; Computes transitive capability masks across the call graph as a least fixpoint: up to `left` sweeps of
+;; `xa-fncap-fp-step` in alternating direction, which settle most modules, then a worklist (`xa-fncap-fp-work`).
+(def xa-fncap-fp-loop (names fncaps info globs stypes left)
+  (cond
+    ((null names) info)
+    ((fx<= left 0) (xa-fncap-fp-work (xa-fncap-enqueue names nil (map)) (xa-fncap-readers names info nil) fncaps info globs stypes))
+    (t
+     (let ((st (xa-fncap-fp-step names fncaps info globs stypes nil)))
+       (if (car st) (xa-fncap-fp-loop (reverse names) fncaps (cdr st) globs stypes (fx- left 1)) (cdr st))))))
 
 ;; Verifies every capability declared on a function (other than `!dyn`) is permitted by the module's `--caps` allowlist.
 (def- xa-fncap-chk-decl-allowed (fn dcaps allowed)

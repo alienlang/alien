@@ -68,8 +68,10 @@
          (std-roots (xa-append-fast ent-roots (xa-append-fast cb-roots (xa-append-fast exp-roots std-roots0))))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
          (mod1o (xa-otel-frontend-stage mod1u nil nil))
-         (mod1s (xa-air-shake-mod-u mod1o shk std-roots has-user-std mod-info))
-         (_dead (xa-air-check-dropped-user-fns-u mod1o mod1s (xa-air-shake-info-exp mod-info)))
+         (mod1k (xa-air-shake-mod-u mod1o shk std-roots has-user-std mod-info))
+         (has-exp (xa-air-shake-info-exp mod-info))
+         (dchg (xa-air-check-dropped-user-fns-u mod1o mod1k has-exp))
+         (mod1s (if has-exp mod1k (xa-fncap-ctx-whole mod1k dchg)))
          (mod1c0 (xa-check-caps-mod
                    (if (or (null shk) (null (xa-cmod-caps mod1s)))
                      mod1s

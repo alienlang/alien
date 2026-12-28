@@ -2,12 +2,13 @@
 ;; Live gate for separately compiled `.xao` units: a generated generic ADT constructor, proven by its producer's
 ;; interface stub, may be instantiated at an effect-claiming type by a sibling, while a user function or an override with
 ;; the same name and signature still fails closed; a `match` binder takes the field type the ADT declares; newtypes and
-;; helper-only types reach a sibling's macro prelude; and a packed-vector struct field needs no Wave-T21 marker.
+;; helper-only types reach a sibling's macro prelude; a packed-vector struct field needs no Wave-T21 marker; and a sibling
+;; that takes an effect-carrying value counts at its declared effect, in a fresh cache and in one from before an edit.
 
 ;; Case table: a name, the units of one program (`main` in the last) and the expected output: `=V` is a whole output
 ;; line, anything else a substring of a failed link.
 (def- xc-cases () -> (list (list any))
-  (append (xc-ctor-cases) (append (xc-user-cases) (append (xc-match-cases) (xc-prelude-cases)))))
+  (append (xc-ctor-cases) (append (xc-user-cases) (append (xc-match-cases) (append (xc-prelude-cases) (append (xc-store-cases) (append (xc-shadow-cases) (xc-escape-cases))))))))
 
 ;; Producer module `rr` of the constructor cases; `extra` adds definitions to its body.
 (def- xc-rr ((extra str)) -> str
@@ -130,7 +131,7 @@
   (def (A-B-c !e) ((x (Ambig !e))) -> (fn () i64 !pure) (lambda () -> i64 0)))\n"
           "(import am :as am)
 (def escape ((x (am/Ambig !io))) -> i64 (match x ((am/A-B f) (funcall f)) ((am/A f) (funcall f))))
-(def main () -> i64 !io (escape (am/A-B (lambda () -> i64 !io (progn (print \"x\") 1)))))\n")
+(def main () -> i64 !io (escape (am/A-B (lambda () -> i64 (progn (print \"x\") 1)))))\n")
         "Capability error in escape: calling funcall requires effect !io")
       ;; Non-generic ADT with generic accessor override shadowing `Widget`: `w` stays `Widget`, not `any`.
       (list "binder-nongeneric-widget"
@@ -188,6 +189,112 @@
 (def main () -> i64 (g (pv/make-p (i64-vec-make 2 0) (list 40))))\n")
       "=42")))
 
+;; An interface says nothing about a body, so whatever takes a sibling's effect-carrying value counts at its declared
+;; effect even if it only stores it: the generated constructor and updater, a helper returning a closure or calling
+;; another builder, with and without a macro in the unit. A pure caller is refused, one that declares the effect prints
+;; what a whole-program build does, and a pure instance needs no declaration.
+(def- xc-store-cases () -> (list (list any))
+  (let* ((defs "(struct (Slot !e) (run (fn (i64) i64 !e)) (tag i64))
+(def (fire !e) ((s (Slot !e)) (x i64)) -> i64 !e (funcall (Slot-run s) x))
+(def (delay !e) ((s (Slot !e))) -> (Slot !e) !e (make-Slot (lambda ((y i64)) -> i64 (fire s y)) (+ (Slot-tag s) 1)))
+(def (twice !e) ((s (Slot !e))) -> (Slot !e) !e (let ((d (delay s))) (cond ((> (Slot-tag d) 5) d) (t (delay d)))))\n")
+         (a (cat "(module aa (export Slot make-Slot Slot-run Slot-tag Slot-with-tag fire delay twice)\n" defs ")\n"))
+         (use (lambda ((pre str) (build str) (caps str)) -> str
+                (cat "(import aa :as aa)\n" pre "(def built ((s (aa/Slot !io))) -> (aa/Slot !io) !io " build ")
+(def look ((s (aa/Slot !io))) -> i64 " caps " (aa/Slot-tag (built s)))
+(def main () -> i64 !io (look (aa/make-Slot (lambda ((x i64)) -> i64 (progn (print x) x)) 3)))\n")))
+         (undecl "Capability error in look: requires !io")
+         (mk "(def (mk !e) ((s (aa/Slot !e))) -> (aa/Slot !e) !e (aa/make-Slot (aa/Slot-run s) 9))\n")
+         (mac (cat "(defmacro one () 1)\n" a)))
+    (list
+      (list "store-ctor" (list a (funcall use "" "(aa/make-Slot (aa/Slot-run s) 7)" "!io")) "=7")
+      (list "store-ctor-undeclared" (list a (funcall use "" "(aa/make-Slot (aa/Slot-run s) 7)" "")) undecl)
+      (list "store-updater" (list a (funcall use "" "(aa/Slot-with-tag s 8)" "!io")) "=8")
+      (list "store-updater-undeclared" (list a (funcall use "" "(aa/Slot-with-tag s 8)" "")) undecl)
+      (list "store-helper" (list a (funcall use "" "(aa/delay s)" "!io")) "=4")
+      (list "store-helper-undeclared" (list a (funcall use "" "(aa/delay s)" "")) undecl)
+      (list "store-helper-chain" (list a (funcall use "" "(aa/twice s)" "!io")) "=5")
+      (list "store-local-helper" (list a (funcall use mk "(mk s)" "!io")) "=9")
+      (list "store-local-helper-undeclared" (list a (funcall use mk "(mk s)" "")) undecl)
+      (list "store-macro-unit" (list mac (funcall use "" "(aa/twice s)" "!io")) "=5")
+      (list "store-macro-unit-undeclared" (list mac (funcall use "" "(aa/twice s)" "")) undecl)
+      (list "store-read-only" (list a (funcall use "" "s" "")) "=3")
+      (list "store-then-run"
+        (list a "(import aa :as aa)
+(def main () -> i64 (aa/fire (aa/twice (aa/make-Slot (lambda ((x i64)) -> i64 (* x 2)) 1)) 21))\n") "=42"))))
+
+;; Three units: the first defines `f`, which runs the callback of the value it takes and has the name of a builtin, the
+;; second wraps it as `hop`, and in the third `quiet`, which has the capabilities `caps`, calls `hop` through `step`.
+;; `mod` puts the first two in modules the later ones import by name alone; otherwise all share the global scope.
+(def- xc-shadow-units ((f str) (mod bool) (caps str)) -> (list str)
+  (let* ((run (cat "(struct (Slot !e) (run (fn (i64) i64 !e)))
+(def (" f " !e) ((s (Slot !e))) -> i64 !e (funcall (Slot-run s) 7))\n"))
+         (hop (cat "(def (hop !e) ((s (Slot !e))) -> i64 !e (" f " s))\n"))
+         (use (cat "(def step ((s (Slot !io))) -> i64 !io (hop s))
+(def quiet ((s (Slot !io))) -> i64 " caps " (step s))
+(def main () -> i64 !io (quiet (make-Slot (lambda ((x i64)) -> i64 (progn (print-err \"\") x)))))\n")))
+    (if mod
+      (list (cat "(module mm (export Slot make-Slot Slot-run " f ")\n" run ")\n") (cat "(module aa (export hop)\n(import mm)\n" hop ")\n")
+        (cat "(import mm)\n(import aa)\n" use))
+      (list run hop use))))
+
+;; A wrapper of a sibling's function is charged like that function even when a builtin that runs nothing has its name.
+(def- xc-shadow-cases () -> (list (list any))
+  (let ((undecl "Capability error in quiet: requires !io"))
+    (list
+      (list "shadow-import-list" (xc-shadow-units "list" t "") undecl)
+      (list "shadow-import-list-declared" (xc-shadow-units "list" t "!io") "=7\n")
+      (list "shadow-import-read-file" (xc-shadow-units "read-file" t "") undecl)
+      (list "shadow-sibling-get" (xc-shadow-units "get" nil "") undecl)
+      (list "shadow-sibling-get-declared" (xc-shadow-units "get" nil "!io") "=7\n")
+      (list "shadow-sibling-len" (xc-shadow-units "len" nil "") undecl)
+      (list "shadow-sibling-reverse" (xc-shadow-units "reverse" nil "") undecl)
+      (list "shadow-sibling-car" (xc-shadow-units "car" nil "") undecl))))
+
+;; Two units: a builder `mk` with the given body, and a caller `quiet` of it through `step`, with the capabilities `caps`.
+(def- xc-edit-units ((body str) (caps str)) -> (list str)
+  (list (cat "(struct (Slot !e) (run (fn (i64) i64 !e)) (tag i64))
+(def (mk !e) ((s (Slot !e))) -> i64 !e " body ")\n")
+    (cat "(def step ((s (Slot !io))) -> i64 !io (mk s))
+(def quiet ((s (Slot !io))) -> i64 " caps " (step s))
+(def main () -> i64 !io (quiet (make-Slot (lambda ((x i64)) -> i64 (progn (print-err \"\") x)) 3)))\n")))
+
+;; Links that share one cache directory, in order. An edit of `mk`'s body keeps its cached interface, so that interface
+;; must not say whether `mk` only stores its argument: a pure caller is refused before and after the edit.
+(def- xc-edit-steps () -> (list (list any))
+  (let ((store "(Slot-tag s)") (run "(funcall (Slot-run s) 7)") (undecl "Capability error in quiet: requires !io"))
+    (list
+      (list "edit-store-declared" (xc-edit-units store "!io") "=3")
+      (list "edit-store" (xc-edit-units store "") undecl)
+      (list "edit-run" (xc-edit-units run "") undecl)
+      (list "edit-run-declared" (xc-edit-units run "!io") "=7\n"))))
+
+;; A unit that lets a closure escape whose effect only a type names, linked with one that calls an unknown closure without
+;; declaring anything: the object file must record the escape (each pure twin links). `tell` must also reach a caller in
+;; another unit.
+(def- xc-escape-cases () -> (list (list any))
+  (let* ((slot "(module mm (export Slot make-Slot Slot-run fire)
+  (struct (Slot !e) (run (fn (i64) i64 !e)))
+  (def (fire !e) ((s (Slot !e)) (x i64)) -> i64 !e (funcall (Slot-run s) x)))\n")
+         (hand (lambda ((eff str) (caps str) (hcaps str)) -> str
+                 (cat "(module aa (export tell hand)
+  (import mm :as mm)
+  (def tell ((s (mm/Slot " eff ")) (x i64)) -> i64 " caps " (mm/fire s x))
+  (def hand ((s (mm/Slot " eff "))) -> any " hcaps " (lambda ((x i64)) -> i64 (tell s x))))\n")))
+         (io (funcall hand "!io" "!io" "(!io !dyn)"))
+         (use "(import aa :as aa)
+(def call-it ((f any)) -> i64 (funcall f 41))
+(def main () -> i64 (call-it (lambda ((x i64)) -> i64 (+ x 1))))\n")
+         (caller (lambda ((caps str)) -> str
+                   (cat "(import mm :as mm)\n(import aa :as aa)
+(def quiet ((s (mm/Slot !io))) -> i64 " caps " (aa/tell s 42))
+(def main () -> i64 !io (quiet (mm/make-Slot (lambda ((x i64)) -> i64 (progn (print-err \"\") x)))))\n"))))
+    (list
+      (list "escape-charged" (list slot io use) "cannot link pure dynamic closure call with escaping effectful closure")
+      (list "escape-pure" (list slot (funcall hand "!pure" "" "") use) "=42")
+      (list "caller-charged" (list slot io (funcall caller "")) "requires !io")
+      (list "caller-declared" (list slot io (funcall caller "!io")) "=42\n"))))
+
 ;; stdout plus stderr of one subprocess run, with its exit status first.
 (def- xc-run ((argv (list str))) -> (pair i64 str) !exec
   (let ((r (sys-exec argv "")))
@@ -201,7 +308,8 @@
       (write-file p (car us))
       (xc-units (cdr us) d (fx+ i 1) (cat acc p "\n")))))
 
-;; Links the case's units in `d`, `o2` picking the tier, and returns nil or a failure label.
+;; Links the case's units in `d`, `o2` picking the tier, and returns nil or a failure label. A second call with the same
+;; `d` reuses its cache.
 (def- xc-case ((c (list any)) (d str) (o2 bool)) -> (? str) (!fs !exec)
   (let* ((exp (nth 2 c))
          (exe (cat d "/out"))
@@ -227,10 +335,18 @@
            (acc1 (if a (cons a acc) acc)))
       (xc-all (cdr cs) dir (fx+ i 1) (if b (cons b acc1) acc1)))))
 
+;; Failure labels of the links `cs`, all in the directory `d`.
+(def- xc-warm ((cs (list (list any))) (d str) (o2 bool) (acc (list str))) -> (list str) (!fs !exec)
+  (if (null cs)
+    (reverse acc)
+    (let ((a (xc-case (car cs) d o2)))
+      (xc-warm (cdr cs) d o2 (if a (cons a acc) acc)))))
+
 ;; Runs every case in a private scratch directory and returns `(all-passed failures)`.
 (def main () -> (list any) (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien_t21_xao_ctor_proof_" (str (sys-time-ns))))
          (_d (sys-mkdir dir))
-         (fails (xc-all (xc-cases) dir 0 nil))
+         (fails (append (xc-all (xc-cases) dir 0 nil)
+                  (append (xc-warm (xc-edit-steps) (cat dir "/w1") nil nil) (xc-warm (xc-edit-steps) (cat dir "/w2") t nil))))
          (_x (sys-exec (list "/bin/rm" "-rf" "--" dir) "")))
     (list (null fails) fails)))
