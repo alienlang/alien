@@ -425,73 +425,55 @@
                       (emit-unpack-pairs b11 its))))
                 nil)))))))
 
-  ;; Try emitting `SFor vn n body` as a 256-bit YMM paired-accumulator GEMV loop or hoisted-pointer `TF32x4` dot loop; Emit hoisted-pointer 256-bit YMM (`32B`) zero-fill or disjoint region copy for single-store `SFor vn n` loops.
+  ;; Emit the shared 256-bit store loop for disjoint copies and zero fills.
+  (def- emit-copy-span ((b enc/X64Buf) (dst-reg i64) (dst-off i64) (nf i64) (copy-p bool)) -> enc/X64Buf
+    (let* ((rdx (ops/SCR-G2)) (rax (ops/SCR-G0)) (rdi (enc/RDI))
+           (init (enc/x-alu-rr b 6 0 rdi rdi))
+           (lp (enc/buf-new-lbl (if copy-p init (enc/x-vfp256-rr init 0 87 0 0 0)))) (top (car lp))
+           (head (enc/buf-def-lbl (cdr lp) top))
+           (value (if copy-p (enc/x-vmov256-rm head 16 0 rax 0) head))
+           (store (enc/x-vmov256-sibr value 16 (enc/RBX) dst-reg 4 dst-off 0))
+           (next-src (if copy-p (enc/x-alu-ri store 0 1 rax 32) store))
+           (next-dst (if (fx= dst-reg rdx) (enc/x-alu-ri next-src 0 1 rdx 8) next-src))
+           (next (enc/x-alu-ri next-dst 0 0 rdi 8)))
+      (enc/x-jcc (enc/x-alu-ri next 7 0 rdi nf) (enc/CC-L) top)))
+
+  ;; Recognize a single affine store from zero or from another slab region.
   (def- try-emit-copy-zero-for ((b enc/X64Buf) (p sc/Program) (vn str) (n i64) (body (list ir/Stmt))
                                 (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
-    (if (or (fx< n 2) (null body) (not (null (cdr body))))
-      nil
+    (if (or (fx< n 2) (null body) (not (null (cdr body)))) nil
       (match (car body)
-        ((ir/SStore ty dst-rn dst-ix val)
-         (let* ((is-v4 (equal ty (ir/TF32x4)))
-                (is-f32 (equal ty (ir/TF32)))
-                (dst-off (es/slab-f32-off p dst-rn))
-                (sd (if (or is-f32 is-v4) (es/split-lin-ix dst-ix vn) nil)))
-           (if (or (fx< dst-off 0) (null sd))
-             nil
-             (let* ((invd (car sd)) (std (car (cdr sd))) (cd (cdr (cdr sd)))
-                    (want-st (if is-v4 4 1))
-                    (nf (if is-v4 (fx* n 4) n)))
-               (if (or (not (fx= std want-st)) (fx< cd 0) (fx< nf 8) (not (fx= (fxand nf 7) 0)))
-                 nil
-                 (let ((is-zero (match val
-                                  ((ir/XF32 bits) (and is-f32 (fx= (fxand bits 4294967295) 0)))
-                                  ((ir/XSplat (ir/TF32x4) (ir/XF32 bits)) (and is-v4 (fx= (fxand bits 4294967295) 0)))
-                                  (_ nil)))
-                       (src-p (match val
-                                ((ir/XLoad lty srn six)
-                                 (if (and (equal lty ty) (not (equal srn dst-rn))) (cons srn six) nil))
-                                (_ nil))))
-                   (cond
-                     (is-zero
-                      (let* ((rdx (ops/SCR-G2)) (rdi (enc/RDI))
-                             (d-c0 (match invd ((ir/IConst c) c) (_ -1)))
-                             (disp (fx+ dst-off (fx* (if (fx>= d-c0 0) (fx+ cd d-c0) cd) 4)))
-                             (b0 (if (fx>= d-c0 0) b
-                                   (enc/x-movsxd (eval-ix-fn b invd rdi) rdx rdi)))
-                             (b1 (enc/x-vfp256-rr (enc/x-alu-rr b0 6 0 rdi rdi) 0 87 0 0 0))
-                             (lt-p (enc/buf-new-lbl b1)) (l-top (car lt-p)) (b2 (cdr lt-p))
-                             (idx-r (if (fx>= d-c0 0) rdi rdx))
-                             (b3 (enc/x-vmov256-sibr (enc/buf-def-lbl b2 l-top) 16 (enc/RBX) idx-r 4 disp 0))
-                             (b4 (if (fx>= d-c0 0) b3 (enc/x-alu-ri b3 0 1 rdx 8)))
-                             (b5 (enc/x-alu-ri b4 0 0 rdi 8)))
-                        (enc/x-jcc (enc/x-alu-ri b5 7 0 rdi nf) (enc/CC-L) l-top)))
-                     ((not (null src-p))
-                      (let* ((srn (car src-p)) (six (cdr src-p))
-                             (src-off (es/slab-f32-off p srn))
-                             (ss (es/split-lin-ix six vn)))
-                        (if (or (fx< src-off 0) (null ss))
-                          nil
-                          (let* ((invs (car ss)) (sts (car (cdr ss))) (cs (cdr (cdr ss)))
-                                 (d-c0 (match invd ((ir/IConst c) c) (_ -1)))
-                                 (s-c0 (match invs ((ir/IConst c) c) (_ -1))))
-                            (if (or (not (fx= sts want-st)) (fx< cs 0) (and (fx< d-c0 0) (fx< s-c0 0)))
-                              nil
-                              (let* ((rax (ops/SCR-G0)) (rdx (ops/SCR-G2)) (rdi (enc/RDI))
-                                     (disp (fx+ dst-off (fx* (if (fx>= d-c0 0) (fx+ cd d-c0) cd) 4)))
-                                     (b0 (if (fx>= d-c0 0)
-                                           (emit-inv-ptr b rax (fx+ src-off (fx* cs 4)) invs eval-ix-fn)
-                                           (let ((ba (enc/x-movsxd (eval-ix-fn b invd rdi) rdx rdi)))
-                                             (emit-inv-ptr ba rax (fx+ src-off (fx* cs 4)) invs eval-ix-fn))))
-                                     (b1 (enc/x-alu-rr b0 6 0 rdi rdi))
-                                     (lt-p (enc/buf-new-lbl b1)) (l-top (car lt-p)) (b2 (cdr lt-p))
-                                     (idx-r (if (fx>= d-c0 0) rdi rdx))
-                                     (b3 (enc/x-vmov256-rm (enc/buf-def-lbl b2 l-top) 16 0 rax 0))
-                                     (b4 (enc/x-vmov256-sibr b3 16 (enc/RBX) idx-r 4 disp 0))
-                                     (b5 (enc/x-alu-ri b4 0 1 rax 32))
-                                     (b6 (if (fx>= d-c0 0) b5 (enc/x-alu-ri b5 0 1 rdx 8)))
-                                     (b7 (enc/x-alu-ri b6 0 0 rdi 8)))
-                                (enc/x-jcc (enc/x-alu-ri b7 7 0 rdi nf) (enc/CC-L) l-top)))))))
-                     (t nil))))))))
+        ((ir/SStore ty rn ix val)
+         (let* ((vec-p (equal ty (ir/TF32x4))) (scalar-p (equal ty (ir/TF32)))
+                (base (es/slab-f32-off p rn)) (stride (if vec-p 4 1)) (nf (fx* n stride))
+                (dst (if (or scalar-p vec-p) (es/split-lin-ix ix vn) nil)))
+           (if (or (fx< base 0) (null dst) (fx< nf 8) (not (fx= (fxand nf 7) 0))) nil
+             (let* ((inv (car dst)) (delta (cdr (cdr dst)))
+                    (dc (match inv ((ir/IConst c) c) (_ -1)))
+                    (static-p (fx>= dc 0))
+                    (rdi (enc/RDI)) (rdx (ops/SCR-G2))
+                    (disp (fx+ base (fx* (if static-p (fx+ delta dc) delta) 4)))
+                    (dst-reg (if static-p rdi rdx)))
+               (if (or (not (fx= (car (cdr dst)) stride)) (fx< delta 0)) nil
+                 (let ((zero-p (match val
+                                 ((ir/XF32 bits) (and scalar-p (fx= (fxand bits 4294967295) 0)))
+                                 ((ir/XSplat (ir/TF32x4) (ir/XF32 bits)) (and vec-p (fx= (fxand bits 4294967295) 0)))
+                                 (_ nil))))
+                   (if zero-p
+                     (emit-copy-span (if static-p b (enc/x-movsxd (eval-ix-fn b inv rdi) rdx rdi)) dst-reg disp nf nil)
+                     (match val
+                       ((ir/XLoad lty srn six)
+                        (if (or (not (equal lty ty)) (equal srn rn)) nil
+                          (let ((src-off (es/slab-f32-off p srn)) (src (es/split-lin-ix six vn)))
+                            (if (or (fx< src-off 0) (null src)) nil
+                              (let* ((sinv (car src)) (sd (cdr (cdr src)))
+                                     (sc (match sinv ((ir/IConst c) c) (_ -1))))
+                                (if (or (not (fx= (car (cdr src)) stride)) (fx< sd 0) (and (not static-p) (fx< sc 0)))
+                                  nil
+                                  (let* ((dst-init (if static-p b (enc/x-movsxd (eval-ix-fn b inv rdi) rdx rdi)))
+                                         (src-init (emit-inv-ptr dst-init (ops/SCR-G0) (fx+ src-off (fx* sd 4)) sinv eval-ix-fn)))
+                                    (emit-copy-span src-init dst-reg disp nf t))))))))
+                       (_ nil)))))))))
         (_ nil))))
 
   ;; ---- 256-bit AVX2 YMM (`TF32x8`) Widening for Even-Trip `TF32x4` `SFor` Loops in `SKBlock` ----

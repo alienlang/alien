@@ -461,55 +461,42 @@
              (we/SIMD-V128-BITSELECT))))
         (_ (error "audio_rt.emit_wasm_expr: unsupported type for FFlush")))))
 
+  ;; Wasm pmin/pmax use a comparison and select to preserve the scalar tie and NaN rules.
+  (def- emit-scalar-pminmax! ((sb !strbuf) (a i64) (b i64) (lt i64) (min-p bool)) -> !strbuf
+    (let* (((saved !strbuf) (we/sb-lset! (we/sb-lset! sb b) a))
+           ((choices !strbuf) (we/sb-lget! (we/sb-lget! saved b) a))
+           ((test !strbuf) (if min-p (we/sb-lget! (we/sb-lget! choices b) a)
+                             (we/sb-lget! (we/sb-lget! choices a) b))))
+      (we/sb-select! (we/sb-op! test lt))))
+
+  ;; The four scalar arithmetic opcodes are contiguous for both float widths.
+  (def- scalar-fbin-op ((op ir/FBin) (base i64)) -> i64
+    (match op
+      ((ir/FAdd) base)
+      ((ir/FSub) (fx+ base 1))
+      ((ir/FMul) (fx+ base 2))
+      ((ir/FDiv) (fx+ base 3))
+      (_ (error "expected scalar float arithmetic"))))
+
   ;; Emit float binary op (a, b already on operand stack).
   (def- emit-fbin! ((sb !strbuf) (pl Pool) (op ir/FBin) (ty ir/Ty)) -> !strbuf
-    (let ((sc (pool-scr pl)))
-      (match ty
-        ((ir/TF32)
+    (match ty
+      ((or (ir/TF32) (ir/TF64))
+       (let ((f32-p (equal ty (ir/TF32))) (sc (pool-scr pl)))
          (match op
-           ((ir/FAdd) (we/sb-op! sb (we/OP-F32-ADD)))
-           ((ir/FSub) (we/sb-op! sb (we/OP-F32-SUB)))
-           ((ir/FMul) (we/sb-op! sb (we/OP-F32-MUL)))
-           ((ir/FDiv) (we/sb-op! sb (we/OP-F32-DIV)))
-           ((ir/FPmin)
-            (let ((ta (scr-f0 sc)) (tb (scr-f1 sc)))
-              (we/sb-select!
-                (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb tb) ta)
-                                                                               tb) ta) tb) ta)
-                           (we/OP-F32-LT)))))
-           ((ir/FPmax)
-            (let ((ta (scr-f0 sc)) (tb (scr-f1 sc)))
-              (we/sb-select!
-                (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb tb) ta)
-                                                                               tb) ta) ta) tb)
-                           (we/OP-F32-LT)))))))
-        ((ir/TF64)
-         (match op
-           ((ir/FAdd) (we/sb-op! sb (we/OP-F64-ADD)))
-           ((ir/FSub) (we/sb-op! sb (we/OP-F64-SUB)))
-           ((ir/FMul) (we/sb-op! sb (we/OP-F64-MUL)))
-           ((ir/FDiv) (we/sb-op! sb (we/OP-F64-DIV)))
-           ((ir/FPmin)
-            (let ((da (scr-d0 sc)) (db (scr-d1 sc)))
-              (we/sb-select!
-                (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb db) da)
-                                                                               db) da) db) da)
-                           (we/OP-F64-LT)))))
-           ((ir/FPmax)
-            (let ((da (scr-d0 sc)) (db (scr-d1 sc)))
-              (we/sb-select!
-                (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb db) da)
-                                                                               db) da) da) db)
-                           (we/OP-F64-LT)))))))
-        ((ir/TF32x4)
-         (we/sb-simd! sb (match op ((ir/FAdd) (we/SIMD-F32X4-ADD)) ((ir/FSub) (we/SIMD-F32X4-SUB))
-                                   ((ir/FMul) (we/SIMD-F32X4-MUL)) ((ir/FDiv) (we/SIMD-F32X4-DIV))
-                                   ((ir/FPmin) (we/SIMD-F32X4-PMIN)) ((ir/FPmax) (we/SIMD-F32X4-PMAX)))))
-        ((ir/TF64x2)
-         (we/sb-simd! sb (match op ((ir/FAdd) (we/SIMD-F64X2-ADD)) ((ir/FSub) (we/SIMD-F64X2-SUB))
-                                   ((ir/FMul) (we/SIMD-F64X2-MUL)) ((ir/FDiv) (we/SIMD-F64X2-DIV))
-                                   ((ir/FPmin) (we/SIMD-F64X2-PMIN)) ((ir/FPmax) (we/SIMD-F64X2-PMAX)))))
-        (_ sb))))
+           ((or (ir/FPmin) (ir/FPmax))
+            (emit-scalar-pminmax! sb (if f32-p (scr-f0 sc) (scr-d0 sc)) (if f32-p (scr-f1 sc) (scr-d1 sc))
+                                  (if f32-p (we/OP-F32-LT) (we/OP-F64-LT)) (equal op (ir/FPmin))))
+           (_ (we/sb-op! sb (scalar-fbin-op op (if f32-p (we/OP-F32-ADD) (we/OP-F64-ADD))))))))
+      ((ir/TF32x4)
+       (we/sb-simd! sb (match op ((ir/FAdd) (we/SIMD-F32X4-ADD)) ((ir/FSub) (we/SIMD-F32X4-SUB))
+                                ((ir/FMul) (we/SIMD-F32X4-MUL)) ((ir/FDiv) (we/SIMD-F32X4-DIV))
+                                ((ir/FPmin) (we/SIMD-F32X4-PMIN)) ((ir/FPmax) (we/SIMD-F32X4-PMAX)))))
+      ((ir/TF64x2)
+       (we/sb-simd! sb (match op ((ir/FAdd) (we/SIMD-F64X2-ADD)) ((ir/FSub) (we/SIMD-F64X2-SUB))
+                                ((ir/FMul) (we/SIMD-F64X2-MUL)) ((ir/FDiv) (we/SIMD-F64X2-DIV))
+                                ((ir/FPmin) (we/SIMD-F64X2-PMIN)) ((ir/FPmax) (we/SIMD-F64X2-PMAX)))))
+      (_ sb)))
 
   ;; Emit float unary op (a already on operand stack).
   (def- emit-fun! ((sb !strbuf) (pl Pool) (op ir/FUn) (ty ir/Ty)) -> !strbuf
@@ -596,99 +583,64 @@
              ((sb4 !strbuf) (we/sb-simd-lane! sb3 (we/SIMD-I32X4-REP) lane)))
         (emit-sat-i32x4-lanes! sb4 va vb tl is-sub (fx+ lane 1)))))
 
-  ;; Emit integer binary op (a, b already on stack).
+  ;; Regular scalar i32/i64 integer ops use the same relative opcode offsets.
+  (def- scalar-ibin-op ((op ir/IBin) (base i64)) -> i64
+    (match op
+      ((ir/IAddW) base)
+      ((ir/ISubW) (fx+ base 1))
+      ((ir/IMulW) (fx+ base 2))
+      ((ir/IAnd) (fx+ base 7))
+      ((ir/IOr) (fx+ base 8))
+      ((ir/IXor) (fx+ base 9))
+      ((ir/IShl) (fx+ base 10))
+      ((ir/IShrS) (fx+ base 11))
+      ((ir/IShrU) (fx+ base 12))
+      (_ -1)))
+
+  ;; Widen both i32 operands through an i64 local and multiply them on the operand stack.
+  (def- emit-wide-mul! ((sb !strbuf) (tmp i64) (extend i64)) -> !strbuf
+    (let* (((b !strbuf) (we/sb-lset! (we/sb-op! sb extend) tmp))
+           ((a !strbuf) (we/sb-lget! (we/sb-op! b extend) tmp)))
+      (we/sb-op! a (we/OP-I64-MUL))))
+
+  ;; Emit i32-only operations that need guards, widening or saturation.
+  (def- emit-special-i32-bin! ((sb !strbuf) (pl Pool) (op ir/IBin)) -> !strbuf
+    (match op
+      ((ir/IDivS) (emit-divrem32! sb pl nil))
+      ((ir/IRemS) (emit-divrem32! sb pl t))
+      ((ir/IAddSatS) (emit-sat32-bin! sb (scr-l0 (pool-scr pl)) nil))
+      ((ir/ISubSatS) (emit-sat32-bin! sb (scr-l0 (pool-scr pl)) t))
+      ((or (ir/IMulhiS) (ir/IMulhiU) (ir/IMul64S) (ir/IMul64U))
+       (let* ((signed-p (or (equal op (ir/IMulhiS)) (equal op (ir/IMul64S))))
+              (extend (if signed-p (we/OP-I64-EXTEND-I32-S) (we/OP-I64-EXTEND-I32-U)))
+              ((product !strbuf) (emit-wide-mul! sb (scr-l0 (pool-scr pl)) extend)))
+         (if (or (equal op (ir/IMulhiS)) (equal op (ir/IMulhiU)))
+           (we/sb-op! (we/sb-op! (we/sb-i64-c! product 32) (we/OP-I64-SHR-U)) (we/OP-I32-WRAP-I64))
+           product)))
+      (_ sb)))
+
+  ;; Emit integer binary op (a, b already on operand stack).
   (def- emit-ibin! ((sb !strbuf) (pl Pool) (op ir/IBin) (ty ir/Ty)) -> !strbuf
-    (let ((sc (pool-scr pl)))
-      (match ty
-        ((ir/TI32)
+    (match ty
+      ((or (ir/TI32) (ir/TI64))
+       (let* ((i32-p (equal ty (ir/TI32)))
+              (code (scalar-ibin-op op (if i32-p (we/OP-I32-ADD) (we/OP-I64-ADD)))))
+         (cond ((fx>= code 0) (we/sb-op! sb code))
+               (i32-p (emit-special-i32-bin! sb pl op))
+               (t sb))))
+      ((or (ir/TI32x4) (ir/TI16x8))
+       (let ((i32-p (equal ty (ir/TI32x4))))
          (match op
-           ((ir/IAddW) (we/sb-op! sb (we/OP-I32-ADD)))
-           ((ir/ISubW) (we/sb-op! sb (we/OP-I32-SUB)))
-           ((ir/IMulW) (we/sb-op! sb (we/OP-I32-MUL)))
-           ((ir/IAnd) (we/sb-op! sb (we/OP-I32-AND)))
-           ((ir/IOr) (we/sb-op! sb (we/OP-I32-OR)))
-           ((ir/IXor) (we/sb-op! sb (we/OP-I32-XOR)))
-           ((ir/IShl) (we/sb-op! sb (we/OP-I32-SHL)))
-           ((ir/IShrU) (we/sb-op! sb (we/OP-I32-SHR-U)))
-           ((ir/IShrS) (we/sb-op! sb (we/OP-I32-SHR-S)))
-           ((ir/IDivS) (emit-divrem32! sb pl nil))
-           ((ir/IRemS) (emit-divrem32! sb pl t))
-           ((ir/IAddSatS) (emit-sat32-bin! sb (scr-l0 sc) nil))
-           ((ir/ISubSatS) (emit-sat32-bin! sb (scr-l0 sc) t))
-           ((ir/IMulhiS)
-            (let ((tl (scr-l0 sc)))
-              (we/sb-op!
-                (we/sb-op!
-                  (we/sb-i64-c!
-                    (we/sb-op!
-                      (we/sb-lget! (we/sb-op! (we/sb-lset! (we/sb-op! sb (we/OP-I64-EXTEND-I32-S)) tl)
-                                              (we/OP-I64-EXTEND-I32-S))
-                                   tl)
-                      (we/OP-I64-MUL))
-                    32)
-                  (we/OP-I64-SHR-U))
-                (we/OP-I32-WRAP-I64))))
-           ((ir/IMulhiU)
-            (let ((tl (scr-l0 sc)))
-              (we/sb-op!
-                (we/sb-op!
-                  (we/sb-i64-c!
-                    (we/sb-op!
-                      (we/sb-lget! (we/sb-op! (we/sb-lset! (we/sb-op! sb (we/OP-I64-EXTEND-I32-U)) tl)
-                                              (we/OP-I64-EXTEND-I32-U))
-                                   tl)
-                      (we/OP-I64-MUL))
-                    32)
-                  (we/OP-I64-SHR-U))
-                (we/OP-I32-WRAP-I64))))
-           ((ir/IMul64S)
-            (let ((tl (scr-l0 sc)))
-              (we/sb-op! (we/sb-lget! (we/sb-op! (we/sb-lset! (we/sb-op! sb (we/OP-I64-EXTEND-I32-S)) tl)
-                                                 (we/OP-I64-EXTEND-I32-S))
-                                      tl)
-                         (we/OP-I64-MUL))))
-           ((ir/IMul64U)
-            (let ((tl (scr-l0 sc)))
-              (we/sb-op! (we/sb-lget! (we/sb-op! (we/sb-lset! (we/sb-op! sb (we/OP-I64-EXTEND-I32-U)) tl)
-                                                 (we/OP-I64-EXTEND-I32-U))
-                                      tl)
-                         (we/OP-I64-MUL))))
-           (_ sb)))
-        ((ir/TI64)
-         (match op
-           ((ir/IAddW) (we/sb-op! sb (we/OP-I64-ADD)))
-           ((ir/ISubW) (we/sb-op! sb (we/OP-I64-SUB)))
-           ((ir/IMulW) (we/sb-op! sb (we/OP-I64-MUL)))
-           ((ir/IAnd) (we/sb-op! sb (we/OP-I64-AND)))
-           ((ir/IOr) (we/sb-op! sb (we/OP-I64-OR)))
-           ((ir/IXor) (we/sb-op! sb (we/OP-I64-XOR)))
-           ((ir/IShl) (we/sb-op! sb (we/OP-I64-SHL)))
-           ((ir/IShrU) (we/sb-op! sb (we/OP-I64-SHR-U)))
-           ((ir/IShrS) (we/sb-op! sb (we/OP-I64-SHR-S)))
-           (_ sb)))
-        ((ir/TI32x4)
-         (match op
-           ((ir/IAddW) (we/sb-simd! sb (we/SIMD-I32X4-ADD)))
-           ((ir/ISubW) (we/sb-simd! sb (we/SIMD-I32X4-SUB)))
-           ((ir/IMulW) (we/sb-simd! sb (we/SIMD-I32X4-MUL)))
+           ((ir/IAddW) (we/sb-simd! sb (if i32-p (we/SIMD-I32X4-ADD) (we/SIMD-I16X8-ADD))))
+           ((ir/ISubW) (we/sb-simd! sb (if i32-p (we/SIMD-I32X4-SUB) (we/SIMD-I16X8-SUB))))
+           ((ir/IMulW) (we/sb-simd! sb (if i32-p (we/SIMD-I32X4-MUL) (we/SIMD-I16X8-MUL))))
            ((ir/IAnd) (we/sb-simd! sb (we/SIMD-V128-AND)))
            ((ir/IOr) (we/sb-simd! sb (we/SIMD-V128-OR)))
            ((ir/IXor) (we/sb-simd! sb (we/SIMD-V128-XOR)))
-           ((ir/IAddSatS) (emit-sat-i32x4! sb pl nil))
-           ((ir/ISubSatS) (emit-sat-i32x4! sb pl t))
-           (_ sb)))
-        ((ir/TI16x8)
-         (match op
-           ((ir/IAddW) (we/sb-simd! sb (we/SIMD-I16X8-ADD)))
-           ((ir/ISubW) (we/sb-simd! sb (we/SIMD-I16X8-SUB)))
-           ((ir/IMulW) (we/sb-simd! sb (we/SIMD-I16X8-MUL)))
-           ((ir/IAnd) (we/sb-simd! sb (we/SIMD-V128-AND)))
-           ((ir/IOr) (we/sb-simd! sb (we/SIMD-V128-OR)))
-           ((ir/IXor) (we/sb-simd! sb (we/SIMD-V128-XOR)))
-           ((ir/IAddSatS) (we/sb-simd! sb (we/SIMD-I16X8-ADD-SAT-S)))
-           ((ir/ISubSatS) (we/sb-simd! sb (we/SIMD-I16X8-SUB-SAT-S)))
-           (_ sb)))
-        (_ sb))))
+           ((ir/IAddSatS) (if i32-p (emit-sat-i32x4! sb pl nil) (we/sb-simd! sb (we/SIMD-I16X8-ADD-SAT-S))))
+           ((ir/ISubSatS) (if i32-p (emit-sat-i32x4! sb pl t) (we/sb-simd! sb (we/SIMD-I16X8-SUB-SAT-S))))
+           (_ sb))))
+      (_ sb)))
 
   ;; Emit integer unary op (a already on stack).
   (def- emit-iun! ((sb !strbuf) (pl Pool) (op ir/IUn) (ty ir/Ty)) -> !strbuf
@@ -701,15 +653,11 @@
          ((equal ty (ir/TI64)) (we/sb-op! (we/sb-i64-c! sb -1) (we/OP-I64-XOR)))
          (t (we/sb-simd! sb (we/SIMD-V128-NOT)))))))
 
-  ;; Emit scalar integer comparison (a, b already on stack).
+  ;; Integer comparisons use the same offsets from eq in both Wasm widths.
   (def- emit-icmp! ((sb !strbuf) (op ir/ICmp) (ty ir/Ty)) -> !strbuf
-    (if (equal ty (ir/TI64))
-      (we/sb-op! sb (match op ((ir/ILtS) (we/OP-I64-LT-S)) ((ir/ILtU) (we/OP-I64-LT-U))
-                              ((ir/ILeS) (we/OP-I64-LE-S)) ((ir/ILeU) (we/OP-I64-LE-U))
-                              ((ir/IEqI) (we/OP-I64-EQ))))
-      (we/sb-op! sb (match op ((ir/ILtS) (we/OP-I32-LT-S)) ((ir/ILtU) (we/OP-I32-LT-U))
-                              ((ir/ILeS) (we/OP-I32-LE-S)) ((ir/ILeU) (we/OP-I32-LE-U))
-                              ((ir/IEqI) (we/OP-I32-EQ))))))
+    (let ((base (if (equal ty (ir/TI64)) (we/OP-I64-EQ) (we/OP-I32-EQ)))
+          (delta (match op ((ir/IEqI) 0) ((ir/ILtS) 2) ((ir/ILtU) 3) ((ir/ILeS) 6) ((ir/ILeU) 7))))
+      (we/sb-op! sb (fx+ base delta))))
 
   ;; Emit non-trapping conversion (source value already on stack).
   (def- emit-cvt! ((sb !strbuf) (pl Pool) (op ir/Cvt) (from ir/Ty) (to ir/Ty)) -> !strbuf
@@ -717,76 +665,54 @@
       ((ir/CvtF32F64) (we/sb-op! sb (we/OP-F64-PROMOTE-F32)))
       ((ir/CvtF64F32) (we/sb-op! sb (we/OP-F32-DEMOTE-F64)))
       ((ir/CvtFI32) (if (equal from (ir/TF32)) (we/sb-trunc-sat-f32-s! sb) (we/sb-trunc-sat-f64-s! sb)))
-      ((ir/CvtS)
-       (cond
-         ((and (equal from (ir/TI32)) (equal to (ir/TF32))) (we/sb-op! sb (we/OP-F32-CVT-I32-S)))
-         ((and (equal from (ir/TI64)) (equal to (ir/TF32))) (we/sb-op! sb (we/OP-F32-CVT-I64-S)))
-         ((and (equal from (ir/TI32)) (equal to (ir/TF64))) (we/sb-op! sb (we/OP-F64-CVT-I32-S)))
-         ((and (equal from (ir/TI64)) (equal to (ir/TF64))) (we/sb-op! sb (we/OP-F64-CVT-I64-S)))
-         ((and (equal from (ir/TI32)) (equal to (ir/TI64))) (we/sb-op! sb (we/OP-I64-EXTEND-I32-S)))
-         ((and (equal from (ir/TI64)) (equal to (ir/TI32))) (we/sb-op! sb (we/OP-I32-WRAP-I64)))
-         (t sb)))
-      ((ir/CvtU)
-       (cond
-         ((and (equal from (ir/TI32)) (equal to (ir/TF32))) (we/sb-op! sb (we/OP-F32-CVT-I32-U)))
-         ((and (equal from (ir/TI64)) (equal to (ir/TF32))) (we/sb-op! sb (we/OP-F32-CVT-I64-U)))
-         ((and (equal from (ir/TI32)) (equal to (ir/TF64))) (we/sb-op! sb (we/OP-F64-CVT-I32-U)))
-         ((and (equal from (ir/TI64)) (equal to (ir/TF64))) (we/sb-op! sb (we/OP-F64-CVT-I64-U)))
-         ((and (equal from (ir/TI32)) (equal to (ir/TI64))) (we/sb-op! sb (we/OP-I64-EXTEND-I32-U)))
-         ((and (equal from (ir/TI64)) (equal to (ir/TI32))) (we/sb-op! sb (we/OP-I32-WRAP-I64)))
-         (t sb)))
+      ((or (ir/CvtS) (ir/CvtU))
+       (let ((wide-p (equal from (ir/TI64))) (signed-p (equal op (ir/CvtS))))
+         (cond
+           ((and (or wide-p (equal from (ir/TI32))) (or (equal to (ir/TF32)) (equal to (ir/TF64))))
+            (let ((base (if (equal to (ir/TF32)) (we/OP-F32-CVT-I32-S) (we/OP-F64-CVT-I32-S))))
+              (we/sb-op! sb (fx+ base (fx+ (if wide-p 2 0) (if signed-p 0 1))))))
+           ((and (equal from (ir/TI32)) (equal to (ir/TI64)))
+            (we/sb-op! sb (if signed-p (we/OP-I64-EXTEND-I32-S) (we/OP-I64-EXTEND-I32-U))))
+           ((and wide-p (equal to (ir/TI32))) (we/sb-op! sb (we/OP-I32-WRAP-I64)))
+           (t sb))))
       ((ir/BitsFI)
        (let (((sb1 !strbuf) (emit-canon! sb pl from)))
          (if (equal from (ir/TF32)) (we/sb-op! sb1 (we/OP-I32-REINT-F32)) (we/sb-op! sb1 (we/OP-I64-REINT-F64)))))
       ((ir/BitsIF)
        (if (equal from (ir/TI32)) (we/sb-op! sb (we/OP-F32-REINT-I32)) (we/sb-op! sb (we/OP-F64-REINT-I64))))))
 
+  ;; Leave the saved value, fallback and original value on the stack for the finite test.
+  (def- emit-guard-operands! ((sb !strbuf) (value i64) (fallback i64)) -> !strbuf
+    (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb fallback) value) value) fallback) value))
+
+  ;; Select vector lanes from the values under a SIMD comparison.
+  (def- emit-bitselect! ((sb !strbuf) (cmp i64)) -> !strbuf
+    (we/sb-simd! (we/sb-simd! sb cmp) (we/SIMD-V128-BITSELECT)))
+
   ;; Emit finite guard `|s| <= MAX ? s : r` (with `s` and `r` already on stack).
   (def- emit-guard! ((sb !strbuf) (pl Pool) (ty ir/Ty)) -> !strbuf
-    (let ((sc (pool-scr pl))
-          (m32 (ec/F32-MAX-BITS))
-          (m64 (ec/F64-MAX-BITS)))
+    (let ((sc (pool-scr pl)))
       (match ty
         ((ir/TF32)
-         (let ((ta (scr-f0 sc)) (tb (scr-f1 sc)))
-           (we/sb-select!
-             (we/sb-op!
-               (emit-f32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb tb) ta)
-                                                                              ta) tb) ta)
-                                       (we/OP-F32-ABS))
-                            pl m32)
-               (we/OP-F32-LE)))))
+         (let* (((x !strbuf) (emit-guard-operands! sb (scr-f0 sc) (scr-f1 sc)))
+                ((mag !strbuf) (we/sb-op! x (we/OP-F32-ABS)))
+                ((lim !strbuf) (emit-f32-c! mag pl (ec/F32-MAX-BITS))))
+           (we/sb-select! (we/sb-op! lim (we/OP-F32-LE)))))
         ((ir/TF64)
-         (let ((da (scr-d0 sc)) (db (scr-d1 sc)))
-           (we/sb-select!
-             (we/sb-op!
-               (we/sb-f64-c! (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb db) da)
-                                                                               da) db) da)
-                                        (we/OP-F64-ABS))
-                             m64)
-               (we/OP-F64-LE)))))
+         (let* (((x !strbuf) (emit-guard-operands! sb (scr-d0 sc) (scr-d1 sc)))
+                ((mag !strbuf) (we/sb-op! x (we/OP-F64-ABS)))
+                ((lim !strbuf) (we/sb-f64-c! mag (ec/F64-MAX-BITS))))
+           (we/sb-select! (we/sb-op! lim (we/OP-F64-LE)))))
         ((ir/TF32x4)
-         (let ((va (scr-v0 sc)) (vb (scr-v1 sc)))
-           (we/sb-simd!
-             (we/sb-simd!
-               (we/sb-simd!
-                 (emit-f32-c!
-                   (we/sb-simd! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb vb) va) va) vb) va)
-                                (we/SIMD-F32X4-ABS))
-                   pl m32)
-                 (we/SIMD-F32X4-SPLAT))
-               (we/SIMD-F32X4-LE))
-             (we/SIMD-V128-BITSELECT))))
+         (let* (((x !strbuf) (emit-guard-operands! sb (scr-v0 sc) (scr-v1 sc)))
+                ((mag !strbuf) (we/sb-simd! x (we/SIMD-F32X4-ABS)))
+                ((lim !strbuf) (we/sb-simd! (emit-f32-c! mag pl (ec/F32-MAX-BITS)) (we/SIMD-F32X4-SPLAT))))
+           (emit-bitselect! lim (we/SIMD-F32X4-LE))))
         ((ir/TF64x2)
-         (let ((va (scr-v0 sc)) (vb (scr-v1 sc)))
-           (we/sb-simd!
-             (we/sb-simd!
-               (we/sb-v128-c-u64x2!
-                 (we/sb-simd! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb vb) va) va) vb) va)
-                              (we/SIMD-F64X2-ABS))
-                 m64 m64)
-               (we/SIMD-F64X2-LE))
-             (we/SIMD-V128-BITSELECT))))
+         (let* (((x !strbuf) (emit-guard-operands! sb (scr-v0 sc) (scr-v1 sc)))
+                ((mag !strbuf) (we/sb-simd! x (we/SIMD-F64X2-ABS)))
+                (max-bits (ec/F64-MAX-BITS)))
+           (emit-bitselect! (we/sb-v128-c-u64x2! mag max-bits max-bits) (we/SIMD-F64X2-LE))))
         (_ (we/sb-drop! sb)))))
 
   ;; Clean scalar mask `m` (`0` or `!= 0`) to `0` or `-1` via `0 - (m != 0)`.
@@ -794,40 +720,25 @@
     (we/sb-op! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c! (we/sb-lset! sb tmp) 0) tmp) 0) (we/OP-I32-NE))
                (we/OP-I32-SUB)))
 
+  ;; Extract adjacent lanes from a saved vector and sum them in lane order.
+  (def- emit-hadd-pair! ((sb !strbuf) (v i64) (extract i64) (add i64) (lane i64)) -> !strbuf
+    (let* (((low !strbuf) (we/sb-simd-lane! (we/sb-lget! sb v) extract lane))
+           ((high !strbuf) (we/sb-simd-lane! (we/sb-lget! low v) extract (fx+ lane 1))))
+      (we/sb-op! high add)))
+
+  ;; Combine the two adjacent-pair sums.
+  (def- emit-hadd-four! ((sb !strbuf) (v i64) (extract i64) (add i64)) -> !strbuf
+    (let (((low !strbuf) (emit-hadd-pair! (we/sb-lset! sb v) v extract add 0)))
+      (we/sb-op! (emit-hadd-pair! low v extract add 2) add)))
+
   ;; Emit horizontal reduction `XHadd` (vector already on stack) with exact pairwise tree order `(v0+v1)+(v2+v3)`.
   (def- emit-hadd! ((sb !strbuf) (pl Pool) (ty ir/Ty)) -> !strbuf
-    (let ((va (scr-v0 (pool-scr pl))))
+    (let ((v (scr-v0 (pool-scr pl))))
       (match ty
-        ((ir/TF32x4)
-         (let* (((sb1 !strbuf) (we/sb-lset! sb va))
-                ((sb2 !strbuf) (we/sb-op! (we/sb-simd-lane! (we/sb-lget! (we/sb-simd-lane! (we/sb-lget! sb1 va)
-                                                                                 (we/SIMD-F32X4-EXT) 0) va)
-                                                  (we/SIMD-F32X4-EXT) 1)
-                                (we/OP-F32-ADD)))
-                ((sb3 !strbuf) (we/sb-op! (we/sb-simd-lane! (we/sb-lget! (we/sb-simd-lane! (we/sb-lget! sb2 va)
-                                                                                 (we/SIMD-F32X4-EXT) 2) va)
-                                                  (we/SIMD-F32X4-EXT) 3)
-                                (we/OP-F32-ADD))))
-           (we/sb-op! sb3 (we/OP-F32-ADD))))
-        ((ir/TF64x2)
-         (let (((sb1 !strbuf) (we/sb-lset! sb va)))
-           (we/sb-op! (we/sb-simd-lane! (we/sb-lget! (we/sb-simd-lane! (we/sb-lget! sb1 va)
-                                                                       (we/SIMD-F64X2-EXT) 0) va)
-                                        (we/SIMD-F64X2-EXT) 1)
-                      (we/OP-F64-ADD))))
-        ((ir/TI32x4)
-         (let* (((sb1 !strbuf) (we/sb-lset! sb va))
-                ((sb2 !strbuf) (we/sb-op! (we/sb-simd-lane! (we/sb-lget! (we/sb-simd-lane! (we/sb-lget! sb1 va)
-                                                                                 (we/SIMD-I32X4-EXT) 0) va)
-                                                  (we/SIMD-I32X4-EXT) 1)
-                                (we/OP-I32-ADD)))
-                ((sb3 !strbuf) (we/sb-op! (we/sb-simd-lane! (we/sb-lget! (we/sb-simd-lane! (we/sb-lget! sb2 va)
-                                                                                 (we/SIMD-I32X4-EXT) 2) va)
-                                                  (we/SIMD-I32X4-EXT) 3)
-                                (we/OP-I32-ADD))))
-           (we/sb-op! sb3 (we/OP-I32-ADD))))
-        ((ir/TI16x8)
-         (emit-hadd-i16x8! (we/sb-lset! sb va) va 0))
+        ((ir/TF32x4) (emit-hadd-four! sb v (we/SIMD-F32X4-EXT) (we/OP-F32-ADD)))
+        ((ir/TI32x4) (emit-hadd-four! sb v (we/SIMD-I32X4-EXT) (we/OP-I32-ADD)))
+        ((ir/TF64x2) (emit-hadd-pair! (we/sb-lset! sb v) v (we/SIMD-F64X2-EXT) (we/OP-F64-ADD) 0))
+        ((ir/TI16x8) (emit-hadd-i16x8! (we/sb-lset! sb v) v 0))
         (_ sb))))
 
   ;; Sum all 8 sign-extended i16 lanes of `va`.
@@ -850,31 +761,20 @@
   ;; Emit fused `denan(x, fb)` = `(x == x) ? x : fb`, evaluating `x` ONCE into scratch local instead of 3x!
   (def- emit-denan! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool)
                      (ty ir/Ty) (x ir/Expr) (fb ir/Expr)) -> !strbuf
-    (let ((sc (pool-scr pl)))
-      (match ty
-        ((ir/TF32)
-         (let* ((ta (scr-f0 sc))
-                ((sb1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) ta))
-                ((sb2 !strbuf) (emit-expr! sb1 p wml pl fb)))
-           (we/sb-select! (we/sb-op! (we/sb-lget! (we/sb-lget! sb2 ta) ta) (we/OP-F32-EQ)))))
-        ((ir/TF64)
-         (let* ((da (scr-d0 sc))
-                ((sb1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) da))
-                ((sb2 !strbuf) (emit-expr! sb1 p wml pl fb)))
-           (we/sb-select! (we/sb-op! (we/sb-lget! (we/sb-lget! sb2 da) da) (we/OP-F64-EQ)))))
-        ((ir/TF32x4)
-         (let* ((va (scr-v0 sc))
-                ((sb1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) va))
-                ((sb2 !strbuf) (emit-expr! sb1 p wml pl fb)))
-           (we/sb-simd! (we/sb-simd! (we/sb-lget! (we/sb-lget! sb2 va) va) (we/SIMD-F32X4-EQ))
-                        (we/SIMD-V128-BITSELECT))))
-        ((ir/TF64x2)
-         (let* ((va (scr-v0 sc))
-                ((sb1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) va))
-                ((sb2 !strbuf) (emit-expr! sb1 p wml pl fb)))
-           (we/sb-simd! (we/sb-simd! (we/sb-lget! (we/sb-lget! sb2 va) va) (we/SIMD-F64X2-EQ))
-                        (we/SIMD-V128-BITSELECT))))
-        (_ sb))))
+    (let* ((sc (pool-scr pl))
+           (tmp (match ty
+                  ((ir/TF32) (scr-f0 sc)) ((ir/TF64) (scr-d0 sc))
+                  ((or (ir/TF32x4) (ir/TF64x2)) (scr-v0 sc))
+                  (_ -1))))
+      (if (fx< tmp 0) sb
+        (let* (((saved !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) tmp))
+               ((fallback !strbuf) (emit-expr! saved p wml pl fb))
+               ((args !strbuf) (we/sb-lget! (we/sb-lget! fallback tmp) tmp)))
+          (match ty
+            ((ir/TF32) (we/sb-select! (we/sb-op! args (we/OP-F32-EQ))))
+            ((ir/TF64) (we/sb-select! (we/sb-op! args (we/OP-F64-EQ))))
+            ((ir/TF32x4) (emit-bitselect! args (we/SIMD-F32X4-EQ)))
+            (_ (emit-bitselect! args (we/SIMD-F64X2-EQ))))))))
 
   ;; Emit fused 0-ULP `pmax(denan(x, b), b)` or `pmin(denan(x, b), b)` for finite non-NaN leaf `b`. For SIMD types with non-zero finite `b`, `f32x4/f64x2.pmax(b, x)` / `.pmin(b, x)` is 1 single 0-ULP instruction!
   (def- emit-pm-denan! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool)
@@ -896,8 +796,8 @@
           (match ty
             ((ir/TF32) (we/sb-select! (we/sb-op! s3 (we/OP-F32-GE))))
             ((ir/TF64) (we/sb-select! (we/sb-op! s3 (we/OP-F64-GE))))
-            ((ir/TF32x4) (we/sb-simd! (we/sb-simd! s3 (we/SIMD-F32X4-GE)) (we/SIMD-V128-BITSELECT)))
-            (_ (we/sb-simd! (we/sb-simd! s3 (we/SIMD-F64X2-GE)) (we/SIMD-V128-BITSELECT))))))))
+            ((ir/TF32x4) (emit-bitselect! s3 (we/SIMD-F32X4-GE)))
+            (_ (emit-bitselect! s3 (we/SIMD-F64X2-GE))))))))
 
   ;; Emit scalar `TF32` `FPmin`/`FPmax` avoiding the `tb` scratch local when `b` is a scratch-free leaf.
   (def- emit-f32-pm-leaf! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool)

@@ -719,42 +719,49 @@
        nil)
       (t (all-blk-wirein-p (cdr sts) (cdr sws)))))
 
-  ;; Emit 4-wide `v128` bulk copy (+ scalar tail) for direct `(sc/WireIn ch)` block buffers before the frame loop.
+  ;; Push the byte offset for a float at local `base + idx`.
+  (def- emit-f32-offset! ((sb !strbuf) (base i64) (idx i64)) -> !strbuf
+    (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! sb base) idx) (we/OP-I32-ADD)) 2)
+               (we/OP-I32-SHL)))
+
+  ;; Open a counted copy loop, leaving its block when fewer than `width` frames remain.
+  (def- emit-f32-loop-start! ((sb !strbuf) (idx i64) (len i64) (wide bool)) -> !strbuf
+    (let* (((loop !strbuf) (we/sb-loop! (we/sb-block! sb (we/WT-VOID)) (we/WT-VOID)))
+           ((start !strbuf) (we/sb-lget! loop idx))
+           ((end !strbuf) (if wide (we/sb-op! (we/sb-i32-c! start 4) (we/OP-I32-ADD)) start)))
+      (we/sb-br-if! (we/sb-op! (we/sb-lget! end len) (if wide (we/OP-I32-GT-U) (we/OP-I32-GE-U))) 1)))
+
+  ;; Advance the frame offset and close the copy loop and its exit block.
+  (def- emit-f32-loop-end! ((sb !strbuf) (idx i64) (width i64)) -> !strbuf
+    (let (((next !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb idx) width) (we/OP-I32-ADD))))
+      (we/sb-end! (we/sb-end! (we/sb-br! (we/sb-lset! next idx) 0)))))
+
+  ;; Emit either the SIMD loop or the scalar tail, using the same two memory addresses.
+  (def- emit-f32-copy-loop! ((sb !strbuf) (src i64) (dst i64) (l-src i64) (l-dst i64)
+                             (l-len i64) (l-idx i64) (wide bool)) -> !strbuf
+    (let* (((start !strbuf) (emit-f32-loop-start! sb l-idx l-len wide))
+           ((addr !strbuf) (emit-f32-offset! (emit-f32-offset! start l-dst l-idx) l-src l-idx))
+           ((stored !strbuf) (if wide (we/sb-v128-st! (we/sb-v128-ld! addr 2 src) 2 dst)
+                               (we/sb-f32-st! (we/sb-f32-ld! addr 2 src) 2 dst))))
+      (emit-f32-loop-end! stored l-idx (if wide 4 1))))
+
+  ;; Emit a 4-wide copy followed by a scalar tail from the same current frame offset.
+  (def- emit-f32-copy! ((sb !strbuf) (src i64) (dst i64) (l-src i64) (l-dst i64)
+                        (l-len i64) (l-idx i64)) -> !strbuf
+    (let* (((start !strbuf) (we/sb-lset! (we/sb-i32-c! sb 0) l-idx))
+           ((bulk !strbuf) (emit-f32-copy-loop! start src dst l-src l-dst l-len l-idx t)))
+      (emit-f32-copy-loop! bulk src dst l-src l-dst l-len l-idx nil)))
+
+  ;; Emit a SIMD bulk copy and scalar tail for direct input wires before the frame loop.
   (def emit-blk-in-bulk! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (rns (list str)) (ws (list sc/Wire))
                           (l-segs i64) (l-seglen i64) (l-b0 i64) (l-foff i64)) -> !strbuf
     (if (or (null rns) (null ws)) sb
-      (match (car ws)
-        ((sc/WireIn ch)
-         (let* ((src-a (wl/wasm-io-in-addr p wml ch))
-                (dst-a (wl/wasm-region-addr p wml (car rns)))
-                ((s0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! sb 0) l-foff) (we/WT-VOID)) (we/WT-VOID)))
-                ((s1 !strbuf) (we/sb-br-if!
-                                (we/sb-op!
-                                  (we/sb-lget! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s0 l-foff) 4) (we/OP-I32-ADD)) l-seglen)
-                                  (we/OP-I32-GT-U))
-                                1))
-                ((s2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! s1 l-b0) l-foff) (we/OP-I32-ADD)) 2)
-                                         (we/OP-I32-SHL)))
-                ((s3 !strbuf) (we/sb-v128-ld!
-                                (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! s2 l-segs) l-foff) (we/OP-I32-ADD)) 2)
-                                           (we/OP-I32-SHL))
-                                2 src-a))
-                ((s4 !strbuf) (we/sb-v128-st! s3 2 dst-a))
-                ((s5 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br!
-                                (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s4 l-foff) 4) (we/OP-I32-ADD)) l-foff) 0))))
-                ((t0 !strbuf) (we/sb-loop! (we/sb-block! s5 (we/WT-VOID)) (we/WT-VOID)))
-                ((t1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! t0 l-foff) l-seglen) (we/OP-I32-GE-U)) 1))
-                ((t2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t1 l-b0) l-foff) (we/OP-I32-ADD)) 2)
-                                         (we/OP-I32-SHL)))
-                ((t3 !strbuf) (we/sb-f32-ld!
-                                (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t2 l-segs) l-foff) (we/OP-I32-ADD)) 2)
-                                           (we/OP-I32-SHL))
-                                2 src-a))
-                ((t4 !strbuf) (we/sb-f32-st! t3 2 dst-a))
-                ((t5 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br!
-                                (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! t4 l-foff) 1) (we/OP-I32-ADD)) l-foff) 0)))))
-           (emit-blk-in-bulk! t5 p wml (cdr rns) (cdr ws) l-segs l-seglen l-b0 l-foff)))
-        (_ (emit-blk-in-bulk! sb p wml (cdr rns) (cdr ws) l-segs l-seglen l-b0 l-foff)))))
+      (let (((next !strbuf) (match (car ws)
+                             ((sc/WireIn ch)
+                              (emit-f32-copy! sb (wl/wasm-io-in-addr p wml ch) (wl/wasm-region-addr p wml (car rns))
+                                               l-segs l-b0 l-seglen l-foff))
+                             (_ sb))))
+        (emit-blk-in-bulk! next p wml (cdr rns) (cdr ws) l-segs l-seglen l-b0 l-foff))))
 
   ;; True when expression `e` has no per-frame side effects/inputs/loads (pure over promoted locals/constants).
   (def- expr-seg-pure-p ((e ir/Expr)) -> bool
@@ -845,34 +852,8 @@
       (we/sb-end! (we/sb-end! (we/sb-br!
         (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! t2 l-foff) 1) (we/OP-I32-ADD)) l-foff) 0)))))
 
-  ;; Emit 4-wide `v128` bulk copy (+ scalar tail) of `out-rn[l-ks .. +l-seglen-1]` -> `_adsp_io_out[0][l-segs .. +l-seglen-1]`.
+  ;; Copy the contiguous ring span to the first output channel, including its scalar tail.
   (def emit-ring-out0-copy! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (out-rn str)
                              (l-ks i64) (l-segs i64) (l-seglen i64) (l-foff i64)) -> !strbuf
-    (let* ((src-a (wl/wasm-region-addr p wml out-rn))
-           (dst-a (wl/wasm-io-out-addr p wml 0))
-           ((s0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! sb 0) l-foff) (we/WT-VOID)) (we/WT-VOID)))
-           ((s1 !strbuf) (we/sb-br-if!
-                           (we/sb-op!
-                             (we/sb-lget! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s0 l-foff) 4) (we/OP-I32-ADD)) l-seglen)
-                             (we/OP-I32-GT-U))
-                           1))
-           ((s2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! s1 l-segs) l-foff) (we/OP-I32-ADD)) 2)
-                                    (we/OP-I32-SHL)))
-           ((s3 !strbuf) (we/sb-v128-ld!
-                           (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! s2 l-ks) l-foff) (we/OP-I32-ADD)) 2)
-                                      (we/OP-I32-SHL))
-                           2 src-a))
-           ((s4 !strbuf) (we/sb-v128-st! s3 2 dst-a))
-           ((s5 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br!
-                           (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s4 l-foff) 4) (we/OP-I32-ADD)) l-foff) 0))))
-           ((t0 !strbuf) (we/sb-loop! (we/sb-block! s5 (we/WT-VOID)) (we/WT-VOID)))
-           ((t1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! t0 l-foff) l-seglen) (we/OP-I32-GE-U)) 1))
-           ((t2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t1 l-segs) l-foff) (we/OP-I32-ADD)) 2)
-                                    (we/OP-I32-SHL)))
-           ((t3 !strbuf) (we/sb-f32-ld!
-                           (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t2 l-ks) l-foff) (we/OP-I32-ADD)) 2)
-                                      (we/OP-I32-SHL))
-                           2 src-a))
-           ((t4 !strbuf) (we/sb-f32-st! t3 2 dst-a)))
-      (we/sb-end! (we/sb-end! (we/sb-br!
-        (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! t4 l-foff) 1) (we/OP-I32-ADD)) l-foff) 0))))))
+    (emit-f32-copy! sb (wl/wasm-region-addr p wml out-rn) (wl/wasm-io-out-addr p wml 0)
+                    l-ks l-segs l-seglen l-foff)))
