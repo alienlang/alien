@@ -881,29 +881,37 @@ test-quick: build/alien-compiler $(SELFTEST_COMPILER_DEP) tools
 
 # Opt-in multi-target smoke gate. Each script reports missing optional host tools as SKIP.
 ifdef DARWIN_HOST
-# On a macOS Apple Silicon host: the native host checks, then the Apple Phase 2B suite with --no-skip against the real
-# SDK (SDKROOT defaults to `xcrun --show-sdk-path`).
+# On a macOS Apple Silicon host: independent suites, including Apple Phase 2B with --no-skip against the real SDK
+# (SDKROOT defaults to `xcrun --show-sdk-path`), then the serial native host and Wasm checks.
 test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-test build/alien-ir-verify build/alien-air-eval build/xa_eval_all.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(subst 120,300,$(TIMEOUT_120)) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/win64_test_lsp_doc_parity_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/macos_host_test.aln --no-skip
+# Independent suites, one per processor at a time (MT_JOBS=N overrides). Every one runs even if another fails.
+# Start with win64 LSP, Phase 2B and xcframework. acr_lib_mobile_test comes last: alone it needs more than a third of its
+# limit, and by then the long suites are done or nearly done. run-mt-ci.aln refuses an empty or nonnumeric job count.
 	@set -eu; $(SCRIPT_CACHE_SH); if [ -z "$${SDKROOT:-}" ]; then SDKROOT=$$(xcrun --show-sdk-path 2>/dev/null || true); export SDKROOT; fi; \
-	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/phase2b_apple_test.aln --no-skip
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/lib_objects/acr_lib_mobile_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/platforms/apple/xcframework_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/android/p9_mt_a64_android_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/p10_mt_apple_android_ml_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln
+	jobs="$(MT_JOBS)"; [ -n "$$jobs" ] || jobs=$$(getconf _NPROCESSORS_ONLN) || jobs=; \
+	case "$$jobs" in ''|*[!0-9]*) ;; *) if [ "$$jobs" -gt 16 ] 2>/dev/null; then jobs=16; fi;; esac; \
+	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln -- --jobs "$$jobs" --verbose -- \
+		300s tests/multi_target/toolchain/win64_test_lsp_doc_parity_test.aln \
+		600s tests/multi_target/platforms/apple/phase2b_apple_test.aln --no-skip \
+		600s tests/multi_target/platforms/apple/xcframework_test.aln \
+		120s tests/multi_target/platforms/apple/p10_mt_apple_android_ml_test.aln \
+		120s tests/multi_target/platforms/android/p9_mt_a64_android_test.aln \
+		120s tests/multi_target/wasm32/embedded_maturity_security_test.aln \
+		120s tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln \
+		120s tests/multi_target/wasm32/wasm32_leaf_size_test.aln \
+		120s tests/multi_target/wasm32/wasm32_wave4uc_opt_test.aln \
+		120s tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln \
+		120s tests/multi_target/wasm32/wasm_embedded_example_test.aln \
+		120s tests/multi_target/wasm32/wasm32_unwind_protect_mv_gc_test.aln \
+		120s tests/multi_target/optimizer/w4rd_x64_opt_parity_test.aln \
+		120s tests/multi_target/optimizer/w4re_x64_opt_parity_test.aln \
+		120s tests/multi_target/optimizer/w4rf_x64_opt_parity_test.aln \
+		120s tests/multi_target/optimizer/w4ud_wasm_opt_parity_test.aln \
+		120s tests/multi_target/lib_objects/acr_lib_mobile_test.aln
+# These run alone: the first uses several processors itself and needs more than half of its limit, and the second can
+# measure time (ALIEN_WASM_BASELINE).
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/macos_host_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/wasm32/p12_wasm32_opt_w2_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_leaf_size_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_wave4uc_opt_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/wasm32/wasm_embedded_example_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/wasm32/embedded_maturity_security_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/wasm32/wasm32_unwind_protect_mv_gc_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/optimizer/w4rd_x64_opt_parity_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/optimizer/w4re_x64_opt_parity_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/optimizer/w4rf_x64_opt_parity_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/optimizer/w4ud_wasm_opt_parity_test.aln
 	@printf '[N/A] freestanding_lib_and_air_opt_test.aln: Linux-only (requires build/alien-compiler-selftest and x86-64 ELF host)\n'
 
 # Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison, so the full alien-test

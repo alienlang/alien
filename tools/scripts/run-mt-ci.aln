@@ -5,15 +5,21 @@
 ;;; prints clean `::group::` diagnostics.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln [--jobs N] [--shard I/N] [--no-skip]
+;;;   build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln -- [--jobs N] -- [SECONDSs] SUITE [--ARG ...] ...
+;;; The second form runs only the suites listed after its last `--`, in that order. `SECONDSs` (such as `300s`) limits the next suite in place
+;;; of `--timeout`, and options after a suite go to that suite. macOS `make test-mt` uses it.
 
 (import cli :as cli)
+(import fs_safe :as fs)
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
 
 (type MtEnv (list (pair str str)))
-(type MtJob (tuple str (list str) (? MtEnv) str i64))
+(type MtJob (tuple str (list str) (? MtEnv) str (? i64)))
 (type MtRes (tuple str i64 str str i64))
+;; One suite to run: path, time limit in seconds and its own arguments.
+(type MtSuite (tuple str i64 (list str)))
 
 ;; Declare CLI options for the parallel multi-target suite runner.
 (def- cli-specs () -> (list any)
@@ -180,13 +186,100 @@
       ((s/starts-with full (cat cwd "/tests/compiler/")) "tests/compiler")
       (t dir))))
 
-;; Convert discovered suite paths into `sh/run-parallel` job tuples.
-(def- make-jobs-loop ((paths (list str)) (runner str) (dir str) (env MtEnv) (cwd str) (tsecs i64) (acc (list MtJob))) -> (list MtJob) !fs-ro
-  (if (null paths)
+;; Give every discovered path the same time limit and no arguments.
+(def- plain-suites ((paths (list str)) (tsecs i64) (acc (list MtSuite))) -> (list MtSuite)
+  (if (null paths) (reverse acc) (plain-suites (cdr paths) tsecs (cons (vec (car paths) tsecs nil) acc))))
+
+;; Longest time limit in seconds that a suite can get.
+(def- max-secs () -> i64 1000000000)
+
+;; Read ASCII digits without building a BigInt. Once the limit is exceeded, keep a bounded sentinel but still check every
+;; byte, so even a negative limit with more than 4,300 digits is a bad limit rather than a suite argument.
+(def- limit-digits ((w str) (i i64) (end i64) (v i64)) -> (? i64)
+  (if (fx>= i end) v
+    (let ((b (byte w i)))
+      (if (or (fx< b 48) (fx> b 57)) nil
+        (limit-digits w (fx+ i 1) end (if (fx> v (max-secs)) v (fx+ (fx* v 10) (fx- b 48))))))))
+
+;; Seconds of a time limit such as `300s`, 0 for one outside 1..max-secs such as `0s` or `-1s`, or nil for any other word.
+(def- limit-word ((w str)) -> (? i64)
+  (let* ((n (len w)) (neg (and (fx> n 0) (fx= (byte w 0) 45))) (start (if neg 1 0))
+         (v (if (and (fx> n (fx+ start 1)) (s/ends-with w "s")) (limit-digits w start (fx- n 1) 0) nil)))
+    (cond ((null v) nil) ((and (not neg) (> v 0) (<= v (max-secs))) v) (t 0))))
+
+;; Put listed suites, collected last first with their arguments last first, back in the order they were given.
+(def- in-given-order ((xs (list MtSuite)) (acc (list MtSuite))) -> (list MtSuite)
+  (if (null xs)
+    acc
+    (let ((x (car xs)))
+      (in-given-order (cdr xs) (cons (vec (at x 0) (at x 1) (reverse (at x 2))) acc)))))
+
+;; Parse listed suites: `[SECONDSs] SUITE [--ARG ...]` repeated. `lim` is a limit that waits for its suite, `seen` holds the
+;; normalized paths so far. Returns (error . suites), where error is "" when every word is valid.
+(def- parse-listed ((ws (list str)) (tsecs i64) (lim (? i64)) (seen (map str bool)) (acc (list MtSuite)))
+  -> (pair str (list MtSuite)) !fs-ro
+  (if (null ws)
+    (if (null lim) (cons "" (in-given-order acc nil)) (cons "time limit without a suite" nil))
+    (let* ((w (car ws)) (n (limit-word w)) (full (or (sh/abs-path w) w)))
+      (cond
+        ((not (null n))
+         (if (or (not (null lim)) (fx= n 0))
+           (cons (cat "bad time limit: " w) nil)
+           (parse-listed (cdr ws) tsecs n seen acc)))
+        ((s/starts-with w "-")
+         (if (or (null acc) (not (null lim)))
+           (cons (cat "option without a suite: " w) nil)
+           (let ((s0 (car acc)))
+             (parse-listed (cdr ws) tsecs nil seen (cons (vec (at s0 0) (at s0 1) (cons w (at s0 2))) (cdr acc))))))
+        ((not (or (s/ends-with w "_test.aln") (s/ends-with w "_test.als"))) (cons (cat "unexpected argument: " w) nil))
+        ;; After a link, ".." leads somewhere else than the path text says, so two such paths cannot be compared.
+        ((s/contains (cat "/" w) "/../") (cons (cat "suite path must not contain '..': " w) nil))
+        ((has seen full) (cons (cat "suite listed twice: " w) nil))
+        (t (parse-listed (cdr ws) tsecs nil (put seen full t) (cons (vec w (if (null lim) tsecs lim) nil) acc)))))))
+
+;; Detect Darwin only for a list, so the path guard permits its verified /tmp and /var OS links without changing discovery.
+(def- darwin-host-p () -> bool !exec
+  (let ((r (sys-exec (list "uname" "-s") "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
+
+;; No-follow metadata gives a physical file identity without opening it: #[dev ino uid mode size mtime_ns]. This also
+;; catches hard links and different letter case naming the same file on a case-insensitive filesystem. It relies on the
+;; filesystem to report correct numbers. 0 means that it reports none, so two different files could look like one.
+(def- suite-file-id ((p str)) -> str (!fs-ro !try)
+  (let* ((r (xa-try (lambda () -> any (fd-fstatat -100 p 1))))
+         (st (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (cond
+      ((not (and (vecp st) (fx= (vec-len st) 6))) (error (cat "run-mt-ci: cannot identify suite file: " p)))
+      ((or (equal (at st 0) 0) (equal (at st 1) 0))
+       (error (cat "run-mt-ci: the filesystem reports device or inode number 0, so listed suites cannot be told apart: " p)))
+      (t (cat (str (at st 0)) ":" (str (at st 1)))))))
+
+;; Paths of the listed suites. A missing file, a link at any depth, a folder, a repeated physical file or a file discovery
+;; would leave out is an error. Validate the whole list before starting any child.
+(def- listed-paths ((xs (list MtSuite)) (acc (list str)) (darwin bool) (seen (map str bool))) -> (list str) (!fs-ro !try)
+  (if (null xs)
     (reverse acc)
-    (let ((p (car paths)))
-      (make-jobs-loop (cdr paths) runner dir env cwd tsecs
-        (cons (vec p (list runner "--lib-dir" "lib" "--lib-dir" (import-root cwd dir p) p) env cwd tsecs) acc)))))
+    (let ((p (at (car xs) 0)))
+      (cond
+        ((fs/symlink-ancestor-p (or (sh/abs-path p) p) darwin) (error (cat "run-mt-ci: refusing symlinked suite path: " p)))
+        ((eq (entry-kind p) 'dir) (error (cat "run-mt-ci: not a regular file: " p)))
+        ((null (collect-suites-loop (list p) nil)) (error (cat "run-mt-ci: first line does not mention alien-run: " p)))
+        (t
+         (let ((id (suite-file-id p)))
+           (if (has seen id) (error (cat "run-mt-ci: same suite file listed twice: " p))
+             (listed-paths (cdr xs) (cons p acc) darwin (put seen id t)))))))))
+
+;; Convert suites into `sh/run-parallel` job tuples. When `timer` names a timeout command that `sh/run-parallel` does not
+;; look for, start it here with the same options, so the suite keeps its limit.
+(def- make-jobs-loop ((suites (list MtSuite)) (runner str) (dir str) (env MtEnv) (cwd str) (timer (? str)) (acc (list MtJob))) -> (list MtJob) !fs-ro
+  (if (null suites)
+    (reverse acc)
+    (let* ((s0 (car suites)) (p (at s0 0))
+           (cmd (append (list runner "--lib-dir" "lib" "--lib-dir" (import-root cwd dir p) p) (at s0 2))))
+      (make-jobs-loop (cdr suites) runner dir env cwd timer
+        (cons (if (null timer) (vec p cmd env cwd (at s0 1))
+                (vec p (append (list timer "-k" "2" "--" (str (at s0 1))) cmd) env cwd nil))
+              acc)))))
 
 ;; Verify returned result labels match submitted job paths 1-to-1 in exact order.
 (def- labels-match-p ((jobs (list MtJob)) (results (list MtRes))) -> bool
@@ -230,31 +323,41 @@
           (print "::endgroup::")
           (report-results (cdr results) verbose pass (fx+ fail 1) skips))))))
 
-;; Execute the discovered multi-target suites in parallel and return 0 iff every suite passed.
-(def- run-mt-suite ((dir str) (jobs i64) (si i64) (sn i64) (tsecs i64) (no-skip bool) (strict-skips bool) (verbose bool))
+;; Execute the `listed` suites, or without any the suites found under `dir`, in parallel. Return 0 iff every suite passed.
+(def- run-mt-suite ((dir str) (listed (list MtSuite)) (jobs i64) (si i64) (sn i64) (tsecs i64) (no-skip bool) (strict-skips bool) (verbose bool))
   -> i64 (!io !fs-ro !exec !actors !try)
   (let ((cwd (sh/cwd)))
     (if (null cwd)
       (progn (print-err "run-mt-ci: cannot determine cwd") 1)
       (let* ((runner (sh/path-join cwd "build/alien-run"))
-             (ents (sys-readdir dir)))
+             (find-p (null listed))
+             (darwin (and (not find-p) (darwin-host-p)))
+             ;; `sh/run-parallel` finds this one itself. Otherwise a list also takes `timeout` from a checked PATH folder.
+             (std-timer (or find-p (not (null (sh/find-timeout)))))
+             (timer (if std-timer nil (sh/which "timeout")))
+             (ents (if find-p (sys-readdir dir) nil)))
         (cond
           ((not (sh/exec-p runner))
            (print-err (cat "run-mt-ci: missing executable runner: " runner)) 1)
           ;; After a link, ".." leads somewhere else than the path text says, so refuse it instead of resolving it.
-          ((s/contains (cat "/" dir "/") "/../")
+          ((and find-p (s/contains (cat "/" dir "/") "/../"))
            (print-err (cat "run-mt-ci: --dir must not contain '..': " dir)) 1)
-          ((null ents)
+          ((and find-p (null ents))
            (print-err (cat "run-mt-ci: cannot read directory: " dir)) 1)
           ;; lstat follows a link when the path ends in "/" or "/.", so check the normalized path.
-          ((not (eq (entry-kind (or (sh/abs-path dir) dir)) 'dir))
+          ((and find-p (not (eq (entry-kind (or (sh/abs-path dir) dir)) 'dir)))
            (print-err (cat "run-mt-ci: refusing symlink: " dir)) 1)
+          ((and (not std-timer) (null timer))
+           (print-err (cat "run-mt-ci: no usable timeout or gtimeout in /usr/bin, /bin, /usr/local/bin, ~/.local/bin or an absolute PATH "
+                           "folder; one that other users or a shared group can replace is not used (the macOS admin group is allowed); "
+                           "install GNU coreutils (macOS: brew install coreutils); refusing to run without time limits")) 1)
           (t
-           (let* ((all (collect-suites-loop (list dir) nil))
+           (let* ((all (if find-p (collect-suites-loop (list dir) nil) (listed-paths listed nil darwin (make-map))))
                   (hnames (heavy-names))
                   (split (split-heavy-loop all (build-heavy-map hnames (make-map)) (make-map) nil))
                   (ordered (prepend-ordered-heavy hnames (car split) nil (cdr split)))
                   (selected (if (fx<= sn 1) ordered (shard-paths-loop ordered 0 si sn nil)))
+                  (suites (if find-p (plain-suites selected tsecs nil) listed))
                   (cur-path (sh/getenv-or "PATH" "/usr/bin:/bin"))
                   ;; ALIEN_NO_SKIP demands host tools. CI builds no second compiler, so BASE_ALIEN checks stay visible skips.
                   (env0 (list (cons "PATH" (cat (sh/path-join cwd "build") ":" cur-path))
@@ -262,7 +365,7 @@
                               ;; Suites that run memory-hungry commands of their own run fewer of them beside other suites.
                               (cons "ALIEN_MT_JOBS" (str jobs))))
                   (env (if no-skip (cons (cons "ALIEN_NO_SKIP" "1") env0) env0))
-                  (job-list (make-jobs-loop selected runner dir env cwd tsecs nil)))
+                  (job-list (make-jobs-loop suites runner dir env cwd timer nil)))
              (if (null job-list)
                (progn (print-err (cat "run-mt-ci: discovered 0 executable suites in " dir)) 1)
                (let* ((t0 (sys-time-ns))
@@ -292,30 +395,48 @@
   (let ((a (cdr (sys-argv))))
     (if (and (not (null a)) (equal (car a) "--")) (cdr a) a)))
 
+;; Split words at the first `--` into (options . listed-words).
+(def- split-words ((ws (list str)) (acc (list str))) -> (pair (list str) (list str))
+  (cond
+    ((null ws) (cons (reverse acc) nil))
+    ((equal (car ws) "--") (cons (reverse acc) (cdr ws)))
+    (t (split-words (cdr ws) (cons (car ws) acc)))))
+
 ;; CLI entry point for parallel multi-target CI execution.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((specs (cli-specs))
-         (parsed (cli/parse-args (script-args) specs)))
+         ;; Only words after `--` are a list of suites. Without it an option after a suite would go to the runner.
+         (args (split-words (script-args) nil))
+         (parsed (cli/parse-args (car args) specs)))
     (if (not (cli/ok-p parsed))
       (progn (print-err (cat "run-mt-ci: " (cdr parsed))) 2)
       (let* ((opts (cdr parsed))
              (jobs (get opts "jobs"))
-             (sh-pair (parse-shard-spec (get opts "shard"))))
+             (tsecs (get opts "timeout"))
+             (sh-pair (parse-shard-spec (get opts "shard")))
+             (listed (cond ((null (cdr args)) (cons "" nil))
+                           ((<= tsecs (max-secs)) (parse-listed (cdr args) tsecs nil (make-map) nil))
+                           (t (cons "--timeout is too large" nil)))))
         (cond
           ((not (null (get-or opts "_pos" nil)))
            (print-err (cat "run-mt-ci: unexpected argument(s): "
                            (string-join (get opts "_pos") " ") " (see --help)"))
            2)
+          ((not (equal (car listed) ""))
+           (print-err (cat "run-mt-ci: " (car listed) " (see --help)")) 2)
           ((get opts "help")
            (print (cli/format-usage "run-mt-ci.aln"
-                    "Parallel multi-target CI runner for executable tests/multi_target/**/*_test.{aln,als} suites." specs))
+                    (cat "Parallel multi-target CI runner for executable tests/multi_target/**/*_test.{aln,als} suites.\n"
+                         "To run only some suites, list them after the options and a `--`: [SECONDSs] SUITE [--ARG ...] ...") specs))
            0)
-          ((or (fx< jobs 1) (fx> jobs 16))
+          ((or (< jobs 1) (> jobs 16))
            (print-err "run-mt-ci: --jobs must be in 1..16") 2)
           ((null sh-pair)
            (print-err (cat "run-mt-ci: invalid --shard (expected I/N with 0 <= I < N): "
                            (str (get opts "shard"))))
            2)
+          ((and (pairp (cdr listed)) (fx> (cdr sh-pair) 1))
+           (print-err "run-mt-ci: --shard cannot split listed suites") 2)
           (t
-           (run-mt-suite (get opts "dir") jobs (car sh-pair) (cdr sh-pair)
-                         (get opts "timeout") (get opts "no-skip") (get opts "strict-skips") (get opts "verbose"))))))))
+           (run-mt-suite (get opts "dir") (cdr listed) jobs (car sh-pair) (cdr sh-pair)
+                         tsecs (get opts "no-skip") (get opts "strict-skips") (get opts "verbose"))))))))
