@@ -1643,7 +1643,15 @@
       "tests/stdlib/media/audio/facade_mods/facade_lpc.aln"
       "tests/stdlib/media/wav_checked_mods/fixtures_bytes.aln"
       "tests/stdlib/media/wav_checked_mods/fixtures_checks.aln"
-      "tests/stdlib/media/wav_checked_mods/fixtures_fmt.aln"))
+      "tests/stdlib/media/wav_checked_mods/fixtures_fmt.aln"
+      "tests/game/agmp_mods/audit_rejections.aln"
+      "tests/game/agmp_mods/eval_and_math.aln"
+      "tests/game/agmp_mods/hardening_and_numeric.aln"
+      "tests/game/agmp_mods/reactive_sugar.aln"
+      "tests/game/game_core_mods/collision_extreme_scale.aln"
+      "tests/game/game_core_mods/soa_hardening.aln"
+      "tests/game/replay_mods/hex_edges.aln"
+      "tests/game/replay_mods/wire_roundtrip.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

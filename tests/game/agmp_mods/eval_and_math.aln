@@ -1,0 +1,69 @@
+;;; tests/game/agmp_mods/eval_and_math.aln -- AGMP evaluator and compiler round-trips with safe math and AST bounds.
+
+(module agmp_mods.eval_and_math
+  (import result :as r)
+  (import game.agmp_ast :as gast)
+  (import game.agmp_eval :as geval)
+  (import game.agmp_compile :as gcomp)
+  (import game.agmp_audit :as gaud)
+  (import agmp_mods.support :only
+    (make-test-tel make-test-params mk-deep-add))
+  (export test-eval-and-compile test-safe-math-and-repeat)
+
+  ;; Verifies standard AGMP eval, compile, and independent audit round-trip.
+  (def test-eval-and-compile () -> i64
+    (let* ((src "(mutate (let ((score (tel 1)) (combo (tel 4))) (set-param 0 (clamp (+ 265.0 (* combo 28.0)) 180.0 460.0)) (set-param 4 (* (sin (* (tel 0) 0.1)) 55.0)) (fx 1 1592448255 180.0 540.0 16.0)))")
+           (tel (make-test-tel))
+           (params (make-test-params)))
+      (match (geval/agmp-eval-source src tel params 9)
+        ((r/Err _) 101)
+        ((r/Ok agov)
+         (cond
+           ((not (fx= (len agov) 560)) 102)
+           ((not (fx= (bytes-u32-at agov 0) 1448036161)) 103)
+           ((not (fx= (bytes-u32-at agov 8) 9)) 104)
+           ((not (fx= (bytes-u16-at agov 12) 0)) 105)
+           ((not (fx= (bytes-u16-at agov 14) 1)) 106)
+           ((not (f64= (bytes-f64-at agov 16) 377.0)) 107)
+           (t
+            (match (gcomp/agmp-compile-source src)
+              ((r/Err _) 108)
+              ((r/Ok wasm)
+               (cond
+                 ((fx< (len wasm) 64) 109)
+                 ((not (fx= (gaud/agmp-audit-wasm wasm) 0)) 110)
+                 (t 0))))))))))
+
+  ;; Verifies safe math, repeat/clamp eval-vs-wasm parity, and direct AST API bounds checks.
+  (def test-safe-math-and-repeat () -> i64
+    (let* ((src "(mutate (set-param 2 (/ 10.0 0.0)) (set-param 3 (sqrt -9.0)) (set-param 4 (repeat 3 42.0)) (set-param 5 (begin 99.0 (repeat 0 42.0))) (set-param 6 (clamp 5.0 10.0 2.0)) (repeat 5 (fx 1 255 10.0 20.0 4.0)))")
+           (tel (make-test-tel))
+           (params (make-test-params))
+           (bad-nest (gast/AgmpBinOp 1 (gast/AgmpNum 1.0) (gast/AgmpTel 64)))
+           (big-ast (mk-deep-add 260 (gast/AgmpNum 0.0))))
+      (match (geval/agmp-eval-source src tel params 3)
+        ((r/Err _) 301)
+        ((r/Ok agov)
+         (cond
+           ((not (fx= (bytes-u16-at agov 14) 5)) 302)
+           ((not (f64= (bytes-f64-at agov 32) 0.0)) 303)
+           ((not (f64= (bytes-f64-at agov 40) 0.0)) 304)
+           ((not (f64= (bytes-f64-at agov 48) 0.0)) 307) ;; (repeat 3 42.0) == 0.0
+           ((not (f64= (bytes-f64-at agov 56) 0.0)) 308) ;; (begin 99.0 (repeat 0 42.0)) == 0.0
+           ((not (f64= (bytes-f64-at agov 64) 0.0)) 309) ;; (clamp 5.0 10.0 2.0) == 0.0
+           ;; Direct AST bounds checks on agmp-eval-ast & agmp-compile-ast (incl. nested bounds & >512 node cap)
+           ((match (geval/agmp-eval-ast (gast/AgmpTel 64) tel params 1) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 310)
+           ((match (geval/agmp-eval-ast (gast/AgmpParam -1) tel params 1) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 311)
+           ((match (geval/agmp-eval-ast (gast/AgmpSetParam 64 (gast/AgmpNum 1.0)) tel params 1) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 312)
+           ((match (gcomp/agmp-compile-ast (gast/AgmpTel 64)) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 313)
+           ((match (gcomp/agmp-compile-ast (gast/AgmpParam -1)) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 314)
+           ((match (gcomp/agmp-compile-ast (gast/AgmpRepeat 1025 (gast/AgmpNum 1.0))) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 315)
+           ((match (geval/agmp-eval-ast bad-nest tel params 1) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 316)
+           ((match (gcomp/agmp-compile-ast bad-nest) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 317)
+           ((match (geval/agmp-eval-ast big-ast tel params 1) ((r/Err rc) (not (fx= rc -4))) ((r/Ok _) t)) 318)
+           ((match (gcomp/agmp-compile-ast big-ast) ((r/Err rc) (not (fx= rc -4))) ((r/Ok _) t)) 319)
+           (t
+            (match (gcomp/agmp-compile-source src)
+              ((r/Err _) 305)
+              ((r/Ok wasm) (if (fx= (gaud/agmp-audit-wasm wasm) 0) 0 306)))))))))
+)

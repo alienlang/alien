@@ -1,0 +1,66 @@
+;;; tests/game/agmp_mods/audit_rejections.aln -- AGMP audit rejection checks for malformed and adversarial Wasm.
+
+(module agmp_mods.audit_rejections
+  (import result :as r)
+  (import game.agmp_ast :as gast)
+  (import game.agmp_compile :as gcomp)
+  (import game.agmp_audit :as gaud)
+  (import agmp_mods.support :only
+    (w-sleb mk-adv-wasm))
+  (export test-audit-rejections)
+
+  ;; Verifies fail-closed audit rejections for corrupt headers, imports, bad globals, infinite loops, and bad sigs.
+  (def test-audit-rejections () -> i64
+    (let* (((bad-imp !strbuf) (strbuf-new 24))
+           ((bad-imp !strbuf) (strbuf-push-u32! (strbuf-push-u32! bad-imp 1836278016) 1))
+           ((bad-imp !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! bad-imp 2) 1) 0))
+           ((bad-imp !strbuf) (strbuf-push-u32! (strbuf-push-u32! bad-imp 0) 0))
+           (imp-wasm (strbuf-to-str bad-imp))
+           ;; Valid benign f7 body: 0 locals, i32.const 0, end
+           ((ok-f7 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 0) 65) 0) 11))
+           (ok-b (strbuf-to-str ok-f7))
+           ;; Infinite loop bypassing fuel: global.get 0, drop, i32.const 100, global.set 0, loop void, br 0, end, i32.const 0, end
+           ((inf1 !strbuf) (strbuf-new 24))
+           ((inf1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf1 0) 35) 0) 26))
+           ((inf1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (w-sleb (strbuf-push-byte! inf1 65) 100) 36) 0))
+           ((inf1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf1 3) 64) 12) 0))
+           ((inf1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf1 11) 65) 0) 11))
+           ;; Fuel-incrementing infinite loop: loop void, global.get 0, i32.const 1, i32.add, global.set 0, br 0, end, i32.const 0, end
+           ((inf2 !strbuf) (strbuf-new 24))
+           ((inf2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf2 0) 3) 64))
+           ((inf2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf2 35) 0) 65) 1))
+           ((inf2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf2 106) 36) 0))
+           ((inf2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! inf2 12) 0) 11) 65))
+           ((inf2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! inf2 0) 11))
+           ;; Unbalanced block missing end: 0 locals, block void, i32.const 0, end
+           ((unbal !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 0) 2) 64) 65) 0) 11))
+           ;; Cumulative locals > 256 (3 entries x 100 i32 = 300 > 256)
+           ((bigloc !strbuf) (strbuf-new 16))
+           ((bigloc !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! bigloc 3) 100) 127))
+           ((bigloc !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! bigloc 100) 127) 100) 127))
+           ((bigloc !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! bigloc 65) 0) 11)))
+      (cond
+        ((not (fx= (gaud/agmp-audit-wasm "not-a-wasm-binary-at-all") -7)) 201)
+        ((not (fx= (gaud/agmp-audit-wasm imp-wasm) -2)) 202)
+        ;; Sanity control: benign valid synthetic module passes audit
+        ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil ok-b)) 0)) 206)
+        ;; Global init bypasses: g0 > 250000, g0 < 0, g2 != 0
+        ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 2147483647 0 nil nil ok-b)) -2)) 207)
+        ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm -1 0 nil nil ok-b)) -2)) 208)
+        ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 -999 nil nil ok-b)) -2)) 209)
+        ;; Infinite loop & fuel-increment bypasses
+        ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil (strbuf-to-str inf1))) -2)) 210)
+        ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil (strbuf-to-str inf2))) -2)) 211)
+        ;; Wrong agmp_mutate signature, duplicate export, unbalanced block, >256 cumulative locals
+        ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 t nil ok-b)) -2)) 212)
+        ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil t ok-b)) -2)) 213)
+        ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil (strbuf-to-str unbal))) -2)) 214)
+        ((not (fx= (gaud/agmp-audit-wasm (mk-adv-wasm 250000 0 nil nil (strbuf-to-str bigloc))) -2)) 215)
+        ;; Parser & compiler syntax/bound rejections
+        ((match (gcomp/agmp-compile-source "(mutate (unknown-op 1 2))") ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 203)
+        ((match (gcomp/agmp-compile-source "(mutate (+ unbound_x 1.0))") ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 204)
+        ((match (gcomp/agmp-compile-source "(repeat 9999 1.0)") ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 205)
+        ((match (gast/agmp-parse-source "1152921504606846976") ((r/None) nil) ((r/Some _) t)) 216)
+        ((match (gast/agmp-parse-source "(let ((10000000000000000000 1.0)) 1.0)") ((r/None) nil) ((r/Some _) t)) 217)
+        (t 0))))
+)
