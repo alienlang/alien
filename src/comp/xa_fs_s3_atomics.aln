@@ -849,7 +849,7 @@
       (let* ((pnm (xa-air-rt-s-name (nth 4 f)))
              (pb (xa-fs-s3-check-struct-ptr (nth 4 f) (nth 2 f) env nil "field-slice"))
              (bm (xa-sb-get-val "xa-s-bor-params" env))
-             (root (cat (if (and (mapp bm) (has bm pnm)) "bor:" "ptr:") pnm))
+             (root (cat (if (and (mapp bm) (has bm pnm)) "bor:" "xa-s-param:") pnm))
              (pbase (nth 3 pb))
              (sub-b (list psym lsym (nth 2 pb) bsym ety root))
              (fs1 (xa-cl3 lnm z cnt (xa-cl3 z lnm (- 0 cnt) fs)))

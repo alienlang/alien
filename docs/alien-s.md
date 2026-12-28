@@ -212,6 +212,14 @@ The expander ([`xa_air_rt_expand.aln`](../src/air/rt/xa_air_rt_expand.aln)) is a
 All multi-byte slice accesses are unaligned little-endian and fail closed with a `bounds` trap (`rt_prim_oob`) on out-of-range indices or negative slice lengths:
 
 - **`(len s)` / `(slice-len s)`:** Returns the supplied signed byte length of `s` (or element count for a typed `const-table`).
+- **`(slice-from-addr addr len)` and `(slice-addr s)` (native):** Give the view an explicit read-only type in
+  a binding: `(let ((s (slice u8) (slice-from-addr addr len))) ...)`. The input address is an `i64` or `u64`
+  word and the length is an element count. Float views require `--allow-fp-simd` and natural base alignment.
+  Invalid literal spans are rejected at compile time. Dynamic spans trap on negative or oversized lengths,
+  misalignment, null with nonzero length, or address wraparound. The caller supplies a live memory span.
+  `(slice-addr s)` returns the base address bits as `u64` for caller-owned storage. The same restriction
+  applies to subviews and to arguments forwarded through helper leaves. Stack buffers, module statics,
+  constants and `:borrowed` parameters cannot be exposed through this form.
 - **`(slice-null? s)`:** Returns `bool` (`t` iff the base pointer word of slice `s` is `0` / `NULL`). Accepts a borrowed `(slice u8)` or `(slice u8 mut)` parameter in a single compare instruction without exposing raw pointer addresses, allowing freestanding C-ABI leaves to fail closed on hostile `(NULL, non_zero_len)` inputs natively.
 - **`(at s i)` / `(slice-ref s i)` / `(table-ref t i)`:** Checks `0 <= i < len` and returns the zero-extended byte (`0..255`), or the bounds-checked element of a read-only `const-table`.
 - **`(load-u16 s i)`, `(load-u32 s i)`, `(load-u64 s i)`:** Check `len >= w` and `0 <= i <= len - w` without wraparound; `load-u16` and `load-u32` zero-extend to `i64`, while `load-u64` returns the raw 64-bit word.
@@ -251,7 +259,7 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
   module or an external leaf declared via `(extern-leaf ...)` in a separately compiled `.o` module.
 - **Multi-word scalar returns (`(values T0 T1)` and typed `let-mv`):**
   - Internal `def-` leaves may return any 2-word scalar pair `(values T0 T1)` over `{i64, u64, i32, u32, usize, isize, f32, f64, c-ptr, (ptr ...)}` across x86-64 (`rax`/`rdx`/`xmm0`/`xmm1`), AArch64 (`x0`/`x1`/`d0`/`d1`), and `wasm32-none` (emitting the `+multivalue` target feature). Callers bind results via `(let-mv ((a T0) (b T1)) (call-leaf callee ...) body...)` with strict signedness and type matching.
-  - A `(ptr ...)` lane may be filled with an `i64` address, and that return is the language's one integer-to-pointer form.
+  - A `(ptr ...)` lane may be filled with an `i64` address.
     `(def- as-ptr ((addr i64)) -> (values (ptr u32 mut) i64) (return (values addr 0)))` turns an address that a C caller
     stored in a record back into a typed pointer, which is how the shipped touch leaves recover node and index arrays.
     The declared element type and `mut` are the author's assertion, because the compiler knows nothing about where the
@@ -260,6 +268,13 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     `(ptr ...)` itself still apply, and dereferencing 0 traps instead of reading address zero. Native targets keep all
     64 address bits, while `wasm32-none` reduces the address to 32 bits.
   - Exported native `def` leaves support homogeneous 64-bit pairs (`{i64, u64, usize, isize, c-ptr, ptr} x 2` or `(values f64 f64)`), emitting C-ABI `typedef struct <sym>_ret_t { ... v0; ... v1; } <sym>_ret_t;` in `--emit-header`. Exported `(values ...)` returns are rejected fail-closed on `wasm32-none` (use `def-` internally or out-pointer parameters at the C-ABI boundary).
+- **Indirect C aggregate returns:** A public native leaf may declare `-> (c-struct Name (field type) ...)`
+  for a naturally aligned C aggregate larger than 16 bytes. Write `(return e0 e1 ...)` with one expression
+  per field in declaration order. The generated C99 header declares the result type and the C prototype.
+  SysV AMD64 uses `rdi` for the result slot, shifts integer arguments and returns that address in `rax`.
+  AAPCS64 uses `x8` for the result slot and leaves the visible arguments in their usual locations.
+  SysV leaves can take up to 15 visible GPR words. AAPCS64 homogeneous floating-point aggregates and
+  `call-leaf` with a C aggregate result are outside this form's supported ABI.
 - **Opt-in whole-entry bounded recursion (`--allow-bounded-recursion`, `--max-stack-bytes <B>`):**
   - Without `--allow-bounded-recursion`, direct and mutual recursion cycles are rejected statically within each module.
   - With `--allow-bounded-recursion`, cyclic call-graph SCCs are accepted only when every SCC member is a non-exported `def-` carrying `(attrs (max-depth N))` (`1 <= N <= 64`, never combined with `isr`), takes a trailing immutable unshadowed `i64`/`u64` depth parameter (`<= 15` user ABI words), increments exact `(+ depth 1)` on every intra-SCC edge (verified on both source AST and lowered SSA AIR-L), enters through a single entry symbol initialized with literal `0`, never escapes via `leaf-addr`, and satisfies the whole-entry worst-case stack budget `(N + 2) * max_scc_frame + caller_prefix + downstream <= --max-stack-bytes` (default `65536`, charging `N + 2` activations to cover depths `0..N` plus the trapping activation at `N + 1`, over-alignment padding, and x86-64 external trap-call return addresses).
@@ -412,10 +427,9 @@ Typed Alien-S closes the gap with `gcc -O3` without disabling safety checks by c
 
 ## Module-Level Static Storage, TLS, and Wasm32 Linear Memory
 
-Freestanding and `--alien-s` modules may declare module-level state. Leaves stay stateless by default: every static
-declaration is mutable and is rejected unless the module is compiled with `--allow-static-mut`, so existing
-`--strict-unpriv` modules and verifier runs keep their fail-closed zero-`.data`/`.bss` contract unchanged. Immutable
-tables keep using `const-table` / `const-bytes` in `.rodata`.
+Freestanding and `--alien-s` modules may declare module-level storage. Mutable declarations require
+`--allow-static-mut`. Native objects can also carry immutable `static-data :ro` alongside `const-table`
+and `const-bytes`.
 
 ```lisp
 (static-buf page 4096 :align 4096)                        ; .bss, page aligned, (slice u8 mut) of length 4096
@@ -444,6 +458,13 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
   (Mach-O64 `__DATA,__data`, Wasm32 `.data.<name>`). `u8` data binds as a byte slice, `f32`/`f64` data as a typed
   float slice, and `u16`/`u32`/`u64`/`i64` data as a typed table read with `(table-ref t i)` and written with
   `(table-set! t i v)` (unsigned index check against `N`, unsigned value range check for `u16`/`u32`).
+- **`(static-data name type (v0 ...) :ro [:align N] [:export])`:** Immutable array or naturally aligned
+  `(c-struct Name (field type) ...)` with one initializer per element or field. Floating-point fields require `--allow-fp-simd`. Address slots accept
+  `(leaf-addr leaf)` or `(static-addr name)` in `u64` or `c-ptr`. Both support forward references
+  within the module. The emitted object uses `.rodata.static` for literal-only ELF data and `.data.rel.ro.static`
+  for ELF address slots. Mach-O uses `__TEXT,__const` and `__DATA_CONST,__const` respectively, and COFF
+  uses `.rdata`. Use RELRO when linking ELF position-independent images. With `:export`, another
+  object in the image can declare the matching C `extern const` object and call its function pointers.
 - **`(static-i64 name init [:align N] [:atomic] [:tls] [:export])` / `(static-u32 ...)` / `(static-u16 ...)` / `(static-u8 ...)`:** one naturally aligned word or sub-word
   (`:align` may only raise the natural `8`/`4`/`2`/`1`). `init == 0` goes to `.bss` (`.tbss` with `:tls`), other values to
   `.data` (`.tdata`).
@@ -526,13 +547,12 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
 
 ### Verification Contract
 
-- `--emit-mir` appends `(sdata-table ("label" "section" size align (flags... (off N) (sym "name"))) ...)` to the MIR
-  dump. `alien-ir-verify --strict-unpriv --allow-static-mut [--allow-tls --tls-model local-exec --android-api N]`
-  (note that `--allow-static-mut` is the sole opt-in flag covering `static-buf`, `static-data`, and `static-i64`/`u32`/`u16`/`u8` -- there is no `--allow-static-data` or read-only static mode, and `--allow-static-mut` always requires `--strict-unpriv`)
-  validates every row (static label namespace, mutable `rw` kind, single kind tag among `buf`/`data`/`i64`/`u32`/`u16`/`u8`, allowlisted section for its kind, size, alignment,
-  and offset consistency, TLS section agreement, the Android API 29 TLS gate, and canonical per-section ordering with
-  exact non-overlap arithmetic) and binds every `lea-rip` / `adr-lbl` reference to a declared row (forged or
-  undeclared static symbols and static labels used by any other instruction are rejected).
+- `--emit-mir` appends a `(sdata-table ...)` to the MIR dump. Each row records the static label, section,
+  size, alignment, `rw` or `ro` access, kind, `(off N)`, `(sym "name")`, and any `(reloc N "target")` slots.
+  `alien-ir-verify --strict-unpriv` validates section placement, alignment, non-overlap and exact object
+  relocations. It binds every `lea-rip` or `adr-lbl` static reference to a declared row and rejects writes
+  through read-only rows. Add `--allow-static-mut` for mutable rows, and `--allow-tls --tls-model local-exec`
+  for TLS (`--android-api N` must specify at least 29 on Android).
 - A fail-closed forward dataflow then runs over every function of the module. Registers and frame slots carry
   abstract values (untracked integer; integer interval with a value id, a power-of-two alignment, and a symbolic
   upper bound such as `off <= 64 - n`; static pointer `row + [lo, hi]`; tainted static-derived value; or frame

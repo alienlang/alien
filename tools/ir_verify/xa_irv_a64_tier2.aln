@@ -9,7 +9,6 @@
   (if (not (and (pairp ev) (fx>= (xav-list-len ev) 2) (equal (xav-air-id (car ev)) "ev")))
     nil
     (xav-t2-find-sec-loop (cdr (cdr ev)) tag)))
-
 ;; Tail loop finding a section tagged `tag` in evidence sections `xs`.
 (def- xav-t2-find-sec-loop (xs (tag str))
   (cond
@@ -61,7 +60,10 @@
          (a64-p (equal arch "a64"))
          (gcap (if a64-p 8 6))
          (fcap (cond ((not v2-p) 8) (a64-p 16) (t 15))))
-    (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap preps 0 0 0 0 0 nil)))
+    (if (and a64-p (xav-t2-conv-has-p conv "a64-sret"))
+      (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr preps) 1 0 0 0 0
+        (list (list 0 (car preps) "gpr" 8)))
+      (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap preps 0 0 0 0 0 nil))))
 
 ;; Tail loop for xav-t2-recompute-layout building `(POS REP CLASS LOC)` entries.
 (def- xav-t2-recompute-loop ((arch str) (v2-p bool) (fstk-p bool) (gcap i64) (fcap i64) reps (pos i64) (gi i64) (fi i64) (t2 i64)
@@ -124,8 +126,7 @@
        (equal (nth 0 got) (nth 0 exp))
        (xav-t2-rep-eq-p (nth 1 got) (nth 1 exp))
        (equal (xav-air-id (nth 2 got)) (nth 2 exp))
-       (let ((gl (nth 3 got))
-             (el (nth 3 exp)))
+       (let ((gl (nth 3 got)) (el (nth 3 exp)))
          (cond
            ((and (stringp el) (equal (xav-air-id gl) el)) t)
            ((and (fixnump el) (equal gl el)) t)
@@ -238,18 +239,18 @@
     (let ((p (car ps)))
       (xav-t2-param-reps (cdr ps) (cons (if (and (pairp p) (pairp (cdr p))) (nth 1 p) "val") acc)))))
 
-;; Derive convention list (`(fs-stack ...)` / `(raw-f64-v2 raw-mv)` / `(raw-f64-v2)` / `(raw-mv)` / `'legacy`) from AIR-L function attrs.
+;; Derive the ABI convention list from AIR-L function attributes.
 (def- xav-t2-air-conv (attrs)
   (let* ((c0 (if (xav-t2-conv-has-p attrs "raw-mv") (list "raw-mv") nil))
          (c1 (if (xav-t2-conv-has-p attrs "raw-f64-v2") (cons "raw-f64-v2" c0) c0))
          (c2 (if (xav-t2-conv-has-p attrs "fs-stack") (cons "fs-stack" c1) c1)))
-    (if (null c2) "legacy" c2)))
-
-;; True when two convention descriptors represent the exact same subset of `{fs-stack, raw-f64-v2, raw-mv}`.
+    (cond ((xav-t2-conv-has-p attrs "a64-sret") (cons "a64-sret" c2)) ((null c2) "legacy") (t c2))))
+;; True when both descriptors enable the same ABI modes.
 (def- xav-t2-conv-eq-p (a b) -> bool
   (and (eq (xav-t2-conv-has-p a "raw-f64-v2") (xav-t2-conv-has-p b "raw-f64-v2"))
        (eq (xav-t2-conv-has-p a "raw-mv") (xav-t2-conv-has-p b "raw-mv"))
-       (eq (xav-t2-conv-has-p a "fs-stack") (xav-t2-conv-has-p b "fs-stack"))))
+       (eq (xav-t2-conv-has-p a "fs-stack") (xav-t2-conv-has-p b "fs-stack"))
+       (eq (xav-t2-conv-has-p a "a64-sret") (xav-t2-conv-has-p b "a64-sret"))))
 
 ;; Extract destination binding rep types from an AIR-L `=` LHS: either `(v ty)` or `((v1 t1) (v2 t2) ...)`.
 (def- xav-t2-lhs-reps (lhs)

@@ -292,6 +292,28 @@
     (let* ((r (car rs)) (f (nth 4 r)) (sec (str (nth 1 r))))
       (xwo-rows-loop (cdr rs)
         (cons (list (nth 0 r) (if (equal sec ".rodata") ".rdata" sec) (nth 2 r) (nth 3 r) (xwo-fget f "off") (xwo-fget f "sym") (xwo-fhas f "export")) acc)))))
+;; Verify COFF's ADDR64 sites against the source rows and require defined targets and zero inline addends.
+(def- xwo-data-rels ((form list) (rdata str) (rels list) (gm map)) -> bool
+  (let* ((rows (cdr (xav-sd-split form)))
+         (slots (xav-list-fold
+                  (lambda ((m map) row) -> map
+                    (let* ((flags (nth 4 row)) (base (xwo-fget flags "off")))
+                      (xav-list-fold (lambda ((a map) f) -> map
+                                       (if (and (pairp f) (equal (str (car f)) "reloc"))
+                                         (put a (+ base (nth 1 f)) (nth 2 f)) a)) m flags)))
+                  (map) rows)))
+    (and (fx= (map-len slots) (xav-list-len rels))
+         (xwo-data-rel-slots rdata rels gm slots (map)))))
+
+;; Match one relocation to each verified 8-byte slot.
+(def- xwo-data-rel-slots ((s str) (rs list) (gm map) (slots map) (seen map)) -> bool
+  (if (null rs) t
+    (let* ((r (car rs)) (off (car r)) (name (nth 1 r)) (sy (get-or gm name nil)))
+      (and (has slots off) (not (has seen off)) (equal (get slots off) name)
+           (fx= (nth 2 r) 1) sy (fx> (at sy 1) 0)
+           (fx<= (fx+ off 8) (len s)) (xwo-zero-p s off (fx+ off 8))
+           (xwo-data-rel-slots s (cdr rs) gm slots (put seen off t))))))
+
 ;; Read-only table rows `(label ".rdata" size 1 offset label nil)`.
 (def- xwo-ro-rows ((form list)) -> list (xwo-map (lambda (x) (list (nth 0 x) ".rdata" (nth 2 x) 1 (nth 1 x) (nth 0 x) nil)) (xaw-ro-list form)))
 ;; Storage error over `rows`: each section's rows must be aligned and disjoint and must end exactly at the section size.
@@ -424,7 +446,8 @@
           ((stringp tf) tf)
           ((not (equal (xwo-merge tc tf nil) (rl ".text"))) ".text relocations differ from the verified MIR")
           ((not (null (xwo-storage-err ss rows '(".rdata" ".data" ".bss")))) (xwo-storage-err ss rows '(".rdata" ".data" ".bss")))
-          ((not (and (null (rl ".rdata")) (null (rl ".data")) (null (rl ".xdata")) (null (rl ".drectve")))) "relocation in a section that has none in phase W1")
+          ((not (xwo-data-rels form (xwo-raw obj ss ".rdata") (rl ".rdata") gm)) ".rdata address relocations differ from the verified slots")
+          ((not (and (null (rl ".data")) (null (rl ".xdata")) (null (rl ".drectve")))) "relocation in a section that has none in phase W1")
           ((not (equal (xwo-raw obj ss ".xdata") (at u 0))) ".xdata differs from the verified prologues")
           ((not (equal (xwo-raw obj ss ".pdata") (at u 1))) ".pdata differs from the verified function extents")
           ((not (equal (rl ".pdata") (at u 2))) ".pdata relocations differ from the verified function extents")

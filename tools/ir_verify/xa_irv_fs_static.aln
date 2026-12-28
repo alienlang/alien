@@ -54,18 +54,22 @@
 ;;; A verified row is `#(label sec size align flags off sym ew)`: `flags` is the flag set, `sym` the emitted object
 ;;; symbol, and `ew` the element width a slice length counts (8/4 for f64/f32 `static-data`, else 1).
 
-;; Parse a row's flag list into `#(flag-set off sym)` (off -1 / sym nil when absent), or nil on a malformed element.
-(def- xav-sd-flags ((fl any) (m xai-str-set) (off i64) (sym any)) -> any
+;; Parse a row's flag list into `#(flag-set off sym relocations)` (off -1 / sym nil when absent), or nil on a malformed element.
+(def- xav-sd-flags ((fl any) (m xai-str-set) (off i64) (sym any) (rels list)) -> any
   (cond
-    ((null fl) (vec m off sym))
+    ((null fl) (vec m off sym (reverse rels)))
     ((not (pairp fl)) nil)
     ((let ((x (car fl))) (and (pairp x) (equal (str (car x)) "off") (pairp (cdr x)) (fixnump (nth 1 x)) (null (cdr (cdr x)))))
-     (if (fx>= off 0) nil (xav-sd-flags (cdr fl) m (nth 1 (car fl)) sym)))
+     (if (or (fx>= off 0) (fx< (nth 1 (car fl)) 0)) nil (xav-sd-flags (cdr fl) m (nth 1 (car fl)) sym rels)))
     ((let ((x (car fl))) (and (pairp x) (equal (str (car x)) "sym") (pairp (cdr x)) (stringp (nth 1 x)) (null (cdr (cdr x)))))
-     (if (not (null sym)) nil (xav-sd-flags (cdr fl) m off (nth 1 (car fl)))))
+     (if (not (null sym)) nil (xav-sd-flags (cdr fl) m off (nth 1 (car fl)) rels)))
+    ((let ((x (car fl)))
+       (and (pairp x) (equal (str (car x)) "reloc") (xav-sd-plist-p x) (fx= (xav-list-len x) 3)
+            (fixnump (nth 1 x)) (stringp (nth 2 x))))
+     (xav-sd-flags (cdr fl) m off sym (cons (cdr (car fl)) rels)))
     ((let ((x (car fl))) (and (symbolp x) (not (null x))
-                              (xav-sd-any-eq (str x) '("rw" "zero" "tls" "atomic" "export" "buf" "data" "i64" "u32" "u16" "u8" "f32" "f64" "fpu-profile" "cpu-profile"))))
-     (if (has m (str (car fl))) nil (xav-sd-flags (cdr fl) (put m (str (car fl)) t) off sym)))
+                              (xav-sd-any-eq (str x) '("rw" "ro" "zero" "tls" "atomic" "export" "buf" "data" "i64" "u32" "u16" "u8" "f32" "f64" "fpu-profile" "cpu-profile"))))
+     (if (has m (str (car fl))) nil (xav-sd-flags (cdr fl) (put m (str (car fl)) t) off sym rels)))
     (t nil)))
 
 ;; True when `sec` is `p` followed by at least one byte.
@@ -73,14 +77,23 @@
 
 ;; True when `sec` is a default static section or a strictly allowlisted custom section for row kind flags `fs`:
 ;; zero-fill `static-buf` in `.bss`/`.bss.<n>`/`.alien.<n>`, `static-data` in `.data`/`.data.<n>`/`.alien.<n>`, and
-;; words in `.bss`/`.data`/`.tbss`/`.tdata` by zero-init and TLS. RELRO, init/fini arrays, and code are never allowed.
+;; words in `.bss`/`.data`/`.tbss`/`.tdata` by zero-init and TLS. Only immutable data can use read-only and RELRO sections.
 (def- xav-sd-sec-ok-p ((sec str) (fs xai-str-set)) -> bool
-  (and (not (xav-sd-any-pfx-p sec '(".data.rel.ro" ".bss.rel.ro")))
-       (cond
-         ((has fs "buf") (or (equal sec ".bss") (xav-sd-cust-p sec ".bss.") (xav-sd-cust-p sec ".alien.")))
-         ((has fs "data") (or (equal sec ".data") (xav-sd-cust-p sec ".data.") (xav-sd-cust-p sec ".alien.")))
-         ((has fs "tls") (equal sec (if (has fs "zero") ".tbss" ".tdata")))
-         (t (equal sec (if (has fs "zero") ".bss" ".data"))))))
+  (cond
+    ((has fs "ro") (xav-sd-any-eq sec '(".rodata" ".rodata.static" ".data.rel.ro" ".data.rel.ro.static")))
+    ((xav-sd-any-pfx-p sec '(".data.rel.ro" ".bss.rel.ro")) nil)
+    ((has fs "buf") (or (equal sec ".bss") (xav-sd-cust-p sec ".bss.") (xav-sd-cust-p sec ".alien.")))
+    ((has fs "data") (or (equal sec ".data") (xav-sd-cust-p sec ".data.") (xav-sd-cust-p sec ".alien.")))
+    ((has fs "tls") (equal sec (if (has fs "zero") ".tbss" ".tdata")))
+    (t (equal sec (if (has fs "zero") ".bss" ".data")))))
+
+;; Check that each declared address is aligned, wholly inside its row, and follows the previous slot.
+(def- xav-sd-reloc-slots-p ((xs list) (sz i64) (end i64)) -> bool
+  (if (null xs) t
+    (let* ((r (car xs)) (o (nth 0 r)) (name (nth 1 r)))
+      (and (>= o end) (<= o (- sz 8)) (= (mod o 8) 0)
+           (fx> (len name) 0) (xav-sd-chars-p name 0 (len name))
+           (xav-sd-reloc-slots-p (cdr xs) sz (+ o 8))))))
 
 ;; Validate one sdata-table row against the static storage contract and capability flags; returns a row vector or an
 ;; error string. `cap` = `#(allow-mut allow-tls tls-ok android-api-ok)`.
@@ -88,7 +101,7 @@
   (if (not (and (pairp r) (xav-sd-plist-p r) (fx= (xav-list-len r) 5)))
     (cat "malformed sdata-table row: " (format-sexp r))
     (let* ((lbl (nth 0 r)) (sec (nth 1 r)) (sz (nth 2 r)) (al (nth 3 r))
-           (fp (xav-sd-flags (nth 4 r) (map) -1 nil)))
+           (fp (xav-sd-flags (nth 4 r) (map) -1 nil nil)))
       (cond
         ((not (and (stringp lbl) (xav-sd-pfx-p lbl "xsd_") (xav-sd-chars-p lbl 0 (len lbl))))
          (cat "sdata-table row label is not a static storage symbol: " (format-sexp lbl)))
@@ -99,7 +112,7 @@
         ((not (and (fixnump al) (fx>= al 1) (fx<= al 4096) (fx= (fxand al (fx- al 1)) 0)))
          (cat "sdata-table row " lbl " has an invalid alignment"))
         (t
-         (let* ((fs (at fp 0)) (off (at fp 1)) (sym (at fp 2))
+         (let* ((fs (at fp 0)) (off (at fp 1)) (sym (at fp 2)) (rels (at fp 3)) (ro (has fs "ro"))
                 (tls (has fs "tls")) (zero (has fs "zero"))
                 (word (or (has fs "i64") (has fs "u32") (has fs "u16") (has fs "u8")))
                 (nkind (fx+ (fx+ (if (has fs "buf") 1 0) (if (has fs "data") 1 0))
@@ -109,13 +122,19 @@
                 (ew (cond ((has fs "f64") 8) ((has fs "f32") 4) (t 1))))
            (cond
              ((not (fx= nkind 1)) (cat "sdata-table row " lbl " must carry exactly one of buf/data/i64/u32"))
-             ((not (has fs "rw")) (cat "sdata-table row " lbl " must be rw (static storage is always mutable)"))
+             ((eq ro (has fs "rw")) (cat "sdata-table row " lbl " must carry exactly one of rw/ro"))
+             ((and ro (not (has fs "data"))) (cat "sdata-table row " lbl " read-only storage requires static-data"))
+             ((and (xav-sd-any-eq sec '(".data.rel.ro" ".data.rel.ro.static")) (null rels)) (cat "sdata-table row " lbl " RELRO storage requires address relocations"))
+             ((and rels (not (and ro (fx>= al 8) (xav-sd-any-eq sec '(".data.rel.ro" ".data.rel.ro.static" ".rodata"))
+                                   (xav-sd-reloc-slots-p rels sz 0))))
+              (cat "sdata-table row " lbl " has invalid address relocation slots"))
              ((fx< off 0) (cat "sdata-table row " lbl " is missing (off N)"))
              ((not (and (stringp sym) (fx> (len sym) 0) (fx<= (len sym) 256) (xav-sd-chars-p sym 0 (len sym))))
               (cat "sdata-table row " lbl " is missing a valid (sym \"name\")"))
              ((not (fx= (fxand off (fx- al 1)) 0)) (cat "sdata-table row " lbl " offset violates its alignment"))
              ((and word (or (not (fx= sz wsz)) (fx< al wsz))) (cat "sdata-table row " lbl " is not a naturally aligned static word"))
              ((and (or tls (has fs "atomic")) (not word)) (cat "sdata-table row " lbl " :tls/:atomic require static-i64/static-u32"))
+             ((and (has fs "f32") (has fs "f64")) (cat "sdata-table row " lbl " has conflicting element widths"))
              ((and (fx> ew 1) (not (has fs "data"))) (cat "sdata-table row " lbl " f32/f64 flags require static-data"))
              ((and (has fs "buf") (not zero)) (cat "sdata-table row " lbl " static-buf must be zero-fill"))
              ((and (has fs "data") zero) (cat "sdata-table row " lbl " static-data cannot be zero-fill"))
@@ -134,11 +153,11 @@
                    (not (and (xav-v5-row-lbl-p lbl) (equal sec ".bss") (fx= sz 8) (fx= al 8) (has fs "i64") zero
                              (not tls) (not (has fs "atomic")) (not (has fs "export")))))
               (cat "sdata-table row " lbl " violates compiler-owned private cpu-profile static contract"))
-             ((and (not (has fs "fpu-profile")) (not (has fs "cpu-profile")) (not (at cap 0))) (cat "static " lbl " requires --strict-unpriv --allow-static-mut"))
+             ((and (not ro) (not (has fs "fpu-profile")) (not (has fs "cpu-profile")) (not (at cap 0))) (cat "static " lbl " requires --strict-unpriv --allow-static-mut"))
              ((and tls (not (and (at cap 1) (at cap 2))))
               (cat "TLS static " lbl " requires --allow-tls --allow-static-mut on a hosted ELF64 Linux/Android target"))
              ((and tls (not (at cap 3))) (cat "TLS static " lbl " on Android requires --android-api 29 or newer"))
-             (t (vec lbl sec sz al fs off sym ew)))))))))
+             (t (vec lbl sec sz al fs off sym ew rels)))))))))
 
 ;; Validate all rows into a `label -> row` map in canonical layout order (rows grouped per section with ascending,
 ;; non-overlapping offsets, checked in O(S) with exact arithmetic); returns `(cons map nil)` or `(cons nil err)`.
@@ -967,6 +986,7 @@
          (cond
            ((or (< olo 0) (> (+ ohi w) size))
             (cat where "static " (at row 0) " access [" (str olo) ", " (str (+ ohi w)) ") is not provably inside [0, " (str size) ")"))
+           ((and (has fs "ro") (not (fx= kind 0))) (cat where "write to read-only static " (at row 0)))
            ((and (has fs "fpu-profile")
                  (not (and (= olo 0) (= ohi 0) (= w 8)
                            (or (fx= kind 0) (and (fx= kind 1) (fx> (vec-len ctx) 3) (equal (at ctx 3) (at row 0)))))))
@@ -2705,7 +2725,7 @@
     (let* ((row (get rows (car ks))) (fs (at row 4)))
       (cond
         ((has fs "tls") (cat "(attrs isr) function references :tls static " (car ks)))
-        ((and (has nor (car ks)) (not (has fs "atomic")))
+        ((and (has nor (car ks)) (not (has fs "ro")) (not (has fs "atomic")))
          (cat "static " (car ks) " is shared between ISR and normal functions but is not an :atomic static word"))
         (t (xav-sd-isr-err (cdr ks) rows isr nor))))))
 

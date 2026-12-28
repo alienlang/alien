@@ -2819,6 +2819,8 @@
              (mc (if (and ext-p (has min-m tgt)) (get min-m tgt) 0))
              (tcls (if (and ext-p (has cls-m tgt)) (get cls-m tgt) 0)))
         (cond
+          ((and ext-p (not trap-p) (fx= tcls 3))
+           (values nil (cat fn-name "@" (str i) ": direct native transfer to an indirect result leaf: " tgt) max-mc matched used))
           ((and (eq kind 'tail) ext-p (not trap-p) (or (fx> mc 0) (fx= tcls 2)))
            (values nil (cat fn-name "@" (str i) ": forbidden Tier-2 tailcall to " tgt) max-mc matched used))
           ((and (eq kind 'tail) ext-p (not trap-p) (or (equal arch "a64") v2-p) (not (fx= tcls 1)))
@@ -2842,9 +2844,25 @@
                       (if (fx> mc max-mc) mc max-mc) (fx+ matched 1) used1)))))))
           (t (xav-raw-s-scan-mir-calls arch fn-name imap (fx+ i 1) n out-b min-m cls-m v2-p llbls cmap sp-at max-mc matched used)))))))
 
-;; Pass 1 of `xav-raw-s-t2-verify-mod`: parse all entries' `tier2-v1` headers, verify non-ISR AArch64 `legacy` claims never
-;; read entry `x6`/`x7` (`am`; verified Wave B1 ISR leaves in `isr-m` keep `cls = 0` so they are never tailcall targets),
-;; and collect `min-m` and `cls-m` (`0`=absent/ISR, `1`=verified legacy, `2`=fs-stack).
+;; Collect the declared incoming x6/x7 registers from a previously verified Tier-2 layout.
+(def- xav-raw-s-tail-gpr-mask ((rows list) (mask i64)) -> i64
+  (if (null rows) mask
+    (let* ((r (car rows)) (reg (nth 3 r)))
+      (xav-raw-s-tail-gpr-mask (cdr rows)
+        (if (and (equal (xav-air-id (nth 2 r)) "gpr") (or (equal reg 6) (equal reg 7)))
+          (fxor mask (fxshl 1 reg)) mask)))))
+
+;; Legacy signatures have up to six GPR words. Indirect results use x8 outside the ordinary argument slots.
+(def- xav-raw-s-tail-gpr-undeclared ((fe list) (cls i64)) -> i64
+  (cond
+    ((fx= cls 1) 192)
+    ((fx= cls 3)
+     (fxxor 192 (xav-raw-s-tail-gpr-mask (cdr (nth 2 (xav-t2-find-section (nth 6 fe)))) 0)))
+    (t 0)))
+
+;; Pass 1 of `xav-raw-s-t2-verify-mod`: parse all entries' `tier2-v1` headers, verify non-ISR AArch64 signatures declare
+;; any live-in `x6`/`x7` (`am`; verified Wave B1 ISR leaves in `isr-m` keep `cls = 0` so they are never tailcall targets),
+;; and collect `min-m` and `cls-m` (`0`=absent/ISR, `1`=verified legacy, `2`=fs-stack, `3`=indirect result).
 (def- xav-raw-s-t2-pass1 ((arch str) fents am isr-m (allow-fp bool) ext-map min-m cls-m acc) -> (values bool str map xai-str-int-map list)
   (if (not (pairp fents))
     (values t "" min-m cls-m (reverse acc))
@@ -2857,13 +2875,15 @@
            (values nil (cat fn-name ": defined function collides with --allow-extern-leaf symbol") min-m cls-m nil))
           ((and (equal arch "x64") (fx= cls 0) (mapp ext-map) (fx> (map-len ext-map) 0))
            (values nil (cat fn-name ": raw x86-64 Alien-S dump with --allow-extern-leaf requires tier2-v1 section") min-m cls-m nil))
-          ((and (equal arch "a64") (fx= cls 1) (not isr-p) (mapp am) (not (fx= (fxand (get-or am fn-name 0) 192) 0)))
-           (values nil (cat fn-name ": raw AArch64 Alien-S legacy tier2-v1 signature disagrees with entry live-in x6/x7")
+          ((and (equal arch "a64") (not isr-p) (mapp am)
+                (not (fx= (fxand (get-or am fn-name 0) (xav-raw-s-tail-gpr-undeclared fe cls)) 0)))
+           (values nil (cat fn-name ": raw AArch64 Alien-S "
+                         (if (fx= cls 1) "legacy" "indirect-result") " tier2-v1 signature disagrees with entry live-in x6/x7")
              min-m cls-m nil))
           (t
            (xav-raw-s-t2-pass1 arch (cdr fents) am isr-m allow-fp ext-map
              (if (fx> m-in 0) (put min-m fn-name m-in) min-m)
-             (put cls-m fn-name (cond ((fx> m-in 0) 2) ((and (fx= cls 1) isr-p) 0) (t cls)))
+             (put cls-m fn-name (if (and isr-p (fx= cls 1)) 0 cls))
              (cons (list fe fn-name (if (and (fx>= (xav-list-len fe) 3) (fixnump (nth 2 fe))) (nth 2 fe) 0)
                          m-in out-b ec cs) acc))))))))
 

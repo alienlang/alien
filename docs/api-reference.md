@@ -793,6 +793,11 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
   - **Cap:** `pure` (Typed Alien-S freestanding / leaf dialect)
   - **Description:** Memory-safe null-pointer predicate on a borrowed `(slice u8)` or `(slice u8 mut)` parameter in Typed Alien-S (`base == 0` in 1 compare instruction, zero raw pointer escape), letting C-ABI leaves fail closed on `(NULL, non_zero_len)` inputs natively (see [`docs/alien-s.md`](alien-s.md)).
 
+- **`slice-from-addr` (native Typed Alien-S):** Borrow a checked read-only view from an `i64` or `u64`
+  address and element count. The binding declares the slice element type.
+- **`slice-addr` (native Typed Alien-S):** Return the borrowed view's base address as `u64`. See the
+  [Typed Alien-S slice operations](alien-s.md#checked-slice-loads-and-stores).
+
 ### Zero-Allocation String Helpers
 
 - **[`string-eq-at`](../src/air/rt/xa_air_rt_w1_data_str.aln#L335):**

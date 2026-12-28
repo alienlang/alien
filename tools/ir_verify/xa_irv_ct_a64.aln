@@ -2781,13 +2781,22 @@
          (if (not (and sig-ok lay-ok))
            (values nil (cat fn-name ": malformed raw Alien-S tier2-v1 header") 0 0 nil nil 0)
            (let* ((preps (cdr (nth 1 sig))) (rreps (cdr (nth 2 sig))) (conv (nth 3 sig))
-                  (fp-ok (and allow-fp (not (eq (nth 3 fent) 'isr)))))
-             (bind (ngpr _nfp) (xav-raw-s-param-counts preps fp-ok 0 0)
+                  (fp-ok (and allow-fp (not (eq (nth 3 fent) 'isr))))
+                  (sret (xav-t2-conv-has-p conv "a64-sret"))
+                  (params (if sret (cdr preps) preps)))
+             (bind (ngpr _nfp) (xav-raw-s-param-counts params fp-ok 0 0)
                (let* ((mv2-p (and (pairp rreps) (pairp (cdr rreps)) (null (cdr (cdr rreps)))))
                       (ret-ok (and (pairp rreps) (or (null (cdr rreps)) mv2-p)
                                    (xav-fs-p3-ret-reps-ok-p rreps fp-ok)))
                       (fs-stk (fx> ngpr 6))
-                      (conv-ok (xav-fs-p3-conv-ok-p conv fs-stk mv2-p))
+                      (conv-ok (if sret
+                                 (and (equal arch "a64") (pairp preps) (equal (xav-air-id (car preps)) "i64")
+                                      (not mv2-p) (equal (xav-air-id (car rreps)) "i64")
+                                      (equal (xav-air-id (car conv)) "a64-sret")
+                                      (if fs-stk
+                                        (xav-fs-p3-conv-ok-p (cdr conv) t nil)
+                                        (null (cdr conv))))
+                                 (xav-fs-p3-conv-ok-p conv fs-stk mv2-p)))
                       (recomp (if (and (fx>= ngpr 0) ret-ok conv-ok) (xav-t2-recompute-layout arch conv preps) nil)))
                  (cond
                    ((or (fx< ngpr 0) (not ret-ok) (not conv-ok))
@@ -2799,7 +2808,12 @@
                     (values nil (cat fn-name ": raw Alien-S tier2-v1 M-IN disagrees with layout") 0 0 nil nil 0))
                    ((or (fx< out-b 0) (fx> out-b 80) (not (fx= (fxand out-b 15) 0)))
                     (values nil (cat fn-name ": raw Alien-S tier2-v1 OUT-BYTES out of bounds") 0 0 nil nil 0))
-                   (t (values t "" m-in out-b ec cs (if fs-stk 2 1)))))))))))))
+                   (t (values t "" m-in out-b ec cs (cond (sret 3) (fs-stk 2) (t 1))))))))))))))
+
+;; Trust the x8 live-in only after validating the closed native signature and independently rebuilding its layout.
+(def xav-raw-s-a64-result-p ((fent list) (allow-fp bool)) -> bool
+  (bind (ok _err _m-in _ob _ec _cs cls) (xav-raw-s-parse-t2 "a64" fent allow-fp)
+    (and ok (fx= cls 3))))
 
 ;; Return verified incoming Tier-2 stack-argument byte count `8 * M-IN` for a closed raw Alien-S entry, or `0`.
 (def xav-raw-s-t2-fn-in-bytes ((arch str) fent (raw-s-p bool) (allow-fp bool)) -> i64

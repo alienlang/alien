@@ -1214,7 +1214,10 @@
 ;; Layout `(args-vec rets-vec (n-fp-reg m-tier2 n-fp-ret))` of a signature under convention `conv` (`legacy`,
 ;; `raw-f64-v2`, `raw-mv`, `fs-stack`, or a list of conventions). SIMD params or Win64 keep legacy argument layout.
 (def xa-air-int-arg-layout (target conv preps rreps)
-  (let* ((fstk-p (and (xa-air-int-conv-has-p conv "fs-stack") (not (xa-air-int-win64-p target))
+  (let* ((sret-p (and (xa-air-int-a64-p target) (xa-air-int-conv-has-p conv "a64-sret")))
+         (entry-seed (if sret-p '((gpr 8)) nil))
+         (args (if sret-p (cdr preps) preps))
+         (fstk-p (and (xa-air-int-conv-has-p conv "fs-stack") (not (xa-air-int-win64-p target))
                       (not (xa-air-int-has-simd-p preps))))
          (v2-req (xa-air-int-conv-has-p conv "raw-f64-v2"))
          (v2-p (and (not fstk-p) v2-req (not (xa-air-int-win64-p target)) (not (xa-air-int-has-simd-p preps))))
@@ -1223,9 +1226,9 @@
          (fret-cap (xa-air-int-fp-arg-count target))
          (ares (cond
                  ((xa-air-ra-tgt-win64-fs-p target) (xa-air-int-arg-entries-w64 preps target 0 nil))
-                 (fstk-p (xa-air-int-arg-entries-fs-stack preps target fcap (xa-air-int-gpr-arg-count target) 0 0 0 nil))
-                 (v2-p (xa-air-int-arg-entries-v2 preps target fcap (xa-air-int-gpr-arg-count target) 0 0 0 0 nil))
-                 (t (cons (xa-air-int-arg-entries preps target 0 0 0 nil) 0))))
+                 (fstk-p (xa-air-int-arg-entries-fs-stack args target fcap (xa-air-int-gpr-arg-count target) 0 0 0 entry-seed))
+                 (v2-p (xa-air-int-arg-entries-v2 args target fcap (xa-air-int-gpr-arg-count target) 0 0 0 0 entry-seed))
+                 (t (cons (xa-air-int-arg-entries args target 0 0 0 entry-seed) 0))))
          (arents (xa-air-list-to-vec (reverse (car ares))))
          (m-t2 (cdr ares))
          (rrents (xa-air-list-to-vec (reverse (xa-air-int-ret-entries-ex rreps target rmv-p fret-cap 0 0 nil)))))
@@ -1261,7 +1264,8 @@
 (def xa-air-int-fn-v2-p (air-fn)
   (and (pairp air-fn) (eq (car air-fn) 'air-fn)
        (let ((at (xa-air-fn-attrs air-fn)))
-         (or (xa-air-v-has-attr-p at "raw-f64-v2") (xa-air-v-has-attr-p at "fs-stack")))))
+         (or (xa-air-v-has-attr-p at "raw-f64-v2") (xa-air-v-has-attr-p at "fs-stack")
+             (xa-air-v-has-attr-p at "a64-sret")))))
 ;; Layout a call-side consumer derives from the call instruction `ins` alone (its `(attr abi ...)` clause), or nil
 ;; for today's legacy convention.
 (def xa-air-int-call-layout (ins target)
@@ -1288,8 +1292,9 @@
 (def xa-air-int-fn-conv (attrs)
   (let* ((c0 (if (xa-air-v-has-attr-p attrs "raw-mv") (list 'raw-mv) nil))
          (c1 (if (xa-air-v-has-attr-p attrs "raw-f64-v2") (cons 'raw-f64-v2 c0) c0))
-         (c2 (if (xa-air-v-has-attr-p attrs "fs-stack") (cons 'fs-stack c1) c1)))
-    (if (null c2) 'legacy c2)))
+         (c2 (if (xa-air-v-has-attr-p attrs "fs-stack") (cons 'fs-stack c1) c1))
+         (c3 (if (xa-air-v-has-attr-p attrs "a64-sret") (cons 'a64-sret c2) c2)))
+    (if (null c3) 'legacy c3)))
 ;; Layout of the own signature of `fn` (an AIR function: parameters and results; an RA `ra-mfn`: its entry-block
 ;; parameters and function attributes from slot 6) under `target`, read by entry, return and RA-preference consumers;
 ;; nil without a function or target.

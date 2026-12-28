@@ -1,0 +1,284 @@
+#!/usr/bin/env alien-run
+;;; Exercise checked native address views, static storage and C aggregate results through the CLI and a C caller.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Run a build or caller and keep its diagnostics with the failing command.
+(def- run-ok ((args (list str))) -> str !exec
+  (let ((r (sys-exec args "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat (str args) " failed: " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Check an observable result with a distinct failure label.
+(def- check ((ok bool) (label str)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Keep missing tool behavior explicit for local and strict runs.
+(def- skip ((name str)) -> bool (!io !exec)
+  (if (or (member "--no-skip" (sys-argv)) (equal (sh/getenv "ALIEN_NO_SKIP") "1"))
+    (error (cat "required test dependency missing: " name))
+    (progn (print (cat "[SKIP] " name " not found")) nil)))
+
+;; Define a vtable with forward references, including private code, and a separate immutable table.
+(def- statics-src () -> str
+  "(static-data dispatch (c-struct Dispatch (run c-ptr) (data c-ptr) (seed u64))
+  ((leaf-addr plus8) (static-addr constants) 14) :ro :export)
+(static-data constants (array u64 2) (22 23) :ro :export)
+(def- plus8 ((n i64)) -> i64 (return (+ n 8)))
+(def last_constant () -> u64 (return (table-ref constants 1)))
+")
+
+;; Use exactly 8 MiB of BSS storage and touch its last full word.
+(def- buffer-src () -> str
+  "(static-buf big 8388608 :align 8 :export)
+(def use_big ((v i64)) -> i64
+  (put-u64! big 8388600 v)
+  (return (load-u64 big 8388600)))
+")
+
+;; Recover the same address bits and borrow a checked byte or naturally aligned FP view.
+(def- slice-src () -> str
+  "(def borrow ((a u64) (n i64)) -> u64
+  (let ((s (slice u8) (slice-from-addr a n)))
+    (return (slice-addr s))))
+(def read_byte ((a u64) (n i64)) -> i64
+  (let ((s (slice u8) (slice-from-addr a n)))
+    (return (at s 0))))
+(def float_address ((a i64) (n i64)) -> u64
+  (let ((s (slice f64) (slice-from-addr a n)))
+    (return (slice-addr s))))
+")
+
+;; Force each ABI's integer argument registers to overflow and exercise mixed C field types and padding.
+(def- results-src () -> str
+  "(def make24 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64))
+  -> (c-struct Ret24 (v0 i64) (v1 i64) (v2 i64))
+  (return (+ a (+ d g)) (+ b (+ e h)) (+ c (+ f i))))
+(def make32 ((p (ptr u8)) (a i64) (z f64) (b i64))
+  -> (c-struct Ret32 (v0 u64) (v1 u32) (present bool) (v2 f64) (v3 c-ptr))
+  (return a b (!= b 0) z p))
+(def make48 ((a i64)) -> (c-struct Ret48 (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64))
+  (return a (+ a 1) (+ a 2) (+ a 3) (+ a 4) (+ a 5)))
+")
+
+;; Exercise all linked ABI boundaries, with a kernel-only startup for cross-GCC without a target libc.
+(def- caller-src () -> str
+  "#include \"generated.h\"
+extern const struct dispatch_spec {
+    int64_t (*run)(int64_t);
+    const uint64_t *data;
+    uint64_t seed;
+} dispatch;
+extern const uint64_t constants[2];
+extern uint64_t big[8388608 / 8];
+
+static int same(const void *a, const void *b, size_t n) {
+    const unsigned char *x = a, *y = b;
+    for (size_t i = 0; i < n; ++i) if (x[i] != y[i]) return 0;
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    uint8_t value = 74;
+    double aligned = 1.25;
+    if (argc > 1) {
+        switch (argv[1][0]) {
+        case 'n': return (int)borrow(0, 1);
+        case 's': return (int)borrow((uintptr_t)&value, -1);
+        case 'w': return (int)borrow(UINT64_MAX - 3, 8);
+        case 'a': return (int)float_address((uintptr_t)&aligned + 1, 1);
+        case 'b': return (int)read_byte((uintptr_t)&value, 0);
+        }
+    }
+    if (dispatch.run(20) != 28 || dispatch.seed != 14 ||
+        dispatch.data != constants || dispatch.data[1] != 23 || last_constant() != 23) return 1;
+    if (big[0] || big[8388608 / 8 - 1]) return 2;
+    if (use_big(123) != 123 || big[8388608 / 8 - 1] != 123) return 3;
+    if (borrow((uintptr_t)&value, 1) != (uintptr_t)&value || borrow(0, 0) != 0 ||
+        read_byte((uintptr_t)&value, 1) != value ||
+        float_address((uintptr_t)&aligned, 1) != (uintptr_t)&aligned) return 4;
+    ret24 r24 = make24(1,2,3,4,5,6,7,8,9), e24 = {12,15,18};
+    if (sizeof(r24) != 24 || !same(&r24, &e24, sizeof(r24))) return 5;
+    ret32 r32 = make32(&value, 42, -1.25, 795), e32;
+    for (size_t i = 0; i < sizeof(e32); ++i) ((unsigned char *)&e32)[i] = 0;
+    e32.v0 = 42; e32.v1 = 795; e32.present = true; e32.v2 = -1.25; e32.v3 = &value;
+    if (sizeof(r32) != 32 || !same(&r32, &e32, sizeof(r32))) return 6;
+    ret48 r48 = make48(-5), e48 = {-5,-4,-3,-2,-1,0};
+    if (sizeof(r48) != 48 || !same(&r48, &e48, sizeof(r48))) return 7;
+    return 0;
+}
+
+#ifdef KERNEL_START
+__attribute__((noreturn)) void _start(void) {
+    register long status __asm__(\"x0\") = main(0, (void *)0);
+    register long syscall_id __asm__(\"x8\") = 93;
+    __asm__ volatile(\"svc 0\" :: \"r\"(status), \"r\"(syscall_id) : \"memory\");
+    __builtin_unreachable();
+}
+#endif
+")
+
+;; Build the same corpus through -O1, -O2 or -Os with independent MIR and object verification.
+(def- compile-args ((alien str) (target str) (src str) (obj str) (fmt (list str))) -> (list str)
+  (append (list alien "--alien-s" "--target" target "--file" src "--out-obj" obj "--verify-ir") fmt))
+
+;; Check that a dynamic invalid span traps before it can be recovered as an integer or dereferenced.
+(def- run-traps ((bin str) (cases (list str))) -> bool (!io !exec)
+  (if (null cases) t
+    (let* ((r (sys-exec (list "sh" "-c" "ulimit -c 0; exec \"$@\"" "_" bin (car cases)) ""))
+           (rc (at r 0)))
+      (check (or (= rc -4) (= rc 132)) (cat "x86-64 span trap " (car cases)))
+      (run-traps bin (cdr cases)))))
+
+;; Link and execute both Linux C ABI variants, including SysV PIE/RELRO and AAPCS64 without a C library.
+(def- link-and-run ((target str) (cc str) (qemu str) (source str) (obj str) (bin str)) -> bool (!exec !io)
+  (let* ((native (equal target "x86-64-linux"))
+         (opts (if native '("-fPIE" "-pie" "-Wl,-z,relro,-z,now")
+                 '("-static" "-nostdlib" "-ffreestanding" "-DKERNEL_START")))
+         (args (append (list cc "-std=c99" "-O0" "-Wall" "-Wextra" "-Werror" "-fno-stack-protector") opts)))
+    (run-ok (append args (list source obj "-o" bin)))
+    (run-ok (if native (list bin) (list qemu bin)))
+    (and (check t (cat target " C99 vtable, 8 MiB BSS, slice address and byte-exact 24/32/48-byte results"))
+         (or (not native) (run-traps bin '("n" "s" "w" "a" "b"))))))
+
+;; Structural ELF checks stand independently of the compiler and its verifier when readelf is available.
+(def- inspect-elf ((readelf (? str)) (obj str) (target str)) -> bool (!io !exec)
+  (if (not (stringp readelf)) (skip "readelf")
+    (let ((out (run-ok (list readelf "-SWr" obj))))
+      (check (and (s/contains out "NOBITS") (s/contains out "800000")
+                  (s/contains out ".rodata.static") (s/contains out ".rela.data.rel.ro.static")
+                  (s/contains out (if (equal target "x86-64-linux") "R_X86_64_64" "R_AARCH64_ABS64")))
+        (cat target " ELF section flags and absolute relocations")))))
+
+;; Reject altered relocation targets and an AArch64 leaf which omits its indirect result convention.
+(def- reject-evidence ((verifier str) (mir str) (obj str) (target str) (old str) (new str) (need str))
+  -> bool (!fs !io !exec)
+  (let ((src (read-file mir)) (bad (cat mir ".bad")))
+    (check (s/contains src old) (cat "found MIR evidence " old))
+    (write-file bad (s/replace-all src old new))
+    (let ((r (sys-exec (list verifier "--target" target "--air-file" bad "--obj-file" obj
+                         "--strict-unpriv" "--allow-static-mut" "--allow-fp-simd") "")))
+      (check (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) need))
+        (cat "reject MIR evidence: " need)))))
+
+;; A compile-time rejection must use the expected source diagnostic.
+(def- reject ((alien str) (src str) (obj str) (snippet str) (need str)) -> bool (!fs !exec !io)
+  (write-file src snippet)
+  (let ((r (sys-exec (compile-args alien "x86-64-linux" src obj '("--allow-fp-simd")) "")))
+    (check (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) need)) (cat "reject " need))))
+
+;; Exercise the source ownership rules without linking rejected inputs.
+(def- reject-ownership ((alien str) (src str) (obj str) (profile str) (cases (list (list str)))) -> bool (!fs !exec !io)
+  (if (null cases) t
+    (let* ((c (car cases))
+           (_w (write-file src (nth 2 c)))
+           (r (sys-exec (compile-args alien (nth 1 c) src obj (list profile "--allow-static-mut")) "")))
+      (check (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "slice-addr requires caller-owned storage"))
+        (cat "reject " (car c) " " profile))
+      (reject-ownership alien src obj profile (cdr cases)))))
+
+;; Cover direct bindings, typed aliases, and addresses demanded by public and private helper arguments.
+(def- ownership-cases () -> (list (list str))
+  '(("local view" "x86-64-linux"
+      "(def addr () -> u64 (local-buf b 16) (return (slice-addr b)))")
+    ("local argument through public helper" "x86-64-linux"
+      "(def addr ((s (slice u8))) -> u64 (return (slice-addr s)))
+       (def entry () -> u64 (local-buf b 16) (return (call-leaf addr b)))")
+    ("local alias through private helpers" "x86-64-linux"
+      "(def- addr ((s (slice u8))) -> u64 (return (+ (slice-addr s) 0)))
+       (def- forward ((s (slice u8))) -> u64
+         (let ((v (slice u8) (slice-sub s 0 (len s)))) (return (call-leaf addr v))))
+       (def entry () -> u64 (local-buf b 16) (return (call-leaf forward b)))")
+    ("static argument through private helper" "x86-64-linux"
+      "(static-buf b 16)
+       (def- addr ((s (slice u8))) -> u64 (return (slice-addr s)))
+       (def entry () -> u64 (slice-sub v b 0 16) (return (call-leaf addr v)))")
+    ("read-only static argument through private helper" "x86-64-linux"
+      "(static-data b (array u8 4) (1 2 3 4) :ro)
+       (def- addr ((s (slice u8))) -> u64 (return (slice-addr s)))
+       (def entry () -> u64 (return (call-leaf addr b)))")
+    ("direct named bytes" "aarch64-linux"
+      "(const-bytes b \"literal\") (def entry () -> u64 (return (slice-addr b)))")
+    ("local name for inline bytes" "aarch64-linux"
+      "(def entry () -> u64 (let ((v (slice u8) (bytes \"literal\"))) (return (slice-addr v))))")
+    ("inline bytes passed to helper" "aarch64-linux"
+      "(def- addr ((s (slice u8))) -> u64 (return (slice-addr s)))
+       (def entry () -> u64 (return (call-leaf addr (bytes \"literal\"))))")
+    ("address use in a non-return expression" "x86-64-linux"
+      "(def- addr ((s (slice u8))) -> i64 (if (= (slice-addr s) 0) (return 1)) (return 2))
+       (def entry () -> i64 (local-buf b 16) (return (call-leaf addr b)))")))
+
+;; Check simultaneous S3-8a pointer-table and relocated static sections in one hosted object.
+(def- verify-combined-elf ((alien str) (src str) (obj str)) -> bool (!exec !io !fs)
+  (write-file src (cat (statics-src) "(def target ((x i64)) -> i64 (return x))
+    (const-ptr-table ptrs ((leaf-addr target)))
+    (def first_ptr () -> u64 (return (table-ref ptrs 0)))"))
+  (run-ok (compile-args alien "x86-64-linux" src obj '("-O1")))
+  (check t "hosted S3-8a pointer table and Wave-2B relocated static coexist"))
+
+;; Floating-point fields need explicit permission even when no leaf performs FP operations.
+(def- verify-static-fp ((alien str) (src str) (obj str)) -> bool (!exec !io !fs)
+  (write-file src "(static-data d (c-struct D (x f64) (n u64)) (1.5 2) :ro :export)
+    (def f () -> i64 (return 0))")
+  (let ((r (sys-exec (compile-args alien "x86-64-linux" src obj nil) "")))
+    (check (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "requires --allow-fp-simd"))
+      "reject static struct with a floating-point field without permission"))
+  (run-ok (compile-args alien "x86-64-linux" src obj '("--allow-fp-simd")))
+  (check t "accept static struct with an authorized floating-point field"))
+
+;; Compile non-ELF read-only data objects with no mutable-storage opt-in.
+(def- verify-portable-statics ((alien str) (src str) (obj str)) -> bool (!exec !io !fs)
+  (write-file src (statics-src))
+  (run-ok (compile-args alien "aarch64-apple-none" src obj '("-Os")))
+  (check t "Mach-O __DATA_CONST with ARM64_RELOC_UNSIGNED")
+  (run-ok (compile-args alien "x86-64-windows" src obj '("-Os")))
+  (check t "COFF .rdata with IMAGE_REL_AMD64_ADDR64"))
+
+;; Run the positive cases before replacing the source with focused invalid forms.
+(def- test-in-dir ((alien str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/leaves.als")) (cc-src (cat dir "/caller.c"))
+         (hdr (cat dir "/generated.h")) (obj (cat dir "/leaves.o")) (bin (cat dir "/caller"))
+         (mir (cat dir "/leaves.mir"))
+         (verifier (sh/getenv-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
+         (cc (sh/which "gcc")) (cross (sh/which "aarch64-linux-gnu-gcc")) (qemu (sh/which "qemu-aarch64"))
+         (readelf (sh/which "readelf"))
+         (host (s/trim (run-ok '("uname" "-m")))))
+    (write-file src (cat (statics-src) (buffer-src) (slice-src) (results-src)))
+    (write-file cc-src (caller-src))
+    (run-ok (compile-args alien "x86-64-linux" src obj (list "-O2" "--allow-static-mut" "--allow-fp-simd" "--emit-header" hdr "--emit-mir" mir)))
+    (let ((header (read-file hdr)))
+      (check (and (s/contains header "#include <stdbool.h>")
+                  (< (string-find header "#include <stdbool.h>" 0) (string-find header "extern \"C\"" 0)))
+        "stdbool.h precedes the C linkage block"))
+    (reject-evidence verifier mir obj "x86-64-linux" "(reloc 0 \"plus8\")"
+      "(reloc 0 \"constants\")" "ELF static address relocation differs from the verified slots")
+    (check (< (len (read-file obj)) 8192) "8 MiB BSS keeps the x86-64 object below 8 KiB")
+    (let* ((xobj (inspect-elf readelf obj "x86-64-linux"))
+           (xrun (if (and (stringp cc) (equal host "x86_64")) (link-and-run "x86-64-linux" cc "" cc-src obj bin) (skip "native x86-64 GCC")))
+           (_a (run-ok (compile-args alien "aarch64-linux" src obj (list "-O1" "--allow-static-mut" "--allow-fp-simd" "--emit-header" hdr "--emit-mir" mir))))
+           (_x8 (reject-evidence verifier mir obj "aarch64-linux" "(a64-sret)" "legacy" "call-clobbered dead register"))
+           (aobj (inspect-elf readelf obj "aarch64-linux"))
+           (arun (if (and (stringp cross) (stringp qemu)) (link-and-run "aarch64-linux" cross qemu cc-src obj bin) (skip "AArch64 cross-GCC or QEMU"))))
+      (verify-portable-statics alien src obj)
+      (verify-static-fp alien src obj)
+      (verify-combined-elf alien src obj)
+      (let ((cases (ownership-cases)))
+        (reject-ownership alien src obj "-O1" cases)
+        (reject-ownership alien src obj "-O2" cases)
+        (reject-ownership alien src obj "-Os" cases))
+      (reject alien src obj "(static-data a (array u64 1) ((leaf-addr missing)) :ro) (def f () -> i64 (return 0))" "unknown or ineligible static address target")
+      (reject alien src obj "(static-data a (array u64 1) (1) :ro) (def f () -> i64 (table-set! a 0 2) (return 0))" "cannot modify read-only static-data")
+      (reject alien src obj "(def f () -> f64 (let ((s (slice f64) (slice-from-addr 1 1))) (return 0.0)))" "literal address is misaligned")
+      (reject alien src obj "(def f () -> i64 (let ((s (slice u8) (slice-from-addr 0 -1))) (return 0)))" "literal length is out of range")
+      (reject alien src obj "(def f () -> i64 (let ((s (slice u8 mut) (slice-from-addr 0 0))) (return 0)))" "requires a read-only slice binding")
+      (reject alien src obj "(def f ((x f64)) -> i64 (let ((s (slice u8) (slice-from-addr x 0))) (return 0)))" "expected")
+      (reject alien src obj "(def f () -> (c-struct Out (a i64) (b i64)) (return 1 2))" "larger than 16 bytes")
+      (reject alien src obj "(def f () -> (c-struct Out (a i64) (b i64) (c i64)) (return 1 2))" "one expression per field")
+      (print (if (and xobj xrun aobj arun) "native-abi: ALL PASSED" "native-abi: PASSED-WITH-SKIPS"))
+      0)))
+
+;; Run in an isolated directory, honoring a CLI override for compiler A/B runs.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien (sh/getenv-or "ALIEN_BIN" "build/alien")))
+    (sh/with-temp-dir "alien-s-native-abi" (lambda ((dir str)) -> i64 (test-in-dir alien dir)))))
