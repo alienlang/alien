@@ -1,0 +1,33 @@
+;;; tests/game/native_host/apple_driver_mods/display_list_limits.aln -- Lists that fill a vertex stream, and headers and buffers that are refused.
+
+(module apple_driver_mods.display_list_limits
+  (import nh_trace :as nt)
+  (import apple_driver_mods.support :only (Mem Mem-dl Mem-fr Mem-verts words! refused))
+  (import apple_driver_mods.frame_model :only (check))
+  (import apple_driver_mods.display_list_words :only (header!))
+  (export check-full check-refused)
+
+  (extern-c parse "ag_apple_parse" ((dl c-ptr) (n i64) (fr c-ptr) (m i64) (v c-ptr) (k i64)) -> i64)
+
+  ;; Repeat one command until the list is full, to fill the vertex stream it goes to.
+  (def- fill! ((m Mem) (off i64) (cmds i64) (c (list i64))) -> i64 !ffi
+    (if (fx> (fx+ off (fx* 4 (list-len c))) 262144) (header! m off cmds 390 844) (fill! m (words! (Mem-dl m) off c) (fx+ cmds 1) c)))
+
+  (def- list-len ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ 1 (list-len (cdr xs)))))
+
+  ;; Fill each stream past its end. Only the first 4096 commands count, so the depth stream takes 12288 vertices.
+  (def check-full ((m Mem)) -> bool (!io !ffi)
+    (and (check m (fill! m 40 0 (list 3 1092616192 1092616192 1092616192 4294967295 0)))
+         (check m (fill! m 40 0 (list 8 1092616192 1092616192 0 1092616192 4294967295 0)))
+         (check m (fill! m 40 0 (list 65541 1092616192 1092616192 0 1092616192 1092616192 0 4294967295)))
+         (check m (fill! m (words! (Mem-dl m) 40 (list 12 1 2 0 0)) 1 (list 1 4294967295)))))
+
+  ;; Headers that the shared check refuses, and buffers that are too short.
+  (def check-refused ((m Mem)) -> bool (!io !ffi)
+    (let* ((dl (Mem-dl m)) (fr (Mem-fr m)) (v (Mem-verts m)) (go (lambda ((n i64)) -> i64 (parse dl n fr 112 v 5505024))))
+      (header! m 40 0 390 844)
+      (and (refused "empty list" (go 40) 0) (refused "short list" (go 39) -1) (refused "short frame" (parse dl 40 fr 111 v 5505024) -1)
+           (refused "short vertices" (parse dl 40 fr 112 v 5505023) -1)
+           (progn (nt/nh-w32! dl 0 7) (refused "magic" (go 40) -2))
+           (progn (nt/nh-w32! dl 0 1279543105) (nt/nh-w32! dl 12 44) (refused "total" (go 40) -3)))))
+)

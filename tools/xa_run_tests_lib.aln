@@ -1606,6 +1606,22 @@
       "tests/media/jpeg_enc/cases_wire_mods/restart_markers_headers.aln"
       "tests/media/png_rows_mods/formats_streams_formats.aln"
       "tests/media/png_rows_mods/formats_streams_streams.aln"
+      "tests/game/e2e_mods/html_vm_scenarios_no_core.aln"
+      "tests/game/e2e_mods/html_vm_scenarios_remote.aln"
+      "tests/game/e2e_mods/html_vm_scenarios_saucer.aln"
+      "tests/game/e2e_mods/html_vm_scenarios_sibling.aln"
+      "tests/game/native_host/apple_driver_mods/display_list_limits.aln"
+      "tests/game/native_host/apple_driver_mods/display_list_random.aln"
+      "tests/game/native_host/apple_driver_mods/display_list_tables.aln"
+      "tests/game/native_host/apple_driver_mods/display_list_words.aln"
+      "tests/game/native_host/apple_driver_mods/voice_blocks.aln"
+      "tests/game/native_host/apple_driver_mods/voice_buffers.aln"
+      "tests/game/native_host/apple_driver_mods/voice_model.aln"
+      "tests/game/native_host/apple_driver_mods/voice_run.aln"
+      "tests/game/native_host/leaf_driver_mods/frame_edges.aln"
+      "tests/game/native_host/leaf_driver_mods/frames.aln"
+      "tests/game/native_host/leaf_driver_mods/sizes.aln"
+      "tests/game/native_host/leaf_driver_mods/support.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

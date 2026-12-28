@@ -1,0 +1,21 @@
+;;; tests/game/native_host/leaf_driver_mods/support.aln -- Scratch offsets, mismatch lines and boundary lengths of the leaf driver.
+
+(module leaf_driver_mods.support
+  (export at-off miss edges)
+
+  ;; Working memory: +0 input, +8192 output, +16384 scratch.
+  (def at-off ((m int) (o i64)) -> int !ffi (ffi-ptr-add m o))
+
+  ;; Print one mismatch and return false.
+  (def miss ((leaf str) (vals (list i64))) -> bool !io
+    (progn (print (cat "MISMATCH " leaf " " (str vals))) nil))
+
+  ;; Interesting lengths around every limit of the host.
+  (def edges () -> (list i64)
+    (list -2147483648 -7 -6 -1 0 1 2 15 16 17 39 40 41 44 63 64 65 127 128 129 2319 2320 2321 8191 8192 8193
+          16383 16384 16385 524284 524287 524288 524289 524292 2147483647))
+
+  ;; First offset from i whose byte is not the 0xA5 fill, or n.
+  (def- fill-end ((p int) (i i64) (n i64)) -> i64 !ffi
+    (if (or (fx>= i n) (not (fx= (ffi-read-u8 p i) 165))) i (fill-end p (fx+ i 1) n)))
+)

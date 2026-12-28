@@ -1,0 +1,44 @@
+;;; tests/game/native_host/leaf_driver_mods/frames.aln -- Random frame headers against a model of the header words.
+
+(module leaf_driver_mods.frames
+  (import nh_trace :as nt)
+  (import leaf_driver_mods.support :only (at-off miss edges))
+  (export check-frames)
+
+  (extern-c frame-ok "ag_jni_frame_ok" ((out c-ptr) (cap i64) (n i64)) -> i64)
+  (extern-c validate-hdr "ag_agdl_validate_hdr" ((dl c-ptr) (n i64) (meta c-ptr) (m i64)) -> i64)
+  (extern-c render-ready "ag_agdl_render_ready" ((dl c-ptr) (n i64) (cap i64)) -> i64)
+
+  ;; Write the four header words that decide acceptance, each wrong in some cases.
+  (def- frame-hdr! ((m int) (seed i64) (n i64)) -> i64 !ffi
+    (progn
+      (nt/nh-w32! m 0 (if (fx= (fxmod (fxshr seed 3) 11) 0) 1279543104 1279543105))
+      (nt/nh-w32! m 4 (cond ((fx= (fxmod (fxshr seed 5) 13) 0) 2) ((fx= (fxmod (fxshr seed 5) 13) 1) 65537) (t 1)))
+      (nt/nh-w32! m 8 5)
+      (nt/nh-w32! m 12 (nt/nh-pick (fxshr seed 4) (list n n n (fx- n 4) (fx+ n 4) 40)))
+      (nt/nh-w32! m 16 360)
+      (nt/nh-w32! m 20 640)
+      0))
+
+  ;; Header validation result for an n-byte list, worked out from the header words alone.
+  (def- ref-hdr ((m int) (n i64)) -> i64 !ffi
+    (let ((total (ffi-read-u32 m 12)))
+      (cond ((or (fx< n 40) (fx> n 524288)) -1)
+            ((not (and (fx= (ffi-read-u32 m 0) 1279543105) (fx= (ffi-read-u32 m 4) 1))) -2)
+            ((or (fx< total 40) (fx> total n) (not (fx= (fxmod total 4) 0))) -3)
+            (t 0))))
+
+  ;; Compare header validation and both rendered-frame checks with the header words of one frame. A frame
+  ;; is ready when it fits the capacity, its header is valid and its declared total is its length.
+  (def check-frames ((m int) (i i64) (seed i64)) -> bool (!io !ffi)
+    (if (fx= i 0)
+      t
+      (let* ((cap (nt/nh-pick seed (list 40 44 64 4096 8192 8192 16384)))
+             (n (if (fx= (fxand seed 1) 0) (nt/nh-pick (fxshr seed 9) (edges)) (fx* 4 (fxand (fxshr seed 11) 2047))))
+             (_ (frame-hdr! m seed n))
+             (hdr (ref-hdr m n))
+             (want (if (and (fx<= n cap) (fx= hdr 0) (fx= (ffi-read-u32 m 12) n)) 1 0)))
+        (if (and (fx= (validate-hdr m n (at-off m 16384) 16) hdr) (fx= (frame-ok m cap n) want) (fx= (render-ready m n cap) want))
+          (check-frames m (fx- i 1) (nt/nh-rnd seed))
+          (miss "frame" (list cap n hdr want))))))
+)

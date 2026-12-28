@@ -1,0 +1,13 @@
+;;; tests/game/native_host/apple_driver_mods/display_list_words.aln -- List header writer and the bits of an f32.
+
+(module apple_driver_mods.display_list_words
+  (import apple_driver_mods.support :only (Mem Mem-dl Mem-fr words!))
+  (export header! bits)
+
+  ;; Finish a list that ends at n: header with this many commands on a w by h screen.
+  (def header! ((m Mem) (n i64) (cmds i64) (w i64) (h i64)) -> i64 !ffi
+    (progn (words! (Mem-dl m) 0 (list 1279543105 1 cmds n w h 0 0 0 0)) n))
+
+  ;; Bits of an f32.
+  (def bits ((m Mem) (x f64)) -> i64 !ffi (progn (ffi-write-f32 (Mem-fr m) 0 x) (ffi-read-u32 (Mem-fr m) 0)))
+)

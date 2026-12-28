@@ -1,0 +1,33 @@
+;;; tests/game/native_host/leaf_driver_mods/sizes.aln -- The four length tests against their former C decisions.
+
+(module leaf_driver_mods.sizes
+  (import nh_trace :as nt)
+  (import leaf_driver_mods.support :only (miss))
+  (export check-sizes check-unknown-sizes)
+
+  (extern-c size-ok "ag_jni_size_ok" ((kind i64) (n i64)) -> i64)
+
+  ;; The former C length tests, by kind.
+  (def- ref-size ((kind i64) (n i64)) -> i64
+    (cond ((fx= kind 0) (if (or (fx< n 40) (fx> n 524288)) 0 1))
+          ((fx= kind 1) (if (or (fx< n 64) (fx> n 128)) 0 1))
+          ((fx= kind 2) (if (or (fx< n 16) (fx> n 2320)) 0 1))
+          (t (if (or (fx< n 64) (fx> n 16384)) 0 1))))
+
+  ;; Check one length against all four kinds.
+  (def- size-all ((kind i64) (n i64)) -> bool (!io !ffi)
+    (cond ((fx= kind 4) t)
+          ((fx= (size-ok kind n) (ref-size kind n)) (size-all (fx+ kind 1) n))
+          (t (miss "size" (list kind n)))))
+
+  ;; Check every edge length, then i random ones.
+  (def check-sizes ((es (list i64)) (i i64) (seed i64)) -> bool (!io !ffi)
+    (cond ((not (null es)) (and (size-all 0 (car es)) (check-sizes (cdr es) i seed)))
+          ((fx= i 0) t)
+          (t (and (size-all 0 (fx- (fxand seed 1048575) 1000)) (check-sizes nil (fx- i 1) (nt/nh-rnd seed))))))
+
+  ;; The kinds just below and above the four known ones must accept no length.
+  (def check-unknown-sizes () -> bool (!io !ffi)
+    (let ((below (size-ok -1 64)) (above (size-ok 4 64)))
+      (or (and (fx= below 0) (fx= above 0)) (miss "unknown size kinds" (list below above)))))
+)

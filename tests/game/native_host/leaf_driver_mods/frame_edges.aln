@@ -1,0 +1,47 @@
+;;; tests/game/native_host/leaf_driver_mods/frame_edges.aln -- Exact list and frame limits, missing bytes and flags.
+
+(module leaf_driver_mods.frame_edges
+  (import nh_trace :as nt)
+  (import leaf_driver_mods.support :only (at-off miss))
+  (export check-list-edges check-frame-edges)
+
+  (extern-c frame-ok "ag_jni_frame_ok" ((out c-ptr) (cap i64) (n i64)) -> i64)
+  (extern-c validate-hdr "ag_agdl_validate_hdr" ((dl c-ptr) (n i64) (meta c-ptr) (m i64)) -> i64)
+  (extern-c render-ready "ag_agdl_render_ready" ((dl c-ptr) (n i64) (cap i64)) -> i64)
+  (extern-c scan-sfx "ag_agdl_scan_sfx" ((dl c-ptr) (n i64)) -> i64)
+
+  ;; A list that declares one to four bytes more than it holds is an error, and is valid once those bytes are
+  ;; there. The scanner must refuse four missing bytes too. A frame is ready in a buffer larger than the frame.
+  (def check-list-edges ((m int)) -> bool (!io !ffi)
+    (nt/nh-w32! m 0 1279543105)
+    (nt/nh-w32! m 4 1)
+    (nt/nh-w32! m 8 1)
+    (nt/nh-w32! m 12 44)
+    (let* ((meta (at-off m 16384))
+           (past-end (validate-hdr m 40 meta 16))
+           (short3 (validate-hdr m 41 meta 16))
+           (short2 (validate-hdr m 42 meta 16))
+           (short1 (validate-hdr m 43 meta 16))
+           (scanned (if (fx= past-end -3) (scan-sfx m 40) past-end))
+           (whole (validate-hdr m 44 meta 16)))
+      (nt/nh-w32! m 12 40)
+      (let ((roomy (render-ready m 40 44)) (roomiest (render-ready m 40 524288)))
+        (or (and (fx= past-end -3) (fx= short3 -3) (fx= short2 -3) (fx= short1 -3)
+                 (fx= scanned -3) (fx= whole 0) (fx= roomy 1) (fx= roomiest 1))
+            (miss "list edges" (list past-end short3 short2 short1 scanned whole roomy roomiest))))))
+
+  ;; Check both sides of the size limit, a null slice, and an otherwise valid frame with flags set.
+  (def check-frame-edges ((m int)) -> bool (!io !ffi)
+    (nt/nh-w32! m 0 1279543105)
+    (nt/nh-w32! m 4 1)
+    (nt/nh-w32! m 12 524288)
+    (let ((at-limit (frame-ok m 524292 524288)))
+      (nt/nh-w32! m 12 524292)
+      (let ((over-limit (frame-ok m 524292 524292))
+            (null-frame (frame-ok 0 40 40)))
+        (nt/nh-w32! m 4 65537)
+        (nt/nh-w32! m 12 40)
+        (let ((with-flags (frame-ok m 40 40)))
+          (or (and (fx= at-limit 1) (fx= over-limit 0) (fx= null-frame 0) (fx= with-flags 0))
+              (miss "frame edges" (list at-limit over-limit null-frame with-flags)))))))
+)
