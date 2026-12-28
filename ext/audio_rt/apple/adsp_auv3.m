@@ -16,18 +16,18 @@ _Static_assert(ADSP_AU_MAX_CHANS == 32u && ADSP_AU_OK == noErr && noErr == 0 && 
                AURenderEventParameterRamp == ADSP_AU_EV_PARAM_RAMP && ADSP_AU_EV_PARAM_RAMP == 2 &&
                AURenderEventMIDI == ADSP_AU_EV_MIDI && ADSP_AU_EV_MIDI == 8,
                "AUv3 leaf constants mismatch");
-#define ADSP_BUF_FIELD(sdk, field) (offsetof(AudioBuffer, sdk) == adspaubuffer_OFF_##field && \
-                                 offsetof(struct adsp_au_buffer, field) == adspaubuffer_OFF_##field)
+#define BUF_OFF(sdk, field) (offsetof(AudioBuffer, sdk) == adspaubuffer_OFF_##field && \
+                             offsetof(struct adsp_au_buffer, field) == adspaubuffer_OFF_##field)
 _Static_assert(sizeof(AudioBuffer) == adspaubuffer_SIZEOF && sizeof(struct adsp_au_buffer) == adspaubuffer_SIZEOF &&
-               ADSP_BUF_FIELD(mNumberChannels, num_channels) && ADSP_BUF_FIELD(mDataByteSize, data_byte_size) &&
-               ADSP_BUF_FIELD(mData, data), "AudioBuffer layout");
-#undef ADSP_BUF_FIELD
-#define ADSP_EV_FIELD(f) (offsetof(struct adsp_au_render_event, f) == adspauevent_OFF_##f)
-_Static_assert(sizeof(struct adsp_au_render_event) == adspauevent_SIZEOF && ADSP_EV_FIELD(next) &&
-               ADSP_EV_FIELD(event_sample_time) && ADSP_EV_FIELD(event_type) && ADSP_EV_FIELD(cable) && ADSP_EV_FIELD(length) &&
-               ADSP_EV_FIELD(param_address) && ADSP_EV_FIELD(param_value) && ADSP_EV_FIELD(midi_data) && ADSP_EV_FIELD(reserved),
-               "portable AUv3 event layout");
-#undef ADSP_EV_FIELD
+               adspaubuffer_OFF_data_byte_size == adspaubuffer_OFF_num_channels + 4 &&
+               BUF_OFF(mNumberChannels, num_channels) && BUF_OFF(mDataByteSize, data_byte_size) && BUF_OFF(mData, data),
+               "AudioBuffer layout");
+#undef BUF_OFF
+#define EV_OFF(f) (offsetof(struct adsp_au_render_event, f) == adspauevent_OFF_##f)
+_Static_assert(sizeof(struct adsp_au_render_event) == adspauevent_SIZEOF &&
+               EV_OFF(next) && EV_OFF(event_sample_time) && EV_OFF(event_type) && EV_OFF(cable) && EV_OFF(length) &&
+               EV_OFF(param_address) && EV_OFF(param_value) && EV_OFF(midi_data) && EV_OFF(reserved), "portable AUv3 event layout");
+#undef EV_OFF
 
 @interface AdspAUAudioUnit : AUAudioUnit {
 @private

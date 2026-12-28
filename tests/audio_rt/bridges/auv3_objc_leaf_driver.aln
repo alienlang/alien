@@ -8,9 +8,11 @@
   ;; Return the differential driver source for the suite to compile and link.
   (def auv3-objc-driver-c () -> str
     "#include <math.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include \"apple/adsp_auv3.h\"
 #include \"adsp_auv3_objc_leaf_s.h\"
 
@@ -22,6 +24,29 @@ static uint64_t rnd(void) {
   return x * 0x2545f4914f6cdd1dull;
 }
 static int bad(const char *what) { printf(\"MISMATCH %s case %lu\\n\", what, cases); return 42; }
+
+/* Check the generated ABI against the portable C mirrors before calling the leaf. */
+#define BUF_FIELD(f) (offsetof(struct adsp_au_buffer, f) == adspaubuffer_OFF_##f)
+#define EV_FIELD(f) (offsetof(struct adsp_au_render_event, f) == adspauevent_OFF_##f)
+static int layouts(void) {
+  if (adspaubuffer_OFF_data_byte_size != adspaubuffer_OFF_num_channels + 4 ||
+      sizeof(((struct adsp_au_buffer *)0)->num_channels) != 4 ||
+      sizeof(((struct adsp_au_buffer *)0)->data_byte_size) != 4)
+    return bad(\"AudioBuffer header contiguity\");
+  if (sizeof(struct adsp_au_buffer) != adspaubuffer_SIZEOF ||
+      !BUF_FIELD(num_channels) || !BUF_FIELD(data_byte_size) || !BUF_FIELD(data))
+    return bad(\"AudioBuffer layout\");
+  if (sizeof(float) != 4 || sizeof(float *) != adspauscratch_SIZEOF || adspauscratch_OFF_data != 0)
+    return bad(\"scratch pointer layout\");
+  if (sizeof(struct adsp_au_render_event) != adspauevent_SIZEOF ||
+      !EV_FIELD(next) || !EV_FIELD(event_sample_time) || !EV_FIELD(event_type) ||
+      !EV_FIELD(cable) || !EV_FIELD(length) || !EV_FIELD(param_address) ||
+      !EV_FIELD(param_value) || !EV_FIELD(midi_data) || !EV_FIELD(reserved))
+    return bad(\"portable AUv3 event layout\");
+  return 0;
+}
+#undef EV_FIELD
+#undef BUF_FIELD
 
 /* The wrapper before the migration, transcribed over the real portable structs. */
 static uint32_t ref_count(uint32_t n) { return n > ADSP_AU_MAX_CHANS ? ADSP_AU_MAX_CHANS : n; }
@@ -189,6 +214,25 @@ static int events(void) {
   return 0;
 }
 
+static const struct { const char *name; int null_target; int64_t length, cable; } midi_guards[] = {
+  {\"MIDI null target guard\", 1, 3, 1},
+  {\"MIDI length guard\", 0, UINT16_MAX + 1u, 1},
+  {\"MIDI cable guard\", 0, 3, UINT8_MAX + 1u}
+};
+static volatile sig_atomic_t midi_guard_row;
+
+/* Identify a fault in the active guard probe without relying on a core dump. */
+static void midi_guard_fault(int sig) {
+  const char *name = midi_guards[midi_guard_row].name;
+  size_t length = strlen(name);
+  (void)sig;
+  if (write(STDOUT_FILENO, \"MISMATCH \", 9) != 9 ||
+      write(STDOUT_FILENO, name, length) != (ssize_t)length ||
+      write(STDOUT_FILENO, \" (fault)\\n\", 9) != 9)
+    _exit(1);
+  _exit(42);
+}
+
 /* Compare the payload writes over the real portable event, including untouched bytes. */
 static int payloads(void) {
   struct adsp_au_render_event actual, expected;
@@ -207,7 +251,7 @@ static int payloads(void) {
           memcmp(&actual, &expected, sizeof(actual))) return bad(\"parameter payload\");
     }
   }
-  static const uint8_t midi[UINT16_MAX] = {0x90, 0x33, 0x7f, 0xff};
+  static const uint8_t midi[UINT16_MAX + 1u] = {0x90, 0x33, 0x7f, 0xff};
   const struct { uint16_t length, prefix; } messages[] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 3}, {UINT16_MAX, 3}};
   const uint8_t cables[] = {0, UINT8_MAX};
   for (unsigned i = 0; i < sizeof(messages) / sizeof(*messages); ++i) {
@@ -237,6 +281,21 @@ static int payloads(void) {
     ++cases;
     if (failures[i] != ADSP_AU_ERR_PARAM) return bad(\"payload span guard\");
   }
+  if (signal(SIGSEGV, midi_guard_fault) == SIG_ERR || signal(SIGBUS, midi_guard_fault) == SIG_ERR ||
+      signal(SIGILL, midi_guard_fault) == SIG_ERR || signal(SIGTRAP, midi_guard_fault) == SIG_ERR)
+    return 1;
+  for (unsigned i = 0; i < sizeof(midi_guards) / sizeof(*midi_guards); ++i) {
+    uint8_t *target = midi_guards[i].null_target ? NULL : out;
+    midi_guard_row = (sig_atomic_t)i;
+    ++cases;
+    if (adsp_s_auv3o_event_midi(target, sizeof(actual), midi,
+                               midi_guards[i].length, midi_guards[i].cable) != ADSP_AU_ERR_PARAM)
+      return bad(midi_guards[i].name);
+  }
+  signal(SIGSEGV, SIG_DFL);
+  signal(SIGBUS, SIG_DFL);
+  signal(SIGILL, SIG_DFL);
+  signal(SIGTRAP, SIG_DFL);
   return memcmp(&actual, &expected, sizeof(actual)) ? bad(\"payload guard write\") : 0;
 }
 
@@ -270,7 +329,8 @@ static int guards(void) {
 }
 
 int main(void) {
-  int rc = scalars();
+  int rc = layouts();
+  if (!rc) rc = scalars();
   if (!rc) rc = buffers();
   if (!rc) rc = events();
   if (!rc) rc = payloads();
