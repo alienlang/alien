@@ -1,0 +1,156 @@
+;;; Handle table of db_mobile.ffi_slot: 61-bit integers of a 64-bit caller, message limits, and the life of a handle.
+(import db_mobile.ffi_slot :as f)
+(import kat :as k)
+(import known :as v)
+(import str :as s)
+
+;; Every ABI code, bias, state and opcode, in the order of the export list.
+(def- codes () -> str
+  (k/csv (list (f/ADM-ABI-ERR-BAD-HANDLE) (f/ADM-ABI-ERR-SPAN) (f/ADM-ABI-ERR-RANGE) (f/ADM-ABI-ERR-NO-RESP)
+    (f/ADM-ABI-ERR-RESP-PENDING) (f/ADM-ABI-ERR-POISONED) (f/ADM-ABI-ERR-BUSY) (f/ADM-ABI-ERR-FULL)
+    (f/ADM-ABI-ERR-NOT-FOUND) (f/ADM-ABI-ERR-NOT-OPEN) (f/ADM-ABI-ERR-WORK-LIMIT) (f/ADM-ABI-ERR-TOO-LARGE)
+    (f/ADM-ABI-ERR-CORRUPT) (f/ADM-ABI-SHORT-BUF-BIAS) (f/ADM-SLOT-IDLE) (f/ADM-SLOT-PENDING) (f/ADM-SLOT-POISONED)
+    (f/ADM-CMD-SHUTDOWN) (f/ADM-CMD-OPEN) (f/ADM-CMD-EXEC) (f/ADM-CMD-READ) (f/ADM-CMD-CLOSE))))
+
+;; Input bytes from hexadecimal text.
+(def- raw ((hex str)) -> str (or (s/hex-to-bytes hex) (error "invalid fixture hex")))
+
+;; The integer at byte 3 of a frame, and whether it fits.
+(def- wide ((hex str)) -> str
+  (bind (x ok) (f/ffi-read-i61 (raw hex) 3) (cat (str x) "," (k/yn ok))))
+
+;; Every field of a vector import header.
+(def- meta ((frame str)) -> str
+  (bind (ok inc sid tid cap flags id) (f/ffi-decode-vec-meta frame)
+    (cat (k/yn ok) " " (k/csv (list inc sid tid cap flags)) " " (str (len id)) ":" id)))
+
+;; A slot without its handle table.
+(def- slot ((x (? (f/FfiSlot str)))) -> str
+  (if (null x) "none"
+    (cat (k/csv (list (f/ffislot-handle x) (f/ffislot-state x) (len (f/ffislot-pending x)))) ","
+      (k/yn (f/ffislot-poison-after x)) "," (f/ffislot-payload x))))
+
+;; Status and slot that an execute call sees.
+(def- exec ((tbl (f/FfiSlotTable str)) (handle int)) -> str
+  (let ((r (f/ffi-table-get-for-exec tbl handle))) (cat (str (car r)) ":" (slot (cdr r)))))
+
+;; Status and bytes that a read call sees.
+(def- peek ((tbl (f/FfiSlotTable str)) (handle int) (cap int)) -> str
+  (let ((r (f/ffi-table-check-read tbl handle cap))) (cat (str (car r)) ":" (s/bytes-to-hex (cdr r)))))
+
+;; Handles that n openings give; the payload names the attempt.
+(def- openings ((tbl (f/FfiSlotTable str)) (i i64) (n i64)) -> str
+  (if (fx>= i n) ""
+    (let ((r (f/ffi-table-open tbl (cat "p" (str i))))) (cat " " (str (cdr r)) (openings (car r) (fx+ i 1) n)))))
+
+;; A table with three open handles: 1, 2 and 3.
+(def- three () -> (f/FfiSlotTable str)
+  (let* ((a (car (f/ffi-table-open (f/ffi-table-empty 4) "ash"))) (b (car (f/ffi-table-open a "birch"))))
+    (car (f/ffi-table-open b "cedar"))))
+
+;; That table after a response of n bytes for handle 2.
+(def- answered ((n i64) (poisoned bool)) -> (pair (f/FfiSlotTable str) i64)
+  (f/ffi-table-commit-exec (three) 2 "beech" (k/pattern 19 n) poisoned))
+
+;; Result of a commit, then what execute sees for that handle and for its neighbor.
+(def- commit ((n i64) (poisoned bool)) -> str
+  (let ((r (answered n poisoned))) (cat (str (cdr r)) " " (exec (car r) 2) " " (exec (car r) 3))))
+
+;; What execute sees after the response was consumed.
+(def- consumed ((poisoned bool)) -> str
+  (exec (f/ffi-table-consume-read (car (answered 23 poisoned)) 2) 2))
+
+;; Replace the payload of idle handle 2, open a fourth handle, then take a response of handle 2: the new handle, then what
+;; execute sees for the handles 2 and 3.
+(def- replaced-then-taken () -> str
+  (let* ((r (f/ffi-table-open (f/ffi-table-replace-idle (three) 2 "elm") "dogwood"))
+         (c (f/ffi-table-commit-exec (car r) 2 "beech" (k/pattern 19 23) nil))
+         (u (f/ffi-table-consume-read (car c) 2)))
+    (cat (str (cdr r)) " " (exec u 2) " " (exec u 3))))
+
+;; Result of a close, then what execute sees for the handles 2 and 3.
+(def- closed ((tbl (f/FfiSlotTable str)) (handle int)) -> str
+  (let ((r (f/ffi-table-close tbl handle))) (cat (str (cdr r)) " " (exec (car r) 2) " " (exec (car r) 3))))
+
+;; Both ends of the 61-bit range: last accepted and first refused, from bytes and from an unbounded integer.
+(def- integers () -> (list k/Row)
+  (list
+    (k/row "abi-constants" (codes))
+    (k/row "read-largest" (wide (v/wide-max)))
+    (k/row "read-past-largest" (wide (v/wide-over)))
+    (k/row "read-smallest" (wide (v/wide-min)))
+    (k/row "read-past-smallest" (wide (v/wide-under)))
+    (k/row "narrow-largest" (str (f/ffi-int-to-i61-or 1152921504606846975 -77)))
+    (k/row "narrow-past-largest" (str (f/ffi-int-to-i61-or 1152921504606846976 -77)))
+    (k/row "narrow-smallest" (str (f/ffi-int-to-i61-or -1152921504606846976 -77)))
+    (k/row "narrow-past-smallest" (str (f/ffi-int-to-i61-or -1152921504606846977 -77)))))
+
+;; Import headers: both length limits, then one broken field in each refusal.
+(def- headers () -> (list k/Row)
+  (list
+    (k/row "header-60-bytes" (meta (raw (v/header-good))))
+    (k/row "header-47-bytes" (meta (sub (raw (v/header-good)) 0 47)))
+    (k/row "header-292-bytes" (meta (raw (v/header-292))))
+    (k/row "header-293-bytes" (meta (cat (raw (v/header-292)) "z")))
+    (k/row "header-incarnation-0" (meta (raw (v/header-inc-0))))
+    (k/row "header-incarnation-wide" (meta (raw (v/header-inc-wide))))
+    (k/row "header-segment-wide" (meta (raw (v/header-sid-wide))))
+    (k/row "header-table-wide" (meta (raw (v/header-tid-wide))))
+    (k/row "header-budget-wide" (meta (raw (v/header-cap-wide))))
+    (k/row "header-prefix" (meta (raw (v/header-prefix))))))
+
+;; Message and buffer limits of the C calls.
+(def- limits () -> (list k/Row)
+  (list
+    (k/row "exec-21-bytes" (str (f/ffi-check-exec-len 21 nil)))
+    (k/row "exec-20-bytes" (str (f/ffi-check-exec-len 20 nil)))
+    (k/row "exec-largest" (str (f/ffi-check-exec-len 16777216 nil)))
+    (k/row "exec-past-largest" (str (f/ffi-check-exec-len 16777217 nil)))
+    (k/row "exec-wasm-largest" (str (f/ffi-check-exec-len 12582848 t)))
+    (k/row "exec-wasm-past-largest" (str (f/ffi-check-exec-len 12582849 t)))
+    (k/row "exec-wide" (str (f/ffi-check-exec-len 1152921504606846976 nil)))
+    (k/row "capacity-largest" (str (f/ffi-check-read-cap 1152921504606846975)))
+    (k/row "capacity-wide" (str (f/ffi-check-read-cap 1152921504606846976)))
+    (k/row "capacity-0" (str (f/ffi-check-read-cap 0)))
+    (k/row "capacity-below-0" (str (f/ffi-check-read-cap -1)))
+    (k/row "table-of-3" (openings (f/ffi-table-empty 3) 0 5))
+    (k/row "table-of-64" (openings (f/ffi-table-empty 64) 0 66))
+    (k/row "table-of-65-holds-64" (openings (f/ffi-table-empty 65) 0 66))
+    (k/row "table-of-minus-5-holds-1" (openings (f/ffi-table-empty -5) 0 3))))
+
+;; Execute and commit: response limits, the poison latch, and handles that execute must refuse.
+(def- commits () -> (list k/Row)
+  (list
+    (k/row "exec-idle" (exec (three) 2))
+    (k/row "exec-unknown" (exec (three) 4))
+    (k/row "exec-handle-below-1" (exec (three) -2))
+    (k/row "exec-handle-wide" (exec (three) 1152921504606846978))
+    (k/row "commit-21-bytes" (commit 21 nil))
+    (k/row "commit-20-bytes" (commit 20 nil))
+    (k/row "commit-largest" (commit 4194304 nil))
+    (k/row "commit-past-largest" (commit 4194305 nil))
+    (k/row "replace-idle" (exec (f/ffi-table-replace-idle (three) 2 "elm") 2))
+    (k/row "replace-pending" (exec (f/ffi-table-consume-read (f/ffi-table-replace-idle (car (answered 23 nil)) 2 "elm") 2) 2))
+    (k/row "consume-to-idle" (consumed nil))
+    (k/row "consume-to-poisoned" (consumed t))
+    (k/row "replace-open-take" (replaced-then-taken))))
+
+;; Read and close: buffer limits, each refused state, and a handle that never comes back.
+(def- reads () -> (list k/Row)
+  (let ((ready (car (answered 23 nil))))
+    (list
+      (k/row "read-exact-buffer" (peek ready 2 23))
+      (k/row "read-short-buffer" (peek ready 2 22))
+      (k/row "read-idle" (peek ready 3 23))
+      (k/row "read-poisoned" (peek (car (answered 20 nil)) 2 23))
+      (k/row "read-unknown" (peek ready 4 23))
+      (k/row "read-handle-wide" (peek ready 1152921504606846978 23))
+      (k/row "read-capacity-below-0" (peek ready 2 -1))
+      (k/row "close-pending" (closed ready 2))
+      (k/row "close-unknown" (closed ready 4))
+      (k/row "close-wide" (closed ready 1152921504606846978))
+      (k/row "open-after-close" (openings (car (f/ffi-table-close ready 2)) 0 4)))))
+
+;; All rows of the module.
+(def xa-cli-main () -> i64 (!io)
+  (k/finish (append (integers) (headers) (limits) (commits) (reads)) (v/slot-want)))

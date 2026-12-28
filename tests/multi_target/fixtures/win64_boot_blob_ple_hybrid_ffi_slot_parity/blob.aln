@@ -1,0 +1,121 @@
+;;; AlienFS blob identifiers of os.boot_blob: leaf, node and tree hashes, and the streaming verifier.
+(import kat :as k)
+(import known :as v)
+(import os.boot_blob :as bb)
+(import result :as res)
+
+;; Invert the lowest bit of the last byte, so that only the content differs and the length stays.
+(def- flip-last ((cid str)) -> str
+  (let ((n (fx- (len cid) 1)))
+    (cat (sub cid 0 n) (bytes-byte (fxxor (at cid n) 1)))))
+
+;; Identifier of n pattern bytes in chunks of the given size; a refused chunk size shows as length 0.
+(def- cid ((n i64) (chunk i64)) -> str (k/hex (bb/bpk-blob-cid (k/pattern 41 n) chunk)))
+
+;; Pending identifiers of every level: how many, and the newest of each level that has one.
+(def- levels ((ls (list (list str)))) -> str
+  (if (null ls) ""
+    (let ((l (car ls)))
+      (cat "/" (str (len l)) (if (null l) "" (cat "=" (k/hex (car l)))) (levels (cdr ls))))))
+
+;; Every field of a verifier state.
+(def- state ((st bb/BlobState)) -> str
+  (cat (k/csv (list (bb/blobstate-chunk st) (bb/blobstate-size st) (bb/blobstate-fed st)))
+    " cid " (k/hex (bb/blobstate-cid st)) " levels " (levels (bb/blobstate-levels st))))
+
+;; State after a feed, or its refusal.
+(def- fed ((r (res/Result bb/BlobState str))) -> str
+  (match r ((res/Ok st) (state st)) ((res/Err e) (cat "err:" e))))
+
+;; Decision of a finish or of a check, or its refusal.
+(def- verdict ((r (res/Result bool str))) -> str
+  (match r ((res/Ok ok) (cat "ok:" (k/yn ok))) ((res/Err e) (cat "err:" e))))
+
+;; Feed data[off..) in pieces of the given size, and stop at the first refusal.
+(def- stream ((st bb/BlobState) (data str) (off i64) (piece i64)) -> (res/Result bb/BlobState str)
+  (if (fx>= off (len data)) (res/Ok st)
+    (let ((end (if (fx< (fx+ off piece) (len data)) (fx+ off piece) (len data))))
+      (match (bb/bpk-blob-feed st (sub data off end))
+        ((res/Ok next) (stream next data end piece))
+        ((res/Err e) (res/Err e))))))
+
+;; Finish a stream that was accepted, or show where it stopped.
+(def- finished ((r (res/Result bb/BlobState str))) -> str
+  (match r ((res/Ok st) (verdict (bb/bpk-blob-finish st))) ((res/Err e) (cat "feed err:" e))))
+
+;; A verifier for a blob whose expected identifier is an arbitrary 32-byte string.
+(def- fresh ((chunk i64) (size i64)) -> bb/BlobState (bb/bpk-blob-new (k/pattern 87 32) chunk size))
+
+;; Feed n bytes of the blob in full chunks of 64, then one more chunk, and show the outcome of that last feed.
+(def- fed-after ((n i64) (size i64) (last str)) -> str
+  (match (stream (fresh 64 size) (k/pattern 41 n) 0 64)
+    ((res/Ok st) (fed (bb/bpk-blob-feed st last)))
+    ((res/Err e) (cat "earlier err:" e))))
+
+;; The empty blob is one leaf over no bytes: its identifier, then a stream that ends without any chunk.
+(def- empty-blob () -> str
+  (cat (cid 0 64) " finish " (finished (stream (bb/bpk-blob-new (v/blob-0) 64 0) "" 0 64))))
+
+;; Whole-blob identifiers: leaf and node framing, the limits of a group of 64, and the limits of a chunk size. Chunk size 0
+;; needs the empty blob, because any longer one also breaks the rule of at most 64^4 chunks.
+(def- hashes () -> (list k/Row)
+  (list
+    (k/row "leaf-43-bytes" (k/hex (bb/bpk-blob-leaf (k/pattern 5 43))))
+    (k/row "node-3-children" (k/hex (bb/bpk-blob-node (list (k/pattern 11 32) (k/pattern 23 32) (k/pattern 37 32)))))
+    (k/row "empty-blob" (empty-blob))
+    (k/row "tree-one-full-leaf" (cid 64 64))
+    (k/row "tree-two-leaves" (cid 65 64))
+    (k/row "tree-64-leaves" (cid 256 4))
+    (k/row "tree-65-leaves" (cid 257 4))
+    (k/row "tree-66-leaves" (cid 263 4))
+    (k/row "tree-4100-leaves" (cid 8199 2))
+    (k/row "tree-4196-leaves" (cid 8391 2))
+    (k/row "chunk-65536-accepted" (cid 97 65536))
+    (k/row "chunk-131072-refused" (cid 97 131072))
+    (k/row "chunk-1-accepted" (cid 5 1))
+    (k/row "chunk-0-refused" (cid 0 0))
+    (k/row "chunk-48-refused" (cid 97 48))))
+
+;; The in-memory check: one changed bit, and an expected identifier that is one byte short or long.
+(def- checks () -> (list k/Row)
+  (let* ((data (k/pattern 41 263)) (good (v/blob-263)))
+    (list
+      (k/row "check-good" (verdict (bb/bpk-blob-check data good 4)))
+      (k/row "check-one-bit" (verdict (bb/bpk-blob-check data (flip-last good) 4)))
+      (k/row "check-31-byte-cid" (verdict (bb/bpk-blob-check data (sub good 0 31) 4)))
+      (k/row "check-33-byte-cid" (verdict (bb/bpk-blob-check data (cat good "x") 4))))))
+
+;; The verifier state around the collapse of a full group, and the limits of each feed rule.
+(def- feeds () -> (list k/Row)
+  (let ((b (k/pattern 41 400)))
+    (list
+      (k/row "state-new" (state (fresh 64 150)))
+      (k/row "state-63-leaves" (fed (stream (fresh 4 300) (sub b 0 252) 0 4)))
+      (k/row "state-64-leaves" (fed (stream (fresh 4 300) (sub b 0 256) 0 4)))
+      (k/row "state-65-leaves" (fed (stream (fresh 4 300) (sub b 0 260) 0 4)))
+      (k/row "feed-largest-size" (fed (bb/bpk-blob-feed (fresh 64 1073741824) (sub b 0 64))))
+      (k/row "feed-size-past-largest" (fed (bb/bpk-blob-feed (fresh 64 1073741825) (sub b 0 64))))
+      (k/row "feed-31-byte-cid" (fed (bb/bpk-blob-feed (bb/bpk-blob-new (k/pattern 87 31) 64 150) (sub b 0 64))))
+      (k/row "feed-chunk-size-48" (fed (bb/bpk-blob-feed (fresh 48 150) (sub b 0 48))))
+      (k/row "feed-last-22-bytes" (fed-after 128 150 (sub b 128 150)))
+      (k/row "feed-past-size" (fed-after 128 150 (sub b 128 192)))
+      (k/row "feed-after-end" (fed-after 150 150 ""))
+      (k/row "feed-65-of-64" (fed (bb/bpk-blob-feed (fresh 64 65) (sub b 0 65))))
+      (k/row "feed-63-of-64" (fed (bb/bpk-blob-feed (fresh 64 150) (sub b 0 63)))))))
+
+;; Streams that end: promotion of a lone tail, three levels, and one broken rule in each refusal.
+(def- finishes () -> (list k/Row)
+  (let ((b (k/pattern 41 8391)))
+    (list
+      (k/row "finish-64-leaves" (finished (stream (bb/bpk-blob-new (v/blob-256) 4 256) (sub b 0 256) 0 4)))
+      (k/row "finish-65-leaves" (finished (stream (bb/bpk-blob-new (v/blob-257) 4 257) (sub b 0 257) 0 4)))
+      (k/row "finish-66-leaves" (finished (stream (bb/bpk-blob-new (v/blob-263) 4 263) (sub b 0 263) 0 4)))
+      (k/row "finish-4100-leaves" (finished (stream (bb/bpk-blob-new (v/blob-8199) 2 8199) (sub b 0 8199) 0 2)))
+      (k/row "finish-4196-leaves" (finished (stream (bb/bpk-blob-new (v/blob-8391) 2 8391) b 0 2)))
+      (k/row "finish-one-bit" (finished (stream (bb/bpk-blob-new (flip-last (v/blob-263)) 4 263) (sub b 0 263) 0 4)))
+      (k/row "finish-no-cid" (finished (stream (bb/bpk-blob-new "" 4 263) (sub b 0 263) 0 4)))
+      (k/row "finish-short" (finished (stream (bb/bpk-blob-new (v/blob-256) 4 263) (sub b 0 256) 0 4))))))
+
+;; All rows of the module.
+(def xa-cli-main () -> i64 (!io)
+  (k/finish (append (hashes) (checks) (feeds) (finishes)) (v/blob-want)))
