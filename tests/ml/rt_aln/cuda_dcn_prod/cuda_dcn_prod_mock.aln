@@ -1,0 +1,177 @@
+;;; Recording mock driver and C-oracle case generators for cuda_dcn_prod_test.aln.
+;;;
+;;; The mock is a pure value. It writes the same tape as the C oracle, can fail one numbered call with any CUresult,
+;;; and raises when the runtime calls it after a sticky status, frees an object twice or frees one it never got.
+;;; A draw of the generator is a pure function of its case and its number, so C and Alien read the same cases.
+
+(module cuda_dcn_prod_mock
+  (import dcn_prod_driver :as d)
+  (import dcn_prod_plan :as p)
+  (export Mock new-mock mock-n mock-with-n mock-at mock-with-at mock-rc mock-with-rc mock-with-sms mock-with-cap mock-with-cap-rc mock-queries mock-with-bad
+          mock-with-lie mock-live mock-with-out mock-dead mock-hit take-tape sticky
+          draw pick gen-case Case case-ints case-slots op-tags)
+
+  ;; n counts the calls and call number at gets status rc. cap is the graph that CUDA records, cap-rc the status of the
+  ;; capture query. lie names an operation that succeeds with the value lie-value. dead is set by a sticky status.
+  ;; hit is the operation that failed. queries counts the capture queries.
+  ;; bad gives operations that fail with the same status each time. live holds the objects that the runtime owns, frees the releases that the tape has not shown yet.
+  (struct Mock (n int) (at int) (rc int) (sms int) (cap int) (cap-rc int) (lie sym) (lie-value int) (dead bool)
+    (live (map int str)) (frees (list int)) (out (list str)) (hit sym) (queries int) (bad (map sym int)))
+  (def new-mock ((at int) (rc int) (sms int)) -> Mock (make-mock 0 at rc sms 0 0 'none 0 nil (map) nil nil 'none 0 (map)))
+  ;; Makes one operation succeed with a value that no real driver returns.
+  (def mock-with-lie ((m Mock) (op sym) (v int)) -> Mock (mock-with-lie-value (mock-with-lie-op m op) v))
+  (def- mock-with-lie-op ((m Mock) (op sym)) -> Mock
+    (make-mock (mock-n m) (mock-at m) (mock-rc m) (mock-sms m) (mock-cap m) (mock-cap-rc m) op 0 (mock-dead m) (mock-live m) (mock-frees m) (mock-out m) (mock-hit m) (mock-queries m) (mock-bad m)))
+
+  ;; The CUresults that end a context, written down apart from the runtime.
+  (def sticky () -> (list int) '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999))
+  (def- sticky? ((rc int)) -> bool (or (< rc 0) (not (null (member rc (sticky))))))
+
+  ;; Inserts an address in rising order. The order of releases within one step is not part of the contract.
+  (def- insert ((xs (list int)) (x int)) -> (list int)
+    (cond ((null xs) (list x)) ((< x (car xs)) (cons x xs)) (t (cons (car xs) (insert (cdr xs) x)))))
+  (def- free-text ((xs (list int))) -> str (if (null xs) "" (cat " free:" (str (car xs)) (free-text (cdr xs)))))
+  ;; Appends text to the tape after the pending releases.
+  (def- note ((m Mock) (text str)) -> Mock
+    (mock-with-frees (mock-with-out m (cons text (if (null (mock-frees m)) (mock-out m) (cons (free-text (mock-frees m)) (mock-out m))))) nil))
+  ;; The tape since the last call and a mock with an empty one.
+  (def take-tape ((m Mock)) -> (pair Mock str)
+    (let ((m1 (note m ""))) (cons (mock-with-out m1 nil) (string-join (reverse (mock-out m1)) ""))))
+
+  ;; Values joined with colons.
+  (def- colons ((xs (list any))) -> str (if (null xs) "" (cat ":" (str (car xs)) (colons (cdr xs)))))
+  ;; Tape text of a call.
+  (def- text-of ((op sym) (a (list any))) -> str
+    (case op
+      (load-module (if (equal a '("dcn_prod")) " load" (error "[FAIL] mock: wrong image")))
+      (get-function (cat " fn" (colons a)))
+      (unload-module (cat " unload" (colons a)))
+      (device-attr (cat " attr" (colons a)))
+      (mem-alloc (cat " alloc" (colons a)))
+      (memset-d32 (cat " set" (colons a)))
+      (stream-sync "")
+      (launch (cat " launch" (colons (append (list (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a) (nth 7 a) (nth 8 a)) (nth 9 a)))))
+      (else (error (cat "[FAIL] mock: unknown operation " (str op))))))
+  ;; Value of a call that succeeds. Handles and addresses have bit 63 set.
+  (def- value-of ((m Mock) (op sym)) -> any
+    (cond ((eq op (mock-lie m)) (mock-lie-value m))
+          (t (case op
+               (load-module (+ 13835058055282163728 (* 4294967296 (mock-n m))))
+               (get-function (+ 14987979559889010688 (* 16 (mock-n m))))
+               (device-attr (mock-sms m))
+               (mem-alloc (+ 10376293541461622784 (* 4294967296 (mock-n m))))
+               (else nil)))))
+  ;; Operations that CUDA refuses while a graph is recorded.
+  (def- eager? ((op sym)) -> bool (not (null (member op '(load-module unload-module mem-alloc mem-free stream-sync)))))
+
+  ;; Books a release. Only a success ends the ownership: CUDA still has an object whose release failed.
+  (def- release ((m Mock) (op sym) (h int) (rc int)) -> Mock
+    (let ((m1 (if (eq op 'mem-free) (mock-with-frees m (insert (mock-frees m) h)) (note m (text-of op (list h))))))
+      (cond ((not (equal (get-or (mock-live m) h nil) (if (eq op 'mem-free) "mem" "module"))) (error (cat "[FAIL] mock: release of an object that is not live: " (str h))))
+            ((= rc 0) (mock-with-live m1 (del (mock-live m) h)))
+            (t m1))))
+
+  (impl (d/Driver Mock)
+    (def capture-state ((m0 Mock) (stream int)) -> (pair Mock (pair int int))
+      (let ((m (mock-with-queries m0 (+ (mock-queries m0) 1))))
+        (cond ((mock-dead m) (error "[FAIL] mock: capture query after a sticky status"))
+              ((= (mock-cap-rc m) 0) (cons m (cons 0 (mock-cap m))))
+              (t (cons (mock-with-dead m (sticky? (mock-cap-rc m))) (cons (mock-cap-rc m) 0))))))
+    (def driver-call! ((m Mock) (op sym) (args list)) -> (pair Mock (pair int any))
+      (if (mock-dead m) (error (cat "[FAIL] mock: " (str op) " after a sticky status"))
+        (let* ((m0 (mock-with-n m (+ (mock-n m) 1))) (m1 (if (= (mock-n m0) (mock-at m0)) (mock-with-hit m0 op) m0))
+               (rc (cond ((= (mock-n m1) (mock-at m)) (mock-rc m)) ((has (mock-bad m) op) (get-or (mock-bad m) op 0)) ((and (not (= (mock-cap m) 0)) (eager? op)) 900) (t 0)))
+               (m2 (mock-with-dead m1 (sticky? rc))))
+          (if (or (eq op 'mem-free) (eq op 'unload-module))
+            (cons (release m2 op (car args) rc) (cons rc nil))
+            (let* ((m3 (if (eq op 'stream-sync) m2 (note m2 (text-of op args)))) (v (value-of m3 op))
+                   (owned (and (= rc 0) (not (eq op (mock-lie m))) (or (eq op 'mem-alloc) (eq op 'load-module)))))
+              (cons (if owned (mock-with-live m3 (put (mock-live m3) v (if (eq op 'mem-alloc) "mem" "module"))) m3)
+                (cons rc (if (= rc 0) v nil)))))))))
+
+  ;; ---- generator ----
+
+  ;; Draw number k of case g, in [0, n).
+  (def draw ((g i64) (k i64) (n i64)) -> i64
+    (let* ((a (fxand (fx+ (fx* g 7919) k) 536870911)) (b (fxand (fx+ (fx* a 1103515245) 12345) 536870911))
+           (c (fxxor b (fxshr b 15))) (e (fxand (fx* c 1566083941) 536870911)))
+      (fxmod (fxshr (fxxor e (fxshr e 13)) 3) n)))
+  ;; One value of a list by a draw.
+  (def pick ((g i64) (k i64) (xs (list int))) -> int (nth (draw g k (len xs)) xs))
+  ;; Takes rare when draw k0 of n hits 0, else common, both by draw k.
+  (def- mix ((g i64) (k0 i64) (n i64) (k i64) (rare (list int)) (common (list int))) -> int
+    (pick g k (if (fx= (draw g k0 n) 0) rare common)))
+  ;; Vector of the values of a list.
+  (def- fill ((v (vec int)) (i i64) (xs (list int))) -> (vec int) (if (null xs) v (fill (put v i (car xs)) (fx+ i 1) (cdr xs))))
+  (def- to-vec ((xs (list int))) -> (vec int) (fill (vec-make (len xs) 0) 0 xs))
+  (def- sat ((x int)) -> int (if (< x 0) 0 x))
+
+  ;; Ints and operands of one planner case.
+  (struct Case (ints (vec int)) (slots (vec (? p/Slot))))
+  ;; Verb tags in the order of the C op codes.
+  (def op-tags () -> (list sym) '(cross-fwd cross-bwd add3 bce preproc attn-fwd attn-bwd))
+
+  ;; Adds operand i. Its element count, dtype, alignment and place vary, and sometimes it repeats an earlier address.
+  (def- mk ((g i64) (s (vec (? p/Slot))) (spec (list any))) -> (vec (? p/Slot))
+    (let* ((i (len s)) (dt (nth 0 spec)) (need (nth 1 spec)) (opt (nth 2 spec)) (k (fx+ 100 (fx* 12 i)))
+           (n (draw g (fx+ k 1) 24)) (off (draw g (fx+ k 3) 12))
+           (own (+ (* (+ i 1) 1099511627776) (if (fx= (draw g (fx+ k 4) 4) 0) 9223372036854775808 0)
+                   (cond ((fx= off 0) 4) ((fx= off 1) 8) ((fx= off 2) 16) (t 0))))
+           (other (if (and (fx> i 0) (fx= (draw g k 48) 0)) (at s (draw g (fx+ k 7) i)) nil))
+           (ptr (if (and other (> (p/slot-ptr other) 0)) (p/slot-ptr other) own))
+           (numel (sat (+ need (cond ((fx= n 0) -1) ((fx< n 4) 1) (t 0)))))
+           (dtype (if (fx= (draw g (fx+ k 2) 40) 0) (pick g (fx+ k 8) '(0 1 2 3 4 7 8 9)) dt))
+           (host (fx= (draw g (fx+ k 6) 90) 0)))
+      (vec-append s (vec (if (fx= (draw g (fx+ k 5) (if opt 3 60)) 0) nil (p/make-slot (if host 0 ptr) numel dtype (not host)))))))
+  (def- mk-all ((g i64) (s (vec (? p/Slot))) (specs (list any))) -> (vec (? p/Slot))
+    (if (null specs) s (mk-all g (mk g s (car specs)) (cdr specs))))
+  (def- slots-of ((g i64) (specs (list any))) -> (vec (? p/Slot)) (mk-all g (vec) specs))
+
+  ;; Four window pairs (ld off) of the attention verbs, from pair i on.
+  (def- windows ((g i64) (i i64) (n i64) (ds int)) -> (list int)
+    (if (fx= i n) nil
+      (let* ((k (fx+ 20 (fx* 5 i))) (e (draw g k 30))
+             (off (if (fx= e 0) (pick g (fx+ k 1) '(-1 2147483647 2147483648)) (* ds (draw g (fx+ k 1) 3))))
+             (ld (cond ((fx= e 1) (pick g (fx+ k 2) '(0 -1 2147483648 1))) ((fx= (draw g (fx+ k 3) 12) 0) ds) (t (* ds 3)))))
+        (cons ld (cons off (windows g (fx+ i 1) n ds))))))
+
+  ;; Cases of the attention verbs. The gradient window sometimes shares the tensor of another window.
+  (def- gen-attn ((g i64) (back bool) (b int) (dt int)) -> Case
+    (let* ((d (mix g 7 40 8 '(0 -1 257) '(1 2 3 4 8 12 16 64 128 256))) (ds (sat d)) (bs (sat b))
+           (w (to-vec (append (windows g 0 (if back 4 2) ds) (list b d (if (fx= (draw g 9 30) 0) 2 (draw g 10 2))))))
+           (need (lambda (i) (sat (* bs (sat (at w (fx* 2 i)))))))
+           ;; Sometimes every history tensor has a row count near the 32-bit limit.
+           (rows (if (fx= (draw g 47 6) 0) '(2147483583 2147483584 2147483585) '(1 2 5 100 5000))) (r1 (* ds (pick g 40 rows))) (r2 (* ds (pick g 41 rows))) (ix (if (fx= (draw g 42 2) 0) 3 2)) (sh (draw g 43 8))
+           (head (list (list dt (need 0) nil) (list dt r1 nil) (list dt r2 nil) (list ix (+ bs 1) nil) (list dt (need 1) nil))))
+      (if (not back)
+        (let ((s (slots-of g (append head (list (list 0 bs t))))))
+          (if (fx< sh 2) (make-case (put w 2 (at w 0)) (put s 4 (at s 0))) (make-case w s)))
+        (let* ((s (slots-of g (append head (list (list dt (need 2) nil) (list 0 bs nil) (list dt (need 3) nil)
+                                                 (list dt (* ds (pick g 45 rows)) nil) (list dt (* ds (pick g 46 rows)) nil)))))
+               (s1 (if (fx< sh 3) (put s 7 (at s (nth sh '(0 4 5)))) s))
+               (s2 (if (fx= (draw g 44 3) 0) (put s1 9 (at s1 8)) s1)))
+          (make-case (if (fx< sh 3) (put w 6 (at w (fx* 2 sh))) w) s2)))))
+
+  ;; Case g of a verb, as gen() of the C oracle builds it.
+  (def gen-case ((op sym) (g i64)) -> Case
+    (let* ((dt (if (fx= (draw g 1 2) 0) 0 8)) (dt2 (if (fx= (draw g 2 2) 0) 0 8))
+           (b (mix g 3 40 4 '(0 -1 2147482623 2147482624 2147483647) '(1 2 3 7 8 9 31 64 100 511 1000 1023 1024 1025 4096 65536 100000)))
+           (sm (mix g 5 50 6 '(0 -1 1048576 1048577) '(1 2 4 46 108 132 1000)))
+           (dx (mix g 7 40 8 '(0 -5 16777216 16777217) '(1 2 3 4 8 12 16 31 64 100 128 256 1000 1024 4096 131008 131040 524000 1048000)))
+           (n (sat (* b dx))) (x (sat dx)) (full (list dt n nil)) (opt (list dt n t)))
+      (case op
+        (cross-fwd (make-case (vec b dx sm) (slots-of g (list full full full full (list dt x nil)))))
+        (cross-bwd (make-case (vec b dx (mix g 9 30 10 '(2 -1 3) '(0 1)) sm)
+                     (slots-of g (list opt full (list 0 n nil) (list 0 x nil) full opt full full (list dt x nil)))))
+        (add3
+          (let* ((c (mix g 7 40 8 '(0 -1 1099511627776 4611686018427387904) '(1 2 3 4 5 8 255 256 257 1024 4096 100000 1000000 16777216 4294967296))) (m (sat c)))
+            (make-case (vec c sm) (slots-of g (list (list dt2 m nil) (list dt m nil) (list dt m t) (list dt m nil))))))
+        (bce
+          (let* ((k (mix g 7 30 8 '(0 -1 1025) '(1 2 3 5 8 64 1023 1024))) (m (sat (* b k))) (ks (sat k)))
+            (make-case (vec b k) (slots-of g (list (list dt m t) (list 0 (+ ks 1) nil) (list dt m nil) (list 0 m nil) (list 0 m t) (list 0 (* 4 ks) nil))))))
+        (preproc
+          (let* ((f (mix g 7 40 8 '(0 -1 16777216 16777217) '(1 2 3 4 6 8 13 64 256 1000 1024))) (m (sat (* b f))) (fs (sat f)))
+            (make-case (vec b f (mix g 9 30 10 '(4 -1 7) '(0 1 2 3)) (if (fx= (draw g 11 6) 0) 0 1) sm)
+              (slots-of g (list (list dt2 m nil) (list dt m nil) (list 0 fs t) (list 0 fs t))))))
+        (attn-fwd (gen-attn g nil b dt))
+        (else (gen-attn g t b dt))))))

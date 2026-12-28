@@ -1,0 +1,640 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; Suite of the Pure-Alien runtime for the fused ranking kernels (ext/ml/rt_aln/cuda_dcn_prod). Run it with
+;;;   alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_core_mods --lib-dir ext/ml/rt_aln
+;;;     --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/rt_aln/cuda_dcn_prod tests/ml/rt_aln/cuda_dcn_prod/cuda_dcn_prod_test.aln
+;;;
+;;; 1. C parity: schema, planner, launch packing, workspace choice, number parsing and whole sessions with driver
+;;;    tapes. Each golden is the SHA-256 of the text that a C oracle printed with ext/ml/rt_cuda_dcn_prod.h and its
+;;;    real leaf object. `<this file> dump <grid> <count> [op]` prints the same text for a diff.
+;;; 2. Signatures: one launch of each of the 19 kernels against the entry that the PTX emitter prints for it.
+;;; 3. Fault matrix: each driver call of a script fails with each sticky status, a refusal and plain statuses.
+;;; 4. Contracts beyond the C code: 64-bit handles and ranges, live capture queries, lying drivers, reused stream
+;;;    handles, live graphs, close and retry, and the graveyard limit.
+;;;
+;;; A failed check raises [FAIL] and its name. cuda_dcn_prod_mutants.aln shows that wrong runtimes fail here.
+
+(import cuda_dcn_prod_mock :as mk)
+(import cuda_dcn_prod :as c)
+(import dcn_prod_driver :as d)
+(import dcn_prod_plan :as p)
+(import dcn_prod_wire :as w)
+(import crypto :as cr)
+(import emit_dcn_prod :as ptx)
+(import str :as st)
+
+;; Raises an error with the name of a failed check, else counts it.
+(def- check! ((name str) (good bool)) -> int (if good 1 (error (cat "[FAIL] " name))))
+;; Checks that two values are equal and shows both when they are not.
+(def- same! ((name str) (got any) (want any)) -> int
+  (if (equal got want) 1 (error (cat "[FAIL] " name ": got " (str got) ", want " (str want)))))
+;; The value, or a failed check for nil.
+(def- need! ((name str) (x any)) -> any (if (null x) (error (cat "[FAIL] " name ": got nil")) x))
+;; Texts joined without a separator.
+(def- join ((xs (list str))) -> str (string-join xs ""))
+
+;; ---- grids shared with the C oracle ----
+
+;; Digit of an argument kind in the C schema.
+(def- kind-code ((k sym)) -> int (case k (req 1) (opt 2) (i32 3) (i64 4) (else 5)))
+;; C flag byte of a verb.
+(def- flag-code ((v w/Verb)) -> int
+  (+ (case (w/verb-workspace v) (none 0) (count 1) (else 3)) (if (w/verb-finite v) 4 0)
+     (if (< (w/verb-sms-at v) 0) 0 (+ 8 (* 32 (w/verb-sms-at v)))) (if (w/verb-ordered v) 16 0)))
+(def- args-text ((xs (list any))) -> str
+  (if (null xs) "" (cat " " (str (kind-code (car (car xs)))) "." (str (cdr (car xs))) (args-text (cdr xs)))))
+;; Schema of verb i for n tokens, of which three stand before the arguments.
+(def- schema-lines ((v w/Verb) (i int) (n i64)) -> (list str)
+  (if (fx= n 30) nil
+    (cons (if (= (len (w/verb-args v)) (- n 3))
+            (cat (str i) " " (str n) " " (str (w/verb-slots v)) " " (str (flag-code v)) (args-text (w/verb-args v)) "\n")
+            (cat (str i) " " (str n) " usage\n"))
+      (schema-lines v i (fx+ n 1)))))
+(def- schema-all ((names (list str)) (i int)) -> str
+  (if (null names) "" (cat (join (schema-lines (need! "schema-verb" (w/find-verb (car names))) i 0)) (schema-all (cdr names) (+ i 1)))))
+(def- unknown ((names (list str))) -> str
+  (if (null names) "" (cat (car names) (if (null (w/find-verb (car names))) " 0\n" " 1\n") (unknown (cdr names)))))
+(def- schema-text () -> str
+  (cat (schema-all (w/verb-names) 0)
+    (unknown '("DCN_ADD" "DCN_ADD33" "dcn_add3" "DCNV2_CROSS" "SEQ_ATTN_POOL" "DENSE_PREPROC" "MULTITASK_BCE" ""))))
+
+;; Numbers with a space before each.
+(def- spaced ((xs (list int))) -> str (if (null xs) "" (cat " " (str (car xs)) (spaced (cdr xs)))))
+;; Plan and launch of one case. The C planner leaves the block width to the packer for all verbs but bce (3).
+(def- plan-line ((op sym) (i int) (g i64)) -> str
+  (let* ((k (mk/gen-case op g)) (ps (mk/case-ints k)) (ss (mk/case-slots k)) (pl (p/plan-op op ps ss)))
+    (if (null pl) (cat (str i) " refused\n")
+      (let ((l (p/pack-launch op ps ss pl (if (fx= (mk/draw g 60 2) 0) 0 9223372036854776064)
+                 (if (fx= (mk/draw g 61 20) 0) 18446744073709539328 8070450532247928832)
+                 (mk/pick g 62 '(0 1065353216 1056964608 2139095039 2139095040 2143289344 4286578688 3212836864)) 1056964608)))
+        (cat (str i) (spaced (list (p/plan-gx pl) (p/plan-gy pl) (p/plan-fn pl) (p/plan-flags pl) (p/plan-v0 pl) (p/plan-v1 pl) (p/plan-v2 pl) (if (= i 3) (p/plan-bx pl) 0)))
+          (if (null l) ": nolaunch\n"
+            (cat ":" (spaced (list (p/launch-fn l) (p/launch-gx l) (p/launch-gy l) (p/launch-bx l) (p/launch-by l))) (spaced (p/launch-params l)) "\n")))))))
+(def- plan-lines ((op sym) (i i64) (k i64) (n i64) (acc (list str))) -> str
+  (if (fx= k n) (join (reverse acc)) (plan-lines op i (fx+ k 1) n (cons (plan-line op i (fx+ (fx* 100000 i) k)) acc))))
+(def- plan-text ((i i64) (n i64)) -> str (plan-lines (nth i (mk/op-tags)) i 0 n nil))
+
+;; Workspaces of a selector case.
+(def- ws-entries ((g i64) (i i64) (n i64) (dens i64)) -> (list p/WsEntry)
+  (if (fx= i n) nil
+    (let* ((k (fx+ 20 (fx* 6 i))) (live (or (fx= dens 0) (not (fx= (mk/draw g k 4) 0))))
+           (held (or (fx= dens 1) (fx= (mk/draw g (fx+ k 1) 2) 1))) (part (not (fx= (mk/draw g (fx+ k 2) 3) 0)))
+           (pf (cond ((not part) 0)
+                     ((fx= (mk/draw g (fx+ k 3) 50) 0) (mk/pick g (fx+ k 4) '(1152921504606846975 1152921504606846976 1152921504606781440)))
+                     (t (* 65536 (+ 1 (mk/draw g (fx+ k 4) 8)))))))
+      (cons (p/make-wsentry (+ 9223372036854775808 (* 16 i)) pf live (and (not live) held) part) (ws-entries g (fx+ i 1) n dens)))))
+(def- select-line ((g i64)) -> str
+  (let* ((n (if (fx= (mk/draw g 1 3) 0) 32 (mk/draw g 2 33))) (es (ws-entries g 0 n (mk/draw g 3 4)))
+         (cur (+ 9223372036854775808 (* 16 (mk/draw g 4 (if (fx= (mk/draw g 5 2) 0) 200 33)))))
+         (need (mk/pick g 7 (if (fx= (mk/draw g 6 20) 0) '(2305843009213628416 2305843009213628417 2305843009213628415 1152921504606846977)
+                              '(0 0 1 65535 65536 65537 131072 300000 1000000))))
+         (r (p/ws-select es cur need (fx= (mk/draw g 8 5) 0))))
+    (if (symbolp r) (cat (str r) "\n")
+      (cat (case (p/wsplan-action r) (ready "0") (reuse "1") (fresh "2") (else "3"))
+        (spaced (list (p/wsplan-idx r) (+ (if (p/wsplan-reset r) 1 0) (if (p/wsplan-need-part r) 2 0) (if (eq (p/wsplan-action r) 'evict) 4 0)) (p/wsplan-part-floats r))) "\n"))))
+(def- select-lines ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx= i n) (join (reverse acc)) (select-lines (fx+ i 1) n (cons (select-line (fx+ 900000 i)) acc))))
+
+;; A number or a dash.
+(def- num-or ((x (? int))) -> str (if (null x) " -" (cat " " (str x))))
+(def- num-line ((s str)) -> str
+  (cat "[" s "]" (num-or (w/parse-u64 s)) (num-or (w/parse-i64 s)) (num-or (w/parse-i32 s)) (num-or (w/parse-f32-bits s)) "\n"))
+(def- num-all ((xs (list str))) -> str (if (null xs) "" (cat (num-line (car xs)) (num-all (cdr xs)))))
+;; Digits j.. of a random token with a point before digit dot.
+(def- num-digits ((g i64) (j i64) (n i64) (dot i64)) -> str
+  (if (fx= j n) "" (cat (if (fx= j dot) "." "") (str (mk/draw g (fx+ 20 j) 10)) (num-digits g (fx+ j 1) n dot))))
+(def- num-token ((g i64)) -> str
+  (cat (if (fx= (mk/draw g 1 3) 0) "-" "") (num-digits g 0 (fx+ 1 (mk/draw g 2 20)) (mk/draw g 3 24))
+    (if (fx= (mk/draw g 4 3) 0) (cat "e" (if (fx= (mk/draw g 5 2) 0) "" "-") (str (mk/draw g 6 5)) (str (mk/draw g 7 10))) "")))
+(def- num-random ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx= i n) (join (reverse acc)) (num-random (fx+ i 1) n (cons (num-line (num-token (fx+ 910000 i))) acc))))
+(def- nums-text ((n i64)) -> str
+  (cat (num-all '("" "-" "+" "0" "-0" "00" "+1" "1" "-1" "007" "2147483647" "2147483648" "-2147483648" "-2147483649" "4294967296"
+                  "9223372036854775807" "9223372036854775808" "-9223372036854775808" "-9223372036854775809" "18446744073709551615"
+                  "18446744073709551616" "99999999999999999999999" "1." ".5" "." "1e" "1e5" "1e+5" "1e-5" "1E3" "1e400" "-1e400" "1e-400"
+                  "3.4028235e38" "3.4028236e38" "1e39" "1e-45" "7e-46" "1e-46" "1.17549435e-38" "inf" "-inf" "INFINITY" "infin" "nan" "-nan"
+                  "NAN(12)" "nan(" "nan(0x7)" "0x" "0x1" "0x1p-1" "0x1.8p3" "0X.8P1" "0x1p" "0x1p-150" "0x1.000001p0" "0x1.0000010000001p0"
+                  "1.00000005960464477539" "1.00000005960464477540" "1.0000000596046447753906250000001" "1x" "1 " "0.1" "16777217" "16777219"
+                  "-3.25" "1_0" "1,5" "--1" "0b1"))
+    (num-random 0 n nil)))
+
+;; ---- sessions shared with the C oracle ----
+
+;; Handle of tensor i in the C slot table: the generation above 15 slot bits.
+(def- handle ((i int)) -> int (+ i (* 32768 (+ 100 i))))
+;; Tensors 1 to 24: large f32, large bf16, large i32 and small f32.
+(def- bind-all ((s d/Session) (i int)) -> d/Session
+  (if (> i 24) s
+    (let* ((dt (cond ((<= i 8) 0) ((<= i 16) 8) ((<= i 20) 2) (t 0))) (n (if (<= i 20) 4000000 16)))
+      (bind-all (need! "bind" (d/bind-tensor s (handle i) (+ (* i 68719476736) (if (= (mod i 2) 1) 9223372036854775808 0)) (* n 4) n dt t)) (+ i 1)))))
+;; First stream of a session, and stream i after it.
+(def- stream ((i int)) -> int (+ 9223372036854775872 (* 64 i)))
+(def- fresh-session () -> d/Session (bind-all (need! "open" (d/open-session 'cuda (stream 0))) 1))
+
+;; What a session script carries along. slots are the user streams of the daemon, seq the last graph.
+(struct Sim (s d/Session) (m mk/Mock) (slots (vec int)) (seq i64) (out (list str)))
+(def- emit ((x Sim) (text str)) -> Sim (sim-with-out x (cons text (sim-out x))))
+
+;; Arguments of verb v in step g. Tensors of the large bf16 set come 8 after the f32 ones.
+(def- sim-args ((g i64) (v i64)) -> (list str)
+  (let* ((bf (if (fx= (mk/draw g 6 2) 0) 0 8)) (h (lambda (i) (str (handle i)))) (o1 (fx= (mk/draw g 12 2) 1)) (o2 (fx= (mk/draw g 13 2) 1))
+         (b0 (if (fx= (mk/draw g 7 20) 0) 0 (mk/pick g 8 '(8 64 512 1000)))) (dx0 (mk/pick g 9 '(4 8 100 1024))) (b (str b0)) (dx (str dx0)))
+    (case v
+      (0 (list (h (+ bf 1)) (h (+ bf 2)) (h (+ bf 3)) (h (+ bf 4)) (h (+ bf 5)) b dx))
+      (1 (list (h (+ bf 1)) "0" (h (+ bf 2)) (h (+ bf 3)) (h (+ bf 4)) (if o1 "0" (h (+ bf 5))) (h (+ bf 6)) (h 7) (h 8) b dx (if o2 "1" "0")))
+      (2 (list (h (if o1 1 (+ bf 1))) (h (+ bf 2)) (if o2 "0" (h (+ bf 3))) (h (+ bf 4)) (str (* b0 dx0))))
+      (3 (list (h (+ bf 1)) (h 2) "0" (h 3) (if o1 "0" (h (+ bf 4))) (h 5) b (str (mk/pick g 14 '(1 4 64)))))
+      (4 (list (h (+ bf 1)) (h 2) "0" (h (+ bf 3)) b dx (if o1 "-1.5" "nan") "2e0" (str (mk/draw g 14 4))))
+      (5 (list (h (+ bf 1)) "64" "0" (h (+ bf 2)) (h (+ bf 3)) (h 17) (h (+ bf 1)) "64" (if o2 "32" "8") "0" b "32"
+           (if (fx= (mk/draw g 14 4) 0) "inf" "0.125")))
+      (else (list (h (+ bf 1)) "32" "0" (h (+ bf 2)) (h (+ bf 3)) (h 18) (h (+ bf 4)) "32" "0" (h (+ bf 5)) "32" "0"
+              (h (if (= bf 0) 8 1)) (h (+ bf 6)) "32" "0" (h (+ bf 7)) (h (+ bf 7)) b "32" "1" (if o1 "1" "0"))))))
+(def- set-nth ((xs (list str)) (i i64) (x str)) -> (list str)
+  (cond ((null xs) nil) ((fx= i 0) (cons x (cdr xs))) (t (cons (car xs) (set-nth (cdr xs) (fx- i 1) x)))))
+;; Sometimes adds an argument or spoils one.
+(def- spoil ((g i64) (xs (list str))) -> (list str)
+  (let ((i (mk/draw g 11 (len xs))))
+    (case (mk/draw g 10 25) (0 (append xs '("9"))) (1 (set-nth xs i "x")) (2 (set-nth xs i "777777")) (3 (set-nth xs i "0")) (else xs))))
+
+;; Selects stream i. A user stream takes the place of an older one, which the daemon destroys.
+(def- sim-stream ((x Sim) (i int)) -> Sim
+  (let* ((h (stream i)) (s (need! "use-stream" (d/use-stream (sim-s x) h))) (k (+ 1 (mod i 15))) (old (if (= i 0) 0 (at (sim-slots x) k)))
+         (x1 (if (= i 0) x (sim-with-slots x (put (sim-slots x) k h)))))
+    (emit
+      (if (or (= old 0) (= old h)) (sim-with-s x1 s)
+        ;; The C code doesn't wait here, so this call gets no number.
+        (let ((r (d/retire-stream! s (mk/mock-with-at (sim-m x1) 0) old)))
+          (if (null (d/reply-code r)) (sim-with-m (sim-with-s x1 (d/reply-session r)) (sim-m x1)) (error "[FAIL] session: retire"))))
+      (cat "stream " (str i) "\n"))))
+;; Starts or ends a capture.
+(def- sim-capture ((x Sim)) -> Sim
+  (if (= (d/session-capture (sim-s x)) 0)
+    (let ((q (+ (sim-seq x) 1)))
+      (emit (sim-with-seq (sim-with-m (sim-with-s x (need! "begin" (d/begin-capture (sim-s x) q))) (mk/mock-with-cap (sim-m x) q)) q) "begin\n"))
+    (emit (sim-with-m (sim-with-s x (d/end-capture (sim-s x))) (mk/mock-with-cap (sim-m x) 0)) "end\n")))
+;; Runs one verb and writes its tape and outcome.
+(def- sim-verb ((x Sim) (g i64)) -> Sim
+  (let* ((v
+           (cond
+             ((fx= (mk/draw g 4 3) 0) (mk/draw g 5 7))
+             ((fx= (mk/draw g 5 4) 0) 3)
+             (t 1)))
+         (name (nth v (w/verb-names)))
+         (r (need! "session-verb" (c/dispatch! (sim-s x) (sim-m x) name (spoil g (sim-args g v)))))
+         (tp (mk/take-tape (d/reply-driver r)))
+         (e (d/reply-code r)))
+    (emit (sim-with-m (sim-with-s x (d/reply-session r)) (car tp))
+      (cat name (cdr tp) (if (null e) " => ok\n" (cat " => " e " " (d/reply-message r) "\n"))))))
+(def- sim-step ((x Sim) (g i64)) -> Sim
+  (let ((k (mk/draw g 1 16)) (cap (d/session-capture (sim-s x))) (seq (sim-seq x)))
+    (cond
+      ((and (fx= k 0) (= cap 0)) (sim-stream x (mk/draw g 2 60)))
+      ((fx= k 1) (sim-capture x))
+      ((and (fx= k 2) (> seq 0))
+       (let ((q (+ 1 (mk/draw g 3 seq))))
+         (if (= q cap) x (emit (sim-with-s x (need! "drop" (d/free-graph (sim-s x) q))) (cat "drop " (str q) "\n")))))
+      (t (sim-verb x g)))))
+(def- sim-steps ((x Sim) (base i64) (i i64)) -> Sim (if (fx= i 60) x (sim-steps (sim-step x (fx+ base i)) base (fx+ i 1))))
+;; Frees every graph up to q.
+(def- drop-graphs ((s d/Session) (q int)) -> d/Session (if (= q 0) s (drop-graphs (need! "drop" (d/free-graph s q)) (- q 1))))
+;; One session with at most one fault, closed at the end. Every object has to be released.
+(def- sim-text ((seed i64)) -> str
+  (let* ((base (fx+ 1000000 (fx* 1000 seed))) (g (fx+ base 999)) (m3 (fxmod seed 3))
+         (at-call (if (fx= m3 0) 0 (+ 1 (mk/draw g 1 (if (fx= m3 1) 30 90)))))
+         (m (mk/new-mock at-call (mk/pick g 2 '(1 2 101 400 704 713 801)) (mk/pick g 3 '(132 108 0 8))))
+         (x (sim-steps (make-sim (fresh-session) m (vec-make 16 0) 0 nil) base 0))
+         (r (d/close! (drop-graphs (d/end-capture (sim-s x)) (sim-seq x)) (mk/mock-with-cap (sim-m x) 0))) (tp (mk/take-tape (d/reply-driver r)))
+         (r2 (if (null (d/reply-code r)) r (d/close! (d/reply-session r) (car tp)))))
+    (if (> (len (mk/mock-live (d/reply-driver r2))) 0) (error "[FAIL] session: objects are left after close")
+      (cat "S " (str seed) "\n" (join (reverse (sim-out x))) "close" (cdr tp) "\n"))))
+(def- sim-range ((i i64) (n i64) (acc (list str))) -> str (if (fx= i n) (join (reverse acc)) (sim-range (fx+ i 1) n (cons (sim-text i) acc))))
+
+;; ---- goldens ----
+
+;; SHA-256 of the C oracle's output for each grid. The name says the grid and its size.
+(def- golden! ((name str) (text str) (want str)) -> int (same! name (cr/sha256-hex text) want))
+(def- parity! () -> int
+  (+ (golden! "c-schema" (schema-text) "a6bcc27b57eeb3e46ffa89ad5ca48f825904fba9bddcf97ce4108ebf6bb17d12")
+     (golden! "c-plan-cross-fwd-400" (plan-text 0 400) "dd9c22e437fa5b593cc89d89bf49240bf2b92291fa56d523e74ba1346b9c5e8e")
+     (golden! "c-plan-cross-bwd-400" (plan-text 1 400) "a73e4547a590ae7f3d66fb92e33ad536fa86d128e3f5252d23f6c1e6bed69e6f")
+     (golden! "c-plan-add3-400" (plan-text 2 400) "66a148ec8d68178cd871ceb61e6c414954031e4f5add622cf1b3d8bcdfa32b17")
+     (golden! "c-plan-bce-400" (plan-text 3 400) "8571d60cd14e74226cdfb4724c5fe24fe40f9948f752110e2bb7b6ad2e3aaceb")
+     (golden! "c-plan-preproc-400" (plan-text 4 400) "7f9aa9848562fa4ab6b0dbd344c2f39eb49b7b45995b97152e0779131f43f5d8")
+     (golden! "c-plan-attn-fwd-1500" (plan-text 5 1500) "e52f9e4970e093c76a2028494bab6c10218a1b136d524915bd4dc5f2c640e3bd")
+     (golden! "c-plan-attn-bwd-3000" (plan-text 6 3000) "0f78cd065f11bf92f261771b6db4be53a4458de6bbbb1394681c56820f6806b8")
+     (golden! "c-select-3000" (select-lines 0 3000 nil) "59e2762d0f23ed77bfbc620e9d31b6a4c93fd6e65630e4b4f2e46acb9f948493")
+     (golden! "c-numbers-371" (nums-text 300) "3411fafbf849a2e82257b24d85f9007e989de75120ad87fce49a760ed86855e0")
+     (golden! "c-sessions-60" (sim-range 0 60 nil) "58c127fff188c3188ea24c9cbd9adc29c7bd882b3782cf7fc2ce7e2825494cde")))
+
+;; ---- scripts for the directed checks ----
+
+;; A verb on tensors of fresh-session.
+(def- h ((i int)) -> str (str (handle i)))
+(def- run! ((r (d/Reply mk/Mock)) (name str) (args (list str))) -> (d/Reply mk/Mock)
+  (need! name (c/dispatch! (d/reply-session r) (d/reply-driver r) name args)))
+;; Cross backward of b rows and dx columns. 64 by 8 fits the smallest partial buffer and 520 by 4096 doesn't.
+(def- bwd! ((r (d/Reply mk/Mock)) (b int) (dx int)) -> (d/Reply mk/Mock)
+  (run! r "DCNV2_CROSS_BWD" (list (h 1) "0" (h 2) (h 3) (h 4) "0" (h 6) (h 7) (h 8) (str b) (str dx) "0")))
+;; Multi-task loss, which needs only the counters.
+(def- bce! ((r (d/Reply mk/Mock))) -> (d/Reply mk/Mock)
+  (run! r "MULTITASK_BCE_FWD_BWD" (list (h 1) (h 2) "0" (h 3) "0" (h 5) "64" "4")))
+;; The three-way add, which needs no workspace.
+(def- add! ((r (d/Reply mk/Mock))) -> (d/Reply mk/Mock) (run! r "DCN_ADD3" (list (h 1) (h 2) "0" (h 3) "64")))
+(def- start ((m mk/Mock)) -> (d/Reply mk/Mock) (d/reply-ok (fresh-session) m nil))
+(def- quiet () -> mk/Mock (mk/new-mock 0 0 132))
+;; Changes the session or the mock of a reply.
+(def- on-stream ((r (d/Reply mk/Mock)) (i int)) -> (d/Reply mk/Mock)
+  (d/reply-ok (need! "on-stream" (d/use-stream (d/reply-session r) (stream i))) (d/reply-driver r) nil))
+(def- with-session ((r (d/Reply mk/Mock)) (s d/Session)) -> (d/Reply mk/Mock) (d/reply-ok s (d/reply-driver r) nil))
+(def- with-mock ((r (d/Reply mk/Mock)) (m mk/Mock)) -> (d/Reply mk/Mock) (d/reply-ok (d/reply-session r) m nil))
+(def- live-count ((r (d/Reply mk/Mock))) -> int (len (mk/mock-live (d/reply-driver r))))
+(def- calls ((r (d/Reply mk/Mock))) -> int (mk/mock-n (d/reply-driver r)))
+(def- poison-of ((r (d/Reply mk/Mock))) -> int (d/session-poison (d/reply-session r)))
+(def- shut! ((r (d/Reply mk/Mock))) -> (d/Reply mk/Mock) (d/close! (d/reply-session r) (d/reply-driver r)))
+;; Checks code, message and status of a reply.
+(def- fails! ((name str) (r (d/Reply mk/Mock)) (code any) (message str) (status int)) -> int
+  (same! name (list (d/reply-code r) (d/reply-message r) (d/reply-status r)) (list code message status)))
+(def- ok! ((name str) (r (d/Reply mk/Mock))) -> int (same! name (list (d/reply-code r) (d/reply-message r)) (list nil "")))
+
+;; ---- fault matrix ----
+
+;; Step i of the script: module load, first workspace, growth, release of the old buffer, a second stream, the end
+;; of the first stream, reuse of its workspace, and close.
+(def- script-step ((r (d/Reply mk/Mock)) (i i64)) -> (d/Reply mk/Mock)
+  (case i
+    (0 (bwd! r 64 8)) (1 (bwd! r 520 4096)) (2 (bce! r)) (3 (bwd! (on-stream r 1) 64 8))
+    (4 (d/retire-stream! (d/reply-session r) (d/reply-driver r) (stream 0))) (5 (bwd! (on-stream r 2) 64 8)) (6 (add! r)) (else (shut! r))))
+;; Runs the steps from i on and keeps each failed reply, the first one last.
+(def- script ((r (d/Reply mk/Mock)) (i i64) (bad (list any))) -> (pair any (list any))
+  (if (fx= i 8) (cons r bad)
+    (let ((x (script-step r i))) (script x (fx+ i 1) (if (null (d/reply-code x)) bad (cons x bad))))))
+(def- last-of ((xs (list any))) -> any (cond ((null xs) nil) ((null (cdr xs)) (car xs)) (t (last-of (cdr xs)))))
+;; Handles of the graveyard, and whether a list holds a value once.
+(def- grave-handles ((gs (list d/Grave))) -> (list int) (if (null gs) nil (cons (d/grave-handle (car gs)) (grave-handles (cdr gs)))))
+(def- count-of ((xs (list int)) (x int)) -> int (if (null xs) 0 (+ (if (= (car xs) x) 1 0) (count-of (cdr xs) x))))
+(def- all-once? ((want (list int)) (xs (list int))) -> bool
+  (or (null want) (and (= (count-of xs (car want)) 1) (all-once? (cdr want) xs))))
+;; After a sticky status every later verb gives the same refusal. Only close succeeds.
+(def- all-refused? ((bad (list any)) (rc int)) -> bool
+  (or (null bad) (null (cdr bad))
+      (and (equal (d/reply-code (car bad)) "ERR_SESSION_POISONED") (= (d/reply-status (car bad)) rc) (all-refused? (cdr bad) rc))))
+
+;; Fails call k with rc and checks the outcome.
+(def- fault! ((k int) (rc int)) -> int
+  (let* ((name (cat "fault-" (str k) "-" (str rc))) (x (script (start (mk/new-mock k rc 132)) 0 nil)) (r (car x)) (bad (cdr x))
+         (first (last-of bad)) (m (d/reply-driver r)) (op (mk/mock-hit m)) (s (d/reply-session r)) (gs (grave-handles (d/session-graves s))))
+    (cond
+      ((or (< rc 0) (not (null (member rc (mk/sticky)))))
+       (+ (same! (cat name "-poison") (d/session-poison s) rc)
+          (check! (cat name "-first-error") (and first (= (d/reply-status first) rc)))
+          (check! (cat name "-own-error") (not (equal (d/reply-code first) "ERR_SESSION_POISONED")))
+          (check! (cat name "-later-verbs") (all-refused? bad rc))
+          (check! (cat name "-orphans") (all-once? (map-keys (mk/mock-live m)) gs))))
+      ((= rc 900)
+       (let ((r2 (if (null (d/reply-code r)) r (shut! r))))
+         (+ (same! (cat name "-poison") (d/session-poison s) 0)
+            (check! (cat name "-code") (or (and (null first) (not (null (member op '(mem-free device-attr)))))
+                                           (and first (equal (d/reply-code first) "ERR_CAPTURE") (= (d/reply-status first) 900))))
+            (ok! (cat name "-close-again") r2)
+            (same! (cat name "-leaks") (live-count r2) 0))))
+      ;; A failed release is retried: by the next verb, or by another close! after the one that met it.
+      (t (let ((r2 (if (null (d/reply-code r)) r (shut! r))))
+           (+ (same! (cat name "-poison") (d/session-poison s) 0)
+              (check! (cat name "-code") (if (eq op 'device-attr) (null first) (or (and first (= (d/reply-status first) rc)) (eq op 'mem-free))))
+              (same! (cat name "-kept") (len gs) (if (null (d/reply-code r)) 0 1))
+              (ok! (cat name "-close-again") r2) (same! (cat name "-leaks") (live-count r2) 0)))))))
+(def- faults-at! ((k int) (rcs (list int))) -> int (if (null rcs) 0 (+ (fault! k (car rcs)) (faults-at! k (cdr rcs)))))
+(def- faults-from! ((k int) (n int)) -> int
+  (if (> k n) 0 (+ (faults-at! k (append (mk/sticky) '(-1 900 1 2 101 400 704 713 801))) (faults-from! (+ k 1) n))))
+(def- matrix! () -> int
+  (let* ((x (script (start (quiet)) 0 nil)) (r (car x)) (n (calls r)))
+    (+ (same! "script-errors" (len (cdr x)) 0) (same! "script-leaks" (live-count r) 0) (same! "script-calls" n 41)
+       (same! "script-launches" (d/session-launches (d/reply-session r)) 6) (faults-from! 1 n))))
+
+;; ---- contracts ----
+
+;; The sticky set, status by status.
+(def- fatal-scan ((rc int)) -> bool
+  (or (> rc 1100) (and (eq (d/fatal? rc) (not (null (member rc (mk/sticky))))) (fatal-scan (+ rc 1)))))
+(def- handles! () -> int
+  (let* ((s (fresh-session)) (big 9223372036854775808) (top 18446744073709551616) (fit (lambda (hd ptr nb n dt) (not (null (d/bind-tensor s hd ptr nb n dt t))))))
+    (+ (check! "fatal-set" (fatal-scan 0)) (check! "fatal-negative" (d/fatal? -1))
+       (check! "handle-bit-63" (d/handle? big)) (check! "handle-max" (d/handle? (- top 1))) (check! "handle-null" (not (d/handle? 0)))
+       (check! "handle-2-64" (not (d/handle? top))) (check! "handle-negative" (not (d/handle? -1))) (check! "handle-type" (not (d/handle? "1")))
+       (check! "span-end" (d/span? (- top 4096) 4096)) (check! "span-wrap" (not (d/span? (- top 4096) 4097))) (check! "span-null" (not (d/span? 0 4)))
+       (check! "bind-end" (fit 7 (- top 4096) 4096 1024 0)) (check! "bind-wrap" (not (fit 7 (- top 4096) 4100 1025 0)))
+       (check! "bind-short" (not (fit 7 4096 4095 1024 0))) (check! "bind-null" (not (fit 7 0 4096 1024 0)))
+       (check! "bind-dtype" (not (fit 7 4096 4096 1 10))) (check! "bind-handle-null" (not (fit 0 4096 4096 1024 0)))
+       (check! "bind-handle-top" (fit (- top 1) 4096 4096 1024 0))
+       (check! "bind-host" (not (null (d/bind-tensor s 7 0 4096 1024 0 nil))))
+       (check! "open-null-stream" (null (d/open-session 'cuda 0))) (check! "open-cpu" (not (null (d/open-session 'cpu 0))))
+       (check! "stream-null" (null (d/use-stream s 0))) (check! "stream-bit-63" (not (null (d/use-stream s (- top 1)))))
+       (check! "unbind" (null (d/find-tensor (d/unbind-tensor s (handle 1)) (handle 1)))))))
+
+;; Backends without the kernels, names of other modules and the order of errors.
+(def- routing! () -> int
+  (let* ((m (quiet)) (on (lambda (b) (d/reply-ok (bind-all (need! "open" (d/open-session b (stream 0))) 1) m nil)))
+         (parse "DCN_ADD3 expects a b c out n") (r (add! (start m))) (s (d/reply-session r)))
+    (+ (check! "unknown-verb" (null (c/dispatch! (fresh-session) m "DCN_ADD4" nil))) (check! "other-verb" (null (c/dispatch! (fresh-session) m "GEMM" nil)))
+       (fails! "cpu-backend" (add! (on 'cpu)) "ERR_NO_CUDA" "CUDA not initialized" 0)
+       (fails! "mock-backend" (add! (on 'mock)) "ERR_UNSUPPORTED" "fused DCN/DIN kernels require a physical CUDA backend" 0)
+       (fails! "parse-before-backend" (run! (on 'cpu) "DCN_ADD3" '("1")) "ERR_PARSE" parse 0)
+       (fails! "stale-optional-is-parse" (run! (start m) "DCN_ADD3" (list (h 1) (h 2) "777" (h 3) "4")) "ERR_PARSE" parse 0)
+       (fails! "stale-required-is-invalid" (run! (start m) "DCN_ADD3" (list "777" (h 2) "0" (h 3) "4")) "ERR_INVALID_ARG" "DCN_ADD3: invalid dtypes, sizes, or aliasing" 0)
+       (ok! "clamp-equal-bounds" (run! (start m) "DENSE_PREPROC_FWD" (list (h 1) "0" "0" (h 3) "4" "4" "1" "1" "2")))
+       (fails! "clamp-reversed-bounds" (run! (start m) "DENSE_PREPROC_FWD" (list (h 1) "0" "0" (h 3) "4" "4" "1" "0.5" "2")) "ERR_INVALID_ARG"
+         "DENSE_PREPROC_FWD: invalid dims, dtypes, flags, or aliasing" 0)
+       (same! "touched-order" (d/session-touched s) (list (handle 1) (handle 2) (handle 3)))
+       (same! "touched-cleared" (d/session-touched (d/reply-session (run! r "DCN_ADD3" '("1")))) nil)
+       (same! "launch-count" (d/session-launches (d/reply-session (add! r))) 2)
+       (same! "launch-only-once-loaded" (calls (add! r)) 23)
+       (same! "sms-fallback" (d/context-sms (need! "ctx" (d/session-ctx (d/reply-session (add! (start (mk/new-mock 0 0 0))))))) 108)
+       (same! "sms-device" (d/context-sms (need! "ctx" (d/session-ctx s))) 132))))
+
+;; Message of a close! that a live graph refuses.
+(def- live-graph-text () -> str "destroy the captured CUDA graphs before closing the DCN session")
+
+;; Capture queries, and graphs that the daemon did not announce.
+(def- capture-status! ((rcs (list int))) -> int
+  (if (null rcs) 0
+    (let* ((rc (car rcs)) (w (bwd! (start (quiet)) 64 8)) (r (bce! (with-mock w (mk/mock-with-cap-rc (d/reply-driver w) rc)))) (hard (or (< rc 0) (not (null (member rc (mk/sticky)))))))
+      (+ (fails! (cat "query-" (str rc)) r (if (= rc 900) "ERR_CAPTURE" "ERR_CUDA")
+           (cat "CUDA Graph capture query failed: " (str rc) (if (= rc 900) " (refused during a CUDA Graph capture)" "")) rc)
+         (same! (cat "query-poison-" (str rc)) (poison-of r) (if hard rc 0)) (same! (cat "query-calls-" (str rc)) (calls r) (calls w))
+         (capture-status! (cdr rcs))))))
+;; A warm verb without a workspace still asks CUDA for the live capture state, once, and stops when that fails.
+(def- warm-queries! () -> int
+  (let* ((w (add! (start (quiet)))) (r (add! w)) (bad (add! (with-mock r (mk/mock-with-cap-rc (d/reply-driver r) 700)))) (asked (lambda (x) (mk/mock-queries (d/reply-driver x)))))
+    (+ (same! "warm-add-queries" (list (asked w) (asked r) (asked bad)) '(1 2 3)) (same! "warm-add-calls" (calls r) (+ 1 (calls w)))
+       (fails! "warm-add-query-fails" bad "ERR_CUDA" "CUDA Graph capture query failed: 700" 700) (same! "warm-add-query-calls" (calls bad) (calls r)))))
+(def- captures! () -> int
+  (let* ((cold (with-mock (start (quiet)) (mk/mock-with-cap (quiet) 5))) (warm (bwd! (start (quiet)) 64 8)) (hot (with-mock warm (mk/mock-with-cap (d/reply-driver warm) 5)))
+         (used (bwd! hot 64 8)) (eager (with-mock used (mk/mock-with-cap (d/reply-driver used) 0))) (grown (bwd! eager 520 4096)) (later (bce! grown))
+         (gone (bce! (with-session later (d/external-graphs-gone (d/reply-session later)))))
+         (msg "DCN/multi-task workspace must be warmed up before capture") (live-graph (live-graph-text)))
+    (+ (fails! "untracked-cold" (bwd! cold 64 8) "ERR_CAPTURE" "DCN/DIN module must be warmed up before CUDA Graph capture" 0) (same! "untracked-cold-calls" (calls (bwd! cold 64 8)) 0)
+       (ok! "untracked-warm" used) (fails! "untracked-growth" (bwd! hot 520 4096) "ERR_CAPTURE" msg 0) (same! "untracked-growth-calls" (calls (bwd! hot 520 4096)) (calls warm))
+       (ok! "pinned-growth" grown) (same! "pinned-kept" (live-count later) (+ 1 (live-count warm))) (same! "pinned-freed" (live-count gone) (live-count warm))
+       (fails! "pinned-close" (shut! later) "ERR_CAPTURE" live-graph 0)
+       (fails! "capture-close" (shut! hot) "ERR_CAPTURE" "cannot close the DCN session during a CUDA Graph capture" 0) (same! "capture-close-calls" (calls (shut! hot)) (calls warm))
+       (same! "gone-close" (live-count (shut! gone)) 0)
+       (warm-queries!) (capture-status! (append (mk/sticky) '(-1 900 1 400 704 713))))))
+
+;; A graph with a number keeps the buffers that it used, and only those.
+(def- graphs! () -> int
+  (let* ((w (bwd! (start (quiet)) 64 8)) (s (d/reply-session w)) (b1 (need! "begin" (d/begin-capture s 3)))
+         (r1 (bce! (with-session w b1))) (e (d/end-capture (d/reply-session r1))) (r2 (bwd! (with-session r1 e) 520 4096)) (r3 (bce! r2))
+         (r4 (bce! (with-session r3 (need! "free" (d/free-graph (d/reply-session r3) 3))))) (sp (car (d/session-spaces (d/reply-session r1)))) (live-graph (live-graph-text)))
+    (+ (check! "capture-nested" (null (d/begin-capture b1 4))) (check! "capture-old-number" (null (d/begin-capture e 3))) (check! "capture-next-number" (not (null (d/begin-capture e 4))))
+       (same! "uses-range" (list (d/uses-first (d/space-uses sp)) (d/uses-last (d/space-uses sp)) (d/uses-pinned (d/space-uses sp))) '(3 3 nil))
+       (same! "graph-keeps-buffer" (live-count r3) (+ 1 (live-count w))) (same! "graph-gone-frees" (live-count r4) (live-count w))
+       (fails! "graph-blocks-close" (shut! r3) "ERR_CAPTURE" live-graph 0) (ok! "graph-close" (shut! r4))
+       (same! "graph-close-leaks" (live-count (shut! r4)) 0))))
+
+;; Drivers that succeed with a null or impossible value.
+(def- lies! () -> int
+  (let* ((lie (lambda (op v) (bwd! (start (mk/mock-with-lie (quiet) op v)) 64 8))) (oom "DCN counter workspace alloc failed"))
+    (+ (fails! "null-module" (lie 'load-module 0) "ERR_CUDA" "cuModuleLoadDataEx(dcn_prod) failed: 0" 0)
+       (fails! "null-function" (lie 'get-function 0) "ERR_CUDA" "cuModuleGetFunction(alien_dcn_cross_fwd_f32) failed" 0) (same! "null-function-leaks" (live-count (lie 'get-function 0)) 0)
+       (fails! "null-alloc" (lie 'mem-alloc 0) "ERR_OOM" oom 0) (fails! "wrapping-alloc" (lie 'mem-alloc 18446744073709535233) "ERR_OOM" oom 0)
+       (fails! "module-2-64" (lie 'load-module 18446744073709551616) "ERR_CUDA" "cuModuleLoadDataEx(dcn_prod) failed: 0" 0)
+       (ok! "module-max" (lie 'load-module 18446744073709551615)))))
+
+;; Closing, and closing again.
+(def- closing! () -> int
+  (let* ((w (bwd! (bwd! (start (quiet)) 64 8) 520 4096)) (n (calls w)) (c1 (shut! w)) (cut (shut! (with-mock w (mk/mock-with-rc (mk/mock-with-at (d/reply-driver w) (+ n 2)) 900)))) (c2 (shut! cut))
+         (bad (d/poison-session (d/poison-session (d/reply-session w) 999) 700)) (dead (shut! (with-session w bad))) (empty (shut! (start (quiet)))))
+    (+ (ok! "close" c1) (same! "close-leaks" (live-count c1) 0) (same! "close-calls" (calls c1) (+ n 4)) (same! "close-twice" (calls (shut! c1)) (calls c1))
+       (fails! "closed-verb" (add! c1) "ERR_INVALID_ARG" "DCN session is closed" 0) (check! "closed-flag" (d/session-closed (d/reply-session c1)))
+       (fails! "close-refused" cut "ERR_CAPTURE" "CUDA mem-free failed: 900 (refused during a CUDA Graph capture)" 900)
+       (same! "close-refused-rest" (len (d/session-graves (d/reply-session cut))) 3) (ok! "close-resumed" c2) (same! "close-resumed-leaks" (live-count c2) 0)
+       (same! "first-poison-stays" (d/session-poison bad) 999) (same! "poisoned-close-calls" (calls dead) n) (ok! "poisoned-close" dead)
+       (same! "poisoned-close-list" (len (d/session-graves (d/reply-session dead))) 4) (same! "empty-close" (calls empty) 0))))
+
+;; Streams: retiring, reuse of a workspace and the limit of 32.
+(def- open-streams! ((r (d/Reply mk/Mock)) (i int) (n int)) -> (d/Reply mk/Mock)
+  (if (> i n) r (let ((x (bce! (on-stream r i)))) (if (null (d/reply-code x)) (open-streams! x (+ i 1) n) x))))
+(def- retire! ((r (d/Reply mk/Mock)) (i int)) -> (d/Reply mk/Mock) (d/retire-stream! (d/reply-session r) (d/reply-driver r) (stream i)))
+(def- streams! () -> int
+  (let* ((full (open-streams! (start (quiet)) 0 31)) (over (bce! (on-stream full 32)))
+         (bad "cannot retire the current stream or an unknown stream") (freed (retire! full 5)) (again (bce! (on-stream freed 32)))
+         (stuck (retire! (with-mock full (mk/mock-with-rc (mk/mock-with-at (d/reply-driver full) (+ (calls full) 1)) 400)) 5)))
+    (+ (ok! "streams-32" full) (same! "streams-32-spaces" (len (d/session-spaces (d/reply-session full))) 32)
+       (fails! "streams-33" over "ERR_INVALID_ARG" "too many streams used with DCN/multi-task kernels" 0)
+       (fails! "retire-current" (retire! full 31) "ERR_INVALID_ARG" bad 0) (fails! "retire-unknown" (retire! full 40) "ERR_INVALID_ARG" bad 0)
+       (ok! "retire" freed) (ok! "retired-space-reused" again) (same! "retired-space-calls" (calls again) (+ 1 (calls freed)))
+       (same! "retired-space-stream" (d/space-stream (nth 5 (d/session-spaces (d/reply-session again)))) (stream 32))
+       (fails! "retire-stuck" stuck "ERR_CUDA" "CUDA stream-sync failed: 400" 400)
+       (fails! "retire-stuck-keeps-space" (bce! (on-stream stuck 32)) "ERR_INVALID_ARG" "too many streams used with DCN/multi-task kernels" 0))))
+;; Graveyard on eviction: a held workspace gives way to a new stream, and its buffers wait for the graph.
+(def- evict! () -> int
+  (let* ((r0 (open-streams! (start (quiet)) 0 31)) (r1 (with-session r0 (need! "begin" (d/begin-capture (d/reply-session r0) 1)))) (r2 (bce! r1))
+         (r3 (on-stream (with-session r2 (d/end-capture (d/reply-session r2))) 0)) (r4 (d/retire-stream! (d/reply-session r3) (d/reply-driver r3) (stream 31)))
+         (r5 (bce! (on-stream r4 32))) (r6 (bce! (with-session r5 (need! "free" (d/free-graph (d/reply-session r5) 1))))) (gs (need! "evict-graves" (d/session-graves (d/reply-session r5)))))
+    (+ (ok! "evict" r5) (same! "evict-buries" (list (len gs) (d/grave-op (car gs)) (d/uses-first (d/grave-uses (car gs)))) '(1 mem-free 1))
+       (same! "evict-keeps" (live-count r5) (+ 1 (live-count r0))) (same! "evict-frees" (live-count r6) (live-count r0)))))
+
+;; ---- lifetimes ----
+
+;; Records graph q with the verb of run and gives the reply after the end of the capture.
+(def- recorded! ((r (d/Reply mk/Mock)) (q int) (run any)) -> (d/Reply mk/Mock)
+  (let* ((b (need! "record-begin" (d/begin-capture (d/reply-session r) q))) (m (mk/mock-with-cap (d/reply-driver r) q)) (x (run (d/reply-ok b m nil))))
+    (ok! "record" x)
+    (d/reply-ok (d/end-capture (d/reply-session x)) (mk/mock-with-cap (d/reply-driver x) 0) nil)))
+(def- freed ((r (d/Reply mk/Mock)) (q int)) -> (d/Reply mk/Mock) (with-session r (need! "freed" (d/free-graph (d/reply-session r) q))))
+;; Workspace i of a session.
+(def- space-at ((r (d/Reply mk/Mock)) (i i64)) -> d/Space (need! (cat "space-" (str i)) (nth i (d/session-spaces (d/reply-session r)))))
+
+;; CUDA gives the handle of a destroyed stream to a new one while a graph of the old stream is alive. The new stream
+;; must not share the counters that the graph replays into, neither then nor after the graph is gone. The multi-task
+;; kernel counts in the last slot of the block, 16380 bytes into it.
+(def- recycled! () -> int
+  (let* ((r0 (recorded! (bce! (on-stream (bce! (start (quiet))) 1)) 7 bce!)) (r1 (retire! (on-stream r0 0) 1)) (r2 (bce! (on-stream r1 1))) (r3 (bce! r2))
+         (r4 (bce! (freed r3 7))) (r5 (bce! (on-stream r4 2))) (old (space-at r2 1)) (new (space-at r2 2)) (tape (cdr (mk/take-tape (d/reply-driver r3))))
+         (ext (bce! (with-mock r2 (mk/mock-with-cap (d/reply-driver r2) 9)))) (x1 (retire! (on-stream (with-mock ext (mk/mock-with-cap (d/reply-driver ext) 0)) 0) 1)) (x2 (bce! (on-stream x1 1)))
+         (idle (retire! (on-stream (bce! (on-stream (start (quiet)) 1)) 0) 1)) (again (bce! (on-stream idle 1))))
+    (+ (ok! "recycled-retire" r1) (ok! "recycled-verb" r2) (same! "recycled-spaces" (len (d/session-spaces (d/reply-session r2))) 3)
+       (same! "recycled-handles" (list (d/space-stream old) (d/space-stream new)) (list (stream 1) (stream 1)))
+       (check! "recycled-generation" (< (d/space-gen old) (d/space-gen new))) (check! "recycled-counters" (not (= (d/space-cnt old) (d/space-cnt new))))
+       (check! "recycled-launch" (st/contains tape (cat ":" (str (+ (d/space-cnt new) 16380)) ":64:4:0")))
+       (same! "recycled-graph-uses" (list (d/uses-first (d/space-uses old)) (d/uses-first (d/space-uses new))) '(7 0))
+       (same! "recycled-stays" (list (calls r3) (calls r4)) (list (+ 1 (calls r2)) (+ 2 (calls r2))))
+       (same! "recycled-after-graph" (calls r5) (+ 1 (calls r4))) (same! "recycled-adopted" (d/space-stream (space-at r5 1)) (stream 2))
+       (same! "recycled-untracked" (len (d/session-spaces (d/reply-session x2))) 4)
+       (same! "recycled-idle" (list (calls again) (len (d/session-spaces (d/reply-session again)))) (list (+ 1 (calls idle)) 1))
+       (same! "recycled-leaks" (live-count (shut! r5)) 0)
+       (same! "known-stream" (calls (bce! (with-session r2 (need! "known" (d/add-stream (d/reply-session r2) (stream 1)))))) (+ 1 (calls r2))))))
+
+;; A graph without a workspace replays kernels of the module, so close! waits for it like for any other graph.
+(def- live-graphs! () -> int
+  (let* ((w (add! (start (quiet)))) (g (recorded! w 1 add!)) (no (shut! g)) (yes (shut! (freed no 1)))
+         (hot (add! (with-mock w (mk/mock-with-cap (d/reply-driver w) 5)))) (ext (with-mock hot (mk/mock-with-cap (d/reply-driver hot) 0))) (ext-no (shut! ext))
+         (ext-yes (shut! (with-session ext-no (d/external-graphs-gone (d/reply-session ext-no)))))
+         (cold (add! (with-mock (start (quiet)) (mk/mock-with-cap (quiet) 5)))) (b (need! "begin" (d/begin-capture (d/reply-session w) 1)))
+         (rec (bce! (with-session (bce! w) (need! "begin" (d/begin-capture (d/reply-session (bce! w)) 1)))))
+         (ws0 (bwd! (start (quiet)) 64 8))
+         (ws-pin (d/workspace! (d/reply-session ws0) (d/reply-driver ws0) 0 (cons t nil)))
+         (ws-no (shut! ws-pin))
+         (ws-yes (shut! (with-session ws-no (d/external-graphs-gone (d/reply-session ws-no))))))
+    (+ (fails! "add3-graph-close" no "ERR_CAPTURE" (live-graph-text) 0) (same! "add3-graph-keeps-module" (list (calls no) (live-count no) (d/session-closed (d/reply-session no))) (list (calls g) 1 nil))
+       (ok! "add3-graph-still-runs" (add! no)) (ok! "add3-graph-closed" yes) (same! "add3-graph-leaks" (live-count yes) 0)
+       (fails! "add3-untracked-close" ext-no "ERR_CAPTURE" (live-graph-text) 0) (same! "add3-untracked-calls" (calls ext-no) (calls ext)) (ok! "add3-untracked-closed" ext-yes)
+       (same! "add3-untracked-leaks" (live-count ext-yes) 0)
+       (ok! "ws-untracked-pin" ws-pin) (fails! "ws-untracked-close" ws-no "ERR_CAPTURE" (live-graph-text) 0)
+       (same! "ws-untracked-open" (list (calls ws-no) (live-count ws-no) (d/session-closed (d/reply-session ws-no))) (list (calls ws0) (live-count ws0) nil))
+       (ok! "ws-untracked-closed" ws-yes) (same! "ws-untracked-leaks" (live-count ws-yes) 0)
+       (ok! "refused-capture-close" (shut! (with-mock cold (mk/mock-with-cap (d/reply-driver cold) 0))))
+       (fails! "recording-close" (shut! (with-session w b)) "ERR_CAPTURE" "cannot close the DCN session during a CUDA Graph capture" 0) (same! "recording-close-calls" (calls (shut! (with-session w b))) (calls w))
+       (fails! "empty-graph-close" (shut! (d/reply-ok (need! "begin" (d/begin-capture (fresh-session) 1)) (quiet) nil)) "ERR_CAPTURE" "cannot close the DCN session during a CUDA Graph capture" 0)
+       ;; A graph that is still recorded can't be freed.
+       (check! "free-recording" (null (d/free-graph (d/reply-session rec) 1))) (check! "free-other" (not (null (d/free-graph (d/reply-session rec) 2))))
+       (same! "free-after-end" (d/session-graphs (need! "free" (d/free-graph (d/end-capture (d/reply-session rec)) 1))) nil)
+       (check! "capture-after-close" (null (d/begin-capture (d/reply-session yes) 9))))))
+
+;; Every exported driver step on a session that can't work any more: the stored error, and no call and no query.
+(def- refused! ((name str) (r (d/Reply mk/Mock)) (code str) (message str) (status int)) -> int
+  (let* ((s (d/reply-session r)) (m (d/reply-driver r)) (idle (cons nil nil)) (n (list (calls r) (mk/mock-queries m)))
+         (some-launch (need! "some-launch" (p/pack-launch 'add3 (vec 64 4) (vec nil nil nil nil) (p/make-plan 1 1 256 0 0 0 0 0) 0 0 0 0)))
+         (is (lambda ((step str) (x (d/Reply mk/Mock))) -> int
+               (+ (fails! (cat name "-" step) x code message status) (same! (cat name "-" step "-calls") (list (calls x) (mk/mock-queries (d/reply-driver x))) n)))))
+    (+ (is "probe" (d/probe! s m)) (is "module" (d/ensure-module! s m nil)) (is "workspace" (d/workspace! s m 0 idle))
+       (is "launch" (d/launch! s m "DCN_ADD3" some-launch idle)) (is "retire" (d/retire-stream! s m (stream 1)))
+       (is "verb" (add! r)) (is "bad-verb" (run! r "DCN_ADD3" '("1"))))))
+(def- dead-sessions! () -> int
+  (let* ((w (on-stream (bce! (on-stream (bce! (start (quiet))) 1)) 0)) (hit (bce! (with-mock w (mk/mock-with-rc (mk/mock-with-at (d/reply-driver w) (+ (calls w) 1)) 700)))))
+    (+ (fails! "launch-700" hit "ERR_CUDA" "MULTITASK_BCE_FWD_BWD launch failed: 700" 700)
+       (refused! "poisoned" hit "ERR_SESSION_POISONED" "session is poisoned" 700)
+       (refused! "closed" (shut! w) "ERR_INVALID_ARG" "DCN session is closed" 0)
+       (refused! "both" (shut! hit) "ERR_SESSION_POISONED" "session is poisoned" 700))))
+
+;; Releases that fail. The first error wins, and nothing that CUDA still owns is forgotten.
+(def- bad-ops ((r (d/Reply mk/Mock)) (m (map sym int))) -> (d/Reply mk/Mock) (with-mock r (mk/mock-with-bad (d/reply-driver r) m)))
+(def- left ((r (d/Reply mk/Mock))) -> (list int) (grave-handles (d/session-graves (d/reply-session r))))
+(def- stuck-releases! () -> int
+  (let* ((w (bce! (on-stream (bwd! (start (quiet)) 64 8) 1))) (n (calls w)) (one (with-mock w (mk/mock-with-rc (mk/mock-with-at (d/reply-driver w) (+ n 2)) 1)))
+         (c1 (shut! (bad-ops one (put (map) 'unload-module 900)))) (c2 (shut! (bad-ops c1 (map)))) (part (d/space-part (space-at w 0))) (mod (d/context-module (need! "ctx" (d/session-ctx (d/reply-session w)))))
+         (all (shut! (bad-ops w (put (put (map) 'mem-free 1) 'unload-module 2)))) (gone (shut! (bad-ops one (put (map) 'unload-module 700))))
+         (g (bwd! w 64 8)) (g1 (bwd! (on-stream g 0) 520 4096)) (g2 (bce! (bad-ops g1 (put (map) 'mem-free 1)))) (g3 (bce! g2)) (g4 (bce! (bad-ops g3 (map))))
+         (half (bad-ops (start (quiet)) (put (put (map) 'get-function 1) 'unload-module 2))) (h1 (add! half)) (h2 (add! h1)) (h3 (add! (bad-ops h2 (map)))))
+    (+ (fails! "close-first-error" c1 "ERR_CUDA" "CUDA mem-free failed: 1" 1) (same! "close-first-error-calls" (calls c1) (+ n 4)) (same! "close-keeps-unfreed" (left c1) (list part mod))
+       (ok! "close-retry" c2) (same! "close-retry-calls" (calls c2) (+ n 6)) (same! "close-retry-leaks" (list (live-count c2) (left c2)) '(0 nil))
+       (fails! "close-all-fail" all "ERR_CUDA" "CUDA mem-free failed: 1" 1) (same! "close-all-kept" (len (left all)) 4) (fails! "close-again-fails" (shut! all) "ERR_CUDA" "CUDA mem-free failed: 1" 1)
+       (fails! "close-first-then-sticky" gone "ERR_CUDA" "CUDA mem-free failed: 1" 1) (same! "close-first-then-sticky-rest" (list (poison-of gone) (left gone)) (list 700 (list part mod)))
+       (ok! "sweep-failure-passes" g2) (same! "sweep-keeps-unfreed" (list (len (left g1)) (left g2) (left g3)) (list 1 (left g1) (left g1)))
+       (ok! "sweep-retries" g4) (same! "sweep-frees" (list (left g4) (live-count g4)) (list nil (live-count g)))
+       (fails! "half-module" h1 "ERR_CUDA" "cuModuleGetFunction(alien_dcn_cross_fwd_f32) failed" 1) (same! "half-module-kept" (len (left h1)) 1)
+       (fails! "half-module-blocks" h2 "ERR_CUDA" "CUDA unload-module failed: 2" 2) (same! "half-module-once" (list (calls h2) (left h2)) (list (+ 1 (calls h1)) (left h1)))
+       (ok! "half-module-retried" h3) (same! "half-module-leaks" (list (live-count h3) (left h3)) '(1 nil)))))
+
+;; Graph i holds the workspace of stream i, which is destroyed. From the 32nd on each new stream evicts one of them,
+;; so two buffers per graph pile up until the graveyard is full.
+(def- pile-up! ((r (d/Reply mk/Mock)) (i int) (n int)) -> (d/Reply mk/Mock)
+  (if (> i n) r
+    (let ((g (recorded! (bwd! (on-stream r i) 64 8) i (lambda (x) (bwd! x 64 8)))))
+      (pile-up! (with-mock (retire! (on-stream g 0) i) (car (mk/take-tape (d/reply-driver g)))) (+ i 1) n))))
+(def- free-graphs ((r (d/Reply mk/Mock)) (q int)) -> (d/Reply mk/Mock) (with-session r (drop-graphs (d/reply-session r) q)))
+(def- graveyard! () -> int
+  (let* ((full (pile-up! (bce! (start (quiet))) 1 543)) (graves (lambda (r) (len (left r)))) (over (bce! (on-stream full 544))) (ready (bce! full)) (one (bce! (on-stream (freed over 1) 544))) (r (bce! (free-graphs over 543))))
+    (+ (same! "graveyard-full" (graves full) (d/max-graves)) (fails! "graveyard-refuses" over "ERR_OOM" "DCN graveyard is full: destroy captured CUDA graphs first" 0)
+       (same! "graveyard-refuses-calls" (calls over) (calls full)) (ok! "graveyard-ready" ready) (ok! "graveyard-one-graph" one) (same! "graveyard-one-graph-size" (graves one) (d/max-graves))
+       (ok! "graveyard-emptied" r) (same! "graveyard-swept" (list (graves r) (calls r) (live-count r)) (list 0 (+ (calls over) 1025) 64)) (same! "graveyard-close" (live-count (shut! r)) 0))))
+
+;; ---- kernel signatures ----
+
+;; Parameters of one entry of the emitted PTX in order, as (name . type).
+(def- params-of ((lines (list str))) -> (list any)
+  (if (or (null lines) (not (st/starts-with (car lines) ".param "))) nil
+    (let ((ws (st/split-str (st/trim (car lines)) " ")))
+      (cons (cons (st/trim (string-join (st/split-str (nth 2 ws) ",") "")) (nth 1 ws)) (params-of (cdr lines))))))
+;; Entries of the emitted PTX in order, as (name . parameters).
+(def- entries-of ((lines (list str)) (acc (list any))) -> (list any)
+  (cond ((null lines) (reverse acc))
+        ((st/starts-with (car lines) ".visible .entry ")
+         (entries-of (cdr lines) (cons (cons (sub (car lines) 16 (string-find (car lines) "(" 0)) (params-of (cdr lines))) acc)))
+        (t (entries-of (cdr lines) acc))))
+(def- names-in ((es (list any))) -> (list str) (if (null es) nil (cons (car (car es)) (names-in (cdr es)))))
+(def- lookup ((xs (list any)) (name str)) -> any (cond ((null xs) nil) ((equal (car (car xs)) name) (car xs)) (t (lookup (cdr xs) name))))
+
+;; Values that a case binds to PTX parameters: (name type value).
+(def- as-type ((ty str) (names (list str)) (vals (list int))) -> (list any)
+  (if (null names) nil (cons (list (car names) ty (car vals)) (as-type ty (cdr names) (cdr vals)))))
+;; Operand i of a case at an address of its own, with room for any of the cases.
+(def- sig-slots ((dts (list int)) (i int)) -> (list any)
+  (if (null dts) nil (cons (p/make-slot (* (+ i 1) 1099511627776) (if (= (car dts) 2) 100000 800) (car dts) t) (sig-slots (cdr dts) (+ i 1)))))
+(def- slot-vec ((v (vec (? p/Slot))) (xs (list any))) -> (vec (? p/Slot)) (if (null xs) v (slot-vec (vec-append v (vec (car xs))) (cdr xs))))
+(def- ptrs-of ((xs (list any))) -> (list int) (if (null xs) nil (cons (p/slot-ptr (car xs)) (ptrs-of (cdr xs)))))
+(def- int-vec ((v (vec int)) (xs (list int))) -> (vec int) (if (null xs) v (int-vec (vec-append v (vec (car xs))) (cdr xs))))
+;; Launch words that the PTX parameter list asks for, or a failed check for a parameter without a value of its type.
+(def- words-for! ((name str) (ps (list any)) (binds (list any))) -> (list int)
+  (if (null ps) nil
+    (let ((b (need! (cat "signature-" name "-" (car (car ps))) (lookup binds (car (car ps))))))
+      (same! (cat "signature-" name "-" (car (car ps)) "-type") (nth 1 b) (cdr (car ps)))
+      (cons (nth 2 b) (words-for! name (cdr ps) binds)))))
+(def- once? ((xs (list int))) -> bool (or (null xs) (and (null (member (car xs) (cdr xs))) (once? (cdr xs)))))
+
+;; Operands of each verb in slot order, by PTX parameter name.
+(def- slot-names ((op sym)) -> (list str)
+  (case op
+    (cross-fwd '("p_out" "p_x0" "p_xl" "p_h" "p_bias")) (cross-bwd '("p_gout" "p_dh" "p_dx0" "p_db" "p_gres" "p_gp" "p_x0" "p_h" "p_bias"))
+    (add3 '("p_a" "p_b" "p_c" "p_out")) (bce '("p_dlogits" "p_loss" "p_logits" "p_labels" "p_mask" "p_params")) (preproc '("p_out" "p_x" "p_scale" "p_shift"))
+    (attn-fwd '("p_q" "p_k" "p_v" "p_cu" "p_out" "p_lse")) (else '("p_q" "p_k" "p_v" "p_cu" "p_out" "p_dout" "p_lse" "p_dq" "p_dk" "p_dv"))))
+;; Signed 32-bit parameters of each verb with the values that its case has to give them.
+(def- word-binds ((op sym) (wide int)) -> (list any)
+  (case op
+    (cross-fwd (as-type ".s32" '("p_B" "p_Dx" "p_vec") (list 24 (+ 16 (- 1 wide)) wide)))
+    (cross-bwd (append (as-type ".u64" '("p_part" "p_cnt") '(8070450532247928832 8070450536542896128)) (as-type ".s32" '("p_B" "p_Dx" "p_rpc" "p_flags") (list 40 (+ 16 (- 1 wide)) 8 7))))
+    (add3 (cons '("p_n" ".s64" 401) (as-type ".s32" '("p_has_c" "p_vec") '(1 0))))
+    (bce (cons '("p_cnt" ".u64" 8070450536542912508) (as-type ".s32" '("p_B" "p_K" "p_flags") '(64 4 3))))
+    (preproc (append (as-type ".f32" '("p_lo" "p_hi") '(1056964608 1065353216)) (as-type ".s32" '("p_B" "p_F" "p_flags" "p_vec") '(24 20 15 1))))
+    (attn-fwd (cons '("p_scale" ".f32" 1056964608) (as-type ".s32" '("p_q_ld" "p_q_off" "p_out_ld" "p_out_off" "p_B" "p_D" "p_nrows" "p_vec") '(20 3 22 5 24 8 100 1))))
+    (else (cons '("p_scale" ".f32" 1056964608) (as-type ".s32" '("p_q_ld" "p_q_off" "p_out_ld" "p_out_off" "p_dout_ld" "p_dout_off" "p_dq_ld" "p_dq_off" "p_B" "p_D" "p_nrows" "p_flags" "p_vec")
+                                                                 '(20 3 22 5 26 7 28 9 24 8 100 0 1))))))
+;; Planner integers of each verb.
+(def- sig-ints ((op sym) (wide int)) -> (list int)
+  (case op
+    (cross-fwd (list 24 (+ 16 (- 1 wide)) 4)) (cross-bwd (list 40 (+ 16 (- 1 wide)) 1 4)) (add3 '(401 4)) (bce '(64 4)) (preproc '(24 20 3 1 4))
+    (attn-fwd '(20 3 22 5 24 8)) (else '(20 3 22 5 26 7 28 9 24 8 0))))
+;; Kernel fn, launched by op with operands of these dtypes, against its entry in the PTX. Every value of a case is
+;; different, so a launch that swaps two parameters can't pass.
+(def- signature! ((es (list any)) (fn i64) (op sym) (wide int) (dts (list int))) -> int
+  (let* ((name (nth fn (p/kernel-names))) (e (need! (cat "signature-" name) (lookup es name))) (xs (sig-slots dts 0)) (slots (slot-vec (vec) xs)) (ints (int-vec (vec) (sig-ints op wide)))
+         (l (need! (cat "signature-" name "-launch") (p/pack-launch op ints slots (need! (cat "signature-" name "-plan") (p/plan-op op ints slots)) 8070450532247928832 8070450536542896128 1056964608 1065353216)))
+         (words (words-for! name (cdr e) (append (as-type ".u64" (slot-names op) (ptrs-of xs)) (word-binds op wide)))))
+    (+ (same! (cat "signature-" name "-fn") (p/launch-fn l) fn) (same! (cat "signature-" name "-count") (len (p/launch-params l)) (len (cdr e)))
+       (same! (cat "signature-" name "-order") (p/launch-params l) words) (check! (cat "signature-" name "-distinct") (once? words)))))
+;; All 19 kernels, and no other entry in the image.
+(def- signatures! () -> int
+  (let* ((es (entries-of (st/split-str (ptx/emit-dcn-prod-ptx) "\n") nil)) (go (lambda ((fn i64) (op sym) (wide int) (dts (list int))) -> int (signature! es fn op wide dts))))
+    (+ (same! "signature-entries" (st/sort-strings (names-in es)) (st/sort-strings (p/kernel-names))) (same! "signature-entry-count" (len es) 19)
+       (go 0 'cross-fwd 1 '(0 0 0 0 0)) (go 1 'cross-fwd 1 '(8 8 8 8 8)) (go 2 'cross-bwd 0 '(0 0 0 0 0 0 0 0 0)) (go 3 'cross-bwd 1 '(0 0 0 0 0 0 0 0 0))
+       (go 4 'cross-bwd 0 '(8 8 0 0 8 8 8 8 8)) (go 5 'cross-bwd 1 '(8 8 0 0 8 8 8 8 8)) (go 6 'add3 0 '(0 0 0 0)) (go 7 'add3 0 '(8 8 8 8)) (go 8 'add3 0 '(0 8 8 8))
+       (go 9 'bce 0 '(0 0 0 0 0 0)) (go 10 'bce 0 '(8 0 8 0 0 0)) (go 11 'preproc 0 '(0 0 0 0)) (go 12 'preproc 0 '(8 0 0 0)) (go 13 'preproc 0 '(0 8 0 0)) (go 14 'preproc 0 '(8 8 0 0))
+       (go 15 'attn-fwd 0 '(0 0 0 2 0 0)) (go 16 'attn-fwd 0 '(8 8 8 2 8 0)) (go 17 'attn-bwd 0 '(0 0 0 2 0 0 0 0 0 0)) (go 18 'attn-bwd 0 '(8 8 8 2 8 8 0 8 8 8)))))
+
+;; A driver with an effect fits the same runtime.
+(struct Loud (m mk/Mock))
+(impl (d/Driver Loud !io)
+  (def capture-state ((x Loud) (s int)) -> (pair Loud (pair int int)) !io
+    (let ((r (d/capture-state (loud-m x) s))) (cons (make-loud (car r)) (cdr r))))
+  (def driver-call! ((x Loud) (op sym) (args list)) -> (pair Loud (pair int any)) !io
+    (let ((r (d/driver-call! (loud-m x) op args))) (if (eq op 'launch) (print "effectful driver: launch") nil) (cons (make-loud (car r)) (cdr r)))))
+(def- effects! () -> int !io
+  (let ((r (need! "effects" (c/dispatch! (fresh-session) (make-loud (quiet)) "DCN_ADD3" (list (h 1) (h 2) "0" (h 3) "64")))))
+    (same! "effectful-driver" (list (d/reply-code r) (mk/mock-n (loud-m (d/reply-driver r)))) '(nil 22))))
+
+;; ---- main ----
+
+;; A small number from the command line.
+(def- count-arg ((s str)) -> i64 (let ((v (w/parse-i32 s))) (if (fixnump v) v (error "[FAIL] dump: bad number"))))
+;; Prints a grid as the C oracle does, for a diff.
+(def- dump ((grid str) (n i64) (op i64)) -> str
+  (cond ((equal grid "schema") (schema-text)) ((equal grid "plan") (plan-text op n)) ((equal grid "select") (select-lines 0 n nil))
+        ((equal grid "nums") (nums-text n)) (t (sim-range 0 n nil))))
+(def xa-cli-main () -> i64 !io
+  (let ((args (cdr (sys-argv))))
+    (if (and (not (null args)) (equal (car args) "dump"))
+      (let () (print (dump (nth 1 args) (count-arg (nth 2 args)) (if (null (cdr (cdr (cdr args)))) 0 (count-arg (nth 3 args))))) 0)
+      (let ((n (+ (parity!) (handles!) (routing!) (captures!) (graphs!) (lies!) (closing!) (streams!) (evict!) (recycled!) (live-graphs!) (dead-sessions!) (stuck-releases!) (graveyard!)
+                  (signatures!) (effects!) (matrix!))))
+        (print (cat "[PASS] cuda_dcn_prod: " (str n) " checks"))
+        0))))

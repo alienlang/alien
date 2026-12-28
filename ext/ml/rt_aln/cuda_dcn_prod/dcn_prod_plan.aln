@@ -1,0 +1,316 @@
+;;; Pure planners for the fused ranking kernels of ext/ml/rt_cuda_dcn_prod.h: DCNv2 cross layers, the three-way
+;;; add, masked multi-task BCE, dense feature preprocessing and DIN attention pooling.
+;;;
+;;; Each verb goes through two steps, as in C. plan-op checks shapes, dtypes, aliasing and windows and picks a
+;;; grid. pack-launch turns the plan and the stream workspace into a kernel index, a grid and the parameters.
+;;; Addresses are exact integers in [0, 2^64), so no sum wraps.
+;;;
+;;; The aliasing rule is the one of the C runtime: an output may not start at the address of another operand.
+;;; Ranges that overlap from different start addresses are not refused there, and so not here either.
+
+(module dcn_prod_plan
+  (export Slot make-slot slot-ptr slot-numel slot-dtype slot-cuda
+          Plan make-plan plan-gx plan-gy plan-bx plan-fn plan-flags plan-v0 plan-v1 plan-v2
+          Launch launch-fn launch-gx launch-gy launch-bx launch-by launch-params
+          WsEntry make-wsentry WsPlan wsplan-action wsplan-idx wsplan-reset wsplan-need-part wsplan-part-floats
+          kernel-names counter-slots max-stream-ws f32-finite? plan-op pack-launch ws-select)
+
+  ;; One operand. cuda is false for a host tensor, which has a dtype but never fits a kernel operand.
+  (struct Slot (ptr int) (numel int) (dtype int) (cuda bool))
+  ;; Planner result. The meaning of flags and v0..v2 depends on the verb and is fixed by its kernel.
+  (struct Plan (gx int) (gy int) (bx int) (fn i64) (flags int) (v0 int) (v1 int) (v2 i64))
+  ;; One cuLaunchKernel call. Every parameter is passed as a 64-bit little-endian word.
+  (struct Launch (fn i64) (gx int) (gy int) (bx int) (by int) (params (list int)))
+
+  ;; Kernels in the order of the C function table. A Launch indexes this list.
+  (def kernel-names () -> (list str)
+    '("alien_dcn_cross_fwd_f32" "alien_dcn_cross_fwd_bf16" "alien_dcn_cross_bwd_f32_s" "alien_dcn_cross_bwd_f32_v"
+      "alien_dcn_cross_bwd_bf16_s" "alien_dcn_cross_bwd_bf16_v" "alien_dcn_add3_f32" "alien_dcn_add3_bf16"
+      "alien_dcn_add3_bf16_af32" "alien_mt_bce_f32" "alien_mt_bce_bf16" "alien_dense_preproc_f32_f32"
+      "alien_dense_preproc_f32_bf16" "alien_dense_preproc_bf16_f32" "alien_dense_preproc_bf16_bf16"
+      "alien_seq_attn_fwd_f32" "alien_seq_attn_fwd_bf16" "alien_seq_attn_bwd_f32" "alien_seq_attn_bwd_bf16"))
+
+  ;; u32 counters per stream. The last one belongs to the multi-task kernel, the others to the cross backward.
+  (def counter-slots () -> int 4096)
+  ;; Streams that can hold a workspace at the same time.
+  (def max-stream-ws () -> int 32)
+  ;; Row count limit: INT32_MAX - 1024 leaves the kernels room to round a row index up.
+  (def- max-rows () -> int 2147482623)
+  ;; Feature dimension limit, 2^24.
+  (def- max-dim () -> int 16777216)
+  ;; History row limit, INT32_MAX - 64.
+  (def- max-hist () -> int 2147483583)
+
+  ;; True when binary32 bits are neither infinite nor NaN.
+  (def f32-finite? ((bits int)) -> bool (< (mod bits 2147483648) 2139095040))
+
+  ;; ---- operand checks ----
+
+  ;; Kernel dtype of an operand: 0 for f32 and 1 for bf16. Another dtype or an absent operand gives -1.
+  (def- kdt ((s (? Slot))) -> i64
+    (if (null s) -1 (case (slot-dtype s) (0 0) (8 1) (else -1))))
+  ;; Runtime dtype of a kernel dtype.
+  (def- rdt ((k i64)) -> int (if (= k 0) 0 8))
+  ;; Elements in one 16-byte vector of a kernel dtype.
+  (def- lanes ((k i64)) -> int (if (= k 0) 4 8))
+
+  ;; True for a present device operand of dtype dt with at least need elements.
+  (def- fits? ((s (? Slot)) (dt int) (need int)) -> bool
+    (and s (slot-cuda s) (not (= (slot-ptr s) 0)) (= (slot-dtype s) dt) (>= (slot-numel s) need)))
+  ;; An optional operand is fine when it is absent.
+  (def- opt-fits? ((s (? Slot)) (dt int) (need int)) -> bool (or (null s) (fits? s dt need)))
+  ;; True when every present operand starts on a 16-byte boundary.
+  (def- aligned? ((xs (list (? Slot)))) -> bool
+    (or (null xs)
+        (and (let ((s (car xs))) (or (null s) (= (mod (slot-ptr s) 16) 0))) (aligned? (cdr xs)))))
+  ;; True when both operands are present and start at the same address.
+  (def- same? ((a (? Slot)) (b (? Slot))) -> bool (and a b (= (slot-ptr a) (slot-ptr b))))
+  ;; True when s starts where some operand of xs starts.
+  (def- same-any? ((s (? Slot)) (xs (list (? Slot)))) -> bool
+    (and (not (null xs)) (or (same? s (car xs)) (same-any? s (cdr xs)))))
+  ;; True when each output starts apart from the later outputs and from every input.
+  (def- outs-distinct? ((outs (list (? Slot))) (ins (list (? Slot)))) -> bool
+    (or (null outs)
+        (and (not (same-any? (car outs) (cdr outs))) (not (same-any? (car outs) ins)) (outs-distinct? (cdr outs) ins))))
+
+  ;; Address of an operand, or the null pointer for an absent one.
+  (def- addr ((s (? Slot))) -> int (if s (slot-ptr s) 0))
+  ;; 1 for a present operand, as the kernels take it in their flag words.
+  (def- has ((s (? Slot))) -> int (if s 1 0))
+  ;; Converts a truth value to a kernel flag.
+  (def- bit ((b bool)) -> i64 (if b 1 0))
+  (def- imin ((a int) (b int)) -> int (if (< a b) a b))
+  (def- imax ((a int) (b int)) -> int (if (> a b) a b))
+  ;; Quotient rounded up, for a >= 0 and b > 0.
+  (def- ceil-div ((a int) (b int)) -> int (/ (+ a (- b 1)) b))
+  ;; True when lo <= x <= hi.
+  (def- within? ((x int) (lo int) (hi int)) -> bool (and (>= x lo) (<= x hi)))
+  ;; Row count in range.
+  (def- rows? ((b int)) -> bool (within? b 1 (max-rows)))
+  ;; SM counts the planner accepts from the device.
+  (def- sms? ((n int)) -> bool (within? n 1 1048576))
+  ;; Blocks of 256 threads for work items, with at most 16 blocks per SM.
+  (def- grid256 ((sms int) (work int)) -> int (imax 1 (imin (ceil-div work 256) (* sms 16))))
+
+  ;; ---- DCNv2 and the three-way add ----
+
+  ;; DCNV2_CROSS_FWD. Slots: out x0 xl h bias. Ints: B Dx SMs.
+  (def- plan-cross-fwd ((p (vec int)) (s (vec (? Slot)))) -> (? Plan)
+    (let* ((b (at p 0)) (dx (at p 1)) (sms (at p 2)) (k (kdt (at s 1))) (dt (rdt k)) (n (* b dx))
+           (ins (list (at s 1) (at s 2) (at s 3) (at s 4))))
+      (if (and (sms? sms) (>= k 0) (rows? b) (within? dx 1 (max-dim))
+               (fits? (at s 0) dt n) (fits? (at s 1) dt n) (fits? (at s 2) dt n) (fits? (at s 3) dt n)
+               (fits? (at s 4) dt dx) (outs-distinct? (list (at s 0)) ins))
+        (let ((wide (and (= (mod dx (lanes k)) 0) (aligned? (cons (at s 0) ins)))))
+          (make-plan (grid256 sms (if wide (/ n (lanes k)) n)) 1 256 k 0 (bit wide) 0 0))
+        nil)))
+
+  ;; Grid of the cross backward: columns of blocks by row chunks, or nil when the counters cannot cover it.
+  ;; Row chunks are multiples of 8 rows. The partial sums of the bias gradient take one row per chunk.
+  (def- cross-bwd-grid ((b int) (dx int) (sms int) (k i64) (wide bool) (flags int)) -> (? Plan)
+    (let ((gx (ceil-div dx (* 32 (if wide (lanes k) 1)))))
+      (if (>= gx 4095)
+        nil
+        (let* ((gy0 (imax 1 (imin 64 (imin (ceil-div (* sms 4) gx) (ceil-div b 8)))))
+               (chunk (* 8 (ceil-div (ceil-div b gy0) 8)))
+               (gy (ceil-div b chunk)))
+          (make-plan gx gy 32 k flags chunk (if (> gy 1) (* gy dx) 0) (bit wide))))))
+
+  ;; DCNV2_CROSS_BWD. Slots: gout dh dx0 db gres gp x0 h bias. Ints: B Dx accum SMs. dx0 and db are always f32.
+  (def- plan-cross-bwd ((p (vec int)) (s (vec (? Slot)))) -> (? Plan)
+    (let* ((b (at p 0)) (dx (at p 1)) (acc (at p 2)) (sms (at p 3)) (k (kdt (at s 6))) (dt (rdt k)) (n (* b dx))
+           (gout (at s 0)) (gp (at s 5))
+           (outs (list gout (at s 1) (at s 2) (at s 3)))
+           (ins (list (at s 4) gp (at s 6) (at s 7) (at s 8))))
+      (if (and (sms? sms) (>= k 0) (rows? b) (within? dx 1 (max-dim)) (within? acc 0 1)
+               (opt-fits? gout dt n) (fits? (at s 1) dt n) (fits? (at s 2) 0 n) (fits? (at s 3) 0 dx)
+               (fits? (at s 4) dt n) (opt-fits? gp dt n) (fits? (at s 6) dt n) (fits? (at s 7) dt n)
+               (fits? (at s 8) dt dx) (outs-distinct? outs ins))
+        ;; db is written once per column from the partial sums, so its alignment doesn't matter.
+        (let ((wide (and (= (mod dx (lanes k)) 0) (aligned? (cons gout (cons (at s 1) (cons (at s 2) ins)))))))
+          (cross-bwd-grid b dx sms k wide (+ (has gp) (* 2 (has gout)) (* 4 acc))))
+        nil)))
+
+  ;; DCN_ADD3. Slots: a b c out. Ints: n SMs. A bf16 sum may start from an f32 accumulator, not the reverse.
+  (def- plan-add3 ((p (vec int)) (s (vec (? Slot)))) -> (? Plan)
+    (let* ((n (at p 0)) (sms (at p 1)) (a (at s 0)) (c (at s 2)) (out (at s 3)) (k (kdt out)) (ka (kdt a)) (dt (rdt k)))
+      (if (and (sms? sms) (>= k 0) (>= ka 0) (> n 0) (not (and (= k 0) (= ka 1)))
+               (fits? a (rdt ka) n) (fits? (at s 1) dt n) (fits? out dt n) (opt-fits? c dt n)
+               (outs-distinct? (list out) (list a (at s 1) c)))
+        (let ((wide (and (= (mod n 4) 0) (aligned? (list a (at s 1) c out)))))
+          (make-plan (grid256 sms (if wide (/ n 4) n)) 1 256 (cond ((= k 0) 0) ((= ka 1) 1) (t 2)) (has c) (bit wide) 0 0))
+        nil)))
+
+  ;; ---- multi-task loss and dense features ----
+
+  ;; MULTITASK_BCE_FWD_BWD. Slots: dlogits loss logits labels mask params. Ints: B K. One block per task.
+  (def- plan-bce ((p (vec int)) (s (vec (? Slot)))) -> (? Plan)
+    (let* ((b (at p 0)) (tasks (at p 1)) (k (kdt (at s 2))) (dt (rdt k)) (n (* b tasks)) (dl (at s 0)) (mask (at s 4)))
+      (if (and (>= k 0) (rows? b) (within? tasks 1 1024)
+               (fits? (at s 2) dt n) (fits? (at s 3) 0 n) (opt-fits? mask 0 n) (fits? (at s 5) 0 (* tasks 4))
+               (opt-fits? dl dt n) (fits? (at s 1) 0 (+ tasks 1))
+               (outs-distinct? (list dl (at s 1)) (list (at s 2) (at s 3) mask (at s 5))))
+        (make-plan tasks 1 (if (>= b 1024) 512 256) k (+ (has mask) (* 2 (has dl))) 0 0 0)
+        nil)))
+
+  ;; DENSE_PREPROC_FWD. Slots: out x scale shift. Ints: B F flags lo<=hi SMs. Flag bit 1 clamps to [lo, hi].
+  (def- plan-preproc ((p (vec int)) (s (vec (? Slot)))) -> (? Plan)
+    (let* ((b (at p 0)) (f (at p 1)) (fl (at p 2)) (sms (at p 4)) (n (* b f))
+           (out (at s 0)) (x (at s 1)) (scale (at s 2)) (shift (at s 3)) (ki (kdt x)) (ko (kdt out)))
+      (if (and (sms? sms) (>= ki 0) (>= ko 0) (rows? b) (within? f 1 (max-dim)) (within? fl 0 3)
+               (or (< fl 2) (= (at p 3) 1))
+               (fits? x (rdt ki) n) (fits? out (rdt ko) n) (opt-fits? scale 0 f) (opt-fits? shift 0 f)
+               (outs-distinct? (list out) (list x scale shift)))
+        (let ((wide (and (= (mod f 4) 0) (aligned? (list out x scale shift)))))
+          (make-plan (grid256 sms (if wide (/ n 4) n)) 1 256 (fx+ (fx* 2 ki) ko)
+            (+ fl (* 4 (has scale)) (* 8 (has shift))) (bit wide) 0 0))
+        nil)))
+
+  ;; ---- DIN attention ----
+
+  ;; A strided operand: B rows of ld elements, of which [off, off + D) is the window that the kernel uses.
+  (struct Window (slot (? Slot)) (ld int) (off int))
+
+  ;; The window lies inside a row and the operand holds all B rows.
+  (def- window-ok? ((w Window) (dt int) (b int) (d int)) -> bool
+    (let ((ld (window-ld w)) (off (window-off w)))
+      (and (within? ld 1 2147483647) (within? off 0 2147483647) (<= (+ off d) ld) (fits? (window-slot w) dt (* b ld)))))
+  ;; Two windows may share a tensor when they have the same stride and use different columns.
+  (def- windows-apart? ((a Window) (b Window) (d int)) -> bool
+    (or (not (same? (window-slot a) (window-slot b)))
+        (and (= (window-ld a) (window-ld b))
+             (or (<= (+ (window-off a) d) (window-off b)) (<= (+ (window-off b) d) (window-off a))))))
+
+  ;; Rows of D elements that every history tensor holds, up to the 32-bit row limit.
+  (def- history-rows ((xs (list (? Slot))) (d int) (best int)) -> int
+    (if (null xs) best
+      (let ((s (car xs))) (history-rows (cdr xs) d (imin best (if s (/ (slot-numel s) d) 0))))))
+  ;; Keys and values allow vector loads when D fills whole vectors and both are aligned.
+  (def- history-wide? ((kv (list (? Slot))) (d int) (k i64)) -> bool
+    (and (= (mod d (lanes k)) 0) (aligned? kv)))
+
+  ;; SEQ_ATTN_POOL_FWD. Slots: q k v cu out lse. Ints: q-ld q-off out-ld out-off B D. Four queries per block.
+  (def- plan-attn-fwd ((p (vec int)) (s (vec (? Slot)))) -> (? Plan)
+    (let* ((b (at p 4)) (d (at p 5)) (q (at s 0)) (k (kdt q)) (dt (rdt k)) (kv (list (at s 1) (at s 2))) (cu (at s 3))
+           (out (at s 4)) (lse (at s 5)) (wq (make-window q (at p 0) (at p 1))) (wo (make-window out (at p 2) (at p 3))))
+      (if (and (>= k 0) (rows? b) (within? d 1 256) (window-ok? wq dt b d) (window-ok? wo dt b d)
+               (fits? (at s 1) dt d) (fits? (at s 2) dt d) (fits? cu 2 (+ b 1)) (opt-fits? lse 0 b)
+               (windows-apart? wq wo d) (not (same-any? out (cons cu kv))) (not (same-any? lse (list q (at s 1) (at s 2) cu out))))
+        (make-plan (ceil-div b 4) 1 128 k 0 (history-rows kv d (max-hist)) (bit (history-wide? kv d k)) 0)
+        nil)))
+
+  ;; SEQ_ATTN_POOL_BWD. Slots: q k v cu out dout lse dq dk dv. Ints: (ld off) of q, out, dout and dq, then B D accum.
+  ;; dk and dv may be the same tensor, which selects the fused key and value gradient.
+  (def- plan-attn-bwd ((p (vec int)) (s (vec (? Slot)))) -> (? Plan)
+    (let* ((b (at p 8)) (d (at p 9)) (acc (at p 10)) (q (at s 0)) (k (kdt q)) (dt (rdt k))
+           (kv (list (at s 1) (at s 2))) (cu (at s 3)) (lse (at s 6)) (dq (at s 7)) (dk (at s 8)) (dv (at s 9))
+           (wq (make-window q (at p 0) (at p 1))) (wo (make-window (at s 4) (at p 2) (at p 3)))
+           (wd (make-window (at s 5) (at p 4) (at p 5))) (wg (make-window dq (at p 6) (at p 7)))
+           (ins (list q (at s 1) (at s 2) cu (at s 4) (at s 5) lse)))
+      (if (and (>= k 0) (rows? b) (within? d 1 256) (within? acc 0 1)
+               (window-ok? wq dt b d) (window-ok? wo dt b d) (window-ok? wd dt b d) (window-ok? wg dt b d)
+               (fits? (at s 1) dt d) (fits? (at s 2) dt d) (fits? cu 2 (+ b 1)) (fits? lse 0 b)
+               (fits? dk dt 0) (fits? dv dt 0)
+               (windows-apart? wg wq d) (windows-apart? wg wo d) (windows-apart? wg wd d)
+               (not (same-any? dk ins)) (not (same-any? dv ins))
+               (not (same-any? dq (cons dk (cons dv (cons cu (cons lse kv)))))))
+        (make-plan (ceil-div b 4) 1 128 k (+ acc (* 2 (bit (same? dk dv))))
+          (history-rows (cons dk (cons dv kv)) d (max-hist)) (bit (history-wide? kv d k)) 0)
+        nil)))
+
+  ;; Plan of a verb, or nil when the C planner refuses its operands.
+  (def plan-op ((op sym) (p (vec int)) (s (vec (? Slot)))) -> (? Plan)
+    (case op
+      (cross-fwd (plan-cross-fwd p s))
+      (cross-bwd (plan-cross-bwd p s))
+      (add3 (plan-add3 p s))
+      (bce (plan-bce p s))
+      (preproc (plan-preproc p s))
+      (attn-fwd (plan-attn-fwd p s))
+      (attn-bwd (plan-attn-bwd p s))
+      (else nil)))
+
+  ;; ---- launch packing ----
+
+  ;; Addresses of the operands with the given slot numbers.
+  (def- addrs ((s (vec (? Slot))) (ixs (list i64))) -> (list int)
+    (if (null ixs) nil (cons (addr (at s (car ixs))) (addrs s (cdr ixs)))))
+
+  ;; Kernel index, grid and parameters of a planned verb. part and cnt are the stream workspace, f0 and f1 the
+  ;; binary32 bits of the float arguments. A counter block that reaches past 2^64 gives nil.
+  (def pack-launch ((op sym) (p (vec int)) (s (vec (? Slot))) (pl Plan) (part int) (cnt int) (f0 int) (f1 int)) -> (? Launch)
+    (let ((gx (plan-gx pl)) (gy (plan-gy pl)) (bx (plan-bx pl)) (k (plan-fn pl)) (fl (plan-flags pl))
+          (v0 (plan-v0 pl)) (v1 (plan-v1 pl)))
+      (case op
+        (cross-fwd (make-launch k gx 1 bx 1 (append (addrs s '(1 2 3 4 0)) (list (at p 0) (at p 1) v0))))
+        (cross-bwd
+          (make-launch (fx+ 2 (fx+ (fx* 2 k) (plan-v2 pl))) gx gy bx 8
+            (append (addrs s '(4 5 6 7 8 0 1 2)) (list part cnt (addr (at s 3)) (at p 0) (at p 1) v0 fl))))
+        (add3 (make-launch (fx+ 6 k) gx 1 bx 1 (append (addrs s '(0 1 2 3)) (list (at p 0) fl v0))))
+        (bce
+          ;; The multi-task kernel counts in the last slot, which starts 16380 bytes into the block.
+          (if (> (+ cnt 16380) 18446744073709551615) nil
+            (make-launch (fx+ 9 k) gx 1 bx 1 (append (addrs s '(2 3 4 5 0 1)) (list (+ cnt 16380) (at p 0) (at p 1) fl)))))
+        (preproc (make-launch (fx+ 11 k) gx 1 bx 1 (append (addrs s '(1 2 3 0)) (list (at p 0) (at p 1) f0 f1 fl v0))))
+        (attn-fwd
+          (if (not (f32-finite? f0)) nil
+            (make-launch (fx+ 15 k) gx 1 bx 1
+              (append (cons (addr (at s 0)) (list (at p 0) (at p 1)))
+                (append (addrs s '(1 2 3 4)) (list (at p 2) (at p 3) (addr (at s 5)) (at p 4) (at p 5) v0 f0 v1))))))
+        (attn-bwd
+          (if (not (f32-finite? f0)) nil
+            (make-launch (fx+ 17 k) gx 1 bx 1
+              (append (list (addr (at s 0)) (at p 0) (at p 1))
+                (append (addrs s '(1 2 3 4))
+                  (list (at p 2) (at p 3) (addr (at s 5)) (at p 4) (at p 5) (addr (at s 6)) (addr (at s 7)) (at p 6) (at p 7)
+                    (addr (at s 8)) (addr (at s 9)) (at p 8) (at p 9) v0 f0 fl v1))))))
+        (else nil))))
+
+  ;; ---- stream workspaces ----
+
+  ;; What the selector knows about one workspace. stream is 0 when the owner is gone, so a new stream that got the
+  ;; same handle from CUDA doesn't find it. live: its stream still exists. held: its stream is gone, but a
+  ;; captured graph can still replay into its buffers. part: it has a buffer for partial sums.
+  (struct WsEntry (stream int) (part-floats int) (live bool) (held bool) (part bool))
+  ;; action: ready, reuse, fresh or evict. idx is the workspace it applies to. reset: a reused workspace changes
+  ;; its stream. need-part: allocate part-floats floats of partial sums.
+  (struct WsPlan (action sym) (idx i64) (reset bool) (need-part bool) (part-floats int))
+
+  ;; Next buffer size in floats: at least double, at least need, in steps of 65536. A size past the C limit gives nil.
+  (def- grown ((old int) (need int)) -> (? int)
+    (let ((n (imax need (if (> old 1152921504606846975) need (* old 2)))))
+      (if (> n 2305843009213628416) nil (* 65536 (ceil-div n 65536)))))
+
+  ;; Index of the first workspace of a stream, or -1.
+  (def- stream-index ((es (list WsEntry)) (stream int) (i i64)) -> i64
+    (cond ((null es) -1) ((= (wsentry-stream (car es)) stream) i) (t (stream-index (cdr es) stream (fx+ i 1)))))
+  ;; Index of the first workspace whose stream is gone and which is held as asked, or -1.
+  (def- dead-index ((es (list WsEntry)) (held bool) (i i64)) -> i64
+    (cond ((null es) -1)
+          ((and (not (wsentry-live (car es))) (eq (wsentry-held (car es)) held)) i)
+          (t (dead-index (cdr es) held (fx+ i 1)))))
+
+  ;; Keeps workspace i when its partial buffer is large enough and grows it otherwise.
+  (def- keep-or-grow ((es (list WsEntry)) (i i64) (need int) (reset bool)) -> any
+    (let ((e (nth i es)))
+      (if (or (= need 0) (and (wsentry-part e) (>= (wsentry-part-floats e) need)))
+        (make-wsplan (if reset 'reuse 'ready) i reset nil 0)
+        (let ((n (grown (wsentry-part-floats e) need))) (if (null n) 'overflow (make-wsplan 'reuse i reset t n))))))
+
+  ;; A new workspace at the end of the table, or in place of a held one. The held buffers move to the graveyard.
+  (def- fresh-or-evict ((es (list WsEntry)) (need int)) -> any
+    (let ((size (if (= need 0) 0 (grown 0 need))) (n (len es)) (held (dead-index es t 0)))
+      (cond ((null size) 'overflow)
+            ((< n (max-stream-ws)) (make-wsplan 'fresh n nil (> need 0) size))
+            ((>= held 0) (make-wsplan 'evict held nil (> need 0) size))
+            (t 'too-many))))
+
+  ;; Picks the workspace of a stream for need floats of partial sums, or gives the reason that there is none:
+  ;; too-many, overflow, or capture. A capture can use only a workspace that is ready, because CUDA cannot
+  ;; allocate for a graph that is being recorded.
+  (def ws-select ((es (list WsEntry)) (stream int) (need int) (capturing bool)) -> any
+    (let* ((hit (stream-index es stream 0)) (free (dead-index es nil 0))
+           (r (cond ((>= hit 0) (keep-or-grow es hit need nil))
+                    ((>= free 0) (keep-or-grow es free need t))
+                    (t (fresh-or-evict es need)))))
+      (if (and capturing (or (symbolp r) (not (eq (wsplan-action r) 'ready)))) 'capture r))))

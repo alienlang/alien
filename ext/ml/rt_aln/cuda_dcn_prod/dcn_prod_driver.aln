@@ -1,0 +1,412 @@
+;;; Driver boundary and resources of the ranking kernels: the session, the kernel module, and one workspace per
+;;; stream with the last-block counters and the partial sums of the bias gradient.
+;;;
+;;; Kernels on different streams never share a workspace. A kernel captured into a CUDA Graph keeps the workspace
+;;; of its capture stream, so a replaced buffer stays in a graveyard until no graph that used it is left. CUDA may
+;;; reuse the handle of a destroyed stream, so a workspace belongs to a handle and a generation, never to a handle
+;;; alone. Replaying a graph next to eager work on its capture stream is unsupported while that stream lives, as in C.
+;;;
+;;; The embedding daemon owns the CUDA context, the streams, the graphs and the tensors, and calls one session at
+;;; a time. Every call returns the next session and driver, also on an error, and only those may be used after it.
+
+(module dcn_prod_driver
+  (import dcn_prod_plan :as p)
+  (import cuda_optim_core :as oc)
+  (import cuda_runtime :as rt)
+  (export Driver capture-state driver-call!
+          Session open-session session-backend session-stream session-poison session-closed session-capture
+          session-launches session-graves session-spaces session-ctx session-touched session-with-touched session-graphs
+          bind-tensor unbind-tensor find-tensor add-stream use-stream begin-capture end-capture free-graph
+          external-graphs-gone poison-session
+          Uses uses-first uses-last uses-pinned Space space-stream space-gen space-cnt space-part space-part-floats space-uses
+          Grave grave-op grave-handle grave-uses Context context-module context-functions context-sms
+          Reply reply-session reply-driver reply-code reply-message reply-status reply-value reply-ok reply-fail
+          max-graves handle? span? fatal? refusal probe! ensure-module! workspace! launch! retire-stream! close!)
+
+  ;; capture-state asks CUDA whether a stream records a graph and returns (CUresult . id), with id 0 for no.
+  ;; driver-call! runs one operation and returns (CUresult . value). The operations are load-module (image name),
+  ;; get-function (module name), unload-module (module), device-attr (attribute), mem-alloc (bytes), mem-free (ptr),
+  ;; memset-d32 (ptr value count stream), stream-sync (stream) and launch (function gx gy gz bx by bz shared-bytes
+  ;; stream params), where each parameter is one 64-bit little-endian word.
+  (trait (Driver d !e)
+    (capture-state ((d0 d) (stream int)) -> (pair d (pair int int)) !e)
+    (driver-call! ((d0 d) (op sym) (args list)) -> (pair d (pair int any)) !e))
+
+  ;; Capture sequence numbers of the graphs that may replay into a buffer: a range, or none when first is 0. pinned
+  ;; marks a use by a graph that this session doesn't track, so the buffer can't be freed until the caller says so.
+  (struct Uses (first int) (last int) (pinned bool))
+  ;; Workspace of the stream with this handle and generation. part is 0 until a kernel needs partial sums.
+  (struct Space (stream int) (gen int) (cnt int) (part int) (part-floats int) (uses Uses))
+  ;; An object that waits for its release. op is the driver operation that frees it.
+  (struct Grave (op sym) (handle int) (uses Uses))
+  ;; The loaded kernel module, its functions in kernel-names order, and the SM count of the device.
+  (struct Context (module int) (functions (list int)) (sms int))
+
+  ;; backend is cuda, mock or cpu. streams maps each live stream to its generation, and last-gen is the newest one.
+  ;; poison is the first sticky CUDA status, or 0. capture is the sequence number of the graph being recorded, or 0.
+  ;; graphs holds the numbers of all graphs that aren't destroyed, newest first, whether or not they use a workspace.
+  ;; external is set once a kernel went into a graph that has no number. touched lists the tensor handles that the
+  ;; last verb resolved, so the daemon can stamp them as used by the GPU.
+  (struct Session (backend sym) (stream int) (streams (map int int)) (last-gen int) (tensors (map int p/Slot)) (poison int)
+    (closed bool) (capture int) (last-capture int) (graphs (list int)) (external bool) (ctx (? Context)) (spaces (list Space)) (graves (list Grave))
+    (launches int) (touched (list int)))
+
+  ;; Outcome of a driver step. code is nil on success. status is the exact CUresult behind an error, or 0.
+  (struct (Reply d) (session Session) (driver d) (code (? str)) (message str) (status int) (value any))
+  (def (reply-ok d) ((s Session) (d0 d) (v any)) -> (Reply d) (make-reply s d0 nil "" 0 v))
+  (def (reply-fail d) ((s Session) (d0 d) (code str) (message str) (status int)) -> (Reply d)
+    (make-reply s d0 code message status nil))
+
+  ;; ---- values from the driver ----
+
+  ;; An opaque handle uses all 64 bits, and only 0 is null.
+  (def handle? ((h any)) -> bool (and (integerp h) (> h 0) (< h 18446744073709551616)))
+  ;; A device range starts above 0 and ends at 2^64 at the latest. A driver value may also be no integer at all.
+  (def span? ((ptr any) (bytes int)) -> bool (and (integerp ptr) (rt/range-ok? ptr bytes)))
+  ;; Statuses that leave the context unusable. 704 (peer access on) and 713 (memory not registered) don't. The
+  ;; shared set doesn't hold 999, the unknown error, nor a negative status, which is not a CUresult. Nothing is
+  ;; known about the context after either, so both count here.
+  (def fatal? ((rc int)) -> bool (or (< rc 0) (= rc 999) (rt/sticky? rc)))
+  ;; Records the first sticky status. A later one doesn't replace it.
+  (def poison-session ((s Session) (rc int)) -> Session
+    (if (or (= rc 0) (not (= (session-poison s) 0))) s (session-with-poison s rc)))
+
+  ;; The reply of a session that can't work any more, or nil for a usable one. Every exported driver step asks this
+  ;; first, so a poisoned or closed session never reaches the driver. Only close! accepts such a session.
+  (def (refusal d) ((s Session) (d0 d)) -> (? (Reply d))
+    (cond ((not (= (session-poison s) 0)) (reply-fail s d0 "ERR_SESSION_POISONED" "session is poisoned" (session-poison s)))
+          ((session-closed s) (reply-fail s d0 "ERR_INVALID_ARG" "DCN session is closed" 0))
+          (t nil)))
+
+  ;; The only way to the driver, for a session that isn't poisoned. A sticky status poisons it, and the caller stops.
+  (def- (call! d !e :where (Driver d !e)) ((s Session) (d0 d) (op sym) (args list)) -> (Reply d) !e
+    (let* ((r (driver-call! d0 op args)) (rc (car (cdr r))))
+      (if (= rc 0)
+        (reply-ok s (car r) (cdr (cdr r)))
+        (reply-fail (if (fatal? rc) (poison-session s rc) s) (car r) "ERR_CUDA" (cat "CUDA " (str op) " failed: " (str rc)) rc))))
+  ;; True when no further call may follow this reply now: CUDA refused it during a capture, or the context is gone.
+  (def- (stopped? d) ((r (Reply d))) -> bool
+    (or (= (reply-status r) 900) (not (= (session-poison (reply-session r)) 0))))
+
+  ;; Names a failed step for the client. CUDA answers 900 when a graph is being recorded and the call isn't allowed
+  ;; there. Nothing ran, so this is a refusal and not a failure of the operation.
+  (def- (named d) ((r (Reply d)) (code str) (message str)) -> (Reply d)
+    (if (= (reply-status r) 900)
+      (reply-fail (reply-session r) (reply-driver r) "ERR_CAPTURE" (cat message " (refused during a CUDA Graph capture)") 900)
+      (reply-fail (reply-session r) (reply-driver r) code message (reply-status r))))
+
+  ;; ---- session state ----
+
+  ;; Opens a session on a borrowed stream, or gives nil for a null stream on a CUDA backend.
+  (def open-session ((backend sym) (stream int)) -> (? Session)
+    (if (and (eq backend 'cuda) (not (handle? stream))) nil
+      (make-session backend stream (put (map) stream 1) 1 (map) 0 nil 0 0 nil nil nil nil nil 0 nil)))
+
+  ;; Registers a tensor. A device tensor needs a range inside the address space that holds all its elements. Gives
+  ;; nil for a null handle, an unknown dtype or a bad range. dtype-bytes of cuda_runtime doesn't fit here: it gives 4
+  ;; for an unknown dtype and for bool.
+  (def bind-tensor ((s Session) (h int) (ptr int) (nbytes int) (numel int) (dtype int) (cuda bool)) -> (? Session)
+    (let ((size (if (fixnump dtype) (oc/dtype-size dtype) 0)))
+      (if (and (handle? h) (> size 0) (>= numel 0) (>= nbytes (* numel size)) (or (not cuda) (span? ptr nbytes)))
+        (session-with-tensors s (put (session-tensors s) h (p/make-slot (if cuda ptr 0) numel dtype cuda)))
+        nil)))
+  ;; Forgets a tensor. The daemon still owns its memory.
+  (def unbind-tensor ((s Session) (h int)) -> Session (session-with-tensors s (del (session-tensors s) h)))
+  ;; The tensor behind a handle, or nil for 0 and for a stale handle.
+  (def find-tensor ((s Session) (h int)) -> (? p/Slot) (get-or (session-tensors s) h nil))
+
+  ;; Announces a stream that the daemon created. A known stream keeps its generation. Any other handle is a new
+  ;; stream, also when a retired one had the same handle, and gets the next generation.
+  (def add-stream ((s Session) (stream int)) -> (? Session)
+    (cond ((not (handle? stream)) nil)
+          ((has (session-streams s) stream) s)
+          (t (let ((gen (+ (session-last-gen s) 1)))
+               (session-with-last-gen (session-with-streams s (put (session-streams s) stream gen)) gen)))))
+  ;; Selects the stream of the next verbs, and announces it when it isn't known.
+  (def use-stream ((s Session) (stream int)) -> (? Session)
+    (let ((v (add-stream s stream))) (if (null v) nil (session-with-stream v stream))))
+  ;; Generation of a live stream, or 0 for a handle without a stream. No generation is 0.
+  (def- generation ((s Session) (stream int)) -> int (get-or (session-streams s) stream 0))
+
+  ;; Starts recording the graph with this sequence number. Numbers grow, so a range of them covers the graphs
+  ;; that used a buffer. Gives nil while another graph is recorded, for a number that isn't new and after close!.
+  (def begin-capture ((s Session) (seq int)) -> (? Session)
+    (if (or (session-closed s) (not (= (session-capture s) 0)) (<= seq (session-last-capture s))) nil
+      (session-with-capture (session-with-last-capture (session-with-graphs s (cons seq (session-graphs s))) seq) seq)))
+  ;; Ends the recording. The graph stays alive until free-graph.
+  (def end-capture ((s Session)) -> Session (session-with-capture s 0))
+  ;; The list without one number.
+  (def- without ((xs (list int)) (x int) (acc (list int))) -> (list int)
+    (cond ((null xs) (reverse acc)) ((= (car xs) x) (append (reverse acc) (cdr xs))) (t (without (cdr xs) x (cons (car xs) acc)))))
+  ;; Forgets a destroyed graph, so the buffers that only it used can be freed. Gives nil for the graph being
+  ;; recorded: it still collects kernels, so its buffers stay protected until end-capture.
+  (def free-graph ((s Session) (seq int)) -> (? Session)
+    (if (= seq (session-capture s)) nil (session-with-graphs s (without (session-graphs s) seq nil))))
+
+  ;; True while a graph that used the buffer can replay. The numbers fall, so the search ends below lo.
+  (def- in-range? ((gs (list int)) (lo int) (hi int)) -> bool
+    (and (not (null gs)) (>= (car gs) lo) (or (<= (car gs) hi) (in-range? (cdr gs) lo hi))))
+  (def- held? ((s Session) (u Uses)) -> bool
+    (or (uses-pinned u) (and (> (uses-first u) 0) (in-range? (session-graphs s) (uses-first u) (uses-last u)))))
+  (def- unused () -> Uses (make-uses 0 0 nil))
+  ;; Adds the graph being recorded to the users of a buffer. A capture without a number can't be tracked.
+  (def- note-use ((u Uses) (seq int)) -> Uses
+    (cond ((= seq 0) (uses-with-pinned u t))
+          (t (make-uses (if (or (= (uses-first u) 0) (< seq (uses-first u))) seq (uses-first u))
+               (if (> seq (uses-last u)) seq (uses-last u)) (uses-pinned u)))))
+
+  ;; Clears the marks of untracked graphs.
+  (def- unpin-spaces ((xs (list Space))) -> (list Space)
+    (if (null xs) nil (cons (space-with-uses (car xs) (uses-with-pinned (space-uses (car xs)) nil)) (unpin-spaces (cdr xs)))))
+  (def- unpin-graves ((xs (list Grave)) (acc (list Grave))) -> (list Grave)
+    (if (null xs) (reverse acc)
+      (unpin-graves (cdr xs) (cons (grave-with-uses (car xs) (uses-with-pinned (grave-uses (car xs)) nil)) acc))))
+  ;; The caller destroyed every graph that it recorded without begin-capture.
+  (def external-graphs-gone ((s Session)) -> Session
+    (session-with-external
+      (session-with-graves (session-with-spaces s (unpin-spaces (session-spaces s))) (unpin-graves (session-graves s) nil)) nil))
+
+  ;; Asks CUDA whether the current stream records a graph. The value is the pair (capturing . tracked). A failed
+  ;; query stops the verb, because an eager buffer must never end up in a graph unnoticed.
+  (def- (ask! d !e :where (Driver d !e)) ((s Session) (d0 d)) -> (Reply d) !e
+    (let ((own (not (= (session-capture s) 0))))
+      (if (not (eq (session-backend s) 'cuda))
+        (reply-ok s d0 (cons own own))
+        (let* ((r (capture-state d0 (session-stream s))) (rc (car (cdr r))) (live (not (= (cdr (cdr r)) 0))))
+          (if (= rc 0)
+            (reply-ok s (car r) (cons (or own live) own))
+            (named (reply-fail (if (fatal? rc) (poison-session s rc) s) (car r) "" "" rc) "ERR_CUDA"
+              (cat "CUDA Graph capture query failed: " (str rc))))))))
+  ;; The capture query of a verb. A poisoned or closed session gets its stored error without a query.
+  (def (probe! d !e :where (Driver d !e)) ((s Session) (d0 d)) -> (Reply d) !e
+    (let ((no (refusal s d0))) (if (null no) (ask! s d0) no)))
+
+  ;; ---- releases ----
+
+  ;; Graveyard size from which on nothing new is allocated. The daemon keeps at most 257 graphs, and a graph uses at
+  ;; most two buffers per capture stream, so only a leak of graphs or a driver that refuses every release gets there.
+  ;; One verb adds at most two entries after the check.
+  (def max-graves () -> int 1024)
+  ;; Puts an object into the graveyard, in constant time.
+  (def- bury ((s Session) (op sym) (handle int) (u Uses)) -> Session
+    (if (= handle 0) s (session-with-graves s (cons (make-grave op handle u) (session-graves s)))))
+
+  ;; Frees an object after the failed step r and keeps the error of that step. An object that can't be freed now, or
+  ;; whose release fails, goes to the graveyard.
+  (def- (undo! d !e :where (Driver d !e)) ((r (Reply d)) (op sym) (handle int)) -> (Reply d) !e
+    (if (stopped? r)
+      (reply-with-session r (bury (reply-session r) op handle (unused)))
+      (let* ((u (call! (reply-session r) (reply-driver r) op (list handle))) (s (reply-session u)))
+        (reply-with-session (reply-with-driver r (reply-driver u))
+          (if (null (reply-code u)) s (bury s op handle (unused)))))))
+
+  ;; Releases every object of todo that no graph holds, in one pass without copying a list per entry. kept collects
+  ;; what stays, in reverse: held objects and those whose release failed, so a later sweep tries them again. first is
+  ;; the first error, and a later one never replaces it. A refusal or a sticky status ends the walk and keeps the rest.
+  ;; The graveyard in s is stale during the walk and is set once at its end.
+  (def- (sweep! d !e :where (Driver d !e))
+      ((s Session) (d0 d) (todo (list Grave)) (kept (list Grave)) (first (? (Reply d)))) -> (Reply d) !e
+    (if (null todo)
+      (let ((s1 (session-with-graves s (reverse kept))))
+        (if (null first) (reply-ok s1 d0 nil) (reply-with-session (reply-with-driver first d0) s1)))
+      (let ((g (car todo)))
+        (if (held? s (grave-uses g))
+          (sweep! s d0 (cdr todo) (cons g kept) first)
+          (let* ((r (call! s d0 (grave-op g) (list (grave-handle g)))) (freed (null (reply-code r))) (err (if (null first) r first)))
+            (if (stopped? r)
+              (reply-with-session (reply-with-driver err (reply-driver r))
+                (session-with-graves (reply-session r) (append (reverse kept) todo)))
+              (sweep! (reply-session r) (reply-driver r) (cdr todo) (if freed kept (cons g kept)) (if freed first err))))))))
+
+  ;; Sweeps the graveyard before an eager allocation. A plain failure of a release is not an error of the verb: C
+  ;; ignores it too. The object stays in the graveyard, and the next sweep or close! tries it again. Only a sticky
+  ;; status ends the verb.
+  (def- (settle! d !e :where (Driver d !e)) ((s Session) (d0 d)) -> (Reply d) !e
+    (let* ((g (sweep! s d0 (session-graves s) nil nil)) (s1 (reply-session g)) (rc (session-poison s1)))
+      (if (= rc 0) (reply-ok s1 (reply-driver g) nil)
+        (reply-fail s1 (reply-driver g) "ERR_CUDA" (cat "release of a retired DCN buffer failed: " (str rc)) rc))))
+
+  ;; ---- module ----
+
+  ;; Resolves the kernels in order. A null function counts as a failure, as CUDA would fault on it at launch.
+  (def- (functions! d !e :where (Driver d !e))
+      ((s Session) (d0 d) (m int) (names (list str)) (acc (list int))) -> (Reply d) !e
+    (if (null names)
+      (reply-ok s d0 (reverse acc))
+      (let ((r (call! s d0 'get-function (list m (car names)))))
+        (if (and (null (reply-code r)) (handle? (reply-value r)))
+          (functions! (reply-session r) (reply-driver r) m (cdr names) (cons (reply-value r) acc))
+          (named r "ERR_CUDA" (cat "cuModuleGetFunction(" (car names) ") failed"))))))
+
+  ;; Loads the module, its kernels and the SM count (attribute 16, or 108 when the device doesn't say).
+  (def- (load-image! d !e :where (Driver d !e)) ((s Session) (d0 d)) -> (Reply d) !e
+    (let* ((r (call! s d0 'load-module (list "dcn_prod"))) (m (reply-value r)))
+      (if (or (not (null (reply-code r))) (not (handle? m)))
+        (named r "ERR_CUDA" (cat "cuModuleLoadDataEx(dcn_prod) failed: " (str (reply-status r))))
+        (let ((f (functions! (reply-session r) (reply-driver r) m (p/kernel-names) nil)))
+          (if (not (null (reply-code f)))
+            (undo! f 'unload-module m)
+            (let* ((a (call! (reply-session f) (reply-driver f) 'device-attr (list 16))) (n (reply-value a)))
+              (if (not (= (session-poison (reply-session a)) 0))
+                (undo! (named a "ERR_CUDA" (cat "cuDeviceGetAttribute(16) failed: " (str (reply-status a)))) 'unload-module m)
+                (reply-ok
+                  (session-with-ctx (reply-session a) (make-context m (reply-value f) (if (and (integerp n) (> n 0)) n 108)))
+                  (reply-driver a) nil))))))))
+
+  ;; Loads the module. Before it, only a module that couldn't be unloaded can be in the graveyard. That one is tried
+  ;; again first, and no second module is loaded while it stays.
+  (def- (load-module! d !e :where (Driver d !e)) ((s Session) (d0 d)) -> (Reply d) !e
+    (let ((g (sweep! s d0 (session-graves s) nil nil)))
+      (if (null (reply-code g)) (load-image! (reply-session g) (reply-driver g)) (named g "ERR_CUDA" (reply-message g)))))
+
+  ;; Loads the kernels on first use, never inside a capture.
+  (def (ensure-module! d !e :where (Driver d !e)) ((s Session) (d0 d) (capturing bool)) -> (Reply d) !e
+    (let ((no (refusal s d0)))
+      (cond
+        (no no)
+        ((not (null (session-ctx s))) (reply-ok s d0 nil))
+        ((eq (session-backend s) 'cpu) (reply-fail s d0 "ERR_NO_CUDA" "CUDA not initialized" 0))
+        ((not (eq (session-backend s) 'cuda))
+         (reply-fail s d0 "ERR_UNSUPPORTED" "fused DCN/DIN kernels require a physical CUDA backend" 0))
+        (capturing (reply-fail s d0 "ERR_CAPTURE" "DCN/DIN module must be warmed up before CUDA Graph capture" 0))
+        (t (load-module! s d0)))))
+
+  ;; ---- workspaces ----
+
+  ;; Allocates bytes of device memory. A null pointer or a range past 2^64 counts as a failure.
+  (def- (alloc! d !e :where (Driver d !e)) ((s Session) (d0 d) (bytes int) (message str)) -> (Reply d) !e
+    (let ((r (call! s d0 'mem-alloc (list bytes))))
+      (if (and (null (reply-code r)) (span? (reply-value r) bytes)) r (named r "ERR_OOM" message))))
+
+  ;; Selector view of the workspaces. The stream of a workspace lives while its generation is the current one.
+  (def- entries ((s Session) (xs (list Space))) -> (list p/WsEntry)
+    (if (null xs) nil
+      (let* ((w (car xs)) (live (= (generation s (space-stream w)) (space-gen w))))
+        (cons (p/make-wsentry (if live (space-stream w) 0) (space-part-floats w) live (and (not live) (held? s (space-uses w))) (not (= (space-part w) 0)))
+          (entries s (cdr xs))))))
+  ;; The list with element i replaced, or with x added at its end.
+  (def- set-nth ((xs (list Space)) (i i64) (x Space)) -> (list Space)
+    (cond ((null xs) (list x)) ((fx= i 0) (cons x (cdr xs))) (t (cons (car xs) (set-nth (cdr xs) (fx- i 1) x)))))
+  ;; Stores workspace i in the session.
+  (def- store ((s Session) (i i64) (w Space)) -> Session (session-with-spaces s (set-nth (session-spaces s) i w)))
+
+  ;; Gives workspace w a buffer of n floats for partial sums and buries the old one.
+  (def- (grow-part! d !e :where (Driver d !e)) ((s Session) (d0 d) (i i64) (w Space) (n int)) -> (Reply d) !e
+    (let ((r (alloc! s d0 (* n 4) "DCN partial workspace cuMemAlloc failed")))
+      (if (not (null (reply-code r))) r
+        (let ((w1 (space-with-part-floats (space-with-part w (reply-value r)) n)))
+          (reply-ok (store (bury (reply-session r) 'mem-free (space-part w) (space-uses w)) i w1) (reply-driver r) w1)))))
+
+  ;; Allocates zeroed counters for a new workspace at index i. The buffers of a workspace that it replaces go to the
+  ;; graveyard, because a graph still uses them.
+  (def- (new-space! d !e :where (Driver d !e)) ((s Session) (d0 d) (i i64) (old (? Space))) -> (Reply d) !e
+    (let* ((n (p/counter-slots)) (r (alloc! s d0 (* n 4) "DCN counter workspace alloc failed")))
+      (if (not (null (reply-code r))) r
+        (let* ((c (reply-value r)) (z (call! (reply-session r) (reply-driver r) 'memset-d32 (list c 0 n (session-stream s)))))
+          (if (not (null (reply-code z)))
+            (undo! (named z "ERR_CUDA" "DCN counter workspace memset failed") 'mem-free c)
+            (let* ((w (make-space (session-stream s) (generation s (session-stream s)) c 0 0 (unused))) (s1 (reply-session z))
+                   (s2 (if (null old) s1
+                         (bury (bury s1 'mem-free (space-cnt old) (space-uses old)) 'mem-free (space-part old) (space-uses old)))))
+              (reply-ok (store s2 i w) (reply-driver z) w)))))))
+
+  ;; Gives a workspace that nothing uses any more to the current stream.
+  (def- adopt ((s Session) (w Space)) -> Space
+    (let ((h (session-stream s))) (space-with-uses (space-with-gen (space-with-stream w h) (generation s h)) (unused))))
+  ;; Carries out a selection.
+  (def- (apply-plan! d !e :where (Driver d !e)) ((s Session) (d0 d) (pl p/WsPlan)) -> (Reply d) !e
+    (let* ((i (p/wsplan-idx pl)) (act (p/wsplan-action pl)) (old (if (eq act 'fresh) nil (nth i (session-spaces s))))
+           (r (if (or (eq act 'fresh) (eq act 'evict))
+                (new-space! s d0 i old)
+                (let ((w (if (and (p/wsplan-reset pl) old) (adopt s old) old)))
+                  (reply-ok (if w (store s i w) s) d0 w)))))
+      (if (or (not (null (reply-code r))) (not (p/wsplan-need-part pl))) r
+        (grow-part! (reply-session r) (reply-driver r) i (reply-value r) (p/wsplan-part-floats pl)))))
+
+  ;; True when a selection needs new device memory.
+  (def- allocates? ((pl p/WsPlan)) -> bool
+    (or (p/wsplan-need-part pl) (not (null (member (p/wsplan-action pl) '(fresh evict))))))
+  ;; Workspace of the current stream with at least need floats of partial sums, as the reply value. capture is the
+  ;; pair from probe!. Inside a capture only a ready workspace is handed out, and the graph is noted as its user.
+  ;; Outside, the graveyard is swept first, so memory that a destroyed graph held is free before new memory is asked.
+  (def- (find-space! d !e :where (Driver d !e)) ((s Session) (d0 d) (need int) (capture (pair bool bool))) -> (Reply d) !e
+    (let* ((capturing (car capture)) (g (if capturing (reply-ok s d0 nil) (settle! s d0))) (s1 (reply-session g)))
+      (if (not (null (reply-code g))) g
+        (let ((pl (p/ws-select (entries s1 (session-spaces s1)) (session-stream s1) need capturing)) (d1 (reply-driver g)))
+          (cond
+            ((eq pl 'capture) (reply-fail s1 d1 "ERR_CAPTURE" "DCN/multi-task workspace must be warmed up before capture" 0))
+            ((eq pl 'too-many) (reply-fail s1 d1 "ERR_INVALID_ARG" "too many streams used with DCN/multi-task kernels" 0))
+            ((eq pl 'overflow) (reply-fail s1 d1 "ERR_OOM" "DCN partial workspace cuMemAlloc failed" 0))
+            (capturing
+              (let* ((i (p/wsplan-idx pl)) (w0 (nth i (session-spaces s1)))
+                     (w (space-with-uses w0 (note-use (space-uses w0) (if (cdr capture) (session-capture s1) 0))))
+                     (s2 (if (cdr capture) s1 (session-with-external s1 t))))
+                (reply-ok (store s2 i w) d1 w)))
+            ((and (allocates? pl) (>= (len (session-graves s1)) (max-graves)))
+             (reply-fail s1 d1 "ERR_OOM" "DCN graveyard is full: destroy captured CUDA graphs first" 0))
+            (t (apply-plan! s1 d1 pl)))))))
+  ;; Workspace of the current stream, for a usable session.
+  (def (workspace! d !e :where (Driver d !e)) ((s Session) (d0 d) (need int) (capture (pair bool bool))) -> (Reply d) !e
+    (let ((no (refusal s d0))) (if (null no) (find-space! s d0 need capture) no)))
+
+  ;; ---- launch and teardown ----
+
+  ;; Launches a packed kernel on the current stream. capture is the pair from probe!. A graph without a number that
+  ;; records the kernel needs the module, so it is noted even when the verb has no workspace.
+  (def (launch! d !e :where (Driver d !e)) ((s Session) (d0 d) (name str) (l p/Launch) (capture (pair bool bool))) -> (Reply d) !e
+    (let ((ctx (session-ctx s)) (no (refusal s d0)))
+      (cond
+        (no no)
+        ((null ctx) (reply-fail s d0 "ERR_CUDA" (cat name " launch failed: no module") 0))
+        (t (let ((r (call! (if (and (car capture) (not (cdr capture))) (session-with-external s t) s) d0 'launch
+                   (list (nth (p/launch-fn l) (context-functions ctx)) (p/launch-gx l) (p/launch-gy l) 1 (p/launch-bx l) (p/launch-by l)
+                     1 0 (session-stream s) (p/launch-params l)))))
+          (if (not (null (reply-code r)))
+            (named r "ERR_CUDA" (cat name " launch failed: " (str (reply-status r))))
+            (reply-ok (session-with-launches (reply-session r) (+ (session-launches s) 1)) (reply-driver r) nil)))))))
+
+  ;; Waits for a stream that the daemon is about to destroy and gives up its workspace. The workspace stays bound
+  ;; when the wait fails, because kernels may still write to it. The current stream can't be retired.
+  (def (retire-stream! d !e :where (Driver d !e)) ((s Session) (d0 d) (stream int)) -> (Reply d) !e
+    (let ((no (refusal s d0)))
+      (cond
+        (no no)
+        ((or (= stream (session-stream s)) (not (has (session-streams s) stream)))
+         (reply-fail s d0 "ERR_INVALID_ARG" "cannot retire the current stream or an unknown stream" 0))
+        (t (let ((r (call! s d0 'stream-sync (list stream))))
+             (if (not (null (reply-code r)))
+               (named r "ERR_CUDA" (reply-message r))
+               (reply-ok (session-with-streams (reply-session r) (del (session-streams s) stream)) (reply-driver r) nil)))))))
+
+  ;; Graveyard entries of the workspaces, counters before partial sums.
+  (def- space-graves ((xs (list Space))) -> (list Grave)
+    (if (null xs) nil
+      (let* ((w (car xs)) (rest (space-graves (cdr xs))) (u (space-uses w)))
+        (cons (make-grave 'mem-free (space-cnt w) u)
+          (if (= (space-part w) 0) rest (cons (make-grave 'mem-free (space-part w) u) rest))))))
+
+  ;; Closes the session: workspaces, retired buffers, then the module. The daemon has to drain its streams and
+  ;; destroy its graphs first. An open capture or any live graph refuses the call and changes nothing, because even a
+  ;; graph without a workspace replays kernels of the module. A session that was poisoned makes no CUDA call, and
+  ;; session-graves lists what was left behind. Otherwise the reply has the first error, session-graves keeps what
+  ;; couldn't be released, and another close! tries exactly that again.
+  (def (close! d !e :where (Driver d !e)) ((s Session) (d0 d)) -> (Reply d) !e
+    (let* ((ctx (session-ctx s))
+           (todo (append (space-graves (session-spaces s))
+                   (append (session-graves s) (if (null ctx) nil (list (make-grave 'unload-module (context-module ctx) (unused)))))))
+           (done (session-with-closed (session-with-graves (session-with-spaces (session-with-ctx s nil) nil) todo) t)))
+      (cond
+        ((not (= (session-poison s) 0)) (reply-ok done d0 nil))
+        ((not (= (session-capture s) 0)) (in-capture s d0))
+        ((or (session-external s) (not (null (session-graphs s))))
+         (reply-fail s d0 "ERR_CAPTURE" "destroy the captured CUDA graphs before closing the DCN session" 0))
+        ((null todo) (reply-ok done d0 nil))
+        (t (let ((q (ask! s d0)))
+             (cond
+               ((not (null (reply-code q))) q)
+               ((car (reply-value q)) (in-capture s (reply-driver q)))
+               (t (let ((r (sweep! done (reply-driver q) todo nil nil)))
+                    (if (null (reply-code r)) r (named r "ERR_CUDA" (reply-message r)))))))))))
+  ;; Refuses close! during a capture.
+  (def- (in-capture d) ((s Session) (d0 d)) -> (Reply d)
+    (reply-fail s d0 "ERR_CAPTURE" "cannot close the DCN session during a CUDA Graph capture" 0)))
