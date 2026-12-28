@@ -1,5 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; From the checkout: make test-mvc, or build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln.
+;;; First every program is built, then every test runs, both in a pool of --jobs processes. Tests that only differ in the
+;;; entry function, the GC nursery size or the environment share one binary. Most ACR suites are also built together
+;;; (acr-group): they are modules of one program, so that the MVC, web, database and crypto libraries that all of them use
+;;; are compiled once instead of once per suite. Each test is still a process of its own with its own directory.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -10,8 +14,10 @@
 (type negative (tuple str str str))
 ;; A command's normalized exit code, stdout and stderr.
 (type command-result (tuple i64 str str))
-;; Checkout and timeout executable, resolved before running any checks.
-(type runner (tuple str str))
+;; The result of each build by key.
+(type build-map (map str command-result))
+;; Checkout, timeout executable and threads of one compiler (build-threads), resolved before running any checks.
+(type runner (tuple str str str))
 
 ;; Only count a negative test if its own macro rejected the source.
 (def- negative-cases () -> (list negative)
@@ -142,15 +148,6 @@
 (def- success-42 ((r command-result)) -> bool
   (and (fx= (at r 0) 0) (tk/has-output-line (at r 1) "42")))
 
-;; Build a native suite for aarch64-linux -O2 and run it under qemu-aarch64 ([SKIP] without qemu, counted by run-tests).
-(def- run-suite-a64 ((env runner) (dir str) (qemu (? str)) (name str) (failed i64)) -> i64 (!io !exec)
-  (if (null qemu)
-    (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) failed)
-    (let* ((bin (sh/path-join dir (cat name ".a64")))
-           (built (alien env nil (list "-O2" "--target" "aarch64-linux" "--file" (cat "tests/mvc/" name) "--bin" bin)))
-           (r (if (fx= (at built 0) 0) (timed env nil (list qemu bin "--call" "main")) built)))
-      (report (cat name " aarch64 -O2 (qemu-aarch64)") (success-42 r) r failed))))
-
 ;; Parse decimal integer immediately following prefix in text, or -1 if absent.
 (def- extract-gc-int ((text str) (pfx str)) -> i64
   (let ((p (string-find text pfx 0)))
@@ -171,40 +168,52 @@
         (any acc)
         (t -1)))))
 
-;; Build and run main-actor forced-GC !strbuf & 1,024-block decode test under --gc-size 65536.
-(def- run-w7-gc-decode ((env runner) (dir str) (failed i64)) -> i64 (!io !exec)
-  (let* ((bin (sh/path-join dir "w7_gc_decode"))
-         (built (alien env nil (list "--caps" "none" "--strict-types" "-O2" "--file" "tests/mvc/mvc_w7_gc_decode_test.aln" "--bin" bin)))
-         (vars (list (cons "ALIEN_GC_STATS" "1"))))
-    (if (not (fx= (at built 0) 0))
-      (report "mvc_w7_gc_decode_test build" nil built failed)
-      (let* ((rc (timed env vars (list bin "--gc-size" "65536" "--call" "run-control")))
-             (rb (timed env vars (list bin "--gc-size" "65536" "--call" "run-burst")))
-             (r1k (timed env vars (list bin "--gc-size" "65536" "--call" "run-1024")))
-             (gc-c (extract-gc-int (cat (at rc 1) (at rc 2)) "GC_COLLECTIONS="))
-             (gc-b (extract-gc-int (cat (at rb 1) (at rb 2)) "GC_COLLECTIONS="))
-             (ok (and (success-42 rc) (success-42 rb) (success-42 r1k) (fx>= gc-c 0) (fx> gc-b gc-c))))
-        (report "mvc_w7_gc_decode_test --gc-size 65536 (GC_COLLECTIONS delta > 0 + 1024-block)" ok rb failed)))))
+;; The binary of build key.
+(def- bin-path ((dir str) (key str)) -> str (sh/path-join dir (cat "bin-" key)))
 
-;; Compile the board example and run its real HTTP/SSE self-test.
-(def- run-board ((env runner) (dir str) (failed i64)) -> i64 (!io !fs !exec !try)
-  (let* ((root (sh/path-join dir "board")) (made (sys-mkdir root)) (exe (sh/path-join root "board"))
-         (built (alien env nil (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_board.aln" "--out-elf" exe)))
-         (r (if (fx= (at built 0) 0)
-              (timed env nil (list exe "--" "--self-test"))
-              built))
-         (ok (and made (fx= (at r 0) 0) (tk/has-output-line (at r 1) "alienmvc_board self-test: PASS"))))
-    (report "board -- --self-test" ok r failed)))
+;; Run the binary of build key with an explicit timeout; when the build failed, give the result of the build instead.
+(def- run-built ((env runner) (dir str) (built build-map) (key str) (timeout-s i64) (vars (? (list (pair str str))))
+                 (args (list str))) -> command-result (!io !exec)
+  (let ((b (get built key)))
+    (cond
+      ((null b) (vec 1 "" (cat "no build is called " key "\n")))
+      ((fx= (at b 0) 0)
+       (let* ((start (sys-time-ns)) (r (timed-secs env vars timeout-s (cons (bin-path dir key) args))))
+         (print (cat "[RUN] " key " " (str args) " (" (str (fx/ (fx- (sys-time-ns) start) 1000000)) " ms)")) r))
+      (t b))))
 
-;; Compile the SaaS showcase example and run its full Wave 6.5 self-test.
-(def- run-saas ((env runner) (dir str) (failed i64)) -> i64 (!io !fs !exec !try)
-  (let* ((root (sh/path-join dir "saas")) (made (sys-mkdir root)) (exe (sh/path-join root "saas"))
-         (built (alien-timeout env nil 360 (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_saas.aln" "--out-elf" exe)))
-         (r (if (fx= (at built 0) 0)
-              (timed env (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) (list exe "--" "--self-test"))
-              built))
-         (ok (and made (fx= (at r 0) 0) (tk/has-output-line (at r 1) "alienmvc_saas self-test: PASS"))))
-    (report "saas -- --self-test" ok r failed)))
+;; Run the aarch64-linux -O2 build of a native suite under qemu-aarch64 ([SKIP] without qemu, counted by run-tests).
+(def- run-suite-a64 ((env runner) (dir str) (built build-map) (qemu (? str)) (name str) (failed i64)) -> i64 (!io !exec)
+  (if (null qemu)
+    (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) failed)
+    (let* ((b (get built "a64"))
+           (r (if (and (not (null b)) (fx= (at b 0) 0)) (timed env nil (list qemu (bin-path dir "a64") "--call" "main"))
+                (run-built env dir built "a64" 180 nil nil))))
+      (report (cat name " aarch64 -O2 (qemu-aarch64)") (success-42 r) r failed))))
+
+;; Run one function of the w7-gc-decode build under a 64 KiB GC nursery with collection counts.
+(def- run-gc-entry ((env runner) (dir str) (built build-map) (entry str)) -> command-result (!io !exec)
+  (run-built env dir built "w7-gc-decode" 180 (list (cons "ALIEN_GC_STATS" "1")) (list "--gc-size" "65536" "--call" entry)))
+
+;; Run main-actor forced-GC !strbuf & 1,024-block decode test under --gc-size 65536.
+(def- run-w7-gc-decode ((env runner) (dir str) (built build-map) (failed i64)) -> i64 (!io !exec)
+  (let* ((rc (run-gc-entry env dir built "run-control"))
+         (rb (run-gc-entry env dir built "run-burst"))
+         (r1k (run-gc-entry env dir built "run-1024"))
+         (gc-c (extract-gc-int (cat (at rc 1) (at rc 2)) "GC_COLLECTIONS="))
+         (gc-b (extract-gc-int (cat (at rb 1) (at rb 2)) "GC_COLLECTIONS="))
+         (ok (and (success-42 rc) (success-42 rb) (success-42 r1k) (fx>= gc-c 0) (fx> gc-b gc-c))))
+    (report "mvc_w7_gc_decode_test --gc-size 65536 (GC_COLLECTIONS delta > 0 + 1024-block)" ok rb failed)))
+
+;; Run the real HTTP/SSE self-test of the board example.
+(def- run-board ((env runner) (dir str) (built build-map) (failed i64)) -> i64 (!io !exec)
+  (let ((r (run-built env dir built "board" 180 nil (list "--" "--self-test"))))
+    (report "board -- --self-test" (and (fx= (at r 0) 0) (tk/has-output-line (at r 1) "alienmvc_board self-test: PASS")) r failed)))
+
+;; Run the full Wave 6.5 self-test of the SaaS showcase example.
+(def- run-saas ((env runner) (dir str) (built build-map) (failed i64)) -> i64 (!io !exec)
+  (let ((r (run-built env dir built "saas" 180 (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) (list "--" "--self-test"))))
+    (report "saas -- --self-test" (and (fx= (at r 0) 0) (tk/has-output-line (at r 1) "alienmvc_saas self-test: PASS")) r failed)))
 
 ;; Stage a fixture only in the runner's private temp directory.
 (def- stage-source ((path str) (text str)) -> str (!fs !try)
@@ -235,11 +244,18 @@
     (report "multi-module .xao build and run" (and (success-42 xao) linked built) xao next)))
 
 ;; Type alias for parallel AlienMVC sh/run-parallel jobs: #(case-meta argv env-vars cwd timeout-s).
-;; case-meta = #(label kind expect) where kind is 'ret42 | 'marker | 'marker-or-skip | 'line | 'neg | 'wasm.
+;; case-meta = #(label kind expect) where kind is 'ret42 | 'marker | 'marker-or-skip | 'line | 'neg | 'wasm, or 'build for
+;; a program that tests share; the label of a build is its key.
 ;; A 'line job must print expect as a whole line, or "<expect>-WITH-SKIPS" when some of its checks did not run.
 (type mvc-job (tuple (tuple str sym str) (list str) (? (list (pair str str))) str i64))
 ;; Captured result of one parallel AlienMVC job: #(case-meta rc stdout stderr elapsed-ms).
 (type mvc-res (tuple (tuple str sym str) i64 str str i64))
+;; A test and the key of the build that it runs; "" when the test needs none.
+(type mvc-test (pair str mvc-job))
+;; Jobs of the first pool, which are builds and compile checks, and the tests that run those builds.
+(type mvc-plan (pair (list mvc-job) (list mvc-test)))
+;; One test of an ACR suite: #(module entry label env-vars timeout-s).
+(type acr-case (tuple str str str (? (list (pair str str))) i64))
 
 ;; Build a timed sh/run-parallel job for one build/alien invocation with an explicit timeout in seconds.
 (def- mk-alien-job-timeout ((env runner) (label str) (kind sym) (expect str)
@@ -248,36 +264,112 @@
        (append (list (at env 1) "-k" "2" (str timeout-s) (sh/path-join (at env 0) "build/alien") "--lib-dir" "lib") flags)
        vars (at env 0) (fx+ timeout-s 5)))
 
-;; Build a timed sh/run-parallel job for one build/alien invocation.
+;; f of each of xs, in order.
+(def- (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; Environment of a job that only compiles.
+(def- thread-vars ((env runner)) -> (list (pair str str)) (list (cons "ALIEN_POOL_MAX_WORKERS" (at env 2))))
+
+;; Build a job for one build/alien invocation that only compiles, so it gets the thread share of the pool.
 (def- mk-alien-job ((env runner) (label str) (kind sym) (expect str)
-                    (vars (? (list (pair str str)))) (flags (list str))) -> mvc-job
-  (mk-alien-job-timeout env label kind expect vars flags 180))
+                    (flags (list str))) -> mvc-job
+  (mk-alien-job-timeout env label kind expect (thread-vars env) flags 180))
 
-;; Build a parallel job for a pure strict-typed native MVC suite.
-(def- mk-suite-job ((env runner) (name str) (opt str)) -> mvc-job
-  (mk-alien-job env (cat name " " opt) 'ret42 "42" nil
-    (list "--caps" "none" "--strict-types" opt "--file" (cat "tests/mvc/" name) "--run" "main")))
+;; Build the program key. Its binary is run by the tests that name key.
+(def- mk-build-timeout ((env runner) (dir str) (key str) (flags (list str)) (timeout-s i64)) -> mvc-job
+  (mk-alien-job-timeout env key 'build key (thread-vars env) (append flags (list "--out-elf" (bin-path dir key))) timeout-s))
 
-;; Build a parallel job for a pure strict-typed native MVC suite at -O2 under a 64 KiB GC nursery.
-(def- mk-gc-job ((env runner) (name str)) -> mvc-job
-  (mk-alien-job env (cat name " -O2 GC64K") 'ret42 "42" nil
-    (list "--caps" "none" "--strict-types" "-O2" "--gc-size" "65536" "--file" (cat "tests/mvc/" name) "--run" "main")))
+;; Build the program key in at most three minutes.
+(def- mk-build ((env runner) (dir str) (key str) (flags (list str))) -> mvc-job (mk-build-timeout env dir key flags 180))
 
-;; Build a parallel job for an ACR MVC suite with its own isolated ALIEN_MVC_TEST_DIR and explicit timeout.
-(def- mk-acr-job-timeout ((env runner) (dir str) (name str) (opt str)
-                          (extra-env (list (pair str str))) (timeout-s i64)) -> mvc-job !fs
+;; A test that runs the binary of build key.
+(def- mk-test ((env runner) (dir str) (key str) (meta (tuple str sym str)) (vars (? (list (pair str str)))) (args (list str))
+               (timeout-s i64)) -> mvc-test
+  (cons key (vec meta (append (list (at env 1) "-k" "2" (str timeout-s) (bin-path dir key)) args) vars (at env 0) (fx+ timeout-s 5))))
+
+;; A native suite built once; each of runs, (label . arguments), is a test of that binary which must print 42.
+(def- suite ((env runner) (dir str) (key str) (flags (list str)) (runs (list (pair str (list str))))) -> mvc-plan
+  (cons (list (mk-build env dir key flags))
+        (map-list (lambda ((x (pair str (list str)))) -> mvc-test
+                    (mk-test env dir key (vec (car x) 'ret42 "42") nil (cdr x) 180))
+          runs)))
+
+;; A pure strict-typed native MVC suite; with gc64k its binary runs again under a 64 KiB GC nursery.
+(def- pure-suite ((env runner) (dir str) (name str) (opt str) (gc64k bool)) -> mvc-plan
+  (suite env dir (cat name opt) (list "--caps" "none" "--strict-types" opt "--file" (cat "tests/mvc/" name))
+    (cons (cons (cat name " " opt) (list "--call" "main")) (if gc64k (list (gc-run (cat name " " opt))) nil))))
+
+;; The main function under a 64 KiB GC nursery.
+(def- gc-run ((label str)) -> (pair str (list str)) (cons (cat label " GC64K") (list "--gc-size" "65536" "--call" "main")))
+
+;; The privacy regressions, which need more than --caps none allows.
+(def- privacy-suite ((env runner) (dir str) (opt str) (more (list (pair str (list str))))) -> mvc-plan
+  (let ((label (cat "privacy_r63_regress_test.aln " opt)))
+    (suite env dir (cat "privacy" opt) (list opt "--file" "tests/mvc/privacy_r63_regress_test.aln")
+      (cons (cons label (list "--call" "main")) (cons (gc-run label) more)))))
+
+;; The main function of an ACR MVC suite, with its own isolated ALIEN_MVC_TEST_DIR and an explicit timeout.
+(def- acr-case-timeout ((dir str) (name str) (opt str) (extra-env (list (pair str str))) (timeout-s i64)) -> acr-case !fs
   (let* ((root (sh/path-join dir (cat "acr-" opt "-" name)))
-         (_ (if (sys-mkdir root) t (error (cat "Could not create temp dir: " root))))
-         (vars (append (list (cons "ALIEN_MVC_TEST_DIR" root)
-                             (cons "ALIEN_MVC_TEST_SECRET" "fullstack-env-fixture-not-for-production"))
-                       extra-env)))
-    (mk-alien-job-timeout env (cat name " --acr " opt) 'ret42 "42" vars
-      (list "--acr" "--strict-types" opt "--file" (cat "tests/mvc/" name ".aln") "--run" "main")
-      timeout-s)))
+         (_ (if (sys-mkdir root) t (error (cat "Could not create temp dir: " root)))))
+    (vec name "main" (cat name " --acr " opt)
+         (append (list (cons "ALIEN_MVC_TEST_DIR" root)
+                       (cons "ALIEN_MVC_TEST_SECRET" "fullstack-env-fixture-not-for-production"))
+                 extra-env)
+         timeout-s)))
 
-;; Build a parallel job for an ACR MVC suite with its own isolated ALIEN_MVC_TEST_DIR.
-(def- mk-acr-job ((env runner) (dir str) (name str) (opt str) (extra-env (list (pair str str)))) -> mvc-job !fs
-  (mk-acr-job-timeout env dir name opt extra-env 180))
+;; The main function of an ACR MVC suite, with its own isolated ALIEN_MVC_TEST_DIR.
+(def- acr-main ((dir str) (name str) (opt str) (extra-env (list (pair str str)))) -> acr-case !fs
+  (acr-case-timeout dir name opt extra-env 180))
+
+;; The main functions of ACR MVC suites that need no further environment.
+(def- acr-mains ((dir str) (names (list str)) (opt str)) -> (list acr-case) !fs
+  (if (null names) nil (cons (acr-main dir (car names) opt nil) (acr-mains dir (cdr names) opt))))
+
+;; The test of an ACR case in the binary of build key, where its function is called entry.
+(def- acr-test ((env runner) (dir str) (key str) (entry str) (c acr-case)) -> mvc-test
+  (mk-test env dir key (vec (at c 2) 'ret42 "42") (at c 3) (list "--call" entry) (at c 4)))
+
+;; An ACR MVC suite built alone from its own file, as a program without a module around it.
+(def- acr-solo ((env runner) (dir str) (opt str) (c acr-case)) -> mvc-plan
+  (let ((key (cat (at c 0) opt)))
+    (cons (list (mk-build-timeout env dir key (list "--acr" "--strict-types" opt "--file" (cat "tests/mvc/" (at c 0) ".aln")) (at c 4)))
+          (list (acr-test env dir key (at c 1) c)))))
+
+;; Entry functions of module name among cases, separated by spaces.
+(def- entries-of ((name str) (cases (list acr-case))) -> str
+  (cond ((null cases) "")
+        ((equal (at (car cases) 0) name) (cat (at (car cases) 1) " " (entries-of name (cdr cases))))
+        (t (entries-of name (cdr cases)))))
+
+;; Name of the function in a group that calls the entry function of a case.
+(def- group-entry ((c acr-case)) -> str (cat (at c 0) "-" (at c 1)))
+
+;; Stage the suites of cases as modules in root, and return the program that imports them and calls their entry functions.
+;; A copy is the unchanged text of the suite on the same lines, inside a module form.
+(def- group-source ((root str) (cases (list acr-case)) (all (list acr-case)) (seen (list str)) (imports str) (defs str)) -> str (!fs !fs-ro !try)
+  (if (null cases)
+    (cat imports defs)
+    (let* ((c (car cases)) (name (at c 0)) (old (not (null (member name seen))))
+           (_ (if old ""
+                (stage-source (sh/path-join root (cat name ".aln"))
+                  (cat "(module " name " (export " (entries-of name all) ") "
+                       (read-file (cat "tests/mvc/" name ".aln")) "\n)\n")))))
+      (group-source root (cdr cases) all (cons name seen)
+        (if old imports (cat imports "(import " name " :as " name ")\n"))
+        (cat defs "(def " (group-entry c) " () -> i64 (!io !actors !fs !fs-ro !exec !try) (" name "/" (at c 1) "))\n")))))
+
+;; ACR MVC suites built as the modules of one program. Names that the MVC macros generate are global, so two suites that
+;; define the same schema, controller or route table cannot be in one group; the compiler rejects that. Every group keeps
+;; the original 180-second build limit. The larger SaaS suite is built alone.
+(def- acr-group ((env runner) (dir str) (key str) (opt str) (cases (list acr-case))) -> mvc-plan (!fs !fs-ro !try)
+  (let* ((root (sh/path-join dir (cat "src-" key)))
+         (_ (if (sys-mkdir root) t (error (cat "Could not create temp dir: " root))))
+         (path (stage-source (sh/path-join root "group.aln") (group-source root cases cases nil "" ""))))
+    (cons (list (mk-build-timeout env dir key (list "--lib-dir" "tests/mvc" "--acr" "--strict-types" opt "--file" path)
+                    180))
+          (map-list (lambda ((c acr-case)) -> mvc-test (acr-test env dir key (group-entry c) c)) cases))))
 
 ;; Build parallel negative compile-error jobs (each staged in its own file path for zero race).
 (def- mk-neg-jobs ((env runner) (dir str) (cases (list negative)) (idx i64) (acc (list mvc-job))) -> (list mvc-job) (!fs !try)
@@ -286,7 +378,7 @@
     (let* ((x (car cases))
            (path (stage-source (sh/path-join dir (cat "neg_" (str idx) ".aln")) (at x 1)))
            (out (sh/path-join dir (cat "neg_" (str idx))))
-           (j (mk-alien-job env (at x 0) 'neg (at x 2) nil
+           (j (mk-alien-job env (at x 0) 'neg (at x 2)
                 (list "--caps" "none" "--strict-types" "--file" path "--out-elf" out))))
       (mk-neg-jobs env dir (cdr cases) (fx+ idx 1) (cons j acc)))))
 
@@ -297,7 +389,7 @@
     (reverse acc)
     (let* ((name (car libs))
            (obj (sh/path-join dir (cat name ".wasm")))
-           (j (mk-alien-job env (cat "wasm32-web " name ".aln") 'wasm obj nil
+           (j (mk-alien-job env (cat "wasm32-web " name ".aln") 'wasm obj
                 (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
                       "--file" (mp/locate "." (cat "lib/mvc/" name ".aln")) "--out-obj" obj))))
       (mk-wasm-jobs env dir (cdr libs) (cons j acc)))))
@@ -353,164 +445,320 @@
            (report-par-mvc (cdr results) failed (fx+ left-out 1)
              (print-skips (if (null lines) (list (cat "[SKIP] " label ": some checks did not run")) lines) "  " skips))))
         (t
-         (let ((failed1 (report label ok (vec rc out err) failed)))
+         (let ((failed1 (report (cat label " (" (str (at r 4)) " ms)") ok (vec rc out err) failed)))
            (report-par-mvc (cdr results) failed1 left-out (if ok (print-skips lines "  " skips) skips))))))))
 
-;; Build an AlienPic MVC platform job with its own isolated ALIEN_MVC_TEST_DIR subdirectory.
-(def- mk-ap-job ((env runner) (dir str) (sub str) (label str) (kind sym) (expect str) (flags (list str))) -> mvc-job !fs
+;; An AlienPic MVC platform program and its test with its own isolated ALIEN_MVC_TEST_DIR subdirectory.
+(def- ap-program ((env runner) (dir str) (sub str) (label str) (kind sym) (expect str) (flags (list str))) -> mvc-plan !fs
   (let* ((root (sh/path-join dir sub))
          (_ (if (sys-mkdir root) t (error (cat "Could not create temp dir: " root)))))
-    (mk-alien-job env label kind expect (list (cons "ALIEN_MVC_TEST_DIR" root)) flags)))
+    (cons (list (mk-build env dir sub flags))
+          (list (mk-test env dir sub (vec label kind expect) (list (cons "ALIEN_MVC_TEST_DIR" root)) (list "--call" "main") 180)))))
 
+;; The parts of tests/mvc/mvc_cli_test.aln, longest first. The test fails when their number is not the number it has.
+(def- cli-parts () -> (list str)
+  (list "core" "openapi-json" "openapi-ts" "openapi-aln" "openapi-collisions" "openapi-board" "openapi" "preview"))
 
-;; Build a typed parallel job for tests/mvc/mvc_cli_test.aln.
-(def- mk-cli-job ((env runner)) -> mvc-job
-  (vec (vec "mvc_cli_test" 'marker "AlienMVC CLI: all checks passed")
-       (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
-             "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln")
-       nil (at env 0) 905))
+;; Build the jobs for the parts of tests/mvc/mvc_cli_test.aln.
+(def- mk-cli-jobs ((env runner)) -> (list mvc-test)
+  (map-list (lambda ((part str)) -> mvc-test
+              (cons "" (vec (vec (cat "mvc_cli_test " part) 'marker (cat "AlienMVC CLI " part ": all checks passed"))
+                            (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
+                                  "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln" "--part" part (str (len (cli-parts))))
+                            (thread-vars env) (at env 0) 905)))
+    (cli-parts)))
 
 ;; Build the job for tests/mvc/<name>.aln, a static check that prints [SKIP] instead of its marker when it cannot use the
 ;; verifier. make test-mvc always builds build/alien-ir-verify, so here such a skip is a failure.
 (def- mk-ct-job ((env runner) (name str) (marker str)) -> mvc-job
   (vec (vec name 'marker marker)
        (list (at env 1) "-k" "2" "600" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" (cat "tests/mvc/" name ".aln"))
-       nil (at env 0) 605))
+       (thread-vars env) (at env 0) 605))
 
 ;; Build the job for the token text test, which starts its own compiler and verifier runs.
 (def- mk-token-job ((env runner)) -> mvc-job
   (vec (vec "mvc_token_mint_ct_test" 'line "MVC_TOKEN_MINT_CT_PASSED")
        (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
              "--lib-dir" "lib" "tests/mvc/mvc_token_mint_ct_test.aln")
-       nil (at env 0) 905))
+       (thread-vars env) (at env 0) 905))
 
-;; Build all parallelizable pure, negative, wasm32, universal, and ACR MVC jobs (full vs --fast).
-(def- build-mvc-par-jobs ((env runner) (dir str) (fast bool)) -> (list mvc-job) (!fs !try)
-  (let* ((pure-o2 (list
-                    (mk-suite-job env "mvc_p1a_test.aln" "-O2")
-                    (mk-suite-job env "mvc_core_test.aln" "-O2") (mk-suite-job env "mvc_state_rules_test.aln" "-O2")
-                    (mk-suite-job env "sync_http_test.aln" "-O2")
-                    (mk-gc-job env "sync_http_test.aln")
-                    (mk-suite-job env "mvc_guard_boundary_test.aln" "-O2") (mk-suite-job env "mvc_sync_cursor_boundary_test.aln" "-O2")
-                    (mk-suite-job env "mvc_w6_telemetry_pure_test.aln" "-O2")
-                    (mk-suite-job env "mvc_w6_transport_pure_test.aln" "-O2")
-                    (mk-suite-job env "mvc_w7_openapi_pure_test.aln" "-O2")
-                    (mk-suite-job env "mvc_w6_storage_pure_test.aln" "-O2")
-                    (mk-alien-job env "mvc_warehouse_os_test.aln -O2" 'ret42 "42" nil
-                      (list "-O2" "--file" "tests/mvc/mvc_warehouse_os_test.aln" "--run" "main"))
-                    (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O2")
-                    (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O2")
-                    (mk-suite-job env "mvc_domain_test.aln" "-O2")
-                    (mk-gc-job env "mvc_w8_admin_pure_test.aln")
-                    (mk-suite-job env "mvc_w8_live_pure_test.aln" "-O2")
-                    (mk-gc-job env "mvc_w8_live_pure_test.aln")
-                    (mk-suite-job env "mvc_w8_cbor_pure_test.aln" "-O2") (mk-suite-job env "mvc_w8_auth_pure_test.aln" "-O2")
-                    (mk-gc-job env "mvc_w8_cbor_pure_test.aln") (mk-gc-job env "mvc_w8_auth_pure_test.aln")
-                    (mk-alien-job env "privacy_r63_regress_test.aln -O2" 'ret42 "42" nil
-                      (list "-O2" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
-                    (mk-alien-job env "privacy_r63_regress_test.aln owner lookup errors -O2" 'ret42 "42" nil
-                      (list "-O2" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main-owner-lookups"))
-                    (mk-alien-job env "privacy_r63_regress_test.aln -O2 GC64K" 'ret42 "42" nil
-                      (list "-O2" "--gc-size" "65536" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))))
-         (pure-o1 (if fast nil
-                    (list
-                      (mk-suite-job env "mvc_p1a_test.aln" "-O1")
-                      (mk-suite-job env "mvc_core_test.aln" "-O1") (mk-suite-job env "mvc_state_rules_test.aln" "-O1")
-                      (mk-suite-job env "sync_http_test.aln" "-O1")
-                      (mk-suite-job env "mvc_guard_boundary_test.aln" "-O1") (mk-suite-job env "mvc_sync_cursor_boundary_test.aln" "-O1")
-                      (mk-suite-job env "mvc_w6_telemetry_pure_test.aln" "-O1")
-                      (mk-suite-job env "mvc_w6_transport_pure_test.aln" "-O1")
-                      (mk-suite-job env "mvc_w7_openapi_pure_test.aln" "-O1")
-                      (mk-suite-job env "mvc_w6_storage_pure_test.aln" "-O1")
-                      (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O1")
-                      (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O1")
-                      (mk-suite-job env "mvc_domain_test.aln" "-O1")
-                      (mk-suite-job env "mvc_w8_live_pure_test.aln" "-O1")
-                      (mk-suite-job env "mvc_w8_cbor_pure_test.aln" "-O1") (mk-suite-job env "mvc_w8_auth_pure_test.aln" "-O1")
-                      (mk-alien-job env "privacy_r63_regress_test.aln -O1" 'ret42 "42" nil
-                        (list "-O1" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
-                      (mk-alien-job env "privacy_r63_regress_test.aln -O1 GC64K" 'ret42 "42" nil
-                        (list "-O1" "--gc-size" "65536" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main")))))
-         (negs (mk-neg-jobs env dir (negative-cases) 0 nil))
-         (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "sync_http" "privacy" "openapi" "ext_core" "admin_core"
-                                                    "live_core" "live_diff" "auth_cbor" "auth_core" "auth_mfa_core" "auth_oidc") nil)
-                        (list (mk-alien-job env "wasm32-web privacy/policy.aln" 'wasm (sh/path-join dir "privacy_policy.wasm") nil
-                                (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
-                                      "--file" "lib/privacy/policy.aln" "--out-obj" (sh/path-join dir "privacy_policy.wasm"))))))
-         (acr-o2 (list
-                   (mk-acr-job env dir "mvc_p2a_test" "-O2" nil)
-                   (mk-acr-job env dir "sync_http_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_write_gate_acr_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_stream_test" "-O2" nil)
-                   (mk-alien-job env "mvc_stream_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=256)" 'ret42 "42"
-                     (list (cons "ALIEN_ACR_MAX_MBOX" "256"))
-                     (list "--acr" "--strict-types" "-O2" "--file" "tests/mvc/mvc_stream_test.aln" "--run" "main-mbox"))
-                   (mk-acr-job env dir "mvc_w6_telemetry_acr_test" "-O2" nil)
-                   (mk-alien-job env "mvc_w6_telemetry_acr_test main-cap64 --acr-coop -O1 (ALIEN_ACR_MAX_MBOX=64 W=1)" 'ret42 "42"
-                     (list (cons "ALIEN_ACR_MAX_MBOX" "64") (cons "ALIEN_ACR_WORKERS" "1"))
-                     (list "--acr" "--acr-coop" "--strict-types" "-O1" "--file" "tests/mvc/mvc_w6_telemetry_acr_test.aln" "--run" "main-cap64"))
-                   (mk-acr-job env dir "mvc_fullstack_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_universal_test" "-O2" nil)
-                   (mk-acr-job env dir "fuzz_mvc_adversarial_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w6_transport_acr_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w6_storage_mail_acr_test" "-O2" nil)
-                   (mk-acr-job env dir "fuzz_wave6_adversarial_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_p6_perf_test" "-O2" nil)
-                   (mk-acr-job-timeout env dir "mvc_w65_saas_test" "-O2"
-                    (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) 360)
-                   (mk-acr-job env dir "mvc_w7_openapi_acr_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w7_ext_acr_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O2" nil)
-                   (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w75_range_head_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w8_foundations_test" "-O2" nil)
-                   (mk-alien-job env "mvc_w8_foundations_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=64)" 'ret42 "42"
-                     (list (cons "ALIEN_ACR_MAX_MBOX" "64"))
-                     (list "--acr" "--strict-types" "-O2" "--file" "tests/mvc/mvc_w8_foundations_test.aln" "--run" "main-mbox"))
-                   (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w8_live_acr_test" "-O2" nil)
-                   (mk-alien-job env "examples/mvc/alienmvc_live.aln -O2" 'ret42 "42" nil
-                     (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_live.aln" "--run" "main"))
-                   (mk-acr-job env dir "mvc_w8_auth_acr_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w8_oidc_acr_test" "-O2" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
-                   (mk-acr-job env dir "mvc_w8_integrated_test" "-O2" nil)))
-         (acr-o1 (if fast nil
-                   (list
-                     (mk-acr-job env dir "mvc_fullstack_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_p6_perf_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w7_openapi_acr_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w7_ext_acr_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O1" nil)
-                     (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w75_range_head_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w8_foundations_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w8_live_acr_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w8_auth_acr_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w8_oidc_acr_test" "-O1" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
-                     (mk-acr-job env dir "mvc_w8_integrated_test" "-O1" nil))))
-         (ap-jobs (list
-                    (mk-ap-job env dir "ap-web" "alienpic/mvc/web_app" 'marker "[PASS] alienpic/mvc/web_app"
-                      (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/web_app.aln" "--run" "main"))
-                    (mk-ap-job env dir "ap-touch" "alienpic/mvc/touch_app" 'marker "[PASS] alienpic/mvc/touch_app"
-                      (list "--strict-types" "-O2" "--file" "examples/alienpic/mvc/touch_app.aln" "--run" "main"))
-                    (mk-ap-job env dir "ap-desk" "alienpic/mvc/desktop_app" 'marker "[PASS] alienpic/mvc/desktop_app"
-                      (list "--strict-types" "-O2" "--file" "examples/alienpic/mvc/desktop_app.aln" "--run" "main"))
-                    (mk-ap-job env dir "ap-os" "alienpic/mvc/alienos_app" 'marker "[PASS] alienpic/mvc/alienos_app"
-                      (list "-O2" "--file" "examples/alienpic/mvc/alienos_app.aln" "--run" "main"))
-                    (mk-ap-job env dir "ap-univ" "alienpic/mvc/test_universal_alienpic" 'ret42 "42"
-                      (list "-O2" "--lib-dir" "examples/alienpic" "--file" "examples/alienpic/mvc/test_universal_alienpic.aln" "--run" "main"))
-                    (mk-ap-job env dir "ap-live" "alienpic/mvc/run_live_sync" 'marker "[PASS] alienpic/mvc/run_live_sync"
-                      (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/run_live_sync.aln" "--run" "main"))
-                    (mk-ap-job env dir "ap-offline" "alienpic/mvc/run_offline_sync" 'marker "[PASS] alienpic/mvc/run_offline_sync"
-                      (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/run_offline_sync.aln" "--run" "main"))
-                    (mk-ap-job env dir "ap-priv" "alienpic/mvc/test_privacy_wh_ml" 'marker "ALL PRIVACY+WH+ML TESTS PASSED!"
-                      (list "--acr" "-O2" "--file" "examples/alienpic/mvc/test_privacy_wh_ml.aln" "--run" "main"))))
-         (cli-job (if fast nil (list (mk-cli-job env) (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED")
-                                      (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED")
-                                      (mk-token-job env)))))
-    ;; Schedule longest suites first (cli-job + acr-o2 + acr-o1 + ap-jobs + pure + neg + wasm) to minimize tail latency.
-    (append cli-job (append acr-o2 (append acr-o1 (append ap-jobs (append pure-o2 (append pure-o1 (append negs wasms)))))))))
+;; Join plans in order.
+(def- join-plans ((plans (list mvc-plan))) -> mvc-plan
+  (if (null plans) (cons nil nil)
+    (let ((rest (join-plans (cdr plans))))
+      (cons (append (car (car plans)) (car rest)) (append (cdr (car plans)) (cdr rest))))))
+
+;; Pure strict-typed suites, each with whether it also runs under a 64 KiB GC nursery at -O2.
+(def- pure-names () -> (list (pair str bool))
+  (list (cons "mvc_p1a_test.aln" nil) (cons "mvc_core_test.aln" nil) (cons "mvc_state_rules_test.aln" nil)
+        (cons "sync_http_test.aln" t) (cons "mvc_guard_boundary_test.aln" nil) (cons "mvc_sync_cursor_boundary_test.aln" nil)
+        (cons "mvc_w6_telemetry_pure_test.aln" nil) (cons "mvc_w6_transport_pure_test.aln" nil)
+        (cons "mvc_w7_openapi_pure_test.aln" nil) (cons "mvc_w6_storage_pure_test.aln" nil)
+        (cons "mvc_w6_mail_pure_test.aln" nil) (cons "mvc_w8_admin_pure_test.aln" t) (cons "mvc_domain_test.aln" nil)
+        (cons "mvc_w8_live_pure_test.aln" t) (cons "mvc_w8_cbor_pure_test.aln" t) (cons "mvc_w8_auth_pure_test.aln" t)))
+
+;; Pure suites at -O2 and, unless fast, at -O1.
+(def- pure-plan ((env runner) (dir str) (fast bool)) -> mvc-plan
+  (join-plans
+    (append
+      (list (privacy-suite env dir "-O2"
+              (list (cons "privacy_r63_regress_test.aln owner lookup errors -O2" (list "--call" "main-owner-lookups"))))
+            (suite env dir "warehouse-os" (list "-O2" "--file" "tests/mvc/mvc_warehouse_os_test.aln")
+              (list (cons "mvc_warehouse_os_test.aln -O2" (list "--call" "main")))))
+      (append
+        (map-list (lambda ((x (pair str bool))) -> mvc-plan (pure-suite env dir (car x) "-O2" (cdr x))) (pure-names))
+        (if fast nil
+          (cons (privacy-suite env dir "-O1" nil)
+            (map-list (lambda ((x (pair str bool))) -> mvc-plan (pure-suite env dir (car x) "-O1" nil)) (pure-names))))))))
+
+;; The ACR suites at -O2 with the longest tests.
+(def- acr-o2-long-plan ((env runner) (dir str)) -> mvc-plan (!fs !fs-ro !try)
+  (let ((loopback (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1"))))
+    (join-plans
+      (list
+        (acr-solo env dir "-O2" (acr-case-timeout dir "mvc_w65_saas_test" "-O2"
+          (append loopback (list (cons "ALIEN_MVC_PROD_SOURCE" (prod-source dir))
+                                 (cons "ALIEN_MVC_PROD_BINARY" (bin-path dir "saasprod")))) 360))
+        (acr-solo env dir "-O2" (acr-main dir "mvc_w8_auth_acr_test" "-O2" nil))
+        (acr-solo env dir "-O2" (acr-main dir "mvc_w7_ext_acr_test" "-O2" nil))
+        (acr-group env dir "acr-o2-admin" "-O2"
+          (acr-mains dir (list "fuzz_w7_mvc_adversarial_test" "mvc_w8_admin_acr_test") "-O2"))
+        ;; Keep foundations and auth apart so each retains headroom for its original combined compiler/runtime budget.
+        (acr-group env dir "acr-o2-foundations" "-O2"
+          (cons (vec "mvc_w8_foundations_test" "main-mbox" "mvc_w8_foundations_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=64)"
+                     (list (cons "ALIEN_ACR_MAX_MBOX" "64")) 180)
+                (acr-mains dir (list "mvc_w8_foundations_test") "-O2")))
+        (acr-solo env dir "-O2" (acr-main dir "mvc_w8_live_acr_test" "-O2" nil))))))
+
+;; The other groups of ACR suites at -O2.
+(def- acr-o2-plan ((env runner) (dir str)) -> mvc-plan (!fs !fs-ro !try)
+  (join-plans
+    (list
+      (acr-group env dir "acr-o2-data" "-O2"
+        (cons (vec "mvc_stream_test" "main-mbox" "mvc_stream_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=256)"
+                   (list (cons "ALIEN_ACR_MAX_MBOX" "256")) 180)
+              (acr-mains dir (list "mvc_p2a_test" "sync_http_test" "mvc_write_gate_acr_test" "mvc_stream_test" "mvc_w6_telemetry_acr_test"
+                                   "mvc_fullstack_test" "mvc_universal_test" "fuzz_mvc_adversarial_test" "mvc_p6_perf_test"
+                                   "mvc_cache_repo_acr_test") "-O2")))
+      (acr-solo env dir "-O2" (acr-main dir "mvc_w8_integrated_test" "-O2" nil))
+      (acr-solo env dir "-O2"
+        (acr-main dir "mvc_w8_oidc_acr_test" "-O2" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1"))))
+      (acr-group env dir "acr-o2-net" "-O2"
+        (acr-mains dir (list "mvc_w6_transport_acr_test" "mvc_w6_storage_mail_acr_test" "fuzz_wave6_adversarial_test"
+                             "mvc_w75_range_head_test") "-O2")))))
+
+;; ACR programs that are built alone: an example, an application without a module around it, and the coop runtime.
+(def- acr-rest-plan ((env runner) (dir str)) -> mvc-plan (!fs !fs-ro !try)
+  (join-plans
+    (list
+      (suite env dir "example-live" (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_live.aln")
+        (list (cons "examples/mvc/alienmvc_live.aln -O2" (list "--call" "main"))))
+      (acr-solo env dir "-O2" (acr-main dir "mvc_w7_openapi_acr_test" "-O2" nil))
+      (acr-coop env dir))))
+
+;; The telemetry suite on the cooperative ACR runtime at -O1 with one worker and small mailboxes.
+(def- acr-coop ((env runner) (dir str)) -> mvc-plan
+  (cons (list (mk-build env dir "telemetry-coop"
+                (list "--acr" "--acr-coop" "--strict-types" "-O1" "--file" "tests/mvc/mvc_w6_telemetry_acr_test.aln")))
+        (list (mk-test env dir "telemetry-coop"
+                (vec "mvc_w6_telemetry_acr_test main-cap64 --acr-coop -O1 (ALIEN_ACR_MAX_MBOX=64 W=1)" 'ret42 "42")
+                (list (cons "ALIEN_ACR_MAX_MBOX" "64") (cons "ALIEN_ACR_WORKERS" "1")) (list "--call" "main-cap64") 180))))
+
+;; ACR suites at -O1. The suites that acr-solo builds are whole programs without a module around them, like an application.
+(def- acr-o1-plan ((env runner) (dir str)) -> mvc-plan (!fs !fs-ro !try)
+  (join-plans
+    (list
+      (acr-solo env dir "-O1" (acr-main dir "mvc_w8_live_acr_test" "-O1" nil))
+      (acr-solo env dir "-O1" (acr-main dir "mvc_w7_ext_acr_test" "-O1" nil))
+      (acr-solo env dir "-O1" (acr-main dir "mvc_w8_integrated_test" "-O1" nil))
+      (acr-solo env dir "-O1" (acr-main dir "mvc_w7_openapi_acr_test" "-O1" nil))
+      (acr-group env dir "acr-o1-auth" "-O1" (acr-mains dir (list "mvc_w8_foundations_test" "mvc_w8_auth_acr_test") "-O1"))
+      (acr-group env dir "acr-o1-admin" "-O1" (acr-mains dir (list "mvc_w8_admin_acr_test" "fuzz_w7_mvc_adversarial_test") "-O1"))
+      (acr-group env dir "acr-o1-data" "-O1"
+        (cons (acr-main dir "mvc_w8_oidc_acr_test" "-O1" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
+              (acr-mains dir (list "mvc_fullstack_test" "mvc_p6_perf_test" "mvc_cache_repo_acr_test" "mvc_w75_range_head_test") "-O1"))))))
+
+;; The AlienPic programs of every platform.
+(def- ap-plan ((env runner) (dir str)) -> mvc-plan !fs
+  (join-plans
+    (list
+      (ap-program env dir "ap-priv" "alienpic/mvc/test_privacy_wh_ml" 'marker "ALL PRIVACY+WH+ML TESTS PASSED!"
+        (list "--acr" "-O2" "--file" "examples/alienpic/mvc/test_privacy_wh_ml.aln"))
+      (ap-program env dir "ap-univ" "alienpic/mvc/test_universal_alienpic" 'ret42 "42"
+        (list "-O2" "--lib-dir" "examples/alienpic" "--file" "examples/alienpic/mvc/test_universal_alienpic.aln"))
+      (ap-program env dir "ap-os" "alienpic/mvc/alienos_app" 'marker "[PASS] alienpic/mvc/alienos_app"
+        (list "-O2" "--file" "examples/alienpic/mvc/alienos_app.aln"))
+      (ap-program env dir "ap-desk" "alienpic/mvc/desktop_app" 'marker "[PASS] alienpic/mvc/desktop_app"
+        (list "--strict-types" "-O2" "--file" "examples/alienpic/mvc/desktop_app.aln"))
+      (ap-program env dir "ap-live" "alienpic/mvc/run_live_sync" 'marker "[PASS] alienpic/mvc/run_live_sync"
+        (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/run_live_sync.aln"))
+      (ap-program env dir "ap-web" "alienpic/mvc/web_app" 'marker "[PASS] alienpic/mvc/web_app"
+        (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/web_app.aln"))
+      (ap-program env dir "ap-offline" "alienpic/mvc/run_offline_sync" 'marker "[PASS] alienpic/mvc/run_offline_sync"
+        (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/run_offline_sync.aln"))
+      (ap-program env dir "ap-touch" "alienpic/mvc/touch_app" 'marker "[PASS] alienpic/mvc/touch_app"
+        (list "--strict-types" "-O2" "--file" "examples/alienpic/mvc/touch_app.aln")))))
+
+;; The exact source that the production scaffold emits. It is private to this run and never reused across runs.
+(def- prod-source ((dir str)) -> str (sh/path-join dir "production/saasprod/app.aln"))
+
+;; Generate and build the production fixture before running the SaaS suite, not inside its runtime timeout. The suite
+;; generates its own copy, checks source identity before reuse, and still exercises the same binary and all failure modes.
+(def- prod-build ((env runner) (dir str)) -> mvc-job (!io !fs !exec !try)
+  (let* ((root (sh/path-join dir "production"))
+         (_ (if (sys-mkdir root) t (error (cat "Could not create temp dir: " root))))
+         (r (timed env nil (list (sh/path-join (at env 0) "build/alien-mvc") "new" "saasprod" "--prod" "--dir" root))))
+    (if (not (fx= (at r 0) 0)) (error (cat "production fixture generation failed: " (at r 1) (at r 2))) nil)
+    (mk-build env dir "saasprod" (list "--acr" "--strict-types" "-O2" "--file" (prod-source dir)))))
+
+;; The programs of the integration suites that run one after the other at the end.
+(def- serial-builds ((env runner) (dir str) (a64 bool)) -> (list mvc-job)
+  (append
+    (list (mk-build-timeout env dir "saas" (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_saas.aln") 360)
+          (mk-build env dir "board" (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_board.aln"))
+          (mk-build env dir "w7-gc-decode" (list "--caps" "none" "--strict-types" "-O2" "--file" "tests/mvc/mvc_w7_gc_decode_test.aln")))
+    (if a64
+      (list (mk-build env dir "a64" (list "-O2" "--target" "aarch64-linux" "--file" "tests/mvc/privacy_r63_regress_test.aln")))
+      nil)))
+
+;; Jobs that only check what the compiler does with a source: rejected fixtures and wasm32-web portability.
+(def- compile-checks ((env runner) (dir str)) -> (list mvc-job) (!fs !fs-ro !try)
+  (append (mk-neg-jobs env dir (negative-cases) 0 nil)
+    (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "sync_http" "privacy" "openapi" "ext_core" "admin_core"
+                                        "live_core" "live_diff" "auth_cbor" "auth_core" "auth_mfa_core" "auth_oidc") nil)
+      (let ((obj (sh/path-join dir "privacy_policy.wasm")))
+        (list (mk-alien-job env "wasm32-web privacy/policy.aln" 'wasm obj
+                (list "--target" "wasm32-web" "--caps" "none" "--strict-types" "--file" "lib/privacy/policy.aln" "--out-obj" obj)))))))
+
+;; Every program, compile check and test (full vs --fast). Within each of the two compile pools, long jobs start early to
+;; minimize tail latency. compile-plan limits the number of memory-heavy ACR builds independently of the other jobs.
+(def- build-plan ((env runner) (dir str) (fast bool) (a64 bool)) -> mvc-plan (!io !exec !fs !fs-ro !try)
+  (let ((tools (if fast nil
+                 (append (mk-cli-jobs env) (list (cons "" (mk-token-job env)) (cons "" (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED"))
+                      (cons "" (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED")))))))
+    (join-plans
+      (append
+        (list (cons (list (prod-build env dir)) nil) (acr-o2-long-plan env dir) (cons nil tools) (pure-plan env dir fast) (acr-o2-plan env dir)
+              (cons (compile-checks env dir) nil) (cons (serial-builds env dir a64) nil) (acr-rest-plan env dir) (ap-plan env dir))
+        (if fast nil (list (acr-o1-plan env dir)))))))
+
+;; Number of jobs that are builds, added to n.
+(def- count-builds ((jobs (list mvc-job)) (n i64)) -> i64
+  (if (null jobs) n (count-builds (cdr jobs) (if (eq (at (at (car jobs) 0) 1) 'build) (fx+ n 1) n))))
+
+;; ACR builds use much more memory than pure suites or compile checks. Start at most two while the other pool runs.
+;; The first six include the SaaS suite and its fixture. Once those and the other pool finish, lend a third slot to the remaining ACR
+;; builds, instead of leaving the other CPUs idle. One monitored coordinator owns that pool; the total never exceeds jobs.
+(data CompileEvent (Compiled (results (list mvc-res))) (CompileSlots (jobs i64)))
+
+(def- acr-build-p ((job mvc-job)) -> bool
+  (and (eq (at (at job 0) 1) 'build) (not (null (member "--acr" (at job 1))))))
+
+(def- compile-jobs ((specs (list mvc-job)) (acr bool)) -> (list mvc-job)
+  (if (null specs) nil
+    (let ((rest (compile-jobs (cdr specs) acr)))
+      (if (equal (acr-build-p (car specs)) acr) (cons (car specs) rest) rest))))
+
+;; A prefix of at most n builds, and the remainder, without changing their order.
+(def- first-builds ((n i64) (specs (list mvc-job))) -> (list mvc-job)
+  (if (or (fx= n 0) (null specs)) nil (cons (car specs) (first-builds (fx- n 1) (cdr specs)))))
+
+;; Builds after the first n.
+(def- later-builds ((n i64) (specs (list mvc-job))) -> (list mvc-job)
+  (if (or (fx= n 0) (null specs)) specs (later-builds (fx- n 1) (cdr specs))))
+
+;; Keep every early result, including failures, before borrowing slots for the remaining builds.
+(def- compile-acr ((parent (pid CompileEvent)) (jobs i64) (specs (list mvc-job))) -> bool (!io !fs-ro !exec !actors !try)
+  (let* ((early (sh/run-parallel jobs (first-builds 6 specs)))
+         (slots (recv-match ((CompileSlots n) n)))
+         (late (sh/run-parallel slots (later-builds 6 specs))))
+    (send parent (Compiled (append early late))) t))
+
+(def- compile-plan ((jobs i64) (specs (list mvc-job))) -> (list mvc-res) (!io !fs-ro !exec !actors !try)
+  (if (fx= jobs 1) (sh/run-parallel jobs specs)
+    (let* ((acr-jobs (if (fx> jobs 3) 2 1))
+           (worker (spawn compile-acr (list (self) acr-jobs (compile-jobs specs t))))
+           (_ (monitor worker))
+           (other (sh/run-parallel (fx- jobs acr-jobs) (compile-jobs specs nil)))
+           (_slots (send worker (CompileSlots (if (fx> jobs 3) 3 jobs))))
+           (acr (recv-match
+                  ((Compiled rs) rs)
+                  ((list 'down who why) :when (equal who worker)
+                   (error (cat "ACR build coordinator failed: " (str why))))))
+           (_down (recv-match ((list 'down who _) :when (equal who worker) t))))
+      (append acr other))))
+
+;; Fairness and real-clock deadline checks run one at a time, without concurrent compilers or other tests.
+(def- timed-test-p ((test mvc-test)) -> bool
+  (let ((label (at (at (cdr test) 0) 0)))
+    (or (s/starts-with label "mvc_w8_live_acr_test") (s/starts-with label "mvc_w8_oidc_acr_test")
+        (s/starts-with label "mvc_w8_foundations_test") (s/starts-with label "mvc_w65_saas_test"))))
+
+;; Elapsed time of one build, including compiler startup.
+(def- build-ms ((results (list mvc-res)) (key str)) -> i64
+  (cond ((null results) 0)
+        ((equal (at (at (car results) 0) 0) key) (at (car results) 4))
+        (t (build-ms (cdr results) key))))
+
+;; Preserve each native check's combined compiler/runtime budget. Charge its shared build conservatively in full.
+;; SaaS also needs the production fixture: the two compile concurrently at four jobs, and sequentially below four.
+;; Script drivers have no staged build; their existing timeout still covers both launcher compilation and execution.
+(def- runtime-job ((test mvc-test) (results (list mvc-res)) (jobs i64)) -> mvc-job
+  (let* ((job (cdr test))
+         (meta (at job 0)))
+    (if (equal (car test) "")
+      job
+      (let* ((suite-ms (build-ms results (car test)))
+             (prod-ms (if (s/starts-with (at meta 0) "mvc_w65_saas_test") (build-ms results "saasprod") 0))
+             (ms
+               (cond
+                 ((fx< jobs 4) (fx+ suite-ms prod-ms))
+                 ((fx> suite-ms prod-ms) suite-ms)
+                 (t prod-ms)))
+             (secs (fx- (fx- (at job 4) 5) (fx/ (fx+ ms 999) 1000)))
+             (argv (at job 1)))
+        (if (fx<= secs 0)
+          (vec meta (list "/bin/sh" "-c" "echo 'MVC compilation exhausted its original test budget' >&2; exit 124")
+               (at job 2) (at job 3) 5)
+          (vec meta (append (list (at argv 0) "-k" "2" (str secs)) (cdr (cdr (cdr (cdr argv)))))
+               (at job 2) (at job 3) (fx+ secs 5)))))))
+
+;; Runtime jobs of the parallel or serial tier, with the original dependency budget charged before dispatch.
+(def- runtime-jobs ((tests (list mvc-test)) (serial bool) (results (list mvc-res)) (jobs i64)) -> (list mvc-job)
+  (if (null tests) nil
+    (let ((rest (runtime-jobs (cdr tests) serial results jobs)))
+      (if (equal (timed-test-p (car tests)) serial) (cons (runtime-job (car tests) results jobs) rest) rest))))
+
+;; Split the results of the first pool: the builds by key, and those of the compile checks in order.
+(def- split-results ((results (list mvc-res)) (built build-map) (checks (list mvc-res))) -> (pair build-map (list mvc-res)) !io
+  (if (null results)
+    (cons built (reverse checks))
+    (let* ((r (car results)) (meta (at r 0)))
+      (if (eq (at meta 1) 'build)
+        (progn
+          (print (cat (if (fx= (at r 1) 0) "[BUILD] " "[BUILD FAILED] ") (at meta 0) " (" (str (at r 4)) " ms)"))
+          (split-results (cdr results) (put built (at meta 0) (vec (at r 1) (at r 2) (at r 3))) checks))
+        (split-results (cdr results) built (cons r checks))))))
+
+;; A failed production fixture build belongs to the SaaS suite; otherwise each test depends on its own program's build.
+(def- test-build-key ((test mvc-test) (built build-map)) -> str
+  (let ((key (car test)) (prod (get built "saasprod")) (label (at (at (cdr test) 0) 0)))
+    (if (and (s/starts-with label "mvc_w65_saas_test") (or (null prod) (not (fx= (at prod 0) 0)))) "saasprod" key)))
+
+;; The tests whose program was built (or that need none) when ok, and the others when not.
+(def- tests-with ((tests (list mvc-test)) (built build-map) (ok bool)) -> (list mvc-test)
+  (if (null tests) nil
+    (let* ((b (get built (test-build-key (car tests) built))) (ready (or (equal (car (car tests)) "") (and (not (null b)) (fx= (at b 0) 0))))
+           (rest (tests-with (cdr tests) built ok)))
+      (if (equal ready ok) (cons (car tests) rest) rest))))
+
+;; Fail each test whose program was not built. The output of a build is printed once, with its first test.
+(def- report-unbuilt ((tests (list mvc-test)) (built build-map) (seen (list str)) (failed i64)) -> i64 !io
+  (if (null tests) failed
+    (let* ((key (test-build-key (car tests) built)) (b (get built key)) (rc (if (null b) 1 (at b 0)))
+           (why (cat "build " key " failed\n"))
+           ((r command-result) (if (or (null b) (not (null (member key seen)))) (vec rc "" why) (vec rc (cat why (at b 1)) (at b 2)))))
+      (report-unbuilt (cdr tests) built (cons key seen) (report (at (at (cdr (car tests)) 0) 0) nil r failed)))))
 
 ;; Parse optional --fast, --full, --jobs N / -j N flags for run_mvc_tests.aln.
 (def- parse-mvc-flags ((args (list str)) (jobs i64) (fast bool)) -> (tuple i64 bool str)
@@ -527,23 +775,39 @@
            (parse-mvc-flags (cddr args) n fast)))))
     (t (vec jobs fast (cat "unknown argument: " (car args))))))
 
+;; Threads of one compiler when jobs of them run at once: a share of the CPUs, at least 1, and never more than an inherited
+;; ALIEN_POOL_MAX_WORKERS. The output does not depend on it. More threads than CPUs cost time and twice the memory.
+(def- build-threads ((jobs i64)) -> i64 (!fs-ro !exec)
+  (let* ((share (fx/ (sh/nproc) jobs)) (n (if (fx< share 1) 1 share))
+         (raw (sh/getenv "ALIEN_POOL_MAX_WORKERS")) (cap (if (null raw) nil (s/parse-uint raw))))
+    (if (or (null cap) (fx< cap 1) (fx> cap n)) n cap)))
+
 ;; Run all AlienMVC suites with parallel sh/run-parallel dispatch and deterministic summary reporting.
 (def- run-tests ((env runner) (find str) (jobs i64) (fast bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "alien-mvc"
     (lambda ((dir str)) -> i64
       (let* ((start (sys-time-ns))
-             (par-jobs (build-mvc-par-jobs env dir fast))
-             (_ (print (cat "AlienMVC: running " (str (len par-jobs)) " parallel jobs + 5 serial integration suites (jobs="
-                            (str jobs) (if fast ", --fast" ", --full") ")")))
-             (par (report-par-mvc (sh/run-parallel jobs par-jobs) 0 0 0))
-             (f1 (run-smoke env dir find (at par 0)))
-             (f2 (run-board env dir f1))
-             (f3 (run-saas env dir f2))
-             (f4 (run-w7-gc-decode env dir f3))
              (qemu (if fast nil (sh/find-qemu-aarch64)))
-             (failed (if fast f4 (run-suite-a64 env dir qemu "privacy_r63_regress_test.aln" f4)))
+             (plan (build-plan env dir fast (not (null qemu)))) (tests (cdr plan)) (builds (count-builds (car plan) 0))
+             (par-n (fx+ (fx- (len (car plan)) builds) (len tests)))
+             (_ (print (cat "AlienMVC: running " (str par-n) " checks on " (str builds) " builds + 5 serial integration suites (jobs="
+                            (str jobs) (if fast ", --fast" ", --full") ")")))
+             (build-results (compile-plan jobs (car plan)))
+             (compiled (split-results build-results (map) nil))
+             (built (car compiled))
+             (par0 (report-par-mvc (cdr compiled) 0 0 0))
+             (f0 (report-unbuilt (tests-with tests built nil) built nil (at par0 0)))
+             (ready (tests-with tests built t))
+             (parallel (report-par-mvc (sh/run-parallel jobs (runtime-jobs ready nil build-results jobs)) f0 (at par0 1) (at par0 2)))
+             (par (report-par-mvc (sh/run-parallel 1 (runtime-jobs ready t build-results jobs))
+                    (at parallel 0) (at parallel 1) (at parallel 2)))
+             (f1 (run-smoke env dir find (at par 0)))
+             (f2 (run-board env dir built f1))
+             (f3 (run-saas env dir built f2))
+             (f4 (run-w7-gc-decode env dir built f3))
+             (failed (if fast f4 (run-suite-a64 env dir built qemu "privacy_r63_regress_test.aln" f4)))
              (serial-n (fx+ 5 (if (null qemu) 0 1)))
-             (total (fx- (fx+ (len par-jobs) serial-n) (at par 1)))
+             (total (fx- (fx+ par-n serial-n) (at par 1)))
              (skips (fx+ (at par 2) (if (and (not fast) (null qemu)) 1 0)))
              (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed, " (str skips) " skipped"
@@ -578,4 +842,4 @@
                  (sh/exec-p "build/alien-run") (sh/exec-p "build/alien-mvc")))
        (print-err "[FAIL] AlienMVC: build/alien, build/alien-compiler, build/alien-link, build/alien-run and build/alien-mvc are required") 1)
       ((or (fx> missing 0) (null timeout) (null find)) 1)
-      (t (run-tests (vec root timeout) find jobs fast)))))
+      (t (run-tests (vec root timeout (str (build-threads jobs))) find jobs fast)))))
