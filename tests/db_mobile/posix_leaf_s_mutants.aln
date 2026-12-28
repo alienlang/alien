@@ -3,660 +3,585 @@
   (export h-leaf-mutants h-c-mutants n-leaf-mutants n-c-mutants f-leaf-mutants f-c-mutants io-leaf-mutants
           pick-mutants pick-c-mutants path-mutants path-c-mutants flow-leaf-mutants flow-c-mutants
           file-leaf-mutants file-c-mutants)
+  ;; Check every literal in a concatenated replacement, including the proper-list tail.
+  (def- mutant-strings ((xs any)) -> bool
+    (cond ((null xs) t) ((not (pairp xs)) nil)
+          (t (and (stringp (car xs)) (mutant-strings (cdr xs))))))
+
+  ;; A replacement is a literal string or a nonempty concatenation of literal strings, never arbitrary code.
+  (def- mutant-text ((x any)) -> bool
+    (or (stringp x) (and (pairp x) (eq (car x) 'cat) (pairp (cdr x)) (mutant-strings (cdr x)))))
+
+  ;; Check whether a mutant label already appeared in the current table.
+  (def- label-seen? ((lbl str) (seen any)) -> bool
+    (cond ((null seen) nil)
+          ((equal lbl (car seen)) t)
+          (t (label-seen? lbl (cdr seen)))))
+
+  ;; Expand a flat table in one pass; every row keeps its label, unique fragment, replacement and exact first failure.
+  ;; Reject improper, duplicate-label or non-four-item rows before generating the unchanged runtime list of vectors.
+  (def- mutant-rows ((rows any) (seen any) (acc any)) -> any
+    (cond
+      ((null rows) (reverse acc))
+      ((not (pairp rows)) (error "mutant-table: expected a proper list of rows"))
+      (t
+       (let ((r (car rows)))
+         (cond
+           ((not (and (pairp r) (pairp (cdr r)) (pairp (cddr r)) (pairp (cdr (cddr r)))
+                      (null (cddr (cddr r))) (stringp (car r)) (stringp (cadr r))
+                      (mutant-text (nth 2 r)) (stringp (nth 3 r))))
+            (error (cat "mutant-table: expected (label fragment replacement failure) "
+                        "with literal strings")))
+           ((label-seen? (car r) seen)
+            (error (cat "mutant-table: duplicate label " (car r))))
+           (t
+            (mutant-rows (cdr rows) (cons (car r) seen) (cons (cons 'vec r) acc))))))))
+
+  ;; Table expansion is flat, not one nested macro invocation per mutant; runtime evaluation remains in row order.
+  (defmacro mutant-table (&rest rows)
+    (if (null rows)
+      (error "mutant-table: expected at least one row")
+      (cons 'list (mutant-rows rows nil nil))))
+
   ;; Wave 13H leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
   ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
   (def h-leaf-mutants () -> (list (vec any))
-    (list (vec "manifest.0 generation 1 counts as use" "(u>= (load-u64 cls 864) 2)" "(u>= (load-u64 cls 864) 1)"
-               "w13h ed_verdict case 455 got 5 want 6")
-          (vec "manifest.1 validity ignored" "(or (!= (at cls 888) 0)" "(or (!= (at cls 888) 9)"
-               "w13h ed_verdict case 0 got 5 want 6")
-          (vec "a 36-byte log counts as use" "(> lsz 36)" "(>= lsz 36)" "w13h ed_verdict case 790 got 5 want 6")
-          (vec "a bare 100-byte header counts as use" "(!= lsz 100)" "(!= lsz 99)"
-               "w13h ed_verdict case 862 got 6 want 5")
-          (vec "size evidence without a scan" "(!= scan 0)" "(= scan 0)" "w13h ed_verdict case 538 got 5 want 6")
-          (vec "size evidence from a non-regular log" "(and (= lk 2) (> lsz 36)" "(and (> lk 0) (> lsz 36)"
-               "w13h ed_verdict bytes case 820 got 0 want 1")
-          (vec "a non-regular log reads readable" "(= lk 1) (= lk 3)" "(= lk 9) (= lk 3)"
-               "w13h ed_verdict case 460 got 6 want 2")
-          (vec "a log stat error reads readable" "(= lk 1) (= lk 3)" "(= lk 1) (= lk 9)"
-               "w13h ed_verdict case 472 got 6 want 2")
-          (vec "the caller's unreadable flag ignored" "(!= unr 0)" "(< unr 0)" "w13h ed_verdict case 1 got 6 want 2")
-          (vec "destroying_unreadable ignored" "(at cls 22)" "(at cls 21)" "w13h ed_verdict case 0 got 2 want 6")
-          (vec "created_unreadable ignored" "(at cls 284)" "(at cls 285)" "w13h ed_verdict case 0 got 2 want 6")
-          (vec "stable_unreadable ignored" "(at cls 569)" "(at cls 570)" "w13h ed_verdict case 0 got 2 want 6")
-          (vec "slot0_unreadable ignored" "(at cls 858)" "(at cls 859)" "w13h ed_verdict case 0 got 2 want 6")
-          (vec "slot1_unreadable ignored" "(at cls 889)" "(at cls 890)" "w13h ed_verdict case 0 got 2 want 6")
-          (vec "record mode and class unchecked" "(= (load-u16 cls 288) (load-u16 cls 576))"
-               "(= (load-u16 cls 288) (load-u16 cls 288))" "w13h ed_verdict case 52 got 3 want 5")
-          (vec "record heap budget unchecked" "(= (load-u64 cls 296) (load-u64 cls 584))"
-               "(= (load-u64 cls 296) (load-u64 cls 296))" "w13h ed_verdict case 60 got 3 want 5")
-          (vec "UNSTABLE despite evidence of use" "((and (!= hc 0) (= ev 0)) (return 4))" "((!= hc 0) (return 4))"
-               "w13h ed_verdict case 18 got 4 want 5")
-          (vec "evidence alone reads as garbage" "((or (!= hc 0) (!= hs 0) (!= ev 0)) (return 5))"
-               "((or (!= hc 0) (!= hs 0)) (return 5))" "w13h ed_verdict case 2 got 6 want 5")
-          (vec "garbage reads as corrupt" "(t (return 6))" "(t (return 5))" "w13h ed_verdict case 0 got 5 want 6")
-          (vec "evidence lands on slot0_valid" "(put! cls 856 1)" "(put! cls 857 1)"
-               "w13h ed_verdict case 456 got 6 want 5")
-          (vec "a 943-byte row accepted" "(< (len cls) 944)" "(< (len cls) 943)"
-               "w13h ed_verdict short case 0 got 5 want 2")
-          (vec "lk 4 accepted" "(> lk 3)) (return 2))" "(> lk 4)) (return 2))"
-               "w13h ed_verdict case 478 got 6 want 2")))
+    (mutant-table
+      ("manifest.0 generation 1 counts as use" "(u>= (load-u64 cls 864) 2)" "(u>= (load-u64 cls 864) 1)"
+       "w13h ed_verdict case 455 got 5 want 6")
+      ("manifest.1 validity ignored" "(or (!= (at cls 888) 0)" "(or (!= (at cls 888) 9)"
+       "w13h ed_verdict case 0 got 5 want 6")
+      ("a 36-byte log counts as use" "(> lsz 36)" "(>= lsz 36)" "w13h ed_verdict case 790 got 5 want 6")
+      ("a bare 100-byte header counts as use" "(!= lsz 100)" "(!= lsz 99)" "w13h ed_verdict case 862 got 6 want 5")
+      ("size evidence without a scan" "(!= scan 0)" "(= scan 0)" "w13h ed_verdict case 538 got 5 want 6")
+      ("size evidence from a non-regular log" "(and (= lk 2) (> lsz 36)" "(and (> lk 0) (> lsz 36)"
+       "w13h ed_verdict bytes case 820 got 0 want 1")
+      ("a non-regular log reads readable" "(= lk 1) (= lk 3)" "(= lk 9) (= lk 3)"
+       "w13h ed_verdict case 460 got 6 want 2")
+      ("a log stat error reads readable" "(= lk 1) (= lk 3)" "(= lk 1) (= lk 9)"
+       "w13h ed_verdict case 472 got 6 want 2")
+      ("the caller's unreadable flag ignored" "(!= unr 0)" "(< unr 0)" "w13h ed_verdict case 1 got 6 want 2")
+      ("destroying_unreadable ignored" "(at cls 22)" "(at cls 21)" "w13h ed_verdict case 0 got 2 want 6")
+      ("created_unreadable ignored" "(at cls 284)" "(at cls 285)" "w13h ed_verdict case 0 got 2 want 6")
+      ("stable_unreadable ignored" "(at cls 569)" "(at cls 570)" "w13h ed_verdict case 0 got 2 want 6")
+      ("slot0_unreadable ignored" "(at cls 858)" "(at cls 859)" "w13h ed_verdict case 0 got 2 want 6")
+      ("slot1_unreadable ignored" "(at cls 889)" "(at cls 890)" "w13h ed_verdict case 0 got 2 want 6")
+      ("record mode and class unchecked" "(= (load-u16 cls 288) (load-u16 cls 576))"
+       "(= (load-u16 cls 288) (load-u16 cls 288))" "w13h ed_verdict case 52 got 3 want 5")
+      ("record heap budget unchecked" "(= (load-u64 cls 296) (load-u64 cls 584))"
+       "(= (load-u64 cls 296) (load-u64 cls 296))" "w13h ed_verdict case 60 got 3 want 5")
+      ("UNSTABLE despite evidence of use" "((and (!= hc 0) (= ev 0)) (return 4))" "((!= hc 0) (return 4))"
+       "w13h ed_verdict case 18 got 4 want 5")
+      ("evidence alone reads as garbage" "((or (!= hc 0) (!= hs 0) (!= ev 0)) (return 5))"
+       "((or (!= hc 0) (!= hs 0)) (return 5))" "w13h ed_verdict case 2 got 6 want 5")
+      ("garbage reads as corrupt" "(t (return 6))" "(t (return 5))" "w13h ed_verdict case 0 got 5 want 6")
+      ("evidence lands on slot0_valid" "(put! cls 856 1)" "(put! cls 857 1)"
+       "w13h ed_verdict case 456 got 6 want 5")
+      ("a 943-byte row accepted" "(< (len cls) 944)" "(< (len cls) 943)"
+       "w13h ed_verdict short case 0 got 5 want 2")
+      ("lk 4 accepted" "(> lk 3)) (return 2))" "(> lk 4)) (return 2))" "w13h ed_verdict case 478 got 6 want 2")))
   ;; Wave 13H adapter mutants: label, unique fragment, replacement and exact first whitebox failure code.
   (def h-c-mutants () -> (list (vec any))
-    (list (vec "open drops the different-boot .write-failed flag" "&h->had_diff_boot_wf" "&(bool){false}" "593")
-          (vec "a non-regular log-1.adml reads readable" "(S_ISREG(lst.st_mode) ? 2 : 1)"
-               "(S_ISREG(lst.st_mode) ? 2 : 0)" "514")
-          (vec "a log-1.adml stat error reads absent" "(lr == -1 && errno != ENOENT) ? 3 : 0"
-               "(lr == -1 && errno != ENOENT) ? 0 : 0" "519")
-          (vec "the 100-byte log header is never read" "if (lk == 2 && lsz == ADM_ADME_LOG_HEADER_BYTES)"
-               "if (lk == 2 && lsz == 99)" "511")
-          (vec "an unreadable log header reads readable" "        if (rs == READ_UNREADABLE) unr = true;"
-               "        if (rs == READ_UNREADABLE) unr = false;" "517")
-          (vec "the engine-file scan inverted" "(scan && walk_dir_entries(ed_fd, true, ev_use_visit"
-               "(!scan && walk_dir_entries(ed_fd, true, ev_use_visit" "515")
-          (vec "the verdict never sees the scan" "lk, lsz, scan, unr);" "lk, lsz, 0, unr);" "512")
-          (vec "the verdict never sees unreadable" "lk, lsz, scan, unr);" "lk, lsz, scan, false);" "510")
-          (vec "the log size reads as 0" "int64_t lsz = (lr == 0) ? (int64_t)lst.st_size : 0;" "int64_t lsz = 0;" "511")
-          (vec "the log-1.adml scan bit ignored" "(!unr && (sm & 128u) != 0u)" "(!unr && (sm & 64u) != 0u)" "511")
-          (vec "a stat fault still stats log-1.adml" "int lr = (!unr && (sm" "int lr = (true && (sm" "511")
-          (vec "a same-boot .write-failed reads stale"
-               "read_disk_wf_boot_cmp(store, ed_fd, enc_name, ed_id) == 1) *out_diff"
-               "read_disk_wf_boot_cmp(store, ed_fd, enc_name, ed_id) == 0) *out_diff" "582")
-          (vec "a stale .write-failed still quarantines" "    return !*out_diff_boot;" "    return true;" "583")
-          (vec "a .write-failed stat error reads clean"
-               "AT_SYMLINK_NOFOLLOW) < 0) return (errno != ENOENT);\n    if (S_ISREG"
-               "AT_SYMLINK_NOFOLLOW) < 0) return false;\n    if (S_ISREG" "586")
-          (vec "a non-regular .write-failed reads stale" "if (S_ISREG(st.st_mode) && read_disk_wf_boot_cmp"
-               "if (!S_ISREG(st.st_mode) || read_disk_wf_boot_cmp" "585")
-          (vec "fresh intents run before the intent checks" "int i = ops[p] & 63, op = ops[p] >> 6;"
-               (cat "int q = p < 2 && end > 1 && ops[0] < 64 && ops[1] / 64 == 1 ? 1 - p : p;\n"
-                    "        int i = ops[q] & 63, op = ops[q] >> 6;") "523")
-          (vec "the inherited intent check never runs"
-               "case 16: rc = check_active_intent_quarantine(s, f->fd[0], f->name, id); break;"
-               "case 16: break;" "522")
-          (vec "protocols ignore request results" "adm_s_ed_flow(q, rc)) > 0" "adm_s_ed_flow(q, 0)) > 0" "346")
-          (vec "no edition is ever finished" ": open_and_run(&f, op, create"
-               ": op == FLOW_DESTROY ? ADM_OK : open_and_run(&f, op, create" "527")
-          (vec "a failed pass keeps going" "p < end && st == ADM_OK; p++" "p < end; p++" "522")
-          (vec "delete ignores the prepared flag" "h->writable, h->mutation_prepared);" "h->writable, 1);" "531")
-          (vec "a poisoned handle passes the guard" "w[3] |= h->poisoned |" "w[3] |= 0 |" "540")
-          (vec "write_file skips its guard" "(!buf && len) || !adm_s_check_io_span(off, len)) return ADM_ERR_BAD_ARG;\n    return run_io"
-               "(!buf && len)) return ADM_ERR_BAD_ARG;\n    return run_io" "534")
-          (vec "empty append skips its guard" "frame != NULL, lsn, n," "frame != NULL, lsn, 1," "535")
-          (vec "a manifest slot is guarded as a file write" "k < 0 || k > 1 || len" "k < 0 || len" "533")
-          (vec "a segment map is guarded as a file write" "gv[7] = { 4, 0, 0," "gv[7] = { 1, 0, 1," "536")
-          (vec "the sweep runs only when the listing fails" "64u, &ed_cnt) != ADM_OK) ed_cnt = 0;"
-               "64u, &ed_cnt) == ADM_OK) ed_cnt = 0;" "552")
-          (vec "the sweep removes its own edition"
-               "            if (strcmp(ed_dirs[i] + 3, h->ed_id) != 0 &&\n                adm_store_classify"
-               "            if (\n                adm_store_classify" "553")
-          (vec "the sweep removes a CORRUPT edition" "c.state == ADM_ED_GARBAGE) (void)remove_garbage_edition(h->store"
-               "c.state != ADM_ED_STABLE) (void)remove_garbage_edition(h->store" "554")
-          (vec "a store-less scope unlocks through the store" "if (s->lock_held && s->store != NULL)"
-               "if (s->lock_held)" "561")
-          (vec "genesis and log-1 buffers swapped" "{ c->genesis, c->log1_hdr, c->manifest0, NULL }"
-               "{ c->log1_hdr, c->genesis, c->manifest0, NULL }" "575")
-          (vec "manifest.1 written empty" "c->manifest0_len, ADM_ADMN_SLOT_BYTES };" "c->manifest0_len, 0u };" "574")
-          (vec "manifest names swapped" "\"log-1.adml\", \"manifest.0\", \"manifest.1\", \".created\""
-               "\"log-1.adml\", \"manifest.1\", \"manifest.0\", \".created\"" "577")))
+    (mutant-table
+      ("open drops the different-boot .write-failed flag" "&h->had_diff_boot_wf" "&(bool){false}" "593")
+      ("a non-regular log-1.adml reads readable" "(S_ISREG(lst.st_mode) ? 2 : 1)" "(S_ISREG(lst.st_mode) ? 2 : 0)"
+       "514")
+      ("a log-1.adml stat error reads absent" "(lr == -1 && errno != ENOENT) ? 3 : 0"
+       "(lr == -1 && errno != ENOENT) ? 0 : 0" "519")
+      ("the 100-byte log header is never read" "if (lk == 2 && lsz == ADM_ADME_LOG_HEADER_BYTES)"
+       "if (lk == 2 && lsz == 99)" "511")
+      ("an unreadable log header reads readable" "        if (rs == READ_UNREADABLE) unr = true;"
+       "        if (rs == READ_UNREADABLE) unr = false;" "517")
+      ("the engine-file scan inverted" "(scan && walk_dir_entries(ed_fd, true, ev_use_visit"
+       "(!scan && walk_dir_entries(ed_fd, true, ev_use_visit" "515")
+      ("the verdict never sees the scan" "lk, lsz, scan, unr);" "lk, lsz, 0, unr);" "512")
+      ("the verdict never sees unreadable" "lk, lsz, scan, unr);" "lk, lsz, scan, false);" "510")
+      ("the log size reads as 0" "int64_t lsz = (lr == 0) ? (int64_t)lst.st_size : 0;" "int64_t lsz = 0;" "511")
+      ("the log-1.adml scan bit ignored" "(!unr && (sm & 128u) != 0u)" "(!unr && (sm & 64u) != 0u)" "511")
+      ("a stat fault still stats log-1.adml" "int lr = (!unr && (sm" "int lr = (true && (sm" "511")
+      ("a same-boot .write-failed reads stale"
+       "read_disk_wf_boot_cmp(store, ed_fd, enc_name, ed_id) == 1) *out_diff"
+       "read_disk_wf_boot_cmp(store, ed_fd, enc_name, ed_id) == 0) *out_diff" "582")
+      ("a stale .write-failed still quarantines" "    return !*out_diff_boot;" "    return true;" "583")
+      ("a .write-failed stat error reads clean"
+       "AT_SYMLINK_NOFOLLOW) < 0) return (errno != ENOENT);\n    if (S_ISREG"
+       "AT_SYMLINK_NOFOLLOW) < 0) return false;\n    if (S_ISREG" "586")
+      ("a non-regular .write-failed reads stale" "if (S_ISREG(st.st_mode) && read_disk_wf_boot_cmp"
+       "if (!S_ISREG(st.st_mode) || read_disk_wf_boot_cmp" "585")
+      ("fresh intents run before the intent checks" "int i = ops[p] & 63, op = ops[p] >> 6;"
+       (cat "int q = p < 2 && end > 1 && ops[0] < 64 && ops[1] / 64 == 1 ? 1 - p : p;\n"
+            "        int i = ops[q] & 63, op = ops[q] >> 6;") "523")
+      ("the inherited intent check never runs"
+       "case 16: rc = check_active_intent_quarantine(s, f->fd[0], f->name, id); break;" "case 16: break;" "522")
+      ("protocols ignore request results" "adm_s_ed_flow(q, rc)) > 0" "adm_s_ed_flow(q, 0)) > 0" "346")
+      ("no edition is ever finished" ": open_and_run(&f, op, create"
+       ": op == FLOW_DESTROY ? ADM_OK : open_and_run(&f, op, create" "527")
+      ("a failed pass keeps going" "p < end && st == ADM_OK; p++" "p < end; p++" "522")
+      ("delete ignores the prepared flag" "h->writable, h->mutation_prepared);" "h->writable, 1);" "531")
+      ("a poisoned handle passes the guard" "w[3] |= h->poisoned |" "w[3] |= 0 |" "540")
+      ("write_file skips its guard"
+       "(!buf && len) || !adm_s_check_io_span(off, len)) return ADM_ERR_BAD_ARG;\n    return run_io"
+       "(!buf && len)) return ADM_ERR_BAD_ARG;\n    return run_io" "534")
+      ("empty append skips its guard" "frame != NULL, lsn, n," "frame != NULL, lsn, 1," "535")
+      ("a manifest slot is guarded as a file write" "k < 0 || k > 1 || len" "k < 0 || len" "533")
+      ("a segment map is guarded as a file write" "gv[7] = { 4, 0, 0," "gv[7] = { 1, 0, 1," "536")
+      ("the sweep runs only when the listing fails" "64u, &ed_cnt) != ADM_OK) ed_cnt = 0;"
+       "64u, &ed_cnt) == ADM_OK) ed_cnt = 0;" "552")
+      ("the sweep removes its own edition"
+       "            if (strcmp(ed_dirs[i] + 3, h->ed_id) != 0 &&\n                adm_store_classify"
+       "            if (\n                adm_store_classify" "553")
+      ("the sweep removes a CORRUPT edition" "c.state == ADM_ED_GARBAGE) (void)remove_garbage_edition(h->store"
+       "c.state != ADM_ED_STABLE) (void)remove_garbage_edition(h->store" "554")
+      ("a store-less scope unlocks through the store" "if (s->lock_held && s->store != NULL)" "if (s->lock_held)"
+       "561")
+      ("genesis and log-1 buffers swapped" "{ c->genesis, c->log1_hdr, c->manifest0, NULL }"
+       "{ c->log1_hdr, c->genesis, c->manifest0, NULL }" "575")
+      ("manifest.1 written empty" "c->manifest0_len, ADM_ADMN_SLOT_BYTES };" "c->manifest0_len, 0u };" "574")
+      ("manifest names swapped" "\"log-1.adml\", \"manifest.0\", \"manifest.1\", \".created\""
+       "\"log-1.adml\", \"manifest.1\", \"manifest.0\", \".created\"" "577")))
   ;; First divergent transition or state byte, not a trap, timeout or failed link.
   (def path-mutants () -> (list (vec any))
-    (list (vec "null reads as root" "(u> d 4096)) (return -1)" "(u> d 4096)) (return 0)"
-               "w15d null case 0 got 0 want -1")
-          (vec "reject exact identities" "(< (len ids) 48)" "(<= (len ids) 48)" "w15d walk case 4 got -1 want 1")
-          (vec "signed depth" "(u> d 4096)" "(> d 4096)" "w15d walk case 2 got 0 want -1")
-          (vec "extra hop" "(u> d 4096)" "(u> d 4097)" "w15d walk case 3 got 0 want -1")
-          (vec "initial pair is root" "(!= d 0) (= dev" "(= dev" "w15d walk case 4 got 0 want 1")
-          (vec "reject root at limit" "(u> d 4096)" "(u>= d 4096)" "w15d walk case 6 got -1 want 0")
-          (vec "no depth stop" "(if (= d 4096) (return -1))" "" "w15d walk case 7 got 1 want -1")
-          (vec "root ignores inode" "(= ino (load-u64 ids 40))" "(= ino ino)" "w15d walk case 7 got 0 want -1")
-          (vec "root ignores device" "(= dev (load-u64 ids 32))" "(= dev dev)" "w15d walk case 9 got 0 want 1")
-          (vec "edition accepted" "(= ino (load-u64 ids 8))" "(= ino 55)" "w15d walk case 10 got 1 want -1")
-          (vec "staging accepted" "(!= stage 0)" "(= stage 0)" "w15d walk case 11 got 1 want -1")
-          (vec "stale staging" "(!= stage 0)" "(= stage stage)" "w15d walk case 12 got -1 want 1")
-          (vec "lost previous device" "(put-u64! ids 32 dev)" "(put-u64! ids 32 ino)" "w15d dev case 4 got 5 want 4")
-          (vec "lost previous inode" "(put-u64! ids 40 ino)" "(put-u64! ids 40 dev)" "w15d ino case 4 got 4 want 5")
-          (vec "not regular" "(if (= reg 0) (return -6))" "" "w15d read case 0 got 0 want -6")
-          (vec "marker treated as engine" "(!= marker 0)" "(= marker 0)" "w15d read case 2 got -6 want 0")
-          (vec "exact marker overflows" "(u> sz cap) 1 0" "(u>= sz cap) 1 0" "w15d read case 2 got 1 want 0")
-          (vec "signed marker" "(u> sz cap) 1 0" "(> sz cap) 1 0" "w15d read case 4 got 0 want 1")
-          (vec "negative engine" "(or (< sz 0) (u> sz max))" "(u> sz max)" "w15d read case 5 got 0 want -6")
-          (vec "ignore maximum" "(u> sz max)" "(u> sz -1)" "w15d read case 6 got -11 want -6")
-          (vec "full buffer" "(u> sz cap) -11 0" "(u>= sz cap) -11 0" "w15d read case 7 got -11 want 0")
-          (vec "signed maximum" "(u> sz max)" "(> sz max)" "w15d read case 9 got -6 want 0")
-          (vec "signed capacity" "(u> sz cap) -11 0" "(> sz cap) -11 0" "w15d read case 9 got -11 want 0")))
+    (mutant-table
+      ("null reads as root" "(u> d 4096)) (return -1)" "(u> d 4096)) (return 0)" "w15d null case 0 got 0 want -1")
+      ("reject exact identities" "(< (len ids) 48)" "(<= (len ids) 48)" "w15d walk case 4 got -1 want 1")
+      ("signed depth" "(u> d 4096)" "(> d 4096)" "w15d walk case 2 got 0 want -1")
+      ("extra hop" "(u> d 4096)" "(u> d 4097)" "w15d walk case 3 got 0 want -1")
+      ("initial pair is root" "(!= d 0) (= dev" "(= dev" "w15d walk case 4 got 0 want 1")
+      ("reject root at limit" "(u> d 4096)" "(u>= d 4096)" "w15d walk case 6 got -1 want 0")
+      ("no depth stop" "(if (= d 4096) (return -1))" "" "w15d walk case 7 got 1 want -1")
+      ("root ignores inode" "(= ino (load-u64 ids 40))" "(= ino ino)" "w15d walk case 7 got 0 want -1")
+      ("root ignores device" "(= dev (load-u64 ids 32))" "(= dev dev)" "w15d walk case 9 got 0 want 1")
+      ("edition accepted" "(= ino (load-u64 ids 8))" "(= ino 55)" "w15d walk case 10 got 1 want -1")
+      ("staging accepted" "(!= stage 0)" "(= stage 0)" "w15d walk case 11 got 1 want -1")
+      ("stale staging" "(!= stage 0)" "(= stage stage)" "w15d walk case 12 got -1 want 1")
+      ("lost previous device" "(put-u64! ids 32 dev)" "(put-u64! ids 32 ino)" "w15d dev case 4 got 5 want 4")
+      ("lost previous inode" "(put-u64! ids 40 ino)" "(put-u64! ids 40 dev)" "w15d ino case 4 got 4 want 5")
+      ("not regular" "(if (= reg 0) (return -6))" "" "w15d read case 0 got 0 want -6")
+      ("marker treated as engine" "(!= marker 0)" "(= marker 0)" "w15d read case 2 got -6 want 0")
+      ("exact marker overflows" "(u> sz cap) 1 0" "(u>= sz cap) 1 0" "w15d read case 2 got 1 want 0")
+      ("signed marker" "(u> sz cap) 1 0" "(> sz cap) 1 0" "w15d read case 4 got 0 want 1")
+      ("negative engine" "(or (< sz 0) (u> sz max))" "(u> sz max)" "w15d read case 5 got 0 want -6")
+      ("ignore maximum" "(u> sz max)" "(u> sz -1)" "w15d read case 6 got -11 want -6")
+      ("full buffer" "(u> sz cap) -11 0" "(u>= sz cap) -11 0" "w15d read case 7 got -11 want 0")
+      ("signed maximum" "(u> sz max)" "(> sz max)" "w15d read case 9 got -6 want 0")
+      ("signed capacity" "(u> sz cap) -11 0" "(> sz cap) -11 0" "w15d read case 9 got -11 want 0")))
   ;; Adapter arguments and cleanup under injected stat, read, close and free-space failures.
   (def path-c-mutants () -> (list (vec any))
-    (list (vec "stage absent" "sizeof(ids), stage, d" "sizeof(ids), false, d" "819")
-          (vec "short walk input" "sizeof(ids), stage, d" "sizeof(ids) - 1, stage, d" "334")
-          (vec "leak ancestor" "if (cur != pfd) close(cur);" "" "337")
-          (vec "unknown edition allowed" "if (!known) return ADM_ERR_BAD_ARG;" "if (!known) return ADM_OK;" "336")
-          (vec "engine has no space" "st.st_size, max, cap, size," "st.st_size, max, size ? 0 : cap, size," "724")
-          (vec "marker as engine" "int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode),"
-               (cat "if (!size) {\n"
-                    "        int status = adm_sp_s_read_stat(0, S_ISREG(st.st_mode), st.st_size, max, cap);\n"
-                    "        if (status < 0) return status;\n    }\n"
-                    "    int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode),") "592")
-          (vec "lost extra probe" "rc = pread_all(fd, &extra, 1, cap, &more, NULL);" "rc = (int)sizeof(extra);" "814")
-          (vec "lost fallback" "fstatvfs(fd, &v) == 0 && v.f_frsize" "fstatvfs(fd, &v) == 0 && !v.f_frsize" "817")))
+    (mutant-table
+      ("stage absent" "sizeof(ids), stage, d" "sizeof(ids), false, d" "819")
+      ("short walk input" "sizeof(ids), stage, d" "sizeof(ids) - 1, stage, d" "334")
+      ("leak ancestor" "if (cur != pfd) close(cur);" "" "337")
+      ("unknown edition allowed" "if (!known) return ADM_ERR_BAD_ARG;" "if (!known) return ADM_OK;" "336")
+      ("engine has no space" "st.st_size, max, cap, size," "st.st_size, max, size ? 0 : cap, size," "724")
+      ("marker as engine" "int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode),"
+       (cat "if (!size) {\n" "        int status = adm_sp_s_read_stat(0, S_ISREG(st.st_mode), st.st_size, max, cap);\n"
+            "        if (status < 0) return status;\n    }\n"
+            "    int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode),") "592")
+      ("lost extra probe" "rc = pread_all(fd, &extra, 1, cap, &more, NULL);" "rc = (int)sizeof(extra);" "814")
+      ("lost fallback" "fstatvfs(fd, &v) == 0 && v.f_frsize" "fstatvfs(fd, &v) == 0 && !v.f_frsize" "817")))
   ;; Exact first divergent row for bounds, garbage, duplicates and each descriptor action.
   (def pick-mutants () -> (list (vec any))
-    (list (vec "65 rows" "(u> n 64) (u>= i n)" "(u> n 65) (u>= i n)" "w14w bound case 0 got 128 want -6")
-          (vec "negative row" "(u>= i n) (< state" "(>= i n) (< state" "w14w bound case 1 got -1 want -6")
-          (vec "row beyond end" "(u>= i n) (< state" "(u> i n) (< state" "w14w bound case 2 got 1 want -6")
-          (vec "zero state" "(< state 1)" "(< state 0)" "w14w bound case 3 got 0 want -6")
-          (vec "unknown state" "(> state 6)" "(> state 7)" "w14w bound case 4 got 0 want -6")
-          (vec "missing fd adopted" "(or (< fd 0) (and (> n 1)" "(or (< fd -1) (and (> n 1)"
-               "w14w pick case 0 got 0 want 128")
-          (vec "reopen sole fd" "(and (> n 1) (= known 0))" "(= known 0)" "w14w pick case 1 got 128 want 0")
-          (vec "lost selection" "(= state 6) (return prev)" "(= state 6) (return -3)"
-               "w14w pick case 49 got -3 want 128")
-          (vec "missing identity reused" "(and (> n 1) (= known 0))" "(and (> n 2) (= known 0))"
-               "w14w pick case 50 got 64 want 128")
-          (vec "skip recheck" "(if (= n 1) i (+ i 64))" "i" "w14w pick case 54 got 0 want 64")
-          (vec "accept duplicate" "(if (!= prev -3) (return -6))" "(if (!= prev -3) (return prev))"
-               "w14w pick case 194 got 128 want -6")))
+    (mutant-table
+      ("65 rows" "(u> n 64) (u>= i n)" "(u> n 65) (u>= i n)" "w14w bound case 0 got 128 want -6")
+      ("negative row" "(u>= i n) (< state" "(>= i n) (< state" "w14w bound case 1 got -1 want -6")
+      ("row beyond end" "(u>= i n) (< state" "(u> i n) (< state" "w14w bound case 2 got 1 want -6")
+      ("zero state" "(< state 1)" "(< state 0)" "w14w bound case 3 got 0 want -6")
+      ("unknown state" "(> state 6)" "(> state 7)" "w14w bound case 4 got 0 want -6")
+      ("missing fd adopted" "(or (< fd 0) (and (> n 1)" "(or (< fd -1) (and (> n 1)"
+       "w14w pick case 0 got 0 want 128")
+      ("reopen sole fd" "(and (> n 1) (= known 0))" "(= known 0)" "w14w pick case 1 got 128 want 0")
+      ("lost selection" "(= state 6) (return prev)" "(= state 6) (return -3)" "w14w pick case 49 got -3 want 128")
+      ("missing identity reused" "(and (> n 1) (= known 0))" "(and (> n 2) (= known 0))"
+       "w14w pick case 50 got 64 want 128")
+      ("skip recheck" "(if (= n 1) i (+ i 64))" "i" "w14w pick case 54 got 0 want 64")
+      ("accept duplicate" "(if (!= prev -3) (return -6))" "(if (!= prev -3) (return prev))"
+       "w14w pick case 194 got 128 want -6")))
   ;; Errors must release exactly the transient descriptor and prevent subsequent writes.
   (def pick-c-mutants () -> (list (vec any))
-    (list (vec "non-regular fd leak" "rc ? close_result(fd, rc) : fd;"
-               "rc ? close_result(site == 7 ? -1 : fd, rc) : fd;" "782")
-          (vec "read-only append" "h->poisoned, h->writable);" "h->poisoned, 1);" "783")
-          (vec "failed write not poisoned" "if (h) h->poisoned = true;" "" "786")
-          (vec "skip inode recheck" "(uint64_t)st.st_ino != ed.ed_ino" "false" "803")
-          (vec "reuse unverified fd" "else if (pick & 128)" "else if (false)" "804")
-          (vec "admission reads a short edition" "(const uint8_t *)&ed, sizeof(ed), opts->read"
-               "(const uint8_t *)&ed, 943, opts->read" "592")))
+    (mutant-table
+      ("non-regular fd leak" "rc ? close_result(fd, rc) : fd;" "rc ? close_result(site == 7 ? -1 : fd, rc) : fd;"
+       "782")
+      ("read-only append" "h->poisoned, h->writable);" "h->poisoned, 1);" "783")
+      ("failed write not poisoned" "if (h) h->poisoned = true;" "" "786")
+      ("skip inode recheck" "(uint64_t)st.st_ino != ed.ed_ino" "false" "803")
+      ("reuse unverified fd" "else if (pick & 128)" "else if (false)" "804")
+      ("admission reads a short edition" "(const uint8_t *)&ed, sizeof(ed), opts->read"
+       "(const uint8_t *)&ed, 943, opts->read" "592")))
   ;; Wave 13S leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
   ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
   ;; Two ledger values are one append, not two: the old C check macro evaluated its got expression again while
   ;; printing a mismatch, so it reported the state after a second call. The pure driver calls the leaf once.
   (def n-leaf-mutants () -> (list (vec any))
-    (list (vec "an absent manifest blocks the pair" "(return (if (= fl 2) 0 1))" "(return (if (= fl 0) 0 1))"
-               "w13s man_plan case 25 got 3 want 2")
-          (vec "unknown flag bit accepted" "(u> fl 31)" "(u> fl 63)" "w13s man_plan case 7024 got 4 want 0")
-          (vec "negative flags accepted" "(u> fl 31)" "(> fl 31)" "w13s man_plan case 7025 got 15 want 0")
-          (vec "unstatted regular file reads fast" "(= (bit-and fl 24) 24)" "(= (bit-and fl 16) 16)"
-               "w13s man_plan case 81 got 3 want 2")
-          (vec "unstatted regular file pinned" "(= (bit-and fl 28) 28)" "(= (bit-and fl 20) 20)"
-               "w13s man_plan case 21 got 10 want 2")
-          (vec "a 64 KiB size off by one" "(= size 65536)) 0 1)" "(= size 65537)) 0 1)"
-               "w13s man_plan case 89 got 2 want 3")
-          (vec "a non-regular slot reads fast" "(and (= (bit-and fl 24) 24) (= size 65536))" "(= size 65536)"
-               "w13s man_plan case 33 got 1 want 0")
-          (vec "a hard-linked manifest pinned" "(= nlink 1)) 4 0)" "(>= nlink 1)) 4 0)"
-               "w13s man_plan case 1026 got 4 want 0")
-          (vec "a read-only manifest pinned" "(= (bit-and fl 28) 28)" "(= (bit-and fl 24) 24)"
-               "w13s man_plan case 25 got 10 want 2")
-          (vec "manifest.1 pinned as manifest.0" "(shl (bit-and r1 4) 1)" "(shl (bit-and r1 4) 0)"
-               "w13s man_plan case 29 got 6 want 10")
-          (vec "only manifest.0 can block the pair" "(= (bit-and (bit-or r0 r1) 1) 0)" "(= (bit-and r0 1) 0)"
-               "w13s man_plan case 65 got 3 want 2")
-          (vec "the pair needs manifest.1 open" "(bit-or m (bit-and (bit-or f0 f1) 1))" "(bit-or m (bit-and f1 1))"
-               "w13s man_plan case 802 got 0 want 1")
-          (vec "a lone manifest.1 is not read first" "(if (= (bit-and f0 1) 0) (return (bit-or m 2)))"
-               "(if (= (bit-and f0 1) 0) (return m))" "w13s man_plan case 1 got 0 want 2")
-          (vec "an unstatted manifest compares mtimes" "(= (bit-and (bit-and f0 f1) 8) 0)"
-               "(= (bit-and (bit-or f0 f1) 8) 0)" "w13s man_plan case 41 got 2 want 0")
-          (vec "equal mtime seconds read as older" "(< s1 s0)) (return m))" "(<= s1 s0)) (return m))"
-               "w13s man_plan case 297 got 0 want 2")
-          (vec "equal mtimes read as newer" "(> (load-u64 rows 72) (load-u64 rows 32))"
-               "(>= (load-u64 rows 72) (load-u64 rows 32))" "w13s man_plan case 1157 got 2 want 0")
-          (vec "exact 80-byte plan rows refused" "(< (len rows) 80)" "(< (len rows) 81)"
-               "w13s man_plan case 1 got 0 want 2")
-          (vec "a three-byte dot name skipped" "(and (<= n 2) (= (at name 0) 46)" "(and (<= n 3) (= (at name 0) 46)"
-               "w13s row_push case 74 got 0 want -3")
-          (vec "a trailing dot skipped" "(= (at name 0) 46) (= (at name (- n 1)) 46)) (return cnt))"
-               "(= (at name (- n 1)) 46)) (return cnt))" "w13s row_push case 76 got 0 want -3")
-          (vec "a full table reads as a bad argument" "(if (= cnt cap) (return -3))" "(if (= cnt cap) (return -2))"
-               "w13s row_push case 74 got -2 want -3")
-          (vec "a stride-long name loses its NUL" "(if (>= n stride) (return -4))" "(if (> n stride) (return -4))"
-               "w13s row_push case 315 got 1 want -4")
-          (vec "ledger 15 refused" "(u> idx 15)" "(u> idx 14)" "w13s log_step case 9 got 0 want 288230376151711744")
-          (vec "ledger op 4 accepted" "(u> op 3)" "(u> op 4)" "w13s log_step case 1 got 6 want -1")
-          (vec "a flush without a ledger fails" "(= (bit-and op -2) 2) 0 -1)" "(= (bit-and op -2) 9) 0 -1)"
-               "w13s log_step case 5 got -1 want 0")
-          (vec "the flush target read marks it flushed" "(if (= op 3) (put-u64! r 32 alsn))"
-               "(if (>= op 2) (put-u64! r 32 alsn))" "w13s log_step table case 8 got 0 want 1")
-          (vec "a negative frame length accepted" "(or (< flen 0) (u> eoff" "(or (< flen -1) (u> eoff"
-               "w13s log_step case 49 got 288230376151711744 want -1")
-          (vec "a negative end offset accepted" "(u> eoff (- 9223372036854775807 flen))"
-               "(> eoff (- 9223372036854775807 flen))" "w13s log_step case 74 got 65535 want -1")
-          (vec "an append may not end at INT64_MAX" "(u> eoff (- 9223372036854775807 flen))"
-               "(u>= eoff (- 9223372036854775807 flen))" "w13s log_step edge case 0 got -1 want 9223372036854775804")
-          (vec "the offset probe already appends" "(if (= op 0) (return eoff))" "(if (= op 9) (return eoff))"
-               "w13s log_step case 22 got 65572 want 36")
-          (vec "LSNs compared signed" "(u> lsn alsn)" "(> lsn alsn)" "w13s log_step table case 19 got 0 want 1")
-          (vec "an append never moves the end" "(put-u64! r 16 (+ eoff flen))" "(put-u64! r 16 eoff)"
-               "w13s log_step table case 19 got 0 want 1")))
+    (mutant-table
+      ("an absent manifest blocks the pair" "(return (if (= fl 2) 0 1))" "(return (if (= fl 0) 0 1))"
+       "w13s man_plan case 25 got 3 want 2")
+      ("unknown flag bit accepted" "(u> fl 31)" "(u> fl 63)" "w13s man_plan case 7024 got 4 want 0")
+      ("negative flags accepted" "(u> fl 31)" "(> fl 31)" "w13s man_plan case 7025 got 15 want 0")
+      ("unstatted regular file reads fast" "(= (bit-and fl 24) 24)" "(= (bit-and fl 16) 16)"
+       "w13s man_plan case 81 got 3 want 2")
+      ("unstatted regular file pinned" "(= (bit-and fl 28) 28)" "(= (bit-and fl 20) 20)"
+       "w13s man_plan case 21 got 10 want 2")
+      ("a 64 KiB size off by one" "(= size 65536)) 0 1)" "(= size 65537)) 0 1)"
+       "w13s man_plan case 89 got 2 want 3")
+      ("a non-regular slot reads fast" "(and (= (bit-and fl 24) 24) (= size 65536))" "(= size 65536)"
+       "w13s man_plan case 33 got 1 want 0")
+      ("a hard-linked manifest pinned" "(= nlink 1)) 4 0)" "(>= nlink 1)) 4 0)"
+       "w13s man_plan case 1026 got 4 want 0")
+      ("a read-only manifest pinned" "(= (bit-and fl 28) 28)" "(= (bit-and fl 24) 24)"
+       "w13s man_plan case 25 got 10 want 2")
+      ("manifest.1 pinned as manifest.0" "(shl (bit-and r1 4) 1)" "(shl (bit-and r1 4) 0)"
+       "w13s man_plan case 29 got 6 want 10")
+      ("only manifest.0 can block the pair" "(= (bit-and (bit-or r0 r1) 1) 0)" "(= (bit-and r0 1) 0)"
+       "w13s man_plan case 65 got 3 want 2")
+      ("the pair needs manifest.1 open" "(bit-or m (bit-and (bit-or f0 f1) 1))" "(bit-or m (bit-and f1 1))"
+       "w13s man_plan case 802 got 0 want 1")
+      ("a lone manifest.1 is not read first" "(if (= (bit-and f0 1) 0) (return (bit-or m 2)))"
+       "(if (= (bit-and f0 1) 0) (return m))" "w13s man_plan case 1 got 0 want 2")
+      ("an unstatted manifest compares mtimes" "(= (bit-and (bit-and f0 f1) 8) 0)"
+       "(= (bit-and (bit-or f0 f1) 8) 0)" "w13s man_plan case 41 got 2 want 0")
+      ("equal mtime seconds read as older" "(< s1 s0)) (return m))" "(<= s1 s0)) (return m))"
+       "w13s man_plan case 297 got 0 want 2")
+      ("equal mtimes read as newer" "(> (load-u64 rows 72) (load-u64 rows 32))"
+       "(>= (load-u64 rows 72) (load-u64 rows 32))" "w13s man_plan case 1157 got 2 want 0")
+      ("exact 80-byte plan rows refused" "(< (len rows) 80)" "(< (len rows) 81)"
+       "w13s man_plan case 1 got 0 want 2")
+      ("a three-byte dot name skipped" "(and (<= n 2) (= (at name 0) 46)" "(and (<= n 3) (= (at name 0) 46)"
+       "w13s row_push case 74 got 0 want -3")
+      ("a trailing dot skipped" "(= (at name 0) 46) (= (at name (- n 1)) 46)) (return cnt))"
+       "(= (at name (- n 1)) 46)) (return cnt))" "w13s row_push case 76 got 0 want -3")
+      ("a full table reads as a bad argument" "(if (= cnt cap) (return -3))" "(if (= cnt cap) (return -2))"
+       "w13s row_push case 74 got -2 want -3")
+      ("a stride-long name loses its NUL" "(if (>= n stride) (return -4))" "(if (> n stride) (return -4))"
+       "w13s row_push case 315 got 1 want -4")
+      ("ledger 15 refused" "(u> idx 15)" "(u> idx 14)" "w13s log_step case 9 got 0 want 288230376151711744")
+      ("ledger op 4 accepted" "(u> op 3)" "(u> op 4)" "w13s log_step case 1 got 6 want -1")
+      ("a flush without a ledger fails" "(= (bit-and op -2) 2) 0 -1)" "(= (bit-and op -2) 9) 0 -1)"
+       "w13s log_step case 5 got -1 want 0")
+      ("the flush target read marks it flushed" "(if (= op 3) (put-u64! r 32 alsn))"
+       "(if (>= op 2) (put-u64! r 32 alsn))" "w13s log_step table case 8 got 0 want 1")
+      ("a negative frame length accepted" "(or (< flen 0) (u> eoff" "(or (< flen -1) (u> eoff"
+       "w13s log_step case 49 got 288230376151711744 want -1")
+      ("a negative end offset accepted" "(u> eoff (- 9223372036854775807 flen))"
+       "(> eoff (- 9223372036854775807 flen))" "w13s log_step case 74 got 65535 want -1")
+      ("an append may not end at INT64_MAX" "(u> eoff (- 9223372036854775807 flen))"
+       "(u>= eoff (- 9223372036854775807 flen))" "w13s log_step edge case 0 got -1 want 9223372036854775804")
+      ("the offset probe already appends" "(if (= op 0) (return eoff))" "(if (= op 9) (return eoff))"
+       "w13s log_step case 22 got 65572 want 36")
+      ("LSNs compared signed" "(u> lsn alsn)" "(> lsn alsn)" "w13s log_step table case 19 got 0 want 1")
+      ("an append never moves the end" "(put-u64! r 16 (+ eoff flen))" "(put-u64! r 16 eoff)"
+       "w13s log_step table case 19 got 0 want 1")))
   ;; Wave 13S adapter mutants: label, unique fragment, replacement and exact first whitebox failure code.
   (def n-c-mutants () -> (list (vec any))
-    (list (vec "a writable open is not recorded" "p->m[k][0] = (fd >= 0) ? 5 : 1;" "p->m[k][0] = 1;" "451")
-          (vec "every failed open reads as absent" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 2;" "602")
-          (vec "an absent manifest reads as an error" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 0;" "602")
-          (vec "a dir reads as a regular manifest" "sizeof(p->m[k]), S_ISREG(st.st_mode),"
-               "sizeof(p->m[k]), 1," "602")
-          (vec "the manifest size is assumed" "st.st_size, st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
-               "65536, st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec" "451")
-          (vec "the link count is assumed" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
-               "1, st.st_mtim.tv_sec, st.st_mtim.tv_nsec" "602")
-          (vec "mtime seconds ignored" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
-               "st.st_nlink, 0, st.st_mtim.tv_nsec" "603")
-          (vec "mtime nanoseconds ignored" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
-               "st.st_nlink, st.st_mtim.tv_sec, 0" "603")
-          (vec "the fast pair waits for manifest.1" "(mp.plan & 1) != 0" "(mp.plan & 3) == 3" "622")
-          (vec "both pins follow manifest.0" "(mp.plan & (4 << k))" "(mp.plan & 4)" "624")
-          (vec "manifest.0 is always read first" "int win = (p->plan & 2) != 0, oth" "int win = 0, oth" "624")
-          (vec "manifest.1 is always read first" "int win = (p->plan & 2) != 0, oth" "int win = 1, oth" "625")
-          (vec "the scan mask never leaves classify" "if (saw != NULL) *saw = sm;" "if (saw != NULL) *saw = 0xFFu;"
-               "621")
-          (vec "an armed fault trusts the scan" "if (ADM_FAST_SCAN && h && store->faults.fail_op == ADM_FAULT_NONE)"
-               "if (ADM_FAST_SCAN && h)" "630")
-          (vec "an overflowing append is written" "if (pos < 0) return ADM_ERR_BAD_ARG;" "" "647")
-          (vec "an append is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 0 : 3, n, lsn" "472")
-          (vec "a flush is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 1 : 2, n, lsn" "646")
-          (vec "the flush target reads as 0" "if (out) *out = (uint64_t)pos;" "if (out) *out = 0;" "646")
-          (vec "rotation leaks old pin" "adm_store_handle_set_active_log(h, off);" "h->active_log_seq = off;" "764")
-          (vec "delete retains ledger" "if (seq) (void)adm_s_log_ledger_op" "if (!seq) (void)adm_s_log_ledger_op" "767")
-          (vec "map ignores size" "if (size != n) return ADM_ERR_CORRUPT;" "" "772")
-          (vec "a file reads as the nearest dir" "(stat(out, &st) != 0 || !S_ISDIR(st.st_mode)))\n        n ="
-               "stat(out, &st) != 0)\n        n =" "665")
-          (vec "a missing root still has a nearest dir" "    return n > 0;" "    return true;" "670")
-          (vec "reads at the fd offset restart at 0" "(off == k_off_cur) ? read(fd, buf + done, len - done)"
-               "(off == k_off_cur) ? pread(fd, buf + done, len - done, (off_t)done)" "683")
-          (vec "a read past INT64_MAX is tried" "if (off != k_off_cur && !adm_s_check_io_span(off, len))"
-               "if (off != k_off_cur && false)" "686")
-          (vec "the kept entry is deleted" "c->keep && strcmp((const char *)nm, c->keep) == 0" "false" "383")
-          (vec "a full delete batch fails" "if (rc < 0 && rc != -3)" "if (rc < 0)" "695")
-          (vec "later delete passes do not rewind" "walk_dir_entries(ed_fd, true, list_rows_visit, &c);"
-               "walk_dir_entries(ed_fd, false, list_rows_visit, &c);" "691")
-          (vec "deletes list engine files only" "sizeof(batch[0]) };" "64 };" "383")
-          (vec "a failed delete listing reads as empty" "(rc == -4) ? ADM_ERR_CORRUPT : ADM_ERR_PERSIST_FAILED;"
-               "(rc == -4) ? ADM_ERR_CORRUPT : ADM_OK;" "698")
-          (vec "a taken premmap is unmapped" "        h->premmap_base = NULL; /* handed out" "        /* handed out"
-               "702")
-          (vec "a discarded premmap stays mapped"
-               "if (h->premmap_base != NULL) (void)munmap(h->premmap_base, h->premmap_len);"
-               "if (h->premmap_base != NULL) (void)h;" "704")))
+    (mutant-table
+      ("a writable open is not recorded" "p->m[k][0] = (fd >= 0) ? 5 : 1;" "p->m[k][0] = 1;" "451")
+      ("every failed open reads as absent" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 2;" "602")
+      ("an absent manifest reads as an error" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 0;" "602")
+      ("a dir reads as a regular manifest" "sizeof(p->m[k]), S_ISREG(st.st_mode)," "sizeof(p->m[k]), 1," "602")
+      ("the manifest size is assumed" "st.st_size, st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
+       "65536, st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec" "451")
+      ("the link count is assumed" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
+       "1, st.st_mtim.tv_sec, st.st_mtim.tv_nsec" "602")
+      ("mtime seconds ignored" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
+       "st.st_nlink, 0, st.st_mtim.tv_nsec" "603")
+      ("mtime nanoseconds ignored" "st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec"
+       "st.st_nlink, st.st_mtim.tv_sec, 0" "603")
+      ("the fast pair waits for manifest.1" "(mp.plan & 1) != 0" "(mp.plan & 3) == 3" "622")
+      ("both pins follow manifest.0" "(mp.plan & (4 << k))" "(mp.plan & 4)" "624")
+      ("manifest.0 is always read first" "int win = (p->plan & 2) != 0, oth" "int win = 0, oth" "624")
+      ("manifest.1 is always read first" "int win = (p->plan & 2) != 0, oth" "int win = 1, oth" "625")
+      ("the scan mask never leaves classify" "if (saw != NULL) *saw = sm;" "if (saw != NULL) *saw = 0xFFu;" "621")
+      ("an armed fault trusts the scan" "if (ADM_FAST_SCAN && h && store->faults.fail_op == ADM_FAULT_NONE)"
+       "if (ADM_FAST_SCAN && h)" "630")
+      ("an overflowing append is written" "if (pos < 0) return ADM_ERR_BAD_ARG;" "" "647")
+      ("an append is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 0 : 3, n, lsn" "472")
+      ("a flush is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 1 : 2, n, lsn" "646")
+      ("the flush target reads as 0" "if (out) *out = (uint64_t)pos;" "if (out) *out = 0;" "646")
+      ("rotation leaks old pin" "adm_store_handle_set_active_log(h, off);" "h->active_log_seq = off;" "764")
+      ("delete retains ledger" "if (seq) (void)adm_s_log_ledger_op" "if (!seq) (void)adm_s_log_ledger_op" "767")
+      ("map ignores size" "if (size != n) return ADM_ERR_CORRUPT;" "" "772")
+      ("a file reads as the nearest dir" "(stat(out, &st) != 0 || !S_ISDIR(st.st_mode)))\n        n ="
+       "stat(out, &st) != 0)\n        n =" "665")
+      ("a missing root still has a nearest dir" "    return n > 0;" "    return true;" "670")
+      ("reads at the fd offset restart at 0" "(off == k_off_cur) ? read(fd, buf + done, len - done)"
+       "(off == k_off_cur) ? pread(fd, buf + done, len - done, (off_t)done)" "683")
+      ("a read past INT64_MAX is tried" "if (off != k_off_cur && !adm_s_check_io_span(off, len))"
+       "if (off != k_off_cur && false)" "686")
+      ("the kept entry is deleted" "c->keep && strcmp((const char *)nm, c->keep) == 0" "false" "383")
+      ("a full delete batch fails" "if (rc < 0 && rc != -3)" "if (rc < 0)" "695")
+      ("later delete passes do not rewind" "walk_dir_entries(ed_fd, true, list_rows_visit, &c);"
+       "walk_dir_entries(ed_fd, false, list_rows_visit, &c);" "691")
+      ("deletes list engine files only" "sizeof(batch[0]) };" "64 };" "383")
+      ("a failed delete listing reads as empty" "(rc == -4) ? ADM_ERR_CORRUPT : ADM_ERR_PERSIST_FAILED;"
+       "(rc == -4) ? ADM_ERR_CORRUPT : ADM_OK;" "698")
+      ("a taken premmap is unmapped" "        h->premmap_base = NULL; /* handed out" "        /* handed out" "702")
+      ("a discarded premmap stays mapped"
+       "if (h->premmap_base != NULL) (void)munmap(h->premmap_base, h->premmap_len);"
+       "if (h->premmap_base != NULL) (void)h;" "704")))
   ;; Exact raw exit 3 plus the first divergent plan length, byte sequence or rejection in the freestanding bridge.
   (def f-leaf-mutants () -> (list (vec any))
-    (list (vec "null actions accepted" "(slice-null? a) (slice-null? ops)" "(slice-null? ops)"
-               "w14f bounds case 0 got 0 want -1")
-          (vec "null plan accepted" "(slice-null? ops) (u> n 64)" "(u> n 64)" "w14f bounds case 1 got 0 want -1")
-          (vec "negative length accepted" "(u> n 64) (< (len ops)" "(> n 64) (< (len ops)"
-               "w14f bounds case 2 got 0 want -1")
-          (vec "index spills into opcode" "(u> n 64) (< (len ops)" "(u> n 65) (< (len ops)"
-               "w14f bounds case 3 got 65 want -1")
-          (vec "negative capacity accepted" "(< (len ops) (* 2 n))" "(u< (len ops) (* 2 n))"
-               "w14f bounds case 4 got 0 want -1")
-          (vec "last row not checked" "(while (< i n)\n      (let ((v i64 (at a i)))"
-               "(while (< i (- n 1))\n      (let ((v i64 (at a i)))" "w14f invalid case 16128 got 127 want -1")
-          (vec "zero action allowed" "(!= v 2) (!= v 4)" "(!= v 0) (!= v 2) (!= v 4)"
-               "w14f invalid case 0 got 127 want -1")
-          (vec "bare check allowed" "(!= v 8) (!= v 9)" "(!= v 1) (!= v 8) (!= v 9)"
-               "w14f invalid case 1 got 128 want -1")
-          (vec "mixed check and write allowed" "(!= v 8) (!= v 9)" "(!= v 3) (!= v 8) (!= v 9)"
-               "w14f invalid case 3 got 129 want -1")
-          (vec "final pass missing" "(while (< pass 3)" "(while (< pass 2)" "w14f count case 100000 got 1 want 2")
-          (vec "write intent missing" "(shl 1 pass)" "1" "w14f count case 100000 got 1 want 2")
-          (vec "wrong check bit" "(shl 1 pass)" "(shl 2 pass)" "w14f order case 100000 got 0 want 1")
-          (vec "finish as garbage" "(!= v 4)) 3 pass" "(!= v 2)) 3 pass" "w14f order case 100000 got 0 want 1")
-          (vec "garbage as inherited" "(!= v 4)) 3 pass" "(!= v 0)) 3 pass" "w14f order case 100001 got 0 want 1")
-          (vec "wrong opcode shift" "(shl kind 6)" "(shl kind 5)" "w14f order case 100000 got 0 want 1")
-          (vec "edition zero reused" "(+ (shl kind 6) i)" "(shl kind 6)" "w14f order case 200000 got 0 want 1")
-          (vec "last index wraps" "(+ (shl kind 6) i)" "(+ (shl kind 6) (bit-and i 31))"
-               "w14f order case 3300000 got 0 want 1")))
+    (mutant-table
+      ("null actions accepted" "(slice-null? a) (slice-null? ops)" "(slice-null? ops)"
+       "w14f bounds case 0 got 0 want -1")
+      ("null plan accepted" "(slice-null? ops) (u> n 64)" "(u> n 64)" "w14f bounds case 1 got 0 want -1")
+      ("negative length accepted" "(u> n 64) (< (len ops)" "(> n 64) (< (len ops)"
+       "w14f bounds case 2 got 0 want -1")
+      ("index spills into opcode" "(u> n 64) (< (len ops)" "(u> n 65) (< (len ops)"
+       "w14f bounds case 3 got 65 want -1")
+      ("negative capacity accepted" "(< (len ops) (* 2 n))" "(u< (len ops) (* 2 n))"
+       "w14f bounds case 4 got 0 want -1")
+      ("last row not checked" "(while (< i n)\n      (let ((v i64 (at a i)))"
+       "(while (< i (- n 1))\n      (let ((v i64 (at a i)))" "w14f invalid case 16128 got 127 want -1")
+      ("zero action allowed" "(!= v 2) (!= v 4)" "(!= v 0) (!= v 2) (!= v 4)" "w14f invalid case 0 got 127 want -1")
+      ("bare check allowed" "(!= v 8) (!= v 9)" "(!= v 1) (!= v 8) (!= v 9)" "w14f invalid case 1 got 128 want -1")
+      ("mixed check and write allowed" "(!= v 8) (!= v 9)" "(!= v 3) (!= v 8) (!= v 9)"
+       "w14f invalid case 3 got 129 want -1")
+      ("final pass missing" "(while (< pass 3)" "(while (< pass 2)" "w14f count case 100000 got 1 want 2")
+      ("write intent missing" "(shl 1 pass)" "1" "w14f count case 100000 got 1 want 2")
+      ("wrong check bit" "(shl 1 pass)" "(shl 2 pass)" "w14f order case 100000 got 0 want 1")
+      ("finish as garbage" "(!= v 4)) 3 pass" "(!= v 2)) 3 pass" "w14f order case 100000 got 0 want 1")
+      ("garbage as inherited" "(!= v 4)) 3 pass" "(!= v 0)) 3 pass" "w14f order case 100001 got 0 want 1")
+      ("wrong opcode shift" "(shl kind 6)" "(shl kind 5)" "w14f order case 100000 got 0 want 1")
+      ("edition zero reused" "(+ (shl kind 6) i)" "(shl kind 6)" "w14f order case 200000 got 0 want 1")
+      ("last index wraps" "(+ (shl kind 6) i)" "(+ (shl kind 6) (bit-and i 31))"
+       "w14f order case 3300000 got 0 want 1")))
   ;; Exact raw exit 1 and first whitebox rejection of incorrect S4/S9 routing, marker durability and EOF handling.
   (def f-c-mutants () -> (list (vec any))
-    (list (vec "skip S4 preflight" "create ? FLOW_PREFLIGHT : 0" "0" "711")
-          (vec "S4 skips the old editions" "retire_editions(&nd, &batch, true)" "ADM_OK" "423")
-          (vec "skip unmap quarantine" "!create && i < n" "false && i < n" "717")
-          (vec "skip replacement unlink" "case 7: rc = safe_unlinkat(s, f->fd[0], arg, false); break;"
-               "case 7: break;" "425")
-          (vec "skip edition dir sync" "case 4: case 5: case 6: rc" "case 4: break;\n        case 5: case 6: rc" "732")
-          (vec "dir sync failure routed to data" "case 15: record_intent_quarantine"
-               "case 15: record_data_quarantine" "734")
-          (vec "marker file flush failure ignored" "return st ? (int)st : ffail;" "return st;" "735")
-          (vec "short reads report full" "return done != len;" "return 0;" "684")
-          (vec "over-cap markers truncated"
-               "if (plan <= 0) return (AdmStatus)plan;\n    if (plan == READ_EXACT)"
-               (cat "if (!plan && !size && got && *got > cap) *got = cap;\n"
-                    "    if (plan <= 0) return (AdmStatus)plan;\n    if (plan == READ_EXACT)") "722")
-          (vec "short probe skips size" "READ_SHORT_PROBE, n, 0, 0, size," "READ_SHORT_PROBE, n, 0, 0, NULL," "725")
-          (vec "fresh intent swaps mode and class" "r->mode : mc[2 * i]," "r->mode : mc[2 * i + 1]," "749")))
+    (mutant-table
+      ("skip S4 preflight" "create ? FLOW_PREFLIGHT : 0" "0" "711")
+      ("S4 skips the old editions" "retire_editions(&nd, &batch, true)" "ADM_OK" "423")
+      ("skip unmap quarantine" "!create && i < n" "false && i < n" "717")
+      ("skip replacement unlink" "case 7: rc = safe_unlinkat(s, f->fd[0], arg, false); break;" "case 7: break;"
+       "425")
+      ("skip edition dir sync" "case 4: case 5: case 6: rc" "case 4: break;\n        case 5: case 6: rc" "732")
+      ("dir sync failure routed to data" "case 15: record_intent_quarantine" "case 15: record_data_quarantine"
+       "734")
+      ("marker file flush failure ignored" "return st ? (int)st : ffail;" "return st;" "735")
+      ("short reads report full" "return done != len;" "return 0;" "684")
+      ("over-cap markers truncated" "if (plan <= 0) return (AdmStatus)plan;\n    if (plan == READ_EXACT)"
+       (cat "if (!plan && !size && got && *got > cap) *got = cap;\n"
+            "    if (plan <= 0) return (AdmStatus)plan;\n    if (plan == READ_EXACT)") "722")
+      ("short probe skips size" "READ_SHORT_PROBE, n, 0, 0, size," "READ_SHORT_PROBE, n, 0, 0, NULL," "725")
+      ("fresh intent swaps mode and class" "r->mode : mc[2 * i]," "r->mode : mc[2 * i + 1]," "749")))
   ;; Each mutant must return raw exit 3 and identify the precise first divergent handle and name or log tuple.
   (def io-leaf-mutants () -> (list (vec any))
-    (list (vec "edition admitted" "(or (= k 0) (= k 1)) (return -1)" "(= k 0) (return -1)"
-               "w14s delete case 0 got -9 want -1")
-          (vec "poisoned delete" "(if (!= pois 0) (return -13))\n    (if (or (= wr" "(if (or (= wr"
-               "w14s delete case 33 got -9 want -13")
-          (vec "unprepared delete" "(or (= wr 0) (= prep 0))" "(= wr 0)" "w14s delete case 34 got 42 want -9")
-          (vec "read-only delete" "(or (= wr 0) (= prep 0))" "(= prep 0)" "w14s delete case 36 got 42 want -9")
-          (vec "active log removed" "(or (= k 2) (= (- 0 k) active))" "(= k 2)" "w14s delete case 46 got 42 want -1")
-          (vec "protected file removed" "(or (= k 2) (= (- 0 k) active))" "(= (- 0 k) active)"
-               "w14s delete case 134 got -2 want -1")
-          (vec "segment retires ledger" "(if (= k 3) (return 0))" "(if (= k 3) (return 1))"
-               "w14s delete case 86 got 1 want 0")
-          (vec "invalid verb" "(u> app 1)" "(> app 1)" "w14s op case 0 got 0 want -1")
-          (vec "zero sequence" "(= seq 0) (u> seq" "(u> seq" "w14s log case 0 got 1 want -1")
-          (vec "pin not borrowed" "(if (= seq pin) 0 (+ 1 app))" "(+ 1 app)" "w14s log case 792 got 1 want 0")
-          (vec "flush rotates" "(+ 1 app)" "2" "w14s log case 784 got 2 want 1")
-          (vec "empty append" "(or (= n 0) (u> lsn 1152921504606846975))" "(u> lsn 1152921504606846975)"
-               "w14s log case 785 got -9 want -1")
-          (vec "read-only append" "(and (= app 1) (= wr 0))" "(and (= app 1) (= wr 2))"
-               "w14s log case 801 got 2 want -9")
-          (vec "flush ignores poison" "(if (!= pois 0) (return -13))\n  (if (and (= app" "(if (and (= app"
-               "w14s log case 786 got 1 want -13")
-          (vec "append LSN too large" "(u> lsn 1152921504606846975)" "(u> lsn 1152921504606846976)"
-               "w14s log case 1137 got -9 want -1")))
+    (mutant-table
+      ("edition admitted" "(or (= k 0) (= k 1)) (return -1)" "(= k 0) (return -1)"
+       "w14s delete case 0 got -9 want -1")
+      ("poisoned delete" "(if (!= pois 0) (return -13))\n    (if (or (= wr" "(if (or (= wr"
+       "w14s delete case 33 got -9 want -13")
+      ("unprepared delete" "(or (= wr 0) (= prep 0))" "(= wr 0)" "w14s delete case 34 got 42 want -9")
+      ("read-only delete" "(or (= wr 0) (= prep 0))" "(= prep 0)" "w14s delete case 36 got 42 want -9")
+      ("active log removed" "(or (= k 2) (= (- 0 k) active))" "(= k 2)" "w14s delete case 46 got 42 want -1")
+      ("protected file removed" "(or (= k 2) (= (- 0 k) active))" "(= (- 0 k) active)"
+       "w14s delete case 134 got -2 want -1")
+      ("segment retires ledger" "(if (= k 3) (return 0))" "(if (= k 3) (return 1))"
+       "w14s delete case 86 got 1 want 0")
+      ("invalid verb" "(u> app 1)" "(> app 1)" "w14s op case 0 got 0 want -1")
+      ("zero sequence" "(= seq 0) (u> seq" "(u> seq" "w14s log case 0 got 1 want -1")
+      ("pin not borrowed" "(if (= seq pin) 0 (+ 1 app))" "(+ 1 app)" "w14s log case 792 got 1 want 0")
+      ("flush rotates" "(+ 1 app)" "2" "w14s log case 784 got 2 want 1")
+      ("empty append" "(or (= n 0) (u> lsn 1152921504606846975))" "(u> lsn 1152921504606846975)"
+       "w14s log case 785 got -9 want -1")
+      ("read-only append" "(and (= app 1) (= wr 0))" "(and (= app 1) (= wr 2))" "w14s log case 801 got 2 want -9")
+      ("flush ignores poison" "(if (!= pois 0) (return -13))\n  (if (and (= app" "(if (and (= app"
+       "w14s log case 786 got 1 want -13")
+      ("append LSN too large" "(u> lsn 1152921504606846975)" "(u> lsn 1152921504606846976)"
+       "w14s log case 1137 got -9 want -1")))
 
   ;; Mutants of the edition protocol, prepare and admission leaves in adm_store_leaf_s.aln: label, unique fragment,
   ;; replacement and the first mismatch of posix_leaf_s_flow.aln.
   (def flow-leaf-mutants () -> (list (vec any))
-    (list (vec "ancestry flushed after .created"
-               "2 0 1 1 14   3 4 1 1 14"
-               "3 4 1 1 14   2 0 1 1 14" "request case 28169 got 1027 want 2")
-          (vec ".stable deleted before .created"
-               "7 4 0 0 0    7 5 0 0 0    8 6 0 0 0"
-               "7 5 0 0 0    7 4 0 0 0    8 6 0 0 0" "request case 2562 got 1287 want 1031")
-          (vec ".destroying unlinked before the last sync"
-               "4 16 1 1 15  1 24 0 0 0\n   7 6 0 0 0"
-               "7 6 0 0 0  1 24 0 0 0\n   4 16 1 1 15" "request case 2562 got 1543 want 6145")
-          (vec "missing .stable flushed by the barrier"
-               "3 5 67 1 14"
-               "3 5 3 1 14" "request case 10258 got 1283 want 1796")
-          (vec "absent torn marker synced"
-               "4 12 133 1 0"
-               "4 12 5 1 0" "request case 2588 got 3076 want 1291")
-          (vec "creation dir sync dropped"
-               "4 11 1 1 14"
-               "4 11 2 1 14" "end case 23054 got 36965124 want 0")
-          (vec "failed intent write quarantines data"
-               "11 6 0 2 15"
-               "11 6 0 2 14" "quarantine case 7681 got 14 want 15")
-          (vec "failed final sync writes a marker"
-               "5 17 1 1 13"
-               "5 17 1 1 15" "quarantine case 71687 got 15 want 13")
-          (vec "inherited intent skips its class probe"
-               "12 0 9 3 0"
-               "12 0 1 3 0" "request case 7 got 12 want 2")
-          (vec "garbage removal has a protocol"
-               "(0 2 255 7 25 37)"
-               "(0 2 2 7 25 37)" "bad kind case 2 got 132615 want -1")
-          (vec "negative word accepted"
-               "(u> q 4294967295)"
-               "(> q 4294967295)" "bad word case 2 got 132615 want -1")
-          (vec "a quarantine ends in success"
-               "(if (= op quar) (return -7))"
-               "(if (= op quar) (return 0))" "quarantined end case 7 got 0 want -7")
-          (vec "dead rows run"
-               "(if (!= op (table-ref ed_flow_rows b)) (return -1))"
-               "" "dead row case 0 got 0 want -1")
-          (vec "a missing class reads as a failed flush"
-               "(= rule 3)) (return -8))"
-               "(= rule 3)) (return -7))" "failure case 47 got -7 want -8")
-          (vec "a failed flush keeps its raw status"
-               "(and (< rc 0) (!= rule 1))"
-               "(< rc 0)" "quarantine case 7 got 65529 want 15")
-          (vec "found entries fail"
-               "(and (!= rc 0) (!= rule 0))"
-               "(!= rc 0)" "request case 2561 got 65529 want 1547")
-          (vec "found entries are forgotten"
-               "(if (and (= op 7) (> rc 0)) (set! fl"
-               "(if (and (= op 7) (> rc 1)) (set! fl" "request case 2566 got 1547 want 3588")
-          (vec "found entries are remembered"
-               "(bit-and (shr q 24) 127)"
-               "(bit-and (shr q 24) 255)" "caller flag case 0 got 3588 want 1547")
-          (vec "any required flag suffices"
-               "(if (= (bit-and fl need) need)"
-               "(if (or (= need 0) (!= (bit-and fl need) 0))" "request case 7 got 12 want 2")
-          (vec "an armed fault trusts the open scan"
-               "(and (= armed 0) (!= (at h 2586) 0))"
-               "(!= (at h 2586) 0)" "plan case 578 got 38 want 62")
-          (vec "a consumed listing trusts the open scan"
-               "(and (= armed 0) (!= (at h 2586) 0))"
-               "(= armed 0)" "plan case 2 got 38 want 62")
-          (vec "a valid .stable is not reported"
-               "(bit-or m 64) m)"
-               "m m)" "plan case 18 got 58 want 122")
-          (vec "generation 1 skips the creation barrier"
-               "(u< sg 2)"
-               "(u< sg 1)" "plan case 1042 got 120 want 122")
-          (vec "an unstable open skips the creation barrier"
-               "(or (= sv 0) (!= wu 0) (u< sg 2))"
-               "(or (= sv 0) (u< sg 2))" "plan case 2098 got 120 want 122")
-          (vec "a poisoned handle reads as read-only"
-               "(if (!= pois 0) (return -13))\n  (if (= wr 0) (return -9))\n  (if (!= mp"
-               "(if (= wr 0) (return -9))\n  (if (!= pois 0) (return -13))\n  (if (!= mp"
-               "plan case 1 got -9 want -13")
-          (vec "the exact class is not enough"
-               "(< probed cls)"
-               "(<= probed cls)" "adopt writable case 56 got 0 want 1")
-          (vec "quarantined editions stay writable"
-               "(< probed cls)) (!= quar 0))"
-               "(< probed cls)) (< quar 0))" "adopt writable case 576 got 1 want 0")
-          (vec "an unstable edition opens read-only"
-               "(if (or (!= need 0) (!= unst 0)) (bit-or deg 4) deg)"
-               "(if (!= need 0) (bit-or deg 4) deg)" "adopt case 12 got 0 want -8")
-          (vec "a lone manifest.1 generation is lost"
-               "(if (= (at ed 857) 0) (return 1))"
-               "(if (= (at ed 857) 0) (return 0))" "adopt generation case 1 got 5 want 7")
-          (vec "the losing generation is published"
-               "adm_s_open_slot ed) 1) 896 864)"
-               "adm_s_open_slot ed) 1) 864 896)" "adopt generation case 0 got 7 want 5")
-          (vec "device and inode swapped"
-               "(put-u64! h 464 (load-u64 ed 928))\n  (put-u64! h 472 (load-u64 ed 936))"
-               "(put-u64! h 464 (load-u64 ed 936))\n  (put-u64! h 472 (load-u64 ed 928))"
-               "adopt dev case 0 got 999003 want 888002")
-          (vec "the edition id is one byte off"
-               "(slice-memcpy! h 370 ed 4 17)"
-               "(slice-memcpy! h 370 ed 5 17)" "adopt id case 0 got 0 want 1")
-          (vec "instability is not published"
-               "(put! h 402 unst)"
-               "(put! h 402 0)" "adopt unstable case 4 got 0 want 1")
-          (vec "a refused open reads as admitted"
-               "(put! h 402 unst)\n    (return (if (> a 3) -8 0))"
-               "(put! h 402 unst)\n    (return 0)" "adopt case 12 got 0 want -8")
-          (vec "a short handle is written"
-               "(slice-null? ed) (< (len h) 4736)"
-               "(slice-null? ed) (< (len h) 4735)" "adopt short case 0 got 0 want -6")
-          (vec "the creation barrier flushes the name dir twice"
-               "5 8 1 1 14   6 9 1 1 14\n   1 20"
-               "5 8 1 1 14   5 9 1 1 14\n   1 20" "request case 28169 got 2309 want 2310")
-          (vec "genesis and log-1 written in the wrong order"
-               "10 0 0 2 0   10 1 0 2 0"
-               "10 1 0 2 0   10 0 0 2 0" "request case 4 got 266 want 10")
-          (vec "the handle gets mode and class swapped"
-               "(put-u16! h 387 (load-u16 ed 288))"
-               "(put! h 387 (at ed 289))\n  (put! h 388 (at ed 288))" "adopt mode case 16 got 1 want 2")
-          (vec "admission compares the probe with the mode"
-               "(at ed 288) (at ed 289) probed"
-               "(at ed 289) (at ed 288) probed" "adopt writable case 64 got 0 want 1")
-          (vec "S9 swaps an inherited mode and class"
-               "(return (bit-or (bit-or dm (shl dc 8))"
-               "(return (bit-or (bit-or dc (shl dm 8))"
-               "store case 60 word 0 got -8:316:--/-300: want 0:0:--/-300:")
-          (vec "S9 swaps a fresh mode and class"
-               "(bit-or (if (= bm 0) 2 bm) (shl bc 8))"
-               "(bit-or bc (shl (if (= bm 0) 2 bm) 8))"
-               "store case 50 word 3 got w:ed1/.destroying@0+36=3786269 want w:ed1/.destroying@0+36=12602520")
-          (vec "S9 stores the requested pair swapped"
-               "(ptr-put-u8! out_mc oi om) (ptr-put-u8! out_mc (+ oi 1) oc)"
-               "(ptr-put-u8! out_mc oi oc) (ptr-put-u8! out_mc (+ oi 1) om)"
-               "store case 50 word 3 got w:ed1/.destroying@0+36=3786269 want w:ed1/.destroying@0+36=12602520")))
+    (mutant-table
+      ("ancestry flushed after .created" "2 0 1 1 14   3 4 1 1 14" "3 4 1 1 14   2 0 1 1 14"
+       "request case 28169 got 1027 want 2")
+      (".stable deleted before .created" "7 4 0 0 0    7 5 0 0 0    8 6 0 0 0" "7 5 0 0 0    7 4 0 0 0    8 6 0 0 0"
+       "request case 2562 got 1287 want 1031")
+      (".destroying unlinked before the last sync" "4 16 1 1 15  1 24 0 0 0\n   7 6 0 0 0"
+       "7 6 0 0 0  1 24 0 0 0\n   4 16 1 1 15" "request case 2562 got 1543 want 6145")
+      ("missing .stable flushed by the barrier" "3 5 67 1 14" "3 5 3 1 14" "request case 10258 got 1283 want 1796")
+      ("absent torn marker synced" "4 12 133 1 0" "4 12 5 1 0" "request case 2588 got 3076 want 1291")
+      ("creation dir sync dropped" "4 11 1 1 14" "4 11 2 1 14" "end case 23054 got 36965124 want 0")
+      ("failed intent write quarantines data" "11 6 0 2 15" "11 6 0 2 14" "quarantine case 7681 got 14 want 15")
+      ("failed final sync writes a marker" "5 17 1 1 13" "5 17 1 1 15" "quarantine case 71687 got 15 want 13")
+      ("inherited intent skips its class probe" "12 0 9 3 0" "12 0 1 3 0" "request case 7 got 12 want 2")
+      ("garbage removal has a protocol" "(0 2 255 7 25 37)" "(0 2 2 7 25 37)" "bad kind case 2 got 132615 want -1")
+      ("negative word accepted" "(u> q 4294967295)" "(> q 4294967295)" "bad word case 2 got 132615 want -1")
+      ("a quarantine ends in success" "(if (= op quar) (return -7))" "(if (= op quar) (return 0))"
+       "quarantined end case 7 got 0 want -7")
+      ("dead rows run" "(if (!= op (table-ref ed_flow_rows b)) (return -1))" "" "dead row case 0 got 0 want -1")
+      ("a missing class reads as a failed flush" "(= rule 3)) (return -8))" "(= rule 3)) (return -7))"
+       "failure case 47 got -7 want -8")
+      ("a failed flush keeps its raw status" "(and (< rc 0) (!= rule 1))" "(< rc 0)"
+       "quarantine case 7 got 65529 want 15")
+      ("found entries fail" "(and (!= rc 0) (!= rule 0))" "(!= rc 0)" "request case 2561 got 65529 want 1547")
+      ("found entries are forgotten" "(if (and (= op 7) (> rc 0)) (set! fl" "(if (and (= op 7) (> rc 1)) (set! fl"
+       "request case 2566 got 1547 want 3588")
+      ("found entries are remembered" "(bit-and (shr q 24) 127)" "(bit-and (shr q 24) 255)"
+       "caller flag case 0 got 3588 want 1547")
+      ("any required flag suffices" "(if (= (bit-and fl need) need)" "(if (or (= need 0) (!= (bit-and fl need) 0))"
+       "request case 7 got 12 want 2")
+      ("an armed fault trusts the open scan" "(and (= armed 0) (!= (at h 2586) 0))" "(!= (at h 2586) 0)"
+       "plan case 578 got 38 want 62")
+      ("a consumed listing trusts the open scan" "(and (= armed 0) (!= (at h 2586) 0))" "(= armed 0)"
+       "plan case 2 got 38 want 62")
+      ("a valid .stable is not reported" "(bit-or m 64) m)" "m m)" "plan case 18 got 58 want 122")
+      ("generation 1 skips the creation barrier" "(u< sg 2)" "(u< sg 1)" "plan case 1042 got 120 want 122")
+      ("an unstable open skips the creation barrier" "(or (= sv 0) (!= wu 0) (u< sg 2))" "(or (= sv 0) (u< sg 2))"
+       "plan case 2098 got 120 want 122")
+      ("a poisoned handle reads as read-only"
+       "(if (!= pois 0) (return -13))\n  (if (= wr 0) (return -9))\n  (if (!= mp"
+       "(if (= wr 0) (return -9))\n  (if (!= pois 0) (return -13))\n  (if (!= mp" "plan case 1 got -9 want -13")
+      ("the exact class is not enough" "(< probed cls)" "(<= probed cls)" "adopt writable case 56 got 0 want 1")
+      ("quarantined editions stay writable" "(< probed cls)) (!= quar 0))" "(< probed cls)) (< quar 0))"
+       "adopt writable case 576 got 1 want 0")
+      ("an unstable edition opens read-only" "(if (or (!= need 0) (!= unst 0)) (bit-or deg 4) deg)"
+       "(if (!= need 0) (bit-or deg 4) deg)" "adopt case 12 got 0 want -8")
+      ("a lone manifest.1 generation is lost" "(if (= (at ed 857) 0) (return 1))"
+       "(if (= (at ed 857) 0) (return 0))" "adopt generation case 1 got 5 want 7")
+      ("the losing generation is published" "adm_s_open_slot ed) 1) 896 864)" "adm_s_open_slot ed) 1) 864 896)"
+       "adopt generation case 0 got 7 want 5")
+      ("device and inode swapped" "(put-u64! h 464 (load-u64 ed 928))\n  (put-u64! h 472 (load-u64 ed 936))"
+       "(put-u64! h 464 (load-u64 ed 936))\n  (put-u64! h 472 (load-u64 ed 928))"
+       "adopt dev case 0 got 999003 want 888002")
+      ("the edition id is one byte off" "(slice-memcpy! h 370 ed 4 17)" "(slice-memcpy! h 370 ed 5 17)"
+       "adopt id case 0 got 0 want 1")
+      ("instability is not published" "(put! h 402 unst)" "(put! h 402 0)" "adopt unstable case 4 got 0 want 1")
+      ("a refused open reads as admitted" "(put! h 402 unst)\n    (return (if (> a 3) -8 0))"
+       "(put! h 402 unst)\n    (return 0)" "adopt case 12 got 0 want -8")
+      ("a short handle is written" "(slice-null? ed) (< (len h) 4736)" "(slice-null? ed) (< (len h) 4735)"
+       "adopt short case 0 got 0 want -6")
+      ("the creation barrier flushes the name dir twice" "5 8 1 1 14   6 9 1 1 14\n   1 20"
+       "5 8 1 1 14   5 9 1 1 14\n   1 20" "request case 28169 got 2309 want 2310")
+      ("genesis and log-1 written in the wrong order" "10 0 0 2 0   10 1 0 2 0" "10 1 0 2 0   10 0 0 2 0"
+       "request case 4 got 266 want 10")
+      ("the handle gets mode and class swapped" "(put-u16! h 387 (load-u16 ed 288))"
+       "(put! h 387 (at ed 289))\n  (put! h 388 (at ed 288))" "adopt mode case 16 got 1 want 2")
+      ("admission compares the probe with the mode" "(at ed 288) (at ed 289) probed"
+       "(at ed 289) (at ed 288) probed" "adopt writable case 64 got 0 want 1")
+      ("S9 swaps an inherited mode and class" "(return (bit-or (bit-or dm (shl dc 8))"
+       "(return (bit-or (bit-or dc (shl dm 8))" "store case 60 word 0 got -8:316:--/-300: want 0:0:--/-300:")
+      ("S9 swaps a fresh mode and class" "(bit-or (if (= bm 0) 2 bm) (shl bc 8))"
+       "(bit-or bc (shl (if (= bm 0) 2 bm) 8))"
+       "store case 50 word 3 got w:ed1/.destroying@0+36=3786269 want w:ed1/.destroying@0+36=12602520")
+      ("S9 stores the requested pair swapped" "(ptr-put-u8! out_mc oi om) (ptr-put-u8! out_mc (+ oi 1) oc)"
+       "(ptr-put-u8! out_mc oi oc) (ptr-put-u8! out_mc (+ oi 1) om)"
+       "store case 50 word 3 got w:ed1/.destroying@0+36=3786269 want w:ed1/.destroying@0+36=12602520")))
 
   ;; Mutants of the protocol executor in adm_store_posix.c: requests, their order and their results.
   (def- flow-request-mutants () -> (list (vec any))
-    (list (vec "ancestry flush request ignored"
-               "case 2: rc = ancestry_flush(s, f->cls); break;"
-               "case 2: rc = ancestry_flush(s, 0); break;"
-               "store case 0 word 18 got f:ed1/.created want f:container")
-          (vec "marker flush request ignored"
-               "case 3: rc = flush_named(s, f->fd[0], arg, false); break;"
-               "case 3: break;"
-               "store case 0 word 19 got f:ed1 want f:ed1/.created")
-          (vec "content delete request ignored"
-               "case 8: rc = delete_edition_contents_except_depth(s, f->fd[0], arg, true); break;"
-               "case 8: break;"
-               "store case 50 word 0 got -7:260:--/-300: want 0:0:--/-300:")
-          (vec "edition dir left behind"
-               "rc = safe_unlinkat(s, f->fd[1], f->dir, true); break;"
-               "break;"
-               "store case 50 word 0 got 0:256:--/-300: want 0:0:--/-300:")
-          (vec "class probe always passes"
-               "case 12: rc = adm_store_detect_class(s) < f->cls; break;"
-               "case 12: break;"
-               "store case 110 word 0 got -300:0:--/-300: want -800:316:--/-300:")
-          (vec "exact class refused"
-               "adm_store_detect_class(s) < f->cls;"
-               "adm_store_detect_class(s) <= f->cls;"
-               "store case 70 word 0 got -800:316:--/-300: want -300:0:--/-300:")
-          (vec "memory quarantine lost"
-               "case 13: adm_store_mark_intent_quarantine(s, f->name, id); break;"
-               "case 13: break;"
-               "store case 53 word 5 got -7:0:--/-300:1296225 want -7:0:-I/-300:1296225")
-          (vec "data quarantine lost"
-               "case 14: record_data_quarantine(s, f->fd[0], f->name, id); break;"
-               "case 14: break;"
-               "store case 2 word 4 got -7:268:--/0:2993547 want -7:332:D-/-800:13237898")
-          (vec "durable mode hidden from the leaf"
-               "(flags | sync) << 24"
-               "flags << 24"
-               "store case 0 word 13 got @create.before_created want f:ed1")
-          (vec "data files not flushed"
-               "data[a], len[a], sync);"
-               "data[a], len[a], 0);"
-               "store case 0 word 6 got w:ed1/log-1.adml@0+36=13492389 want f:ed1/genesis.adms")
-          (vec "marker not flushed"
-               "file, buf, len, f->mode != ADM_DUR_MODE_NONE);"
-               "file, buf, len, 0);"
-               "store case 0 word 16 got @create.after_created want f:ed1/.created")
-          (vec "two sync tags swapped"
-               "\"create-init-dir\", \"create-stable-dir\""
-               "\"create-stable-dir\", \"create-init-dir\""
-               "store case 7 word 3 got -7:348:D-/-9:7320222 want -7:260:--/-300:14510183")
-          (vec "two step tags swapped"
-               "\"create.before_created\", \"create.after_created\""
-               "\"create.after_created\", \"create.before_created\""
-               "store case 0 word 14 got @create.after_created want @create.before_created")
-          (vec "prepare ignores its plan"
-               "run_flow(&f, FLOW_PREPARE, pm)"
-               "run_flow(&f, FLOW_PREPARE, 0)"
-               "store case 0 word 29 got @open.after_creation_barrier want f:container")
-          (vec "a failed stabilization only degrades"
-               "AdmStatus st = adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 2 + (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK));"
-               (cat "int64_t phase = 2 + (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK);"
-                    " bool unstable = h->was_unstable; h->was_unstable = false;"
-                    " AdmStatus st = adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), phase); h->was_unstable = unstable;")
-               "store case 31 word 0 got -9:284:--/0:11457341 want -7:284:--/0:9320584")
-          (vec "a refused admission continues"
-               "    if (rc) return (AdmStatus)rc;\n    if (h->writable &&"
-               "    if (h->writable &&" "store case 2 word 4 got -7:332:D-/-9:9192338 want -7:332:D-/-800:13237898")
-          (vec "require_writable is dropped"
-               "opts->require_writable, cls, quar);"
-               "0, cls, quar);" "store case 90 word 0 got -9:348:--/-9: want -800:348:--/-9:")
-          (vec "S7 destroys without a preflight"
-               "open_and_run(&f, FLOW_DESTROY, FLOW_PREFLIGHT)"
-               "open_and_run(&f, FLOW_DESTROY, 0)"
-               "store case 52 word 0 got -7:444:-I/-300:3140870 want -7:444:-I/-700:12517142")
-          (vec "S9 takes the mode of the old record"
-               "create ? r->mode : mc[2 * i],"
-               "r->mode," "store case 50 word 0 got -1:284:--/0: want 0:0:--/-300:")
-          (vec "an absent entry counts as found"
-               "rc ? rc : 1;"
-               "rc;" "store case 1 word 0 got -7:257:--/-300:14288357 want -7:257:--/-300:13461558")
-          (vec "destruction deletes .stable before .created"
-               "case 7: rc = safe_unlinkat(s, f->fd[0], arg, false); break;"
-               "case 7: rc = safe_unlinkat(s, f->fd[0], !f->budget && a < 6 ? k_flow_names[9 - a] : arg, false); break;"
-               "store case 50 word 11 got u:ed1/.stable want u:ed1/.created")
-          (vec "destruction leaves .created to the listed delete"
-               "case 7: rc = safe_unlinkat(s, f->fd[0], arg, false); break;"
-               "case 7: rc = !f->budget && a == 4 ? 0 : safe_unlinkat(s, f->fd[0], arg, false); break;"
-               "store case 50 word 11 got u:ed1/.stable want u:ed1/.created")
-          (vec "the listed delete takes .destroying too"
-               "delete_edition_contents_except_depth(s, f->fd[0], arg, true);"
-               "delete_edition_contents_except_depth(s, f->fd[0], \"\", true);"
-               "store case 50 word 14 got u:ed1/.destroying want u:ed1/data")))
+    (mutant-table
+      ("ancestry flush request ignored" "case 2: rc = ancestry_flush(s, f->cls); break;"
+       "case 2: rc = ancestry_flush(s, 0); break;" "store case 0 word 18 got f:ed1/.created want f:container")
+      ("marker flush request ignored" "case 3: rc = flush_named(s, f->fd[0], arg, false); break;" "case 3: break;"
+       "store case 0 word 19 got f:ed1 want f:ed1/.created")
+      ("content delete request ignored"
+       "case 8: rc = delete_edition_contents_except_depth(s, f->fd[0], arg, true); break;" "case 8: break;"
+       "store case 50 word 0 got -7:260:--/-300: want 0:0:--/-300:")
+      ("edition dir left behind" "rc = safe_unlinkat(s, f->fd[1], f->dir, true); break;" "break;"
+       "store case 50 word 0 got 0:256:--/-300: want 0:0:--/-300:")
+      ("class probe always passes" "case 12: rc = adm_store_detect_class(s) < f->cls; break;" "case 12: break;"
+       "store case 110 word 0 got -300:0:--/-300: want -800:316:--/-300:")
+      ("exact class refused" "adm_store_detect_class(s) < f->cls;" "adm_store_detect_class(s) <= f->cls;"
+       "store case 70 word 0 got -800:316:--/-300: want -300:0:--/-300:")
+      ("memory quarantine lost" "case 13: adm_store_mark_intent_quarantine(s, f->name, id); break;"
+       "case 13: break;" "store case 53 word 5 got -7:0:--/-300:1296225 want -7:0:-I/-300:1296225")
+      ("data quarantine lost" "case 14: record_data_quarantine(s, f->fd[0], f->name, id); break;" "case 14: break;"
+       "store case 2 word 4 got -7:268:--/0:2993547 want -7:332:D-/-800:13237898")
+      ("durable mode hidden from the leaf" "(flags | sync) << 24" "flags << 24"
+       "store case 0 word 13 got @create.before_created want f:ed1")
+      ("data files not flushed" "data[a], len[a], sync);" "data[a], len[a], 0);"
+       "store case 0 word 6 got w:ed1/log-1.adml@0+36=13492389 want f:ed1/genesis.adms")
+      ("marker not flushed" "file, buf, len, f->mode != ADM_DUR_MODE_NONE);" "file, buf, len, 0);"
+       "store case 0 word 16 got @create.after_created want f:ed1/.created")
+      ("two sync tags swapped" "\"create-init-dir\", \"create-stable-dir\""
+       "\"create-stable-dir\", \"create-init-dir\""
+       "store case 7 word 3 got -7:348:D-/-9:7320222 want -7:260:--/-300:14510183")
+      ("two step tags swapped" "\"create.before_created\", \"create.after_created\""
+       "\"create.after_created\", \"create.before_created\""
+       "store case 0 word 14 got @create.after_created want @create.before_created")
+      ("prepare ignores its plan" "run_flow(&f, FLOW_PREPARE, pm)" "run_flow(&f, FLOW_PREPARE, 0)"
+       "store case 0 word 29 got @open.after_creation_barrier want f:container")
+      ("a failed stabilization only degrades"
+       "AdmStatus st = adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), 2 + (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK));"
+       (cat "int64_t phase = 2 + (run_flow(&f, FLOW_PREPARE, pm) != ADM_OK);"
+            " bool unstable = h->was_unstable; h->was_unstable = false;"
+            " AdmStatus st = adm_sp_s_handle_state((uint8_t *)h, sizeof(*h), phase); h->was_unstable = unstable;")
+       "store case 31 word 0 got -9:284:--/0:11457341 want -7:284:--/0:9320584")
+      ("a refused admission continues" "    if (rc) return (AdmStatus)rc;\n    if (h->writable &&"
+       "    if (h->writable &&" "store case 2 word 4 got -7:332:D-/-9:9192338 want -7:332:D-/-800:13237898")
+      ("require_writable is dropped" "opts->require_writable, cls, quar);" "0, cls, quar);"
+       "store case 90 word 0 got -9:348:--/-9: want -800:348:--/-9:")
+      ("S7 destroys without a preflight" "open_and_run(&f, FLOW_DESTROY, FLOW_PREFLIGHT)"
+       "open_and_run(&f, FLOW_DESTROY, 0)"
+       "store case 52 word 0 got -7:444:-I/-300:3140870 want -7:444:-I/-700:12517142")
+      ("S9 takes the mode of the old record" "create ? r->mode : mc[2 * i]," "r->mode,"
+       "store case 50 word 0 got -1:284:--/0: want 0:0:--/-300:")
+      ("an absent entry counts as found" "rc ? rc : 1;" "rc;"
+       "store case 1 word 0 got -7:257:--/-300:14288357 want -7:257:--/-300:13461558")
+      ("destruction deletes .stable before .created" "case 7: rc = safe_unlinkat(s, f->fd[0], arg, false); break;"
+       "case 7: rc = safe_unlinkat(s, f->fd[0], !f->budget && a < 6 ? k_flow_names[9 - a] : arg, false); break;"
+       "store case 50 word 11 got u:ed1/.stable want u:ed1/.created")
+      ("destruction leaves .created to the listed delete"
+       "case 7: rc = safe_unlinkat(s, f->fd[0], arg, false); break;"
+       "case 7: rc = !f->budget && a == 4 ? 0 : safe_unlinkat(s, f->fd[0], arg, false); break;"
+       "store case 50 word 11 got u:ed1/.stable want u:ed1/.created")
+      ("the listed delete takes .destroying too" "delete_edition_contents_except_depth(s, f->fd[0], arg, true);"
+       "delete_edition_contents_except_depth(s, f->fd[0], \"\", true);"
+       "store case 50 word 14 got u:ed1/.destroying want u:ed1/data")))
 
   ;; Mutants of the targets, records and handle fields that the callers of the executor choose.
   (def- flow-argument-mutants () -> (list (vec any))
-    (list (vec "the root flush goes to the name dir"
-               "flush_dir_fd(s, f->fd[op - 4], arg"
-               "flush_dir_fd(s, f->fd[op == 4 ? 0 : 1], arg" "store case 0 word 22 got f:name want f:root")
-          (vec "genesis written as zeros"
-               "{ c->genesis,"
-               "{ NULL,"
-               "store case 0 word 5 got w:ed1/genesis.adms@0+64=315690 want w:ed1/genesis.adms@0+64=2072901")
-          (vec "the class written as the mode"
-               "AdmCreationRec rec = { .mode = f->mode, .cls = f->cls,"
-               "AdmCreationRec rec = { .mode = f->mode, .cls = f->mode,"
-               "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
-          (vec "creation record swaps mode and class"
-               "AdmCreationRec rec = { .mode = f->mode, .cls = f->cls,"
-               "AdmCreationRec rec = { .mode = f->cls, .cls = f->mode,"
-               "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
-          (vec "intent record swaps mode and class"
-               "AdmDestroyRec rec = { .mode = f->mode, .cls = f->cls };"
-               "AdmDestroyRec rec = { .mode = f->cls, .cls = f->mode };"
-               "store case 50 word 3 got w:ed1/.destroying@0+36=3786269 want w:ed1/.destroying@0+36=12602520")
-          (vec "S4 creates with mode and class swapped"
-               "dur_mode, dur_class, heap_budget, files };"
-               "dur_class, dur_mode, heap_budget, files };"
-               "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
-          (vec "preparation swaps mode and class"
-               "h->dur_mode, h->dur_class,\n"
-               "h->dur_class, h->dur_mode,\n"
-               "store case 1 word 5 got -7:284:--/0:1338634 want -7:284:--/0:2628482")
-          (vec "preparation changes the budget"
-               "h->heap_budget, NULL };"
-               "h->heap_budget + 1, NULL };"
-               "store case 1 word 5 got -7:284:--/0:653555 want -7:284:--/0:2628482")
-          (vec "S7 swaps mode and class"
-               "ed.destroy_rec.mode, ed.destroy_rec.cls, 0"
-               "ed.destroy_rec.cls, ed.destroy_rec.mode, 0"
-               "store case 70 word 0 got -800:316:--/-300: want -300:0:--/-300:")
-          (vec "S4 recovery swaps mode and class"
-               "create ? r->mode : mc[2 * i],\n                     create ? r->cls :"
-               "create ? r->cls : mc[2 * i],\n                     create ? r->mode :"
-               "store case 80 word 0 got -8:316:--/-300: want 0:284:--/0:")
-          (vec "S9 swaps mode and class"
-               "r->mode : mc[2 * i],\n                     create ? r->cls : mc[2 * i + 1],"
-               "r->mode : mc[2 * i + 1],\n                     create ? r->cls : mc[2 * i],"
-               "store case 50 word 3 got w:ed1/.destroying@0+36=3786269 want w:ed1/.destroying@0+36=12602520")
-          (vec "the empty manifest is not zero"
-               "memset(zeros, 0, sizeof(zeros))"
-               "memset(zeros, 1, sizeof(zeros))"
-               "store case 0 word 11 got w:ed1/manifest.1@0+65536=15201203 want w:ed1/manifest.1@0+65536=15989208")
-          (vec "the empty manifest goes out in half pages"
-               "uint8_t zeros[4096];"
-               "uint8_t zeros[2048];" "chunk writes case 0 got 32 want 16")
-          (vec "the empty manifest is one byte short"
-               "manifest0_len, ADM_ADMN_SLOT_BYTES };"
-               "manifest0_len, ADM_ADMN_SLOT_BYTES - 1 };"
-               "store case 0 word 11 got w:ed1/manifest.1@0+65535=16056056 want w:ed1/manifest.1@0+65536=15989208")
-          (vec "the ancestry flush takes the mode"
-               "case 2: rc = ancestry_flush(s, f->cls);"
-               "case 2: rc = ancestry_flush(s, f->mode);"
-               "store case 0 word 27 got ancestors=other want ancestors=TERM")
-          (vec "the class probe takes the mode"
-               "adm_store_detect_class(s) < f->cls;"
-               "adm_store_detect_class(s) < f->mode;"
-               "store case 70 word 0 got -800:316:--/-300: want -300:0:--/-300:")
-          (vec "creation passes the name dir as root"
-               "{ -1, nd.name_fd, nd.root_fd }"
-               "{ -1, nd.name_fd, nd.name_fd }" "store case 0 word 22 got f:name want f:root")
-          (vec "preparation passes the edition as every dir"
-               "{ h->ed_fd, h->name_fd, h->root_fd }, h->dur"
-               "{ h->ed_fd, h->ed_fd, h->ed_fd }, h->dur" "store case 0 word 33 got f:ed1 want f:name")
-          (vec "S7 passes the name dir as root"
-               "{ -1, h->name_fd, h->root_fd }, ed.destroy"
-               "{ -1, h->name_fd, h->name_fd }, ed.destroy"
-               "store case 54 word 2 got -7:316:--/-300:14789901 want -7:316:--/-300:3276515")
-          (vec "S9 passes the name dir as root"
-               "{ -1, fd, nd->root_fd }"
-               "{ -1, fd, fd }" "store case 50 word 9 got f:name want f:root")
-          (vec "a table op has no case"
-               "case 16: rc = check_active_intent_quarantine(s, f->fd[0], f->name, id); break;"
-               "" "store case 52 word 0 got -7:444:-I/-700:10634220 want -7:444:-I/-700:12517142")))
+    (mutant-table
+      ("the root flush goes to the name dir" "flush_dir_fd(s, f->fd[op - 4], arg"
+       "flush_dir_fd(s, f->fd[op == 4 ? 0 : 1], arg" "store case 0 word 22 got f:name want f:root")
+      ("genesis written as zeros" "{ c->genesis," "{ NULL,"
+       "store case 0 word 5 got w:ed1/genesis.adms@0+64=315690 want w:ed1/genesis.adms@0+64=2072901")
+      ("the class written as the mode" "AdmCreationRec rec = { .mode = f->mode, .cls = f->cls,"
+       "AdmCreationRec rec = { .mode = f->mode, .cls = f->mode,"
+       "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
+      ("creation record swaps mode and class" "AdmCreationRec rec = { .mode = f->mode, .cls = f->cls,"
+       "AdmCreationRec rec = { .mode = f->cls, .cls = f->mode,"
+       "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
+      ("intent record swaps mode and class" "AdmDestroyRec rec = { .mode = f->mode, .cls = f->cls };"
+       "AdmDestroyRec rec = { .mode = f->cls, .cls = f->mode };"
+       "store case 50 word 3 got w:ed1/.destroying@0+36=3786269 want w:ed1/.destroying@0+36=12602520")
+      ("S4 creates with mode and class swapped" "dur_mode, dur_class, heap_budget, files };"
+       "dur_class, dur_mode, heap_budget, files };" "store case 0 word 0 got 0:284:--/-600: want 0:284:--/0:")
+      ("preparation swaps mode and class" "h->dur_mode, h->dur_class,\n" "h->dur_class, h->dur_mode,\n"
+       "store case 1 word 5 got -7:284:--/0:1338634 want -7:284:--/0:2628482")
+      ("preparation changes the budget" "h->heap_budget, NULL };" "h->heap_budget + 1, NULL };"
+       "store case 1 word 5 got -7:284:--/0:653555 want -7:284:--/0:2628482")
+      ("S7 swaps mode and class" "ed.destroy_rec.mode, ed.destroy_rec.cls, 0"
+       "ed.destroy_rec.cls, ed.destroy_rec.mode, 0"
+       "store case 70 word 0 got -800:316:--/-300: want -300:0:--/-300:")
+      ("S4 recovery swaps mode and class" "create ? r->mode : mc[2 * i],\n                     create ? r->cls :"
+       "create ? r->cls : mc[2 * i],\n                     create ? r->mode :"
+       "store case 80 word 0 got -8:316:--/-300: want 0:284:--/0:")
+      ("S9 swaps mode and class" "r->mode : mc[2 * i],\n                     create ? r->cls : mc[2 * i + 1],"
+       "r->mode : mc[2 * i + 1],\n                     create ? r->cls : mc[2 * i],"
+       "store case 50 word 3 got w:ed1/.destroying@0+36=3786269 want w:ed1/.destroying@0+36=12602520")
+      ("the empty manifest is not zero" "memset(zeros, 0, sizeof(zeros))" "memset(zeros, 1, sizeof(zeros))"
+       "store case 0 word 11 got w:ed1/manifest.1@0+65536=15201203 want w:ed1/manifest.1@0+65536=15989208")
+      ("the empty manifest goes out in half pages" "uint8_t zeros[4096];" "uint8_t zeros[2048];"
+       "chunk writes case 0 got 32 want 16")
+      ("the empty manifest is one byte short" "manifest0_len, ADM_ADMN_SLOT_BYTES };"
+       "manifest0_len, ADM_ADMN_SLOT_BYTES - 1 };"
+       "store case 0 word 11 got w:ed1/manifest.1@0+65535=16056056 want w:ed1/manifest.1@0+65536=15989208")
+      ("the ancestry flush takes the mode" "case 2: rc = ancestry_flush(s, f->cls);"
+       "case 2: rc = ancestry_flush(s, f->mode);" "store case 0 word 27 got ancestors=other want ancestors=TERM")
+      ("the class probe takes the mode" "adm_store_detect_class(s) < f->cls;" "adm_store_detect_class(s) < f->mode;"
+       "store case 70 word 0 got -800:316:--/-300: want -300:0:--/-300:")
+      ("creation passes the name dir as root" "{ -1, nd.name_fd, nd.root_fd }" "{ -1, nd.name_fd, nd.name_fd }"
+       "store case 0 word 22 got f:name want f:root")
+      ("preparation passes the edition as every dir" "{ h->ed_fd, h->name_fd, h->root_fd }, h->dur"
+       "{ h->ed_fd, h->ed_fd, h->ed_fd }, h->dur" "store case 0 word 33 got f:ed1 want f:name")
+      ("S7 passes the name dir as root" "{ -1, h->name_fd, h->root_fd }, ed.destroy"
+       "{ -1, h->name_fd, h->name_fd }, ed.destroy"
+       "store case 54 word 2 got -7:316:--/-300:14789901 want -7:316:--/-300:3276515")
+      ("S9 passes the name dir as root" "{ -1, fd, nd->root_fd }" "{ -1, fd, fd }"
+       "store case 50 word 9 got f:name want f:root")
+      ("a table op has no case" "case 16: rc = check_active_intent_quarantine(s, f->fd[0], f->name, id); break;" ""
+       "store case 52 word 0 got -7:444:-I/-700:10634220 want -7:444:-I/-700:12517142")))
 
   ;; All adapter mutants of the edition protocols, killed by the same suite.
   (def flow-c-mutants () -> (list (vec any)) (append (flow-request-mutants) (flow-argument-mutants)))
@@ -664,224 +589,209 @@
   ;; Mutants of adm_s_file_step in adm_store_leaf_s.aln and the first mismatch of c_core/posix_leaf_s_io.aln: pins,
   ;; evictions and cached descriptors.
   (def- file-slot-mutants () -> (list (vec any))
-    (list
-          (vec "a second manifest link is accepted" "(if (= i 2) -2 -1)" "(if (>= i 1) -2 -1)"
-               "store case 20 word 31 got o2nbc:ed#26/log-1.adml#35 want c:manifest.1#34")
-          (vec "a second log link is refused" "(if (= i 2) -2 -1)" "-1"
-               "store case 19 word 33 got c:log-1.adml#35 want o0nbc:ed#26/.created#36")
-          (vec "manifest.1 pinned without its scan bit" "(shl 8192 i)" "(shl 8192 (bit-and i 2))"
-               "pins case 9 got 12=-6,-1,-1 want 1=-6,-1,-1")
-          (vec "the log is pinned without a manifest" "(and (= i 2) (< (call-leaf adm_s_io_fd h 432) 0)"
-               "(and (= i 3) (< (call-leaf adm_s_io_fd h 432) 0)" "pins case 1 got =0,-1,-1 want =-6,-1,-1")
-          (vec "the log needs both manifests"
-               "(< (call-leaf adm_s_io_fd h 432) 0) (< (call-leaf adm_s_io_fd h 436) 0)"
-               "(or (< (call-leaf adm_s_io_fd h 432) 0) (< (call-leaf adm_s_io_fd h 436) 0))"
-               "pins case 3 got =-6,70,-1 want =0,70,-1")
-          (vec "a pin that the open kept is opened again" "(and (< fd 0) (!=" "(and (< fd 9999) (!="
-               "pins case 11 got 1=-6,-1,-1 want =0,70,-1")
-          (vec "a read-only open keeps its pins" "(if (>= fd 0) (return (call-leaf adm_s_io_close w fd 18)))" ""
-               "pins case 2 got =0,70,-1 want 4=0,-1,-1")
-          (vec "a read-only open drops one pin" "(if (= i 2) (return 0))" "(if (= i 1) (return 0))"
-               "pins case 4 got =0,-1,71 want 5=0,-1,-1")
-          (vec "a dropped pin keeps its number" "(put-u32! h (+ 432 (* i 4)) 4294967295)" ""
-               "pins case 2 got 4=0,70,-1 want 4=0,-1,-1")
-          (vec "an ignorable pin fails the open" "(if (= k 12) -1 0)" "0" "pins case 9 got 1=-1,-1,-1 want 1=-6,-1,-1")
-          (vec "a failed eviction does not poison" "(put! h 417 1)\n  (return (call-leaf adm_s_io_ask w 15 13))"
-               "(return (call-leaf adm_s_io_ask w 15 13))"
-               "store case 31 word 10 got =-7:-dq01L1#15749903 want =-7:pdq01L1#15749903")
-          (vec "a failed flush writes no quarantine record" "(return (call-leaf adm_s_io_ask w 15 13))" "(return -7)"
-               "store case 31 word 3 got =-7:pd-01L1#15749903 want o0nbc:ed#13/.write-failed")
-          (vec "a failed eviction opens the next file"
-               "(if (!= (bit-and (load-u64 w 24) 8) 0) (return (call-leaf adm_s_io_fail h w)))\n    (return (call-leaf adm_s_io_fill w 0))"
-               "(return (call-leaf adm_s_io_fill w 0))" "store case 2 word 58 got 22:209366 want 22:12611209")
-          (vec "a clean victim is flushed" "(= (bit-and rc 4) 0) (!=" "(= (bit-and rc 4) 9) (!="
-               "store case 4 word 1 got f:seg-1-0.adms#25 want c:seg-1-0.adms#25")
-          (vec "a dirty victim is not flushed" "(= (bit-and rc 4) 0) (!=" "(= (bit-and rc 4) 4) (!="
-               "store case 2 word 1 got c:seg-1-0.adms#25 want f:seg-1-0.adms#25")
-          (vec "a victim is flushed without durability" "(or (= (bit-and rc 4) 0) (!= (bit-and bits 3) 2))"
-               "(or (= (bit-and rc 4) 0) (= (bit-and bits 1) 1))"
-               "store case 3 word 1 got f:seg-1-0.adms#21 want c:seg-1-0.adms#21")
-          (vec "a poisoned handle flushes its victim again" "(!= (bit-and bits 3) 2)" "(= (bit-and bits 2) 0)"
-               "store case 31 word 26 got f:seg-1-0.adms#25 want c:seg-1-0.adms#25")
-          (vec "a flushed victim is not noted" "(return (if (= rc 0) (call-leaf adm_s_io_ask w 4 4)"
-               "(return (if (= rc 9) (call-leaf adm_s_io_ask w 4 4)"
-               "store case 2 word 7 got =0:-d-01L1#9383845 want =0:-d-01L1#11700961")
-          (vec "a victim that failed its flush is noted" "(return (if (= rc 0) (call-leaf adm_s_io_ask w 4 4)"
-               "(return (if (= rc rc) (call-leaf adm_s_io_ask w 4 4)"
-               "store case 2 word 58 got 22:15885608 want 22:12611209")
-          (vec "without durability a flush keeps the early note"
-               "(if (!= (bit-and bits 128) 0) (return (call-leaf adm_s_io_ask w 8 5)))\n        (return"
-               "(if (= (bit-and bits 130) 130) (return (call-leaf adm_s_io_ask w 8 5)))\n        (return"
-               "store case 29 word 1 got =0:-d-01L1#11700961 want =0:-d-01L1#9383846")
-          (vec "a write keeps the early note"
-               "(if (= (bit-and (load-u64 w 24) 128) 0) (call-leaf adm_s_io_ask w 9 8) (call-leaf adm_s_io_ask w 8 5))"
-               "(call-leaf adm_s_io_ask w 9 8)" "store case 2 word 29 got =0:-d-01L1#3794897 want =0:-d-01L1#6551178")
-          (vec "an early flush is flushed again" "(if (= rc 0) (return (call-leaf adm_s_io_found"
-               "(if (= rc rc) (return (call-leaf adm_s_io_found"
-               "store case 2 word 8 got f:seg-2-0.adms#26 want F:ed#13")
-          (vec "a close keeps the early note"
-               "(return (if (= (bit-and (load-u64 w 24) 128) 0) 0 (call-leaf adm_s_io_ask w 20 5)))" "(return 0)"
-               "store case 26 word 8 got =0:-d-01L1#11700961 want =0:-d-01L1#9383846")
-          (vec "a close keeps the slot" "((= k 4) (return (call-leaf adm_s_io_drop h w (bit-and rc 1))))"
-               "((= k 4) (return (call-leaf adm_s_io_drop h w 0)))" "closed case 11 got 0 want -16")
-          (vec "a write uses a read-only descriptor" "(= (bit-and rc 8) 0))\n            (progn"
-               "(= (bit-and rc 8) 9))\n            (progn"
-               "store case 1 word 5 got w:seg-1-0.adms#26@3+9=3417062 want o2nbc:ed#13/seg-1-0.adms#27")
-          (vec "a reopened hit leaks its read-only descriptor"
-               "(return (call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ b 4)) 6))"
-               "(return (call-leaf adm_s_io_adopt h w b))"
-               "store case 1 word 7 got w:seg-1-0.adms#27@3+9=3417062 want c:seg-1-0.adms#26")
-          (vec "a reopened hit closes the new descriptor"
-               "(return (call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ b 4)) 6))"
-               "(return (call-leaf adm_s_io_close w rc 6))"
-               "store case 1 word 7 got c:seg-1-0.adms#27 want c:seg-1-0.adms#26")
-          (vec "a slot opened for writing stays read-only" "(put! h (+ b 8) (if (u<= (- (load-u64 w 0) 1) 1) 1 0))"
-               "(put! h (+ b 8) 0)" "store case 0 word 5 got =0:-d-01L1#2128208 want =0:-d-01L1#14293839")
-          (vec "a slot opened for reading counts as writable" "(put! h (+ b 8) (if (u<= (- (load-u64 w 0) 1) 1) 1 0))"
-               "(put! h (+ b 8) 1)" "store case 0 word 18 got =0:---01L1#4031269 want =0:---01L1#8642851")
-          (vec "the clock never advances" "(+ (load-u64 h 1888) 1)" "(load-u64 h 1888)"
-               "store case 0 word 5 got =0:-d-01L1#4829335 want =0:-d-01L1#14293839")
-          (vec "a hit keeps its old tick" "(put-u64! w 8 fd)\n          (return (call-leaf adm_s_io_touch h w b))"
-               "(put-u64! w 8 fd)\n          (return (call-leaf adm_s_io_use w))"
-               "store case 0 word 7 got =0:-d-01L1#14293839 want =0:-d-01L1#6981130")
-          (vec "a plain write creates its file" "((and (= k 2) (= hit 0)) 3)" "((= hit 0) 3)"
-               "store case 13 word 5 got a256:ed#13/seg-1-0.adms want o2nbc:ed#13/seg-1-0.adms")
-          (vec "a reopened hit may create" "((and (= k 2) (= hit 0)) 3)" "((= k 2) 3)"
-               "store case 1 word 18 got a256:ed#13/seg-1-0.adms want o2nbc:ed#13/seg-1-0.adms#29")))
+    (mutant-table
+      ("a second manifest link is accepted" "(if (= i 2) -2 -1)" "(if (>= i 1) -2 -1)"
+       "store case 20 word 31 got o2nbc:ed#26/log-1.adml#35 want c:manifest.1#34")
+      ("a second log link is refused" "(if (= i 2) -2 -1)" "-1"
+       "store case 19 word 33 got c:log-1.adml#35 want o0nbc:ed#26/.created#36")
+      ("manifest.1 pinned without its scan bit" "(shl 8192 i)" "(shl 8192 (bit-and i 2))"
+       "pins case 9 got 12=-6,-1,-1 want 1=-6,-1,-1")
+      ("the log is pinned without a manifest" "(and (= i 2) (< (call-leaf adm_s_io_fd h 432) 0)"
+       "(and (= i 3) (< (call-leaf adm_s_io_fd h 432) 0)" "pins case 1 got =0,-1,-1 want =-6,-1,-1")
+      ("the log needs both manifests" "(< (call-leaf adm_s_io_fd h 432) 0) (< (call-leaf adm_s_io_fd h 436) 0)"
+       "(or (< (call-leaf adm_s_io_fd h 432) 0) (< (call-leaf adm_s_io_fd h 436) 0))"
+       "pins case 3 got =-6,70,-1 want =0,70,-1")
+      ("a pin that the open kept is opened again" "(and (< fd 0) (!=" "(and (< fd 9999) (!="
+       "pins case 11 got 1=-6,-1,-1 want =0,70,-1")
+      ("a read-only open keeps its pins" "(if (>= fd 0) (return (call-leaf adm_s_io_close w fd 18)))" ""
+       "pins case 2 got =0,70,-1 want 4=0,-1,-1")
+      ("a read-only open drops one pin" "(if (= i 2) (return 0))" "(if (= i 1) (return 0))"
+       "pins case 4 got =0,-1,71 want 5=0,-1,-1")
+      ("a dropped pin keeps its number" "(put-u32! h (+ 432 (* i 4)) 4294967295)" ""
+       "pins case 2 got 4=0,70,-1 want 4=0,-1,-1")
+      ("an ignorable pin fails the open" "(if (= k 12) -1 0)" "0" "pins case 9 got 1=-1,-1,-1 want 1=-6,-1,-1")
+      ("a failed eviction does not poison" "(put! h 417 1)\n  (return (call-leaf adm_s_io_ask w 15 13))"
+       "(return (call-leaf adm_s_io_ask w 15 13))"
+       "store case 31 word 10 got =-7:-dq01L1#15749903 want =-7:pdq01L1#15749903")
+      ("a failed flush writes no quarantine record" "(return (call-leaf adm_s_io_ask w 15 13))" "(return -7)"
+       "store case 31 word 3 got =-7:pd-01L1#15749903 want o0nbc:ed#13/.write-failed")
+      ("a failed eviction opens the next file"
+       "(if (!= (bit-and (load-u64 w 24) 8) 0) (return (call-leaf adm_s_io_fail h w)))\n    (return (call-leaf adm_s_io_fill w 0))"
+       "(return (call-leaf adm_s_io_fill w 0))" "store case 2 word 58 got 22:209366 want 22:12611209")
+      ("a clean victim is flushed" "(= (bit-and rc 4) 0) (!=" "(= (bit-and rc 4) 9) (!="
+       "store case 4 word 1 got f:seg-1-0.adms#25 want c:seg-1-0.adms#25")
+      ("a dirty victim is not flushed" "(= (bit-and rc 4) 0) (!=" "(= (bit-and rc 4) 4) (!="
+       "store case 2 word 1 got c:seg-1-0.adms#25 want f:seg-1-0.adms#25")
+      ("a victim is flushed without durability" "(or (= (bit-and rc 4) 0) (!= (bit-and bits 3) 2))"
+       "(or (= (bit-and rc 4) 0) (= (bit-and bits 1) 1))"
+       "store case 3 word 1 got f:seg-1-0.adms#21 want c:seg-1-0.adms#21")
+      ("a poisoned handle flushes its victim again" "(!= (bit-and bits 3) 2)" "(= (bit-and bits 2) 0)"
+       "store case 31 word 26 got f:seg-1-0.adms#25 want c:seg-1-0.adms#25")
+      ("a flushed victim is not noted" "(return (if (= rc 0) (call-leaf adm_s_io_ask w 4 4)"
+       "(return (if (= rc 9) (call-leaf adm_s_io_ask w 4 4)"
+       "store case 2 word 7 got =0:-d-01L1#9383845 want =0:-d-01L1#11700961")
+      ("a victim that failed its flush is noted" "(return (if (= rc 0) (call-leaf adm_s_io_ask w 4 4)"
+       "(return (if (= rc rc) (call-leaf adm_s_io_ask w 4 4)"
+       "store case 2 word 58 got 22:15885608 want 22:12611209")
+      ("without durability a flush keeps the early note"
+       "(if (!= (bit-and bits 128) 0) (return (call-leaf adm_s_io_ask w 8 5)))\n        (return"
+       "(if (= (bit-and bits 130) 130) (return (call-leaf adm_s_io_ask w 8 5)))\n        (return"
+       "store case 29 word 1 got =0:-d-01L1#11700961 want =0:-d-01L1#9383846")
+      ("a write keeps the early note"
+       "(if (= (bit-and (load-u64 w 24) 128) 0) (call-leaf adm_s_io_ask w 9 8) (call-leaf adm_s_io_ask w 8 5))"
+       "(call-leaf adm_s_io_ask w 9 8)" "store case 2 word 29 got =0:-d-01L1#3794897 want =0:-d-01L1#6551178")
+      ("an early flush is flushed again" "(if (= rc 0) (return (call-leaf adm_s_io_found"
+       "(if (= rc rc) (return (call-leaf adm_s_io_found" "store case 2 word 8 got f:seg-2-0.adms#26 want F:ed#13")
+      ("a close keeps the early note"
+       "(return (if (= (bit-and (load-u64 w 24) 128) 0) 0 (call-leaf adm_s_io_ask w 20 5)))" "(return 0)"
+       "store case 26 word 8 got =0:-d-01L1#11700961 want =0:-d-01L1#9383846")
+      ("a close keeps the slot" "((= k 4) (return (call-leaf adm_s_io_drop h w (bit-and rc 1))))"
+       "((= k 4) (return (call-leaf adm_s_io_drop h w 0)))" "closed case 11 got 0 want -16")
+      ("a write uses a read-only descriptor" "(= (bit-and rc 8) 0))\n            (progn"
+       "(= (bit-and rc 8) 9))\n            (progn"
+       "store case 1 word 5 got w:seg-1-0.adms#26@3+9=3417062 want o2nbc:ed#13/seg-1-0.adms#27")
+      ("a reopened hit leaks its read-only descriptor"
+       "(return (call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ b 4)) 6))"
+       "(return (call-leaf adm_s_io_adopt h w b))"
+       "store case 1 word 7 got w:seg-1-0.adms#27@3+9=3417062 want c:seg-1-0.adms#26")
+      ("a reopened hit closes the new descriptor"
+       "(return (call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ b 4)) 6))"
+       "(return (call-leaf adm_s_io_close w rc 6))"
+       "store case 1 word 7 got c:seg-1-0.adms#27 want c:seg-1-0.adms#26")
+      ("a slot opened for writing stays read-only" "(put! h (+ b 8) (if (u<= (- (load-u64 w 0) 1) 1) 1 0))"
+       "(put! h (+ b 8) 0)" "store case 0 word 5 got =0:-d-01L1#2128208 want =0:-d-01L1#14293839")
+      ("a slot opened for reading counts as writable" "(put! h (+ b 8) (if (u<= (- (load-u64 w 0) 1) 1) 1 0))"
+       "(put! h (+ b 8) 1)" "store case 0 word 18 got =0:---01L1#4031269 want =0:---01L1#8642851")
+      ("the clock never advances" "(+ (load-u64 h 1888) 1)" "(load-u64 h 1888)"
+       "store case 0 word 5 got =0:-d-01L1#4829335 want =0:-d-01L1#14293839")
+      ("a hit keeps its old tick" "(put-u64! w 8 fd)\n          (return (call-leaf adm_s_io_touch h w b))"
+       "(put-u64! w 8 fd)\n          (return (call-leaf adm_s_io_use w))"
+       "store case 0 word 7 got =0:-d-01L1#14293839 want =0:-d-01L1#6981130")
+      ("a plain write creates its file" "((and (= k 2) (= hit 0)) 3)" "((= hit 0) 3)"
+       "store case 13 word 5 got a256:ed#13/seg-1-0.adms want o2nbc:ed#13/seg-1-0.adms")
+      ("a reopened hit may create" "((and (= k 2) (= hit 0)) 3)" "((= k 2) 3)"
+       "store case 1 word 18 got a256:ed#13/seg-1-0.adms want o2nbc:ed#13/seg-1-0.adms#29")))
 
   ;; Slots, flushes and manifest slots.
   (def- file-flush-mutants () -> (list (vec any))
-    (list
-          (vec "a read opens for writing" "(cond ((u> (- k 1) 1) 0)" "(cond ((u> (- k 1) 1) 1)"
-               "store case 0 word 15 got o2nbc:ed#13/seg-1-0.adms#26 want o0nbc:ed#13/seg-1-0.adms#26")
-          (vec "a slot name loses its last byte" "(while (< o n) (put! h (+ (+ b 24) o)"
-               "(while (< o (- n 1)) (put! h (+ (+ b 24) o)"
-               "store case 0 word 5 got =0:-d-01L1#9606008 want =0:-d-01L1#14293839")
-          (vec "an emptied slot keeps its name" "(while (< o 88)" "(while (< o 24)"
-               "store case 0 word 14 got =0:---01L1#7759056 want =0:---01L1#8592870")
-          (vec "an emptied slot keeps descriptor 0" "(put-u32! h (+ b 4) 4294967295)" "(put-u32! h (+ b 4) 0)"
-               "store case 0 word 14 got =0:---01L1#7759056 want =0:---01L1#8592870")
-          (vec "the cache opens under the log policy" "3) (t 1)) 10)" "3) (t 1)) 11)"
-               "store case 13 word 11 got =-6:---01L1#6504861 want =-7:---01L1#6504861")
-          (vec "a failed transient flush leaks its descriptor" "(if (= (load-u64 w 0) 9) (return"
-               "(if (and (= rc 0) (= (load-u64 w 0) 9)) (return" "store case 6 word 37 got 17:6124362 want 17:8377069")
-          (vec "without durability a transient descriptor leaks"
-               "(return (if (= (load-u64 w 0) 9) (call-leaf adm_s_io_close w (load-u64 w 8) 13) 0))" "(return 0)"
-               "store case 7 word 10 got =74:-d-01L2#7597559 want c:log-1.adml#22")
-          (vec "without durability a log is flushed"
-               "(if (!= (bit-and (load-u64 w 24) 2) 0) (return (call-leaf adm_s_io_ask w 12 11)))"
-               "(if (= (load-u64 w 24) (load-u64 w 24)) (return (call-leaf adm_s_io_ask w 12 11)))"
-               "closed case 9 got 11 want 0")
-          (vec "a failed flush reads as clean"
-               "(if (!= (bit-and bits 8) 0) (return (call-leaf adm_s_io_fail h w)))\n    (if (= (bit-and bits 2) 0) (return 0))"
-               "(if (= (bit-and bits 2) 0) (return 0))"
-               "store case 31 word 3 got F:ed#13 want o0nbc:ed#13/.write-failed")
-          (vec "the edition dir is never flushed"
-               "(return (if (= (bit-and bits 4) 0) 0 (call-leaf adm_s_io_ask w 14 12)))" "(return 0)"
-               "store case 0 word 9 got =0:-d-01L1#12947963 want F:ed#13")
-          (vec "a clean edition dir is flushed"
-               "(return (if (= (bit-and bits 4) 0) 0 (call-leaf adm_s_io_ask w 14 12)))"
-               "(return (call-leaf adm_s_io_ask w 14 12))" "store case 0 word 12 got F:ed#13 want =0:---01L1#5635254")
-          (vec "a flushed edition dir stays dirty" "(put! h 418 0)\n        (return 0)" "(return 0)"
-               "store case 0 word 10 got =0:-d-01L1#12947963 want =0:---01L1#12947963")
-          (vec "a failed dir flush reads as clean"
-               "(if (!= rc 0) (return (call-leaf adm_s_io_fail h w)))\n        (put! h 418 0)" "(put! h 418 0)"
-               "store case 0 word 28 got 11:16614246 want 11:16152035")
-          (vec "a created manifest leaves the dir clean" "(put! h 418 1)" ""
-               "store case 21 word 21 got =0:---01-0#13784312 want =0:-d-01-0#13784312")
-          (vec "the entry of a created manifest is not flushed" "(put-u64! w 24 (bit-or (load-u64 w 24) 4))" ""
-               "store case 10 word 6 got =0:-d-01L1#4363704 want F:ed#26")
-          (vec "a created manifest gets no pin" "(put-u32! h (+ 408 (* k 4)) rc)" ""
-               "store case 10 word 7 got =0:---0-L1#13488574 want =0:---01L1#4363704")
-          (vec "the wrong manifest is written" "(let ((fd i64 (call-leaf adm_s_io_fd h (+ 408 (* k 4)))))"
-               "(let ((fd i64 (call-leaf adm_s_io_fd h (- 460 (* k 4)))))"
-               "store case 9 word 1 got w:manifest.1#21@0+65536=1910659 want w:manifest.0#20@0+65536=1910659")
-          (vec "a manifest that exists is adopted" "(call-leaf adm_s_io_open w 7 14)"
-               "(call-leaf adm_s_io_open w 3 14)"
-               "store case 10 word 1 got a256:ed#26/manifest.1 want o194nbc/384:ed#26/manifest.1#33")
-          (vec "a manifest opens under the cache policy" "(call-leaf adm_s_io_open w 7 14)"
-               "(call-leaf adm_s_io_open w 7 10)"
-               "store case 12 word 2 got =-7:---0-L1#13488574 want =-6:---0-L1#13488574")
-          (vec "an oversized slot is kept" "(!= (load-u64 w 40) 65536)" "(!= (load-u64 w 40) (load-u64 w 40))"
-               "store case 11 word 3 got f:manifest.0#20 want t:manifest.0#20=65536")
-          (vec "a slot is always cut" "(or (!= rc 0) (!= (load-u64 w 40) 65536))"
-               "(or (= rc rc) (!= (load-u64 w 40) 65536))"
-               "store case 9 word 3 got t:manifest.0#20=65536 want f:manifest.0#20")
-          (vec "a slot that stays oversized does not poison" "(progn (put! h 417 1) (return rc))" "(return rc)"
-               "store case 11 word 18 got 7:6521744 want 7:15653039")
-          (vec "a poisoned handle writes" "(if (!= (bit-and bits 1) 0) (return -13))" ""
-               "store case 15 word 1 got a256:ed#13/seg-2-0.adms want =-13:pd-01L1#14293839")
-          (vec "a read-only handle writes" "(if (!= (bit-and bits 64) 0) (return -9))" ""
-               "store case 16 word 1 got a256:ed#13/seg-2-0.adms want =-9:-d-01L1#14293839")
-          (vec "a read-only handle refuses a flush"
-               "(return (if (= (bit-and bits 2) 0) 0 (call-leaf adm_s_io_found h w rc)))"
-               "(if (!= (bit-and bits 64) 0) (return -9))\n        (return (if (= (bit-and bits 2) 0) 0 (call-leaf adm_s_io_found h w rc)))"
-               "store case 16 word 2 got =-9:-d-01L1#14293839 want f:seg-1-0.adms#25")
-          (vec "without durability a flush opens the file"
-               "(return (if (= (bit-and bits 2) 0) 0 (call-leaf adm_s_io_found h w rc)))"
-               "(return (call-leaf adm_s_io_found h w rc))"
-               "store case 3 word 7 got c:seg-2-0.adms#22 want =0:-d-01L1#6344419")
-          (vec "a written slot stays clean" "(if (>= i 0) (put! h (+ 489 (* i 88)) 1))" ""
-               "store case 0 word 5 got =0:-d-01L1#10796168 want =0:-d-01L1#14293839")
-          (vec "a flushed slot stays dirty" "(if (and (= (load-u64 w 0) 3) (>= i 0)) (put! h (+ 489 (* i 88)) 0))" ""
-               "store case 0 word 10 got =0:---01L1#16445634 want =0:---01L1#12947963")
-          (vec "a failed write reads as written" "(if (< rc 0) (return rc))\n    (if (> (load-u64 w 0) 5)"
-               "(if (> (load-u64 w 0) 5)" "store case 0 word 28 got 11:9598261 want 11:16152035")))
+    (mutant-table
+      ("a read opens for writing" "(cond ((u> (- k 1) 1) 0)" "(cond ((u> (- k 1) 1) 1)"
+       "store case 0 word 15 got o2nbc:ed#13/seg-1-0.adms#26 want o0nbc:ed#13/seg-1-0.adms#26")
+      ("a slot name loses its last byte" "(while (< o n) (put! h (+ (+ b 24) o)"
+       "(while (< o (- n 1)) (put! h (+ (+ b 24) o)"
+       "store case 0 word 5 got =0:-d-01L1#9606008 want =0:-d-01L1#14293839")
+      ("an emptied slot keeps its name" "(while (< o 88)" "(while (< o 24)"
+       "store case 0 word 14 got =0:---01L1#7759056 want =0:---01L1#8592870")
+      ("an emptied slot keeps descriptor 0" "(put-u32! h (+ b 4) 4294967295)" "(put-u32! h (+ b 4) 0)"
+       "store case 0 word 14 got =0:---01L1#7759056 want =0:---01L1#8592870")
+      ("the cache opens under the log policy" "3) (t 1)) 10)" "3) (t 1)) 11)"
+       "store case 13 word 11 got =-6:---01L1#6504861 want =-7:---01L1#6504861")
+      ("a failed transient flush leaks its descriptor" "(if (= (load-u64 w 0) 9) (return"
+       "(if (and (= rc 0) (= (load-u64 w 0) 9)) (return" "store case 6 word 37 got 17:6124362 want 17:8377069")
+      ("without durability a transient descriptor leaks"
+       "(return (if (= (load-u64 w 0) 9) (call-leaf adm_s_io_close w (load-u64 w 8) 13) 0))" "(return 0)"
+       "store case 7 word 10 got =74:-d-01L2#7597559 want c:log-1.adml#22")
+      ("without durability a log is flushed"
+       "(if (!= (bit-and (load-u64 w 24) 2) 0) (return (call-leaf adm_s_io_ask w 12 11)))"
+       "(if (= (load-u64 w 24) (load-u64 w 24)) (return (call-leaf adm_s_io_ask w 12 11)))"
+       "closed case 9 got 11 want 0")
+      ("a failed flush reads as clean"
+       "(if (!= (bit-and bits 8) 0) (return (call-leaf adm_s_io_fail h w)))\n    (if (= (bit-and bits 2) 0) (return 0))"
+       "(if (= (bit-and bits 2) 0) (return 0))" "store case 31 word 3 got F:ed#13 want o0nbc:ed#13/.write-failed")
+      ("the edition dir is never flushed" "(return (if (= (bit-and bits 4) 0) 0 (call-leaf adm_s_io_ask w 14 12)))"
+       "(return 0)" "store case 0 word 9 got =0:-d-01L1#12947963 want F:ed#13")
+      ("a clean edition dir is flushed" "(return (if (= (bit-and bits 4) 0) 0 (call-leaf adm_s_io_ask w 14 12)))"
+       "(return (call-leaf adm_s_io_ask w 14 12))" "store case 0 word 12 got F:ed#13 want =0:---01L1#5635254")
+      ("a flushed edition dir stays dirty" "(put! h 418 0)\n        (return 0)" "(return 0)"
+       "store case 0 word 10 got =0:-d-01L1#12947963 want =0:---01L1#12947963")
+      ("a failed dir flush reads as clean"
+       "(if (!= rc 0) (return (call-leaf adm_s_io_fail h w)))\n        (put! h 418 0)" "(put! h 418 0)"
+       "store case 0 word 28 got 11:16614246 want 11:16152035")
+      ("a created manifest leaves the dir clean" "(put! h 418 1)" ""
+       "store case 21 word 21 got =0:---01-0#13784312 want =0:-d-01-0#13784312")
+      ("the entry of a created manifest is not flushed" "(put-u64! w 24 (bit-or (load-u64 w 24) 4))" ""
+       "store case 10 word 6 got =0:-d-01L1#4363704 want F:ed#26")
+      ("a created manifest gets no pin" "(put-u32! h (+ 408 (* k 4)) rc)" ""
+       "store case 10 word 7 got =0:---0-L1#13488574 want =0:---01L1#4363704")
+      ("the wrong manifest is written" "(let ((fd i64 (call-leaf adm_s_io_fd h (+ 408 (* k 4)))))"
+       "(let ((fd i64 (call-leaf adm_s_io_fd h (- 460 (* k 4)))))"
+       "store case 9 word 1 got w:manifest.1#21@0+65536=1910659 want w:manifest.0#20@0+65536=1910659")
+      ("a manifest that exists is adopted" "(call-leaf adm_s_io_open w 7 14)" "(call-leaf adm_s_io_open w 3 14)"
+       "store case 10 word 1 got a256:ed#26/manifest.1 want o194nbc/384:ed#26/manifest.1#33")
+      ("a manifest opens under the cache policy" "(call-leaf adm_s_io_open w 7 14)"
+       "(call-leaf adm_s_io_open w 7 10)" "store case 12 word 2 got =-7:---0-L1#13488574 want =-6:---0-L1#13488574")
+      ("an oversized slot is kept" "(!= (load-u64 w 40) 65536)" "(!= (load-u64 w 40) (load-u64 w 40))"
+       "store case 11 word 3 got f:manifest.0#20 want t:manifest.0#20=65536")
+      ("a slot is always cut" "(or (!= rc 0) (!= (load-u64 w 40) 65536))"
+       "(or (= rc rc) (!= (load-u64 w 40) 65536))"
+       "store case 9 word 3 got t:manifest.0#20=65536 want f:manifest.0#20")
+      ("a slot that stays oversized does not poison" "(progn (put! h 417 1) (return rc))" "(return rc)"
+       "store case 11 word 18 got 7:6521744 want 7:15653039")
+      ("a poisoned handle writes" "(if (!= (bit-and bits 1) 0) (return -13))" ""
+       "store case 15 word 1 got a256:ed#13/seg-2-0.adms want =-13:pd-01L1#14293839")
+      ("a read-only handle writes" "(if (!= (bit-and bits 64) 0) (return -9))" ""
+       "store case 16 word 1 got a256:ed#13/seg-2-0.adms want =-9:-d-01L1#14293839")
+      ("a read-only handle refuses a flush"
+       "(return (if (= (bit-and bits 2) 0) 0 (call-leaf adm_s_io_found h w rc)))"
+       "(if (!= (bit-and bits 64) 0) (return -9))\n        (return (if (= (bit-and bits 2) 0) 0 (call-leaf adm_s_io_found h w rc)))"
+       "store case 16 word 2 got =-9:-d-01L1#14293839 want f:seg-1-0.adms#25")
+      ("without durability a flush opens the file"
+       "(return (if (= (bit-and bits 2) 0) 0 (call-leaf adm_s_io_found h w rc)))"
+       "(return (call-leaf adm_s_io_found h w rc))"
+       "store case 3 word 7 got c:seg-2-0.adms#22 want =0:-d-01L1#6344419")
+      ("a written slot stays clean" "(if (>= i 0) (put! h (+ 489 (* i 88)) 1))" ""
+       "store case 0 word 5 got =0:-d-01L1#10796168 want =0:-d-01L1#14293839")
+      ("a flushed slot stays dirty" "(if (and (= (load-u64 w 0) 3) (>= i 0)) (put! h (+ 489 (* i 88)) 0))" ""
+       "store case 0 word 10 got =0:---01L1#16445634 want =0:---01L1#12947963")
+      ("a failed write reads as written" "(if (< rc 0) (return rc))\n    (if (> (load-u64 w 0) 5)"
+       "(if (> (load-u64 w 0) 5)" "store case 0 word 28 got 11:9598261 want 11:16152035")))
 
   ;; Logs and rejected input.
   (def- file-log-mutants () -> (list (vec any))
-    (list
-          (vec "a new log is statted twice" "(return (call-leaf adm_s_io_ask w 16 14)))\n    (if (= k 12)"
-               "(return (call-leaf adm_s_io_ask w 19 9)))\n    (if (= k 12)"
-               "pins case 291 got 3?ra=0,70,-1 want 3ra=0,70,-1")
-          (vec "a failed stat of the pinned log reads as a full table" "(call-leaf adm_s_io_ledger h w -1 -16)"
-               "(call-leaf adm_s_io_ledger h w -1 -11)" "store case 23 word 18 got 5:3857777 want 5:3123764")
-          (vec "a refused log leaks its descriptor"
-               "(if (< rc 0) (return (call-leaf adm_s_io_close w (load-u64 w 8) 21)))" "(if (< rc 0) (return -11))"
-               "store case 8 word 4 got =-11:-d-01L16#11944797 want c:log-17.adml#40")
-          (vec "rotation keeps the cached copy" "(return (call-leaf adm_s_io_drop h w (bit-and bits 16)))"
-               "(return (call-leaf adm_s_io_drop h w 0))"
-               "store case 6 word 4 got c:log-1.adml#22 want c:log-2.adml#25")
-          (vec "rotation returns the slot instead of the row" "(progn (put-u64! w 16 (load-u64 w 40)) (return 0))"
-               "(return 0)"
-               "store case 6 word 6 got w:log-2.adml#26@100+64=9882541 want w:log-2.adml#26@67+64=9882541")
-          (vec "a flush needs a ledger row" "(and (= k 5) (< rc 0)) code 0" "(< rc 0) code 0"
-               "store case 8 word 8 got =-11:-d-01L16#11944797 want f:log-17.adml#41")
-          (vec "a new log opens under the flush policy" "(call-leaf adm_s_io_open w 3 11)"
-               "(call-leaf adm_s_io_open w 3 16)" "store case 6 word 38 got 17:14690692 want 17:9697443")
-          (vec "a log flush creates the log" "(call-leaf adm_s_io_open w 1 16)" "(call-leaf adm_s_io_open w 3 16)"
-               "store case 6 word 11 got a256:ed#13/log-1.adml want o2nbc:ed#13/log-1.adml#27")
-          (vec "a log flush opens under the append policy" "(call-leaf adm_s_io_open w 1 16)"
-               "(call-leaf adm_s_io_open w 1 11)" "store case 6 word 38 got 17:15313770 want 17:9697443")
-          (vec "a 64-byte name is accepted" "(u> (len nm) 63)" "(u> (len nm) 64)" "closed case 2 got 99 want -1")
-          (vec "a short handle is accepted" "(slice-null? w) (< (len h) 4736)" "(slice-null? w) (< (len h) 4735)"
-               "closed case 1 got 99 want -1")
-          (vec "index 16 is accepted" "(u> (+ (load-u64 w 16) 1) 16)" "(u> (+ (load-u64 w 16) 1) 17)"
-               "refused case 2651 got -16 want -1")
-          (vec "index -2 is accepted" "(u> (+ (load-u64 w 16) 1) 16)" "(> (+ (load-u64 w 16) 1) 16)"
-               "refused case 26 got -16 want -1")
-          (vec "kind 13 is accepted" "(u> (load-u64 w 0) 12)" "(u> (load-u64 w 0) 13)"
-               "refused case 726 got 0 want -1")
-          (vec "a null name with a length is accepted" "(if (and (slice-null? nm) (!= (len nm) 0)) (return -1))" ""
-               "closed case 6 got 0 want -1")
-          (vec "a slot phase accepts no slot" "(if (and (<= p 6) (< i 0)) (return -1))" ""
-               "refused case 404 got 6 want -1")
-          (vec "an open for the cache accepts no slot" "(if (< i 0) (return -1))\n    (let ((b" "(let ((b"
-               "refused case 3408 got 6 want -1")
-          (vec "a log flush opens a manifest" "(if (> k 7) (return -1))" "" "refused case 3608 got 8 want -1")
-          (vec "an open accepts pin 3" "(if (u> i 2) (return -1))" "" "refused stray byte case 708 got 1 want 0")
-          (vec "a close drops the log pin" "(if (u> i 1) (return -1))" "" "refused case 419 got 0 want -1")
-          (vec "a miss needs no slot" "(or (u> rc 15) (< i 0))" "(u> rc 15)" "closed case 10 got 7 want -16")
-          (vec "a close of slot -1 is tried"
-               "(if (< i 0) -16 (call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ 484 (* i 88))) 5))"
-               "(call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ 484 (* i 88))) 5)"
-               "closed case 11 got 6 want -16")
-          (vec "an unknown lookup result is accepted" "(or (u> rc 15) (< i 0))" "(< i 0)"
-               "closed case 12 got 99 want -16")
-          (vec "a failed lookup is a miss" "((and (u<= k 5) (< rc 0)) (return -16))"
-               "((and (u<= k 5) (< rc -9)) (return -16))" "closed case 13 got 0 want -16")
-          (vec "an unknown phase succeeds" "((= p 21) -11) (t -1)" "((= p 21) -11) (t 0)"
-               "refused case 423 got 0 want -1")))
+    (mutant-table
+      ("a new log is statted twice" "(return (call-leaf adm_s_io_ask w 16 14)))\n    (if (= k 12)"
+       "(return (call-leaf adm_s_io_ask w 19 9)))\n    (if (= k 12)"
+       "pins case 291 got 3?ra=0,70,-1 want 3ra=0,70,-1")
+      ("a failed stat of the pinned log reads as a full table" "(call-leaf adm_s_io_ledger h w -1 -16)"
+       "(call-leaf adm_s_io_ledger h w -1 -11)" "store case 23 word 18 got 5:3857777 want 5:3123764")
+      ("a refused log leaks its descriptor" "(if (< rc 0) (return (call-leaf adm_s_io_close w (load-u64 w 8) 21)))"
+       "(if (< rc 0) (return -11))" "store case 8 word 4 got =-11:-d-01L16#11944797 want c:log-17.adml#40")
+      ("rotation keeps the cached copy" "(return (call-leaf adm_s_io_drop h w (bit-and bits 16)))"
+       "(return (call-leaf adm_s_io_drop h w 0))" "store case 6 word 4 got c:log-1.adml#22 want c:log-2.adml#25")
+      ("rotation returns the slot instead of the row" "(progn (put-u64! w 16 (load-u64 w 40)) (return 0))"
+       "(return 0)" "store case 6 word 6 got w:log-2.adml#26@100+64=9882541 want w:log-2.adml#26@67+64=9882541")
+      ("a flush needs a ledger row" "(and (= k 5) (< rc 0)) code 0" "(< rc 0) code 0"
+       "store case 8 word 8 got =-11:-d-01L16#11944797 want f:log-17.adml#41")
+      ("a new log opens under the flush policy" "(call-leaf adm_s_io_open w 3 11)"
+       "(call-leaf adm_s_io_open w 3 16)" "store case 6 word 38 got 17:14690692 want 17:9697443")
+      ("a log flush creates the log" "(call-leaf adm_s_io_open w 1 16)" "(call-leaf adm_s_io_open w 3 16)"
+       "store case 6 word 11 got a256:ed#13/log-1.adml want o2nbc:ed#13/log-1.adml#27")
+      ("a log flush opens under the append policy" "(call-leaf adm_s_io_open w 1 16)"
+       "(call-leaf adm_s_io_open w 1 11)" "store case 6 word 38 got 17:15313770 want 17:9697443")
+      ("a 64-byte name is accepted" "(u> (len nm) 63)" "(u> (len nm) 64)" "closed case 2 got 99 want -1")
+      ("a short handle is accepted" "(slice-null? w) (< (len h) 4736)" "(slice-null? w) (< (len h) 4735)"
+       "closed case 1 got 99 want -1")
+      ("index 16 is accepted" "(u> (+ (load-u64 w 16) 1) 16)" "(u> (+ (load-u64 w 16) 1) 17)"
+       "refused case 2651 got -16 want -1")
+      ("index -2 is accepted" "(u> (+ (load-u64 w 16) 1) 16)" "(> (+ (load-u64 w 16) 1) 16)"
+       "refused case 26 got -16 want -1")
+      ("kind 13 is accepted" "(u> (load-u64 w 0) 12)" "(u> (load-u64 w 0) 13)" "refused case 726 got 0 want -1")
+      ("a null name with a length is accepted" "(if (and (slice-null? nm) (!= (len nm) 0)) (return -1))" ""
+       "closed case 6 got 0 want -1")
+      ("a slot phase accepts no slot" "(if (and (<= p 6) (< i 0)) (return -1))" "" "refused case 404 got 6 want -1")
+      ("an open for the cache accepts no slot" "(if (< i 0) (return -1))\n    (let ((b" "(let ((b"
+       "refused case 3408 got 6 want -1")
+      ("a log flush opens a manifest" "(if (> k 7) (return -1))" "" "refused case 3608 got 8 want -1")
+      ("an open accepts pin 3" "(if (u> i 2) (return -1))" "" "refused stray byte case 708 got 1 want 0")
+      ("a close drops the log pin" "(if (u> i 1) (return -1))" "" "refused case 419 got 0 want -1")
+      ("a miss needs no slot" "(or (u> rc 15) (< i 0))" "(u> rc 15)" "closed case 10 got 7 want -16")
+      ("a close of slot -1 is tried"
+       "(if (< i 0) -16 (call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ 484 (* i 88))) 5))"
+       "(call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ 484 (* i 88))) 5)" "closed case 11 got 6 want -16")
+      ("an unknown lookup result is accepted" "(or (u> rc 15) (< i 0))" "(< i 0)" "closed case 12 got 99 want -16")
+      ("a failed lookup is a miss" "((and (u<= k 5) (< rc 0)) (return -16))"
+       "((and (u<= k 5) (< rc -9)) (return -16))" "closed case 13 got 0 want -16")
+      ("an unknown phase succeeds" "((= p 21) -11) (t -1)" "((= p 21) -11) (t 0)" "refused case 423 got 0 want -1")))
 
   ;; All leaf mutants of the file operations.
   (def file-leaf-mutants () -> (list (vec any))
@@ -889,190 +799,183 @@
 
   ;; Mutants of the executor run_io in adm_store_posix.c: what it tells the leaf and how it performs each request.
   (def- file-request-mutants () -> (list (vec any))
-    (list
-          (vec "a pin is not used" "rc = 16;" "rc = 0;"
-               "store case 5 word 11 got o0nbc:ed#13/log-1.adml#25 want f:log-1.adml#22")
-          (vec "a hit looks unused" "rc |= sl->used << 1 |" "rc |= 0 << 1 |"
-               "store case 2 word 1 got a256:ed#13/seg-17-0.adms want f:seg-1-0.adms#25")
-          (vec "a dirty slot looks clean" "sl->dirty << 2 | sl->writable" "0 << 2 | sl->writable"
-               "store case 2 word 1 got c:seg-1-0.adms#25 want f:seg-1-0.adms#25")
-          (vec "a writable slot looks read-only" "sl->dirty << 2 | sl->writable << 3;" "sl->dirty << 2;"
-               "store case 0 word 6 got o2nbc:ed#13/seg-1-0.adms#26 want w:seg-1-0.adms#25@3+32=10392242")
-          (vec "a poisoned handle looks sound" "w[3] |= h->poisoned |" "w[3] |= 0 |"
-               "store case 15 word 1 got a256:ed#13/seg-2-0.adms want =-13:pd-01L1#14293839")
-          (vec "no handle is durable" "(h->dur_mode != ADM_DUR_MODE_NONE) << 1 | h->dir" "0 << 1 | h->dir"
-               "store case 0 word 8 got =0:-d-01L1#6981130 want f:seg-1-0.adms#25")
-          (vec "the edition dir looks clean" "h->dir_dirty << 2" "0 << 2"
-               "store case 0 word 9 got =0:-d-01L1#12947963 want F:ed#13")
-          (vec "a read-only handle looks writable" "!h->writable << 6" "0 << 6"
-               "store case 16 word 1 got a256:ed#13/seg-2-0.adms want =-9:-d-01L1#14293839")
-          (vec "early flushes are never consumed" "(h->early_flushed != NULL) << 7" "0 << 7"
-               "store case 2 word 8 got f:seg-2-0.adms#26 want F:ed#13")
-          (vec "the victim flush is dropped"
-               "case 3: rc = flush_fd_kind(s, fd, h->cache[w[2]].name, false, NULL); break;" "case 3: break;"
-               "store case 2 word 1 got c:seg-1-0.adms#25 want f:seg-1-0.adms#25")
-          (vec "the victim flush names the new file" "case 3: rc = flush_fd_kind(s, fd, h->cache[w[2]].name,"
-               "case 3: rc = flush_fd_kind(s, fd, name," "store case 2 word 73 got 2:6607674 want 2:12840947")
-          (vec "the early note is dropped" "case 4: (void)early_flush(h, h->cache[w[2]].name, true); break;"
-               "case 4: break;" "store case 2 word 7 got =0:-d-01L1#9383845 want =0:-d-01L1#11700961")
-          (vec "the early note names the new file" "case 4: (void)early_flush(h, h->cache[w[2]].name, true);"
-               "case 4: (void)early_flush(h, name, true);"
-               "store case 2 word 7 got =0:-d-01L1#2533262 want =0:-d-01L1#11700961")
-          (vec "consuming an early flush finds nothing" "case 5: rc = early_flush(h, name, false); break;"
-               "case 5: (void)early_flush(h, name, false); break;"
-               "store case 2 word 8 got f:seg-2-0.adms#26 want F:ed#13")
-          (vec "closes are dropped" "case 6: close((int)w[4]); break;" "case 6: break;"
-               "store case 0 word 13 got =0:---01L1#8592870 want c:seg-1-0.adms#25")
-          (vec "a transient descriptor is closed twice" "case 6: close((int)w[4]); break;"
-               "case 6: close((int)w[4]); if (w[0] == IO_SYNC_CLOSE) close((int)w[4]); break;"
-               "store case 6 word 15 got c:? want =74:---01L2#3484885")
-          (vec "a writable open is read-only" "(w[4] & 1 ? O_RDWR : O_RDONLY)" "O_RDONLY"
-               "store case 0 word 2 got o64nbc/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
-          (vec "an open never creates" "(w[4] & 2 ? O_CREAT : 0)" "0"
-               "store case 0 word 1 got o2nbc:ed#13/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
-          (vec "a manifest is created without O_EXCL" "(w[4] & 4 ? O_EXCL : 0)" "0"
-               "store case 10 word 1 got a256:ed#26/manifest.1 want o194nbc/384:ed#26/manifest.1#33")
-          (vec "every open has the cache policy" "site = (int)w[5];" "site = w[5] < 0 ? (int)w[5] : 10;"
-               "store case 12 word 2 got =-7:---0-L1#13488574 want =-6:---0-L1#13488574")
-          (vec "a pin opens the wrong file" "ed_files[3 + w[2]] : name" "ed_files[4 + (w[2] & 1)] : name"
-               "store case 0 word 5 got =0:-d-01L1#12709188 want =0:-d-01L1#14293839")
-          (vec "the size of an opened log is lost" "acc, site, (uint64_t *)&w[5]," "acc, site, NULL,"
-               "store case 0 word 5 got =0:-d-01L1#10797183 want =0:-d-01L1#14293839")
-          (vec "a created entry leaves the dir clean" "acc & O_EXCL ? NULL : &h->dir_dirty" "NULL"
-               "store case 0 word 1 got o66nbc/384:ed#13/seg-1-0.adms#25 want a256:ed#13/seg-1-0.adms")
-          (vec "a created manifest is statted first" "acc & O_EXCL ? NULL : &h->dir_dirty" "&h->dir_dirty"
-               "store case 10 word 1 got a256:ed#26/manifest.1 want o194nbc/384:ed#26/manifest.1#33")
-          (vec "a write starts at 0" "write_all(s, h, fd, name, buf, len, off); break;"
-               "write_all(s, h, fd, name, buf, len, 0); break;"
-               "store case 0 word 4 got w:seg-1-0.adms#25@0+64=9882541 want w:seg-1-0.adms#25@3+64=9882541")
-          (vec "a failed write does not poison" "case 8: rc = write_all(s, h, fd" "case 8: rc = write_all(s, NULL, fd"
-               "store case 0 word 28 got 11:11768496 want 11:16152035")
-          (vec "the stat reads as a full slot" "w[5] = rc ? 0 : st.st_size;" "w[5] = ADM_ADMN_SLOT_BYTES;"
-               "store case 11 word 3 got f:manifest.0#20 want t:manifest.0#20=65536")
-          (vec "a cut keeps one byte too many" "(rc = ftruncate(fd, ADM_ADMN_SLOT_BYTES)) < 0"
-               "(rc = ftruncate(fd, ADM_ADMN_SLOT_BYTES + 1)) < 0"
-               "store case 11 word 3 got t:manifest.0#20=65537 want t:manifest.0#20=65536")
-          (vec "an interrupted cut fails" "ADM_ADMN_SLOT_BYTES)) < 0 && errno == EINTR) {}"
-               "ADM_ADMN_SLOT_BYTES)) < 0 && errno == EINTR) break;"
-               "store case 11 word 21 got 7:3438088 want 7:14058344")
-          (vec "a failed cut keeps its raw status" "if (rc < 0) rc = errno_status(3, errno);\n            break;"
-               "break;" "store case 11 word 18 got 7:13266100 want 7:15653039")
-          (vec "the file flush is dropped" "case 11: rc = flush_fd_kind(s, fd, name, false, NULL); break;"
-               "case 11: break;" "store case 0 word 8 got F:ed#13 want f:seg-1-0.adms#25")
-          (vec "the file flush counts as a dir flush" "case 11: rc = flush_fd_kind(s, fd, name, false, NULL);"
-               "case 11: rc = flush_fd_kind(s, fd, name, true, NULL);"
-               "store case 0 word 8 got F:seg-1-0.adms#25 want f:seg-1-0.adms#25")
-          (vec "the dir flush is dropped"
-               "case 12: rc = flush_dir_fd(s, h->ed_fd, \"edition-dir-dirty\", NULL); break;" "case 12: break;"
-               "store case 0 word 9 got =0:---01L1#12947963 want F:ed#13")
-          (vec "the dir flush goes to the name dir" "case 12: rc = flush_dir_fd(s, h->ed_fd,"
-               "case 12: rc = flush_dir_fd(s, h->name_fd," "store case 0 word 9 got F:db#12 want F:ed#13")))
+    (mutant-table
+      ("a pin is not used" "rc = 16;" "rc = 0;"
+       "store case 5 word 11 got o0nbc:ed#13/log-1.adml#25 want f:log-1.adml#22")
+      ("a hit looks unused" "rc |= sl->used << 1 |" "rc |= 0 << 1 |"
+       "store case 2 word 1 got a256:ed#13/seg-17-0.adms want f:seg-1-0.adms#25")
+      ("a dirty slot looks clean" "sl->dirty << 2 | sl->writable" "0 << 2 | sl->writable"
+       "store case 2 word 1 got c:seg-1-0.adms#25 want f:seg-1-0.adms#25")
+      ("a writable slot looks read-only" "sl->dirty << 2 | sl->writable << 3;" "sl->dirty << 2;"
+       "store case 0 word 6 got o2nbc:ed#13/seg-1-0.adms#26 want w:seg-1-0.adms#25@3+32=10392242")
+      ("a poisoned handle looks sound" "w[3] |= h->poisoned |" "w[3] |= 0 |"
+       "store case 15 word 1 got a256:ed#13/seg-2-0.adms want =-13:pd-01L1#14293839")
+      ("no handle is durable" "(h->dur_mode != ADM_DUR_MODE_NONE) << 1 | h->dir" "0 << 1 | h->dir"
+       "store case 0 word 8 got =0:-d-01L1#6981130 want f:seg-1-0.adms#25")
+      ("the edition dir looks clean" "h->dir_dirty << 2" "0 << 2"
+       "store case 0 word 9 got =0:-d-01L1#12947963 want F:ed#13")
+      ("a read-only handle looks writable" "!h->writable << 6" "0 << 6"
+       "store case 16 word 1 got a256:ed#13/seg-2-0.adms want =-9:-d-01L1#14293839")
+      ("early flushes are never consumed" "(h->early_flushed != NULL) << 7" "0 << 7"
+       "store case 2 word 8 got f:seg-2-0.adms#26 want F:ed#13")
+      ("the victim flush is dropped" "case 3: rc = flush_fd_kind(s, fd, h->cache[w[2]].name, false, NULL); break;"
+       "case 3: break;" "store case 2 word 1 got c:seg-1-0.adms#25 want f:seg-1-0.adms#25")
+      ("the victim flush names the new file" "case 3: rc = flush_fd_kind(s, fd, h->cache[w[2]].name,"
+       "case 3: rc = flush_fd_kind(s, fd, name," "store case 2 word 73 got 2:6607674 want 2:12840947")
+      ("the early note is dropped" "case 4: (void)early_flush(h, h->cache[w[2]].name, true); break;"
+       "case 4: break;" "store case 2 word 7 got =0:-d-01L1#9383845 want =0:-d-01L1#11700961")
+      ("the early note names the new file" "case 4: (void)early_flush(h, h->cache[w[2]].name, true);"
+       "case 4: (void)early_flush(h, name, true);"
+       "store case 2 word 7 got =0:-d-01L1#2533262 want =0:-d-01L1#11700961")
+      ("consuming an early flush finds nothing" "case 5: rc = early_flush(h, name, false); break;"
+       "case 5: (void)early_flush(h, name, false); break;" "store case 2 word 8 got f:seg-2-0.adms#26 want F:ed#13")
+      ("closes are dropped" "case 6: close((int)w[4]); break;" "case 6: break;"
+       "store case 0 word 13 got =0:---01L1#8592870 want c:seg-1-0.adms#25")
+      ("a transient descriptor is closed twice" "case 6: close((int)w[4]); break;"
+       "case 6: close((int)w[4]); if (w[0] == IO_SYNC_CLOSE) close((int)w[4]); break;"
+       "store case 6 word 15 got c:? want =74:---01L2#3484885")
+      ("a writable open is read-only" "(w[4] & 1 ? O_RDWR : O_RDONLY)" "O_RDONLY"
+       "store case 0 word 2 got o64nbc/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
+      ("an open never creates" "(w[4] & 2 ? O_CREAT : 0)" "0"
+       "store case 0 word 1 got o2nbc:ed#13/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
+      ("a manifest is created without O_EXCL" "(w[4] & 4 ? O_EXCL : 0)" "0"
+       "store case 10 word 1 got a256:ed#26/manifest.1 want o194nbc/384:ed#26/manifest.1#33")
+      ("every open has the cache policy" "site = (int)w[5];" "site = w[5] < 0 ? (int)w[5] : 10;"
+       "store case 12 word 2 got =-7:---0-L1#13488574 want =-6:---0-L1#13488574")
+      ("a pin opens the wrong file" "ed_files[3 + w[2]] : name" "ed_files[4 + (w[2] & 1)] : name"
+       "store case 0 word 5 got =0:-d-01L1#12709188 want =0:-d-01L1#14293839")
+      ("the size of an opened log is lost" "acc, site, (uint64_t *)&w[5]," "acc, site, NULL,"
+       "store case 0 word 5 got =0:-d-01L1#10797183 want =0:-d-01L1#14293839")
+      ("a created entry leaves the dir clean" "acc & O_EXCL ? NULL : &h->dir_dirty" "NULL"
+       "store case 0 word 1 got o66nbc/384:ed#13/seg-1-0.adms#25 want a256:ed#13/seg-1-0.adms")
+      ("a created manifest is statted first" "acc & O_EXCL ? NULL : &h->dir_dirty" "&h->dir_dirty"
+       "store case 10 word 1 got a256:ed#26/manifest.1 want o194nbc/384:ed#26/manifest.1#33")
+      ("a write starts at 0" "write_all(s, h, fd, name, buf, len, off); break;"
+       "write_all(s, h, fd, name, buf, len, 0); break;"
+       "store case 0 word 4 got w:seg-1-0.adms#25@0+64=9882541 want w:seg-1-0.adms#25@3+64=9882541")
+      ("a failed write does not poison" "case 8: rc = write_all(s, h, fd" "case 8: rc = write_all(s, NULL, fd"
+       "store case 0 word 28 got 11:11768496 want 11:16152035")
+      ("the stat reads as a full slot" "w[5] = rc ? 0 : st.st_size;" "w[5] = ADM_ADMN_SLOT_BYTES;"
+       "store case 11 word 3 got f:manifest.0#20 want t:manifest.0#20=65536")
+      ("a cut keeps one byte too many" "(rc = ftruncate(fd, ADM_ADMN_SLOT_BYTES)) < 0"
+       "(rc = ftruncate(fd, ADM_ADMN_SLOT_BYTES + 1)) < 0"
+       "store case 11 word 3 got t:manifest.0#20=65537 want t:manifest.0#20=65536")
+      ("an interrupted cut fails" "ADM_ADMN_SLOT_BYTES)) < 0 && errno == EINTR) {}"
+       "ADM_ADMN_SLOT_BYTES)) < 0 && errno == EINTR) break;" "store case 11 word 21 got 7:3438088 want 7:14058344")
+      ("a failed cut keeps its raw status" "if (rc < 0) rc = errno_status(3, errno);\n            break;" "break;"
+       "store case 11 word 18 got 7:13266100 want 7:15653039")
+      ("the file flush is dropped" "case 11: rc = flush_fd_kind(s, fd, name, false, NULL); break;" "case 11: break;"
+       "store case 0 word 8 got F:ed#13 want f:seg-1-0.adms#25")
+      ("the file flush counts as a dir flush" "case 11: rc = flush_fd_kind(s, fd, name, false, NULL);"
+       "case 11: rc = flush_fd_kind(s, fd, name, true, NULL);"
+       "store case 0 word 8 got F:seg-1-0.adms#25 want f:seg-1-0.adms#25")
+      ("the dir flush is dropped" "case 12: rc = flush_dir_fd(s, h->ed_fd, \"edition-dir-dirty\", NULL); break;"
+       "case 12: break;" "store case 0 word 9 got =0:---01L1#12947963 want F:ed#13")
+      ("the dir flush goes to the name dir" "case 12: rc = flush_dir_fd(s, h->ed_fd,"
+       "case 12: rc = flush_dir_fd(s, h->name_fd," "store case 0 word 9 got F:db#12 want F:ed#13")))
 
   ;; The remaining requests, the entry points that choose kind, plan and name, and the helpers that they share.
   (def- file-entry-mutants () -> (list (vec any))
-    (list
-          (vec "the quarantine record is dropped"
-               "case 13: record_data_quarantine(s, h->ed_fd, h->enc_name, h->ed_id); break;" "case 13: break;"
-               "store case 31 word 3 got =-7:pd-01L1#15749903 want o0nbc:ed#13/.write-failed")
-          (vec "a quarantine stays in memory" "case 13: record_data_quarantine(s, h->ed_fd,"
-               "case 13: record_data_quarantine(s, -1,"
-               "store case 31 word 3 got =-7:pdq01L1#15749903 want o0nbc:ed#13/.write-failed")
-          (vec "a missing ledger row starts at 0" "off, h->active_log_seq, w[5], 1)" "off, h->active_log_seq, 0, 1)"
-               "store case 0 word 5 got =0:-d-01L1#10028835 want =0:-d-01L1#14293839")
-          (vec "the active row may be reused" "off, h->active_log_seq, w[5], 1)" "off, 0, w[5], 1)"
-               "store case 30 word 4 got c:log-16.adml#39 want c:log-17.adml#40")
-          (vec "rotation leaks the old pin" "adm_store_handle_set_active_log(h, off); h->active_log_fd = fd;"
-               "h->active_log_seq = off; h->active_log_fd = fd;"
-               "store case 6 word 5 got w:log-2.adml#26@67+64=9882541 want c:log-1.adml#22")
-          (vec "rotation keeps no pin" "adm_store_handle_set_active_log(h, off); h->active_log_fd = fd;"
-               "adm_store_handle_set_active_log(h, off);"
-               "store case 0 word 5 got =0:-d-01-1#16111410 want =0:-d-01L1#14293839")
-          (vec "a request has no case"
-               "case 12: rc = flush_dir_fd(s, h->ed_fd, \"edition-dir-dirty\", NULL); break;\n" ""
-               "store case 0 word 9 got o0nbc:ed#13/.write-failed want F:ed#13")
-          (vec "a read-only open pins" "h->writable ? IO_PIN : IO_UNPIN" "IO_PIN"
-               "store case 18 word 27 got o2nbc:ed#26/manifest.0#33 want =0:------0#1076491")
-          (vec "the scan mask is lost" "IO_UNPIN, -1, 0, saw << 8 }" "IO_UNPIN, -1, 0, 0 }"
-               "store case 0 word 1 got a256:?/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
-          (vec "the first log has sequence 2" "saw << 8 }, NULL, 0, 1);" "saw << 8 }, NULL, 0, 2);"
-               "store case 0 word 5 got =0:-d-01L2#14026258 want =0:-d-01L1#14293839")
-          (vec "a write never creates" "create ? IO_CREATE : IO_WRITE" "IO_WRITE"
-               "store case 0 word 1 got o2nbc:ed#13/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
-          (vec "every write may create" "create ? IO_CREATE : IO_WRITE" "IO_CREATE"
-               "store case 13 word 5 got a256:ed#13/seg-1-0.adms want o2nbc:ed#13/seg-1-0.adms")
-          (vec "an append counts as a flush" "frame ? IO_ADMIT : IO_ADMIT_FLUSH" "IO_ADMIT_FLUSH"
-               "store case 6 word 1 got o2nbc:ed#13/log-2.adml#26 want a256:ed#13/log-2.adml")
-          (vec "a flush counts as an append" "frame ? IO_ADMIT : IO_ADMIT_FLUSH" "IO_ADMIT"
-               "store case 6 word 11 got a256:ed#13/log-1.adml want o2nbc:ed#13/log-1.adml#27")
-          (vec "the log plan is lost" "h->active_log_fd, 0, 0, plan };" "h->active_log_fd };"
-               "store case 6 word 1 got s:log-1.adml#22 want a256:ed#13/log-2.adml")
-          (vec "the row of an admitted log is lost" "if (idx < 0) idx = w[2];" "if (idx < 0) idx = 0;"
-               "store case 6 word 6 got w:log-2.adml#26@100+64=9882541 want w:log-2.adml#26@67+64=9882541")
-          (vec "a transient log descriptor stays open" "plan ? IO_SYNC_CLOSE : IO_SYNC" "IO_SYNC"
-               "store case 6 word 14 got =74:---01L2#3484885 want c:log-1.adml#27")
-          (vec "a flush closes the pinned log" "plan ? IO_SYNC_CLOSE : IO_SYNC" "IO_SYNC_CLOSE"
-               "store case 5 word 6 got c:log-1.adml#22 want =74:---01L1#1995304")
-          (vec "an append is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 0 : 3, n, lsn"
-               "store case 5 word 2 got =0:---01L1#6504861 want =0:---01L1#12072071")
-          (vec "a flush is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 1 : 2, n, lsn"
-               "store case 5 word 6 got =74:---01L1#11352939 want =74:---01L1#1995304")
-          (vec "both slots write manifest.0" "{ IO_SLOT0 + k }" "{ IO_SLOT0 }"
-               "store case 9 word 5 got w:manifest.0#20@0+65536=1910659 want w:manifest.1#21@0+65536=1910659")
-          (vec "a slot is written under the wrong name" "run_io(h, ed_files[3 + k]," "run_io(h, ed_files[4 - k],"
-               "store case 10 word 1 got o194nbc/384:ed#26/manifest.0 want o194nbc/384:ed#26/manifest.1#33")
-          (vec "slot 2 is accepted" "k > 1 || len != ADM_ADMN_SLOT_BYTES)" "k > 2 || len != ADM_ADMN_SLOT_BYTES)"
-               "store case 9 word 9 got f:std want =-1:---01L1#6504861")
-          (vec "a short slot is accepted" "|| len != ADM_ADMN_SLOT_BYTES)" ")"
-               "store case 9 word 11 got w:manifest.0#20@0+100=12947801 want =-1:---01L1#6504861")
-          (vec "a close leaks the cached descriptors" "if (h->cache[i].used) close(h->cache[i].fd);"
-               "if (h->cache[i].used && i) close(h->cache[i].fd);"
-               "store case 0 word 20 got c:log-1.adml#22 want c:seg-1-0.adms#26")
-          (vec "a created file is group-readable" "O_CLOEXEC | O_NOFOLLOW, 0600)" "O_CLOEXEC | O_NOFOLLOW, 0640)"
-               "store case 0 word 2 got o66nbc/416:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
-          (vec "an open is synchronous" "O_CLOEXEC | O_NOFOLLOW, 0600)" "O_CLOEXEC | O_NOFOLLOW | O_DSYNC, 0600)"
-               "store case 0 word 2 got o66nbc+4096/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
-          (vec "the create hook is dropped"
-               "if (fault_should_fail(store, ADM_FAULT_CREATE, name, &werr)) return errno_status(3, werr);" ""
-               "store case 32 word 70 got 0:0 want 1:4998863")
-          (vec "an open follows links" "flags | O_CLOEXEC | O_NOFOLLOW, 0600)" "flags | O_CLOEXEC, 0600)"
-               "store case 0 word 2 got o66bc/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
-          (vec "an open leaks into a child" "flags | O_CLOEXEC | O_NOFOLLOW, 0600)" "flags | O_NOFOLLOW, 0600)"
-               "store case 0 word 2 got o66nb/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
-          (vec "an open waits for a FIFO" "open_nf(ed_fd, fname, acc | O_NONBLOCK)" "open_nf(ed_fd, fname, acc)"
-               "store case 0 word 2 got o66nc/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
-          (vec "the creation probe follows links"
-               "fstatat(ed_fd, fname, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;"
-               "fstatat(ed_fd, fname, &st, 0) < 0 && errno == ENOENT;"
-               "store case 0 word 1 got a0:ed#13/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
-          (vec "the unlink probe follows links"
-               "fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno_status(15, errno);"
-               "fstatat(dirfd, name, &st, 0) < 0) return errno_status(15, errno);"
-               "store case 13 word 7 got a0:ed#13/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
-          (vec "a file opens in the name dir" "open_reg_in_ed(h->ed_fd, site < 0"
-               "open_reg_in_ed(h->name_fd, site < 0"
-               "store case 0 word 1 got a256:?/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
-          (vec "a file is deleted in the name dir" "safe_unlinkat(h->store, h->ed_fd, fname, false);"
-               "safe_unlinkat(h->store, h->name_fd, fname, false);"
-               "store case 13 word 7 got a256:db#12/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
-          (vec "a file is unlinked as a dir" "want_dir ? AT_REMOVEDIR : 0) < 0" "want_dir ? 0 : AT_REMOVEDIR) < 0"
-               "store case 14 word 3 got u512:ed#13/seg-1-0.adms want u0:ed#13/seg-1-0.adms")
-          (vec "the early clock moves by two" "rec ? ++h->early_seq : 0" "rec ? (h->early_seq += 2) : 0"
-               "store case 2 word 7 got =0:-d-01L1#9511117 want =0:-d-01L1#11700961")
-          (vec "the early clock stands still" "rec ? ++h->early_seq : 0" "rec ? h->early_seq : 0"
-               "store case 2 word 7 got =0:-d-01L1#13890805 want =0:-d-01L1#11700961")
-          (vec "a failed close replaces the result" "if (fd >= 0) close(fd);\n    return result;"
-               "return fd >= 0 && close(fd) ? -1 : result;" "store case 13 word 43 got 1:5169267 want 1:14319552")
-          (vec "the stat hook is dropped"
-               "if (fault_should_fail(store, ADM_FAULT_STAT, name, &ferr)) return errno_status(15, ferr);" ""
-               "store case 13 word 36 got 0:0 want 2:13801106")
-          (vec "the stat hook loses its errno" "ADM_FAULT_STAT, name, &ferr)) return errno_status(15, ferr);"
-               "ADM_FAULT_STAT, name, &ferr)) return ADM_ERR_PERSIST_FAILED;"
-               "store case 13 word 37 got 2:13801106 want 2:9289714")
-          (vec "the unlink hook is dropped"
-               "if (fault_should_fail(store, ADM_FAULT_UNLINK, name, &ferr)) return ADM_ERR_PERSIST_FAILED;" ""
-               "store case 14 word 33 got 0:0 want 2:10806996")
-          (vec "a read gets the wrong descriptor" "op : (int)w[1];" "op : h->ed_fd;"
-               "store case 1 word 3 got =-16:---01L1#6491056 want =16795:---01L1#6491056")))
+    (mutant-table
+      ("the quarantine record is dropped"
+       "case 13: record_data_quarantine(s, h->ed_fd, h->enc_name, h->ed_id); break;" "case 13: break;"
+       "store case 31 word 3 got =-7:pd-01L1#15749903 want o0nbc:ed#13/.write-failed")
+      ("a quarantine stays in memory" "case 13: record_data_quarantine(s, h->ed_fd,"
+       "case 13: record_data_quarantine(s, -1,"
+       "store case 31 word 3 got =-7:pdq01L1#15749903 want o0nbc:ed#13/.write-failed")
+      ("a missing ledger row starts at 0" "off, h->active_log_seq, w[5], 1)" "off, h->active_log_seq, 0, 1)"
+       "store case 0 word 5 got =0:-d-01L1#10028835 want =0:-d-01L1#14293839")
+      ("the active row may be reused" "off, h->active_log_seq, w[5], 1)" "off, 0, w[5], 1)"
+       "store case 30 word 4 got c:log-16.adml#39 want c:log-17.adml#40")
+      ("rotation leaks the old pin" "adm_store_handle_set_active_log(h, off); h->active_log_fd = fd;"
+       "h->active_log_seq = off; h->active_log_fd = fd;"
+       "store case 6 word 5 got w:log-2.adml#26@67+64=9882541 want c:log-1.adml#22")
+      ("rotation keeps no pin" "adm_store_handle_set_active_log(h, off); h->active_log_fd = fd;"
+       "adm_store_handle_set_active_log(h, off);"
+       "store case 0 word 5 got =0:-d-01-1#16111410 want =0:-d-01L1#14293839")
+      ("a request has no case" "case 12: rc = flush_dir_fd(s, h->ed_fd, \"edition-dir-dirty\", NULL); break;\n" ""
+       "store case 0 word 9 got o0nbc:ed#13/.write-failed want F:ed#13")
+      ("a read-only open pins" "h->writable ? IO_PIN : IO_UNPIN" "IO_PIN"
+       "store case 18 word 27 got o2nbc:ed#26/manifest.0#33 want =0:------0#1076491")
+      ("the scan mask is lost" "IO_UNPIN, -1, 0, saw << 8 }" "IO_UNPIN, -1, 0, 0 }"
+       "store case 0 word 1 got a256:?/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
+      ("the first log has sequence 2" "saw << 8 }, NULL, 0, 1);" "saw << 8 }, NULL, 0, 2);"
+       "store case 0 word 5 got =0:-d-01L2#14026258 want =0:-d-01L1#14293839")
+      ("a write never creates" "create ? IO_CREATE : IO_WRITE" "IO_WRITE"
+       "store case 0 word 1 got o2nbc:ed#13/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
+      ("every write may create" "create ? IO_CREATE : IO_WRITE" "IO_CREATE"
+       "store case 13 word 5 got a256:ed#13/seg-1-0.adms want o2nbc:ed#13/seg-1-0.adms")
+      ("an append counts as a flush" "frame ? IO_ADMIT : IO_ADMIT_FLUSH" "IO_ADMIT_FLUSH"
+       "store case 6 word 1 got o2nbc:ed#13/log-2.adml#26 want a256:ed#13/log-2.adml")
+      ("a flush counts as an append" "frame ? IO_ADMIT : IO_ADMIT_FLUSH" "IO_ADMIT"
+       "store case 6 word 11 got a256:ed#13/log-1.adml want o2nbc:ed#13/log-1.adml#27")
+      ("the log plan is lost" "h->active_log_fd, 0, 0, plan };" "h->active_log_fd };"
+       "store case 6 word 1 got s:log-1.adml#22 want a256:ed#13/log-2.adml")
+      ("the row of an admitted log is lost" "if (idx < 0) idx = w[2];" "if (idx < 0) idx = 0;"
+       "store case 6 word 6 got w:log-2.adml#26@100+64=9882541 want w:log-2.adml#26@67+64=9882541")
+      ("a transient log descriptor stays open" "plan ? IO_SYNC_CLOSE : IO_SYNC" "IO_SYNC"
+       "store case 6 word 14 got =74:---01L2#3484885 want c:log-1.adml#27")
+      ("a flush closes the pinned log" "plan ? IO_SYNC_CLOSE : IO_SYNC" "IO_SYNC_CLOSE"
+       "store case 5 word 6 got c:log-1.adml#22 want =74:---01L1#1995304")
+      ("an append is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 0 : 3, n, lsn"
+       "store case 5 word 2 got =0:---01L1#6504861 want =0:---01L1#12072071")
+      ("a flush is never recorded" "idx, frame ? 1 : 3, n, lsn" "idx, frame ? 1 : 2, n, lsn"
+       "store case 5 word 6 got =74:---01L1#11352939 want =74:---01L1#1995304")
+      ("both slots write manifest.0" "{ IO_SLOT0 + k }" "{ IO_SLOT0 }"
+       "store case 9 word 5 got w:manifest.0#20@0+65536=1910659 want w:manifest.1#21@0+65536=1910659")
+      ("a slot is written under the wrong name" "run_io(h, ed_files[3 + k]," "run_io(h, ed_files[4 - k],"
+       "store case 10 word 1 got o194nbc/384:ed#26/manifest.0 want o194nbc/384:ed#26/manifest.1#33")
+      ("slot 2 is accepted" "k > 1 || len != ADM_ADMN_SLOT_BYTES)" "k > 2 || len != ADM_ADMN_SLOT_BYTES)"
+       "store case 9 word 9 got f:std want =-1:---01L1#6504861")
+      ("a short slot is accepted" "|| len != ADM_ADMN_SLOT_BYTES)" ")"
+       "store case 9 word 11 got w:manifest.0#20@0+100=12947801 want =-1:---01L1#6504861")
+      ("a close leaks the cached descriptors" "if (h->cache[i].used) close(h->cache[i].fd);"
+       "if (h->cache[i].used && i) close(h->cache[i].fd);"
+       "store case 0 word 20 got c:log-1.adml#22 want c:seg-1-0.adms#26")
+      ("a created file is group-readable" "O_CLOEXEC | O_NOFOLLOW, 0600)" "O_CLOEXEC | O_NOFOLLOW, 0640)"
+       "store case 0 word 2 got o66nbc/416:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
+      ("an open is synchronous" "O_CLOEXEC | O_NOFOLLOW, 0600)" "O_CLOEXEC | O_NOFOLLOW | O_DSYNC, 0600)"
+       "store case 0 word 2 got o66nbc+4096/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
+      ("the create hook is dropped"
+       "if (fault_should_fail(store, ADM_FAULT_CREATE, name, &werr)) return errno_status(3, werr);" ""
+       "store case 32 word 70 got 0:0 want 1:4998863")
+      ("an open follows links" "flags | O_CLOEXEC | O_NOFOLLOW, 0600)" "flags | O_CLOEXEC, 0600)"
+       "store case 0 word 2 got o66bc/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
+      ("an open leaks into a child" "flags | O_CLOEXEC | O_NOFOLLOW, 0600)" "flags | O_NOFOLLOW, 0600)"
+       "store case 0 word 2 got o66nb/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
+      ("an open waits for a FIFO" "open_nf(ed_fd, fname, acc | O_NONBLOCK)" "open_nf(ed_fd, fname, acc)"
+       "store case 0 word 2 got o66nc/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
+      ("the creation probe follows links" "fstatat(ed_fd, fname, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;"
+       "fstatat(ed_fd, fname, &st, 0) < 0 && errno == ENOENT;"
+       "store case 0 word 1 got a0:ed#13/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
+      ("the unlink probe follows links"
+       "fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno_status(15, errno);"
+       "fstatat(dirfd, name, &st, 0) < 0) return errno_status(15, errno);"
+       "store case 13 word 7 got a0:ed#13/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
+      ("a file opens in the name dir" "open_reg_in_ed(h->ed_fd, site < 0" "open_reg_in_ed(h->name_fd, site < 0"
+       "store case 0 word 1 got a256:?/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
+      ("a file is deleted in the name dir" "safe_unlinkat(h->store, h->ed_fd, fname, false);"
+       "safe_unlinkat(h->store, h->name_fd, fname, false);"
+       "store case 13 word 7 got a256:db#12/seg-1-0.adms want a256:ed#13/seg-1-0.adms")
+      ("a file is unlinked as a dir" "want_dir ? AT_REMOVEDIR : 0) < 0" "want_dir ? 0 : AT_REMOVEDIR) < 0"
+       "store case 14 word 3 got u512:ed#13/seg-1-0.adms want u0:ed#13/seg-1-0.adms")
+      ("the early clock moves by two" "rec ? ++h->early_seq : 0" "rec ? (h->early_seq += 2) : 0"
+       "store case 2 word 7 got =0:-d-01L1#9511117 want =0:-d-01L1#11700961")
+      ("the early clock stands still" "rec ? ++h->early_seq : 0" "rec ? h->early_seq : 0"
+       "store case 2 word 7 got =0:-d-01L1#13890805 want =0:-d-01L1#11700961")
+      ("a failed close replaces the result" "if (fd >= 0) close(fd);\n    return result;"
+       "return fd >= 0 && close(fd) ? -1 : result;" "store case 13 word 43 got 1:5169267 want 1:14319552")
+      ("the stat hook is dropped"
+       "if (fault_should_fail(store, ADM_FAULT_STAT, name, &ferr)) return errno_status(15, ferr);" ""
+       "store case 13 word 36 got 0:0 want 2:13801106")
+      ("the stat hook loses its errno" "ADM_FAULT_STAT, name, &ferr)) return errno_status(15, ferr);"
+       "ADM_FAULT_STAT, name, &ferr)) return ADM_ERR_PERSIST_FAILED;"
+       "store case 13 word 37 got 2:13801106 want 2:9289714")
+      ("the unlink hook is dropped"
+       "if (fault_should_fail(store, ADM_FAULT_UNLINK, name, &ferr)) return ADM_ERR_PERSIST_FAILED;" ""
+       "store case 14 word 33 got 0:0 want 2:10806996")
+      ("a read gets the wrong descriptor" "op : (int)w[1];" "op : h->ed_fd;"
+       "store case 1 word 3 got =-16:---01L1#6491056 want =16795:---01L1#6491056")))
 
   ;; All adapter mutants of the file operations.
   (def file-c-mutants () -> (list (vec any)) (append (file-request-mutants) (file-entry-mutants))))

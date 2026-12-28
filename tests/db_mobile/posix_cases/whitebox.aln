@@ -11,6 +11,28 @@
   (import posix_cases.support :as support)
   (import posix_cases.leaf :as leaf)
 
+  ;; Every real-tree subfixture uses a 700-byte path and owns a fresh directory fd, with its original failure code.
+  (def- fresh-dir ((name str) (fd str) (code i64)) -> str
+    (cat "  char d[700];\n  snprintf(d, sizeof(d), \"%s/" name "\", tree);\n"
+         "  int " fd " = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
+         "  if (" fd " < 0) return " (str code) ";\n"))
+
+  ;; Validate and emit each (function arguments) row once; a failed step still prevents every later call.
+  (def- step-rows ((rows any) (acc any)) -> any
+    (cond
+      ((null rows) (reverse acc))
+      ((not (pairp rows)) (error "c-steps: expected a proper list of rows"))
+      (t (let ((r (car rows)))
+           (if (not (and (pairp r) (pairp (cdr r)) (null (cddr r))
+                         (stringp (car r)) (stringp (cadr r))))
+             (error "c-steps: expected (function arguments) literal strings")
+             (step-rows (cdr rows)
+                        (cons (cat "  if (rc == 0) rc = " (car r) "(" (cadr r) ");\n") acc)))))))
+
+  ;; Flat expansion preserves the first failure and the byte-for-byte C sequence, without recursive macro nesting.
+  (defmacro c-steps (&rest rows)
+    (if (null rows) (error "c-steps: expected at least one row") (cons 'cat (step-rows rows nil))))
+
   ;; Whitebox integration driver prelude: includes adm_store_posix.c plus directory helpers and the ancestry check.
   (def whitebox-src () -> str
     (cat "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#include <sys/stat.h>\n"
@@ -179,10 +201,11 @@
          "    if (touch_at(efd, k_eng[i]) != 0) rc = 56;\n"
          "  }\n"
          "  if (rc == 0 && (touch_at(efd, \".created\") != 0 || touch_at(efd, \"junk\") != 0)) rc = 57;\n"
-         "  if (rc == 0) rc = wb_list_eng(&h);\n"
-         "  if (rc == 0) rc = wb_pins(&h, efd);\n"
-         "  if (rc == 0) rc = wb_cache(&h);\n"
-         "  if (rc == 0) rc = wb_delete(&h, efd);\n"
+         (c-steps
+           ("wb_list_eng" "&h")
+           ("wb_pins" "&h, efd")
+           ("wb_cache" "&h")
+           ("wb_delete" "&h, efd"))
          "  adm_store_handle_close(&h);\n"
          "  return rc;\n}\n"))
 
@@ -293,8 +316,7 @@
          "  if (rfd < 0) return 91;\n"
          "  if (mkdirat(rfd, \"wbd\", 0700) != 0 || touch_at(rfd, \"wbf\") != 0) rc = 91;\n"
          "  if (rc == 0 && symlinkat(\"wbd\", rfd, \"wbl\") != 0) rc = 91;\n"
-         "  if (rc == 0) rc = wb_name_dir_cases(st, rfd);\n"
-         "  if (rc == 0) rc = wb_flock_locked(st, rfd);\n"
+         (c-steps ("wb_name_dir_cases" "st, rfd") ("wb_flock_locked" "st, rfd"))
          "  close(rfd);\n"
          "  return rc;\n}\n"))
 
@@ -361,10 +383,7 @@
          "  }\n"
          "  return 0;\n}\n"
          "static int wb_w12f_io(AdmStore *st, const char *tree) {\n"
-         "  char d[700];\n"
-         "  snprintf(d, sizeof(d), \"%s/w12f\", tree);\n"
-         "  int dfd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
-         "  if (dfd < 0) return 95;\n"
+         (fresh-dir "w12f" "dfd" 95)
          "  int rc = wb_vec_copy(dfd);\n"
          "  if (rc == 0) rc = wb_quar_manifest(st, dfd);\n"
          "  close(dfd);\n"
@@ -422,10 +441,7 @@
          "  if (!S_ISDIR(g_wb_dst.st_mode) || g_wb_mclosed != 1) return 123;\n"
          "  return (q && !diff) ? 0 : 121;\n}\n"
          "static int wb_w12f_marker(AdmStore *st, const char *tree) {\n"
-         "  char d[700];\n"
-         "  snprintf(d, sizeof(d), \"%s/w12fq\", tree);\n"
-         "  int qfd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
-         "  if (qfd < 0) return 117;\n"
+         (fresh-dir "w12fq" "qfd" 117)
          "  g_adm_test_pwrite_hook = wb_short_pwrite;\n"
          "  g_wb_track = 1;\n"
          "  record_data_quarantine(st, qfd, \"wbq\", \"0123456789abcdef\");\n"
@@ -500,10 +516,7 @@
          "  if (rc == 0) rc = wb_walk(bfd, lng, true, ADM_ERR_BAD_ARG, 137);\n"
          "  return rc;\n}\n"
          "static int wb_w12l_walk(const char *tree) {\n"
-         "  char d[700];\n"
-         "  snprintf(d, sizeof(d), \"%s/w12lw\", tree);\n"
-         "  int bfd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
-         "  if (bfd < 0) return 133;\n"
+         (fresh-dir "w12lw" "bfd" 133)
          "  int rc = (touch_at(bfd, \"f\") == 0 && symlinkat(\"a\", bfd, \"lnk\") == 0) ? 0 : 133;\n"
          "  if (rc == 0) rc = wb_walks(bfd);\n"
          "  close(bfd);\n"
@@ -561,10 +574,7 @@
          "  if (fstatat(efd, \"manifest.1\", &ms, AT_SYMLINK_NOFOLLOW) != 0 || ms.st_size != 65536) return 160;\n"
          "  return 0;\n}\n"
          "static int wb_w12l_files(AdmStore *st, const char *tree) {\n"
-         "  char d[700];\n"
-         "  snprintf(d, sizeof(d), \"%s/w12lf\", tree);\n"
-         "  int efd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
-         "  if (efd < 0) return 142;\n"
+         (fresh-dir "w12lf" "efd" 142)
          "  int rc = wb_open_reg(efd);\n"
          "  AdmStoreHandle h;\n"
          "  handle_init(&h, st);\n"
@@ -605,10 +615,7 @@
          "  if (rc == 0 && open_and_run(&f, FLOW_INTENT, 0) != ADM_ERR_PERSIST_FAILED) rc = 169;\n"
          "  return rc;\n}\n"
          "static int wb_w12l_barrier(AdmStore *st, const char *tree) {\n"
-         "  char d[700];\n"
-         "  snprintf(d, sizeof(d), \"%s/wbx\", tree);\n"
-         "  int nfd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
-         "  if (nfd < 0) return 161;\n"
+         (fresh-dir "wbx" "nfd" 161)
          "  int rc = wb_barrier_none(st, nfd);\n"
          "  if (rc == 0) rc = wb_barrier_intent(st, nfd);\n"
          "  close(nfd);\n"
@@ -679,19 +686,20 @@
          "  if (nfd < 0) return 46;\n"
          "  rc = wb_lists(st, nfd);\n"
          "  close(nfd);\n"
-         "  if (rc == 0) rc = wb_destroy(st, root);\n"
-         "  if (rc == 0) rc = wb_w12f_names(st);\n"
-         "  if (rc == 0) rc = wb_w12f_io(st, tree);\n"
-         "  if (rc == 0) rc = wb_w12f_marker(st, tree);\n"
-         "  if (rc == 0) rc = wb_w12l_errno();\n"
-         "  if (rc == 0) rc = wb_w12l_walk(tree);\n"
-         "  if (rc == 0) rc = wb_w12l_files(st, tree);\n"
-         "  if (rc == 0) rc = wb_w12l_barrier(st, tree);\n"
-         "  if (rc == 0) rc = wb_w12s(st, tree);\n"
-         "  if (rc == 0) rc = wb_w12z(st, tree);\n"
-         "  if (rc == 0) rc = wb_w13c(st, tree);\n"
-         "  if (rc == 0) rc = wb_w13h(st, tree);\n"
-         "  if (rc == 0) rc = wb_w13s(st, tree);\n"
+         (c-steps
+           ("wb_destroy" "st, root")
+           ("wb_w12f_names" "st")
+           ("wb_w12f_io" "st, tree")
+           ("wb_w12f_marker" "st, tree")
+           ("wb_w12l_errno" "")
+           ("wb_w12l_walk" "tree")
+           ("wb_w12l_files" "st, tree")
+           ("wb_w12l_barrier" "st, tree")
+           ("wb_w12s" "st, tree")
+           ("wb_w12z" "st, tree")
+           ("wb_w13c" "st, tree")
+           ("wb_w13h" "st, tree")
+           ("wb_w13s" "st, tree"))
          "  return rc;\n}\n"))
 
   ;; Whitebox integration driver main: directory tree setup, then every whitebox check.
@@ -717,10 +725,11 @@
          "  if (adm_store_init(&st, root, cont) != ADM_OK) return 26;\n"
          "  rc = wb_fault_and_close(&st, root);\n"
          "  if (rc == 0) rc = wb_store(&st, argv[1], root, ed);\n"
-         "  if (rc == 0) rc = wb_w16e(argv[1]);\n"
-         "  if (rc == 0) rc = wb_w16k(&st, argv[1]);\n"
-         "  if (rc == 0) rc = wb_w16r(argv[1]);\n"
-         "  if (rc == 0) rc = wb_w15d_destroy(&st);\n"
+         (c-steps
+           ("wb_w16e" "argv[1]")
+           ("wb_w16k" "&st, argv[1]")
+           ("wb_w16r" "argv[1]")
+           ("wb_w15d_destroy" "&st"))
          "  if (rc == 0 && q_trapped) rc = 490; /* an Alien runtime trap anywhere fails the run */\n"
          "  adm_store_destroy(&st);\n"
          "  if (rc != 0) {\n"
