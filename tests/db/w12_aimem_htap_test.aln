@@ -128,7 +128,7 @@
 ;; Probe one query against a revision, detecting stale graph or lexical index publication.
 (def- learned-hits ((v m/MemView)) -> (list m/MemHit)
   (db-ok (m/mem-recall v (m/make-memquery (f32-vec-from-list (list -1.0 0.0)) "learned" (list 101)
-    "example" "learned" 500 0.001 2 2))))
+    "example" "learned" 500 0.001 3 3))))
 
 ;; Check that an episode reports exactly one update, one deletion and one insertion.
 (def- expect-diff ((d (list br/RowChange))) -> bool
@@ -154,7 +154,9 @@
          (check (null (m/mem-get (m/mem-head s0) 100)) "episode leaked into parent")
          (check (null (m/mem-get v 4)) "merge did not retract deletion")
          (check (not (null (m/mem-get v 101))) "merge lost disjoint parent write")
-         (check (and (fx= (len hits) 2) (fx= (m/memitem-id (m/memhit-item (car hits))) 2)
+         (check (and (fx= (len hits) 3) (fx= (m/memitem-id (m/memhit-item (nth 2 hits))) 101)
+                     (f64= (m/memhit-score (nth 2 hits)) 2.5)) "merged recall lost the indexed parent write")
+         (check (and (fx= (m/memitem-id (m/memhit-item (car hits))) 2)
                      (fx= (m/memhit-hops (car hits)) 1) (fx= (m/memhit-hops (nth 1 hits)) 1))
            "merge must synchronize indexes and deterministically break a tie")
          (check (and (null (m/mem-as-of merged -1)) (null (learned-hits old)) (not (null (m/mem-get old 4)))
@@ -165,6 +167,84 @@
          (check (match (db-ok (m/mem-commit-episode conflicting episode 10 10))
                   ((m/MemConflicted cs) (and (fx= (len cs) 1) (fx= (br/mergeconflict-key (car cs)) 2)))
                   ((m/MemCommitted _) nil)) "write-write conflict must identify the key"))))
+
+;; Find a known row in the ordered recall result without constraining unrelated scores.
+(def- hit-for ((hits (list m/MemHit)) (id i64)) -> m/MemHit
+  (cond ((null hits) (error "missing expected memory hit"))
+        ((fx= (m/memitem-id (m/memhit-item (car hits))) id) (car hits))
+        (t (hit-for (cdr hits) id))))
+
+;; Duplicate IDs, metadata cuts and maximum entity IDs must preserve shortest paths.
+(def- test-graph-boundaries () -> bool
+  (let* ((s (db-ok (m/mem-new "aimem-edges-test" 2))) (hi (dt/DB-I61-MAX))
+         (emb (f32-vec-from-list (list 1.0 -0.0)))
+         (v (m/mem-head (db-ok (m/mem-put-batch s (vec
+               (m/make-memitem 0 "a" "" emb 0 0.0 (list 0 0 hi hi) "x")
+               (m/make-memitem 1 "a" "" emb 0 0.0 (list hi) "x")
+               (m/make-memitem 2 "a" "" emb 0 0.0 (list hi 9) "y")
+               (m/make-memitem 3 "b" "" emb 0 0.0 (list 0 9) "x")
+               (m/make-memitem 4 "a" "" emb 0 0.0 (list 9) "x")) 1 1))))
+         (h (db-ok (m/mem-recall v (m/make-memquery nil "" (list 0 0) nil "x" 0 -0.0 5 5))))
+         (all (db-ok (m/mem-recall v (m/make-memquery nil "" (list 9) nil nil 0 0.0 5 5)))))
+    (and (check (equal (m/memitem-entity-ids (required (m/mem-get v 0))) (list 0 0 hi hi))
+           "index dedup must not change serialized entity IDs")
+         (check (and (fx= (len h) 4) (fx= (m/memhit-hops (hit-for h 0)) 1)
+                     (fx= (m/memhit-hops (hit-for h 1)) 2) (fx= (m/memhit-hops (hit-for h 3)) 1)
+                     (fx= (m/memhit-hops (hit-for h 4)) 0)) "duplicate and high IDs must not cross graph scopes")
+         (check (fx= (m/memhit-hops (hit-for all 1)) 2) "unfiltered graph must traverse links from other metadata"))))
+
+;; Fast-forward an episode with multiple revisions and an unchanged parent, then reconstruct its old root.
+(def- test-fast-forward ((parent m/MemSpace)) -> bool
+  (let* ((fork (m/mem-fork-episode parent "fast-forward"))
+         (written (db-ok (m/mem-put fork (learned 100 "learned") 3 3)))
+         (child (db-ok (m/mem-delete written 2 4 4)))
+         (merged (match (db-ok (m/mem-commit-episode parent child 8 8))
+                   ((m/MemCommitted x) x) (_ (error "unexpected fast-forward conflict"))))
+         (head (m/mem-head merged)) (root (m/memview-snap head))
+         (old (required (m/mem-as-of merged 7))) (old-root (m/memview-snap (m/mem-head parent))))
+    (and (check (and (fx= (st/dbsnap-lsn root) 8)
+                     (fx= (st/dbsnap-tx-id root) (fx+ (st/dbsnap-tx-id old-root) 1))
+                     (eq (m/memview-snap old) old-root)) "fast-forward uses the parent's revision clock")
+         (check (and (null (m/mem-get head 2)) (not (null (m/mem-get old 2)))
+                     (null (m/mem-get old 100)) (null (learned-hits old))) "fast-forward must isolate older roots")
+         (check (and (fx= (len (learned-hits head)) 1) (equal (learned-hits head) (learned-hits (m/mem-head child))))
+           "fast-forward must publish all episode indexes"))))
+
+;; Recall the nearest dense hit even when it fell below the lexical candidate budget.
+(def- test-lexical-slots () -> bool
+  (let* ((s (db-ok (m/mem-new "aimem-lex-slots!" 2)))
+         (pos (f32-vec-from-list (list 1.0 0.0))) (neg (f32-vec-from-list (list -1.0 0.0)))
+         (v (m/mem-head (db-ok (m/mem-put-batch s (vec
+               (m/make-memitem 0 "other" "orbit orbit orbit orbit" neg 0 0.0 nil "")
+               (m/make-memitem 1 "a" "orbit orbit" neg 0 0.0 nil "")
+               (m/make-memitem 2 "a" "orbit rare" pos 0 0.0 nil "")
+               (m/make-memitem 3 "a" "signal" neg 0 0.0 nil "")
+               (m/make-memitem 4 "a" "signal" neg 0 0.0 nil "")) 1 1))))
+         (hybrid (db-ok (m/mem-recall v (m/make-memquery pos "orbit" nil "a" nil 0 0.0 1 1))))
+         (sparse (db-ok (m/mem-recall v (m/make-memquery pos "rare" nil "a" nil 0 0.0 1 1))))
+         (miss (db-ok (m/mem-recall v (m/make-memquery pos "missing" nil "a" nil 0 0.0 1 1)))))
+    (and (check (f64> (m/memhit-score (hit-for hybrid 2)) 2.0) "packed lexical score beyond candidate budget")
+         (check (f64> (m/memhit-score (hit-for sparse 2)) 2.0) "sparse lexical score")
+         (check (= (f64->bits (m/memhit-score (hit-for miss 2))) (f64->bits 2.0)) "missing lexical score is zero"))))
+
+;; Compare stored bytes for signed zero and subnormal lanes, plus recall validation and decay extremes.
+(def- test-score-boundaries () -> bool
+  (let* ((s (db-ok (m/mem-new "aimem-score-test" 2)))
+         (emb (f32-vec-from-list (list -0.0 1.401298464324817e-45)))
+         (v (m/mem-head (db-ok (m/mem-put s (m/make-memitem 0 "a" "" emb 1 0.0 nil "") 1 1))))
+         (raw (at (dt/dbrow-vals (db-ok (st/db-snap-get (m/memview-snap v) (m/mem-table-id) 0))) 3))
+         (future (db-ok (m/mem-recall v (m/make-memquery nil "" nil nil nil 0 1.0e308 1 0))))
+         (aged (db-ok (m/mem-recall v (m/make-memquery nil "" nil nil nil (dt/DB-I61-MAX) 1.0e308 1 0)))))
+    (and (check (match raw ((dt/DbBytes b) (equal b (cat (bytes-u32 2147483648) (bytes-u32 1)))) (_ nil))
+           "float32 storage preserves signed zero and the smallest subnormal")
+         (check (= (f64->bits (m/memhit-score (hit-for future 0))) (f64->bits 1.0)) "future decay exact at zero age")
+         (check (= (f64->bits (m/memhit-score (hit-for aged 0))) (f64->bits 0.0)) "overflowing age product decays to zero")
+         (check (r/err-p (m/mem-recall v (m/make-memquery (f32-vec-make 1 1.0) "" nil nil nil 0 0.0 0 0)))
+           "wrong query dimension rejected before zero-K early return")
+         (check (r/err-p (m/mem-recall v (m/make-memquery nil "" (list -1) nil nil 0 0.0 1 0)))
+           "negative entity rejected")
+         (check (r/err-p (m/mem-recall v (m/make-memquery nil "" nil nil nil 0 (f64/ 0.0 0.0) 1 0)))
+           "nonfinite decay rejected"))))
 
 ;; Build a warehouse with NULLs and negative keys straddling stripe boundaries.
 (def- schema () -> dt/TableSchema
@@ -311,6 +391,7 @@
   (let ((space (db-ok (m/mem-put-batch (db-ok (m/mem-new "aimem-test-0001!" 2))
                          (examples 0 (vec-make 16 (example 0))) 2 2))))
     (if (and (test-recall (m/mem-head space)) (test-time (m/mem-head space))
-             (test-episode space) (test-dense-scale) (test-htap) (test-exact-float) (test-boundaries))
+             (test-episode space) (test-fast-forward space) (test-dense-scale) (test-graph-boundaries)
+             (test-lexical-slots) (test-score-boundaries) (test-htap) (test-exact-float) (test-boundaries))
       (let ((_ (print "PASS: hybrid Recall@10, graph hops, time decay, episode history/merge, HTAP aggregates and WAL"))) 0)
       1)))
