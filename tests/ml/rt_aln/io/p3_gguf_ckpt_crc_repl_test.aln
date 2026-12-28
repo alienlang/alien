@@ -1,0 +1,768 @@
+;;; Standalone Pure-Alien complementary coverage for landed GGUF corruption, quantized
+;;; block, checkpoint and CRC32 modules. Auto-discovered by run_ml_tests.aln rt_aln.
+;;; No C compilation, no legacy imports and no dynamic dispatch: every verb is called
+;;; directly with explicit effects, so this suite runs on every rt_aln CI mode.
+;;;
+;;; What this suite exercises (landed Pure-Alien modules only):
+;;; - io.gguf: GGUF v3 open validation with exact code and message per defect,
+;;;   GGUF_SAVE round-trip twin, and GGUF_LOAD dequantization of Q4_0, Q4_1, Q5_0,
+;;;   Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and Q8_K blocks against
+;;;   hand-computed F32 with distinct per-lane codes, distinct nonzero per-group
+;;;   scales and mins, and set high bits where the format carries them.
+;;; - io.checkpoint: CKPT_SAVE / CKPT_LOAD / CKPT_VERIFY / CKPT_MANIFEST with a
+;;;   large multi-chunk payload plus a second tensor and an empty tensor, exact
+;;;   descriptor checks, manifest CRC including the header, and 1-bit flips in
+;;;   header, manifest body and payload, wrong magic, wrong version, truncation
+;;;   and trailing bytes.
+;;; - crc32-ieee-str and ffi-crc32 plus a bitwise IEEE reference: golden vectors
+;;;   ("123456789" -> 0xcbf43926), streaming chunk equivalence and 1-bit flip
+;;;   rejection.
+;;; - cpu.qdecode: pure f16 conversion goldens (the only qdecode entry points
+;;;   reachable without dynamic dispatch).
+;;;
+;;; What stays covered by the legacy suites (not replaced here):
+;;; - tests/ml/rt_aln/test_io_gguf.aln: full metadata arrays, writer numeric
+;;;   validation, big-endian v3 fixtures, large streaming and poison gates. This
+;;;   suite adds exact code plus message refusals and per-lane asymmetric dequant
+;;;   rows for all quant types, but does not replace the large streaming,
+;;;   endian and poison cases there.
+;;; - tests/ml/rt_aln/parity/test_compat_tensor_quant.aln: all 20 verbs, hostile
+;;;   shapes with wrapping dimensions, and FNV-1a recorded replies for ordering
+;;;   and packing bits. tests/ml/rt_aln/parity/test_compat_tensor_quant.aln covers
+;;;   QD_PACK, QD_QUANTIZE, QUANT_PACK, gather, and quantized matmul/product
+;;;   invariants, while this file covers GGUF/K-quant dequant + checkpoint bulk
+;;;   I/O + CRC32 + manifest/empty-tensor round-trips.
+;;; - tests/ml/rt_aln/test_io_ckpt_tok.aln: bulk IO, tokenizers, atomic inode
+;;;   preservation and poison gates. This suite covers checkpoint save, load,
+;;;   verify and manifest with large multi-tensor payloads and header plus
+;;;   manifest corruption, but not bulk or tokenizer behavior.
+;;; - Other legacy suites (C harnesses, GPU and SIMD tiers, threads, sanitizers
+;;;   and PTX, daemon shims) are not replaced because they need C, GPU or
+;;;   threads.
+;;;
+;;; Explicitly NOT in scope here (still legacy-only): OOM and SIGBUS and GPU
+;;; execution, tokenizer and bulk IO, GGUF writer numeric validation,
+;;; poisoned-state gates, cpu.qdecode QUANTIZE and DEQUANT and PACK and QGEMM
+;;; dispatch, greedy decode and KV-cache overlap checks.
+
+(import cpu.rt_iface :as rt)
+(import io.gguf :as gg)
+(import io.checkpoint :as ck)
+(import io.bulk_io :as bulk)
+(import cpu.qdecode :as qd)
+(import sh :as sh)
+
+;;; ---------------------------------------------------------------------------
+;;; Small assertion helpers. Every refusal below checks the exact error code and
+;;; the exact message, so no check ever passes on "some error happened".
+;;; ---------------------------------------------------------------------------
+
+;; A false value aborts the suite with a named failure and a nonzero exit.
+(def- check ((yes bool) (label str)) -> i64
+  (if yes 0 (error (cat "P3 GGUF/CKPT/CRC test failed: " label))))
+
+;; Check exact equality of a computed value with a hand-authored reference.
+(def- check-eq ((label str) (want any) (got any)) -> i64
+  (check (equal want got) (cat label ": want " (format-sexp want) ", got " (format-sexp got))))
+
+;; Unwrap a successful runtime result; keep the real error in the failure log.
+(def- need ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; A refused call must carry this exact code and this exact message.
+(def- expect-err ((label str) (r (pair sym any)) (code str) (msg str)) -> i64
+  (check (and (eq (car r) 'err)
+              (equal (rt/rterr-code (cdr r)) code)
+              (equal (rt/rterr-msg (cdr r)) msg))
+         (cat label ": want [" code "] " msg ", got " (format-sexp r))))
+
+;; Route one checkpoint verb through the real executor with no registry.
+(def- ckpt-call ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any)
+      (!ffi !fs !fs-ro !io !try)
+  (ck/run-checkpoint! st (bulk/make-iocommand verb args)))
+
+;; Create a tensor with exact wire bytes and return its decimal handle.
+(def- tensor ((st rt/RtState) (dt i64) (shape (list i64)) (raw str)) -> str !ffi
+  (str (rt/tensorslot-handle (need (rt/rt-tensor-alloc-from-bytes! st dt shape raw) "fixture tensor"))))
+
+;; Compare dtype, shape and every byte of a loaded slot, then free it.
+(def- check-slot ((st rt/RtState) (id i64) (dt i64) (shape (list i64)) (want str) (label str)) -> i64 !ffi
+  (let* ((slot (need (rt/rt-tensor-get st id) label)))
+    (check-eq (cat label " dtype") dt (rt/tensorslot-dtype slot))
+    (check-eq (cat label " shape") shape (rt/tensorslot-shape slot))
+    (check-eq (cat label " bytes") want (ffi-read-str (rt/tensorslot-host-ptr slot) (len want)))
+    (need (rt/rt-tensor-free! st id) "free loaded tensor")
+    0))
+
+;; n copies of one chunk, for padding and uniform expected rows.
+(def- repeat-word ((word str) (n i64) (xs (list str))) -> (list str)
+  (if (fx= n 0) xs (repeat-word word (fx- n 1) (cons word xs))))
+
+;; n little-endian 16-bit lane encodings of x (scales and halves in fixtures).
+(def- le16 ((x i64)) -> str
+  (cat (bytes-byte (fxand x 255)) (bytes-byte (fxshr x 8))))
+
+;; n zero bytes as one string.
+(def- zeros ((n i64)) -> str
+  (bytes-concat (repeat-word (bytes-byte 0) n nil)))
+
+;; f64 value of a little-endian f16 word at off, for test-side references.
+(def- half-val ((s str) (off i64)) -> f64
+  (f32-bits->f64 (qd/f16-to-f32-bits (fx+ (byte s off) (fxshl (byte s (fx+ off 1)) 8)))))
+
+;; Signed code of an unsigned quant byte.
+(def- signed-byte ((b i64)) -> i64 (if (fx>= b 128) (fx- b 256) b))
+
+;; n bytes with varied distinct values (byte i = (73*i+seed) mod 256).
+(def- varied-bytes ((n i64) (seed i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (varied-bytes n seed (fx+ i 1) (cons (bytes-byte (fxand (fx+ (fx* i 73) seed) 255)) acc))))
+
+;; One-byte helper for the varied generator.
+(def- varied ((n i64) (seed i64)) -> str (varied-bytes n seed 0 nil))
+
+;; 72000-byte payload that varies across every 64 KiB chunk.
+(def- payload-bytes ((i i64) (acc (list str))) -> str
+  (if (fx>= i 72000) (bytes-concat (reverse acc))
+    (payload-bytes (fx+ i 1)
+      (cons (bytes-byte (fxmod (fx+ (fx* i 131) 17) 251)) acc))))
+
+;; n nibble-packed bytes with per-byte distinct nibbles (low != high).
+(def- nibble-bytes ((n i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((lo (fxmod (fx+ (fx* i 3) 1) 16)))
+      (nibble-bytes n (fx+ i 1)
+        (cons (bytes-byte (fx+ lo (fxshl (fxmod (fx+ lo 1) 16) 4))) acc)))))
+
+;; 16 Q2_K scale bytes with non-repeating nonzero scale and min per group.
+(def- q2-scales ((i i64) (acc (list str))) -> str
+  (if (fx>= i 16) (bytes-concat (reverse acc))
+    (let* ((s (fx+ (fxmod (fx+ (fx* i 7) 3) 15) 1)) (m (fx+ (fxmod (fx+ (fx* i 11) 5) 15) 1)))
+      (q2-scales (fx+ i 1) (cons (bytes-byte (fx+ s (fxshl m 4))) acc)))))
+
+;; The 12 Q4_K and Q5_K scale bytes with distinct scales and mins,
+;; and nonzero upper scale bits for groups 4..7.
+(def- k-scales-bytes () -> str
+  (bytes-concat (list (bytes-byte 197) (bytes-byte 139) (bytes-byte 81) (bytes-byte 215)
+                      (bytes-byte 137) (bytes-byte 77) (bytes-byte 211) (bytes-byte 155)
+                      (bytes-byte 98) (bytes-byte 132) (bytes-byte 169) (bytes-byte 219))))
+
+;; Nonzero varied high-plane bytes for Q5 and Q6 high bits.
+(def- hi-bytes ((n i64) (seed i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((v (fxand (fx+ (fx* i 37) seed) 255)))
+      (hi-bytes n seed (fx+ i 1) (cons (bytes-byte (if (fx= v 0) 1 v)) acc)))))
+
+;; Bitwise IEEE 802.3 CRC32 reference, independent of the primitive.
+(def- crc-ref-bits ((crc i64) (n i64)) -> i64
+  (if (fx>= n 8) crc
+    (crc-ref-bits (if (fx= (fxand crc 1) 0) (fxand (fxshr crc 1) 4294967295)
+                    (fxand (fxxor (fxshr crc 1) 3988292384) 4294967295))
+                  (fx+ n 1))))
+
+;; One byte of the bitwise reference.
+(def- crc-ref-byte ((crc i64) (b i64)) -> i64 (crc-ref-bits (fxand (fxxor crc b) 4294967295) 0))
+
+;; crc32 of s over [lo, hi) with the bitwise reference from the zero seed.
+(def- crc32-ref-range ((s str) (i i64) (hi i64) (crc i64)) -> i64
+  (if (fx>= i hi) (fxand (fxxor crc 4294967295) 4294967295)
+    (crc32-ref-range s (fx+ i 1) hi (crc-ref-byte crc (byte s i)))))
+
+;; crc32 of the whole string with the bitwise reference.
+(def- crc32-ref ((s str)) -> i64 (crc32-ref-range s 0 (len s) 4294967295))
+
+;; F32 byte string for one lane value.
+(def- lane-bytes ((v f64)) -> str (bytes-u32 (f64->f32-bits v)))
+
+;; Q8 lanes over [i, n) from wire at code-off with scale at scale-off.
+(def- exp-q8 ((wire str) (scale-off i64) (code-off i64) (n i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (exp-q8 wire scale-off code-off n (fx+ i 1)
+      (cons (lane-bytes (f64* (half-val wire scale-off) (f64 (signed-byte (byte wire (fx+ code-off i)))))) acc))))
+
+;; Q4_0 expected string (low lanes then high lanes) from a 16-byte code span.
+(def- exp-q4 ((wire str) (scale-off i64) (code-off i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i 32) (bytes-concat (reverse acc))
+    (let* ((b (byte wire (fx+ code-off (fxand i 15))))
+           (nib (if (fx< i 16) (fxand b 15) (fxshr b 4)))
+           (v (f64* (half-val wire scale-off) (f64 (fx- nib 8)))))
+      (exp-q4 wire scale-off code-off (fx+ i 1) (cons (lane-bytes v) acc)))))
+
+;; Q4_1 expected string from a 16-byte span with scale and min offsets.
+(def- exp-q4_1 ((wire str) (i i64) (acc (list str))) -> str
+  (if (fx>= i 32) (bytes-concat (reverse acc))
+    (let* ((b (byte wire (fx+ 4 (fxand i 15))))
+           (nib (if (fx< i 16) (fxand b 15) (fxshr b 4)))
+           (v (f64+ (f64* (half-val wire 0) (f64 nib)) (half-val wire 2))))
+      (exp-q4_1 wire (fx+ i 1) (cons (lane-bytes v) acc)))))
+
+;; Q5_0 and Q5_1 expected strings; with-min selects Q5_1.
+(def- exp-q5 ((wire str) (with-min bool) (i i64) (acc (list str))) -> str
+  (if (fx>= i 32) (bytes-concat (reverse acc))
+    (let* ((scale (half-val wire 0))
+           (mini (if with-min (half-val wire 2) 0.0))
+           (hi-off (if with-min 4 2))
+           (code-off (if with-min 8 6))
+           (b (byte wire (fx+ code-off (fxand i 15))))
+           (nib (if (fx< i 16) (fxand b 15) (fxshr b 4)))
+           (top (fxand (fxshr (byte wire (fx+ hi-off (fxshr i 3))) (fxand i 7)) 1))
+           (code (fx+ nib (fxshl top 4)))
+           (v (if with-min (f64+ (f64* scale (f64 code)) mini) (f64* scale (f64 (fx- code 16))))))
+      (exp-q5 wire with-min (fx+ i 1) (cons (lane-bytes v) acc)))))
+
+;; Q8_1 expected string; the second half word is a scaled sum and is ignored.
+(def- exp-q8_1 ((wire str) (i i64) (acc (list str))) -> str
+  (if (fx>= i 32) (bytes-concat (reverse acc))
+    (exp-q8_1 wire (fx+ i 1)
+      (cons (lane-bytes (f64* (half-val wire 0) (f64 (signed-byte (byte wire (fx+ 4 i)))))) acc))))
+
+;; 6-bit K scale or min for one group.
+(def- k-scale-min-at ((wire str) (sp i64) (g i64) (min? i64)) -> i64
+  (let* ((col (fx+ (fxand g 3) (if (fx= min? 1) 4 0)))
+         (head (byte wire (fx+ sp col))))
+    (if (fx< g 4) (fxand head 63)
+      (let* ((tail (byte wire (fx+ sp (fx+ g 4))))
+             (tail-nib (fxand (fxshr tail (if (fx= min? 1) 4 0)) 15)))
+        (fx+ tail-nib (fxshl (fxshr head 6) 4))))))
+
+;; 16 lanes of one Q2_K group as one string in lane order.
+(def- exp-q2k-group ((wire str) (g i64) (j i64)) -> str
+  (if (fx>= j 16) ""
+    (let* ((d (half-val wire 80)) (dm (half-val wire 82))
+           (sm (byte wire g))
+           (ds (f64* d (f64 (fxand sm 15))))
+           (ms (f64* dm (f64 (fxshr sm 4))))
+           (shift (fxand g 6))
+           (q (fx+ 16 (fx+ (fx* 32 (fxshr g 3)) (fx* 16 (fxand g 1)))))
+           (v (fxand (fxshr (byte wire (fx+ q j)) shift) 3)))
+      (cat (lane-bytes (f64- (f64* ds (f64 v)) ms)) (exp-q2k-group wire g (fx+ j 1))))))
+
+;; Q2_K expected string (16 groups of 16 lanes).
+(def- exp-q2k ((wire str) (g i64)) -> str
+  (if (fx>= g 16) "" (cat (exp-q2k-group wire g 0) (exp-q2k wire (fx+ g 1)))))
+
+;; 6-bit Q3_K scale for one group.
+(def- q3-scale ((wire str) (base i64) (g i64)) -> i64
+  (let* ((lo (byte wire (fx+ base (fxand g 7))))
+         (hi (byte wire (fx+ base (fx+ 8 (fxand g 3)))))
+         (lo-nib (fxand (fxshr lo (if (fx< g 8) 0 4)) 15))
+         (hi-part (fxand (fxshr hi (fx* 2 (fxshr g 2))) 3)))
+    (fx- (fx+ lo-nib (fxshl hi-part 4)) 32)))
+
+;; 16 lanes of one Q3_K group as one string in lane order.
+(def- exp-q3k-group ((wire str) (g i64) (j i64)) -> str
+  (if (fx>= j 16) ""
+    (let* ((d (half-val wire 108))
+           (sc (f64* d (f64 (q3-scale wire 96 g))))
+           (mask (fx* 16 (fxand g 1)))
+           (q (fx+ mask (fx+ 32 (fx* 32 (fxshr g 3)))))
+           (shift (fxand g 6))
+           (bit (fxshl 1 (fxshr g 1)))
+           (lo (fxand (fxshr (byte wire (fx+ q j)) shift) 3))
+           (v (if (fx= (fxand (byte wire (fx+ mask j)) bit) 0) (fx- lo 4) lo)))
+      (cat (lane-bytes (f64* sc (f64 v))) (exp-q3k-group wire g (fx+ j 1))))))
+
+;; Q3_K expected string (16 groups of 16 lanes).
+(def- exp-q3k ((wire str) (g i64)) -> str
+  (if (fx>= g 16) "" (cat (exp-q3k-group wire g 0) (exp-q3k wire (fx+ g 1)))))
+
+;; 32 lanes of one Q4_K group; each pair of groups shares 32 quant bytes.
+(def- exp-q4k-group ((wire str) (g i64) (i i64)) -> str
+  (if (fx>= i 32) ""
+    (let* ((d (half-val wire 0)) (dm (half-val wire 2)) (sp 4)
+           (ds (f64* d (f64 (k-scale-min-at wire sp g 0))))
+           (ms (f64* dm (f64 (k-scale-min-at wire sp g 1))))
+           (q (fx+ 16 (fx* 32 (fx/ g 2))))
+           (b (byte wire (fx+ q i)))
+           (nib (if (fx= (fxmod g 2) 0) (fxand b 15) (fxshr b 4))))
+      (cat (lane-bytes (f64- (f64* ds (f64 nib)) ms)) (exp-q4k-group wire g (fx+ i 1))))))
+
+;; Q4_K expected string (8 groups of 32 lanes, in group order).
+(def- exp-q4k ((wire str) (g i64)) -> str
+  (if (fx>= g 8) "" (cat (exp-q4k-group wire g 0) (exp-q4k wire (fx+ g 1)))))
+
+;; 32 lanes of one Q5_K group as one string in lane order.
+(def- exp-q5k-group ((wire str) (g i64) (j i64)) -> str
+  (if (fx>= j 32) ""
+    (let* ((d (half-val wire 0)) (dm (half-val wire 2)) (sp 4)
+           (ds (f64* d (f64 (k-scale-min-at wire sp g 0))))
+           (ms (f64* dm (f64 (k-scale-min-at wire sp g 1))))
+           (q (fx+ 48 (fx* 32 (fxshr g 1))))
+           (shift (fx* 4 (fxand g 1)))
+           (bit (fxshl 1 g))
+           (lo (fxand (fxshr (byte wire (fx+ q j)) shift) 15))
+           (v (if (fx= (fxand (byte wire (fx+ 16 j)) bit) 0) lo (fx+ lo 16))))
+      (cat (lane-bytes (f64- (f64* ds (f64 v)) ms)) (exp-q5k-group wire g (fx+ j 1))))))
+
+;; Q5_K expected string (8 groups of 32 lanes).
+(def- exp-q5k ((wire str) (g i64)) -> str
+  (if (fx>= g 8) "" (cat (exp-q5k-group wire g 0) (exp-q5k wire (fx+ g 1)))))
+
+;; Q6_K lane j of final group g as one F32 word.
+(def- q6k-lane ((wire str) (g i64) (j i64)) -> str
+  (let* ((is-d1 (fxand (fxshr g 2) 1))
+         (gi (if (fx= is-d1 1) (fx- g 4) g))
+         (half (fxshr gi 3)) (lane (fx* 16 (fxand gi 1)))
+         (lo (fx+ lane (fx+ (fx* half 64) (fx* 16 (fxand gi 2)))))
+         (hi (fx+ 128 (fx+ lane (fx* half 32))))
+         (sp (fx+ 192 gi))
+         (scb (if (fx= is-d1 1) (byte wire (fx+ sp 4)) (byte wire sp)))
+         (sc (signed-byte scb))
+         (d (half-val wire 208))
+         (scale (f64* d (f64 sc)))
+         (shift (fxand gi 2))
+         (low (byte wire (fx+ lo j)))
+         (high (fxshr (byte wire (fx+ hi j)) shift))
+         (a (fxxor (fxand low 15) (fxshl (fxand high 3) 4)))
+         (b (fxxor (fxshr low 4) (fxand high 48)))
+         (code (if (fx= is-d1 1) b a))
+         (v (f64* scale (f64 (fx- code 32)))))
+    (lane-bytes v)))
+
+;; 16 lanes of one final Q6_K group as one string in lane order.
+(def- exp-q6k-group ((wire str) (g i64) (j i64)) -> str
+  (if (fx>= j 16) "" (cat (q6k-lane wire g j) (exp-q6k-group wire g (fx+ j 1)))))
+
+;; Q6_K expected string (16 groups of 16 lanes in final order).
+(def- exp-q6k ((wire str) (g i64)) -> str
+  (if (fx>= g 16) "" (cat (exp-q6k-group wire g 0) (exp-q6k wire (fx+ g 1)))))
+
+;; Q8_K expected string (256 lanes).
+(def- exp-q8k ((wire str) (i i64) (acc (list str))) -> str
+  (if (fx>= i 256) (bytes-concat (reverse acc))
+    (exp-q8k wire (fx+ i 1)
+      (cons (lane-bytes (f64* (f32-bits->f64 (bytes-u32-at wire 0)) (f64 (signed-byte (byte wire (fx+ 4 i)))))) acc))))
+
+;; ---------------------------------------------------------------------------
+;;; CRC32: IEEE 802.3 golden vectors. All expected values are the published check
+;;; values for the ISO 3309 / ITU-T V.42 polynomial (reflected 0xEDB88320), also
+;;; verified against an independent implementation before writing this suite.
+;;; ---------------------------------------------------------------------------
+
+;; CRC32 of big over [i, n) in 65536-byte chunks, seeded from crc.
+(def- crc-chunked ((big str) (n i64) (i i64) (crc i64)) -> i64
+  (if (fx>= i n) crc
+    (crc-chunked big n (fx+ i 65536)
+                 (crc32-ieee-str crc big i (if (fx< (fx- n i) 65536) (fx- n i) 65536)))))
+
+;; crc32-ieee-str with seed 0 is the standard CRC-32 of the byte range.
+(def- crc-goldens () -> i64
+  (check-eq "crc empty" 0 (crc32-ieee-str 0 "" 0 0))
+  (check-eq "crc 123456789" 3421780262 (crc32-ieee-str 0 "123456789" 0 9))
+  (check-eq "crc a" 3904355907 (crc32-ieee-str 0 "a" 0 1))
+  (check-eq "crc NUL" 3523407757 (crc32-ieee-str 0 (bytes-byte 0) 0 1))
+  (check-eq "crc bitwise empty" 0 (crc32-ref ""))
+  (check-eq "crc bitwise 123456789" 3421780262 (crc32-ref "123456789"))
+  (check-eq "crc sentence" 1095738169
+            (crc32-ieee-str 0 "The quick brown fox jumps over the lazy dog" 0 43))
+  ;; Seeded chaining: crc(a+b) built from crc(a) must equal the one-shot value.
+  (check-eq "crc chaining" 3421780262
+            (crc32-ieee-str (crc32-ieee-str 0 "12345" 0 5) "123456789" 5 4))
+  ;; A single-bit flip ('9' -> '8' clears bit 0) must change the checksum to the
+  ;; published flipped value, never coincidentally match.
+  (check-eq "crc flip 1 bit" 3170044336 (crc32-ieee-str 0 "123456788" 0 9))
+  ;; A 100 KiB buffer must agree whether summed in one call or in 65536-byte
+  ;; chunks (the checkpoint payload loop chunks the same way).
+  (let* ((n 102400) (big (bytes-concat (repeat-word (bytes-byte 97) n nil)))
+         (body (crc-chunked big n 0 0)))
+    (check-eq "crc chunked equals one-shot" (crc32-ieee-str 0 big 0 n) body)
+    (check (fx> body 0) "crc chunked nonzero"))
+  0)
+
+;; The same agreement, but through real host storage instead of a string.
+(def- crc-ffi ((st rt/RtState)) -> i64 !ffi
+  (let ((p (need (rt/rt-host-alloc! st 16) "alloc crc buffer")))
+    (ffi-write-bytes p 9 "123456789")
+    (check-eq "ffi crc 123456789" 3421780262 (ffi-crc32 p 9 0))
+    (check-eq "ffi crc seeded" 3421780262 (ffi-crc32 (fx+ p 5) 4 (crc32-ieee-str 0 "12345" 0 5)))
+    (check-eq "ffi crc empty" 0 (ffi-crc32 p 0 0))
+    (rt/rt-host-free! st p)
+    0))
+
+;;; ---------------------------------------------------------------------------
+;;; GGUF corruption fixtures. Hand-built little-endian v3 files; each defect must
+;;; fail open with its exact code and message.
+;;; ---------------------------------------------------------------------------
+
+;; Smallest possible v3 header: magic, version, tensor count, key count.
+(def- hdr ((version i64) (nt int) (nk int)) -> str
+  (bytes-concat (list "GGUF" (bytes-u32 version) (bytes-u64 nt) (bytes-u64 nk))))
+
+;; One tensor directory entry with caller-supplied fields.
+(def- entry ((name str) (rank i64) (dims str) (ty i64) (off int)) -> str
+  (bytes-concat (list (bytes-u64 (len name)) name (bytes-u32 rank) dims (bytes-u32 ty) (bytes-u64 off))))
+
+;; One metadata key/value pair with caller-supplied wire type and payload.
+(def- kv ((key str) (tag i64) (payload str)) -> str
+  (bytes-concat (list (bytes-u64 (len key)) key (bytes-u32 tag) payload)))
+
+;; Pad a header to the 32-byte default alignment, then append the payload.
+(def- file-data ((h str) (body str)) -> str
+  (cat h (bytes-concat (repeat-word (bytes-byte 0) (fxmod (fx- 32 (fxmod (len h) 32)) 32) nil)) body))
+
+;; Replace the byte at i with the same byte with bit k flipped (1-bit mutation).
+(def- flip-bit ((s str) (i i64) (k i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) k)) (sub s (fx+ i 1) (len s))))
+
+;; Write one malformed image and assert the exact refusal of GGUF_OPEN.
+(def- gguf-refuse ((st rt/RtState) (path str) (img str) (msg str)) -> i64 (!ffi !fs)
+  (bytes-write-file img path 384)
+  (expect-err (cat "gguf refuse: " msg) (gg/open-verb st (list path)) "ERR_GGUF_FORMAT" msg))
+
+;; The full corruption table. Each image is valid except for one named defect,
+;; so the refusal names that defect and no other.
+(def- gguf-errors ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
+  (let* ((z (bytes-u64 0)) (data (zeros 256)) (one (hdr 3 1 0)) (two (hdr 3 2 0)) (meta (hdr 3 0 1)))
+    (gguf-refuse st path (cat "NOPE" (sub (hdr 3 0 0) 4 24)) "bad GGUF magic")
+    (gguf-refuse st path (hdr 4 0 0) "unsupported GGUF version")
+    (gguf-refuse st path (sub (hdr 3 0 0) 0 23) "truncated GGUF directory or header limit exceeded")
+    (gguf-refuse st path
+      (cat "GGUF" (bytes-u32 3) (bytes-u64 18446744073709551615) z)
+      "invalid GGUF tensor or metadata count")
+    (gguf-refuse st path (hdr 3 0 18446744073709551615) "invalid GGUF tensor or metadata count")
+    (gguf-refuse st path (cat meta (bytes-u64 18446744073709551615)) "invalid GGUF string length")
+    (gguf-refuse st path
+      (file-data (cat one (entry "x" 1 (bytes-u64 32) 99 0)) data)
+      "invalid GGUF tensor type, dimensions, or offset")
+    (gguf-refuse st path
+      (file-data (cat one (entry "x" 2 (cat (bytes-u64 16) (bytes-u64 2)) 2 0)) data)
+      "invalid GGUF tensor type, dimensions, or offset")
+    (gguf-refuse st path
+      (file-data (cat two (entry "a" 1 (bytes-u64 16) 0 0) (entry "b" 1 (bytes-u64 1) 0 32)) data)
+      "overlapping, misaligned, or out-of-bounds GGUF tensor data")
+    (gguf-refuse st path
+      (file-data (cat one (entry "x" 1 (bytes-u64 1) 0 1)) data)
+      "overlapping, misaligned, or out-of-bounds GGUF tensor data")
+    (gguf-refuse st path
+      (file-data (cat one (entry "x" 1 (bytes-u64 1) 0 128)) (zeros 64))
+      "overlapping, misaligned, or out-of-bounds GGUF tensor data")
+    (gguf-refuse st path
+      (file-data (cat one (entry "x" 1 (bytes-u64 1) 0 18446744073709551615)) data)
+      "invalid GGUF tensor type, dimensions, or offset")
+    (gguf-refuse st path
+      (cat meta (kv "general.alignment" 4 (bytes-u32 7)))
+      "invalid GGUF general.alignment")
+    (gguf-refuse st path
+      (file-data (cat one (entry (cat "x" (bytes-byte 0) "x") 1 z 0 0)) data)
+      "invalid GGUF tensor name")
+    (gguf-refuse st path
+      (cat meta (kv (cat "x" (bytes-byte 0) "x") 0 (bytes-byte 0)))
+      "empty or duplicate GGUF metadata key")
+    (gguf-refuse st path
+      (file-data (cat one (entry "x" 5 z 0 0)) data)
+      "GGUF tensor rank must be 1..4")
+    (gguf-refuse st path (cat meta (kv "x" 13 z)) "unknown GGUF metadata type")
+    (gguf-refuse st path (cat meta (kv "x" 7 (bytes-byte 2))) "invalid GGUF boolean")
+    0))
+
+;;; ---------------------------------------------------------------------------
+;;; GGUF exact dequantization of every supported quant block.
+;;; Expected F32 rows are hand-computed from the stored codes and scales; the
+;;; f64->f32-bits oracle only performs the final IEEE widen/narrow step, exactly
+;;; as the legacy suite's reference builder did.
+;;; ---------------------------------------------------------------------------
+
+;; Little-endian F32 bytes for independently known values.
+(def- reals ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc))
+    (reals (cdr xs) (cons (bytes-u32 (f64->f32-bits (car xs))) acc))))
+
+;; Open a hand-built one-tensor v3 file (little-endian, 32-alignment) and check
+;; its directory entry, packed bytes and dequantized values.
+(def- check-gguf-block ((st rt/RtState) (path str) (ty i64) (dims (list i64))
+                          (wire str) (want str)) -> i64 (!ffi !fs)
+  (let* ((shape-bytes (bytes-concat (list (bytes-u64 (car dims)) (bytes-u64 (cadr dims)))))
+         (header (bytes-concat (list "GGUF" (bytes-u32 3) (bytes-u64 1) (bytes-u64 0)
+                                     (bytes-u64 1) "x" (bytes-u32 (length dims))
+                                     shape-bytes (bytes-u32 ty) (bytes-u64 0))))
+         (id (progn (bytes-write-file (file-data header wire) path 384)
+                    (str (need (gg/open-verb st (list path)) "open typed fixture"))))
+         (info (need (gg/info-verb st (list id "x")) "typed fixture info")))
+    (check-eq "typed fixture type" ty (gg/gguftensor-type info))
+    (check-eq "typed fixture nbytes" (len wire) (gg/gguftensor-nbytes info))
+    (check-eq "typed fixture dims" dims (gg/gguftensor-dims info))
+    (check-slot st (need (gg/load-verb st (list id "x")) "packed load")
+               (rt/DT-U8) (list (len wire)) wire (cat "packed type " (str ty)))
+    (check-slot st (need (gg/dequant-verb st (list id "x")) "dequant load")
+               (rt/DT-F32) dims want (cat "dequant type " (str ty)))
+    (need (gg/close-verb st (list id)) "close typed fixture")
+    0))
+
+;; Six simple 32-lane blocks with distinct nonzero codes in every lane.
+;; Each wire block is built from varied bytes and the expected row is computed
+;; from the stored scale, min, codes and high bits by the test-side reference.
+(def- gguf-simple-blocks ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
+  ;; Q8_0: scale 1.0 with 32 distinct signed codes.
+  (let ((wire (cat (le16 15360) (varied 32 11))))
+    (check-gguf-block st path 8 (list 32 1) wire (exp-q8 wire 0 2 32 0 nil)))
+  ;; Q4_0: scale 2.0 with per-byte distinct nibbles (low != high).
+  (let ((wire (cat (le16 16384) (nibble-bytes 16 0 nil))))
+    (check-gguf-block st path 2 (list 32 1) wire (exp-q4 wire 0 2 0 nil)))
+  ;; Q4_1: scale 1.0 and nonzero min 2.0 with distinct nibbles.
+  (let ((wire (cat (le16 15360) (le16 16384) (nibble-bytes 16 0 nil))))
+    (check-gguf-block st path 3 (list 32 1) wire (exp-q4_1 wire 0 nil)))
+  ;; Q5_0: scale 2.0 with set high mask and distinct nibbles.
+  (let ((wire (cat (le16 16384) (hi-bytes 4 255 0 nil) (nibble-bytes 16 0 nil))))
+    (check-gguf-block st path 6 (list 32 1) wire (exp-q5 wire nil 0 nil)))
+  ;; Q5_1: scale 1.0 and nonzero min 0.5 with set high mask and distinct nibbles.
+  (let ((wire (cat (le16 15360) (le16 14336) (hi-bytes 4 170 0 nil) (nibble-bytes 16 0 nil))))
+    (check-gguf-block st path 7 (list 32 1) wire (exp-q5 wire t 0 nil)))
+  ;; Q8_1: scale 2.0 with a scaled sum word (ignored by dequant) and distinct codes.
+  (let ((wire (cat (le16 16384) (le16 15360) (varied 32 41))))
+    (check-gguf-block st path 9 (list 32 1) wire (exp-q8_1 wire 0 nil)))
+  0)
+
+;; The K-quants. Each wire block carries non-repeating codes, distinct nonzero
+;; per-group scales and mins with d different from dmin and neither 1.0, high
+;; scale bits set, and negative Q6_K scales. Hand-computed lanes anchor the
+;; decimal values: swapping d and dmin, dropping high scale bits, reading Q6_K
+;; scales unsigned, or ignoring d must change them.
+(def- gguf-k-blocks ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
+  ;; Q2_K: d=2.0, dmin=0.5, 16 non-repeating nonzero scale and min bytes.
+  (let* ((wire (cat (q2-scales 0 nil) (varied 64 7) (le16 16384) (le16 14336)))
+         (want (exp-q2k wire 0)))
+    (check-gguf-block st path 10 (list 256 1) wire want)
+    (check-eq "Q2_K literal 0" (lane-bytes 21.0) (sub want 0 4))
+    (check-eq "Q2_K literal 1" (lane-bytes -3.0) (sub want 4 8))
+    (check-eq "Q2_K literal 2" (lane-bytes 5.0) (sub want 8 12))
+    (check-eq "Q2_K literal 3" (lane-bytes 13.0) (sub want 12 16)))
+  ;; Q3_K: d=2.0, varied masks and quants, upper scale nibble nonzero.
+  (let* ((wire (cat (varied 32 11) (varied 64 19)
+                    (bytes-concat (list (bytes-byte 145) (bytes-byte 162) (bytes-byte 179) (bytes-byte 196)
+                                        (bytes-byte 213) (bytes-byte 230) (bytes-byte 247) (bytes-byte 8)
+                                        (bytes-byte 230) (bytes-byte 117) (bytes-byte 183) (bytes-byte 91)))
+                    (le16 16384)))
+         (want (exp-q3k wire 0)))
+    (check-gguf-block st path 11 (list 256 1) wire want)
+    (check-eq "Q3_K literal 0" (lane-bytes 6.0) (sub want 0 4))
+    (check-eq "Q3_K literal 1" (lane-bytes -8.0) (sub want 4 8))
+    (check-eq "Q3_K literal 2" (lane-bytes 2.0) (sub want 8 12))
+    (check-eq "Q3_K literal 3" (lane-bytes -4.0) (sub want 12 16)))
+  ;; Q4_K: d=2.0, dmin=0.5, distinct scales and mins with high bits set.
+  (let* ((wire (cat (le16 16384) (le16 14336) (k-scales-bytes) (varied 128 29)))
+         (want (exp-q4k wire 0)))
+    (check-gguf-block st path 12 (list 256 1) wire want)
+    (check-eq "Q4_K literal 0" (lane-bytes 125.5) (sub want 0 4))
+    (check-eq "Q4_K literal 1" (lane-bytes 55.5) (sub want 4 8))
+    (check-eq "Q4_K literal 2" (lane-bytes 145.5) (sub want 8 12))
+    (check-eq "Q4_K literal 3" (lane-bytes 75.5) (sub want 12 16))
+    (check-eq "Q4_K literal g4" (lane-bytes 1281.0) (sub want 512 516))
+    (check-eq "Q4_K literal g7" (lane-bytes 803.5) (sub want 896 900)))
+  ;; Q5_K: d=2.0, dmin=0.5, distinct scales and mins with high-plane bits.
+  (let* ((wire (cat (le16 16384) (le16 14336) (k-scales-bytes) (hi-bytes 32 99 0 nil) (varied 128 31)))
+         (want (exp-q5k wire 0)))
+    (check-gguf-block st path 13 (list 256 1) wire want)
+    (check-eq "Q5_K literal 0" (lane-bytes 305.5) (sub want 0 4))
+    (check-eq "Q5_K literal 1" (lane-bytes 75.5) (sub want 4 8))
+    (check-eq "Q5_K literal 2" (lane-bytes 165.5) (sub want 8 12))
+    (check-eq "Q5_K literal 3" (lane-bytes 95.5) (sub want 12 16))
+    (check-eq "Q5_K literal g4" (lane-bytes 1481.0) (sub want 512 516))
+    (check-eq "Q5_K literal g7" (lane-bytes 803.5) (sub want 896 900)))
+  ;; Q6_K: d=2.0, mixed signed scales with negative entries and high bits.
+  (let* ((wire (cat (varied 128 23) (hi-bytes 64 55 0 nil)
+                    (bytes-concat (list (bytes-byte 255) (bytes-byte 254) (bytes-byte 253) (bytes-byte 252)
+                                        (bytes-byte 251) (bytes-byte 250) (bytes-byte 249) (bytes-byte 248)
+                                        (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)
+                                        (bytes-byte 5) (bytes-byte 6) (bytes-byte 7) (bytes-byte 8)))
+                    (le16 16384)))
+         (want (exp-q6k wire 0)))
+    (check-gguf-block st path 14 (list 256 1) wire want)
+    (check-eq "Q6_K literal 0" (lane-bytes -46.0) (sub want 0 4))
+    (check-eq "Q6_K literal 1" (lane-bytes 64.0) (sub want 4 8))
+    (check-eq "Q6_K literal 2" (lane-bytes 14.0) (sub want 8 12))
+    (check-eq "Q6_K literal 3" (lane-bytes -4.0) (sub want 12 16))
+    (check-eq "Q6_K literal g4" (lane-bytes -170.0) (sub want 256 260))
+    (check-eq "Q6_K literal g15" (lane-bytes -512.0) (sub want 960 964)))
+  ;; Q8_K: binary32 scale 0.5 with 256 distinct codes.
+  (let ((wire (cat (bytes-u32 1056964608) (varied 256 13) (zeros 32))))
+    (check-gguf-block st path 15 (list 256 1) wire (exp-q8k wire 0 nil)))
+  0)
+
+;; GGUF_SAVE round-trip twin: wire header, directory, and packed bytes.
+(def- gguf-roundtrip ((st rt/RtState) (path str)) -> i64 (!ffi !fs !fs-ro)
+  (let* ((f32 (reals (list 1.0 -2.5) nil))
+         (q8 (cat (le16 15360) (bytes-byte 0) (bytes-byte 1) (bytes-byte 127) (bytes-byte 128)
+                  (bytes-byte 255) (bytes-byte 254) (zeros 26)))
+         (q4 (cat (le16 16384) (bytes-byte 0) (cat (bytes-byte 247) (bytes-byte 136)) (zeros 13)))
+         (args (list path
+                     "a" (tensor st (rt/DT-F32) (list 1 2) f32)
+                     "--quant" "q8" (tensor st (rt/DT-U8) (list 34) q8) "q8_0" "32"
+                     "--quant" "q4" (tensor st (rt/DT-U8) (list 18) q4) "q4_0" "32"
+                     "--meta" "test.note" "str" "hello"))
+         (_ (need (gg/save-verb st args) "save v3"))
+         (disk (read-file path))
+         (id (str (need (gg/open-verb st (list path)) "open saved v3"))))
+    (check-eq "v3 magic" "GGUF" (sub disk 0 4))
+    (check-eq "v3 version" 3 (bytes-u32-at disk 4))
+    (check-eq "v3 tensor count" 3 (bytes-u64-at disk 8))
+    (check-eq "v3 kv count" 1 (bytes-u64-at disk 16))
+    (check-eq "list order" (list "a" "q8" "q4") (need (gg/list-verb st (list id)) "GGUF_LIST"))
+    (let ((note (need (gg/meta-verb st (list id "test.note")) "meta note")))
+      (check-eq "meta type" 8 (gg/ggufmeta-type note))
+      (check-eq "meta value" "hello" (gg/ggufmeta-value note)))
+    (check-slot st (need (gg/load-verb st (list id "a")) "load a")
+               (rt/DT-F32) (list 1 2) f32 "load a")
+    (check-slot st (need (gg/load-verb st (list id "q8")) "load q8")
+               (rt/DT-U8) (list 34) q8 "load q8")
+    (check-slot st (need (gg/load-verb st (list id "q4")) "load q4")
+               (rt/DT-U8) (list 18) q4 "load q4")
+    (need (gg/close-verb st (list id)) "close saved v3")
+    0))
+
+;;; ---------------------------------------------------------------------------
+;;; Pure f16 conversions through qdecode entry points.
+;;; ---------------------------------------------------------------------------
+
+;; Pure f16 goldens (the qdecode entry points reachable without dispatch).
+(def- quant-f16 () -> i64
+  (check-eq "f16 one" 15360 (qd/f32-bits-to-f16 (f64->f32-bits 1.0)))
+  (check-eq "f16 neg two" 49152 (qd/f32-bits-to-f16 (f64->f32-bits -2.0)))
+  (check-eq "f16 max finite" 31743 (qd/f32-bits-to-f16 (f64->f32-bits 65504.0)))
+  (check-eq "f16 overflow tie" 31744 (qd/f32-bits-to-f16 (f64->f32-bits 65520.0)))
+  (check-eq "f16 quiet nan" 32453 (qd/f32-bits-to-f16 (fx+ 2143289344 (fxshl 197 13))))
+  (check-eq "f16 widen one" 1065353216 (qd/f16-to-f32-bits 15360))
+  (check-eq "f16 widen subnormal" (fxshl 103 23) (qd/f16-to-f32-bits 1))
+  0)
+
+;; Checkpoint save/load/verify with large multi-chunk payloads and corruption.
+(def- checkpoint ((st rt/RtState) (dir str)) -> i64 (!ffi !fs !fs-ro !io !try)
+  (let* ((path (cat dir "/ckpt"))
+         (big-bytes (payload-bytes 0 nil))
+         (a (need (rt/rt-tensor-alloc-from-bytes! st (rt/DT-U8) (list 72000) big-bytes) "ckpt big"))
+         (b (need (rt/rt-tensor-alloc-from-bytes! st (rt/DT-U8) (list 3 3) "123456789") "ckpt src"))
+         (empty (need (rt/rt-tensor-alloc! st (rt/DT-I32) (list 0) nil) "ckpt empty"))
+         (meta (cat "adamw" (bytes-byte 0) "lr=0.0001;state=2"))
+         (ha (str (rt/tensorslot-handle a))) (hb (str (rt/tensorslot-handle b)))
+         (he (str (rt/tensorslot-handle empty))))
+    (check-eq "ckpt save count"
+              3 (need (ckpt-call st "CKPT_SAVE" (list path "41" "3" meta ha hb he)) "save"))
+    ;; Layout: 40-byte header + 23 optimizer bytes + 3*88 descriptors + 72000 + 9 payload.
+    (let ((disk (read-file path)))
+      (check-eq "ckpt magic" "ALNCKPT1" (sub disk 0 8))
+      (check-eq "ckpt file size" 72336 (len disk))
+      (check-eq "ckpt stored crc vs bitwise ref" (bytes-u32-at disk 36)
+                (crc32-ref (cat (sub disk 0 36) (sub disk 40 327))))
+    (let* ((m (need (ckpt-call st "CKPT_MANIFEST" (list path)) "manifest"))
+           (ds (get m "tensors")))
+      (check-eq "manifest version" 1 (get m "version"))
+      (check-eq "manifest step" 41 (get m "step"))
+      (check-eq "manifest epoch" 3 (get m "epoch"))
+      (check-eq "manifest optimizer" meta (get m "optimizer"))
+      (check-eq "manifest tensor count" 3 (length ds))
+      (check-eq "manifest tensor 0 shape" (list 72000) (get (car ds) "shape"))
+      (check-eq "manifest tensor 0 nbytes" 72000 (get (car ds) "nbytes"))
+      (check-eq "manifest tensor 0 offset" 327 (get (car ds) "offset"))
+      (check-eq "manifest tensor 1 crc" 3421780262 (get (cadr ds) "crc32"))
+      (check-eq "manifest tensor 1 shape" (list 3 3) (get (cadr ds) "shape"))
+      (check-eq "manifest tensor 1 nbytes" 9 (get (cadr ds) "nbytes"))
+      (check-eq "manifest tensor 1 offset" 72327 (get (cadr ds) "offset"))
+      (check-eq "manifest tensor 2 offset" 72336 (get (car (cdr (cdr ds))) "offset"))
+      (check-eq "manifest tensor 2 dtype" "i32" (get (car (cdr (cdr ds))) "dtype"))
+      (check-eq "manifest tensor 2 shape" (list 0) (get (car (cdr (cdr ds))) "shape"))
+      (check-eq "manifest tensor 2 nbytes" 0 (get (car (cdr (cdr ds))) "nbytes"))
+      (check-eq "manifest tensor 2 crc" 0 (get (car (cdr (cdr ds))) "crc32"))
+      (check-eq "manifest tensor 1 dtype" "u8" (get (cadr ds) "dtype"))
+      (check-eq "manifest tensor 0 crc vs chunked" (get (car ds) "crc32") (crc-chunked big-bytes 72000 0 0))
+      (check-eq "manifest tensor 0 crc vs bitwise" (get (car ds) "crc32") (crc32-ref big-bytes)))
+    (check (equal (need (ckpt-call st "CKPT_VERIFY" (list path)) "verify") t) "verify ok")
+    (let* ((loaded (need (ckpt-call st "CKPT_LOAD" (list path)) "load"))
+           (hs (get loaded "handles")))
+      (check-eq "load handle count" 3 (length hs))
+      (let* ((restored-big (need (rt/rt-tensor-get st (car hs)) "restored big"))
+             (restored-small (need (rt/rt-tensor-get st (cadr hs)) "restored small"))
+             (restored-empty (need (rt/rt-tensor-get st (car (cdr (cdr hs)))) "restored empty")))
+        (check-eq "load big dtype" (rt/DT-U8) (rt/tensorslot-dtype restored-big))
+        (check-eq "load big shape" (list 72000) (rt/tensorslot-shape restored-big))
+        (check-eq "load big bytes" big-bytes
+                  (ffi-read-str (rt/tensorslot-host-ptr restored-big) 72000))
+        (check-eq "load small dtype" (rt/DT-U8) (rt/tensorslot-dtype restored-small))
+        (check-eq "load small shape" (list 3 3) (rt/tensorslot-shape restored-small))
+        (check-eq "load small nbytes" 9 (rt/tensorslot-nbytes restored-small))
+        (check-eq "load small bytes" "123456789"
+                  (ffi-read-str (rt/tensorslot-host-ptr restored-small) 9))
+        (check-eq "load empty dtype" (rt/DT-I32) (rt/tensorslot-dtype restored-empty))
+        (check-eq "load empty shape" (list 0) (rt/tensorslot-shape restored-empty))
+        (check-eq "load empty nbytes" 0 (rt/tensorslot-nbytes restored-empty)))))
+    ;; 1-bit flip in the first payload byte (offset 327) is a payload checksum mismatch.
+    (let ((good (read-file path)))
+      (bytes-write-file (flip-bit good 327 1) path 384)
+      (expect-err "payload flip verify" (ckpt-call st "CKPT_VERIFY" (list path))
+                  "ERR_CHECKSUM" "checkpoint tensor checksum mismatch")
+      (expect-err "payload flip load" (ckpt-call st "CKPT_LOAD" (list path))
+                  "ERR_CHECKSUM" "checkpoint tensor checksum mismatch")
+      ;; 1-bit flip past 64 KiB is still a payload checksum mismatch.
+      (bytes-write-file (flip-bit good 65900 1) path 384)
+      (expect-err "chunk flip verify" (ckpt-call st "CKPT_VERIFY" (list path))
+                  "ERR_CHECKSUM" "checkpoint tensor checksum mismatch")
+      (expect-err "chunk flip load" (ckpt-call st "CKPT_LOAD" (list path))
+                  "ERR_CHECKSUM" "checkpoint tensor checksum mismatch")
+      ;; 1-bit flip in the second tensor payload (offset 72327) is also caught.
+      (bytes-write-file (flip-bit good 72327 1) path 384)
+      (expect-err "tensor two flip verify" (ckpt-call st "CKPT_VERIFY" (list path))
+                  "ERR_CHECKSUM" "checkpoint tensor checksum mismatch")
+      (expect-err "tensor two flip load" (ckpt-call st "CKPT_LOAD" (list path))
+                  "ERR_CHECKSUM" "checkpoint tensor checksum mismatch")
+      ;; 1-bit flip in the optimizer bytes (offset 40) is a manifest mismatch.
+      (bytes-write-file (flip-bit good 40 1) path 384)
+      (expect-err "manifest flip" (ckpt-call st "CKPT_MANIFEST" (list path))
+                  "ERR_CHECKSUM" "checkpoint manifest checksum mismatch")
+      ;; 1-bit flip of the step word in the header (41 -> 40) is a manifest mismatch.
+      (bytes-write-file (flip-bit good 16 1) path 384)
+      (expect-err "header step flip" (ckpt-call st "CKPT_MANIFEST" (list path))
+                  "ERR_CHECKSUM" "checkpoint manifest checksum mismatch")
+      ;; 1-bit flip of the magic byte is a format error, not a checksum error.
+      (bytes-write-file (flip-bit good 0 1) path 384)
+      (expect-err "magic flip" (ckpt-call st "CKPT_MANIFEST" (list path))
+                  "ERR_CKPT_FORMAT" "unknown version or invalid checkpoint manifest bounds")
+      ;; 1-bit flip of the version word (1 -> 0) is the same format error.
+      (bytes-write-file (flip-bit good 8 1) path 384)
+      (expect-err "version flip" (ckpt-call st "CKPT_MANIFEST" (list path))
+                  "ERR_CKPT_FORMAT" "unknown version or invalid checkpoint manifest bounds")
+      ;; Truncating the last payload byte disagrees with the descriptor extent.
+      (bytes-write-file (sub good 0 (- (len good) 1)) path 384)
+      (expect-err "truncated payload" (ckpt-call st "CKPT_VERIFY" (list path))
+                  "ERR_CKPT_FORMAT" "invalid or truncated checkpoint tensor descriptor")
+      ;; Appending one byte is unexpected trailing data.
+      (bytes-write-file (cat good (bytes-byte 0)) path 384)
+      (expect-err "trailing byte" (ckpt-call st "CKPT_MANIFEST" (list path))
+                  "ERR_CKPT_FORMAT" "unexpected trailing bytes in checkpoint")
+      ;; A file smaller than the 40-byte header has an invalid size.
+      (bytes-write-file (sub good 0 16) path 384)
+      (expect-err "tiny file" (ckpt-call st "CKPT_MANIFEST" (list path))
+                  "ERR_CKPT_FORMAT" "invalid checkpoint file size")
+      (bytes-write-file good path 384)
+      (check (equal (need (ckpt-call st "CKPT_VERIFY" (list path)) "verify restored") t) "verify restored"))
+    0))
+
+;; Run every section in one temporary directory and print the pass markers.
+(def- run-tests ((dir str)) -> i64 (!ffi !fs !fs-ro !io !exec !try)
+  (let ((st (rt/rt-state-new 1)) (path (cat dir "/fixture.gguf")))
+    (crc-goldens)
+    (crc-ffi st)
+    (print "[PASS] CRC32: IEEE 802.3 goldens, chaining, 64 KiB chunks, ffi/host agreement, 1-bit flip")
+    (gguf-errors st path)
+    (print "[PASS] GGUF corruption: 18 single-fault defects refused with exact code and message")
+    (gguf-simple-blocks st path)
+    (print "[PASS] GGUF quant: Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q8_1 exact 32-lane dequant rows with distinct codes, scales, mins and high bits")
+    (gguf-k-blocks st path)
+    (print "[PASS] GGUF quant: Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K exact 256-lane dequant rows with non-repeating codes, distinct group scales and mins, high bits, negative Q6_K scales and hand-computed lanes")
+    (gguf-roundtrip st path)
+    (print "[PASS] GGUF round-trip twin: wire header, directory, and packed bytes")
+    (quant-f16)
+    (print "[PASS] f16: pure conversion goldens including overflow tie and quiet NaN")
+    (checkpoint st dir)
+    (print "[PASS] checkpoint: 72000-byte multi-tensor round-trip with varied payload, manifest CRC including header, chunk and second-tensor flips, truncation and trailing bytes")
+    (rt/rt-state-destroy! st)
+    0))
+
+;; Absolute temp root; a relative TMPDIR would not pass path guards.
+(def- temp-parent () -> str !exec
+  (let ((t (sh/getenv "TMPDIR")))
+    (if (and (stringp t) (fx> (len t) 0) (fx= (byte t 0) 47)) t "/tmp")))
+
+;; Standalone native suite, with explicit filesystem and runtime effects.
+(def main () -> i64 (!ffi !fs !fs-ro !io !exec !try)
+  (sh/with-temp-dir-in (temp-parent) "p3_gguf_ckpt_crc" run-tests)
+  (print "[PASS] P3 GGUF/CKPT/CRC complementary suite: corruption, quant blocks, checkpoint and CRC32 invariants")
+  0)
