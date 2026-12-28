@@ -1,0 +1,98 @@
+;;; Exact-size C ABI buffers and reproducible fixtures shared by the differential drivers.
+
+(module core_s_helpers.diff_buffers
+  (export alloc release with-buffers clear fill copy bytes-equal slot small-slot put! words!
+          rnd rnd-mod random-bytes! u32-at bump!)
+  (extern-c calloc-bytes "calloc" ((count u64) (n u64)) -> c-ptr)
+  (extern-c free-bytes "free" ((p c-ptr)) -> void)
+  (extern-c memset-bytes "memset" ((p c-ptr) (b i32) (n u64)) -> c-ptr)
+  (extern-c memcpy-bytes "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c memcmp-bytes "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+  ;; Allocate separately so native instrumentation can see each buffer boundary.
+  (def alloc ((n i64)) -> int !ffi
+    (let ((p (calloc-bytes 1 n)))
+      (if (= p 0) (error "differential driver allocation failed") p)))
+
+  ;; Release the exact-size libc allocation.
+  (def release ((p int)) -> i64 !ffi (free-bytes p) 0)
+
+  ;; Map fixture declarations at macro expansion.
+  (def- map-bindings (f xs)
+    (if (null xs) nil (cons (funcall f (car xs)) (map-bindings f (cdr xs)))))
+
+  ;; Free the fixture before returning the body result.
+  (defmacro with-buffers (bindings &rest body)
+    (let ((names (map-bindings (lambda (b) (car b)) bindings)))
+      `(let* ,(map-bindings
+                (lambda (b) (list (car b) (list 'core_s_helpers.diff_buffers/alloc (car (cdr b)))))
+                bindings)
+         (let ((result# (progn ,@body)))
+           ,@(map-bindings (lambda (p) (list 'core_s_helpers.diff_buffers/release p)) names)
+           result#))))
+
+  ;; Initialize exactly n bytes to the supplied sentinel.
+  (def fill ((p int) (value i64) (n i64)) -> int !ffi (memset-bytes p value n))
+
+  ;; Reset reused ABI scratch to the zero-initialized entry state.
+  (def clear ((p int) (n i64)) -> int !ffi (fill p 0 n))
+
+  ;; Copy a span between independent fixture buffers.
+  (def copy ((dst int) (src int) (n int)) -> int !ffi (memcpy-bytes dst src n))
+
+  ;; Compare a span including embedded NULs and padding.
+  (def bytes-equal ((a int) (b int) (n i64)) -> bool !ffi (= (memcmp-bytes a b n) 0))
+
+  ;; Read signed ABI words without narrowing values at the i64 boundaries.
+  (def slot ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (fx* i 8)))
+
+  ;; Lengths, offsets, and request kinds fit the driver's fixnum arithmetic.
+  (def small-slot ((p int) (i i64)) -> i64 !ffi
+    (let ((v (slot p i)))
+      (if (fixnump v) v (error "out-of-range differential request word"))))
+
+  ;; Set one ABI word, including signed i64 boundary values.
+  (def put! ((p int) (i i64) (v int)) -> i64 !ffi (ffi-write-i64 p (fx* i 8) v) 0)
+
+  ;; Install consecutive words in an independently allocated ABI array.
+  (def words! ((p int) (i i64) (vs (list int))) -> i64 !ffi
+    (if (null vs) 0
+      (progn (put! p i (car vs)) (words! p (fx+ i 1) (cdr vs)))))
+
+  ;; Read a little-endian unsigned word as a fixnum.
+  (def u32-at ((p int) (off i64)) -> i64 !ffi
+    (fxand (ffi-read-i32 p off) 4294967295))
+
+  ;; Keep xorshift64's logical shifts using two unsigned 32-bit halves.
+  (def- next-low ((p int)) -> i64 !ffi
+    (let* ((lo (u32-at p 0)) (hi (u32-at p 4))
+           (lo1 (fxxor lo (fxand (fxshl lo 13) 4294967295)))
+           (hi1 (fxxor hi (fxor (fxand (fxshl hi 13) 4294967295) (fxshr lo 19))))
+           (lo2 (fxxor lo1 (fxor (fxshr lo1 7) (fxand (fxshl hi1 25) 4294967295))))
+           (hi2 (fxxor hi1 (fxshr hi1 7)))
+           (lo3 (fxxor lo2 (fxand (fxshl lo2 17) 4294967295)))
+           (hi3 (fxxor hi2 (fxor (fxand (fxshl hi2 17) 4294967295) (fxshr lo2 15)))))
+      (ffi-write-i32 p 0 lo3)
+      (ffi-write-i32 p 4 hi3)
+      lo3))
+
+  ;; Advance the legacy deterministic RNG and return all 64 bits as a signed word.
+  (def rnd ((p int)) -> int !ffi
+    (next-low p)
+    (slot p 0))
+
+  ;; Take an unsigned remainder without allocating a 64-bit bigint for every draw.
+  (def rnd-mod ((p int) (n i64)) -> i64 !ffi
+    (let ((lo (next-low p)))
+      (if (fx= (fxand n (fx- n 1)) 0)
+        (fxand lo (fx- n 1))
+        (fxmod (fx+ lo (fx* (fxmod 4294967296 n) (u32-at p 4))) n))))
+
+  ;; Draw one byte per RNG step to preserve the original fixture stream.
+  (def random-bytes! ((p int) (rng int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-u8 p i (fxand (next-low rng) 255)) (random-bytes! p rng (fx+ i 1) n))))
+
+  ;; Accumulate a successful condition in an ABI counter.
+  (def bump! ((p int) (i i64) (hit bool)) -> i64 !ffi
+    (if hit (put! p i (+ (slot p i) 1)) 0)))

@@ -1,0 +1,288 @@
+;;; Checkpoint readback and suspect-log oracles and Typed Alien-S request executors.
+
+(module core_s_helpers.readback_ref
+  (import core_s_helpers.diff_buffers :as b)
+  (import adm_abi :only (abi-size abi-off abi-width abi-const))
+  (export FileAbi crc-init! crc-up file-abi ref-readback walk-readback scan-header-p ref-scan walk-scan rb-walk sl-walk)
+
+  (extern-c pread-file "pread" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c fstat-file "fstat" ((fd i32) (p c-ptr)) -> i32)
+  (extern-c c-uname "uname" ((p c-ptr)) -> i32)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-abort "abort" () -> void)
+  (extern-c adrs-step "adm_s_adrs_verify_step" ((m i64) (p c-ptr) (n i64) (s c-ptr) (sn i64) (io c-ptr)) -> i64)
+  (extern-c lifecycle "adm_s_core_lifecycle_plan" ((m i64) (io c-ptr) (out c-ptr)) -> i64)
+  (extern-c validate-hdr "adm_s_validate_adms_hdr"
+    ((p c-ptr) (n i64) (kind i64) (fmt i64) (el i64) (out c-ptr)) -> i64)
+  (extern-c validate-footer "adm_s_validate_adms_v2_footer" ((p c-ptr) (n i64) (nb i64)) -> i64)
+  (extern-c scan-hdr "adm_s_suspect_log_hdr_ok" ((p c-ptr) (n i64) (crc i64)) -> i64)
+  (extern-c scan-next "adm_s_suspect_log_next_cand" ((p c-ptr) (n i64) (off i64) (out c-ptr)) -> i64)
+  (extern-c op-plan "adm_s_core_op_plan" ((m i64) (p c-ptr) (n i64) (io c-ptr) (out c-ptr)) -> i64)
+  (extern-c rb-walk-ffi "adm_s_ckpt_rb_walk"
+    ((ws c-ptr) (rc i64) (rq c-ptr) (ft c-ptr) (fl i64) (tl c-ptr) (n i64)) -> i64)
+  (extern-c sl-walk-ffi "adm_s_susp_log_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+
+  ;; Export ordinary functions because the driver's edge checks also call the raw walkers.
+  (def rb-walk ((ws int) (rc int) (rq int) (ft int) (fl i64) (tl int) (n i64)) -> int !ffi
+    (rb-walk-ffi ws rc rq ft fl tl n))
+
+  ;; Expose the raw suspect-log walker to the driver's pinned edge checks.
+  (def sl-walk ((ws int) (rc int) (rq int)) -> int !ffi (sl-walk-ffi ws rc rq))
+
+  ;; Native layout and errno entry point for the three supported POSIX ABIs.
+  (struct FileAbi (size i64) (mode-offset i64) (mode-width i64) (size-offset i64) (errno-ptr int))
+
+  ;; Resolve libc's errno accessor and use the header-checked stat layout.
+  (def file-abi () -> FileAbi !ffi
+    (b/with-buffers ((u (abi-const "sizeof(struct utsname)")))
+      (if (not (= (c-uname u) 0)) (error "uname failed") nil)
+      (let* ((apple (equal (ffi-read-cstr u 256) "Darwin"))
+             (i (cond (apple 2)
+                      ((equal (ffi-read-cstr (ffi-ptr-add u (at (abi-const "offsetof(struct utsname, machine)") 0)) 256)
+                              "aarch64") 1)
+                      (t 0)))
+             (sym (c-dlsym (if apple 18446744073709551614 0) (if apple "__error" "__errno_location"))))
+        (if (= sym 0) (error "errno accessor missing")
+          (make-FileAbi (at (abi-size "struct stat") i) (at (abi-off "struct stat" "st_mode") i)
+                        (at (abi-width "struct stat" "st_mode") i) (at (abi-off "struct stat" "st_size") i)
+                        (call-c-fn (c-fn () -> c-ptr) sym))))))
+
+  ;; Return the native stat data in the order the request walker needs it.
+  (def- metadata ((abi FileAbi) (fd i64)) -> (? (pair i64 int)) !ffi
+    (b/with-buffers ((st (FileAbi-size abi)))
+      (if (not (= (fstat-file fd st) 0)) nil
+        (let* ((off (FileAbi-mode-offset abi))
+               (mode (if (= (FileAbi-mode-width abi) 2) (ffi-read-u16 st off) (ffi-read-i32 st off)))
+               (reg (if (= (fxand mode (abi-const "S_IFMT")) (abi-const "S_IFREG")) 1 0)))
+          (cons reg (ffi-read-i64 st (FileAbi-size-offset abi)))))))
+
+  ;; Retry pread only for an interrupted system call.
+  (def- pread-retry ((ep int) (fd i64) (p int) (n i64) (off i64)) -> int !ffi
+    (let ((r (pread-file fd p n off)))
+      (if (and (< r 0) (= (ffi-read-i32 ep 0) (abi-const "EINTR"))) (pread-retry ep fd p n off) r)))
+
+  ;; Treat short EOF or an I/O error as a failed exact read.
+  (def- read-exact ((ep int) (fd i64) (p int) (n i64) (off i64)) -> bool !ffi
+    (or (= n 0)
+        (let* ((got (pread-retry ep fd p n off)) (k (if (fixnump got) got -1)))
+          (and (> k 0) (read-exact ep fd (ffi-ptr-add p k) (fx- n k) (fx+ off k))))))
+
+  ;; Build the independent reflected CRC32C table.
+  (def- crc-entry ((c i64) (n i64)) -> i64
+    (if (= n 0) c
+      (crc-entry (fxxor (fxshr c 1) (if (= (fxand c 1) 0) 0 2197175160)) (fx- n 1))))
+
+  ;; Fill the 256-entry CRC32C table in fixture memory.
+  (def crc-init! ((tab int) (i i64)) -> i64 !ffi
+    (if (= i 256) 0
+      (progn (ffi-write-i32 tab (fx* i 4) (crc-entry i 8)) (crc-init! tab (fx+ i 1)))))
+
+  ;; Fold a raw span using the fixture table and a complemented starting state.
+  (def- crc-fold ((tab int) (p int) (i i64) (n i64) (state i64)) -> i64 !ffi
+    (if (= i n) (fxxor state 4294967295)
+      (let* ((idx (fxand (fxxor state (ffi-read-u8 p i)) 255))
+             (next (fxxor (b/u32-at tab (fx* idx 4)) (fxshr state 8))))
+        (crc-fold tab p (fx+ i 1) n next))))
+
+  ;; Supply the same seeded CRC for the reference and walker request executor.
+  (def crc-up ((tab int) (seed i64) (p int) (n i64)) -> i64 !ffi
+    (crc-fold tab p 0 n (fxxor seed 4294967295)))
+
+  ;; Verify bounded batches using the original sequential ADRS readback requests.
+  (def- adrs-batches ((ep int) (fd i64) (scratch int) (mode i64) (esz i64) (cap i64) (left i64) (off i64)
+                      (io int) (count-slot i64) (first-slot i64) (later i64)) -> bool !ffi
+    (or (<= left 0)
+        (let* ((count (if (> left cap) cap left)) (bytes (fx* count esz)))
+          (b/put! io count-slot count)
+          (and (read-exact ep fd scratch bytes (fx+ 80 off))
+               (= (adrs-step mode scratch bytes 0 0 io) 1)
+               (progn
+                 (b/put! io first-slot later)
+                 (adrs-batches ep fd scratch mode esz cap (fx- left count) (fx+ off bytes)
+                               io count-slot first-slot later))))))
+
+  ;; Verify one entry's monotonic primary keys and offset span independently of the walker.
+  (def- adrs-directory ((ep int) (fd i64) (scratch int) (header int) (dir int) (de int) (pk int) (offsets int)
+                        (pl i64) (i i64)) -> bool !ffi
+    (if (= i (b/small-slot header 0)) (= (b/small-slot dir 1) pl)
+      (progn
+        (b/put! dir 2 pl)
+        (and (read-exact ep fd de 24 (+ 80 (b/small-slot header 1) (* i 24)))
+             (= (adrs-step 1 de 24 0 0 dir) 1)
+             (progn
+               (b/clear pk 24)
+               (b/words! offsets 0 (list (b/small-slot dir 5) (b/small-slot dir 5) 0 (b/small-slot dir 1) 1))
+               (and (adrs-batches ep fd scratch 2 8 8192 (b/small-slot dir 2) (b/small-slot dir 3) pk 1 2 1)
+                    (adrs-batches ep fd scratch 3 4 16384 (+ (b/small-slot dir 2) 1) (b/small-slot dir 4) offsets 2 4 0)
+                    (= (b/small-slot offsets 0) (b/small-slot dir 1))
+                    (adrs-directory ep fd scratch header dir de pk offsets pl (fx+ i 1))))))))
+
+  ;; Read the ADRS header and directory using the pre-walker sequence of requests.
+  (def- ref-adrs ((ep int) (fd i64) (pl i64) (scratch int)) -> bool !ffi
+    (b/with-buffers ((h 24) (s 8) (hs 24) (dir 48) (de 24) (pk 24) (offsets 40))
+      (b/put! hs 0 pl)
+      (and (read-exact ep fd h 24 80) (read-exact ep fd s 8 104)
+           (= (adrs-step 0 h 24 s 8 hs) 1)
+           (progn
+             (b/put! dir 1 (b/small-slot hs 2))
+             (adrs-directory ep fd scratch hs dir de pk offsets pl 0)))))
+
+  ;; Stream v1 payload CRC, with -1 reserved for a failed read.
+  (def- ref-v1-crc ((tab int) (ep int) (fd i64) (scratch int) (pl i64) (off i64) (crc i64)) -> i64 !ffi
+    (if (= off pl) crc
+      (let* ((left (fx- pl off)) (n (if (> left 65536) 65536 left)))
+        (if (read-exact ep fd scratch n (fx+ 80 off))
+          (ref-v1-crc tab ep fd scratch pl (fx+ off n) (crc-up tab crc scratch n))
+          -1))))
+
+  ;; Verify each v2 block against the CRC listed in the validated footer.
+  (def- ref-v2-blocks ((tab int) (ep int) (fd i64) (scratch int) (footer int) (io int) (out int)
+                       (pl i64) (nb i64) (i i64)) -> bool !ffi
+    (or (= i nb)
+        (progn
+          (b/words! io 0 (list 2 i pl 0))
+          (b/clear out 16)
+          (and (not (= (lifecycle 0 io out) 0))
+               (read-exact ep fd scratch (b/small-slot out 1) (+ 80 (b/small-slot out 0)))
+               (= (crc-up tab 0 scratch (b/small-slot out 1)) (b/u32-at footer (+ 16 (* 4 i))))
+               (ref-v2-blocks tab ep fd scratch footer io out pl nb (fx+ i 1))))))
+
+  ;; Check the trailer in the v1 format or the footer and block checksums in v2.
+  (def- ref-checksums ((tab int) (ep int) (fd i64) (fmt i64) (ec i64) (pl i64) (nb i64)
+                       (h int) (scratch int) (io int)) -> bool !ffi
+    (let ((crc (crc-up tab 0 h 80)))
+      (if (= fmt 1)
+        (b/with-buffers ((tr 4))
+          (let ((r (ref-v1-crc tab ep fd scratch pl 0 crc)))
+            (and (>= r 0) (read-exact ep fd tr 4 (fx+ 80 pl))
+                 (progn (b/words! io 0 (list 1 r (b/u32-at tr 0) ec)) (not (= (lifecycle 0 io 0) 0))))))
+        (b/with-buffers ((ft 4116) (out 16))
+          (let ((fl (fx+ 20 (fx* 4 nb))))
+            (and (read-exact ep fd ft fl (fx+ 80 pl)) (not (= (validate-footer ft fl nb) 0))
+                 (progn
+                   (b/words! io 0 (list 1 (crc-up tab crc ft (fx- fl 4)) (b/u32-at ft (fx- fl 4)) ec))
+                   (and (not (= (lifecycle 0 io 0) 0))
+                        (ref-v2-blocks tab ep fd scratch ft io out pl nb 0)))))))))
+
+  ;; Compare filesystem metadata, header, checksums and ADRS payload before checking EOF.
+  (def ref-readback ((abi FileAbi) (tab int) (fd i64) (kind i64) (fmt i64) (el i64) (ec i64) (scratch int)) -> bool !ffi
+    (let ((st (metadata abi fd)) (ep (FileAbi-errno-ptr abi)))
+      (and st
+           (b/with-buffers ((h 80) (io 40) (pl-out 8) (eof 1))
+             (b/words! io 0 (list 0 1 el (car st) (cdr st)))
+             (and (not (= (lifecycle 0 io 0) 0)) (read-exact ep fd h 80 0)
+                  (let* ((nb (validate-hdr h 80 kind fmt el pl-out)) (pl (b/small-slot pl-out 0)))
+                    (and (>= nb 0) (ref-checksums tab ep fd fmt ec pl (if (fixnump nb) nb -1) h scratch io)
+                         (or (not (= kind 2)) (ref-adrs ep fd pl scratch))
+                         (= (pread-retry ep fd eof 1 el) 0))))))))
+
+  ;; Fail even when the reference and walker would otherwise agree on a forged verdict.
+  (def- bad-request () -> i64 !ffi (c-abort) -1)
+
+  ;; Execute and bounds-check one read, CRC, header, footer, ADRS or EOF request.
+  (def- readback-request ((ep int) (tab int) (fd i64) (rq int) (h int) (scratch int) (ft int) (tl int)
+                          (ws int) (eof int) (seen int)) -> int !ffi
+    (let ((op (b/small-slot rq 0))
+          (slot (b/small-slot rq 1))
+          (off (b/small-slot rq 2))
+          (n (b/small-slot rq 3)))
+      (cond
+        ((= op 5)
+         (cond
+           ((< off 0) (bad-request))
+           ((= (pread-retry ep fd eof 1 off) 0) 1)
+           (t 0)))
+        ((or (< slot 0) (> slot 3)) (bad-request))
+        ((= op 4)
+         (let ((nl (b/small-slot rq 4))
+               (nr (b/small-slot rq 5))
+               (wi (b/small-slot rq 6)))
+           (b/put! seen 0 1)
+           (cond
+             ((or (not (= slot 1)) (< n 0) (< nl 0) (< nr 0) (> nl 65536) (> nr (- 65536 nl)) (< wi 0) (> wi 26))
+              (bad-request))
+             ((and (read-exact ep fd scratch (+ nl nr) n)
+                   (= (adrs-step off scratch nl (ffi-ptr-add scratch nl) nr (ffi-ptr-add ws (* 8 wi))) 1))
+              1)
+             (t 0))))
+        (t
+         (let ((cap (at (vec 80 65536 4116 4) slot)) (p (at (vec h scratch ft tl) slot)))
+           (cond
+             ((or (< off 0) (< n 0) (> n cap) (and (= op 1) (> off (- cap n)))) (bad-request))
+             ((= op 0) (if (read-exact ep fd p n off) 1 0))
+             ((= op 1) (crc-up tab (fxand (b/u32-at rq 32) 4294967295) (ffi-ptr-add p off) n))
+             ((and (= op 2) (= slot 0)) (validate-hdr h 80 (b/small-slot rq 4) (b/small-slot rq 5) (b/small-slot rq 6)
+                                                       (ffi-ptr-add ws (* 39 8))))
+             ((and (= op 3) (= slot 2)) (validate-footer ft n (b/small-slot rq 4)))
+             (t (bad-request))))))))
+
+  ;; Run the Typed Alien-S walker until it returns and assert the terminal phase is sticky.
+  (def- run-readback ((ep int) (tab int) (fd i64) (rq int) (h int) (scratch int) (ft int) (tl int)
+                      (ws int) (eof int) (seen int) (rc int)) -> bool !ffi
+    (let ((r (rb-walk ws rc rq ft 4116 tl 4)))
+      (cond
+        ((= r 1)
+         (run-readback ep tab fd rq h scratch ft tl ws eof seen
+                       (readback-request ep tab fd rq h scratch ft tl ws eof seen)))
+        ((or (not (= (b/small-slot ws 32) -1)) (not (= (rb-walk ws 1 rq ft 4116 tl 4) -1))
+             (not (= (b/small-slot ws 32) -1)))
+         (progn (bad-request) nil))
+        (t (= r 0)))))
+
+  ;; Drive the same file through the request protocol and record whether it reached ADRS.
+  (def walk-readback ((abi FileAbi) (tab int) (fd i64) (kind i64) (fmt i64) (el i64) (ec i64) (scratch int)
+                      (seen int)) -> bool !ffi
+    (let ((st (metadata abi fd)))
+      (and st
+           (b/with-buffers ((h 80) (ft 4116) (tl 4) (ws 384) (rq 56) (eof 1))
+             (b/words! ws 33 (list kind fmt el ec (car st) (cdr st)))
+             (run-readback (FileAbi-errno-ptr abi) tab fd rq h scratch ft tl ws eof seen 1)))))
+
+  ;; Header verdict is independent of whether a recognizable frame is found.
+  (def scan-header-p ((tab int) (p int) (n i64)) -> bool !ffi
+    (and (>= n 36) (not (= (scan-hdr p n (crc-up tab 0 p 32)) 0))))
+
+  ;; The reference loop advances one byte from each candidate and charges CRCs only for matching headers.
+  (def- scan-candidates ((tab int) (p int) (n i64) (salt i64) (cd int) (off i64) (budget i64) (left i64)) -> bool !ffi
+    (let ((r (scan-next p n off cd)))
+      (cond
+        ((< r 0) nil)
+        ((= r 0) t)
+        (t
+         (let* ((o (b/small-slot cd 0)) (pl (b/small-slot cd 1))
+                (hc (crc-up tab salt (ffi-ptr-add p o) 16)))
+           (if (not (= hc (b/u32-at cd 16))) (scan-candidates tab p n salt cd (+ o 1) budget left)
+             (and (> left 0) (<= pl budget)
+                  (not (= (crc-up tab hc (ffi-ptr-add p (+ o 20)) pl) (b/u32-at cd 24)))
+                  (scan-candidates tab p n salt cd (+ o 1) (- budget pl) (fx- left 1)))))))))
+
+  ;; Replay the bounded pre-walker search for a valid frame.
+  (def ref-scan ((tab int) (p int) (n i64)) -> bool !ffi
+    (or (< n 36)
+        (b/with-buffers ((io 16) (cd 32))
+          (b/words! io 0 (list 1 n))
+          (let ((budget (op-plan 5 0 0 io 0)))
+            (scan-candidates tab p n (crc-up tab 0 (ffi-ptr-add p 16) 8) cd 36
+                             (if (fixnump budget) budget (error "out-of-range CRC budget"))
+                             1024)))))
+
+  ;; Execute the request stream and require a sticky terminal phase.
+  (def- run-scan ((tab int) (p int) (n i64) (ws int) (rq int) (rc int)) -> bool !ffi
+    (let ((r (sl-walk ws rc rq)))
+      (cond
+        ((= r 1)
+         (let ((op (b/small-slot rq 0)) (a (b/small-slot rq 1)) (off (b/small-slot rq 2)) (len (b/small-slot rq 3)))
+           (if (and (= op 1) (or (< off 0) (< len 0) (> off (- n len))))
+             (progn (bad-request) nil)
+             (run-scan tab p n ws rq (if (= op 0) (scan-next p n a (ffi-ptr-add ws 64))
+                                      (crc-up tab (b/u32-at rq 8) (ffi-ptr-add p off) len))))))
+        ((or (not (= (b/small-slot ws 2) -1)) (not (= (sl-walk ws 0 rq) -1)))
+         (progn (bad-request) nil))
+        (t (= r 0)))))
+
+  ;; Drive the suspect-log walker over the exact same span as the reference.
+  (def walk-scan ((tab int) (p int) (n i64)) -> bool !ffi
+    (b/with-buffers ((io 16) (ws 96) (rq 32))
+      (b/words! io 0 (list 1 n))
+      (b/words! ws 0 (list n (op-plan 5 0 0 io 0)))
+      (run-scan tab p n ws rq 0))))

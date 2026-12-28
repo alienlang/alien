@@ -7,25 +7,20 @@
 
 (module c_core_test_core_s_helpers
   (import sh :as sh)
+  (import str :as s)
   (import core_s_helpers.core_s_mutants :only (core-s-load-mutants core-s-persist-mutants core-s-rotate-mutants
                                         core-s-scan-mutants durable-mutants reply-mutants rpc-mutants
                                         vector-mutants))
-  (import core_s_helpers.shims :only (core-s-persist-wipe-src))
-  (import core_s_helpers.diff_src :only (core-s-diff-src-1 core-s-diff-src-2 core-s-diff-src-3 core-s-name-src-1
-                                         core-s-name-src-b))
-  (import core_s_helpers.runner :only (run-c-drv run-core-s-walk-check run-walk-list walk-spec wd-objs))
+  (import core_s_helpers.shims :as wipe)
+  (import c_core_test_native_policy :only (host-alien-target))
+  (import c_core_runner.c_core_suite_build :only (probe-san try-cmd))
+  (import core_s_helpers.runner :only (run-core-s-walk-check run-walk-list walk-spec wd-objs))
   (export run-core-s-diff-check run-core-s-name-check run-core-s-walk run-core-s-persist-wipe-check
           run-rpc-checks)
 
-  ;; Build and run the ckpt_persist_locked heap wipe white-box driver (ASan/UBSan when available) against the objects
-  ;; c_core_suite.aln already compiled into wd.
+  ;; Check the initialized plaintext wipe span against the shipped checkpoint executor: 0 passed, 1 skipped, -1 failed.
   (def run-core-s-persist-wipe-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((objs (append (list "-DADM_NO_NATIVE_ENGINE" (sh/path-join root "ext/db_mobile/core/adm_store_posix.c"))
-                        (append (wd-objs wd (list "adm_codec_s.o" "adm_core_leaf_s.o" "adm_store_leaf_s.o"
-                                                  "adm_store_posix_leaf_s.o" "adm_core_s.o"))
-                                (list "-pthread" "-lm")))))
-      (run-c-drv root wd cc "core_s_persist_wipe_drv" (core-s-persist-wipe-src) objs nil
-                 "[PASS] adm_core.c ckpt persist heap wipe")))
+    (wipe/run-check root wd cc (host-alien-target)))
 
   ;; The standalone RPC gate and the full core runner share both linked drivers and their mutants.
   (def run-rpc-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
@@ -66,15 +61,37 @@
         (progn (print-err (cat "[FAIL] unknown core walk " lbl)) 1)
         (run-core-s-walk-check root wd cc tgt spec))))
 
-  ;; Compile and run the ASan/UBSan C11 differential driver for ext/db_mobile/core/adm_core_s.aln against adm_leaf_s.h.
-  (def run-core-s-diff-check ((root str) (wd str) (cc str) (cshdr str)) -> i64 (!io !fs !fs-ro !exec)
-    (run-c-drv root wd cc "core_s_diff_drv"
-               (cat (core-s-diff-src-1 cshdr) (core-s-diff-src-2) (core-s-diff-src-3))
-               (wd-objs wd (list "adm_core_leaf_s.o" "adm_store_leaf_s.o" "adm_core_s.o"))
-               (list wd) "[PASS] adm_core_s differential"))
+  ;; Compile a checked-in Alien driver and link it against the same Typed Alien-S leaves as the walkers.
+  (def- run-differential ((root str) (wd str) (cc str) (stem str) (suite str) (objs (list str))
+                          (args (list str)) (tag str)) -> i64 (!io !fs-ro !exec)
+    (let* ((exe (sh/path-join wd stem))
+           (obj (cat exe ".o"))
+           (dbm (sh/path-join root "tests/db_mobile"))
+           (src (sh/path-join dbm (cat "core_s_helpers/" suite ".aln")))
+           (build (list (sh/path-join root "build/alien") "--target" (host-alien-target) "--strict-types" "-O2"
+                        "--lib-dir" (sh/path-join root "lib") "--lib-dir" dbm
+                        "--lib-dir" (sh/path-join dbm "c_core") "--file" src "--out-obj" obj)))
+      (try-cmd (sh/exec-cmd build "") (cat stem " compile") 1
+        (let* ((san (probe-san cc nil))
+               (link (append (cons (at san 0) (at san 1)) (cons obj (append objs (list "-pthread" "-lm" "-o" exe))))))
+          (if (at san 3) nil (print (cat "[SKIP] " stem ": ASan/UBSan runtime unavailable")))
+          (try-cmd (sh/exec-cmd link "") (cat stem " build") 1
+            (let* ((env (at san 2))
+                   (argv (cons exe args))
+                   (rr (if (null env) (sh/exec-cmd argv "") (sh/exec-env env argv nil))))
+              (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) tag))
+                (progn (print (s/rstrip-nl (at rr 1))) 0)
+                (progn (print-err (cat "[FAIL] " stem " run rc=" (str (at rr 0)) ": " (cat (at rr 1) (at rr 2))))
+                       1))))))))
 
-  ;; Compile and run the Wave 11G ASan/UBSan C11 engine-name differential for adm_core_s.aln (links the host codec).
-  (def run-core-s-name-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
-    (run-c-drv root wd cc "core_s_name_drv" (cat (core-s-name-src-1) (core-s-name-src-b))
-               (cons hc-obj (append (wd-objs wd (list "adm_core_leaf_s.o" "adm_core_s.o")) (list "-lpthread" "-lm")))
-               nil "[PASS] adm_core_s engine-name differential")))
+  ;; Execute the checkpoint readback and suspect-log differential against the built leaf objects.
+  (def run-core-s-diff-check ((root str) (wd str) (cc str) (_cshdr str)) -> i64 (!io !fs-ro !exec)
+    (run-differential root wd cc "core_s_diff_drv" "readback_driver"
+                      (wd-objs wd (list "adm_core_leaf_s.o" "adm_store_leaf_s.o" "adm_core_s.o"))
+                      (list wd) "[PASS] adm_core_s differential"))
+
+  ;; Execute the engine-name differential against the leaves and the shipped host codec.
+  (def run-core-s-name-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs-ro !exec)
+    (run-differential root wd cc "core_s_name_drv" "name_driver"
+                      (cons hc-obj (wd-objs wd (list "adm_core_leaf_s.o" "adm_core_s.o")))
+                      nil "[PASS] adm_core_s engine-name differential")))

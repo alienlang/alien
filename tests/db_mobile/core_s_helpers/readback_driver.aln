@@ -1,0 +1,230 @@
+;;; Compare both checkpoint readback paths on a seeded file corpus and both suspect-log scans on seeded byte spans.
+
+(import macros :only (when))
+(import core_s_helpers.diff_buffers :as b)
+(import core_s_helpers.readback_ref :as d)
+(import core_s_helpers.readback_edges :as e)
+
+(extern-c open-file "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c file-fd "fileno" ((file c-ptr)) -> i32)
+(extern-c close-file "fclose" ((file c-ptr)) -> i32)
+(extern-c remove-file "remove" ((path c-str)) -> i32)
+(extern-c truncate-file "ftruncate" ((fd i32) (n i64)) -> i32)
+(extern-c write-file-at "pwrite" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
+
+;; Fill deterministic, monotonically increasing primary keys for an ADRS table.
+(def- make-keys ((p int) (off i64) (n i64) (key i64) (rng int)) -> i64 !ffi
+  (if (= n 0) 0
+    (let ((k (+ key 1 (b/rnd-mod rng 5))))
+      (ffi-write-i64 p off k)
+      (make-keys p (fx+ off 8) (fx- n 1) k rng))))
+
+;; Fill offsets whose first and last entries anchor the record span.
+(def- make-offsets ((p int) (off i64) (i i64) (n i64) (pos i64) (end i64) (rng int)) -> i64 !ffi
+  (let* ((next (if (= i 0) pos (+ pos (b/rnd-mod rng 3))))
+         (x (if (> next end) end next)))
+    (ffi-write-i32 p off (if (and (> i 0) (= i n)) end x))
+    (if (= i n) 0 (make-offsets p (fx+ off 4) (fx+ i 1) n x end rng))))
+
+;; Populate each table entry and its variable-sized key and offset sections.
+(def- make-directory ((p int) (entry i64) (pos i64) (rows (vec i64)) (i i64) (nt i64) (rng int))
+    -> i64 !ffi
+  (if (= i nt) pos
+    (let* ((n (at rows i)) (offsets (+ pos (* 8 n)))
+           (data (+ offsets (* 4 (+ n 1))))
+           (end (+ data (* 2 n) (b/rnd-mod rng 7)))
+           (key (- -1000 (b/rnd-mod rng 100))))
+      (ffi-write-i64 p entry (* (+ i 1) 3))
+      (ffi-write-i32 p (+ entry 8) n)
+      (ffi-write-i32 p (+ entry 12) pos)
+      (ffi-write-i32 p (+ entry 16) offsets)
+      (ffi-write-i32 p (+ entry 20) end)
+      (make-keys p pos n key rng)
+      (make-offsets p offsets 0 n data end rng)
+      (make-directory p (+ entry 24) end rows (fx+ i 1) nt rng))))
+
+;; Build an ADRS v2 payload with variable directory and table sizes.
+(def- build-payload ((file int) (nt i64) (rows (vec i64)) (rng int)) -> i64 !ffi
+  (let* ((sl (+ 14 (b/rnd-mod rng 20))) (entry (+ 24 sl))
+         (records (+ entry (* nt 24))) (p (ffi-ptr-add file 80)))
+    (b/clear file 3145728)
+    (ffi-write-i32 p 0 1397900353) (ffi-write-i32 p 4 2) (ffi-write-i32 p 8 nt)
+    (ffi-write-i32 p 12 entry) (ffi-write-i32 p 16 records) (ffi-write-i32 p 20 sl)
+    (ffi-write-i32 p 24 1129530433) (ffi-write-i32 p 28 1)
+    (make-directory p entry records rows 0 nt rng)))
+
+;; Store a CRC for each v2 payload block, including the short final block.
+(def- block-crcs ((tab int) (f int) (pl i64) (footer int) (i i64) (nb i64)) -> i64 !ffi
+  (if (= i nb) 0
+    (let* ((off (fxshl i 16)) (left (- pl off)) (n (if (> left 65536) 65536 left)))
+      (ffi-write-i32 footer (+ 16 (* i 4)) (d/crc-up tab 0 (ffi-ptr-add f (+ 80 off)) n))
+      (block-crcs tab f pl footer (fx+ i 1) nb))))
+
+;; Wrap the payload in ADMS v1 or v2 and return the file length and envelope checksum.
+(def- wrap-file ((tab int) (f int) (pl i64) (kind i64) (fmt i64)) -> (pair i64 i64) !ffi
+  (ffi-write-i32 f 0 1397572673)
+  (ffi-write-i32 f 4 fmt)
+  (ffi-write-u8 f 8 kind)
+  (ffi-write-i64 f 64 pl)
+  (let ((end (+ 80 pl)))
+    (if (= fmt 1)
+      (let ((ec (d/crc-up tab 0 f end)))
+        (ffi-write-i32 f end ec)
+        (cons (+ end 4) ec))
+      (let* ((nb (fxshr (+ pl 65535) 16)) (fl (+ 20 (* 4 nb)))
+             (ft (ffi-ptr-add f end)))
+        (ffi-write-i32 ft 0 1112360001) (ffi-write-i32 ft 4 65536)
+        (ffi-write-i32 ft 8 nb) (ffi-write-i32 ft 12 0)
+        (block-crcs tab f pl ft 0 nb)
+        (let ((ec (d/crc-up tab (d/crc-up tab 0 f 80) ft (- fl 4))))
+          (ffi-write-i32 ft (- fl 4) ec)
+          (cons (+ end fl) ec))))))
+
+;; Bias table row counts toward exact and off-by-one batch boundaries.
+(def- row-count ((rng int)) -> i64 !ffi
+  (case (b/rnd-mod rng 6)
+    (0 0) (1 8192) (2 (+ 16383 (b/rnd-mod rng 3))) (t (b/rnd-mod rng 40000))))
+
+;; Flip bytes at the prior C fixture's seeded positions and retain its draw order.
+(def- mutate-file ((p int) (n i64) (rng int) (m i64) (bias bool)) -> i64 !ffi
+  (if (= m 0) 0
+    (let* ((i (if bias
+                 (let* ((draw (b/rnd rng)) (limited (b/rnd-mod rng 2))
+                        (u (if (< draw 0) (+ draw 18446744073709551616) draw)))
+                   (mod u (if (and (= limited 1) (> n 160)) 160 n)))
+                 (b/rnd-mod rng n)))
+           (bit (fxshl 1 (b/rnd-mod rng 8))))
+      (ffi-write-u8 p i (fxxor (ffi-read-u8 p i) bit))
+      (mutate-file p n rng (fx- m 1) bias))))
+
+;; Vary advertised and actual length, kind, format and CRC after optionally rewrapping damaged payload.
+(def- readback-case ((abi d/FileAbi) (tab int) (fd i64) (f int) (scratch int) (seen int)
+                     (rng int) (counts int) (i i64)) -> i64 (!ffi !io)
+  (let* ((nt (+ 1 (b/rnd-mod rng 3)))
+         (r0 (row-count rng)) (r1 (row-count rng)) (r2 (row-count rng))
+         (kind (if (= (fxmod i 5) 4) 3 2)) (fmt (if (and (= kind 2) (= (fxand i 1) 1)) 2 1))
+         (mutants (if (= (fxmod i 3) 0) 0 (+ 1 (b/rnd-mod rng 3))))
+         (pre (and (= kind 2) (not (= (fxmod (fx/ i 3) 4) 0))))
+         (pl (if (= kind 2)
+               (let ((n (build-payload f nt (vec r0 r1 r2) rng)))
+                 (if (= (fxmod i 17) 5) (progn (ffi-write-u8 f (+ 80 n) 0) (+ n 1)) n))
+               (let ((n (b/rnd-mod rng 200000)))
+                 (b/clear f 80) (b/random-bytes! (ffi-ptr-add f 80) rng 0 n) n))))
+    (when pre (mutate-file (ffi-ptr-add f 80) pl rng mutants t))
+    (let* ((wrap (wrap-file tab f pl kind fmt)) (el (car wrap)) (ec (cdr wrap))
+           (elv (if (and (= (fxmod i 17) 5) (not (= kind 2))) (+ el 1) el))
+           (ecv (if (= (fxmod i 19) 7) (fxxor ec 1) ec))
+           (kv (if (= (fxmod i 29) 11) 3 kind)) (fv (if (= (fxmod i 31) 13) (- 3 fmt) fmt)))
+      (when (not pre) (mutate-file f el rng mutants nil))
+      (let ((wl (cond ((= (fxmod i 23) 3) (- el 1))
+                      ((= (fxmod i 37) 9) (ffi-write-u8 f el 0) (+ el 1))
+                      (t el))))
+        (if (or (not (= (truncate-file fd 0) 0)) (not (= (write-file-at fd f wl 0) wl))) 4
+          (progn
+            (b/put! seen 0 0)
+            (let* ((a (d/ref-readback abi tab fd kv fv elv ecv scratch))
+                   (w (d/walk-readback abi tab fd kv fv elv ecv scratch seen)))
+              (if (not (eq a w))
+                (progn (print (cat "[FAIL] core_s ckpt readback diverged at it=" (str i)
+                                   " (ref=" (if a "1" "0") " new=" (if w "1" "0") ")")) 5)
+                (progn
+                  (b/bump! counts 0 a)
+                  (b/bump! counts 1 (and a (= kind 2)))
+                  (b/bump! counts 2 (and (not a) (= (b/slot seen 0) 1)))
+                  0)))))))))
+
+;; Run all 900 exact-file readback comparisons on the same open descriptor.
+(def- readback-cases ((abi d/FileAbi) (tab int) (fd i64) (f int) (scratch int) (seen int)
+                      (rng int) (counts int) (i i64)) -> i64 (!ffi !io)
+  (if (= i 900) 0
+    (let ((rc (readback-case abi tab fd f scratch seen rng counts i)))
+      (if (= rc 0) (readback-cases abi tab fd f scratch seen rng counts (fx+ i 1)) rc))))
+
+;; Plant a candidate frame with a valid header, header fault or data fault.
+(def- plant-frame ((tab int) (p int) (n i64) (off i64) (pl i64) (bad i64) (rng int)) -> i64 !ffi
+  (if (or (< off 36) (> (+ off 24 pl) n)) 0
+    (progn
+      (ffi-write-i32 p off pl)
+      (ffi-write-i32 p (+ off 4) (+ 1 (b/rnd-mod rng 5)))
+      (ffi-write-i64 p (+ off 8) (+ 1 (b/rnd-mod rng 1000)))
+      (let* ((hc (d/crc-up tab (d/crc-up tab 0 (ffi-ptr-add p 16) 8) (ffi-ptr-add p off) 16))
+             (fc (d/crc-up tab hc (ffi-ptr-add p (+ off 20)) pl)))
+        (ffi-write-i32 p (+ off 16) (fxxor hc (if (= bad 1) 1 0)))
+        (ffi-write-i32 p (+ off 20 pl) (fxxor fc (if (= bad 2) 4 0)))
+        0))))
+
+;; Match clang's left-to-right draw order for frame arguments (offset, length, bad).
+(def- plant-frames ((tab int) (p int) (n i64) (left i64) (rng int)) -> i64 !ffi
+  (if (or (= left 0) (<= n 60)) 0
+    (let* ((off (+ 36 (b/rnd-mod rng (- n 60)))) (pl (b/rnd-mod rng 64)) (bad (b/rnd-mod rng 3)))
+      (plant-frame tab p n off pl bad rng)
+      (plant-frames tab p n (fx- left 1) rng))))
+
+;; Compare both scans, including very short logs, deliberately planted frames and bad CRCs.
+(def- scan-cases ((tab int) (p int) (rng int) (counts int) (i i64)) -> i64 (!ffi !io)
+  (if (= i 3000) 0
+    (let ((n (if (= (fxmod i 50) 0) (b/rnd-mod rng 40) (+ 36 (b/rnd-mod rng 6000)))))
+      (b/random-bytes! p rng 0 n)
+      (when (and (>= n 36) (not (= (fxmod i 3) 0)))
+        (ffi-write-i32 p 0 1280132161)
+        (ffi-write-i32 p 4 1)
+        (ffi-write-i32 p 32 (d/crc-up tab 0 p 32)))
+      (plant-frames tab p n (b/rnd-mod rng 4) rng)
+      (let* ((h1 (d/scan-header-p tab p n)) (a (d/ref-scan tab p n))
+             (h2 (d/scan-header-p tab p n)) (w (d/walk-scan tab p n)))
+        (if (or (not (eq a w)) (not (eq h1 h2)))
+          (progn (print (cat "[FAIL] core_s suspect-log scan diverged at it=" (str i)
+                             " (ref=" (if a "1" "0") " new=" (if w "1" "0") ")")) 6)
+          (progn
+            (b/bump! counts (if a 3 4) t)
+            (scan-cases tab p rng counts (fx+ i 1))))))))
+
+;; Build 1100 bad-frame candidates to exercise the exact 1024-frame cap.
+(def- budget-frames ((tab int) (p int) (rng int) (n i64) (i i64)) -> i64 !ffi
+  (if (= i 1100) 0
+    (progn (plant-frame tab p n (+ 36 (* i 24)) 0 2 rng) (budget-frames tab p rng n (fx+ i 1)))))
+
+;; Fail if either scan walks past the candidate limit.
+(def- budget-edge ((tab int) (p int) (rng int)) -> i64 !ffi
+  (let ((n (+ 36 (* 1100 24))))
+    (b/clear p n)
+    (budget-frames tab p rng n 0)
+    (let* ((h1 (d/scan-header-p tab p n)) (a (d/ref-scan tab p n))
+           (h2 (d/scan-header-p tab p n)) (w (d/walk-scan tab p n)))
+      (if (or a w (not (eq h1 h2))) 38 0))))
+
+;; Run the full seeded differential in legacy order and report the exercised classes.
+(def- run-checks ((fd i64)) -> i64 (!ffi !io)
+  (b/with-buffers ((tab 1024) (rng 8) (f 3145728) (scratch 65536) (seen 8) (counts 48))
+    (b/put! rng 0 88172645463325252)
+    (d/crc-init! tab 0)
+    (let* ((abi (d/file-abi))
+           (reads (readback-cases abi tab fd f scratch seen rng counts 0))
+           (scans (if (= reads 0) (scan-cases tab f rng counts 0) reads)))
+      (if (not (= scans 0)) scans
+        (let* ((r1 (e/walker-edges nil))
+               (r2 (if (= r1 0) (budget-edge tab f rng) r1))
+               (r3 (if (= r2 0) (e/walker-edges t) r2))
+               (r (if (= r3 0) (e/hc-io-check rng (ffi-ptr-add counts 40)) r3)))
+          (if (not (= r 0))
+            (progn (print (cat "[FAIL] core_s fail-closed edge check " (str r))) r)
+            (let ((valid (b/slot counts 0)) (adrs (b/slot counts 1)) (rejected (b/slot counts 2))
+                  (clean (b/slot counts 3)) (dirty (b/slot counts 4)) (io (b/slot counts 5)))
+              (print (cat "[PASS] adm_core_s differential (900 ckpt readback cases, " (str valid)
+                          " valid, " (str adrs) " ADRS-valid, " (str rejected)
+                          " CRC-valid ADRS rejects; 3000 suspect-log scans, "
+                          (str clean) " clean / " (str dirty)
+                          " dirty; " (str io) " hc io round-trips; walker fail-closed edges)"))
+              (if (and (> valid 0) (> adrs 0) (>= rejected 50)
+                       (> clean 0) (> dirty 0) (> io 0)) 0 12))))))))
+
+;; Keep the fixture in the shard's own work directory and clean it up on test failure too.
+(def main () -> i64 (!ffi !io)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2
+      (let* ((path (cat (car args) "/core_s_adms.bin")) (fp (open-file path "w+b")))
+        (if (= fp 0) 3
+          (let* ((fd (file-fd fp)) (rc (if (< fd 0) 3 (run-checks fd))))
+            (close-file fp)
+            (remove-file path)
+            rc))))))

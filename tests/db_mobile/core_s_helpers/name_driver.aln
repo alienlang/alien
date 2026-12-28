@@ -1,0 +1,387 @@
+;;; Check engine and checkpoint names against the GC host codec and the legacy MvStr walk.
+
+(import macros :only (when))
+
+(import core_s_helpers.diff_buffers :as b)
+
+;; Compare the signed C ABI results and unsigned sequence values.
+(defmacro != (a b) `(not (= ,a ,b)))
+
+(extern-c eng-name "adm_s_eng_name" ((mode i64) (name c-ptr) (n i64) (out c-ptr) (cap i64)) -> i64)
+(extern-c ckpt-names "adm_s_ckpt_names"
+  ((body c-ptr) (n i64) (spans c-ptr) (names c-ptr) (cap i64) (hdr c-ptr) (hlen i64)) -> i64)
+(extern-c obs-name "adm_s_obs_name"
+  ((mode i64) (p c-ptr) (n i64) (active c-ptr) (alen i64) (out c-ptr) (cap i64) (pos c-ptr)) -> i64)
+(extern-c copy-name "adm_s_copy_cstr"
+  ((out c-ptr) (cap i64) (off i64) (max i64) (p c-ptr) (n i64)) -> i64)
+(extern-c read-span "adm_s_rd_span_into"
+  ((body c-ptr) (n i64) (pos i64) (tag i64) (sp c-ptr) (i i64)) -> i64)
+(extern-c valid-name "adm_engine_file_name_valid" ((name c-ptr)) -> bool)
+(extern-c parse-seq "adm_hc_parse_seq_name" ((mode i32) (name c-ptr)) -> u64)
+(extern-c c-strnlen "strnlen" ((p c-ptr) (n u64)) -> u64)
+(extern-c c-strcmp "strcmp" ((a c-ptr) (b c-ptr)) -> i32)
+
+;; Cap a generated length before copying into fixed-size output.
+(def- bounded ((n i64) (cap i64)) -> i64 (if (fx< n cap) n cap))
+
+;; Append a byte string and return the next offset.
+(def- append-text ((p int) (off i64) (s str)) -> i64 !ffi
+  (ffi-write-bytes (ffi-ptr-add p off) (len s) s)
+  (fx+ off (len s)))
+
+;; Append one random alphabet byte per position.
+(def- append-random ((p int) (off i64) (n i64) (s str) (rng int)) -> i64 !ffi
+  (if (= n 0) off
+    (progn
+      (ffi-write-u8 p off (let ((i (b/rnd-mod rng (len s))))
+                            (char-code-at s i)))
+      (append-random p (fx+ off 1) (fx- n 1) s rng))))
+
+;; Bias decimals toward parser and sequence-limit boundaries.
+(def- append-decimal ((p int) (off i64) (rng int)) -> i64 !ffi
+  (if (= (b/rnd-mod rng 4) 0)
+    (append-text p off (at (vec "0" "00" "1" "007" "1152921504606846975" "1152921504606846976"
+                               "9999999999999999999" "11529215046068469750"
+                               "0000000000000000000005")
+                           (b/rnd-mod rng 9)))
+    (append-random p off (b/rnd-mod rng 22) "0123456789" rng)))
+
+;; Append one of the extensions used to bias names toward valid and near-valid forms.
+(def- append-suffix ((p int) (off i64) (rng int)) -> i64 !ffi
+  (append-text p off (at (vec ".adml" ".adms" ".adm" "" ".admlx") (b/rnd-mod rng 5))))
+
+;; Make a possibly valid name before perturbing its bytes.
+(def- base-name ((p int) (rng int)) -> i64 !ffi
+  (case (b/rnd-mod rng 6)
+    (0 (append-random p (append-text p 0 "manifest.") 1 "0123x" rng))
+    (1 (append-text p 0 "genesis.adms"))
+    (2 (append-suffix p (append-decimal p (append-text p 0 "log-") rng) rng))
+    (3 (let* ((a (append-decimal p (append-text p 0 "seg-") rng))
+              (c (if (= (b/rnd-mod rng 8) 0) a (append-text p a "-")))
+              (d (if (= (b/rnd-mod rng 9) 0) (append-text p c "-") c)))
+         (append-suffix p (append-decimal p d rng) rng)))
+    (t
+     (append-random p 0 (b/rnd-mod rng 71) "logsegmanifst.-0123456789adm" rng))))
+
+;; Flip a randomly selected bit in the span.
+(def- flip-random! ((p int) (n i64) (bits i64) (rng int)) -> i64 !ffi
+  (let* ((bit (fxshl 1 (b/rnd-mod rng bits))) (i (b/rnd-mod rng n)))
+    (ffi-write-u8 p i (fxxor (ffi-read-u8 p i) bit))
+    0))
+
+;; Return the supplied span length, which can include NULs before its terminator.
+(def- gen-name ((p int) (rng int)) -> i64 !ffi
+  (b/clear p 128)
+  (let ((n (bounded (base-name p rng) 80)))
+    (if (and (= (b/rnd-mod rng 7) 0) (> n 0)) (flip-random! p n 7 rng) 0)
+    (if (and (= (b/rnd-mod rng 11) 0) (> n 0)) (ffi-write-u8 p (b/rnd-mod rng n) 0) nil)
+    (let ((end (if (and (= (b/rnd-mod rng 13) 0) (> n 0)) (b/rnd-mod rng n) n)))
+      (ffi-write-u8 p end 0)
+      end)))
+
+;; Compare raw C strings and explicit spans to the independent host-codec entry points.
+(def- names ((p int) (out int) (ref int) (rng int) (counts int) (i i64)) -> i64 (!ffi !io)
+  (if (= i 400000)
+    0
+    (let* ((n (gen-name p rng))
+           (sl (c-strnlen p 65))
+           (valid (eng-name 0 p sl 0 0))
+           (seq (eng-name 2 p sl 0 0)))
+      (if (or (!= valid (if (valid-name p) 1 0)) (!= seq (parse-seq 0 p)))
+        (progn (print (cat "[FAIL] core_s eng_name C string '" (or (ffi-read-cstr p 128) "")
+                           "' (" (str valid) " " (str seq) ")")) 1)
+        (let* ((n0 (fx- (bounded n 63) (b/rnd-mod rng 3)))
+               (span (if (fx< n0 0) 0 n0)))
+          (b/bump! counts 0 (= valid 1))
+          (b/bump! counts 1 (> seq 0))
+          (b/bump! counts 6 (and (= valid 1) (= (ffi-read-u8 p 0) 115)))
+          (b/fill out 90 64)
+          (b/clear ref 64)
+          (copy-name ref 64 0 63 p span)
+          (let* ((rv (valid-name ref))
+                 (rs (parse-seq 0 ref))
+                 (mode (b/rnd-mod rng 2))
+                 (got (eng-name mode p span out 64))
+                 (want
+                   (cond
+                     ((= mode 0) (if rv 1 0))
+                     ((and rv (> rs 0)) rs)
+                     (t 0))))
+            (if (or (!= got want) (!= (c-strcmp out ref) 0))
+              (progn (print (cat "[FAIL] core_s eng_name span mode " (str mode) " '"
+                                 (or (ffi-read-cstr ref 64) "") "' (" (str got) ")")) 2)
+              (progn
+                (b/bump! counts 2 (and (= mode 1) (> got 0)))
+                (names p out ref rng counts (fx+ i 1))))))))))
+
+;; Preserve the three relative span slots from the checkpoint-name caller.
+(def- ckpt-spans! ((body int) (spans int) (p int) (rng int) (i i64)) -> i64 !ffi
+  (if (= i 3) 0
+    (let* ((n (bounded (gen-name p rng) 63))
+           (len (if (and (> i 0) (= (b/rnd-mod rng 3) 0)) 0 n))
+           (off (+ (* i 140) (b/rnd-mod rng 60)))
+           (slot (at (vec 0 8 12) i)))
+      (b/copy (ffi-ptr-add body off) p len)
+      (b/put! spans slot off)
+      (b/put! spans (fx+ slot 1) len)
+      (ckpt-spans! body spans p rng (fx+ i 1)))))
+
+;; Apply the pre-walker checked copy and host-codec checks to the three names.
+(def- ckpt-reference ((body int) (spans int) (ref int) (rh int)) -> i64 !ffi
+  (b/clear ref 192)
+  (let ((log-name (ffi-ptr-add ref 64)) (new-log (ffi-ptr-add ref 128))
+        (has-log (> (b/slot spans 9) 0)) (has-new (> (b/slot spans 13) 0)))
+    (copy-name ref 64 0 63 (ffi-ptr-add body (b/slot spans 0)) (b/slot spans 1))
+    (if has-log
+      (copy-name log-name 64 0 63 (ffi-ptr-add body (b/slot spans 8)) (b/slot spans 9)) 0)
+    (when has-new
+      (copy-name new-log 64 0 63 (ffi-ptr-add body (b/slot spans 12)) (b/slot spans 13))
+      (when (> (b/slot spans 15) 0)
+        (b/copy rh (ffi-ptr-add body (b/slot spans 14)) (b/slot spans 15))))
+    (if (and (valid-name ref) (or (not has-log) (valid-name log-name))
+             (or (not has-new) (and (valid-name new-log) (= (b/slot spans 15) 36))))
+      1 0)))
+
+;; Check checkpoint-name output contents, including rejected sets and copied log headers.
+(def- ckpt ((body int) (spans int) (p int) (out int) (ref int) (hdr int) (rh int)
+            (rng int) (counts int) (i i64)) -> i64 (!ffi !io)
+  (if (= i 60000) 0
+    (progn
+      (b/clear spans 128)
+      (b/random-bytes! body rng 0 640)
+      (ckpt-spans! body spans p rng 0)
+      (b/put! spans 14 (+ 500 (b/rnd-mod rng 70)))
+      (b/put! spans 15 (at (vec 36 36 0 35 64) (b/rnd-mod rng 5)))
+      (let* ((want (ckpt-reference body spans ref rh))
+             (got (ckpt-names body 640 spans out 192 hdr 36))
+             (copied (and (= got 1) (> (b/slot spans 13) 0))))
+        (if (or (!= got want)
+                (!= (c-strcmp out ref) 0)
+                (!= (c-strcmp (ffi-ptr-add out 64) (ffi-ptr-add ref 64)) 0)
+                (!= (c-strcmp (ffi-ptr-add out 128) (ffi-ptr-add ref 128)) 0)
+                (and copied (not (b/bytes-equal hdr rh 36))))
+          (progn
+            (print (cat "[FAIL] core_s ckpt_names it=" (str i)
+                        " (" (str got) " vs " (str want) ")")) 3)
+          (progn
+            (b/bump! counts 3 (= got 1))
+            (b/bump! counts 4 copied)
+            (b/bump! counts 5 (= got 0))
+            (ckpt body spans p out ref hdr rh rng counts (fx+ i 1))))))))
+
+;; Compare deletion candidates with the original name and active-log filter.
+(def- obsolete-classes ((p int) (active int) (rng int) (counts int) (i i64)) -> i64 (!ffi !io)
+  (if (= i 200000)
+    0
+    (let* ((n (gen-name p rng))
+           (kind (b/rnd-mod rng 4))
+           (act (if (= kind 3) 0 active)))
+      (b/clear active 128)
+      (case kind (0 (b/copy active p 128)) (1 (gen-name active rng)) (t 0))
+      (let* ((alen
+               (cond
+                 ((= act 0) 0)
+                 ((= (b/rnd-mod rng 2) 0) (c-strnlen act 128))
+                 (t 64)))
+             (valid (valid-name p))
+             (same (and (!= act 0) (= (c-strcmp p act) 0)))
+             (want (if (and valid (not same)) 1 0))
+             (got (obs-name 0 p n act alen 0 0 0)))
+        (if (!= got want)
+          (progn
+            (print (cat "[FAIL] core_s obs_name mode 0 '" (or (ffi-read-cstr p 128) "")
+                        "' (" (str got) ")")) 30)
+          (progn
+            (b/bump! counts 0 (= got 1))
+            (b/bump! counts 1 (and valid same))
+            (obsolete-classes p active rng counts (fx+ i 1))))))))
+
+;; Build a variable-length list with empty values, overlong names and embedded NULs.
+(def- obsolete-body ((body int) (p int) (rng int) (n i64) (count i64)) -> i64 !ffi
+  (if (or (= count 0) (>= (+ n 90) 2048)) n
+    (let* ((size (gen-name p rng))
+           (len (cond ((= (b/rnd-mod rng 9) 0) (+ 60 (b/rnd-mod rng 12)))
+                      ((= (b/rnd-mod rng 11) 0) 0) (t size))))
+      (ffi-write-u8 body n 5)
+      (ffi-write-i32 body (fx+ n 1) len)
+      (b/copy (ffi-ptr-add body (+ n 5)) p len)
+      (obsolete-body body p rng (+ n 5 len) (fx- count 1)))))
+
+;; Verify a repeated sentinel over a half-open interval.
+(def- filled-p ((p int) (i i64) (n i64) (byte i64)) -> bool !ffi
+  (or (= i n) (and (= (ffi-read-u8 p i) byte) (filled-p p (fx+ i 1) n byte))))
+
+;; Compare one MvStr step against the previous span reader and C-string rules.
+(def- obsolete-step ((body int) (n i64) (pos int) (span int) (out int) (ref int) (counts int))
+    -> i64 !ffi
+  (let* ((before (b/slot pos 0)) (next (read-span body n before 5 span 0))
+         (len (b/slot span 1)))
+    (b/clear ref 64)
+    (b/fill out 90 64)
+    (let* ((want (cond ((< next 0) -1) ((>= len 64) -2)
+                       (t (b/copy ref (ffi-ptr-add body (b/slot span 0)) len) (c-strnlen ref 64))))
+           (got (obs-name 1 body n 0 0 out 64 pos)))
+      (cond
+        ((or (!= got want) (!= (b/slot pos 0) (if (= want -1) before next))) 31)
+        ((not (if (< want 0) (filled-p out 0 64 90)
+                  (filled-p out (if (fixnump want) want 64) 64 0))) 32)
+        ((and (>= want 0) (!= (c-strcmp out ref) 0)) 33)
+        (t
+         (b/bump! counts 2 (> want 0))
+         (b/bump! counts 3 (and (>= want 0) (< want len)))
+         (b/bump! counts 4 (= want -2))
+         (b/bump! counts 5 (and (= want -1) (< before n)))
+         (b/put! pos 0 next)
+         (if (= want -1) 1 0))))))
+
+;; Bound each list walk even if the tested decoder starts repeating positions.
+(def- obsolete-list ((body int) (n i64) (pos int) (span int) (out int) (ref int) (counts int) (k i64))
+    -> i64 !ffi
+  (if (= k 0) 0
+    (let ((r (obsolete-step body n pos span out ref counts)))
+      (if (= r 0) (obsolete-list body n pos span out ref counts (fx- k 1)) r))))
+
+;; Replay the seeded list mutations and stop at the first output or position mismatch.
+(def- obsolete-lists ((body int) (p int) (pos int) (span int) (out int) (ref int)
+                      (rng int) (counts int) (i i64)) -> i64 (!ffi !io)
+  (if (= i 20000) 0
+    (let* ((count (+ 1 (b/rnd-mod rng 12))) (n (obsolete-body body p rng 0 count)))
+      (when (and (= (b/rnd-mod rng 5) 0) (> n 0)) (flip-random! body n 8 rng))
+      (b/put! pos 0 0)
+      (let* ((len (if (and (= (b/rnd-mod rng 7) 0) (> n 0)) (b/rnd-mod rng n) n))
+             (r (obsolete-list body len pos span out ref counts (+ count 2))))
+        (if (> r 1)
+          (progn (print (cat "[FAIL] core_s obs_name mode 1 it=" (str i) " (" (str r) ")")) r)
+          (obsolete-lists body p pos span out ref rng counts (fx+ i 1)))))))
+
+;; Probe invalid spans in each of the four checkpoint fields.
+(def- invalid-spans ((body int) (fields int) (names int) (hdr int) (i i64)) -> i64 !ffi
+  (if (= i 24) 0
+    (let* ((case (fx/ i 4)) (k (fxmod i 4))
+           (slot (at (vec 0 8 12 14) k))
+           (off (at (vec -1 0 0 195 9223372036854775807 10) case))
+           (len (if (and (= k 3) (= case 2)) 65
+                  (at (vec 10 -1 64 10 10 9223372036854775807) case))))
+      (b/clear fields 128)
+      (b/put! fields slot off)
+      (b/put! fields (+ slot 1) len)
+      (if (!= (ckpt-names body 200 fields names 192 hdr 36) -1) (+ 15 k)
+        (invalid-spans body fields names hdr (fx+ i 1))))))
+
+;; Pin fail-closed name and checkpoint checks, including untouched outputs and the NUL-cut name.
+(def- name-edges () -> i64 !ffi
+  (b/with-buffers ((g 200) (hdr 40) (nm 200) (cv 128) (span 128) (embedded 64) (out 192))
+    (append-text g 0 "log-1.adml")
+    (b/put! cv 1 10)
+    (b/fill nm 165 200)
+    (b/fill hdr 165 40)
+    (cond
+      ((or (!= (eng-name -1 g 10 0 0) -1) (!= (eng-name 3 g 10 0 0) -1)) 10)
+      ((or (!= (eng-name 0 g -1 0 0) -1) (!= (eng-name 1 g 10 nm 63) -1)
+           (!= (eng-name 0 g 10 nm -5) -1) (!= (ffi-read-u8 nm 0) 165)) 11)
+      ((or (!= (eng-name 0 0 10 0 0) 0) (!= (eng-name 2 0 0 0 0) 0)) 12)
+      ((or (!= (eng-name 1 g 10 nm 64) 1) (!= (ffi-read-u8 nm 10) 0)) 13)
+      (t
+       (b/fill nm 165 200)
+       (cond
+         ((or (!= (ckpt-names 0 200 cv nm 192 hdr 36) -1) (!= (ckpt-names g 200 0 nm 192 hdr 36) -1)
+              (!= (ckpt-names g 200 cv 0 192 hdr 36) -1) (!= (ckpt-names g 200 cv nm 191 hdr 36) -1)
+              (!= (ckpt-names g 200 cv nm 192 0 36) -1) (!= (ckpt-names g 200 cv nm 192 hdr 35) -1)
+              (!= (ckpt-names g -1 cv nm 192 hdr 36) -1)) 14)
+         (t
+          (let ((rc (invalid-spans g span nm hdr 0)))
+            (cond
+              ((!= rc 0) rc)
+              ((not (filled-p nm 0 200 165)) 19)
+              ((not (filled-p hdr 0 40 165)) 20)
+              (t
+               (append-text embedded 0 "seg-1-0.adms")
+               (append-text embedded 13 "xyz")
+               (b/clear cv 128)
+               (b/put! cv 1 12)
+               (b/put! cv 9 16)
+               (cond
+                 ((or (!= (ckpt-names embedded 64 cv out 192 hdr 36) 1)
+                      (!= (c-strnlen (ffi-ptr-add out 64) 64) 12)) 21)
+                 ((not (filled-p out 76 128 0)) 22)
+                 (t 0)))))))))))
+
+;; Verify invalid obsolete-name reads preserve both output bytes and the input cursor.
+(def- obsolete-position-edges ((body int) (out int) (pos int)) -> i64 !ffi
+  (b/put! pos 0 -1)
+  (cond
+    ((or (!= (obs-name 1 body 8 0 0 out 64 pos) -1) (!= (b/slot pos 0) -1)) 42)
+    (t
+     (b/put! pos 0 4)
+     (cond
+       ((or (!= (obs-name 1 body 8 0 0 out 64 pos) -1) (!= (b/slot pos 0) 4)) 43)
+       (t
+        (b/put! pos 0 0)
+        (cond
+          ((or (!= (obs-name 1 body 7 0 0 out 64 pos) -1) (!= (b/slot pos 0) 0)) 44)
+          ((or (!= (obs-name 1 body -8 0 0 out 64 pos) -1) (!= (b/slot pos 0) 0)) 45)
+          ((not (filled-p out 0 64 165)) 46)
+          ((or (!= (obs-name 1 body 8 0 0 out 64 pos) 3) (!= (b/slot pos 0) 8)
+               (not (equal (ffi-read-cstr out 64) "abc"))) 47)
+          (t 0)))))))
+
+;; Pin mode and bounds errors and active-name matching with both sized and padded spans.
+(def- obsolete-edges () -> i64 !ffi
+  (b/with-buffers ((body 16) (out 64) (pos 8) (log-name 11) (active 64) (other 64))
+    (ffi-write-u8 body 0 5)
+    (ffi-write-i32 body 1 3)
+    (append-text body 5 "abc")
+    (append-text log-name 0 "log-7.adml")
+    (append-text active 0 "log-7.adml")
+    (append-text other 0 "log-70.adml")
+    (b/fill out 165 64)
+    (cond
+      ((or (!= (obs-name 2 body 8 0 0 out 64 pos) -1)
+           (!= (obs-name -1 body 8 0 0 out 64 pos) -1)) 40)
+      ((or (!= (obs-name 1 0 8 0 0 out 64 pos) -1) (!= (obs-name 1 body 8 0 0 0 64 pos) -1)
+           (!= (obs-name 1 body 8 0 0 out 63 pos) -1) (!= (obs-name 1 body 8 0 0 out 64 0) -1)) 41)
+      (t
+       (let ((rc (obsolete-position-edges body out pos)))
+         (cond
+           ((!= rc 0) rc)
+           ((or (!= (obs-name 0 0 10 0 0 0 0 0) 0) (!= (obs-name 0 log-name -1 0 0 0 0 0) 0)
+                (!= (obs-name 0 log-name 10 0 0 0 0 0) 1)
+                (!= (obs-name 0 log-name 10 log-name 10 0 0 0) 0)
+                (!= (obs-name 0 log-name 10 log-name -1 0 0 0) 1)) 48)
+           ((or (!= (obs-name 0 log-name 10 active 64 0 0 0) 0)
+                (!= (obs-name 0 log-name 10 other 64 0 0 0) 1)) 49)
+           (t 0)))))))
+
+;; Verify each advertised class had enough examples before allowing a pass.
+(def- covered-p ((counts int) (i i64) (n i64) (floor i64)) -> bool !ffi
+  (or (= i n) (and (>= (b/slot counts i) (if (and (= n 7) (= i 4)) 100 floor))
+                    (covered-p counts (fx+ i 1) n floor))))
+
+;; Report the exact legacy fixture counts and keep their coverage floors.
+(def- report ((ok int) (obs int)) -> i64 (!ffi !io)
+  (print (cat "[PASS] adm_core_s engine-name differential (400000 names: "
+              (str (b/slot ok 0)) " valid, " (str (b/slot ok 1)) " log-seq, "
+              (str (b/slot ok 2)) " canonical logs, " (str (b/slot ok 6))
+              " segs; 60000 ckpt name sets: " (str (b/slot ok 3)) " valid, "
+              (str (b/slot ok 4)) " with new log, " (str (b/slot ok 5))
+              " rejects; 200000 obsolete-name classes: " (str (b/slot obs 0)) " deletable, "
+              (str (b/slot obs 1)) " active; 20000 obsolete MvStr lists: "
+              (str (b/slot obs 2)) " names, "
+              (str (b/slot obs 3)) " NUL-cut, " (str (b/slot obs 4)) " long, " (str (b/slot obs 5))
+              " malformed; fail-closed edges)"))
+  (cond ((not (covered-p ok 0 7 1000)) 20) ((not (covered-p obs 0 6 500)) 21) (t 0)))
+
+;; Run each differential in legacy RNG order and preserve its first failure code.
+(def main () -> i64 (!ffi !io)
+  (b/with-buffers ((rng 8) (ok 56) (obs 48) (p 128) (out 64) (ref 64) (active 128)
+                   (body 640) (hdr 36) (rh 64) (spans 128) (names-out 192) (names-ref 192)
+                   (list-body 2048) (pos 8) (span 16))
+    (b/put! rng 0 -7046029254386353131)
+    (let* ((rc1 (names p out ref rng ok 0))
+           (rc2 (if (= rc1 0) (ckpt body spans p names-out names-ref hdr rh rng ok 0) rc1))
+           (rc3 (if (= rc2 0) (name-edges) rc2))
+           (rc4 (if (= rc3 0) (obsolete-classes p active rng obs 0) rc3))
+           (rc5 (if (= rc4 0) (obsolete-lists list-body p pos span out ref rng obs 0) rc4))
+           (rc (if (= rc5 0) (obsolete-edges) rc5)))
+      (if (= rc 0) (report ok obs)
+        (progn (print (cat "[FAIL] core_s name check " (str rc))) rc)))))

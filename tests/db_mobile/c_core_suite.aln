@@ -129,7 +129,7 @@
     ((s/starts-with name "walk:")
      (passed (cs/run-core-s-walk root wd cc (native/host-alien-target) (sub name 5 (len name)))))
     ((equal name "rpc") (passed (cs/run-rpc-checks root wd cc (native/host-alien-target))))
-    ((equal name "persist-wipe") (passed (cs/run-core-s-persist-wipe-check root wd cc)))
+    ((equal name "persist-wipe") (cs/run-core-s-persist-wipe-check root wd cc))
     ((equal name "adrs-step") (passed (run-hc-adrs-step-check root wd cc hc-obj)))
     ((equal name "crc32c") (passed (run-hc-crc32c-check root wd cc hc-obj)))
     ((equal name "destroy-name") (passed (run-wave5a-store-check root wd cc)))
