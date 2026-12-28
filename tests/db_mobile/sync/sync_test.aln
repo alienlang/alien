@@ -549,7 +549,7 @@
          (tiny-enc (wrap-adsm-v2 5000 ""
                                  (sub (f/must "tc1" (sp/adsm-encode 5000 "" (list (cell-tomb 10) (gran-pair 20)) fp)) 24 162)
                                  (sub (f/must "tc2" (sp/adsm-encode 5000 "" (list (cell-tomb 11) (gran-pair 21)) fp)) 24 162)))
-         (adrg-v1 (put-u32-at (sub adrg4200 0 32) 4 1))
+         (adrg-v1 (put-u32-at (put-u32-at (sub adrg4200 0 32) 4 1) 12 0))
          (adsm-bad-ref (sp/adsm-decode "ADSM"))
          (adrg-bad-ref (sp/adrg-decode "ADRG")))
     (and (f/chk "ADSM 4200 exact order" (pair-rows-eq-p (sp/syncmergeframe-rows (f/must "ADSM d" (sp/adsm-decode adsm4200))) adsm-pairs))
@@ -586,6 +586,8 @@
                 (let ((r (sp/adrg-decode (put-u32-at adrg4200 4 0)))) (and (res/err-p r) (equal r adrg-bad-ref))))
          (f/chk "ADRG v2 version 3 rejected as SpBadPayload"
                 (let ((r (sp/adrg-decode (put-u32-at adrg4200 4 3)))) (and (res/err-p r) (equal r adrg-bad-ref))))
+         (f/chk "ADRG v1 base frame decodes with no rows"
+                (null (sp/regckptpayload-rows (f/must "ADRG v1 d" (sp/adrg-decode adrg-v1)))))
          (f/chk "ADRG v1 version 0 rejected as SpBadPayload"
                 (let ((r (sp/adrg-decode (put-u32-at adrg-v1 4 0)))) (and (res/err-p r) (equal r adrg-bad-ref))))
          (f/chk "ADRG v1 version 3 rejected as SpBadPayload"
