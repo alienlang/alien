@@ -1,0 +1,21 @@
+;;; tests/stdlib/media/gif_webp/bmp_gif_mods/gif_subblocks.aln -- Multi-sub-block GIF LZW encoding and repeated fixture bytes.
+
+(module gif_webp.bmp_gif_mods.gif_subblocks
+  (import gif_lzw :as lzw)
+  (export gif-lzw-subblocks rep-str)
+
+  ;; Frames an arbitrary-length raw LZW payload into <=255-byte GIF sub-blocks terminated by a 0-length block.
+  (def- gif-subblocks ((raw str) (p i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= p n)
+      (strbuf-to-str (strbuf-push-byte! sb 0))
+      (let ((k (if (fx< (fx- n p) 255) (fx- n p) 255)))
+        (gif-subblocks raw (fx+ p k) n (strbuf-push-slice! (strbuf-push-byte! sb k) raw p (fx+ p k))))))
+
+  ;; Encodes indices into min-bits-prefixed GIF LZW sub-blocks (supports >255-byte multi-subblock streams).
+  (def gif-lzw-subblocks ((indices u8-vec) (min-bits i64)) -> str
+    (let ((raw (lzw/lzw-encode indices min-bits)))
+      (cat (bytes-byte min-bits) (gif-subblocks raw 0 (len raw) (strbuf-new (fx+ (len raw) 16))))))
+
+  ;; Repeats string s k times in O(1) stack via affine strbuf.
+  (def rep-str ((s str) (k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s)))))

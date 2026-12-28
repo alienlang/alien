@@ -1,0 +1,43 @@
+;;; tests/stdlib/media/gif_webp/bmp_gif_mods/gif_animation.aln -- GIF encoder delta and transparency cases and composited-frame digest.
+
+(module gif_webp.bmp_gif_mods.gif_animation
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_webp.common :only (hex ok rgba))
+  (export gif-delta-source gif-delta gif-transparent add-gif-frame)
+
+  ;; Makes a reproducible multicolor animation, with exactly one changed pixel in the second frame.
+  (def gif-delta-source ((offset i64)) -> img/Image
+    (let* ((a (bytes-u32 4278190335)) (b (bytes-u32 4278255360))
+           (base (cat a b a b a b a b a b a b))
+           (p (fxshl offset 2)))
+      (rgba 4 3 (if (fx< offset 0) base (cat (sub base 0 p) a (sub base (fx+ p 4) 48))))))
+
+  ;; Exercises GIF encoding, exact one-pixel deltas and the user-visible animation metadata.
+  (def gif-delta () -> bool
+    (let* ((a (gif-delta-source -1)) (b (gif-delta-source 9))
+           (raw (ok (gif/gif-encode-anim (list a b b) (list 7 11 13) 5)))
+           (anim (ok (gif/gif-decode-frames raw))) (frames (gif/gifanimation-frames anim))
+           (x (car (cdr frames))) (next (car (cdr (cdr frames)))))
+      (and (fx= (len frames) 3) (fx= (gif/gifanimation-loop-count anim) 5)
+           (fx= (gif/gifframe-delay x) 11) (fx= (gif/gifframe-disposal x) 1)
+           (fx= (gif/gifframe-left x) 1) (fx= (gif/gifframe-top x) 2)
+           (fx= (gif/gifframe-width x) 1) (fx= (gif/gifframe-height x) 1)
+           (img/image-equal? a (gif/gifframe-image (car frames)))
+           (img/image-equal? b (gif/gifframe-image x)) (img/image-equal? b (gif/gifframe-image next))
+           (img/image-equal? a (ok (gif/gif-decode (cat "GIF87a" (sub raw 6 (len raw)))))))))
+
+  ;; Tests transparent frame replacement and the deterministic Floyd-Steinberg path.
+  (def gif-transparent () -> bool
+    (let* ((a (rgba 3 1 (hex "ff0000ff0000000000ff00ff")))
+           (b (rgba 3 1 (hex "000000000000ffff00000000")))
+           (raw (ok (gif/gif-encode-anim-opts (list a b) (list 1 2) 0 t (c/codec-default-limits))))
+           (frames (gif/gifanimation-frames (ok (gif/gif-decode-frames raw)))))
+      (and (fx= (gif/gifframe-disposal (car frames)) 2)
+           (img/image-equal? a (gif/gifframe-image (car frames)))
+           (img/image-equal? b (gif/gifframe-image (car (cdr frames)))))))
+
+  ;; Appends each composited frame's SHA-256 digest; the final hash checks order as well as every byte.
+  (def add-gif-frame ((acc str) (frame gif/GifFrame)) -> str
+    (cat acc (sha256 (c/u8-string (img/image-bytes (gif/gifframe-image frame)))))))

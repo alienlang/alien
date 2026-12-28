@@ -1,0 +1,30 @@
+;;; tests/stdlib/media/audio_r57_regress_mods/scan_limits.aln -- R57 bounded FLAC sync-scan assertions and regression runner.
+
+(module audio_r57_regress_mods.scan_limits
+  (import audio :as audio)
+  (import audio_r57_regress_mods.constant_stream :only (stream))
+  (import audio_r57_regress_mods.decode_expectations :only (lim want-ok want-err first-fail))
+  (import audio_r57_regress_mods.false_sync :only (false-sync-checks nested-checks))
+  (export main)
+
+  ;; Every check: the generator makes valid streams, the exact limit decodes, one sample less is a limit error, a
+  ;; damaged frame past the limit is never reached, and inside the limits the damage is still reported.
+  (def- checks () -> str
+    (let ((s20 (stream 20 -1)) (s400 (stream 400 300)))
+      (first-fail
+        (list (want-ok (audio/audio-decode (stream 64 -1)) 12288)
+              (want-ok (audio/audio-decode-limits s20 (lim 3840)) 3840)
+              (want-err (audio/audio-decode-limits s20 (lim 3839)) t)
+              (want-err (audio/audio-decode-limits s400 (lim 3840)) t)
+              (want-err (audio/audio-decode-limits s400 (lim 192000)) nil)
+              (want-err (audio/audio-decode s400) nil)
+              (want-err (audio/audio-decode-limits (stream 400 -1) (lim 76799)) t)
+              (want-ok (audio/audio-decode-limits (stream 400 -1) (lim 76800)) 76800)
+              (false-sync-checks)
+              (nested-checks)))))
+
+  ;; Runs every check under xa-try.
+  (def main () -> str (!io !try)
+    (let* ((r (xa-try checks)) (v (if (eq (at r 0) 'ok) (at r 1) (cat "raised: " (str (at r 1))))))
+      (print (if (equal v "") "[ok] r57 sync scan bounded by the decoder limits" (cat "[FAIL] r57: " v)))
+      (if (equal v "") "ALL_TESTS_PASSED" (cat "FAIL " v)))))

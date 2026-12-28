@@ -1,0 +1,77 @@
+;;; tests/stdlib/media/gif_webp/bmp_gif_mods/gif_decode.aln -- GIF frame builders and decoder interlacing and disposal cases.
+
+(module gif_webp.bmp_gif_mods.gif_decode
+  (import result :as res)
+  (import gif :as gif)
+  (import gif_lzw :as lzw)
+  (import gif_webp.common :only (hex ok raster? samples-ok? u16 when-ok))
+  (export gif-lzw-blocks gif-hdr mk-gce-d gif-img gif-frame gif-interlaced gif-disposals)
+
+  ;; Frames raw LZW bytes into GIF sub-blocks prefixed with min-bits.
+  (def gif-lzw-blocks ((indices u8-vec) (min-bits i64)) -> str
+    (let* ((raw (lzw/lzw-encode indices min-bits)) (n (len raw)))
+      (cat (bytes-byte min-bits) (bytes-byte n) raw (bytes-byte 0))))
+
+  ;; Builds a GIF89a logical screen header with global color table gct.
+  (def gif-hdr ((w i64) (h i64) (flags i64) (gct str)) -> str
+    (cat "GIF89a" (u16 w) (u16 h) (bytes-byte flags) (bytes-byte 0) (bytes-byte 0) gct))
+
+  ;; Builds a GIF GCE block with explicit delay (cs), disposal method disp, and transparent index (<0 = opaque).
+  (def mk-gce-d ((disp i64) (trans i64) (delay i64)) -> str
+    (cat "!" (bytes-byte 249) (bytes-byte 4)
+         (bytes-byte (fxor (fxshl disp 2) (if (fx>= trans 0) 1 0)))
+         (u16 delay) (bytes-byte (if (fx>= trans 0) trans 0)) (bytes-byte 0)))
+
+  ;; Builds a GIF GCE block with default 5-cs delay for disposal method disp and transparent index (<0 = opaque).
+  (def- mk-gce ((disp i64) (trans i64)) -> str (mk-gce-d disp trans 5))
+
+  ;; Builds a GIF image descriptor block with flags and pre-encoded body (optional LCT + LZW sub-blocks).
+  (def gif-img ((x i64) (y i64) (w i64) (h i64) (flags i64) (body str)) -> str
+    (cat "," (u16 x) (u16 y) (u16 w) (u16 h) (bytes-byte flags) body))
+
+  ;; Builds a GCE + unflagged GIF image descriptor with 2-bit LZW indices.
+  (def gif-frame ((disp i64) (trans i64) (x i64) (y i64) (w i64) (h i64) (idx (list i64))) -> str
+    (cat (mk-gce disp trans) (gif-img x y w h 0 (gif-lzw-blocks (u8-vec-from-list idx) 2))))
+
+  ;; Tests 4-pass GIF interlacing on both a multi-pass 3x10 image and a 3x1 single-row image.
+  (def gif-interlaced () -> bool
+    (let* ((pal (hex "000000ff000000ff000000ff"))
+           ;; Interlace row order for h=10: pass0=(0,8), pass1=(4), pass2=(2,6), pass3=(1,3,5,7,9).
+           (rows (list 0 8 4 2 6 1 3 5 7 9))
+           (idx (u8-vec-from-list
+                  (list 0 1 2  0 1 2  0 1 2  2 1 0  2 1 0  1 1 1  3 3 3  1 2 3  3 2 1  2 2 2)))
+           (raw10 (cat (gif-hdr 3 10 129 pal) (gif-img 0 0 3 10 64 (gif-lzw-blocks idx 2)) ";"))
+           (raw1 (cat (gif-hdr 3 1 129 pal) (gif-img 0 0 3 1 64 (gif-lzw-blocks (u8-vec-from-list (list 1 2 3)) 2)) ";")))
+      (when-ok (im (gif/gif-decode raw10))
+        (and (fx= (len rows) 10)
+             ;; Row 0 = (0,1,2) -> black, red, green; Row 1 = (1,1,1) -> red; Row 4 = (0,1,2); Row 9 = (2,2,2) -> green
+             (samples-ok? (im 1 0 0 255) (im 0 1 0 255) (im 0 3 2 255) (im 2 4 1 255)
+                          (im 0 6 1 255) (im 1 8 0 255) (im 2 9 1 255))
+             (raster? (gif/gif-decode raw1) 3 1 4 8 (hex "ff0000ff00ff00ff0000ffff"))))))
+
+  ;; Tests all 4 GIF disposal methods (0, 1, 2, 3), transparency, sub-rectangles and local palettes.
+  (def gif-disposals () -> bool
+    (let* ((gct (hex "000000ff000000ff000000ff"))
+           (lct (hex "000000ffff0000ffff000000"))
+           (hdr (gif-hdr 2 2 129 gct))
+           ;; Frame 0 (disp=1 keep): fill 2x2 with red (idx 1)
+           (f0 (gif-frame 1 -1 0 0 2 2 (list 1 1 1 1)))
+           ;; Frame 1 (disp=3 restore-to-prev): paint (1,0) green (idx 2), transparent at (0,0)
+           (f1 (gif-frame 3 0 0 0 2 1 (list 0 2)))
+           ;; Frame 2 (disp=2 restore-to-bg=black): paint (0,1) yellow via LCT (idx 1); (1,0) must be back to red!
+           (f2 (cat (mk-gce 2 -1) (gif-img 0 1 1 1 129 (cat lct (gif-lzw-blocks (u8-vec-from-list (list 1)) 2)))))
+           ;; Frame 3 (disp=3 after disp=2!): paint (1,1) blue (idx 3); (0,1) must be cleared to bg black BEFORE f3!
+           (f3 (gif-frame 3 -1 1 1 1 1 (list 3)))
+           ;; Frame 4 (disp=0): paint (0,0) green (idx 2); f3's disp=3 must restore both (1,1) to red AND keep (0,1) black!
+           (f4 (gif-frame 0 -1 0 0 1 1 (list 2)))
+           (fs (gif/gifanimation-frames (ok (gif/gif-decode-frames (cat hdr f0 f1 f2 f3 f4 ";")))))
+           (i0 (gif/gifframe-image (nth 0 fs))) (i1 (gif/gifframe-image (nth 1 fs)))
+           (i2 (gif/gifframe-image (nth 2 fs))) (i3 (gif/gifframe-image (nth 3 fs)))
+           (i4 (gif/gifframe-image (nth 4 fs))))
+      (and (fx= (len fs) 5)
+           (samples-ok?
+             (i0 1 0 0 255)
+             (i1 0 0 0 255) (i1 1 0 1 255)
+             (i2 1 0 0 255) (i2 1 0 1 0) (i2 0 1 0 255) (i2 0 1 1 255)
+             (i3 0 1 0 0) (i3 0 1 1 0) (i3 1 1 2 255)
+             (i4 0 0 1 255) (i4 0 1 0 0) (i4 1 1 0 255) (i4 1 1 2 0))))))

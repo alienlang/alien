@@ -1,0 +1,70 @@
+;;; tests/stdlib/media/audio_r57_regress_mods/false_sync.aln -- R59 and R61 FLAC false and nested sync assertions at decoder limits.
+
+(module audio_r57_regress_mods.false_sync
+  (import flac_crc :as fc)
+  (import audio_pcm :as pcm)
+  (import audio :as audio)
+  (import media_stdlib_helpers :only (be))
+  (import audio_r57_regress_mods.decode_expectations :only (want-ok want-err first-fail))
+  (import audio_r57_regress_mods.verbatim_stream :only (hdr16 head16 trap-frame))
+  (export false-sync-checks nested-checks)
+
+  ;; Limits of one channel, max-frames frames and max-samples samples.
+  (def- lim2 ((max-frames i64) (max-samples i64)) -> pcm/AudioLimits
+    (pcm/make-audiolimits 1 max-frames max-samples 65535))
+
+  ;; R59 false syncs past the limits: valid streams whose payload hides a frame-1 header of 192, 65535 or 4096
+  ;; samples decode at their exact limits (256 such headers in one 4096-sample frame too), and a real second frame past
+  ;; the limits behind such a header still fails on the limit.
+  (def false-sync-checks () -> str
+    (let* ((f0 (trap-frame (hdr16 1 0 "") 192 192 (hdr16 1 1 "")))
+           (g0 (trap-frame (hdr16 1 0 "") 192 192 (hdr16 7 1 (cat (bytes-byte 255) (bytes-byte 254)))))
+           (f1 (trap-frame (hdr16 1 1 "") 192 0 ""))
+           (m0 (trap-frame (hdr16 12 0 "") 4096 16 (hdr16 12 1 "")))
+           (sf (cat (head16 192 192 (cdr f0)) (car f0)))
+           (sg (cat (head16 192 65535 (cdr g0)) (car g0)))
+           (s2 (cat (head16 192 192 (append (cdr f0) (cdr f1))) (car f0) (car f1)))
+           (sm (cat (head16 4096 4096 (cdr m0)) (car m0))))
+      (first-fail
+        (list (want-ok (audio/audio-decode sf) 192)
+              (want-ok (audio/audio-decode-limits sf (lim2 192 192)) 192)
+              (want-ok (audio/audio-decode sg) 192)
+              (want-ok (audio/audio-decode-limits sg (lim2 65535 65535)) 192)
+              (want-err (audio/audio-decode-limits sf (lim2 191 192)) t)
+              (want-ok (audio/audio-decode s2) 384)
+              (want-err (audio/audio-decode-limits s2 (lim2 192 192)) t)
+              (want-ok (audio/audio-decode-limits s2 (lim2 384 384)) 384)
+              (want-ok (audio/audio-decode-limits sm (lim2 4096 4096)) 4096)
+              (want-err (audio/audio-decode-limits sm (lim2 4095 4096)) t)))))
+
+  ;; The bytes a nested trap hides after its leading CRC-16: a fake frame 1 (header, a CONSTANT subframe of 0 and its
+  ;; CRC-16) followed by the fake frame-2 header h2, padded to whole 16-bit samples.
+  (def- nest-tail ((h2 str)) -> str
+    (let ((f1 (cat (hdr16 1 1 "") (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+      (cat f1 (be (fc/crc16 (fc/crc16-table) f1 0 (len f1)) 2) h2 (if (fx= (fxand (len h2) 1) 0) (bytes-byte 0) ""))))
+
+  ;; R61 nested false syncs: s1 (one 192-sample frame, fake frame 2 of 192 samples), s2 (fake frame 2 of 65535 samples)
+  ;; and s3 (s1's frame plus a real frame 1) decode at the limits that used to reject them; s4 (s3 plus a real frame 2)
+  ;; still fails on the limit wherever its real frames pass it, and decodes at its exact limit.
+  (def nested-checks () -> str
+    (let* ((n1 (trap-frame (hdr16 1 0 "") 192 192 (nest-tail (hdr16 1 2 ""))))
+           (n2 (trap-frame (hdr16 1 0 "") 192 192 (nest-tail (hdr16 7 2 (cat (bytes-byte 255) (bytes-byte 254))))))
+           (f1 (trap-frame (hdr16 1 1 "") 192 0 ""))
+           (f2 (trap-frame (hdr16 1 2 "") 192 0 ""))
+           (s1 (cat (head16 192 192 (cdr n1)) (car n1)))
+           (s2 (cat (head16 192 65535 (cdr n2)) (car n2)))
+           (s3 (cat (head16 192 192 (append (cdr n1) (cdr f1))) (car n1) (car f1)))
+           (s4 (cat (head16 192 192 (append (cdr n1) (append (cdr f1) (cdr f2)))) (car n1) (car f1) (car f2))))
+      (first-fail
+        (list (want-ok (audio/audio-decode s1) 192)
+              (want-ok (audio/audio-decode-limits s1 (lim2 192 192)) 192)
+              (want-ok (audio/audio-decode-limits s1 (lim2 384 384)) 192)
+              (want-ok (audio/audio-decode s2) 192)
+              (want-ok (audio/audio-decode-limits s2 (lim2 65535 65535)) 192)
+              (want-ok (audio/audio-decode s3) 384)
+              (want-ok (audio/audio-decode-limits s3 (lim2 384 384)) 384)
+              (want-err (audio/audio-decode-limits s3 (lim2 383 384)) t)
+              (want-ok (audio/audio-decode s4) 576)
+              (want-ok (audio/audio-decode-limits s4 (lim2 576 576)) 576)
+              (want-err (audio/audio-decode-limits s4 (lim2 384 384)) t)
+              (want-err (audio/audio-decode-limits s4 (lim2 575 576)) t))))))

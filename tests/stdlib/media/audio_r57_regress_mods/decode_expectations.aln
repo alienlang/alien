@@ -1,0 +1,26 @@
+;;; tests/stdlib/media/audio_r57_regress_mods/decode_expectations.aln -- FLAC sample limits and decode success and error expectations.
+
+(module audio_r57_regress_mods.decode_expectations
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (export lim want-ok want-err first-fail)
+
+  ;; Decoder limits for one channel allowing max-samples samples.
+  (def lim ((max-samples i64)) -> pcm/AudioLimits
+    (pcm/make-audiolimits 1 1073741824 max-samples 65535))
+
+  ;; "" when r decodes to frames samples per channel, else a description.
+  (def want-ok ((r (res/Result pcm/Pcm str)) (frames i64)) -> str
+    (match r
+      ((res/Ok p) (if (fx= (pcm/pcm-frames p) frames) "" (cat "decoded " (str (pcm/pcm-frames p)) " frames")))
+      ((res/Err e) (cat "unexpected error: " e))))
+
+  ;; "" when r fails with a limit error exactly when limit-p, else a description.
+  (def want-err ((r (res/Result pcm/Pcm str)) (limit-p bool)) -> str
+    (match r
+      ((res/Ok _) "decoded a damaged or oversized stream")
+      ((res/Err e) (if (eq (fx>= (string-find e "exceeds limit" 0) 0) limit-p) "" (cat "wrong error: " e)))))
+
+  ;; The first non-empty description, else "".
+  (def first-fail ((xs (list str))) -> str
+    (cond ((null xs) "") ((equal (car xs) "") (first-fail (cdr xs))) (t (car xs)))))

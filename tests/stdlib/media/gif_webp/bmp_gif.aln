@@ -1,188 +1,59 @@
 ;;; Netpbm, indexed and truecolor BMP, and basic GIF interlacing, disposal, delta, and transparency cases.
 
 (module gif_webp.bmp_gif
+  (import image :as img)
+  (import gif :as gif)
+  (import gif_webp.bmp_gif_mods.bitmap :as bm)
+  (import gif_webp.bmp_gif_mods.gif_decode :as gd)
+  (import gif_webp.bmp_gif_mods.gif_animation :as ga)
+  (import gif_webp.bmp_gif_mods.gif_subblocks :as gs)
   (export netpbm-cases bmp-indexed bmp-direct gif-lzw-blocks gif-hdr mk-gce-d gif-img gif-frame gif-interlaced
             gif-disposals gif-delta-source gif-delta gif-transparent add-gif-frame gif-lzw-subblocks rep-str)
-  (import image :as img)
-  (import image_codec :as c)
-  (import gif :as gif)
-  (import gif_lzw :as lzw)
-  (import bmp :as bmp)
-  (import gif_webp.common :only (hex ok push-u32s! raster? rasters-ok? rgba samples-ok? u16 when-ok))
-
-  ;; Writes a test bitmap's info header, optional external masks, palette, and pre-framed pixel rows.
-  (def- bitmap ((w i64) (h i64) (bits i64) (kind i64) (colors i64) (extra str) (pixels str)) -> str
-    (let* ((off (fx+ 54 (len extra))) (total (fx+ off (len pixels)))
-           ((s0 !strbuf) (strbuf-push-str! (strbuf-new total) "BM"))
-           ((s1 !strbuf) (push-u32s! s0 total 0 off 40 w h))
-           ((s2 !strbuf) (c/push-u16le (c/push-u16le s1 1) bits))
-           ((s3 !strbuf) (push-u32s! s2 kind (len pixels) 0 0 colors 0)))
-      (strbuf-to-str (strbuf-push-str! (strbuf-push-str! s3 extra) pixels))))
 
   ;; Tests each Netpbm magic, including packed row padding, comment delimiters, and 16-bit sample scaling.
-  (def netpbm-cases () -> bool
-    (and
-      (rasters-ok?
-        ((bmp/pnm-decode "P1\n# packed plain\n3 2\n010\n1 0 # middle\n1\n") 3 2 1 8 (hex "ff00ff00ff00"))
-        ((bmp/pnm-decode "P2\n3 1\n17\n0 8 17\n") 3 1 1 8 (hex "0078ff"))
-        ((bmp/pnm-decode "P3\n1 1 # max follows\n3\n1 2 3") 1 1 3 8 (hex "55aaff"))
-        ((bmp/pnm-decode (cat "P4\n3 2\n" (bytes-byte 95) (bytes-byte 175))) 3 2 1 8 (hex "ff00ff00ff00"))
-        ((bmp/pnm-decode (cat "P5\n2 1\n1023# adjacent comment\r\n" (hex "020003ff"))) 2 1 1 16 (hex "8020ffff"))
-        ((bmp/pnm-decode (cat "P6\n1 1\n255\n" (bytes-byte 35) (bytes-byte 10) (bytes-byte 32))) 1 1 3 8 "#\n "))
-      (equal (ok (bmp/pnm-encode (rgba 1 1 (hex "11002237")))) (cat "P6\n1 1\n255\n" (hex "110022")))))
+  (def netpbm-cases () -> bool (bm/netpbm-cases))
 
   ;; Tests 1/4/8-bit palette order, legacy core BGR triples, and both RLE absolute encodings.
-  (def bmp-indexed () -> bool
-    (let* ((pal (hex "000000000000ff0000ff0000")) (two (sub pal 0 8))
-           (pixels (hex "ff0000ff000000ffff0000ff000000ff"))
-           (core (hex "424d2400000000000000200000000c00000004000100010001000000000000ffa0000000"))
-           (r8 (hex "020100020100010200000004020100020001"))
-           (r4 (hex "04120000000420100001"))
-           (r8-row (hex "00ff00ffff0000ff000000ff00ff00ffff0000ffff0000ff000000ff00ff00ff"))
-           (r4-row (hex "00ff00ff000000ffff0000ff000000ffff0000ff00ff00ffff0000ff00ff00ff")))
-      (rasters-ok?
-        ((bmp/bmp-decode core) 4 1 4 8 pixels)
-        ((bmp/bmp-decode (bitmap 4 1 1 0 2 two (bytes-u32 160))) 4 1 4 8 pixels)
-        ((bmp/bmp-decode (bitmap 4 1 4 0 2 two (bytes-u32 4112))) 4 1 4 8 pixels)
-        ((bmp/bmp-decode (bitmap 4 -1 8 0 2 two (bytes-u32 65537))) 4 1 4 8 pixels)
-        ((bmp/bmp-decode (bitmap 4 2 8 1 3 pal r8)) 4 2 4 8 r8-row)
-        ((bmp/bmp-decode (bitmap 4 2 4 2 3 pal r4)) 4 2 4 8 r4-row))))
+  (def bmp-indexed () -> bool (bm/bmp-indexed))
 
   ;; Tests 555/565/alpha bitfields, 24/32-bit top-down and bottom-up rows, and BMP24/v4 BMP32 round trips.
-  (def bmp-direct () -> bool
-    (let* ((src (hex "ff00006a00ff003b0000ff0901020300"))
-           (im (rgba 2 2 src)) (lim (c/codec-default-limits))
-           (opaque (hex "ff0000ff00ff00ff0000ffff010203ff"))
-           (rb (hex "ff0000ff0000ffff"))
-           (mask (cat (bytes-u32 63488) (bytes-u32 2016) (bytes-u32 31)))
-           (amask (cat (bytes-u32 4278190080) (bytes-u32 16711680) (bytes-u32 65280) (bytes-u32 255)))
-           (bgr24-td (hex "0000ff00ff000000ff00000302010000"))
-           (bgra (hex "0000ff6a00ff003bff00000903020100")))
-      (rasters-ok?
-        ((bmp/bmp-decode (bitmap 2 1 16 0 0 "" (bytes-u32 2063360))) 2 1 4 8 rb)
-        ((bmp/bmp-decode (bitmap 2 1 16 3 0 mask (bytes-u32 2095104))) 2 1 4 8 rb)
-        ((bmp/bmp-decode (bitmap 1 1 32 6 0 amask (hex "77332211"))) 1 1 4 8 (hex "11223377"))
-        ((bmp/bmp-decode (bitmap 2 -2 24 0 0 "" bgr24-td)) 2 2 4 8 opaque)
-        ((bmp/bmp-decode (bitmap 2 -2 32 0 0 "" bgra)) 2 2 4 8 src)
-        ((bmp/bmp-decode (ok (bmp/bmp-encode im))) 2 2 4 8 opaque)
-        ((bmp/bmp-decode (ok (bmp/bmp-encode-opts im t lim))) 2 2 4 8 src))))
+  (def bmp-direct () -> bool (bm/bmp-direct))
 
   ;; Frames raw LZW bytes into GIF sub-blocks prefixed with min-bits.
-  (def gif-lzw-blocks ((indices u8-vec) (min-bits i64)) -> str
-    (let* ((raw (lzw/lzw-encode indices min-bits)) (n (len raw)))
-      (cat (bytes-byte min-bits) (bytes-byte n) raw (bytes-byte 0))))
+  (def gif-lzw-blocks ((indices u8-vec) (min-bits i64)) -> str (gd/gif-lzw-blocks indices min-bits))
 
   ;; Builds a GIF89a logical screen header with global color table gct.
-  (def gif-hdr ((w i64) (h i64) (flags i64) (gct str)) -> str
-    (cat "GIF89a" (u16 w) (u16 h) (bytes-byte flags) (bytes-byte 0) (bytes-byte 0) gct))
+  (def gif-hdr ((w i64) (h i64) (flags i64) (gct str)) -> str (gd/gif-hdr w h flags gct))
 
   ;; Builds a GIF GCE block with explicit delay (cs), disposal method disp, and transparent index (<0 = opaque).
-  (def mk-gce-d ((disp i64) (trans i64) (delay i64)) -> str
-    (cat "!" (bytes-byte 249) (bytes-byte 4)
-         (bytes-byte (fxor (fxshl disp 2) (if (fx>= trans 0) 1 0)))
-         (u16 delay) (bytes-byte (if (fx>= trans 0) trans 0)) (bytes-byte 0)))
-
-  ;; Builds a GIF GCE block with default 5-cs delay for disposal method disp and transparent index (<0 = opaque).
-  (def- mk-gce ((disp i64) (trans i64)) -> str (mk-gce-d disp trans 5))
+  (def mk-gce-d ((disp i64) (trans i64) (delay i64)) -> str (gd/mk-gce-d disp trans delay))
 
   ;; Builds a GIF image descriptor block with flags and pre-encoded body (optional LCT + LZW sub-blocks).
-  (def gif-img ((x i64) (y i64) (w i64) (h i64) (flags i64) (body str)) -> str
-    (cat "," (u16 x) (u16 y) (u16 w) (u16 h) (bytes-byte flags) body))
+  (def gif-img ((x i64) (y i64) (w i64) (h i64) (flags i64) (body str)) -> str (gd/gif-img x y w h flags body))
 
   ;; Builds a GCE + unflagged GIF image descriptor with 2-bit LZW indices.
-  (def gif-frame ((disp i64) (trans i64) (x i64) (y i64) (w i64) (h i64) (idx (list i64))) -> str
-    (cat (mk-gce disp trans) (gif-img x y w h 0 (gif-lzw-blocks (u8-vec-from-list idx) 2))))
+  (def gif-frame ((disp i64) (trans i64) (x i64) (y i64) (w i64) (h i64) (idx (list i64))) -> str (gd/gif-frame disp trans x y w h idx))
 
   ;; Tests 4-pass GIF interlacing on both a multi-pass 3x10 image and a 3x1 single-row image.
-  (def gif-interlaced () -> bool
-    (let* ((pal (hex "000000ff000000ff000000ff"))
-           ;; Interlace row order for h=10: pass0=(0,8), pass1=(4), pass2=(2,6), pass3=(1,3,5,7,9).
-           (rows (list 0 8 4 2 6 1 3 5 7 9))
-           (idx (u8-vec-from-list
-                  (list 0 1 2  0 1 2  0 1 2  2 1 0  2 1 0  1 1 1  3 3 3  1 2 3  3 2 1  2 2 2)))
-           (raw10 (cat (gif-hdr 3 10 129 pal) (gif-img 0 0 3 10 64 (gif-lzw-blocks idx 2)) ";"))
-           (raw1 (cat (gif-hdr 3 1 129 pal) (gif-img 0 0 3 1 64 (gif-lzw-blocks (u8-vec-from-list (list 1 2 3)) 2)) ";")))
-      (when-ok (im (gif/gif-decode raw10))
-        (and (fx= (len rows) 10)
-             ;; Row 0 = (0,1,2) -> black, red, green; Row 1 = (1,1,1) -> red; Row 4 = (0,1,2); Row 9 = (2,2,2) -> green
-             (samples-ok? (im 1 0 0 255) (im 0 1 0 255) (im 0 3 2 255) (im 2 4 1 255)
-                          (im 0 6 1 255) (im 1 8 0 255) (im 2 9 1 255))
-             (raster? (gif/gif-decode raw1) 3 1 4 8 (hex "ff0000ff00ff00ff0000ffff"))))))
+  (def gif-interlaced () -> bool (gd/gif-interlaced))
 
   ;; Tests all 4 GIF disposal methods (0, 1, 2, 3), transparency, sub-rectangles and local palettes.
-  (def gif-disposals () -> bool
-    (let* ((gct (hex "000000ff000000ff000000ff"))
-           (lct (hex "000000ffff0000ffff000000"))
-           (hdr (gif-hdr 2 2 129 gct))
-           ;; Frame 0 (disp=1 keep): fill 2x2 with red (idx 1)
-           (f0 (gif-frame 1 -1 0 0 2 2 (list 1 1 1 1)))
-           ;; Frame 1 (disp=3 restore-to-prev): paint (1,0) green (idx 2), transparent at (0,0)
-           (f1 (gif-frame 3 0 0 0 2 1 (list 0 2)))
-           ;; Frame 2 (disp=2 restore-to-bg=black): paint (0,1) yellow via LCT (idx 1); (1,0) must be back to red!
-           (f2 (cat (mk-gce 2 -1) (gif-img 0 1 1 1 129 (cat lct (gif-lzw-blocks (u8-vec-from-list (list 1)) 2)))))
-           ;; Frame 3 (disp=3 after disp=2!): paint (1,1) blue (idx 3); (0,1) must be cleared to bg black BEFORE f3!
-           (f3 (gif-frame 3 -1 1 1 1 1 (list 3)))
-           ;; Frame 4 (disp=0): paint (0,0) green (idx 2); f3's disp=3 must restore both (1,1) to red AND keep (0,1) black!
-           (f4 (gif-frame 0 -1 0 0 1 1 (list 2)))
-           (fs (gif/gifanimation-frames (ok (gif/gif-decode-frames (cat hdr f0 f1 f2 f3 f4 ";")))))
-           (i0 (gif/gifframe-image (nth 0 fs))) (i1 (gif/gifframe-image (nth 1 fs)))
-           (i2 (gif/gifframe-image (nth 2 fs))) (i3 (gif/gifframe-image (nth 3 fs)))
-           (i4 (gif/gifframe-image (nth 4 fs))))
-      (and (fx= (len fs) 5)
-           (samples-ok?
-             (i0 1 0 0 255)
-             (i1 0 0 0 255) (i1 1 0 1 255)
-             (i2 1 0 0 255) (i2 1 0 1 0) (i2 0 1 0 255) (i2 0 1 1 255)
-             (i3 0 1 0 0) (i3 0 1 1 0) (i3 1 1 2 255)
-             (i4 0 0 1 255) (i4 0 1 0 0) (i4 1 1 0 255) (i4 1 1 2 0)))))
+  (def gif-disposals () -> bool (gd/gif-disposals))
 
   ;; Makes a reproducible multicolor animation, with exactly one changed pixel in the second frame.
-  (def gif-delta-source ((offset i64)) -> img/Image
-    (let* ((a (bytes-u32 4278190335)) (b (bytes-u32 4278255360))
-           (base (cat a b a b a b a b a b a b))
-           (p (fxshl offset 2)))
-      (rgba 4 3 (if (fx< offset 0) base (cat (sub base 0 p) a (sub base (fx+ p 4) 48))))))
+  (def gif-delta-source ((offset i64)) -> img/Image (ga/gif-delta-source offset))
 
   ;; Exercises GIF encoding, exact one-pixel deltas and the user-visible animation metadata.
-  (def gif-delta () -> bool
-    (let* ((a (gif-delta-source -1)) (b (gif-delta-source 9))
-           (raw (ok (gif/gif-encode-anim (list a b b) (list 7 11 13) 5)))
-           (anim (ok (gif/gif-decode-frames raw))) (frames (gif/gifanimation-frames anim))
-           (x (car (cdr frames))) (next (car (cdr (cdr frames)))))
-      (and (fx= (len frames) 3) (fx= (gif/gifanimation-loop-count anim) 5)
-           (fx= (gif/gifframe-delay x) 11) (fx= (gif/gifframe-disposal x) 1)
-           (fx= (gif/gifframe-left x) 1) (fx= (gif/gifframe-top x) 2)
-           (fx= (gif/gifframe-width x) 1) (fx= (gif/gifframe-height x) 1)
-           (img/image-equal? a (gif/gifframe-image (car frames)))
-           (img/image-equal? b (gif/gifframe-image x)) (img/image-equal? b (gif/gifframe-image next))
-           (img/image-equal? a (ok (gif/gif-decode (cat "GIF87a" (sub raw 6 (len raw)))))))))
+  (def gif-delta () -> bool (ga/gif-delta))
 
   ;; Tests transparent frame replacement and the deterministic Floyd-Steinberg path.
-  (def gif-transparent () -> bool
-    (let* ((a (rgba 3 1 (hex "ff0000ff0000000000ff00ff")))
-           (b (rgba 3 1 (hex "000000000000ffff00000000")))
-           (raw (ok (gif/gif-encode-anim-opts (list a b) (list 1 2) 0 t (c/codec-default-limits))))
-           (frames (gif/gifanimation-frames (ok (gif/gif-decode-frames raw)))))
-      (and (fx= (gif/gifframe-disposal (car frames)) 2)
-           (img/image-equal? a (gif/gifframe-image (car frames)))
-           (img/image-equal? b (gif/gifframe-image (car (cdr frames)))))))
+  (def gif-transparent () -> bool (ga/gif-transparent))
 
   ;; Appends each composited frame's SHA-256 digest; the final hash checks order as well as every byte.
-  (def add-gif-frame ((acc str) (frame gif/GifFrame)) -> str
-    (cat acc (sha256 (c/u8-string (img/image-bytes (gif/gifframe-image frame))))))
-
-  ;; Frames an arbitrary-length raw LZW payload into <=255-byte GIF sub-blocks terminated by a 0-length block.
-  (def- gif-subblocks ((raw str) (p i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= p n)
-      (strbuf-to-str (strbuf-push-byte! sb 0))
-      (let ((k (if (fx< (fx- n p) 255) (fx- n p) 255)))
-        (gif-subblocks raw (fx+ p k) n (strbuf-push-slice! (strbuf-push-byte! sb k) raw p (fx+ p k))))))
+  (def add-gif-frame ((acc str) (frame gif/GifFrame)) -> str (ga/add-gif-frame acc frame))
 
   ;; Encodes indices into min-bits-prefixed GIF LZW sub-blocks (supports >255-byte multi-subblock streams).
-  (def gif-lzw-subblocks ((indices u8-vec) (min-bits i64)) -> str
-    (let ((raw (lzw/lzw-encode indices min-bits)))
-      (cat (bytes-byte min-bits) (gif-subblocks raw 0 (len raw) (strbuf-new (fx+ (len raw) 16))))))
+  (def gif-lzw-subblocks ((indices u8-vec) (min-bits i64)) -> str (gs/gif-lzw-subblocks indices min-bits))
 
   ;; Repeats string s k times in O(1) stack via affine strbuf.
-  (def rep-str ((s str) (k i64) (sb !strbuf)) -> str
-    (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s)))))
+  (def rep-str ((s str) (k i64) (sb !strbuf)) -> str (gs/rep-str s k sb)))
