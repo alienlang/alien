@@ -1075,19 +1075,16 @@
                 (qr-col-loop atr (vec-set v-cols j v1) (vec-set r-cols j (f64-vec-set rcol0 j rjj))
                   (f64-vec-set taus j tau) (fx+ j 1) m n k))))))))
 
-  ;; Runs internal column Householder QR on validated matrix a.
+  ;; Runs internal column Householder QR on a, which qr-solve already validated (its rescaled copy stays within 2).
   (def- qr-raw ((a lc/Matrix)) -> (res/Result QrRaw str)
-    (match (lc/mat-validate a)
-      ((res/Err msg) (res/Err msg))
-      ((res/Ok _tot)
-       (let* ((m (lc/matrix-rows a))
-              (n (lc/matrix-cols a))
-              (k (if (fx< m n) m n)))
-         (if (fx= k 0)
-           (res/Ok (make-qrraw m n 0 (vec) (f64-vec-make 0 0.0) (vec)))
-           (let ((atr (lc/transpose-flat (lc/matrix-data a) m n))
-                 (z0 (empty-f64v)))
-             (qr-col-loop atr (vec-make k z0) (vec-make n z0) (f64-vec-make k 0.0) 0 m n k)))))))
+    (let* ((m (lc/matrix-rows a))
+           (n (lc/matrix-cols a))
+           (k (if (fx< m n) m n)))
+      (if (fx= k 0)
+        (res/Ok (make-qrraw m n 0 (vec) (f64-vec-make 0 0.0) (vec)))
+        (let ((atr (lc/transpose-flat (lc/matrix-data a) m n))
+              (z0 (empty-f64v)))
+          (qr-col-loop atr (vec-make k z0) (vec-make n z0) (f64-vec-make k 0.0) 0 m n k)))))
 
   ;; Copies rh rows between a flat panel at [base-r, cs) and a stride-264 tile (pack-p picks the direction).
   (def- wy-strip ((src &f64-vec) (dst !f64-vec) (r i64) (rh i64) (base-r i64) (cs i64) (jw i64)
@@ -1753,21 +1750,22 @@
     (if (fx>= i n) d
       (jacobi-rot a b (f64-vec-set d i (f64-fma k (f64-vec-ref b i) (f64* c (f64-vec-ref a i)))) (fx+ i 1) n c k)))
 
-  ;; Pure self-tail-recursive one-sided Jacobi SVD sweep loop (q < 0 starts column p; O(1) Wasm32 stack).
+  ;; Pure self-tail-recursive one-sided Jacobi SVD sweep loop (q < 0 starts column p; O(1) Wasm32 stack); V columns
+  ;; rotate over vn lanes (n, or 0 with empty V for singular values only, as V never feeds back into W or the sweep).
   (def- jacobi-loop ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
                      (wp f64-vec) (app f64) (p i64) (q i64) (m i64) (n i64)
-                     (rot bool) (sw i64) (max-sw i64)) -> SvdResult
+                     (rot bool) (sw i64) (max-sw i64) (vn i64)) -> SvdResult
     (cond
       ((fx< q 0)
        (if (fx>= p (fx- n 1))
          (if (or (not rot) (fx>= (fx+ sw 1) max-sw))
            (let (((s !f64-vec) (svd-exact-norms w-cols norms 0 n nil)))
              (sort-svd-cols s w-cols v-cols 0 m n))
-           (jacobi-loop w-cols v-cols norms wp 0.0 0 -1 m n nil (fx+ sw 1) max-sw))
+           (jacobi-loop w-cols v-cols norms wp 0.0 0 -1 m n nil (fx+ sw 1) max-sw vn))
          (let* ((wp0 (vec-ref w-cols p)) (app0 (f64-vec-ref norms p)))
-           (jacobi-loop w-cols v-cols norms wp0 app0 p (fx+ p 1) m n rot sw max-sw))))
+           (jacobi-loop w-cols v-cols norms wp0 app0 p (fx+ p 1) m n rot sw max-sw vn))))
       ((fx>= q n)
-       (jacobi-loop w-cols v-cols norms wp app (fx+ p 1) -1 m n rot sw max-sw))
+       (jacobi-loop w-cols v-cols norms wp app (fx+ p 1) -1 m n rot sw max-sw vn))
       (t
        (let* ((wq (vec-ref w-cols q))
               (aqq (f64-vec-ref norms q))
@@ -1785,7 +1783,7 @@
                           (jacobi-scaled-t wp wq m)))))
                   (jacobi-scaled-t wp wq m))))
          (if (or (not (lc/f64-finite-p tval)) (f64= tval 0.0))
-           (jacobi-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
+           (jacobi-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw vn)
            (let* ((c (f64/ 1.0 (lc/f64-hypot 1.0 tval)))
                   (s (f64* c tval))
                   (ns (f64- 0.0 s))
@@ -1794,12 +1792,12 @@
                   (npp (f64-vec-dot nwp nwp))
                   (nqq (f64-vec-dot nwq nwq))
                   (vp (vec-ref v-cols p)) (vq (vec-ref v-cols q))
-                  (nvp (jacobi-rot vp vq (f64-vec-make n 0.0) 0 n c ns))
-                  (nvq (jacobi-rot vq vp (f64-vec-make n 0.0) 0 n c s)))
+                  (nvp (jacobi-rot vp vq (f64-vec-make vn 0.0) 0 vn c ns))
+                  (nvq (jacobi-rot vq vp (f64-vec-make vn 0.0) 0 vn c s)))
              (jacobi-loop (vec-set (vec-set w-cols p nwp) q nwq)
                           (vec-set (vec-set v-cols p nvp) q nvq)
                           (f64-vec-set (f64-vec-set norms p npp) q nqq)
-                          nwp npp p (fx+ q 1) m n t sw max-sw)))))))
+                          nwp npp p (fx+ q 1) m n t sw max-sw vn)))))))
 
   ;; Fills dst[j] with ||W_j||_2^2 (sq-p, the exact Jacobi cache) or ||W_j||_2 (final singular values).
   (def- svd-exact-norms ((w-cols (&vec f64-vec)) (dst !f64-vec) (j i64) (n i64) (sq-p bool)) -> !f64-vec
@@ -1807,14 +1805,18 @@
       (let ((wj (vec-ref w-cols j)))
         (svd-exact-norms w-cols (f64-vec-set dst j (if sq-p (f64-vec-dot wj wj) (col-norm2 wj))) (fx+ j 1) n sq-p))))
 
-  ;; Selection-sorts affine (s, w-cols, v-cols) descending in place, then builds U and Vt.
+  ;; Selection-sorts affine (s, w-cols, v-cols) descending in place, then builds U and Vt (empty 0 x 0 when the V
+  ;; columns are empty, i.e. singular values only).
   (def- sort-svd-cols ((s !f64-vec) (w-cols (!vec f64-vec)) (v-cols (!vec f64-vec))
                        (i i64) (m i64) (n i64)) -> SvdResult
     (if (fx>= i (fx- n 1))
-      (let* ((smax (f64-vec-ref s 0))
-             (stol (if (f64> smax 0.0) (f64* 1.0e-15 smax) 0.0))
-             (u-cols (svd-build-u-cols w-cols s (vec-make n (empty-f64v)) 0 m n stol)))
-        (make-svdresult (lc/cols-to-mat u-cols m n) s (lc/rows-to-mat v-cols n n)))
+      (let ((v0 (vec-ref v-cols 0)))
+        (if (fx= (f64-vec-len v0) 0)
+          (let ((z (lc/make-matrix 0 0 v0))) (make-svdresult z s z))
+          (let* ((smax (f64-vec-ref s 0))
+                 (stol (if (f64> smax 0.0) (f64* 1.0e-15 smax) 0.0))
+                 (u-cols (svd-build-u-cols w-cols s (vec-make n (empty-f64v)) 0 m n stol)))
+            (make-svdresult (lc/cols-to-mat u-cols m n) s (lc/rows-to-mat v-cols n n)))))
       (let ((k (find-extreme-idx s (fx+ i 1) n i (f64-vec-ref s i))))
         (if (fx= k i)
           (sort-svd-cols s w-cols v-cols (fx+ i 1) m n)
@@ -1876,46 +1878,51 @@
                    (t (find-ortho-basis u-cols j 0 m)))))
         (svd-build-u-cols w-cols s (vec-set u-cols j uj) (fx+ j 1) m n s-tol))))
 
-  ;; Runs affine AVX2 one-sided Jacobi SVD on validated matrix a with m >= n >= 1.
-  (def- svd-tall-core ((a lc/Matrix)) -> SvdResult
+  ;; Runs affine AVX2 one-sided Jacobi SVD on validated matrix a with m >= n >= 1 (singular values only when vn = 0).
+  (def- svd-tall-core ((a lc/Matrix) (vn i64)) -> SvdResult
     (let* ((m (lc/matrix-rows a))
            (n (lc/matrix-cols a))
            (tr (lc/transpose-flat (lc/matrix-data a) m n))
            (z0 (empty-f64v))
            ((w0 (!vec f64-vec)) (pack-affine-rows tr (vec-make n z0) 0 n m))
-           ((v0 (!vec f64-vec)) (make-eye-cols 0 n (vec-make n z0)))
+           ((v0 (!vec f64-vec)) (make-eye-cols 0 vn (vec-make n z0)))
            ((norms0 !f64-vec) (svd-exact-norms w0 (f64-vec-make n 0.0) 0 n t)))
       (if (fx<= n 1)
         (let (((s !f64-vec) (svd-exact-norms w0 norms0 0 n nil)))
           (sort-svd-cols s w0 v0 0 m n))
-        (jacobi-loop w0 v0 norms0 z0 0.0 0 -1 m n nil 0 60))))
+        (jacobi-loop w0 v0 norms0 z0 0.0 0 -1 m n nil 0 60 vn))))
 
-  ;; Computes thin SVD of a tall matrix (m >= n >= 1), using QR pre-reduction when m > 2*n.
-  (def- svd-ge ((a lc/Matrix)) -> (res/Result SvdResult str)
-    (let ((m (lc/matrix-rows a))
-          (n (lc/matrix-cols a)))
+  ;; Computes thin SVD of a tall matrix (m >= n >= 1), using QR pre-reduction when m > 2*n (so skips forming Q * U).
+  (def- svd-ge ((a lc/Matrix) (so bool)) -> (res/Result SvdResult str)
+    (let* ((m (lc/matrix-rows a))
+           (n (lc/matrix-cols a))
+           (vn (if so 0 n)))
       (if (fx> m (fxshl n 1))
         (match (qr-unscaled a)
           ((res/Err msg) (res/Err msg))
           ((res/Ok qrf)
-           (let ((rsvd (svd-tall-core (qrfactor-r qrf))))
-             (match (lc/mat-mul (qrfactor-q qrf) (svdresult-u rsvd))
-               ((res/Err msg) (res/Err msg))
-               ((res/Ok ufull) (res/Ok (make-svdresult ufull (svdresult-s rsvd) (svdresult-vt rsvd))))))))
-        (res/Ok (svd-tall-core a)))))
+           (let ((rsvd (svd-tall-core (qrfactor-r qrf) vn)))
+             (if so (res/Ok rsvd)
+               (match (lc/mat-mul (qrfactor-q qrf) (svdresult-u rsvd))
+                 ((res/Err msg) (res/Err msg))
+                 ((res/Ok ufull) (res/Ok (make-svdresult ufull (svdresult-s rsvd) (svdresult-vt rsvd)))))))))
+        (res/Ok (svd-tall-core a vn)))))
 
-  ;; Runs thin SVD on a validated matrix after exact power-of-two prescaling into [1, 2), returning #(svd inv1 inv2).
-  (def- svd-scaled-core ((a lc/Matrix)) -> (res/Result (tuple SvdResult f64 f64) str)
+  ;; Transposes a matrix known to be finite (the prescaled input, or a U / Vt factor) without re-validating it.
+  (def- trm ((a lc/Matrix)) -> lc/Matrix
+    (lc/make-matrix (lc/matrix-cols a) (lc/matrix-rows a) (lc/transpose-flat (lc/matrix-data a) (lc/matrix-rows a) (lc/matrix-cols a))))
+
+  ;; Runs thin SVD on a validated matrix after exact power-of-two prescaling into [1, 2), returning #(svd inv1 inv2);
+  ;; so returns only the (bit-identical) singular values, with empty 0 x 0 U and Vt.
+  (def- svd-scaled-core ((a lc/Matrix) (so bool)) -> (res/Result (tuple SvdResult f64 f64) str)
     (match (lc/mat-validate a)
       ((res/Err msg) (res/Err msg))
       ((res/Ok tot)
        (let ((m (lc/matrix-rows a))
              (n (lc/matrix-cols a)))
          (if (or (fx= m 0) (fx= n 0))
-           (res/Ok (vec (make-svdresult
-                          (lc/make-matrix m 0 (f64-vec-make 0 0.0))
-                          (f64-vec-make 0 0.0)
-                          (lc/make-matrix 0 n (f64-vec-make 0 0.0)))
+           (res/Ok (vec (make-svdresult (lc/make-matrix m 0 (f64-vec-make 0 0.0)) (f64-vec-make 0 0.0)
+                                        (lc/make-matrix 0 n (f64-vec-make 0 0.0)))
                         1.0 1.0))
            (let* ((ad (lc/matrix-data a))
                   (amax (lc/vec-max-abs ad 0 tot 0.0))
@@ -1924,26 +1931,18 @@
                         a
                         (lc/make-matrix m n (lc/scale-f64-vec-2step ad (at sf 0) (at sf 1))))))
              (if (fx>= m n)
-               (match (svd-ge as)
+               (match (svd-ge as so)
                  ((res/Err msg) (res/Err msg))
                  ((res/Ok sv) (res/Ok (vec sv (at sf 2) (at sf 3)))))
-               (match (lc/mat-transpose as)
+               (match (svd-ge (trm as) so)
                  ((res/Err msg) (res/Err msg))
-                 ((res/Ok atr)
-                  (match (svd-ge atr)
-                    ((res/Err msg) (res/Err msg))
-                    ((res/Ok tsvd)
-                     (match (lc/mat-transpose (svdresult-vt tsvd))
-                       ((res/Err msg) (res/Err msg))
-                       ((res/Ok u)
-                        (match (lc/mat-transpose (svdresult-u tsvd))
-                          ((res/Err msg) (res/Err msg))
-                          ((res/Ok vt)
-                           (res/Ok (vec (make-svdresult u (svdresult-s tsvd) vt) (at sf 2) (at sf 3))))))))))))))))))
+                 ((res/Ok tsvd)
+                  (res/Ok (vec (make-svdresult (trm (svdresult-vt tsvd)) (svdresult-s tsvd) (trm (svdresult-u tsvd)))
+                               (at sf 2) (at sf 3))))))))))))
 
   ;; Computes thin SVD A = U * diag(s) * Vt for any finite m x n matrix across the full IEEE-754 scale range.
   (def svd ((a lc/Matrix)) -> (res/Result SvdResult str)
-    (match (svd-scaled-core a)
+    (match (svd-scaled-core a nil)
       ((res/Err msg) (res/Err msg))
       ((res/Ok tup)
        (let* ((sv (at tup 0))
@@ -1971,22 +1970,21 @@
 
   ;; Computes numerical matrix rank with NumPy default threshold max(m, n) * eps * s_max (scale-invariant).
   (def mat-rank ((a lc/Matrix)) -> (res/Result i64 str)
-    (match (svd-scaled-core a)
+    (match (svd-scaled-core a t)
       ((res/Err msg) (res/Err msg))
       ((res/Ok tup)
        (let* ((s (svdresult-s (at tup 0)))
               (k (f64-vec-len s)))
          (if (fx= k 0)
            (res/Ok 0)
-           (let* ((m (lc/matrix-rows a))
-                  (n (lc/matrix-cols a))
+           (let* ((m (lc/matrix-rows a)) (n (lc/matrix-cols a))
                   (mx (if (fx> m n) m n))
                   (tol (f64* (f64* (f64 mx) (lc/mat-eps)) (f64-vec-ref s 0))))
              (res/Ok (count-gt-loop s tol 0 k 0))))))))
 
   ;; Computes 2-norm condition number s_max / s_min via scale-invariant SVD (+inf if singular; Err on empty matrix).
   (def mat-cond ((a lc/Matrix)) -> (res/Result f64 str)
-    (match (svd-scaled-core a)
+    (match (svd-scaled-core a t)
       ((res/Err msg) (res/Err msg))
       ((res/Ok tup)
        (let* ((s (svdresult-s (at tup 0)))
@@ -1995,6 +1993,4 @@
            (res/Err "linalg: condition number undefined for empty matrix")
            (let ((smax (f64-vec-ref s 0))
                  (smin (f64-vec-ref s (fx- k 1))))
-             (if (f64= smin 0.0)
-               (res/Ok (f64/ 1.0 0.0))
-               (res/Ok (f64/ smax smin))))))))))
+             (res/Ok (if (f64= smin 0.0) (f64/ 1.0 0.0) (f64/ smax smin))))))))))

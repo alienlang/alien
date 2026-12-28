@@ -719,7 +719,7 @@
     (match (validate-real-vec b)
       ((res/Err msg) (res/Err msg))
       ((res/Ok nb)
-       (convolve a (rev-f64-loop b (f64-vec-scale b 0.0) 0 nb)))))
+       (convolve a (rev-f64-loop b (f64-vec-make nb 0.0) 0 nb)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Window Functions (Hann, Hamming, Blackman, Kaiser) and STFT
