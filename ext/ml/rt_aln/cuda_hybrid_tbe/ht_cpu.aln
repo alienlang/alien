@@ -1,0 +1,84 @@
+;;; Scalar binary32 equivalent of the C CPU kernels, also usable for mock HBM.
+(module ht_cpu
+  (import ht_abi :as a)
+  (import ht_cache :as c)
+  (export adagrad row-f32 forward backward)
+
+  ;; Decode one weight without touching the row padding or accumulator.
+  (def row-f32 ((row str) (d i64) (half bool)) -> f64
+    (if half (f32-bits->f64 (fxshl (bytes-u16-at row (fx* d 2)) 16))
+      (f32-bits->f64 (bytes-u32-at row (fx* d 4)))))
+
+  ;; Sum squares in feature order and detect all signed-zero gradients without sqrt.
+  (def- squares ((g f64-vec) (i i64) (sum f64) (active bool)) -> (pair f64 bool)
+    (if (= i (len g)) (cons sum active)
+      (let ((x (f64-vec-ref g i)))
+        (squares g (fx+ i 1) (a/f32 (f64+ sum (a/f32 (f64* x x)))) (or active (not (f64= x 0.0)))))))
+
+  ;; Inactive lanes preserve their original bits, even for a signaling NaN weight.
+  (def- update ((row str) (g f64-vec) (width i64) (lr f64) (den f64) (step f64) (fast bool) (i i64)
+                (tail (list str))) -> str
+    (if (< i 0) (bytes-concat tail)
+      (let* ((x (f64-vec-ref g i)) (p (fx* i width))
+             (part (if (f64= x 0.0) (sub row p (fx+ p width))
+                     (let* ((delta (if fast (a/f32 (f64* x step)) (a/f32 (f64* lr (a/f32 (f64/ x den))))))
+                            (v (f64->f32-bits (f64- (row-f32 row i (= width 2)) delta))))
+                       (if (= width 2) (sub (bytes-u32 (a/bf16-bits v)) 0 2) (bytes-u32 v))))))
+        (update row g width lr den step fast (fx- i 1) (cons part tail)))))
+
+  ;; One accumulator per row, initialized from backing, with mean square over the features.
+  (def adagrad ((cfg a/Config) (row str) (g f64-vec) (lr f64) (eps f64)) -> str
+    (let* ((dim (a/Config-dim cfg)) (p (fx- (a/Config-stride cfg) 4)) (ss (squares g 0 0.0 nil))
+           (acc (a/f32 (f64+ (f32-bits->f64 (bytes-u32-at row p))
+                         (a/f32 (f64* (car ss) (a/f32 (f64/ 1.0 (f64 dim))))))))
+           (last (bytes-u32 (f64->f32-bits acc))))
+      (if (not (cdr ss)) (cat (sub row 0 p) last)
+        (let* ((den (a/f32 (f64+ (a/f32 (f64sqrt acc)) eps)))
+               (step (a/f32 (f64/ lr den))) (b (fxand (f64->f32-bits step) 2147483647))
+               (fast (and (> b 0) (< b 2139095040))))
+          (update row g (if (a/Config-half cfg) 2 4) lr den step fast (fx- dim 1)
+            (list (sub row (a/Config-weight cfg) p) last))))))
+
+  ;; Forward uses remapped slots and preserves summation order even with duplicates.
+  (def- feature ((cfg a/Config) (cache c/Cache) (work str) (base i64) (j i64) (end i64) (d i64) (val f64)) -> f64
+    (if (= j end) val
+      (let* ((slot (bytes-u32-at work (fx+ base (fx* j 4))))
+             (row (c/Slot-data (pvec-ref (c/Cache-slots cache) slot))))
+        (feature cfg cache work base (fx+ j 1) end d (a/f32 (f64+ val (row-f32 row d (a/Config-half cfg))))))))
+  (def- features ((cfg a/Config) (cache c/Cache) (work str) (base i64) (start i64) (end i64)
+                  (inv f64) (d i64) (out (list str))) -> (list str)
+    (if (< d 0) out
+      (let* ((sum (feature cfg cache work base start end d 0.0))
+             (v (if (f64= inv 1.0) sum (f64* sum inv))))
+        (features cfg cache work base start end inv (fx- d 1) (cons (bytes-u32 (f64->f32-bits v)) out)))))
+  (def- bags ((cfg a/Config) (cache c/Cache) (work str) (base i64) (mean bool) (i i64) (out (list str))) -> str
+    (if (< i 0) (bytes-concat out)
+      (let* ((start (bytes-u32-at work (fx* i 4))) (end (bytes-u32-at work (fx* (fx+ i 1) 4)))
+             (n (fx- end start)) (inv (if (and mean (> n 1)) (a/f32 (f64/ 1.0 (f64 n))) 1.0)))
+        (bags cfg cache work base mean (fx- i 1) (features cfg cache work base start end inv (fx- (a/Config-dim cfg) 1) out)))))
+  (def forward ((cfg a/Config) (cache c/Cache) (work str) (n i64) (mean bool)) -> str
+    (bags cfg cache work (fx* (fx+ n 1) 4) mean (fx- n 1) nil))
+
+  ;; Each row follows its occurrence chain in ascending CSR order.
+  (def- grad-feature ((work str) (grad str) (idx i64) (links i64) (dim i64) (d i64) (mean bool) (sum f64)) -> f64
+    (if (= idx 4294967295) sum
+      (let* ((p (fx+ links (fx* idx 8))) (bag (bytes-u32-at work p))
+             (g (f32-bits->f64 (bytes-u32-at grad (fx* (fx+ (fx* bag dim) d) 4))))
+             (l (if mean (fx- (bytes-u32-at work (fx* (fx+ bag 1) 4)) (bytes-u32-at work (fx* bag 4))) 1))
+             (v (if (= l 1) g (a/f32 (f64* g (a/f32 (f64/ 1.0 (f64 l))))))))
+        (grad-feature work grad (bytes-u32-at work (fx+ p 4)) links dim d mean (a/f32 (f64+ sum v))))))
+  (def- grad-row ((work str) (grad str) (idx i64) (links i64) (dim i64) (d i64) (mean bool) (out !f64-vec)) -> f64-vec
+    (if (= d dim) out
+      (grad-row work grad idx links dim (fx+ d 1) mean
+        (f64-vec-set out d (grad-feature work grad idx links dim d mean 0.0)))))
+  (def- updates ((cfg a/Config) (cache c/Cache) (work str) (grad str) (beg i64) (end i64) (mean bool)
+                 (lr f64) (eps f64)) -> c/Cache
+    (if (= beg end) cache
+      (let* ((slot (bytes-u32-at work beg)) (head (bytes-u32-at work (fx+ beg 4))) (dim (a/Config-dim cfg))
+             (row (c/Slot-data (pvec-ref (c/Cache-slots cache) slot)))
+             (g (grad-row work grad head end dim 0 mean (f64-vec-make dim 0.0))))
+        (updates cfg (c/set-row cache slot t (adagrad cfg row g lr eps)) work grad (fx+ beg 8) end mean lr eps))))
+  (def backward ((cfg a/Config) (cache c/Cache) (work str) (grad str) (bags i64) (used i64) (mean bool)
+                 (lr f64) (eps f64)) -> c/Cache
+    (let ((off (fx* (fx+ bags 1) 4)))
+      (updates cfg cache work grad off (fx+ off (fx* used 8)) mean lr eps))))

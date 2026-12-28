@@ -1,0 +1,722 @@
+;;; Hybrid TBE host runtime. An operation returns both its wire reply and the
+;;; successor runtime, including on error. Always retain the successor.
+(module ht_runtime
+  (import ht_abi :as a)
+  (import ht_cache :as c)
+  (import ht_cpu :as cpu)
+  (import ht_io :as io)
+  (import str :as str)
+  (export Runtime runtime-new runtime-dispatch runtime-teardown register-tensor tensor-at drop-tensor
+          runtime-stream runtime-deadline runtime-invalidate Runtime-state Runtime-driver Runtime-store
+          Runtime-with-driver Runtime-with-store State-poison State-launches State-tables
+          Tensor make-Tensor Tensor-type Tensor-count Tensor-address Tensor-data Tensor-ro Tensor-mapped Tensor-pool
+          Tensor-with-data Group make-Group register-group register-event)
+
+  ;; Borrowed tensor registry entries never transfer ownership to the cache.
+  (struct Tensor (type sym) (count i64) (address int) (data str) (gpu bool) (ro bool) (mapped bool) (pool bool) (own bool))
+  (struct Buffer (host int) (device int) (size i64))
+  (struct Table (cfg a/Config) (weights io/File) (acc any) (cache c/Cache)
+                (device int) (stage Buffer) (ready int) (pending bool))
+  (struct Group (world i64) (rank i64) (comm int) (deadline i64))
+  (struct State (gpu bool) (seed i64) (serial i64) (tables (map i64 Table))
+                (tensors (map i64 Tensor)) (next-tensor i64) (poison i64) (launches i64)
+                (stream int) (comm int) (transfer int) (index int) (producer int) (index-ready int)
+                (module int) (kernels (vec int)) (indices Buffer) (dense int) (deadline i64)
+                (groups (map i64 Group)) (events (map i64 any)) (aborted (map i64 bool)))
+  (struct (Runtime d s) (state State) (driver d) (store s))
+  (def- empty-buffer () -> Buffer (make-Buffer 0 0 0))
+  (def (runtime-new d s) ((driver d) (store s) (gpu bool) (seed i64) (stream int) (comm int)) -> (Runtime d s)
+    (make-Runtime (make-State gpu seed 0 (map) (map) 1152921504606846975 0 0 (a/addr stream) (a/addr comm)
+                    0 0 0 0 0 #() (empty-buffer) -1 0 (map) (map) (map)) driver store))
+
+  ;; Changing stream, or any foreign mutation, invalidates the reusable producer prefix.
+  (def (runtime-invalidate d s) ((r (Runtime d s))) -> (Runtime d s)
+    (Runtime-with-state r (State-with-dense (Runtime-state r) -1)))
+  (def (runtime-stream d s) ((r (Runtime d s)) (stream int)) -> (Runtime d s)
+    (Runtime-with-state r (State-with-stream (State-with-dense (Runtime-state r) -1) (a/addr stream))))
+  (def (runtime-deadline d s) ((r (Runtime d s)) (ms i64)) -> (Runtime d s)
+    (Runtime-with-state r (State-with-deadline (Runtime-state r) ms)))
+  (def (register-group d s) ((r (Runtime d s)) (id i64) (pg Group)) -> (Runtime d s)
+    (let* ((st (Runtime-state r)) (groups (State-with-groups st (map-put (State-groups st) id pg))))
+      (Runtime-with-state r (State-with-aborted groups (map-del (State-aborted st) id)))))
+  (def (register-event d s) ((r (Runtime d s)) (id i64) (e int) (recorded bool)) -> (Runtime d s)
+    (let ((st (Runtime-state r))) (Runtime-with-state r (State-with-events st (map-put (State-events st) id (cons e recorded))))))
+  (def- width ((dt sym)) -> i64
+    (case dt ((i64 f64) 8) ((i32 f32 u32) 4) ((bf16 f16) 2) (u8 1) (else 0)))
+  (def (tensor-at d s) ((r (Runtime d s)) (h any)) -> any
+    (if (a/handle? h) (get (State-tensors (Runtime-state r)) h) nil))
+  (def (register-tensor d s) ((r (Runtime d s)) (h i64) (slot Tensor)) -> (pair a/Reply (Runtime d s))
+    (let* ((n (* (Tensor-count slot) (width (Tensor-type slot)))) (st (Runtime-state r)))
+      (if (or (not (a/handle? h)) (map-has (State-tensors st) h) (< n 0) (> n 68719476736)
+              (<= (width (Tensor-type slot)) 0) (not (eq (Tensor-gpu slot) (State-gpu st)))
+              (if (Tensor-gpu slot) (and (or (> n 0) (not (= (Tensor-address slot) 0)))
+                                         (not (a/span? (Tensor-address slot) n)))
+                (not (= (len (Tensor-data slot)) n))))
+        (cons (a/err "ERR_INVALID_ARG" "invalid hybrid tensor slot") r)
+        (cons (a/ok h) (Runtime-with-state r (State-with-tensors (State-with-dense st -1)
+          (map-put (State-tensors st) h (Tensor-with-address (Tensor-with-own slot nil) (a/addr (Tensor-address slot))))))))))
+
+  ;; Every driver operation passes through this gate, including cleanup.
+  (def- (cuda-result d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (op sym) (argv (vec any)) (hazard bool) (retry-timeout bool) (msg str)) -> (pair a/Reply (Runtime d s)) !e
+    (let ((st (Runtime-state r)))
+      (if (not (= (State-poison st) 0))
+        (cons (a/err "ERR_SESSION_POISONED" "unsafe hybrid transfer state") r)
+        (let* ((p (io/cuda-call (Runtime-driver r) op argv)) (status (car p)) (rc (car status))
+               (next (Runtime-with-driver r (cdr p)))
+               (st2 (cond ((and retry-timeout (= rc -10001)) st)
+                          ((and (not (= rc 0)) (or hazard (io/fatal? rc))) (State-with-poison st rc))
+                          ((and (= rc 0) (eq op 'launch)) (State-with-launches st (fx+ (State-launches st) 1)))
+                          (t st))))
+          (cons (if (= rc 0) (a/ok (cdr status))
+                  (a/err (cond ((= rc -10001) "ERR_DIST_TIMEOUT") ((= rc -10002) "ERR_UNSUPPORTED")
+                           ((<= rc -12000) "ERR_DIST_NCCL") (t "ERR_CUDA"))
+                    (if (= rc -10001) msg (cat msg " failed: " (str rc)))))
+            (Runtime-with-state next st2))))))
+  ;; Only waits with an explicit recovery path can leave a timeout unlatched.
+  (defmacro cuda (r op argv hazard msg)
+    `(cuda-result ,r ,op ,argv ,hazard nil ,msg))
+  (def- (store d s !f :where (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (op sym) (argv (vec any))) -> (pair a/Reply (Runtime d s)) !f
+    (let ((p (io/store-call (Runtime-store r) op argv)))
+      (cons (car p) (Runtime-with-store r (cdr p)))))
+
+  ;; Thread I/O in order and preserve every failing call's successor.
+  (defmacro step (bindings &rest body)
+    (if (null bindings) `(progn ,@body)
+      (let* ((b (car bindings)) (v (car b)) (r (cadr b)) (e (nth 2 b)))
+        `(let* ((res# ,e) (,r (cdr res#)))
+           (if (a/good? (car res#)) (let ((,v (a/Reply-value (car res#)))) (step ,(cdr bindings) ,@body)) res#)))))
+  (def- (succeed d s) ((r (Runtime d s)) (v any)) -> (pair a/Reply (Runtime d s)) (cons (a/ok v) r))
+  (def- (fail d s) ((r (Runtime d s)) (code str) (msg str)) -> (pair a/Reply (Runtime d s)) (cons (a/err code msg) r))
+  (def- (save-table d s) ((r (Runtime d s)) (h i64) (table Table)) -> (Runtime d s)
+    (let ((st (Runtime-state r))) (Runtime-with-state r (State-with-tables st (map-put (State-tables st) h table)))))
+  (def- (save-tensor d s) ((r (Runtime d s)) (h i64) (slot Tensor)) -> (Runtime d s)
+    (let ((st (Runtime-state r))) (Runtime-with-state r (State-with-tensors st (map-put (State-tensors st) h slot)))))
+
+  ;; Discard only releases owned output tensors. Borrowed slots are removed without a driver call.
+  (def (drop-tensor d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (h i64)) -> (pair a/Reply (Runtime d s)) !e
+    (let ((st (Runtime-state r)) (slot (tensor-at r h)))
+      (cond ((not (= (State-poison st) 0)) (fail r "ERR_SESSION_POISONED" "unsafe hybrid transfer state"))
+            ((null slot) (fail r "ERR_STALE_HANDLE" "stale tensor handle"))
+            (t (let* ((r1 (Runtime-with-state r (State-with-tensors (State-with-dense st -1) (map-del (State-tensors st) h)))))
+                 (if (and (Tensor-own slot) (Tensor-gpu slot) (not (= (Tensor-address slot) 0)))
+                   (cuda r1 'free (vec (Tensor-address slot)) nil "hybrid output free") (succeed r1 nil)))))))
+
+  ;; A zero resource is absent. Poisoned resources belong to the retiring context.
+  (def- (release-d d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (op sym) (p int)) -> (Runtime d s) !e
+    (if (or (= p 0) (not (= (State-poison (Runtime-state r)) 0))) r
+      (cdr (cuda r op (vec p) nil "hybrid resource release"))))
+  (def- (release-file d s !f :where (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (f any)) -> (Runtime d s) !f
+    (if (null f) r (cdr (store r 'close (vec f)))))
+  (def- (release-table d s !e !f :where (io/HybridTbeDriver d !e)
+                                        (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (tab Table) (child bool)) -> (Runtime d s) (!e !f)
+    (let* ((b (Table-stage tab))
+           (r1 (if (or child (Table-pending tab)) r
+                 (release-d (release-d (release-d (release-d r 'free (Table-device tab))
+                   'free (Buffer-device b)) 'event-free (Table-ready tab)) 'host-free (Buffer-host b)))))
+      (release-file (release-file r1 (Table-weights tab)) (Table-acc tab))))
+
+  ;; Retain successfully made streams/events if initialization is retryable.
+  (defmacro resource (r get-field with-field op flags msg &rest body)
+    `(if (not (= (,get-field (Runtime-state ,r)) 0)) (progn ,@body)
+       (step ((p# ,r (cuda ,r ',op (vec ,flags) nil ,msg)))
+         (let ((,r (Runtime-with-state ,r (,with-field (Runtime-state ,r) (a/addr p#))))) ,@body))))
+  (def- (kernel-fns d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (m int) (names (list str)) (ks (list int))) -> (pair a/Reply (Runtime d s)) !e
+    (if (null names) (succeed r (apply vec (reverse ks)))
+      (step ((f r (cuda r 'module-function (vec m (car names)) nil "hybrid kernel load")))
+        (kernel-fns r m (cdr names) (cons (a/addr f) ks)))))
+  (def- (module-init d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s))) -> (pair a/Reply (Runtime d s)) !e
+    (step ((m r (cuda r 'module-load #() nil "hybrid kernel load")))
+      (let* ((p (kernel-fns r m '("ht_scatter" "ht_gather" "ht_fwd" "ht_bwd") nil)) (r1 (cdr p)))
+        (if (not (a/good? (car p))) (cons (car p) (release-d r1 'module-free m))
+          (let ((st (State-with-kernels (State-with-module (Runtime-state r1) (a/addr m)) (a/Reply-value (car p)))))
+            (succeed (Runtime-with-state r1 st) nil))))))
+  (def- (cuda-init d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s))) -> (pair a/Reply (Runtime d s)) !e
+    (if (not (= (State-module (Runtime-state r)) 0)) (succeed r nil)
+      (resource r State-transfer State-with-transfer stream-new 1 "hybrid transfer stream or events"
+        (resource r State-index State-with-index stream-new 1 "hybrid transfer stream or events"
+          (resource r State-producer State-with-producer event-new 2 "hybrid transfer stream or events"
+            (resource r State-index-ready State-with-index-ready event-new 2 "hybrid transfer stream or events"
+              (module-init r)))))))
+
+  ;; Allocate the cache only once file identity and geometry are known.
+  (def- (create-cache d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (tab Table)) -> (pair a/Reply (Runtime d s)) !e
+    (if (not (State-gpu (Runtime-state r))) (succeed r tab)
+      (step ((_ r (cuda-init r))
+             (p r (cuda r 'alloc (vec (* (a/Config-cap (Table-cfg tab)) (a/Config-stride (Table-cfg tab))))
+                    nil "hybrid cache allocation")))
+        (let ((q (cuda r 'event-new #(2) nil "hybrid cache allocation")))
+          (if (a/good? (car q)) (succeed (cdr q) (Table-with-ready (Table-with-device tab (a/addr p)) (a/addr (a/Reply-value (car q)))))
+            (cons (car q) (release-d (cdr q) 'free p)))))))
+  (def- (finish-create d s !e !f :where (io/HybridTbeDriver d !e)
+                                        (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (id i64) (cfg a/Config) (w io/File) (acc any)) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (if (and acc (io/File-dev acc) (equal (io/File-dev w) (io/File-dev acc)) (equal (io/File-ino w) (io/File-ino acc)))
+      (fail (release-file (release-file r w) acc) "ERR_INVALID_ARG" "hybrid weights and accumulator files must be distinct")
+      (let* ((tab (make-Table cfg w acc (c/empty-cache (a/Config-cap cfg)) 0 (empty-buffer) 0 nil))
+             (p (create-cache r tab)) (r1 (cdr p)))
+        (if (not (a/good? (car p))) (cons (car p) (release-table r1 tab nil))
+          (let* ((r2 (save-table r1 id (a/Reply-value (car p)))) (st (Runtime-state r2)))
+            (succeed (Runtime-with-state r2 (State-with-serial st (fx+ (State-serial st) 1))) id))))))
+  (def- (create d s !e !f :where (io/HybridTbeDriver d !e)
+                                 (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (cfg a/Config) (args (vec str))) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (let* ((st (Runtime-state r)) (id (a/next-handle (State-serial st) (State-seed st))) (ro (a/Config-ro cfg)))
+      (if (or (= id 0) (>= (len (State-tables st)) 64)) (fail r "ERR_OOM" "hybrid table handle limit reached")
+        (step ((w r (store r 'open (vec (at args 5) (a/Config-wbytes cfg) ro))))
+          (if ro (finish-create r id cfg w nil)
+            (let ((p (store r 'open (vec (at args 6) (a/Config-abytes cfg) nil))))
+              (if (a/good? (car p)) (finish-create (cdr p) id cfg w (a/Reply-value (car p)))
+                (cons (car p) (release-file (cdr p) w)))))))))
+
+  ;; Geometric staging growth retains the old pair on allocation failure.
+  (def- (grow d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (b Buffer) (want i64) (limit i64) (twin bool)) -> (pair a/Reply (Runtime d s)) !e
+    (let ((size (a/stage-cap (Buffer-size b) want limit)))
+      (cond ((= size 0) (succeed r b))
+            ((< size 0) (fail r "ERR_RANGE" "hybrid batch staging exceeds 256 MiB"))
+            ((not (State-gpu (Runtime-state r))) (succeed r (make-Buffer 0 0 size)))
+            (t (step ((host r (cuda r 'host-alloc (vec size 0) nil "hybrid pinned allocation")))
+                 (let ((p (if twin (cuda r 'alloc (vec size) nil "hybrid device staging allocation") (succeed r 0))))
+                   (if (not (a/good? (car p))) (cons (car p) (release-d (cdr p) 'host-free host))
+                     (let ((r1 (release-d (release-d (cdr p) 'free (Buffer-device b)) 'host-free (Buffer-host b))))
+                       (if (= (State-poison (Runtime-state r1)) 0)
+                         (succeed r1 (make-Buffer (a/addr host) (a/addr (a/Reply-value (car p))) size))
+                         (fail r1 "ERR_CUDA" "hybrid stage release failed"))))))))))
+  (def- (stage-grow d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (h i64) (tab Table) (size i64)) -> (pair a/Reply (Runtime d s)) !e
+    (step ((b r (grow r (Table-stage tab) size 268435456 t)))
+      (let ((t1 (Table-with-stage tab b))) (succeed (save-table r h t1) t1))))
+  (def- (drain d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (h i64) (tab Table)) -> (pair a/Reply (Runtime d s)) !e
+    (if (not (Table-pending tab)) (succeed r tab)
+      (step ((_ r (cuda-result r 'event-sync (vec (Table-ready tab) (State-deadline (Runtime-state r))) t t
+                    "hybrid cache transfer did not complete")))
+        (let ((next (Table-with-pending tab nil))) (succeed (save-table r h next) next)))))
+
+  ;; Check the extent of both open inodes, before and after a staged I/O batch.
+  (def- (extent d s !f :where (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (tab Table)) -> (pair a/Reply (Runtime d s)) !f
+    (step ((_ r (if (io/File-ino (Table-weights tab)) (store r 'extent (vec (Table-weights tab))) (succeed r nil))))
+      (if (and (Table-acc tab) (io/File-ino (Table-acc tab))) (store r 'extent (vec (Table-acc tab))) (succeed r nil))))
+
+  ;; Cache rows are [weights][alignment padding][rowwise accumulator].
+  (def- (read-row d s !f :where (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (tab Table) (key i64)) -> (pair a/Reply (Runtime d s)) !f
+    (let* ((cfg (Table-cfg tab)) (n (a/Config-weight cfg)) (pad (a/zeros (fx- (a/Config-stride cfg) (fx+ n 4)))))
+      (step ((w r (store r 'pread (vec (Table-weights tab) (* key n) n)))
+             (ac r (if (Table-acc tab) (store r 'pread (vec (Table-acc tab) (* key 4) 4)) (succeed r (bytes-u32 0)))))
+        (succeed r (cat w pad ac)))))
+  (def- (write-row d s !f :where (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (tab Table) (key i64) (b str)) -> (pair a/Reply (Runtime d s)) !f
+    (let* ((cfg (Table-cfg tab)) (n (a/Config-weight cfg)) (stride (a/Config-stride cfg)))
+      (step ((_ r (store r 'pwrite (vec (Table-weights tab) (* n key) (sub b 0 n)))))
+        (store r 'pwrite (vec (Table-acc tab) (* 4 key) (sub b (fx- stride 4) stride))))))
+
+  ;; Transfer a whole group of dirty rows with one IDs upload, gather and download.
+  (def- (write-rows d s !f :where (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (tab Table) (ids (list i64)) (data (? str)) (off i64)) -> (pair a/Reply (Runtime d s)) !f
+    (if (null ids) (succeed r nil)
+      (let* ((slot (pvec-ref (c/Cache-slots (Table-cache tab)) (car ids)))
+             (end (fx+ off (a/Config-stride (Table-cfg tab)))))
+        (step ((_ r (write-row r tab (c/Slot-key slot) (if data (sub data off end) (c/Slot-data slot)))))
+          (write-rows r tab (cdr ids) data end)))))
+  (def- launch-args ((kernel int) (gx i64) (gy i64) (bx i64) (shared i64) (stream int) (args (vec int))) -> (vec any)
+    (vec kernel gx gy 1 bx 1 1 shared stream args))
+  (def- (writeback d s !e !f :where (io/HybridTbeDriver d !e)
+                                    (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (h i64) (tab Table) (ids (list i64))) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (cond ((null ids) (succeed r tab))
+          ((not (State-gpu (Runtime-state r)))
+           (step ((_ r (write-rows r tab ids nil 0))) (succeed r tab)))
+          (t (let* ((st (Runtime-state r)) (stream (State-transfer st)) (b (Table-stage tab))
+                    (dev (Buffer-device b)) (host (Buffer-host b)) (n (len ids)) (off (fx* n 4))
+                    (stride (a/Config-stride (Table-cfg tab))) (sn (fx* n stride)))
+               (step ((_ r (cuda r 'host-write (vec host (a/u32s ids)) nil "hybrid victim staging"))
+                      (_ r (cuda r 'htod-async (vec dev host off stream) nil "hybrid victim IDs upload")))
+                 (let* ((pending (Table-with-pending tab t)) (r (save-table r h pending)))
+                   (step ((_ r (cuda r 'launch (launch-args (at (State-kernels st) 1) n 1 (a/gather-block stride) 0 stream
+                                                 (vec (Table-device tab) dev (+ dev off) stride)) t "hybrid dirty gather/download"))
+                          (_ r (cuda r 'dtoh-async (vec (+ host off) (+ dev off) sn stream) t "hybrid dirty gather/download"))
+                          (_ r (cuda r 'event-record (vec (Table-ready tab) stream) t "hybrid dirty gather/download"))
+                          (tab2 r (drain r h pending))
+                          (data r (cuda r 'host-read (vec (+ host off) sn) nil "hybrid victim staging"))
+                          (_ r (write-rows r tab2 ids data 0)))
+                     (succeed r tab2))))))))
+
+  ;; Reads are transactional relative to the LRU metadata; failures leave the cache authoritative.
+  (def- (read-rows d s !f :where (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (tab Table) (b c/Batch) (xs (list i64)) (out (list str))) -> (pair a/Reply (Runtime d s)) !f
+    (if (null xs) (succeed r (reverse out))
+      (let* ((i (car xs)) (slot (pvec-ref (c/Cache-slots (Table-cache tab)) (pvec-ref (c/Batch-slots b) i))))
+        ;; CPU writes each dirty victim immediately before reading its replacement.
+        (step ((_ r (if (and (not (State-gpu (Runtime-state r))) (c/Slot-dirty slot))
+                       (write-row r tab (c/Slot-key slot) (c/Slot-data slot)) (succeed r nil)))
+               (row r (read-row r tab (pvec-ref (c/Batch-keys b) i))))
+          (read-rows r tab b (cdr xs) (cons row out))))))
+  (def- recs ((b c/Batch) (xs (list i64)) (rows (list str)) (out (list str))) -> str
+    (if (null xs) (bytes-concat (reverse out))
+      (recs b (cdr xs) (cdr rows) (cons (car rows) (cons (bytes-u32 (pvec-ref (c/Batch-slots b) (car xs))) out)))))
+  (def- (scatter d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (h i64) (tab Table) (batch c/Batch) (rows (list str))) -> (pair a/Reply (Runtime d s)) !e
+    (if (not (State-gpu (Runtime-state r))) (succeed r tab)
+      (let* ((st (Runtime-state r)) (b (Table-stage tab)) (staging (recs batch (c/Batch-missing batch) rows nil))
+             (stream (State-transfer st)) (stride (a/Config-stride (Table-cfg tab))))
+        (step ((_ r (cuda r 'host-write (vec (Buffer-host b) staging) nil "hybrid scatter staging"))
+               (_ r (cuda r 'htod-async (vec (Buffer-device b) (Buffer-host b) (len staging) stream) nil "hybrid DMA")))
+          (let* ((tab1 (Table-with-pending tab t)) (r (save-table r h tab1)))
+            (step ((_ r (cuda r 'launch (launch-args (at (State-kernels st) 0) (len rows) 1 128 0 stream
+                                           (vec (Table-device tab) (Buffer-device b) stride)) t "hybrid scatter or event"))
+                   (_ r (cuda r 'event-record (vec (Table-ready tab) stream) t "hybrid scatter or event")))
+              (succeed r tab1)))))))
+  (def- (resolve-batch d s !e !f :where (io/HybridTbeDriver d !e)
+                                        (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (h i64) (tab Table) (batch c/Batch)) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (let* ((b (c/reserve (Table-cache tab) batch)) (miss (c/Batch-missing b)) (cfg (Table-cfg tab))
+           (gpu (State-gpu (Runtime-state r)))
+           (direct (and (not gpu) (null (io/File-ino (Table-weights tab)))
+                     (or (null (Table-acc tab)) (null (io/File-ino (Table-acc tab)))))))
+      (if (null miss) (succeed (save-table r h (Table-with-cache tab (c/commit (Table-cache tab) b nil))) b)
+        (step ((tab1 r (drain r h tab))
+               (tab2 r (stage-grow r h tab1 (* (len miss) (if direct 4 (+ 4 (a/Config-stride cfg))))))
+               (_ r (extent r tab2))
+               (tab3 r (if gpu (writeback r h tab2 (c/Batch-dirty b)) (succeed r tab2)))
+               (rows r (read-rows r tab3 b miss nil))
+               (_ r (extent r tab3))
+               (tab4 r (scatter r h tab3 b rows)))
+          (let* ((updated (c/commit (Table-cache tab4) b (if gpu (empty-rows miss nil) rows))))
+            (succeed (save-table r h (Table-with-cache tab4 updated)) b))))))
+  (def- empty-rows ((xs (list i64)) (out (list str))) -> (list str)
+    (if (null xs) out (empty-rows (cdr xs) (cons "" out))))
+
+  ;; Grow the pinned index slab; fence the producer prefix, not later dense work.
+  (def- (download-indices d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (ix Tensor) (os any)) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((st (Runtime-state r)) (in (fx* (Tensor-count ix) (width (Tensor-type ix))))
+           (off (a/align8 in)) (on (if os (fx* (Tensor-count os) (width (Tensor-type os))) 0))
+           (stream (State-index st)) (ready (State-index-ready st)) (producer (State-producer st)))
+      (step ((buf r (grow r (State-indices st) (fx+ off on) 0 nil)))
+        (let* ((host (Buffer-host buf)) (r (Runtime-with-state r (State-with-indices (Runtime-state r) buf))))
+          (step ((_ r (if (= (State-dense st) (State-stream st)) (succeed r nil)
+                        (cuda r 'event-record (vec producer (State-stream st)) t "hybrid index download")))
+                 (_ r (cuda r 'stream-wait (vec stream producer 0) t "hybrid index download"))
+                 (_ r (if (= in 0) (succeed r nil)
+                        (cuda r 'dtoh-async (vec host (Tensor-address ix) in stream) t "hybrid index download")))
+                 (_ r (if (= on 0) (succeed r nil)
+                        (cuda r 'dtoh-async (vec (+ host off) (Tensor-address os) on stream) t "hybrid index download")))
+                 (_ r (cuda r 'event-record (vec ready stream) t "hybrid index download"))
+                 (_ r (cuda r 'event-sync (vec ready (State-deadline st)) t "hybrid index DMA did not complete"))
+                 (bytes r (cuda r 'host-read (vec host (fx+ off on)) nil "hybrid index staging")))
+            (succeed r (cons (sub bytes 0 in) (sub bytes off (fx+ off on)))))))))
+  (def- index-slot? ((slot any) (lo i64) (hi i64)) -> bool
+    (and slot (not (Tensor-mapped slot)) (not (Tensor-pool slot))
+      (or (eq (Tensor-type slot) 'i32) (eq (Tensor-type slot) 'i64))
+      (>= (Tensor-count slot) lo) (<= (Tensor-count slot) hi)))
+  (def- (prepare d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (tab Table) (id int) (offs int)) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((st (Runtime-state r)) (ix (tensor-at r id)) (os (tensor-at r offs)) (gpu (State-gpu st)))
+      (cond
+        ((or (not (index-slot? ix 0 1048576)) (and (not (= offs 0)) (not (index-slot? os 2 1048577))))
+         (fail r "ERR_INVALID_ARG" "hybrid ids and CSR offsets must be live i32/i64 tensors"))
+        ((and gpu (= (State-stream st) (State-comm st)))
+         (fail r "ERR_INVALID_ARG" "hybrid batch requires an independent compute stream"))
+        (t (step ((b r (if (and gpu (or (> (Tensor-count ix) 0) os)) (download-indices r ix os)
+                         (succeed r (cons (Tensor-data ix) (if os (Tensor-data os) ""))))))
+             (cons (c/prepare (Table-cfg tab) (car b) (width (Tensor-type ix)) (Tensor-count ix)
+                     (cdr b) (if os (width (Tensor-type os)) 4) (if os (Tensor-count os) 0)) r))))))
+
+  ;; A temporary work allocation is released only after a safe wait or failed nonqueued launch.
+  (def- (gpu-launch d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (tab Table) (io Tensor) (b c/Batch) (work str) (ptr int)
+     (back bool) (mean i64) (lr f64) (eps f64)) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((st (Runtime-state r)) (stream (State-stream st)) (ks (State-kernels st)) (cfg (Table-cfg tab))
+           (bags (fx- (pvec-len (c/Batch-offsets b)) 1)) (used (pvec-len (c/Batch-keys b))) (dim (a/Config-dim cfg))
+           (base (+ ptr (fx* (fx+ bags 1) 4))) (links (+ base (fx* used 8)))
+           (cache (Table-device tab)) (addr (Tensor-address io)) (stride (a/Config-stride cfg))
+           (half (if (a/Config-half cfg) 1 0))
+           (args (if back
+                   (launch-args (at ks 3) used 1 (a/bwd-block dim) (fx* dim 4) stream
+                     (vec cache ptr base links addr stride dim half mean (f64->f32-bits lr) (f64->f32-bits eps)))
+                   (launch-args (at ks 2) bags (fxshr (fx+ dim 127) 7) 128 0 stream
+                     (vec cache ptr base addr stride dim half mean)))))
+      (step ((_ r (cuda r 'htod (vec ptr work) nil "hybrid CUDA compute"))
+             (_ r (if (Table-pending tab) (cuda r 'stream-wait (vec stream (Table-ready tab) 0) t "hybrid CUDA compute")
+                    (succeed r nil)))
+             (_ r (cuda r 'launch args (Table-pending tab) "hybrid CUDA compute"))
+             (cap r (cuda r 'capture-state (vec stream) t "hybrid CUDA compute capture query")))
+        (if (= cap 0) (cuda r 'stream-sync (vec stream) t "hybrid CUDA compute")
+          (fail (Runtime-with-state r (State-with-poison (Runtime-state r) 900))
+            "ERR_CUDA" "hybrid CUDA compute failed: 900")))))
+  (def- (gpu-compute d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (h i64) (tab Table) (io Tensor) (b c/Batch) (work str)
+     (back bool) (mean i64) (lr f64) (eps f64)) -> (pair a/Reply (Runtime d s)) !e
+    (step ((tab1 r (if (> (State-deadline (Runtime-state r)) 0) (drain r h tab) (succeed r tab))))
+      (let* ((p (cuda r 'alloc (vec (len work)) nil "hybrid device work allocation")) (r1 (cdr p)))
+        (if (not (a/good? (car p))) (fail r1 "ERR_OOM" "cannot allocate hybrid device work buffer")
+          (let* ((addr (a/addr (a/Reply-value (car p)))) (res (gpu-launch r1 tab1 io b work addr back mean lr eps))
+                 (r2 (release-d (cdr res) 'free addr)))
+            (if (not (a/good? (car res))) (cons (car res) r2)
+              (let* ((cache (Table-cache tab1))
+                     (next (if back (mark-dirty cache (c/Batch-slots b) 0) cache)))
+                (succeed (save-table r2 h (Table-with-cache (Table-with-pending tab1 nil) next)) nil))))))))
+  (def- mark-dirty ((cache c/Cache) (slots (pvec i64)) (i i64)) -> c/Cache
+    (if (= i (pvec-len slots)) cache
+      (mark-dirty (c/set-row cache (pvec-ref slots i) t "") slots (fx+ i 1))))
+
+  ;; Match C order: validate gradient / allocate output before changing residency.
+  (def- gradient? ((slot any) (n i64)) -> bool
+    (and slot (eq (Tensor-type slot) 'f32) (= (Tensor-count slot) n)
+         (not (Tensor-ro slot)) (not (Tensor-mapped slot)) (not (Tensor-pool slot))))
+  (def- (allocate-output d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (n i64)) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((st (Runtime-state r)) (h (State-next-tensor st)) (gpu (State-gpu st)))
+      (cond
+        ((map-has (State-tensors st) h)
+         (allocate-output (Runtime-with-state r (State-with-next-tensor st (fx- h 1))) n))
+        ((not (a/handle? h)) (fail r "ERR_OOM" "hybrid tensor handle limit reached"))
+        (t (let* ((p (if gpu (cuda r 'alloc (vec (fx* n 4)) nil "hybrid output allocation") (succeed r 0)))
+                  (r1 (cdr p)))
+             (if (not (a/good? (car p))) (fail r1 "ERR_OOM" "cannot allocate hybrid output tensor")
+               (let ((slot (make-Tensor 'f32 n (a/addr (a/Reply-value (car p))) "" gpu nil nil nil t)))
+                 (succeed (save-tensor (Runtime-with-state r1 (State-with-next-tensor (Runtime-state r1) (fx- h 1))) h slot) h))))))))
+  (def- (compute-batch d s !e !f :where (io/HybridTbeDriver d !e)
+                                        (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (h i64) (tab Table) (b c/Batch) (out i64) (grad any)
+     (op sym) (mean i64) (lr f64) (eps f64)) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (step ((b r (resolve-batch r h tab b)))
+      (let* ((st (Runtime-state r)) (next (get (State-tables st) h))
+             (bags (fx- (pvec-len (c/Batch-offsets b)) 1)) (used (pvec-len (c/Batch-keys b)))
+             (back (eq op 'bwd)) (ret (if back used out)))
+        (cond
+          ((eq op 'prefetch) (succeed r ""))
+          ((and back (= used 0)) (succeed r 0))
+          (t (let* ((work (c/batch-work b back)) (slot (if back grad (tensor-at r out))) (cfg (Table-cfg next))
+                    (cache (Table-cache next)) (avg (= mean 1)))
+               (cond
+                 ((State-gpu st) (step ((_ r (gpu-compute r h next slot b work back mean lr eps))) (succeed r ret)))
+                 (back (succeed (save-table r h (Table-with-cache next (cpu/backward cfg cache work (Tensor-data grad) bags used avg lr eps))) ret))
+                 (t (succeed (save-tensor r out (Tensor-with-data slot (cpu/forward cfg cache work bags avg))) ret)))))))))
+  (def- finite? ((x f64)) -> bool (< (fxand (f64->f32-bits x) 2147483647) 2139095040))
+  (def- (batch-op d s !e !f :where (io/HybridTbeDriver d !e)
+                                   (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (h i64) (tab Table) (op sym) (a1 (vec any)) (args (vec str))) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (let* ((back (eq op 'bwd)) (lr (if back (a/scalar (at args 5)) 0.0)) (eps (if back (a/scalar (at args 6)) 1.0)))
+      (cond
+        ((and back (or (null lr) (null eps) (not (finite? lr)) (not (finite? eps)) (f64< lr 0.0) (not (f64> eps 0.0))))
+         (fail r "ERR_INVALID_ARG" "hybrid Adagrad needs finite lr >= 0 and eps > 0"))
+        ((and back (a/Config-ro (Table-cfg tab))) (fail r "ERR_INVALID_ARG" "hybrid backward rejects read-only backing"))
+        (t (step ((b r (prepare r tab (at a1 0) (at a1 1))))
+             (let* ((n (fx* (fx- (pvec-len (c/Batch-offsets b)) 1) (a/Config-dim (Table-cfg tab))))
+                    (grad (if back (tensor-at r (at a1 3)) nil)))
+               (cond
+                 ((and back (not (gradient? grad n))) (fail r "ERR_INVALID_ARG" "hybrid bag gradients must be a matching f32 tensor"))
+                 ((eq op 'fwd)
+                  (step ((out r (allocate-output r n)))
+                    (let* ((p (compute-batch r h tab b out nil op (at a1 2) lr eps)) (r1 (cdr p)))
+                      (if (a/good? (car p)) p
+                        (cons (car p) (cdr (drop-tensor r1 out)))))))
+                 (t (compute-batch r h tab b 0 grad op (at a1 2) lr eps)))))))))
+
+  ;; Dirty chunks are bounded by 16 MiB of staging, as in the C flush planner.
+  (def- chunk ((xs (list i64)) (n i64) (out (list i64))) -> (pair (list i64) (list i64))
+    (if (or (= n 0) (null xs)) (cons (reverse out) xs) (chunk (cdr xs) (fx- n 1) (cons (car xs) out))))
+  (def- (flush-chunks d s !e !f :where (io/HybridTbeDriver d !e)
+                                       (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (h i64) (tab Table) (xs (list i64)) (n i64)) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (if (null xs) (succeed r tab)
+      (let ((p (chunk xs n nil)))
+        (step ((tab1 r (writeback r h tab (car p)))) (flush-chunks r h tab1 (cdr p) n)))))
+  (def- (flush-rows d s !e !f :where (io/HybridTbeDriver d !e)
+                                     (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (h i64) (tab Table) (ids (list i64))) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (if (null ids) (succeed r tab)
+      (let* ((rec (fx+ 4 (a/Config-stride (Table-cfg tab)))) (n (fx/ 16777216 rec))
+             (gpu (State-gpu (Runtime-state r))))
+        (step ((_ r (extent r tab))
+               (tab1 r (if gpu (stage-grow r h tab (fx* rec (a/min-i (len ids) n))) (succeed r tab)))
+               (tab2 r (if gpu (flush-chunks r h tab1 ids n) (writeback r h tab1 ids)))
+               (_ r (extent r tab2)))
+          (succeed r tab2)))))
+  (def- (fsync-file d s !f :where (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (f any)) -> (pair a/Reply (Runtime d s)) !f
+    (if (and f (io/File-ino f)) (store r 'fsync (vec f)) (succeed r nil)))
+  (def- (flush d s !e !f :where (io/HybridTbeDriver d !e)
+                                (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (h i64) (tab Table)) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (let ((dirty (c/dirty-slots (Table-cache tab))))
+      (step ((tab1 r (drain r h tab)) (tab2 r (flush-rows r h tab1 dirty)))
+        (let* ((rw (if (a/Config-ro (Table-cfg tab2)) (succeed r nil) (fsync-file r (Table-weights tab2))))
+               (ra (fsync-file (cdr rw) (Table-acc tab2))) (r1 (cdr ra)))
+          (cond ((not (a/good? (car rw))) (fail r1 "ERR_IO" "cannot sync hybrid weights"))
+                ((not (a/good? (car ra))) (fail r1 "ERR_IO" "cannot sync hybrid accumulator"))
+                (t (let ((tab3 (Table-with-cache tab2 (c/finish-flush (Table-cache tab2) dirty))))
+                     (succeed (save-table r1 h tab3) tab3))))))))
+
+  ;; Telemetry uses C backing, stage, hash and slot accounting, not managed heap overhead.
+  ;; Scale the *rounded binary64 quotient* exactly before rounding to the ninth
+  ;; decimal place. This mirrors printf instead of rounding a second f64 product.
+  (def- hit-rate ((h i64) (m i64)) -> str
+    (if (= (+ h m) 0) "0.000000000"
+      (let* ((x (f64/ (f64 h) (f64+ (f64 h) (f64 m))))
+             (n (f64->int (f64* x 1000000000.0)))
+             (mid (f64/ (f64+ (f64 n) 0.5) 1000000000.0))
+             ;; Only candidate halfway cases need exact rational comparison.
+             (up (if (f64= x mid) (a/round-stats-up? x n) (f64> x mid)))
+             (n (fx+ n (if up 1 0))))
+        (cat (str (fx/ n 1000000000)) "." (str/pad-left (str (mod n 1000000000)) 9 "0")))))
+  (def- stats ((tab Table) (gpu bool)) -> str
+    (let* ((c (Table-cache tab)) (cfg (Table-cfg tab)) (cap (a/Config-cap cfg))
+           (cache (* cap (a/Config-stride cfg))) (stage (Buffer-size (Table-stage tab)))
+           (host (+ (a/Config-wbytes cfg) (a/Config-abytes cfg) stage (if gpu 0 cache) (* 32 cap) (* 4 (a/Config-buckets cfg)))))
+      (cat "hits=" (str (c/Cache-hits c)) " misses=" (str (c/Cache-misses c)) " hit_rate="
+           (hit-rate (c/Cache-hits c) (c/Cache-misses c)) " evictions=" (str (c/Cache-evictions c))
+           " dirty_writebacks=" (str (c/Cache-writes c)) " hbm_bytes=" (str (if gpu (+ cache stage) 0)) " host_bytes=" (str host))))
+  (def- (free-table d s !e !f :where (io/HybridTbeDriver d !e)
+                                     (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (h i64) (tab Table) (discard bool)) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (step ((t1 r (if discard (drain r h tab) (flush r h tab))))
+      (let* ((r1 (release-table r t1 nil)) (st (Runtime-state r1))
+             (r2 (Runtime-with-state r1 (State-with-tables st (map-del (State-tables st) h)))))
+        (if (= (State-poison st) 0) (succeed r2 "") (fail r2 "ERR_CUDA" "hybrid resource release failed")))))
+
+  ;; DENSE records the prefix exactly once across consecutive calls on the same stream.
+  (def- (gemms d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (args (vec any)) (n i64)) -> (pair a/Reply (Runtime d s)) !e
+    (if (= n 0) (succeed r "")
+      (let* ((p (cuda r 'gemm args nil "hybrid dense GEMM")) (r1 (cdr p)))
+        (cond ((a/good? (car p)) (gemms r1 args (fx- n 1)))
+              ((equal (a/Reply-code (car p)) "ERR_UNSUPPORTED") p)
+              (t (fail r1 "ERR_CUBLAS" (a/Reply-value (car p))))))))
+  (def- (dense d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (args (vec any))) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((st (Runtime-state r)) (stream (State-stream st)) (prod (State-producer st))
+           (x (tensor-at r (at args 0))) (w (tensor-at r (at args 1))) (y (tensor-at r (at args 2))))
+      (cond
+        ((not (State-gpu st)) (fail r "ERR_UNSUPPORTED" "dense helper requires CUDA cuBLAS"))
+        ((= stream (State-comm st)) (fail r "ERR_INVALID_ARG" "dense helper needs a compute stream, not the comm stream"))
+        ((or (null x) (null w) (null y) (Tensor-pool x) (Tensor-pool w) (Tensor-pool y))
+         (fail r "ERR_INVALID_ARG" "dense helper requires live tensor handles"))
+        (t (step ((_ r (if (and (not (= prod 0)) (not (= (State-dense st) stream)))
+                         (cuda r 'event-record (vec prod stream) nil "hybrid dense prefix") (succeed r nil))))
+             (gemms (Runtime-with-state r (State-with-dense (Runtime-state r) (if (= prod 0) -1 stream)))
+               (vec x w y (at args 3) (at args 4) (at args 5) stream) (at args 6)))))))
+
+  ;; Each split descriptor is two arrays of sixteen u64 counts, padded with zeros.
+  (def- split-words ((offsets (pvec i64)) (w i64) (row i64) (i i64) (tail (list str))) -> (list str)
+    (if (< i 0) tail
+      (split-words offsets w row (fx- i 1)
+        (cons (bytes-u64 (if (< i w) (fx/ (fx- (pvec-ref offsets (fx+ i 1)) (pvec-ref offsets i)) row) 0)) tail))))
+  (def- splits-match? ((b str) (w i64) (i i64) (j i64)) -> bool
+    (cond ((= i w) t) ((= j w) (splits-match? b w (fx+ i 1) 0))
+          (t (and (equal (bytes-u64-at b (+ (* i 256) (* j 8))) (bytes-u64-at b (+ (* j 256) 128 (* i 8))))
+               (splits-match? b w i (fx+ j 1))))))
+  (def- all-equal? ((data str) (x str) (i i64)) -> bool
+    (or (= i (len data)) (and (equal x (sub data i (fx+ i (len x)))) (all-equal? data x (fx+ i (len x))))))
+
+  ;; Wait via a marker event under the group's deadline, rather than potentially hanging in stream sync.
+  (def- (wait-group d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (stream int) (ms i64) (retry-timeout bool)) -> (pair a/Reply (Runtime d s)) !e
+    (step ((ev r (cuda r 'event-new #(2) t "QComms completion event")))
+      (let* ((p (step ((_ r (cuda r 'event-record (vec ev stream) t "QComms completion event")))
+                  (cuda-result r 'event-sync (vec ev ms) t retry-timeout "QComms completion"))))
+        (cons (car p) (release-d (cdr p) 'event-free ev)))))
+  ;; Retire the handle even on abort failure: it must not be reused or destroyed.
+  (def- (abort-group d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (id i64) (pg Group)) -> (Runtime d s) !e
+    (let* ((st (Runtime-state r)) (st1 (State-with-groups st (map-del (State-groups st) id)))
+           (r (Runtime-with-state r (State-with-aborted st1 (map-put (State-aborted st1) id t)))))
+      (if (= (Group-comm pg) 0) r
+        (cdr (cuda r 'nccl-abort (vec (Group-comm pg)) t "QComms abort")))))
+  ;; Abort before fencing either stream. Keep the original timeout reply, but
+  ;; poison on failed cleanup and leave in-flight buffers to context retirement.
+  (def- (recover-q-timeout d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (id i64) (pg Group)) -> (Runtime d s) !e
+    (let* ((r1 (abort-group r id pg)) (st (Runtime-state r1)))
+      (if (not (= (State-poison st) 0)) r1
+        (cdr (step ((_ r1 (wait-group r1 (State-stream st) 10000 nil)))
+               (wait-group r1 (State-comm st) 10000 nil))))))
+  (def- (gather-records d s !e :where (io/HybridTbeDriver d !e)) ((r (Runtime d s)) (id i64) (pg Group) (x str)) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((bytes (* (len x) (Group-world pg)))
+           (stream (State-stream (Runtime-state r)))
+           (p (cuda r 'alloc (vec bytes) nil "QComms schedule allocation"))
+           (r1 (cdr p)))
+      (if (not (a/good? (car p)))
+        (fail (abort-group r1 id pg) "ERR_OOM" "cannot allocate QComms schedule buffer")
+        (let* ((out (a/addr (a/Reply-value (car p))))
+               (src (+ out (* (Group-rank pg) (len x))))
+               (p (step ((_ r1 (cuda r1 'htod (vec src x) nil "QComms schedule upload"))
+                         (_ r1 (cuda r1 'nccl-allgather (vec src out (len x) (Group-comm pg) stream) nil "QComms split all-gather"))
+                         (_ r1 (wait-group r1 stream (Group-deadline pg) t)))
+                    (cuda r1 'dtoh (vec out bytes) nil "QComms split download")))
+               (r2 (cond ((a/good? (car p)) (cdr p))
+                         ((equal (a/Reply-code (car p)) "ERR_DIST_TIMEOUT") (recover-q-timeout (cdr p) id pg))
+                         (t (abort-group (cdr p) id pg)))))
+          (cons (car p) (release-d r2 'free out))))))
+  (def- (schedule d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (pg Group) (q (vec any)) (so (pvec i64)) (ro (pvec i64))) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((id (at q 0)) (w (Group-world pg)) (row (at q 8))
+           (splits (bytes-concat (split-words so w row 15 (split-words ro w row 15 nil))))
+           (head (cat (a/u32s (list (at q 0) 13)) (bytes-u64 (at q 1)) (bytes-u64 0)
+                      (a/u32s (list (if (eq (at q 4) 'bf16) 8 9) (at q 5))))))
+      (step ((h r (if (= w 1) (succeed r head) (gather-records r id pg head))))
+        (if (not (all-equal? h head 0))
+          (fail (abort-group r id pg) "ERR_DIST_SCHEDULE_MISMATCH" "QComms operation headers disagree")
+          (step ((b r (if (= w 1) (succeed r splits) (gather-records r id pg splits))))
+            (if (splits-match? b w 0 0) (succeed r nil)
+              (fail (if (= w 1) r (abort-group r id pg))
+                "ERR_DIST_SCHEDULE_MISMATCH" "QComms send/receive splits disagree")))))))
+
+  ;; The wait ID is either a caller-recorded event or a temporary producer prefix.
+  (def- (q-producer d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (wait any)) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((st (Runtime-state r)) (comm (State-comm st)))
+      (if wait (cuda r 'stream-wait (vec comm (car wait) 0) t "QComms producer fence")
+        (step ((e r (cuda r 'event-new #(2) nil "QComms producer fence")))
+          (let* ((p (step ((_ r (cuda r 'event-record (vec e (State-stream st)) nil "QComms producer fence")))
+                      (cuda r 'stream-wait (vec comm e 0) t "QComms producer fence"))))
+            (cons (car p) (release-d (cdr p) 'event-free e)))))))
+  (def- (exchange-peers d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (pg Group) (x int) (y int) (so (pvec i64)) (ro (pvec i64)) (k i64) (prior a/Reply))
+    -> (pair a/Reply (Runtime d s)) !e
+    (let* ((rank (Group-rank pg)) (w (Group-world pg)) (comm (Group-comm pg)) (stream (State-comm (Runtime-state r)))
+           (to (mod (+ rank k) w)) (from (mod (+ rank (- 0 k) w) w))
+           (sx (pvec-ref so to)) (rx (pvec-ref ro from))
+           (ns (- (pvec-ref so (+ to 1)) sx)) (nr (- (pvec-ref ro (+ from 1)) rx)))
+      ;; NCCL group calls accumulate errors. End the group even when a send
+      ;; fails (unless a CUDA fault has already poisoned the session).
+      (if (= k w)
+        (let ((p (cuda r 'nccl-end #() nil "QComms group end"))) (if (a/good? prior) p (cons prior (cdr p))))
+        (let* ((p (if (= ns 0) (succeed r nil) (cuda r 'nccl-send (vec (+ x sx) ns to comm stream) nil "QComms send")))
+               (q (if (= nr 0) (succeed (cdr p) nil)
+                    (cuda (cdr p) 'nccl-recv (vec (+ y rx) nr from comm stream) nil "QComms receive")))
+               (bad (cond ((not (a/good? prior)) prior) ((not (a/good? (car p))) (car p)) (t (car q)))))
+          (exchange-peers (cdr q) pg x y so ro (fx+ k 1) bad)))))
+  (def- (q-exchange d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (pg Group) (x int) (y int) (so (pvec i64)) (ro (pvec i64)) (done any)) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((rank (Group-rank pg)) (stream (State-comm (Runtime-state r)))
+           (n (- (pvec-ref so (+ rank 1)) (pvec-ref so rank))))
+      (step ((_ r (if (= n 0) (succeed r nil)
+                    (cuda r 'dtod-async (vec (+ y (pvec-ref ro rank)) (+ x (pvec-ref so rank)) n stream) nil "QComms local copy")))
+             (_ r (if (= (Group-world pg) 1) (succeed r nil)
+                    (step ((_ r (cuda r 'nccl-start #() nil "QComms group start")))
+                      (exchange-peers r pg x y so ro 1 (a/ok nil))))))
+        (if done (cuda r 'event-record (vec (car done) stream) t "QComms completion")
+          (wait-group r stream (Group-deadline pg) (> (Group-world pg) 1))))))
+  (def- (run-qcomms d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (pg Group) (q (vec any)) (x Tensor) (y Tensor) (so (pvec i64)) (ro (pvec i64))) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((st (Runtime-state r)) (comm (State-comm st)) (wid (at q 6)) (did (at q 7))
+           (wait (if (= wid 0) nil (get (State-events st) wid))) (done (if (= did 0) nil (get (State-events st) did))))
+      (cond
+        ((or (and (not (= wid 0)) (null wait)) (and (not (= did 0)) (null done)) (and (not (= wid 0)) (= wid did)))
+         (fail r "ERR_INVALID_ARG" "invalid QComms event pair"))
+        ((and wait (not (cdr wait))) (fail r "ERR_INVALID_ARG" "QComms wait event was not recorded"))
+        ((= comm (State-stream st)) (fail r "ERR_INVALID_ARG" "QComms requires an independent active compute stream"))
+        (t (step ((_ r (if (> (Group-world pg) 1) (wait-group r comm (Group-deadline pg) t) (succeed r nil)))
+                  (_ r (schedule r pg q so ro)))
+             (let* ((p (step ((_ r (q-producer r wait)))
+                         (q-exchange r pg (Tensor-address x) (Tensor-address y) so ro done))) (r1 (cdr p)))
+               (cond
+                 ((a/good? (car p)) (succeed (if done (register-event r1 did (car done) t) r1) ""))
+                 ((and (> (Group-world pg) 1) (equal (a/Reply-code (car p)) "ERR_DIST_TIMEOUT"))
+                  (cons (car p) (recover-q-timeout r1 (at q 0) pg)))
+                 (t (let* ((r2 (if (> (Group-world pg) 1) (abort-group r1 (at q 0) pg) r1))
+                           (r3 (if (= (State-poison (Runtime-state r2)) 0)
+                                 (cdr (wait-group r2 comm (Group-deadline pg) nil)) r2)))
+                      (fail r3 "ERR_DIST_NCCL" "QComms grouped exchange or completion failed"))))))))))
+  (def- (qcomms d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (q (vec any)) (args (vec str))) -> (pair a/Reply (Runtime d s)) !e
+    (let* ((st (Runtime-state r)) (pg (get (State-groups st) (at q 0))) (dt (at q 4))
+           (x (tensor-at r (at q 2))) (y (tensor-at r (at q 3))))
+      (cond
+        ((not (State-gpu st)) (fail r "ERR_UNSUPPORTED" "hybrid QComms requires CUDA async copies and events"))
+        ((null pg) (if (map-has (State-aborted st) (at q 0))
+                     (fail r "ERR_DIST_GROUP_ABORTED" "QComms process group is aborted")
+                     (fail r "ERR_INVALID_ARG" "QComms requires an active NCCL process group")))
+        ((or (<= (Group-world pg) 0) (< (Group-rank pg) 0) (>= (Group-rank pg) (Group-world pg))
+             (and (> (Group-world pg) 1) (= (Group-comm pg) 0)))
+         (fail r "ERR_INVALID_ARG" "invalid QComms group coordinates"))
+        ((> (Group-world pg) 16) (fail r "ERR_UNSUPPORTED" "QComms requires preconnected NCCL peers"))
+        ((or (null x) (null y) (= (at q 2) (at q 3)) (Tensor-pool x) (Tensor-pool y)
+             (not (eq dt (Tensor-type x))) (not (eq dt (Tensor-type y))))
+         (fail r "ERR_INVALID_ARG" "QComms requires distinct encoded CUDA tensors"))
+        (t (let* ((w (Group-world pg)) (row (at q 8)) (width (width dt))
+                  (so (a/split-offsets (at args 8) w row (* width (Tensor-count x))))
+                  (ro (a/split-offsets (at args 9) w row (* width (Tensor-count y)))))
+             (if (or (null so) (null ro)) (fail r "ERR_INVALID_ARG" "QComms counts must span encoded tensors exactly")
+               (run-qcomms r pg q x y so ro)))))))
+
+  ;; Scope resolution precedes arity errors for stale IDs, matching ht_try_dispatch.
+  (def- (dispatch-table d s !e !f :where (io/HybridTbeDriver d !e)
+                                         (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (op sym) (args (vec str))) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (let ((p (a/parse-table op args)))
+      (if (not (a/good? p)) (cons p r)
+        (let* ((val (a/Reply-value p)) (h (car val)) (q (cdr val)) (st (Runtime-state r))
+               (tab (if (a/handle? h) (get (State-tables st) h) nil)))
+          (cond
+            ((null tab) (fail r "ERR_STALE_HANDLE" "stale hybrid table id"))
+            ((not (a/good? q)) (cons q r))
+            ((eq op 'stats) (succeed r (stats tab (State-gpu st))))
+            ((eq op 'sync) (step ((_ r (drain r h tab))) (succeed r "")))
+            ((eq op 'flush) (step ((_ r (flush r h tab))) (succeed r "")))
+            ((eq op 'free) (free-table r h tab (a/Reply-value q)))
+            (t (batch-op r h tab op (a/Reply-value q) args)))))))
+  (def (runtime-dispatch d s !e !f :where (io/HybridTbeDriver d !e)
+                                          (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (verb str) (args (vec str))) -> (pair a/Reply (Runtime d s)) (!e !f)
+    (let* ((op (a/verb verb)) (st (Runtime-state r)))
+      (cond
+        ((eq op 'unhandled) (succeed r 'unhandled))
+        ((not (= (State-poison st) 0)) (fail r "ERR_SESSION_POISONED" "unsafe hybrid transfer state"))
+        ((eq op 'unknown) (cons (a/command-error 1) r))
+        (t (step ((cap r (if (State-gpu st) (cuda r 'capture-state (vec (State-stream st)) nil "hybrid capture state") (succeed r 0))))
+             (if (not (= cap 0)) (fail r "ERR_CAPTURE" "hybrid cache and QComms cannot run during graph capture")
+               (cond ((eq op 'create) (let ((p (a/parse-create args))) (if (a/good? p) (create r (a/Reply-value p) args) (cons p r))))
+                     ((eq op 'dense) (let ((p (a/parse-dense args))) (if (a/good? p) (dense r (a/Reply-value p)) (cons p r))))
+                     ((eq op 'qcomms) (let ((p (a/parse-qcomms args))) (if (a/good? p) (qcomms r (a/Reply-value p) args) (cons p r))))
+                     (t (dispatch-table r op args)))))))))
+
+  ;; A fork child closes host files without flushing or touching the parent CUDA context.
+  (def- (teardown-tables d s !e !f :where (io/HybridTbeDriver d !e)
+                                          (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (ids (list i64)) (child bool) (pending bool)) -> (pair bool (Runtime d s)) (!e !f)
+    (if (null ids) (cons pending r)
+      (let* ((h (car ids)) (st (Runtime-state r)) (tab (get (State-tables st) h))
+             (p (if (or child (not (= (State-poison st) 0))) (succeed r tab) (flush r h tab)))
+             (r1 (cdr p)) (after (get (State-tables (Runtime-state r1)) h))
+             (r2 (release-table r1 after child)))
+        (teardown-tables r2 (cdr ids) child (or pending (Table-pending after))))))
+  (def- (teardown-tensors d s !e :where (io/HybridTbeDriver d !e))
+    ((r (Runtime d s)) (ids (list i64))) -> (Runtime d s) !e
+    (if (null ids) r
+      (teardown-tensors (cdr (drop-tensor r (car ids))) (cdr ids))))
+  (def (runtime-teardown d s !e !f :where (io/HybridTbeDriver d !e)
+                                          (io/HybridTbeStore s !f))
+    ((r (Runtime d s)) (fork-child bool)) -> (Runtime d s) (!e !f)
+    (let* ((st (Runtime-state r))
+           (cap (if (or fork-child (not (State-gpu st)) (not (= (State-poison st) 0))) (succeed r 0)
+                  (cuda r 'capture-state (vec (State-stream st)) t "hybrid capture state")))
+           (skip (or fork-child (and (a/good? (car cap)) (not (= (a/Reply-value (car cap)) 0)))))
+           ;; Closing must finish pending cache I/O, not reuse the RPC wait budget.
+           (p (teardown-tables (runtime-deadline (cdr cap) 0) (str/sort-i64s (map-keys (State-tables st))) skip nil))
+           (r1 (cdr p))
+           (r2 (if (or skip (car p) (not (= (State-poison (Runtime-state r1)) 0))) r1
+                 (let* ((r2 (teardown-tensors r1 (map-keys (State-tensors st))))
+                        (r3 (release-d r2 'host-free (Buffer-host (State-indices st))))
+                        (r4 (release-d (release-d r3 'event-free (State-producer st)) 'event-free (State-index-ready st)))
+                        (r5 (release-d (release-d r4 'stream-free (State-index st)) 'stream-free (State-transfer st))))
+                   (release-d r5 'module-free (State-module st)))))
+           (st2 (Runtime-state r2))
+           (empty (Runtime-state (runtime-new (Runtime-driver r2) (Runtime-store r2) (State-gpu st) (State-seed st)
+                                   (State-stream st) (State-comm st)))))
+      (Runtime-with-state r2 (State-with-next-tensor (State-with-serial (State-with-poison empty (State-poison st2))
+                                (State-serial st2)) (State-next-tensor st2))))))

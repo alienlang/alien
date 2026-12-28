@@ -1,0 +1,137 @@
+;;; Indexed doubly linked LRU, batch reservation and exact CSR work layout.
+(module ht_cache
+  (import ht_abi :as a)
+  (export Cache empty-cache Cache-slots Cache-hits Cache-misses Cache-evictions Cache-writes
+          Slot Slot-key Slot-dirty Slot-data prepare reserve commit dirty-slots finish-flush set-row
+          Batch Batch-offsets Batch-refs Batch-keys Batch-slots Batch-missing Batch-dirty batch-work)
+
+  ;; Slots use stable indices. The neighbors and hash are bounded-depth persistent tries.
+  ;; This allows reservation and backing I/O to fail without publishing partial replacements.
+  (struct Slot (key i64) (prev i64) (next i64) (dirty bool) (data str))
+  (struct Cache (slots (pvec Slot)) (keys (map i64 i64)) (head i64) (tail i64)
+                (hits i64) (misses i64) (evictions i64) (writes i64))
+  (struct Batch (offsets (pvec i64)) (refs (pvec i64)) (keys (pvec i64)) (slots (pvec i64))
+                (missing (list i64)) (dirty (list i64)))
+
+  ;; Cold slots start in the C order: the first selected victim is cap - 1.
+  (def- init ((i i64) (n i64) (out (pvec Slot))) -> (pvec Slot)
+    (if (= i n) out
+      (init (fx+ i 1) n (pvec-push out (make-Slot -1 (fx- i 1) (if (= (fx+ i 1) n) -1 (fx+ i 1)) nil "")))))
+  (def empty-cache ((n i64)) -> Cache
+    (make-Cache (init 0 n (pvec-empty)) (map) 0 (fx- n 1) 0 0 0 0))
+
+  ;; Validate the entire CSR before inspecting any ID, including leading zero and trailing n.
+  (def- offsets-loop ((os str) (w i64) (n i64) (count i64) (i i64) (prev i64) (out (pvec i64))) -> (? (pvec i64))
+    (if (= i count) (if (= prev n) out nil)
+      (let ((v (a/signed-index os w i)))
+        (if (or (< v prev) (> v n) (and (= i 0) (not (= v 0)))) nil
+          (let ((x (fx+ v 0))) (offsets-loop os w n count (fx+ i 1) x (pvec-push out x)))))))
+
+  ;; Deduplicate in first-occurrence order. Statistics count unique rows, not occurrences.
+  (def- dedup ((ix str) (w i64) (n i64) (rows i64) (cap i64) (i i64) (seen (map i64 i64)) (b Batch)) -> a/Reply
+    (if (= i n) (a/ok b)
+      (let ((key (a/signed-index ix w i)))
+        (if (or (< key 0) (>= key rows)) (a/err "ERR_RANGE" "hybrid row index is out of range")
+          (let* ((k (fx+ key 0)) (ks (Batch-keys b)) (nr (pvec-len ks)) (j (map-get-or seen k -1)))
+            (cond
+              ((>= j 0)
+               (dedup ix w n rows cap (fx+ i 1) seen
+                 (make-Batch (Batch-offsets b) (pvec-push (Batch-refs b) j) ks (pvec-empty) nil nil)))
+              ((= nr cap) (a/err "ERR_RANGE" "hybrid batch has more distinct rows than cache slots"))
+              (t (dedup ix w n rows cap (fx+ i 1) (map-put seen k nr)
+                   (make-Batch (Batch-offsets b) (pvec-push (Batch-refs b) nr) (pvec-push ks k) (pvec-empty) nil nil)))))))))
+  (def prepare ((cfg a/Config) (ix str) (iw i64) (n i64) (os str) (ow i64) (count i64)) -> a/Reply
+    (let ((offsets (if (= count 0) (pvec-push (pvec-empty) 0) (offsets-loop os ow n count 0 0 (pvec-empty)))))
+      (if (null offsets) (a/err "ERR_INVALID_ARG" "hybrid CSR offsets must span the index buffer in order")
+        (dedup ix iw n (a/Config-rows cfg) (a/Config-cap cfg) 0 (map)
+          (make-Batch offsets (pvec-empty) (pvec-empty) (pvec-empty) nil nil)))))
+
+  ;; Pin every hit before scanning the tail once. No slot is selected twice.
+  (def- hits ((cache Cache) (keys (pvec i64)) (i i64) (pins (map i64 bool)) (out (pvec i64))) -> (pair (map i64 bool) (pvec i64))
+    (if (= i (pvec-len keys)) (cons pins out)
+      (let ((slot (map-get-or (Cache-keys cache) (pvec-ref keys i) -1)))
+        (hits cache keys (fx+ i 1) (if (>= slot 0) (map-put pins slot t) pins) (pvec-push out slot)))))
+  (def- victims ((slots (pvec Slot)) (pins (map i64 bool)) (out (pvec i64)) (i i64) (tail i64)
+                 (miss (list i64)) (dirty (list i64)) (b Batch)) -> Batch
+    (cond
+      ((= i (pvec-len out)) (make-Batch (Batch-offsets b) (Batch-refs b) (Batch-keys b) out (reverse miss) (reverse dirty)))
+      ((>= (pvec-ref out i) 0) (victims slots pins out (fx+ i 1) tail miss dirty b))
+      (t (let ((slot (pvec-ref slots tail)))
+           (if (map-has pins tail)
+             (victims slots pins out i (Slot-prev slot) miss dirty b)
+             (victims slots pins (pvec-set out i tail) (fx+ i 1) (Slot-prev slot) (cons i miss)
+               (if (Slot-dirty slot) (cons tail dirty) dirty) b))))))
+  (def reserve ((c Cache) (b Batch)) -> Batch
+    (let ((p (hits c (Batch-keys b) 0 (map) (pvec-empty))))
+      (victims (Cache-slots c) (car p) (cdr p) 0 (Cache-tail c) nil nil b)))
+
+  ;; Constant neighbor updates per touched row; do not scan for a key or move payload bytes.
+  (def- prev! ((slots (pvec Slot)) (i i64) (p i64)) -> (pvec Slot)
+    (let ((s (pvec-ref slots i))) (pvec-set slots i (make-Slot (Slot-key s) p (Slot-next s) (Slot-dirty s) (Slot-data s)))))
+  (def- next! ((slots (pvec Slot)) (i i64) (n i64)) -> (pvec Slot)
+    (let ((s (pvec-ref slots i))) (pvec-set slots i (make-Slot (Slot-key s) (Slot-prev s) n (Slot-dirty s) (Slot-data s)))))
+  (def- touch ((c Cache) (i i64)) -> Cache
+    (if (= i (Cache-head c)) c
+      (let* ((slots (Cache-slots c)) (s (pvec-ref slots i)) (p (Slot-prev s)) (n (Slot-next s))
+             (h (Cache-head c)) (slots1 (next! slots p n))
+             (slots2 (if (< n 0) slots1 (prev! slots1 n p)))
+             (slots3 (pvec-set (prev! slots2 h i) i (make-Slot (Slot-key s) -1 h (Slot-dirty s) (Slot-data s)))))
+        (make-Cache slots3 (Cache-keys c) i (if (< n 0) p (Cache-tail c))
+          (Cache-hits c) (Cache-misses c) (Cache-evictions c) (Cache-writes c)))))
+
+  ;; Publish all reserved rows in order, after guarded reads/writebacks and scatter enqueue succeed.
+  (def- replace-slot ((c Cache) (i i64) (key i64) (row str)) -> Cache
+    (let* ((slots (Cache-slots c)) (s (pvec-ref slots i)) (old (Slot-key s)) (keys (Cache-keys c)))
+      (make-Cache (pvec-set slots i (make-Slot key (Slot-prev s) (Slot-next s) nil row))
+        (map-put (if (< old 0) keys (map-del keys old)) key i) (Cache-head c) (Cache-tail c)
+        (Cache-hits c) (fx+ (Cache-misses c) 1) (fx+ (Cache-evictions c) (if (< old 0) 0 1))
+        (fx+ (Cache-writes c) (if (Slot-dirty s) 1 0)))))
+  (def- hit ((c Cache)) -> Cache
+    (make-Cache (Cache-slots c) (Cache-keys c) (Cache-head c) (Cache-tail c)
+      (fx+ (Cache-hits c) 1) (Cache-misses c) (Cache-evictions c) (Cache-writes c)))
+  (def- commit-loop ((c Cache) (b Batch) (i i64) (ms (list i64)) (new (list str))) -> Cache
+    (if (= i (pvec-len (Batch-keys b))) c
+      (let* ((slot (pvec-ref (Batch-slots b) i)) (m (and (not (null ms)) (= i (car ms))))
+             (c1 (if m (replace-slot c slot (pvec-ref (Batch-keys b) i) (car new)) (hit c))))
+        (commit-loop (touch c1 slot) b (fx+ i 1) (if m (cdr ms) ms) (if m (cdr new) new)))))
+  (def commit ((c Cache) (b Batch) (rows (list str))) -> Cache (commit-loop c b 0 (Batch-missing b) rows))
+
+  ;; Flush scans physical slot order and clears flags only after both files sync successfully.
+  (def- collect-dirty ((slots (pvec Slot)) (i i64) (out (list i64))) -> (list i64)
+    (if (< i 0) out
+      (collect-dirty slots (fx- i 1) (if (Slot-dirty (pvec-ref slots i)) (cons i out) out))))
+  (def dirty-slots ((c Cache)) -> (list i64) (collect-dirty (Cache-slots c) (fx- (pvec-len (Cache-slots c)) 1) nil))
+  (def set-row ((c Cache) (i i64) (dirty bool) (data str)) -> Cache
+    (let ((s (pvec-ref (Cache-slots c) i)))
+      (make-Cache (pvec-set (Cache-slots c) i (make-Slot (Slot-key s) (Slot-prev s) (Slot-next s) dirty data))
+        (Cache-keys c) (Cache-head c) (Cache-tail c) (Cache-hits c) (Cache-misses c) (Cache-evictions c) (Cache-writes c))))
+  (def finish-flush ((c Cache) (xs (list i64))) -> Cache
+    (if (null xs) c
+      (let* ((i (car xs)) (v (set-row c i nil (Slot-data (pvec-ref (Cache-slots c) i)))))
+        (finish-flush (make-Cache (Cache-slots v) (Cache-keys v) (Cache-head v) (Cache-tail v)
+                         (Cache-hits v) (Cache-misses v) (Cache-evictions v) (fx+ (Cache-writes v) 1)) (cdr xs)))))
+
+  ;; Build links in reverse CSR order to produce forward occurrence chains per unique row.
+  (def- head-init ((i i64) (out (pvec i64))) -> (pvec i64)
+    (if (= i 0) out (head-init (fx- i 1) (pvec-push out 4294967295))))
+  (def- links ((b Batch) (bag i64) (j i64) (heads (pvec i64)) (out (list str))) -> (pair (pvec i64) (list str))
+    (cond ((< bag 0) (cons heads out))
+      ((< j (pvec-ref (Batch-offsets b) bag)) (links b (fx- bag 1) j heads out))
+      (t (let ((u (pvec-ref (Batch-refs b) j)))
+           (links b bag (fx- j 1) (pvec-set heads u j)
+             (cons (bytes-u32 bag) (cons (bytes-u32 (pvec-ref heads u)) out)))))))
+  (def- prepend-unique ((slots (pvec i64)) (heads (pvec i64)) (i i64) (out (list str))) -> (list str)
+    (if (< i 0) out
+      (prepend-unique slots heads (fx- i 1) (cons (bytes-u32 (pvec-ref slots i)) (cons (bytes-u32 (pvec-ref heads i)) out)))))
+  (def- prepend-refs ((b Batch) (i i64) (out (list str))) -> (list str)
+    (if (< i 0) out
+      (prepend-refs b (fx- i 1) (cons (bytes-u32 (pvec-ref (Batch-slots b) (pvec-ref (Batch-refs b) i))) out))))
+  (def- prepend-offsets ((off (pvec i64)) (i i64) (out (list str))) -> (list str)
+    (if (< i 0) out (prepend-offsets off (fx- i 1) (cons (bytes-u32 (pvec-ref off i)) out))))
+  (def batch-work ((b Batch) (back bool)) -> str
+    (let* ((o (Batch-offsets b)) (n (fx- (pvec-len (Batch-refs b)) 1)) (slots (Batch-slots b))
+           (rest (if back
+                   (let ((l (links b (fx- (pvec-len o) 2) n (head-init (pvec-len slots) (pvec-empty)) nil)))
+                     (prepend-unique slots (car l) (fx- (pvec-len slots) 1) (cdr l)))
+                   (prepend-refs b n nil))))
+      (bytes-concat (prepend-offsets o (fx- (pvec-len o) 1) rest)))))

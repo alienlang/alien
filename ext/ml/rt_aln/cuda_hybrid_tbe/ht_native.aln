@@ -1,0 +1,177 @@
+;;; Native CUDA, cuBLAS and NCCL driver adapter. It owns no context and stores
+;;; only resolved symbol addresses, never Alien or foreign closures.
+(module ht_native
+  (import ht_abi :as a)
+  (import ht_io :as io)
+  (import ht_runtime :as h)
+  (import emit_hybrid_tbe :as emit)
+  (export NativeDriver native-driver-open native-driver-close)
+
+  (extern-c open-library "dlopen" ((name c-str) (flags i32)) -> c-ptr)
+  (extern-c load-symbol "dlsym" ((library c-ptr) (name c-str)) -> c-ptr)
+  (extern-c close-library "dlclose" ((library c-ptr)) -> i32)
+  (extern-c pause-us "usleep" ((us u32)) -> i32)
+  (extern-c monotonic "clock_gettime" ((which i32) (out c-ptr)) -> i32)
+
+  ;; The current context and optional cublasLtHandle_t belong to the integrating runtime.
+  (struct NativeDriver (cuda int) (blas int) (nccl int) (blas-handle int) (syms (map sym int)))
+  (def- symbols ((lib int) (names (list (pair sym str))) (out (map sym int))) -> (map sym int) !ffi
+    (if (or (= lib 0) (null names)) out
+      (let* ((item (car names)) (addr (a/addr (load-symbol lib (cdr item)))))
+        (symbols lib (cdr names) (if (= addr 0) out (map-put out (car item) addr))))))
+
+  ;; Resolve required driver entry points before returning a usable adapter.
+  (def native-driver-open ((blas-handle int) (blas-library str) (nccl-library str)) -> a/Reply !ffi
+    (let* ((cuda (open-library "libcuda.so.1" 2))
+           (cn '((alloc . "cuMemAlloc_v2") (free . "cuMemFree_v2") (host-alloc . "cuMemHostAlloc")
+                 (host-free . "cuMemFreeHost") (htod . "cuMemcpyHtoD_v2") (dtoh . "cuMemcpyDtoH_v2")
+                 (htod-async . "cuMemcpyHtoDAsync_v2") (dtoh-async . "cuMemcpyDtoHAsync_v2")
+                 (dtod-async . "cuMemcpyDtoDAsync_v2") (launch . "cuLaunchKernel") (stream-new . "cuStreamCreate")
+                 (stream-free . "cuStreamDestroy_v2") (stream-sync . "cuStreamSynchronize")
+                 (stream-wait . "cuStreamWaitEvent") (event-new . "cuEventCreate") (event-free . "cuEventDestroy_v2")
+                 (event-record . "cuEventRecord") (event-sync . "cuEventSynchronize") (event-query . "cuEventQuery")
+                 (ctx-sync . "cuCtxSynchronize") (capture-state . "cuStreamIsCapturing") (module-load . "cuModuleLoadDataEx")
+                 (module-free . "cuModuleUnload") (module-function . "cuModuleGetFunction")))
+           (cs (symbols cuda cn (map))))
+      (if (not (= (len cs) (len cn)))
+        (progn (if (not (= cuda 0)) (close-library cuda) 0)
+          (a/err "ERR_UNSUPPORTED" "hybrid cache requires sm_80 CUDA with pinned DMA and events"))
+        (let* ((blas (if (equal blas-library "") 0 (open-library blas-library 2)))
+               (nccl (if (equal nccl-library "") 0 (open-library nccl-library 2)))
+               (bs (symbols blas '((gemm . "cublasLtMatmul") (gemm-desc . "cublasLtMatmulDescCreate")
+                                    (gemm-desc-free . "cublasLtMatmulDescDestroy") (layout . "cublasLtMatrixLayoutCreate")
+                                    (layout-free . "cublasLtMatrixLayoutDestroy")) cs))
+               (ns (symbols nccl '((nccl-start . "ncclGroupStart") (nccl-end . "ncclGroupEnd")
+                                  (nccl-send . "ncclSend") (nccl-recv . "ncclRecv")
+                                  (nccl-allgather . "ncclAllGather") (nccl-abort . "ncclCommAbort")) bs)))
+          (a/ok (make-NativeDriver cuda blas nccl (a/addr blas-handle) ns))))))
+
+  ;; Call after runtime teardown and after the integrating host has retired its context.
+  (def native-driver-close ((d NativeDriver)) -> nil !ffi
+    (if (= (NativeDriver-nccl d) 0) 0 (close-library (NativeDriver-nccl d)))
+    (if (= (NativeDriver-blas d) 0) 0 (close-library (NativeDriver-blas d)))
+    (close-library (NativeDriver-cuda d))
+    nil)
+
+  ;; All call signatures are concrete C ABIs; no indirect Alien effect calls.
+  (defmacro native (sig f &rest args) `(call-c-fn (c-fn ,sig -> i32) ,f ,@args))
+  (def- fn-at ((d NativeDriver) (op sym)) -> int (map-get-or (NativeDriver-syms d) op 0))
+  (def- status ((rc i64)) -> (pair i64 any) (cons rc nil))
+  ;; Allocate the zero-filled out cell outside the moving heap.
+  (def- out-cell () -> int !ffi (ffi-alloc-buf 8))
+  (def- out-done ((p int) (rc i64)) -> (pair i64 any) !ffi
+    (let ((v (if (= rc 0) (ffi-read-u64 p 0) 0)))
+      (ffi-free-buf p 8)
+      (cons rc v)))
+  (defmacro out-call (p call)
+    `(let ((,p (out-cell))) (out-done ,p ,call)))
+
+  ;; Kernel params is an array of pointers to shadow cells, not the argument values.
+  (def- pack-args ((p int) (args (vec int)) (i i64) (n i64)) -> nil !ffi
+    (if (= i n) nil
+      (let* ((off (fx* i 8)) (cell (+ p (* n 8) off)))
+        (ffi-write-u64 p off cell)
+        (ffi-write-u64 cell 0 (at args i))
+        (pack-args p args (fx+ i 1) n))))
+  (def- launch ((f int) (x (vec any))) -> i64 !ffi
+    (let* ((args (at x 9)) (n (len args)) (size (fx* n 16)) (p (ffi-alloc-buf size)))
+      (pack-args p args 0 n)
+      (let ((rc (native (u64 u32 u32 u32 u32 u32 u32 u32 u64 c-ptr c-ptr) f (at x 0)
+                   (at x 1) (at x 2) (at x 3) (at x 4) (at x 5) (at x 6) (at x 7) (at x 8) p 0)))
+        (ffi-free-buf p size) rc)))
+
+  ;; A bounded collective wait polls the exact event and never stalls on later work.
+  (def- now-ns ((p int)) -> int !ffi
+    (if (= (monotonic 1 p) 0) (+ (* (ffi-read-i64 p 0) 1000000000) (ffi-read-i64 p 8)) -1))
+  (def- poll-event ((query int) (event int) (clock int) (start int) (budget int) (attempt i64)) -> i64 !ffi
+    (let ((rc (native (u64) query event)))
+      (if (not (= rc 600)) rc
+        (let ((now (now-ns clock)))
+          (cond ((< now 0) 999)
+                ((>= (- now start) budget) -10001)
+                (t (if (>= attempt 32) (pause-us 50) 0)
+                   (poll-event query event clock start budget (fx+ attempt 1))))))))
+  (def- sync-event ((d NativeDriver) (sync int) (ev int) (ms i64)) -> i64 !ffi
+    (if (> ms 0)
+      (let* ((p (ffi-alloc-buf 16)) (start (now-ns p))
+             (rc (if (< start 0) 999 (poll-event (fn-at d 'event-query) ev p start (* ms 1000000) 0))))
+        (ffi-free-buf p 16) rc)
+      (native (u64) sync ev)))
+
+  ;; cuBLAS expects column-major B,A for a row-major A*B. Validate each
+  ;; device extent before issuing the vendor call.
+  (def- dtype ((dt sym)) -> i64 (case dt (f32 0) (f64 1) (f16 2) (bf16 14) (else -1)))
+  (def- gemm-layout ((fn int) (r (pair i64 any)) (dt i64) (m i64) (n i64)) -> (pair i64 any) !ffi
+    (if (not (= (car r) 0)) (cons (car r) 0)
+      (out-call p (native (c-ptr i32 u64 u64 i64) fn p dt m n m))))
+  (def- vendor-free ((fn int) (p (pair i64 any))) -> nil !ffi
+    (if (= (car p) 0) (native (u64) fn (cdr p)) 0) nil)
+  (def- matmul ((d NativeDriver) (f int) (x (vec any)) (dt i64) (dtc i64)) -> i64 !ffi
+    (let* ((m (at x 3)) (n (at x 4)) (k (at x 5)) (make (fn-at d 'layout)) (desc (fn-at d 'gemm-desc))
+           (del (fn-at d 'layout-free)) (del-desc (fn-at d 'gemm-desc-free)))
+      (if (or (= make 0) (= desc 0) (= del 0) (= del-desc 0)) -10002
+        (let* ((scale (if (= dt 1) 1 0))
+               (op (out-call p (native (c-ptr i32 i32) desc p (if (= dt 1) 70 68) scale)))
+               (b (gemm-layout make op dt n k)) (a (gemm-layout make b dt k m)) (c (gemm-layout make a dtc n m))
+               (rc (if (not (= (car c) 0)) (car c)
+                     (let* ((p (ffi-alloc-buf 16)) (out (h/Tensor-address (at x 2)))
+                            (_ (if (= dt 1) (ffi-write-f64 p 0 1.0) (ffi-write-f32 p 0 1.0)))
+                            (rc (native (u64 u64 c-ptr u64 u64 u64 u64 c-ptr u64 u64 u64 u64 c-ptr c-ptr u64 u64) f
+                                  (NativeDriver-blas-handle d) (cdr op) p (h/Tensor-address (at x 1)) (cdr b)
+                                  (h/Tensor-address (at x 0)) (cdr a) (+ p 8) out (cdr c) out (cdr c) 0 0 0 (at x 6))))
+                       (ffi-free-buf p 16) rc))))
+          (vendor-free del c) (vendor-free del a) (vendor-free del b) (vendor-free del-desc op)
+          (if (> rc 0) (- -11000 rc) rc)))))
+  (def- gemm ((d NativeDriver) (f int) (x (vec any))) -> i64 !ffi
+    (let* ((a (at x 0)) (b (at x 1)) (c (at x 2)) (m (at x 3)) (n (at x 4)) (k (at x 5))
+           (dt (dtype (h/Tensor-type a))) (dtc (dtype (h/Tensor-type c))))
+      (cond
+        ((= (NativeDriver-blas-handle d) 0) -10002)
+        ((or (< dt 0) (not (= dt (dtype (h/Tensor-type b)))) (< dtc 0)
+             (not (= dt dtc))
+             (= (h/Tensor-address a) (h/Tensor-address c)) (= (h/Tensor-address b) (h/Tensor-address c))
+             (h/Tensor-ro c) (h/Tensor-mapped a) (h/Tensor-mapped b) (h/Tensor-mapped c)
+             (< (h/Tensor-count a) (* m k)) (< (h/Tensor-count b) (* k n)) (< (h/Tensor-count c) (* m n))) -10003)
+        (t (matmul d f x dt dtc)))))
+
+  ;; NCCL status values overlap CUDA fatal codes. Keep the namespaces distinct.
+  (def- nccl-status ((rc i64)) -> (pair i64 any)
+    (status (if (= rc 0) 0 (fx- -12000 rc))))
+
+  ;; Host read/write accesses only pinned buffers owned by this runtime.
+  (def- execute ((d NativeDriver) (op sym) (x (vec any))) -> (pair i64 any) !ffi
+    (let ((f (fn-at d op)))
+      (cond
+        ((eq op 'host-write) (progn (ffi-write-bytes (at x 0) (len (at x 1)) (at x 1)) (status 0)))
+        ((eq op 'host-read) (cons 0 (ffi-read-str (at x 0) (at x 1))))
+        ((= f 0) (status -10002))
+        (t (case op
+          (alloc (out-call p (native (c-ptr u64) f p (at x 0))))
+          (host-alloc (out-call p (native (c-ptr u64 u32) f p (at x 0) (at x 1))))
+          ((stream-new event-new) (out-call p (native (c-ptr u32) f p (at x 0))))
+          (capture-state (out-call p (native (u64 c-ptr) f (at x 0) p)))
+          (module-load (out-call p (native (c-ptr c-str u32 c-ptr c-ptr) f p (emit/emit-hybrid-tbe-ptx) 0 0 0)))
+          (module-function (out-call p (native (c-ptr u64 c-str) f p (at x 0) (at x 1))))
+          ((free host-free stream-free stream-sync event-free module-free) (status (native (u64) f (at x 0))))
+          (nccl-abort (nccl-status (native (u64) f (at x 0))))
+          ((nccl-start nccl-end) (nccl-status (native () f)))
+          (ctx-sync (status (native () f)))
+          (stream-wait (status (native (u64 u64 u32) f (at x 0) (at x 1) (at x 2))))
+          (event-record (status (native (u64 u64) f (at x 0) (at x 1))))
+          (event-sync (status (sync-event d f (at x 0) (at x 1))))
+          ((htod-async dtoh-async dtod-async) (status (native (u64 u64 u64 u64) f (at x 0) (at x 1) (at x 2) (at x 3))))
+          (htod (let* ((n (len (at x 1))) (p (ffi-alloc-buf n))
+                       (_ (ffi-write-bytes p n (at x 1))) (rc (native (u64 c-ptr u64) f (at x 0) p n)))
+                  (ffi-free-buf p n) (status rc)))
+          (dtoh (let* ((n (at x 1)) (p (ffi-alloc-buf n)) (rc (native (c-ptr u64 u64) f p (at x 0) n))
+                       (b (if (= rc 0) (ffi-read-str p n) "")))
+                  (ffi-free-buf p n) (cons rc b)))
+          (launch (status (launch f x)))
+          (gemm (status (gemm d f x)))
+          (nccl-allgather (nccl-status (native (u64 u64 u64 i32 u64 u64) f (at x 0) (at x 1) (at x 2) 1 (at x 3) (at x 4))))
+          ((nccl-send nccl-recv)
+           (nccl-status (native (u64 u64 i32 i32 u64 u64) f (at x 0) (at x 1) 1 (at x 2) (at x 3) (at x 4))))
+          (else (error "unrecognized hybrid CUDA driver operation")))))))
+  (impl (io/HybridTbeDriver NativeDriver !ffi)
+    (def cuda-call ((d NativeDriver) (op sym) (x (vec any))) -> (pair (pair i64 any) NativeDriver) !ffi
+      (cons (execute d op x) d))))

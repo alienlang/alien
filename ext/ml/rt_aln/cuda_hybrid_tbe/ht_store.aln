@@ -1,0 +1,171 @@
+;;; Sparse anonymous backing and descriptor-relative POSIX backing.
+(module ht_store
+  (import ht_abi :as a)
+  (import ht_io :as io)
+  (import str :as s)
+  (export memory-store MemoryStore memory-call file-store file-store-with-unsafe-paths PosixStore)
+
+  ;; Anonymous backing is zero-filled on demand and accepts arbitrary positional ranges.
+  (struct Image (size i64) (ro bool) (pages (map i64 str)))
+  (struct MemoryStore (next i64) (files (map i64 Image)))
+  (def memory-store () -> MemoryStore (make-MemoryStore 1 (map)))
+
+  ;; Read and update only the intersecting pages, never the whole backing.
+  (def- read-pages ((pages (map i64 str)) (at i64) (left i64) (parts (list str))) -> str
+    (if (= left 0) (bytes-concat (reverse parts))
+      (let* ((off (fxand at 4095)) (n (a/min-i left (fx- 4096 off))) (page (get pages (fxshr at 12)))
+             (part (if (null page) (a/zeros n) (sub page off (fx+ off n)))))
+        (read-pages pages (fx+ at n) (fx- left n) (cons part parts)))))
+  (def- write-pages ((pages (map i64 str)) (at i64) (b str) (p i64)) -> (map i64 str)
+    (if (= p (len b)) pages
+      (let* ((i (fxshr at 12)) (off (fxand at 4095)) (n (a/min-i (fx- (len b) p) (fx- 4096 off)))
+             (end (fx+ off n)) (page (or (get pages i) (a/zeros 4096)))
+             (out (cat (sub page 0 off) (sub b p (fx+ p n)) (sub page end 4096))))
+        (write-pages (map-put pages i out) (fx+ at n) b (fx+ p n)))))
+
+  ;; Test and CPU-only applications can use the standalone anonymous store.
+  (def memory-call ((s MemoryStore) (op sym) (args (vec any))) -> (pair a/Reply MemoryStore)
+    (if (eq op 'open)
+      (if (not (equal (at args 0) "-")) (cons (a/err "ERR_IO" "cannot open hybrid backing file") s)
+        (let* ((id (MemoryStore-next s)) (n (at args 1)) (ro (at args 2)))
+          (cons (a/ok (io/make-File (- 0 id) nil nil n "-"))
+            (make-MemoryStore (fx+ id 1) (map-put (MemoryStore-files s) id (make-Image n ro (map)))))))
+      (let* ((id (- 0 (io/File-token (at args 0)))) (fs (MemoryStore-files s)) (img (get fs id))
+             (pos (if (>= (len args) 2) (at args 1) 0))
+             (n (cond ((eq op 'pread) (at args 2)) ((eq op 'pwrite) (len (at args 2))) (t 0))))
+        (cond
+          ((or (null img) (< pos 0) (< n 0) (> (+ pos n) (Image-size img)))
+           (cons (a/err "ERR_IO" "hybrid backing I/O fault") s))
+          ((eq op 'pread) (cons (a/ok (read-pages (Image-pages img) pos n nil)) s))
+          ((eq op 'pwrite)
+           (if (Image-ro img) (cons (a/err "ERR_IO" "hybrid backing is read-only") s)
+             (cons (a/ok nil) (MemoryStore-with-files s
+               (map-put fs id (Image-with-pages img (write-pages (Image-pages img) pos (at args 2) 0)))))))
+          ((eq op 'close) (cons (a/ok nil) (MemoryStore-with-files s (map-del fs id))))
+          ((or (eq op 'extent) (eq op 'fsync)) (cons (a/ok nil) s))
+          (t (error "invalid hybrid store operation"))))))
+  (impl (io/HybridTbeStore MemoryStore)
+    (def store-call ((s MemoryStore) (op sym) (args (vec any))) -> (pair a/Reply MemoryStore)
+      (memory-call s op args)))
+
+  ;; The host supplies its session descriptor, uid, and cache directory identity.
+  ;; Extra roots, including a configured TMPDIR, are (absolute path . open fd).
+  (struct PosixStore (anon MemoryStore) (session-path str) (session-fd i64) (uid i64)
+                     (roots (list (pair str i64))) (cache-id any) (unsafe bool))
+  (def file-store ((path str) (fd i64) (uid i64) (roots (list (pair str i64))) (cache-id any)) -> PosixStore
+    (make-PosixStore (memory-store) path fd uid roots cache-id nil))
+  ;; Only the embedding host may honor ALIEN_ML_ALLOW_UNSAFE_PATHS=1.
+  (def file-store-with-unsafe-paths ((s PosixStore) (enable bool)) -> PosixStore
+    (PosixStore-with-unsafe s enable))
+
+  ;; Never allow dot-dot, embedded NUL, or a path component longer than NAME_MAX.
+  (def- parts ((xs (list str)) (out (list str))) -> any
+    (if (null xs) (reverse out)
+      (let ((c (car xs)))
+        (cond ((or (equal c "") (equal c ".")) (parts (cdr xs) out))
+              ((or (equal c "..") (> (len c) 255) (>= (string-find c (sub (bytes-u32 0) 0 1) 0) 0)) nil)
+              (t (parts (cdr xs) (cons c out)))))))
+  ;; Longest matching path component prefix wins, even if roots were not sorted.
+  (def- select-root ((roots (list (pair str i64))) (p str) (score i64) (out any)) -> any
+    (if (null roots) out
+      (let* ((r (car roots)) (xs (parts (s/split-str (car r) "/") nil))
+             (pre (if xs (cat "/" (string-join xs "/") "/") "/")) (n (len pre)))
+        (if (and (string-eq-at (car r) 0 "/") (> n score) (< n (len p)) (string-eq-at p 0 pre))
+          (select-root (cdr roots) p n (cons (cdr r) (s/split-str (sub p n (len p)) "/")))
+          (select-root (cdr roots) p score out)))))
+  (def- valid-leaf? ((x str)) -> bool
+    (and (> (len x) 0) (<= (len x) 255) (not (equal x ".")) (not (equal x ".."))))
+  (def- resolve ((s PosixStore) (path str)) -> any
+    (let* ((raw (s/split-str path "/")) (leaf (car (reverse raw))) (xs (parts raw nil)))
+      (cond
+        ((or (null xs) (>= (len path) 4096) (not (valid-leaf? leaf))) nil)
+        ((string-eq-at path 0 "/")
+         (let* ((p (cat "/" (string-join xs "/")))
+                (roots (cons (cons (PosixStore-session-path s) (PosixStore-session-fd s))
+                         (append (PosixStore-roots s) (list (cons "/tmp" -100))))))
+           (select-root roots p 0 nil)))
+        ((< (PosixStore-session-fd s) 0) nil)
+        (t (cons (PosixStore-session-fd s) xs)))))
+
+  (def- identity ((stat any)) -> any (if (vecp stat) (cons (at stat 0) (at stat 1)) nil))
+  (def- foreign? ((s PosixStore) (component str) (own bool)) -> bool
+    (and (not own) (or (string-eq-at component 0 ".alien-ml-init-")
+                       (string-eq-at component 0 (cat "alien-ml-" (str (PosixStore-uid s)) "-")))))
+  (def- reserved? ((leaf str) (own bool)) -> bool
+    (or (string-eq-at leaf 0 ".")
+      (and own (or (equal leaf "rt.sock") (equal leaf "rpc.shm") (equal leaf "bulk-in.bin") (equal leaf "bulk-out.bin")
+                   (equal leaf "bulk-arena-in.bin") (equal leaf "bulk-arena-out.bin")
+                   (and (s/ends-with leaf ".bin")
+                        (or (and (> (len leaf) 6) (string-eq-at leaf 0 "b_"))
+                            (and (> (len leaf) 15) (string-eq-at leaf 0 "bulk-ulbuf-"))))))))
+  (def- denied () -> a/Reply (a/err "ERR_INVALID_ARG" "path is not allowed by the runtime path policy"))
+  (def- open-leaf ((s PosixStore) (dfd i64) (leaf str) (path str) (size i64) (ro bool)) -> a/Reply !fs
+    (let* ((unsafe (PosixStore-unsafe s)) (fd (fd-openat dfd leaf (fx+ (if unsafe 128 192) (if ro 0 2)) 0))
+           (st (if (< fd 0) nil (fd-fstat fd))))
+      (cond
+        ((< fd 0) (a/err "ERR_IO" "cannot open hybrid backing file"))
+        ((or (not (vecp st)) (not (= (fxand (at st 3) 61440) 32768)) (< (at st 4) size))
+         (progn (fd-close fd) (a/err "ERR_IO" "hybrid backing must be a regular file of the requested size")))
+        ((and (not ro) (not unsafe) (not (= (at st 2) (PosixStore-uid s))))
+         (progn (fd-close fd) (a/err "ERR_INVALID_ARG" "existing destination is not owned by this user")))
+        (t (a/ok (io/make-File fd (at st 0) (at st 1) size path))))))
+  (def- walk ((s PosixStore) (dfd i64) (owned bool) (xs (list str)) (path str) (size i64) (ro bool) (sess any)
+              (component str) (blocked bool)) -> a/Reply !fs
+    (let* ((id (identity (fd-fstat dfd))) (own (and sess (equal id sess)))
+           (blocked (or blocked (and (not ro) (or (and id (equal id (PosixStore-cache-id s)))
+                                                (string-eq-at component 0 "alien-ml-cache-"))))))
+      (cond
+        ((foreign? s component own) (progn (if owned (fd-close dfd) nil) (denied)))
+        ((null (cdr xs))
+         (let ((r (if (and (not ro) (or blocked (reserved? (car xs) own))) (denied)
+                    (open-leaf s dfd (car xs) path size ro))))
+           (if owned (fd-close dfd) nil) r))
+        (t (let ((next (fd-openat dfd (car xs) 576 0)))
+             (if owned (fd-close dfd) nil)
+             (if (< next 0) (a/err "ERR_IO" "cannot walk hybrid backing path")
+               (walk s next t (cdr xs) path size ro sess (car xs) blocked)))))))
+  (def- unsafe-open ((s PosixStore) (p str) (size i64) (ro bool)) -> a/Reply !fs
+    (let* ((xs (reverse (s/split-str p "/"))) (leaf (car xs)))
+      (if (or (>= (len p) 4096) (not (valid-leaf? leaf)) (>= (string-find p (sub (bytes-u32 0) 0 1) 0) 0)) (denied)
+        (let* ((parent (if (null (cdr xs)) "." (string-join (reverse (cdr xs)) "/")))
+               (fd (fd-open (if (equal parent "") "/" parent) 512 0)))
+          (if (< fd 0) (a/err "ERR_IO" "cannot walk hybrid backing path")
+            (let ((r (open-leaf s fd leaf p size ro))) (fd-close fd) r))))))
+
+  ;; POSIX positional I/O does not map files into CUDA or expose SIGBUS on truncation.
+  (def- read-all ((fd i64) (pos i64) (left i64) (out (list str))) -> a/Reply (!fs-ro !try)
+    (if (= left 0) (a/ok (bytes-concat (reverse out)))
+      (let* ((res (xa-try (lambda () -> str (fd-pread fd left pos))))
+             (b (if (eq (at res 0) 'ok) (at res 1) "")))
+        (if (= (len b) 0) (a/err "ERR_IO" "hybrid backing read failed")
+          (read-all fd (fx+ pos (len b)) (fx- left (len b)) (cons b out))))))
+  (def- write-all ((fd i64) (pos i64) (b str) (at i64)) -> a/Reply !fs
+    (if (= at (len b)) (a/ok nil)
+      (let ((n (fd-pwrite fd (sub b at (len b)) pos)))
+        (if (<= n 0) (a/err "ERR_IO" "hybrid backing write failed")
+          (write-all fd (fx+ pos n) b (fx+ at n))))))
+  (def- posix-call ((s PosixStore) (op sym) (args (vec any))) -> a/Reply (!fs !try)
+    (if (eq op 'open)
+      (let ((p (at args 0)))
+        (if (PosixStore-unsafe s) (unsafe-open s p (at args 1) (at args 2))
+          (let ((r (resolve s p)))
+            (if (null r) (denied)
+              (let* ((tmp (= (car r) -100)) (fd (if tmp (fd-open "/tmp" 512 0) (car r)))
+                     (session (if (< (PosixStore-session-fd s) 0) nil (identity (fd-fstat (PosixStore-session-fd s))))))
+                (if (< fd 0) (a/err "ERR_IO" "cannot walk hybrid backing path")
+                  (walk s fd tmp (cdr r) p (at args 1) (at args 2) session "" nil)))))))
+      (let* ((f (at args 0)) (fd (io/File-token f)))
+        (cond
+          ((eq op 'pread) (read-all fd (at args 1) (at args 2) nil))
+          ((eq op 'pwrite) (write-all fd (at args 1) (at args 2) 0))
+          ((eq op 'extent) (if (>= (fd-size fd) (io/File-size f)) (a/ok nil)
+                             (a/err "ERR_IO" "hybrid backing was shortened or cannot be stat'ed")))
+          ((eq op 'fsync) (if (= (fd-fsync fd) 0) (a/ok nil) (a/err "ERR_IO" "cannot sync hybrid backing")))
+          ((eq op 'close) (progn (fd-close fd) (a/ok nil)))
+          (t (error "invalid hybrid store operation"))))))
+  (impl (io/HybridTbeStore PosixStore (!fs !try))
+    (def store-call ((s PosixStore) (op sym) (args (vec any))) -> (pair a/Reply PosixStore) (!fs !try)
+      (if (if (eq op 'open) (equal (at args 0) "-") (< (io/File-token (at args 0)) 0))
+        (let ((r (memory-call (PosixStore-anon s) op args)))
+          (cons (car r) (PosixStore-with-anon s (cdr r))))
+        (cons (posix-call s op args) s)))))
