@@ -1,0 +1,146 @@
+;;; tests/media/w5_camera/cases_a_mods/frame.aln -- Frame limits, plane geometry and premultiply checks, plus the half-black resize strip.
+
+(module w5_camera.cases_a_mods.frame
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_yuv :as myuv)
+  (import media_lut :as mlut)
+  (import media_resize :as mres)
+  (import media_filter :as mfilt)
+  (import media_pipeline :as mp)
+  (import w5_camera.common :as h)
+  (export test-frame-and-premul fill-half-bw!)
+
+  (def test-frame-and-premul ((errs (list str))) -> (list str)
+    (let* ((fl-neg (mf/frame-limits -5 -10 -1 -99))
+           (fl-big (mf/frame-limits 99999999 99999999 9999999999 99999999999))
+           (pl-neg (mf/pipeline-limits -1 -2))
+           (pl-big (mf/pipeline-limits 99999999999 99999999999999))
+           (e0 (h/chk (and (fx= (mf/framelimits-max-width fl-neg) 0)
+                         (fx= (mf/framelimits-max-height fl-neg) 0)
+                         (fx= (mf/framelimits-max-pixels fl-neg) 0)
+                         (fx= (mf/framelimits-max-bytes fl-neg) 0)
+                         (fx= (mf/framelimits-max-width fl-big) 1048576)
+                         (fx= (mf/framelimits-max-height fl-big) 1048576)
+                         (fx= (mf/framelimits-max-pixels fl-big) 1073741824)
+                         (fx= (mf/framelimits-max-bytes fl-big) 8589934592)
+                         (fx= (mf/pipelinelimits-max-working-bytes pl-neg) 0)
+                         (fx= (mf/pipelinelimits-max-work pl-neg) 0)
+                         (fx= (mf/pipelinelimits-max-working-bytes pl-big) 8589934592)
+                         (fx= (mf/pipelinelimits-max-work pl-big) 1099511627776))
+                    "limits-clamping" errs))
+           (fl (mf/frame-default-limits))
+           (pl (mf/pipeline-default-limits))
+           ;; Reject rgba8-premul in frame-make
+           (e1 (h/chk (h/is-err? (mf/frame-make-packed 2 2 'rgba8-premul (u8-vec-make 16 0) fl))
+                    "frame-make-reject-premul" e0))
+           ;; Unused slot rejection
+           (b4 (u8-vec-make 16 7))
+           (p-ok (mf/plane-make 0 0 8 4 2 2 4))
+           (e2 (h/chk (h/is-err? (mf/frame-make 2 2 'rgba8 (h/u8v2 b4 b4) (vec p-ok) fl))
+                    "unused-slot-rejected" e1))
+           ;; Identical-content buffers in distinct slots: charged separately (16 + 16 = 32 -> fits 32, fails 31)
+           (by (u8-vec-make 16 100))
+           (buv (u8-vec-make 8 128))
+           (py-s (mf/plane-make 0 0 4 1 4 4 1))
+           (puv-s (mf/plane-make 1 0 4 2 2 2 2))
+           (e3 (h/chk (and (res/ok-p (mf/frame-make 4 4 'nv12 (h/u8v2 by buv) (vec py-s puv-s)
+                                                  (mf/frame-limits 16 16 64 24)))
+                         (h/is-err? (mf/frame-make 4 4 'nv12 (h/u8v2 by buv) (vec py-s puv-s)
+                                                 (mf/frame-limits 16 16 64 23))))
+                    "distinct-slots-charge" e2))
+           ;; Adjacent yuv420-888 ps=2 views on one slot: union charged once (16 + 8 = 24 bytes, not 16+7+7=30)
+           ;; Also test frame-equal? logical equality between ps=1 planar and ps=2 interleaved yuv420-888!
+           (shared (u8-vec-make 24 90))
+           (pu-adj (mf/plane-make 0 16 4 2 2 2 1))
+           (pv-adj (mf/plane-make 0 17 4 2 2 2 1))
+           (pv-bad (mf/plane-make 0 18 4 2 2 2 1))
+           (p-y-pl (mf/plane-make 0 0 4 1 4 4 1))
+           (p-u-pl (mf/plane-make 1 0 2 1 2 2 1))
+           (p-v-pl (mf/plane-make 2 0 2 1 2 2 1))
+           (feq-yuv
+            (match (mf/frame-make 4 4 'yuv420-888 (h/u8v1 shared) (vec py-s pu-adj pv-adj) fl)
+              ((res/Err _) nil)
+              ((res/Ok f-ps2)
+               (match (mf/frame-make 4 4 'yuv420-888 (h/u8v3 (u8-vec-make 16 90) (u8-vec-make 4 90) (u8-vec-make 4 90))
+                                     (vec p-y-pl p-u-pl p-v-pl) fl)
+                 ((res/Err _) nil)
+                 ((res/Ok f-ps1) (mf/frame-equal? f-ps2 f-ps1))))))
+           (e4 (h/chk (and feq-yuv
+                         (res/ok-p (mf/frame-make 4 4 'yuv420-888 (h/u8v1 shared)
+                                                  (vec py-s pu-adj pv-adj)
+                                                  (mf/frame-limits 16 16 64 24)))
+                         (h/is-err? (mf/frame-make 4 4 'yuv420-888 (h/u8v1 shared)
+                                                 (vec py-s pu-adj pv-adj)
+                                                 (mf/frame-limits 16 16 64 23)))
+                         (h/is-err? (mf/frame-make 4 4 'yuv420-888 (h/u8v1 shared)
+                                                 (vec py-s pu-adj pv-bad) fl)))
+                    "yuv420-888-adj-union-and-logical-eq" e3))
+           ;; Overlap between Y and chroma rejected
+           (puv-ov (mf/plane-make 0 12 4 2 2 2 2))
+           (e5 (h/chk (h/is-err? (mf/frame-make 4 4 'nv21 (h/u8v1 shared) (vec py-s puv-ov) fl))
+                    "y-chroma-overlap-rejected" e4))
+           ;; Premultiply exactness + double-premultiply rejection + straight-alpha stage rejections
+           (pm-in (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+                    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 8 0)
+                      0 255) 1 128) 2 64) 3 0)
+                      4 200) 5 100) 6 50) 7 128))
+           (e6
+             (match (mf/frame-make-packed 2 1 'rgba8 pm-in fl)
+               ((res/Err _) (h/chk nil "premul-src-make" e5))
+               ((res/Ok f-in)
+                 (match (mf/premultiply f-in fl pl)
+                   ((res/Err _) (h/chk nil "premul-run" e5))
+                   ((res/Ok f-pm)
+                     (let* ((ob (mf/frame-buffer f-pm 0))
+                            (ok-vals (and (eq (mf/frame-format f-pm) 'rgba8-premul)
+                                          (fx= (u8-vec-ref ob 0) 0) (fx= (u8-vec-ref ob 1) 0)
+                                          (fx= (u8-vec-ref ob 2) 0) (fx= (u8-vec-ref ob 3) 0)
+                                          (fx= (u8-vec-ref ob 4) 100) (fx= (u8-vec-ref ob 5) 50)
+                                          (fx= (u8-vec-ref ob 6) 25) (fx= (u8-vec-ref ob 7) 128))))
+                       (->> e5
+                         (h/chk ok-vals "premul-exact-values")
+                         (h/chk
+                           (h/err-eq? (mf/premultiply f-pm fl pl) "media: premultiply requires straight rgba8")
+                           "double-premul-rejected")
+                         (h/chk (h/is-err? (mfilt/filter-frame f-pm nil fl pl))
+                           "filter-rejects-premul")
+                         (h/chk
+                           (h/is-err? (mres/resize-frame f-pm 1 1 (mres/ResizeBilinear) fl pl))
+                           "resize-rejects-premul")
+                         (h/chk
+                           (h/is-err? (mlut/lut-apply-frame f-pm (mlut/lut-g5-reference-33) fl pl))
+                           "lut-rejects-premul")
+                         (h/chk
+                           (h/is-err? (mp/pipeline-run f-pm
+                                      (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                                    (res/None) nil (mp/NoResize)) fl pl))
+                           "pipeline-rejects-premul"))))))))
+           ;; with-arena functional parity regression (256x256 premultiply inside arena vs outside arena)
+           (big-src (h/synth-u8 (fx* 256 (fx* 256 4)) 777))
+           (e7
+            (match (mf/frame-make-packed 256 256 'rgba8 big-src fl)
+              ((res/Err _) (h/chk nil "arena-src" e6))
+              ((res/Ok fbig)
+               (let ((out-ref (mf/premultiply fbig fl pl))
+                     (out-ar (with-arena (mf/premultiply fbig fl pl))))
+                 (match out-ref
+                   ((res/Err _) (h/chk nil "arena-ref-err" e6))
+                   ((res/Ok r0)
+                    (match out-ar
+                      ((res/Err _) (h/chk nil "arena-in-err" e6))
+                      ((res/Ok r1) (h/chk (mf/frame-equal? r0 r1) "with-arena-premul-parity" e6))))))))))
+      e7))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Resize oracles (32768->1 = 128, oversized intermediate) & band invariance
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fills half-0 / half-255 32768x1 gray8 strip.
+  (def fill-half-bw! ((v !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i 32768)
+      v
+      (fill-half-bw! (u8-vec-set v i (if (fx< i 16384) 0 255)) (fx+ i 1))))
+
+  ;; Tests resize edge cases and bit-identical band invariance across B=1,2,7,16,126 and media_par.
+)
