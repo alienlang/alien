@@ -1,0 +1,472 @@
+;;; xa_fuzz_a64.aln -- Opt-in AArch64 (-O1/-O2/-Os) & GC64K Differential Fuzz Family (`--family a64`)
+;;;
+;;; Generates programs targeting thin AArch64 codegen and GC64K surfaces:
+;;;   0: 32-bit vs 64-bit ops, sign/zero extension, u64 arithmetic/rotates/bswap, byte loads
+;;;   1: large stack frames (>504 B crossing ldp/stp limits), AArch64 boundary immediates, -Os outlining
+;;;   2: IEEE-754 floats, FMA, f32/f64 conversions, -0.0/Inf/NaN/subnormals, high FP spill pressure
+;;;   3: pair spilling, >8 stack args, unwind-protect MV + GC64K, old->young write barriers
+;;;   4: bit-fields (ubfx/sbfx/ubfiz), rotates, tbz/tbnz, shifted ALU, csel, strength-reduced div/mod
+;;;   5: vectors, strings, strbuf, auto-vectorized NEON loops, overlapping copies & LOS under GC64K
+
+;; Pool of 32-bit signed/unsigned boundary constants for sign-extension testing.
+(def- xaf-a64-i32-pool () -> (list str)
+  (list "0" "1" "-1" "127" "-128" "255" "32767" "-32768" "65535" "2147483647" "-2147483648"))
+
+;; Pool of AArch64 immediate encoding boundary constants (imm12, shifted imm12, movz/movk, bitmasks, fix61).
+(def- xaf-a64-imm-pool () -> (list str)
+  (list "0" "1" "-1" "7" "31" "63" "255" "4094" "4095" "4096" "4097" "-4095" "-4096" "-4097"
+        "16773120" "65535" "65536" "-65536" "2147483647" "-2147483648" "4294967295" "4294967296"
+        "1431655765" "858993459" "305419896" "1152921504606846975" "-1152921504606846976"))
+
+;; Pool of contiguous and repeating bitmasks exercising ARMv8 logical bitmask encodings.
+(def- xaf-a64-mask-pool () -> (list str)
+  (list "1" "7" "15" "63" "255" "4095" "65535" "1048575" "2147483647" "4294967295" "1431655765" "252645135"))
+
+;; Pool of IEEE-754 float values covering -0.0, fmov-imm8 boundaries, and subnormals.
+(def- xaf-a64-f64-pool () -> (list str)
+  (list "0.0" "(f64* -1.0 0.0)" "1.0" "-1.0" "0.5" "-0.5" "0.125" "1.5" "3.25" "-7.75"
+        "31.0" "0.1" "3.141592653589793" "1024.5" "-65535.25" "(bits->f64 1)"))
+
+;; Synthesize a random u64 expression mixing arithmetic, shifts, rotates, bswap, and carry/borrow.
+(def- xaf-a64-gen-u64 ((seed i64) (vars (list str)) (depth i64)) -> (values i64 str)
+  (if (fx<= depth 0)
+    (bind (s1 k) (xaf-rng-range seed 3)
+      (if (and (fx> k 0) (not (null vars)))
+        (xaf-rng-pick-or s1 vars "ua")
+        (bind (s2 c) (xaf-rng-pick-or s1 (xaf-a64-imm-pool) "0")
+          (values s2 (cat "(u64 " c ")")))))
+    (bind (s1 kind) (xaf-rng-range seed 7)
+      (cond
+        ((fx= kind 0)
+         (bind (s2 l) (xaf-a64-gen-u64 s1 vars (fx- depth 1))
+           (bind (s3 r) (xaf-a64-gen-u64 s2 vars (fx- depth 1))
+             (bind (s4 op) (xaf-rng-pick-or s3 (list "u64+" "u64-" "u64*" "u64-mulhi" "u64-xor" "u64-and" "u64-or") "u64+")
+               (values s4 (cat "(" op " " l " " r ")"))))))
+        ((fx= kind 1)
+         (bind (s2 l) (xaf-a64-gen-u64 s1 vars (fx- depth 1))
+           (bind (s3 sh) (xaf-rng-pick-or s2 (list "0" "1" "7" "15" "31" "32" "33" "63") "1")
+             (bind (s4 op) (xaf-rng-pick-or s3 (list "u64-shl" "u64-shr" "u64-sar" "u64-rotl" "u64-rotr") "u64-rotr")
+               (values s4 (cat "(" op " " l " " sh ")"))))))
+        ((fx= kind 2)
+         (bind (s2 l) (xaf-a64-gen-u64 s1 vars (fx- depth 1))
+           (bind (s3 r) (xaf-a64-gen-u64 s2 vars (fx- depth 1))
+             (bind (s4 op) (xaf-rng-pick-or s3 (list "u64-div" "u64-rem") "u64-div")
+               (values s4 (cat "(let ((__d " r ")) (" op " " l " (if (u64= __d (u64 0)) (u64 7) __d)))"))))))
+        ((fx= kind 3)
+         (bind (s2 l) (xaf-a64-gen-u64 s1 vars (fx- depth 1))
+           (bind (s3 op) (xaf-rng-pick-or s2 (list "u64-not" "u64-bswap") "u64-bswap")
+             (values s3 (cat "(" op " " l ")")))))
+        ((fx= kind 4)
+         (bind (s2 l) (xaf-a64-gen-u64 s1 vars (fx- depth 1))
+           (bind (s3 r) (xaf-a64-gen-u64 s2 vars (fx- depth 1))
+             (values s3 (cat "(bind (s c) (u64-add-carry " l " " r ") (u64+ s (if c (u64 1) (u64 0))))")))))
+        (t
+         (bind (s2 l) (xaf-a64-gen-u64 s1 vars (fx- depth 1))
+           (bind (s3 r) (xaf-a64-gen-u64 s2 vars (fx- depth 1))
+             (values s3 (cat "(bind (d b) (u64-sub-borrow " l " " r ") (u64-xor d (if b (u64 255) (u64 0))))")))))))))
+
+;; Mode 0: 32-bit vs 64-bit ops, sign/zero extension, u64 arithmetic/rotates/bswap, and multi-width byte loads.
+(def- xaf-a64-gen-w32-64 ((seed i64)) -> (values i64 str)
+  (bind (s1 i0) (xaf-rng-pick-or seed (xaf-a64-i32-pool) "-2147483648")
+    (bind (s2 i1) (xaf-rng-pick-or s1 (xaf-a64-i32-pool) "2147483647")
+      (bind (s3 c0) (xaf-rng-pick-or s2 (xaf-a64-imm-pool) "4096")
+        (bind (s4 c1) (xaf-rng-pick-or s3 (xaf-a64-imm-pool) "-4097")
+          (bind (s5 u0) (xaf-a64-gen-u64 s4 (list "ua" "ub") 2)
+            (bind (s6 u1) (xaf-a64-gen-u64 s5 (list "ua" "ub" "u0") 2)
+              (bind (s7 nraw) (xaf-rng-range s6 20)
+                (let* ((nlen (fx+ nraw 8))
+                       (src (string-join
+                              (list
+                                "(def- fill-i32 ((i i64) (n i64) (v !i32-vec) (a i64) (b i64)) -> !i32-vec"
+                                "  (if (fx>= i n) v"
+                                "    (let ((s32 (fx- (fxand (fx+ (fx* i a) b) 4294967295) 2147483648)))"
+                                "      (fill-i32 (fx+ i 1) n (i32-vec-set v i s32) a b))))"
+                                "(def- scan-i32 ((i i64) (n i64) (v i32-vec) (acc any)) -> any"
+                                "  (if (fx>= i n) acc"
+                                "    (let* ((e (i32-vec-ref v i)) (u (u64 e))"
+                                "           (s1 (fxshr (fxshl e 17) 17)) (d (if (fx= (fxmod i 3) 0) -7 13)))"
+                                "      (scan-i32 (fx+ i 1) n v (+ acc e s1 (fx/ e d) (fxmod e d) (u64->i64 (u64-and u (u64 4294967295))))))))"
+                                "(def- word-loads ((u u8-vec)) -> (list any)"
+                                "  (let* ((u1 (u8-vec-set-u64 (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u16 u 0 65432) 2 4026531839) 8 36028797018963967) 16 -123456789012345))"
+                                "         (sb (strbuf-push-u64! (strbuf-push-u56! (strbuf-push-u32! (strbuf-push-u16! (strbuf-new 32) 65432) 4026531839) 36028797018963967) -123456789012345))"
+                                "         (s1 (strbuf-to-str sb)))"
+                                "    (list (u8-vec-u16-at u1 0) (u8-vec-u32-at u1 2) (u8-vec-u56-at u1 8) (u8-vec-u64-at u1 16)"
+                                "          (bytes-u16-at s1 0) (bytes-u32-at s1 2) (bytes-u56-at s1 6) (bytes-u64-at s1 13) (bytes-i64-at s1 13)"
+                                "          (bytes-u16be-at s1 0) (bytes-u32be-at s1 2))))"
+                                "(def- u64-mix ((ua any) (ub any)) -> (list any)"
+                                (cat "  (let* ((u0 " u0 ") (u1 " u1 "))")
+                                "    (list (u64->i64 (u64-and u0 (u64 1152921504606846975))) (u64->i64 (u64-and u1 (u64 1152921504606846975)))"
+                                "          (u64->i64 (u64-shr u0 32)) (u64->i64 (u64-sar u1 32)))))"
+                                "(def fuzz-main ()"
+                                (cat "  (let* ((iv (fill-i32 0 " (str nlen) " (i32-vec-make " (str nlen) " 0) " i0 " " i1 "))")
+                                (cat "         (iv2 (i32-vec-set (i32-vec-set iv 0 " i0 ") 1 " i1 "))")
+                                "         (iv3 (i32-vec-add iv iv2)))"
+                                (cat "    (list (scan-i32 0 " (str nlen) " iv3 0) (i32-vec-dot iv iv2) (i32-vec-sum iv3)")
+                                (cat "          (word-loads (u8-vec-make 32 0)) (u64-mix (u64 " c0 ") (u64 " c1 ")) (+ (* " i0 " " i1 ") " c0 "))))"))
+                              "\n")))
+                  (values s7 src))))))))))
+
+;; Emit `n` sequential bindings for Mode 1 large-frame spill testing (>504 B offsets).
+(def- xaf-a64-big-binds ((seed i64) (i i64) (n i64) (acc (list str))) -> (values i64 (list str))
+  (if (fx>= i n)
+    (values seed (reverse acc))
+    (bind (s1 c) (xaf-rng-pick-or seed (xaf-a64-imm-pool) "4096")
+      (let* ((prev (if (fx> i 0) (cat "lv" (str (fx- i 1))) "x"))
+             (line (cat "         (lv" (str i) " (bf-bump (fx+ " prev " " (str (fx+ i 1)) ") " c "))")))
+        (xaf-a64-big-binds s1 (fx+ i 1) n (cons line acc))))))
+
+;; Fold `lv0..lv{n-1}` into one nested `fx+` expression so every local stays live across calls.
+(def- xaf-a64-big-sum ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (xaf-a64-big-sum (fx+ i 1) n (cat "(fx+ " acc " (fx* lv" (str i) " " (str (fx+ (fxmod i 7) 1)) "))"))))
+
+;; Mode 1: large frame offsets (>504 B), AArch64 boundary immediates, dense/sparse case, and -Os outlining.
+(def- xaf-a64-gen-big-frame ((seed i64)) -> (values i64 str)
+  (bind (s1 nvars) (xaf-rng-pick-or seed (list 36 52 72) 52)
+    (bind (s2 binds) (xaf-a64-big-binds s1 0 nvars nil)
+      (bind (s3 c0) (xaf-rng-pick-or s2 (xaf-a64-imm-pool) "4095")
+        (bind (s4 c1) (xaf-rng-pick-or s3 (xaf-a64-imm-pool) "-4096")
+          (bind (s5 xraw) (xaf-rng-range s4 1000)
+            (let* ((sx (str (fx- xraw 500)))
+                   (sum-e (xaf-a64-big-sum 0 nvars "0"))
+                   (src (string-join
+                          (append
+                            (list
+                              "(def- bf-churn ((k i64) (acc list)) -> list (if (fx<= k 0) acc (bf-churn (fx- k 1) (cons (vec k (str k)) acc))))"
+                              "(def- bf-bump ((a i64) (b i64)) -> i64 (fx+ (fxand a 1073741823) (fx+ (fxand b 1073741823) (len (bf-churn 2 nil)))))"
+                              "(def- os-h1 ((a i64) (b i64)) -> i64 (let ((t1 (bf-bump a 4095))) (fx+ t1 (fx- b 4096))))"
+                              "(def- os-h2 ((a i64) (b i64)) -> i64 (let ((t1 (bf-bump a 4096))) (fx+ t1 (fx- b 4097))))"
+                              "(def- os-h3 ((a i64) (b i64)) -> i64 (let ((t1 (bf-bump a 65535))) (fx+ t1 (fx- b 65536))))"
+                              "(def- os-tce1 ((a i64) (b i64)) -> i64 (let ((z (bf-bump a b))) (os-h1 z (fx+ a 4095))))"
+                              "(def- os-tce2 ((a i64) (b i64)) -> i64 (let ((z (bf-bump a b))) (os-h2 z (fx+ a 4096))))"
+                              "(def- os-tce3 ((a i64) (b i64)) -> i64 (let ((z (bf-bump a b))) (os-h3 z (fx+ a 65535))))"
+                              "(def- imm-chk ((x i64)) -> (list i64)"
+                              (cat "  (list (fx+ x 4095) (fx+ x 4096) (fx+ x 4097) (fx- x 4096) (fx+ x 16773120) (fx+ x 65536)")
+                              (cat "        (fxand x " c0 ") (fxor x " c1 ") (if (fx< x 4095) 1 0) (if (fx<= x 4096) 2 0) (if (fx> x -4096) 3 0)))")
+                              "(def- sw-mix ((k i64)) -> i64"
+                              "  (fx+ (case k ((-3) 11) ((-2) 22) ((-1) 33) ((0) 44) ((1) 55) ((2) 66) ((3) 77) (else (fx+ k 7)))"
+                              "       (case k ((-4096) 1001) ((0) 1002) ((4095) 1003) ((4096) 1004) ((65536) 1005) (else (fx- k 13)))))"
+                              "(def- big-frame-fn ((x i64)) -> i64"
+                              "  (let* ((_x0 x)")
+                            (append
+                              binds
+                              (list
+                                "         (_g (bf-churn 16 nil)))"
+                                (cat "    (fx+ (len _g) " sum-e ")))")
+                                "(def fuzz-main ()"
+                                (cat "  (list (big-frame-fn " sx ") (imm-chk " sx ") (imm-chk 4096) (imm-chk -4096)")
+                                (cat "        (os-tce1 " sx " 17) (os-tce2 " sx " 19) (os-tce3 " sx " 23)")
+                                "        (sw-mix -4096) (sw-mix -2) (sw-mix 0) (sw-mix 4095) (sw-mix 4096) (sw-mix 65536)))")))
+                          "\n")))
+              (values s5 src))))))))
+
+;; Emit `n` live `f64` bindings forcing `d8..d15` callee-saved and FP pair spills across calls.
+(def- xaf-a64-fp-binds ((seed i64) (i i64) (n i64) (acc (list str))) -> (values i64 (list str))
+  (if (fx>= i n)
+    (values seed (reverse acc))
+    (bind (s1 c) (xaf-rng-pick-or seed (xaf-a64-f64-pool) "0.5")
+      (let* ((p1 (if (fx> i 0) (cat "fp" (str (fx- i 1))) "a"))
+             (p2 (if (fx> i 1) (cat "fp" (str (fx- i 2))) "b"))
+             (expr (if (fx= (fxmod i 3) 0)
+                     (cat "(f64-fma " p1 " " c " " p2 ")")
+                     (cat "(fp-step " p1 " " p2 " " c ")"))))
+        (xaf-a64-fp-binds s1 (fx+ i 1) n (cons (cat "         (fp" (str i) " " expr ")") acc))))))
+
+;; Fold `fp0..fp{n-1}` into one FMA reduction chain so all FP values stay simultaneously live.
+(def- xaf-a64-fp-reduce ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (xaf-a64-fp-reduce (fx+ i 1) n (cat "(f64-fma fp" (str i) " 0.125 " acc ")"))))
+
+;; Mode 2: IEEE-754 floats, FMA, f32/f64/f16 conversions, -0.0/Inf/NaN edges, and FP spilling.
+(def- xaf-a64-gen-floats-fma ((seed i64)) -> (values i64 str)
+  (bind (s1 nfp) (xaf-rng-pick-or seed (list 16 20) 16)
+    (bind (s2 binds) (xaf-a64-fp-binds s1 0 nfp nil)
+      (bind (s3 fa) (xaf-rng-pick-or s2 (xaf-a64-f64-pool) "1.5")
+        (bind (s4 fb) (xaf-rng-pick-or s3 (xaf-a64-f64-pool) "-0.5")
+          (bind (s5 fc) (xaf-rng-pick-or s4 (xaf-a64-f64-pool) "0.125")
+            (let* ((red (xaf-a64-fp-reduce 0 nfp "0.0"))
+                   (src (string-join
+                          (append
+                            (list
+                              "(def- fp-b ((x f64)) -> any (if (f64= x x) (f64->bits x) 9221120237041090560))"
+                              "(def- fp-churn ((k i64) (acc list)) -> list (if (fx<= k 0) acc (fp-churn (fx- k 1) (cons (f64 k) acc))))"
+                              "(def- fp-step ((x f64) (y f64) (z f64)) -> f64 (f64-fma (f64* x 0.75) (f64+ y 0.25) (f64- z (f64 (len (fp-churn 2 nil))))))"
+                              "(def- fp-spill ((a f64) (b f64)) -> (list any)"
+                              "  (let* ((_b0 (f64+ a b))")
+                            (append
+                              binds
+                              (list
+                                (cat "         (tot " red "))")
+                                (cat "    (list (fp-b tot) (fp-b fp0) (fp-b fp" (str (fx- nfp 1)) "))))")
+                                "(def- fill-fv ((i i64) (n i64) (v !f32-vec)) -> !f32-vec"
+                                "  (if (fx>= i n) v (fill-fv (fx+ i 1) n (f32-vec-set v i (f64* (f64 (fx- i 8)) 0.25)))))"
+                                "(def- fp-edges ((x f64) (y f64) (z f64)) -> (list any)"
+                                "  (let* ((nz (f64* -1.0 0.0)) (pz (f64- 0.0 0.0)) (nan (f64/ 0.0 0.0))"
+                                "         (b32 (f64->f32-bits x)) (b16 (f32->f16-bits y)))"
+                                "    (list (fp-b nz) (fp-b pz) (fp-b (f64-fma nz pz nz)) (fp-b (f64-fma x y z)) (fp-b (f32-fma x y z))"
+                                "          (fp-b (f64sqrt (if (f64< x 0.0) (f64- 0.0 x) x))) (fp-b (f64-floor x)) (fp-b (f64-ceil y)) (fp-b (f64-trunc z))"
+                                "          b32 (fp-b (f32-bits->f64 b32)) b16 (fp-b (f16-bits->f32 b16))"
+                                "          (f64= nz pz) (f64= nan nan) (f64< nan 0.0))))"
+                                "(def fuzz-main ()"
+                                "  (let ((fv (fill-fv 0 24 (f32-vec-make 24 0.0))))"
+                                (cat "    (list (fp-b (f32-vec-dot fv fv)) (fp-spill " fa " " fb ") (fp-edges " fa " " fb " " fc "))))"))))
+                          "\n")))
+              (values s5 src))))))))
+
+;; Emit `n` live boxed root bindings for Mode 3 pair-spilling and GC64K root-scan testing.
+(def- xaf-a64-gc-binds ((seed i64) (i i64) (n i64) (acc (list str))) -> (values i64 (list str))
+  (if (fx>= i n)
+    (values seed (reverse acc))
+    (bind (s1 kind) (xaf-rng-range seed 4)
+      (let ((expr (case kind
+                    (0 (cat "(cons " (str (fx+ i 10)) " (cat \"s\" (str " (str i) ")))"))
+                    (1 (cat "(vec " (str i) " (fx+ x " (str i) ") (cat \"v\" (str " (str i) ")))"))
+                    (2 (cat "(put (map \"k\" " (str i) ") (fx+ x " (str i) ") (cons " (str i) " x))"))
+                    (else (cat "(+ (* 1152921504606846975 " (str (fx+ (fxmod i 5) 2)) ") " (str i) ")")))))
+        (xaf-a64-gc-binds s1 (fx+ i 1) n (cons (cat "         (r" (str i) " " expr ")") acc))))))
+
+;; Build `(root-hash r0) ... (root-hash r{n-1})` check tokens.
+(def- xaf-a64-gc-checks ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (xaf-a64-gc-checks (fx+ i 1) n (cons (cat "(root-hash r" (str i) ")") acc))))
+
+;; Mode 3: pair spilling, >8 stack args, unwind-protect MV + GC64K, and promoted old->young write barriers.
+(def- xaf-a64-gen-pair-spill-gc ((seed i64)) -> (values i64 str)
+  (bind (s1 nroots) (xaf-rng-pick-or seed (list 18 24 30) 24)
+    (bind (s2 binds) (xaf-a64-gc-binds s1 0 nroots nil)
+      (bind (s3 xraw) (xaf-rng-range s2 80)
+        (let* ((x0 (str (fx+ xraw 1)))
+               (chks (xaf-a64-gc-checks 0 nroots nil))
+               (src (string-join
+                      (append
+                        (list
+                          "(def- gc-churn ((n i64) (acc list)) -> list (if (fx<= n 0) acc (gc-churn (fx- n 1) (cons (vec n (cat \"g\" (str n))) nil))))"
+                          "(def- root-hash (v) -> i64"
+                          "  (cond ((pairp v) (fx+ (car v) (len (cdr v))))"
+                          "        ((vecp v) (fx+ (vec-ref v 0) (fx+ (vec-ref v 1) (len (vec-ref v 2)))))"
+                          "        ((mapp v) (fx+ (get-or v \"k\" 0) (len v)))"
+                          "        (t (let ((m (mod v 1000003))) (if (fixnump m) m 0)))))"
+                          "(def- call12 ((a0 any) (a1 any) (a2 any) (a3 any) (a4 any) (a5 any) (a6 any) (a7 any) (a8 any) (a9 any) (a10 any) (a11 any)) -> (values i64 i64)"
+                          "  (let ((_g (gc-churn 40 nil)))"
+                          "    (values (fx+ (root-hash a0) (fx+ (root-hash a8) (fx+ (root-hash a9) (fx+ (root-hash a10) (root-hash a11)))))"
+                          "            (fx+ (root-hash a1) (fx+ (root-hash a5) (len _g))))))"
+                          "(def- up-mv ((k i64)) -> (values str bool)"
+                          "  (let* ((s (cat \"0123456789abcdef0123456789abcdef\" (str k))) (r (string-eq-at s (fxand k 7) \"12345\"))) (values s r)))"
+                          "(def- up-sfind ((k i64)) -> (values i64 i64)"
+                          "  (let* ((s (cat \"@@@@@@@@@@@@@@@@\" (str k))) (r (string-find s \"@@@@\" (fx+ 1 (fxand k 7))))) (values r k)))"
+                          "(def- up-b8 ((k i64)) -> (values str str str str str str str str)"
+                          "  (values (cat \"a\" (str k)) (cat \"b\" (str k)) (cat \"c\" (str k)) (cat \"d\" (str k))"
+                          "          (cat \"e\" (str k)) (cat \"f\" (str k)) (cat \"g\" (str k)) (cat \"h\" (str k))))"
+                          "(def- up-loop ((i i64) (acc i64)) -> i64"
+                          "  (if (fx>= i 6) acc"
+                          "    (let ((v (bind (s r) (unwind-protect (up-mv i) (len (gc-churn 120 nil))) (fx+ (len s) (if r 1 0))))"
+                          "          (w (bind (s r) (catch-return (unwind-protect (return-val (up-mv i)) (len (gc-churn 120 nil)))) (fx+ (len s) (if r 1 0))))"
+                          "          (q (bind (a b c d e f g h) (unwind-protect (up-b8 i) 0)"
+                          "               (let ((_c (len (gc-churn 120 nil))))"
+                          "                 (bind (r k) (unwind-protect (up-sfind i) (len (gc-churn 120 nil))) (fx+ _c (fx+ r (fx+ k (fx+ (len a) (len h)))))))))"
+                          "          (qr (bind (r k) (catch-return (unwind-protect (return-val (up-sfind i)) (len (gc-churn 120 nil)))) (fx+ r k))))"
+                          "      (up-loop (fx+ i 1) (fx+ acc (fx+ v (fx+ w (fx+ q qr))))))))"
+                          "(def- wb-old-young ((k i64)) -> i64"
+                          "  (let* (((v0 !vec) (vec 0 1 2 3 4 5 6 7)) (_g1 (gc-churn 80 nil))"
+                          "         ((v1 !vec) (vec-set v0 0 (cat \"y0-\" (str k)))) ((v2 !vec) (vec-set v1 7 (cons k (cat \"y7-\" (str k)))))"
+                          "         (_g2 (gc-churn 80 nil)))"
+                          "    (fx+ (len (vec-ref v2 0)) (fx+ (car (vec-ref v2 7)) (len (cdr (vec-ref v2 7)))))))"
+                          "(def- spill-fn ((x i64)) -> (list any) !try"
+                          "  (let* ((_s0 x)")
+                        (append
+                          binds
+                          (list
+                            "         (_g1 (gc-churn 60 nil))"
+                            "         (r12 (bind (a b) (call12 r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11) (list a b)))"
+                            "         (tr (xa-try (lambda () (with-arena (unwind-protect (if (fx> x 0) (error \"e\") 1) (len (gc-churn 10 nil)))))))"
+                            "         (_g2 (gc-churn 60 nil)))"
+                            (cat "    (list r12 (at tr 0) (up-loop 0 0) (wb-old-young x) (list " (string-join chks " ") "))))")
+                            "(def fuzz-main () !try (spill-fn " x0 "))")))
+                      "\n")))
+          (values s3 src))))))
+
+;; Synthesize a random bit-field, rotate, tbz/tbnz, shifted-ALU, div/mod, or csel expression.
+(def- xaf-a64-gen-bf ((seed i64) (vars (list str)) (depth i64)) -> (values i64 str)
+  (if (fx<= depth 0)
+    (bind (s1 k) (xaf-rng-range seed 3)
+      (if (and (fx> k 0) (not (null vars)))
+        (xaf-rng-pick-or s1 vars "x")
+        (xaf-rng-pick-or s1 (xaf-a64-imm-pool) "0")))
+    (bind (s1 kind) (xaf-rng-range seed 9)
+      (cond
+        ((fx= kind 0)
+         (bind (s2 e) (xaf-a64-gen-bf s1 vars (fx- depth 1))
+           (bind (s3 sh) (xaf-rng-range s2 48)
+             (bind (s4 m) (xaf-rng-pick-or s3 (xaf-a64-mask-pool) "255")
+               (values s4 (cat "(fxand (fxshr " e " " (str sh) ") " m ")"))))))
+        ((fx= kind 1)
+         (bind (s2 e) (xaf-a64-gen-bf s1 vars (fx- depth 1))
+           (bind (s3 k1) (xaf-rng-range s2 40)
+             (bind (s4 k2) (xaf-rng-range s3 44)
+               (values s4 (cat "(fxshr (fxshl " e " " (str (fx+ k1 1)) ") " (str (fx+ k2 1)) ")"))))))
+        ((fx= kind 2)
+         (bind (s2 c) (xaf-a64-gen-bf s1 vars (fx- depth 1))
+           (bind (s3 bit) (xaf-rng-range s2 58)
+             (bind (s4 t1) (xaf-a64-gen-bf s3 vars (fx- depth 1))
+               (bind (s5 f1) (xaf-a64-gen-bf s4 vars (fx- depth 1))
+                 (values s5 (cat "(if (fx= (fxand " c " (fxshl 1 " (str bit) ")) 0) " t1 " " f1 ")")))))))
+        ((fx= kind 3)
+         (bind (s2 a) (xaf-a64-gen-bf s1 vars (fx- depth 1))
+           (bind (s3 b) (xaf-a64-gen-bf s2 vars (fx- depth 1))
+             (bind (s4 sh) (xaf-rng-range s3 30)
+               (bind (s5 op) (xaf-rng-pick-or s4 (list "fx+" "fx-" "fxand" "fxor" "fxxor") "fx+")
+                 (values s5 (cat "(" op " " a " (fxshl " b " " (str (fx+ sh 1)) "))")))))))
+        ((fx= kind 4)
+         (bind (s2 a) (xaf-a64-gen-bf s1 vars (fx- depth 1))
+           (bind (s3 b) (xaf-a64-gen-bf s2 vars (fx- depth 1))
+             (bind (s4 c) (xaf-a64-gen-bf s3 vars (fx- depth 1))
+               (bind (s5 pat) (xaf-rng-range s4 3)
+                 (case pat
+                   (0 (values s5 (cat "(if (fx< " a " " b ") (fx+ " c " 1) " c ")")))
+                   (1 (values s5 (cat "(if (fx>= " a " " b ") (fx- 0 " c ") " c ")")))
+                   (else (values s5 (cat "(if (fx= " a " " b ") 1 0)")))))))))
+        ((fx= kind 5)
+         (bind (s2 e) (xaf-a64-gen-bf s1 vars (fx- depth 1))
+           (bind (s3 op) (xaf-rng-pick-or s2 (list "i64-clz" "i64-ctz" "i64-popcnt") "i64-clz")
+             (values s3 (cat "(" op " " e ")")))))
+        ((fx= kind 6)
+         (bind (s2 e) (xaf-a64-gen-bf s1 vars (fx- depth 1))
+           (bind (s3 sh) (xaf-rng-range s2 63)
+             (bind (s4 op) (xaf-rng-pick-or s3 (list "u64-rotl" "u64-rotr") "u64-rotr")
+               (values s4 (cat "(u64-lo (" op " (u64 " e ") " (str sh) "))"))))))
+        ((fx= kind 7)
+         (bind (s2 e) (xaf-a64-gen-bf s1 vars (fx- depth 1))
+           (bind (s3 d) (xaf-rng-pick-or s2 (list "-1" "3" "-3" "5" "-7" "10" "64" "255" "-4096") "3")
+             (bind (s4 op) (xaf-rng-pick-or s3 (list "fx/" "fxmod") "fx/")
+               (values s4 (cat "(" op " " e " " d ")"))))))
+        (t
+         (bind (s2 a) (xaf-a64-gen-bf s1 vars (fx- depth 1))
+           (bind (s3 b) (xaf-a64-gen-bf s2 vars (fx- depth 1))
+             (values s3 (cat "(let ((__d (fx- " a " " b "))) (if (fx< __d 0) (fx- 0 __d) (fx+ __d 1)))")))))))))
+
+;; Mode 4: bit-fields, rotates, tbz/tbnz, shifted ALU, csel, and strength-reduced div/mod.
+(def- xaf-a64-gen-bitfield ((seed i64)) -> (values i64 str)
+  (bind (s1 e0) (xaf-a64-gen-bf seed (list "x" "y" "z") 3)
+    (bind (s2 e1) (xaf-a64-gen-bf s1 (list "x" "y" "z") 3)
+      (bind (s3 x0) (xaf-rng-pick-or s2 (xaf-a64-imm-pool) "4095")
+        (bind (s4 y0) (xaf-rng-pick-or s3 (xaf-a64-imm-pool) "-4096")
+          (bind (s5 z0) (xaf-rng-pick-or s4 (xaf-a64-imm-pool) "1431655765")
+            (let ((src (string-join
+                         (list
+                           "(def- u64-lo ((u any)) -> i64 (let ((v (u64->i64 (u64-and u (u64 576460752303423487))))) (if (fixnump v) v 0)))"
+                           (cat "(def- bf-f0 ((x i64) (y i64) (z i64)) -> i64 " e0 ")")
+                           (cat "(def- bf-f1 ((x i64) (y i64) (z i64)) -> i64 " e1 ")")
+                           "(def- bf-loop ((i i64) (n i64) (a i64) (b i64) (c i64)) -> (list i64)"
+                           "  (if (fx>= i n) (list a b c)"
+                           "    (let* ((na (bf-f0 a b c)) (nb (bf-f1 b c na))) (bf-loop (fx+ i 1) n na nb (fxxor c nb)))))"
+                           "(def fuzz-main ()"
+                           (cat "  (list (bf-loop 0 6 " x0 " " y0 " " z0 ") (bf-loop 0 5 0 -1 1152921504606846975)))"))
+                         "\n")))
+              (values s5 src))))))))
+
+;; Mode 5: vectors, strings, strbuf, auto-vectorized NEON loops, overlapping copies, and LOS under GC64K.
+(def- xaf-a64-gen-vec-str-gc ((seed i64)) -> (values i64 str)
+  (bind (s1 n) (xaf-rng-pick-or seed (list 7 15 16 17 31 32 33 63 64 65) 33)
+    (bind (s2 los-n) (xaf-rng-pick-or s1 (list 8192 16385 33000) 16385)
+      (bind (s3 k) (xaf-rng-range s2 200)
+        (let* ((ks (str (fx+ k 1)))
+               (src (string-join
+                      (list
+                        "(def- mk-u8 ((i i64) (n i64) (u !u8-vec) (k i64)) -> !u8-vec"
+                        "  (if (fx>= i n) u (mk-u8 (fx+ i 1) n (u8-vec-set u i (fxand (fx+ (fx* i 37) k) 255)) k)))"
+                        "(def- map-u8 ((i i64) (n i64) (d !u8-vec) (a u8-vec) (b u8-vec)) -> !u8-vec"
+                        "  (if (fx>= i n) d (map-u8 (fx+ i 1) n (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b)))"
+                        "(def- str-dbl ((s str) (k i64)) -> str (if (fx<= k 0) s (str-dbl (cat s s) (fx- k 1))))"
+                        "(def- churn ((i i64) (n i64) (acc (list str))) -> (list str)"
+                        "  (if (fx>= i n) acc (churn (fx+ i 1) n (cons (cat \"ch-\" (str i)) (if (fx> (len acc) 12) (cdr acc) acc)))))"
+                        "(def fuzz-main ()"
+                        (cat "  (let* ((u0 (mk-u8 0 64 (u8-vec-make 64 0) " ks ")) (u-snap u0)")
+                        "         (u1 (u8-vec-copy u0 4 u0 8 28)) (u2 (u8-vec-copy u1 8 u1 4 28))"
+                        (cat "         (va (mk-u8 0 " (str n) " (u8-vec-make " (str n) " 0) " ks "))")
+                        (cat "         (vb (mk-u8 0 " (str n) " (u8-vec-make " (str n) " 0) 73))")
+                        (cat "         (vc (map-u8 0 " (str n) " (u8-vec-make " (str n) " 0) va vb))")
+                        (cat "         (ubig (u8-vec-fill (u8-vec-make " (str los-n) " 0) 0 " (str los-n) " (fxand " ks " 255)))")
+                        (cat "         (sbig (substring (str-dbl \"0123456789abcdef\" 12) 0 " (str los-n) "))")
+                        "         (sb (strbuf-push-i64! (strbuf-push-str! (strbuf-new 8) \"ab_\") 42))"
+                        "         (s0 (strbuf-to-str sb)) (cs (churn 0 40 nil)))"
+                        "    (list (u8-vec-sum u-snap) (u8-vec-sum u1) (u8-vec-sum u2) (u8-vec-sum vc) (u8-vec-sum ubig)"
+                        (cat "          (len sbig) (adler32-update 1 sbig 0 " (str los-n) ") (crc32-ieee-str 0 s0 0 (len s0)) (len cs))))"))
+                      "\n")))
+          (values s3 src))))))
+
+;; Synthesize one randomized `--family a64` fuzz program cycling across all 6 AArch64/GC64K sub-generators.
+(def xaf-gen-a64-prog ((seed i64)) -> (values i64 str)
+  (bind (s0 _w) (xaf-rng-next seed)
+    (bind (s1 kind) (xaf-rng-range s0 6)
+      (case kind
+        (0 (xaf-a64-gen-w32-64 s1))
+        (1 (xaf-a64-gen-big-frame s1))
+        (2 (xaf-a64-gen-floats-fma s1))
+        (3 (xaf-a64-gen-pair-spill-gc s1))
+        (4 (xaf-a64-gen-bitfield s1))
+        (else (xaf-a64-gen-vec-str-gc s1))))))
+
+;; Return the 6 deterministic curated `--family a64 --self-test` cases covering all 6 sub-generators.
+(def xaf-a64-curated-cases () -> (list (tuple i64 str str))
+  (bind (_s0 p0) (xaf-a64-gen-w32-64 1337)
+    (bind (_s1 p1) (xaf-a64-gen-big-frame 1338)
+      (bind (_s2 p2) (xaf-a64-gen-floats-fma 1339)
+        (bind (_s3 p3) (xaf-a64-gen-pair-spill-gc 1340)
+          (bind (_s4 p4) (xaf-a64-gen-bitfield 1341)
+            (bind (_s5 p5) (xaf-a64-gen-vec-str-gc 1342)
+              (list (vec 8 "curated-a64-w32-64" p0)
+                    (vec 8 "curated-a64-big-frame" p1)
+                    (vec 8 "curated-a64-floats-fma" p2)
+                    (vec 8 "curated-a64-pair-spill-gc" p3)
+                    (vec 8 "curated-a64-bitfield-rot" p4)
+                    (vec 8 "curated-a64-vec-str-gc" p5)))))))))
+
+;; Run one compiled AArch64 binary at both default heap and GC64K under qemu-aarch64 against expected output.
+(def- xaf-a64-run-bin2 ((qemu str) (bin str) (case-id str) (tag str) (expected str)) -> (? str) !exec
+  (bind (ok1 out1) (xaf-run-cmd (list qemu bin "--call" "fuzz-main") (cat case-id " run " tag))
+    (cond
+      ((null ok1) out1)
+      ((not (equal (xaf-trim out1) expected))
+       (cat case-id " AArch64 " tag " mismatch: O1=" expected " got=" (xaf-trim out1)))
+      (t
+       (bind (okg outg) (xaf-run-cmd (list qemu bin "--gc-size" "65536" "--call" "fuzz-main") (cat case-id " run " tag "-GC64K"))
+         (cond
+           ((null okg) outg)
+           ((not (equal (xaf-trim outg) expected))
+            (cat case-id " AArch64 " tag "-GC64K mismatch: O1=" expected " got=" (xaf-trim outg)))
+           (t nil)))))))
+
+;; Verify one `--family a64` case across AArch64 -O1, -O2, and -Os (each default heap + GC64K) under qemu-aarch64.
+(def xaf-a64-verify-case ((cfg (map str any)) (td str) (case-id str) (lp str) (expected str)) -> (? str) (!fs !exec !try)
+  (let* ((q0 (get-or cfg "qemu-a64" nil))
+         (qemu (cond ((stringp q0) q0) ((eq q0 'none) nil) (t (xaf-t18a-resolve-qemu)))))
+    (if (null qemu)
+      nil
+      (let ((comp (get cfg "compiler"))
+            (bp1 (xaf-path-join td (cat case-id "_a64_o1")))
+            (bp2 (xaf-path-join td (cat case-id "_a64_o2")))
+            (bps (xaf-path-join td (cat case-id "_a64_os"))))
+        (bind (okc1 mc1)
+          (xaf-run-cmd (list comp "--call" "xa-compile-air-a64-to-elf-packed" "--aln-file-arg" lp "--out-elf" bp1)
+                       (cat case-id " compile a64-O1"))
+          (if (null okc1)
+            mc1
+            (let ((e1 (xaf-a64-run-bin2 qemu bp1 case-id "-O1" expected)))
+              (if (not (null e1))
+                e1
+                (bind (okc2 mc2)
+                  (xaf-run-cmd (list comp "--call" "xa-compile-air-a64-to-elf-o2" "--aln-file-arg" lp "--out-elf" bp2)
+                               (cat case-id " compile a64-O2"))
+                  (if (null okc2)
+                    mc2
+                    (let ((e2 (xaf-a64-run-bin2 qemu bp2 case-id "-O2" expected)))
+                      (if (not (null e2))
+                        e2
+                        (bind (okcs mcs)
+                          (xaf-run-cmd (list comp "--call" "xa-compile-air-a64-to-elf-full-prof" "--aln-file-arg" lp
+                                             "--args" "(\"all\" t nil t size nil nil)" "--out-elf" bps)
+                                       (cat case-id " compile a64-Os"))
+                          (if (null okcs) mcs (xaf-a64-run-bin2 qemu bps case-id "-Os" expected)))))))))))))))

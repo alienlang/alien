@@ -455,19 +455,17 @@
                   (xa-be-wasm-icall-trew-imps imports (cdr plan) nil)
                   (xa-be-wasm-icall-trew-funcs funcs (cdr plan) nil))))))))
 
-;; Emit Wasm32 `mv1..mv7` save (globals `$mv_1..$mv_7` -> shadow slots `2..8`) when `$mvn > 1`.
+;; Emit clamped Wasm32 `mv_k..mv_7` saves (`$mv_k` when `mvn-l > k`, else `nil` `7`) into shadow slots `k+1..8`.
+(def- xa-be-wasm-up-save-mv-lp (k fx mvn-l acc)
+  (if (fx> k 7) acc
+    (let ((v (if (fx= k 1) (xa-obj-wasm-global-get (xa-be-wasm-g-mv 1) nil)
+               (xa-be-wasm-asm nil (gget (xa-be-wasm-g-mv k)) (i64 7) (lget mvn-l) (i32 k) (op 74) (op 27)))))
+      (xa-be-wasm-up-save-mv-lp (fx+ k 1) fx mvn-l (xa-be-wasm-slot-put (fx+ k 1) v fx acc)))))
+
+;; Emit Wasm32 `mv1..mv7` save (globals `$mv_1..$mv_7` -> shadow slots `2..8`), clamping lanes `>= $mvn` to `nil` (7).
 (def- xa-be-wasm-up-save-mv (fx mvn-l)
-  (xa-be-wasm-asm nil
-    (gget (xa-be-wasm-g-mvn)) (ltee mvn-l) (i32 1) (op 74)
-    (if 64)
-    (xa-be-wasm-slot-put 2 (xa-obj-wasm-global-get (xa-be-wasm-g-mv 1) nil) fx)
-    (xa-be-wasm-slot-put 3 (xa-obj-wasm-global-get (xa-be-wasm-g-mv 2) nil) fx)
-    (xa-be-wasm-slot-put 4 (xa-obj-wasm-global-get (xa-be-wasm-g-mv 3) nil) fx)
-    (xa-be-wasm-slot-put 5 (xa-obj-wasm-global-get (xa-be-wasm-g-mv 4) nil) fx)
-    (xa-be-wasm-slot-put 6 (xa-obj-wasm-global-get (xa-be-wasm-g-mv 5) nil) fx)
-    (xa-be-wasm-slot-put 7 (xa-obj-wasm-global-get (xa-be-wasm-g-mv 6) nil) fx)
-    (xa-be-wasm-slot-put 8 (xa-obj-wasm-global-get (xa-be-wasm-g-mv 7) nil) fx)
-    (end)))
+  (xa-be-wasm-asm nil (gget (xa-be-wasm-g-mvn)) (ltee mvn-l) (i32 1) (op 74) (if 64)
+    (xa-be-wasm-up-save-mv-lp 1 fx mvn-l) (end)))
 
 ;; Emit Wasm32 `mv1..mv7` restore (shadow slots `2..8` -> globals `$mv_1..$mv_7`) and `$mvn = mvn-l`.
 (def- xa-be-wasm-up-rest-mv (fx mvn-l)

@@ -1,0 +1,97 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test for x86-64 rt_b_unwind_protect MV root-slot clamping under GC64K.
+;; Unused MV lanes (rdx/rcx/r8 and TC[232..256] for k >= mv_count) must be clamped to nil
+;; before saving into the 12-root counted frame on both normal and return-val exits.
+
+;; Allocate temporary heap objects to force nursery GC cycles during cleanup.
+(def- churn ((n i64) (acc list)) -> list
+  (if (fx<= n 0)
+    acc
+    (churn (fx- n 1) (cons (vec n (str n) (cat "xxxx" (str n))) nil))))
+
+;; Return 2 values after string-find on an all-0x40 string so unused rcx/r8 hold raw interior ptrs.
+(def- body-norm ((k i64)) -> (values i64 i64)
+  (let* ((s (cat "@@@@@@@@@@@@@@@@" (str k)))
+         (r (string-find s "@@@@" (fx+ 1 (fxand k 7)))))
+    (values r k)))
+
+;; Same 2-value string-find body exiting via non-local return-val (.Lm4b_up_ret_catch).
+(def- body-ret ((k i64)) -> (values i64 i64)
+  (let* ((s (cat "@@@@@@@@@@@@@@@@" (str k)))
+         (r (string-find s "@@@@" (fx+ 1 (fxand k 7)))))
+    (return-val (values r k))))
+
+;; Return 6 values (covering rax/rdx/rcx/r8 + TC[232..240]) to verify valid lanes survive GC.
+(def- body-mv6 ((k i64)) -> (values str i64 str i64 str str)
+  (values (cat "a" (str k)) k (cat "bb" (str k)) (fx+ k 2) (cat "ccc" (str k)) (cat "dddd" (str k))))
+
+;; Return 1, 3, 4, 5, 7, 8 values after string-find on all-0x40 strings to exercise mv_count = 1..8 boundaries.
+(def- body-mv1 ((k i64)) -> i64
+  (let* ((s (cat "@@@@@@@@@@@@@@@@" (str k)))
+         (r (string-find s "@@@@" (fx+ 1 (fxand k 7)))))
+    r))
+
+;; Return 3 values (clamps r8 and TC[232..256]).
+(def- body-mv3 ((k i64)) -> (values i64 str str)
+  (let* ((s (cat "@@@@@@@@@@@@@@@@" (str k)))
+         (r (string-find s "@@@@" (fx+ 1 (fxand k 7)))))
+    (values r (cat "a" (str k)) (cat "b" (str k)))))
+
+;; Return 4 values (clamps TC[232..256]).
+(def- body-mv4 ((k i64)) -> (values i64 str str str)
+  (let* ((s (cat "@@@@@@@@@@@@@@@@" (str k)))
+         (r (string-find s "@@@@" (fx+ 1 (fxand k 7)))))
+    (values r (cat "a" (str k)) (cat "b" (str k)) (cat "c" (str k)))))
+
+;; Return 5 values (clamps TC[240..256]).
+(def- body-mv5 ((k i64)) -> (values i64 str str str str)
+  (let* ((s (cat "@@@@@@@@@@@@@@@@" (str k)))
+         (r (string-find s "@@@@" (fx+ 1 (fxand k 7)))))
+    (values r (cat "a" (str k)) (cat "b" (str k)) (cat "c" (str k)) (cat "d" (str k)))))
+
+;; Return 7 values (clamps TC[256]).
+(def- body-mv7 ((k i64)) -> (values i64 str str str str str str)
+  (let* ((s (cat "@@@@@@@@@@@@@@@@" (str k)))
+         (r (string-find s "@@@@" (fx+ 1 (fxand k 7)))))
+    (values r (cat "a" (str k)) (cat "b" (str k)) (cat "c" (str k)) (cat "d" (str k)) (cat "e" (str k)) (cat "f" (str k)))))
+
+;; Return 8 values (all 7 extra lanes active and preserved across GC).
+(def- body-mv8 ((k i64)) -> (values str str str str str str str str)
+  (values (cat "a" (str k)) (cat "b" (str k)) (cat "c" (str k)) (cat "d" (str k))
+          (cat "e" (str k)) (cat "f" (str k)) (cat "g" (str k)) (cat "h" (str k))))
+
+;; Sweep mv_count = 1..8 on normal and return-val exits (live-lane preservation + stale-lane GC safety).
+(def- run-all-lanes ((i i64) (acc i64)) -> i64
+  (if (fx>= i 4)
+    acc
+    (let* ((k8 (bind (a b c d e f g h) (unwind-protect (body-mv8 i) (len (churn 150 nil)))
+                 (fx+ (len a) (fx+ (len b) (fx+ (len c) (fx+ (len d) (fx+ (len e) (fx+ (len f) (fx+ (len g) (len h))))))))))
+           (k1 (unwind-protect (body-mv1 i) (len (churn 150 nil))))
+           (k3 (bind (r a b) (unwind-protect (body-mv3 i) (len (churn 150 nil))) (fx+ r (fx+ (len a) (len b)))))
+           (k4 (bind (r a b c) (catch-return (unwind-protect (return-val (body-mv4 i)) (len (churn 150 nil))))
+                 (fx+ r (fx+ (len a) (fx+ (len b) (len c))))))
+           (k5 (bind (r a b c d) (unwind-protect (body-mv5 i) (len (churn 150 nil)))
+                 (fx+ r (fx+ (len a) (fx+ (len b) (fx+ (len c) (len d)))))))
+           (k7 (bind (r a b c d e f) (catch-return (unwind-protect (return-val (body-mv7 i)) (len (churn 150 nil))))
+                 (fx+ r (fx+ (len a) (fx+ (len b) (fx+ (len c) (fx+ (len d) (fx+ (len e) (len f))))))))))
+      (run-all-lanes (fx+ i 1) (fx+ acc (fx+ k8 (fx+ k1 (fx+ k3 (fx+ k4 (fx+ k5 k7))))))))))
+
+;; Exercise normal MV return under GC-triggering cleanup.
+(def- run-norm ((i i64) (acc i64)) -> i64
+  (if (fx>= i 16)
+    acc
+    (bind (a b) (unwind-protect (body-norm i) (len (churn 200 nil)))
+      (bind (s0 n1 s2 n3 s4 s5) (unwind-protect (body-mv6 i) (len (churn 150 nil)))
+        (let ((d (fx+ a (fx+ b (fx+ (len s0) (fx+ n1 (fx+ (len s2) (fx+ n3 (fx+ (len s4) (len s5))))))))))
+          (run-norm (fx+ i 1) (fx+ acc d)))))))
+
+;; Exercise non-local return-val MV exit under GC-triggering cleanup.
+(def- run-ret ((i i64) (acc i64)) -> i64
+  (if (fx>= i 16)
+    acc
+    (bind (a b) (catch-return (unwind-protect (body-ret i) (len (churn 200 nil))))
+      (run-ret (fx+ i 1) (fx+ acc (fx+ a b))))))
+
+;; Entrypoint returning checksums for normal, return-val, and mv_count = 1..8 unwind-protect paths.
+(def main ()
+  (list (run-norm 0 0) (run-ret 0 0) (run-all-lanes 0 0)))

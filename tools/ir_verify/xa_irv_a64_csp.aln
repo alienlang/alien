@@ -2657,14 +2657,14 @@
                ((not (fx= (fxand wm v) 0))
                 (let ((nv (fxand v (fxxor wm -1)))) (if (fx= nv 0) (del om k) (put om k nv))))
                (t om))))
+          ((fx= k 129)
+           (let ((nv (if (not (fx= (fxand wm (xav-bit 29)) 0)) 0 (fxand v (fxxor wm -1))))) (if (fx= nv 0) (del om k) (put om k nv))))
           ((or (fx= k 134) (fx= k 135) (fx= k 139))
            (let ((nv (fxand v (fxxor wm -1)))) (if (fx= nv 0) (del om k) (put om k nv))))
           ((fx= k 862)
-           (cond
-             ((not (fx= (fxand wm 1) 0)) (del om k))
-             ((not (fx= (fxand wm v) 0))
-              (let ((nv (fxand v (fxxor wm -1)))) (if (fx= nv 0) (del om k) (put om k nv))))
-             (t om)))
+           (cond ((not (fx= (fxand wm 1) 0)) (del om k))
+                 ((not (fx= (fxand wm v) 0)) (let ((nv (fxand v (fxxor wm -1)))) (if (fx= nv 0) (del om k) (put om k nv))))
+                 (t om)))
           (t
            (let ((hit (cond
                         ((or (and (fx>= k 600) (fx< k 631)) (fx= k 640) (and (fx>= k 1000) (fx< k 1131)))
@@ -2674,7 +2674,7 @@
                         ((and (fx>= k 900) (fx< k 931)) (not (fx= (fxand wm (xav-bit (fx- k 900))) 0)))
                         ((and (fx>= k 950) (fx< k 981)) (not (fx= (fxand wm (xav-bit (fx- k 950))) 0)))
                         ((and (fx>= k 64) (fx< k 95)) (not (fx= (fxand wm (xav-bit (fx- k 64))) 0)))
-                        ((or (fx= k 129) (fx= k 131)) (not (fx= (fxand wm (xav-bit 29)) 0)))
+                        ((fx= k 131) (not (fx= (fxand wm (xav-bit 29)) 0)))
                         ((or (fx= k 130) (fx= k 132)) (not (fx= (fxand wm (xav-bit v)) 0)))
                         ((or (fx= k 861) (fx= k 137) (fx= k 138)) (not (fx= (fxand wm 1) 0)))
                         ((or (fx= k 141) (fx= k 142) (fx= k 143) (fx= k 147) (fx= k 148) (fx= k 152))
@@ -2694,7 +2694,7 @@
           acc
           (let ((vb (get b k)))
             (cond
-              ((or (fx= k 128) (fx= k 133) (fx= k 134) (fx= k 135) (fx= k 139) (fx= k 862)
+              ((or (fx= k 128) (fx= k 129) (fx= k 133) (fx= k 134) (fx= k 135) (fx= k 139) (fx= k 862)
                    (and (fx>= k 700) (fx< k 731)) (and (fx>= k 750) (fx< k 781))
                    (and (fx>= k 950) (fx< k 981)))
                (let ((nv (fxand va vb))) (if (fx= nv 0) acc (put acc k nv))))
