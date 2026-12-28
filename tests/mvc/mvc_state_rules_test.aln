@@ -208,6 +208,51 @@
          (chk "duplicate csrf field is 400" (fx= 400 (code-of (s/session-csrf-verify cfg sd (post one) (core/rawparams-add form1 "_csrf" token) nil))))
          (chk "duplicate Origin refused" (not (s/session-origin-ok-p (post (append one one)) org))))))
 
+;; s with another character at place i.
+(def- changed ((s str) (i i64)) -> str (cat (sub s 0 i) (if (fx= (byte s i) 65) "B" "A") (sub s (fx+ i 1) (len s))))
+
+;; Status and text of an error.
+(def- err-text ((e w/WebErr)) -> str (cat (str (w/web-err-status e)) " " (w/web-err-msg e)))
+
+;; Status and error text of both CSRF checks for a token in the header and one in the form, or "" when they differ.
+(def- both-answers ((cfg s/SessionCfg) (sd mt/SessionData) (header str) (hidden str)) -> str
+  (let* ((rq (post (list (cons "Origin" (s/sessioncfg-origin cfg)) (cons "X-CSRF-Token" header)))) (form (core/rawparams-add (core/rawparams-empty) "_csrf" hidden))
+         (a (match (s/session-csrf-verify cfg sd rq form nil) ((res/Ok _) "200") ((res/Err e) (err-text e))))
+         (b (match (s/session-csrf-check cfg sd rq form) ((res/Ok _) "200") ((res/Err e) (err-text e)))))
+    (if (equal a b) a "")))
+
+;; True iff both CSRF checks refuse the two tokens as conflicting.
+(def- conflict-answer-p ((cfg s/SessionCfg) (sd mt/SessionData) (header str) (hidden str)) -> bool
+  (equal (both-answers cfg sd header hidden) "400 bad-request: conflicting CSRF tokens"))
+
+;; True iff a change at each place of token from i on makes the header and the form conflict, whichever of them has it.
+(def- conflicts-p ((cfg s/SessionCfg) (sd mt/SessionData) (token str) (i i64)) -> bool
+  (or (fx>= i (len token))
+      (let ((other (changed token i)))
+        (and (conflict-answer-p cfg sd token other) (conflict-answer-p cfg sd other token) (conflicts-p cfg sd token (fx+ i 1))))))
+
+;; Rotation of session sd to the session ID sid.
+(def- rotated ((sd mt/SessionData) (sid str)) -> (res/Result mt/SessionData str)
+  (s/session-rotate-data sd (ok (mt/mvc-entropy-make "0123456789abcdef012345" sid "0123456789abcdef0123456789abcdef")) 1000))
+
+;; True iff a session rotates to its ID with a change at each place from i to 20. The last of the 22 characters of an ID
+;; may not be any one, so compare-tests changes it to one that is allowed.
+(def- rotates-p ((sd mt/SessionData) (i i64)) -> bool
+  (or (fx>= i 21) (let ((sid (changed (mt/sessiondata-sid sd) i))) (and (equal (mt/sessiondata-sid (ok (rotated sd sid))) sid) (rotates-p sd (fx+ i 1))))))
+
+;; Session IDs and CSRF tokens are compared as whole texts: equal ones, a change at every place, and other lengths.
+(def- compare-tests () -> bool
+  (let* ((key "0123456789abcdef0123456789abcdef") (e (ok (tc/test-entropy 0 11))) (sid "AAAAAAAAAAAAAAAAAAAAAA")
+         (cc (mw/make-cookiecfg "session" "k1" (put (map) "k1" key) "example.test" t 60 "Lax")) (cfg (s/make-sessioncfg cc key "https://app.example.test" 3600))
+         (sd (mt/make-sessiondata sid 0 0 4600 (mt/FlashNone) nil)) (token (ok (s/session-csrf-token key sid e))) (n (len token)))
+    (and (chk "same token in header and form accepted" (equal (both-answers cfg sd token token) "200"))
+         (chk "tokens that differ at one place conflict" (conflicts-p cfg sd token 0))
+         (chk "tokens of different lengths conflict"
+              (and (conflict-answer-p cfg sd token (sub token 0 (fx- n 1))) (conflict-answer-p cfg sd (cat token "A") token) (conflict-answer-p cfg sd token "")))
+         (chk "two equal tokens still need a valid MAC" (equal (both-answers cfg sd (changed token 50) (changed token 50)) "403 forbidden: CSRF token verification failed"))
+         (chk "rotation to the same session ID refused" (match (rotated sd sid) ((res/Err e2) (equal e2 "session: invalid rotation")) (_ nil)))
+         (chk "rotation to an ID that differs at one place" (and (rotates-p sd 0) (res/ok-p (rotated sd (cat (sub sid 0 21) "Q"))))))))
+
 ;; Names a..f with one value each, plus an unlisted privileged field.
 (def- params-tests () -> bool
   (let* ((raw (ok (p/params-parse-form "a=1&b=2&c=3&d=4&e=5&role=admin")))
@@ -224,4 +269,4 @@
 
 ;; Run every group; 42 means that all of them passed.
 (def main () -> i64
-  (if (and (cursor-tests) (caps-ok-p 0) (csrf-tests) (params-tests)) 42 0))
+  (if (and (cursor-tests) (caps-ok-p 0) (csrf-tests) (compare-tests) (params-tests)) 42 0))

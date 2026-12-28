@@ -1012,6 +1012,48 @@
     (chk "superseded TOTP confirm leaves TOTP enabled and dirty-gen cleared" (and (mf/userrow-ton u) (fx= (mf/userrow-dirty u) 0)))
     (chk (cat "returned recovery code verifies in a fresh login: " (bd v2)) (and (fx= (st v2) 200) (has-p (bd v2) "\"rotated\":true")))))
 
+;; True iff use refuses ctx, with 401 and no session, for each session ID that differs from its own at one place from i on
+;; or lacks the last character.
+(def- other-sids-refused-p ((ctx mvc/MvcCtx) (use (fn (mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro))) (i i64)) -> bool (!io !actors !try !fs-ro)
+  (let* ((s (mvc/mvcctx-session ctx)) (sid (mvc/sessiondata-sid s)) (n (len sid)))
+    (or (fx> i n)
+        (let* ((other (if (fx= i n) (sub sid 0 (fx- n 1)) (cat (sub sid 0 i) (if (fx= (byte sid i) 65) "B" "A") (sub sid (fx+ i 1) n))))
+               (r (funcall use (mvc/mvcctx-with-session ctx (mvc/make-sessiondata other (mvc/sessiondata-uid s) (mvc/sessiondata-epoch s)
+                                                              (mvc/sessiondata-abs-exp s) (mvc/sessiondata-flash s) nil)))))
+          (and (fx= (wt/webresp-status (mvc/mvcresp-web r)) 401) (null (mvc/mvcresp-session-out r))
+               (match (wt/webresp-body (mvc/mvcresp-web r)) ((wt/RespBytes b) (equal b "{\"error\":\"unauthorized\"}")) (_ nil))
+               (other-sids-refused-p ctx use (fx+ i 1)))))))
+
+;; The answer of use to ctx, after it has refused every other session ID.
+(def- own-sid-only ((ctx mvc/MvcCtx) (use (fn (mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro)))) -> mvc/MvcResp (!io !actors !try !fs-ro)
+  (if (other-sids-refused-p ctx use 0) (funcall use ctx) (error "FAIL: another session ID was not refused")))
+
+;; Finish a passkey login or a TOTP enrollment of browser b with body, through own-sid-only.
+(def- finish-own-sid ((e Env) (rt af/AuthRt) (b Br) (passkey bool) (body str)) -> http/HttpReply (!io !actors !try !fs-ro !fs)
+  (let ((h (env-h e)))
+    (http/test-local-request h (br-c b) "POST" (if passkey "/auth/passkey/login/finish" "/auth/totp/enroll/confirm")
+      (list (cons "Content-Type" "application/json") (cons "Origin" (app/mvc-app-origin h)) (cons "X-CSRF-Token" (br-csrf b))) body
+      (lambda ((_s app/MvcServices) (_id i64) (ctx0 mvc/MvcCtx)) -> mvc/MvcResp
+        (let ((ctx (early-boot-ctx ctx0)))
+          (if passkey
+            (let ((p (must "verified passkey" (af/auth-passkey-login-prepare rt ctx))))
+              (own-sid-only ctx (lambda ((c mvc/MvcCtx)) -> mvc/MvcResp (af/auth-passkey-login-use rt c p))))
+            (let ((ba (match (af/auth-totp-enroll-commit rt ctx) ((res/Ok v) v) ((res/Err _) (error "FAIL: TOTP Batch A did not commit")))))
+              (own-sid-only ctx (lambda ((c mvc/MvcCtx)) -> mvc/MvcResp (af/auth-totp-enroll-finish rt c ba))))))))))
+
+;; A verified passkey login and a committed TOTP enrollment serve only the session ID that made them, which still can use
+;; them after all others were refused.
+(def- test-own-sid ((e Env) (rt af/AuthRt)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((u (passkey-user e 91 "own-sid")) (gb (post e (browser e) "/auth/passkey/login/begin" "{}"))
+         (pk (finish-own-sid e rt (car gb) t (get-response e (authn "own-sid") (bd gb) 10 (cdr u) "")))
+         (l (post e (browser e) "/login" "{\"uid\":\"92\"}")) (tb (post e (car l) "/auth/totp/enroll/begin" "{}"))
+         (code (totp-now e (must "b32" (wa/base32-decode (jget (bd tb) "secret")))))
+         (tt (finish-own-sid e rt (car tb) nil (cat "{\"code\":\"" code "\"}"))))
+    (chk (cat "a passkey login serves only its own session ID: " (http/httpreply-body pk))
+      (and (fx= (http/httpreply-status pk) 200) (has-p (http/httpreply-body pk) "\"rotated\":true") (not (null (http/http-header pk "set-cookie")))))
+    (chk "a TOTP enrollment serves only its own session ID"
+      (and (fx= (http/httpreply-status tt) 200) (has-p (http/httpreply-body tt) "\"recovery_codes\"") (not (null (http/http-header tt "set-cookie")))))))
+
 ;; The pk-stepup row of uid among rs.
 (def- stepup-row ((rs (list dbt/DbRow)) (uid i64)) -> dbt/DbRow
   (cond ((null rs) (error "FAIL: no pk-stepup row"))
@@ -1168,6 +1210,7 @@
     (test-passkey-authority e rt 80 'credential)
     (test-privilege-epoch e rt)
     (test-totp-superseded e rt)
+    (test-own-sid e rt)
     (test-stepup-foreign-passkey e)
     (test-foreign-suspend e)
     (let ((tt (test-totp e (car pk))))

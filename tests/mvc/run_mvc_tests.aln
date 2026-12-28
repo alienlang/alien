@@ -370,10 +370,11 @@
              "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln")
        nil (at env 0) 905))
 
-;; Build the job for tests/mvc/mvc_w8_live_grant_ct_test.aln, which itself prints [SKIP] when it cannot use the verifier.
-(def- mk-grant-ct-job ((env runner)) -> mvc-job
-  (vec (vec "mvc_w8_live_grant_ct_test" 'marker-or-skip "LIVE_GRANT_CT_PASSED")
-       (list (at env 1) "-k" "2" "600" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" "tests/mvc/mvc_w8_live_grant_ct_test.aln")
+;; Build the job for tests/mvc/<name>.aln, a static check that prints [SKIP] instead of its marker when it cannot use the
+;; verifier. make test-mvc always builds build/alien-ir-verify, so here such a skip is a failure.
+(def- mk-ct-job ((env runner) (name str) (marker str)) -> mvc-job
+  (vec (vec name 'marker marker)
+       (list (at env 1) "-k" "2" "600" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" (cat "tests/mvc/" name ".aln"))
        nil (at env 0) 605))
 
 ;; Build the job for the token text test, which starts its own compiler and verifier runs.
@@ -505,7 +506,9 @@
                       (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/run_offline_sync.aln" "--run" "main"))
                     (mk-ap-job env dir "ap-priv" "alienpic/mvc/test_privacy_wh_ml" 'marker "ALL PRIVACY+WH+ML TESTS PASSED!"
                       (list "--acr" "-O2" "--file" "examples/alienpic/mvc/test_privacy_wh_ml.aln" "--run" "main"))))
-         (cli-job (if fast nil (list (mk-cli-job env) (mk-grant-ct-job env) (mk-token-job env)))))
+         (cli-job (if fast nil (list (mk-cli-job env) (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED")
+                                      (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED")
+                                      (mk-token-job env)))))
     ;; Schedule longest suites first (cli-job + acr-o2 + acr-o1 + ap-jobs + pure + neg + wasm) to minimize tail latency.
     (append cli-job (append acr-o2 (append acr-o1 (append ap-jobs (append pure-o2 (append pure-o1 (append negs wasms)))))))))
 

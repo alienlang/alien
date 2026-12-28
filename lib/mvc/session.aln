@@ -1,4 +1,7 @@
 ;;; Pure session cookie and CSRF primitives. The shell owns entropy and the monotonic nonce allocator.
+;;; Session IDs and CSRF tokens are compared with ct-eq, whose lengths and verdict are public. The remaining equal calls
+;;; compare public text: the names of headers and cookies, Origin and Sec-Fetch-Site. Those with "" only ask whether a
+;;; database ID, a key ID, the origin or a session ID is absent.
 (module mvc.session
   (export SessionKeys sessionkeys-cookie-aead-key sessionkeys-csrf-hmac-key session-derive-keys
     SessionCfg make-sessioncfg sessioncfg-cookie sessioncfg-csrf-key sessioncfg-origin sessioncfg-absolute-age
@@ -7,6 +10,7 @@
     session-csrf-token session-csrf-check session-csrf-check-origin-ok session-csrf-check-and-remask session-csrf-verify session-origin-ok-p)
   (import result :as res)
   (import crypto :as crypto)
+  (import ct :as ct)
   (import base64 :as b64)
   (import mvc.core :as core)
   (import mvc.types :as mvc)
@@ -287,12 +291,12 @@
         (res/Ok (mvc/session-anonymous sid (fx+ now age)))
         (res/Err "session: invalid clock, lifetime or sid entropy"))))
 
-  ;; Use the injected SID exactly once per session. Reusing the current SID is an error.
+  ;; Use the injected SID exactly once per session. Reusing the current SID is an error; ct-eq compares the two.
   (def session-rotate-data ((old mvc/SessionData) (entropy mvc/MvcEntropy) (now i64)) -> (res/Result mvc/SessionData str)
     (let* ((sid (mvc/mvcentropy-sid-rand entropy))
            (s (mvc/make-sessiondata sid (mvc/sessiondata-uid old) (mvc/sessiondata-epoch old)
                 (mvc/sessiondata-abs-exp old) (mvc/sessiondata-flash old) t)))
-      (if (and (not (equal sid (mvc/sessiondata-sid old))) (data-valid-p s now))
+      (if (and (not (ct/ct-eq sid (mvc/sessiondata-sid old))) (data-valid-p s now))
         (res/Ok s) (res/Err "session: invalid rotation"))))
 
   ;; A changed identity has not been verified in this request. Never keep the old user or role.
@@ -363,6 +367,11 @@
           (if (not (null found)) (cons t found) (find-csrf-hdr (cdr hs) (cdr (car hs))))
           (find-csrf-hdr (cdr hs) found)))))
 
+  ;; True iff a request has a token in the header and a different one in the form. Tokens are secret, so ct-eq compares
+  ;; two of the same length to the end; the lengths, which token is absent and the verdict are public.
+  (def- csrf-conflict-p ((header (? str)) (hidden (? str))) -> bool
+    (and (not (null header)) (not (null hidden)) (not (ct/ct-eq header hidden))))
+
   ;; Check origin and token, retaining the verified HMAC for deferred response masking.
   (def session-csrf-verify ((cfg SessionCfg) (s mvc/SessionData) (req wt/WebReq) (form core/RawParams)
                              (origin-ok bool)) -> (res/Result mw/CsrfVerified wt/WebErr)
@@ -379,7 +388,7 @@
              (cond
                ((and (not (null header)) (not (header-token-clean-p header 0)))
                 (res/Err (wt/WebErrBadRequest "malformed X-CSRF-Token")))
-               ((and (not (null header)) (not (null hidden)) (not (equal header hidden)))
+               ((csrf-conflict-p header hidden)
                 (res/Err (wt/WebErrBadRequest "conflicting CSRF tokens")))
                (t
                 (let* ((token (or header hidden "")) (key (sessioncfg-csrf-key cfg)) (sid (mvc/sessiondata-sid s))
@@ -410,7 +419,7 @@
            (cond
              ((and (not (null header)) (not (header-token-clean-p header 0)))
               (res/Err (wt/WebErrBadRequest "malformed X-CSRF-Token")))
-             ((and (not (null header)) (not (null hidden)) (not (equal header hidden)))
+             ((csrf-conflict-p header hidden)
               (res/Err (wt/WebErrBadRequest "conflicting CSRF tokens")))
              (t
               (let ((token (or header hidden "")) (key (sessioncfg-csrf-key cfg)) (sid (mvc/sessiondata-sid s)))

@@ -1,0 +1,337 @@
+#!/usr/bin/env alien-run
+;;; tests/mvc/mvc_auth_session_ct_test.aln -- static check of the comparisons of session IDs and CSRF tokens in
+;;; lib/mvc/auth_flows.aln (sid-match-p, auth-passkey-login-use and auth-totp-enroll-finish) and lib/mvc/session.aln
+;;; (csrf-conflict-p, session-rotate-data, session-refresh-csrf, session-csrf-verify and session-csrf-check-origin-ok).
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/mvc/mvc_auth_session_ct_test.aln
+;;; alien-ir-verify --ct-check reads the compiler dumps of these functions for x86-64 and AArch64 at -O1 and -O2. Their
+;;; definitions are taken from the parsed modules, so that the check does not compile a whole application. A module must be
+;;; the only form of its file, and each name must have one definition in it, at its top level.
+;;; Secret: session IDs, CSRF tokens and their key, the user handle of a passkey login, and the recovery codes in the answer
+;;; to a TOTP enrollment.
+;;; Public: all lengths (ct-eq returns at once when two texts differ in length), the verdict of each comparison, uid,
+;;; epoch, generation, times and flags.
+;;; Module auth_types has the shipped types of a session and a context, with numbers for the types of other modules and for
+;;; the flash. Module auth_compare has the two helpers with the shipped ct-eq, which is checked too. Module auth_callers
+;;; has the functions that act on a verdict. There these stand-ins replace what the checker does not model or what makes
+;;; something public:
+;;; - eq-public for ct-eq: it stores both texts and answers with a public verdict that the compiler cannot fold;
+;;; - passkey-login, priv-change, the making and checking of CSRF tokens, and the checks of a session ID, of an Origin and of
+;;;   the characters of a header: they store their secret arguments and answer with a public verdict. A new CSRF token is a
+;;;   fixed text that is not put into the context, and the superseded answer of priv-change does not occur: with it, the
+;;;   checker takes the public answer for a secret one and reports the match on it, so that branch is not checked;
+;;; - numbers for responses and for the new session in an answer, and texts for errors;
+;;; - one secret text each for the headers and the form of a request, so that both tokens are always there, and only once;
+;;; - one secret text for the entropy, which is the new session ID, and a macro for cat with many arguments.
+;;; Seven functions have their comparison replaced by equal in a second copy, which must be reported for each of the seven at
+;;; both levels. session-refresh-csrf and ct-eq are the same in both copies and must pass in both. The former keeps its test
+;;; for the empty session ID: that equal is not a leak of the text.
+;;; Without the verifier, the tests of the extraction and a scan of both modules still run. The scan refuses equal or = on
+;;; an argument that names a session ID or a CSRF token, unless the other one is "".
+;;; Not checked: what the stand-ins replace (header-token-clean-p stops at the first character that it refuses, and the
+;;; form parser reads tokens too), a request with one token or a repeated one, and comparisons in other modules, such
+;;; as those of session IDs in lib/mvc/controller.aln. Lookups in indexes are not covered, nor are those in maps: st-fence in
+;;; lib/mvc/auth_session.aln, for example, looks for a session ID in the index of revoked ones.
+;;; Scope: a pass is about dumps at -O1 and -O2 of copies with these replacements. That is close to but not the same as the
+;;; shipped code, -Os is not covered, and it is no guarantee about timing.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Replacement of one form by another: (from . to).
+(type swap (pair any any))
+;; A function of a fixture: (name, true iff it is checked, its comparison and the leaking one).
+(type part (tuple sym bool (? swap)))
+
+;; == 1. Definitions of the shipped modules ==
+
+;; Name that form f defines, or nil when f is no definition.
+(def- defined ((f any)) -> any
+  (if (and (pairp f) (member (car f) '(def def- defmacro struct data type)) (pairp (cdr f)))
+    (if (pairp (car (cdr f))) (car (car (cdr f))) (car (cdr f)))
+    nil))
+
+;; Number of definitions of name in x, nested ones too, added to n.
+(def- defs-in ((x any) (name sym) (n i64)) -> i64
+  (if (not (pairp x)) n
+    (defs-in (cdr x) name (defs-in (car x) name (if (eq (defined x) name) (fx+ n 1) n)))))
+
+;; The definition of name among the forms fs, or nil.
+(def- pick ((fs any) (name sym)) -> any
+  (cond ((not (pairp fs)) nil) ((eq (defined (car fs)) name) (car fs)) (t (pick (cdr fs) name))))
+
+;; Number of (import module :as alias) forms of alias among fs, added to n; those of another module count twice.
+(def- imports-of ((fs any) (alias sym) (module sym) (n i64)) -> i64
+  (if (not (pairp fs)) n
+    (let ((f (car fs)))
+      (imports-of (cdr fs) alias module
+        (if (and (pairp f) (eq (car f) 'import) (member alias (cdr f))) (fx+ n (if (equal f (list 'import module ':as alias)) 1 2)) n)))))
+
+;; The one top-level definition of name with a head of heads in the only module of text, or nil.
+(def- shipped ((text str) (module sym) (heads (list sym)) (name sym)) -> any
+  (let* ((r (try-parse-lisp text)) (fs (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (if (or (not (pairp fs)) (not (null (cdr fs))) (not (pairp (car fs))) (not (eq (car (car fs)) 'module))
+            (not (eq (car (cdr (car fs))) module)) (not (fx= (defs-in (car fs) name 0) 1)))
+      nil
+      (let ((d (pick (cdr (cdr (car fs))) name))) (if (and (pairp d) (member (car d) heads)) d nil)))))
+
+;; shipped, or an error that names the missing definition.
+(def- need ((text str) (module sym) (heads (list sym)) (name sym)) -> any
+  (or (shipped text module heads name)
+      (error (cat "mvc_auth_session_ct_test: not exactly one top-level definition of " (str name) " in " (str module)))))
+
+;; Number of forms equal to from in x, added to n.
+(def- uses ((x any) (from any) (n i64)) -> i64
+  (cond ((equal x from) (fx+ n 1)) ((pairp x) (uses (cdr x) from (uses (car x) from n))) (t n)))
+
+;; x with each form equal to from replaced by to.
+(def- swap-all ((x any) (from any) (to any)) -> any
+  (cond ((equal x from) to) ((pairp x) (cons (swap-all (car x) from to) (swap-all (cdr x) from to))) (t x)))
+
+;; x with the form of w replaced, which must occur once.
+(def- swap-once ((x any) (w swap)) -> any
+  (if (fx= (uses x (car w) 0) 1) (swap-all x (car w) (cdr w))
+    (error (cat "mvc_auth_session_ct_test: not exactly one " (format-sexp (car w)) " in " (str (car (cdr x)))))))
+
+;; x with the names of xs replaced wherever they are.
+(def- rename ((x any) (xs (list swap))) -> any
+  (if (null xs) x (rename (swap-all x (car (car xs)) (cdr (car xs))) (cdr xs))))
+
+;; == 2. Fixture modules ==
+
+;; Sources: 0 = auth flows, 1 = session, 2 = types.
+(def- sources () -> (list (pair sym str))
+  (list (cons 'mvc.auth_flows "lib/mvc/auth_flows.aln") (cons 'mvc.session "lib/mvc/session.aln") (cons 'mvc.types "lib/mvc/types.aln")))
+
+;; The two helpers with their shipped comparison.
+(def- helper-parts ((k i64)) -> (list part)
+  (if (fx= k 0)
+    (list (vec 'sdata nil nil) (vec 'sid-of nil nil) (vec 'sid-match-p t (cons '(ct/ct-eq (sid-of ctx) sid) '(equal (sid-of ctx) sid))))
+    (list (vec 'csrf-conflict-p t (cons '(ct/ct-eq header hidden) '(equal header hidden))))))
+
+;; The functions that act on a verdict.
+(def- caller-parts ((k i64)) -> (list part)
+  (let ((conflict (cons '(csrf-conflict-p header hidden) '(and (not (null header)) (not (null hidden)) (not (equal header hidden))))))
+    (if (fx= k 0)
+      (list (vec 'sdata nil nil) (vec 'sid-of nil nil) (vec 'sid-match-p nil nil)
+            (vec 'auth-passkey-login-use t (cons '(sid-match-p ctx (passkeylogin-sid p)) '(equal (sid-of ctx) (passkeylogin-sid p))))
+            (vec 'auth-totp-enroll-finish t (cons '(sid-match-p ctx (totpbatcha-sid ba)) '(equal (sid-of ctx) (totpbatcha-sid ba)))))
+      (list (vec 'data-valid-p nil nil) (vec 'csrf-key-and-sid-p nil nil) (vec 'csrf-conflict-p nil nil)
+            (vec 'session-rotate-data t (cons '(ct/ct-eq sid (mvc/sessiondata-sid old)) '(equal sid (mvc/sessiondata-sid old))))
+            (vec 'session-refresh-csrf t nil) (vec 'session-csrf-verify t conflict) (vec 'session-csrf-check-origin-ok t conflict)))))
+
+;; Names that have a stand-in in auth_callers.
+(def- stand-ins () -> (list swap)
+  (list (cons 'ct/ct-eq 'eq-public) (cons 'cat 'join) (cons 'mf/chalobs 'i64) (cons 'mw/cookiecfg 'i64) (cons 'mw/csrfverified 'str)
+        (cons 'mw/csrf-verify-mac 'stub-mac) (cons 'mw/csrf-verify-token 'stub-token-ok) (cons 'mvc/mvcresp 'i64) (cons 'wt/weberr 'str)
+        (cons 'wt/weberrbadrequest 'refusal) (cons 'wt/weberrforbidden 'refusal) (cons 'wt/webreq 'request) (cons 'wt/webreq-headers 'request-headers)
+        (cons 'core/rawparams 'str) (cons 'core/rawparams-get-scalar 'form-field) (cons 'mvc/mvcctx-with-csrf-token 'with-token)))
+
+;; Types that are a number in auth_types (the flash has the name of its type) and in the types of the auth flows.
+(def- plain-types () -> (list swap)
+  (list (cons 'wt/webreq 'i64) (cons 'wt/reqenv 'i64) (cons 'routepolicy 'i64) (cons 'core/rawparams 'i64) (cons 'authuser 'i64)
+        (cons 'mw/csrfverified 'i64) (cons '(flash flash) '(flash i64)) (cons 'mvc/sessiondata 'i64)))
+
+;; Text of the functions ps of source k. With leaky, their comparisons are the leaking ones.
+(def- parts-text ((k i64) (ps (list part)) (names (list swap)) (leaky bool)) -> str !fs-ro
+  (if (null ps) ""
+    (let* ((p (car ps)) (src (nth k (sources))) (lk (at p 2)) (d (need (read-file (cdr src)) (car src) '(def def-) (at p 0)))
+           (d1 (if (null lk) d (let ((leaking (swap-once d lk))) (if leaky leaking d)))))
+      (cat "  " (format-sexp (cons (if (at p 1) 'def 'def-) (cdr (rename d1 names)))) "\n" (parts-text k (cdr ps) names leaky)))))
+
+;; Text of the types called xs of source k.
+(def- types-text ((k i64) (xs (list sym))) -> str !fs-ro
+  (if (null xs) ""
+    (let ((src (nth k (sources))))
+      (cat "  " (format-sexp (rename (rename (need (read-file (cdr src)) (car src) '(struct data) (car xs)) (plain-types)) (stand-ins))) "\n"
+           (types-text k (cdr xs))))))
+
+;; Stand-ins of auth_callers: stored keeps a text in the program and gives a public zero, and verdict is a public answer
+;; after storing its text.
+(def- stubs () -> str
+  (cat "  (defmacro join (a &rest r) (if (null r) a `(cat ,a (join ,@r))))\n"
+       "  (def- stored ((s str)) -> i64 (fx- (len (strbuf-to-str (strbuf-push-str! (strbuf-new (len s)) s))) (len s)))\n"
+       "  (def- verdict ((s str)) -> bool (fx= (stored s) 1))\n"
+       "  (def- eq-public ((a str) (b str)) -> bool (fx= (fx+ (stored a) (stored b)) 0))\n"
+       "  (struct AuthRt (n i64))\n  (struct VerifiedPasskey (n i64))\n  (struct Request (headers str))\n"
+       "  (def- jout ((st i64) (body str) (sd (? i64))) -> i64 (fx+ st (stored body)))\n  (def- serr ((st i64)) -> i64 (fx+ st 1000))\n"
+       "  (def- rotated ((s2 i64) (extra str)) -> i64 (jout (fx+ s2 200) extra nil))\n  (def- refusal ((s str)) -> str s)\n"
+       "  (def- form-field ((form str) (k str)) -> (res/Result str str) (res/Ok form))\n"
+       "  (def- find-csrf-hdr ((hs str) (found (? str))) -> (pair bool (? str)) (cons nil hs))\n"
+       "  (def- sid-valid-p ((sid str)) -> bool (not (verdict sid)))\n"
+       "  (def- header-token-clean-p ((s str) (i i64)) -> bool (not (verdict s)))\n"
+       "  (def- session-origin-ok-p ((req Request) (origin str)) -> bool (not (verdict origin)))\n"
+       "  (def- stub-token-ok ((key str) (sid str) (token str)) -> bool (and (eq-public key sid) (verdict token)))\n"
+       "  (def- stub-mac ((key str) (sid str) (token str)) -> (? str) (if (stub-token-ok key sid token) key nil))\n"
+       "  (def- session-csrf-token ((key str) (sid str) (e mvc/MvcEntropy)) -> (res/Result str str)\n"
+       "    (if (stub-token-ok key sid sid) (res/Ok \"token\") (res/Err \"e\")))\n"
+       "  (def- with-token ((ctx mvc/MvcCtx) (token str)) -> mvc/MvcCtx ctx)\n"))
+
+;; Stand-ins that use the types and helpers of the auth flows.
+(def- flow-stubs () -> str
+  (cat "  (def- passkey-login ((a AuthRt) (ctx mvc/MvcCtx) (v VerifiedPasskey) (pend (? i64)) (uh (? str))) -> (res/Result i64 i64)\n"
+       "    (if (verdict (sid-of ctx)) (res/Ok (serr 200)) (res/Err 503)))\n"
+       "  (def- priv-change ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (gen i64) (ep i64) (r bool)) -> PrivOut\n"
+       "    (cond ((verdict (sid-of ctx)) (PrivOk (if (verdict \"n\") nil uid) ep)) ((verdict \"p\") (PrivPre gen)) (t (PrivPost uid))))\n"))
+
+;; Makers of the driver's arguments that need a constructor of auth_callers: k is every text, n every number.
+(def- makers () -> str
+  (cat "  (def mk-login ((k str) (n i64)) -> PasskeyLogin (make-passkeylogin k (make-verifiedpasskey n) n k))\n"
+       "  (def mk-batch ((k str) (n i64)) -> TotpBatchA (make-totpbatcha k n n n k))\n  (def mk-rt ((n i64)) -> AuthRt (make-authrt n))\n"
+       "  (def mk-cfg ((k str) (n i64)) -> SessionCfg (make-sessioncfg n k \"https://app.example.test\" n))\n"
+       "  (def mk-req ((k str)) -> Request (make-request k))\n"))
+
+;; The three fixture modules. The shipped types of a session and a context have numbers for the types that they import.
+(def- types-module () -> str !fs-ro
+  (cat "(module auth_types\n  (export SessionData make-sessiondata sessiondata-sid sessiondata-uid sessiondata-epoch sessiondata-abs-exp sessiondata-flash\n"
+       "          MvcCtx make-mvcctx mvcctx-session mvcctx-entropy MvcEntropy make-mvcentropy mvcentropy-sid-rand)\n"
+       "  (struct MvcEntropy (sid-rand str))\n" (types-text 2 (list 'sessiondata 'mvcctx)) ")\n"))
+(def- compare-text ((leaky bool)) -> str !fs-ro
+  (cat "(module auth_compare\n  (export sid-match-p csrf-conflict-p)\n  (import ct :as ct)\n  (import auth_types :as mvc)\n"
+       (parts-text 0 (helper-parts 0) nil leaky) (parts-text 1 (helper-parts 1) nil leaky) ")\n"))
+(def- callers-text ((leaky bool)) -> str !fs-ro
+  (cat "(module auth_callers\n  (export auth-passkey-login-use auth-totp-enroll-finish session-rotate-data session-refresh-csrf session-csrf-verify\n"
+       "          session-csrf-check-origin-ok mk-login mk-batch mk-rt mk-cfg mk-req)\n  (import result :as res)\n  (import auth_types :as mvc)\n"
+       (stubs) (types-text 0 (list 'passkeylogin 'totpbatcha 'privout)) (types-text 1 (list 'sessioncfg))
+       (parts-text 0 (caller-parts 0) (stand-ins) leaky) (flow-stubs) (parts-text 1 (caller-parts 1) (stand-ins) leaky) (makers) ")\n"))
+
+;; Program that keeps the checked functions alive.
+(def- driver () -> str
+  (cat "(import auth_compare :as h)\n(import auth_callers :as c)\n(import auth_types :as mvc)\n(import ct :as ct)\n(import result :as res)\n"
+       "(def xa-cli-main () -> i64 !io\n  (let* ((k (str (sys-argv))) (n (len k)) (e (mvc/make-mvcentropy k)) (sd (mvc/make-sessiondata k n n n n nil))\n"
+       "         (x (mvc/make-mvcctx n n e n k (map) n n sd n k)) (cfg (c/mk-cfg k n)) (rq (c/mk-req k)))\n"
+       "    (print (h/sid-match-p x k)) (print (h/csrf-conflict-p k k)) (print (h/csrf-conflict-p nil k)) (print (ct/ct-eq k k))\n"
+       "    (print (c/auth-passkey-login-use (c/mk-rt n) x (c/mk-login k n))) (print (c/auth-totp-enroll-finish (c/mk-rt n) x (c/mk-batch k n)))\n"
+       "    (print (res/ok-p (c/session-rotate-data sd e n))) (print (res/ok-p (c/session-refresh-csrf cfg x)))\n"
+       "    (print (res/ok-p (c/session-csrf-verify cfg sd rq k (fx= n 7)))) (print (res/ok-p (c/session-csrf-check-origin-ok cfg sd rq k))) 0))\n"))
+
+;; Fields of a session and a context: s secret text, S public text, p public number, P other public value.
+(def- sd-spec () -> str "[sppppP]")
+(def- ctx-spec () -> str (cat "[ppPpSPpp" (sd-spec) "PP]"))
+
+;; The functions with a comparison that has a leaking copy, and their secret parameters.
+(def- leak-specs () -> (list str)
+  (list (cat "auth_compare/sid-match-p:0" (ctx-spec) ",1s") "auth_compare/csrf-conflict-p:0s,1s"
+        (cat "auth_callers/auth-passkey-login-use:1" (ctx-spec) ",2[sPPs]") (cat "auth_callers/auth-totp-enroll-finish:1" (ctx-spec) ",2[sppps]")
+        (cat "auth_callers/session-rotate-data:0" (sd-spec) ",1[s]") (cat "auth_callers/session-csrf-verify:0[psSp],1" (sd-spec) ",2[s],3s")
+        (cat "auth_callers/session-csrf-check-origin-ok:0[psSp],1" (sd-spec) ",2[s],3s")))
+
+;; The functions that must pass in both copies.
+(def- clean-specs () -> (list str) (list "ct/ct-eq:0s,1s" (cat "auth_callers/session-refresh-csrf:0[psSp],1" (ctx-spec))))
+
+;; == 3. Tests of the sources ==
+
+;; Print one verdict line; 1 when it failed.
+(def- report ((ok bool) (what str) (out str)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") what (if ok "" (cat "\n" out)))) (if ok 0 1)))
+
+;; Texts of a module m with a definition of f: (text, true iff shipped may take f from it).
+(def- samples () -> (list (tuple str bool))
+  (list (vec "(module m (def- g () 1) (def- f () 1))" t) (vec "(module m (def (f a) ((x a)) -> a x))" t)
+        (vec "(module m (def- f () 1) (def- f () 2))" nil) (vec "(module m (def- F () 1) (def f () 2))" nil)
+        (vec "(module m (def- f () 1) (defmacro f () 2))" nil) (vec "(module m (def- f () 1) (progn (def f () 2)))" nil)
+        (vec "(module m (def- f () 1)) (def- f () 2)" nil) (vec "(def- f () 2) (module m (def- f () 1))" nil)
+        (vec "(module m (progn (def- f () 1)))" nil) (vec "(module n (def- f () 1))" nil) (vec "(module m (def- f () 1)" nil)
+        (vec "(module m (def- g () 1)) ; (def- f () 1)" nil) (vec "(module m (def- g () \"(def- f () 1)\"))" nil)
+        (vec "(module m (defmacro f () 1))" nil)))
+
+;; The samples that shipped gets wrong, one per line.
+(def- wrong-samples ((xs (list (tuple str bool)))) -> str
+  (if (null xs) ""
+    (cat (if (eq (null (shipped (at (car xs) 0) 'm '(def def-) 'f)) (at (car xs) 1)) (cat (at (car xs) 0) "\n") "") (wrong-samples (cdr xs)))))
+
+;; True iff x contains a name of a session ID or a CSRF token.
+(def- secret-name-p ((x any)) -> bool
+  (cond ((pairp x) (or (secret-name-p (car x)) (secret-name-p (cdr x))))
+        ((null x) nil)
+        ((symbolp x) (let ((n (str x))) (or (member x '(sid token header hidden csrf sid-of ctx-csrf mvc/ctx-csrf)) (s/ends-with n "-sid") (s/contains n "sid-rand") (s/contains n "csrf-token"))))
+        (t nil)))
+
+;; The calls of equal and = in x on a secret name and something other than "", before acc.
+(def- leaky-calls ((x any) (acc (list str))) -> (list str)
+  (if (not (pairp x)) acc
+    (leaky-calls (cdr x)
+      (leaky-calls (car x)
+        (if (and (member (car x) '(equal =)) (secret-name-p (cdr x)) (not (member "" (cdr x)))) (cons (format-sexp x) acc) acc)))))
+
+;; The leaky calls of a source, and its number of imports of ct when that is not one.
+(def- source-faults ((src (pair sym str))) -> (list str) !fs-ro
+  (let ((r (try-parse-lisp (read-file (cdr src)))))
+    (if (not (eq (at r 0) 'ok)) (list (cat (cdr src) " does not parse"))
+      (leaky-calls (at r 1) (if (fx= (imports-of (car (at r 1)) 'ct 'ct 0) 1) nil (list (cat (cdr src) " does not import ct as ct once")))))))
+
+;; Failures of the tests that need no verifier.
+(def- check-sources () -> i64 (!io !fs-ro)
+  (let* ((bad (wrong-samples (samples)))
+         (own (leaky-calls '((equal (sid-of ctx) (passkeylogin-sid p)) (not (= header hidden)) (equal (mvc/ctx-csrf ctx) x) (equal (ctx-csrf ctx) x) (equal sid "") (equal k "origin")) nil))
+         (faults (append (source-faults (nth 0 (sources))) (source-faults (nth 1 (sources))))))
+    (fx+ (report (equal bad "") "definitions are taken only from a single top-level definition in a single module" bad)
+         (fx+ (report (fx= (len own) 4) "the scan finds comparisons of secrets with equal and =" (string-join own "\n"))
+              (report (null faults) "no equal or = on a session ID or a CSRF token in auth_flows and session" (string-join faults "\n"))))))
+
+;; == 4. The static check ==
+
+;; "--ct-check spec" pairs.
+(def- ct-args ((xs (list str))) -> (list str) (if (null xs) nil (cons "--ct-check" (cons (car xs) (ct-args (cdr xs))))))
+
+;; Run the verifier with the modules in dir/lib for arch: (exit code . output after a line end).
+(def- verify ((ivf str) (comp str) (dir str) (lib str) (arch str)) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/driver.aln")
+                                      "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib") (ct-args (append (clean-specs) (leak-specs)))) nil)))
+    (cons (at r 0) (cat "\n" (at r 1) (at r 2)))))
+
+;; The report of spec at tag with this verdict at both levels, up to the next one; "" when there is none or a second one.
+(def- row ((out str) (verdict str) (tag str) (spec str)) -> str
+  (let* ((low (if (equal verdict "PASS") "pass" "fail"))
+         (head (cat "\nCT-CHECK " verdict " [" tag "] " spec " levelA=" low " levelB=" low " ")) (k (string-find out head 0)))
+    (if (or (fx< k 0) (fx>= (string-find out head (fx+ k 1)) 0)) ""
+      (let ((e (string-find out "\nCT-CHECK " (fx+ k 1)))) (sub out k (if (fx< e 0) (len out) e))))))
+
+;; True iff the report of spec at tag names a call of the runtime's equal in the function itself, at both levels.
+(def- caught-p ((out str) (tag str) (spec str)) -> bool
+  (let* ((b (row out "FAIL" tag spec)) (f (sub spec 0 (string-find spec ":" 0))))
+    (and (s/contains b (cat "\n  violation: [A] " f ": block ")) (s/contains b (cat "\n  violation: [B] " f " ("))
+         (or (s/contains b "function rt_b_str_eq with secret input") (s/contains b "function rt_b_equal with secret input"))
+         (or (s/contains b "runtime helper rt_b_str_eq ") (s/contains b "runtime helper rt_b_equal ")))))
+
+;; Those of specs without the expected report at tag, one per line: caught-p when leaky, else a pass.
+(def- missing ((out str) (tag str) (specs (list str)) (leaky bool)) -> str
+  (if (null specs) ""
+    (cat (if (if leaky (caught-p out tag (car specs)) (not (equal (row out "PASS" tag (car specs)) ""))) "" (cat "[" tag "] " (car specs) "\n"))
+         (missing out tag (cdr specs) leaky))))
+
+;; missing at -O1 and at -O2; the tags of AArch64 start with a64-.
+(def- missing-both ((out str) (arch str) (specs (list str)) (leaky bool)) -> str
+  (let ((pre (if (equal arch "aarch64") "a64-" "")))
+    (cat (missing out (cat pre "O1") specs leaky) (missing out (cat pre "O2") specs leaky))))
+
+;; Failures on one target: the shipped comparisons pass, and each planted equal is reported with exit code 1.
+(def- check-arch ((ivf str) (comp str) (dir str) (arch str)) -> i64 (!io !exec)
+  (let* ((nc (len (clean-specs))) (nl (len (leak-specs))) (n (str (fx* 2 (fx+ nc nl)))) (tail (cat " (" arch ", -O1 and -O2)"))
+         (a (verify ivf comp dir "lib" arch)) (ma (missing-both (cdr a) arch (append (clean-specs) (leak-specs)) nil))
+         (b (verify ivf comp dir "leak" arch))
+         (mb (cat (missing-both (cdr b) arch (leak-specs) t) (missing-both (cdr b) arch (clean-specs) nil))))
+    (fx+ (report (and (fx= (car a) 0) (equal ma "") (s/contains (cdr a) (cat "\nCT-CHECK SUMMARY PASS: " n " of " n " checks passed, 0 failed ")))
+                 (cat n " checks" tail) (cat "exit " (str (car a)) "\n" ma (cdr a)))
+         (report (and (fx= (car b) 1) (equal mb "")
+                      (s/contains (cdr b) (cat "\nCT-CHECK SUMMARY FAIL: " (str (fx* 2 nc)) " of " n " checks passed, " (str (fx* 2 nl)) " failed ")))
+                 (cat (str nl) " functions with a planted equal reported" tail) (cat "exit " (str (car b)) "\n" mb (cdr b))))))
+
+;; Write the three modules to dir/lib.
+(def- write-modules ((dir str) (lib str) (leaky bool)) -> i64 (!fs !fs-ro)
+  (let ((d (cat dir "/" lib)))
+    (sh/mkdir-p d) (write-file (cat d "/auth_types.aln") (types-module)) (write-file (cat d "/auth_compare.aln") (compare-text leaky)) (write-file (cat d "/auth_callers.aln") (callers-text leaky)) 0))
+
+;; Test the sources, then build the copies in a temporary directory and check both targets. Without the tools a direct run
+;; prints [SKIP] and exits with 0; run_mvc_tests.aln requires the final marker, so there it is a failure.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")) (bad0 (check-sources)))
+    (cond
+      ((not (fx= bad0 0)) 1)
+      ((or (null ivf) (null comp) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)))
+       (print "[SKIP] mvc_auth_session_ct_test: build/alien-ir-verify or build/alien-compiler not found, or not safe to run") 0)
+      (t
+       (sh/with-temp-dir "auth-session-ct"
+         (lambda ((dir str)) -> i64
+           (let* ((_m (write-modules dir "lib" nil)) (_l (write-modules dir "leak" t)) (_d (write-file (cat dir "/driver.aln") (driver)))
+                  (bad (fx+ (check-arch ivf comp dir "x86-64") (check-arch ivf comp dir "aarch64"))))
+             (if (fx= bad 0) (progn (print "AUTH_SESSION_CT_PASSED") 0) 1))))))))
