@@ -370,23 +370,15 @@
     (let ((k (fft-size-log2 n)))
       (if (fx= k 0) nil (perm-vals-loop 0 n k nil))))
 
-  ;; Append `q` twiddle values (`cos` or `sin` of `2*pi * mult * j / (4*q)`) onto `acc` (reversed).
-  (def- tw-vec-loop ((j i64) (q i64) (step f64) (is-sin bool) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= j q)
-      acc
-      (let* ((ang (f64* (f64 j) step))
-             (v (fe/f32-round (if is-sin (mp/sin ang) (mp/cos ang)))))
-        (tw-vec-loop (fx+ j 1) q step is-sin (cons (ev/VF v) acc)))))
-
   ;; Append all 6 twiddle vectors `(c1, s1, c2, s2, c3, s3)` for a radix-4 stage of quarter-stride `q`.
   (def- tw-stage-vals ((q i64) (acc (list ev/Val))) -> (list ev/Val)
     (let* ((base (f64/ (two-pi) (f64 (fx* 4 q))))
-           (a1 (tw-vec-loop 0 q base nil acc))
-           (a2 (tw-vec-loop 0 q base t a1))
-           (a3 (tw-vec-loop 0 q (f64* 2.0 base) nil a2))
-           (a4 (tw-vec-loop 0 q (f64* 2.0 base) t a3))
-           (a5 (tw-vec-loop 0 q (f64* 3.0 base) nil a4)))
-      (tw-vec-loop 0 q (f64* 3.0 base) t a5)))
+           (a1 (fc/tw-vec-loop 0 q base nil acc))
+           (a2 (fc/tw-vec-loop 0 q base t a1))
+           (a3 (fc/tw-vec-loop 0 q (f64* 2.0 base) nil a2))
+           (a4 (fc/tw-vec-loop 0 q (f64* 2.0 base) t a3))
+           (a5 (fc/tw-vec-loop 0 q (f64* 3.0 base) nil a4)))
+      (fc/tw-vec-loop 0 q (f64* 3.0 base) t a5)))
 
   ;; Build flat twiddle table for all radix-4 stages with `q >= 4` and `4*q <= n`.
   (def- tw-all-loop ((q i64) (n i64) (acc (list ev/Val))) -> (list ev/Val)

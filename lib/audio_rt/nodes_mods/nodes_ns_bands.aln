@@ -25,11 +25,6 @@
 
   (ir-builders)
 
-  ;; Fused/unfused multiply-add `a * b + c` at type `ty`.
-  (def- fmac-t ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma ty a b c)
-      (ir/XFBin (ir/FAdd) ty (ir/XFBin (ir/FMul) ty a b) c)))
-
   ;; ---- 32 kHz 2-band QMF (`WebRtcSpl_AnalysisQMF` / `WebRtcSpl_SynthesisQMF`) ----
 
   ;; Exact WebRTC `FloatS16ToS16(v)`: `clamp(v, -32768, 32767) + copysign(0.5, v)` truncated to `i16`.

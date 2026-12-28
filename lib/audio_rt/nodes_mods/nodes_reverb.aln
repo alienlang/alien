@@ -20,10 +20,6 @@
 
   (ir-builders)
 
-  ;; Fused multiply-add when `fused`, else `(a * b) + c`.
-  (def- fmac ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma ty a b c) (ir/XFBin (ir/FAdd) ty (ir/XFBin (ir/FMul) ty a b) c)))
-
   ;; Freeverb left-channel comb delay lengths (`44100 Hz` canonical Freeverb/JUCE base, `48000 Hz` floor-scaled).
   (def- comb-lens-l ((sr i64)) -> (list i64)
     (if (fx= sr 44100)

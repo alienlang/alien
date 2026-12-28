@@ -194,13 +194,6 @@
       ((equal (DecSec-name (car secs)) nm) (car secs))
       (t (find-sec-name (cdr secs) nm))))
 
-  ;; Find section by index, or `nil`.
-  (def- find-sec-idx ((secs (list DecSec)) (idx i64)) -> (? DecSec)
-    (cond
-      ((null secs) nil)
-      ((fx= (DecSec-idx (car secs)) idx) (car secs))
-      (t (find-sec-idx (cdr secs) idx))))
-
   ;; Find section by `sh_type`, or `nil`.
   (def- find-sec-type ((secs (list DecSec)) (st i64)) -> (? DecSec)
     (cond

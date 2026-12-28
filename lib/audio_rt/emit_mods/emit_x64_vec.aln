@@ -33,16 +33,6 @@
 
   ;; ---- Contiguous `4 * vn + c` -> `8 * vn + c` YMM Widening Analysis ----
 
-  ;; True when `ix` does not mention `vn`.
-  (def- ix-free-of-p ((ix ir/IExpr) (vn str)) -> bool
-    (match ix
-      ((ir/IConst _) t)
-      ((ir/IVar nm) (not (equal nm vn)))
-      ((ir/IAdd a b) (and (ix-free-of-p a vn) (ix-free-of-p b vn)))
-      ((ir/IMulc _ a) (ix-free-of-p a vn))
-      ((ir/IMask _ a) (ix-free-of-p a vn))
-      ((ir/IClamp _ _ a) (ix-free-of-p a vn))))
-
   ;; Rewrite strictly linear `4 * vn + c` (`c >= 0`) into `(8 * vn + c . c)`, rejecting loop-invariant or strided indices.
   (def- rewrite-vec8-ix-lin ((ix ir/IExpr) (vn str)) -> (? (pair ir/IExpr i64))
     (if (equal vn "") nil
@@ -172,7 +162,7 @@
       ((ir/XIn _) e)
       ((ir/XLoad ty rn ix)
         (cond
-          ((and (equal ty (ir/TF32)) (ix-free-of-p ix vn) (not (ix-uses-any-p ix forbid))) e)
+          ((and (equal ty (ir/TF32)) (es/ix-free-p ix vn) (not (ix-uses-any-p ix forbid))) e)
           ((and (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))) (not (ix-uses-any-p ix forbid)))
            (if-some (pr (rewrite-vec8-ix-lin ix vn))
              (ir/XLoad ty rn (car pr))

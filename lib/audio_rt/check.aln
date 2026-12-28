@@ -19,6 +19,7 @@
 
   (import result :as res)
   (import audio_rt.ir :as ir)
+  (import audio_rt.internal_helpers :as ih)
 
   ;; A name in scope: its value type, and whether it is a loop counter (read only through index expressions).
   (struct Local (name str) (ty ir/Ty) (counter bool))
@@ -437,44 +438,9 @@
           ((null (member i outs)) i)
           (t (first-missing outs (fx+ i 1) n))))
 
-  ;; The regions a statement list uses through the delay primitives, added onto acc.
-  (def- stmt-lines ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
-    (if (null ss)
-      acc
-      (stmt-lines (cdr ss)
-                  (match (car ss)
-                    ((ir/SDelayWrite ln v) (expr-lines v (if (null (member ln acc)) (cons ln acc) acc)))
-                    ((ir/SLet _ _ e) (expr-lines e acc))
-                    ((ir/SSet _ e) (expr-lines e acc))
-                    ((ir/SStore _ _ _ v) (expr-lines v acc))
-                    ((ir/SOut _ e) (expr-lines e acc))
-                    ((ir/SIf cnd th el) (stmt-lines el (stmt-lines th (expr-lines cnd acc))))
-                    ((ir/SFor _ _ body) (stmt-lines body acc))
-                    ((ir/SLoopExit _ _ ex body) (stmt-lines body (expr-lines ex acc)))))))
-
-  ;; The regions an expression reads through the delay primitive, added onto acc.
-  (def- expr-lines ((e ir/Expr) (acc (list str))) -> (list str)
-    (match e
-      ((ir/XDelayRead ln d) (expr-lines d (if (null (member ln acc)) (cons ln acc) acc)))
-      ((ir/XFBin _ _ a b) (expr-lines b (expr-lines a acc)))
-      ((ir/XFUn _ _ a) (expr-lines a acc))
-      ((ir/XFma _ a b d) (expr-lines d (expr-lines b (expr-lines a acc))))
-      ((ir/XFCmp _ _ a b) (expr-lines b (expr-lines a acc)))
-      ((ir/XIBin _ _ a b) (expr-lines b (expr-lines a acc)))
-      ((ir/XIUn _ _ a) (expr-lines a acc))
-      ((ir/XICmp _ _ a b) (expr-lines b (expr-lines a acc)))
-      ((ir/XSelect _ m a b) (expr-lines b (expr-lines a (expr-lines m acc))))
-      ((ir/XGuard _ a r) (expr-lines r (expr-lines a acc)))
-      ((ir/XCvt _ _ _ a) (expr-lines a acc))
-      ((ir/XSplat _ a) (expr-lines a acc))
-      ((ir/XExtract _ _ a) (expr-lines a acc))
-      ((ir/XInsert _ _ a v) (expr-lines v (expr-lines a acc)))
-      ((ir/XHadd _ a) (expr-lines a acc))
-      (_ acc)))
-
   ;; The regions any step of the kernel uses through the delay primitives.
   (def- kernel-lines ((sts (list ir/Step)) (acc (list str))) -> (list str)
-    (if (null sts) acc (kernel-lines (cdr sts) (stmt-lines (ir/step-body (car sts)) acc))))
+    (if (null sts) acc (kernel-lines (cdr sts) (ih/used-delays-stmts (ir/step-body (car sts)) acc))))
 
   ;; Every structure violation of one step: typing and the dialect, the permission table, scratch dominance, and definite assignment of the outputs.
   (def step-check ((k ir/Kernel) (st ir/Step)) -> (list str)

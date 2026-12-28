@@ -695,12 +695,6 @@
       (find-fold-end eb m (fx+ fe 1) cur-i target)
       fe))
 
-  ;; OR collapse masks over `[fs, fe)` for channel `c` (`0` or `ch - 1`).
-  (def- or-cm-range ((cms i64-vec) (fi i64) (fe i64) (ch i64) (c i64) (acc i64)) -> i64
-    (if (fx>= fi fe)
-      acc
-      (or-cm-range cms (fx+ fi 1) fe ch c (fxor acc (i64-vec-ref cms (fx+ (fx* fi ch) c))))))
-
   ;; Average `norm` and `norm2` in-place when switching off dual stereo at `i == intensity` (borrows `n2`).
   (def- avg-norms ((n1 !f64-vec) (n2 &f64-vec) (i i64) (lim i64)) -> !f64-vec
     (if (fx>= i lim)

@@ -606,16 +606,6 @@
   (def- build-blk-buf-map ((bb (list (pair i64 (list str)))) (acc (map i64 (list str)))) -> (map i64 (list str))
     (if (null bb) acc (build-blk-buf-map (cdr bb) (map-put acc (car (car bb)) (cdr (car bb))))))
 
-  ;; Fill block buffers for one `SKBlock` step at index local `l-bc`.
-  (def- emit-blk-fills! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (souts (list (pair i64 (list i64))))
-                         (rns (list str)) (ws (list sc/Wire)) (l-fr i64) (l-bc i64)) -> !strbuf
-    (if (or (null rns) (null ws)) sb
-      (let* ((addr (wl/wasm-region-addr p wml (car rns)))
-             ((s1 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb l-bc) 2) (we/OP-I32-SHL)))
-             ((s2 !strbuf) (emit-wire-push! s1 p wml souts l-fr (car ws)))
-             ((s3 !strbuf) (we/sb-f32-st! s2 2 addr)))
-        (emit-blk-fills! s3 p wml souts (cdr rns) (cdr ws) l-fr l-bc))))
-
   ;; Pre-load & clamp each `SKBlock`/`SKControl` counter once before the inner frame loop (O(N), matching `emit_c11`), returning `(pre-bytes . (updated-pool . (list (pair si l-b0))))` in ascending step order.
   (def- emit-periodic-pre ((pl ex/Pool) (sts (list ir/Step)) (nd i64) (nb i64) (sbase i64)
                            (si i64) (bi i64) (ci i64) (acc-b (list str)) (acc-ls (list (pair i64 i64))))
