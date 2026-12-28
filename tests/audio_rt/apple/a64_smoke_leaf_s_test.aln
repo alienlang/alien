@@ -1,317 +1,29 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/audio_rt
 ;;; tests/audio_rt/apple/a64_smoke_leaf_s_test.aln -- Typed Alien-S smoke leaves
 ;;; (tests/audio_rt/compiler/a64_smoke_s.aln) against the C formulas they replaced, with planted faults
-;;; and object audits for every platform that links them. platform_cert_test.aln runs the C harnesses.
+;;; and object audits for every platform that links them. The differential driver is hosted Alien
+;;; (tests/audio_rt/bridges/a64_smoke_leaf_driver.aln), and it calls every leaf through the callee-saved register
+;;; probe of the library hosts (tests/multi_target/fixtures/leaf_cabi). platform_cert_test.aln runs the smoke driver.
 
 (import apple.macho_audit :as ma)
 (import audio_rt_host_helpers :only (find-tool repo-root))
 (import sh :as sh)
 (import str :as s)
 
-;; Differential driver, part 1. The references in all three parts are the original C harness formulas;
-;; this one covers the signal, the plan, dump lines, and energy sums. An early read of an unaccepted
-;; frame record is reported as a failure, not a crash.
-(def- harness-signal-c () -> str
-  "#include <math.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <signal.h>
-#include <string.h>
-#include <unistd.h>
-#include \"a64_smoke_s.h\"
-static int fails = 0;
-static long cases = 0;
-#define CHK(c) do { cases++; if (!(c) && ++fails <= 3) printf(\"FAIL line %d\\n\", __LINE__); } while (0)
-static uint64_t rng = 0x9e3779b97f4a7c15ull;
-static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)(rng >> 32); }
-static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-/* Exact bits, except NaN payloads: they follow the add operand each compiler picks, and the
- * harnesses only observe an ordered comparison and %.4f, which treat every NaN the same. */
-static int same_f32(float x, float y) { return fbits(x) == fbits(y) || (isnan(x) && isnan(y)); }
-static void put32(uint8_t *p, uint32_t u) { memcpy(p, &u, 4); }
-static int64_t ref_parse(const char *arg) {
-  char *end = NULL;
-  unsigned long v = strtoul(arg, &end, 10);
-  if (end && end != arg && *end == '\\0' && arg[0] >= '0' && arg[0] <= '9' && v <= 0xFFFFFFFFul) return (int64_t)(uint32_t)v;
-  return -1;
-}
-/* A leaf that reads a frame record before accepting the frame pointer faults here. */
-static void on_segv(int sig) {
-  (void)sig;
-  if (write(1, \"FAIL early frame-record read\\n\", 29) < 0) _exit(2);
-  _exit(1);
-}
-static void check_signal_plan_dump_energy(void) {
-  static uint8_t ins[1024];
-  CHK(adsp_s_smoke_fill(ins, 1023) == -1);
-  CHK(adsp_s_smoke_fill(ins, sizeof ins) == 0);
-  for (uint32_t i = 0; i < 128u; i++) {
-    float a = (float)(((double)((i * 5u + 1u) % 16u) - 7.5) * 0.1);
-    float b = (float)(((double)((i * 7u + 3u) % 16u) - 7.5) * 0.1);
-    uint32_t x, y; memcpy(&x, ins + i * 4u, 4); memcpy(&y, ins + 512 + i * 4u, 4);
-    CHK(x == fbits(a)); CHK(y == fbits(b));
-  }
-  static int64_t plan[21][8], want[21][8];
-  const int nin[4] = {2, 1, 0, 2}, ntag[4] = {2, 1, 2, 2};
-  int e = 0, nd = 0;
-  for (int ki = 0; ki < 4; ki++) {
-    memcpy(want[e++], (int64_t[8]){0, ki, 48000, 0, 0, -1, -1, 0}, sizeof want[0]);
-    if (ki == 0) memcpy(want[e++], (int64_t[8]){3, 0, 999, -2, 1, -1, -1, 0}, sizeof want[0]);
-    for (int t = 0; t < 4; t++) {
-      want[e][0] = nin[ki] ? 1 : 2; want[e][1] = ki; want[e][2] = 128; want[e][3] = 0; want[e][4] = 2;
-      want[e][5] = nd; want[e][6] = ntag[ki] == 2 ? nd + 1 : -1; nd += ntag[ki]; e++;
-    }
-  }
-  CHK(adsp_s_smoke_plan((uint8_t *)plan, sizeof plan - 1) == -1);
-  CHK(adsp_s_smoke_plan((uint8_t *)plan, sizeof plan) == 21 && e == 21 && nd == 28);
-  CHK(memcmp(plan, want, sizeof plan) == 0);
-  static uint8_t dumps[28 * 512];
-  for (int i = 0; i < 28 * 128; i++) put32(dumps + i * 4, rnd());
-  const uint32_t edges[] = {0, 0x80000000u, 0xffffffffu, 0x7fc00000u, 0x7f800000u, 1, 0x007fffffu, 0xdeadbeefu};
-  for (size_t i = 0; i < sizeof edges / 4; i++) { put32(dumps + i * 4, edges[i]); put32(dumps + 27 * 512 + 480 + i * 4, edges[i]); }
-  const char *tags[28];
-  const char *base[7] = {\"W1_L\", \"W1_R\", \"W2_O\", \"W3_L\", \"W3_R\", \"W6_L\", \"W6_R\"};
-  int ti = 0;
-  for (int t = 0; t < 4; t++) { tags[ti++] = base[0]; tags[ti++] = base[1]; }
-  for (int t = 0; t < 4; t++) tags[ti++] = base[2];
-  for (int t = 0; t < 4; t++) { tags[ti++] = base[3]; tags[ti++] = base[4]; }
-  for (int t = 0; t < 4; t++) { tags[ti++] = base[5]; tags[ti++] = base[6]; }
-  for (int idx = 0; idx < 28; idx++) {
-    char got[1160], ref[1160];
-    int k = idx < 8 ? idx / 2 : idx < 12 ? idx - 8 : idx < 20 ? (idx - 12) / 2 : (idx - 20) / 2;
-    int pos = snprintf(ref, sizeof ref, \"%s_%d\", tags[idx], k);
-    for (int i = 0; i < 128; i++) { uint32_t u; memcpy(&u, dumps + idx * 512 + i * 4, 4); pos += snprintf(ref + pos, sizeof ref - (size_t)pos, \" %08x\", u); }
-    ref[pos++] = '\\n';
-    int64_t ln = adsp_s_smoke_dump(dumps, sizeof dumps, idx, (uint8_t *)got, sizeof got);
-    CHK(ln == pos && memcmp(got, ref, (size_t)pos) == 0);
-  }
-  char line[1160];
-  CHK(adsp_s_smoke_dump(dumps, sizeof dumps, -1, (uint8_t *)line, sizeof line) == -1);
-  CHK(adsp_s_smoke_dump(dumps, sizeof dumps, 28, (uint8_t *)line, sizeof line) == -1);
-  CHK(adsp_s_smoke_dump(dumps, sizeof dumps, 0, (uint8_t *)line, 1158) == -1);
-  CHK(adsp_s_smoke_dump(dumps, 14335, 0, (uint8_t *)line, sizeof line) == -1);
-  CHK(adsp_s_smoke_dump(dumps, -1, 0, (uint8_t *)line, sizeof line) == -1);
-  static uint8_t a[1024], b[1024];
-  for (int trial = 0; trial < 400; trial++) {
-    int n = (int)(rnd() % 257u);
-    for (int i = 0; i < 256; i++) {
-      uint32_t x = rnd(), y = rnd();
-      if (trial % 3 == 0) { x = (x & 0x807fffffu) | ((uint32_t)(100 + rnd() % 60u) << 23); y = (y & 0x807fffffu) | ((uint32_t)(100 + rnd() % 60u) << 23); }
-      if (trial % 37 == 0 && i == 3) x = 0x7fc00000u;
-      if (trial % 41 == 0 && i == 5) y = 0x7f800000u;
-      if (trial % 43 == 0 && i < 8) { x = i; y = 0x80000000u + (uint32_t)i; }
-      put32(a + i * 4, x); put32(b + i * 4, y);
-    }
-    float e1 = 0.0f, e2 = 0.0f;
-    for (int i = 0; i < n; i++) { float x, y; memcpy(&x, a + i * 4, 4); memcpy(&y, b + i * 4, 4); e1 += fabsf(x); e2 += fabsf(x) + fabsf(y); }
-    CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, n), e1));
-    CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, n), e2));
-  }
-  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, -1), 0.0f));
-  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, 257), 0.0f));
-  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, (int64_t)0x4000000000000000ll), 0.0f));
-  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, (int64_t)0x2000000000000000ll), 0.0f));
-  CHK(same_f32(adsp_s_smoke_energy1(a, -4, 0), 0.0f));
-  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, -1), 0.0f));
-  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, 257), 0.0f));
-  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, (int64_t)0x4000000000000000ll), 0.0f));
-  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, (int64_t)0x2000000000000000ll), 0.0f));
-  CHK(same_f32(adsp_s_smoke_energy2(a, -4, b, sizeof b, 0), 0.0f));
-}
-")
+;; Exported leaves with their C return and parameter types, as the generated header must declare them:
+;; i int64_t, f float, r const uint8_t *, w uint8_t *.
+(def- leaf-types () -> (list (vec str))
+  (list (vec "adsp_s_smoke_fill" "i" "wi") (vec "adsp_s_smoke_plan" "i" "wi")
+        (vec "adsp_s_smoke_hostile_fpcr" "i" "i") (vec "adsp_s_smoke_hostile_fpsr" "i" "i")
+        (vec "adsp_s_smoke_regs_arm" "i" "wi") (vec "adsp_s_smoke_verdict" "i" "ririiii")
+        (vec "adsp_s_smoke_dump" "i" "riiwi") (vec "adsp_s_smoke_energy1" "f" "rii")
+        (vec "adsp_s_smoke_energy2" "f" "ririi") (vec "adsp_s_smoke_w3_arg" "i" "riri")
+        (vec "adsp_s_smoke_bt_arm" "i" "wiii") (vec "adsp_s_smoke_bt_sample" "i" "wiiiri")
+        (vec "adsp_s_smoke_bt_more" "i" "rii") (vec "adsp_s_smoke_bt_ok" "i" "ri")))
 
-;; Part 2: hostile FPCR/FPSR words, sentinel records and verdicts, and --w3-size through strtoul.
-(def- harness-boundary-c () -> str
-  "/* The hostile words, the sentinel records, and the verdict, against the original C formulas. */
-static const uint64_t SENTS[18] = {
-  0xA11E001900001919ull, 0xA11E002000002020ull, 0xA11E002100002121ull, 0xA11E002200002222ull,
-  0xA11E002300002323ull, 0xA11E002400002424ull, 0xA11E002500002525ull, 0xA11E002600002626ull,
-  0xA11E002700002727ull, 0xA11E002800002828ull,
-  0xD008000800080008ull, 0xD009000900090009ull, 0xD00A000A000A000Aull, 0xD00B000B000B000Bull,
-  0xD00C000C000C000Cull, 0xD00D000D000D000Dull, 0xD00E000E000E000Eull, 0xD00F000F000F000Full
-};
-static void check_native_boundary(void) {
-  for (int trial = 0; trial < 1000; trial++) {
-    uint64_t v = (uint64_t)rnd() << 32 | rnd();
-    if (trial < 64) v = 1ull << trial;
-    CHK((uint64_t)adsp_s_smoke_hostile_fpcr((int64_t)v) == ((v & ~(3ull << 22)) | (3ull << 22) | (1ull << 24) | (1ull << 25)));
-    CHK((uint64_t)adsp_s_smoke_hostile_fpsr((int64_t)v) == (v | (1ull << 0) | (1ull << 4)));
-  }
-  static int64_t plan[21][8];
-  static uint64_t regs[21][40];
-  uint8_t *rb = (uint8_t *)regs, *pb = (uint8_t *)plan;
-  const int64_t rn = sizeof regs, pn = sizeof plan;
-  memset(regs, 0xa5, sizeof regs);
-  CHK(adsp_s_smoke_plan(pb, pn) == 21);
-  CHK(adsp_s_smoke_regs_arm(rb, rn - 1) == -1 && regs[0][0] == 0xa5a5a5a5a5a5a5a5ull);
-  CHK(adsp_s_smoke_regs_arm(rb, rn) == 0);
-  for (int e = 0; e < 21; e++) {
-    for (int i = 0; i < 40; i++) CHK(regs[e][i] == (i < 18 ? SENTS[i] : 0));
-    const int64_t want = plan[e][3];
-    /* An armed record that no native call filled must not pass. */
-    CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, e, want, 1) == 2);
-    CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, e, want, 0) == 0);
-    memcpy(&regs[e][18], SENTS, sizeof SENTS);
-    regs[e][36] = regs[e][37] = 0x16f000000ull + rnd();
-    regs[e][38] = regs[e][39] = rnd();
-    CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, e, want, 1) == 0);
-    for (int64_t rc = -6; rc <= 6; rc++) {
-      CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, e, rc, 1) == (rc != want));
-      CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, e, rc, 0) == (rc != want));
-    }
-    CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, e, want + (1ll << 32), 1) == 1);
-    /* Every single-bit change: the loaded words are ignored, and every captured word counts. */
-    for (int bit = 0; bit < 40 * 64; bit++) {
-      regs[e][bit / 64] ^= 1ull << (bit % 64);
-      CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, e, want, 1) == (bit < 18 * 64 ? 0 : 2));
-      CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, e, want, 0) == 0);
-      regs[e][bit / 64] ^= 1ull << (bit % 64);
-    }
-    /* A kernel that corrupts both the loaded copy and the register the same way is still caught. */
-    for (int i = 0; i < 18; i++) {
-      regs[e][i]++; regs[e][18 + i]++;
-      CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, e, want, 1) == 2);
-      regs[e][i]--; regs[e][18 + i]--;
-    }
-  }
-  CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, -1, 0, 1) == -1);
-  CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, 21, 0, 1) == -1);
-  CHK(adsp_s_smoke_verdict(pb, pn, rb, rn, INT64_MIN, 0, 1) == -1);
-  CHK(adsp_s_smoke_verdict(pb, pn - 1, rb, rn, 0, 0, 1) == -1);
-  CHK(adsp_s_smoke_verdict(pb, pn, rb, rn - 1, 0, 0, 1) == -1);
-}
-static int64_t arg(const char *flag, const char *val) {
-  return adsp_s_smoke_w3_arg((const uint8_t *)flag, (int64_t)strlen(flag), (const uint8_t *)val, (int64_t)strlen(val));
-}
-static void check_args(void) {
-  const char *strs[] = {\"\", \"0\", \"00\", \"1\", \"48000\", \"4294967295\", \"4294967296\", \"99999999999999999999999\",
-    \" 1\", \"1 \", \"+1\", \"-1\", \"1x\", \"x1\", \"0x10\", \"010\", \"18446744073709551615\", \"18446744073709551616\", \"--w3-size\", \":\", \"9:\", \"4294967295x\", \"0004294967295\", \"0004294967296\"};
-  for (size_t i = 0; i < sizeof strs / sizeof *strs; i++)
-    CHK(arg(\"--w3-size\", strs[i]) == ref_parse(strs[i]));
-  const char alpha[] = \"0123456789x+- \\t\";
-  for (int trial = 0; trial < 3000; trial++) {
-    char s[24]; int n = (int)(rnd() % 20u);
-    for (int i = 0; i < n; i++) s[i] = alpha[rnd() % (sizeof alpha - 1)];
-    s[n] = '\\0';
-    CHK(arg(\"--w3-size\", s) == ref_parse(s));
-  }
-  CHK(arg(\"--w3-siz\", \"1\") == -1 && arg(\"--w3-sizex\", \"1\") == -1 && arg(\"--W3-size\", \"1\") == -1 && arg(\"\", \"1\") == -1);
-  for (int i = 0; i < 9; i++) {
-    char f[] = \"--w3-size\";
-    f[i] ^= 1;
-    CHK(arg(f, \"7\") == -1);
-  }
-  CHK(adsp_s_smoke_w3_arg((const uint8_t *)\"--w3-size\", 9, (const uint8_t *)\"123\", -1) == -1);
-  CHK(adsp_s_smoke_w3_arg((const uint8_t *)\"--w3-size\", 9, (const uint8_t *)\"123\", INT64_MIN) == -1);
-  CHK(adsp_s_smoke_w3_arg((const uint8_t *)\"--w3-size\", -9, (const uint8_t *)\"123\", 3) == -1);
-}
-")
-
-;; Part 3: the SIGPROF handler and its loop and pass conditions, then main.
-(def- harness-backtrace-c () -> str
-  "/* The original signal handler, with the frame record passed separately so `fp` may be any word. The
- * body margins are exact sums: in 64 bits, a sample or body near the top of memory wrapped both. */
-typedef unsigned __int128 u128;
-struct ref_bt { uint64_t lo, hi, caller, hits, ok, bad; };
-static int in_body(const struct ref_bt *r, uint64_t pc) {
-  return pc >= (u128)r->lo + 80u && (u128)pc + 80u < r->hi;
-}
-static int64_t ref_sample(struct ref_bt *r, uint64_t pc, uint64_t fp, const uint64_t rec[2]) {
-  if (!in_body(r, pc)) return 0;
-  r->hits++;
-  if (r->caller > 65536u && fp >= r->caller - 65536u && fp < r->caller && (fp & 15u) == 0u &&
-      rec[0] == r->caller && rec[1] != 0u) { r->ok++; return 2; }
-  r->bad++;
-  return 1;
-}
-static int readable(const struct ref_bt *r, uint64_t pc, uint64_t fp) {
-  return in_body(r, pc) && r->caller > 65536u && fp >= r->caller - 65536u &&
-         fp < r->caller && (fp & 15u) == 0u;
-}
-/* Sample both sides; unless the original would read the record, the leaf gets an unmapped one. */
-static void sample(uint8_t *st, struct ref_bt *r, uint64_t pc, uint64_t fp, uint64_t prev, uint64_t lr) {
-  const uint64_t rec[2] = {prev, lr};
-  const uint8_t *view = readable(r, pc, fp) ? (const uint8_t *)rec : (const uint8_t *)(uintptr_t)16;
-  int64_t got = adsp_s_smoke_bt_sample(st, 48, (int64_t)pc, (int64_t)fp, view, 16);
-  CHK(got == ref_sample(r, pc, fp, rec));
-  CHK(memcmp(st, r, sizeof *r) == 0);
-}
-static void check_backtrace(void) {
-  uint64_t w[6];
-  uint8_t *st = (uint8_t *)w;
-  struct ref_bt r;
-  for (int64_t size = 0; size < 600; size++) {
-    memset(w, 0x5a, sizeof w);
-    CHK(adsp_s_smoke_bt_arm(st, 48, 4096, size) == (size >= 256));
-    r = (struct ref_bt){4096, 4096 + (uint64_t)size, 0, 0, 0, 0};
-    CHK(memcmp(w, &r, sizeof r) == 0);
-  }
-  CHK(adsp_s_smoke_bt_arm(st, 48, 4096, 4294967295) == 1 && adsp_s_smoke_bt_arm(st, 48, 4096, -1) == 0);
-  CHK(adsp_s_smoke_bt_arm(st, 47, 0, 256) == -1);
-  for (int trial = 0; trial < 20000; trial++) {
-    if (trial % 50 == 0) {
-      uint64_t lo = 0x100000000ull + (rnd() & 0xfffff0u), size = 256 + rnd() % 8192u;
-      CHK(adsp_s_smoke_bt_arm(st, 48, (int64_t)lo, (int64_t)size) == 1);
-      w[2] = trial % 1000 ? 0x16f000000ull + (rnd() & 0xfffff0u) : rnd() % 140000u;
-      r = (struct ref_bt){lo, lo + size, w[2], 0, 0, 0};
-    }
-    uint64_t pc = trial % 2 ? r.lo - 200 + rnd() % 9000u : (uint64_t)rnd() << 16;
-    uint64_t fp = trial % 3 ? r.caller - 70000 + rnd() % 140000u : (uint64_t)rnd() << 12;
-    if (trial % 5) fp &= ~(uint64_t)15;
-    sample(st, &r, pc, fp, trial % 7 ? r.caller : r.caller + rnd() % 3u - 1, trial % 11 ? pc : 0);
-  }
-  /* Each edge of the body, the stack window, the alignment, and the frame record, low and high half. */
-  const uint64_t los[] = {0x100000000ull, 0x8000000000000000ull, UINT64_MAX - 4096, UINT64_MAX - 4096 - 79, UINT64_MAX - 4096 - 80};
-  const uint64_t callers[3] = {0x200000000ull, 0x8000000100000000ull, 65536};
-  for (size_t h = 0; h < sizeof los / 8; h++) for (int c = 0; c < 3; c++) {
-    uint64_t lo = los[h], hi = lo + 4096, cal = callers[c];
-    const uint64_t pcs[] = {lo, lo + 79, lo + 80, lo + 81, hi - 82, hi - 81, hi - 80, hi - 79, hi - 1, hi, 0, 79, UINT64_MAX, UINT64_MAX - 1, UINT64_MAX - 79, UINT64_MAX - 80, UINT64_MAX - 81};
-    const uint64_t fps[] = {cal - 65552, cal - 65536, cal - 65535, cal - 16, cal - 8, cal - 1, cal, cal + 16, 0, 16};
-    CHK(adsp_s_smoke_bt_arm(st, 48, (int64_t)lo, 4096) == 1);
-    w[2] = cal;
-    r = (struct ref_bt){lo, hi, cal, 0, 0, 0};
-    for (size_t i = 0; i < sizeof pcs / 8; i++) for (size_t j = 0; j < sizeof fps / 8; j++)
-      for (int k = 0; k < 6; k++) sample(st, &r, pcs[i], fps[j], cal + (uint64_t)(k % 3) - 1, k < 3 ? lo : 0);
-  }
-  /* Bodies that end at or past the top of memory: no sample below them, or wrapped to 0, may count. */
-  for (uint64_t back = 1; back <= 4096; back++) {
-    const uint64_t lo = 0 - back, pcs[] = {0, 1, 79, 80, 81, lo - 1, lo, lo + 79, lo + 80, UINT64_MAX - 80, UINT64_MAX - 79, UINT64_MAX};
-    CHK(adsp_s_smoke_bt_arm(st, 48, (int64_t)lo, 4096) == 1);
-    w[2] = callers[0];
-    r = (struct ref_bt){lo, lo + 4096, callers[0], 0, 0, 0};
-    for (size_t i = 0; i < sizeof pcs / 8; i++) sample(st, &r, pcs[i], callers[0] - 16, callers[0], 1);
-    CHK(r.hits == 0);
-  }
-  CHK(adsp_s_smoke_bt_sample(st, 47, 0, 0, st, 16) == -1 && adsp_s_smoke_bt_sample(st, 48, 0, 0, st, 15) == -1);
-  CHK(memcmp(w, &r, sizeof r) == 0);
-  for (uint64_t hits = 0; hits < 16; hits++) {
-    w[3] = hits;
-    for (int64_t tries = 0; tries < 210; tries++) CHK(adsp_s_smoke_bt_more(st, 48, tries) == (tries < 200 && hits < 10));
-    for (w[4] = 0; w[4] < 16; w[4]++) for (w[5] = 0; w[5] < 4; w[5]++)
-      CHK(adsp_s_smoke_bt_ok(st, 48) == (hits >= 5 && w[4] == hits && w[5] == 0));
-  }
-  w[3] = w[4] = 5; w[5] = 0;
-  CHK(adsp_s_smoke_bt_more(st, 47, 0) == 0 && adsp_s_smoke_bt_ok(st, 47) == 0 && adsp_s_smoke_bt_ok(st, 48) == 1);
-}
-int main(void) {
-  signal(SIGSEGV, on_segv);
-  signal(SIGBUS, on_segv);
-  check_signal_plan_dump_energy();
-  check_native_boundary();
-  check_args();
-  check_backtrace();
-  printf(\"a64_smoke_s cases=%ld fails=%d\\n\", cases, fails);
-  return fails != 0;
-}
-")
-
-;; Exported leaves, shared by both C harnesses.
-(def- leaf-exports () -> (list str)
-  (list "_adsp_s_smoke_fill" "_adsp_s_smoke_plan" "_adsp_s_smoke_hostile_fpcr" "_adsp_s_smoke_hostile_fpsr"
-        "_adsp_s_smoke_regs_arm" "_adsp_s_smoke_verdict" "_adsp_s_smoke_dump" "_adsp_s_smoke_energy1"
-        "_adsp_s_smoke_energy2" "_adsp_s_smoke_w3_arg" "_adsp_s_smoke_bt_arm" "_adsp_s_smoke_bt_sample"
-        "_adsp_s_smoke_bt_more" "_adsp_s_smoke_bt_ok"))
+;; Mach-O names of the exported leaves in `rows`.
+(def- leaf-exports ((rows (list (vec str)))) -> (list str)
+  (if (null rows) nil (cons (cat "_" (at (car rows) 0)) (leaf-exports (cdr rows)))))
 
 ;; Planted faults: name, unique source text, and replacement. Each must compile, verify, and fail.
 (def- faults () -> (list (vec str))
@@ -351,6 +63,23 @@ int main(void) {
         (vec "too few hits accepted" "(>= hits 5)" "(>= hits 4)")
         (vec "bad chain accepted" "(= (field-get SmokeBt bad st 0) 0)" "(>= (field-get SmokeBt bad st 0) 0)")))
 
+;; Callee-saved registers on this host, each with the hexadecimal code that clears it: `xor r, r` on x86-64,
+;; `mov xN, #0` or `fmov dN, xzr` on AArch64.
+(def- saved-registers ((x64 bool)) -> (list (vec str))
+  (if x64
+    (list (vec "rbx" "4831db") (vec "rbp" "4831ed") (vec "r12" "4d31e4") (vec "r13" "4d31ed")
+          (vec "r14" "4d31f6") (vec "r15" "4d31ff"))
+    (list (vec "x19" "130080d2") (vec "x20" "140080d2") (vec "x21" "150080d2") (vec "x22" "160080d2")
+          (vec "x23" "170080d2") (vec "x24" "180080d2") (vec "x25" "190080d2") (vec "x26" "1a0080d2")
+          (vec "x27" "1b0080d2") (vec "x28" "1c0080d2")
+          (vec "d8" "e803679e") (vec "d9" "e903679e") (vec "d10" "ea03679e") (vec "d11" "eb03679e")
+          (vec "d12" "ec03679e") (vec "d13" "ed03679e") (vec "d14" "ee03679e") (vec "d15" "ef03679e"))))
+
+;; Code of adsp_s_smoke_hostile_fpcr up to its return, the return, and the padding after it that a clearing
+;; instruction can take. The planted object still returns the right value, so only the register probe can fail.
+(def- fpcr-code ((x64 bool)) -> (vec str)
+  (if x64 (vec "4889f8480d0000c003" "c3" "662e0f") (vec "000c6ab2" "c0035fd6" "1f2003d5")))
+
 ;; Run one build tool, reporting its output on failure.
 (def- run-ok ((cmd (list str))) -> bool (!exec !io)
   (let ((r (sh/exec-cmd cmd "")))
@@ -364,12 +93,13 @@ int main(void) {
         (t nil)))
 
 ;; Compile `src` for `target` with the production flags, verify it, and check the object against its MIR.
-(def- compile-leaf ((root str) (dir str) (target str) (src str) (obj str)) -> bool (!exec !io)
+;; `vis` is `--hidden`, as shipped, or empty for the driver, which looks the leaves up by name.
+(def- compile-leaf ((root str) (dir str) (target str) (src str) (obj str) (vis (list str))) -> bool (!exec !io)
   (let ((mir (cat obj ".mir")))
-    (and (run-ok (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2"
+    (and (run-ok (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2"
                                "--verify-ir" "--target" target "--file" src "--out-obj" obj "--emit-mir" mir
                                "--emit-header" (sh/path-join dir "a64_smoke_s.h") "--emit-struct-defs")
-                         (minos target)))
+                         (append vis (minos target))))
          (run-ok (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--allow-fp-simd"
                                "--target" target "--air-file" mir "--obj-file" obj)
                          (minos target))))))
@@ -379,15 +109,63 @@ int main(void) {
   (if (null targets)
     (progn (print "[OK] a64_smoke_leaf_s_test: 5 targets verified; 3 Mach-O objects have 0 undefined symbols") t)
     (let ((obj (sh/path-join dir (cat (car targets) ".o"))))
-      (if (not (compile-leaf root dir (car targets) src obj)) nil
-        (let ((bad (if (s/contains (car targets) "apple") (ma/macho-leaf-audit obj (leaf-exports)) "")))
+      (if (not (compile-leaf root dir (car targets) src obj (list "--hidden"))) nil
+        (let ((bad (if (s/contains (car targets) "apple") (ma/macho-leaf-audit obj (leaf-exports (leaf-types))) "")))
           (if (equal bad "") (check-targets root dir src (cdr targets))
             (progn (print-err (cat "[FAIL] " (car targets) ": " bad)) nil)))))))
 
-;; Link the shared driver object with one leaf object and run it.
+;; Index where the C identifier that ends `d` before `end` starts, or `end` when there is none.
+(def- name-start ((d str) (end i64)) -> i64
+  (let ((name-chars "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"))
+    (if (or (= end 0) (< (string-find name-chars (sub d (- end 1) end) 0) 0)) end
+      (name-start d (- end 1)))))
+
+;; Type letter of one C declaration such as `const uint8_t *p_base`, or "?". The whole type before the name must match,
+;; without its spaces, so an extra `*` or an array suffix is refused.
+(def- type-letter ((decl str)) -> str
+  (let* ((d (s/trim decl)) (ty (s/replace-all (sub d 0 (name-start d (len d))) " " "")))
+    (cond ((equal ty "constuint8_t*") "r") ((equal ty "uint8_t*") "w")
+          ((equal ty "int64_t") "i") ((equal ty "float") "f") (t "?"))))
+
+;; Type letters of the comma-separated parameters `decls`.
+(def- type-letters ((decls (list str)) (acc str)) -> str
+  (if (null decls) acc (type-letters (cdr decls) (cat acc (type-letter (car decls))))))
+
+;; `(name return parameters)` for each prototype line of the generated header, in order.
+(def- prototypes ((lines (list str)) (acc (list (vec str)))) -> (list (vec str))
+  (if (null lines) (reverse acc)
+    (let* ((l (s/trim (car lines))) (open (string-find l "(" 0)) (nm (string-find l " adsp_s_" 0)))
+      (prototypes (cdr lines)
+                  (if (or (< nm 0) (< open nm) (not (s/ends-with l ");"))) acc
+                    (cons (vec (sub l (+ nm 1) open) (type-letter (sub l 0 open))
+                               (type-letters (s/split-str (sub l (+ open 1) (- (len l) 2)) ",") ""))
+                          acc))))))
+
+;; The C binding includes the generated header, so it must be clean C11 and declare exactly the 14 leaves.
+(def- check-header ((cc str) (header str)) -> bool (!exec !io !fs-ro)
+  (and (run-ok (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" header))
+       (let ((got (prototypes (s/split-lines (read-file header)) nil)))
+         (or (equal got (leaf-types))
+             (progn (print-err (cat "[FAIL] generated header prototypes: " (str got))) nil)))))
+
+;; Compile the hosted differential driver once. Every leaf object under test links to it.
+(def- compile-driver ((root str) (dir str) (target str)) -> bool (!exec !io)
+  (run-ok (append (list (sh/path-join root "build/alien") "--strict-types" "-O2" "--verify-ir" "--caps" "ffi,io"
+                        "--target" target "--file" (sh/path-join root "tests/audio_rt/bridges/a64_smoke_leaf_driver.aln")
+                        "--out-obj" (sh/path-join dir "driver.o"))
+                  (minos target))))
+
+;; Assemble the register probe once.
+(def- compile-probe ((root str) (dir str) (cc str) (x64 bool)) -> bool (!exec !io)
+  (let ((src (sh/path-join root (cat "tests/multi_target/fixtures/leaf_cabi/" (if x64 "cs_x64.S" "cs_a64.S")))))
+    (run-ok (append (list cc "-c" src "-o" (sh/path-join dir "probe.o")) (if x64 nil (list "-DCS_FULL_PROBE"))))))
+
+;; Link the shared driver and probe objects with one leaf object and run the result. `-rdynamic` keeps the leaves
+;; visible to dlsym.
 (def- run-driver ((cc str) (dir str) (obj str)) -> (vec any) (!exec !io)
   (let ((bin (sh/path-join dir "driver")))
-    (if (run-ok (list cc (sh/path-join dir "driver.o") obj "-lm" "-o" bin))
+    (if (run-ok (list cc (sh/path-join dir "driver.o") (sh/path-join dir "probe.o") obj "-rdynamic" "-ldl" "-lm"
+                      "-o" bin))
       (sh/exec-cmd (list bin) "")
       (vec -1 "" "link failed"))))
 
@@ -404,24 +182,53 @@ int main(void) {
         (progn (print-err (cat "[FAIL] fault text must occur once: " (at row 0))) 1)
         (progn
           (write-file src (s/replace-all source (at row 1) (at row 2)))
-          (let ((r (if (compile-leaf root dir target src obj) (run-driver cc dir obj) (vec -1 "" "compile failed"))))
+          (let ((r (if (compile-leaf root dir target src obj nil) (run-driver cc dir obj) (vec -1 "" "compile failed"))))
             (if (and (= (at r 0) 1) (s/starts-with (at r 1) "FAIL "))
               (kill-faults root dir cc target source (cdr rows))
               (progn (print-err (cat "[FAIL] fault not caught: " (at row 0) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
                      1))))))))
 
-;; Run the driver against the production leaves, then against every fault.
+;; Plant one instruction that clears a callee-saved register, for each register in `rows`, and require the probe's
+;; own failure. `obj` is the correct host object, and `code` is the leaf code to change, which must occur once.
+(def- kill-clobbers ((dir str) (cc str) (obj str) (code (vec str)) (rows (list (vec str))) (n i64)) -> i64
+    (!exec !io !fs)
+  (if (null rows)
+    (progn (print (cat "[OK] a64_smoke_leaf_s_test: " (str n) " callee-saved register clobbers caught")) 0)
+    (let* ((row (car rows))
+           (old (s/hex-to-bytes (cat (at code 0) (at code 1) (at code 2))))
+           (new (s/hex-to-bytes (cat (at code 0) (at row 1) (at code 1))))
+           (pos (string-find obj old 0))
+           (bad (sh/path-join dir "clobber.o")))
+      (if (or (< pos 0) (>= (string-find obj old (+ pos 1)) 0) (not (= (len old) (len new))))
+        (progn (print-err (cat "[FAIL] code to clobber " (at row 0) " in must occur once")) 1)
+        (progn
+          (write-file bad (s/replace-all obj old new))
+          (let ((r (run-driver cc dir bad)))
+            (if (and (= (at r 0) 1) (equal (s/trim (at r 1)) "FAIL callee-saved state"))
+              (kill-clobbers dir cc obj code (cdr rows) (+ n 1))
+              (progn (print-err (cat "[FAIL] clobber not caught: " (at row 0) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+                     1))))))))
+
+;; Compile the leaves for the driver, and require the same code as the hidden object that check-targets audited.
+(def- compile-host-leaf ((root str) (dir str) (target str) (src str) (obj str)) -> bool (!exec !io !fs-ro)
+  (and (compile-leaf root dir target src obj nil)
+       (or (equal (read-file (cat obj ".mir")) (read-file (sh/path-join dir (cat target ".o.mir"))))
+           (progn (print-err "[FAIL] --hidden changed the leaf code") nil))))
+
+;; Run the driver against the production leaves, then against every fault and every register clobber.
 (def- check-host ((root str) (dir str) (cc str) (target str) (src str)) -> i64 (!exec !io !fs !fs-ro)
-  (let ((obj (sh/path-join dir "host.o")) (driver (sh/path-join dir "driver.c")))
-    (write-file driver (cat (harness-signal-c) (harness-boundary-c) (harness-backtrace-c)))
-    (if (not (and (compile-leaf root dir target src obj)
-                  (run-ok (list cc "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" (cat "-I" dir)
-                                "-c" driver "-o" (sh/path-join dir "driver.o")))))
+  (let ((obj (sh/path-join dir "host.o")) (x64 (s/starts-with target "x86-64")))
+    (if (not (and (check-header cc (sh/path-join dir "a64_smoke_s.h"))
+                  (compile-host-leaf root dir target src obj)
+                  (compile-probe root dir cc x64)
+                  (compile-driver root dir target)))
       1
       (let ((r (run-driver cc dir obj)))
         (if (and (= (at r 0) 0) (s/ends-with (s/trim (at r 1)) "fails=0"))
           (progn (print (cat "[OK] a64_smoke_leaf_s_test: " (s/trim (at r 1))))
-                 (kill-faults root dir cc target (read-file src) (faults)))
+                 (if (= (kill-faults root dir cc target (read-file src) (faults)) 0)
+                   (kill-clobbers dir cc (read-file obj) (fpcr-code x64) (saved-registers x64) 0)
+                   1))
           (progn (print-err (cat "[FAIL] leaf differential rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) 1))))))
 
 ;; Alien target of this host, or "" when the driver cannot run here.

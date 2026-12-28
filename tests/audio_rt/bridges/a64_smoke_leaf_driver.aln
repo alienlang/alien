@@ -1,0 +1,648 @@
+;;; tests/audio_rt/bridges/a64_smoke_leaf_driver.aln -- Differential driver for the Typed Alien-S smoke leaves
+;;; (tests/audio_rt/compiler/a64_smoke_s.aln). a64_smoke_leaf_s_test.aln links it to the real compiled object,
+;;; then to one object per planted fault. The references restate the formulas of the C harnesses that the leaves
+;;; replaced. Hosted integers are exact, so an address margin near the top of memory can't wrap in a reference.
+;;; A mismatch prints "FAIL <check>" and exits 1, and so does a leaf that reads an unaccepted frame record,
+;;; because a fault handler reports it instead of crashing the driver.
+;;;
+;;; Hosted code reloads its own registers after a C call, so it would not notice a leaf that loses a callee-saved
+;;; one. Every leaf call therefore goes through the lh_call_n probe that the library hosts share
+;;; (tests/multi_target/fixtures/leaf_cabi/cs_x64.S and cs_a64.S). It loads patterns into the callee-saved registers
+;;; (rbx, rbp and r12..r15, or x19..x28 and d8..d15) and the caller's stack, checks them when the leaf returns, and
+;;; traps on any change.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-strtoul "strtoul" ((s c-ptr) (end c-ptr) (base i32)) -> u64)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; The probed call with `n` argument words, and the probe's count of calls that have not returned.
+(extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+(extern-c c-open "lh_open" () -> i64)
+
+;; Run `f` for each index in [i, n).
+(def- each ((i i64) (n i64) (f (fn (i64) i64 (!ffi !io)))) -> i64 (!ffi !io)
+  (if (fx>= i n) 0 (progn (funcall f i) (each (fx+ i 1) n f))))
+
+;; Run `f` on each word of `xs`.
+(def- each-word ((xs (list int)) (f (fn (int) i64 (!ffi !io)))) -> i64 (!ffi !io)
+  (if (null xs) 0 (progn (funcall f (car xs)) (each-word (cdr xs) f))))
+
+;; Lend a zeroed `n`-byte buffer to `f`.
+(def- with-buf ((n i64) (f (fn (int) i64 (!ffi !io)))) -> i64 (!ffi !io)
+  (let ((p (c-calloc 1 n)))
+    (if (= p 0) (error "smoke driver allocation")
+      (let ((r (funcall f p))) (c-free p) r))))
+
+;; The context `c` holds the case count, the failure count, the generator's low and high words, the fault handler
+;; (24), this host's SIGBUS (32), eight argument words (40), the leaf addresses (104), and the probe's address (216).
+;; Count one case, and name the first three that fail.
+(def- chk ((c int) (ok bool) (what str)) -> i64 (!ffi !io)
+  (ffi-write-i64 c 0 (+ (ffi-read-i64 c 0) 1))
+  (if ok 0
+    (let ((fails (+ (ffi-read-i64 c 8) 1)))
+      (ffi-write-i64 c 8 fails)
+      (if (<= fails 3) (print (cat "FAIL " what)) nil)
+      0)))
+
+;; Store the unsigned 32-bit word `u` at byte `off`.
+(def- put-u32 ((p int) (off i64) (u i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p off (if (>= u 2147483648) (- u 4294967296) u)) 0))
+
+;; Step xorshift64 (13, 7, 17) on two 32-bit halves and return the high half.
+(def- rnd ((c int)) -> i64 !ffi
+  (let* ((m 4294967295)
+         (lo (ffi-read-u32 c 16)) (hi (ffi-read-u32 c 20))
+         (hi1 (fxxor hi (fxand (fxxor (fxshl hi 13) (fxshr lo 19)) m)))
+         (lo1 (fxxor lo (fxand (fxshl lo 13) m)))
+         (lo2 (fxxor lo1 (fxxor (fxshr lo1 7) (fxand (fxshl hi1 25) m))))
+         (hi2 (fxxor hi1 (fxshr hi1 7)))
+         (hi3 (fxxor hi2 (fxand (fxxor (fxshl hi2 17) (fxshr lo2 15)) m)))
+         (lo3 (fxxor lo2 (fxand (fxshl lo2 17) m))))
+    (put-u32 c 16 lo3)
+    (put-u32 c 20 hi3)
+    hi3))
+
+;; Value of the hexadecimal digits of `s` from `i` on.
+(def- hex ((s str) (i i64) (acc int)) -> int
+  (if (fx>= i (len s)) acc
+    (let ((b (byte s i))) (hex s (fx+ i 1) (+ (* acc 16) (if (fx< b 58) (fx- b 48) (fx- b 55)))))))
+
+;; Store `xs` as 64-bit words from byte `off` on. Negative values keep their two's complement bits.
+(def- put-words ((p int) (off i64) (xs (list int))) -> i64 !ffi
+  (if (null xs) 0
+    (progn (ffi-write-u64 p off (u64+ (car xs) 0)) (put-words p (fx+ off 8) (cdr xs)))))
+
+;; Leaf symbols in the order of the context's address words, then the register probe.
+(def- probed-names () -> (list str)
+  (list "adsp_s_smoke_fill" "adsp_s_smoke_plan" "adsp_s_smoke_hostile_fpcr" "adsp_s_smoke_hostile_fpsr"
+        "adsp_s_smoke_regs_arm" "adsp_s_smoke_verdict" "adsp_s_smoke_dump" "adsp_s_smoke_energy1"
+        "adsp_s_smoke_energy2" "adsp_s_smoke_w3_arg" "adsp_s_smoke_bt_arm" "adsp_s_smoke_bt_sample"
+        "adsp_s_smoke_bt_more" "adsp_s_smoke_bt_ok" "lh_call_n"))
+
+;; Store the address of each function in `names`, looked up in this executable, from byte `off` of the context on.
+(def- put-addresses ((c int) (self int) (off i64) (names (list str))) -> i64 !ffi
+  (if (null names) 0
+    (let ((f (c-dlsym self (car names))))
+      (if (= f 0) (error (cat "smoke driver: no symbol " (car names)))
+        (progn (ffi-write-u64 c off f) (put-addresses c self (fx+ off 8) (cdr names)))))))
+
+;; Set up the eight argument words of a probed call. The unused ones hold junk that a leaf must not read.
+(def- put-args ((c int) (args (list int))) -> int !ffi
+  (ffi-memset (+ c 40) 90 64)
+  (put-words (+ c 40) 0 args)
+  (+ c 40))
+
+;; Call leaf `k` through the register probe. The probe always takes at least the eight words that fit in registers.
+(def- call-leaf-i64 ((c int) (k i64) (args (list int))) -> int !ffi
+  (c-call-n (ffi-read-ptr c (fx+ 104 (fx* k 8))) (put-args c args) 8))
+
+;; Call leaf `k`, which returns a binary32 value. An extern has one signature, so this enters the same probe by address.
+(def- call-leaf-f32 ((c int) (k i64) (args (list int))) -> f64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64) -> f32) (ffi-read-ptr c 216)
+             (ffi-read-ptr c (fx+ 104 (fx* k 8))) (put-args c args) 8))
+
+;; Fill the two input channels at `p`.
+(def- smoke-fill ((c int) (p int) (n int)) -> int !ffi
+  (call-leaf-i64 c 0 (list p n)))
+
+;; Write the parity plan at `p`.
+(def- plan-fill ((c int) (p int) (n int)) -> int !ffi
+  (call-leaf-i64 c 1 (list p n)))
+
+;; Hostile FPCR for `v`, as an unsigned word.
+(def- hostile-fpcr ((c int) (v int)) -> int !ffi
+  (u64+ (call-leaf-i64 c 2 (list v)) 0))
+
+;; Hostile FPSR for `v`, as an unsigned word.
+(def- hostile-fpsr ((c int) (v int)) -> int !ffi
+  (u64+ (call-leaf-i64 c 3 (list v)) 0))
+
+;; Arm the register records at `p`.
+(def- regs-arm ((c int) (p int) (n int)) -> int !ffi
+  (call-leaf-i64 c 4 (list p n)))
+
+;; Verdict on plan entry `e` of `p`, with the register records at `r`.
+(def- verdict ((c int) (p int) (np int) (r int) (nr int) (e int) (rc int) (native int)) -> int !ffi
+  (call-leaf-i64 c 5 (list p np r nr e rc native)))
+
+;; Format dump slot `i` of `p` into `out`.
+(def- dump ((c int) (p int) (np int) (i int) (out int) (n int)) -> int !ffi
+  (call-leaf-i64 c 6 (list p np i out n)))
+
+;; Energy of `n` frames of one channel.
+(def- energy1 ((c int) (a int) (na int) (n int)) -> f64 !ffi
+  (call-leaf-f32 c 7 (list a na n)))
+
+;; Energy of `n` frames of two channels.
+(def- energy2 ((c int) (a int) (na int) (b int) (nb int) (n int)) -> f64 !ffi
+  (call-leaf-f32 c 8 (list a na b nb n)))
+
+;; Value of a `--w3-size N` pair.
+(def- w3-arg ((c int) (flag int) (nf int) (val int) (nv int)) -> int !ffi
+  (call-leaf-i64 c 9 (list flag nf val nv)))
+
+;; Reset the backtrace state at `st` for the `size`-byte body at `lo`.
+(def- bt-arm ((c int) (st int) (n int) (lo int) (size int)) -> int !ffi
+  (call-leaf-i64 c 10 (list st n lo size)))
+
+;; Record one sample, with the frame record at `rec`.
+(def- bt-sample ((c int) (st int) (n int) (pc int) (fp int) (rec int) (nr int)) -> int !ffi
+  (call-leaf-i64 c 11 (list st n pc fp rec nr)))
+
+;; Whether to sample again after `tries` tries.
+(def- bt-more ((c int) (st int) (n int) (tries int)) -> int !ffi
+  (call-leaf-i64 c 12 (list st n tries)))
+
+;; Whether every sample at `st` chained.
+(def- bt-ok ((c int) (st int) (n int)) -> int !ffi
+  (call-leaf-i64 c 13 (list st n)))
+
+;; Single-precision sum: a binary64 sum of two binary32 values rounds to the same binary32 value.
+(def- f32-add ((a f64) (b f64)) -> f64 (f32-bits->f64 (f64->f32-bits (f64+ a b))))
+
+;; Exact bits, except NaN payloads: they follow the add operand each compiler picks, and the harnesses
+;; only observe an ordered comparison and the printed energy, which treat every NaN the same.
+(def- same-f32 ((x f64) (y f64)) -> bool
+  (or (= (f64->f32-bits x) (f64->f32-bits y)) (not (or (f64= x x) (f64= y y)))))
+
+;; Binary32 bits of input frame `i` for channel step `mul` and phase `add`.
+(def- signal-bits ((i i64) (mul i64) (add i64)) -> i64
+  (f64->f32-bits (* (- (f64 (mod (fx+ (fx* i mul) add) 16)) 7.5) 0.1)))
+
+;; The deterministic input signal, and its short-buffer rejection.
+(def- check-signal ((c int)) -> i64 (!ffi !io)
+  (with-buf 1024
+    (lambda ((ins int)) -> i64
+      (progn
+        (chk c (= (smoke-fill c ins 1023) -1) "signal: short buffer")
+        (chk c (= (smoke-fill c ins 1024) 0) "signal: fill")
+        (each 0 128
+          (lambda ((i i64)) -> i64
+            (progn
+              (chk c (= (ffi-read-u32 ins (fx* i 4)) (signal-bits i 5 1)) "signal: channel 0")
+              (chk c (= (ffi-read-u32 ins (fx+ 512 (fx* i 4))) (signal-bits i 7 3)) "signal: channel 1"))))))))
+
+;; Kernels in plan order: input count, output count, and first dump slot.
+(def- kernels () -> (vec (vec i64)) (vec (vec 2 2 0) (vec 1 1 8) (vec 0 2 12) (vec 2 2 20)))
+
+;; Plan rows of kernel `ki` from block `t` on: kind, kernel, argument, return code, message, dump slots, zero.
+(def- block-rows ((ki i64) (t0 i64)) -> (list (list i64))
+  (if (fx= t0 4) nil
+    (let* ((k (at (kernels) ki)) (nd (fx+ (at k 2) (fx* t0 (at k 1)))))
+      (cons (list (if (fx> (at k 0) 0) 1 2) ki 128 0 2 nd (if (fx= (at k 1) 2) (fx+ nd 1) -1) 0)
+            (block-rows ki (fx+ t0 1))))))
+
+;; Every plan row from kernel `ki` on. The first kernel also gets the 999-frame error call.
+(def- plan-rows ((ki i64)) -> (list (list i64))
+  (if (fx= ki 4) nil
+    (append (list (list 0 ki 48000 0 0 -1 -1 0))
+            (append (if (fx= ki 0) (list (list 3 0 999 -2 1 -1 -1 0)) nil)
+                    (append (block-rows ki 0) (plan-rows (fx+ ki 1)))))))
+
+;; Store 64-byte plan rows.
+(def- put-rows ((p int) (off i64) (rows (list (list i64)))) -> i64 !ffi
+  (if (null rows) off (progn (put-words p off (car rows)) (put-rows p (fx+ off 64) (cdr rows)))))
+
+;; The 21-call plan, word for word.
+(def- check-plan ((c int)) -> i64 (!ffi !io)
+  (with-buf 2688
+    (lambda ((plan int)) -> i64
+      (let* ((want (+ plan 1344)) (end (put-rows want 0 (plan-rows 0))))
+        (chk c (= (plan-fill c plan 1343) -1) "plan: short buffer")
+        (chk c (and (= (plan-fill c plan 1344) 21) (= end 1344)) "plan: length")
+        (chk c (= (c-memcmp plan want 1344) 0) "plan: rows")))))
+
+;; Append the hexadecimal digits of `u` from bit `shift` down to a dump line, in lowercase.
+(def- push-hex ((sb !strbuf) (u i64) (shift i64)) -> !strbuf
+  (if (fx< shift 0) sb
+    (push-hex (strbuf-push-byte! sb (byte "0123456789abcdef" (fxand (fxshr u shift) 15))) u (fx- shift 4))))
+
+;; `TAG_k` of dump slot `i`: stereo kernels alternate L and R, and mono W2 has one line per block.
+(def- dump-tag ((i i64)) -> str
+  (let ((stereo (lambda ((w str) (n i64)) -> str (cat w (if (= (mod n 2) 0) "_L_" "_R_") (str (fx/ n 2))))))
+    (cond ((< i 8) (stereo "W1" i)) ((< i 12) (cat "W2_O_" (str (fx- i 8))))
+          ((< i 20) (stereo "W3" (fx- i 12))) (t (stereo "W6" (fx- i 20))))))
+
+;; Append the 128 words at `p` from word `i` on to a dump line, in linear time.
+(def- dump-words ((p int) (i i64) (sb !strbuf)) -> str !ffi
+  (if (fx= i 128) (strbuf-to-str (strbuf-push-byte! sb 10))
+    (dump-words p (fx+ i 1) (push-hex (strbuf-push-byte! sb 32) (ffi-read-u32 p (fx* i 4)) 28))))
+
+;; Edge patterns at both ends of the dump area: zeros, all ones, NaN, infinity, and subnormals.
+(def- edge-words () -> (list i64)
+  (list 0 2147483648 4294967295 2143289344 2139095040 1 8388607 3735928559))
+
+;; Store 32-bit words from byte `off` on.
+(def- put-u32s ((p int) (off i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (put-u32 p off (car xs)) (put-u32s p (fx+ off 4) (cdr xs)))))
+
+;; Every dump line byte for byte, then each rejected slot and length.
+(def- check-dump ((c int)) -> i64 (!ffi !io)
+  (with-buf 15496
+    (lambda ((dumps int)) -> i64
+      (let ((line (+ dumps 14336)))
+        (each 0 3584 (lambda ((i i64)) -> i64 (progn (put-u32 dumps (fx* i 4) (rnd c)) 0)))
+        (put-u32s dumps 0 (edge-words))
+        (put-u32s dumps 14304 (edge-words))
+        (each 0 28
+          (lambda ((i i64)) -> i64
+            (let* ((want (dump-words (+ dumps (fx* i 512)) 0 (strbuf-push-str! (strbuf-new 1160) (dump-tag i))))
+                   (n (dump c dumps 14336 i line 1160)))
+              (chk c (and (= n (len want)) (equal (ffi-read-str line (len want)) want)) "dump: line"))))
+        (chk c (= (dump c dumps 14336 -1 line 1160) -1) "dump: slot -1")
+        (chk c (= (dump c dumps 14336 28 line 1160) -1) "dump: slot 28")
+        (chk c (= (dump c dumps 14336 0 line 1158) -1) "dump: short line")
+        (chk c (= (dump c dumps 14335 0 line 1160) -1) "dump: short blocks")
+        (chk c (= (dump c dumps -1 0 line 1160) -1) "dump: negative length")))))
+
+;; Absolute value of binary32 sample `i`, with its sign bit cleared.
+(def- magnitude ((p int) (i i64)) -> f64 !ffi (f32-bits->f64 (fxand (ffi-read-u32 p (fx* i 4)) 2147483647)))
+
+;; Reference energies in frame order. `b` is 0 for the one-channel sum.
+(def- ref-energy ((a int) (b int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc
+    (let ((x (magnitude a i)))
+      (ref-energy a b (fx+ i 1) n (f32-add acc (if (= b 0) x (f32-add x (magnitude b i))))))))
+
+;; Keep the sign and fraction of `w` and draw a moderate exponent.
+(def- rescale ((c int) (w i64)) -> i64 !ffi
+  (fx+ (fxand w 2155872255) (fxshl (fx+ 100 (mod (rnd c) 60)) 23)))
+
+;; Fill frame `i` of both channels for `trial`: raw bits, moderate exponents, NaN, infinity, or subnormals.
+(def- energy-frame ((c int) (a int) (b int) (trial i64) (i i64)) -> i64 !ffi
+  (let* ((x (rnd c)) (y (rnd c)) (mild (= (mod trial 3) 0))
+         (x1 (if mild (rescale c x) x)) (y1 (if mild (rescale c y) y))
+         (x2 (if (and (= (mod trial 37) 0) (= i 3)) 2143289344 x1))
+         (y2 (if (and (= (mod trial 41) 0) (= i 5)) 2139095040 y1))
+         (tiny (and (= (mod trial 43) 0) (< i 8))))
+    (put-u32 a (fx* i 4) (if tiny i x2))
+    (put-u32 b (fx* i 4) (if tiny (fx+ 2147483648 i) y2))
+    0))
+
+;; Both energy sums over random blocks, then every length they must refuse. Each block has 16 bytes of 0xFF on both
+;; sides, so a sum that reads one byte past a block takes in a NaN or a huge value.
+(def- check-energy ((c int)) -> i64 (!ffi !io)
+  (with-buf 2096
+    (lambda ((buf int)) -> i64
+      (let* ((a (+ buf 16)) (b (+ buf 1056)) (_pad (ffi-memset buf 255 2096)) (counts (list -1 257 4611686018427387904 2305843009213693952)))
+        (each 0 400
+          (lambda ((trial i64)) -> i64
+            (let ((n (mod (rnd c) 257)))
+              (each 0 256 (lambda ((i i64)) -> i64 (energy-frame c a b trial i)))
+              (chk c (same-f32 (energy1 c a 1024 n) (ref-energy a 0 0 n 0.0)) "energy1: sum")
+              (chk c (same-f32 (energy2 c a 1024 b 1024 n) (ref-energy a b 0 n 0.0)) "energy2: sum"))))
+        (each-word counts
+          (lambda ((n int)) -> i64 (chk c (same-f32 (energy1 c a 1024 n) 0.0) "energy1: bad count")))
+        (chk c (and (same-f32 (energy1 c a -4 0) 0.0) (same-f32 (energy1 c a 1023 256) 0.0)) "energy1: negative or short length")
+        (each-word counts
+          (lambda ((n int)) -> i64 (chk c (same-f32 (energy2 c a 1024 b 1024 n) 0.0) "energy2: bad count")))
+        (chk c (and (same-f32 (energy2 c a -4 b 1024 0) 0.0) (same-f32 (energy2 c a 1023 b 1024 256) 0.0)
+                    (same-f32 (energy2 c a 1024 b 1023 256) 0.0))
+             "energy2: negative or short length")))))
+
+;; The hostile FPCR and FPSR words, for every single bit and then for random words.
+(def- check-hostile ((c int)) -> i64 (!ffi !io)
+  (each 0 1000
+    (lambda ((trial i64)) -> i64
+      (let* ((hi (rnd c)) (lo (rnd c))
+             (v (if (< trial 64) (u64-shl 1 trial) (+ (* hi 4294967296) lo)))
+             (rmode (u64-shl 3 22))
+             (fpcr (u64-or (u64-or (u64-and v (u64-xor rmode 18446744073709551615)) rmode)
+                           (u64-or (u64-shl 1 24) (u64-shl 1 25)))))
+        (chk c (= (hostile-fpcr c v) fpcr) "hostile FPCR")
+        (chk c (= (hostile-fpsr c v) (u64-or v 17)) "hostile FPSR")))))
+
+;; Sentinels for x19..x28 and then d8..d15.
+(def- sentinels () -> (list str)
+  (list "A11E001900001919" "A11E002000002020" "A11E002100002121" "A11E002200002222" "A11E002300002323"
+        "A11E002400002424" "A11E002500002525" "A11E002600002626" "A11E002700002727" "A11E002800002828"
+        "D008000800080008" "D009000900090009" "D00A000A000A000A" "D00B000B000B000B"
+        "D00C000C000C000C" "D00D000D000D000D" "D00E000E000E000E" "D00F000F000F000F"))
+
+;; Store hexadecimal words from byte `off` on.
+(def- put-hex ((p int) (off i64) (xs (list str))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-u64 p off (hex (car xs) 0 0)) (put-hex p (fx+ off 8) (cdr xs)))))
+
+;; Flip bit `bit` of the little-endian record at `p`.
+(def- flip-bit ((p int) (bit i64)) -> i64 !ffi
+  (progn (ffi-write-u8 p (fx/ bit 8) (fxxor (ffi-read-u8 p (fx/ bit 8)) (fxshl 1 (mod bit 8)))) 0))
+
+;; Add `d` to word `i` of `p`.
+(def- bump ((p int) (i i64) (d i64)) -> i64 !ffi
+  (progn (ffi-write-u64 p (fx* i 8) (+ (ffi-read-u64 p (fx* i 8)) d)) 0))
+
+;; Verdict for return code `rc` of plan call `e`. The register records follow the plan in its buffer.
+(def- judge ((c int) (plan int) (e i64) (rc int) (native i64)) -> int !ffi
+  (verdict c plan 1344 (+ plan 1344) 6720 e rc native))
+
+;; One plan call's verdict: the armed record, a clean capture, every return code, and every damaged bit.
+(def- check-verdict ((c int) (plan int) (sents int) (e i64)) -> i64 (!ffi !io)
+  (let ((r (+ plan (fx+ 1344 (fx* e 320)))) (want (ffi-read-i64 plan (fx+ (fx* e 64) 24))))
+    (each 0 40
+      (lambda ((i i64)) -> i64
+        (chk c (= (ffi-read-u64 r (fx* i 8)) (if (< i 18) (ffi-read-u64 sents (fx* i 8)) 0)) "armed record")))
+    ;; An armed record that no native call filled must not pass.
+    (chk c (= (judge c plan e want 1) 2) "verdict: uncaptured record")
+    (chk c (= (judge c plan e want 0) 0) "verdict: portable call")
+    (ffi-memcpy (+ r 144) sents 144)
+    (let* ((sp (+ 6157238272 (rnd c))) (x18 (rnd c)))
+      (put-words r 288 (list sp sp x18 x18)))
+    (chk c (= (judge c plan e want 1) 0) "verdict: clean capture")
+    (each -6 7
+      (lambda ((rc i64)) -> i64
+        (progn
+          (chk c (= (judge c plan e rc 1) (if (= rc want) 0 1)) "verdict: native return code")
+          (chk c (= (judge c plan e rc 0) (if (= rc want) 0 1)) "verdict: portable return code"))))
+    (chk c (= (judge c plan e (+ want 4294967296) 1) 1) "verdict: 64-bit return code")
+    ;; Every single-bit change: the loaded words are ignored, and every captured word counts.
+    (each 0 2560
+      (lambda ((bit i64)) -> i64
+        (progn
+          (flip-bit r bit)
+          (chk c (= (judge c plan e want 1) (if (< bit 1152) 0 2)) "verdict: damaged bit")
+          (chk c (= (judge c plan e want 0) 0) "verdict: damaged bit, portable")
+          (flip-bit r bit))))
+    ;; A kernel that corrupts both the loaded copy and the register the same way is still caught.
+    (each 0 18
+      (lambda ((i i64)) -> i64
+        (progn
+          (bump r i 1) (bump r (fx+ 18 i) 1)
+          (chk c (= (judge c plan e want 1) 2) "verdict: matching corruption")
+          (bump r i -1) (bump r (fx+ 18 i) -1))))))
+
+;; Arm all 21 register records, judge each plan call, and reject bad entries and short buffers.
+(def- check-records ((c int)) -> i64 (!ffi !io)
+  (with-buf 8208
+    (lambda ((plan int)) -> i64
+      (let ((regs (+ plan 1344)) (sents (+ plan 8064)))
+        (put-hex sents 0 (sentinels))
+        (ffi-memset regs 165 6720)
+        (chk c (= (plan-fill c plan 1344) 21) "records: plan")
+        (chk c (and (= (regs-arm c regs 6719) -1) (= (ffi-read-u64 regs 0) (hex "A5A5A5A5A5A5A5A5" 0 0)))
+             "records: short buffer")
+        (chk c (= (regs-arm c regs 6720) 0) "records: arm")
+        (each 0 21 (lambda ((e i64)) -> i64 (check-verdict c plan sents e)))
+        (each-word (list -1 21 -9223372036854775808)
+          (lambda ((e int)) -> i64
+            (chk c (= (verdict c plan 1344 regs 6720 e 0 1) -1) "verdict: bad entry")))
+        (chk c (= (verdict c plan 1343 regs 6720 0 0 1) -1) "verdict: short plan")
+        (chk c (= (verdict c plan 1344 regs 6719 0 0 1) -1) "verdict: short records")))))
+
+;; Store `s` and its terminator at `p`.
+(def- put-cstr ((p int) (s str)) -> i64 !ffi
+  (progn (ffi-write-bytes p 63 s) (ffi-write-u8 p (len s) 0) (len s)))
+
+;; What the C harness accepted: a leading digit, full strtoul consumption, and at most 2^32 - 1.
+(def- ref-parse ((p int) (end int)) -> int !ffi
+  (let* ((v (c-strtoul p end 10)) (stop (ffi-read-ptr end 0)) (c0 (ffi-read-u8 p 0)))
+    (if (and (not (= stop p)) (= (ffi-read-u8 stop 0) 0) (>= c0 48) (<= c0 57) (<= v 4294967295)) v -1)))
+
+;; Flag and value words for the argument checks.
+(def- arg-words () -> (list str)
+  (list "" "0" "00" "1" "48000" "4294967295" "4294967296" "99999999999999999999999" " 1" "1 " "+1" "-1" "1x" "x1"
+        "0x10" "010" "18446744073709551615" "18446744073709551616" "--w3-size" ":" "9:" "4294967295x"
+        "0004294967295" "0004294967296"))
+
+;; Check each value word in `xs` against strtoul.
+(def- check-words ((c int) (flag int) (val int) (end int) (xs (list str))) -> i64 (!ffi !io)
+  (if (null xs) 0
+    (let ((n (put-cstr val (car xs))))
+      (chk c (= (w3-arg c flag 9 val n) (ref-parse val end)) "--w3-size: value")
+      (check-words c flag val end (cdr xs)))))
+
+;; Whether the flag word `s`, stored at `flag`, is refused with the one-byte value at `val`.
+(def- rejects? ((c int) (flag int) (val int) (s str)) -> bool !ffi (= (w3-arg c flag (put-cstr flag s) val 1) -1))
+
+;; `--w3-size N`: fixed and random values, then wrong flags and negative lengths.
+(def- check-args ((c int)) -> i64 (!ffi !io)
+  (with-buf 256
+    (lambda ((flag int)) -> i64
+      (let* ((val (+ flag 64)) (other (+ flag 128)) (end (+ flag 192)) (alpha "0123456789x+- \t"))
+        (put-cstr flag "--w3-size")
+        (check-words c flag val end (arg-words))
+        (each 0 3000
+          (lambda ((_trial i64)) -> i64
+            (let ((n (mod (rnd c) 20)))
+              (each 0 n (lambda ((i i64)) -> i64
+                          (progn (ffi-write-u8 val i (byte alpha (mod (rnd c) 15))) 0)))
+              (ffi-write-u8 val n 0)
+              (chk c (= (w3-arg c flag 9 val n) (ref-parse val end)) "--w3-size: random value"))))
+        (put-cstr val "1")
+        (chk c (and (rejects? c other val "--w3-siz") (rejects? c other val "--w3-sizex")
+                    (rejects? c other val "--W3-size") (rejects? c other val ""))
+             "--w3-size: wrong flag")
+        (put-cstr val "7")
+        (each 0 9
+          (lambda ((i i64)) -> i64
+            (progn
+              (put-cstr other "--w3-size")
+              (flip-bit other (fx* i 8))
+              (chk c (= (w3-arg c other 9 val 1) -1) "--w3-size: damaged flag"))))
+        (put-cstr val "123")
+        (chk c (= (w3-arg c flag 9 val -1) -1) "--w3-size: negative value length")
+        (chk c (= (w3-arg c flag 9 val -9223372036854775808) -1) "--w3-size: minimum value length")
+        (chk c (= (w3-arg c flag -9 val 3) -1) "--w3-size: negative flag length")))))
+
+;; Word `i` of a backtrace state: kernel start and end, caller, hits, good chains, bad chains.
+(def- bt ((r int) (i i64)) -> int !ffi (ffi-read-u64 r (fx* i 8)))
+
+;; Whether the original handler counted a sample at `pc`, with exact body margins.
+(def- in-body ((r int) (pc int)) -> bool !ffi (and (>= pc (+ (bt r 0) 80)) (< (+ pc 80) (bt r 1))))
+
+;; Whether it went on to read the frame record at `fp`.
+(def- readable ((r int) (pc int) (fp int)) -> bool !ffi
+  (let ((caller (bt r 2)))
+    (and (in-body r pc) (> caller 65536) (>= fp (- caller 65536)) (< fp caller) (= (mod fp 16) 0))))
+
+;; The original signal handler on the reference state `r`, with the record passed as two words.
+(def- ref-sample ((r int) (pc int) (fp int) (prev int) (lr int)) -> i64 !ffi
+  (if (not (in-body r pc)) 0
+    (let ((good (and (readable r pc fp) (= prev (bt r 2)) (not (= lr 0)))))
+      (bump r 3 1)
+      (bump r (if good 4 5) 1)
+      (if good 2 1))))
+
+;; Buffers of the backtrace checks: the leaf's state, the reference state, and one frame record. Both states have
+;; 16 guard bytes on each side.
+(struct Bt (st int) (ref int) (rec int))
+
+;; Whether both states and their guard bytes match.
+(def- same-state ((b Bt)) -> bool !ffi (= (c-memcmp (- (Bt-st b) 16) (- (Bt-ref b) 16) 80) 0))
+
+;; Give SIGSEGV (11) and this host's SIGBUS the handler `h`, or the default action when `h` is 0.
+(def- on-faults ((c int) (h int)) -> i64 !ffi
+  (progn (c-signal 11 h) (c-signal (ffi-read-i64 c 32) h) 0))
+
+;; Sample with an unmapped frame record. Only this call may turn a fault into a failed check, because a crash
+;; anywhere else is not an early read of the record.
+(def- sample-unmapped ((c int) (b Bt) (pc int) (fp int)) -> int !ffi
+  (on-faults c (ffi-read-ptr c 24))
+  (let ((got (bt-sample c (Bt-st b) 48 pc fp 16 16)))
+    (on-faults c 0)
+    got))
+
+;; Sample both sides; unless the original would read the record, the leaf gets an unmapped one.
+(def- sample ((c int) (b Bt) (pc int) (fp int) (prev int) (lr int)) -> i64 (!ffi !io)
+  (put-words (Bt-rec b) 0 (list prev lr))
+  (let ((got (if (readable (Bt-ref b) pc fp) (bt-sample c (Bt-st b) 48 pc fp (Bt-rec b) 16)
+               (sample-unmapped c b pc fp))))
+    (chk c (= got (ref-sample (Bt-ref b) pc fp prev lr)) "backtrace: sample")
+    (chk c (same-state b) "backtrace: state")))
+
+;; Arm both sides for the `size`-byte body at `lo`, with the caller's frame at `caller`.
+(def- arm-both ((c int) (b Bt) (lo int) (size i64) (caller int)) -> i64 (!ffi !io)
+  (chk c (= (bt-arm c (Bt-st b) 48 lo size) 1) "backtrace: arm")
+  (put-words (Bt-st b) 16 (list caller))
+  (put-words (Bt-ref b) 0 (list lo (u64+ lo size) caller 0 0 0)))
+
+;; Which kernel sizes arm, and that arming clears every word.
+(def- check-bt-arm ((c int) (b Bt)) -> i64 (!ffi !io)
+  (let ((st (Bt-st b)))
+    (each 0 600
+      (lambda ((size i64)) -> i64
+        (progn
+          (ffi-memset st 90 48)
+          (chk c (= (bt-arm c st 48 4096 size) (if (>= size 256) 1 0)) "backtrace: armed size")
+          (put-words (Bt-ref b) 0 (list 4096 (fx+ 4096 size) 0 0 0 0))
+          (chk c (same-state b) "backtrace: armed state"))))
+    (chk c (and (= (bt-arm c st 48 4096 4294967295) 1) (= (bt-arm c st 48 4096 -1) 0)) "backtrace: extreme size")
+    (chk c (= (bt-arm c st 47 0 256) -1) "backtrace: short state")))
+
+;; Random samples in and around random bodies, with a new body every 50 samples.
+(def- check-bt-random ((c int) (b Bt)) -> i64 (!ffi !io)
+  (each 0 20000
+    (lambda ((trial i64)) -> i64
+      (progn
+        (if (= (mod trial 50) 0)
+          (let* ((lo (fx+ 4294967296 (fxand (rnd c) 16777200))) (size (fx+ 256 (mod (rnd c) 8192)))
+                 (word (rnd c)))
+            (arm-both c b lo size (if (= (mod trial 1000) 0) (mod word 140000) (fx+ 6157238272 (fxand word 16777200)))))
+          0)
+        (let* ((lo (bt (Bt-ref b) 0)) (caller (bt (Bt-ref b) 2))
+               (r1 (rnd c)) (pc (if (= (mod trial 2) 0) (* r1 65536) (+ (- lo 200) (mod r1 9000))))
+               (r2 (rnd c)) (near (u64+ (u64- caller 70000) (mod r2 140000)))
+               (fp0 (if (= (mod trial 3) 0) (* r2 4096) near))
+               (fp (if (= (mod trial 5) 0) fp0 (- fp0 (mod fp0 16))))
+               (prev (if (= (mod trial 7) 0) (u64- (+ caller (mod (rnd c) 3)) 1) caller)))
+          (sample c b pc fp prev (if (= (mod trial 11) 0) 0 pc)))))))
+
+;; Program counters at each edge of the body [lo, hi) and at both ends of the address space.
+(def- edge-pcs ((lo int) (hi int)) -> (list int)
+  (list lo (u64+ lo 79) (u64+ lo 80) (u64+ lo 81) (u64- hi 82) (u64- hi 81) (u64- hi 80) (u64- hi 79) (u64- hi 1) hi
+        0 79 (u64- 0 1) (u64- 0 2) (u64- 0 80) (u64- 0 81) (u64- 0 82)))
+
+;; Frame pointers at each edge of the stack window below `caller`, misaligned ones, and null.
+(def- edge-fps ((caller int)) -> (list int)
+  (list (u64- caller 65552) (u64- caller 65536) (u64- caller 65535) (u64- caller 16) (u64- caller 8) (u64- caller 1)
+        caller (u64+ caller 16) 0 16))
+
+;; Each edge of the body, the stack window, the alignment, and the frame record, low and high half.
+(def- check-bt-edges ((c int) (b Bt)) -> i64 (!ffi !io)
+  (each-word (list 4294967296 9223372036854775808 (u64- 0 4097) (u64- 0 4176) (u64- 0 4177))
+    (lambda ((lo int)) -> i64
+      (each-word (list 8589934592 9223372041149743104 65536)
+        (lambda ((caller int)) -> i64
+          (progn
+            (arm-both c b lo 4096 caller)
+            (each-word (edge-pcs lo (u64+ lo 4096))
+              (lambda ((pc int)) -> i64
+                (each-word (edge-fps caller)
+                  (lambda ((fp int)) -> i64
+                    (each 0 6
+                      (lambda ((k i64)) -> i64
+                        (sample c b pc fp (- (+ caller (mod k 3)) 1) (if (< k 3) lo 0))))))))))))))
+
+;; Bodies that end at or past the top of memory: no sample below them, or wrapped to 0, may count.
+(def- check-bt-wrap ((c int) (b Bt)) -> i64 (!ffi !io)
+  (each 1 4097
+    (lambda ((back i64)) -> i64
+      (let ((lo (u64- 0 back)) (caller 8589934592))
+        (arm-both c b lo 4096 caller)
+        (each-word (list 0 1 79 80 81 (- lo 1) lo (u64+ lo 79) (u64+ lo 80) (u64- 0 81) (u64- 0 80) (u64- 0 1))
+          (lambda ((pc int)) -> i64 (sample c b pc (- caller 16) caller 1)))
+        (chk c (= (bt (Bt-ref b) 3) 0) "backtrace: body at the top of memory")))))
+
+;; The loop condition and the pass condition over every small count, then short buffers.
+(def- check-bt-counts ((c int) (b Bt)) -> i64 (!ffi !io)
+  (let ((st (Bt-st b)))
+    (chk c (and (= (bt-sample c st 47 0 0 st 16) -1) (= (bt-sample c st 48 0 0 st 15) -1)) "backtrace: short sample")
+    (chk c (same-state b) "backtrace: short sample state")
+    (each 0 16
+      (lambda ((hits i64)) -> i64
+        (progn
+          (put-words st 24 (list hits))
+          (each 0 210
+            (lambda ((tries i64)) -> i64
+              (chk c (= (bt-more c st 48 tries) (if (and (< tries 200) (< hits 10)) 1 0)) "backtrace: more")))
+          (each 0 64
+            (lambda ((i i64)) -> i64
+              (let ((good (fx/ i 4)) (bad (mod i 4)))
+                (put-words st 32 (list good bad))
+                (chk c (= (bt-ok c st 48) (if (and (>= hits 5) (= good hits) (= bad 0)) 1 0)) "backtrace: pass"))))
+          ;; The chain counts that the next round of `more` calls must ignore, as the C loops left them.
+          (put-words st 32 (list 16 4)))))
+    (put-words st 24 (list 5 5 0))
+    (chk c (and (= (bt-more c st 47 0) 0) (= (bt-ok c st 47) 0) (= (bt-ok c st 48) 1)) "backtrace: short counts")))
+
+;; The SIGPROF sampler and its loop and pass conditions.
+(def- check-backtrace ((c int)) -> i64 (!ffi !io)
+  (with-buf 176
+    (lambda ((p int)) -> i64
+      (let ((b (make-Bt (+ p 16) (+ p 96) (+ p 160))))
+        (ffi-memset p 165 160)
+        (check-bt-arm c b)
+        (check-bt-random c b)
+        (check-bt-edges c b)
+        (check-bt-wrap c b)
+        (check-bt-counts c b)))))
+
+;; SIGBUS on this host: 10 on Darwin, and 7 on Linux, where 10 is SIGUSR1.
+(def- host-sigbus () -> i64 (!ffi !io)
+  (with-buf 2048
+    (lambda ((u int)) -> i64
+      (cond ((not (= (c-uname u) 0)) (error "smoke driver: uname"))
+            ((equal (ffi-read-cstr u 256) "Darwin") 10)
+            (t 7)))))
+
+;; Run every check against the linked object; 0 when all of them pass, else 1. `on-fault` reports a frame-record read.
+(def- run-checks ((on-fault int)) -> i64 (!ffi !io)
+  (with-buf 224
+    (lambda ((c int)) -> i64
+      (progn
+        (put-words c 16 (list (hex "9E3779B97F4A7C15" 0 0) on-fault (host-sigbus)))
+        (put-addresses c (c-dlopen 0 2) 104 (probed-names))
+        (check-signal c) (check-plan c) (check-dump c) (check-energy c)
+        (check-hostile c) (check-records c)
+        (check-args c)
+        (check-backtrace c)
+        (let ((fails (ffi-read-i64 c 8)))
+          (print (cat "a64_smoke_s cases=" (str (ffi-read-i64 c 0)) " fails=" (str fails)))
+          (if (= fails 0) 0 1))))))
+
+;; A leaf that reads a frame record before accepting the frame pointer faults here. The fault is synchronous,
+;; inside a leaf that hosted code called, so this runs like any callback from C.
+(def- on-early-read ((_sig i64)) -> i64 (!ffi !io)
+  (print "FAIL early frame-record read")
+  (c-exit 1)
+  0)
+
+;; The register probe traps here after a leaf returned with a changed callee-saved register or caller stack. While a
+;; call is still open the trap came from the leaf itself, for example a failed bounds check, and counts as a crash.
+(def- on-trap ((_sig i64)) -> i64 (!ffi !io)
+  (if (= (c-open) 0)
+    (progn (print "FAIL callee-saved state") (c-exit 1))
+    (progn (print "trap inside a leaf") (c-exit 2)))
+  0)
+
+;; Report the probe's trap, SIGILL (4) on x86-64 and SIGTRAP (5) on AArch64, then run the checks.
+(def main () -> i64 (!ffi !io)
+  (let ((trap (ffi-callback on-trap ((sig i32)) -> i32)))
+    (c-signal 4 trap)
+    (c-signal 5 trap)
+    (run-checks (ffi-callback on-early-read ((sig i32)) -> i32))))
