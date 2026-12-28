@@ -2,19 +2,20 @@
 ;;; against the C loops they replaced, plus the copies Windows builds take from the header.
 ;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/clap/clap_leaf_s_test.aln --run main -O2
 ;;; The suite compiles the leaves for the host, x86-64-linux and aarch64-linux under `--verify-ir` (whose
-;;; verifier runs the strict unprivileged policy), checks that the objects need no symbols, and runs one
-;;; harness on the host object and again on the `_WIN32` inline copies. The harness writes its references
-;;; from the adapter's original loops, so a drain that clears a mask early or a prefix scan that runs an
-;;; event in the wrong chunk shows up as a mask or position mismatch rather than a shared assumption.
+;;; verifier runs the strict unprivileged policy), checks that the objects need no symbols, and links the
+;;; Pure Alien driver `bridges/clap_leaf_s_driver.aln` with the host object and again with the `_WIN32`
+;;; inline copies, which the host C compiler builds from the public header itself. The driver takes its
+;;; references from the adapter's original loops, so a drain that clears a mask early or a prefix scan that
+;;; runs an event in the wrong chunk shows up as a mask or position mismatch rather than a shared assumption.
 ;;; Planted faults then change one bound, guard, transition, name or copy at a time in a private
-;;; copy of the leaves or the Windows header, and the harness must reject every copy. Prints [SKIP] without a host
+;;; copy of the leaves or the Windows header, and the driver must reject every copy. Prints [SKIP] without a host
 ;;; C compiler. Prints 0 on pass.
 
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root))
 
-;; Host target for the object the harness links, or "" when this host has no Typed Alien-S target.
+;; Host target for the object the driver links, or "" when this host has no Typed Alien-S target.
 (def- target () -> str !exec
   (let ((h (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
     (cond ((equal h "Linux x86_64") "x86-64-linux") ((equal h "Linux aarch64") "aarch64-linux")
@@ -32,7 +33,14 @@
               (if (equal hdr "") nil (list "--emit-header" hdr)))
       (cat "compile leaves for " tgt)))
 
-;; The harness needs no undefined symbols from a leaf object, on either architecture.
+;; The adapter takes note pitch from the plugin leaves, so the driver checks that leaf beside these.
+(def- compile-plugin-leaf ((root str) (dir str) (tgt str)) -> bool (!io !exec)
+  (ok (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt
+            "--file" (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
+            "--out-obj" (sh/path-join dir "plugin.o"))
+      "compile plugin leaf"))
+
+;; The leaf objects need no undefined symbols, on either architecture.
 (def- no-und ((nm (? str)) (obj str)) -> bool (!io !exec)
   (if (null nm)
     (progn (print "[SKIP] clap_leaf_s_test (0 UND): nm not found") t)
@@ -40,34 +48,82 @@
       (or (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) ""))
           (progn (print-err (cat "[FAIL] clap_leaf_s_test: undefined symbols in " obj ": " (at r 1) (at r 2))) nil)))))
 
-;; Build the harness on a leaf object, or on the header copies alone when `obj` is "". The include
-;; directory is a parameter so a planted fault can use a private copy of the headers.
-(def- build-harness ((cc str) (inc str) (dir str) (obj str) (bin str)) -> bool (!io !exec)
-  (ok (append (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" dir)
-                            (cat "-I" inc))
-                      (if (equal obj "") (list "-DCLAP_LEAF_WIN32") nil))
-              (append (list (sh/path-join dir "harness.c")) (append (if (equal obj "") nil (list obj)) (list "-lm" "-o" bin))))
-      (cat "build harness " bin)))
+;; The cases every form of the leaves must complete, so a driver that stops early can't pass.
+(def- all-cases () -> str "cases=197003")
 
-;; A live run must finish and print its count. Faults match the expected failure.
-(def- run-harness ((bin str)) -> i64 (!io !exec)
-  (let ((r (sh/exec-cmd (list bin) "")))
-    (if (and (fx= (at r 0) 0) (s/starts-with (s/trim (at r 1)) "cases="))
+;; Compile the driver once. Every binary below links this same object.
+(def- compile-driver ((root str) (dir str) (tgt str)) -> bool (!io !exec)
+  (ok (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir"
+            "--caps" "ffi,io" "--target" tgt "--file" (sh/path-join root "tests/audio_rt/bridges/clap_leaf_s_driver.aln")
+            "--out-obj" (sh/path-join dir "driver.o"))
+      "compile driver"))
+
+;; Compile the header's `_WIN32` copies as they are. Dropping `static inline` on the command line gives
+;; them the leaf objects' symbol names. The include directory is a parameter so a planted fault can use a
+;; private copy of the headers.
+(def- compile-copies ((cc str) (inc str) (out str)) -> bool (!io !exec)
+  (ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1" "-Dstatic=" "-Dinline="
+            (cat "-I" inc) "-include" "clap/adsp_clap_adapter.h" "-x" "c" "-c" "/dev/null" "-o" out)
+      "compile _WIN32 header copies"))
+
+;; The generated leaf header must compile as strict C11 beside the public one, as the adapter includes them.
+(def- header-ok ((cc str) (inc str) (dir str)) -> bool (!io !exec)
+  (ok (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" dir) "-include" "adsp_clap_leaf_s.h"
+            "-include" "clap/adsp_clap_adapter.h" "-fsyntax-only" "-x" "c" "/dev/null")
+      "compile generated header"))
+
+;; Link the driver with one form of the leaves. The header copies carry the plugin pitch leaf themselves,
+;; so only a Typed Alien-S object brings its module along.
+(def- link-driver ((cc str) (dir str) (obj str) (win bool) (bin str)) -> bool (!io !exec)
+  (ok (append (list cc (sh/path-join dir "driver.o") obj)
+              (append (if win nil (list (sh/path-join dir "plugin.o"))) (list "-pthread" "-lm" "-o" bin)))
+      (cat "link driver " bin)))
+
+;; The value of one string macro in `cc -E -dM` output, or "" when the header doesn't define it.
+(def- macro-text ((lines (list str)) (prefix str)) -> str
+  (cond ((null lines) "")
+        ((and (s/starts-with (car lines) prefix) (s/ends-with (car lines) "\""))
+         (sub (car lines) (len prefix) (fx- (len (car lines)) 1)))
+        (t (macro-text (cdr lines) prefix))))
+
+;; The extension names the public header defines, in leaf id order, or nil when one is missing.
+(def- header-names ((cc str) (root str)) -> (list str) (!io !exec)
+  (let* ((r (sh/exec-cmd (list cc "-std=c11" "-E" "-dM" (cat "-I" (sh/path-join root "ext/audio_rt"))
+                               "-include" "clap/adsp_clap_adapter.h" "-x" "c" "/dev/null") ""))
+         (lines (s/split-lines (at r 1)))
+         (names (map-names lines (list "AUDIO_PORTS" "NOTE_PORTS" "PARAMS" "STATE"))))
+    (if (and (fx= (at r 0) 0) (null (member "" names)))
+      names
+      (progn (print-err (cat "[FAIL] clap_leaf_s_test: header extension names:\n" (at r 2))) nil))))
+
+;; Look up each `CLAP_EXT_` name in order.
+(def- map-names ((lines (list str)) (names (list str))) -> (list str)
+  (if (null names)
+    nil
+    (cons (macro-text lines (cat "#define CLAP_EXT_" (car names) " \"")) (map-names lines (cdr names)))))
+
+;; A live run must finish every case. Faults match the expected failure.
+(def- run-driver ((bin str) (names (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (cons bin names) "")))
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (all-cases)))
       (progn (print (cat "[OK] clap_leaf_s_test (" (s/trim (at r 1)) " in " bin ")")) 0)
-      (progn (print-err (cat "[FAIL] clap_leaf_s_test harness:\n" (at r 1) (at r 2))) 1))))
+      (progn (print-err (cat "[FAIL] clap_leaf_s_test driver:\n" (at r 1) (at r 2))) 1))))
 
 ;; Short-slice faults that reach a checked load/store trap in the leaf.
 (def- bounds-trap-p ((name str)) -> bool
   (or (equal name "short-push") (equal name "short-times")))
 
 ;; An exit caused by a crash or runtime error never counts as a failed assertion.
-(def- rejected ((bin str) (name str) (tgt str)) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd (list bin) "")))
+(def- rejected ((bin str) (names (list str)) (name str) (tgt str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (cons bin names) "")))
     (if (if (bounds-trap-p name)
           (and (fx= (at r 0) (if (s/starts-with tgt "aarch64") 133 132))
                (equal (s/trim (at r 1)) ""))
-          (and (fx= (at r 0) 1) (s/starts-with (s/trim (at r 2)) "FAIL line ")))
-      t
+          (and (fx= (at r 0) 1) (s/starts-with (s/trim (at r 2)) "FAIL ")))
+      (progn
+        (if (s/starts-with name "windows-")
+          (print (cat "[OK] clap_leaf_s_test (" name " rejected: " (s/trim (at r 2)) ")")))
+        t)
       (progn (print-err (cat "[FAIL] clap_leaf_s_test: fault " name " exit "
                             (str (at r 0)) ":\n" (at r 1) (at r 2))) nil))))
 
@@ -76,7 +132,7 @@
   (let ((i (string-find text needle pos)))
     (if (fx< i 0) acc (count-text text needle (fx+ i 1) (fx+ acc 1)))))
 
-;; One planted fault per decision the harness covers: a cap, the drain budget, group sizes and mask
+;; One planted fault per decision the driver covers: a cap, the drain budget, group sizes and mask
 ;; settlement of a voice push, slot and chunk bounds, the velocity and suffix rules, and the classifiers.
 (def- mutants () -> (list (list str))
   (list (list "cap" "(if (< a b) a b)" "(if (< a b) b a)")
@@ -126,8 +182,8 @@
         (list "assume-sorted" "(set! ordered 0)" "(set! ordered 1)")))
 
 ;; Compile and run each fault in turn. A copy that won't compile fails the suite, because only a
-;; harness rejection shows that the cases cover the decision the fault changed.
-(def- run-mutants ((root str) (dir str) (cc str) (tgt str) (src str) (ms (list (list str))) (killed i64)) -> i64 (!io !fs !exec)
+;; driver rejection shows that the cases cover the decision the fault changed.
+(def- run-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (src str) (ms (list (list str))) (killed i64)) -> i64 (!io !fs !exec)
   (if (null ms)
     killed
     (let* ((m (car ms))
@@ -141,307 +197,67 @@
         (progn
           (write-file path (s/replace-all src old (at m 2)))
           (if (and (compile-leaf root path obj tgt "")
-                (build-harness cc (sh/path-join root "ext/audio_rt") dir obj bin)
-                (rejected bin name tgt))
-            (run-mutants root dir cc tgt src (cdr ms) (fx+ killed 1))
+                (link-driver cc dir obj nil bin)
+                (rejected bin names name tgt))
+            (run-mutants root dir cc tgt names src (cdr ms) (fx+ killed 1))
             -1))))))
 
-;; The Windows pitch copy divides by the sample rate. The harness calls it directly, and this
-;; private header copy multiplies instead, because no leaf fault can reach a header-only function.
-(def- run-win-mutant ((root str) (dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+;; Change the pitch calculation and write one byte into each trailing guard, in separate runs.
+(def- win-mutants () -> (list (list str))
+  (list
+    (list "windows-pitch" "(dt && sr > 0) ? hz / (double)sr : hz" "(dt && sr > 0) ? hz * (double)sr : hz")
+    (list "windows-state-overrun" "memcpy(st, w, 48); return" "memcpy(st, w, 48); st[48] = 1; return")
+    (list "windows-voices-overrun" "memcpy(st, w, 48); return" "memcpy(st, w, 48); vs[1048] = 1; return")))
+
+;; Build each fault from the original header, so a preceding fault cannot mask it.
+(def- run-win-mutants ((inc str) (hdr str) (dir str) (cc str) (tgt str) (names (list str)) (src str)
+                       (ms (list (list str))) (killed i64)) -> i64 (!io !fs !exec)
+  (if (null ms)
+    killed
+    (let* ((m (car ms)) (name (at m 0)) (old (at m 1))
+           (obj (sh/path-join dir "mutant_win32.o")) (bin (sh/path-join dir "mutant_win32")))
+      (if (not (fx= (count-text src old 0 0) 1))
+        (progn (print-err (cat "[FAIL] clap_leaf_s_test: fault " name " doesn't name one place in the header")) -1)
+        (progn
+          (write-file hdr (s/replace-all src old (at m 2)))
+          (if (and (compile-copies cc inc obj) (link-driver cc dir obj t bin) (rejected bin names name tgt))
+            (run-win-mutants inc hdr dir cc tgt names src (cdr ms) (fx+ killed 1))
+            -1))))))
+
+;; Use a private header tree for the Windows-only faults.
+(def- check-win-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (ms (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (sh/path-join dir "audio_rt"))
-         (hdr (sh/path-join inc "clap/adsp_clap_adapter.h"))
-         (old "(dt && sr > 0) ? hz / (double)sr : hz"))
-    (if (not (ok (list "cp" "-R" (sh/path-join root "ext/audio_rt") dir) "copy headers"))
-      -1
-      (let ((src (read-file hdr)))
-        (if (not (fx= (count-text src old 0 0) 1))
-          (progn (print-err "[FAIL] clap_leaf_s_test: pitch fault doesn't name one place in the header") -1)
-          (progn
-            (write-file hdr (s/replace-all src old "(dt && sr > 0) ? hz * (double)sr : hz"))
-            (if (and
-                  (build-harness cc inc dir "" (sh/path-join dir "mutant_win32"))
-                  (rejected (sh/path-join dir "mutant_win32") "windows-pitch" tgt))
-              1
-              -1)))))))
+         (hdr (sh/path-join inc "clap/adsp_clap_adapter.h")))
+    (if (ok (list "cp" "-R" (sh/path-join root "ext/audio_rt") dir) "copy headers")
+      (run-win-mutants inc hdr dir cc tgt names (read-file hdr) ms 0)
+      -1)))
 
-;; The harness, with references written from the adapter's original C loops. Boundary counts run
-;; through every scalar, and a fixed seed drives the masks, refusals, chunk shapes and event kinds.
-(def- harness () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <string.h>\n"
-    "#include <math.h>\n"
-    "#ifdef CLAP_LEAF_WIN32\n"
-    "#define _WIN32 1\n"
-    "#define ADSP_WIN32_INLINE_LEAVES 1\n"
-    "#include \"clap/adsp_clap_adapter.h\"\n"
-    "#else\n"
-    "#include \"adsp_clap_leaf_s.h\"\n"
-    "#include \"clap/adsp_clap_adapter.h\"\n"
-    "#endif\n"
-    "static long cases = 0;\n"
-    "static uint64_t rng_state = 0x9E3779B97F4A7C15ull;\n"
-    "static uint64_t rnd(void) { uint64_t x = rng_state; x ^= x << 13; x ^= x >> 7; x ^= x << 17; rng_state = x; return x; }\n"
-    "#define CHK(c) do { cases++; if (!(c)) { fprintf(stderr, \"FAIL line %d case %ld\\n\", __LINE__, cases); return 1; } } while (0)\n"
-    "static const uint32_t bounds[] = {0,1,2,3,15,16,17,31,32,33,63,64,65,127,128,255,256,257,512,2047,2048,2049,4096,65535,0x7FFFFFFFu,0x80000000u,0xFFFFFFFEu,0xFFFFFFFFu};\n"
-    "static void mk_nm(uint32_t nm[7], uint32_t vc, uint32_t base, uint32_t stride, uint32_t gate, uint32_t vel) {\n"
-    "  nm[0]=vc; nm[1]=base; nm[2]=stride; nm[3]=gate; nm[4]=0; nm[5]=vel; nm[6]=1;\n"
-    "}\n"
-    "static int scalars(void) {\n"
-    "  for (unsigned i=0;i<sizeof(bounds)/sizeof(bounds[0]);i++) for (unsigned j=0;j<sizeof(bounds)/sizeof(bounds[0]);j++) {\n"
-    "    uint32_t a=bounds[i], b=bounds[j];\n"
-    "    CHK(adsp_s_clap_cap_u32(a,b)==(a<b?a:b));\n"
-    "    if (j<8) {\n"
-    "      CHK(adsp_s_clap_param_bytes(j&1,a)==((j&1)?(int64_t)(a>64?64:a)*40:0));\n"
-    "      CHK(adsp_s_clap_activate_ok(a,b,bounds[(i+j)%28])==((a<=32&&b<=32&&bounds[(i+j)%28])?1:0));\n"
-    "      CHK((uint64_t)adsp_s_clap_scratch_floats(a&1023,b&65535)==(uint64_t)(a&1023)*(b&65535));\n"
-    "      CHK(adsp_s_clap_port_type(a)==((a==1||a==2)?a:0));\n"
-    "    }\n"
-    "  }\n"
-    "  uint64_t bits[]={0,0x8000000000000000ull,0x3FF0000000000000ull,0x7FEFFFFFFFFFFFFFull,0x7FF0000000000000ull,0xFFF0000000000000ull,\n"
-    "                   0x7FF8000000000000ull,0x7FF0000000000001ull,0x0000000000000001ull,0x0010000000000000ull,0xC059000000000000ull};\n"
-    "  for (int i=0;i<400;i++) {\n"
-    "    uint64_t x=i<11?bits[i]:rnd(); double d; memcpy(&d,&x,8);\n"
-    "    CHK(adsp_s_clap_f64_finite((int64_t)x)==(isfinite(d)?1:0));\n"
-    "    int64_t off=rnd()%900, sz=off+rnd()%900, n=(int64_t)(rnd()%1800)-100;\n"
-    "    CHK(adsp_s_clap_stream_next(off,sz,n)==((n<=0||n>sz-off)?-1:off+n));\n"
-    "  }\n"
-    "  CHK(adsp_s_clap_stream_next(0,0,1)==-1); CHK(adsp_s_clap_stream_next(5,4,1)==-1); CHK(adsp_s_clap_stream_next(-1,4,1)==-1);\n"
-    "  const char *ids[]={NULL,\"\",\"clap.audio-ports\",\"clap.note-ports\",\"clap.params\",\"clap.state\",\"clap.stateX\",\"clap.stat\",\n"
-    "                     \"CLAP.STATE\",\"clap.params \",\" clap.params\",\"clap.audio-port\",\"clap.note-ports\\0x\",\"x\"};\n"
-    "  int want[]={0,0,1,2,3,4,0,0,0,0,0,0,2,0};\n"
-    "  for (unsigned i=0;i<14;i++) CHK(adsp_s_clap_ext_id((const uint8_t*)ids[i])==want[i]);\n"
-    "  /* Scratch size is a full 64-bit product of masked 32-bit inputs. Truncating the product, or\n"
-    "     letting bits above 32 reach it, would size an allocation wrong. */\n"
-    "  CHK((uint64_t)adsp_s_clap_scratch_floats(32,4294967295ll)==32ull*4294967295ull);\n"
-    "  CHK((uint64_t)adsp_s_clap_scratch_floats(4294967295ll,4294967295ll)==4294967295ull*4294967295ull);\n"
-    "  CHK(adsp_s_clap_scratch_floats((int64_t)(4294967296ull|2),(int64_t)(8589934592ull|3))==6);\n"
-    "  CHK(adsp_s_clap_scratch_floats((int64_t)4294967296ull,7)==0);\n"
-    "  CHK(adsp_s_clap_activate_ok(32,32,1)==1 && adsp_s_clap_activate_ok(0,32,4096)==1);\n"
-    "  CHK(adsp_s_clap_activate_ok(32,33,1)==0 && adsp_s_clap_activate_ok(33,32,1)==0);\n"
-    "  CHK(adsp_s_clap_activate_ok(0,32,0)==0 && adsp_s_clap_port_type(32)==0);\n"
-    "  /* No progress from a host stream is a failure, not a reason to ask again forever. */\n"
-    "  CHK(adsp_s_clap_stream_next(0,10,0)==-1 && adsp_s_clap_stream_next(5,10,0)==-1);\n"
-    "  CHK(adsp_s_clap_stream_next(10,10,0)==-1 && adsp_s_clap_stream_next(0,10,-1)==-1);\n"
-    "  /* The names in the leaves stay tied to the public header, on both forms of the code. */\n"
-    "  CHK(adsp_s_clap_ext_id((const uint8_t*)CLAP_EXT_AUDIO_PORTS)==1);\n"
-    "  CHK(adsp_s_clap_ext_id((const uint8_t*)CLAP_EXT_NOTE_PORTS)==2);\n"
-    "  CHK(adsp_s_clap_ext_id((const uint8_t*)CLAP_EXT_PARAMS)==3);\n"
-    "  CHK(adsp_s_clap_ext_id((const uint8_t*)CLAP_EXT_STATE)==4);\n"
-    "#ifdef CLAP_LEAF_WIN32\n"
-    "  /* The header's pitch copy has no leaf object to agree with, so the test calls it directly:\n"
-    "     normalized pitch divides by the rate, and the other forms hand the hertz back. */\n"
-    "  const double hz[]={8.175798915643707,110.0,440.0,4186.009044809578,12543.853951415975};\n"
-    "  const int64_t srs[]={8000,44100,48000,192000,384000};\n"
-    "  for (unsigned i=0;i<5;i++) for (unsigned j=0;j<5;j++) {\n"
-    "    CHK(adsp_s_plg_midi_pitch(hz[i],srs[j],1)==hz[i]/(double)srs[j]);\n"
-    "    CHK(adsp_s_plg_midi_pitch(hz[i],srs[j],1)!=hz[i]*(double)srs[j]);\n"
-    "    CHK(adsp_s_plg_midi_pitch(hz[i],srs[j],0)==hz[i]);\n"
-    "  }\n"
-    "  CHK(adsp_s_plg_midi_pitch(440.0,0,1)==440.0 && adsp_s_plg_midi_pitch(440.0,-48000,1)==440.0);\n"
-    "#endif\n"
-    "  return 0;\n"
-    "}\n"
-    "/* A voice push over a voices record whose other fields must come through untouched. */\n"
-    "static uint64_t vs_rec[131], vs_ref[131];\n"
-    "static void vs_seed(uint64_t active,uint64_t pending) {\n"
-    "  for (int i=2;i<131;i++) vs_rec[i]=rnd();\n"
-    "  vs_rec[0]=active; vs_rec[1]=pending; memcpy(vs_ref,vs_rec,sizeof vs_rec);\n"
-    "}\n"
-    "static int64_t vs_step(uint64_t st[6],int64_t vc,int64_t rc) {\n"
-    "  return adsp_s_clap_voice_step((uint8_t*)st,48,(uint8_t*)vs_rec,sizeof vs_rec,vc,rc);\n"
-    "}\n"
-    "static int vs_same(uint64_t active,uint64_t pending) {\n"
-    "  return vs_rec[0]==active && vs_rec[1]==pending && !memcmp(vs_rec+2,vs_ref+2,sizeof vs_rec-16);\n"
-    "}\n"
-    "static int drain_case(uint64_t pending,uint64_t active,uint32_t ring,uint32_t nm[7],int fail_at) {\n"
-    "  /* The C loop the adapter used before the leaves, with a push that refuses at one chosen index. */\n"
-    "  uint64_t rp=pending, ra=active; uint32_t pushed[64]; int np=0;\n"
-    "  uint32_t budget=ring>16?16:ring, max_v=nm[0]>64?64:nm[0], drained=0;\n"
-    "  for (uint64_t scan=pending; scan && drained<budget;) {\n"
-    "    uint32_t v=(uint32_t)__builtin_ctzll(scan); scan&=scan-1;\n"
-    "    if (v>=max_v) { rp&=~(1ull<<v); continue; }\n"
-    "    pushed[np]=v;\n"
-    "    if (np++==fail_at) break;\n"
-    "    rp&=~(1ull<<v); ra&=~(1ull<<v); drained++;\n"
-    "  }\n"
-    "  uint64_t st[6]={2,pending,0,0,0,ring}; int rc=0, n=0; int64_t g;\n"
-    "  vs_seed(active,pending);\n"
-    "  while ((g=vs_step(st,nm[0],rc))!=0) {\n"
-    "    CHK(n<np && (uint64_t)g==1ull<<pushed[n]);\n"
-    "    rc=(n==fail_at)?((n&1)?-2:-3):0; n++;\n"
-    "  }\n"
-    "  CHK(n==np && vs_same(ra,rp));\n"
-    "  return 0;\n"
-    "}\n"
-    "static int drains(void) {\n"
-    "  uint32_t nm[7];\n"
-    "  /* Budget, refusal and voices past the map, in the combinations that change the masks. */\n"
-    "  uint64_t masks[]={0,1,~0ull,0xFFFFFFFFull,1ull<<63,(1ull<<16)-1,((1ull<<16)-1)|(1ull<<40),((1ull<<17)-1)|(1ull<<40),\n"
-    "                    0x8000000000000001ull,0xAAAAAAAAAAAAAAAull,0x5555555555555555ull};\n"
-    "  for (unsigned i=0;i<11;i++) for (int ring=0;ring<5;ring++) for (int f=-1;f<4;f++) for (int m=0;m<5;m++) {\n"
-    "    mk_nm(nm,(uint32_t[]){0,1,16,64,65}[m],0xFFFFFFF0u,3,2,1);\n"
-    "    if (drain_case(masks[i],~masks[(i+3)%11],(uint32_t[]){0,1,15,16,4096}[ring],nm,f)) return 1;\n"
-    "  }\n"
-    "  for (int i=0;i<500;i++) {\n"
-    "    mk_nm(nm,(uint32_t)(rnd()%80),(uint32_t)rnd(),(uint32_t)(rnd()%8),(uint32_t)(rnd()%8),1);\n"
-    "    if (drain_case(rnd(),rnd(),(uint32_t)(rnd()%40),nm,(int)(rnd()%20)-1)) return 1;\n"
-    "    for (uint32_t v=0;v<70;v++)\n"
-    "      CHK(adsp_s_clap_gate_id((const uint8_t*)nm,28,v)==((v>=64||v>=nm[0])?-1:(int64_t)(uint32_t)(nm[1]+v*nm[2]+nm[3])));\n"
-    "  }\n"
-    "  CHK(adsp_s_clap_gate_id((const uint8_t*)nm,27,0)==-1);\n"
-    "  return 0;\n"
-    "}\n"
-    "/* Settle one push the way the adapter's C did: volume never touches a mask. */\n"
-    "static void settle(uint64_t *a,uint64_t *p,uint64_t m,int vel,int rc) {\n"
-    "  if (vel) return;\n"
-    "  if (rc==0) { *a&=~m; *p&=~m; } else *p|=m;\n"
-    "}\n"
-    "static int dispatch(void) {\n"
-    "  const int rcs[]={0,-1,-2,-3,-4,7,0,-2};\n"
-    "  for (int i=0;i<900;i++) {\n"
-    "    uint64_t a=rnd(), p=rnd(), seq[160]; int answer[160], n=0, vel=i&1;\n"
-    "    int64_t vc=i%5?1+(int64_t)(rnd()%64):64;\n"
-    "    uint64_t todo=(i%7?rnd():~0ull)&(vc==64?~0ull:(1ull<<vc)-1), ra=a, rp=p;\n"
-    "    for (int k=0;k<160;k++) answer[k]=i%11==0?-2:rcs[rnd()%8];\n"
-    "    /* The original dispatch: groups of four, and singles only after a refused group. */\n"
-    "    for (uint64_t rem=todo;rem;) {\n"
-    "      uint64_t g=0; int cnt=0;\n"
-    "      for (;rem && cnt<4;cnt++) { g|=rem&-rem; rem&=rem-1; }\n"
-    "      int rc=answer[n]; seq[n++]=g;\n"
-    "      if (rc!=-2 || cnt<2) { settle(&ra,&rp,g,vel,rc); continue; }\n"
-    "      for (;g;g&=g-1) { rc=answer[n]; seq[n++]=g&-g; settle(&ra,&rp,g&-g,vel,rc); }\n"
-    "    }\n"
-    "    uint64_t st[6]={(uint64_t)vel,todo,0,0,0,(uint64_t)(i%3)};\n"
-    "    vs_seed(a,p);\n"
-    "    for (int k=0;k<n;k++) CHK((uint64_t)vs_step(st,vc,k?answer[k-1]:-3)==seq[k]);\n"
-    "    CHK(vs_step(st,vc,n?answer[n-1]:0)==0 && vs_same(ra,rp));\n"
-    "    uint64_t m=i%9?rnd()&rnd():0; int64_t np=rnd()%70, want=-1;\n"
-    "    for (int64_t v=0;v<64 && v<np;v++) if (m>>v&1) { want=v; break; }\n"
-    "    CHK(adsp_s_clap_slot_next((int64_t)m,np)==want);\n"
-    "  }\n"
-    "  CHK(adsp_s_clap_slot_next(0,70)==-1 && adsp_s_clap_slot_next(1ll<<10,10)==-1);\n"
-    "  CHK(adsp_s_clap_slot_next((1ll<<10)|(1ll<<40),64)==10 && adsp_s_clap_slot_next(INT64_MIN,64)==63);\n"
-    "  return 0;\n"
-    "}\n"
-    "static int prefix(void) {\n"
-    "  for (int i=0;i<400;i++) {\n"
-    "    int64_t n=i%13==0?300:(int64_t)(rnd()%280), lim=n>256?256:n;\n"
-    "    uint32_t frames=1+(uint32_t)(rnd()%100000), chunk=1+frames/(1+(uint32_t)(rnd()%100));\n"
-    "    uint32_t times[256], raw[256]; uint64_t q[256];\n"
-    "    int64_t due=-1;\n"
-    "    for (int64_t k=0;k<lim;k++) {\n"
-    "      raw[k]=k%3==0?(uint32_t)rnd():(uint32_t)(rnd()%(frames+20));\n"
-    "      uint32_t want=k%17==0?UINT32_MAX:(raw[k]>=frames?frames-1:raw[k]);\n"
-    "      int64_t step=adsp_s_clap_first_event(k%17==0?-1:(int64_t)raw[k],frames,chunk);\n"
-    "      CHK((uint32_t)step==want && ((step>>32)==1)==(want<chunk));\n"
-    "      times[k]=(uint32_t)step;\n"
-    "    }\n"
-    "    /* The original loop visits every unfinished index in each chunk in host order. */\n"
-    "    for (uint32_t off=chunk;off<frames;) {\n"
-    "      uint32_t end=frames-off<chunk?frames:off+chunk;\n"
-    "      due=adsp_s_clap_chunk_due((const uint8_t*)times,sizeof(times),(uint8_t*)q,sizeof(q),n,chunk,due,end);\n"
-    "      unsigned j=(uint16_t)due, stop=(uint16_t)(due>>16);\n"
-    "      for (int64_t k=0;k<lim;k++) {\n"
-    "        if (k%17==0) continue;\n"
-    "        uint32_t time=raw[k]>=frames?frames-1:raw[k];\n"
-    "        if (time>=off && time<end) CHK(j<stop && (uint8_t)q[j++]==k && times[k]==time);\n"
-    "      }\n"
-    "      CHK(j==stop);\n"
-    "      off=end;\n"
-    "    }\n"
-    "  }\n"
-    "  /* Index 63 still needs work in word zero, words one and two have run,\n"
-    "     and the last index in word three must also be found. */\n"
-    "  uint32_t times[257]={0}; uint64_t q[257]={0};\n"
-    "  const uint64_t done[4]={(1ull<<63)-1,~0ull,~0ull,(1ull<<63)-1};\n"
-    "  for (unsigned k=0;k<256;k++) if (!(done[k>>6]&(1ull<<(k&63)))) times[k]=60+(k>>7);\n"
-    "  times[256]=62;\n"
-    "  int64_t due=adsp_s_clap_chunk_due((const uint8_t*)times,sizeof(times),(uint8_t*)q,sizeof(q),300,50,-1,100);\n"
-    "  CHK((uint16_t)(due>>16)==2 && (uint8_t)q[0]==63 && (uint8_t)q[1]==255);\n"
-    "  /* An oversized count still cannot read or write slot 256, even with space for it. */\n"
-    "  CHK(q[2]==0 && q[256]==0);\n"
-    "  CHK(adsp_s_clap_chunk_due((const uint8_t*)times,1023,(uint8_t*)q,sizeof(q),256,50,-1,100)==0);\n"
-    "  CHK(adsp_s_clap_chunk_due((const uint8_t*)times,sizeof(times),(uint8_t*)q,2047,256,50,-1,100)==0);\n"
-    "  CHK(adsp_s_clap_chunk_due((const uint8_t*)times,sizeof(times),(uint8_t*)q,sizeof(q),-1,50,-1,100)==0);\n"
-    "  CHK(adsp_s_clap_first_event(-1,100,50)==-1);\n"
-    "  CHK(adsp_s_clap_first_event(0,0,50)==-1);\n"
-    "  CHK(adsp_s_clap_first_event(50,100,50)==50);\n"
-    "  CHK(adsp_s_clap_first_event(49,100,50)==((1ll<<32)|49));\n"
-    "  CHK(adsp_s_clap_first_event(0x80000000u,0x80000005u,0x80000000u)==0x80000000u);\n"
-    "  CHK(adsp_s_clap_first_event(0x80000005u,0xffffffffu,0x80000006u)==((1ll<<32)|0x80000005u));\n"
-    "  CHK(adsp_s_clap_first_event(0xffffffffu,0x80000006u,0x80000000u)==0x80000005u);\n"
-    "  times[0]=0x80000005u; times[1]=0x80000000u; times[2]=UINT32_MAX;\n"
-    "  due=adsp_s_clap_chunk_due((const uint8_t*)times,sizeof(times),(uint8_t*)q,sizeof(q),3,0x80000000u,-1,0x80000006u);\n"
-    "  CHK((uint16_t)(due>>16)==2 && (uint8_t)q[0]==0 && (uint8_t)q[1]==1);\n"
-    "  /* Sparse chunks use the full chunk number and leave the cursor alone until due. */\n"
-    "  due=adsp_s_clap_chunk_due((const uint8_t*)times,sizeof(times),(uint8_t*)q,sizeof(q),3,1,-1,2);\n"
-    "  CHK((uint16_t)(due>>16)==0);\n"
-    "  due=adsp_s_clap_chunk_due((const uint8_t*)times,sizeof(times),(uint8_t*)q,sizeof(q),3,1,due,0x80000001u);\n"
-    "  CHK((uint16_t)(due>>16)==1 && (uint8_t)q[0]==1);\n"
-    "  return 0;\n"
-    "}\n"
-    "static int guards(void) {\n"
-    "  uint32_t nm[7]; mk_nm(nm,64,1000,10,2,1);\n"
-    "  /* Short slices refuse before they read, with the caller's words left alone. */\n"
-    "  static uint64_t vs[131]; vs[0]=5; vs[1]=9;\n"
-    "  uint64_t st[6]={2,1,0,0,0,16};\n"
-    "  CHK(adsp_s_clap_voice_step((uint8_t*)st,47,(uint8_t*)vs,1048,64,0)==0 && st[1]==1 && st[2]==0);\n"
-    "  CHK(adsp_s_clap_voice_step((uint8_t*)st,48,(uint8_t*)vs,1047,64,0)==0 && st[1]==1 && st[2]==0);\n"
-    "  CHK(vs[0]==5 && vs[1]==9);\n"
-    "  CHK(adsp_s_clap_ev_action(2,(const uint8_t*)nm,27)==0);\n"
-    "  CHK(adsp_s_clap_suffix_plan(5000,(const uint8_t*)nm,27)==0);\n"
-    "  CHK(adsp_s_clap_gate_id((const uint8_t*)nm,28,-1)==-1);\n"
-    "  CHK(adsp_s_clap_gate_id((const uint8_t*)nm,28,64)==-1);\n"
-    "  /* The drain settles voice 63, and a landed count that arrives at the largest signed value\n"
-    "     still ends the drain instead of wrapping into a fresh budget. */\n"
-    "  uint64_t d[6]={2,0,1ull<<63,0,0,16}; vs[0]=vs[1]=1ull<<63;\n"
-    "  CHK(adsp_s_clap_voice_step((uint8_t*)d,48,(uint8_t*)vs,1048,64,0)==0 && vs[0]==0 && vs[1]==0 && d[4]==1);\n"
-    "  uint64_t h[6]={2,2,1,0,(uint64_t)INT64_MAX,16}; vs[0]=vs[1]=3;\n"
-    "  CHK(adsp_s_clap_voice_step((uint8_t*)h,48,(uint8_t*)vs,1048,64,0)==0 && vs[0]==2 && vs[1]==2);\n"
-    "  return 0;\n"
-    "}\n"
-    "static int actions(void) {\n"
-    "  for (int i=0;i<500;i++) {\n"
-    "    uint32_t nm[7]; mk_nm(nm,(uint32_t)(rnd()%70),0,1,0,(i%3)?1:0xFFFFFFFFu);\n"
-    "    int64_t kind=(int64_t)(rnd()%9)-2, nl=(i%11==0)?0:28;\n"
-    "    int64_t want=0;\n"
-    "    if (kind==1) want=1;\n"
-    "    else if (nl==28 && nm[0]) want=kind==2?2:(kind==3?3:(kind==4&&nm[5]!=0xFFFFFFFFu?4:0));\n"
-    "    CHK(adsp_s_clap_ev_action(kind,(const uint8_t*)nm,nl)==want);\n"
-    "    uint32_t n=bounds[rnd()%28];\n"
-    "    int64_t plan=(n<=256||nl<28||!nm[0])?0:((n>2048?2048:n)|(n>2048?1ll<<32:0));\n"
-    "    CHK(adsp_s_clap_suffix_plan(n,(const uint8_t*)nm,nl)==plan);\n"
-    "  }\n"
-    "  return 0;\n"
-    "}\n"
-    "int main(void) {\n"
-    "  if (scalars()||drains()||dispatch()||prefix()||guards()||actions()) return 1;\n"
-    "  printf(\"cases=%ld\\n\",cases);\n"
-    "  return cases>=2000?0:2;\n"
-    "}\n"))
-
-;; Compile both architectures, run the harness on the object and on the header copies, then the faults.
+;; Compile both architectures, run the driver on the object and on the header copies, then the faults.
 (def- run-in ((root str) (dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src-p (sh/path-join root "ext/audio_rt/clap/adsp_clap_leaf_s.aln"))
+         (inc (sh/path-join root "ext/audio_rt"))
          (host (sh/path-join dir "clap_host.o")) (x64 (sh/path-join dir "clap_x64.o"))
-         (a64 (sh/path-join dir "clap_a64.o")) (nm (find-tool "nm")))
-    (write-file (sh/path-join dir "harness.c") (harness))
-    (if (and (compile-leaf root src-p host tgt (sh/path-join dir "adsp_clap_leaf_s.h"))
+         (a64 (sh/path-join dir "clap_a64.o")) (win (sh/path-join dir "clap_win32.o"))
+         (nm (find-tool "nm")) (names (header-names cc root)))
+    (if (and (not (null names))
+             (compile-leaf root src-p host tgt (sh/path-join dir "adsp_clap_leaf_s.h"))
              (compile-leaf root src-p x64 "x86-64-linux" "")
              (compile-leaf root src-p a64 "aarch64-linux" "")
              (no-und nm x64) (no-und nm a64)
-             (build-harness cc (sh/path-join root "ext/audio_rt") dir host (sh/path-join dir "harness"))
-             (build-harness cc (sh/path-join root "ext/audio_rt") dir "" (sh/path-join dir "harness_win32")))
-      (let ((r1 (run-harness (sh/path-join dir "harness")))
-            (r2 (run-harness (sh/path-join dir "harness_win32"))))
+             (compile-plugin-leaf root dir tgt)
+             (compile-driver root dir tgt)
+             (header-ok cc inc dir)
+             (compile-copies cc inc win)
+             (link-driver cc dir host nil (sh/path-join dir "driver"))
+             (link-driver cc dir win t (sh/path-join dir "driver_win32")))
+      (let ((r1 (run-driver (sh/path-join dir "driver") names))
+            (r2 (run-driver (sh/path-join dir "driver_win32") names)))
         (if (and (fx= r1 0) (fx= r2 0))
-          (let* ((leaf-killed (run-mutants root dir cc tgt (read-file src-p) (mutants) 0))
-                 (win-killed (if (fx>= leaf-killed 0) (run-win-mutant root dir cc tgt) -1))
+          (let* ((leaf-ms (mutants)) (win-ms (win-mutants))
+                 (leaf-killed (run-mutants root dir cc tgt names (read-file src-p) leaf-ms 0))
+                 (win-killed (if (fx>= leaf-killed 0) (check-win-mutants root dir cc tgt names win-ms) -1))
                  (killed (if (fx>= win-killed 0) (fx+ leaf-killed win-killed) -1)))
-            (if (fx= killed (fx+ (len (mutants)) 1))
+            (if (fx= killed (fx+ (len leaf-ms) (len win-ms)))
               (progn (print (cat "[PASS] clap_leaf_s_test (x86-64 + AArch64 --verify-ir, 0 UND, object and _WIN32 parity, "
                                  (str killed) " planted faults killed)")) 0)
               1))

@@ -1,0 +1,453 @@
+;;; tests/audio_rt/bridges/clap_leaf_s_driver.aln -- calls the real CLAP leaf symbols and compares each
+;;; answer with the adapter's original C loops, rewritten here as references. `clap_leaf_s_test.aln`
+;;; links it twice: against the Typed Alien-S object, and against the `_WIN32` copies compiled straight
+;;; from the public header. Both export the same names, so both run every case.
+;;; Usage: `<bin> AUDIO_PORTS NOTE_PORTS PARAMS STATE`, the four extension names the header defines.
+;;; Prints `cases=N` and exits 0, or names the failed check on stderr and exits 1.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-exit "exit" ((rc i32)) -> void)
+(extern-c cap-u32 "adsp_s_clap_cap_u32" ((n i64) (cap i64)) -> i64)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c param-bytes "adsp_s_clap_param_bytes" ((has i64) (count i64)) -> i64)
+(extern-c activate-ok "adsp_s_clap_activate_ok" ((ci i64) (co i64) (frames i64)) -> i64)
+(extern-c scratch-floats "adsp_s_clap_scratch_floats" ((channels i64) (frames i64)) -> u64)
+(extern-c port-type "adsp_s_clap_port_type" ((ch i64)) -> i64)
+(extern-c f64-finite "adsp_s_clap_f64_finite" ((bits u64)) -> i64)
+(extern-c stream-next "adsp_s_clap_stream_next" ((off i64) (size i64) (n i64)) -> i64)
+(extern-c ext-id "adsp_s_clap_ext_id" ((id c-ptr)) -> i64)
+(extern-c gate-id "adsp_s_clap_gate_id" ((nm c-ptr) (nl i64) (v i64)) -> i64)
+(extern-c voice-step "adsp_s_clap_voice_step" ((st c-ptr) (sl i64) (vs c-ptr) (vl i64) (vc i64) (rc i64)) -> u64)
+(extern-c slot-next "adsp_s_clap_slot_next" ((mask u64) (np i64)) -> i64)
+(extern-c first-event "adsp_s_clap_first_event" ((time i64) (frames i64) (chunk i64)) -> i64)
+(extern-c chunk-due "adsp_s_clap_chunk_due"
+  ((times c-ptr) (tl i64) (queue c-ptr) (ql i64) (n i64) (chunk i64) (prev i64) (end i64)) -> i64)
+(extern-c ev-action "adsp_s_clap_ev_action" ((kind i64) (nm c-ptr) (nl i64)) -> i64)
+(extern-c suffix-plan "adsp_s_clap_suffix_plan" ((n i64) (nm c-ptr) (nl i64)) -> i64)
+(extern-c midi-pitch "adsp_s_plg_midi_pitch" ((hz f64) (rate i64) (norm i64)) -> f64)
+
+;; One block holds the case count at 0 and the generator at 8, then the memory each leaf sees.
+(def- nm-p ((g int)) -> int (+ g 16))
+(def- st-p ((g int)) -> int (+ g 64))
+(def- text-p ((g int)) -> int (+ g 448))
+(def- times-p ((g int)) -> int (+ g 512))
+(def- raw-p ((g int)) -> int (+ g 1600))
+(def- queue-p ((g int)) -> int (+ g 2640))
+(def- voices-p ((g int)) -> int (+ g 4800))
+(def- fresh-p ((g int)) -> int (+ g 5856))
+
+;; Values with bit 63 or every bit set, and the "no parameter" id.
+(def- all64 () -> int 18446744073709551615)
+(def- max-i64 () -> int 9223372036854775807)
+(def- none32 () -> i64 4294967295)
+
+;; Count one case, and stop the whole run at the first disagreement.
+(def- chk ((g int) (ok bool) (what str)) -> i64 (!io !ffi)
+  (let ((n (+ (ffi-read-u64 g 0) 1)))
+    (ffi-write-u64 g 0 n)
+    (if ok 0 (progn (print-err (cat "FAIL " what " case " (str n))) (c-exit 1) 1))))
+
+;; The next xorshift64 word. The seed never changes, so every run sees the same inputs.
+(def- rnd ((g int)) -> int !ffi
+  (let* ((x (ffi-read-u64 g 8))
+         (a (u64-xor x (u64-shl x 13)))
+         (b (u64-xor a (u64-shr a 7)))
+         (c (u64-xor b (u64-shl b 17))))
+    (ffi-write-u64 g 8 c)
+    c))
+
+;; The next word reduced below n, and the next word cut to 32 bits.
+(def- below ((g int) (n i64)) -> i64 !ffi (mod (rnd g) n))
+(def- rnd32 ((g int)) -> i64 !ffi (below g 4294967296))
+
+;; Word access by index. Stores take the full unsigned range.
+(def- put32 ((p int) (i i64) (v i64)) -> i64 !ffi (progn (ffi-atomic-store-rel-u32! p (fx* i 4) v) 0))
+(def- get32 ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+(def- get64 ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* i 8)))
+(def- put64s ((p int) (vs (list int))) -> i64 !ffi
+  (if (null vs) 0 (progn (ffi-write-u64 p 0 (car vs)) (put64s (+ p 8) (cdr vs)))))
+
+;; Mask arithmetic on full 64-bit words.
+(def- bit ((v i64)) -> int (u64-shl 1 v))
+(def- has-bit ((m int) (v i64)) -> bool (= (u64-and (u64-shr m v) 1) 1))
+(def- drop-bits ((m int) (bits int)) -> int (u64-and m (u64-xor bits (all64))))
+
+;; Fill the 28-byte note map: voices, base id, stride, gate offset, pitch offset 0, velocity offset, unit 1.
+(def- note-map! ((g int) (voices i64) (base i64) (stride i64) (gate i64) (vel i64)) -> i64 !ffi
+  (let ((p (nm-p g)))
+    (put32 p 0 voices) (put32 p 1 base) (put32 p 2 stride) (put32 p 3 gate)
+    (put32 p 4 0) (put32 p 5 vel) (put32 p 6 1)))
+
+;; Counts at and around every ceiling the adapter uses, and at both ends of uint32_t.
+(def- bounds () -> (vec i64)
+  (vec 0 1 2 3 15 16 17 31 32 33 63 64 65 127 128 255 256 257 512 2047 2048 2049 4096 65535
+       2147483647 2147483648 4294967294 4294967295))
+
+;; Every pair of boundary counts through the scalar rules, with the first eight as a second operand.
+(def- scalar-pairs ((g int) (bs (vec i64)) (i i64) (j i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx= i 28) 0)
+    ((fx= j 28) (scalar-pairs g bs (fx+ i 1) 0))
+    (t (let ((a (at bs i)) (b (at bs j)) (c (at bs (fxmod (fx+ i j) 28))))
+         (chk g (fx= (cap-u32 a b) (if (fx< a b) a b)) "cap")
+         (if (fx< j 8)
+           (progn
+             (let ((has (fxand j 1)) (ch (fxand a 1023)) (frames (fxand b 65535)))
+               (chk g (and (fx= (param-bytes has a) (if (fx= has 0) 0 (fx* (if (fx> a 64) 64 a) 40)))
+                           (fx= (activate-ok a b c) (if (and (fx<= a 32) (fx<= b 32) (not (fx= c 0))) 1 0))
+                           (= (scratch-floats ch frames) (fx* ch frames))) "parameter bytes, activation and scratch"))
+             (chk g (fx= (port-type a) (if (or (fx= a 1) (fx= a 2)) a 0)) "port type")))
+         (scalar-pairs g bs i (fx+ j 1))))))
+
+;; Edge bit patterns, then random ones, judged by arithmetic: x - x is zero only when x is finite.
+;; Each round also moves a stream by a random report, including negative, zero and oversized ones.
+(def- floats-and-streams ((g int) (edges (vec int)) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 400)
+    0
+    (let ((x (if (fx< i (len edges)) (at edges i) (rnd g))))
+      (ffi-write-u64 (st-p g) 0 x)
+      (let ((d (ffi-read-f64 (st-p g) 0)))
+        (chk g (fx= (f64-finite x) (if (f64= (f64- d d) 0.0) 1 0)) "finite"))
+      (let* ((off (below g 900)) (size (fx+ off (below g 900))) (n (fx- (below g 1800) 100)))
+        (chk g (fx= (stream-next off size n) (if (or (fx<= n 0) (fx> n (fx- size off))) -1 (fx+ off n))) "stream"))
+      (floats-and-streams g edges (fx+ i 1)))))
+
+;; The id of a host string, written with its NUL into memory the leaf may read past the text.
+(def- id-of ((g int) (name str)) -> i64 !ffi
+  (let ((p (text-p g)))
+    (ffi-write-bytes p 32 name)
+    (ffi-write-u8 p (len name) 0)
+    (ext-id p)))
+
+;; Near misses of each name in case, spacing and length must stay unknown. The header's own spellings
+;; arrive from the command line, so a renamed extension fails here.
+(def- names ((g int) (header (list str))) -> i64 (!io !ffi)
+  (chk g (fx= (ext-id 0) 0) "null id")
+  (name-list g (list "" "CLAP.STATE" "clap.stateX" "clap.stat" "clap.params " " clap.params" "clap.audio-port" "x") 0)
+  (name-list g (list "clap.audio-ports") 1)
+  (name-list g (list "clap.note-ports") 2)
+  (name-list g (list "clap.params") 3)
+  (name-list g (list "clap.state") 4)
+  (let ((p (text-p g)))
+    (ffi-write-bytes p 32 "clap.note-ports")
+    (ffi-write-u8 p 15 0) (ffi-write-u8 p 16 120) (ffi-write-u8 p 17 0)
+    (chk g (fx= (ext-id p) 2) "id stops at NUL"))
+  (header-names g header 1))
+
+;; Each listed name has the same id.
+(def- name-list ((g int) (xs (list str)) (want i64)) -> i64 (!io !ffi)
+  (if (null xs) 0 (progn (chk g (fx= (id-of g (car xs)) want) "extension name") (name-list g (cdr xs) want))))
+
+;; The header's names count up from 1 in the order the leaf documents.
+(def- header-names ((g int) (xs (list str)) (want i64)) -> i64 (!io !ffi)
+  (if (null xs) 0 (progn (chk g (fx= (id-of g (car xs)) want) "header name") (header-names g (cdr xs) (fx+ want 1)))))
+
+;; Normalized pitch divides by the rate, and the other forms hand the hertz back.
+(def- pitches ((g int) (hzs (list f64)) (rates (list i64))) -> i64 (!io !ffi)
+  (cond
+    ((null hzs)
+     (chk g (and (f64= (midi-pitch 440.0 0 1) 440.0) (f64= (midi-pitch 440.0 -48000 1) 440.0)) "pitch without a rate"))
+    ((null rates) (pitches g (cdr hzs) (list 8000 44100 48000 192000 384000)))
+    (t (let* ((hz (car hzs)) (rate (car rates)) (r (f64 rate)))
+         (chk g (f64= (midi-pitch hz rate 1) (f64/ hz r)) "pitch")
+         (chk g (not (f64= (midi-pitch hz rate 1) (f64* hz r))) "pitch direction")
+         (chk g (f64= (midi-pitch hz rate 0) hz) "pitch in hertz")
+         (pitches g hzs (cdr rates))))))
+
+;; Scratch sizing uses the full 64-bit product of masked 32-bit counts.
+;; A host stream that makes no progress fails.
+(def- scalars ((g int) (header (list str))) -> i64 (!io !ffi)
+  (scalar-pairs g (bounds) 0 0)
+  (floats-and-streams g (vec 0 9223372036854775808 4607182418800017408 9218868437227405311 9218868437227405312
+                             18442240474082181120 9221120237041090560 9218868437227405313 1 4503599627370496
+                             13860096748532072448) 0)
+  (chk g (fx= (stream-next 0 0 1) -1) "stream full")
+  (chk g (fx= (stream-next 5 4 1) -1) "stream past the end")
+  (chk g (fx= (stream-next -1 4 1) -1) "stream before the start")
+  (names g header)
+  (chk g (and (= (scratch-floats 32 4294967295) 137438953440)
+              (= (scratch-floats 4294967295 4294967295) 18446744065119617025)) "scratch product")
+  (chk g (= (scratch-floats 4294967298 8589934595) 6) "scratch masks")
+  (chk g (= (scratch-floats 4294967296 7) 0) "scratch masked channels")
+  (chk g (and (fx= (activate-ok 32 32 1) 1) (fx= (activate-ok 0 32 4096) 1)) "activation limits")
+  (chk g (and (fx= (activate-ok 32 33 1) 0) (fx= (activate-ok 33 32 1) 0)) "activation past limits")
+  (chk g (and (fx= (activate-ok 0 32 0) 0) (fx= (port-type 32) 0)) "activation without frames")
+  (chk g (and (fx= (stream-next 0 10 0) -1) (fx= (stream-next 5 10 0) -1)) "stream stuck")
+  (chk g (and (fx= (stream-next 10 10 0) -1) (fx= (stream-next 0 10 -1) -1)) "stream error")
+  (pitches g (list 8.175798915643707 110.0 440.0 4186.009044809578 12543.853951415975) (list 8000 44100 48000 192000 384000)))
+
+;; The two records sit inside the driver's allocation, with space for adjacent guard words.
+(def- voice-guard () -> int 12297829382473034410)
+
+;; Seed the masks and the guards before calling the leaf.
+(def- seed-voices ((g int) (act int) (pend int)) -> i64 !ffi
+  (let ((st (st-p g)) (vs (voices-p g)) (guard (voice-guard)))
+    (ffi-write-u64 (- st 8) 0 guard)
+    (ffi-write-u64 st 48 guard)
+    (ffi-memcpy vs (fresh-p g) 1048)
+    (ffi-write-u64 vs 1048 guard)
+    (put64s vs (list act pend))))
+
+;; One step of the push at `st-p`, and whether the record holds these masks and nothing else moved.
+(def- step ((g int) (vc i64) (rc i64)) -> int !ffi (voice-step (st-p g) 48 (voices-p g) 1048 vc rc))
+(def- masks? ((g int) (act int) (pend int)) -> bool !ffi
+  (let ((st (st-p g)) (vs (voices-p g)) (guard (voice-guard)))
+    (and (= (ffi-read-u64 (- st 8) 0) guard) (= (ffi-read-u64 st 48) guard)
+         (= (ffi-read-u64 vs 1048) guard)
+         (= (get64 vs 0) act) (= (get64 vs 1) pend) (fx= (c-memcmp (+ vs 16) (+ (fresh-p g) 16) 1032) 0))))
+
+;; The adapter's old drain, one leaf step per push: visit pending voices in order, drop those past the map,
+;; and push gates until the budget runs out or the push at index `refuse` fails. `rc` answers the last push.
+(def- ref-drain ((g int) (scan int) (v i64) (vc i64) (left i64) (n i64) (refuse i64) (rc i64) (pend int) (act int))
+  -> i64 (!io !ffi)
+  (cond
+    ((or (fx= v 64) (fx= left 0) (not (fx= rc 0)))
+     (progn (chk g (= (step g vc rc) 0) "drain end") (chk g (masks? g act pend) "drain masks")))
+    ((not (has-bit scan v)) (ref-drain g scan (fx+ v 1) vc left n refuse rc pend act))
+    ((fx>= v vc) (ref-drain g scan (fx+ v 1) vc left n refuse rc (drop-bits pend (bit v)) act))
+    (t (progn
+         (chk g (= (step g vc rc) (bit v)) "drain push")
+         (if (fx= n refuse)
+           (ref-drain g scan (fx+ v 1) vc left n refuse (if (fx= (fxand n 1) 1) -2 -3) pend act)
+           (ref-drain g scan (fx+ v 1) vc (fx- left 1) (fx+ n 1) refuse 0 (drop-bits pend (bit v)) (drop-bits act (bit v))))))))
+
+;; One drain against the reference.
+(def- drain-case ((g int) (pend int) (act int) (voices i64) (ring i64) (refuse i64)) -> i64 (!io !ffi)
+  (seed-voices g act pend)
+  (put64s (st-p g) (list 2 pend 0 0 0 ring))
+  (ref-drain g pend 0 voices (if (fx> ring 16) 16 ring) 0 refuse 0 pend act))
+
+;; Budget, refusal and voices past the map, in the combinations that change the masks.
+(def- drain-grid ((g int) (ms (vec int)) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 1375)
+    0
+    (let ((m (fx/ i 125)))
+      (drain-case g (at ms m) (drop-bits (all64) (at ms (fxmod (fx+ m 3) 11))) (at (vec 0 1 16 64 65) (fxmod (fx/ i 25) 5))
+                  (at (vec 0 1 15 16 4096) (fxmod (fx/ i 5) 5)) (fx- (fxmod i 5) 1))
+      (drain-grid g ms (fx+ i 1)))))
+
+;; Every gate id of one map, with 32-bit wraparound, and none past its voices or past 64.
+(def- gate-ids ((g int) (voices i64) (base i64) (stride i64) (gate i64) (v i64)) -> i64 (!io !ffi)
+  (if (fx= v 70)
+    0
+    (progn
+      (chk g (fx= (gate-id (nm-p g) 28 v)
+                  (if (or (fx>= v 64) (fx>= v voices)) -1 (fxand (fx+ base (fx+ (fx* v stride) gate)) 4294967295))) "gate id")
+      (gate-ids g voices base stride gate (fx+ v 1)))))
+
+;; Random masks and maps.
+(def- drain-random ((g int) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 500)
+    0
+    (let* ((voices (below g 80)) (base (rnd32 g)) (stride (below g 8)) (gate (below g 8))
+           (pend (rnd g)) (act (rnd g)) (ring (below g 40)) (refuse (fx- (below g 20) 1)))
+      (drain-case g pend act voices ring refuse)
+      (note-map! g voices base stride gate 1)
+      (gate-ids g voices base stride gate 0)
+      (drain-random g (fx+ i 1)))))
+
+;; Every drain case.
+(def- drains ((g int)) -> i64 (!io !ffi)
+  (drain-grid g (vec 0 1 18446744073709551615 4294967295 9223372036854775808 65535 1099511693311 1099511758847
+                     9223372036854775809 12297829382473034410 6148914691236517205) 0)
+  (drain-random g 0)
+  (chk g (fx= (gate-id (nm-p g) 27 0) -1) "gate id without a map"))
+
+;; The mask a push leaves behind: landed note-offs leave it, refused ones join pending, volume does nothing.
+(def- settle ((m int) (bits int) (pend? bool) (vel i64) (rc i64)) -> int
+  (cond ((fx= vel 1) m) ((fx= rc 0) (drop-bits m bits)) (pend? (u64-or m bits)) (t m)))
+
+;; What is left of a mask once its `n` lowest voices are gone.
+(def- drop-low ((m int) (n i64)) -> int
+  (if (or (fx= n 0) (= m 0)) m (drop-low (u64-and m (- m 1)) (fx- n 1))))
+
+;; The original dispatch, one leaf step per push: groups of `size` from `todo`, and singles only after a group
+;; refused with -2. `rc` answers the last push. Returns the final answer and both masks.
+(def- ref-push ((g int) (todo int) (size i64) (vc i64) (vel i64) (stuck bool) (rc i64) (act int) (pend int))
+  -> (tuple i64 int int) (!io !ffi)
+  (if (= todo 0)
+    (vec rc act pend)
+    (let* ((left (drop-low todo size)) (bits (u64-xor todo left)))
+      (chk g (= (step g vc rc) bits) "push group")
+      (let ((answer (if stuck -2 (at (vec 0 -1 -2 -3 -4 7 0 -2) (below g 8)))))
+        (if (and (fx= answer -2) (not (= (drop-low bits 1) 0)))
+          (let ((r (ref-push g bits 1 vc vel stuck answer act pend)))
+            (ref-push g left size vc vel stuck (at r 0) (at r 1) (at r 2)))
+          (ref-push g left size vc vel stuck answer (settle act bits nil vel answer) (settle pend bits t vel answer)))))))
+
+;; The lowest set bit below np, from voice v on.
+(def- ref-slot ((m int) (v i64) (np i64)) -> i64
+  (cond ((or (fx= v 64) (fx>= v np)) -1) ((has-bit m v) v) (t (ref-slot m (fx+ v 1) np))))
+
+;; Random note-offs and volume changes through groups and singles, then the dirty-slot scan. The first
+;; call's `rc` answers nothing, so it arrives as a refusal the leaf must ignore.
+(def- dispatch ((g int) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 900)
+    0
+    (let* ((act (rnd g)) (pend (rnd g)) (vel (fxand i 1)) (vc (if (fx= (fxmod i 5) 0) 64 (fx+ 1 (below g 64))))
+           (todo (u64-and (if (fx= (fxmod i 7) 0) (all64) (rnd g)) (if (fx= vc 64) (all64) (- (bit vc) 1)))))
+      (seed-voices g act pend)
+      (put64s (st-p g) (list vel todo 0 0 0 (fxmod i 3)))
+      (let ((r (ref-push g todo 4 vc vel (fx= (fxmod i 11) 0) -3 act pend)))
+        (chk g (= (step g vc (at r 0)) 0) "push end")
+        (chk g (masks? g (at r 1) (at r 2)) "push masks"))
+      (let ((m (if (fx= (fxmod i 9) 0) 0 (u64-and (rnd g) (rnd g)))) (np (below g 70)))
+        (chk g (fx= (slot-next m np) (ref-slot m 0 np)) "dirty slot"))
+      (dispatch g (fx+ i 1)))))
+
+;; An empty mask, a slot at the count, the lowest of two slots, and the top bit.
+(def- slot-edges ((g int)) -> i64 (!io !ffi)
+  (chk g (and (fx= (slot-next 0 70) -1) (fx= (slot-next (bit 10) 10) -1)) "slot at the count")
+  (chk g (and (fx= (slot-next (u64-or (bit 10) (bit 40)) 64) 10) (fx= (slot-next (bit 63) 64) 63)) "lowest slot"))
+
+;; A host time clamped to the block. Every 17th event has no header.
+(def- clamped ((g int) (k i64) (frames i64)) -> i64 !ffi
+  (let ((r (get32 (raw-p g) k)))
+    (cond ((fx= (fxmod k 17) 0) (none32)) ((fx>= r frames) (fx- frames 1)) (t r))))
+
+;; Draw the block's times and place each one, noting whether it belongs to the first chunk.
+(def- place-events ((g int) (k i64) (n i64) (frames i64) (chunk i64)) -> i64 (!io !ffi)
+  (if (fx= k n)
+    0
+    (progn
+      (put32 (raw-p g) k (if (fx= (fxmod k 3) 0) (rnd32 g) (below g (fx+ frames 20))))
+      (let ((want (clamped g k frames))
+            (step (first-event (if (fx= (fxmod k 17) 0) -1 (get32 (raw-p g) k)) frames chunk)))
+        (chk g (and (fx= (fxand step 4294967295) want) (equal (fx= (fxshr step 32) 1) (fx< want chunk))) "first chunk")
+        (put32 (times-p g) k (fxand step 4294967295)))
+      (place-events g (fx+ k 1) n frames chunk))))
+
+;; Every event inside [off, end) must appear next in the queue, in host order. Returns the queue position.
+(def- due-events ((g int) (k i64) (n i64) (frames i64) (off i64) (end i64) (j i64) (stop i64)) -> i64 (!io !ffi)
+  (if (fx= k n)
+    j
+    (let* ((time (clamped g k frames)) (due (and (not (fx= (fxmod k 17) 0)) (fx>= time off) (fx< time end))))
+      (if due
+        (chk g (and (fx< j stop) (fx= (ffi-read-u8 (queue-p g) (fx* j 8)) k) (fx= (get32 (times-p g) k) time)) "due event"))
+      (due-events g (fx+ k 1) n frames off end (if due (fx+ j 1) j) stop))))
+
+;; The end and the start of the range a chunk-due answer packs.
+(def- due-stop ((due i64)) -> i64 (fxand (fxshr due 16) 65535))
+(def- due-start ((due i64)) -> i64 (fxand due 65535))
+
+;; Walk the later chunks of a block, rescanning every event for each one as the old loop did.
+(def- later-chunks ((g int) (n i64) (frames i64) (chunk i64) (off i64) (prev i64)) -> i64 (!io !ffi)
+  (if (fx>= off frames)
+    0
+    (let* ((end (if (fx< (fx- frames off) chunk) frames (fx+ off chunk)))
+           (due (chunk-due (times-p g) 1024 (queue-p g) 2048 n chunk prev end))
+           (j (due-events g 0 (if (fx> n 256) 256 n) frames off end (due-start due) (due-stop due))))
+      (chk g (fx= j (due-stop due)) "due range")
+      (later-chunks g n frames chunk end due))))
+
+;; Random blocks, with every 13th holding more events than the prefix keeps.
+(def- blocks ((g int) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 400)
+    0
+    (let* ((n (if (fx= (fxmod i 13) 0) 300 (below g 280)))
+           (frames (fx+ 1 (below g 100000)))
+           (chunk (fx+ 1 (fx/ frames (fx+ 1 (below g 100))))))
+      (place-events g 0 (if (fx> n 256) 256 n) frames chunk)
+      (later-chunks g n frames chunk chunk -1)
+      (blocks g (fx+ i 1)))))
+
+;; True when a chunk-due answer holds exactly these queued indices from its start.
+(def- due? ((g int) (due i64) (want (list i64))) -> bool !ffi
+  (and (fx= (fx- (due-stop due) (due-start due)) (len want)) (queued? g (due-start due) want)))
+(def- queued? ((g int) (j i64) (want (list i64))) -> bool !ffi
+  (or (null want) (and (fx= (ffi-read-u8 (queue-p g) (fx* j 8)) (car want)) (queued? g (fx+ j 1) (cdr want)))))
+
+;; Chunk scheduling past 256 events and in short memory. Times and queue have room for a 257th entry, so
+;; an oversized count can only fail by touching it, never by faulting.
+(def- queue-edges ((g int)) -> i64 (!io !ffi)
+  (let ((ts (times-p g)) (q (queue-p g)))
+    (ffi-memset ts 0 1028) (ffi-memset q 0 2056)
+    (put32 ts 63 60) (put32 ts 255 61) (put32 ts 256 62)
+    (let ((due (chunk-due ts 1028 q 2056 300 50 -1 100)))
+      (chk g (and (fx= (due-stop due) 2) (due? g due (list 63 255))) "last prefix event"))
+    (chk g (and (= (get64 q 2) 0) (= (get64 q 256) 0)) "event past the prefix")
+    (chk g (fx= (chunk-due ts 1023 q 2056 256 50 -1 100) 0) "short times")
+    (chk g (fx= (chunk-due ts 1028 q 2047 256 50 -1 100) 0) "short queue")
+    (chk g (fx= (chunk-due ts 1028 q 2056 -1 50 -1 100) 0) "negative count")))
+
+;; Block edges, and times above 2^31 that a signed read would sort before zero.
+(def- time-edges ((g int)) -> i64 (!io !ffi)
+  (let ((ts (times-p g)) (q (queue-p g)) (first (fxshl 1 32)))
+    (chk g (fx= (first-event -1 100 50) -1) "missing event")
+    (chk g (fx= (first-event 0 0 50) -1) "empty block")
+    (chk g (fx= (first-event 50 100 50) 50) "event on the chunk end")
+    (chk g (fx= (first-event 49 100 50) (fx+ first 49)) "event before the chunk end")
+    (chk g (fx= (first-event 2147483648 2147483653 2147483648) 2147483648) "high event on the chunk end")
+    (chk g (fx= (first-event 2147483653 4294967295 2147483654) (fx+ first 2147483653)) "high event in the chunk")
+    (chk g (fx= (first-event 4294967295 2147483654 2147483648) 2147483653) "high event clamped")
+    (put32 ts 0 2147483653) (put32 ts 1 2147483648) (put32 ts 2 (none32))
+    (let ((due (chunk-due ts 1028 q 2056 3 2147483648 -1 2147483654)))
+      (chk g (and (fx= (due-stop due) 2) (due? g due (list 0 1))) "high times keep host order"))
+    ;; Sparse chunks use the full chunk number and leave the cursor alone until an event is due.
+    (let* ((none (chunk-due ts 1028 q 2056 3 1 -1 2)) (due (chunk-due ts 1028 q 2056 3 1 none 2147483649)))
+      (chk g (fx= (due-stop none) 0) "nothing due yet")
+      (chk g (and (fx= (due-stop due) 1) (due? g due (list 1))) "sparse chunk"))))
+
+;; Short slices refuse before they read and leave the caller's words alone.
+(def- short-slices ((g int)) -> i64 (!io !ffi)
+  (let ((st (st-p g)) (vs (voices-p g)) (nm (nm-p g)))
+    (note-map! g 64 1000 10 2 1)
+    (seed-voices g 5 9)
+    (put64s st (list 2 1 0 0 0 16))
+    (let ((r (voice-step st 47 vs 1048 64 0))) (chk g (and (= r 0) (= (get64 st 1) 1) (= (get64 st 2) 0)) "short push"))
+    (let ((r (voice-step st 48 vs 1047 64 0))) (chk g (and (= r 0) (= (get64 st 1) 1) (= (get64 st 2) 0)) "short voices"))
+    (chk g (masks? g 5 9) "short slices leave the masks")
+    (chk g (fx= (ev-action 2 nm 27) 0) "short action map")
+    (chk g (fx= (suffix-plan 5000 nm 27) 0) "short suffix map")
+    (chk g (fx= (gate-id nm 28 -1) -1) "gate before voice 0")
+    (chk g (fx= (gate-id nm 28 64) -1) "gate past voice 63")))
+
+;; The drain settles voice 63, and a landed count that arrives at the largest signed value still ends the
+;; drain instead of wrapping into a fresh budget.
+(def- drain-edges ((g int)) -> i64 (!io !ffi)
+  (let ((st (st-p g)))
+    (seed-voices g (bit 63) (bit 63))
+    (put64s st (list 2 0 (bit 63) 0 0 16))
+    (let ((r (step g 64 0))) (chk g (and (= r 0) (masks? g 0 0) (= (get64 st 4) 1)) "drain settles voice 63"))
+    (seed-voices g 3 3)
+    (put64s st (list 2 2 1 0 (max-i64) 16))
+    (let ((r (step g 64 0))) (chk g (and (= r 0) (masks? g 2 2)) "drain count limit"))))
+
+;; Fill the reference voices record with random words.
+(def- fresh-voices ((g int) (i i64)) -> i64 !ffi
+  (if (fx= i 131) 0 (progn (ffi-write-u64 (fresh-p g) (fx* i 8) (rnd g)) (fresh-voices g (fx+ i 1)))))
+
+;; What each event kind asks for, and how far the note-off scan past the prefix goes. Notes need a map
+;; with voices, and volume also needs a velocity parameter.
+(def- actions ((g int) (bs (vec i64)) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 500)
+    0
+    (let* ((voices (below g 70)) (vel (if (fx= (fxmod i 3) 0) (none32) 1))
+           (kind (fx- (below g 9) 2)) (nl (if (fx= (fxmod i 11) 0) 0 28)) (map? (and (fx= nl 28) (fx> voices 0))))
+      (note-map! g voices 0 1 0 vel)
+      (chk g (fx= (ev-action kind (nm-p g) nl)
+                  (cond ((fx= kind 1) 1) ((not map?) 0) ((or (fx= kind 2) (fx= kind 3)) kind)
+                        ((and (fx= kind 4) (not (fx= vel (none32)))) 4) (t 0))) "event action")
+      (let ((n (at bs (below g 28))))
+        (chk g (fx= (suffix-plan n (nm-p g) nl)
+                    (cond ((or (fx<= n 256) (not map?)) 0) ((fx> n 2048) (fx+ 2048 (fxshl 1 32))) (t n))) "suffix plan"))
+      (actions g bs (fx+ i 1)))))
+
+;; Entry point: the header's four extension names arrive as arguments.
+(def main () -> i64 (!io !ffi)
+  (let ((g (c-calloc 1 8192)) (args (sys-argv)))
+    (if (not (fx= (len args) 5)) (progn (print-err "usage: clap_leaf_s_driver AUDIO_PORTS NOTE_PORTS PARAMS STATE") (c-exit 2)))
+    (ffi-write-u64 g 8 11400714819323198485)
+    (fresh-voices g 0)
+    (scalars g (cdr args))
+    (drains g)
+    (dispatch g 0)
+    (slot-edges g)
+    (blocks g 0)
+    (queue-edges g)
+    (time-edges g)
+    (short-slices g)
+    (drain-edges g)
+    (actions g (bounds) 0)
+    (print (cat "cases=" (str (ffi-read-u64 g 0))))
+    0))
