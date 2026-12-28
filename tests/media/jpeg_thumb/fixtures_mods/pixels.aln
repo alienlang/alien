@@ -1,90 +1,36 @@
 ;;; tests/media/jpeg_thumb/fixtures_mods/pixels.aln -- Binary fixture decoding, pixel hashes, EXIF injection, and gradient encoding.
 
 (module jpeg_thumb.fixtures_mods.pixels
-  (import base64 :as b64)
-  (import result :as res)
   (import image :as img)
-  (import jpeg_enc :as jenc)
-  (import jpeg_thumb.jpeg_seg_helpers :only (jpg-seg unwrap-ok))
+  (import jpeg_thumb.fixtures_mods.pixels_bytes :as pb)
+  (import jpeg_thumb.fixtures_mods.pixels_exif :as px)
+  (import jpeg_thumb.fixtures_mods.pixels_gradient :as pg)
   (export u8-bytes b64-decode-chunks img-sha256-hex i64v3 i32v4 rd-s16-le
           inject-jpeg-exif fill-pattern! make-test-jpeg)
 
-  ;; ===========================================================================
-  ;; Binary, Vector, Base64, Hash, and Synthetic JPEG Segment Builders
-  ;; ===========================================================================
+  ;; Forwards the u8-vec to str copy.
+  (def u8-bytes ((v u8-vec)) -> str (pb/u8-bytes v))
 
-  ;; Encodes unsigned 16-bit little-endian integer.
-  (def- u16le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+  ;; Forwards Base64 fixture decoding.
+  (def b64-decode-chunks ((cs (list str))) -> str (pb/b64-decode-chunks cs))
 
-  ;; Encodes unsigned 32-bit little-endian integer.
-  (def- u32le ((v i64)) -> str
-    (cat (u16le (fxand v 65535)) (u16le (fxand (fxshr v 16) 65535))))
+  ;; Forwards the truncated pixel digest.
+  (def img-sha256-hex ((im img/Image) (nbytes i64)) -> str (pb/img-sha256-hex im nbytes))
 
-  ;; Copies full u8-vec contents into a binary string for exact byte equality or hashing.
-  (def u8-bytes ((v u8-vec)) -> str
-    (bytes-from-tvec v 0 (u8-vec-len v)))
+  ;; Forwards the 3-element i64-vec builder.
+  (def i64v3 ((a i64) (b i64) (c i64)) -> i64-vec (pb/i64v3 a b c))
 
-  ;; Decodes a list of RFC 4648 Base64 chunks into raw bytes (zero !fs-ro for Wasm32 compatibility).
-  (def b64-decode-chunks ((cs (list str))) -> str
-    (match (b64/base64-decode (bytes-concat cs))
-      ((res/Ok s) s)
-      ((res/Err e) (error (cat "FAIL b64 fixture decode: " e)))))
+  ;; Forwards the 4-element i32-vec builder.
+  (def i32v4 ((a i64) (b i64) (c i64) (d i64)) -> i32-vec (pb/i32v4 a b c d))
 
-  ;; Converts first n bytes of binary string s to lowercase hex in O(N) via strbuf.
-  (def- hex-str-sb! ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str sb)
-      (let* ((b (byte s i))
-             (h "0123456789abcdef")
-             ((s1 !strbuf) (strbuf-push-byte! sb (byte h (fxshr b 4)))))
-        (hex-str-sb! s (fx+ i 1) n (strbuf-push-byte! s1 (byte h (fxand b 15)))))))
+  ;; Forwards the signed 16-bit read.
+  (def rd-s16-le ((v u8-vec) (o i64)) -> i64 (pb/rd-s16-le v o))
 
-  ;; Computes lowercase hex digest of the first nbytes bytes of SHA-256 over an Image's pixels.
-  (def img-sha256-hex ((im img/Image) (nbytes i64)) -> str
-    (hex-str-sb! (sha256 (u8-bytes (img/image-bytes im))) 0 nbytes (strbuf-new (fxshl nbytes 1))))
+  ;; Forwards EXIF orientation injection.
+  (def inject-jpeg-exif ((jpg-bytes str) (ori i64)) -> str (px/inject-jpeg-exif jpg-bytes ori))
 
-  ;; Builds a 3-element i64-vec for geometry/admission unit tests.
-  (def i64v3 ((a i64) (b i64) (c i64)) -> i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 a) 1 b) 2 c))
+  ;; Forwards the gradient fill.
+  (def fill-pattern! ((w i64) (h i64) (ch i64) (x i64) (y i64) (dst !u8-vec)) -> u8-vec (pg/fill-pattern! w h ch x y dst))
 
-  ;; Builds a 4-element i32-vec for helper unit tests.
-  (def i32v4 ((a i64) (b i64) (c i64) (d i64)) -> i32-vec
-    (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 0 a) 1 b) 2 c) 3 d))
-
-  ;; Reads a little-endian signed 16-bit integer from u8-vec v at byte offset o.
-  (def rd-s16-le ((v u8-vec) (o i64)) -> i64
-    (let ((u (fxor (u8-vec-ref v o) (fxshl (u8-vec-ref v (fx+ o 1)) 8))))
-      (if (fx>= u 32768) (fx- u 65536) u)))
-
-  ;; Builds a minimal 26-byte little-endian TIFF IFD0 orientation payload (1..8).
-  (def- make-exif-tiff ((ori i64)) -> str
-    (cat "II" (u16le 42) (u32le 8) (u16le 1) (u16le 274) (u16le 3) (u32le 1) (u16le ori) (u16le 0) (u32le 0)))
-
-  ;; Injects an EXIF APP1 orientation segment directly after SOI of an encoded JPEG.
-  (def inject-jpeg-exif ((jpg-bytes str) (ori i64)) -> str
-    (let ((body (cat "Exif" (bytes-byte 0) (bytes-byte 0) (make-exif-tiff ori))))
-      (cat (sub jpg-bytes 0 2) (jpg-seg 225 body) (sub jpg-bytes 2 (len jpg-bytes)))))
-
-  ;; Fills a non-flat RGB8 or Gray8 color gradient test pattern into affine dst.
-  (def fill-pattern! ((w i64) (h i64) (ch i64) (x i64) (y i64) (dst !u8-vec)) -> u8-vec
-    (cond
-      ((fx>= y h) dst)
-      ((fx>= x w) (fill-pattern! w h ch 0 (fx+ y 1) dst))
-      (t (let* ((off (fx* (fx+ (fx* y w) x) ch))
-                (r (fxand (fx+ (fx* x 7) (fx* y 5)) 255)))
-           (if (fx= ch 1)
-             (fill-pattern! w h ch (fx+ x 1) y (u8-vec-set dst off r))
-             (let* ((g (fxand (fx+ (fx* x 3) (fx* y 9)) 255))
-                    (b (fxand (fx+ 40 (fx* (fx+ x (fx* y 2)) 6)) 255))
-                    ((d1 !u8-vec) (u8-vec-set dst off r))
-                    ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) g)))
-               (fill-pattern! w h ch (fx+ x 1) y (u8-vec-set d2 (fx+ off 2) b))))))))
-
-  ;; Encodes a synthetic RGB8 or Gray8 Image as JPEG with given subsampling ('y420, 'y444, 'gray).
-  (def make-test-jpeg ((w i64) (h i64) (ch i64) (sub-sym sym)) -> str (!io)
-    (let* ((pix (fill-pattern! w h ch 0 0 (u8-vec-make (fx* (fx* w h) ch) 0)))
-           (im (unwrap-ok (img/image-make w h ch 8 pix) "image-make"))
-           (opts (jenc/jpegencopts-with-subsampling (jenc/jpegencopts-with-quality (jenc/jpeg-enc-default-opts) 90) sub-sym)))
-      (unwrap-ok (jenc/jpeg-encode-opts im opts) "jpeg-encode-opts")))
-
-)
+  ;; Forwards the synthetic JPEG encoder.
+  (def make-test-jpeg ((w i64) (h i64) (ch i64) (sub-sym sym)) -> str (!io) (pg/make-test-jpeg w h ch sub-sym)))

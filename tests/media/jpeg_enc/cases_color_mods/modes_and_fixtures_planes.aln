@@ -1,0 +1,35 @@
+;;; tests/media/jpeg_enc/cases_color_mods/modes_and_fixtures_planes.aln -- Packed i32 color planes and strip geometry vectors.
+
+(module jpeg_enc.cases_color_mods.modes_and_fixtures_planes
+  (import jpeg_enc.common :as h)
+  (export fill-rand-i32 fill-high-byte3-i32 make-color-geom)
+
+  ;; Fills an i32-vec plane of length n with deterministic PRNG bytes covering full 0..255 in all 4 lanes (signed i32).
+  (def fill-rand-i32 ((v !i32-vec) (i i64) (n i64) (s i64)) -> i32-vec
+    (if (fx>= i n) v
+      (let* ((ns (h/rng-next s))
+             (u (fxand ns 4294967295))
+             (w32 (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+        (fill-rand-i32 (i32-vec-set v i w32) (fx+ i 1) n ns))))
+
+  ;; Fills an i32-vec plane with explicit 4th-byte values in 128..255 (negative signed i32 words) for lane-3 coverage.
+  (def fill-high-byte3-i32 ((v !i32-vec) (i i64) (n i64) (base i64)) -> i32-vec
+    (if (fx>= i n) v
+      (let* ((b0 (fxand (fx+ base (fx* i 13)) 255))
+             (b1 (fxand (fx+ (fx+ base (fx* i 29)) 7) 255))
+             (b2 (fxand (fx+ (fx+ base (fx* i 47)) 19) 255))
+             (b3 (fx+ 128 (fxand (fx+ base i) 127)))
+             (u (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24))))
+             (w32 (fx- u 4294967296)))
+        (fill-high-byte3-i32 (i32-vec-set v i w32) (fx+ i 1) n base))))
+
+  ;; Builds a 15-entry geom vector for jpeg_color strip tests.
+  (def make-color-geom ((sy4 i64) (w i64) (h i64) (sc4 i64) (cw i64) (ch i64) (hs i64) (vs i64)) -> i64-vec
+    (let* (((g !i64-vec) (i64-vec-make 15 0))
+           ((g !i64-vec) (i64-vec-set g 0 sy4)) ((g !i64-vec) (i64-vec-set g 1 w)) ((g !i64-vec) (i64-vec-set g 2 h))
+           ((g !i64-vec) (i64-vec-set g 3 1)) ((g !i64-vec) (i64-vec-set g 4 1))
+           ((g !i64-vec) (i64-vec-set g 5 sc4)) ((g !i64-vec) (i64-vec-set g 6 cw)) ((g !i64-vec) (i64-vec-set g 7 ch))
+           ((g !i64-vec) (i64-vec-set g 8 hs)) ((g !i64-vec) (i64-vec-set g 9 vs))
+           ((g !i64-vec) (i64-vec-set g 10 sc4)) ((g !i64-vec) (i64-vec-set g 11 cw)) ((g !i64-vec) (i64-vec-set g 12 ch))
+           ((g !i64-vec) (i64-vec-set g 13 hs)))
+      (i64-vec-set g 14 vs))))

@@ -1,0 +1,19 @@
+;;; tests/media/jpeg_enc/cases_color_mods/modes_and_fixtures_encoder.aln -- Encoder input pixels and encoded-result unwrapping.
+
+(module jpeg_enc.cases_color_mods.modes_and_fixtures_encoder
+  (import result :as res)
+  (export fill-split-u8 fill-noise-u8 unwrap-str)
+
+  ;; Fills u8-vec with 0 in [0..cut) and val in [cut..n) for multi-MCU strip-reuse regression testing.
+  (def fill-split-u8 ((v !u8-vec) (i i64) (cut i64) (n i64) (val i64)) -> u8-vec
+    (if (fx>= i n) v (fill-split-u8 (u8-vec-set v i (if (fx< i cut) 0 val)) (fx+ i 1) cut n val)))
+
+  ;; Deterministic pseudo-noise pixel generator for high-entropy tight-cap R5 flt=15 regression tests.
+  (def fill-noise-u8 ((v !u8-vec) (i i64) (n i64) (st i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+        (fill-noise-u8 (u8-vec-set v i (fxand (fxshr s1 16) 255)) (fx+ i 1) n s1))))
+
+  ;; Unwraps an Ok string result or aborts the test.
+  (def unwrap-str ((r (res/Result str str))) -> str
+    (match r ((res/Ok s) s) ((res/Err e) (error e)))))

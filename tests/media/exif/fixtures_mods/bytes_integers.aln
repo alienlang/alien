@@ -1,0 +1,34 @@
+;;; tests/media/exif/fixtures_mods/bytes_integers.aln -- Fixed-width integer encoders for TIFF, JPEG, WebP and GIF fields.
+
+(module exif.fixtures_mods.bytes_integers
+  (export u16be u16le u24le u32le e16 e32)
+
+  ;; Encodes unsigned 16-bit big-endian integer as 2-byte string.
+  (def u16be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Encodes unsigned 16-bit little-endian integer as 2-byte string.
+  (def u16le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encodes unsigned 24-bit little-endian integer as 3-byte string.
+  (def u24le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255))
+         (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand (fxshr v 16) 255))))
+
+  ;; Encodes unsigned 32-bit big-endian integer as 4-byte string.
+  (def- u32be ((v i64)) -> str
+    (cat (u16be (fxshr v 16)) (u16be (fxand v 65535))))
+
+  ;; Encodes unsigned 32-bit little-endian integer as 4-byte string.
+  (def u32le ((v i64)) -> str
+    (cat (u16le (fxand v 65535)) (u16le (fxshr v 16))))
+
+  ;; Encodes 16-bit integer in little-endian (le=t) or big-endian order.
+  (def e16 ((v i64) (le bool)) -> str
+    (if le (u16le v) (u16be v)))
+
+  ;; Encodes 32-bit integer in little-endian (le=t) or big-endian order.
+  (def e32 ((v i64) (le bool)) -> str
+    (if le (u32le v) (u32be v))))
