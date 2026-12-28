@@ -11,6 +11,10 @@
 (extern-c p0-utf8-cps "am_t_utf8_cps" ((s c-ptr) (n u64)) -> u32)
 (extern-c p0-sha256 "am_t_sha256" ((d c-ptr) (n u64) (out c-ptr)) -> void)
 (extern-c p0-hmac "am_t_hmac_sha256" ((k c-ptr) (kn u64) (d c-ptr) (dn u64) (out c-ptr)) -> void)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-leave "_exit" ((status i32)) -> void)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
 (extern-c p0-ct-memeq "am_t_ct_memeq" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 (extern-c p0-lazy-phys "am_t_lazy_phys_surface" ((sc i32)) -> i64)
 (extern-c p0-lazy-max "am_t_lazy_max_rows" ((sc i32) (ih i32)) -> u32)
@@ -174,6 +178,74 @@
     (c-free mac) (c-free sha) (c-free out) (c-free key) (c-free body) (c-free input)
     0))
 
+;; Write n bytes of a linear congruential generator.
+(def- fill-noise ((p int) (i i64) (n i64) (x i64)) -> i64 !ffi
+  (if (fx= i n) x
+    (progn
+      (ffi-write-u8 p i (fxand (fxshr x 16) 255))
+      (fill-noise p (fx+ i 1) n (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))))
+
+;; Compare SHA-256 of the first n bytes of input, and of all shorter prefixes, with Alien's own.
+(def- check-digests ((input int) (out int) (n i64)) -> i64 (!io !ffi)
+  (if (fx< n 0) 0
+    (progn
+      (p0-sha256 input n out)
+      (need! (equal (ffi-read-str out 32) (sha256 (ffi-read-str input n))) (cat "sha256 of " (str n) " bytes"))
+      (check-digests input out (fx- n 1)))))
+
+;; Compare HMAC-SHA256 with Alien's own for the first kn bytes of input as the key and messages of these lengths behind
+;; them, then for each key length with messages around the padding limits.
+(def- check-macs ((input int) (out int) (kn i64) (ns (list i64))) -> i64 (!io !ffi)
+  (if (null ns) 0
+    (let ((m (+ input 256)) (n (car ns)))
+      (p0-hmac input kn m n out)
+      (need! (equal (ffi-read-str out 32) (hmac-sha256 (ffi-read-str input kn) (ffi-read-str m n)))
+             (cat "hmac with key and message lengths " (str kn) " and " (str n)))
+      (check-macs input out kn (cdr ns)))))
+(def- check-keys ((input int) (out int) (kns (list i64))) -> i64 (!io !ffi)
+  (if (null kns) 0
+    (progn
+      (check-macs input out (car kns) (list 0 1 55 56 63 64 65 119 120 250))
+      (check-keys input out (cdr kns)))))
+
+;; Compare the hash that the runtime ships with the one in Alien's runtime at every length up to 512 bytes.
+(def- test-crypto-lengths () -> i64 (!io !ffi)
+  (let ((input (xalloc 512)) (out (xalloc 32)))
+    (fill-noise input 0 512 1)
+    (check-digests input out 512)
+    (check-keys input out (list 0 1 20 32 63 64 65 127 128 129 200))
+    (c-free out) (c-free input)
+    0))
+
+;; Calls that the wrappers must refuse: a length of 2^59, data at 0, or no output. An HMAC has five arguments. Address
+;; 4096 can't be read or written, so a wrapper that goes on, or that reads the key first, ends with SIGSEGV.
+(def- refused-calls () -> (list (vec i64))
+  (let ((long (fxshl 1 59)))
+    (list (vec 4096 long 4096) (vec 0 3 4096)
+          (vec 4096 long 4096 8 4096) (vec 0 1 4096 8 4096) (vec 0 64 4096 8 4096) (vec 0 65 4096 8 4096)
+          (vec 4096 32 4096 long 4096) (vec 4096 65 4096 long 4096) (vec 4096 32 0 1 4096) (vec 4096 65 0 1 4096)
+          (vec 4096 32 4096 8 0) (vec 4096 65 4096 8 0))))
+
+;; End the process with the number of its signal, so that it leaves no core file.
+(def- on-signal ((sig i64)) -> i64 !ffi (progn (c-leave sig) 0))
+
+;; Make each call in a child process. It must end with the signal of a trap: SIGILL (4) on x86-64, SIGTRAP (5) on arm64.
+(def- check-traps ((calls (list (vec i64)))) -> i64 (!io !ffi)
+  (if (null calls) 0
+    (let* ((c (car calls)) (status (xalloc 4)) (pid (c-fork)))
+      (if (= pid 0)
+        (let ((stop (ffi-callback on-signal ((sig i32)) -> void)))
+          (c-signal 4 stop) (c-signal 5 stop) (c-signal 11 stop)
+          (if (= (len c) 3) (p0-sha256 (at c 0) (at c 1) (at c 2))
+            (p0-hmac (at c 0) (at c 1) (at c 2) (at c 3) (at c 4)))
+          (c-leave 0))
+        nil)
+      (c-waitpid pid status 0)
+      (let ((sig (fxshr (ffi-read-i32 status 0) 8)))
+        (need! (or (fx= sig 4) (fx= sig 5)) (cat "refused hash call " (str c) " ended with signal " (str sig))))
+      (c-free status)
+      (check-traps (cdr calls)))))
+
 ;; Check prop i32 valid ranges.
 (def- check-prop-ranges ((rs (list (vec i64)))) -> i64 (!io !ffi)
   (if (null rs)
@@ -246,6 +318,8 @@
         (test-i-mob-and-amval)
         (test-utf8-crypto-lazy-wire)
         (test-crypto-boundaries)
+        (test-crypto-lengths)
+        (check-traps (refused-calls))
         (test-profiles-and-ui-v1)
         (print "[PASS] Phase 0 C11 contracts, I_MOB math, AmVal, UTF-8, SHA-256/HMAC, LazyList math, UI_V1 profiles")
         0))))

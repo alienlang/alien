@@ -1,8 +1,9 @@
 ;;; The Wasm32 side of native/probe_host.aln. wasm_memory.als hands out linear memory, and there is nowhere to print.
 (module probe_host
-  (export alloc release pointer-bytes address-at report quit)
+  (export alloc release fence pointer-bytes address-at report quit)
 
   (extern-c c-take "probe_take" ((n i64)) -> i64)
+  (extern-c c-memory-end "probe_memory_end" () -> i64)
 
   (extern-c c-drop "probe_drop" ((p i64) (n i64)) -> i64)
 
@@ -11,6 +12,9 @@
     (let ((p (c-take (fx+ n 16)))) (ffi-write-i32 p 0 n) (fx+ p 16)))
   (def release ((p i64)) -> i64 !ffi
     (if (fx= p 0) 0 (let ((b (fx- p 16))) (c-drop b (fx+ 16 (ffi-read-u32 b 0))))))
+
+  ;; The end of linear memory. No block reaches into its last 64 KiB.
+  (def fence () -> i64 !ffi (c-memory-end))
 
   ;; Bytes of a C pointer.
   (def pointer-bytes () -> i64 4)

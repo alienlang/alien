@@ -1,7 +1,8 @@
 ;;; The Wasm32 side of native/codec_host.aln: size_t has 32 bits, there is no effect parser, and the JavaScript caller
-;;; passes the 64-bit extremes, which do not fit an Alien fixnum.
+;;; passes the 64-bit extremes and takes the first word of a digest, which do not fit an Alien fixnum.
 (module codec_host
-  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length has-effect-parser)
+  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length digest?
+          address-end refuses-extremes? has-effect-parser)
 
   (extern-c c-decode "am_amev_decode_profile"
     ((profile u32) (buf c-ptr) (n i32) (hdr c-ptr) (recs c-ptr) (max u32)) -> i32)
@@ -11,6 +12,9 @@
     ((buf c-ptr) (n i32) (flags c-ptr) (epoch c-ptr) (seq c-ptr) (count c-ptr)) -> i32)
   (extern-c c-wide "probe_wide_record" ((w c-ptr) (k i32)) -> i32)
   (extern-c c-lowest "probe_lowest_length" ((w c-ptr) (r c-ptr)) -> i32)
+  (extern-c c-digest "probe_digest"
+    ((m c-ptr) (n i32) (p c-ptr) (out c-ptr) (room i32) (wipe i32) (want c-ptr)) -> i32)
+  (extern-c c-extremes "probe_extremes" ((m c-ptr) (d c-ptr) (work c-ptr)) -> i32)
 
   (extern-c c-route "am_deep_link_route_valid" ((s c-ptr) (n u32)) -> i32)
   (extern-c c-name "am_ascii_id_valid" ((s c-ptr) (n u32) (max u32)) -> i32)
@@ -30,4 +34,15 @@
   (def parse-patch ((buf i64) (n i64) (flags i64) (epoch i64) (seq i64) (count i64)) -> i64 !ffi
     (c-patch buf n flags epoch seq count))
   (def wide-record ((w i64) (k i64)) -> i64 !ffi (c-wide w k))
-  (def lowest-length ((w i64) (r i64)) -> i64 !ffi (c-lowest w r)))
+  (def lowest-length ((w i64) (r i64)) -> i64 !ffi (c-lowest w r))
+
+  ;; Hash with am_codec_s_digest. Whether it returns the 8 bytes at `want`.
+  (def digest? ((m i64) (n i64) (p i64) (out i64) (room i64) (wipe i64) (want i64)) -> bool !ffi
+    (not (fx= (c-digest m n p out room wipe want) 0)))
+
+  ;; The first address that can't exist.
+  (def address-end () -> i64 4294967296)
+
+  ;; Whether both hashes refuse the lowest and highest 64-bit lengths, for the message and for the output, and the first
+  ;; one a message, a prefix, an output or a work area at 0, without a change in memory. A call that traps doesn't.
+  (def refuses-extremes? ((m i64) (d i64) (work i64)) -> bool !ffi (not (fx= (c-extremes m d work) 0))))

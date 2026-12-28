@@ -1,6 +1,6 @@
 ;;; Byte work of codec_driver.aln: filled buffers, comparisons, wire edges, packet mutations and digests. g is 16 bytes,
-;;; the generator state and the digest. The pins are the digests of the C decoder and byte grammars that
-;;; am_codec_leaf_s.als replaced, over the same cases.
+;;; the generator state and the digest. Pins 1 to 11 are the digests of the C decoder and byte grammars that
+;;; am_codec_leaf_s.als replaced, over the same cases. Pins 12 to 14 fold SHA-256 digests from Python's hashlib.
 
 ;; 64-bit field values around every limit of the wire format.
 (const-table Edges (array i64 63)
@@ -11,15 +11,36 @@
    1099511627775 1099511627776 1099511627777 4294967038 4294967039 4294967040 4294967041 4294967295))
 (const-table Travel (array i64 13) (-769 -768 -767 -385 -384 -383 0 383 384 385 767 768 769))
 (const-table Magics (array u32 3) (1380797761 1346522433 1414745409))
-(const-table Pins (array u64 11)
+(const-table Pins (array u64 14)
   (0x0b9ae49b7b500e1c 0xa4cee23907a32d03 0xc630b5f12870bcdd 0xd724557c697afb9c
    0xe12f6a73bb45da52 0xe6121d395177fcf4 0x4fc883a0352d60a0 0x08bb775f6298230b
-   0x8f82244959e36a60 0xf43a88b33fba3fcc 0x29e429a0ec0b1990))
+   0x8f82244959e36a60 0xf43a88b33fba3fcc 0x29e429a0ec0b1990 0xf6f523aa23f7223a
+   0x636f75e77caff6d6 0xc1631c5d951041ec))
 
 ;; Fold v into the digest.
 (def am_probe_mix ((g (slice u8 mut)) (v i64)) -> i64
   (let ((h i64 (* (bit-xor (load-u64 g 8) v) 0x100000001b3)))
     (put-u64! g 8 (bit-xor h (shr h 29)))
+    (return 0)))
+
+;; Fold every 8-byte word of s into the digest, or compare the first one with v.
+(def am_probe_fold ((g (slice u8 mut)) (s (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (< i (len s))
+      (call-leaf am_probe_mix g (load-u64 s i))
+      (set! i (+ i 8)))
+    (return 0)))
+(def am_probe_word ((s (slice u8)) (v i64)) -> i64 (return (if (= (load-u64 s 0) v) 1 0)))
+
+;; Whether a 64-bit result, which may not fit an Alien fixnum, is -1.
+(def am_probe_refused ((v i64)) -> i64 (return (if (= v -1) 1 0)))
+
+;; Zero the first word of s and every copy of it.
+(def am_probe_forget ((s (slice u8 mut))) -> i64
+  (let ((v i64 (load-u64 s 0)) (i i64 0))
+    (while (< i (len s))
+      (if (= (load-u64 s i) v) (put-u64! s i 0))
+      (set! i (+ i 8)))
     (return 0)))
 
 ;; Seed the generator, or start family k and later compare its digest with the pin.

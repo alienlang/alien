@@ -1,0 +1,58 @@
+;;; What the wiping entries of am_codec_leaf_s.als and the HMAC in C leave behind on native targets. Each case hashes
+;;; two secrets of 64 bytes at the same address. Any difference in the registers that a call may change, or on the stack
+;;; below the caller, is a trace of the secret, unless it is the word that the function returned. The exit code is 0, or
+;;; 42 for a trace or a blind test.
+(import probe_host :only (alloc release code-page seal run-code quit))
+
+(extern-c c-code "am_probe_look_code" ((page c-ptr) (n i64)) -> i64)
+(extern-c c-leaf "am_probe_look_leaf" ((k i64)) -> i64)
+(extern-c c-forget "am_probe_forget" ((s c-ptr) (n i64)) -> i64)
+(extern-c c-fill "am_probe_fill" ((s c-ptr) (n i64) (v i64)) -> i64)
+(extern-c c-copy "am_probe_copy" ((a c-ptr) (an i64) (b c-ptr) (bn i64)) -> i64)
+(extern-c c-same "am_probe_same" ((a c-ptr) (an i64) (b c-ptr) (bn i64)) -> i64)
+
+;; Store the arguments of a call from args[k] on.
+(def- pass ((args i64) (k i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0
+    (progn
+      (ffi-write-i64 args (fx* k 8) (car xs))
+      (pass args (fx+ k 1) (cdr xs)))))
+
+;; Whether function k leaves different traces of two secrets. args has 10 words, and a and b have the 274 of a look.
+;; Both looks go to a, since its address can be in a register that the function saves.
+(def- traces? ((code i64) (k i64) (args i64) (secret i64) (a i64) (b i64)) -> bool !ffi
+  (c-fill secret 64 1)
+  (run-code code (c-leaf k) args a)
+  (c-copy b 2192 a 2192)
+  (c-fill secret 64 2)
+  (run-code code (c-leaf k) args a)
+  (c-forget a 2192)
+  (c-forget b 2192)
+  (fx= (c-same a 2192 b 2192) 0))
+
+;; Both entries with a secret prefix, a public message of n bytes, and wiping.
+(def- keyed? ((code i64) (n i64) (args i64) (secret i64) (text i64) (a i64) (b i64)) -> bool !ffi
+  (let ((out (fx+ text 72)) (work (fx+ text 104)))
+    (pass args 0 (list text n secret 64 out 32 work 288 0 0))
+    (or (traces? code 0 args secret a b)
+        (progn
+          (pass args 0 (list text n secret out 32 1))
+          (traces? code 1 args secret a b))
+        (progn
+          (pass args 0 (list text n secret 0 0 1))
+          (traces? code 1 args secret a b)))))
+
+;; Without a prefix the message is the secret. The MAC of a reload reply has a secret key of 32 bytes. Without wiping,
+;; the same look must find traces.
+(def main () -> i64 !ffi
+  (let ((code (code-page)) (args (alloc 80)) (secret (alloc 64)) (text (alloc 392)) (a (alloc 2192)) (b (alloc 2192)))
+    (c-code code 4096)
+    (seal code)
+    (c-fill text 72 7)
+    (let* ((keyed (or (keyed? code 0 args secret text a b) (keyed? code 3 args secret text a b)
+                      (keyed? code 70 args secret text a b)))
+           (plain (progn (pass args 0 (list secret 64 0 0 0 1)) (traces? code 1 args secret a b)))
+           (mac (progn (pass args 0 (list secret text text 1 0 (fx+ text 72))) (traces? code 2 args secret a b)))
+           (blind (progn (pass args 0 (list text 3 secret 0 0 0)) (not (traces? code 1 args secret a b)))))
+      (release args) (release secret) (release text) (release a) (release b)
+      (quit (if (or keyed plain mac blind) 42 0)))))

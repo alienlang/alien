@@ -1,16 +1,32 @@
 ;;; What the drivers in this directory need from a native process: libc memory, exit and a line of diagnostics. In the
-;;; AArch64 programs, which link no libc, a64_process.als provides these functions.
+;;; AArch64 programs, which link no libc, a64_process.als provides these functions, and a64_pages.als the page calls.
 (module probe_host
-  (export alloc release pointer-bytes address-at report quit)
+  (export alloc release fence code-page seal run-code pointer-bytes address-at report quit)
 
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-exit "exit" ((status i32)) -> void)
+  (extern-c c-mmap "mmap" ((at c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
 
   ;; A block of n bytes with nothing after it, so a sanitizer sees any access past its end.
   (def alloc ((n i64)) -> i64 !ffi
     (let ((p (c-malloc n))) (if (= p 0) (error "out of memory") p)))
   (def release ((p i64)) -> i64 !ffi (progn (c-free p) 0))
+
+  ;; The end of 64 KiB of memory with pages on both sides that can't be read. They stay until the process ends.
+  (def fence () -> i64 !ffi
+    (let ((p (c-mmap 0 196608 0 34 -1 0)))
+      (if (= (c-mprotect (+ p 65536) 65536 3) 0) (+ p 131072) (error "cannot fence memory"))))
+
+  ;; A page for machine code, which seal makes executable and read-only.
+  (def code-page () -> i64 !ffi (c-mmap 0 4096 3 34 -1 0))
+  (def seal ((page i64)) -> i64 !ffi
+    (if (= (c-mprotect page 4096 5) 0) page (error "cannot make a page executable")))
+
+  ;; Call the code of x64_look.als or a64_look.als.
+  (def run-code ((page i64) (leaf i64) (args i64) (save i64)) -> i64 !ffi
+    (progn (call-c-fn (c-fn (i64 i64 i64) -> i64) page leaf args save) 0))
 
   ;; Bytes of a C pointer.
   (def pointer-bytes () -> i64 8)

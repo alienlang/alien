@@ -1,15 +1,17 @@
 ;;; Drives am_codec.c and its leaves on every target that can run them: patch, effect and measure writers against spelled
-;;; out bytes, header parsers at every truncation, and the event decoder and byte grammars against pinned digests.
-;;; codec_cases.als writes the packets and codec_probe.als does the byte work. The exit code is 0, or 42 for a mismatch.
-(import probe_host :only (alloc release pointer-bytes address-at report quit))
+;;; out bytes, header parsers at every truncation, and SHA-256, the event decoder and the byte grammars against pinned
+;;; digests. codec_cases.als writes the packets and codec_probe.als does the byte work. The exit code is 0, or 42 for a
+;;; mismatch.
+(import probe_host :only (alloc release fence pointer-bytes address-at report quit))
 (import codec_host :only (decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length
-                          has-effect-parser))
+                          digest? address-end refuses-extremes? has-effect-parser))
 
 ;; Test support.
 (extern-c c-seed "am_codec_t_seed" ((b c-ptr) (n i64) (kind i64)) -> i64)
 (extern-c c-record "am_codec_t_pw" ((b c-ptr) (n i64) (k i64)) -> i64)
 (extern-c c-packet "am_codec_t_packet" ((b c-ptr) (n i64) (k i64)) -> i64)
 (extern-c c-mix "am_probe_mix" ((g c-ptr) (gn i64) (v i64)) -> i64)
+(extern-c c-fold "am_probe_fold" ((g c-ptr) (gn i64) (s c-ptr) (n i64)) -> i64)
 (extern-c c-seed-rng "am_probe_seed" ((g c-ptr) (gn i64) (v i64)) -> i64)
 (extern-c c-start "am_probe_start" ((g c-ptr) (gn i64)) -> i64)
 (extern-c c-pinned "am_probe_pinned" ((g c-ptr) (gn i64) (k i64)) -> i64)
@@ -31,6 +33,10 @@
 (extern-c c-value "am_codec_s_value" ((s c-ptr) (n i64) (pos i64) (tag i64) (out c-ptr)) -> i64)
 (extern-c c-snapshot "am_codec_s_snapshot" ((s c-ptr) (n i64) (hash c-ptr)) -> i64)
 (extern-c c-scan "am_codec_s_scan" ((s c-ptr) (n i64) (limit i64) (mode i64)) -> i64)
+(extern-c c-sha "am_codec_s_sha256"
+  ((m c-ptr) (n i64) (p c-ptr) (pn i64) (out c-ptr) (on i64) (work c-ptr) (wn i64) (tail c-ptr) (tn i64)) -> i64)
+(extern-c c-hash "am_codec_s_digest" ((m i64) (n i64) (p i64) (out i64) (room i64) (wipe i64)) -> i64)
+(extern-c c-refused "am_probe_refused" ((v i64)) -> i64)
 (extern-c c-payload "am_eff_native_validate_payload" ((s c-ptr) (n u32)) -> i32)
 (extern-c c-begin "am_pw_begin" ((w c-ptr) (buf c-ptr) (cap u32) (count-only bool)) -> void)
 (extern-c c-finish "am_pw_finish" ((w c-ptr) (flags u32) (epoch u32) (seq u32)) -> void)
@@ -544,6 +550,94 @@
       (ffi-write-i64 out 0 7)
       (must (and arrays missing strings good (fx= (c-snapshot b 23 out) -1) (amst-word-is out 0 7))))))
 
+;;; SHA-256. Messages end or start next to memory that can't be read, so a load outside of them ends the process.
+
+;; Hash n bytes at m behind the 64 bytes at p, if any, through both entries. The digests go to d and d + 40. They must
+;; agree with each other and with the word that am_codec_s_digest returns.
+(def- sha-both ((m i64) (n i64) (p i64) (d i64) (work i64)) -> bool !ffi
+  (c-fill d 80 165)
+  (let* ((rc (c-sha m n p (if (fx= p 0) 0 64) d 32 work 288 (fx+ work 288) 64))
+         (first (digest? m n p (fx+ d 40) 32 (fxand n 1) d)))
+    (and (fx= rc 0) first (fx= (c-same d 32 (fx+ d 40) 32) 1)
+         (fx= (ffi-read-u8 d 32) 165) (fx= (ffi-read-u8 d 72) 165))))
+
+;; Fold the digests of the first n = 0 to 200 bytes of text. They end at `end`, or start 64 KiB before it, with the
+;; prefix on the other side.
+(def- sha-sweep ((g i64) (text i64) (end i64) (last bool) (prefixed bool) (n i64) (d i64) (work i64)) -> bool !ffi
+  (if (fx> n 200) (fx= (c-pinned g 16 (if prefixed 13 12)) 1)
+    (let* ((start (fx- end 65536)) (m (if last (fx- end n) start)) (p (if last start (fx- end 64))))
+      (c-copy m n text n)
+      (c-copy p 64 (fx+ text 100) 64)
+      (if (sha-both m n (if prefixed p 0) d work)
+        (progn
+          (c-fold g 16 d 32)
+          (sha-sweep g text end last prefixed (fx+ n 1) d work))
+        nil))))
+(def- sha-sweeps ((g i64) (text i64) (end i64) (k i64) (d i64) (work i64)) -> bool !ffi
+  (if (fx= k 4) t
+    (progn
+      (c-start g 16)
+      (and (sha-sweep g text end (fx= (fxand k 1) 0) (fx> k 1) 0 d work) (sha-sweeps g text end (fx+ k 1) d work)))))
+
+;; Whether a digest of 3 bytes at m stores just the whole words that fit into n bytes at d.
+(def- sha-room? ((m i64) (n i64) (want i64) (d i64) (blank i64)) -> bool !ffi
+  (let ((k (fxand (if (fx> n 32) 32 n) 56)))
+    (c-fill d 80 165)
+    (and (digest? m 3 0 d n 0 want) (fx= (c-same d k want k) 1)
+         (fx= (c-same (fx+ d k) (fx- 80 k) blank (fx- 80 k)) 1))))
+
+;; Whether am_codec_s_sha256 refuses n bytes at m behind pn bytes, or too little room for the digest or its work.
+(def- sha-refuses? ((m i64) (n i64) (pn i64) (on i64) (wn i64) (d i64) (work i64)) -> bool !ffi
+  (fx= (c-sha m n m pn d on work wn 0 0) -1))
+(def- digest-refuses? ((m i64) (n i64) (p i64) (out i64) (on i64)) -> bool !ffi
+  (fx= (c-refused (c-hash m n p out on 1)) 1))
+
+;; Calls that must return -1 and do nothing else. m is a readable input or one whose first load ends the process. `top`
+;; is where addresses end, `long` bytes are more than there can be, and `over` more than there can be at m.
+(def- sha-refusals ((m i64) (d i64) (blank i64) (work i64)) -> bool !ffi
+  (let* ((top (address-end)) (long (if (fx= top 0) (fxshl 1 59) top)) (over (fx+ (fx- top m) 1)))
+    (c-fill d 80 165)
+    (c-fill work 288 165)
+    (and (refuses-extremes? m d work) (sha-refuses? m -1 0 32 288 d work) (sha-refuses? m -64 64 32 288 d work)
+         (sha-refuses? m long 0 32 288 d work) (sha-refuses? m long 64 32 288 d work)
+         (sha-refuses? m over 0 32 288 d work) (sha-refuses? m over 64 32 288 d work)
+         (sha-refuses? m 3 1 32 288 d work) (sha-refuses? m 3 63 32 288 d work) (sha-refuses? m 3 65 32 288 d work)
+         (sha-refuses? m 3 128 32 288 d work) (sha-refuses? m 3 -64 32 288 d work)
+         (sha-refuses? m 3 0 31 288 d work) (sha-refuses? m 3 64 -1 288 d work) (sha-refuses? m 3 0 32 287 d work)
+         (digest-refuses? m -1 0 d 32) (digest-refuses? m -64 m d 32) (digest-refuses? m long m d 32)
+         (digest-refuses? m over 0 d 32) (digest-refuses? m over m d 32)
+         (digest-refuses? m 3 m d -1) (digest-refuses? m 3 m d long)
+         ;; No output address, and ranges that would wrap around. The output is checked before the inputs.
+         (digest-refuses? m 3 m 0 32) (digest-refuses? m 3 m 0 8) (digest-refuses? m 3 m (fx- top 31) 32)
+         (digest-refuses? m 3 m (fx- top 7) 8) (digest-refuses? 0 3 m d 32) (digest-refuses? (fx- top 2) 3 m d 32)
+         (digest-refuses? d 3 (fx- top 63) d 32)
+         (fx= (c-same d 80 blank 80) 1) (fx= (c-same work 288 blank 288) 1))))
+
+;; Room for a digest, and null messages without bytes, alone and behind a prefix.
+(def- sha-limits ((m i64) (want i64) (d i64) (blank i64) (work i64)) -> bool !ffi
+  (c-sha m 3 0 0 want 32 work 288 (fx+ work 288) 64)
+  (let ((room (and (sha-room? m 0 want d blank) (sha-room? m 7 want d blank) (sha-room? m 8 want d blank)
+                   (sha-room? m 31 want d blank) (sha-room? m 32 want d blank) (sha-room? m 40 want d blank))))
+    (c-sha m 0 0 0 want 32 work 288 (fx+ work 288) 64)
+    (c-sha 0 0 0 0 d 32 work 288 (fx+ work 288) 64)
+    (let ((empty (and (fx= (c-same d 32 want 32) 1) (digest? 0 0 0 0 0 1 want))))
+      (c-sha m 0 blank 64 want 32 work 288 (fx+ work 288) 64)
+      (c-sha 0 0 blank 64 d 32 work 288 (fx+ work 288) 64)
+      (and room empty (fx= (c-same d 32 want 32) 1) (digest? 0 0 blank 0 0 1 want)))))
+
+(def- run-sha () -> i64 !ffi
+  (let* ((end (fence)) (text (alloc 65535)) (g (alloc 16)) (d (alloc 80)) (want (alloc 32)) (blank (alloc 288))
+         (work (alloc 352)))
+    (c-ramp text 65535)
+    (c-fill blank 288 165)
+    (let* ((short (sha-sweeps g text end 0 d work))
+           (long (progn (c-start g 16) (and (sha-both text 65535 0 d work) (fx= (c-fold g 16 d 32) 0)
+                                            (fx= (c-pinned g 16 14) 1))))
+           (limits (sha-limits text want d blank work))
+           (refusals (and (sha-refusals text d blank work) (sha-refusals end d blank work))))
+      (release text) (release g) (release d) (release want) (release blank) (release work)
+      (must (and short long limits refusals)))))
+
 ;; Writers and headers, in blocks that end where their buffers do.
 (def- run-writers () -> i64 !ffi
   (let* ((w (alloc 24)) (small (alloc 64)) (blank (alloc 512)) (want (alloc 525)) (got (alloc 512))
@@ -575,7 +669,9 @@
       (release s) (release g) (release hdr) (release recs) (release packet) (release b)
       rc)))
 
-(def run () -> i64 (!ffi !io) (let ((rc (run-writers))) (if (fx= rc 0) (run-decoder) rc)))
+(def run () -> i64 (!ffi !io)
+  (let* ((sha (run-sha)) (rc (if (fx= sha 0) (run-writers) sha)))
+    (if (fx= rc 0) (run-decoder) rc)))
 
 ;; Node calls run, and a native process main.
 (export-c "run" run () -> i32)

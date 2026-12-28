@@ -448,31 +448,29 @@ static inline int64_t am_sat_sub_i64(int64_t a, int64_t b) {
 int64_t am_codec_s_sha256(const uint8_t *msg_base, int64_t msg_len, const uint8_t *prefix_base, int64_t prefix_len,
                           uint8_t *out_base, int64_t out_len, uint8_t *work_base, int64_t work_len,
                           uint8_t *tail_base, int64_t tail_len);
-#pragma GCC visibility pop
-
-static inline void am_sha256(const uint8_t *data, size_t n, uint8_t out[32]) {
-    uint8_t work[288], tail[64];
-    am_codec_s_sha256(data, (int64_t)n, NULL, 0, out, 32, work, sizeof(work), tail, sizeof(tail));
-}
-
-#ifndef ALIEN_TOUCH_RELEASE
-#pragma GCC visibility push(hidden)
 int64_t am_reload_s_hmac_pad(uint8_t *pad_base, int64_t pad_len, int64_t outer);
 int64_t am_reload_s_hmac_wipe(uint8_t *pad_base, int64_t pad_len, uint8_t *inner_base, int64_t inner_len,
                               uint8_t *work_base, int64_t work_len, uint8_t *tail_base, int64_t tail_len);
 #pragma GCC visibility pop
 
-/* Typed Alien-S cannot call across object modules on Wasm32; sequence the common SHA leaf here. */
+static inline void am_sha256(const uint8_t *data, size_t n, uint8_t out[32]) {
+    uint8_t work[288];
+    if (am_codec_s_sha256(data, n, NULL, 0, out, 32, work, 288, NULL, 0)) __builtin_trap();
+}
+
+#ifndef ALIEN_TOUCH_RELEASE
+/* Refuses before it reads the key. */
 static inline void am_hmac_sha256(const uint8_t *key, size_t key_len,
                                   const uint8_t *msg, size_t msg_len, uint8_t out[32]) {
-    uint8_t pad[64] = {0}, inner[32], work[288], tail[64];
-    if (key_len > sizeof(pad)) am_codec_s_sha256(key, (int64_t)key_len, NULL, 0, pad, 32, work, 288, tail, 64);
-    else if (key_len != 0) am_memcpy(pad, key, key_len);
+    uint8_t pad[64] = {0}, inner[32], work[288];
+    bool bad = !out || (!key && key_len) || (!msg && msg_len) || ((uint64_t)key_len | msg_len) >> 59;
+    if (!bad && key && key_len <= 64) am_memcpy(pad, key, key_len);
+    bad = bad || (key_len > 64 && am_codec_s_sha256(key, key_len, NULL, 0, pad, 32, work, 288, NULL, 0));
     am_reload_s_hmac_pad(pad, 64, 0);
-    am_codec_s_sha256(msg, (int64_t)msg_len, pad, 64, inner, 32, work, 288, tail, 64);
+    bad = bad || am_codec_s_sha256(msg, msg_len, pad, 64, inner, 32, work, 288, NULL, 0);
     am_reload_s_hmac_pad(pad, 64, 1);
-    am_codec_s_sha256(inner, 32, pad, 64, out, 32, work, 288, tail, 64);
-    am_reload_s_hmac_wipe(pad, 64, inner, 32, work, 288, tail, 64);
+    bad = bad || am_codec_s_sha256(inner, 32, pad, 64, out, 32, work, 288, NULL, 0);
+    if (am_reload_s_hmac_wipe(pad, 64, inner, 32, work, 288, NULL, 0) | bad) __builtin_trap();
 }
 #endif
 
