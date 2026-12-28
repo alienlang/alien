@@ -1,5 +1,6 @@
 ;;; tests/game/test_flagship_2d_3d_rollback.aln -- Pure-Alien tests for Plasma Rift (2D),
 ;;; Hyperion 3D (3D), lib/game/math3d.aln, and lib/game/rollback.aln.
+;;; The packet builders and steppers live by topic under tests/game/test_flagship_2d_3d_rollback_mods/.
 
 (import result :as r)
 (import game.core :as gcore)
@@ -7,18 +8,8 @@
 (import game.rollback :as grb)
 (import plasma_rift :as pr)
 (import hyperion_3d :as h3)
-(import game_test_helpers :only (agin))
-
-(def- fail ((code i64)) -> i64 code)
-
-;; AGIN v1 packet with keys down and the pointer at (px, py).
-(def- mk-agin ((kd i64) (px f64) (py f64)) -> str (agin kd 0 px py 0))
-
-(def- step-pr ((st pr/PlasmaState) (n i64)) -> pr/PlasmaState
-  (if (fx<= n 0) st (step-pr (cdr (pr/pr-step st (mk-agin 0 180.0 480.0) "" 16667)) (fx- n 1))))
-
-(def- step-h3 ((st h3/HyperionState) (n i64)) -> h3/HyperionState
-  (if (fx<= n 0) st (step-h3 (cdr (h3/h3-step st (mk-agin 0 180.0 420.0) "" 16667)) (fx- n 1))))
+(import test_flagship_2d_3d_rollback_mods.packets :only (fail))
+(import test_flagship_2d_3d_rollback_mods.stepping :only (step-pr step-h3))
 
 (def main () -> i64
   (let* (;; 1. Rollback kernel invariants

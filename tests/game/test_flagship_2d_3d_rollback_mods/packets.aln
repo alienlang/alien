@@ -1,0 +1,11 @@
+;;; tests/game/test_flagship_2d_3d_rollback_mods/packets.aln -- Failure codes and AGIN packet builder for test_flagship_2d_3d_rollback.aln.
+
+(module test_flagship_2d_3d_rollback_mods.packets
+  (export fail mk-agin)
+  (import game_test_helpers :only (agin))
+
+  (def fail ((code i64)) -> i64 code)
+
+  ;; AGIN v1 packet with keys down and the pointer at (px, py).
+  (def mk-agin ((kd i64) (px f64) (py f64)) -> str (agin kd 0 px py 0))
+)

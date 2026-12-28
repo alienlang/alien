@@ -9,75 +9,11 @@
 ;;; Node, and ends with one live run in this checkout. Needs Node. The live run also uses Go and Bun when present.
 ;;; --stand-in BENCHMARK runs only the stand-in groups, on a compiled benchmark. The suite runs itself that way with
 ;;; TMPDIR inside this checkout and with a relative TMPDIR that needs quoting.
+;;; The compile gates, runs, and CLI helpers live by topic under tests/game/test_games_bench_runner_mods/.
 
 (import sh :as sh)
-(import bench_runner.support :only (chk Ctx ctx-dir ctx-elf make-ctx pass strict-build))
-(import bench_runner.bridge :only (check-bridge check-numbers))
-(import bench_runner.checkout :only (make-checkout))
-(import bench_runner.reports :only (check-forwarding check-full check-go-lookup check-goldens check-skips goldens))
-(import bench_runner.faults :only (check-faults check-interrupts check-plants faults latency-faults plants))
-(import bench_runner.refusals :only (check-controls-first check-refusals))
-(import bench_runner.stdio :only (check-stdio-errors))
-(import bench_runner.live :only (check-live check-tmpdir-in-checkout check-tmpdir-with-spaces))
-
-;; ---- Compile gates ----
-
-;; Modules that must compile without any capability.
-(def- pure-modules () -> (list str)
-  (list "games_bench_json" "games_bench_checks" "games_bench_report" "games_bench_selftest"))
-
-;; Compile the pure modules in turn.
-(def- build-pure ((ctx Ctx) (names (list str))) -> bool (!io !fs-ro !exec)
-  (or (null names)
-      (and (strict-build ctx (cat "bench/games/" (car names) ".aln")
-                         (list "--caps" "none" "--lib" "--out-obj" (sh/path-join (ctx-dir ctx) (cat (car names) ".o"))))
-           (build-pure ctx (cdr names)))))
-
-;; Compile everything, this suite included.
-(def- check-builds ((ctx Ctx)) -> bool (!io !fs-ro !exec)
-  (and (build-pure ctx (pure-modules))
-       (strict-build ctx "bench/games/run_all_benchmarks.aln" (list "--out-elf" (ctx-elf ctx)))
-       (strict-build ctx "tests/game/test_games_bench_runner.aln"
-                     (list "--out-elf" (sh/path-join (ctx-dir ctx) "suite")))
-       (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none")))
-
-;; ---- Entry point ----
-
-;; Groups that need only the compiled benchmark and a stand-in checkout.
-(def- check-stand-in ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
-  (let ((fake (sh/path-join (ctx-dir ctx) "checkout")))
-    (and (make-checkout ctx fake) (check-full ctx fake) (check-skips ctx fake) (check-goldens ctx fake (goldens) 0)
-         (check-go-lookup ctx fake) (check-forwarding ctx fake) (check-plants ctx fake (plants))
-         (check-interrupts ctx fake (list "INT" "TERM" "KILL"))
-         (check-faults ctx fake (append (faults) (latency-faults)) 0) (check-refusals ctx fake)
-         (check-stdio-errors ctx fake))))
-
-;; Run every group in dir, stopping at the first failure. A given benchmark program (built) limits the run to the
-;; stand-in groups, which use a copy of it in dir.
-(def- run-all ((root str) (node str) (built (? str)) (dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((ctx (make-ctx root (sh/path-join dir "games_bench") node dir)))
-    (if (null built)
-      (and (check-builds ctx) (check-bridge ctx) (check-numbers ctx) (check-stand-in ctx)
-           (check-controls-first ctx (sh/path-join dir "checkout")) (check-tmpdir-in-checkout ctx)
-           (check-tmpdir-with-spaces ctx) (check-live ctx))
-      (and (chk (sh/cp-file built (ctx-elf ctx)) "copy the benchmark") (check-stand-in ctx)))))
-
-;; Checkout of this script, or the working directory for a compiled copy.
-(def- repo-root () -> str (!fs-ro !exec)
-  (let ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
-        (cwd (sh/cwd)))
-    (cond
-      ((equal (sh/basename script) "test_games_bench_runner.aln")
-       (sh/dirname (sh/dirname (sh/dirname script))))
-      ((null cwd) ".")
-      (t cwd))))
-
-;; Benchmark program named by --stand-in, or nil without arguments.
-(def- built-arg ((args (list str))) -> (? str)
-  (cond
-    ((null args) nil)
-    ((and (equal (car args) "--stand-in") (fx= (len args) 2)) (nth 1 args))
-    (t (error "usage: test_games_bench_runner.aln [--stand-in BENCHMARK]"))))
+(import test_games_bench_runner_mods.runner :only (run-all))
+(import test_games_bench_runner_mods.cli :only (repo-root built-arg))
 
 ;; Run the suite in a private directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

@@ -1,0 +1,34 @@
+;;; tests/game/test_saucer_breaker_mods/agov.aln -- AGOV live tuning checks for test_saucer_breaker.aln.
+
+(module test_saucer_breaker_mods.agov
+  (export check-agov)
+  (import result :as r)
+  (import game.core :as gcore)
+  (import saucer_breaker :as sb)
+  (import test_saucer_breaker_mods.packets :only (make-agin))
+
+  (def check-agov () -> i64
+    (let* ((st0 (sb/sb-init 777 360 640))
+           (defaults (gcore/ag-param-contract-defaults (sb/sb-param-contract)))
+           (tuned (f64-vec-set defaults 0 420.0))
+           (agov (gcore/ag-encode-agov-params-only 7 tuned))
+           (in-launch (make-agin 4 4 180.0 0))
+           (res (sb/sb-step st0 in-launch agov 16667))
+           (st1 (cdr res))
+           (snap (sb/sb-snapshot st1)))
+      (cond
+        ((not (fx= (car res) 1)) 201)
+        ((not (fx= (sb/sb-state-mutator-gen st1) 7)) 202)
+        ((not (fx= (len snap) 1728)) 203)
+        (t
+         (match (sb/sb-restore snap)
+           ((r/Err _) 204)
+           ((r/Ok st-r)
+            (let* ((in-idle (make-agin 0 0 180.0 0))
+                   (st-r2 (cdr (sb/sb-step st-r in-idle "" 16667)))
+                   (st-12 (cdr (sb/sb-step st1 in-idle "" 16667))))
+              (cond
+                ((not (fx= (sb/sb-state-mutator-gen st-r) 7)) 205)
+                ((not (gcore/ag-bytes-eq? (sb/sb-render st-r2) (sb/sb-render st-12))) 206)
+                (t 0)))))))))
+)

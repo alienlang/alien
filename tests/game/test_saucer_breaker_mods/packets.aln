@@ -1,0 +1,16 @@
+;;; tests/game/test_saucer_breaker_mods/packets.aln -- AGIN packet builder and repeated stepping for test_saucer_breaker.aln.
+
+(module test_saucer_breaker_mods.packets
+  (export make-agin step-n)
+  (import saucer_breaker :as sb)
+  (import game_test_helpers :only (agin))
+
+  ;; AGIN v1 packet with keys, pointer x at y 560 and pointer flags.
+  (def make-agin ((kdown i64) (kpress i64) (px f64) (pflags i64)) -> str (agin kdown kpress px 560.0 pflags))
+
+  (def step-n ((st sb/SbState) (in str) (n i64)) -> sb/SbState
+    (if (fx<= n 0)
+      st
+      (let ((res (sb/sb-step st in "" 16667)))
+        (step-n (cdr res) in (fx- n 1)))))
+)

@@ -1,0 +1,51 @@
+;;; tests/game/bench_g4_test_mods/runner.aln -- Private-directory run for bench_g4_test.aln.
+
+(module bench_g4_test_mods.runner
+  (export probe-unpriv run-all)
+  (import sh :as sh)
+  (import bench_g4.support :only (StrList chk ctx-fake fake make-ctx skip))
+  (import bench_g4.bridge :only (check-bridge check-oracle impostors))
+  (import bench_g4.checkout :only (make-checkout))
+  (import bench_g4.places :only (check-commands check-node check-places check-tmpdir check-usage files-refused
+                                        in-checkout-p))
+  (import bench_g4.faults :only (check-detached check-ends check-faults check-replaced check-scan
+                                        check-stuck-scratch edits-json faults output-faults))
+  (import bench_g4.stdio :only (check-isolation check-stdio-errors))
+  (import bench_g4.live :only (check-live))
+  (import bench_g4_test_mods.builds :only (check-builds check-core))
+
+  ;; ---- Entry point ----
+
+  ;; Command prefix that drops root DAC capabilities so permission checks run with zero skips under unshare -r.
+  (def probe-unpriv () -> StrList (!fs-ro !exec)
+    (let* ((sp (or (sh/sys-which "setpriv") "/usr/bin/setpriv"))
+           (caps (list sp "--inh-caps=-all" "--bounding-set=-all" "--ambient-caps=-all"))
+           (nobody (list sp "--reuid=65534" "--regid=65534" "--clear-groups")))
+      (cond
+        ((fx= (at (sh/exec-timeout 10 nil (append caps (list "/bin/true")) "") 0) 0) caps)
+        ((fx= (at (sh/exec-timeout 10 nil (append nobody (list "/bin/true")) "") 0) 0) nobody)
+        (t nil))))
+
+  ;; Run every group in dir, stopping at the first failure. Refuses TMPDIR inside any Alien checkout before running any
+  ;; test that could touch tracked bench/games/results_g4.json. Under root/unshare -r, permission checks drop
+  ;; capabilities via setpriv so every check runs with zero skips.
+  (def run-all ((root str) (node str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+    (if (in-checkout-p dir)
+      (chk nil (cat "TMPDIR must be outside any Alien checkout: " dir))
+      (let* ((root-user (equal (at (sh/exec-cmd (list "id" "-u") "") 1) "0\n"))
+             (unpriv (if root-user (probe-unpriv) nil))
+             (unpriv-ok (or (not root-user) (not (null unpriv))))
+             (c (make-ctx root (sh/path-join dir "bench_g4") node dir (sh/path-join dir "check out's") unpriv)))
+        (sh/mkdir-p (ctx-fake c))
+        (and (check-builds c) (check-core c (list "-O1" "-O2")) (check-bridge c) (check-oracle c) (make-checkout c)
+             (check-commands c) (check-places c) (check-tmpdir c unpriv-ok) (check-node c unpriv-ok)
+             (files-refused c (impostors))
+             (check-faults c (faults) 0)
+             (progn (write-file (fake c "g4b.json") (edits-json)) (check-faults c (output-faults) 0))
+             (sys-unlink (fake c "g4b.json"))
+             (if unpriv-ok
+               (check-stuck-scratch c)
+               (skip "stuck scratch directory check: running as root without setpriv")) (check-ends c) (check-detached c)
+             (check-scan c)
+             (check-replaced c) (check-usage c unpriv-ok) (check-isolation c) (check-stdio-errors c) (check-live c)))))
+)

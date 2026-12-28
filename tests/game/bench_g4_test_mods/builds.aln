@@ -1,0 +1,29 @@
+;;; tests/game/bench_g4_test_mods/builds.aln -- Strict builds and pure core checks for bench_g4_test.aln.
+
+(module bench_g4_test_mods.builds
+  (export check-builds check-core)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx StrList build chk ctx-elf has-text pass strict work))
+
+  ;; Compile both programs and all modules.
+  (def check-builds ((c Ctx)) -> bool (!io !fs-ro !exec)
+    (let (((pure StrList) (list "--caps" "none" "--lib" "--out-obj" (work c "lib.o"))))
+      (and (build c "bench/games/bench_g4_core.aln" pure)
+           (build c "tests/game/bench_g4_core_checks.aln" pure)
+           (build c "bench/games/games_bench_host.aln" (list "--lib" "--out-obj" (work c "lib.o")))
+           (build c "bench/games/bench_g4.aln" (list "--out-elf" (ctx-elf c)))
+           (build c "tests/game/bench_g4_test.aln" (list "--out-elf" (work c "suite")))
+           (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none"))))
+
+  ;; Run the pure checks at each level. Exit status and printed result must both be 0. They take a few seconds, and the
+  ;; time limit is far below the minutes that a quadratic selection needs for their 200,000 items.
+  (def check-core ((c Ctx) (levels StrList)) -> bool (!io !fs-ro !exec)
+    (if (null levels)
+      (pass "pure checks at -O1 and -O2")
+      (let* ((r (sh/exec-timeout 60 nil
+                  (strict c "tests/game/bench_g4_core_checks.aln" (list (car levels) "--caps" "none" "--run" "main")) ""))
+             (out (at r 1)))
+        (and (chk (and (fx= (at r 0) 0) (or (equal out "0\n") (has-text out "\n0\n")))
+                  (cat "bench_g4_core_checks " (car levels) ": " out (at r 2)))
+             (check-core c (cdr levels))))))
+)

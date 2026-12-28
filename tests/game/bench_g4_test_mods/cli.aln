@@ -1,0 +1,13 @@
+;;; tests/game/bench_g4_test_mods/cli.aln -- Checkout root for bench_g4_test.aln.
+
+(module bench_g4_test_mods.cli
+  (export repo-root)
+  (import sh :as sh)
+
+  ;; Checkout of this script, or the working directory for a compiled copy.
+  (def repo-root () -> str (!fs-ro !exec)
+    (let ((script (or (sh/getenv "ALIEN_SCRIPT_PATH") "")))
+      (if (equal (sh/basename script) "bench_g4_test.aln")
+        (sh/dirname (sh/dirname (sh/dirname (or (sh/abs-path script) ""))))
+        (or (sh/cwd) "."))))
+)

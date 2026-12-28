@@ -1,0 +1,28 @@
+;;; tests/game/test_games_bench_runner_mods/builds.aln -- Strict compile gates for test_games_bench_runner.aln.
+
+(module test_games_bench_runner_mods.builds
+  (export pure-modules build-pure check-builds)
+  (import sh :as sh)
+  (import bench_runner.support :only (Ctx ctx-dir ctx-elf pass strict-build))
+
+  ;; ---- Compile gates ----
+
+  ;; Modules that must compile without any capability.
+  (def pure-modules () -> (list str)
+    (list "games_bench_json" "games_bench_checks" "games_bench_report" "games_bench_selftest"))
+
+  ;; Compile the pure modules in turn.
+  (def build-pure ((ctx Ctx) (names (list str))) -> bool (!io !fs-ro !exec)
+    (or (null names)
+        (and (strict-build ctx (cat "bench/games/" (car names) ".aln")
+                           (list "--caps" "none" "--lib" "--out-obj" (sh/path-join (ctx-dir ctx) (cat (car names) ".o"))))
+             (build-pure ctx (cdr names)))))
+
+  ;; Compile everything, this suite included.
+  (def check-builds ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+    (and (build-pure ctx (pure-modules))
+         (strict-build ctx "bench/games/run_all_benchmarks.aln" (list "--out-elf" (ctx-elf ctx)))
+         (strict-build ctx "tests/game/test_games_bench_runner.aln"
+                       (list "--out-elf" (sh/path-join (ctx-dir ctx) "suite")))
+         (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none")))
+)
