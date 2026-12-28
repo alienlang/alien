@@ -689,9 +689,87 @@
                  (list "build/alien-run" "--lib-dir" "lib" script tier dir))))
     (vec id argv nil nil 1800)))
 
-;; The job specs of every suite, in registry order.
+;; The job specs of every suite, in submission order.
 (def- suite-specs ((ids (list str)) (tier str) (scratch str)) -> (list (vec any)) (!io !fs !fs-ro)
   (if (null ids) nil (cons (suite-spec (car ids) tier scratch) (suite-specs (cdr ids) tier scratch))))
+
+;; Descending suite times from four-worker fast and full profiles. The registry defines which suites run.
+(def- suite-priority ((tier str)) -> (list str)
+  (if (equal tier "--full")
+    (list "builds" "plan" "metal_emu" "metal_host" "format" "vision" "pure"
+          "packer" "runtime" "speech" "kernels" "bench_protocol" "mobile" "w7_kernels"
+          "wasm" "tokenizer" "abi" "manifest" "fmt" "size")
+    (list "builds" "metal_emu" "format" "packer" "runtime" "pure" "vision"
+          "speech" "plan" "kernels" "bench_protocol" "mobile" "metal_host" "tokenizer"
+          "w7_kernels" "wasm" "abi" "manifest" "fmt" "size")))
+
+;; Keep requested IDs in priority order and retain any IDs absent from the profile at the end.
+(def- select-ids ((ids (list str)) (other (list str)) (included bool)) -> (list str)
+  (cond
+    ((null ids) nil)
+    ((eq (not (null (member (car ids) other))) included)
+     (cons (car ids) (select-ids (cdr ids) other included)))
+    (t (select-ids (cdr ids) other included))))
+
+;; Return the first duplicate ID in ids, or nil when every ID is unique.
+(def- first-dup ((ids (list str)) (seen (map str bool))) -> (? str)
+  (cond
+    ((null ids) nil)
+    ((has seen (car ids)) (car ids))
+    (t (first-dup (cdr ids) (put seen (car ids) t)))))
+
+;; Validate one suite-priority list against registry IDs; returns an error message or nil.
+(def- priority-error ((tier str) (priority (list str)) (registry (list str))) -> (? str)
+  (let ((dup (first-dup priority (map)))
+        (missing (select-ids registry priority nil))
+        (stale (select-ids priority registry nil)))
+    (cond
+      ((not (null dup)) (cat "duplicate suite ID in suite-priority (" (cat tier (cat "): " dup))))
+      ((pairp missing) (cat "missing suite ID in suite-priority (" (cat tier (cat "): " (string-join missing ", ")))))
+      ((pairp stale) (cat "stale suite ID in suite-priority (" (cat tier (cat "): " (string-join stale ", ")))))
+      (t nil))))
+
+;; Validate both fast and full priority tables and self-test the duplicate, missing, and stale guards.
+(def- check-suite-priorities () -> (? str)
+  (let ((reg (suite-ids))
+        (sample (list "a" "b")))
+    (cond
+      ((null (priority-error "self-test-dup" (list "a" "b" "a") sample))
+       "suite-priority guard accepted duplicate ID")
+      ((null (priority-error "self-test-missing" (list "a") sample))
+       "suite-priority guard accepted missing registry ID")
+      ((null (priority-error "self-test-stale" (list "a" "b" "c") sample))
+       "suite-priority guard accepted stale registry ID")
+      (t (let ((fast-err (priority-error "--fast" (suite-priority "--fast") reg)))
+           (if (not (null fast-err)) fast-err
+             (priority-error "--full" (suite-priority "--full") reg)))))))
+
+;; Index the complete worker results, including failures and skips, by suite ID.
+(def- index-results ((results (list (vec any))) (by-id (map str (vec any)))) -> (map str (vec any)) !try
+  (if (null results) by-id
+    (let ((id (at (car results) 0)))
+      (if (has by-id id)
+        (error (cat "[FAIL] ml_mobile: duplicate suite result for " id))
+        (index-results (cdr results) (put by-id id (car results)))))))
+
+;; Restore registry or explicit selection order for reporting.
+(def- results-in-order ((ids (list str)) (by-id (map str (vec any)))) -> (list (vec any))
+  (if (null ids) nil
+    (cons (get by-id (car ids)) (results-in-order (cdr ids) by-id))))
+
+;; Preserve the caller's execution order in serial mode.
+(def- run-suite-jobs ((ids (list str)) (tier str) (jobs i64) (scratch str))
+    -> (list (vec any)) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((priority (suite-priority tier))
+         (scheduled (if (fx<= jobs 1) ids
+                      (append (select-ids priority ids t) (select-ids ids priority nil))))
+         (_ (if (not (fx= (len scheduled) (len ids)))
+              (error (cat "[FAIL] ml_mobile: scheduled " (cat (str (len scheduled))
+                          (cat " suites for " (cat (str (len ids)) " requested"))))) nil)))
+    (if (fx<= jobs 1)
+      (sh/run-parallel jobs (suite-specs scheduled tier scratch))
+      (let ((results (sh/run-parallel jobs (suite-specs scheduled tier scratch))))
+        (results-in-order ids (index-results results (map)))))))
 
 ;; Print each line of text and add every distinct [SKIP] line to seen.
 (def- echo-lines ((lines (list str)) (err bool) (seen (map str bool))) -> (map str bool) !io
@@ -725,7 +803,7 @@
          (_ (sh/mkdir-p scratch))
          (self-test (missing-families "builds" ""))
          (_t (if (fx< (len self-test) 5) (print-err "[FAIL] ml_mobile: the result check accepts an empty suite output") nil))
-         (results (sh/run-parallel jobs (suite-specs ids tier scratch)))
+         (results (run-suite-jobs ids tier jobs scratch))
          (tally (report results 0 (map)))
          (skips (len (map-keys (cdr tally)))))
     (cond
@@ -769,8 +847,11 @@
 ;; A single in-process child already has a private directory. Top-level subsets may omit scratch.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((p (parse-args (cdr (sys-argv)) "--fast" 4 nil nil))
-         (sel (at p 3)) (dir (at p 4)) (ids (if sel (s/split-char sel ",") (suite-ids))))
+         (sel (at p 3)) (dir (at p 4)) (ids (if sel (s/split-char sel ",") (suite-ids)))
+         (priority-err (check-suite-priorities)))
     (cond
+      ((not (null priority-err))
+       (print-err (cat "[FAIL] ml_mobile: " priority-err)) 1)
       ((or (not (at p 0)) (not (valid-suites ids (map))))
        (print-err "usage: run_ml_mobile_tests.aln [--fast|--full] [--jobs N] [--suite ID[,ID...] [DIR] | DIR]")
        2)

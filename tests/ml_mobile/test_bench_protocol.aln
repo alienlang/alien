@@ -35,22 +35,35 @@
 ;; Lookup multi-file input group by name.
 (def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
 
-;; Strictly compile all 7 pure bench/ml_mobile evaluator modules with --strict-types --caps none --lib.
-(def- check-pure-mods ((mods (list str)) (dir str) (fails i64)) -> i64 (!io !exec)
-  (if (null mods)
-    (progn
-      (if (fx= fails 0)
-        (print "[PASS] bench_protocol pure modules: all 7 bench_*.aln modules build with --strict-types --caps none")
-        nil)
-      fails)
-    (let* ((m (car mods))
-           (out (sh/path-join dir (cat (sh/basename m) ".o")))
-           (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none"
-                                 "--file" m "--lib" "--out-obj" out) "")))
-      (if (fx= (at r 0) 0)
-        (check-pure-mods (cdr mods) dir fails)
-        (progn (print-err (cat "[FAIL] pure build " m ": " (at r 2)))
-               (check-pure-mods (cdr mods) dir (fx+ fails 1)))))))
+;; Give each strict evaluator build its own output directory.
+(def- pure-mod-jobs ((mods (list str)) (scratch str)) -> (list (vec any)) !fs
+  (if (null mods) nil
+    (let* ((mod (car mods))
+           (name (sh/basename mod))
+           (dir (sh/path-join scratch name))
+           (_ (sh/mkdir-p dir))
+           (out (sh/path-join dir (cat name ".o"))))
+      (cons (vec mod (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none"
+                          "--file" mod "--lib" "--out-obj" out) nil nil nil)
+            (pure-mod-jobs (cdr mods) scratch)))))
+
+;; Retain failure counts and print compiler diagnostics in module order.
+(def- pure-mod-fails ((results (list (vec any))) (fails i64)) -> i64 !io
+  (if (null results) fails
+    (let ((r (car results)))
+      (if (fx= (at r 1) 0)
+        (pure-mod-fails (cdr results) fails)
+        (progn
+          (print-err (cat "[FAIL] pure build " (at r 0) ": " (at r 3)))
+          (pure-mod-fails (cdr results) (fx+ fails 1)))))))
+
+;; Strictly compile all 7 pure evaluator modules, then report the aggregate result.
+(def- check-pure-mods ((mods (list str)) (scratch str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((fails (pure-mod-fails (sh/run-parallel 4 (pure-mod-jobs mods (sh/path-join scratch "pure"))) 0)))
+    (if (fx= fails 0)
+      (print "[PASS] bench_protocol pure modules: all 7 bench_*.aln modules build with --strict-types --caps none")
+      nil)
+    fails))
 
 ;; Parse CLI args: [--fast|--full] [--from-gen-charts] SCRATCH_DIR -> #(ok from-gc scratch).
 (def- parse-args ((args (list str)) (from-gc bool) (scratch (? str))) -> (vec any)
@@ -62,7 +75,7 @@
     (t (parse-args (cdr args) from-gc (car args)))))
 
 ;; Main suite entry point.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((p (parse-args (cdr (sys-argv)) nil nil)))
     (if (not (at p 0))
       (progn (print-err "usage: test_bench_protocol.aln [--fast|--full] [--from-gen-charts] SCRATCH_DIR") 2)
@@ -73,7 +86,7 @@
              (corpus-p (input-of "corpus"))
              (models-p (input-of "models"))
              (pmods (inputs-of "pure-mods"))
-             (f-pure (if from-gc 0 (check-pure-mods pmods scratch 0)))
+             (f-pure (if from-gc 0 (check-pure-mods pmods scratch)))
              (mdec (sj/decode (read-file models-p)))
              (f-mod (fb/check-true "models-v13-pin-schema"
                                    (and (eq (car mdec) 'ok) (mapp (cdr mdec))

@@ -947,7 +947,7 @@
                     (cons 1 sk))))))))
 
 ;; Optional macOS Swift modulemap compilation & Apple host charged-bound check; [SKIP] off macOS.
-(def- check-apple-swift ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs-ro !exec)
+(def- check-apple-swift ((dir str) (liba str) (model-path str) (host-obj str)) -> (pair i64 i64) (!io !fs-ro !exec)
   (let ((is-mac (host-darwin-p))
         (sw (sh/sys-which "swiftc"))
         (cl (sh/sys-which "clang")))
@@ -961,7 +961,6 @@
                       (sh/exec-cmd (list sw "-typecheck" "-I" "ext/ml_mobile" (input-of "swift-ex")) "")
                       (vec 1 "" (at ca 2))))
                 (hb (cat dir "/ampk_apple_host"))
-                (host-obj (cat dir "/timing-host-aarch64-apple-darwin.o"))
                 (hs (cat dir "/ampk_timing_host_s.o"))
                 (cl-s (if (fx= (at cs 0) 0) (build-leaf "aarch64-apple-darwin" (input-of "apple-host-s") hs nil) cs))
                 (ch (if (fx= (at cl-s 0) 0)
@@ -979,8 +978,54 @@
                     (cons 0 0))
              (progn (print-err (cat "[FAIL] mobile apple swift/host: " (cat (at cs 2) (cat (at rh 2) (cat (at rf 1) (at rd 1)))))) (cons 1 0))))))))
 
+;; Each native leg gets a private output directory and shares the read-only archive and model.
+(def- native-job ((id str) (root str) (liba str) (model str)) -> (vec any) !io
+  (vec id (list (car (sys-argv)) "--native-worker" id root liba model) nil nil nil))
+
+;; The worker reports check counts separately from its output so the parent can preserve the suite tally.
+(def- native-worker ((id str) (root str) (liba str) (model str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (not (member id (list "jni" "timing" "apple")))
+    (progn (print-err (cat "[FAIL] mobile: unknown native worker " id)) 2)
+    (let ((dir (sh/path-join root id)))
+      (if (not (sh/mkdir-p dir))
+        (progn (print-err (cat "[FAIL] mobile " id ": cannot create " dir)) 1)
+        (let ((r (cond
+                   ((equal id "jni") (check-jni-suite dir liba model))
+                   ((equal id "timing") (check-timing-adapter dir liba model))
+                   (t (check-apple-swift dir liba model
+                        (sh/path-join root "timing-host-aarch64-apple-darwin.o"))))))
+          (write-file (sh/path-join dir "counts") (cat (str (car r)) " " (str (cdr r))))
+          (if (fx= (car r) 0) 0 1))))))
+
+;; Print and tally each leg in submission order, counting an incomplete or crashed worker as a failure.
+(def- native-tally ((results (list (vec any))) (root str) (fails i64) (skips i64))
+    -> (pair i64 i64) (!io !fs-ro)
+  (if (null results) (cons fails skips)
+    (let* ((r (car results))
+           (id (at r 0))
+           (rc (at r 1))
+           (_out (if (equal (at r 2) "") nil (print (s/rstrip-nl (at r 2)))))
+           (_err (if (equal (at r 3) "") nil (print-err (s/rstrip-nl (at r 3)))))
+           (path (sh/path-join (sh/path-join root id) "counts"))
+           (parts (if (sh/file-p path) (s/split-ws (read-file path)) nil))
+           (nf (if (fx= (len parts) 2) (s/parse-uint (car parts)) nil))
+           (ns (if (fx= (len parts) 2) (s/parse-uint (cadr parts)) nil)))
+      (if (and (not (null nf)) (not (null ns)) (fx= rc (if (fx= nf 0) 0 1)))
+        (native-tally (cdr results) root (fx+ fails nf) (fx+ skips ns))
+        (progn
+          (print-err (cat "[FAIL] mobile " id ": invalid worker result, exit " (str rc)))
+          (native-tally (cdr results) root (fx+ fails 1) skips))))))
+
+;; Run independent JNI, timing and Apple checks once the shared inputs are ready.
+(def- check-native ((dir str) (liba str) (model str)) -> (pair i64 i64) (!io !fs-ro !exec !actors !try)
+  (native-tally
+    (sh/run-parallel 2 (list (native-job "jni" dir liba model)
+                            (native-job "timing" dir liba model)
+                            (native-job "apple" dir liba model)))
+    dir 0 0))
+
 ;; Entry point.
-(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((dir (sh/mktemp-dir "mlm-mobile"))
         (mk (sh/sys-which "make")))
     (cond
@@ -998,11 +1043,9 @@
                     (fx-r (if (fx= (at mkr 0) 0) (build-mobile-fixture dir) (cons nil (at mkr 2)))))
                (if (not (car fx-r))
                  (progn (sh/rm-rf dir) (print-err (cat "[FAIL] mobile fixture/build: " (cdr fx-r))) 1)
-                 (let* ((rj (check-jni-suite dir liba (cdr fx-r)))
-                        (rt (check-timing-adapter dir liba (cdr fx-r)))
-                        (ra (check-apple-swift dir liba (cdr fx-r)))
-                        (fails (fx+ (car r-art) (fx+ (car rj) (fx+ (car rt) (car ra)))))
-                        (skips (fx+ (cdr r-art) (fx+ (cdr rj) (fx+ (cdr rt) (cdr ra))))))
+                 (let* ((native (check-native dir liba (cdr fx-r)))
+                        (fails (fx+ (car r-art) (car native)))
+                        (skips (fx+ (cdr r-art) (cdr native))))
                    (sh/rm-rf dir)
                    (cond
                      ((fx> fails 0) (print-err (cat "[FAIL] mobile: " (cat (str fails) " failure(s)"))) 1)
@@ -1011,5 +1054,10 @@
                      (t (print "[PASS] mobile: all checks passed") 0)))))))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (if (abi/layouts-ok-p (sh/dirname (input-of "mock-jni"))) (run-cli) 1))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx= (len args) 5) (equal (car args) "--native-worker"))
+       (native-worker (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args)))
+      ((abi/layouts-ok-p (sh/dirname (input-of "mock-jni"))) (run-cli))
+      (t 1))))
