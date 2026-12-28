@@ -223,7 +223,7 @@
     ("lib/os/boot_mods/boot_sm.aln" 260 ())
     ("lib/os/boot_mods/boot_m5_sm.aln" 260 ())
     ("lib/os/boot_mods/boot_codec.aln" 2000 ("result" "os.sys" "os.boot_access"))
-    ("lib/os/boot_mods/boot_blob.aln" 700 ("result" "os.boot_codec"))
+    ("lib/os/boot_mods/boot_blob.aln" 700 ("result" "ct" "os.boot_codec"))
     ("lib/os/boot_mods/boot_sig.aln" 600 ("result" "crypto" "crypto_mldsa" "os.boot_codec"))
     ("lib/os/boot_mods/boot_kdf.aln" 300 ("result" "os.sys" "crypto" "os.boot_codec"))
     ("lib/os/boot_mods/boot_policy_wire.aln" 1400 ("result" "os.sys" "os.boot_codec"))

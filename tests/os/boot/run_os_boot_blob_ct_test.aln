@@ -1,0 +1,489 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
+;;; tests/os/boot/run_os_boot_blob_ct_test.aln -- functional parity and --ct-check of the CID compares in
+;;; lib/os/boot_mods/boot_blob.aln (blob-cid-eq-p, bpk-blob-finish and bpk-blob-check).
+;;; Run from the repository root: build/alien-run --lib-dir lib --lib-dir tests/os tests/os/boot/run_os_boot_blob_ct_test.aln
+;;; 1. Parity: a compiled program compares the shipped check and finish with an equal-based reference over valid
+;;;    blobs and 256 distinct valid-hex single-nibble CID flips across 4 blobs (64 positions each, including the
+;;;    8,192-byte blob), wrong lengths 0/31/33/63/65 and bad chunk sizes 0/3/65537. The driver self-asserts every
+;;;    flip (length 64, lowercase hex, Hamming distance 1 at the exact index) and checks the exact Ok payload.
+;;;    It runs at -O1 and -O2 on x86-64 and, under qemu-aarch64 when present, on AArch64.
+;;; 2. Static: alien-ir-verify --ct-check reads compiler dumps at -O1 and -O2, never -Os. The real imported
+;;;    os.boot_blob/blob-cid-eq-p is checked directly with zero extraction, and the extracted callers (with the
+;;;    shipped imports copied verbatim) are generated from the actual shipped definitions. The guard counts
+;;;    top-level definitions and fails unless each of blob-cid-eq-p, bpk-blob-finish and bpk-blob-check appears
+;;;    exactly once. Secret is the expected CID (and, for finish, its struct field); public is everything else.
+;;;    Shipped specs must pass on x86-64 and AArch64. Planted equal copies with one leak each must be reported with
+;;;    exit code 1 on both targets. Without the verifier a direct run prints [PASS-WITH-SKIPS] with
+;;;    skipped=8, or more when qemu-aarch64 is also missing.
+;;; Scope: dumps at -O1 and -O2 only, no -Os, no timing guarantee. The whole blob CID computation is not constant
+;;; time because blob lengths are public; only the final CID compare is checked. Error texts and precedence are
+;;; unchanged by the compare change.
+
+(import sh :as sh)
+(import str :as s)
+
+;; == 1. Source extraction ==
+
+;; Name that form f defines, or nil when f is no definition.
+(def- defined ((f any)) -> any
+  (if (and (pairp f) (member (car f) '(def def- defmacro struct data type)) (pairp (cdr f)))
+    (if (pairp (car (cdr f))) (car (car (cdr f))) (car (cdr f)))
+    nil))
+
+;; The definition of name among the forms fs, or nil.
+(def- pick ((fs any) (name sym)) -> any
+  (cond ((not (pairp fs)) nil) ((eq (defined (car fs)) name) (car fs)) (t (pick (cdr fs) name))))
+
+;; How many of the top-level forms fs define name.
+(def- count-top ((fs any) (name sym) (n i64)) -> i64
+  (cond ((not (pairp fs)) n)
+        ((eq (defined (car fs)) name) (count-top (cdr fs) name (fx+ n 1)))
+        (t (count-top (cdr fs) name n))))
+
+;; How many top-level definitions of name the module holds in text, or -1 when the module is missing.
+(def- count-in-module ((text str) (module sym) (name sym)) -> i64
+  (let* ((r (try-parse-lisp text)) (fs (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (if (or (not (pairp fs)) (not (pairp (car fs))) (not (eq (car (car fs)) 'module)) (not (eq (car (cdr (car fs))) module)))
+      -1
+      (count-top (cdr (cdr (car fs))) name 0))))
+
+;; The top-level definition of name with a head of heads in the module of text, or nil.
+(def- shipped ((text str) (module sym) (heads (list sym)) (name sym)) -> any
+  (let* ((r (try-parse-lisp text)) (fs (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (if (or (not (pairp fs)) (not (pairp (car fs))) (not (eq (car (car fs)) 'module)) (not (eq (car (cdr (car fs))) module)))
+      nil
+      (let ((d (pick (cdr (cdr (car fs))) name))) (if (and (pairp d) (member (car d) heads)) d nil)))))
+
+;; shipped, failing closed unless exactly one top-level definition of name exists in the whole module.
+(def- need ((text str) (module sym) (heads (list sym)) (name sym)) -> any
+  (let ((c (count-in-module text module name)))
+    (if (not (fx= c 1))
+      (error (cat "boot_blob_ct_test: expected exactly one top-level definition of " (str name) " in " (str module) ", found " (str c)))
+      (or (shipped text module heads name)
+          (error (cat "boot_blob_ct_test: not exactly one top-level definition of " (str name) " in " (str module)))))))
+
+;; Guard that every CID compare definition appears exactly once in os.boot_blob.
+(def- expect-unique-defs ((text str)) -> i64
+  (let ((n1 (count-in-module text 'os.boot_blob 'blob-cid-eq-p))
+        (n2 (count-in-module text 'os.boot_blob 'bpk-blob-finish))
+        (n3 (count-in-module text 'os.boot_blob 'bpk-blob-check)))
+    (if (or (not (fx= n1 1)) (not (fx= n2 1)) (not (fx= n3 1)))
+      (error (cat "boot_blob_ct_test: expected exactly one top-level definition of blob-cid-eq-p, bpk-blob-finish and bpk-blob-check in os.boot_blob, found " (str n1) "," (str n2) "," (str n3)))
+      1)))
+
+;; True when f is an import form.
+(def- import-p ((f any)) -> bool (and (pairp f) (eq (car f) 'import)))
+
+;; The import forms of fs, in order.
+(def- collect-imports ((fs any) (acc (list any))) -> (list any)
+  (cond ((not (pairp fs)) (reverse acc))
+        ((import-p (car fs)) (collect-imports (cdr fs) (cons (car fs) acc)))
+        (t (collect-imports (cdr fs) acc))))
+
+;; The shipped import forms of module in text, verbatim.
+(def- shipped-imports ((text str) (module sym)) -> (list any)
+  (let* ((r (try-parse-lisp text)) (fs (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (if (or (not (pairp fs)) (not (pairp (car fs))) (not (eq (car (car fs)) 'module)) (not (eq (car (cdr (car fs))) module)))
+      nil
+      (collect-imports (cdr (cdr (car fs))) nil))))
+
+;; The shipped import forms as text, one per line.
+(def- imports-text ((xs (list any))) -> str
+  (if (null xs) "" (cat "  " (format-sexp (car xs)) "\n" (imports-text (cdr xs)))))
+
+;; The shipped import forms of module in text, one per line.
+(def- shipped-imports-text ((text str) (module sym)) -> str
+  (imports-text (shipped-imports text module)))
+
+;; == 2. Functional parity ==
+
+;; Program that compares shipped results with an equal-based reference; prints PARITY_OK and the count.
+(def- parity-program () -> str
+  (cat "(import os.boot_blob :as bb)\n(import result :as res)\n(import str :as s)\n"
+       "(def- hex-value ((b i64)) -> i64\n  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))\n        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))\n        (t -1)))\n"
+       "(def- hex-char ((v i64)) -> i64 (if (fx< v 10) (fx+ v 48) (fx+ v 87)))\n"
+       "(def- hex-flip ((h str) (i i64)) -> str\n  (let ((v (hex-value (byte h i))))\n    (cat (sub h 0 i) (bytes-byte (hex-char (fxxor v 1))) (sub h (fx+ i 1) (len h)))))\n"
+       "(def- hex-decode-loop ((h str) (i i64) (sb !strbuf)) -> str\n  (if (fx>= i (len h)) (strbuf-to-str sb)\n    (let ((hi (hex-value (byte h i))) (lo (hex-value (byte h (fx+ i 1)))))\n      (hex-decode-loop h (fx+ i 2) (strbuf-push-byte! sb (fxxor (fxshl hi 4) lo))))))\n"
+       "(def- hex-flip-cid ((cid str) (i i64)) -> str\n  (hex-decode-loop (hex-flip (s/bytes-to-hex cid) i) 0 (strbuf-new 32)))\n"
+       "(def- valid-hex-byte-p ((b i64)) -> bool (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))))\n"
+       "(def- valid-hex-p ((h str) (i i64)) -> bool (if (fx>= i (len h)) t (and (valid-hex-byte-p (byte h i)) (valid-hex-p h (fx+ i 1)))))\n"
+       "(def- hamming-rest-ok ((a str) (b str) (k i64) (i i64)) -> bool\n  (if (fx>= k (len a)) t\n    (if (fx= k i) (hamming-rest-ok a b (fx+ k 1) i)\n      (and (fx= (byte a k) (byte b k)) (hamming-rest-ok a b (fx+ k 1) i)))))\n"
+       "(def- flipped-ok-p ((orig str) (flip str) (i i64)) -> bool\n  (and (fx= (len flip) 64) (valid-hex-p flip 0) (not (fx= (byte orig i) (byte flip i))) (hamming-rest-ok orig flip 0 i)))\n"
+       "(def- flip-self-check ((cid str) (i i64) (acc i64)) -> i64\n  (if (fx>= i 64) acc\n    (let* ((orig (s/bytes-to-hex cid)) (flip (hex-flip orig i)))\n      (if (flipped-ok-p orig flip i) (flip-self-check cid (fx+ i 1) (fx+ acc 1))\n        (error (cat \"PARITY_FAIL hex flip at \" (str i)))))))\n"
+       "(def- self-check ((data str) (chunk i64)) -> i64 (flip-self-check (bb/bpk-blob-cid data chunk) 0 0))\n"
+       "(def- good-chunk-p ((cs i64)) -> bool (and (fx>= cs 1) (fx<= cs 65536) (fx= (fxand cs (fx- cs 1)) 0)))\n"
+       "(def- result-key ((r (res/Result bool str))) -> str (if (res/err-p r) (res/err-err r) (if (equal (res/ok-val r) t) \"ok\" (cat \"ok:\" (str (res/ok-val r))))))\n"
+       "(def- case-ok ((r (res/Result bool str)) (want str)) -> i64\n  (let ((got (result-key r)))\n    (if (equal got want) 1 (error (cat \"PARITY_FAIL want \" want \" got \" got)))))\n"
+       "(def- expected-key ((data str) (cid str) (chunk i64)) -> str\n  (if (or (not (fx= (len cid) 32)) (not (good-chunk-p chunk)))\n    \"ERR_CORRUPT: blob verifier state\"\n    (if (equal (bb/bpk-blob-cid data chunk) cid) \"ok\" \"ERR_CORRUPT: blob CID mismatch\")))\n"
+       "(def- exact-check ((data str) (cid str) (chunk i64)) -> i64\n  (case-ok (bb/bpk-blob-check data cid chunk) (expected-key data cid chunk)))\n"
+       "(def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))\n"
+       "(def- feed-all ((st bb/BlobState) (data str) (off i64) (chunk i64)) -> (res/Result bb/BlobState str)\n  (if (fx>= off (len data)) (res/Ok st) (let ((e (min2 (fx+ off chunk) (len data)))) (let ((r (bb/bpk-blob-feed st (sub data off e)))) (if (res/err-p r) r (feed-all (res/ok-val r) data e chunk))))))\n"
+       "(def- exact-finish ((data str) (cid str) (chunk i64)) -> i64\n  (if (or (not (fx= (len cid) 32)) (not (good-chunk-p chunk)))\n    (case-ok (bb/bpk-blob-finish (bb/bpk-blob-new cid chunk (len data))) (expected-key data cid chunk))\n    (let ((f (feed-all (bb/bpk-blob-new cid chunk (len data)) data 0 chunk)))\n      (if (res/err-p f)\n        (error (cat \"PARITY_FAIL feed \" (res/err-err f)))\n        (case-ok (bb/bpk-blob-finish (res/ok-val f)) (expected-key data cid chunk))))))\n"
+       "(def- all-flips ((data str) (cid str) (chunk i64) (i i64) (acc i64)) -> i64\n  (if (fx>= i 64) acc\n    (all-flips data cid chunk (fx+ i 1)\n      (fx+ acc (fx+ (exact-check data (hex-flip-cid cid i) chunk) (exact-finish data (hex-flip-cid cid i) chunk))))))\n"
+       "(def- length-candidate ((cid str) (n i64)) -> str\n  (if (fx< n (len cid)) (sub cid 0 n)\n    (if (fx= n (len cid)) cid (cat cid (fill (fx- n (len cid)))))))\n"
+       "(def- lengths-case ((data str) (cid str) (chunk i64) (ns (list i64)) (acc i64)) -> i64\n  (if (null ns) acc\n    (lengths-case data cid chunk (cdr ns)\n      (fx+ acc (fx+ (exact-check data (length-candidate cid (car ns)) chunk)\n        (exact-finish data (length-candidate cid (car ns)) chunk))))))\n"
+       "(def- one-data ((data str) (chunk i64)) -> i64\n  (let ((cid (bb/bpk-blob-cid data chunk)))\n    (fx+ (fx+ (exact-check data cid chunk) (exact-finish data cid chunk))\n      (fx+ (all-flips data cid chunk 0 0)\n        (lengths-case data cid chunk (list 0 31 33 63 65) 0)))))\n"
+       "(def- bad-chunk-case ((data str) (cid str) (chunk i64)) -> i64\n  (fx+ (exact-check data cid chunk) (exact-finish data cid chunk)))\n"
+       "(def- fill-loop ((i i64) (n i64) (sb !strbuf)) -> str (if (fx>= i n) (strbuf-to-str sb) (fill-loop (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) 11) 255)))))\n"
+       "(def- fill ((n i64)) -> str (fill-loop 0 n (strbuf-new (if (fx> n 0) n 1))))\n"
+       "(def xa-cli-main () -> i64 !io\n  (let* ((cid (bb/bpk-blob-cid \"hello blob\" 4096))\n         (sc (fx+ (fx+ (self-check \"\" 4096) (self-check \"hello blob\" 4096)) (fx+ (self-check (fill 4097) 4096) (self-check (fill 8192) 4096)))))\n    (if (not (fx= sc 256)) (error (cat \"PARITY_FAIL self-check \" (str sc))) 0)\n    (print (cat \"PARITY_OK \" (str (fx+ (fx+ (one-data \"\" 4096) (one-data \"hello blob\" 4096))\n      (fx+ (fx+ (one-data (fill 4097) 4096) (one-data (fill 8192) 4096))\n        (fx+ (fx+ (bad-chunk-case \"hello blob\" cid 0) (bad-chunk-case \"hello blob\" cid 3))\n          (bad-chunk-case \"hello blob\" cid 65537)))))))\n    0))\n"))
+
+;; == 3. Fixtures ==
+
+;; Stand-ins of blob-callers: stored keeps a text in the program and gives a public zero.
+(def- blob-stubs () -> str
+  (cat "  (def- stored ((s str)) -> i64 (fx- (len (strbuf-to-str (strbuf-push-str! (strbuf-new (len s)) s))) (len s)))\n"
+       "  (def- eq-public ((a str) (b str)) -> bool (fx= (fx+ (stored a) (stored b)) 0))\n"))
+
+;; x with each form equal to from replaced by to.
+(def- swap-all ((x any) (from any) (to any)) -> any
+  (cond ((equal x from) to) ((pairp x) (cons (swap-all (car x) from to) (swap-all (cdr x) from to))) (t x)))
+
+;; True when form f occurs anywhere inside x.
+(def- has-form-p ((x any) (f any)) -> bool
+  (cond ((equal x f) t)
+        ((pairp x) (or (has-form-p (car x) f) (has-form-p (cdr x) f)))
+        (t nil)))
+
+;; Rename the shipped names to the fixture names.
+(def- rename-blob ((x any)) -> any
+  (swap-all x 'blob-cid-eq-p 'eq-public))
+
+;; The definition with one leak, for the leak key ("" means shipped). Either argument order leaks;
+;; a missing call pattern fails with a diagnostic instead of keeping a clean copy.
+(def- leaked-def ((d any) (leak str) (which str)) -> any
+  (cond
+    ((and (equal leak (cat "caller-" which)) (equal which "chk"))
+     (cond ((has-form-p d '(eq-public got cid)) (swap-all d '(eq-public got cid) '(equal got cid)))
+           ((has-form-p d '(eq-public cid got)) (swap-all d '(eq-public cid got) '(equal cid got)))
+           (t (error "boot_blob_ct_test: leaked-def: no (eq-public got cid) or (eq-public cid got) call in bpk-blob-check; pattern not found"))))
+    ((and (equal leak (cat "caller-" which)) (equal which "fin"))
+     (cond ((has-form-p d '(eq-public root cid)) (swap-all d '(eq-public root cid) '(equal root cid)))
+           ((has-form-p d '(eq-public cid root)) (swap-all d '(eq-public cid root) '(equal cid root)))
+           (t (error "boot_blob_ct_test: leaked-def: no (eq-public root cid) or (eq-public cid root) call in bpk-blob-finish; pattern not found"))))
+    (t d)))
+
+;; The shipped struct and the public helpers used by the callers, verbatim.
+(def- caller-head () -> str !fs-ro
+  (let ((text (read-file "lib/os/boot_mods/boot_blob.aln")))
+    (cat "  " (format-sexp (need text 'os.boot_blob '(struct data) 'BlobState)) "\n"
+         "  " (format-sexp (need text 'os.boot_blob '(def def-) 'chunk-ok-p)) "\n"
+         "  " (format-sexp (need text 'os.boot_blob '(def def-) 'state-ok-p)) "\n"
+         "  (def- all-empty-p ((levels (list (list str)))) -> bool (fx= (len levels) 5))\n"
+         "  (def- close-level ((levels (list (list str)))) -> str \"0123456789abcdef0123456789abcdef\")\n"
+         "  (def- bpk-blob-leaf ((chunk str)) -> str \"0123456789abcdef0123456789abcdef\")\n"
+         "  (def- bpk-blob-cid ((data str) (chunk i64)) -> str (if (and (fx> (len data) 0) (fx> chunk 0)) \"0123456789abcdef0123456789abcdef\" \"\"))\n"
+         "  " (format-sexp (need text 'os.boot_blob '(def def-) 'corrupt)) "\n")))
+
+;; The two caller definitions with the helper replaced by the public verdict. Imports are the shipped forms, verbatim.
+(def- blob-callers-text ((leak str)) -> str !fs-ro
+  (let* ((text (read-file "lib/os/boot_mods/boot_blob.aln"))
+        (_u (expect-unique-defs text))
+        (fin (need text 'os.boot_blob '(def def-) 'bpk-blob-finish))
+        (chk (need text 'os.boot_blob '(def def-) 'bpk-blob-check)))
+    (cat "(module blob_callers\n  (export BlobState make-blobstate blobstate-cid blobstate-chunk blobstate-size blobstate-fed blobstate-levels bpk-blob-finish bpk-blob-check)\n"
+         (shipped-imports-text text 'os.boot_blob)
+         (blob-stubs) (caller-head) "  "
+         (format-sexp (leaked-def (rename-blob fin) leak "fin")) "\n  "
+         (format-sexp (leaked-def (rename-blob chk) leak "chk")) "\n)\n")))
+
+;; Program that keeps the extracted caller functions alive.
+(def- driver () -> str
+  (cat "(import blob_callers :as bl)\n"
+       "(def xa-cli-main () -> i64 !io\n  (let* ((x \"0123456789abcdef0123456789abcdef\") (st (bl/make-blobstate x 4096 4096 4096 (list (list x) nil nil nil nil))))\n"
+       "    (print (bl/bpk-blob-check \"data\" x 4096))\n    (print (bl/bpk-blob-finish st)) 0))\n"))
+
+;; Program that keeps the shipped compare alive through its public callers.
+(def- direct-driver () -> str
+  (cat "(import os.boot_blob :as bb)\n"
+       "(def xa-cli-main () -> i64 !io\n  (let* ((x \"0123456789abcdef0123456789abcdef\") (st (bb/bpk-blob-new x 4096 4096)))\n"
+       "    (print (bb/bpk-blob-check \"data\" x 4096))\n    (print (bb/bpk-blob-finish st)) 0))\n"))
+
+;; The extracted caller specs, checked on the extracted module.
+(def- caller-specs () -> (list str)
+  (list "blob_callers/bpk-blob-check:1s" "blob_callers/bpk-blob-finish:0[spppP]"))
+
+;; The real compare spec, checked directly on the shipped module with zero extraction.
+(def- direct-specs () -> (list str)
+  (list "os.boot_blob/blob-cid-eq-p:0s,1s"))
+
+;; == 4. Verifier jobs ==
+
+;; "--ct-check spec" pairs.
+(def- ct-args ((xs (list str))) -> (list str) (if (null xs) nil (cons "--ct-check" (cons (car xs) (ct-args (cdr xs))))))
+
+;; What a run must show: its exit code and a text in its output.
+(struct Want (label str) (code i64) (text str) (isa str) (fail str))
+
+;; Job for sh/run-parallel, with what it must show as its id.
+(def- job ((w Want) (argv (list str))) -> any (vec w argv nil nil 600))
+
+;; Checker job for the fixture dir.
+(def- ct-job ((ivf str) (comp str) (dir str) (lib-dir str) (arch str) (specs (list str)) (w Want)) -> any
+  (job w (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/driver.aln") "--lib-dir" lib-dir "--lib-dir" "lib") (ct-args specs))))
+
+;; Shipped real compare, checked directly on os.boot_blob with zero extraction.
+(def- direct-shipped-want ((arch str)) -> Want
+  (make-want (cat "shipped real blob-cid-eq-p (" arch ", -O1 and -O2)") 0 "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed" arch ""))
+
+;; Shipped extracted callers, checked on the extracted module.
+(def- caller-shipped-want ((arch str)) -> Want
+  (make-want (cat "shipped blob callers (" arch ", -O1 and -O2)") 0 "CT-CHECK SUMMARY PASS: 4 of 4 checks passed, 0 failed" arch ""))
+
+;; Direct shipped job on one target: the real module, never the extracted copy.
+(def- direct-job ((ivf str) (comp str) (dir str) (arch str)) -> any
+  (job (direct-shipped-want arch)
+       (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/direct-driver.aln") "--lib-dir" "lib") (ct-args (direct-specs)))))
+
+;; Leak jobs on one target.
+(def- leak-jobs ((ivf str) (comp str) (dir str) (arch str) (acc (list any))) -> (list any)
+  (let ((specs (caller-specs)))
+    (cons (ct-job ivf comp dir (cat dir "/leak-caller-chk/lib") arch specs (make-want (cat "leak caller check equal reported (" arch ")") 1 "CT-CHECK SUMMARY FAIL: 2 of 4 checks passed, 2 failed" arch "blob_callers/bpk-blob-check:1s"))
+      (cons (ct-job ivf comp dir (cat dir "/leak-caller-fin/lib") arch specs (make-want (cat "leak caller finish equal reported (" arch ")") 1 "CT-CHECK SUMMARY FAIL: 2 of 4 checks passed, 2 failed" arch "blob_callers/bpk-blob-finish:0[spppP]"))
+        acc))))
+
+;; == 5. Parity jobs ==
+
+;; Job of parity: build the program with these flags and run it, under qemu when that is not nil.
+(def- parity-job ((alien str) (dir str) (label str) (flags (list str)) (qemu (? str))) -> any
+  (let ((bin (cat dir "/parity-" (s/replace-all label " " "-"))))
+    (job (make-want (cat "parity against equal reference (" label ")") 0 "PARITY_OK 566" "x86-64" "")
+      (append (list "/bin/sh" "-c" "b=$1; q=$2; shift 2; \"$@\" --bin \"$b\" >&2 && ${q:+\"$q\"} \"$b\"" "sh" bin (if (null qemu) "" qemu) alien)
+              (append flags (list "--caps" "io" "--lib-dir" dir "--lib-dir" "lib" "--file" (cat dir "/parity.aln")))))))
+
+;; Parity jobs.
+(def- parity-jobs ((alien str) (dir str) (qemu (? str)) (acc (list any))) -> (list any) !io
+  (let ((x86 (cons (parity-job alien dir "x86-64 O1" (list "-O1") nil)
+               (cons (parity-job alien dir "x86-64 O2" (list "-O2") nil) acc))))
+    (if (null qemu)
+      (progn (print "[SKIP] run_os_boot_blob_ct_test: AArch64 parity: qemu-aarch64 not found") x86)
+      (cons (parity-job alien dir "AArch64 O1" (list "-O1" "--target" "aarch64-linux") qemu)
+        (cons (parity-job alien dir "AArch64 O2" (list "-O2" "--target" "aarch64-linux") qemu) x86)))))
+
+;; Checker jobs of part 3 on one target: the direct real compare plus the extracted callers and their leaks.
+(def- static-jobs ((ivf str) (comp str) (dir str) (arch str) (acc (list any))) -> (list any)
+  (cons (direct-job ivf comp dir arch)
+        (cons (ct-job ivf comp dir (cat dir "/lib") arch (caller-specs) (caller-shipped-want arch))
+              (leak-jobs ivf comp dir arch acc))))
+
+;; Count the output lines accepted by predicate p.
+(def- count-lines-if ((lines (list str)) (p (fn (str) bool)) (n i64)) -> i64
+  (if (null lines) n (count-lines-if (cdr lines) p (if (p (car lines)) (fx+ n 1) n))))
+
+;; Report headers printed by --ct-check.
+(def- ct-pass-report-p ((line str)) -> bool (s/starts-with line "CT-CHECK PASS ["))
+(def- ct-fail-report-p ((line str)) -> bool (s/starts-with line "CT-CHECK FAIL ["))
+(def- ct-report-line-p ((line str)) -> bool (or (ct-pass-report-p line) (ct-fail-report-p line)))
+(def- ct-violation-line-p ((line str)) -> bool (s/starts-with line "  violation:"))
+
+;; True when the character at i is an identifier byte for the token separator check.
+(def- word-byte-p ((line str) (i i64)) -> bool
+  (let ((b (byte line i)))
+    (or (and (fx<= 48 b) (fx<= b 57)) (and (fx<= 65 b) (fx<= b 90))
+        (and (fx<= 97 b) (fx<= b 122)) (fx= b 95))))
+
+;; True when rt_b_str_eq occurs at i and both sides are at the end or non-word bytes.
+(def- rt-b-str-eq-at-p ((line str) (i i64)) -> bool
+  (let ((token "rt_b_str_eq") (n (len "rt_b_str_eq")))
+    (and (fx<= (fx+ i n) (len line)) (equal (sub line i (fx+ i n)) token)
+         (or (fx= i 0) (not (word-byte-p line (fx- i 1))))
+         (or (fx>= (fx+ i n) (len line)) (not (word-byte-p line (fx+ i n)))))))
+
+;; True when line contains rt_b_str_eq as a whole token, not a longer runtime symbol.
+(def- rt-b-str-eq-search-p ((line str) (i i64)) -> bool
+  (let ((k (string-find line "rt_b_str_eq" i)))
+    (cond ((fx< k 0) nil)
+          ((rt-b-str-eq-at-p line k) t)
+          (t (rt-b-str-eq-search-p line (fx+ k 1))))))
+
+(def- rt-b-str-eq-line-p ((line str)) -> bool (rt-b-str-eq-search-p line 0))
+
+;; True when line is the class line immediately after a violation.
+(def- ct-class-line-p ((line str)) -> bool
+  (and (s/starts-with line "    class:") (not (equal (s/trim (sub line 10 (len line))) ""))))
+
+;; True when every violation line has a non-empty class line directly below it.
+(def- ct-violations-ok-p ((lines (list str))) -> bool
+  (cond ((null lines) t)
+        ((ct-violation-line-p (car lines))
+         (and (pairp (cdr lines)) (ct-class-line-p (cadr lines))
+              (ct-violations-ok-p (cdr lines))))
+        (t (ct-violations-ok-p (cdr lines)))))
+
+;; The function named by a violation line, after the [A]/[B] marker and before the detail.
+(def- violation-fn ((line str)) -> str
+  (let* ((k (string-find line "] " 0))
+         (rest (if (fx< k 0) "" (s/trim (sub line (fx+ k 2) (len line)))))
+         (c (string-find rest ":" 0))
+         (sp (string-find rest " " 0))
+         (e (cond ((and (fx>= c 0) (fx>= sp 0)) (if (fx< c sp) c sp))
+                  ((fx>= c 0) c)
+                  ((fx>= sp 0) sp)
+                  (t (len rest)))))
+    (sub rest 0 e)))
+
+;; True when a violation line names fn.
+(def- violation-fn-ok-p ((line str) (fn str)) -> bool (equal (violation-fn line) fn))
+
+;; True when every violation line names fn.
+(def- all-violations-fn-ok-p ((lines (list str)) (fn str)) -> bool
+  (cond ((null lines) t)
+        ((ct-violation-line-p (car lines))
+         (and (violation-fn-ok-p (car lines) fn) (all-violations-fn-ok-p (cdr lines) fn)))
+        (t (all-violations-fn-ok-p (cdr lines) fn))))
+
+;; Number of helper-sink violation lines of fn for one CT level.
+(def- ct-helper-violation-count ((lines (list str)) (level str) (fn str)) -> i64
+  (count-lines-if lines (lambda ((line str)) -> bool
+                          (and (ct-violation-line-p line) (s/contains line level) (rt-b-str-eq-line-p line) (violation-fn-ok-p line fn))) 0))
+
+;; One rt_b_str_eq sink at Level A and Level B in each optimized report, all in fn.
+(def- ct-helper-violations-ok-p ((lines (list str)) (fn str)) -> bool
+  (and (fx= (ct-helper-violation-count lines "[A]" fn) 2)
+       (fx= (ct-helper-violation-count lines "[B]" fn) 2)))
+
+;; The two optimization tags used by one verifier run, chosen from the job's target rather than its output.
+(def- ct-opt-tags ((isa str)) -> (list str)
+  (if (equal isa "aarch64") (list "a64-O1" "a64-O2") (list "O1" "O2")))
+
+;; The requested -O level represented by a tag.
+(def- ct-opt-for ((tag str)) -> str
+  (if (s/contains tag "O1") "-O1" "-O2"))
+
+;; The checked function encoded by a spec before ':'.
+(def- spec-fn ((spec str)) -> str
+  (let ((k (string-find spec ":" 0))) (if (fx< k 0) spec (sub spec 0 k))))
+
+;; True when line is exactly the expected two-level report for spec, target, tag and function.
+(def- expected-report-p ((line str) (verdict str) (tag str) (spec str) (isa str)) -> bool
+  (let ((level (if (equal verdict "PASS") "pass" "fail")))
+    (s/starts-with line (cat "CT-CHECK " verdict " [" tag "] " spec " levelA=" level " levelB=" level
+                              " isa=" isa " opt=" (ct-opt-for tag) " fn=" (spec-fn spec) " secret="))))
+
+;; Exactly one passing two-level report for spec at tag.
+(def- ct-spec-pass-p ((lines (list str)) (spec str) (tag str) (isa str)) -> bool
+  (fx= (count-lines-if lines (lambda ((line str)) -> bool
+                               (expected-report-p line "PASS" tag spec isa)) 0) 1))
+
+;; Exactly one failing two-level report for spec at tag.
+(def- ct-spec-fail-p ((lines (list str)) (spec str) (tag str) (isa str)) -> bool
+  (fx= (count-lines-if lines (lambda ((line str)) -> bool
+                               (expected-report-p line "FAIL" tag spec isa)) 0) 1))
+
+;; Every clean spec except the planted one has exactly one passing two-level report at tag.
+(def- ct-specs-pass-p ((lines (list str)) (specs (list str)) (tag str) (isa str) (fail str)) -> bool
+  (if (null specs) t
+    (and (if (equal (car specs) fail) t (ct-spec-pass-p lines (car specs) tag isa))
+         (ct-specs-pass-p lines (cdr specs) tag isa fail))))
+
+;; Strict shipped-clean verdict for specs: exit 0, the exact summary, every spec passing twice, no violations.
+(def- ct-shipped-ok-p ((code i64) (out str) (summary str) (isa str) (specs (list str))) -> bool
+  (let* ((lines (s/split-lines out)) (tags (ct-opt-tags isa)) (n (fx* (length specs) 2)))
+    (and (fx= code 0) (not (fx= code 124))
+         (fx= (count-lines-if lines (lambda ((line str)) -> bool (s/starts-with line summary)) 0) 1)
+         (fx= (count-lines-if lines ct-report-line-p 0) n)
+         (fx= (count-lines-if lines ct-pass-report-p 0) n)
+         (fx= (count-lines-if lines ct-fail-report-p 0) 0)
+         (fx= (count-lines-if lines (lambda ((line str)) -> bool (s/contains line "FAIL")) 0) 0)
+         (fx= (count-lines-if lines ct-violation-line-p 0) 0)
+         (ct-specs-pass-p lines specs (car tags) isa "")
+         (ct-specs-pass-p lines specs (cadr tags) isa ""))))
+
+;; Strict planted-leak verdict for specs: exit 1, the exact summary, all but one spec passing, class lines and
+;; the rt_b_str_eq sink of the planted function at both CT levels, with no foreign violation.
+(def- ct-leak-ok-p ((code i64) (out str) (summary str) (isa str) (fail str) (specs (list str))) -> bool
+  (let* ((lines (s/split-lines out)) (tags (ct-opt-tags isa)) (fn (spec-fn fail)) (n (fx* (length specs) 2)))
+    (and (fx= code 1) (not (fx= code 124))
+         (fx= (count-lines-if lines (lambda ((line str)) -> bool (s/starts-with line summary)) 0) 1)
+         (fx= (count-lines-if lines ct-report-line-p 0) n)
+         (fx= (count-lines-if lines ct-pass-report-p 0) (fx- n 2))
+         (fx= (count-lines-if lines ct-fail-report-p 0) 2)
+         (ct-specs-pass-p lines specs (car tags) isa fail)
+         (ct-specs-pass-p lines specs (cadr tags) isa fail)
+         (ct-spec-fail-p lines fail (car tags) isa)
+         (ct-spec-fail-p lines fail (cadr tags) isa)
+         (fx> (count-lines-if lines ct-violation-line-p 0) 0)
+         (ct-violations-ok-p lines)
+         (all-violations-fn-ok-p lines fn)
+         (ct-helper-violations-ok-p lines fn))))
+
+;; Count output lines whose trimmed text is exactly want.
+(def- count-parity-lines ((lines (list str)) (want str) (n i64)) -> i64
+  (cond ((null lines) n)
+        ((equal (s/trim (car lines)) want) (count-parity-lines (cdr lines) want (fx+ n 1)))
+        (t (count-parity-lines (cdr lines) want n))))
+
+;; True when out holds want as exactly one whole trimmed line.
+(def- parity-ok-p ((out str) (want str)) -> bool
+  (fx= (count-parity-lines (s/split-lines out) want 0) 1))
+
+;; Judge a job with the strict CT parser for checker jobs and the exact line check for parity jobs.
+(def- job-ok ((w Want) (code i64) (out str)) -> bool
+  (let ((want (want-text w)))
+    (cond ((equal want "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed") (ct-shipped-ok-p code out want (want-isa w) (direct-specs)))
+          ((equal want "CT-CHECK SUMMARY PASS: 4 of 4 checks passed, 0 failed") (ct-shipped-ok-p code out want (want-isa w) (caller-specs)))
+          ((equal want "CT-CHECK SUMMARY FAIL: 2 of 4 checks passed, 2 failed") (ct-leak-ok-p code out want (want-isa w) (want-fail w) (caller-specs)))
+          (t (and (fx= code (want-code w)) (parity-ok-p out want))))))
+
+;; Print a verdict for each result and count the failures.
+(def- judge ((rs (list any)) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let* ((r (car rs)) (w (at r 0)) (out (cat (at r 2) (at r 3))) (ok (job-ok w (at r 1) out)))
+      (print (cat (if ok "[PASS] " "[FAIL] ") (want-label w) (if ok "" (cat ": exit " (str (at r 1)) "\n" out))))
+      (judge (cdr rs) (if ok bad (fx+ bad 1))))))
+
+;; Write the fixture modules to dir/lib and to each leak dir.
+(def- write-fixtures ((dir str)) -> i64 (!fs !fs-ro)
+  (let ((lib (cat dir "/lib")) (lc (cat dir "/leak-caller-chk/lib")) (lf (cat dir "/leak-caller-fin/lib")))
+    (sh/mkdir-p lib)
+    (sh/mkdir-p lc)
+    (sh/mkdir-p lf)
+    (write-file (cat lib "/blob_callers.aln") (blob-callers-text ""))
+    (write-file (cat lc "/blob_callers.aln") (blob-callers-text "caller-chk"))
+    (write-file (cat lf "/blob_callers.aln") (blob-callers-text "caller-fin"))
+    (write-file (cat dir "/driver.aln") (driver))
+    (write-file (cat dir "/direct-driver.aln") (direct-driver))
+    (write-file (cat dir "/parity.aln") (parity-program))
+    0))
+
+;; True in strict mode: either pass --no-skip or set VERIFY_BOOT_CT_STRICT=1.
+(def- no-skip-p () -> bool (!io !exec !fs-ro)
+  (or (not (null (member "--no-skip" (cdr (sys-argv)))))
+      (equal (sh/getenv-or "VERIFY_BOOT_CT_STRICT" "") "1")))
+
+;; Missing tool names shown with the exact skipped count.
+(def- missing-binaries ((bad-alien bool) (bad-ivf bool) (bad-comp bool) (bad-qemu bool)) -> str
+  (let* ((parts (list))
+         (parts (if bad-alien (cons "alien" parts) parts))
+         (parts (if bad-ivf (cons "alien-ir-verify" parts) parts))
+         (parts (if bad-comp (cons "alien-compiler" parts) parts))
+         (parts (if bad-qemu (cons "qemu-aarch64" parts) parts)))
+    (string-join (reverse parts) " ")))
+
+;; Test the fixtures, then check both targets. Missing tools skip individual jobs; --no-skip makes any skip a
+;; failure. A direct run prints [PASS-WITH-SKIPS] with the exact count and missing tools.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")) (alien (sh/realpath-existing "build/alien"))
+         (qemu (sh/find-qemu-aarch64))
+         (has-ct (and (not (null ivf)) (not (null comp)) (sh/safe-exe-p ivf) (sh/safe-exe-p comp)))
+         (has-alien (and (not (null alien)) (sh/safe-exe-p alien)))
+         (strict (no-skip-p))
+         (skips (fx+ (if has-alien (if (null qemu) 2 0) 4) (if has-ct 0 8)))
+         (missing (missing-binaries (not has-alien) (or (null ivf) (not (sh/safe-exe-p ivf))) (or (null comp) (not (sh/safe-exe-p comp))) (and has-alien (null qemu)))))
+    (cond
+      ((and strict (fx> skips 0))
+       (progn (print (cat "[FAIL] run_os_boot_blob_ct_test: --no-skip requires every job to run; skipped=" (str skips) " missing " missing)) 1))
+      ((fx= skips 12)
+       (progn (print (cat "[PASS-WITH-SKIPS] run_os_boot_blob_ct_test: no jobs ran; skipped=12 missing " missing)) 0))
+      (t
+       (sh/with-temp-dir "boot-blob-ct"
+         (lambda ((dir str)) -> i64
+           (let* ((_f (write-fixtures dir))
+                  (pjobs (if has-alien (parity-jobs alien dir qemu nil) nil))
+                  (cjobs (if has-ct (->> (static-jobs ivf comp dir "aarch64" nil) (static-jobs ivf comp dir "x86-64")) nil))
+                  (jobs (append pjobs cjobs))
+                  (bad (judge (sh/run-parallel 8 jobs) 0)))
+             (cond
+               ((not (fx= bad 0)) 1)
+               ((fx= skips 0) (progn (print (cat "[PASS] run_os_boot_blob_ct_test: " (str (length jobs)) " jobs (parity, shipped --ct-check real compare plus callers, planted equal leaks) x86-64+AArch64 -O1+-O2; skipped=0")) 0))
+               (t (progn (print (cat "[PASS-WITH-SKIPS] run_os_boot_blob_ct_test: " (str (length jobs)) " jobs passed; skipped=" (str skips) " missing " missing)) 0))))))))))

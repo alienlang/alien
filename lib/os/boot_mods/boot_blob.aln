@@ -10,6 +10,7 @@
 
 (module os.boot_blob
   (import result :as res)
+  (import ct :as ct)
   (export BlobState blobstate-cid blobstate-chunk blobstate-size blobstate-fed blobstate-levels
           bpk-blob-leaf bpk-blob-node bpk-blob-cid bpk-blob-new bpk-blob-feed bpk-blob-finish bpk-blob-check)
 
@@ -152,8 +153,13 @@
         ((and one (all-empty-p up)) (car acc))
         (t (let ((u (push-level up (if one (car acc) (bpk-blob-node (reverse acc)))))) (if (null u) "" (close-level u)))))))
 
+  ;; True when computed CID got equals expected CID cid. Lengths are public. For equal lengths ct/ct-eq reads the
+  ;; whole length with no early exit on content bytes. Scope: compiler dumps at -O1 and -O2 (not -Os); no timing guarantee.
+  (def- blob-cid-eq-p ((got str) (cid str)) -> bool (ct/ct-eq got cid))
+
   ;; Finish: a valid state with a 32-byte expected CID, the whole declared size fed (a 0-byte blob is the empty
-  ;; leaf), and a root equal to the expected CID.
+  ;; leaf), and a root equal to the expected CID. Lengths are public and are checked first; the CID compare goes
+  ;; through blob-cid-eq-p. Scope: compiler dumps at -O1 and -O2 (not -Os); no timing guarantee.
   (def bpk-blob-finish ((st BlobState)) -> (res/Result bool str)
     (let* ((lvs (blobstate-levels st)) (size (blobstate-size st)) (cid (blobstate-cid st))
            (root (cond ((not (all-empty-p lvs)) (close-level lvs)) ((fx= size 0) (bpk-blob-leaf "")) (t "")))
@@ -161,16 +167,18 @@
                  ((not (and (state-ok-p st) (fx= (len cid) 32))) "blob verifier state")
                  ((not (fx= (blobstate-fed st) size)) "blob shorter than its declared size")
                  ((not (fx= (len root) 32)) "blob tree incomplete")
-                 ((equal root cid) nil)
+                 ((blob-cid-eq-p root cid) nil)
                  (t "blob CID mismatch"))))
       (if (null no) (res/Ok t) (corrupt no))))
 
-  ;; Verify an in-memory blob against its CID (a 32-byte CID, a valid chunk size and at most 64^4 chunks).
+  ;; Verify an in-memory blob against its CID (a 32-byte CID, a valid chunk size and at most 64^4 chunks). The
+  ;; empty-got guard is public and runs first; the CID compare goes through blob-cid-eq-p. Scope: compiler dumps
+  ;; at -O1 and -O2 (not -Os); no timing guarantee.
   (def bpk-blob-check ((data str) (cid str) (chunk i64)) -> (res/Result bool str)
     (let ((got (if (fx= (len cid) 32) (bpk-blob-cid data chunk) "")))
       (cond
         ((equal got "") (corrupt "blob verifier state"))
-        ((equal got cid) (res/Ok t))
+        ((blob-cid-eq-p got cid) (res/Ok t))
         (t (corrupt "blob CID mismatch")))))
 
   ;; The refusal ERR_CORRUPT with detail why.

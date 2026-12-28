@@ -774,7 +774,7 @@ build/alien-mvc: $(MVC_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
 
 # Native compiled AlienOS boot/package release tool (promoted from tools/scripts/alien-pkg.aln).
-PKG_CLI_SRCS := tools/scripts/alien-pkg.aln tools/scripts/alien_pkg_m5.aln lib/str.aln lib/sh.aln lib/result.aln \
+PKG_CLI_SRCS := tools/scripts/alien-pkg.aln tools/scripts/alien_pkg_m5.aln lib/str.aln lib/sh.aln lib/result.aln lib/ct.aln \
 	lib/argon2.aln lib/crypto.aln lib/crypto_safe.aln lib/crypto_aes_ct.aln lib/crypto_hash.aln \
 	lib/crypto_field25519.aln lib/crypto_scalar25519.aln lib/crypto_sha3.aln lib/crypto_ecc_vm.aln \
 	lib/crypto_hpke.aln lib/crypto_mldsa.aln lib/crypto_mldsa_ntt.aln lib/crypto_mlkem.aln lib/crypto_mlkem_ntt.aln \
@@ -5023,6 +5023,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib bench/verify/os/typed_extract/run_os_typed_verify.aln --only boot --jobs "$(VERIFY_JOBS)"; \
 	build/alien-run --lib-dir lib bench/verify/os/run_boot_protocol_model_check.aln --check; \
 	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/boot/run_os_bpk_codec_test.aln; \
+	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/boot/run_os_boot_blob_ct_test.aln --no-skip; \
 	build/alien-run --lib-dir lib tests/os/boot/run_os_bpk_fuzz_test.aln; \
 	build/alien-run --lib-dir lib tests/os/boot/run_os_bpk_tcb_mir_test.aln; \
 	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/boot/run_os_vboot_test.aln; \
