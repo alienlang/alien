@@ -367,9 +367,9 @@
          (r (sh/exec-cmd (append (list runner "--lib-dir" "lib" "tools/scripts/check-ml-rt-size.aln") args) "")))
     (cons (at r 0) (cat (at r 1) (at r 2)))))
 
-;; Runs check-ml-rt-size --check on synthetic root d with --bin d/none.
+;; Runs the source scan with a small existing --bin fixture (the synthetic Makefile).
 (def- run-size-d ((d str)) -> (pair i64 str) (!fs-ro !exec)
-  (run-size (list "--check" "--root" d "--bin" (sh/path-join d "none"))))
+  (run-size (list "--check" "--root" d "--bin" (sh/path-join d "Makefile"))))
 
 ;; Runs check-ml-rt-size --root d --check (no --bin override).
 (def- run-size-root ((d str)) -> (pair i64 str) (!fs-ro !exec)
@@ -467,6 +467,9 @@
            (miss (run-size (list "--check" "--root" d2)))
            (d3 (cat "" (sh/mktemp-dir "m15-size-hostile")))
            (_3 (fake-root! d3 nil ""))
+           (optional (run-size-root d3))
+           (missing-bin (run-size (list "--check" "--root" d3 "--bin" (sh/path-join d3 "none"))))
+           (missing-lib (run-size (list "--check" "--root" d3 "--lib" (sh/path-join d3 "none"))))
            (fifo (sh/path-join d3 "bin.fifo"))
            (eloop (sh/path-join d3 "bin.loop"))
            (noread (sh/path-join d3 "bin.000"))
@@ -486,7 +489,9 @@
                                           "non-flat-.h embedded PTX string literals")))
         (check "size: oversized tracked header fails --check" (rc1-all? big (list "[FAIL] rt_cublaslt_fp8.h")))
         (check "size: report mode warns but exits 0" (ok? rep "[WARN]"))
-        (check "size: missing binary is a [SKIP], never a pass" (s/contains (cdr big) "[SKIP] alien-ml-rt binary"))
+        (check "size: absent default build is optional" (ok? optional "[SKIP] alien-ml-rt binary"))
+        (check "size: explicit missing --bin fails closed" (rc1-all? missing-bin (list "[FAIL] alien-ml-rt binary: required artifact missing")))
+        (check "size: explicit missing --lib fails closed" (rc1-all? missing-lib (list "[FAIL] libalien_ml_rt.so: required artifact missing")))
         (check "size: missing tracked file is a stale budget" (rc1-all? miss (list "rt_cuda_mxfp4.h: tracked file is missing")))
         (check "size: FIFO --bin fails closed without hanging" (rc1-all? h-fifo (list "not a regular file")))
         (check "size: ELOOP --bin fails closed without trapping" (rc1-all? h-eloop (list "cannot stat")))
@@ -600,7 +605,7 @@
       (rm-many! ml fx)
       r)))
 
-;; Writes fixtures under root d, runs check-ml-rt-size (with or without --bin d/none), then removes them.
+;; Writes fixtures under root d, runs the source scan (with or without a --bin fixture), then removes them.
 (def- probe-root-fx ((d str) (fx (list (pair str str))) (use-bin bool)) -> (pair i64 str) (!fs !fs-ro !exec !try)
   (wr-many! d fx)
   (let ((r (if use-bin (run-size-d d) (run-size-root d))))
@@ -782,7 +787,7 @@
 (def- run-size-nogit ((d str)) -> (pair i64 str) (!fs-ro !exec)
   (let ((r (sh/exec-cmd (list "/usr/bin/env" "ALIEN_ML_SIZE_GIT=/nonexistent/git"
                               "./build/alien-run" "--lib-dir" "lib" "tools/scripts/check-ml-rt-size.aln"
-                              "--check" "--root" d "--bin" (sh/path-join d "none")) "")))
+                              "--check" "--root" d) "")))
     (cons (at r 0) (at r 1))))
 
 ;; Missing-git fallback hardening tests (runs even on git-less hosts via ALIEN_ML_SIZE_GIT=/nonexistent/git).

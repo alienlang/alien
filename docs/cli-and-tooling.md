@@ -3262,11 +3262,15 @@ All major subsystem and formal-verification runners support parallel execution a
     [`tests/ml/llm/m15_model_detect_and_size_test.aln`](../tests/ml/llm/m15_model_detect_and_size_test.aln)
     (the `lib/ml/serve_mods/model_detect.aln` model auto-detector and the size ratchet),
     `tools/scripts/check-ml-rt-size.aln --check` (per-header, embedded-PTX, and `alien-ml-rt` /
-    `libalien_ml_rt.so` byte budgets: 12 MiB for packed-PTX builds, the legacy budget for unpacked ones;
-    `--require-packed`, passed when `ML_RT_PACK_PTX=1`, fails an unpacked build; `--lib PATH` overrides the
-    library path, and an artifact that is not built is a `[SKIP]`), and
+    `libalien_ml_rt.so` byte budgets: 12 MiB for packed-PTX builds, the legacy budget for unpacked ones.
+    `--require-packed`, passed when `ML_RT_PACK_PTX=1`, fails an unpacked build. A missing default artifact
+    is a `[SKIP]`, but a path explicitly named with `--bin PATH` or `--lib PATH` must exist under `--check`), and
     `tools/scripts/check-pure-aln-gpu.aln --check` (Pure-Alien GPU PTX retirement freeze & anti-smuggling
     lint gate; standalone `make check-pure-aln-gpu`)
+  - **Emitter-only size check:** Run `tools/scripts/check-ml-rt-size.aln --emitter-only` with `--bin PATH`,
+    `--lib PATH`, or both. Pass already stripped `-Os` artifacts. The gate requires each named artifact to be
+    a non-empty regular file of at most 12 MiB. It checks file sizes without scanning `ext/ml` or inspecting
+    packed PTX, and enforces the limit even without `--check`. Do not pass `--root` or `--require-packed`.
   - **Parallelism & Tier Knobs:** `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'`,
     `ML_TEST_SUITE=cpu` (`cpu_a` .. `cpu_e` runs one balanced fifth of the workers, while the default runs them all; any
     other `run_ml_tests.aln` section name works too), `ML_TEST_TAIL=1` (`0` skips `test-ml-w6` and the 5 trailing checks on non-final CI

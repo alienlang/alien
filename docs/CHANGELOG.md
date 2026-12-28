@@ -15,6 +15,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `\usr\bin\env.exe` never runs, a CPU pin is ignored on every drive, and calls that need such a tool return `127` or `nil`.
   A new suite compares process starts on Linux and under Wine byte for byte: about a thousand awkward arguments, three
   streams of more than 190 KiB at once, exit codes, start failures, inheritance and children that run at the same time.
+- Added a size check for stripped ML runtime artifacts that does not scan legacy sources.
+  The gate rejects empty files and repeated path flags instead of silently replacing earlier inputs.
 
 - Moved six ML benchmark scorecards into result subdirectories and updated their readers and documentation links.
   The scorecards retain their original bytes.

@@ -2200,6 +2200,7 @@
     (xrt-cmd-job "loc_hygiene_test" "" (xrt-aln-script repo "tests/tooling/loc_hygiene_test.aln" nil) env-s wd 60)
     (xrt-cmd-job "rattle_bench_test" "" (xrt-aln-script repo "tests/tools/rattle_bench_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "rebench_wip_test" "" (xrt-aln-script repo "tests/tools/rebench_wip_test.aln" nil) env-s wd 120)
+    (xrt-cmd-job "check_ml_rt_size_test" "" (xrt-aln-script repo "tests/tools/check_ml_rt_size_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "repo_template_test" "" (xrt-aln-script repo "tests/repo_template/repo_template_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "validate_results_a64_test" ""
       (xrt-aln-script repo "tests/multi_target/aarch64/validate_results_a64_test.aln" nil) env-s wd 300)
