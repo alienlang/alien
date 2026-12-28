@@ -824,7 +824,7 @@ static void rt_pr1_sdpa_bias_worker(void *arg, int tid, int nt) {
     }
 }
 
-/* Not inlined, so that the request is off the stack before a kernel or an error message needs much of it. */
+/* Not inlined: keep request off stack before kernels or errors. */
 static __attribute__((noinline)) int64_t rt_pr1_plan_sdpa(RtCfoCtx *c, RtSlot *const *s, const int64_t *v, double scale,
                                                           Pr1SdpaPlan *pl) {
     Pr1Req rq;
@@ -835,7 +835,7 @@ static __attribute__((noinline)) int64_t rt_pr1_plan_sdpa(RtCfoCtx *c, RtSlot *c
 static bool rt_cfo_sdpa_bias_fwd(RtCfoCtx *c) {
     RtSlot *s[4] = {NULL};
     int64_t v[8];
-    double scale;
+    double scale = 0.0;
     Pr1SdpaPlan pl;
     if (!rt_pr1_args(c, PR1_SDPA, s, v) || !rt_cfo_f64(c, 10, &scale) ||
         !rt_pr1_ok(c, PR1_SDPA, rt_pr1_plan_sdpa(c, s, v, scale, &pl)))
