@@ -18,9 +18,9 @@
   (import store.crdt_rga_fast
     :only (DelRec make-delrec delrec-id delrec-target delrec-lamport
            apply-lbufs-post apply-lmeta-post apply-lcbvis-post apply-lbsp-post lbsp-gen ltlist-get wt-pages-apply-ltlist
-           u64-at set-u64 blk-id-raw blk-key-raw blk-cp-raw blk-orig-om blk-lam-raw c8-lam m16-ins-ok? blk-w32?
+           u64-at set-u64 blk-id-raw blk-key-raw blk-cp-raw blk-orig-om blk-lam-raw m16-ins-ok? blk-w32?
            orig-map-build orig-map-build-since slot-rid intern-rm none-in-rm? rm-valid?
-           utf8-skip-cps cp-utf8-len valid-cp? cp-count utf8-check-count id-ok utf8-pack6-i64
+           utf8-skip-cps push-cp cp-utf8-len valid-cp? cp-count utf8-check-count id-ok utf8-pack6-i64
            write-elem-c8 fill-raw-pk-c8 fill-elems-str-c8 fill-tags-run splice-blk-w-buf build-splice-raw-buf
            find-in-blk scan-tag-c8 skip-in-blk skip-blk-batch next-blk batch-find-chain batch-lookup-wide batch-empty-block
            BSplitOut bsplitout-p0 bsplitout-m0 bsplitout-p1 bsplitout-m1 bsplitout-nbs bsplitout-ncs
@@ -33,7 +33,7 @@
            vec-splice-2-sers vec-split-chunk-sers cvis-splice-2 page-key page-slot fill-page-hints fill-u16-val build-empty-wb
            wt-pages-get wt-pages-put-run wt-pages-copy-bwt whi-put-run wovl-put-run index-blk-wovl index-multi-blks
            CompactOut compactout-binfo compactout-wb0 compactout-wb1 compactout-wb2 compactout-wb3 compactout-whi compactout-wovl
-           compact-wb-all unpack-dead-splice push-cp-list count4-pos prep-match? pop-to-origin
+           compact-wb-all unpack-dead-splice count4-pos prep-match? pop-to-origin
            check-binfo-snext check-replica-seqs where-count-all needs-compact-check? put-run-wt-whi
            SplitOut make-splitout splitout-chunks splitout-cvis splitout-cbvis splitout-bufs splitout-bmeta splitout-binfo
            splitout-nbpos splitout-sbase splitout-wb0 splitout-wb1 splitout-wb2 splitout-wb3
@@ -1717,76 +1717,96 @@
   (def rga-equal ((a RgaText) (b RgaText)) -> bool
     (and (fx= (rgatext-nvna a) (rgatext-nvna b)) (fx= (rgatext-ndels a) (rgatext-ndels b))
          (fx= (rgatext-clock a) (rgatext-clock b)) (equal (rga-digest a) (rga-digest b))))
-  ;; An open insert run: replica, first seq, first stamp, origin, code points (newest first), byte/cp counts, last id.
-  (struct Run (r i64) (s i64) (l i64) (o i64) (cps (list i64)) (nb i64) (nc i64) (last i64))
   ;; Prepend the reversed prefix to the shared suffix in one pass.
   (def- (reverse-onto a) ((xs (list a)) (acc (list a))) -> (list a)
     (if (null xs) acc (reverse-onto (cdr xs) (cons (car xs) acc))))
-
-  ;; Closes run u (if any) into one insert op using !strbuf.
-  (def- flush-run ((u (? Run)) (acc (list RgaOp))) -> (list RgaOp)
-    (if (null u) acc
-      (cons (RgaIns (run-r u) (run-s u) (run-l u) (run-o u) (strbuf-to-str (push-cp-list (strbuf-new (run-nb u)) (reverse-onto (run-cps u) nil)))) acc)))
-  ;; Walks elements j..n of one 8B/32B block emitting maximal insert runs not covered by vc using omap.
-  (def- ins-blk ((b u8-vec) (wide bool) (j i64) (n i64) (vc cr/VClock) (omap (map i64 i64)) (mx i64)
-                 (run (? Run)) (acc (list RgaOp))) -> (pair (? Run) (list RgaOp))
-    (if (fx>= j n) (cons run acc)
-      (let* ((id (blk-id-raw b wide j)) (r (pid-r id)) (s (pid-s id)))
-        (if (fx<= s (cr/vc-get vc r))
-          (ins-blk b wide (fx+ j 1) n vc omap mx nil (flush-run run acc))
-          (let* ((l (if wide (blk-lam-raw b j) (c8-lam (u8-vec-u32-at b (fx+ 59 (fxshl j 3))))))
-                 (o (blk-orig-om b wide j omap)) (cp (blk-cp-raw b wide j)) (cb (cp-utf8-len cp)))
-            (if (and (not (null run)) (fx= r (run-r run)) (fx= s (fx+ (run-s run) (run-nc run)))
-                     (fx= l (fx+ (run-l run) (run-nc run))) (fx= o (run-last run)) (fx<= (fx+ (run-nb run) cb) mx))
-              (ins-blk b wide (fx+ j 1) n vc omap mx
-                (make-run (run-r run) (run-s run) (run-l run) (run-o run) (cons cp (run-cps run)) (fx+ (run-nb run) cb) (fx+ (run-nc run) 1) id) acc)
-              (ins-blk b wide (fx+ j 1) n vc omap mx (make-run r s l o (list cp) cb 1 id) (flush-run run acc))))))))
-  ;; Walks pure serials bs[bi..] collecting insert runs not covered by vc.
-  (def- ins-blks ((bs i32-vec) (bufs (vec u8-vec)) (bi i64) (vc cr/VClock) (omap (map i64 i64)) (mx i64) (run (? Run)) (acc (list RgaOp))) -> (pair (? Run) (list RgaOp))
-    (if (fx>= bi (i32-vec-len bs)) (cons run acc)
-      (let* ((b (vec-ref bufs (i32-vec-ref bs bi))) (st (ins-blk b (blk-wide b) 0 (blk-cnt b) vc omap mx run acc)))
-        (ins-blks bs bufs (fx+ bi 1) vc omap mx (car st) (cdr st)))))
-  ;; Walks serial chunks cs[ci..] collecting insert runs not covered by vc.
-  (def- ins-chunks ((cs (vec i32-vec)) (bufs (vec u8-vec)) (ci i64) (vc cr/VClock) (omap (map i64 i64)) (mx i64) (run (? Run)) (acc (list RgaOp))) -> (list RgaOp)
-    (if (fx>= ci (vec-len cs)) (flush-run run acc)
-      (let ((st (ins-blks (vec-ref cs ci) bufs 0 vc omap mx run acc))) (ins-chunks cs bufs (fx+ ci 1) vc omap mx (car st) (cdr st)))))
+  ;; Read-only inputs of the history walk. cov[r] is the peer's counter, capped at 2^20 - 1, for replica r < 16.
+  (struct Walk (cs (vec i32-vec)) (bufs (vec u8-vec)) (vc cr/VClock) (cov i32-vec) (omap (map i64 i64)) (mx i64))
+  ;; Reads the peer's counters for replicas r..15 once, so compact blocks need no clock lookup per element.
+  (def- fill-cov ((cov !i32-vec) (vc cr/VClock) (r i64)) -> !i32-vec
+    (if (fx>= r 16) cov
+      (let ((s (cr/vc-get vc r))) (fill-cov (i32-vec-set cov r (if (fx< s 1048575) s 1048575)) vc (fx+ r 1)))))
+  ;; Byte offset in [p, endp) of the first element of compact block b that the peer lacks, or endp.
+  (def- skip-c8 ((b u8-vec) (cov i32-vec) (p i64) (endp i64)) -> i64
+    (if (fx>= p endp) endp
+      (let ((u (u8-vec-u32-at b p)))
+        (if (fx> (fxand u 1048575) (i32-vec-ref cov (fxand (fxshr u 20) 15))) p (skip-c8 b cov (fx+ p 8) endp)))))
+  ;; First element of wide block b in [j, n) that the peer lacks, or n.
+  (def- skip-w ((b u8-vec) (vc cr/VClock) (j i64) (n i64)) -> i64
+    (if (fx>= j n) n
+      (let ((id (blk-id-raw b t j)))
+        (if (fx> (pid-s id) (cr/vc-get vc (pid-r id))) j (skip-w b vc (fx+ j 1) n)))))
+  ;; Block at walk position pos = ci<<12 | bi<<6 | j.
+  (defmacro pos-blk (cx pos)
+    `(vec-ref (walk-bufs ,cx) (i32-vec-ref (vec-ref (walk-cs ,cx) (fxshr ,pos 12)) (fxand (fxshr ,pos 6) 63))))
+  ;; Start of the block after pos, or -1 at the end of the document.
+  (def- next-pos ((cx Walk) (pos i64)) -> i64
+    (bind ((ci i64) (bi i64)) (next-blk (walk-cs cx) (fxshr pos 12) (fxand (fxshr pos 6) 63))
+      (if (fx< ci 0) -1 (fxor (fxshl ci 12) (fxshl bi 6)))))
+  ;; Extends a run of nb text bytes ending at element (id, l): (position after it, last id, text bytes). An insert lands
+  ;; right after its origin or an element with a greater key, so an id + 1 right after id has id as its origin.
+  (def- grow-run ((cx Walk) (b u8-vec) (pos i64) (id i64) (l i64) (nb i64)) -> (values i64 i64 i64)
+    (let ((j (fxand pos 63)) (wide (blk-wide b)))
+      (if (fx>= j (blk-cnt b))
+        (let ((np (next-pos cx pos)))
+          (if (fx< np 0) (values np id nb) (grow-run cx (pos-blk cx np) np id l nb)))
+        (let ((nb1 (fx+ nb (cp-utf8-len (blk-cp-raw b wide j)))))
+          (if (and (fx= (blk-id-raw b wide j) (fx+ id 1)) (fx= (blk-lam-raw b j) (fx+ l 1)) (fx<= nb1 (walk-mx cx)))
+            (grow-run cx b (fx+ pos 1) (fx+ id 1) (fx+ l 1) nb1)
+            (values pos id nb))))))
+  ;; Text of the k elements from pos on, pushed to sb (sized exactly by the caller to keep the peak heap low).
+  (def- run-text ((cx Walk) (b u8-vec) (pos i64) (k i64) (sb !strbuf)) -> str
+    (let ((j (fxand pos 63)))
+      (cond ((fx= k 0) (strbuf-to-str sb))
+            ((fx>= j (blk-cnt b)) (let ((np (next-pos cx pos))) (run-text cx (pos-blk cx np) np k sb)))
+            (t (run-text cx b (fx+ pos 1) (fx- k 1) (push-cp sb (blk-cp-raw b (blk-wide b) j)))))))
+  ;; Collects maximal insert runs the peer lacks from pos on, newest first (an uncovered clock implies a first element).
+  (def- ins-walk ((cx Walk) (pos i64) (acc (list RgaOp))) -> (list RgaOp)
+    (if (fx< pos 0) acc
+      (let* ((b (pos-blk cx pos)) (wide (blk-wide b)) (n (blk-cnt b)) (j0 (fxand pos 63))
+             (j (if wide (skip-w b (walk-vc cx) j0 n)
+                  (fx- (fxshr (skip-c8 b (walk-cov cx) (fx+ 56 (fxshl j0 3)) (fx+ 56 (fxshl n 3))) 3) 7))))
+        (if (fx>= j n) (ins-walk cx (next-pos cx pos) acc)
+          (let ((id (blk-id-raw b wide j)) (l (blk-lam-raw b j)) (p (fx+ pos (fx- j j0))))
+            (bind ((np i64) (id1 i64) (nb i64)) (grow-run cx b (fx+ p 1) id l (cp-utf8-len (blk-cp-raw b wide j)))
+              (ins-walk cx np
+                (cons (RgaIns (pid-r id) (pid-s id) l (blk-orig-om b wide j (walk-omap cx))
+                        (run-text cx b p (fx+ (fx- id1 id) 1) (strbuf-new nb))) acc))))))))
   ;; Converts filtered DelRec list drs into RgaDel ops prepended onto acc.
   (def- delrecs-to-ops ((drs (list DelRec)) (acc (list RgaOp))) -> (list RgaOp)
     (if (null drs) acc
       (let* ((dr (car drs)) (id (delrec-id dr)))
         (delrecs-to-ops (cdr drs) (cons (RgaDel (pid-r id) (pid-s id) (delrec-lamport dr) (delrec-target dr)) acc)))))
-  ;; Causal sort key of an op: (Lamport, replica, seq).
-  (def- op-before ((a RgaOp) (b RgaOp)) -> bool
-    (let ((la (rga-op-lamport a)) (lb (rga-op-lamport b)))
-      (or (fx< la lb) (and (fx= la lb) (or (fx< (rga-op-replica a) (rga-op-replica b))
-                                           (and (fx= (rga-op-replica a) (rga-op-replica b)) (fx< (rga-op-seq a) (rga-op-seq b))))))))
-  ;; The first k ops of xs and the rest.
-  (def- split-ops ((xs (list RgaOp)) (k i64) (acc (list RgaOp))) -> (pair (list RgaOp) (list RgaOp))
-    (if (fx<= k 0) (cons (reverse-onto acc nil) xs) (split-ops (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
-  ;; Merge of two sorted op lists, sharing the untouched suffix.
-  (def- merge-ops ((a (list RgaOp)) (b (list RgaOp)) (acc (list RgaOp))) -> (list RgaOp)
-    (cond ((null a) (reverse-onto acc b)) ((null b) (reverse-onto acc a))
-          ((op-before (car b) (car a)) (merge-ops a (cdr b) (cons (car b) acc)))
-          (t (merge-ops (cdr a) b (cons (car a) acc)))))
-
-  ;; Reuse the known half sizes throughout the merge sort.
-  (def- sort-ops-n ((xs (list RgaOp)) (n i64)) -> (list RgaOp)
-    (if (fx<= n 1) xs
-      (let* ((k (fxshr n 1)) (h (split-ops xs k nil)))
-        (merge-ops (sort-ops-n (car h) k) (sort-ops-n (cdr h) (fx- n k)) nil))))
-
-  ;; Count once and detect already reverse-ordered histories. A tie needs the stable sort.
-  (def- sort-ops-scan ((xs (list RgaOp)) (n i64) (descending bool)) -> (values i64 bool)
+  ;; Causal sort key of an op, (Lamport, replica) in 60 bits, complemented by mask -1 to reverse the order.
+  (def- op-key ((op RgaOp) (mask i64)) -> i64
+    (match op ((RgaIns r _s l _o _t) (fxxor (pkey l r) mask)) ((RgaDel r _s l _x) (fxxor (pkey l r) mask))))
+  ;; Merges sorted non-empty a and b (head keys ka and kb) onto acc, reversing the order. Queued ops may share a key, so
+  ;; the seq decides then. When b goes first the lists swap roles.
+  (def- merge-ops ((a (list RgaOp)) (ka i64) (b (list RgaOp)) (kb i64) (acc (list RgaOp)) (mask i64)) -> (list RgaOp)
+    (if (or (fx< ka kb)
+            (and (fx= ka kb) (fx<= (fxxor (rga-op-seq (car a)) mask) (fxxor (rga-op-seq (car b)) mask))))
+      (let ((a1 (cdr a)) (acc1 (cons (car a) acc)))
+        (if (null a1) (reverse-onto b acc1) (merge-ops a1 (op-key (car a1) mask) b kb acc1 mask)))
+      (merge-ops b kb a ka acc mask)))
+  ;; Sorts the first n >= 1 ops of xs, ascending for mask 0 and descending for mask -1, and returns the rest of xs too.
+  ;; Each level merges halves of the opposite order, so no list is split or reversed.
+  (def- sort-ops-n ((xs (list RgaOp)) (n i64) (mask i64)) -> (values (list RgaOp) (list RgaOp))
+    (if (fx= n 1) (values (list (car xs)) (cdr xs))
+      (let ((k (fxshr n 1)) (m (fxxor mask -1)))
+        (bind ((a (list RgaOp)) (ys (list RgaOp))) (sort-ops-n xs k m)
+          (bind ((b (list RgaOp)) (zs (list RgaOp))) (sort-ops-n ys (fx- n k) m)
+            (values (merge-ops a (op-key (car a) m) b (op-key (car b) m) nil m) zs))))))
+  ;; Counts xs (n so far, head key k) and detects strictly descending histories. Equal keys take the full sort.
+  (def- sort-ops-scan ((xs (list RgaOp)) (n i64) (k i64) (descending bool)) -> (values i64 bool)
     (if (null (cdr xs)) (values n descending)
-      (sort-ops-scan (cdr xs) (fx+ n 1) (and descending (op-before (car (cdr xs)) (car xs))))))
-
-  ;; Sort ops by op-before, reversing strictly descending histories directly.
+      (let ((k1 (if descending (op-key (car (cdr xs)) 0) k)))
+        (sort-ops-scan (cdr xs) (fx+ n 1) k1 (and descending (fx< k1 k))))))
+  ;; Sorts ops by (Lamport, replica, seq), reversing strictly descending histories directly.
   (def- sort-ops ((xs (list RgaOp))) -> (list RgaOp)
     (if (null xs) nil
-      (bind ((n i64) (descending bool)) (sort-ops-scan xs 1 t)
-        (if descending (if (fx= n 1) xs (reverse-onto xs nil)) (sort-ops-n xs n)))))
-
+      (bind ((n i64) (descending bool)) (sort-ops-scan xs 1 (op-key (car xs) 0) t)
+        (if descending (reverse-onto xs nil)
+          (bind ((ys (list RgaOp)) (_zs (list RgaOp))) (sort-ops-n xs n 0) ys)))))
   ;; Check the local counter first, and skip history only when the entire clock is covered.
   (def- history-covered? ((d RgaText) (vc cr/VClock)) -> bool
     (and (fx<= (rgatext-vc0 d) (cr/vc-get vc (rga-replica d)))
@@ -1797,7 +1817,8 @@
     (if (history-covered? d0 vc) nil
       (let* ((d (flush-local-doc d0)) (ix (rgatext-idx d))
              (omap (orig-map-build-since (rgaidx-olog ix) (rgaidx-blogs ix) (rgaidx-rm01 ix) (rgaidx-rm23 ix) vc))
-             (ins-ops (ins-chunks (rgatext-chunks d) (rgaidx-bufs ix) 0 vc omap max-op-bytes nil nil))
+             (cx (make-walk (rgatext-chunks d) (rgaidx-bufs ix) vc (fill-cov (i32-vec-make 16 0) vc 0) omap max-op-bytes))
+             (ins-ops (ins-walk cx 0 nil))
              (drs (del-ops-collect (rgatext-dops d) (rgaidx-ldlog ix) (rgaidx-blogs ix) (rgaidx-replica ix) (rgaidx-rm01 ix) (rgaidx-rm23 ix) vc)))
         (sort-ops (delrecs-to-ops drs ins-ops)))))
 
