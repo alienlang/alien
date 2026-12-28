@@ -2,11 +2,28 @@
 
 (module web_sdk_common_plan
   (export common)
-  (import web_sdk_plan :as w)
 
-  ;; Shared schemas, deterministic RNG, host setup, and wire fixtures.
-  (def- common-part-1 () -> (list any)
-    '(
+  ;; Build the one-table schema shared by the notes and tasks fixtures. Only the table
+  ;; name, its sync granularity, and whether score may be null differ between them.
+  (def- table-schema ((name str) (granularity str) (score-nullable (list any))) -> (list any)
+    `(array
+       (object (entry "id" (big "1")) (entry "name" ,name) (entry "version" (big "1")) (entry "pkColumn" "id")
+         (entry "syncGranularity" ,granularity)
+         (entry "columns"
+           (array (object (entry "id" (big "1")) (entry "name" "id") (entry "type" "i64") (entry "nullable" (false)))
+             (object (entry "id" (big "2")) (entry "name" "title") (entry "type" "str") (entry "nullable" (false))
+               (entry "maxBytes" (big "256")))
+             (object (entry "id" (big "3")) (entry "name" "score") (entry "type" "i64")
+               (entry "nullable" ,score-nullable)))))))
+
+  ;; Fold conditions into the left-nested binary ands the host evaluates, so each
+  ;; condition still runs only when every condition before it held.
+  (def- and-all ((acc any) (xs (list any))) -> any
+    (if (null xs) acc (and-all `(and ,acc ,(car xs)) (cdr xs))))
+
+  ;; Shared schemas, deterministic RNG, host setup, and wire fixtures, in step order.
+  (def common () -> (list any)
+    `(
       (bind "mkOpfs"
         (callback () ((return (new (ref "MockOpfs") (object (entry "quota" 536870912) (entry "usage" 1048576)))))))
       (bind "makeDetRng"
@@ -42,24 +59,8 @@
               (call (field (ref "C") "crc32c") (ref "b") 0 (sub (field (ref "C") "ADMN_SLOT_BYTES") 4))
               (true))
             (return (ref "b")))))
-      (bind "NOTES_SCHEMA"
-        (array
-          (object (entry "id" (big "1")) (entry "name" "notes") (entry "version" (big "1")) (entry "pkColumn" "id")
-            (entry "syncGranularity" "local")
-            (entry "columns"
-              (array (object (entry "id" (big "1")) (entry "name" "id") (entry "type" "i64") (entry "nullable" (false)))
-                (object (entry "id" (big "2")) (entry "name" "title") (entry "type" "str") (entry "nullable" (false))
-                  (entry "maxBytes" (big "256")))
-                (object (entry "id" (big "3")) (entry "name" "score") (entry "type" "i64") (entry "nullable" (true))))))))
-      (bind "SYNC_SCHEMA"
-        (array
-          (object (entry "id" (big "1")) (entry "name" "tasks") (entry "version" (big "1")) (entry "pkColumn" "id")
-            (entry "syncGranularity" "cell")
-            (entry "columns"
-              (array (object (entry "id" (big "1")) (entry "name" "id") (entry "type" "i64") (entry "nullable" (false)))
-                (object (entry "id" (big "2")) (entry "name" "title") (entry "type" "str") (entry "nullable" (false))
-                  (entry "maxBytes" (big "256")))
-                (object (entry "id" (big "3")) (entry "name" "score") (entry "type" "i64") (entry "nullable" (false))))))))
+      (bind "NOTES_SCHEMA" ,(table-schema "notes" "local" '(true)))
+      (bind "SYNC_SCHEMA" ,(table-schema "tasks" "cell" '(false)))
       (bind "mkHost"
         (callback ("opfs" "seed" (default "mods" (object (entry "core" (ref "coreWasmMod")))) (default "extra" (object)))
           (
@@ -79,21 +80,13 @@
                 (new (field (ref "WebAssembly") "Module") (new (ref "Uint8Array") (call (field (ref "Buffer") "from") (ref "b64") "base64"))))))))
       (bind "rowEq"
         (callback ("r" "pk" "v1" "v2")
-          (
-            (return
-              (call (ref "Boolean")
-                (and
-                  (and
-                    (and
-                      (and
-                        (and (and (ref "r") (same (field (ref "r") "pk") (ref "pk")))
-                          (call (field (ref "Array") "isArray") (field (ref "r") "values")))
-                        (same (field (field (ref "r") "values") "length") 3))
-                      (same (field (field (ref "r") "values") 0) (ref "pk")))
-                    (same (field (field (ref "r") "values") 1) (ref "v1")))
-                  (same (field (field (ref "r") "values") 2) (ref "v2"))))))))))
-
-  ;; Assemble the common browser test plan in step order.
-  (def common () -> (list any)
-    (w/concat-parts (list (common-part-1))))
+          ((return
+             (call (ref "Boolean")
+               ,(and-all '(ref "r")
+                  '((same (field (ref "r") "pk") (ref "pk"))
+                    (call (field (ref "Array") "isArray") (field (ref "r") "values"))
+                    (same (field (field (ref "r") "values") "length") 3)
+                    (same (field (field (ref "r") "values") 0) (ref "pk"))
+                    (same (field (field (ref "r") "values") 1) (ref "v1"))
+                    (same (field (field (ref "r") "values") 2) (ref "v2")))))))))))
 )
