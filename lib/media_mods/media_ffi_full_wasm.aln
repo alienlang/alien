@@ -74,7 +74,7 @@
   (let ((eff-in (mc/min2 (mc/wirelimits-minb wl) 67108864)))
     (if (fx> in-n eff-in)
       (fail-zero! meta-ptr 24 -3 (mc/buffer-limit-error "maxInputBytes" in-n eff-in))
-      (match (mc/decode-raster-with-limits (ffi-read-str in-ptr in-n) eff-in wl 67108864 4294967296)
+      (match (mc/decode-raster-portable (ffi-read-str in-ptr in-n) eff-in wl 67108864 4294967296)
         ((res/Err e) (fail-zero! meta-ptr 24 (mc/classify-decode-err e t) e))
         ((res/Ok dm)
          (let* ((fr (mdc/decodedmedia-frame dm)) (buf (mf/frame-buffer fr 0)) (blen (u8-vec-len buf)))
@@ -106,7 +106,7 @@
                        (dst-fmt i64) (quality i64) (wl mc/WireLimits)) -> (res/Result str str)
   (let ((emout (mc/clamp-emout (mc/wirelimits-moutb wl))))
     (if (fx= dst-fmt 1)
-      (penc/png-encode-adaptive-raw w h ch 8 cs buf (vec-make 0 (u8-vec-make 0 0)) 0 6)
+      (penc/png-encode-adaptive-flat8 w h ch cs buf)
       (match (img/image-make-cs w h ch 8 cs buf)
         ((res/Err e) (res/Err e))
         ((res/Ok im)
@@ -179,7 +179,7 @@
 
 ;; Executes bands b..bands-1 of an admitted PipePlan.
 (def- run-plan-bands ((plan mp/PipePlan) (b i64) (bands i64) (v (vec u8-vec))) -> (vec u8-vec)
-  (if (fx>= b bands) v (run-plan-bands plan (fx+ b 1) bands (vec-set v b (mp/pipeline-exec-band plan b)))))
+  (if (fx>= b bands) v (run-plan-bands plan (fx+ b 1) bands (vec-set v b (mp/nv21-camera-exec-band plan b)))))
 
 ;; Builds deterministic PipeSpec for preset-id in 0..5.
 (def- build-preset-spec ((preset-id i64) (frame-seed i64) (src-w i64) (src-h i64)
@@ -212,7 +212,7 @@
          (y-vec (ffi-read-bytes nv21-ptr y-bytes))
          (uv-vec (ffi-read-bytes (ffi-ptr-add nv21-ptr y-bytes) uv-bytes))
          (planes (vec (mf/plane-make 0 0 ys 1 sw sh 1) (mf/plane-make 1 0 uvs 2 uv-w uv-h 2))))
-    (match (mf/frame-make sw sh 'nv21 (u8v2 y-vec uv-vec) planes flim)
+    (match (mf/frame-make-nv21 sw sh (u8v2 y-vec uv-vec) planes flim)
       ((res/Err e) (set-err -4 e))
       ((res/Ok src-frame)
        (match (build-preset-spec pid fseed sw sh dw dh)
@@ -220,7 +220,7 @@
          ((res/Ok spec)
           (let ((plim (mf/pipeline-limits 67108864 4294967296))
                 (bands (if (and (fx>= dh 8) (fx>= (fx* sw sh) 262144)) 8 1)))
-            (match (mp/pipeline-admit src-frame spec bands nil flim plim)
+            (match (mp/nv21-camera-admit src-frame spec bands flim plim)
               ((res/Err e) (set-err -3 e))
               ((res/Ok plan)
                (let ((bouts (run-plan-bands plan 0 bands (vec-make bands (u8-vec-make 0 0)))))
@@ -359,7 +359,7 @@
         ((or (fx< (fxor fl (fxor mw mh)) 0) (and (fx> fl 1) (fx< fl 256)))
          (fail-zero! out-meta8-ptr 32 -1 "amm: invalid thumbnail flags or dimensions"))
         (t
-         (match (mt/media-decode-thumbnail-source (ffi-read-str in-ptr in-n) mw mh
+         (match (mt/media-decode-thumbnail-source-portable (ffi-read-str in-ptr in-n) mw mh
                                                (fx= (fxand fl 1) 1) (fx>= fl 256) (mt/tile-default-limits))
            ((res/Err e) (fail-zero! out-meta8-ptr 32 (mc/classify-decode-err e t) e))
            ((res/Ok tr)

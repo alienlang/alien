@@ -73,8 +73,11 @@
                                      off stride w full-h y0 rows 4))
                   ((b-fus !u8-vec) (mlut/lut-apply-plan-vig! lplan (res/some-val vopt)
                                      (u8-vec-copy (u8-vec-make tot 0) 0 src 0 tot)
+                                     off stride w full-h y0 rows))
+                  ((b-sta !u8-vec) (mlut/lut-apply-plan-vig-started! lplan (res/some-val vopt)
+                                     (u8-vec-copy (u8-vec-make tot 0) 0 src 0 tot)
                                      off stride w full-h y0 rows)))
-             (u8-vec-eq-range b-seq 0 b-fus 0 tot)))))))
+             (and (u8-vec-eq-range b-seq 0 b-fus 0 tot) (u8-vec-eq-range b-seq 0 b-sta 0 tot))))))))
 
   ;; Sets every 4th byte (alpha) of an rgba8 buffer to 255 in place.
   (def- force-opaque-rgba! ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec

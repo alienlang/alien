@@ -4,6 +4,7 @@
   (export ratio-jpeg test-scaled-ratios)
   (import image :as img)
   (import jpeg_thumb :as jth)
+  (import media_tile :as mt)
   (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err-sub check-img-dims
                                            jpg-dqt16 jpg-dht jpg-sof jpg-sos jpg-dri))
   (import jpeg_thumb.fixtures :only (run-cases! for-vals! jpg-stream img-sha256-hex))
@@ -65,11 +66,28 @@
           (check (equal (img-sha256-hex got 32) want) (cat tag " pixels at 1/" (str sc)))
           (check (equal (img-sha256-hex soft 32) want) (cat tag " lenient pixels at 1/" (str sc)))
           (check-err-sub (jth/jpeg-decode-scaled no-eoi sc lim) "missing EOI" tag)
+          (check-err-sub (jth/jpeg-decode-scaled-work-lenient no-eoi sc lim 100000000 nil) "missing EOI" (cat tag " lenient off"))
           (check-err-sub (jth/jpeg-decode-scaled (sub grouped 0 (fx- (len grouped) 7)) sc lim) "truncated entropy" tag))))
+    0)
+
+  ;; Both sets of decoders refuse a scale without an IDCT, and thumbnails of either target require EOI.
+  (def- check-scaled-refusals () -> i64 (!io)
+    (let* ((lim (img/image-default-limits)) (tlim (mt/tile-default-limits)) (whole (ratio-jpeg 1 1 1 1 0))
+           (no-eoi (sub whole 0 (fx- (len whole) 2))))
+      (for-vals! sc (0 3 16)
+        (check-err-sub (jth/jpeg-decode-scaled whole sc lim) "invalid IDCT scale factor" "R5 decoders scale")
+        (check-err-sub (jth/jpeg-decode-scaled-work-with (jth/portable-decoders) whole sc lim nil 100000000)
+                       "invalid IDCT scale factor" "portable decoders scale"))
+      (unwrap-ok (mt/media-decode-thumbnail-source whole 16 12 nil nil tlim) "thumbnail")
+      (unwrap-ok (mt/media-decode-thumbnail-source-portable whole 16 12 nil nil tlim) "portable thumbnail")
+      (check-err-sub (mt/media-decode-thumbnail-source no-eoi 16 12 nil nil tlim) "missing EOI" "thumbnail without EOI")
+      (check-err-sub (mt/media-decode-thumbnail-source-portable no-eoi 16 12 nil nil tlim)
+                     "missing EOI" "portable thumbnail without EOI"))
     0)
 
   ;; Covers every legal common multiplier for the supported baseline ratios.
   (def test-scaled-ratios () -> i64 (!io)
+    (check-scaled-refusals)
     ;; SHA-256 of RGB pixels from libjpeg-turbo 3.2.0 (Pillow JPEG draft at 1/2, 1/4, 1/8).
     (let ((s444 (vec "aed00f794392569c07d01ade7f12cacbfd3742656fd094edbbab6c7124a90392"
                      "f3902ec072ee448c2a994229f414b1f0e7a952c1722258113ba9032af3d63b43"

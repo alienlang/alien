@@ -1,0 +1,63 @@
+;;; Source compatibility of the exported JPEG decoders that gained a form with explicit decoders.
+
+(module jpeg_thumb.parity_mods.public_signatures
+  (export test-public-signatures)
+  (import image :as img)
+  (import jpeg_scan :as jscan)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err-sub check-work-err))
+  (import jpeg_thumb.fixtures :only (for-vals! make-test-jpeg))
+
+  ;; Calls jpeg-decode-scaled-work with its four arguments (data, scale, limits, work) and compares pixels and work left with the shared body.
+  (def- check-scaled-work-4 ((j str) (tag str)) -> i64 (!io)
+    (let ((lim (img/image-default-limits)))
+      (for-vals! sc (1 2 4 8)
+        (let* ((t1 (cat tag " s" (str sc)))
+               (four (unwrap-ok (jth/jpeg-decode-scaled-work j sc lim 536870912) t1))
+               (with (unwrap-ok (jth/jpeg-decode-scaled-work-with (jth/r5-decoders) j sc lim nil 536870912) t1)))
+          (check (and (img/image-equal? (car four) (car with)) (fx= (cdr four) (cdr with))) (cat t1 " four arguments == shared body"))
+          (check-err-sub (jth/jpeg-decode-scaled-work (sub j 0 (fx- (len j) 2)) sc lim 536870912) "missing EOI" (cat t1 " stays strict"))
+          (check-work-err (jth/jpeg-decode-scaled-work j sc lim 2) (cat t1 " work limit"))))
+      (for-vals! sc (0 3 16)
+        (check-err-sub (jth/jpeg-decode-scaled-work j sc lim 536870912) "invalid IDCT scale" (cat tag " scale guard"))))
+    0)
+
+  ;; Vector of the numbers xs.
+  (def- vals ((xs (list i64))) -> i64-vec (vals-fill! xs 0 (i64-vec-make (len xs) 0)))
+
+  ;; Stores xs at i and up.
+  (def- vals-fill! ((xs (list i64)) (i i64) (v !i64-vec)) -> i64-vec
+    (if (null xs) v (vals-fill! (cdr xs) (fx+ i 1) (i64-vec-set v i (car xs)))))
+
+  ;; The geometry (stride, width, height, 1/x, 1/y) of each component of a 32x16 4:2:0 frame.
+  (def- geom-420 () -> i64-vec
+    (vals '(8 32 16 1 1 4 16 8 2 2 4 16 8 2 2 1 1 1 1 1)))
+
+  ;; Coefficient plane of n blocks with only the DC value dc in each.
+  (def- dc-plane ((n i64) (dc i64)) -> i32-vec
+    (dc-fill! 0 n dc (i32-vec-make (fx* n 32) 0)))
+
+  ;; Sets the DC value of blocks i..n.
+  (def- dc-fill! ((i i64) (n i64) (dc i64) (v !i32-vec)) -> i32-vec
+    (if (fx>= i n) v (dc-fill! (fx+ i 1) n dc (i32-vec-set v (fx* i 32) dc))))
+
+  ;; True if b[i..n) holds v only.
+  (def- all-bytes? ((b u8-vec) (i i64) (n i64) (v i64)) -> bool
+    (cond ((fx>= i n) t) ((fx= (u8-vec-ref b i) v) (all-bytes? b (fx+ i 1) n v)) (t nil)))
+
+  ;; Calls assemble-prog-image with its eleven arguments. DC 80 with quantizer 1 is luma 138, and zero chroma keeps it gray.
+  (def- check-assemble-11 () -> i64 (!io)
+    (let* ((q (i64-vec-make 64 1)) (none (i32-vec-make 0 0))
+           (coefs (vec (dc-plane 8 80) (dc-plane 2 0) (dc-plane 2 0) none)) (qts (vec q q q q))
+           (bw (vals '(4 2 2 0))) (bh (vals '(2 1 1 0))) (vs (vals '(2 1 1 1))) (geom (geom-420))
+           (eleven (jscan/assemble-prog-image 32 16 3 'ycbcr coefs qts bw bh vs 2 geom))
+           (with (jscan/assemble-prog-image-portable 32 16 3 'ycbcr coefs qts bw bh vs 2 geom)))
+      (check (and (fx= (u8-vec-len (at eleven 0)) 1536) (all-bytes? (at eleven 0) 0 1536 138) (fx= (at eleven 2) 0)) "eleven arguments give the image")
+      (check (and (fx= (u8-vec-len (at with 0)) 1536) (all-bytes? (at with 0) 0 1536 138) (fx= (at with 2) 0)) "shared body gives the image"))
+    0)
+
+  ;; Pins the exact argument lists of both exports: a caller written before the shared bodies must still compile and get the same result.
+  (def test-public-signatures () -> i64 (!io)
+    (check-scaled-work-4 (make-test-jpeg 33 29 3 'y420) "4:2:0")
+    (check-scaled-work-4 (make-test-jpeg 24 17 1 'gray) "gray")
+    (check-assemble-11)))

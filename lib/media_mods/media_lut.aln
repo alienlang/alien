@@ -7,7 +7,7 @@
           lut-identity lut-g5-reference-33 lut-from-entries lut-parse-cube
           lut-build-axis-tab lut-build-axis3-tab lut-can-compose-1d? lut-compose-1d
           lut-apply-buf-with-axis! lut-apply-buf! lut-apply-frame
-          LutPlan lut-plan lut-plan-can-fuse-vig? lut-apply-plan! lut-apply-plan-vig!)
+          LutPlan lut-plan lut-plan-can-fuse-vig? lut-apply-plan! lut-apply-plan-vig! lut-apply-plan-vig-started!)
 
   (import result :as res)
   (import media_geom :as mg)
@@ -736,28 +736,35 @@
             (gn# (fxand (fx+ (fx* gg# g#) 128) 65280)))
        (fxor rb# (fxor gn# (fxand p# -16777216)))))
 
+  ;; True iff a fused pass over rows [y0, y0 + rows) of a w x full-h rgba8 image is admissible.
+  (def- plan-vig-ok? ((plan LutPlan) (buf &u8-vec) (off i64) (stride i64) (w i64) (full-h i64) (y0 i64) (rows i64)) -> bool
+    (and (lut-plan-can-fuse-vig? plan)
+         (fx>= w 1) (fx<= w 1048576) (fx>= full-h 1) (fx<= full-h 1048576)
+         (fx>= y0 0) (fx<= y0 full-h) (fx>= rows 1) (fx<= rows (fx- full-h y0))
+         (mf/buf-in-bounds? buf off rows stride (fxshl w 2))))
+
   ;; Applies a (RG, GB, B) LutPlan fused with a 257-entry vignette gain table in one pass over rgba8 (totality-guarded).
   (def lut-apply-plan-vig! ((plan LutPlan) (gtab i32-vec) (buf !u8-vec) (off i64) (stride i64)
                             (w i64) (full-h i64) (y0 i64) (rows i64)) -> !u8-vec
-    (if (or (not (lut-plan-can-fuse-vig? plan))
-            (fx< w 1) (fx> w 1048576) (fx< full-h 1) (fx> full-h 1048576)
-            (fx< y0 0) (fx> y0 full-h) (fx< rows 1) (fx> rows (fx- full-h y0))
-            (not (mf/buf-in-bounds? buf off rows stride (fxshl w 2))))
-      buf
-      (let ((r2-vig (mfilt/vig-gtab-r2-start gtab)))
-        (cond
-          ((fx< r2-vig 0) buf)
-          ((fx> r2-vig 256) (lut-apply-plan-raw! plan buf off stride w rows 4))
-          (t
-           (let* ((lut (lutplan-lut plan))
-                  (mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
-                  (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw))
-                  (rhs (fx- (fx* r2-vig max-r2) (fxshr max-r2 1)))
-                  (vig-lim (if (fx<= rhs 0) 0 (fxshr (fx+ rhs 255) 8)))
-                  (p-whr (fxor (fx- w 1) (fxor (fxshl (fx- full-h 1) 20) (fxshl r2-vig 40))))
-                  (p-yrr (fxor y0 (fxshl (fx- rows 1) 40))))
-             (lut-vig-rows! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) gtab
-                            max-r2 vig-lim buf off stride p-whr p-yrr)))))))
+    (if (and (fx> (mfilt/vig-gtab-r2-start gtab) 256) (plan-vig-ok? plan buf off stride w full-h y0 rows))
+      (lut-apply-plan-raw! plan buf off stride w rows 4)
+      (lut-apply-plan-vig-started! plan gtab buf off stride w full-h y0 rows)))
+
+  ;; lut-apply-plan-vig! without a loop of its own for a vignette that never starts (vig-gtab-r2-start above 256): same bytes, only slower there.
+  (def lut-apply-plan-vig-started! ((plan LutPlan) (gtab i32-vec) (buf !u8-vec) (off i64) (stride i64)
+                                    (w i64) (full-h i64) (y0 i64) (rows i64)) -> !u8-vec
+    (let ((r2-vig (mfilt/vig-gtab-r2-start gtab)))
+      (if (or (fx< r2-vig 0) (not (plan-vig-ok? plan buf off stride w full-h y0 rows)))
+        buf
+        (let* ((lut (lutplan-lut plan))
+               (mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
+               (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw))
+               (rhs (fx- (fx* r2-vig max-r2) (fxshr max-r2 1)))
+               (vig-lim (if (fx<= rhs 0) 0 (fxshr (fx+ rhs 255) 8)))
+               (p-whr (fxor (fx- w 1) (fxor (fxshl (fx- full-h 1) 20) (fxshl r2-vig 40))))
+               (p-yrr (fxor y0 (fxshl (fx- rows 1) 40))))
+          (lut-vig-rows! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) gtab
+                         max-r2 vig-lim buf off stride p-whr p-yrr)))))
 
   ;; Applies a LutPlan to a pre-validated rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place.
   (def- lut-apply-plan-raw! ((plan LutPlan) (buf !u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> !u8-vec

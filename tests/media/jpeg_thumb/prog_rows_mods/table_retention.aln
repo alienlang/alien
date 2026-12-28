@@ -69,6 +69,7 @@
                (low (img/image-limits-i64 16384 16384 268435456 need)))
           (check (fx> (fx* scans 24384) (fx+ (fx- need (row-need prog sc)) 243456)) (cat tag " rows have no room"))
           (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled prog sc low) tag)) (cat tag " == baseline"))
+          (check (img/image-equal? ref (car (unwrap-ok (jth/jpeg-decode-scaled-work-with (jth/portable-decoders) prog sc low nil 100000000) tag))) (cat tag " portable == baseline"))
           (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled-lenient no-eoi sc low) tag)) (cat tag " lenient"))
           (check-err-sub (jth/jpeg-decode-scaled-lenient no-eoi sc (img/image-limits-i64 16384 16384 268435456 (fx- need 1))) "memory" (cat tag " need-1"))
           (let ((spent (fx- 100000000 (cdr (unwrap-ok (jth/jpeg-decode-scaled-work prog sc low 100000000) tag)))))

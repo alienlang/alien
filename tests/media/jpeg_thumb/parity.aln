@@ -1,16 +1,17 @@
 ;;; Scaled decoder parity, progressive scans, direct kernels and lenient EOI.
 ;;; The checks live in parity_mods/: scaled_and_lenient (fixtures, scaled R5 parity, pinned
-;;; digests, baseline and lenient EOI) and progressive_units (skip-AC, DC kernels, chroma AC,
-;;; DC refinement and audit regressions). This facade keeps the jpeg_thumb.parity exports,
+;;; digests, baseline and lenient EOI), progressive_units (skip-AC, DC kernels, chroma AC,
+;;; DC refinement and audit regressions) and public_signatures (source compatibility). This facade keeps the jpeg_thumb.parity exports,
 ;;; in their original order, that callers already use.
 (module jpeg_thumb.parity
   (import jpeg_thumb.parity_mods.scaled_and_lenient :as scaled)
   (import jpeg_thumb.parity_mods.progressive_units :as prog)
+  (import jpeg_thumb.parity_mods.public_signatures :as sigs)
   (export test-r5-scaled-parity test-compact-r5-budgets test-marker-state-changes test-m1b-prog-scaled-r5
           check-skip-ac check-skip-ac-cnt test-m1c-prog-skip-ac-unit test-m1c-dc-helpers-unit check-full-sha256
           check-direct-dc8-parity test-m1c-pinned-embedded build-prog-chroma-ac-420 test-m1c-prog-420-chroma-ac
           build-prog-dcref-gray test-m1c-prog-dcref-and-skip test-m1c-audit-regressions test-m1c-baseline-444-scaled
-          test-m1e-scaled-lenient-eoi test-m1e-audit-regressions)
+          test-m1e-scaled-lenient-eoi test-m1e-audit-regressions test-public-signatures)
 
   ;; Tests R5 scaled 4:2:0 decode across mult-16 (64x48, 96x64) and odd non-mult-16 (17x19, 33x29, 97x65) dims at 1/1..1/8,
   ;; and full-size grayscale.
@@ -69,4 +70,7 @@
   (def test-m1e-scaled-lenient-eoi () -> i64 (!io) (scaled/test-m1e-scaled-lenient-eoi))
 
   ;; Audit regressions: progressive completeness, R5 MPF trailer budget parity, 0xC8 & malformed post-scan tables, work debit.
-  (def test-m1e-audit-regressions () -> i64 (!io) (scaled/test-m1e-audit-regressions)))
+  (def test-m1e-audit-regressions () -> i64 (!io) (scaled/test-m1e-audit-regressions))
+
+  ;; Pins the argument lists of jpeg-decode-scaled-work (4) and assemble-prog-image (11).
+  (def test-public-signatures () -> i64 (!io) (sigs/test-public-signatures)))

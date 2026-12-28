@@ -27,6 +27,12 @@
            (equal (mt/thumbresult-orient-applied a) (mt/thumbresult-orient-applied b))
            (equal (mf/frame-buffer x 0) (mf/frame-buffer y 0)))))
 
+  ;; The thumbnail entry point of the Wasm32 SDK gives the frame and source p of the general one.
+  (def- portable-thumb? ((p mt/ThumbResult) (data str) (w i64) (h i64) (orient bool) (prefer bool) (lim mt/TileLimits)) -> bool
+    (match (mt/media-decode-thumbnail-source-portable data w h orient prefer lim)
+      ((res/Err _) nil)
+      ((res/Ok q) (and (same-thumb? p q) (equal (mt/thumbresult-embedded p) (mt/thumbresult-embedded q))))))
+
   ;; A rejected preview keeps both the legacy error and the successful output byte-for-byte.
   (def expects-primary? ((data str) (w i64) (h i64) (orient bool) (prefer bool) (lim mt/TileLimits)) -> bool
     (match (mt/media-decode-thumbnail-source data w h orient prefer lim)
@@ -35,7 +41,7 @@
          ((res/Ok _) nil)
          ((res/Err base) (equal e base))))
       ((res/Ok p)
-       (and (not (mt/thumbresult-embedded p))
+       (and (not (mt/thumbresult-embedded p)) (portable-thumb? p data w h orient prefer lim)
             (match (mt/media-decode-thumbnail-meta data w h orient lim)
               ((res/Err _) nil)
               ((res/Ok base) (same-thumb? p base)))))))
@@ -45,7 +51,7 @@
     (match (mt/media-decode-thumbnail-source data w h orient t lim)
       ((res/Err _) nil)
       ((res/Ok p)
-       (and (mt/thumbresult-embedded p)
+       (and (mt/thumbresult-embedded p) (portable-thumb? p data w h orient t lim)
             (match (mt/media-decode-thumbnail-meta reference w h orient lim)
               ((res/Err _) nil)
               ((res/Ok base) (same-thumb? p base)))))))

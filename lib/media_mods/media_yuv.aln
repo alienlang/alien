@@ -8,7 +8,7 @@
           yuv-build-libyuv-lut yuv-row-scratch-bytes
           yuv-to-rgba yuv-to-rgba-plan yuv-to-rgba-into-planned yuv-to-rgba-into
           yuv-pixel-ref yuv-pixel-libyuv
-          yuv-convert-rows-with-lut! yuv-convert-rows-into!)
+          yuv-convert-rows-with-lut! yuv-convert-rows-into! nv21-convert-rows-into!)
 
   (import result :as res)
   (import media_geom :as mg)
@@ -272,6 +272,32 @@
                                        cbuf (mg/plane-row-offset cbase cstride (fxshr y 1)) wsubm)))
         (convert-nv-libyuv-hw! d1 (fx+ doff dstride) dstride ybuf (fx+ yoff ystride) ystride
                                cbuf cbase cstride wsubm (fx+ y 1) y1))))
+
+  ;; Converts rows [y0, y1) of an 'nv21 Frame at most 65,535 wide into affine dst like yuv-convert-rows-into! in libyuv mode.
+  ;; Any other frame or a bad span leaves dst as it was, so callers check them first (media_pipeline nv21-camera-admit).
+  (def nv21-convert-rows-into! ((src mf/Frame) (y0 i64) (y1 i64)
+                                (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
+    (let ((w (mf/frame-width src)) (rows (fx- y1 y0)))
+      (if (or (not (eq (mf/frame-format src) 'nv21)) (fx> w 65535)
+              (fx< y0 0) (fx<= rows 0) (fx> y1 (mf/frame-height src))
+              (not (mg/plane-in-bounds? (u8-vec-len dst) dst-off rows dst-stride (fxshl w 2) 8589934592)))
+        dst
+        (let* ((py (mf/frame-plane src 0))
+               (pc (mf/frame-plane src 1))
+               (ybuf (mf/frame-buffer src (mf/plane-slot py)))
+               (cbuf (mf/frame-buffer src (mf/plane-slot pc)))
+               (ystride (mf/plane-row-stride py))
+               (cbase (mf/plane-offset pc))
+               (cstride (mf/plane-row-stride pc))
+               (yro (mg/plane-row-offset (mf/plane-offset py) ystride y0))
+               ;; Width and the NV21 layout code 6, as the kernel packs them.
+               (wsubm (fxor w 393216)))
+          ;; One kernel call takes tight rows from an even row on, as in convert-rows-core!.
+          (if (and (fx= dst-stride (fxshl w 2)) (fx= ystride w) (fx= cstride (fxand (fx+ w 1) -2))
+                   (fx= (fxand y0 1) 0) (fx<= rows 16383))
+            (u8-vec-png-unfilter-row 10 13 dst dst-off ybuf yro
+                                     cbuf (mg/plane-row-offset cbase cstride (fxshr y0 1)) (fxor wsubm (fxshl rows 19)))
+            (convert-nv-libyuv-hw! dst dst-off dst-stride ybuf yro ystride cbuf cbase cstride wsubm y0 y1))))))
 
   ;; Converts rows [y0, y1) of any validated 4:2:0 YUV Frame into affine dst (hw-mode: 0=custom lut, 1=hw in-place,
   ;; 2=hw fresh packed allocation so dead-zero-fill elision applies on packed NV12/NV21).

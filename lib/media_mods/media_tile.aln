@@ -13,7 +13,8 @@
           thumbresult-frame thumbresult-orientation thumbresult-orient-applied thumbresult-embedded thumbresult-metadata
           tile-png-scratch-bytes tile-jpeg-scratch-bytes
           media-probe media-decode-region media-decode-strips
-          media-decode-thumbnail-meta media-decode-thumbnail media-decode-thumbnail-source)
+          media-decode-thumbnail-meta media-decode-thumbnail media-decode-thumbnail-source
+          media-decode-thumbnail-source-portable)
 
   (import result :as res)
   (import image :as img)
@@ -127,13 +128,17 @@
   (def- (ok-get a) ((r (res/Result a str))) -> a
     (match r ((res/Ok v) v) ((res/Err _) (ok-get r))))
 
-  ;; Parses optional EXIF TIFF orientation (1..8, or -1 on error/absent) from a WebP EXIF chunk payload.
-  (def- parse-webp-exif-ori ((data str) (off i64) (clen i64)) -> i64
-    (let* ((has-hdr (and (fx>= clen 6) (fx= (be32 data off) 1165519206) (fx= (be16 data (fx+ off 4)) 0)))
-           (eo (if has-hdr (fx+ off 6) off)) (el (if has-hdr (fx- clen 6) clen)))
-      (match (mex/exif-parse-tiff-orientation-opt data eo el)
-        ((res/Ok o) (if (fx> o 0) o -1))
-        ((res/Err _) -1))))
+  ;; Orientation 1..8 of the TIFF payload of a PNG eXIf or WebP EXIF chunk, or -1 when absent or invalid (the first chunk still wins).
+  (def- tiff-ori ((data str) (off i64) (clen i64)) -> i64
+    (match (mex/exif-parse-tiff-orientation-opt data off clen)
+      ((res/Ok o) (if (fx> o 0) o -1))
+      ((res/Err _) -1)))
+
+  ;; tiff-ori of a WebP EXIF chunk payload, which may start with the "Exif" header of JPEG.
+  (def- webp-exif-ori ((data str) (off i64) (clen i64)) -> i64
+    (if (and (fx>= clen 6) (fx= (be32 data off) 1165519206) (fx= (be16 data (fx+ off 4)) 0))
+      (tiff-ori data (fx+ off 6) (fx- clen 6))
+      (tiff-ori data off clen)))
 
   ;; Parses VP8 keyframe dimensions (w, h), returning (-1, -1) on invalid keyframe header.
   (def- vp8-parse-dims ((data str) (s0 i64) (e0 i64)) -> (values i64 i64)
@@ -208,12 +213,6 @@
 
   ;; Header-only media-probe across PNG, JPEG, WebP, GIF, and BMP
 
-  ;; Orientation 1..8 of a PNG eXIf payload, or -1 when absent or invalid (the first eXIf still wins).
-  (def- png-exif-ori ((data str) (off i64) (clen i64)) -> i64
-    (match (mex/exif-parse-tiff-orientation-opt data off clen)
-      ((res/Ok o) (if (fx> o 0) o -1))
-      ((res/Err _) -1)))
-
   ;; Finds the first eXIf after the first IDAT by chunk lengths alone, as exif-png-orientation does; 0 when none.
   ;; A broken chunk, the chunk cap, or spent work also yields 0: this walk never turns a readable header into an error.
   (def- probe-png-late-exif ((data str) (n i64) (pos i64) (chunks i64) (rw i64)) -> i64
@@ -223,7 +222,7 @@
              (off (fx+ pos 8)) (nxt (fx+ (fx+ off clen) 4)))
         (cond
           ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n) (fx= tag 1229278788)) 0)
-          ((fx= tag 1700284774) (png-exif-ori data off clen))
+          ((fx= tag 1700284774) (tiff-ori data off clen))
           (t (probe-png-late-exif data n nxt (fx+ chunks 1) (fx- rw 12)))))))
 
   ;; Scans PNG pre-IDAT chunks; with late, looks for a later eXIf if none was seen (png-scan-chunks validates fully).
@@ -246,7 +245,7 @@
              ((fx= tag 1951551059)
               (probe-png-chunks data n late nxt ct (or has-trns (if (fx= ct 3) (fx> clen 0) t)) ori (fx+ chunks 1) (fx- rw 12)))
              ((and (fx= tag 1700284774) (fx= ori 0))
-              (probe-png-chunks data n late nxt ct has-trns (png-exif-ori data off clen) (fx+ chunks 1) (fx- rw 12)))
+              (probe-png-chunks data n late nxt ct has-trns (tiff-ori data off clen) (fx+ chunks 1) (fx- rw 12)))
              ((and (fx= (fxand (fxshr tag 24) 32) 0) (not (fx= tag 1347179589)))
               (err-r "tile: unknown critical PNG chunk"))
              (t (probe-png-chunks data n late nxt ct has-trns ori (fx+ chunks 1) (fx- rw 12))))))))
@@ -375,7 +374,7 @@
                        (if (or (fx<= iw 0) (and (not anim) (or (not (fx= iw cw)) (not (fx= ih ch)))))
                          (err-r "tile: invalid WebP VP8L header")
                          (webp-walk-vp8x data riff-end nxt cw ch anim nil (if (eq kind 'none) 'vp8l kind) s0 e0 ori nc rw1)))))))
-             (t (let ((o1 (if (and (fx= ori 0) (fx= tag 1163413830)) (parse-webp-exif-ori data off clen) ori)))
+             (t (let ((o1 (if (and (fx= ori 0) (fx= tag 1163413830)) (webp-exif-ori data off clen) ori)))
                   (webp-walk-vp8x data riff-end nxt cw ch anim region? kind s0 e0 o1 nc rw1))))))))
 
   ;; Probes WebP RIFF container (VP8 /VP8L/VP8X); VP8X reserved-field checks match lib/webp.aln (stricter than RFC 9649).
@@ -1407,12 +1406,6 @@
                                                         (mf/frame-limits rw-px rh (fx* rw-px rh) crop-cost))))
                          (if (res/err-p fr) (re-err fr) (res/Ok (cons (ok-get fr) (fx- rw1 crop-cost)))))))))))))))
 
-  ;; Decodes a VP8 lossy WebP ROI in bounded RAM using tile-vp8-mb-end and tile-vp8-work-ok?.
-  (def- decode-webp-vp8-region ((data str) (s0 i64) (e0 i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
-                                (lim TileLimits)) -> (res/Result mf/Frame str)
-    (let ((r (decode-webp-vp8-region-rw data s0 e0 rx ry rw-px rh lim)))
-      (if (res/err-p r) (re-err r) (res/Ok (car (ok-get r))))))
-
   ;; Pre-swizzles 256-entry ARGB palette into little-endian RGBA u32 words for stride-aware VP8L crop sink.
   (def- vp8l-swizzle-pal ((pal i32-vec) (i i64) (out !i64-vec)) -> i64-vec
     (if (fx>= i 256)
@@ -1467,21 +1460,16 @@
                                                         (mf/frame-limits rw-px rh (fx* rw-px rh) crop-cost))))
                          (if (res/err-p fr) (re-err fr) (res/Ok (cons (ok-get fr) (fx- rw1 crop-cost)))))))))))))))
 
-  ;; Decodes a VP8L lossless WebP ROI in bounded RAM using tile-vp8l-work-ok?, max-groups=512, rem-lut=65536.
-  (def- decode-webp-vp8l-region ((data str) (s0 i64) (e0 i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
-                                 (lim TileLimits)) -> (res/Result mf/Frame str)
-    (let ((r (decode-webp-vp8l-region-rw data s0 e0 rx ry rw-px rh lim)))
-      (if (res/err-p r) (re-err r) (res/Ok (car (ok-get r))))))
-
   ;; Dispatches WebP region decode (VP8 lossy or VP8L lossless; rejects VP8X+ALPH and animated WebP).
   (def- decode-webp-region ((data str) (n i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
                             (lim TileLimits)) -> (res/Result mf/Frame str)
     (let ((ckr (webp-locate-still-chunk data n nil)))
       (if (res/err-p ckr) (re-err ckr)
-        (let ((ck (ok-get ckr)))
-          (if (eq (webpchunk-kind ck) 'vp8)
-            (decode-webp-vp8-region data (webpchunk-start ck) (webpchunk-end ck) rx ry rw-px rh lim)
-            (decode-webp-vp8l-region data (webpchunk-start ck) (webpchunk-end ck) rx ry rw-px rh lim))))))
+        (let* ((ck (ok-get ckr)) (s0 (webpchunk-start ck)) (e0 (webpchunk-end ck))
+               (r (if (eq (webpchunk-kind ck) 'vp8)
+                    (decode-webp-vp8-region-rw data s0 e0 rx ry rw-px rh lim)
+                    (decode-webp-vp8l-region-rw data s0 e0 rx ry rw-px rh lim))))
+          (if (res/err-p r) (re-err r) (res/Ok (car (ok-get r))))))))
 
   ;; Composed thumbnail decode (JPEG 1/2-1/4-1/8 IDCT + PNG/WebP + EXIF orient + ResizeBilinear)
 
@@ -1596,7 +1584,8 @@
                             (tilelimits-max-work lim) lim)))
 
   ;; Shares the JPEG working-memory admission and normalized output between primary and preview decodes.
-  (def- thumb-jpeg ((data str) (lay jpg/JpegSofLayout) (max-w i64) (max-h i64)
+  ;; Every JPEG thumbnail of either target decodes through jpeg-decode-scaled-work-with here, with the decoders sd that it links.
+  (def- thumb-jpeg ((sd jth/ScaledDecoders) (data str) (lay jpg/JpegSofLayout) (max-w i64) (max-h i64)
                            (tw i64) (th i64) (ori i64) (auto-orient bool) (exact-scale i64)
                            (lim TileLimits)) -> (res/Result ThumbResult str)
     (let* ((prog (jpg/jpegsoflayout-prog lay)) (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay))
@@ -1617,7 +1606,7 @@
                   (ad (thumb-jpeg-admission lay eff-s tw th ori auto-orient lim)))
              (if (res/err-p ad) (re-err ad)
                (let* ((ilim (img/image-limits-i64 (tilelimits-max-img-w lim) (tilelimits-max-img-h lim) 67108864 mwb))
-                      (dr (jth/jpeg-decode-scaled-work data eff-s ilim mwrk)))
+                      (dr (jth/jpeg-decode-scaled-work-with sd data eff-s ilim nil mwrk)))
                  (if (res/err-p dr) (re-err dr)
                    (let ((pr (ok-get dr)))
                      (thumb-jpeg-finish lay (car pr) ew eh out-ch dec-out (if (fx> exact-scale 0) (fx+ ori 65536) ori) auto-orient tw th lim (cdr pr)))))))))))
@@ -1750,7 +1739,8 @@
 
   ;; Shares the scaled baseline decoder, and debits framing and the span copy up front, then what the extra SOF probe costs.
   ;; A bounded attempt starts only when framing and its probe both fit, and admission decides before its slice is taken.
-  (def- decode-jpeg-preview ((data str) (off i64) (n i64) (main-w i64) (main-h i64) (nf i64) (tw i64) (th i64)
+  (def- decode-jpeg-preview ((sd jth/ScaledDecoders) (data str) (off i64) (n i64)
+                              (main-w i64) (main-h i64) (nf i64) (tw i64) (th i64)
                               (ori i64) (turn bool) (lim TileLimits) (work i64)
                               (bounded bool)) -> (pair (res/Result ThumbResult str) i64)
     (let* ((overhead (fx* 16 n)) (scratch (fx+ 4096 n)) (room (if bounded (fx+ (fx* 200 n) 1024) 0)))
@@ -1772,12 +1762,12 @@
                       (plim (make-tilelimits n mw mh (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim) mwb slice t))
                       (ad (thumb-jpeg-admission lay (if (jpg/jpegsoflayout-fast-layout lay) scale 1) tw th ori turn plim)))
                  (if (and (fx>= pw tw) (fx>= ph th) (preview-aspect-ok? pw ph main-w main-h) (res/ok-p ad))
-                   (cons (thumb-jpeg preview lay tw th tw th ori turn scale plim) (fx- after slice))
+                   (cons (thumb-jpeg sd preview lay tw th tw th ori turn scale plim) (fx- after slice))
                    (cons (err-r "") after))))))))))
 
   ;; Starts the speculative work on the old terms when the failed attempt and the primary can share one budget.
   ;; Otherwise the preview runs first in its bounded slice, and a progressive primary gets what's left after the header span scan.
-  (def- thumb-jpeg-source ((data str) (max-w i64) (max-h i64) (turn bool) (prefer bool)
+  (def- thumb-jpeg-source ((sd jth/ScaledDecoders) (data str) (max-w i64) (max-h i64) (turn bool) (prefer bool)
                            (lim TileLimits)) -> (res/Result ThumbResult str)
     (let ((work (tilelimits-max-work lim)) (n (len data)))
       (match (jpg/jpeg-probe-sof-layout-work data (tilelimits-max-img-w lim) (tilelimits-max-img-h lim) work)
@@ -1795,13 +1785,13 @@
                 (doomed (and want (jpg/jpegsoflayout-prog lay) (fx<= extra 0) (fx> share 0)))
                 (span (if (or (fx> extra 0) doomed) (mex/exif-jpeg-preview-span data ori) (cons 0 0)))
                 (attempt (if (fx> (cdr span) 0)
-                           (decode-jpeg-preview data (car span) (cdr span) dw dh nf tw th ori turn lim
+                           (decode-jpeg-preview sd data (car span) (cdr span) dw dh nf tw th ori turn lim
                                                 (if doomed share extra) doomed)
                            (cons (err-r "") share))))
            (cond
              ((and (not doomed) (res/ok-p (car attempt))) (car attempt))
-             ((not doomed) (thumb-jpeg data lay max-w max-h tw th ori turn 0 lim))
-             (t (let ((main (thumb-jpeg data lay max-w max-h tw th ori turn 0 (tile-limits-work lim (cdr attempt)))))
+             ((not doomed) (thumb-jpeg sd data lay max-w max-h tw th ori turn 0 lim))
+             (t (let ((main (thumb-jpeg sd data lay max-w max-h tw th ori turn 0 (tile-limits-work lim (cdr attempt)))))
                   (if (or (res/ok-p main) (res/err-p (car attempt))) main (car attempt))))))))))
 
   ;; Wraps the pixels of a thumbnail that was sampled from rows, already turned by EXIF orientation ori when turn.
@@ -1838,7 +1828,7 @@
                (br (mdc/png-admit-budget-with data mlim 16 nil)))
           (if (res/err-p br) (re-err br)
             (let* ((bud (ok-get br)) (ch (mdc/pngbudget-norm-ch bud)) (ep (mdc/pngbudget-exif-pos bud))
-                   (ori (if (fx> ep 0) (imax 1 (png-exif-ori data (fx+ ep 8) (be32 data ep))) 1))
+                   (ori (if (fx> ep 0) (imax 1 (tiff-ori data (fx+ ep 8) (be32 data ep))) 1))
                    (swap (and auto-orient (fx>= ori 5) (fx<= ori 8)))
                    (dw (if swap h w)) (dh (if swap w h))
                    (tw (jtg/jpeg-thumb-fit-w dw dh max-w max-h)) (th (jtg/jpeg-thumb-fit-h dw dh max-w max-h))
@@ -1963,18 +1953,28 @@
             ((webp-sig? data) (decode-webp-region data n rx ry rw rh lim))
             (t (err-r "tile: unsupported image format for region decode (supports PNG, JPEG, and WebP)")))))))
 
-  ;; Returns the thumbnail frame and whether its pixels came from an EXIF preview.
-  (def media-decode-thumbnail-source ((data str) (max-w i64) (max-h i64) (auto-orient bool)
-                                      (prefer-preview bool) (lim TileLimits)) -> (res/Result ThumbResult str)
+  ;; Checks the request and dispatches on the format.
+  (def- thumb-source-with ((sd jth/ScaledDecoders) (data str) (max-w i64) (max-h i64) (auto-orient bool)
+                           (prefer-preview bool) (lim TileLimits)) -> (res/Result ThumbResult str)
     (if (or (fx< max-w 1) (fx> max-w 65535) (fx< max-h 1) (fx> max-h 65535))
       (err-r "tile: invalid thumbnail max dimensions")
       (let ((chk (check-limits-input data lim)))
         (cond
           ((res/err-p chk) (re-err chk))
-          ((jpeg-sig? data) (thumb-jpeg-source data max-w max-h auto-orient prefer-preview lim))
+          ((jpeg-sig? data) (thumb-jpeg-source sd data max-w max-h auto-orient prefer-preview lim))
           ((png-sig? data) (thumb-png data (ok-get chk) max-w max-h auto-orient lim))
           ((webp-sig? data) (thumb-webp data (ok-get chk) max-w max-h auto-orient lim))
           (t (err-r "tile: unsupported image format for thumbnail decode"))))))
+
+  ;; Returns the thumbnail frame and whether its pixels came from an EXIF preview.
+  (def media-decode-thumbnail-source ((data str) (max-w i64) (max-h i64) (auto-orient bool)
+                                      (prefer-preview bool) (lim TileLimits)) -> (res/Result ThumbResult str)
+    (thumb-source-with (jth/r5-decoders) data max-w max-h auto-orient prefer-preview lim))
+
+  ;; The same for targets where the R5 JPEG row kernel always bails (Wasm32): same results without linking its drivers.
+  (def media-decode-thumbnail-source-portable ((data str) (max-w i64) (max-h i64) (auto-orient bool)
+                                               (prefer-preview bool) (lim TileLimits)) -> (res/Result ThumbResult str)
+    (thumb-source-with (jth/portable-decoders) data max-w max-h auto-orient prefer-preview lim))
 
   ;; Decodes a thumbnail from the primary image, with its orientation metadata.
   (def media-decode-thumbnail-meta ((data str) (max-w i64) (max-h i64) (auto-orient bool)

@@ -2,10 +2,12 @@
 ;;; checks for the JPEG suite.
 
 (module jpeg.conformance
-  (export test-valid-jpegs test-security-rejections test-review-regressions test-w10-hardening test-o1-stack-and-idct-sat)
+  (export test-valid-jpegs test-security-rejections test-review-regressions test-w10-hardening
+          test-o1-stack-and-idct-sat test-portable-parity)
   (import jpeg.conformance_mods.valid_rejections :as m1)
   (import jpeg.conformance_mods.review_regressions :as m2)
   (import jpeg.conformance_mods.hardening_stack :as m3)
+  (import jpeg.conformance_mods.portable_parity :as m4)
 
   ;; Forwards test-valid-jpegs to the valid rejections module.
   (def test-valid-jpegs () -> bool (m1/test-valid-jpegs))
@@ -21,4 +23,7 @@
 
   ;; Forwards test-o1-stack-and-idct-sat to the hardening stack module.
   (def test-o1-stack-and-idct-sat () -> bool (m3/test-o1-stack-and-idct-sat))
+
+  ;; Forwards test-portable-parity to the portable parity module.
+  (def test-portable-parity () -> bool (m4/test-portable-parity))
 )

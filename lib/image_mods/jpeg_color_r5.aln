@@ -7,7 +7,7 @@
           decode-444-r5-direct-work decode-422-r5-direct-work decode-gray-r5-direct-work
           decode-420-scaled-r5-direct decode-444-scaled-r5-direct
           prog-ac-r5-scan prog-ac-r5-table prog-ac-r5-hw-ok? prog-dc-r5-scan prog-render-dc8
-          prog-idct-r5-hw-ok? prog-render-420-r5 prog-render-420-r5-i32 prog-render-420-r5-into! prog-render-420-scaled-r5
+          prog-idct-r5-hw-ok? prog-render-420-r5 prog-render-420-r5-i32 prog-render-420-r5-into! prog-render-420-scaled-r5 prog-render-420-s8
           jdec-pad-ranges decode-420-r5-dri-par)
 
   (import result :as res)
@@ -657,10 +657,10 @@
            (qtab-s16-ok? qt0 0) (qtab-s16-ok? qt1 0) (qtab-s16-ok? qt2 0))))
 
   ;; Streams scaled 4:2:0 to RGB24; Y is full 128-byte blocks or exactly 2 bytes/block at scale 8.
-  (def prog-render-420-scaled-r5 ((w i64) (h i64) (eff-s i64) (max-bytes i64)
-                                  (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
-                                  (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
-                                  (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
+  (def- prog-render-420-scaled ((w i64) (h i64) (eff-s i64) (max-bytes i64)
+                                (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
+                                (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
+                                (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
     (let* ((ms (cond ((fx= eff-s 2) 8) ((fx= eff-s 4) 4) ((fx= eff-s 8) 2) (t 0)))
            (ym (cond ((fx= eff-s 2) 6) ((fx= eff-s 4) 7) ((fx= eff-s 8) 8) (t 0)))
            (cm (cond ((fx= eff-s 2) 2) ((fx= eff-s 4) 6) ((fx= eff-s 8) 7) (t 0)))
@@ -685,6 +685,19 @@
                                           bw0 bh0 bw1 ym cm ms pw 0 mrows -1 0
                                           (u8-vec-make (fx* (fx* ms pw) 3) 0)
                                           (u8-vec-make (fxshl sw 1) 0)))))))
+
+  ;; prog-render-420-scaled at scale 2, 4 or 8.
+  (def prog-render-420-scaled-r5 ((w i64) (h i64) (eff-s i64) (max-bytes i64)
+                                  (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
+                                  (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
+                                  (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
+    (prog-render-420-scaled w h eff-s max-bytes c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1))
+
+  ;; prog-render-420-scaled at scale 8 alone, which needs no kernel probe.
+  (def prog-render-420-s8 ((w i64) (h i64) (max-bytes i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
+                           (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
+                           (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
+    (prog-render-420-scaled w h 8 max-bytes c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1))
 
   ;; @opt-hot Expands a compact DC row using the exact signed mode-8 IJG formula, including signed quantization wrap.
   (def- prog-dc-row! ((dst !u8-vec) (off i64) (c &u8-vec) (base i64) (q i64) (x i64) (n i64)) -> !u8-vec
