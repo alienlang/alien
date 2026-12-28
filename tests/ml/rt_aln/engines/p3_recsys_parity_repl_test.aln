@@ -1,0 +1,1707 @@
+;;; tests/ml/rt_aln/engines/p3_recsys_parity_repl_test.aln -- Phase-3 wave-10
+;;; Pure-Alien CPU-parity suite. It pins the CPU numerics consumed by the
+;;; legacy silicon benchmarks; it does not replace them.
+;;;
+;;; Retained legacy coverage (still on disk, NOT replaced here):
+;;;   tests/ml/recsys_perf/: InfoNCE, listwise loss, MMoE/PLE, top-k,
+;;;     DCN/DLRM, TBE, HSTU, jagged, RoPE, session flash, serving QPS,
+;;;     NCCL overlap, HBM peaks, tensor-core warp rates, BF16 full-model
+;;;     kernels, skinny GEMM, bwd fusion, LT autotune, plan wire, optim
+;;;     guards, sharded upgrade, autolower, graph pool, Hopper pipe,
+;;;     Hopper recsys, multigpu, soak e2e, compile-fast, warp layernorm,
+;;;     host IO, bulk IO, zerocopy, chaining, and framework smoke files.
+;;;   tests/ml/framework_parity/: A100 infer/train parity, ViT parity,
+;;;     LLM scale smoke (PyTorch CPU inference / Python), and
+;;;     m14_oss_cpu_frameworks_parity_test.aln (packed BF16 GEMM_EPI and
+;;;     Python framework daemon round-trips). CPU InfoNCE stays covered by
+;;;     tests/ml/cpu/hot_kernels/m64_cpu_opt_hot_batch18_test.aln. All
+;;;     remain retained on disk.
+;;;
+;;; What this suite pins instead: tolerance parity of the landed Pure-Alien
+;;; runtime against independent f64 scalar references, end to end through
+;;; the real modules.
+;;;
+;;; Direct-call surface actually exercised. Every call uses an exported
+;;; direct entry point; with one exception (below) each carries only the
+;;; !ffi effect:
+;;;   cpu.simd_kernels        dot, gemm, gemv, softmax, layernorm, rmsnorm,
+;;;                           gelu, silu (raw host buffers)
+;;;   cpu.compat_tensor_quant compat-tq-call: LAYERNORM_FWD/BWD, GEMV_ROWS,
+;;;                           GEMM_EPI, EW_CHAIN, QUANT_PACK_W/S, QGEMM,
+;;;                           QUANT_MATMUL
+;;;   cpu.compat_plan_ops     compat-plan-op-call: EMB_BAG_MULTI/BWD,
+;;;                           LT_GEMM, GRAD_NORM_MULTI,
+;;;                           ROWWISE_ADAGRAD_MULTI
+;;;   cpu.hstu                hstu-fwd/bwd handlers and jagged conversions
+;;;   cpu.dyn_emb             dispatch-dyn-emb: CREATE, INSERT, LOOKUP only
+;;;                           (IMPORT shares the INSERT handler but is not
+;;;                           exercised; EXPORT and STATS are not exercised)
+;;;   cpu.bf16/fp8/tbe        pure codecs, bit-exact checks
+;;;   cpu.mt_accel_ml         mt-rmsnorm-f32 (the ONLY !dyn section,
+;;;                           t-mt-parity, with its thread pool)
+;;;
+;;; Registry-only surfaces, stated honestly. The INTERACT_* dot/cross verbs
+;;; and the CPU_* fused framework verbs (cpu.cpu_fused: softmax, CE,
+;;; adamw) are reachable only through verb-dispatch, which carries the
+;;; dynamic-dispatch effect. This suite does not call them. The DLRM dot
+;;; algebra and the DCN cross algebra are the dot/gemm/elementwise math
+;;; those verbs are built from, so this suite checks that algebra through
+;;; the landed kernels above against independent f64 references (a DLRM
+;;; interaction vector and a two-layer DCN cross, both composed of real
+;;; kernel calls feeding the next step), checks backward parity through
+;;; the landed direct-call backward kernels, and checks the optimizer and
+;;; gradient surface through ROWWISE_ADAGRAD_MULTI and GRAD_NORM_MULTI.
+;;; The registry dispatch itself stays covered by
+;;; tests/ml/rt_aln/cpu/test_cpu_interact.aln and
+;;; tests/ml/rt_aln/cpu/test_cpu_fused.aln.
+;;;
+;;; Every number below is earned, never compared to itself:
+;;;   - f64 scalar references written from the definitions, using libm
+;;;     exp/log/erf as the transcendental oracle for the references only;
+;;;   - central finite differences for LAYERNORM_BWD and HSTU_BWD, and an
+;;;     exact analytic scatter reference for EMB_BAG_BWD;
+;;;   - shift-invariance, round-trip, and bit-exact properties;
+;;;   - refusal checks (ERR_UNKNOWN_VERB, ERR_PARSE,
+;;;     ERR_STALE_HANDLE, ERR_SESSION_POISONED) on hostile calls.
+;;;
+;;; Build and run (auto-discovered by tests/ml/run_ml_tests.aln rt_aln):
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/engines/p3_recsys_parity_repl_test.aln \
+;;;     --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m
+;;; Expected output: "PASS p3_recsys_parity_repl_test: N checks", rc 0.
+
+(import cpu.rt_iface :as rt)
+(import cpu.simd_kernels :as sk)
+(import cpu.bf16 :as bf)
+(import cpu.fp8 :as fp8)
+(import cpu.tbe :as tbe)
+(import cpu.compat_tensor_quant :as tq)
+(import cpu.compat_plan_ops :as plan)
+(import cpu.hstu :as hstu)
+(import cpu.dyn_emb :as de)
+(import cpu.thread_pool :as tp)
+(import cpu.mt_accel_ml :as mt)
+
+;; Transcendental oracle for the independent references only, never for the
+;; modules under test. The suites link libm already (-lm); no C compiler is
+;; invoked anywhere in this file.
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-log "log" ((x f64)) -> f64)
+(extern-c c-erf "erf" ((x f64)) -> f64)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+;; ============================================================================
+;; Assertions
+;; ============================================================================
+
+;; Aborts unless ok holds; returns 1 so callers can add up their checks.
+(def- check ((label str) (ok bool)) -> i64
+  (if ok 1 (error (cat "FAIL p3_recsys_parity_repl_test: " label))))
+
+;; Aborts unless two sexps agree; returns 1 so callers can add up checks.
+(def- same ((label str) (a any) (b any)) -> i64
+  (if (equal (format-sexp a) (format-sexp b)) 1
+    (error (cat "FAIL p3_recsys_parity_repl_test: " label " got " (format-sexp a)
+                " want " (format-sexp b)))))
+
+;; Absolute value of a float.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Larger of two floats.
+(def- fmax ((a f64) (b f64)) -> f64
+  (if (f64< a b) b a))
+
+;; Smaller of two floats.
+(def- fmin ((a f64) (b f64)) -> f64
+  (if (f64< b a) b a))
+
+;; True when x is a NaN; quiet and signaling payloads both count.
+(def- nan? ((x f64)) -> bool
+  (u64> (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
+
+;; Quiet NaN, plus the infinities.
+(def- qnan () -> f64 (bits->f64 9221120237041090560))
+(def- inf () -> f64 (f64/ 1.0 0.0))
+
+;; True when two floats agree within an absolute tolerance. NaN never agrees:
+;; a NaN difference would compare false against tol, so both operands are
+;; tested for NaN first and any NaN immediately fails.
+(def- near ((a f64) (b f64) (tol f64)) -> bool
+  (and (not (nan? a)) (not (nan? b)) (not (f64> (fabs (f64- a b)) tol))))
+
+;; Aborts unless a and b agree within tol.
+(def- near! ((label str) (a f64) (b f64) (tol f64)) -> i64
+  (if (near a b tol) 1
+    (error (cat "FAIL p3_recsys_parity_repl_test: " label " got "
+                (format-sexp a) " want " (format-sexp b) " tol "
+                (format-sexp tol)))))
+
+;; Largest elementwise error between two float lists, with a floor. A NaN in
+;; either list is a huge error, so list! below can never pass a NaN kernel
+;; output by accident.
+(def- list-max-err ((a (list f64)) (b (list f64)) (m f64)) -> f64
+  (cond
+    ((null a) m)
+    ((null b) (fmax m 1000000.0))
+    ((or (nan? (car a)) (nan? (car b))) (fmax m 1000000.0))
+    (t (list-max-err (cdr a) (cdr b) (fmax m (fabs (f64- (car a) (car b))))))))
+
+;; Aborts unless two float lists agree elementwise within tol.
+(def- list! ((label str) (a (list f64)) (b (list f64)) (tol f64)) -> i64
+  (if (and (fx= (length a) (length b)) (not (f64> (list-max-err a b 0.0) tol))) 1
+    (error (cat "FAIL p3_recsys_parity_repl_test: " label " length got "
+                (str (length a)) " want " (str (length b)) " err "
+                (format-sexp (list-max-err a b 0.0)) " tol "
+                (format-sexp tol)))))
+
+;; NaN guard: NaN never counts as equal, and finite values still agree.
+(def- t-nan-guard () -> i64
+  (sum-ints
+    (list (check "near nan vs 0 fails" (not (near (qnan) 0.0 1.0)))
+          (check "near nan vs nan fails" (not (near (qnan) (qnan) 1.0)))
+          (check "near 0 vs nan fails" (not (near 0.0 (qnan) 1.0)))
+          (check "near finite still passes" (near 1.0 1.0001 0.001))
+          (check "list max err flags nan"
+                 (f64> (list-max-err (list (qnan)) (list 0.0) 0.0) 999999.0)))
+    0))
+
+;; Deterministic values in roughly [-1.5, 1.5].
+(def- gen ((n i64) (seed i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (gen n seed (fx+ i 1)
+         (cons (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) (fx* seed 11)) 23) 11)) 7.0) acc))))
+
+;; First n generated values.
+(def- gen-n ((n i64) (seed i64)) -> (list f64)
+  (gen n seed 0 (list)))
+
+;; Rounds a float list to binary32 precision, as a f32 buffer would store it.
+(def- round-f32-list ((xs (list f64))) -> (list f64)
+  (if (null xs) (list) (cons (f32-round (car xs)) (round-f32-list (cdr xs)))))
+
+;; First n generated values already rounded to binary32.
+(def- gen32 ((n i64) (seed i64)) -> (list f64)
+  (round-f32-list (gen-n n seed)))
+
+;; Sums a list of check counts.
+(def- sum-ints ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-ints (cdr xs) (fx+ acc (car xs)))))
+
+;; ============================================================================
+;; Raw f32 buffers for the direct simd kernel calls
+;; ============================================================================
+
+;; Allocates n f32 slots.
+(def- fb ((n i64)) -> i64 !ffi (ffi-alloc-buf (fx* n 4)))
+
+;; Releases an f32 buffer.
+(def- free-fb ((p i64) (n i64)) -> i64 !ffi (progn (ffi-free-buf p (fx* n 4)) 0))
+
+;; Writes v to f32 element i.
+(def- w32 ((p i64) (i i64) (v f64)) -> i64 !ffi
+  (progn (ffi-write-f32 p (fx* i 4) v) 0))
+
+;; Reads f32 element i.
+(def- r32 ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Writes a float list into an f32 buffer.
+(def- fill ((p i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0 (progn (w32 p i (car xs)) (fill p (cdr xs) (fx+ i 1)))))
+
+;; Reads n f32 elements as an f64 list.
+(def- drain ((p i64) (n i64) (i i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n) (reverse acc) (drain p n (fx+ i 1) (cons (r32 p i) acc))))
+
+;; Writes a float list into u16 words of a raw buffer.
+(def- fill16 ((p i64) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-u16 p (fx* i 2) (car xs)) (fill16 p (cdr xs) (fx+ i 1)))))
+
+;; Reads back the raw f32 bytes of a buffer as an int list (bitwise compare).
+(def- raw-f32-bits ((p i64) (n i64) (i i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i n) (reverse acc)
+    (raw-f32-bits p n (fx+ i 1) (cons (f64->f32-bits (r32 p i)) acc))))
+
+;; ============================================================================
+;; Tensor rig: allocation, poke/peek, and direct-call verbs
+;; ============================================================================
+
+;; One runtime state plus fixture handles by name.
+(struct Rig (st rt/RtState) (names (map str i64)))
+
+;; Value of a successful reply; surfaces the contract error otherwise.
+(def- need ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat "FAIL p3_recsys_parity_repl_test: " label ": "
+                (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; True when a reply is exactly one error code.
+(def- err-is ((r (pair sym any)) (code str)) -> bool
+  (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)))
+
+;; Tensor behind a handle.
+(def- slot ((st rt/RtState) (h i64)) -> rt/TensorSlot !ffi
+  (need (rt/rt-tensor-get st h) "handle"))
+
+;; Decimal wire token of a named fixture handle.
+(def- handle ((g Rig) (name str)) -> str
+  (str (map-get (rig-names g) name)))
+
+;; n zero floats.
+(def- zeros ((n i64)) -> (list f64)
+  (if (fx<= n 0) (list) (cons 0.0 (zeros (fx- n 1)))))
+
+;; Stores one typed element.
+(def- poke ((dt i64) (p i64) (i i64) (v f64)) -> i64 !ffi
+  (let ((b (f64->f32-bits v)))
+    (cond
+      ((fx= dt (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) v))
+      ((fx= dt (rt/DT-F64)) (ffi-write-f64 p (fx* i 8) v))
+      ((fx= dt (rt/DT-I32)) (ffi-write-i32 p (fx* i 4) (f64->int v)))
+      ((fx= dt (rt/DT-U32)) (ffi-write-i32 p (fx* i 4) (f64->int v)))
+      ((fx= dt (rt/DT-I64)) (ffi-write-i64 p (fx* i 8) (f64->int v)))
+      ((fx= dt (rt/DT-U64)) (ffi-write-u64 p (fx* i 8) (f64->int v)))
+      ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p (fx* i 2) (fxshr b 16)))
+      ((fx= dt (rt/DT-F16)) (ffi-write-u16 p (fx* i 2) (fxshr b 16)))
+      (t (ffi-write-u8 p i (fxand (f64->int v) 255))))
+    0))
+
+;; Reads one typed element as f64.
+(def- peek ((dt i64) (p i64) (i i64)) -> f64 !ffi
+  (cond
+    ((fx= dt (rt/DT-F32)) (ffi-read-f32 p (fx* i 4)))
+    ((fx= dt (rt/DT-F64)) (ffi-read-f64 p (fx* i 8)))
+    ((fx= dt (rt/DT-I32)) (f64 (ffi-read-i32 p (fx* i 4))))
+    ((fx= dt (rt/DT-U32)) (f64 (ffi-read-u32 p (fx* i 4))))
+    ((fx= dt (rt/DT-I64)) (f64 (ffi-read-i64-fx p (fx* i 8))))
+    ((fx= dt (rt/DT-U64)) (f64 (ffi-read-u64 p (fx* i 8))))
+    ((fx= dt (rt/DT-BF16)) (f32-bits->f64 (fxshl (ffi-read-u16 p (fx* i 2)) 16)))
+    ((fx= dt (rt/DT-F16)) (f32-bits->f64 (fxshl (ffi-read-u16 p (fx* i 2)) 16)))
+    (t (f64 (ffi-read-u8 p i)))))
+
+;; Stores a list of typed elements.
+(def- put-all ((dt i64) (p i64) (i i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0 (progn (poke dt p i (car xs)) (put-all dt p (fx+ i 1) (cdr xs)))))
+
+;; Adds a named flat tensor in the given dtype.
+(def- add ((g Rig) (name str) (dt i64) (xs (list f64))) -> Rig !ffi
+  (let ((x (need (rt/rt-tensor-alloc! (rig-st g) dt (list (length xs)) nil) name)))
+    (put-all dt (rt/tensorslot-host-ptr x) 0 xs)
+    (make-rig (rig-st g) (map-put (rig-names g) name (rt/tensorslot-handle x)))))
+
+;; Adds a named zeroed tensor with an explicit shape.
+(def- addz ((g Rig) (name str) (dt i64) (shape (list i64))) -> Rig !ffi
+  (let* ((n (numel-of shape))
+         (x (need (rt/rt-tensor-alloc! (rig-st g) dt shape nil) name)))
+    (put-all dt (rt/tensorslot-host-ptr x) 0 (zeros n))
+    (make-rig (rig-st g) (map-put (rig-names g) name (rt/tensorslot-handle x)))))
+
+;; Product of shape entries.
+(def- numel-of ((shape (list i64))) -> i64
+  (if (null shape) 1
+    (let ((n (car shape))) (numel-of2 (cdr shape) n))))
+
+;; Folds the tail of a shape.
+(def- numel-of2 ((shape (list i64)) (acc i64)) -> i64
+  (if (null shape) acc (numel-of2 (cdr shape) (fx* acc (car shape)))))
+
+;; Element i of a live slot as f64.
+(def- elem ((x rt/TensorSlot) (i i64)) -> f64 !ffi
+  (peek (rt/tensorslot-dtype x) (rt/tensorslot-host-ptr x) i))
+
+;; All elements of a live slot as an f64 list.
+(def- elems ((x rt/TensorSlot) (i i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i (rt/tensorslot-numel x)) (reverse acc)
+    (elems x (fx+ i 1) (cons (elem x i) acc))))
+
+;; Direct tensor-quant call; no registry, no dynamic dispatch.
+(def- tq ((g Rig) (verb str) (args (list str))) -> (pair sym any) !ffi
+  (tq/compat-tq-call (rig-st g) verb args))
+
+;; Direct plan-op call; no registry, no dynamic dispatch.
+(def- plan-c ((g Rig) (verb str) (args (list str))) -> (pair sym any) !ffi
+  (plan/compat-plan-op-call (rig-st g) verb args))
+
+;; Output tensor of a direct tensor-quant call.
+(def- rows ((g Rig) (verb str) (args (list str))) -> rt/TensorSlot !ffi
+  (slot (rig-st g) (need (tq g verb args) verb)))
+
+;; Output tensor of a direct plan-op call.
+(def- rows-p ((g Rig) (verb str) (args (list str))) -> rt/TensorSlot !ffi
+  (slot (rig-st g) (need (plan-c g verb args) verb)))
+
+;; ============================================================================
+;; Independent f64 scalar references (the parity oracles)
+;; ============================================================================
+
+;; Largest element of a float list.
+(def- list-max ((xs (list f64)) (m f64)) -> f64
+  (if (null xs) m (list-max (cdr xs) (fmax (car xs) m))))
+
+;; Sum of a float list.
+(def- list-sum ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (list-sum (cdr xs) (f64+ acc (car xs)))))
+
+;; Scales every element of a list.
+(def- list-scale ((xs (list f64)) (a f64)) -> (list f64)
+  (if (null xs) (list) (cons (f64* a (car xs)) (list-scale (cdr xs) a))))
+
+;; Element i of a list.
+(def- nth-f ((xs (list f64)) (i i64)) -> f64
+  (if (fx= i 0) (car xs) (nth-f (cdr xs) (fx- i 1))))
+
+;; Maps SiLU over a list, without closures (function values need
+;; dynamic dispatch).
+(def- map-silu ((xs (list f64))) -> (list f64) !ffi
+  (if (null xs) (list) (cons (ref-silu (car xs)) (map-silu (cdr xs)))))
+
+;; Maps exact GELU over a list.
+(def- map-gelu ((xs (list f64))) -> (list f64) !ffi
+  (if (null xs) (list) (cons (ref-gelu (car xs)) (map-gelu (cdr xs)))))
+
+;; Maps sigmoid over a list.
+(def- map-sigmoid ((xs (list f64))) -> (list f64) !ffi
+  (if (null xs) (list) (cons (ref-sigmoid (car xs)) (map-sigmoid (cdr xs)))))
+
+;; Softmax of one row in f64, straight from the definition, in O(N).
+(def- ref-softmax ((xs (list f64))) -> (list f64) !ffi
+  (let* ((top (list-max xs (f64- 0.0 (inf))))
+         (e (ref-softmax-exp xs top))
+         (s (list-sum e 0.0)))
+    (list-scale e (f64/ 1.0 s))))
+
+;; Exponentials of the max-subtracted row, one pass over the list.
+(def- ref-softmax-exp ((xs (list f64)) (top f64)) -> (list f64) !ffi
+  (if (null xs) (list)
+    (cons (c-exp (f64- (car xs) top)) (ref-softmax-exp (cdr xs) top))))
+
+;; Log-softmax of one row: log of the reference softmax.
+(def- ref-logsoftmax ((xs (list f64))) -> (list f64) !ffi
+  (ref-log-softmax-list (ref-softmax xs)))
+
+;; Elementwise logs of a float list, one pass.
+(def- ref-log-softmax-list ((xs (list f64))) -> (list f64) !ffi
+  (if (null xs) (list) (cons (c-log (car xs)) (ref-log-softmax-list (cdr xs)))))
+
+;; Cross-entropy loss of one row at target class t, from the reference.
+(def- ref-ce ((xs (list f64)) (t i64)) -> f64 !ffi
+  (f64- 0.0 (nth-f (ref-logsoftmax xs) t)))
+
+;; Sum of squared deviations from mu.
+(def- ref-var-term ((xs (list f64)) (mu f64) (i i64) (acc f64)) -> f64
+  (if (fx>= i (length xs))
+    acc
+    (let ((d (f64- (nth-f xs i) mu)))
+      (ref-var-term xs mu (fx+ i 1) (f64+ acc (f64* d d))))))
+
+;; LayerNorm of one row with population variance, f64 reference.
+(def- ref-layernorm ((xs (list f64)) (w (list f64)) (b (list f64)) (eps f64))
+  -> (list f64)
+  (let* ((n (length xs))
+         (mu (f64/ (list-sum xs 0.0) (f64 n)))
+         (var (f64/ (ref-var-term xs mu 0 0.0) (f64 n)))
+         (r (f64/ 1.0 (f64sqrt (f64+ var eps)))))
+    (ref-ln-scale xs mu r w b 0 (list))))
+
+;; Scales centered elements by r, then weight and bias.
+(def- ref-ln-scale ((xs (list f64)) (mu f64) (r f64) (w (list f64)) (b (list f64))
+                    (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (length xs))
+    (reverse acc)
+    (let ((v (f64* (f64- (nth-f xs i) mu) r)))
+      (ref-ln-scale xs mu r w b (fx+ i 1)
+                    (cons (f64+ (if (null w) v (f64* v (nth-f w i)))
+                                (if (null b) 0.0 (nth-f b i)))
+                          acc)))))
+
+;; Sum of squared elements, for the RMS term.
+(def- ref-rms-ms ((xs (list f64)) (i i64) (acc f64)) -> f64
+  (if (fx>= i (length xs))
+    acc
+    (let ((x (nth-f xs i)))
+      (ref-rms-ms xs (fx+ i 1) (f64+ acc (f64* x x))))))
+
+;; RMSNorm of one row in f64, f64 reference.
+(def- ref-rmsnorm ((xs (list f64)) (w (list f64)) (eps f64)) -> (list f64)
+  (let* ((n (length xs))
+         (ms (f64/ (ref-rms-ms xs 0 0.0) (f64 n)))
+         (r (f64/ 1.0 (f64sqrt (f64+ ms eps)))))
+    (ref-rms-scale xs r w 0 (list))))
+
+;; Applies the RMS scale and optional weight elementwise.
+(def- ref-rms-scale ((xs (list f64)) (r f64) (w (list f64)) (i i64) (acc (list f64)))
+  -> (list f64)
+  (if (fx>= i (length xs))
+    (reverse acc)
+    (ref-rms-scale xs r w (fx+ i 1)
+                   (cons (f64* (f64* (nth-f xs i) r) (if (null w) 1.0 (nth-f w i))) acc))))
+
+;; SiLU reference, from the definition x / (1 + e^-x).
+(def- ref-silu ((x f64)) -> f64 !ffi
+  (f64/ x (f64+ 1.0 (c-exp (f64- 0.0 x)))))
+
+;; Exact (erf) GELU reference, from the definition x * Phi(x).
+(def- ref-gelu ((x f64)) -> f64 !ffi
+  (f64* x (f64* 0.5 (f64+ 1.0 (c-erf (f64/ x (f64sqrt 2.0)))))))
+
+;; Sigmoid reference.
+(def- ref-sigmoid ((x f64)) -> f64 !ffi
+  (f64/ 1.0 (f64+ 1.0 (c-exp (f64- 0.0 x)))))
+
+;; Dot of two float lists in f64.
+(def- dot-f64 ((a (list f64)) (b (list f64)) (acc f64)) -> f64
+  (if (null a) acc (dot-f64 (cdr a) (cdr b) (f64+ acc (f64* (car a) (car b))))))
+
+;; One GEMM entry: row r of A times column c of B, with optional transposes.
+(def- gemm-at ((a (list f64)) (b (list f64)) (ta bool) (tb bool)
+               (m i64) (n i64) (k i64) (r i64) (c i64) (p i64) (acc f64)) -> f64
+  (if (fx>= p k)
+    acc
+    (gemm-at a b ta tb m n k r c (fx+ p 1)
+             (f64+ acc (f64* (if ta (nth-f a (fx+ (fx* p m) r)) (nth-f a (fx+ (fx* r k) p)))
+                             (if tb (nth-f b (fx+ (fx* c k) p)) (nth-f b (fx+ (fx* p n) c))))))))
+
+;; Full GEMM reference in row-major output order.
+(def- ref-gemm ((a (list f64)) (b (list f64)) (ta bool) (tb bool) (m i64) (n i64) (k i64)
+                (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (fx* m n))
+    (reverse acc)
+    (ref-gemm a b ta tb m n k (fx+ i 1)
+              (cons (gemm-at a b ta tb m n k (fx/ i n) (fxmod i n) 0 0.0) acc))))
+
+;; ============================================================================
+;; Framework parity: softmax, log-softmax, cross-entropy
+;; ============================================================================
+
+;; Runs simd-softmax-f32 over heap buffers and returns the f64 list.
+(def- kern-softmax ((xs (list f64))) -> (list f64) !ffi
+  (if (null xs)
+    (list)
+    (let* ((n (length xs)) (x (fb n)) (y (fb n)))
+      (fill x xs 0)
+      (sk/simd-softmax-f32 y x n)
+      (let ((r (drain y n 0 (list))))
+        (free-fb x n)
+        (free-fb y n)
+        r))))
+
+;; Softmax parity: tolerance against the f64 reference, sum-to-one,
+;; large-shift invariance, singleton, and the NaN/-inf rules.
+(def- t-softmax () -> i64 !ffi
+  (let* ((row (list 1.0 -0.5 0.25 2.0 0.0))
+         (got (kern-softmax row))
+         (want (ref-softmax row))
+         (sing (kern-softmax (list 3.25)))
+         (nan-out (kern-softmax (list 1.0 (qnan) 2.0)))
+         (ninf-out (kern-softmax (list (f64- 0.0 (inf)) 1.0 0.0)))
+         (nul (kern-softmax (list)))
+         (lgot (ref-log-softmax-list got)))
+    (sum-ints
+      (list (list! "softmax vs f64" got want 2e-6)
+            (near! "softmax sums to one" (list-sum got 0.0) 1.0 1e-6)
+            (near! "softmax singleton is one" (car sing) 1.0 0.0)
+            (check "softmax NaN propagates" (nan? (car nan-out)))
+            (check "softmax -inf element is zero" (f64= (car ninf-out) 0.0))
+            (list! "logsoftmax = log softmax"
+                   lgot (ref-logsoftmax row) 2e-5)
+            (near! "cross-entropy at target 3" (f64- 0.0 (nth-f lgot 3))
+                   (ref-ce row 3) 2e-5)
+            (check "softmax empty row is empty" (null nul)))
+      0)))
+
+;; Adds a constant to every element of a list.
+(def- list-add-const ((xs (list f64)) (c f64)) -> (list f64)
+  (if (null xs) (list) (cons (f64+ (car xs) c) (list-add-const (cdr xs) c))))
+
+;; Softmax over a longer generated row and shift invariance by 100.
+(def- t-softmax-long () -> i64 !ffi
+  (let* ((row (gen-n 37 5))
+         (got (kern-softmax row))
+         (want (ref-softmax row))
+         (bigger (kern-softmax (list-add-const row 100.0))))
+    (sum-ints (list (list! "softmax 37 vs f64" got want 2e-6)
+                    (list! "softmax +100 invariant" bigger want 2e-6))
+              0)))
+
+;; ============================================================================
+;; Framework parity: layernorm, rmsnorm, activations
+;; ============================================================================
+
+;; LayerNorm parity for the four weight/bias shapes, against f64 references.
+(def- t-layernorm () -> i64 !ffi
+  (let* ((n 9) (x (fb n)) (y (fb n)) (w (fb n)) (b (fb n))
+         (row (gen-n n 3)) (wrow (gen-n n 4)) (brow (gen-n n 5))
+         (_ (fill x row 0)) (_ (fill w wrow 0)) (_ (fill b brow 0)))
+    (sk/simd-layernorm-f32 y x w b n 1e-5)
+    (let ((both (drain y n 0 (list))))
+      (sk/simd-layernorm-f32 y x 0 0 n 1e-5)
+      (let ((neither (drain y n 0 (list))))
+        (sk/simd-layernorm-f32 y x w 0 n 1e-5)
+        (let ((wonly (drain y n 0 (list))))
+          (sk/simd-layernorm-f32 y x 0 b n 1e-5)
+          (let ((bonly (drain y n 0 (list))))
+            (free-fb x n) (free-fb y n) (free-fb w n) (free-fb b n)
+            (sum-ints
+              (list (list! "layernorm both" both (ref-layernorm row wrow brow 1e-5) 2e-6)
+                    (list! "layernorm neither" neither (ref-layernorm row nil nil 1e-5) 2e-6)
+                    (list! "layernorm w only" wonly (ref-layernorm row wrow nil 1e-5) 2e-6)
+                    (list! "layernorm b only" bonly (ref-layernorm row nil brow 1e-5) 2e-6))
+              0)))))))
+
+;; RMSNorm parity with and without a weight vector.
+(def- t-rmsnorm () -> i64 !ffi
+  (let* ((n 11) (x (fb n)) (y (fb n)) (w (fb n))
+         (row (gen-n n 7)) (wrow (gen-n n 8))
+         (_ (fill x row 0)) (_ (fill w wrow 0)))
+    (sk/simd-rmsnorm-f32 y x w n 1e-6)
+    (let ((with-w (drain y n 0 (list))))
+      (sk/simd-rmsnorm-f32 y x 0 n 1e-6)
+      (let ((plain (drain y n 0 (list))))
+        (free-fb x n) (free-fb y n) (free-fb w n)
+        (sum-ints (list (list! "rmsnorm with w" with-w (ref-rmsnorm row wrow 1e-6) 2e-6)
+                        (list! "rmsnorm plain" plain (ref-rmsnorm row nil 1e-6) 2e-6))
+                  0)))))
+
+;; SiLU and exact GELU parity against the f64 definitions.
+(def- t-activations () -> i64 !ffi
+  (let* ((vals (list -2.0 -0.5 0.0 0.5 2.0 3.0))
+         (n (length vals)) (x (fb n)) (y (fb n)) (_ (fill x vals 0)))
+    (sk/simd-silu-f32 y x n)
+    (let ((silu (drain y n 0 (list))))
+      (sk/simd-gelu-f32 y x n)
+      (let ((gelu (drain y n 0 (list))))
+        (free-fb x n) (free-fb y n)
+        (sum-ints (list (list! "silu vs f64" silu (map-silu vals) 2e-6)
+                        (list! "gelu vs f64" gelu (map-gelu vals) 2e-6)
+                        (near! "silu(1) known value" (ref-silu 1.0) 0.7310585786300049 1e-9)
+                        (near! "gelu(1) known value" (ref-gelu 1.0) 0.8413447460685429 1e-9))
+                  0)))))
+
+;; First n entries of a list.
+(def- slice-list ((xs (list f64)) (i i64) (n i64)) -> (list f64)
+  (if (fx>= i n) (list) (cons (nth-f xs i) (slice-list xs (fx+ i 1) n))))
+
+;; LAYERNORM_FWD through the tensor verbs, both rows at once.
+(def- t-layernorm-verbs () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (x (gen-n 8 9)) (w (gen-n 4 10)) (b (gen-n 4 11))
+         (g (add (make-rig st (map)) "x" (rt/DT-F32) x))
+         (g (add g "w" (rt/DT-F32) w))
+         (g (add g "b" (rt/DT-F32) b))
+         (g (add g "dy" (rt/DT-F32) (gen-n 8 12)))
+         (fwd (elems (rows g "LAYERNORM_FWD"
+                           (list (handle g "x") (handle g "w") (handle g "b") "2" "4" "1e-5"))
+                      0 (list)))
+         (want (append (ref-layernorm (slice-list x 0 4) w b 1e-5)
+                       (ref-layernorm (slice-list x 4 8) w b 1e-5)))
+         (r1 (list! "LAYERNORM_FWD verb" fwd want 4e-6))
+         (r2 (check "LAYERNORM_BWD finite diff" (ln-bwd-fd st g))))
+    (rt/rt-state-destroy! st)
+    (sum-ints (list r1 r2) 0)))
+
+;; Loss of the LAYERNORM output dotted with dy, by replaying the verb.
+(def- ln-loss ((st rt/RtState) (xs (list f64))) -> f64 !ffi
+  (let* ((g (add (make-rig st (map)) "x" (rt/DT-F32) xs))
+         (g (add g "w" (rt/DT-F32) (gen-n 4 10)))
+         (g (add g "b" (rt/DT-F32) (gen-n 4 11)))
+         (y (elems (rows g "LAYERNORM_FWD"
+                       (list (handle g "x") (handle g "w") (handle g "b") "2" "4" "1e-5"))
+                   0 (list)))
+         (dy (gen-n 8 12)))
+    (ln-loss-loop y dy 0 0.0)))
+
+;; Dots two lists from index i.
+(def- ln-loss-loop ((a (list f64)) (b (list f64)) (i i64) (acc f64)) -> f64
+  (if (fx>= i (length a)) acc
+    (ln-loss-loop a b (fx+ i 1) (f64+ acc (f64* (nth-f a i) (nth-f b i))))))
+
+;; List with entry i replaced by v.
+(def- ln-replace ((xs (list f64)) (i i64) (v f64)) -> (list f64)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (ln-replace (cdr xs) (fx- i 1) v))))
+
+;; Finite-difference check of LAYERNORM_BWD over every input element.
+(def- ln-bwd-fd ((st rt/RtState) (g Rig)) -> bool !ffi
+  (let* ((h 0.001)
+         (grad (elems (rows g "LAYERNORM_BWD"
+                           (list (handle g "dy") (handle g "x") (handle g "w") "2" "4" "1e-5" "1"))
+                      0 (list)))
+         (x (gen-n 8 9)))
+    (ln-bwd-fd-loop st grad x h 0)))
+
+;; Perturbs every input twice and compares with the analytic gradient.
+(def- ln-bwd-fd-loop ((st rt/RtState) (grad (list f64)) (x (list f64)) (h f64) (i i64))
+  -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (let ((plus (ln-replace x i (f64+ (nth-f x i) h)))
+          (minus (ln-replace x i (f64- (nth-f x i) h))))
+      (and (near (nth-f grad i)
+                 (f64/ (f64- (ln-loss st plus) (ln-loss st minus)) (f64* 2.0 h))
+                 2e-3)
+           (ln-bwd-fd-loop st grad x h (fx+ i 1))))))
+
+;; EW_CHAIN elementwise steps (silu, gelu, sigmoid) against the f64 refs.
+(def- t-ew-chain () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (vals (list -2.0 -0.5 0.0 0.5 2.0))
+         (g (add (make-rig st (map)) "x" (rt/DT-F32) vals))
+         (silu (elems (rows g "EW_CHAIN" (list (handle g "x") "1" "silu")) 0 (list)))
+         (gelu (elems (rows g "EW_CHAIN" (list (handle g "x") "1" "gelu")) 0 (list)))
+         (sig (elems (rows g "EW_CHAIN" (list (handle g "x") "1" "sigmoid")) 0 (list))))
+    (rt/rt-state-destroy! st)
+    (sum-ints (list
+                (list! "EW_CHAIN silu" silu (map-silu vals) 4e-6)
+                (list! "EW_CHAIN gelu" gelu (map-gelu vals) 4e-6)
+                (list! "EW_CHAIN sigmoid" sig (map-sigmoid vals) 4e-6))
+              0)))
+
+;; ============================================================================
+;; Framework parity: matmul (dot, gemm, gemv) against f64 references
+;; ============================================================================
+
+;; Row-major transpose: the c by r matrix whose row j is column j of the
+;; r by c input, so entry (j, i) reads input element i * c + j.
+(def- transpose2 ((xs (list f64)) (r i64) (c i64) (j i64) (acc (list f64))) -> (list f64)
+  (if (fx>= j c)
+    (reverse acc)
+    (transpose2 xs r c (fx+ j 1)
+                (transpose-col xs r c j 0 acc))))
+
+;; One column of the transposed fixture, in row order.
+(def- transpose-col ((xs (list f64)) (r i64) (c i64) (j i64) (i i64) (acc (list f64)))
+  -> (list f64)
+  (if (fx>= i r)
+    acc
+    (transpose-col xs r c j (fx+ i 1)
+                   (cons (nth-f xs (fx+ (fx* i c) j)) acc))))
+
+;; One transpose case of simd-gemm-f32 against the f64 reference.
+(def- gemm-case ((pa i64) (pb i64) (pc i64) (a (list f64)) (b (list f64))
+                 (ta bool) (tb bool) (m i64) (n i64) (k i64)) -> i64 !ffi
+  (let* ((sa (if ta (transpose2 a m k 0 (list)) a))
+         (sb (if tb (transpose2 b k n 0 (list)) b))
+         (la (if ta m k))
+         (lb (if tb k n))
+         (_ (fill pa sa 0)) (_ (fill pb sb 0)))
+    (sk/simd-gemm-f32 ta tb m n k 1.0 pa la pb lb 0.0 pc n)
+    (list! (cat "gemm ta=" (str ta) " tb=" (str tb))
+           (drain pc (fx* m n) 0 (list))
+           (ref-gemm sa sb ta tb m n k 0 (list)) 3e-5)))
+
+;; simd-gemm-f32 against the f64 triple loop in all four transpose modes.
+(def- t-gemm () -> i64 !ffi
+  (let* ((m 3)
+         (n 4)
+         (k 5)
+         (a (gen-n (fx* m k) 13))
+         (b (gen-n (fx* k n) 14))
+         (pa (fb (fx* m k)))
+         (pb (fb (fx* k n)))
+         (pc (fb (fx* m n)))
+         (r (sum-ints (list (gemm-case pa pb pc a b nil nil m n k)
+                            (gemm-case pa pb pc a b t nil m n k)
+                            (gemm-case pa pb pc a b nil t m n k)
+                            (gemm-case pa pb pc a b t t m n k))
+                      0)))
+    (free-fb pa (fx* m k))
+    (free-fb pb (fx* k n))
+    (free-fb pc (fx* m n))
+    r))
+
+;; simd-dot-f32 against the f64 dot, and simd-gemv-f32 against row dots.
+(def- t-dot-gemv () -> i64 !ffi
+  (let* ((a (gen32 16 15)) (b (gen32 16 16))
+         (pa (fb 16)) (pb (fb 16)) (_ (fill pa a 0)) (_ (fill pb b 0))
+         (dot (sk/simd-dot-f32 pa pb 16))
+         (y (fb 2)))
+    (sk/simd-gemv-f32 nil 2 4 1.0 pa 4 pb 0.0 y)
+    (let ((w (drain y 2 0 (list))))
+      (free-fb pa 16) (free-fb pb 16) (free-fb y 2)
+      (sum-ints (list (near! "dot vs f64" dot (dot-f64 a b 0.0) 1e-9)
+                      (near! "gemv row 0" (nth-f w 0)
+                             (dot-f64 (slice-list a 0 4) (slice-list b 0 4) 0.0) 1e-5)
+                      (near! "gemv row 1" (nth-f w 1)
+                             (dot-f64 (slice-list a 4 8) (slice-list b 0 4) 0.0) 1e-5))
+                0))))
+
+;; GEMV_ROWS and GEMM_EPI through the tensor verbs.
+(def- t-matmul-verbs () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (a (gen-n 6 17))
+         (b (gen-n 6 18))
+         (g (add (make-rig st (map)) "a" (rt/DT-F32) a))
+         (g (add g "b" (rt/DT-F32) b))
+         (gv (elems (rows g "GEMV_ROWS"
+                         (list (handle g "a") (handle g "b") "2" "2" "3")) 0 (list)))
+         (gm (elems (rows g "GEMM_EPI"
+                         (list "none" (handle g "a") (handle g "b") "none" "none"
+                               "2" "2" "3" "0" "1")) 0 (list)))
+         (want (ref-gemm a b nil t 2 2 3 0 (list)))
+         (r (sum-ints (list (list! "GEMV_ROWS" gv want 3e-5)
+                            (list! "GEMM_EPI none" gm want 3e-5))
+                      0)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; LT_GEMM through the plan verbs.
+(def- t-lt-gemm () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (a (gen-n 15 19))
+         (b (gen-n 20 20))
+         (g (add (make-rig st (map)) "a" (rt/DT-F32) a))
+         (g (add g "b" (rt/DT-F32) b))
+         (out (elems (rows-p g "LT_GEMM"
+                             (list "none" (handle g "a") (handle g "b") "none"
+                                   "3" "4" "5" "0" "0" "f32")) 0 (list)))
+         (r (list! "LT_GEMM" out (ref-gemm a b nil nil 3 4 5 0 (list)) 3e-5)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; ============================================================================
+;; DLRM / DCN algebra through the landed dot/gemm/ew kernels
+;; ============================================================================
+
+;; Element i of a list of lists.
+(def- nth-l ((xs (list (list f64))) (i i64)) -> (list f64)
+  (if (fx= i 0) (car xs) (nth-l (cdr xs) (fx- i 1))))
+
+;; Dots row i of rows with every later row j, appending in order.
+(def- dlrm-row-dots ((rows (list (list f64))) (i i64) (j i64) (acc (list f64)))
+  -> (list f64)
+  (if (fx>= j (length rows))
+    acc
+    (dlrm-row-dots rows i (fx+ j 1)
+                   (cons (dot-f64 (nth-l rows i) (nth-l rows j) 0.0) acc))))
+
+;; Enumerates the upper triangle of pair dots over rows, in row-major order.
+(def- dlrm-pairs ((rows (list (list f64))) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (length rows))
+    (reverse acc)
+    (dlrm-pairs rows (fx+ i 1) (dlrm-row-dots rows i (fx+ i 1) acc))))
+
+;; DLRM interaction vector: dense first, then dense dot sparse_j for every
+;; j, then strict upper-triangle sparse by sparse dots, in row-major order.
+(def- dlrm-ref ((dense (list f64)) (rows (list (list f64)))) -> (list f64)
+  (append dense (append (dlrm-dense-dots dense rows 0 (list))
+                        (dlrm-pairs rows 0 (list)))))
+
+;; Dots the dense row with every sparse row, in order.
+(def- dlrm-dense-dots ((dense (list f64)) (rows (list (list f64))) (j i64)
+                       (acc (list f64))) -> (list f64)
+  (if (fx>= j (length rows))
+    (reverse acc)
+    (dlrm-dense-dots dense rows (fx+ j 1)
+                     (cons (dot-f64 dense (nth-l rows j) 0.0) acc))))
+
+;; DLRM composed of landed kernels: the same layout as dlrm-ref, with every
+;; dot computed by simd-dot-f32 and the ACTUAL kernel outputs placed into
+;; the interaction vector. Fixture: one dense row, two sparse rows.
+(def- t-dlrm-inner () -> i64 !ffi
+  (let* ((dense (gen32 4 41)) (r0 (gen32 4 42)) (r1 (gen32 4 43))
+         (rows (list r0 r1)) (pd (fb 4)) (p0 (fb 4)) (p1 (fb 4))
+         (_ (fill pd dense 0)) (_ (fill p0 r0 0)) (_ (fill p1 r1 0))
+         (d0 (sk/simd-dot-f32 pd p0 4))
+         (d1 (sk/simd-dot-f32 pd p1 4))
+         (d01 (sk/simd-dot-f32 p0 p1 4)))
+    (free-fb pd 4) (free-fb p0 4) (free-fb p1 4)
+    (let ((composed (append dense (list d0 d1 d01)))
+          (mutant (append dense (list (f64+ d0 0.01) d1 d01))))
+      (sum-ints
+        (list (near! "DLRM dense*r0" d0 (dot-f64 dense r0 0.0) 1e-9)
+              (near! "DLRM dense*r1" d1 (dot-f64 dense r1 0.0) 1e-9)
+              (near! "DLRM r0*r1" d01 (dot-f64 r0 r1 0.0) 1e-9)
+              (list! "DLRM layout matches reference"
+                     composed (dlrm-ref dense rows) 1e-9)
+              (check "DLRM corrupted kernel dot fails"
+                     (not (near (f64+ d0 0.01) (dot-f64 dense r0 0.0) 1e-9)))
+              (check "DLRM mutant vector exceeds tolerance"
+                     (f64> (list-max-err mutant (dlrm-ref dense rows) 0.0) 1e-9)))
+        0))))
+
+;; Applies one DCN cross step elementwise from a projected vector.
+(def- dcn-one ((x0 (list f64)) (proj (list f64)) (bias (list f64)) (x (list f64)))
+  -> (list f64)
+  (dcn-one-loop x0 proj bias x 0 (list)))
+
+;; Loop for the DCN cross step.
+(def- dcn-one-loop ((x0 (list f64)) (proj (list f64)) (bias (list f64)) (x (list f64))
+                    (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (length x))
+    (reverse acc)
+    (dcn-one-loop x0 proj bias x (fx+ i 1)
+                  (cons (f64+ (f64* (nth-f x0 i)
+                                    (f64+ (nth-f proj i) (nth-f bias i)))
+                            (nth-f x i))
+                        acc))))
+
+;; Independent f64 DCN cross layer step (separate from dcn-one so any bug in dcn-one fails).
+(def- dcn-ref-step ((x0 (list f64)) (proj (list f64)) (bias (list f64)) (x (list f64))
+                    (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (length x0))
+    (reverse acc)
+    (let* ((a (nth-f x0 i))
+           (b (f64+ (nth-f proj i) (nth-f bias i)))
+           (prev (nth-f x i)))
+      (dcn-ref-step x0 proj bias x (fx+ i 1) (cons (f64+ (f64* a b) prev) acc)))))
+
+;; DCN cross reference: x_next = x0 .* (W * x + b) + x, computed in f64 independently of dcn-one.
+(def- dcn-ref ((x0 (list f64)) (x (list f64)) (w (list f64)) (bias (list f64)))
+  -> (list f64)
+  (dcn-ref-step x0 (ref-gemm w x nil nil (length x) 1 (length x) 0 (list)) bias x 0 (list)))
+
+;; Two-layer DCN cross reference: layer 2 consumes layer 1 and the input.
+(def- dcn2-ref ((x0 (list f64)) (w1 (list f64)) (b1 (list f64))
+                (w2 (list f64)) (b2 (list f64))) -> (list f64)
+  (let ((x1 (dcn-ref x0 x0 w1 b1)))
+    (dcn-ref x0 x1 w2 b2)))
+
+;; Projects x through W with the kernel and returns the f64 column.
+(def- dcn-project ((w (list f64)) (x (list f64)) (d i64)) -> (list f64) !ffi
+  (let* ((pw (fb (fx* d d))) (px (fb d)) (py (fb d))
+         (_ (fill pw w 0)) (_ (fill px x 0)))
+    (sk/simd-gemm-f32 nil nil 4 1 d 1.0 pw d px 1 0.0 py 1)
+    (let ((r (drain py d 0 (list))))
+      (free-fb pw (fx* d d)) (free-fb px d) (free-fb py d)
+      r)))
+
+;; Two-layer DCN cross network composed of landed kernels: each projection
+;; is simd-gemm-f32 and the elementwise step runs on the ACTUAL kernel
+;; output, compared against the independent f64 reference above.
+(def- t-dcn-inner () -> i64 !ffi
+  (let* ((d 4) (x0 (gen32 d 51)) (w1 (gen32 (fx* d d) 53))
+         (b1 (gen32 d 54)) (w2 (gen32 (fx* d d) 55)) (b2 (gen32 d 56))
+         (proj1 (dcn-project w1 x0 d))
+         (x1 (dcn-one x0 proj1 b1 x0))
+         (proj2 (dcn-project w2 (round-f32-list x1) d))
+         (x2 (dcn-one x0 proj2 b2 x1))
+         (x2-mut (dcn-one x0 (list-scale proj2 (f64- 0.0 1.0)) b2 x1)))
+    (sum-ints
+      (list (list! "DCN2 W1*x0 vs f64" proj1 (ref-gemm w1 x0 nil nil 4 1 d 0 (list)) 3e-5)
+            (list! "DCN2 two-layer cross vs f64" x2
+                   (dcn2-ref x0 w1 b1 w2 b2) 1e-4)
+            (check "DCN2 negated kernel output fails"
+                   (f64> (list-max-err x2-mut (dcn2-ref x0 w1 b1 w2 b2) 0.0) 1e-4)))
+      0)))
+
+;; ============================================================================
+;; TBE: EMB_BAG_MULTI/BWD against an f64 reference
+;; ============================================================================
+
+;; Bag length of fixture bag b: offsets[b+1] - offsets[b].
+(def- bag-len ((offs (list f64)) (b i64)) -> i64
+  (f64->int (f64- (nth-f offs (fx+ b 1)) (nth-f offs b))))
+
+;; One f64 bag reference column: mean divides by the bag length, counting
+;; every index position (skipped indices included, per the landed rule).
+(def- bag-ref ((mode str) (tab (list f64)) (idx (list f64)) (offs (list f64))
+               (b i64) (col i64) (d i64)) -> f64
+  (let*( (s (bag-len offs b)) (e (fx+ (f64->int (nth-f offs b)) s)) (p (f64->int (nth-f offs b)))
+         (sum (bag-sum tab idx p e col d 0.0)))
+    (if (equal mode "mean")
+      (if (fx> (fx- e p) 1) (f64/ sum (f64 (fx- e p))) sum)
+      sum)))
+
+;; Sum of table rows for indices in [p, e), skipping out-of-range ids.
+(def- bag-sum ((tab (list f64)) (idx (list f64)) (p i64) (e i64) (col i64) (d i64)
+               (acc f64)) -> f64
+  (if (fx>= p e)
+    acc
+    (let ((id (f64->int (nth-f idx p))))
+      (bag-sum tab idx (fx+ p 1) e col d
+               (if (or (fx< id 0) (fx>= id (fx/ (length tab) d)))
+                 acc
+                 (f64+ acc (nth-f tab (fx+ (fx* id d) col))))))))
+
+;; Full f64 EMB_BAG reference for the fixture tables (B bags, width D).
+(def- ref-bags ((mode str) (tab (list f64)) (idx (list f64)) (offs (list f64))
+                (b-count i64) (d i64) (b i64) (acc (list f64))) -> (list f64)
+  (if (fx>= b b-count)
+    (reverse acc)
+    (ref-bags mode tab idx offs b-count d (fx+ b 1)
+              (ref-bags-row mode tab idx offs b d 0 acc))))
+
+;; One row of the bag reference.
+(def- ref-bags-row ((mode str) (tab (list f64)) (idx (list f64)) (offs (list f64))
+                    (b i64) (d i64) (c i64) (acc (list f64))) -> (list f64)
+  (if (fx>= c d)
+    acc
+    (ref-bags-row mode tab idx offs b d (fx+ c 1)
+                  (cons (bag-ref mode tab idx offs b c d) acc))))
+
+;; EMB_BAG_MULTI sum and mean against the f64 reference, including a
+;; negative-index skip and one empty bag; then the backward scatter.
+(def- t-emb-bag () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (tab (gen-n 8 31))
+         (idx (list 0.0 1.0 -1.0 2.0 0.0))
+         (offs (list 0.0 3.0 3.0 5.0))
+         (g (add (make-rig st (map)) "t" (rt/DT-F32) tab))
+         (g (add g "i" (rt/DT-I32) idx))
+         (g (add g "o" (rt/DT-I32) offs))
+         (g (addz g "u" (rt/DT-F32) (list 3 2)))
+         (_ (need (plan-c g "EMB_BAG_MULTI"
+                 (list "1" "sum" (handle g "t") (handle g "i") (handle g "o")
+                       "none" (handle g "u") "4" "2" "5" "3")) "bag"))
+         (sum-out (elems (slot st (map-get (rig-names g) "u")) 0 (list)))
+         (_ (need (plan-c g "EMB_BAG_MULTI"
+                 (list "1" "mean" (handle g "t") (handle g "i") (handle g "o")
+                       "none" (handle g "u") "4" "2" "-1" "3")) "bag"))
+         (mean-out (elems (slot st (map-get (rig-names g) "u")) 0 (list)))
+         (r (sum-ints (list
+                       (list! "EMB_BAG sum" sum-out
+                              (ref-bags "sum" tab idx offs 3 2 0 (list)) 3e-6)
+                       (list! "EMB_BAG mean" mean-out
+                              (ref-bags "mean" tab idx offs 3 2 0 (list)) 3e-6)
+                       (emb-bag-bwd st g tab))
+                     0)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; Checks the backward scatter: dtable rows accumulate the bag gradients.
+(def- emb-bag-bwd ((st rt/RtState) (g Rig) (tab (list f64))) -> i64 !ffi
+  (let* ((dout (gen-n 6 33))
+         (g (add g "d" (rt/DT-F32) dout))
+         (g (addz g "dt" (rt/DT-F32) (list 4 2)))
+         (out (need (plan-c g "EMB_BAG_BWD_MULTI"
+                   (list "1" "sum" (handle g "d") (handle g "i") (handle g "o")
+                         "none" (handle g "dt") "4" "2" "5" "3")) "bwd"))
+         (dt (elems (need (rt/rt-tensor-get st (map-get (rig-names g) "dt")) "dt") 0 (list)))
+         (want (bag-bwd-ref dout)))
+    (list! "EMB_BAG_BWD scatter" dt want 4e-6)))
+
+;; Backward scatter reference: row 0 gets bags 0+2, row 1 gets bag 0,
+;; row 2 gets bag 2, row 3 stays zero (each with per-position weight 1).
+(def- bag-bwd-ref ((dout (list f64))) -> (list f64)
+  (list (f64+ (nth-f dout 0) (nth-f dout 4)) (f64+ (nth-f dout 1) (nth-f dout 5))
+        (nth-f dout 0) (nth-f dout 1)
+        (nth-f dout 4) (nth-f dout 5)
+        0.0 0.0))
+
+;; Backward scatter for one edge index: the table gradient must stay zero
+;; when the bag holds only the out-of-range id, and must land on the last
+;; row when the bag holds V - 1.
+(def- emb-bag-bwd-edge ((st rt/RtState) (g Rig) (dout (list f64)) (idx (list f64))
+                        (offs (list f64)) (b i64) (l i64)) -> (list f64) !ffi
+  (let* ((g (add g "d" (rt/DT-F32) dout))
+         (g (add g "i" (rt/DT-I32) idx))
+         (g (add g "o" (rt/DT-I32) offs))
+         (g (addz g "dt" (rt/DT-F32) (list 4 2)))
+         (_ (need (plan-c g "EMB_BAG_BWD_MULTI"
+                   (list "1" "sum" (handle g "d") (handle g "i") (handle g "o")
+                         "none" (handle g "dt") "4" "2" (str l) (str b))) "bwd")))
+    (elems (need (rt/rt-tensor-get st (map-get (rig-names g) "dt")) "dt") 0 (list))))
+
+;; Fills floats [8, 12) of a guarded buffer with the sentinel value.
+(def- guard-fill ((p i64)) -> i64 !ffi
+  (progn (w32 p 8 999.0) (w32 p 9 999.0) (w32 p 10 999.0) (w32 p 11 999.0) 0))
+
+;; Exact boundary idx == table_size (V = 4) is skipped forward and backward,
+;; while V - 1 still reads and writes its row. Guarded borrowed tables hold
+;; a sentinel row past the end, so a `>=` to `>` bug deterministically
+;; reads the sentinel forward and overwrites it backward.
+(def- t-emb-bag-edge () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (tab (gen-n 8 31))
+         (raw (fb 12))
+         (_ (fill raw tab 0)) (_ (guard-fill raw))
+         (tslot (need (rt/rt-tensor-alloc-borrowed! st (rt/DT-F32) (list 4 2) raw) "t"))
+         (g (make-rig st (map-put (map) "t" (rt/tensorslot-handle tslot))))
+         (g (add g "i" (rt/DT-I32) (list 4.0)))
+         (g (add g "o" (rt/DT-I32) (list 0.0 1.0)))
+         (g (addz g "u" (rt/DT-F32) (list 1 2)))
+         (_ (need (plan-c g "EMB_BAG_MULTI"
+                   (list "1" "sum" (handle g "t") (handle g "i") (handle g "o")
+                         "none" (handle g "u") "4" "2" "1" "1")) "edge"))
+         (fwd-edge (elems (need (rt/rt-tensor-get st (map-get (rig-names g) "u")) "u") 0 (list)))
+         (fwd-last (emb-bag-run st tab (list 3.0) (list 0.0 1.0) 1))
+         (rdt (fb 12))
+         (_ (fill rdt (zeros 8) 0)) (_ (guard-fill rdt))
+         (sdt (need (rt/rt-tensor-alloc-borrowed! st (rt/DT-F32) (list 4 2) rdt) "dt"))
+         (gd (make-rig st (map-put (map) "dt" (rt/tensorslot-handle sdt))))
+         (gd (add gd "d" (rt/DT-F32) (list 1.0 2.0)))
+         (gd (add gd "i" (rt/DT-I32) (list 4.0)))
+         (gd (add gd "o" (rt/DT-I32) (list 0.0 1.0)))
+         (_ (need (plan-c gd "EMB_BAG_BWD_MULTI"
+                   (list "1" "sum" (handle gd "d") (handle gd "i") (handle gd "o")
+                         "none" (handle gd "dt") "4" "2" "1" "1")) "bwd"))
+         (sent (r32 rdt 8))
+         (base (make-rig st (map)))
+         (bwd-last (emb-bag-bwd-edge st base (list 1.0 2.0) (list 3.0) (list 0.0 1.0) 1 1))
+         (r (sum-ints
+              (list (list! "EMB_BAG idx==V is skipped" fwd-edge (list 0.0 0.0) 0.0)
+                    (list! "EMB_BAG V-1 reads last row" fwd-last
+                           (list (nth-f tab 6) (nth-f tab 7)) 3e-6)
+                    (check "EMB_BAG_BWD idx==V leaves sentinel" (f64= sent 999.0))
+                    (check "EMB_BAG_BWD V-1 lands on last row"
+                           (f64= (nth-f bwd-last 6) 1.0)))
+              0)))
+    (free-fb raw 12)
+    (free-fb rdt 12)
+    (rt/rt-state-destroy! st)
+    r))
+
+;; Value of a successful reply as an i64 handle, without dynamic calls.
+(def- need-handle ((r (pair sym any)) (label str)) -> i64
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat "FAIL p3_recsys_parity_repl_test: " label ": "
+                (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Dynamic embedding table: create, insert, and lookup with misses.
+(def- t-dyn-emb () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (tab (need-handle (de/dispatch-dyn-emb st "DYN_EMB_CREATE"
+                       (list "16" "2" "f32" "lru" "0" "7")) "create"))
+         (keys (add-i64 st (list 7 -3)))
+         (g (add (make-rig st (map)) "w" (rt/DT-F32) (list 1.0 2.0 3.0 4.0)))
+         (w-h (map-get (rig-names g) "w"))
+         (n-ins (need-handle (de/dispatch-dyn-emb st "DYN_EMB_INSERT"
+                       (list (str tab) (str keys) (str w-h))) "insert"))
+         (ids (add-i64 st (list 7 -3 99)))
+         (offs (add-i64 st (list 0 1 3)))
+         (got (dyn-lookup st tab ids offs))
+         (r (sum-ints
+              (list (same "insert count" n-ins 2)
+                    (list! "DYN_EMB lookup" got (list 1.0 2.0 3.0 4.0) 0.0))
+              0)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; Runs one dynamic-embedding lookup and returns its rows.
+(def- dyn-lookup ((st rt/RtState) (tab i64) (ids i64) (offs i64)) -> (list f64) !ffi
+  (elems (slot st (need-handle (de/dispatch-dyn-emb st "DYN_EMB_LOOKUP"
+                (list (str tab) (str ids) (str offs) "0" "0")) "lookup")) 0 (list)))
+
+;; Builds an i64 index tensor and returns its handle.
+(def- add-i64 ((st rt/RtState) (xs (list i64))) -> i64 !ffi
+  (let* ((slot (need (rt/rt-tensor-alloc! st (rt/DT-I64) (list (length xs)) nil) "i64"))
+         (p (rt/tensorslot-host-ptr slot)))
+    (add-i64-loop p xs 0)
+    (rt/tensorslot-handle slot)))
+
+;; Writes i64 entries.
+(def- add-i64-loop ((p i64) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0
+    (progn (ffi-write-i64 p (fx* i 8) (car xs)) (add-i64-loop p (cdr xs) (fx+ i 1)))))
+
+;; ============================================================================
+;; HSTU: forward parity, backward finite differences, jagged conversions
+;; ============================================================================
+
+;; Fixture for B = 2 sequences of lengths 2 and 1, H = 1, D = 2, max_s = 2.
+;; HSTU_FWD args: q k v offsets rab B total H D max_s bias_code alpha
+;;                norm_mode causal window target_len.
+(def- hstu-args ((q str) (k str) (v str) (offs str) (norm-mode str) (causal str))
+  -> (list str)
+  (list q k v offs "-1" "2" "3" "1" "2" "2" "0" "1" norm-mode causal "0" "0"))
+
+;; One f64 output row of one query in a causal attention pass: the sum over
+;; keys j <= i of silu(alpha * q_i . k_j) * V_j, scaled by norm.
+(def- ref-hstu-query ((q (list f64)) (k (list f64)) (v (list f64))
+                      (lo i64) (i i64) (d i64) (norm f64) (alpha f64))
+  -> (list f64) !ffi
+  (ref-hstu-query-col q k v lo i 0 d norm alpha (list)))
+
+;; One column of one causal HSTU query row.
+(def- ref-hstu-query-col ((q (list f64)) (k (list f64)) (v (list f64))
+                          (lo i64) (i i64) (c i64) (d i64) (norm f64) (alpha f64)
+                          (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= c d)
+    (reverse acc)
+    (ref-hstu-query-col q k v lo i (fx+ c 1) d norm alpha
+      (cons (ref-hstu-query-sum q k v lo i c d norm alpha lo 0.0) acc))))
+
+;; Sums the causal contributions of keys j in [lo, i].
+(def- ref-hstu-query-sum ((q (list f64)) (k (list f64)) (v (list f64))
+                          (lo i64) (i i64) (c i64) (d i64) (norm f64) (alpha f64)
+                          (j i64) (acc f64)) -> f64 !ffi
+  (if (fx> j i)
+    acc
+    (ref-hstu-query-sum q k v lo i c d norm alpha (fx+ j 1)
+      (f64+ acc (f64* (f64* norm
+                      (ref-silu (f64* alpha (dot-qk q k i j d 0 0.0))))
+                    (nth-f v (fx+ (fx* j d) c)))))))
+
+;; Dot of Q row i with K row j over D lanes (H = 1, so every lane is head 0).
+(def- dot-qk ((q (list f64)) (k (list f64)) (i i64) (j i64) (d i64) (p i64) (acc f64))
+  -> f64
+  (if (fx>= p d)
+    acc
+    (dot-qk q k i j d (fx+ p 1)
+            (f64+ acc (f64* (nth-f q (fx+ (fx* i d) p)) (nth-f k (fx+ (fx* j d) p)))))))
+
+;; Full f64 HSTU forward on the fixture: three rows, norm by mode.
+;; Modes: 0 => 1/max_s (1/2), 1 => 1/L_b, 2 => 1.
+(def- ref-hstu ((q (list f64)) (k (list f64)) (v (list f64)) (mode i64))
+  -> (list f64) !ffi
+  (append (ref-hstu-seq q k v 0 2 mode)
+          (ref-hstu-seq q k v 2 3 mode)))
+
+;; One sequence in the HSTU reference.
+(def- ref-hstu-seq ((q (list f64)) (k (list f64)) (v (list f64))
+                    (lo i64) (hi i64) (mode i64)) -> (list f64) !ffi
+  (ref-hstu-seq-rows q k v lo hi (fx- hi lo) mode lo (list)))
+
+;; Loops over the query rows of one sequence.
+(def- ref-hstu-seq-rows ((q (list f64)) (k (list f64)) (v (list f64))
+                         (lo i64) (hi i64) (lb i64) (mode i64) (i i64) (acc (list f64)))
+  -> (list f64) !ffi
+  (if (fx>= i hi)
+    acc
+    (let ((norm (cond
+                  ((fx= mode 0) 0.5)
+                  ((fx= mode 1) (f64/ 1.0 (f64 lb)))
+                  (t 1.0))))
+      (ref-hstu-seq-rows q k v lo hi lb mode (fx+ i 1)
+        (append acc (ref-hstu-query q k v lo i 2 norm 1.0))))))
+
+;; Builds the HSTU fixture rig and returns it plus the handle table.
+(def- hstu-rig ((st rt/RtState)) -> Rig !ffi
+  (let* ((g (add (make-rig st (map)) "q" (rt/DT-F32) (gen-n 6 61)))
+         (g (add g "k" (rt/DT-F32) (gen-n 6 62)))
+         (g (add g "v" (rt/DT-F32) (gen-n 6 63)))
+         (g (add g "o" (rt/DT-I32) (list 0.0 2.0 3.0))))
+    g))
+
+;; Runs the landed HSTU forward for one norm mode and checks it against
+;; the f64 reference.
+(def- hstu-fwd-check ((st rt/RtState) (g Rig) (mode str) (sel i64)) -> i64 !ffi
+  (let* ((q (gen-n 6 61)) (k (gen-n 6 62)) (v (gen-n 6 63))
+         (got (elems (slot st (need (hstu/hstu-fwd-handler st
+                   (hstu-args (handle g "q") (handle g "k") (handle g "v")
+                              (handle g "o") mode "1")) "fwd")) 0 (list))))
+    (list! (cat "HSTU_FWD mode " mode) got (ref-hstu q k v sel) 3e-6)))
+
+;; HSTU forward parity against the f64 reference in all three norm modes,
+;; plus a finite-difference check of the backward over every Q, K, and V
+;; entry of the packed gradient.
+(def- t-hstu () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (g (hstu-rig st))
+         (r (sum-ints (list (hstu-fwd-check st g "0" 0)
+                            (hstu-fwd-check st g "1" 1)
+                            (hstu-fwd-check st g "2" 2)
+                            (check "HSTU_BWD finite diff" (hstu-bwd-fd st g)))
+                      0)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; Finite-difference check of HSTU_BWD: the loss is the dot of the forward
+;; output with a fixed upstream gradient, and the packed analytic gradient
+;; must match the central difference on every tensor entry.
+(def- hstu-bwd-fd ((st rt/RtState) (g Rig)) -> bool !ffi
+  (let* ((up (gen-n 6 64))
+         (g2 (add g "do" (rt/DT-F32) up))
+         (args (hstu-args (handle g2 "q") (handle g2 "k") (handle g2 "v")
+                          (handle g2 "o") "0" "1"))
+         (grad (elems (slot st (need (hstu/hstu-bwd-handler st
+                   (cons (handle g2 "do") args)) "bwd")) 0 (list))))
+    (hstu-fd-loop st g2 grad up 0)))
+
+;; Loss of the forward output dotted with the fixed upstream gradient.
+(def- hstu-loss ((st rt/RtState) (g Rig) (up (list f64))) -> f64 !ffi
+  (let ((y (elems (slot st (need (hstu/hstu-fwd-handler st
+                 (hstu-args (handle g "q") (handle g "k") (handle g "v")
+                            (handle g "o") "0" "1")) "fwd")) 0 (list))))
+    (dot-f64 y up 0.0)))
+
+;; Perturbs every Q, K, and V entry twice and compares with the analytic
+;; packed gradient (first 18 entries: dQ then dK then dV).
+(def- hstu-fd-loop ((st rt/RtState) (g Rig) (grad (list f64)) (up (list f64)) (i i64))
+  -> bool !ffi
+  (if (fx>= i 18)
+    t
+    (let* ((h 0.001)
+           (w (fx/ i 6))
+           (pos (fxmod i 6))
+           (base (hstu-entry w pos))
+           (plus (hstu-loss-after st g up w pos (f64+ base h)))
+           (minus (hstu-loss-after st g up w pos (f64- base h))))
+      (and (near (nth-f grad i) (f64/ (f64- plus minus) (f64* 2.0 h)) 2e-3)
+           (hstu-rest st g w pos base)
+           (hstu-fd-loop st g grad up (fx+ i 1))))))
+
+;; Reads one fixture entry: which tensor, which position.
+(def- hstu-entry ((w i64) (pos i64)) -> f64
+  (cond ((fx= w 0) (nth-f (gen-n 6 61) pos))
+        ((fx= w 1) (nth-f (gen-n 6 62) pos))
+        (t (nth-f (gen-n 6 63) pos))))
+
+;; Writes one fixture entry of Q, K, or V.
+(def- hstu-set ((g Rig) (w i64) (pos i64) (v f64)) -> i64 !ffi
+  (let ((x (slot (rig-st g) (map-get (rig-names g) (hstu-name w)))))
+    (poke (rt/tensorslot-dtype x) (rt/tensorslot-host-ptr x) pos v)
+    0))
+
+;; Loss after setting one fixture entry and replaying the forward.
+(def- hstu-loss-after ((st rt/RtState) (g Rig) (up (list f64))
+                       (w i64) (pos i64) (v f64)) -> f64 !ffi
+  (progn
+    (hstu-set g w pos v)
+    (hstu-loss st g up)))
+
+;; Restores one fixture entry after a perturbation pair.
+(def- hstu-rest ((st rt/RtState) (g Rig) (w i64) (pos i64) (base f64)) -> i64 !ffi
+  (hstu-set g w pos base))
+
+;; Fixture name for a perturbation target.
+(def- hstu-name ((w i64)) -> str
+  (cond ((fx= w 0) "q")
+        ((fx= w 1) "k")
+        (t "v")))
+
+;; Jagged-to-padded-to-jagged round-trips on the landed converters.
+(def- t-hstu-convert () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (g (add (make-rig st (map)) "x" (rt/DT-F32) (gen-n 6 71)))
+         (g (add g "o" (rt/DT-I32) (list 0.0 2.0 3.0)))
+         (pad-h (need-handle (hstu/hstu-jagged-to-padded-handler st
+                   (list (handle g "x") (handle g "o") "2" "3" "2" "2")) "j2p"))
+         (pad (elems (need (rt/rt-tensor-get st pad-h) "pad") 0 (list)))
+         (back-h (need-handle (hstu/hstu-padded-to-jagged-handler st
+                   (list (str pad-h) (handle g "o") "2" "3" "2" "2")) "p2j"))
+         (back (elems (need (rt/rt-tensor-get st back-h) "back") 0 (list)))
+         (x (gen32 6 71))
+         (pad-want (list (nth-f x 0) (nth-f x 1) (nth-f x 2) (nth-f x 3)
+                         (nth-f x 4) (nth-f x 5) 0.0 0.0))
+         (r (sum-ints (list (list! "jagged to padded" pad pad-want 0.0)
+                            (list! "padded to jagged round-trip" back x 0.0))
+                      0)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; ============================================================================
+;; Quantization: pack/quantize/gather and FP8/BF16 parameter tolerance
+;; ============================================================================
+
+;; Dequantizes one q8_0 block element: the signed byte times the scale.
+(def- dequant-q8 ((codes (list f64)) (scale f64) (i i64)) -> f64
+  (f64* scale (dequant-signed (nth-f codes i))))
+
+;; Interprets a stored byte as a signed int8.
+(def- dequant-signed ((code f64)) -> f64
+  (if (f64< code 128.0) code (f64- code 256.0)))
+
+;; Largest per-element error between the packed row and the original row.
+(def- pack-err ((x (list f64)) (codes (list f64)) (scales (list f64)) (i i64) (m f64))
+  -> f64
+  (if (fx>= i (length codes))
+    m
+    (pack-err x codes scales (fx+ i 1)
+              (fmax m (fabs (f64- (nth-f x i) (dequant-q8 codes (car scales) i)))))))
+
+;; Dequantizes the first n q8_0 codes into a float list.
+(def- dequant-n ((codes (list f64)) (scale f64) (n i64) (i i64) (acc (list f64)))
+  -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (dequant-n codes scale n (fx+ i 1) (cons (dequant-q8 codes scale i) acc))))
+
+;; QUANT_PACK_W/S round-trip within half a quantization step, plus QGEMM
+;; against the f64 dequantized reference.
+(def- t-quant-pack () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (x (list 1.0 0.5 -0.5 2.0 0.25 -0.125 0.75 -0.75))
+         (g (add (make-rig st (map)) "x" (rt/DT-F32) x))
+         (g (add g "a" (rt/DT-F32) (slice-list x 0 4)))
+         (codes-h (need (tq g "QUANT_PACK_W" (list "q8_0" (handle g "a") "1" "4" "0")) "pack"))
+         (scales-h (need (tq g "QUANT_PACK_S" (list "q8_0" (handle g "a") "1" "4" "0")) "scales"))
+         (codes (elems (need (rt/rt-tensor-get st codes-h) "codes") 0 (list)))
+         (scales (elems (need (rt/rt-tensor-get st scales-h) "scales") 0 (list)))
+         (dot (elems (rows g "QGEMM"
+                           (list "q8_0" (handle g "a") (str codes-h) (str scales-h)
+                                 "1" "1" "4")) 0 (list)))
+         (deq (dequant-n codes (car scales) 4 0 (list)))
+         (want (dot-f64 (slice-list x 0 4) deq 0.0))
+         (r (sum-ints (list
+                       (check "q8_0 pack within half step"
+                              (f64< (pack-err x codes scales 0 0.0) 0.008))
+                       (near! "QGEMM q8_0 vs dequant ref" (car dot) want 1e-3))
+                     0)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; QUANT_MATMUL w8a16 against the f64 dequantized reference.
+(def- t-quant-matmul () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (g (add (make-rig st (map)) "a" (rt/DT-F32) (list 1.0 2.0 3.0 4.0)))
+         (g (add g "codes" (rt/DT-U8) (list 128.0 129.0 130.0 131.0)))
+         (g (add g "scale" (rt/DT-F32) (list 0.5)))
+         (g (add g "bias" (rt/DT-F32) (list 0.25)))
+         (out (elems (rows g "QUANT_MATMUL"
+                           (list "w8a16" (handle g "a") (handle g "codes") (handle g "scale")
+                                 "none" (handle g "bias") "1" "1" "4" "f32")) 0 (list)))
+         (want (f64+ 0.25
+                     (dot-f64 (list 1.0 2.0 3.0 4.0)
+                              (dequant-n (list 128.0 129.0 130.0 131.0) 0.5 4 0 (list))
+                              0.0)))
+         (r (near! "QUANT_MATMUL w8a16 vs f64" (car out) want 4e-3)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; ============================================================================
+;; Determinism: batch splits, optimizer accumulation, thread counts
+;; ============================================================================
+
+;; Runs EMB_BAG over one state with fresh caller tensors each time.
+(def- emb-bag-run ((st rt/RtState) (tab (list f64)) (idx (list f64)) (offs (list f64))
+                   (b i64)) -> (list f64) !ffi
+  (let* ((g (add (make-rig st (map)) "t" (rt/DT-F32) tab))
+         (g (add g "i" (rt/DT-I32) idx))
+         (g (add g "o" (rt/DT-I32) offs))
+         (g (addz g "u" (rt/DT-F32) (list b 2)))
+         (_ (need (plan-c g "EMB_BAG_MULTI"
+                 (list "1" "sum" (handle g "t") (handle g "i") (handle g "o")
+                       "none" (handle g "u") "4" "2" (str (length idx)) (str b))) "bag")))
+    (elems (need (rt/rt-tensor-get st (map-get (rig-names g) "u")) "u") 0 (list))))
+
+;; Split-vs-joint batch invariance: one B=3 run equals two runs of B=2
+;; and B=1 concatenated, and a repeated run is byte-identical.
+(def- t-determinism-batch () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (tab (gen-n 8 81))
+         (idx (list 0.0 1.0 -1.0 2.0 0.0))
+         (joint (emb-bag-run st tab idx (list 0.0 3.0 3.0 5.0) 3))
+         (first-2 (emb-bag-run st tab idx (list 0.0 3.0 3.0) 2))
+         (last-1 (emb-bag-run st tab (list 2.0 0.0) (list 0.0 2.0) 1))
+         (r (sum-ints (list
+                       (list! "joint = halves concatenated"
+                              joint (append first-2 last-1) 0.0)
+                       (list! "EMB_BAG byte determinism"
+                              joint (emb-bag-run st tab idx (list 0.0 3.0 3.0 5.0) 3) 0.0))
+                     0)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; Gradient accumulation: one GRAD_NORM_MULTI call over both grads
+;; publishes the exact global norm, split calls with flag 2 accumulate
+;; same norm, and a huge max_norm keeps the grads bit-exact.
+(def- t-determinism-gradnorm () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (g1 (gen-n 5 83))
+         (g2 (gen-n 3 84))
+         (g (addz (make-rig st (map)) "st" (rt/DT-F32) (list 64)))
+         (g (add g "g1" (rt/DT-F32) g1))
+         (g (add g "g2" (rt/DT-F32) g2))
+         (before (elems (slot st (map-get (rig-names g) "g1")) 0 (list)))
+         (norm (gradnorm-run st g "g1" "g2"))
+         (flat (append g1 g2))
+         (want (f64sqrt (ref-rms-ms flat 0 0.0)))
+         (split-state (addz (make-rig st (map)) "s" (rt/DT-F32) (list 64)))
+         (split-state (add split-state "g1" (rt/DT-F32) g1))
+         (split-state (add split-state "g2" (rt/DT-F32) g2))
+         (split (gradnorm-split st split-state))
+         (r (sum-ints (list (near! "GRAD_NORM_MULTI pre-clip norm" norm want 1e-4)
+                            (near! "GRAD_NORM split == joint" split norm 1e-4)
+                            (check "grads unchanged without clip"
+                                   (equal before
+                                          (elems (slot st (map-get (rig-names g) "g1")) 0 (list))))) 0)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; Runs GRAD_NORM_MULTI with no clipping and returns the state norm word.
+(def- gradnorm-run ((st rt/RtState) (g Rig) (a str) (b str)) -> f64 !ffi
+  (let* ((out (need (plan-c g "GRAD_NORM_MULTI"
+                   (list (handle g "st") "1000.0" "0" "2" (handle g a) (handle g b))) "norm"))
+         (s (slot st (map-get (rig-names g) "st")))
+         (p (rt/tensorslot-host-ptr s)))
+    (f64 (ffi-read-f32 p 16))))
+
+;; One flag-2 accumulation followed by the finalizing call.
+(def- gradnorm-split ((st rt/RtState) (g Rig)) -> f64 !ffi
+  (progn
+    (need (plan-c g "GRAD_NORM_MULTI"
+          (list (handle g "s") "1000.0" "2" "1" (handle g "g1"))) "acc1")
+    (need (plan-c g "GRAD_NORM_MULTI"
+          (list (handle g "s") "1000.0" "0" "1" (handle g "g2"))) "fin")
+    (f64 (ffi-read-f32 (rt/tensorslot-host-ptr (slot st (map-get (rig-names g) "s"))) 16))))
+
+;; Thread-count invariance for the sequential EMB_BAG path on a 1-thread
+;; state and a 4-thread state. The real parallel kernel is checked by
+;; t-mt-parity above; EMB_BAG itself runs sequentially.
+(def- t-determinism-threads () -> i64 !ffi
+  (let* ((one (rt/rt-state-new 1))
+         (four (rt/rt-state-new 4))
+         (tab (gen-n 8 91))
+         (idx (list 0.0 1.0 -1.0 2.0 0.0))
+         (offs (list 0.0 3.0 3.0 5.0))
+         (r (check "threads 1 vs 4 identical (EMB_BAG)"
+                  (equal (emb-bag-on one tab idx offs) (emb-bag-on four tab idx offs)))))
+    (rt/rt-state-destroy! one)
+    (rt/rt-state-destroy! four)
+    r))
+
+;; EMB_BAG on a bare state and fixture lists, for the thread check.
+(def- emb-bag-on ((st rt/RtState) (tab (list f64)) (idx (list f64)) (offs (list f64)))
+  -> (list f64) !ffi
+  (emb-bag-run st tab idx offs 3))
+
+;; Deterministic value for the multi-threaded RMSNorm fixture.
+(def- mt-val ((i i64)) -> f64
+  (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) (fx* 97 11)) 23) 11)) 7.0))
+
+;; Deterministic weight value for the multi-threaded RMSNorm fixture.
+(def- mt-w-val ((i i64)) -> f64
+  (f64/ (f64 (fx- (fxmod (fx+ (fx* i 13) 5) 17) 8)) 9.0))
+
+;; Writes n mt-val values to a raw f32 buffer.
+(def- mt-fill ((p i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (w32 p i (f32-round (mt-val i))) (mt-fill p n (fx+ i 1)))))
+
+;; First-row values of the multi-threaded fixture, for the reference.
+(def- mt-row ((cols i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i cols) (reverse acc)
+    (mt-row cols (fx+ i 1) (cons (f32-round (mt-val i)) acc))))
+
+;; Weight vector of the multi-threaded fixture, for the reference.
+(def- mt-w-row ((cols i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i cols) (reverse acc)
+    (mt-w-row cols (fx+ i 1) (cons (f32-round (mt-w-val i)) acc))))
+
+;; Real multi-threaded RMSNorm above its parallel threshold: 1024 rows of
+;; 128 columns. The kernel reads the pool width and splits rows across
+;; threads; 4 threads must give bit-identical output to 1 thread with at
+;; least 4 chunks, and the first row must match the f64 reference.
+(def- t-mt-parity () -> i64 (!actors !ffi !try !dyn)
+  (let* ((rows 1024) (cols 128) (n (fx* rows cols)) (eps 1e-6)
+         (pool1 (tp/cpu-pool-create 1)) (pool4 (tp/cpu-pool-create 4))
+         (src (fb n)) (dst1 (fb n)) (dst4 (fb n)) (w (fb cols))
+         (_ (mt-fill src n 0)) (_ (fill w (mt-w-row cols 0 (list)) 0))
+         (r1 (mt/mt-rmsnorm-f32 pool1 dst1 src w rows cols eps))
+         (r4 (mt/mt-rmsnorm-f32 pool4 dst4 src w rows cols eps))
+         (ok1 (eq (car r1) 'ok)) (ok4 (eq (car r4) 'ok))
+         (ch1 (if ok1 (cdr r1) 0)) (ch4 (if ok4 (cdr r4) 0))
+         (row1 (drain dst1 cols 0 (list)))
+         (want-row (ref-rmsnorm (mt-row cols 0 (list)) (mt-w-row cols 0 (list)) eps))
+         (r (sum-ints
+              (list (check "mt rmsnorm 1-thread ok" ok1)
+                    (check "mt rmsnorm 4-thread ok" ok4)
+                    (check "mt 1 thread is 1 chunk" (fx= ch1 1))
+                    (check "mt 4 threads split work" (fx>= ch4 4))
+                    (check "mt 4-thread bit-identical to 1-thread"
+                           (fx= (c-memcmp dst1 dst4 (fx* n 4)) 0)))
+              0))
+         (r2 (list! "mt rmsnorm row 0 vs f64" row1 want-row 2e-6)))
+    (free-fb src n) (free-fb dst1 n) (free-fb dst4 n) (free-fb w cols)
+    (tp/cpu-pool-destroy! pool1)
+    (tp/cpu-pool-destroy! pool4)
+    (sum-ints (list r r2) 0)))
+
+;; Mean squared gradient of row r (D = 2): the rowwise accumulator step.
+(def- adagrad-row-mean-sq ((g (list f64)) (r i64)) -> f64
+  (let* ((base (fx* r 2)) (a (nth-f g base)) (b (nth-f g (fx+ base 1))))
+    (f64/ (f64+ (f64* a a) (f64* b b)) 2.0)))
+
+;; Independent accumulator reference after one step: acc' = acc + mean(g^2).
+(def- adagrad-ref-acc ((acc (list f64)) (g (list f64)) (r i64)) -> f64
+  (f64+ (nth-f acc r) (adagrad-row-mean-sq g r)))
+
+;; Independent weight reference with a step factor: factor 1 is the true
+;; update w - lr * g / (sqrt(acc') + eps); 2 doubles it, -1 flips its sign,
+;; 0 leaves the weights untouched.
+(def- adagrad-ref-w-factor ((w (list f64)) (g (list f64)) (acc (list f64))
+                            (lr f64) (eps f64) (factor f64) (i i64) (n i64)
+                            (out (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse out)
+    (let* ((r (fx/ i 2))
+           (accp (adagrad-ref-acc acc g r))
+           (denom (f64+ (f64sqrt accp) eps))
+           (upd (f64* factor (f64/ (f64* lr (nth-f g i)) denom))))
+      (adagrad-ref-w-factor w g acc lr eps factor (fx+ i 1) n
+                            (cons (f64- (nth-f w i) upd) out)))))
+
+;; Optimizer accumulation: ROWWISE_ADAGRAD_MULTI against the independent f64
+;; rowwise reference acc' = acc + mean(g^2), w' = w - lr * g / denom, plus
+;; determinism. Three mutants must all be far outside tolerance.
+(def- t-determinism-adagrad () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (w (gen-n 6 95))
+         (gr (gen-n 6 96))
+         (acc (list 0.1 0.2 0.3))
+         (g (add (make-rig st (map)) "w" (rt/DT-F32) w))
+         (g (add g "g" (rt/DT-F32) gr))
+         (g (add g "a" (rt/DT-F32) acc))
+         (w0 (elems (slot st (map-get (rig-names g) "w")) 0 (list)))
+         (g0 (elems (slot st (map-get (rig-names g) "g")) 0 (list)))
+         (a0 (elems (slot st (map-get (rig-names g) "a")) 0 (list)))
+         (first (adagrad-run st g))
+         (a1 (elems (slot st (map-get (rig-names g) "a")) 0 (list)))
+         (lr (f32-round 0.01)) (eps (f32-round 1e-8))
+         (want (adagrad-ref-w-factor w0 g0 a0 lr eps 1.0 0 6 (list)))
+         (want-acc (list (adagrad-ref-acc a0 g0 0) (adagrad-ref-acc a0 g0 1)
+                         (adagrad-ref-acc a0 g0 2)))
+         (dbl (adagrad-ref-w-factor w0 g0 a0 lr eps 2.0 0 6 (list)))
+         (neg (adagrad-ref-w-factor w0 g0 a0 lr eps (f64- 0.0 1.0) 0 6 (list)))
+         (g (add g "w2" (rt/DT-F32) w))
+         (g (add g "g2" (rt/DT-F32) gr))
+         (g (add g "a2" (rt/DT-F32) acc))
+         (second (adagrad-run2 st g))
+         (r (sum-ints
+              (list (list! "adagrad repeat is identical" first second 0.0)
+                    (list! "adagrad w vs f64 ref" first want 5e-5)
+                    (list! "adagrad acc vs f64 ref" a1 want-acc 5e-5)
+                    (check "adagrad doubled step fails"
+                           (f64> (list-max-err dbl first 0.0) 5e-5))
+                    (check "adagrad wrong sign fails"
+                           (f64> (list-max-err neg first 0.0) 5e-5))
+                    (check "adagrad zero update fails"
+                           (f64> (list-max-err w0 first 0.0) 5e-5)))
+              0)))
+    (rt/rt-state-destroy! st)
+    r))
+
+;; Runs one ROWWISE_ADAGRAD_MULTI step and returns the new weights.
+(def- adagrad-run ((st rt/RtState) (g Rig)) -> (list f64) !ffi
+  (let ((out (need (plan-c g "ROWWISE_ADAGRAD_MULTI"
+                 (list "none" "0.01" "1e-8" "0" "0" "1"
+                       (handle g "w") (handle g "g") (handle g "a") "3" "2")) "ada")))
+    (elems (slot st (map-get (rig-names g) "w")) 0 (list))))
+
+;; Runs the second accumulation step on the w2/g2/a2 fixtures.
+(def- adagrad-run2 ((st rt/RtState) (g Rig)) -> (list f64) !ffi
+  (let ((out (need (plan-c g "ROWWISE_ADAGRAD_MULTI"
+                 (list "none" "0.01" "1e-8" "0" "0" "1"
+                       (handle g "w2") (handle g "g2") (handle g "a2") "3" "2")) "ada")))
+    (elems (slot st (map-get (rig-names g) "w2")) 0 (list))))
+
+;; ============================================================================
+;; Refusals: unknown verbs, bad shapes, stale handles, poisoned states
+;; ============================================================================
+
+;; Unknown verbs, malformed lines, impossible dimensions, stale handles,
+;; poisoned sessions, and non-finite refusal props.
+(def- t-refusals () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (g (add (make-rig st (map)) "x" (rt/DT-F32) (list 1.0 2.0)))
+         (r1 (check "unknown tq verb" (err-is (tq g "NOPE_NOT_A_VERB" (list)) "ERR_UNKNOWN_VERB")))
+         (r2 (check "unknown plan verb" (err-is (plan-c g "NOPE" (list)) "ERR_UNKNOWN_VERB")))
+         (r3 (check "dim mismatch is refused"
+                    (err-is (tq g "GEMV_ROWS" (list (handle g "x") (handle g "x") "2" "2" "3")) "SHAPE_MISMATCH")))
+         (r4 (check "bad mode is refused"
+                    (err-is (plan-c g "EMB_BAG_MULTI" (list "1" "bogus" (handle g "x") (handle g "x")
+                                                              (handle g "x") "none" (handle g "x")
+                                                              "2" "1" "2" "1")) "ERR_PARSE")))
+         (r5 (check "empty GEMV is allowed"
+                    (let ((out (rows g "GEMV_ROWS" (list (handle g "x") (handle g "x") "0" "2" "1"))))
+                      (fx= (rt/tensorslot-numel out) 0))))
+         (r6 (check "poisoned state refuses"
+                    (progn
+                      (rt/rt-set-poisoned! st)
+                      (err-is (tq g "ALLOC" (list "f32" "1")) "ERR_SESSION_POISONED"))))
+         (ns (softmax-refusal-fixtures)))
+    (rt/rt-state-destroy! st)
+    (sum-ints (list r1 r2 r3 r4 r5 r6 ns) 0)))
+
+;; NaN and Inf reach the softmax rows with the documented behavior:
+;; NaN rows and +inf rows go all-NaN, finite rows stay finite.
+(def- softmax-refusal-fixtures () -> i64 !ffi
+  (let* ((nan-row (kern-softmax (list 1.0 (qnan) 2.0)))
+         (inf-row (kern-softmax (list (inf) 1.0)))
+         (ok-row (kern-softmax (list 1.0 2.0))))
+    (sum-ints (list (check "softmax NaN row" (and (nan? (car nan-row)) (nan? (car (cdr nan-row)))))
+                    (check "softmax +inf row" (and (nan? (car inf-row)) (nan? (car (cdr inf-row)))))
+                    (check "softmax finite row" (not (nan? (car ok-row)))))
+              0)))
+
+;; A freed tensor can never come back: use after free gets ERR_STALE_HANDLE.
+(def- t-refusals-stale () -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (g (add (make-rig st (map)) "x" (rt/DT-F32) (list 1.0)))
+         (h (map-get (rig-names g) "x")))
+    (rt/rt-tensor-free! st h)
+    (let ((r (check "stale tensor handle"
+                    (err-is (tq g "GEMV_ROWS" (list (str h) (str h) "1" "1" "1")) "ERR_STALE_HANDLE"))))
+      (rt/rt-state-destroy! st)
+      r)))
+
+;; ============================================================================
+;; Pure codecs: bf16, fp8, and f16 narrowing bit checks
+;; ============================================================================
+
+;; BF16 narrowing: exact value, RNE ties in both directions, NaN
+;; quieting, subnormals, and the exact widening round-trip.
+(def- t-codec-bf16 () -> i64
+  (let* ((exact (bf/f32-bits-to-bf16 1065353216))
+         (half-even (bf/f32-bits-to-bf16 1065385984))
+         (half-odd (bf/f32-bits-to-bf16 1065451520))
+         (round-up (bf/f32-bits-to-bf16 1065418751))
+         (nan-bits (bf/f32-bits-to-bf16 2143289344))
+         (wide (bf/bf16-to-f32-bits 16384)))
+    (sum-ints (list
+                (check "bf16 exact value" (fx= exact 16256))
+                (check "bf16 half tie to even stays" (fx= half-even 16256))
+                (check "bf16 half tie to odd rounds" (fx= half-odd 16258))
+                (check "bf16 above half rounds up" (fx= round-up 16257))
+                (check "bf16 NaN stays quiet" (not (fx= (fxand nan-bits 64) 0)))
+                (check "bf16 widening exact" (fx= wide 1073741824)))
+              0)))
+
+;; FP8 codecs: decode-encode-decode agrees on every one of the 256 e4m3
+;; bytes (NaN stays NaN), representable values round-trip exactly, and
+;; encode saturates once the magnitude passes the range.
+(def- t-codec-fp8 () -> i64
+  (sum-ints (list (fp8-all-bytes 0)
+                  (check "e4m3 exact round-trips"
+                         (and (f64= (fp8/decode-e4m3 (fp8/encode-e4m3 1.0)) 1.0)
+                              (f64= (fp8/decode-e4m3 (fp8/encode-e4m3 0.5)) 0.5)
+                              (f64= (fp8/decode-e4m3 (fp8/encode-e4m3 -2.0)) -2.0)
+                              (f64= (fp8/decode-e4m3 (fp8/encode-e4m3 0.25)) 0.25)))
+                  (check "e5m2 exact round-trips"
+                         (and (f64= (fp8/decode-e5m2 (fp8/encode-e5m2 1.0)) 1.0)
+                              (f64= (fp8/decode-e5m2 (fp8/encode-e5m2 0.5)) 0.5)
+                              (f64= (fp8/decode-e5m2 (fp8/encode-e5m2 16.0)) 16.0)))
+                  (check "e4m3 encode saturates"
+                         (fx= (fp8/encode-e4m3 1000000.0) (fp8/encode-e4m3 448.0)))
+                  (check "fp8 zero is exact" (fx= (fp8/encode-e4m3 0.0) 0)))
+            0))
+
+;; Every byte b: decode(encode(decode(b))) matches decode(b), or stays NaN.
+(def- fp8-all-bytes ((i i64)) -> i64
+  (if (fx>= i 256)
+    0
+    (let* ((d (fp8/decode-e4m3 i))
+           (d2 (fp8/decode-e4m3 (fp8/encode-e4m3 d))))
+      (sum-ints (list (check (cat "fp8 byte round-trip " (str i))
+                             (if (nan? d) (nan? d2) (f64= d d2))))
+                (fp8-all-bytes (fx+ i 1))))))
+
+;; f16 narrowing through tbe: exact values and saturation.
+(def- t-codec-f16 () -> i64
+  (let* ((one (tbe/f32->f16-sr 1.0 0))
+         (half (tbe/f32->f16-sr 0.5 0))
+         (over (tbe/f32->f16-sr 100000.0 0)))
+    (sum-ints (list
+                (check "f16 one" (fx= one 15360))
+                (check "f16 half" (fx= half 14336))
+                (check "f16 saturates to infinity" (fx= over 31744)))
+              0)))
+
+;; ============================================================================
+;; main
+;; ============================================================================
+
+;; Full parity suite; every section returns its check count. Only
+;; t-mt-parity carries the pooled-thread effects; all other sections are
+;; direct !ffi calls.
+(def- suite () -> i64 (!actors !ffi !try !dyn)
+  (sum-ints
+    (list (t-nan-guard) (t-softmax) (t-softmax-long) (t-layernorm) (t-rmsnorm)
+          (t-activations) (t-layernorm-verbs) (t-ew-chain) (t-gemm)
+          (t-dot-gemv) (t-matmul-verbs) (t-lt-gemm) (t-dlrm-inner)
+          (t-dcn-inner) (t-emb-bag) (t-emb-bag-edge) (t-dyn-emb) (t-hstu)
+          (t-hstu-convert) (t-quant-pack) (t-quant-matmul) (t-determinism-batch)
+          (t-determinism-gradnorm) (t-determinism-threads) (t-determinism-adagrad)
+          (t-mt-parity) (t-refusals) (t-refusals-stale) (t-codec-bf16)
+          (t-codec-fp8) (t-codec-f16))
+    0))
+
+;; Program entry; prints the tally line the rt_aln runner looks for.
+(def main () -> i64 (!actors !ffi !try !dyn !io)
+  (let ((n (suite)))
+    (print (cat "PASS p3_recsys_parity_repl_test: " (str n) " checks"))
+    0))
+
+;; CLI entry for compiled execution.
+(def xa-cli-main () -> i64 (!actors !ffi !try !dyn !io) (main))
