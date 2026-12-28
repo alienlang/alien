@@ -2110,8 +2110,7 @@
   ;; Accepted SHA-256 digests of the whole job `linux-domain-suites`, comments included. The pre-push gate judges a commit
   ;; with the pins of `origin/main`, so land a new pin next to the old one first, then change the job and drop the old pin.
   (def- shard-job-pins () -> (list str)
-    (list "4b1d053f1c7596378f3a6a966644a815a3f8bd8353f7432175cb772579946aec"
-          "27c8198fd717839b53cc4e18b88ec9c8132ffa93b332e68c606b833121640c8a"))
+    (list "27c8198fd717839b53cc4e18b88ec9c8132ffa93b332e68c606b833121640c8a"))
 
   ;; The lines `ls` without their numbers, each ended by a line feed.
   (def- line-texts ((ls (list (pair i64 str))) (sb !strbuf)) -> str

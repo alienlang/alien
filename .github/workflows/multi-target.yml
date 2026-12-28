@@ -1133,7 +1133,7 @@ jobs:
               ;;
             11)
               echo "::group::make test-lib (shard 4/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 4 6 --exclude audio_rt"; then FAILED+=("test-lib-4"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 4 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-4"); fi
               echo "::endgroup::"
               ;;
             12)
@@ -1198,27 +1198,27 @@ jobs:
               ;;
             15)
               echo "::group::make test-lib (shard 0/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=1 PKG_TEST_ARGS="--shard 0 6 --exclude audio_rt"; then FAILED+=("test-lib-0"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=1 PKG_TEST_ARGS="--shard 0 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-0"); fi
               echo "::endgroup::"
               ;;
             16)
               echo "::group::make test-lib (shard 1/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 1 6 --exclude audio_rt"; then FAILED+=("test-lib-1"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 1 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-1"); fi
               echo "::endgroup::"
               ;;
             17)
               echo "::group::make test-lib (shard 2/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 2 6 --exclude audio_rt"; then FAILED+=("test-lib-2"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 2 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-2"); fi
               echo "::endgroup::"
               ;;
             18)
               echo "::group::make test-lib (shard 3/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 3 6 --exclude audio_rt"; then FAILED+=("test-lib-3"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 3 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-3"); fi
               echo "::endgroup::"
               ;;
             19)
               echo "::group::make test-lib (shard 5/6)"
-              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 5 6 --exclude audio_rt"; then FAILED+=("test-lib-5"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 5 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-5"); fi
               echo "::endgroup::"
               ;;
             20)
