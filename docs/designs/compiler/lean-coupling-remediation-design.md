@@ -512,15 +512,13 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
   Generate three histories, permute duplicate merges through encode/decode, and compare canonical visible
   sets after concurrent remove/add.
 - No row is open, but the file stays while its laws are proved for shipped code. [The theorem
-  list](lean-model-theorems.md) goes through all 50:
-  36 are covered and 14 are reasons, with none open. Both shipped
+  list](lean-model-theorems.md) goes through all 50: 36 are covered and 14 are reasons, with none open. Both shipped
   copies have exhaustive small-domain sweeps against independent oracles, including 18,963 OR-set histories each and
-  register triples that decide replica before value. Every covered theorem has its own caught fault in each copy; the
-  tagged-type theorems have only one copy. One reason is irreflexivity of the private ACR register comparison: equal
-  registers merge
-  the same either way, the bound proof checks the extracted comparison, and the store copy has a test.
-  An add at the fixnum cap returns the state unchanged, so the model's unqualified add-contains claim isn't true of
-  shipped code.
+  register triples that decide replica before value. Every covered theorem has a probe in each copy, which holds on
+  the clean code and fails with a fault that a test catches; the tagged-type theorems have only one copy. One reason
+  is irreflexivity of the private ACR register comparison: equal registers merge the same either way, the bound proof
+  checks the extracted comparison, and the store copy has a test. An add at the fixnum cap returns the state
+  unchanged, so the model's unqualified add-contains claim isn't true of shipped code.
   - Merge laws of all five types on random histories, through the wire format and with repeated delivery: a counter
     that adds or overwrites, a missing tie-break, a union that drops one side, lost clocks, tombstones or dots.
   - Add-wins and fresh dots: a reused dot, a clock that stands still, a removal that wins or does nothing, a decoder
@@ -607,12 +605,12 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - H3 exchanges plus `t36_acr_h2.aln` cover protocols, not model transitions. Replay duplicate ACK/loss
   against a sent-packet ledger; drive `lib/acr_h2_hpack.aln` through evict/reinsert and compare decoded
   fields, beyond wire parsing.
-- [The theorem list](lean-model-theorems.md) goes through all 51: 40 are covered, 8 are reasons, and 3 are
-  open. Every covered theorem has its own caught fault, and the pass added the congestion-window floor and a client
-  PUSH_PROMISE that no
-  test had sent. Keep for now. The congestion model proves NewReno rather than shipped CUBIC, its `cwnd + 100` bound
-  doesn't survive 1,452-byte datagrams, and no test accounts for bytes in flight across all three packet spaces
-  together. That accounting test is the remaining work.
+- [The theorem list](lean-model-theorems.md) goes through all 51: 38 are covered, two are covered in part, 8 are
+  reasons, and 3 are open. Every covered theorem has a probe on the shipped code and a caught fault that breaks it,
+  and the pass added the congestion-window floor and a client PUSH_PROMISE that no test had sent. Keep for now. The
+  congestion model proves NewReno rather than shipped CUBIC, its `cwnd + 100` bound doesn't survive 1,452-byte
+  datagrams, and no test accounts for bytes in flight across all three packet spaces together. That accounting test is
+  still missing, and so is one for the bounds of the receive windows.
   - Tree of sent packets: every operation agrees with a sorted list, and order, balance and cached numbers hold, for all
     orders and subsets of six packets and on seeded sequences.
   - Bytes in flight: not released on loss, probe or key discard (`t_r82` against a set model, `t78`).
@@ -713,18 +711,18 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Session exchanges do not implement the abstract dual graph verbatim. Generate bounded send/receive/cancel
   traces with peer exit and a full queue; require exactly one result or close and no subsequent successful
   send.
-- [The theorem list](lean-model-theorems.md) goes through all 55: 22 are covered, 21 are reasons, and 12 are open.
-  Every covered theorem has its own caught fault, and the pass added an exhaustive
-  sweep of all 83,521 pairs of two-state protocols. Keep for now, because nothing executes a descriptor:
-  `protocol-deadlock-free-p` checks duality and capacity, the lanes know nothing about graphs, and preservation and
-  progress claim the combination. The runners now give `t42` a mailbox
-  of 4 messages, which its bounds are about. Several faults show as a call that never returns, which the runner's time
-  limit reports.
+- [The theorem list](lean-model-theorems.md) goes through all 55: 6 are covered, 16 are covered in part, 21 are
+  reasons, and 12 are open. Every covered theorem has a probe on the shipped code and a caught fault that breaks it,
+  and the pass added an exhaustive sweep of all 83,521 pairs of two-state protocols. Keep for now, because nothing
+  executes a descriptor: `protocol-deadlock-free-p` checks duality and capacity, the lanes know nothing about graphs,
+  and preservation and progress claim the combination. The runners now give `t42` a mailbox of 4 messages, which its
+  bounds are about. A call that never returns, an abort that isn't sent and a consumer that isn't watched fail within
+  ten seconds now; before, only the runner's time limit reported them.
   - Protocol graphs: label, arm or continuation not compared, wrong dual, no capacity.
   - Session lanes: sends without credit, credit doubled, dropped or returned late or one by one, a wrong step skipped.
   - Channels: a slot used twice, credit lost, an end or abort without a slot, a close that does not wait, a silent
     coordinator, a lost exit reason.
-  - Calls: a worker that is not monitored, a lost crash reason.
+  - Calls: a quiet exit that is ignored, a second notice awaited, a lost crash reason.
   - Not caught: a gate that is not retired by hand, since it also ends with its owner, and channel credit returned one
     by one. The batch size is proved, and no test makes a coordinator slow enough to collect three messages.
 - References: `verify-acr`; `docs/acr.md:474`; `docs/changelog/2026-12-04.md:74`;
@@ -761,12 +759,13 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Existing check: `tests/acr/codegen/t_w13b_tree_shake.aln`.
 - Feature-pruning cases cover several binary variants. Generate combinations of links, reactor and dirty I/O;
   compare minimal and full images for identical replies and absence of unused subsystem symbols.
-- [The theorem list](lean-model-theorems.md) goes through all 192: 85 are covered, 44 are abstract,
-  and 63 are open. Every covered theorem has its own caught fault; invalid builds don't count. Keep for now. The pool
-  is close, apart from key injectivity for all inputs, the one-shot dial's
-  port bound and a TLS split that carries a ticket. Pruning isn't: the shipped compiler tracks six features where
-  the model has three states, so its exact chains and two-rescan claim aren't true as written, and whole programs
-  don't establish step-by-step bisimulation or the pruned runtime's internal invariants.
+- [The theorem list](lean-model-theorems.md) goes through all 192: 75 are covered, 5 are covered in part, 50 have a
+  reason, and 62 are open. Every covered theorem has a probe on the shipped code and a caught fault that breaks it.
+  Five are about a variant of the model without a guard and moved to the reasons. Keep for now. The pool is close,
+  apart from key injectivity for all inputs, the one-shot dial's port bound and a TLS split that carries a ticket.
+  Pruning isn't: the shipped compiler tracks six features where the model has three states, so its exact chains and
+  two-rescan claim aren't true as written, and whole programs don't establish step-by-step bisimulation or the pruned
+  runtime's internal invariants.
   - Pruning: a pruned program behaves like the full one and holds no unused subsystem. Faults: features not derived from
     each other or from links and monitors, no second pass, nothing dropped, nodes always kept.
     A library object from a program without links or monitors is still missing.
@@ -1170,7 +1169,7 @@ Its 27 theorems:
   a second proof around dead code.
 - Bound: `bench/verify/db/Db{ProtocolGuard,WalFrame,PageLayout,PitrTarget,SsiGuard}Proofs.lean` for in-doubt recovery
   and quorum, WAL frame lengths, slot layout, point-in-time stopping and SSI conflict tests. The theorem list now
-  accounts for all 356 theorems: 23 covered by their own caught fault, 26 proof steps and 307 open. It is not ready to
+  accounts for all 356 theorems: 22 covered by their own caught fault, 27 with a reason and 307 open. It is not ready to
   delete, because most distributed, storage and later-wave rows still need faults in the exact decision, and several
   plausible faults survived the first suite that looked relevant.
 - References: `verify-db`, `verify-domains`; `docs/db.md:128-132`; `docs/internals/db-internals.md:190`; `README.md:1080`.
@@ -1207,9 +1206,9 @@ Its 27 theorems:
   authorized query after revoke/reconnect. Add namespace collisions to `mvc_w6_storage_pure_test.aln`.
 - Bound: `bench/verify/mvc/MvcGuardProofs.lean` for changesets, redirects and nonces, and
   `bench/verify/mvc/SyncCursorProofs.lean` for the sync cursor, of which only tests call the snapshot and
-  reauthorization steps. The theorem list covers 38 of 143 theorems by their own caught fault, gives a reason for 40
-  and leaves 65 open. It is not ready to delete until the live-subscriber and second job-fence copies, bearer trace and
-  cookie use, masked-token shape, overflow state, snapshot retries and the remaining compound rows are checked.
+  reauthorization steps. The theorem list covers 35 of 143 theorems and one in part, gives a reason for 41 and leaves
+  66 open. It is not ready to delete until the live-subscriber and second job-fence copies, bearer trace and cookie
+  use, masked-token shape, overflow state, snapshot retries and the remaining compound rows are checked.
 - References: `verify-mvc`; `README.md:891`; `docs/designs/compiler/lean-provenance-audit.md:195`;
   `docs/designs/ml/alien-privacy-wh-ml-design.md:7`; `docs/designs/web/alien-mvc-design.md:115,138,144`;
   `docs/designs/web/alien-mvc-universal-design.md:12,282`; `docs/internals/mvc-internals.md:46`; `docs/mvc.md:16`;
@@ -1875,8 +1874,8 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   control range and test the actual response serializer. Expanded module contains floats.
 - Bound: `bench/verify/web/WebHeaderGuardProofs.lean`. The HTTP/1.1 serializer does not call this predicate. It keeps
   `slice-hval-fast` in `lib/web/h1.aln`, compared only by `tests/web/pure/header_guard_boundary_test.aln`.
-- Audited theorem by theorem in [the theorem list](lean-model-theorems.md): 53 covered by their own
-  recorded faults, 37 with a reason instead, and 63 open.
+- Audited theorem by theorem in [the theorem list](lean-model-theorems.md): 53 covered by a probe and
+  a caught fault, 37 with a reason instead, and 63 open.
   Keep it. A second TLS close, the profile verifier's 30-second JWT leeway, callerless static aliases, and many
   compound rows without premise-exact faults remain explicit in the list. New tests pin authenticated TLS closes
   after 405 and 411, chunked HTTPS, dev-reload ports, origins, pings and continuation frames, receive-cap order,
@@ -1936,7 +1935,7 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   `lib/net_mods/cidr.aln` on global, private, loopback and mapped addresses, prefix boundaries and explicit denials.
   Require both test switches for loopback; drop one and detect it. Reopen only if extraction includes the
   real IP classification and normalization, not a truth table over assumed classification results.
-- Gone through one by one in [the theorem list](lean-model-theorems.md): 26 covered by their own fault, 84 reasons, and 84 open. Keep for now. A plain H1 acceptor can reach the direct-dispatch nonce slot, the dial and shutdown machines expose state shipped tests cannot see, and telemetry allows 2,312 series rather than 2,311.
+- Gone through one by one in [the theorem list](lean-model-theorems.md): 24 covered by a probe and a caught fault, 84 reasons, and 86 open. Keep for now. A plain H1 acceptor can reach the direct-dispatch nonce slot, the dial and shutdown machines expose state shipped tests cannot see, and telemetry allows 2,312 series rather than 2,311.
   - Webhook targets: both ends of every special IPv4 range, plain and mapped, and every first group of an IPv6 address
     (`web/pure/web_domain_test.aln`), and both test switches (`web/webhook_pure_test.aln`).
   - Signatures: age, clock, repeated headers, old keys (`webhook_pure_test`) and the border of the metadata.
@@ -1981,7 +1980,7 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
 These two models are not in the decision list above. Nearby shipped rule tests live in `tests/web/pure` and
 `tests/mvc`; that is not vector replay, and the Wave 8 record below says where its vectors still have no runner.
 
-- **`web/AlienWebWave7Safety.lean`**. Gone through one by one in [the theorem list](lean-model-theorems.md): 79 covered by their own fault, 19 reasons, and 137 open. Keep for now. Rate policies share a clock, and internal cache slots and universal domination have no shipped test that can see them. The vectors source also names a conformance runner that does not exist.
+- **`web/AlienWebWave7Safety.lean`**. Gone through one by one in [the theorem list](lean-model-theorems.md): 78 covered by a probe and a caught fault, one covered in part, 19 reasons, and 137 open. Keep for now. Rate policies share a clock, and internal cache slots and universal domination have no shipped test that can see them. The vectors source also names a conformance runner that does not exist.
   - Conditional requests: all 1,152 combinations of method, clauses, row and table, for the answer and for the write
     plan. Cookies in 304 and 412 answers, and the policy of a route (`web/pure/web_domain_test.aln`).
   - Compression (`range_never_compressed`, `web/pure/w7_compress_pure_test.aln`): a part, a condition on a part,
@@ -1993,14 +1992,16 @@ These two models are not in the decision list above. Nearby shipped rule tests l
   - API description: a secret field that is marked visible by hand stays out of all schemas (`mvc_domain_test`).
   - Not caught, because the decoder refuses it too: an empty compressed body.
   - For a malformed If-None-Match, a write plan answers 400 before it looks at If-Match. `cond-eval` answers 412.
-- **`web/AlienWebWave8Safety.lean`** is audited theorem by theorem in [the theorem list](lean-model-theorems.md):
-  61 covered by their own recorded faults, 61 with a reason instead, and 172 open.
-  Keep it. Its grammar and 65,536-byte patch limit are stale beside the shipped grammar and 262,144-byte limit.
-  Exact registry, browser, compound login, role, OIDC, sidecar digest, live client resend, Brotli ring and
-  work-budget states survived faults, admin and sidecar convenience roots lack production callers, and no test
-  replays its 44 generated vectors. New tests fix the channel-incarnation tamper length and pin table and select
-  children, structural ids, issuer binding, exact sidecar size boundaries, admin delete order and hostile edits,
-  all body headers, expired challenge consumption, step-up freshness and exact authority pins.
+- **`web/AlienWebWave8Safety.lean`** is audited theorem by theorem in [the theorem list](lean-model-theorems.md): 53
+  covered by a probe and a caught fault, three covered in part, 61 with a reason instead, and 177 open. Five theorems
+  aren't true of the shipped code for some input: two on pushes into a finished stream, the headers of a request that
+  never had a body, and the lists of tags and of wrapper tags. Keep it. Its grammar and 65,536-byte patch limit are
+  stale beside the shipped grammar and 262,144-byte limit. Exact registry, browser, compound login, role, OIDC,
+  sidecar digest, live client resend, Brotli ring and work-budget states survived faults, admin and sidecar
+  convenience roots lack production callers, and no test replays its 44 generated vectors. New tests fix the
+  channel-incarnation tamper length and pin table and select children, structural ids, issuer binding, exact sidecar
+  size boundaries, admin delete order and hostile edits, all body headers, expired challenge consumption, step-up
+  freshness and exact authority pins.
   - Login: assurance table, one-time codes, lockout, and what each write must find unchanged
     (`mvc/mvc_w8_auth_pure_test.aln`, `mvc_w8_auth_acr_test.aln`, `mvc_domain_test`).
   - Administration: gate, scope, If-Match, pins and status codes (`mvc/mvc_w8_admin_pure_test.aln`).
