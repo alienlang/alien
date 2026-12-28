@@ -3,7 +3,8 @@
 ;;; Every host: the `--call` dispatcher of object-built compilers (tools/cli/xa_compiler_main.aln) covers every
 ;;; compiler entry tools/**/*.aln passes to `--call` and runs `--args` / --emit-air[-l] like the packed ELF runtime
 ;;; (built into a packed ELF off macOS), xa-compile-air-obj-cli --eval-host admits the evaluator's actor stash ops,
-;;; the Darwin `make` recipes (Makefile under HOST_OS=Darwin HOST_ARCH=arm64) keep the Mach-O fixed point, the clang
+;;; the Darwin `make` recipes (Makefile under HOST_OS=Darwin HOST_ARCH=arm64) keep the Mach-O fixed point, the parallel
+;;; checks of test-darwin-full (with stand-ins), the clang
 ;;; argv `build/alien` uses for aarch64-apple-darwin links (-arch arm64, -mmacosx-version-min, -lpthread -lm, $CC), the
 ;;; unchanged Linux defaults, and the macOS portability of tools/bootstrap/stage0_vm.c.
 ;;; On a macOS Apple Silicon host it also checks the native toolchain: Mach-O build/alien-compiler `--call`, default
@@ -900,6 +901,78 @@
         (mh-cache-result st5 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
           (exec-argv (list "/bin/sh" "-c" (mh-cache-shell))))))))
 
+;; Runs the checks of test-darwin-full with stand-ins, in the empty directory $1 beside links to the checkout $2. The check
+;; whose arguments contain FAIL exits 7. The one that contains HANG writes a line and hangs with a child process.
+(def- mh-lane-shell () -> str
+  (cat "set -eu; d=$1; mkdir -p \"$d/t/build\" \"$d/tmp\"; for f in \"$2\"/*; do n=${f##*/}; [ \"$n\" = build ] || ln -s \"$f\" \"$d/t/$n\"; done; "
+       "for n in alien-test alien-run; do printf '%s\\n' '#!/bin/sh' 'for l do :; done; echo \"${0##*/} $*\" >> \"$MH_LOG\"' "
+       "'case \"$*\" in *\"$HANG\"*) echo partial; sleep 300 & echo \"$$ $!\" > \"$MH_LOG.pids\"; wait;; esac' "
+       "'echo \"out $l\"; case \"$*\" in *\"$FAIL\"*) exit 7;; esac' > \"$d/t/build/$n\"; chmod 755 \"$d/t/build/$n\"; done; "
+       "export MH_LOG=\"$d/log\" TMPDIR=\"$d/tmp\" FAIL=none HANG=none; unset GITHUB_ACTIONS MAKEFLAGS MAKEOVERRIDES MFLAGS; cd \"$d/t\"; "
+       "go() { exec make HOST_OS=Darwin HOST_ARCH=arm64 CC=true DARWIN_CC=true MAKE=true test-darwin-full > \"$d/out\" 2>&1; }; "
+       "say() { echo \"$1: rc=$2 ran=$(wc -l < \"$MH_LOG\" | tr -d ' ') logs=$(grep -c '^out ' \"$d/out\" || :) tmp=$(ls \"$TMPDIR\" | wc -l | tr -d ' ')\"; "
+       "sed -n 's/^FAIL: lane /  failed: /p' \"$d/out\"; }; "
+       "for FAIL in none '--phases 1' '--skip-phases' '--phases 6,17' apple/p10 platforms/p11; do : > \"$MH_LOG\"; rc=0; (go) || rc=$?; say \"$FAIL\" \"$rc\"; done; "
+       "grep -o '[a-z-]*phases .*' \"$MH_LOG\" | sort; "
+       "FAIL=none; HANG=apple/p10; : > \"$MH_LOG\"; : > \"$d/out\"; (go) & p=$!; "
+       "n=0; until [ \"$(grep -c '^out ' \"$d/out\" || :)\" = 3 ] || [ \"$n\" = 200 ]; do sleep 0.1; n=$((n + 1)); done; "
+       "rc=0; kill -TERM \"$p\"; wait \"$p\" || rc=1; say cancelled \"$rc\"; grep -A1 'stopped' \"$d/out\"; "
+       "for q in $(cat \"$MH_LOG.pids\"); do case $(ps -o stat= -p \"$q\") in ''|Z*) echo ended;; *) echo alive;; esac; done"))
+
+;; The expected output of mh-lane-shell: every check runs, prints its log and keeps its status whichever one fails. The
+;; phases named for two lanes are the ones that the third leaves out. A cancel prints the partial log and ends the child.
+(def- mh-lane-want () -> str
+  (cat "none: rc=0 ran=5 logs=5 tmp=0\n"
+       "--phases 1: rc=2 ran=5 logs=5 tmp=0\n  failed: heavy exited 7\n"
+       "--skip-phases: rc=2 ran=5 logs=5 tmp=0\n  failed: rest exited 7\n"
+       "--phases 6,17: rc=2 ran=5 logs=5 tmp=0\n  failed: timed exited 7\n"
+       "apple/p10: rc=2 ran=5 logs=5 tmp=0\n  failed: p10 exited 7\n"
+       "platforms/p11: rc=2 ran=5 logs=5 tmp=0\n  failed: p11 exited 7\n"
+       "--phases 1\n--phases 6,17\n--skip-phases 1,6,17\n"
+       "cancelled: rc=1 ran=4 logs=3 tmp=0\n=== p10 (stopped, log so far) ===\npartial\nended\nended\n"))
+
+;; Checks the lane helpers of the Makefile alone, in the empty directory $1 for the checkout $2. A stand-in or an
+;; overridden helper sends the signal at the exact place, so no case depends on timing. Each case prints what the shell
+;; wrote, its status, whether its background processes ended and how many files it left.
+(def- mh-lane-helper-shell () -> str
+  (cat "set -eu; d=$1; mkdir -p \"$d/tmp\" \"$d/bin\"; export TMPDIR=\"$d/tmp\" LANES_GRACE=1; unset GITHUB_ACTIONS; "
+       "make -s -C \"$2\" HOST_OS=Darwin HOST_ARCH=arm64 lanes-sh > \"$d/sh\"; printf '%s\\n' '#!/bin/sh' 'exit 1' > \"$d/bin/ps\"; chmod 755 \"$d/bin/ps\"; "
+       "t() { : > \"$d/pids\"; rc=0; sh -euc \"$(cat \"$d/sh\"); $2\" _ \"$d/pids\" > \"$d/out\" 2>&1 || rc=$?; echo \"$1: rc=$rc files=$(ls \"$d/tmp\" | wc -l | tr -d ' ')\"; "
+       "grep -v 'Killed\\|Terminated' \"$d/out\" || :; for q in $(cat \"$d/pids\"); do case $(ps -o stat= -p \"$q\") in ''|Z*) echo ended;; *) echo alive; kill -9 \"$q\";; esac; done; }; "
+       "hang='echo partial; sleep 300 & echo $! >> \"$0\"; wait'; export hang; "
+       ;; The signal arrives after the lane started and before its process id is noted.
+       "t early 'lane() { sleep 1; lanes_live=\"$lanes_live $1:$2\"; }; lanes_open; lanes_start x sh -c \"kill -TERM \\$PPID; $hang\" \"$1\"; lanes_wait'; "
+       ;; A lane ends with 0 and leaves a process in its group; one that ignores TERM is killed.
+       "t leftover 'lanes_open; lanes_start x sh -c \"trap \\\"\\\" TERM; sleep 300 & echo \\$! >> \\$0; echo done\" \"$1\"; lanes_wait; echo waited; "
+       "for q in $(cat \"$1\"); do ! kill -0 \"$q\" 2>/dev/null || echo \"left behind\"; done; exit \"$lanes_rc\"'; "
+       ;; The signal arrives while the log of a finished lane is printed, and another lane still runs.
+       "t printing 'cat() { kill -TERM \"$$\"; command cat \"$@\"; }; lanes_open; lanes_start x echo done; lanes_start y sh -c \"$hang\" \"$1\"; lanes_wait'; "
+       ;; make passes a signal on, so a second one can arrive when the cleanup starts.
+       "t twice 'lanes_open; trap \"kill -TERM $$; lanes_stop\" EXIT; lanes_start x sh -c \"$hang\" \"$1\"; until [ -s \"$1\" ]; do sleep 0.1; done; kill -TERM \"$$\"; lanes_wait'; "
+       ;; No process list: the lane still ends, through its group.
+       "t no-ps \"PATH=$d/bin:\\$PATH; \"'lanes_open; lanes_start x sh -c \"$hang; :\" \"$1\"; until [ -s \"$1\" ]; do sleep 0.1; done; kill -TERM \"$$\"; lanes_wait'; "
+       "export GITHUB_ACTIONS=true; t no-newline 'lanes_open; lanes_start x printf end; lanes_wait'"))
+
+;; The expected output of mh-lane-helper-shell: a signal loses no lane and no log, prints none twice, and leaves nothing.
+(def- mh-lane-helper-want () -> str
+  (cat "early: rc=1 files=0\n=== x (stopped, log so far) ===\npartial\nended\n"
+       "leftover: rc=0 files=0\n=== x (exit 0) ===\ndone\nwaited\nended\n"
+       "printing: rc=1 files=0\n=== x (exit 0) ===\ndone\n=== y (stopped, log so far) ===\npartial\nended\n"
+       "twice: rc=1 files=0\n=== x (stopped, log so far) ===\npartial\nended\n"
+       "no-ps: rc=1 files=0\n=== x (stopped, log so far) ===\npartial\nended\n"
+       "no-newline: rc=0 files=0\n::group::x (exit 0)\nend\n::endgroup::\n"))
+
+;; Run shell with stand-ins for the Darwin tools in the empty directory dir and compare all that it prints. A Mac runs the
+;; real recipes instead, so it skips these.
+(def- mh-stand-ins ((dir str) (st (list i64)) (macos bool) (label str) (shell str) (want str)) -> (list i64) (!io !exec)
+  (cond
+    (macos st)
+    ((null (sh/which "make")) (tally3-skip-reason st label "make not found"))
+    (t
+     (let ((r (exec-argv (list "/bin/sh" "-c" (cat "r=$PWD; set -- \"$1\" \"$r\"; " shell) "_" dir))))
+       (if (equal (nth 1 r) want) nil (print-err (cat (nth 1 r) (nth 2 r))))
+       (tally3-check st label (equal (nth 1 r) want))))))
+
 ;; Linux + qemu-aarch64 heavy check: the dispatcher-enabled compiler built as an AArch64 ELF emits the same Mach-O
 ;; compiler object as build/alien-compiler (the stage1 object `make bootstrap BOOTSTRAP_OBJ=...` links on macOS).
 (def mh-heavy ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec)
@@ -929,7 +1002,12 @@
     (if (null tmp)
       (progn (print "  [FAIL] cannot create a temporary directory") 1)
       (let* ((macos (mh-macos-host-p))
-             (s1 (mh-common tmp (list 0 0 0) macos))
+             (s0 (mh-stand-ins (cat tmp "/helpers") (mh-common tmp (list 0 0 0) macos) macos
+                    "lane helpers: a signal at any point loses no lane and no log, and a lane leaves no process behind"
+                    (mh-lane-helper-shell) (mh-lane-helper-want)))
+             (s1 (mh-stand-ins (cat tmp "/lanes") s0 macos
+                    "test-darwin-full runs every check once, keeps each status and log, and ends all of them on a cancel"
+                    (mh-lane-shell) (mh-lane-want)))
              (s2 (mh-stage0 tmp (mh-dispatch tmp s1 macos)))
              (s2b (mh-entropy tmp (mh-prelude-check s2)))
              (s3 (if macos
