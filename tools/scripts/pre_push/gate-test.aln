@@ -780,7 +780,7 @@
 ;; Commit messages: blocked OSS IP, the exact bot identity and one trailer block. Blocked strings are put together here, so that
 ;; this file passes the check itself. `at_main` is the state after a push, when origin/main already is the new commit. A refusal
 ;; of a blocked string must not print it, so those cases name it in their last field.
-(def- message-cases () -> (list any)
+(def- message-cases-ip () -> (list any)
   (let* ((co "new m0; co() { printf \"$1\" | g commit -q --allow-empty --cleanup=verbatim -F -; }; at_main() { g update-ref refs/remotes/origin/main HEAD; }; ")
          (who "alienlang-bot[bot] <") (at-gh "alienlang-bot[bot]@users.noreply.github.com>") (bot (cat "Co-authored-by: " who "373006809+" at-gh)) (old-uid (cat "Co-authored-by: " who "41898282+" at-gh))
          (low-mac (cat "/" "users" "/" "someone" "/")) (host (cat "dev" "vm" "16458")) (gpu (cat "dev" "gpu" "042")) (site (cat "docs.internal" "fb" "." "com")) (home (cat "/" "home" "/" "someone" "/")) (mac (cat "/" "Users" "/" "someone" "/")) (data (cat "/" "data" "/" "users" "/" "someone" "/")) (route (cat "/" "users" "/"))
@@ -876,7 +876,16 @@
       (vec "a string from ALIEN_EXTRA_IP_TOKENS fails in any case and is not repeated" (say "The ZETA-widget is ready.") extra 1 ip "zeta-widget")
       (vec "it fails in the subject" (cat co "co 'Add zeta-widget\n'") extra 1 ip "zeta-widget")
       (vec "another message passes with that setting" (say "The widget is ready.") extra 0 "0 violations")
-      (vec "and that string passes without it" (say "The zeta-widget is ready.") (topic "m0") 0 "0 violations")
+      (vec "and that string passes without it" (say "The zeta-widget is ready.") (topic "m0") 0 "0 violations"))))
+
+;; Commit-message gate cases: canonical bot identity, single trailer block, and prose examples.
+(def- message-cases-trailers () -> (list any)
+  (let* ((co "new m0; co() { printf \"$1\" | g commit -q --allow-empty --cleanup=verbatim -F -; }; at_main() { g update-ref refs/remotes/origin/main HEAD; }; ")
+         (who "alienlang-bot[bot] <") (at-gh "alienlang-bot[bot]@users.noreply.github.com>")
+         (bot (cat "Co-authored-by: " who "373006809+" at-gh)) (old-uid (cat "Co-authored-by: " who "41898282+" at-gh))
+         (id "Co-authored-by: expected the canonical bot identity\n") (cut "blank line splits the trailer block\n")
+         (say (lambda ((m str)) -> str (cat co "co \"f\n\n" m "\n\""))))
+    (list
       ;; The bot identity.
       (vec "the canonical bot passes" (say bot) (topic "m0") 0 "0 violations")
       (vec "the bot without a user id fails" (say (cat "Co-authored-by: " who at-gh)) (topic "m0") 1 id)
@@ -937,6 +946,9 @@
       (vec "a subject that looks like a trailer passes" (cat co "co \"Reviewed-By: accept muse\n\n" bot "\n\"") (topic "m0") 0 "0 violations")
       (vec "the subject Reviewed-By: explain passes above a full trailer block" (cat co "co \"Reviewed-By: explain\n\nReviewed-By: and Co-authored-by: lines belong in one block,\nor Git drops the upper ones.\n\n" bot "\nReviewed-By: muse (0C/0H/0M)\n\"") (topic "m0") 0 "0 violations")
       (vec "prose between a trailer paragraph and the footer ends the block" (say (cat "Reviewed-By: muse (0C/0H/0M)\n\nMore text.\n\n" bot)) (topic "m0") 0 "0 violations"))))
+
+;; Commit-message gate cases across IP guards, bot identity, and single trailer block.
+(def- message-cases () -> (list any) (append (message-cases-ip) (message-cases-trailers)))
 
 ;; Command line entry point.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
