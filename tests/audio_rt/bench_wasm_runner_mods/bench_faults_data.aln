@@ -1,0 +1,159 @@
+;;; tests/audio_rt/bench_wasm_runner_mods/bench_faults_data.aln -- planted fault inputs and tampering engines.
+
+(module bench_wasm_runner_mods.bench_faults_data
+  (export Fault make-fault fault-p fault-old fault-new fault-engine fault-want write-fault-files poke when-timing when-parity write-fault-engines faults fault-fixture-files copy-fixture copy-fixtures copy-engine)
+
+  (import bench_wasm_runner_mods.bench_common :only (Ctx chk ctx-node src swap swap-all work))
+  (import bench_wasm_runner_mods.bench_fixtures :only (fixed-engine))
+  (import sh :as sh)
+
+
+  ;; ---- Faults ----
+
+  ;; Run that must fail: a spec with old replaced by new, on the engine called name, and the error text it must give.
+  (struct Fault (old str) (new str) (engine str) (want str))
+
+
+  ;; Write the inputs that faults name.
+  (def write-fault-files ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let ((refs (read-file (work ctx "refs.txt"))) (module (read-file (work ctx "w1_u.wasm"))))
+      (write-file (work ctx "crlf.txt") (swap-all refs "\n" "\r\n" 0))
+      (write-file (work ctx "blank.txt") (cat "\r\n \t\n" refs "\n \r\n"))
+      (write-file (work ctx "open.txt") (sub refs 0 (fx- (len refs) 1)))
+      (write-file (work ctx "nul.txt") (swap refs " " (sub (bytes-u32 0) 0 1)))
+      (write-file (work ctx "renamed.txt") (swap refs "W3_L_2" "W3_X_2"))
+      (write-file (work ctx "changed.txt") (cat (sub refs 0 (fx- (len refs) 9)) "deadbeef\n"))
+      (write-file (work ctx "cut.wasm") (sub module 0 (fx/ (len module) 2)))
+      (chk (fx= (at (sh/exec-cmd (list "mkfifo" (work ctx "fifo")) "") 0) 0) "mkfifo")
+      (chk (fx= (at (sh/exec-cmd (list "ln" "-s" "w1_u.wasm" (work ctx "link.wasm")) "") 0) 0) "ln -s")))
+
+
+  ;; Shell command that overwrites one number of the result at skip. The last two bytes of a double are given, the others
+  ;; are zero.
+  (def poke ((skip str) (tail str)) -> str
+    (cat "printf '\\000\\000\\000\\000\\000\\000" tail
+         "' | dd of=result.bin bs=1 seek=$((" skip ")) conv=notrunc 2>/dev/null"))
+
+
+  ;; Shell lines that run command after the timing job only. $size is the size of the parity job's result, after which
+  ;; the timings start.
+  (def when-timing ((command str)) -> str
+    (cat "if grep -q '\"kind\":\"time\"' job.json; then\n  size=$(cat \"$0.size\")\n  " command
+         "\nelse\n  wc -c <result.bin >\"$0.size\"\nfi"))
+
+
+  ;; Shell lines that run command after the parity job only.
+  (def when-parity ((command str)) -> str (cat "grep -q '\"kind\":\"time\"' job.json || " command))
+
+
+  ;; Write engines that tamper with what a real one returned. The setup results take 256 bytes, 40 per module of W1. Then
+  ;; come the blocks: per arm a number, and per arm and channel 512 bytes of output. A block takes 3096 bytes for W1, 2080
+  ;; for W2 and 12400 for all kernels.
+  (def write-fault-engines ((ctx Ctx)) -> bool (!io !fs !exec)
+    (let ((one "\\360\\077") (node (ctx-node ctx)))
+      (and (fixed-engine ctx "exits" node "echo broken >&2\nexit 7")
+           (fixed-engine ctx "hangs" node "exit 124")
+           (fixed-engine ctx "talks" node "echo more")
+           (fixed-engine ctx "cuts" node "head -c 1000 result.bin >r && mv r result.bin")
+           (fixed-engine ctx "cuts-times" node (when-timing "head -c -1 result.bin >r && mv r result.bin"))
+           (fixed-engine ctx "adds" node (when-parity "printf x >>result.bin"))
+           (fixed-engine ctx "adds-times" node (when-timing "printf x >>result.bin"))
+           (fixed-engine ctx "pipes" node "rm result.bin && mkfifo result.bin")
+           (fixed-engine ctx "init" node (when-timing (poke "0" one)))
+           (fixed-engine ctx "offset" node (when-timing (poke "8" one)))
+           (fixed-engine ctx "fraction" node (when-parity (poke "8" "\\022\\100")))
+           (fixed-engine ctx "init-shared" node (when-parity (poke "5 * 8" one)))
+           (fixed-engine ctx "early" node (when-parity (poke "256" one)))
+           (fixed-engine ctx "status" node (when-timing (poke "256" one)))
+           (fixed-engine ctx "shared" node (when-timing (poke "256 + 8" one)))
+           (fixed-engine ctx "w2-shared" node (when-parity (poke "256 + 3096 + 8" one)))
+           (fixed-engine ctx "left" node (when-parity (poke "256 + 3 * 8" one)))
+           (fixed-engine ctx "right" node (when-parity (poke "256 + 3 * 8 + 3 * 512" one)))
+           (fixed-engine ctx "second" node (when-parity (poke "256 + 12400 + 3 * 8 + 2 * 512" one)))
+           (fixed-engine ctx "w2-simd" node (when-parity (poke "256 + 3096 + 4 * 8 + 3 * 512" one)))
+           (fixed-engine ctx "w3-simd" node (when-parity (poke "256 + 3096 + 2080 + 4 * 8 + 6 * 512" one)))
+           (fixed-engine ctx "warmup" node (when-timing (poke "size" one)))
+           (fixed-engine ctx "timed" node (when-timing (poke "size + 8" one)))
+           (fixed-engine ctx "negative" node (when-timing (poke "size + 16" "\\360\\277")))
+           (fixed-engine ctx "nan" node (when-timing (poke "size + 24" "\\370\\177")))
+           (fixed-engine ctx "overflow" node (when-timing (poke "size + 24" "\\357\\177"))))))
+
+
+  ;; Every planted fault with its error.
+  (def faults () -> (list Fault)
+    (let ((ok "fixed-node") (u "\"w1_u.wasm\"") (refs "\"refs.txt\"") (irregular "missing or not a regular file: "))
+      (list (make-fault refs "\"changed.txt\"" ok "ref_parity W6.R.sched[3][127]: got=0x")
+            (make-fault refs "\"renamed.txt\"" ok "missing golden ref key for W3.L.sched[2]")
+            (make-fault refs "\"w1_u.wasm\"" ok "malformed ref line for")
+            (make-fault refs "\"nul.txt\"" ok "malformed ref line for W1_L_0")
+            (make-fault "\"w6_s.wasm\"" "\"w1_s.wasm\"" ok "parity W6.s.L[0]: lhs=0x")
+            (make-fault "\"w2_s.wasm\"" "\"w1_s.wasm\"" ok "parity W2.shared[0]: lhs=0x")
+            (make-fault "\"w3_s.wasm\"" "\"w1_s.wasm\"" ok "parity W3.shared.L[")
+            (make-fault "\"w3_u.wasm\"" "\"w1_u.wasm\"" ok "parity W3.scalar.L[")
+            (make-fault "\"w2_u.wasm\"" "\"w1_u.wasm\"" ok "parity W2.scalar[0]: lhs=0x")
+            (make-fault "\"w3_u.wasm\"" "\"w2_u.wasm\"" ok "Start offset -1 is outside the bounds of the buffer")
+            (make-fault "\"cpp.o\"" "\"refs.txt\"" ok "C++ wasm32 object has invalid Wasm magic or version")
+            (make-fault u "\"cut.wasm\"" ok "CompileError")
+            (make-fault u "\"cpp.o\"" ok "exit 1 from ")
+            (make-fault u "\"absent\"" ok (cat irregular "absent"))
+            (make-fault u "\"fifo\"" ok (cat irregular "fifo"))
+            (make-fault u "\"/dev/zero\"" ok (cat irregular "/dev/zero"))
+            (make-fault u "\"link.wasm\"" ok (cat irregular "link.wasm"))
+            (make-fault u "\".\"" ok (cat irregular "."))
+            (make-fault refs "\"fifo\"" ok (cat irregular "fifo"))
+            (make-fault "\"cpp.o\"" "\"/dev/zero\"" ok (cat irregular "/dev/zero"))
+            (make-fault "{" "{\"w1_u\":\"w1_u.wasm\"," ok "[FAIL] bench_wasm: spec: ")
+            (make-fault "" "" "absent" "engine not found: ")
+            (make-fault "" "" "exits" "broken")
+            (make-fault "" "" "talks" "engine versions: ")
+            (make-fault "" "" "hangs" "timed out after 300 s: ")
+            (make-fault "" "" "cuts" "engine returned too little data")
+            (make-fault "" "" "cuts-times" "engine returned too little data")
+            (make-fault "" "" "adds" "engine returned too much data")
+            (make-fault "" "" "adds-times" "engine returned too much data")
+            (make-fault "" "" "pipes" irregular)
+            (make-fault "" "" "init" "init failed for w1_u.wasm")
+            (make-fault "" "" "offset" "misaligned channel offset in w1_u.wasm")
+            (make-fault "" "" "fraction" "misaligned channel offset in w1_u.wasm")
+            (make-fault "" "" "init-shared" "init failed for w1_s.wasm")
+            (make-fault "" "" "early" "W1 process status != 0")
+            (make-fault "" "" "status" "W1 process status != 0")
+            (make-fault "" "" "shared" "W1 process status != 0")
+            (make-fault "" "" "w2-shared" "W2 process status != 0")
+            (make-fault refs "null" "left" "parity W1.u.L[")
+            (make-fault "" "" "right" "parity W1.s.R[")
+            (make-fault "" "" "second" "parity W1.s.L[")
+            (make-fault "" "" "w2-simd" "parity W2.simd[")
+            (make-fault "" "" "w3-simd" "parity W3.simd.L[")
+            (make-fault "" "" "warmup" "W1_biquad8 alien_wasm_unshared warmup rc=1")
+            (make-fault "" "" "timed" "W1_biquad8 alien_wasm_unshared timed rc=1")
+            (make-fault "" "" "negative" "W1_biquad8 alien_wasm_unshared: engine reported a negative or non-finite time")
+            (make-fault "" "" "nan" "W1_biquad8 alien_wasm_unshared: engine reported a negative or non-finite time")
+            (make-fault "" "" "overflow"
+              "W1_biquad8 alien_wasm_unshared: engine reported a time that overflows in microseconds"))))
+
+
+  ;; Fixture files one fault directory copies: every file a spec or one of the swaps can name.
+  (def fault-fixture-files () -> (list str)
+    (list "refs.txt" "crlf.txt" "blank.txt" "open.txt" "nul.txt" "renamed.txt" "changed.txt" "cut.wasm"
+          "w1_u.wasm" "w1_s.wasm" "w2_u.wasm" "w2_s.wasm" "w3_u.wasm" "w3_s.wasm" "w6_u.wasm" "w6_s.wasm" "cpp.o"))
+
+
+  ;; Copy one fixture byte for byte into dir when the work directory has it.
+  (def copy-fixture ((ctx Ctx) (dir str) (name str)) -> bool (!fs !fs-ro)
+    (let ((src (work ctx name)))
+      (if (sh/file-p src) (progn (write-file (sh/path-join dir name) (read-file src)) t) t)))
+
+
+  ;; Copy every fixture into dir.
+  (def copy-fixtures ((ctx Ctx) (dir str) (names (list str))) -> bool (!fs !fs-ro)
+    (if (null names) t (and (copy-fixture ctx dir (car names)) (copy-fixtures ctx dir (cdr names)))))
+
+
+  ;; Copy the engine script one job names into its directory, keeping its exec bit, unless there is no such file.
+  (def copy-engine ((ctx Ctx) (dir str) (name str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((src (work ctx name)))
+      (if (sh/file-p src)
+          (progn (write-file (sh/path-join dir name) (read-file src))
+                 (chk (sh/chmod 493 (sh/path-join dir name)) (cat "chmod " name)))
+          t))))

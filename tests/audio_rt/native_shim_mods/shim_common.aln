@@ -1,0 +1,118 @@
+;;; tests/audio_rt/native_shim_mods/shim_common.aln -- gate, control, slab-size, timing and basic checks.
+
+(module native_shim_mods.shim_common
+  (export chk f64-near fill-sig-384 interleave-4 same-stereo-bits? zalloc128 k-err-arg k-err-full k-err-unstable k-err-rate b-gate-op b-set-ctrl b-get-ctrl b-spy-at b-sizeof b-sleep-ms b-prod-try)
+
+  (import driver_common :only (memory-api check-status with-scratch))
+  (memory-api c-calloc c-free)
+  (extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
+  (extern-c c-nanosleep "nanosleep" ((req c-ptr) (rem c-ptr)) -> i32)
+  (extern-c c-ptry "adsp_producer_try_enter" ((pg c-ptr)) -> i32)
+  (extern-c c-pleave "adsp_producer_leave" ((pg c-ptr)) -> void)
+  (extern-c b-ctrl-ptr "ns_ctrl_ptr" () -> c-ptr)
+  (extern-c c-gate-publish "adsp_gate_publish_ready" ((g c-ptr)) -> void)
+  (extern-c c-gate-open "adsp_gate_open" ((g c-ptr)) -> i32)
+  (extern-c c-gate-gap "adsp_gate_mark_gap" ((g c-ptr)) -> void)
+  (extern-c c-gate-close "adsp_gate_close_and_wait" ((g c-ptr) (timeout u64)) -> i32)
+
+
+  ;; Drive the production header inlines and bounded close through their native ABI.
+  (def b-gate-op ((g int) (op i64)) -> i64 !ffi
+    (cond ((= g 0) -1)
+          ((fx= op 0) (progn (c-gate-publish g) 0))
+          ((fx= op 1) (c-gate-open g))
+          ((fx= op 2) (progn (c-gate-gap g) 0))
+          (t (c-gate-close g 10000000))))
+
+
+  ;; Pure-Alien accessors for `g_ns` control/spy block (`c[6]@0`, `spy[512]@24`).
+  (def b-set-ctrl ((w i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-i32 (b-ctrl-ptr) (fx* w 4) v) 0))
+
+  (def b-get-ctrl ((w i64)) -> i64 !ffi
+    (ffi-read-u32 (b-ctrl-ptr) (fx* w 4)))
+
+  (def b-spy-at ((idx i64)) -> f64 !ffi
+    (if (and (fx>= idx 0) (fx< idx 512)) (ffi-read-f32 (b-ctrl-ptr) (fx+ 24 (fx* idx 4))) -99.0))
+
+
+  ;; Sleep `ms` milliseconds using POSIX nanosleep directly from Pure Alien.
+  (def b-sleep-ms ((ms i64)) -> i64 !ffi
+    (with-scratch (ts (c-calloc 2 8)) c-free 0
+      (ffi-write-i64 ts 0 (fx/ ms 1000))
+      (ffi-write-i64 ts 8 (fx* (fxmod ms 1000) 1000000))
+      (c-nanosleep ts (ffi-null-ptr))
+      0))
+
+
+  ;; Pure-Alien ABI-locked struct sizes (pinned by _Static_assert in the runner header boundary).
+  (def b-sizeof ((w i64)) -> i64
+    (cond ((fx= w 0) 96) ((fx= w 1) 384) ((fx= w 2) 400) ((fx= w 3) 112)
+          ((fx= w 4) 320) ((fx= w 5) 48) ((fx= w 6) 496) ((fx= w 7) 8) (t 0)))
+
+
+  ;; One producer enter/leave probe (`adsp_producer_try_enter`, then `adsp_producer_leave` on success).
+  (def b-prod-try ((pg int)) -> i64 !ffi
+    (let ((ok (c-ptry pg)))
+      (if (not (fx= ok 0)) (c-pleave pg) nil)
+      ok))
+
+
+  ;; Allocate 128-byte-aligned zeroed memory for structs carrying _Alignas(128).
+  (def zalloc128 ((sz int)) -> int !ffi
+    (let ((slot (c-calloc 1 8)))
+      (if (= slot 0)
+        0
+        (let* ((asize (if (< sz 128) 128 sz))
+               (rc (c-posix-memalign slot 128 asize))
+               (p (if (fx= rc 0) (ffi-read-ptr slot 0) 0)))
+          (c-free slot)
+          (if (= p 0) 0 (progn (ffi-memset p 0 asize) p))))))
+
+
+  (def k-err-arg () -> i64 -2)
+
+  (def k-err-full () -> i64 -3)
+
+  (def k-err-unstable () -> i64 -5)
+
+  (def k-err-rate () -> i64 -6)
+
+
+  (def chk ((ok bool) (msg str)) -> i64 !io
+    (check-status ok "native_shim_driver: " msg))
+
+
+  (def f64-near ((a f64) (b f64) (eps f64)) -> bool
+    (let ((d (f64- a b))) (and (f64> d (f64- 0.0 eps)) (f64< d eps))))
+
+
+  (def fill-sig-384 ((i0 int) (i1 int) (i2 int) (i3 int) (f i64)) -> i64 !ffi
+    (if (fx>= f 384)
+      0
+      (progn
+        (ffi-write-f32 i0 (fx* f 4) (f64+ 0.25 (f64* (f64 (fxmod f 17)) 0.03125)))
+        (ffi-write-f32 i1 (fx* f 4) (f64+ -0.125 (f64* (f64 (fxmod f 11)) 0.0625)))
+        (ffi-write-f32 i2 (fx* f 4) 0.5)
+        (ffi-write-f32 i3 (fx* f 4) -0.25)
+        (fill-sig-384 i0 i1 i2 i3 (fx+ f 1)))))
+
+
+  (def interleave-4 ((i0 int) (i1 int) (i2 int) (i3 int) (dst int) (f i64)) -> i64 !ffi
+    (if (fx>= f 384)
+      0
+      (let ((o (fx* f 16)))
+        (ffi-write-f32 dst o (ffi-read-f32 i0 (fx* f 4)))
+        (ffi-write-f32 dst (fx+ o 4) (ffi-read-f32 i1 (fx* f 4)))
+        (ffi-write-f32 dst (fx+ o 8) (ffi-read-f32 i2 (fx* f 4)))
+        (ffi-write-f32 dst (fx+ o 12) (ffi-read-f32 i3 (fx* f 4)))
+        (interleave-4 i0 i1 i2 i3 dst (fx+ f 1)))))
+
+
+  ;; Compare both channels bit-for-bit for planar or interleaved samples.
+  (def same-stereo-bits? ((a0 int) (a1 int) (stride i64) (r0 int) (r1 int) (f i64) (n i64)) -> bool !ffi
+    (or (fx>= f n)
+        (let ((actual (fx* f stride)) (expected (fx* f 4)))
+          (and (fx= (ffi-read-u32 a0 actual) (ffi-read-u32 r0 expected))
+               (fx= (ffi-read-u32 a1 actual) (ffi-read-u32 r1 expected))
+               (same-stereo-bits? a0 a1 stride r0 r1 (fx+ f 1) n))))))

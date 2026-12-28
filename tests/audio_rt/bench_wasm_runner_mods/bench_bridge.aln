@@ -1,0 +1,201 @@
+;;; tests/audio_rt/bench_wasm_runner_mods/bench_bridge.aln -- JavaScript bridge checks and refusal arms.
+
+(module bench_wasm_runner_mods.bench_bridge
+  (export lines-ok lacks-all counter-hex counter-arm counter-job numbers check-timing check-bridge watch-source feedback-flags monomorphic-arms check-feedback refuse-arm-text refuse-arm-job refuse-prep refuse-specs check-refuse-results refuse-arms bad-arms)
+
+  (import bench_wasm_runner_mods.bench_common :only (Ctx SubJob SubRes chk ctx-dir ctx-node has-text pass pool-run src work))
+  (import sh :as sh)
+
+
+  ;; ---- JavaScript bridge ----
+
+  ;; True when every line of text from pos has at most 120 columns. n counts them and may not pass 80.
+  (def lines-ok ((text str) (pos i64) (n i64)) -> bool !io
+    (let ((end (string-find text "\n" pos)))
+      (if (fx< end 0)
+        (chk (and (fx= pos (len text)) (fx<= n 80)) "bridge must have at most 80 lines and end with a newline")
+        (and (chk (fx<= (fx- end pos) 120) "bridge line is over 120 columns") (lines-ok text (fx+ end 1) (fx+ n 1))))))
+
+
+  ;; True when text has none of the words.
+  (def lacks-all ((text str) (words (list str))) -> bool !io
+    (or (null words)
+        (and (chk (not (has-text text (car words))) (cat "bridge must leave '" (car words) "' to Alien"))
+             (lacks-all text (cdr words)))))
+
+
+  ;; Module with one function p that counts its calls and returns 1 only on the call whose number is its argument.
+  (def counter-hex () -> str
+    (cat "0061736d01000000" "01060160017f017f" "03020100" "0606017f0141000b" "07050101700000"
+         "0a10010e00230041016a240023002000460b"))
+
+
+  ;; Arm of a timing job on module m that asks p for call number n.
+  (def counter-arm ((m i64) (n i64) (status str)) -> str
+    (cat "{\"module\":" (str m) ",\"name\":\"p\",\"args\":[" (str n) "],\"hasStatus\":" status "}"))
+
+
+  ;; Job of 3 warmup calls and 2 batches of 4 on four instances, and then a twelfth call of the first and the last.
+  (def counter-job () -> str
+    (let ((m "{\"path\":\"counter.wasm\",\"importsMemory\":false}"))
+      (cat "{\"pages\":1,\"modules\":[" (string-join (list m m m m) ",") "],\"operations\":["
+           "{\"kind\":\"time\",\"warmup\":3,\"batches\":2,\"calls\":4,\"arms\":["
+           (string-join (list (counter-arm 0 2 "true") (counter-arm 1 5 "true") (counter-arm 2 99 "true")
+                              (counter-arm 3 2 "false")) ",")
+           "]},{\"kind\":\"call\",\"module\":0,\"name\":\"p\",\"args\":[12]},"
+           "{\"kind\":\"call\",\"module\":3,\"name\":\"p\",\"args\":[12]}]}")))
+
+
+  ;; Numbers in a result, from the one at position i on, without fractions.
+  (def numbers ((bytes str) (i i64) (acc (list str))) -> str
+    (if (fx>= (fx* 8 i) (len bytes))
+      (string-join (reverse acc) " ")
+      (numbers bytes (fx+ i 1) (cons (str (f64->int (bytes-f64-at bytes (fx* 8 i)))) acc))))
+
+
+  ;; The bridge reports both statuses, makes exactly the requested calls, and gives each arm its own monomorphic
+  ;; call site. The clock advances 2 ms per reading. This checks V8 even without the optional C++ toolchain.
+  (def check-timing ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((_c (write-file (work ctx "steps.cjs") "let now = 0;\nperformance.now = () => (now += 2);\n"))
+           (_j (write-file (work ctx "counter.json") (counter-job)))
+           (made (sh/exec-timeout 60 nil
+                   (list (ctx-node ctx) "-e" "require('fs').writeFileSync(process.argv[1], process.argv[2], 'hex')"
+                         (work ctx "counter.wasm") (counter-hex)) ""))
+           (r (sh/exec-in-dir (ctx-dir ctx) (list (cons "WATCH_LOG" "counter.log"))
+                (append (list "timeout" "60" (ctx-node ctx)) (feedback-flags)
+                        (list "-r" "./steps.cjs" "-r" "./feedback.cjs" (src ctx "bench/audio_rt/bench_wasm.mjs")
+                              "counter.json" "counter.bin")) "")))
+      (and (chk (and (fx= (at made 0) 0) (fx= (at r 0) 0)) (cat "counter job: " (at made 2) (at r 2)))
+           (chk (equal (numbers (read-file (work ctx "counter.bin")) 0 nil) "1 0 2 2 0 1 2 2 0 0 2 2 0 0 2 2 1 1")
+                (cat "counter job gave " (numbers (read-file (work ctx "counter.bin")) 0 nil)))
+           (check-feedback (read-file (work ctx "counter.log")) (at r 1) 4)
+           (pass "bridge reports every status, makes exactly the calls of a job, and keeps four monomorphic arms"))))
+
+
+  ;; The bridge stays small, parses, holds no statistics or checks, and refuses an operation it does not know.
+  (def check-bridge ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (src ctx "bench/audio_rt/bench_wasm.mjs"))
+           (text (read-file path))
+           (parsed (sh/exec-timeout 60 nil (list (ctx-node ctx) "--check" path) ""))
+           (job (work ctx "bad-job.json"))
+           (_w (write-file job "{\"pages\":1,\"modules\":[],\"operations\":[{\"kind\":\"constructor\"}]}"))
+           (bad (sh/exec-timeout 60 nil (list (ctx-node ctx) path job (work ctx "bad-result")) "")))
+      (and (lines-ok text 0 0)
+           (lacks-all text (list "sort" "toFixed" "median" "p99" "console." "process.env" "process.exit" "parity" "W1"))
+           (chk (fx= (at parsed 0) 0) (cat "node --check: " (at parsed 2)))
+           (chk (and (not (fx= (at bad 0) 0)) (has-text (at bad 2) "unknown operation: constructor")
+                     (not (sh/exists-p (work ctx "bad-result"))))
+                "bridge accepted an unknown operation")
+           (pass "bridge is small and free of statistics and checks"))))
+
+
+  ;; Record every attempt to construct code, even if Function throws. For timing jobs, also dump each run's V8 feedback
+  ;; on stdout. The refusal preload needs no V8 intrinsics and can only test what the bridge actually did.
+  (def watch-source ((feedback bool)) -> str
+    (string-join
+      (list "const sources = [], runs = [];"
+            "globalThis.Function = new Proxy(Function, {"
+            "  construct(target, args) {"
+            "    sources.push(args.join('\\n'));"
+            "    const make = Reflect.construct(target, args);"
+            "    return (kernel) => { const run = make(kernel); runs.push(run); return run; };"
+            "  },"
+            "});"
+            "process.on('exit', () => {"
+            "  require('fs').writeFileSync(process.env.WATCH_LOG,"
+            "    `${sources.length} arms, ${new Set(sources).size} sources`);"
+            (if feedback "  for (const run of runs) %DebugPrint(run);" "")
+            "});")
+      "\n"))
+
+
+  ;; DebugPrint exposes the feedback vector on Node versions that do not provide GetFeedback. Allocate it even for
+  ;; a short job, so the check does not depend on how many invocations a V8 release needs before it starts profiling.
+  (def feedback-flags () -> (list str) (list "--allow-natives-syntax" "--no-lazy-feedback-allocation"))
+
+
+  ;; Count DebugPrint blocks with exactly one feedback slot, a monomorphic call. No dump or extra slots fail the check.
+  (def monomorphic-arms ((dump str) (pos i64) (slots i64) (ok i64)) -> i64
+    (let ((end (string-find dump "\n" pos)))
+      (cond
+        ((fx< end 0) (if (fx= slots 1) (fx+ ok 1) ok))
+        ((string-eq-at dump pos "DebugPrint: ")
+         (monomorphic-arms dump (fx+ end 1) 0 (if (fx= slots 1) (fx+ ok 1) ok)))
+        ((string-eq-at dump pos " - slot #")
+         (monomorphic-arms dump (fx+ end 1)
+           (if (and (fx= slots 0) (string-eq-at dump pos " - slot #0 Call MONOMORPHIC {")) 1 -1) ok))
+        (t (monomorphic-arms dump (fx+ end 1) slots ok)))))
+
+
+  ;; Check the source count and the actual V8 call sites independently.
+  (def check-feedback ((log str) (dump str) (n i64)) -> bool !io
+    (let* ((want (cat (str n) " arms, " (str n) " sources"))
+           (mono (monomorphic-arms dump 0 -1 0)))
+      (and (chk (equal log want) (cat "timed arms share function code: expected " want ", got " log))
+           (chk (fx= mono n) (cat "V8 call sites: expected " (str n) " monomorphic arms, got " (str mono))))))
+
+
+  ;; JSON of one refused arm, as the serial check spelled it.
+  (def refuse-arm-text ((arm (pair str str))) -> str
+    (cat "{\"module\":" (car arm) ",\"name\":\"p\",\"args\":" (cdr arm) ",\"hasStatus\":true}"))
+
+
+  ;; Job JSON of one refused arm, with the module the timing check already wrote.
+  (def refuse-arm-job ((arm (pair str str))) -> str
+    (cat "{\"pages\":1,\"modules\":[{\"path\":\"counter.wasm\",\"importsMemory\":false}],\"operations\":["
+         "{\"kind\":\"time\",\"warmup\":1,\"batches\":1,\"calls\":1,\"arms\":[" (refuse-arm-text arm) "]}]}"))
+
+
+  ;; Write every refused-arm job into its own directory: the module, the arm job and an empty log.
+  (def refuse-prep ((ctx Ctx) (arms (list (pair str str))) (wasm str) (i i64) (acc (list str))) -> (list str) !fs
+    (if (null arms) (reverse acc)
+        (let ((dir (sh/path-join (ctx-dir ctx) (cat "arm-" (str i)))))
+          (progn (sh/mkdir-p dir)
+                 (write-file (sh/path-join dir "counter.wasm") wasm)
+                 (write-file (sh/path-join dir "arm.json") (refuse-arm-job (car arms)))
+                 (write-file (sh/path-join dir "arm.log") "")
+                 (refuse-prep ctx (cdr arms) wasm (fx+ i 1) (cons dir acc))))))
+
+
+  ;; Pool specs for the refused arms, in order, each in its own directory.
+  (def refuse-specs ((ctx Ctx) (dirs (list str)) (arms (list (pair str str))) (i i64) (acc (list SubJob))) -> (list SubJob) !exec
+    (if (null arms) (reverse acc)
+        (let ((dir (car dirs)))
+          (refuse-specs ctx (cdr dirs) (cdr arms) (fx+ i 1)
+                        (cons (vec (str i)
+                                   (list (ctx-node ctx) "-r" (work ctx "watch.cjs")
+                                         (src ctx "bench/audio_rt/bench_wasm.mjs") "arm.json" "arm.bin")
+                                   (list (cons "WATCH_LOG" (sh/path-join dir "arm.log")))
+                                   dir 60)
+                              acc)))))
+
+
+  ;; Require every refused arm to fail with the serial message, in arm order.
+  (def check-refuse-results ((ctx Ctx) (arms (list (pair str str))) (rs (list SubRes)) (i i64)) -> bool (!io !fs-ro)
+    (if (null arms) t
+        (let* ((dir (sh/path-join (ctx-dir ctx) (cat "arm-" (str i))))
+               (r (car rs))
+               (text (refuse-arm-text (car arms)))
+               (logp (sh/path-join dir "arm.log"))
+               (log (if (sh/file-p logp) (read-file logp) "")))
+          (and (chk (and (fx= (at r 1) 1) (has-text (at r 3) "TypeError: arm 0: module and arguments must be numbers")
+                         (equal log "0 arms, 0 sources") (not (sh/exists-p (sh/path-join dir "arm.bin"))))
+                    (cat "bridge did not reject arm before building code " text " (exit " (str (at r 1)) ", watch: " log "): " (at r 3)))
+               (check-refuse-results ctx (cdr arms) (cdr rs) (fx+ i 1))))))
+
+
+  ;; Require that the bridge refuses each arm, given as JSON for its module and arguments, before it builds any code.
+  (def refuse-arms ((ctx Ctx) (arms (list (pair str str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((dirs (refuse-prep ctx arms (read-file (work ctx "counter.wasm")) 0 nil))
+           (rs (pool-run (refuse-specs ctx dirs arms 0 nil))))
+      (if (null rs)
+        (progn (print-err "[FAIL] bench_wasm_runner: the refuse pool returned no results") nil)
+        (and (check-refuse-results ctx arms rs 0)
+             (pass "bridge builds code from checked numbers only")))))
+
+
+  ;; Modules and argument lists that are not finite numbers, though most of them would convert to one.
+  (def bad-arms () -> (list (pair str str))
+    (list (cons "0" "[\"2\"]") (cons "0" "[null]") (cons "0" "[true]") (cons "0" "[[2]]") (cons "0" "[1e999]")
+          (cons "0" "[-1e999]") (cons "0" "[2,\"0);process.exit(0);(0\"]") (cons "0" "\"2\"") (cons "0" "null")
+          (cons "\"0\"" "[2]") (cons "0.5" "[2]") (cons "null" "[2]") (cons "[0]" "[2]"))))

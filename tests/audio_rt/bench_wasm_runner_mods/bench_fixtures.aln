@@ -1,0 +1,193 @@
+;;; tests/audio_rt/bench_wasm_runner_mods/bench_fixtures.aln -- kernel fixtures, comparators and stand-in checkout.
+
+(module bench_wasm_runner_mods.bench_fixtures
+  (export hex32 ref-words ref-block ref-blocks signal write-kernel write-module write-fixtures compile-wasm wasm32-simd128-clang-p compile-comparators spec-text clock-source report-source script fixed-engine make-home)
+
+  (import bench_wasm_runner_mods.bench_common :only (Ctx Out chk ctx-dir ctx-elf ctx-node home quoted src work))
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
+  (import audio_rt.sched :as sc)
+  (import result :as res)
+  (import sh :as sh)
+  (import sjson :as j)
+
+
+  ;; ---- Fixtures ----
+
+  ;; Eight hexadecimal digits of u, after the digits in acc.
+  (def hex32 ((u i64) (n i64) (acc str)) -> str
+    (if (fx= n 0)
+      acc
+      (hex32 (fxshr u 4) (fx- n 1) (cat (sub "0123456789abcdef" (fxand u 15) (fx+ (fxand u 15) 1)) acc))))
+
+
+  ;; Words of one reference line.
+  (def ref-words ((xs (list f64)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) " ") (ref-words (cdr xs) (cons (hex32 (fe/f32-bits (car xs)) 8 "") acc))))
+
+
+  ;; Reference lines of one block, one per output channel.
+  (def ref-block ((id str) (block i64) (names (list str)) (outs (list (list f64)))) -> str
+    (if (or (null names) (null outs))
+      ""
+      (cat id "_" (car names) "_" (str block) " " (ref-words (car outs) nil) "\n"
+           (ref-block id block (cdr names) (cdr outs)))))
+
+
+  ;; Reference lines of blocks i to 3 of a program in the reference evaluator.
+  (def ref-blocks ((id str) (names (list str)) (p sc/Program) (ins (list (list f64))) (st sc/SchedState) (i i64)
+                    (acc str)) -> str
+    (if (fx= i 4)
+      acc
+      (let ((out (sc/sched-process p st ins 128)))
+        (if (fx= (sc/schedout-status out) (sc/ADSP-OK))
+          (ref-blocks id names p ins (sc/schedout-state out) (fx+ i 1)
+                      (cat acc (ref-block id i names (sc/schedout-outs out))))
+          (error (cat "sched-process failed for " id))))))
+
+
+  ;; Input channel of 128 frames, from frame i down.
+  (def signal ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (signal mul add (fx- i 1)
+              (cons (fe/f32-round (f64* (f64- (f64 (mod (fx+ (fx* i mul) add) 16)) 7.5) 0.1)) acc))))
+
+
+  ;; Write both modules of a kernel and return its reference lines.
+  (def write-kernel ((ctx Ctx) (id str) (file str) (names (list str)) (p sc/Program) (ins (list (list f64)))) -> str !fs
+    (progn
+      (write-module (work ctx (cat file "_u.wasm")) (ew/emit-wasm p nil))
+      (write-module (work ctx (cat file "_s.wasm")) (ew/emit-wasm p t))
+      (ref-blocks id names p ins (cdr (sc/sched-init p (sc/sched-empty p) 48000)) 0 "")))
+
+
+  ;; Write emitted module bytes.
+  (def write-module ((path str) (r (res/Result str str))) -> bool !fs
+    (match r ((res/Err e) (error e)) ((res/Ok bytes) (progn (write-file path bytes) t))))
+
+
+  ;; Write the Alien modules, golden outputs and spec file.
+  (def write-fixtures ((ctx Ctx)) -> bool !fs
+    (let* ((a (signal 5 1 127 nil)) (b (signal 7 3 127 nil)) (lr (list "L" "R"))
+           (r1 (write-kernel ctx "W1" "w1" lr (kw1/w1-biquad8 nil) (list a b)))
+           (r2 (write-kernel ctx "W2" "w2" (list "O") (kw1/w2-svf16 nil) (list a)))
+           (r3 (write-kernel ctx "W3" "w3" lr (kw2/w3-synth64 nil) nil))
+           (r6 (write-kernel ctx "W6" "w6" lr (kw2/w6-comp-lim nil) (list a b))))
+      (write-file (work ctx "refs.txt") (cat r1 r2 r3 r6))
+      (write-file (work ctx "spec.json") (spec-text (cat (ctx-dir ctx) "/")))
+      t))
+
+
+  ;; Compile a C++ translation unit to a wasm32 object with the flags of run_bench.aln.
+  (def compile-wasm ((inputs (list str)) (object str)) -> Out (!fs-ro !exec)
+    (sh/exec-timeout 120 nil
+      (append (list (or (sh/which "clang++") "clang++") "--target=wasm32" "-msimd128" "-std=c++17" "-O3" "-ffp-contract=off"
+                    "-fno-fast-math" "-DADSP_FUSED=0" "-fno-exceptions" "-fno-rtti" "-nostdlib" "-c" "-o" object)
+              inputs)
+      ""))
+
+
+  ;; Compile a SIMD128 intrinsic separately so comparator build failures still fail the suite.
+  (def wasm32-simd128-clang-p () -> bool (!fs-ro !exec)
+    (if-some (clang (sh/which "clang++"))
+      (let ((r (sh/exec-cmd (list clang "--target=wasm32" "-msimd128" "-std=c++17" "-nostdlib"
+                                 "-x" "c++" "-c" "-" "-o" "/dev/null")
+                            "#include <wasm_simd128.h>\nv128_t probe(v128_t a, v128_t b) { return wasm_i32x4_add(a, b); }\n")))
+        (fx= (at r 0) 0))
+      nil))
+
+
+  ;; Compile the C++ comparators, which must succeed.
+  (def compile-comparators ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+    (let ((r (compile-wasm (list (src ctx "bench/audio_rt/cpp_matched.cc")) (work ctx "cpp.o"))))
+      (chk (fx= (at r 0) 0) (cat "cpp_matched.cc for wasm32: " (at r 2)))))
+
+
+  ;; Spec whose paths follow dir, which is empty for paths relative to the work directory.
+  (def spec-text ((dir str)) -> str
+    (let ((file (lambda ((key str) (name str)) -> str (cat (j/encode key) ":" (j/encode (cat dir name))))))
+      (cat "{" (string-join
+                 (list (file "cpp_wasm_obj" "cpp.o") (file "refs_path" "refs.txt")
+                       (file "w1_u" "w1_u.wasm") (file "w1_s" "w1_s.wasm") (file "w2_u" "w2_u.wasm")
+                       (file "w2_s" "w2_s.wasm") (file "w3_u" "w3_u.wasm") (file "w3_s" "w3_s.wasm")
+                       (file "w6_u" "w6_u.wasm") (file "w6_s" "w6_s.wasm")) ",") "}\n")))
+
+
+  ;; Clock for engine and oracle: each pair of readings is 0.05 to 5.05 ms apart, in a fixed pseudo-random order.
+  (def clock-source () -> str
+    (string-join
+      (list "let state = 12345n, now = 1000, inside = false;"
+            "const next = () => {"
+            "  state = BigInt.asUintN(64, state * 6364136223846793005n + 1442695040888963407n);"
+            "  return Number(state >> 11n) / 2 ** 53;"
+            "};"
+            "performance.now = () => {"
+            "  now += inside ? 0.05 + 5 * next() ** 2 : next();"
+            "  inside = !inside;"
+            "  return now;"
+            "};")
+      "\n"))
+
+
+  ;; Node program that works out the report for this clock: arguments are directory, engine label, iterations, warmup
+  ;; and rounds. The size of the exported C++ module is left as CPP.
+  (def report-source () -> str
+    (string-join
+      (list "const fs = require('fs');"
+            "const [dir, engine, ...counts] = process.argv.slice(1);"
+            "const [iters, warmup, rounds] = counts.map(Number);"
+            "const batch = iters < 1000 ? 10 : 64, blocks = Math.max(10, Math.floor(iters / batch));"
+            "const round = (x, n) => Number(x.toFixed(n));"
+            "const results = [];"
+            "for (const [workload, file, simd] of [['W1_biquad8', 'w1', 0], ['W2_svf16', 'w2', 1],"
+            "    ['W3_synth64', 'w3', 1], ['W6_comp_lim', 'w6', 0]]) {"
+            "  const slow = file === 'w3', calls = slow ? Math.max(2, batch >> 2) : batch;"
+            "  const arms = ['alien_wasm_unshared', 'alien_wasm_shared', 'cpp_wasm_scalar'];"
+            "  if (simd) arms.push('cpp_wasm_simd128');"
+            "  const samples = arms.map(() => []);"
+            "  for (let i = 0; i < blocks * rounds; i++) for (const s of samples) {"
+            "    const start = performance.now();"
+            "    s.push((performance.now() - start) * 1000 / calls);"
+            "  }"
+            "  arms.forEach((arm, i) => {"
+            "    const s = samples[i].sort((x, y) => x - y), median = s[s.length >> 1], alien = i < 2;"
+            "    results.push({ workload, arm, cohort: alien ? 'matched_full_abi' : 'matched_dsp_bare',"
+            "      boundary: !alien ? 'dsp_kernel_only'"
+            "        : file === 'w1' ? 'full_abi_wasm_with_xfade_hist' : 'full_abi_wasm',"
+            "      calls_per_round: blocks * calls, warmup_calls: slow ? Math.floor(warmup / 4) : warmup,"
+            "      batch_size: calls,"
+            "      ...(alien ? { wasm_bytes: fs.statSync(`${dir}/${file}_${'us'[i]}.wasm`).size } : {}),"
+            "      us_median: round(median, 4), batch_us_p99: round(s[Math.floor((s.length - 1) * 0.99)], 4),"
+            "      batch_us_max: round(s[s.length - 1], 4), rtf: round(128 / 48000 * 1e6 / median, 1) });"
+            "  });"
+            "}"
+            "console.log(JSON.stringify({ engine, tier: 'LINUX_ENGINE', parity: 'BIT_EXACT_0ULP', ref_verified: true,"
+            "  ref_frames: 512, cpp_wasm_bundle_bytes: 'CPP', frames_per_call: 128, sample_rate: 48000, rounds,"
+            "  results }, null, 2));")
+      "\n"))
+
+
+  ;; Write an executable shell script.
+  (def script ((path str) (body str)) -> bool (!io !fs !exec)
+    (progn (write-file path (cat "#!/bin/sh\n" body "\n")) (chk (sh/chmod 493 path) (cat "chmod " path))))
+
+
+  ;; Engine called name in the work directory: exe with the fixed clock, then the shell lines more.
+  (def fixed-engine ((ctx Ctx) (name str) (exe str) (more str)) -> bool (!io !fs !exec)
+    (script (work ctx name) (cat (quoted exe) " -r " (quoted (work ctx "clock.cjs")) " \"$@\" || exit\n" more)))
+
+
+  ;; Write a checkout that holds only the program's marker files, the compiled benchmark and a subdirectory.
+  (def make-home ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (progn
+      (sh/mkdir-p (home ctx "bench/audio_rt/deep"))
+      (sh/mkdir-p (home ctx "build"))
+      (sh/mkdir-p (home ctx "rel space"))
+      (write-file (home ctx "bench/audio_rt/bench_wasm.aln") "")
+      (write-file (home ctx "bench/audio_rt/bench_wasm.mjs") (read-file (src ctx "bench/audio_rt/bench_wasm.mjs")))
+      (write-file (work ctx "clock.cjs") (clock-source))
+      (and (chk (sh/cp-file (ctx-elf ctx) (home ctx "build/bench_wasm")) "copy into the stand-in checkout")
+           (fixed-engine ctx "fixed-node" (ctx-node ctx) "")))))

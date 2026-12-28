@@ -1,0 +1,100 @@
+;;; tests/audio_rt/native_shim_mods/shim_duplex.aln -- duplex initialisation and malformed FIFO helpers.
+
+(module native_shim_mods.shim_duplex
+  (export b-dup-ca-init b-dup-ca-cb b-dup-ca-info b-dup-acct-disc b-dup-aa-init b-dup-val0 b-dup-mut-f count-bad-fifo-rej)
+
+  (import native_shim_mods.shim_common :only (b-gate-op))
+  (import driver_common :only (memory-api with-scratch write-fields! ca-buffer! ca-buffer-list!))
+  (memory-api c-calloc c-free)
+  (extern-c c-ca-dup-render "adsp_ca_duplex_render_callback"
+            ((c c-ptr) (fl c-ptr) (ts c-ptr) (nf u32) (out c-ptr)) -> i32)
+  (extern-c c-fifo-init "adsp_fifo_init" ((f c-ptr) (b c-ptr) (cap u32) (ch u32)) -> i32)
+  (extern-c c-ca-dup-init "adsp_ca_duplex_ctx_init"
+            ((c c-ptr) (vt c-ptr) (sl c-ptr) (sr u32) (hm u32) (cc u32) (fc u32) (sc u32) (nc u32)
+             (pull c-ptr) (pu c-ptr) (ff c-ptr) (sf c-ptr) (st c-ptr) (ds c-ptr)) -> i32)
+  (extern-c c-aa-dup-init "adsp_aa_duplex_ctx_init"
+            ((c c-ptr) (vt c-ptr) (sl c-ptr) (sr u32) (hm u32) (cc u32) (fc u32) (spk u32) (snd u32) (ins c-ptr) (ops c-ptr)
+             (icap u32) (lw u32) (hw u32) (cf c-ptr) (ff c-ptr) (sf c-ptr) (st c-ptr) (ac c-ptr)) -> i32)
+  (extern-c b-vt "ns_vt" ((k i32)) -> c-ptr)
+  (extern-c b-fn "ns_fn" ((k i32)) -> c-ptr)
+
+
+  ;; Initialize CoreAudio duplex context directly from Pure Alien.
+  (def b-dup-ca-init ((c int) (sl int) (sr i64) (ff int) (sf int) (ds int) (og i64)) -> i64 !ffi
+    (let ((rc (c-ca-dup-init c (b-vt 7) sl sr 64 1 1 1 1 (b-fn 0) (ffi-null-ptr) ff sf (ffi-null-ptr) ds)))
+      (if (and (fx= rc 0) (not (fx= og 0))) (b-gate-op c 1) nil)
+      rc))
+
+
+  ;; Invoke `adsp_ca_duplex_render_callback` directly from Pure Alien.
+  (def b-dup-ca-cb ((c int) (ts f64) (out int)) -> i64 !ffi
+    (with-scratch (b (c-calloc 1 64)) c-free -1
+      (ca-buffer! b out 256)
+      (ca-buffer-list! (+ b 16) b 1)
+      (ffi-write-f64 b 32 ts) (ffi-write-i32 b 40 1)
+      (c-ca-dup-render c (+ b 48) (+ b 32) 64 (+ b 16))))
+
+
+  ;; Read CoreAudio duplex ts_baseline_valid@292, last_frame0_valid@296 (u32) and dstats ts_disc@24 into o3[0..2].
+  (def b-dup-ca-info ((c int) (ds int) (o3 int)) -> i64 !ffi
+    (write-fields! ffi-write-u64 o3 (0 (ffi-read-u32 c 292)) (8 (ffi-read-u32 c 296))
+      (16 (ffi-read-u64 ds 24)))
+    0)
+
+
+  ;; `adsp_aa_duplex_account.discarded_resync_frames` (u64 @56).
+  (def b-dup-acct-disc ((a int)) -> int !ffi (ffi-read-u64 a 56))
+
+
+  ;; Direct 19-arg `adsp_aa_duplex_ctx_init` over vtable 7 with mock input ops `{mi, read, xrun, NULL}` (copied by
+  ;; init), opening the gate on success when `og` != 0.
+  (def b-dup-aa-init ((c int) (sl int) (sr i64) (mi int) (lw i64) (hw i64) (cf int) (ff int) (sf int) (ac int) (og i64))
+    -> i64 !ffi
+    (let ((ops (c-calloc 1 32)))
+      (if (= ops 0)
+        -1
+        (progn
+          (ffi-write-ptr ops 0 mi) (ffi-write-ptr ops 8 (b-fn 1)) (ffi-write-ptr ops 16 (b-fn 2))
+          (let ((rc (c-aa-dup-init c (b-vt 7) sl sr 64 1 1 1 1 (ffi-null-ptr) ops 128 lw hw cf ff sf (ffi-null-ptr) ac)))
+            (c-free ops)
+            (if (and (fx= rc 0) (not (fx= og 0))) (b-gate-op c 1) 0)
+            rc)))))
+
+
+  ;; Read `dup_spy_slab.last_val0` at offset 0.
+  (def b-dup-val0 ((s int)) -> f64 !ffi
+    (ffi-read-f32 s 0))
+
+
+  ;; Mutate an SPSC FIFO into malformed test variant `k` directly in Pure Alien.
+  (def b-dup-mut-f ((f int) (bk int) (k i64)) -> i64 !ffi
+    (c-fifo-init f bk 512 1)
+    (cond
+      ((fx= k 0) (ffi-write-ptr f 0 (ffi-null-ptr)))
+      ((fx= k 1) (progn (ffi-write-i32 f 8 1) (ffi-write-i32 f 16 0)))
+      ((fx= k 2) (progn (ffi-write-i32 f 8 0) (ffi-write-i32 f 16 -1)))
+      ((fx= k 3) (progn (ffi-write-i32 f 8 6) (ffi-write-i32 f 16 5)))
+      ((fx= k 4) (ffi-write-i32 f 16 1023))
+      ((fx= k 5) (ffi-write-i32 f 12 2))
+      ((fx= k 6) (ffi-write-i32 f 128 1000))
+      ((fx= k 7) (progn (ffi-write-i32 f 256 10) (ffi-write-i32 f 128 5)))
+      ((fx= k 8) (ffi-write-i32 f 128 513))
+      ((fx= k 9) (ffi-write-i32 f 128 512))
+      ((fx= k 10) (progn (ffi-write-i32 f 256 -2) (ffi-write-i32 f 128 2)))
+      (t (progn (ffi-memset f 0 384) (ffi-write-i32 f 12 1))))
+    0)
+
+
+  ;; Loop 9 malformed FIFO terms across all 5 AA/CA slots (45 rejections).
+  (def count-bad-fifo-rej ((i i64) (acc i64) (aa int) (ca int) (sl int) (mi int)
+                             (cap int) (far int) (snd int) (bf int) (bx int)) -> i64 !ffi
+    (if (fx>= i 9)
+      acc
+      (let ((nilp (ffi-null-ptr)))
+        (b-dup-mut-f bf bx i)
+        (let ((d (fx+ (fx+ (if (fx= (b-dup-aa-init aa sl 48000 mi 0 0 bf far snd nilp 0) -1) 1 0)
+                           (if (fx= (b-dup-aa-init aa sl 48000 mi 0 0 cap bf snd nilp 0) -1) 1 0))
+                      (fx+ (if (fx= (b-dup-aa-init aa sl 48000 mi 0 0 cap far bf nilp 0) -1) 1 0)
+                           (fx+ (if (fx= (b-dup-ca-init ca sl 48000 bf snd nilp 0) -1) 1 0)
+                                (if (fx= (b-dup-ca-init ca sl 48000 far bf nilp 0) -1) 1 0))))))
+          (count-bad-fifo-rej (fx+ i 1) (fx+ acc d) aa ca sl mi cap far snd bf bx))))))

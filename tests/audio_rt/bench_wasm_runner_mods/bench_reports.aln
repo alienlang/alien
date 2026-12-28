@@ -1,0 +1,186 @@
+;;; tests/audio_rt/bench_wasm_runner_mods/bench_reports.aln -- report parity, starts and engine-use checks.
+
+(module bench_wasm_runner_mods.bench_reports
+  (export bench-args digits-end without-cpp-size calculated expected quiet-p expect-report counts-wants counts-specs check-counts-results check-counts count-sets version-of check-reports check-outside alien-run-spec starts-specs check-starts check-engine-use)
+
+  (import bench_wasm_runner_mods.bench_bridge :only (check-feedback feedback-flags))
+  (import bench_wasm_runner_mods.bench_common :only (Ctx Out SubJob SubRes base-env chk ctx-dir ctx-elf ctx-home ctx-node has-text home out-of pass pool-run quoted run run-spec src work))
+  (import bench_wasm_runner_mods.bench_fixtures :only (fixed-engine report-source script))
+  (import sh :as sh)
+
+
+  ;; Arguments for the engine called name with the given counts.
+  (def bench-args ((ctx Ctx) (name str) (counts (list str))) -> (list str)
+    (append (list "--engine" (work ctx name) (work ctx "spec.json")) counts))
+
+
+  ;; Digits of text from pos.
+  (def digits-end ((text str) (pos i64)) -> i64
+    (if (and (fx>= (byte text pos) 48) (fx<= (byte text pos) 57)) (digits-end text (fx+ pos 1)) pos))
+
+
+  ;; Report text with the size of the exported C++ module replaced by "CPP". Only the engine can judge that module.
+  (def without-cpp-size ((text str)) -> str
+    (let* ((key "\"cpp_wasm_bundle_bytes\": ") (from (fx+ (string-find text key 0) (len key))))
+      (if (has-text text key) (cat (sub text 0 from) "\"CPP\"" (sub text (digits-end text from) (len text))) text)))
+
+
+  ;; Report that the independent calculation gives for a clock and the modules in dir.
+  (def calculated ((ctx Ctx) (clock str) (dir str) (engine str) (counts (list str))) -> str (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 120 nil
+               (append (list (ctx-node ctx) "-r" (work ctx clock) "-e" (report-source) dir engine) counts) "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "report oracle: " (at r 2))))))
+
+
+  ;; Report that the independent calculation gives for the fixed clock.
+  (def expected ((ctx Ctx) (engine str) (counts (list str))) -> str (!io !fs-ro !exec)
+    (calculated ctx "clock.cjs" (ctx-dir ctx) engine counts))
+
+
+  ;; True when a passing run was silent on stderr, apart from the shell's warning about a locale the host lacks.
+  (def quiet-p ((err str)) -> bool (or (equal err "") (has-text err "setlocale: LC_ALL: cannot change locale")))
+
+
+  ;; Require a passing run that printed want and nothing else.
+  (def expect-report ((label str) (r Out) (want str)) -> bool !io
+    (and (chk (and (fx= (at r 0) 0) (quiet-p (at r 2))) (cat label ": exit " (str (at r 0)) ": " (at r 2)))
+         (chk (equal (without-cpp-size (at r 1)) want) (cat label ": report differs, got\n" (at r 1) "want\n" want))))
+
+
+  ;; Independent reports for several counts, in set order.
+  (def counts-wants ((ctx Ctx) (label str) (sets (list (list str)))) -> (list str) (!io !fs-ro !exec)
+    (if (null sets) nil (cons (expected ctx label (car sets)) (counts-wants ctx label (cdr sets)))))
+
+
+  ;; Pool specs for one bench run per count set, ids in order.
+  (def counts-specs ((ctx Ctx) (engine str) (sets (list (list str))) (i i64) (acc (list SubJob))) -> (list SubJob) !exec
+    (if (null sets) (reverse acc)
+        (counts-specs ctx engine (cdr sets) (fx+ i 1)
+                      (cons (run-spec ctx "/" nil (bench-args ctx engine (car sets)) (str i)) acc))))
+
+
+  ;; Require every pooled report to equal its independent calculation.
+  (def check-counts-results ((label str) (sets (list (list str))) (wants (list str)) (rs (list SubRes))) -> bool (!io !fs-ro !exec)
+    (if (null sets) t
+        (and (expect-report (cat label " " (string-join (car sets) " "))
+                            (out-of (car rs)) (car wants))
+             (check-counts-results label (cdr sets) (cdr wants) (cdr rs)))))
+
+
+  ;; Reports for several counts, below and above the batch switch at 1000 iterations.
+  (def check-counts ((ctx Ctx) (engine str) (label str) (sets (list (list str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (if (null sets) t
+        (let* ((wants (counts-wants ctx label sets))
+               (rs (pool-run (counts-specs ctx engine sets 0 nil))))
+          (if (null rs)
+            (progn (print-err "[FAIL] bench_wasm_runner: the report pool returned no results") nil)
+            (check-counts-results label sets wants rs)))))
+
+
+  ;; Counts to try.
+  (def count-sets () -> (list (list str))
+    (list (list "1000" "20" "3") (list "999" "7" "2") (list "100" "0" "1") (list "1055" "3" "2")))
+
+
+  ;; Output of a version command without its line break and leading "v".
+  (def version-of ((exe str)) -> str (!fs-ro !exec)
+    (let* ((r (sh/exec-timeout 60 nil (list exe "--version") "")) (text (at r 1)) (end (fx- (len text) 1)))
+      (if (string-eq-at text 0 "v") (sub text 1 end) (sub text 0 end))))
+
+
+  ;; Reports on Node, and on Bun when present.
+  (def check-reports ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (and (check-counts ctx "fixed-node" (cat "node-v" (version-of (ctx-node ctx))) (count-sets))
+         (pass "reports on Node match the independent calculation")
+         (let ((bun (sh/which "bun")))
+           (if (null bun)
+             (progn (print "[SKIP] bench_wasm_runner: bun not found") t)
+             (and (fixed-engine ctx "fixed-bun" bun "")
+                  (check-counts ctx "fixed-bun" (cat "bun-" (version-of bun)) (count-sets))
+                  (pass "reports on Bun match the independent calculation"))))))
+
+
+  ;; A copy outside of any checkout says so, unless a script path names the checkout. It goes to the work directory, or
+  ;; to /tmp when TMPDIR is inside a checkout.
+  (def check-outside ((ctx Ctx) (args (list str)) (want str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((real (or (sh/realpath-existing (ctx-dir ctx)) (ctx-dir ctx)))
+           (parent (if (null (climb real)) real "/tmp"))
+           (copy (or (sh/mktemp-file parent "alien-bench-wasm") (error (cat "mktemp failed in " parent))))
+           (copied (sh/cp-file (ctx-elf ctx) copy))
+           (script (home ctx "bench/audio_rt/bench_wasm.aln"))
+           (lost (run ctx copy "/" nil args))
+           (named (run ctx copy "/" (list (cons "ALIEN_SCRIPT_PATH" script)) args)))
+      (sys-unlink copy)
+      (and (chk copied "copy out of the checkout")
+           (chk (and (fx= (at lost 0) 1) (has-text (at lost 2) "no Alien checkout")) "ran without a checkout")
+           (expect-report "script path" named want))))
+
+
+  ;; The alien-run start, whose argv is the ../build/alien-run of the serial check.
+  (def alien-run-spec ((ctx Ctx) (args (list str))) -> SubJob !exec
+    (vec "alien-run"
+         (append (list "../build/alien-run" "--no-cache" "--lib-dir" "../lib"
+                              "audio_rt/bench_wasm.aln") args)
+         (base-env ctx) (src ctx "bench") 120))
+
+
+  ;; The six directory and locale starts, in the serial order, with the alien-run start last.
+  (def starts-specs ((ctx Ctx) (args (list str)) (counts (list str))) -> (list SubJob) !exec
+    (list (run-spec ctx (ctx-home ctx) nil args "checkout root")
+          (run-spec ctx (home ctx "bench/audio_rt/deep")
+                    (list (cons "ALIEN_SCRIPT_PATH" "/nonexistent/other.aln") (cons "LANGUAGE" "de")
+                          (cons "LC_ALL" "en_US.UTF-8")) args "foreign script path and locale")
+          (run-spec ctx "/" (list (cons "LC_ALL" "de_DE.UTF-8")) args "German locale")
+          (run-spec ctx (home ctx "build") (list (cons "TMPDIR" "../rel space")) args "relative TMPDIR")
+          (run-spec ctx (ctx-dir ctx) nil (append (list "spec-rel.json" "--engine" "./fixed-node") counts) "relative spec")
+          (alien-run-spec ctx args)))
+
+
+  ;; The program finds the bridge from any directory, whatever locale, temporary directory and foreign script path it
+  ;; gets, and leaves nothing behind.
+  (def check-starts ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((counts (list "100" "2" "1"))
+           (args (bench-args ctx "fixed-node" counts))
+           (want (expected ctx (cat "node-v" (version-of (ctx-node ctx))) counts))
+           (rs (pool-run (starts-specs ctx args counts))))
+      (if (null rs)
+        (progn (print-err "[FAIL] bench_wasm_runner: the start pool returned no results") nil)
+        (and (expect-report "checkout root" (out-of (nth 0 rs)) want)
+             (expect-report "foreign script path and locale" (out-of (nth 1 rs)) want)
+             (expect-report "German locale" (out-of (nth 2 rs)) want)
+             (expect-report "relative TMPDIR" (out-of (nth 3 rs)) want)
+             (chk (null (sys-readdir (home ctx "rel space"))) "the benchmark left files in TMPDIR")
+             (expect-report "relative spec" (out-of (nth 4 rs)) want)
+             (check-outside ctx args want)
+             (expect-report "alien-run" (out-of (nth 5 rs)) want)
+             (pass "the benchmark starts from any directory, locale and TMPDIR")))))
+
+
+  ;; ---- Engine processes ----
+
+  ;; V8 sees one kernel per arm, engines run under the planned time limits, and what they print on stderr is passed on.
+  (def check-engine-use ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((counts (list "100" "2" "1"))
+           (want (expected ctx (cat "node-v" (version-of (ctx-node ctx))) counts))
+           (more "tr '\\0' ' ' <\"/proc/$PPID/cmdline\" >>\"$0.limits\"\necho careful >&2")
+           (_w (script (work ctx "watched")
+                       (cat "WATCH_LOG=\"$0.log\" " (quoted (ctx-node ctx)) " " (string-join (feedback-flags) " ") " -r "
+                            (quoted (work ctx "clock.cjs")) " -r " (quoted (work ctx "feedback.cjs"))
+                            " \"$@\" >\"$0.stdout\" || exit $?\nhead -n 1 \"$0.stdout\"")))
+           (_n (fixed-engine ctx "notes" (ctx-node ctx) more))
+           (rs (pool-run (list (run-spec ctx "/" nil (bench-args ctx "watched" counts) "watched")
+                               (run-spec ctx "/" nil (bench-args ctx "notes" counts) "notes"))))
+           (limits (if (null rs) "" (read-file (work ctx "notes.limits"))))
+           (watched (if (null rs) (vec 1 "" "the engine pool returned no results") (out-of (car rs))))
+           (noted (if (null rs) (vec 1 "" "the engine pool returned no results") (out-of (nth 1 rs)))))
+      (if (null rs)
+        (progn (print-err "[FAIL] bench_wasm_runner: the engine pool returned no results") nil)
+        (and (expect-report "watched engine" watched want)
+           (check-feedback (read-file (work ctx "watched.log")) (read-file (work ctx "watched.stdout")) 14)
+           (chk (and (fx= (at noted 0) 0) (equal (without-cpp-size (at noted 1)) want)
+                     (equal (at noted 2) "careful\ncareful\n"))
+                (cat "stderr of a passing engine is not passed on: " (at noted 2)))
+           (chk (and (has-text limits "timeout --foreground -k 5 -- 300 ")
+                     (has-text limits "timeout --foreground -k 5 -- 301 "))
+                (cat "wrong time limits: " limits))
+           (pass "14 arms have their own code, engines get time limits and their notes are passed on"))))))
