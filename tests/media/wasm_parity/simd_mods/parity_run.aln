@@ -1,0 +1,37 @@
+;;; tests/media/wasm_parity/simd_mods/parity_run.aln -- Native and SIMD-enabled, disabled and WASI build/run parity.
+
+(module wasm_parity.simd_mods.parity_run
+  (export run-simd-parity-check)
+  (import sh :as sh)
+  (import str :as s)
+  (import wasm_parity.transport :only (any-engine-ok? build-wasm finish-check run-on-engines))
+  (import wasm_parity.simd_mods.parity_js :only (simd-parity-js-src))
+
+  ;; Shared runner for R4 and R5 Wasm32 SIMD128 vs --wasm-no-simd vs native x86-64 -O2 parity checks.
+  (def run-simd-parity-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))
+                               (kind str) (probe-src str) (r5? bool) (pass-msg str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (sh/path-join tmp (cat kind "_simd_parity.aln")))
+           (ws (sh/path-join tmp (cat kind "_simd_parity_simd.wasm")))
+           (wn (sh/path-join tmp (cat kind "_simd_parity_nosimd.wasm")))
+           (ww (sh/path-join tmp (cat kind "_simd_parity_wasi_nosimd.wasm")))
+           (js (sh/path-join tmp (cat "run_" kind "_simd_parity.js")))
+           (_ (write-file src probe-src))
+           (_ (write-file js (simd-parity-js-src r5?)))
+           (rn (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src "--run" "main") ""))
+           (bs (build-wasm alien "wasm32-web" src ws (list "-O2" "--wasm-max-pages" "4096")))
+           (bn (build-wasm alien "wasm32-web" src wn (list "-O2" "--wasm-no-simd" "--wasm-max-pages" "4096")))
+           (bw (if r5?
+                 (build-wasm alien "wasm32-wasi" src ww (list "-O2" "--wasm-no-simd" "--wasm-max-pages" "4096"))
+                 (vec 0 "" ""))))
+      (cond
+        ((or (not (= (at rn 0) 0)) (not (= (at bs 0) 0)) (not (= (at bn 0) 0)) (not (= (at bw 0) 0)))
+         (progn (print (cat "[FAIL] " kind " wasm32 simd parity build: "
+                            (s/trim (cat (at rn 2) (cat (at bs 2) (cat (at bn 2) (at bw 2))))))) 1))
+        ((not (any-engine-ok? node-st bun-st))
+         (progn (print (cat "[SKIP] " kind " wasm32 simd parity: no node/bun runtime found")) 0))
+        (t
+         (let* ((lines (s/split-lines (s/trim (at rn 1))))
+                (want (s/trim (nth (if (fx>= (len lines) 2) (fx- (len lines) 2) 0) lines)))
+                (js-args (if r5? (list js ws wn ww want) (list js ws wn want))))
+           (finish-check (run-on-engines node-st bun-st js-args (cat kind " wasm32 simd parity ") "" nil) pass-msg))))))
+)

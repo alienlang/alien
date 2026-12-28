@@ -1,0 +1,12 @@
+;;; tests/media/wasm_parity/host_mods/camera_js_source.aln -- Assemble camera setup, guards and soak in original order.
+
+(module wasm_parity.host_mods.camera_js_source
+  (export h4-demo-js-src)
+  (import wasm_parity.host_mods.camera_js_setup :only (h4-demo-setup-js))
+  (import wasm_parity.host_mods.camera_js_guards :only (h4-demo-guards-js))
+  (import wasm_parity.host_mods.camera_js_soak :only (h4-demo-soak-js))
+
+  ;; JS harness verifying H4 Wasm32 camera demo (zero imports, OOB, composed budget, presets, 20-frame 1080p soak).
+  (def h4-demo-js-src () -> str
+    (cat (h4-demo-setup-js) (h4-demo-guards-js) (h4-demo-soak-js)))
+)

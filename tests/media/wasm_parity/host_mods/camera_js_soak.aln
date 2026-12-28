@@ -1,0 +1,29 @@
+;;; tests/media/wasm_parity/host_mods/camera_js_soak.aln -- Camera 1080p soak, exact digest, cleanup and success reporting.
+
+(module wasm_parity.host_mods.camera_js_soak
+  (export h4-demo-soak-js)
+
+  ;; Emits the soak segment in the original JavaScript order.
+  (def h4-demo-soak-js () -> str
+    (cat
+      "  // 6) 20-frame 1080p -> 720p G5 preset=5 soak under --wasm-max-pages 4096 + bit-exact digest check\n"
+      "  const y1080 = 1920 * 1080, uv1080 = 1920 * 540, dst720 = 1280 * 720 * 4;\n"
+      "  const pY = alloc(y1080), pUV = alloc(uv1080), pD = alloc(dst720);\n"
+      "  const yArr = new Uint8Array(mem.buffer, pY, y1080);\n"
+      "  const uvArr = new Uint8Array(mem.buffer, pUV, uv1080);\n"
+      "  for (let i = 0; i < y1080; i++) yArr[i] = (i * 13 + 7) & 255;\n"
+      "  for (let i = 0; i < uv1080; i++) uvArr[i] = (i * 7 + 19) & 255;\n"
+      "  let dig = '';\n"
+      "  for (let f = 0; f < soakFrames; f++) {\n"
+      "    const rc = Number(ex.media_wasm_process_nv21_rgba(pY, 1920n, pUV, 1920n, 1920n, 1080n, 5n, 0n, pD, BigInt(dst720), 1280n, 720n));\n"
+      "    if (rc !== dst720) { console.error('soak frame failed:', f, rc); process.exit(1); }\n"
+      "    const pages = mem.buffer.byteLength / 65536;\n"
+      "    if (pages > 4096) { console.error('soak exceeded 4096 pages:', pages); process.exit(1); }\n"
+      "    if (f === 0) dig = crypto.createHash('sha256').update(new Uint8Array(mem.buffer, pD, dst720)).digest('hex');\n"
+      "  }\n"
+      "  if (g5WantHex !== 'SKIP' && dig !== g5WantHex) { console.error('H4 1080p G5 digest mismatch:', dig, g5WantHex); process.exit(1); }\n"
+      "  free(pY, y1080); free(pUV, uv1080); free(pD, dst720);\n"
+      "  free(yPtr, 16); free(uvPtr, 8); free(dstPtr, 64); free(errPtr, 256);\n"
+      "  console.log('H4_DEMO_OK bytes=' + bytes.length + ' pages=' + (mem.buffer.byteLength / 65536) + ' sha256=' + dig);\n"
+      "})().catch(e => { console.error(e); process.exit(1); });\n"))
+)
