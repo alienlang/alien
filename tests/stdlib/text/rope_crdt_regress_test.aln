@@ -1684,6 +1684,98 @@
              (equal (rga/rga-text v4) (cat (cat (rga/rga-text bigbase) "W") "0123456789abcdefghij"))
              (fx= (rga/rga-clock v4) (fx+ l0 23)))))))
 
+;; Clock of the listed (replica . seq) pairs.
+(def- clock-of ((es (list (pair i64 i64)))) -> cr/VClock
+  (match (cr/vc-from-entries es) ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Insert ops expected when replica rid's paste of n copies of u is cut into runs of k from seq s on.
+(def- cut-runs ((rid i64) (l0 i64) (u str) (n i64) (k i64) (s i64) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (fx> s n) (reverse acc)
+    (let ((m (if (fx> k (fx- n (fx- s 1))) (fx- n (fx- s 1)) k)))
+      (cut-runs rid l0 u n k (fx+ s m)
+        (cons (rga/RgaIns rid s (fx+ l0 s) (if (fx= s 1) 0 (pid rid (fx- s 1))) (th/rep u m)) acc)))))
+
+;; One paste of n copies of u by replica rid after stamp l0, spanning many blocks.
+(def- pasted ((rid i64) (l0 i64) (u str) (n i64)) -> rga/RgaText
+  (okd (rga/rga-apply-op (doc 9) (rga/RgaIns rid 1 (fx+ l0 1) 0 (th/rep u n)))))
+
+;; True when histories of one paste are cut and skipped exactly for full, partial, capped and covering clocks.
+(def- walk-ok-p ((rid i64) (l0 i64)) -> bool
+  (let* ((n 3500) (d (pasted rid l0 "é" n)))
+    (and (equal (rga/rga-ops d) (cut-runs rid l0 "é" n n 1 nil))
+         (equal (rga/rga-diff-since-with d (cr/vc-empty) 2000) (cut-runs rid l0 "é" n 1000 1 nil))
+         (equal (rga/rga-diff-since-with d (cr/vc-empty) 5) (cut-runs rid l0 "é" n 2 1 nil))
+         (equal (rga/rga-diff-since-with d (clock-of (list (cons rid 1499))) 2000) (cut-runs rid l0 "é" n 1000 1500 nil))
+         (equal (rga/rga-diff-since-with d (clock-of (list (cons rid 3499))) 0) (cut-runs rid l0 "é" n 1 3500 nil))
+         (null (rga/rga-diff-since d (clock-of (list (cons rid 68719476735)))))
+         (equal (rga/rga-diff-since d (clock-of (list (cons (fxxor rid 1) 68719476735)))) (cut-runs rid l0 "é" n n 1 nil)))))
+
+;; a after absorbing the state of b.
+(def- merged ((a rga/RgaText) (b rga/RgaText)) -> rga/RgaText
+  (okd (rga/rga-merge a b)))
+
+;; n edits by d's replica from generator x: three inserts to one delete, some appended so that runs stay open.
+(def- walk-edits ((d rga/RgaText) (x i64) (n i64)) -> rga/RgaText
+  (if (fx= n 0) d
+    (let* ((x1 (fxmod (fx+ (fx* x 48271) 11) 2147483647)) (ln (rga/rga-len d)) (p (fxmod (fxshr x1 5) (fx+ ln 1))))
+      (walk-edits
+        (if (and (fx= (fxand x1 3) 0) (fx> ln p))
+          (match (rga/rga-delete d p 1) ((r/Ok q) (car q)) ((r/Err e) (error e)))
+          (ins d (if (fx= (fxand x1 7) 1) ln p) (case (fxmod x1 5) (0 "a") (1 "é") (2 "bc") (3 "😀z") (t "xyz"))))
+        x1 (fx- n 1)))))
+
+;; Folds ops into a checksum of every field, or -1 when they are not strictly ascending by (Lamport, replica, seq).
+(def- walk-sum ((ops (list rga/RgaOp)) (l0 i64) (r0 i64) (s0 i64) (h i64)) -> i64
+  (if (null ops) h
+    (let* ((op (car ops)) (rid (rga/rga-op-replica op)) (s (rga/rga-op-seq op)) (l (rga/rga-op-lamport op)))
+      (if (or (fx< l l0) (and (fx= l l0) (or (fx< rid r0) (and (fx= rid r0) (fx<= s s0))))) -1
+        (let ((txt (match op ((rga/RgaIns _r _s _l o t0) (cat (str o) "i" t0)) ((rga/RgaDel _r _s _l x) (cat (str x) "d")))))
+          (walk-sum (cdr ops) l rid s (crc32-ieee-str h (cat (str rid) "," (str s) "," (str l) "," txt) 0
+                                        (len (cat (str rid) "," (str s) "," (str l) "," txt)))))))))
+
+;; True when two 3-byte characters stay in one op at a limit of 6 bytes and split into two ops at 5.
+(def- cut3-ok-p ((rid i64) (l0 i64)) -> bool
+  (let ((d (pasted rid l0 "€" 2)))
+    (and (equal (rga/rga-diff-since-with d (cr/vc-empty) 6) (cut-runs rid l0 "€" 2 2 1 nil))
+         (equal (rga/rga-diff-since-with d (cr/vc-empty) 5) (cut-runs rid l0 "€" 2 1 1 nil)))))
+
+;; True when a peer whose counter for replica rid is 2^20 + 4 gets exactly the last 6 of 2^20 + 10 characters.
+(def- high-counter-ok-p ((rid i64)) -> bool
+  (let* ((n 1048586) (s 1048581)
+         (d (okd (rga/rga-apply-op (docl (rga/make-crdtlimits 1100000 16 16 1100000 4194304) 9)
+                   (rga/RgaIns rid 1 1 0 (cat (th/rep "x" (fx- s 1)) "abcdef"))))))
+    (and (fx= (rga/rga-element-count d) n)
+         (equal (rga/rga-diff-since d (clock-of (list (cons rid (fx- s 1)))))
+                (list (rga/RgaIns rid s s (pid rid (fx- s 1)) "abcdef"))))))
+
+;; History export: run cuts and clock skips across blocks in every block layout, the causal sort, and queued key ties.
+(def- t-history-walk ((tl th/Tally)) -> th/Tally
+  (let* ((a (walk-edits (doc 1) 7 150)) (b (walk-edits (merged (doc 2) a) 11 150)) (c (walk-edits (merged (doc 17) a) 13 150))
+         (abc (merged (merged (walk-edits a 17 90) b) c)) (cab (merged (merged c b) abc))
+         (gap (list (rga/RgaIns 1 1 1 0 "ab") (rga/RgaIns 1 3 4 (pid 1 2) "cd")))
+         (since (clock-of (list (cons 1 120) (cons 2 40) (cons 17 77))))
+         (tie (okd (rga/rga-apply-ops (doc 4) (list (rga/RgaIns 5 4 9 0 "w") (rga/RgaIns 5 3 9 0 "v") (rga/RgaIns 6 3 9 0 "u")
+                                                (rga/RgaIns 5 2 9 0 "t") (rga/RgaIns 6 2 9 0 "s")))))
+         (no-queue (okd (rga/rga-apply-op (docl (rga/make-crdtlimits 100 0 100 100 1000) 7) (rga/RgaIns 5 1 1 0 "r")))))
+    (->> tl
+      (th/ckb "history runs and skips are exact in compact blocks" (and (walk-ok-p 0 0) (walk-ok-p 3 0) (walk-ok-p 15 0)))
+      (th/ckb "history runs and skips are exact in 16B and 32B blocks"
+        (and (walk-ok-p 15 600000) (walk-ok-p 16 0) (walk-ok-p 3 4294967296)))
+      (th/ckb "a byte limit of 5 splits two 3-byte characters in every block layout"
+        (and (cut3-ok-p 15 0) (cut3-ok-p 15 600000) (cut3-ok-p 16 0)))
+      (th/ckb "a peer counter above 2^20 for replica 16 is compared in full" (high-counter-ok-p 16))
+      (th/ck "history of three editors is sorted and unchanged" "16302155" (str (walk-sum (rga/rga-ops abc) 0 0 0 0)))
+      (th/ck "delta of three editors is sorted and unchanged" "3252460639"
+        (str (walk-sum (rga/rga-diff-since-with abc since 4) 0 0 0 0)))
+      (th/ckb "a stamp gap splits a run and an empty document has no history"
+        (and (equal (rga/rga-ops (okd (rga/rga-apply-ops (doc 4) gap))) gap) (null (rga/rga-ops (doc 4)))
+             (null (rga/rga-ops (okd (rga/rga-merge (doc 4) (doc 5)))))))
+      (th/ckb "both merge orders export one history" (equal (rga/rga-ops abc) (rga/rga-ops cab)))
+      (th/ckb "queued ops with equal stamps merge into an equal queue"
+        (let ((m (merged (doc 7) tie))) (and (fx= (rga/rga-pending-count m) 5) (null (rga/rga-check m)))))
+      (th/ck "queued ops with equal stamps apply in seq order" "crdt: op breaks causality (stamp not above its origin or target)"
+        (outcome (rga/rga-merge no-queue (okd (rga/rga-apply-ops (doc 4) (list (rga/RgaIns 5 3 9 0 "v") (rga/RgaIns 5 2 9 0 "t"))))))))))
+
 ;; Runs every regression group.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8) (t-r9) (t-r10)
@@ -1692,7 +1784,7 @@
               (t-r17-rslot-neg-and-wasm-split-storm) (t-r18-compact12-dlog2-bidir) (t-r19-wovl-chain-and-long-delete)
               (t-r20-cmax64-u56-plan-and-lcbvis-old) (t-swar-ll-u64-even-odd) (t-rga-boundary-and-odd-flush)
               (t-r21-simd-tag8-u16wb-lbsp) (t-lbsp-readonly-and-precedence) (t-wave7n-rope-swar-cmov-boundaries) (t-rope-single-descent-indexes)
-              (t-history-order) (t-replay-local-inserts))))
+              (t-history-order) (t-replay-local-inserts) (t-history-walk))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n tl)) " checks ROPECRDT_REGRESS_OK")
       (error (cat "FAIL: " (format-sexp (reverse (th/tally-fails tl))))))))
