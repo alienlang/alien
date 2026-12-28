@@ -1,0 +1,994 @@
+;;; Numerical parity, argument contracts and guarded tails for cpu/simd_v512_stats.als.
+;;; Re-exec for each feature setting: the leaf caches its probe for the life of the image.
+;;; The parent never mutates ALIEN_NO_AVX512, including when it is empty or already set.
+;;; Opt-in: ALIEN_V512_STATS_BENCH=1 (all) or columns (column sweep only).
+;;; Run the suite's -O2 executable from the repo root.
+
+(import ml.cabi_harness :as ch)
+(import cpu.thread_pool :as tp)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-get-affinity "sched_getaffinity" ((pid i32) (n u64) (mask c-ptr)) -> i32)
+(extern-c c-set-affinity "sched_setaffinity" ((pid i32) (n u64) (mask c-ptr)) -> i32)
+(extern-c c-strlen "strlen" ((p c-ptr)) -> i64)
+(extern-c c-sysconf "sysconf" ((key i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-feclear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fetest "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-log "log" ((x f64)) -> f64)
+(extern-c c-cos "cos" ((x f64)) -> f64)
+
+;; Addresses of the six exported leaves.
+(struct Api (col i64) (ema i64) (l2 i64) (corr i64) (overlap i64) (has i64))
+
+;; Stops with the first failed property and its context.
+(def- must! ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "simd_v512_stats: " msg))))
+
+;; Resolves an entry and rejects a missing symbol before any indirect call.
+(def- sym ((h i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym h name))) (must! (not (= p 0)) (cat "missing symbol " name)) p))
+
+;; Looks up the production ABI directly, without wrappers that change the data.
+(def- load-api ((h i64)) -> Api !ffi
+  (make-api (sym h "v512_col_mean_var_f32") (sym h "v512_ema_update_f32") (sym h "v512_row_l2_normalize_f32")
+            (sym h "v512_row_pearson_corr_f32") (sym h "v512_stats_check_overlap") (sym h "v512_stats_has_avx512")))
+
+;; Column moments through the native ABI.
+(def- col ((api Api) (x i64) (mu i64) (var i64) (n i64) (d i64) (df i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64 i64) -> i64) (api-col api) x mu var n d df))
+
+;; EMA through the native ABI; beta remains f64 at the boundary.
+(def- ema ((api Api) (o i64) (x i64) (n i64) (beta f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 f64) -> i64) (api-ema api) o x n beta))
+
+;; L2 normalization through the native ABI.
+(def- l2 ((api Api) (o i64) (x i64) (n i64) (d i64) (eps f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 i64 f64) -> i64) (api-l2 api) o x n d eps))
+
+;; Pearson correlation through the native ABI.
+(def- corr ((api Api) (o i64) (x i64) (y i64) (n i64) (d i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64) -> i64) (api-corr api) o x y n d))
+
+;; Uses unsigned words so synthetic ranges can exercise bit 63 and UINT64_MAX.
+(def- overlap ((api Api) a an b bn) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-overlap api) (u64 a) (u64 an) (u64 b) (u64 bn)))
+
+;; Reads f32 elements in f64 for the oracle.
+(def- at32 ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Stores one rounded f32 element.
+(def- put32 ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+
+;; Allocates an exact span (one byte for valid, non-null empty work).
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (> n 0) n 1)))) (must! (not (= p 0)) "malloc failed") p))
+
+;; Frees the test-owned allocations in order.
+(def- free-all ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all (cdr ps)))))
+
+;; Fills with deterministic, nonseparable row/column values and an optional offset.
+(def- fill ((p i64) (i i64) (end i64) (seed i64) (offset f64)) -> i64 !ffi
+  (if (fx>= i end) 0
+    (let* ((k (fx+ i seed)) (v (fx- (fxmod (fx* k (fx+ 551 (fxmod k 29))) 257) 128)))
+      (put32 p i (f64+ offset (f64/ (f64 v) 32.0)))
+      (fill p (fx+ i 1) end seed offset))))
+
+;; Absolute value for finite oracle inputs and differences.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Larger of two finite oracle values.
+(def- f64max ((x f64) (y f64)) -> f64 (if (f64> x y) x y))
+
+;; Computes a unit-floored relative error, with NaN always counted as failure.
+(def- worst-gap ((worst f64) (got f64) (want f64)) -> f64
+  (if (not (and (f64= worst worst) (f64= got got) (f64= want want)))
+    (bits->f64 9218868437227405312)
+    (let ((e (f64/ (absf (f64- got want)) (f64max 1.0 (absf want)))))
+      (if (f64= e e) (f64max worst e) (bits->f64 9218868437227405312)))))
+
+;; Reports the measured error on failure, including its shape or fixture.
+(def- close! ((gap f64) (label str)) -> i64
+  (if (f64< gap 1.0e-5) 0 (must! nil (cat label " gap=" (str gap)))))
+
+;; Independent f64 sum with configurable stride.
+(def- sum-ref ((x i64) (i i64) (stride i64) (left i64) (acc f64)) -> f64 !ffi
+  (if (= left 0) acc (sum-ref x (fx+ i stride) stride (fx- left 1) (f64+ acc (at32 x i)))))
+
+;; Independent f64 centered dot product, also used for sums of squares.
+(def- dot-ref ((x i64) (y i64) (i i64) (stride i64) (left i64) (mx f64) (my f64) (acc f64)) -> f64 !ffi
+  (if (= left 0) acc
+    (dot-ref x y (fx+ i stride) stride (fx- left 1) mx my
+             (f64+ acc (f64* (f64- (at32 x i) mx) (f64- (at32 y i) my))))))
+
+;; Compares all column outputs, retaining a wide mean for the variance oracle.
+(def- col-gap ((x i64) (mu i64) (var i64) (n i64) (d i64) (ddof i64) (j i64) (gap f64)) -> f64 !ffi
+  (if (= j d) gap
+    (let* ((m (f64/ (sum-ref x j d n 0.0) (f64 n)))
+           (v (f64/ (dot-ref x x j d n m m 0.0) (f64 (fx- n ddof)))))
+      (col-gap x mu var n d ddof (fx+ j 1) (worst-gap (worst-gap gap (at32 mu j) m) (at32 var j) v)))))
+
+;; Compares every L2 output element of one row.
+(def- l2-gap ((x i64) (o i64) (i i64) (end i64) (denom f64) (gap f64)) -> f64 !ffi
+  (if (= i end) gap
+    (l2-gap x o (fx+ i 1) end denom (worst-gap gap (at32 o i) (f64/ (at32 x i) denom)))))
+
+;; Independent f64 row correlation, centered about the full mean.
+(def- corr-ref ((x i64) (y i64) (j i64) (d i64)) -> f64 !ffi
+  (let* ((df (f64 d)) (mx (f64/ (sum-ref x j 1 d 0.0) df)) (my (f64/ (sum-ref y j 1 d 0.0) df))
+         (xx (dot-ref x x j 1 d mx mx 0.0)) (yy (dot-ref y y j 1 d my my 0.0)))
+    (if (or (f64= xx 0.0) (f64= yy 0.0)) 0.0
+      (f64/ (dot-ref x y j 1 d mx my 0.0) (f64* (f64sqrt xx) (f64sqrt yy))))))
+
+;; Verifies one or both row kernels directly against f64. A zero output address skips that oracle.
+(def- row-gap ((x i64) (y i64) (o i64) (c i64) (i i64) (n i64) (d i64) (eps f64) (gap f64)) -> f64 !ffi
+  (if (or (= i n) (= d 0)) gap
+    (let* ((j (fx* i d))
+           (cg (if (= c 0) gap (worst-gap gap (at32 c i) (corr-ref x y j d))))
+           (g (if (= o 0) cg
+                (l2-gap x o j (fx+ j d) (f64max eps (f64sqrt (dot-ref x x j 1 d 0.0 0.0 0.0))) cg))))
+      (row-gap x y o c (fx+ i 1) n d eps g))))
+
+;; Checks both moment degrees of freedom and row outputs over an exact-size allocation.
+(def- shape! ((api Api) (n i64) (d i64)) -> i64 !ffi
+  (let* ((count (fx* n d)) (size (fx* count 4)) (x (buf size)) (y (buf size)) (o (buf size))
+         (m (buf (if (> d 0) (fx* d 4) 4))) (v (buf (if (> d 0) (fx* d 4) 4))) (c (buf (if (> n 0) (fx* n 4) 4)))
+         (label (cat "shape=" (str n) "x" (str d)))
+         (eps (if (= (fxand n 1) 0) 18.0 0.125)))
+    (fill x 0 count 7 (if (= n 17) 8388608.0 0.0))
+    (fill y 0 count 131 (if (= d 17) 16777216.0 0.0))
+    (put32 m 0 -7.0) (put32 v 0 -7.0) (put32 c 0 -7.0)
+    (must! (= (col api x m v n d 0) (if (= n 0) -1 0)) (cat "population status " label))
+    (if (and (> n 0) (> d 0)) (close! (col-gap x m v n d 0 0 0.0) (cat "population " label))
+      (must! (and (f64= (at32 m 0) -7.0) (f64= (at32 v 0) -7.0)) "empty columns wrote output"))
+    (must! (= (col api x m v n d 1) (if (> n 1) 0 -1)) (cat "sample status " label))
+    (if (and (> n 1) (> d 0)) (close! (col-gap x m v n d 1 0 0.0) (cat "sample " label)) 0)
+    (must! (= (l2 api o x n d eps) 0) (cat "L2 status " label))
+    (must! (= (corr api c x y n d) 0) (cat "Pearson status " label))
+    (if (or (= n 0) (= d 0)) (must! (f64= (at32 c 0) -7.0) "empty Pearson wrote output") 0)
+    (close! (row-gap x y o c 0 n d eps 0.0) (cat "row parity " label))
+    (free-all (list x y o m v c))))
+
+;; Walks every requested column dimension without allocating map results.
+(def- columns! ((api Api) (n i64) (ds (list i64))) -> i64 !ffi
+  (if (null ds) 0 (progn (shape! api n (car ds)) (columns! api n (cdr ds)))))
+
+;; Walks every requested row dimension.
+(def- shapes! ((api Api) (ns (list i64)) (ds (list i64))) -> i64 !ffi
+  (if (null ns) 0 (progn (columns! api (car ns) ds) (shapes! api (cdr ns) ds))))
+
+;; Repeats EMA against a rolling f64 oracle that never rounds its state to f32.
+(def- ema-ref! ((x i64) (ref i64) (i i64) (n i64) (beta f64)) -> i64 !ffi
+  (if (= i n) 0
+    (let ((off (fx* i 8)))
+      (ffi-write-f64 ref off (f64+ (f64* beta (ffi-read-f64 ref off)) (f64* (f64- 1.0 beta) (at32 x i))))
+      (ema-ref! x ref (fx+ i 1) n beta))))
+
+;; Compares all of the EMA output to the f64 reference.
+(def- ema-gap ((o i64) (ref i64) (i i64) (n i64) (gap f64)) -> f64 !ffi
+  (if (= i n) gap (ema-gap o ref (fx+ i 1) n (worst-gap gap (at32 o i) (ffi-read-f64 ref (fx* i 8))))))
+
+;; Updates and checks every step; this catches beta rounding even if a later error cancels it out.
+(def- ema-steps! ((api Api) (o i64) (x i64) (ref i64) (n i64) (steps i64) (beta f64)) -> i64 !ffi
+  (if (= steps 0) 0
+    (progn
+      (must! (= (ema api o x n beta) 0) "valid EMA rejected")
+      (ema-ref! x ref 0 n beta)
+      (close! (ema-gap o ref 0 n 0.0) (cat "EMA n=" (str n) " steps left=" (str steps)))
+      (ema-steps! api o x ref n (fx- steps 1) beta))))
+
+;; Initializes nonconstant lanes, including one beta-only lane to expose coefficient drift.
+(def- ema-init! ((o i64) (x i64) (ref i64) (i i64) (n i64)) -> i64 !ffi
+  (if (= i n) 0
+    (let ((v (f64/ (f64 (fx+ 8 (fxmod i 7))) 8.0)))
+      (put32 o i v)
+      (put32 x i (if (= i 0) 0.0 (f64/ (f64 (fx- (fxmod i 17) 10)) 8.0)))
+      (ffi-write-f64 ref (fx* i 8) v)
+      (ema-init! o x ref (fx+ i 1) n))))
+
+;; Covers each tail width and beta cancellation over 1,000 repeated updates.
+(def- emas! ((api Api) (ns (list i64))) -> i64 !ffi
+  (if (null ns) 0
+    (let* ((n (car ns)) (o (buf (fx* n 4))) (x (buf (fx* n 4))) (ref (buf (fx* n 8))))
+      (ema-init! o x ref 0 n)
+      (ema-steps! api o x ref n (if (or (= n 1) (= n 17) (= n 257)) 1000 2) 0.9999)
+      (ema-steps! api o x ref n 1 1.0)
+      (ema-steps! api o x ref n 1 0.0)
+      (free-all (list o x ref))
+      (emas! api (cdr ns)))))
+
+;; Covers unsigned address ordering, touching/empty spans and inclusive wrap boundaries.
+(def- overlap! ((api Api)) -> i64 !ffi
+  (must! (and (= (overlap api 100 4 104 12) 0) (= (overlap api 104 12 100 4) 0)
+              (= (overlap api 100 8 107 40) 1) (= (overlap api 107 40 100 8) 1)
+              (= (overlap api 100 8 100 1) 1) (= (overlap api 100 0 100 8) 0)
+              (= (overlap api 9223372036854775806 4 9223372036854775808 4) 1)
+              (= (overlap api 1 1 9223372036854775808 1) 0)
+              (= (overlap api 18446744073709551612 4 1 2) 0)
+              (= (overlap api 18446744073709551612 4 18446744073709551615 1) 1)
+              (= (overlap api 0 0 18446744073709551612 5) 1)
+              (= (overlap api 1 18446744073709551615 18446744073709551615 1) 1))
+         "unsigned byte ranges"))
+
+;; Rejects nulls, dimensions, ddof and overlaps before stores, even on empty dimensions.
+(def- col-args! ((api Api) (x i64) (y i64) (o i64) (p i64) (big i64)) -> i64 !ffi
+  (must! (and (= (col api 0 y o 2 0 0) -1) (= (col api x 0 o 2 0 0) -1) (= (col api x y 0 2 0 0) -1)
+              (= (col api x y o -1 0 0) -1) (= (col api x y o 2 -1 0) -1)
+              (= (col api x y o big 0 0) -1) (= (col api x y o 0 big 0) -1)
+              (= (col api x y o 2 0 -1) -1) (= (col api x y o 2 0 2) -1) (= (col api x y o 1 0 1) -1)
+              (= (col api x p o 2 3 0) -1) (= (col api x y p 2 3 0) -1)
+              (= (col api x o o 2 3 0) -1) (= (col api x y (ffi-ptr-add y 11) 2 3 0) -1)
+              (= (col api x y o 1073741824 0 0) 0))
+         "column validation and overlap"))
+
+;; Checks validation order, exact and partial aliases, and writes only on valid calls.
+(def- args! ((api Api)) -> i64 !ffi
+  (let* ((x (buf 80)) (y (buf 80)) (o (buf 80)) (nan (bits->f64 9221120237041090560))
+         (inf (bits->f64 9218868437227405312)) (big 1073741825) (p (ffi-ptr-add x 5)))
+    (put32 o 0 -7.0) (put32 x 0 2.0) (put32 y 0 3.0)
+    (col-args! api x y o p big)
+    (must! (and (= (ema api 0 x 0 0.5) -1) (= (ema api o 0 0 0.5) -1)
+                (= (ema api o x -1 0.5) -1) (= (ema api o x big 0.5) -1)
+                (= (ema api o x 0 -0.1) -1) (= (ema api o x 0 1.1) -1)
+                (= (ema api o x 0 nan) -1) (= (ema api o x 0 inf) -1)
+                (= (ema api p x 2 0.5) -1) (= (ema api x p 2 0.5) -1)) "EMA validation and overlap")
+    (must! (and (= (l2 api 0 x 0 1 1.0) -1) (= (l2 api o 0 1 0 1.0) -1)
+                (= (l2 api o x -1 0 1.0) -1) (= (l2 api o x 0 -1 1.0) -1)
+                (= (l2 api o x big 0 1.0) -1) (= (l2 api o x 0 big 1.0) -1)
+                (= (l2 api o x 0 1 0.0) -1) (= (l2 api o x 1 0 -1.0) -1) (= (l2 api o x 0 1 nan) -1)
+                (= (l2 api p x 2 3 1.0) -1) (= (l2 api x p 2 3 1.0) -1)
+                (= (l2 api o x 1073741824 0 1.0) 0)) "L2 validation and overlap")
+    (must! (and (= (corr api 0 x y 0 1) -1) (= (corr api o 0 y 0 1) -1) (= (corr api o x 0 0 1) -1)
+                (= (corr api o x y -1 0) -1) (= (corr api o x y 0 -1) -1)
+                (= (corr api o x y big 0) -1) (= (corr api o x y 0 big) -1)
+                (= (corr api p x y 1 3) -1) (= (corr api (ffi-ptr-add y 5) x y 1 3) -1)
+                (= (corr api o x y 1073741824 0) 0)) "Pearson validation and overlap")
+    (must! (and (f64= (at32 o 0) -7.0) (f64= (at32 x 0) 2.0) (f64= (at32 y 0) 3.0)) "rejection wrote output")
+    (must! (and (= (ema api x x 1 0.9999) 0) (f64= (at32 x 0) 2.0)
+                (= (l2 api x x 1 1 1.0) 0) (f64= (at32 x 0) 1.0)) "valid in-place EMA/L2")
+    (put32 x 1 3.0)
+    (must! (and (= (corr api o x x 1 2) 0) (f64= (at32 o 0) 1.0)) "Pearson permits aliased read-only inputs")
+    (free-all (list x y o))))
+
+;; The earlier span ends four bytes into the later span. All pointers here are live;
+;; a missed rejection can complete normally, but must fail the status check.
+(def- end-overlaps! ((api Api) (pg i64)) -> i64 !ffi
+  (let* ((p (buf 192)) (ref (buf 192)) (x (ffi-ptr-add p 16)) (y (ffi-ptr-add p 112)) (o (ffi-ptr-add p 176))
+         (x-last (ffi-ptr-add p 60)) (y-last (ffi-ptr-add p 156))
+         (col-last-before-x (ffi-ptr-add p 4)) (row-last-before-x (ffi-ptr-add p 8))
+         (row-last-before-y (ffi-ptr-add p 104)))
+    (ffi-memset p 66 192) (ffi-memset ref 66 192)
+    (must! (= (col api x x-last o 3 4 0) -1) "column final input element aliases mean")
+    (must! (= (col api x o x-last 3 4 0) -1) "column final input element aliases variance")
+    (must! (= (col api x col-last-before-x o 3 4 0) -1) "column final mean element aliases input")
+    (must! (= (col api x o col-last-before-x 3 4 0) -1) "column final variance element aliases input")
+    (must! (= (corr api x-last x y 3 4) -1) "Pearson final x element aliases first output")
+    (must! (= (corr api y-last x y 3 4) -1) "Pearson final y element aliases first output")
+    (must! (= (corr api row-last-before-x x y 3 4) -1) "Pearson final output aliases first x element")
+    (must! (= (corr api row-last-before-y x y 3 4) -1) "Pearson final output aliases first y element")
+    (must! (= (l2 api x-last x 3 4 1.0) -1) "L2 final input element aliases output")
+    (must! (= (l2 api x x-last 3 4 1.0) -1) "L2 final output element aliases input")
+    (must! (= (c-memcmp p ref 192) 0) "end-overlap rejection wrote output")
+    (free-all (list p ref)))
+  ;; No physical multi-GiB allocation: these synthetic, overlapping spans must be
+  ;; rejected before touching memory. If validation fails, x faults on its first load.
+  (let* ((x (c-mmap 0 pg 0 34 -1 0)) (far (ffi-ptr-add x 12884901888)))
+    (must! (and (not (= x -1)) (not (= x 0))) "mmap failed for large overlap")
+    (must! (= (col api x (ffi-ptr-add x 4294967300) far 2 536870913 0) -1) "column input span above 2^32 bytes")
+    (must! (= (col api x far (ffi-ptr-add far 4294967292) 2 1073741824 0) -1) "column output span exactly 2^32 bytes")
+    (must! (= (c-munmap x pg) 0) "munmap failed for large overlap")))
+
+;; Places the f32 span immediately before the last (inaccessible) page.
+(def- guarded ((pg i64) (n i64)) -> (pair i64 i64) !ffi
+  (let* ((data (fx* pg 2)) (base (c-mmap 0 (fx+ data pg) 3 34 -1 0)))
+    (must! (and (not (= base -1)) (not (= base 0)) (<= (fx* n 4) data)) "guard mapping failed")
+    (must! (= (c-mprotect (ffi-ptr-add base data) pg 0) 0) "mprotect failed")
+    (cons base (ffi-ptr-add base (fx- data (fx* n 4))))))
+
+;; Unmaps a complete guard-page allocation.
+(def- unguard! ((g (pair i64 i64)) (pg i64)) -> i64 !ffi
+  (must! (= (c-munmap (car g) (fx* pg 3)) 0) "munmap failed"))
+
+;; Linux x86 FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW = 13. Query flags immediately after the leaf.
+(def- no-fault! ((rc i64) (what str)) -> i64 !ffi
+  (let ((flags (c-fetest 13)))
+    (must! (and (= rc 0) (= flags 0)) (cat what " rc=" (str rc) " fenv=" (str flags)))))
+
+;; Clears only the three exceptions that the finite tail fixtures must not raise.
+(def- clear! () -> i64 !ffi
+  (must! (= (c-feclear 13) 0) "feclearexcept failed"))
+
+;; Mix magnitudes in the same masked tile so a constant shortcut cannot ignore a column.
+(def- constant-value ((j i64)) -> f64
+  (at #(0.0 -0.0 1.401298464324817e-45 1.0 1.00000011920928955078125 1.0e15 1.0e30
+        3.4028234663852886e38 -3.4028234663852886e38) (fxmod j 9)))
+
+;; Prefill the maximum number of rows. Every prefix is an exact constant column.
+(def- constant-fill! ((x i64) (i i64) (end i64) (d i64)) -> i64 !ffi
+  (if (= i end) 0
+    (progn (put32 x i (constant-value (fxmod i d))) (constant-fill! x (fx+ i 1) end d))))
+
+;; Require the original mean bits (except canonical +0) and a positive-zero variance.
+(def- constant-bits! ((x i64) (m i64) (v i64) (j i64) (d i64) (label str)) -> i64 !ffi
+  (if (= j d) 0
+    (let* ((want (at32 x j)) (mean-bits (if (f64= want 0.0) 0 (f64->bits want))))
+      (must! (and (= (f64->bits (at32 m j)) mean-bits) (= (f64->bits (at32 v j)) 0))
+        (cat label " constant column " (str j) " mean=" (str (at32 m j)) " var=" (str (at32 v j))))
+      (constant-bits! x m v (fx+ j 1) d label))))
+
+;; Linux x86 FE_ALL_EXCEPT = 61, including inexact and underflow.
+(def- constant-call! ((api Api) (x i64) (m i64) (v i64) (n i64) (d i64) (ddof i64) (label str)) -> i64 !ffi
+  (must! (= (c-feclear 61) 0) "feclearexcept(FE_ALL_EXCEPT) failed")
+  (let* ((rc (col api x m v n d ddof)) (flags (c-fetest 61)))
+    (must! (and (= rc 0) (= flags 0)) (cat label " rc=" (str rc) " fenv=" (str flags))))
+  (constant-bits! x m v 0 d label))
+
+;; Read the IEEE exception flags immediately after each population/sample call.
+(def- constant-rows! ((api Api) (x i64) (m i64) (v i64) (n i64) (d i64)) -> i64 !ffi
+  (if (> n 1024) 0
+    (let ((label (cat "constant rows=" (str n))))
+      (constant-call! api x m v n d 0 label)
+      (if (> n 1) (constant-call! api x m v n d 1 label) 0)
+      (constant-rows! api x m v (fx+ n 1) d))))
+
+;; Includes 49, 98, 103 and 191 on both dispatch arms, in full and masked tiles.
+(def- constants! ((api Api)) -> i64 (!io !ffi)
+  (let* ((d 33) (nb (fx* d 4)) (x (buf (fx* nb 1024))) (m (buf nb)) (v (buf nb)))
+    (constant-fill! x 0 (fx* d 1024) d)
+    (constant-rows! api x m v 1 d)
+    (free-all (list x m v))
+    (print "[PASS] constant rows 1..1024 (including 49/98/103/191): variance bits=0, FE_ALL_EXCEPT=0, ddof 0/1")
+    0))
+
+;; Tail memory must not cross a page, nor may inactive lanes raise FP exceptions.
+(def- guard-case! ((api Api) (pg i64) (d i64)) -> i64 !ffi
+  (let* ((n 17) (nd (fx* n d)) (gx (guarded pg nd)) (gy (guarded pg nd)) (go (guarded pg nd))
+         (gm (guarded pg d)) (gv (guarded pg d)) (gc (guarded pg n))
+         (x (cdr gx)) (y (cdr gy)) (o (cdr go)) (m (cdr gm)) (v (cdr gv)) (c (cdr gc)))
+    (fill x 0 nd 13 0.0) (fill y 0 nd 51 10000000.0)
+    (clear!) (no-fault! (col api x m v n d 1) "guard column")
+    (close! (col-gap x m v n d 1 0 0.0) "guard column parity")
+    (clear!) (no-fault! (l2 api o x n d 100.0) "guard L2")
+    (clear!) (no-fault! (corr api c x y n d) "guard Pearson")
+    (close! (row-gap x y o c 0 n d 100.0 0.0) "guard row parity")
+    (clear!) (no-fault! (ema api o x nd 0.0) "guard EMA")
+    (close! (l2-gap x o 0 nd 1.0 0.0) "guard EMA parity")
+    (unguard! gx pg) (unguard! gy pg) (unguard! go pg) (unguard! gm pg) (unguard! gv pg) (unguard! gc pg)))
+
+;; Runs all nonempty SIMD tails at a real page boundary.
+(def- guards! ((api Api) (pg i64) (d i64)) -> i64 !ffi
+  (if (> d 79) 0 (progn (guard-case! api pg d) (guards! api pg (fx+ d 1)))))
+
+;; Poison accessible padding beyond a wide tail so unmasked arithmetic cannot hide
+;; behind a masked store. The guard-page cases also catch reads that do not raise flags.
+(def- poison! ((api Api)) -> i64 !ffi
+  (let ((x (buf 4224)) (y (buf 320)) (o (buf 320)) (v (buf 320)) (inf (bits->f64 9218868437227405312)))
+    (fill x 0 1056 13 0.0) (fill y 0 80 19 0.0) (fill o 0 80 31 0.0) (fill v 0 80 7 0.0)
+    (put32 x 65 3.4028234663852886e38) (put32 y 65 inf) (put32 o 65 inf)
+    (clear!) (no-fault! (ema api o y 65 0.0) "EMA inactive dst Inf times zero")
+    (clear!) (no-fault! (ema api o y 65 1.0) "EMA inactive src Inf times zero")
+    (clear!) (no-fault! (l2 api o x 1 65 0.0625) "L2 inactive overflow")
+    (put32 x 65 inf)
+    (clear!) (no-fault! (corr api o x y 1 65) "Pearson inactive nonfinite input")
+    (put32 x 65 1.0) (put32 x 1040 inf)
+    (clear!) (no-fault! (col api x o v 16 65 0) "column inactive Inf minus Inf")
+    (free-all (list x y o v))))
+
+;; Nonfinite values in active lanes obey IEEE arithmetic, unlike masked-off padding.
+(def- nonfinite! ((api Api) (x i64) (y i64) (o i64) (v i64) (nan f64) (inf f64)) -> i64 !ffi
+  (put32 x 0 inf) (put32 x 1 2.0) (put32 x 2 nan)
+  (put32 y 0 1.0) (put32 y 1 (f64- 0.0 inf)) (put32 y 2 1.0)
+  (must! (= (col api x o v 1 3 0) 0) "nonfinite column status")
+  (must! (and (f64= (at32 o 0) inf) (not (f64= (at32 v 0) (at32 v 0)))
+              (f64= (at32 o 1) 2.0) (f64= (at32 v 1) 0.0)
+              (not (f64= (at32 o 2) (at32 o 2))) (not (f64= (at32 v 2) (at32 v 2)))) "nonfinite column results")
+  (must! (and (= (l2 api o x 1 2 0.125) 0) (not (f64= (at32 o 0) (at32 o 0))) (f64= (at32 o 1) 0.0))
+         "L2 Inf result")
+  (must! (and (= (l2 api o x 1 3 0.125) 0) (not (f64= (at32 o 1) (at32 o 1)))) "L2 NaN propagation")
+  (must! (and (= (corr api o x y 1 3) 0) (not (f64= (at32 o 0) (at32 o 0)))) "Pearson nonfinite propagation")
+  (put32 o 0 inf) (put32 o 1 2.0) (put32 o 2 nan)
+  (must! (and (= (ema api o y 3 0.10000000001) 0) (f64= (at32 o 0) inf)
+              (f64= (at32 o 1) (f64- 0.0 inf)) (not (f64= (at32 o 2) (at32 o 2)))) "EMA nonfinite propagation"))
+
+;; Exercises cases that an f32 sum/square or unguarded 0/0 would mishandle.
+(def- extremes! ((api Api)) -> i64 !ffi
+  (let* ((x (buf 32)) (y (buf 32)) (o (buf 32)) (v (buf 32))
+         (inf (bits->f64 9218868437227405312)) (nan (bits->f64 9221120237041090560))
+         (tiny 1.401298464324817e-45) (top 3.4028234663852886e38))
+    (put32 x 0 top) (put32 x 1 top) (put32 x 2 top)
+    (clear!) (no-fault! (col api x o v 3 1 1) "huge constant column")
+    (must! (and (f64= (at32 o 0) top) (f64= (at32 v 0) 0.0)) "huge column needs f64 sum")
+    (put32 y 0 (f64- 0.0 top)) (put32 y 1 0.0) (put32 y 2 top)
+    (clear!) (no-fault! (corr api o x y 1 3) "constant Pearson x")
+    (must! (f64= (at32 o 0) 0.0) "constant Pearson x result")
+    (clear!) (no-fault! (corr api o y x 1 3) "constant Pearson y")
+    (must! (f64= (at32 o 0) 0.0) "constant Pearson y result")
+    (clear!) (no-fault! (corr api o y y 1 3) "huge self-correlation")
+    (close! (worst-gap 0.0 (at32 o 0) 1.0) "huge Pearson needs f64 square")
+    (clear!) (no-fault! (l2 api o y 1 3 tiny) "huge L2")
+    (close! (worst-gap 0.0 (at32 o 2) 0.7071067811865475) "huge L2 needs f64 square")
+    (put32 x 0 tiny) (put32 x 1 (f64- 0.0 tiny)) (put32 x 2 0.0)
+    (clear!) (no-fault! (l2 api o x 1 3 1.0e-300) "subnormal L2")
+    (close! (worst-gap 0.0 (at32 o 0) 0.7071067811865475) "subnormal L2 needs f64 square")
+    (put32 x 0 (bits->f64 (u64 9223372036854775808))) (put32 x 1 0.0) (put32 x 2 0.0)
+    (clear!) (no-fault! (l2 api o x 1 3 1.0e-300) "zero L2")
+    (must! (and (equal (f64->bits (at32 o 0)) (u64 9223372036854775808)) (f64= (at32 o 2) 0.0)) "zero L2 preserves signed zero")
+    (nonfinite! api x y o v nan inf)
+    (clear!)
+    (free-all (list x y o v))))
+
+;; Writes a constant f32 value to a portion of a fixture.
+(def- fill-value! ((x i64) (i i64) (end i64) (value f64)) -> i64 !ffi
+  (if (= i end) 0
+    (progn (put32 x i value) (fill-value! x (fx+ i 1) end value))))
+
+;; Adjacent f32 values straddle the rounded mean. Discarding the low part doubles the variance.
+(def- close-column-bits! ((m i64) (v i64) (j i64)) -> i64 !ffi
+  (if (= j 33) 0
+    (progn
+      (must! (and (f64= (at32 m j) 1.0) (f64= (at32 v j) 3.552713678800501e-15))
+        "adjacent-f32 columns need an unrounded center")
+      (close-column-bits! m v (fx+ j 1)))))
+
+;; Verifies the sample has a nonzero variance well below the general oracle's absolute tolerance.
+(def- close-columns! ((api Api)) -> i64 !ffi
+  (let ((x (buf 2112)) (m (buf 132)) (v (buf 132)))
+    (fill-value! x 0 264 1.0) (fill-value! x 264 528 1.00000011920928955078125)
+    (clear!) (no-fault! (col api x m v 16 33 0) "adjacent-f32 column")
+    (close-column-bits! m v 0)
+    (fill-value! x 0 495 1000000.0) (fill-value! x 495 528 1000000.0625)
+    (clear!) (no-fault! (col api x m v 16 33 0) "adjacent-f32 column at 1e6")
+    (must! (and (f64= (at32 m 32) 1000000.0) (f64= (at32 v 32) 0.0002288818359375))
+      "asymmetric column at 1e6 needs an unrounded center")
+    (free-all (list x m v))))
+
+;; Two cancelling pairs per cycle. The first pair leaves 2^-23; adding the
+;; next magnitude (128..248) loses it unless the sum keeps its roundoff.
+(def- cancelling-cycle! ((x i64) (j i64) (d i64)) -> i64 !ffi
+  (if (= j d) 0
+    (let* ((small (f64/ (f64 (fx+ 16 (fxand j 15))) 16.0)) (large (f64* small 128.0)))
+      (put32 x j small)
+      (put32 x (fx+ d j) (f64- 1.1920928955078125e-7 small))
+      (put32 x (fx+ (fx* 2 d) j) large)
+      (put32 x (fx+ (fx* 3 d) j) (f64- 1.52587890625e-5 large))
+      (cancelling-cycle! x (fx+ j 1) d))))
+
+;; Every lane, especially lane 15, must retain the small nonzero mean.
+(def- cancelling-means! ((m i64) (j i64) (d i64)) -> i64 !ffi
+  (if (= j d) 0
+    (let* ((want (f64/ (f64+ 1.1920928955078125e-7 1.52587890625e-5) 4.0))
+           (gap (f64/ (absf (f64- (at32 m j) want)) want)))
+      (must! (f64< gap 1.0e-6) (cat "cancelling mean column=" (str j) " relative error=" (str gap)))
+      (cancelling-means! m (fx+ j 1) d))))
+
+;; Replicates one initialized row in O(log n) disjoint bulk copies.
+(def- repeat-rows! ((p i64) (row-bytes i64) (done i64) (n i64)) -> i64 !ffi
+  (if (= done n) 0
+    (let* ((left (fx- n done)) (copy (if (fx< done left) done left)))
+      (ffi-memcpy (ffi-ptr-add p (fx* row-bytes done)) p (fx* row-bytes copy))
+      (repeat-rows! p row-bytes (fx+ done copy) n))))
+
+;; 256 four-row cycles across two complete tiles and one tail lane.
+(def- cancelling-columns! ((api Api)) -> i64 !ffi
+  (let* ((d 33) (stride (fx* d 4)) (x (buf (fx* stride 1024))) (m (buf stride)) (v (buf stride)))
+    (cancelling-cycle! x 0 d)
+    (repeat-rows! x (fx* stride 4) 1 256)
+    (must! (= (col api x m v 1024 d 0) 0) "cancelling columns status")
+    (cancelling-means! m 0 d)
+    (free-all (list x m v))))
+
+;; Rows 1..n-1 all repeat the small value. The optional final column is constant 9.
+(def- outlier-matrix ((n i64) (d i64)) -> i64 !ffi
+  (let* ((stride (fx* d 4)) (x (buf (fx* n stride))) (row1 (ffi-ptr-add x stride)))
+    (fill-value! x 0 32 4.0) (fill-value! row1 0 32 1.0e-6)
+    (if (= d 33) (progn (put32 x 32 9.0) (put32 row1 32 9.0)) 0)
+    (repeat-rows! row1 stride 1 (fx- n 1))
+    x))
+
+;; All 32 shared columns must agree bitwise and satisfy a true relative bound.
+(def- outlier-gap ((out i64) (extra i64) (want f64) (j i64) (gap f64) (label str)) -> f64 !ffi
+  (if (= j 32) gap
+    (let* ((a (at32 out j)) (b (at32 extra j)) (e (f64/ (absf (f64- a want)) (absf want))))
+      (must! (f64< e 1.0e-6) (cat label " column=" (str j) " relative error=" (str e)))
+      (must! (= (f64->bits a) (f64->bits b)) (cat label " changed with 33rd column"))
+      (outlier-gap out extra want (fx+ j 1) (f64max gap e) label))))
+
+;; Closed-form population moments for one outlier and n-1 equal f32 inputs.
+(def- outlier-columns! ((api Api) (n i64)) -> i64 (!io !ffi)
+  (let* ((m (buf 128)) (v (buf 128)) (m33 (buf 132)) (v33 (buf 132)) (x (outlier-matrix n 32))
+         (small (at32 x 32)) (count (f64 n)) (rest (f64 (fx- n 1))) (delta (f64- 4.0 small))
+         (mu (f64+ small (f64/ delta count))) (sigma (f64/ (f64* rest (f64* delta delta)) (f64* count count))))
+    (must! (= (col api x m v n 32 0) 0) "32-column outlier status")
+    (c-free x)
+    (let ((x33 (outlier-matrix n 33)))
+      (must! (= (col api x33 m33 v33 n 33 0) 0) "33-column outlier status")
+      (c-free x33))
+    (must! (and (f64= (at32 m33 32) 9.0) (= (f64->bits (at32 v33 32)) 0)) "outlier neighbor result")
+    (print (cat "[PASS] outlier rows=" (str n) " mean relative error=" (str (outlier-gap m m33 mu 0 0.0 "outlier mean"))
+                " variance relative error=" (str (outlier-gap v v33 sigma 0 0.0 "outlier variance"))
+                "; all 32 shared columns bit-identical"))
+    (free-all (list m v m33 v33))))
+
+;; Exercise the wide exponent boundary and show that a larger value in the same
+;; tile does not disturb other lanes. The larger lane needs f64 variance arithmetic.
+(def- column-ranges! ((api Api)) -> i64 !ffi
+  (let* ((n 16) (d 33) (x (buf 2112)) (m (buf 132)) (v (buf 132)) (mu (buf 132)) (va (buf 132))
+         (high 1152921504606846976.0) (higher 18446744073709551616.0))
+    (fill-value! x 0 264 0.0) (fill-value! x 264 528 high)
+    (must! (= (col api x m v n d 0) 0) "large column status")
+    (must! (and (f64= (at32 m 0) (f64* 0.5 high)) (f64= (at32 v 0) (f64* 0.25 (f64* high high))))
+      "incorrect 2^60 column moments")
+    (put32 x 1 higher)
+    (clear!) (no-fault! (col api x mu va n d 0) "isolated 2^64 column")
+    (close! (col-gap x mu va n d 0 0 0.0) "large f64 column oracle")
+    (must! (and (f64= (at32 mu 0) (at32 m 0)) (f64= (at32 va 0) (at32 v 0))) "large neighbor changed column 0")
+    (free-all (list x m v mu va))))
+
+;; Near 2^61, 32 negative outliers would overflow one long f32 square block.
+(def- square-block-limit! ((api Api)) -> i64 !ffi
+  (let* ((n 128) (d 33) (x (buf (fx* 4 (fx* n d)))) (m (buf 132)) (v (buf 132))
+         (high 2305842871774740480.0) (split (fx* 32 d)))
+    (fill-value! x 0 split (f64- 0.0 high)) (fill-value! x split (fx* n d) high)
+    (clear!) (no-fault! (col api x m v n d 0) "centered square block near 2^61")
+    (close! (col-gap x m v n d 0 0 0.0) "centered square block near 2^61 oracle")
+    (free-all (list x m v))))
+
+;; The f32 squares underflow even though the normalized row is exactly 1/8.
+(def- l2-lower-range! ((api Api)) -> i64 !ffi
+  (let ((x (buf 256)) (o (buf 256)))
+    (fill-value! x 0 64 1.0e-25)
+    (must! (= (l2 api o x 1 64 1.0e-30) 0) "L2 lower range status")
+    (close! (l2-gap x o 0 64 (f64* 8.0 (at32 x 0)) 0.0) "isolated L2 lower range")
+    (free-all (list x o))))
+
+;; Only y is unsafe for f32 squaring; x remains inside the wide range.
+(def- pearson-y-range! ((api Api)) -> i64 !ffi
+  (let ((x (buf 256)) (y (buf 256)) (o (buf 4)))
+    (fill-value! x 0 32 1.0) (fill-value! x 32 64 2.0)
+    (fill-value! y 0 32 1.0e30) (fill-value! y 32 64 2.0e30)
+    (must! (= (corr api o x y 1 64) 0) "Pearson y range status")
+    (must! (f64= (at32 o 0) 1.0) (cat "isolated Pearson y range: expected 1, got " (str (at32 o 0))))
+    (free-all (list x y o))))
+
+;; Wide calls must retain finite extreme handling and a cancellation-safe Pearson fallback.
+(def- wide-extremes! ((api Api)) -> i64 !ffi
+  (let ((x (buf 260)) (y (buf 260)) (o (buf 260)) (top 3.4028234663852886e38))
+    (fill x 0 65 31 0.0) (fill y 0 65 67 0.0)
+    (put32 x 0 top) (put32 y 64 (f64- 0.0 top))
+    (clear!) (no-fault! (l2 api o x 1 65 0.125) "wide L2 f64 range fallback")
+    (close! (row-gap x y o 0 0 1 65 0.125 0.0) "extreme L2 f64 reference")
+    (clear!) (no-fault! (corr api o x y 1 65) "wide Pearson f64 range fallback")
+    (close! (row-gap x y 0 o 0 1 65 0.125 0.0) "extreme Pearson f64 reference")
+    (fill-value! x 0 65 1.0) (fill-value! y 0 65 1.0)
+    (clear!) (no-fault! (corr api o x y 1 65) "wide constant Pearson")
+    (must! (f64= (at32 o 0) 0.0) "wide constant Pearson requires exactly zero")
+    (put32 x 0 -6.0) (put32 x 17 1.00000011920928955078125)
+    (put32 y 0 -7.0) (put32 y 64 0.999999940395355224609375)
+    (clear!) (no-fault! (corr api o x y 1 65) "wide ill-conditioned Pearson")
+    (close! (row-gap x y 0 o 0 1 65 0.125 0.0) "wide ill-conditioned Pearson f64 reference")
+    (free-all (list x y o))))
+
+;; Copies the exact environment value, preserving unset vs empty and whitespace.
+(def- override-value () -> (? str) !ffi
+  (let ((p (c-getenv "ALIEN_NO_AVX512")))
+    (if (= p 0) nil (ffi-read-cstr p (fx+ 1 (c-strlen p))))))
+
+;; This EMA case differs by one output ULP between fused f32 and the scalar f64
+;; recurrence. It checks the actual dispatched path, not just the CPU flag.
+(def- dispatch! ((api Api) (has i64)) -> i64 !ffi
+  (let ((x (buf 64)) (o (buf 64)))
+    (ffi-memset x 0 64) (ffi-memset o 0 64)
+    (put32 x 0 -0.2980533540248871)
+    (put32 o 0 -1.6165249347686768)
+    (must! (= (ema api o x 15 0.375) 0) "narrow EMA dispatch fixture status")
+    (must! (f64= (at32 o 0) -0.7924801707267761) "narrow EMA did not dispatch to scalar")
+    (put32 o 0 -1.6165249347686768)
+    (must! (= (ema api o x 16 0.375) 0) "wide EMA dispatch fixture status")
+    (must! (f64= (at32 o 0) (if (= has 1) -0.7924802303314209 -0.7924801707267761)) "wrong wide EMA dispatch path")
+    (free-all (list x o))))
+
+;; Runs one library in a fresh process and checks its cached dispatch decision.
+(def- child! ((path str) (arm str)) -> i64 (!io !ffi)
+  (let ((h (c-dlopen path 2)))
+    (must! (not (= h 0)) (cat "dlopen failed: " path))
+    (let* ((api (load-api h))
+           (has (call-c-fn (c-fn () -> i64) (api-has api)))
+           (dims '(0 1 15 16 17 64 257))
+           (pg (c-sysconf 30))) ; Linux _SC_PAGESIZE
+      (must! (if (equal arm "fallback") (and (equal (override-value) "1") (= has 0))
+               (and (null (override-value)) (or (= has 0) (= has 1)))) "unexpected env or dispatch arm")
+      (must! (= has (call-c-fn (c-fn () -> i64) (api-has api))) "feature probe changed")
+      (must! (>= pg 4096) "sysconf(_SC_PAGESIZE) failed")
+      (poison! api)
+      (guards! api pg 1)
+      (dispatch! api has)
+      (overlap! api)
+      (args! api)
+      (end-overlaps! api pg)
+      (l2-lower-range! api)
+      (pearson-y-range! api)
+      (constants! api)
+      (cancelling-columns! api)
+      (close-columns! api)
+      (column-ranges! api)
+      (square-block-limit! api)
+      (outlier-columns! api 100000)
+      (outlier-columns! api 1000000)
+      (extremes! api)
+      (wide-extremes! api)
+      (shapes! api dims dims)
+      (emas! api dims)
+      (cond
+        ((= has 1) (print "[PASS] AVX-512 stats parity"))
+        ((equal arm "fallback") (print "[PASS] forced fallback stats parity"))
+        (t
+         (progn (print "[SKIP] AVX-512 stats: CPU or OS does not expose the required features")
+                (print "[PASS] native fallback stats parity"))))
+      (must! (= (c-dlclose h) 0) "dlclose failed"))))
+
+;; Returns child stdout only after checking exit status, preserving clean skip lines.
+(def- step! ((label str) (result (tuple i64 str str))) -> str
+  (must! (= (at result 0) 0) (cat label ": " (at result 1) (at result 2)))
+  (at result 1))
+
+;; Compiles and verifies both ELF targets. Only the Linux object is loaded at runtime.
+(def- verified-object! ((alien str) (opt str) (target str) (obj str)) -> str !exec
+  (step! (cat target " " opt " IR verify")
+    (sh/exec-cmd (list alien "--file" "ext/ml/rt_aln/cpu/simd_v512_stats.als" "--target" target opt
+                        "--allow-fp-simd" "--verify-ir" "--out-obj" obj) "")))
+
+;; Runs both dispatched paths under an exact child-only environment overlay.
+(def- run-arm! ((self str) (so str) (forced bool)) -> i64 (!io !exec)
+  (let* ((arm (if forced "fallback" "native")) (value (if forced "1" nil))
+         (out (step! arm (sh/exec-env (list (cons "ALIEN_NO_AVX512" value)) (list self "--child" so arm) ""))))
+    (must! (if forced (s/contains out "[PASS] forced fallback stats parity")
+             (or (s/contains out "[PASS] AVX-512 stats parity")
+                 (and (s/contains out "[SKIP] AVX-512 stats:") (s/contains out "[PASS] native fallback stats parity"))))
+           (cat "missing dispatch result for " arm))
+    (print (s/trim out))
+    0))
+
+;; Reads the first matching Linux procfs field without launching a subprocess.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) key) (s/trim (sub (car lines) (len key) (len (car lines)))))
+        (t (proc-field (cdr lines) key))))
+
+;; Finds up to eight allowed CPUs in the inherited mask, lowest index first.
+(def- mask-cpus ((p i64) (i i64) (left i64)) -> (list i64) !ffi
+  (cond ((or (= i 1024) (= left 0)) nil)
+        ((= (fxand (ffi-read-u8 p (fx/ i 8)) (fxshl 1 (fxmod i 8))) 0) (mask-cpus p (fx+ i 1) left))
+        (t (cons i (mask-cpus p (fx+ i 1) (fx- left 1))))))
+
+;; Applies and reads back a singleton mask, then checks the kernel's per-thread procfs view.
+(def- pin-worker ((lo i64) (_hi i64) (ctx int)) -> i64 (!ffi !fs-ro !try)
+  (let* ((cpu (ffi-read-i64 ctx (fx* lo 8))) (mask (buf 128)) (got (buf 128)))
+    (ffi-memset mask 0 128)
+    (ffi-write-u8 mask (fx/ cpu 8) (fxshl 1 (fxmod cpu 8)))
+    (let ((ok (and (= (c-set-affinity 0 128 mask) 0) (= (c-get-affinity 0 128 got) 0)
+                   (= (c-memcmp mask got 128) 0)
+                   (let ((r (xa-try (lambda () (read-file "/proc/thread-self/status")))))
+                     (and (eq (at r 0) 'ok)
+                          (equal (proc-field (s/split-lines (at r 1)) "Cpus_allowed_list:") (str cpu)))))))
+      (free-all (list mask got))
+      (ffi-write-i64 ctx (fx+ 64 (fx* lo 8)) (if ok 1 0))
+      1)))
+
+;; Undo any partial pinning when not all workers passed the readback.
+(def- unpin-worker ((_lo i64) (_hi i64) (mask int)) -> i64 !ffi
+  (c-set-affinity 0 128 mask)
+  1)
+
+;; Records expected worker CPU IDs and zeroes the independent check slots.
+(def- pin-slots! ((ctx i64) (cpus (list i64)) (i i64)) -> i64 !ffi
+  (if (null cpus) 0
+    (progn (ffi-write-i64 ctx (fx* i 8) (car cpus)) (pin-slots! ctx (cdr cpus) (fx+ i 1)))))
+
+;; Reads the flags written by the eight different workers, including the caller.
+(def- all-pinned? ((ctx i64) (i i64)) -> bool !ffi
+  (or (= i 8) (and (= (ffi-read-i64 ctx (fx+ 64 (fx* i 8))) 1) (all-pinned? ctx (fx+ i 1)))))
+
+;; Failing to pin is not a benchmark failure; timings are labeled instead.
+(def- affinity-label ((pool tp/CpuPool)) -> str (!actors !ffi !fs-ro !try !dyn)
+  (let* ((old (buf 128)) (ctx (buf 128))
+         (cpus (if (= (c-get-affinity 0 128 old) 0) (mask-cpus old 0 8) nil)))
+    (ffi-memset ctx 0 128)
+    (let ((ok (if (= (length cpus) 8)
+                (progn
+                  (pin-slots! ctx cpus 0)
+                  (let ((r (tp/cpu-parallel-for-c! pool 8 1 (ffi-callback pin-worker ((lo i64) (hi i64) (ctx c-ptr)) -> i64) ctx)))
+                    (if (and (eq (car r) 'ok) (= (cdr r) 8) (all-pinned? ctx 0)) t
+                      (progn (tp/cpu-parallel-for-c! pool 8 1
+                               (ffi-callback unpin-worker ((lo i64) (hi i64) (mask c-ptr)) -> i64) old) nil)))) nil)))
+      (free-all (list old ctx))
+      (if ok "pinned" "unpinned"))))
+
+;; Eight equal independent shards: column moments cannot be row-split without changing the operation.
+(struct Work (op i64) (n i64) (d i64) (x i64) (y i64) (o i64) (v i64) (nb i64) (ob i64) (vb i64))
+
+;; Fills byte-range values without lo/hi outliers or separable rows and columns.
+(def- fill-byte-range! ((p i64) (i i64) (end i64)) -> i64 !ffi
+  (if (= i end) 0
+    (let ((k (fx+ i 7)))
+      (put32 p i (f64 (fxand (fx* k (fx+ 551 (fxmod k 29))) 255)))
+      (fill-byte-range! p (fx+ i 1) end))))
+
+;; Deterministic f64 uniforms strictly inside (0,1), including for Box-Muller.
+(def- bench-rng ((state i64)) -> i64
+  (fxand (fx+ (fx* state 1664525) 1013904223) 4294967295))
+
+;; Maps the 32-bit state into the open unit interval.
+(def- uniform01 ((state i64)) -> f64
+  (f64/ (f64+ (f64 state) 0.5) 4294967296.0))
+
+;; Generates matched off-zero fixtures; setup and Box-Muller are outside timing.
+(def- fill-columns! ((p i64) (i i64) (end i64) (state i64) (lo f64) (span f64) (normal bool)) -> i64 !ffi
+  (if (= i end) 0
+    (let* ((a (bench-rng state)) (b (if normal (bench-rng a) a)) (u (uniform01 a))
+           (v (if normal
+                (f64+ 3.0 (f64* (f64sqrt (f64* -2.0 (c-log u))) (c-cos (f64* 6.283185307179586 (uniform01 b)))))
+                (f64+ lo (f64* span u)))))
+      (put32 p i v)
+      (fill-columns! p (fx+ i 1) end b lo span normal))))
+
+;; Allocate and populate only the spans used by this operation.
+(def- make-work! ((op i64) (n i64) (d i64) (kind str)) -> Work !ffi
+  (let* ((nb (fx* 4 (fx* n d))) (ob (case op (0 (fx* d 4)) (3 (fx* n 4)) (else nb)))
+         (vb (if (= op 0) ob 0)) (x (buf (fx* 8 nb))) (y (buf (if (= op 3) (fx* 8 nb) 0)))
+         (o (buf (fx* 8 ob))) (v (buf (fx* 8 vb))))
+    (let ((end (fx* 8 (fx* n d))))
+      (cond
+        ((equal kind "0..255") (fill-byte-range! x 0 end))
+        ((equal kind "100..200") (fill-columns! x 0 end 7 100.0 100.0 nil))
+        ((equal kind "1..2") (fill-columns! x 0 end 7 1.0 1.0 nil))
+        ((equal kind "15..35") (fill-columns! x 0 end 7 15.0 20.0 nil))
+        ((equal kind "1e6+[0,1]") (fill-columns! x 0 end 7 1000000.0 1.0 nil))
+        ((equal kind "N(3,1)") (fill-columns! x 0 end 7 0.0 0.0 t))
+        (t (fill x 0 end 7 0.0))))
+    (if (= op 3) (fill y 0 (fx* 8 (fx* n d)) 131 0.0) 0)
+    (make-work op n d x y o v nb ob vb)))
+
+;; Starts EMA from the same state and poisons other outputs before each sample.
+(def- reset-work! ((w Work)) -> i64 !ffi
+  (ffi-memset (work-o w) (if (= (work-op w) 1) 63 255) (fx* 8 (work-ob w)))
+  (if (= (work-op w) 0) (ffi-memset (work-v w) 255 (fx* 8 (work-vb w))) 0)
+  0)
+
+;; Runs the production ABI over one shard. The callback passes the chosen DSO entry only.
+(def- work-shard ((w Work) (api Api) (i i64)) -> i64 !ffi
+  (let* ((n (work-n w)) (d (work-d w)) (xb (fx* i (work-nb w)))
+         (x (ffi-ptr-add (work-x w) xb)) (o (ffi-ptr-add (work-o w) (fx* i (work-ob w)))))
+    (case (work-op w)
+      (0 (col api x o (ffi-ptr-add (work-v w) (fx* i (work-vb w))) n d 0))
+      (1 (ema api o x (fx* n d) 0.375))
+      (2 (l2 api o x n d 0.125))
+      (else (corr api o x (ffi-ptr-add (work-y w) xb) n d)))))
+
+;; Kernel-only repeats on a parked worker's disjoint shards, with a checked return code.
+(def- work-loop! ((w Work) (api Api) (lo i64) (hi i64) (i i64) (reps i64)) -> i64 !ffi
+  (cond ((= reps 0) 1)
+        ((= i hi) (work-loop! w api lo hi lo (fx- reps 1)))
+        ((not (= (work-shard w api i) 0)) 0)
+        (t (work-loop! w api lo hi (fx+ i 1) reps))))
+
+;; Decodes only plain integers; the Alien heaps and their objects stay thread-local.
+(def- run-worker ((lo i64) (hi i64) (ctx int)) -> i64 !ffi
+  (let ((f (ffi-read-i64 ctx 0)))
+    (work-loop! (make-work (ffi-read-i64 ctx 16) (ffi-read-i64 ctx 24) (ffi-read-i64 ctx 32)
+                  (ffi-read-i64 ctx 40) (ffi-read-i64 ctx 48) (ffi-read-i64 ctx 56) (ffi-read-i64 ctx 64)
+                  (ffi-read-i64 ctx 72) (ffi-read-i64 ctx 80) (ffi-read-i64 ctx 88))
+      (make-api f f f f 0 0) lo hi lo (ffi-read-i64 ctx 8))))
+
+;; Writes the worker descriptor before starting the timed dispatch.
+(def- descriptor! ((p i64) (w Work) (api Api) (reps i64)) -> i64 !ffi
+  (ffi-write-i64 p 0 (case (work-op w) (0 (api-col api)) (1 (api-ema api)) (2 (api-l2 api)) (else (api-corr api))))
+  (ffi-write-i64 p 8 reps)
+  (ffi-write-i64 p 16 (work-op w)) (ffi-write-i64 p 24 (work-n w)) (ffi-write-i64 p 32 (work-d w))
+  (ffi-write-i64 p 40 (work-x w)) (ffi-write-i64 p 48 (work-y w)) (ffi-write-i64 p 56 (work-o w))
+  (ffi-write-i64 p 64 (work-v w)) (ffi-write-i64 p 72 (work-nb w))
+  (ffi-write-i64 p 80 (work-ob w)) (ffi-write-i64 p 88 (work-vb w))
+  0)
+
+;; Includes dispatch and worker synchronization, but excludes fixture setup and validation.
+(def- sample! ((w Work) (api Api) (pool tp/CpuPool) (ctx i64) (reps i64) (timed bool)) -> i64 (!io !actors !ffi !try !dyn)
+  (reset-work! w)
+  (descriptor! ctx w api reps)
+  (let* ((start (if timed (sys-time-ns) 0))
+         (r (tp/cpu-parallel-for-c! pool 8 1 (ffi-callback run-worker ((lo i64) (hi i64) (ctx c-ptr)) -> i64) ctx))
+         (ns (if timed (fx- (sys-time-ns) start) 0)))
+    (must! (and (eq (car r) 'ok) (= (cdr r) (tp/cpu-pool-threads pool)) (or (not timed) (> ns 0)))
+      (cat "benchmark dispatch: " (str r)))
+    ns))
+
+;; Reference the first EMA update from the nonzero byte-filled starting destination.
+(def- ema-once-gap ((x i64) (o i64) (i i64) (n i64) (gap f64)) -> f64 !ffi
+  (if (= i n) gap
+    (let ((want (f64+ (f64* 0.375 (f32-bits->f64 1061109567)) (f64* 0.625 (at32 x i)))))
+      (ema-once-gap x o (fx+ i 1) n (worst-gap gap (at32 o i) want)))))
+
+;; Validates every output from each dispatch arm and thread count against independent f64 arithmetic.
+(def- check-work! ((w Work) (i i64)) -> i64 !ffi
+  (if (= i 8) 0
+    (let* ((n (work-n w)) (d (work-d w)) (xb (fx* i (work-nb w)))
+           (x (ffi-ptr-add (work-x w) xb)) (o (ffi-ptr-add (work-o w) (fx* i (work-ob w))))
+           (gap (case (work-op w)
+                  (0 (col-gap x o (ffi-ptr-add (work-v w) (fx* i (work-vb w))) n d 0 0 0.0))
+                  (1 (ema-once-gap x o 0 (fx* n d) 0.0))
+                  (2 (row-gap x 0 o 0 0 n d 0.125 0.0))
+                  (else (row-gap x (ffi-ptr-add (work-y w) xb) 0 o 0 n d 0.125 0.0)))))
+      (close! gap (cat "benchmark f64 reference op=" (str (work-op w)) " shard=" (str i)))
+      (check-work! w (fx+ i 1)))))
+
+;; Insertion is bounded to five samples; retain spread as well as the median.
+(def- insert-sample ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (<= x (car xs))) (cons x xs) (cons (car xs) (insert-sample x (cdr xs)))))
+
+;; Alternate A/B then B/A within each thread count to balance order effects.
+(def- sample-pairs! ((w Work) (avx Api) (base Api) (pool tp/CpuPool) (ctx i64) (reps i64) (i i64)
+                     (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64)) (!io !actors !ffi !try !dyn)
+  (if (= i 5) (cons a b)
+    (let* ((even (= (fxand i 1) 0)) (x (sample! w (if even avx base) pool ctx reps t))
+           (y (sample! w (if even base avx) pool ctx reps t)))
+      (sample-pairs! w avx base pool ctx reps (fx+ i 1)
+        (insert-sample (if even x y) a) (insert-sample (if even y x) b)))))
+
+;; Times paired dispatch after both widths and both arms have passed their full oracles.
+(def- timing-row! ((w Work) (avx Api) (base Api) (pool tp/CpuPool) (ctx i64) (label str) (reps i64) (bytes i64))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((samples (sample-pairs! w avx base pool ctx reps 0 nil nil)) (a (car samples)) (b (cdr samples))
+         (avx-ns (f64 (nth 2 a))) (base-ns (f64 (nth 2 b))) (r (f64 reps)))
+    (print (cat label " " (str (tp/cpu-pool-threads pool)) "T bytes=" (str bytes) " reps=" (str reps)
+             " AVX512_ns=" (str (f64/ avx-ns r)) " scalar_ns=" (str (f64/ base-ns r))
+             " speedup=" (str (f64/ base-ns avx-ns)) "x AVX512_GB/s=" (str (f64/ (f64* (f64 bytes) r) avx-ns))
+             " scalar_GB/s=" (str (f64/ (f64* (f64 bytes) r) base-ns))
+             " batch_ranges_ns=" (str (car a)) ":" (str (nth 4 a)) "/" (str (car b)) ":" (str (nth 4 b))))
+    0))
+
+;; Logical API bytes per batch: read each input once and write each output once.
+(def- work-bytes ((w Work)) -> i64
+  (fx* 8 (fx+ (fx* (if (= (work-op w) 3) 2 1) (work-nb w))
+           (fx+ (fx* (if (= (work-op w) 1) 2 1) (work-ob w)) (work-vb w)))))
+
+;; Checks the entire workload at all requested widths before the first timed sample.
+(def- bench-case! ((op i64) (n i64) (d i64) (kind str) (affinity str) (reps i64) (avx Api) (base Api)
+                   (one tp/CpuPool) (eight tp/CpuPool)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((w (make-work! op n d kind)) (ctx (buf 96))
+         (both (or (equal kind "cache") (equal kind "DRAM")))
+         (label (cat affinity " " kind " " (at #("column" "EMA" "L2" "Pearson") op)
+                  " 8x(" (str n) "x" (str d) ")")) (nb (work-bytes w)))
+    (sample! w avx one ctx 1 nil) (check-work! w 0)
+    (sample! w base one ctx 1 nil) (check-work! w 0)
+    (if both
+      (progn (sample! w avx eight ctx 1 nil) (check-work! w 0) (sample! w base eight ctx 1 nil) (check-work! w 0)) 0)
+    (timing-row! w avx base one ctx label reps nb)
+    (if both (timing-row! w avx base eight ctx label reps nb) 0)
+    (free-all (list ctx (work-x w) (work-y w) (work-o w) (work-v w)))))
+
+;; Sweep immediately below/above dispatch thresholds plus larger widths.
+(def- crossovers! ((op i64) (ds (list i64)) (tag str) (avx Api) (base Api) (one tp/CpuPool)) -> i64
+    (!io !actors !ffi !try !dyn)
+  (if (null ds) 0
+    (progn
+      (bench-case! op (if (= op 1) 1 128) (car ds) "crossover" tag (if (= op 1) 8192 128) avx base one one)
+      (crossovers! op (cdr ds) tag avx base one))))
+
+;; Checks the byte-range crossover on odd widths and adjacent full tiles.
+(def- byte-range-bench! ((tag str) (avx Api) (base Api) (one tp/CpuPool)) -> i64 (!io !actors !ffi !try !dyn)
+  (bench-case! 0 16 32 "0..255" tag 4096 avx base one one)
+  (bench-case! 0 16 33 "0..255" tag 4096 avx base one one)
+  (bench-case! 0 128 33 "0..255" tag 1024 avx base one one)
+  (bench-case! 0 1024 33 "0..255" tag 128 avx base one one)
+  (bench-case! 0 128 64 "0..255" tag 512 avx base one one)
+  (bench-case! 0 128 65 "0..255" tag 512 avx base one one))
+
+;; Compare the same shapes for each distribution, with and without a masked tail.
+(def- column-sweep! ((kinds (list str)) (tag str) (avx Api) (base Api) (one tp/CpuPool)) -> i64
+    (!io !actors !ffi !try !dyn)
+  (if (null kinds) 0
+    (let ((kind (car kinds)))
+      (bench-case! 0 16 33 kind tag 4096 avx base one one)
+      (bench-case! 0 128 32 kind tag 1024 avx base one one)
+      (bench-case! 0 128 65 kind tag 512 avx base one one)
+      (bench-case! 0 1024 128 kind tag 32 avx base one one)
+      (column-sweep! (cdr kinds) tag avx base one))))
+
+;; Cache and DRAM sizes are per shard; dispatch comparisons keep the total batch size fixed.
+(def- bench-kernels! ((op i64) (tag str) (avx Api) (base Api) (one tp/CpuPool) (eight tp/CpuPool)) -> i64
+    (!io !actors !ffi !try !dyn)
+  (if (= op 4) 0
+    (progn
+      (if (= op 0)
+        (progn (bench-case! op 15 32 "crossover" tag 1024 avx base one one)
+               (bench-case! op 16 32 "crossover" tag 1024 avx base one one)) 0)
+      (crossovers! op (case op (0 '(15 17 31 32 33 64 128)) (1 '(7 15 16 17 32 128))
+                         (2 '(15 31 32 33 64 128)) (else '(17 31 63 64 65 128))) tag avx base one)
+      (bench-case! op 128 256 "cache" tag 32 avx base one eight)
+      (bench-case! op 16384 128 "DRAM" tag 1 avx base one eight)
+      (bench-kernels! (fx+ op 1) tag avx base one eight))))
+
+;; Loads independently cached native and forced-fallback images before creating any threads.
+(def- bench-child! ((path str) (forced str) (mode str)) -> i64 (!io !actors !ffi !fs-ro !try !dyn)
+  (let* ((h (c-dlopen path 2)) (_ (must! (not (= h 0)) "benchmark native dlopen failed"))
+         (avx (load-api h)) (has (call-c-fn (c-fn () -> i64) (api-has avx))))
+    (if (= has 0) (print "[SKIP] stats benchmark: CPU or OS does not expose AVX-512")
+      (progn
+        (must! (= (c-setenv "ALIEN_NO_AVX512" "1" 1) 0) "benchmark setenv failed")
+        (let* ((b (c-dlopen forced 2)) (_ (must! (and (not (= b 0)) (not (= b h))) "benchmark fallback dlopen failed"))
+               (base (load-api b)))
+          (must! (= (call-c-fn (c-fn () -> i64) (api-has base)) 0) "benchmark forced probe failed")
+          (must! (= (c-unsetenv "ALIEN_NO_AVX512") 0) "benchmark unsetenv failed")
+          (let* ((one (tp/cpu-pool-create 1)) (eight (tp/cpu-pool-create 8))
+                 (_ (must! (= (tp/cpu-pool-threads eight) 8) "benchmark could not start eight workers"))
+                 (tag (affinity-label eight)) (info (s/split-lines (read-file "/proc/cpuinfo"))))
+            (print (cat "AVX-512 statistics -O2, " (if (equal tag "pinned") tag "unpinned (host did not enforce CPU affinity)")))
+            (print (cat "CPU: " (proc-field info "model name\t: ")))
+            (if (equal tag "pinned")
+              (print (cat "1T effective CPU: " (proc-field (s/split-lines (read-file "/proc/thread-self/status")) "Cpus_allowed_list:"))) 0)
+            (print (cat "flags: " (proc-field info "flags\t\t: ")))
+            (print "Five paired medians; same eight independent shards at 1T/8T. Logical bytes: column=4*(n*d+2*d), EMA=12*n*d, L2=8*n*d, Pearson=4*(2*n*d+n) per shard; repeated reads, write allocation and cache traffic excluded.")
+            (print "Every arm checked against f64 before timing. Column variance sums centered squares; EMA splits beta before narrowing.")
+            (byte-range-bench! tag avx base one)
+            (column-sweep! '("100..200" "1..2" "15..35" "N(3,1)" "1e6+[0,1]" "centered") tag avx base one)
+            (if (equal mode "1") (bench-kernels! 0 tag avx base one eight) 0)
+            (must! (= (tp/cpu-pool-destroy! eight) 7) "benchmark workers did not join"))
+          (must! (= (c-dlclose b) 0) "benchmark fallback dlclose failed"))))
+    (must! (= (c-dlclose h) 0) "benchmark native dlclose failed")))
+
+;; Checks one optimization level, including that bare-metal code has no undefined symbols.
+(def- profile! ((self str) (alien str) (cc (list str)) (nm str) (dir str) (opt str)) -> i64 (!io !exec)
+  (let ((obj (cat dir "/stats" opt ".o")) (bare (cat dir "/bare" opt ".o")) (so (cat dir "/stats" opt ".so"))
+        (mode (sh/getenv-or "ALIEN_V512_STATS_BENCH" "")))
+    (verified-object! alien opt "x86-64-linux" obj)
+    (verified-object! alien opt "x86-64-none" bare)
+    (must! (equal (s/trim (step! "nm -u" (sh/exec-cmd (list nm "-u" bare) ""))) "") "bare ELF has undefined symbols")
+    (step! "shared link" (sh/exec-cmd (append cc (list "-shared" "-Wl,-z,defs" obj "-o" so)) ""))
+    (run-arm! self so nil)
+    (run-arm! self so t)
+    (print (cat "[PASS] " opt " IR verified on Linux and bare metal; no bare undefined symbols"))
+    (if (and (equal opt "-O2") (or (equal mode "1") (equal mode "columns")))
+      (let ((forced (cat dir "/stats-forced.so")))
+        (step! "fallback shared link" (sh/exec-cmd (append cc (list "-shared" "-Wl,-z,defs" obj "-o" forced)) ""))
+        (print (s/trim (step! "stats benchmark" (sh/exec-env (list (cons "ALIEN_NO_AVX512" nil))
+                                     (list self "--bench" so forced mode) ""))))) 0)
+    0))
+
+;; Builds and tests in isolated scratch; verifies the original override is exactly unchanged.
+(def- parent! ((self str)) -> i64 (!io !exec !ffi !fs-ro !try)
+  (let* ((host (s/trim (step! "uname" (sh/exec-cmd '("uname" "-sm") ""))))
+         (alien (sh/getenv-or "ALIEN" "build/alien")) (nm (sh/which "nm")) (cc (ch/cc-command)))
+    (cond
+      ((not (equal host "Linux x86_64")) (print "[SKIP-SUITE] simd_v512_stats: requires Linux x86-64") 0)
+      ((not (sh/exec-p alien)) (print "[SKIP-SUITE] simd_v512_stats: alien not found") 0)
+      ((null nm) (print "[SKIP-SUITE] simd_v512_stats: nm not found") 0)
+      ((null cc) (print "[SKIP-SUITE] simd_v512_stats: C linker not found") 0)
+      (t
+       (let ((before (override-value)))
+         (sh/with-temp-dir "simd_v512_stats"
+           (lambda ((dir str)) -> i64
+             (profile! self alien cc nm dir "-O1")
+             (profile! self alien cc nm dir "-O2")))
+         (must! (equal (override-value) before) "ALIEN_NO_AVX512 changed in the parent")
+         (print "[PASS] exact ALIEN_NO_AVX512 preservation")
+         0)))))
+
+;; Entry point used by the runtime test runner and by its two isolated child arms.
+(def main () -> i64 (!io !exec !ffi !fs-ro !try !actors !dyn)
+  (let ((argv (sys-argv)))
+    (match (cdr argv)
+      ((list "--child" path arm) (child! path arm))
+      ((list "--bench" path forced mode) (bench-child! path forced mode))
+      (nil (parent! (car argv)))
+      (_ (error "usage: test_simd_v512_stats [--child LIB {native|fallback} | --bench NATIVE_LIB FALLBACK_LIB {1|columns}]")))))
