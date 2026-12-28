@@ -223,13 +223,15 @@
 ;; Group 3: ADMD deletion encoding, bitmap tests, attach, and live-df verification.
 (def- g3-admd-deletes-and-attach () -> i64
   (let* ((sd (mk-def 3 2 t nil))
-         ;; 11 docs: the bitmap takes 2 bytes and leaves 5 pad bits in byte 1.
+         ;; 13 docs: the bitmap takes 2 bytes and leaves 3 pad bits in byte 1.
          (idx (flush-rows (new-index sd)
-                (append (list (row 10 "alpha delta" "shared common" 10) (row 20 "alpha gamma" "shared" 20)
-                              (row 30 "beta gamma" "common" 30) (row 40 "alpha beta" "rare" nil))
+                (append (list (row 10 "alpha alpine delta" "shared common" 10) (row 20 "alpha alpine gamma" "shared" 20)
+                              (row 30 "beta gamma" "common" 30) (row 40 "alpha alpine beta" "rare" nil)
+                              (row 45 "alpine" "" nil) (row 50 "alpinist" "only" nil))
                         (term-rows 0 7))))
          (some (srch/search-delete (srch/search-delete (srch/search-delete idx 10) 30) 1000))
-         (every (seg-of (delete-range (srch/search-delete (srch/search-delete some 20) 40) 1003 1020 3))))
+         (every (seg-of (delete-range (srch/search-delete (srch/search-delete
+                                        (srch/search-delete (srch/search-delete some 20) 40) 45) 50) 1003 1020 3))))
     (steps
       (ok raw 301 (sseg/search-seg-encode sd (seg-of idx)))
       (ok v 302 (sseg/search-seg-open raw))
@@ -237,22 +239,31 @@
       (ok dr0 304 (sseg/search-del-decode d0))
       (is 305 (sseg/searchdelrec-deleted-count dr0) 0 306 (len (sseg/searchdelrec-bitmap dr0)) 2)
       (no 307 (sseg/search-del-is-deleted-p dr0 0) 308 (sseg/search-del-is-deleted-p dr0 -1)
-          309 (sseg/search-del-is-deleted-p dr0 11))
+          309 (sseg/search-del-is-deleted-p dr0 13))
       (ok d1 310 (sseg/search-del-encode sd (seg-of some)))
       (ok env 311 (sseg/search-del-wrap-adms (dummy-fp) 1 3 2 55 2 d1))
       (ok pr 312 (sseg/search-del-unwrap-adms env))
       (let dr1 (cdr pr))
       (ok att 313 (sseg/search-seg-attach-del v dr1))
+      (let ord20 (sseg/search-seg-view-find-pk v 20))
+      (let overlay (sa/mseg-with-delete att (map) (map) ord20))
+      (let deleted (car overlay))
       (is 314 (sseg/searchdelrec-deleted-count dr1) 3)
       (yes 315 (sseg/search-del-is-deleted-p dr1 (sseg/search-seg-view-find-pk v 10)))
-      (no 316 (sseg/search-del-is-deleted-p dr1 (sseg/search-seg-view-find-pk v 20)))
+      (no 316 (sseg/search-del-is-deleted-p dr1 ord20))
       (yes 317 (sseg/search-del-is-deleted-p dr1 (sseg/search-seg-view-find-pk v 30)))
       ;; "delta" was only in deleted 10, "rare" only in live 40, and "shared" in 10 and live 20.
       (is 318 (sseg/search-seg-attached-live-df att "delta") 0 319 (sseg/search-seg-attached-live-df att "rare") 1
           320 (sseg/search-seg-attached-live-df att "shared") 1 321 (sseg/search-seg-attached-live-df att "missing") 0)
+      ;; The first posting is deleted by ADMD, the second by the overlay. Neither spends k.
+      (is 326 (sa/mseg-term-live-df att (cdr overlay) "alpine") 2
+          327 (sa/mseg-take-k-exact att deleted "alpine" 1) (list 40))
+      ;; k=3 must reach both terms; k=2 must still take both live alpine hits.
+      (is 328 (sa/mseg-take-k-prefix att deleted "alpi" 3) (list 40 45 50)
+          328 (sa/mseg-take-k-prefix att deleted "alpi" 2) (list 40 45))
       (ok d2 322 (sseg/search-del-encode sd every))
       (ok dr2 323 (sseg/search-del-decode d2))
-      (is 324 (sseg/searchdelrec-deleted-count dr2) 11)
+      (is 324 (sseg/searchdelrec-deleted-count dr2) 13)
       (ok _ 325 (sseg/search-seg-materialize v (srch/searchseg-seg-id every) dr2)))))
 
 ;; Keys and exact score bits of hits.
