@@ -199,7 +199,7 @@
            ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_NOENT" e nil))))
            ((res/Ok re)
             (let* ((rec (car re)) (ent (cdr re))
-                   (rp-ok (if (equal (vbr/vaultbrowserctx-rp-id ctx) (abi/vaultplainentry-rp-id ent)) 1 0))
+                   (rp-ok (if (cr/ct-eq (vbr/vaultbrowserctx-rp-id ctx) (abi/vaultplainentry-rp-id ent)) 1 0))
                    (ch-ok (if (and (fx= (vbr/vaultbrowserctx-ceremony-id ctx) (vl/vaultauthlease-ceremony-id l))
                                    (cr/ct-eq (cr/sha256 (vbr/vaultbrowserctx-rp-challenge ctx))
                                              (vl/vaultauthlease-rp-chal-digest l))) 1 0)))

@@ -16,6 +16,7 @@
   (import result :as res)
   (import crypto :as cr)
   (import crypto_safe :as cs)
+  (import base64 :as b64)
   (import os.vault_access :as va)
   (import os.vault_ui_abi :as ui)
   (import os.vault_abi :as abi)
@@ -99,27 +100,6 @@
           ((fx= alg (abi/VLT-SSH-MLDSA65)) "ssh-mldsa-65@alien")
           (t "")))
 
-  ;; Standard RFC 4648 unpadded Base64 (`+/`) matching OpenSSH `sshkey_fingerprint` / `ssh-keygen -E sha256 -lf`!
-  (def- b64std-char ((v i64)) -> i64
-    (cond ((fx< v 26) (fx+ 65 v))
-          ((fx< v 52) (fx+ 97 (fx- v 26)))
-          ((fx< v 62) (fx+ 48 (fx- v 52)))
-          ((fx= v 62) 43)
-          (t 47)))
-
-  ;; Standard RFC 4648 unpadded Base64 (`+/`) into one pre-sized !strbuf matching OpenSSH `sshkey_fingerprint`.
-  (def- b64std-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str sb)
-      (let* ((rem (fx- n i))
-             (b0 (byte s i))
-             (b1 (if (fx>= rem 2) (byte s (fx+ i 1)) 0))
-             (b2 (if (fx>= rem 3) (byte s (fx+ i 2)) 0))
-             ((s1 !strbuf) (strbuf-push-byte! sb (b64std-char (fxshr b0 2))))
-             ((s2 !strbuf) (strbuf-push-byte! s1 (b64std-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
-             ((s3 !strbuf) (if (fx>= rem 2) (strbuf-push-byte! s2 (b64std-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))) s2))
-             ((s4 !strbuf) (if (fx>= rem 3) (strbuf-push-byte! s3 (b64std-char (fxand b2 63))) s3)))
-        (b64std-loop s (fx+ i 3) n s4))))
-
   ;; Canonical OpenSSH wire public key blob: string(alg) || string(raw_pk).
   (def vlt-ssh-pubkey-wire ((alg i64) (pk-raw str)) -> (res/Result str str)
     (let ((nm (alg-name-of alg)))
@@ -130,10 +110,11 @@
          (res/Ok (cat (ssh-str nm) (ssh-str pk-raw))))
         (t (res/Err "ERR_ARG: invalid SSH key algorithm or public key length")))))
 
-  ;; Canonical OpenSSH SHA-256 fingerprint ("SHA256:<standard-base64-no-pad>").
+  ;; Canonical OpenSSH SHA-256 fingerprint ("SHA256:<standard-base64-no-pad>"). A digest is always 32 bytes, so the
+  ;; padded text from base64/base64-encode-ct is always 44 bytes and keeping 43 of them drops the one pad byte.
   (def vlt-ssh-fingerprint ((pubkey-wire str)) -> str
-    (let ((dig (cr/sha256 pubkey-wire)))
-      (cat "SHA256:" (b64std-loop dig 0 (len dig) (strbuf-new 44)))))
+    (let ((text (b64/base64-encode-ct (cr/sha256 pubkey-wire))))
+      (cat "SHA256:" (strbuf-to-str (strbuf-push-slice! (strbuf-new 43) text 0 43)))))
 
   ;; Canonical OpenSSH wire signature blob enforcing exact algorithm signature widths (64 B / 3309 B)!
   (def vlt-ssh-sig-wire ((alg i64) (sig-raw str)) -> (res/Result str str)
@@ -429,7 +410,7 @@
                  (cond
                    ((not (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-OS-SSH)))
                     (res/Err "ERR_ARG: entry is not CRED-OS-SSH-KEY"))
-                   ((not (equal (abi/vaultplainentry-target ent) exp-tgt))
+                   ((not (cr/ct-eq (abi/vaultplainentry-target ent) exp-tgt))
                     (res/Err "ERR_PERM: SSH key host binding mismatch"))
                    (t
                     (match (vs/vlt-ssh-sign sess eid transcript rng)
@@ -547,7 +528,7 @@
               ((res/Ok pair0)
                (let ((ent (cdr pair0)))
                  (if (not (and (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-OS-SSH))
-                               (equal (abi/vaultplainentry-target ent) (cat "os://ssh/" h))))
+                               (cr/ct-eq (abi/vaultplainentry-target ent) (cat "os://ssh/" h))))
                    (res/Err "ERR_PERM: SSH key kind or host mismatch")
                    (match (vs/vlt-ssh-sign-ed25519-entry sess eid ent transcript)
                      ((res/Err e) (res/Err e))

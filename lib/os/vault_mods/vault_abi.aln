@@ -1,13 +1,14 @@
 ;;; lib/os/vault_abi.aln -- AlienKey canonical wire ABI (`AOSVLT1`, `AOSVP1`), typed origin/path
 ;;; normalizers, Base32 enrollment normalizer, and `os.sys`-aligned error helpers.
 ;;;
-;;; Pure (--caps none --strict-types); imports ONLY result, base32, os.vault_access, os.vault_ui_abi
+;;; Pure (--caps none --strict-types); imports ONLY result, base32, ct, os.vault_access, os.vault_ui_abi
 ;;; (zero os.sys traps, zero crypto primitives outside runtime builtin sha256).
 ;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 2.2, 3.1, 3.2, 4.2.
 
 (module os.vault_abi
   (import result :as res)
   (import base32 :as b32)
+  (import ct :as ct)
   (import os.vault_access :as va)
   (import os.vault_ui_abi :as ui)
   (export
@@ -115,9 +116,13 @@
   ;; Committed post-burn/post-debit error returned inside os-ok (never rolled back by os-trap).
   (struct VaultCommittedErr (code str) (detail str) (indeterminate bool))
 
-  ;; Lowercase hex alphabet for SHA-256 digests.
+  ;; A boolean verdict as a 0/1 bit, so several verdicts can combine arithmetically instead of through `and`.
+  (def- b2i ((b bool)) -> i64 (if b 1 0))
+
+  ;; Lowercase hex digit for a nibble, by arithmetic alone: nibbles of 10 and above get 39 more to reach 'a'. Callers
+  ;; hex-encode tokens as well as digests, so this avoids both a branch and a table address that depends on the nibble.
   (def- hex-char ((n i64)) -> i64
-    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+    (fx+ (fx+ n 48) (fxand 39 (fxshr (fx- 9 n) 60))))
 
   ;; Hex-encode bytes loop into !strbuf.
   (def- hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -252,10 +257,13 @@
       (cat "https://" (vaultorigin-host o))
       (cat "https://" (vaultorigin-host o) ":" (str (vaultorigin-port o)))))
 
-  ;; Exact typed equality on two VaultOrigin values.
+  ;; Exact typed equality on two VaultOrigin values. One host may come from a decrypted entry target, so the hosts go
+  ;; through ct/ct-eq rather than `equal`, and both verdicts exist before arithmetic combines them. Lengths still show,
+  ;; because ct-eq answers at once when they differ.
   (def vlt-origin-equal-p ((a VaultOrigin) (b VaultOrigin)) -> bool
-    (and (equal (vaultorigin-host a) (vaultorigin-host b))
-         (fx= (vaultorigin-port a) (vaultorigin-port b))))
+    (let* ((host-eq (ct/ct-eq (vaultorigin-host a) (vaultorigin-host b)))
+           (port-eq (fx= (vaultorigin-port a) (vaultorigin-port b))))
+      (fx= (fxand (b2i host-eq) (b2i port-eq)) 1)))
 
   ;; True iff byte c is in visible path subset [A-Za-z0-9._~/-] (excludes space, %, ?, #, \).
   (def- path-byte-ok-p ((c i64)) -> bool
@@ -284,17 +292,19 @@
     (let ((n (len p)))
       (and (fx>= n 1) (fx<= n max-len) (fx= (byte p 0) 47) (path-scan-loop p 1 n t))))
 
-  ;; Segment-boundary prefix match: "/team" matches "/team" and "/team/1", NOT "/team2".
+  ;; Segment-boundary prefix match: "/team" matches "/team" and "/team/1", NOT "/team2". The prefix may come from a
+  ;; decrypted entry, so its length acts as the public bound first, and ct/ct-eq then compares the whole prefix slice
+  ;; without stopping at a differing byte. Shape validation above still scans both paths as it always has.
   (def vlt-path-prefix-match-p ((req-path str) (prefix str)) -> bool
     (let ((rn (len req-path)) (pn (len prefix)))
       (cond
         ((or (not (vlt-path-valid-p req-path 256)) (not (vlt-path-valid-p prefix 256))) nil)
-        ((equal req-path prefix) t)
-        ((equal prefix "/") t)
-        ((fx< rn pn) nil)
-        ((not (equal (sub req-path 0 pn) prefix)) nil)
-        (t (or (fx= (byte prefix (fx- pn 1)) 47)
-               (and (fx> rn pn) (fx= (byte req-path pn) 47)))))))
+        (t
+         (let* ((prefix-eq (and (fx>= rn pn) (ct/ct-eq (sub req-path 0 pn) prefix)))
+                (boundary (fxor (b2i (fx= rn pn))
+                                (fxor (b2i (fx= (byte prefix (fx- pn 1)) 47))
+                                      (b2i (and (fx> rn pn) (fx= (byte req-path pn) 47)))))))
+           (fx= (fxand (b2i prefix-eq) boundary) 1))))))
 
   ;; Query byte scan loop for strict GET queries ([A-Za-z0-9._~=&-], zero %).
   (def- query-scan-loop ((q str) (i i64) (n i64)) -> bool

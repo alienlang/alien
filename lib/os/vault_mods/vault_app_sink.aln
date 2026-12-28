@@ -150,7 +150,7 @@
            (cert-ok (if (and cid-ok (fx= (abi/vaultcertapprow-sink-certified crow) 1)
                              (not (vl/vlt-k-policy-agent-allowed-p k0 tdom))) 1 0))
            (app-ok (if (and (equal (abi/vaultcertapprow-app-id crow) (vaultappsinkstate-app-id st))
-                            (equal (abi/vaultplainentry-target ent) (cat "app://" (vaultappsinkstate-app-id st))))
+                            (cr/ct-eq (abi/vaultplainentry-target ent) (cat "app://" (vaultappsinkstate-app-id st))))
                      1 0))
            (chal-ok (if (and (not (vaultappchallenge-used ch))
                              (fx= (len nonce32) 32)
