@@ -327,14 +327,32 @@
     (if (fx= (at r 0) 0) t
       (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
 
-;; Builds both x64_leaf_runner and a64_leaf_runner in work_dir, verifies --strict-unpriv MIR & provenance.
-(def- do-build ((work str)) -> i64 (!fs-ro !fs !io !exec)
+;; Compiles the leaf emitter to exe and emits the ML-DSA-65 leaves into pq-dir. The two do not depend on each other and
+;; each builds the whole compiler, so they run side by side. Returns the ML-DSA result, or nil when exe did not build.
+(def- compile-emitters ((emit-src str) (exe str) (pq-dir str)) -> (? (tuple str i64 str str i64)) (!fs-ro !io !exec !actors !try)
+  (let* ((rs (sh/run-parallel 2
+               (list (vec "emitter"
+                          (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                                "--aln-file-arg" emit-src "--out-elf" exe)
+                          nil nil 600)
+                     (vec "mldsa65"
+                          (list "./build/alien-run" "--lib-dir" "lib" "tools/crypto/emit_mldsa65_leaf.aln"
+                                "--out-dir" pq-dir "--arch" "a64")
+                          nil nil 300))))
+         (re (nth 0 rs)))
+    (if (fx= (at re 1) 0) (nth 1 rs)
+      (progn (print-err (cat "FAIL: compile " emit-src "\n" (at re 2) (at re 3))) nil))))
+
+;; Builds both x64_leaf_runner and a64_leaf_runner in work_dir, verifies --strict-unpriv MIR & provenance. The emitter
+;; left in work_dir also holds the HW-HAL emitter (a64_hal_emitter.aln).
+(def- do-build ((work str)) -> i64 (!fs-ro !fs !io !exec !actors !try)
   (let* ((emit-src (cat work "/emitter.aln"))
          (exe (cat work "/emitter"))
          (c-src (cat work "/x64_main.c"))
          (x64-obj (cat work "/x64_leaves.o"))
          (x64-bin (cat work "/x64_leaf_runner"))
-         (a64-bin (cat work "/a64_leaf_runner")))
+         (a64-bin (cat work "/a64_leaf_runner"))
+         (pq-dir (cat work "/pq_a64")))
     (sh/mkdir-p work)
     (write-file emit-src
       (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
@@ -348,10 +366,11 @@
                           (read-file "examples/alien_os/unified_x64/virtio_gpu_input.aln") "\n"
                           (read-file "examples/alien_os/unified_x64/kernel_emit.aln") "\n"
                           (read-file "examples/alien_os/unified_a64/a64_platform_leaves.aln") "\n"
-                          (read-file "examples/alien_os/unified_a64/a64_leaf_emitter.aln") "\n")))
-    (if (not (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
-                           "--aln-file-arg" emit-src "--out-elf" exe) 600))
-      1
+                          (read-file "examples/alien_os/unified_a64/a64_leaf_emitter.aln") "\n"
+                          (read-file "examples/alien_os/unified_a64/a64_hal_leaves.aln") "\n"
+                          (read-file "examples/alien_os/unified_a64/a64_hal_emitter.aln") "\n")))
+    (let* ((rpq (compile-emitters emit-src exe pq-dir)))
+      (if (null rpq) 1
       (let* ((re (sh/exec-timeout 300 nil (list exe "--call" "xa-a64-emit-all" "--args" (str (list work))) ""))
              (va (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--air-file" (cat work "/leaves.a64.airdump") "--strict-unpriv") ""))
              (vt2 (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--air-file" (cat work "/tier2_leaves.a64.airdump") "--strict-unpriv") ""))
@@ -365,16 +384,11 @@
             (print (cat "AArch64 Tier-1 MIR verify: " (s/trim (at va 1))))
             (print (cat "AArch64 Tier-2 MIR verify: " (s/trim (at vt2 1))))
             (print (cat "x86-64 MIR verify: " (s/trim (at vx 1))))
-            (let* ((pq-dir (cat work "/pq_a64"))
-                   (rpq (sh/exec-timeout 300 nil
-                          (list "./build/alien-run" "--lib-dir" "lib"
-                                "tools/crypto/emit_mldsa65_leaf.aln"
-                                "--out-dir" pq-dir "--arch" "a64") ""))
-                   (vpq (if (fx= (at rpq 0) 0)
+            (let ((vpq (if (fx= (at rpq 1) 0)
                           (sh/exec-timeout 120 nil
                             (list "build/alien-ir-verify" "--air-file"
                                   (cat pq-dir "/mldsa65-leaf.a64.airdump") "--strict-unpriv") "")
-                          (vec 1 "" (cat "emit_mldsa65_leaf failed: " (at rpq 1) (at rpq 2))))))
+                          (vec 1 "" (cat "emit_mldsa65_leaf failed: " (at rpq 2) (at rpq 3))))))
               (if (not (fx= (at vpq 0) 0))
                 (progn (print-err (cat "FAIL PQ AArch64 emit/verify:\n" (at vpq 1) (at vpq 2))) 1)
                 (progn
@@ -384,10 +398,10 @@
                   (if (and (run-ok (list "as" "-I" work (cat work "/x64_leaves.S") "-o" x64-obj) 60)
                            (run-ok (list "cc" "-O2" "-Wall" "-Wextra" c-src x64-obj "-o" x64-bin) 60))
                     (progn (print (cat "BUILT: " x64-bin " and " a64-bin)) 0)
-                    1))))))))))
+                    1)))))))))))
 
 ;; CLI entrypoint supporting --emit-vectors <out>, --check, and --build <work_dir>.
-(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !actors !try)
   (let* ((raw (cdr (sys-argv)))
          (args (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw)))
     (cond

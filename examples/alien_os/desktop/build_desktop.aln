@@ -187,18 +187,70 @@
     (need (fx= (at r 0) 0) (cat "gzip failed for " name ": " (at r 2)))
     (len (at r 1))))
 
-;; Compile one TC1 --wasm-import-memory worker module, verify zero Section 5 memory, and return (map cid bytes gzip).
-(def- build-worker ((tdir str) (out-dir str) (name str) (lib-dir str) (app-mod str) (mode-id i64) (max-pages i64))
-    -> (map str any) (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join tdir (cat name "_entry.aln")))
-         (out (sh/path-join out-dir (cat name ".wasm")))
-         (_w (write-file src (worker-entry-src app-mod mode-id)))
-         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
-                               "--wasm-strip" "--wasm-no-eh" "--wasm-import-memory" "--wasm-min-pages" "16"
-                               "--wasm-max-pages" (str max-pages) "--lib-dir" lib-dir
-                               "--file" src "--out-obj" out) ""))
-         (_ok (need (fx= (at r 0) 0) (cat "compile failed for " name ": " (at r 2))))
-         (wb (read-file out))
+;; Compile results by Wasm file name; each is one sh/run-parallel result.
+(type Compiled (map str (tuple str i64 str str i64)))
+
+;; The bytes of a compiled Wasm file; stop with the compiler's error text if its compile failed.
+(def- compiled-wasm ((done Compiled) (out-dir str) (name str)) -> str !fs-ro
+  (let ((r (get done name)))
+    (need (fx= (at r 1) 0) (cat "compile failed for " name ": " (at r 3)))
+    (read-file (sh/path-join out-dir name))))
+
+;; One compile job: `./build/alien` with the shared Web flags, then flags, writing out-dir/name.
+(def- wasm-job ((out-dir str) (name str) (src str) (opt str) (flags (list str))) -> (vec any)
+  (vec name (append (list "./build/alien" "--target" "wasm32-web" "--lib" opt "--wasm-compact" "--wasm-strip" "--wasm-no-eh")
+                    flags (list "--file" src "--out-obj" (sh/path-join out-dir name)))
+       nil nil nil))
+
+;; One TC1 --wasm-import-memory worker compile job; its entry module is written to tdir first.
+(def- worker-job ((tdir str) (out-dir str) (name str) (lib-dir str) (app-mod str) (mode-id i64) (max-pages i64))
+    -> (vec any) (!fs !fs-ro)
+  (let ((src (sh/path-join tdir (cat name "_entry.aln"))))
+    (write-file src (worker-entry-src app-mod mode-id))
+    (wasm-job out-dir (cat name ".wasm") src "-O1"
+              (list "--wasm-import-memory" "--wasm-min-pages" "16" "--wasm-max-pages" (str max-pages) "--lib-dir" lib-dir))))
+
+;; Every direct Wasm compile of the bundle, longest first. The compiles are independent: each reads the source tree and
+;; writes only its own file.
+(def- wasm-jobs ((tdir str) (out-dir str)) -> (list (vec any)) (!fs !fs-ro)
+  (let* ((dsk "examples/alien_os/desktop/") (apps "examples/alien_os/desktop/apps")
+         (pages (lambda ((n str)) -> (list str) (list "--wasm-max-pages" n "--lib-dir" "lib")))
+         (lib (list "--lib-dir" "lib"))
+         (mem32 (lambda ((n str)) -> (list str) (list "--wasm-min-pages" "32" "--wasm-max-pages" n "--lib-dir" "lib"))))
+    (list
+      (worker-job tdir out-dir "ui_decode" "lib" "os.ui_decode" 17 512)
+      (wasm-job out-dir "alien_os_desktop.wasm" (cat dsk "desktop_wasm.aln") "-O1"
+                (list "--gc-size" "1310720" "--wasm-min-pages" "128" "--wasm-max-pages" "4096" "--lib-dir" "lib"))
+      (wasm-job out-dir "vaultd_v2.wasm" (cat dsk "vaultd_v2_wasm.aln") "-O1" (pages "1024"))
+      (wasm-job out-dir "alien_browser_v16.wasm" "examples/alien_browser/browser_wasm_slim.aln" "-O1" lib)
+      (wasm-job out-dir "alien_fs_sync.wasm" (cat dsk "fs_sync_wasm.aln") "-O1" (mem32 "512"))
+      (wasm-job out-dir "vaultd.wasm" (cat dsk "vaultd_wasm.aln") "-O1" (pages "2048"))
+      (wasm-job out-dir "vaultd_pq.wasm" (cat dsk "vaultd_pq_wasm.aln") "-O1" (pages "512"))
+      (wasm-job out-dir "wireless_lab.wasm" "examples/alien_os/wireless_lab/wireless_lab_wasm.aln" "-O2" lib)
+      (wasm-job out-dir "alien_pkg_verify.wasm" (cat dsk "pkg_verify_wasm.aln") "-O1" (mem32 "256"))
+      (wasm-job out-dir "alien_desktop_ui.wasm" (cat dsk "desktop_ui_wasm.aln") "-O1"
+                (list "--wasm-max-pages" "2048" "--lib-dir" apps "--lib-dir" "lib"))
+      (worker-job tdir out-dir "alien_term" apps "alien_term_app" 4 64)
+      (worker-job tdir out-dir "alien_files" apps "app_ui" 3 512)
+      (worker-job tdir out-dir "alien_browser" apps "app_ui" 5 512)
+      (worker-job tdir out-dir "alien_pic" apps "app_ui" 6 512)
+      (worker-job tdir out-dir "sec_inspector" apps "app_ui" 11 512)
+      (worker-job tdir out-dir "alien_key" apps "app_ui" 19 512))))
+
+;; Index sh/run-parallel results by job name.
+(def- index-compiled ((rs (list (tuple str i64 str str i64))) (acc Compiled)) -> Compiled
+  (if (null rs) acc (index-compiled (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; Run every direct Wasm compile, four at a time.
+(def- compile-all ((out-dir str)) -> Compiled (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "osh5_build_"
+    (lambda ((tdir str)) -> Compiled
+      (index-compiled (sh/run-parallel 4 (wasm-jobs tdir out-dir)) (map)))))
+
+;; Verify that a compiled TC1 worker module has zero Section 5 memory, and return (map cid bytes gzip).
+(def- build-worker ((done Compiled) (out-dir str) (name str) (max-pages i64)) -> (map str any) (!io !fs-ro !exec)
+  (let* ((out (sh/path-join out-dir (cat name ".wasm")))
+         (wb (compiled-wasm done out-dir (cat name ".wasm")))
          (sc (check-wasm-magic wb))
          (_sc (need (and (fx= (at sc 0) 1) (fx= (at sc 1) 0))
                     (cat name " must have section 2 imports and ZERO section 5 memory")))
@@ -207,13 +259,8 @@
     (map "file" (cat name ".wasm") "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" max-pages)))
 
 ;; All lazy standalone engines must have no imports and exactly one defined memory.
-(def- compile-lazy ((src str) (out str) (name str) (opt str) (pages (list str))) -> str (!io !fs-ro !exec)
-  (let* ((r (sh/exec-cmd
-              (append (list "./build/alien" "--target" "wasm32-web" "--lib" opt "--wasm-compact"
-                            "--wasm-strip" "--wasm-no-eh")
-                      pages (list "--lib-dir" "lib" "--file" src "--out-obj" out)) ""))
-         (_ok (need (fx= (at r 0) 0) (cat "compile failed for " name ": " (at r 2))))
-         (wb (read-file out)) (sc (check-wasm-magic wb)))
+(def- check-lazy ((done Compiled) (out-dir str) (name str)) -> str !fs-ro
+  (let* ((wb (compiled-wasm done out-dir name)) (sc (check-wasm-magic wb)))
     (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
           (cat name " must have 0 imports and 1 defined memory"))
     wb))
@@ -223,17 +270,16 @@
   (let ((entry (map "file" name "cid" (prof/os-ui-prof-bytes-to-hex (sha256 wb)) "bytes" (len wb) "gzip_bytes" gzb)))
     (put (if (fx> pages 0) (put entry "max_pages" pages) entry) "lazy" t)))
 
-;; Build the opt-in standalone AlienBrowser V16 slim engine and its manifest.
-(def- build-browser-v16 ((out-dir str)) -> (map str any) (!io !fs-ro !exec)
+;; Check the opt-in standalone AlienBrowser V16 slim engine and return its manifest.
+(def- build-browser-v16 ((done Compiled) (out-dir str)) -> (map str any) (!io !fs-ro !exec)
   (let* ((name "alien_browser_v16.wasm") (out (sh/path-join out-dir name))
-         (wb (compile-lazy "examples/alien_browser/browser_wasm_slim.aln" out name "-O1" nil)))
+         (wb (check-lazy done out-dir name)))
     (lazy-manifest name wb (gzip-size out name nil) 0)))
 
 ;; Page and gzip ceilings differ for the production, v2 Lab and PQ brokers.
-(def- build-vault ((out-dir str) (stem str) (pages i64) (kib i64)) -> (map str any) (!io !fs-ro !exec)
+(def- build-vault ((done Compiled) (out-dir str) (stem str) (pages i64) (kib i64)) -> (map str any) (!io !fs-ro !exec)
   (let* ((name (cat stem ".wasm")) (out (sh/path-join out-dir name))
-         (src (cat "examples/alien_os/desktop/" stem "_wasm.aln"))
-         (wb (compile-lazy src out name "-O1" (list "--wasm-max-pages" (str pages))))
+         (wb (check-lazy done out-dir name))
          (gzb (gzip-size out name t))
          (_cap (need (fx<= gzb (fx* kib 1024)) (cat name " gz9 exceeds " (str kib) " KiB budget: " (str gzb)))))
     (lazy-manifest name wb gzb pages)))
@@ -247,12 +293,11 @@
   (if (null req) t
     (and (vec-has-str-p (car req) exps 0 (vec-len exps)) (has-all-exports-p (cdr req) exps))))
 
-;; Compile the opt-in lazy-loaded AlienFS 2-Node AOSYNC1 Merkle Sync sandbox (0 imports, 1 memory, 22 exports, <= 250 KiB gz9).
-(def- build-fs-sync ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+;; Check the opt-in lazy-loaded AlienFS 2-Node AOSYNC1 Merkle Sync sandbox (0 imports, 1 memory, 22 exports, <= 250 KiB gz9).
+(def- build-fs-sync ((done Compiled) (out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
   (let* ((out (sh/path-join out-dir "alien_fs_sync.wasm"))
          (gz-out (cat out ".gz"))
-         (wb (compile-lazy "examples/alien_os/desktop/fs_sync_wasm.aln" out "alien_fs_sync.wasm" "-O1"
-                           (list "--wasm-min-pages" "32" "--wasm-max-pages" "512")))
+         (wb (check-lazy done out-dir "alien_fs_sync.wasm"))
          (exps (wasm-exports wb))
          (_ex (need (fx= (vec-len exps) 22) (cat "alien_fs_sync.wasm must export exactly 22 symbols, got " (str (vec-len exps)))))
          (_en (need (has-all-exports-p (list "memory:memory" "fs_sync_req_ptr:function" "fs_sync_cmd:function"
@@ -267,12 +312,11 @@
     (map "file" "alien_fs_sync.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb
          "min_pages" 32 "max_pages" 512 "exports" exps "lazy" t)))
 
-;; Compile the opt-in lazy-loaded AlienStore AOSPKG2 verifier (0 imports, 1 defined memory, <= 160 KiB gz9).
-(def- build-pkg-verify ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+;; Check the opt-in lazy-loaded AlienStore AOSPKG2 verifier (0 imports, 1 defined memory, <= 160 KiB gz9).
+(def- build-pkg-verify ((done Compiled) (out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
   (let* ((out (sh/path-join out-dir "alien_pkg_verify.wasm"))
          (gz-out (cat out ".gz"))
-         (wb (compile-lazy "examples/alien_os/desktop/pkg_verify_wasm.aln" out "alien_pkg_verify.wasm" "-O1"
-                           (list "--wasm-min-pages" "32" "--wasm-max-pages" "256")))
+         (wb (check-lazy done out-dir "alien_pkg_verify.wasm"))
          (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
          (gz (sh/exec-cmd (list "gzip" "-9" "-k" "-f" out) ""))
          (_gzok (need (fx= (at gz 0) 0) (cat "gzip -9 failed for alien_pkg_verify.wasm: " (at gz 2))))
@@ -317,21 +361,19 @@
                           (cat "alien_audio_dsp.unshared.wasm gzip exceeds 40 KiB budget: " (str gzb)))))
         (map "file" "alien_audio_dsp.unshared.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "lazy" t)))))
 
-;; Compile the opt-in lazy-loaded AlienOS Wireless Lab Wasm32 engine (0 imports, 1 defined memory).
-(def- build-wireless-lab ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+;; Check the opt-in lazy-loaded AlienOS Wireless Lab Wasm32 engine (0 imports, 1 defined memory).
+(def- build-wireless-lab ((done Compiled) (out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
   (let* ((out (sh/path-join out-dir "wireless_lab.wasm"))
-         (wb (compile-lazy "examples/alien_os/wireless_lab/wireless_lab_wasm.aln" out "wireless_lab.wasm" "-O2"
-                           nil))
+         (wb (check-lazy done out-dir "wireless_lab.wasm"))
          (gzb (gzip-size out "wireless_lab.wasm" t))
          (_gcap (need (and (fx> gzb 0) (fx<= gzb 122880))
                       (cat "wireless_lab.wasm gz9 out of (0..122880] budget: " (str gzb)))))
     (lazy-manifest "wireless_lab.wasm" wb gzb 0)))
 
-;; Compile the stateless view-model / policy module every desktop page binds at boot (0 imports, 1 defined memory).
-(def- build-desktop-ui ((out-dir str)) -> (map str any) (!io !fs-ro !exec)
+;; Check the stateless view-model / policy module every desktop page binds at boot (0 imports, 1 defined memory).
+(def- build-desktop-ui ((done Compiled) (out-dir str)) -> (map str any) (!io !fs-ro !exec)
   (let* ((name "alien_desktop_ui.wasm") (out (sh/path-join out-dir name))
-         (wb (compile-lazy "examples/alien_os/desktop/desktop_ui_wasm.aln" out name "-O1"
-                           (list "--wasm-max-pages" "2048" "--lib-dir" "examples/alien_os/desktop/apps")))
+         (wb (check-lazy done out-dir name))
          (gzb (gzip-size out name t)))
     (need (fx<= gzb 122880) (cat name " gz9 exceeds 120 KiB budget: " (str gzb)))
     (map "file" name "cid" (prof/os-ui-prof-bytes-to-hex (sha256 wb)) "bytes" (len wb) "gzip_bytes" gzb "max_pages" 2048)))
@@ -343,18 +385,14 @@
     (prof/os-ui-prof-bytes-to-hex (sha256 raw))))
 
 ;; Entry point: build zero-server bundle into $ALIEN_DESKTOP_DIST (default dist/alien-os-desktop).
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((env-d (sh/getenv "ALIEN_DESKTOP_DIST"))
          (out-dir (if (and (not (null env-d)) (fx> (len env-d) 0)) env-d "dist/alien-os-desktop"))
          (web-dir "examples/alien_os/desktop/web")
          (_mk (sh/exec-cmd (list "mkdir" "-p" out-dir) ""))
          (k-out (sh/path-join out-dir "alien_os_desktop.wasm"))
-         (rk (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
-                                "--wasm-strip" "--wasm-no-eh" "--gc-size" "1310720" "--wasm-min-pages" "128" "--wasm-max-pages" "4096"
-                                "--lib-dir" "lib" "--file" "examples/alien_os/desktop/desktop_wasm.aln"
-                                "--out-obj" k-out) ""))
-         (_k0 (need (fx= (at rk 0) 0) (cat "kernel compile failed: " (at rk 2))))
-         (kb (read-file k-out))
+         (done (compile-all out-dir))
+         (kb (compiled-wasm done out-dir "alien_os_desktop.wasm"))
          (ksc (check-wasm-magic kb))
          (_k1 (need (and (fx= (at ksc 0) 0) (fx= (at ksc 1) 1)) "kernel must have 0 imports and 1 defined memory"))
          (_k2 (need (fx<= (len kb) 1800000) (cat "kernel raw bytes exceed 1800000: " (str (len kb)))))
@@ -364,32 +402,27 @@
          (_k3 (need (fx<= kgz 385000) (cat "kernel gzip-9 bytes exceed 385000 cap: " (str kgz))))
          (k-exports (wasm-exports kb))
          (_k4 (need (fx= (vec-len k-exports) 20) (cat "kernel must export exactly 20 symbols, got " (str (vec-len k-exports)))))
-         (dui-map (build-desktop-ui out-dir))
+         (dui-map (build-desktop-ui done out-dir))
          (k-peak (measure-peak k-out (sh/path-join out-dir "alien_desktop_ui.wasm")))
          (_k5 (need (fx<= k-peak 67108864) (cat "kernel peak linear memory exceeds 64 MiB: " (str k-peak))))
-         (w-map
-           (sh/with-temp-dir "osh5_build_"
-             (lambda ((tdir str)) -> (map str any)
-               (let* ((tm (build-worker tdir out-dir "alien_term" "examples/alien_os/desktop/apps" "alien_term_app" 4 64))
-                      (_tcap (need (fx<= (get tm "gzip_bytes") 46080)
-                                   (cat "alien_term.wasm gzip exceeds 45 KiB budget: " (str (get tm "gzip_bytes"))))))
-                 (map
-                   "alien_files" (build-worker tdir out-dir "alien_files" "examples/alien_os/desktop/apps" "app_ui" 3 512)
-                   "alien_term" tm
-                   "alien_browser" (build-worker tdir out-dir "alien_browser" "examples/alien_os/desktop/apps" "app_ui" 5 512)
-                   "alien_pic" (build-worker tdir out-dir "alien_pic" "examples/alien_os/desktop/apps" "app_ui" 6 512)
-                   "sec_inspector" (build-worker tdir out-dir "sec_inspector" "examples/alien_os/desktop/apps" "app_ui" 11 512)
-                   "ui_decode" (build-worker tdir out-dir "ui_decode" "lib" "os.ui_decode" 17 512))))))
+         (tm (build-worker done out-dir "alien_term" 64))
+         (_tcap (need (fx<= (get tm "gzip_bytes") 46080)
+                      (cat "alien_term.wasm gzip exceeds 45 KiB budget: " (str (get tm "gzip_bytes")))))
+         (w-map (map "alien_files" (build-worker done out-dir "alien_files" 512)
+                     "alien_term" tm
+                     "alien_browser" (build-worker done out-dir "alien_browser" 512)
+                     "alien_pic" (build-worker done out-dir "alien_pic" 512)
+                     "sec_inspector" (build-worker done out-dir "sec_inspector" 512)
+                     "ui_decode" (build-worker done out-dir "ui_decode" 512)))
          (adsp-map (build-audio-dsp out-dir))
-         (v16-map (build-browser-v16 out-dir))
-         (vlt-map (build-vault out-dir "vaultd" 2048 170))
-         (vlt2-map (build-vault out-dir "vaultd_v2" 1024 220))
-         (vltpq-map (build-vault out-dir "vaultd_pq" 512 160))
-         (fsync-map (build-fs-sync out-dir))
-         (pv-map (build-pkg-verify out-dir))
+         (v16-map (build-browser-v16 done out-dir))
+         (vlt-map (build-vault done out-dir "vaultd" 2048 170))
+         (vlt2-map (build-vault done out-dir "vaultd_v2" 1024 220))
+         (vltpq-map (build-vault done out-dir "vaultd_pq" 512 160))
+         (fsync-map (build-fs-sync done out-dir))
+         (pv-map (build-pkg-verify done out-dir))
          (spkg-map (build-store-pkg out-dir))
-         (ak-map (sh/with-temp-dir "osh5_ak_" (lambda ((td str)) -> (map str any)
-                   (build-worker td out-dir "alien_key" "examples/alien_os/desktop/apps" "app_ui" 19 512))))
+         (ak-map (build-worker done out-dir "alien_key" 512))
          (h-idx (copy-web-asset web-dir out-dir "index.html"))
          (h-css (copy-web-asset web-dir out-dir "desktop.css"))
          (h-icon (copy-web-asset "docs/assets" out-dir "alien-os-icon-dark.svg"))
@@ -413,7 +446,7 @@
          (h-adsp (copy-web-asset web-dir out-dir "desktop_adsp_processor.mjs"))
          (h-amui (copy-web-asset web-dir out-dir "desktop_audio_monitor_ui.mjs"))
          (h-wlbr (copy-web-asset web-dir out-dir "desktop_wireless_bridge.mjs"))
-         (wl-map (build-wireless-lab out-dir))
+         (wl-map (build-wireless-lab done out-dir))
          (h-wlw (get wl-map "cid"))
          (h-wrk (copy-web-asset web-dir out-dir "desktop_worker.mjs"))
          (h-wkl (copy-web-asset web-dir out-dir "desktop_worklet.mjs"))

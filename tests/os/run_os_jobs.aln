@@ -1,0 +1,432 @@
+#!/usr/bin/env alien-run
+;;; tests/os/run_os_jobs.aln -- run the independent commands of one OS Makefile target side by side.
+;;;
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/acr tests/os/run_os_jobs.aln [--jobs N] [--limit SECONDS]
+;;;          (--job | --serial) CMD ARG... [--then CMD ARG...]... [(--job | --serial) ...]...
+;;;        build/alien-run --lib-dir lib --lib-dir tests/acr tests/os/run_os_jobs.aln --self-test
+;;;
+;;; - --job commands share a pool of N workers (1 to 16, default 4). --serial commands run one at a time after the pool is
+;;;   empty. Use --serial for a suite that load can break: one that a pause of up to a second can make fail (it compares
+;;;   speeds, or expects that some time has not passed yet), one that races on purpose, and one that boots a virtual machine.
+;;; - --then adds a step to the command before it. A step runs only if every earlier step passed.
+;;; - A command or step is an argument vector, not shell text. A name without a slash is looked up in PATH.
+;;; - Each command has a TMPDIR of its own, which is empty at the start, shared by its steps and removed at the end.
+;;; - Each command has a time limit in seconds (1 to 1800, default 1800) for all its steps. A command that reaches it is
+;;;   ended and named. What a command leaves running is ended too, and holds up no result. Such a process is found by a
+;;;   variable in its environment, so one that has cleared its environment can stay.
+;;; - The result of a command is printed as soon as it ends: a header with its name, its stdout, its stderr, and a [FAIL]
+;;;   line if it failed. Nothing of another command comes in between. (alien-run passes this on only when all have ended.)
+;;; - A command whose output cannot be read back has failed.
+;;; - All commands run, even when one fails. [SKIP] lines stay visible and are counted.
+;;; - The exit status is 0 if every command passed, 1 if any failed, and 2 for a bad command line, which starts nothing.
+;;; - If this program is ended by a signal, its commands end too, and their temporary files are removed.
+;;;
+;;; The pool is that of the ACR suite (tests/acr/acr_unit_pool.aln).
+
+(import sh :as sh)
+(import str :as s)
+(import acr_unit_pool :as up)
+
+;; One command: true when it must run alone, and its steps in order.
+(struct Job (alone bool) (steps (list (list str))))
+
+;; Parsed command line: worker count, time limit in seconds, jobs in order, and an error text ("" when valid).
+(type Parsed (tuple i64 i64 (list Job) str))
+
+;; Totals so far: failed command names (newest first), [SKIP] lines, finished commands, and the time limit in seconds.
+(type Totals (tuple (list str) i64 i64 i64))
+
+;; True when word starts a new command or step.
+(def- marker-p ((w str)) -> bool
+  (or (equal w "--job") (equal w "--serial") (equal w "--then")))
+
+;; Split words at the next marker: (argv . rest).
+(def- take-argv ((ws (list str)) (acc (list str))) -> (pair (list str) (list str))
+  (if (or (null ws) (marker-p (car ws)))
+    (cons (reverse acc) ws)
+    (take-argv (cdr ws) (cons (car ws) acc))))
+
+;; Add a step to the newest job of a reversed, non-empty job list.
+(def- add-step ((jobs (list Job)) (argv (list str))) -> (list Job)
+  (cons (make-job (job-alone (car jobs)) (append (job-steps (car jobs)) (list argv))) (cdr jobs)))
+
+;; Parse the job markers into a job list. Every marker needs a command, whose name is no option, because the shell that
+;; starts it would read one as its own. --then needs a job before it.
+(def- parse-jobs ((ws (list str)) (n i64) (limit i64) (acc (list Job))) -> Parsed
+  (if (null ws)
+    (vec n limit (reverse acc) (if (null acc) "no commands given" ""))
+    (let* ((mark (car ws))
+           (cut (take-argv (cdr ws) nil))
+           (argv (car cut)))
+      (cond
+        ((not (marker-p mark)) (vec n limit nil (cat "unexpected argument: " mark)))
+        ((or (null argv) (equal (car argv) "") (s/starts-with (car argv) "-")) (vec n limit nil (cat mark " needs a command")))
+        ((not (equal mark "--then"))
+         (parse-jobs (cdr cut) n limit (cons (make-job (equal mark "--serial") (list argv)) acc)))
+        ((null acc) (vec n limit nil "--then needs a command before it"))
+        (t (parse-jobs (cdr cut) n limit (add-step acc argv)))))))
+
+;; The number in text if it is from 1 to most, else 0.
+(def- number-to ((most i64) (text str)) -> i64
+  (let ((n (s/parse-int-strict text))) (if (and (fixnump n) (fx>= n 1) (fx<= n most)) n 0)))
+
+;; Parse [--jobs N] [--limit SECONDS] and the job markers.
+(def- parse-args ((ws (list str)) (n i64) (limit i64)) -> Parsed
+  (let* ((opt (if (null ws) "" (car ws)))
+         (most (cond ((equal opt "--jobs") 16) ((equal opt "--limit") 1800) (t 0)))
+         (v (if (and (fx> most 0) (pairp (cdr ws))) (number-to most (car (cdr ws))) 0)))
+    (cond
+      ((fx= most 0) (parse-jobs ws n limit nil))
+      ((fx= v 0) (vec n limit nil (cat opt " needs a number from 1 to " (str most))))
+      ((fx= most 16) (parse-args (cdr (cdr ws)) v limit))
+      (t (parse-args (cdr (cdr ws)) n v)))))
+
+;; Join the steps of a job into its display name.
+(def- steps-name ((steps (list (list str))) (acc (list str))) -> str
+  (if (null steps)
+    (string-join (reverse acc) " && ")
+    (steps-name (cdr steps) (cons (string-join (car steps) " ") acc))))
+
+;; Shell text for one step: the function `step` and each word in single quotes, so that the shell reads none of them.
+(def- step-text ((argv (list str)) (acc str)) -> str
+  (if (null argv) (cat acc "\n") (step-text (cdr argv) (cat acc " '" (s/replace-all (car argv) "'" "'\\''") "'"))))
+
+;; Shell text for all steps, in order.
+(def- steps-text ((steps (list (list str)))) -> str
+  (if (null steps) "" (cat (step-text (car steps) "step") (steps-text (cdr steps)))))
+
+;; The argument vector of one job: its only step, or a shell that runs the steps up to the first that fails and exits with
+;; the status of that one. `exec` takes no shell builtin or function, so a step such as "exit 0" cannot end the chain.
+(def- job-argv ((j Job)) -> (list str)
+  (if (null (cdr (job-steps j)))
+    (car (job-steps j))
+    (list "/bin/sh" "-c"
+      (cat "unset IFS\nstep() { (exec \"$@\"); rc=$?; [ $rc -eq 0 ] || { printf '[FAIL] exit %s in step: %s\\n' $rc \"$*\"; exit $rc; }; }\n"
+           (steps-text (job-steps j))))))
+
+;; One pool child per job whose run-alone flag equals alone, in order, with its files under root.
+(def- job-children ((jobs (list Job)) (alone bool) (root str) (i i64)) -> (list up/Child)
+  (if (null jobs) nil
+    (let ((rest (job-children (cdr jobs) alone root (fx+ i 1))))
+      (if (equal (job-alone (car jobs)) alone)
+        (cons (vec (steps-name (job-steps (car jobs)) nil) (cat root "/c" (str i)) (job-argv (car jobs))) rest)
+        rest))))
+
+;; Count output lines that start with the [SKIP] tag.
+(def- count-skips ((lines (list str)) (n i64)) -> i64
+  (cond ((null lines) n)
+        ((s/starts-with (s/trim (car lines)) "[SKIP]") (count-skips (cdr lines) (fx+ n 1)))
+        (t (count-skips (cdr lines) n))))
+
+;; Print text followed by exactly one newline, or nothing when it is empty.
+(def- put-text ((text str)) -> bool !io
+  (if (equal text "") t (progn (print (s/rstrip-nl text)) t)))
+
+;; Print the result of command c, which has ended, and add it to tot. A command whose output cannot be read back has failed,
+;; because its text and [SKIP] lines are lost. `timeout` gives 124, or 137 after SIGKILL, and a command can give these too,
+;; so the limit is named only when its time is over.
+(def- show-result ((tot Totals) (c up/Child) (rc i64) (ms i64) (note str)) -> Totals (!io !fs !fs-ro !try)
+  (let* ((name (at c 0))
+         ((out? (? str)) (sh/read-file-or (cat (at c 1) ".out") nil))
+         ((err? (? str)) (sh/read-file-or (cat (at c 1) ".err") nil))
+         (kept (not (or (null out?) (null err?))))
+         (out (or out? ""))
+         (err (or err? ""))
+         (limit (at tot 3))
+         (late (and (or (fx= rc 124) (fx= rc 137)) (fx>= ms (fx* limit 1000))))
+         (end (cond (late (cat "ended at its limit of " (str limit) " s"))
+                    ((not (fx= rc 0)) (cat "exit " (str rc)))
+                    (t "")))
+         (why (cond (kept end)
+                    ((equal end "") "its output cannot be read back")
+                    (t (cat end ", and its output cannot be read back")))))
+    (print (cat "== " name " (" (str ms) " ms)"))
+    (put-text out)
+    (put-text err)
+    (put-text (if (equal why "") "" note))
+    (if (equal why "") nil (print (cat "[FAIL] " why ": " name)))
+    (vec (if (equal why "") (at tot 0) (cons name (at tot 0)))
+         (count-skips (s/split-lines err) (count-skips (s/split-lines out) (at tot 1)))
+         (fx+ (at tot 2) 1)
+         limit)))
+
+;; Print each failed command name to stderr.
+(def- list-failed ((names (list str))) -> bool !io
+  (if (null names) t (progn (print-err (cat "[FAIL] run_os_jobs: " (car names))) (list-failed (cdr names)))))
+
+;; Run every job with its files under root, print each result and the verdict, and return the exit status. Both pools get the
+;; mark of the run itself, because the watcher ends only processes with exactly that mark.
+(def- run-in ((root str) (mark str) (p Parsed)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((limit (at p 1))
+         (jobs (at p 2))
+         (t1 (up/run-pool (at p 0) (job-children jobs nil root 1) mark limit show-result (vec nil 0 0 limit)))
+         (t2 (up/run-pool 1 (job-children jobs t root 1) mark limit show-result t1))
+         (bad (reverse (at t2 0)))
+         (total (cat (str (len jobs)) " commands, " (str (at t2 1)) " [SKIP] lines")))
+    (cond
+      ((not (fx= (at t2 2) (len jobs)))
+       (progn (print-err (cat "[FAIL] run_os_jobs: only " (str (at t2 2)) " of " total " reported")) 1))
+      ((pairp bad)
+       (progn (list-failed bad) (print-err (cat "[FAIL] run_os_jobs: " (str (len bad)) " failed of " total)) 1))
+      (t (progn (print (cat (if (fx> (at t2 1) 0) "[PASSED-WITH-SKIPS]" "[PASS]") " run_os_jobs: " total)) 0)))))
+
+;; Run every job in a scratch folder that is removed even after an error, and return the exit status. The watcher of the
+;; pool module ends the commands and removes the folder when this program is ended by a signal.
+(def- run-jobs ((p Parsed)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((w (up/start-watcher "osj" nil))
+         (r (xa-try (lambda () -> i64 (run-in (at w 1) (at w 0) p))))
+         (gone (up/remove-scratch (at w 1) "osj" (at w 0))))
+    (cond
+      ((not (eq (at r 0) 'ok)) (progn (print-err (cat "[FAIL] run_os_jobs: " (str (at r 1)))) 1))
+      ((not gone) (progn (print-err (cat "[FAIL] run_os_jobs: cannot remove " (at w 1))) 1))
+      (t (at r 1)))))
+
+;;; ---- Self-test ----
+;;; Each case runs this program once, with a folder of its own in the variable D and as TMPDIR. A script prints text that
+;;; its own source does not hold, such as x-$((40+2)), because the header repeats the source.
+
+;; A finished case: name, exit status, stdout, stderr and milliseconds.
+(type Case (tuple str i64 str str i64))
+
+;; A command that runs script.
+(def- sh-c ((script str)) -> (list str) (list "/bin/sh" "-c" script))
+
+;; Words for one command that runs script, behind marker.
+(def- cmd ((marker str) (script str)) -> (list str) (cons marker (sh-c script)))
+
+;; Join word lists.
+(def- words ((xs (list (list str)))) -> (list str) (if (null xs) nil (append (car xs) (words (cdr xs)))))
+
+;; Shell text that waits up to 30 s for cond and exits with 8 when it stays false.
+(def- wait-for ((cond-text str)) -> str
+  (cat "k=0; until " cond-text "; do k=$((k+1)); [ $k -lt 300 ] || exit 8; sleep 0.1; done; "))
+
+;; Shell text for member $2 of a pool of $1: all $1 members wait for each other, and member $1+1 must not start before they
+;; have looked for it.
+(def- pool-script () -> str
+  (cat "mkdir -p \"$D/s\" \"$D/c\"; : >\"$D/s/$2\"; [ $2 -le $1 ] || exit 0; "
+       (wait-for "[ $(ls \"$D/s\" | wc -l) -ge $1 ]")
+       "sleep 1; [ ! -e \"$D/s/$(($1+1))\" ] || exit 9; : >\"$D/c/$2\"; "
+       (wait-for "[ $(ls \"$D/c\" | wc -l) -ge $1 ]")))
+
+;; Commands for members i to n+1 of a pool of n.
+(def- pool-members ((n i64) (i i64)) -> (list str)
+  (if (fx> i (fx+ n 1)) nil (words (list (cmd "--job" (pool-script)) (list "sh" (str n) (str i)) (pool-members n (fx+ i 1))))))
+
+;; Scripts of the cases, where a check needs the same text again as the name of the command.
+(def- fail-script () -> str "echo o-$((40+2)); echo e-$((40+3)) >&2; exit 7")
+(def- good-script () -> str "echo g-$((40+4))")
+(def- turn-a () -> str
+  (cat "echo a-$((0+1)); : >\"$D/1\"; " (wait-for "[ -e \"$D/2\" ]") "echo a-$((0+2)); echo a-$((0+3)) >&2; : >\"$D/3\""))
+(def- turn-b () -> str
+  (cat (wait-for "[ -e \"$D/1\" ]") "echo b-$((0+1)); : >\"$D/2\"; " (wait-for "[ -e \"$D/3\" ]") "echo b-$((0+2))"))
+(def- hang-script () -> str
+  "echo h-$((40+5)); $(command -v setsid) /bin/sh -c 'echo $$ >\"$D/pid\"; exec sleep 25' & wait")
+(def- leave-script () -> str
+  (cat "$(command -v setsid) /bin/sh -c 'echo $$ >\"$D/pid\"; exec sleep 25' & " (wait-for "[ -s \"$D/pid\" ]") "echo l-$((40+6))"))
+(def- dead-script () -> str "[ -s \"$D/pid\" ] && ! grep -qszF \"D=$D\" \"/proc/$(cat \"$D/pid\")/environ\"")
+(def- own-tmp () -> str "[ -d \"$TMPDIR\" ] && [ -z \"$(ls -A \"$TMPDIR\")\" ] && : >\"$TMPDIR/f\"")
+
+;; Words that a shell would change, for printf.
+(def- odd-words () -> (list str) (list "printf" "[%s]\\n" "a  b" "" "it's" "$HOME;x" "*" "\\" "x\ny" "--check"))
+
+;; The cases of a valid command line: (name . words for this program). The longest is first, so that others run meanwhile.
+(def- run-cases () -> (list (pair str (list str)))
+  (let ((good (cmd "--job" (good-script))))
+    (list
+      (cons "unread" (words (list (cmd "--job" "echo '[SKIP] a'; chmod 0 \"${TMPDIR%/tmp}.out\"")
+                                  (cmd "--job" "echo '[SKIP] b' >&2; chmod 0 \"${TMPDIR%/tmp}.err\"")
+                                  (cmd "--job" "chmod 0 \"${TMPDIR%/tmp}.err\"; exit 4"))))
+      (cons "hang" (words (list (list "--jobs" "3" "--limit" "4") (cmd "--job" (hang-script)) (cmd "--job" "trap '' TERM; sleep 25; sleep 25")
+                                (cmd "--job" (fail-script)) (cmd "--serial" (dead-script)))))
+      (cons "pass" (words (list good good)))
+      (cons "fail" (words (list (cmd "--job" (fail-script)) good (cmd "--job" "kill -9 $$") (list "--job" "/nonexistent/program")
+                                (list "--job" "exit" "0") (cmd "--job" "rm \"${TMPDIR%/tmp}.out\"") (cmd "--serial" "exit 3")
+                                (cmd "--serial" "echo z-$((40+7))"))))
+      (cons "fail-pool" (words (list (cmd "--job" "exit 1") good (cmd "--serial" "exit 0"))))
+      (cons "fail-serial" (words (list good (cmd "--serial" "exit 1") (cmd "--serial" "exit 0"))))
+      (cons "pool-4" (pool-members 4 1))
+      (cons "pool-2" (words (list (list "--jobs" "2") (pool-members 2 1))))
+      (cons "serial" (words (list (cmd "--serial" "[ -e \"$D/p\" ] || exit 9; sleep 1; : >\"$D/s\"") good
+                                  (cmd "--serial" "[ -e \"$D/s\" ] || exit 9") (cmd "--job" "sleep 1; : >\"$D/p\""))))
+      (cons "turns" (words (list (cmd "--job" (turn-a)) (cmd "--job" (turn-b)))))
+      (cons "tmpdir" (words (list (list "--jobs" "1") (cmd "--job" (own-tmp)) (cmd "--job" (own-tmp))
+                                  (cmd "--then" "[ -e \"$TMPDIR/f\" ]") (cmd "--serial" (own-tmp)) (cmd "--serial" (own-tmp)))))
+      (cons "steps" (words (list (cmd "--job" "echo s-$((0+1))") (cmd "--then" "echo s-$((0+2))") (cmd "--then" "echo s-$((0+3))"))))
+      (cons "stop" (words (list (cmd "--job" "echo s-$((0+1))") (cmd "--then" "exit 5") (list "--then" "/bin/true")
+                                (list "--job" "/bin/true" "--then" "touch") (list "/nonexistent/f") (cmd "--then" ": >\"$D/never\""))))
+      (cons "builtin" (list "--job" "/bin/true" "--then" "exit" "0" "--then" "/bin/true"))
+      (cons "words" (words (list (cons "--job" (odd-words)) (list "--job" "/bin/true" "--then") (odd-words))))
+      (cons "skips" (cmd "--job" "echo \"  [SKIP] a-$((0+1))\"; echo \"[SKIP] b-$((0+1))\" >&2; echo 'no [SKIP]'"))
+      (cons "leave" (words (list (cmd "--job" (leave-script)) (cmd "--serial" (dead-script))))))))
+
+;; Shell text that sends SIGTERM to this program ($0) while its command behind marker runs, and waits until that is gone.
+(def- signal-script ((marker str)) -> str
+  (cat "\"$0\" " marker " /bin/sh -c 'echo $$ >\"$D/pid\"; exec sleep 60' >\"$D/out\" 2>&1 & p=$!; " (wait-for "[ -s \"$D/pid\" ]")
+       "kill -s TERM $p; wait $p; [ $? -eq 143 ] || exit 7; "
+       (wait-for (cat "{ " (dead-script) "; } && [ -z \"$(ls -A \"$TMPDIR\")\" ]"))))
+
+;; Cases that need a shell around this program ($0): a tool that only PATH names, a look at the output while the program
+;; still runs, and SIGTERM.
+(def- shell-cases () -> (list (pair str str))
+  (list
+    (cons "path" (cat "mkdir \"$D/bin\" && printf '#!/bin/sh\\necho t-$((40+8))\\n' >\"$D/bin/osj-tool\" && chmod +x \"$D/bin/osj-tool\" && "
+                      "PATH=\"$D/bin:$PATH\" exec \"$0\" --job osj-tool --job /bin/true --then osj-tool"))
+    (cons "soon" (cat "\"$0\" --jobs 2 --job echo first --job /bin/sh -c '" (wait-for "grep -qx first \"$D/out\"") "' "
+                      "--serial echo second --serial /bin/sh -c '" (wait-for "grep -qx second \"$D/out\"") "' >\"$D/out\""))
+    (cons "signal" (signal-script "--job"))
+    (cons "signal-serial" (signal-script "--serial"))))
+
+;; Bad command lines: (what . words). Each must end with status 2 and start nothing.
+(def- bad-lines () -> (list (pair str (list str)))
+  (let ((ran (cmd "--job" ": >\"$D/ran\"")))
+    (list (cons "no commands" nil)
+          (cons "no command after --job" (append ran (list "--job")))
+          (cons "no command after --then" (append ran (list "--then")))
+          (cons "an option in place of a command" (append ran (list "--then" "-c" "true")))
+          (cons "--then first" (append (list "--then" "/bin/true") ran))
+          (cons "--jobs 0" (append (list "--jobs" "0") ran))
+          (cons "--jobs 17" (append (list "--jobs" "17") ran))
+          (cons "--limit 0" (append (list "--limit" "0") ran))
+          (cons "--limit 1801" (append (list "--limit" "1801") ran))
+          (cons "a bare word" (cons "/bin/true" ran))
+          (cons "--steps with a chain" (append (list "--steps" "--then" "/bin/true") ran))
+          (cons "--steps with a word" (list "--steps" "bogus" "/bin/true")))))
+
+;; sh/run-parallel spec of one case; its folder under dir is made first.
+(def- case-spec ((dir str) (name str) (argv (list str))) -> (vec any) (!fs !fs-ro)
+  (let ((d (cat dir "/" name)))
+    (if (sh/mkdir-p (cat d "/tmp")) nil (error (cat "run_os_jobs: cannot create " d)))
+    (vec name argv (list (cons "D" d) (cons "TMPDIR" (cat d "/tmp"))) nil 120)))
+
+;; Specs for cases that run this program directly.
+(def- specs-of ((self str) (dir str) (cs (list (pair str (list str))))) -> (list (vec any)) (!fs !fs-ro)
+  (if (null cs) nil (cons (case-spec dir (car (car cs)) (cons self (cdr (car cs)))) (specs-of self dir (cdr cs)))))
+
+;; Specs for cases that run a shell script with this program as $0.
+(def- shell-specs-of ((self str) (dir str) (cs (list (pair str str)))) -> (list (vec any)) (!fs !fs-ro)
+  (if (null cs) nil
+    (cons (case-spec dir (car (car cs)) (append (sh-c (cdr (car cs))) (list self))) (shell-specs-of self dir (cdr cs)))))
+
+;; Index finished cases by name.
+(def- index-cases ((rs (list Case)) (acc (map str Case))) -> (map str Case)
+  (if (null rs) acc (index-cases (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; What is printed under the header of the command called name, up to the next header or the verdict, or "" without one.
+(def- block-of ((r Case) (name str)) -> str
+  (let* ((text (cat "\n" (s/replace-all (s/replace-all (at r 2) "[PASS] run_os_jobs: " "== ") "[PASSED-WITH-SKIPS] run_os_jobs: " "== ") "== "))
+         (head (string-find text (cat "\n== " name " (") 0))
+         (from (if (fx< head 0) -1 (string-find text " ms)\n" (fx+ head (len name))))))
+    (if (fx< from 0) "" (sub text (fx+ from 5) (fx+ 1 (string-find text "\n== " (fx+ from 4)))))))
+
+;; Print a self-test verdict line, with what the case printed when it failed, and return whether it passed.
+(def- chk ((ok bool) (r Case) (what str)) -> bool !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") what))
+         (if ok t (progn (print (cat "exit " (str (at r 1)) "\n" (at r 2) (at r 3))) nil))))
+
+;; True when text holds every needle.
+(def- holds-all-p ((text str) (needles (list str))) -> bool
+  (cond ((null needles) t)
+        ((s/contains text (car needles)) (holds-all-p text (cdr needles)))
+        (t nil)))
+
+;; True when case r ended with status want, its output holds every needle, and its TMPDIR is empty.
+(def- ran-p ((dir str) (r Case) (want i64) (needles (list str))) -> bool !fs-ro
+  (and (fx= (at r 1) want) (holds-all-p (cat (at r 2) (at r 3)) needles)
+       (null (sys-readdir (cat dir "/" (at r 0) "/tmp")))))
+
+;; Checks of failures, chains and argument words.
+(def- check-results ((dir str) (rs (map str Case))) -> (list bool) (!io !fs-ro)
+  (let* ((c (lambda ((n str)) -> Case (get rs n)))
+         (sh-name (lambda ((script str)) -> str (cat "/bin/sh -c " script)))
+         (fail (c "fail")) (stop (c "stop")) (odd (c "words"))
+         (one (lambda ((name str) (n str)) -> str (cat "[FAIL] exit " n ": " name "\n")))
+         (stop-1 "/bin/sh -c echo s-$((0+1)) && /bin/sh -c exit 5 && /bin/true")
+         (odd-out "[a  b]\n[]\n[it's]\n[$HOME;x]\n[*]\n[\\]\n[x\ny]\n[--check]\n")
+         (odd-name (string-join (odd-words) " ")))
+    (list
+      (chk (ran-p dir (c "pass") 0 (list "\n[PASS] run_os_jobs: 2 commands, 0 [SKIP] lines")) (c "pass") "all commands pass")
+      (chk (and (ran-p dir fail 1 (list "\n[FAIL] run_os_jobs: 6 failed of 8 commands, 0 [SKIP] lines"
+                                        "\n[FAIL] run_os_jobs: /nonexistent/program\n" "\n[FAIL] run_os_jobs: /bin/sh -c exit 3\n"))
+                (equal (block-of fail (sh-name (fail-script))) (cat "o-42\ne-43\n" (one (sh-name (fail-script)) "7")))
+                (equal (block-of fail (sh-name (good-script))) "g-44\n")
+                (equal (block-of fail (sh-name "kill -9 $$")) (one (sh-name "kill -9 $$") "137"))
+                (s/contains (block-of fail "/nonexistent/program") (one "/nonexistent/program" "127"))
+                (s/contains (block-of fail "exit 0") (one "exit 0" "127"))
+                (equal (block-of fail (sh-name "exit 3")) (one (sh-name "exit 3") "3"))
+                (s/contains (at fail 2) "[FAIL] its output cannot be read back: ")
+                (equal (block-of fail (sh-name "echo z-$((40+7))")) "z-47\n"))
+           fail "each kind of failure is shown with its output and counted, and the other commands still run")
+      (chk (ran-p dir (c "unread") 1 (list "\n[FAIL] its output cannot be read back: /bin/sh -c echo '[SKIP] a'; "
+                                           "\n[FAIL] its output cannot be read back: /bin/sh -c echo '[SKIP] b' >&2; "
+                                           "\n[FAIL] exit 4, and its output cannot be read back: " "3 failed of 3 commands"))
+           (c "unread") "a command whose stdout or stderr cannot be read back has failed")
+      (chk (ran-p dir (c "fail-pool") 1 (list "1 failed of 3 commands")) (c "fail-pool") "one failure in the pool fails the run")
+      (chk (ran-p dir (c "fail-serial") 1 (list "1 failed of 3 commands")) (c "fail-serial") "one failed serial command fails the run")
+      (chk (ran-p dir (c "steps") 0 (list " ms)\ns-1\ns-2\ns-3\n[PASS] run_os_jobs: 1 commands")) (c "steps") "steps run in order")
+      (chk (and (ran-p dir stop 1 (list "2 failed of 2 commands" "[FAIL] exit 1 in step: touch /nonexistent/f\n"))
+                (equal (block-of stop stop-1) (cat "s-1\n[FAIL] exit 5 in step: /bin/sh -c exit 5\n" (one stop-1 "5")))
+                (not (sh/exists-p (cat dir "/stop/never"))))
+           stop "a failed step stops the steps after it and gives its status")
+      (chk (ran-p dir (c "builtin") 1 (list "[FAIL] exit 127 in step: exit 0\n")) (c "builtin") "a step is a program, not a shell builtin")
+      (chk (and (ran-p dir odd 0 nil) (equal (block-of odd odd-name) odd-out)
+                (equal (block-of odd (cat "/bin/true && " odd-name)) odd-out))
+           odd "arguments reach a command and a step unchanged")
+      (chk (and (ran-p dir (c "path") 0 nil) (equal (block-of (c "path") "osj-tool") "t-48\n")
+                (equal (block-of (c "path") "/bin/true && osj-tool") "t-48\n"))
+           (c "path") "a tool in PATH runs as a command and as a step")
+      (chk (and (ran-p dir (c "skips") 0 (list " ms)\n  [SKIP] a-1\nno [SKIP]\n[SKIP] b-1\n"
+                                               "\n[PASSED-WITH-SKIPS] run_os_jobs: 1 commands, 2 [SKIP] lines")))
+           (c "skips") "skip lines stay visible and are counted"))))
+
+;; Checks of the pool, the folders, the time limit and the end by a signal.
+(def- check-pool ((dir str) (rs (map str Case))) -> (list bool) (!io !fs-ro)
+  (let* ((c (lambda ((n str)) -> Case (get rs n)))
+         (turns (c "turns")) (hang (c "hang"))
+         (hang-name (cat "/bin/sh -c " (hang-script)))
+         (fail-name (cat "/bin/sh -c " (fail-script))))
+    (list
+      (chk (ran-p dir (c "pool-4") 0 nil) (c "pool-4") "by default four commands run side by side, and not five")
+      (chk (ran-p dir (c "pool-2") 0 nil) (c "pool-2") "--jobs 2 runs two commands side by side, and not three")
+      (chk (ran-p dir (c "serial") 0 nil) (c "serial") "serial commands start after the pool is empty, one at a time")
+      (chk (and (ran-p dir turns 0 nil) (equal (block-of turns (cat "/bin/sh -c " (turn-a))) "a-1\na-2\na-3\n")
+                (equal (block-of turns (cat "/bin/sh -c " (turn-b))) "b-1\nb-2\n"))
+           turns "the output of commands that print in turns is not mixed")
+      (chk (ran-p dir (c "tmpdir") 0 nil) (c "tmpdir") "each command has an empty TMPDIR of its own, which its steps share")
+      (chk (ran-p dir (c "soon") 0 nil) (c "soon") "a result is printed while other commands still run")
+      (chk (and (ran-p dir hang 1 (list "3 failed of 4 commands" "\n[FAIL] ended at its limit of 4 s: /bin/sh -c trap '' TERM; "))
+                (equal (block-of hang hang-name) (cat "h-45\n[FAIL] ended at its limit of 4 s: " hang-name "\n"))
+                (equal (block-of hang fail-name) (cat "o-42\ne-43\n[FAIL] exit 7: " fail-name "\n")))
+           hang "a command that hangs is ended at its limit and named, with all its children, and hides no other result")
+      (chk (ran-p dir (c "leave") 0 (list "\nl-46\n")) (c "leave") "a process that a command leaves behind is ended")
+      (chk (ran-p dir (c "signal") 0 nil) (c "signal") "SIGTERM ends the commands and removes their files")
+      (chk (ran-p dir (c "signal-serial") 0 nil) (c "signal-serial") "SIGTERM ends a serial command and removes its files"))))
+
+;; Check that each bad command line in cs ended with status 2 and one message, and started nothing.
+(def- check-bad-lines ((dir str) (rs (map str Case)) (cs (list (pair str (list str))))) -> (list bool) (!io !fs-ro)
+  (if (null cs) nil
+    (let ((r (get rs (car (car cs)))))
+      (cons (chk (and (ran-p dir r 2 (list "[FAIL] run_os_jobs: ")) (equal (at r 2) "") (not (sh/exists-p (cat dir "/" (at r 0) "/ran"))))
+                 r (cat "refused: " (at r 0)))
+            (check-bad-lines dir rs (cdr cs))))))
+
+;; Run all cases, four at a time, and check each promise at the top of this file.
+(def- self-test ((self str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "osj-self"
+    (lambda ((dir str)) -> i64
+      (let* ((rs (index-cases (sh/run-parallel 4 (append (specs-of self dir (run-cases))
+                                                         (append (shell-specs-of self dir (shell-cases)) (specs-of self dir (bad-lines)))))
+                              (map)))
+             (oks (append (check-results dir rs) (append (check-pool dir rs) (check-bad-lines dir rs (bad-lines))))))
+        (if (null (member nil oks)) 0 1)))))
+
+;; Entry point: --self-test, or a job list.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((argv (sys-argv))
+         (args (cdr argv)))
+    (if (equal args (list "--self-test"))
+      (self-test (car argv))
+      (let* ((p (parse-args args 4 1800))
+             (wrong (if (equal (at p 3) "") (up/env-problem) (at p 3))))
+        (if (equal wrong "") (run-jobs p)
+          (progn (print-err (cat "[FAIL] run_os_jobs: " wrong)) 2))))))
