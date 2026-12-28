@@ -1,0 +1,24 @@
+;;; tests/media/jpeg_thumb/jpeg_seg_helpers_mods/byte_strings.aln -- Binary string builders for big-endian fields, repeats and byte lists.
+
+(module jpeg_thumb.jpeg_seg_helpers_mods.byte_strings
+  (export u16be rep-byte rep-str bytes-of)
+
+  ;; Encodes unsigned 16-bit big-endian integer.
+  (def u16be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Returns n copies of byte b as a binary string.
+  (def rep-byte ((n i64) (b i64)) -> str
+    (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+  ;; Repeats string s exactly k times into affine strbuf.
+  (def rep-str ((s str) (k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
+
+  ;; Builds a byte string from a list of byte integers 0..255.
+  (def bytes-of ((bs (list i64))) -> str
+    (bytes-of-loop bs (strbuf-new (len bs))))
+
+  ;; Appends byte integers from bs into affine strbuf sb.
+  (def- bytes-of-loop ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs) (strbuf-to-str sb) (bytes-of-loop (cdr bs) (strbuf-push-byte! sb (car bs))))))

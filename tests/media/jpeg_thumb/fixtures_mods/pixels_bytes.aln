@@ -1,0 +1,46 @@
+;;; tests/media/jpeg_thumb/fixtures_mods/pixels_bytes.aln -- Base64 decoding, pixel digests and small typed-vector helpers.
+
+(module jpeg_thumb.fixtures_mods.pixels_bytes
+  (import base64 :as b64)
+  (import result :as res)
+  (import image :as img)
+  (export u8-bytes b64-decode-chunks img-sha256-hex i64v3 i32v4 rd-s16-le)
+
+  ;; ===========================================================================
+  ;; Binary, Vector, Base64, Hash, and Synthetic JPEG Segment Builders
+  ;; ===========================================================================
+
+  ;; Copies full u8-vec contents into a binary string for exact byte equality or hashing.
+  (def u8-bytes ((v u8-vec)) -> str
+    (bytes-from-tvec v 0 (u8-vec-len v)))
+
+  ;; Decodes a list of RFC 4648 Base64 chunks into raw bytes (zero !fs-ro for Wasm32 compatibility).
+  (def b64-decode-chunks ((cs (list str))) -> str
+    (match (b64/base64-decode (bytes-concat cs))
+      ((res/Ok s) s)
+      ((res/Err e) (error (cat "FAIL b64 fixture decode: " e)))))
+
+  ;; Converts first n bytes of binary string s to lowercase hex in O(N) via strbuf.
+  (def- hex-str-sb! ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (h "0123456789abcdef")
+             ((s1 !strbuf) (strbuf-push-byte! sb (byte h (fxshr b 4)))))
+        (hex-str-sb! s (fx+ i 1) n (strbuf-push-byte! s1 (byte h (fxand b 15)))))))
+
+  ;; Computes lowercase hex digest of the first nbytes bytes of SHA-256 over an Image's pixels.
+  (def img-sha256-hex ((im img/Image) (nbytes i64)) -> str
+    (hex-str-sb! (sha256 (u8-bytes (img/image-bytes im))) 0 nbytes (strbuf-new (fxshl nbytes 1))))
+
+  ;; Builds a 3-element i64-vec for geometry/admission unit tests.
+  (def i64v3 ((a i64) (b i64) (c i64)) -> i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 a) 1 b) 2 c))
+
+  ;; Builds a 4-element i32-vec for helper unit tests.
+  (def i32v4 ((a i64) (b i64) (c i64) (d i64)) -> i32-vec
+    (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 0 a) 1 b) 2 c) 3 d))
+
+  ;; Reads a little-endian signed 16-bit integer from u8-vec v at byte offset o.
+  (def rd-s16-le ((v u8-vec) (o i64)) -> i64
+    (let ((u (fxor (u8-vec-ref v o) (fxshl (u8-vec-ref v (fx+ o 1)) 8))))
+      (if (fx>= u 32768) (fx- u 65536) u))))

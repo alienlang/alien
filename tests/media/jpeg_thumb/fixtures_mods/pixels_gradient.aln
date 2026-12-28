@@ -1,0 +1,29 @@
+;;; tests/media/jpeg_thumb/fixtures_mods/pixels_gradient.aln -- Deterministic gradient pixels and their JPEG encoding.
+
+(module jpeg_thumb.fixtures_mods.pixels_gradient
+  (import image :as img)
+  (import jpeg_enc :as jenc)
+  (import jpeg_thumb.jpeg_seg_helpers :only (unwrap-ok))
+  (export fill-pattern! make-test-jpeg)
+
+  ;; Fills a non-flat RGB8 or Gray8 color gradient test pattern into affine dst.
+  (def fill-pattern! ((w i64) (h i64) (ch i64) (x i64) (y i64) (dst !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x w) (fill-pattern! w h ch 0 (fx+ y 1) dst))
+      (t (let* ((off (fx* (fx+ (fx* y w) x) ch))
+                (r (fxand (fx+ (fx* x 7) (fx* y 5)) 255)))
+           (if (fx= ch 1)
+             (fill-pattern! w h ch (fx+ x 1) y (u8-vec-set dst off r))
+             (let* ((g (fxand (fx+ (fx* x 3) (fx* y 9)) 255))
+                    (b (fxand (fx+ 40 (fx* (fx+ x (fx* y 2)) 6)) 255))
+                    ((d1 !u8-vec) (u8-vec-set dst off r))
+                    ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) g)))
+               (fill-pattern! w h ch (fx+ x 1) y (u8-vec-set d2 (fx+ off 2) b))))))))
+
+  ;; Encodes a synthetic RGB8 or Gray8 Image as JPEG with given subsampling ('y420, 'y444, 'gray).
+  (def make-test-jpeg ((w i64) (h i64) (ch i64) (sub-sym sym)) -> str (!io)
+    (let* ((pix (fill-pattern! w h ch 0 0 (u8-vec-make (fx* (fx* w h) ch) 0)))
+           (im (unwrap-ok (img/image-make w h ch 8 pix) "image-make"))
+           (opts (jenc/jpegencopts-with-subsampling (jenc/jpegencopts-with-quality (jenc/jpeg-enc-default-opts) 90) sub-sym)))
+      (unwrap-ok (jenc/jpeg-encode-opts im opts) "jpeg-encode-opts"))))

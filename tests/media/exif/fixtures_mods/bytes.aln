@@ -1,72 +1,40 @@
 ;;; tests/media/exif/fixtures_mods/bytes.aln -- Error list, integer encoders, repeated strings and hex decoding.
 
 (module exif.fixtures_mods.bytes
+  (import exif.fixtures_mods.bytes_integers :as ints)
+  (import exif.fixtures_mods.bytes_buffers :as buf)
   (export chk u16be u16le u24le u32le rep-byte rep-str unhex str->u8 e16 e32)
 
   ;; Appends error label to errs when ok is false.
   (def chk ((ok bool) (msg str) (errs (list str))) -> (list str)
     (if ok errs (cons msg errs)))
 
-  ;; Encodes unsigned 16-bit big-endian integer as 2-byte string.
-  (def u16be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+  ;; Forwards 2-byte big-endian encoding.
+  (def u16be ((v i64)) -> str (ints/u16be v))
 
-  ;; Encodes unsigned 16-bit little-endian integer as 2-byte string.
-  (def u16le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+  ;; Forwards 2-byte little-endian encoding.
+  (def u16le ((v i64)) -> str (ints/u16le v))
 
-  ;; Encodes unsigned 24-bit little-endian integer as 3-byte string.
-  (def u24le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255))
-         (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand (fxshr v 16) 255))))
+  ;; Forwards 3-byte little-endian encoding.
+  (def u24le ((v i64)) -> str (ints/u24le v))
 
-  ;; Encodes unsigned 32-bit big-endian integer as 4-byte string.
-  (def- u32be ((v i64)) -> str
-    (cat (u16be (fxshr v 16)) (u16be (fxand v 65535))))
+  ;; Forwards 4-byte little-endian encoding.
+  (def u32le ((v i64)) -> str (ints/u32le v))
 
-  ;; Encodes unsigned 32-bit little-endian integer as 4-byte string.
-  (def u32le ((v i64)) -> str
-    (cat (u16le (fxand v 65535)) (u16le (fxshr v 16))))
+  ;; Forwards the repeated-byte builder.
+  (def rep-byte ((b i64) (n i64) (sb !strbuf)) -> str (buf/rep-byte b n sb))
 
-  ;; Repeats byte b exactly n times into a string.
-  (def rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
-    (if (fx<= n 0)
-      (strbuf-to-str sb)
-      (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+  ;; Forwards the repeated-string builder.
+  (def rep-str ((s str) (n i64) (sb !strbuf)) -> str (buf/rep-str s n sb))
 
-  ;; Repeats string s exactly n times into a string.
-  (def rep-str ((s str) (n i64) (sb !strbuf)) -> str
-    (if (fx<= n 0)
-      (strbuf-to-str sb)
-      (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+  ;; Forwards hex decoding.
+  (def unhex ((s str)) -> str (buf/unhex s))
 
-  ;; Hex nibble value of ASCII byte c.
-  (def- hex-val ((c i64)) -> i64
-    (cond
-      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-      (t (fx- c 55))))
+  ;; Forwards the str to u8-vec copy.
+  (def str->u8 ((s str)) -> u8-vec (buf/str->u8 s))
 
-  ;; Decodes a lowercase/uppercase hex string into raw bytes.
-  (def- unhex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((v (fxor (fxshl (hex-val (byte s i)) 4) (hex-val (byte s (fx+ i 1))))))
-        (unhex-go s (fx+ i 2) n (strbuf-push-byte! sb v)))))
+  ;; Forwards 2-byte encoding in the TIFF byte order chosen by le.
+  (def e16 ((v i64) (le bool)) -> str (ints/e16 v le))
 
-  ;; Converts hex string s to raw bytes.
-  (def unhex ((s str)) -> str
-    (unhex-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))
-
-  ;; Copies a str into a fresh u8-vec.
-  (def str->u8 ((s str)) -> u8-vec
-    (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
-
-  ;; Encodes 16-bit integer in little-endian (le=t) or big-endian order.
-  (def e16 ((v i64) (le bool)) -> str
-    (if le (u16le v) (u16be v)))
-
-  ;; Encodes 32-bit integer in little-endian (le=t) or big-endian order.
-  (def e32 ((v i64) (le bool)) -> str
-    (if le (u32le v) (u32be v))))
+  ;; Forwards 4-byte encoding in the TIFF byte order chosen by le.
+  (def e32 ((v i64) (le bool)) -> str (ints/e32 v le)))

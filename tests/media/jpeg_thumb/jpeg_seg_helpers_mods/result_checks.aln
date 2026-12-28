@@ -1,0 +1,40 @@
+;;; tests/media/jpeg_thumb/jpeg_seg_helpers_mods/result_checks.aln -- Fail-fast checks for conditions, Results and decoded dimensions.
+
+(module jpeg_thumb.jpeg_seg_helpers_mods.result_checks
+  (import result :as res)
+  (import image :as img)
+  (import media_frame :as mf)
+  (export check unwrap-ok check-err check-work-err check-err-sub check-img-dims check-frame-dims)
+
+  ;; Asserts cond is true or aborts with diagnostic message.
+  (def check ((ok bool) (msg str)) -> i64 (!io)
+    (if ok 0 (error (cat "FAIL: " msg))))
+
+  ;; Unwraps (res/Ok v) or aborts with msg.
+  (def (unwrap-ok a) ((r (res/Result a str)) (msg str)) -> a (!io)
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL " msg ": " e)))))
+
+  ;; Asserts r is (res/Err _).
+  (def (check-err a) ((r (res/Result a str)) (msg str)) -> i64 (!io)
+    (match r ((res/Ok _) (error (cat "FAIL expected Err: " msg))) ((res/Err _) 0)))
+
+  ;; Asserts r failed with exact "jpeg: work budget exceeded" error.
+  (def (check-work-err a) ((r (res/Result a str)) (msg str)) -> i64 (!io)
+    (match r
+      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat msg " work err, got: " e)))
+      ((res/Ok _) (error (cat "FAIL: " msg " must fail with work budget exceeded")))))
+
+  ;; Asserts r failed with an error containing want-sub.
+  (def (check-err-sub a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io)
+    (match r
+      ((res/Ok _) (error (cat "FAIL: " msg " must fail")))
+      ((res/Err e) (check (fx>= (string-find e want 0) 0) (cat msg ", got: " e)))))
+
+  ;; Asserts decoded Image matches expected width, height, and (when exp-ch > 0) channel count.
+  (def check-img-dims ((im img/Image) (w i64) (h i64) (ch i64) (msg str)) -> i64 (!io)
+    (check (and (fx= (img/image-width im) w) (fx= (img/image-height im) h)
+                (or (fx<= ch 0) (fx= (img/image-channels im) ch))) msg))
+
+  ;; Asserts thumbnail Frame matches expected width and height.
+  (def check-frame-dims ((fr mf/Frame) (w i64) (h i64) (msg str)) -> i64 (!io)
+    (check (and (fx= (mf/frame-width fr) w) (fx= (mf/frame-height fr) h)) msg)))

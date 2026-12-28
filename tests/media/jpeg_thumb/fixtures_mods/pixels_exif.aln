@@ -1,0 +1,22 @@
+;;; tests/media/jpeg_thumb/fixtures_mods/pixels_exif.aln -- EXIF orientation payload and APP1 injection.
+
+(module jpeg_thumb.fixtures_mods.pixels_exif
+  (import jpeg_thumb.jpeg_seg_helpers :only (jpg-seg))
+  (export inject-jpeg-exif)
+
+  ;; Encodes unsigned 16-bit little-endian integer.
+  (def- u16le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encodes unsigned 32-bit little-endian integer.
+  (def- u32le ((v i64)) -> str
+    (cat (u16le (fxand v 65535)) (u16le (fxand (fxshr v 16) 65535))))
+
+  ;; Builds a minimal 26-byte little-endian TIFF IFD0 orientation payload (1..8).
+  (def- make-exif-tiff ((ori i64)) -> str
+    (cat "II" (u16le 42) (u32le 8) (u16le 1) (u16le 274) (u16le 3) (u32le 1) (u16le ori) (u16le 0) (u32le 0)))
+
+  ;; Injects an EXIF APP1 orientation segment directly after SOI of an encoded JPEG.
+  (def inject-jpeg-exif ((jpg-bytes str) (ori i64)) -> str
+    (let ((body (cat "Exif" (bytes-byte 0) (bytes-byte 0) (make-exif-tiff ori))))
+      (cat (sub jpg-bytes 0 2) (jpg-seg 225 body) (sub jpg-bytes 2 (len jpg-bytes))))))

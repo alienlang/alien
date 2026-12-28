@@ -1401,6 +1401,17 @@
       "tests/stdlib/media/gif_webp/webp_anim_mods/blend_regressions.aln"
       "tests/stdlib/media/raster/fill_mods/op_batches_deep.aln"
       "tests/stdlib/media/raster/fill_mods/op_batches_parity.aln"
+      "tests/media/exif/fixtures_mods/bytes_buffers.aln"
+      "tests/media/exif/fixtures_mods/bytes_integers.aln"
+      "tests/media/jpeg_enc/cases_color_mods/modes_and_fixtures_checks.aln"
+      "tests/media/jpeg_enc/cases_color_mods/modes_and_fixtures_encoder.aln"
+      "tests/media/jpeg_enc/cases_color_mods/modes_and_fixtures_planes.aln"
+      "tests/media/jpeg_thumb/fixtures_mods/pixels_bytes.aln"
+      "tests/media/jpeg_thumb/fixtures_mods/pixels_exif.aln"
+      "tests/media/jpeg_thumb/fixtures_mods/pixels_gradient.aln"
+      "tests/media/jpeg_thumb/jpeg_seg_helpers_mods/byte_strings.aln"
+      "tests/media/jpeg_thumb/jpeg_seg_helpers_mods/result_checks.aln"
+      "tests/media/jpeg_thumb/jpeg_seg_helpers_mods/segments.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
