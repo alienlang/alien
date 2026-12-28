@@ -1,36 +1,42 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/seal_sdk_e2e_suite.aln -- End-to-end ADME v1 Seal SDK integration & Native <-> Wasm32 interop suite.
-;;; Verifies:
-;;; (1) Native C11 adm_core.c linked with profile_core_native.o + profile_seal_native.o (--lib-prefix adm_seal_)
-;;;     running full sealed create -> write -> flush -> checkpoint -> close -> reopen -> row parity, wrong-key
-;;;     fail-closed, unsealed-open fail-closed, crash-recovery torn tail, and sealed ADMC sync envelope tests.
-;;; (2) Bit-exact Native <-> Wasm32 ADME v1 segment & sync envelope interoperability between profile_seal_native.o
-;;;     and profile_seal.wasm (when node is available and DB_MOBILE_NO_WASM != 1).
-;;;
-;;; Run without arguments this is the whole suite, in order. The wired engine_shards/seal_sdk_e2e_test_<k>_test.aln suites
-;;; each ask for one --shard k/6 instead, so the directory runner puts them beside each other, each with its own work
-;;; directory, process group and deadline.
+;;; tests/db_mobile/seal_sdk_e2e_suite.aln -- ADME v1 Seal SDK integration and Native <-> Wasm32 interop.
+;;; The native C11 engine runs the sealed create/write/checkpoint/reopen suite, the seal white-box suite, and ten
+;;; mutants of its sync handoffs; Node then checks that profile_seal.wasm and profile_seal_native.o seal and open each
+;;; other's segments and sync envelopes bit for bit (unless DB_MOBILE_NO_WASM=1). Without arguments this is the whole
+;;; suite: the wired engine_shards suites each ask for one --shard k/6, in their own work directory and deadline.
 
 (import sh :as sh)
 (import str :as s)
 (import shard_plan :as shard)
 (import c_core.c_core_objs :as objs)
 
-;; Locate Alien checkout root containing lib/db_mobile/profile_seal_native.aln.
+;; One shard's checkout, private work directory and C compiler.
+(struct Ctx (root str) (wd str) (cc str))
+
+;; Paths in the checkout, in the work directory, and an object there by its stem.
+(def- r ((c Ctx) (rel str)) -> str (sh/path-join (Ctx-root c) rel))
+(def- w ((c Ctx) (name str)) -> str (sh/path-join (Ctx-wd c) name))
+(def- o ((c Ctx) (name str)) -> str (w c (cat name ".o")))
+
+;; True iff f holds for every item, in order; and f over a list, in order.
+(def- (all-of a !e) ((xs (list a)) (f (fn (a) bool !e))) -> bool !e (or (null xs) (and (funcall f (car xs)) (all-of (cdr xs) f))))
+(def- (map-of a b) ((xs (list a)) (f (fn (a) b))) -> (list b) (if (null xs) nil (cons (funcall f (car xs)) (map-of (cdr xs) f))))
+(def- objs-of ((c Ctx) (ns (list str))) -> (list str) (map-of ns (lambda ((n str)) -> str (o c n))))
+
+;; Locate the Alien checkout root containing lib/db_mobile/profile_seal_native.aln.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
-  (cond
-    ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_seal_native.aln")) dir)
-    (t (let ((p (sh/dirname dir)))
-         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+  (cond ((or (null dir) (equal dir "")) nil)
+        ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_seal_native.aln")) dir)
+        (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+(def- run ((argv (list str))) -> (tuple i64 str str) !exec (sh/exec-cmd argv ""))
 
 ;; Mutate the production C handoffs, not a second implementation of the seal or sync policy.
 (def- adapter-mutants () -> (list (vec str))
   (let ((short "seal-sync: short out buf returns CAPACITY_EXCEEDED with exact required sealed length")
-        (step "seal-sync: responder adm_db_sync_step_sealed ok"))
-    (list (vec "adm_s_seal_reply(a->kind, a->rc, a->cap)" "adm_s_seal_reply(a->kind, a->rc, a->kind == 8 ? a->in_len : a->cap)"
-               "seal: adm_db_sync_seal Req ok")
-          (vec "adm_s_sync_io(kind, dir," "adm_s_sync_io(kind, 0," "seal: adm_db_sync_seal Req ok")
+        (step "seal-sync: responder adm_db_sync_step_sealed ok") (req "seal: adm_db_sync_seal Req ok"))
+    (list (vec "adm_s_seal_reply(a->kind, a->rc, a->cap)" "adm_s_seal_reply(a->kind, a->rc, a->kind == 8 ? a->in_len : a->cap)" req)
+          (vec "adm_s_sync_io(kind, dir," "adm_s_sync_io(kind, 0," req)
           (vec "sync_crypt(h, 9, dir," "sync_crypt(h, 9, 3 - dir," "seal: adm_db_sync_open Req round-trip bit-exact")
           (vec "adm_s_core_lifecycle_plan(4, plan, dir)" "adm_s_core_lifecycle_plan(3, plan, dir)" short)
           (vec "adm_s_sync_cap(pass, pl, (int64_t)raw)" "adm_s_sync_cap(pass, pl, 0)" step)
@@ -42,294 +48,217 @@
           (vec "if (skew) *skew = v[3] != 0;" "if (skew) *skew = 0;"
                "seal-sync: responder reports clock skew for the pushed future-dated row"))))
 
-;; Each build must exit 1 with exactly the predicted first assertion. Never count a crash or compiler error.
-(def- check-adapter ((ctx (map str str)) (m (vec str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (read-file (get ctx "core"))) (pat (at m 0)) (want (cat "[FAIL] " (at m 2) "\n"))
-         (mut (sh/path-join (get ctx "wd") "adapter.c")) (exe (sh/path-join (get ctx "wd") "c_core_seal_adapter")))
+;; Each mutant build must exit 1 with exactly the predicted first assertion. Never count a crash or compiler error.
+(def- check-adapter ((c Ctx) (m (vec str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (read-file (r c "ext/db_mobile/core/adm_core.c"))) (pat (at m 0)) (want (cat "[FAIL] " (at m 2) "\n"))
+         (mut (w c "adapter.c")) (exe (w c "c_core_seal_adapter")))
     (if (not (fx= (len (s/split-str src pat)) 2))
       (progn (print-err (cat "[FAIL] missing or ambiguous seal adapter: " pat)) -1)
-      (let* ((_w (write-file mut (s/replace-all src pat (at m 1))))
-             (build (link-e2e ctx mut exe))
-             (rr (if (fx= (at build 0) 0) (sh/exec-cmd (list exe "--seal-only") "") build)))
+      (let* ((_w (write-file mut (s/replace-all src pat (at m 1)))) (build (run (e2e-argv c mut exe)))
+             (rr (if (fx= (at build 0) 0) (run (list exe "--seal-only")) build)))
         (if (and (fx= (at build 0) 0) (fx= (at rr 0) 1) (s/starts-with (at rr 2) want)
                  (not (s/contains (cat (at rr 1) (at rr 2)) "[PASS]")))
           (progn (print (cat "[PASS] sealed sync adapter mutant killed: " (at m 2))) 0)
-          (progn (print-err (cat "[FAIL] seal adapter " pat " expected exit 1 and " want (at rr 1) (at rr 2)))
-                 -1))))))
+          (progn (print-err (cat "[FAIL] seal adapter " pat " expected exit 1 and " want (at rr 1) (at rr 2))) -1))))))
 
-;; Compile one source with build/alien for the host unless wd already holds its object. Prints the error on failure.
-(def- ensure-obj ((ctx (map str str)) (name str) (src str) (flags (list str))) -> bool (!io !fs-ro !exec)
-  (let ((obj (sh/path-join (get ctx "wd") (cat name ".o"))))
-    (or (sh/file-p obj)
-        (let ((r (sh/exec-cmd (append (list (sh/path-join (get ctx "root") "build/alien") "--target" "x86-64-linux")
-                                      (append flags (list "--file" (sh/path-join (get ctx "root") src) "--out-obj" obj))) "")))
-          (or (fx= (at r 0) 0)
-              (progn (print-err (cat "[FAIL] seal_sdk_e2e_test native obj compile: " (at r 2))) nil))))))
-
+;; Build object name with argv unless the work directory already holds it, so one build serves a whole shard.
+;; No mutant changes these objects. Prints the error on failure.
+(def- ensure ((c Ctx) (name str) (argv (list str)) (what str)) -> bool (!io !fs-ro !exec)
+  (or (sh/file-p (o c name))
+      (let ((x (run argv)))
+        (or (fx= (at x 0) 0) (progn (print-err (cat "[FAIL] seal_sdk_e2e_test " what " compile: " (at x 2))) nil)))))
+;; Compile a checkout source with build/alien for the host, into an object named for the source.
+(def- aobj ((c Ctx) (src str) (flags (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((base (sh/basename src)) (name (sub base 0 (fx- (len base) 4))))
+    (ensure c name (append (list (r c "build/alien") "--target" "x86-64-linux")
+                           (append flags (list "--file" (r c src) "--out-obj" (o c name)))) "native obj")))
+;; Flags of a --lib profile, with a lifecycle prefix unless it is empty; and of a test program, which resolves the
+;; shared test modules too when deep.
+(def- lib-flags ((c Ctx) (opt str) (prefix str)) -> (list str)
+  (append (list "--strict-types" "--strict-c-abi" opt "--lib")
+          (append (if (equal prefix "") nil (list "--lib-prefix" prefix)) (list "--lib-dir" (r c "lib")))))
+(def- test-flags ((c Ctx) (deep bool)) -> (list str)
+  (append (list "--strict-types" "-O2" "--lib-dir" (r c "lib")) (if deep (list "--lib-dir" (r c "tests/db_mobile")) nil)))
 ;; The two objects that the Wasm32 interop links: the seal profile and the host codec.
-(def- ensure-seal-objs ((ctx (map str str))) -> bool (!io !fs-ro !exec)
-  (let ((lib (list "--lib-dir" (sh/path-join (get ctx "root") "lib"))))
-    (and (ensure-obj ctx "profile_seal_native" "lib/db_mobile/profile_seal_native.aln"
-                     (append (list "--strict-types" "--strict-c-abi" "-O1" "--lib" "--lib-prefix" "adm_seal_") lib))
-         (ensure-obj ctx "host_codec_native" "lib/db_mobile/host_codec_native.aln"
-                     (append (list "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_") lib)))))
+(def- ensure-seal-objs ((c Ctx)) -> bool (!io !fs-ro !exec)
+  (and (aobj c "lib/db_mobile/profile_seal_native.aln" (lib-flags c "-O1" "adm_seal_"))
+       (aobj c "lib/db_mobile/host_codec_native.aln" (lib-flags c "-O2" "adm_hc_"))))
+;; Everything the native programs link: the engine, seal and codec profiles, and the four leaves.
+(def- ensure-engine ((c Ctx)) -> bool (!io !fs-ro !exec)
+  (and (aobj c "lib/db_mobile/profile_full_native.aln" (lib-flags c "-O1" ""))
+       (ensure-seal-objs c)
+       (all-of '("lib/db_mobile/adm_core_leaf_s.aln" "lib/db_mobile/adm_store_leaf_s.aln"
+                 "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_core_s.aln")
+         (lambda ((src str)) -> bool (aobj c src '("--alien-s" "--hidden" "-O2"))))))
+;; The strict C11 compiler command of every native program here.
+(def- cc-cmd ((c Ctx)) -> (list str)
+  (list (Ctx-cc c) "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-DADM_HAS_SEAL"
+        "-DADM_ENABLE_TEST_HOOKS" (cat "-I" (r c "ext/db_mobile/core"))))
+;; The objects both native programs share, including helper name of c_core_objs.aln.
+(def- helper ((c Ctx) (name str)) -> bool (!io !fs-ro !exec)
+  (ensure c name (objs/helper-argv (Ctx-root c) "x86-64-linux" name (o c name)) name))
+(def- ensure-store-objs ((c Ctx)) -> bool (!io !fs-ro !exec)
+  (and (ensure c "adm_store_posix"
+         (append (cc-cmd c) (list "-c" (r c "ext/db_mobile/core/adm_store_posix.c") "-o" (o c "adm_store_posix"))) "C11")
+       (helper c "adm_test_state")))
+;; Link inputs and the engine objects, in link order, into exe, with extra linker flags between them.
+(def- link-argv ((c Ctx) (inputs (list str)) (extra (list str)) (exe str)) -> (list str)
+  (append (cc-cmd c)
+          (append inputs (append (objs-of c '("profile_full_native" "profile_seal_native" "host_codec_native" "adm_core_leaf_s"
+                                              "adm_store_leaf_s" "adm_store_posix_leaf_s" "adm_core_s"))
+                                 (append extra (list "-pthread" "-lm" "-ldl" "-o" exe))))))
+;; Everything the sealed end-to-end program links besides adm_core.c, and its link from one adm_core.c.
+(def- ensure-e2e ((c Ctx)) -> bool (!io !fs-ro !exec)
+  (and (ensure-engine c) (ensure-store-objs c)
+       (aobj c "tests/db_mobile/c_core/c_core_integration_suite.aln" (test-flags c t))))
+(def- e2e-argv ((c Ctx) (core str) (exe str)) -> (list str)
+  (link-argv c (cons core (objs-of c '("adm_store_posix" "adm_test_state" "c_core_integration_suite")))
+             (objs/ext-bytes-flags) exe))
 
-;; Everything the native C programs link: the engine, seal and codec profiles, and the four leaves.
-(def- ensure-engine ((ctx (map str str))) -> bool (!io !fs-ro !exec)
-  (let ((leaf (list "--alien-s" "--hidden" "-O2")) (lib (list "--lib-dir" (sh/path-join (get ctx "root") "lib"))))
-    (and (ensure-obj ctx "profile_full_native" "lib/db_mobile/profile_full_native.aln"
-                     (append (list "--strict-types" "--strict-c-abi" "-O1" "--lib") lib))
-         (ensure-seal-objs ctx)
-         (ensure-obj ctx "adm_core_leaf_s" "lib/db_mobile/adm_core_leaf_s.aln" leaf)
-         (ensure-obj ctx "adm_store_leaf_s" "lib/db_mobile/adm_store_leaf_s.aln" leaf)
-         (ensure-obj ctx "adm_store_posix_leaf_s" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" leaf)
-         (ensure-obj ctx "adm_core_s" "ext/db_mobile/core/adm_core_s.aln" leaf))))
-
-;; Objects of ensure-engine in link order.
-(def- engine-objs ((ctx (map str str))) -> (list str)
-  (let ((o (lambda ((name str)) -> str (sh/path-join (get ctx "wd") (cat name ".o")))))
-    (list (o "profile_full_native") (o "profile_seal_native") (o "host_codec_native") (o "adm_core_leaf_s")
-          (o "adm_store_leaf_s") (o "adm_store_posix_leaf_s") (o "adm_core_s"))))
-
-;; Strict C11 compiler command of every native program here.
-(def- cc-cmd ((ctx (map str str))) -> (list str)
-  (list (get ctx "cc") "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-        "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS" (cat "-I" (sh/path-join (get ctx "root") "ext/db_mobile/core"))))
-
-;; Compile a C source of the programs unless wd already holds its object. No mutant changes these, so one build serves all.
-(def- ensure-c-obj ((ctx (map str str)) (name str) (src str)) -> bool (!io !fs-ro !exec)
-  (let ((obj (sh/path-join (get ctx "wd") (cat name ".o"))))
-    (or (sh/file-p obj)
-        (let ((r (sh/exec-cmd (append (cc-cmd ctx) (list "-c" (sh/path-join (get ctx "root") src) "-o" obj)) "")))
-          (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] seal_sdk_e2e_test C11 compile: " (at r 2))) nil))))))
-
-;; Compile helper name of c_core_objs.aln unless wd already holds its object.
-(def- ensure-helper ((ctx (map str str)) (name str)) -> bool (!io !fs-ro !exec)
-  (let ((obj (sh/path-join (get ctx "wd") (cat name ".o"))))
-    (or (sh/file-p obj)
-        (let ((r (sh/exec-cmd (objs/helper-argv (get ctx "root") "x86-64-linux" name obj) "")))
-          (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] seal_sdk_e2e_test " name " compile: " (at r 2))) nil))))))
-
-;; The objects both native programs share.
-(def- ensure-store-objs ((ctx (map str str))) -> bool (!io !fs-ro !exec)
-  (and (ensure-c-obj ctx "adm_store_posix" "ext/db_mobile/core/adm_store_posix.c")
-       (ensure-helper ctx "adm_test_state")))
-
-;; Everything the sealed end-to-end program links besides adm_core.c.
-(def- ensure-e2e ((ctx (map str str))) -> bool (!io !fs-ro !exec)
-  (and (ensure-engine ctx)
-       (ensure-obj ctx "c_core_integration_suite" "tests/db_mobile/c_core/c_core_integration_suite.aln"
-                   (list "--strict-types" "-O2" "--lib-dir" (sh/path-join (get ctx "root") "lib")
-                         "--lib-dir" (sh/path-join (get ctx "root") "tests/db_mobile")))
-       (ensure-store-objs ctx)))
-
-;; Build the sealed end-to-end program from one adm_core.c, the production one or a mutant.
-(def- link-e2e ((ctx (map str str)) (core str) (exe str)) -> (vec any) !exec
-  (let ((o (lambda ((name str)) -> str (sh/path-join (get ctx "wd") (cat name ".o")))))
-    (sh/exec-cmd (append (cc-cmd ctx)
-                         (append (list core (o "adm_store_posix") (o "adm_test_state") (o "c_core_integration_suite"))
-                                 (append (engine-objs ctx) (append (objs/ext-bytes-flags) (list "-pthread" "-lm" "-ldl" "-o" exe))))) "")))
-
-;; Run the C11 sealed end-to-end suite against the production adm_core.c.
-(def- run-native-e2e ((ctx (map str str))) -> i64 (!io !exec)
-  (let* ((exe (sh/path-join (get ctx "wd") "c_core_seal_e2e")) (lrc (link-e2e ctx (get ctx "core") exe)))
+;; Link and run one native program: it passes only when it exits 0 and prints want, and its output is relayed either way.
+(def- link-run ((label str) (argv (list str)) (exe str) (args (list str)) (want str)) -> i64 (!io !exec)
+  (let ((lrc (run argv)))
     (if (not (fx= (at lrc 0) 0))
-      (progn (print-err (cat "[FAIL] seal_sdk_e2e_test C11 link: " (at lrc 2))) -1)
-      (let ((rr (sh/exec-cmd (list exe "--seal-only") "")))
-        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] c_core_integration_test"))
+      (progn (print-err (cat "[FAIL] " label " link: " (at lrc 2))) -1)
+      (let ((rr (run (cons exe args))))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) want))
           (progn (print (s/rstrip-nl (at rr 1))) 0)
-          (progn (print-err (cat "[FAIL] seal_sdk_e2e_test C11 run: " (at rr 1) (at rr 2))) -1))))))
+          (progn (print-err (cat "[FAIL] " label " run: " (at rr 1) (at rr 2))) -1))))))
 
-;; Compile adm_core.c for the white-box suite: its allocator and two store calls go to exports of Alien objects, and the suite can
-;; call the function that opens a segment.
-(def- ensure-whitebox-core ((ctx (map str str)) (out str)) -> bool (!io !fs-ro !exec)
-  (let ((err (objs/expose-statics (get ctx "root")
-                                  (append (cc-cmd ctx) (list "-Dmalloc=swb_malloc" "-Dfree=swb_free" "-Dadm_store_handle_file_size=swb_file_size"
-                                                             "-Dadm_store_handle_read_file=swb_read_file"))
-                                  (list "seal_open_segment_from_file") out)))
-    (or (null err) (progn (print-err (cat "[FAIL] c_core_seal_whitebox_test core: " err)) nil))))
+;; Build and run the seal white-box suite. Its adm_core.c sends the allocator and two store calls to exports of Alien
+;; objects, and exposes the function that opens a segment.
+(def- run-whitebox ((c Ctx)) -> i64 (!io !fs-ro !exec)
+  (let ((exe (w c "c_core_seal_whitebox_test"))
+        (err (objs/expose-statics (Ctx-root c)
+               (append (cc-cmd c) '("-Dmalloc=swb_malloc" "-Dfree=swb_free" "-Dadm_store_handle_file_size=swb_file_size"
+                                    "-Dadm_store_handle_read_file=swb_read_file"))
+               '("seal_open_segment_from_file") (o c "c_core_seal_whitebox_core"))))
+    (if (not (and (null err) (ensure-engine c) (ensure-store-objs c) (helper c "c_core_seal_whitebox_hooks")
+                  (aobj c "tests/db_mobile/c_core/c_core_seal_whitebox_suite.aln" (test-flags c t))))
+      (progn (if (null err) 0 (print-err (cat "[FAIL] c_core_seal_whitebox_test core: " err))) -1)
+      (link-run "c_core_seal_whitebox_test"
+        (link-argv c (objs-of c '("adm_store_posix" "adm_test_state" "c_core_seal_whitebox_core" "c_core_seal_whitebox_hooks"
+                                  "c_core_seal_whitebox_suite")) nil exe)
+        exe nil "[PASS] c_core_seal_whitebox_test"))))
 
-;; Build and run the seal white-box suite.
-(def- run-whitebox ((ctx (map str str))) -> i64 (!io !fs-ro !exec)
-  (let ((o (lambda ((name str)) -> str (sh/path-join (get ctx "wd") (cat name ".o"))))
-        (exe (sh/path-join (get ctx "wd") "c_core_seal_whitebox_test")))
-    (if (not (and (ensure-engine ctx) (ensure-store-objs ctx) (ensure-helper ctx "c_core_seal_whitebox_hooks")
-                  (ensure-whitebox-core ctx (o "c_core_seal_whitebox_core"))
-                  (ensure-obj ctx "c_core_seal_whitebox_suite" "tests/db_mobile/c_core/c_core_seal_whitebox_suite.aln"
-                              (list "--strict-types" "-O2" "--lib-dir" (sh/path-join (get ctx "root") "lib")))))
-      -1
-      (let ((lrc (sh/exec-cmd (append (cc-cmd ctx)
-                                      (append (list (o "adm_store_posix") (o "adm_test_state") (o "c_core_seal_whitebox_core")
-                                                    (o "c_core_seal_whitebox_hooks") (o "c_core_seal_whitebox_suite"))
-                                              (append (engine-objs ctx) (list "-pthread" "-lm" "-ldl" "-o" exe)))) "")))
-        (if (not (fx= (at lrc 0) 0))
-          (progn (print-err (cat "[FAIL] c_core_seal_whitebox_test link: " (at lrc 2))) -1)
-          (let ((rr (sh/exec-cmd (list exe) "")))
-            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] c_core_seal_whitebox_test"))
-              (progn (print (s/rstrip-nl (at rr 1))) 0)
-              (progn (print-err (cat "[FAIL] c_core_seal_whitebox_test run: " (at rr 1) (at rr 2))) -1))))))))
-
-;; Emit Node ESM script for the Wasm32 side of Native <-> Wasm32 bit-exact ADME v1 interop test (sync + segment).
+;; Node ESM script for the Wasm32 side of the interop test. Each exchange writes this side's bytes, opens the native
+;; side's, and demands both the plaintext and the sealed bytes back exactly; the exit status names the first failure.
 (def- interop-js-src ((root str)) -> str
-  (cat "import fs from 'node:fs';\n"
-       "import { WasmSealBridge } from '" root "/ext/db_mobile/web/wasm_bridge.mjs';\n"
-       "import { crc32c } from '" root "/ext/db_mobile/web/admp_codec.mjs';\n"
-       "const [wasmPath, natEnvPath, outEnvPath, natSegPath, outSegPath] = process.argv.slice(2);\n"
-       "const sb = new WasmSealBridge(new Uint8Array(fs.readFileSync(wasmPath)));\n"
-       "const did = new Uint8Array(32), ar = new Uint8Array(32), sy = new Uint8Array(32), salt = new Uint8Array(24), segSalt = new Uint8Array(24);\n"
-       "for(let i=0;i<32;i++){did[i]=16+i; ar[i]=32+i; sy[i]=80+i;}\n"
-       "for(let i=0;i<24;i++){salt[i]=129+i; segSalt[i]=161+i;}\n"
-       "const admc = new Uint8Array(68); admc.set([0x41,0x44,0x4d,0x43,1,1,0,0],0);\n"
-       "const dv = new DataView(admc.buffer); dv.setBigUint64(8,42n,true);\n"
-       "for(let i=0;i<32;i++) admc[16+i]=0x30+(i%10);\n"
-       "dv.setBigUint64(48,1n,true); dv.setBigUint64(56,1n,true); dv.setUint32(64,crc32c(admc.subarray(0,64)),true);\n"
-       "const adms = new Uint8Array(96); adms.set([0x41,0x44,0x4d,0x53,1,0,0,0,2],0);\n"
-       "adms.fill(0x55,12,44); const sdv = new DataView(adms.buffer);\n"
-       "sdv.setUint32(44,1,true); sdv.setBigUint64(56,1n,true); sdv.setBigUint64(64,12n,true); sdv.setBigUint64(72,1n,true);\n"
-       "for(let i=80;i<92;i++) adms[i]=(i*7)&0xff;\n"
-       "sdv.setUint32(92,crc32c(adms.subarray(0,92)),true);\n"
-       "const kr = sb.openKeyring({ dbId: did, dekAtRest: ar, groupId: 42n, dekSync: sy });\n"
-       "const wenv = sb.sealSync(kr, 1, salt, admc);\n"
-       "fs.writeFileSync(outEnvPath, wenv);\n"
-       "const natEnv = new Uint8Array(fs.readFileSync(natEnvPath));\n"
-       "const opened = sb.openSync(kr, 1, natEnv);\n"
-       "if (opened.byteLength !== 68 || Buffer.compare(opened, admc) !== 0) process.exit(11);\n"
-       "if (Buffer.compare(wenv, natEnv) !== 0) process.exit(12);\n"
-       "const wseg = sb.sealSegment(kr, 2, 'seg-1-0.adms', segSalt, adms, 65536);\n"
-       "fs.writeFileSync(outSegPath, wseg);\n"
-       "const natSeg = new Uint8Array(fs.readFileSync(natSegPath));\n"
-       "const segOpened = sb.openSegment(kr, 2, 'seg-1-0.adms', natSeg);\n"
-       "if (segOpened.byteLength !== 96 || Buffer.compare(segOpened, adms) !== 0) process.exit(13);\n"
-       "if (Buffer.compare(wseg, natSeg) !== 0) process.exit(14);\n"
-       "const lhSalt = salt.map((x) => x ^ 255), lh = sb.sealLogHeader(kr, 7n, 9n, lhSalt);\n"
-       "const lo = sb.openLogHeader(kr, lh), badLh = lh.slice(); badLh[60] ^= 1;\n"
-       "let lhErr = ''; try { sb.openLogHeader(kr, badLh); } catch (e) { lhErr = e.code; }\n"
-       "if (lo.logSeq !== 7n || lo.firstLsn !== 9n || Buffer.compare(lo.salt, lhSalt) !== 0) process.exit(15);\n"
-       "if (lhErr !== 'database-corrupt') process.exit(16);\n"
-       "const man = new Uint8Array(65536); man.set([0x41,0x44,0x4d,0x4e,1],0);\n"
-       "const plainMan = sb.isSealedManifest(man); man[18] = 3;\n"
-       "if (plainMan || !sb.isSealedManifest(man) || sb.isSealedManifest(lh)) process.exit(17);\n"
-       "if (!sb.isSealedMagic(lh)) process.exit(18);\n"
-       "sb.closeKeyring(kr); sb.dispose();\n"
-       "console.log('[PASS] Native <-> Wasm32 ADME v1 bit-exact sync & segment interoperability verified');\n"))
+  (cat (string-join
+         (list (cat "import fs from 'node:fs'; import { WasmSealBridge } from '" root "/ext/db_mobile/web/wasm_bridge.mjs';")
+               (cat "import { crc32c } from '" root "/ext/db_mobile/web/admp_codec.mjs';")
+               "const [wasmPath, natEnv, outEnv, natSeg, outSeg] = process.argv.slice(2);"
+               "const sb = new WasmSealBridge(new Uint8Array(fs.readFileSync(wasmPath)));"
+               "const seq = (n, f) => Uint8Array.from({ length: n }, (_, i) => f(i)), die = (ok, c) => { if (!ok) process.exit(c); };"
+               "const key = (b) => seq(32, (i) => b + i), salt = seq(24, (i) => 129 + i), admc = new Uint8Array(68);"
+               "const dv = new DataView(admc.buffer), adms = new Uint8Array(96), sdv = new DataView(adms.buffer);"
+               "admc.set([0x41, 0x44, 0x4d, 0x43, 1, 1, 0, 0], 0); admc.set(seq(32, (i) => 0x30 + (i % 10)), 16);"
+               "dv.setBigUint64(8, 42n, true); dv.setBigUint64(48, 1n, true); dv.setBigUint64(56, 1n, true);"
+               "dv.setUint32(64, crc32c(admc.subarray(0, 64)), true); adms.set([0x41, 0x44, 0x4d, 0x53, 1, 0, 0, 0, 2], 0);"
+               "adms.fill(0x55, 12, 44); sdv.setUint32(44, 1, true);"
+               "sdv.setBigUint64(56, 1n, true); sdv.setBigUint64(64, 12n, true); sdv.setBigUint64(72, 1n, true);"
+               "for (let i = 80; i < 92; i++) adms[i] = (i * 7) & 0xff; sdv.setUint32(92, crc32c(adms.subarray(0, 92)), true);"
+               "const kr = sb.openKeyring({ dbId: key(16), dekAtRest: key(32), groupId: 42n, dekSync: key(80) });"
+               "const swap = (sealed, natPath, outPath, open, plain, c1, c2) => { fs.writeFileSync(outPath, sealed);"
+               "  const nat = new Uint8Array(fs.readFileSync(natPath)), o = open(nat);"
+               "  die(o.byteLength === plain.byteLength && Buffer.compare(o, plain) === 0, c1); die(Buffer.compare(sealed, nat) === 0, c2); };"
+               "swap(sb.sealSync(kr, 1, salt, admc), natEnv, outEnv, (n) => sb.openSync(kr, 1, n), admc, 11, 12);"
+               "swap(sb.sealSegment(kr, 2, 'seg-1-0.adms', seq(24, (i) => 161 + i), adms, 65536), natSeg, outSeg,"
+               "     (n) => sb.openSegment(kr, 2, 'seg-1-0.adms', n), adms, 13, 14);"
+               "const lhSalt = salt.map((x) => x ^ 255), lh = sb.sealLogHeader(kr, 7n, 9n, lhSalt), lo = sb.openLogHeader(kr, lh);"
+               "const badLh = lh.slice(); badLh[60] ^= 1; let lhErr = ''; try { sb.openLogHeader(kr, badLh); } catch (e) { lhErr = e.code; }"
+               "die(lo.logSeq === 7n && lo.firstLsn === 9n && Buffer.compare(lo.salt, lhSalt) === 0, 15); die(lhErr === 'database-corrupt', 16);"
+               "const man = new Uint8Array(65536); man.set([0x41, 0x44, 0x4d, 0x4e, 1], 0); const plainMan = sb.isSealedManifest(man);"
+               "man[18] = 3;"
+               "die(!plainMan && sb.isSealedManifest(man) && !sb.isSealedManifest(lh), 17); die(sb.isSealedMagic(lh), 18);"
+               "sb.closeKeyring(kr); sb.dispose(); console.log('[PASS] Native <-> Wasm32 ADME v1 bit-exact sync & segment interoperability verified');") "\n") "\n"))
 
-;; Run Native <-> Wasm32 bit-exact ADME v1 interop test between profile_seal_native.o and profile_seal.wasm: 0 when it
-;; passed, 1 when it was skipped, -1 when it failed. host/seal_interop_driver.aln is the native side.
-(def- run-native-wasm-interop ((ctx (map str str)) (root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+;; Build one Wasm32 library with the shipped Web flags.
+(def- wasm ((c Ctx) (src str) (out str) (opt str) (pages str)) -> (tuple i64 str str) !exec
+  (run (list (r c "build/alien") "--target" "wasm32" "--strict-types" "--strict-c-abi" opt "--lib" "--wasm-strip"
+             "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" pages "--lib-dir" (r c "lib")
+             "--file" (r c src) "--out-obj" out)))
+
+;; Native <-> Wasm32 bit-exact ADME v1 interop: 0 when it passed, 1 when it was skipped, -1 when it failed.
+;; host/seal_interop_driver.aln is the native side, and runs again after Node to open what Node wrote.
+(def- run-native-wasm-interop ((c Ctx)) -> i64 (!io !fs !fs-ro !exec)
   (let ((node (sh/sys-which "node")))
     (if (or (null node) (equal (sh/getenv "DB_MOBILE_NO_WASM") "1"))
       (progn (print "[SKIP] seal_sdk_e2e_test Native<->Wasm32 interop: node unavailable or DB_MOBILE_NO_WASM=1") 1)
-      (let* ((alien-bin (sh/path-join root "build/alien"))
-             (lib-dir (sh/path-join root "lib"))
-             (seal-wasm (sh/path-join wd "profile_seal.wasm"))
-             (wc-wasm (sh/path-join wd "web_codec.wasm"))
-             (seal-obj (sh/path-join wd "profile_seal_native.o"))
-             (hc-obj (sh/path-join wd "host_codec_native.o"))
-             (drv-obj (sh/path-join wd "seal_interop_driver.o"))
-             (js-file (sh/path-join wd "interop.mjs"))
-             (exe (sh/path-join wd "interop_nat"))
-             (nat-env (sh/path-join wd "nat.env"))
-             (wasm-env (sh/path-join wd "wasm.env"))
-             (nat-seg (sh/path-join wd "nat.seg"))
-             (wasm-seg (sh/path-join wd "wasm.seg"))
-             (wrc (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1"
-                                     "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
-                                     "--lib-dir" lib-dir
-                                     "--file" (sh/path-join root "lib/db_mobile/profile_seal.aln")
-                                     "--out-obj" seal-wasm) ""))
-             (wcrc (if (fx= (at wrc 0) 0)
-                     (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os"
-                                        "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "17"
-                                        "--lib-dir" lib-dir
-                                        "--file" (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln")
-                                        "--out-obj" wc-wasm) "")
-                     wrc)))
+      (let* ((files (map-of '("nat.env" "wasm.env" "nat.seg" "wasm.seg") (lambda ((n str)) -> str (w c n))))
+             (exe (w c "interop_nat")) (seal-wasm (w c "profile_seal.wasm")) (wc-wasm (w c "web_codec.wasm"))
+             (wrc (wasm c "lib/db_mobile/profile_seal.aln" seal-wasm "-O1" "16"))
+             (wcrc (if (fx= (at wrc 0) 0) (wasm c "ext/db_mobile/web/web_host_wasm.aln" wc-wasm "-Os" "17") wrc)))
         (cond
           ((not (and (fx= (at wrc 0) 0) (fx= (at wcrc 0) 0)))
            (print-err (cat "[FAIL] seal_sdk_e2e_test wasm build: " (at wrc 2) (at wcrc 2))) -1)
-          ((not (ensure-obj ctx "seal_interop_driver" "tests/db_mobile/host/seal_interop_driver.aln"
-                            (list "--strict-types" "-O2" "--lib-dir" lib-dir)))
-           -1)
+          ((not (aobj c "tests/db_mobile/host/seal_interop_driver.aln" (test-flags c nil))) -1)
           (t
-            (write-file js-file (interop-js-src root))
-            (let ((crc (sh/exec-cmd (list cc drv-obj hc-obj seal-obj "-pthread" "-lm" "-o" exe) "")))
+            (write-file (w c "interop.mjs") (interop-js-src (Ctx-root c)))
+            (let ((crc (run (cons (Ctx-cc c) (append (objs-of c '("seal_interop_driver" "host_codec_native" "profile_seal_native"))
+                                                     (list "-pthread" "-lm" "-o" exe))))))
               (if (not (fx= (at crc 0) 0))
                 (progn (print-err (cat "[FAIL] seal_sdk_e2e_test interop link: " (at crc 2))) -1)
-                (let* ((r1 (sh/exec-cmd (list exe nat-env wasm-env nat-seg wasm-seg) ""))
+                (let* ((r1 (run (cons exe files)))
                        (r2 (if (fx= (at r1 0) 0)
                              (sh/exec-env (list (cons "DBM_WEB_CODEC_WASM" wc-wasm))
-                                          (list node js-file seal-wasm nat-env wasm-env nat-seg wasm-seg) "")
+                                          (append (list node (w c "interop.mjs") seal-wasm) files) "")
                              r1))
-                       (r3 (if (fx= (at r2 0) 0)
-                             (sh/exec-cmd (list exe nat-env wasm-env nat-seg wasm-seg) "")
-                             r2)))
+                       (r3 (if (fx= (at r2 0) 0) (run (cons exe files)) r2)))
                   (if (fx= (at r3 0) 0)
                     (progn (print (s/rstrip-nl (at r2 1))) 0)
-                    (progn (print-err (cat "[FAIL] seal_sdk_e2e_test interop run (r1=" (str (at r1 0))
-                                           " r2=" (str (at r2 0)) " r3=" (str (at r3 0)) "): "
-                                           (cat (at r1 2) (cat (at r2 1) (cat (at r2 2) (at r3 2))))))
+                    (progn (print-err (cat "[FAIL] seal_sdk_e2e_test interop run (r1=" (str (at r1 0)) " r2=" (str (at r2 0))
+                                           " r3=" (str (at r3 0)) "): " (at r1 2) (at r2 1) (at r2 2) (at r3 2)))
                            -1)))))))))))
 
-;; Every work item in order with the shard that owns it. Each adapter mutant repeats the whole sealed run, about as long as
-;; everything else on its shard, so two of them share the engine build of one shard.
+;; Every work item in order with the shard that owns it. Each adapter mutant repeats the whole sealed run, about as
+;; long as everything else on its shard, so two of them share the engine build of one shard.
 (def- plan () -> (list (pair str i64))
-  (list (cons "native" 0) (cons "whitebox" 0) (cons "adapter:0" 1) (cons "adapter:1" 1) (cons "adapter:2" 2)
-        (cons "adapter:3" 2) (cons "adapter:4" 3) (cons "adapter:5" 3) (cons "adapter:6" 4) (cons "adapter:7" 4)
-        (cons "adapter:8" 5) (cons "adapter:9" 5) (cons "wasm-interop" 0)))
-
-;; How many shards the wired suites use.
-(def- shard-count () -> i64 6)
-
-;; The names adapter:i to adapter:(total-1).
-(def- adapter-items ((i i64) (total i64)) -> (list str)
-  (if (fx>= i total) nil (cons (cat "adapter:" (str i)) (adapter-items (fx+ i 1) total))))
-
-;; Everything the suite must do, pinned independently of the assignment above. Ten is the size of the mutant catalog, which
-;; the coverage check compares with the catalog itself.
+  '(("native" . 0) ("whitebox" . 0) ("adapter:0" . 1) ("adapter:1" . 1) ("adapter:2" . 2) ("adapter:3" . 2)
+    ("adapter:4" . 3) ("adapter:5" . 3) ("adapter:6" . 4) ("adapter:7" . 4) ("adapter:8" . 5) ("adapter:9" . 5)
+    ("wasm-interop" . 0)))
+;; Everything the suite must do, pinned independently of the assignment above. Ten adapters is the size of the mutant
+;; catalog, which the coverage check compares with the catalog itself.
 (def- pinned-items () -> (list str)
-  (append (list "native" "whitebox") (append (adapter-items 0 10) (list "wasm-interop"))))
+  '("native" "whitebox" "adapter:0" "adapter:1" "adapter:2" "adapter:3" "adapter:4" "adapter:5" "adapter:6"
+    "adapter:7" "adapter:8" "adapter:9" "wasm-interop"))
 
 ;; Run one item by name: 0 when it passed, 1 when it was skipped, -1 when it failed.
-(def- run-item ((ctx (map str str)) (name str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-item ((c Ctx) (name str)) -> i64 (!io !fs !fs-ro !exec)
   (cond
     ((equal name "whitebox")
-     (if (null (objs/find-objcopy)) (progn (print "[SKIP] c_core_seal_whitebox_test: objcopy or llvm-objcopy not found") 1) (run-whitebox ctx)))
-    ((equal name "wasm-interop")
-     (if (ensure-seal-objs ctx) (run-native-wasm-interop ctx (get ctx "root") (get ctx "wd") (get ctx "cc")) -1))
-    ((not (ensure-e2e ctx)) -1)
-    ((equal name "native") (run-native-e2e ctx))
+     (if (null (objs/find-objcopy)) (progn (print "[SKIP] c_core_seal_whitebox_test: objcopy or llvm-objcopy not found") 1) (run-whitebox c)))
+    ((equal name "wasm-interop") (if (ensure-seal-objs c) (run-native-wasm-interop c) -1))
+    ((not (ensure-e2e c)) -1)
+    ((equal name "native")
+     (let ((exe (w c "c_core_seal_e2e")))
+       (link-run "seal_sdk_e2e_test C11" (e2e-argv c (r c "ext/db_mobile/core/adm_core.c") exe) exe
+                 '("--seal-only") "[PASS] c_core_integration_test")))
     ((s/starts-with name "adapter:")
-     (check-adapter ctx (nth (if (equal name "adapter:0") 0 (or (s/parse-pos-int (sub name 8 (len name))) 0))
-                             (adapter-mutants))))
+     (check-adapter c (nth (if (equal name "adapter:0") 0 (or (s/parse-pos-int (sub name 8 (len name))) 0)) (adapter-mutants))))
     (t (print-err (cat "[FAIL] seal_sdk_e2e_test: unknown work item " name)) -1)))
-
 ;; Print the completion record or the failure of a shard and return its status.
-(def- finish ((r (pair i64 str))) -> i64 !io
-  (if (fx= (car r) 0) (print (cdr r)) (print-err (cdr r)))
-  (car r))
+(def- finish ((x (pair i64 str))) -> i64 !io (if (fx= (car x) 0) (print (cdr x)) (print-err (cdr x))) (car x))
 
 ;; Run shard k of n in a private work directory.
 (def- run-shard ((root str) (cc str) (k i64) (n i64)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((wd (sh/mktemp-dir "dbm-seal-sdk-e2e"))
-         (ctx (put (put (put (put (make-map) "root" root) "wd" wd) "cc" cc)
-                   "core" (sh/path-join root "ext/db_mobile/core/adm_core.c")))
-         (rc (finish (shard/run-shard-items "seal_sdk_e2e_test" (plan) k n
-                       (lambda ((name str)) -> i64 (run-item ctx name))))))
-    (sh/rm-rf wd)
+  (let* ((c (make-Ctx root (sh/mktemp-dir "dbm-seal-sdk-e2e") cc))
+         (rc (finish (shard/run-shard-items "seal_sdk_e2e_test" (plan) k n (lambda ((name str)) -> i64 (run-item c name))))))
+    (sh/rm-rf (Ctx-wd c))
     rc))
 
 ;; CLI entrypoint: check the plan and run the whole suite or the --shard k/6 asked for.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
-         (sel (shard/parse-shard (cdr (sys-argv)) (shard-count)))
+         (sel (shard/parse-shard (cdr (sys-argv)) 6))
          (cc (or (sh/sys-which "cc") (sh/sys-which "clang") (sh/sys-which "gcc")))
          (rc (cond
                ((null sel) (print-err "[FAIL] seal_sdk_e2e_test: usage: seal_sdk_e2e_suite.aln [--shard k/6] with 0 <= k < 6") 1)
                ((null root) (print-err "[FAIL] seal_sdk_e2e_test: run from Alien checkout") 1)
-               ((not (and (fx= (len (adapter-mutants)) 10) (shard/plan-ok-p (plan) (shard-count) (pinned-items) nil)))
+               ((not (and (fx= (len (adapter-mutants)) 10) (shard/plan-ok-p (plan) 6 (pinned-items) nil)))
                 (print-err "[FAIL] seal_sdk_e2e_test: the shards don't cover the pinned items exactly once") 1)
-               ((or (null cc) (not (equal (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "x86_64")))
+               ((or (null cc) (not (equal (s/trim (at (run '("uname" "-m")) 1)) "x86_64")))
                 (print "[SKIP] seal_sdk_e2e_test: x86_64 host or C compiler unavailable")
                 (finish (shard/run-shard-items "seal_sdk_e2e_test" (plan) (car sel) (cdr sel) (lambda ((name str)) -> i64 1))))
                (t (run-shard root cc (car sel) (cdr sel))))))
