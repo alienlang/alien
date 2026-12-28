@@ -18,15 +18,25 @@
 (def- array-length ((env int) (a int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (jni env 171) env a))
 (def- pending ((env int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> u8) (jni env 228) env))
 (def- new-bytes ((env int) (n i64)) -> int !ffi (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (jni env 176) env n))
+;; FindClass(env, name); NULL when the class is unavailable.
 (def- find-class ((env int) (name str)) -> int !ffi (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) (jni env 6) env name))
+
+;; GetStaticMethodID(env, c, name, sig); NULL when the method is unavailable.
+(def- static-method-id ((env int) (c int)) -> int !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-str c-str) -> c-ptr) (jni env 113) env c "onStep" "()I"))
 (def- throw-oom ((env int)) -> i64 !ffi
   (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (jni env 14) env (find-class env "java/lang/OutOfMemoryError") "injected AMMQ OOM"))
 
-;; SettleProbe.onStep(), and the exception object that CommitProbe.commitBoom holds.
+;; SettleProbe.onStep(), and the exception object that CommitProbe.commitBoom holds. JNI slot 131 is
+;; CallStaticIntMethodA. Returns 0 when the class or method lookup fails.
 (def- on-step ((env int)) -> i64 !ffi
   (let ((c (find-class env "com/alien/touch/SettleProbe")))
-    (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) (jni env 131) env c
-      (call-c-fn (c-fn (c-ptr c-ptr c-str c-str) -> c-ptr) (jni env 113) env c "onStep" "()I") 0)))
+    (if (= c 0)
+      0
+      (let ((m (static-method-id env c)))
+        (if (= m 0)
+          0
+          (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) (jni env 131) env c m 0))))))
 (def- commit-boom ((env int)) -> i64 !ffi
   (let* ((c (find-class env "com/alien/touch/CommitProbe"))
          (f (call-c-fn (c-fn (c-ptr c-ptr c-str c-str) -> c-ptr) (jni env 144) env c "commitBoom" "Ljava/lang/RuntimeException;")))

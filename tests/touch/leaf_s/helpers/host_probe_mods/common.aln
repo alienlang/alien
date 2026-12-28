@@ -62,8 +62,10 @@
                                    (read-file (cat cases "fake_runtime.als")))))
            (r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--allow-static-mut" "--target" (at tl 4) "-O2" "--file" src "--out-obj" fake) ""))
            (calls (cat (at tl 6) "/jni_calls.o"))
-           (c (sh/exec-cmd (list (cat root "/build/alien") "--target" (at tl 4) "--lib" "--lib-tc=r15" "-O2" "--strict-types" "--caps" "ffi" "--file"
-                                 (cat cases "jni_calls.aln") "--out-obj" calls) ""))
+           (c (sh/exec-cmd (append (list (cat root "/build/alien") "--target" (at tl 4) "--lib")
+                                    (if (equal (at tl 4) "x86-64-linux") (list "--lib-tc=r15") nil)
+                                    (list "-O2" "--strict-types" "--caps" "ffi" "--file"
+                                          (cat cases "jni_calls.aln") "--out-obj" calls)) ""))
            (jni "Java_com_alien_touch_AlienJniBridge_nativeLeaf"))
       (if (not (and (= (at r 0) 0) (= (at c 0) 0))) (vec 1 "" (cat (at r 2) (at c 2)))
         (build-leaf-so (at tl 0) (at tl 1) root jc obj (sh/path-join (at tl 6) dir) (at tl 4)

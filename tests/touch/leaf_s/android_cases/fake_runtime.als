@@ -114,7 +114,7 @@
       (if (< key 15) (table-set! cfg key (call-leaf w32 h))))
     (return 0)))
 (def fake_nativetapecount ((env i64) (k i64) (h i64)) -> i64
-  (return (if (u< h 16) (table-ref st (if (= (static-get kind) 1) 14 h)) -1)))
+  (return (call-leaf w32 (if (u< h 16) (table-ref st (if (= (static-get kind) 1) 14 h)) -1))))
 (def fake_nativetapestop ((env i64) (k i64) (h i64)) -> i64 (return (table-ref st 5)))
 (def fake_nativeabort ((env i64) (k i64) (h i64) (tok i64) (reason i64)) -> i64
   (let ((n i64 (call-leaf bump 0)) (o i64 (if (= (static-get kind) 2) 2 1)))
