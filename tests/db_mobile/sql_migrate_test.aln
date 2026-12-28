@@ -11,70 +11,73 @@
 (import db_mobile.engine :as en)
 (import db_mobile.log :as lg)
 (import db_mobile.sql_migrate :as sm)
-
 ;; Match the expected shape and fail the test for every other result.
 (defmacro expect (pattern value body)
   `(match ,value (,pattern ,body) (_ nil)))
-
+;; Fixture columns have no default.
+(def- col ((name str) (ty sym) (nullable bool)) -> dbt/ColDef
+  (dbt/make-coldef name ty nullable ""))
+;; All SQL fixtures are local tables at schema version 1.
+(def- local-table ((id i64) (name str) (pk str) (ids (vec i64))
+                   (cols (list dbt/ColDef)) (limits (vec val/ColLimit))) -> val/MobileTable
+  (val/make-mobiletable (dbt/make-tableschema id name 1 pk cols nil 'local) ids limits (val/SyncLocal) nil 0))
+;; Build a single INSERT with its integer primary key in column 0.
+(defmacro put-row (tid pk &rest values)
+  `(cd/OpPut ,tid (dbt/make-dbrow ,pk (vec (dbt/DbInt ,pk) ,@values))))
 ;; Build a 2-table list of MobileTables (`users` tid=1, `orders` tid=2) for relational SQL + migration tests.
 (def- mk-test-tables () -> (list val/MobileTable)
-  (let* ((ucols (list (dbt/make-coldef "id" 'i64 nil "")
-                      (dbt/make-coldef "region" 'str nil "")
-                      (dbt/make-coldef "tier" 'str nil "")))
-         (usc (dbt/make-tableschema 1 "users" 1 "id" ucols nil 'local))
-         (ucids (vec 1 2 3))
-         (ulims (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-bytes 32)))
-         (ut (val/make-mobiletable usc ucids ulims (val/SyncLocal) nil 0))
-         (ocols (list (dbt/make-coldef "oid" 'i64 nil "")
-                      (dbt/make-coldef "uid" 'i64 nil "")
-                      (dbt/make-coldef "amount" 'i64 nil "")))
-         (osc (dbt/make-tableschema 2 "orders" 1 "oid" ocols nil 'local))
-         (ocids (vec 1 2 3))
-         (olims (vec (val/col-limit-none) (val/col-limit-none) (val/col-limit-none)))
-         (ot (val/make-mobiletable osc ocids olims (val/SyncLocal) nil 0)))
-    (list ut ot)))
-
+  (list (local-table 1 "users" "id" (vec 1 2 3)
+          (list (col "id" 'i64 nil) (col "region" 'str nil) (col "tier" 'str nil))
+          (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-bytes 32)))
+        (local-table 2 "orders" "oid" (vec 1 2 3)
+          (list (col "oid" 'i64 nil) (col "uid" 'i64 nil) (col "amount" 'i64 nil))
+          (vec (val/col-limit-none) (val/col-limit-none) (val/col-limit-none)))))
 ;; Stage + append + flush one batch of WriteOps onto an open Engine.
 (def- commit-ops ((eng en/Engine) (ops (list cd/WriteOp))) -> en/Engine
-  (match (en/eng-stage-write eng ops 16777216)
-    ((res/Err _) (error "stage failed"))
-    ((res/Ok sr)
-     (let ((lsn (en/stageresult-lsn sr)))
-       (match (en/eng-on-append-ok (en/stageresult-engine sr) lsn)
-         ((res/Err _) (error "append failed"))
-         ((res/Ok e1)
-          (match (en/eng-on-flush-ok e1 lsn)
-            ((res/Err _) (error "flush failed"))
-            ((res/Ok e2) e2))))))))
-
+  (commit-staged (need-ok (en/eng-stage-write eng ops 16777216) "stage failed") "append failed" "flush failed"))
 ;; Create an initialized, seeded 2-table Engine (3 users, 5 orders).
 (def- mk-seeded-engine () -> en/Engine
   (let* ((ts (mk-test-tables))
-         (e0 (match (en/eng-create ts 1 2 2 16777216 0 7 "SALT0001")
-               ((res/Ok r) (en/createresult-engine r))
-               ((res/Err _) (error "eng-create"))))
-         (ops (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro"))))
-                    (cd/OpPut 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "us") (dbt/DbText "free"))))
-                    (cd/OpPut 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro"))))
-                    (cd/OpPut 2 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 100))))
-                    (cd/OpPut 2 (dbt/make-dbrow 11 (vec (dbt/DbInt 11) (dbt/DbInt 1) (dbt/DbInt 250))))
-                    (cd/OpPut 2 (dbt/make-dbrow 12 (vec (dbt/DbInt 12) (dbt/DbInt 2) (dbt/DbInt 40))))
-                    (cd/OpPut 2 (dbt/make-dbrow 13 (vec (dbt/DbInt 13) (dbt/DbInt 3) (dbt/DbInt 300))))
-                    (cd/OpPut 2 (dbt/make-dbrow 14 (vec (dbt/DbInt 14) (dbt/DbInt 3) (dbt/DbInt 50)))))))
+         (e0 (en/createresult-engine (create ts 1 2 "SALT0001" "eng-create")))
+         (ops (list (put-row 1 1 (dbt/DbText "us") (dbt/DbText "pro"))
+                    (put-row 1 2 (dbt/DbText "us") (dbt/DbText "free"))
+                    (put-row 1 3 (dbt/DbText "eu") (dbt/DbText "pro"))
+                    (put-row 2 10 (dbt/DbInt 1) (dbt/DbInt 100))
+                    (put-row 2 11 (dbt/DbInt 1) (dbt/DbInt 250))
+                    (put-row 2 12 (dbt/DbInt 2) (dbt/DbInt 40))
+                    (put-row 2 13 (dbt/DbInt 3) (dbt/DbInt 300))
+                    (put-row 2 14 (dbt/DbInt 3) (dbt/DbInt 50)))))
     (commit-ops e0 ops)))
-
 ;; Extract i64 from DbInt or -999.
 (def- as-int ((v dbt/DbVal)) -> i64
   (match v ((dbt/DbInt x) x) (_ -999)))
-
 ;; Extract str from DbText or "".
 (def- as-txt ((v dbt/DbVal)) -> str
   (match v ((dbt/DbText s) s) (_ "")))
-
 ;; Make fixture setup failures report the operation that failed.
 (def- (need-ok a b) ((r (res/Result a b)) (message str)) -> a
   (match r ((res/Ok x) x) ((res/Err _) (error message))))
-
+;; A staged write or migration is visible after append and flush.
+(def- commit-staged ((sr en/StageResult) (append-msg str) (flush-msg str)) -> en/Engine
+  (let* ((lsn (en/stageresult-lsn sr))
+         (appended (need-ok (en/eng-on-append-ok (en/stageresult-engine sr) lsn) append-msg)))
+    (need-ok (en/eng-on-flush-ok appended lsn) flush-msg)))
+;; Common creation options, with table capacity, version and salt supplied per fixture.
+(def- create ((ts (list val/MobileTable)) (version i64) (capacity i64) (salt str) (message str)) -> en/CreateResult
+  (need-ok (en/eng-create ts version capacity 2 16777216 0 7 salt) message))
+;; Migration fixtures use the same free-space budget in both modes.
+(def- apply-legacy ((eng en/Engine) (plan (list sm/MigrationStep))) -> (res/Result sm/MigPlanResult sm/MigErr)
+  (sm/migrate-apply-plan eng plan 16777216))
+;; Apply until completion or a checkpoint fence.
+(def- apply-resumable ((eng en/Engine) (plan (list sm/MigrationStep))) -> (res/Result sm/MigPlanOutcome sm/MigErr)
+  (sm/migrate-apply-plan-resumable eng plan 16777216))
+;; A single named migration step.
+(defmacro one-step (version name op &rest ops) `(list (step ,version ,name ,op ,@ops)))
+;; Construct a migration step with at least one operation.
+(defmacro step (version name op &rest ops) `(sm/make-migrationstep ,version ,name (list ,op ,@ops)))
+;; A nullable column with the specified type and limit.
+(def- nullable-column ((tid i64) (name str) (cid i64) (ty sym) (limit val/ColLimit)) -> sm/MigrateOp
+  (sm/MigAddNullableCol tid (col name ty t) cid limit))
 ;; Run the checkpoint protocol and keep its segment to model a host reopening from disk.
 (def- checkpoint ((eng en/Engine)) -> (pair en/Engine str)
   (let* ((id (fx+ (en/engine-last-ckpt-id eng) 1))
@@ -82,7 +85,6 @@
          (written (need-ok (en/eng-ckpt-seg-written (en/ckptstartresult-engine ck)) "ckpt-written"))
          (pub (need-ok (en/eng-on-manifest-published written (en/ckptstartresult-manifest-gen ck)) "ckpt-publish")))
     (cons (en/manifestpubresult-engine pub) (en/ckptstartresult-seg-bytes ck))))
-
 ;; Reconstruct an open-phase engine from the genesis and an optional published checkpoint; its log ends at the cut.
 (def- reopen-checkpoint ((genesis str) (published en/Engine) (segment str)) -> en/Engine
   (let* ((snap (en/engine-dur-snap published)) (cut (en/engine-cut-lsn published)) (logs (en/engine-listed-logs published))
@@ -94,34 +96,31 @@
                          (en/engine-selected-slot published) (en/engine-last-ckpt-id published)
                          (en/engine-last-log-seq published) nil) "open-recovery")))
     (if (equal segment "") eng (need-ok (en/eng-load-row-segment eng segment) "load-checkpoint"))))
-
 ;; Make matching fixtures for plan execution and the operation-by-operation reference.
 (def- seed-checkpoint ((eng en/Engine)) -> (pair en/Engine str)
   (checkpoint (commit-ops eng
-    (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro"))))
-          (cd/OpPut 2 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 100))))))))
-
+    (list (put-row 1 1 (dbt/DbText "us") (dbt/DbText "pro"))
+          (put-row 2 10 (dbt/DbInt 1) (dbt/DbInt 100))))))
 ;; Checkpoint a seeded engine and start open-phase recovery before the first migration.
 (def- reopen-for-migration ((ts (list val/MobileTable))) -> en/Engine
-  (let* ((cr (need-ok (en/eng-create ts 1 2 2 16777216 0 7 "SALT0001") "eng-create"))
+  (let* ((cr (create ts 1 2 "SALT0001" "eng-create"))
          (saved (seed-checkpoint (en/createresult-engine cr))))
-    (reopen-checkpoint (en/createresult-genesis-bytes cr) (car saved) (cdr saved))))
+    (reopen-saved (en/createresult-genesis-bytes cr) saved)))
+;; Reopen at the cut saved by checkpoint, retaining the original genesis.
+(def- reopen-saved ((genesis str) (saved (pair en/Engine str))) -> en/Engine
+  (reopen-checkpoint genesis (car saved) (cdr saved)))
 
-;; Group 1: Declarative versioned schema migration validation, §6.9 open-time apply, and idempotent re-run.
+;;; Group 1: Declarative versioned schema migration validation, section 6.9 open-time apply, and idempotent re-run.
 (def- g1-migrations () -> bool
   (let* ((ro0 (reopen-for-migration (mk-test-tables)))
-         (m-bad-order (list (sm/make-migrationstep 3 "v3" (list (sm/MigAddNullableCol 1 (dbt/make-coldef "bio" 'str t "") 4 (val/col-limit-bytes 128))))
-                            (sm/make-migrationstep 2 "v2" (list (sm/MigAddNullableCol 1 (dbt/make-coldef "age" 'i64 t "") 5 (val/col-limit-none))))))
-         (rej-order (expect (res/Err e) (sm/migrate-validate-plan m-bad-order) (fx= (sm/mig-err-code e) 2)))
-         ;; Reject skipped version jump (cur=1 -> step version=3 with only 1 op -> MigBadPlan = 1).
-         (m-jump (list (sm/make-migrationstep 3 "jump_v3"
-                         (list (sm/MigAddNullableCol 1 (dbt/make-coldef "jump" 'i64 t "") 88 (val/col-limit-none))))))
-         (rej-jump (expect (res/Err e) (sm/migrate-apply-plan ro0 m-jump 16777216) (fx= (sm/mig-err-code e) 1)))
-         (plan (list (sm/make-migrationstep 1 "initial_already_applied"
-                       (list (sm/MigAddNullableCol 1 (dbt/make-coldef "skip_me" 'i64 t "") 99 (val/col-limit-none))))
-                     (sm/make-migrationstep 2 "add_users_note"
-                       (list (sm/MigAddNullableCol 1 (dbt/make-coldef "note" 'str t "") 4 (val/col-limit-bytes 128)))))))
-    (match (sm/migrate-apply-plan ro0 plan 16777216)
+         (bio (nullable-column 1 "bio" 4 'str (val/col-limit-bytes 128)))
+         (note (nullable-column 1 "note" 4 'str (val/col-limit-bytes 128)))
+         (m-bad-order (list (step 3 "v3" bio) (step 2 "v2" (add-column 1 "age" 5))))
+         (rej-order (error-code-p 2 (sm/migrate-validate-plan m-bad-order) sm/mig-err-code))
+         (m-jump (one-step 3 "jump_v3" (add-column 1 "jump" 88)))
+         (rej-jump (error-code-p 1 (apply-legacy ro0 m-jump) sm/mig-err-code))
+         (plan (list (step 1 "initial_already_applied" (add-column 1 "skip_me" 99)) (step 2 "add_users_note" note))))
+    (match (apply-legacy ro0 plan)
       ((res/Err _) nil)
       ((res/Ok r1)
        (let ((e1 (sm/migplanresult-eng r1)))
@@ -130,13 +129,12 @@
               (fx= (sm/migplanresult-version r1) 2)
               (fx= (len (sm/migplanresult-frames r1)) 1)
               ;; Re-running the same plan is a 100% idempotent no-op (applied = 0, version stays 2).
-              (expect (res/Ok r2) (sm/migrate-apply-plan e1 plan 16777216)
+              (expect (res/Ok r2) (apply-legacy e1 plan)
                 (and (fx= (sm/migplanresult-applied r2) 0) (fx= (sm/migplanresult-version r2) 2)
                      (null (sm/migplanresult-frames r2))))
               ;; Migrated existing rows now have 4 columns with NULL in the new column.
               (expect (res/Ok rw) (en/eng-get-row e1 1 1)
                 (and (not (null rw)) (fx= (vec-len (dbt/dbrow-vals rw)) 4)))))))))
-
 ;; Bypass the plan runner for the reference, checkpointing after each operation.
 (def- migrate-one-at-a-time ((eng en/Engine) (ops (list sm/MigrateOp)) (frames (list str)))
     -> (pair en/Engine (list str))
@@ -145,16 +143,12 @@
     (match (car ops)
       ((sm/MigAddNullableCol tid col cid lim)
        (let* ((staged (need-ok (en/eng-migrate-add-nullable-col eng tid col cid lim 16777216) "reference stage"))
-              (lsn (en/stageresult-lsn staged))
-              (appended (need-ok (en/eng-on-append-ok (en/stageresult-engine staged) lsn) "reference append"))
-              (flushed (need-ok (en/eng-on-flush-ok appended lsn) "reference flush")))
+              (flushed (commit-staged staged "reference append" "reference flush")))
          (migrate-one-at-a-time (car (checkpoint flushed)) (cdr ops)
                                (cons (en/stageresult-frame-bytes staged) frames)))))))
-
 ;; Read the complete row set so schema equality alone cannot hide a rebuild error.
 (def- table-rows ((snap en/DbSnap) (tid i64)) -> (map i64 dbt/DbRow)
   (need-ok (en/tablesnap-rows-checked (get (en/dbsnap-tables snap) tid)) "read migrated rows"))
-
 ;; Compare the whole schema, both row sets, and the exact WAL bytes in append order.
 (def- matches-reference ((eng en/Engine) (frames (list str)) (ref (pair en/Engine (list str)))) -> bool
   (let ((a (en/engine-pub-snap eng)) (b (en/engine-pub-snap (car ref))))
@@ -162,7 +156,6 @@
          (equal (en/dbsnap-schema-bytes a) (en/dbsnap-schema-bytes b))
          (equal (table-rows a 1) (table-rows b 1))
          (equal (table-rows a 2) (table-rows b 2)))))
-
 ;; Decode the saved WAL frames and replay only those bytes into a fresh recovery engine.
 (def- replay-migration-frames ((eng en/Engine) (frames (list str))) -> en/Engine
   (if (null frames)
@@ -175,11 +168,19 @@
                                               (lg/adml-frame-payload fb fr)) "replay saved frame")
            (cdr frames)))
         (_ (error "decode saved frame"))))))
-
 ;; Build a nullable integer operation with a stable column ID for the migration fixtures.
 (def- add-column ((tid i64) (name str) (cid i64)) -> sm/MigrateOp
-  (sm/MigAddNullableCol tid (dbt/make-coldef name 'i64 t "") cid (val/col-limit-none)))
-
+  (nullable-column tid name cid 'i64 (val/col-limit-none)))
+;; Require the same exact positive error code at every call site.
+(defmacro error-code-p (want result code)
+  `(let ((want# ,want))
+     (and (fx> want# 0) (expect (res/Err err#) ,result (fx= (,code err#) want#)))))
+;; Bind the fields only when the runner stops at a rebuild fence.
+(defmacro expect-fence (call fields check)
+  `(expect (res/Ok (sm/MigPlanCheckpointNeeded ,@fields)) ,call ,check))
+;; Require an exact engine error variant from one migration call.
+(defmacro engine-error-p (code call)
+  `(expect (res/Err (sm/MigEngineErr (,code))) ,call t))
 ;; Check per-call progress and the actual engine version at the current cut.
 (def- progress-is ((eng en/Engine) (version i64) (applied i64) (frames (list str))
                    (want-version i64) (want-applied i64) (want-frames i64)) -> bool
@@ -187,69 +188,64 @@
        (fx= (en/dbsnap-schema-version (en/engine-pub-snap eng)) version)
        (fx= applied want-applied)
        (fx= (len frames) want-frames)))
-
+;; Check the completed variant's version, applied count, frames and engine version.
+(def- complete-progress-p ((r sm/MigPlanResult) (version i64) (applied i64) (frames i64)) -> bool
+  (progress-is (sm/migplanresult-eng r) (sm/migplanresult-version r) (sm/migplanresult-applied r)
+               (sm/migplanresult-frames r) version applied frames))
 ;; Require the completed variant before handing the engine to a caller.
 (def- plan-complete ((eng en/Engine) (plan (list sm/MigrationStep))) -> sm/MigPlanResult
-  (match (need-ok (sm/migrate-apply-plan-resumable eng plan 16777216) "apply resumable plan")
+  (match (need-ok (apply-resumable eng plan) "apply resumable plan")
     ((sm/MigPlanComplete r) r)
     ((sm/MigPlanCheckpointNeeded _ _ _ _) (error "expected completed plan"))))
-
 ;; Check that the old entry point still reports the rebuild fence as an engine error.
 (def- legacy-fence-error ((eng en/Engine) (plan (list sm/MigrationStep))) -> bool
-  (expect (res/Err (sm/MigEngineErr (en/EngRebuildFenceRequired))) (sm/migrate-apply-plan eng plan 16777216) t))
-
+  (engine-error-p en/EngRebuildFenceRequired (apply-legacy eng plan)))
 ;; Start at the same checkpoint, then resume after close or after replaying the durable WAL.
 (def- two-migration-steps ((cr en/CreateResult) (crash bool)) -> bool
   (let* ((genesis (en/createresult-genesis-bytes cr))
          (initial (seed-checkpoint (en/createresult-engine cr)))
-         (eng (reopen-checkpoint genesis (car initial) (cdr initial)))
+         (eng (reopen-saved genesis initial))
          (a (add-column 1 "note" 4))
          (b (add-column 1 "age" 5))
          (plan (list (sm/make-migrationstep 2 "note" (list a)) (sm/make-migrationstep 3 "age" (list b))))
          (ref (migrate-one-at-a-time eng (list a b) nil)))
-    (expect (res/Ok (sm/MigPlanCheckpointNeeded after-first applied version frames)) (sm/migrate-apply-plan-resumable eng plan 16777216)
+    (expect-fence (apply-resumable eng plan) (after-first applied version frames)
       (and (progress-is after-first version applied frames 2 1 1)
            (legacy-fence-error eng plan)
            (let* ((replayed (if crash
-                              (replay-migration-frames (reopen-checkpoint genesis (car initial) (cdr initial)) frames)
+                              (replay-migration-frames (reopen-saved genesis initial) frames)
                               after-first))
-                  (retry (sm/migrate-apply-plan-resumable replayed plan 16777216))
+                  (retry (apply-resumable replayed plan))
                   (saved (checkpoint replayed))
-                  (resume (if crash (car saved) (reopen-checkpoint genesis (car saved) (cdr saved))))
+                  (resume (if crash (car saved) (reopen-saved genesis saved)))
                   (last (plan-complete resume plan))
                   (done (plan-complete (sm/migplanresult-eng last) plan)))
              (and (expect (res/Ok (sm/MigPlanCheckpointNeeded e n v fs)) retry (progress-is e v n fs 2 0 0))
-                  (progress-is (sm/migplanresult-eng last) (sm/migplanresult-version last)
-                               (sm/migplanresult-applied last) (sm/migplanresult-frames last) 3 1 1)
-                  (progress-is (sm/migplanresult-eng done) (sm/migplanresult-version done)
-                               (sm/migplanresult-applied done) (sm/migplanresult-frames done) 3 0 0)
+                  (complete-progress-p last 3 1 1)
+                  (complete-progress-p done 3 0 0)
                   (matches-reference (sm/migplanresult-eng done) (append frames (sm/migplanresult-frames last)) ref)))))))
-
 ;; Check progress at each operation boundary and compare the final result with the reference.
 (def- check-multi-op ((eng en/Engine) (plan (list sm/MigrationStep)) (ref (pair en/Engine (list str)))
                       (version i64) (target i64) (frames (list str))) -> bool
-  (match (sm/migrate-apply-plan-resumable eng plan 16777216)
+  (match (apply-resumable eng plan)
     ((res/Ok (sm/MigPlanCheckpointNeeded e n v fs))
      (and (fx< version target) (progress-is e v n fs version 0 1)
           (check-multi-op (car (checkpoint e)) plan ref (fx+ version 1) target (append frames fs))))
     ((res/Ok (sm/MigPlanComplete r))
      (let ((e (sm/migplanresult-eng r)) (fs (sm/migplanresult-frames r)))
        (and (fx= version target)
-            (progress-is e (sm/migplanresult-version r) (sm/migplanresult-applied r) fs target 1 1)
+            (complete-progress-p r target 1 1)
             (matches-reference e (append frames fs) ref))))
     (_ nil)))
-
 ;; Resume at every operation boundary within a single step, including across tables.
 (def- multi-op-step ((eng en/Engine) (ops (list sm/MigrateOp))) -> bool
   (let* ((target (fx+ 1 (len ops)))
          (plan (list (sm/make-migrationstep target "multi-op" ops))))
     (check-multi-op eng plan (migrate-one-at-a-time eng ops nil) 2 target nil)))
-
 ;; Open an unseeded database at a given genesis version.
 (def- empty-engine-at-version ((version i64)) -> en/Engine
-  (let ((cr (need-ok (en/eng-create (mk-test-tables) version 2 2 16777216 0 7 "SALT0001") "eng-create")))
+  (let ((cr (create (mk-test-tables) version 2 "SALT0001" "eng-create")))
     (reopen-checkpoint (en/createresult-genesis-bytes cr) (en/createresult-engine cr) "")))
-
 ;; Empty tables need no fence, and both entry points return identical results in one call.
 (def- migrate-empty-tables () -> bool
   (let* ((eng (empty-engine-at-version 1))
@@ -257,17 +253,14 @@
          (plan (list (sm/make-migrationstep 1 "historical step" (list (add-column 99 "old" 4)))
                      (sm/make-migrationstep 3 "empty tables" ops)))
          (r (plan-complete eng plan))
-         (legacy (need-ok (sm/migrate-apply-plan eng plan 16777216) "legacy one-call migration")))
+         (legacy (need-ok (apply-legacy eng plan) "legacy one-call migration")))
     (and (equal legacy r)
-         (progress-is (sm/migplanresult-eng r) (sm/migplanresult-version r)
-                      (sm/migplanresult-applied r) (sm/migplanresult-frames r) 3 1 2)
+         (complete-progress-p r 3 1 2)
          (matches-reference (sm/migplanresult-eng r) (sm/migplanresult-frames r)
                             (migrate-one-at-a-time eng ops nil)))))
-
 ;; Assert a bad plan independently of the schema setup used by each test.
 (def- bad-resumable-plan-p ((eng en/Engine) (plan (list sm/MigrationStep))) -> bool
-  (expect (res/Err (sm/MigBadPlan)) (sm/migrate-apply-plan-resumable eng plan 16777216) t))
-
+  (expect (res/Err (sm/MigBadPlan)) (apply-resumable eng plan) t))
 ;; A gap in any pending step, an impossible starting version, and an overlap fail closed.
 (def- reject-unmatched-version ((eng en/Engine)) -> bool
   (let* ((a (add-column 1 "note" 4))
@@ -276,77 +269,68 @@
          (v2 (car (migrate-one-at-a-time eng (list a) nil)))
          (overlap (list (sm/make-migrationstep 2 "already applied" (list a))
                         (sm/make-migrationstep 3 "overlap" (list b c))))
-         (gap (list (sm/make-migrationstep 4 "gap" (list a b))))
+         (gap (one-step 4 "gap" a b))
          (later-gap (list (sm/make-migrationstep 3 "needs checkpoint" (list a c))
                           (sm/make-migrationstep 5 "later gap" (list (add-column 2 "ship" 4)))))
-         (before-genesis (list (sm/make-migrationstep 2 "before genesis" (list a b)))))
+         (before-genesis (one-step 2 "before genesis" a b)))
     (and (bad-resumable-plan-p v2 overlap) (bad-resumable-plan-p eng gap)
          (bad-resumable-plan-p eng later-gap) (bad-resumable-plan-p eng before-genesis))))
-
 ;; A failure after a valid operation on an empty table remains an engine error.
 (def- reject-non-fence-error () -> bool
   (let* ((eng (empty-engine-at-version 1))
          (ops (list (add-column 1 "note" 4) (add-column 99 "missing" 5)))
          (plan (list (sm/make-migrationstep 3 "missing table" ops))))
-    (expect (res/Err (sm/MigEngineErr (en/EngNotFound))) (sm/migrate-apply-plan-resumable eng plan 16777216) t)))
-
+    (engine-error-p en/EngNotFound (apply-resumable eng plan))))
 ;; A genesis version inside a step is insufficient evidence that its first column was added.
 (def- reject-unapplied-genesis ((version i64)) -> bool
-  (let ((plan (list (sm/make-migrationstep (fx+ version 1) "genesis partway through step"
-                     (list (add-column 1 "note" 4) (add-column 1 "age" 5))))))
+  (let ((plan (one-step (fx+ version 1) "genesis partway through step" (add-column 1 "note" 4) (add-column 1 "age" 5))))
     (bad-resumable-plan-p (empty-engine-at-version version) plan)))
-
 ;; A version advanced outside the plan by a change to another table cannot justify a skip.
 (def- reject-out-of-band-migration ((eng en/Engine)) -> bool
   (let* ((v2 (car (migrate-one-at-a-time eng (list (add-column 2 "ship" 4)) nil)))
-         (plan (list (sm/make-migrationstep 3 "users changes" (list (add-column 1 "note" 4) (add-column 1 "age" 5))))))
+         (plan (one-step 3 "users changes" (add-column 1 "note" 4) (add-column 1 "age" 5))))
     (bad-resumable-plan-p v2 plan)))
-
 ;; A released step cannot be replaced by a different operation at the same implied version.
 (def- reject-edited-plan ((eng en/Engine)) -> bool
-  (let* ((released (list (sm/make-migrationstep 2 "note" (list (add-column 1 "note" 4)))))
-         (result (need-ok (sm/migrate-apply-plan eng released 16777216) "apply released step"))
+  (let* ((released (one-step 2 "note" (add-column 1 "note" 4)))
+         (result (need-ok (apply-legacy eng released) "apply released step"))
          (v2 (car (checkpoint (sm/migplanresult-eng result))))
-         (edited (list (sm/make-migrationstep 3 "edited plan" (list (add-column 2 "ship" 4) (add-column 1 "age" 5))))))
+         (edited (one-step 3 "edited plan" (add-column 2 "ship" 4) (add-column 1 "age" 5))))
     (bad-resumable-plan-p v2 edited)))
-
+;; Every first operation in this nonempty table must disagree with the column already on disk.
+(def- bad-partial-p ((eng en/Engine) (age sm/MigrateOp) (cases (list (pair str sm/MigrateOp)))) -> bool
+  (and (not (null cases))
+       (let ((row (car cases))) (bad-resumable-plan-p eng (one-step 3 (car row) (cdr row) age)))
+       (or (null (cdr cases)) (bad-partial-p eng age (cdr cases)))))
 ;; Exercise missing table/ID, changed definition/limits, and legacy handling of a valid partial step.
 (def- reject-skipped-column-mismatch ((eng en/Engine)) -> bool
   (let* ((note (add-column 1 "note" 4)) (age (add-column 1 "age" 5))
          (v2 (car (migrate-one-at-a-time eng (list note) nil)))
-         (missing-table (list (sm/make-migrationstep 3 "wrong table" (list (add-column 99 "note" 4) age))))
-         (missing-id (list (sm/make-migrationstep 3 "wrong ID" (list (add-column 1 "note" 99) age))))
-         (wrong-name (list (sm/make-migrationstep 3 "wrong name" (list (add-column 1 "other" 4) age))))
-         (wrong-type (list (sm/make-migrationstep 3 "wrong type"
-                            (list (sm/MigAddNullableCol 1 (dbt/make-coldef "note" 'bool t "") 4 (val/col-limit-none)) age))))
-         (wrong-limit (list (sm/make-migrationstep 3 "wrong limits"
-                             (list (sm/MigAddNullableCol 1 (dbt/make-coldef "note" 'i64 t "") 4
-                                     (val/col-limit-int-range 0 10)) age))))
-         (valid (list (sm/make-migrationstep 3 "valid partial step" (list note age)))))
-    (and (bad-resumable-plan-p v2 missing-table) (bad-resumable-plan-p v2 missing-id)
-         (bad-resumable-plan-p v2 wrong-name) (bad-resumable-plan-p v2 wrong-type)
-         (bad-resumable-plan-p v2 wrong-limit)
-         (match (sm/migrate-apply-plan v2 valid 16777216) ((res/Err (sm/MigBadPlan)) t) (_ nil)))))
-
+         (valid (one-step 3 "valid partial step" note age)))
+    (and (bad-partial-p v2 age
+           (list (cons "wrong table" (add-column 99 "note" 4))
+                 (cons "wrong ID" (add-column 1 "note" 99))
+                 (cons "wrong name" (add-column 1 "other" 4))
+                 (cons "wrong type" (nullable-column 1 "note" 4 'bool (val/col-limit-none)))
+                 (cons "wrong limits" (nullable-column 1 "note" 4 'i64 (val/col-limit-int-range 0 10)))))
+         (expect (res/Err (sm/MigBadPlan)) (apply-legacy v2 valid) t))))
 ;; A canonical schema reload preserves equivalent type aliases and active limits in a partial step.
 (def- resume-canonical-column ((cr en/CreateResult)) -> bool
   (let* ((genesis (en/createresult-genesis-bytes cr))
          (initial (seed-checkpoint (en/createresult-engine cr)))
-         (eng (reopen-checkpoint genesis (car initial) (cdr initial)))
+         (eng (reopen-saved genesis initial))
          (col (dbt/make-coldef "note" 'text t ""))
          (note (sm/MigAddNullableCol 1 col 4 (val/make-collimit t 64 nil -1 1)))
          (age (add-column 1 "age" 5))
-         (plan (list (sm/make-migrationstep 3 "canonical note" (list note age))))
+         (plan (one-step 3 "canonical note" note age))
          (ref (migrate-one-at-a-time eng (list note age) nil)))
-    (expect (res/Ok (sm/MigPlanCheckpointNeeded e _ _ frames)) (sm/migrate-apply-plan-resumable eng plan 16777216)
+    (expect-fence (apply-resumable eng plan) (e _ _ frames)
       (let* ((saved (checkpoint e))
-             (reopened (reopen-checkpoint genesis (car saved) (cdr saved)))
-             (changed (list (sm/make-migrationstep 3 "changed byte limit"
-                              (list (sm/MigAddNullableCol 1 col 4 (val/col-limit-bytes 65)) age))))
+             (reopened (reopen-saved genesis saved))
+             (changed (one-step 3 "changed byte limit" (sm/MigAddNullableCol 1 col 4 (val/col-limit-bytes 65)) age))
              (r (plan-complete reopened plan)))
         (and (bad-resumable-plan-p reopened changed)
              (matches-reference (sm/migplanresult-eng r) (append frames (sm/migplanresult-frames r)) ref))))))
-
 ;; An unappended or unflushed migration cannot be checkpointed; neither can a busy publisher.
 (def- reject-unready-fence ((eng en/Engine)) -> bool
   (let* ((stage (need-ok (en/eng-migrate-add-nullable-col eng 1 (dbt/make-coldef "note" 'i64 t "") 4
@@ -360,30 +344,25 @@
                      (sm/make-migrationstep 3 "age" (list (add-column 1 "age" 5))))))
     (and (fx> (en/engine-rebuild-fence-lsn staged) (en/engine-durable-frontier staged))
          (legacy-fence-error staged plan)
-         (expect (res/Err (sm/MigEngineErr (en/EngInvalidState))) (sm/migrate-apply-plan-resumable staged plan 16777216)
-           t)
-         (expect (res/Err (sm/MigEngineErr (en/EngInvalidState))) (sm/migrate-apply-plan-resumable appended plan 16777216)
-           t)
-         (expect (res/Err (sm/MigEngineErr (en/EngInvalidState))) (sm/migrate-apply-plan-resumable (en/rotatestartresult-engine rot) plan 16777216)
-           t))))
-
+         (engine-error-p en/EngInvalidState (apply-resumable staged plan))
+         (engine-error-p en/EngInvalidState (apply-resumable appended plan))
+         (engine-error-p en/EngInvalidState (apply-resumable (en/rotatestartresult-engine rot) plan)))))
 ;; Two empty-table operations and one rebuild must return all three WAL frames in append order at the fence.
 (def- multi-frame-fence ((cr en/CreateResult)) -> bool
   (let* ((saved (checkpoint (commit-ops (en/createresult-engine cr)
-                  (list (cd/OpPut 2 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 100))))))))
-         (eng (reopen-checkpoint (en/createresult-genesis-bytes cr) (car saved) (cdr saved)))
+                  (list (put-row 2 10 (dbt/DbInt 1) (dbt/DbInt 100))))))
+         (eng (reopen-saved (en/createresult-genesis-bytes cr) saved))
          (note (add-column 1 "note" 4)) (extra (add-column 1 "extra" 5))
          (ship (add-column 2 "ship" 4)) (age (add-column 1 "age" 6))
          (plan (list (sm/make-migrationstep 3 "users" (list note extra))
                      (sm/make-migrationstep 4 "orders" (list ship))
                      (sm/make-migrationstep 5 "finish users" (list age))))
          (ref (migrate-one-at-a-time eng (list note extra ship) nil)))
-    (expect (res/Ok (sm/MigPlanCheckpointNeeded e n v frames)) (sm/migrate-apply-plan-resumable eng plan 16777216)
+    (expect-fence (apply-resumable eng plan) (e n v frames)
       (and (progress-is e v n frames 4 2 3) (matches-reference e frames ref)))))
-
 ;; Give migration failures distinct result codes to identify regressions and mutation kills.
 (def- migration-resume-tests () -> i64
-  (let* ((cr (need-ok (en/eng-create (mk-test-tables) 1 2 2 16777216 0 7 "SALT0001") "eng-create"))
+  (let* ((cr (create (mk-test-tables) 1 2 "SALT0001" "eng-create"))
          (eng (reopen-for-migration (mk-test-tables)))
          (a (add-column 1 "note" 4))
          (b (add-column 2 "age" 4))
@@ -404,7 +383,6 @@
       ((not (reject-unready-fence eng)) 19)
       ((not (multi-frame-fence cr)) 20)
       (t 0))))
-
 ;; Compare row ordering and the complete tuple at the inclusive cap, including duplicate right keys.
 (def- join-order-and-cap-p ((snap en/DbSnap)) -> bool
   (and
@@ -417,31 +395,23 @@
               (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro") (dbt/DbInt 14) (dbt/DbInt 3) (dbt/DbInt 50)))))
     ;; Both inputs fit in four rows, but joining users to users by tier produces five.
     (expect (res/Err (sm/SqlBudgetExceeded)) (sm/join-tables-equi snap 1 2 1 2 4) t)))
-
+;; A join fixture with a single variable-type key column.
+(def- key-table ((id i64) (name str) (ty sym) (limit val/ColLimit)) -> val/MobileTable
+  (local-table id name "id" (vec 1 2) (list (col "id" 'i64 nil) (col "k" ty nil))
+               (vec (val/col-limit-none) limit)))
 ;; Cover integer 0 join keys, cross-type non-matches (int 1 vs text "1" and real 1.0),
 ;; unknown-table precedence over max-rows 0, and first-row key preservation on -0.0 vs 0.0.
 (def- join-keys-and-errors-p ((snap en/DbSnap)) -> bool
-  (let* ((t1 (val/make-mobiletable
-               (dbt/make-tableschema 10 "l" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "k" 'i64 nil "")) nil 'local)
-               (vec 1 2) (vec (val/col-limit-none) (val/col-limit-none)) (val/SyncLocal) nil 0))
-         (t2 (val/make-mobiletable
-               (dbt/make-tableschema 11 "r" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "k" 'i64 nil "")) nil 'local)
-               (vec 1 2) (vec (val/col-limit-none) (val/col-limit-none)) (val/SyncLocal) nil 0))
-         (t3 (val/make-mobiletable
-               (dbt/make-tableschema 12 "rt" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "k" 'str nil "")) nil 'local)
-               (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 32)) (val/SyncLocal) nil 0))
-         (t4 (val/make-mobiletable
-               (dbt/make-tableschema 13 "rf" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "k" 'f64 nil "")) nil 'local)
-               (vec 1 2) (vec (val/col-limit-none) (val/col-limit-none)) (val/SyncLocal) nil 0))
-         (e0 (match (en/eng-create (list t1 t2 t3 t4) 1 2 2 16777216 0 7 "SALT0002")
-               ((res/Ok r) (en/createresult-engine r))
-               ((res/Err _) (error "eng-create-jk"))))
+  (let* ((unlimited (val/col-limit-none))
+         (t1 (key-table 10 "l" 'i64 unlimited)) (t2 (key-table 11 "r" 'i64 unlimited))
+         (t3 (key-table 12 "rt" 'str (val/col-limit-bytes 32))) (t4 (key-table 13 "rf" 'f64 unlimited))
+         (e0 (en/createresult-engine (create (list t1 t2 t3 t4) 1 2 "SALT0002" "eng-create-jk")))
          (e1 (commit-ops e0
-               (list (cd/OpPut 10 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 0))))
-                     (cd/OpPut 10 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 1))))
-                     (cd/OpPut 11 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbInt 0))))
-                     (cd/OpPut 12 (dbt/make-dbrow 20 (vec (dbt/DbInt 20) (dbt/DbText "1"))))
-                     (cd/OpPut 13 (dbt/make-dbrow 30 (vec (dbt/DbInt 30) (dbt/DbReal 1.0)))))))
+               (list (put-row 10 1 (dbt/DbInt 0))
+                     (put-row 10 2 (dbt/DbInt 1))
+                     (put-row 11 10 (dbt/DbInt 0))
+                     (put-row 12 20 (dbt/DbText "1"))
+                     (put-row 13 30 (dbt/DbReal 1.0)))))
          (ks (en/engine-pub-snap e1))
          (zero-ok (expect (res/Ok rows) (sm/join-tables-equi ks 10 1 11 1 10)
                     (equal rows (list (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbInt 10) (dbt/DbInt 0))))))
@@ -454,47 +424,41 @@
              (and (fx= (len grs) 1)
                   (expect (dbt/DbReal f) (vec-ref (sm/sqlgrouprow-keys (car grs)) 0) (f64< (f64/ 1.0 f) 0.0))))))
     (and zero-ok no-txt no-real unk-before-cap negz-first)))
-
 ;; Execute a query and check its returned rows only on success.
 (defmacro query-rows-p (snap sql rows check)
   `(expect (res/Ok result#) (sm/sql-exec-snap ,snap ,sql 1000)
      (let ((,rows (sm/sqlresult-rows result#))) ,check)))
-
 ;; A successful query must return the expected number of rows.
 (def- sql-count-p ((snap en/DbSnap) (sql str) (budget i64) (want i64)) -> bool
   (expect (res/Ok r) (sm/sql-exec-snap snap sql budget) (fx= (len (sm/sqlresult-rows r)) want)))
-
 ;; A rejected query must return the expected error code.
 (def- sql-error-p ((snap en/DbSnap) (sql str) (budget i64) (want i64)) -> bool
-  (expect (res/Err e) (sm/sql-exec-snap snap sql budget) (fx= (sm/sql-err-code e) want)))
-
+  (error-code-p want (sm/sql-exec-snap snap sql budget) sm/sql-err-code))
+;; Run a nonempty SQL fixture table, stopping at the first mismatch.
+(def- sql-cases-p ((snap en/DbSnap) (budget i64) (cases (list (pair str i64)))
+                   (check (fn (en/DbSnap str i64 i64) bool))) -> bool
+  (and (not (null cases))
+       (check snap (car (car cases)) budget (cdr (car cases)))
+       (or (null (cdr cases)) (sql-cases-p snap budget (cdr cases) check))))
 ;; Check (SQL . expected row count) cases with the same snapshot and budget.
 (def- sql-counts-p ((snap en/DbSnap) (budget i64) (cases (list (pair str i64)))) -> bool
-  (or (null cases)
-      (let ((row (car cases)))
-        (and (sql-count-p snap (car row) budget (cdr row))
-             (sql-counts-p snap budget (cdr cases))))))
-
+  (sql-cases-p snap budget cases sql-count-p))
 ;; Check (SQL . expected error code) cases with the same snapshot and budget.
 (def- sql-errors-p ((snap en/DbSnap) (budget i64) (cases (list (pair str i64)))) -> bool
-  (or (null cases)
-      (let ((row (car cases)))
-        (and (sql-error-p snap (car row) budget (cdr row))
-             (sql-errors-p snap budget (cdr cases))))))
-
+  (sql-cases-p snap budget cases sql-error-p))
 ;; Check the integer columns starting at the supplied index.
 (def- row-ints-p ((row (vec dbt/DbVal)) (col i64) (values (list i64))) -> bool
-  (or (null values)
-      (and (fx= (as-int (vec-ref row col)) (car values))
-           (row-ints-p row (fx+ col 1) (cdr values)))))
+  (and (not (null values))
+       (fx= (as-int (vec-ref row col)) (car values))
+       (or (null (cdr values)) (row-ints-p row (fx+ col 1) (cdr values)))))
 
-;; Group 2: Multi-table hash INNER EQUI-JOIN + multi-column GROUP BY + ORDER BY + LIMIT via SQL adapter.
+;;; Group 2: Multi-table hash INNER EQUI-JOIN + multi-column GROUP BY + ORDER BY + LIMIT via SQL adapter.
 (def- g2-sql-join-groupby () -> bool
   (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
          (ro-mig (reopen-for-migration (mk-test-tables)))
-         (note (sm/MigAddNullableCol 1 (dbt/make-coldef "note" 'str t "") 4 (val/col-limit-bytes 64)))
-         (plan (list (sm/make-migrationstep 2 "add_note" (list note))))
-         (migrated (need-ok (sm/migrate-apply-plan ro-mig plan 16777216) "mig-null"))
+         (note (nullable-column 1 "note" 4 'str (val/col-limit-bytes 64)))
+         (plan (one-step 2 "add_note" note))
+         (migrated (need-ok (apply-legacy ro-mig plan) "mig-null"))
          (note-snap (en/engine-pub-snap (sm/migplanresult-eng migrated)))
          (sep (bytes-byte 31))
          (rc1 (vec (dbt/DbText (cat "x" sep "T:y")) (dbt/DbText "z")))
@@ -543,13 +507,13 @@
                  (cons "SELECT id FROM users; DROP TABLE users" 1)))
          (sql-error-p snap "SELECT id FROM users" 0 4))))
 
-;; Group 3: Audit regressions (length-prefixed GROUP BY keys, i61 overflow, WHERE op, trailing ';', mixed '*').
+;;; Group 3: Audit regressions (length-prefixed GROUP BY keys, i61 overflow, WHERE op, trailing ';', mixed '*').
 (def- g3-sql-hardening () -> bool
   (let* ((e0 (mk-seeded-engine))
          (sep (bytes-byte 31))
          (e1 (commit-ops e0
-               (list (cd/OpPut 1 (dbt/make-dbrow 20 (vec (dbt/DbInt 20) (dbt/DbText (cat "a" (cat sep "T:b"))) (dbt/DbText "c"))))
-                     (cd/OpPut 1 (dbt/make-dbrow 21 (vec (dbt/DbInt 21) (dbt/DbText "a") (dbt/DbText (cat "b" (cat sep "T:c")))))))))
+               (list (put-row 1 20 (dbt/DbText (cat "a" (cat sep "T:b"))) (dbt/DbText "c"))
+                     (put-row 1 21 (dbt/DbText "a") (dbt/DbText (cat "b" (cat sep "T:c")))))))
          (snap (en/engine-pub-snap e1)))
     (and
          ;; 1. Multi-column GROUP BY with embedded 0x1F + "T:" must NOT collide across columns (5 distinct groups).
@@ -573,31 +537,25 @@
                     ;; 5. Mixed wildcard '*' projections fail closed with SqlBadExpr (5) instead of OOB vec-ref -1.
                     (cons "SELECT *, id FROM users" 5)
                     (cons "SELECT id, * FROM users" 5))))))
+;; A one-row query must return the expected first value.
+(def- sql-first-p ((snap en/DbSnap) (sql str) (want dbt/DbVal)) -> bool
+  (query-rows-p snap sql rows (and (fx= (len rows) 1) (equal (vec-ref (car rows) 0) want))))
 
-;; Group 4: Regressions for reversed JOIN ON, SQL '' quote escapes, decimal real literals, and real NULL 3VL.
+;;; Group 4: Regressions for reversed JOIN ON, SQL '' quote escapes, decimal real literals, and real NULL 3VL.
 (def- g4-sql-join-lit-regress () -> bool
-  (let* ((icols (list (dbt/make-coldef "id" 'i64 nil "")
-                      (dbt/make-coldef "name" 'str nil "")
-                      (dbt/make-coldef "score" 'f64 t "")))
-         (isc (dbt/make-tableschema 1 "items" 1 "id" icols nil 'local))
-         (it (val/make-mobiletable isc (vec 1 2 3)
-               (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-none))
-               (val/SyncLocal) nil 0))
-         (tcols (list (dbt/make-coldef "tid" 'i64 nil "")
-                      (dbt/make-coldef "score" 'f64 t "")))
-         (tsc (dbt/make-tableschema 2 "tags" 1 "tid" tcols nil 'local))
-         (tt (val/make-mobiletable tsc (vec 1 2)
-               (vec (val/col-limit-none) (val/col-limit-none))
-               (val/SyncLocal) nil 0))
-         (e1 (match (en/eng-create (list it tt) 1 2 2 16777216 0 7 "SALT0004")
-               ((res/Ok r) (en/createresult-engine r))
-               ((res/Err _) (error "eng-create g4"))))
+  (let* ((it (local-table 1 "items" "id" (vec 1 2 3)
+               (list (col "id" 'i64 nil) (col "name" 'str nil) (col "score" 'f64 t))
+               (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-none))))
+         (tt (local-table 2 "tags" "tid" (vec 1 2)
+               (list (col "tid" 'i64 nil) (col "score" 'f64 t))
+               (vec (val/col-limit-none) (val/col-limit-none))))
+         (e1 (en/createresult-engine (create (list it tt) 1 2 "SALT0004" "eng-create g4")))
          (e2 (commit-ops e1
-               (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "O'Reilly") (dbt/DbReal 1.5))))
-                     (cd/OpPut 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "plain") (dbt/DbReal -0.25))))
-                     (cd/OpPut 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText "null-item") (dbt/DbNull))))
-                     (cd/OpPut 2 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbReal 1.5))))
-                     (cd/OpPut 2 (dbt/make-dbrow 11 (vec (dbt/DbInt 11) (dbt/DbNull)))))))
+               (list (put-row 1 1 (dbt/DbText "O'Reilly") (dbt/DbReal 1.5))
+                     (put-row 1 2 (dbt/DbText "plain") (dbt/DbReal -0.25))
+                     (put-row 1 3 (dbt/DbText "null-item") (dbt/DbNull))
+                     (put-row 2 10 (dbt/DbReal 1.5))
+                     (put-row 2 11 (dbt/DbNull)))))
          (snap (en/engine-pub-snap e2))
          ;; 1. NULL never joins with NULL; finite score=1.5 joins -> 1 row.
          (join-ok-cases (sql-counts-p snap 1000
@@ -610,13 +568,9 @@
                  (cons "SELECT id FROM items WHERE score != 1.5" 1)
                  (cons "SELECT id FROM items WHERE score IS NULL" 1))))
          ;; 4. SQL '' escaped single quotes inside '...' string literals.
-         (esc-quote (expect (res/Ok sr) (sm/sql-exec-snap snap "SELECT id FROM items WHERE name = 'O''Reilly'" 1000)
-                      (and (fx= (len (sm/sqlresult-rows sr)) 1)
-                           (equal (vec-ref (car (sm/sqlresult-rows sr)) 0) (dbt/DbInt 1)))))
+         (esc-quote (sql-first-p snap "SELECT id FROM items WHERE name = 'O''Reilly'" (dbt/DbInt 1)))
          ;; 5. Negative/positive decimal float literals in WHERE; malformed floats fail closed with SqlBadExpr (5).
-         (neg-real (expect (res/Ok sr) (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = -0.25" 1000)
-                     (and (fx= (len (sm/sqlresult-rows sr)) 1)
-                          (equal (vec-ref (car (sm/sqlresult-rows sr)) 0) (dbt/DbInt 2)))))
+         (neg-real (sql-first-p snap "SELECT id FROM items WHERE score = -0.25" (dbt/DbInt 2)))
          (bad-expr-cases (sql-errors-p snap 1000
            (list (cons "SELECT id FROM items WHERE score = 1.2.3" 5)
                  (cons "SELECT id FROM items WHERE score = .5" 5)
@@ -647,45 +601,35 @@
          (neg0-ok (expect (dbt/DbReal r) (vec-ref (sm/sqlgrouprow-aggs (car neg0-grs)) 0)
                     (and (f64= r 0.0) (= (f64->bits r) 0)))))
     (and join-ok-cases esc-quote neg-real bad-expr-cases nan-ok neg0-ok)))
-
 ;; Repeat token `tok` separated by `sep` `n` times into sb (tail-rec).
 (def- repeat-sql-tok ((tok str) (sep str) (n i64) (first bool) (sb !strbuf)) -> str
   (if (fx<= n 0)
     (strbuf-to-str sb)
     (let (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep))))
       (repeat-sql-tok tok sep (fx- n 1) nil (strbuf-push-str! s1 tok)))))
-
 ;; Build n SqlAggCount(-1) specs for linear-time aggregate folding regression.
 (def- mk-count-aggs ((n i64) (acc (list sm/SqlAggKind))) -> (list sm/SqlAggKind)
   (if (fx<= n 0) acc (mk-count-aggs (fx- n 1) (cons (sm/SqlAggCount -1) acc))))
-
 ;; Build n identical 2-column rows for aggregate folding regression.
 (def- mk-agg-rows ((n i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
   (if (fx<= n 0) acc (mk-agg-rows (fx- n 1) (cons (vec (dbt/DbInt 1) (dbt/DbInt 2)) acc))))
 
-;; Group 5: Fail-closed SQL DoS caps (query bytes, projections, GROUP BY, WHERE), non-finite SUM, and O(R*A) aggs.
+;;; Group 5: Fail-closed SQL DoS caps (query bytes, projections, GROUP BY, WHERE), non-finite SUM, and O(R*A) aggs.
 (def- g5-sql-dos-and-finite () -> bool
   (let* ((e0 (mk-seeded-engine))
          (snap (en/engine-pub-snap e0))
-         (q-proj (cat "SELECT " (cat (repeat-sql-tok "id" "," 260 t (strbuf-new 1024)) " FROM users")))
-         (rej-proj (sql-error-p snap q-proj 1000 4))
-         (q-gb (cat "SELECT id, COUNT(*) FROM users GROUP BY " (repeat-sql-tok "id" "," 260 t (strbuf-new 1024))))
-         (rej-gb (sql-error-p snap q-gb 1000 4))
-         (q-whr (cat "SELECT id FROM users WHERE " (repeat-sql-tok "id = 1" " AND " 260 t (strbuf-new 4096))))
-         (rej-whr (sql-error-p snap q-whr 1000 4))
-         (q-big (cat "SELECT id FROM users WHERE region = '"
-                     (cat (repeat-sql-tok "aaaaaaaaaa" "" 6600 t (strbuf-new 66500)) "'")))
-         (rej-big (sql-error-p snap q-big 1000 4))
-         (t-real (val/make-mobiletable
-                   (dbt/make-tableschema 10 "reals" 1 "id"
-                     (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "x" 'f64 nil ""))
-                     nil 'local)
-                   (vec 1 2) (vec (val/col-limit-none) (val/col-limit-none))
-                   (val/SyncLocal) nil 0))
-         (re0 (match (en/eng-create (list t-real) 1 1 2 16777216 0 7 "SALT0001")
-                ((res/Ok cr) (en/createresult-engine cr)) ((res/Err _) (error "re0"))))
-         (re1 (commit-ops re0 (list (cd/OpPut 10 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbReal 1.0e308))))
-                                    (cd/OpPut 10 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbReal 1.0e308)))))))
+         (cols (repeat-sql-tok "id" "," 260 t (strbuf-new 1024)))
+         (rej-proj (sql-error-p snap (cat "SELECT " cols " FROM users") 1000 4))
+         (rej-gb (sql-error-p snap (cat "SELECT id, COUNT(*) FROM users GROUP BY " cols) 1000 4))
+         (terms (repeat-sql-tok "id = 1" " AND " 260 t (strbuf-new 4096)))
+         (rej-whr (sql-error-p snap (cat "SELECT id FROM users WHERE " terms) 1000 4))
+         (big (repeat-sql-tok "aaaaaaaaaa" "" 6600 t (strbuf-new 66500)))
+         (rej-big (sql-error-p snap (cat "SELECT id FROM users WHERE region = '" big "'") 1000 4))
+         (t-real (local-table 10 "reals" "id" (vec 1 2) (list (col "id" 'i64 nil) (col "x" 'f64 nil))
+                   (vec (val/col-limit-none) (val/col-limit-none))))
+         (re0 (en/createresult-engine (create (list t-real) 1 1 "SALT0001" "re0")))
+         (re1 (commit-ops re0 (list (put-row 10 1 (dbt/DbReal 1.0e308))
+                                    (put-row 10 2 (dbt/DbReal 1.0e308)))))
          (rsnap (en/engine-pub-snap re1))
          (rej-inf (sql-error-p rsnap "SELECT SUM(x) FROM reals" 1000 5))
          (grs (sm/group-rows-multi (mk-agg-rows 200 nil) (list 0) (mk-count-aggs 100 nil)))
@@ -702,19 +646,14 @@
                       (equal (vec-ref (sm/sqlgrouprow-aggs (car oob-grs)) 2) (dbt/DbNull))
                       (equal (vec-ref (sm/sqlgrouprow-aggs (car oob-grs)) 3) (dbt/DbNull)))))
     (and rej-proj rej-gb rej-whr rej-big rej-inf agg-ok oob-ok)))
-
 ;; Verify repeated SELECT items retain their labels and values after sorting.
 (def- check-order ((snap en/DbSnap) (sql str) (label str) (expected (list (vec dbt/DbVal)))) -> bool
   (expect (res/Ok sr) (sm/sql-exec-snap snap sql 1000)
     (and (equal (sm/sqlresult-cols sr) (vec label label))
          (equal (sm/sqlresult-rows sr) expected))))
-
-;; Status of sql: 0 when it runs, else its SqlErr code.
-(def- sql-code ((snap en/DbSnap) (sql str)) -> i64
-  (match (sm/sql-exec-snap snap sql 1000)
-    ((res/Err e) (sm/sql-err-code e))
-    ((res/Ok _) 0)))
-
+;; Successful execution is determined by the Result variant.
+(def- sql-ok-p ((snap en/DbSnap) (sql str)) -> bool
+  (expect (res/Ok _) (sm/sql-exec-snap snap sql 1000) t))
 ;; Repeating a plain column or an aggregate, grouped or not, leaves an unambiguous sort key. A wildcard over a self
 ;; join repeats labels of different columns, and `uid` names two distinct labels, so both stay refused (5).
 (def- g6-sql-repeated-order-key () -> bool
@@ -731,11 +670,10 @@
          (self "SELECT * FROM users JOIN users ON users.tier = users.tier")
          (join " FROM users JOIN orders ON users.id = orders.uid"))
     (and col agg one
-         (fx= (sql-code snap self) 0)
-         (fx= (sql-code snap (cat self " ORDER BY users.id")) 5)
-         (fx= (sql-code snap (cat "SELECT uid, uid, oid" join " ORDER BY uid")) 0)
-         (fx= (sql-code snap (cat "SELECT uid, uid, orders.uid" join " ORDER BY uid")) 5))))
-
+         (sql-ok-p snap self)
+         (sql-error-p snap (cat self " ORDER BY users.id") 1000 5)
+         (sql-ok-p snap (cat "SELECT uid, uid, oid" join " ORDER BY uid"))
+         (sql-error-p snap (cat "SELECT uid, uid, orders.uid" join " ORDER BY uid") 1000 5))))
 ;; Run all test groups; return 0 on pass else 1-based failing group index.
 (def main () -> i64
   (cond

@@ -17,54 +17,37 @@
 (import db_mobile.step_core :as core)
 (import db_mobile.step_search :as sstep)
 (import db_mobile.step_full :as fstep)
-
-;; True iff check passes for every row of a test table, in order.
+;; Run a nonempty table in order and stop at the first failure.
 (def- (all-of a !e) ((rows (list a)) (check (fn (a) bool !e))) -> bool !e
-  (or (null rows) (and (check (car rows)) (all-of (cdr rows) check))))
-
+  (and (not (null rows)) (check (car rows)) (or (null (cdr rows)) (all-of (cdr rows) check))))
 ;; Check a successful result's value, or nil when it failed.
 (def- (ok-with a e !f) ((r (res/Result a e)) (check (fn (a) bool !f))) -> bool !f
   (match r ((res/Ok x) (check x)) ((res/Err _) nil)))
-
 ;; True iff a profile step replied with exactly this status, whatever state it carried.
-(def- (status-is a) ((label str) (r (pair a pr/Msg)) (want i64)) -> bool (chk label (fx= (pr/msg-code (cdr r)) want)))
-
+(def- status-is ((label str) (msg pr/Msg) (want i64)) -> bool
+  (chk label (and (fx>= want (sc/STATUS-OK)) (fx= (pr/msg-code msg) want))))
 ;; Encoded bytes, or "" when encoding failed.
 (def- (ok-str e) ((r (res/Result str e))) -> str (match r ((res/Ok b) b) ((res/Err _) "")))
-
-;; Open a manifest in the search profile: select its slot, then begin the open.
-(def- search-open ((man str) (hid i64)) -> (pair sstep/SearchState pr/Msg)
-  (s-call (car (s-call (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-OPEN-SELECT)
-                       (pr/MvList (vec (pr/MvBytes man) (pr/MvBytes ""))))) (pr/OP-OPEN-BEGIN) (open-begin-body hid)))
-
-;; Open a manifest in the core profile.
-(def- core-open ((man str) (hid i64)) -> (pair core/CoreState pr/Msg)
-  (c-call (car (c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-OPEN-SELECT)
-                       (pr/MvList (vec (pr/MvBytes man) (pr/MvBytes ""))))) (pr/OP-OPEN-BEGIN) (open-begin-body hid)))
-
-;; Open a manifest in the local profile.
-(def- local-open ((man str) (hid i64)) -> (pair loc/LocalState pr/Msg)
-  (l-call (car (l-call (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-OPEN-SELECT)
-                       (pr/MvList (vec (pr/MvBytes man) (pr/MvBytes ""))))) (pr/OP-OPEN-BEGIN) (open-begin-body hid)))
-
+;; Build a protocol list from its already typed fields.
+(defmacro mv-list (&rest fields) `(pr/MvList (vec ,@fields)))
+;; Open a manifest by selecting its slot and beginning the open on the same profile.
+(defmacro open-profile (call state man hid)
+  `(cdr (,call (car (,call ,state (pr/OP-OPEN-SELECT) (mv-list (pr/MvBytes ,man) (pr/MvBytes ""))))
+          (pr/OP-OPEN-BEGIN) (open-begin-body ,hid))))
 ;; Assert condition with descriptive failure label (never swallows failures).
 (def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
-
 ;; Deterministic xorshift60 PRNG step (stays in positive 60-bit fixnum range on all targets).
 (def- rng-next ((s i64)) -> i64
   (let* ((x0 (if (fx= s 0) 2463534242 s)) (x1 (fxand (fxxor x0 (fxshl x0 13)) 1152921504606846975))
          (x2 (fxand (fxxor x1 (fxshr x1 17)) 1152921504606846975))
          (x3 (fxand (fxxor x2 (fxshl x2 5)) 1152921504606846975)))
     (if (fx= x3 0) 1 x3)))
-
 ;; Build a deterministic pseudo-random byte string of length n starting from PRNG seed s.
 (def- gen-bytes-loop ((n i64) (s i64) (acc (list str))) -> (pair str i64)
   (if (fx<= n 0) (cons (bytes-concat (reverse acc)) s)
     (let ((s1 (rng-next s))) (gen-bytes-loop (fx- n 1) s1 (cons (bytes-byte (fxand s1 255)) acc)))))
-
 ;; Generate one deterministic byte string of length n with PRNG seed s.
 (def- gen-bytes ((n i64) (s i64)) -> (pair str i64) (gen-bytes-loop n s nil))
-
 ;; Flip one deterministic byte in raw at index pos by xor mask (1..255); returns mutated string.
 (def- flip-byte ((raw str) (pos i64) (mask i64)) -> str
   (let ((n (len raw)))
@@ -72,7 +55,6 @@
       (let ((b (fxxor (char-code-at raw pos) (fxor (fxand mask 255) 1))))
         (cat (if (fx> pos 0) (sub raw 0 pos) "")
              (cat (bytes-byte b) (if (fx< (fx+ pos 1) n) (sub raw (fx+ pos 1) n) "")))))))
-
 ;; Build a deterministic fuzz payload for format magic + base seed bytes at iteration i in [0..520).
 (def- make-fuzz-payload ((magic str) (seed-raw str) (i i64) (rng i64)) -> (pair str i64)
   (let* ((r1 (rng-next rng)) (r2 (rng-next r1)) (slen (len seed-raw)))
@@ -98,53 +80,56 @@
          ;; Completely random bytes (0..128 B) or seed + trailing garbage.
          (if (fx= (fxand i 1) 0) (gen-bytes (fxmod r1 129) r2)
            (let ((pr (gen-bytes (fx+ 1 (fxmod r1 32)) r2))) (cons (cat seed-raw (car pr)) (cdr pr))))))))
-
 ;; Fuzz one decoder over count iterations; returns count of clean (non-trapping) evaluations.
 (def- fuzz-loop ((magic str) (seed-raw str) (i i64) (cnt i64) (rng i64) (dec-fn (fn (str) bool)) (errs i64)) ->
   (pair i64 i64)
   (if (fx>= i cnt) (cons cnt errs)
     (let* ((pr (make-fuzz-payload magic seed-raw i rng)) (ok (funcall dec-fn (car pr))))
       (fuzz-loop magic seed-raw (fx+ i 1) cnt (cdr pr) dec-fn (if ok errs (fx+ errs 1))))))
+;; Classify each decode by its result variant.
+(def- (decoded-p a e) ((r (res/Result a e))) -> bool (match r ((res/Ok _) t) ((res/Err _) nil)))
+;; Evaluate both readers before combining their results.
+(def- either-decoded-p ((first bool) (second bool)) -> bool (or first second))
 
-;; Run 520 deterministic fuzz payloads against each of the 7 wire formats (3,640+ total cases, zero traps).
+;; Exercise 520 deterministic payloads per format, checking both readers where the format has two.
 (def- test-wire-fuzz-suite () -> bool
-  (let ((ok (lambda (r) (ok-with r (lambda (_) t)))))
-    (all-of
-      (list (cons "fuzz-admq-cnt" (cons "ADMQ" (cons (ok-str (pr/admq-encode (pr/OP-STATS) (pr/MvNull)))
-                                                      (cons 1001 (lambda ((b str)) -> bool (ok (pr/admq-decode b (pr/ADMP-MAX-HEAP-BYTES))))))))
-            (cons "fuzz-admr-cnt" (cons "ADMR" (cons (ok-str (pr/admr-encode (sc/STATUS-OK) (pr/MvInt 42)))
-                                                      (cons 2003 (lambda ((b str)) -> bool (ok (pr/admr-decode b (pr/ADMP-MAX-HEAP-BYTES))))))))
-            (cons "fuzz-admn-cnt" (cons "ADMN" (cons (cat "ADMN" (bytes-u32 1) (bytes-u32 64))
-                                                      (cons 3007 (lambda ((b str)) -> bool (ok (sg/admn-decode b)))))))
-            (cons "fuzz-adms-cnt" (cons "ADMS" (cons (cat "ADMS" (bytes-u32 1) (bytes-u32 64))
-                                                      (cons 4009 (lambda ((b str)) -> bool (ok (sg/adms-decode b)))))))
-            (cons "fuzz-adml-cnt" (cons "ADML" (cons (ok-str (lg/adml-header-encode 1 "salt0001" 1))
-                                                      (cons 5011 (lambda ((b str)) -> bool
-                                                                   (let ((h (ok (lg/adml-header-decode b))) (_n (lg/adml-next b 0 "salt0001" 1))) h))))))
-            (cons "fuzz-admc-cnt" (cons "ADMC" (cons (cat "ADMC" (bytes-u32 1) (bytes-u32 32))
-                                                      (cons 6013 (lambda ((b str)) -> bool
-                                                                   (let ((q (ok (syc/admc-decode-req b))) (r (ok (syc/admc-decode-resp b)))) (or q r)))))))
-            (cons "fuzz-admf-cnt" (cons "ADMF" (cons (cat "ADMF" (bytes-u32 1) (bytes-u32 92))
-                                                      (cons 7019 (lambda ((b str)) -> bool
-                                                                   (let ((q (ok (sseg/search-seg-open b))) (r (ok (sseg/search-del-decode b)))) (or q r))))))))
-      (lambda (row)
-        (let ((r (fuzz-loop (car (cdr row)) (car (cdr (cdr row))) 0 520 (car (cdr (cdr (cdr row))))
-                            (cdr (cdr (cdr (cdr row)))) 0)))
-          (chk (car row) (and (fx= (car r) 520) (fx> (cdr r) 450))))))))
-
+  (let* ((heap (pr/ADMP-MAX-HEAP-BYTES))
+         (admq (ok-str (pr/admq-encode (pr/OP-STATS) (pr/MvNull))))
+         (admr (ok-str (pr/admr-encode (sc/STATUS-OK) (pr/MvInt 42))))
+         (adml (ok-str (lg/adml-header-encode 1 "salt0001" 1))))
+    (and (fuzz-format "fuzz-admq-cnt" "ADMQ" 1001 admq (lambda (b) (decoded-p (pr/admq-decode b heap))))
+         (fuzz-format "fuzz-admr-cnt" "ADMR" 2003 admr (lambda (b) (decoded-p (pr/admr-decode b heap))))
+         (fuzz-format "fuzz-admn-cnt" "ADMN" 3007 (wire-prefix "ADMN" 64) (lambda (b) (decoded-p (sg/admn-decode b))))
+         (fuzz-format "fuzz-adms-cnt" "ADMS" 4009 (wire-prefix "ADMS" 64) (lambda (b) (decoded-p (sg/adms-decode b))))
+         (fuzz-format "fuzz-adml-cnt" "ADML" 5011 adml
+           (lambda (b) (let ((header (decoded-p (lg/adml-header-decode b)))) (lg/adml-next b 0 "salt0001" 1) header)))
+         (fuzz-format "fuzz-admc-cnt" "ADMC" 6013 (wire-prefix "ADMC" 32)
+           (lambda (b) (either-decoded-p (decoded-p (syc/admc-decode-req b)) (decoded-p (syc/admc-decode-resp b)))))
+         (fuzz-format "fuzz-admf-cnt" "ADMF" 7019 (wire-prefix "ADMF" 92)
+           (lambda (b) (either-decoded-p (decoded-p (sseg/search-seg-open b)) (decoded-p (sseg/search-del-decode b))))))))
+;; Fixed-version prefix used by the manifest, segment, sync and search fixtures.
+(def- wire-prefix ((magic str) (length i64)) -> str (cat magic (bytes-u32 1) (bytes-u32 length)))
+;; Check the iteration count and rejection floor for one deterministic seed.
+(def- fuzz-format ((label str) (magic str) (seed i64) (raw str) (decode (fn (str) bool))) -> bool
+  (and (chk label (fx> (len raw) 0))
+       (let ((r (fuzz-loop magic raw 0 520 seed decode 0)))
+         (chk label (and (fx= (car r) 520) (fx> (cdr r) 450))))))
 ;; Allocate temporary heap garbage to force minor and major GC collections (especially under --gc-size 64K).
 (def- gc-churn ((n i64) (acc i64)) -> i64
   (if (fx<= n 0) acc
     (let* ((s (cat "churn-payload-" (if (fx= (fxand n 1) 0) "even-0123456789abcdef" "odd-fedcba9876543210")))
            (v (vec n s (cons n (cons s nil)))) (m (put (put (map) "k1" v) "k2" s)))
       (gc-churn (fx- n 1) (fx+ acc (len (get m "k2")))))))
+;; A handle graph combines a string and a separate list allocation.
+(def- handle-value ((id str) (nums (list i64))) -> (map str any)
+  (put (put (map) "id" id) "nums" nums))
 
 ;; Verify R1 per-thread handle primitives: multi-handle isolation, GC rooting across churn, poison, free,
 ;; stale token rejection after slot reuse, and with-arena dirty-marking.
 (def- test-r1-handle-primitives () -> bool !ffi
-  (let* ((g1 (put (put (map) "id" "handle-one") "nums" (list 10 20 30)))
-         (g2 (put (put (map) "id" "handle-two") "nums" (list 40 50 60)))
-         (g3 (put (put (map) "id" "handle-three") "nums" (list 70 80 90))) (h1 (ffi-handle-new g1))
+  (let* ((g1 (handle-value "handle-one" (list 10 20 30)))
+         (g2 (handle-value "handle-two" (list 40 50 60)))
+         (g3 (handle-value "handle-three" (list 70 80 90))) (h1 (ffi-handle-new g1))
          (h2 (ffi-handle-new g2)) (h3 (ffi-handle-new g3))
          (ok-alloc (and (fx> h1 0) (fx> h2 0) (fx> h3 0) (not (fx= h1 h2)) (not (fx= h2 h3)) (not (fx= h1 h3))))
          (ok-vp0 (all-of (list (cons h1 1) (cons h2 1) (cons h3 1) (cons 0 0) (cons -5 0) (cons 999999 0))
@@ -153,7 +138,7 @@
          (_c1 (gc-churn 2500 0)) (r1 (ffi-handle-get h1)) (r2 (ffi-handle-get h2)) (r3 (ffi-handle-get h3))
          (ok-gc1 (and (equal r1 g1) (equal r2 g2) (equal r3 g3)))
          ;; Update h2 inside with-arena to verify arena-dirty marking preserves stored graph after arena exit + GC!
-         (g2-new (with-arena (let ((ar-val (put (put (map) "id" "arena-updated-h2") "nums" (list 101 202 303))))
+         (g2-new (with-arena (let ((ar-val (handle-value "arena-updated-h2" (list 101 202 303))))
                                (ffi-handle-set h2 ar-val)
                                "done"))) (_c2 (gc-churn 2500 0))
          (ok-arena (and (equal g2-new "done") (equal (get (ffi-handle-get h2) "id") "arena-updated-h2")
@@ -164,7 +149,7 @@
          (ok-busy (and (equal (get t2 "id") "arena-updated-h2") (fx= (ffi-handle-valid-p h2) 2)
                        (null (ffi-handle-take h2)) (null (ffi-handle-get h2)) (fx= (ffi-handle-set h2 g1) 0)
                        (fx= (ffi-handle-free h2) 0) (fx= (ffi-handle-valid-p h3) 1)))
-         (g2-put (put (put (map) "id" "put-updated-h2") "nums" (list 7 8 9)))
+         (g2-put (handle-value "put-updated-h2" (list 7 8 9)))
          (ok-put (and (fx= (ffi-handle-put h2 g2-put) 1) (fx= (ffi-handle-put h2 g2-put) 0)
                       (fx= (ffi-handle-valid-p h2) 1) (equal (get (ffi-handle-get h2) "id") "put-updated-h2")))
          ;; Poison h1: h1 must fail closed (-1), drop its value, while h2 and h3 keep working!
@@ -187,11 +172,14 @@
          (chk "r1-pois-iso" ok-pois-iso) (chk "r1-f1" ok-f1)
          (chk "r1-df1" ok-df1) (chk "r1-reuse" ok-reuse)
          (chk "r1-clean" ok-clean))))
-
 ;; Step adapter bridging LocalState to flib/r1-adm-step.
 (def- local-step-cb ((st loc/LocalState) (raw str)) -> (pair loc/LocalState (pair str bool))
   (let ((o (loc/local-step-raw st raw)))
     (cons (loc/local-stepout-state o) (cons (loc/local-stepout-resp o) (loc/local-stepout-poisoned o)))))
+;; Write a request, then send it through the local-profile ABI callback.
+(def- local-send ((h i64) (qbuf int) (req str)) -> i64 !ffi
+  (ffi-write-bytes qbuf (len req) req)
+  (flib/r1-adm-step h qbuf (len req) local-step-cb))
 
 ;; Verify end-to-end R1 C-ABI shell (r1-adm-open/step/read/close) across 2 concurrent DB handles + poison isolation.
 (def- test-r1-db-shell-isolation () -> bool !ffi
@@ -202,18 +190,16 @@
          ;; Idle read returns ADM-ABI-ERR-NO-RESP (-5).
          (r-idle (flib/r1-adm-read h1 rbuf 4096))
          ;; Step h1 with OP-STATS, verify short-read returns -rlen, then full read succeeds.
-         (_w1 (ffi-write-bytes qbuf (len req-stats) req-stats))
-         (s1 (flib/r1-adm-step h1 qbuf (len req-stats) local-step-cb))
+         (s1 (local-send h1 qbuf req-stats))
          (s1-dup (flib/r1-adm-step h1 qbuf (len req-stats) local-step-cb)) (r1-short (flib/r1-adm-read h1 rbuf 4))
          (r1-full (flib/r1-adm-read h1 rbuf 4096))
          ;; Force GC between calls on h1 and h2.
          (_c (gc-churn 1500 0))
          ;; Poison h1 via OP-PERSIST-FAILED; consume its response -> h1 transitions to poisoned!
-         (_w2 (ffi-write-bytes qbuf (len req-pf) req-pf)) (sp1 (flib/r1-adm-step h1 qbuf (len req-pf) local-step-cb))
+         (sp1 (local-send h1 qbuf req-pf))
          (rp1 (flib/r1-adm-read h1 rbuf 4096))
          ;; Subsequent step on poisoned h1 MUST fail closed with ADM-ABI-ERR-POISONED (-7)!
-         (_w3 (ffi-write-bytes qbuf (len req-stats) req-stats))
-         (s1-pois (flib/r1-adm-step h1 qbuf (len req-stats) local-step-cb))
+         (s1-pois (local-send h1 qbuf req-stats))
          ;; Meanwhile h2 MUST continue serving OP-STATS cleanly!
          (s2 (flib/r1-adm-step h2 qbuf (len req-stats) local-step-cb)) (r2 (flib/r1-adm-read h2 rbuf 4096))
          ;; Out-of-i61 handle returns ADM-ABI-ERR-RANGE (-4); close h1 (poisoned) + h2 (idle) succeeds; double-close -> -1.
@@ -228,30 +214,24 @@
          (chk "r1db-h2-live" (and (fx> s2 20) (fx= r2 s2)))
          (chk "r1db-oob" (fx= r-oob (sl/ADM-ABI-ERR-RANGE)))
          (chk "r1db-close" (and (fx= c1 0) (fx= c1-dup (sl/ADM-ABI-ERR-BAD-HANDLE)) (fx= c2 0))))))
-
 ;; Encode an ADMQ request, failing on encode error.
 (def- enc-req ((op i64) (body pr/Mv)) -> str
   (match (pr/admq-encode op body) ((res/Ok b) b) ((res/Err _) (error "enc-req failed"))))
-
 ;; Decode an ADMR response into Msg.
 (def- dec-resp ((raw str)) -> pr/Msg
   (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) ((res/Err _) (error "dec-resp failed"))))
-
-;; Marker replies that tell which OP-OPEN-SELECT path served a request.
+;; Reply marker for a request served by the slow OP-OPEN-SELECT path.
 (def- mark-slow ((st i64) (raw str)) -> (pair i64 (pair str bool)) (cons st (cons "SLOW-open-select-reply" nil)))
-
+;; Reply marker identifying which manifest slot the fast path accepted.
 (def- mark-fast ((st i64) (sl i64) (prefix str)) -> (? (pair i64 (pair str bool)))
   (cons st (cons (if (fx= sl 0) "FAST0-open-select-reply" "FAST1-open-select-reply") nil)))
-
 ;; Send req through the direct-pointer OP-OPEN-SELECT path of handle h; true iff the reply starts with want.
 (def- select-path-p ((h i64) (qbuf int) (rbuf int) (req str) (want str)) -> bool !ffi
   (let* ((_w (ffi-write-bytes qbuf (len req) req))
          (n (flib/r1-adm-exec-into-open h qbuf (len req) rbuf 4096 mark-slow mark-fast)))
     (and (fx> n 20) (equal (ffi-read-str rbuf (len want)) want))))
-
 ;; Append the CRC32C trailer of s.
 (def- seal-crc ((s str)) -> str (dsc/dbm-append-u32 s (bytes-crc32c s 0 (len s))))
-
 ;; Build a framed 64 KiB slot with the given entry counts, a pseudo-random prefix, and a zero tail.
 (def- mk-slot ((ns i64) (ng i64) (nl i64) (seed i64)) -> str
   (let* ((off (fx+ 96 (fx+ (fx* ns 12) (fx+ (fx* ng 72) (fx* nl 64)))))
@@ -260,19 +240,16 @@
     (seal-crc (bytes-concat
                 (list hd (car (gen-bytes 80 seed)) (cnt ns) (cnt ng) (cnt nl) (car (gen-bytes (fx- off 94) seed))
                       (repeat-chunk-loop (bytes-byte 0) (fx- 65532 off) (strbuf-new (fx- 65532 off))))))))
-
-;; True iff changing any one listed byte of req sends it to the slow path.
+;; Each byte offset in the nonempty tamper table must fall back to the slow path.
 (def- select-flips-slow-p ((h i64) (qbuf int) (rbuf int) (req str) (offs (list i64))) -> bool !ffi
-  (or (null offs)
-      (and (select-path-p h qbuf rbuf (flip-byte req (car offs) 64) "SLOW")
-           (select-flips-slow-p h qbuf rbuf req (cdr offs)))))
-
+  (and (not (null offs)) (select-path-p h qbuf rbuf (flip-byte req (car offs) 64) "SLOW")
+       (or (null (cdr offs)) (select-flips-slow-p h qbuf rbuf req (cdr offs)))))
 ;; Check one slot shape in both positions: intact requests take the fast path, damaged ones never do, and a nonzero tail
 ;; or stale slot CRC is refused even when the outer CRC32C is recomputed. The derived frame CRC matches a full pass.
 (def- select-shape-ok-p ((h i64) (qbuf int) (rbuf int) (slot str)) -> bool !ffi
   (let* ((req (lambda ((s str) (first bool)) -> str
                 (enc-req (pr/OP-OPEN-SELECT)
-                         (pr/MvList (vec (pr/MvBytes (if first s "")) (pr/MvBytes (if first "" s)))))))
+                         (mv-list (pr/MvBytes (if first s "")) (pr/MvBytes (if first "" s))))))
          (r0 (funcall req slot t)) (r1 (funcall req slot nil))
          (dirty (seal-crc (sub (flip-byte slot 65531 1) 0 65532)))
          (offs (list 5 13 18 22 25 40 121 2073 2074 40000 65557 65558 65561 65562 65566 65567 65570)))
@@ -299,70 +276,59 @@
                          (fx= (flib/crc32c-mul 4294967296 305419896 9) 9))))) (c (flib/r1-adm-close h))
          (_f1 (ffi-free-buf qbuf 65600)) (_f2 (ffi-free-buf rbuf 4096)))
     (and ok (chk "osel-close" (fx= c 0)))))
-
 ;; Extract byte-string element i from an MvList response body.
 (def- list-bytes ((m pr/Msg) (i i64)) -> str
   (let ((xs (sc/mv-as-list (pr/msg-body m))))
     (if (or (null xs) (fx< i 0) (fx>= i (vec-len xs))) ""
       (let ((b (sc/mv-as-bytes (vec-ref xs i)))) (if (null b) "" b)))))
-
-;; Execute one ADMQ op against FullState.
+;; Run one ADMQ request with the selected profile's state and wire codec.
+(defmacro profile-call (step state-out response-out st op body)
+  `(let ((out# (,step ,st (enc-req ,op ,body))))
+     (cons (,state-out out#) (dec-resp (,response-out out#)))))
+;; Dispatch an ADMQ request through the full profile.
 (def- f-call ((st fstep/FullState) (op i64) (body pr/Mv)) -> (pair fstep/FullState pr/Msg)
-  (let ((o (fstep/full-step-raw st (enc-req op body))))
-    (cons (fstep/fullstepout-state o) (dec-resp (fstep/fullstepout-resp o)))))
-
-;; Execute one ADMQ op against SearchState.
+  (profile-call fstep/full-step-raw fstep/fullstepout-state fstep/fullstepout-resp st op body))
+;; Dispatch through the search profile.
 (def- s-call ((st sstep/SearchState) (op i64) (body pr/Mv)) -> (pair sstep/SearchState pr/Msg)
-  (let ((o (sstep/search-step-raw st (enc-req op body))))
-    (cons (sstep/searchstepout-state o) (dec-resp (sstep/searchstepout-resp o)))))
-
-;; Execute one ADMQ op against CoreState.
+  (profile-call sstep/search-step-raw sstep/searchstepout-state sstep/searchstepout-resp st op body))
+;; Dispatch through the core profile.
 (def- c-call ((st core/CoreState) (op i64) (body pr/Mv)) -> (pair core/CoreState pr/Msg)
-  (let ((o (core/core-step-raw st (enc-req op body)))) (cons (core/stepout-state o) (dec-resp (core/stepout-resp o)))))
-
-;; Execute one ADMQ op against LocalState.
+  (profile-call core/core-step-raw core/stepout-state core/stepout-resp st op body))
+;; Dispatch through the local profile.
 (def- l-call ((st loc/LocalState) (op i64) (body pr/Mv)) -> (pair loc/LocalState pr/Msg)
-  (let ((o (loc/local-step-raw st (enc-req op body))))
-    (cons (loc/local-stepout-state o) (dec-resp (loc/local-stepout-resp o)))))
-
+  (profile-call loc/local-step-raw loc/local-stepout-state loc/local-stepout-resp st op body))
 ;; Build a sample local-only notes table OP-CREATE body (gran = 0 so local profile can reopen after downgrade!).
 (def- create-local-body () -> pr/Mv
   (let* ((col (lambda ((id i64) (name str) (ty i64) (lim i64)) -> pr/Mv
-                   (pr/MvList (vec (pr/MvInt id) (pr/MvStr name) (pr/MvInt ty) (pr/MvBool nil)
-                                   (pr/MvBool (fx> lim 0)) (pr/MvInt lim) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0)))))
-         (tbl (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvInt 0)
-                              (pr/MvList (vec (col 1 "id" 0 0) (col 2 "title" 3 256)))))))
-    (pr/MvList (vec (pr/MvList (vec tbl)) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
-                    (pr/MvInt 16777216) (pr/MvInt 1048576) (pr/MvInt 7) (pr/MvBytes "salt0001") (pr/MvInt 1)))))
-
+                   (mv-list (pr/MvInt id) (pr/MvStr name) (pr/MvInt ty) (pr/MvBool nil)
+                                   (pr/MvBool (fx> lim 0)) (pr/MvInt lim) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+         (tbl (mv-list (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvInt 0)
+                              (mv-list (col 1 "id" 0 0) (col 2 "title" 3 256)))))
+    (mv-list (mv-list tbl) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
+                    (pr/MvInt 16777216) (pr/MvInt 1048576) (pr/MvInt 7) (pr/MvBytes "salt0001") (pr/MvInt 1))))
 ;; Reply triple of a core step, as profile_core_native.aln returns it.
 (def- core-out ((o core/StepOut)) -> (pair core/CoreState (pair str bool))
   (cons (core/stepout-state o) (cons (core/stepout-resp o) (core/stepout-poisoned o))))
-
 ;; Shipped core step callback: the full decoder that serves every request the fast path refuses.
 (def- core-step-cb ((st core/CoreState) (raw str)) -> (pair core/CoreState (pair str bool))
   (core-out (core/core-step-raw st raw)))
-
 ;; Shipped core OP-OPEN-SELECT fast-path callback.
 (def- core-select-cb ((st core/CoreState) (sl i64) (prefix str)) -> (? (pair core/CoreState (pair str bool)))
   (let ((o (sopen/fast-step-open-select-prefix st sl prefix (pr/ADMP-MAX-HEAP-BYTES))))
     (if (null o) nil (core-out o))))
-
 ;; Status of req on core handle h through the entry point behind adm_exec_into_r1, or -1 for an ABI error.
 (def- core-select-code ((h i64) (qbuf int) (rbuf int) (req str)) -> i64 !ffi
   (let* ((_w (ffi-write-bytes qbuf (len req) req))
          (n (flib/r1-adm-exec-into-fast h qbuf (len req) rbuf 4096 core-step-cb core-select-cb
               core/core-fast-stage-write sc/emit-write-ok-spec)))
     (if (fx< n 20) -1 (pr/msg-code (dec-resp (ffi-read-str rbuf n))))))
-
-;; True iff damaging any byte of req in [i, end) gets an error reply, also with the outer CRC32C recomputed.
+;; Reject each corrupted byte in a nonempty interval, including with the outer CRC recomputed.
 (def- select-refused-p ((h i64) (qbuf int) (rbuf int) (req str) (i i64) (end i64)) -> bool !ffi
-  (or (fx>= i end)
-      (let ((bad (flip-byte req i 64)))
-        (and (fx> (core-select-code h qbuf rbuf bad) (sc/STATUS-OK))
-             (or (fx>= i 65567) (fx> (core-select-code h qbuf rbuf (seal-crc (sub bad 0 65567))) (sc/STATUS-OK)))
-             (select-refused-p h qbuf rbuf req (fx+ i 1) end)))))
-
+  (and (fx< i end)
+       (let ((bad (flip-byte req i 64)))
+         (and (fx> (core-select-code h qbuf rbuf bad) (sc/STATUS-OK))
+              (or (fx>= i 65567) (fx> (core-select-code h qbuf rbuf (seal-crc (sub bad 0 65567))) (sc/STATUS-OK)))))
+       (or (fx= (fx+ i 1) end) (select-refused-p h qbuf rbuf req (fx+ i 1) end))))
 ;; Refuse damage to the first field header, the last 5 body bytes and both CRC words of a real manifest frame. The
 ;; same handle then accepts the intact frame, so each refusal came from the damage and left the handle usable.
 (def- select-frame-ok-p ((qbuf int) (rbuf int) (body pr/Mv)) -> bool !ffi
@@ -378,15 +344,23 @@
   (let* ((qbuf (ffi-alloc-buf 65600)) (rbuf (ffi-alloc-buf 4096)) (none (pr/MvBytes ""))
          (st0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
          (man (pr/MvBytes (list-bytes (cdr (c-call st0 (pr/OP-CREATE) (create-local-body))) 2)))
-         (ok (and (chk "osel-refuse-slot0" (select-frame-ok-p qbuf rbuf (pr/MvList (vec man none))))
-                  (chk "osel-refuse-slot1" (select-frame-ok-p qbuf rbuf (pr/MvList (vec none man))))))
+         (ok (and (chk "osel-refuse-slot0" (select-frame-ok-p qbuf rbuf (mv-list man none)))
+                  (chk "osel-refuse-slot1" (select-frame-ok-p qbuf rbuf (mv-list none man)))))
          (_f1 (ffi-free-buf qbuf 65600)) (_f2 (ffi-free-buf rbuf 4096)))
     ok))
-
+;; Encode and begin a checkpoint. Publishing is optional for the final downgrade probe.
+(def- downgrade-checkpoint ((st fstep/FullState) (id i64) (publish bool)) -> (pair fstep/FullState str)
+  (let* ((ck (f-call st (pr/OP-MAINTAIN) (mv-list (pr/MvInt 1) (pr/MvInt id) (pr/MvInt 67108864))))
+         (man (list-bytes (cdr ck) 4)))
+    (cons (if publish
+            (car (f-call (car (f-call (car ck) (pr/OP-WRITTEN) (pr/MvNull)))
+                         (pr/OP-MANIFEST-PUBLISHED) (mv-list (pr/MvInt (fx+ id 1)))))
+            (car ck))
+          man)))
 ;; Build an OP-OPEN-BEGIN body for downgrade probe against a selected manifest.
 (def- open-begin-body ((hid i64)) -> pr/Mv
-  (pr/MvList (vec (pr/MvInt 1) (pr/MvBool nil) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt 67108864)
-                  (pr/MvInt 1048576) (pr/MvInt hid))))
+  (mv-list (pr/MvInt 1) (pr/MvBool nil) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt 67108864)
+                  (pr/MvInt 1048576) (pr/MvInt hid)))
 
 ;; Verify full -> drop vector + checkpoint -> search succeeds (core/local fail) -> drop search + checkpoint ->
 ;; core AND local both succeed!
@@ -394,62 +368,67 @@
   (let* ((f0 (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
          (f1 (car (f-call f0 (pr/OP-CREATE) (create-local-body))))
          ;; Register search index on table 1 (act 10: [10, tid, dv, [[col-idx, weight]], rank-has, rank-col, rank-desc]).
-         (sf1 (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvReal 1.0))))))
+         (sf1 (mv-list (mv-list (pr/MvInt 1) (pr/MvReal 1.0))))
          (r-sr (f-call f1 (pr/OP-MAINTAIN)
-                       (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1) sf1 (pr/MvBool nil) (pr/MvInt 0)
-                                       (pr/MvBool nil)))))
+                       (mv-list (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1) sf1 (pr/MvBool nil) (pr/MvInt 0)
+                                       (pr/MvBool nil))))
          ;; Register vector index sid=2 (act 20: [20, sid, tid, dim, max-bytes, metric]).
          (r-vr (f-call (car r-sr) (pr/OP-MAINTAIN)
-                       (pr/MvList (vec (pr/MvInt 20) (pr/MvInt 2) (pr/MvInt 1) (pr/MvInt 4) (pr/MvInt 4194304)
-                                       (pr/MvInt 1)))))
-         ;; Checkpoint 1 (both search + vector active): search, core, AND local MUST all reject!
-         (ck1 (f-call (car r-vr) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 67108864)))))
-         (man1 (list-bytes (cdr ck1) 4))
-         (f2 (car (f-call (car (f-call (car ck1) (pr/OP-WRITTEN) (pr/MvNull))) (pr/OP-MANIFEST-PUBLISHED)
-                          (pr/MvList (vec (pr/MvInt 2)))))) (s-rej1 (search-open man1 2)) (c-rej1 (core-open man1 3))
-         (l-rej1 (local-open man1 4))
-         ;; Drop vector (act 27) + checkpoint 2: search SUCCEEDS, core & local STILL REJECT (search remains)!
-         (f3 (car (f-call f2 (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 27) (pr/MvInt 2))))))
-         (ck2 (f-call f3 (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 2) (pr/MvInt 67108864)))))
-         (man2 (list-bytes (cdr ck2) 4))
-         (f4 (car (f-call (car (f-call (car ck2) (pr/OP-WRITTEN) (pr/MvNull))) (pr/OP-MANIFEST-PUBLISHED)
-                          (pr/MvList (vec (pr/MvInt 3)))))) (s-ok2 (search-open man2 5)) (c-rej2 (core-open man2 6))
-         (l-rej2 (local-open man2 7))
-         ;; Drop search (act 15) + checkpoint 3: BOTH core AND local SUCCEED!
-         (f5 (car (f-call f4 (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 15) (pr/MvInt 1))))))
-         (ck3 (f-call f5 (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 3) (pr/MvInt 67108864)))))
-         (man3 (list-bytes (cdr ck3) 4)) (c-ok3 (core-open man3 8)) (l-ok3 (local-open man3 9)))
-    (and (status-is "dg-reg-sr" r-sr (sc/STATUS-OK)) (status-is "dg-reg-vr" r-vr (sc/STATUS-OK))
-         (status-is "dg-man1-s-rej" s-rej1 (sc/STATUS-UNSUPPORTED-PROFILE))
-         (status-is "dg-man1-c-rej" c-rej1 (sc/STATUS-UNSUPPORTED-PROFILE))
-         (status-is "dg-man1-l-rej" l-rej1 (sc/STATUS-UNSUPPORTED-PROFILE))
-         (status-is "dg-man2-s-ok" s-ok2 (sc/STATUS-OK))
-         (status-is "dg-man2-c-rej" c-rej2 (sc/STATUS-UNSUPPORTED-PROFILE))
-         (status-is "dg-man2-l-rej" l-rej2 (sc/STATUS-UNSUPPORTED-PROFILE))
-         (status-is "dg-man3-c-ok" c-ok3 (sc/STATUS-OK)) (status-is "dg-man3-l-ok" l-ok3 (sc/STATUS-OK)))))
-
+                       (mv-list (pr/MvInt 20) (pr/MvInt 2) (pr/MvInt 1) (pr/MvInt 4) (pr/MvInt 4194304)
+                                       (pr/MvInt 1))))
+         ;; The first checkpoint still requires the full profile.
+         (heap (pr/ADMP-MAX-HEAP-BYTES)) (search (sc/PROFILE-SEARCH)) (core (sc/PROFILE-CORE))
+         (ck1 (downgrade-checkpoint (car r-vr) 1 t)) (man1 (cdr ck1))
+         (s-rej1 (open-profile s-call (sstep/search-state-new search heap) man1 2))
+         (c-rej1 (open-profile c-call (core/core-state-new core heap) man1 3))
+         (l-rej1 (open-profile l-call (loc/local-state-new heap) man1 4))
+         ;; Drop vector (27), then search (15), checkpointing after each removal.
+         (f3 (car (f-call (car ck1) (pr/OP-MAINTAIN) (mv-list (pr/MvInt 27) (pr/MvInt 2)))))
+         (ck2 (downgrade-checkpoint f3 2 t)) (man2 (cdr ck2))
+         (s-ok2 (open-profile s-call (sstep/search-state-new search heap) man2 5))
+         (c-rej2 (open-profile c-call (core/core-state-new core heap) man2 6))
+         (l-rej2 (open-profile l-call (loc/local-state-new heap) man2 7))
+         (f5 (car (f-call (car ck2) (pr/OP-MAINTAIN) (mv-list (pr/MvInt 15) (pr/MvInt 1)))))
+         (man3 (cdr (downgrade-checkpoint f5 3 nil)))
+         (c-ok3 (open-profile c-call (core/core-state-new core heap) man3 8))
+         (l-ok3 (open-profile l-call (loc/local-state-new heap) man3 9)))
+    (let ((ok (sc/STATUS-OK)) (refused (sc/STATUS-UNSUPPORTED-PROFILE)))
+      (and (status-is "dg-reg-sr" (cdr r-sr) ok) (status-is "dg-reg-vr" (cdr r-vr) ok)
+           (status-is "dg-man1-s-rej" s-rej1 refused) (status-is "dg-man1-c-rej" c-rej1 refused)
+           (status-is "dg-man1-l-rej" l-rej1 refused) (status-is "dg-man2-s-ok" s-ok2 ok)
+           (status-is "dg-man2-c-rej" c-rej2 refused) (status-is "dg-man2-l-rej" l-rej2 refused)
+           (status-is "dg-man3-c-ok" c-ok3 ok) (status-is "dg-man3-l-ok" l-ok3 ok)))))
 ;; Build a buffer of k repetitions of chunk (exact single-buffer fill, tail-recursive).
 (def- repeat-chunk-loop ((chunk str) (k i64) (sb !strbuf)) -> str
   (if (fx<= k 0) (strbuf-to-str sb) (repeat-chunk-loop chunk (fx- k 1) (strbuf-push-str! sb chunk))))
-
 ;; Validate interior slice raw[0..slen) k times via dsc/dbm-utf8-range-p (tail-recursive).
 (def- scan-utf8-prefix-slice ((raw str) (slen i64) (k i64)) -> bool
   (cond ((fx<= k 0) t) ((dsc/dbm-utf8-range-p raw 0 slen) (scan-utf8-prefix-slice raw slen (fx- k 1))) (t nil)))
-
 ;; Take the minimum elapsed ns across reps runs of a check (-1 if any run fails).
 (def- min-ns ((check (fn () bool)) (reps i64) (best i64)) -> i64 !io
   (if (fx<= reps 0) best
     (let* ((t0 (sys-time-ns)) (ok (check)) (dt (fx- (sys-time-ns) t0)))
       (if (not ok) -1 (min-ns check (fx- reps 1) (if (or (fx< best 0) (fx< dt best)) dt best))))))
-
 ;; Time k interior-slice validations of raw[0..len(chunk)) followed by k*8 pure-ASCII tail bytes (min of 5 runs).
 (def- time-utf8-slices-ns ((chunk str) (k i64)) -> i64 !io
   (let* ((st (len chunk)) (tail (repeat-chunk-loop "aaaaaaaa" k (strbuf-new (fx* k 8)))) (raw (cat chunk tail)))
     (min-ns (lambda () (scan-utf8-prefix-slice raw st k)) 5 -1)))
-
-;; Build an MvList of n 4-byte ASCII strings for ADMQ decode linearity verification.
-(def- make-ascii-mv-list ((n i64) (i i64) (v (!vec pr/Mv))) -> pr/Mv
-  (if (fx>= i n) (pr/MvList v) (make-ascii-mv-list n (fx+ i 1) (vec-set v i (pr/MvStr "abcd")))))
+;; Build the uniform payload used only to measure ADMQ pre-scan scaling.
+(def- ascii-request ((n i64)) -> str
+  (ok-str (pr/admq-encode (pr/OP-WRITE) (pr/MvList (vec-make n (pr/MvStr "abcd"))))))
+;; Record the same small and large sample sizes for every UTF-8 fixture.
+(def- time-pair ((chunk str)) -> (pair i64 i64) !io
+  (cons (time-utf8-slices-ns chunk 4000) (time-utf8-slices-ns chunk 16000)))
+;; Require two successful measurements and the original noise floor or scaling bound.
+(def- linear-p ((label str) (times (pair i64 i64)) (factor i64)) -> bool
+  (let ((small (car times)) (large (cdr times)))
+    (chk label (and (fx>= small 0) (fx>= large 0)
+                    (or (fx< large 1500000) (fx< large (fx* small factor)))))))
+;; Probe an empty scan with a fixed first LSN, required frontier and torn-tail policy.
+(def- scan-end0-msg ((first i64) (required i64) (torn bool)) -> str
+  (let ((hdr (ok-str (lg/adml-header-encode 1 "12345678" first))))
+    (match (lg/adml-scan hdr 1 "12345678" first 0 required 0 torn 16)
+      ((res/Err e) (lg/log-err-msg e)) ((res/Ok _) ""))))
 
 ;; Guard strict O(N) linearity of dbm-utf8-range-p (ASCII, 2B, 3B, and 4B prefixes) and admq-decode.
 (def- test-utf8-range-linearity () -> bool !io
@@ -457,30 +436,18 @@
          (c-3b (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "abcde"))
          (c-4b (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "abcd"))
          ;; 4x input size (4k -> 16k slices, 32 KiB -> 128 KiB): O(N) is ~4x (< 9x), O(N^2) is ~15-16x (> 10 ms).
-         (a1 (time-utf8-slices-ns c-asc 4000)) (a2 (time-utf8-slices-ns c-asc 16000))
-         (b1 (time-utf8-slices-ns c-2b 4000)) (b2 (time-utf8-slices-ns c-2b 16000))
-         (c1 (time-utf8-slices-ns c-3b 4000)) (c2 (time-utf8-slices-ns c-3b 16000))
-         (d1 (time-utf8-slices-ns c-4b 4000)) (d2 (time-utf8-slices-ns c-4b 16000))
+         (asc (time-pair c-asc)) (two (time-pair c-2b)) (three (time-pair c-3b)) (four (time-pair c-4b))
          ;; ADMQ wire pre-scan linearity on 4k vs 16k short ASCII strings (min of 5 runs; O(N) ~4x, O(N^2) ~11-16x):
-         (e1 (ok-str (pr/admq-encode (pr/OP-WRITE) (make-ascii-mv-list 4000 0 (vec-make 4000 (pr/MvNull))))))
-         (e2 (ok-str (pr/admq-encode (pr/OP-WRITE) (make-ascii-mv-list 16000 0 (vec-make 16000 (pr/MvNull))))))
+         (e1 (ascii-request 4000))
+         (e2 (ascii-request 16000))
          (dt1 (min-ns (lambda () (ok-with (pr/admq-decode e1 (pr/ADMP-MAX-HEAP-BYTES)) (lambda (_) t))) 5 -1))
          (dt2 (min-ns (lambda () (ok-with (pr/admq-decode e2 (pr/ADMP-MAX-HEAP-BYTES)) (lambda (_) t))) 5 -1))
          ;; Pin adml-scan end = 0 bound rejections (first-lsn >= 2 and first-lsn = 1 with required = 1):
-         (hdr10 (ok-str (lg/adml-header-encode 1 "12345678" 10)))
-         (adml-end0-msg
-           (match (lg/adml-scan hdr10 1 "12345678" 10 0 0 0 t 16) ((res/Err e) (lg/log-err-msg e)) ((res/Ok _) "")))
-         (hdr1 (ok-str (lg/adml-header-encode 1 "12345678" 1)))
-         (adml-req1-msg
-           (match (lg/adml-scan hdr1 1 "12345678" 1 0 1 0 nil 16) ((res/Err e) (lg/log-err-msg e)) ((res/Ok _) ""))))
-    (and (all-of (list (cons "utf8-lin-asc-ok" (cons a1 (cons a2 9))) (cons "utf8-lin-2b-ok" (cons b1 (cons b2 9)))
-                       (cons "utf8-lin-3b-ok" (cons c1 (cons c2 9))) (cons "utf8-lin-4b-ok" (cons d1 (cons d2 9)))
-                       (cons "admq-lin-ok" (cons dt1 (cons dt2 8))))
-           (lambda (row)
-             (chk (car row)
-               (and (fx>= (car (cdr row)) 0) (fx>= (car (cdr (cdr row))) 0)
-                    (or (fx< (car (cdr (cdr row))) 1500000)
-                        (fx< (car (cdr (cdr row))) (fx* (car (cdr row)) (cdr (cdr (cdr row))))))))))
+         (adml-end0-msg (scan-end0-msg 10 0 t))
+         (adml-req1-msg (scan-end0-msg 1 1 nil)))
+    (and (linear-p "utf8-lin-asc-ok" asc 9) (linear-p "utf8-lin-2b-ok" two 9)
+         (linear-p "utf8-lin-3b-ok" three 9) (linear-p "utf8-lin-4b-ok" four 9)
+         (linear-p "admq-lin-ok" (cons dt1 dt2) 8)
          (chk "adml-end0-before-first" (equal adml-end0-msg "adml: bad bounds: end before the first LSN"))
          (chk "adml-end0-below-req" (equal adml-req1-msg "adml: bad bounds: end below the required LSN")))))
 
@@ -488,6 +455,5 @@
 (def main () -> i64 (!io !ffi)
   (if (and (test-wire-fuzz-suite) (test-r1-handle-primitives) (test-r1-db-shell-isolation) (test-open-select-crc)
            (test-open-select-refusals) (test-profile-downgrade) (test-utf8-range-linearity)) 0 1))
-
 ;; alien-run script entrypoint for run_db_mobile_tests.aln.
 (def xa-cli-main () -> i64 (!io !ffi) (let ((rc (main))) (print rc) rc))
