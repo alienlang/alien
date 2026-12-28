@@ -1,0 +1,149 @@
+;;; Calls of freestanding leaves by table, and the C records they read and write. All words are read back unsigned: a
+;;; signed field is compared as the unsigned word with its bits. Only the status a leaf returns has a sign.
+
+(module w51_pure_drivers.leaf_calls
+  (import w18_pure_drivers.driver_kit :as k)
+  (export leaves gives gives-one! writes writes-text! span signed Layout layout size-of field put-field! same-field?
+          record zeros fill! fields? tokens refuses! f32-bits hex)
+
+  ;; What a (pointer, length) argument stands for: a block with its size, a string's bytes, or a pair for any other length.
+  (def span ((x any)) -> (pair int int) !ffi
+    (cond ((pairp x) x) ((stringp x) (cons (k/bytes-of x) (len x))) (t (cons x (k/size x)))))
+
+  ;; The signed 64-bit number with the bits of v, so that an address with its top bit set can pass for a C int64_t.
+  (def signed ((v int)) -> int (u64->i64 v))
+
+  ;; The C parameters of a leaf whose arguments kinds are b for a span and i for an int64_t.
+  (def- c-params ((kinds (list any)) (names (list any))) -> (list any)
+    (cond
+      ((null kinds) nil)
+      ((eq (car kinds) 'b) (cons (list (car names) 'c-ptr) (cons (list (cadr names) 'i64) (c-params (cdr kinds) (cddr names)))))
+      (t (cons (list (car names) 'i64) (c-params (cdr kinds) (cddr names))))))
+  ;; The C arguments for the parameters names.
+  (def- c-args ((kinds (list any)) (names (list any))) -> (list any)
+    (cond
+      ((null kinds) nil)
+      ((eq (car kinds) 'b) (cons (list 'car (car names)) (cons (list 'cdr (car names)) (c-args (cdr kinds) (cdr names)))))
+      (t (cons (list 'signed (car names)) (c-args (cdr kinds) (cdr names))))))
+  ;; Bindings that turn each b parameter into its span.
+  (def- spans ((kinds (list any)) (names (list any))) -> (list any)
+    (cond
+      ((null kinds) nil)
+      ((eq (car kinds) 'b) (cons (list (car names) (list 'span (car names))) (spans (cdr kinds) (cdr names))))
+      (t (spans (cdr kinds) (cdr names)))))
+  ;; The first n of names, each with the type any.
+  (def- typed ((kinds (list any)) (names (list any))) -> (list any)
+    (if (null kinds) nil (cons (list (car names) 'any) (typed (cdr kinds) (cdr names)))))
+  ;; Names of C parameters.
+  (def- c-names () -> (list any) '(p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21))
+  ;; Names of Alien parameters.
+  (def- names () -> (list any) '(a b c d e f g h i j m n))
+
+  ;; The declaration of one leaf and the function that calls it.
+  (def- leaf-forms ((prefix str) (row (list any))) -> (list any)
+    (let* ((name (car row)) (raw (sym (cat "c-" (str name)))) (kinds (cdr row)))
+      (list (list 'extern-c raw (cat prefix (underscored (str name) 0 "")) (c-params kinds (c-names)) '-> 'i64)
+            (list 'def- name (typed kinds (names)) '-> 'int '!ffi
+                  (list 'let* (spans kinds (names)) (cons raw (c-args kinds (names))))))))
+  ;; s with "_" for every "-".
+  (def- underscored ((s str) (i i64) (acc str)) -> str
+    (if (fx>= i (len s)) acc (underscored s (fx+ i 1) (cat acc (if (fx= (byte s i) 45) "_" (sub s i (fx+ i 1)))))))
+  ;; All forms of the rows.
+  (def- all-forms ((prefix str) (rows (list any))) -> (list any)
+    (if (null rows) nil (append (leaf-forms prefix (car rows)) (all-forms prefix (cdr rows)))))
+
+  ;; (leaves "prefix_" (name kind ...) ...): defines name as the leaf prefix_name. i is an int64_t, b a span.
+  (defmacro leaves (prefix &rest rows) (cons 'progn (all-forms prefix rows)))
+
+  ;; Checks one status and names the call that gave another one.
+  (def gives-one! ((form any) (got int) (want int)) -> bool !ffi
+    (k/chk! (cat (str form) " gives " (str got) ", not " (str want)) (= got want)))
+  ;; The checks of (gives ...).
+  (def- gives-forms ((xs (list any))) -> (list any)
+    (if (null xs) nil (cons (list 'gives-one! (list 'quote (car xs)) (car xs) (cadr xs)) (gives-forms (cddr xs)))))
+  ;; (gives call status ...): checks the status of each call, in order.
+  (defmacro gives (&rest xs) (cons 'progn (gives-forms xs)))
+
+  ;; Checks that f stores text and its terminator in a new block of n bytes and returns the length of text.
+  (def writes-text! ((form any) (n i64) (f (fn (int) int !ffi)) (text str)) -> bool !ffi
+    (k/scope
+      (let* ((out (k/buf n)) (got (f out)))
+        (gives-one! form got (len text))
+        (k/chk! (cat (str form) " writes " text) (equal (k/cstr-at out n) text)))))
+  ;; The checks of (writes ...).
+  (def- writes-forms ((out any) (n any) (xs (list any))) -> (list any)
+    (if (null xs) nil
+      (cons (list 'writes-text! (list 'quote (car xs)) n (list 'lambda (list (list out 'int)) '-> 'int (car xs)) (cadr xs))
+            (writes-forms out n (cddr xs)))))
+  ;; (writes (out n) call text ...): each call stores its text in out, a new block of n bytes, and returns its length.
+  (defmacro writes (binding &rest xs) (cons 'progn (writes-forms (car binding) (cadr binding) xs)))
+
+  ;; Field offsets and sizes of a C record, and the record's own size.
+  (struct Layout (size i64) (at (map str (pair i64 i64))))
+
+  ;; n rounded up to a multiple of a.
+  (def- aligned ((n i64) (a i64)) -> i64 (fx* a (fx/ (fx+ n (fx- a 1)) a)))
+  ;; Places the fields rows from offset off on. A row is a size in bytes, a name and, for an array, a count.
+  (def- place ((rows (list any)) (off i64) (widest i64) (at (map str (pair i64 i64)))) -> Layout
+    (if (null rows) (make-layout (aligned off widest) at)
+      (let* ((r (car rows)) (w (car r)) (start (aligned off w)) (n (if (null (cddr r)) 1 (nth 2 r))))
+        (place (cdr rows) (fx+ start (fx* w n)) (if (fx> w widest) w widest) (put at (str (cadr r)) (cons start w))))))
+  ;; The layout that C gives a record with the fields rows.
+  (def layout ((rows (list any))) -> Layout (place rows 0 1 (map)))
+  ;; Its size in bytes.
+  (def size-of ((l Layout)) -> i64 (layout-size l))
+  ;; Offset and width of a field, which must exist.
+  (def- field-at ((l Layout) (name str)) -> (pair i64 i64) (or (get-or (layout-at l) name nil) (error (cat "no field " name))))
+
+  ;; Element i of a field of the record at p, unsigned.
+  (def field ((l Layout) (p int) (name str) (i i64)) -> int !ffi
+    (let* ((f (field-at l name)) (w (cdr f)) (at (fx+ (car f) (fx* w i))))
+      (cond ((fx= w 8) (ffi-read-u64 p at)) ((fx= w 4) (ffi-read-u32 p at)) ((fx= w 2) (ffi-read-u16 p at))
+            (t (ffi-read-u8 p at)))))
+  ;; Stores the low bytes of v there.
+  (def put-field! ((l Layout) (p int) (name str) (i i64) (v int)) -> bool !ffi
+    (let* ((f (field-at l name)) (w (cdr f)) (at (fx+ (car f) (fx* w i))))
+      (cond ((fx= w 8) (ffi-write-u64 p at (u64 v))) ((fx= w 4) (ffi-write-i32 p at v)) ((fx= w 2) (ffi-write-u16 p at v))
+            (t (ffi-write-u8 p at v)))
+      t))
+  ;; Whether it is v.
+  (def same-field? ((l Layout) (p int) (name str) (i i64) (v int)) -> bool !ffi
+    (let ((sizes '((8 . 18446744073709551616) (4 . 4294967296) (2 . 65536) (1 . 256))))
+      (= (field l p name i) (mod v (cdr (assoc (cdr (field-at l name)) sizes))))))
+
+  ;; One call of f for each name and value of xs. A name is a symbol, or (symbol index).
+  (def- field-forms ((f any) (l any) (p any) (xs (list any))) -> (list any)
+    (if (null xs) nil
+      (let* ((n (car xs)) (name (if (pairp n) (car n) n)) (i (if (pairp n) (cadr n) 0)))
+        (cons (list f l p (str name) i (cadr xs)) (field-forms f l p (cddr xs))))))
+  ;; A form that binds the layout and the record once around body.
+  (def- with-record ((l any) (p any) (body (list any))) -> any (list 'let* (list (list 'l# l) (list 'p# p)) body))
+  ;; (fill! layout p name value ...): stores the values and gives p.
+  (defmacro fill! (l p &rest xs) (with-record l p (cons 'progn (append (field-forms 'put-field! 'l# 'p# xs) (list 'p#)))))
+  ;; (fields? layout p name value ...): whether every named field has its value.
+  (defmacro fields? (l p &rest xs) (with-record l p (cons 'and (field-forms 'same-field? 'l# 'p# xs))))
+  ;; (record layout name value ...): a new record of zeros but for these fields.
+  (defmacro record (l &rest xs)
+    (with-record l (list 'zeros 'l#) (cons 'progn (append (field-forms 'put-field! 'l# 'p# xs) (list 'p#)))))
+  ;; A record of zeros.
+  (def zeros ((l Layout)) -> int !ffi (k/zbuf (layout-size l)))
+
+  ;; A string of one zero byte.
+  (def- nul () -> str (let (((b !strbuf) (strbuf-new 1))) (strbuf-to-str (strbuf-push-byte! b 0))))
+  ;; The strings xs, each with its terminator, as the leaves take the tokens of a request.
+  (def tokens ((xs (list str))) -> str (if (null xs) "" (cat (car xs) (nul) (tokens (cdr xs)))))
+  ;; Checks that f gives want and leaves a block of n bytes as it was.
+  (def refuses! ((what str) (n i64) (want int) (f (fn (int) int !ffi))) -> bool !ffi
+    (k/scope
+      (let* ((out (k/dirty n 90)) (got (f out)))
+        (k/chk! (cat what " gives " (str got)) (= got want))
+        (k/chk! (cat what " writes nothing") (k/filled? out 90 0 n)))))
+
+  ;; Bits of the float nearest to x.
+  (def f32-bits ((x f64)) -> i64 (f64->f32-bits x))
+  ;; (hex "7fc00000"): the number, at compile time.
+  (defmacro hex (digits) (hex-value digits 0 0))
+  ;; Value of the hexadecimal digits s from i on.
+  (def- hex-value ((s str) (i i64) (acc int)) -> int
+    (if (fx>= i (len s)) acc
+      (let ((c (byte s i))) (hex-value s (fx+ i 1) (+ (* acc 16) (fx- c (if (fx< c 58) 48 87))))))))

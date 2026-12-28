@@ -1,0 +1,140 @@
+;;; The 14 leaves of rt_w10_wgmma_leaves.aln: start-up gates, kernel names, tensor maps, launch flags, the CPU paths of
+;;; the jagged attention and grouped product, and the descriptors of their C API.
+
+(module w51_pure_drivers.wgmma_cases
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w51_pure_drivers.leaf_calls)
+  (export check-wgmma)
+
+  (leaves "w10_wg_"
+    (init-gate i i i i b) (kernel-sym i i i i i b) (pack-tma-qkv3d i i i i i i b) (pack-tma-ggemm i i i i i i b)
+    (prep-dispatch i i i i b) (sid-partition b i i i) (attn-cpu-plan i i i i i i i i b) (attn-seq-prep b b i i i i i b)
+    (attn-seq-cpu b b b b b b b b) (grouped-gemm-cpu b i b b b b b b) (ffi-capture-action i i i i) (ffi-err-class i i)
+    (ffi-sub-ptr i i i) (ffi-op-spec i b b b))
+
+  ;; Tensor maps of queries, keys and values: extents, strides, boxes and element strides.
+  (def- qkv-maps () -> Layout
+    (layout '((8 gq 3) (8 sq 2) (8 gk 3) (8 sk 2) (4 bq 3) (4 bk 3) (4 es 3) (4 tdt) (4 sqk) (4 sv))))
+  ;; Tensor maps of the grouped product.
+  (def- gemm-maps () -> Layout
+    (layout '((8 gx 2) (8 sx) (8 gw 3) (8 sw 2) (8 go 2) (8 so) (4 bx 2) (4 bw 3) (4 bo 2) (4 es 3))))
+  ;; The plan of the CPU attention.
+  (def- cpu-plan () -> Layout (layout '((8 causal) (8 hstu) (8 gqa) (8 mqg) (8 scratch) (8 qs) (8 kvs))))
+  ;; The descriptor of the jagged attention.
+  (def- attention () -> Layout
+    (layout '((8 handle 7) (8 b) (8 total-q) (8 total-k) (8 max-q) (8 h) (8 h-kv) (4 d) (4 mode) (4 scale) (4 out-scale)
+              (8 reserved))))
+  ;; The descriptor of the grouped product.
+  (def- product () -> Layout
+    (layout '((8 handle 6) (8 groups) (8 total-m) (8 inner) (8 n) (4 scale) (4 out-scale) (4 epilogue) (4 reserved))))
+  ;; A pair of 64-bit words.
+  (def- words () -> Layout (layout '((8 at 8))))
+
+  ;; Bits of 1.0.
+  (def- one () -> i64 (f32-bits 1.0))
+
+  ;; The gates of the start-up, with the number of cores in the high bits.
+  (def- check-gates () -> bool !ffi
+    (gives (init-gate 1 9 0 132 0) 531  (init-gate 1 9 0 0 "0") 434  (init-gate 0 8 9 -5 "1") 434  (init-gate 1 8 0 108 0) 432
+           (prep-dispatch 0 7 (f32-bits 0.125) (one) 0) 3  (prep-dispatch 0 7 (hex "7fc00000") (one) 0) -1
+           (prep-dispatch 1 3 (f32-bits 0.5) 0 0) 5  (prep-dispatch 1 3 (hex "7f800000") 0 0) -1
+           (prep-dispatch 2 3 (f32-bits 0.5) (hex "7f800000") 0) -1
+           (prep-dispatch 3 15 (one) (one) "0") 7  (prep-dispatch 3 15 (one) (one) "1") 3
+           (prep-dispatch 4 1 0 0 0) 132  (prep-dispatch 4 0 108 0 0) -1  (prep-dispatch 4 1 4294967296 0 0) 132))
+
+  ;; Kernel names. A block that is too short gets an empty string.
+  (def- check-names () -> bool !ffi
+    (writes (out 64)
+      (kernel-sym 0 1 1 0 1 out) "alien_sm90a_jag_attn_fwd_bf16_bf16_d128"
+      (kernel-sym 0 0 1 2 3 out) "alien_fb_jag_attn_fwd_e4m3_e4m3_d256_sm_89"
+      (kernel-sym 1 1 0 4 0 out) "alien_sm90a_grouped_gemm_e4m3_e4m3"
+      (kernel-sym 1 0 0 1 0 out) "alien_fb_grouped_gemm_bf16_f32_sm_80")
+    (let ((short (k/dirty 10 90)))
+      (gives (kernel-sym 0 1 1 0 0 short) -1  (kernel-sym 2 1 1 0 0 (k/buf 64)) -1  (kernel-sym 0 1 1 0 0 (cons 0 64)) -1)
+      (k/chk! "no name in a short block" (fx= (ffi-read-u8 short 0) 0))))
+
+  ;; Tensor maps. A width that is no multiple of the element is refused.
+  (def- check-maps () -> bool !ffi
+    (let ((l (qkv-maps)) (m (k/buf 128)))
+      (gives (pack-tma-qkv3d 1 128 16 4 512 512 m) 0)
+      (k/chk! "bf16 maps" (fields? l m (gq 0) 128 (sq 0) 128 (sq 1) 2048 (bk 2) 128 tdt 0 sqk 2 sv 0))
+      (gives (pack-tma-qkv3d 0 64 8 2 32 32 m) 0)
+      (k/chk! "fp8 maps" (fields? l m tdt 9 sv 3))
+      (gives (pack-tma-qkv3d 0 96 8 2 32 32 m) -1  (pack-tma-qkv3d 0 64 8 2 32 32 (cons 0 128)) -1))
+    (let* ((l (gemm-maps)) (m (k/buf (size-of l))))
+      (gives (pack-tma-ggemm 2 64 4 256 128 256 m) 0)
+      (k/chk! "product maps" (fields? l m sx 256 (sw 1) 65536 so 512 (bx 0) 64))
+      (gives (pack-tma-ggemm 3 64 4 256 128 256 m) -1  (pack-tma-ggemm 2 64 4 256 7 256 m) -1)))
+
+  ;; The rows of a table of (stream, value) that belong to stream 10 move behind the others.
+  (def- check-partition () -> bool !ffi
+    (let* ((table (k/i64s (list 10 1 20 2 10 3 30 4 10 5))) (stream (lambda ((i i64)) -> int (ffi-read-u64 table (fx* 16 i)))))
+      (gives (sid-partition table 5 16 10) 2)
+      (k/chk! "other streams first" (not (or (= (stream 0) 10) (= (stream 1) 10))))
+      (k/chk! "stream 10 last" (and (= (stream 2) 10) (= (stream 3) 10) (= (stream 4) 10)))
+      (gives (sid-partition (cons 0 16) 1 16 10) -1  (sid-partition table 0 16 10) 0)))
+
+  ;; Handles, limits and the null mask of both descriptors.
+  (def- check-descriptors ((desc int)) -> bool !ffi
+    (let ((handles (k/dirty 56 90)) (meta (k/dirty 64 90)))
+      (gives (ffi-op-spec 0 desc handles meta) 0)
+      (k/chk! "attention handles" (fields? (words) handles (at 0) 11 (at 6) 17))
+      (k/chk! "attention limits" (fields? (words) meta (at 0) 7 (at 1) 63 (at 2) 96 (at 5) 1 (at 7) 6))
+      (gives (ffi-op-spec 1 (cons desc 96) handles meta) 0)
+      (k/chk! "product limits" (fields? (words) meta (at 0) 6 (at 1) 39 (at 7) 3))
+      (gives (ffi-op-spec 2 desc handles meta) -1)
+      (k/chk! "no handles for an unknown operation" (fields? (words) meta (at 0) 0))))
+
+  ;; Sizes of the CPU attention's scratch. A length that wraps is refused.
+  (def- check-plan ((plan int)) -> bool !ffi
+    (gives (attn-cpu-plan 2 16 10 8 2 128 1 64 plan) 0)
+    (k/chk! "attention plan" (fields? (cpu-plan) plan causal 1 hstu 0 gqa 4 mqg 64 scratch 512 qs 1024 kvs 256))
+    (gives (attn-cpu-plan 0 0 0 8 2 128 0 0 plan) 1  (attn-cpu-plan 2 16 10 8 2 128 0 2305843009213693951 plan) -2))
+
+  ;; One query over one key of 64 channels: q = k = (1, 0, ...) and v = (2, 0, ...) give the output v and the
+  ;; log-sum-exp 1.
+  (def- check-attention ((desc int) (plan int)) -> bool !ffi
+    (let* ((config (k/zbuf 128)) (vector (lambda ((x i64)) -> int (let ((p (k/zbuf 128))) (ffi-write-u16 p 0 x) p)))
+           (out (k/zbuf 128)) (lse (k/zbuf 4)))
+      (gives (attn-cpu-plan 1 1 1 1 1 64 0 1 plan) 0  (attn-seq-prep desc plan 0 1 0 1 0 config) 1)
+      (gives (attn-seq-cpu config (vector (hex "3f80")) (vector (hex "3f80")) (vector (hex "4000")) out lse (k/zbuf 32)
+                           (k/zbuf 2048)) 0)
+      (k/chk! "attention output" (fx= (ffi-read-u16 out 0) (hex "4000")))
+      (k/chk! "log-sum-exp" (f64< (k/magnitude (f64- (ffi-read-f32 lse 0) 1.0)) 0.00001))))
+
+  ;; (1 2) times the rows (1 1) and (2 1) in BF16.
+  (def- check-product () -> bool !ffi
+    (let ((desc (record (product) groups 1 total-m 1 inner 2 n 2 scale (one) out-scale (one)))
+          (halves (lambda ((lo i64) (hi i64)) -> i64 (fx+ lo (fx* 65536 hi)))) (one16 (hex "3f80")) (two16 (hex "4000"))
+          (out (k/zbuf 4)))
+      (gives (grouped-gemm-cpu desc 0 (k/u32s (list (halves one16 two16)))
+                               (k/u32s (list (halves one16 one16) (halves two16 one16)))
+                               (k/i32s (list 0 1)) 0 0 out)
+             0)
+      (k/chk! "grouped product" (fx= (k/w32 out 0) (halves (hex "4040") (hex "4080"))))))
+
+  ;; What the C API does about graph captures, errors and offsets. A tagged device address passes unchanged.
+  (def- check-api () -> bool !ffi
+    (gives (ffi-capture-action 0 1 1 0) 0  (ffi-capture-action 1 -1 0 1) -1  (ffi-capture-action 1 1 1 1) -2
+           (ffi-capture-action 1 1 0 1) 1  (ffi-capture-action 1 0 0 0) -3
+           (ffi-err-class 0 6) 2  (ffi-err-class 1 4) 3  (ffi-err-class 1 11) 1  (ffi-err-class 2 5) 2  (ffi-err-class 3 14) 1
+           (ffi-err-class 4 1) -1
+           (ffi-sub-ptr 0 0 4096) 4096  (ffi-sub-ptr 0 8192 4096) 8192  (ffi-sub-ptr 5 0 4096) 0
+           (ffi-sub-ptr 0 (hex "b400000000010000") 4096) (signed (hex "b400000000010000"))))
+
+  ;; Every check of this file.
+  (def check-wgmma () -> bool !ffi
+    (k/scope
+      (let ((desc (record (attention) (handle 0) 11 (handle 1) 12 (handle 2) 13 (handle 3) 14 (handle 4) 15 (handle 5) 16
+                          (handle 6) 17
+                          b 1 total-q 1 total-k 1 max-q 1 h 1 h-kv 1 d 64 scale (one) out-scale (one)))
+            (plan (k/buf 56)))
+        (check-gates)
+        (check-names)
+        (check-maps)
+        (check-partition)
+        (check-plan plan)
+        (check-descriptors desc)
+        (check-attention desc plan)
+        (check-product)
+        (check-api)))))

@@ -1,0 +1,119 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/core/w51_pure_drivers/native_driver.aln -- builds one hosted Alien driver, links it with native objects and
+;;; runs it, natively and under Valgrind.
+;;; Usage: native_driver.aln DRIVER.aln --dir DIR --want LINE [--root LIBDIR]... [--link ARG]... [--arg ARG]...
+;;;                          [--leaf FILE.als[:IMPORT:WORDS,...]]... [--tool memcheck|helgrind]...
+;;; The driver's last output line must be LINE. Prints its [SKIP] lines and a [PASS] or [SKIP] line per tool. ALIEN_BIN
+;;; replaces build/alien.
+
+(import sh :as sh)
+(import str :as s)
+(import valgrind_support :as vgs)
+
+;; The driver, and the values of each repeated option in the order given.
+(struct Plan (driver str) (opts (map str (list str))))
+
+;; Reads the option pairs after the driver path.
+(def- parse ((av (list str)) (opts (map str (list str)))) -> (map str (list str))
+  (cond
+    ((null av) opts)
+    ((or (null (cdr av)) (not (member (car av) '("--dir" "--want" "--root" "--link" "--arg" "--leaf" "--tool"))))
+     (error (cat "native_driver: bad option " (car av))))
+    (t (parse (cddr av) (put opts (car av) (append (get-or opts (car av) nil) (list (cadr av))))))))
+
+;; All values of option k.
+(def- values-of ((p Plan) (k str)) -> (list str) (get-or (plan-opts p) k nil))
+
+;; The value of option k, which must be given exactly once.
+(def- value-of ((p Plan) (k str)) -> str
+  (let ((v (values-of p k))) (if (and v (null (cdr v))) (car v) (error (cat "native_driver: need one " k)))))
+
+;; Runs argv and returns its output. Any other status than 0 is an error.
+(def- must-run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The compilation target of this host, or nil when Alien objects are not native here.
+(def- host-target ((uname str)) -> (? str)
+  (cdr (or (assoc uname '(("Linux x86_64" . "x86-64-linux") ("Linux aarch64" . "aarch64-linux")
+                          ("Darwin arm64" . "aarch64-apple-darwin")))
+           '(nil))))
+
+;; Linker flags for the signature symbols that obj wants of the C functions it calls. Only Alien-S owners define them.
+(def- signature-flags ((lines (list str)) (darwin bool)) -> (list str)
+  (if (null lines) nil
+    (let ((sym (car (reverse (cons "" (s/split-ws (car lines)))))) (rest (signature-flags (cdr lines) darwin)))
+      (cond
+        ((not (s/contains sym "xa_leafsig_")) rest)
+        (darwin (cons (cat "-Wl,-U," sym) rest))
+        (t (cons (cat "-Wl,--defsym=" sym "=0") rest))))))
+
+;; Compiles the Typed Alien-S file of spec, with the machine code verified, and returns its object and linker flags.
+(def- build-leaf! ((alien str) (target str) (dir str) (spec str)) -> (list str) !exec
+  (let* ((c (string-find spec ":" 0)) (src (if (fx< c 0) spec (sub spec 0 c)))
+         (obj (sh/path-join dir (cat (sh/basename src) ".o"))))
+    (must-run! (cat "compile " src)
+      (append (list alien "--target" target "--allow-static-mut" "-O2" "--verify-ir" "--file" src "--out-obj" obj)
+              (if (fx< c 0) nil (list "--allow-extern-leaf" (sub spec (fx+ c 1) (len spec))))))
+    (cons obj (if (fx< c 0) nil
+                (signature-flags (s/split-lines (must-run! "nm" (list "nm" "-u" obj))) (s/contains target "darwin"))))))
+
+;; Objects and flags of all Typed Alien-S files.
+(def- build-leaves! ((alien str) (target str) (dir str) (specs (list str))) -> (list str) !exec
+  (if (null specs) nil
+    (append (build-leaf! alien target dir (car specs)) (build-leaves! alien target dir (cdr specs)))))
+
+;; Compiles and links the driver and returns the program.
+(def- build! ((p Plan) (target str)) -> str (!fs-ro !exec)
+  (let* ((alien (sh/getenv-or "ALIEN_BIN" "build/alien")) (dir (value-of p "--dir")) (src (plan-driver p))
+         (exe (sh/path-join dir (sh/basename (sub src 0 (fx- (len src) 4))))) (obj (cat exe ".o"))
+         (roots (root-flags (values-of p "--root"))))
+    (must-run! (cat "compile " src)
+      (append (list alien "--target" target "-O2" "--lib-dir" "lib") (append roots (list "--file" src "--out-obj" obj))))
+    (must-run! (cat "link " src)
+      (append (list (str (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))) "-rdynamic" obj)
+              (append (build-leaves! alien target dir (values-of p "--leaf"))
+                      (append (values-of p "--link") (list "-o" exe "-pthread" "-ldl" "-lm")))))
+    exe))
+
+;; A --lib-dir flag for each root.
+(def- root-flags ((roots (list str))) -> (list str)
+  (if (null roots) nil (cons "--lib-dir" (cons (car roots) (root-flags (cdr roots))))))
+
+;; Prints the [SKIP] lines of a driver.
+(def- relay-skips! ((lines (list str))) -> bool !io
+  (if (null lines) t
+    (progn (if (s/starts-with (car lines) "[SKIP]") (print (car lines)) nil) (relay-skips! (cdr lines)))))
+
+;; Fails unless r ended with status 0 and want as its last line.
+(def- expect! ((what str) (r (vec any)) (want str)) -> bool
+  (let ((lines (reverse (s/split-lines (s/trim (at r 1))))))
+    (if (and (fx= (at r 0) 0) lines (equal (car lines) want)) t
+      (error (cat what " failed (rc=" (str (at r 0)) "), want " want ": " (at r 1) (at r 2))))))
+
+;; Runs the program under each Valgrind tool: no error, no race and no block of any kind left.
+(def- check-tools! ((p Plan) (argv (list str)) (tools (list str))) -> bool (!io !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (cond
+      ((null tools) t)
+      ((null vg) (print (cat "[SKIP] " (sh/basename (car argv)) " " (car tools) ": valgrind not found"))
+       (check-tools! p argv (cdr tools)))
+      (t (let ((opts (append (list (cat "--tool=" (car tools)) "--quiet" "--error-exitcode=99")
+                             (if (equal (car tools) "memcheck")
+                               (list "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all") nil))))
+           (expect! (cat (car tools) " " (car argv))
+                    (sh/exec-cmd (vgs/valgrind-argv (str vg) (value-of p "--dir") (append opts argv)) "")
+                    (value-of p "--want"))
+           (print (cat "[PASS] " (sh/basename (car argv)) " " (car tools) ": 0 errors"))
+           (check-tools! p argv (cdr tools)))))))
+
+;; Builds and runs the driver of the command line. Refuses a host that has no native Alien target.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((av (cdr (sys-argv))) (p (make-plan (car av) (parse (cdr av) (map))))
+         (uname (s/trim (must-run! "uname" (list "uname" "-sm"))))
+         (target (or (host-target uname) (error (cat "native_driver: no native Alien objects on " uname))))
+         (argv (cons (build! p target) (values-of p "--arg"))) (r (sh/exec-cmd argv "")))
+    (expect! (car argv) r (value-of p "--want"))
+    (relay-skips! (s/split-lines (at r 1)))
+    (check-tools! p argv (values-of p "--tool"))
+    0))

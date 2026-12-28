@@ -1,0 +1,194 @@
+;;; The 24 leaves of rt_w10_paged_mla_leaves.aln: variants, workspaces, plans and launch blocks of paged attention, and the
+;;; checkpoint readers and requests of the DeepSeek path.
+
+(module w51_pure_drivers.paged_cases
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w51_pure_drivers.leaf_calls)
+  (export check-paged)
+
+  (leaves "w10_pm_"
+    (pa-variant-idx i i i) (pa-kernel-name i i i b) (pa-ws-find b i i i i) (pa-classify-verb b) (pa-make-plan i i i i i i i i b)
+    (pa-write-plan b i i i i b) (pa-decode-plan b b b) (pa-rope-plan b b b) (pa-ptx-slice b i) (pa-decode-var-idx i i i i)
+    (pa-ensure-gate i i i) (pa-ws-action b i i i i i i i b) (pa-bind-decode b i i) (pa-dispatch-spec i i b) (pa-fmt-plan b b)
+    (ds-mul3 i i i b) (ds-fits i i i i i) (ds-parse-i32-range b i i b) (ds-load-window-plan b b) (ds-fmt-ct-name b i b)
+    (ds-ct-validate b) (ds-fmt-expert-base i i i b) (ds-moe-slice-plan b b) (ds-classify-verb b i))
+
+  ;; Block counts and workspace of a decode.
+  (def- plan () -> Layout (layout '((4 groups) (4 per-block) (4 clusters) (4 block) (4 pages) (4 pad) (8 workspace) (8 threads))))
+  ;; What a cache write covers.
+  (def- write-plan () -> Layout (layout '((8 count) (8 per-row) (8 slots) (8 gx))))
+  ;; A checked decode.
+  (def- decode-plan () -> Layout
+    (layout '((8 groups) (8 per-block) (8 clusters) (8 block) (8 pages) (8 blocks) (8 bf16) (8 threads) (8 gy) (8 workspace)
+              (8 mask) (8 lens))))
+  ;; A checked rotary write.
+  (def- rope-plan () -> Layout (layout '((8 slots) (8 pages) (8 flags) (8 gx) (8 threads))))
+  ;; Up to two launches, each a grid, an argument count and 18 arguments. Step 1 begins 168 bytes after step 0.
+  (def- launches () -> Layout
+    (layout '((8 steps) (8 bf16) (8 clusters) (8 workspace) (8 mask) (8 lens)
+              (4 gx) (4 gy) (4 gz) (4 bx) (4 argc) (4 pad) (8 args 18) (4 gx1) (4 gy1) (4 gz1) (4 bx1) (4 argc1) (4 pad1)
+              (8 args1 18))))
+  ;; A window of a checkpoint, and a slice of an expert's weights.
+  (def- window () -> Layout (layout '((8 bytes) (8 offset) (8 temp) (8 cols) (8 copies))))
+  ;; The slice.
+  (def- slice-plan () -> Layout
+    (layout '((8 offset) (8 pitch) (8 cols) (8 lines) (8 chunk) (8 so) (8 sp) (8 sc) (8 sl) (8 sd) (8 sn) (8 pw))))
+
+  ;; Bits of the attention scale of the plans.
+  (def- scale () -> i64 (f32-bits 0.0883883))
+  ;; A tag for the top byte of a device address.
+  (def- tag () -> int (hex "b400000000000000"))
+
+  ;; Variants, kernel names, requests and gates.
+  (def- check-names () -> bool !ffi
+    (gives (pa-variant-idx 1 128 8) 15  (pa-variant-idx 0 64 4) 2
+           (pa-decode-var-idx 0 128 8 0) -1  (pa-decode-var-idx 1 128 8 1) 15  (pa-decode-var-idx 0 64 4 0) 2)
+    (writes (out 64)
+      (pa-kernel-name 1 128 8 out) "alien_paged_attn_decode_bf16_mma_d128"
+      (pa-kernel-name 0 64 4 out) "alien_paged_attn_decode_f32_d64_g4")
+    (let ((short (k/dirty 8 90)))
+      (gives (pa-kernel-name 0 64 4 short) -1)
+      (k/chk! "no name in a short block" (fx= (ffi-read-u8 short 0) 0)))
+    (gives (pa-classify-verb "ROPE_PAGED_KV_WRITE") 1  (pa-classify-verb "PAGED_KV_WRITE") 2
+           (pa-classify-verb "PAGED_ATTN_DECODE") 3
+           (pa-classify-verb "PAGED_ATTN_PLAN") 4  (pa-classify-verb "NO") 0
+           (pa-dispatch-spec 4 9 "bf16") 148740  (pa-dispatch-spec 4 9 "bad") -1
+           (pa-ensure-gate 0 9 0) 2  (pa-ensure-gate 0 0 0) -1  (pa-ensure-gate 0 13 0) -2  (pa-ensure-gate 1 12 15) 2
+           (pa-ensure-gate 1 12 16) -4))
+
+  ;; The header of a PTX text ends after its third line. Packed images and missing ones have none.
+  (def- check-ptx () -> bool !ffi
+    (gives (pa-ptx-slice "L1\nL2\nL3\n\nbody" 0) 10  (pa-ptx-slice "L1\nL2\nL3\n\nbody" 1) 0
+           (pa-ptx-slice (k/u32s (list 5917823)) 1) -1  (pa-ptx-slice (cons 0 4) 1) -1))
+
+  ;; Workspaces of three streams as (stream, address, bytes): which one fits, and what to do when none does.
+  (def- check-workspaces () -> bool !ffi
+    (let* ((table (k/i64s (list 11 256 512 22 512 4096 11 0 8192))) (at (lambda () -> int (k/i64s (list -9)))) (a (at)) (b (at)))
+      (gives (pa-ws-find table 3 0 22 2048) 1  (pa-ws-find table 3 0 11 0) 0  (pa-ws-find table 3 1 11 0) 2
+             (pa-ws-find table 3 1 11 1) -1
+             (pa-ws-action table 3 3 0 0 8 22 2048 a) 1  (pa-ws-action table 3 3 0 0 8 22 8192 b) 3
+             (pa-ws-action table 3 3 1 2 8 22 2048 (at)) 2  (pa-ws-action table 3 3 3 0 8 99 2048 (at)) -2)
+      (k/chk! "workspace of the stream" (and (= (ffi-read-u64 a 0) 1) (= (ffi-read-u64 b 0) 1)))))
+
+  ;; A plan and its text, also when the text replaces the plan.
+  (def- check-plan () -> bool !ffi
+    (let ((p (k/buf 40)) (text "8 1 8 8 133120 64"))
+      (gives (pa-make-plan 1 2 16 4 128 64 108 0 p) 0)
+      (k/chk! "plan" (fields? (plan) p groups 4 per-block 8 clusters 1 block 8 pages 8 workspace 133120 threads 64))
+      (writes (out 64) (pa-fmt-plan p out) text)
+      (gives (pa-fmt-plan p p) (len text))
+      (k/chk! "text over its plan" (equal (k/cstr-at p 40) text))
+      (gives (pa-make-plan 1 2 15 4 128 64 108 0 (k/buf 40)) -1)))
+
+  ;; Tensors of a cache write as (type, count, address): new keys and values, both pools and the slot map.
+  (def- write-tensors ((base int) (first int)) -> int !ffi
+    (k/i64s (list 8 2048 (+ base first) 8 2048 (+ base (hex "220020000")) 8 32768 (+ base (hex "330030000"))
+                  8 32768 (+ base (hex "440050000")) 2 4 (+ base (hex "550070000")))))
+  ;; A write passes its addresses on, tagged or not. Keys that overlap their pool are refused.
+  (def- check-writes ((base int)) -> bool !ffi
+    (let ((ts (write-tensors base (hex "110010000"))) (w (k/buf 32)) (e (k/buf (size-of (launches)))))
+      (gives (pa-write-plan ts 4 128 16 108 w) 0  (pa-write-plan ts 4 128 16 108 e) 0)
+      (k/chk! "cache write" (fields? (write-plan) w count 4 slots 64))
+      (k/chk! "cache write arguments" (fields? (launches) e (args 0) (+ base (hex "110010000")) (args 4)
+                                               (+ base (hex "550070000"))))
+      (gives (pa-write-plan (write-tensors base (hex "330030000")) 4 128 16 108 (k/buf 32)) -4)))
+
+  ;; Tensors of a decode, where lens counts block table entries.
+  (def- decode-tensors ((lens i64)) -> int !ffi
+    (k/i64s (list 8 4096 65536 8 4096 131072 8 32768 196608 8 32768 327680 2 lens 458752 2 2 524288)))
+  ;; Dimensions of a decode with so many blocks per row.
+  (def- decode-dims ((blocks i64) (scale i64)) -> int !ffi (k/i64s (list 2 16 4 128 16 blocks 0 108 scale)))
+
+  ;; A decode that fits one launch, one that takes two, and the workspace they are bound to. The address may not wrap and
+  ;; the scale must be finite.
+  (def- check-decodes () -> bool !ffi
+    (let ((d (k/buf 96)) (e (k/buf (size-of (launches)))) (l (launches)) (eighth (f32-bits 0.125)))
+      (gives (pa-decode-plan (decode-tensors 8) (decode-dims 4 (scale)) d) 0)
+      (k/chk! "decode" (fields? (decode-plan) d groups 4 threads 64))
+      (gives (pa-decode-plan (decode-tensors 8) (decode-dims 4 (hex "7fc00000")) d) -2
+             (pa-decode-plan (decode-tensors 128) (decode-dims 64 (scale)) e) 0)
+      (k/chk! "decode in two steps" (fields? l e steps 2 argc 18 argc1 10))
+      (k/each (at (list (hex "a000900000") (+ (tag) (hex "a000900000"))))
+        (gives (pa-bind-decode e at eighth) 0)
+        (k/chk! "both steps bound" (fields? l e (args 6) at (args1 1) at)))
+      (gives (pa-bind-decode e -16 eighth) -1
+             (pa-bind-decode e 9437184 (hex "7f800000")) -2  (pa-bind-decode e 9437184 (hex "ff800000")) -2
+             (pa-bind-decode e 9437184 (hex "7fc00000")) -2  (pa-bind-decode e 9437184 (hex "ffc00000")) -2
+             (pa-bind-decode e 9437184 (hex "7f7fffff")) 0)))
+
+  ;; A rotary write, and dimensions whose products wrap.
+  (def- check-rope () -> bool !ffi
+    (let ((r (k/buf 40)) (wide 4611686018427387904)
+          (ts (k/i64s (list 8 4096 65536 8 2048 131072 8 16384 196608 8 16384 327680 0 1024 458752 0 1024 524288 2 2 589824 2 2
+                            655360))))
+      (gives (pa-rope-plan ts (k/i64s (list 2 8 4 128 2048 16 1)) r) 0)
+      (k/chk! "rotary write" (fields? (rope-plan) r gx 24 flags 3 threads 64))
+      (gives (pa-rope-plan ts (k/i64s (list wide 1 1 2 6 1 0)) r) -1  (pa-rope-plan ts (k/i64s (list 3 1 1 2 wide 1 0)) r) -1)))
+
+  ;; Checked products, spans and numbers of the checkpoint readers, and a window of a file.
+  (def- check-readers () -> bool !ffi
+    (let ((n (k/i64s (list 0))) (w (k/buf 40)))
+      (gives (ds-mul3 10 20 30 n) 0)
+      (k/chk! "product" (= (ffi-read-u64 n 0) 6000))
+      (gives (ds-mul3 1099511627776 1073741824 2 n) -1
+             (ds-fits 0 128 4096 0 64) 1  (ds-fits 0 128 4100 0 64) 0  (ds-fits 8 128 4096 0 64) 0
+             (ds-fits 0 128 (+ (tag) 4096) 0 64) 1
+             (ds-parse-i32-range "-42" -100 100 n) 1)
+      (k/chk! "number" (= (ffi-read-u64 n 0) (u64 -42)))
+      (gives (ds-parse-i32-range "2147483648" -2147483648 2147483647 n) 0
+             (ds-load-window-plan (k/i64s (list 2 8 0 0 0 2 4 16 32 64 1024)) w) 0)
+      (k/chk! "window" (fields? (window) w bytes 512 offset 256 copies 1))))
+
+  ;; Tensor names. A length that wraps gives an empty name.
+  (def- check-tensor-names () -> bool !ffi
+    (writes (out 64)
+      (ds-fmt-ct-name "foo" 0 out) "foo.weight_packed"
+      (ds-fmt-ct-name "foo" 1 out) "foo.weight_scale"
+      (ds-fmt-ct-name "foo" 2 out) "foo.weight_shape"
+      (ds-fmt-expert-base 3 17 0 out) "model.layers.3.mlp.experts.17.gate_proj"
+      (ds-fmt-expert-base 3 17 1 out) "model.layers.3.mlp.experts.17.up_proj"
+      (ds-fmt-expert-base 3 17 2 out) "model.layers.3.mlp.experts.17.down_proj")
+    (let ((out (k/dirty 64 90)))
+      (gives (ds-fmt-ct-name (cons (k/bytes-of "foo") (- (k/imax) 10)) 0 out) -1)
+      (k/chk! "no name" (fx= (ffi-read-u8 out 0) 0)))
+    (gives (ds-ct-validate (k/i64s (list 128 256 2 2 128 32 0 0 2 128 2 4 1 2))) 0
+           (ds-ct-validate (k/i64s (list 128 256 2 2 128 31 0 0 2 128 2 4 1 2))) -1))
+
+  ;; The slice of a rank along either axis. Shards past the end, sizes that wrap and a base near the end of the address
+  ;; space are refused.
+  (def- check-slices () -> bool !ffi
+    (let ((p (k/buf 96)) (high (- (k/u64max) 16)))
+      (gives (ds-moe-slice-plan (k/i64s (list 0 1 128 128 256 512 2 4096 8192)) p) 0)
+      (k/chk! "slice of rows" (fields? (slice-plan) p pitch 256 offset 36864))
+      (gives (ds-moe-slice-plan (k/i64s (list 1 1 128 128 256 512 2 4096 8192)) p) 0)
+      (k/chk! "slice of columns" (fields? (slice-plan) p cols 64 lines 64))
+      (gives (ds-moe-slice-plan (k/i64s (list 0 0 128 128 128 128 2 4096 8192)) p) -1
+             (ds-moe-slice-plan (k/i64s (list 0 0 2147483648 0 2147483648 128 2 4096 8192)) p) -1
+             (ds-moe-slice-plan (k/i64s (list 0 0 128 0 256 128 2 high 8192)) p) -1
+             (ds-moe-slice-plan (k/i64s (list 1 0 128 0 256 128 2 high 8192)) p) -1)))
+
+  ;; Requests of the DeepSeek path with their argument counts.
+  (def- check-verbs () -> bool !ffi
+    (gives (ds-classify-verb "DS_PREPARE" 3) 1  (ds-classify-verb "DS_YARN_TABLE" 15) 2  (ds-classify-verb "DS_MLA_PREP" 16) 3
+           (ds-classify-verb "DS_MLA_ATTN" 22) 4  (ds-classify-verb "DS_ROUTE" 14) 5  (ds-classify-verb "DS_ARGMAX_PART" 9) 6
+           (ds-classify-verb "DS_ARGMAX_FINAL" 7) 7  (ds-classify-verb "DS_W4_UNPACK_F32" 8) 8
+           (ds-classify-verb "DS_LOAD_WINDOW" 7) 9
+           (ds-classify-verb "DS_LOAD_MOE_W4" 15) 10  (ds-classify-verb "DS_ADD_RMSNORM" 11) 11
+           (ds-classify-verb "DS_MOE_GU_W4" 13) 12
+           (ds-classify-verb "DS_UNKNOWN" 3) -1  (ds-classify-verb "DS_ROUTE" 4) -111  (ds-classify-verb "OTHER" 3) 0))
+
+  ;; Every check of this file.
+  (def check-paged () -> bool !ffi
+    (k/scope
+      (check-names)
+      (check-ptx)
+      (check-workspaces)
+      (check-plan)
+      (check-writes 0)
+      (check-writes (tag))
+      (check-decodes)
+      (check-rope)
+      (check-readers)
+      (check-tensor-names)
+      (check-slices)
+      (check-verbs))))

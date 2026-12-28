@@ -1,0 +1,38 @@
+;;; Checks rt_flash_record_delta and rt_flash_delta_matches of ext/ml/rt_cuda_flash_attn.h: a gradient remembers the layout,
+;;; shape and tensors of the call that made it. Links the C bridge that m18_w10_hopper_flash_fs_test.aln writes.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w51_pure_drivers.leaf_calls)
+(import w51_pure_drivers.flash_cases :only (flash-shape))
+
+(extern-c c-offset "flash_delta_offset" ((i i32)) -> u64)
+(extern-c c-record "flash_delta_record" ((d c-ptr)) -> void)
+(extern-c c-matches "flash_delta_matches" ((d c-ptr)) -> i32)
+
+;; Address of part i of the block d: 1 is the pointer of the gradient, 2 its state byte, 3 and 4 the
+;; pointers of the output and its gradient, and 5 the shape.
+(def- part ((d int) (i i64)) -> int !ffi (+ d (c-offset i)))
+
+;; Records a call whose tensors are at base and the two pages after it, first in BSHD and then in BHSD. Another output
+;; tensor must not match.
+(def- check-delta ((base int)) -> bool !ffi
+  (k/scope
+    (let* ((d (k/zbuf (k/low32 (c-offset 0)))) (shape (part d 5)))
+      (ffi-write-ptr (part d 1) 0 (+ base 8192))
+      (ffi-write-ptr (part d 3) 0 base)
+      (ffi-write-ptr (part d 4) 0 (+ base 4096))
+      (fill! (flash-shape) shape b 2 hq 16 hkv 4 sq 128 sk 128 d 128 causal 1 scale (f32-bits 0.125))
+      (k/each (bshd (list 1 0))
+        (fill! (flash-shape) shape bshd bshd)
+        (c-record d)
+        (k/chk! "layout remembered" (= (ffi-read-u8 (part d 2) 0) (+ 1 bshd)))
+        (k/chk! "same call matches" (not (fx= (c-matches d) 0))))
+      (ffi-write-ptr (part d 3) 0 (+ base 12288))
+      (k/chk! "another output does not match" (fx= (c-matches d) 0)))))
+
+;; Checks addresses that would fit a host, and tagged ones.
+(def main () -> i64 (!io !ffi)
+  (check-delta 4096)
+  (check-delta (hex "b400000000010000"))
+  (print "FlashAttention gradient record: all checks passed")
+  0)
