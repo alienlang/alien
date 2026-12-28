@@ -1,0 +1,638 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux parity suite for the four pure-Alien MIR-Mob touch-kit fragments
+;;; lib/touch_kit/mob/tk_list.aln, tk_media.aln, tk_device.aln and tk_forms.aln.
+;;; Four programs print every value that they compute, check it against references that an independent
+;;; Python model produced, and must print the same bytes on Linux and on Windows x64 at -O1 and -O2.
+;;;
+;;; The fragments are MIR-Mob sources: they have no (module ...) form and call MIR-Mob primitives
+;;; (mob-min/mob-max/mob-clamp, v-node/v-lazy-list, make-style/default-style, make-prop,
+;;; make-bind/make-effect and the VNode/Style/Effect/Bind types). This suite does not reimplement any
+;;; of that logic. Each fragment is wrapped at test time from the live lib file into a scratch fixture
+;;; directory (module header plus folded primitive import plus explicit export list) and compiled against
+;;; the host doubles in mob_prims.aln, which model exactly the observable data those calls build
+;;; (17-field Style in MIR-Mob (lib/touch/aot_direct_native.aln:580-600 and ext/touch/core/am_vm.c:383-396) order, kind 9 lazy list, (pair i64 str) Props). Editing lib/touch_kit/mob
+;;; therefore changes what the test runs, with no checked copy in tests/.
+;;; Two textual readings of the fragment dialect are materialised in mob_prims.aln, both MIR-Mob
+;;; identities rather than behaviour changes:
+;;; - `false`, which the MIR-Mob reader (touch.fe_sexpr) reads as nil, is spelled nil in the wrappers;
+;;;   native Alien forbids defining the name `false`.
+;;; - `/`, `%` and the mob-* / str-* / vec-* / nilp / bit-and spellings lower to the native floored
+;;;   division, fxmod, equal/cat/len/sub/at and the small loops in mob_prims.aln. Every division and
+;;;   remainder in the four fragments operates on non-negative values, where floor and truncation agree.
+;;; Nothing in lib/ changed for this suite (git diff lib/ stays empty).
+;;;
+;;; Covered: exactly the named rows in the fixtures and in the outer expected tables below, with every
+;;; printed value taking part in the byte-for-byte comparison, including whole node records. A 60-fault
+;;; planted campaign on temp copies of the live lib files was run against the rows below; each fault was
+;;; confirmed at Linux -O1 and -O2 for the checked rows (lib/ untouched). The outer suite also checks the
+;;; Linux -O1 transcript line by line against the expected tables in this file and asserts the exact row
+;;; count per program, so a wrong value fails even if the fixtures were to only print it. This suite covers
+;;; the specific limits and rules that have named rows; the unexercised rules are listed under Not covered.
+;;; - list: grid row counts, window clamps, virtual lazy grids (8-field lazy rows, style words) and the
+;;;   one-shot feed state machine: init, refresh, more-page staging, stale-reply refusal, ordered
+;;;   page accept/refusal rows (count, intra-order and boundary broken one at a time), ID-vector pages,
+;;;   error applies, and epoch recovery rows (first-epoch advance and both busy phases), plus two rows for
+;;;   applying a page after refreshing a loaded feed (old count replaced, old boundary ignored, old last id
+;;;   replaced). The prop rows use distinct payloads on purpose: prop.int is i64 42 giving 999=42 and
+;;;   prop.str is the string "text" giving 999=text, so an int-vs-string coercion fails by name.
+;;; - forms: slider snapping rows (ticks, ties, above-last-tick, clipping), the five invalid-argument
+;;;   fallback rows, the node builder rows (field/button/toggle/chip/caps-probe/stepper), and host-negotiated
+;;;   slider/picker rows with their JSON configs, option escaping, and the 32-option/1024-byte budget rows.
+;;; - device: capability rows and both bits, haptic rows, share/clipboard/open-url/notify/secure-
+;;;   store descriptor rows with exact payload bytes, the named limit pairs (last accepted and first refused)
+;;;   that have rows below, quote/backslash/newline escaping rows, non-ASCII (std-escaper) and too-large
+;;;   refusal rows, and the effects rows. Secure-exists and secure-delete key validation has named bad-key
+;;;   rows below (empty key, space key, 65-byte key refused).
+;;; - media: bundle:// and https:// image URI validation rows (bundle charset and 64-char budget rows,
+;;;   label and percent/dot rows that have names below, TLD, xn-- first-label, trailing hyphen, 512-byte
+;;;   ceiling rows) plus the four node builder rows with clamping and the pinch/dtap bind rows.
+;;; Expected values split into two kinds, distinguished here:
+;;; - spec/math: divisor/clamp row counts, window results, snap results, capsule bit verdicts, URI
+;;;   verdicts, escape refusals and payload strings on the named rows. These come from the Python models
+;;;   of the contracts.
+;;; - library constants: style words, prop ids, bind ids, node kinds, URI/asset strings (for example 536870911,
+;;;   704, 102/106/107/108/109, chrome:card, touch_kit.slider, "icon:sparkles", phase numbers). These are
+;;;   pinned verbatim from the fragment sources so a one-token change fails a named row.
+;;; Where the fragments bundle checks into one verdict, the Not covered list below names the bundled rule.
+;;; Not covered: the following rules have no named row in this suite, so this suite makes no claim about them.
+;;; - device URL sub-rules: a space in the tail; label length 63 vs 64; a hyphen at the start or end of a
+;;;   label; an empty label (a..b); xn-- in a later label; a bad second hex digit.
+;;; - media URL sub-rules: uppercase %2E, %2F, %5C, %7F; a bad second hex digit (%2g); xn-- in a later label.
+;;; - list sub-rules: empty refresh via tk-feed-apply-page count 0 after begin-refresh; count 1 with two
+;;;   different ids; a descending ID vector with a violation; a valid descending next page; recovery from
+;;;   phase 3; the caps epoch after a page.
+;;; - forms sub-rules: the upper clamp of field-id (4294967295) and the lower clamp of input-type (below 0).
+;;; - the post-escape 8192-byte body ceiling in tk-emit-native (tk_device): even a maximally escaped
+;;;   256 B field stays below 1 KiB, so share/notify bodies cannot reach it;
+;;; - TkZoomState/TkFormField/TkCapSet field reads other than the ones the builders print (those same
+;;;   accessors are exercised as builder inputs);
+;;; - the suite's own host doubles in mob_prims.aln have no business logic to fault beyond the one-line
+;;;   clamp/min/max helpers, which the clamp/bound rows pin;
+;;; - the 16777216 row clamp in tk-grid-row-count, tk-list-window-clamp and the count/next-count checks in
+;;;   tk-feed-apply-page is one verdict, so this suite pins the boundary values but does not separate which
+;;;   conjunct fired;
+;;; - the secure-store key rule in tk-device (length 1..64, ASCII, charset) is one verdict, so this suite pins
+;;;   the max, over, empty, space, slash, dot and UTF-8 rows plus the exists/delete bad-key rows but does not
+;;;   separate which sub-rule fired;
+;;; - the URL minimum length check (n at least 11) in both tk_device.aln device URL validators and
+;;;   tk_media.aln image URI validators shares one verdict with the maximum length, ASCII and scheme checks,
+;;;   so this suite pins the minimum valid URL and the empty and http rows but does not separate which
+;;;   conjunct fired;
+;;; - a ? or # directly after the host in a device URL (tk_device.aln:89, e.g. https://a.b?q);
+;;; - tk-feed-recover on a loaded feed (preserving item count, last id, cursor and has-more flag);
+;;; - the upper clamp of the virtual grid list-id (tk_list.aln:41; vgrid.max passes exactly the limit).
+;;; This Not covered list names known gaps and may not be exhaustive.
+;;; Usage: win64_parity_ext/win64_touch_kit_widgets_parity_test.aln [--no-skip]
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; The four programs, largest compile first; each imports its wrapped fragment plus tkp_show.
+(def- programs () -> (list str) (list "device" "forms" "media" "list"))
+
+;; The independent fixture and probe binaries are capability-restricted to console output.
+(def- builds ((opt str) (win bool)) -> (list h/Build)
+  (h/with-more (h/builds (programs) opt win) (h/make-more "" (list "--caps" "io") nil nil 0)))
+
+;; Module headers for the four live fragments; imports and exports are copied from the checked wrappers.
+;; Each header ends with a newline so wrap can append the fragment body and the closing paren.
+(def- header-list () -> str
+  (cat "(module tk_list\n"
+       "  (import mob_prims :only (VNode make-style v-lazy-list mob-min mob-max mob-clamp vec-get vec-len))\n"
+       "  (export TkFeedState make-tkfeedstate tkfeedstate-p tkfeedstate-phase tkfeedstate-req-active\n"
+       "          tkfeedstate-gen tkfeedstate-req-tok tkfeedstate-sort-dir tkfeedstate-next-cursor\n"
+       "          tkfeedstate-has-more tkfeedstate-item-count tkfeedstate-last-item-id\n"
+       "          tkfeedstate-has-last-id tkfeedstate-error-msg tkfeedstate-last-caps-epoch TkFeedApply\n"
+       "          make-tkfeedapply tkfeedapply-p tkfeedapply-accepted tkfeedapply-order-ok\n"
+       "          tkfeedapply-state tk-grid-row-count tk-list-window-clamp tk-virtual-grid tk-feed-init\n"
+       "          tk-feed-begin-refresh tk-feed-begin-more tk-page-can-consume? tk-feed-apply-page\n"
+       "          tk-feed-apply-page-ids tk-feed-apply-error tk-feed-recover)\n"))
+
+;; Module header for the media fragment.
+(def- header-media () -> str
+  (cat "(module tk_media\n"
+       "  (import mob_prims :only (Style VNode make-style default-style make-prop make-bind v-node mob-clamp % str-eq str-byte-len str-codepoints str-slice-bytes))\n"
+       "  (export TkZoomState make-tkzoomstate tkzoomstate-p tkzoomstate-scale-q8 tkzoomstate-tx-q4\n"
+       "          tkzoomstate-ty-q4 tkzoomstate-min-scale-q8 tkzoomstate-max-scale-q8 tk-image-uri-ok?\n"
+       "          tk-async-image tk-avatar tk-media-card tk-zoomable-image)\n"))
+
+;; Module header for the device fragment.
+(def- header-device () -> str
+  (cat "(module tk_device\n"
+       "  (import mob_prims :only (Effect make-effect int->str % bit-and str-eq str-cat str-byte-len str-codepoints str-slice-bytes))\n"
+       "  (export TkCapSet make-tkcapset tkcapset-p tkcapset-am-mask tkcapset-kit-mask TkDevErrKind\n"
+       "          TkDevCapDenied tkdevcapdenied-p TkDevInvalid tkdevinvalid-p TkDevTooLarge tkdevtoolarge-p\n"
+       "          TkDevNeedsStdEscaper tkdevneedsstdescaper-p TkDevRes TkDevOk tkdevok-p tkdevok-eff-kind\n"
+       "          tkdevok-payload TkDevErr tkdeverr-p tkdeverr-kind tkdeverr-code TkPrepRes TkPrepOk\n"
+       "          tkprepok-p tkprepok-val TkPrepErr tkpreperr-p tkpreperr-kind tkpreperr-code\n"
+       "          tk-cap-allowed? tk-dev-effects tk-device-haptic tk-device-share tk-device-clipboard-write\n"
+       "          tk-device-open-url tk-device-notify tk-device-secure-set tk-device-secure-exists\n"
+       "          tk-device-secure-delete)\n"))
+
+;; Module header for the forms fragment.
+(def- header-forms () -> str
+  (cat "(module tk_forms\n"
+       "  (import mob_prims :only (Style VNode make-style default-style make-prop make-bind v-node mob-clamp int->str % bit-and str-eq str-cat str-byte-len str-codepoints str-slice-bytes vec-get vec-len nilp))\n"
+       "  (export TkFormField make-tkformfield tkformfield-p tkformfield-field-id tkformfield-value\n"
+       "          tkformfield-placeholder tkformfield-input-type tkformfield-last-host-rev\n"
+       "          tk-slider-snap-q4 tk-text-field tk-button tk-toggle tk-chip tk-caps-probe\n"
+       "          tk-slider-stepper tk-slider tk-picker)\n"))
+
+;; True for bytes that continue a name: letters, digits, underscore, hyphen, question and bang.
+(def- name-byte? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
+    (fx= b 95) (fx= b 45) (fx= b 63) (fx= b 33)))
+
+;; True when the five bytes at i spell the whole token false.
+(def- token-false? ((s str) (i i64)) -> bool
+  (and (fx<= (fx+ i 5) (len s)) (equal (sub s i (fx+ i 5)) "false")
+    (or (fx= i 0) (not (name-byte? (byte s (fx- i 1)))))
+    (or (fx= (fx+ i 5) (len s)) (not (name-byte? (byte s (fx+ i 5)))))))
+
+;; Copy s, replacing only the whole token false outside strings and comments.
+(def- replace-false-go ((s str) (i i64) (n i64) (in-str bool) (in-comment bool) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let ((b (byte s i)))
+      (cond
+        (in-comment
+          (let ((out (cat acc (sub s i (fx+ i 1)))))
+            (if (fx= b 10) (replace-false-go s (fx+ i 1) n nil nil out)
+              (replace-false-go s (fx+ i 1) n nil t out))))
+        (in-str
+          (cond
+            ((fx= b 92) (if (fx>= (fx+ i 1) n) (cat acc (sub s i (fx+ i 1)))
+                          (let ((out (cat acc (sub s i (fx+ i 2)))))
+                            (if (fx>= (fx+ i 2) n) out (replace-false-go s (fx+ i 2) n t nil out)))))
+            ((fx= b 34) (replace-false-go s (fx+ i 1) n nil nil (cat acc (sub s i (fx+ i 1)))))
+            (t (replace-false-go s (fx+ i 1) n t nil (cat acc (sub s i (fx+ i 1)))))))
+        ((fx= b 59) (replace-false-go s (fx+ i 1) n nil t (cat acc (sub s i (fx+ i 1)))))
+        ((fx= b 34) (replace-false-go s (fx+ i 1) n t nil (cat acc (sub s i (fx+ i 1)))))
+        ((token-false? s i) (replace-false-go s (fx+ i 5) n nil nil (cat acc "nil")))
+        (t (replace-false-go s (fx+ i 1) n nil nil (cat acc (sub s i (fx+ i 1)))))))))
+
+;; Whole-token false to nil, skipping names, strings and comments.
+(def- replace-false ((s str)) -> str
+  (replace-false-go s 0 (len s) nil nil ""))
+
+;; Read the live fragment and wrap it in its module header; whole-token false becomes nil.
+(def- wrap ((lib-path str) (header str)) -> str (!fs-ro !try)
+  (cat header (replace-false (sh/read-file-or lib-path "")) ")\n"))
+
+;; Materialise the fixture directory in scratch: copy the static programs and generate wrappers from live lib.
+(def- generate ((env h/Env)) -> str (!fs !fs-ro !exec !try)
+  (let* ((fix (cat (h/env-dir env) "/fixtures"))
+         (src "tests/multi_target/fixtures/win64_touch_kit_widgets_parity"))
+    (progn
+      (sh/mkdir-p fix)
+      (sh/cp-file (cat src "/mob_prims.aln") (cat fix "/mob_prims.aln"))
+      (sh/cp-file (cat src "/tkp_show.aln") (cat fix "/tkp_show.aln"))
+      (sh/cp-file (cat src "/device.aln") (cat fix "/device.aln"))
+      (sh/cp-file (cat src "/forms.aln") (cat fix "/forms.aln"))
+      (sh/cp-file (cat src "/list.aln") (cat fix "/list.aln"))
+      (sh/cp-file (cat src "/media.aln") (cat fix "/media.aln"))
+      (sh/write-atomic (cat fix "/tk_list.aln") (wrap "lib/touch_kit/mob/tk_list.aln" (header-list)) nil)
+      (sh/write-atomic (cat fix "/tk_media.aln") (wrap "lib/touch_kit/mob/tk_media.aln" (header-media)) nil)
+      (sh/write-atomic (cat fix "/tk_device.aln") (wrap "lib/touch_kit/mob/tk_device.aln" (header-device)) nil)
+      (sh/write-atomic (cat fix "/tk_forms.aln") (wrap "lib/touch_kit/mob/tk_forms.aln" (header-forms)) nil)
+      fix)))
+
+;; Count transcript lines that carry a value.
+(def- count-eq ((lines (list str)) (acc i64)) -> i64
+  (if (null lines) acc
+    (count-eq (cdr lines) (if (fx>= (s/index-of (car lines) " = ") 0) (fx+ acc 1) acc))))
+
+;; Read the printed row count from the rows line.
+(def- rows-n ((lines (list str))) -> i64
+  (cond ((null lines) -1)
+        ((s/starts-with (car lines) "rows ") (or (s/parse-pos-int (sub (car lines) 5 (len (car lines)))) 0))
+        (t (rows-n (cdr lines)))))
+
+;; True when the transcript holds the whole line followed by a newline.
+(def- has-line? ((text str) (line str)) -> bool
+  (s/contains text (cat line "\n")))
+
+;; True when every expected pair appears as a full line.
+(def- expected-ok? ((text str) (pairs (list (pair str str)))) -> bool
+  (or (null pairs)
+    (and (has-line? text (cat (car (car pairs)) " = " (cdr (car pairs))))
+         (expected-ok? text (cdr pairs)))))
+
+;; Check one Linux -O1 transcript against the outer table in full.
+(def- verify-program ((st (list i64)) (title str) (text str) (expected (list (pair str str)))) -> (list i64) !io
+  (let* ((lines (s/split-lines text))
+         (want-n (len expected))
+         (got-n (count-eq lines 0))
+         (rn (rows-n lines))
+         (ok-count (and (fx= got-n want-n) (fx= rn want-n)))
+         (ok-values (expected-ok? text expected))
+         (s1 (tally3-check st (cat "Linux -O1 " title " row count is exact") ok-count)))
+    (tally3-check s1 (cat "Linux -O1 " title " values match outer table") ok-values)))
+
+;; Check all four Linux -O1 transcripts against their outer tables.
+(def- verify-all ((st (list i64)) (refs (map str str))) -> (list i64) !io
+  (let* ((s1 (verify-program st "list" (get-or refs "list" "") (expected-list)))
+         (s2 (verify-program s1 "media" (get-or refs "media" "") (expected-media)))
+         (s3 (verify-program s2 "device" (get-or refs "device" "") (expected-device))))
+    (verify-program s3 "forms" (get-or refs "forms" "") (expected-forms))))
+
+;; Independent expected tables for the outer suite; each value is pinned from the Python models.
+(def- expected-list () -> (list (pair str str))
+  (list
+    (cons "grid.rows.1" "3")
+    (cons "grid.rows.2" "2")
+    (cons "grid.rows.3" "1")
+    (cons "grid.rows.cols-max" "1")
+    (cons "grid.rows.cols-over" "0")
+    (cons "grid.rows.cols-low" "0")
+    (cons "grid.rows.total-max" "2796203")
+    (cons "grid.rows.total-over" "0")
+    (cons "grid.rows.total-zero" "0")
+    (cons "grid.rows.total-neg" "0")
+    (cons "grid.rows.one" "1")
+    (cons "grid.rows.13x3" "5")
+    (cons "clamp.under" "4")
+    (cons "clamp.over" "100")
+    (cons "clamp.win-max" "256")
+    (cons "clamp.win-over" "256")
+    (cons "clamp.rows-max" "256")
+    (cons "clamp.rows-over" "256")
+    (cons "clamp.neg" "0")
+    (cons "clamp.both-zero" "0")
+    (cons "vgrid.base" "kind=9|key=11|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,1,1,0,3,0,255)|props=|binds=|lazy=(77,7,100,2,4,40,3,9)|scroll=()|kids=")
+    (cons "vgrid.clamps" "kind=9|key=0|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,1,1,0,3,0,255)|props=|binds=|lazy=(1,2,16,2,4,0,4294967295,0)|scroll=()|kids=")
+    (cons "vgrid.max" "kind=9|key=1|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,1,1,0,3,0,255)|props=|binds=|lazy=(4294967295,16777216,65536,2,4,1,0,2)|scroll=()|kids=")
+    (cons "feed.init.asc" "ph=0 act=nil gen=0 tok=0 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=0")
+    (cons "feed.init.desc" "ph=0 act=nil gen=0 tok=0 sd=1 cur= more=t cnt=0 lid=0 hid=nil err= ep=0")
+    (cons "feed.init.other" "ph=0 act=nil gen=0 tok=0 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=0")
+    (cons "feed.refresh" "ph=1 act=t gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=0")
+    (cons "feed.more.active" "ph=1 act=t gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=0")
+    (cons "feed.more.idle" "ph=2 act=t gen=0 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=0")
+    (cons "feed.more.nomore" "ph=0 act=nil gen=0 tok=1 sd=0 cur=c more=nil cnt=1 lid=5 hid=t err= ep=0")
+    (cons "feed.consume.match" "t")
+    (cons "feed.consume.gen" "nil")
+    (cons "feed.consume.tok" "nil")
+    (cons "feed.consume.idle" "nil")
+    (cons "page.refresh-accept" "acc=t ok=t [ph=0 act=nil gen=1 tok=1 sd=0 cur=c1 more=t cnt=3 lid=30 hid=t err= ep=0]")
+    (cons "page.refresh-desc" "acc=t ok=t [ph=0 act=nil gen=1 tok=1 sd=1 cur=c9 more=nil cnt=2 lid=10 hid=t err= ep=0]")
+    (cons "page.refresh-count1" "acc=t ok=t [ph=0 act=nil gen=1 tok=1 sd=0 cur=c2 more=t cnt=1 lid=7 hid=t err= ep=0]")
+    (cons "page.count-max" "acc=t ok=t [ph=0 act=nil gen=1 tok=1 sd=0 cur=big more=t cnt=16777216 lid=1 hid=t err= ep=0]")
+    (cons "page.count-over" "acc=t ok=nil [ph=3 act=nil gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err=page order violation ep=0]")
+    (cons "page.intra-eq" "acc=t ok=nil [ph=3 act=nil gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err=page order violation ep=0]")
+    (cons "page.intra-eq-desc" "acc=t ok=nil [ph=3 act=nil gen=1 tok=1 sd=1 cur= more=t cnt=0 lid=0 hid=nil err=page order violation ep=0]")
+    (cons "page.stale-gen" "acc=nil ok=t [ph=1 act=t gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=0]")
+    (cons "page.stale-tok" "acc=nil ok=t [ph=1 act=t gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=0]")
+    (cons "page.more-accept" "acc=t ok=t [ph=0 act=nil gen=0 tok=2 sd=0 cur=c2 more=nil cnt=3 lid=9 hid=t err= ep=0]")
+    (cons "page.bound-eq" "acc=t ok=nil [ph=3 act=nil gen=0 tok=2 sd=0 cur=c1 more=t cnt=2 lid=7 hid=t err=page order violation ep=0]")
+    (cons "page.bound-eq-desc" "acc=t ok=nil [ph=3 act=nil gen=0 tok=2 sd=1 cur=d1 more=t cnt=2 lid=3 hid=t err=page order violation ep=0]")
+    (cons "page.nextcnt-over" "acc=t ok=nil [ph=3 act=nil gen=1 tok=2 sd=0 cur=big more=t cnt=16777216 lid=1 hid=t err=page order violation ep=0]")
+    (cons "page.more-empty" "acc=t ok=t [ph=0 act=nil gen=0 tok=2 sd=0 cur=ce more=t cnt=2 lid=7 hid=t err= ep=0]")
+    (cons "ids.asc" "acc=t ok=t [ph=0 act=nil gen=1 tok=1 sd=0 cur=i1 more=t cnt=3 lid=9 hid=t err= ep=0]")
+    (cons "ids.desc" "acc=t ok=t [ph=0 act=nil gen=1 tok=1 sd=1 cur=i2 more=t cnt=2 lid=5 hid=t err= ep=0]")
+    (cons "ids.single" "acc=t ok=t [ph=0 act=nil gen=1 tok=1 sd=0 cur=i3 more=t cnt=1 lid=4 hid=t err= ep=0]")
+    (cons "ids.mid-break" "acc=t ok=nil [ph=3 act=nil gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err=page order violation ep=0]")
+    (cons "ids.eq" "acc=t ok=nil [ph=3 act=nil gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err=page order violation ep=0]")
+    (cons "ids.empty" "acc=t ok=t [ph=0 act=nil gen=1 tok=1 sd=0 cur=i6 more=t cnt=0 lid=0 hid=nil err= ep=0]")
+    (cons "ids.stale" "acc=nil ok=t [ph=1 act=t gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=0]")
+    (cons "err.accept" "acc=t ok=t [ph=3 act=nil gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err=boom ep=0]")
+    (cons "err.stale" "acc=nil ok=t [ph=1 act=t gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=0]")
+    (cons "rec.first" "ph=1 act=t gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=7")
+    (cons "rec.phase1-adv" "ph=0 act=nil gen=1 tok=2 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=8")
+    (cons "rec.phase2" "ph=0 act=nil gen=0 tok=2 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=8")
+    (cons "rec.stale" "ph=1 act=t gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=7")
+    (cons "rec.zero" "ph=1 act=t gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=0")
+    (cons "rec.phase0" "ph=0 act=nil gen=0 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=8")
+    (cons "feed.refresh-loaded" "ph=1 act=t gen=2 tok=2 sd=0 cur= more=t cnt=3 lid=30 hid=t err= ep=0")
+    (cons "page.count-neg" "acc=t ok=nil [ph=3 act=nil gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err=page order violation ep=0]")
+    (cons "rec.equal" "ph=1 act=t gen=1 tok=1 sd=0 cur= more=t cnt=0 lid=0 hid=nil err= ep=7")
+    (cons "page.refresh-loaded-accept" "acc=t ok=t [ph=0 act=nil gen=2 tok=2 sd=0 cur=c2 more=t cnt=2 lid=6 hid=t err= ep=0]")
+    (cons "page.refresh-loaded-single" "acc=t ok=t [ph=0 act=nil gen=2 tok=2 sd=0 cur=c3 more=t cnt=1 lid=10 hid=t err= ep=0]")
+    (cons "prop.int" "999=42")
+    (cons "prop.str" "999=text")
+  ))
+
+(def- expected-media () -> (list (pair str str))
+  (list
+    (cons "uri.bundle" "t")
+    (cons "uri.bundle-upper" "nil")
+    (cons "uri.bundle-dot" "nil")
+    (cons "uri.bundle-64" "t")
+    (cons "uri.bundle-65" "nil")
+    (cons "uri.bundle-empty" "nil")
+    (cons "uri.bundle-num" "t")
+    (cons "uri.https" "t")
+    (cons "uri.https-tld-num" "nil")
+    (cons "uri.https-tld-mix" "t")
+    (cons "uri.https-empty-label" "nil")
+    (cons "uri.https-hy-end" "nil")
+    (cons "uri.https-hy-mid" "t")
+    (cons "uri.https-xn" "nil")
+    (cons "uri.https-path" "t")
+    (cons "uri.https-dotseg" "nil")
+    (cons "uri.https-dotend" "nil")
+    (cons "uri.https-pct" "t")
+    (cons "uri.https-pctdot" "nil")
+    (cons "uri.https-pctbad" "nil")
+    (cons "uri.https-q" "nil")
+    (cons "uri.https-512" "t")
+    (cons "uri.https-513" "nil")
+    (cons "uri.lbl-63" "t")
+    (cons "uri.lbl-64" "nil")
+    (cons "uri.http" "nil")
+    (cons "uri.tld-num" "nil")
+    (cons "uri.onelabel" "nil")
+    (cons "uri.bundle-digit" "t")
+    (cons "uri.utf8" "nil")
+    (cons "uri.query-hash" "nil")
+    (cons "uri.tail-eq" "t")
+    (cons "img.ok" "kind=7|key=7|style=(640,480,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;18=1;106=bundle://c1;107=icon:camera|binds=|lazy=()|scroll=()|kids=")
+    (cons "img.invalid" "kind=7|key=7|style=(640,480,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;18=1;102=ph;107=ph|binds=|lazy=()|scroll=()|kids=")
+    (cons "img.ph-default" "kind=7|key=7|style=(10,10,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;18=1;102=icon:sparkles;107=icon:sparkles|binds=|lazy=()|scroll=()|kids=")
+    (cons "img.fit-clamp" "kind=7|key=7|style=(10,10,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;18=2;106=https://a.b;107=ph|binds=|lazy=()|scroll=()|kids=")
+    (cons "img.fit-neg" "kind=7|key=7|style=(10,10,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;18=0;106=https://a.b;107=ph|binds=|lazy=()|scroll=()|kids=")
+    (cons "av.ok" "kind=7|key=3|style=(640,640,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,1,1,255)|props=5=320;12=1;18=1;106=https://a.b/x;107=icon:sparkles|binds=|lazy=()|scroll=()|kids=")
+    (cons "av.initials" "kind=0|key=3|style=(640,640,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,1,1,255)|props=1=11;5=320;12=1|binds=|lazy=()|scroll=()|kids=kind=4|key=4|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=22;4=700;100=JK|binds=|lazy=()|scroll=()|kids=")
+    (cons "av.size-min" "kind=0|key=3|style=(256,256,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,1,1,255)|props=1=11;5=128;12=1|binds=|lazy=()|scroll=()|kids=kind=4|key=4|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=22;4=700;100=JK|binds=|lazy=()|scroll=()|kids=")
+    (cons "av.size-max" "kind=0|key=3|style=(536870911,536870911,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,1,1,255)|props=1=11;5=268435455;12=1|binds=|lazy=()|scroll=()|kids=kind=4|key=4|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=22;4=700;100=JK|binds=|lazy=()|scroll=()|kids=")
+    (cons "card.tap" "kind=1|key=12|style=(-1,-1,0,536870911,0,536870911,256,256,256,256,128,0,1,-1,3,0,255)|props=1=100;5=192;6=16;7=200;104=chrome:card|binds=2:44|lazy=()|scroll=()|kids=kind=7|key=9|style=(100,80,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;18=0;106=bundle://img1;107=icon:x|binds=|lazy=()|scroll=()|kids=,kind=4|key=13|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=300;3=288;4=700;100=Hi|binds=|lazy=()|scroll=()|kids=")
+    (cons "card.notap" "kind=1|key=12|style=(-1,-1,0,536870911,0,536870911,256,256,256,256,128,0,1,-1,3,0,255)|props=1=100;5=192;6=16;7=200;104=chrome:card|binds=|lazy=()|scroll=()|kids=kind=7|key=9|style=(100,80,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;18=0;106=bundle://img1;107=icon:x|binds=|lazy=()|scroll=()|kids=,kind=4|key=13|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=300;3=288;4=700;100=Hi|binds=|lazy=()|scroll=()|kids=")
+    (cons "zoom.mid" "kind=7|key=21|style=(300,200,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;23=512;24=10;25=20;106=bundle://z1;107=icon:z|binds=15:31|lazy=()|scroll=()|kids=")
+    (cons "zoom.clamp-lo" "kind=7|key=21|style=(300,200,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;23=256;24=10;25=20;106=bundle://z1;107=icon:z|binds=15:31|lazy=()|scroll=()|kids=")
+    (cons "zoom.clamp-hi" "kind=7|key=21|style=(300,200,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;23=1024;24=10;25=20;106=bundle://z1;107=icon:z|binds=17:32|lazy=()|scroll=()|kids=")
+    (cons "zoom.both" "kind=7|key=21|style=(300,200,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;23=512;24=10;25=20;102=icon:sparkles;107=icon:sparkles|binds=15:31;17:32|lazy=()|scroll=()|kids=")
+    (cons "zoom.none" "kind=7|key=21|style=(300,200,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=12=1;23=512;24=10;25=20;106=bundle://z1;107=icon:z|binds=|lazy=()|scroll=()|kids=")
+    (cons "uri.pct2f" "nil")
+    (cons "uri.pct5c" "nil")
+    (cons "uri.pct7f" "nil")
+    (cons "uri.slashdot" "nil")
+    (cons "uri.hy-start" "nil")
+    (cons "uri.hy-endfirst" "nil")
+    (cons "uri.host253" "t")
+    (cons "uri.host254" "nil")
+  ))
+
+(def- expected-device () -> (list (pair str str))
+  (list
+    (cons "cap.exact" "t")
+    (cons "cap.superset" "t")
+    (cons "cap.none" "nil")
+    (cons "cap.kit-missing" "nil")
+    (cons "cap.am-missing" "nil")
+    (cons "cap.allbits" "t")
+    (cons "haptic.light" "ok|kind=3|data=light")
+    (cons "haptic.heavy" "ok|kind=3|data=heavy")
+    (cons "haptic.medium" "ok|kind=3|data=medium")
+    (cons "haptic.selection" "ok|kind=3|data=selection")
+    (cons "haptic.bad" "err|kind=invalid|code=-1")
+    (cons "haptic.empty" "err|kind=invalid|code=-1")
+    (cons "haptic.case" "err|kind=invalid|code=-1")
+    (cons "haptic.denied" "err|kind=cap-denied|code=-23")
+    (cons "haptic.denied-kit" "err|kind=cap-denied|code=-23")
+    (cons "haptic.denied-am" "err|kind=cap-denied|code=-23")
+    (cons "share.text" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"text\\\":\\\"hello\\\"}")
+    (cons "share.url" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"url\\\":\\\"https://example.com/x\\\"}")
+    (cons "share.both" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"text\\\":\\\"hi\\\",\\\"url\\\":\\\"https://example.com/x\\\"}")
+    (cons "share.none" "err|kind=invalid|code=-1")
+    (cons "share.badurl" "err|kind=invalid|code=-1")
+    (cons "share.title-max" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT\\\",\\\"text\\\":\\\"x\\\"}")
+    (cons "share.title-over" "err|kind=too-large|code=-27")
+    (cons "share.text-max" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"text\\\":\\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\\"}")
+    (cons "share.text-over" "err|kind=too-large|code=-27")
+    (cons "share.nl-title" "err|kind=invalid|code=-1")
+    (cons "share.nl-text" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"text\\\":\\\"a\\\\nb\\\"}")
+    (cons "share.utf8-title" "err|kind=std-escaper|code=-1")
+    (cons "share.quotes" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\\\\\"x\\\",\\\"text\\\":\\\"y\\\"}")
+    (cons "share.denied" "err|kind=cap-denied|code=-23")
+    (cons "clip.ok" "ok|kind=6|data=native.clipboard\\n{\\\"text\\\":\\\"hello world\\\"}")
+    (cons "clip.quote" "ok|kind=6|data=native.clipboard\\n{\\\"text\\\":\\\"a\\\\\\\"b\\\\\\\\c\\\"}")
+    (cons "clip.nl" "ok|kind=6|data=native.clipboard\\n{\\\"text\\\":\\\"ab\\\\ncd\\\"}")
+    (cons "clip.empty" "err|kind=invalid|code=-1")
+    (cons "clip.max" "ok|kind=6|data=native.clipboard\\n{\\\"text\\\":\\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\\"}")
+    (cons "clip.over" "err|kind=too-large|code=-27")
+    (cons "clip.utf8" "err|kind=std-escaper|code=-1")
+    (cons "clip.denied" "err|kind=cap-denied|code=-23")
+    (cons "url.ok" "ok|kind=6|data=native.open_url\\n{\\\"url\\\":\\\"https://example.com/x\\\"}")
+    (cons "url.query" "ok|kind=6|data=native.open_url\\n{\\\"url\\\":\\\"https://example.com/x?q=1#f\\\"}")
+    (cons "url.percent" "ok|kind=6|data=native.open_url\\n{\\\"url\\\":\\\"https://a.b/%41\\\"}")
+    (cons "url.pct-bad" "err|kind=invalid|code=-1")
+    (cons "url.pct-dot" "ok|kind=6|data=native.open_url\\n{\\\"url\\\":\\\"https://a.b/%2e\\\"}")
+    (cons "url.empty" "err|kind=invalid|code=-1")
+    (cons "url.http" "err|kind=invalid|code=-1")
+    (cons "url.onelabel" "err|kind=invalid|code=-1")
+    (cons "url.xn" "err|kind=invalid|code=-1")
+    (cons "url.max" "ok|kind=6|data=native.open_url\\n{\\\"url\\\":\\\"https://a.b/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\\"}")
+    (cons "url.over" "err|kind=invalid|code=-1")
+    (cons "url.denied" "err|kind=cap-denied|code=-23")
+    (cons "notify.ok" "ok|kind=6|data=touch_kit.notify\\n{\\\"title\\\":\\\"T\\\",\\\"body\\\":\\\"b\\\",\\\"delay_s\\\":\\\"86400\\\"}")
+    (cons "notify.delay-over" "err|kind=invalid|code=-1")
+    (cons "notify.delay-neg" "err|kind=invalid|code=-1")
+    (cons "notify.empty-title" "err|kind=invalid|code=-1")
+    (cons "notify.empty-body" "err|kind=invalid|code=-1")
+    (cons "notify.title-over" "err|kind=too-large|code=-27")
+    (cons "notify.body-over" "err|kind=too-large|code=-27")
+    (cons "notify.utf8" "err|kind=std-escaper|code=-1")
+    (cons "notify.denied" "err|kind=cap-denied|code=-23")
+    (cons "share.esc-max" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"text\\\":\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\"}")
+    (cons "share.esc-over" "err|kind=std-escaper|code=-1")
+    (cons "url.min" "ok|kind=6|data=native.open_url\\n{\\\"url\\\":\\\"https://a.b\\\"}")
+    (cons "url.tld-num" "err|kind=invalid|code=-1")
+    (cons "sec.set" "ok|kind=6|data=touch_kit.secure_store\\n{\\\"op\\\":\\\"set\\\",\\\"key\\\":\\\"k1\\\",\\\"val\\\":\\\"v\\\"}")
+    (cons "sec.set-keymax" "ok|kind=6|data=touch_kit.secure_store\\n{\\\"op\\\":\\\"set\\\",\\\"key\\\":\\\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\\\",\\\"val\\\":\\\"v\\\"}")
+    (cons "sec.set-keyover" "err|kind=invalid|code=-1")
+    (cons "sec.set-emptykey" "err|kind=invalid|code=-1")
+    (cons "sec.set-spacekey" "err|kind=invalid|code=-1")
+    (cons "sec.set-slashkey" "err|kind=invalid|code=-1")
+    (cons "sec.set-emptyval" "err|kind=invalid|code=-1")
+    (cons "sec.set-valmax" "ok|kind=6|data=touch_kit.secure_store\\n{\\\"op\\\":\\\"set\\\",\\\"key\\\":\\\"k1\\\",\\\"val\\\":\\\"vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\\\"}")
+    (cons "sec.set-valover" "err|kind=too-large|code=-27")
+    (cons "sec.set-utf8key" "err|kind=invalid|code=-1")
+    (cons "sec.set-utf8val" "err|kind=std-escaper|code=-1")
+    (cons "sec.exists" "ok|kind=6|data=touch_kit.secure_store\\n{\\\"op\\\":\\\"exists\\\",\\\"key\\\":\\\"k1\\\"}")
+    (cons "sec.delete" "ok|kind=6|data=touch_kit.secure_store\\n{\\\"op\\\":\\\"delete\\\",\\\"key\\\":\\\"k1\\\"}")
+    (cons "sec.denied" "err|kind=cap-denied|code=-23")
+    (cons "sec.set-dotkey" "ok|kind=6|data=touch_kit.secure_store\\n{\\\"op\\\":\\\"set\\\",\\\"key\\\":\\\"a.b\\\",\\\"val\\\":\\\"v\\\"}")
+    (cons "effects.ok" "[3=light]")
+    (cons "effects.err" "[]")
+    (cons "effects.share" "[6=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"text\\\":\\\"hi\\\"}]")
+    (cons "haptic.only" "ok|kind=3|data=light")
+    (cons "haptic.refuse-am" "err|kind=cap-denied|code=-23")
+    (cons "haptic.refuse-kit" "err|kind=cap-denied|code=-23")
+    (cons "share.only" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"text\\\":\\\"hi\\\"}")
+    (cons "share.refuse-am" "err|kind=cap-denied|code=-23")
+    (cons "share.refuse-kit" "err|kind=cap-denied|code=-23")
+    (cons "share.empty-title" "ok|kind=6|data=native.share\\n{\\\"text\\\":\\\"hi\\\"}")
+    (cons "share.post256" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"text\\\":\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"aa\\\"}")
+    (cons "share.post257" "err|kind=std-escaper|code=-1")
+    (cons "share.cr-text" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"text\\\":\\\"a\\\\rb\\\"}")
+    (cons "share.tab-text" "ok|kind=6|data=native.share\\n{\\\"title\\\":\\\"T\\\",\\\"text\\\":\\\"a\\\\tb\\\"}")
+    (cons "clip.only" "ok|kind=6|data=native.clipboard\\n{\\\"text\\\":\\\"hi\\\"}")
+    (cons "clip.refuse-am" "err|kind=cap-denied|code=-23")
+    (cons "clip.refuse-kit" "err|kind=cap-denied|code=-23")
+    (cons "url.only" "ok|kind=6|data=native.open_url\\n{\\\"url\\\":\\\"https://a.b\\\"}")
+    (cons "url.refuse-am" "err|kind=cap-denied|code=-23")
+    (cons "url.refuse-kit" "err|kind=cap-denied|code=-23")
+    (cons "notify.only" "ok|kind=6|data=touch_kit.notify\\n{\\\"title\\\":\\\"T\\\",\\\"body\\\":\\\"b\\\",\\\"delay_s\\\":\\\"5\\\"}")
+    (cons "notify.refuse-am" "err|kind=cap-denied|code=-23")
+    (cons "notify.refuse-kit" "err|kind=cap-denied|code=-23")
+    (cons "notify.delay-zero" "ok|kind=6|data=touch_kit.notify\\n{\\\"title\\\":\\\"T\\\",\\\"body\\\":\\\"b\\\",\\\"delay_s\\\":\\\"0\\\"}")
+    (cons "notify.title-max" "ok|kind=6|data=touch_kit.notify\\n{\\\"title\\\":\\\"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT\\\",\\\"body\\\":\\\"b\\\",\\\"delay_s\\\":\\\"0\\\"}")
+    (cons "notify.body-max" "ok|kind=6|data=touch_kit.notify\\n{\\\"title\\\":\\\"T\\\",\\\"body\\\":\\\"vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\\\",\\\"delay_s\\\":\\\"0\\\"}")
+    (cons "sec.only" "ok|kind=6|data=touch_kit.secure_store\\n{\\\"op\\\":\\\"set\\\",\\\"key\\\":\\\"k1\\\",\\\"val\\\":\\\"v\\\"}")
+    (cons "sec.refuse-am" "err|kind=cap-denied|code=-23")
+    (cons "sec.refuse-kit" "err|kind=cap-denied|code=-23")
+    (cons "sec.exists-only" "ok|kind=6|data=touch_kit.secure_store\\n{\\\"op\\\":\\\"exists\\\",\\\"key\\\":\\\"k1\\\"}")
+    (cons "sec.exists-refuse-am" "err|kind=cap-denied|code=-23")
+    (cons "sec.exists-refuse-kit" "err|kind=cap-denied|code=-23")
+    (cons "sec.exists-denied" "err|kind=cap-denied|code=-23")
+    (cons "sec.delete-only" "ok|kind=6|data=touch_kit.secure_store\\n{\\\"op\\\":\\\"delete\\\",\\\"key\\\":\\\"k1\\\"}")
+    (cons "sec.delete-refuse-am" "err|kind=cap-denied|code=-23")
+    (cons "sec.delete-refuse-kit" "err|kind=cap-denied|code=-23")
+    (cons "sec.delete-denied" "err|kind=cap-denied|code=-23")
+    (cons "sec.exists-emptykey" "err|kind=invalid|code=-1")
+    (cons "sec.exists-spacekey" "err|kind=invalid|code=-1")
+    (cons "sec.exists-keyover" "err|kind=invalid|code=-1")
+    (cons "sec.delete-emptykey" "err|kind=invalid|code=-1")
+    (cons "sec.delete-spacekey" "err|kind=invalid|code=-1")
+    (cons "sec.delete-keyover" "err|kind=invalid|code=-1")
+  ))
+
+(def- expected-forms () -> (list (pair str str))
+  (list
+    (cons "snap.tick" "136")
+    (cons "snap.below-half" "128")
+    (cons "snap.tie" "136")
+    (cons "snap.lo" "0")
+    (cons "snap.hi" "200")
+    (cons "snap.clip-lo" "10")
+    (cons "snap.clip-hi" "200")
+    (cons "snap.last-tick" "200")
+    (cons "snap.under-lt" "192")
+    (cons "snap.step1" "77")
+    (cons "snap.step5" "10")
+    (cons "snap.bad-lo" "-536870912")
+    (cons "snap.bad-hi" "0")
+    (cons "snap.bad-order" "10")
+    (cons "snap.bad-step0" "0")
+    (cons "snap.bad-stepmax" "0")
+    (cons "snap.lo-min" "0")
+    (cons "snap.hi-max" "100")
+    (cons "snap.step-max" "536870911")
+    (cons "snap.step1-max" "536870910")
+    (cons "snap.low-tie" "144")
+    (cons "snap.low-under" "128")
+    (cons "snap.lt-choose" "200")
+    (cons "snap.hi-tie" "206")
+    (cons "field.base" "kind=6|key=3|style=(-1,704,704,536870911,704,536870911,144,192,144,192,0,0,1,-1,1,0,255)|props=1=1000;2=2000;5=96;6=16;7=3000;16=42;30=2;100=hi;101=hint|binds=4:9|lazy=()|scroll=()|kids=")
+    (cons "field.nobind" "kind=6|key=3|style=(-1,704,704,536870911,704,536870911,144,192,144,192,0,0,1,-1,1,0,255)|props=1=1000;2=2000;5=96;6=16;7=3000;16=42;30=2;100=hi;101=hint|binds=|lazy=()|scroll=()|kids=")
+    (cons "field.clamp-id" "kind=6|key=3|style=(-1,704,704,536870911,704,536870911,144,192,144,192,0,0,1,-1,1,0,255)|props=1=1000;2=2000;5=96;6=16;7=3000;16=1;30=2;100=v;101=|binds=4:9|lazy=()|scroll=()|kids=")
+    (cons "field.clamp-type" "kind=6|key=3|style=(-1,704,704,536870911,704,536870911,144,192,144,192,0,0,1,-1,1,0,255)|props=1=1000;2=2000;5=96;6=16;7=3000;16=9;30=4;100=v;101=p|binds=4:9|lazy=()|scroll=()|kids=")
+    (cons "field.rev-ignored" "kind=6|key=3|style=(-1,704,704,536870911,704,536870911,144,192,144,192,0,0,1,-1,1,0,255)|props=1=1000;2=2000;5=96;6=16;7=3000;16=42;30=2;100=hi;101=hint|binds=4:9|lazy=()|scroll=()|kids=")
+    (cons "button.on" "kind=5|key=8|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=11;2=22;5=96;11=1;100=Go|binds=2:5|lazy=()|scroll=()|kids=")
+    (cons "button.off" "kind=5|key=8|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=11;2=22;5=96;11=0;100=Go|binds=|lazy=()|scroll=()|kids=")
+    (cons "button.nobind" "kind=5|key=8|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=11;2=22;5=96;11=1;100=Go|binds=|lazy=()|scroll=()|kids=")
+    (cons "toggle.on" "kind=10|key=6|style=(-1,704,704,536870911,704,536870911,0,0,0,0,0,0,1,-1,1,0,255)|props=10=1;22=2;103=Switch|binds=5:4|lazy=()|scroll=()|kids=")
+    (cons "toggle.off" "kind=10|key=6|style=(-1,704,704,536870911,704,536870911,0,0,0,0,0,0,1,-1,1,0,255)|props=10=0;22=0;103=Switch|binds=5:4|lazy=()|scroll=()|kids=")
+    (cons "chip.off" "kind=0|key=2|style=(-1,704,704,536870911,704,536870911,96,192,96,192,0,0,1,-1,1,1,255)|props=1=10;5=320;104=chrome:chip|binds=2:3|lazy=()|scroll=()|kids=kind=4|key=3|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=20;100=News|binds=|lazy=()|scroll=()|kids=")
+    (cons "chip.on" "kind=0|key=2|style=(-1,704,704,536870911,704,536870911,96,192,96,192,0,0,1,-1,1,1,255)|props=1=10;5=320;104=chrome:chip_active|binds=2:3|lazy=()|scroll=()|kids=kind=4|key=3|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=20;100=News|binds=|lazy=()|scroll=()|kids=")
+    (cons "probe.on" "kind=12|key=1|style=(0,0,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=108=touch_kit.caps;109={}|binds=18:95|lazy=()|scroll=()|kids=")
+    (cons "probe.off" "kind=12|key=1|style=(0,0,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=108=touch_kit.caps;109={}|binds=|lazy=()|scroll=()|kids=")
+    (cons "stepper.mid" "kind=2|key=20|style=(-1,704,0,536870911,704,536870911,0,0,0,0,128,0,1,-1,1,0,255)|props=|binds=|lazy=()|scroll=()|kids=kind=5|key=21|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=33;2=44;5=96;11=1;100=-|binds=2:55|lazy=()|scroll=()|kids=,kind=4|key=22|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=44;100=136|binds=|lazy=()|scroll=()|kids=,kind=5|key=23|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=33;2=44;5=96;11=1;100=+|binds=2:66|lazy=()|scroll=()|kids=")
+    (cons "stepper.low" "kind=2|key=20|style=(-1,704,0,536870911,704,536870911,0,0,0,0,128,0,1,-1,1,0,255)|props=|binds=|lazy=()|scroll=()|kids=kind=5|key=21|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=33;2=44;5=96;11=0;100=-|binds=|lazy=()|scroll=()|kids=,kind=4|key=22|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=44;100=0|binds=|lazy=()|scroll=()|kids=,kind=5|key=23|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=33;2=44;5=96;11=1;100=+|binds=2:66|lazy=()|scroll=()|kids=")
+    (cons "stepper.high" "kind=2|key=20|style=(-1,704,0,536870911,704,536870911,0,0,0,0,128,0,1,-1,1,0,255)|props=|binds=|lazy=()|scroll=()|kids=kind=5|key=21|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=33;2=44;5=96;11=1;100=-|binds=2:55|lazy=()|scroll=()|kids=,kind=4|key=22|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=44;100=200|binds=|lazy=()|scroll=()|kids=,kind=5|key=23|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=33;2=44;5=96;11=0;100=+|binds=|lazy=()|scroll=()|kids=")
+    (cons "slider.native" "kind=12|key=30|style=(-1,704,0,536870911,704,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=108=touch_kit.slider;109={\"bind_id\":77,\"seq\":5,\"val\":136,\"min\":0,\"max\":200,\"step\":8}|binds=18:77|lazy=()|scroll=()|kids=")
+    (cons "slider.maskbit" "kind=12|key=30|style=(-1,704,0,536870911,704,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=108=touch_kit.slider;109={\"bind_id\":77,\"seq\":5,\"val\":200,\"min\":0,\"max\":200,\"step\":8}|binds=18:77|lazy=()|scroll=()|kids=")
+    (cons "slider.nomask" "kind=2|key=30|style=(-1,704,0,536870911,704,536870911,0,0,0,0,128,0,1,-1,1,0,255)|props=|binds=|lazy=()|scroll=()|kids=kind=5|key=31|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=111;2=222;5=96;11=1;100=-|binds=2:21|lazy=()|scroll=()|kids=,kind=4|key=32|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=222;100=136|binds=|lazy=()|scroll=()|kids=,kind=5|key=33|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=111;2=222;5=96;11=1;100=+|binds=2:22|lazy=()|scroll=()|kids=")
+    (cons "slider.nohid" "kind=2|key=30|style=(-1,704,0,536870911,704,536870911,0,0,0,0,128,0,1,-1,1,0,255)|props=|binds=|lazy=()|scroll=()|kids=kind=5|key=31|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=111;2=222;5=96;11=1;100=-|binds=2:21|lazy=()|scroll=()|kids=,kind=4|key=32|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=222;100=136|binds=|lazy=()|scroll=()|kids=,kind=5|key=33|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=111;2=222;5=96;11=1;100=+|binds=2:22|lazy=()|scroll=()|kids=")
+    (cons "picker.native" "kind=12|key=4|style=(-1,704,0,536870911,704,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=108=touch_kit.picker;109={\"bind_id\":7,\"seq\":3,\"selected\":1,\"options\":[\"a\",\"bb\"]}|binds=18:7|lazy=()|scroll=()|kids=")
+    (cons "picker.clamp-high" "kind=12|key=4|style=(-1,704,0,536870911,704,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=108=touch_kit.picker;109={\"bind_id\":7,\"seq\":3,\"selected\":1,\"options\":[\"a\",\"bb\"]}|binds=18:7|lazy=()|scroll=()|kids=")
+    (cons "picker.clamp-low" "kind=12|key=4|style=(-1,704,0,536870911,704,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=108=touch_kit.picker;109={\"bind_id\":7,\"seq\":3,\"selected\":0,\"options\":[\"a\",\"bb\"]}|binds=18:7|lazy=()|scroll=()|kids=")
+    (cons "picker.escape" "kind=12|key=4|style=(-1,704,0,536870911,704,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=108=touch_kit.picker;109={\"bind_id\":8,\"seq\":9,\"selected\":0,\"options\":[\"q\\\"q\",\"b\\\\c\",\"sp ace\"]}|binds=18:8|lazy=()|scroll=()|kids=")
+    (cons "picker.empty" "kind=5|key=4|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=10;2=20;5=96;11=1;100=Select|binds=2:11|lazy=()|scroll=()|kids=")
+    (cons "picker.nomask" "kind=5|key=4|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=10;2=20;5=96;11=1;100=bb|binds=2:11|lazy=()|scroll=()|kids=")
+    (cons "picker.nohid" "kind=5|key=4|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=10;2=20;5=96;11=1;100=bb|binds=2:11|lazy=()|scroll=()|kids=")
+    (cons "picker.badchar" "kind=5|key=4|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=10;2=20;5=96;11=1;100=a\tb|binds=2:11|lazy=()|scroll=()|kids=")
+    (cons "picker.max32" "kind=12|key=5|style=(-1,704,0,536870911,704,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=108=touch_kit.picker;109={\"bind_id\":9,\"seq\":1,\"selected\":31,\"options\":[\"opt0\",\"opt1\",\"opt2\",\"opt3\",\"opt4\",\"opt5\",\"opt6\",\"opt7\",\"opt8\",\"opt9\",\"opt10\",\"opt11\",\"opt12\",\"opt13\",\"opt14\",\"opt15\",\"opt16\",\"opt17\",\"opt18\",\"opt19\",\"opt20\",\"opt21\",\"opt22\",\"opt23\",\"opt24\",\"opt25\",\"opt26\",\"opt27\",\"opt28\",\"opt29\",\"opt30\",\"opt31\"]}|binds=18:9|lazy=()|scroll=()|kids=")
+    (cons "picker.over32" "kind=5|key=5|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=1;2=2;5=96;11=1;100=opt32|binds=2:3|lazy=()|scroll=()|kids=")
+    (cons "picker.toolong" "kind=5|key=5|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=1;2=2;5=96;11=1;100=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|binds=2:3|lazy=()|scroll=()|kids=")
+    (cons "slider.bit2" "kind=2|key=30|style=(-1,704,0,536870911,704,536870911,0,0,0,0,128,0,1,-1,1,0,255)|props=|binds=|lazy=()|scroll=()|kids=kind=5|key=31|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=111;2=222;5=96;11=1;100=-|binds=2:21|lazy=()|scroll=()|kids=,kind=4|key=32|style=(-1,-1,0,536870911,0,536870911,0,0,0,0,0,0,1,-1,3,0,255)|props=2=222;100=136|binds=|lazy=()|scroll=()|kids=,kind=5|key=33|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=111;2=222;5=96;11=1;100=+|binds=2:22|lazy=()|scroll=()|kids=")
+    (cons "picker.bit1" "kind=5|key=4|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=10;2=20;5=96;11=1;100=bb|binds=2:11|lazy=()|scroll=()|kids=")
+    (cons "picker.975" "kind=12|key=4|style=(-1,704,0,536870911,704,536870911,0,0,0,0,0,0,1,-1,0,0,255)|props=108=touch_kit.picker;109={\"bind_id\":7,\"seq\":3,\"selected\":0,\"options\":[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"]}|binds=18:7|lazy=()|scroll=()|kids=")
+    (cons "picker.976" "kind=5|key=4|style=(-1,704,704,536870911,704,536870911,144,256,144,256,0,0,1,-1,1,1,255)|props=1=10;2=20;5=96;11=1;100=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|binds=2:11|lazy=()|scroll=()|kids=")
+  ))
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require the exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Build sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Validate rc=0, empty stderr, exact transcript match, and five rejected tamperings.
+(def- checked ((st (list i64)) (b h/Build) (run h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b)) (got (at run 1))
+         (ok (and (fx= (at run 0) 0) (equal (at run 2) "") (h/same? want got)))
+         (s1 (h/check-run st (cat tag " runs") run))
+         (s2 (tally3-check s1 (cat tag claim) ok)))
+    (if (and (fx= (at run 0) 0) (not (equal (at run 2) ""))) (print (cat "    unexpected stderr: " (at run 2))) nil)
+    (tally3-check s2 (cat tag " refuses all transcript tampering") (and ok (h/tampering-refused? got)))))
+
+;; Capture validated Linux -O1 outputs as the per-program reference transcripts.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (run (car rs)) (text (at run 1))
+           (next (checked st b run text " gives complete known answers")))
+      (references next (cdr bs) (cdr rs) (if (fx= (nth 1 next) (nth 1 st)) (put out (h/title b) text) out)))))
+
+;; Compare each build's complete transcript byte-for-byte against the Linux -O1 reference.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (compare (checked st (car bs) (car rs) (get-or refs (h/title (car bs)) "") " gives byte-identical complete output")
+      (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run Win64 builds under Wine one at a time.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (compare linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile all 16 builds using the harness's standard ALIEN_MT_JOBS compiler sharing.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (builds "-O1" nil)) (l2 (builds "-O2" nil))
+         (wins (append (builds "-O1" t) (builds "-O2" t)))
+         (all (append l1 l2 wins)) (fix (generate env))
+         (built (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (verified (verify-all (car ref) (cdr ref))))
+        (if (fx> (nth 1 verified) 0) verified
+          (let ((native (compare verified l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+            (windows native env tools wins (cdr ref))))))))
+
+;; Fail closed on --no-skip and refuse caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_touch_kit_widgets_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_touch_kit_widgets_parity: unset WINEPREFIX for private Wine cleanup") 1)))

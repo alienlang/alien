@@ -1,0 +1,166 @@
+;;; tests/multi_target/fixtures/win64_touch_kit_widgets_parity/mob_prims.aln -- byte-faithful host doubles of the MIR-Mob primitives.
+;;; The four touched lib/touch_kit/mob/tk_*.aln fragments are MIR-Mob sources. They call a fixed set of
+;;; primitives (mob-min/mob-max/mob-clamp, v-node/v-lazy-list, make-style/default-style, make-prop,
+;;; make-bind/make-effect and the VNode/Style/Effect/Bind/Prop types) that the incremental MIR-Mob
+;;; frontend provides as builtin ops. This module models just enough of that vocabulary as plain data so
+;;; the fragments can be compiled to plain Linux/Win64 code and their observable values (rows, clamps,
+;;; state machines, refusal bits, nodes, props, byte payloads) can be printed and compared. It defines no
+;;; business logic: every mob-* helper below is a one-line clamp/min/max.
+;;; Style keeps the 17 arguments in MIR-Mob order (w, h, min-w, max-w, min-h, max-h, pad-t, pad-r, pad-b, pad-l, gap, fg, fs, fb, ai, jc, as).
+;;; `false` in the fragments is the MIR-Mob spelling of nil; the wrappers spell it nil.
+
+(module mob_prims
+  (export Style VNode Effect Bind
+          make-style style-w style-h style-min-w style-max-w style-min-h style-max-h style-pad-t
+          style-pad-r style-pad-b style-pad-l style-gap style-fg style-fs style-fb style-ai style-jc
+          style-as
+          make-vnode vnode-kind vnode-key vnode-style vnode-props vnode-binds vnode-children
+          vnode-lazy vnode-scroll default-style
+          make-bind bind-ev bind-hid
+          make-effect effect-kind effect-payload
+          make-prop prop-id prop-val style17 props-str binds-str node-str
+          mob-min mob-max mob-clamp int->str nilp % bit-and
+          str-eq str-cat str-byte-len str-codepoints str-slice-bytes vec-get vec-len
+          v-node v-lazy-list)
+
+  ;; The 17-word style record in MIR-Mob order; only positions are observed here.
+  (struct Style
+    (w i64) (h i64) (min-w i64) (max-w i64) (min-h i64) (max-h i64) (pad-t i64) (pad-r i64) (pad-b i64)
+    (pad-l i64) (gap i64) (fg i64) (fs i64) (fb i64) (ai i64) (jc i64) (as i64))
+
+  ;; One event binding.
+  (struct Bind (ev i64) (hid i64))
+
+  ;; A created view node; lazy and scroll are empty vectors unless built by v-lazy-list.
+  (struct VNode
+    (kind i64) (key i64) (style Style)
+    (props (vec (pair i64 str))) (binds (vec Bind)) (children (vec VNode))
+    (lazy (vec i64)) (scroll (vec i64)))
+
+  ;; A host effect descriptor.
+  (struct Effect (kind i64) (payload str))
+
+  ;; The Style constructor is auto-generated (make-style in the fragment spelling); no wrapper needed.
+
+  ;; The shared default style in MIR-Mob order (w, h, min-w, max-w, min-h, max-h, pad-t, pad-r, pad-b, pad-l, gap, fg, fs, fb, ai, jc, as).
+  (def default-style () -> Style
+    (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255))
+
+  ;; Integer to string in the MIR-Mob fragment spelling.
+  (def int->str ((n i64)) -> str (str n))
+
+  ;; Least and greatest of two integers.
+  (def mob-min ((a i64) (b i64)) -> i64 (if (< a b) a b))
+  (def mob-max ((a i64) (b i64)) -> i64 (if (> a b) a b))
+
+  ;; Clamp x into [lo, hi], as in touch.verify_touch/mob-clamp; lo > hi traps instead of returning a value.
+  (def mob-clamp ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((> lo hi) (error "mob-clamp: lo > hi"))
+      ((< x lo) lo)
+      ((> x hi) hi)
+      (t x)))
+
+  ;; One prop: (pair id payload) with i64 values spelled as decimal, exactly the fragment type.
+  ;; Integer and string payloads keep their own spelling; the list fixture uses distinct payloads for
+  ;; prop.int (i64 42) and prop.str (string "text") so an int-vs-string coercion is noticed by name.
+  (def make-prop ((pid i64) (val any)) -> (pair i64 str)
+    (cons pid (if (stringp val) val (int->str val))))
+
+  ;; The prop id.
+  (def prop-id ((p (pair i64 str))) -> i64 (car p))
+
+  ;; The prop payload.
+  (def prop-val ((p (pair i64 str))) -> str (cdr p))
+
+  ;; The Bind and Effect constructors are auto-generated; no wrappers needed.
+
+  ;; MIR-Mob spelling of an empty-list test.
+  (def nilp ((x any)) -> bool (null x))
+
+  ;; Coerce nil to an empty vector, so nil means "none" as in the fragments, one per vector kind.
+  (def- to-props ((x any)) -> (vec (pair i64 str)) (if (nilp x) (vec) x))
+  (def- to-binds ((x any)) -> (vec Bind) (if (nilp x) (vec) x))
+  (def- to-kids ((x any)) -> (vec VNode) (if (nilp x) (vec) x))
+
+  ;; Build a view node; the fragments pass nil for empty props/binds/children and a 7th spare, which is dropped.
+  (def v-node ((kind i64) (key i64) (props any) (binds any) (children any) (style Style) (extra any))
+      -> VNode
+    (make-VNode kind key style (to-props props) (to-binds binds) (to-kids children) (vec) (vec)))
+
+  ;; Build the virtualized lazy list node (kind 9, AM-VIEW-LAZY-LIST).
+  (def v-lazy-list ((key i64) (style Style) (list-id i64) (total-rows i64) (row-h i64)
+                    (base-ov i64) (max-ov i64) (jump-y i64) (jump-seq i64) (scroll-hid i64))
+      -> VNode
+    (make-VNode 9 key style (vec) (vec) (vec) (vec list-id total-rows row-h base-ov max-ov jump-y jump-seq scroll-hid) (vec)))
+
+  ;; Floored remainder (the fragments only ever call % on non-negative dividends, so floor and truncation agree).
+  (def % ((a i64) (b i64)) -> i64 (fxmod a b))
+
+  ;; Two's-complement AND across 32 bits: the fragments test small masks (host-mask bits 1, 2 and the cap masks).
+  (def- band-go ((a i64) (b i64) (n i64) (acc i64) (p i64)) -> i64
+    (if (>= n 32) acc
+      (band-go (/ a 2) (/ b 2) (+ n 1)
+        (if (and (not (= a (* 2 (/ a 2)))) (not (= b (* 2 (/ b 2))))) (+ acc p) acc)
+        (* p 2))))
+
+  (def bit-and ((a i64) (b i64)) -> i64 (band-go a b 0 0 1))
+
+  ;; String/vector spellings of the fragments, in native words.
+  (def str-eq ((a str) (b str)) -> bool (equal a b))
+  (defmacro str-cat (a b &rest xs) `(cat ,a ,b ,@xs))
+  (def str-byte-len ((s str)) -> i64 (len s))
+  (def str-slice-bytes ((s str) (a i64) (b i64)) -> str (sub s a b))
+  (def vec-get ((v any) (i i64)) -> any (at v i))
+  (def vec-len ((v any)) -> i64 (len v))
+
+  ;; Count Unicode code points: every UTF-8 byte that is not a continuation byte (128..191).
+  (def- cp-count ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (>= i n) acc
+      (cp-count s (+ i 1) n (if (and (>= (byte s i) 128) (<= (byte s i) 191)) acc (+ acc 1)))))
+
+  (def str-codepoints ((s str)) -> i64 (cp-count s 0 (len s) 0))
+
+  ;; Style fields in MIR-Mob order, joined with commas and wrapped in parens.
+  (def style17 ((s Style)) -> str
+    (cat "(" (str (Style-w s)) "," (str (Style-h s)) "," (str (Style-min-w s)) "," (str (Style-max-w s)) ","
+      (str (Style-min-h s)) "," (str (Style-max-h s)) "," (str (Style-pad-t s)) "," (str (Style-pad-r s)) ","
+      (str (Style-pad-b s)) "," (str (Style-pad-l s)) "," (str (Style-gap s)) "," (str (Style-fg s)) ","
+      (str (Style-fs s)) "," (str (Style-fb s)) "," (str (Style-ai s)) "," (str (Style-jc s)) ","
+      (str (Style-as s)) ")"))
+
+  ;; Comma-joined numbers of a number vector.
+  (def- vec-ints ((v (vec i64)) (i i64) (acc str)) -> str
+    (if (>= i (len v)) acc
+      (vec-ints v (+ i 1) (cat acc (if (= i 0) "" ",") (str (at v i))))))
+
+  (def- vec-ints-paren ((v (vec i64))) -> str (cat "(" (vec-ints v 0 "") ")"))
+
+  ;; "pid=payload" entries of props in order, joined with ";".
+  (def- props-go ((v (vec (pair i64 str))) (i i64) (acc str)) -> str
+    (if (>= i (len v)) acc
+      (props-go v (+ i 1) (cat acc (if (= i 0) "" ";") (str (car (at v i))) "=" (cdr (at v i))))))
+
+  (def props-str ((v (vec (pair i64 str)))) -> str (props-go v 0 ""))
+
+  ;; "ev:hid" entries of binds in order, joined with ";".
+  (def- binds-go ((v (vec Bind)) (i i64) (acc str)) -> str
+    (if (>= i (len v)) acc
+      (binds-go v (+ i 1) (cat acc (if (= i 0) "" ";") (str (Bind-ev (at v i))) ":" (str (Bind-hid (at v i)))))))
+
+  (def binds-str ((v (vec Bind))) -> str (binds-go v 0 ""))
+
+  ;; Full node record: kind, key, style, props, binds, lazy, scroll and children.
+  (def node-str ((n VNode)) -> str
+    (cat "kind=" (str (VNode-kind n))
+         "|key=" (str (VNode-key n))
+         "|style=" (style17 (VNode-style n))
+         "|props=" (props-str (VNode-props n))
+         "|binds=" (binds-str (VNode-binds n))
+         "|lazy=" (vec-ints-paren (VNode-lazy n))
+         "|scroll=" (vec-ints-paren (VNode-scroll n))
+         "|kids=" (kids-str (VNode-children n) 0 "")))
+
+  (def- kids-str ((v (vec VNode)) (i i64) (acc str)) -> str
+    (if (>= i (len v)) acc
+      (kids-str v (+ i 1) (cat acc (if (= i 0) "" ",") (node-str (at v i)))))))
