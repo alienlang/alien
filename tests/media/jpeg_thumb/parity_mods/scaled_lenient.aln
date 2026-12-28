@@ -2,135 +2,16 @@
 
 (module jpeg_thumb.parity_mods.scaled_lenient
   (export test-m1c-baseline-444-scaled test-m1e-scaled-lenient-eoi test-m1e-audit-regressions)
-  (import image :as img)
-  (import jpeg :as jpg)
-  (import jpeg_color :as jcol)
-  (import jpeg_thumb :as jth)
-  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-work-err rep-byte bytes-of))
-  (import jpeg_thumb.fixtures :only (check-all! check-errs! run-cases! for-vals! u8-bytes make-test-jpeg))
-  (import jpeg_thumb.parity_mods.scaled_r5 :only (check-lenient-errs! check-r5-dims-sub))
-  (import jpeg_thumb.parity_mods.scaled_prog :only (fx-jpg-prog-420))
+  (import jpeg_thumb.parity_mods.scaled_lenient_baseline :as base)
+  (import jpeg_thumb.parity_mods.scaled_lenient_eoi :as eoi)
+  (import jpeg_thumb.parity_mods.scaled_lenient_audit :as audit)
 
-  ;; Verifies direct decode-444-scaled-r5-direct matches jpeg-decode-scaled bit-exact when HW is active and rejects guards.
-  (def- check-base444-r5-direct ((j str) (sc i64) (tag str)) -> i64 (!io)
-    (let* ((lim (img/image-default-limits))
-           (hdr (car (unwrap-ok (jpg/jpeg-parse-header j 16384 16384 268435456 536870912) (cat tag " hdr"))))
-           (sos (jpg/jpegheader-sos-pos hdr)) (w (jpg/jpegheader-w hdr)) (h (jpg/jpegheader-h hdr))
-           (dc-t (jpg/jpegheader-dc-tabs hdr)) (ac-t (jpg/jpegheader-ac-tabs hdr)) (qts (jpg/jpegheader-qts hdr))
-           (td (jpg/jpegheader-sc-td hdr)) (ta (jpg/jpegheader-sc-ta hdr)) (cqt (jpg/jpegheader-comp-qt hdr))
-           (dc0 (vec-ref dc-t (i64-vec-ref td 0))) (ac0 (vec-ref ac-t (i64-vec-ref ta 0)))
-           (dc1 (vec-ref dc-t (i64-vec-ref td 1))) (ac1 (vec-ref ac-t (i64-vec-ref ta 1)))
-           (qy (vec-ref qts (i64-vec-ref cqt 0))) (qc (vec-ref qts (i64-vec-ref cqt 1)))
-           (ref-im (unwrap-ok (jth/jpeg-decode-scaled j sc lim) (cat tag " ref"))))
-      (check-errs!
-        ((jcol/decode-444-scaled-r5-direct j sos (len j) w h sc 1 dc0 ac0 dc1 ac1 qy qc) (cat tag " max-bytes=1"))
-        ((jcol/decode-444-scaled-r5-direct j sos (len j) w h 3 268435456 dc0 ac0 dc1 ac1 qy qc) (cat tag " bad scale=3"))
-        ((jcol/decode-444-scaled-r5-direct j sos (fx- (len j) 2) w h sc 268435456 dc0 ac0 dc1 ac1 qy qc) (cat tag " missing EOI")))
-      (if (jcol/prog-idct-r5-hw-ok?)
-        (let ((pr (unwrap-ok (jcol/decode-444-scaled-r5-direct j sos (len j) w h sc 268435456 dc0 ac0 dc1 ac1 qy qc)
-                             (cat tag " r5 direct ok"))))
-          (check (equal (u8-bytes (car pr)) (u8-bytes (img/image-bytes ref-im))) (cat tag " r5 direct==scaled")))
-        0))
-    0)
+  ;; Forwards test-m1c-baseline-444-scaled to the baseline 4:4:4 topic module.
+  (def test-m1c-baseline-444-scaled () -> i64 (!io) (base/test-m1c-baseline-444-scaled))
 
-  ;; Verifies trailing bytes ending in 0xFF 0xD9 (MPF/UltraHDR trailer) keep exact rem-work parity across R5 and SW.
-  (def- check-base444-trailer-work ((j str) (sc i64) (tag str)) -> i64 (!io)
-    (let* ((lim (img/image-default-limits))
-           (jt (cat j (rep-byte 240 65) (bytes-of '(255 217))))
-           (pr-plain (unwrap-ok (jth/jpeg-decode-scaled-work j sc lim 536870912) (cat tag " plain")))
-           (pr-trail (unwrap-ok (jth/jpeg-decode-scaled-work jt sc lim 536870912) (cat tag " trail"))))
-      (check (fx= (cdr pr-plain) (cdr pr-trail)) (cat tag " rem-work ignores post-EOI trailer"))
-      (check (equal (u8-bytes (img/image-bytes (car pr-plain))) (u8-bytes (img/image-bytes (car pr-trail))))
-             (cat tag " pixels match with trailer")))
-    0)
+  ;; Forwards test-m1e-scaled-lenient-eoi to the lenient EOI topic module.
+  (def test-m1e-scaled-lenient-eoi () -> i64 (!io) (eoi/test-m1e-scaled-lenient-eoi))
 
-  ;; Tests baseline 4:4:4 scaled decode across tiny, odd, and aligned dims at 1/1, 1/2, 1/4, and 1/8 + direct R5 guards.
-  (def test-m1c-baseline-444-scaled () -> i64 (!io)
-    (check-r5-dims-sub 'y444 "base444 "
-                       '((1 . 1) (3 . 5) (7 . 7) (8 . 8) (9 . 9) (17 . 13) (17 . 19)
-                         (33 . 29) (64 . 48) (97 . 65) (100 . 77) (1 . 513) (513 . 1)))
-    (let ((j100 (make-test-jpeg 100 77 3 'y444))
-          (j7 (make-test-jpeg 7 5 3 'y444)))
-      (for-vals! sc (2 4 8)
-        (check-base444-r5-direct j100 sc (cat "m1d 100x77 s" (str sc)))
-        (check-base444-r5-direct j7 sc (cat "m1d 7x5 s" (str sc)))
-        (check-base444-trailer-work j100 sc (cat "m1d trailer s" (str sc)))))
-    0)
-
-  ;; Checks strict rejection + lenient byte-exact parity at one scale for a missing-EOI / trailing-marker variant.
-  (def- check-scaled-lenient-one ((full str) (variant str) (scale i64) (lim img/ImageLimits) (tag str)) -> i64 (!io)
-    (let ((ref (unwrap-ok (jth/jpeg-decode-scaled full scale lim) (cat tag " ref"))))
-      (check-err (jth/jpeg-decode-scaled variant scale lim) (cat "strict scaled " tag))
-      (let ((got (unwrap-ok (jth/jpeg-decode-scaled-lenient variant scale lim) (cat tag " lenient"))))
-        (check (and (fx= (img/image-width got) (img/image-width ref)) (fx= (img/image-height got) (img/image-height ref))
-                    (equal (img/image-bytes got) (img/image-bytes ref))) (cat tag " lenient == ref pixels"))))
-    0)
-
-  ;; Checks strict rejection + lenient parity across all four scales 1, 2, 4, and 8.
-  (def- check-scaled-lenient-all4 ((full str) (variant str) (lim img/ImageLimits) (tag str)) -> i64 (!io)
-    (for-vals! sc (1 2 4 8) (check-scaled-lenient-one full variant sc lim (cat tag " s" (str sc))))
-    0)
-
-  ;; Tests opt-in lenient missing-EOI / trailing-marker scaled decode across baseline (4:2:0, 4:4:4, gray) and progressive.
-  (def test-m1e-scaled-lenient-eoi () -> i64 (!io)
-    (let* ((lim (img/image-default-limits))
-           (j420 (make-test-jpeg 32 32 3 'y420)) (j444 (make-test-jpeg 32 32 3 'y444)) (jgray (make-test-jpeg 32 32 1 'gray))
-           (j420-no (sub j420 0 (fx- (len j420) 2))) (j444-no (sub j444 0 (fx- (len j444) 2))) (jgray-no (sub jgray 0 (fx- (len jgray) 2)))
-           (mk42 (bytes-of '(255 66))) (pad00 (bytes-of '(255 0 255 0))) (tcom (bytes-of '(255 254 0 20)))
-           (jp (fx-jpg-prog-420)) (jp-no (sub jp 0 (fx- (len jp) 2))))
-      (check-scaled-lenient-all4 j420 j420-no lim "b420-eof")
-      (check-scaled-lenient-all4 jp jp-no lim "prog420-eof")
-      (run-cases! check-scaled-lenient-one
-        (j420 (cat j420-no mk42) 4 lim "b420-ff42 s4")
-        (j420 (cat j420-no pad00) 8 lim "b420-ff00 s8")
-        (j420 (cat j420-no tcom) 2 lim "b420-tcom s2")
-        (j444 j444-no 4 lim "b444-eof s4")
-        (j444 (cat j444-no mk42) 8 lim "b444-ff42 s8")
-        (jgray jgray-no 4 lim "gray-eof s4")
-        (jgray (cat jgray-no mk42) 8 lim "gray-ff42 s8")
-        (jp (cat jp-no mk42) 4 lim "prog420-ff42 s4")
-        (jp (cat jp-no mk42) 8 lim "prog420-ff42 s8"))
-      ;; Genuinely truncated scan, duplicate SOI after scan, and tight work budget MUST STILL FAIL in lenient mode:
-      (check-errs!
-        ((jth/jpeg-decode-scaled-lenient (sub j420 0 (fx- (len j420) 20)) 4 lim) "truncated scan lenient")
-        ((jth/jpeg-decode-scaled-lenient (cat j420-no (bytes-of '(255 216))) 4 lim) "duplicate SOI lenient"))
-      (check-work-err (jth/jpeg-decode-scaled-work-lenient j420-no 4 lim 16 t) "lenient tiny budget"))
-    0)
-
-  ;; Audit regressions: progressive completeness, R5 MPF trailer budget parity, 0xC8 & malformed post-scan tables, work debit.
-  (def test-m1e-audit-regressions () -> i64 (!io)
-    (let* ((lim (img/image-default-limits))
-           (j420 (make-test-jpeg 32 32 3 'y420)) (j420-no (sub j420 0 (fx- (len j420) 2)))
-           (jp (fx-jpg-prog-420)) (jp-no (sub jp 0 (fx- (len jp) 2)))
-           (s2-off (string-find jp (bytes-of '(255 196 0 26 16 0 3)) 0))
-           (s10-off (string-find jp (bytes-of '(255 196 0 34 16 1 0)) 0))
-           (prog-dc-only (sub jp 0 s2-off)) (prog-pre-final (sub jp 0 s10-off))
-           ;; MEDIUM-1: valid progressive + MPF trailer after primary EOI keeps R5 fast path (exact same work budget as strict!).
-           (jp-mpf (cat jp "MPF_TRAILER_BYTES_1234567890"))
-           (p-str (unwrap-ok (jth/jpeg-decode-scaled-work jp-mpf 8 lim 536870912) "prog-mpf strict s8"))
-           (p-len (unwrap-ok (jth/jpeg-decode-scaled-work-lenient jp-mpf 8 lim 536870912 t) "prog-mpf lenient s8"))
-           ;; LOW-1 (gpt-5.6): truncated trailing COM debits remaining bytes against max-work.
-           (tcom40 (cat j420-no (bytes-of '(255 254 0 128)) (rep-byte 40 88)))
-           (pb (unwrap-ok (jth/jpeg-decode-scaled-work-lenient j420-no 4 lim 536870912 t) "tcom base s4"))
-           (pc (unwrap-ok (jth/jpeg-decode-scaled-work-lenient tcom40 4 lim 536870912 t) "tcom40 s4"))
-           ;; Valid DC-only progressive terminated by explicit EOI still succeeds at scale 8!
-           (dc-eoi (unwrap-ok (jth/jpeg-decode-scaled-lenient (cat prog-dc-only (bytes-of '(255 217))) 8 lim) "prog-dc-eoi s8")))
-      (check-all!
-        ((and (fx> s2-off 0) (fx> s10-off s2-off)) "prog scan boundaries found")
-        ((fx> (img/image-width dc-eoi) 0) "prog-dc-eoi non-empty")
-        ((fx= (cdr p-len) (cdr p-str))
-         (cat "prog-mpf lenient s8 must match strict R5 work budget: len=" (str (cdr p-len)) " str=" (str (cdr p-str))))
-        ((equal (img/image-bytes (car p-len)) (img/image-bytes (car p-str))) "prog-mpf lenient == strict pixels")
-        ((fx>= (fx- (cdr pb) (cdr pc)) 42)
-         (cat "tcom40 must debit >=42 work bytes, got " (str (fx- (cdr pb) (cdr pc))))))
-      ;; HIGH-1: progressive DC-only/pre-final/truncated DHT + MEDIUM-2: 0xC8 and malformed post-scan DRI/DQT/DHT rejected at 1/2/4/8!
-      (check-lenient-errs! lim
-        (prog-dc-only "prog-dc-only")
-        (prog-pre-final "prog-pre-final-al>0")
-        ((cat jp-no (bytes-of '(255 196 0 10))) "prog-trunc-dht")
-        ((cat j420-no (bytes-of '(255 200))) "post-0xC8")
-        ((cat j420-no (bytes-of '(255 221 0 3 0))) "post-bad-dri")
-        ((cat j420-no (bytes-of '(255 219 0 3 0))) "post-bad-dqt")
-        ((cat j420-no (bytes-of '(255 196 0 3 153))) "post-bad-dht")
-        ((cat j420-no (bytes-of '(255 221 0 4))) "post-trunc-dri")))
-    0))
+  ;; Forwards test-m1e-audit-regressions to the audit topic module.
+  (def test-m1e-audit-regressions () -> i64 (!io) (audit/test-m1e-audit-regressions))
+)

@@ -1,0 +1,50 @@
+;;; tests/media/jpeg_thumb/parity_mods/scaled_lenient_eoi.aln -- Lenient missing-EOI and trailing-marker scaled decode checks.
+
+(module jpeg_thumb.parity_mods.scaled_lenient_eoi
+  (export test-m1e-scaled-lenient-eoi)
+  (import image :as img)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-work-err bytes-of))
+  (import jpeg_thumb.fixtures :only (check-errs! run-cases! for-vals! make-test-jpeg))
+  (import jpeg_thumb.parity_mods.scaled_prog :only (fx-jpg-prog-420))
+
+  ;; Checks strict rejection + lenient byte-exact parity at one scale for a missing-EOI / trailing-marker variant.
+  (def- check-scaled-lenient-one ((full str) (variant str) (scale i64) (lim img/ImageLimits) (tag str)) -> i64 (!io)
+    (let ((ref (unwrap-ok (jth/jpeg-decode-scaled full scale lim) (cat tag " ref"))))
+      (check-err (jth/jpeg-decode-scaled variant scale lim) (cat "strict scaled " tag))
+      (let ((got (unwrap-ok (jth/jpeg-decode-scaled-lenient variant scale lim) (cat tag " lenient"))))
+        (check (and (fx= (img/image-width got) (img/image-width ref)) (fx= (img/image-height got) (img/image-height ref))
+                    (equal (img/image-bytes got) (img/image-bytes ref))) (cat tag " lenient == ref pixels"))))
+    0)
+
+  ;; Checks strict rejection + lenient parity across all four scales 1, 2, 4, and 8.
+  (def- check-scaled-lenient-all4 ((full str) (variant str) (lim img/ImageLimits) (tag str)) -> i64 (!io)
+    (for-vals! sc (1 2 4 8) (check-scaled-lenient-one full variant sc lim (cat tag " s" (str sc))))
+    0)
+
+  ;; Tests opt-in lenient missing-EOI / trailing-marker scaled decode across baseline (4:2:0, 4:4:4, gray) and progressive.
+  (def test-m1e-scaled-lenient-eoi () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (j420 (make-test-jpeg 32 32 3 'y420)) (j444 (make-test-jpeg 32 32 3 'y444)) (jgray (make-test-jpeg 32 32 1 'gray))
+           (j420-no (sub j420 0 (fx- (len j420) 2))) (j444-no (sub j444 0 (fx- (len j444) 2))) (jgray-no (sub jgray 0 (fx- (len jgray) 2)))
+           (mk42 (bytes-of '(255 66))) (pad00 (bytes-of '(255 0 255 0))) (tcom (bytes-of '(255 254 0 20)))
+           (jp (fx-jpg-prog-420)) (jp-no (sub jp 0 (fx- (len jp) 2))))
+      (check-scaled-lenient-all4 j420 j420-no lim "b420-eof")
+      (check-scaled-lenient-all4 jp jp-no lim "prog420-eof")
+      (run-cases! check-scaled-lenient-one
+        (j420 (cat j420-no mk42) 4 lim "b420-ff42 s4")
+        (j420 (cat j420-no pad00) 8 lim "b420-ff00 s8")
+        (j420 (cat j420-no tcom) 2 lim "b420-tcom s2")
+        (j444 j444-no 4 lim "b444-eof s4")
+        (j444 (cat j444-no mk42) 8 lim "b444-ff42 s8")
+        (jgray jgray-no 4 lim "gray-eof s4")
+        (jgray (cat jgray-no mk42) 8 lim "gray-ff42 s8")
+        (jp (cat jp-no mk42) 4 lim "prog420-ff42 s4")
+        (jp (cat jp-no mk42) 8 lim "prog420-ff42 s8"))
+      ;; Genuinely truncated scan, duplicate SOI after scan, and tight work budget MUST STILL FAIL in lenient mode:
+      (check-errs!
+        ((jth/jpeg-decode-scaled-lenient (sub j420 0 (fx- (len j420) 20)) 4 lim) "truncated scan lenient")
+        ((jth/jpeg-decode-scaled-lenient (cat j420-no (bytes-of '(255 216))) 4 lim) "duplicate SOI lenient"))
+      (check-work-err (jth/jpeg-decode-scaled-work-lenient j420-no 4 lim 16 t) "lenient tiny budget"))
+    0)
+)

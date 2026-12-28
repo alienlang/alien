@@ -1,0 +1,30 @@
+;;; tests/media/webp_anim_enc_mods/roundtrips_1080p.aln -- 1080p preset-0 gradient animation under default options.
+
+(module webp_anim_enc_mods.roundtrips_1080p
+  (export test-1080p-default)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp :as webp)
+  (import webp_anim_enc :as anim)
+  (import webp_anim_enc_mods.fixtures :only (chk mk-grad-rgba))
+
+  ;; Tests compressible 2-frame 1920x1080 RGBA8 preset-0 gradient animation under default options.
+  (def test-1080p-default () -> i64
+    (let* ((f0 (mk-grad-rgba 1920 1080 0))
+           (f1 (mk-grad-rgba 1920 1080 20))
+           (opts (anim/webp-anim-enc-default-opts 1920 1080)))
+      (match (anim/webp-encode-anim
+               (list (anim/anim-frame-spec f0 0 0 100 nil nil nil 75)
+                     (anim/anim-frame-spec f1 0 0 120 nil nil nil 75))
+               opts)
+        ((res/Err _) 1)
+        ((res/Ok wire)
+         (let ((clim (c/codec-limits-webp 1920 1080 2073600 8388608 67108864 4 524288)))
+           (match (webp/webp-decode-anim-fold
+                    wire (webp/webp-anim-limits clim 4 8388608 8388608 33554432 4294967296)
+                    0 (lambda ((cnt i64) (fr webp/WebpFrame))
+                        (let ((exp (if (fx= cnt 0) f0 f1)))
+                          (if (img/image-equal? (webp/webpframe-image fr) exp) (fx+ cnt 1) -100))))
+             ((res/Err _) 1)
+             ((res/Ok pr) (fx+ (chk (fx< (len wire) 1048576)) (chk (fx= (car pr) 2)))))))))))

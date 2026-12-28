@@ -1,0 +1,55 @@
+;;; tests/media/webp_anim_enc_mods/geom_predicates.aln -- Geometry predicates and 61-bit wrap probes for the WebP animation encoder suite.
+
+(module webp_anim_enc_mods.geom_predicates
+  (export test-geom)
+  (import webp_anim_enc_geom :as aeg)
+  (import webp_anim_enc_mods.fixtures :only (chk))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Geometry & Lean P17 predicate unit tests + 61-bit wrap probes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tests all 6 predicates in lib/webp_mods/webp_anim_enc_geom.aln including 61-bit wrap boundaries.
+  (def test-geom () -> i64
+    (let* ((max61 1152921504606846975)
+           (min61 -1152921504606846976)
+           (f-dim (fx+ (chk (aeg/anim-dims-ok? 1 1 16383 16383 1))
+                       (fx+ (chk (aeg/anim-dims-ok? 16383 16383 16383 16383 268435456))
+                            (fx+ (chk (not (aeg/anim-dims-ok? 0 1 16383 16383 268435456)))
+                                 (fx+ (chk (not (aeg/anim-dims-ok? 16384 1 16384 16383 268435456)))
+                                      (fx+ (chk (not (aeg/anim-dims-ok? 16383 16383 16383 16383 268402688)))
+                                           (fx+ (chk (not (aeg/anim-dims-ok? max61 1 16383 16383 max61)))
+                                                (chk (not (aeg/anim-dims-ok? 1 min61 16383 16383 100))))))))))
+           (f-rect (fx+ (chk (aeg/anim-rect-ok? 32 32 0 0 32 32))
+                        (fx+ (chk (aeg/anim-rect-ok? 32 32 4 6 28 26))
+                             (fx+ (chk (not (aeg/anim-rect-ok? 32 32 1 0 10 10)))
+                                  (fx+ (chk (not (aeg/anim-rect-ok? 32 32 0 3 10 10)))
+                                       (fx+ (chk (not (aeg/anim-rect-ok? 32 32 4 6 29 26)))
+                                            (fx+ (chk (not (aeg/anim-rect-ok? 32 32 0 0 0 10)))
+                                                 (fx+ (chk (not (aeg/anim-rect-ok? 32 32 max61 0 1 1)))
+                                                      (chk (not (aeg/anim-rect-ok? 32 32 0 0 max61 1)))))))))))
+           (f-dur (fx+ (chk (aeg/anim-duration-ok? 0))
+                       (fx+ (chk (aeg/anim-duration-ok? 16777215))
+                            (fx+ (chk (not (aeg/anim-duration-ok? -1)))
+                                 (fx+ (chk (not (aeg/anim-duration-ok? 16777216)))
+                                      (fx+ (chk (not (aeg/anim-duration-ok? max61)))
+                                           (chk (not (aeg/anim-duration-ok? min61)))))))))
+           (f-cdur (fx+ (chk (aeg/anim-cum-dur-ok? 2147483647 0))
+                        (fx+ (chk (aeg/anim-cum-dur-ok? 2147483646 1))
+                             (fx+ (chk (not (aeg/anim-cum-dur-ok? 2147483647 1)))
+                                  (fx+ (chk (not (aeg/anim-cum-dur-ok? 2147483648 0)))
+                                       (fx+ (chk (not (aeg/anim-cum-dur-ok? max61 0)))
+                                            (chk (not (aeg/anim-cum-dur-ok? 0 max61)))))))))
+           (f-bud (fx+ (chk (aeg/anim-frame-budget-ok? 0 1 0 100 100 44 56 100))
+                       (fx+ (chk (not (aeg/anim-frame-budget-ok? 1 1 0 100 100 44 56 100)))
+                            (fx+ (chk (not (aeg/anim-frame-budget-ok? 0 2 50 51 100 44 56 100)))
+                                 (fx+ (chk (not (aeg/anim-frame-budget-ok? 0 2 0 10 100 44 57 100)))
+                                      (fx+ (chk (not (aeg/anim-frame-budget-ok? 0 2 max61 1 268435456 0 0 67108864)))
+                                           (chk (not (aeg/anim-frame-budget-ok? 0 2 0 1 268435456 max61 1 67108864)))))))))
+           (f-riff (fx+ (chk (fx= (aeg/anim-riff-chunk-size 0) 8))
+                        (fx+ (chk (fx= (aeg/anim-riff-chunk-size 1) 10))
+                             (fx+ (chk (fx= (aeg/anim-riff-chunk-size 2) 10))
+                                  (fx+ (chk (fx= (aeg/anim-riff-chunk-size 15) 24))
+                                       (chk (fx= (aeg/anim-riff-chunk-size 67108864) 67108872))))))))
+      (fx+ (fx+ f-dim f-rect) (fx+ (fx+ f-dur f-cdur) (fx+ f-bud f-riff)))))
+)
