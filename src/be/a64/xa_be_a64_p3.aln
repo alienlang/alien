@@ -1562,11 +1562,11 @@
           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d
           fmov-dd fmov-dx scvtf-dx fmov-di fmov-si
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-          v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16
-          v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+          v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sadalp-s4 v-uadalp-s4 v-sqxtun-b8 v-sqxtun2-b16 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16
+          v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi
           v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
           v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
-          v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
+          v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-smmla-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
           v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt)
          nil)
         ((adr-str-x ldaxr-x stlxr-x ldaxr-w stlxr-w ldaxr-h stlxr-h ldaxr-b stlxr-b
@@ -2123,7 +2123,7 @@
               ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
                 bl blr br ret brk svc hvc smc raw-u32 stp-pre ldp-post
                 dmb dsb dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
-                dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg
+                dc-cvau prfm dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg
                 ldar-x ldar-w ldar-h ldar-b stlr-x stlr-w stlr-h stlr-b
                 ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b
                 stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b
@@ -2545,7 +2545,7 @@
       ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q fmov-dx fmov-sx scvtf-dx) (equal (nth 2 ins) r))
       ((ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq) (or (equal (nth 2 ins) r) (equal (nth 3 ins) r)))
       ((stp-d-off ldp-d-off stp-q-off ldp-q-off v-dup-gpr) (equal (nth 3 ins) r))
-      ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s movz movn movk cset adr-lbl adr-lbl-add adr-ldr-x cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i tst-bm tst-bm0 cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far br mrs-cntvct mrs-tpidr msr-tpidr mrs-ctr-el0 mrs-sysreg msr-sysreg dc-cvau dc-cvac dc-civac dc-ivac ic-ivau tlbi-vae1 tlbi-vae1is) (equal (nth 1 ins) r))
+      ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s movz movn movk cset adr-lbl adr-lbl-add adr-ldr-x cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i tst-bm tst-bm0 cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far br mrs-cntvct mrs-tpidr msr-tpidr mrs-ctr-el0 mrs-sysreg msr-sysreg dc-cvau prfm dc-cvac dc-civac dc-ivac ic-ivau tlbi-vae1 tlbi-vae1is) (equal (nth 1 ins) r))
       ((mov-rr neg-r mvn-r mvn-w clz rbit rev rev32 ror-i32 ror-i64 add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm adr-str-x cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r tst-r-lsl tst-r-lsr tst-r-asr ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x str-x stur-x str-w stur-w str-h stur-h str-b stur-b ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
        (or (equal (nth 1 ins) r) (equal (nth 2 ins) r)))
       ((madd msub) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r) (equal (nth 3 ins) r) (equal (nth 4 ins) r)))
@@ -2567,24 +2567,24 @@
       ((stp-d-off stp-q-off fcmp-d fcmp-s) (cons (fxor (xa-be-a64-p3-fbit (nth 1 ins)) (xa-be-a64-p3-fbit (nth 2 ins))) 0))
       ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s) (cons (xa-be-a64-p3-fbit (nth 2 ins)) 0))
       (v-dup-gpr (cons 0 (xa-be-a64-p3-fbit (nth 2 ins))))
-      ((fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmov-dd fsqrt-s fneg-s fabs-s fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sqxtn-h4 v-sqxtun-b8 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-dup-s v-dup-d)
+      ((fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmov-dd fsqrt-s fneg-s fabs-s fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sqxtn-h4 v-sqxtun-b8 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-dup-s v-dup-d)
        (cons (xa-be-a64-p3-fbit (nth 2 ins)) (xa-be-a64-p3-fbit (nth 1 ins))))
-      ((v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn2-h8 v-sqxtun2-b16 v-sha1h v-sha1su1 v-sha256su0) (let ((b1 (xa-be-a64-p3-fbit (nth 1 ins)))) (cons (fxor b1 (xa-be-a64-p3-fbit (nth 2 ins))) b1)))
+      ((v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn2-h8 v-sadalp-s4 v-uadalp-s4 v-sqxtun2-b16 v-sha1h v-sha1su1 v-sha256su0) (let ((b1 (xa-be-a64-p3-fbit (nth 1 ins)))) (cons (fxor b1 (xa-be-a64-p3-fbit (nth 2 ins))) b1)))
       ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s fcsel-d fcsel-s v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e)
        (cons (fxor (xa-be-a64-p3-fbit (nth 2 ins)) (xa-be-a64-p3-fbit (nth 3 ins))) (xa-be-a64-p3-fbit (nth 1 ins))))
-      ((v-sdot-s4 v-udot-s4 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1)
+      ((v-sdot-s4 v-udot-s4 v-smmla-s4 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1)
        (let ((b1 (xa-be-a64-p3-fbit (nth 1 ins)))) (cons (fxor b1 (fxor (xa-be-a64-p3-fbit (nth 2 ins)) (xa-be-a64-p3-fbit (nth 3 ins)))) b1)))
       ((fmadd-d fmadd-s fmsub-d fmsub-s) (cons (fxor (xa-be-a64-p3-fbit (nth 2 ins)) (fxor (xa-be-a64-p3-fbit (nth 3 ins)) (xa-be-a64-p3-fbit (nth 4 ins)))) (xa-be-a64-p3-fbit (nth 1 ins))))
       ((v-addv v-sminv v-smaxv v-fsqrt v-ushr v-sshr v-shl v-dup-elt) (cons (xa-be-a64-p3-fbit (nth 3 ins)) (xa-be-a64-p3-fbit (nth 2 ins))))
       (v-usra (let ((b2 (xa-be-a64-p3-fbit (nth 2 ins)))) (cons (fxor b2 (xa-be-a64-p3-fbit (nth 3 ins))) b2)))
-      ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt v-orr v-and v-eor)
+      ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt v-orr v-and v-eor)
        (if (numberp (nth 1 ins))
          (cons (fxor (xa-be-a64-p3-fbit (nth 2 ins)) (xa-be-a64-p3-fbit (nth 3 ins))) (xa-be-a64-p3-fbit (nth 1 ins)))
          (cons (fxor (xa-be-a64-p3-fbit (nth 3 ins)) (xa-be-a64-p3-fbit (nth 4 ins))) (xa-be-a64-p3-fbit (nth 2 ins)))))
       ((v-mla v-fmla v-fmls v-bsl) (let ((b2 (xa-be-a64-p3-fbit (nth 2 ins)))) (cons (fxor b2 (fxor (xa-be-a64-p3-fbit (nth 3 ins)) (xa-be-a64-p3-fbit (nth 4 ins)))) b2)))
       (else
        (if (or (xa-be-a64-rcs-known-op-p op)
-               (case op ((align8 align16 align16-pad align32 zeros bytes qs-chk wfe adcs udiv32 tlbi-vmalle1 tlbi-vmalle1is tlbi-vae1 tlbi-vae1is msr-daifset msr-daifclr dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr mrs-tpidr mrs-cntvct mrs-ctr-el0 mrs-sysreg msr-sysreg ldxr-x stxr-x ldxr-w stxr-w ldxr-h stxr-h ldxr-b stxr-b) t) (else nil)))
+               (case op ((align8 align16 align16-pad align32 zeros bytes qs-chk wfe adcs udiv32 tlbi-vmalle1 tlbi-vmalle1is tlbi-vae1 tlbi-vae1is msr-daifset msr-daifclr dc-cvau prfm dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr mrs-tpidr mrs-cntvct mrs-ctr-el0 mrs-sysreg msr-sysreg ldxr-x stxr-x ldxr-w stxr-w ldxr-h stxr-h ldxr-b stxr-b) t) (else nil)))
          '(0 . 0) 'unknown)))))
 
 ;; Fail-closed check: true whenever `x29` appears outside exact safe frame-base roles, `sp (31)` escapes, or local `adr-lbl` appears.
@@ -2813,7 +2813,7 @@
     ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldp-off adr-ldr-x ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off) 17)
     ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-d-off stp-q-off) 5)
     ((mul smulh umulh madd msub crc32cb crc32ch crc32cw crc32cx) 12)
-    ((fadd-d fsub-d fmul-d fmadd-d fmsub-d fadd-s fsub-s fmul-s fmadd-s fmsub-s scvtf-dx fcvtzs-xd fcvt-ds fcvt-sd fcvt-sh fcvt-hs fmov-xd fmov-dx fmov-xs fmov-sx v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fmla v-fmls v-mul v-mla v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-sdot-s4 v-udot-s4 v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-addv v-sminv v-smaxv v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1) 14)
+    ((fadd-d fsub-d fmul-d fmadd-d fmsub-d fadd-s fsub-s fmul-s fmadd-s fmsub-s scvtf-dx fcvtzs-xd fcvt-ds fcvt-sd fcvt-sh fcvt-hs fmov-xd fmov-dx fmov-xs fmov-sx v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fmla v-fmls v-mul v-mla v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-sdot-s4 v-udot-s4 v-smmla-s4 v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-addv v-sminv v-smaxv v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1) 14)
     (else (let ((s (str op))) (if (and (fx>= (len s) 2) (or (string-eq-at s 0 "v-") (string-eq-at s 0 "f"))) 10 4)))))
 
 ;; Build normalized `(list mk mb mlo mhi)` (`mk`: 0=none, 1=fr-ld, 2=fr-st, 3=oth-ld, 4=oth-st).
@@ -2845,7 +2845,7 @@
     (if (or (xa-be-a64-p3-bb-cut-op-p op)
             (case op ((nop adr-lbl adr-lbl-add adr-str-x align8 align16 align16-pad align32 zeros bytes qs-chk
                        v-dup-d v-dup-s v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h rbit clz cnt-8b addv-8b
-                       wfi wfe yield clrex tlbi-vmalle1 tlbi-vmalle1is tlbi-vae1 tlbi-vae1is msr-daifset msr-daifclr dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr mrs-tpidr mrs-cntvct mrs-ctr-el0 mrs-sysreg msr-sysreg ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x stlxr-x ldaxr-w stlxr-w ldaxr-h stlxr-h ldaxr-b stlxr-b ldxr-x stxr-x ldxr-w stxr-w ldxr-h stxr-h ldxr-b stxr-b casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w) t) (else nil))
+                       wfi wfe yield clrex tlbi-vmalle1 tlbi-vmalle1is tlbi-vae1 tlbi-vae1is msr-daifset msr-daifclr dc-cvau prfm dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr mrs-tpidr mrs-cntvct mrs-ctr-el0 mrs-sysreg msr-sysreg ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x stlxr-x ldaxr-w stlxr-w ldaxr-h stlxr-h ldaxr-b stlxr-b ldxr-x stxr-x ldxr-w stxr-w ldxr-h stxr-h ldxr-b stxr-b casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w) t) (else nil))
             (and (eq op 'fmov-dx) (equal (nth 1 ins) 31)) (and (eq op 'fmov-xd) (equal (nth 2 ins) 31))
             (xa-fs-a64-ord-atomic-p op) (xa-be-a64-p3-mod-sp-fp-p ins) (xa-be-a64-p3-x29-esc-ins-p ins) (xa-be-a64-p3-uses-lr-p ins))
       nil

@@ -2818,11 +2818,11 @@
       (->> st (xa-be-x64-emit (list 152 hi-a a)) (xa-be-x64-emit (list 152 hi-b b))
         (xa-be-x64-sdot-i8-half 218 a b) (xa-be-x64-sdot-i8-half 219 hi-a hi-b)))))
 
-;; Preserve the low 128 bits of borrowed registers; legacy SSE instructions preserve their high halves.
-(def- xa-be-x64-sdot-save (xs off store-p st)
+;; Preserve the low 128 bits of borrowed registers in the frame slots `offs`; legacy SSE instructions preserve their high halves.
+(def- xa-be-x64-sdot-save (xs offs store-p st)
   (if (null xs) st
-    (xa-be-x64-sdot-save (cdr xs) (fx+ off 16) store-p
-      (xa-be-x64-emit (if store-p (list 98 4 off (car xs)) (list 97 (car xs) 4 off)) st))))
+    (xa-be-x64-sdot-save (cdr xs) (cdr offs) store-p
+      (xa-be-x64-emit (if store-p (list 98 5 (car offs) (car xs)) (list 97 (car xs) 5 (car offs))) st))))
 
 ;; Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. Public:
 ;; the FP16 narrowing in src/be/x64/xa_be_x64_isel_b.aln shares it, and a per-module (XAO) build links the two modules.
@@ -2952,8 +2952,10 @@
                       (not (fx= bx ax)) (not (fx= bx dx)) (not (fx= bx ra))))
          (temps (cond ((and own-ra need-hb) (list rb ha hb)) ((and own-ra i8-p) (list rb ha)) (own-ra (list rb))
                       (need-hb (list ra rb ha hb)) (i8-p (list ra rb ha)) (t (list ra rb))))
-         (saves (xa-be-x64-sdot-saves temps free15 used nil)) (nb (fx* (xa-list-len saves) 16))
-         (s00 (if (fx> nb 0) (->> st (xa-be-x64-emit (list 12 4 nb)) (xa-be-x64-sdot-save saves 0 t)) st))
+         (saves (xa-be-x64-sdot-saves temps free15 used nil))
+         ;; At most four saves, and nothing below uses these slots. A store at rsp would hit the outgoing stack arguments of calls.
+         (offs (list (xa-be-x64-fr-tmp0 fr) (xa-be-x64-fr-tmp1 fr) (xa-be-x64-fr-tmp2 fr) (xa-be-x64-fr-tmp3 fr)))
+         (s00 (xa-be-x64-sdot-save saves offs t st))
          (s0a (if skip-la s00 (xa-be-x64-load-op-xmm a ra lm vm fr dm s00)))
          (s0 (if sq-p s0a (xa-be-x64-load-op-xmm b rb lm vm fr dm s0a)))
          (s1 (cond (sq-p (xa-be-x64-sdot-i8-sq ra ha rb sum-only s0))
@@ -2963,7 +2965,7 @@
                ((and (fx>= acc-x 0) (eq (car dst) 'xmm) (fx= (cdr dst) acc-x)) (xa-be-x64-emit (list 154 acc-x ra) s1))
                ((fx>= acc-x 0) (->> s1 (xa-be-x64-emit (list 154 ra acc-x)) (xa-be-x64-store-xmm dst ra fr)))
                (t (->> s1 (xa-be-x64-load-op-xmm acc rb lm vm fr dm) (xa-be-x64-emit (list 154 ra rb)) (xa-be-x64-store-xmm dst ra fr))))))
-    (if (fx> nb 0) (->> s2 (xa-be-x64-sdot-save saves 0 nil) (xa-be-x64-emit (list 11 4 nb))) s2)))
+    (xa-be-x64-sdot-save saves offs nil s2)))
 
 ;; Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.
 (def xa-be-x64-mir-dump-rt-air (lmod)

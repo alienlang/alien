@@ -431,12 +431,13 @@
   (if (fx<= n 0) (cons xs acc) (xa-obj-wasm-pp-copy-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
 (def- xa-obj-wasm-pp-copy-lebs (xs k acc)
   (if (fx<= k 0) (cons xs acc) (let ((r (xa-obj-wasm-pp-copy-leb xs acc))) (xa-obj-wasm-pp-copy-lebs (car r) (fx- k 1) (cdr r)))))
-;; Shared trailing-immediate kind for 0xFC (252) and 0xFD (253) sub-opcodes: 0..7, -1 unknown.
+;; Shared trailing-immediate kind for 0xFC (252) and 0xFD (253) sub-opcodes: 0..7, -1 unknown. Of the relaxed SIMD range only the two
+;; int8 dot products that the compiler emits (274, 275) are known.
 (def- xa-obj-wasm-pp-prefixed-kind (op sub)
   (cond
     ((fx= op 252) (cond ((fx<= sub 7) 0) ((fx= sub 8) 6) ((fx= sub 9) 1) ((fx= sub 10) 4) ((fx= sub 11) 3) (t -1)))
     ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93)) 2) ((or (fx= sub 12) (fx= sub 13)) 5)
-    ((and (fx>= sub 21) (fx<= sub 34)) 3) ((and (fx>= sub 84) (fx<= sub 91)) 7) ((fx<= sub 255) 0) (t -1)))
+    ((and (fx>= sub 21) (fx<= sub 34)) 3) ((and (fx>= sub 84) (fx<= sub 91)) 7) ((or (fx<= sub 255) (fx= sub 274) (fx= sub 275)) 0) (t -1)))
 ;; Skip immediates of opcode `op` (already consumed) from `xs` with zero allocations across shapes 0..11.
 (def xa-obj-wasm-pp-skip-imm (op xs)
   (if (and (fx>= op 69) (fx<= op 196)) xs

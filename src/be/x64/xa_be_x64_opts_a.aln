@@ -72,7 +72,7 @@
     ((243 244) (fxor live 131))
     (238 (fxor live (fxor 5 (fxshl 1 (cadr ins)))))
     ((291 294 306 309 326 339 342 343 344 372 373 465) (fxor live (fxshl 1 (nth 2 ins))))
-    ((292 307 327 340 466) (fxor live (fxshl 1 (cadr ins))))
+    ((292 307 327 340 466 478) (fxor live (fxshl 1 (cadr ins))))
     (else 131071)))
 ;; reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
 ;; dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.

@@ -21,6 +21,8 @@
     ((equal a "--allow-wasm-grow") "allow-wasm-grow")
     ((equal a "--allow-wasm-atomics") "allow-wasm-atomics")
     ((equal a "--tsan-atomics") "tsan-atomics")
+    ((equal a "--a64-i8mm") "a64-i8mm")
+    ((equal a "--wasm-relaxed-simd") "wasm-relaxed-simd")
     ((equal a "--emit-leaf-sigs") "emit-leaf-sigs")
     ((equal a "--standalone-leaves") "standalone-leaves")
     ((equal a "--slice-roots") "slice-roots")
@@ -98,6 +100,8 @@
     (print "  --allow-wasm-grow         Permit (wasm-memory-grow pages) on wasm32-none (memory.grow stays forbidden by default)")
     (print "  --allow-wasm-atomics      Emit native Wasm32 0xFE atomic opcodes + target feature +atomics on wasm32-none")
     (print "  --allow-wasm-import <s..> Under --verify-ir on wasm32-none, authorize (extern-leaf ... :module) host imports (MODULE.NAME:params->results,..., repeatable)")
+    (print "  --a64-i8mm                Emit ARMv8.6-A SMMLA for v128-smmla-i8->i32 on AArch64 (off by default; needs --allow-fp-simd)")
+    (print "  --wasm-relaxed-simd       Permit relaxed dot products and target feature +relaxed-simd on wasm32-none (needs --allow-fp-simd)")
     (print "  --tsan-atomics            Instrument Typed Alien-S atomics/fences with C11 __tsan_atomic* calls (--out-obj only)")
     (print "  --allow-extern-leaf <s..> Authorize external Typed Alien-S call-leaf symbols (<sym[:ngpr[:gpr|void|fp[:nfp]]][:bM],...>, repeatable;")
     (print "                            bit i of :bM lets GPR argument i take a :borrowed slice or (ptr S), e.g. sym:b1)")
@@ -176,7 +180,7 @@
   (or (equal k "target") (equal k "target-set")
       (equal k "alien-s") (equal k "file") (equal k "orig-file")
       (equal k "quoted-defs-rev") (equal k "o1-set") (equal k "o2") (equal k "opt-size")
-      (equal k "a64-lse") (equal k "a64-dotprod") (equal k "caps") (equal k "compiler") (equal k "ir-verify-bin") (equal k "json")
+      (equal k "a64-lse") (equal k "a64-dotprod") (equal k "a64-i8mm") (equal k "wasm-relaxed-simd") (equal k "caps") (equal k "compiler") (equal k "ir-verify-bin") (equal k "json")
       (equal k "out-obj") (equal k "bin") (equal k "out-bin")
       (equal k "emit-header") (equal k "header-size-t") (equal k "emit-struct-defs") (equal k "emit-symmap") (equal k "emit-mir")
       (equal k "allow-bounded-recursion") (equal k "max-stack-bytes")
@@ -209,7 +213,7 @@
                       "emit-symmap" "emit-mir" "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry"
                       "embed-blobs-rev" "smap" "section" "sym-prefix" "leaf-align" "trap-mode"
                       "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
-                      "allow-static-mut" "allow-extern-c" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model" "export-dll"
+                      "allow-static-mut" "allow-extern-c" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "a64-i8mm" "wasm-relaxed-simd" "tsan-atomics" "tls-model" "export-dll"
                       "allow-extern-leaf-rev" "allow-extern-object-rev" "allow-wasm-import" "emit-leaf-sigs" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "slice-roots" "roots" "emit-prelude" "import-prelude"
@@ -346,6 +350,8 @@
       ((and (not fs-none-p) (get opts "allow-priv-isa")) "--allow-priv-isa requires a *-none freestanding target")
       ((and (not wasm-none-p) (get opts "allow-wasm-grow")) "--allow-wasm-grow requires --target wasm32-none")
       ((and (not wasm-none-p) (get opts "allow-wasm-atomics")) "--allow-wasm-atomics requires --target wasm32-none")
+      ((and (get opts "wasm-relaxed-simd") (not (and wasm-none-p (get opts "allow-fp-simd")))) "--wasm-relaxed-simd requires --target wasm32-none --allow-fp-simd")
+      ((and (get opts "a64-i8mm") (not (and (xac-any-a64-target-p opts) (get opts "allow-fp-simd")))) "--a64-i8mm requires an AArch64 target and --allow-fp-simd")
       ((and (get opts "tsan-atomics") (or wasm-none-p (not (null (get opts "bin"))) (not (null (get opts "out-bin"))) (null (get opts "out-obj"))))
        "--tsan-atomics requires --out-obj on a native ELF64 or Mach-O64 target")
       ((and (get opts "allow-tls") (not (get opts "allow-static-mut"))) "--allow-tls requires --allow-static-mut")
@@ -614,6 +620,8 @@
               (cons "allow-tls" "--allow-tls")
               (cons "allow-wasm-grow" "--allow-wasm-grow")
               (cons "allow-wasm-atomics" "--allow-wasm-atomics")
+              (cons "a64-i8mm" "--a64-i8mm")
+              (cons "wasm-relaxed-simd" "--wasm-relaxed-simd")
               (cons "tsan-atomics" "--tsan-atomics")
               (cons "verify-ir" "--verify-ir")))
       ((lambda (rv) (xac-push-opt-flag rv "--emit-leaf-sigs"
@@ -1026,7 +1034,9 @@
       (xac-push-opt-flag
         (xac-push-opt-flag
           (xac-push-opt-kv
-            (xac-push-opt-kv (reverse (list irv-bin "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" path "--wasm-kind" "obj"))
+            (xac-push-opt-kv
+              (xac-push-opt-kv (reverse (list irv-bin "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" path "--wasm-kind" "obj"))
+                "--wasm-feature" (if (get opts "wasm-relaxed-simd") "relaxed-simd" nil))
               "--wasm-trap-import" (xac-fs-wasm-trap-sym opts))
             "--allow-wasm-import" (get opts "allow-wasm-import"))
           "--allow-static-mut" (get opts "allow-static-mut"))
@@ -1059,7 +1069,7 @@
            (r3 (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa")))
            (r3s (xac-push-opt-flag r3 "--smap" (get opts "smap")))
            (r4 (xac-push-opt-flag r3s "--allow-fp-simd" (get opts "allow-fp-simd")))
-           (r4d (xac-push-opt-flag r4 "--a64-dotprod" (equal (get opts "a64-dotprod") "on")))
+           (r4d (xac-push-opt-flag (xac-push-opt-flag r4 "--a64-dotprod" (equal (get opts "a64-dotprod") "on")) "--a64-i8mm" (get opts "a64-i8mm")))
            (r5 (xac-push-opt-flag r4d "--allow-bounded-recursion" (get opts "allow-bounded-recursion")))
            (r6 (xac-push-opt-kv r5 "--max-stack-bytes" (get opts "max-stack-bytes")))
            (r7 (xac-push-opt-flag r6 "--allow-crc32" (get opts "allow-crc32")))

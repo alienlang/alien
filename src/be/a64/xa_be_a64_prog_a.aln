@@ -875,15 +875,15 @@
     ((stp-pre cmp-sp cmp-r-asr ccmp-i stp-q-off cmp-i12 ldur-q stur-q str-rb cmp-r-lsl str-rx v-dup-gpr stlr-x str-rw cmn-i stur-b stur-w
       cmp-r-lsr ldp-q-off ldr-rq dmb-ish str-rq str-b stur-h tst-r v-cmeq clrex isb cmn-i12 str-rh adr-str-x fcmp-d v-add v-smaxv ldur-d
       ldr-rd str-w ldr-q str-h str-d stur-d str-s stur-s str-q str-rd str-rs stp-d-off stlr-w stlr-h stlr-b cmp-r-asr63 tst-r-lsl tst-r-lsr
-      tst-r-asr tst-bm0 dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg nop dmb-oshld dmb-osh dmb-ishld dsb-ish dsb-ishst
+      tst-r-asr tst-bm0 dc-cvau prfm dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg nop dmb-oshld dmb-osh dmb-ishld dsb-ish dsb-ishst
       dsb-sy wfi yield align8 align16 align32 ldr-d ldr-s ldur-s ldr-rs ldp-d-off fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d
       frintp-d frintz-d fmadd-d fmsub-d fcmp-d0 fcsel-d fmov-dd fmov-dx fmov-di scvtf-dx fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s
       fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fmov-sx fmov-si fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b v-mov v-movi0 v-movi-b16
-      v-fmov-s4 v-fmov-d2 v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e
+      v-fmov-s4 v-fmov-d2 v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmgt v-cmhi v-fadd v-fsub v-fmul v-fmul-d2e
       v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0
       v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-saddlp-s4
-      v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b v-ushr v-usra v-sshr v-shl v-addv v-sminv v-dup-elt v-dup-s
-      v-dup-d v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16) t)
+      v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-smmla-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b v-ushr v-usra v-sshr v-shl v-addv v-sminv v-dup-elt v-dup-s
+      v-dup-d v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sadalp-s4 v-uadalp-s4 v-sqxtun-b8 v-sqxtun2-b16 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16) t)
     (else nil)))
 
 ;; True when `ins` writes GPR `x29` or `sp` (`31`) in any destination position.
@@ -1833,19 +1833,19 @@
         scvtf-dx) (cons 0 (xa-be-a64-vbit (nth 1 ins))))
       ((ldp-q-off ldp-d-off ldp-d-post ldp-q-post) (cons 0 (fxor (xa-be-a64-vbit (nth 1 ins)) (xa-be-a64-vbit (nth 2 ins)))))
       ;; Arranged binary V-ops: (op arr vd vn vm)
-      ((v-cmeq v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt
+      ((v-cmeq v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmgt v-cmhi v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt
         v-orr v-and) (cons (fxor (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 4 ins))) (xa-be-a64-vbit (nth 2 ins))))
       ;; Arranged unary V-ops: (op arr vd vn ...)
       ((v-smaxv v-fsqrt v-ushr v-sshr v-shl v-addv v-sminv v-dup-elt) (cons (xa-be-a64-vbit (nth 3 ins)) (xa-be-a64-vbit (nth 2 ins))))
       ((v-smov-b fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-h v-smov-s) (cons (xa-be-a64-vbit (nth 2 ins)) 0))
       ;; Unary V-ops: (op vd vn ...)
       ((fmov-dd fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fsqrt-s fneg-s fabs-s cnt-8b
-        addv-8b v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32 v-rev64 v-rbit v-rev32-h v-rev64-s4
+        addv-8b v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32 v-rev64 v-rbit v-rev32-h v-rev64-s4
         v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-dup-s v-dup-d v-shl-s4 v-sqxtn-h4 v-sqxtun-b8) (cons (xa-be-a64-vbit (nth 2 ins)) (xa-be-a64-vbit (nth 1 ins))))
       ;; Unary RMW V-ops: preserve/read low/unwritten bits of vd (includes FCVTN2 Vd.8H, Vn.4S).
-      ((v-sri-s4 v-ins-s v-ins-b1-8 v-ins-elt-s v-fcvtn2-h v-sqxtn2-h8 v-sqxtun2-b16) (let ((d (xa-be-a64-vbit (nth 1 ins)))) (cons (fxor d (xa-be-a64-vbit (nth 2 ins))) d)))
+      ((v-sri-s4 v-ins-s v-ins-b1-8 v-ins-elt-s v-fcvtn2-h v-sqxtn2-h8 v-sadalp-s4 v-uadalp-s4 v-sqxtun2-b16) (let ((d (xa-be-a64-vbit (nth 1 ins)))) (cons (fxor d (xa-be-a64-vbit (nth 2 ins))) d)))
       ;; Unarranged 3-operand RMW V-op: (v-sdot-s4 vd vn vm) reads & writes vd.
-      ((v-sdot-s4 v-udot-s4) (let ((d (xa-be-a64-vbit (nth 1 ins)))) (cons (fxor d (fxor (xa-be-a64-vbit (nth 2 ins)) (xa-be-a64-vbit (nth 3 ins)))) d)))
+      ((v-sdot-s4 v-udot-s4 v-smmla-s4) (let ((d (xa-be-a64-vbit (nth 1 ins)))) (cons (fxor d (fxor (xa-be-a64-vbit (nth 2 ins)) (xa-be-a64-vbit (nth 3 ins)))) d)))
       ;; Binary V-ops: (op vd vn vm ...)
       ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s fcsel-d fcsel-s v-fmul-d2e v-fmul-s4e v-fmul-s2e v-zip1-d v-zip2-d
         v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-uzp1-s4 v-ext v-tbl1-16b v-pmull v-pmull2 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-umull-s2 v-smull-s2
@@ -2090,7 +2090,7 @@
 (def- xa-be-a64-vopt-rw-src (ins (vd i64) (vk i64))
   (let ((op (car ins)))
     (case op
-      ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+      ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi
         v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt v-orr v-and)
        (list op (nth 1 ins) (nth 2 ins)
          (if (equal (nth 3 ins) vd) vk (nth 3 ins))
@@ -2103,19 +2103,36 @@
        (if (fx= (xa-list-len ins) 5)
          (list op (nth 1 ins) (nth 2 ins) (if (equal (nth 3 ins) vd) vk (nth 3 ins)) (nth 4 ins))
          (list op (nth 1 ins) (nth 2 ins) (if (equal (nth 3 ins) vd) vk (nth 3 ins)))))
-      ((v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32 v-rev64 v-sqxtn-h4 v-sqxtun-b8)
+      ((v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32 v-rev64 v-sqxtn-h4 v-sqxtun-b8)
        (list op (nth 1 ins) (if (equal (nth 2 ins) vd) vk (nth 2 ins))))
-      ((v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-uzp1-s4 v-tbl1-16b v-pmull v-pmull2 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4)
+      ((v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-uzp1-s4 v-tbl1-16b v-pmull v-pmull2 v-umull-h8 v-umull2-h8 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-faddp-s4)
        (list op (nth 1 ins) (if (equal (nth 2 ins) vd) vk (nth 2 ins)) (if (equal (nth 3 ins) vd) vk (nth 3 ins))))
       ((v-fmul-d2e v-ext)
        (list op (nth 1 ins) (if (equal (nth 2 ins) vd) vk (nth 2 ins)) (if (equal (nth 3 ins) vd) vk (nth 3 ins)) (nth 4 ins)))
       ((v-fmul-s4e v-fmul-s2e)
        (let ((nm (if (equal (nth 3 ins) vd) vk (nth 3 ins))))
          (if (fx> nm 15) nil (list op (nth 1 ins) (if (equal (nth 2 ins) vd) vk (nth 2 ins)) nm (nth 4 ins)))))
-      ((str-q stur-q) (list op (if (equal (nth 1 ins) vd) vk (nth 1 ins)) (nth 2 ins) (nth 3 ins)))
+      ((str-q stur-q str-rq) (cons op (cons (if (equal (nth 1 ins) vd) vk (nth 1 ins)) (cddr ins))))
+      ;; Accumulating ops also read their destination, which must not be the forwarded register.
+      ((v-sadalp-s4 v-uadalp-s4) (if (equal (nth 1 ins) vd) nil (list op (nth 1 ins) vk)))
+      ((v-sdot-s4 v-udot-s4 v-smmla-s4)
+       (if (equal (nth 1 ins) vd) nil
+         (list op (nth 1 ins) (if (equal (nth 2 ins) vd) vk (nth 2 ins)) (if (equal (nth 3 ins) vd) vk (nth 3 ins)))))
+      ((v-fmla v-fmls v-mla v-bsl)
+       (if (equal (nth 2 ins) vd) nil
+         (list op (nth 1 ins) (nth 2 ins) (if (equal (nth 3 ins) vd) vk (nth 3 ins)) (if (equal (nth 4 ins) vd) vk (nth 4 ins)))))
       (stp-q-off
        (list op (if (equal (nth 1 ins) vd) vk (nth 1 ins)) (if (equal (nth 2 ins) vd) vk (nth 2 ins)) (nth 3 ins) (nth 4 ins)))
       (else nil))))
+
+;; True when no instruction of `xs` reads the register of bit `vdb` before one overwrites it, or the block ends with it dead.
+(def- xa-be-a64-vopt-vdead-p (xs (vdb i64) (blk-lout i64)) -> bool
+  (if (null xs) (fx= (fxand blk-lout vdb) 0)
+    (let ((ud (xa-be-a64-vreg-ud (car xs))))
+      (cond
+        ((or (eq ud 'call) (null ud) (not (fx= (fxand (car ud) vdb) 0))) nil)
+        ((not (fx= (fxand (cdr ud) vdb) 0)) t)
+        (t (xa-be-a64-vopt-vdead-p (cdr xs) vdb blk-lout))))))
 
 ;; Scan forward in same block replacing reads of `vd` with `vk` until `vd` is killed (or block ends with `vd` dead in `blk-lout`).
 (def- xa-be-a64-vopt-fwd-vreg (xs (vd i64) (vk i64) (blk-lout i64) acc)
@@ -2133,6 +2150,9 @@
            (cond
              ((and (fx= (fxand u vdb) 0) (not (fx= (fxand d vdb) 0)))
               (xa-rev-prepend acc xs))
+             ;; An op that reads `vd` and overwrites `vk` still sees the old `vk`, but nothing after it may need `vd`.
+             ((and (not (fx= (fxand d vkb) 0)) (fx= (fxand d vdb) 0) (not (fx= (fxand u vdb) 0)) (xa-be-a64-vopt-vdead-p (cdr xs) vdb blk-lout))
+              (let ((ni (xa-be-a64-vopt-rw-src ins vd vk))) (if (null ni) nil (xa-rev-prepend (cons ni acc) (cdr xs)))))
              ((not (fx= (fxand d vkb) 0)) nil)
              ((fx= (fxand u vdb) 0)
               (xa-be-a64-vopt-fwd-vreg (cdr xs) vd vk blk-lout (cons ins acc)))
@@ -2167,6 +2187,10 @@
                (if (not (null fw))
                  (xa-be-a64-vdup-rw-blk fw am1 blk-lout (cons ins acc) t)
                  (xa-be-a64-vdup-rw-blk r1 am1 blk-lout (cons ins acc) chg))))))
+        ;; Forward reads of a full-register copy to its source, which leaves the copy dead for the local pass.
+        ((and (eq op 'v-mov) (numberp (nth 1 ins)) (numberp (nth 2 ins)) (not (fx= (nth 1 ins) (nth 2 ins))))
+         (let ((fw (xa-be-a64-vopt-fwd-vreg r1 (nth 1 ins) (nth 2 ins) blk-lout nil)) (am1 (xa-be-a64-vdup-kill am (xa-be-a64-vbit (nth 1 ins)) nil)))
+           (xa-be-a64-vdup-rw-blk (if (null fw) r1 fw) am1 blk-lout (cons ins acc) (or chg (not (null fw))))))
         ;; Fold `(v-fmul arr vd vn vm)` -> `(v-fmul-{d2e,s4e,s2e} vd vn src idx)` preserving exact operand order (100% NaN bit-exact!).
         ((and (eq op 'v-fmul) (not (null am)) (numberp (nth 2 ins)) (numberp (nth 3 ins)) (numberp (nth 4 ins)))
          (let* ((arr (nth 1 ins)) (vd (nth 2 ins)) (vn (nth 3 ins)) (vm (nth 4 ins))
@@ -2193,12 +2217,12 @@
     ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fcsel-d fmov-di fmov-dx scvtf-dx fcvt-ds
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcsel-s fmov-si fmov-sx fcvt-sd fcvt-sh fcvt-hs
       ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq
-      v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-dup-s v-dup-d
+      v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-dup-s v-dup-d
       v-fmul-d2e v-fmul-s4e v-fmul-s2e v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-uzp1-s4 v-ext v-tbl1-16b
       v-pmull v-pmull2 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-umull-s2 v-smull-s2 v-addp-s4 v-faddp-s4
       v-rev32 v-rev64 v-rbit v-rev32-h v-rev64-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sqxtn-h4 v-sqxtun-b8)
      1)
-    ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+    ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi
       v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fcmeq v-fcmgt v-orr v-and v-ushr v-sshr v-shl
       v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt)
      2)
@@ -2392,7 +2416,7 @@
 (def- xa-be-a64-qpair-mid-ok-p (ins (base i64)) -> bool
   (or (xa-be-a64-xdbg-lbl-p ins)
       (case (car ins)
-        ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+        ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi
           v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
           v-fmul-d2e v-fmul-s4e v-fmul-s2e v-orr v-and v-eor v-bsl v-mov v-movi0
           v-ushr v-sshr v-shl v-dup-elt v-fcvtl v-fcvtl2 v-sxtl v-zip1-d v-zip2-d
@@ -2405,13 +2429,13 @@
 (def- xa-be-a64-qpair-rename (ins (old-v i64) (new-v i64))
   (let ((op (car ins)))
     (case op
-      ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+      ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi
         v-fadd v-fsub v-fmul v-fdiv v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-bsl)
        (list op (nth 1 ins)
          (if (equal (nth 2 ins) old-v) new-v (nth 2 ins))
          (if (equal (nth 3 ins) old-v) new-v (nth 3 ins))
          (if (equal (nth 4 ins) old-v) new-v (nth 4 ins))))
-      ((v-sdot-s4 v-udot-s4)
+      ((v-sdot-s4 v-udot-s4 v-smmla-s4)
        (list op (if (equal (nth 1 ins) old-v) new-v (nth 1 ins))
              (if (equal (nth 2 ins) old-v) new-v (nth 2 ins))
              (if (equal (nth 3 ins) old-v) new-v (nth 3 ins))))
@@ -2530,7 +2554,7 @@
 (def- xa-be-a64-qstpair-mid-ok-p (ins) -> bool
   (or (xa-be-a64-xdbg-lbl-p ins)
       (case (car ins)
-        ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
+        ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi
           v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
           v-fmul-d2e v-fmul-s4e v-fmul-s2e v-orr v-and v-eor v-bsl v-mov v-movi0
           v-ushr v-sshr v-shl v-dup-elt v-fcvtl v-fcvtl2 v-sxtl v-zip1-d v-zip2-d

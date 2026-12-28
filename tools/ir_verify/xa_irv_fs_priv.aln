@@ -20,10 +20,24 @@
 (def xav-rt-x64-priv-ok-p ((rt-tbls any)) -> bool
   (and (xav-rt-strict-unpriv-p rt-tbls) (xav-rt-allow-priv-isa-p rt-tbls)))
 
-;; Validate x86-64 privileged (`421..439`) and MXCSR (`476..477`) opcodes with explicit `allow-fp` gating.
+;; True when `imm` is one of the packed SSE2 forms that share the operand shape of op 155, 220 or 221: 257 `cvtdq2ps` and
+;; 258 `cvtps2dq` for 155; `256 + opcode` for the two-operand `66 0F` forms of 221; `256 * row + count` with a count below the
+;; lane width for the shifts of 220 (rows `psraw psrlw psllw psrad psrld pslld`, row 0 being the plain form).
+(def xav-sse-ext-p ((op i64) imm) -> bool
+  (if (not (fixnump imm)) nil
+    (case op
+      (155 (or (fx= imm 257) (fx= imm 258)))
+      (221 (not (null (member imm '(357 373 374 490 494 505 509)))))
+      (220 (let ((row (fxshr imm 8))) (and (fx>= row 1) (fx<= row 5) (fx<= (fxand imm 255) (if (fx< row 3) 15 31)))))
+      (else nil))))
+
+;; Validate x86-64 privileged (`421..439`), MXCSR (`476..477`) and prefetch (`478`) opcodes with explicit `allow-fp` gating.
 (def xav-amir-check-p3-isa-fp ((ins list) (fn-name str) (idx i64) (strict-p bool) (allow-priv bool)
                                (allow-fp bool) (op i64) (alen i64)) -> (? str)
   (cond
+    ((fx= op 478)
+     (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) -2147483648) (fx<= (xav-i2 ins) 2147483647)) nil
+       (cat fn-name "@" (str idx) ": invalid prefetcht0 memory operand in op 478")))
     ((or (fx= op 476) (fx= op 477))
      (cond
        ((and strict-p (not allow-fp))
@@ -73,7 +87,7 @@
       (426 (values 16 0 0 0))
       (427 (values 2066 0 0 0))
       ((428 433) (values 0 b1 0 0))
-      ((429 430 431 432 476 477) (values b1 0 0 0))
+      ((429 430 431 432 476 477 478) (values b1 0 0 0))
       (434 (values b2 0 0 0))
       ;; `fxsave64 [rsp]` only fetches MXCSR_MASK: the vector registers it dumps are never read back, so stale ones are fine.
       (435 (values b1 0 (if (fx= b1 16) 0 65535) 0))
@@ -99,6 +113,7 @@
       (xav-gen-cross 438 (list rs))
       (xav-gen-cross 476 (list rs '(0 -16 128)))
       (xav-gen-cross 477 (list rs '(0 -16 128)))
+      (xav-gen-cross 478 (list rs '(0 -16 128)))
       (append '((421) (422) (423) (424) (425) (426) (427) (439))))))
 
 ;; Validate SIB load/store/lea/rmw operands factored out of `xav-amir-check-inst-bounds`.
@@ -402,8 +417,8 @@
     (let ((op (car ins)) (alen (xav-list-len ins)))
       (cond
         ((fx< alen 1) (cat fn-name "@" (str idx) ": malformed dotted MIR instruction"))
-        ((or (not (fixnump op)) (fx< op 0) (fx> op 477) (and (fx> op 454) (fx< op 476)) (fx= op 149) (fx= op 182))
-         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..454, 476..477: " (str op)))
+        ((or (not (fixnump op)) (fx< op 0) (fx> op 478) (and (fx> op 454) (fx< op 476)) (fx= op 149) (fx= op 182))
+         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..454, 464..471, 476..478: " (str op)))
         ((or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 47))
          (if (and (fx= alen 2) (xav-lbl-operand-ok-p (xav-i1 ins))) nil
            (cat fn-name "@" (str idx) ": invalid label/jump/call operand in op " (str op))))
@@ -2291,22 +2306,56 @@
       ((and (equal d0 (car sp)) (< (nth 1 k) (cdr sp))) nil)
       (t "v.extract lane out of range or element mismatch"))))
 
-;; Independently verify the exact native NEON AIR signatures.
+;; Result and operand types of each native lane operation kind, or nil. `imm15` and `imm31` are shift counts.
+(def- xav-air-neon-sig ((kind str)) -> any
+  (cond
+    ((not (null (member kind '("udot" "sdotp" "udotp" "smmla" "rdot.i32")))) '("vec:i32:4" "vec:i32:4" "vec:i8:16" "vec:i8:16"))
+    ((equal kind "rdot.i16") '("vec:i16:8" "vec:i8:16" "vec:i8:16"))
+    ((or (equal kind "add-f32") (equal kind "max-f32") (equal kind "min-f32")) '("f32" "vec:f32:4"))
+    ((equal kind "add-i32") '("i64" "vec:i32:4"))
+    ((or (equal kind "lo-i16") (equal kind "hi-i16")) '("vec:i32:4" "vec:i16:8"))
+    ((or (equal kind "lo-i8") (equal kind "hi-i8") (equal kind "lo-u8") (equal kind "hi-u8")) '("vec:i16:8" "vec:i8:16"))
+    ((equal kind "s32.f32") '("vec:f32:4" "vec:i32:4"))
+    ((equal kind "f32.s32") '("vec:i32:4" "vec:f32:4"))
+    ((not (null (member kind '("shl.i16" "ashr.i16" "lshr.i16")))) '("vec:i16:8" "vec:i16:8" "imm15"))
+    ((not (null (member kind '("shl.i32" "ashr.i32" "lshr.i32")))) '("vec:i32:4" "vec:i32:4" "imm31"))
+    ((equal kind "ugt.i8") '("vec:i8:16" "vec:i8:16" "vec:i8:16"))
+    ((not (null (member kind '("add.i16" "sub.i16" "mul.i16" "min.i16" "max.i16" "eq.i16" "gt.i16" "umin.i16" "umax.i16" "ugt.i16"))))
+     '("vec:i16:8" "vec:i16:8" "vec:i16:8"))
+    ((not (null (member kind '("addp.i32" "eq.i32" "umin.i32" "umax.i32" "ugt.i32")))) '("vec:i32:4" "vec:i32:4" "vec:i32:4"))
+    (t nil)))
+
+;; True when `args` match the expected operand types exactly.
+(def- xav-air-neon-args-ok-p (args (sig xai-str-list) (val-ty xai-str-str-map)) -> bool
+  (cond
+    ((null sig) (null args))
+    ((not (pairp args)) nil)
+    ((or (equal (car sig) "imm15") (equal (car sig) "imm31"))
+     (let ((k (car args)))
+       (and (xav-air-int-imm-p k) (integerp (nth 1 k)) (>= (nth 1 k) 0) (<= (nth 1 k) (if (equal (car sig) "imm15") 15 31))
+            (xav-air-neon-args-ok-p (cdr args) (cdr sig) val-ty))))
+    (t (and (equal (car sig) (xav-air-opnd-ty (car args) val-ty)) (xav-air-neon-args-ok-p (cdr args) (cdr sig) val-ty)))))
+
+;; Independently verify the exact native lane operation signatures.
 (def xav-air-neon-typing-err ((dsts xai-str-pair-list) args (val-ty xai-str-str-map)) -> (? str)
   (let* ((tag (xav-air-nth-opnd args 0))
-         (kind (if (xav-air-sym-opnd-p tag) (xav-air-id (nth 1 tag)) ""))
-         (sig (cond ((equal kind "udot") '("vec:i32:4" "vec:i32:4" "vec:i8:16" "vec:i8:16"))
-                    ((or (equal kind "add-f32") (equal kind "max-f32") (equal kind "min-f32")) '("f32" "vec:f32:4"))
-                    ((equal kind "add-i32") '("i64" "vec:i32:4"))
-                    ((or (equal kind "lo-i16") (equal kind "hi-i16")) '("vec:i32:4" "vec:i16:8"))
-                    ((or (equal kind "lo-i8") (equal kind "hi-i8") (equal kind "lo-u8") (equal kind "hi-u8"))
-                     '("vec:i16:8" "vec:i8:16"))
-                    (t nil))))
-    (if (and (pairp sig) (equal (len args) (len sig))
-             (null (xav-air-dst1-err dsts (car sig) "v.neon"))
-             (equal (nth 1 sig) (xav-air-opnd-ty (xav-air-nth-opnd args 1) val-ty))
-             (or (not (equal kind "udot"))
-                 (and (equal "vec:i8:16" (xav-air-opnd-ty (xav-air-nth-opnd args 2) val-ty))
-                      (equal "vec:i8:16" (xav-air-opnd-ty (xav-air-nth-opnd args 3) val-ty)))))
+         (sig (if (xav-air-sym-opnd-p tag) (xav-air-neon-sig (xav-air-id (nth 1 tag))) nil)))
+    (if (and (pairp sig) (null (xav-air-dst1-err dsts (car sig) "v.neon")) (xav-air-neon-args-ok-p (cdr args) (cdr sig) val-ty))
       nil
       "invalid v.neon operands or result")))
+
+;; Independently verify `l.prefetch addr disp`: no result, one address in a variable, and a displacement every target can encode.
+(def xav-air-prefetch-typing-err ((dsts xai-str-pair-list) args (val-ty xai-str-str-map)) -> (? str)
+  (let ((k (xav-air-nth-opnd args 1)) (ty (xav-air-opnd-ty (xav-air-nth-opnd args 0) val-ty)))
+    (cond
+      ((pairp dsts) "l.prefetch cannot have a destination")
+      ((not (and (equal (len args) 2) (or (equal ty "i64") (equal ty "ptr")))) "l.prefetch requires one address and one displacement")
+      ((not (xav-air-var-opnd-p (xav-air-nth-opnd args 0))) "l.prefetch address must be a variable")
+      ((not (and (xav-air-int-imm-p k) (integerp (nth 1 k)) (>= (nth 1 k) 0) (<= (nth 1 k) 32760) (= (mod (nth 1 k) 8) 0)))
+       "l.prefetch displacement must be a multiple of 8 in 0..32760")
+      (t nil))))
+
+;; True for `(prfm xb disp)` with a general base register and an encodable scaled displacement.
+(def xav-a64-prfm-ok-p ((ins list) (n i64)) -> bool
+  (let ((b (if (fx= n 3) (nth 1 ins) nil)) (d (if (fx= n 3) (nth 2 ins) nil)))
+    (and (fixnump b) (fx>= b 0) (fx<= b 30) (fixnump d) (fx>= d 0) (fx<= d 32760) (fx= (fxand d 7) 0))))

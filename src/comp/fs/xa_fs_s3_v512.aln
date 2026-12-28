@@ -805,6 +805,11 @@
 (def xa-s3-v512-audit-mod (m exts)
   (let ((cm (xa-v5-ext-contracts exts (xa-v5-contracts (xa-air-mod-funcs m) (map)))))
     (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-v5-audit-fns (xa-air-mod-funcs m) cm nil) (xa-air-mod-attrs m))))
+;; True when the CPU-feature checks have work in functions `fns`: one uses AVX2 or AVX-512, or an imported leaf of `exts` needs it.
+(def xa-s3-v512-guarded-p (fns exts)
+  (if (null fns) (fx> (map-len (xa-v5-ext-contracts exts (map))) 0)
+    (or (xa-s3-v512-fn-p (car fns)) (not (fx= (xa-v5-fn-bits (xa-air-fn-attrs (car fns))) 0)) (xa-s3-v256-avx2-p (car fns))
+        (xa-s3-v512-guarded-p (cdr fns) exts))))
 ;;; ============================================================================
 ;;; 7. One-Time CPU Detection
 ;;; ============================================================================

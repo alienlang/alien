@@ -1,0 +1,606 @@
+#!/usr/bin/env alien-run
+;;; Differential test for the Typed Alien-S v128 integer, matrix-multiply, relaxed-dot and prefetch operations.
+;;; Every operation runs on AArch64 (QEMU), x86-64 and Wasm32 (Node) over shared inputs, and each result lane is compared
+;;; with a scalar integer reference computed here, once in a plain leaf and once between calls with stack arguments while more
+;;; vectors are live than there are registers. The suite also checks instruction selection, helper inlining, the look-ahead loop
+;;; fast path, the feature-flag contracts, and that `-O2` verifies every `ext/` module that `-O1` does.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Expression over `c`, `a`, `b`; reference; lane bits; immediate.
+(type nv-op (tuple str symbol i64 i64))
+
+;; Path of tool `nm`, or `nm` itself when it is not installed.
+(def- nv-tool ((nm str)) -> str (!io !exec !fs)
+  (let ((p (sh/which nm))) (if (stringp p) p nm)))
+
+;; Run one command, finding a bare program name on `PATH`, and keep its diagnostic on failure.
+(def- nv-run ((args (list str))) -> str (!io !exec !fs)
+  (let* ((r (sys-exec (if (s/contains (car args) "/") args (cons (nv-tool (car args)) (cdr args))) "")) (out (cat (at r 1) (at r 2))))
+    (if (= (at r 0) 0) out
+      (error (cat (format-sexp args) " exited " (str (at r 0)) "\n" out)))))
+
+;; Require a failing command to print `needle`.
+(def- nv-reject ((what str) (args (list str)) (needle str)) -> any (!io !exec)
+  (let* ((r (sys-exec args "")) (out (cat (at r 1) (at r 2))))
+    (if (and (not (= (at r 0) 0)) (s/contains out needle)) (print (cat "[PASS] rejects " what))
+      (error (cat what ": expected rejection containing " needle "\n" out)))))
+
+;;; ---- Operations under test ----
+
+;; Lane-wise binary operations of one shape, and shifts at the boundary counts.
+(def- nv-shape-ops ((shape str) (w i64)) -> (list nv-op)
+  (let* ((bin (lambda (sg nm ref) (vec (cat "(v128-" sg shape "-" nm " a b)") ref w 0)))
+         (sh (lambda (nm ref k) (vec (cat "(v128-i" shape "-" nm " a " (str k) ")") ref w k)))
+         (base (list (bin "i" "add" 'add) (bin "i" "sub" 'sub) (bin "i" "min" 'min) (bin "i" "max" 'max) (bin "i" "eq" 'eq)
+                     (bin "i" "gt" 'gt) (bin "i" "lt" 'lt) (bin "u" "gt" 'ugt) (bin "u" "lt" 'ult))))
+    (if (= w 8) (append base (list (vec "(v128-u8x16-min a b)" 'umin 8 0) (vec "(v128-u8x16-max a b)" 'umax 8 0)))
+      (append base
+        (list (bin "i" "mul" 'mul) (bin "u" "min" 'umin) (bin "u" "max" 'umax)
+              (sh "shl" 'shl 0) (sh "shl" 'shl 1) (sh "shl" 'shl 7) (sh "shl" 'shl (- w 1))
+              (sh "ashr" 'ashr 0) (sh "ashr" 'ashr 1) (sh "ashr" 'ashr 7) (sh "ashr" 'ashr (- w 1))
+              (sh "lshr" 'lshr 0) (sh "lshr" 'lshr 1) (sh "lshr" 'lshr 7) (sh "lshr" 'lshr (- w 1)))))))
+
+;; Operations available on every target. The `c c` and `b b` forms make the register allocator share registers.
+(def- nv-common-ops () -> (list nv-op)
+  (append (nv-shape-ops "8x16" 8) (append (nv-shape-ops "16x8" 16) (append (nv-shape-ops "32x4" 32)
+    (list (vec "(v128-i32x4-addp a b)" 'addp 32 0)
+          (vec "(v128-i32x4->f32x4 a)" 'i2f 32 0) (vec "(v128-f32x4->i32x4 b)" 'f2i 32 0)
+          (vec "(v128-smmla-i8->i32 c a b)" 'smmla 32 0)
+          (vec "(v128-sdot-i8->i32 c a b)" 'sdot 32 0) (vec "(v128-udot-u8->i32 c a b)" 'udot 32 0)
+          (vec "(v128-sdot-pairs-i8->i32 c a b)" 'sdotp 32 0) (vec "(v128-udot-pairs-u8->i32 c a b)" 'udotp 32 0)
+          (vec "(v128-sdot-pairs-i8->i32 a a b)" 'sdotp-aab 32 0) (vec "(v128-smmla-i8->i32 b a b)" 'smmla-bab 32 0)
+          ;; Private helpers, which `-O2` inlines. Both must give what a call gives.
+          (vec "(v128-splat-i64 (call-leaf h_dot inp (* i 48)))" 'hsum 64 0)
+          (vec "(v128-splat-f32 (call-leaf h_fsum inp (+ (* i 48) 16)))" 'fsum 32 0)
+          (vec "(v128-splat-f32 (call-leaf h_fext inp (+ (* i 48) 16)))" 'fext 32 0)
+          (vec "(v128-splat-f32 (v128-f32x4-hsum (v128-i32x4->f32x4 (v128-i32x4-ashr a 12))))" 'fsum 32 0)
+          (vec "(v128-i32x4-add a (v128-splat-i32 (call-leaf h_clamp (v128-extract-i32 c 0))))" 'clamp 32 0))))))
+
+;; Relaxed dots. The seven-bit operand is masked so that every engine must agree.
+(def- nv-relaxed-ops () -> (list nv-op)
+  (list (vec "(v128-relaxed-dot-i8-i7->i16 a (v128-u8x16-and b m7))" 'rdot16 16 0)
+        (vec "(v128-relaxed-dot-add-i8-i7->i32 c a (v128-u8x16-and b m7))" 'rdot32 32 0)))
+
+;; Repeat `(f k)` for `k` below 16.
+(def- nv-each16 ((f (fn (i64) str)) (k i64) (acc str)) -> str (if (= k 16) acc (nv-each16 f (+ k 1) (cat acc (f k)))))
+
+;; Body of one loop iteration that applies `expr` between two calls with stack arguments, while 16 more vectors are live, one
+;; more than x86-64 can keep in registers. Their exclusive or is taken right after the operation, so that every register is in
+;; use exactly there, and each bit of it that the operation changed is set in the result. A horizontal sum stays live across the
+;; second call, so x86-64 keeps it on the stack and must borrow a live register to compute it.
+(def- nv-busy-body ((expr str)) -> str
+  (let* ((ld (lambda ((k i64)) (cat "(load-v128 inp (+ (* i 48) " (str k) "))"))) (at-i "(+ off (* i 16))") (put (cat "\n        (put-v128! out " at-i " "))
+         (held (s/starts-with expr "(v128-splat-f32 (v128-f32x4-hsum ")) (far "\n        (set! acc (+ acc (call-leaf h_far inp i 7 6 5 4 3 2 1)))")
+         (fold (cat (nv-each16 (lambda ((k i64)) (cat (if (= k 0) "" " ") (if (= k 15) "" "(v128-u8x16-xor ") "p" (str k))) 0 "") ")))))))))))))))"))
+         (check (cat (nv-each16 (lambda ((k i64)) (cat "\n          (set! bad (v128-u8x16-xor bad " (ld k) "))")) 0 "")
+                  put "(v128-u8x16-or bad (load-v128 out " at-i ")))")))
+    (cat "(set! acc (+ acc (call-leaf h_far inp i 1 2 3 4 5 6 7)))
+      (let ((c v128 " (ld 0) ") (a v128 " (ld 16) ") (b v128 " (ld 32) ")"
+      (nv-each16 (lambda ((k i64)) (cat " (p" (str k) " v128 " (ld k) ")")) 0 "") ")"
+      (if held
+        (cat "\n        (let ((r f32 " (sub expr (len "(v128-splat-f32 ") (- (len expr) 1)) "))" put fold ")" far
+             "\n        (let ((bad v128 (load-v128 out " at-i ")))" put "(v128-splat-f32 r))" check ")))")
+        (cat put expr ")\n        (let ((bad v128 " fold "))" check ")" far ")")))))
+
+;; One leaf per operation: apply it to case `i` and store 16 bytes at `off + 16 * i`. The prefetch reaches far past the
+;; buffer, which must have no effect. With `busy`, use `nv-busy-body` instead.
+(def- nv-leaves ((ops (list nv-op)) (busy bool) (k i64) (acc str)) -> str
+  (if (null ops) acc
+    (nv-leaves (cdr ops) busy (+ k 1)
+      (cat acc "(def- t_" (str k) " ((inp (ptr u8)) (out (ptr u8 mut)) (off i64) (n i64)) -> i64
+  (let ((i i64 0) (acc i64 0) (m7 v128 (v128-splat-u8 127)))
+    (while (< i n)
+      "
+        (if busy (nv-busy-body (at (car ops) 0))
+          (cat "(prefetch-read inp (+ (* i 48) 1048576))
+      (let ((c v128 (load-v128 inp (* i 48))) (a v128 (load-v128 inp (+ (* i 48) 16))) (b v128 (load-v128 inp (+ (* i 48) 32))))
+        (put-v128! out (+ off (* i 16)) " (at (car ops) 0) "))"))
+        "
+      (set! i (+ i 1)))
+    (return acc)))\n"))))
+
+;; Calls of every leaf, each with its own output region.
+(def- nv-calls ((k i64) (n i64) (acc str)) -> str
+  (if (= k n) acc (nv-calls (+ k 1) n (cat acc "\n  (call-leaf t_" (str k) " inp out (* " (str (* k 16)) " n) n)"))))
+
+;; Private helper with stack arguments that is too large to inline.
+(def- nv-far-src () -> str
+  "(def- h_far ((p (ptr u8)) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64
+  (let ((s i64 0) (j i64 0))
+    (while (< j b) (set! s (+ (* s 31) (bit-xor a (ptr-load-u8 p j)))) (set! j (+ j 1)))
+    (set! j 0)
+    (while (< j c) (set! s (+ (* s 7) (+ d (bit-xor e (+ f (+ g h)))))) (set! j (+ j 1)))
+    (return s)))\n")
+
+;; Complete module. `t_loop` sums `len` 32-bit lanes with a look-ahead test and an index that needs scaling, for the lengths
+;; -6 to n - 7 and, first of all, the most negative one.
+(def- nv-source ((ops (list nv-op)) (busy bool)) -> str
+  (let ((k (len ops)))
+    (cat "(def- h_dot ((p (ptr u8)) (o i64)) -> i64
+  (return (v128-reduce-add-i32 (v128-sdot-i8->i32 (v128-splat-i32 0) (load-v128 p (+ o 16)) (load-v128 p (+ o 32))))))
+(def- h_clamp ((x i64)) -> i64 (if (> x 1000) (return 1000)) (return x))
+"
+      (nv-far-src) "(def- h_fsum ((p (ptr u8)) (o i64)) -> f32
+  (let ((s f32 (v128-f32x4-hsum (v128-i32x4->f32x4 (v128-i32x4-ashr (load-v128 p o) 12)))) (q i64 (call-leaf h_far p o 1 2 3 4 5 6 7)))
+    (if (= q -1) (return (f32 0.0)))
+    (return s)))
+(def- h_fext ((p (ptr u8)) (o i64)) -> f32
+  (let ((v v128 (v128-i32x4->f32x4 (v128-i32x4-ashr (load-v128 p o) 12))) (q i64 (call-leaf h_far p o 1 2 3 4 5 6 7)))
+    (if (= q -1) (return (f32 0.0)))
+    (return (v128-f32x4-extract v 2))))\n"
+      (nv-leaves ops busy 0 "")
+      "(def- t_loop ((w (ptr f32)) (out (ptr u8 mut)) (off i64) (n i64)) -> i64
+  (let ((k i64 0))
+    (while (< k n)
+      (let ((i i64 0) (len i64 (if (= k 0) (bit-not 9223372036854775807) (- k 7))) (s0 v128 (v128-splat-i32 0)) (s1 v128 (v128-splat-i32 0)))
+        (while (<= (+ i 8) len)
+          (set! s0 (v128-i32x4-add s0 (load-v128 w i)))
+          (set! s1 (v128-i32x4-add s1 (load-v128 w (+ i 4))))
+          (set! i (+ i 8)))
+        (put-v128! out (+ off (* k 16)) (v128-i32x4-add s0 (v128-i32x4-shl s1 1))))
+      (set! k (+ k 1)))
+    (return 0)))
+(def nv_run ((inp (ptr u8)) (w (ptr f32)) (out (ptr u8 mut)) (n i64)) -> i64"
+      (nv-calls 0 k "") "\n  (call-leaf t_loop w out (* " (str (* k 16)) " n) n)\n  (return 0))\n")))
+
+;;; ---- Inputs ----
+
+;; Next state of a 31-bit linear congruential generator.
+(def- nv-next ((x i64)) -> i64 (fxand (+ (* x 69069) 12345) 2147483647))
+
+;; 32-bit patterns whose conversion, order or product is a boundary case, as integers and as f32 values.
+(def- nv-edges () -> (list i64)
+  '(0 1 2147483647 2147483648 4294967295 2155905152 2139062143 2147450880 32768 16777217 16777219 33554435
+    2147483584 2147483585 1056964608 3204448256 1069547520 1075838976 3217031168 1325400063 1325400064 3472883712 3472883713
+    2139095040 4286578688 2143289344 2139095041 4290772993 1 2147483649 1056964609 1056964607))
+
+;; Input words of `n` cases (12 per case): a third edge patterns, a third edge bytes, and a third random.
+(def- nv-words ((i i64) (n i64) (x i64) (edges (list i64)) (acc (list i64))) -> (list i64)
+  (if (= i n) (reverse acc)
+    (let* ((x1 (nv-next x)) (x2 (nv-next x1)) (sel (mod (/ i 12) 3)) (eb '(0 1 127 128 129 255 128 128))
+           (pick (lambda (sh) (nth (fxand (fxshr x1 sh) 7) eb)))
+           (word (cond ((= sel 0) (nth (mod (fxshr x1 8) (len edges)) edges))
+                       ((= sel 1) (+ (pick 8) (+ (* 256 (pick 12)) (+ (* 65536 (pick 16)) (* 16777216 (pick 20))))))
+                       (t (fxand (fxxor x1 (* 65536 (fxand x2 65535))) 4294967295)))))
+      (nv-words (+ i 1) n x2 edges (cons word acc)))))
+
+;; Comma-separated decimal words.
+(def- nv-csv ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) ",") (nv-csv (cdr xs) (cons (str (car xs)) acc))))
+
+;; Copy `xs` into `v` from index `i`.
+(def- nv-fill ((xs (list i64)) (i i64) (v (!vec i64))) -> (vec i64)
+  (if (null xs) v (nv-fill (cdr xs) (+ i 1) (vec-set v i (car xs)))))
+
+;;; ---- Scalar reference ----
+
+;; Sign-extend the low `w` bits of `x`.
+(def- nv-sx ((x i64) (w i64)) -> i64
+  (let ((h (fxshl 1 (- w 1)))) (- (fxxor (fxand x (- (* 2 h) 1)) h) h)))
+
+;; Unsigned `w`-bit lane `k` of the 16 bytes held in words `o` to `o + 3`.
+(def- nv-lane ((v (vec i64)) (o i64) (w i64) (k i64)) -> i64
+  (let ((bit (* w k))) (fxand (fxshr (at v (+ o (/ bit 32))) (mod bit 32)) (- (fxshl 1 w) 1))))
+
+;; Sum of `a[i] * b[j]` over `cnt` bytes from the given starts, signed or unsigned.
+(def- nv-dot ((v (vec i64)) (oa i64) (ob i64) (i i64) (j i64) (cnt i64) (sg bool) (acc i64)) -> i64
+  (if (= cnt 0) acc
+    (let ((x (nv-lane v oa 8 i)) (y (nv-lane v ob 8 j)))
+      (nv-dot v oa ob (+ i 1) (+ j 1) (- cnt 1) sg (+ acc (if sg (* (nv-sx x 8) (nv-sx y 8)) (* x y)))))))
+
+;; Signed byte by masked seven-bit products.
+(def- nv-dot7 ((v (vec i64)) (oa i64) (ob i64) (i i64) (cnt i64) (acc i64)) -> i64
+  (if (= cnt 0) acc
+    (nv-dot7 v oa ob (+ i 1) (- cnt 1) (+ acc (* (nv-sx (nv-lane v oa 8 i) 8) (fxand (nv-lane v ob 8 i) 127))))))
+
+;; Sum of the four signed words from `o`, each shifted right by 12 bits, which makes every partial sum an exact f32.
+(def- nv-ash12-sum ((v (vec i64)) (o i64) (j i64) (acc i64)) -> i64
+  (if (= j 4) acc (nv-ash12-sum v o (+ j 1) (+ acc (fxshr (nv-sx (nv-lane v o 32 j) 32) 12)))))
+
+;; `m >> n` rounded to nearest, with ties to even.
+(def- nv-round ((m i64) (n i64)) -> i64
+  (if (= n 0) m
+    (let* ((q (fxshr m n)) (r (- m (fxshl q n))) (half (fxshl 1 (- n 1))))
+      (if (or (> r half) (and (= r half) (= (fxand q 1) 1))) (+ q 1) q))))
+
+;; Index of the highest set bit of `m > 0`.
+(def- nv-top ((m i64) (p i64)) -> i64 (if (= m 1) p (nv-top (fxshr m 1) (+ p 1))))
+
+;; f32 bits of a signed 32-bit integer. A rounding carry moves into the exponent by itself.
+(def- nv-i2f ((x i64)) -> i64
+  (if (= x 0) 0
+    (let* ((neg (< x 0)) (m (if neg (- 0 x) x)) (p (nv-top m 0))
+           (q (if (<= p 23) (fxshl m (- 23 p)) (nv-round m (- p 23)))))
+      (+ (if neg 2147483648 0) (+ (fxshl (+ p 126) 23) q)))))
+
+;; Signed 32-bit integer nearest to an f32, saturating, with NaN giving 0.
+(def- nv-f2i ((b i64)) -> i64
+  (let* ((neg (>= b 2147483648)) (e (fxand (fxshr b 23) 255)) (f (fxand b 8388607)) (m (+ f 8388608)))
+    (cond ((and (= e 255) (not (= f 0))) 0)
+          ((>= e 158) (if neg -2147483648 2147483647))
+          ((< e 125) 0)
+          (t (let ((r (if (>= e 150) (fxshl m (- e 150)) (nv-round m (- 150 e))))) (if neg (- 0 r) r))))))
+
+;; Expected value of lane `k` for the case whose words start at `o`: `c` at `o`, `a` at `o + 4`, `b` at `o + 8`.
+(def- nv-ref ((v (vec i64)) (o i64) (ref symbol) (w i64) (imm i64) (k i64)) -> i64
+  (let* ((oa (+ o 4)) (ob (+ o 8)) (x (if (= w 64) 0 (nv-lane v oa w k))) (y (if (= w 64) 0 (nv-lane v ob w k)))
+         (c (if (= w 64) 0 (nv-lane v o w k))) (sx (nv-sx x w)) (sy (nv-sx y w)) (mask (lambda (p) (if p -1 0)))
+         (row (* 8 (/ k 2))) (col (* 8 (mod k 2))) (quad (* 4 k)) (pair (* 2 k)))
+    (case ref
+      (add (+ x y)) (sub (- x y)) (mul (+ (* x (fxand y 65535)) (fxshl (fxand (* x (fxshr y 16)) 65535) 16)))
+      (min (if (< sx sy) x y)) (max (if (> sx sy) x y)) (umin (if (< x y) x y)) (umax (if (> x y) x y))
+      (eq (mask (= x y))) (gt (mask (> sx sy))) (lt (mask (< sx sy))) (ugt (mask (> x y))) (ult (mask (< x y)))
+      (shl (fxshl (fxand x (- (fxshl 1 (- w imm)) 1)) imm)) (ashr (fxshr sx imm)) (lshr (fxshr x imm))
+      (addp (let ((src (if (< k 2) oa ob)) (j (* 2 (mod k 2)))) (+ (nv-lane v src 32 j) (nv-lane v src 32 (+ j 1)))))
+      (i2f (nv-i2f sx)) (f2i (nv-f2i y))
+      (smmla (nv-dot v oa ob row col 8 t c)) (smmla-bab (nv-dot v oa ob row col 8 t y))
+      (sdot (nv-dot v oa ob quad quad 4 t c)) (udot (nv-dot v oa ob quad quad 4 nil c))
+      (sdotp (nv-dot v oa ob pair pair 2 t (nv-dot v oa ob (+ pair 8) (+ pair 8) 2 t c)))
+      (udotp (nv-dot v oa ob pair pair 2 nil (nv-dot v oa ob (+ pair 8) (+ pair 8) 2 nil c)))
+      (sdotp-aab (nv-dot v oa ob pair pair 2 t (nv-dot v oa ob (+ pair 8) (+ pair 8) 2 t x)))
+      (hsum (nv-dot v oa ob 0 0 16 t 0))
+      (fsum (nv-i2f (nv-ash12-sum v oa 0 0))) (fext (nv-i2f (fxshr (nv-sx (nv-lane v oa 32 2) 32) 12)))
+      (clamp (+ x (let ((q (nv-sx (nv-lane v o 32 0) 32))) (if (> q 1000) 1000 q))))
+      (rdot16 (nv-dot7 v oa ob pair 2 0)) (rdot32 (nv-dot7 v oa ob quad 4 c))
+      (else (error (cat "no reference for " (str ref)))))))
+
+;; Unsigned little-endian `w`-bit value at byte `o` of the output, compared in two halves when `w` is 64.
+(def- nv-out ((b str) (o i64) (n i64) (acc i64)) -> i64
+  (if (= n 0) acc (nv-out b o (- n 1) (+ (* acc 256) (char-code-at b (+ o (- n 1)))))))
+
+;; Compare every lane of every case of operation `op` at output offset `off`.
+(def- nv-check-op ((tag str) (op nv-op) (v (vec i64)) (b str) (off i64) (i i64) (n i64) (k i64)) -> any (!io)
+  (let ((w (at op 2)))
+    (cond ((= i n) nil)
+          ((= k (/ 128 w)) (nv-check-op tag op v b off (+ i 1) n 0))
+          (t (let* ((m (if (= w 64) 4294967295 (- (fxshl 1 w) 1))) (lb (/ w 8))
+                    (want (nv-ref v (* i 12) (at op 1) w (at op 3) k)) (o (+ off (+ (* i 16) (* k lb))))
+                    (got (nv-out b o (if (= w 64) 4 lb) 0)) (hi (if (= w 64) (nv-out b (+ o 4) 4 0) 0)))
+               (if (and (= got (fxand want m)) (or (not (= w 64)) (= hi (fxand (fxshr want 32) m))))
+                 (nv-check-op tag op v b off i n (+ k 1))
+                 (error (cat tag ": " (at op 0) " case " (str i) " lane " (str k) ": got " (str got) ", want " (str (fxand want m))))))))))
+
+;; Wrapping sum of lanes `k`, `k + 8`, ... below the last full block of eight, starting at word `j`.
+(def- nv-loop-sum ((v (vec i64)) (j i64) (end i64) (acc i64)) -> i64
+  (if (>= j end) acc (nv-loop-sum v (+ j 8) end (+ acc (at v j)))))
+
+;; Compare the look-ahead loop for each length.
+(def- nv-check-loop ((tag str) (v (vec i64)) (b str) (off i64) (i i64) (n i64) (k i64)) -> any (!io)
+  (cond ((= i n) nil)
+        ((= k 4) (nv-check-loop tag v b off (+ i 1) n 0))
+        (t (let* ((ln (- i 7)) (end (if (< ln 0) 0 (* 8 (/ ln 8))))
+                  (want (fxand (+ (nv-loop-sum v k end 0) (* 2 (nv-loop-sum v (+ k 4) end 0))) 4294967295))
+                  (got (nv-out b (+ off (+ (* i 16) (* k 4))) 4 0)))
+             (if (= got want) (nv-check-loop tag v b off i n (+ k 1))
+               (error (cat tag ": look-ahead loop, case " (str i) " lane " (str k) ": got " (str got) ", want " (str want))))))))
+
+;; Check each operation at its output region.
+(def- nv-check-ops ((tag str) (ops (list nv-op)) (v (vec i64)) (b str) (off i64) (n i64)) -> any (!io)
+  (if (null ops) nil
+    (progn (nv-check-op tag (car ops) v b off 0 n 0) (nv-check-ops tag (cdr ops) v b (+ off (* 16 n)) n))))
+
+;; Check one complete output image.
+(def- nv-check ((tag str) (ops (list nv-op)) (v (vec i64)) (b str) (n i64)) -> any (!io)
+  (progn
+    (if (not (= (len b) (* (+ (len ops) 1) (* 16 n)))) (error (cat tag ": wrong output size, " (str (len b)) " bytes")) nil)
+    (nv-check-ops tag ops v b 0 n)
+    (nv-check-loop tag v b (* (len ops) (* 16 n)) 0 n 0)
+    (print (cat "[PASS] " tag ": " (str (len ops)) " operations and the look-ahead loop match the reference on " (str n) " cases"))))
+
+;;; ---- Execution ----
+
+;; Compile `src` with `--verify-ir`.
+(def- nv-compile ((target str) (opts (list str)) (src str) (obj str)) -> any (!io !exec !fs)
+  (nv-run (append (list "build/alien" "--alien-s" "--target" target "--allow-fp-simd" "--file" src "--out-obj" obj
+                        "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify") opts)))
+
+;; Link `obj` with an entry shim holding the inputs, run it, and return the output bytes.
+(def- nv-native ((d str) (obj str) (arch str) (words (list i64)) (n i64) (nops i64) (runner (list str))) -> str (!fs !io !exec)
+  (let* ((shim (cat d "/entry.s")) (o (cat d "/entry.o")) (exe (cat obj ".exe")) (bin (cat obj ".bin"))
+         (size (str (* (+ nops 1) (* 16 n)))) (cs (str n)))
+    (write-file shim (cat ".text\n.globl _start\n_start:\n"
+      (if (equal arch "aarch64")
+        (cat "adrp x0,inp\nadd x0,x0,:lo12:inp\nmov x1,x0\nadrp x2,out\nadd x2,x2,:lo12:out\nmov x3,#" cs "\nbl nv_run\n"
+             "mov x0,#1\nadrp x1,out\nadd x1,x1,:lo12:out\nldr x2,=" size "\nmov x8,#64\nsvc #0\nmov x0,#0\nmov x8,#93\nsvc #0\n")
+        (cat "andq $-16,%rsp\nleaq inp(%rip),%rdi\nmovq %rdi,%rsi\nleaq out(%rip),%rdx\nmovq $" cs ",%rcx\ncall nv_run\n"
+             "movl $1,%edi\nleaq out(%rip),%rsi\nmovl $" size ",%edx\nmovl $1,%eax\nsyscall\nxorl %edi,%edi\nmovl $60,%eax\nsyscall\n"))
+      ".data\n.balign 16\ninp:\n.long " (nv-csv words nil) "\n.bss\n.balign 16\nout: .skip " size "\n"))
+    (nv-run (list "clang" (cat "--target=" arch "-linux-gnu") "-c" shim "-o" o))
+    (nv-run (list "ld.lld" "-static" o obj "-o" exe))
+    (nv-run (list "/bin/sh" "-c" (cat (string-join (append runner (list exe)) " ") " > " bin)))
+    (read-file bin)))
+
+;; Link, verify and run a Wasm32 object, returning the output bytes.
+(def- nv-wasm ((d str) (obj str) (words (list i64)) (n i64) (nops i64) (vopts (list str))) -> str (!fs !io !exec)
+  (let ((mod (cat obj ".wasm")) (js (cat d "/run.js")) (bin (cat obj ".bin")) (size (str (* (+ nops 1) (* 16 n)))))
+    (nv-run (list "wasm-ld" "--no-entry" "--export=nv_run" obj "-o" mod))
+    (nv-run (append (list "build/alien-ir-verify" "--verify-wasm-fs" mod "--wasm-kind" "linked" "--strict-unpriv" "--allow-fp-simd") vopts))
+    (write-file js (cat "const fs=require('fs');const x=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;"
+      "const w=[" (nv-csv words nil) "];const b=x.memory.buffer.byteLength;x.memory.grow(32);const o=b+4*w.length;"
+      "new Uint32Array(x.memory.buffer,b,w.length).set(w);if(x.nv_run(b,b,o,BigInt(" (str n) "))!==0n)throw Error('nv_run');"
+      "fs.writeFileSync(process.argv[3],new Uint8Array(x.memory.buffer,o," size "));"))
+    (nv-run (list "node" js mod bin))
+    (read-file bin)))
+
+;; Print a skip and count it when one of `tools` is missing.
+(def- nv-skip-p ((what str) (tools (list str))) -> bool (!io !exec !fs)
+  (cond ((null tools) nil)
+        ((stringp (sh/which (car tools))) (nv-skip-p what (cdr tools)))
+        (t (progn (print (cat "[SKIP] " what ": " (car tools) " not found")) t))))
+
+;; Run all operations on every target at one optimization level, returning the number of skipped targets.
+(def- nv-profile ((d str) (opt str) (n i64) (v (vec i64)) (words (list i64))) -> i64 (!fs !io !exec)
+  (let* ((ops (nv-common-ops)) (rops (append ops (nv-relaxed-ops))) (k (len ops)) (src (cat d "/common.als")) (rsrc (cat d "/relaxed.als")) (bsrc (cat d "/busy.als"))
+         (x (cat d "/x64" opt ".o")) (xb (cat d "/x64-busy" opt ".o"))
+         (w (cat d "/wasm" opt ".o")) (wb (cat d "/wasm-busy" opt ".o")) (r (cat d "/relaxed" opt ".o"))
+         (a64 (lambda (tag opts cpu src)
+                (let ((o (cat d "/a64-" tag opt ".o")))
+                  (nv-compile "aarch64-linux" (cons opt opts) src o)
+                  (nv-check (cat "AArch64 " tag " " opt) ops v (nv-native d o "aarch64" words n k (list (nv-tool "qemu-aarch64") "-cpu" cpu)) n)))))
+    ;; Compile and verify every module first. Only execution needs the optional tools.
+    (nv-compile "x86-64-windows" (list opt) src (cat d "/win64" opt ".obj"))
+    (nv-compile "x86-64-windows" (list opt) bsrc (cat d "/win64-busy" opt ".obj"))
+    (print (cat "[PASS] Win64 " opt " --verify-ir"))
+    (nv-compile "x86-64-linux" (list opt) src x)
+    (nv-compile "x86-64-linux" (list opt) bsrc xb)
+    (print (cat "[PASS] x86-64 " opt " --verify-ir"))
+    (nv-compile "aarch64-linux" (list opt) src (cat d "/a64.o"))
+    (nv-compile "aarch64-linux" (list opt) bsrc (cat d "/a64-busy.o"))
+    (print (cat "[PASS] AArch64 " opt " --verify-ir"))
+    (nv-compile "wasm32-none" (list opt) src w)
+    (nv-compile "wasm32-none" (list opt) bsrc wb)
+    (nv-compile "wasm32-none" (list opt "--wasm-relaxed-simd") rsrc r)
+    (print (cat "[PASS] Wasm32 " opt " --verify-ir"))
+    (+ (if (nv-skip-p "x86-64 execution" '("clang" "ld.lld")) 1
+         (progn
+           (nv-check (cat "x86-64 " opt) ops v (nv-native d x "x86_64" words n k nil) n)
+           (nv-check (cat "x86-64 between calls " opt) ops v (nv-native d xb "x86_64" words n k nil) n)
+           0))
+       (if (nv-skip-p "AArch64 execution" '("clang" "ld.lld" "qemu-aarch64")) 1
+         (progn
+           (a64 "baseline" nil "cortex-a53" src)
+           (a64 "between-calls" nil "cortex-a53" bsrc)
+           (a64 "i8mm" '("--a64-i8mm") "max" src)
+           (a64 "dotprod" '("--a64-dotprod") "max" src)
+           0))
+       (if (nv-skip-p "Wasm32 execution" '("wasm-ld" "node")) 1
+         (progn
+           (nv-check (cat "Wasm32 " opt) ops v (nv-wasm d w words n k nil) n)
+           (nv-check (cat "Wasm32 between calls " opt) ops v (nv-wasm d wb words n k nil) n)
+           (nv-check (cat "Wasm32 relaxed " opt) rops v (nv-wasm d r words n (+ k 2) '("--wasm-feature" "relaxed-simd")) n)
+           0)))))
+
+;;; ---- Instruction selection ----
+
+;; A private `(attrs avx2-fma)` leaf that is inlined behind its CPU check must not make the caller, which has a scalar path,
+;; promise AVX2. The MIR dump lists every leaf with that promise in `cpu-pre`.
+(def- nv-avx2-caller ((d str)) -> any (!fs !io !exec)
+  (let ((f (cat d "/avx2.als")) (mir (cat d "/avx2.mir")))
+    (write-file f "(def p_init ((off i64)) -> i64 (cpu-features-init! off) (return (cpu-probe-avx2-fma)))
+(def- wide ((d (ptr f32 mut)) (x (ptr f32))) -> i64 (attrs avx2-fma)
+  (v256-storeu-f32 d 0 (v256-add-f32 (v256-loadu-f32 x 0) (v256-loadu-f32 x 8)))
+  (return 0))
+(def pick ((d (ptr f32 mut)) (x (ptr f32))) -> i64
+  (if (cpu-has-avx2-fma) (return (call-leaf wide d x)))
+  (put-f32! d 0 (load-f32 x 0))
+  (return 1))\n")
+    (nv-compile "x86-64-linux" (list "-O2" "--allow-static-mut" "--emit-mir" mir) f (cat d "/avx2.o"))
+    (let ((m (read-file mir)))
+      (if (or (not (s/contains m "\"xfn:pick\"")) (s/contains m "\"xfn:wide\"") (s/contains m "(cpu-pre")) (error "-O2 inlined an avx2-fma leaf into a caller that promises AVX2, or did not inline it")
+        (print "[PASS] x86-64 -O2 inlines an avx2-fma leaf without its AVX2 promise")))))
+
+;; `-O2` inlining must not hide an unguarded contract call: `mid` calls `cp` without a check, although its only caller has one.
+(def- nv-unguarded ((d str) (feat str) (has str) (need str)) -> any (!fs !io !exec)
+  (let ((f (cat d "/chain.als")))
+    (write-file f (cat "(def ini ((off i64)) -> i64 (cpu-features-init! off) (return 0))
+(def- cp ((d (ptr u8 mut)) (x (ptr u8))) -> i64 (attrs " feat ") (put-v128! d 0 (load-v128 x 0)) (return 0))
+(def- mid ((d (ptr u8 mut)) (x (ptr u8))) -> i64 (return (call-leaf cp d x)))
+(def f ((d (ptr u8 mut)) (x (ptr u8))) -> i64 (if (not " has ") (return 1)) (return (call-leaf mid d x)))\n"))
+    (nv-reject (cat "-O2: helper with an unguarded call to an (attrs " feat ") leaf")
+      (list "build/alien" "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--allow-static-mut" "--file" f "--out-obj" (cat d "/chain.o"))
+      need)))
+
+;; Count disassembly lines of `out` whose mnemonic is `mn`.
+(def- nv-count ((lines (list str)) (mn str) (acc i64)) -> i64
+  (if (null lines) acc
+    (nv-count (cdr lines) mn (if (or (s/contains (car lines) (cat "\t" mn "\t")) (s/contains (car lines) (cat "\t" mn " "))) (+ acc 1) acc))))
+
+;; Require exact mnemonic counts in `out`.
+(def- nv-counts ((what str) (out str) (want (list (tuple str i64)))) -> any (!io)
+  (if (null want) (print (cat "[PASS] " what))
+    (let* ((w (car want)) (got (nv-count (s/split-lines out) (at w 0) 0)))
+      (if (= got (at w 1)) (nv-counts what out (cdr want))
+        (error (cat what ": " (at w 0) " appears " (str got) " times, want " (str (at w 1)) "\n" out))))))
+
+;; Leaf that applies `expr` to three loaded vectors.
+(def- nv-one ((expr str)) -> str
+  (cat "(def f ((d (ptr u8 mut)) (x (ptr u8)) (y (ptr u8)) (z (ptr u8))) -> i64
+    (let ((c v128 (load-v128 x 0)) (a v128 (load-v128 y 0)) (b v128 (load-v128 z 0))) (put-v128! d 0 " expr ")) (return 0))"))
+
+;; Leaf that adds two calls of a private vector helper to `more`.
+(def- nv-help-src ((more str)) -> str
+  (cat (nv-far-src) "(def- h ((p (ptr u8)) (q (ptr u8)) (o i64)) -> i64
+     (return (v128-reduce-add-i32 (v128-sdot-i8->i32 (v128-splat-i32 0) (load-v128 p o) (load-v128 q o)))))
+   (def far ((p (ptr u8))) -> i64 (return (call-leaf h_far p 1 2 3 4 5 6 7 8)))
+   (def f ((p (ptr u8)) (q (ptr u8)) (d (ptr f32 mut))) -> i64
+     (let ((s v128 (v128-splat-f32 1.5)) (x i64 (+ (call-leaf h p q 0) (call-leaf h q p 16))))
+       (put-v128! d 0 (v128-f32x4-add s (v128-splat-f32 (i64->f32 (+ x " more "))))) (return 0)))"))
+
+;; Compile `src` at `-O2` and disassemble it.
+(def- nv-dis ((d str) (dump str) (target str) (opts (list str)) (src str)) -> str (!fs !io !exec)
+  (let ((f (cat d "/one.als")) (o (cat d "/one.o")))
+    (write-file f src)
+    (nv-compile target (cons "-O2" opts) f o)
+    (nv-run (list dump "-d" o))))
+
+;; Check the AArch64 selections that performance depends on.
+(def- nv-insns-a64 ((d str)) -> i64 (!fs !io !exec)
+  (let ((dump (sh/which "aarch64-linux-gnu-objdump")))
+    (if (not (stringp dump)) (progn (print "[SKIP] AArch64 disassembly: aarch64-linux-gnu-objdump not found") 1)
+      (let* ((dis (lambda (opts src) (nv-dis d dump "aarch64-linux" opts src)))
+             (help (nv-help-src "0")))
+        (nv-counts "baseline pairwise dot is smull, sadalp, smull2, sadalp" (dis nil (nv-one "(v128-sdot-pairs-i8->i32 c a b)"))
+          (list (vec "smull" 1) (vec "smull2" 1) (vec "sadalp" 2) (vec "saddlp" 0) (vec "addp" 0) (vec "add" 0) (vec "mov" 1)))
+        (nv-counts "unsigned pairwise dot is umull, uadalp, umull2, uadalp" (dis nil (nv-one "(v128-udot-pairs-u8->i32 c a b)"))
+          (list (vec "umull" 1) (vec "umull2" 1) (vec "uadalp" 2) (vec "addp" 0)))
+        (nv-counts "SMMLA is one instruction with --a64-i8mm" (dis '("--a64-i8mm") (nv-one "(v128-smmla-i8->i32 c a b)")) (list (vec "smmla" 1) (vec "smull" 0)))
+        (nv-counts "SMMLA has a baseline form without --a64-i8mm" (dis nil (nv-one "(v128-smmla-i8->i32 c a b)")) (list (vec "smmla" 0)))
+        (nv-counts "unsigned compare, conversion and shift are direct"
+          (dis nil (nv-one "(v128-u32x4-gt (v128-f32x4->i32x4 (v128-i32x4->f32x4 a)) (v128-i32x4-ashr b 3))"))
+          (list (vec "cmhi" 1) (vec "scvtf" 1) (vec "fcvtns" 1) (vec "sshr" 1)))
+        (nv-counts "prefetch-read is PRFM" (dis nil "(def f ((p (ptr u8))) -> i64 (prefetch-read p 64) (return 0))") (list (vec "prfm" 1)))
+        (nv-counts "-O2 inlines a private vector helper" (dis nil help) (list (vec "bl" 1) (vec "saddlv" 2)))
+        0))))
+
+;; Check the x86-64 selections.
+(def- nv-insns-x64 ((d str)) -> i64 (!fs !io !exec)
+  (let ((dump (sh/which "objdump")))
+    (if (not (stringp dump)) (progn (print "[SKIP] x86-64 disassembly: objdump not found") 1)
+      (progn
+        (nv-counts "x86-64 packed compare, shift and conversion"
+          (nv-dis d dump "x86-64-linux" nil (nv-one "(v128-i32x4->f32x4 (v128-i32x4-eq (v128-i32x4-ashr a 3) (v128-i32x4-shl b 5)))"))
+          (list (vec "cvtdq2ps" 1) (vec "pcmpeqd" 1) (vec "psrad" 1) (vec "pslld" 1)))
+        (nv-counts "prefetch-read is PREFETCHT0" (nv-dis d dump "x86-64-linux" nil "(def f ((p (ptr u8))) -> i64 (prefetch-read p 64) (return 0))")
+          (list (vec "prefetcht0" 1)))
+        ;; `far` always has one call. `f` has none, or keeps all three, because it may not mix inlined vector code with a call.
+        (nv-counts "x86-64 -O2 inlines a private vector helper" (nv-dis d dump "x86-64-linux" nil (nv-help-src "0")) (list (vec "call" 1)))
+        (nv-counts "x86-64 -O2 keeps a vector helper out of a caller with another call"
+          (nv-dis d dump "x86-64-linux" nil (nv-help-src "(call-leaf h_far p 8 7 6 5 4 3 2 1)")) (list (vec "call" 4)))
+        0))))
+
+;;; ---- Repository modules ----
+
+;; One `sh/run-parallel` job per `ext/` module of `files` and native target that compiles it with `--verify-ir` at level `opt`.
+(def- nv-repo-jobs ((d str) (opt str) (files (list str)) (k i64) (acc (list any))) -> (list any)
+  (if (null files) (reverse acc)
+    (let ((job (lambda ((target str) (n i64))
+                 (vec (cat target " " (car files))
+                   (list "build/alien" "--alien-s" "--target" target opt "--allow-fp-simd" "--allow-static-mut" "--file" (car files)
+                     "--out-obj" (cat d "/repo" (str n) opt ".o") "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify") nil nil 60))))
+      (nv-repo-jobs d opt (cdr files) (+ k 2) (cons (job "aarch64-linux" (+ k 1)) (cons (job "x86-64-linux" k) acc))))))
+
+;; Number of the paired results that verify at `-O2`, failing on one that verifies only at `-O1`. Modules that need more flags or
+;; other files fail at both levels, except the two in `must`.
+(def- nv-repo-check ((r1 (list any)) (r2 (list any)) (must (list str)) (ok i64)) -> i64
+  (if (null r1) ok
+    (let* ((a (car r1)) (b (car r2)) (id (at a 0)))
+      (cond ((= (at b 1) 0) (nv-repo-check (cdr r1) (cdr r2) must (+ ok 1)))
+            ((and (s/starts-with id "aarch64-linux ") (s/ends-with id "_x64_s.als")) (nv-repo-check (cdr r1) (cdr r2) must ok))
+            ((or (= (at a 1) 0) (member id must)) (error (cat "-O2 --verify-ir refuses " id ": " (at b 2) (at b 3))))
+            (t (nv-repo-check (cdr r1) (cdr r2) must ok))))))
+
+;; `-O2` must verify every `ext/` module that `-O1` verifies. `swf32_rmsnorm` in `simd_wide_f32.als` and `ampk_exec_logit_rules`
+;; in `ampk_whisper_s.als` inline a vector reduction into a caller with other calls.
+(def- nv-repo-modules ((d str)) -> any (!io !exec !fs !actors !try)
+  (let* ((files (s/split-lines (s/trim (nv-run (list "find" "ext" "-name" "*.als")))))
+         (red '("ext/ml/rt_aln/cpu/simd_wide_f32.als" "ext/ml_mobile/ampk_whisper_s.als"))
+         (r1 (sh/run-parallel 8 (nv-repo-jobs d "-O1" files 0 nil))) (r2 (sh/run-parallel 8 (nv-repo-jobs d "-O2" files 0 nil)))
+         (must (list (cat "x86-64-linux " (car red)) (cat "x86-64-linux " (cadr red)) (cat "aarch64-linux " (car red)) (cat "aarch64-linux " (cadr red)))))
+    (if (and (member (car red) files) (member (cadr red) files)) nil (error (cat "ext/ modules not found: " (format-sexp files))))
+    (print (cat "[PASS] -O2 verifies " (str (nv-repo-check r1 r2 must 0)) " ext/ module builds and refuses none that -O1 accepts"))))
+
+;;; ---- Contracts ----
+
+;; Source with one use of each operation whose machine form has an operand that a forged dump can break.
+(def- nv-forge-src () -> str
+  "(def f ((d (ptr u8 mut)) (x (ptr u8)) (y (ptr u8)) (z (ptr u8))) -> i64
+    (let ((c v128 (load-v128 x 0)) (a v128 (load-v128 y 0)) (b v128 (load-v128 z 0)))
+      (prefetch-read y 64)
+      (put-v128! d 0 (v128-smmla-i8->i32 (v128-f32x4->i32x4 (v128-i32x4->f32x4 (v128-i16x8-shl a 5)))
+        (v128-u8x16-gt a (v128-i16x8-lshr b 6)) (v128-i32x4-eq (v128-i32x4-ashr c 3) b))))
+    (return 0))")
+
+;; Replace the first line of `lines` that starts with `pfx` by `new`, or stop when there is none.
+(def- nv-swap ((lines (list str)) (pfx str) (new str) (acc (list str))) -> str
+  (cond ((null lines) (error (cat "forged dump: no line starts with " pfx)))
+        ((s/starts-with (car lines) pfx) (string-join (append (reverse acc) (cons new (cdr lines))) "\n"))
+        (t (nv-swap (cdr lines) pfx new (cons (car lines) acc)))))
+
+;; The verifier must reject `mir` after each `(prefix new-line diagnostic)` edit.
+(def- nv-forge ((d str) (args (list str)) (mir str) (edits (list (tuple str str str)))) -> any (!fs !io !exec)
+  (if (null edits) nil
+    (let* ((e (car edits)) (f (cat d "/forged.mir")))
+      (write-file f (nv-swap (s/split-lines mir) (at e 0) (at e 1) nil))
+      (nv-reject (cat "forged " (at e 1)) (append args (list "--air-file" f)) (at e 2))
+      (nv-forge d args mir (cdr edits)))))
+
+;; Accept the genuine dumps of both native targets, then break one operand at a time.
+(def- nv-forged ((d str)) -> any (!fs !io !exec)
+  (let* ((f (cat d "/forge.als")) (o (cat d "/forge.o")) (am (cat d "/a64.mir")) (xm (cat d "/x64.mir"))
+         (irv (lambda (arch) (list "build/alien-ir-verify" "--arch" arch "--strict-unpriv" "--allow-fp-simd")))
+         (aa (append (irv "aarch64") '("--a64-i8mm"))) (xa (irv "x86-64")))
+    (write-file f (nv-forge-src))
+    (nv-compile "aarch64-linux" (list "-O2" "--a64-i8mm" "--emit-mir" am) f o)
+    (nv-compile "x86-64-linux" (list "-O2" "--emit-mir" xm) f o)
+    (nv-run (append aa (list "--air-file" am)))
+    (nv-run (append xa (list "--air-file" xm)))
+    (nv-forge d aa (read-file am)
+      (list (vec "(prfm " "(prfm 2 68)" "invalid prfm operand")
+            (vec "(prfm " "(prfm 2 32768)" "invalid prfm operand")
+            (vec "(prfm " "(prfm 31 64)" "invalid prfm operand")
+            (vec "(v-shl h8 " "(v-shl h8 3 1 16)" "invalid NEON shift operand")
+            (vec "(v-ushr h8 " "(v-ushr h8 4 2 17)" "invalid NEON shift operand")
+            (vec "(v-sshr s4 " "(v-sshr s4 0 0 0)" "invalid NEON shift operand")
+            (vec "(v-scvtf-s4 " "(v-scvtf-s4 3 32)" "invalid NEON 2-reg operand")
+            (vec "(v-fcvtns-s4 " "(v-fcvtns-s4 3 3 3)" "invalid NEON 2-reg operand")
+            (vec "(v-cmhi b16 " "(v-cmhi q1 1 1 4)" "invalid NEON 3-reg operand")
+            (vec "(v-smmla-s4 " "(v-smmla-s4 30 1)" "invalid 3-reg operand")
+            (vec "(v-smmla-s4 " "(v-smmla-s4 8 1 0)" "unrestored callee-saved")))
+    (nv-forge d xa (read-file xm)
+      (list (vec "(478 " "(478 16 64)" "invalid prefetcht0 memory operand")
+            (vec "(478 " "(478 2 4294967296)" "invalid prefetcht0 memory operand")
+            (vec "(478 " "(479 2 64)" "opcode 0..454, 464..471 (Alien-S only), 476..478")
+            (vec "(220 3 517)" "(220 3 528)" "invalid numeric SIMD operand in op 220")
+            (vec "(220 0 771)" "(220 0 800)" "invalid numeric SIMD operand in op 220")
+            (vec "(220 0 771)" "(220 0 1536)" "invalid numeric SIMD operand in op 220")
+            (vec "(221 0 2 374)" "(221 0 2 375)" "invalid numeric SIMD operand in op 221")
+            (vec "(155 3 3 257)" "(155 3 3 259)" "invalid SSE/SSSE3 xxi imm8 operand in op 155")))))
+
+;; Feature flags are the only authority for non-baseline instructions, and immediates are range checked.
+(def- nv-contracts ((d str)) -> any (!fs !io !exec)
+  (let* ((f (cat d "/bad.als")) (o (cat d "/bad.o")) (mir (cat d "/i8mm.mir"))
+         (cc (lambda (target opts)
+               (append (list "build/alien" "--alien-s" "--target" target "--allow-fp-simd" "--file" f "--out-obj" o) opts)))
+         (smm (nv-one "(v128-smmla-i8->i32 c a b)")) (rel (nv-one "(v128-relaxed-dot-i8-i7->i16 a b)")))
+    (write-file f smm)
+    (nv-run (cc "aarch64-linux" (list "--a64-i8mm" "--emit-mir" mir)))
+    (nv-reject "SMMLA MIR without the verifier flag"
+      (list "build/alien-ir-verify" "--arch" "aarch64" "--strict-unpriv" "--allow-fp-simd" "--air-file" mir) "--a64-i8mm")
+    (nv-run (list "build/alien-ir-verify" "--arch" "aarch64" "--strict-unpriv" "--allow-fp-simd" "--a64-i8mm" "--air-file" mir))
+    (nv-reject "--a64-i8mm on x86-64" (cc "x86-64-linux" '("--a64-i8mm")) "--a64-i8mm requires an AArch64 target")
+    (write-file f "(def f () -> i64 (attrs i8mm) (return 0))")
+    (nv-reject "(attrs i8mm) without the flag" (cc "aarch64-linux" nil) "requires --a64-i8mm")
+    (write-file f rel)
+    (nv-reject "a relaxed dot without the flag" (cc "wasm32-none" nil) "requires --wasm-relaxed-simd")
+    (nv-reject "a relaxed dot on AArch64" (cc "aarch64-linux" nil) "requires wasm32-none")
+    (nv-reject "--wasm-relaxed-simd on AArch64" (cc "aarch64-linux" '("--wasm-relaxed-simd")) "--wasm-relaxed-simd requires --target wasm32-none")
+    (nv-run (cc "wasm32-none" '("--wasm-relaxed-simd")))
+    (nv-reject "a relaxed object without the verifier feature"
+      (list "build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--verify-wasm-fs" o "--wasm-kind" "obj") "relaxed")
+    (write-file f (nv-one "(v128-i16x8-shl a 16)"))
+    (nv-reject "a halfword shift by 16" (cc "aarch64-linux" nil) "v128-i16x8-shl")
+    (write-file f (nv-one "(v128-i32x4-lshr a 32)"))
+    (nv-reject "a word shift by 32" (cc "x86-64-linux" nil) "v128-i32x4-lshr")))
+
+;; Run every check, returning the number of skipped parts.
+(def- nv-suite ((d str)) -> i64 (!fs !io !exec !actors !try)
+  (let* ((n 96) (words (nv-words 0 (* n 12) 20240607 (nv-edges) nil)) (v (nv-fill words 0 (vec-make (len words) 0))))
+    (write-file (cat d "/common.als") (nv-source (nv-common-ops) nil))
+    (write-file (cat d "/busy.als") (nv-source (nv-common-ops) t))
+    (write-file (cat d "/relaxed.als") (nv-source (append (nv-common-ops) (nv-relaxed-ops)) nil))
+    (nv-repo-modules d)
+    (nv-avx2-caller d)
+    (nv-unguarded d "avx2-fma" "(cpu-has-avx2-fma)" "call-leaf to (attrs avx2-fma) leaf cp outside")
+    (nv-unguarded d "avx512" "(cpu-has-avx512)" "call.rt in mid needs AVX-512 but no CPU check proves it")
+    (nv-contracts d)
+    (nv-forged d)
+    (+ (nv-insns-a64 d) (nv-insns-x64 d) (nv-profile d "-O1" n v words) (nv-profile d "-O2" n v words) (nv-profile d "-Os" n v words))))
+
+;; Report skipped optional tools without calling them passes.
+(def main () -> i64 (!fs !io !exec !try !actors)
+  (let ((skips (sh/with-temp-dir "alien-neon-v2" nv-suite)))
+    (progn (print (if (= skips 0) "[PASSED] v128 integer SIMD v2" "[PASSED-WITH-SKIPS] v128 integer SIMD v2")) 0)))
+
+(main)

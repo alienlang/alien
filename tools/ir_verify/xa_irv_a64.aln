@@ -171,7 +171,7 @@
          "" (cat fn-name "@" (str idx) ": invalid stlxr operand")))
       ((add-r adds-r adc sub-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh
               sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s
-              crc32cb crc32ch crc32cw crc32cx v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-sdot-s4 v-udot-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
+              crc32cb crc32ch crc32cw crc32cx v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-sdot-s4 v-udot-s4 v-smmla-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
               casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
               swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
        (if (and (fx= n 4) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-reg31-p (xav-i2 ins)) (xav-a64-reg31-p (xav-i3 ins)))
@@ -314,14 +314,14 @@
        "" (cat fn-name "@" (str idx) ": invalid indirect branch operand")))
     ((ret nop dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-ishst dsb-sy isb yield clrex)
      (if (fx= n 1) "" (cat fn-name "@" (str idx) ": unexpected operand on nullary op")))
+    (prfm (if (xav-a64-prfm-ok-p ins n) "" (cat fn-name "@" (str idx) ": invalid prfm operand")))
     (align32
      (if (and (fx= n 1) (fx= idx 0))
        "" (cat fn-name "@" (str idx) ": align32 is only allowed at function entry (index 0)")))
     (brk
      (if (and (fx= n 2) (xav-a64-fx-p (xav-i1 ins)) (fx= (xav-i1 ins) 0))
        "" (cat fn-name "@" (str idx) ": invalid brk immediate")))
-    ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
-      v-bsl)
+    ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi v-fadd v-fsub v-fmul v-fdiv v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-bsl)
      (if (and (fx= n 5) (xav-a64-v-arr-p op (xav-i1 ins))
               (xav-a64-reg31-p (xav-i2 ins)) (xav-a64-reg31-p (xav-i3 ins)) (xav-a64-reg31-p (xav-i4 ins)))
        "" (cat fn-name "@" (str idx) ": invalid NEON 3-reg operand")))
@@ -330,7 +330,7 @@
                   (xav-a64-reg31-p (xav-i2 ins)) (xav-a64-reg31-p (xav-i3 ins)) (xav-a64-reg31-p (xav-i4 ins)))
              (and (fx= n 4) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-reg31-p (xav-i2 ins)) (xav-a64-reg31-p (xav-i3 ins))))
        "" (cat fn-name "@" (str idx) ": invalid NEON v-eor operand")))
-    ((v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32
+    ((v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-sqxtn-h4 v-sqxtn2-h8 v-sadalp-s4 v-uadalp-s4 v-sqxtun-b8 v-sqxtun2-b16 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32
              v-sha1h v-sha1su1 v-sha256su0 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2)
      (if (and (fx= n 3) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-reg31-p (xav-i2 ins)))
        "" (cat fn-name "@" (str idx) ": invalid NEON 2-reg operand")))
@@ -544,7 +544,7 @@
          (fxor (if (fx< r1 31) (xav-bit r1) 0)
            (fxor (if (fx< r2 31) (xav-bit r2) 0) (if (fx< rb 31) (xav-bit rb) 0)))))
       ((tbz tbnz br nop align32 dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-ishst dsb-sy isb wfi wfe yield clrex
-            msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau tlbi-aside1is tlbi-vae1is tlbi-vmalle1 tlbi-vmalle1is tlbi-vae1 msr-daifset msr-daifclr
+            msr-sysreg prfm dc-cvac dc-civac dc-ivac ic-ivau tlbi-aside1is tlbi-vae1is tlbi-vmalle1 tlbi-vmalle1is tlbi-vae1 msr-daifset msr-daifclr
             cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-i12 cmn-i cmn-i12
             ccmp-i tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm0
             str-w str-h str-b str-d str-s str-q stur-w stur-h stur-b stur-d stur-s stur-q
@@ -553,10 +553,10 @@
             ldr-d ldr-s ldr-q ldur-d ldur-s ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
             fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d fmov-dd fmov-dx scvtf-dx
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-            cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls
+            cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls
             v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv
-            v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
-            v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
+            v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-smmla-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
+            v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sadalp-s4 v-uadalp-s4 v-sqxtun-b8 v-sqxtun2-b16 v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
        0)
       ((hvc smc) 262143)
       ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl)
@@ -584,7 +584,7 @@
       ((add-r sub-r orr-r eor-r and-r bic-r mul csel adds-r subs-r adc)
        (fxor (xav-a64-reg-bit (xav-i2 ins) nil) (xav-a64-reg-bit (xav-i3 ins) nil)))
       (stp-off (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil)))
-      ((stur-x str-x msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau tlbi-aside1is tlbi-vae1is tlbi-vae1) (xav-a64-reg-bit (xav-i1 ins) nil))
+      ((stur-x str-x msr-sysreg prfm dc-cvac dc-civac dc-ivac ic-ivau tlbi-aside1is tlbi-vae1is tlbi-vae1) (xav-a64-reg-bit (xav-i1 ins) nil))
       (cmp-i (xav-a64-reg-bit (xav-i1 ins) t))
       ((hvc smc) 15)
       (svc 319) ;; x8 (number) and x0..x5 (arguments).
@@ -596,11 +596,11 @@
             ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
             fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d fmov-dd fmov-xd fcvtzs-xd
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fmov-xs fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-            cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls
+            cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls
             v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv
-            v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
+            v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-smmla-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
             v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
-            v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
+            v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sadalp-s4 v-uadalp-s4 v-sqxtun-b8 v-sqxtun2-b16 v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
        0)
       (movk (xav-a64-reg-bit (xav-i1 ins) nil))
       ((add-i12 sub-i12 adds-i adds-i12 subs-i subs-i12)
@@ -1121,18 +1121,18 @@
 (def- xav-a64-fp-src-mask ((ins list)) -> i64
   (case (car ins)
     ((fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmov-dd fsqrt-s fneg-s fabs-s fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2
-              v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sqxtn-h4 v-sqxtun-b8 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32 v-sha1h v-dup-s v-dup-d fmov-xd fmov-xs
+              v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-sqxtn-h4 v-sqxtun-b8 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-rev32 v-sha1h v-dup-s v-dup-d fmov-xd fmov-xs
               fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2)
      (xav-a64-vbit (xav-i2 ins)))
     ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s fcsel-d fcsel-s v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e)
      (fxor (xav-a64-vbit (xav-i2 ins)) (xav-a64-vbit (xav-i3 ins))))
     ((fcmp-d0 fcmp-s0) (xav-a64-vbit (xav-i1 ins)))
-    ((v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1 v-sdot-s4 v-udot-s4)
+    ((v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1 v-sdot-s4 v-udot-s4 v-smmla-s4)
      (fxor (xav-a64-vbit (xav-i1 ins)) (fxor (xav-a64-vbit (xav-i2 ins)) (xav-a64-vbit (xav-i3 ins)))))
-    ((v-sha1su1 v-sha256su0 v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn2-h8 v-sqxtun2-b16) (fxor (xav-a64-vbit (xav-i1 ins)) (xav-a64-vbit (xav-i2 ins))))
+    ((v-sha1su1 v-sha256su0 v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn2-h8 v-sadalp-s4 v-uadalp-s4 v-sqxtun2-b16) (fxor (xav-a64-vbit (xav-i1 ins)) (xav-a64-vbit (xav-i2 ins))))
     ((fmadd-d fmadd-s fmsub-d fmsub-s)
      (fxor (xav-a64-vbit (xav-i2 ins)) (fxor (xav-a64-vbit (xav-i3 ins)) (xav-a64-vbit (xav-i4 ins)))))
-    ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt v-orr v-and)
+    ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt v-orr v-and)
      (fxor (xav-a64-vbit (xav-i3 ins)) (xav-a64-vbit (xav-i4 ins))))
     (v-eor
      (if (fx= (xav-list-len ins) 4)
@@ -2870,7 +2870,7 @@
                                (if (and (not strict-p) (or (not (null hmod)) (not (null lmod))))
                                  (xav-a64-check-unpriv-d4a-fns mir-fns) nil)
                                (if (and strict-p (or (xav-rt-fs-target-p rt-tbls) (equal mode "a64-alien-s") (xav-rt-allow-fp-simd-p rt-tbls)))
-                                 (xav-a64-check-fs-fp-fns mir-fns (xav-rt-allow-fp-simd-p rt-tbls) (not (null (member 'a64-dotprod rt-tbls)))) nil))))
+                                 (xav-a64-check-fs-fp-fns mir-fns (xav-rt-allow-fp-simd-p rt-tbls) rt-tbls) nil))))
                   (bind (fx-err mir-fns fx-set) (if (not (null dup)) (values dup mir-fns (map)) (xav-s38d-verify-a64-fpu-mod mir-fns strict-p allow-priv (xav-rt-allow-fp-simd-p rt-tbls) (xav-rt-s38d-src rt-tbls)))
                   (if (not (null fx-err))
                     (values nil (cat "[" mode " A64-MIR] " fx-err) (fx+ nf-h nf-l) 0 0)

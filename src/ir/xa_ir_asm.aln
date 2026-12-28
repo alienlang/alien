@@ -103,6 +103,7 @@
     ((equal op "paddusb-xx") 411)
     ((equal op "psubusb-xx") 412)
     ((equal op "pmulhw-xx") 454)
+    ((equal op "prefetcht0-m") 478)
     (t (xa-op-id-str op "|push:18|pop:19|push-i:20|pushfq:425|popcnt-rr:69|pause:75|pcmpeqb-xx:82|por-xx:83|pmovmskb-rx:84|punpcklqdq-xx:85|punpckhqdq-xx:153|paddd-xx:154|paddb-xx:179|pcmpgtb-xx:181|paddq-xx:192|psubq-xx:193|pand-xx:195|psubd-xx:199|pcmpgtd-xx:204|pmuludq-xx:205|punpckldq-xx:206|punpckhdq-xx:449|punpcklwd-xx:450|punpckhwd-xx:451|packuswb-xx:452|pmullw-xx:453|pshufd-xxi:155|pshufb-xx:156|palignr-xxi:157|pxor-xx:168|pmaddwd-xx:217|punpcklbw-xx:218|punpckhbw-xx:219|psraw-xi:220|packssdw-xx:222|pandn-xx:224|psubb-xx:362|pminub-xx:363|pmaxub-xx:364|psadbw-xx:365|"))))
 ;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 (def- xa-op-id-s ((op str)) -> i64
@@ -1235,7 +1236,7 @@
       326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361
       362 363 364 365 366 367 368 369 370 371 373 374 375 376 377 378 379 380 381 382 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420 447 448 449 450 451 452 453 454 465 466 467 468 469 470 471)
      nil)
-    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439 476 477) (xa-gcd-regpos-p3 op))
+    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439 476 477 478) (xa-gcd-regpos-p3 op))
     (else 'unk)))
 ;; True when register r occupies one of the given operand positions of ins.
 (def- xa-gcd-reg-at-p (ins poss r)
@@ -1801,7 +1802,7 @@
                   (205 "  pmuludq ") (206 "  punpckldq ") (208 "  divpd ") (209 "  sqrtpd ")
                   (240 "  sha1nexte ") (241 "  sha1msg1 ") (319 "  divps ") (320 "  sqrtps ") (else "  sha1msg2 "))
        (nth 1 ins) (nth 2 ins)))
-    (155 (xa-cat5 "  pshufd " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
+    (155 (if (> (nth 3 ins) 255) (xa-s3-sse-ext-gas ins) (xa-cat5 "  pshufd " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n"))))
     (157 (xa-cat5 "  palignr " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
     (262 (xa-cat5 "  roundsd " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
     (158 (xa-cat5 "  sha256rnds2 " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) ", xmm0\n"))
@@ -1844,7 +1845,7 @@
     ((411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454)
      (xa-gas-xx (case op (411 "  paddusb ") (412 "  psubusb ") (413 "  subss ") (414 "  divss ") (415 "  sqrtss ") (416 "  ucomiss ") (417 "  minss ") (418 "  maxss ") (447 "  unpcklps ") (448 "  unpckhps ") (449 "  punpckhdq ") (450 "  punpcklwd ") (451 "  punpckhwd ") (452 "  packuswb ") (453 "  pmullw ") (else "  pmulhw ")) (nth 1 ins) (nth 2 ins)))
     (419 (xa-gas-vex-ym-op ins)) (420 (xa-gas-vbcast-yrip ins)) ((464 465 466 467 468 469 470 471) (xa-gas-evex-k ins))
-    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439 476 477) (xa-gas-inst-p3 op ins))
+    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439 476 477 478) (xa-gas-inst-p3 op ins))
     (else (xa-x64-mir-unknown-err op))))
 ;; Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 (def xa-gas-inst (ins)
@@ -1920,10 +1921,11 @@
                                   "  punpckhbw " "  psraw " "  shufps " "  packssdw " "  cmpps "
                                   "  pandn " "  vcvtph2ps " "  vcvtps2ph "))))
     (case op
-      ((215 216) (xa-gas-xxx pfx d s u)) (220 (xa-cat5 pfx (xa-xmm-name d) ", " (str s) "\n"))
+      ((215 216) (xa-gas-xxx pfx d s u)) (220 (if (> s 255) (xa-s3-sse-ext-gas ins) (xa-cat5 pfx (xa-xmm-name d) ", " (str s) "\n")))
       ((221 223 226)
-       (if (and (fx= op 226) (not (equal u 0))) (error "vcvtps2ph requires the RNE immediate 0")
-         (cat pfx (xa-xmm-name d) ", " (xa-xmm-name s) ", " (str u) "\n")))
+       (cond ((and (fx= op 226) (not (equal u 0))) (error "vcvtps2ph requires the RNE immediate 0"))
+             ((and (fx= op 221) (> u 255)) (xa-s3-sse-ext-gas ins))
+             (t (cat pfx (xa-xmm-name d) ", " (xa-xmm-name s) ", " (str u) "\n"))))
       (else (xa-gas-xx pfx d s)))))
 ;; Format a generic two-operand Intel-syntax GAS ALU instruction line.
 (def- xa-gas-alu-line ((pfx str) (lhs str) (rhs str)) -> str

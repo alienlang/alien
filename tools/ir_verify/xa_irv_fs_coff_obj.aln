@@ -119,6 +119,15 @@
     (cond ((fx>= k66 0) (fx+ 26112 k66)) ((fx>= kf2 0) (fx+ 61952 kf2)) ((fx>= kf3 0) (fx+ 62208 kf3)) (t kn))))
 ;; Prefix byte `n` as text ("" for 0).
 (def- xwo-px ((n i64)) -> str (if (fx= n 0) "" (bytes-byte n)))
+;; Packed shift by immediate: `66 0F 71 /x ib` for words and `66 0F 72 /x ib` for doublewords, `x` = 2 right logical, 4 right
+;; arithmetic, 6 left.
+(def- xwo-shift ((a any) (n any)) -> str
+  (cond
+    ((not (fixnump n)) "")
+    ((and (fx>= n 0) (fx<= n 255)) (xwo-asm (xwo-px 102) 0 1 113 4 a (xwo-u8 n 255)))
+    ((not (xav-sse-ext-p 220 n)) "")
+    (t (let ((r (fxshr n 8)))
+         (xwo-asm (xwo-px 102) 0 1 (if (fx< r 3) 113 114) (case r (1 2) (2 6) (3 4) (4 2) (else 6)) a (bytes-byte (fxand n 255)))))))
 ;; Register forms of opcode `op` with operands `a b c`.
 (def- xwo-enc-rr ((op i64) (a any) (b any) (c any)) -> str
   (let ((k (xwo-sse op)))
@@ -139,8 +148,9 @@
          ((77 284) (let ((s (xwo-i8 c)) (w (if (fx= op 77) 1 0))) (if (null s) (xwo-asm "" w 0 105 a b (xwo-i32b c)) (xwo-asm "" w 0 107 a b s))))
          (79 (xwo-asm (xwo-px 102) 1 1 110 a b "")) (80 (xwo-asm (xwo-px 102) 1 1 126 b a "")) (84 (xwo-asm (xwo-px 102) 0 1 215 a b ""))
          (92 (xwo-asm (xwo-px 242) 1 1 42 a b "")) (93 (xwo-asm (xwo-px 242) 1 1 44 a b ""))
-         (156 (xwo-asm (xwo-px 102) 0 2 0 a b "")) (220 (xwo-asm (xwo-px 102) 0 1 113 4 a (xwo-u8 b 255)))
-         (155 (xwo-asm (xwo-px 102) 0 1 112 a b (xwo-u8 c 255))) (221 (xwo-asm "" 0 1 198 a b (xwo-u8 c 255))) (223 (xwo-asm "" 0 1 194 a b (xwo-u8 c 255)))
+         (156 (xwo-asm (xwo-px 102) 0 2 0 a b "")) (220 (xwo-shift a b))
+         (155 (cond ((equal c 257) (xwo-asm "" 0 1 91 a b "")) ((equal c 258) (xwo-asm (xwo-px 102) 0 1 91 a b "")) (t (xwo-asm (xwo-px 102) 0 1 112 a b (xwo-u8 c 255)))))
+         (221 (if (xav-sse-ext-p 221 c) (xwo-asm (xwo-px 102) 0 1 (fxand c 255) a b "") (xwo-asm "" 0 1 198 a b (xwo-u8 c 255)))) (223 (xwo-asm "" 0 1 194 a b (xwo-u8 c 255)))
          (405 (let ((f2 (xwo-px 242)))
                 (case c (8 (xwo-asm f2 1 2 241 a b "")) (4 (xwo-asm f2 0 2 241 a b "")) (2 (xwo-asm (cat (xwo-px 102) f2) 0 2 241 a b "")) (1 (if (xwo-r-p b) (xwo-asm f2 (if (fx>= b 4) 2 0) 2 240 a b "") "")) (else ""))))
          (else ""))))))
@@ -189,6 +199,7 @@
       (3 (xwo-asm "" 1 0 137 c st "")) (39 (xwo-asm "" 2 0 136 c st "")) (136 (xwo-asm "" 0 0 137 c st "")) (144 (xwo-asm (xwo-px 102) 0 0 137 c st ""))
       ((96 98 115 151) (xwo-asm (xwo-px (case op (96 242) (98 102) (else 243))) 0 1 (if (fx= op 151) 127 17) c st ""))
       (142 (xwo-asm "" 1 0 199 0 st (xwo-i32b c)))
+      (478 (xwo-asm "" 0 1 24 1 st ""))
       (390 (let ((s (xwo-i8 c))) (if (null s) (xwo-asm "" 0 0 129 7 st (xwo-i32b c)) (xwo-asm "" 0 0 131 7 st s))))
       ((72 74) (xwo-asm f0 1 1 (if (fx= op 72) 193 177) c st "")) (73 (xwo-asm f0 1 0 135 c st "")) ((146 147) (xwo-asm f0 0 1 (if (fx= op 146) 193 177) c st ""))
       (440 (sub8 192 1)) (442 (sub8 134 0)) (445 (sub8 176 1)) (444 (xwo-asm f0 0 0 135 c st ""))
@@ -218,7 +229,7 @@
       (186 (case a (0 (cat (bytes-byte 15) (bytes-byte 174) (bytes-byte 232))) (1 (cat (bytes-byte 15) (bytes-byte 174) (bytes-byte 248))) (2 (cat (bytes-byte 15) (bytes-byte 174) (bytes-byte 240))) (else "")))
       (182 (if (null (xwo-i32b a)) "" (cat (bytes-byte 72) (bytes-byte 133) (bytes-byte 164) (bytes-byte 36) (xwo-i32b a))))
       ((4 10 11 12 13 15 18 19 31 32 33 34 35 36 57 58 61 62 63 64 65 66 67 137 138 183 207 238 266 285 286) (xwo-enc-ri op a b))
-      ((2 3 14 38 39 72 73 74 81 95 96 97 98 114 115 135 136 142 143 144 146 147 151 245 261 288 388 390 391 440 441 442 443 444 445 446) (if (null d) (xwo-enc-rm op a b c) ""))
+      ((2 3 14 38 39 72 73 74 81 95 96 97 98 114 115 135 136 142 143 144 146 147 151 245 261 288 388 390 391 440 441 442 443 444 445 446 478) (if (null d) (xwo-enc-rm op a b c) ""))
       ((40 41 42 43 44 45 120 148 187 188 190 196 197 210 211 246 247 248 287 389) (xwo-enc-sib op a b c d (at v 5) (at v 6)))
       (else (xwo-enc-rr op a b c)))))
 ;; The two trap bytes.

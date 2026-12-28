@@ -429,7 +429,8 @@
     (->> acc
       (xav-gen-cross 215 rrr) (xav-gen-cross 216 rrr)
       (xav-gen-cross 217 rr) (xav-gen-cross 218 rr) (xav-gen-cross 219 rr)
-      (xav-gen-cross 220 (list r '(0 8 15))) (xav-gen-cross 221 (list r r '(0 136 221 255)))
+      (xav-gen-cross 220 (list r '(0 8 15 256 271 519 775 799 1031 1311))) (xav-gen-cross 221 (list r r '(0 136 221 255 357 373 374 490 494 505 509)))
+      (xav-gen-cross 155 (list r r '(0 27 255 257 258)))
       (xav-gen-cross 222 rr) (xav-gen-cross 223 (list r r '(0 3 7)))
       (xav-gen-cross 224 rr) (xav-gen-cross 225 rr) (xav-gen-cross 226 (list r r '(0)))
       ;; Privileged & ISA opcodes 227..237 (in/out 8/16/32, rdmsr/wrmsr, rdrand/rdseed, hlt) + div-r32 (238)

@@ -226,7 +226,7 @@
   (if (null bodies)
     (list has-tr has-sp (reverse lens-rev) has-simd has-spr chks)
     (let* ((b (car bodies)) (r (xa-fs-wasm-scan-toks (nth 1 b) 0 has-tr has-sp has-spr 0)))
-      (xa-fs-wasm-scan-bodies (cdr bodies) (nth 1 r) (nth 2 r) (nth 3 r) (or has-simd (nth 2 b))
+      (xa-fs-wasm-scan-bodies (cdr bodies) (nth 1 r) (nth 2 r) (nth 3 r) (if (eq has-simd 'relaxed) has-simd (or (nth 2 b) has-simd))
         (fx+ chks (nth 4 r)) (cons (nth 0 r) lens-rev)))))
 
 ;; Compress local valtypes into `(count . vt)` runs (forward order).

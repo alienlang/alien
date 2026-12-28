@@ -1988,12 +1988,12 @@
        ((equal opstr "l.ptr.add")
         (xa-be-a64-emit-alu-gpr 'add-r 'add d0-xloc (nth 0 args) (nth 1 args) "i64" loc-map vmap fr data-map st))
        ((equal opstr "l.ptr.to.i64") (xa-be-a64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
+       ((equal opstr "l.prefetch") (xa-s3-prefetch-a64 args loc-map vmap fr data-map st))
        ((equal opstr "l.popcnt") (xa-be-a64-lower-inst-op-u ins st opstr args data-map loc-map vmap fr d0 d0-ty d0-xloc))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (111
-     (if (equal opstr "l.or")
-       (xa-be-a64-emit-alu-gpr 'orr-r 'or d0-xloc (nth 0 args) (nth 1 args) (str d0-ty) loc-map vmap fr data-map st)
-       (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr))))
+     (if (not (equal opstr "l.or")) (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr))
+       (xa-be-a64-emit-alu-gpr 'orr-r 'or d0-xloc (nth 0 args) (nth 1 args) (str d0-ty) loc-map vmap fr data-map st)))
     (104
      (cond
        ((equal opstr "l.hp.get") (xa-be-a64-store-gpr d0-xloc 27 st))

@@ -1,12 +1,38 @@
 ;;; Typed Alien-S v128 ML operations.
-;;; Portable fallbacks use ordinary AIR-L. Only the AArch64 lowering introduces NEON-specific AIR.
+;;; Portable fallbacks use ordinary AIR-L. `v.neon` holds the lane operations that one backend can emit directly, and
+;;; its leading `(imm-sym kind)` operand names the operation and lane type (`"ugt.i16"`, `"shl.i32"`, `"smmla"`).
 
-;; Describe each unary or accumulate operation by its result and operand types.
+;; Split an integer lane operation `v128-<i|u><shape>-<name>` into `(list unsigned-p shape name)`, or nil.
+(def- xa-s3-neon-int-parts (op)
+  (let* ((s (symbol-to-string op)) (n (len s)))
+    (if (not (and (fx> n 11) (string-eq-at s 0 "v128-") (fx= (char-code-at s 10) 45))) nil
+      (let* ((c (char-code-at s 5)) (shape (sub s 6 10)) (nm (sub s 11 n))
+             (ok (cond
+                   ((fx= c 117) (or (equal nm "gt") (equal nm "lt") (and (not (equal shape "8x16")) (or (equal nm "min") (equal nm "max")))))
+                   ((fx= c 105)
+                    (or (xa-set-has nm " add sub min max eq gt lt ")
+                        (and (not (equal shape "8x16")) (xa-set-has nm " mul shl ashr lshr "))
+                        (and (equal shape "32x4") (equal nm "addp"))))
+                   (t nil))))
+        (if (and ok (xa-set-has shape " 8x16 16x8 32x4 ")) (list (fx= c 117) shape nm) nil)))))
+
+;; Signature of an integer lane operation. `(imm hi)` is a compile-time shift count in `0..hi`.
+(def- xa-s3-neon-int-signature (op)
+  (let ((p (xa-s3-neon-int-parts op)))
+    (if (null p) nil
+      (let ((ty (cond ((equal (nth 1 p) "8x16") 'v128-u8) ((equal (nth 1 p) "16x8") 'v128-i16) (t 'v128-i32))))
+        (list ty ty (if (xa-set-has (nth 2 p) " shl ashr lshr ") (list 'imm (if (eq ty 'v128-i16) 15 31)) ty))))))
+
+;; Describe each operation by its result and operand types.
 (def- xa-s3-neon-signature (op)
   (case op
+    (v128-i32x4->f32x4 '(v128-f32 v128-i32))
+    ((v128-f32x4->i32x4 v128-f32x4->i32x4-raw) '(v128-i32 v128-f32))
+    ((v128-smmla-i8->i32 v128-smmla-i8mm v128-relaxed-dot-add-i8-i7->i32) '(v128-i32 v128-i32 v128-u8 v128-u8))
+    (v128-relaxed-dot-i8-i7->i16 '(v128-i16 v128-u8 v128-u8))
     (v128-fma-f32 '(v128-f32 v128-f32 v128-f32 v128-f32))
     (v128-fma-f64 '(v128-f64 v128-f64 v128-f64 v128-f64))
-    ((v128-sdot-i8->i32 v128-udot-u8->i32) '(v128-i32 v128-i32 v128-u8 v128-u8))
+    ((v128-sdot-i8->i32 v128-udot-u8->i32 v128-sdot-pairs-i8->i32 v128-udot-pairs-u8->i32) '(v128-i32 v128-i32 v128-u8 v128-u8))
     ((v128-reduce-add-f32 v128-reduce-max-f32 v128-reduce-min-f32) '(f32 v128-f32))
     (v128-reduce-add-i32 '(i64 v128-i32))
     ((v128-widen-lo-i16->i32 v128-widen-hi-i16->i32) '(v128-i32 v128-i16))
@@ -14,7 +40,7 @@
      '(v128-i16 v128-u8))
     ((v128-bf16x4->f32x4 v128-f16x4->f32x4) '(v128-f32 v128-i16))
     ((v128-f32x4->bf16x4 v128-f32x4->f16x4) '(v128-i16 v128-f32))
-    (else nil)))
+    (else (xa-s3-neon-int-signature op))))
 
 ;; Recognize the new forms in both Typed Alien-S expansion and the FP/SIMD source audit.
 (def xa-s3-neon-expr-op-p (op)
@@ -24,7 +50,7 @@
 (def- xa-s3-neon-expand-args (xs tys env fs op acc)
   (if (null tys) (reverse acc)
     (xa-s3-neon-expand-args (cdr xs) (cdr tys) env fs op
-      (cons (xa-v3-arg (car xs) (car tys) env fs op) acc))))
+      (cons (if (pairp (car tys)) (xa-v3-imm (car xs) (nth 1 (car tys)) op) (xa-v3-arg (car xs) (car tys) env fs op)) acc))))
 
 ;; Keep target selection in the routine lowerer, where the canonical target is available.
 (def xa-s3-neon-expand (x env fs)
@@ -164,6 +190,49 @@
                    (xa-s3-neon-narrow-lane v (fx+ j 1) half-p))))
       (xa-s3-neon-narrow v half-p (fx+ k 1) (list 'vinsert '(vec i32 4) out k lane)))))
 
+;; Flip the sign bit of every lane, which maps unsigned order onto signed order.
+(def- xa-s3-neon-flip (ty v)
+  (list 'vxor v (list 'vbcast (xa-s3-v128-v2-ty ty) (case ty (v128-u8 -128) (v128-i16 -32768) (else -2147483648)))))
+
+;; Integer lane comparisons and min/max on a target that lacks the direct instruction. Wider unsigned order goes through
+;; the sign flip, and a signed min/max without an instruction selects through a compare mask.
+(def- xa-s3-neon-int-portable (ty nm unsigned a b)
+  (let ((gt (cond ((eq ty 'v128-u8) 'v128-i8x16-gt) ((eq ty 'v128-i16) 'v128-i16x8-gt) (t 'v128-i32x4-gt)))
+        (fa (if unsigned (xa-s3-neon-flip ty a) a)) (fb (if unsigned (xa-s3-neon-flip ty b) b)))
+    (cond
+      ((equal nm "addp") (xa-s3-neon-pair-sums a b))
+      ((equal nm "gt") (list 'vneon gt fa fb))
+      ((equal nm "lt") (list 'vneon gt fb fa))
+      ((not (or (equal nm "min") (equal nm "max"))) (error "xa-s3-neon: unsupported integer lane operation"))
+      ((and unsigned (eq ty 'v128-i16))
+       (xa-s3-neon-flip ty (list 'vneon (if (equal nm "min") 'v128-i16x8-min 'v128-i16x8-max) fa fb)))
+      (t (list 'vneon-select (if (equal nm "min") (list 'vneon gt fb fa) (list 'vneon gt fa fb)) a b)))))
+
+;; 2x2 matrix of signed 8-byte dots: rows of `a` by rows of `b`, added to `acc` in row-major order modulo 2^32.
+(def- xa-s3-neon-smmla (acc a b)
+  (list 'vadd acc
+    (list 'vneon 'v128-i32x4-addp
+      (list 'vneon 'v128-sdot-i8->i32 '(vzero (vec i32 4)) (xa-s3-neon-dup-half 'vunpacklo a) b)
+      (list 'vneon 'v128-sdot-i8->i32 '(vzero (vec i32 4)) (xa-s3-neon-dup-half 'vunpackhi a) b))))
+
+;; Halfword dots of the two widened halves, which put products 2k, 2k+1, 2k+8 and 2k+9 in lane k.
+(def- xa-s3-neon-dot-pairs (unsigned acc a b)
+  (let ((lo (if unsigned 'v128-widen-lo-u8->i16 'v128-widen-lo-i8->i16)) (hi (if unsigned 'v128-widen-hi-u8->i16 'v128-widen-hi-i8->i16)))
+    (list 'vneon 'v128-sdot-i8->i32 (list 'vneon 'v128-sdot-i8->i32 acc (list 'vneon lo a) (list 'vneon lo b))
+      (list 'vneon hi a) (list 'vneon hi b))))
+
+;; Repeat one 8-byte half of `v` in both halves.
+(def- xa-s3-neon-dup-half (op v)
+  (let ((d (list 'vbitcast '(vec i64 2) v))) (list 'vbitcast '(vec i8 16) (list op d d))))
+
+;; Repair `cvtps2dq`, which returns 0x80000000 for every lane it cannot represent: positive overflow becomes 2^31 - 1 and
+;; NaN becomes 0, as `fcvtns` and `i32x4.trunc_sat_f32x4_s` give.
+(def- xa-s3-neon-sat-round (v)
+  (list 'vneon-bind 'x v
+    '(vand (vbitcast (vec i32 4) (veq x x))
+           (vxor (vneon v128-f32x4->i32x4-raw x)
+                 (vbitcast (vec i32 4) (vgt x (vbitcast (vec f32 4) (vbcast (vec i32 4) 1325400063))))))))
+
 ;; Use ordinary scalar and vector AIR to implement the parts without a native lowering.
 (def- xa-s3-neon-portable (op vals)
   (let ((v (xa-s3-neon-value (car vals))) (zero '(vzero (vec i32 4))))
@@ -172,6 +241,8 @@
        (list 'vadd v (list 'vmul (xa-s3-neon-value (nth 1 vals)) (xa-s3-neon-value (nth 2 vals)))))
       (v128-udot-u8->i32
        (xa-s3-neon-udot v (xa-s3-neon-value (nth 1 vals)) (xa-s3-neon-value (nth 2 vals))))
+      ((v128-sdot-pairs-i8->i32 v128-udot-pairs-u8->i32)
+       (xa-s3-neon-dot-pairs (eq op 'v128-udot-pairs-u8->i32) v (xa-s3-neon-value (nth 1 vals)) (xa-s3-neon-value (nth 2 vals))))
       ((v128-reduce-add-i32 v128-reduce-add-f32 v128-reduce-min-f32 v128-reduce-max-f32)
        (xa-s3-neon-reduce op v))
       (v128-widen-lo-i16->i32 (xa-s3-neon-widen-signed 'vmulllo '(vec i32 4) '(vec i16 8) v))
@@ -180,16 +251,24 @@
       (v128-widen-hi-i8->i16 (xa-s3-neon-widen-signed 'vmullhi '(vec i16 8) '(vec i8 16) v))
       (v128-widen-lo-u8->i16 (xa-s3-neon-unpack 'vunpacklo '(vec i16 8) v '(vzero (vec i8 16))))
       (v128-widen-hi-u8->i16 (xa-s3-neon-unpack 'vunpackhi '(vec i16 8) v '(vzero (vec i8 16))))
+      (v128-smmla-i8->i32
+       (xa-s3-neon-smmla v (xa-s3-neon-value (nth 1 vals)) (xa-s3-neon-value (nth 2 vals))))
+      (v128-f32x4->i32x4 (xa-s3-neon-sat-round v))
       (v128-bf16x4->f32x4 (xa-s3-neon-bfloat-widen v))
       (v128-f16x4->f32x4 (xa-s3-neon-half-widen v))
       (v128-f32x4->bf16x4 (xa-s3-neon-narrow v nil 0 zero))
       (v128-f32x4->f16x4 (xa-s3-neon-narrow v t 0 zero))
-      (else (error "xa-s3-neon: unsupported operation")))))
+      (else
+       (let ((p (xa-s3-neon-int-parts op)))
+         (if (null p) (error (cat "Alien-S: unsupported operation on this target: " (str op)))
+           (xa-s3-neon-int-portable (car (xa-s3-neon-signature op)) (nth 2 p) (nth 0 p) v (xa-s3-neon-value (nth 1 vals)))))))))
 
 ;; Map native-only AIR operations to the public signatures used to validate them.
 (def- xa-s3-neon-air-kind (op)
   (case op
     (v128-udot-u8->i32 "udot")
+    (v128-sdot-pairs-i8->i32 "sdotp")
+    (v128-udot-pairs-u8->i32 "udotp")
     (v128-reduce-add-f32 "add-f32")
     (v128-reduce-max-f32 "max-f32")
     (v128-reduce-min-f32 "min-f32")
@@ -200,7 +279,41 @@
     (v128-widen-hi-i8->i16 "hi-i8")
     (v128-widen-lo-u8->i16 "lo-u8")
     (v128-widen-hi-u8->i16 "hi-u8")
+    ((v128-smmla-i8mm) "smmla")
     (else nil)))
+
+;; Lane suffix of a `v.neon` kind for result type `ty`.
+(def- xa-s3-neon-lane-sfx (ty) (cond ((eq ty 'v128-u8) ".i8") ((eq ty 'v128-i16) ".i16") (t ".i32")))
+
+;; Choose the one-instruction AIR form of an integer lane operation on `tgt` (`'a64`, `'w32` or `'x64`): `(cons op swap-p)`
+;; where `op` is a plain lane-wise AIR opcode or a `v.neon` kind, or nil when the target needs the portable form.
+(def- xa-s3-neon-int-native (op ty tgt)
+  (let* ((p (xa-s3-neon-int-parts op)) (nm (if (null p) "" (nth 2 p))) (sfx (xa-s3-neon-lane-sfx ty))
+         (lt-p (equal nm "lt")) (base (if lt-p "gt" nm)) (k (cat base sfx)) (uk (cat "u" k)))
+    (cond
+      ((null p) nil)
+      ((xa-set-has nm " shl ashr lshr ") (cons k nil))
+      ((equal nm "addp") (if (eq tgt 'a64) (cons k nil) nil))
+      ((nth 0 p) (if (eq tgt 'x64) nil (cons uk lt-p)))
+      ((and (eq tgt 'x64) (xa-set-has k " add.i16 sub.i16 mul.i16 min.i16 max.i16 eq.i16 eq.i32 gt.i16 ")) (cons k lt-p))
+      ((and (eq tgt 'x64) (or (equal base "min") (equal base "max"))) nil)
+      (t (cons (cond ((equal base "eq") "v.cmpeq") ((equal base "gt") "v.cmpgt") (t (cat "v." base))) lt-p)))))
+
+;; Lower an integer lane operation or lane conversion that `tgt` has as one AIR operation, or return nil.
+(def- xa-s3-neon-lane-op (op vals ty tgt st)
+  (let* ((a (car (car vals))) (b (car (nth 1 vals)))
+         (cvt (case op (v128-i32x4->f32x4 "s32.f32") (v128-f32x4->i32x4-raw "f32.s32")
+                       (v128-f32x4->i32x4 (if (eq tgt 'x64) nil "f32.s32")) (else nil)))
+         (n (if (null cvt) (xa-s3-neon-int-native op (car (xa-s3-neon-signature op)) tgt) nil)))
+    (cond
+      ((not (null cvt)) (xa-air-rt-emit1 "ne_" ty "v.neon" (list (list 'imm-sym cvt) a) st))
+      ((and (eq tgt 'w32) (eq op 'v128-relaxed-dot-i8-i7->i16)) (xa-air-rt-emit1 "ne_" ty "v.neon" (list '(imm-sym "rdot.i16") a b) st))
+      ((and (eq tgt 'w32) (eq op 'v128-relaxed-dot-add-i8-i7->i32))
+       (xa-air-rt-emit1 "ne_" ty "v.neon" (list '(imm-sym "rdot.i32") a b (car (nth 2 vals))) st))
+      ((null n) nil)
+      (t (let ((x (if (cdr n) b a)) (y (if (cdr n) a b)))
+           (if (string-eq-at (car n) 0 "v.") (xa-air-rt-emit1 "ne_" ty (car n) (list x y) st)
+             (xa-air-rt-emit1 "ne_" ty "v.neon" (list (list 'imm-sym (car n)) x y) st)))))))
 
 ;; Select AArch64-native FMA, FP16, and v.neon operations.
 (def- xa-s3-neon-native (op vals st)
@@ -217,15 +330,19 @@
       (else
        (if (null kind) nil
          (xa-air-rt-emit1 "ne_" ty "v.neon"
-           (cons (list 'imm-sym kind) (if (equal kind "udot") (list a b c) (list a))) st))))))
+           (cons (list 'imm-sym kind) (if (xa-set-has kind " udot sdotp udotp smmla ") (list a b c) (list a))) st))))))
 
 ;; Lower a v128 ML intrinsic after every source argument has been evaluated.
 (def xa-s3-neon-rt-finish (op vals kstk st)
-  (let ((native (cond
+  (let* ((ty (xa-air-rt-parse-ty (xa-s3-v128-v2-ty (car (xa-s3-neon-signature op)))))
+         (tgt (cond ((xa-air-rt-st-is-a64 st) 'a64) ((xa-air-rt-in-list-p "wasm32" (xa-air-rt-st-tchain st)) 'w32) (t 'x64)))
+         (lane (xa-s3-neon-lane-op op vals ty tgt st))
+         (native (cond
+                  ((not (null lane)) lane)
                   ((eq op 'v128-sdot-i8->i32)
                    (xa-air-rt-emit1 "ne_" '(vec "i32" 4) "v.sdot"
                      (list (car (car vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
-                  ((xa-air-rt-st-is-a64 st) (xa-s3-neon-native op vals st))
+                  ((eq tgt 'a64) (xa-s3-neon-native op vals st))
                   (t nil))))
     (if (null native)
       (xa-air-rt-step-expr (xa-s3-neon-portable op vals) kstk st)
@@ -254,17 +371,32 @@
       (xa-air-rt-st-set-vars st (xa-air-rt-st-sid st) (nth 1 k) (xa-air-rt-st-stys st)
         (xa-air-rt-st-svals st) (nth 2 k)))))
 
+;; Result and operand types of each `v.neon` kind, or nil for an unknown kind. `(imm lo hi)` is an integer immediate.
+(def- xa-s3-neon-kind-types (kind)
+  (cond
+    ((xa-set-has kind " udot sdotp udotp smmla ") '((vec "i32" 4) (vec "i32" 4) (vec "i8" 16) (vec "i8" 16)))
+    ((equal kind "rdot.i32") '((vec "i32" 4) (vec "i32" 4) (vec "i8" 16) (vec "i8" 16)))
+    ((equal kind "rdot.i16") '((vec "i16" 8) (vec "i8" 16) (vec "i8" 16)))
+    ((equal kind "s32.f32") '((vec "f32" 4) (vec "i32" 4)))
+    ((equal kind "f32.s32") '((vec "i32" 4) (vec "f32" 4)))
+    ((equal kind "addp.i32") '((vec "i32" 4) (vec "i32" 4) (vec "i32" 4)))
+    ((xa-set-has kind " shl.i16 ashr.i16 lshr.i16 ") '((vec "i16" 8) (vec "i16" 8) (imm 0 15)))
+    ((xa-set-has kind " shl.i32 ashr.i32 lshr.i32 ") '((vec "i32" 4) (vec "i32" 4) (imm 0 31)))
+    ((equal kind "ugt.i8") '((vec "i8" 16) (vec "i8" 16) (vec "i8" 16)))
+    ((xa-set-has kind " add.i16 sub.i16 mul.i16 min.i16 max.i16 eq.i16 gt.i16 umin.i16 umax.i16 ugt.i16 ")
+     '((vec "i16" 8) (vec "i16" 8) (vec "i16" 8)))
+    ((xa-set-has kind " eq.i32 umin.i32 umax.i32 ugt.i32 ") '((vec "i32" 4) (vec "i32" 4) (vec "i32" 4)))
+    ((xa-set-has kind " add-f32 max-f32 min-f32 ") '("f32" (vec "f32" 4)))
+    ((equal kind "add-i32") '("i64" (vec "i32" 4)))
+    ((xa-set-has kind " lo-i16 hi-i16 ") '((vec "i32" 4) (vec "i16" 8)))
+    ((xa-set-has kind " lo-i8 hi-i8 lo-u8 hi-u8 ") '((vec "i16" 8) (vec "i8" 16)))
+    (t nil)))
+
 ;; Check the exact native-only AIR form including the operation selector.
 (def xa-s3-neon-verify-air (inst valtbl fn-name blk-name errs)
   (let* ((args (xa-air-inst-args inst)) (dsts (xa-air-inst-dsts inst))
          (tag (car args)) (kind (xa-air-v-op-arg1 tag))
-         (sig (if (eq (xa-air-v-op-tag tag) 'imm-sym)
-                  (cond ((equal kind "udot") '((vec "i32" 4) (vec "i32" 4) (vec "i8" 16) (vec "i8" 16)))
-                        ((xa-set-has kind " add-f32 max-f32 min-f32 ") '("f32" (vec "f32" 4)))
-                        ((equal kind "add-i32") '("i64" (vec "i32" 4)))
-                        ((xa-set-has kind " lo-i16 hi-i16 ") '((vec "i32" 4) (vec "i16" 8)))
-                        ((xa-set-has kind " lo-i8 hi-i8 lo-u8 hi-u8 ") '((vec "i16" 8) (vec "i8" 16)))
-                        (t nil)) nil)))
+         (sig (if (and (eq (xa-air-v-op-tag tag) 'imm-sym) (stringp kind)) (xa-s3-neon-kind-types kind) nil)))
     (if (and (pairp sig) (pairp dsts) (null (cdr dsts))
              (xa-air-type-eq-p (car sig) (xa-air-v-param-type (car dsts)))
              (xa-s3-neon-check-args (cdr args) (cdr sig) valtbl))
@@ -274,7 +406,9 @@
 ;; Match AIR value types without implicit lane reinterpretation.
 (def- xa-s3-neon-check-args (args types valtbl)
   (if (null types) (null args)
-    (and (pairp args) (xa-air-type-eq-p (car types) (xa-air-v-op-type (car args) valtbl))
+    (and (pairp args)
+         (if (eq (car (car types)) 'imm) (xa-v3-immi-p (car args) (fx+ (nth 2 (car types)) 1))
+           (xa-air-type-eq-p (car types) (xa-air-v-op-type (car args) valtbl)))
          (xa-s3-neon-check-args (cdr args) (cdr types) valtbl))))
 
 ;; Select the AArch64 two-register instruction for a unary reduction or widening.
@@ -290,21 +424,46 @@
     ((equal kind "hi-i8") 'v-sxtl2-b16)
     ((equal kind "lo-u8") 'v-uxtl-b8)
     ((equal kind "hi-u8") 'v-uxtl2-b16)
-    (t (error "xa-s3-neon: invalid AArch64 unary opcode"))))
+    ((equal kind "s32.f32") 'v-scvtf-s4)
+    ((equal kind "f32.s32") 'v-fcvtns-s4)
+    (t (error (cat "xa-s3-neon: no AArch64 instruction for v.neon " kind)))))
+
+;; Mnemonic of a lane-wise `v.neon` binary or immediate-shift kind that takes an arrangement operand, or nil.
+(def- xa-s3-neon-a64-lane-mn (kind)
+  (cond
+    ((string-eq-at kind 0 "ugt.") 'v-cmhi) ((string-eq-at kind 0 "umin.") 'v-umin) ((string-eq-at kind 0 "umax.") 'v-umax)
+    ((string-eq-at kind 0 "shl.") 'v-shl) ((string-eq-at kind 0 "ashr.") 'v-sshr) ((string-eq-at kind 0 "lshr.") 'v-ushr)
+    (t nil)))
+
+;; Shift every lane by an immediate. A right shift by zero is not encodable and is a move.
+(def- xa-s3-neon-a64-shift (mn arr dst v k lm vm fr dm st)
+  (let* ((p (xa-be-a64-v-src v 30 lm vm fr dm st)) (rd (xa-be-a64-v-dst-reg dst 30)))
+    (xa-be-a64-v-put dst rd fr
+      (cond ((not (fx= k 0)) (xa-be-a64-e5 mn arr rd (car p) k (cdr p)))
+            ((fx= rd (car p)) (cdr p))
+            (t (xa-be-a64-e3 'v-mov rd (car p) (cdr p)))))))
 
 ;; Lower native reductions, widening and unsigned dot with normal spill handling.
 (def xa-s3-neon-a64-emit (args dst valtbl lm vm fr dm st)
-  (let ((kind (xa-air-v-op-arg1 (car args))))
-    (if (equal kind "udot")
-      (xa-be-a64-emit-vdot t dst (cdr args) valtbl lm vm fr dm st)
-      (let* ((p (xa-be-a64-v-src (nth 1 args) 30 lm vm fr dm st))
+  (let* ((kind (xa-air-v-op-arg1 (car args))) (mn3 (xa-s3-neon-a64-lane-mn kind))
+         (arr (if (null mn3) nil (xa-be-a64-v-arr-of (xa-air-v-op-type (nth 1 args) valtbl)))))
+    (cond
+      ((equal kind "udot") (xa-be-a64-emit-vdot t dst (cdr args) valtbl lm vm fr dm st))
+      ((equal kind "sdotp") (xa-s3-neon-a64-dot-pairs nil dst (nth 1 args) (nth 2 args) (nth 3 args) lm vm fr dm st))
+      ((equal kind "udotp") (xa-s3-neon-a64-dot-pairs t dst (nth 1 args) (nth 2 args) (nth 3 args) lm vm fr dm st))
+      ((equal kind "smmla") (xa-be-a64-emit-vdot-dp 'v-smmla-s4 dst (nth 1 args) (nth 2 args) (nth 3 args) lm vm fr dm st))
+      ((equal kind "addp.i32") (xa-v3-a64-vvv 'v-addp-s4 dst (nth 1 args) (nth 2 args) lm vm fr dm st))
+      ((and (not (null mn3)) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i))
+       (xa-s3-neon-a64-shift mn3 arr dst (nth 1 args) (xa-air-v-op-arg1 (nth 2 args)) lm vm fr dm st))
+      ((not (null mn3)) (xa-be-a64-emit-v-neon-bin mn3 arr dst (nth 1 args) (nth 2 args) lm vm fr dm st))
+      (t (let* ((p (xa-be-a64-v-src (nth 1 args) 30 lm vm fr dm st))
              (r (car p)) (s (cdr p)) (mn (xa-s3-neon-a64-unary kind)))
         (if (eq mn 'v-saddlv-s4)
           (let* ((rg (xa-be-x64-op-gpr-id dst)) (rd (if (fx>= rg 0) rg 16)))
             (->> s (xa-be-a64-e3 mn 31 r) (xa-be-a64-e3 'fmov-xd rd 31) (xa-be-a64-store-gpr dst rd)))
           (let* ((rd (xa-be-a64-v-dst-reg dst 30))
                  (s1 (if (eq mn 'v-faddp-s) (xa-be-a64-e4 'v-faddp-s4 30 r r s) s)))
-            (xa-be-a64-v-put dst rd fr (xa-be-a64-e3 mn rd (if (eq mn 'v-faddp-s) 30 r) s1))))))))
+            (xa-be-a64-v-put dst rd fr (xa-be-a64-e3 mn rd (if (eq mn 'v-faddp-s) 30 r) s1)))))))))
 
 ;; ARM ARM fixed opcode bits for the NEON forms used above.
 (def xa-s3-neon-a64-word (op a1 a2 a3)
@@ -314,7 +473,225 @@
              (v-sxtl-h4 252748800) (v-sxtl2-h8 1326490624)
              (v-sxtl-b8 252224512) (v-sxtl2-b16 1325966336)
              (v-uxtl-b8 789095424) (v-uxtl2-b16 1862837248)
-             (v-udot-s4 1853920256)
+             (v-udot-s4 1853920256) (v-smmla-s4 1317053440)
+             (v-sadalp-s4 1314940928) (v-uadalp-s4 1851811840) (v-scvtf-s4 1310840832) (v-fcvtns-s4 1310828544)
              (else nil))))
-    (if (null b) nil
-      (xa-be-a64-dproc2-word b a1 a2 (if (or (eq op 'v-faddp-s4) (eq op 'v-udot-s4)) a3 0)))))
+    (if (null b)
+      (if (not (eq op 'prfm)) nil
+        (xa-be-a64-u32 (fxor 4185915392 (fxor (fxshl (fxshr (xa-be-a64-chk-u a2 32760 "prfm offset") 3) 10) (fxshl (xa-be-a64-chk-u a1 30 "prfm base") 5)))))
+      (xa-be-a64-dproc2-word b a1 a2 (if (or (eq op 'v-faddp-s4) (eq op 'v-udot-s4) (eq op 'v-smmla-s4)) a3 0)))))
+
+;;; ---- Wasm32 SIMD128 and x86-64 SSE2 lowerings of `v.neon` ----
+
+;; SIMD128 opcode of a `v.neon` kind on `wasm32-none`. 274 and 275 are the relaxed dot products.
+(def- xa-s3-neon-wasm-code (kind)
+  (xa-be-wasm-str-case kind
+    ("ugt.i8" 40) ("ugt.i16" 50) ("ugt.i32" 60) ("umin.i16" 151) ("umax.i16" 153) ("umin.i32" 183) ("umax.i32" 185)
+    ("shl.i16" 139) ("ashr.i16" 140) ("lshr.i16" 141) ("shl.i32" 171) ("ashr.i32" 172) ("lshr.i32" 173)
+    ("s32.f32" 250) ("f32.s32" 248) ("rdot.i16" 274) ("rdot.i32" 275)
+    (else (error (cat "freestanding wasm32-none: no instruction for v.neon " kind)))))
+
+;; Lower one `v.neon` operation. `i32x4.relaxed_dot_i8x16_i7x16_add_s` takes its accumulator last.
+(def xa-s3-neon-wasm-emit (args d0 fx acc)
+  (if (not (get fx "allow-fp"))
+    (error "freestanding wasm32-none: v.neon requires --allow-fp-simd")
+    (let* ((kind (xa-air-v-op-arg1 (car args))) (code (xa-s3-neon-wasm-code kind)) (rot (equal kind "rdot.i32"))
+           (b (nth (if rot 3 2) args)) (a1 (xa-fs-wasm-push-op (nth (if rot 2 1) args) 123 fx acc))
+           (a2 (cond ((null b) (if (equal kind "f32.s32") (xa-obj-wasm-simd 106 a1) a1))
+                     ((eq (xa-air-v-op-tag b) 'imm-i) (xa-obj-wasm-i32-const (xa-air-v-op-arg1 b) a1))
+                     (t (xa-fs-wasm-push-op b 123 fx a1))))
+           (a3 (if rot (xa-fs-wasm-push-op (nth 1 args) 123 fx a2) a2)))
+      (xa-fs-wasm-set-dst d0 123 fx (xa-obj-wasm-simd code a3)))))
+
+;; x86-64 immediates above 255 select SSE2 forms that share an instruction shape with an immediate-operand opcode, so
+;; every register table that knows the opcode stays exact. `221` (`shufps d, s, imm`) with `256 + opc` is `66 0F opc`,
+;; which also reads and writes `d`. `155` (`pshufd d, s, imm`) with 257 or 258 is `cvtdq2ps` or `cvtps2dq`. `220`
+;; (`psraw d, imm`) with `256 * row + count` is the shift in that row of `xa-s3-sse-shift-row`.
+
+;; `(opcode . /ext)` of packed shift row `r`: `psraw psrlw psllw psrad psrld pslld`, or nil.
+(def xa-s3-sse-shift-row (r)
+  (case r (0 '(113 . 4)) (1 '(113 . 2)) (2 '(113 . 6)) (3 '(114 . 4)) (4 '(114 . 2)) (5 '(114 . 6)) (else nil)))
+
+;; Mnemonic of an extended immediate of op 155, 220 or 221, or nil when it is not a known form.
+(def xa-s3-sse-ext-name (op imm)
+  (cond
+    ((not (and (numberp imm) (not (f64p imm)) (>= imm 256) (< imm 1536))) nil)
+    ((fx= op 155) (case imm (257 "cvtdq2ps") (258 "cvtps2dq") (else nil)))
+    ((fx= op 220)
+     (if (fx> (fxand imm 255) (if (fx< (fxshr imm 8) 3) 15 31)) nil
+       (nth (fxshr imm 8) '("psraw" "psrlw" "psllw" "psrad" "psrld" "pslld"))))
+    (t (case imm (357 "pcmpgtw") (373 "pcmpeqw") (374 "pcmpeqd") (490 "pminsw") (494 "pmaxsw") (505 "psubw") (509 "paddw") (else nil)))))
+
+;; True for a plain `0..255` immediate or a known extended one.
+(def xa-s3-sse-imm-ok-p (op imm)
+  (and (numberp imm) (not (f64p imm)) (>= imm 0) (or (<= imm 255) (not (null (xa-s3-sse-ext-name op imm))))))
+
+;; Encode an extended form of op 155, 220 or 221.
+(def xa-s3-sse-ext-enc (ins acc)
+  (let* ((op (car ins)) (d (nth 1 ins)) (imm (nth (if (fx= op 220) 2 3) ins)))
+    (cond
+      ((null (xa-s3-sse-ext-name op imm)) (error (cat "x86-64: unknown packed form: " (str ins))))
+      ((fx= op 220)
+       (let* ((row (xa-s3-sse-shift-row (fxshr imm 8))) (m (xa-modrm 3 (cdr row) (xa-reg-lo d))) (k (fxand imm 255)))
+         (if (fx>= d 8) (cons (xa-pk6 102 65 15 (car row) m k) acc) (cons (xa-pk5 102 15 (car row) m k) acc))))
+      ((fx= imm 257) (xa-enc-0f-xx-raw 91 d (nth 2 ins) acc))
+      (t (xa-enc-xx-raw 102 (if (fx= op 155) 91 (fxand imm 255)) d (nth 2 ins) acc)))))
+
+;; Render an extended form of op 155, 220 or 221 in Intel syntax.
+(def xa-s3-sse-ext-gas (ins)
+  (let* ((op (car ins)) (sh (fx= op 220)) (nm (xa-s3-sse-ext-name op (nth (if sh 2 3) ins))))
+    (cat "  " nm " " (xa-xmm-name (nth 1 ins)) ", " (if sh (str (fxand (nth 2 ins) 255)) (xa-xmm-name (nth 2 ins))) "\n")))
+
+;; Load `v` into the result register (or a saved temporary for a spilled result), then apply `mk` to that register.
+(def- xa-s3-neon-x64-unary (mk d0-xloc v lm vm fr dm st)
+  (let* ((dx (xa-be-x64-op-xmm-id d0-xloc)) (sp (fx< dx 0))
+         (rd (if sp (xa-be-x64-pick-xmm-temp fr nil) dx))
+         (ts (if sp (list (cons (xa-be-x64-fr-tmp0 fr) rd)) nil))
+         (s1 (xa-be-x64-load-op-xmm-typed v "i8" rd lm vm fr dm (xa-v3-x64-tmps t fr ts st))))
+    (xa-v3-x64-tmps nil fr ts
+      (xa-be-x64-store-xmm d0-xloc rd fr (if (null mk) s1 (xa-be-x64-emit (xa-s3-neon-x64-un-ins mk rd) s1))))))
+
+;; Build the in-place unary instruction `(op . imm)` on register `rd`.
+(def- xa-s3-neon-x64-un-ins (mk rd) (if (fx= (car mk) 220) (list 220 rd (cdr mk)) (list 155 rd rd (cdr mk))))
+
+;; Lower one `v.neon` operation with baseline SSE2.
+(def xa-s3-neon-x64-emit (args d0-xloc lm vm fr dm st)
+  (let* ((kind (xa-air-v-op-arg1 (car args))) (a (nth 1 args)) (b (nth 2 args))
+         (row (xa-be-wasm-str-case kind ("ashr.i16" 0) ("lshr.i16" 1) ("shl.i16" 2) ("ashr.i32" 3) ("lshr.i32" 4) ("shl.i32" 5) (else nil)))
+         (opc (xa-be-wasm-str-case kind ("gt.i16" 357) ("eq.i16" 373) ("eq.i32" 374) ("min.i16" 490) ("max.i16" 494) ("sub.i16" 505) ("add.i16" 509) (else nil))))
+    (cond
+      ((not (null row))
+       (let ((k (xa-air-v-op-arg1 b))) (xa-s3-neon-x64-unary (if (fx= k 0) nil (cons 220 (fx+ (fx* row 256) k))) d0-xloc a lm vm fr dm st)))
+      ((not (null opc)) (xa-v3-x64-shuf d0-xloc a b opc lm vm fr dm st))
+      ((equal kind "mul.i16") (xa-be-x64-emit-xmm-binop-ex 453 d0-xloc a b lm vm fr dm st "i8" nil t))
+      ((equal kind "s32.f32") (xa-s3-neon-x64-unary '(155 . 257) d0-xloc a lm vm fr dm st))
+      ((equal kind "f32.s32") (xa-s3-neon-x64-unary '(155 . 258) d0-xloc a lm vm fr dm st))
+      (t (error (cat "xa-s3-neon: no x86-64 instruction for v.neon " kind))))))
+
+;;; ---- Read prefetch ----
+
+;; Element size of a slice or pointer binding that `prefetch-read` can index.
+(def- xa-s3-prefetch-scale (elem)
+  (case elem (u8 1) (u16 2) ((u32 f32) 4) ((u64 i64 f64) 8) (else (error "Alien-S: prefetch-read requires a scalar element type"))))
+
+;; Expand `(prefetch-read buf idx)`: a hint that `buf[idx]` will be read soon. It never traps, so `idx` may lie past the
+;; end and is not bounds-checked. A literal addend of `idx` becomes the instruction displacement when it fits.
+(def xa-s3-prefetch-expand (x env fs brk)
+  (if (not (fx= (xa-list-len x) 3)) (error "Alien-S: prefetch-read expects (prefetch-read buffer index)")
+    (let* ((b (xa-air-rt-s-binding (nth 1 x) env)) (ptr-p (and (pairp b) (eq (car b) 'ptr)))
+           (_ok (if (and (pairp b) (not (eq (car b) 'const-table))) t (error "Alien-S: prefetch-read expects a slice or pointer")))
+           (w (xa-s3-prefetch-scale (if ptr-p (nth 4 b) (xa-air-rt-s-slice-elem b))))
+           (ie (nth 2 x)) (add-p (and (pairp ie) (eq (car ie) '+) (fx= (xa-list-len ie) 3)))
+           (lit (cond ((and (numberp ie) (not (f64p ie))) ie)
+                      ((and add-p (numberp (nth 2 ie)) (not (f64p (nth 2 ie)))) (nth 2 ie)) (t nil)))
+           (off (if (null lit) 0 (* lit w))) (fold (and (not (null lit)) (>= off 0) (<= off 32760) (= (mod off 8) 0)))
+           (base (if ptr-p (nth 3 b) (list 'ptr->i64 (nth 0 b))))
+           (ie2 (cond ((not fold) ie) (add-p (nth 1 ie)) (t 0)))
+           (i (xa-air-rt-s-expr ie2 'i64 env fs)))
+      (list (list 'xa-s-prefetch (list '+ base (if (fx= w 1) i (list 'shl i (case w (2 1) (4 2) (else 3))))) (if fold off 0)) fs nil brk))))
+
+;; Emit the read prefetch, or nothing on Wasm32, which has no prefetch instruction.
+(def xa-s3-prefetch-rt (off addr st)
+  (if (xa-air-rt-in-list-p "wasm32" (xa-air-rt-st-tchain st)) st
+    (xa-air-rt-emit0 "l.prefetch" (list addr (xa-air-iop off)) st)))
+
+;; True when `args` are one address (`i64` or raw pointer) and a displacement in `0..32760` that is a multiple of 8.
+(def xa-s3-prefetch-args-ok-p (args valtbl)
+  (and (fx= (xa-list-len args) 2) (eq (xa-air-v-op-tag (car args)) 'var)
+       (let ((ty (xa-air-v-op-type (car args) valtbl))) (or (xa-air-v-type-is-p ty "i64") (xa-air-v-type-is-p ty "ptr")))
+       (xa-v3-immi-p (nth 1 args) 32761) (fx= (fxand (xa-air-v-op-arg1 (nth 1 args)) 7) 0)))
+
+;; `prfm pldl1keep, [xn, #off]`.
+(def xa-s3-prefetch-a64 (args lm vm fr dm st)
+  (let* ((r (xa-be-a64-op-gpr-reg (car args) lm vm fr))
+         (s (if (fx>= r 0) st (xa-be-a64-load-op-gpr (car args) 16 lm vm fr nil dm st))))
+    (xa-be-a64-e3 'prfm (if (fx>= r 0) r 16) (xa-air-v-op-arg1 (nth 1 args)) s)))
+
+;; `prefetcht0 [base + off]`, opcode 478.
+(def xa-s3-prefetch-x64 (args lm vm fr dm st)
+  (let ((r (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 (car args)) lm vm fr))))
+    (if (fx>= r 0) (xa-be-x64-emit (list 478 r (xa-air-v-op-arg1 (nth 1 args))) st)
+      (xa-be-x64-emit (list 478 11 (xa-air-v-op-arg1 (nth 1 args))) (xa-be-x64-load-op-gpr (car args) 11 lm vm fr nil dm st)))))
+
+;;; ---- Opt-in instruction-set features ----
+
+;; Apply the `--a64-i8mm` and `--wasm-relaxed-simd` settings to source forms. `feats` holds `i8mm` or `relaxed` when that
+;; flag was given. The flag is the only authority for non-baseline instructions. A leaf's `(attrs i8mm)` or
+;; `(attrs wasm-relaxed-simd)` states that it needs the feature, so building it without the flag is an error.
+(def xa-s3-neon-gate (forms feats wasm-p)
+  (if (xa-s3-neon-gate-scan forms) (xa-s3-neon-gate-forms forms feats wasm-p nil) forms))
+
+;; True when a gated operation or attribute occurs in the worklist.
+(def- xa-s3-neon-gate-scan (stk)
+  (cond
+    ((null stk) nil)
+    ((pairp (car stk)) (xa-s3-neon-gate-scan (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
+    ((case (car stk)
+       ((i8mm wasm-relaxed-simd v128-smmla-i8->i32 v128-smmla-i8mm v128-f32x4->i32x4-raw v128-relaxed-dot-i8-i7->i16 v128-relaxed-dot-add-i8-i7->i32) t)
+       (else nil)) t)
+    (t (xa-s3-neon-gate-scan (cdr stk)))))
+
+;; Gate each top-level form.
+(def- xa-s3-neon-gate-forms (forms feats wasm-p acc)
+  (if (null forms) (reverse acc)
+    (let* ((f (car forms)) (def-p (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)))
+           (as (if def-p (nth 5 f) nil)) (at-p (and (pairp as) (eq (car as) 'attrs)))
+           (keep (if at-p (xa-s3-neon-gate-attrs (cdr as) feats (str (nth 1 f)) nil) nil))
+           (tail (if def-p (if at-p (cddr (cddr (cddr f))) (cdr (cddr (cddr f)))) nil))
+           (body (if def-p (xa-s3-neon-gate-list tail feats wasm-p nil) nil))
+           (g (if (not def-p) f
+                (xa-append-fast (list (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f) (nth 4 f)) (if (null keep) body (cons (cons 'attrs keep) body))))))
+      (xa-s3-neon-gate-forms (cdr forms) feats wasm-p (cons g acc)))))
+
+;; Remove satisfied feature attributes and reject unsatisfied ones.
+(def- xa-s3-neon-gate-attrs (as feats nm acc)
+  (cond
+    ((null as) (reverse acc))
+    ((or (eq (car as) 'i8mm) (eq (car as) 'wasm-relaxed-simd))
+     (let ((i8 (eq (car as) 'i8mm)))
+       (if (xa-air-rt-in-list-p (if i8 'i8mm 'relaxed) feats) (xa-s3-neon-gate-attrs (cdr as) feats nm acc)
+         (error (cat "freestanding: leaf " nm (if i8 " has (attrs i8mm) and requires --a64-i8mm" " has (attrs wasm-relaxed-simd) and requires --wasm-relaxed-simd"))))))
+    (t (xa-s3-neon-gate-attrs (cdr as) feats nm (cons (car as) acc)))))
+
+;; Select native SMMLA under `--a64-i8mm` and reject relaxed operations without their flag.
+(def- xa-s3-neon-gate-tree (x feats wasm-p)
+  (if (pairp x) (xa-s3-neon-gate-list x feats wasm-p nil)
+    (case x
+      (v128-smmla-i8->i32 (if (xa-air-rt-in-list-p 'i8mm feats) 'v128-smmla-i8mm x))
+      ((v128-smmla-i8mm v128-f32x4->i32x4-raw) (error (cat "Alien-S: unsupported operation " (str x))))
+      ((v128-relaxed-dot-i8-i7->i16 v128-relaxed-dot-add-i8-i7->i32)
+       (cond ((not wasm-p) (error (cat "Alien-S: " (str x) " requires wasm32-none")))
+             ((xa-air-rt-in-list-p 'relaxed feats) x)
+             (t (error (cat "Alien-S: " (str x) " requires --wasm-relaxed-simd")))))
+      (else x))))
+
+;; Map the gate over list `xs`, keeping an improper tail.
+(def- xa-s3-neon-gate-list (xs feats wasm-p acc)
+  (if (not (pairp xs)) (xa-rev-prepend acc xs)
+    (xa-s3-neon-gate-list (cdr xs) feats wasm-p (cons (xa-s3-neon-gate-tree (car xs) feats wasm-p) acc))))
+
+;; Feature set of parsed options, rejecting a flag on a target that has no such instructions.
+(def xa-s3-neon-feats (opts isa)
+  (cond
+    ((and (get opts "a64-i8mm") (not (equal isa "aarch64"))) (error "freestanding: --a64-i8mm requires an AArch64 target"))
+    ((and (get opts "wasm-relaxed-simd") (not (equal isa "wasm32"))) (error "freestanding: --wasm-relaxed-simd requires wasm32-none"))
+    (t (list (if (get opts "a64-i8mm") 'i8mm nil) (if (get opts "wasm-relaxed-simd") 'relaxed nil)))))
+
+;;; ---- AArch64 pairwise byte dot ----
+
+;; Lower a pairwise byte dot in four instructions, `smull`, `sadalp`, `smull2`, `sadalp`, accumulating straight into the
+;; result register. Lane k gets products 2k, 2k+1, 2k+8 and 2k+9, which is not the grouping of `sdot`. Spilled factors occupy v30 and v31, so that case saves two more registers below sp.
+(def- xa-s3-neon-a64-dot-pairs (unsigned dst acc a b lm vm fr dm st)
+  (let* ((pa (xa-be-a64-v-src a 30 lm vm fr dm st)) (pb (xa-be-a64-v-src b 31 lm vm fr dm (cdr pa)))
+         (ra (car pa)) (rb (car pb)) (dx (xa-be-a64-op-fpr-id dst)) (cx (xa-be-a64-op-fpr-reg acc lm vm fr))
+         (in-dst (and (fx>= dx 0) (not (fx= dx ra)) (not (fx= dx rb))))
+         (tight (or (fx>= ra 30) (fx>= rb 30))) (avoid (list dx cx ra rb 30 31))
+         (q0 (if tight (xa-be-a64-pick-fpr-temp avoid) 31)) (q1 (if tight (xa-be-a64-pick-fpr-temp (cons q0 avoid)) 30))
+         (rc (if in-dst dx q0)) (pair-mn (if unsigned 'v-uadalp-s4 'v-sadalp-s4))
+         (s0 (if tight (->> (cdr pb) (xa-be-a64-e4 'sub-i 31 31 32) (xa-be-a64-e5 'stp-q-off q0 q1 31 0)) (cdr pb)))
+         (s1 (cond ((fx= cx rc) s0) ((fx>= cx 0) (xa-be-a64-e3 'v-mov rc cx s0)) (t (xa-be-a64-load-op-fpr acc rc lm vm fr dm s0))))
+         (s2 (->> s1
+               (xa-be-a64-e4 (if unsigned 'v-umull-h8 'v-smull-h8) q1 ra rb) (xa-be-a64-e3 pair-mn rc q1)
+               (xa-be-a64-e4 (if unsigned 'v-umull2-h8 'v-smull2-h8) q1 ra rb) (xa-be-a64-e3 pair-mn rc q1)))
+         (s3 (if in-dst s2 (xa-be-a64-v-put dst rc fr s2))))
+    (if tight (->> s3 (xa-be-a64-e5 'ldp-q-off q0 q1 31 0) (xa-be-a64-e4 'add-i 31 31 32)) s3)))

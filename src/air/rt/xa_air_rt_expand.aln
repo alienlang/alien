@@ -1775,6 +1775,7 @@
                          (let* ((sl (xa-air-rt-s-mut-slice (nth 1 x) env))
                                 (fs1 (xa-air-rt-s-after-access sl (nth 2 x) w env fs fs)))
                            (list exp (if (fx> w 1) (xa-air-rt-s-add-mmio-align sl (nth 2 x) w fs1) fs1) nil brk)))))
+                    ((eq op 'prefetch-read) (xa-s3-prefetch-expand x env fs brk))
                     ((xa-air-rt-s-fp-stmt-op-p op) (xa-air-rt-s-expand-fp-stmt x env fs brk))
                     ((xa-fs-s3-stmt-op-p op) (xa-fs-s3-expand-stmt x env fs brk))
                     ((xa-air-rt-s-isa-stmt-p op) (list (xa-air-rt-s-expand-isa-stmt x env fs) fs (xa-fs-s3-noreturn-stmt-p op) brk))

@@ -18,6 +18,8 @@
 ;;;     - Nested-loop --verify-ir regression (no MIR-T2 post-epilogue spill failure)
 ;;;     - Disassembly assertion: 0 trap branches inside inner GEMM K-loop at -O2
 ;;;     - Memory-loaded indexes, strides and limits (local, call argument, call result) keep their in-loop checks
+;;;     - Fast loops that stop on a scaled index keep their traps near 2^60 iterations; `static-buf` loops keep their proofs
+;;;     - AArch64 pointer rebasing visits a number of blocks that is linear in blocks plus accesses
 ;;;     - 64x64x64 FP32 GEMM microkernel timing (-O1 vs -O2 scalar LICM vs -O2 v128 SIMD + LICM)
 
 (import str :as s)
@@ -1557,13 +1559,85 @@
       (s3-air-exits (fx+ i 1) n blk-p
         (cat acc (if blk-p (cat " (block x" si " () (= (r" si " i64) (l.add k (i " si "))) (ret r" si "))") (cat " (" (str (fx+ i 5)) " x" si ")")))))))
 
+;; Loop whose `q = k << 4` lets the fast loop stop on `q` alone. It overflows at the iteration where `q` is `at`, and the bounds
+;; check reads another index, so nothing else limits `k`.
+(def- s3-air-scaled-exit ((at str)) -> str
+  (s3-air-mod "(n i64) (len i64)" "(i 0) (i 0) (i 1)"
+    (cat "(block hdr ((k i64) (q i64) (j i64)) (= (ahead i64) (l.add k (i 8))) (= (keep b1) (l.le ahead n)) (br keep bounds done)) "
+      "(block bounds () (= (oob b1) (l.ge j len)) (br oob oob_trap body)) (block body () (= (bad b1) (l.eq q (i " at "))) (br bad body_trap step)) "
+      "(block step () (= (k1 i64) (l.add k (i 1))) (= (q1 i64) (l.add q (i 16))) (= (j1 i64) (l.add j (i 1))) (jump hdr k1 q1 j1)) "
+      "(block oob_trap () (trap (sym bounds))) (block body_trap () (trap (sym overflow))) (block done () (ret (i 99)))")))
+
+;; Rebasing two pointers in a function that already uses the name `_flp_0` must give them two other names.
+(def- s3-rebase-names-probe-src () -> str
+  (cat
+    "(def xa-s3-test-rebase-names ()\n"
+    "  (let* ((ld (lambda (r b o) (cat \"(= (\" r \" (vec i32 4)) (v.load (type (vec i32 4)) \" b \" \" o \")) \")))\n"
+    "         (m (cdr (xa-air-parse-str (cat \"(air-module m (attrs privileged) (func f ((p ptr) (q ptr) (n i64)) -> ((vec i32 4)) \"\n"
+    "              \"(attrs (effects read div)) (block entry ((p ptr) (q ptr) (n i64)) (= (z (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0))) (jump hdr (i 0) (i 0) z)) \"\n"
+    "              \"(block hdr ((i i64) (_flp_0 i64) (s (vec i32 4))) (= (c b1) (l.lt i n)) (br c body done)) (block body () (= (o i64) (l.add i (i 16))) \"\n"
+    "              (ld \"a\" \"p\" \"o\") (ld \"b\" \"q\" \"o\") \"(= (u (vec i32 4)) (v.add a b)) (= (s1 (vec i32 4)) (v.add s u)) (= (i1 i64) (l.add i (i 32))) \"\n"
+    "              \"(= (c1 i64) (l.add _flp_0 (i 1))) (jump hdr i1 c1 s1)) (block done () (ret s))))\"))))\n"
+    "         (v0 (xa-air-verify-mod-opts m t)) (r (xa-fs-s3-loop-mod m t nil)) (v1 (xa-air-verify-mod-opts r t)) (tx (xa-air-print-mod r)))\n"
+    "    (if (null (car v0)) (error (cat \"rebase fixture invalid: \" (str (cdr v0)))) nil)\n"
+    "    (if (null (car v1)) (error (cat \"rebased output invalid: \" (str (cdr v1)))) nil)\n"
+    "    (if (and (>= (string-find tx \"(_flp_1 ptr)\" 0) 0) (>= (string-find tx \"(_flp_2 ptr)\" 0) 0)) t (error (cat \"pointers not rebased: \" tx)))))\n"))
+
+;; Module `f` for AArch64 rebasing: `body` runs from the entry block, which defines the result `z`, to block `done`.
+(def- s3-rebase-air ((body str)) -> str
+  (cat "(air-module m (attrs privileged) (func f ((a ptr) (n i64)) -> ((vec i32 4)) (attrs (effects read div)) (block entry ((a ptr) (n i64)) "
+    "(= (z (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0))) " body " (block done () (ret z))))"))
+
+;; One loop with `n` loads at different offsets, entered through a chain of `n` blocks.
+(def- s3-rebase-chain ((i i64) (n i64) (pre str) (loads str)) -> str
+  (if (= i n)
+    (s3-rebase-air (cat "(jump b0))" pre " (block hdr ((q i64)) (= (c b1) (l.lt q n)) (br c loop done)) (block loop ()" loads
+                     " (= (q1 i64) (l.add q (i 32))) (jump hdr q1))"))
+    (let ((k (str i)))
+      (s3-rebase-chain (+ i 1) n
+        (cat pre " (block b" k " () (jump " (if (= (+ i 1) n) "hdr (i 0)" (cat "b" (str (+ i 1)))) "))")
+        (cat loads " (= (o" k " i64) (l.add q (i " (str (* 16 (+ i 1))) "))) (= (v" k " (vec i32 4)) (v.load (type (vec i32 4)) a o" k "))")))))
+
+;; `n` loops in a row with one load each.
+(def- s3-rebase-loops ((i i64) (n i64) (acc str)) -> str
+  (if (= i n) (s3-rebase-air (cat "(jump p0))" acc))
+    (let ((k (str i)))
+      (s3-rebase-loops (+ i 1) n
+        (cat acc " (block p" k " () (jump h" k " (i 0))) (block h" k " ((q" k " i64)) (= (c" k " b1) (l.lt q" k " n)) (br c" k " l" k " "
+          (if (= (+ i 1) n) "done" (cat "p" (str (+ i 1)))) ")) (block l" k " () (= (o" k " i64) (l.add q" k " (i 16))) (= (v" k
+          " (vec i32 4)) (v.load (type (vec i32 4)) a o" k ")) (= (r" k " i64) (l.add q" k " (i 32))) (jump h" k " r" k "))")))))
+
+;; Number of `lines` that report a call of `xa-air-blk-term`.
+(def- s3-count-traces ((lines (list str)) (acc i64)) -> i64
+  (if (null lines) acc
+    (s3-count-traces (cdr lines) (if (s/starts-with (car lines) "TRACE {\"fn\":\"xa-air-blk-term\"") (+ acc 1) acc))))
+
+;; Number of `--trace` events in the output of rebasing `air` with probe `pbin`: the visits to a block terminator.
+(def- s3-rebase-visits ((d str) (pbin str) (lbl str) (air str)) -> i64 (!io !fs !exec)
+  (let ((f (cat d "/rebase.air")))
+    (write-file f air)
+    (s3-count-traces (s/split-lines (s3-ok lbl (list pbin "--call" "xa-s3-rebase-case" "--args" (cat "(\"" f "\")")))) 0)))
+
+;; When a fixture doubles twice, the second increase in visits must be about twice the first. A scan of all blocks for each access
+;; or for each loop makes it 3.3 times or more.
+(def- run-rebase-visits! ((d str) (pbin str) (lbl str) (gen (fn (i64) str))) -> bool (!io !fs !exec)
+  (let* ((v (lambda ((n i64)) (s3-rebase-visits d pbin (cat "rebase " lbl " n=" (str n)) (gen n))))
+         (v1 (v 16)) (v2 (v 32)) (v3 (v 64)))
+    (s3-check (cat "rebasing " lbl " visits blocks linearly: " (str v1) ", " (str v2) ", " (str v3) " for n=16, 32, 64")
+      (and (> v1 64) (> v2 v1) (<= (* 10 (- v3 v2)) (* 22 (- v2 v1)))))))
+
 ;; AIR-L loop versioning cases `(list name must-hoist source argument-lists)`; each output must verify and match its input's result, trap
 ;; reason and payload on every argument list.
 (def- s3-licm-air-cases () -> list
   (let ((trap2 "(block t1 () (trap (sym bounds))) (block t2 () (trap (sym overflow) (i 0))) (block done () (ret k))")
         (chk "(block chk () (= (oob b1) (l.ge k len)) (br oob trp step)) ")
-        (kstep "(block step () (= (k1 i64) (l.add k (i 1))) (jump hdr k1)) "))
+        (kstep "(block step () (= (k1 i64) (l.add k (i 1))) (jump hdr k1)) ")
+        ;; Trip counts 2^60 - 1, 2^60 and 2^60 + 1, then loops that end normally.
+        (trips '("(1152921504606846982 1152921504606846999)" "(1152921504606846983 1152921504606846999)" "(1152921504606846984 1152921504606846999)"
+                 "(9 1152921504606846999)" "(8 1152921504606846999)" "(7 1152921504606846999)" "(-9223372036854775808 1152921504606846999)")))
     (list
+      (list "scaled exit test wraps to its start value before iteration 0" t (s3-air-scaled-exit "0") trips)
+      (list "scaled exit test wraps before iteration 2" t (s3-air-scaled-exit "32") trips)
       (list "shared payload trap reached around the exit block" nil
         (s3-air-mod "(len i64) (n i64)" "(i 0)"
           (cat "(block hdr ((k i64)) (= (cl b1) (l.lt k n)) (br cl chk e1)) " chk kstep
@@ -1624,13 +1698,17 @@
 ;; Compile and run a tree-shaken compiler unit probe for LICM safety, Euler intervals and malformed v128 operands.
 (def- run-compiler-unit-probe! ((d str)) -> bool (!io !fs !exec)
   (let* ((psrc (cat d "/s3_unit_probe.aln"))
-         (pman (cat d "/s3_unit_probe.man"))
          (pbin (cat d "/s3_unit_probe"))
          (code
            (cat
              (s3-scalar-probe-src)
              (s3-licm-edge-probe-src)
              (s3-licm-trap-order-probe-src d)
+             (s3-rebase-names-probe-src)
+             "(def xa-s3-rebase-case (fi) !fs\n"
+             "  (let* ((m (cdr (xa-air-parse-str (read-file fi)))) (v0 (xa-air-verify-mod-opts m t))\n"
+             "         (r (xa-fs-s3-loop-mod m t nil)) (v1 (xa-air-verify-mod-opts r t)))\n"
+             "    (if (and (car v0) (car v1) (>= (string-find (xa-air-print-mod r) \"(_flp_3 ptr)\" 0) 0)) 0 (error (cat \"not rebased: \" (str v0) (str v1))))))\n"
              "(def xa-s3-licm-case (fi fo want) !fs\n"
              "  (let* ((m (cdr (xa-air-parse-str (read-file fi)))) (v0 (xa-air-verify-mod-opts m t))\n"
              "         (r (xa-fs-s3-licm-mod m)) (v1 (xa-air-verify-mod-opts (car r) t)))\n"
@@ -1642,6 +1720,7 @@
              "  (xa-s3-test-lanes)\n"
              "  (xa-s3-test-licm-edges)\n"
              "  (xa-s3-test-trap-order)\n"
+             "  (xa-s3-test-rebase-names)\n"
              "  (let* ((dom (xa-air-dense-dom-euler (i64-vec-from-list '(0 0 1 1 2 -1)) 6 0))\n"
              "         (both (xa-fs-licm-dom-bounds '(4 3) dom -1 -1)) (bad (xa-fs-licm-dom-bounds '(4 5) dom -1 -1)))\n"
              "    (if (and (xa-fs-licm-covers-p 1 dom both) (not (xa-fs-licm-covers-p 2 dom both))\n"
@@ -1701,13 +1780,15 @@
              "    (if (null e-imp) (error \"in-compiler verifier accepted improper (imm-i 1 . tail)\") nil)\n"
              "    (if (null e-ty) (error \"in-compiler verifier accepted overlong (imm-type T extra)\") nil)\n"
              "    0))\n")))
-    (write-file psrc code)
-    (write-file pman (cat "build/xa_compiler_all.aln\n" psrc "\n"))
+    (write-file psrc (cat (read-file "build/xa_compiler_all.aln") "\n" code))
+    ;; `--trace` reports each call of the terminator accessor, which `run-rebase-visits!` counts.
     (s3-ok "compile compiler unit probe (alloca, switch-in-loop, 64-bit/bignum/malformed v128)"
-      (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" pman "--out-elf" pbin))
+      (list "./build/alien" "--file" psrc "--trace" "xa-air-blk-term" "--bin" pbin))
     (s3-ok "exec compiler unit probe (alloca, switch-in-loop, trap-order/payload, 20-loop, v128)"
       (list pbin "--call" "xa-s3-unit-probe"))
     (run-licm-air-cases! d pbin (s3-licm-air-cases) 0)
+    (run-rebase-visits! d pbin "one loop with n accesses behind n blocks" (lambda ((n i64)) (s3-rebase-chain 0 n "" "")))
+    (run-rebase-visits! d pbin "n loops with one access each" (lambda ((n i64)) (s3-rebase-loops 0 n "")))
     (let ((ae "build/alien-air-eval")
           (fo (cat d "/ord_out.air")) (fp (cat d "/pay_out.air")) (fs (cat d "/sh_out.air")))
       (s3-ok "air-eval ordered traps (0 0 1) hits bounds (not overflow)"
@@ -1880,6 +1961,93 @@
 ;;; 4. Live Target Execution Helpers & Main Entrypoint
 ;;; ============================================================================
 
+;; Leaves whose fast loop may stop on `i << 4` alone, because the load of `s` is dead. `repro_dead` traps in iteration 0 when
+;; `b` is short, and `repro_late` in iteration 2.
+(def- s3-scaled-src () -> str
+  (let ((leaf (lambda (nm hit)
+          (cat "(def " nm " ((s (slice u8)) (b (slice u8)) (n i64)) -> i64
+  (let ((i i64 0) (acc i64 0))
+    (while (< i n)
+      (let ((_u i64 (at s i)))
+        (if (= acc " hit ") (set! acc (+ acc (at b 99))))
+        (set! acc (+ acc (shl i 4))))
+      (set! i (+ i 1)))
+    (return acc)))\n"))))
+    (cat (leaf "repro_dead" "0") (leaf "repro_late" "16"))))
+
+;; Entry shim calling `leaf` with a `2^62`-byte `s`, a `b` of `blen` bytes and `n`. It exits with the result, or 77 on a trap.
+(def- s3-scaled-shim ((a64 bool) (leaf str) (blen str) (n str)) -> str
+  (cat ".text\n.globl _start\n.globl rt_prim_oob\n_start:\n"
+    (if a64
+      (cat "adrp x0,buf\nadd x0,x0,:lo12:buf\nldr x1,=4611686018427387904\nmov x2,x0\nldr x3,=" blen "\nldr x4,=" n "\nbl " leaf
+        "\nb quit\nrt_prim_oob:\nmov x0,#77\nquit:\nmov x8,#93\nsvc #0\n")
+      (cat "andq $-16,%rsp\nleaq buf(%rip),%rdi\nmovabsq $4611686018427387904,%rsi\nmovq %rdi,%rdx\nmovabsq $" blen ",%rcx\nmovabsq $" n ",%r8\ncall " leaf
+        "\nmovq %rax,%rdi\njmp quit\nrt_prim_oob:\nmovl $77,%edi\nquit:\nmovl $60,%eax\nsyscall\n"))
+    ".data\n.balign 16\nbuf: .fill 128,1,7\n"))
+
+;; Run `(leaf blen n want)` cases against object `obj`, prefixing each command with `runner`.
+(def- run-scaled-cases! ((d str) (lbl str) (arch str) (lld str) (runner (list str)) (obj str) (cs list)) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((c (car cs)) (f (cat d "/scaled.s")) (o (cat d "/scaled_shim.o")) (exe (cat d "/scaled_run")))
+      (write-file f (s3-scaled-shim (equal arch "aarch64") (nth 0 c) (nth 1 c) (nth 2 c)))
+      (s3-ok "assemble scaled-exit shim" (list (or (sh/which "clang") "clang") (cat "--target=" arch "-linux-gnu") "-c" f "-o" o))
+      (s3-ok "link scaled-exit shim" (append (if (s/ends-with lld "/lld") (list lld "-flavor" "gnu") (list lld)) (list "-static" "-e" "_start" o obj "-o" exe)))
+      (s3-rc (cat lbl " " (nth 0 c) " n=" (nth 2 c)) (nth 3 c) (append runner (list exe)))
+      (run-scaled-cases! d lbl arch lld runner obj (cdr cs)))))
+
+;; Build the scaled-exit leaves for `arch` at each level of `opts` and run every case.
+(def- run-scaled-target! ((alien str) (irv str) (d str) (arch str) (lld str) (runner (list str)) (opts (list str))) -> i64 (!io !fs !exec)
+  (if (null opts) 0
+    (let* ((opt (car opts)) (obj (cat d "/scaled_" arch opt ".o"))
+           (big (lambda (leaf) (list (list leaf "1" "1152921504606846975" 77) (list leaf "1" "1152921504606846976" 77) (list leaf "1" "1152921504606846977" 77))))
+           (cases (append (big "repro_dead") (append (big "repro_late")
+                    (list (list "repro_dead" "128" "3" 55) (list "repro_dead" "1" "0" 0) (list "repro_late" "128" "3" 55) (list "repro_late" "1" "2" 16))))))
+      (s3-ok (cat "compile scaled exits " arch " " opt " --verify-ir")
+        (list alien "--alien-s" "--target" (cat (if (equal arch "aarch64") arch "x86-64") "-linux") opt "--trap-mode" "extern" "--file" (cat d "/scaled.als")
+          "--out-obj" obj "--verify-ir" "--ir-verify-bin" irv))
+      (run-scaled-cases! d (cat arch " " opt) arch lld runner obj cases)
+      (run-scaled-target! alien irv d arch lld runner (cdr opts)))))
+
+;; A loop of about 2^60 iterations must trap at the same iteration at -O1, -O2 and -Os on both native targets.
+;; Returns the number of skipped targets.
+(def- run-scaled-exits! ((alien str) (irv str) (d str)) -> i64 (!io !fs !exec)
+  (let ((lld (s3-find-tool "ld.lld" ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld"))
+        (qemu (s3-find-qemu)) (opts '("-O1" "-O2" "-Os")))
+    (write-file (cat d "/scaled.als") (s3-scaled-src))
+    (if (not (and (stringp lld) (stringp (sh/which "clang"))))
+      (progn (print "  [SKIP] scaled loop exits: clang or ld.lld not found") 2)
+      (progn
+        (run-scaled-target! alien irv d "x86_64" (or lld "") nil opts)
+        (if (stringp qemu) (run-scaled-target! alien irv d "aarch64" (or lld "") (list (or qemu "")) opts)
+          (progn (print "  [SKIP] AArch64 scaled loop exits: qemu-aarch64 not found") 1))))))
+
+;; Module whose loops read a `static-buf` behind bounds tests: at `i + 16`, directly and through a slice parameter, under a
+;; look-ahead loop test, and at an index with a scaled copy.
+(def- s3-static-src () -> str
+  (let ((lp (lambda (sig test step reads)
+          (cat "(def " sig " -> i64
+  (let ((i i64 0) (s v128 (v128-splat-f32 (f32 0.0))))
+    (while " test " " reads " (set! i (+ i " step ")))
+    (put-v128-f32! out 0 s)
+    (return 0)))\n")))
+        (rd (lambda (cond buf idx) (cat "(if " cond " (set! s (v128-f32x4-add s (load-v128-f32 " buf " " idx "))))"))))
+    (cat "(static-buf tbl 64 :align 16)\n(static-buf big 128 :align 16)\n"
+      (lp "f_load ((out (ptr u8 mut)) (n i64))" "(< i n)" "16" (rd "(< i 32)" "tbl" "(+ i 16)"))
+      (lp "f_sum ((a (slice u8)) (out (ptr u8 mut)) (n i64))" "(< i n)" "16" (rd "(< i 32)" "a" "(+ i 16)"))
+      "(def f_pass ((out (ptr u8 mut)) (n i64)) -> i64 (return (call-leaf f_sum tbl out n)))\n"
+      (lp "f_ahead ((out (ptr u8 mut)) (n i64))" "(<= (+ i 8) n)" "8" "(set! s (v128-f32x4-add s (load-v128-f32 tbl (+ i 32))))")
+      (lp "f_scaled ((out (ptr u8 mut)) (n i64))" "(< i n)" "8"
+        (cat (rd "(<= (+ (shl i 2) 8) 112)" "big" "(+ (shl i 2) 8)") (rd "(< i 112)" "big" "(shl (+ i 4) 2)"))))))
+
+;; Compile file `f` with `--verify-ir` for each `(target opt)`. The verifier proves each `static-buf` read from the bounds test on
+;; its offset, so no loop pass may separate the two.
+(def- run-static-loops! ((alien str) (irv str) (f str) (cs (list (list str)))) -> bool (!io !exec)
+  (if (null cs) t
+    (progn
+      (s3-ok (cat "static-buf loop " (string-join (car cs) " ") " --verify-ir")
+        (append (list alien "--alien-s" "--allow-fp-simd" "--allow-static-mut" "--file" f "--out-obj" (cat f ".o") "--verify-ir" "--ir-verify-bin" irv "--target") (car cs)))
+      (run-static-loops! alien irv f (cdr cs)))))
+
 ;; Extract the first line containing `prefix` from multi-line text `txt`, or "".
 (def- s3-find-line ((txt str) (prefix str)) -> str
   (s3-find-line-loop (s/split-lines txt) prefix))
@@ -2036,7 +2204,10 @@
              (sk1 (fx+ sk0 (run-live-x64! d x64-simd-o1 x64-simd-o2 x64-licm-o1 x64-licm-o2 x64-mmio-o1 x64-mmio-o2 x64-sys-o1 x64-sys-o2)))
              (sk2 (fx+ sk1 (run-live-a64! d a64-simd-o a64-licm-o a64-mmio-o)))
              (sk3 (fx+ sk2 (run-live-wasm! d irv w32-both-o)))
-             (sk4 (fx+ sk3 (run-mem-loaded! alien irv d))))
+             (sk4 (fx+ (fx+ sk3 (run-mem-loaded! alien irv d)) (run-scaled-exits! alien irv d))))
+        (write-file (cat d "/static.als") (s3-static-src))
+        (run-static-loops! alien irv (cat d "/static.als")
+          '(("aarch64-linux" "-O1") ("aarch64-linux" "-O2") ("aarch64-linux" "-Os") ("x86-64-linux" "-O1") ("x86-64-linux" "-O2") ("x86-64-linux" "-Os")))
         (run-neg-gates! alien irv d)
         (sh/rm-rf d)
         (if (fx> sk4 0)

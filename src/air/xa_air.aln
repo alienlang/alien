@@ -775,7 +775,7 @@
                ((equal op "l.memcpy") '("l" "op" 3 3 3 16)) ((equal op "l.memset") '("l" "op" 3 3 2 16)) (t nil)))
     (111 (if (equal op "l.or") '("l" "op" 2 2 0 0) nil))
     (112 (cond ((equal op "l.ptr.add") '("l" "op" 2 2 0 1024)) ((equal op "l.ptr.to.i64") '("l" "op" 1 1 0 1024))
-               ((equal op "l.popcnt") '("l" "op" 1 1 0 0)) (t nil)))
+               ((equal op "l.popcnt") '("l" "op" 1 1 0 0)) ((equal op "l.prefetch") '("l" "op" 2 2 128 24)) (t nil)))
     (else nil)))
 ;; Operation metadata table for AIR-L l.r*..l.s* ops (shifts, signed div/rem, select, stores, syscalls).
 (def- xa-air-op-info-l-rs ((op str))

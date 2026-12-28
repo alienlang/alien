@@ -6,6 +6,8 @@
 ;;; v.min / v.max, the first operand for f64x1 add / sub / mul / min / max and a compare mask for f32x2 sub / min /
 ;;; max. Expected words come from a separate model (two's-complement wrap, signed min / max, IEEE-754 binary32 /
 ;;; binary64 with `a < b ? a : b` min / max, no NaN results), not from any backend.
+;;; Also extracts and sign-extends every lane of i8x16, i16x8, i32x4 and i64x2 on the same targets, and requires alien-ir-verify
+;;; to accept the x86-64 code of a function that returns the lane.
 ;;; Usage: [COMPILER=...] [AIREVAL=...] ./tests/compiler/simd/p13_simd_lane_emul_test.aln [work-dir]
 
 (import str :as s)
@@ -143,6 +145,68 @@
     (ck (fx= rc 42) (cat tgt ": " (str (length cs)) " lane-emulated SIMD cases match the expected words")
       (cat "result " (str rc) "; failing: " (string-join bad ", ")))))
 
+;;; ---- v.extract of integer lanes ----
+
+;; Signed lane k of width w bits in the little-endian 128-bit vector (lo, hi).
+(def- lane-val ((lo any) (hi any) (w i64) (k i64)) -> any
+  (let* ((bit (fx* w k)) (word (if (fx< bit 64) lo hi)) (m (expt2 w))
+         (u (mod (quot-floor word (expt2 (mod bit 64))) m)))
+    (if (>= u (quot-floor m 2)) (- u m) u)))
+
+;; 2 to the power n.
+(def- expt2 ((n i64)) -> any (if (fx= n 0) 1 (* 2 (expt2 (fx- n 1)))))
+
+;; Floor of a / b for b > 0.
+(def- quot-floor ((a any) (b any)) -> any (/ (- a (mod a b)) b))
+
+;; Vector words whose lanes all differ, half of them negative.
+(def- ext-words () -> (pair any any) (cons 578437695752307201 -8102383044816893560))
+
+;; AIR-L that defines `(tag i64)` as lane k of vector a, sign-extended.
+(def- ext-air ((ety str) (k i64) (tag str)) -> str
+  (if (equal ety "i64") (cat "(= (" tag " i64) (v.extract (type i64) a (i " (str k) ")))")
+    (cat "(= (n" tag " " ety ") (v.extract (type " ety ") a (i " (str k) "))) (= (" tag " i64) (l.sext (type i64) n" tag "))")))
+
+;; Comparisons of lanes k.. of n with their expected values, threading the mismatch count name: returns (body . count-name).
+(def- ext-cases ((ety str) (w i64) (n i64) (k i64) (acc str) (out str)) -> (pair str str)
+  (if (fx= k n) (cons out acc)
+    (let ((t (cat "v" (str k))) (e (lane-val (car (ext-words)) (cdr (ext-words)) w k)))
+      (ext-cases ety w n (fx+ k 1) (cat "c" t)
+        (cat out "      " (ext-air ety k t) "\n      (= (b" t " b1) (l.ne " t " (i " (str e) "))) (= (z" t " i64) (l.zext (type i64) b" t
+          ")) (= (c" t " i64) (l.add " acc " z" t "))\n")))))
+
+;; Module whose `le_check` returns 42 plus the number of wrong lanes of element type ety.
+(def- ext-module ((ety str) (w i64)) -> str
+  (let* ((n (/ 128 w)) (vty (cat "(vec " ety " " (str n) ")")) (b (ext-cases ety w n 0 "(i 0)" "")))
+    (cat "(air-module lane_ext (attrs privileged)\n  (func le_check () -> (i64)\n    (attrs (effects read write) noguard)\n    (block b0 ()\n"
+         "      (= (p ptr) (l.alloca (i 64)))\n" (st64 0 (car (ext-words))) (st64 8 (cdr (ext-words)))
+         "      (= (a " vty ") (v.load (type " vty ") p (i 0)))\n" (car b)
+         "      (= (code i64) (l.add " (cdr b) " (i 42)))\n      (ret code))))\n")))
+
+;; Verifies the x86-64 code of one function per lane that extracts, sign-extends and returns it. Nothing after the extract
+;; rewrites the flags, so a load past the staged vector is refused.
+(def- check-extract-verify ((ety str) (w i64) (k i64) (work str) (irv str) (bad (list str))) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((n (/ 128 w)) (vty (cat "(vec " ety " " (str n) ")")) (stem (cat work "/ext_" ety "_" (str k))) (in (cat stem ".air")) (mir (cat stem ".mir")))
+    (if (fx= k n)
+      (ck (null bad) (cat "alien-ir-verify accepts returning each of the " (str n) " lanes of " ety "x" (str n)) (string-join (reverse bad) "; "))
+      (progn
+        (write-file in
+          (cat "(air-module lane_ext (func f ((y i64)) -> (i64) (attrs (effects)) (block b0 ((y i64)) "
+               (if (equal ety "i64") "(= (x i64) (l.add y (i 1)))" (cat "(= (x " ety ") (l.trunc (type " ety ") y))"))
+               " (= (a " vty ") (v.broadcast (type " vty ") x)) " (ext-air ety k "r") " (ret r))))\n"))
+        (let* ((c (sh/exec-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-be-x64-airl-mir-dump-cli" "--" in mir) ""))
+               (r (if (fx= (vec-ref c 0) 0) (sh/exec-cmd (list irv "--arch" "x86-64" "--air-file" mir) "") c)))
+          (check-extract-verify ety w (fx+ k 1) work irv
+            (if (fx= (vec-ref r 0) 0) bad (cons (cat "lane " (str k) ": " (vec-ref r 1) (vec-ref r 2)) bad))))))))
+
+;; Extracts every lane of element type ety on each available target.
+(def- check-extract ((ety str) (w i64) (work str) (comp str) (aireval str) (qemu (? str))) -> i64 (!io !exec !fs !fs-ro)
+  (let ((run (lambda ((tgt str))
+               (let ((rc (run-on tgt (ext-module ety w) (cat work "/ext_" tgt "_" ety) comp aireval qemu)))
+                 (ck (fx= rc 42) (cat tgt ": v.extract of every " ety " lane matches the expected value") (cat "result " (str rc)))))))
+    (fx+ (check-extract-verify ety w 0 work (env-or "IRV" "build/alien-ir-verify") nil)
+      (fx+ (run "x64") (fx+ (run "eval") (if (null qemu) 0 (fx+ (run "a64") (run "a64-fast"))))))))
+
 ;; Runs every lane-emulated SIMD check inside `work`.
 (def- run-suite ((work str)) -> i64 (!io !exec !fs)
   (let* ((_mk (sh/mkdir-p work))
@@ -154,7 +218,9 @@
          (f3 (if (null qemu)
                (progn (print "[SKIP] aarch64: qemu-aarch64 not found") 0)
                (fx+ (check-target "a64" work comp aireval qemu) (check-target "a64-fast" work comp aireval qemu))))
-         (tot (fx+ f1 (fx+ f2 f3))))
+         (fe (lambda ((ety str) (w i64)) (check-extract ety w work comp aireval qemu)))
+         (f4 (fx+ (fe "i8" 8) (fx+ (fe "i16" 16) (fx+ (fe "i32" 32) (fe "i64" 64)))))
+         (tot (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
     (print (if (fx= tot 0) "p13_simd_lane_emul_test: PASS" (cat "p13_simd_lane_emul_test: FAIL (" (str tot) " check(s))")))
     (if (fx= tot 0) 0 1)))
 

@@ -1095,8 +1095,8 @@
          (ok (and (xav-reg-ok-p (xav-i1 ins))
                   (case op
                     ((215 216) (and (fx= alen 4) (xav-reg-ok-p s) (xav-reg-ok-p u)))
-                    (220 (and (fx= alen 3) (fixnump s) (fx>= s 0) (fx<= s 255)))
-                    ((221 223) (and (fx= alen 4) (xav-reg-ok-p s) (fixnump u) (fx>= u 0) (fx<= u 255)))
+                    (220 (and (fx= alen 3) (fixnump s) (fx>= s 0) (or (fx<= s 255) (xav-sse-ext-p op s))))
+                    ((221 223) (and (fx= alen 4) (xav-reg-ok-p s) (fixnump u) (fx>= u 0) (or (fx<= u 255) (xav-sse-ext-p op u))))
                     (226 (and (fx= alen 4) (xav-reg-ok-p s) (fixnump u) (fx= u 0)))
                     (else (and (fx= alen 3) (xav-reg-ok-p s)))))))
     (if ok nil (cat fn-name "@" (str idx) ": invalid numeric SIMD operand in op " (str op)))))
