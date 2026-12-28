@@ -1,0 +1,90 @@
+;;; Deferred allocation and memory-bound Wasm32 parity checks under strict page caps.
+
+(module wasm_parity.memory
+  (import sh :as sh)
+  (import wasm_parity.probes :only (gate-sum sha256-hex))
+  (import wasm_parity.transport :only (wasi-probe-src web-probe-src build-wasm-strict any-engine-ok?
+            run-on-engines finish-check))
+  (export run-deferred-512-check run-w4-mem-checks)
+
+  ;; Runs the Wave 7 --wasm-max-pages 512 (32 MiB linear memory) deferred-allocation check on a 4032x3024 WebP
+  ;; that passes header & group-count checks and fails late on an oversubscribed Huffman tree!
+  ;; Because 4032x3024 RGBA8 is 46.51 MiB (> 32 MiB ceiling), returning typed Err proves zero raster allocation!
+  (def run-deferred-512-check ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !exec)
+    (let* (;; Valid 4032x3024 VP8L header (5B), 0 transforms, 0 cache, 0 meta (3b), then normal tree (0) + k=0 (4b -> 4 cl syms)
+           ;; with cl[17]=1, cl[18]=1, cl[0]=1 (oversubscribed cl tree: 3 * 1/2 = 3/2 > 1!) + 4 padding bytes (> 20 bits so group-count check passes!)
+           (expr (cat "(match (m/webp-lossless-decode-opts "
+                      "(cat \"RIFF\" (bytes-u32 24) \"WEBPVP8L\" (bytes-u32 12) (bytes-byte 47) (bytes-u32 317968319) "
+                      "(bytes-byte 0) (bytes-byte 73) (bytes-byte 0) (bytes-u32 0)) "
+                      "(m/webp-16mp-limits)) ((res/Ok _) \"FAIL\") ((res/Err e) (cat \"err:\" e)))"))
+           (imps "(import result :as res)\n(import webp_lossless :as m)\n")
+           (want (cat "MEDIA_WASM_PARITY webp_w7_deferred_512 " (sha256-hex "err:webp: oversubscribed Huffman tree")))
+           (wasi-src (sh/path-join tmp "w7_def512_wasi.aln"))
+           (web-src (sh/path-join tmp "w7_def512_web.aln"))
+           (wasi-wasm (sh/path-join tmp "w7_def512_wasi.wasm"))
+           (web-wasm (sh/path-join tmp "w7_def512_web.wasm"))
+           (_ (write-file wasi-src (wasi-probe-src "webp_w7_deferred_512" imps expr)))
+           (_ (write-file web-src (web-probe-src "webp_w7_deferred_512" imps expr)))
+           (bw (build-wasm-strict alien "wasm32-wasi" "512" "io" wasi-src wasi-wasm (list "-O2")))
+           (be (build-wasm-strict alien "wasm32-web" "512" "ffi" web-src web-wasm (list "-O2"))))
+      (cond
+        ((or (not (= (at bw 0) 0)) (not (= (at be 0) 0)))
+         (progn (print (cat "[FAIL] wasm32 512-page deferred-alloc build failed: " (at bw 2) (at be 2))) 1))
+        ((not (any-engine-ok? node-st bun-st))
+         (progn (print "[SKIP] wasm32 512-page deferred-alloc check: no node/bun runtime found") 0))
+        (t
+         (finish-check
+           (+ (run-on-engines node-st bun-st (list js "wasm32-wasi" wasi-wasm want "512") "" " wasi 512-page" nil)
+              (run-on-engines node-st bun-st (list js "wasm32-web" web-wasm want "512") "" " web 512-page" nil))
+           "[PASS] wasm32 512-page (32 MiB) deferred-alloc check: late oversubscribed 4032x3024 returned typed Err")))))
+
+  ;; Writes and compiles one -O2 strict wasm32-web probe under a specific page cap, returning its ExecResult.
+  (def- build-web-probe ((alien str) (tmp str) (tag str) (stem str) (pg str) (imps str) (expr str)) -> (tuple i64 str str) (!fs !exec)
+    (let* ((src (sh/path-join tmp (cat stem ".aln")))
+           (out (sh/path-join tmp (cat stem ".wasm")))
+           (_ (write-file src (web-probe-src tag imps expr))))
+      (build-wasm-strict alien "wasm32-web" pg "ffi" src out (list "-O2"))))
+
+  ;; Runs Wave 4A Wasm32 memory-bound checks under strict page caps:
+  ;; (1) 10,000 leading empty gzip members + nonempty tail under 16 MiB cap & --wasm-max-pages 512 (32 MiB ceiling);
+  ;; (2) 6 MiB invalid BTYPE == 3 zlib under max-out = 64 MiB and --wasm-max-pages 1024 (64 MiB ceiling);
+  ;; (3) 5 MiB compressed -> 16 MiB valid growth-boundary stream under max-out = 64 MiB and --wasm-max-pages 2048 (128 MiB).
+  (def run-w4-mem-checks ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !exec)
+    (let* ((base-imps "(import result :as res)\n(import deflate :as z)\n")
+           (b1 (build-web-probe alien tmp "deflate_w4_empty10k" "w4_e10k_web" "512"
+                 (cat base-imps "(def- w4-rep ((s str) (k i64) (sb !strbuf)) -> str\n"
+                      "  (if (fx<= k 0) (strbuf-to-str sb) (w4-rep s (fx- k 1) (strbuf-push-str! sb s))))\n")
+                 (cat "(let* ((ge (z/gzip-compress \"\")) "
+                      "(inp (cat (w4-rep ge 10000 (strbuf-new 200100)) (z/gzip-compress \"tail-ok\")))) "
+                      "(match (z/gzip-decompress-limit inp 16777216) ((res/Ok o) o) ((res/Err e) (cat \"err:\" e))))")))
+           (b2 (build-web-probe alien tmp "deflate_w4_btype3" "w4_bt3_web" "1024" base-imps
+                 (cat "(let* (((v !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 6291456 0) 0 120) 1 156) 2 7)) "
+                      "(inp (bytes-from-tvec v 0 6291456))) "
+                      "(match (z/zlib-decompress-limit inp 67108864) ((res/Ok _) \"FAIL\") ((res/Err e) (cat \"err:\" e))))")))
+           (b3 (build-web-probe alien tmp "deflate_w4_grow5to16" "w4_g516_web" "2048"
+                 (cat base-imps "(def- w4-noise ((seed i64) (i i64) (n i64) (v !u8-vec)) -> !u8-vec\n"
+                      "  (if (fx>= i n) v\n"
+                      "    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))\n"
+                      "           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))\n"
+                      "           (w (fxor (fxshr s1 7) (fxshl (fxand (fxshr s2 15) 65535) 16))))\n"
+                      "      (w4-noise s2 (fx+ i 4) n (u8-vec-set-u32 v i (fxand w 4294967295))))))\n")
+                 (cat "(let* (((v !u8-vec) (w4-noise 20261209 0 5242880 (u8-vec-make 16777216 0))) "
+                      "(comp (z/zlib-compress-level (bytes-from-tvec v 0 16777216) 1))) "
+                      "(match (z/zlib-decompress-limit comp 67108864) ((res/Ok o) (str (len o))) ((res/Err e) (cat \"err:\" e))))")))
+           (run-c (lambda ((stem str) (tag str) (plain str) (pg str))
+                    (run-on-engines node-st bun-st
+                      (list js "wasm32-web" (sh/path-join tmp (cat stem ".wasm"))
+                            (cat "MEDIA_WASM_PARITY " tag " " (sha256-hex plain)) pg)
+                      "" (cat " w4 mem " pg "p") nil))))
+      (cond
+        ((or (not (= (at b1 0) 0)) (not (= (at b2 0) 0)) (not (= (at b3 0) 0)))
+         (progn (print (cat "[FAIL] wasm32 w4 mem checks build failed: " (at b1 2) (at b2 2) (at b3 2))) 1))
+        ((not (any-engine-ok? node-st bun-st))
+         (progn (print "[SKIP] wasm32 w4 mem checks: no node/bun runtime found") 0))
+        (t
+         (finish-check
+           (gate-sum 0
+             (stage (run-c "w4_e10k_web" "deflate_w4_empty10k" "tail-ok" "512"))
+             (stage (run-c "w4_bt3_web" "deflate_w4_btype3" "err:deflate: invalid block type" "1024"))
+             (stage (run-c "w4_g516_web" "deflate_w4_grow5to16" "16777216" "2048")))
+           "[PASS] wasm32 w4 mem checks: 10k empty gzip@16MiB (<=32 MiB), 6 MiB BTYPE==3 (<=64 MiB), 5->16 MiB grow (<=128 MiB)"))))))

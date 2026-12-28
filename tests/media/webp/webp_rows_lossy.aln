@@ -1,0 +1,215 @@
+;;; tests/media/webp/webp_rows_lossy.aln -- Lossy pictures, alpha, damaged tokens and the portable token reader.
+
+(module webp_rows_lossy
+  (import result :as res)
+  (import media_image :as mi)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8_enc :as vp8e)
+  (import webp_vp8_enc_bool :as eb)
+  (import webp_vp8_tables :as tbl)
+  (import webp_rows_common :only (check unwrap rnd pick stream chunk riff vp8x by-rows wide-lim whole
+            same-size same err-of))
+  (export lossy tiny-lossy test-lossy slow-tokens test-damaged test-damaged-lossless noise with-alpha
+            test-alpha parts-frame skip-frame flat test-exact-refill test-cut-last test-cut-tokens
+            test-improbable-tokens test-dense-tokens)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lossy pictures and alpha
+  ;; ---------------------------------------------------------------------------
+  ;; Smooth and noisy RGB content.
+  (def- fill-rgb ((i i64) (w i64) (s i64) (v !u8-vec)) -> u8-vec
+    (if (fx>= i (u8-vec-len v)) v
+      (let* ((x (fxmod (fx/ i 3) w)) (y (fx/ (fx/ i 3) w)) (c (fxmod i 3))
+             (b (cond ((fx= c 0) (fx+ (fx* x 5) y)) ((fx= c 1) (fx* 40 (fxand (fxxor (fxshr x 3) (fxshr y 3)) 5))) (t (fx- 250 (fx* y 3))))))
+        (fill-rgb (fx+ i 1) w (rnd s) (u8-vec-set v i (fxand (fx+ b (pick s (if (fx< x (fxshr w 1)) 9 90))) 255))))))
+
+  ;; A lossy file of w x h pixels.
+  (def lossy ((w i64) (h i64) (q i64) (strength i64) (sharp i64)) -> str (!io)
+    (unwrap (vp8e/webp-encode-vp8-u8-opts (fill-rgb 0 w 11 (u8-vec-make (fx* 3 (fx* w h)) 0)) w h 3 (vp8e/vp8-enc-opts q strength sharp 67108864 268435456)) "encode"))
+
+  (def tiny-lossy () -> str (!io) (lossy 10 10 50 0 0))
+
+  ;; Sizes, qualities and loop filters.
+  (def test-lossy () -> i64 (!io)
+    (same "lossy 1x1" (lossy 1 1 50 -1 -1))
+    (same "lossy 16x16" (lossy 16 16 80 20 0))
+    (same "lossy 17x33" (lossy 17 33 90 63 3))
+    (same "lossy 33x15" (lossy 33 15 10 40 7))
+    (same "lossy 70x50 without filter" (lossy 70 50 60 0 0))
+    (same "lossy 95x101" (lossy 95 101 30 63 0))
+    (same "lossy 40x70 on the portable code" (slow-tokens (lossy 40 70 50 40 1))))
+
+  ;; s with n random bytes from offset lo on.
+  (def- damage ((s str) (lo i64) (n i64) (r i64)) -> str
+    (if (fx= n 0) s
+      (let* ((r1 (rnd r)) (p (fx+ lo (pick r1 (fx- (len s) lo)))) (r2 (rnd r1)))
+        (damage (cat (sub s 0 p) (bytes-byte (pick r2 256)) (sub s (fx+ p 1) (len s))) lo (fx- n 1) r2))))
+
+  ;; s with its first token byte set to 255, which keeps the kernels off the rows, so that the portable code decodes them.
+  (def slow-tokens ((s str)) -> str
+    (let ((p (fx+ 30 (fxshr (fxand (bytes-u32-at s 20) 16777215) 5)))) (cat (sub s 0 p) (bytes-byte 255) (sub s (fx+ p 1) (len s)))))
+
+  ;; Damaged modes and tokens reach every prediction mode, segment and coefficient size; both decoders agree on each file.
+  ;; Every other file runs on the portable code.
+  (def test-damaged ((s str) (simple bool) (n i64) (r i64) (good i64)) -> i64 (!io)
+    (if (fx= n 0) good
+      (let* ((d1 (damage s 45 (fx+ 1 (fxand n 15)) r)) (d0 (if (fx= (fxand n 1) 0) d1 (slow-tokens d1)))
+             (d (if simple (cat (sub d0 0 20) (bytes-byte (fxor (fxand (byte d0 20) 241) 2)) (sub d0 21 (len d0))) d0)))
+        (test-damaged s simple (fx- n 1) (rnd (fx+ r n))
+                      (fx+ good (agree (cat "damaged file " (str n)) d (fxand (bytes-u32-at d 26) 16383) (fxand (fxshr (bytes-u32-at d 26) 16) 16383)))))))
+
+  ;; 1 when both decoders take d and give the same picture at half size, 0 when both refuse it.
+  (def- agree ((msg str) (d str) (w i64) (h i64)) -> i64 (!io)
+    (match (whole d)
+      ((res/Err _) (check (res/err-p (by-rows d w h (fxshr (fx+ w 1) 1) (fxshr (fx+ h 1) 1) 1)) (cat msg " is refused by both")))
+      ((res/Ok i) (fx+ 1 (same-size msg d i (unwrap (mi/image-to-frame i (wide-lim)) "frame") 1 (fxshr (fx+ w 1) 1) (fxshr (fx+ h 1) 1))))))
+
+  ;; Lossless files with 1 to 4 random bytes behind the header: transforms, prefix codes, references and pixels.
+  (def test-damaged-lossless ((s str) (lo i64) (n i64) (r i64) (good i64)) -> i64 (!io)
+    (if (fx= n 0) good
+      (let ((h (bytes-u32-at s 21)) (d (damage s lo (fx+ 1 (fxand n 3)) r)))
+        (test-damaged-lossless s lo (fx- n 1) (rnd (fx+ r n))
+                               (fx+ good (agree (cat "damaged lossless file " (str n)) d (fx+ 1 (fxand h 16383)) (fx+ 1 (fxand (fxshr h 14) 16383))))))))
+
+  ;; All bytes of v.
+  (def- tvec-str ((v u8-vec)) -> str (bytes-from-tvec v 0 (u8-vec-len v)))
+
+  ;; Random bytes from i to the end of v.
+  (def noise ((i i64) (s i64) (v !u8-vec)) -> str
+    (if (fx>= i (u8-vec-len v)) (tvec-str v) (noise (fx+ i 1) (rnd s) (u8-vec-set v i (pick s 256)))))
+
+  ;; A lossy file with an ALPH chunk of header hd and payload p.
+  (def with-alpha ((s str) (w i64) (h i64) (hd i64) (p str) (more str)) -> str
+    (riff (cat (vp8x (if (fx= (len more) 0) 16 24) w h) (chunk "ALPH" (cat (bytes-byte hd) p)) (sub s 12 (len s)) more)))
+
+  ;; Raw and lossless alpha with each filter.
+  (def test-alpha ((f i64)) -> i64 (!io)
+    (if (fx= f 4) 0
+      (let ((s (lossy 37 29 60 30 0)))
+        (same "raw alpha" (with-alpha s 37 29 (fxshl f 2) (noise 0 (fx+ f 3) (u8-vec-make (fx* 37 29) 0)) ""))
+        (same "lossless alpha" (with-alpha s 37 29 (fxor 17 (fxshl f 2)) (stream "" 0 37 29 2 (fx+ f 1) nil) ""))
+        (same "lossless alpha with transforms" (with-alpha s 37 29 (fxor 1 (fxshl f 2)) (stream "pg" 0 37 29 2 (fx+ f 1) nil) ""))
+        (same "lossless alpha with a palette" (with-alpha s 37 29 (fxor 1 (fxshl f 2)) (stream (if (fx< f 2) "3p" "p1") 0 37 29 2 (fx+ f 1) nil) ""))
+        (test-alpha (fx+ f 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Large coefficients: the portable token reader against the kernel
+  ;; ---------------------------------------------------------------------------
+  (def- yuv ((f str) (budget i64)) -> (res/Result vd/Vp8Yuv str) (vd/vp8-decode-yuv-limits f 0 (len f) 16383 16383 8388608 budget))
+
+  ;; The smallest working budget in lo+1..hi that admits f, whether it decodes or not. It leaves no room for the kernel's tables, so
+  ;; the portable reader runs.
+  (def- least-budget ((f str) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx- hi lo) 1) hi
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (e (err-of (yuv f mid))))
+        (if (or (equal e "webp: VP8 working bytes exceed limits") (equal e "webp: VP8 dimensions exceed limits")) (least-budget f mid hi)
+          (least-budget f lo mid)))))
+
+  ;; Both readers refuse frame f, or give the same planes; the portable one runs within budget b.
+  (def- readers-agree ((f str) (b i64) (msg str)) -> i64 (!io)
+    (check (match (yuv f b)
+             ((res/Err _) (res/err-p (yuv f 33554432)))
+             ((res/Ok p) (match (yuv f 33554432)
+                           ((res/Err _) nil)
+                           ((res/Ok k) (and (equal (vd/vp8yuv-y p) (vd/vp8yuv-y k)) (equal (vd/vp8yuv-u p) (vd/vp8yuv-u k)) (equal (vd/vp8yuv-v p) (vd/vp8yuv-v k)))))))
+           (cat msg ": both token readers agree")))
+
+  ;; Updates that set token probability i of each context to entry i of v, or to the only entry.
+  (def- all-probs! ((e !u8-vec) (upd u8-vec) (v u8-vec) (i i64)) -> !u8-vec
+    (if (fx>= i (u8-vec-len upd)) e
+      (all-probs! (eb/vp8-bool-enc-uint! (eb/vp8-bool-enc-bit! e (u8-vec-ref upd i) 1) (u8-vec-ref v (fxmod (fxmod i 11) (u8-vec-len v))) 8) upd v (fx+ i 1))))
+
+  ;; The modes of n macroblocks: DC prediction, each behind a set skip flag of probability 128 when skip.
+  (def- dc-modes! ((e !u8-vec) (skip bool) (n i64)) -> !u8-vec
+    (if (fx= n 0) e
+      (let* (((e0 !u8-vec) (if skip (eb/vp8-bool-enc-bit! e 128 1) e))
+             ((e1 !u8-vec) (eb/vp8-bool-enc-bit! (eb/vp8-bool-enc-bit! e0 145 1) 156 0)))
+        (dc-modes! (eb/vp8-bool-enc-bit! (eb/vp8-bool-enc-bit! e1 163 0) 142 0) skip (fx- n 1)))))
+
+  ;; A w x h frame (multiples of 16) with the finest quantizers and no filter, with token probabilities v (as in all-probs!) and the
+  ;; 2^lp token partitions ts. Every block is skipped when skip, and none otherwise.
+  (def parts-frame ((w i64) (h i64) (v u8-vec) (lp i64) (ts (list str))) -> str (skip-frame w h v lp ts nil))
+
+  (def skip-frame ((w i64) (h i64) (v u8-vec) (lp i64) (ts (list str)) (skip bool)) -> str
+    (let* (((e0 !u8-vec) (eb/vp8-bool-enc-uint! (eb/vp8-bool-enc-uint! (eb/vp8-bool-enc-uint! (eb/vp8-bool-enc-init 4096 65536 65536) 0 14) lp 2) 0 13))
+           ((e1 !u8-vec) (all-probs! e0 (tbl/vp8-coeff-update-proba) v 0))
+           ((e2 !u8-vec) (if skip (eb/vp8-bool-enc-uint! (eb/vp8-bool-enc-flag! e1 1) 128 8) (eb/vp8-bool-enc-flag! e1 0)))
+           (p0 (eb/vp8-bool-enc-to-str (eb/vp8-bool-enc-flush! (dc-modes! e2 skip (fxshr (fx* w h) 8))))))
+      (cat (sub (bytes-u32 (fxor 16 (fxshl (len p0) 5))) 0 3) (bytes-byte 157) (bytes-byte 1) (bytes-byte 42) (bytes-u32 (fxor w (fxshl h 16))) p0
+           (part-sizes ts "") (bytes-concat ts))))
+
+  (def- part-sizes ((ts (list str)) (acc str)) -> str
+    (if (null (cdr ts)) acc (part-sizes (cdr ts) (cat acc (sub (bytes-u32 (len (car ts))) 0 3)))))
+
+  ;; A 16x16 frame whose token probabilities are all v, with tokens tok.
+  (def- one-prob-frame ((v i64) (tok str)) -> str (parts-frame 16 16 (u8-vec-make 1 v) 0 (list tok)))
+
+  ;; n bytes v, the first one at most 254.
+  (def flat ((n i64) (v i64)) -> str (cat (bytes-byte (if (fx= v 255) 254 v)) (bytes-from-tvec (u8-vec-make n v) 0 (fx- n 1))))
+
+  ;; The bits of the pairs (probability . bit) as a token partition.
+  (def- tokens ((bs (list (pair i64 i64))) (e !u8-vec)) -> str
+    (if (null bs) (eb/vp8-bool-enc-to-str (eb/vp8-bool-enc-flush! e)) (tokens (cdr bs) (eb/vp8-bool-enc-bit! e (car (car bs)) (cdr (car bs))))))
+
+  ;; One coefficient of the fifth category whose prefix takes 25 bits, 4 of them before the reader looks for a refill: it has 20 left
+  ;; there and needs 21. Then a coefficient whose value lies exactly on the border between the two signs.
+  (def test-exact-refill () -> i64 (!io)
+    (let* ((v (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 11 128) 2 224) 3 255) 6 255) 8 255))
+           (cat5 (list (cons 128 1) (cons 128 1) (cons 224 1) (cons 255 1) (cons 255 1) (cons 255 1) (cons 128 0)
+                       (cons 180 1) (cons 157 0) (cons 141 1) (cons 134 1) (cons 130 0) (cons 128 1) (cons 128 0)))
+           (f (parts-frame 16 16 v 0 (list (cat (tokens cat5 (eb/vp8-bool-enc-init 64 4096 4096)) (flat 60 0)))))
+           (g (one-prob-frame 128 (cat (bytes-byte 227) (bytes-byte 56) (flat 34 0)))))
+      (check (res/ok-p (yuv f 33554432)) "one coefficient of category 5 decodes")
+      (readers-agree f (least-budget f 0 33554432) "one coefficient of category 5")
+      (check (res/ok-p (yuv g 33554432)) "a coefficient on the border of the signs decodes")
+      (readers-agree g (least-budget g 0 33554432) "a coefficient on the border of the signs")))
+
+  ;; Frame f without its last 1 to n bytes.
+  (def- test-cut-picture ((f str) (b i64) (n i64)) -> i64 (!io)
+    (if (fx= n 0) 0 (progn (readers-agree (sub f 0 (fx- (len f) n)) b (cat "a picture without its last " (str n) " bytes")) (test-cut-picture f b (fx- n 1)))))
+
+  ;; The 384 coefficients of a macroblock, all of the last category with the bits of k for their value, or all of 5 or 6. Nothing
+  ;; follows the last one, so only its own reader can see that the partition ends inside it.
+  (def- dense-block! ((n i64) (k i64) (e !u8-vec)) -> !u8-vec
+    (if (fx= n 0) e
+      (let* (((e1 !u8-vec) (eb/vp8-bool-enc-uint! e 15 4))
+             ((e2 !u8-vec) (if (fx= k 0) (eb/vp8-bool-enc-bit! (eb/vp8-bool-enc-uint! e1 0 2) 159 (fxand n 1))
+                             (extra-bits! (eb/vp8-bool-enc-uint! e1 7 3) (tbl/vp8-cat6-probs) (fx+ k n) 0))))
+        (dense-block! (fx- n 1) k (eb/vp8-bool-enc-flag! e2 (fxand (fxshr n 1) 1))))))
+
+  (def- extra-bits! ((e !u8-vec) (ps u8-vec) (x i64) (i i64)) -> !u8-vec
+    (if (fx>= i (u8-vec-len ps)) e (extra-bits! (eb/vp8-bool-enc-bit! e (u8-vec-ref ps i) (fxand (fxshr x i) 1)) ps x (fx+ i 1))))
+
+  ;; Such a macroblock without its last 0 to 12 bytes.
+  (def test-cut-last ((k i64)) -> i64 (!io)
+    (let ((f (one-prob-frame 128 (eb/vp8-bool-enc-to-str (eb/vp8-bool-enc-flush! (dense-block! 384 k (eb/vp8-bool-enc-init 4096 65536 65536)))))))
+      (check (res/ok-p (yuv f 33554432)) "a dense macroblock decodes")
+      (check (res/err-p (yuv (sub f 0 (fx- (len f) 7)) 33554432)) "a dense macroblock without its last bytes is refused")
+      (test-cut-picture f (least-budget f 0 33554432) 12)))
+
+  ;; Token partitions of 1 to n bytes, which end inside a coefficient.
+  (def test-cut-tokens ((v i64) (n i64)) -> i64 (!io)
+    (if (fx= n 0) 0
+      (let ((f (one-prob-frame v (flat n 255))) (g (one-prob-frame v (sub (noise 0 (fx+ v n) (u8-vec-make 200 0)) 1 (fx+ n 1)))))
+        (readers-agree f (least-budget f 0 33554432) (cat "tokens cut to " (str n) " bytes, probability " (str v)))
+        (readers-agree g (least-budget g 0 33554432) (cat "noise cut to " (str n) " bytes, probability " (str v)))
+        (test-cut-tokens v (fx- n 1)))))
+
+  ;; Decisions that all go against the probabilities cost up to 7 bits each, so that every refill of the reader is needed.
+  (def test-improbable-tokens ((vs (list i64))) -> i64 (!io)
+    (if (null vs) 0
+      (let* ((v (car vs)) (m (cat "token probabilities of " (str v))) (f (one-prob-frame v (flat 6000 255)))
+             (b (least-budget f 0 33554432)))
+        (check (res/ok-p (yuv f 33554432)) (cat m " decode"))
+        (readers-agree f b m)
+        (readers-agree (one-prob-frame v (flat 6000 0)) b m)
+        (readers-agree (one-prob-frame v (cat (bytes-byte 9) (sub (noise 0 v (u8-vec-make 6000 0)) 1 6000))) b m)
+        (test-improbable-tokens (cdr vs)))))
+
+  ;; Noise at fine quantizers fills every block with large coefficients of all six categories.
+  (def test-dense-tokens ((qs (list i64))) -> i64 (!io)
+    (if (null qs) 0
+      (let* ((s (unwrap (vp8e/webp-encode-vp8-u8 (u8-vec-copy-str (u8-vec-make 9216 0) 0 (noise 0 77 (u8-vec-make 9216 0))) 64 48 3 (car qs)) "encode noise")) (f (sub s 20 (fx+ 20 (bytes-u32-at s 16)))))
+        (readers-agree f (least-budget f 0 33554432) (cat "noise at quality " (str (car qs))))
+        (test-cut-picture f (least-budget f 0 33554432) 40)
+        (test-dense-tokens (cdr qs))))))

@@ -1,0 +1,246 @@
+;;; R4 and R5 SIMD128 probe sources and parity checks for Wasm32.
+
+(module wasm_parity.simd
+  (import sh :as sh)
+  (import str :as s)
+  (import wasm_parity.probes :only (probe-hex-prelude))
+  (import wasm_parity.transport :only (build-wasm any-engine-ok? run-on-engines finish-check))
+  (export r4-simd-probe-src r5-simd-probe-src run-simd-parity-check)
+
+  ;; Edge-case R4 SIMD128 probe helpers covering exact-fit macc hw_done drops, 64-bit sdiv/sy0, INT32_MIN/MAX, 0-taps, and str/overlap byte-op.
+  (def- r4-simd-edge-probe-src () -> str
+    (cat "(def- f-i32e ((v !i32-vec) (i i64) (n i64)) -> i32-vec\n"
+         "  (if (fx>= i n) v (f-i32e (i32-vec-set v i (cond ((fx= (mod i 5) 0) -2147483648) ((fx= (mod i 5) 1) 2147483647) ((fx= (mod i 5) 2) -1) ((fx= (mod i 5) 3) 0) (t (fx- (fx* i 999983) 40000000)))) (fx+ i 1) n)))\n"
+         "(def- t-edge () -> str\n"
+         "  (let* ((a (mk-u8 80 11)) (b (mk-u8 80 41)) (sa (bytes-from-tvec a 0 80)) (sb (bytes-from-tvec b 0 80))\n"
+         "         (b1 (u8-vec-byte-op 2 (mk-u8 80 1) 3 sa 5 sb 7 49))\n"
+         "         (v3 (mk-u8 80 31)) (b2 (u8-vec-byte-op 3 v3 1 v3 2 b 0 64))\n"
+         "         (offs0 (mk-i64 '(0 0 0 0) 0 (i64-vec-make 4 0))) (s1 (mk-u8 160 22))\n"
+         "         (m1 (u8-vec-macc-u8 (mk-u8 32 0) 0 (mk-u8 125 91) s1 s1 s1 offs0 (mk-i64 '(1 32 65535 0 0 0 4 0 0 0 536870912 0) 0 (i64-vec-make 12 0))))\n"
+         "         (m2 (u8-vec-macc-u8 (mk-u8 16 0) 0 (mk-u8 15 92) s1 s1 s1 offs0 (mk-i64 '(1 16 -65535 0 0 0 -4 0 0 0 -536870912 31) 0 (i64-vec-make 12 0))))\n"
+         "         (m3 (u8-vec-macc-u8 (mk-u8 32 0) 0 (mk-u8 31 93) s1 s1 s1 offs0 (mk-i64 '(1 32 500 0 0 0 -4 0 0 0 0 7) 0 (i64-vec-make 12 0))))\n"
+         "         (m4 (u8-vec-macc-u8 (mk-u8 16 0) 0 (mk-u8 8 94) s1 s1 s1 offs0 (mk-i64 '(1 16 500 0 0 0 -2 0 0 0 0 7) 0 (i64-vec-make 12 0))))\n"
+         "         (m5 (u8-vec-macc-u8 (mk-u8 32 0) 0 (mk-u8 94 95) s1 s1 s1 offs0 (mk-i64 '(1 32 300 0 0 0 3 0 0 0 64 8) 0 (i64-vec-make 12 0))))\n"
+         "         (ti (mk-i64 '(0 1 2 3 4 5) 0 (i64-vec-make 6 0))) (to (mk-i64 '(0 4 4 6) 0 (i64-vec-make 4 0)))\n"
+         "         (tw (mk-i64 '(1048576 1048576 1048576 1048576 -1048576 -1048576) 0 (i64-vec-make 6 0)))\n"
+         "         (twp (mk-i64 '(1048576 1048576 1048576 1048576 1048576 1048576) 0 (i64-vec-make 6 0)))\n"
+         "         (h1 (u8-vec-resample-h (i32-vec-make 16 0) 2 (mk-u8 128 55) 4 ti tw to (mk-i64 '(3 4 0 -536870912 0) 0 (i64-vec-make 5 0))))\n"
+         "         (h2 (u8-vec-resample-h (i32-vec-make 16 0) 1 (mk-u8 128 55) 3 ti twp to (mk-i64 '(3 4 1 536870912 5000000000) 0 (i64-vec-make 5 0))))\n"
+         "         (hb (f-i32e (i32-vec-make 100 0) 0 100)) (vti (mk-i64 '(5000000000 5000000001 5000000002 5000000003) 0 (i64-vec-make 4 0)))\n"
+         "         (vtw (mk-i64 '(-1048576 1048576 -500000 500000) 0 (i64-vec-make 4 0))) (vto (mk-i64 '(0 0 2 2 4) 0 (i64-vec-make 5 0)))\n"
+         "         (v1 (u8-vec-resample-v16 (u8-vec-make 64 9) 5 hb 15 vti vtw vto (mk-i64 '(3 3 3 5000000000 1 13 0 -100000 30) 0 (i64-vec-make 9 0))))\n"
+         "         (v2 (u8-vec-resample-v16 (u8-vec-make 64 9) 5 hb 15 vti vtw vto (mk-i64 '(3 3 3 5000000000 1 13 1 -536870912 10000000000000) 0 (i64-vec-make 9 0)))))\n"
+         "    (psha (cat (su8 b1) (su8 b2) (su8 m1) (su8 m2) (su8 m3) (su8 m4) (su8 m5)\n"
+         "               (su8 (i32b h1 0 16 (u8-vec-make 64 0))) (su8 (i32b h2 0 16 (u8-vec-make 64 0))) (su8 v1) (su8 v2)))))\n"))
+
+  ;; Self-contained Alien probe exercising all 7 R4 media builtins across edge lengths and modes.
+  (def r4-simd-probe-src () -> str
+    (cat (probe-hex-prelude)
+         "(def- fill-u8 ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec\n"
+         "  (if (fx>= i n) v (fill-u8 (u8-vec-set v i (fxand (fx+ (fx* i 37) (fx* s 17)) 255)) (fx+ i 1) n s)))\n"
+         "(def- mk-u8 ((n i64) (s i64)) -> u8-vec (fill-u8 (u8-vec-make n 0) 0 n s))\n"
+         "(def- su8 ((v u8-vec)) -> str (psha (bytes-from-tvec v 0 (u8-vec-len v))))\n"
+         "(def- mk-i64 ((xs (list i64)) (i i64) (o !i64-vec)) -> i64-vec\n"
+         "  (if (null xs) o (mk-i64 (cdr xs) (fx+ i 1) (i64-vec-set o i (car xs)))))\n"
+         "(def- f-i32 ((v !i32-vec) (i i64) (n i64) (s i64)) -> i32-vec\n"
+         "  (if (fx>= i n) v (f-i32 (i32-vec-set v i (fx- (fxand (fx+ (fx* i 131) (fx* s 977)) 65535) 32768)) (fx+ i 1) n s)))\n"
+         "(def- i32b ((v i32-vec) (i i64) (n i64) (o !u8-vec)) -> u8-vec\n"
+         "  (if (fx>= i n) o (i32b v (fx+ i 1) n (u8-vec-set-u32 o (fxshl i 2) (fxand (i32-vec-ref v i) 4294967295)))))\n"
+         "(def- t-bo ((op i64) (ls (list i64)) (acc str)) -> str\n"
+         "  (cond ((fx> op 5) acc) ((null ls) (t-bo (fx+ op 1) '(0 1 15 16 17 31 32 64) acc))\n"
+         "    (t (let ((n (car ls))) (t-bo op (cdr ls) (psha (cat acc (su8 (u8-vec-byte-op op (mk-u8 (fx+ n 3) 9) 1 (mk-u8 (fx+ n 5) (fx+ 11 op)) 2 (mk-u8 (fx+ n 7) (fx+ 53 op)) 3 n)))))))))\n"
+         "(def- t-sw ((ps (list i64)) (ls (list i64)) (acc str)) -> str\n"
+         "  (cond ((null ps) acc) ((null ls) (t-sw (cdr ps) '(0 1 3 4 5 15 16 17 32 64) acc))\n"
+         "    (t (let* ((n (car ls)) (nb (fxshl n 2))) (t-sw ps (cdr ls) (psha (cat acc (su8 (u8-vec-swizzle4 (mk-u8 (fx+ nb 8) 33) 3 (mk-u8 (fx+ nb 8) (fx+ 7 (car ps))) 5 (car ps) n)))))))))\n"
+         "(def- t-il ((ch i64) (ls (list i64)) (acc str)) -> str\n"
+         "  (cond ((fx> ch 4) acc) ((null ls) (t-il (fx+ ch 1) '(0 1 15 16 17 31 32 64) acc))\n"
+         "    (t (let* ((n (car ls)) (st (fx+ n 5)) (p (u8-vec-deinterleave (mk-u8 (fx+ (fx* st ch) 9) 41) 3 st (mk-u8 (fx+ (fx* n ch) 7) (fx+ 19 ch)) 2 ch n))\n"
+         "              (r (u8-vec-interleave (mk-u8 (fx+ (fx* n ch) 9) 71) 4 p 3 st ch n)))\n"
+         "         (t-il ch (cdr ls) (psha (cat acc (su8 p) (su8 r))))))))\n"
+         "(def- t-mc ((ls (list i64)) (acc str)) -> str\n"
+         "  (if (null ls) acc\n"
+         "    (let* ((n (car ls)) (sz (fx+ (fx* n 4) 64)) (offs (mk-i64 '(1 2 3 4) 0 (i64-vec-make 4 0)))\n"
+         "           (s0 (mk-u8 sz 13)) (s1 (mk-u8 sz 29)) (s2 (mk-u8 sz 47)) (s3 (mk-u8 sz 83))\n"
+         "           (o0 (u8-vec-macc-u8 (mk-u8 (fx+ n 8) 5) 2 s0 s1 s2 s3 offs (mk-i64 (list 4 n 298 409 -100 -208 1 -2 -4 0 -17000 8) 0 (i64-vec-make 12 0))))\n"
+         "           (o1 (u8-vec-macc-u8 (mk-u8 (fx+ n 8) 5) 2 s0 s1 s2 s3 offs (mk-i64 (list 3 n 65535 -65535 32768 0 2 3 4 1 500000 10) 0 (i64-vec-make 12 0)))))\n"
+         "      (t-mc (cdr ls) (psha (cat acc (su8 o0) (su8 o1)))))))\n"
+         "(def- rh-t ((d i64) (oc i64) (sw i64) (ti i64-vec) (tw i64-vec) (to i64-vec) (m i64)) -> (vec i64-vec)\n"
+         "  (if (fx>= d oc) (vec ti tw (i64-vec-set to oc (fxshl oc 2)))\n"
+         "    (let* ((b (fxshl d 2)) (p0 (mod (fx* d 3) sw)) (w0 (if (fx= m 0) -1200 1200)) (w3 (if (fx= m 0) -1016 1016)))\n"
+         "      (rh-t (fx+ d 1) oc sw (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set ti b p0) (fx+ b 1) (mod (fx+ p0 1) sw)) (fx+ b 2) (mod (fx+ p0 2) sw)) (fx+ b 3) (mod (fx+ p0 3) sw))\n"
+         "            (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set tw b w0) (fx+ b 1) 9500) (fx+ b 2) 9100) (fx+ b 3) w3) (i64-vec-set to d b) m))))\n"
+         "(def- t-rs ((oc i64) (m i64)) -> str\n"
+         "  (let* ((sw (fx+ oc 16)) (tp (rh-t 0 oc sw (i64-vec-make (fxshl oc 2) 0) (i64-vec-make (fxshl oc 2) 0) (i64-vec-make (fx+ oc 1) 0) m))\n"
+         "         (hb (u8-vec-resample-h (i32-vec-make (fx+ (fxshl oc 2) 4) 0) 0 (mk-u8 (fx+ (fxshl sw 2) 8) (fx+ 61 m)) 4 (at tp 0) (at tp 1) (at tp 2)\n"
+         "               (mk-i64 (list oc 4 m (if (fx= m 0) 8192 10408) (if (fx= m 0) 14 20816)) 0 (i64-vec-make 5 0))))\n"
+         "         (hs (fxshl oc 2)) (vh (f-i32 (i32-vec-make (fx* 4 (fx+ hs 4)) 0) 0 (fx* 4 (fx+ hs 4)) (fx+ 17 m)))\n"
+         "         (vd (u8-vec-resample-v16 (u8-vec-make (fx+ hs 8) 0) 3 vh hs (mk-i64 '(0 1 2 3) 0 (i64-vec-make 4 0))\n"
+         "               (mk-i64 (if (fx= m 0) '(-1024 9216 9216 -1024) '(4096 4096 4096 4096)) 0 (i64-vec-make 4 0))\n"
+         "               (mk-i64 '(0 4) 0 (i64-vec-make 2 0)) (mk-i64 (list oc 1 4 0 0 hs m 8192 (if (fx= m 0) 14 16384)) 0 (i64-vec-make 9 0)))))\n"
+         "    (psha (cat (su8 (i32b hb 0 (i32-vec-len hb) (u8-vec-make (fxshl (i32-vec-len hb) 2) 0))) (su8 vd)))))\n"
+         (r4-simd-edge-probe-src)
+         "(def main () -> i64 (!io)\n"
+         "  (print (psha (cat (t-bo 0 '(0 1 15 16 17 31 32 64) \"bo\") (t-sw '(1546 2691 2628 2560) '(0 1 3 4 5 15 16 17 32 64) \"sw\")\n"
+         "                    (t-il 2 '(0 1 15 16 17 31 32 64) \"il\") (t-mc '(0 1 15 16 17 31 32 64) \"mc\")\n"
+         "                    (t-rs 16 0) (t-rs 17 1) (t-rs 64 0) (t-edge)))) 0)\n"))
+
+  ;; Shared JS Wasm binary parser and runner tracking module and per-function v128/0xFD SIMD128 opcode counts.
+  (def- wasm-simd-parse-js () -> str
+    (cat "const fs = require('fs');\n"
+         "function uleb(b, p) { let r = 0, s = 0; while (true) { const x = b[p++]; r |= (x & 127) << s; if ((x & 128) === 0) return [r >>> 0, p]; s += 7; } }\n"
+         "function skipLeb(b, p) { while (b[p++] & 128) {} return p; }\n"
+         "function parseWasm(b) {\n"
+         "  let p = 8, v128 = 0, fdOps = 0, nImpFn = 0; const bodies = [], names = new Map();\n"
+         "  while (p < b.length) { const id = b[p++]; const [sz, q] = uleb(b, p); p = q; const end = p + sz;\n"
+         "    if (id === 2) { const [n, q0] = uleb(b, p); let c = q0;\n"
+         "      for (let i = 0; i < n; i++) { const [l1, a1] = uleb(b, c); c = a1 + l1; const [l2, a2] = uleb(b, c); c = a2 + l2;\n"
+         "        const k = b[c++]; if (k === 0) { nImpFn++; c = skipLeb(b, c); }\n"
+         "        else if (k === 1) { c++; const fl = b[c++]; c = skipLeb(b, c); if (fl & 1) c = skipLeb(b, c); }\n"
+         "        else if (k === 2) { const fl = b[c++]; c = skipLeb(b, c); if (fl & 1) c = skipLeb(b, c); }\n"
+         "        else if (k === 3) { c += 2; } } }\n"
+         "    else if (id === 0) { const [nl, nq] = uleb(b, p);\n"
+         "      if (Buffer.from(b.subarray(nq, nq + nl)).toString('utf8') === 'name') {\n"
+         "        let c = nq + nl; while (c < end) { const sid = b[c++]; const [ssz, sq] = uleb(b, c); c = sq; const send = c + ssz;\n"
+         "          if (sid === 1) { const [cnt, mq] = uleb(b, c); let m = mq;\n"
+         "            for (let i = 0; i < cnt; i++) { const [fi, iq] = uleb(b, m); const [fl, lq] = uleb(b, iq);\n"
+         "              names.set(Buffer.from(b.subarray(lq, lq + fl)).toString('utf8'), fi); m = lq + fl; } }\n"
+         "          c = send; } } }\n"
+         "    else if (id === 10) { const [n, q0] = uleb(b, p); let c = q0;\n"
+         "      for (let i = 0; i < n; i++) { const [bs, q1] = uleb(b, c); const be = q1 + bs; const [nd, q2] = uleb(b, q1); let lp = q2, fnV128 = 0, fnFd = 0;\n"
+         "        for (let d = 0; d < nd; d++) { const [cnt, q3] = uleb(b, lp); if (b[q3] === 0x7b) { v128 += cnt; fnV128 += cnt; } lp = q3 + 1; }\n"
+         "        let k = lp;\n"
+         "        while (k < be) { const op = b[k++];\n"
+         "          if (op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x19 || op === 0x1a || op === 0x1b || op === 0xd1 || (op >= 0x45 && op <= 0xc4)) {}\n"
+         "          else if (op === 0x02 || op === 0x03 || op === 0x04 || op === 0x06) { const bt = b[k]; k = (bt & 0x80) ? skipLeb(b, k) : k + 1; }\n"
+         "          else if (op === 0x07 || op === 0x08 || op === 0x09 || op === 0x0c || op === 0x0d || op === 0x10 || op === 0x12 || op === 0x18 || (op >= 0x20 && op <= 0x26) || op === 0x3f || op === 0x40 || op === 0x41 || op === 0x42 || op === 0xd2) k = skipLeb(b, k);\n"
+         "          else if (op === 0x0e) { const [tc, tq] = uleb(b, k); k = tq; for (let t = 0; t <= tc; t++) k = skipLeb(b, k); }\n"
+         "          else if (op === 0x11 || op === 0x13 || (op >= 0x28 && op <= 0x3e)) { k = skipLeb(b, skipLeb(b, k)); }\n"
+         "          else if (op === 0x1c) { const [vc, vq] = uleb(b, k); k = vq + vc; }\n"
+         "          else if (op === 0xd0) k += 1;\n"
+         "          else if (op === 0x43) k += 4; else if (op === 0x44) k += 8;\n"
+         "          else if (op === 0xfc) { const [sub, sq] = uleb(b, k); k = sq;\n"
+         "            if (sub === 8 || sub === 10 || sub === 12 || sub === 14) k = skipLeb(b, skipLeb(b, k));\n"
+         "            else if (sub === 9 || sub === 11 || sub === 13 || sub === 15 || sub === 16 || sub === 17) k = skipLeb(b, k);\n"
+         "            else if (sub > 7) throw new Error('unknown 0xfc sub=' + sub); }\n"
+         "          else if (op === 0xfd) { fdOps++; fnFd++; const [sub, sq] = uleb(b, k); k = sq;\n"
+         "            if ((sub <= 11) || sub === 92 || sub === 93) k = skipLeb(b, skipLeb(b, k));\n"
+         "            else if (sub === 12 || sub === 13) k += 16;\n"
+         "            else if ((sub >= 21 && sub <= 34)) k += 1;\n"
+         "            else if (sub >= 84 && sub <= 91) { k = skipLeb(b, skipLeb(b, k)) + 1; } }\n"
+         "          else throw new Error('unknown wasm opcode 0x' + op.toString(16)); }\n"
+         "        if (k !== be) throw new Error('body decode desync: ' + k + ' !== ' + be);\n"
+         "        bodies.push({ start: lp, end: be, v128: fnV128, fdOps: fnFd }); c = be; } }\n"
+         "    p = end; }\n"
+         "  return { v128, fdOps, nImpFn, bodies, names };\n"
+         "}\n"
+         "function runW(b) { const ex = new WebAssembly.Instance(new WebAssembly.Module(b), {}).exports; ex.main();\n"
+         "  return Buffer.from(ex.memory.buffer, ex.alien_out_ptr(), ex.alien_out_len()).toString('utf8').trim(); }\n"))
+
+  ;; JS checker verifying decoded SIMD128 0xFD counts, 0 SIMD in --wasm-no-simd, per-leaf trap dispatch, and native parity.
+  (def- simd-parity-js-src ((r5? bool)) -> str
+    (cat (wasm-simd-parse-js)
+         "const bS = fs.readFileSync(process.argv[2]), bN = fs.readFileSync(process.argv[3]);\n"
+         "const sS = parseWasm(bS), sN = parseWasm(bN);\n"
+         (if r5?
+           (cat "const bW = fs.readFileSync(process.argv[4]), want = process.argv[5], sW = parseWasm(bW);\n"
+                "if (sW.v128 !== 0 || sW.fdOps !== 0) { console.error('R5 wasi nosimd leaked SIMD: ' + JSON.stringify({v128:sW.v128,fdOps:sW.fdOps})); process.exit(1); }\n"
+                "const leaves = ['rt_r5_png_unfilter_hw','rt_r5_vp8l_xform_hw','rt_r5_idct8x8_hw','rt_r5_fdct8x8_hw','rt_r5_vp8_lpf_hw'], lbl = 'R5', reqLeafFd = true;\n")
+           (cat "const want = process.argv[4];\n"
+                "const leaves = ['rt_r4_byte_op_hw','rt_r4_swizzle4_hw','rt_r4_deinterleave_hw','rt_r4_interleave_hw','rt_r4_macc_u8_hw','rt_r4_resample_h_hw','rt_r4_resample_v16_hw'], lbl = 'R4', reqLeafFd = false;\n"))
+         "if (sS.v128 <= 0 || sS.fdOps <= 0) { console.error(lbl + ' SIMD missing v128/0xFD: ' + JSON.stringify({v128:sS.v128,fdOps:sS.fdOps})); process.exit(1); }\n"
+         "if (sN.v128 !== 0 || sN.fdOps !== 0) { console.error(lbl + ' nosimd leaked SIMD: ' + JSON.stringify({v128:sN.v128,fdOps:sN.fdOps})); process.exit(1); }\n"
+         "const oS = runW(bS), oN = runW(bN);\n"
+         "if (oS !== want || oN !== want) { console.error(lbl + ' parity mismatch: want=' + want + ' simd=' + oS + ' nosimd=' + oN); process.exit(1); }\n"
+         "for (const nm of leaves) { const fi = sS.names.get(nm);\n"
+         "  if (fi === undefined) { console.error(lbl + ' missing leaf name: ' + nm); process.exit(1); }\n"
+         "  const body = sS.bodies[fi - sS.nImpFn];\n"
+         "  if (reqLeafFd && body.fdOps <= 0) { console.error(lbl + ' leaf has 0 0xFD SIMD ops: ' + nm); process.exit(1); }\n"
+         "  const mod = Buffer.from(bS); mod.fill(0x00, body.start, body.end - 1); mod[body.end - 1] = 0x0b;\n"
+         "  let trapped = false; try { runW(mod); } catch (e) { trapped = (e instanceof WebAssembly.RuntimeError); }\n"
+         "  if (!trapped) { console.error(lbl + ' leaf NOT dispatched at runtime: ' + nm); process.exit(1); } }\n"
+         "console.log(lbl + '_WASM_SIMD_OK v128=' + sS.v128 + ' fdOps=' + sS.fdOps + ' leaves=' + leaves.length);\n"))
+
+  ;; Pure Wasm32/native probe exercising all 5 R5 SIMD codec builtins (PNG, VP8L, IDCT, FDCT, VP8 LPF H/V MB+inner).
+  (def r5-simd-probe-src () -> str
+    (cat "(def- rng ((s i64)) -> i64\n"
+         "  (let* ((a (fxxor s (fxshr s 12))) (b (fxxor a (fxshl (fxand a 562949953421311) 11))) (c (fxxor b (fxshr b 27))))\n"
+         "    (fxand (fx+ (fx* c 2685821) 1) 1152921504606846975)))\n"
+         "(def- fill-u8 ((i i64) (n i64) (s i64) (v !u8-vec)) -> u8-vec\n"
+         "  (if (fx>= i n) v (let ((ns (rng s))) (fill-u8 (fx+ i 1) n ns (u8-vec-set v i (fxand ns 255))))))\n"
+         "(def- fill-i32 ((i i64) (n i64) (s i64) (v !i32-vec)) -> i32-vec\n"
+         "  (if (fx>= i n) v (let* ((ns (rng s)) (u (fxand ns 4294967295)))\n"
+         "    (fill-i32 (fx+ i 1) n ns (i32-vec-set v i (fx- (fxxor u 2147483648) 2147483648))))))\n"
+         "(def- fill-c ((i i64) (s i64) (v !i64-vec)) -> i64-vec\n"
+         "  (if (fx>= i 64) v (let ((ns (rng s))) (fill-c (fx+ i 1) ns (i64-vec-set v i (fx- (fxand ns 2047) 1024))))))\n"
+         "(def- fill-q ((i i64) (s i64) (v !i64-vec)) -> i64-vec\n"
+         "  (if (fx>= i 64) v (let ((ns (rng s))) (fill-q (fx+ i 1) ns (i64-vec-set v i (fx+ 1 (fxmod (fxand ns 255) 255)))))))\n"
+         "(def- fill-lpf ((i i64) (n i64) (s i64) (v !u8-vec)) -> u8-vec\n"
+         "  (if (fx>= i n) v (let ((ns (rng s))) (fill-lpf (fx+ i 1) n ns (u8-vec-set v i (fx+ 110 (fxmod (fxand ns 255) 46)))))))\n"
+         "(def- h-u8 ((v u8-vec) (i i64) (n i64) (a i64)) -> i64\n"
+         "  (if (fx>= i n) a (h-u8 v (fx+ i 1) n (fxand (fx+ (fx* a 131) (u8-vec-ref v i)) 1152921504606846975))))\n"
+         "(def- h-i32 ((v i32-vec) (i i64) (n i64) (a i64)) -> i64\n"
+         "  (if (fx>= i n) a (h-i32 v (fx+ i 1) n (fxand (fx+ (fx* a 131) (fxand (i32-vec-ref v i) 4294967295)) 1152921504606846975))))\n"
+         "(def- h-i64 ((v i64-vec) (i i64) (n i64) (a i64)) -> i64\n"
+         "  (if (fx>= i n) a (h-i64 v (fx+ i 1) n (fxand (fx+ (fx* a 131) (fxand (i64-vec-ref v i) 4294967295)) 1152921504606846975))))\n"
+         "(def- r5-h-u8s ((ps (list (pair u8-vec i64))) (pre str) (post str) (sb !strbuf)) -> str\n"
+         "  (if (null ps) (strbuf-to-str sb)\n"
+         "    (let ((p (car ps))) (r5-h-u8s (cdr ps) pre post (strbuf-push-str! sb (cat pre (str (h-u8 (car p) 0 (cdr p) 0)) post))))))\n"
+         "(def- r5-vp8l-all ((cs (list (list i64))) (argb i32-vec) (pp i32-vec) (acc (list i32-vec))) -> (list i32-vec)\n"
+         "  (if (null cs) (reverse acc) (let ((r (car cs))) (r5-vp8l-all (cdr cs) argb pp (cons (i32-vec-vp8l-xform (car r) argb (car (cdr r)) pp 0 48) acc)))))\n"
+         "(def- r5-h-i32s ((vs (list i32-vec)) (sb !strbuf)) -> str\n"
+         "  (if (null vs) (strbuf-to-str sb) (r5-h-i32s (cdr vs) (strbuf-push-str! sb (cat (str (h-i32 (car vs) 0 48 0)) \":\")))))\n"
+         "(def- r5-lpf-all ((cs (list (list i64))) (lbuf u8-vec) (blh i64) (acc (list (pair u8-vec i64)))) -> (list (pair u8-vec i64))\n"
+         "  (if (null cs) (reverse acc) (let ((r (car cs))) (r5-lpf-all (cdr cs) lbuf blh (cons (cons (u8-vec-vp8-lpf (car r) lbuf 200 32 (car (cdr r)) blh) 768) acc)))))\n"
+         "(def main () -> i64 (!io)\n"
+         "  (let* ((raw (fill-u8 0 128 11 (u8-vec-make 128 0)))\n"
+         "         (prev (fill-u8 0 128 22 (u8-vec-make 128 0)))\n"
+         "         (d0 (u8-vec-make 64 0))\n"
+         "         (ps (list (cons (u8-vec-png-unfilter-row 2 4 d0 0 raw 0 prev 0 48) 48)\n"
+         "                   (cons (u8-vec-png-unfilter-row 4 3 d0 0 raw 0 prev 0 36) 36)\n"
+         "                   (cons (u8-vec-png-unfilter-row 5 4 d0 0 raw 0 prev 0 32) 32)\n"
+         "                   (cons (u8-vec-png-unfilter-row 1 1 d0 0 raw 0 prev 0 35) 35)\n"
+         "                   (cons (u8-vec-png-unfilter-row 3 1 d0 0 raw 0 prev 0 35) 35)\n"
+         "                   (cons (u8-vec-png-unfilter-row 4 1 d0 0 raw 0 prev 0 35) 35)\n"
+         "                   (cons (u8-vec-png-unfilter-row 5 1 d0 0 raw 0 prev 0 35) 35)\n"
+         "                   (cons (u8-vec-png-unfilter-row 4 2 d0 0 raw 0 prev 0 34) 34)))\n"
+         "         (argb (fill-i32 0 64 33 (i32-vec-make 64 0)))\n"
+         "         (pp (fill-i32 0 64 44 (i32-vec-make 64 0)))\n"
+         "         (vs (r5-vp8l-all '((0 0) (2 0) (5 1) (6 1) (8 0) (10 1) (12 1) (13 1) (14 0)) argb pp nil))\n"
+         "         (cs (fill-c 0 55 (i64-vec-make 64 0)))\n"
+         "         (id (i32-vec-jpeg-idct8x8 (i32-vec-make 40 0) 2 4 cs 0))\n"
+         "         (id-fb (i32-vec-jpeg-idct8x8 (i32-vec-make 40 0) 2 4 (i64-vec-set cs 1 1025) 0))\n"
+         "         (qn (fill-q 0 66 (i64-vec-make 64 1)))\n"
+         "         (fd (i64-vec-jpeg-fdct8x8 (i64-vec-make 128 99) 64 raw 3 12 qn 0))\n"
+         "         (lbuf (fill-lpf 0 768 77 (u8-vec-make 768 0)))\n"
+         "         (blh (fxor (fxshl 40 16) (fxor (fxshl 20 8) 1)))\n"
+         "         (ls (r5-lpf-all '((0 16) (1 16) (2 8) (3 8)) lbuf blh nil))\n"
+         "         (sm (cat (str (h-i32 id 0 40 0)) \":\" (str (h-i32 id-fb 0 40 0)) \":\" (str (h-i64 fd 0 128 0)))))\n"
+         "    (print (cat (r5-h-u8s ps \"\" \":\" (strbuf-new 192)) (r5-h-i32s vs (strbuf-new 192)) sm (r5-h-u8s ls \":\" \"\" (strbuf-new 128)))) 0))\n"))
+
+  ;; Shared runner for R4 and R5 Wasm32 SIMD128 vs --wasm-no-simd vs native x86-64 -O2 parity checks.
+  (def run-simd-parity-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))
+                               (kind str) (probe-src str) (r5? bool) (pass-msg str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (sh/path-join tmp (cat kind "_simd_parity.aln")))
+           (ws (sh/path-join tmp (cat kind "_simd_parity_simd.wasm")))
+           (wn (sh/path-join tmp (cat kind "_simd_parity_nosimd.wasm")))
+           (ww (sh/path-join tmp (cat kind "_simd_parity_wasi_nosimd.wasm")))
+           (js (sh/path-join tmp (cat "run_" kind "_simd_parity.js")))
+           (_ (write-file src probe-src))
+           (_ (write-file js (simd-parity-js-src r5?)))
+           (rn (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src "--run" "main") ""))
+           (bs (build-wasm alien "wasm32-web" src ws (list "-O2" "--wasm-max-pages" "4096")))
+           (bn (build-wasm alien "wasm32-web" src wn (list "-O2" "--wasm-no-simd" "--wasm-max-pages" "4096")))
+           (bw (if r5?
+                 (build-wasm alien "wasm32-wasi" src ww (list "-O2" "--wasm-no-simd" "--wasm-max-pages" "4096"))
+                 (vec 0 "" ""))))
+      (cond
+        ((or (not (= (at rn 0) 0)) (not (= (at bs 0) 0)) (not (= (at bn 0) 0)) (not (= (at bw 0) 0)))
+         (progn (print (cat "[FAIL] " kind " wasm32 simd parity build: "
+                            (s/trim (cat (at rn 2) (cat (at bs 2) (cat (at bn 2) (at bw 2))))))) 1))
+        ((not (any-engine-ok? node-st bun-st))
+         (progn (print (cat "[SKIP] " kind " wasm32 simd parity: no node/bun runtime found")) 0))
+        (t
+         (let* ((lines (s/split-lines (s/trim (at rn 1))))
+                (want (s/trim (nth (if (fx>= (len lines) 2) (fx- (len lines) 2) 0) lines)))
+                (js-args (if r5? (list js ws wn ww want) (list js ws wn want))))
+           (finish-check (run-on-engines node-st bun-st js-args (cat kind " wasm32 simd parity ") "" nil) pass-msg)))))))

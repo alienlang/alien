@@ -1,0 +1,263 @@
+;;; tests/media/core_leaf_s/objects.aln -- ELF and Mach-O object audits and the AArch64 reserved-register check.
+
+(module core_leaf_s.objects
+  (import sh :as sh)
+  (import str :as s)
+  (export find-tool run-target-specs audit-a64-disasm)
+
+  ;; Probe a host binary on PATH.
+  (def find-tool ((name str)) -> (? str) !exec
+    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+      (if (fx= (at r 0) 0)
+        (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+        nil)))
+
+  ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+  (def- rd-u16 ((bs str) (off i64)) -> i64
+    (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+  ;; Read little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
+  (def- rd-u32 ((bs str) (off i64)) -> i64
+    (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
+
+  ;; Read little-endian unsigned 64-bit integer from byte string `bs` at offset `off`.
+  (def- rd-u64 ((bs str) (off i64)) -> i64
+    (fxor (rd-u32 bs off) (fxshl (rd-u32 bs (fx+ off 4)) 32)))
+
+  ;; Scan ELF64 .symtab entries verifying 0 UND globals and STV_HIDDEN (2) on every defined STB_GLOBAL; returns global hidden count or -1.
+  (def- scan-elf-symtab ((bs str) (off i64) (end i64) (cnt i64)) -> i64
+    (if (fx>= off end)
+      cnt
+      (let* ((info (byte bs (fx+ off 4)))
+             (other (byte bs (fx+ off 5)))
+             (shndx (rd-u16 bs (fx+ off 6)))
+             (bind (fxshr info 4))
+             (vis (fxand other 3)))
+        (cond
+          ((and (fx= bind 1) (fx= shndx 0)) -1)
+          ((and (fx= bind 1) (not (fx= vis 2))) -1)
+          ((fx= bind 1) (scan-elf-symtab bs (fx+ off 24) end (fx+ cnt 1)))
+          (t (scan-elf-symtab bs (fx+ off 24) end cnt))))))
+
+  ;; Find SHT_SYMTAB (type 2) in ELF64 section table and verify all defined globals are STV_HIDDEN (>= 25 globals, 0 UND).
+  (def- check-elf-hidden ((bs str) (shoff i64) (shent i64) (shnum i64) (idx i64)) -> bool
+    (cond
+      ((or (fx< shoff 64) (fx< shent 64) (fx>= idx shnum)) nil)
+      ((fx> (fx+ shoff (fx* (fx+ idx 1) shent)) (len bs)) nil)
+      (t (let* ((h (fx+ shoff (fx* idx shent)))
+                (typ (rd-u32 bs (fx+ h 4))))
+           (if (fx= typ 2)
+             (let* ((soff (rd-u64 bs (fx+ h 24)))
+                    (ssz (rd-u64 bs (fx+ h 32)))
+                    (es (rd-u64 bs (fx+ h 56))))
+               (if (and (fx= es 24) (fx>= ssz 24) (fx<= (fx+ soff ssz) (len bs)))
+                 (fx>= (scan-elf-symtab bs soff (fx+ soff ssz) 0) 25)
+                 nil))
+             (check-elf-hidden bs shoff shent shnum (fx+ idx 1)))))))
+
+  ;; Verify ELF64 relocatable object magic, e_machine, STV_HIDDEN globals, and 0 UND via `nm -u` (0=ok, 1=skip, -1=fail).
+  (def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
+    (let ((bs (read-file obj)))
+      (cond
+        ((fx< (len bs) 64) -1)
+        ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
+        ((not (and (fx= (byte bs 4) 2) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+        ((not (check-elf-hidden bs (rd-u64 bs 40) (rd-u16 bs 58) (rd-u16 bs 60) 0)) -1)
+        ((null nm) 1)
+        (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+             (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
+
+  ;; Walk Mach-O64 load commands returning `#(build_ok symoff nsyms iext next nund)`.
+  (def- scan-macho-lcs ((bs str) (off i64) (left i64) (want-plat i64) (want-minos i64)
+                        (bok bool) (symoff i64) (nsyms i64) (iext i64) (next i64) (nund i64)) -> (vec any)
+    (cond
+      ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) (vec bok symoff nsyms iext next nund))
+      (t (let ((cmd (rd-u32 bs off)) (sz (rd-u32 bs (fx+ off 4))))
+           (cond
+             ((fx< sz 8) (vec nil 0 0 0 0 0))
+             ((and (fx= cmd 50) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
+              (let ((ok (and (fx= (rd-u32 bs (fx+ off 8)) want-plat) (fx= (rd-u32 bs (fx+ off 12)) want-minos))))
+                (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos ok symoff nsyms iext next nund)))
+             ((and (fx= cmd 2) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
+              (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok
+                              (rd-u32 bs (fx+ off 8)) (rd-u32 bs (fx+ off 12)) iext next nund))
+             ((and (fx= cmd 11) (fx>= sz 32) (fx<= (fx+ off 32) (len bs)))
+              (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok symoff nsyms
+                              (rd-u32 bs (fx+ off 16)) (rd-u32 bs (fx+ off 20)) (rd-u32 bs (fx+ off 28))))
+             (t (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok symoff nsyms iext next nund)))))))
+
+  ;; Verify every Mach-O64 extdef nlist_64 has exact n_type == 0x1f (N_SECT|N_EXT|N_PEXT).
+  (def- check-macho-pext ((bs str) (symoff i64) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((fx> (fx+ symoff (fx* (fx+ i 1) 16)) (len bs)) nil)
+      ((not (fx= (byte bs (fx+ symoff (fx+ (fx* i 16) 4))) 31)) nil)
+      (t (check-macho-pext bs symoff (fx+ i 1) end))))
+
+  ;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, 0 UND, N_PEXT (0x1f) on all extdefs, and `llvm-nm -u` (0=ok, 1=skip, -1=fail).
+  (def- verify-macho-obj ((obj str) (want-plat i64) (want-minos i64) (lnm (? str))) -> i64 (!fs-ro !exec)
+    (let ((bs (read-file obj)))
+      (if (or (fx< (len bs) 32)
+              (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228) (fx= (rd-u32 bs 12) 1))))
+        -1
+        (let* ((lc (scan-macho-lcs bs 32 (rd-u32 bs 16) want-plat want-minos nil 0 0 0 0 -1))
+               (bok (at lc 0)) (symoff (at lc 1)) (nsyms (at lc 2))
+               (iext (at lc 3)) (next (at lc 4)) (nund (at lc 5)))
+          (cond
+            ((not (and bok (fx>= next 25) (fx= nund 0) (fx<= (fx+ iext next) nsyms)
+                       (check-macho-pext bs symoff iext (fx+ iext next))))
+             -1)
+            ((null lnm) 1)
+            (t (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
+                 (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))))
+
+  ;; Compile and verify each target spec `(tgt extra kind minos)`; returns -1 on fail, else skip count.
+  (def run-target-specs ((alien str) (src str) (wd str) (hdr str) (opt str) (nm (? str)) (lnm (? str))
+                          (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
+    (if (null xs)
+      skips
+      (let* ((sp (car xs))
+             (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
+             (obj (sh/path-join wd (cat "amm_core_leaf_s_" tgt ".o")))
+             (hargs (if emit-h (list "--emit-header" hdr) nil))
+             (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt opt "--verify-ir" "--caps" "none")
+                          (append extra (append hargs (list "--file" src "--out-obj" obj)))))
+             (rc (sh/exec-cmd cmd ""))
+             (vr (if (fx= (at rc 0) 0)
+                   (if (fx> mver 0) (verify-macho-obj obj kind mver lnm) (verify-elf-obj obj kind nm))
+                   -1)))
+        (if (fx< vr 0)
+          (progn (print-err (cat "[FAIL] core_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1)
+          (progn
+            (print (cat "[OK] core_leaf_s_test target " tgt " " opt " (" (str (len (read-file obj))) " B)"))
+            (run-target-specs alien src wd hdr opt nm lnm (cdr xs) nil (fx+ skips vr)))))))
+
+  ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
+  (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
+    (let ((i (string-find text reg pos)))
+      (if (fx< i 0)
+        nil
+        (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
+               (next-i (fx+ i (len reg)))
+               (nxt (if (fx< next-i (len text)) (byte text next-i) 32))
+               (is-alnum (lambda ((c i64)) -> bool
+                           (or (and (fx>= c 48) (fx<= c 57))
+                               (and (fx>= c 65) (fx<= c 90))
+                               (and (fx>= c 97) (fx<= c 122))
+                               (fx= c 95)))))
+          (if (and (not (is-alnum prev)) (not (is-alnum nxt)))
+            t
+            (has-reg-token-p text reg (fx+ i 1)))))))
+
+  ;; Return true iff running `tool flag` exits 0 and stdout contains `needle`.
+  (def- tool-supports-p ((tool str) (flag str) (needle str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list tool flag) "")))
+      (and (fx= (at r 0) 0) (s/contains (at r 1) needle))))
+
+  ;; Probe an ELF AArch64 disassembler purely by tool capability (independent of generated objects).
+  (def- find-elf-a64-disasm () -> (? (list str)) !exec
+    (let ((lo (find-tool "llvm-objdump"))
+          (ao (find-tool "aarch64-linux-gnu-objdump"))
+          (od (find-tool "objdump")))
+      (cond
+        ((and (not (null lo)) (tool-supports-p lo "--version" "aarch64")) (list lo "-d"))
+        ((and (not (null ao)) (tool-supports-p ao "-i" "elf64-littleaarch64")) (list ao "-d"))
+        ((and (not (null od)) (tool-supports-p od "-i" "elf64-littleaarch64")) (list od "-d"))
+        (t nil))))
+
+  ;; Return true iff `s[pos..end)` is non-empty ASCII hex digits.
+  (def- hex-span-p ((s str) (pos i64) (end i64)) -> bool
+    (if (fx<= end pos)
+      nil
+      (let ((c (byte s pos)))
+        (if (or (and (fx>= c 48) (fx<= c 57))
+                (and (fx>= c 65) (fx<= c 70))
+                (and (fx>= c 97) (fx<= c 102)))
+          (if (fx= (fx+ pos 1) end) t (hex-span-p s (fx+ pos 1) end))
+          nil))))
+
+  ;; Return true iff `mnem` is a direct branch instruction whose operands are target labels/addresses.
+  (def- branch-label-mnem-p ((mnem str)) -> bool
+    (or (equal mnem "b") (equal mnem "bl") (s/starts-with mnem "b.")))
+
+  ;; Return true iff any register operand token in `ops` (before `<sym>` or `//` annotations) references x18/w18/x28/w28.
+  (def- ops-touch-reserved-p ((ops (list str))) -> bool
+    (if (null ops)
+      nil
+      (let ((op (car ops)))
+        (cond
+          ((or (fx= (len op) 0) (fx= (byte op 0) 60) (s/starts-with op "//")) nil)
+          ((or (has-reg-token-p op "x18" 0) (has-reg-token-p op "w18" 0)
+               (has-reg-token-p op "x28" 0) (has-reg-token-p op "w28" 0))
+           t)
+          (t (ops-touch-reserved-p (cdr ops)))))))
+
+  ;; Scan disassembly lines: require >=1 decoded instruction with mnemonic `ret` and 0 reserved-reg operands.
+  (def- scan-a64-insn-lines ((lines (list str)) (cnt i64) (has-ret bool)) -> bool
+    (if (null lines)
+      (and (fx> cnt 0) has-ret)
+      (let* ((cols (s/split-ws (car lines)))
+             (nc (len cols))
+             (c0 (if (fx>= nc 1) (at cols 0) ""))
+             (l0 (len c0))
+             (is-od (and (fx>= nc 3) (fx> l0 1) (fx= (byte c0 (fx- l0 1)) 58)
+                         (hex-span-p c0 0 (fx- l0 1))
+                         (fx= (len (at cols 1)) 8) (hex-span-p (at cols 1) 0 8)))
+             (is-ot (and (not is-od) (fx>= nc 2) (fx= l0 16) (hex-span-p c0 0 16))))
+        (if (or is-od is-ot)
+          (let ((mnem (if is-od (at cols 2) (at cols 1)))
+                (ops (if is-od (cdr (cdr (cdr cols))) (cdr (cdr cols)))))
+            (if (and (not (branch-label-mnem-p mnem)) (ops-touch-reserved-p ops))
+              nil
+              (scan-a64-insn-lines (cdr lines) (fx+ cnt 1) (or has-ret (equal mnem "ret")))))
+          (scan-a64-insn-lines (cdr lines) cnt has-ret)))))
+
+  ;; Return true iff `otool --version` exits 0 and prints a recognized Apple/cctools/LLVM version banner.
+  (def- otool-capable-p ((ot str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list ot "--version") "")))
+      (and (fx= (at r 0) 0)
+           (or (s/contains (at r 1) "Apple Inc.")
+               (s/contains (at r 1) "cctools-")
+               (s/contains (at r 1) "LLVM version ")))))
+
+  ;; Probe a Mach-O AArch64 disassembler purely by tool capability (independent of generated objects).
+  (def- find-macho-a64-disasm () -> (? (list str)) !exec
+    (let ((lo (find-tool "llvm-objdump"))
+          (ot (find-tool "otool"))
+          (od (find-tool "objdump")))
+      (cond
+        ((and (not (null lo)) (tool-supports-p lo "--version" "aarch64")) (list lo "-d"))
+        ((and (not (null ot)) (otool-capable-p ot)) (list ot "-tV"))
+        ((and (not (null od)) (tool-supports-p od "-i" "mach-o-arm64")) (list od "-d"))
+        (t nil))))
+
+  ;; Audit AArch64 disassembly of each target slice for decoded instructions and 0 x18/w18/x28/w28 touches.
+  (def- audit-a64-slices ((cmd (list str)) (wd str) (tgts (list str))) -> i64 (!io !exec)
+    (if (null tgts)
+      0
+      (let* ((tgt (car tgts))
+             (ra (sh/exec-cmd (append cmd (list (sh/path-join wd (cat "amm_core_leaf_s_" tgt ".o")))) ""))
+             (oa (at ra 1))
+             (ok (and (fx= (at ra 0) 0) (s/contains oa "amm_s_spans_overlap")
+                      (scan-a64-insn-lines (s/split-lines oa) 0 nil))))
+        (if ok
+          (audit-a64-slices cmd wd (cdr tgts))
+          (progn (print-err (cat "[FAIL] core_leaf_s_test: AArch64 disassembly failed or touches x18/x28 on " tgt)) -1)))))
+
+  ;; Audit one AArch64 object format family (ELF or Mach-O); returns 0 ok, 1 skip, -1 fail.
+  (def- audit-a64-family ((label str) (wd str) (tgts (list str)) (cmd (? (list str)))) -> i64 (!io !exec)
+    (if-some (c cmd)
+      (let ((rc (audit-a64-slices c wd tgts)))
+        (if (fx= rc 0)
+          (progn (print (cat "[OK] core_leaf_s_test (AArch64 " label " disasm " (str (len tgts)) "/" (str (len tgts)) " slices: 0 x18/x28)")) 0)
+          -1))
+      (progn (print (cat "[SKIP] core_leaf_s_test (AArch64 " label " disasm): no " label "-capable AArch64 disassembler found")) 1)))
+
+  ;; Audit ELF and Mach-O AArch64 slices independently; returns >= 0 (skip count) on pass, -1 on failure.
+  (def audit-a64-disasm ((wd str)) -> i64 (!io !exec)
+    (let* ((re (audit-a64-family "ELF" wd (list "aarch64-linux" "aarch64-linux-android") (find-elf-a64-disasm)))
+           (rm (if (fx>= re 0)
+                 (audit-a64-family "Mach-O" wd (list "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin")
+                                   (find-macho-a64-disasm))
+                 -1)))
+      (if (or (fx< re 0) (fx< rm 0)) -1 (fx+ re rm)))))
