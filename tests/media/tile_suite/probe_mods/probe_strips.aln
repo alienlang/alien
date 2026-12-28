@@ -1,0 +1,67 @@
+;;; tests/media/tile_suite/probe_mods/probe_strips.aln -- Strip decode and admission oracle checks.
+
+(module tile_suite.probe_mods.probe_strips
+  (export test-decode-strips)
+  (import image :as img)
+  (import png :as png)
+  (import jpeg :as jpg)
+  (import jpeg_enc :as jenc)
+  (import media_frame :as mf)
+  (import media_image :as mimg)
+  (import media_tile :as mt)
+  (import tile.helpers :only (check check-err make-pattern-image unwrap-ok))
+
+  ;; Strip decode and admission
+
+  ;; Concatenates a list of u8-vec strips into dst starting at off.
+  (def- concat-u8-list ((xs (list u8-vec)) (off i64) (d !u8-vec)) -> u8-vec
+    (if (null xs)
+      d
+      (let* ((c (car xs)) (n (u8-vec-len c)))
+        (concat-u8-list (cdr xs) (fx+ off n) (u8-vec-copy d off c 0 n)))))
+
+  ;; Folds strips into a concatenated u8-vec verifying sequential y-offsets and strip heights.
+  (def- run-strips-check ((data str) (im img/Image) (strip-h i64) (label str)) -> i64 (!io)
+    (let* ((full (unwrap-ok (mimg/image-to-frame im (mf/frame-default-limits)) "strips oracle"))
+           (w (mf/frame-width full)) (h (mf/frame-height full))
+           (bpp (mf/plane-pixel-stride (mf/frame-plane full 0)))
+           (lim (mt/tile-default-limits))
+           (res-pair (unwrap-ok (mt/media-decode-strips data strip-h lim (cons 0 nil)
+                                  (lambda ((acc (pair i64 (list u8-vec))) (sy i64) (fr mf/Frame)) -> (pair i64 (list u8-vec))
+                                    (if (not (fx= sy (car acc)))
+                                      (error (cat label ": bad strip y"))
+                                      (cons (fx+ sy (mf/frame-height fr)) (cons (mf/frame-buffer fr 0) (cdr acc))))))
+                                (cat label " strips")))
+           (tot-h (car res-pair))
+           (chunks (reverse (cdr res-pair)))
+           (cat-buf (concat-u8-list chunks 0 (u8-vec-make (fx* (fx* w h) bpp) 0))))
+      (check (fx= tot-h h) (cat label " total height"))
+      (let ((rebuilt (unwrap-ok (mf/frame-make-packed w h (mf/frame-format full) cat-buf
+                                                      (mf/frame-limits w h (fx* w h) (u8-vec-len cat-buf)))
+                                (cat label " rebuild"))))
+        (check (mf/frame-equal? rebuilt full) (cat label " strip concat mismatch")))))
+
+  ;; Tests media-decode-strips with strip-h = 1, 7, 256 on PNG & JPEG + strip-admission refusal.
+  (def test-decode-strips () -> i64 (!io)
+    (let* ((im (make-pattern-image 41 37 3))
+           (pbytes (unwrap-ok (png/png-encode im) "strips enc png"))
+           (jbytes (unwrap-ok (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts 90 'y420 nil 0 4194304)) "strips enc jpg"))
+           (jdec (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode jbytes) "strips dec jpg"))))
+      (run-strips-check pbytes im 1 "png-strip-1")
+      (run-strips-check pbytes im 7 "png-strip-7")
+      (run-strips-check pbytes im 256 "png-strip-256")
+      (run-strips-check jbytes jdec 1 "jpg-strip-1")
+      (run-strips-check jbytes jdec 7 "jpg-strip-7")
+      (run-strips-check jbytes jdec 256 "jpg-strip-256")
+      ;; Strip-admission refusal when iw * strip-h * bpp > max-roi-bytes
+      (let ((lim-tiny (mt/make-tilelimits 67108864 32768 32768 16777216 500 16777216 536870912 nil)))
+        (check-err (mt/media-decode-strips pbytes 7 lim-tiny 0 (lambda ((a i64) (y i64) (f mf/Frame)) -> i64 a))
+                   "PNG strip admission refusal")
+        (check-err (mt/media-decode-strips jbytes 7 lim-tiny 0 (lambda ((a i64) (y i64) (f mf/Frame)) -> i64 a))
+                   "JPEG strip admission refusal"))
+      ;; Invalid strip-h = 0 and 1025
+      (check-err (mt/media-decode-strips pbytes 0 (mt/tile-default-limits) 0 (lambda ((a i64) (y i64) (f mf/Frame)) -> i64 a))
+                 "strip-h=0 rejected")
+      (check-err (mt/media-decode-strips pbytes 1025 (mt/tile-default-limits) 0 (lambda ((a i64) (y i64) (f mf/Frame)) -> i64 a))
+                 "strip-h=1025 rejected"))
+    0))

@@ -1,0 +1,51 @@
+;;; tests/stdlib/media/wav_checked_mods/fixtures_bytes.aln -- Byte vector builders and compare helpers.
+
+(module wav_checked_mods.fixtures_bytes
+  (export u8-str u8-eq? set-le32 copy-bytes u8-zeros u8-fill mk-fcc)
+
+  ;; Copy ASCII string s into !u8-vec starting at index i.
+  (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+  ;; Convert ASCII string s into a u8-vec.
+  (def u8-str ((s str)) -> u8-vec
+    (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+  ;; Compare two u8-vecs byte-for-byte over [i..n).
+  (def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+      (t (u8-eq-loop a b (fx+ i 1) n))))
+
+  ;; True iff a and b have identical length and bytes.
+  (def u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+    (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+  ;; Write little-endian u32 v at out[p..p+4).
+  (def set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set
+          (u8-vec-set out p (fxand v 255))
+          (fx+ p 1) (fxand (fxshr v 8) 255))
+        (fx+ p 2) (fxand (fxshr v 16) 255))
+      (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+  ;; Copy src[0..n) into dst[dp..dp+n).
+  (def copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src i)) dp src (fx+ i 1) n)))
+
+  ;; Allocate an immutable zero-filled u8-vec of length n.
+  (def u8-zeros ((n i64)) -> u8-vec
+    (u8-vec-make n 0))
+
+  ;; Allocate an immutable u8-vec of length n filled with byte v.
+  (def u8-fill ((n i64) (v i64)) -> u8-vec
+    (u8-vec-make n v))
+
+  ;; Build 4-byte LE FourCC from four ASCII byte codes.
+  (def mk-fcc ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (fx+ (fx+ a (fx* b 256)) (fx+ (fx* c 65536) (fx* d 16777216)))))

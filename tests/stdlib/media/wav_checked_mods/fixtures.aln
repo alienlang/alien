@@ -3,155 +3,53 @@
 (module wav_checked_mods.fixtures
   (export u8-str u8-eq? set-le32 copy-bytes u8-zeros u8-fill mk-fcc make-fmt16 make-fmt18 make-fmt-ext build-wav
           val-def sample-pcm16-wav check-magic-flips check-short-meta-loop)
-  (import wav_checked :as wav)
+  (import wav_checked_mods.fixtures_bytes :as bytes)
+  (import wav_checked_mods.fixtures_fmt :as fmt)
+  (import wav_checked_mods.fixtures_checks :as checks)
 
-  ;; Copy ASCII string s into !u8-vec starting at index i.
-  (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+  ;; Converts an ASCII string into a u8-vec.
+  (def u8-str ((s str)) -> u8-vec (bytes/u8-str s))
 
-  ;; Convert ASCII string s into a u8-vec.
-  (def u8-str ((s str)) -> u8-vec
-    (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+  ;; True iff two u8-vecs match exactly.
+  (def u8-eq? ((a u8-vec) (b u8-vec)) -> bool (bytes/u8-eq? a b))
 
-  ;; Compare two u8-vecs byte-for-byte over [i..n).
-  (def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
-      (t (u8-eq-loop a b (fx+ i 1) n))))
+  ;; Writes little-endian u32 into a buffer.
+  (def set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec (bytes/set-le32 out p v))
 
-  ;; True iff a and b have identical length and bytes.
-  (def u8-eq? ((a u8-vec) (b u8-vec)) -> bool
-    (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+  ;; Copies bytes into a buffer.
+  (def copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec (bytes/copy-bytes dst dp src i n))
 
-  ;; Write little-endian u16 v at out[p..p+2).
-  (def- set-le16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (u8-vec-set (u8-vec-set out p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255)))
+  ;; Allocates a zero-filled u8-vec.
+  (def u8-zeros ((n i64)) -> u8-vec (bytes/u8-zeros n))
 
-  ;; Write little-endian u32 v at out[p..p+4).
-  (def set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (u8-vec-set
-      (u8-vec-set
-        (u8-vec-set
-          (u8-vec-set out p (fxand v 255))
-          (fx+ p 1) (fxand (fxshr v 8) 255))
-        (fx+ p 2) (fxand (fxshr v 16) 255))
-      (fx+ p 3) (fxand (fxshr v 24) 255)))
+  ;; Allocates a filled u8-vec.
+  (def u8-fill ((n i64) (v i64)) -> u8-vec (bytes/u8-fill n v))
 
-  ;; Copy src[0..n) into dst[dp..dp+n).
-  (def copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n)
-      dst
-      (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src i)) dp src (fx+ i 1) n)))
+  ;; Builds a FourCC code.
+  (def mk-fcc ((a i64) (b i64) (c i64) (d i64)) -> i64 (bytes/mk-fcc a b c d))
 
-  ;; Allocate an immutable zero-filled u8-vec of length n.
-  (def u8-zeros ((n i64)) -> u8-vec
-    (u8-vec-make n 0))
+  ;; Builds a 16-byte fmt chunk payload.
+  (def make-fmt16 ((tag i64) (ch i64) (rate i64) (avg i64) (align i64) (bits i64)) -> u8-vec (fmt/make-fmt16 tag ch rate avg align bits))
 
-  ;; Allocate an immutable u8-vec of length n filled with byte v.
-  (def u8-fill ((n i64) (v i64)) -> u8-vec
-    (u8-vec-make n v))
+  ;; Builds an 18-byte fmt chunk payload.
+  (def make-fmt18 ((tag i64) (ch i64) (rate i64) (bits i64) (cb-size i64)) -> u8-vec (fmt/make-fmt18 tag ch rate bits cb-size))
 
-  ;; Build 4-byte LE FourCC from four ASCII byte codes.
-  (def mk-fcc ((a i64) (b i64) (c i64) (d i64)) -> i64
-    (fx+ (fx+ a (fx* b 256)) (fx+ (fx* c 65536) (fx* d 16777216))))
-
-  ;; Build a 16-byte standard PCM or IEEE_FLOAT fmt chunk payload.
-  (def make-fmt16 ((tag i64) (ch i64) (rate i64) (avg i64) (align i64) (bits i64)) -> u8-vec
-    (let* (((d0 !u8-vec) (set-le16 (set-le16 (u8-vec-make 16 0) 0 tag) 2 ch))
-           ((d1 !u8-vec) (set-le32 (set-le32 d0 4 rate) 8 avg)))
-      (set-le16 (set-le16 d1 12 align) 14 bits)))
-
-  ;; Build an 18-byte PCM/Float fmt chunk payload with explicit cbSize.
-  (def make-fmt18 ((tag i64) (ch i64) (rate i64) (bits i64) (cb-size i64)) -> u8-vec
-    (let* ((align (fx* ch (/ bits 8)))
-           (avg (fx* rate align))
-           ((d0 !u8-vec) (set-le16 (set-le16 (u8-vec-make 18 0) 0 tag) 2 ch))
-           ((d1 !u8-vec) (set-le32 (set-le32 d0 4 rate) 8 avg))
-           ((d2 !u8-vec) (set-le16 (set-le16 d1 12 align) 14 bits)))
-      (set-le16 d2 16 cb-size)))
-
-  ;; Build a 40-byte WAVE_FORMAT_EXTENSIBLE fmt chunk payload.
+  ;; Builds a 40-byte extensible fmt payload.
   (def make-fmt-ext ((ch i64) (rate i64) (bits i64) (cb-size i64) (vbits i64)
                       (sub-w0 i64) (sub-w1 i64) (sub-w2 i64) (sub-w3 i64)) -> u8-vec
-    (let* ((align (fx* ch (/ bits 8)))
-           (avg (fx* rate align))
-           ((d0 !u8-vec) (set-le16 (set-le16 (u8-vec-make 40 0) 0 65534) 2 ch))
-           ((d1 !u8-vec) (set-le32 (set-le32 d0 4 rate) 8 avg))
-           ((d2 !u8-vec) (set-le16 (set-le16 d1 12 align) 14 bits))
-           ((d3 !u8-vec) (set-le16 (set-le16 d2 16 cb-size) 18 vbits))
-           ((d4 !u8-vec) (set-le32 d3 20 3))
-           ((d5 !u8-vec) (set-le32 (set-le32 d4 24 sub-w0) 28 sub-w1)))
-      (set-le32 (set-le32 d5 32 sub-w2) 36 sub-w3)))
+    (fmt/make-fmt-ext ch rate bits cb-size vbits sub-w0 sub-w1 sub-w2 sub-w3))
 
-  ;; Compute total RIFF byte length for a list of (fcc . payload) chunks with word-alignment pads.
-  (def- chunks-total-len ((cs (list (pair i64 u8-vec))) (acc i64)) -> i64
-    (if (null cs)
-      acc
-      (let* ((dlen (u8-vec-len (cdr (car cs))))
-             (pad (fxand dlen 1)))
-        (chunks-total-len (cdr cs) (fx+ acc (fx+ (fx+ 8 dlen) pad))))))
+  ;; Assembles a RIFF/WAVE buffer from chunks.
+  (def build-wav ((cs (list (pair i64 u8-vec)))) -> u8-vec (fmt/build-wav cs))
 
-  ;; Write list of (fcc . payload) chunks sequentially with 0x00 word-alignment pad bytes.
-  (def- write-chunks-loop ((out !u8-vec) (p i64) (cs (list (pair i64 u8-vec)))) -> !u8-vec
-    (if (null cs)
-      out
-      (let* ((ch (car cs))
-             (d (cdr ch))
-             (dlen (u8-vec-len d))
-             (pad (fxand dlen 1))
-             ((o0 !u8-vec) (set-le32 (set-le32 out p (car ch)) (fx+ p 4) dlen))
-             ((o1 !u8-vec) (copy-bytes o0 (fx+ p 8) d 0 dlen))
-             ((o2 !u8-vec) (if (fx= pad 1) (u8-vec-set o1 (fx+ (fx+ p 8) dlen) 0) o1)))
-        (write-chunks-loop o2 (fx+ p (fx+ (fx+ 8 dlen) pad)) (cdr cs)))))
+  ;; Validates a full buffer with flags.
+  (def val-def ((buf u8-vec) (flags i64)) -> i64 (checks/val-def buf flags))
 
-  ;; Assemble a complete RIFF/WAVE byte buffer from a list of (fcc . payload) chunks.
-  (def build-wav ((cs (list (pair i64 u8-vec)))) -> u8-vec
-    (let* ((tot (chunks-total-len cs 12))
-           ((o0 !u8-vec) (set-le32 (set-le32 (set-le32 (u8-vec-make tot 0) 0 1179011410)
-                                             4 (fx- tot 8))
-                                   8 1163280727)))
-      (write-chunks-loop o0 12 cs)))
+  ;; Builds a minimal PCM16 WAV.
+  (def sample-pcm16-wav () -> u8-vec (checks/sample-pcm16-wav))
 
-  ;; Default permissive validation helper over full buffer buf.
-  (def val-def ((buf u8-vec) (flags i64)) -> i64
-    (wav/wav-validate buf 0 (u8-vec-len buf) flags 64 768000 100000000 1073741824 64))
+  ;; Checks magic-byte flip rejection.
+  (def check-magic-flips ((base u8-vec) (i i64)) -> bool (checks/check-magic-flips base i))
 
-  ;; Build a minimal valid stereo PCM16 44100 Hz WAV with 4 frames (16 data bytes, 60 total bytes).
-  (def sample-pcm16-wav () -> u8-vec
-    (let ((pcm (u8-vec-make 16 17)))
-      (wav/wav-encode-pcm16-into 2 44100 4 pcm 0 (u8-vec-make 60 170) 0)))
-
-  ;; Verify flipping any byte in "RIFF" (0..3) or "WAVE" (8..11) returns -2.
-  (def check-magic-flips ((base u8-vec) (i i64)) -> bool
-    (cond
-      ((fx>= i 12) t)
-      ((and (fx>= i 4) (fx< i 8)) (check-magic-flips base (fx+ i 1)))
-      (t
-       (let* (((mut !u8-vec) (copy-bytes (u8-vec-make (u8-vec-len base) 0) 0 base 0 (u8-vec-len base)))
-              ((bad !u8-vec) (u8-vec-set mut i (fxxor (u8-vec-ref mut i) 1))))
-         (and (fx= (val-def bad 0) -2)
-              (check-magic-flips base (fx+ i 1)))))))
-
-  ;; Verify all slots [i..n) of an i64-vec equal val.
-  (def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (i64-vec-ref v i) val)) nil)
-      (t (i64-all-eq? v (fx+ i 1) n val))))
-
-  ;; Verify undersized meta lengths 0..9 filled with 170 (0xAA) are cleared to -1
-  ;; by both wav-parse-fmt-into and wav-validate-into while wav-meta-rc returns -1.
-  (def check-short-meta-loop ((n i64) (fmt u8-vec) (wav-buf u8-vec)) -> bool
-    (if (fx>= n 10)
-      t
-      (let* (((m0 !i64-vec) (wav/wav-parse-fmt-into fmt 0 16 0 64 48000 (i64-vec-make n 170)))
-             (ok-fmt (and (fx= (i64-vec-len m0) n)
-                          (fx= (wav/wav-meta-rc m0) -1)
-                          (i64-all-eq? m0 0 n -1)))
-             ((m1 !i64-vec) (wav/wav-validate-into wav-buf 0 (u8-vec-len wav-buf) 0 64 768000 1000 4096 64
-                                                   (i64-vec-make n 170)))
-             (ok-val (and (fx= (i64-vec-len m1) n)
-                          (fx= (wav/wav-meta-rc m1) -1)
-                          (i64-all-eq? m1 0 n -1))))
-        (and ok-fmt ok-val (check-short-meta-loop (fx+ n 1) fmt wav-buf))))))
+  ;; Checks short meta clearing.
+  (def check-short-meta-loop ((n i64) (fmt u8-vec) (wav-buf u8-vec)) -> bool (checks/check-short-meta-loop n fmt wav-buf)))

@@ -2,157 +2,18 @@
 
 (module r5_simd.jpeg_rows_mods.scaled_rows
   (export test-m1a-r5-parity test-flt16-scaled-oob mk-bb-etab mk-bb-out)
-  (import media_simd_helpers :as simd)
-  (import jpeg_fdct :as jfdct)
-  (import r5_simd.common :only (chk chk-err chk-canary))
+  (import r5_simd.jpeg_rows_mods.scaled_rows_parity :as parity)
+  (import r5_simd.jpeg_rows_mods.scaled_rows_flt16 :as flt16)
+  (import r5_simd.jpeg_rows_mods.scaled_rows_bb :as bb)
 
-  ;; Helper: writes a little-endian u64 into affine u8-vec v at byte offset o.
-  (def- put-u64-le! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
-    (u8-vec-set-u32 (u8-vec-set-u32 v o (fxand x 4294967295)) (fx+ o 4) (fxand (fxshr x 32) 4294967295)))
+  ;; Wave M1A non-constant SIMD-vs-scalar parity.
+  (def test-m1a-r5-parity () -> str (parity/test-m1a-r5-parity))
 
-  ;; Positive write-bounds canary test for flt=16 modes 1..9 (4:2:0 1/2..1/8, 4:4:4 1/1, 4:2:2, Gray, 4:4:4 1/2..1/8) with gap + tail.
-  ;; Asserts done == nmcu whenever mode=0 HW is active (hw-on) so a silent no-op regression fails immediately.
-  (def- test-flt16-scaled-canary ((mode i64) (tab u8-vec) (raw str) (hw-on bool)) -> i64
-    (let* ((sh (cond ((fx<= mode 3) (fx- 4 mode)) ((fx>= mode 7) (fx- 9 mode)) ((fx= mode 5) 4) (t 3)))
-           (ms (fxshl 1 sh))
-           (nmcu 3)
-           (pw (fx* nmcu ms))
-           (used (cond
-                   ((fx= mode 5) (fx* pw 16))
-                   ((fx= mode 6) (fx* pw 8))
-                   (t (fx* pw (fx* 3 ms)))))
-           (st-off (fx+ used 256))
-           (tot (fx+ st-off 128))
-           ((s0 !u8-vec) (u8-vec-make tot 165))
-           ((s1 !u8-vec) (put-u64-le! s0 st-off 0))
-           ((s2 !u8-vec) (put-u64-le! s1 (fx+ st-off 8) 0))
-           ((s3 !u8-vec) (put-u64-le! s2 (fx+ st-off 16) 0))
-           ((s4 !u8-vec) (put-u64-le! s3 (fx+ st-off 24) 0))
-           ((s5 !u8-vec) (put-u64-le! s4 (fx+ st-off 32) 0))
-           ((s6 !u8-vec) (put-u64-le! s5 (fx+ st-off 40) 0))
-           ((s7 !u8-vec) (put-u64-le! s6 (fx+ st-off 48) 0))
-           ((s8 !u8-vec) (put-u64-le! s7 (fx+ st-off 56) 0))
-           (out (u8-vec-png-unfilter-row 16 mode s8 pw raw (len raw) tab st-off nmcu))
-           (done (u8-vec-u32-at out (fx+ st-off 48)))
-           (stat (u8-vec-u32-at out (fx+ st-off 56))))
-      (chk-canary out used st-off 165 (cat "flt16 mode=" (cat (str mode) " gap canary")))
-      (chk-canary out (fx+ st-off 64) tot 165 (cat "flt16 mode=" (cat (str mode) " tail canary")))
-      (chk (if hw-on
-             (and (fx= done nmcu) (fx= stat 0) (fx= (u8-vec-ref out 0) 128)
-                  (fx= (u8-vec-ref out (fx- used 1)) 128))
-             (fx= done 0))
-           (cat "flt16 mode=" (cat (str mode) " dc=128 exact"))))
-    0)
+  ;; flt=16 scaled decode OOB and canary checks.
+  (def test-flt16-scaled-oob () -> i64 (!try) (flt16/test-flt16-scaled-oob))
 
-  ;; Non-constant SIMD-vs-scalar parity for Wave M1A flt=10 is_422 (dmode=3 bias swap, w=64 & w=63).
-  (def test-m1a-r5-parity () -> str
-    (let* ((st64 (simd/make-rand-u8 (fx+ (fx* 16 64) (fx* 16 32)) 9101))
-           (c422 (fxor (fxshl 8 8) (fxor 131072 (fxshl 64 24))))
-           (c420 (fxor (fxshl 8 8) (fxshl 64 24)))
-           (o422-64 (u8-vec-png-unfilter-row 10 11 (u8-vec-make (fx* 8 (fx* 64 3)) 0) 0 st64 c422 (u8-vec-make 0 0) 32 64))
-           (o420-64 (u8-vec-png-unfilter-row 10 11 (u8-vec-make (fx* 8 (fx* 64 3)) 0) 0 st64 c420 (u8-vec-make 0 0) 32 64))
-           (o422-63 (u8-vec-png-unfilter-row 10 11 (u8-vec-make (fx* 8 (fx* 63 3)) 0) 0 st64 c422 (u8-vec-make 0 0) 32 63))
-           (h422-64 (sha256 (simd/u8->str o422-64)))
-           (h420-64 (sha256 (simd/u8->str o420-64)))
-           (h422-63 (sha256 (simd/u8->str o422-63))))
-      ;; Deleting dmode=3 (+1/+2 vs +8/+7) bias swap collapses is_422 output onto 4:2:0!
-      (chk (not (equal h422-64 h420-64)) "flt10 is_422 bias swap differs from 4:2:0")
-      (sha256 (cat h422-64 (cat h420-64 h422-63)))))
+  ;; Builds a flt=15 encoder table and hu8.
+  (def mk-bb-etab ((qval i64)) -> (pair u8-vec u8-vec) (bb/mk-bb-etab qval))
 
-  ;; Fills simple fixed-length Huffman code entries into hu8[base..] for direct flt=14/15 bit-buffer masking regression.
-  (def- fill-bb-hu8! ((v !u8-vec) (base i64) (i i64) (n i64) (bits i64)) -> !u8-vec
-    (if (fx>= i n)
-      v
-      (fill-bb-hu8! (u8-vec-set-u32 v (fx+ base (fxshl i 2)) (fxor (fxshl bits 16) i)) base (fx+ i 1) n bits)))
-
-  ;; Builds a valid 18432B flt=15 encoder table (and 4096B hu8) for direct flt=14/15 bit-buffer masking tests.
-  (def mk-bb-etab ((qval i64)) -> (pair u8-vec u8-vec)
-    (let* ((zz (jfdct/zz-to-nat-vec))
-           (qp (jfdct/build-qpack (i64-vec-make 64 qval) zz))
-           ((h0 !u8-vec) (fill-bb-hu8! (u8-vec-make 4096 0) 0 0 16 4))
-           ((h1 !u8-vec) (fill-bb-hu8! h0 1024 0 16 4))
-           ((h2 !u8-vec) (fill-bb-hu8! h1 2048 0 256 8))
-           (hu8 (fill-bb-hu8! h2 3072 0 256 8)))
-      (cons (jfdct/build-r5-enc-tab-u8 qp qp 3 zz hu8) hu8)))
-
-  ;; Initializes a 16384B output buffer + 256B tail canary (and 0xA5 in out[19]) for flt=14/15 bit-buffer masking tests.
-  (def mk-bb-out ((bb i64) (bc i64) (dc0 i64)) -> !u8-vec
-    (let* (((o0 !u8-vec) (u8-vec-make 16640 165))
-           ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o0 0 64) 4 16384) 8 16384))
-           ((o2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u56 o1 12 bb) 20 bc))
-           ((o3 !u8-vec) (u8-vec-set-u32 o2 24 0)))
-      (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o3 28 (fx+ dc0 2048)) 32 2048) 36 2048)))
-
-  ;; Verifies flt=14 and flt=15 (modes 12/13, incl. err=2) strictly mask out[12..19] to low bc bits (0 <= bb < 1<<bc).
-  (def- test-flt14-flt15-bb-mask ((hw-on bool)) -> i64
-    (let* ((pr (mk-bb-etab 4))
-           (etab (car pr))
-           (hu8 (cdr pr))
-           (etab1 (car (mk-bb-etab 1)))
-           (raw12 (simd/make-rand-u8 800 9201))
-           (raw13 (simd/make-rand-u8 2400 9202))
-           (raw-err (u8-vec-make 512 255))
-           (chk-bb (lambda ((v u8-vec) (want-hw bool) (msg str)) -> i64
-                     (let ((bc (u8-vec-u32-at v 20))
-                           (blo (u8-vec-u32-at v 12))
-                           (bhi (u8-vec-u32-at v 16)))
-                       (chk-canary v 16384 16640 165 (cat msg " tail"))
-                       (if want-hw
-                         (chk (and (fx<= bc 7) (fx= bhi 0) (fx< blo (fxshl 1 bc)))
-                              (cat msg (cat " dirty bb lo=" (cat (str blo) (cat " hi=" (cat (str bhi) (cat " bc=" (str bc))))))))
-                         0))))
-           ;; flt=15 mode 12 (Y444 strip) & mode 13 (RGB24->Y444 L1, 3 rows) + mode 13 err=2 with 0xA5 in out[19]!
-           (o12 (u8-vec-png-unfilter-row 15 12 (mk-bb-out 16777215 24 -500) 32 raw12 0 etab 0 4))
-           (o13 (u8-vec-png-unfilter-row 15 13 (mk-bb-out 127 7 12) 89 raw13 19 etab 3 3))
-           (oerr (u8-vec-png-unfilter-row 15 13 (mk-bb-out 0 0 -2040) 48 raw-err 0 etab1 1 2))
-           ;; flt=14 token emitter (3 tokens of 8 bits + 3-bit amp => 33 bits, leaves bc=1 < 8 right after 32-bit flush!).
-           (toks (i32-vec-make 3 (fxor (fxshl 515 16) (fxor (fxshl 3 12) 5))))
-           (o14 (u8-vec-png-unfilter-row 14 0 (mk-bb-out 0 0 0) 0 toks 0 hu8 0 3)))
-      (funcall chk-bb o12 hw-on "flt15 mode=12")
-      (funcall chk-bb o13 hw-on "flt15 mode=13")
-      (funcall chk-bb oerr hw-on "flt15 mode=13 err=2")
-      (funcall chk-bb o14 (fx> (u8-vec-u32-at o14 56) 0) "flt14 emit"))
-    0)
-
-  ;; Verifies flt=16 modes 0..9, flt=15 modes 12/13, and flt=10 is_422 reject OOB cleanly & preserve mode 1..9 canaries.
-  (def test-flt16-scaled-oob () -> i64 (!try)
-    (let* ((tab (u8-vec-make 19456 0))
-           (mtab (simd/flat-jpeg-row-table))
-           (raw "abcdefgh")
-           (zraw (bytes-from-tvec (u8-vec-make 32 0) 0 32))
-           (p0 (u8-vec-png-unfilter-row 16 0 (u8-vec-make 448 0) 16 zraw 32 mtab 384 1))
-           (hw-on (fx= (u8-vec-u32-at p0 432) 1)))
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 10 (u8-vec-make 512 0) 16 raw 8 tab 384 1)) "flt16 mode=10 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 -1 (u8-vec-make 512 0) 16 raw 8 tab 384 1)) "flt16 mode=-1 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 1 (u8-vec-make 512 0) 12 raw 8 tab 288 1)) "flt16 mode=1 unaligned pw=12 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 2 (u8-vec-make 256 0) 8 raw 8 tab 95 2)) "flt16 mode=2 short st_off=95 < 96 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 3 (u8-vec-make 256 0) 4 raw 8 tab 24 3)) "flt16 mode=3 nmcu=3 > pw/2 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 4 (u8-vec-make 512 0) 8 raw 8 tab 191 1)) "flt16 mode=4 short st_off=191 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 5 (u8-vec-make 512 0) 8 raw 8 tab 128 1)) "flt16 mode=5 unaligned pw=8 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 6 (u8-vec-make 512 0) 16 raw 8 tab 128 3)) "flt16 mode=6 nmcu=3 > pw/8 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 7 (u8-vec-make 256 0) 6 raw 8 tab 72 1)) "flt16 mode=7 unaligned pw=6 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 7 (u8-vec-make 256 0) 4 raw 8 tab 47 1)) "flt16 mode=7 short st_off=47 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 8 (u8-vec-make 256 0) 3 raw 8 tab 24 1)) "flt16 mode=8 unaligned pw=3 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 8 (u8-vec-make 256 0) 4 raw 8 tab 23 2)) "flt16 mode=8 short st_off=23 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 8 (u8-vec-make 256 0) 4 raw 8 tab 24 3)) "flt16 mode=8 nmcu=3 > pw/2 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 9 (u8-vec-make 256 0) 0 raw 8 tab 64 0)) "flt16 mode=9 pw=0 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 9 (u8-vec-make 256 0) 3 raw 8 tab 8 3)) "flt16 mode=9 short st_off=8 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 16 9 (u8-vec-make 256 0) 3 raw 8 tab 9 4)) "flt16 mode=9 nmcu=4 > pw OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 15 13 (u8-vec-make 4096 0) 24 (u8-vec-make 192 0) 0 tab 1 2)) "flt15 mode=13 nmcu>stride/24 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 15 12 (u8-vec-make 4096 0) 8 (u8-vec-make 191 0) 0 tab 0 1)) "flt15 mode=12 short strip OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 10 11 (u8-vec-make 4096 0) 0 (u8-vec-make 512 0) (fxor (fxshl 9 8) (fxor 131072 (fxshl 16 24))) (u8-vec-make 0 0) 8 16))
-               "flt10 is_422 r1=9 > 8 OOB")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 10 11 (u8-vec-make 4096 0) 0 (u8-vec-make 512 0) (fxor (fxshl 8 8) (fxor 196608 (fxshl 16 24))) (u8-vec-make 64 0) 8 16))
-               "flt10 is_422 hprev=1 OOB")
-      (test-flt16-scaled-canary 1 mtab zraw hw-on)
-      (test-flt16-scaled-canary 2 mtab zraw hw-on)
-      (test-flt16-scaled-canary 3 mtab zraw hw-on)
-      (test-flt16-scaled-canary 4 mtab zraw hw-on)
-      (test-flt16-scaled-canary 5 mtab zraw hw-on)
-      (test-flt16-scaled-canary 6 mtab zraw hw-on)
-      (test-flt16-scaled-canary 7 mtab zraw hw-on)
-      (test-flt16-scaled-canary 8 mtab zraw hw-on)
-      (test-flt16-scaled-canary 9 mtab zraw hw-on)
-      (test-flt14-flt15-bb-mask hw-on))
-    0)
-)
+  ;; Initializes a flt=14/15 output buffer.
+  (def mk-bb-out ((bb i64) (bc i64) (dc0 i64)) -> !u8-vec (bb/mk-bb-out bb bc dc0)))
