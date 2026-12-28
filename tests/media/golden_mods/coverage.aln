@@ -1,0 +1,107 @@
+;;; tests/media/golden_mods/coverage.aln -- PNG filter masks and the coverage the golden set must carry.
+
+(module golden_mods.coverage
+  (export count-kind check-coverage)
+  (import result :as res)
+  (import golden_paths :as gp)
+  (import deflate :as z)
+  (import golden_mods.manifest :only (Golden golden-kind golden-file golden-details field-int detail be32 idat-bytes))
+  (import golden_mods.huffman :only (golden-bytes huffman-limits))
+
+  ;; Raw samples per pixel for a PNG color type.
+  (def- raw-ch ((ct i64)) -> i64
+    (cond ((or (fx= ct 0) (fx= ct 3)) 1) ((fx= ct 2) 3) ((fx= ct 4) 2) (t 4)))
+
+  ;; Bitmask of the filter-type bytes of every row of a non-interlaced PNG (bit f set when some row uses filter f), or
+  ;; -1 when the file is interlaced or does not inflate to whole rows.
+  (def- filter-mask ((raw str)) -> i64
+    (if (or (fx< (len raw) 33) (not (fx= (byte raw 28) 0)))
+      -1
+      (let* ((w (be32 raw 16)) (h (be32 raw 20)) (bd (byte raw 24)) (ct (byte raw 25))
+             (row (fx+ 1 (fxshr (fx+ (fx* (fx* w (raw-ch ct)) bd) 7) 3))))
+        (match (z/zlib-decompress-limit (idat-bytes raw 8 "") 16777216)
+          ((res/Ok sc) (if (fx= (len sc) (fx* h row)) (mask-loop sc row 0 0) -1))
+          ((res/Err _) -1)))))
+
+  ;; Accumulates the filter types of each scanline into a bit mask.
+  (def- mask-loop ((sc str) (row i64) (pos i64) (acc i64)) -> i64
+    (if (fx>= pos (len sc))
+      acc
+      (mask-loop sc row (fx+ pos row) (if (fx< (byte sc pos) 5) (fxor acc (fxshl 1 (byte sc pos))) (fxor acc 64)))))
+
+  ;; ORs the filter masks of every plain PNG; a forced-filter file must use only its labeled filter. Returns the mask,
+  ;; or -1 with the first offending file name in the second element.
+  (def- filters-of ((gs (list Golden)) (acc i64)) -> (pair i64 str) (!fs-ro)
+    (if (null gs)
+      (cons acc "")
+      (let* ((g (car gs)))
+        (if (not (equal (golden-kind g) "png"))
+          (filters-of (cdr gs) acc)
+          (let* ((m (filter-mask (read-file (gp/golden-path (golden-file g)))))
+                 (forced (field-int (detail (golden-details g) "filter"))))
+            (cond
+              ((and (fx< m 0) (fx>= forced 0)) (cons -1 (golden-file g)))
+              ((fx< m 0) (filters-of (cdr gs) acc))
+              ((and (fx>= forced 0) (not (fx= m (fxshl 1 forced)))) (cons -1 (golden-file g)))
+              (t (filters-of (cdr gs) (fxor acc m)))))))))
+
+  ;; The 15 valid PNG color type and bit depth pairs, each required plain and Adam7.
+  (def- png-combos () -> (list str)
+    (list "0/1" "0/2" "0/4" "0/8" "0/16" "2/8" "2/16" "3/1" "3/2" "3/4" "3/8" "4/8" "4/16" "6/8" "6/16"))
+
+  ;; True when some PNG row has the given color type/bit depth key and interlace flag.
+  (def- has-png-combo ((gs (list Golden)) (key str) (il str)) -> bool
+    (cond
+      ((null gs) nil)
+      ((and (equal (golden-kind (car gs)) "png")
+            (equal (cat (detail (golden-details (car gs)) "ct") "/" (detail (golden-details (car gs)) "bd")) key)
+            (equal (detail (golden-details (car gs)) "il") il))
+       t)
+      (t (has-png-combo (cdr gs) key il))))
+
+  ;; Returns the first missing color type/bit depth/interlace combination, or "".
+  (def- missing-combo ((gs (list Golden)) (keys (list str))) -> str
+    (cond
+      ((null keys) "")
+      ((not (has-png-combo gs (car keys) "0")) (cat (car keys) " plain"))
+      ((not (has-png-combo gs (car keys) "1")) (cat (car keys) " adam7"))
+      (t (missing-combo gs (cdr keys)))))
+
+  ;; True when some PNG row forces the given filter type (0 none .. 4 Paeth).
+  (def- has-filter ((gs (list Golden)) (f str)) -> bool
+    (cond
+      ((null gs) nil)
+      ((and (equal (golden-kind (car gs)) "png") (equal (detail (golden-details (car gs)) "filter") f)) t)
+      (t (has-filter (cdr gs) f))))
+
+  ;; ORs the recorded VP8L transform bitsets separately for files with and without a color cache.
+  (def- webp-coverage ((gs (list Golden)) (on i64) (off i64)) -> (list i64)
+    (cond
+      ((null gs) (list on off))
+      ((equal (golden-kind (car gs)) "webp")
+       (let ((cache (field-int (detail (golden-details (car gs)) "cache"))) (tr (field-int (detail (golden-details (car gs)) "transforms"))))
+         (webp-coverage (cdr gs) (if (fx> cache 0) (fxor on tr) on) (if (fx= cache 0) (fxor off tr) off))))
+      (t (webp-coverage (cdr gs) on off))))
+
+  ;; Counts rows of one kind.
+  (def count-kind ((gs (list Golden)) (kind str) (n i64)) -> i64
+    (cond
+      ((null gs) n)
+      ((equal (golden-kind (car gs)) kind) (count-kind (cdr gs) kind (fx+ n 1)))
+      (t (count-kind (cdr gs) kind n))))
+
+  ;; Returns a coverage failure reason, or "".
+  (def check-coverage ((gs (list Golden))) -> str (!fs-ro)
+    (let ((combo (missing-combo gs (png-combos)))
+          (wc (webp-coverage gs 0 0))
+          (fm (filters-of gs 0)))
+      (cond
+        ((fx> (len combo) 0) (cat "coverage: no PNG golden for " combo))
+        ((not (and (has-filter gs "0") (has-filter gs "1") (has-filter gs "2") (has-filter gs "3") (has-filter gs "4")))
+         "coverage: a forced PNG filter type is missing")
+        ((fx< (car fm) 0) (cat "coverage: " (cdr fm) " does not use only its forced filter type"))
+        ((not (fx= (car fm) 31)) (cat "coverage: the inflated rows use filter mask " (str (car fm)) ", need all five types"))
+        ((not (and (fx= (nth 0 wc) 15) (fx= (nth 1 wc) 15)))
+         (cat "coverage: VP8L transforms seen with a color cache " (str (nth 0 wc)) " and without " (str (nth 1 wc)) ", need 15 in both"))
+        ((fx> (golden-bytes gs) 1048576) (cat "coverage: the golden set is " (str (golden-bytes gs)) " bytes, over the 1 MiB budget"))
+        (t (huffman-limits gs))))))

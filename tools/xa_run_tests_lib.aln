@@ -1152,6 +1152,22 @@
     "tests/media/wasm_parity/probes_mods/media.aln"
     "tests/stdlib/media/dsp_hostile_mods/fuzz.aln"
     "tests/stdlib/media/dsp_hostile_mods/regressions.aln"
+    "tests/media/golden_mods/codec_edges.aln"
+    "tests/media/golden_mods/coverage.aln"
+    "tests/media/golden_mods/huffman.aln"
+    "tests/media/golden_mods/manifest.aln"
+    "tests/media/wasm_web_sdk_mods/reach_audit.aln"
+    "tests/media/wasm_web_sdk_mods/reach_js.aln"
+    "tests/media/wasm_web_sdk_mods/studio_dist.aln"
+    "tests/stdlib/media/bmp_checked_test.aln"
+    "tests/stdlib/media/bmp_checked_mods/fixtures.aln"
+    "tests/stdlib/media/bmp_checked_mods/header_errors.aln"
+    "tests/stdlib/media/bmp_checked_mods/interop.aln"
+    "tests/stdlib/media/bmp_checked_mods/rle_errors.aln"
+    "tests/stdlib/media/svg_parse_w8q_mods/exact_checks.aln"
+    "tests/stdlib/media/svg_parse_w8q_mods/serialize.aln"
+    "tests/stdlib/media/svg_parse_w8q_mods/swar_sweeps.aln"
+    "tests/stdlib/media/svg_parse_w8q_mods/value_sweeps.aln"
 ))
 
   ;; Native auxiliary staged core modules and tests for formatter check.

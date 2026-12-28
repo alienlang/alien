@@ -1,0 +1,145 @@
+;;; tests/media/golden_mods/manifest.aln -- The golden manifest, its rows and the oracle decode of each file.
+
+(module golden_mods.manifest
+  (export golden-dir split-on hex-of Golden golden-kind golden-file golden-details field-int detail parse-rows
+          be32 idat-bytes check-all)
+  (import result :as res)
+  (import golden_paths :as gp)
+  (import image :as img)
+  (import image_codec :as c)
+  (import png :as png)
+  (import webp_lossless :as webp)
+
+  ;; The golden vector directory.
+  (def golden-dir () -> str "tests/data/media/")
+
+  ;; Splits s on byte b into its fields, dropping empty fields (so runs of separators act as one).
+  (def split-on ((s str) (b i64) (pos i64) (acc (list str))) -> (list str)
+    (let ((hit (bytes-find-byte s pos b)))
+      (if (fx< hit 0)
+        (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
+        (split-on s b (fx+ hit 1) (if (fx> hit pos) (cons (sub s pos hit) acc) acc)))))
+
+  ;; True when s starts with prefix p.
+  (def- prefix? ((s str) (p str)) -> bool
+    (and (fx>= (len s) (len p)) (string-eq-at s 0 p)))
+
+  ;; Drops the first k elements of xs.
+  (def- drop-n ((xs (list str)) (k i64)) -> (list str)
+    (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
+
+  ;; Parses an unsigned decimal field, returning -1 for anything else.
+  (def- parse-dec ((x str) (i i64) (acc i64)) -> i64
+    (cond
+      ((fx= (len x) 0) -1)
+      ((fx>= i (len x)) acc)
+      ((fx> i 12) -1)
+      ((and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (parse-dec x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48))))
+      (t -1)))
+
+  ;; Lowercase hex of the bytes s[i..], prepended by acc (digests are 32 bytes, so plain concatenation is fine).
+  (def- hex-loop ((s str) (i i64) (acc str)) -> str
+    (if (fx>= i (len s))
+      acc
+      (hex-loop s (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte s i) 4) (fx+ (fxshr (byte s i) 4) 1))
+                                 (sub "0123456789abcdef" (fxand (byte s i) 15) (fx+ (fxand (byte s i) 15) 1))))))
+
+  ;; Lowercase hex of the bytes of s.
+  (def hex-of ((s str)) -> str
+    (hex-loop s 0 ""))
+
+  ;; Expected oracle facts for one golden file.
+  (struct Golden
+    (kind str)
+    (file str)
+    (width i64)
+    (height i64)
+    (channels i64)
+    (depth i64)
+    (digest str)
+    (details (list str)))
+
+  ;; Parses a decimal manifest field, mapping anything else to -1 so a malformed row fails its comparison.
+  (def field-int ((x str)) -> i64
+    (parse-dec x 0 0))
+
+  ;; Returns the value of key=value in a details list, or "" when the key is absent.
+  (def detail ((ds (list str)) (key str)) -> str
+    (cond
+      ((null ds) "")
+      ((prefix? (car ds) (cat key "=")) (sub (car ds) (fx+ (len key) 1) (len (car ds))))
+      (t (detail (cdr ds) key))))
+
+  ;; Collects every non-comment manifest row; a short row becomes a Golden that cannot match.
+  (def parse-rows ((lines (list str)) (acc (list Golden))) -> (list Golden)
+    (if (null lines)
+      (reverse acc)
+      (let ((ln (car lines)))
+        (if (or (fx= (len ln) 0) (prefix? ln "#"))
+          (parse-rows (cdr lines) acc)
+          (let ((f (split-on ln 32 0 nil)))
+            (if (fx< (length f) 7)
+              (parse-rows (cdr lines) (cons (make-golden "bad" ln -1 -1 -1 -1 "" nil) acc))
+              (parse-rows (cdr lines)
+                          (cons (make-golden (nth 0 f) (nth 1 f) (field-int (nth 2 f)) (field-int (nth 3 f))
+                                        (field-int (nth 4 f)) (field-int (nth 5 f)) (nth 6 f)
+                                        (drop-n f 7))
+                                acc))))))))
+
+  ;; Decodes one golden file with the decoder its kind names.
+  (def- decode-golden ((g Golden) (raw str)) -> (res/Result img/Image str)
+    (cond
+      ((equal (golden-kind g) "png") (png/png-decode-image raw))
+      ((equal (golden-kind g) "webp") (webp/webp-lossless-decode raw))
+      (t (res/Err (cat "unknown golden kind " (golden-kind g))))))
+
+  ;; Returns "" when Alien reproduces the oracle decode, else a one-line reason.
+  (def- check-golden ((g Golden)) -> str (!io !fs-ro)
+    (let ((raw (read-file (gp/golden-path (golden-file g)))))
+      (match (decode-golden g raw)
+        ((res/Err e) (cat (golden-file g) ": Alien rejected an oracle-accepted file: " e))
+        ((res/Ok im)
+         (let ((digest (hex-of (sha256 (c/u8-string (img/image-bytes im))))))
+           (cond
+             ((not (and (fx= (img/image-width im) (golden-width g)) (fx= (img/image-height im) (golden-height g))))
+              (cat (golden-file g) ": dimensions " (str (img/image-width im)) "x" (str (img/image-height im))))
+             ((not (fx= (img/image-channels im) (golden-channels g)))
+              (cat (golden-file g) ": channels " (str (img/image-channels im))))
+             ((not (fx= (img/image-depth im) (golden-depth g))) (cat (golden-file g) ": depth " (str (img/image-depth im))))
+             ((not (equal (symbol-to-string (img/image-colorspace im)) (expected-cs (golden-channels g))))
+              (cat (golden-file g) ": colorspace " (symbol-to-string (img/image-colorspace im))))
+             ((and (equal (golden-kind g) "png") (fx> (len (header-mismatch g raw)) 0)) (header-mismatch g raw))
+             ((not (equal digest (golden-digest g))) (cat (golden-file g) ": decoded bytes differ, sha256 " digest))
+             (t "")))))))
+
+  ;; The colorspace Alien reports for an oracle layout with ch channels.
+  (def- expected-cs ((ch i64)) -> str
+    (cond ((fx= ch 1) "gray") ((fx= ch 2) "gray-alpha") ((fx= ch 3) "rgb") (t "rgba")))
+
+  ;; "" when the manifest's ct, bd, and il labels equal the file's IHDR fields, else a reason.
+  (def- header-mismatch ((g Golden) (raw str)) -> str
+    (if (fx< (len raw) 29)
+      (cat (golden-file g) ": too short for an IHDR")
+      (let ((ds (golden-details g)))
+        (if (and (equal (detail ds "ct") (str (byte raw 25))) (equal (detail ds "bd") (str (byte raw 24)))
+                 (equal (detail ds "il") (str (byte raw 28))))
+          ""
+          (cat (golden-file g) ": manifest labels disagree with the IHDR")))))
+
+  ;; Big-endian u32 at i.
+  (def be32 ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 24) (fxor (fxshl (byte s (fx+ i 1)) 16) (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+
+  ;; Concatenated IDAT payloads from chunk offset pos.
+  (def idat-bytes ((s str) (pos i64) (acc str)) -> str
+    (if (fx> (fx+ pos 12) (len s))
+      acc
+      (let ((n (be32 s pos)))
+        (idat-bytes s (fx+ pos (fx+ 12 n)) (if (string-eq-at s (fx+ pos 4) "IDAT") (cat acc (sub s (fx+ pos 8) (fx+ pos (fx+ 8 n)))) acc)))))
+
+  ;; Checks every row, returning the first failure reason or "".
+  (def check-all ((gs (list Golden))) -> str (!io !fs-ro)
+    (if (null gs)
+      ""
+      (let ((r (check-golden (car gs))))
+        (if (fx> (len r) 0) r (check-all (cdr gs)))))))

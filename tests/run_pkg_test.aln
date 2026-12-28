@@ -1633,6 +1633,9 @@
       (cons (car tally) (fx+ (cdr tally) 1)))))
 
 ;; Build one strict pure suite for wasm32-wasip1 at -O1 and -O2 with extra compiler flags and run under Node WASI.
+;; The suite runs from a wrapper in the scratch directory, so its own directory stays on the search path
+;; ahead of lib, exactly as it is when the suite compiles in place; a suite split into topic modules
+;; beside its entry therefore still finds them.
 (def run-pure-wasm32-opts (repo-dir alien tmp-dir name file extra-flags suffix tag tally) (!io !fs !exec)
   (if (pkg-fast-p)
     tally
@@ -1665,7 +1668,7 @@
               (cat name " build wasm32" suffix " -O1")
               (append (list alien "-O1" "--target" "wasm32-wasip1")
                       (append extra-flags
-                              (list "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc "--out-obj" w1)))
+                              (list "--strict-types" "--caps" "io" "--lib-dir" (sh/dirname file) "--lib-dir" "lib" "--file" wsrc "--out-obj" w1)))
               nil
               nil)
             (run-wasi-bin-strict repo-dir
@@ -1677,7 +1680,7 @@
               (cat name " build wasm32" suffix " -O2")
               (append (list alien "-O2" "--target" "wasm32-wasip1")
                       (append extra-flags
-                              (list "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc "--out-obj" w2)))
+                              (list "--strict-types" "--caps" "io" "--lib-dir" (sh/dirname file) "--lib-dir" "lib" "--file" wsrc "--out-obj" w2)))
               nil
               nil)
             (run-wasi-bin-strict repo-dir
