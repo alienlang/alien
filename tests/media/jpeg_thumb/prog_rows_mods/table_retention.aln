@@ -1,0 +1,124 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/table_retention.aln -- Progressive scan table ownership and whole-plane fallback limits.
+(module jpeg_thumb.prog_rows_mods.table_retention
+  (export index test-prog-scans-hold test-prog-rows-whole test-prog-whole-tall)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_scan :as jscan)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb_geom :as jtg)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-work-err check-err-sub check-img-dims
+                                             rep-byte rep-str jpg-seg bytes-of jpg-dqt16 jpg-dht-1 jpg-sof
+                                             jpg-sos jpg-std-hdr))
+  (import jpeg_thumb.prog_rows_mods.frame_fixture :only (make-rowfx for-vals! run-cases!))
+  (import jpeg_thumb.prog_rows_mods.jpeg_fixture :only (row-scripts row-jpeg-tabs row-jpeg))
+  (import jpeg_thumb.prog_rows_mods.row_budget :only (row-need))
+  (import jpeg_thumb.prog_rows_mods.scan_prices :only (empty-ac-scans))
+
+  ;; Number of nonempty tables in a vector.
+  (def- filled ((v (vec i64-vec)) (i i64) (n i64)) -> i64
+    (if (fx>= i (len v)) n (filled v (fx+ i 1) (if (fx> (len (vec-ref v i)) 0) (fx+ n 1) n))))
+
+  ;; Checks the listed scans against what each must hold: bytes so far, DC tables and AC tables.
+  (def- check-held ((q (list jscan/RowScan)) (want (list (tuple i64 i64 i64))) (tag str)) -> i64 (!io)
+    (if (null q) (check (null want) (cat tag " scan count"))
+      (let* ((s (car q)) (x (jscan/rowscan-ctx s)) (w (car want))
+             (got (list (jscan/rowscan-held s) (filled (jscan/scanctx-dc-tabs x) 0 0) (filled (jscan/scanctx-ac-tabs x) 0 0) (filled (jscan/scanctx-qts x) 0 0))))
+        (check (equal got (list (vec-ref w 0) (vec-ref w 1) (vec-ref w 2) 0)) (cat tag (cat " holds " (str got))))
+        (check-held (cdr q) (cdr want) tag))))
+
+  ;; Lists the scans of j with mwb bytes for them.
+  (def index ((j str) (mwb i64)) -> jpg/JpegProgParsed (!io) (unwrap-ok (jpg/jpeg-index-prog j 16384 16384 mwb 536870912 5) "index"))
+
+  ;; A listed scan holds the tables that it reads and no other. An AC table counts once however many scans read it, a DC table once per component, and eight tables stay free for the walk.
+  (def test-prog-scans-hold () -> i64 (!io)
+    (let* ((sof (jpg-sof 194 16 16 '(3 1 33 0 2 17 0 3 17 0))) (eoi (bytes-of '(255 217))) (z2 (rep-byte 2 0))
+           (head (cat (bytes-of '(255 216)) (cat (jpg-dqt16) (cat (jpg-dht-1 0) (cat (jpg-dht-1 1) (cat (jpg-dht-1 2) (cat (jpg-dht-1 16) (cat (jpg-dht-1 17) sof))))))))
+           ;; Interleaved DC with tables 0, 1, 1; its refinement; AC with table 0, again, with table 1, and with a table 0 sent again.
+           (j (cat head (cat (cat (jpg-sos '(3 1 0 2 16 3 16 0 0 1)) z2) (cat (cat (jpg-sos '(3 1 0 2 16 3 16 0 0 16)) z2) (cat (cat (jpg-sos '(1 1 0 1 5 0)) z2)
+                (cat (cat (jpg-sos '(1 2 0 1 5 0)) z2) (cat (cat (jpg-sos '(1 3 1 1 5 0)) z2) (cat (jpg-dht-1 16) (cat (cat (jpg-sos '(1 3 0 6 9 0)) z2) eoi)))))))))
+           (all (index j 1000000)))
+      (check-held (jpg/jpegprogparsed-scans all) (list (vec 57184 2 0) (vec 58208 0 0) (vec 82592 0 4) (vec 83616 0 4) (vec 108000 0 4) (vec 132384 0 4)) "shared tables")
+      (check (fx= (jpg/jpegprogparsed-stop all) 0) "index with room")
+      ;; One byte less than the last scan needs. The bound of 393216 for any progressive work is above it, so pad with scans of their own.
+      (let* ((pad (cat (sub j 0 (fx- (len j) 2)) (cat (fresh-scans 10 25) eoi))) (need (fx+ (fx+ 132384 (fx* 16 24384)) 149760)))
+        (check (fx= (jpg/jpegprogparsed-stop (index pad need)) 0) "index with just enough room")
+        (check (fx= (jpg/jpegprogparsed-stop (index pad (fx- need 1))) 2) "index one byte short")))
+    0)
+
+  ;; One empty AC scan of component 1 for each k in lo..hi, each after a table of its own.
+  (def- fresh-scans ((lo i64) (hi i64)) -> str
+    (if (fx> lo hi) "" (cat (jpg-dht-1 16) (cat (jpg-sos (list 1 1 0 lo lo 0)) (cat (rep-byte 2 0) (fresh-scans (fx+ lo 1) hi))))))
+
+  ;; Minimum memory for the whole renderer on the standard sampling layouts below.
+  (def- whole-need ((lay jpg/JpegSofLayout) (sc i64)) -> i64
+    (let* ((w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay)) (nf (jpg/jpegsoflayout-ncomp lay))
+           (mv (jpg/jpegsoflayout-max-v lay)) (bhs (jpg/jpegsoflayout-comp-bh lay)) (blocks (jpg/jpegsoflayout-total-blocks lay))
+           (out (fx* (fx* (jtg/jpeg-scaled-dim w sc) (jtg/jpeg-scaled-dim h sc)) nf))
+           (planes (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay) (jpg/jpegsoflayout-comp-bw lay) bhs (jpg/jpegsoflayout-max-h lay) sc))
+           (row (fx* 128 (fx/ blocks (fx/ (i64-vec-ref bhs 0) mv)))))
+      (fx+ (fx+ (jtg/tile-jpeg-scratch-bytes w mv) (fx* 16 nf)) (fx+ (fx* 132 blocks) (fx+ out (fx+ planes row))))))
+
+  ;; Files whose scans hold too many tables for rows decode with whole planes: the same pixels as the baseline twin, from the memory that these need.
+  (def- check-row-whole ((w i64) (h i64) (h0 i64) (v0 i64) (nf i64) (dri i64)) -> i64 (!io)
+    (let* ((fx (make-rowfx w h h0 v0 nf dri 60)) (q (nth 1 (row-scripts))) (prog (row-jpeg-tabs fx q t)) (base (row-jpeg fx nil))
+           (lay (unwrap-ok (jpg/jpeg-probe-sof-layout prog 16384 16384) "whole layout")) (scans (len (jpg/jpegprogparsed-scans (index prog 100000000)))))
+      (for-vals! sc (2 4)
+        (let* ((tag (cat "whole " (str (list w h h0 v0 nf dri sc)))) (big (img/image-default-limits)) (ref (unwrap-ok (jth/jpeg-decode-scaled base sc big) tag))
+               (need (whole-need lay sc)) (no-eoi (sub prog 0 (fx- (len prog) 2)))
+               (low (img/image-limits-i64 16384 16384 268435456 need)))
+          (check (fx> (fx* scans 24384) (fx+ (fx- need (row-need prog sc)) 243456)) (cat tag " rows have no room"))
+          (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled prog sc low) tag)) (cat tag " == baseline"))
+          (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled-lenient no-eoi sc low) tag)) (cat tag " lenient"))
+          (check-err-sub (jth/jpeg-decode-scaled-lenient no-eoi sc (img/image-limits-i64 16384 16384 268435456 (fx- need 1))) "memory" (cat tag " need-1"))
+          (let ((spent (fx- 100000000 (cdr (unwrap-ok (jth/jpeg-decode-scaled-work prog sc low 100000000) tag)))))
+            (check-work-err (jth/jpeg-decode-scaled-work prog sc low (fx- spent 1)) (cat tag " spent-1")))))
+      ;; At 1/8 only a file without a clean end needs all of its scans, and then their tables have no room either.
+      (let ((low (img/image-limits-i64 16384 16384 268435456 (whole-need lay 8))))
+        (check (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled base 8 (img/image-default-limits)) "whole s8")
+                                 (unwrap-ok (jth/jpeg-decode-scaled-lenient (sub prog 0 (fx- (len prog) 2)) 8 low) "whole s8 lenient"))
+               (cat "whole s8 lenient " (str (list w h h0 v0 nf dri))))))
+    0)
+
+  ;; Single-coefficient scans with distinct tables, including the refinement of a previously empty band.
+  (def- tall-scans ((ci i64) (k i64) (approx i64) (entropy str) (sb !strbuf)) -> str
+    (if (fx> k 63) (strbuf-to-str sb)
+      (tall-scans ci (fx+ k 1) approx entropy
+                  (strbuf-push-str! sb (cat (jpg-dht-1 16) (jpg-sos (list 1 ci 0 k k approx)) entropy)))))
+
+  ;; 253 scans force a fallback at the old whole-plane limit. A separate work budget isolates memory admission.
+  (def test-prog-whole-tall () -> i64 (!io)
+    (let* ((luma (rep-byte 4000 0)) (chroma (rep-byte 1000 0))
+           (j (cat (jpg-std-hdr t) (jpg-sof 194 128 16000 '(3 1 34 0 2 17 0 3 17 0))
+                   (jpg-sos '(3 1 0 2 0 3 0 0 0 0)) (rep-byte 6000 0)
+                   (tall-scans 1 1 1 luma (strbuf-new 260000)) (tall-scans 1 1 16 luma (strbuf-new 260000))
+                   (tall-scans 2 1 0 chroma (strbuf-new 66000)) (tall-scans 3 1 0 chroma (strbuf-new 66000))))
+           (low (img/image-limits-i64 16384 16384 268435456 8303664)) (work 2000000000))
+      (check-err-sub (jth/jpeg-decode-scaled-work-lenient j 2 low work t) "progressive working memory budget exceeded" "tall whole planes exceed 8.3 MB")
+      (check-img-dims (car (unwrap-ok (jth/jpeg-decode-scaled-work-lenient j 2 (img/image-default-limits) work t) "tall with room")) 64 8000 3 "tall with room")))
+
+  ;; Whole planes over the layouts and restarts, and many scans in one megabyte, with one table for all and with one for each.
+  (def test-prog-rows-whole () -> i64 (!io)
+    (run-cases! check-row-whole
+      (33 50 1 1 3 0)
+      (49 20 2 1 3 4)
+      (17 49 1 2 3 3)
+      (70 17 4 1 3 1)
+      (65 41 2 2 3 5))
+    (let* ((head (cat (jpg-std-hdr t) (cat (jpg-sof 194 16 16 '(3 1 33 0 2 17 0 3 17 0)) (cat (jpg-sos '(3 1 0 2 0 3 0 0 0 0)) (rep-byte 2 0))))) (eoi (bytes-of '(255 217)))
+           (mb (img/image-limits-i64 16384 16384 268435456 1000000)) (big (img/image-default-limits)))
+      (for-vals! sc (2 4 8)
+        (for-vals! j ((cat head (cat (empty-ac-scans 1 40 3) eoi)) (cat head (cat (fresh-scans 1 63) eoi)))
+          (check (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled j sc mb) "many scans in 1 MB") (unwrap-ok (jth/jpeg-decode-scaled j sc big) "many scans"))
+                 (cat "many scans in 1 MB s" (str sc)))))
+      ;; Whole planes come after two walks that gave up: the SIMD decoder at the header, since it does not take this layout, and rows for want of room.
+      ;; The geometry probe and the three walks each pay for the DHT marker and bytes. The walks also build fifty tables.
+      ;; Rendering charges each component of the scaled output.
+      (let* ((j (cat head (cat (fresh-scans 1 63) eoi))) (tabs (jpg-seg 196 (rep-str (cat (bytes-byte 16) (cat (bytes-byte 1) (rep-byte 16 0))) 50 (strbuf-new 1000))))
+             (marker (fx+ (len tabs) (jpg/jpeg-marker-work)))
+             (used (lambda ((d str) (sc i64)) -> i64 (match (jth/jpeg-decode-scaled-work d sc mb 536870912) ((res/Ok pr) (fx- 536870912 (cdr pr))) ((res/Err _) -1)))))
+        (check (fx= (fx- (funcall used (cat (sub j 0 2) (cat tabs (sub j 2 (len j)))) 2) (funcall used j 2)) (fx+ marker (fx* 3 (fx+ marker (fx* 50 2336))))) "whole planes pay for the walks before")
+        (check (fx= (fx- (funcall used j 2) (funcall used j 4)) (fx- (fx* 64 3) (fx* 16 3))) "whole planes pay for rendering")))
+    0)
+
+)

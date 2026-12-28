@@ -1,0 +1,35 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/frame_fixture.aln -- Progressive fixture dimensions, coefficients, and case macros.
+(module jpeg_thumb.prog_rows_mods.frame_fixture
+  (export RowFx row-coef rowfx-h0 rowfx-v0 rowfx-dri cdiv rowfx-w rowfx-h rowfx-nf for-vals! make-rowfx
+          run-cases!)
+
+  ;; Applies fn to each argument-list row in rows sequentially.
+  (defmacro run-cases! (fn &rest rows)
+    (let* ((go (lambda (self xs)
+                 (if (null xs) nil
+                   (cons `(,fn ,@(car xs)) (self self (cdr xs)))))))
+      `(progn ,@(go go rows))))
+
+  ;; Unrolls body once per compile-time value in vals bound to var.
+  (defmacro for-vals! (var vals &rest body)
+    (let* ((go (lambda (self xs)
+                 (if (null xs) nil
+                   (cons `(let ((,var ,(car xs))) ,@body) (self self (cdr xs)))))))
+      `(progn ,@(go go vals))))
+
+  ;; Frame under test: dims, factors of component 0 (chroma is 1x1), component count, restart interval, and peak DC step.
+  (struct RowFx (w i64) (h i64) (h0 i64) (v0 i64) (nf i64) (dri i64) (dc i64))
+
+  ;; Ceiling division for block and MCU counts.
+  (def cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; Quantized coefficient k of block (bx, by): a fixed pseudorandom value, sparse in AC and empty past k=40 in every third column.
+  (def row-coef ((fx RowFx) (ci i64) (bx i64) (by i64) (k i64)) -> i64
+    (let* ((r (fxand (fx* (fx+ (fx* (fx+ (fx* by 131) bx) 67) (fx+ (fx* ci 8191) (fx+ k 7))) 1103515245) 2147483647))
+           (v (fxmod (fxshr r 9) 15)) (hit (fxmod (fxshr r 16) (if (fx< k 6) 2 9))))
+      (cond
+        ((fx= k 0) (if (fx> (rowfx-dc fx) 100) (fx* (rowfx-dc fx) (fx+ bx (fxand by 1))) (fx- (fxmod (fxshr r 8) (rowfx-dc fx)) (fxshr (rowfx-dc fx) 1))))
+        ((or (not (fx= hit 0)) (and (fx> k 40) (fx= (fxmod bx 3) 0)) (fx= (fxmod (fx+ bx by) 5) 4)) 0)
+        (t (fx- v 7)))))
+
+)

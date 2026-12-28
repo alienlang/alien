@@ -1,0 +1,55 @@
+;;; tests/media/wasm_parity/transport_mods/engine_checks.aln -- Wasm runtime preflight, routing, and version policy checks.
+(module wasm_parity.transport_mods.engine_checks
+  (export check-engine engine-failures engine-policy-selftest any-engine-ok? run-on-engines)
+  (import sh :as sh)
+  (import wasm_parity.transport_mods.engines :only (engine-version-problem runtime-file? run-on-engine))
+  (import wasm_parity.transport_mods.policy_selftests :only (engine-versions-selftest engine-routing-selftest))
+
+  ;; Checks one engine and returns (status . bin-path), with status "ok", "skip", or "fail".
+  ;; Only a missing auto-discovered engine can be skipped; a bad NODE_BIN never falls back to discovery.
+  (def check-engine ((name str) (pinned bool) (preflight-dir (? str))) -> (pair str str) (!io !fs-ro !exec !try)
+    (let* ((explicit (if (equal name "node") (sh/getenv "NODE_BIN") nil))
+           (bin (cond
+                  ((not (null explicit)) (or (sh/abs-path explicit) ""))
+                  ((null preflight-dir) (sh/which name))
+                  (t (let ((candidate (sh/path-join preflight-dir name)))
+                       (if (runtime-file? candidate) candidate nil))))))
+      (cond
+        ((null bin)
+         (if pinned
+           (progn (print (cat "[FAIL] wasm32 engine " name ": not found (pinned runtime required)")) (cons "fail" ""))
+           (progn (print (cat "[SKIP] wasm32 engine " name ": not found")) (cons "skip" ""))))
+        ((or (equal bin "") (not (runtime-file? bin)))
+         (progn (print (cat "[FAIL] wasm32 engine " name ": not a readable executable file: "
+                           (if (null explicit) bin (cat "NODE_BIN=" explicit))))
+                (cons "fail" "")))
+        (t (let ((problem (engine-version-problem bin name pinned)))
+             (if (equal problem "")
+               (cons "ok" bin)
+               (progn (print (cat "[FAIL] wasm32 engine " name ": " problem)) (cons "fail" ""))))))))
+
+  ;; Count preflight failures, including an empty host matrix when at least one runtime is required.
+  (def engine-failures ((node-st (pair str str)) (bun-st (pair str str)) (require-one bool)) -> i64 !io
+    (let ((fails (+ (if (equal (car node-st) "fail") 1 0) (if (equal (car bun-st) "fail") 1 0))))
+      (if (and (= fails 0) require-one (not (any-engine-ok? node-st bun-st)))
+        (progn (print "[FAIL] wasm32 parity: at least one JS runtime is required") 1)
+        fails)))
+
+  ;; Returns true iff at least one of the Node or Bun engine checks succeeded.
+  (def any-engine-ok? ((node-st (pair str str)) (bun-st (pair str str))) -> bool
+    (or (equal (car node-st) "ok") (equal (car bun-st) "ok")))
+
+  ;; Runs the same JS command args on both Node and Bun (when ok), returning total failure count.
+  (def run-on-engines ((node-st (pair str str)) (bun-st (pair str str)) (args (list str))
+                        (fail-pre str) (fail-post str) (both-out bool)) -> i64 (!io !exec)
+    (+ (run-on-engine node-st args (cat fail-pre "node" fail-post) both-out)
+       (run-on-engine bun-st args (cat fail-pre "bun" fail-post) both-out)))
+
+  ;; Runs routing first so policy failures stop before any media probe is compiled.
+  (def engine-policy-selftest ((alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+    (and (engine-routing-selftest alien tmp)
+         (if (engine-versions-selftest tmp)
+           t
+           (progn (print "[FAIL] wasm32 negative self-test case 1 (engine version policy)") nil))))
+
+)

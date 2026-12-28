@@ -1,0 +1,39 @@
+;;; tests/media/r5_simd/primitives_mods/png_reference.aln -- Scalar PNG row unfilter reference.
+(module r5_simd.primitives_mods.png_reference
+  (export ref-png-loop)
+  (import r5_simd.common :only (iabs))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. u8-vec-png-unfilter-row tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Exact RFC 2083 scalar reference for PNG row unfilter (filters 0..6).
+  (def ref-png-loop ((flt i64) (bpp i64) (raw u8-vec) (roff i64) (prev u8-vec) (poff i64)
+                      (rb i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i rb)
+      out
+      (let* ((x (u8-vec-ref raw (fx+ roff i)))
+             (lf (if (fx>= i bpp) (u8-vec-ref out (fx- i bpp)) 0))
+             (r
+               (cond
+                 ((fx= flt 0) x)
+                 ((or (fx= flt 1) (fx= flt 6)) (fx+ x lf))
+                 ((fx= flt 2) (fx+ x (u8-vec-ref prev (fx+ poff i))))
+                 ((fx= flt 3) (fx+ x (fxshr (fx+ lf (u8-vec-ref prev (fx+ poff i))) 1)))
+                 ((fx= flt 5) (fx+ x (fxshr lf 1)))
+                 (t
+                  (let* ((up (u8-vec-ref prev (fx+ poff i)))
+                         (ul (if (fx>= i bpp) (u8-vec-ref prev (fx+ poff (fx- i bpp))) 0))
+                         (p (fx- (fx+ lf up) ul))
+                         (pa (iabs (fx- p lf)))
+                         (pb (iabs (fx- p up)))
+                         (pc (iabs (fx- p ul)))
+                         (pr
+                           (cond
+                             ((and (fx<= pa pb) (fx<= pa pc)) lf)
+                             ((fx<= pb pc) up)
+                             (t ul))))
+                    (fx+ x pr))))))
+        (ref-png-loop flt bpp raw roff prev poff rb (fx+ i 1) (u8-vec-set out i (fxand r 255))))))
+
+)

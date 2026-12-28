@@ -1,0 +1,100 @@
+;;; tests/media/r5_simd/primitives_mods/vp8l_reference.aln -- Scalar VP8L transforms and packed-channel arithmetic.
+(module r5_simd.primitives_mods.vp8l_reference
+  (export ref-vp8l-loop pack-argb)
+  (import r5_simd.common :only (iabs clamp255))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. i32-vec-vp8l-xform tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pack 4 unsigned bytes (b, g, r, a) into signed i32.
+  (def pack-argb ((b i64) (g i64) (r i64) (a i64)) -> i64
+    (let ((u (fxor (fxor b (fxshl g 8)) (fxor (fxshl r 16) (fxshl a 24)))))
+      (fx- (fxxor u 2147483648) 2147483648)))
+
+  ;; Byte-wise floor avg of two packed i32 ARGB words.
+  (def- ref-avg2 ((x i64) (y i64)) -> i64
+    (pack-argb (fxshr (fx+ (fxand x 255) (fxand y 255)) 1)
+               (fxshr (fx+ (fxand (fxshr x 8) 255) (fxand (fxshr y 8) 255)) 1)
+               (fxshr (fx+ (fxand (fxshr x 16) 255) (fxand (fxshr y 16) 255)) 1)
+               (fxshr (fx+ (fxand (fxshr x 24) 255) (fxand (fxshr y 24) 255)) 1)))
+
+  ;; Byte-wise modular add of two packed i32 ARGB words.
+  (def- ref-add-argb ((x i64) (y i64)) -> i64
+    (pack-argb (fxand (fx+ (fxand x 255) (fxand y 255)) 255)
+               (fxand (fx+ (fxand (fxshr x 8) 255) (fxand (fxshr y 8) 255)) 255)
+               (fxand (fx+ (fxand (fxshr x 16) 255) (fxand (fxshr y 16) 255)) 255)
+               (fxand (fx+ (fxand (fxshr x 24) 255) (fxand (fxshr y 24) 255)) 255)))
+
+  ;; Sum of absolute channel differences between two packed i32 ARGB words.
+  (def- ref-sad ((x i64) (y i64)) -> i64
+    (fx+ (fx+ (iabs (fx- (fxand x 255) (fxand y 255)))
+              (iabs (fx- (fxand (fxshr x 8) 255) (fxand (fxshr y 8) 255))))
+         (fx+ (iabs (fx- (fxand (fxshr x 16) 255) (fxand (fxshr y 16) 255)))
+              (iabs (fx- (fxand (fxshr x 24) 255) (fxand (fxshr y 24) 255))))))
+
+  ;; Mode 12/13 channel clamp predictor.
+  (def- ref-vp8l-clamp ((op i64) (l i64) (tp i64) (tl i64)) -> i64
+    (let* ((c0 (ref-vp8l-clamp1 op (fxand l 255) (fxand tp 255) (fxand tl 255)))
+           (c1 (ref-vp8l-clamp1 op (fxand (fxshr l 8) 255) (fxand (fxshr tp 8) 255) (fxand (fxshr tl 8) 255)))
+           (c2 (ref-vp8l-clamp1 op (fxand (fxshr l 16) 255) (fxand (fxshr tp 16) 255) (fxand (fxshr tl 16) 255)))
+           (c3 (ref-vp8l-clamp1 op (fxand (fxshr l 24) 255) (fxand (fxshr tp 24) 255) (fxand (fxshr tl 24) 255))))
+      (pack-argb c0 c1 c2 c3)))
+
+  ;; Single-channel mode 12 or mode 13 (exact trunc_toward_zero((a - TL) / 2)).
+  (def- ref-vp8l-clamp1 ((op i64) (l i64) (tp i64) (tl i64)) -> i64
+    (if (fx= op 12)
+      (clamp255 (fx- (fx+ l tp) tl))
+      (let* ((av (fxshr (fx+ l tp) 1))
+             (d (fx- av tl))
+             (tr (if (fx< d 0) (fx- 0 (fxshr (fx- 0 d) 1)) (fxshr d 1))))
+        (clamp255 (fx+ av tr)))))
+
+  ;; Sign-extend low 8 bits to signed i64 in [-128..127].
+  (def- ref-s8 ((x i64)) -> i64
+    (let ((b (fxand x 255))) (if (fx>= b 128) (fx- b 256) b)))
+
+  ;; Exact scalar reference for i32-vec-vp8l-xform (op 0..14).
+  (def ref-vp8l-loop ((op i64) (dst !i32-vec) (doff i64) (prev i32-vec) (poff i64) (px i64) (i i64)) -> i32-vec
+    (if (fx>= i px) dst
+      (let* ((cur (i32-vec-ref dst (fx+ doff i)))
+             (nw (cond
+                   ((fx= op 0)
+                    (let ((g (fxand (fxshr cur 8) 255)))
+                      (pack-argb (fxand (fx+ (fxand cur 255) g) 255) g
+                                 (fxand (fx+ (fxand (fxshr cur 16) 255) g) 255) (fxand (fxshr cur 24) 255))))
+                   ((fx= op 14)
+                    (let* ((k (i32-vec-ref prev poff))
+                           (g2r (ref-s8 k))
+                           (g2b (ref-s8 (fxshr k 8)))
+                           (r2b (ref-s8 (fxshr k 16)))
+                           (g (fxand (fxshr cur 8) 255))
+                           (gs (ref-s8 g))
+                           (r (fxand (fx+ (fxand (fxshr cur 16) 255) (fxshr (fx* g2r gs) 5)) 255))
+                           (rs (ref-s8 r))
+                           (b (fxand (fx+ (fxand cur 255) (fx+ (fxshr (fx* g2b gs) 5) (fxshr (fx* r2b rs) 5))) 255)))
+                      (pack-argb b g r (fxand (fxshr cur 24) 255))))
+                   (t (let ((p (cond
+                                 ((fx= op 1) (i32-vec-ref dst (fx+ doff (fx- i 1))))
+                                 ((fx= op 2) (i32-vec-ref prev (fx+ poff (fx+ i 1))))
+                                 ((fx= op 3) (i32-vec-ref prev (fx+ poff (fx+ i 2))))
+                                 ((fx= op 4) (i32-vec-ref prev (fx+ poff i)))
+                                 ((fx= op 5) (ref-avg2 (ref-avg2 (i32-vec-ref dst (fx+ doff (fx- i 1)))
+                                                                 (i32-vec-ref prev (fx+ poff (fx+ i 2))))
+                                                       (i32-vec-ref prev (fx+ poff (fx+ i 1)))))
+                                 ((fx= op 6) (ref-avg2 (i32-vec-ref dst (fx+ doff (fx- i 1))) (i32-vec-ref prev (fx+ poff i))))
+                                 ((fx= op 7) (ref-avg2 (i32-vec-ref dst (fx+ doff (fx- i 1))) (i32-vec-ref prev (fx+ poff (fx+ i 1)))))
+                                 ((fx= op 8) (ref-avg2 (i32-vec-ref prev (fx+ poff i)) (i32-vec-ref prev (fx+ poff (fx+ i 1)))))
+                                 ((fx= op 9) (ref-avg2 (i32-vec-ref prev (fx+ poff (fx+ i 1))) (i32-vec-ref prev (fx+ poff (fx+ i 2)))))
+                                 ((fx= op 10) (ref-avg2 (ref-avg2 (i32-vec-ref dst (fx+ doff (fx- i 1))) (i32-vec-ref prev (fx+ poff i)))
+                                                        (ref-avg2 (i32-vec-ref prev (fx+ poff (fx+ i 1))) (i32-vec-ref prev (fx+ poff (fx+ i 2))))))
+                                 ((fx= op 11) (let* ((l (i32-vec-ref dst (fx+ doff (fx- i 1))))
+                                                     (tl (i32-vec-ref prev (fx+ poff i)))
+                                                     (tp (i32-vec-ref prev (fx+ poff (fx+ i 1)))))
+                                                (if (fx< (ref-sad tp tl) (ref-sad l tl)) l tp)))
+                                 (t (ref-vp8l-clamp op (i32-vec-ref dst (fx+ doff (fx- i 1)))
+                                                    (i32-vec-ref prev (fx+ poff (fx+ i 1))) (i32-vec-ref prev (fx+ poff i)))))))
+                        (ref-add-argb cur p))))))
+        (ref-vp8l-loop op (i32-vec-set dst (fx+ doff i) nw) doff prev poff px (fx+ i 1)))))
+
+)

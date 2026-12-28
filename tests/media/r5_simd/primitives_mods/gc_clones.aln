@@ -1,0 +1,17 @@
+;;; tests/media/r5_simd/primitives_mods/gc_clones.aln -- Shared-buffer cloning under GC pressure across the R5 primitives.
+(module r5_simd.primitives_mods.gc_clones
+  (export test-gc-clone-loop)
+
+  ;; Forced GC pressure during shared-buffer cloning across all 5 R5 builtins (exercises GC rooting in clone paths).
+  (def test-gc-clone-loop ((i i64) (u8s u8-vec) (i32s i32-vec) (i64s i64-vec) (q1 i64-vec) (acc i64)) -> i64
+    (if (fx>= i 16)
+      acc
+      (let* ((a (u8-vec-png-unfilter-row 4 4 u8s 0 u8s 1024 u8s 2048 1024))
+             (b (i32-vec-vp8l-xform 0 i32s 0 i32s 0 512))
+             (c (i32-vec-jpeg-idct8x8 i32s 0 8 i64s 0))
+             (d (i64-vec-jpeg-fdct8x8 i64s 64 u8s 0 16 q1 0))
+             (e (u8-vec-vp8-lpf 0 u8s 256 32 16 1315841)))
+        (test-gc-clone-loop (fx+ i 1) u8s i32s i64s q1
+                            (fx+ acc (fx+ (fx+ (u8-vec-ref a 7) (i32-vec-ref b 3))
+                                          (fx+ (i32-vec-ref c 1) (fx+ (i64-vec-ref d 0) (u8-vec-ref e 256)))))))))
+)

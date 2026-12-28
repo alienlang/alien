@@ -1,0 +1,122 @@
+;;; tests/media/r5_simd/primitives_mods/lpf.aln -- Scalar VP8 loop filter and SIMD threshold and bounds checks.
+(module r5_simd.primitives_mods.lpf
+  (export test-lpf)
+  (import media_simd_helpers :as simd)
+  (import r5_simd.common :only (chk chk-err iabs clamp255 clamp-s8))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. u8-vec-vp8-lpf tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Exact RFC 6386 scalar reference for one VP8 normal edge line.
+  (def- ref-lpf-line ((is-mb bool) (pl !u8-vec) (p i64) (step i64) (thresh2 i64) (lim i64) (hev i64)) -> !u8-vec
+    (let* ((s2 (fxshl step 1)) (s3 (fx+ s2 step)) (s4 (fxshl step 2))
+           (p3 (u8-vec-ref pl (fx- p s4))) (p2 (u8-vec-ref pl (fx- p s3)))
+           (p1 (u8-vec-ref pl (fx- p s2))) (p0 (u8-vec-ref pl (fx- p step)))
+           (q0 (u8-vec-ref pl p)) (q1 (u8-vec-ref pl (fx+ p step)))
+           (q2 (u8-vec-ref pl (fx+ p s2))) (q3 (u8-vec-ref pl (fx+ p s3))))
+      (if (or (fx> (fx+ (fxshl (iabs (fx- p0 q0)) 2) (iabs (fx- p1 q1))) thresh2)
+              (fx> (iabs (fx- p1 p0)) lim) (fx> (iabs (fx- q1 q0)) lim)
+              (fx> (iabs (fx- p2 p1)) lim) (fx> (iabs (fx- q2 q1)) lim)
+              (fx> (iabs (fx- p3 p2)) lim) (fx> (iabs (fx- q3 q2)) lim))
+        pl
+        (let ((is-hev (or (fx> (iabs (fx- p1 p0)) hev) (fx> (iabs (fx- q1 q0)) hev))))
+          (cond
+            (is-hev
+             (let* ((a (clamp-s8 (fx+ (fx* 3 (fx- q0 p0)) (clamp-s8 (fx- p1 q1)))))
+                    (a1 (fxshr (clamp-s8 (fx+ a 4)) 3))
+                    (a2 (fxshr (clamp-s8 (fx+ a 3)) 3))
+                    ((pl1 !u8-vec) (u8-vec-set pl (fx- p step) (clamp255 (fx+ p0 a2)))))
+               (u8-vec-set pl1 p (clamp255 (fx- q0 a1)))))
+            (is-mb
+             (let* ((a (clamp-s8 (fx+ (fx* 3 (fx- q0 p0)) (clamp-s8 (fx- p1 q1)))))
+                    (a1 (fxshr (fx+ (fx* 27 a) 63) 7))
+                    (a2 (fxshr (fx+ (fx* 18 a) 63) 7))
+                    (a3 (fxshr (fx+ (fx* 9 a) 63) 7))
+                    ((pa !u8-vec) (u8-vec-set pl (fx- p s3) (clamp255 (fx+ p2 a3))))
+                    ((pb !u8-vec) (u8-vec-set pa (fx- p s2) (clamp255 (fx+ p1 a2))))
+                    ((pc !u8-vec) (u8-vec-set pb (fx- p step) (clamp255 (fx+ p0 a1))))
+                    ((pd !u8-vec) (u8-vec-set pc p (clamp255 (fx- q0 a1))))
+                    ((pe !u8-vec) (u8-vec-set pd (fx+ p step) (clamp255 (fx- q1 a2)))))
+               (u8-vec-set pe (fx+ p s2) (clamp255 (fx- q2 a3)))))
+            (t
+             (let* ((fw (clamp-s8 (fx* 3 (fx- q0 p0))))
+                    (a1 (fxshr (clamp-s8 (fx+ fw 4)) 3))
+                    (a2 (fxshr (clamp-s8 (fx+ fw 3)) 3))
+                    (a3 (fxshr (fx+ a1 1) 1))
+                    ((pa !u8-vec) (u8-vec-set pl (fx- p s2) (clamp255 (fx+ p1 a3))))
+                    ((pb !u8-vec) (u8-vec-set pa (fx- p step) (clamp255 (fx+ p0 a2))))
+                    ((pc !u8-vec) (u8-vec-set pb p (clamp255 (fx- q0 a1)))))
+               (u8-vec-set pc (fx+ p step) (clamp255 (fx- q1 a3))))))))))
+
+  ;; Scalar reference over count lines.
+  (def- ref-lpf-loop ((mode i64) (pl !u8-vec) (doff i64) (st i64) (cnt i64) (blh i64) (i i64)) -> u8-vec
+    (if (fx>= i cnt) pl
+      (let* ((is-mb (fx< mode 2))
+             (is-v (fx= (fxand mode 1) 1))
+             (tap (if is-v 1 st))
+             (lstep (if is-v st 1))
+             (blim (fxand (fxshr blh 16) 255))
+             (lim (fxand (fxshr blh 8) 255))
+             (hev (fxand blh 255)))
+        (ref-lpf-loop mode (ref-lpf-line is-mb pl (fx+ doff (fx* i lstep)) tap (fx+ (fxshl blim 1) 1) lim hev)
+                      doff st cnt blh (fx+ i 1)))))
+
+  ;; Test one (mode, count, blh) case against exact RFC 6386 scalar reference.
+  (def- test-lpf-case ((mode i64) (cnt i64) (blim i64) (lim i64) (hev i64) (seed i64)) -> str
+    (let* ((st 32)
+           (pl0 (simd/make-rand-u8 (fx* st 24) seed))
+           ;; Make values cluster around 120..145 so many lanes pass the filter!
+           (pl (clamp-lpf-buf pl0 (u8-vec-make (u8-vec-len pl0) 0) 0 (u8-vec-len pl0)))
+           (doff (fx+ (fx* 6 st) 8))
+           (blh (fxor (fxshl blim 16) (fxor (fxshl lim 8) hev)))
+           (out (u8-vec-vp8-lpf mode pl doff st cnt blh))
+           (exp (ref-lpf-loop mode (u8-vec-copy (u8-vec-make (u8-vec-len pl) 0) 0 pl 0 (u8-vec-len pl))
+                              doff st cnt blh 0)))
+      (chk (u8-vec-eq-range out 0 exp 0 (u8-vec-len pl))
+           (cat "lpf mismatch mode=" (str mode) " cnt=" (str cnt) " blim=" (str blim)))
+      (sha256 (simd/u8->str out))))
+
+  ;; Map random bytes into 110..155 so VP8 LPF exercises both filtered and non-filtered lanes.
+  (def- clamp-lpf-buf ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n) dst
+      (clamp-lpf-buf src (u8-vec-set dst i (fx+ 110 (fxmod (u8-vec-ref src i) 46))) (fx+ i 1) n)))
+
+  ;; Test 5: u8-vec-vp8-lpf (modes 0..3 x cnt {8,16}, 2E+1 vs 2E+2, double-failure, H/V row-local col bounds).
+  (def test-lpf () -> str (!try)
+    (let* ((h0 (test-lpf-case 0 16 40 20 1 101))
+           (h1 (test-lpf-case 1 16 40 20 1 102))
+           (h2 (test-lpf-case 2 16 40 20 1 103))
+           (h3 (test-lpf-case 3 16 40 20 1 104))
+           (h4 (test-lpf-case 0 8 193 63 2 105))
+           (h5 (test-lpf-case 1 8 193 63 2 106))
+           (h6 (test-lpf-case 2 8 20 15 0 107))
+           (h7 (test-lpf-case 3 8 20 15 0 108))
+           ;; Double-failure regression: p=[120,120,120,100], q=[104,124,124,124], blim=20, lim=10 -> MUST NOT filter!
+           ((df !u8-vec) (u8-vec-make 128 120))
+           ((df1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set df 3 100) 4 104) 5 124) 6 124))
+           (df2 (u8-vec-set df1 7 124))
+           (df-out (u8-vec-vp8-lpf 1 df2 4 16 8 (fxor (fxshl 20 16) (fxor (fxshl 10 8) 0))))
+           ;; Exact 2*blim+1 vs 2*blim+2 threshold test: blim=5 -> thresh2=11.
+           ;; |p0-q0|=2 (4*2=8), |p1-q1|=3 -> sum=11 <= 11 (MUST filter); |p1-q1|=4 -> sum=12 > 11 (MUST NOT filter).
+           (e1a (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 128 100) 2 100) 3 100) 4 102))
+           (e1b (u8-vec-set e1a 5 103))
+           (e1-out (u8-vec-vp8-lpf 1 e1b 4 16 8 (fxor (fxshl 5 16) (fxor (fxshl 10 8) 2))))
+           (e2b (u8-vec-set e1a 5 104))
+           (e2-out (u8-vec-vp8-lpf 1 e2b 4 16 8 (fxor (fxshl 5 16) (fxor (fxshl 10 8) 2))))
+           (ap (apply u8-vec-vp8-lpf (list 1 e1b 4 16 8 (fxor (fxshl 5 16) (fxor (fxshl 10 8) 2))))))
+      (chk (fx= (u8-vec-ref df-out 3) 100) "lpf double-failure modified p0!")
+      (chk (fx= (u8-vec-ref df-out 4) 104) "lpf double-failure modified q0!")
+      (chk (not (fx= (u8-vec-ref e1-out 3) 100)) "lpf 2E+1 should have filtered!")
+      (chk (fx= (u8-vec-ref e2-out 3) 100) "lpf 2E+2 must NOT filter!")
+      (chk (u8-vec-eq-range ap 0 e1-out 0 128) "lpf apply mismatch")
+      ;; Row-local column bounds: H with doff%stride > stride-count, V with col<4 or col>stride-4.
+      (chk-err (lambda () (u8-vec-vp8-lpf 0 (u8-vec-make 256 0) 70 16 16 0)) "lpf H col wrap")
+      (chk-err (lambda () (u8-vec-vp8-lpf 1 (u8-vec-make 256 0) 19 16 8 0)) "lpf V col<4")
+      (chk-err (lambda () (u8-vec-vp8-lpf 1 (u8-vec-make 256 0) 29 16 8 0)) "lpf V col>stride-4")
+      (chk-err (lambda () (u8-vec-vp8-lpf 0 (u8-vec-make 256 0) 64 16 12 0)) "lpf cnt=12")
+      (chk-err (lambda () (u8-vec-vp8-lpf 0 (u8-vec-make 256 0) 64 16 16 (fxshl 194 16))) "lpf blim=194")
+      (chk-err (lambda () (u8-vec-vp8-lpf 0 (u8-vec-make 256 0) 1152921504606846975 16 16 0)) "lpf 2^60-1")
+      (sha256 (cat h0 h1 h2 h3 h4 h5 h6 h7 (simd/u8->str e1-out) (simd/u8->str e2-out)))))
+
+)

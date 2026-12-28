@@ -1,0 +1,87 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/row_parity.aln -- Pixel parity for progressive rows, odd layouts, and restarts.
+(module jpeg_thumb.prog_rows_mods.row_parity
+  (export eob-over-rst test-prog-rows-exact test-prog-rows-odd)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-work-err check-err-sub rep-byte rep-str
+                                             jpg-seg bytes-of jpg-dqt16 jpg-dht jpg-dht-1 jpg-sof jpg-sos
+                                             jpg-dri))
+  (import jpeg_thumb.prog_rows_mods.frame_fixture :only (for-vals! make-rowfx run-cases!))
+  (import jpeg_thumb.prog_rows_mods.row_budget :only (row-need row-spent))
+  (import jpeg_thumb.prog_rows_mods.jpeg_fixture :only (row-jpeg row-scripts gray-script))
+
+  ;; Compares one progressive file with its baseline twin at 1/2, 1/4 and 1/8, with ample memory and with just enough for rows, and checks both limits.
+  (def- check-rows ((prog str) (base str) (tag str)) -> i64 (!io)
+    (for-vals! sc (2 4 8)
+      (let* ((big (img/image-default-limits)) (need (row-need prog sc)) (low (img/image-limits-i64 16384 16384 268435456 need))
+             (t1 (cat tag " s" (str sc))) (ref (unwrap-ok (jth/jpeg-decode-scaled base sc big) (cat t1 " baseline")))
+             (pr (unwrap-ok (jth/jpeg-decode-scaled-work prog sc low 100000000) (cat t1 " rows"))) (spent (fx- 100000000 (cdr pr))))
+        (check (img/image-equal? ref (car pr)) (cat t1 " rows == baseline"))
+        (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled prog sc big) t1)) (cat t1 " ample == baseline"))
+        (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled-lenient (sub prog 0 (fx- (len prog) 2)) sc low) t1)) (cat t1 " lenient == baseline"))
+        (check-err-sub (jth/jpeg-decode-scaled (sub prog 0 (fx- (len prog) 2)) sc low) "missing EOI" (cat t1 " no EOI"))
+        ;; At 1/8, or with a single MCU row, the whole-frame decoder can need less than rows do.
+        (if (or (fx= sc 8) (fx< (img/image-height ref) (fx/ 17 sc))) 0
+          (check-err-sub (jth/jpeg-decode-scaled prog sc (img/image-limits-i64 16384 16384 268435456 (fx- need 1))) "memory" (cat t1 " need-1")))
+        (check-work-err (jth/jpeg-decode-scaled-work prog sc low (fx- spent 1)) (cat t1 " spent-1"))))
+    0)
+
+  ;; Runs both scripts over one frame.
+  (def- check-row-frame ((w i64) (h i64) (h0 i64) (v0 i64) (nf i64) (dri i64) (dc i64)) -> i64 (!io)
+    (let* ((fx (make-rowfx w h h0 v0 nf dri dc)) (base (row-jpeg fx nil)) (tag (str (list w h h0 v0 nf dri dc))) (qs (row-scripts)))
+      (for-vals! i (0 1)
+        (check-rows (row-jpeg fx (if (fx= nf 1) (gray-script (nth i qs)) (nth i qs))) base (cat tag (if (fx= i 0) " A" " B")))))
+    0)
+
+  ;; Every progressive layout, odd sizes, restarts inside and at the end of MCU rows, and grayscale with padded sampling factors.
+  (def test-prog-rows-exact () -> i64 (!io)
+    (run-cases! check-row-frame
+      (65 41 2 2 3 0 60)
+      (65 41 2 2 3 5 60)
+      (33 50 1 1 3 0 60)
+      (33 50 1 1 3 7 60)
+      (49 20 2 1 3 4 60)
+      (17 49 1 2 3 3 60)
+      (70 17 4 1 3 1 60)
+      (43 37 1 1 1 0 60)
+      (43 37 2 2 1 6 60)
+      (1 1 2 2 3 0 60)))
+
+  ;; Builds a w x h gray file of four blocks whose first restart interval of k=1 is one end-of-band run (bits: '0' then the run's low bit) and whose second sets k=1.
+  (def eob-over-rst ((w i64) (h i64) (run-bits i64)) -> str
+    (cat (bytes-of '(255 216)) (jpg-dqt16) (jpg-dht-1 0) (jpg-dht 16 '(1 1) '(16 1)) (jpg-dri 2) (jpg-sof 194 w h '(1 1 17 0))
+         (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0 255 208 0)) (jpg-sos '(1 1 0 1 1 3)) (bytes-byte run-bits) (bytes-of '(255 208 183 255 217))))
+
+  ;; Missing refinement and AC scans, DC sums past 16 bits, and a stray restart that the framing check of dropped AC refuses.
+  (def test-prog-rows-odd () -> i64 (!io)
+    (let* ((big (img/image-default-limits)) (fx (make-rowfx 65 41 2 2 3 0 60)) (qa (nth 0 (row-scripts)))
+           (cut (row-jpeg fx (list (nth 0 qa) (nth 1 qa) (nth 2 qa)))) (wide (row-jpeg (make-rowfx 900 40 2 2 3 57 700) qa))
+           (f422 (make-rowfx 49 20 2 1 3 4 60)) (j422 (row-jpeg f422 qa)) (body (sub j422 0 (fx- (len j422) 2)))
+           (exact (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst 16 16 63) 2 big) "run of 2")) (over (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst 16 16 127) 2 big) "run of 3"))
+           (stray (cat body (bytes-of '(255 215 255 217)))))
+      (check (and (img/image-equal? exact over) (not (fx= (img/image-byte-at exact 32) (img/image-byte-at exact 35)))) "restart ends an end-of-band run that is too long")
+      ;; Whole-frame and row decoding must agree where no baseline twin exists.
+      (for-vals! sc (2 4)
+        (for-vals! j (cut wide)
+          (check (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled j sc big) "odd ample")
+                                   (unwrap-ok (jth/jpeg-decode-scaled j sc (img/image-limits-i64 16384 16384 268435456 (row-need j sc))) "odd rows"))
+                 (cat "odd rows == ample s" (str sc)))))
+      (for-vals! sc (2 8)
+        (check (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled j422 sc big) "422") (unwrap-ok (jth/jpeg-decode-scaled stray sc big) "stray RST"))
+               (cat "stray RST keeps the tolerant result s" (str sc))))
+      ;; The framing attempt charges through EOF, even for bytes beyond the EOI found by the retry.
+      (check (fx= (fx- (row-spent (cat stray (rep-byte 1000 0)) 8) (row-spent stray 8)) 1000) "failed dropped scan charges trailing bytes")
+      ;; A walk or attempt that gives up is charged. Each walk pays for the new DHT marker and its bytes.
+      ;; The initial geometry probe skips the table definitions, and each subsequent walk pays 2336 per table.
+      (let* ((more (jpg-seg 196 (rep-str (cat (bytes-byte 16) (cat (bytes-byte 1) (rep-byte 16 0))) 50 (strbuf-new 1000)))) (marker (fx+ (len more) (jpg/jpeg-marker-work))) (walk (fx+ (fx* 50 2336) marker))
+             (put (lambda ((j str)) -> str (cat (sub j 0 2) (cat more (sub j 2 (len j)))))))
+        (check (fx= (fx- (row-spent (funcall put j422) 8) (row-spent j422 8)) (fx+ marker walk)) "tables at 1/8, one walk")
+        (check (fx= (fx- (row-spent (funcall put stray) 8) (row-spent stray 8)) (fx+ marker (fx* 2 walk))) "tables at 1/8 after a stray RST, two walks")
+        (check (fx= (fx- (row-spent (funcall put wide) 4) (row-spent wide 4)) (fx+ marker walk)) "tables at 1/4 by rows")
+        ;; At 1/2 these DC values leave the range of the SIMD IDCT, so the whole-frame decoder gives up at the very end; without SIMD it does at the header.
+        (check (fx= (fx- (cdr (unwrap-ok (jth/jpeg-decode-scaled-work wide 2 big 536870912) "wide")) (cdr (unwrap-ok (jth/jpeg-decode-scaled-work (funcall put wide) 2 big 536870912) "wide with tables")))
+                    (fx+ marker (fx* 2 walk))) "tables at 1/2 after a whole-frame attempt")))
+    0)
+
+)

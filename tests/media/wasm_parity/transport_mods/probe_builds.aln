@@ -1,0 +1,40 @@
+;;; tests/media/wasm_parity/transport_mods/probe_builds.aln -- Native reference transcripts, digest lookup, and Wasm compilation.
+(module wasm_parity.transport_mods.probe_builds
+  (export run-native-probe build-wasm build-wasm-strict find-hex64)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Builds and runs the native x86-64 -O2 reference for one probe, returning its single transcript line or "".
+  (def run-native-probe ((alien str) (tmp str) (tag str) (src-path str)) -> str (!fs !fs-ro !exec)
+    (let* ((bin (sh/path-join tmp (cat "nat_" tag)))
+           (_ (sh/rm-rf bin))
+           (b (sh/exec-cmd (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" src-path "--bin" bin) "")))
+      (if (not (= (at b 0) 0))
+        ""
+        (let ((r (sh/exec-cmd (list bin "--call" "main") "")))
+          (if (= (at r 0) 0)
+            (let* ((out (at r 1))
+                   (nl (bytes-find-byte out 0 10)))
+              (s/trim (if (fx< nl 0) out (sub out 0 nl))))
+            "")))))
+
+  ;; Compiles an Alien source file to a Wasm32 object with common flags plus caller-supplied extra flags.
+  (def build-wasm ((alien str) (target str) (src str) (out str) (extra (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append (list alien "--target" target "--lib-dir" "lib")
+                         (append extra (list "--file" src "--out-obj" out)))
+                 ""))
+
+  ;; Compiles a strict-typed Wasm32 module with explicit linear-memory page and capability limits.
+  (def build-wasm-strict ((alien str) (target str) (pages str) (caps str) (src str) (out str)
+                           (extra (list str))) -> (tuple i64 str str) !exec
+    (build-wasm alien target src out
+                (append (list "--wasm-max-pages" pages "--strict-types" "--caps" caps) extra)))
+
+  ;; Returns the first trimmed 64-character hex digest line in xs, or "" if none is found.
+  (def find-hex64 ((xs (list str))) -> str
+    (cond
+      ((null xs) "")
+      ((= (len (s/trim (car xs))) 64) (s/trim (car xs)))
+      (t (find-hex64 (cdr xs)))))
+
+)

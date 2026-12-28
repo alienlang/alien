@@ -1,0 +1,103 @@
+;;; tests/media/r5_simd/primitives_mods/fdct.aln -- JPEG forward transform quantizer, workspace, and bounds checks.
+(module r5_simd.primitives_mods.fdct
+  (export test-fdct)
+  (import media_simd_helpers :as simd)
+  (import jpeg_fdct :as jfdct)
+  (import r5_simd.common :only (i64->str chk chk-err))
+  (import r5_simd.primitives_mods.fdct_reference :only (ref-fdct-scalar))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. i64-vec-jpeg-fdct8x8 tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build natural-order raw quantizer i64-vec (1..255) and matching qpack for lib/image_mods/jpeg_fdct.aln.
+  (def- fill-q-loop ((dst !i64-vec) (i i64) (seed i64)) -> i64-vec
+    (if (fx>= i 64) dst
+      (let ((q (fx+ 1 (fxmod (fxand (simd/rng-next (fx+ seed i)) 255) 255))))
+        (fill-q-loop (i64-vec-set dst i q) (fx+ i 1) (fx+ seed 7)))))
+
+  ;; Convert natural-order raw quantizers to zigzag qtab for jfdct/build-qpack.
+  (def- nat-q-to-zz ((qnat i64-vec) (zz i64-vec) (dst !i64-vec) (k i64)) -> i64-vec
+    (if (fx>= k 64) dst
+      (nat-q-to-zz qnat zz (i64-vec-set dst k (i64-vec-ref qnat (i64-vec-ref zz k))) (fx+ k 1))))
+
+  ;; Fill a 200-word sentinel workspace.
+  (def- fill-ws-sentinel ((ws !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) ws (fill-ws-sentinel (i64-vec-set ws i (fx+ 900000 i)) (fx+ i 1) n)))
+
+  ;; Verify every word of ws outside {0} U [coff, coff+64) is untouched, and [0] + [coff..coff+63] match ref.
+  (def- chk-ws-unchanged ((ws i64-vec) (orig i64-vec) (coff i64) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 0
+      (progn
+        (if (and (not (fx= i 0)) (or (fx< i coff) (fx>= i (fx+ coff 64))))
+          (chk (fx= (i64-vec-ref ws i) (i64-vec-ref orig i)) (cat "fdct ws clobbered at " (str i)))
+          0)
+        (chk-ws-unchanged ws orig coff (fx+ i 1) n))))
+
+  ;; Verify 24-bit reciprocal quantization exactness across all q in 1..255 by testing 4 blocks covering every q.
+  (def- fill-q-seq ((dst !i64-vec) (base i64) (i i64)) -> !i64-vec
+    (if (fx>= i 64) dst
+      (let ((q (fx+ base i)))
+        (fill-q-seq (i64-vec-set dst i (if (fx> q 255) 255 q)) base (fx+ i 1)))))
+
+  ;; Test 4: i64-vec-jpeg-fdct8x8 independent scalar parity, q=1..255 exactness, affine ws==quant overlap, bounds, apply.
+  (def test-fdct () -> str (!try)
+    (let* ((zz (jfdct/zz-to-nat-vec))
+           (src (simd/make-rand-u8 256 88))
+           (qnat (fill-q-loop (i64-vec-make 64 1) 0 13))
+           (ws0 (fill-ws-sentinel (i64-vec-make 200 0) 0 200))
+           (out (i64-vec-jpeg-fdct8x8 ws0 64 src 5 16 qnat 0))
+           (ws-ref (ref-fdct-scalar src 5 16 qnat zz))
+           ;; Sweep all q in 1..255 across 4 blocks vs independent true-division scalar reference!
+           (qa (fill-q-seq (i64-vec-make 64 1) 1 0))
+           (qb (fill-q-seq (i64-vec-make 64 1) 65 0))
+           (qc (fill-q-seq (i64-vec-make 64 1) 129 0))
+           (qd (fill-q-seq (i64-vec-make 64 1) 193 0))
+           (oa (i64-vec-jpeg-fdct8x8 ws0 64 src 0 16 qa 0))
+           (ob (i64-vec-jpeg-fdct8x8 ws0 64 src 1 16 qb 0))
+           (oc (i64-vec-jpeg-fdct8x8 ws0 64 src 2 16 qc 0))
+           (od (i64-vec-jpeg-fdct8x8 ws0 64 src 3 16 qd 0))
+           ;; Affine uniquely-owned !i64-vec ws == quant overlap (qoff overlaps coff=64)!
+           ((aff-wq !i64-vec) (fill-q-seq (i64-vec-make 160 1) 1 0))
+           (aff-wq-out (i64-vec-jpeg-fdct8x8 aff-wq 32 src 0 16 aff-wq 0))
+           (aff-wq-ref (ref-fdct-scalar src 0 16 qa zz))
+           ;; Extremes + flat block (last-nz == 0) + apply.
+           (q1 (i64-vec-make 64 1))
+           (q255 (i64-vec-make 64 255))
+           (flat (u8-vec-make 128 128))
+           (out-flat (i64-vec-jpeg-fdct8x8 ws0 64 flat 0 8 q1 0))
+           (out-q255 (i64-vec-jpeg-fdct8x8 ws0 64 src 0 8 q255 0))
+           (ap (apply i64-vec-jpeg-fdct8x8 (list ws0 64 src 5 16 qnat 0))))
+      (chk (fx= (i64-vec-ref ws0 0) 900000) "fdct shared ws mutated!")
+      (chk-ws-unchanged out ws0 64 0 200)
+      (chk (fx= (i64-vec-ref out 0) (i64-vec-ref ws-ref 0)) "fdct last-nz mismatch")
+      (chk (fx= (i64-vec-ref out-flat 0) 0) "fdct flat last-nz != 0")
+      (chk-fdct-slice out ws-ref 64 0)
+      (chk-fdct-slice oa (ref-fdct-scalar src 0 16 qa zz) 64 0)
+      (chk-fdct-slice ob (ref-fdct-scalar src 1 16 qb zz) 64 0)
+      (chk-fdct-slice oc (ref-fdct-scalar src 2 16 qc zz) 64 0)
+      (chk-fdct-slice od (ref-fdct-scalar src 3 16 qd zz) 64 0)
+      (chk (fx= (i64-vec-ref aff-wq-out 0) (i64-vec-ref aff-wq-ref 0)) "fdct affine ws==quant last-nz mismatch")
+      (chk-fdct-slice aff-wq-out aff-wq-ref 32 0)
+      (chk (equal (i64->str ap) (i64->str out)) "fdct apply mismatch")
+      ;; map-as-i64-vec rejection for BOTH ws and quant!
+      (chk-err (lambda () (apply i64-vec-jpeg-fdct8x8 (list (make-map) 64 src 0 8 q1 0))) "fdct map ws")
+      (chk-err (lambda () (apply i64-vec-jpeg-fdct8x8 (list ws0 64 src 0 8 (make-map) 0))) "fdct map quant")
+      (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 0 src 0 8 q1 0)) "fdct coff=0")
+      (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 64 src 0 8 (i64-vec-set (i64-vec-make 64 1) 7 0) 0)) "fdct q=0")
+      (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 64 src 0 8 (i64-vec-set (i64-vec-make 64 1) 7 256) 0)) "fdct q=256")
+      (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 64 src 0 8 (i64-vec-set (i64-vec-make 64 1) 7 4294967297) 0)) "fdct q=2^32+1")
+      (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 64 src 0 8 (i64-vec-set (i64-vec-make 64 1) 7 -1152921504606846976) 0)) "fdct q=-2^60")
+      (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 64 src 0 7 q1 0)) "fdct stride<8")
+      (chk-err (lambda () (i64-vec-jpeg-fdct8x8 ws0 1152921504606846975 src 0 8 q1 0)) "fdct 2^60-1")
+      (sha256 (cat (i64->str out) (i64->str oa) (i64->str ob) (i64->str oc) (i64->str od)
+                   (i64->str aff-wq-out) (i64->str out-flat) (i64->str out-q255)))))
+
+  ;; Verify out[coff..coff+63] == ws-ref[64..127].
+  (def- chk-fdct-slice ((out i64-vec) (ws-ref i64-vec) (coff i64) (k i64)) -> i64
+    (if (fx>= k 64) 0
+      (progn
+        (chk (fx= (i64-vec-ref out (fx+ coff k)) (i64-vec-ref ws-ref (fx+ 64 k))) (cat "fdct coeff mismatch k=" (str k)))
+        (chk-fdct-slice out ws-ref coff (fx+ k 1)))))
+
+)

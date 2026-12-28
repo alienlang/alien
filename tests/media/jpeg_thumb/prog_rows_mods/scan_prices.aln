@@ -1,0 +1,94 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/scan_prices.aln -- Progressive scan work prices, marker search, and empty AC fixtures.
+(module jpeg_thumb.prog_rows_mods.scan_prices
+  (export empty-ac-scans test-prog-rows-prices test-prog-scan-stop)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_scan :as jscan)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-work-err check-err-sub rep-byte bytes-of
+                                             jpg-sof jpg-sos jpg-std-hdr))
+  (import jpeg_thumb.prog_rows_mods.row_budget :only (row-spent row-need))
+  (import jpeg_thumb.prog_rows_mods.frame_fixture :only (run-cases! cdiv for-vals!))
+
+  ;; Emits one AC first pass and al refinements for each k in lo..hi, all empty blocks.
+  (def empty-ac-scans ((lo i64) (hi i64) (al i64)) -> str
+    (if (fx> lo hi) ""
+      (cat (jpg-sos (list 1 1 0 lo lo (if (fx= al 3) 3 (fx+ (fxshl (fx+ al 1) 4) al)))) (bytes-of '(0))
+           (if (fx> al 0) (empty-ac-scans lo hi (fx- al 1)) (empty-ac-scans (fx+ lo 1) hi 3)))))
+
+  ;; The price of a scan: 128 per MCU row, a price per block that depends on the kind of scan and its band, and a price per entropy byte.
+  (def test-prog-rows-prices () -> i64 (!io)
+    (let* ((head (cat (jpg-std-hdr t) (jpg-sof 194 64 40 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 1)) (rep-byte 5 0))) (eoi (bytes-of '(255 217)))
+           (first (cat (jpg-sos '(1 1 0 1 63 1)) (rep-byte 5 0))) (base (row-spent (cat head eoi) 2)) (with-ac (row-spent (cat head (cat first eoi)) 2))
+           (rows (fx* 5 128)) (sos (fx+ 10 (jpg/jpeg-marker-work))))
+      ;; 40 blocks in 5 rows. One zero byte codes 8 empty blocks, and bytes after the last block cost the same as the ones before it.
+      (check (fx= (fx- with-ac base) (fx+ (fx+ rows sos) (fx+ (fx* 40 4) (fx* 5 40)))) "price of a first AC scan")
+      (check (fx= (fx- (row-spent (cat head (cat first (cat (jpg-sos '(1 1 0 1 63 16)) (cat (rep-byte 5 0) eoi)))) 2) with-ac)
+                  (fx+ (fx+ rows sos) (fx+ (fx* 40 54) (fx* 5 32)))) "price of a refinement scan")
+      (check (fx= (fx- (row-spent (cat head (cat first (cat (jpg-sos '(1 1 0 1 63 16)) (cat (rep-byte 905 0) eoi)))) 2) with-ac)
+                  (fx+ (fx+ rows sos) (fx+ (fx* 40 54) (fx* 905 32)))) "price of refinement bytes")
+      (check (fx= (fx- (row-spent (cat head (cat first (cat (jpg-sos '(1 1 0 1 63 16)) (cat (rep-byte 5 0) (cat (bytes-of '(255 208)) (cat (rep-byte 898 0) eoi)))))) 2)
+                       with-ac)
+                  (fx+ (fx+ rows sos) (fx+ (fx* 40 54) (fx* 905 32)))) "bytes after a stray restart marker cost the same")
+      (check (fx= (fx- (row-spent (cat head (cat (jpg-sos '(1 1 0 0 0 16)) (cat (rep-byte 5 0) eoi))) 2) base)
+                  (fx+ (fx+ rows sos) (fx+ (fx* 40 8) (fx* 5 8)))) "price of a DC scan")
+      ;; At 1/8 a clean end is enough for a scan that no pixel uses. Without EOI the AC must decode, and one byte is too short for 40 blocks.
+      (let* ((last (cat (jpg-sos '(1 1 0 0 0 16)) (rep-byte 5 0))) (j (cat head (cat (jpg-sos '(1 1 0 1 63 0)) (cat (rep-byte 1 0) last)))) (big (img/image-default-limits)))
+        (unwrap-ok (jth/jpeg-decode-scaled-lenient (cat j eoi) 8 big) "short dropped scan")
+        (check-err-sub (jth/jpeg-decode-scaled-lenient (cat j (bytes-of '(255 66))) 8 big) "truncated" "short dropped scan without EOI")
+        (unwrap-ok (jth/jpeg-decode-scaled-lenient (cat head (cat (jpg-sos '(1 1 0 1 63 0)) (cat (rep-byte 5 0) (cat last (bytes-of '(255 66)))))) 8 big) "full dropped scan without EOI"))
+      ;; At 1/8 the AC of this layout is dropped: only its bytes count, and a block renders for 8 instead of 64.
+      (check (fx= (fx- (row-spent (cat head (cat first eoi)) 8) (row-spent (cat head eoi) 8)) (fx+ sos 5)) "price of a dropped scan")
+      (check (fx= (fx- base (row-spent (cat head eoi) 8)) (fx+ (fx* 40 56) (fx- (fx* 32 20) (fx* 8 5)))) "price of rendering")
+      ;; Rows and blocks are priced before the bytes are counted, so little work says so even where the scan is too short. Rendering takes 3200 of base.
+      (let ((short (cat head (cat (jpg-sos '(1 1 0 1 63 1)) (cat (rep-byte 1 0) eoi)))))
+        (check-err-sub (jpg/jpeg-index-prog short 16384 16384 1000000 536870912 5) "truncated entropy-coded scan" "index rejects short scan")
+        (check-err-sub (jth/jpeg-decode-scaled short 2 (img/image-default-limits)) "truncated" "short scan")
+        (check-work-err (jth/jpeg-decode-scaled-work short 2 (img/image-limits-i64 16384 16384 268435456 (row-need short 2)) (fx- base 3000)) "short scan with little work")))
+    ;; Chroma AC at 1/8 is read only where luma has twice the lines in both directions.
+    (run-cases! check-chroma-price (2 1 nil) (1 2 nil) (4 1 nil) (1 1 nil) (2 2 t))
+    0)
+
+  ;; Price of one empty chroma AC scan at 1/8, with 8 entropy bytes or full kept-scan work beside the SOS.
+  (def- check-chroma-price ((h0 i64) (v0 i64) (kept bool)) -> i64 (!io)
+    (let* ((head (cat (jpg-std-hdr t) (jpg-sof 194 64 32 (list 3 1 (fx+ (fxshl h0 4) v0) 0 2 17 0 3 17 0)) (jpg-sos '(3 1 0 2 0 3 0 0 0 0)) (rep-byte 16 0)))
+           (eoi (bytes-of '(255 217))) (rows (cdiv 32 (fxshl v0 3))) (blks (fx* rows (cdiv 64 (fxshl h0 3)))))
+      (check (fx= (fx- (row-spent (cat head (cat (jpg-sos '(1 2 0 1 63 0)) (cat (rep-byte 8 0) eoi))) 8) (row-spent (cat head eoi) 8))
+                  (fx+ (fx+ 10 (jpg/jpeg-marker-work)) (if kept (fx+ (fx* 128 rows) (fx+ (fx* blks 4) (fx* 8 40))) 8)))
+             (cat "price of chroma AC at 1/8 " (str (list h0 v0))))))
+
+  ;; Marker search from offset 0 with lim, the last offset that the work pays for, and rw fill bytes.
+  (def- check-stop ((d (list i64)) (lim i64) (rw i64) (want i64)) -> i64 (!io)
+    (let ((s (bytes-of d)))
+      (check (fx= (jscan/scan-stop s 0 (len s) lim rw) want) (cat "scan stop " (str (list d lim rw want))))))
+
+  ;; The end of a scan is found past stuffing, fill bytes, TEM and restart markers, and never past what the work pays for.
+  (def test-prog-scan-stop () -> i64 (!io)
+    ;; Table segments after the image: an empty DQT or DHT is fine, an empty DRI is not.
+    (for-vals! mk (219 196)
+      (check (match (jpg/jpeg-check-table-seg mk "" 0 0 7) ((res/Ok rw) (fx= rw 7)) ((res/Err _) nil)) (cat "empty table segment " (str mk))))
+    (check-err-sub (jpg/jpeg-check-table-seg 221 "" 0 0 7) "DRI" "empty DRI")
+    (run-cases! check-stop
+      ('(1 2 3 255 217) 99 99 3)
+      ('(1 2 3 255 217) 3 99 3)
+      ('(1 2 3 255 217) 2 99 -3)
+      ('(1 255 0 2 255 218) 99 99 4)
+      ('(1 255 1 2 255 218) 99 99 4)
+      ('(1 255 208 2 255 215 255 196) 99 99 6)
+      ('(1 255 208 2 255 215 255 196) 5 99 -3)
+      ('(1 255 255 255 217) 99 99 1)
+      ('(1 255 255 255 217) 99 4 1)
+      ('(1 255 255 255 217) 99 3 -3)
+      ('(1 2 3) 99 99 3)
+      ('(1 2 255) 99 99 3)
+      ('(1 2 3 4) 2 99 -3)
+      ('(1 2 3 4) 3 99 -3)
+      ('(255 255 255 255) 1 99 -3))
+    (let ((j (cat (jpg-std-hdr t) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-byte 0)
+                  (jpg-sos '(1 1 0 1 63 0)) (rep-byte 2000 255))))
+      (check-work-err (jpg/jpeg-index-prog j 16384 16384 1000000 8000 7) "index runs out of work in fill bytes at EOF")
+      (check-work-err (jth/jpeg-decode-scaled-work j 2 (img/image-default-limits) 15000) "strict thumbnail runs out of work in fill bytes at EOF"))
+    0)
+
+)

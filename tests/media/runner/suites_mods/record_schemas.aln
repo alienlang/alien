@@ -1,0 +1,115 @@
+;;; tests/media/runner/suites_mods/record_schemas.aln -- Terminal-record schemas and mutant manifest validation.
+(module runner.suites_mods.record_schemas
+  (export schema-bad comma-fields)
+  (import runner.support :only (words hex64? lines-of))
+  (import runner.suites_mods.record_fields :only (field uint? uval))
+
+  ;; True when the words after the marker are exactly the keys of ks, in order, each as key=value.
+  (def- keys-exact? ((ws (list str)) (ks (list str))) -> bool
+    (cond ((and (null ws) (null ks)) t)
+          ((or (null ws) (null ks)) nil)
+          ((string-eq-at (car ws) 0 (cat (car ks) "=")) (keys-exact? (cdr ws) (cdr ks)))
+          (t nil)))
+
+  ;; Rows of kind ("png" or "webp") in the golden manifest text.
+  (def- manifest-rows ((ls (list str)) (kind str) (n i64)) -> i64
+    (cond ((null ls) n) ((string-eq-at (car ls) 0 (cat kind " ")) (manifest-rows (cdr ls) kind (fx+ n 1))) (t (manifest-rows (cdr ls) kind n))))
+
+  ;; "" when a mutant record's values are consistent (n for the tier, the suite's seed, ok + err = n, the deterministic
+  ;; Huffman-limit cases as parsed,rejected,total with total = 4 per limit vector of the golden manifest and at least one
+  ;; of each kind, a SHA-256 transcript), else a reason.
+  (def- mutant-bad ((rec str) (seed str) (n i64) (limits i64)) -> str
+    (let* ((ok (field rec "ok")) (er (field rec "err")) (hf (comma-fields (field rec "huffman") 0 0 nil)))
+      (cond ((not (equal (field rec "n") (str n))) (cat "n is not " (str n)))
+            ((not (equal (field rec "seed") seed)) (cat "seed is not " seed))
+            ((not (and (uint? ok) (uint? er) (fx= (fx+ (uval ok 0 0) (uval er 0 0)) n))) "ok + err differs from n")
+            ((not (and (fx= (length hf) 3) (uint? (nth 0 hf)) (uint? (nth 1 hf)) (uint? (nth 2 hf)))) "malformed huffman field")
+            ((not (and (fx> (uval (nth 0 hf) 0 0) 0) (fx> (uval (nth 1 hf) 0 0) 0)
+                       (fx= (fx+ (uval (nth 0 hf) 0 0) (uval (nth 1 hf) 0 0)) (uval (nth 2 hf) 0 0)) (fx= (uval (nth 2 hf) 0 0) (fx* 4 limits))))
+             (cat "the Huffman-limit cases are not " (str (fx* 4 limits)) " with both valid and rejected outcomes"))
+            ((not (hex64? (field rec "transcript"))) "malformed transcript")
+            ((not (hex64? (field rec "set"))) "malformed mutant-set digest")
+            ((not (hex64? (field rec "outcomes"))) "malformed mutant-outcome digest")
+            (t ""))))
+
+  ;; The comma-separated fields of s from i.
+  (def comma-fields ((s str) (start i64) (i i64) (acc (list str))) -> (list str)
+    (cond ((fx>= i (len s)) (reverse (cons (sub s start i) acc)))
+          ((fx= (byte s i) 44) (comma-fields s (fx+ i 1) (fx+ i 1) (cons (sub s start i) acc)))
+          (t (comma-fields s start (fx+ i 1) acc))))
+
+  ;; Rows of the golden manifest whose text contains x (the Huffman-limit vectors carry deflate= or cache_at= labels).
+  (def- rows-with ((ls (list str)) (kind str) (x str) (n i64)) -> i64
+    (cond ((null ls) n)
+          ((and (string-eq-at (car ls) 0 (cat kind " ")) (fx>= (string-find (car ls) x 0) 0)) (rows-with (cdr ls) kind x (fx+ n 1)))
+          (t (rows-with (cdr ls) kind x n))))
+
+  ;; "" when a JPEG mutant record's values are consistent (n for the tier, seed, ok + err = n, both > 0, and 64-hex digests).
+  (def- jpeg-mutant-bad ((rec str) (seed str) (n i64)) -> str
+    (let ((ok (field rec "ok")) (er (field rec "err")))
+      (cond ((not (equal (field rec "n") (str n))) (cat "n is not " (str n)))
+            ((not (equal (field rec "seed") seed)) (cat "seed is not " seed))
+            ((not (and (uint? ok) (uint? er) (fx> (uval ok 0 0) 0) (fx> (uval er 0 0) 0)
+                       (fx= (fx+ (uval ok 0 0) (uval er 0 0)) n))) "ok + err differs from n or is degenerate")
+            ((not (hex64? (field rec "transcript"))) "malformed transcript")
+            ((not (hex64? (field rec "set"))) "malformed mutant-set digest")
+            ((not (hex64? (field rec "outcomes"))) "malformed mutant-outcome digest")
+            (t ""))))
+
+  ;; "" when rec is exactly the marker followed by its schema's fields with valid values for this tier, else a reason.
+  ;; golden is the golden manifest text (expected row counts).
+  (def schema-bad ((rec str) (marker str) (full bool) (golden str)) -> str
+    (let ((ws (words rec 0 nil)) (gl (lines-of golden)))
+      (cond
+        ((or (null ws) (not (equal (car ws) marker))) (cat "no " marker " record"))
+        ((fx>= (string-find rec "FAIL" 0) 0) "the record contains FAIL")
+        ((equal marker "MEDIA_GOLDEN_OK")
+         (cond ((not (keys-exact? (cdr ws) (list "png" "webp"))) "fields are not exactly png= webp=")
+               ((not (and (equal (field rec "png") (str (manifest-rows gl "png" 0))) (equal (field rec "webp") (str (manifest-rows gl "webp" 0)))))
+                "counts differ from the golden manifest")
+               (t "")))
+        ((equal marker "MEDIA_CHARTS_OK")
+         (if (and (fx= (length ws) 6) (uint? (nth 1 ws)) (equal (nth 2 ws) "generated")) "" "malformed chart record"))
+        ((or (equal marker "MEDIA_W5_CAMERA_OK") (equal marker "MEDIA_W5_ADMISSION_OK")
+             (equal marker "MEDIA_JPEG_ENC_OK") (equal marker "MEDIA_EXIF_OK")
+             (equal marker "MEDIA_WEBP_VP8_ENC_OK") (equal marker "MEDIA_WEBP_ANIM_ENC_OK")
+             (equal marker "MEDIA_META_OK") (equal marker "MEDIA_TILE_OK") (equal marker "MEDIA_PNG_ROWS_OK")
+             (equal marker "MEDIA_WEBP_ROWS_OK")
+             (equal marker "MEDIA_JPEG_THUMB_OK") (equal marker "MEDIA_JPEG_PROG_ROWS_OK")
+             (equal marker "MEDIA_GIF_BMP_HARDENING_OK")
+             (equal marker "MEDIA_WEBP_META_HARDENING_OK") (equal marker "MEDIA_SDK_CONTRACT_OK"))
+         (if (fx= (length ws) 1) "" (cat "malformed " marker " record")))
+        ((equal marker "MEDIA_PHOTO_THUMBNAIL_OK")
+         (if (and (keys-exact? (cdr ws) (list "works" "total"))
+                  (equal (field rec "works") "38") (equal (field rec "total") "38"))
+           ""
+           "expected MEDIA_PHOTO_THUMBNAIL_OK works=38 total=38"))
+        ((equal marker "MEDIA_WEBP_VP8_OK")
+         (if (and (keys-exact? (cdr ws) (list "n" "transcript"))
+                  (equal (field rec "n") (str (if full 100000 2000)))
+                  (hex64? (field rec "transcript")))
+           ""
+           "malformed MEDIA_WEBP_VP8_OK record"))
+        ((equal marker "MEDIA_R4_SIMD_OK")
+         (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R4_SIMD_OK record"))
+        ((equal marker "MEDIA_R5_SIMD_OK")
+         (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R5_SIMD_OK record"))
+        ((equal marker "MEDIA_R5_M1I_JDEC_OK")
+         (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R5_M1I_JDEC_OK record"))
+        ((equal marker "MEDIA_R5_POOL_CAP_OK")
+         (if (keys-exact? (cdr ws) (list "threads" "sum" "fut")) "" "fields are not exactly threads= sum= fut="))
+        ((equal marker "MEDIA_ORACLES_OK")
+         (if (and (keys-exact? (cdr ws) (list "groups" "fault_tests" "telemetry")) (equal (field rec "groups") "8")
+                  (equal (field rec "fault_tests") "14") (uint? (field rec "telemetry")) (fx> (uval (field rec "telemetry") 0 0) 0))
+           ""
+           "malformed oracle record"))
+        ((equal marker "MEDIA_JPEG_MUTANTS_OK")
+         (if (not (keys-exact? (cdr ws) (list "n" "seed" "ok" "err" "transcript" "set" "outcomes")))
+           "fields are not exactly n= seed= ok= err= transcript= set= outcomes="
+           (jpeg-mutant-bad rec "20261210" (if full 100000 2000))))
+        ((not (keys-exact? (cdr ws) (list "n" "seed" "ok" "err" "huffman" "transcript" "set" "outcomes")))
+         "fields are not exactly n= seed= ok= err= huffman= transcript= set= outcomes=")
+        ((equal marker "MEDIA_PNG_MUTANTS_OK") (mutant-bad rec "20261208" (if full 100000 2000) (rows-with gl "png" " deflate=" 0)))
+        (t (mutant-bad rec "20261209" (if full 100000 2000) (rows-with gl "webp" " cache_at=" 0))))))
+
+)

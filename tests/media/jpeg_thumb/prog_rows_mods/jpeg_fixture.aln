@@ -1,0 +1,50 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/jpeg_fixture.aln -- Baseline and progressive JPEG fixture assembly and scan scripts.
+(module jpeg_thumb.prog_rows_mods.jpeg_fixture
+  (export row-jpeg row-scripts gray-script row-jpeg-tabs)
+  (import jpeg_thumb.jpeg_seg_helpers :only (bytes-of jpg-dqt16 jpg-dht jpg-sof jpg-dri))
+  (import jpeg_thumb.prog_rows_mods.frame_fixture :only (RowFx rowfx-h0 rowfx-v0 rowfx-nf rowfx-w rowfx-h
+                                                         rowfx-dri))
+  (import jpeg_thumb.prog_rows_mods.entropy :only (row-scan make-rowscan))
+
+  ;; Numbers lo..hi-1.
+  (def- upto ((lo i64) (hi i64)) -> (list i64) (if (fx>= lo hi) nil (cons lo (upto (fx+ lo 1) hi))))
+
+  ;; AC symbols in the order of their 8-bit codes.
+  (def- ac-syms ((rs (list i64))) -> (list i64)
+    (if (null rs) nil (cons (fx+ (fxshl (fx/ (car rs) 12) 4) (fxmod (car rs) 12)) (ac-syms (cdr rs)))))
+
+  ;; The Huffman tables of every file here: all DC sizes and all AC symbols with 8-bit codes.
+  (def- row-tables () -> str
+    (cat (jpg-dht 0 '(0 0 0 0 0 0 0 12) (upto 0 12)) (jpg-dht 16 '(0 0 0 0 0 0 0 192) (ac-syms (upto 0 192)))))
+
+  ;; Concatenates the scans of a script given as ((components...) ss se ah al) rows; fresh repeats the tables before each.
+  (def- row-scans ((fx RowFx) (q (list (tuple (list i64) i64 i64 i64 i64))) (fresh bool)) -> str
+    (if (null q) ""
+      (let ((r (car q)))
+        (cat (if fresh (row-tables) "") (row-scan fx (make-rowscan (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) (vec-ref r 3) (vec-ref r 4) nil)) (row-scans fx (cdr q) fresh)))))
+
+  ;; Encodes the frame as a progressive file with the given script, or as an equal baseline file when the script is empty.
+  (def row-jpeg ((fx RowFx) (q (list (tuple (list i64) i64 i64 i64 i64)))) -> str (row-jpeg-tabs fx q nil))
+
+  ;; The same with the tables sent again before each scan when fresh.
+  (def row-jpeg-tabs ((fx RowFx) (q (list (tuple (list i64) i64 i64 i64 i64))) (fresh bool)) -> str
+    (let ((hv (fx+ (fxshl (rowfx-h0 fx) 4) (rowfx-v0 fx))) (nf (rowfx-nf fx)))
+      (cat (bytes-of '(255 216)) (jpg-dqt16) (row-tables)
+           (jpg-sof (if (null q) 192 194) (rowfx-w fx) (rowfx-h fx) (if (fx= nf 1) (list 1 1 hv 0) (list 3 1 hv 0 2 17 0 3 17 0)))
+           (if (fx> (rowfx-dri fx) 0) (jpg-dri (rowfx-dri fx)) "")
+           (if (null q) (row-scan fx (make-rowscan (upto 0 nf) 0 0 0 0 t)) (row-scans fx q fresh)) (bytes-of '(255 217)))))
+
+  ;; Scripts for three components: interleaved DC in two passes with split AC bands three passes deep, then lone DC scans with AC before chroma DC.
+  (def row-scripts () -> (list (list (tuple (list i64) i64 i64 i64 i64)))
+    (list (list (vec '(0 1 2) 0 0 0 1) (vec '(0) 1 5 0 2) (vec '(2) 1 63 0 1) (vec '(1) 1 63 0 1) (vec '(0) 6 63 0 2) (vec '(0) 1 63 2 1)
+                (vec '(0 1 2) 0 0 1 0) (vec '(2) 1 63 1 0) (vec '(1) 1 63 1 0) (vec '(0) 1 63 1 0))
+          (list (vec '(0) 0 0 0 0) (vec '(0) 1 1 0 0) (vec '(0) 2 40 0 0) (vec '(1 2) 0 0 0 2) (vec '(1) 1 63 0 3) (vec '(0) 41 63 0 0) (vec '(1) 1 63 3 2)
+                (vec '(2) 1 20 0 0) (vec '(1 2) 0 0 2 1) (vec '(1) 1 63 2 1) (vec '(2) 0 0 1 0) (vec '(1) 0 0 1 0) (vec '(1) 1 63 1 0) (vec '(2) 21 63 0 0))))
+
+  ;; Keeps the scans of component 0 for a grayscale file.
+  (def gray-script ((q (list (tuple (list i64) i64 i64 i64 i64)))) -> (list (tuple (list i64) i64 i64 i64 i64))
+    (cond ((null q) nil)
+          ((fx= (car (vec-ref (car q) 0)) 0) (cons (vec '(0) (vec-ref (car q) 1) (vec-ref (car q) 2) (vec-ref (car q) 3) (vec-ref (car q) 4)) (gray-script (cdr q))))
+          (t (gray-script (cdr q)))))
+
+)
