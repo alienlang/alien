@@ -294,8 +294,9 @@
 ;; than max-samples is refused before allocation; negative TsdbLimits fail closed without raising.
 (def- bomb? () -> bool !io
   (let* ((zeros (th/rep-str (bytes-u64 0) 32768 (strbuf-new 262144))) (ok (chunk-of 1048576 7 0 (sub zeros 0 262144)))
+         (over (chunk-of 1048577 7 0 zeros))
          (t0 (sys-time-ns)) (r1 (match (g/gorilla-decode ok (lim)) ((r/Ok sm) (fx= (i64-vec-len (g/samples-ts sm)) 1048576)) (_ nil)))
-         (t1 (sys-time-ns)) (r2 (chunk-err-has? (chunk-of 1048577 7 0 zeros) "exceeds limit")) (t2 (sys-time-ns))
+         (t1 (sys-time-ns)) (r2 (chunk-err-has? over "exceeds limit")) (t2 (sys-time-ns))
          (neg-lim (g/make-tsdblimits -1 -1 -1 -1 -1 -1 -1))
          (neg-ok (and (not (g/limits-raw-ok? neg-lim))
                       (r/err-p (g/gorilla-decode ok neg-lim))
