@@ -1,0 +1,45 @@
+;;; tests/stdlib/media/dsp/parallel_mods/par_scale_reference.aln -- Bitwise equality and independent YIN and DCT-II references.
+
+(module dsp.parallel_mods.par_scale_reference
+  (export dsp-bits-eq? check-yin-frames dct2-ref-coeff check-dct-all-rows)
+  (import ml.math_pure :as mp)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp.fixtures :only (near? okf))
+
+  ;; Checks exact bit-for-bit equality of two f64-vecs via f64->bits.
+  (def dsp-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((u64= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))
+       (dsp-bits-eq? a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; Verifies every YIN track frame matches independent single-frame dsp-yin-pitch bit-for-bit.
+  (def check-yin-frames ((x f64-vec) (tr f64-vec) (f i64) (nf i64) (frame i64) (hop i64) (sr f64)) -> bool
+    (if (fx>= f nf) t
+      (let* ((sl (dc/dsp-copy-range x (fx* f hop) frame))
+             (ref (okf (dsp/dsp-yin-pitch sl sr 60.0 2000.0 0.1) "yin ref")))
+        (and (assert! (u64= (f64->bits (f64-vec-ref tr f)) (f64->bits ref)) (cat "yin frame bit-exact " (str f)))
+             (check-yin-frames x tr (fx+ f 1) nf frame hop sr)))))
+
+  ;; Independent mathematical orthonormal DCT-II formula for coefficient k of row starting at roff (length n).
+  (def dct2-ref-coeff ((d f64-vec) (roff i64) (k i64) (n i64) (i i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      (f64* (f64sqrt (f64/ (if (fx= k 0) 1.0 2.0) (f64 n))) acc)
+      (let ((ang (f64/ (f64* (dc/dsp-pi) (f64 (fx* k (fx+ (fx* 2 i) 1)))) (f64 (fx* 2 n)))))
+        (dct2-ref-coeff d roff k n (fx+ i 1)
+          (f64+ acc (f64* (f64-vec-ref d (fx+ roff i)) (if (fx= k 0) 1.0 (mp/cos ang))))))))
+
+  ;; Checks every row r in [0, rows) of dctp against independent mathematical DCT-II formula at 5 columns (covers all 16 strips).
+  (def check-dct-all-rows ((dm-d f64-vec) (dp-d f64-vec) (r i64) (rows i64) (n i64) (n-out i64)) -> bool
+    (if (fx>= r rows) t
+      (let ((roff (fx* r n)) (doff (fx* r n-out)))
+        (and (assert! (near? (f64-vec-ref dp-d doff) (dct2-ref-coeff dm-d roff 0 n 0 0.0) 1.0e-9) (cat "dct r" (str r) " k0"))
+             (assert! (near? (f64-vec-ref dp-d (fx+ doff 1)) (dct2-ref-coeff dm-d roff 1 n 0 0.0) 1.0e-9) (cat "dct r" (str r) " k1"))
+             (assert! (near? (f64-vec-ref dp-d (fx+ doff 7)) (dct2-ref-coeff dm-d roff 7 n 0 0.0) 1.0e-9) (cat "dct r" (str r) " k7"))
+             (assert! (near? (f64-vec-ref dp-d (fx+ doff 63)) (dct2-ref-coeff dm-d roff 63 n 0 0.0) 1.0e-9) (cat "dct r" (str r) " k63"))
+             (assert! (near? (f64-vec-ref dp-d (fx+ doff 127)) (dct2-ref-coeff dm-d roff 127 n 0 0.0) 1.0e-9) (cat "dct r" (str r) " k127"))
+             (check-dct-all-rows dm-d dp-d (fx+ r 1) rows n n-out)))))
+)

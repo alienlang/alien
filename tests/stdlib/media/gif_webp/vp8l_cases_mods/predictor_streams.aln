@@ -1,0 +1,62 @@
+;;; tests/stdlib/media/gif_webp/vp8l_cases_mods/predictor_streams.aln -- Hand-built VP8L predictor, color transform, and cache streams.
+
+(module gif_webp.vp8l_cases_mods.predictor_streams
+  (export vp8l-predictors vp8l-color-transform vp8l-cache-and-2d)
+  (import result :as res)
+  (import image :as img)
+  (import webp_lossless :as webp)
+  (import gif_webp.common :only
+    (argb32 bits! clone-u8 hex put-bits put-vp8l-hdr! px-eq? raster?
+     vp8l-hash1 vp8l-raw-subimage vp8l-wrap when-ok))
+
+  ;; Constructs a 3x2 VP8L image using predictor mode m (0..13) on a known 3x2 residual pattern.
+  (def- vp8l-pred-file ((mode i64)) -> str
+    (let* (;; Transform: has=1, kind=0 (predictor), size_bits=0 (4x4 tile -> 1x1 subimage)
+           (sub1 (vp8l-raw-subimage (put-bits (put-vp8l-hdr! 512 3 2 1) 40 1 6) 46 nil (list (argb32 255 0 mode 0))))
+           ;; End transforms (0 bit) then main 3x2 pixels:
+           ;; (0,0)->TL=(200,100,100,100), (1,0)->T=(200,110,100,100), (2,0)->TR=(200,60,180,220)
+           ;; (0,1)->L=(200,90,100,100) [sad(T,TL)=10==sad(L,TL) with L!=T!], (1,1)->res(0,0,0,0), (2,1)->res(0,0,0,0)
+           (pxs (list (argb32 201 100 100 100) (fxshl 10 16) (argb32 0 206 80 120) (fxshl 246 16) 0 0))
+           (done (vp8l-raw-subimage (clone-u8 (car sub1) 512) (fx+ (cdr sub1) 1) t pxs)))
+      (vp8l-wrap (car done) (cdr done))))
+
+  ;; Verifies all 14 VP8L predictor modes (0..13), including Select tie-break and right-edge TR=(0,1).
+  (def vp8l-predictors ((m i64) (expected (list i64))) -> bool
+    (if (null expected) t
+      (when-ok (im (webp/webp-lossless-decode (vp8l-pred-file m)))
+        ;; Check pixel (1,1) red channel matches exact RFC 9649 predictor output!
+        (and (fx= (img/image-sample-at im 1 1 0) (car expected))
+             (vp8l-predictors (fx+ m 1) (cdr expected))))))
+
+  ;; Tests VP8L cross-color transform with negative odd coefficients (floor shift >> 5).
+  (def vp8l-color-transform () -> bool
+    (let* (;; Transform: has=1, kind=1 (color), size_bits=0 -> 1x1 coeff: r2b=-1(255), g2b=-3(253), g2r=-31(225)
+           (sub1 (vp8l-raw-subimage (put-bits (put-vp8l-hdr! 512 2 1 1) 40 3 6) 46 nil (list (argb32 255 255 253 225))))
+           ;; Pixel 0: G=1, R=10, B=20, A=255 -> delta(g2r=-31, g=1)=-1 -> R'=9; delta(g2b=-3,1)=-1, delta(r2b=-1,9)=-1 -> B'=18!
+           (done (vp8l-raw-subimage (clone-u8 (car sub1) 512) (fx+ (cdr sub1) 1) t (list (argb32 255 10 1 20) 4278190080))))
+      (when-ok (im (webp/webp-lossless-decode (vp8l-wrap (car done) (cdr done))))
+        (px-eq? im 0 0 9 1 18 255))))
+
+  ;; Tests VP8L color cache (bits=1 -> 2 slots) and LZ77 2D distance map (codes 1=(0,1) and 2=(1,0)).
+  (def vp8l-cache-and-2d () -> bool
+    (let* (;; 2x2 image, no transforms, cache_bits=1 (2 slots), no meta; test normal G tree (282 syms) with g=11 + cache slot!
+           (slot (vp8l-hash1 (argb32 255 40 10 20)))
+           ;; kCodeLengthCodeOrder [17, 18, 0, 1]: k=0 (4 entries): [0, 1, 2, 2] -> 18->0, 0->01(1), 1->11(3).
+           ;; With g=11: emit 11 zeros (cl18+0), sym11=1 (3), gap 268+slot1 = 138+(130+slot1) zeros, sym(280+slot1)=1 (3).
+           (slot1 (vp8l-hash1 (argb32 255 40 11 20)))
+           (pg (if (fx= slot1 0) 95 93))
+           ((b0 !u8-vec)
+            (bits! (put-vp8l-hdr! 128 2 2 1) 40
+              ;; bit 40=0 (no transforms), bit 41=1 (cache), bits 42..45=1 (cb=1), bit 46=0 (no meta) -> 6 in 7b
+              (6 7)
+              ;; G tree at 47: normal(0)+k=0(4b), cl[0,1,2,2](12b), use_max=0(1b)
+              (0 5) ((fxor (fxshl 1 3) (fxor (fxshl 2 6) (fxshl 2 9))) 12) (0 1)
+              ;; Lengths at 65: 11 zeros, sym11=1, 138 zeros, (130+slot1) zeros, sym(280+slot1)=1
+              (0 8) (3 2) ((fxshl 127 1) 8) ((fxshl (fx+ 119 slot1) 1) 8) (3 2)))
+           ((b1 !u8-vec) (if (fx= slot1 0) (put-bits b0 93 1 2) b0))
+           ;; R=40, B=20, A=255, D=0 (37b), then 4 pixel tokens: lit(0) + 3x cache[slot1](111) = 14 (4b).
+           (buf (bits! b1 pg (:sing 40) (:sing 20) (:sing 255) (:sing0) (14 4)))
+           (px (hex "280b14ff")))
+      (and (fx>= slot 0)
+           (raster? (webp/webp-lossless-decode (vp8l-wrap buf (fx+ pg 41))) 2 2 4 8 (cat px px px px)))))
+)

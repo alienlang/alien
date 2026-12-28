@@ -1393,6 +1393,14 @@
       "tests/stdlib/media/raster_hostile/extreme_gradients_sweep.aln"
       "tests/stdlib/media/vision_regress/review_mods/budgets_corners.aln"
       "tests/stdlib/media/vision_regress/review_mods/budgets_filters.aln"
+      "tests/stdlib/media/dsp/parallel_mods/par_scale_checks.aln"
+      "tests/stdlib/media/dsp/parallel_mods/par_scale_reference.aln"
+      "tests/stdlib/media/gif_webp/vp8l_cases_mods/chunked_encoders.aln"
+      "tests/stdlib/media/gif_webp/vp8l_cases_mods/predictor_streams.aln"
+      "tests/stdlib/media/gif_webp/webp_anim_mods/blend_patterns.aln"
+      "tests/stdlib/media/gif_webp/webp_anim_mods/blend_regressions.aln"
+      "tests/stdlib/media/raster/fill_mods/op_batches_deep.aln"
+      "tests/stdlib/media/raster/fill_mods/op_batches_parity.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
