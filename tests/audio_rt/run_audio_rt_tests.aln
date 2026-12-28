@@ -63,9 +63,13 @@
 ;; The suite manifest: every *_test.aln under tests/audio_rt/, by path, in run order.
 (def- suites () -> (list str) (append (pure-suites) (effect-suites)))
 
-;; Modules loaded by plugin_shim_test.aln when its main runs.
-(def- plugin-shim-support-files () -> (list str)
-  (list "plugin_shim/native_checks.aln" "plugin_shim/web_checks.aln"))
+;; Non-suite modules and host driver sources compiled by effectful suites.
+(def- support-files () -> (list str)
+  (list "plugin_shim/native_checks.aln" "plugin_shim/web_checks.aln"
+        "native/native_leaf_cases.aln" "native/native_leaf_layout.aln"
+        "native/native_leaf_posix_driver.aln" "native/native_leaf_win_driver.aln"
+        "native/native_leaf_thread_worker.aln"
+        "studio/os_media_gate_parity_driver.aln"))
 
 ;; Declare CLI options for the audio_rt test runner.
 (def- art-options ()
@@ -652,7 +656,7 @@
                             ;; Root suites import helper modules under opt_p21 and plugin_shim.
                             (list "bridges" "opt_p21" "plugin_shim") nil))
          (orphans (unlisted (car listing) nil))
-         (gone (missing root (append (suites) (plugin-shim-support-files)) nil)))
+         (gone (missing root (append (suites) (support-files)) nil)))
     (cond
       ((not (check-output-selftest))
        (progn (print-err "[FAIL] audio_rt: a pure suite printing [FAIL] at exit 0 must fail") 1))

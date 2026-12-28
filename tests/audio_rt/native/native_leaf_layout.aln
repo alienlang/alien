@@ -1,0 +1,155 @@
+;;; ABI expectations shared by the native driver and the C DWARF audit.
+(module native.native_leaf_layout
+  (export records size-of offset)
+
+  (type field-pin (tuple sym i64 str))
+  (type record-pin (tuple sym i64 (list field-pin)))
+
+  ;; Every Alien byte view is backed by a named C record and a fixed size/type/offset expectation.
+  (def records () -> (list record-pin)
+    (list
+      (vec 'adsp-event 24 (list
+        (vec 'value 16 "double")))
+      (vec 'adsp-kernel-vtable 144 (list
+        (vec 'abi-version 0 "unsigned int (*)(void)")
+        (vec 'bank-set 96 "int (*)(void *, unsigned int, const double *, unsigned int)")
+        (vec 'channels-in 40 "unsigned int (*)(void)")
+        (vec 'channels-out 48 "unsigned int (*)(void)")
+        (vec 'init 72 "int (*)(void *, unsigned int)")
+        (vec 'latency-frames 56 "unsigned int (*)(void)")
+        (vec 'layout-hash 8 "unsigned long (*)(void)")
+        (vec 'max-frames 32 "unsigned int (*)(void)")
+        (vec 'param-set 80 "int (*)(void *, unsigned int, double)")
+        (vec 'position 112 "int (*)(const void *, unsigned int *)")
+        (vec 'prefault 104 "int (*)(const void *)")
+        (vec 'process 128 "int (*)(void *, const float *const *, float *const *, unsigned int)")
+        (vec 'process-interleaved 136 "int (*)(void *, const float *, float *, unsigned int)")
+        (vec 'ring-capacity 64 "unsigned int (*)(void)")
+        (vec 'ring-push-n 120 "int (*)(void *, const struct adsp_event *, unsigned int)")
+        (vec 'slab-align 24 "unsigned int (*)(void)")
+        (vec 'slab-bytes 16 "unsigned int (*)(void)")
+        (vec 'table-set 88 "int (*)(void *, unsigned int, const float *, unsigned int)")))
+      (vec 'adsp-note-map 28 (list
+        (vec 'base-param-id 4 "unsigned int")
+        (vec 'freq-off 16 "unsigned int")
+        (vec 'gate-off 12 "unsigned int")
+        (vec 'param-stride 8 "unsigned int")
+        (vec 'pitch-unit 24 "unsigned int")
+        (vec 'vel-off 20 "unsigned int")
+        (vec 'voice-count 0 "unsigned int")))
+      (vec 'adsp-param-desc 40 (list
+        (vec 'default-val 32 "double")
+        (vec 'id 0 "unsigned int")
+        (vec 'max-val 24 "double")
+        (vec 'min-val 16 "double")
+        (vec 'name 8 "const char *")))
+      (vec 'adsp-plugin-desc 56 (list
+        (vec 'abi-version 0 "unsigned int")
+        (vec 'id 8 "const char *")
+        (vec 'name 16 "const char *")
+        (vec 'note-map 40 "const struct adsp_note_map *")
+        (vec 'param-count 24 "unsigned int")
+        (vec 'params 32 "const struct adsp_param_desc *")
+        (vec 'state-version 48 "unsigned int")))
+      (vec 'adsp-producer-gate 4 (list
+        (vec 'word 0 "unsigned int")))
+      (vec 'adsp-shim-stats 96 (list
+        (vec 'max-callback-frames 92 "unsigned int")
+        (vec 'min-callback-frames 88 "unsigned int")))
+      (vec 'adsp-spsc-fifo 384 (list
+        (vec 'buf 0 "float *")
+        (vec 'cap-frames 8 "unsigned int")
+        (vec 'chans 12 "unsigned int")
+        (vec 'mask 16 "unsigned int")
+        (vec 'rd-idx 256 "unsigned int")
+        (vec 'wr-idx 128 "unsigned int")))
+      (vec 'adsp-swap-rack 496 (list
+        (vec 'active-idx 416 "unsigned int")
+        (vec 'ch-in 388 "unsigned int")
+        (vec 'ch-out 392 "unsigned int")
+        (vec 'ctrl-active-idx 432 "unsigned int")
+        (vec 'failed 440 "int")
+        (vec 'gen 424 "unsigned int")
+        (vec 'max-frames 384 "unsigned int")
+        (vec 'process-calls 480 "unsigned long")
+        (vec 'process-errors 488 "unsigned long")
+        (vec 'prod-gate 452 "struct adsp_producer_gate")
+        (vec 'req-xfade-frames 428 "unsigned int")
+        (vec 'slots 0 "struct adsp_swap_slot[2]")
+        (vec 'standby-ready 436 "int")
+        (vec 'swap-errors 464 "unsigned long")
+        (vec 'swap-state 420 "unsigned int")
+        (vec 'swaps-completed 456 "unsigned long")
+        (vec 'xfade-pos 448 "unsigned int")
+        (vec 'xfade-samples-rendered 472 "unsigned long")
+        (vec 'xfade-total 444 "unsigned int")))
+      (vec 'adsp-swap-slot 192 (list
+        (vec 'ch-out 180 "unsigned int")
+        (vec 'initialized 184 "int")
+        (vec 'max-frames 172 "unsigned int")
+        (vec 'sample-rate 168 "unsigned int")
+        (vec 'slab 144 "void *")
+        (vec 'vt 0 "struct adsp_kernel_vtable")))
+      (vec 'clap-audio-buffer 32 (list
+        (vec 'channel-count 16 "unsigned int")
+        (vec 'constant-mask 24 "unsigned long")
+        (vec 'data32 0 "float **")
+        (vec 'data64 8 "double **")
+        (vec 'latency 20 "unsigned int")))
+      (vec 'clap-audio-port-info 288 (list
+        (vec 'in-place-pair 280 "unsigned int")
+        (vec 'name 4 "char[256]")))
+      (vec 'clap-event-header 16 (list
+        (vec 'size 0 "unsigned int")
+        (vec 'space-id 8 "unsigned short")
+        (vec 'type 10 "unsigned short")))
+      (vec 'clap-event-param-value 56 (list
+        (vec 'header 0 "struct clap_event_header")
+        (vec 'param-id 16 "unsigned int")
+        (vec 'value 48 "double")))
+      (vec 'clap-input-events 24 (list
+        (vec 'ctx 0 "void *")
+        (vec 'get 16 "const struct clap_event_header *(*)(const struct clap_input_events *, unsigned int)")
+        (vec 'size 8 "unsigned int (*)(const struct clap_input_events *)")))
+      (vec 'clap-note-port-info 268 (list
+        (vec 'name 12 "char[256]")
+        (vec 'supported-dialects 4 "unsigned int")))
+      (vec 'clap-param-info 1320 (list
+        (vec 'cookie 8 "void *")
+        (vec 'default-value 1312 "double")
+        (vec 'flags 4 "unsigned int")
+        (vec 'min-value 1296 "double")
+        (vec 'name 16 "char[256]")))
+      (vec 'clap-plugin 96 (list
+        (vec 'activate 32 "_Bool (*)(const struct clap_plugin *, double, unsigned int, unsigned int)")
+        (vec 'deactivate 40 "void (*)(const struct clap_plugin *)")
+        (vec 'destroy 24 "void (*)(const struct clap_plugin *)")
+        (vec 'process 72 "enum clap_process_status (*)(const struct clap_plugin *, const struct clap_process *)")
+        (vec 'reset 64 "void (*)(const struct clap_plugin *)")))
+      (vec 'clap-plugin-descriptor 88 (list
+        (vec 'clap-version 0 "struct clap_version")
+        (vec 'id 16 "const char *")
+        (vec 'name 24 "const char *")))
+      (vec 'clap-process 64 (list
+        (vec 'audio-outputs 32 "struct clap_audio_buffer *")
+        (vec 'audio-outputs-count 44 "unsigned int")
+        (vec 'frames-count 8 "unsigned int")
+        (vec 'in-events 48 "const struct clap_input_events *")))
+      (vec 'clap-version 12 (list
+        (vec 'major 0 "unsigned int")))))
+
+  ;; Resolve a pinned record at expansion time, failing on misspelled names.
+  (def- record ((name sym) (rows (list record-pin))) -> record-pin
+    (cond ((null rows) (error (cat "missing native ABI record: " (str name))))
+          ((eq name (at (car rows) 0)) (car rows))
+          (t (record name (cdr rows)))))
+
+  ;; Find the declared byte offset of a named member.
+  (def- find-offset ((field sym) (rows (list field-pin))) -> i64
+    (cond ((null rows) (error (cat "missing native ABI field: " (str field))))
+          ((eq field (at (car rows) 0)) (at (car rows) 1))
+          (t (find-offset field (cdr rows)))))
+
+  ;; Fold C sizes and byte offsets into the compiled driver.
+  (defmacro size-of (name) (at (record name (records)) 1))
+  (defmacro offset (name field) (find-offset field (at (record name (records)) 2))))
