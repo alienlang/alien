@@ -1,0 +1,40 @@
+;;; Independent reading of the procedural sector rules and A* reachability for test_kepler_dash.
+
+(module kepler_dash_mods.sector_rules
+  (import game.core :as gcore)
+  (import game.procgen :as gproc)
+  (import game.grid_path :as gpath)
+  (export sectors-ok?)
+
+  ;; Count cells i..186 that differ from a direct reading of the sector rules, plus one if the final RNG state differs.
+  (def- sector-errors ((cells u8-vec) (end i64) (i i64) (rng i64) (density i64) (bad i64)) -> i64
+    (if (fx>= i 187)
+      (if (fx= rng end) bad (fx+ bad 1))
+      (let* ((x (fxmod i 11)) (y (fx/ i 11))
+             (drawn (and (fx>= x 2) (fx<= x 8) (fx>= y 2) (fx<= y 14)))
+             (r1 (if drawn (gcore/ag-rng-next rng) rng))
+             (lim (if (and (fx= (fxmod x 2) 0) (fx= (fxmod y 2) 0)) (fx+ density 35) density))
+             (want (cond
+                     ((or (fx= x 0) (fx= x 10) (fx= y 0) (fx= y 16)) 1)
+                     ((or (fx= x 1) (fx= x 5) (fx= x 9) (fx= y 1) (fx= y 8) (fx= y 15)) 0)
+                     ((fx< (fxmod r1 100) lim) 1)
+                     (t 0))))
+        (sector-errors cells end (fx+ i 1) r1 density (if (fx= (u8-vec-ref cells i) want) bad (fx+ bad 1))))))
+
+  ;; Sector k of 40 for each seed s..399: every cell and the RNG state match the rules, and the portal stays reachable.
+  (def sectors-ok? ((s i64) (k i64)) -> bool
+    (cond
+      ((fx>= s 400) t)
+      ((fx>= k 40) (sectors-ok? (fx+ s 1) 0))
+      (t
+       (let* ((sec (fx- k 3))
+              (mix (fxand (fx* sec 2654435761) 4294967295))
+              ;; Seed 0 stands for the seed that cancels the sector mix and so needs the non-zero RNG fallback.
+              (seed (if (fx= s 0) mix (fx* s 48271)))
+              (s0 (fxxor seed mix))
+              (density (cond ((fx< sec 0) 14) ((fx> sec 10) 34) (t (fx+ 14 (fx* 2 sec))))))
+         (mv-let (cells end) (gproc/procgen-sector seed sec)
+           (and (fx= (len cells) 187)
+                (fx= (sector-errors cells end 0 (if (fx= s0 0) 2463534242 s0) density 0) 0)
+                (gpath/grid-bfs-reachable? 11 17 cells 1 15 9 1)
+                (sectors-ok? s (fx+ k 1)))))))))

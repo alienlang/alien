@@ -1,0 +1,32 @@
+;;; Round-join stroke areas for hairpins and right angles in both orientations.
+
+(module raster.fill_mods.round_joins
+  (import raster_math :as m)
+  (import raster :as r)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (ok-cv canvas-area))
+  (export test-round-joins)
+
+  ;; Verifies round-join stroke expansion across 180-degree leftward/rightward hairpins (orientation-symmetric)
+  ;; and 90-degree clockwise/counterclockwise joins at multiple half-widths.
+  (def test-round-joins () -> bool
+    (let* ((st12 (r/stroke-style 12.0 'butt 'round 4.0 nil 0.0))
+           (st13 (r/stroke-style 13.0 'butt 'round 4.0 nil 0.0))
+           (p-right (r/path-line-to (r/path-line-to (r/path-move-to (r/path-empty) 16.0 32.0) 48.0 32.0) 16.0 32.0))
+           (p-left (r/path-line-to (r/path-line-to (r/path-move-to (r/path-empty) 48.0 32.0) 16.0 32.0) 48.0 32.0))
+           (p-90cw (r/path-line-to (r/path-line-to (r/path-move-to (r/path-empty) 16.0 32.0) 36.0 32.0) 36.0 52.0))
+           (p-90ccw (r/path-line-to (r/path-line-to (r/path-move-to (r/path-empty) 16.0 32.0) 36.0 32.0) 36.0 12.0))
+           (c0 (ok-cv (r/canvas-new 64 64) "rj-cv"))
+           (pt (r/paint-solid (r/rgba 255 255 255 255)))
+           (cr (ok-cv (r/canvas-stroke-path c0 p-right st12 pt) "rj-right"))
+           (cl (ok-cv (r/canvas-stroke-path c0 p-left st12 pt) "rj-left"))
+           (c90a (ok-cv (r/canvas-stroke-path c0 p-90cw st13 pt) "rj-90cw"))
+           (c90b (ok-cv (r/canvas-stroke-path c0 p-90ccw st13 pt) "rj-90ccw"))
+           (ar (canvas-area cr))
+           (al (canvas-area cl))
+           (a90a (canvas-area c90a))
+           (a90b (canvas-area c90b)))
+      (assert! (f64< (m/f64-abs (f64- ar al)) 1.0e-6) "180-deg hairpin round-join is orientation-symmetric")
+      (assert! (and (f64> ar 430.0) (f64< ar 460.0)) "180-deg hairpin covers shaft + semicircular round join")
+      (assert! (f64< (m/f64-abs (f64- a90a a90b)) 1.0e-6) "90-deg CW/CCW round-joins have symmetric area")
+      (assert! (fx> (r/color-a (r/canvas-pixel-at c90a 40 28)) 100) "90-deg round-join fills outer arc"))))

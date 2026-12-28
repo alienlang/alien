@@ -1,0 +1,49 @@
+;;; Crafted AGST v1 snapshots and the one-tick movement and warp probes for test_kepler_dash.
+
+(module kepler_dash_mods.crafted_states
+  (import result :as r)
+  (import game.core :as gcore)
+  (import kepler_dash :as kd)
+  (import kepler_dash_mods.packets :only (make-agin))
+  (export crafted moved-to warp-sector)
+
+  ;; Zero bytes / zero f64 words appended to a snapshot body builder.
+  (def- push-n0 ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-n0 (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Append n zero f64 words.
+  (def- push-pf0 ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-pf0 (strbuf-push-f64! sb 0.0) (fx- n 1))))
+
+  ;; 11x17 cells: border walls plus interior walls at cell indices `w1` and `w2` (-1 = none).
+  (def- push-cells ((sb !strbuf) (i i64) (w1 i64) (w2 i64)) -> !strbuf
+    (if (fx>= i 187) sb
+      (let* ((x (fxmod i 11)) (y (fx/ i 11))
+             (wall (or (fx= x 0) (fx= x 10) (fx= y 0) (fx= y 16) (fx= i w1) (fx= i w2))))
+        (push-cells (strbuf-push-byte! sb (if wall 1 0)) (fx+ i 1) w1 w2))))
+
+  ;; Restore a crafted AGST v1 snapshot (sector, relics, player, walls) for deterministic movement pins.
+  (def crafted ((sec i64) (rel i64) (px i64) (py i64) (w1 i64) (w2 i64)) -> (r/Option kd/KdState)
+    (let* (((b0 !strbuf) (strbuf-new 468))
+           ((b1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! b0 4242) 777) sec) 3))
+           ((b2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! b1 rel) px) py) 0))
+           ((b3 !strbuf) (push-pf0 (strbuf-push-u32! (strbuf-push-u32! b2 360) 640) 6))
+           ((b4 !strbuf) (push-n0 (push-cells b3 0 w1 w2) 193))
+           (snap (gcore/ag-encode-agst (kd/kd-schema-hash) 100 0 2 0 0 0 (kd/kd-fixed-dt-us) 5 "" (strbuf-to-str b4))))
+      (match (kd/kd-restore snap) ((r/Ok st) (r/Some st)) ((r/Err _) (r/None)))))
+
+  ;; Player position (100 * x + y) after one tick holding `kdown`, or -1 when the crafted state does not restore.
+  (def moved-to ((st-opt (r/Option kd/KdState)) (kdown i64)) -> i64
+    (match st-opt
+      ((r/None) -1)
+      ((r/Some st)
+       (let ((s1 (cdr (kd/kd-step st (make-agin kdown 0) "" 16667))))
+         (fx+ (fx* 100 (kd/kd-state-px s1)) (kd/kd-state-py s1))))))
+
+  ;; Sector after one tick on the warp portal (9, 1) with 4 relics, or -2 when the result no longer snapshots.
+  (def warp-sector ((sec i64)) -> i64
+    (match (crafted sec 4 9 1 -1 -1)
+      ((r/None) -1)
+      ((r/Some st)
+       (let ((s1 (cdr (kd/kd-step st (make-agin 0 0) "" 16667))))
+         (if (fx< (len (kd/kd-snapshot s1)) 530) -2 (kd/kd-state-sector s1)))))))

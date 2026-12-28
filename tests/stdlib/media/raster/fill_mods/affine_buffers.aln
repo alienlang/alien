@@ -1,0 +1,47 @@
+;;; Affine RGBA buffer clears and clipped fills, compared with exact bytes and canvas pixels.
+
+(module raster.fill_mods.affine_buffers
+  (import raster :as r)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (ok-cv))
+  (import raster.fill_mods.edges :only (ok-edges))
+  (export test-affine-buffer-edges test-affine-clear-alpha test-affine-buffer-fill)
+
+  ;; Checks RGBA order on a partial pixel and the fill API's truncation of trailing bytes.
+  (def test-affine-buffer-edges () -> bool
+    (let* ((bg (r/rgba 7 29 115 231))
+           (ed (ok-edges (r/path-rect (r/path-empty) 0.0 0.0 1.0 1.0) "affine buffer"))
+           (clip (r/clip-rect 0 0 0 0))
+           (paint (r/paint-solid (r/rgb 255 255 255)))
+           (tiny (r/buf-clear (u8-vec-make 3 0) bg))
+           (large (r/buf-clear (u8-vec-make 131079 0) bg))
+           ((buf !u8-vec) (r/buf-clear (u8-vec-make 7 0) bg))
+           (tail-ok (and (fx= (u8-vec-ref buf 4) 7)
+                         (fx= (u8-vec-ref buf 5) 29)
+                         (fx= (u8-vec-ref buf 6) 115)))
+           ((buf !u8-vec) (r/buf-fill-path buf 1 1 clip ed 'nonzero paint))
+           ((buf !u8-vec) (r/buf-fill-path buf 1 1 clip ed 'nonzero paint)))
+      (assert! (and (fx= (u8-vec-u16-at tiny 0) 7431) (fx= (u8-vec-ref tiny 2) 115)
+                    (fx= (u8-vec-u32-at large 65536) 3883080967)
+                    (fx= (u8-vec-u32-at large 131072) 3883080967)
+                    (fx= (u8-vec-u16-at large 131076) 7431) (fx= (u8-vec-ref large 131078) 115))
+               "affine clear writes complete and partial pixels past 128 KiB")
+      (assert! (and tail-ok (fx= (u8-vec-len buf) 4) (fx= (u8-vec-u32-at buf 0) 3883080967))
+               "clipped affine fills preserve complete RGBA pixels and drop a partial tail")))
+
+  ;; Checks that equal RGB channels preserve a distinct alpha in every cleared pixel.
+  (def test-affine-clear-alpha () -> bool
+    (let ((pixels (r/buf-clear (u8-vec-make 12 0) (r/rgba 68 68 68 128))))
+      (assert! (equal pixels (u8-vec-from-list (list 68 68 68 128 68 68 68 128 68 68 68 128)))
+               "affine clear preserves distinct alpha with equal RGB")))
+
+  ;; Compares a visible rectangle drawn into a whole-pixel affine buffer and onto a canvas.
+  (def test-affine-buffer-fill () -> bool
+    (let* ((cv (ok-cv (r/canvas-new 8 6) "affine fill canvas"))
+           (path (r/path-rect (r/path-empty) 1.0 2.0 4.0 3.0))
+           (ed (ok-edges path "affine rectangle"))
+           (paint (r/paint-solid (r/rgb 17 83 211)))
+           (filled (ok-cv (r/canvas-fill-path cv path 'nonzero paint) "canvas rectangle"))
+           (buf (r/buf-fill-path (r/buf-make 8 6) 8 6 (r/clip-rect 0 0 8 6) ed 'nonzero paint)))
+      (assert! (fx= (r/color-a (r/canvas-pixel-at filled 2 3)) 255) "canvas rectangle is visible")
+      (assert! (equal buf (r/canvas-pixels filled)) "aligned affine fill matches canvas pixels"))))

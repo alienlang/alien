@@ -1,0 +1,55 @@
+;;; Prefix groups that take no bits, and constant alpha next to varying colours.
+
+(module lossless_mods.free_groups
+  (import webp_rows_common :only (check unwrap rnd pick bits bits-str tree-one tree-full sym8 pixels ll-head chunk
+            riff by-rows same one-colour))
+  (import lossless_mods.single_code :only (tree-single))
+  (export test-free test-const-alpha)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Prefix groups that take no bits
+  ;; ---------------------------------------------------------------------------
+  ;; Group of 4x4 tile t in a picture of 16 tiles per row: the first row has free pixels, the last tile one colour, others are random.
+  (def- free-tile ((t i64) (s i64)) -> i64 (cond ((fx< t 16) 3) ((fx= t 255) 0) (t (pick (rnd (fx+ s (fx* t 7919))) 4))))
+
+  ;; The group ids of tiles t..255.
+  (def- free-tiles ((t i64) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx= t 256) acc (free-tiles (fx+ t 1) s (sym8 (free-tile t s) acc))))
+
+  ;; Pixels from i on: group 0 is one colour, with a random alpha byte when al, 1 a match of ml pixels, which takes a bit when it has 5,
+  ;; 2 a color-cache entry, 3 four random bytes per pixel.
+  (def- free-body ((i i64) (ml i64) (al bool) (s i64) (r i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i 4096) acc
+      (let ((g (free-tile (fx+ (fx* (fxshr i 8) 16) (fxshr (fxand i 63) 2)) s)))
+        (cond
+          ((fx= g 3) (free-body (fx+ i 1) ml al s (rnd (rnd (rnd (rnd r)))) (pixels 1 256 t r acc)))
+          ((fx= g 1) (free-body (fx+ i ml) ml al s r (if (fx= ml 5) (bits 0 1 acc) acc)))
+          (t (free-body (fx+ i 1) ml al s (rnd r) (if (and al (fx= g 0)) (sym8 (pick r 256) acc) acc)))))))
+
+  ;; Whole tiles of groups without bits, among others, for matches of 1 to 4 pixels at the four nearest distances, and groups that
+  ;; differ from those in one code only.
+  (def test-free ((n i64)) -> i64 (!io)
+    (if (fx= n 20) 0
+      (let* ((ml (fx+ 1 (fxmod n 5))) (d (fxand n 3)) (al (fx= (fxmod n 3) 2)) (s (fx+ 40 n)) (hd (bits 0 1 (bits 0 3 (bits 1 1 (bits 1 4 (bits 1 1 (bits 0 1 (ll-head 64 64))))))))
+             (meta (free-tiles 0 s (tree-one 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-full 280 256 nil hd)))))))
+             (g0 (if al (tree-one 0 (tree-full 256 256 nil (tree-one 200 (tree-one 3 (tree-one 77 meta))))) (one-colour 77 3 200 meta))) (g1 (tree-one d (tree-one 0 (tree-one 0 (tree-one 0 (tree-single 282 (fx+ 255 ml) g0))))))
+             (g2 (tree-one 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-single 282 (fx+ 280 (fxand n 1)) g1))))))
+             (g3 (tree-one 0 (tree-full 256 256 nil (tree-full 256 256 nil (tree-full 256 256 nil (tree-full 282 256 nil g2)))))))
+        (same (cat "free groups " (str n)) (riff (chunk "VP8L" (bits-str (free-body 0 ml al s 5 g3)))))
+        (test-free (fx+ n 1)))))
+
+  ;; One alpha value for all pixels, while only red, or only blue, has one: groups of the general kind.
+  (def test-const-alpha ((red bool)) -> i64 (!io)
+    (let* ((hd (bits 0 1 (bits 0 1 (bits 0 1 (ll-head 20 9))))) (g (tree-full 280 256 nil hd)) (r (if red (tree-one 40 g) (tree-full 256 256 nil g)))
+           (s (riff (chunk "VP8L" (bits-str (two-bytes 180 3 (tree-one 0 (tree-one 200 (if red (tree-full 256 256 nil r) (tree-one 9 r)))))))))
+           (px (unwrap (by-rows s 20 9 20 9 1) "constant alpha")))
+      (check (every-4th? px 3 200) "constant alpha")
+      (check (every-4th? px (if red 0 2) (if red 40 9)) "constant colour")
+      (same "constant alpha" s)))
+
+  ;; n pairs of random 8-bit symbols.
+  (def- two-bytes ((n i64) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc (let* ((s1 (rnd s)) (s2 (rnd s1))) (two-bytes (fx- n 1) s2 (sym8 (pick s2 256) (sym8 (pick s1 256) acc))))))
+
+  ;; True when bytes i, i + 4, ... of v all equal x.
+  (def- every-4th? ((v u8-vec) (i i64) (x i64)) -> bool (or (fx>= i (u8-vec-len v)) (and (fx= (u8-vec-ref v i) x) (every-4th? v (fx+ i 4) x)))))

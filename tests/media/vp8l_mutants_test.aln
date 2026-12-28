@@ -5,109 +5,18 @@
 ;;; bitstream decoder. Every mutant must yield a typed outcome without a trap: an error value, or an RGBA8 image
 ;;; whose geometry is within the default limits. The runner applies the per-process timeout and memory cap.
 ;;; Run: build/alien --strict-types --caps io,fs --lib-dir lib --file tests/media/vp8l_mutants_test.aln --run main
+;;; The mutators, manifest rows and table-limit cases live by topic under tests/media/vp8l_mutants_mods/.
 
 (import result :as res)
-(import golden_paths :as gp)
 (import image :as img)
 (import media_mutant_helpers :as mh)
 (import webp_lossless :as webp)
+(import vp8l_mutants_mods.manifest_rows :only (corpus-names limit-rows))
+(import vp8l_mutants_mods.mutators :only (mutate mutators))
+(import vp8l_mutants_mods.table_limits :only (limit-cases))
 
 ;; The base seed of the mutant stream.
 (def- base-seed () -> i64 20261209)
-
-;; A 4-byte little-endian string.
-(def- le32 ((v i64)) -> str
-  (cat (mh/byte-str v) (mh/byte-str (fxshr v 8)) (mh/byte-str (fxshr v 16)) (mh/byte-str (fxshr v 24))))
-
-;; Replaces the 4 bytes at i (i + 4 <= len s) with the little-endian value v.
-(def- set-le32 ((s str) (i i64) (v i64)) -> str
-  (cat (sub s 0 i) (le32 v) (sub s (fx+ i 4) (len s))))
-
-;; Rewrites the VP8L chunk size to the payload length and the RIFF size to the file length, adding the RIFF pad
-;; byte after an odd-length payload.
-(def- fix-sizes ((s str)) -> str
-  (if (fx< (len s) 20)
-    s
-    (let* ((plen (fx- (len s) 20))
-           (padded (if (fx= (fxand plen 1) 1) (cat s (mh/byte-str 0)) s)))
-      (set-le32 (set-le32 padded 4 (fx- (len padded) 8)) 16 plen))))
-
-;; Random bytes of length n.
-(def- random-bytes ((n i64) (st i64) (acc str)) -> str
-  (if (fx<= n 0) acc (random-bytes (fx- n 1) (mh/lcg st) (cat acc (mh/byte-str (mh/pick st 256))))))
-
-;; Applies mutator k (0..10) to s using random state st. Offset 20 is the VP8L signature byte, 21..24 hold the
-;; 14-bit width and height, the alpha hint, and the version, and the transform section follows.
-(def- mutate ((s str) (k i64) (st i64)) -> str
-  (let* ((n (len s))
-         (s1 (mh/lcg st))
-         (s2 (mh/lcg s1))
-         (s3 (mh/lcg s2)))
-    (cond
-      ((fx< n 26) s)
-      ((fx= k 0) (mh/flip-bits s (fx+ 1 (mh/pick s1 4)) 21 n s2))
-      ((fx= k 1) (mh/flip-bits s (fx+ 1 (mh/pick s1 3)) 21 (if (fx< n 45) n 45) s2))
-      ((fx= k 2) (set-le32 s 4 (mh/pick s1 4294967295)))
-      ((fx= k 3) (set-le32 s 16 (mh/pick s1 (fx+ n 64))))
-      ((fx= k 4) (let ((v (fxor (mh/pick s1 16384) (fxor (fxshl (mh/pick s2 16384) 14) (fxshl (fxand (byte s 24) 240) 24)))))
-                   (set-le32 s 21 v)))
-      ((fx= k 5) (fix-sizes (sub s 0 (fx+ 21 (mh/pick s1 (fx- n 21))))))
-      ((fx= k 6) (let ((at (fx+ 21 (mh/pick s1 (fx- n 21)))))
-                   (fix-sizes (cat (sub s 0 at) (random-bytes (fx+ 1 (mh/pick s2 8)) s3 "") (sub s at n)))))
-      ((fx= k 7) (mh/set-byte s (fx+ 21 (mh/pick s1 (fx- n 21))) (mh/pick s2 256)))
-      ((fx= k 8) (fix-sizes (cat s (random-bytes (fx+ 1 (mh/pick s1 16)) s2 ""))))
-      ((fx= k 9) (if (fx= (mh/pick s1 2) 0)
-                   (mh/set-byte s 20 (mh/pick s2 256))
-                   (mh/set-byte s 24 (fxor (fxand (byte s 24) 31) (fxshl (fx+ 1 (mh/pick s2 7)) 5)))))
-      (t (cache-header s s1)))))
-
-;; Mutator 10, a random header edit: the first bitstream byte declares no transforms and a color cache of 11 bits, 1
-;; bit, or 12 to 15 bits. It reframes whatever follows, so it is not counted as table coverage; the deterministic
-;; table-limit cases below edit the fields of a vector whose layout is known.
-(def- cache-header ((s str) (st i64)) -> str
-  (let* ((mode (mh/pick st 4)) (bits (cond ((fx= mode 0) 11) ((fx= mode 1) 11) ((fx= mode 2) 1) (t (fx+ 12 (mh/pick (mh/lcg st) 4))))))
-    (mh/set-byte s 25 (fxor (fxand (byte s 25) 192) (fxor 2 (fxshl bits 2))))))
-
-;; The deterministic table-limit cases, run in every tier on the table-limit vector (vp8l_cache11_len15.webp: no
-;; transforms, an 11-bit color cache, so the green alphabet has its largest size of 2,328 symbols, and a complete green
-;; code of lengths 1 to 15): the four modes edit the fields at the bit offsets its manifest row records. 0 keeps the
-;; valid boundary vector; 1 sets the cache size to 12 bits (one past the limit); 2 shortens one 15-bit code to 14 bits
-;; (an oversubscribed code); 3 removes one 15-bit code (an incomplete code).
-(def- table-limit ((s str) (lab (list i64)) (mode i64)) -> str
-  (cond ((fx= mode 1) (set-bits s (nth 0 lab) 12 4 0))
-        ((fx= mode 2) (set-code s (nth 1 lab) 14))
-        ((fx= mode 3) (set-code s (nth 1 lab) 0))
-        (t s)))
-
-;; s with n bits from bit offset at replaced by value v, least significant first, starting with bit j of v.
-(def- set-bits ((s str) (at i64) (v i64) (n i64) (j i64)) -> str
-  (if (fx>= j n)
-    s
-    (let* ((p (fx+ at j)) (k (fxshr p 3)) (m (fxshl 1 (fxand p 7)))
-           (b (if (fx= (fxand (fxshr v j) 1) 1) (fxor (byte s k) m) (fxand (byte s k) (fxxor m 255)))))
-      (set-bits (mh/set-byte s k b) at v n (fx+ j 1)))))
-
-;; s with the 4-bit code-length field at bit offset at set to len, written most significant bit first (a Huffman code
-;; of the code-length code whose 16 literal lengths all have 4-bit codes).
-(def- set-code ((s str) (at i64) (len i64)) -> str
-  (set-bits (set-bits (set-bits (set-bits s at (fxshr len 3) 1 0) (fx+ at 1) (fxshr len 2) 1 0) (fx+ at 2) (fxshr len 1) 1 0) (fx+ at 3) len 1 0))
-
-;; The number of mutators.
-(def- mutators () -> i64 11)
-
-;; "" when a table-limit mutant has its designed outcome (mode 0 decodes; 1 is a color-cache rejection; 2 and 3 are
-;; Huffman-table rejections), else the reason.
-(def- limit-outcome ((mode i64) (r (res/Result img/Image str))) -> str
-  (match r
-    ((res/Ok _) (if (fx= mode 0) "" "a table-limit edit decoded"))
-    ((res/Err e) (cond ((fx= mode 0) (cat "the valid table-limit vector was rejected: " e))
-                       ((and (fx= mode 1) (contains-at e "color cache" 0)) "")
-                       ((and (fx>= mode 2) (contains-at e "Huffman" 0)) "")
-                       (t (cat "table-limit mode " (str mode) " was rejected outside the table builder: " e))))))
-
-;; True when x occurs in s at or after index i.
-(def- contains-at ((s str) (x str) (i i64)) -> bool
-  (cond ((fx> (fx+ i (len x)) (len s)) nil) ((string-eq-at s i x) t) (t (contains-at s x (fx+ i 1)))))
 
 ;; "" when the decode outcome is typed and in bounds, else a reason.
 (def- outcome-ok ((r (res/Result img/Image str))) -> str
@@ -122,54 +31,6 @@
          ((not (and (fx= (img/image-channels im) 4) (fx= (img/image-depth im) 8))) "not RGBA8")
          ((not (fx= (img/image-total-bytes im) (fx* 4 (fx* w h)))) "byte count does not match geometry")
          (t ""))))))
-
-;; Golden WebP file names from the manifest, in manifest order.
-(def- corpus-names ((lines (list str)) (acc (list str))) -> (list str)
-  (cond
-    ((null lines) (reverse acc))
-    ((and (fx> (len (car lines)) 5) (string-eq-at (car lines) 0 "webp ") (fx< (label-int (car lines) "cache_at=") 0))
-     (let ((sp (bytes-find-byte (car lines) 5 32)))
-       (corpus-names (cdr lines) (cons (sub (car lines) 5 (if (fx< sp 0) (len (car lines)) sp)) acc))))
-    (t (corpus-names (cdr lines) acc))))
-
-;; Runs the four table-limit modes on every labeled vector (names with their labels): (parsed rejected total failure)
-;; and the transcript lines (prefixed "limit") consed onto lines.
-(def- limit-cases ((vs (list (list str))) (labs (list (list i64))) (mode i64) (acc (list i64)) (lines (list str)))
-  -> (pair (list str) (list str)) (!io !fs-ro)
-  (cond
-    ((null vs) (cons (list (str (nth 0 acc)) (str (nth 1 acc)) (str (nth 2 acc)) "") lines))
-    ((fx> mode 3) (limit-cases (cdr vs) (cdr labs) 0 acc lines))
-    (t (let* ((src (read-file (gp/golden-path (nth 0 (car vs))))) (r (webp/webp-lossless-decode (table-limit src (car labs) mode)))
-              (why (limit-outcome mode r)) (ln (cat "limit " (nth 0 (car vs)) "." (str mode) " " (mh/outcome-line 0 r))))
-         (if (fx> (len why) 0)
-           (cons (list "0" "0" "0" (cat (nth 0 (car vs)) " mode " (str mode) ": " why)) lines)
-           (limit-cases vs labs (fx+ mode 1)
-                        (list (if (fx= mode 0) (fx+ (nth 0 acc) 1) (nth 0 acc)) (if (fx> mode 0) (fx+ (nth 1 acc) 1) (nth 1 acc))
-                              (fx+ (nth 2 acc) 1))
-                        (cons ln lines)))))))
-
-;; The rows with table-limit labels: ((name) ...) and their ((cache_at len15_at) ...).
-(def- limit-rows ((lines (list str)) (vs (list (list str))) (labs (list (list i64)))) -> (pair (list (list str)) (list (list i64)))
-  (cond
-    ((null lines) (cons (reverse vs) (reverse labs)))
-    ((and (fx> (len (car lines)) 5) (string-eq-at (car lines) 0 "webp ") (fx>= (label-int (car lines) "cache_at=") 0))
-     (let ((sp (bytes-find-byte (car lines) 5 32)))
-       (limit-rows (cdr lines) (cons (list (sub (car lines) 5 sp)) vs)
-                   (cons (list (label-int (car lines) "cache_at=") (label-int (car lines) "len15_at=")) labs))))
-    (t (limit-rows (cdr lines) vs labs))))
-
-;; The decimal value of the key= label of a manifest row, or -1.
-(def- label-int ((row str) (key str)) -> i64
-  (let ((at (mh/find-from row key 0)))
-    (if (fx< at 0) -1 (digits-of row (fx+ at (len key)) 0 nil))))
-
-;; The decimal number starting at i (-1 when none).
-(def- digits-of ((s str) (i i64) (acc i64) (seen bool)) -> i64
-  (cond
-    ((and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
-     (digits-of s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)) t))
-    (seen acc)
-    (t -1)))
 
 ;; Runs n mutants and reports the exact terminal record the runner parses.
 (def- run-tier ((n i64)) -> str (!io !fs-ro)

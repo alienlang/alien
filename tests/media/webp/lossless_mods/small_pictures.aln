@@ -1,0 +1,44 @@
+;;; Random small lossless pictures, as VP8L files and as the alpha of a lossy picture.
+
+(module lossless_mods.small_pictures
+  (import result :as res)
+  (import image :as img)
+  (import webp_rows_common :only (check unwrap rnd pick bits bits-str tree-one tree-full sym8 sym9 ll-head chunk
+            riff by-rows whole err-of))
+  (import webp_rows_lossy :only (tiny-lossy with-alpha))
+  (export test-small)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small pictures: the ring holds all of them and is shorter than the longest match (4,096 pixels)
+  ;; ---------------------------------------------------------------------------
+  ;; Tokens from pixel i to n: literals, short matches (25 to 32 pixels) and rare long ones (3,073 to 4,096), at distances of 1 to 8
+  ;; pixels and rarely of up to 7 rows. A match may start before the first pixel or end behind the last one. cc: with symbols of a 2-entry color cache.
+  (def- small-body ((i i64) (n i64) (cc bool) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc
+      (let* ((s1 (rnd s)) (s2 (rnd s1)) (s3 (rnd s2)) (d (if (fx= (pick s1 900) 1) (pick s2 32) (fx+ 24 (pick s2 8)))) (q (pick s1 500)))
+        (cond
+          ((fx= q 0) (small-body (fx+ i 4096) n cc s3 (bits d 5 (bits (pick s3 1024) 10 (sym9 (if cc 2 3) acc)))))
+          ((fx< q (if (or (fx< i 8) (fx< (fx- n i) 32)) 5 70)) (let ((l (pick s3 8))) (small-body (fx+ i (fx+ 25 l)) n cc s3 (bits d 5 (bits l 3 (sym9 1 acc))))))
+          ((and cc (fx< q 170)) (small-body (fx+ i 1) n cc s3 (sym9 3 acc)))
+          (t (small-body (fx+ i 1) n cc s3 (sym8 (pick s2 254) acc)))))))
+
+  ;; The main image of such a picture, behind acc; without the padding when tail, so that the checked reader decodes it.
+  (def- small-stream ((n i64) (cc bool) (tail bool) (s i64) (acc (list i64))) -> str
+    (let* ((a (bits 0 1 (if cc (bits 1 4 (bits 1 1 acc)) (bits 0 1 acc)))) (g (tree-full (if cc 282 280) 254 (if cc (list 254 265 279 281) (list 254 265 278 279)) a))
+           (r (bits-str (small-body 0 n cc s (tree-one 13 (tree-one 255 (tree-one 9 (tree-one 40 g))))))))
+      (if tail (sub r 0 (fx- (len r) 40)) r)))
+
+  ;; Both decoders refuse s with the same error, or give the same pixels: 1 when they decode it.
+  (def- same-answer ((msg str) (s str) (w i64) (h i64)) -> i64 (!io)
+    (match (whole s)
+      ((res/Err e) (check (equal (err-of (by-rows s w h w h 1)) e) (cat msg ": " e ", rows: " (err-of (by-rows s w h w h 1)))))
+      ((res/Ok im) (fx+ 1 (check (equal (unwrap (by-rows s w h w h 1) msg) (img/image-bytes im)) (cat msg ": the same pixels"))))))
+
+  ;; Random small pictures as VP8L files and as the alpha of a lossy picture, with and without color cache, for the fast and the
+  ;; checked reader. Returns how many of them decode.
+  (def test-small ((n i64) (s i64) (good i64)) -> i64 (!io)
+    (if (fx= n 0) good
+      (let* ((s1 (rnd s)) (s2 (rnd s1)) (w (fx+ 1 (pick s1 70))) (h (fx+ 1 (pick s2 58))) (cc (fx= (fxand n 1) 1)) (tail (fx= (fxand n 2) 2)) (m (cat "small picture " (str n)))
+             (g1 (same-answer m (riff (chunk "VP8L" (small-stream (fx* w h) cc tail s2 (bits 0 1 (ll-head w h))))) w h))
+             (g2 (same-answer (cat m " as alpha") (with-alpha (tiny-lossy) 10 10 1 (small-stream 100 cc tail (rnd s2) (bits 0 1 nil)) "") 10 10)))
+        (test-small (fx- n 1) (rnd (fx+ s2 n)) (fx+ good (fx+ g1 g2)))))))

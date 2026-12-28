@@ -1,0 +1,13 @@
+;;; Path flattening shared by the affine buffer and batched fill checks.
+
+(module raster.fill_mods.edges
+  (import result :as res)
+  (import raster_path :as rp)
+  (import raster :as r)
+  (export ok-edges)
+
+  ;; Helper that flattens a Path into packed Edges for FillOp parity testing.
+  (def ok-edges ((p rp/Path) (tag str)) -> rp/Edges
+    (match (rp/path-flatten-edges p 0.25 (r/raster-default-limits))
+      ((res/Ok ed) ed)
+      ((res/Err e) (error (cat tag ": " e))))))
