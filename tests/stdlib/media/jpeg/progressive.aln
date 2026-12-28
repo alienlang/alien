@@ -1,0 +1,204 @@
+;;; Progressive JPEG regressions: R5 parity, many scans, lazy allocation, preallocation bombs and
+;;; successive-approximation scans.
+
+(module jpeg.progressive
+  (export test-prog-r5-regressions test-prog-256-scans-o1-stack test-sof2-lazy-alloc-and-huff-wrap
+            test-sos-prealloc-bombs test-prog-al2-ah2-and-dry-zrl)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpeg)
+  (import jpeg_huff :as jh)
+  (import jpeg_color :as jcol)
+  (import jpeg.fixtures :only (unhex jerr? check-jpeg rep-s push-rep-byte mk-const-dqt fx-prog-420-10scan-al2
+          fx-prog-420-zrl-al2))
+
+  ;; Regressions for Wave 20 progressive R5 flt=19: DC-only non-AVX2/Wasm32 parity, vpmullw s16 dequant overflow,
+  ;; duplicate SOI & unsupported SOF3 rejection, post-SOF2 APP14-RGB colorspace change, and bh0 > 4096 tall frame.
+  (def test-prog-r5-regressions () -> bool
+    (let* ((soi (unhex "ffd8"))
+           (eoi (unhex "ffd9"))
+           (dht-dc (unhex "ffc400160001010100000000000000000000000000000801"))
+           (dht-ac (unhex "ffc4001510010100000000000000000000000000000008"))
+           (sof2-16 (unhex "ffc20011080010001003012200021100031100"))
+           (sos-dc-hdr (unhex "ffda000c03010002000300000000"))
+           (sos-ac-hdr (unhex "ffda0008010100013f00"))
+           ;; 1. DC-only 16x16 progressive 4:2:0 must decode white (255,255,255) on both AVX2 and Wasm32 (not dark green).
+           (j-dc (cat soi (mk-const-dqt 8) dht-dc sof2-16 sos-dc-hdr (unhex "b201") eoi))
+           (dc-ok (match (jpeg/jpeg-decode-image j-dc)
+                    ((res/Ok im)
+                     (let ((bs (img/image-bytes im)))
+                       (and (fx= (u8-vec-ref bs 0) 255) (fx= (u8-vec-ref bs 1) 255) (fx= (u8-vec-ref bs 2) 255))))
+                    ((res/Err _) nil)))
+           ;; 2. High-quant AC (q=255, coef[1]=+200 -> 51000) must not wrap vpmullw and invert white/black.
+           (j-ovf (cat soi (mk-const-dqt 255) dht-dc dht-ac sof2-16 sos-dc-hdr (unhex "00")
+                       sos-ac-hdr (unhex "b203") eoi))
+           (ovf-ok (match (jpeg/jpeg-decode-image j-ovf)
+                     ((res/Ok im)
+                      (let ((bs (img/image-bytes im)))
+                        (and (fx= (u8-vec-ref bs 0) 255) (fx= (u8-vec-ref bs 21) 0))))
+                     ((res/Err _) nil)))
+           ;; 3. Duplicate SOI and unsupported SOF3 after SOF2 must be rejected.
+           (j-soi (cat soi (mk-const-dqt 8) dht-dc sof2-16 soi sos-dc-hdr (unhex "00") eoi))
+           (j-sof3 (cat soi (mk-const-dqt 8) dht-dc sof2-16 (unhex "ffc30002") sos-dc-hdr (unhex "00") eoi))
+           (mk-ok (and (res/err-p (jpeg/jpeg-decode-image j-soi))
+                       (res/err-p (jpeg/jpeg-decode-image j-sof3))))
+           ;; 4. Post-SOF2 APP14 Adobe RGB (transform=0) must decode as RGB (255,128,128), not YCbCr (255,255,255).
+           (app14 (cat (unhex "ffee000e") "Adobe" (unhex "00640000000000")))
+           (j-rgb (cat soi (mk-const-dqt 8) dht-dc sof2-16 app14 sos-dc-hdr (unhex "b201") eoi))
+           (rgb-ok (match (jpeg/jpeg-decode-image j-rgb)
+                     ((res/Ok im)
+                      (let ((bs (img/image-bytes im)))
+                        (and (fx= (u8-vec-ref bs 0) 255) (fx= (u8-vec-ref bs 1) 128) (fx= (u8-vec-ref bs 2) 128))))
+                     ((res/Err _) nil)))
+           ;; 5. Valid 16x32784 progressive 4:2:0 (bh0=4098 > 4096) must fall back cleanly without OOB trap.
+           (sof2-tall (unhex "ffc20011088010001003012200021100031100"))
+           (zeros (strbuf-to-str (push-rep-byte (strbuf-new 1540) 0 1540 0)))
+           (j-tall (cat soi (mk-const-dqt 8) dht-dc sof2-tall sos-dc-hdr zeros eoi))
+           (lim-tall (img/image-limits 65536 65536 67108864 268435456))
+           (tall-ok (match (jpeg/jpeg-decode-image-opts j-tall (jpeg/jpeg-opts lim-tall nil))
+                      ((res/Ok im) (and (fx= (img/image-width im) 16) (fx= (img/image-height im) 32784)))
+                      ((res/Err _) nil)))
+           ;; 6. prog-idct-r5-hw-ok? never traps and matches prog-render-420-r5 (empty fallback on non-AVX2/Wasm32 or short coefs).
+           (hw-ok (jcol/prog-idct-r5-hw-ok?))
+           (q1 (i64-vec-make 64 1))
+           (r-probe (jcol/prog-render-420-r5 16 16 (u8-vec-make 512 0) (u8-vec-make 128 0) (u8-vec-make 128 0)
+                                             q1 q1 q1 2 2 1 1))
+           (r-short (jcol/prog-render-420-r5 16 16 (u8-vec-make 64 0) (u8-vec-make 128 0) (u8-vec-make 128 0)
+                                             q1 q1 q1 2 2 1 1))
+           (probe-ok (and (fx= (u8-vec-len r-short) 0)
+                          (if hw-ok (fx= (u8-vec-len r-probe) 768) (fx= (u8-vec-len r-probe) 0))))
+           ;; 7. Progressive 4:2:0 JPEG with 11-bit DC Huffman codes must decode exact blue (128,111,217) via R5 slow DC path.
+           (dht11-0 (unhex "ffc4001f00000000000000000000000c0000000000000102030405060708090a0b"))
+           (dht11-1 (unhex "ffc4001f01000000000000000000000c0000000000000102030405060708090a0b"))
+           (sof2-32 (unhex "ffc20011080010002003012200021100031100"))
+           (sos-dc11 (unhex "ffda000c03010002100310000000"))
+           (ent11 (unhex "000000000000139000000000000000000007"))
+           (j-dc11 (cat soi (mk-const-dqt 1) sof2-32 dht11-0 dht11-1 sos-dc11 ent11 eoi))
+           (dc11-ok (match (jpeg/jpeg-decode-image j-dc11)
+                      ((res/Ok im)
+                       (let ((bs (img/image-bytes im)))
+                         (and (fx= (u8-vec-ref bs 0) 128) (fx= (u8-vec-ref bs 1) 111) (fx= (u8-vec-ref bs 2) 217)
+                              (fx= (u8-vec-ref bs 48) 128) (fx= (u8-vec-ref bs 49) 111) (fx= (u8-vec-ref bs 50) 217))))
+                      ((res/Err _) nil))))
+      (and dc-ok ovf-ok mk-ok rgb-ok tall-ok probe-ok dc11-ok)))
+
+  ;; Appends non-overlapping single-band progressive AC scans Ss=k..kmax (Ah, Al) for component cid onto sb.
+  (def- push-prog-ac-bands ((cid i64) (k i64) (kmax i64) (ah i64) (al i64) (sb !strbuf)) -> !strbuf
+    (if (fx> k kmax)
+      sb
+      (let ((sos (bytes-concat (list (bytes-byte 255) (bytes-byte 218) (bytes-byte 0) (bytes-byte 8)
+                                     (bytes-byte 1) (bytes-byte cid) (bytes-byte 0)
+                                     (bytes-byte k) (bytes-byte k) (bytes-byte (fxor (fxshl ah 4) al))
+                                     (bytes-byte 127)))))
+        (push-prog-ac-bands cid (fx+ k 1) kmax ah al (strbuf-push-str! sb sos)))))
+
+  ;; Builds a valid 8x8 3-component progressive JPEG with 256 (extra-ref=1) or 257 (extra-ref=2) non-overlapping SOS scans
+  ;; to verify O(1) stack depth in marker-loop on Wasm32 --wasm-compact --wasm-no-tail-call.
+  (def- build-256-scan-prog-jpeg ((extra-ref i64)) -> str
+    (let* ((soi (unhex "ffd8"))
+           (dqt (mk-const-dqt 1))
+           (sof2 (unhex "ffc20011080008000803011100021100031100"))
+           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+           (dc1 (unhex "ffda00080101000000007f"))
+           (dc2 (unhex "ffda00080102000000007f"))
+           (dc3 (unhex "ffda00080103000000007f"))
+           ((s0 !strbuf) (strbuf-new 4096))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s0 soi) dqt) sof2) dht-dc) dht-ac))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 dc1) dc2) dc3))
+           ((s3 !strbuf) (push-prog-ac-bands 1 1 63 0 1 s2))
+           ((s4 !strbuf) (push-prog-ac-bands 2 1 63 0 1 s3))
+           ((s5 !strbuf) (push-prog-ac-bands 3 1 63 0 1 s4))
+           ((s6 !strbuf) (push-prog-ac-bands 1 1 63 1 0 s5))
+           ((s7 !strbuf) (push-prog-ac-bands 2 1 extra-ref 1 0 s6)))
+      (strbuf-to-str (strbuf-push-str! s7 (unhex "ffd9")))))
+
+  ;; Regression: 256-scan progressive JPEG must decode cleanly in O(1) stack on Wasm32 --wasm-compact --wasm-no-tail-call
+  ;; (marker-loop self-tail-recursive), and 257 scans must be rejected cleanly.
+  (def test-prog-256-scans-o1-stack () -> bool
+    (let* ((j256 (build-256-scan-prog-jpeg 1))
+           (j257 (build-256-scan-prog-jpeg 2))
+           (ok256 (match (jpeg/jpeg-decode j256)
+                    ((res/Ok d) (and (fx= (img/image-width (jpeg/jpegdecoded-image d)) 8)
+                                     (fx= (img/image-height (jpeg/jpegdecoded-image d)) 8)))
+                    ((res/Err _) nil)))
+           (rej257 (match (jpeg/jpeg-decode j257)
+                     ((res/Err m) (equal m "jpeg: too many SOS scans"))
+                     ((res/Ok _) nil))))
+      (and ok256 rej257)))
+
+  ;; Regression: truncated 21-byte SOF2 progressive JPEG headers must fail closed without pre-allocating
+  ;; 48-108 MiB coefficient planes, and jpeg_huff/build-huff-table must reject 61-bit off+16 wraparound.
+  (def test-sof2-lazy-alloc-and-huff-wrap () -> bool
+    (let* ((fxmax 1152921504606846975)
+           (s4k (unhex "ffd8ffc20011081000100003012200021100031100"))
+           (s6k (unhex "ffd8ffc20011081800180003012200021100031100"))
+           (big-lim (img/image-limits-i64 16384 16384 67108864 268435456))
+           (big-opts (jpeg/jpegopts-with-limits (jpeg/jpeg-default-opts) big-lim))
+           (ok-4k (match (jpeg/jpeg-decode s4k) ((res/Err _) t) ((res/Ok _) nil)))
+           (ok-6k (match (jpeg/jpeg-decode-opts s6k big-opts) ((res/Err _) t) ((res/Ok _) nil)))
+           (h-wrap (res/err-p (jh/build-huff-table "0123456789abcdef" (fx- fxmax 15) 16 0)))
+           (h-max (res/err-p (jh/build-huff-table "0123456789abcdef" fxmax 16 0)))
+           (h-neg (res/err-p (jh/build-huff-table "0123456789abcdef" -1 16 0)))
+           (h-oob (res/err-p (jh/build-huff-table "0123456789abcdef" 0 32 0))))
+      (and ok-4k ok-6k h-wrap h-max h-neg h-oob)))
+
+  ;; Regression: tiny truncated 4096x4096 baseline, progressive AC, and progressive DC SOS scans, plus 204-byte
+  ;; 8192x8192 EOB14 progressive AC scans with immediate EOI + padding, must reject before allocating 64-132 MiB planes.
+  (def test-sos-prealloc-bombs () -> bool
+    (let* ((soi (unhex "ffd8"))
+           (dqt (mk-const-dqt 1))
+           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+           (dht-eob14 (unhex "ffc400141001000000000000000000000000000000e0"))
+           (hdr (cat soi (cat dqt (cat dht-dc dht-ac))))
+           (sof0 (unhex "ffc00014081000100004011100021100031100041100"))
+           (sof2 (unhex "ffc20014081000100004011100021100031100041100"))
+           (sof2-8k444 (unhex "ffc20011082000200003011100021100031100"))
+           (sof2-8k420 (unhex "ffc20011082000200003012200021100031100"))
+           (sos-b (unhex "ffda000e040100020003000400003f0000"))
+           (sos-pa (unhex "ffda0008010100013f0000"))
+           (sos-pd (unhex "ffda000e04010002000300040000000000"))
+           (sos-eob (cat (unhex "ffda0008010100013f00ffd9") (bytes-from-tvec (u8-vec-make 80 0) 0 80)))
+           (j-base (cat hdr (cat sof0 sos-b)))
+           (j-pac (cat hdr (cat sof2 sos-pa)))
+           (j-pdc (cat hdr (cat sof2 sos-pd)))
+           (j-eob444 (cat soi (cat dqt (cat sof2-8k444 (cat dht-eob14 sos-eob)))))
+           (j-eob420 (cat soi (cat dqt (cat sof2-8k420 (cat dht-eob14 sos-eob))))))
+      (and (match (jpeg/jpeg-decode j-base) ((res/Err m) (equal m "jpeg: truncated entropy-coded scan")) (_ nil))
+           (match (jpeg/jpeg-decode j-pac) ((res/Err m) (equal m "jpeg: truncated entropy-coded scan")) (_ nil))
+           (match (jpeg/jpeg-decode j-pdc) ((res/Err m) (equal m "jpeg: truncated entropy-coded scan")) (_ nil))
+           (match (jpeg/jpeg-decode j-eob444) ((res/Err m) (equal m "jpeg: truncated entropy-coded scan")) (_ nil))
+           (match (jpeg/jpeg-decode j-eob420) ((res/Err m) (equal m "jpeg: truncated entropy-coded scan")) (_ nil)))))
+
+  ;; Regression: 4:2:0 10-scan Al=2/Ah=2 progressive JPEG parity (x86-64/AArch64/Wasm32) plus prog-ac-dry-loop
+  ;; ZRL at k=48 acceptance vs k=49 rejection and libjpeg-tolerant DRI padding before RST0 on >=16384-block scans.
+  (def test-prog-al2-ah2-and-dry-zrl () -> bool
+    (let* ((p10-ok (check-jpeg (fx-prog-420-10scan-al2) 32 32 3 523950492 0 t 's420))
+           (pzrl-ok (check-jpeg (fx-prog-420-zrl-al2) 32 32 3 2026402561 0 t 's420))
+           (soi (unhex "ffd8ffe000104a46494600010100000100010000"))
+           (dqt (mk-const-dqt 1))
+           (sof2 (unhex "ffc20011080410040003012200021100031100"))
+           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+           (dc-scan (cat (unhex "ffda000c03010002000300000000") (rep-s (bytes-byte 0) 3120)))
+           (ac-hdr (unhex "ffda0008010100013f02"))
+           (eoi (unhex "ffd9"))
+           (pfx (cat soi (cat dqt (cat sof2 (cat dht-dc dc-scan)))))
+           ;; 1024x1040 (16640 Y blocks >= 16384, 4-byte Al=2 AC scan < 2080 B): k=48 ZRL accept vs k=49 ZRL reject.
+           (dht-k48 (unhex "ffc400161001010100000000000000000000000000e0f0e1"))
+           (dht-k49 (unhex "ffc400161001010100000000000000000000000000e0f0f1"))
+           (j-k48 (cat pfx (cat dht-k48 (cat ac-hdr (cat (unhex "ad807fff00") eoi)))))
+           (j-k49 (cat pfx (cat dht-k49 (cat ac-hdr (cat (unhex "ad807fff00") eoi)))))
+           (dry-k48-ok (match (jpeg/jpeg-decode j-k48)
+                         ((res/Ok d) (and (fx= (img/image-width (jpeg/jpegdecoded-image d)) 1024)
+                                          (fx= (img/image-height (jpeg/jpegdecoded-image d)) 1040)))
+                         ((res/Err _) nil)))
+           (dry-k49-rej (jerr? (jpeg/jpeg-decode j-k49)))
+           ;; DRI=8320 with trailing pad byte 0x55 before RST0 inside prog-ac-dry-loop (16640 Y blocks, 7-byte Al=2 scan).
+           (dht-d0 (unhex "ffc400141001000000000000000000000000000000d0"))
+           (dri-seg (unhex "ffdd00042080"))
+           (j-dri (cat pfx (cat dht-d0 (cat dri-seg (cat ac-hdr (cat (unhex "020355ffd00203") eoi))))))
+           (dry-dri-ok (match (jpeg/jpeg-decode j-dri)
+                         ((res/Ok d) (fx= (img/image-width (jpeg/jpegdecoded-image d)) 1024))
+                         ((res/Err _) nil))))
+      (and p10-ok pzrl-ok dry-k48-ok dry-k49-rej dry-dri-ok))))
