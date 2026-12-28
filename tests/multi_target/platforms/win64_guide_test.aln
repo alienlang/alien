@@ -623,7 +623,7 @@
                          "08fbd5010ebe9a013fc4399fb4bc441a30a191417bbbc24632a31529edc95e58")))
          (stock-build (pin-problem mt
                         (list "win64-stock-crossbuild" "Compile stock programs, a --lib object and stand-in installer tools"
-                          "bash" "b93d047c008df28d0be005caff41179c4402fc3377e33299d2a04815118de567")))
+                          "bash" "c74d961246f16bf3ecc5687c5e6f34b35852d1a03c4fcd3ed20bd87e68f82962")))
          (stock-steps (pin-problem mt
                         (list "windows-x64-stock" "Link with the x64 Windows SDK" "cmd"
                           "779733c719c6abe260f60556141f56bd7b994518fcf0bea934975c167924e601")))
@@ -634,7 +634,7 @@
                         "402b06a332ae9a89ece33171470f7f9411477e9d46a06aed59ca7054b82a0e56")))
          (install (pin-problem mt
                     (list "windows-x64-stock" "Test install.ps1 under Windows PowerShell 5.1 and PowerShell 7" "pwsh"
-                      "89a38f17cd0be184e68d24284349de5b7a72d9bbddbdc81ae6e5e3918361ef41")))
+                      "af9e2e9789aded3164d14fc04a6aa26fa87f103d28d1f3d14cf7e4ee8b0ac197")))
          (acr-build (pin-problem acr
                       (list "cross-build" "Emit COFF objects via public CLI" "bash"
                         "6cdf3147c74b039e8e7f41e78ef2b2a3831a5d9892e66e59df1d693321feaa82")))

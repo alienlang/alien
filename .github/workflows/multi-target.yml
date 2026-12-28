@@ -1842,15 +1842,16 @@ jobs:
           cat > "$W/tool.aln" <<'EOF'
           (import str :as s)
           (def xa-cli-main () -> i64 (!io !fs-ro)
-            (print (cat "alien " (s/trim (read-file (cat (car (sys-argv)) "\\..\\..\\VERSION")))))
+            (let* ((exe (car (sys-argv))) (bin (sub exe 0 (s/last-index-of exe "\\"))))
+              (print (cat "alien " (s/trim (read-file (cat bin "\\..\\VERSION"))))))
             0)
           EOF
           # The same tool, but it fails once it runs through the installer's current junction.
           cat > "$W/late.aln" <<'EOF'
           (import str :as s)
           (def xa-cli-main () -> i64 (!io !fs-ro)
-            (let ((exe (car (sys-argv))))
-              (print (cat "alien " (s/trim (read-file (cat exe "\\..\\..\\VERSION")))))
+            (let* ((exe (car (sys-argv))) (bin (sub exe 0 (s/last-index-of exe "\\"))))
+              (print (cat "alien " (s/trim (read-file (cat bin "\\..\\VERSION")))))
               (if (s/contains exe "\\current\\") 1 0)))
           EOF
           cat > "$W/host.c" <<'EOF'
@@ -2003,10 +2004,11 @@ jobs:
           }
           $userPath = Get-UserPath
           $env:PATH_CHECK = "$env:RUNNER_TEMP\check-user-path.ps1"
+          # Single quotes, because "" inside $() in a double-quoted string is one escaped quote, not an empty string.
           Set-Content -LiteralPath $env:PATH_CHECK @(
             'function Assert-UserPath([string]$Want, [string]$When) {'
             '  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")'
-            '  try { $got = if ($key.GetValueNames() -notcontains "Path") { "none" } else { "$($key.GetValueKind("Path")) $($key.GetValue("Path", "", "DoNotExpandEnvironmentNames"))" } }'
+            '  try { $got = if ($key.GetValueNames() -notcontains "Path") { "none" } else { "$($key.GetValueKind(''Path'')) $($key.GetValue(''Path'', '''', ''DoNotExpandEnvironmentNames''))" } }'
             '  finally { $key.Dispose() }'
             '  if ($got -cne $Want) { throw "user PATH $When is $got, expected $Want" }'
             '}')
@@ -2085,7 +2087,7 @@ jobs:
           function Test-Retry([string]$Shell, [string]$Fault) {
             $env:FAULT = $Fault; $env:ALIEN_VERSION = 'latest'; $env:USER_PATH = $userPath
             $log = Invoke-Session $Shell @(
-              '. $env:PATH_CHECK'
+              'try { . $env:PATH_CHECK } catch { $_; exit 1 }'
               '& $env:ENABLED -NoModifyPath'
               'if ($LASTEXITCODE -ne 1) { throw "the faulted install exited with $LASTEXITCODE" }'
               'Assert-UserPath $env:USER_PATH "after the failed install"'
@@ -2250,7 +2252,7 @@ jobs:
             # Install three times in one session, checking the raw value and its type after each invocation. Undo
             # the first PATH edit, so that the second repeats it there and the third must be a no-op.
             $sessionLines = @(
-              '. $env:PATH_CHECK'
+              'try { . $env:PATH_CHECK } catch { $_; exit 1 }'
               '& $env:ENABLED; if ($LASTEXITCODE) { exit 1 }'
               'Assert-UserPath $env:WANT_PATH "after the first install"'
               '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true).SetValue("Path", $env:BEFORE, $env:KIND)'
