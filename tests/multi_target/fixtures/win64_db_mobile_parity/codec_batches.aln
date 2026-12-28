@@ -1,0 +1,160 @@
+;;; tests/multi_target/fixtures/win64_db_mobile_parity/codec_batches.aln
+;;; ADSC/ADMW/ADMM/ADRS codecs, checked u60 math and canonical row values (lib/db_mobile/codec.aln)
+;;; for win64_db_mobile_parity_test.aln. Every printed line comes from w/check or w/holds against
+;;; a literal known answer or a value recomputed here from its generator alone. Reference values:
+;;; u60-to-dec(1152921504606846975) = "1152921504606846975", checked add/mul overflow to -1, and
+;;; canonical -0.0 encoding matching +0.0 bytes.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import dbm_show :as w)
+
+;; CodecErr code of a result, or 0 when it succeeded.
+(def- (err-code a) ((r (res/Result a cd/CodecErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (cd/codec-err-code e))))
+
+;; Success value of a Result str, or "" when it failed.
+(def- ok-str ((r (res/Result str cd/CodecErr))) -> str
+  (match r ((res/Ok s) s) ((res/Err _) "")))
+
+;; Value of a call that must succeed, stopping with its codec message.
+(def- must-codec ((r (res/Result str cd/CodecErr))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error (cd/codec-err-msg e)))))
+
+;; Outcome of a codec encode with an OK/ERR prefix, so an Err never equals an Ok empty result.
+(def- ok-pref ((r (res/Result str cd/CodecErr))) -> str
+  (match r ((res/Ok s) (cat "OK:" s)) ((res/Err e) (cat "ERR:" (cd/codec-err-msg e)))))
+
+;; Build a synced table: id:i64, title:str<=64, one index.
+(def- mk-synced-tbl ((tid i64) (tname str)) -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil "")) (c1 (dbt/make-coldef "title" 'str t ""))
+         (ix (dbt/make-indexdef "idx_title" "title" t)) (mi (val/make-mobileindex ix nil 1))
+         (sc (dbt/make-tableschema tid tname 1 "id" (list c0 c1) (list ix) 'cell))
+         (cids (vec-set (vec 1 0) 1 2))
+         (lims (vec-set (vec (val/col-limit-int-range -1000 1000000) (val/col-limit-none)) 1 (val/col-limit-bytes 64))))
+    (val/make-mobiletable sc cids lims (val/SyncCell) (list mi) 1)))
+
+;; Checked u60 math and decimal formatting.
+(def- math-edges () -> str
+  (cat
+    (w/check "codec u60-to-dec zero" (cd/u60-to-dec 0) "0")
+    (w/check "codec u60-to-dec small" (cd/u60-to-dec 1700) "1700")
+    (w/check "codec u60-to-dec max" (cd/u60-to-dec 1152921504606846975) "1152921504606846975")
+    (w/check "codec add edges"
+      (list (cd/add-u60 100 17) (cd/add-u60 1152921504606846975 1) (cd/add-u60 -1 5) (cd/add-u60 5 -1))
+      (list 117 -1 -1 -1))
+    (w/check "codec mul edges"
+      (list (cd/mul-u60 100 17) (cd/mul-u60 1152921504606846975 2) (cd/mul-u60 0 1152921504606846975)
+            (cd/mul-u60 -1 5))
+      (list 1700 -1 0 -1))
+    (w/check "codec err codes"
+      (list (cd/codec-err-code (cd/CodecBadArg)) (cd/codec-err-code (cd/CodecSchemaErr))
+            (cd/codec-err-code (cd/CodecBadPayload)))
+      (list 1 2 3))
+    (w/check "codec bad payload text"
+      (cd/codec-err-msg (cd/CodecBadPayload)) "admc: corrupt or non-canonical binary payload")))
+
+;; ADSC roundtrip with canonical table ordering.
+(def- adsc-roundtrip () -> str
+  (let* ((t1 (mk-synced-tbl 1 "notes"))
+         (b1 (must-codec (cd/adsc-encode 1 (list t1))))
+         (dec (cd/adsc-decode b1)))
+    (cat
+      (w/check "codec adsc magic" (sub b1 0 4) "ADSC")
+      (w/check "codec adsc version" (bytes-u32-at b1 4) 1)
+      (w/check "codec adsc table count" (bytes-u16-at b1 12) 1)
+      (w/check "codec adsc decoded version"
+        (match dec ((res/Ok p) (cd/adscpayload-schema-version p)) ((res/Err _) -1)) 1)
+      (w/check "codec adsc re-encodes identical"
+        (match dec ((res/Ok p) (ok-str (cd/adsc-encode 1 (cd/adscpayload-tables p)))) ((res/Err _) "")) b1)
+      (w/check "codec adsc bad schema ver" (err-code (cd/adsc-encode 0 (list t1))) 1)
+      (w/check "codec adsc truncated refused" (err-code (cd/adsc-decode (sub b1 0 13))) 3))))
+
+;; ADMW roundtrip with canonical -0.0 and positive float comparison.
+(def- admw-roundtrip () -> str
+  (let* ((neg-zero (f64* -1.0 0.0))
+         (r1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "hello"))))
+         (enc (must-codec (cd/admw-encode (list (cd/OpPut 1 r1) (cd/OpDel 1 1)))))
+         (dec (cd/admw-decode enc))
+         (rpos (dbt/make-dbrow 1 (vec (dbt/DbReal 2.5))))
+         (enc-pos (ok-str (cd/admw-encode (list (cd/OpPut 1 rpos)))))
+         (fpos (match (cd/admw-decode enc-pos)
+                 ((res/Ok ops) (match (car ops) ((cd/OpPut _ row) (match (vec-ref (dbt/dbrow-vals row) 0) ((dbt/DbReal r) r) (_ 0.0))) (_ 0.0)))
+                 ((res/Err _) 0.0))))
+    (cat
+      (w/check "codec admw magic" (sub enc 0 4) "ADMW")
+      (w/check "codec admw version" (bytes-u32-at enc 4) 1)
+      (w/check "codec admw op count"
+        (match dec ((res/Ok ops) (len ops)) ((res/Err _) -1)) 2)
+      (w/check "codec admw err truncated" (err-code (cd/admw-decode (sub enc 0 5))) 3)
+      (w/check "codec admw neg zero succeeds"
+        (err-code (cd/admw-encode (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbReal neg-zero))))))) 0)
+      (w/check "codec admw pos zero succeeds"
+        (err-code (cd/admw-encode (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbReal 0.0))))))) 0)
+      (w/check "codec admw neg zero encodes canonical"
+        (ok-pref (cd/admw-encode (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbReal neg-zero)))))))
+        (ok-pref (cd/admw-encode (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbReal 0.0))))))))
+      (w/check "codec admw float exact bits" (f64->bits fpos) (f64->bits 2.5)))))
+
+;; ADMM migrate frames and ADRS checkpoints.
+(def- frames () -> str
+  (let* ((t1 (mk-synced-tbl 1 "notes"))
+         (schema-bytes (must-codec (cd/adsc-encode 1 (list t1))))
+         (mig (must-codec (cd/admm-encode nil 1 schema-bytes)))
+         (mig-dec (cd/admm-decode mig))
+         (rows (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "a")))
+                     (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "b")))))
+         (ck (must-codec (cd/adrs-encode schema-bytes (list (cd/make-adrstablerows 1 rows)))))
+         (ck-dec (cd/adrs-decode ck)))
+    (cat
+      (w/check "codec admm magic" (sub mig 0 4) "ADMM")
+      (w/check "codec admm rebuild flag"
+        (match mig-dec ((res/Ok p) (cat "OK:" (if (cd/admmpayload-rebuild-flag p) "t" "nil")))
+                      ((res/Err e) (cat "ERR:" (cd/codec-err-msg e)))) "OK:nil")
+      (w/check "codec adrs magic" (sub ck 0 4) "ADRS")
+      (w/check "codec adrs row count"
+        (match ck-dec ((res/Ok p) (len (cd/adrstablerows-rows (car (cd/adrspayload-table-rows p)))))
+                      ((res/Err _) -1)) 2)
+      (w/check "codec adrs row pks"
+        (match ck-dec
+          ((res/Ok p) (let ((rs (cd/adrstablerows-rows (car (cd/adrspayload-table-rows p)))))
+                         (list (dbt/dbrow-pk (car rs)) (dbt/dbrow-pk (car (cdr rs))))))
+          ((res/Err _) (list -99 -99))) (list 1 2))
+      (w/check "codec adrs row vals"
+        (match ck-dec
+          ((res/Ok p) (let ((rs (cd/adrstablerows-rows (car (cd/adrspayload-table-rows p)))))
+                         (list (match (vec-ref (dbt/dbrow-vals (car rs)) 0) ((dbt/DbInt n) n) (_ -99))
+                               (match (vec-ref (dbt/dbrow-vals (car rs)) 1) ((dbt/DbText s) s) (_ "MISSING"))
+                               (match (vec-ref (dbt/dbrow-vals (car (cdr rs))) 0) ((dbt/DbInt n) n) (_ -99))
+                               (match (vec-ref (dbt/dbrow-vals (car (cdr rs))) 1) ((dbt/DbText s) s) (_ "MISSING")))))
+          ((res/Err _) (list -99 "MISSING" -99 "MISSING"))) (list 1 "a" 2 "b"))
+      (w/check "codec adrs bad magic" (err-code (cd/adrs-decode (cat "XXXX" (sub ck 4 (len ck))))) 3)
+      (w/check "codec admm trunc refused" (err-code (cd/admm-decode (sub mig 0 10))) 3))))
+
+;; Row value codec: canonical bytes and exact size math.
+(def- row-values () -> str
+  (let* ((vs (vec (dbt/DbInt 42) (dbt/DbText "hi") (dbt/DbBool t)))
+         ((sb !strbuf) (cd/push-row-vals! (strbuf-new 64) vs))
+         (enc (strbuf-to-str sb))
+         (dec (cd/dec-row-vals enc 0 (len enc))))
+    (cat
+      (w/check "codec row vals length" (match dec ((res/Ok v) (vec-len v)) ((res/Err _) -1)) 3)
+      (w/check "codec row vals int"
+        (match dec ((res/Ok v) (match (vec-ref v 0) ((dbt/DbInt n) n) (_ -1))) ((res/Err _) -1)) 42)
+      (w/check "codec row vals truncated" (err-code (cd/dec-row-vals (sub enc 0 3) 0 3)) 3)
+      (w/check "codec valid vals empty" (cd/valid-vals-p (vec) 0 0) t)
+      (w/holds "codec tid in empty false" (not (cd/tid-in-mts-p 1 nil)) nil))))
+
+;; Chunk and migration limit edges.
+(def- limits () -> str
+  (cat
+    (w/check "codec adsm chunks empty" (cd/adsm-v2-chunks-valid-p "" 0 0 0) t)
+    (w/check "codec adsm chunks bad" (cd/adsm-v2-chunks-valid-p "ab" 0 2 1) nil)
+    (w/check "codec row mv size positive" (cd/row-mv-wire-size (dbt/make-dbrow 1 (vec (dbt/DbInt 1)))) 28)
+    (w/holds "codec packed chunk nonempty" (fx> (cd/CHUNK-VEC-BYTES) 0) (cd/CHUNK-VEC-BYTES))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (math-edges) (adsc-roundtrip) (admw-roundtrip) (frames) (row-values) (limits))))

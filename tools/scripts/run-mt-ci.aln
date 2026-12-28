@@ -141,6 +141,7 @@
     "win64_large_buf_mem_parity_test.aln"
     "win64_ops_resilience_parity_test.aln"
     "win64_stdlib_core_parity_test.aln"
+    "win64_db_mobile_parity_test.aln"
     "win64_engine_state_parity_test.aln"
     "win64_db_otel_guards_parity_test.aln"
     "win64_mvc_auth_policy_parity_test.aln"

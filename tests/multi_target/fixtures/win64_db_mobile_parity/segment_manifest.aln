@@ -1,0 +1,260 @@
+;;; tests/multi_target/fixtures/win64_db_mobile_parity/segment_manifest.aln
+;;; ADMN v1 manifest slots and ADMS v1/v2 segment envelopes (lib/db_mobile/segment.aln) for
+;;; win64_db_mobile_parity_test.aln. Every printed line comes from w/check or w/holds against a
+;;; literal known answer or a value recomputed here from its generator alone, never from a run.
+;;; Reference vectors: CRC32C("123456789") = 3808858755 (RFC 3720), U60-MAX = 1152921504606846975,
+;;; block-count and file-length formulas recomputed from the spec constants in code.
+
+(import result :as res)
+(import db_mobile.segment :as sg)
+(import dbm_show :as w)
+
+;; 32-byte deterministic schema fingerprint fixture.
+(def- fp32 () -> str "0123456789abcdef0123456789abcdef")
+
+;; Conventionally named log entry: log-<seq>.adml with 8-byte salt.
+(def- log-at ((seq i64) (first i64) (end i64)) -> sg/LogEntry
+  (sg/make-logentry seq (cat "log-" (str seq) ".adml") (cat "SALT000" (str seq)) first end))
+
+;; Minimal valid generation-1 manifest over the given durability pair.
+(def- base-manifest ((gen i64) (mode i64) (cls i64)) -> sg/Manifest
+  (sg/make-manifest gen mode cls 16777216 (fp32) 1 0 0 1 nil
+    (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0))
+    (list (log-at 1 1 0))))
+
+;; SegErr code of a result, or 0 when it succeeded.
+(def- (err-code a) ((r (res/Result a sg/SegErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sg/seg-err-code e))))
+
+;; SegErr text of a result, or "" when it succeeded.
+(def- (err-text a) ((r (res/Result a sg/SegErr))) -> str
+  (match r ((res/Err e) (sg/seg-err-msg e)) ((res/Ok _) "")))
+
+;; Success value of a segment-manifest result, or "" when it failed.
+(def- ok-str ((r (res/Result str sg/SegErr))) -> str
+  (match r ((res/Ok s) s) ((res/Err _) "")))
+
+;; Value of a call that must succeed, stopping with its segment error code.
+(def- must-seg ((r (res/Result str sg/SegErr))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error (cat "seg " (sg/seg-err-msg e))))))
+
+;; Flip bit 0 of byte i in raw.
+(def- flip ((raw str) (i i64)) -> str
+  (cat (sub raw 0 i) (bytes-byte (fxxor (at raw i) 1)) (sub raw (fx+ i 1) (len raw))))
+
+;; Recompute trailing CRC32C of raw[0..n-4).
+(def- reseal ((raw str)) -> str
+  (let ((n (len raw))) (cat (sub raw 0 (fx- n 4)) (bytes-u32 (bytes-crc32c raw 0 (fx- n 4))))))
+
+;; Protocol constants and the independent CRC32C vector.
+(def- constants () -> str
+  (cat
+    (w/check "seg constants slot version"
+      (list (sg/ADMN-SLOT-BYTES) (sg/ADMN-VERSION) (sg/ADMS-VERSION) (sg/ADMS-V2-VERSION)
+            (sg/ADMS-HEADER-BYTES) (sg/ADMS-TRAILER-BYTES) (sg/ADMS-MIN-BYTES))
+      (list 65536 1 1 2 80 4 84))
+    (w/check "seg constants caps"
+      (list (sg/ADMN-MAX-STRUCTS) (sg/ADMN-MAX-SEGS) (sg/ADMN-MAX-LOGS) (sg/U60-MAX)
+            (sg/ADMN-FEAT-ADMS-V2) (sg/ADMS-MAX-PAYLOAD-BYTES) (sg/ADMS-MAX-FILE-BYTES)
+            (sg/ADMS-V2-BLOCK-BYTES) (sg/ADMS-V2-MIN-BYTES) (sg/ADMS-V2-MAX-FILE-BYTES))
+      (list 64 448 16 1152921504606846975 1 67108864 67108948 65536 100 67113060))
+    (w/check "seg crc32c rfc3720" (bytes-crc32c "123456789" 0 9) 3808858755)
+    (w/check "seg crc32c empty" (bytes-crc32c "" 0 0) 0)))
+
+;; Durability validity matrix and its pinned error code.
+(def- durability () -> str
+  (cat
+    (w/check "seg durability valid"
+      (list (sg/durability-valid-p 0 0) (sg/durability-valid-p 1 1) (sg/durability-valid-p 1 2)
+            (sg/durability-valid-p 2 1) (sg/durability-valid-p 2 2))
+      (list t t t t t))
+    (w/check "seg durability invalid"
+      (list (sg/durability-valid-p 0 1) (sg/durability-valid-p 0 2) (sg/durability-valid-p 1 0)
+            (sg/durability-valid-p 2 0) (sg/durability-valid-p 3 1) (sg/durability-valid-p 2 3)
+            (sg/durability-valid-p -1 0) (sg/durability-valid-p 1 -1))
+      (list nil nil nil nil nil nil nil nil))
+    (w/check "seg durability error code"
+      (sg/seg-err-code (sg/SegBadDurability)) 6)
+    (w/check "seg durability error text"
+      (sg/seg-err-msg (sg/SegBadDurability)) "adms/n: invalid durability mode or class")))
+
+;; U60 validity edges: N passes, N+1 fails.
+(def- u60-edges () -> str
+  (cat
+    (w/check "seg u60 valid edges"
+      (list (sg/u60-valid-p 0) (sg/u60-valid-p 1) (sg/u60-valid-p 1152921504606846975)
+            (sg/u60-valid-p -1) (sg/u60-valid-p (fx+ (sg/U60-MAX) 1)))
+      (list t t t nil nil))
+    (w/check "seg read-u60 zero lane"
+      (sg/read-u60 (cat (bytes-u32 0) (bytes-u32 0)) 0) 0)
+    (w/check "seg read-u60 max lane"
+      (sg/read-u60 (cat (bytes-u32 4294967295) (bytes-u32 268435455)) 0) 1152921504606846975)
+    (w/holds "seg read-u60 high bits rejected" (fx= (sg/read-u60 (cat (bytes-u32 0) (bytes-u32 268435456)) 0) -1) -1)))
+
+;; Segment and log filename edges: U60-MAX passes, U60-MAX+1 and leading zeros fail.
+(def- filenames () -> str
+  (cat
+    (w/check "seg filename genesis"
+      (sg/seg-filename-valid-p (sg/SEG-KIND-GENESIS) "genesis.adms") t)
+    (w/check "seg filename max pass"
+      (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1152921504606846975-0.adms") t)
+    (w/check "seg filename max2 pass"
+      (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1-1152921504606846975.adms") t)
+    (w/check "seg filename overflow fail"
+      (list (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1152921504606846976-0.adms")
+            (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1-1152921504606846976.adms")
+            (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-01-0.adms")
+            (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-0-1.adms")
+            (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1-00.adms")
+            (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "genesis.adms"))
+      (list nil nil nil nil nil nil))
+    (w/check "seg log filename max pass"
+      (sg/log-filename-valid-p 1152921504606846975 "log-1152921504606846975.adml") t)
+    (w/check "seg log filename fail"
+      (list (sg/log-filename-valid-p 0 "log-0.adml") (sg/log-filename-valid-p 1 "log-01.adml")
+            (sg/log-filename-valid-p 1 "log-2.adml") (sg/log-filename-valid-p 1 "log-1.admb"))
+      (list nil nil nil nil))))
+
+;; ADMS v2 block arithmetic recomputed from the 64 KiB block size.
+(def- v2-math () -> str
+  (cat
+    (w/check "seg v2 block counts"
+      (list (sg/adms-v2-block-count -1) (sg/adms-v2-block-count 0) (sg/adms-v2-block-count 1)
+            (sg/adms-v2-block-count 65536) (sg/adms-v2-block-count 65537)
+            (sg/adms-v2-block-count 131072))
+      (list 0 0 1 1 2 2))
+    (w/check "seg v2 file lengths"
+      (list (sg/adms-v2-file-len -1) (sg/adms-v2-file-len 0) (sg/adms-v2-file-len 1)
+            (sg/adms-v2-file-len 65536) (sg/adms-v2-file-len 67108865))
+      (list -1 100 105 65640 -1))
+    (w/check "seg v2 extra bytes"
+      (list (sg/adms-v2-extra-bytes 0) (sg/adms-v2-extra-bytes 1) (sg/adms-v2-extra-bytes 65536))
+      (list 16 20 20))
+    (w/check "seg feat flags empty" (sg/compute-feat-flags nil (map)) 0)))
+
+;; ADMN encode-decode roundtrip with exact slot bytes and CRC self-check.
+(def- admn-roundtrip () -> str
+  (let* ((m (base-manifest 7 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER)))
+         (slot (must-seg (sg/admn-encode m)))
+         (dec (sg/admn-decode slot)))
+    (cat
+      (w/check "seg admn slot length" (len slot) 65536)
+      (w/check "seg admn magic" (sub slot 0 4) "ADMN")
+      (w/check "seg admn version bytes" (bytes-u32-at slot 4) 1)
+      (w/check "seg admn crc verifies"
+        (bytes-u32-at slot 65532) (bytes-crc32c slot 0 65532))
+      (w/check "seg admn decoded generation"
+        (match dec ((res/Ok d) (sg/manifest-generation d)) ((res/Err _) -1)) 7)
+      (w/check "seg admn decoded counts"
+        (match dec ((res/Ok d) (list (len (sg/manifest-segs d)) (len (sg/manifest-logs d))))
+                   ((res/Err _) (list -1 -1)))
+        (list 1 1))
+      (w/holds "seg admn structurally valid" (sg/admn-structurally-valid-p slot) t)
+      (w/check "seg admn slot header generation"
+        (match (sg/admn-slot-header slot)
+          ((res/Ok h) (sg/slotheader-generation h)) ((res/Err _) -1)) 7))))
+
+;; ADMS v1 and v2 encode-decode roundtrips.
+(def- adms-roundtrip () -> str
+  (let* ((h1 (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 1 0 0 10 5 1))
+         (b1 (must-seg (sg/adms-encode h1 "hello")))
+         (d1 (sg/adms-decode b1))
+         (h2 (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 1 0 0 10 5 1))
+         (b2 (must-seg (sg/adms-encode-v2 h2 "hello"))))
+    (cat
+      (w/check "seg adms v1 length" (len b1) 89)
+      (w/check "seg adms v1 magic" (sub b1 0 4) "ADMS")
+      (w/check "seg adms v1 payload"
+        (match d1 ((res/Ok s) (sg/segment-payload s)) ((res/Err _) "")) "hello")
+      (w/check "seg adms v1 kind"
+        (match d1 ((res/Ok s) (sg/segheader-kind (sg/segment-header s))) ((res/Err _) -1)) 2)
+      (w/check "seg adms v2 length" (len b2) 109)
+      (w/check "seg adms v2 footer magic" (sub b2 85 89) "ADMB")
+      (w/check "seg adms v2 header only"
+        (match (sg/adms-header-decode b2)
+          ((res/Ok h) (sg/segheader-payload-len h)) ((res/Err _) -1)) 5)
+      (w/holds "seg adms v2 decodes"
+        (match (sg/adms-decode b2) ((res/Ok s) (equal (sg/segment-payload s) "hello")) ((res/Err _) nil)) "hello"))))
+
+;; Build n StructEntry records with IDs 1..n.
+(def- mk-structs ((i i64) (n i64)) -> (list sg/StructEntry)
+  (if (fx> i n) nil (cons (sg/make-structentry i i 1 t) (mk-structs (fx+ i 1) n))))
+
+;; Count-limit edges: exactly N entries pass, N+1 fails with SegBadCounts.
+(def- count-edges () -> str
+  (cat
+    (w/check "seg structs 64 pass"
+      (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1
+                                         (mk-structs 1 64)
+                                         (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 1 0 0 0))
+                                         (list (log-at 1 1 0))))) 0)
+    (w/check "seg structs 65 fail code"
+      (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1
+                                         (mk-structs 1 65)
+                                         (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 1 0 0 0))
+                                         (list (log-at 1 1 0))))) 7)
+    (w/check "seg structs 65 fail text"
+      (err-text (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1
+                                         (mk-structs 1 65)
+                                         (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 1 0 0 0))
+                                         (list (log-at 1 1 0))))) "adms/n: entry count outside limits")))
+
+;; Single-rule negatives pinning exact error codes and texts.
+(def- negatives () -> str
+  (let* ((slot (must-seg (sg/admn-encode (base-manifest 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER)))))
+         (bad-magic (flip slot 0))
+         (bad-ver (reseal (cat (sub slot 0 4) (bytes-u32 99) (sub slot 8 (len slot)))))
+         (bad-crc (flip slot 100))
+         (aden (sg/admn-decode bad-magic))
+         (verr (sg/admn-decode bad-ver))
+         (cerr (sg/admn-decode bad-crc))
+         (lenerr (sg/admn-decode (sub slot 0 100)))
+         (durerr (sg/admn-encode (base-manifest 1 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-TERM)))))
+    (cat
+      (w/check "seg neg bad magic code" (err-code aden) 2)
+      (w/check "seg neg bad magic text" (err-text aden) "adms/n: bad magic")
+      (w/check "seg neg bad version code" (err-code verr) 3)
+      (w/check "seg neg bad version text" (err-text verr) "adms/n: unsupported version")
+      (w/check "seg neg bad crc code" (err-code cerr) 4)
+      (w/check "seg neg bad crc text" (err-text cerr) "adms/n: CRC32C mismatch")
+      (w/check "seg neg bad length code" (err-code lenerr) 1)
+      (w/check "seg neg bad length text" (err-text lenerr) "adms/n: invalid byte length")
+      (w/check "seg neg bad durability code" (err-code durerr) 6))))
+
+;; Slot selection: highest generation wins, conflict fails closed.
+(def- slot-select () -> str
+  (let* ((s1 (must-seg (sg/admn-encode (base-manifest 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER)))))
+         (s2 (must-seg (sg/admn-encode (base-manifest 2 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER)))))
+         (pick21 (sg/admn-select s1 s2))
+         (pick12 (sg/admn-select s2 s1))
+         (pickbad (sg/admn-select "x" "y"))
+         (picksame (sg/admn-select s2 s2)))
+    (cat
+      (w/check "seg select higher wins"
+        (match pick21 ((res/Ok p) (sg/slotpick-slot p)) ((res/Err _) -1)) 1)
+      (w/check "seg select higher wins flipped"
+        (match pick12 ((res/Ok p) (sg/slotpick-slot p)) ((res/Err _) -1)) 0)
+      (w/check "seg select identical ok"
+        (match picksame ((res/Ok p) (sg/slotpick-slot p)) ((res/Err _) -1)) 0)
+      (w/check "seg select none valid code"
+        (match pickbad ((res/Ok _) 0) ((res/Err e) (sg/seg-err-code e))) 15)
+      (w/check "seg select none valid text"
+        (match pickbad ((res/Ok _) "") ((res/Err e) (sg/seg-err-msg e)))
+        "adms/n: neither manifest slot is structurally valid"))))
+
+;; All 17 error codes pinned in order.
+(def- err-codes-of ((es (list sg/SegErr)) (acc (list i64))) -> (list i64)
+  (if (null es) (reverse acc) (err-codes-of (cdr es) (cons (sg/seg-err-code (car es)) acc))))
+
+(def- err-table () -> str
+  (let ((codes (list (sg/SegBadLength) (sg/SegBadMagic) (sg/SegBadVersion) (sg/SegBadCrc) (sg/SegBadHeader)
+                     (sg/SegBadDurability) (sg/SegBadCounts) (sg/SegBadPadding) (sg/SegBadStruct) (sg/SegBadSeg)
+                     (sg/SegBadLog) (sg/SegNoGenesis) (sg/SegActiveLogMissing) (sg/SegDupEntry)
+                     (sg/SegNoValidSlot) (sg/SegSlotConflict) (sg/SegPayloadTooLarge))))
+    (w/check "seg all error codes" (err-codes-of codes nil)
+      (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (constants) (durability) (u60-edges) (filenames) (v2-math)
+                 (admn-roundtrip) (adms-roundtrip) (count-edges) (negatives) (slot-select) (err-table))))
