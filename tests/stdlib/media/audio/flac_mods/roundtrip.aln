@@ -1,0 +1,62 @@
+(module audio.flac_mods.roundtrip
+  (export test-flac-matrix test-flac-features)
+  (import result :as res)
+  (import flac_enc :as fe)
+  (import audio.fixtures :only (gen widen flac-rt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; FLAC
+  ;; ---------------------------------------------------------------------------
+  ;; Waveforms x depths x channel counts at levels 0, 5 and 8.
+  (def test-flac-matrix () -> bool
+    (flac-matrix (list 0 1 2 3 4 5 6 7) (list 8 16 24) (list 1 2) (list 0 5 8)))
+
+  ;; Every combination of the given lists round-trips.
+  (def- flac-matrix ((kinds (list i64)) (bitss (list i64)) (chs (list i64)) (levels (list i64))) -> bool
+    (flac-matrix-k kinds bitss chs levels))
+
+  ;; Iterates waveforms.
+  (def- flac-matrix-k ((ks (list i64)) (bs (list i64)) (cs (list i64)) (ls (list i64))) -> bool
+    (cond ((null ks) t)
+          ((not (flac-matrix-b (car ks) bs cs ls)) nil)
+          (t (flac-matrix-k (cdr ks) bs cs ls))))
+
+  ;; Iterates depths, channel counts and levels of one waveform.
+  (def- flac-matrix-b ((k i64) (bs (list i64)) (cs (list i64)) (ls (list i64))) -> bool
+    (cond ((null bs) t)
+          ((not (all-cl k (car bs) cs ls ls)) nil)
+          (t (flac-matrix-b k (cdr bs) cs ls))))
+
+  ;; Iterates channel counts and levels.
+  (def- all-cl ((k i64) (b i64) (cs (list i64)) (ls (list i64)) (ls0 (list i64))) -> bool
+    (cond ((null cs) t)
+          ((null ls) (all-cl k b (cdr cs) ls0 ls0))
+          ((not (flac-rt (gen k (fx+ 1000 (fx* 37 k)) (car cs) b 44100) (fe/enc-level (car ls)))) nil)
+          (t (all-cl k b cs (cdr ls) ls0))))
+
+  ;; Edge depths, wide channel counts, block sizes, stereo modes, subframe restrictions, escapes, Rice2, wasted bits,
+  ;; variable block sizes, LPC order 32, partition order 15 and parallel encoding.
+  (def test-flac-features () -> bool
+    (let ((l5 (fe/enc-level 5)))
+      (and (flac-rt (gen 4 600 1 4 8000) l5) (flac-rt (gen 2 600 2 12 8000) l5) (flac-rt (gen 5 900 2 20 96000) l5)
+           (flac-rt (gen 4 700 2 32 48000) l5) (flac-rt (gen 2 500 2 32 48000) (fe/enc-level 8))
+           (flac-rt (gen 2 800 3 16 48000) l5) (flac-rt (gen 5 800 6 24 48000) l5) (flac-rt (gen 4 400 8 16 48000) l5)
+           (flac-rt (gen 2 5000 2 16 44100) (fe/with-blocksize l5 192)) (flac-rt (gen 3 5000 2 16 44100) (fe/with-blocksize l5 576))
+           (flac-rt (gen 5 9000 2 16 44100) (fe/with-blocksize l5 4608)) (flac-rt (gen 2 70000 1 16 44100) (fe/with-blocksize l5 65535))
+           (flac-rt (gen 3 3000 2 16 44100) (fe/with-blocksize l5 16)) (flac-rt (gen 2 3001 2 16 44100) (fe/with-blocksize l5 1000))
+           (flac-rt (gen 2 3000 2 16 44100) (fe/with-stereo l5 0)) (flac-rt (gen 2 3000 2 16 44100) (fe/with-stereo l5 1))
+           (flac-rt (gen 2 3000 2 16 44100) (fe/with-stereo l5 2)) (flac-rt (gen 5 3000 2 24 44100) (fe/with-stereo l5 3))
+           (flac-rt (gen 4 3000 2 16 44100) (fe/with-subframes l5 1)) (flac-rt (gen 2 3000 2 16 44100) (fe/with-subframes l5 2))
+           (flac-rt (gen 6 4096 1 16 44100) (fe/with-escape l5 t)) (flac-rt (gen 6 4096 1 16 44100) (fe/with-escape l5 nil))
+           (flac-rt (gen 4 4096 2 24 44100) l5) (flac-rt (widen (gen 2 3000 2 12 44100) 4) l5) (flac-rt (widen (gen 4 3000 1 16 8000) 8) l5)
+           (flac-rt (gen 3 9000 2 16 44100) (fe/with-blocksizes l5 (list 1152 4096 576 2000 16 777)))
+           (flac-rt (gen 5 6000 1 16 44100) (fe/with-porder (fe/with-lpc (fe/enc-level 8) 32 15) 15))
+           (flac-rt (gen 2 6000 1 24 44100) (fe/with-lpc l5 32 0)) (flac-rt (gen 0 0 2 16 44100) l5) (flac-rt (gen 2 1 1 16 44100) l5)
+           (flac-rt (gen 2 15 2 16 44100) l5) (flac-rt (gen 4 2000 2 16 44100) (fe/with-metadata-md5 l5 nil))
+           (flac-rt (gen 5 30000 2 16 44100) (fe/with-threads l5 4))
+           (flac-rt (gen 3 12000 2 16 44100) (fe/with-blocksize l5 100)) (flac-rt (gen 5 9000 1 24 44100) (fe/with-blocksize l5 100))
+           (flac-rt (gen 4 9000 1 8 8000) (fe/with-blocksize l5 100)) (flac-rt (gen 4 6000 2 32 44100) (fe/with-blocksize l5 100))
+           (match (fe/flac-encode-opts (gen 5 30000 2 16 44100) l5)
+             ((res/Ok a) (match (fe/flac-encode-opts (gen 5 30000 2 16 44100) (fe/with-threads l5 4))
+                           ((res/Ok b) (equal a b)) ((res/Err _) nil)))
+             ((res/Err _) nil))))))
