@@ -2395,41 +2395,120 @@
        (print (cat "[PASS] rt_aln/" rel))
        (tally-skips lines (tally-pass tally) t)))))
 
-;; Compile and execute each discovered tests/ml/rt_aln suite in deterministic sorted order.
-;; Suites with an exact `;;; Runner: alien-run` header line run under alien-run (no extern-c);
-;; all other suites compile with -O2 --link-exe -ldl -lpthread -lm.
-(def- run-rt-aln-list ((repo-dir str) (alien str) (alien-run str) (tbin (? str)) (tmp-dir str)
-                       (lib-flags (list str)) (suites (list str)) (idx i64) (tally (list i64)))
-    -> (list i64) (!io !fs !fs-ro !exec !try)
+;; Balanced slice of discovered rt_aln suites for part `part` of `parts` (whole list when parts <= 1).
+(def- rt-aln-part-slice ((suites (list str)) (part i64) (parts i64)) -> (list str)
+  (if (fx<= parts 1)
+    suites
+    (let* ((n (len suites))
+           (lo (fx/ (fx* part n) parts))
+           (hi (fx/ (fx* (fx+ part 1) n) parts)))
+      (slice-list suites 0 lo hi))))
+
+;; Effective worker width for run-rt-aln: honor explicit --jobs N (1..16 via sh/run-parallel),
+;; or default to min(4, max(1, nproc)) when --jobs is unspecified (jobs <= 0).
+(def- rt-aln-width ((jobs i64)) -> i64 !exec
+  (if (fx> jobs 0)
+    jobs
+    (let ((nc (sh/nproc)))
+      (cond
+        ((fx< nc 1) 1)
+        ((fx> nc 4) 4)
+        (t nc)))))
+
+;; Build Stage-1 sh/run-parallel specs: alien-run suites execute directly, compiled suites link into
+;; an isolated per-suite TMPDIR (<tmp-dir>/rt_aln_<idx>/suite.bin) so concurrent builds never collide.
+(def- rt-aln-stage1-jobs ((repo-dir str) (alien str) (alien-run str) (tbin (? str)) (tmp-dir str)
+                          (lib-flags (list str)) (suites (list str)) (idx i64)
+                          (acc (list (tuple (tuple i64 str str str str) (list str)
+                                            (? (list (pair str str))) str (? i64)))))
+    -> (list (tuple (tuple i64 str str str str) (list str) (? (list (pair str str))) str (? i64)))
+    (!fs !fs-ro !try)
   (if (null suites)
-    tally
+    (reverse acc)
     (let* ((rel (car suites))
            (src (cat "tests/ml/rt_aln/" rel))
            (full-src (sh/path-join repo-dir src))
-           (env (list (cons "TMPDIR" tmp-dir))))
-      (if (rt-aln-wants-alien-run? full-src)
-        (let* ((cmd (rt-aln-wrap-timeout tbin "240" (append (cons alien-run lib-flags) (list src))))
-               (run (sh/exec-in-dir repo-dir env cmd ""))
-               (t1 (rt-aln-record-result rel run "240" tally)))
-          (run-rt-aln-list repo-dir alien alien-run tbin tmp-dir lib-flags (cdr suites) (fx+ idx 1) t1))
-        (let* ((bin (sh/path-join tmp-dir (cat "rt_aln_" (str idx) ".bin")))
-               (bcmd (rt-aln-wrap-timeout tbin "300"
-                       (append (cons alien (cons "-O2" lib-flags))
-                               (list "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
-               (built (sh/exec-in-dir repo-dir env bcmd "")))
-          (if (not (fx= (at built 0) 0))
-            (progn
-              (print (cat "[FAIL] rt_aln/" rel
-                          (if (fx= (at built 0) 124)
-                            " (compile timed out after 300s)"
-                            (cat " (compile rc=" (str (at built 0)) ")"))))
-              (print (s/rstrip-nl (cat (at built 1) "\n" (at built 2))))
-              (run-rt-aln-list repo-dir alien alien-run tbin tmp-dir lib-flags (cdr suites) (fx+ idx 1) (tally-fail tally)))
-            (let* ((rcmd (rt-aln-wrap-timeout tbin "180" (list bin)))
-                   (run (sh/exec-in-dir repo-dir env rcmd ""))
-                   (_rm (if (sys-lstat bin) (sys-unlink bin) nil))
-                   (t1 (rt-aln-record-result rel run "180" tally)))
-              (run-rt-aln-list repo-dir alien alien-run tbin tmp-dir lib-flags (cdr suites) (fx+ idx 1) t1))))))))
+           (sub-tmp (sh/path-join tmp-dir (cat "rt_aln_" (str idx))))
+           (_mk (sh/mkdir-p sub-tmp))
+           (env (list (cons "TMPDIR" sub-tmp)))
+           (spec
+             (if (rt-aln-wants-alien-run? full-src)
+               (vec (vec idx rel "alien-run" "" sub-tmp)
+                    (rt-aln-wrap-timeout tbin "240" (append (cons alien-run lib-flags) (list src)))
+                    env repo-dir nil)
+               (let ((bin (sh/path-join sub-tmp "suite.bin")))
+                 (vec (vec idx rel "compile" bin sub-tmp)
+                      (rt-aln-wrap-timeout tbin "300"
+                        (append (cons alien (cons "-O2" lib-flags))
+                                (list "--file" src "--link-exe" bin
+                                      "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m")))
+                      env repo-dir nil)))))
+      (rt-aln-stage1-jobs repo-dir alien alien-run tbin tmp-dir lib-flags (cdr suites) (fx+ idx 1) (cons spec acc)))))
+
+;; Build Stage-2 sh/run-parallel specs for every compiled rt_aln suite whose Stage-1 link succeeded.
+(def- rt-aln-stage2-jobs ((repo-dir str) (tbin (? str))
+                          (s1 (list (tuple (tuple i64 str str str str) i64 str str i64)))
+                          (acc (list (tuple (tuple i64 str str str str) (list str)
+                                            (? (list (pair str str))) str (? i64)))))
+    -> (list (tuple (tuple i64 str str str str) (list str) (? (list (pair str str))) str (? i64)))
+  (if (null s1)
+    (reverse acc)
+    (let* ((r (car s1))
+           (meta (at r 0))
+           (rc (at r 1)))
+      (if (and (equal (at meta 2) "compile") (fx= rc 0))
+        (let* ((bin (at meta 3))
+               (sub-tmp (at meta 4))
+               (env (list (cons "TMPDIR" sub-tmp)))
+               (spec (vec meta (rt-aln-wrap-timeout tbin "180" (list bin)) env repo-dir nil)))
+          (rt-aln-stage2-jobs repo-dir tbin (cdr s1) (cons spec acc)))
+        (rt-aln-stage2-jobs repo-dir tbin (cdr s1) acc)))))
+
+;; Index Stage-2 execution results by suite index for O(1) lookup during deterministic ordered folding.
+(def- rt-aln-index-s2 ((s2 (list (tuple (tuple i64 str str str str) i64 str str i64)))
+                       (acc (map i64 (tuple i64 str str))))
+    -> (map i64 (tuple i64 str str))
+  (if (null s2)
+    acc
+    (let* ((r (car s2))
+           (idx (at (at r 0) 0)))
+      (rt-aln-index-s2 (cdr s2) (put acc idx (vec (at r 1) (at r 2) (at r 3)))))))
+
+;; Fold Stage-1 and Stage-2 parallel rt_aln results in exact sorted order and clean each per-suite TMPDIR.
+(def- rt-aln-fold-results ((s1 (list (tuple (tuple i64 str str str str) i64 str str i64)))
+                           (s2-map (map i64 (tuple i64 str str))) (tally (list i64)))
+    -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null s1)
+    tally
+    (let* ((r (car s1))
+           (meta (at r 0))
+           (idx (at meta 0))
+           (rel (at meta 1))
+           (kind (at meta 2))
+           (bin (at meta 3))
+           (sub-tmp (at meta 4))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3))
+           (_rmb (if (and (fx> (len bin) 0) (sys-lstat bin)) (sys-unlink bin) nil))
+           (_rmd (sh/rm-rf sub-tmp))
+           (t1
+             (cond
+               ((equal kind "alien-run")
+                (rt-aln-record-result rel (vec rc out err) "240" tally))
+               ((not (fx= rc 0))
+                (print (cat "[FAIL] rt_aln/" rel
+                            (if (fx= rc 124)
+                              " (compile timed out after 300s)"
+                              (cat " (compile rc=" (str rc) ")"))))
+                (print (s/rstrip-nl (cat out "\n" err)))
+                (tally-fail tally))
+               ((not (has s2-map idx))
+                (print (cat "[FAIL] rt_aln/" rel " (missing Stage-2 execution result)"))
+                (tally-fail tally))
+               (t
+                (rt-aln-record-result rel (get s2-map idx) "180" tally)))))
+      (rt-aln-fold-results (cdr s1) s2-map t1))))
 
 ;; Resolve alien-run: repo build/alien-run, sibling <alien>-run, or alien-run on PATH.
 (def- resolve-alien-run ((repo-dir str) (alien str)) -> str (!fs-ro !exec)
@@ -2442,18 +2521,25 @@
       ((stringp ar-path) ar-path)
       (t ar-sib))))
 
-;; Run every auto-discovered Pure-Alien runtime suite under tests/ml/rt_aln/.
-(def- run-rt-aln ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
-    -> (list i64) (!io !fs !fs-ro !exec !try)
+;; Run auto-discovered Pure-Alien runtime suites under tests/ml/rt_aln/ via sh/run-parallel (respecting --jobs).
+(def- run-rt-aln ((repo-dir str) (alien str) (tmp-dir str) (jobs i64) (part i64) (parts i64) (tally (list i64)))
+    -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((found (discover-rt-aln-suites repo-dir))
-         (suites (car found))
+         (all-suites (car found))
          (errs (cdr found))
-         (t0 (rt-aln-report-discovery-errs errs tally)))
+         (t0 (rt-aln-report-discovery-errs errs tally))
+         (suites (rt-aln-part-slice all-suites part parts)))
     (if (null suites)
       (if (null errs)
-        (progn
-          (print "[SKIP] rt_aln: no matching suites in tests/ml/rt_aln/ yet")
-          (tally-skip t0))
+        (if (and (fx> parts 1) (null all-suites))
+          (progn
+            (print "[FAIL] rt_aln: no matching suites in tests/ml/rt_aln/ for split part")
+            (tally-fail t0))
+          (progn
+            (print (if (fx> parts 1)
+                     (cat "[SKIP] rt_aln: no suites assigned to part " (str (fx+ part 1)) "/" (str parts))
+                     "[SKIP] rt_aln: no matching suites in tests/ml/rt_aln/ yet"))
+            (tally-skip t0)))
         t0)
       (let* ((alien-run (resolve-alien-run repo-dir alien))
              (tbin (sh/find-timeout))
@@ -2461,34 +2547,43 @@
                    0
                    (progn
                      (print "[WARN] rt_aln: timeout/gtimeout not found; running without per-test time limits")
-                     0))))
-        (run-rt-aln-list repo-dir alien alien-run tbin tmp-dir (rt-aln-lib-flags repo-dir) suites 0 t0)))))
+                     0)))
+             (width (rt-aln-width jobs))
+             (lib-flags (rt-aln-lib-flags repo-dir))
+             (s1-jobs (rt-aln-stage1-jobs repo-dir alien alien-run tbin tmp-dir lib-flags suites 0 nil))
+             (s1-res (sh/run-parallel width s1-jobs))
+             (s2-jobs (rt-aln-stage2-jobs repo-dir tbin s1-res nil))
+             (s2-res (if (null s2-jobs) nil (sh/run-parallel width s2-jobs)))
+             (s2-map (rt-aln-index-s2 s2-res (make-map))))
+        (rt-aln-fold-results s1-res s2-map t0)))))
 
 ;; Dispatches extended sections when selected directly or via all.
-(def- run-selected-section ((repo-dir str) (alien str) (tmp-dir str) (section str))
+(def- run-selected-section ((repo-dir str) (alien str) (tmp-dir str) (section str) (jobs i64))
   -> (list i64) (!io !fs !fs-ro !exec !actors !try)
-  (cond
-    ((equal section "fp8") (run-fp8 repo-dir alien (tally-init)))
-    ((equal section "rt_aln") (run-rt-aln repo-dir alien tmp-dir (tally-init)))
-    ((equal section "cpu_fuzz") (run-cpu-fuzz-section repo-dir (tally-init)))
-    ((equal section "m14_parity")
-     (let* ((rt-bin (m12-rt-bin repo-dir alien tmp-dir))
-            (has-rt (and (stringp rt-bin) (fx> (len rt-bin) 0)))
-            (miss-cc (if has-rt nil (missing-tool (list (list "gcc" "cc" "clang"))))))
-       (run-m14-parity repo-dir alien tmp-dir rt-bin miss-cc (tally-init))))
-    (t
-     (let* ((t0 (if (or (equal section "m13") (equal section "m14"))
-                  (tally-init)
-                  (run-section repo-dir alien tmp-dir section)))
-            (t1 (if (or (equal section "m13") (equal section "all"))
-                  (run-m13 repo-dir alien tmp-dir t0)
-                  t0))
-            (t2 (if (or (equal section "m14") (equal section "all"))
-                  (run-m14 repo-dir alien tmp-dir t1)
-                  t1)))
-       (if (equal section "all")
-         (run-rt-aln repo-dir alien tmp-dir t2)
-         t2)))))
+  (let ((sp (split-section section)))
+    (cond
+      ((equal section "fp8") (run-fp8 repo-dir alien (tally-init)))
+      ((equal (at sp 0) "rt_aln")
+       (run-rt-aln repo-dir alien tmp-dir jobs (at sp 1) (at sp 2) (tally-init)))
+      ((equal section "cpu_fuzz") (run-cpu-fuzz-section repo-dir (tally-init)))
+      ((equal section "m14_parity")
+       (let* ((rt-bin (m12-rt-bin repo-dir alien tmp-dir))
+              (has-rt (and (stringp rt-bin) (fx> (len rt-bin) 0)))
+              (miss-cc (if has-rt nil (missing-tool (list (list "gcc" "cc" "clang"))))))
+         (run-m14-parity repo-dir alien tmp-dir rt-bin miss-cc (tally-init))))
+      (t
+       (let* ((t0 (if (or (equal section "m13") (equal section "m14"))
+                    (tally-init)
+                    (run-section repo-dir alien tmp-dir section)))
+              (t1 (if (or (equal section "m13") (equal section "all"))
+                    (run-m13 repo-dir alien tmp-dir t0)
+                    t0))
+              (t2 (if (or (equal section "m14") (equal section "all"))
+                    (run-m14 repo-dir alien tmp-dir t1)
+                    t1)))
+         (if (equal section "all")
+           (run-rt-aln repo-dir alien tmp-dir jobs 0 1 t2)
+           t2))))))
 
 ;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites, run like m12-cpu-tests
 ;; (name entry marker needs flags; run-m12-tests): every one builds or reuses alien-ml-rt, so a host without a C compiler
@@ -2791,7 +2886,7 @@
 
 ;; Sections split into parts named <base>_a, <base>_b, ...: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
-  '(("cpu" . 5) ("pure_gpu" . 26) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 5) ("train" . 3)))
+  '(("cpu" . 5) ("pure_gpu" . 26) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 5) ("train" . 3) ("rt_aln" . 4)))
 
 ;; How many rows of table name base.
 (def- count-cut-entries ((table (list (pair str (list i64)))) (base str) (n i64)) -> i64
@@ -3265,16 +3360,42 @@
           (print (s/rstrip-nl (cat out "\n" err)))
           (report-ml-par (cdr results) passed (fx+ failed 1) seen skips))))))
 
+;; True when any trimmed stdout line starts with "[PASS] rt_aln/".
+(def- lines-have-rt-aln-pass? ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (s/trim (car lines)) "[PASS] rt_aln/") t)
+    (t (lines-have-rt-aln-pass? (cdr lines)))))
+
+;; Track whether any split rt_aln_* part ran and whether at least one rt_aln suite passed across them.
+(def- rt-aln-split-status ((results (list (tuple (tuple str str) i64 str str i64)))
+                           (saw-part bool) (saw-pass bool)) -> (pair bool bool)
+  (if (null results)
+    (cons saw-part saw-pass)
+    (let* ((r (car results))
+           (sec (at (at r 0) 0))
+           (rc (at r 1))
+           (out (at r 2)))
+      (if (s/starts-with sec "rt_aln_")
+        (rt-aln-split-status (cdr results) t
+                             (or saw-pass (and (fx= rc 0) (lines-have-rt-aln-pass? (s/split-lines out)))))
+        (rt-aln-split-status (cdr results) saw-part saw-pass)))))
+
 ;; Execute CPU milestone suites via sh/run-parallel (respects explicit --jobs 1..32; default 8 when unspecified).
 (def- run-cpu-parallel ((jobs-arg i64) (fast bool) (sp (tuple str i64 i64))) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
          (jobs (if (fx> jobs-arg 0) jobs-arg 8))
          (repo-dir (resolve-repo-dir))
          (base-secs (cpu-ml-sections fast))
-         (full-secs (if (and (stringp repo-dir) (not (equal (discover-rt-aln-suites repo-dir) (cons nil nil))))
-                      (append base-secs (list "rt_aln"))
-                      base-secs))
-         (secs (part-slice (cpu-workers full-secs) "cpu" (at sp 1) (at sp 2)))
+         (rt-found (if (stringp repo-dir) (discover-rt-aln-suites repo-dir) (cons nil nil)))
+         (rt-n (len (car rt-found)))
+         (rt-has-any (or (fx> rt-n 0) (not (null (cdr rt-found)))))
+         (all-workers
+           (cond
+             ((fx>= rt-n 4) (cpu-workers (append base-secs (list "rt_aln"))))
+             (rt-has-any (append (cpu-workers base-secs) (list "rt_aln")))
+             (t (cpu-workers base-secs))))
+         (secs (part-slice all-workers "cpu" (at sp 1) (at sp 2)))
          (env (list (cons "ALIEN_ML_FAST" (if fast "1" "0"))))
          (cwd (or (sh/cwd) "."))
          (jlist (build-ml-par-jobs (car (sys-argv)) env cwd fast secs nil))
@@ -3282,12 +3403,17 @@
                         (str jobs) (if fast ", --fast: m0..m1b,m2b,m3a..m4,serve,train (-O2+GC64K)" ", --full: m0..m4,m8,serve,train") ") ===")))
          (results (sh/run-parallel jobs jlist))
          (tally (report-ml-par results 0 0 (map) 0))
+         (rt-st (rt-aln-split-status results nil nil))
+         (rt-all-skip (and (car rt-st) (not (cdr rt-st))))
          (skips (at tally 2))
          (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
     (print (cat "=== ML CPU Summary: " (str (at tally 0)) " suites passed, " (str (at tally 1))
                 " failed, " (str skips) " distinct skipped checks (" (str ms) " ms) ==="))
     (cond
       ((fx> (at tally 1) 0) 1)
+      (rt-all-skip
+       (print "No rt_aln suite PASSED across split parts: every rt_aln suite was skipped (FAIL)")
+       1)
       ((fx> skips 0)
        (print (cat "All executed ML CPU tests PASSED-WITH-SKIPS (" (str skips) " distinct skipped checks above are NOT verified)"))
        0)
@@ -3302,10 +3428,10 @@
   (print-lines
     (cons (usage-str)
       '("  --fast / --full  Select 2-mode (-O2, GC64K) or full 3-mode (-O1, -O2, GC64K) matrix"
-        "  --jobs N         Parallel worker count for cpu suite (1..32; default 8)"
+        "  --jobs N         Workers for cpu/rt_aln (1..32, capped at 16 at runtime; default 8 cpu, min(4,nproc) rt_aln)"
         "  --section NAME   Run section NAME; same as naming it last, but may come before other flags"
         "  cpu              Run CPU milestones (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train in --fast; adds m2a,m8 in --full; adds rt_aln when tests exist)"
-        "  SECTION_a, _b..  One part of cpu (5 parts), m0, m2a, m8, serve, train or pure_gpu; SECTION runs every part"
+        "  SECTION_a, _b..  Part of cpu (5), m0, m2a, m8, serve, train, pure_gpu or rt_aln; SECTION runs all parts"
         "  cpu_fuzz         Run the standalone ISA and sanitizer fuzz matrix"
         "  rt_aln           Auto-discover tests/ml/rt_aln/ suites (max 1 subdir deep; test_*, *_test, *_suite; ;;; Runner: alien-run)"
         "  serve            Run AlienServe CPU host test (mock CUDA + k_sample_rows) and real-engine ACR E2E suite"
@@ -3327,7 +3453,7 @@
 ;; A whole section where nothing passed fails, so a broken selection cannot look green. One part of a
 ;; section is different: the cpu suite runs the parts side by side and collects their skips, and a part
 ;; can hold a single suite (the runtime selftest) that a missing optional tool skips outright.
-(def- run-cli-section ((section str) (cert-path str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-cli-section ((section str) (cert-path str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((repo-dir (resolve-repo-dir)))
     (if (or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/ml/core/m0_num_test.aln"))))
       (progn (print-err "Error: could not locate Alien repository root (missing tests/ml/core/m0_num_test.aln)") 1)
@@ -3341,7 +3467,7 @@
                      (tr (xa-try (lambda ()
                                    (if (equal section "verify")
                                      (run-verify repo-dir alien cert-path)
-                                     (run-selected-section repo-dir alien tmp-dir section)))))
+                                     (run-selected-section repo-dir alien tmp-dir section jobs)))))
                      (_rm (sh/rm-rf tmp-dir)))
                 (if (not (eq (at tr 0) 'ok))
                   (progn (print-err (cat "Error: ML test runner aborted: " (str (at tr 1)))) 1)
@@ -3368,9 +3494,11 @@
       ((eq kind 'err) (print-err (usage-str)) 2)
       ((equal (at (split-section section) 0) "cpu") (run-cpu-parallel jobs want-fast (split-section section)))
       ((and (or (eq fmode 'fast) (eq fmode 'full)) (not (eq want-fast cur-fast)))
-       (let ((r (sh/exec-in-dir (or (sh/cwd) ".") (list (cons "ALIEN_ML_FAST" (if want-fast "1" "0")))
-                  (list (car (sys-argv)) "--jobs" "1" section) "")))
+       (let* ((re-argv (if (fx> jobs 0)
+                         (list (car (sys-argv)) "--jobs" (str jobs) section)
+                         (list (car (sys-argv)) section)))
+              (r (sh/exec-in-dir (or (sh/cwd) ".") (list (cons "ALIEN_ML_FAST" (if want-fast "1" "0"))) re-argv "")))
          (print (s/rstrip-nl (at r 1)))
          (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) nil)
          (at r 0)))
-      (t (run-cli-section section cert-path)))))
+      (t (run-cli-section section cert-path jobs)))))
