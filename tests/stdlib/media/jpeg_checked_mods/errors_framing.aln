@@ -1,0 +1,32 @@
+;;; tests/stdlib/media/jpeg_checked_mods/errors_framing.aln -- Error codes -2 and -3 for missing SOI, truncation, stray bytes and fill bytes.
+
+(module jpeg_checked_mods.errors_framing
+  (export check-framing-errors)
+  (import jpeg_checked_mods.fixtures :only (u8-of u8-cat u8-slice enc-gray val))
+
+  ;; True when truncated and badly framed streams return their exact codes.
+  (def check-framing-errors () -> bool
+    (let* ((ok (enc-gray 42))
+           (soi (u8-of (list 255 216)))
+           ;; Exact 16 0xFF fill bytes before DQT (accept) vs 17 fill bytes (-3)
+           (fill16 (u8-cat soi (u8-cat (u8-vec-make 16 255) (u8-slice ok 2 146))))
+           (fill17 (u8-cat soi (u8-cat (u8-vec-make 17 255) (u8-slice ok 2 146))))
+           ;; Trailing polyglot byte after EOI
+           (trail (u8-cat ok (u8-of (list 99))))
+           ;; Stray non-marker garbage before DQT
+           (stray (u8-cat soi (u8-cat (u8-of (list 65)) (u8-slice ok 2 146))))
+           ;; 0xFF 0x00 between segments
+           (ff00 (u8-cat soi (u8-cat (u8-of (list 255 0)) (u8-slice ok 2 146)))))
+      (and
+        ;; -2 missing SOI / truncated / EOF before EOI
+        (fx= (val (u8-of nil) 0) -2)
+        (fx= (val (u8-of (list 255)) 0) -2)
+        (fx= (val soi 0) -2)
+        (fx= (val (u8-of (list 0 0 255 217)) 0) -2)
+        (fx= (val (u8-slice ok 0 132) 0) -2)
+        (fx= (val (u8-slice ok 0 144) 0) -10)
+        (fx= (val (u8-slice ok 0 50) 0) -2)
+        ;; -3 stray garbage, 0xFF 0x00, >16 fill bytes, trailing bytes
+        (fx= (val stray 0) -3) (fx= (val ff00 0) -3)
+        (fx= (val fill16 0) 0) (fx= (val fill17 0) -3)
+        (fx= (val trail 0) -3) (fx= (val trail 2) 0)))))

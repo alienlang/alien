@@ -1,0 +1,21 @@
+;;; tests/stdlib/media/vision_regress_mods/suite_paths.aln -- Runs the fast path, boundary, filter window, gradient and color checks in order.
+
+(module vision_regress_mods.suite_paths
+  (export run-path-checks)
+  (import vision_regress.fastpaths :only (test-fastpaths))
+  (import vision_regress_mods.ncc_checks :only (test-ncc-flat-mixed))
+  (import vision_regress_mods.boundary_hashes :only (test-path-boundaries))
+  (import vision_regress_mods.windows :only (test-windows))
+  (import vision_regress_mods.radius_zero :only (test-radius-zero))
+  (import vision_regress_mods.gradients :only (test-gradients))
+  (import vision_regress_mods.colors :only (test-colors))
+
+  ;; Run the fast path and boundary checks, then the filter, gradient and color checks; each raises on failure.
+  (def run-path-checks () -> bool
+    (test-fastpaths)
+    (test-ncc-flat-mixed)
+    (test-path-boundaries)
+    (test-windows)
+    (test-radius-zero)
+    (test-gradients)
+    (test-colors)))

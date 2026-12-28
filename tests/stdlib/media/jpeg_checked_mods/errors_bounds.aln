@@ -1,0 +1,40 @@
+;;; tests/stdlib/media/jpeg_checked_mods/errors_bounds.aln -- Error code -1 for flags, offsets, caps and short metadata vectors.
+
+(module jpeg_checked_mods.errors_bounds
+  (export check-bounds-errors)
+  (import jpeg_checked :as jc)
+  (import jpeg_checked_mods.fixtures :only (enc-gray val))
+
+  (def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (i64-vec-ref v i) val)) nil)
+      (t (i64-all-eq? v (fx+ i 1) n val))))
+
+  (def- check-undersized-meta-loop ((ok u8-vec) (k i64)) -> bool
+    (if (fx>= k 12)
+      t
+      (let (((m !i64-vec) (jc/jpeg-validate-into ok 0 146 0 4096 1000 1000 16 100 (i64-vec-make k 170))))
+        (if (and (fx= (i64-vec-len m) k)
+                 (fx= (jc/jpeg-meta-rc m) -1)
+                 (i64-all-eq? m 0 k -1))
+          (check-undersized-meta-loop ok (fx+ k 1))
+          nil))))
+
+  ;; True when bad flags, bounds, caps and undersized metadata all return -1.
+  (def check-bounds-errors () -> bool
+    (let* ((ok (enc-gray 42)))
+      (and
+        ;; -1 bad bounds/flags/caps/undersized meta
+        (not (jc/jpeg-flags-valid? -1)) (not (jc/jpeg-flags-valid? 64))
+        (jc/jpeg-flags-valid? 0) (jc/jpeg-flags-valid? 63)
+        (fx= (val ok -1) -1) (fx= (val ok 64) -1)
+        (fx= (jc/jpeg-validate ok -1 146 0 4096 1000 1000 16 100) -1)
+        (fx= (jc/jpeg-validate ok 10 5 0 4096 1000 1000 16 100) -1)
+        (fx= (jc/jpeg-validate ok 0 147 0 4096 1000 1000 16 100) -1)
+        (fx= (jc/jpeg-validate ok 0 146 0 0 1000 1000 16 100) -1)
+        (fx= (jc/jpeg-validate ok 0 146 0 4096 0 1000 16 100) -1)
+        (fx= (jc/jpeg-validate ok 0 146 0 4096 1000 0 16 100) -1)
+        (fx= (jc/jpeg-validate ok 0 146 0 4096 1000 1000 0 100) -1)
+        (fx= (jc/jpeg-validate ok 0 146 0 4096 1000 1000 16 -1) -1)
+        (check-undersized-meta-loop ok 0)))))

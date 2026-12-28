@@ -1,0 +1,40 @@
+;;; tests/stdlib/media/vision_regress_mods/windows_wide.aln -- Erosion and dilation along each axis at radii up to the limit.
+
+(module vision_regress_mods.windows_wide
+  (export wide-radius-sweep)
+  (import vision.vision :as vis)
+  (import vision.vision_core :as vc0)
+  (import vision_regress.common :only (assert! ok-g))
+  (import vision_regress_mods.patterns :only (px-at))
+
+  ;; Sets a dark and a bright byte in turn at 5, 5 + 331, ... of the line d.
+  (def- rare-line ((d !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i (u8-vec-len d)) d (rare-line (u8-vec-set d i (if (fx= (fxand i 1) 0) (fxand i 63) (fx- 255 (fxand i 63)))) (fx+ i 331))))
+
+  ;; Extreme of v over positions [i, end), the smaller byte unless dilate? is set.
+  (def- line-fold ((v u8-vec) (i i64) (end i64) (dilate? bool) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let ((x (u8-vec-ref v i))) (line-fold v (fx+ i 1) end dilate? (if dilate? (vc0/max-i64 acc x) (vc0/min-i64 acc x))))))
+
+  ;; Pixels [i, ..) of the erosion er and dilation di of a line v, laid along x or down y, are the extremes of their windows.
+  (def- line-same? ((v u8-vec) (er vis/GrayImg) (di vis/GrayImg) (down? bool) (r i64) (i i64)) -> bool
+    (or (fx>= i (u8-vec-len v))
+        (let ((a (vc0/max-i64 0 (fx- i r))) (b (vc0/min-i64 (u8-vec-len v) (fx+ (fx+ i r) 1))) (x (if down? 2 i)) (y (if down? i 0)))
+          (and (fx= (px-at er x y) (line-fold v a b nil 255)) (fx= (px-at di x y) (line-fold v a b t 0))
+               (line-same? v er di down? r (fx+ i 1))))))
+
+  ;; Widens the line v into an image w pixels wide in which each row repeats one of its bytes.
+  (def- widen ((d !u8-vec) (v u8-vec) (w i64) (i i64)) -> u8-vec
+    (if (fx>= i (u8-vec-len d)) d (widen (u8-vec-set d i (u8-vec-ref v (fx/ i w))) v w (fx+ i 1))))
+
+  ;; Erosion and dilation along each axis at radii up to the limit of 1024, where a window takes the most passes, on lines
+  ;; longer than the widest window. Rare outliers in a constant line make the center and both ends of every window count.
+  (def wide-radius-sweep ((rs (list i64))) -> bool
+    (or (null rs)
+        (let* ((r (car rs)) (n 2203) (lim (vis/vision-limits 32768 32768 33554432 1024)) (rare (rare-line (u8-vec-make n 90) 5))
+               (across (vis/make-grayimg n 1 rare)) (down (vis/make-grayimg 5 n (widen (u8-vec-make (fx* 5 n) 0) rare 5 0))))
+          (assert! (line-same? rare (ok-g (vis/vision-erode-opts across r lim) "wide") (ok-g (vis/vision-dilate-opts across r lim) "wide") nil r 0)
+                   (cat "wide window along x at radius " (str r)))
+          (assert! (line-same? rare (ok-g (vis/vision-erode-opts down r lim) "wide") (ok-g (vis/vision-dilate-opts down r lim) "wide") t r 0)
+                   (cat "wide window along y at radius " (str r)))
+          (wide-radius-sweep (cdr rs))))))

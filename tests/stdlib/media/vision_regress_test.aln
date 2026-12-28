@@ -25,24 +25,15 @@
 ;;; --run/--call entry (main, the memory, allocation and parallel digest checks, and the timing and golden
 ;;; hash entries) because an imported name is not an exported function of the compiled binary, along
 ;;; with the small aggregators that call those entries.
+;;; main forwards to vision_regress_mods/suite_review.aln, then vision_regress_mods/suite_paths.aln.
 
-(import vision_regress.review :only (test-h1 test-m2 test-m3 test-lows test-persp-and-bilateral
-        test-wasm-no-tail-call-stack test-strip-ranges-61bit test-hsv-large-hue-and-strip-bounds
-        test-ncc-const-patch-and-lab-overflow))
-(import vision_regress.gaussian_harris :only (test-f64-buf-extreme-and-negzero test-harris-column-tiling test-harris-flat-fast-path test-harris-nonflat-r512-multitile))
-(import vision_regress.parallel :only (test-par-scale-parity))
-(import vision_regress.fastpaths :only (test-fastpaths))
 (import vision_regress_mods.harris_mem :as hm)
 (import vision_regress_mods.ncc_checks :as nc)
-(import vision_regress_mods.ncc_checks :only (test-ncc-flat-mixed))
 (import vision_regress_mods.boundary_hashes :as bh)
-(import vision_regress_mods.boundary_hashes :only (test-path-boundaries))
-(import vision_regress_mods.windows :only (test-windows))
 (import vision_regress_mods.radius_zero :as rz)
-(import vision_regress_mods.radius_zero :only (test-radius-zero))
-(import vision_regress_mods.gradients :only (test-gradients))
 (import vision_regress_mods.colors :as co)
-(import vision_regress_mods.colors :only (test-colors))
+(import vision_regress_mods.suite_review :as review)
+(import vision_regress_mods.suite_paths :as paths)
 
 ;; Forward check-harris-33m from vision_regress_mods.harris_mem.
 (def check-harris-33m () -> str (hm/check-harris-33m))
@@ -87,26 +78,4 @@
 (def warp-edge-hash () -> i64 (bh/warp-edge-hash))
 
 ;; Pure entry point running all adversarial-review regressions.
-(def main () -> str
-  (test-h1)
-  (test-m2)
-  (test-m3)
-  (test-lows)
-  (test-persp-and-bilateral)
-  (test-wasm-no-tail-call-stack)
-  (test-strip-ranges-61bit)
-  (test-hsv-large-hue-and-strip-bounds)
-  (test-ncc-const-patch-and-lab-overflow)
-  (test-f64-buf-extreme-and-negzero)
-  (test-harris-column-tiling)
-  (test-harris-flat-fast-path)
-  (test-harris-nonflat-r512-multitile)
-  (test-par-scale-parity)
-  (test-fastpaths)
-  (test-ncc-flat-mixed)
-  (test-path-boundaries)
-  (test-windows)
-  (test-radius-zero)
-  (test-gradients)
-  (test-colors)
-  "VISION_REGRESS_OK ALL_TESTS_PASSED")
+(def main () -> str (review/run-review-checks) (paths/run-path-checks) "VISION_REGRESS_OK ALL_TESTS_PASSED")
