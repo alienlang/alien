@@ -436,7 +436,8 @@
   (write-file (cat dir "/patched/config.json") "{\"rope_theta\": 1e-38}")
   (run! (list "build/alien" "--lib" "-O2" "--lib-dir" "lib"
               "--file" "tests/ml/serve_scale/gate_a_engine_mock.aln"
-              "--link-shared" (cat dir "/libalien_serve_cuda.so")) "building the mock")
+              "--link-shared" (cat dir "/libalien_serve_cuda.so")
+              "--link-lib" "m") "building the mock")
   (run! (list "build/alien" "-O2" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve"
               "--file" "bench/ml/serve_scale/gate_a_engine.aln"
               "--out-obj" (cat dir "/engine.o")) "building the engine program")
