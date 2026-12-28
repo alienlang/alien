@@ -85,12 +85,15 @@
       ((and (fx< i n) (ws? (byte s i))) (skip-ws-run s (fx+ i 1) n))
       (t i)))
 
+  ;; Discards one comment without introducing whitespace between selector tokens (CSS Syntax 4.3.2).
+  (def- comment-end ((s str) (i i64) (n i64)) -> i64
+    (let ((e (string-find s "*/" (fx+ i 2)))) (if (or (fx< e 0) (fx> (fx+ e 2) n)) n (fx+ e 2))))
+
   ;; Skips CSS whitespace and /* ... */ comments from i in O(1) stack with a single comment scan site.
   (def- skip-ws-loop ((s str) (i i64) (n i64)) -> i64
     (let ((j (skip-ws-run s i n)))
       (if (and (fx< (fx+ j 1) n) (fx= (byte s j) 47) (fx= (byte s (fx+ j 1)) 42))
-        (let ((e (string-find s "*/" (fx+ j 2))))
-          (if (or (fx< e 0) (fx> (fx+ e 2) n)) n (skip-ws-loop s (fx+ e 2) n)))
+        (skip-ws-loop s (comment-end s j n) n)
         j)))
 
   ;; Skips CSS whitespace and comments from i with 0-space and 1-space fast paths for dense selectors.
@@ -106,9 +109,9 @@
                (skip-ws-loop s j n))))
           (t (skip-ws-loop s i n))))))
 
-  ;; True when a valid escape (backslash not followed by a newline or EOF) starts at i.
+  ;; A backslash is a valid escape unless followed by a newline; EOF decodes to U+FFFD (CSS Syntax 4.3.9).
   (def- escape-at? ((s str) (i i64) (n i64)) -> bool
-    (and (fx< (fx+ i 1) n) (fx= (byte s i) 92) (not (newline? (byte s (fx+ i 1))))))
+    (and (fx< i n) (fx= (byte s i) 92) (or (fx>= (fx+ i 1) n) (not (newline? (byte s (fx+ i 1)))))))
 
   ;; Finds the end of a plain CSS identifier run ([A-Za-z0-9_-] or >= 0x80): bytes first, since most names are short.
   (def- ident-run-end ((s str) (i i64) (n i64)) -> i64 (ident-bytes s i n (fx+ i 8)))
@@ -544,6 +547,8 @@
         (parse-vm s (if (fx> ld 0) (skip-ws s (fx+ j 1) n) j) n nil depth 0 ld st list-acc nil nil nil stk))
       (let ((b (if (fx< i n) (byte s i) 0)))
         (cond
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+           (parse-vm s (comment-end s i n) n nil depth pcnt lead st list-acc parts combs sub-acc stk))
           ((fx= b 58)
            (bind (tag x next err) (parse-pseudo-step s (fx+ i 1) n depth)
              (cond
@@ -599,6 +604,8 @@
                     (combs (list i64)) (sub-acc (list CssSimple))) -> (res/Result CssSelector str)
     (let ((b (if (fx< i n) (byte s i) 0)))
       (cond
+        ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+         (parse-flat s (comment-end s i n) n pf parts combs sub-acc))
         ((fx= b 58)
          (bind (tag x next err) (parse-pseudo-step s (fx+ i 1) n 0)
            (cond

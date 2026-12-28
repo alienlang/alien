@@ -1905,6 +1905,7 @@
                      ((scan1-all? q) (scan1 q order pt fb (fx+ k 3) end3 (cons e acc) st))
                      (t (values (list e) st)))))))))
   ;; Finds the first match, entering the VM only if a branch passes its packed prefilters.
+  ;; Check spent work before returning a hit or advancing past the last candidate.
   (def- scan-first ((cx Ctx) (m i64-vec) (cs (list BC)) (order i64-vec) (k i64) (end3 i64) (steps i64)) -> (list i64)
     (cond ((fx>= k end3) nil) ((fx> steps (default-budget)) (list -1))
           (t (let* ((w0 (i64-vec-ref order k)) (e (u64-bf w0 20 1099511627775)) (pt (u64-lo w0 1048575))
@@ -1912,7 +1913,9 @@
                     (cls (bloom-fx order (fx+ k 1))) (eanc (bloom-fx order (fx+ k 2)))
                     (live (next-list-bc cs tag cls eanc))
                     (w (if (null live) (pk 0 steps) (match-vm cx m 6 nil nil nil live e tag eanc cls steps nil))))
-               (if (fx= (pk-code w) 0) (scan-first cx m cs order (fx+ k 3) end3 (pk-steps w)) (list e))))))
+               (cond ((fx> (pk-steps w) (default-budget)) (list -1))
+                     ((fx= (pk-code w) 0) (scan-first cx m cs order (fx+ k 3) end3 (pk-steps w)))
+                     (t (list e)))))))
   ;; Drops complex selectors where any compound requires a tag that does not occur in the document.
   (def- drop-dead ((cs (list BC)) (acc (list BC))) -> (list BC) (if (null cs) (reverse acc) (drop-dead (cdr cs) (if (bc-dead (car cs)) acc (cons (car cs) acc)))))
   ;; Runs a parsed selector over element positions [from, end) of the document's L2-compact element index (stride 3).

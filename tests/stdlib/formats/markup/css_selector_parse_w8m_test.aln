@@ -549,9 +549,98 @@
          (_ (assert-eq (equal (css/css-query-one doc "article:has(> .bridge:is(.card .bridge) span), em") direct) "nested relative anchor")))
     (assert-eq (equal (css/css-query-one doc ".k > i.tag, .outer i.tag") early) "chain retry keeps bloom words")))
 
+;; Checks comment removal against an explicit token-equivalent selector, including AST, specificity and all APIs.
+(def- check-comment-case ((doc html/HtmlDoc) (src str) (want str)) -> i64
+  (let* ((sel (match (cp/css-parse-selector src) ((res/Ok s) s) ((res/Err e) (error e))))
+         (ref (match (cp/css-parse-selector want) ((res/Ok s) s) ((res/Err e) (error e))))
+         (root (html/html-root-element doc))
+         (nodes (html/html-elements doc))
+         (_ (assert-eq (equal (cp/cssselector-list sel) (cp/cssselector-list ref)) (cat "comment AST: " src)))
+         (_ (assert-eq (equal (cp/css-selector-specificity sel) (cp/css-selector-specificity ref)) (cat "comment specificity: " src)))
+         (_ (assert-eq (equal (css/css-select doc sel) (css/css-select doc ref)) (cat "comment select: " src)))
+         (_ (assert-eq (equal (css/css-select-first doc sel) (css/css-select-first doc ref)) (cat "comment first: " src)))
+         (_ (assert-eq (equal (css/css-select-within doc root sel) (css/css-select-within doc root ref)) (cat "comment within: " src))))
+    (check-comment-matches doc nodes sel ref src)))
+
+;; Every element must agree in the VM matching API, not only in query scan fast paths.
+(def- check-comment-matches ((doc html/HtmlDoc) (nodes (list i64)) (sel cp/CssSelector) (ref cp/CssSelector) (src str)) -> i64
+  (if (null nodes) 0
+    (let ((_ (assert-eq (equal (css/css-matches-compiled? doc (car nodes) sel) (css/css-matches-compiled? doc (car nodes) ref))
+                        (cat "comment matches: " src))))
+      (check-comment-matches doc (cdr nodes) sel ref src))))
+
+;; Runs explicit token-equivalent pairs through the flat parser, selector-list VM and relative-selector VM.
+(def- check-comment-cases ((doc html/HtmlDoc) (cases (list (pair str str)))) -> i64
+  (if (null cases) 0
+    (let ((_ (check-comment-case doc (car (car cases)) (cdr (car cases))))) (check-comment-cases doc (cdr cases)))))
+
+;; Rejects token boundaries that cannot form a compound, including comments that must not become descendants.
+(def- check-invalid-compounds ((cases (list str))) -> i64
+  (if (null cases) 0
+    (let ((_ (assert-eq (match (cp/css-parse-selector (car cases)) ((res/Err _) t) (_ nil)) (cat "invalid compound: " (car cases)))))
+      (check-invalid-compounds (cdr cases)))))
+
+;; Comments disappear between tokens but never merge identifiers or create descendant whitespace.
+(def- check-comment-tokens () -> i64
+  (let* ((doc (match (html/html-parse "<!doctype html><main><div id=outer class=x data-x=Alpha><span class=x></span></div><i></i></main>")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (check-comment-cases doc
+              (list (cons "div/**/.x" "div.x") (cons "div/**/#outer" "div#outer")
+                    (cons "div.x/**/[data-x]" "div.x[data-x]") (cons "div.x/**//**/" "div.x")
+                    (cons "div.x/*unterminated" "div.x") (cons "/**/div.x" "div.x")
+                    (cons ":is(div/**/.x)" ":is(div.x)") (cons ":not(span/**/.x)" ":not(span.x)")
+                    (cons ":where(div/**/.x)" ":where(div.x)") (cons "main:has(>div/**/.x)" "main:has(>div.x)")
+                    (cons "div:nth-child(1 of div/**/.x)" "div:nth-child(1 of div.x)")
+                    (cons "div /**/ .x" "div .x") (cons "div/**/ > span.x" "div > span.x")
+                    (cons "div.x /**/+ i" "div.x + i") (cons "div.x/**/ ~ i" "div.x ~ i")
+                    (cons "div.x,/**/span.x" "div.x,span.x")
+                    (cons "div/* space > + ~ , */.x" "div.x")
+                    (cons (cat "div" (rep-str "/**/" 10000 (strbuf-new 40000)) ".x") "div.x"))))
+         (_ (check-invalid-compounds (list "div/**/span" "div/**/**" "div.x/**/span" ":is(div/**/span)"
+                                          ":not(div/**/span)" ":where(div/**/span)" "main:has(div/**/span)"
+                                          "div,span/**/i" "div >/**/> span" ".x*" "[data-x]div"))))
+    (assert-eq (equal (css/css-query-all doc "div/**/.x") (css/css-query-all doc "#outer")) "comment does not select inner span")))
+
+;; Invalid escaped scalars and identifier EOF escapes become U+FFFD; newline escapes and unclosed quotes fail.
+(def- check-escape-boundaries () -> i64
+  (let* ((replacement (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
+         (doc (match (html/html-parse (cat "<!doctype html><div id='" replacement "' class='" replacement " a" replacement
+                                         "' x='" replacement "'></div>"))
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (check-comment-cases doc (list (cons ".\\0000" (cat "." replacement)) (cons ".\\d800" (cat "." replacement))
+                                          (cons ".\\DFFF" (cat "." replacement)) (cons ".\\110000" (cat "." replacement))
+                                          (cons ".\\" (cat "." replacement)) (cons "#\\" (cat "#" replacement))
+                                          (cons ".a\\" (cat ".a" replacement)) (cons "div.a\\" (cat "div.a" replacement))
+                                          (cons "[x='\\000000']" (cat "[x='" replacement "']"))
+                                          (cons "[x='\\d800']" (cat "[x='" replacement "']")))))
+         (_ (check-comment-cases doc (list (cons "\\" replacement) (cons "a\\" (cat "a" replacement))
+                                          (cons "-\\" (cat "-" replacement)) (cons "div, .\\" (cat "div, ." replacement)))))
+         (_ (check-invalid-compounds (list ".\\\n" ".\\\r" (cat ".\\" (bytes-byte 12))
+                                          "[x='unclosed]" "[x=\"unclosed]" "[x='a\\"
+                                          "[x='a' z]" "[x='a' ii]" "[x='a' ss]"))))
+    (assert-eq (and (equal (css/css-query-all doc ".\\0000") (css/css-query-all doc "div"))
+                    (equal (css/css-query-all doc "#\\") (css/css-query-all doc "div"))) "NUL and EOF escapes match replacement")))
+
+;; Empty substring selectors never match, and ASCII-only attribute flags agree across short and long value paths.
+(def- check-attribute-boundaries () -> i64
+  (let* ((doc (match (html/html-parse "<!doctype html><div x='' data-long-name='AlphaBetaGamma' type=CHECKBOX></div><i x=Alpha></i>")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (assert-eq (equal (css/css-query-all doc "[x^=''],[x$=''],[x*=''],[x^='' i],[x$='' s],[x*='' i]") (res/Ok nil))
+                       "empty substring values never match"))
+         (_ (assert-eq (equal (css/css-query-all doc "[x='']") (css/css-query-all doc "div")) "empty equality remains valid"))
+         (_ (assert-eq (equal (css/css-query-all doc "[x='alpha' i]") (css/css-query-all doc "i")) "short ASCII insensitive"))
+         (_ (assert-eq (equal (css/css-query-all doc "[x='alpha' s]") (res/Ok nil)) "short explicit sensitive"))
+         (_ (assert-eq (equal (css/css-query-all doc "[data-long-name='alphabetagamma' I]") (css/css-query-all doc "div")) "long ASCII insensitive"))
+         (_ (assert-eq (equal (css/css-query-all doc "[data-long-name='alphabetagamma' S]") (res/Ok nil)) "long explicit sensitive")))
+    (assert-eq (and (equal (css/css-query-all doc "[type=checkbox]") (css/css-query-all doc "div"))
+                    (equal (css/css-query-all doc "[type=checkbox s]") (res/Ok nil))) "explicit sensitive overrides HTML default")))
+
 ;; Entrypoint executing all Wave-8M differential, SWAR, carry-trap, O(1)-stack, and golden-digest assertions.
 (def main () -> str
-  (let* ((_ (check-o1-stack))
+  (let* ((_ (check-comment-tokens))
+         (_ (check-escape-boundaries))
+         (_ (check-attribute-boundaries))
+         (_ (check-o1-stack))
          (_ (check-r2-regressions))
          (_ (check-match-stack))
          (_ (check-match-list))
@@ -560,6 +649,6 @@
          (_ (check-list-resume)))
     (bind (dg cnt) (compute-golden)
       (let* ((_ (assert-eq (fx>= cnt 1000) (cat "expected >= 1000 cases, got " (str cnt))))
-             (_ (assert-eq (equal dg "d3665668af36e75a277d6c9cbceceabe35eb2fd330e3bf5b68e9f7e1dc005484")
+             (_ (assert-eq (equal dg "ac50b6ddde498550cb8bace3285464ca82a3cb2d539139c661e5ab2bbef74a3c")
                            (cat "golden digest mismatch (cnt=" (str cnt) "): got " dg))))
         (cat "ALL_TESTS_PASSED " (str cnt) " cases DIGEST=" dg)))))
