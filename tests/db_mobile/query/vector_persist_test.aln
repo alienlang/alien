@@ -726,7 +726,93 @@
                      ((res/Ok v3) (and (fx= (vs/admv-index-live-count v3) 3) (not (null (vs/admv-index-get v3 40)))))
                      (_ nil)))))))))))
 
-;; Entrypoint: returns 0 when all 7 groups pass, or 1-based failing group index.
+;; Descending PKs make ties encounter worse keys first; use both ends of the signed 61-bit range.
+(def- descending-tie-pks ((i i64) (pks (!vec i64))) -> (vec i64)
+  (if (fx= i 67) pks
+    (descending-tie-pks (fx+ i 1)
+      (vec-set pks i (cond ((fx= i 2) 1152921504606846975)
+                           ((fx= i 66) -1152921504606846976)
+                           (t (fx- 67 i)))))))
+
+;; Assert result order and the exact +0 score bits for an all-ties L2 query.
+(def- exact-tie-hits-p ((r (res/Result (list vc/VecHit) vc/VecErr))) -> bool
+  (match r
+    ((res/Err _) nil)
+    ((res/Ok hits)
+     (hits-bit-eq-p hits (list (vc/make-vechit -1152921504606846976 0.0)
+                              (vc/make-vechit 2 0.0) (vc/make-vechit 4 0.0))))))
+
+
+;; Builds 100 rows where sparse allowlist {5, 10, 20, 30, 40, 50} has best rows late and a border tie at k=3.
+(def- fill-sparse-vecs ((i i64) (pks (!vec i64)) (vecs (!vec (vec f64)))) -> (pair (vec i64) (vec (vec f64)))
+  (if (fx= i 100)
+    (cons pks vecs)
+    (let ((x (cond ((fx= i 50) 0.5)
+                   ((fx= i 40) 1.0)
+                   ((fx= i 30) 2.0)
+                   ((fx= i 20) 2.0)
+                   ((fx= i 10) 3.0)
+                   ((fx= i 5) 4.0)
+                   (t 10.0))))
+      (fill-sparse-vecs (fx+ i 1) (vec-set pks i i) (vec-set vecs i (vec x 0.0 0.0))))))
+
+;; Sparse exact search with > k live rows: better distance arrives late and a distance tie sits on the k-th border.
+(def- sparse-full-heap-replace-p () -> bool
+  (let* ((q (vec 0.0 0.0 0.0))
+         (pv (fill-sparse-vecs 0 (vec-make 100 0) (vec-make 100 q)))
+         (toks (vec-make 100 (vc/make-vectoken 0 0)))
+         (allow (put (put (put (put (put (put (map) 5 t) 10 t) 20 t) 30 t) 40 t) 50 t)))
+    (match (vs/admv-index-build 7 9 (vc/MetricL2) 3 4 16 (car pv) (cdr pv) toks)
+      ((res/Err _) nil)
+      ((res/Ok base)
+       (match (vs/admv-decode (vs/admv-encode base))
+         ((res/Err _) nil)
+         ((res/Ok view)
+          (and
+            (match (vs/admv-search view q 3 16 t allow)
+              ((res/Err _) nil)
+              ((res/Ok hits)
+               (hits-bit-eq-p hits (list (vc/make-vechit 50 0.25)
+                                         (vc/make-vechit 40 1.0)
+                                         (vc/make-vechit 20 4.0)))))
+            (match (vs/admv-search view (vec 10.0 0.0 0.0) 3 16 t allow)
+              ((res/Err _) nil)
+              ((res/Ok hits)
+               (hits-bit-eq-p hits (list (vc/make-vechit 5 36.0)
+                                         (vc/make-vechit 10 49.0)
+                                         (vc/make-vechit 20 64.0))))))))))))
+
+;; Check full and sparse tie order, and patch only the on-wire fields a tombstone may change.
+(def- g8-view-tombs-and-exact-ties () -> bool
+  (let* ((q (vec 1.0 0.0 0.0))
+         (pks (descending-tie-pks 0 (vec-make 67 0)))
+         (toks (vec-make 67 (vc/make-vectoken -1152921504606846976 1152921504606846975)))
+         (allow (put (put (put (put (map) 67 t) 4 t) 2 t) -1152921504606846976 t)))
+    (match (vs/admv-index-build 7 9 (vc/MetricL2) 3 4 16 pks (vec-make 67 q) toks)
+      ((res/Err _) nil)
+      ((res/Ok base)
+       (let* ((raw (vs/admv-encode (vs/admv-delete base 67)))
+              (poff (bytes-u32-at raw 56))
+              (toff (bytes-u32-at raw 60))
+              (want (patch-byte-re-crc (patch-byte-re-crc (patch-u32-re-crc raw 44 64) toff 3)
+                                       (fx+ toff 8) 1)))
+         (match (vs/admv-decode raw)
+           ((res/Err _) nil)
+           ((res/Ok view)
+            (let ((del (vs/admv-delete (vs/admv-delete (vs/admv-delete view 66) 3) 66)))
+              (match (vs/admv-insert del 123 q (vc/make-vectoken 0 0))
+                ((res/Err _) nil)
+                ((res/Ok updated)
+                 (let ((dead (vs/admv-delete updated 123)))
+                   (and (= (bytes-i64-at raw (fx+ poff 8)) -1152921504606846976)
+                        (= (bytes-i64-at raw (fx+ poff 16)) 1152921504606846975)
+                        (equal want (vs/admv-encode-base-only updated))
+                        (equal want (vs/admv-encode dead))
+                        (exact-tie-hits-p (vs/admv-search dead q 3 16 t nil))
+                        (exact-tie-hits-p (vs/admv-search dead q 3 16 t allow))
+                        (sparse-full-heap-replace-p)))))))))))))
+
+;; Entrypoint: returns 0 when all groups pass, or 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-roundtrip-parity)) 1)
@@ -736,4 +822,5 @@
     ((not (g5-adversarial-seal-regressions)) 5)
     ((not (g6-wave-a-audit-regressions)) 6)
     ((not (g7-view-backed-decode-roundtrip)) 7)
+    ((not (g8-view-tombs-and-exact-ties)) 8)
     (t 0)))

@@ -1,6 +1,6 @@
-;;; Persistent HNSW `ADMV` v1 snapshot codec and incremental delta/tombstone overlay (`G-HNSW`) for AlienDB Mobile.
+;;; Persistent HNSW `ADMH` v1 snapshot codec and incremental delta/tombstone overlay for AlienDB Mobile.
 ;;; Binary layout (little-endian, 8-byte aligned sections, trailing Castagnoli CRC32C):
-;;; - Header (80 B): magic "ADMV", u32 version=1, u32 tid, u32 col_id, u32 dim, u32 metric (0=L2,1=cosine,2=dot),
+;;; - Header (80 B): magic "ADMH", u32 version=1, u32 tid, u32 col_id, u32 dim, u32 metric (0=L2,1=cosine,2=dot),
 ;;;   u32 M, u32 ef_con, i32 max_level, i32 entry_point, u32 n_nodes, u32 n_live, u32 vec_off, u32 graph_off,
 ;;;   u32 pk_off, u32 tomb_off, u32 flags (0=f32, 1=f64), u32 prng_state, u32 total_upper_layers, u32 reserved=0.
 ;;; - Vector payload at vec_off: contiguous n_nodes*dim f32 (flags=0) or f64 (flags=1) canonical lanes, 8B-padded.
@@ -8,6 +8,19 @@
 ;;;   up_off[utot+1] u32, up_nbr[eu] u32, 8B-padded.
 ;;; - PK mapping at pk_off: node_pks[n_nodes]*(pk:i64,tok_a:i64,tok_b:i64) + sorted_pk_ord[n_nodes]*(pk:i64,ord:u32).
 ;;; - Tombstone bitmap at tomb_off: ceil(n_nodes/8) bytes, bit u=1 iff ordinal u is deleted, + 4B CRC32C.
+;;;
+;;; Wire invariants:
+;;; - Offsets are relative to the file start. Section padding is zero and covered by the CRC.
+;;; - The vector section excludes the heap row's extra lanes (including the cached L2 norm).
+;;; - CSR offsets count neighbor ordinals, not bytes. The level-0 and upper sections start at offset zero independently.
+;;; - `node_pks` follows graph ordinal order. The sorted PK table provides the inverse lookup without reordering rows.
+;;; - PKs and both token words are signed 61-bit values, sign-extended to 64 bits on disk.
+;;; - The tombstone bitmap describes the base, not the delta. Unused bits in its final byte are zero.
+;;;
+;;; Reopen and write policy:
+;;; - Base-only encode excludes delta rows; full encode compacts a live delta before serializing it.
+;;; - A same-format view with no overlay deletes can return its original bytes without rebuilding the graph.
+;;; - The format flag changes how lanes are stored, not the canonical f32 values returned by the index.
 ;;; Pure (--caps none --strict-types); zero external dependencies; 100% tail-recursive; fail-closed on corruption.
 (module db_mobile.vector_seg
   (export
@@ -171,14 +184,6 @@
 
   ;; Empty overlay tombstone bitmap for heap-backed indexes.
   (def- empty-u8v () -> u8-vec (u8-vec-make 0 0))
-
-  ;; Push signed 61-bit i64 in canonical LE 8-byte two's complement into sb.
-  (def- push-i64-le! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx>= n 0)
-      (strbuf-push-u64! sb n)
-      (let ((lo (fxand n 4294967295))
-            (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
-        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
 
   ;; Decode signed 61-bit i64 at byte offset `off` via single `bytes-i64-at` builtin (returns `(values val ok?)`).
   (def- read-i64-le ((raw str) (off i64)) -> (values i64 bool)
@@ -679,7 +684,7 @@
                          (raw-c (dv/hnsw-search-filtered-bitmap (admvindex-hnsw idx) qv k0 ef0 (car bmp) cnt)))
                     (rescore-cands raw-c idx qv nil)))))))))))
 
-  ;; Search `AdmvIndex` for top-k nearest vectors across base HNSW shard and incremental delta overlay.
+  ;; Search the base and live delta. View hits are already sorted, even if the delta has dead slots.
   (def admv-search ((idx AdmvIndex) (query (vec f64)) (k i64) (ef-search i64) (exact bool)
                     (allowed (? (map i64 bool)))) -> (res/Result (list vc/VecHit) vc/VecErr)
     (if (or (fx< k 1) (fx< ef-search 1))
@@ -687,7 +692,7 @@
       (with-ok qv (vc/vec-validate-and-canon (admvindex-metric idx) (admvindex-dim idx) query)
         (let* ((d (admvindex-delta idx))
                (h1 (query-base idx qv k ef-search exact allowed)))
-          (if (and (fx= (admvdelta-next-slot d) 0) (not (null (admvindex-view idx))))
+          (if (and (fx= (admvdelta-live-count d) 0) (not (null (admvindex-view idx))))
             (res/Ok h1)
             (let ((h2 (scan-delta d 0 (admvdelta-next-slot d) (admvindex-metric idx)
                                   (admvindex-dim idx) qv allowed h1)))
@@ -716,7 +721,7 @@
   (def- push-sorted-po-asc! ((pks (vec i64)) (u i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= u n)
       sb
-      (push-sorted-po-asc! pks (fx+ u 1) n (strbuf-push-u32! (push-i64-le! sb (vec-ref pks u)) u))))
+      (push-sorted-po-asc! pks (fx+ u 1) n (strbuf-push-u32! (strbuf-push-u64! sb (vec-ref pks u)) u))))
 
   ;; Push one vector row as contiguous IEEE-754 f64 lanes (tail-rec).
   (def- push-row-f64! ((slab f32-vec) (base i64) (j i64) (dim i64) (sb !strbuf)) -> !strbuf
@@ -730,16 +735,11 @@
       sb
       (push-vecs-f64! slab (fx+ u 1) n dim rw (push-row-f64! slab (fx* u rw) 0 dim sb))))
 
-  ;; Count total layer-0 edges across nodes `u..n-1` (tail-rec).
-  (def- count-l0-edges ((g i32-vec) (b0 i64) (u i64) (n i64) (acc i64)) -> i64
-    (if (fx>= u n) acc (count-l0-edges g b0 (fx+ u 1) n (fx+ acc (i32-vec-ref g (fx* u b0))))))
-
-  ;; Count total upper-layer edges across upper slots `j..utot-1` (tail-rec).
-  (def- count-up-edges ((g i32-vec) (up-base i64) (stride i64) (j i64) (utot i64) (acc i64)) -> i64
-    (if (fx>= j utot)
+  ;; Count total edges across fixed-stride layer-0 or upper blocks.
+  (def- count-edges ((g i32-vec) (pos i64) (stride i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
       acc
-      (count-up-edges g up-base stride (fx+ j 1) utot
-                      (fx+ acc (i32-vec-ref g (fx+ up-base (fx* j stride)))))))
+      (count-edges g (fx+ pos stride) stride (fx- rem 1) (fx+ acc (i32-vec-ref g pos)))))
 
   ;; Push node levels `u..n-1` as u8 bytes (tail-rec).
   (def- push-levels! ((lvls i32-vec) (u i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -763,16 +763,16 @@
     (if (fx>= u n)
       sb
       (let* ((tk (vec-ref toks u))
-             ((sb1 !strbuf) (push-i64-le! sb (vec-ref pks u)))
-             ((sb2 !strbuf) (push-i64-le! sb1 (vc/vectoken-a tk)))
-             ((sb3 !strbuf) (push-i64-le! sb2 (vc/vectoken-b tk))))
+             ((sb1 !strbuf) (strbuf-push-u64! sb (vec-ref pks u)))
+             ((sb2 !strbuf) (strbuf-push-u64! sb1 (vc/vectoken-a tk)))
+             ((sb3 !strbuf) (strbuf-push-u64! sb2 (vc/vectoken-b tk))))
         (push-node-pks! pks toks (fx+ u 1) n sb3))))
 
   ;; Push sorted `(pk:i64, ord:u32)` pairs (tail-rec).
   (def- push-sorted-po! ((ps (list (pair i64 i64))) (sb !strbuf)) -> !strbuf
     (if (null ps) sb
       (let ((p (car ps)))
-        (push-sorted-po! (cdr ps) (strbuf-push-u32! (push-i64-le! sb (car p)) (cdr p))))))
+        (push-sorted-po! (cdr ps) (strbuf-push-u32! (strbuf-push-u64! sb (car p)) (cdr p))))))
 
   ;; Pack one byte of tombstone bitmap at base ordinal `u0` (tail-rec).
   (def- pack-tomb-byte ((tomb (map i64 bool)) (u0 i64) (n i64) (bit i64) (acc i64)) -> i64
@@ -823,8 +823,8 @@
                (up-stride (fx+ m 1))
                (up-base (fx* (admvindex-cap idx) b0))
                (g (dv/hnsw-graph h))
-               (e0 (if (fx= n 0) 0 (count-l0-edges g b0 0 n 0)))
-               (eu (if (fx= utot 0) 0 (count-up-edges g up-base up-stride 0 utot 0)))
+               (e0 (count-edges g 0 b0 n 0))
+               (eu (count-edges g up-base up-stride utot 0))
                (voff (ADMV-HDR-BYTES))
                (vbytes (fx* n (fx* dim (if (fx= flags (ADMV-FLAG-F64)) 8 4))))
                (goff (align8 (fx+ voff vbytes)))
@@ -1377,28 +1377,22 @@
       sb
       (push-i32-slice! g (fx+ p 1) end (strbuf-push-u32! sb (i32-vec-ref g p)))))
 
-  ;; Stream f32 vector rows into `sb` while accumulating Castagnoli CRC32C (1-call 256-row contiguous fast path when `rw == dim`).
+  ;; Stream batches of f32 rows without padding; `padded-rw` always adds at least one lane.
   (def- encode-f32-stream-finish! ((slab f32-vec) (u i64) (n i64) (dim i64) (rw i64)
                                    (tail str) (crc i64) (sb !strbuf)) -> str
     (if (fx>= u n)
       (let* ((crc-fin (crc32c-str crc tail 0 (len tail)))
              ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-str! sb tail) crc-fin)))
         (strbuf-to-str sb1))
-      (let ((rem (fx- n u)))
-        (if (fx= rw dim)
-          (let* ((batch (if (fx< rem 256) rem 256))
-                 (ch (bytes-from-tvec slab (fx* u dim) (fx* batch dim)))
-                 (crc1 (crc32c-str crc ch 0 (len ch)))
-                 ((sb1 !strbuf) (strbuf-push-str! sb ch)))
-            (encode-f32-stream-finish! slab (fx+ u batch) n dim rw tail crc1 sb1))
-          (let* ((batch (if (fx< rem 64) rem 64))
-                 (rw-b (fxshl rw 2))
-                 (dim-b (fxshl dim 2))
-                 (span (fx+ (fx* (fx- batch 1) rw) dim))
-                 (ch (bytes-from-tvec slab (fx* u rw) span))
-                 (crc1 (crc-f32-chunk ch 0 batch rw-b dim-b crc))
-                 ((sb1 !strbuf) (push-f32-chunk! ch 0 batch rw-b dim-b sb)))
-            (encode-f32-stream-finish! slab (fx+ u batch) n dim rw tail crc1 sb1))))))
+      (let* ((rem (fx- n u))
+             (batch (if (fx< rem 64) rem 64))
+             (rw-b (fxshl rw 2))
+             (dim-b (fxshl dim 2))
+             (span (fx+ (fx* (fx- batch 1) rw) dim))
+             (ch (bytes-from-tvec slab (fx* u rw) span))
+             (crc1 (crc-f32-chunk ch 0 batch rw-b dim-b crc))
+             ((sb1 !strbuf) (push-f32-chunk! ch 0 batch rw-b dim-b sb)))
+        (encode-f32-stream-finish! slab (fx+ u batch) n dim rw tail crc1 sb1))))
 
   ;; Encode the post-vector tail (padding, graph CSR, node_pks, sorted_pk_ord, tombstones) into one compact string.
   (def- encode-admv-tail ((idx AdmvIndex) (g i32-vec) (n i64) (b0 i64) (up-base i64) (up-stride i64)
