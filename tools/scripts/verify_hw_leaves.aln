@@ -17,7 +17,7 @@
 ;;; Usage:
 ;;;   ./tools/scripts/verify_hw_leaves.aln [--full | --quick | --list | --check-manifest | --self-test]
 ;;;                                        [--pillar <crypto|audio_rt|media_mobile|ml|alien_s>]
-;;;                                        [--with-lean] [--help]
+;;;                                        [--with-lean] [--jobs N] [--help]
 
 (import result :as res)
 (import sh :as sh)
@@ -43,7 +43,12 @@
   (mode str)
   (mode-set bool)
   (pillar str)
-  (with-lean bool))
+  (with-lean bool)
+  (jobs i64))
+
+;; Job and result tuples used by sh/run-parallel.
+(type FamilyJob (tuple str (list str) (list (pair str str)) str (? i64)))
+(type FamilyResult (tuple str i64 str str i64))
 
 ;; Aggregate pass/fail/skip tally.
 (struct Tally
@@ -237,6 +242,7 @@
     (print "  --help              Show this usage text")
     (print "Options:")
     (print "  --pillar <name>     Filter --full/--quick/--list to one pillar: crypto|audio_rt|media_mobile|ml|alien_s")
+    (print "  --jobs N            Run 1-16 family workers (--full/--quick, default 6 or MLM_TEST_JOBS capped at 16)")
     (print "  --with-lean         Also run Lean 4 kernel verification of DualBodyLeafContract.lean (--full/--quick only)")
     t))
 
@@ -244,7 +250,7 @@
 (def- set-mode ((opts CliOpts) (m str)) -> (res/Result CliOpts str)
   (if (CliOpts-mode-set opts)
     (res/Err (cat "conflicting mode flags: --" (CliOpts-mode opts) " and --" m))
-    (res/Ok (make-CliOpts m t (CliOpts-pillar opts) (CliOpts-with-lean opts)))))
+    (res/Ok (make-CliOpts m t (CliOpts-pillar opts) (CliOpts-with-lean opts) (CliOpts-jobs opts)))))
 
 ;; Validate finalized CLI options for inapplicable or empty-selection combinations.
 (def- validate-opts ((opts CliOpts)) -> (res/Result CliOpts str)
@@ -252,6 +258,8 @@
         (p (CliOpts-pillar opts))
         (wl (CliOpts-with-lean opts)))
     (cond
+      ((and (fx> (CliOpts-jobs opts) 0) (not (or (equal m "full") (equal m "quick"))))
+       (res/Err (cat "--jobs is only valid with --full or --quick (not --" m ")")))
       ((and wl (not (or (equal m "full") (equal m "quick"))))
        (res/Err (cat "--with-lean is only valid with --full or --quick (not --" m ")")))
       ((and (not (equal p "")) (not (or (equal m "full") (equal m "quick") (equal m "list"))))
@@ -259,6 +267,19 @@
       ((and (equal m "quick") (not (equal p "")) (not (str-member-p p (quick-pillars))))
        (res/Err (cat "--quick --pillar " p " selects no parity suites (quick pillars: crypto, media_mobile, alien_s)")))
       (t (res/Ok opts)))))
+
+;; Use zero as the unset/invalid sentinel, with the pool's supported range of 1..16.
+(def- parse-jobs ((raw str)) -> i64
+  (let ((n (s/parse-pos-int raw)))
+    (if (and (not (null n)) (<= n 16)) n 0)))
+
+;; Use six workers for an unset or empty override and cap positive counts at the pool limit.
+(def- env-jobs () -> i64 !exec
+  (let ((raw (sh/getenv-or "MLM_TEST_JOBS" "")))
+    (if (equal raw "")
+      6
+      (let ((n (s/parse-pos-int raw)))
+        (cond ((null n) 0) ((> n 16) 16) (t n))))))
 
 ;; Parse all CLI arguments strictly; rejects unknown, duplicate-mode, or conflicting flags.
 (def- parse-args ((argv (list str)) (opts CliOpts)) -> (res/Result CliOpts str)
@@ -275,8 +296,19 @@
          (match (set-mode opts "check-manifest") ((res/Ok o) (parse-args rest o)) ((res/Err e) (res/Err e))))
         ((equal a "--self-test")
          (match (set-mode opts "self-test") ((res/Ok o) (parse-args rest o)) ((res/Err e) (res/Err e))))
+        ((equal a "--jobs")
+         (cond
+           ((null rest) (res/Err "missing argument after --jobs"))
+           ((fx> (CliOpts-jobs opts) 0) (res/Err "duplicate --jobs flag"))
+           (t
+            (let ((jobs (parse-jobs (car rest))))
+              (if (fx= jobs 0)
+                (res/Err "--jobs must be an integer from 1 to 16")
+                (parse-args (cdr rest)
+                  (make-CliOpts (CliOpts-mode opts) (CliOpts-mode-set opts)
+                                (CliOpts-pillar opts) (CliOpts-with-lean opts) jobs)))))))
         ((equal a "--with-lean")
-         (parse-args rest (make-CliOpts (CliOpts-mode opts) (CliOpts-mode-set opts) (CliOpts-pillar opts) t)))
+         (parse-args rest (make-CliOpts (CliOpts-mode opts) (CliOpts-mode-set opts) (CliOpts-pillar opts) t (CliOpts-jobs opts))))
         ((equal a "--pillar")
          (cond
            ((null rest) (res/Err "missing argument after --pillar"))
@@ -284,7 +316,7 @@
             (res/Err (cat "unknown --pillar value: " (car rest))))
            ((not (equal (CliOpts-pillar opts) ""))
             (res/Err "duplicate --pillar flag"))
-           (t (parse-args (cdr rest) (make-CliOpts (CliOpts-mode opts) (CliOpts-mode-set opts) (car rest) (CliOpts-with-lean opts))))))
+           (t (parse-args (cdr rest) (make-CliOpts (CliOpts-mode opts) (CliOpts-mode-set opts) (car rest) (CliOpts-with-lean opts) (CliOpts-jobs opts))))))
         (t (res/Err (cat "unknown argument: " a)))))))
 
 ;; ===========================================================================
@@ -2205,16 +2237,88 @@
     (and (or (equal pillar "") (equal pillar p))
          (or (not quick) (str-member-p p (quick-pillars))))))
 
-;; Execute live A/B parity runners driven directly by `leaf-registry`.
-(def- run-registry-loop ((root str) (alien-bin str) (tmp str) (cpu-flags str)
-                         (fams (list LeafFamily)) (pillar str) (quick bool) (tl Tally)) -> Tally (!io !fs !fs-ro !exec)
+;; A worker records its verdict only after the existing family runner returns.
+(def- run-family-worker ((id str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (match (find-repo-root)
+    ((res/Err msg) (progn (print-err msg) 1))
+    ((res/Ok root)
+     (let ((v (dispatch-family-core id nil root (sh/path-join root "build/alien") tmp (read-host-cpu-flags))))
+       (if (and (or (equal v "pass") (equal v "skip"))
+                (write-file (sh/path-join tmp "verdict") v))
+         0
+         1)))))
+
+;; Keep family outputs in private directories and inherit TMPDIR to keep daemon socket paths short.
+(def- family-jobs ((root str) (worker str) (tmp str) (fams (list LeafFamily))
+                   (pillar str) (quick bool) (acc (list FamilyJob))) -> (list FamilyJob) !fs
   (if (null fams)
-    tl
-    (let ((fam (car fams)))
+    (reverse acc)
+    (let* ((fam (car fams))
+           (id (LeafFamily-id fam))
+           (dir (sh/path-join tmp id)))
       (if (family-selected-p fam pillar quick)
-        (run-registry-loop root alien-bin tmp cpu-flags (cdr fams) pillar quick
-          (tally-tri tl (dispatch-family-core (LeafFamily-id fam) nil root alien-bin tmp cpu-flags)))
-        (run-registry-loop root alien-bin tmp cpu-flags (cdr fams) pillar quick tl)))))
+        (progn
+          (if (not (sh/mkdir-p dir)) (error (cat "cannot create family directory: " dir)) nil)
+          (family-jobs root worker tmp (cdr fams) pillar quick
+            (cons (vec id (list worker "--family-worker" id dir) nil root 600) acc)))
+        (family-jobs root worker tmp (cdr fams) pillar quick acc)))))
+
+;; Keep sibling compilers off the CPU during the wall-clock QGEMM tier probe.
+(def- family-runs-alone-p ((job FamilyJob)) -> bool
+  (equal (at job 0) "ml-cpu-fused-quant"))
+
+;; Preserve submission order within each group.
+(def- split-family-jobs ((specs (list FamilyJob)) (solo (list FamilyJob)) (pool (list FamilyJob)))
+    -> (pair (list FamilyJob) (list FamilyJob))
+  (cond
+    ((null specs) (cons (reverse solo) (reverse pool)))
+    ((family-runs-alone-p (car specs)) (split-family-jobs (cdr specs) (cons (car specs) solo) pool))
+    (t (split-family-jobs (cdr specs) solo (cons (car specs) pool)))))
+
+;; Find an exact family result prefix at the start of a line.
+(def- family-marker-p ((lines (list str)) (prefix str)) -> bool
+  (and (not (null lines))
+       (or (s/starts-with (car lines) prefix) (family-marker-p (cdr lines) prefix))))
+
+;; Replay each worker's output and require status, verdict and the matching family marker.
+(def- report-family ((id str) (tmp str) (r FamilyResult)) -> str (!io !fs-ro)
+  (let* ((rc (at r 1))
+         (out (at r 2))
+         (err (at r 3))
+         (path (sh/path-join (sh/path-join tmp id) "verdict"))
+         (v (if (and (fx= rc 0) (sh/file-p path)) (read-file path) ""))
+         (lines (s/split-lines out))
+         (pass (family-marker-p lines (cat "[PASS] A/B parity " id ": ")))
+         (skip (family-marker-p lines (cat "[SKIP] A/B parity " id ": "))))
+    (if (not (equal out "")) (print (s/rstrip-nl out)) nil)
+    (if (not (equal err "")) (print-err (s/rstrip-nl err)) nil)
+    (cond
+      ((or (fx= rc 124) (fx= rc 137))
+       (progn
+         (print (cat "[FAIL] family worker " id
+                     (if (fx= rc 124) ": timed out (rc=124)" ": timed out or was killed (rc=137)")))
+         "fail"))
+      ((and (not (s/contains out "[FAIL]")) (not (s/contains err "[FAIL]"))
+            (or (and (equal v "pass") pass (not skip))
+                (and (equal v "skip") skip (not pass))))
+       v)
+      (t
+       (progn
+         (print (cat "[FAIL] family worker " id " (rc=" (str rc) "): failed or missing matching verdict and marker"))
+         "fail")))))
+
+;; Consume results in registry order, checking the next result from each group against its job.
+(def- report-families ((jobs (list FamilyJob)) (solo (list FamilyResult)) (pool (list FamilyResult))
+                       (tmp str) (tl Tally)) -> Tally (!io !fs-ro)
+  (if (and (null jobs) (null solo) (null pool))
+    tl
+    (let* ((alone (and (not (null jobs)) (family-runs-alone-p (car jobs))))
+           (results (if alone solo pool)))
+      (if (or (null jobs) (null results) (null (car results))
+              (not (equal (at (car jobs) 0) (at (car results) 0))))
+        (progn (print "[FAIL] family worker results do not match submitted jobs") (tally-tri tl "fail"))
+        (report-families (cdr jobs) (if alone (cdr solo) solo) (if alone pool (cdr pool)) tmp
+          (tally-tri tl (report-family (at (car jobs) 0) tmp (car results))))))))
 
 ;; Query the live `--version` headline of the resolved Lean 4 binary `lean-bin`.
 (def- detect-lean-version ((lean-bin (? str))) -> str (!fs-ro !exec)
@@ -2290,7 +2394,8 @@
 
 ;; Run manifest audit, self-tests, registry-driven live A/B parity suites, and optional Lean gate inside one `sh/with-temp-dir`
 ;; so `bench/verify/run_verify.aln` is compiled once and reused across every scan and contract verification.
-(def- run-parity-suites ((root str) (pillar str) (quick bool) (with-lean bool)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-parity-suites ((root str) (worker str) (pillar str) (quick bool) (with-lean bool) (jobs i64))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((alien-bin (sh/path-join root "build/alien")))
     (if (not (sh/file-p alien-bin))
       (progn (print (cat "[FAIL] compiler binary not found: " alien-bin " (run `make` first)")) 1)
@@ -2300,8 +2405,7 @@
             ((res/Err msg) (progn (print (cat "[FAIL] " msg)) 1))
             ((res/Ok rv-bin)
              (let* ((fams (leaf-registry))
-                    (errs (audit-manifest root rv-bin fams))
-                    (cpu-flags (read-host-cpu-flags)))
+                    (errs (audit-manifest root rv-bin fams)))
                (if (not (null errs))
                  (progn (print (cat "[FAIL] manifest audit found " (str (len errs)) " error(s):")) (print-errors-loop errs) 1)
                  (let ((nw (count-wired-loop fams 0))
@@ -2311,7 +2415,11 @@
                    (if (not (run-self-test-in-tmp root rv-bin tmp))
                      1
                      (let* ((t0 (make-Tally 2 0 0))
-                            (t1 (run-registry-loop root alien-bin tmp cpu-flags fams pillar quick t0))
+                            (specs (family-jobs root worker tmp fams pillar quick nil))
+                            (groups (split-family-jobs specs nil nil))
+                            (solo (sh/run-parallel 1 (car groups)))
+                            (pool (sh/run-parallel jobs (cdr groups)))
+                            (t1 (report-families specs solo pool tmp t0))
                             (t2 (if with-lean (tally-bool t1 (run-lean-contract-gate root rv-bin)) t1)))
                        (print (cat "SUMMARY: passed=" (str (Tally-passed t2))
                                    " failed=" (str (Tally-failed t2))
@@ -2320,24 +2428,40 @@
                          (progn (print "VERIFY_HW_LEAVES_PASSED") 0)
                          1)))))))))))))
 
-;; CLI entry point.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((args (cdr (sys-argv))))
-    (match (parse-args args (make-CliOpts "full" nil "" nil))
-      ((res/Err msg) (progn (print (cat "error: " msg)) (print-usage) 2))
-      ((res/Ok opts)
-       (let ((m (CliOpts-mode opts)))
-         (if (equal m "help")
-           (progn (print-usage) 0)
-           (match (find-repo-root)
-             ((res/Err rerr) (progn (print (cat "error: " rerr)) 2))
-             ((res/Ok root)
+;; Run the public CLI and resolve parallel-only defaults after option parsing.
+(def- run-cli ((opts CliOpts) (self str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((m (CliOpts-mode opts)))
+    (if (equal m "help")
+      (progn (print-usage) 0)
+      (match (find-repo-root)
+        ((res/Err msg) (progn (print (cat "error: " msg)) 2))
+        ((res/Ok root)
+         (cond
+           ((equal m "list")
+            (let ((n (print-registry-loop (leaf-registry) (CliOpts-pillar opts) 0)))
+              (print (cat "Total registered dual-body hardware-leaf families: " (str n)))
+              0))
+           ((equal m "check-manifest") (run-check-manifest-cli root))
+           ((equal m "self-test") (if (run-self-test root) 0 1))
+           (t
+            (let* ((jobs (if (fx> (CliOpts-jobs opts) 0)
+                           (CliOpts-jobs opts)
+                           (env-jobs)))
+                   (worker (if (s/contains self "/") (sh/abs-path self) (sh/which self))))
               (cond
-                ((equal m "list")
-                 (let ((n (print-registry-loop (leaf-registry) (CliOpts-pillar opts) 0)))
-                   (print (cat "Total registered dual-body hardware-leaf families: " (str n)))
-                   0))
-                ((equal m "check-manifest") (run-check-manifest-cli root))
-                ((equal m "self-test") (if (run-self-test root) 0 1))
-                ((equal m "quick") (run-parity-suites root (CliOpts-pillar opts) t (CliOpts-with-lean opts)))
-                (t (run-parity-suites root (CliOpts-pillar opts) nil (CliOpts-with-lean opts))))))))))))
+                ((fx= jobs 0) (progn (print "error: MLM_TEST_JOBS must be a positive integer") 2))
+                ((null worker) (progn (print "[FAIL] cannot resolve family worker executable") 1))
+                (t (run-parity-suites root worker (CliOpts-pillar opts) (equal m "quick")
+                     (CliOpts-with-lean opts) jobs)))))))))))
+
+;; Re-execute the already compiled script for workers to capture their output and crashes independently.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((argv (sys-argv))
+         (args (cdr argv)))
+    (if (and (not (null args)) (equal (car args) "--family-worker"))
+      (if (fx= (len args) 3)
+        (run-family-worker (car (cdr args)) (car (cdr (cdr args))))
+        2)
+      (match (parse-args args (make-CliOpts "full" nil "" nil 0))
+        ((res/Err msg) (progn (print (cat "error: " msg)) (print-usage) 2))
+        ((res/Ok opts) (run-cli opts (car argv)))))))
