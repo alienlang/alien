@@ -1,0 +1,39 @@
+;;; Go lookup past an unrunnable go, and forwarded child warnings.
+
+(module bench_runner.reports_mods.go
+  (export check-go-lookup check-forwarding)
+  (import sh :as sh)
+  (import bench_runner.support :only (Ctx chk has-text pass swap))
+  (import bench_runner.checkout :only (run-elf))
+  (import bench_runner.reports_mods.digests :only (expect-golden expected-log full-digest g4-digest))
+
+  ;; ---- Go lookup and forwarded warnings ----
+
+  ;; Go before 1.24 keeps wasm_exec.js in misc/wasm, and a go that cannot run hides none that can.
+  (def check-go-lookup ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((new (cat root "/goroot/lib/wasm/wasm_exec.js")) (old (cat root "/goroot/misc/wasm/wasm_exec.js"))
+          (blocked (cat root "/blocked")))
+      (sh/mkdir-p (cat root "/goroot/misc/wasm"))
+      (sh/mkdir-p blocked)
+      (write-file (cat blocked "/go") "")
+      (sys-rename new old)
+      (write-file (cat root "/log") "")
+      (let ((r (run-elf ctx root root (list (cons "PATH" (cat blocked ":" root "/bin"))) nil)))
+        (sys-rename old new)
+        (and (expect-golden "misc/wasm and a blocked go" r (cat root "/bench/games") (full-digest) (g4-digest))
+             (chk (equal (read-file (cat root "/log"))
+                         (swap (expected-log root) "/goroot/lib/wasm/wasm_exec.js" "/goroot/misc/wasm/wasm_exec.js"))
+                  "the bridge did not get misc/wasm/wasm_exec.js")
+             (pass "Go is found past a go that cannot run, with wasm_exec.js in misc/wasm")))))
+
+  ;; What a successful child prints on stderr reaches the caller, and its stdout stays out of the report.
+  (def check-forwarding ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (cat root "/build/alien-run"))
+           (saved (read-file path))
+           (_noisy (write-file path (cat saved "echo building games\necho stale cache >&2\n")))
+           (r (run-elf ctx root root nil nil)))
+      (write-file path saved)
+      (and (expect-golden "build with a warning" r (cat root "/bench/games") (full-digest) (g4-digest))
+           (chk (has-text (at r 2) "stale cache\n") (cat "the warning of a successful child is lost: " (at r 2)))
+           (pass "warnings of a successful child reach stderr"))))
+)

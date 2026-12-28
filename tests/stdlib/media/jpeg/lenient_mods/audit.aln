@@ -1,0 +1,63 @@
+;;; Lenient audit regressions (progressive truncation, post-scan tables, MPF parity); see the lenient facade.
+
+(module jpeg.lenient_mods.audit
+  (export test-lenient-audit-regressions)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpeg)
+  (import jpeg.fixtures :only (unhex jerr? fx-odd-3x19 rep-s fx-prog-420-10scan-al2 strip-eoi))
+
+  ;; Helper: verifies progressive truncation, malformed post-scan tables, 0xC8, and MPF trailer parity under lenient mode.
+  (def test-lenient-audit-regressions () -> bool
+    (let* ((lim (img/image-default-limits))
+           (lopts (jpeg/jpeg-opts-lenient lim nil))
+           (b420 (fx-odd-3x19))
+           (b420-no (strip-eoi b420))
+           (p420 (fx-prog-420-10scan-al2))
+           (p420-no (strip-eoi p420))
+           (im-p420 (match (jpeg/jpeg-decode-image p420) ((res/Ok im) im) ((res/Err e) (error e))))
+           ;; 1. Progressive truncated after scan 1 (DC-only, Al=1) -> Err leniently; WITH explicit EOI -> Ok strictly & leniently!
+           (s2-off (string-find p420 (unhex "ffc4001b100003") 0))
+           (prog-dc-only (sub p420 0 s2-off))
+           (prog-dc-eoi (cat prog-dc-only (unhex "ffd9")))
+           ;; 2. Progressive truncated before final Y AC refinement scan (scan 10, Al=1 -> Al=0) -> Err leniently!
+           (s10-off (string-find p420 (unhex "ffc40023100101") 0))
+           (prog-pre-final (sub p420 0 s10-off))
+           ;; 3. Truncated inter-scan DHT / DQT / DRI -> Err leniently!
+           (trunc-dht (cat p420-no (unhex "ffc40010")))
+           (trunc-dqt (cat b420-no (unhex "ffdb0020")))
+           (trunc-dri (cat b420-no (unhex "ffdd0004")))
+           ;; 4. Reserved 0xC8 and malformed post-scan DRI/DQT/DHT -> Err leniently!
+           (bad-c8 (cat b420-no (unhex "ffc8")))
+           (bad-dri (cat b420-no (unhex "ffdd000300")))
+           (bad-dqt (cat b420-no (unhex "ffdb000300")))
+           (bad-dht (cat b420-no (unhex "ffc4000399")))
+           ;; 5. Valid progressive + MPF trailer after primary EOI -> Ok leniently with identical pixels!
+           (mpf-p420 (cat p420 "MPF_TRAILER_BYTES_1234567890"))
+           (mpf-ok (match (jpeg/jpeg-decode-lenient mpf-p420)
+                     ((res/Err _) nil)
+                     ((res/Ok d) (equal (img/image-bytes (jpeg/jpegdecoded-image d)) (img/image-bytes im-p420)))))
+           ;; 6. Exact work debit on truncated trailing COM segment (40 trailing bytes charged against max-work).
+           (tcom40 (cat b420-no (unhex "fffe0080") (rep-s "X" 40)))
+           (p-base (jpeg/jpeg-decode-image-opts-work b420-no lopts 100000))
+           (p-com (jpeg/jpeg-decode-image-opts-work tcom40 lopts 100000))
+           (debit-ok (match p-base
+                       ((res/Err _) nil)
+                       ((res/Ok bpr)
+                        (match p-com
+                          ((res/Err _) nil)
+                          ((res/Ok cpr) (fx>= (fx- (cdr bpr) (cdr cpr)) 42)))))))
+      (and (fx> s2-off 0) (fx> s10-off s2-off)
+           (jerr? (jpeg/jpeg-decode-lenient prog-dc-only))
+           (not (jerr? (jpeg/jpeg-decode prog-dc-eoi)))
+           (not (jerr? (jpeg/jpeg-decode-lenient prog-dc-eoi)))
+           (jerr? (jpeg/jpeg-decode-lenient prog-pre-final))
+           (jerr? (jpeg/jpeg-decode-lenient trunc-dht))
+           (jerr? (jpeg/jpeg-decode-lenient trunc-dqt))
+           (jerr? (jpeg/jpeg-decode-lenient trunc-dri))
+           (jerr? (jpeg/jpeg-decode-lenient bad-c8))
+           (jerr? (jpeg/jpeg-decode-lenient bad-dri))
+           (jerr? (jpeg/jpeg-decode-lenient bad-dqt))
+           (jerr? (jpeg/jpeg-decode-lenient bad-dht))
+           mpf-ok debit-ok)))
+)

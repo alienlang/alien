@@ -1,0 +1,112 @@
+;;; JS Wasm SIMD parser, parity checker and the shared R4/R5 parity runner; see the simd facade.
+
+(module wasm_parity.simd_mods.parity
+  (export run-simd-parity-check)
+  (import sh :as sh)
+  (import str :as s)
+  (import wasm_parity.transport :only (any-engine-ok? build-wasm finish-check run-on-engines))
+
+  ;; Shared JS Wasm binary parser and runner tracking module and per-function v128/0xFD SIMD128 opcode counts.
+  (def- wasm-simd-parse-js () -> str
+    (cat "const fs = require('fs');\n"
+         "function uleb(b, p) { let r = 0, s = 0; while (true) { const x = b[p++]; r |= (x & 127) << s; if ((x & 128) === 0) return [r >>> 0, p]; s += 7; } }\n"
+         "function skipLeb(b, p) { while (b[p++] & 128) {} return p; }\n"
+         "function parseWasm(b) {\n"
+         "  let p = 8, v128 = 0, fdOps = 0, nImpFn = 0; const bodies = [], names = new Map();\n"
+         "  while (p < b.length) { const id = b[p++]; const [sz, q] = uleb(b, p); p = q; const end = p + sz;\n"
+         "    if (id === 2) { const [n, q0] = uleb(b, p); let c = q0;\n"
+         "      for (let i = 0; i < n; i++) { const [l1, a1] = uleb(b, c); c = a1 + l1; const [l2, a2] = uleb(b, c); c = a2 + l2;\n"
+         "        const k = b[c++]; if (k === 0) { nImpFn++; c = skipLeb(b, c); }\n"
+         "        else if (k === 1) { c++; const fl = b[c++]; c = skipLeb(b, c); if (fl & 1) c = skipLeb(b, c); }\n"
+         "        else if (k === 2) { const fl = b[c++]; c = skipLeb(b, c); if (fl & 1) c = skipLeb(b, c); }\n"
+         "        else if (k === 3) { c += 2; } } }\n"
+         "    else if (id === 0) { const [nl, nq] = uleb(b, p);\n"
+         "      if (Buffer.from(b.subarray(nq, nq + nl)).toString('utf8') === 'name') {\n"
+         "        let c = nq + nl; while (c < end) { const sid = b[c++]; const [ssz, sq] = uleb(b, c); c = sq; const send = c + ssz;\n"
+         "          if (sid === 1) { const [cnt, mq] = uleb(b, c); let m = mq;\n"
+         "            for (let i = 0; i < cnt; i++) { const [fi, iq] = uleb(b, m); const [fl, lq] = uleb(b, iq);\n"
+         "              names.set(Buffer.from(b.subarray(lq, lq + fl)).toString('utf8'), fi); m = lq + fl; } }\n"
+         "          c = send; } } }\n"
+         "    else if (id === 10) { const [n, q0] = uleb(b, p); let c = q0;\n"
+         "      for (let i = 0; i < n; i++) { const [bs, q1] = uleb(b, c); const be = q1 + bs; const [nd, q2] = uleb(b, q1); let lp = q2, fnV128 = 0, fnFd = 0;\n"
+         "        for (let d = 0; d < nd; d++) { const [cnt, q3] = uleb(b, lp); if (b[q3] === 0x7b) { v128 += cnt; fnV128 += cnt; } lp = q3 + 1; }\n"
+         "        let k = lp;\n"
+         "        while (k < be) { const op = b[k++];\n"
+         "          if (op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x19 || op === 0x1a || op === 0x1b || op === 0xd1 || (op >= 0x45 && op <= 0xc4)) {}\n"
+         "          else if (op === 0x02 || op === 0x03 || op === 0x04 || op === 0x06) { const bt = b[k]; k = (bt & 0x80) ? skipLeb(b, k) : k + 1; }\n"
+         "          else if (op === 0x07 || op === 0x08 || op === 0x09 || op === 0x0c || op === 0x0d || op === 0x10 || op === 0x12 || op === 0x18 || (op >= 0x20 && op <= 0x26) || op === 0x3f || op === 0x40 || op === 0x41 || op === 0x42 || op === 0xd2) k = skipLeb(b, k);\n"
+         "          else if (op === 0x0e) { const [tc, tq] = uleb(b, k); k = tq; for (let t = 0; t <= tc; t++) k = skipLeb(b, k); }\n"
+         "          else if (op === 0x11 || op === 0x13 || (op >= 0x28 && op <= 0x3e)) { k = skipLeb(b, skipLeb(b, k)); }\n"
+         "          else if (op === 0x1c) { const [vc, vq] = uleb(b, k); k = vq + vc; }\n"
+         "          else if (op === 0xd0) k += 1;\n"
+         "          else if (op === 0x43) k += 4; else if (op === 0x44) k += 8;\n"
+         "          else if (op === 0xfc) { const [sub, sq] = uleb(b, k); k = sq;\n"
+         "            if (sub === 8 || sub === 10 || sub === 12 || sub === 14) k = skipLeb(b, skipLeb(b, k));\n"
+         "            else if (sub === 9 || sub === 11 || sub === 13 || sub === 15 || sub === 16 || sub === 17) k = skipLeb(b, k);\n"
+         "            else if (sub > 7) throw new Error('unknown 0xfc sub=' + sub); }\n"
+         "          else if (op === 0xfd) { fdOps++; fnFd++; const [sub, sq] = uleb(b, k); k = sq;\n"
+         "            if ((sub <= 11) || sub === 92 || sub === 93) k = skipLeb(b, skipLeb(b, k));\n"
+         "            else if (sub === 12 || sub === 13) k += 16;\n"
+         "            else if ((sub >= 21 && sub <= 34)) k += 1;\n"
+         "            else if (sub >= 84 && sub <= 91) { k = skipLeb(b, skipLeb(b, k)) + 1; } }\n"
+         "          else throw new Error('unknown wasm opcode 0x' + op.toString(16)); }\n"
+         "        if (k !== be) throw new Error('body decode desync: ' + k + ' !== ' + be);\n"
+         "        bodies.push({ start: lp, end: be, v128: fnV128, fdOps: fnFd }); c = be; } }\n"
+         "    p = end; }\n"
+         "  return { v128, fdOps, nImpFn, bodies, names };\n"
+         "}\n"
+         "function runW(b) { const ex = new WebAssembly.Instance(new WebAssembly.Module(b), {}).exports; ex.main();\n"
+         "  return Buffer.from(ex.memory.buffer, ex.alien_out_ptr(), ex.alien_out_len()).toString('utf8').trim(); }\n"))
+
+  ;; JS checker verifying decoded SIMD128 0xFD counts, 0 SIMD in --wasm-no-simd, per-leaf trap dispatch, and native parity.
+  (def- simd-parity-js-src ((r5? bool)) -> str
+    (cat (wasm-simd-parse-js)
+         "const bS = fs.readFileSync(process.argv[2]), bN = fs.readFileSync(process.argv[3]);\n"
+         "const sS = parseWasm(bS), sN = parseWasm(bN);\n"
+         (if r5?
+           (cat "const bW = fs.readFileSync(process.argv[4]), want = process.argv[5], sW = parseWasm(bW);\n"
+                "if (sW.v128 !== 0 || sW.fdOps !== 0) { console.error('R5 wasi nosimd leaked SIMD: ' + JSON.stringify({v128:sW.v128,fdOps:sW.fdOps})); process.exit(1); }\n"
+                "const leaves = ['rt_r5_png_unfilter_hw','rt_r5_vp8l_xform_hw','rt_r5_idct8x8_hw','rt_r5_fdct8x8_hw','rt_r5_vp8_lpf_hw'], lbl = 'R5', reqLeafFd = true;\n")
+           (cat "const want = process.argv[4];\n"
+                "const leaves = ['rt_r4_byte_op_hw','rt_r4_swizzle4_hw','rt_r4_deinterleave_hw','rt_r4_interleave_hw','rt_r4_macc_u8_hw','rt_r4_resample_h_hw','rt_r4_resample_v16_hw'], lbl = 'R4', reqLeafFd = false;\n"))
+         "if (sS.v128 <= 0 || sS.fdOps <= 0) { console.error(lbl + ' SIMD missing v128/0xFD: ' + JSON.stringify({v128:sS.v128,fdOps:sS.fdOps})); process.exit(1); }\n"
+         "if (sN.v128 !== 0 || sN.fdOps !== 0) { console.error(lbl + ' nosimd leaked SIMD: ' + JSON.stringify({v128:sN.v128,fdOps:sN.fdOps})); process.exit(1); }\n"
+         "const oS = runW(bS), oN = runW(bN);\n"
+         "if (oS !== want || oN !== want) { console.error(lbl + ' parity mismatch: want=' + want + ' simd=' + oS + ' nosimd=' + oN); process.exit(1); }\n"
+         "for (const nm of leaves) { const fi = sS.names.get(nm);\n"
+         "  if (fi === undefined) { console.error(lbl + ' missing leaf name: ' + nm); process.exit(1); }\n"
+         "  const body = sS.bodies[fi - sS.nImpFn];\n"
+         "  if (reqLeafFd && body.fdOps <= 0) { console.error(lbl + ' leaf has 0 0xFD SIMD ops: ' + nm); process.exit(1); }\n"
+         "  const mod = Buffer.from(bS); mod.fill(0x00, body.start, body.end - 1); mod[body.end - 1] = 0x0b;\n"
+         "  let trapped = false; try { runW(mod); } catch (e) { trapped = (e instanceof WebAssembly.RuntimeError); }\n"
+         "  if (!trapped) { console.error(lbl + ' leaf NOT dispatched at runtime: ' + nm); process.exit(1); } }\n"
+         "console.log(lbl + '_WASM_SIMD_OK v128=' + sS.v128 + ' fdOps=' + sS.fdOps + ' leaves=' + leaves.length);\n"))
+
+  ;; Shared runner for R4 and R5 Wasm32 SIMD128 vs --wasm-no-simd vs native x86-64 -O2 parity checks.
+  (def run-simd-parity-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))
+                               (kind str) (probe-src str) (r5? bool) (pass-msg str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (sh/path-join tmp (cat kind "_simd_parity.aln")))
+           (ws (sh/path-join tmp (cat kind "_simd_parity_simd.wasm")))
+           (wn (sh/path-join tmp (cat kind "_simd_parity_nosimd.wasm")))
+           (ww (sh/path-join tmp (cat kind "_simd_parity_wasi_nosimd.wasm")))
+           (js (sh/path-join tmp (cat "run_" kind "_simd_parity.js")))
+           (_ (write-file src probe-src))
+           (_ (write-file js (simd-parity-js-src r5?)))
+           (rn (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src "--run" "main") ""))
+           (bs (build-wasm alien "wasm32-web" src ws (list "-O2" "--wasm-max-pages" "4096")))
+           (bn (build-wasm alien "wasm32-web" src wn (list "-O2" "--wasm-no-simd" "--wasm-max-pages" "4096")))
+           (bw (if r5?
+                 (build-wasm alien "wasm32-wasi" src ww (list "-O2" "--wasm-no-simd" "--wasm-max-pages" "4096"))
+                 (vec 0 "" ""))))
+      (cond
+        ((or (not (= (at rn 0) 0)) (not (= (at bs 0) 0)) (not (= (at bn 0) 0)) (not (= (at bw 0) 0)))
+         (progn (print (cat "[FAIL] " kind " wasm32 simd parity build: "
+                            (s/trim (cat (at rn 2) (cat (at bs 2) (cat (at bn 2) (at bw 2))))))) 1))
+        ((not (any-engine-ok? node-st bun-st))
+         (progn (print (cat "[SKIP] " kind " wasm32 simd parity: no node/bun runtime found")) 0))
+        (t
+         (let* ((lines (s/split-lines (s/trim (at rn 1))))
+                (want (s/trim (nth (if (fx>= (len lines) 2) (fx- (len lines) 2) 0) lines)))
+                (js-args (if r5? (list js ws wn ww want) (list js ws wn want))))
+           (finish-check (run-on-engines node-st bun-st js-args (cat kind " wasm32 simd parity ") "" nil) pass-msg))))))
+)

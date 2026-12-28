@@ -1,0 +1,84 @@
+;;; Full reports from every start directory, and reports with absent comparators.
+
+(module bench_runner.reports_mods.full
+  (export check-full check-skips)
+  (import sh :as sh)
+  (import bench_runner.support :only (Ctx chk ctx-elf pass swap-all))
+  (import bench_runner.checkout :only (g4-partial kernel run-elf run-env run-logged suite-json write-outputs))
+  (import bench_runner.reports_mods.digests :only (expect-golden expected-log full-digest g4-digest))
+
+  ;; ---- Start directories and absent comparators ----
+
+  ;; Reports with all comparators, from the checkout root, a subdirectory, a foreign locale and a program inside the
+  ;; checkout started elsewhere.
+  (def check-full ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((games (cat root "/bench/games"))
+           (want (full-digest))
+           (want-g4 (g4-digest))
+           (at-root (run-logged ctx root))
+           (log (read-file (cat root "/log")))
+           (inside (cat root "/build/games_bench")))
+      (write-file (cat root "/tmpdirs") "")
+      (and (expect-golden "root" at-root games want want-g4)
+           (chk (equal log (expected-log root)) (cat "commands differ:\n" log))
+           (chk (equal (read-file (cat root "/go.env")) "js wasm C unset\n")
+                "go build did not get GOOS=js GOARCH=wasm LC_ALL=C and an unset LANGUAGE")
+           (expect-golden "subdirectory, foreign locale and relative TMPDIR"
+                          (run-elf ctx root (cat games "/deep")
+                                   (list (cons "LC_ALL" "de_DE.UTF-8") (cons "LANGUAGE" "fr")
+                                         (cons "TMPDIR" "../deep/it's")
+                                         (cons "ALIEN_SCRIPT_PATH" "/nonexistent/other.aln"))
+                                   (list "--out-dir" "../../../user"))
+                          (cat root "/user") want want-g4)
+           (chk (equal (read-file (cat root "/g4.env")) (cat root "/bin/node|" games "/deep/../deep/it's\n"))
+                (cat "bench_g4.aln did not get this run's Node and an absolute TMPDIR: "
+                     (read-file (cat root "/g4.env"))))
+           (chk (equal (swap-all (read-file (cat root "/tmpdirs")) (cat games "/deep/../deep/it's\n") "." 0) "..........")
+                (cat "a child did not get an absolute TMPDIR: " (read-file (cat root "/tmpdirs"))))
+           (progn (sys-unlink (cat root "/tmpdirs")) t)
+           (chk (null (sys-readdir (cat games "/deep/it's"))) "a run left files in TMPDIR")
+           (chk (sh/cp-file (ctx-elf ctx) inside) "copy into the checkout")
+           (expect-golden "program inside the checkout, started in /"
+                          (sh/exec-in-dir "/" (run-env root nil) (list "timeout" "-k" "5" "--" "120" inside)
+                                          "") games want
+                          want-g4)
+           (expect-golden "ALIEN_SCRIPT_PATH, started in /"
+                          (run-elf ctx root "/" (list (cons "ALIEN_SCRIPT_PATH" (cat games "/run_all_benchmarks.aln")))
+                                   nil)
+                          games want want-g4)
+           (pass "reports and commands match the JavaScript runner from every start directory"))))
+
+  ;; Reports when comparators are absent and few edits apply. Checksums are huge, tiny or negative zero.
+  (def check-skips ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((games (cat root "/bench/games")) (hide (cat root "/hidden")))
+      (sh/mkdir-p hide)
+      (write-file (cat root "/node.json")
+        (suite-json "Node v24.0.0" (kernel "1" "1" "1" "1.2345678901234568e21")
+                    (kernel "1" "1.005" "2" "1234567890123456800000") (kernel "0.001" "0.0015" "0.002" "-0.0")
+                    (kernel "0.001" "0.001" "0.001" "0")))
+      (write-file (cat root "/g4.json") (g4-partial "49" "51" "0.49" "4.5" "0.241"))
+      (sys-rename (cat root "/bin/go") (cat hide "/go"))
+      (sys-rename (cat root "/bin/bun") (cat hide "/bun"))
+      (let ((none (expect-golden "no Bun, no Go, 49 edits" (run-elf ctx root root nil nil) games
+                                 "a153e87101a236b43a73f0a34173f63429a5b0b27c64a9e58e5d3cd6dfd839d1"
+                                 "60c1e90fecf5065cc748a4b3eb90dc5c729ff17efa93da157a9aefb037b9f457")))
+        (sys-rename (cat hide "/go") (cat root "/bin/go"))
+        (sys-rename (cat hide "/bun") (cat root "/bin/bun"))
+        (write-file (cat root "/node.json")
+          (suite-json "Node v24.0.0" (kernel "2" "3" "4" "123456789012345680000")
+                      (kernel "1" "2" "3" "123456789012345680000")
+                      (kernel "2" "3" "4" "-1.5e-7") (kernel "1" "2" "3" "-1.5e-7")))
+        (write-file (cat root "/bun.json")
+          (suite-json "Bun 1.3.0" (kernel "2" "3" "4" "123456789012345680000")
+                      (kernel "1" "4" "5" "123456789012345680000")
+                      (kernel "2" "3" "4" "-1.5e-7") (kernel "1" "2" "3" "0.00005")))
+        (write-file (cat root "/g4.json") (g4-partial "0" "100" "0" "\"not-reached (> 250 ms)\"" "null"))
+        (sys-rename (cat root "/goroot/lib/wasm/wasm_exec.js") (cat hide "/wasm_exec.js"))
+        (let ((zero (expect-golden "Go without wasm_exec.js, 0 edits" (run-elf ctx root root nil nil) games
+                                   "796d0e378c12e342ca00d20538ceaa391818a119e3d827094d67afb2ac154164"
+                                   "589bbd4f35bb7c04c3e208b9e80d7d64ccae2ad9cecb70e39d75a597b3d0d218")))
+          (sys-rename (cat hide "/wasm_exec.js") (cat root "/goroot/lib/wasm/wasm_exec.js"))
+          (write-outputs root)
+          (and none zero
+               (pass "reports match with absent comparators, 0 and 49 applied edits, -0 and 21-digit checksums"))))))
+)

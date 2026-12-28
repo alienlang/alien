@@ -1,0 +1,121 @@
+;;; Engine-arg flag forwarding and the bench_w4.mjs shim check; see the shim facade.
+
+(module bench_w4.shim_mods.live
+  (export check-engine-arg-forwarding check-js-shim)
+  (import sh :as sh)
+  (import bench_w4.support :only (Ctx ctx-env ctx-node ctx-repo ctx-wasm ctx-worker has-text in-root invoke require skip-check tool!))
+  (import bench_w4.preflight :only (Tools tools-bun))
+  (import bench_w4.shim_mods.sentinel :only (check-signed-zero check-worker-mutants))
+  (import bench_w4.shim_mods.source :only (check-lacks-all check-max-cols count-lines))
+
+  ;; ---- Flag forwarding and live runs ----
+
+  ;; Verifies --engine-arg forwarding and standalone Node flag forwarding (e.g. --no-warnings, --cpu-prof) to the worker.
+  (def check-engine-arg-forwarding ((c Ctx) (sdir str)) -> bool (!fs !fs-ro !exec)
+    (let* ((node (ctx-node c))
+           (shim (ctx-worker c))
+           (ea-w (cat sdir "/ea_worker.mjs"))
+           (prof-dir (cat sdir "/prof"))
+           (ea-src
+             (cat "import fs from 'node:fs';\n"
+                  "if (!process.execArgv.includes('--no-warnings')) { console.error('missing flag: ' + JSON.stringify(process.execArgv)); process.exit(7); }\n"
+                  "const out = { runtime: 'Node v24.0.0', warmup: 0, ticks: 10, runs: 1,\n"
+                  "  alien_g1: { samples: [1.0], checksums: [100.0] }, js_g1: { samples: [1.0], checksums: [100.0] },\n"
+                  "  alien_g2: { samples: [1.0], checksums: [100.0] }, js_g2: { samples: [1.0], checksums: [100.0] } };\n"
+                  "fs.writeSync(1, JSON.stringify(out) + '\\n');\n")))
+      (tool! (list "mkdir" "-p" "--" prof-dir))
+      (write-file ea-w ea-src)
+      ;; Direct --engine-arg=--no-warnings on bench_w4 reaches worker process.execArgv.
+      (let ((r1 (invoke c (in-root c "work")
+                  (list "--engine" node "--engine-arg=--no-warnings" "--wasm" (ctx-wasm c)
+                        "--worker-script" ea-w "--warmup" "0" "--ticks" "10" "--runs" "1")))
+            ;; Standalone `node --no-warnings bench_w4.mjs` forwards process.execArgv through bench_w4.aln to worker.
+            (r2 (sh/exec-in-dir (ctx-repo c) (ctx-env c)
+                  (list "timeout" "-k" "2" "60" node "--no-warnings" shim "--wasm" (ctx-wasm c)
+                        "--worker-script" ea-w "--warmup" "0" "--ticks" "10" "--runs" "1") ""))
+            ;; Live `node --cpu-prof --cpu-prof-dir=... bench_w4.mjs` writes .cpuprofile files from the worker!
+            (r3 (sh/exec-in-dir (ctx-repo c) (ctx-env c)
+                  (list "timeout" "-k" "2" "60" node "--cpu-prof" (cat "--cpu-prof-dir=" prof-dir) shim
+                        "--wasm" (ctx-wasm c) "--warmup" "0" "--ticks" "10" "--runs" "1") "")))
+        (require (fx= (at r1 0) 0) (cat "direct --engine-arg forwarding failed: " (at r1 2)))
+        (require (fx= (at r2 0) 0) (cat "standalone node flag forwarding failed: " (at r2 2)))
+        (require (fx= (at r3 0) 0) (cat "standalone node --cpu-prof forwarding failed: " (at r3 2)))
+        (let ((ents (sys-readdir-result prof-dir)))
+          (require (and (not (numberp ents)) (fx>= (length ents) 2))
+            (cat "--cpu-prof expected outer+worker profiles in " prof-dir ", got " (format-sexp ents)))))))
+
+  ;; Verifies bench_w4.mjs size, syntax, worker mutants, flag forwarding, standalone delegation, and live Node/Bun parity.
+  (def check-js-shim ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((shim (ctx-worker c))
+           (text (read-file shim))
+           (node (ctx-node c))
+           (sdir (in-root c "shim_chk"))
+           (wlink (cat sdir "/w.wasm"))
+           (wfifo (cat sdir "/w.fifo"))
+           (wdir (cat sdir "/w.dir")))
+      (tool! (list "mkdir" "-p" "--" sdir wdir))
+      (tool! (list "ln" "-s" "--" (ctx-wasm c) wlink))
+      (tool! (list "mkfifo" "--" wfifo))
+      ;; Hygiene: <= 75 LOC, <= 120 cols, node --check PASS, zero stats/report logic in JS.
+      (require (fx<= (count-lines text 0 0) 75) "bench_w4.mjs exceeds 75 LOC")
+      (check-max-cols text 0 120)
+      (check-lacks-all text (list ".sort" "toFixed" "median" "checksum_raw" "console."))
+      (tool! (list node "--check" shim))
+      ;; Worker rejects bad args and non-regular Wasm inputs without blocking.
+      (let ((b1 (sh/exec-cmd (list "timeout" "-k" "2" "15" node shim "--worker") ""))
+            (b2 (sh/exec-cmd (list "timeout" "-k" "2" "15" node shim "--worker" (ctx-wasm c) "0" "0" "1") ""))
+            (b3 (sh/exec-cmd (list "timeout" "-k" "2" "15" node shim "--worker" (ctx-wasm c) "0" "10" "0") ""))
+            (b4 (sh/exec-cmd (list "timeout" "-k" "2" "15" node shim "--worker" wlink "0" "10" "1") ""))
+            (b5 (sh/exec-cmd (list "timeout" "-k" "2" "15" node shim "--worker" wfifo "0" "10" "1") ""))
+            (b6 (sh/exec-cmd (list "timeout" "-k" "2" "15" node shim "--worker" wdir "0" "10" "1") "")))
+        (require (not (fx= (at b1 0) 0)) "worker refuses missing args")
+        (require (not (fx= (at b2 0) 0)) "worker refuses ticks=0")
+        (require (not (fx= (at b3 0) 0)) "worker refuses runs=0")
+        (require (not (fx= (at b4 0) 0)) "worker refuses symlink wasm")
+        (require (not (fx= (at b5 0) 0)) "worker refuses FIFO wasm")
+        (require (not (fx= (at b6 0) 0)) "worker refuses dir wasm"))
+      ;; Mutant killers (arm distinction, warmup, timed region) and Node flag forwarding.
+      (check-worker-mutants c sdir)
+      (check-signed-zero c sdir)
+      (check-engine-arg-forwarding c sdir)
+      ;; Standalone CLI delegation via node bench_w4.mjs (--help, --bogus, signal non-zero exit, and live 300-tick run).
+      (let* ((sig-kill (cat sdir "/alien_run_kill.sh"))
+             (sig-term (cat sdir "/alien_run_term.sh"))
+             (_sk (progn (write-file sig-kill "#!/bin/sh\nkill -s KILL $$\n") (tool! (list "chmod" "755" "--" sig-kill))))
+             (_st (progn (write-file sig-term "#!/bin/sh\nkill -s TERM $$\n") (tool! (list "chmod" "755" "--" sig-term))))
+             (rh (sh/exec-in-dir (ctx-repo c) (ctx-env c) (list "timeout" "-k" "2" "60" node shim "--help") ""))
+             (rb (sh/exec-in-dir (ctx-repo c) (ctx-env c) (list "timeout" "-k" "2" "60" node shim "--bogus") ""))
+             (rk (sh/exec-in-dir (ctx-repo c) (append (ctx-env c) (list (cons "ALIEN_RUN" sig-kill)))
+                   (list "timeout" "-k" "2" "15" node shim "--help") ""))
+             (rt (sh/exec-in-dir (ctx-repo c) (append (ctx-env c) (list (cons "ALIEN_RUN" sig-term)))
+                   (list "timeout" "-k" "2" "15" node shim "--help") ""))
+             (re (sh/exec-in-dir (ctx-repo c) (append (ctx-env c) (list (cons "ALIEN_RUN" (cat sdir "/no_such_alien_run"))))
+                   (list "timeout" "-k" "2" "15" node shim "--help") ""))
+             (rn (sh/exec-in-dir (ctx-repo c) (ctx-env c)
+                   (list "timeout" "-k" "2" "90" node shim "--wasm" (ctx-wasm c)) "")))
+        (require (and (fx= (at rh 0) 0) (has-text (at rh 1) "usage: bench_w4.aln ")) "standalone node --help")
+        (require (and (fx= (at rb 0) 2) (equal (at rb 1) "")) "standalone node --bogus exit 2")
+        (require (fx= (at rk 0) 137) (cat "standalone node SIGKILL child must exit 137, got " (str (at rk 0))))
+        (require (fx= (at rt 0) 143) (cat "standalone node SIGTERM child must exit 143, got " (str (at rt 0))))
+        (require (and (fx= (at re 0) 1) (has-text (at re 2) "bench_w4.mjs:"))
+          (cat "standalone node missing ALIEN_RUN must exit 1, got " (str (at re 0)) " err=" (at re 2)))
+        (require (and (fx= (at rn 0) 0) (has-text (at rn 1) "\"runtime\": \"Node v")
+                      (has-text (at rn 1) "\"checksum_raw\": 6801931.069121754")
+                      (has-text (at rn 1) "\"checksum_raw\": 6801931.069121756")
+                      (has-text (at rn 1) "\"checksum_raw\": 335502.04191720847"))
+          (cat "standalone node live 300-tick run failed: " (at rn 2))))
+      ;; Live Bun run + standalone Bun delegation (optional tool: [SKIP] when bun absent).
+      (tool! (list "rm" "-rf" "--" sdir))
+      (let ((bun (tools-bun tools)))
+        (if (null bun)
+          (skip-check "bun standalone delegation & live parity" "bun")
+          (let ((rbu (sh/exec-in-dir (ctx-repo c) (ctx-env c)
+                       (list "timeout" "-k" "2" "90" bun shim "--wasm" (ctx-wasm c) "--warmup" "5" "--ticks" "300" "--runs" "7")
+                       "")))
+            (require (and (fx= (at rbu 0) 0) (has-text (at rbu 1) "\"runtime\": \"Bun ")
+                          (has-text (at rbu 1) "\"checksum_raw\": 6801931.069121754")
+                          (has-text (at rbu 1) "\"checksum_raw\": 6801931.069121756")
+                          (has-text (at rbu 1) "\"checksum_raw\": 335502.04191720847"))
+              (cat "standalone bun live 300-tick run failed: " (at rbu 2)))
+            0)))))
+)
