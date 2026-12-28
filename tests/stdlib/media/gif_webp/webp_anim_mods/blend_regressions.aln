@@ -1,0 +1,62 @@
+;;; tests/stdlib/media/gif_webp/webp_anim_mods/blend_regressions.aln -- Alternating-alpha blend parity and overwrite/disposal checks.
+
+(module gif_webp.webp_anim_mods.blend_regressions
+  (export m2j-check-alt-blend0 m2j-check-next-ow-disp1)
+  (import result :as res)
+  (import image :as img)
+  (import webp :as wa)
+  (import gif_webp.common :only (m2h-anmf rgb32 rgba32 u32s-ok? webp-anim when-ok))
+  (import gif_webp.vp8l_fast_anim :only (m2h-check-blend-parity? m2h-solid-vp8l m2h-vp8l-chunk))
+  (import gif_webp.webp_anim_mods.blend_patterns :only (m2j-fill-da0-bg!))
+
+  ;; Fills alternating alpha pixels (mode 0: sa=3/sa=255; mode 1: sa=0/sa=128) to stress blend-spans! O(1)-stack transitions.
+  (def- m2j-fill-alt! ((i i64) (n i64) (mode i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let ((px
+              (cond
+                ((fx= mode 0)
+                 (if (fx= (fxand i 1) 0) (rgba32 255 200 100 3) (rgb32 50 150 250)))
+                ((fx= (fxand i 1) 0) 0)
+                (t (rgba32 200 100 50 128)))))
+        (m2j-fill-alt! (fx+ i 1) n mode (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+  ;; Verifies full-width blend=0 alternating sa=3/sa=255 and sa=0/sa=128 animations match reference pixel-for-pixel.
+  (def m2j-check-alt-blend0 ((w i64) (h i64)) -> bool
+    (let* ((n (fx* w h))
+           (bg (m2j-fill-da0-bg! 0 n (u8-vec-make (fxshl n 2) 0)))
+           (a0 (m2j-fill-alt! 0 n 0 (u8-vec-make (fxshl n 2) 0)))
+           (a1 (m2j-fill-alt! 0 n 1 (u8-vec-make (fxshl n 2) 0)))
+           (wb (webp-anim w h
+                 (m2h-anmf 0 0 w h 20 1 0 (m2h-vp8l-chunk w h bg nil))
+                 (m2h-anmf 0 0 w h 20 0 0 (m2h-vp8l-chunk w h a0 nil))
+                 (m2h-anmf 0 0 w h 20 0 0 (m2h-vp8l-chunk w h a1 nil)))))
+      (when-ok (an (wa/webp-decode-anim wb (wa/webp-anim-default-limits)))
+        (let* ((frs (wa/webpanimation-frames an))
+               (f1 (img/image-bytes (wa/webpframe-image (nth 1 frs))))
+               (f2 (img/image-bytes (wa/webpframe-image (nth 2 frs)))))
+          (and (fx= (len frs) 3)
+               (m2h-check-blend-parity? f1 bg a0 w 0 0 w 0 n)
+               (m2h-check-blend-parity? f2 f1 a1 w 0 0 w 0 n))))))
+
+  ;; Verifies next-full-overwrite? followed by dispose=1 + partial blend=0 clears canvas properly before partial compositing.
+  (def m2j-check-next-ow-disp1 () -> bool
+    (let* ((cw 32) (ch 16)
+           (c0 (rgb32 80 90 100)) (c1 (rgb32 180 60 40)) (c2 (rgba32 255 128 64 7))
+           ;; Frame 0 full overwrite (next-full-overwrite?=t from Frame 1), Frame 1 full overwrite with dispose=1,
+           ;; Frame 2 partial (4,4,24,8) blend=0 over disposed transparent canvas (da==0 -> 0x073f7ffe, outside=0).
+           (wb (webp-anim cw ch
+                 (m2h-anmf 0 0 cw ch 20 1 0 (m2h-solid-vp8l cw ch c0 nil))
+                 (m2h-anmf 0 0 cw ch 20 1 1 (m2h-solid-vp8l cw ch c1 nil))
+                 (m2h-anmf 4 4 24 8 20 0 0 (m2h-solid-vp8l 24 8 c2 nil)))))
+      (when-ok (an (wa/webp-decode-anim wb (wa/webp-anim-default-limits)))
+        (let* ((frs (wa/webpanimation-frames an))
+               (d0 (img/image-bytes (wa/webpframe-image (nth 0 frs))))
+               (d1 (img/image-bytes (wa/webpframe-image (nth 1 frs))))
+               (d2 (img/image-bytes (wa/webpframe-image (nth 2 frs)))))
+          (and (fx= (len frs) 3)
+               (u32s-ok? (d0 0 c0) (d1 0 c1) (d2 0 0)
+                         (d2 (fxshl (fx+ (fx* 4 cw) 4) 2) c2)
+                         (d2 (fxshl (fx+ (fx* 11 cw) 27) 2) c2)
+                         (d2 (fxshl (fx+ (fx* 12 cw) 4) 2) 0)))))))
+)

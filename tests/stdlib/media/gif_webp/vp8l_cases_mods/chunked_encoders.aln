@@ -1,0 +1,43 @@
+;;; tests/stdlib/media/gif_webp/vp8l_cases_mods/chunked_encoders.aln -- Chunked image encoding parity across GIF, WebP, BMP, and PNM.
+
+(module gif_webp.vp8l_cases_mods.chunked_encoders
+  (export chunked-encoders)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import webp_lossless :as webp)
+  (import bmp :as bmp)
+  (import gif_webp.common :only (hex ok rasters-ok? rgba when-ok))
+
+  ;; Regressions for MEDIUM-1: chunked images built with img/image-make-chunked must encode identically across every codec.
+  (def chunked-encoders () -> bool
+    (let* ((lim (c/codec-default-limits))
+           (r0 (hex "ff0000ff00ff00ff0000ffff11223380445566ff77889940aabbccff000000ff"))
+           (r1 (hex "102030ff405060ff708090ffa0b0c0ffd0e0f0ff010203ff040506ff070809ff"))
+           (r2 (hex "ff0000ff00ff00ff0000ffff112233ff445566ff778899ffaabbccff000000ff"))
+           (c0 (u8-vec-copy-str (u8-vec-make 32 0) 0 r0))
+           (c1 (u8-vec-copy-str (u8-vec-make 32 0) 0 r1))
+           (c2 (u8-vec-copy-str (u8-vec-make 32 0) 0 r2))
+           (ch-a (ok (img/image-make-chunked 4 4 4 8 'rgba (vec c0 c1) 2)))
+           (ch-b (ok (img/image-make-chunked 4 4 4 8 'rgba (vec c2 c1) 2)))
+           (flat-a (rgba 4 4 (cat r0 r1))) (flat-b (rgba 4 4 (cat r2 r1)))
+           (g1 (ok (gif/gif-encode ch-a))) (g1-flat (ok (gif/gif-encode flat-a)))
+           (ga (ok (gif/gif-encode-anim (list ch-b ch-a) (list 4 8) 2)))
+           (ga-flat (ok (gif/gif-encode-anim (list flat-b flat-a) (list 4 8) 2)))
+           (wp-p (ok (webp/webp-lossless-encode ch-a)))
+           (wp-s (ok (webp/webp-lossless-encode-opts ch-a nil lim)))
+           (b24 (ok (bmp/bmp-encode ch-b)))
+           (b32 (ok (bmp/bmp-encode-opts ch-a t lim)))
+           (pnm (ok (bmp/pnm-encode ch-b))))
+      (and (equal g1 g1-flat)
+           (when-ok (_ (gif/gif-decode g1)) t)
+           (equal ga ga-flat)
+           (rasters-ok?
+             ((webp/webp-lossless-decode wp-p) 4 4 4 8 (cat r0 r1))
+             ((webp/webp-lossless-decode wp-s) 4 4 4 8 (cat r0 r1))
+             ((bmp/bmp-decode b24) 4 4 4 8 (cat r2 r1))
+             ((bmp/bmp-decode b32) 4 4 4 8 (cat r0 r1)))
+           (when-ok (im (bmp/pnm-decode pnm))
+             (and (fx= (img/image-width im) 4) (fx= (img/image-height im) 4))))))
+)

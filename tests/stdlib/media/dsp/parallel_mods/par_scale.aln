@@ -2,100 +2,12 @@
 
 (module dsp.parallel_mods.par_scale
   (export dsp-bits-eq? test-dsp-par-scale)
-  (import result :as res)
-  (import ml.math_pure :as mp)
-  (import num.dsp :as dsp)
-  (import num.dsp_spectral :as ds)
-  (import num.dsp_core :as dc)
-  (import media_stdlib_helpers :only (assert!))
-  (import dsp.fixtures :only (near? okv okf okm noise tone))
+  (import dsp.parallel_mods.par_scale_reference :as ref)
+  (import dsp.parallel_mods.par_scale_checks :as checks)
 
   ;; Checks exact bit-for-bit equality of two f64-vecs via f64->bits.
-  (def dsp-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((u64= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))
-       (dsp-bits-eq? a b (fx+ i 1) n))
-      (t nil)))
+  (def dsp-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool (ref/dsp-bits-eq? a b i n))
 
-  ;; Verifies every YIN track frame matches independent single-frame dsp-yin-pitch bit-for-bit.
-  (def- check-yin-frames ((x f64-vec) (tr f64-vec) (f i64) (nf i64) (frame i64) (hop i64) (sr f64)) -> bool
-    (if (fx>= f nf) t
-      (let* ((sl (dc/dsp-copy-range x (fx* f hop) frame))
-             (ref (okf (dsp/dsp-yin-pitch sl sr 60.0 2000.0 0.1) "yin ref")))
-        (and (assert! (u64= (f64->bits (f64-vec-ref tr f)) (f64->bits ref)) (cat "yin frame bit-exact " (str f)))
-             (check-yin-frames x tr (fx+ f 1) nf frame hop sr)))))
-
-  ;; Independent mathematical orthonormal DCT-II formula for coefficient k of row starting at roff (length n).
-  (def- dct2-ref-coeff ((d f64-vec) (roff i64) (k i64) (n i64) (i i64) (acc f64)) -> f64
-    (if (fx>= i n)
-      (f64* (f64sqrt (f64/ (if (fx= k 0) 1.0 2.0) (f64 n))) acc)
-      (let ((ang (f64/ (f64* (dc/dsp-pi) (f64 (fx* k (fx+ (fx* 2 i) 1)))) (f64 (fx* 2 n)))))
-        (dct2-ref-coeff d roff k n (fx+ i 1)
-          (f64+ acc (f64* (f64-vec-ref d (fx+ roff i)) (if (fx= k 0) 1.0 (mp/cos ang))))))))
-
-  ;; Checks every row r in [0, rows) of dctp against independent mathematical DCT-II formula at 5 columns (covers all 16 strips).
-  (def- check-dct-all-rows ((dm-d f64-vec) (dp-d f64-vec) (r i64) (rows i64) (n i64) (n-out i64)) -> bool
-    (if (fx>= r rows) t
-      (let ((roff (fx* r n)) (doff (fx* r n-out)))
-        (and (assert! (near? (f64-vec-ref dp-d doff) (dct2-ref-coeff dm-d roff 0 n 0 0.0) 1.0e-9) (cat "dct r" (str r) " k0"))
-             (assert! (near? (f64-vec-ref dp-d (fx+ doff 1)) (dct2-ref-coeff dm-d roff 1 n 0 0.0) 1.0e-9) (cat "dct r" (str r) " k1"))
-             (assert! (near? (f64-vec-ref dp-d (fx+ doff 7)) (dct2-ref-coeff dm-d roff 7 n 0 0.0) 1.0e-9) (cat "dct r" (str r) " k7"))
-             (assert! (near? (f64-vec-ref dp-d (fx+ doff 63)) (dct2-ref-coeff dm-d roff 63 n 0 0.0) 1.0e-9) (cat "dct r" (str r) " k63"))
-             (assert! (near? (f64-vec-ref dp-d (fx+ doff 127)) (dct2-ref-coeff dm-d roff 127 n 0 0.0) 1.0e-9) (cat "dct r" (str r) " k127"))
-             (check-dct-all-rows dm-d dp-d (fx+ r 1) rows n n-out)))))
-
-  ;; Tests parallel dsp-stft-power-par, dsp-yin-track, dsp-dct2-ortho, and coarsened dsp-fft-convolve-par against independent oracles.
-  (def test-dsp-par-scale () -> bool
-    (let* ((s140 (noise 140000 501))
-           ;; 1) Parallel dsp-stft-power-par (16-strip and 8-strip) vs sequential dsp-stft-power bit-for-bit across ALL frames + overflow
-           (st16-s (okm (dsp/dsp-stft-power s140 2048 512) "stft-pwr seq 16"))
-           (st16 (okm (dsp/dsp-stft-power-par s140 2048 512) "stft-pwr par 16"))
-           (st8-s (okm (dsp/dsp-stft-power s140 2048 1024) "stft-pwr seq 8"))
-           (st8 (okm (dsp/dsp-stft-power-par s140 2048 1024) "stft-pwr par 8"))
-           (d16-s (dsp/dsp-frames-data st16-s)) (d16 (dsp/dsp-frames-data st16))
-           (d8-s (dsp/dsp-frames-data st8-s)) (d8 (dsp/dsp-frames-data st8))
-           ;; Frame 2 of st16 starts at unpadded sample 0; verify independent single-frame STFT on s140[0..2048) matches!
-           (f2-ref (dsp/dsp-frames-data (okm (dsp/dsp-stft-power (dc/dsp-copy-range s140 0 2048) 2048 1024) "stft-f2")))
-           (s-ovf (f64-vec-set (dc/dsp-copy s140) 139000 1.0e200))
-           ;; 2) Parallel dsp-yin-track (> 2M work) checked frame-by-frame bit-for-bit against single-frame dsp-yin-pitch
-           (syin (tone 32768 220.0 48000.0 3))
-           (tyin (okv (dsp/dsp-yin-track syin 48000.0 2048 512 60.0 2000.0 0.1) "yin par track"))
-           ;; 3) Parallel dsp-dct2-ortho (274x128 -> 128, work = 4.49M) checked across EVERY row against independent DCT-II formula
-           (dmat (okm (dsp/dsp-mel-spectrogram s140 48000.0 2048 512 128 0.0 24000.0 nil) "dct2 mel"))
-           (dctp (okm (ds/dsp-dct2-ortho dmat 128) "dct2 par"))
-           (dm-d (dsp/dsp-frames-data dmat)) (dp-d (dsp/dsp-frames-data dctp))
-           (drows (dsp/dsp-frames-rows dmat))
-           ;; Skinny n-out=1 stays sequential (274x12 -> 1)
-           (dskin (okm (dsp/dsp-mel-spectrogram s140 48000.0 2048 512 12 0.0 24000.0 nil) "dct2 skinny mel"))
-           (dct-sk (okm (ds/dsp-dct2-ortho dskin 1) "dct2 skinny"))
-           ;; 4) Coarsened dsp-fft-convolve-par: short IR (m <= 8192, nb > 126) and long IR (m = 16384 > 8192, nb = 12 >= 8, odd m-l)
-           (xconv (noise 163840 509))
-           (h-short (noise 128 511))
-           (h-long (noise 2050 513))
-           (cs-seq (okv (dsp/dsp-fft-convolve xconv h-short) "conv short seq"))
-           (cs-t2 (okv (dsp/dsp-fft-convolve-par xconv h-short 2) "conv short t2"))
-           (cs-t8 (okv (dsp/dsp-fft-convolve-par xconv h-short 8) "conv short t8"))
-           (cs-t16 (okv (dsp/dsp-fft-convolve-par xconv h-short 16) "conv short t16"))
-           (cs-t32 (okv (dsp/dsp-fft-convolve-par xconv h-short 32) "conv short t32"))
-           (cl-seq (okv (dsp/dsp-fft-convolve xconv h-long) "conv long seq"))
-           (cl-t4 (okv (dsp/dsp-fft-convolve-par xconv h-long 4) "conv long t4"))
-           (cl-t16 (okv (dsp/dsp-fft-convolve-par xconv h-long 16) "conv long t16")))
-      (and (assert! (and (fx= (dsp/dsp-frames-rows st16) 274) (fx= (dsp/dsp-frames-cols st16) 1025)) "stft-pwr16 shape")
-           (assert! (and (fx= (dsp/dsp-frames-rows st8) 137) (fx= (dsp/dsp-frames-cols st8) 1025)) "stft-pwr8 shape")
-           (assert! (dsp-bits-eq? d16-s d16 0 (f64-vec-len d16)) "stft-pwr16 seq == par ALL frames bit-exact")
-           (assert! (dsp-bits-eq? d8-s d8 0 (f64-vec-len d8)) "stft-pwr8 seq == par ALL frames bit-exact")
-           (assert! (dsp-bits-eq? (dc/dsp-copy-range d16 (fx* 2 1025) 1025) (dc/dsp-copy-range f2-ref 1025 1025) 0 1025)
-                    "stft-pwr16 f2 == single-frame ref bit-exact")
-           (assert! (match (dsp/dsp-stft-power-par s-ovf 2048 512) ((res/Err _e) t) ((res/Ok _v) nil)) "stft-pwr par overflow err")
-           (check-yin-frames syin tyin 0 (f64-vec-len tyin) 2048 512 48000.0)
-           (check-dct-all-rows dm-d dp-d 0 drows 128 128)
-           (assert! (near? (f64-vec-ref (dsp/dsp-frames-data dct-sk) 137)
-                           (dct2-ref-coeff (dsp/dsp-frames-data dskin) (fx* 137 12) 0 12 0 0.0) 1.0e-9) "dct2 skinny mid")
-           (assert! (dsp-bits-eq? cs-seq cs-t2 0 (f64-vec-len cs-seq)) "conv short seq==t2 bits")
-           (assert! (dsp-bits-eq? cs-seq cs-t8 0 (f64-vec-len cs-seq)) "conv short seq==t8 bits")
-           (assert! (dsp-bits-eq? cs-seq cs-t16 0 (f64-vec-len cs-seq)) "conv short seq==t16 bits")
-           (assert! (dsp-bits-eq? cs-seq cs-t32 0 (f64-vec-len cs-seq)) "conv short seq==t32 bits")
-           (assert! (dsp-bits-eq? cl-seq cl-t4 0 (f64-vec-len cl-seq)) "conv long seq==t4 bits")
-           (assert! (dsp-bits-eq? cl-seq cl-t16 0 (f64-vec-len cl-seq)) "conv long seq==t16 bits"))))
+  ;; Checks large parallel DSP workloads against independent oracles.
+  (def test-dsp-par-scale () -> bool (checks/test-dsp-par-scale))
 )

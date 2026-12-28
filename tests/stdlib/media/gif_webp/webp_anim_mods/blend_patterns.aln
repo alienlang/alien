@@ -1,0 +1,31 @@
+;;; tests/stdlib/media/gif_webp/webp_anim_mods/blend_patterns.aln -- Source and background pixel patterns for alpha compositing.
+
+(module gif_webp.webp_anim_mods.blend_patterns
+  (export m2j-fill-da0-src! m2j-fill-da0-bg!)
+  (import gif_webp.common :only (rgb32 rgba32))
+
+  ;; Builds a mixed transparent/opaque/semi-transparent row pattern exercising da==0 SWAR, da==255, and 0<da<255 blending.
+  (def m2j-fill-da0-src! ((i i64) (n i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i n) out
+      (let* ((m (fxmod i 12))
+             (px (cond
+                   ((or (fx= m 0) (fx= m 1)) 0)
+                   ((or (fx= m 2) (fx= m 3)) (rgb32 200 100 50))
+                   ((fx= m 4) (rgba32 255 255 255 3))
+                   ((fx= m 5) (rgba32 255 128 64 7))
+                   ((fx= m 6) (rgba32 255 255 255 1))
+                   ((fx= m 7) (rgba32 0 255 1 17))
+                   ((fx= m 8) (rgba32 255 0 255 128))
+                   ((fx= m 9) (rgba32 151 160 66 253))
+                   ((fx= m 10) (rgba32 0 0 0 254))
+                   (t (rgba32 123 234 45 64)))))
+        (m2j-fill-da0-src! (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+  ;; Builds a canvas background mixing da==0 (pixels 0..11), da==100 (12..23), and da==255 (24..35) so every
+  ;; source pattern m in 0..11 is tested against all three destination alpha regimes (including da==0 on pixels 4..7).
+  (def m2j-fill-da0-bg! ((i i64) (n i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i n) out
+      (let* ((k (fxmod (fx/ i 12) 3))
+             (px (cond ((fx= k 0) 0) ((fx= k 1) (rgba32 40 80 120 100)) (t (rgb32 10 20 30)))))
+        (m2j-fill-da0-bg! (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+)
