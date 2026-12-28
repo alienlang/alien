@@ -1,0 +1,46 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_touch_jtools_parity_test.aln -- the touch kit and JSON tools
+;;; print the same bytes on Linux and Windows x64
+;;; The programs in fixtures/win64_touch_jtools_parity cover about 186 of 402 public
+;;; functions in lib/touch_kit and lib/jtools; mob files are compile-checked only.
+;;; Each program checks answers that are known independently, with exact powers and limits and
+;;; negative cases for the usual thresholds, and prints floats by their IEEE bits. Its
+;;; output on Linux at -O1 is then compared byte for byte with Linux at -O2 and with a
+;;; stock Windows program at -O1 and -O2. A tampered copy of a real reference output
+;;; must not compare equal.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_touch_jtools_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine
+;;; and cleans up, also after a signal. Its header has the variables, the exit codes and
+;;; when a missing tool is a skip. The Linux programs always run, and the Windows objects
+;;; are always compiled and checked.
+
+(import sh :as sh)
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check))
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "tk_state" "tk_geom" "jt_query" "jt_ptr"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_touch_jtools_parity")
+
+;; Negative control: the comparison must refuse damaged copies of the output of each build.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") (h/tampered-ok out)) env (cdr bs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map))) (st2 (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_touch_jtools_parity" (cdr (sys-argv)) 520 suite))

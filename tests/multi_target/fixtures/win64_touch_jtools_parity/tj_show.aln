@@ -1,0 +1,86 @@
+;;; Text form of any library result, for win64_touch_jtools_parity_test.aln.
+
+(module tj_show
+  (export must show line check holds near finish)
+  (import result :as res)
+
+  ;; Value of a call that must succeed.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Append every element of an indexable value between delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append map entries in the order map-keys gives them, which is part of the answer.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; Append x with a type tag so different types never share a spelling. All symbol inputs are safe ASCII.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (put! (strbuf-push-str! b "Err ") e))
+      ((res/Some v) (put! (strbuf-push-str! b "Some ") v))
+      ((res/None) (strbuf-push-str! b "None"))
+      (_ (put-plain! b x))))
+
+  ;; Append a value that is not a Result or Option. Ints, symbols and each vector kind carry
+  ;; distinct tags, so int 7 never shares a spelling with symbol '7 and two vector kinds differ.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str x)) "/") (str (f64->bits x))))
+      ((fixnump x) (strbuf-push-str! (strbuf-push-str! b "i:") (str x)))
+      ((symbolp x) (strbuf-push-str! (strbuf-push-str! b "'") (str x)))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((vecp x) (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((pvecp x) (strbuf-push-str! (put-items! (strbuf-push-str! b "#p(") x 0 (len x)) ")"))
+      ((i64-vecp x) (strbuf-push-str! (put-items! (strbuf-push-str! b "#i(") x 0 (len x)) ")"))
+      ((i32-vecp x) (strbuf-push-str! (put-items! (strbuf-push-str! b "#i32(") x 0 (len x)) ")"))
+      ((f64-vecp x) (strbuf-push-str! (put-items! (strbuf-push-str! b "#f64(") x 0 (len x)) ")"))
+      ((f32-vecp x) (strbuf-push-str! (put-items! (strbuf-push-str! b "#f32(") x 0 (len x)) ")"))
+      ((u8-vecp x) (strbuf-push-str! (put-items! (strbuf-push-str! b "#u8(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Render any value; Ok, Err, Some and None are named so that a failure is readable in a diff.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; One named case.
+  (def line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; Record a case whose answer is known independently, and stop the program when it is wrong.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (line name got) (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Record a case that must hold, printing the value it was judged on.
+  (def holds ((name str) (ok-p bool) (x any)) -> str
+    (if ok-p (line name x) (error (cat "wrong " name ": " (show x)))))
+
+  ;; Record a float that must lie within tol of an independently known value. A NaN never does, because
+  ;; the distance is checked to be a number first via positive comparisons.
+  (def near ((name str) (got f64) (want f64) (tol f64)) -> str
+    (let* ((d0 (f64- got want))
+           (d (if (f64< d0 0.0) (f64- 0.0 d0) d0)))
+      (holds name (or (f64< d tol) (f64= d tol)) got)))
+
+  ;; Count LF bytes in cases. All line inputs here are safe ASCII.
+  (def- count-lines ((s str) (i i64) (n i64) (c i64)) -> i64
+    (if (fx>= i n) c (count-lines s (fx+ i 1) n (if (fx= (byte s i) 10) (fx+ c 1) c))))
+
+  ;; Print the cases, the exact line count, and a last line that proves nothing is missing.
+  ;; The count must equal `want`; a truncated `cases` errors before `complete` prints.
+  (def finish ((cases str) (want i64)) -> i64 (!io !exec)
+    (let ((got (count-lines cases 0 (len cases) 0)))
+      (if (fx= got want)
+        (progn (write-stdout cases) (write-stdout (cat "lines " (str got) "\n")) (write-stdout "complete\n") 0)
+        (error (cat "wrong line count: " (str got) ", expected " (str want)))))))

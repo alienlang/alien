@@ -1,0 +1,126 @@
+;;; JSONPath query, filters and parallel codec cases for win64_touch_jtools_parity_test.aln.
+
+(import result :as res)
+(import jtools.jsonpath :as jp)
+(import jtools.jsonpath_diff :as jd)
+(import jtools.jsonpath_lex :as jlex)
+(import jtools.jsonpath_text :as jtxt)
+(import jtools.jsonpath_codec :as jcodec)
+(import jtools.jsonl_par :as jlp)
+(import jtools.json_par :as jpar)
+(import tj_show :as w)
+
+;; JSONPath compile and select across types.
+(def- query-cases () -> str
+  (let* ((doc (jp/jval-parse "{\"store\":{\"book\":[{\"title\":\"A\",\"price\":5},{\"title\":\"B\",\"price\":12}]}}"))
+         (d (match doc ((res/Ok v) v) ((res/Err e) (jp/JNull)) (_ (jp/JNull))))
+         (q (jp/jpath-compile "$.store.book[?@.price < 10].title"))
+         (sel (match q ((res/Ok p) (jp/jpath-select p d)) ((res/Err e) (res/Err e))))
+         (q2 (jp/jpath-compile "$..title"))
+         (sel2 (match q2 ((res/Ok p) (jp/jpath-select p d)) ((res/Err e) (res/Err e)))))
+    (cat (w/holds "jpath compile ok" (match q ((res/Ok p) t) ((res/Err e) nil) (_ nil)) q)
+         (w/check "jpath select count" (match sel ((res/Ok xs) xs) ((res/Err e) nil)) (list (jp/JStr "A")))
+         (w/check "jpath recursive" (match sel2 ((res/Ok xs) xs) ((res/Err e) nil)) (list (jp/JStr "A") (jp/JStr "B")))
+         (w/check "jpath query" (match (jp/jpath-query "$.store.book[0].title" d) ((res/Ok xs) xs) ((res/Err e) nil)) (list (jp/JStr "A"))))))
+
+;; Array text 1..n joined by commas, for nodes and steps cap edges.
+(def- arr-text ((i i64) (n i64) (acc str)) -> str
+  (if (fx> i n) acc (arr-text (fx+ i 1) n (if (fx= i 1) (cat acc (str i)) (cat acc "," (str i))))))
+
+;; Array doc with n integer elements 1..n.
+(def- arr-doc ((n i64)) -> jp/JVal
+  (match (jp/jval-parse (cat "[" (arr-text 1 n "") "]")) ((res/Ok v) v) ((res/Err e) (jp/JNull))))
+
+;; Nest acc under n {"a":...} layers, for the depth cap edge.
+(def- nest-text ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (nest-text (fx- n 1) (cat "{\"a\":" acc "}"))))
+
+;; Deep doc with n nested "a" members over 1.
+(def- deep-doc ((n i64)) -> jp/JVal
+  (match (jp/jval-parse (nest-text n "1")) ((res/Ok v) v) ((res/Err e) (jp/JNull))))
+
+;; JPath opts caps with N and N+1 edges.
+(def- opts-cases () -> str
+  (let* ((o (jp/default-jpath-opts))
+         (o2 (w/must (jp/jpath-opts-with-max-query-bytes o 100)))
+         (o3 (w/must (jp/jpath-opts-with-max-depth o 10)))
+         (o4 (w/must (jp/jpath-opts-with-max-nodes o 1000)))
+         (o5 (w/must (jp/jpath-opts-with-max-steps o 5000)))
+         (q100 (jp/jpath-compile-opts (cat "$." "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") o2))
+         (q101 (jp/jpath-compile-opts (cat "$." "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") o2))
+         (d10 (deep-doc 10))
+         (d11 (deep-doc 11))
+         (a1000 (arr-doc 1000))
+         (a1001 (arr-doc 1001))
+         (a4999 (arr-doc 4999))
+         (a5000 (arr-doc 5000)))
+    (cat (w/holds "jpath opts depth" (fx= (jp/jpathopts-max-depth o3) 10) (jp/jpathopts-max-depth o3))
+         (w/holds "jpath opts nodes" (fx= (jp/jpathopts-max-nodes o4) 1000) (jp/jpathopts-max-nodes o4))
+         (w/holds "jpath opts steps" (fx= (jp/jpathopts-max-steps o5) 5000) (jp/jpathopts-max-steps o5))
+         (w/check "jpath opts bytes" (jp/jpathopts-max-query-bytes o2) 100)
+         (w/check "jpath bytes 100 ok" (match q100 ((res/Ok p) t) ((res/Err e) nil)) t)
+         (w/check "jpath bytes 101 fails" (match q101 ((res/Err e) e) ((res/Ok p) "")) "jsonpath: query exceeds max-query-bytes (100)")
+         (w/holds "jpath depth 10 ok" (match (jp/jpath-query-opts "$..a" d10 o3) ((res/Ok xs) (fx= (len xs) 10)) ((res/Err e) nil)) (jp/jpath-query-opts "$..a" d10 o3))
+         (w/holds "jpath depth 11 fails" (match (jp/jpath-query-opts "$..a" d11 o3) ((res/Err e) (fx>= (string-find e "max-depth" 0) 0)) ((res/Ok _) nil)) (jp/jpath-query-opts "$..a" d11 o3))
+         (w/holds "jpath nodes 1000 ok" (match (jp/jpath-query-opts "$[*]" a1000 o4) ((res/Ok xs) (fx= (len xs) 1000)) ((res/Err e) nil)) (jp/jpath-query-opts "$[*]" a1000 o4))
+         (w/holds "jpath nodes 1001 fails" (match (jp/jpath-query-opts "$[*]" a1001 o4) ((res/Err e) (fx>= (string-find e "max-nodes" 0) 0)) ((res/Ok _) nil)) (jp/jpath-query-opts "$[*]" a1001 o4))
+         (w/holds "jpath steps 5000 ok" (match (jp/jpath-query-opts "$[*]" a4999 o5) ((res/Ok xs) (fx= (len xs) 4999)) ((res/Err e) nil)) (jp/jpath-query-opts "$[*]" a4999 o5))
+         (w/holds "jpath steps 5001 fails" (match (jp/jpath-query-opts "$[*]" a5000 o5) ((res/Err e) (fx>= (string-find e "max-steps" 0) 0)) ((res/Ok _) nil)) (jp/jpath-query-opts "$[*]" a5000 o5)))))
+
+;; Lex, text and diff helpers.
+(def- helper-cases () -> str
+  (cat (w/check "lex fix max" (jlex/fix-max) 1152921504606846975)
+       (w/check "lex all digits" (jlex/all-digits? "123" 0 3) t)
+       (w/check "lex not digits" (jlex/all-digits? "12a" 0 3) nil)
+       (w/check "lex digits val" (jlex/digits-val "42" 0 2 0) 42)
+       (w/holds "text max bytes" (fx= (jtxt/max-text-bytes) 67108864) (jtxt/max-text-bytes))
+       (w/holds "diff keys in" (jd/keys-in? (list "a") (map "a" 1)) "a")
+       (w/check "diff big fixnum" (jd/big-fixnum? "123") t)
+       (w/check "diff vec range" (len (jd/vec-range (vec 1 2 3) 0 3 nil)) 3)))
+
+;; JSONL and batch parallel with limits.
+(def- rep-line ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-line (fx- n 1) (cat acc "{\"a\":" (str n) "}\n"))))
+
+;; Pad of n p bytes, and long lines so 64 lines exceed the 32768 byte parallel gate.
+(def- pad-text ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (pad-text (fx- n 1) (cat acc "p"))))
+
+(def- big-rep-line ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (big-rep-line (fx- n 1) (cat acc "{\"a\":" (str n) ",\"pad\":\"" (pad-text 520 "") "\"}\n"))))
+
+(def- par-cases () -> str
+  (let* ((text (rep-line 5000 ""))
+         (r (jlp/jsonl-parse-par text 2))
+         (opts (jlp/jsonl-default-opts))
+         (o64 (jlp/jsonl-opts-with-max-lines opts 64))
+         (lim (jlp/jsonl-parse-opts-par text o64 2))
+         (t64 (big-rep-line 64 ""))
+         (t65 (big-rep-line 65 ""))
+         (b64 (jlp/jsonl-parse-opts-par t64 o64 2))
+         (b65 (jlp/jsonl-parse-opts-par t65 o64 2))
+         (docs (vec "{\"a\":1}" "{\"b\":2}" "{\"c\":3}" "{\"d\":4}" "bad"))
+         (batch (jpar/parse-batch-par docs 2)))
+    (cat (w/check "jsonl par ok" (car r) t)
+         (w/check "jsonl par count" (len (cdr r)) 5000)
+         (w/check "jsonl par first" (car (cdr r)) (map "a" 5000))
+         (w/check "jsonl par second" (car (cdr (cdr r))) (map "a" 4999))
+         (w/check "jsonl par last" (car (reverse (cdr r))) (map "a" 1))
+         (w/holds "jsonl par opts" (fx= (i64-vec-ref opts 0) 5000000) (i64-vec-ref opts 0))
+         (w/holds "jsonl par lim fails" (not (car lim)) lim)
+         (w/check "jsonl par exact 64" (car b64) t)
+         (w/check "jsonl par exact 64 count" (len (cdr b64)) 64)
+         (w/check "jsonl par exact 64 middle" (get (nth 32 (cdr b64)) "a") 32)
+         (w/holds "jsonl par exact 65 fails" (not (car b65)) b65)
+         (w/holds "batch par rejected bad" (not (car batch)) batch))))
+
+;; Codec and parse root helpers.
+(def- codec-cases () -> str
+  (let* ((c (jcodec/make-jcodec (jp/JNull) (jp/JBool t) (jp/JBool nil) (lambda ((n i64)) -> jp/JVal (jp/JInt n)) (lambda ((d str)) -> jp/JVal (jp/JBig d)) (lambda ((x f64)) -> jp/JVal (jp/JFloat x)) (lambda ((s str)) -> jp/JVal (jp/JStr s)) (lambda ((xs (vec jp/JVal))) -> jp/JVal (jp/JArr xs)) (lambda ((m (map str jp/JVal))) -> jp/JVal (jp/JObj m))))
+         (parsed (jcodec/parse-jval c "{\"a\":1}" nil)))
+    (cat (w/holds "codec parse" (match parsed ((res/Ok v) t) ((res/Err e) nil) (_ nil)) parsed)
+         (w/check "codec null" (jcodec/jcodec-v-null c) (jp/JNull)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (query-cases) (opts-cases) (helper-cases) (par-cases) (codec-cases)) 38))
