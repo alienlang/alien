@@ -1,6 +1,6 @@
 ;;; tests/touch/c11/test_diff_reload_fuzz.aln -- Pure-Alien unit & fuzz suite for
 ;;; differential hot reload, AMDP v1 delta patching, live AUTO_MIGRATE, and
-;;; AmDevTape replay (retires tests/touch/test_diff_reload_fuzz.c).
+;;; AmDevTape replay, and effect ids across reloads (retires tests/touch/test_diff_reload_fuzz.c).
 
 (import touch_ffi_core :as fc)
 (import touch_bc_builder :as bc)
@@ -1300,6 +1300,120 @@
     (print "[PASS] Suite 7: AmDevTape checkpoint + record 10/64 events + replay + trap rollback + refused OOM + per-turn budget")
     0))
 
+;; State, open effects and the next effect id of app.
+(def- timer-facts ((app int)) -> (tuple int i64 int) !ffi
+  (vec (fc/val-to-i59 (fc/c-app-u64 app 0)) (fc/c-app-get app 27) (abi-field "AmApp" "next_effect_id" app)))
+
+;; Tap the button, check that its timer has id `want` and the running code epoch in the effect packet, and return the id.
+(def- start-timer ((app int) (want i64) (msg str)) -> i64 (!io !ffi)
+  (let ((bp (fc/xalloc 8)) (lp (fc/xalloc 4)) (open (fc/c-app-get app 27)))
+    (fc/require! (fx= (dr/tap-button app 103 1) 0) (cat msg " tap"))
+    (fc/require! (and (fx= (fc/c-am-read-effects app bp lp) 0) (fx> (fc/rd-u32 lp 0) 24)) (cat msg " effects"))
+    (let* ((ef (ffi-read-ptr bp 0)) (id (fc/rd-u32 ef 16)))
+      (fc/check-eq! id want (cat msg " id"))
+      (fc/check-eq! (fc/rd-u32 ef 8) (fc/c-am-ce app) (cat msg " epoch"))
+      (fc/check-eq! (fc/c-app-get app 27) (fx+ open 1) (cat msg " open"))
+      (fc/require! (fx= (fc/c-am-ack-effects app) 0) (cat msg " ack"))
+      (fc/xfree lp) (fc/xfree bp)
+      id)))
+
+;; Answer timer `id` of code epoch `ce` in a normal turn.
+(def- answer-timer ((app int) (id i64) (ce i64) (msg str)) -> i64 (!io !ffi)
+  (let ((ev (fc/ev-new 256)))
+    (fc/ev-sync! ev app 0) (fc/ev-async! ev 8 id ce)
+    (fc/require! (fx= (dr/step-and-commit app ev 0) 0) (cat msg " turn"))
+    (fc/ev-free ev)
+    0))
+
+;; An answer for (id, ce) that the core has to drop, in a normal turn and in a quarantine turn. It never reaches update()
+;; and it closes no open effect.
+(def- stale-answer ((app int) (id i64) (ce i64) (msg str)) -> i64 (!io !ffi)
+  (let ((before (timer-facts app)) (ev (fc/ev-new 256)) (pe (fc/xalloc 72)) (me (fc/xalloc 32)))
+    (answer-timer app id ce msg)
+    (fc/check! (equal (timer-facts app) before) (cat msg " dropped"))
+    (fc/ev-begin! ev 2 0 0) (fc/ev-async! ev 8 id ce)
+    (fc/check-eq! (fc/c-am-step app (fc/ev-buf ev) (fc/ev-len ev) pe me) -1 (cat msg " quarantine"))
+    (fc/check! (equal (timer-facts app) before) (cat msg " quarantine dropped"))
+    (fc/xfree me) (fc/xfree pe) (fc/ev-free ev)
+    0))
+
+;; Stage a reload of m up to its patch and return the patch token: 0 strict, 1 differential, 2 a tape replay, any other
+;; mode is a live reload with the flags mode - 10.
+(def- stage-reload ((app int) (tape int) (m (pair int i64)) (mode i64) (msg str)) -> int (!io !ffi)
+  (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (bc (car m)) (n (cdr m))
+         (rc (cond ((fx= mode 0) (c-reload-strict app bc n 0 0 pe me))
+                   ((fx= mode 1) (c-reload-diff app bc n 0 0 pe me))
+                   ((fx= mode 2) (c-tape-replay app tape bc n 1 pe me 0))
+                   (t (c-reload-live app bc n 0 0 (fx- mode 10) pe me 0)))))
+    (fc/require! (fx= (dr/drive-measures app rc pe me) 2) (cat msg " reload"))
+    (let ((tok (fc/rd-u64 pe 0))) (fc/xfree me) (fc/xfree pe) tok)))
+
+;; Reload m while timer `old` is open. The next timer gets the next id, so an id that the State or a late callback kept
+;; names no new timer, and only (new id, new epoch) is answered. Leaves a timer open and returns its id.
+(def- reload-keeps-ids ((app int) (tape int) (m (pair int i64)) (mode i64) (old i64) (msg str)) -> i64 (!io !ffi)
+  (let ((ce (fc/c-am-ce app)) (before (timer-facts app)))
+    (fc/require! (fx= (fc/c-am-abort app (stage-reload app tape m mode msg) 1) 0) (cat msg " abort"))
+    (fc/check! (and (equal (timer-facts app) before) (fx= (fc/c-am-ce app) ce)) (cat msg " abort keeps the open timer"))
+    (fc/require! (fx= (fc/c-am-commit app (stage-reload app tape m mode msg)) 0) (cat msg " commit"))
+    (fc/check-eq! (fc/c-am-ce app) (fx+ ce 1) (cat msg " new epoch"))
+    (fc/check-eq! (fc/c-app-get app 27) 0 (cat msg " closes open timers"))
+    (fc/check-eq! (abi-field "AmApp" "next_effect_id" app) (fx+ old 1) (cat msg " next id"))
+    (stale-answer app old ce (cat msg " late answer"))
+    (let ((new (start-timer app (fx+ old 1) (cat msg " new timer"))))
+      (stale-answer app old ce (cat msg " late answer beside a new timer"))
+      (stale-answer app new ce (cat msg " new id of the old epoch"))
+      (stale-answer app old (fx+ ce 1) (cat msg " old id of the new epoch"))
+      (let ((st (at (timer-facts app) 0)))
+        (answer-timer app new (fx+ ce 1) (cat msg " answer"))
+        (fc/check! (equal (timer-facts app) (vec (+ st 1000) 0 (+ new 1))) (cat msg " answered once")))
+      (start-timer app (fx+ new 1) (cat msg " open timer")))))
+
+;; Effect ids at the end of their range: the last one works, then a tap is refused, before and after a reload. The counter
+;; stays at the limit and never comes back as 0 or 1.
+(def- effect-ids-run-out ((app int) (tape int) (m (pair int i64)) (last i64)) -> i64 (!io !ffi)
+  (abi-set "AmApp" "next_effect_id" app last)
+  (let* ((id (start-timer app last "s8 last id")) (st (at (timer-facts app) 0)))
+    (answer-timer app id (fc/c-am-ce app) "s8 last id")
+    (fc/check-eq! (at (timer-facts app) 0) (+ st 1000) "s8 last id answered"))
+  (ids-exhausted app (fx+ last 1) "s8 no id left")
+  (exhausted-reloads app tape m (list 0 1 2 11 15) (fx+ last 1)))
+(def- exhausted-reloads ((app int) (tape int) (m (pair int i64)) (modes (list i64)) (limit i64)) -> i64 (!io !ffi)
+  (if (null modes) 0
+    (let ((msg (cat "s8 no id left after reload " (str (car modes)))))
+      (fc/require! (fx= (fc/c-am-commit app (stage-reload app tape m (car modes) msg)) 0) (cat msg " commit"))
+      (ids-exhausted app limit msg)
+      (exhausted-reloads app tape m (cdr modes) limit))))
+
+;; A tap that needs an effect id is refused and changes nothing.
+(def- ids-exhausted ((app int) (limit i64) (msg str)) -> i64 (!io !ffi)
+  (let ((before (timer-facts app)))
+    (fc/check-eq! (at before 2) limit (cat msg " counter"))
+    (fc/check-eq! (dr/tap-button app 103 1) -19 (cat msg " tap"))
+    (fc/check! (equal (timer-facts app) before) (cat msg " unchanged"))
+    0))
+
+;; Suite 8: effect ids run on across every kind of reload.
+(def- test-suite-8 () -> i64 (!io !ffi)
+  (let* ((a (dm/build-timer-mod (dr/desc-v1-i59) 1)) (b (dm/build-timer-mod (dr/desc-v1-i59) 2))
+         (c (dm/build-timer-mod (dm/desc-unused-i59) 3)) (app (fc/c-am-create 1)))
+    (fc/require! (and (not (= app 0)) (fx= (fc/c-am-load-bc app (car a) (cdr a)) 0)) "s8 boot")
+    (dr/mount-viewport app)
+    (let* ((tape (one-turn-tape app))
+           (i0 (start-timer app 1 "s8 first timer"))
+           (i1 (reload-keeps-ids app tape b 0 i0 "s8 strict"))
+           (i2 (reload-keeps-ids app tape a 1 i1 "s8 diff"))
+           (i3 (reload-keeps-ids app tape b 2 i2 "s8 tape"))
+           (i4 (reload-keeps-ids app tape c 13 i3 "s8 auto migrate"))
+           (i5 (reload-keeps-ids app tape a 14 i4 "s8 force reset"))
+           (i6 (reload-keeps-ids app tape a 11 i5 "s8 same code")))
+      (fc/check-eq! i6 13 "s8 two timers for each of six reloads")
+      (answer-timer app i6 (fc/c-am-ce app) "s8 last timer")
+      (effect-ids-run-out app tape b (fx- (abi-const "AM_ROLLOVER_LIMIT") 1))
+      (fc/xfree tape))
+    (fc/c-am-destroy app) (fc/xfree (car c)) (fc/xfree (car b)) (fc/xfree (car a))
+    (print "[PASS] Suite 8: effect ids run on across strict, diff, tape, migrating and resetting reloads, up to their limit")
+    0))
+
 ;; The explicit migrator receives all 16 hex digits, including a leading zero or a set high bit.
 (def- check-schema-hex () -> i64 (!io !ffi)
   (let ((out (fc/xalloc 16)))
@@ -1310,7 +1424,7 @@
     (fc/xfree out)
     0))
 
-;; CLI entrypoint running all 7 DEV suites.
+;; CLI entrypoint running all 8 DEV suites.
 (def main () -> i64 (!io !ffi)
   (progn
     (fc/test-reset-counts!)
@@ -1322,6 +1436,7 @@
     (check-schema-hex)
     (test-suite-6)
     (test-suite-7)
+    (test-suite-8)
     (if (not (fx= (fc/test-fails) 0))
       (progn (print-err (cat "[FAIL] test_diff_reload_fuzz: " (str (fc/test-fails)) " failure(s) out of " (str (fc/test-checks)) " checks")) 1)
       (progn (print (cat "[PASS] test_diff_reload_fuzz: all " (str (fc/test-checks)) " checks passed")) 0))))

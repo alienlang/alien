@@ -99,6 +99,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   arg count instead of crashing on it. Ordinary immediates keep the code they had before, and the regression
   suite now compiles AArch64 with `--verify-ir` even when qemu is absent.
 
+- **Touch hot reload no longer restarts effect ids at 1.** `State` survives a reload and can hold the id of an earlier
+  timer or request, so a new one could take that id and the app could match its answer to the wrong call. Ids now run
+  on, and answers from before the reload are still dropped.
 - **Apple `ld-prime` works with `--opt-notes` again ([#57](https://github.com/alienlang/alien/issues/57)):**
   The probe validates the linker's `-Xlinker -v` banner and exit-1 no-objects message, because `ld-prime`
   prints an Apple banner before exiting 1 with `ld: no object files specified` when it gets no inputs.

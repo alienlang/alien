@@ -11,7 +11,7 @@
     desc-unused-i59 desc-list-i59 desc-rec-v1 desc-rec-v2 desc-mut-adt-v2 desc-mut-adt-wide-v2 desc-adt-struct-v2
     build-v2-schema build-v3-migrating build-v1-trap-view
     build-theme-mod build-scalar-mod build-nested-mod build-wrap-mod build-adt-mod build-counter-mod build-rec-mod
-    build-list-mod build-endless-mod build-ret-ambc
+    build-list-mod build-endless-mod build-timer-mod build-ret-ambc
     snap-take snap-assert-unchanged snap-free check-struct-i59-str
     amdp-hdr-init! amdp-append-fn)
 
@@ -310,6 +310,26 @@
           (bc/bc-nil! u 7) (bc/bc-cons! u 8 6) (bc/bc-ret! u 8)
           (bc/bc-here! u j-other)
           (bc/bc-mov! u 6 0) (bc/bc-nil! u 7) (bc/bc-cons! u 8 6) (bc/bc-ret! u 8)))
+      (let ((v (bc/bc-fn b 1 32 2)))
+        (bc/bc-pair-ii! v 20 22 2 1) (bc/bc-mkvec! v 13 20 1)
+        (bc/bc-ld! v 10 5) (bc/bc-ld! v 11 103) (bc/bc-nil! v 12) (bc/bc-vnode! v 14 10 4) (bc/bc-ret! v 14))
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; Build a module with an i59 State under `desc`: a tap of its button adds `step` and starts a timer, and the answer of
+  ;; a timer adds 1000.
+  (def build-timer-mod ((desc (list i64)) (step i64)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-set-cap! b 1)
+      (bc/bc-desc-list! b desc)
+      (let ((f (bc/bc-fn b 0 2 0))) (bc/bc-ld! f 0 0) (bc/bc-ret! f 0))
+      (let ((u (bc/bc-fn b 2 16 1)))
+        (bc/bc-sget! u 2 1 1) (bc/bc-ld! u 3 1) (bc/bc-op3! u 17 4 2 3)
+        (let ((answer (bc/bc-jif! u 4)))
+          (bc/bc-ld! u 5 step) (bc/bc-op3! u 6 6 0 5)
+          (bc/bc-ld! u 8 1) (bc/bc-lds! u 9 "50") (bc/bc-prim! u 10 8 6) (bc/bc-mkvec! u 7 10 1)
+          (bc/bc-cons! u 11 6) (bc/bc-ret! u 11)
+          (bc/bc-here! u answer)
+          (bc/bc-ld! u 5 1000) (bc/bc-op3! u 6 6 0 5) (bc/bc-nil! u 7) (bc/bc-cons! u 11 6) (bc/bc-ret! u 11)))
       (let ((v (bc/bc-fn b 1 32 2)))
         (bc/bc-pair-ii! v 20 22 2 1) (bc/bc-mkvec! v 13 20 1)
         (bc/bc-ld! v 10 5) (bc/bc-ld! v 11 103) (bc/bc-nil! v 12) (bc/bc-vnode! v 14 10 4) (bc/bc-ret! v 14))
