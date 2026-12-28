@@ -1,0 +1,21 @@
+;;; tests/media/meta_mods/fixtures_images.aln -- Tiny RGB, grayscale, and alpha image fixtures for the metadata suite.
+
+(module meta_mods.fixtures_images
+  (export mk-rgb-4x2 mk-gray-4x2 mk-rgba-alpha-4x2)
+  (import result :as res)
+  (import image :as img)
+
+  ;; Builds a synthetic 4x2 RGB8 img/Image fixture.
+  (def mk-rgb-4x2 () -> (res/Result img/Image str)
+    (img/image-make 4 2 3 8 (u8-vec-make 24 120)))
+
+  ;; Builds a synthetic 4x2 Gray8 img/Image fixture.
+  (def mk-gray-4x2 () -> (res/Result img/Image str)
+    (img/image-make 4 2 1 8 (u8-vec-make 8 90)))
+
+  ;; Builds a synthetic 4x2 RGBA8 img/Image fixture with partial transparency (alpha=128).
+  (def mk-rgba-alpha-4x2 () -> (res/Result img/Image str)
+    (let* ((px (cat (bytes-byte 200) (cat (bytes-byte 100) (cat (bytes-byte 50) (bytes-byte 128)))))
+           (s (cat (cat (cat px px) (cat px px)) (cat (cat px px) (cat px px)))))
+      (img/image-make 4 2 4 8 (u8-vec-copy-str (u8-vec-make 32 0) 0 s))))
+)

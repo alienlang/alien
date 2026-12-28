@@ -1,0 +1,83 @@
+;;; tests/media/meta_mods/png_webp_remux.aln -- WebP metadata remuxing and exact-budget PNG/JPEG injection idempotency.
+
+(module meta_mods.png_webp_remux
+  (export test-webp-and-idempotency)
+  (import result :as res)
+  (import media_meta :as mm)
+  (import meta_mods.fixtures :only (chk u16le u24le u32le rep-byte mk-webp-chunk
+          mk-webp-riff mk-icc mk-tiff-orient unwrap-str is-err? str-contains?))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test Group 6: WebP VP8X preservation, simple-VP8L alpha remux, and double-injection idempotency
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tests WebP VP8X ALPH/ANIM/unknown preservation, simple VP8L alpha promotion, and exact-fit idempotency.
+  (def test-webp-and-idempotency ((base-jpg str) (base-png str) (alpha-webp str) (errs (list str))) -> (list str)
+    (let* ((lim (mm/meta-default-limits))
+           (icc-s (mk-icc 144 "RGB " 55))
+           (exif-raw (mk-tiff-orient 6 t))
+           (exif-pref (cat "Exif" (cat (bytes-byte 0) (cat (bytes-byte 0) exif-raw))))
+           (xmp-s "<xmp>webp-ok</xmp>")
+           ;; Synthetic VP8X with anim(0x02) + alpha(0x10) + ICCP(0x20) + EXIF(0x08) + XMP(0x04) = 0x3E
+           (vp8x-c (mk-webp-chunk "VP8X"
+                     (cat (bytes-byte 62) (cat (rep-byte 0 3) (cat (u24le 3) (u24le 1))))))
+           (alph-c (mk-webp-chunk "ALPH" "abc"))
+           (vp8-c (mk-webp-chunk "VP8 " (cat (rep-byte 0 3) (cat (bytes-byte 157) (cat (bytes-byte 1) (cat (bytes-byte 42) (cat (u16le 4) (u16le 2))))))))
+           (anim-c (mk-webp-chunk "ANIM" (cat (u32le 0) (u16le 0))))
+           (unk-c (mk-webp-chunk "FOOB" "hello"))
+           (w-full (mk-webp-riff
+                     (cat vp8x-c
+                          (cat (mk-webp-chunk "ICCP" icc-s)
+                               (cat alph-c
+                                    (cat vp8-c
+                                         (cat anim-c
+                                              (cat unk-c
+                                                   (cat (mk-webp-chunk "EXIF" exif-pref)
+                                                        (mk-webp-chunk "XMP " xmp-s))))))))))
+           ;; Extract strips "Exif\0\0" prefix
+           (e1 (chk (match (mm/media-extract-meta w-full lim)
+                      ((res/Ok m) (and (equal (mm/mediameta-icc m) icc-s)
+                                       (equal (mm/mediameta-exif m) exif-raw)
+                                       (equal (mm/mediameta-xmp m) xmp-s)))
+                      ((res/Err _) nil))
+                    "webp-vp8x-extract-strip-exif-prefix" errs))
+           ;; Strip all metadata -> preserves ALPH->VP8 adjacency, ANIM, FOOB, and VP8X anim|alpha (0x12)
+           (w-stripped (unwrap-str (mm/media-inject-meta w-full (mm/make-mediameta nil nil nil) 'verbatim lim)))
+           (e2 (chk (and (fx= (byte w-stripped 20) 18)
+                         (not (str-contains? w-stripped "ICCP"))
+                         (not (str-contains? w-stripped "EXIF"))
+                         (not (str-contains? w-stripped "XMP "))
+                         (str-contains? w-stripped (cat alph-c vp8-c))
+                         (str-contains? w-stripped anim-c)
+                         (str-contains? w-stripped unk-c))
+                    "webp-vp8x-preserve-alph-anim-unk" e1))
+           ;; Simple VP8L with alpha_is_used=1 promoted to VP8X with alpha bit 0x10 + XMP bit 0x04 = 0x14
+           (w-alpha-inj (unwrap-str (mm/media-inject-meta alpha-webp (mm/make-mediameta nil nil xmp-s) 'verbatim lim)))
+           (e3 (chk (and (string-eq-at w-alpha-inj 12 "VP8X")
+                         (fx= (fxand (byte w-alpha-inj 20) 20) 20)
+                         (match (mm/media-extract-meta w-alpha-inj lim)
+                           ((res/Ok m) (equal (mm/mediameta-xmp m) xmp-s))
+                           ((res/Err _) nil)))
+                    "webp-simple-vp8l-alpha-remux" e2))
+           ;; Double-injection idempotency under exact-fit max-work (JPEG + PNG)
+           (m2 (mm/make-mediameta icc-s exif-raw xmp-s))
+           (j1 (unwrap-str (mm/media-inject-meta base-jpg m2 'verbatim lim)))
+           (j-exact-w (fx+ (fx* 2 (len j1)) (fx+ (len icc-s) (fx+ (len exif-raw) (len xmp-s)))))
+           (j-lim-ok (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 j-exact-w))
+           (j-lim-no (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 (fx- j-exact-w 1)))
+           (p1 (unwrap-str (mm/media-inject-meta base-png m2 'verbatim lim)))
+           (p-exact-w (fx+ (fx+ (fx* 2 (len p1)) (fx+ (len icc-s) (fx+ (len exif-raw) (len xmp-s))))
+                           (fx+ (fx* (len icc-s) 320) 65536)))
+           (p-lim-ok (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 p-exact-w))
+           (p-lim-no (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 (fx- p-exact-w 1)))
+           (e4 (chk (and (match (mm/media-inject-meta j1 m2 'verbatim j-lim-ok)
+                           ((res/Ok j2) (equal j1 j2))
+                           ((res/Err _) nil))
+                         (is-err? (mm/media-inject-meta j1 m2 'verbatim j-lim-no))
+                         (match (mm/media-inject-meta p1 m2 'verbatim p-lim-ok)
+                           ((res/Ok p2) (equal p1 p2))
+                           ((res/Err _) nil))
+                         (is-err? (mm/media-inject-meta p1 m2 'verbatim p-lim-no)))
+                    "double-inject-idempotency-exact-work" e3)))
+      e4))
+)

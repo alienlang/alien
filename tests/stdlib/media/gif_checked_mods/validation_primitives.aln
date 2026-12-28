@@ -1,0 +1,76 @@
+;;; tests/stdlib/media/gif_checked_mods/validation_primitives.aln -- GIF header primitives, logical-screen parsing, and validator errors -1 through -6.
+
+(module gif_checked_mods.validation_primitives
+  (export test-primitives-and-errors-1-to-6)
+  (import gif_checked :as gif)
+  (import gif_checked_mods.fixtures :only (u8-from-str all-i64-neg1? u8-of
+          u8-concat mk-hdr mk-img-desc mk-lzw val-def check-magic-flips))
+
+  ;; Test primitives, flags, color-table sizing, LSD parsing, and error codes -1..-6.
+  (def test-primitives-and-errors-1-to-6 () -> bool
+    (let* ((ok35 (gif/gif-encode-1x1-into 255 128 64 (u8-vec-make 35 170) 0))
+           (g87 (u8-concat (list (mk-hdr 87 2 2 128 0) (u8-vec-make 6 0) (mk-img-desc 0 0 2 2 0) (mk-lzw 2) (u8-of (list 59)))))
+           (bad-bg (u8-concat (list (mk-hdr 89 2 2 128 2) (u8-vec-make 6 0) (mk-img-desc 0 0 2 2 0) (mk-lzw 2) (u8-of (list 59)))))
+           (ok-bg-nogct (u8-concat (list (mk-hdr 89 2 2 0 99) (mk-img-desc 0 0 2 2 128) (u8-vec-make 6 0) (mk-lzw 2) (u8-of (list 59)))))
+           (zero-w (u8-concat (list (mk-hdr 89 0 2 128 0) (u8-vec-make 6 0) (u8-of (list 59)))))
+           (zero-h (u8-concat (list (mk-hdr 89 2 0 128 0) (u8-vec-make 6 0) (u8-of (list 59)))))
+           (trunc-gct (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 5 0))))
+           (trunc-lct (u8-concat (list (mk-hdr 89 2 2 0 0) (mk-img-desc 0 0 2 2 128) (u8-vec-make 5 0))))
+           (bad-intro (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 6 0) (u8-of (list 66 59)))))
+           (trunc-img (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 6 0) (u8-of (list 44 0 0 0 0 2 0)))))
+           (trunc-mcs (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 6 0) (mk-img-desc 0 0 2 2 0))))
+           (trunc-sb (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 6 0) (mk-img-desc 0 0 2 2 0) (u8-of (list 2 5 1 2)))))
+           (no-trailer (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 6 0) (mk-img-desc 0 0 2 2 0) (mk-lzw 2))))
+           ((m0 !i64-vec) (gif/gif-parse-lsd-into ok35 0 35 0 16 256 (gif/gif-meta-new)))
+           (lsd-rc (gif/gif-meta-rc m0))
+           (lsd-ver (i64-vec-ref m0 1)) (lsd-w (i64-vec-ref m0 2)) (lsd-gct (i64-vec-ref m0 6))
+           ((m1 !i64-vec) (gif/gif-parse-lsd-into trunc-gct 0 (u8-vec-len trunc-gct) 0 16 256 m0))
+           (lsd-fail-rc (gif/gif-meta-rc m1)) (lsd-fail-s1 (i64-vec-ref m1 1))
+           ;; Undersized 9-slot meta canary filled with 777 -> cleared to all -1 on both entrypoints
+           ((sm-lsd !i64-vec) (gif/gif-parse-lsd-into ok35 0 35 0 16 256 (i64-vec-make 9 777)))
+           ((sm-val !i64-vec) (gif/gif-validate-into ok35 0 35 0 16 256 4 256 1024 64 (i64-vec-make 9 777))))
+      (and
+        ;; Flags & color table helpers
+        (gif/gif-flags-valid? 0) (gif/gif-flags-valid? 31)
+        (not (gif/gif-flags-valid? -1)) (not (gif/gif-flags-valid? 32))
+        (fx= (gif/gif-color-table-entries 0) 0) (fx= (gif/gif-color-table-entries 127) 0)
+        (fx= (gif/gif-color-table-entries 128) 2) (fx= (gif/gif-color-table-entries 135) 256)
+        (fx= (gif/gif-version ok35 0 35) 89) (fx= (gif/gif-version g87 0 (u8-vec-len g87)) 87)
+        (gif/gif-has-magic? ok35 0 35) (not (gif/gif-has-magic? (u8-from-str "GIF88a1234567") 0 13))
+        ;; Standalone LSD parse + error clears stale slots
+        (fx= lsd-rc 19) (fx= lsd-ver 89) (fx= lsd-w 1) (fx= lsd-gct 2)
+        (fx= lsd-fail-rc -4) (fx= lsd-fail-s1 -1)
+        ;; -1 bad bounds, flags, caps, undersized meta
+        (fx= (gif/gif-validate ok35 -1 35 0 16 256 4 256 1024 64) -1)
+        (fx= (gif/gif-validate ok35 10 5 0 16 256 4 256 1024 64) -1)
+        (fx= (gif/gif-validate ok35 0 36 0 16 256 4 256 1024 64) -1)
+        (fx= (val-def ok35 -1) -1) (fx= (val-def ok35 32) -1)
+        (fx= (gif/gif-validate ok35 0 35 0 -1 256 4 256 1024 64) -1)
+        (fx= (gif/gif-validate ok35 0 35 0 16 -1 4 256 1024 64) -1)
+        (fx= (gif/gif-validate ok35 0 35 0 16 256 -1 256 1024 64) -1)
+        (fx= (gif/gif-validate ok35 0 35 0 16 256 4 -1 1024 64) -1)
+        (fx= (gif/gif-validate ok35 0 35 0 16 256 4 256 -1 64) -1)
+        (fx= (gif/gif-validate ok35 0 35 0 16 256 4 256 1024 -1) -1)
+        (fx= (gif/gif-meta-rc sm-lsd) -1) (all-i64-neg1? sm-lsd 0 9)
+        (fx= (gif/gif-meta-rc sm-val) -1) (all-i64-neg1? sm-val 0 9)
+        ;; -2 bad magic / truncated header
+        (fx= (val-def (u8-vec-make 0 0) 0) -2)
+        (fx= (val-def (u8-vec-make 12 0) 0) -2)
+        (check-magic-flips ok35 0)
+        ;; -3 bad LSD dims / bg_idx OOB
+        (fx= (val-def zero-w 0) -3)
+        (fx= (val-def zero-h 0) -3)
+        (fx= (gif/gif-validate g87 0 (u8-vec-len g87) 0 1 256 4 256 1024 64) -3)
+        (fx= (val-def bad-bg 0) -3)
+        (fx= (val-def ok-bg-nogct 0) (u8-vec-len ok-bg-nogct))
+        ;; -4 truncated GCT & LCT
+        (fx= (val-def trunc-gct 0) -4)
+        (fx= (val-def trunc-lct 0) -4)
+        ;; -5 unknown block introducer
+        (fx= (val-def bad-intro 0) -5)
+        ;; -6 truncated block / sub-block / missing 0x3B trailer
+        (fx= (val-def trunc-img 0) -6)
+        (fx= (val-def trunc-mcs 0) -6)
+        (fx= (val-def trunc-sb 0) -6)
+        (fx= (val-def no-trailer 0) -6))))
+)

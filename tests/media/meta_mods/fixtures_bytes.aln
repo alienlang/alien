@@ -1,0 +1,73 @@
+;;; tests/media/meta_mods/fixtures_bytes.aln -- Endian byte builders and PNG and WebP chunk fixtures.
+
+(module meta_mods.fixtures_bytes
+  (export u16be u32be u16le u24le u32le rep-byte mk-png-chunk mk-png-chunk-bad-crc png-insert-after-ihdr
+          mk-webp-chunk mk-webp-riff e16 e32)
+
+  ;; Encodes unsigned 16-bit big-endian integer as 2-byte string.
+  (def u16be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Encodes unsigned 32-bit big-endian integer as 4-byte string.
+  (def u32be ((v i64)) -> str
+    (cat (u16be (fxand (fxshr v 16) 65535)) (u16be (fxand v 65535))))
+
+  ;; Encodes unsigned 16-bit little-endian integer as 2-byte string.
+  (def u16le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encodes unsigned 24-bit little-endian integer as 3-byte string.
+  (def u24le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255))
+         (cat (bytes-byte (fxand (fxshr v 8) 255))
+              (bytes-byte (fxand (fxshr v 16) 255)))))
+
+  ;; Encodes unsigned 32-bit little-endian integer as 4-byte string.
+  (def u32le ((v i64)) -> str
+    (bytes-u32 (fxand v 4294967295)))
+
+  ;; Encodes 16-bit integer in little-endian (le=t) or big-endian order.
+  (def e16 ((v i64) (le bool)) -> str
+    (if le (u16le v) (u16be v)))
+
+  ;; Encodes 32-bit integer in little-endian (le=t) or big-endian order.
+  (def e32 ((v i64) (le bool)) -> str
+    (if le (u32le v) (u32be v)))
+
+  ;; Repeats byte b n times into a string.
+  (def- rep-byte-go ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (rep-byte-go b (fx- n 1) (strbuf-push-byte! sb b))))
+
+  ;; Builds a string of n copies of byte b.
+  (def rep-byte ((b i64) (n i64)) -> str
+    (rep-byte-go b n (strbuf-new n)))
+
+  ;; Builds a framed PNG chunk with valid CRC-32.
+  (def mk-png-chunk ((ctype str) (payload str)) -> str
+    (let* ((body (cat ctype payload))
+           (crc (crc32-ieee-str 0 body 0 (len body))))
+      (cat (u32be (len payload)) (cat body (u32be crc)))))
+
+  ;; Builds a framed PNG chunk with intentionally corrupted CRC-32.
+  (def mk-png-chunk-bad-crc ((ctype str) (payload str)) -> str
+    (let* ((body (cat ctype payload))
+           (crc (fxxor (crc32-ieee-str 0 body 0 (len body)) 1)))
+      (cat (u32be (len payload)) (cat body (u32be crc)))))
+
+  ;; Inserts a raw PNG chunk immediately after the 8-byte signature + 25-byte IHDR chunk.
+  (def png-insert-after-ihdr ((png-bytes str) (chunk str)) -> str
+    (cat (sub png-bytes 0 33) (cat chunk (sub png-bytes 33 (len png-bytes)))))
+
+  ;; Builds a padded WebP RIFF chunk.
+  (def mk-webp-chunk ((fcc str) (payload str)) -> str
+    (let ((n (len payload)))
+      (if (fx= (fxand n 1) 1)
+        (cat fcc (cat (u32le n) (cat payload (bytes-byte 0))))
+        (cat fcc (cat (u32le n) payload)))))
+
+  ;; Wraps WebP chunk list in a valid RIFF....WEBP header.
+  (def mk-webp-riff ((body str)) -> str
+    (cat "RIFF" (cat (u32le (fx+ 4 (len body))) (cat "WEBP" body))))
+)

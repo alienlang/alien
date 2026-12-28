@@ -1,0 +1,65 @@
+;;; tests/media/meta_mods/png_webp_itxt.aln -- PNG iTXt grammar and strict XMP UTF-8 checks.
+
+(module meta_mods.png_webp_itxt
+  (export test-png-itxt-and-utf8)
+  (import result :as res)
+  (import deflate :as z)
+  (import media_meta :as mm)
+  (import meta_mods.fixtures :only (chk mk-png-chunk png-insert-after-ihdr is-err?))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test Group 4: PNG iTXt 5-field grammar, compressed iTXt, and strict NUL-free UTF-8 XMP
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tests compressed & uncompressed PNG iTXt, truncation at all 5 fields, invalid UTF-8, and embedded NUL rejection.
+  (def test-png-itxt-and-utf8 ((base-png str) (base-jpg str) (base-webp str) (errs (list str))) -> (list str)
+    (let* ((lim (mm/meta-default-limits))
+           (xmp-ok "<x:xmpmeta>UTF8 \xc3\xa9 \xe4\xb8\xad \xf0\x9f\x8c\x9f</x:xmpmeta>")
+           ;; Compressed PNG iTXt (compression_flag=1, method=0)
+           (zxmp (z/zlib-compress-level xmp-ok 1))
+           (comp-itxt (mk-png-chunk "iTXt"
+                        (cat "XML:com.adobe.xmp"
+                             (cat (bytes-byte 0)
+                                  (cat (bytes-byte 1)
+                                       (cat (bytes-byte 0)
+                                            (cat "en" (cat (bytes-byte 0) (cat (bytes-byte 0) zxmp)))))))))
+           (p-comp (png-insert-after-ihdr base-png comp-itxt))
+           (e1 (chk (match (mm/media-extract-meta p-comp lim)
+                      ((res/Ok m) (equal (mm/mediameta-xmp m) xmp-ok))
+                      ((res/Err _) nil))
+                    "png-compressed-itxt" errs))
+           ;; Truncation at each of the 5 iTXt fields
+           (t1 (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" "XML:com.adobe.xmp")))
+           (t2 (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat "XML:com.adobe.xmp" (bytes-byte 0)))))
+           (t3 (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (bytes-byte 0))))))
+           (t4 (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) "en")))))))
+           (t5 (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) "tr"))))))))
+           (e2 (chk (and (is-err? (mm/media-extract-meta t1 lim))
+                         (is-err? (mm/media-extract-meta t2 lim))
+                         (is-err? (mm/media-extract-meta t3 lim))
+                         (is-err? (mm/media-extract-meta t4 lim))
+                         (is-err? (mm/media-extract-meta t5 lim)))
+                    "png-itxt-5field-truncation" e1))
+           ;; Strict NUL-free RFC 3629 UTF-8 rejection on BOTH inject and extract
+           (bad-ff (cat "<a>" (cat (bytes-byte 255) "</a>")))
+           (bad-sur (cat "<a>" (cat (bytes-byte 237) (cat (bytes-byte 160) (cat (bytes-byte 128) "</a>")))))
+           (bad-ovl (cat "<a>" (cat (bytes-byte 192) (cat (bytes-byte 175) "</a>"))))
+           (bad-hi (cat "<a>" (cat (bytes-byte 244) (cat (bytes-byte 144) (cat (bytes-byte 128) (cat (bytes-byte 128) "</a>"))))))
+           (bad-nul (cat "<a>" (cat (bytes-byte 0) "</a>")))
+           (itxt-hdr (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))
+           (p-bad-ff (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat itxt-hdr bad-ff))))
+           (p-bad-sur (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat itxt-hdr bad-sur))))
+           (p-bad-nul (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat itxt-hdr bad-nul))))
+           (e3 (chk (and (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil nil bad-ff) 'verbatim lim))
+                         (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil nil bad-sur) 'verbatim lim))
+                         (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil nil bad-ovl) 'verbatim lim))
+                         (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil nil bad-hi) 'verbatim lim))
+                         (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil nil bad-nul) 'verbatim lim))
+                         (is-err? (mm/media-inject-meta base-jpg (mm/make-mediameta nil nil bad-nul) 'verbatim lim))
+                         (is-err? (mm/media-inject-meta base-webp (mm/make-mediameta nil nil bad-nul) 'verbatim lim))
+                         (is-err? (mm/media-extract-meta p-bad-ff lim))
+                         (is-err? (mm/media-extract-meta p-bad-sur lim))
+                         (is-err? (mm/media-extract-meta p-bad-nul lim)))
+                    "xmp-utf8-and-nul-reject" e2)))
+      e3))
+)

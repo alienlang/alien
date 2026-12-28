@@ -1,0 +1,88 @@
+;;; tests/stdlib/media/gif_checked_mods/validation_block_errors.aln -- GIF block, extension, budget, and trailer errors -7 through -12.
+
+(module gif_checked_mods.validation_block_errors
+  (export test-errors-7-to-12)
+  (import gif_checked :as gif)
+  (import gif_checked_mods.fixtures :only (u8-of u8-concat mk-hdr mk-img-desc
+          mk-lzw mk-gce mk-app-ext mk-plain-ext mk-comment-ext val-def))
+
+  ;; Test error codes -7 through -12 (image desc, CVE LZW hardening, bombs, extensions, subblock storms, trailing).
+  (def test-errors-7-to-12 () -> bool
+    (let* ((hdr4 (u8-concat (list (mk-hdr 89 4 4 128 0) (u8-vec-make 6 0))))
+           (hdr4-87 (u8-concat (list (mk-hdr 87 4 4 128 0) (u8-vec-make 6 0))))
+           (frame1 (u8-concat (list (mk-img-desc 0 0 4 4 0) (mk-lzw 2))))
+           (tr (u8-of (list 59)))
+           ;; -7 cases: w=0, h=0, canvas escape x/y, interlace, no CT, zero-frame GIF
+           (img-w0 (u8-concat (list hdr4 (mk-img-desc 0 0 0 4 0) (mk-lzw 2) tr)))
+           (img-h0 (u8-concat (list hdr4 (mk-img-desc 0 0 4 0 0) (mk-lzw 2) tr)))
+           (esc-x (u8-concat (list hdr4 (mk-img-desc 2 0 3 4 0) (mk-lzw 2) tr)))
+           (esc-y (u8-concat (list hdr4 (mk-img-desc 0 2 4 3 0) (mk-lzw 2) tr)))
+           (interl (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 64) (mk-lzw 2) tr)))
+           (no-ct (u8-concat (list (mk-hdr 89 4 4 0 0) (mk-img-desc 0 0 4 4 0) (mk-lzw 2) tr)))
+           (zero-fr (u8-concat (list hdr4 tr)))
+           ;; -8 cases: LZW min_code_size < 2 or > 8, empty LZW stream, LZW cap
+           (mcs-1 (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 0) (mk-lzw 1) tr)))
+           (mcs-9 (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 0) (mk-lzw 9) tr)))
+           (mcs-8 (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 0) (mk-lzw 8) tr)))
+           (empty-lzw (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 0) (u8-of (list 2 0)) tr)))
+           ;; -9 cases: 2-frame animation, canvas pixels cap, total pixels cap
+           (anim2 (u8-concat (list hdr4 frame1 frame1 tr)))
+           ;; -10 cases: extensions (forbid ext, strict 87a, unknown label, bad GCE/App/PlainText, dup GCE)
+           (with-gce (u8-concat (list hdr4 (mk-gce) frame1 tr)))
+           (g87-ext (u8-concat (list hdr4-87 (mk-comment-ext) frame1 tr)))
+           (unk-ext (u8-concat (list hdr4 (u8-of (list 33 66 1 0 0)) frame1 tr)))
+           (bad-gce-sz (u8-concat (list hdr4 (u8-of (list 33 249 3 0 0 0 0)) frame1 tr)))
+           (bad-gce-term (u8-concat (list hdr4 (u8-of (list 33 249 4 0 0 0 0 1)) frame1 tr)))
+           (dup-gce (u8-concat (list hdr4 (mk-gce) (mk-gce) frame1 tr)))
+           (dup-gce-app (u8-concat (list hdr4 (mk-gce) (mk-app-ext) (mk-gce) frame1 tr)))
+           (dangling-gce (u8-concat (list hdr4 frame1 (mk-gce) tr)))
+           (ok-gce-pt (u8-concat (list hdr4 (mk-gce) (mk-plain-ext) (mk-gce) frame1 tr)))
+           (bad-app-sz (u8-concat (list hdr4 (u8-of (list 33 255 10 0 0 0 0 0 0 0 0 0 0 0)) frame1 tr)))
+           (bad-pt-sz (u8-concat (list hdr4 (u8-of (list 33 1 11 0 0 0 0 0 0 0 0 0 0 0 0)) frame1 tr)))
+           ;; -11 case: 5 1-byte LZW sub-blocks storm
+           (sb5 (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 0) (u8-of (list 2 1 68 1 1 1 0 1 0 1 0 0)) tr)))
+           ;; -12 case: trailing bytes after 0x3B + chained 2-GIF buffer
+           (ok35 (gif/gif-encode-1x1-into 10 20 30 (u8-vec-make 35 170) 0))
+           (trail (u8-concat (list ok35 (u8-of (list 99 98 97)))))
+           (chain (u8-concat (list ok35 ok35))))
+      (and
+        ;; -7 Image Descriptor & zero-frame
+        (fx= (val-def img-w0 0) -7) (fx= (val-def img-h0 0) -7)
+        (fx= (val-def esc-x 0) -7) (fx= (val-def esc-y 0) -7)
+        (fx> (val-def interl 0) 0) (fx= (val-def interl 4) -7)
+        (fx= (val-def no-ct 0) -7) (fx= (val-def zero-fr 0) -7)
+        ;; -8 LZW CVE hardening
+        (fx= (val-def mcs-1 0) -8) (fx= (val-def mcs-9 0) -8)
+        (fx= (val-def mcs-8 0) (u8-vec-len mcs-8))
+        (fx= (val-def empty-lzw 0) -8)
+        (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 256 4 256 3 64) -8)
+        (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 256 4 256 4 64) (u8-vec-len anim2))
+        ;; -9 Bombs & frame limits
+        (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 15 4 256 64 64) -9)
+        (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 16 1 256 64 64) -9)
+        (fx= (val-def anim2 2) -9)
+        (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 16 2 31 64 64) -9)
+        (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 16 2 32 64 64) (u8-vec-len anim2))
+        ;; -10 Extensions
+        (fx= (val-def with-gce 0) (u8-vec-len with-gce))
+        (fx= (val-def with-gce 8) -10)
+        (fx= (val-def with-gce 16) (u8-vec-len with-gce))
+        (fx= (val-def g87-ext 0) (u8-vec-len g87-ext))
+        (fx= (val-def g87-ext 16) -10)
+        (fx= (val-def unk-ext 0) -10)
+        (fx= (val-def bad-gce-sz 0) -10) (fx= (val-def bad-gce-term 0) -10)
+        (fx= (val-def dup-gce 0) -10) (fx= (val-def dup-gce-app 0) -10)
+        (fx= (val-def dangling-gce 0) -10)
+        (fx= (val-def ok-gce-pt 0) (u8-vec-len ok-gce-pt))
+        (fx= (val-def bad-app-sz 0) -10) (fx= (val-def bad-pt-sz 0) -10)
+        ;; -11 Sub-block storm cap (5 LZW sub-blocks: 4 -> -11, 5 -> ok; GCE + 1-sb image: 1 -> -11, 2 -> ok)
+        (fx= (gif/gif-validate sb5 0 (u8-vec-len sb5) 0 16 256 4 256 64 4) -11)
+        (fx= (gif/gif-validate sb5 0 (u8-vec-len sb5) 0 16 256 4 256 64 5) (u8-vec-len sb5))
+        (fx= (gif/gif-validate with-gce 0 (u8-vec-len with-gce) 0 16 256 4 256 64 1) -11)
+        (fx= (gif/gif-validate with-gce 0 (u8-vec-len with-gce) 0 16 256 4 256 64 2) (u8-vec-len with-gce))
+        ;; -12 Trailing bytes + FLAG-ALLOW-TRAILING=1 + 2-GIF chaining
+        (fx= (val-def trail 0) -12)
+        (fx= (val-def trail 1) 35)
+        (fx= (gif/gif-validate chain 0 70 1 16 256 4 256 64 64) 35)
+        (fx= (gif/gif-validate chain 35 70 0 16 256 4 256 64 64) 70))))
+)

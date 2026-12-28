@@ -1,0 +1,51 @@
+;;; tests/stdlib/media/gif_checked_mods/validation_encoder_boundaries.aln -- GIF exact validator boundaries and encoder buffer canaries.
+
+(module gif_checked_mods.validation_encoder_boundaries
+  (export test-boundaries-and-0xaa-encoders)
+  (import gif_checked :as gif)
+  (import gif_checked_mods.fixtures :only (u8-eq? u8-of u8-concat
+          mk-hdr mk-img-desc mk-lzw val-def))
+
+  ;; Verify exact boundary accepts, 0xAA-filled encoder buffers at non-zero wp, and -13 dst untouched.
+  (def test-boundaries-and-0xaa-encoders () -> bool
+    (let* ((hdr (u8-concat (list (mk-hdr 87 10 8 128 1) (u8-vec-make 6 0))))
+           ;; Exact right/bottom edge touch: left+w == 10, top+h == 8, strict GIF87a
+           (edge-ok (u8-concat (list hdr (mk-img-desc 3 2 7 6 0) (mk-lzw 2) (u8-of (list 59)))))
+           ;; 0xAA-filled 1x1 encoder (0x00 and 0xFF channels + non-zero wp=7 + canaries)
+           (e1-00 (gif/gif-encode-1x1-into 0 0 0 (u8-vec-make 35 170) 0))
+           (e1-ff (gif/gif-encode-1x1-into 255 255 255 (u8-vec-make 49 170) 7))
+           (e1-small (gif/gif-encode-1x1-into 1 2 3 (u8-vec-make 34 170) 0))
+           ;; 0xAA-filled rect encoder (4x3 with non-zero wp=5 + undersized -13)
+           (px12 (u8-of (list 0 1 0 1 1 0 1 0 0 0 1 1)))
+           (sz12 (gif/gif-encode-rect-size 4 3))
+           (er-ok (gif/gif-encode-rect-into 4 3 10 20 30 240 230 220 px12 (u8-vec-make (fx+ sz12 10) 170) 5))
+           (er-small (gif/gif-encode-rect-into 4 3 10 20 30 240 230 220 px12 (u8-vec-make (fx- sz12 1) 170) 0)))
+      (and
+        ;; Exact boundary accepts
+        (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 10 80 1 42 2 1) (u8-vec-len edge-ok))
+        (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 9 80 1 42 2 1) -3)
+        (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 10 79 1 42 2 1) -9)
+        (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 10 80 1 41 2 1) -9)
+        (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 10 80 1 42 1 1) -8)
+        (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 10 80 1 42 2 0) -11)
+        ;; 1x1 encoder checks & 0xAA canaries
+        (fx= (gif/gif-encode-1x1-size) 35)
+        (fx= (gif/gif-encode-1x1-check 0 0 0 34 0) -13)
+        (fx= (gif/gif-encode-1x1-check -1 0 0 35 0) -1)
+        (fx= (gif/gif-encode-1x1-check 0 256 0 35 0) -1)
+        (u8-eq? e1-small (u8-vec-make 34 170))
+        (fx= (val-def e1-00 0) 35)
+        (fx= (u8-vec-ref e1-00 13) 0) (fx= (u8-vec-ref e1-00 14) 0) (fx= (u8-vec-ref e1-00 15) 0)
+        (fx= (gif/gif-validate e1-ff 7 42 0 16 256 4 256 64 64) 42)
+        (fx= (u8-vec-ref e1-ff 0) 170) (fx= (u8-vec-ref e1-ff 6) 170)
+        (fx= (u8-vec-ref e1-ff 42) 170) (fx= (u8-vec-ref e1-ff 48) 170)
+        ;; Rect encoder checks & 0xAA canaries
+        (fx= (gif/gif-encode-rect-size 1 1) 35)
+        (fx= (gif/gif-encode-rect-size 0 5) -1)
+        (fx= (gif/gif-encode-rect-check 4 3 10 20 30 240 230 220 11 sz12 0) -1)
+        (fx= (gif/gif-encode-rect-check 4 3 10 20 30 240 230 220 12 (fx- sz12 1) 0) -13)
+        (u8-eq? er-small (u8-vec-make (fx- sz12 1) 170))
+        (fx= (gif/gif-validate er-ok 5 (fx+ 5 sz12) 0 16 256 4 256 64 64) (fx+ 5 sz12))
+        (fx= (u8-vec-ref er-ok 0) 170) (fx= (u8-vec-ref er-ok 4) 170)
+        (fx= (u8-vec-ref er-ok (fx+ 5 sz12)) 170) (fx= (u8-vec-ref er-ok (fx+ 9 sz12)) 170))))
+)

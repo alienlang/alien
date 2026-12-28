@@ -1,0 +1,22 @@
+;;; tests/media/meta_mods/fixtures_checks.aln -- Metadata-suite failure accumulation, result inspection, and byte-string predicates.
+
+(module meta_mods.fixtures_checks
+  (export chk unwrap-str is-err? str-contains?)
+  (import result :as res)
+
+  ;; Appends msg to errs when ok is false.
+  (def chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+    (if ok errs (cons msg errs)))
+
+  ;; Unwraps Result str str or returns empty string on Err.
+  (def unwrap-str ((r (res/Result str str))) -> str
+    (match r ((res/Ok s) s) ((res/Err _) "")))
+
+  ;; True iff Result is Err.
+  (def (is-err? a) ((r (res/Result a str))) -> bool
+    (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+  ;; True iff string hay contains sub-string needle.
+  (def str-contains? ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+)
