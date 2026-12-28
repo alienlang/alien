@@ -1,0 +1,60 @@
+;;; tests/media/jpeg_mutants_test.aln jpeg_mutants_mods.markers -- topic module for jpeg_mutants_test.aln.
+
+(module jpeg_mutants_mods.markers
+  (import media_mutant_helpers :as mh)
+  (import jpeg_mutants_mods.seed :only (be16 byte-str flip-bits rd16 set-byte unhex))
+  (export find-marker find-sof mut-dqt mut-dht mut-sos)
+
+  ;; Finds the byte offset of the first 2-byte marker (0xFF mk) at or after pos, or -1.
+  (def find-marker ((s str) (mk i64) (pos i64)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((fx> (fx+ pos 2) n) -1)
+        ((and (fx= (byte s pos) 255) (fx= (byte s (fx+ pos 1)) mk)) pos)
+        (t (find-marker s mk (fx+ pos 1))))))
+
+  ;; Finds the first SOF0 (0xC0) or SOF2 (0xC2) marker offset in s, or -1.
+  (def find-sof ((s str)) -> i64
+    (let ((p0 (find-marker s 192 2)))
+      (if (fx>= p0 0) p0 (find-marker s 194 2))))
+
+  ;; Mutator 2: corrupts DQT precision, table index, zero entry, or segment length.
+  (def mut-dqt ((s str) (s1 i64) (s2 i64)) -> str
+    (let ((p (find-marker s 219 2)))
+      (if (or (fx< p 0) (fx> (fx+ p 10) (len s)))
+        (flip-bits s 2 2 (len s) s1)
+        (let ((mode (mh/pick s1 4)))
+          (cond
+            ((fx= mode 0) (set-byte s (fx+ p 4) (fxor (fxshl (fx+ 2 (mh/pick s2 4)) 4) (mh/pick s2 4))))
+            ((fx= mode 1) (set-byte s (fx+ p 4) (fx+ 4 (mh/pick s2 12))))
+            ((fx= mode 2) (set-byte s (fx+ p (fx+ 5 (mh/pick s2 5))) 0))
+            (t (cat (sub s 0 (fx+ p 2)) (be16 (fx+ 1 (mh/pick s2 60))) (sub s (fx+ p 4) (len s)))))))))
+
+  ;; Mutator 3: corrupts DHT class, index, oversubscribed counts, or length.
+  (def mut-dht ((s str) (s1 i64) (s2 i64)) -> str
+    (let ((p (find-marker s 196 2)))
+      (if (or (fx< p 0) (fx> (fx+ p 22) (len s)))
+        (flip-bits s 2 2 (len s) s1)
+        (let ((mode (mh/pick s1 4)))
+          (cond
+            ((fx= mode 0) (set-byte s (fx+ p 4) (fxor (fxshl (fx+ 2 (mh/pick s2 4)) 4) 0)))
+            ((fx= mode 1) (set-byte s (fx+ p 4) (fx+ 4 (mh/pick s2 12))))
+            ((fx= mode 2) (set-byte s (fx+ p 5) (fx+ 3 (mh/pick s2 10))))
+            (t (cat (sub s 0 (fx+ p 2)) (be16 (fx+ 2 (mh/pick s2 16))) (sub s (fx+ p 4) (len s)))))))))
+
+  ;; Mutator 4: corrupts SOS spectral/approx parameters or duplicates progressive scans.
+  (def mut-sos ((s str) (s1 i64) (s2 i64)) -> str
+    (let ((p (find-marker s 218 2)))
+      (if (or (fx< p 0) (fx> (fx+ p 10) (len s)))
+        (flip-bits s 2 2 (len s) s1)
+        (let* ((seglen (rd16 s (fx+ p 2)))
+               (end (fx+ (fx+ p 2) seglen))
+               (mode (mh/pick s1 4)))
+          (cond
+            ((or (fx< seglen 6) (fx> end (len s))) (flip-bits s 2 2 (len s) s2))
+            ((fx= mode 0) (set-byte s (fx- end 3) (fx+ 1 (mh/pick s2 64))))
+            ((fx= mode 1) (set-byte s (fx- end 2) (mh/pick s2 80)))
+            ((fx= mode 2) (set-byte s (fx- end 1) (fxor (fxshl (fx+ 1 (mh/pick s2 15)) 4) (mh/pick s2 15))))
+            (t (cat (sub s 0 (fx- (len s) 2)) (sub s p end) (byte-str 0) (unhex "ffd9"))))))))
+
+)

@@ -1,0 +1,71 @@
+;;; tests/stdlib/media/image_scale_test.aln image_scale_mods.sections -- topic module for image_scale_test.aln.
+
+(module image_scale_mods.sections
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import jpeg :as jpeg)
+  (import image_scale_mods.fixtures :only (verify-jpg-fixtures verify-png-fixtures))
+  (import image_scale_mods.png_bombs :only (make-empty-chunk-png make-h2-adam7-png make-png-bomb verify-ma-idat64m))
+  (import image_scale_mods.bench :only (best-bomb-us best-jpg-us best-pipeline-us best-png-us make-multiscan-jpg))
+  (export run-png-section run-jpeg-section run-image-section)
+
+  ;; Runs the PNG section: 23 fixtures, M6 license, 100 MiB bomb, M1 10k-chunk gate, H2 >256 MiB Adam7 gate, and M-A >64 MiB IDAT gate.
+  (def run-png-section ((tmp-dir str)) -> str (!io !fs)
+    (if (not (verify-png-fixtures))
+      "FAIL: vendored PNG fixtures"
+      (let* ((bomb-us (best-bomb-us (make-png-bomb) 5 -1))
+             (ck1k-us (best-png-us (make-empty-chunk-png 1000) 5 -1))
+             (ck10k-us (best-png-us (make-empty-chunk-png 10000) 5 -1))
+             (h2-raw (make-h2-adam7-png))
+             (t0 (sys-time-ns))
+             (h2-res (png/png-decode h2-raw))
+             (h2-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+             (h2-ok (match h2-res
+                      ((res/Err _) nil)
+                      ((res/Ok d)
+                       (let ((im (png/pngdecoded-image d)))
+                         (and (fx= (img/image-width im) 16384)
+                              (fx= (img/image-height im) 4100)
+                              (fx= (img/image-channels im) 4)
+                              (fx= (vec-len (img/image-chunks im)) 5)
+                              (fx= (img/image-sample-at im 0 0 0) 0)
+                              (fx= (img/image-sample-at im 16383 4099 3) 0))))))
+             (ma-ok (if (fx> (len tmp-dir) 0) (verify-ma-idat64m tmp-dir) t)))
+        (cond
+          ((or (fx< bomb-us 0) (fx>= bomb-us 25000))
+           (cat "FAIL: PNG 100 MiB bomb took " (str bomb-us) " us (limit 25000)"))
+          ((or (fx< ck1k-us 0) (fx< ck10k-us 0) (fx>= ck10k-us 100000))
+           (cat "FAIL: M1 10k empty PNG chunks took " (str ck10k-us) " us (limit 100000)"))
+          ((or (not h2-ok) (fx>= h2-ms 30000))
+           (cat "FAIL: H2 >256 MiB Adam7 PNG failed or took " (str h2-ms) " ms (limit 30000)"))
+          ((not ma-ok) "FAIL: M-A >64 MiB single/multi-IDAT PNG decode")
+          (t (cat "PNG_SCALE_OK bomb_us=" (str bomb-us) " ck10k_us=" (str ck10k-us) " h2_ms=" (str h2-ms)))))))
+
+  ;; Runs the JPEG section: 15 fixtures (incl. 256x256 prog 4:2:0), 256x256 throughput gate, and H3 80-scan gate.
+  (def run-jpeg-section () -> str (!io !fs-ro)
+    (if (not (verify-jpg-fixtures))
+      "FAIL: vendored JPEG fixtures"
+      (let* ((jpg256 (read-file "tests/data/image/jpg_scale_256.jpg"))
+             (jpg-us (best-jpg-us jpg256 5 -1))
+             (ms10-us (best-jpg-us (make-multiscan-jpg 10) 3 -1))
+             (ms80-us (best-jpg-us (make-multiscan-jpg 80) 3 -1))
+             (base-us (if (fx< ms10-us 500) 500 ms10-us)))
+        (cond
+          ((or (fx< jpg-us 0) (fx>= jpg-us 100000))
+           (cat "FAIL: 256x256 JPEG decode took " (str jpg-us) " us (limit 100000)"))
+          ((or (fx< ms10-us 0) (fx< ms80-us 0) (fx> ms80-us (fx* base-us 16)) (fx>= ms80-us 250000))
+           (cat "FAIL: H3 80-scan baseline JPEG took " (str ms80-us) " us vs 10-scan " (str ms10-us) " us"))
+          (t (cat "JPEG_SCALE_OK jpg256_us=" (str jpg-us) " ms10_us=" (str ms10-us) " ms80_us=" (str ms80-us)))))))
+
+  ;; Runs the Image section: 256x256 PNG decode + bilinear/area resize + CHW f32 normalize scale gate.
+  (def run-image-section () -> str (!io !fs-ro)
+    (let* ((jpg256 (read-file "tests/data/image/jpg_scale_256.jpg"))
+           (im256 (match (jpeg/jpeg-decode-image jpg256) ((res/Ok im) im) ((res/Err e) (error e))))
+           (png256 (match (png/png-encode im256) ((res/Ok s) s) ((res/Err e) (error e))))
+           (pipe-us (best-pipeline-us png256 5 -1)))
+      (if (or (fx< pipe-us 0) (fx>= pipe-us 250000))
+        (cat "FAIL: 256x256 PNG+resize+norm pipeline took " (str pipe-us) " us (limit 250000)")
+        (cat "IMAGE_SCALE_OK pipe256_us=" (str pipe-us)))))
+
+)

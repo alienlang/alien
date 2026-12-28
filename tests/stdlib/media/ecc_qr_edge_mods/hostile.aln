@@ -1,0 +1,48 @@
+;;; tests/stdlib/media/ecc_qr_edge_test.aln ecc_qr_edge_mods.hostile -- topic module for ecc_qr_edge_test.aln.
+
+(module ecc_qr_edge_mods.hostile
+  (import result :as r)
+  (import reed_solomon :as rs)
+  (import qr.qr_decode :as d)
+  (export next noise damage hostile-rs hostile-qr campaign)
+
+  ;; Deterministic 31-bit PRNG yields identical edge inputs under both optimizers and architectures.
+  (def next ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
+
+  ;; Fills the bounded input with arbitrary bytes or binary modules as requested.
+  (def noise ((x i64) (mask i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i (len out)) out
+      (noise (next x) mask (fx+ i 1) (u8-vec-set out i (fxand x mask)))))
+
+  ;; Flips many modules while retaining the option of a correctly oriented symbol.
+  (def damage ((x i64) (route i32-vec) (left i64) (out !u8-vec)) -> u8-vec
+    (if (fx= left 0) out
+      (let* ((n (len out)) (p (if (fx= (fxand left 3) 0) (fxmod x n)
+                              (i32-vec-ref route (fxmod x (len route))))) (v (u8-vec-ref out p)))
+        (damage (next x) route (fx- left 1) (u8-vec-set out p (fxxor v 1))))))
+
+  ;; Exercises random RS syndromes as well as invalid nsym, dimensions and erasure headers.
+  (def hostile-rs ((codec rs/RsCodec) (empty i64-vec) (i i64) (seed i64)) -> bool
+    (let* ((k (fxand i 3)) (n (case k ((0) (fx+ (fxmod seed 20) 16)) ((1) (fxmod seed 16)) ((2) 32) (else (fx+ 256 (fxmod seed 32)))))
+           (w (bytes-from-tvec (noise seed 255 0 (u8-vec-make n 0)) 0 n)))
+      (r/err-p (rs/rs-decode-with codec w (if (fx= k 2) (i64-vec-make 1 (fx+ n (fxmod seed 10))) empty)))))
+
+  ;; Checks arbitrary binary matrices, malformed dimensions and noisy previously valid symbols.
+  (def hostile-qr ((src str) (route i32-vec) (i i64) (seed i64)) -> bool
+    (let ((k (fxand i 7)))
+      (cond
+        ((fx= k 1) (r/err-p (d/qr-decode-matrix 21 (noise seed 1 0 (u8-vec-make 441 0)))))
+        ((fx= k 3) (r/err-p (d/qr-decode-matrix 21 (noise seed 255 0 (u8-vec-make 441 0)))))
+        ((fx= k 5) (r/err-p (d/qr-decode-matrix (at (vec 0 20 22 181 177 21) (fxmod seed 6)) (u8-vec-make 420 0))))
+        (t (match (d/qr-decode-matrix 21 (damage seed route (fxmod seed 130) (u8-vec-copy-str (u8-vec-make 441 0) 0 src)))
+             ((r/Ok p) (equal p "EDGE/+")) ((r/Err _) t))))))
+
+  ;; Alternates 25,000 randomized inputs in each decoder and stops at the first unexpected result.
+  (def campaign ((codec rs/RsCodec) (empty i64-vec) (src str) (route i32-vec) (i i64) (seed i64)) -> str
+    (cond
+      ((fx= i 50000) "ALL_TESTS_PASSED MALFORMED=50000 RS=25000 QR=25000")
+      ((if (fx= (fxand i 1) 0) (hostile-rs codec empty (fxshr i 1) seed) (hostile-qr src route i seed))
+       (campaign codec empty src route (fx+ i 1) (next seed)))
+      (t (cat "FAIL malformed trial " (str i) " seed=" (str seed)))))
+
+)

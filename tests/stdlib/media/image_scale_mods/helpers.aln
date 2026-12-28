@@ -1,0 +1,39 @@
+;;; tests/stdlib/media/image_scale_test.aln image_scale_mods.helpers -- topic module for image_scale_test.aln.
+
+(module image_scale_mods.helpers
+  (import png_zlib :as pz)
+  (import media_stdlib_helpers :only (push-be32 rep-str))
+  (export zeros hex-val unhex-loop unhex be32-s mk-chunk)
+
+  ;; Builds k zero bytes by doubling.
+  (def zeros ((k i64)) -> str
+    (rep-str (bytes-byte 0) k))
+
+  ;; Value of one lowercase hex digit.
+  (def hex-val ((b i64)) -> i64
+    (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+  ;; Decodes a lowercase hex string into raw bytes.
+  (def unhex-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= (fx+ i 1) n)
+      (strbuf-to-str sb)
+      (unhex-loop h (fx+ i 2) n (strbuf-push-byte! sb (fx+ (fx* 16 (hex-val (byte h i))) (hex-val (byte h (fx+ i 1))))))))
+
+  ;; Convenience hex decoder.
+  (def unhex ((h str)) -> str
+    (unhex-loop h 0 (len h) (strbuf-new (fxshr (len h) 1))))
+
+  ;; Encodes a 4-byte big-endian u32 string.
+  (def be32-s ((v i64)) -> str
+    (strbuf-to-str (push-be32 (strbuf-new 4) v)))
+
+  ;; Builds one valid PNG chunk with CRC-32.
+  (def mk-chunk ((ct str) (pl str)) -> str
+    (let* ((crc (pz/crc32-range (pz/crc32-range 0 ct 0 4) pl 0 (len pl)))
+           ((s0 !strbuf) (strbuf-new (fx+ 12 (len pl))))
+           ((s1 !strbuf) (push-be32 s0 (len pl)))
+           ((s2 !strbuf) (strbuf-push-str! s1 ct))
+           ((s3 !strbuf) (strbuf-push-str! s2 pl)))
+      (strbuf-to-str (push-be32 s3 crc))))
+
+)

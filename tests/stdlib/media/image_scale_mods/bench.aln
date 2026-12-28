@@ -1,0 +1,77 @@
+;;; tests/stdlib/media/image_scale_test.aln image_scale_mods.bench -- topic module for image_scale_test.aln.
+
+(module image_scale_mods.bench
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import jpeg :as jpeg)
+  (import media_stdlib_helpers :only (rep-str))
+  (import image_scale_mods.helpers :only (unhex zeros))
+  (export make-multiscan-jpg best-bomb-us best-png-us best-jpg-us best-pipeline-us)
+
+  ;; Builds a 512x512 4:4-luma baseline JPEG with 1 full Y scan + n small Cb scans (H3 quadratic-cloning regression).
+  (def make-multiscan-jpg ((n-cb i64)) -> str
+    (let* ((dqt (cat (unhex "ffdb004300") (rep-str (bytes-byte 1) 64)))
+           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+           ;; 512x512: comp 1 = 4x4 (64x64=4096 blocks -> 1024 zero bytes), comps 2,3 = 1x1 (16x16=256 blocks -> 64 bytes)
+           (sof (unhex "ffc00011080200020003014400021100031100"))
+           (sos1 (cat (unhex "ffda0008010100003f00") (zeros 1024)))
+           (sos2 (cat (unhex "ffda0008010200003f00") (zeros 64)))
+           (sos3 (cat (unhex "ffda0008010300003f00") (zeros 64))))
+      (cat (unhex "ffd8") dqt dht-dc dht-ac sof sos1 sos3 (rep-str sos2 n-cb) (unhex "ffd9"))))
+
+  ;; Best wall time in microseconds over k runs for PNG bomb rejection (-1 if bomb is not rejected).
+  (def best-bomb-us ((bomb str) (k i64) (best i64)) -> i64 !io
+    (if (fx<= k 0)
+      best
+      (let* ((t0 (sys-time-ns))
+             (r (png/png-decode bomb))
+             (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+        (match r
+          ((res/Ok _) -1)
+          ((res/Err _) (best-bomb-us bomb (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)))))))
+
+  ;; Best wall time in microseconds over k runs for valid PNG decode (-1 on error).
+  (def best-png-us ((raw str) (k i64) (best i64)) -> i64 !io
+    (if (fx<= k 0)
+      best
+      (let* ((t0 (sys-time-ns))
+             (r (png/png-decode raw))
+             (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+        (match r
+          ((res/Err _) -1)
+          ((res/Ok _) (best-png-us raw (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)))))))
+
+  ;; Best wall time in microseconds over k runs for valid JPEG decode (-1 on error).
+  (def best-jpg-us ((raw str) (k i64) (best i64)) -> i64 !io
+    (if (fx<= k 0)
+      best
+      (let* ((t0 (sys-time-ns))
+             (r (jpeg/jpeg-decode raw))
+             (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+        (match r
+          ((res/Err _) -1)
+          ((res/Ok _) (best-jpg-us raw (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)))))))
+
+  ;; Best wall time in microseconds over k runs for 256x256 PNG decode + resize + CHW f32 normalize.
+  (def best-pipeline-us ((png-raw str) (k i64) (best i64)) -> i64 !io
+    (if (fx<= k 0)
+      best
+      (let* ((t0 (sys-time-ns))
+             (ok (match (png/png-decode-image png-raw)
+                   ((res/Err _) nil)
+                   ((res/Ok im)
+                    (match (img/image-resize-bilinear im 128 128)
+                      ((res/Err _) nil)
+                      ((res/Ok r1)
+                       (match (img/image-resize-area im 64 64)
+                         ((res/Err _) nil)
+                         ((res/Ok _)
+                          (match (img/image-to-f32-chw r1 (list 0.485 0.456 0.406) (list 0.229 0.224 0.225))
+                            ((res/Err _) nil)
+                            ((res/Ok fv) (fx= (f32-vec-len fv) 49152))))))))))
+             (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+        (if ok (best-pipeline-us png-raw (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)) -1))))
+
+)

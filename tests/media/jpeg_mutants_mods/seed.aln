@@ -1,0 +1,106 @@
+;;; tests/media/jpeg_mutants_test.aln jpeg_mutants_mods.seed -- topic module for jpeg_mutants_test.aln.
+
+(module jpeg_mutants_mods.seed
+  (import media_mutant_helpers :as mh)
+  (export base-seed mutators unhex rep-s byte-str be16 rd16 set-byte flip-bits min-hdr seed-corpus)
+
+  ;; The frozen W10 seed of the JPEG mutant stream.
+  (def base-seed () -> i64 20261210)
+
+  ;; The number of structure-aware JPEG mutators.
+  (def mutators () -> i64 12)
+
+  ;; Decodes a single hex character nibble (0..15).
+  (def- hex-nib ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx+ 10 (fx- b 97)))
+          (t (fx+ 10 (fx- b 65)))))
+
+  ;; Decodes an even-length hex string into raw bytes.
+  (def- unhex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((v (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))
+        (unhex-go s (fx+ i 2) n (strbuf-push-byte! sb v)))))
+
+  ;; Converts a lowercase hex literal to a raw byte string.
+  (def unhex ((s str)) -> str
+    (unhex-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+  ;; Repeats string s exactly k times via doubling.
+  (def rep-s ((s str) (k i64)) -> str
+    (cond
+      ((fx<= k 0) "")
+      ((fx= (fxand k 1) 1) (cat s (rep-s s (fx- k 1))))
+      (t (let ((h (rep-s s (fxshr k 1)))) (cat h h)))))
+
+  ;; A one-byte string.
+  (def byte-str ((b i64)) -> str
+    (bytes-byte (fxand b 255)))
+
+  ;; A 2-byte big-endian string.
+  (def be16 ((v i64)) -> str
+    (cat (byte-str (fxshr v 8)) (byte-str v)))
+
+  ;; Reads a big-endian u16 at i.
+  (def rd16 ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+
+  ;; Replaces byte i of s with b.
+  (def set-byte ((s str) (i i64) (b i64)) -> str
+    (cat (sub s 0 i) (byte-str b) (sub s (fx+ i 1) (len s))))
+
+  ;; Flips n random bits of s at offsets in [lo, hi).
+  (def flip-bits ((s str) (n i64) (lo i64) (hi i64) (st i64)) -> str
+    (if (or (fx<= n 0) (fx>= lo hi))
+      s
+      (let* ((s1 (mh/lcg st)) (s2 (mh/lcg s1)) (i (fx+ lo (mh/pick s1 (fx- hi lo)))))
+        (flip-bits (set-byte s i (fxxor (byte s i) (fxshl 1 (mh/pick s2 8)))) (fx- n 1) lo hi s2))))
+
+  ;; Minimal DQT + trivial DC(0)/AC(EOB) DHT prefix for embedded seed JPEGs.
+  (def min-hdr ((qval i64)) -> str
+    (cat (unhex "ffd8")
+         (cat (unhex "ffdb004300") (rep-s (byte-str qval) 64))
+         (unhex "ffc40014000100000000000000000000000000000000")
+         (unhex "ffc40014100100000000000000000000000000000000")))
+
+  ;; Builds the 10-vector embedded seed corpus covering baseline, progressive, 4:2:0, 4:4:4, DRI/RST, CMYK, YCCK, ZRL, EXIF.
+  (def seed-corpus () -> (vec str)
+    (let* ((dqt1 (cat (unhex "ffdb004300") (rep-s (byte-str 1) 64)))
+           (dc0 (unhex "ffc40014000100000000000000000000000000000000"))
+           (dc5 (unhex "ffc4001500010100000000000000000000000000000005"))
+           (ac0 (unhex "ffc40014100100000000000000000000000000000000"))
+           (ac-zrl (unhex "ffc400161001010100000000000000000000000000f0e1f1"))
+           ;; 0: 8x8 baseline Gray8
+           (s0 (cat (min-hdr 1) (unhex "ffc0000b080008000801011100ffda0008010100003f0000ffd9")))
+           ;; 1: 16x16 baseline RGB 4:2:0 with JFIF APP0
+           (s1 (cat (unhex "ffd8ffe000104a46494600010100000100010000") dqt1 dc0 ac0
+                    (unhex "ffc00011080010001003012200021100031100ffda000c03010002000300003f000000ffd9")))
+           ;; 2: 8x8 baseline RGB 4:4:4
+           (s2 (cat (min-hdr 4) (unhex "ffc00011080008000803011100021100031100ffda000c03010002000300003f0000ffd9")))
+           ;; 3: 16x16 baseline Gray8 with DRI=1 and RST0..RST2
+           (s3 (cat (min-hdr 1) (unhex "ffc0000b080010001001011100ffdd00040001ffda0008010100003f00")
+                    (unhex "00ffd000ffd100ffd200ffd9")))
+           ;; 4: 8x8 progressive Gray8 (DC + AC scans)
+           (s4 (cat (min-hdr 2) (unhex "ffc2000b080008000801011100")
+                    (unhex "ffda00080101000000007fffda0008010100013f007fffd9")))
+           ;; 5: 16x16 progressive RGB 4:2:0 (DC al=1 + DC refine ah=1 al=0 + AC scan)
+           (s5 (cat (min-hdr 2) (unhex "ffc20011080010001003012200021100031100")
+                    (unhex "ffda000c0301000200030000000100ffda000c0301000200030000001000")
+                    (unhex "ffda0008010100013f0000ffd9")))
+           ;; 6: 8x8 4-component CMYK (Adobe APP14 transform=0)
+           (s6 (cat (unhex "ffd8ffee000e41646f626500640000000000") dqt1 dc5 ac0
+                    (unhex "ffc00014080008000804011100021100031100041100ffda000e040100020003000400003f00a8b294a4ffd9")))
+           ;; 7: 8x8 4-component YCCK (Adobe APP14 transform=2)
+           (s7 (cat (unhex "ffd8ffee000e41646f626500640000000002") dqt1 dc5 ac0
+                    (unhex "ffc00014080008000804011100021100031100041100ffda000e040100020003000400003f00a8b294a4ffd9")))
+           ;; 8: 8x8 baseline Gray8 with legal k=48 ZRL boundary
+           (s8 (cat (unhex "ffd8") dqt1 dc0 ac-zrl
+                    (unhex "ffc0000b080008000801011100ffda0008010100003f0051ffd9")))
+           ;; 9: 16x8 baseline Gray8 with EXIF APP1 orientation=6
+           (s9 (cat (min-hdr 1)
+                    (unhex "ffe1002245786966000049492a0008000000010012010300010000000600000000000000")
+                    (unhex "ffc0000b080008001001011100ffda0008010100003f0000ffd9"))))
+      (vec s0 s1 s2 s3 s4 s5 s6 s7 s8 s9)))
+
+)

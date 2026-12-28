@@ -1,0 +1,65 @@
+;;; tests/media/jpeg_mutants_test.aln jpeg_mutants_mods.mutators_a -- topic module for jpeg_mutants_test.aln.
+
+(module jpeg_mutants_mods.mutators_a
+  (import media_mutant_helpers :as mh)
+  (import jpeg_mutants_mods.seed :only (be16 byte-str flip-bits rd16 set-byte unhex))
+  (import jpeg_mutants_mods.markers :only (find-marker find-sof))
+  (export mut-dri-rst mut-ff-stuff mut-oom-dims mut-cmyk-comp)
+
+  ;; Mutator 5: injects or corrupts DRI and RST markers.
+  (def mut-dri-rst ((s str) (s1 i64) (s2 i64)) -> str
+    (let ((p (find-marker s 218 2))
+          (mode (mh/pick s1 4)))
+      (cond
+        ((fx< p 2) (flip-bits s 2 2 (len s) s2))
+        ((fx= mode 0) (cat (sub s 0 p) (unhex "ffdd0005000100") (sub s p (len s))))
+        ((fx= mode 1) (cat (sub s 0 p) (unhex "ffdd00040001") (sub s p (len s))))
+        ((fx= mode 2) (cat (sub s 0 (fx- (len s) 2)) (unhex "ffd500ffd9")))
+        (t (let ((rp (find-marker s 208 p)))
+             (if (fx>= rp 0) (set-byte s (fx+ rp 1) (fx+ 209 (mh/pick s2 7)))
+               (cat (sub s 0 p) (unhex "ffdd00040001") (sub s p (len s)))))))))
+
+  ;; Mutator 6: corrupts 0xFF byte stuffing inside entropy-coded scan data.
+  (def mut-ff-stuff ((s str) (s1 i64) (s2 i64)) -> str
+    (let ((p (find-marker s 218 2)))
+      (if (or (fx< p 0) (fx> (fx+ p 10) (len s)))
+        (flip-bits s 2 2 (len s) s1)
+        (let* ((seglen (rd16 s (fx+ p 2)))
+               (ent (fx+ (fx+ p 2) seglen))
+               (mode (mh/pick s1 3)))
+          (cond
+            ((fx>= ent (fx- (len s) 2)) (flip-bits s 1 2 (len s) s2))
+            ((fx= mode 0) (cat (sub s 0 ent) (unhex "ff01") (sub s ent (len s))))
+            ((fx= mode 1) (cat (sub s 0 ent) (unhex "ff00ff") (byte-str (fx+ 1 (mh/pick s2 200))) (sub s ent (len s))))
+            (t (cat (sub s 0 ent) (byte-str 255) (sub s ent (len s)))))))))
+
+  ;; Mutator 7: 65535x65535 OOM bomb and extreme SOF dimension rewrites.
+  (def mut-oom-dims ((s str) (s1 i64) (s2 i64)) -> str
+    (let ((p (find-sof s)))
+      (if (or (fx< p 0) (fx> (fx+ p 10) (len s)))
+        (flip-bits s 2 2 (len s) s1)
+        (let ((mode (mh/pick s1 4)))
+          (cond
+            ((fx= mode 0) (cat (sub s 0 (fx+ p 5)) (unhex "ffffffff") (sub s (fx+ p 9) (len s))))
+            ((fx= mode 1) (cat (sub s 0 (fx+ p 5)) (be16 16385) (be16 16384) (sub s (fx+ p 9) (len s))))
+            ((fx= mode 2) (cat (sub s 0 (fx+ p 5)) (unhex "00000010") (sub s (fx+ p 9) (len s))))
+            (t (cat (sub s 0 (fx+ p 5)) (be16 (fx+ 16385 (mh/pick s2 40000))) (be16 (fx+ 16385 (mh/pick (mh/lcg s2) 40000)))
+                    (sub s (fx+ p 9) (len s)))))))))
+
+  ;; Mutator 8: CMYK/YCCK, APP14 transform, and SOF component count / ID mismatches.
+  (def mut-cmyk-comp ((s str) (s1 i64) (s2 i64)) -> str
+    (let ((p (find-sof s))
+          (ap (find-marker s 238 2))
+          (mode (mh/pick s1 4)))
+      (cond
+        ((and (fx= mode 0) (fx>= ap 0) (fx<= (fx+ ap 16) (len s)))
+         (set-byte s (fx+ ap 15) (mh/pick s2 5)))
+        ((or (fx< p 0) (fx> (fx+ p 13) (len s))) (flip-bits s 2 2 (len s) s2))
+        ((fx= mode 1) (set-byte s (fx+ p 9) (nth (mh/pick s2 4) (list 0 2 5 6))))
+        ((fx= mode 2) (set-byte s (fx+ p 10) (fxxor (byte s (fx+ p 10)) (fx+ 1 (mh/pick s2 15)))))
+        (t (let ((nf (byte s (fx+ p 9))))
+             (if (and (fx>= nf 2) (fx<= (fx+ p 16) (len s)))
+               (set-byte s (fx+ p 13) (byte s (fx+ p 10)))
+               (cat (sub s 0 2) (unhex "ffee000e41646f6265006400000000") (byte-str (mh/pick s2 4)) (sub s 2 (len s)))))))))
+
+)
