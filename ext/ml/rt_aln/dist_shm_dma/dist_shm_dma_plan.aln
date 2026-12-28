@@ -1,0 +1,369 @@
+;;; Pure planning math for ext/ml/rt_dist_shm_dma.h: SHM segment sizes, control-page and lane offsets,
+;;; NUMA ranges, AllGather/ReduceScatter/AllReduce chunk plans, context-parallel strides, capture routes.
+;;;
+;;; Scope: this module only computes numbers. It opens no segment, makes no driver call and runs no
+;;; collective. The AG, RS, AR, CP and capture executors, their driver-call programs, the verb parser and the
+;;; capture setup probes stay in the C header until follow-up changes port them. Nothing imports this yet.
+;;;
+;;; Integers are exact. A value C keeps in a 64-bit register may arrive signed or unsigned, and `u64` gives
+;;; the unsigned reading wherever the C code compares unsigned. A value from 2^63 up is negative to C where it takes
+;;; an int64_t, so it is refused or read that way. Offsets stay exact and agree with the C size_t modulo 2^64 for
+;;; ranks and slots that fit the packed C arguments, some of which hold only 8 or 16 bits.
+(module dist_shm_dma_plan
+  (export u64-end i64-end u64 word? span? count?
+    max-w ag-depth ag-chunk rs-depth rs-chunk rs-max-jobs cp-max-jobs ctl-bytes rec-bytes
+    cap-depth cap-chunk cap-ctl-bytes zc-max-ctas zc-max dt-f32 dt-f16 dt-bf16 width
+    ctl-off cap-ctl-off ag-slot-off rs-base rs-slot-off rs-result-off ar-result-off total-bytes
+    cp-kv-off cp-dkv-off cp-result-off cap-slot-off cap-zc-base cap-zc-off cap-total-bytes
+    LanePlan laneplan-uploads laneplan-shm laneplan-tensor laneplan-ctl laneplan-result lane-plan
+    main-ranges cp-ranges cap-ranges ar-shard WorkerSpan workerspan-count workerspan-srcs workerspan-dst worker-span
+    validate-ag-rs validate-ar-slice ar-chunk ReduceReq make-ReduceReq ReduceArgs reduceargs-status
+    reduceargs-off reduceargs-numel reduceargs-chunk reduceargs-elem reduceargs-full reduce-args
+    RsPlan rsplan-nch rsplan-bytes rsplan-byte-off rsplan-use-dma rsplan-tmo rsplan-go-up rsplan-up
+    rsplan-go-dn rsplan-dn rs-plan RsStep rsstep-g rsstep-slot rsstep-off rsstep-clen rsstep-elems rsstep-wait-all
+    rs-step AgChunk agchunk-g agchunk-slot agchunk-off agchunk-clen agchunk-prev agchunk-has-prev agchunk-nch
+    ag-chunk-plan CpStrides cpstrides-kv cpstrides-dkv cpstrides-total cp-strides cp-direction
+    tmo-ms tmo-ns row-blocks cap-chunk-bytes cap-zc-nctas CapQuery make-CapQuery cap-route
+    CapPasses cappasses-count cappasses-zero-copy cappasses-mode cappasses-bytes cappasses-mid cappasses-scatter
+    cap-passes RmsQuery make-RmsQuery cap-rmsnorm-ok?)
+
+  ;; Exclusive end of the unsigned 64-bit address space.
+  (def u64-end () -> int 18446744073709551616)
+  ;; Exclusive end of the non-negative int64_t range.
+  (def i64-end () -> int 9223372036854775808)
+  ;; True for any 64-bit register value in either the signed or the unsigned encoding.
+  (def word? ((x any)) -> bool (and (integerp x) (>= x (- 0 (i64-end))) (< x (u64-end))))
+  ;; Unsigned reading of a 64-bit register, so tagged and negative encodings of one address agree. A wider
+  ;; value is an error, because wrapping it would plan for a different size.
+  (def u64 ((x int)) -> int
+    (if (word? x) (mod x (u64-end)) (error "dist_shm_dma: value needs more than 64 bits")))
+  ;; Signed reading of a 64-bit register, for values C compares as an int64_t.
+  (def- signed ((x int)) -> int (let ((v (u64 x))) (if (< v (i64-end)) v (- v (u64-end)))))
+  ;; True when n > 0 bytes at p end at or before 2^64. A null p is the caller's check.
+  (def span? ((p any) (n any)) -> bool
+    (and (word? p) (integerp n) (> n 0) (<= (+ (u64 p) n) (u64-end))))
+  ;; Smaller of two exact sizes.
+  (def- smaller ((a int) (b int)) -> int (if (< a b) a b))
+  ;; Round up to a positive multiple of step.
+  (def- align-up ((x int) (step int)) -> int (* step (/ (+ x (- step 1)) step)))
+  ;; True when 0 <= x < 2^63, the range C accepts for a count, size or generation.
+  (def count? ((x int)) -> bool (and (>= x 0) (< x (i64-end))))
+
+  ;; World-size limit of every SHM channel.
+  (def max-w () -> int 8)
+  ;; AllGather ring depth.
+  (def ag-depth () -> int 4)
+  ;; AllGather chunk, 4 MiB.
+  (def ag-chunk () -> int 4194304)
+  ;; ReduceScatter and AllReduce ring depth.
+  (def rs-depth () -> int 8)
+  ;; ReduceScatter and AllReduce slot, 1 MiB.
+  (def rs-chunk () -> int 1048576)
+  ;; Queue capacity of the reduction worker.
+  (def rs-max-jobs () -> int 512)
+  ;; Queue capacity of the dKV worker.
+  (def cp-max-jobs () -> int 32)
+  ;; Bytes of the main control page.
+  (def ctl-bytes () -> int 8192)
+  ;; Bytes of one setup or capture record.
+  (def rec-bytes () -> int 256)
+  ;; Capture ring depth.
+  (def cap-depth () -> int 4)
+  ;; Capture slot, 2 MiB.
+  (def cap-chunk () -> int 2097152)
+  ;; Bytes of the capture control page.
+  (def cap-ctl-bytes () -> int 40960)
+  ;; Most zero-copy CTAs a group may agree on.
+  (def zc-max-ctas () -> int 32)
+  ;; Zero-copy lane slot, 1 MiB.
+  (def zc-max () -> int 1048576)
+  ;; RtDtype code of FP32.
+  (def dt-f32 () -> int 0)
+  ;; RtDtype code of FP16.
+  (def dt-f16 () -> int 7)
+  ;; RtDtype code of BF16.
+  (def dt-bf16 () -> int 8)
+  ;; Element bytes: both half formats take 2, FP32 takes 4 and 0 means unsupported.
+  (def width ((dt int)) -> int (case dt (0 4) ((7 8) 2) (else 0)))
+
+  ;; The channels carry only FP32 and BF16, so FP16 always takes the NCCL path.
+  (def- wire-dt? ((dt int)) -> bool (or (= dt (dt-f32)) (= dt (dt-bf16))))
+
+  ;; Byte offset of a RtDmaCtl field, or -1. Each field holds one u64 per rank, and the KV fields two rows.
+  (def ctl-off ((field sym)) -> int
+    (case field
+      (ag-up 0) (ag-dn 64) (rs-up 128) (rs-red 192) (rs-dn 256) (rs-go-up 320) (rs-go-dn 384)
+      (cp-kv-up 448) (cp-kv-dn 576) (cp-dkv-up 704) (cp-dkv-dn 832) (cp-dkv-rdy 960) (cp-dkv-get-dn 1024)
+      (else -1)))
+  ;; Byte offset of a RtDmaCapCtl field, or -1. Its counters take one cache line per rank.
+  (def cap-ctl-off ((field sym)) -> int
+    (case field (up 0) (dn 2048) (abort-flag 4096) (zc-up 4160) (zc-rank-dn 20544) (else -1)))
+
+  ;; AllGather slot: four 4 MiB slots per rank after the control page.
+  (def ag-slot-off ((rank int) (slot int)) -> int (+ 8192 (* (+ (* rank 4) slot) 4194304)))
+  ;; Start of the W x W upload matrix.
+  (def rs-base ((w int)) -> int (+ 8192 (* w 16777216)))
+  ;; Upload slot from src for owner. Every matrix cell holds eight 1 MiB slots, so neighbours never overlap.
+  (def rs-slot-off ((w int) (owner int) (src int) (slot int)) -> int
+    (+ (rs-base w) (* (+ (* (+ (* owner w) src) 8) slot) 1048576)))
+  ;; ReduceScatter result slot: eight private 1 MiB slots per rank after the matrix.
+  (def rs-result-off ((w int) (rank int) (slot int)) -> int
+    (+ (rs-base w) (* (+ (* (+ (* w w) rank) 8) slot) 1048576)))
+  ;; AllReduce result slot: one shared ring after the per-rank results.
+  (def ar-result-off ((w int) (slot int)) -> int (rs-result-off w w slot))
+  ;; Whole main segment.
+  (def total-bytes ((w int)) -> int (rs-result-off w (+ w 1) 0))
+  ;; Context-parallel KV slot written by src, two per rank.
+  (def cp-kv-off ((kv int) (src int) (slot int)) -> int (* (+ (* src 2) slot) kv))
+  ;; Context-parallel dKV slot read by dst, two per rank after all KV slots.
+  (def cp-dkv-off ((w int) (kv int) (dkv int) (dst int) (slot int)) -> int
+    (+ (* w 2 kv) (* (+ (* dst 2) slot) dkv)))
+  ;; Context-parallel accumulated dKV of rank after all dKV slots.
+  (def cp-result-off ((w int) (kv int) (dkv int) (rank int)) -> int
+    (+ (* w 2 kv) (* w 2 dkv) (* rank dkv)))
+  ;; Capture slot: four 2 MiB slots per rank after the capture control page.
+  (def cap-slot-off ((rank int) (slot int)) -> int (+ 40960 (* (+ (* rank 4) slot) 2097152)))
+  ;; Start of the zero-copy lanes.
+  (def cap-zc-base ((w int)) -> int (cap-slot-off w 0))
+  ;; Zero-copy lane slot: two 1 MiB slots per rank.
+  (def cap-zc-off ((w int) (rank int) (slot int)) -> int
+    (+ (cap-zc-base w) (* (+ (* rank 2) slot) 1048576)))
+  ;; Whole capture segment.
+  (def cap-total-bytes ((w int)) -> int (cap-zc-off w w 0))
+
+  ;; Addresses fixed for one collective. uploads is -1 for a bad request, 0 for the NCCL path, else the lane
+  ;; count. shm, tensor and ctl hold slot-0 segment, tensor and counter-row offsets of each lane.
+  (struct LanePlan (uploads int) (shm (vec int)) (tensor (vec int)) (ctl (vec int)) (result int))
+  ;; Peer of AllGather lane i: self first, then the other ranks in ascending order.
+  (def- ag-lane-peer ((rank int) (i int)) -> int
+    (cond ((= i 0) rank) ((<= i rank) (- i 1)) (t i)))
+  ;; Fill the lanes of one eligible request in lane order.
+  (def- lane-rows ((mode int) (w int) (rank int) (bytes int) (i int) (n int)
+                   (shm (vec int)) (tensor (vec int)) (ctl (vec int))) -> LanePlan
+    (if (= i n)
+      (make-LanePlan n shm tensor ctl (if (= mode 2) (ar-result-off w 0) (rs-result-off w rank 0)))
+      (let ((q (cond ((= mode 0) (ag-lane-peer rank i)) ((= mode 2) rank) (t i))))
+        (lane-rows mode w rank bytes (+ i 1) n
+          (vec-push shm (if (= mode 0) (ag-slot-off q 0) (rs-slot-off w q rank 0)))
+          (vec-push tensor (if (= mode 2) 0 (* q bytes)))
+          (vec-push ctl (* q 8))))))
+  ;; Lanes for AllGather (mode 0), ReduceScatter (1, one upload per owner) or AllReduce (2, self only).
+  (def lane-plan ((mode int) (w int) (rank int) (bytes int)) -> LanePlan
+    (cond
+      ((or (< w 1) (> w 256) (< rank 0) (>= rank w) (< mode 0) (> mode 2) (< bytes 0) (not (count? (* bytes w))))
+       (make-LanePlan -1 (vec) (vec) (vec) 0))
+      ((or (< w 2) (> w 8) (= bytes 0) (not (= (mod bytes 16) 0)))
+       (make-LanePlan 0 (vec) (vec) (vec) 0))
+      (t (lane-rows mode w rank bytes 0 (if (= mode 2) 1 w) (vec) (vec) (vec)))))
+
+  ;; Append the eight page-aligned shares of the AllReduce result ring that rank first-touches.
+  (def- ring-shares ((w int) (lo int) (size int) (slot int) (acc (vec (pair int int)))) -> (vec (pair int int))
+    (if (= slot 8) acc
+      (ring-shares w lo size (+ slot 1) (vec-push acc (cons (+ lo (ar-result-off w slot)) size)))))
+  ;; NUMA first-touch (offset . bytes) ranges of rank in the main segment, or nil for a bad rank. The last rank
+  ;; takes the page remainder.
+  (def main-ranges ((w int) (rank int)) -> (? (vec (pair int int)))
+    (if (or (< w 2) (> w 8) (< rank 0) (>= rank w)) nil
+      (let* ((share (* 4096 (/ 256 w))) (lo (* rank share)))
+        (ring-shares w lo (if (= (+ rank 1) w) (- 1048576 lo) share) 0
+          (vec (cons (ag-slot-off rank 0) 16777216) (cons (rs-slot-off w rank 0 0) (* w 8388608))
+            (cons (rs-result-off w rank 0) 8388608))))))
+  ;; NUMA first-touch ranges of rank in the context-parallel segment: KV, dKV and result.
+  (def cp-ranges ((w int) (kv int) (dkv int) (rank int)) -> (vec (pair int int))
+    (vec (cons (cp-kv-off kv rank 0) (* 2 kv)) (cons (cp-dkv-off w kv dkv rank 0) (* 2 dkv))
+      (cons (cp-result-off w kv dkv rank) dkv)))
+  ;; NUMA first-touch ranges of rank in the capture segment: chunk slots and zero-copy lanes.
+  (def cap-ranges ((w int) (rank int)) -> (vec (pair int int))
+    (vec (cons (cap-slot-off rank 0) 8388608) (cons (cap-zc-off w rank 0) 2097152)))
+
+  ;; Byte range (begin . end) of an n-byte AllReduce chunk that rank reduces. Shards align to 64 bytes when
+  ;; every rank gets a line, else to 16, and the last rank takes the tail. Both spellings of n agree. A rank outside a
+  ;; world of 1 to 8 is an error.
+  (def ar-shard ((n int) (rank int) (w int)) -> (pair int int)
+    (let* ((size (if (or (< w 1) (> w 8) (< rank 0) (>= rank w)) (error "dist_shm_dma: AR shard rank out of range")
+                   (u64 n)))
+           (unit (if (>= size (* w 64)) 64 16)) (units (/ size unit)))
+      (cons (* unit (/ (* units rank) w))
+        (if (= (+ rank 1) w) size (* unit (/ (* units (+ rank 1)) w))))))
+  ;; Segment offsets one worker chunk reads and writes. count is in elements and may be 0 for a short chunk.
+  (struct WorkerSpan (count int) (srcs (vec int)) (dst int))
+  ;; Sources in rank order: AllReduce reads the diagonal uploads, ReduceScatter the owner's row.
+  (def- worker-srcs ((mode int) (w int) (rank int) (slot int) (lo int) (i int) (acc (vec int))) -> (vec int)
+    (if (= i w) acc
+      (worker-srcs mode w rank slot lo (+ i 1)
+        (vec-push acc (+ lo (rs-slot-off w (if (= mode 0) rank i) i slot))))))
+  ;; Plan the reduction of one chunk by rank, or nil on a bad request. mode is 0 = RS mean, 1 = AR sum, 2 = AR mean.
+  (def worker-span ((mode int) (w int) (rank int) (slot int) (bytes int) (half bool)) -> (? WorkerSpan)
+    (if (or (< w 2) (> w 8) (< rank 0) (>= rank w) (< mode 0) (> mode 2) (< slot 0) (> slot 7)
+            (< bytes 0) (> bytes 1048576)) nil
+      (let* ((shard (if (= mode 0) (cons 0 bytes) (ar-shard bytes rank w))) (lo (car shard))
+             (dst (+ lo (if (= mode 0) (rs-result-off w rank slot) (ar-result-off w slot)))))
+        (make-WorkerSpan (/ (- (cdr shard) lo) (if half 2 4)) (worker-srcs mode w rank slot lo 0 (vec)) dst))))
+
+  ;; AllGather (kind 0) needs out = in * W, ReduceScatter out = in / W exactly. 0 is valid, -1 a shape error and
+  ;; -2 an aliased ReduceScatter.
+  (def validate-ag-rs ((kind int) (w int) (in-n int) (out-n int) (alias bool)) -> int
+    (cond ((or (<= w 0) (not (count? w)) (not (count? in-n)) (not (count? out-n))) -1)
+      ((= kind 0) (if (and (count? (* in-n w)) (= out-n (* in-n w))) 0 -1))
+      ((not (= in-n (* out-n w))) -1)
+      (alias -2)
+      (t 0)))
+  ;; An AllReduce slice must fit in both tensors. 0 is valid, -1 a whole-tensor mismatch, -2 out of bounds. A size
+  ;; wider than 64 bits never matches.
+  (def validate-ar-slice ((in-n int) (out-n int) (slice bool) (off int) (n int)) -> int
+    (cond ((not slice) (if (and (word? in-n) (word? out-n) (= (u64 in-n) (u64 out-n))) 0 -1))
+      ((or (not (count? in-n)) (not (count? out-n)) (< off 0) (< n 0) (> off in-n) (> n (- in-n off))
+           (> off out-n) (> n (- out-n off))) -2)
+      (t 0)))
+  ;; AllReduce chunk size for a slice of that many bytes.
+  (def ar-chunk ((bytes int)) -> int
+    (let ((b (u64 bytes)))
+      (cond ((<= b 524288) 131072) ((<= b 4194304) 262144) ((<= b 16777216) 524288) (t 1048576))))
+
+  ;; One ReduceScatter (ar nil) or AllReduce call in elements. off and numel matter only for a slice.
+  (struct ReduceReq (w int) (rank int) (dt int) (ar bool) (slice bool) (in-n int) (out-n int)
+    (off int) (numel int) (alias bool))
+  ;; Checked shape: status 0 or a negative reject code, element range, chunk bytes, element bytes, whole tensor.
+  (struct ReduceArgs (status int) (off int) (numel int) (chunk int) (elem int) (full bool))
+  ;; A rejected request carries no usable range.
+  (def- reject-args ((status int)) -> ReduceArgs (make-ReduceArgs status 0 0 0 0 nil))
+  ;; Check a reduction request: -1 shape, -2 alias or slice bounds, -3 malformed or past int64 bytes.
+  (def reduce-args ((r ReduceReq)) -> ReduceArgs
+    (let* ((w (reducereq-w r)) (rank (reducereq-rank r)) (ni (reducereq-in-n r)) (no (reducereq-out-n r))
+           (ar (reducereq-ar r)) (slice (and ar (reducereq-slice r))) (es (width (reducereq-dt r)))
+           (off (if slice (reducereq-off r) 0)) (n (cond (slice (reducereq-numel r)) (ar ni) (t no))))
+      (if (or (not (wire-dt? (reducereq-dt r))) (< w 1) (> w 256) (< rank 0) (>= rank w)
+              (not (count? ni)) (not (count? no)))
+        (reject-args -3)
+        (let ((status (if ar (validate-ar-slice ni no slice off n) (validate-ag-rs 1 w ni no (reducereq-alias r)))))
+          (cond ((not (= status 0)) (reject-args status))
+            ((not (count? (* (+ off n) es))) (reject-args -3))
+            (t (make-ReduceArgs 0 off n (if ar (ar-chunk (* n es)) 1048576) es
+                 (and ar (= off 0) (= n ni) (= ni no)))))))))
+
+  ;; ReduceScatter or AllReduce stream plan. The last four fields are control-page offsets of this rank, 0 when
+  ;; the world is too wide for a channel.
+  (struct RsPlan (nch int) (bytes int) (byte-off int) (use-dma bool) (tmo int)
+    (go-up int) (up int) (go-dn int) (dn int))
+  ;; Plan the chunks of a checked range, or nil on a bad request, such as a byte size past int64 or a timeout wider
+  ;; than 64 bits. use-dma nil keeps the NCCL path: worlds outside 2..8, partial 16-byte vectors, empty ranges and
+  ;; AllReduce below 256 KiB.
+  (def rs-plan ((ar bool) (w int) (rank int) (es int) (off int) (n int) (chunk int) (pg-tmo int)) -> (? RsPlan)
+    (let ((boff (* off es)) (bytes (* n es)))
+      (if (or (< w 1) (> w 256) (< rank 0) (>= rank w) (not (or (= es 2) (= es 4))) (< off 0) (< n 0)
+              (<= chunk 0) (not (count? boff)) (not (count? (+ bytes chunk))) (not (word? pg-tmo))) nil
+        (let ((row (if (< rank 8) (* rank 8) nil)))
+          (make-RsPlan (/ (+ bytes (- chunk 1)) chunk) bytes boff
+            (and (>= w 2) (<= w 8) (>= bytes (if ar 262144 1)) (= (mod bytes 16) 0)) (tmo-ms pg-tmo)
+            (if row (+ 320 row) 0) (if row (+ 128 row) 0) (if row (+ 384 row) 0) (if row (+ 256 row) 0))))))
+  ;; One RS or AR chunk: generation, ring slot, byte offset, bytes, elements and whether reuse needs every reader.
+  (struct RsStep (g int) (slot int) (off int) (clen int) (elems int) (wait-all bool))
+  ;; Plan chunk k of a job whose first generation is g0, or nil past the end or on a bad request. Sizes and
+  ;; generations stop below 2^63, as in C.
+  (def rs-step ((g0 int) (k int) (bytes int) (chunk int) (w int) (rank int) (mode int) (half bool)) -> (? RsStep)
+    (let ((off (* k chunk)) (g (+ g0 k)))
+      (if (or (< w 2) (> w 8) (< rank 0) (>= rank w) (< mode 0) (> mode 2) (< g0 1) (< k 0) (<= bytes 0)
+              (<= chunk 0) (not (count? bytes)) (not (count? chunk)) (>= off bytes) (not (count? g))) nil
+        (let ((clen (smaller chunk (- bytes off))))
+          (make-RsStep g (mod (- g 1) 8) off clen (/ clen (if half 2 4)) (> mode 0))))))
+  ;; One AllGather chunk. prev is the generation whose readers must finish first, valid when has-prev.
+  (struct AgChunk (g int) (slot int) (off int) (clen int) (prev int) (has-prev bool) (nch int))
+  ;; Plan AllGather chunk k after generation g0, or nil past the end or on a bad request.
+  (def ag-chunk-plan ((g0 int) (k int) (bytes int) (rank int) (w int)) -> (? AgChunk)
+    (let ((nch (/ (+ bytes 4194303) 4194304)) (g (+ g0 k 1)) (off (* k 4194304)))
+      (if (or (< w 2) (> w 8) (< rank 0) (>= rank w) (<= bytes 0) (< k 0) (< g0 0)
+              (not (count? (+ bytes 4194303))) (>= k nch) (not (count? g))) nil
+        (make-AgChunk g (mod (- g 1) 4) off (smaller 4194304 (- bytes off))
+          (if (> g 4) (- g 4) 0) (> g 4) nch))))
+
+  ;; Context-parallel strides, 4 KiB aligned and never 0, and the segment size.
+  (struct CpStrides (kv int) (dkv int) (total int))
+  ;; Size the context-parallel segment, or nil for a bad world or more than 64 GiB. The sizes are never reduced
+  ;; to 64 bits. A negative one is the signed spelling of at least 2^63 bytes, so it is too large as well.
+  (def cp-strides ((w int) (kv-bytes int) (dkv-bytes int)) -> (? CpStrides)
+    (let* ((kv (align-up (if (= kv-bytes 0) 1 kv-bytes) 4096))
+           (dkv (align-up (if (= dkv-bytes 0) 1 dkv-bytes) 4096))
+           (total (+ (* w 2 kv) (* w 3 dkv))))
+      (if (or (< w 2) (> w 8) (< kv-bytes 0) (< dkv-bytes 0) (> total 68719476736)) nil
+        (make-CpStrides kv dkv total))))
+  ;; Direction bits of a context-parallel transfer: 1 valid, 2 dKV, 4 upload. 0 rejects a KV slot other than
+  ;; 0 or 1, a count outside 1..4 and a dKV count other than 2 or 4.
+  (def cp-direction ((op int) (slot int) (n int)) -> int
+    (cond ((or (< n 1) (> n 4)) 0)
+      ((or (= op 0) (= op 1)) (cond ((or (< slot 0) (> slot 1)) 0) ((= op 0) 5) (t 1)))
+      ((= (mod n 2) 1) 0)
+      (t (case op (3 7) (4 3) (else 0)))))
+
+  ;; Group timeout in milliseconds, 60 s when unset or negative as an int64_t.
+  (def tmo-ms ((ms int)) -> int (let ((m (signed ms))) (if (> m 0) m 60000)))
+  ;; GPU watchdog nanoseconds: 60 s when unset and at most 30 days.
+  (def tmo-ns ((ms int)) -> int (* 1000000 (smaller 2592000000 (tmo-ms ms))))
+  ;; Thread blocks of the fallback RMSNorm: one per row, 1 to 108.
+  (def row-blocks ((rows int)) -> int
+    (let ((n (u64 rows))) (cond ((> n 108) 108) ((= n 0) 1) (t n))))
+  ;; Capture chunk bytes for a transfer: the configured size or a size-based default, aligned, at most limit.
+  ;; Aligning the largest sizes wraps to 0, as in C.
+  (def cap-chunk-bytes ((cfg int) (xfer int) (limit int)) -> int
+    (let* ((c (u64 cfg)) (x (u64 xfer))
+           (raw (cond ((> c 0) c) ((<= x 1048576) (/ (+ x 1) 2)) ((< x 8388608) 2097152)
+                  ((<= x 33554432) 1048576) (t 2097152)))
+           (even (mod (align-up raw (if (> raw 65536) 65536 16)) (u64-end)))
+           (ch (smaller (if (and (< even 65536) (>= x 65536)) 65536 even) (u64 limit))))
+      (if (= ch 0) 16 ch)))
+  ;; Zero-copy CTA count every rank derives from the transfer size, clamped to the agreed cap and at least 1.
+  (def cap-zc-nctas ((cap int) (xfer int)) -> int
+    (let* ((x (u64 xfer)) (n (cond ((<= x 16384) 2) ((<= x 65536) 4) ((<= x 262144) 8) (t 16)))
+           (m (smaller n (u64 cap))))
+      (if (< m 1) 1 m)))
+
+  ;; One capture request. kind is 1 = AllReduce, 2 = AllGather, 3 = ReduceScatter, op 0 = sum, 1 = mean, 2 = max.
+  ;; ptr-or is the OR of both device addresses, and min-bytes replaces the default threshold when has-min.
+  (struct CapQuery (w int) (kind int) (dt int) (op int) (ptr-or int) (in-bytes int) (out-bytes int)
+    (has-min bool) (min-bytes int))
+  ;; True when each rank's 1/W shard is exact and holds whole 16-byte vectors.
+  (def- even-shards? ((bytes int) (w int)) -> bool (= (mod bytes (* w 16)) 0))
+  ;; True when the shards of all peers fit the zero-copy lanes.
+  (def- zc-shards? ((shard int) (w int)) -> bool (<= (* (- w 1) shard) 786432))
+  ;; AllReduce route: one zero-copy pass up to 1 MiB (512 KiB for a pair), else a direct pair or RS then AG.
+  (def- ar-route ((bytes int) (w int)) -> int
+    (cond ((not (= (mod bytes 16) 0)) 0)
+      ((= w 2) (if (<= bytes 524288) 5 6))
+      ((not (even-shards? bytes w)) 0)
+      ((<= bytes 1048576) 5)
+      ((zc-shards? (/ bytes w) w) 7)
+      (t 8)))
+  ;; Capture route: 0 = NCCL path, 1/2 = AG, 3/4 = RS, 5/6 = AR, 7/8 = RS then AG. Odd routes are zero-copy.
+  (def cap-route ((q CapQuery)) -> int
+    (let* ((w (capquery-w q)) (kind (capquery-kind q)) (dt (capquery-dt q)) (op (capquery-op q))
+           (in-b (u64 (capquery-in-bytes q))) (out-b (u64 (capquery-out-bytes q)))
+           (least (cond ((capquery-has-min q) (u64 (capquery-min-bytes q))) ((= kind 1) 524289) (t 65536))))
+      (cond ((or (< w 2) (> w 8) (not (wire-dt? dt))) 0)
+        ((and (or (= kind 1) (= kind 3)) (or (< op 0) (> op 2))) 0)
+        ((not (= (mod (u64 (capquery-ptr-or q)) 16) 0)) 0)
+        ((< (if (= kind 2) out-b in-b) least) 0)
+        (t (case kind
+             (1 (ar-route in-b w))
+             (2 (cond ((not (= (mod in-b 16) 0)) 0) ((<= in-b 524288) 1) (t 2)))
+             (3 (cond ((not (= (mod out-b 16) 0)) 0) ((zc-shards? out-b w) 3) (t 4)))
+             (else 0))))))
+  ;; Passes of a routed capture collective. mode is the first pass (0 = AG, 1 = reduce, 2 = pair AR), bytes the
+  ;; per-pass size, mid the local shard offset between RS and AG, and scatter marks a first pass that scatters.
+  (struct CapPasses (count int) (zero-copy bool) (mode int) (bytes int) (mid int) (scatter bool))
+  ;; Resolve a request to one or two passes, or nil for the NCCL path.
+  (def cap-passes ((q CapQuery) (rank int)) -> (? CapPasses)
+    (let* ((route (cap-route q)) (w (capquery-w q)) (two (> route 6)) (rs (or (= route 3) (= route 4)))
+           (in-b (u64 (capquery-in-bytes q)))
+           (bytes (cond (rs (u64 (capquery-out-bytes q))) (two (/ in-b w)) (t in-b))))
+      (if (or (= route 0) (< rank 0) (>= rank w)) nil
+        (make-CapPasses (if two 2 1) (= (mod route 2) 1) (cond ((<= route 2) 0) ((= route 6) 2) (t 1))
+          bytes (if two (* bytes rank) 0) (or rs two)))))
+  ;; One fused AllReduce plus RMSNorm request. res-dt is negative without a residual, ptr-or the OR of all addresses.
+  (struct RmsQuery (w int) (in-dt int) (weight-dt int) (out-dt int) (res-dt int) (rows int) (cols int)
+    (in-bytes int) (ptr-or int))
+  ;; The fused kernel takes only BF16 rows of whole 8-element vectors up to 1 MiB, all 16-byte aligned.
+  (def cap-rmsnorm-ok? ((q RmsQuery)) -> bool
+    (let ((cols (u64 (rmsquery-cols q))) (res (signed (rmsquery-res-dt q))))
+      (and (>= (rmsquery-w q) 2) (<= (rmsquery-w q) 8) (= (rmsquery-in-dt q) 8) (= (rmsquery-weight-dt q) 8)
+        (= (rmsquery-out-dt q) 8) (or (< res 0) (= res 8)) (not (= (u64 (rmsquery-rows q)) 0)) (>= cols 8)
+        (= (mod cols 8) 0) (<= (u64 (rmsquery-in-bytes q)) 1048576) (= (mod (u64 (rmsquery-ptr-or q)) 16) 0))))
+)

@@ -1,0 +1,891 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/dist --lib-dir ext/ml/rt_aln/dist_shm_dma
+;;; Runner: alien-run
+;;; Planner and record codec checks against the compiled C of ext/ml/rt_dist_shm_dma.h.
+;;;
+;;; Each parity case walks a fixed input grid and hashes one text row of results per input. The expected SHA-256
+;;; values come from a C program that included the header, linked its leaf objects and printed the same rows, so
+;;; one wrong value anywhere in a grid fails its case. The named cases before them state the rules directly.
+;;; The address-span grid is the exception: no C runtime function covers it, so it checks plain 64-bit math.
+;;;
+;;; C has no single payload for NaN + NaN. It changes with the compiler, its flags, the call site and the vector or
+;;; scalar path, even inside one buffer: one GCC build of a 17-element FP32 sum kept the left payload in the first
+;;; 16 elements and the right one in the last. This port keeps the left payload for every element and dtype of a
+;;; sum or mean. The stored FP32 and BF16 values come from a GCC AVX-512 build that kept it on these grids.
+(import str :as text)
+(import dist_shm_dma_plan :as p)
+(import dist_shm_dma_codec :as c)
+(import dist_hostred_codec :only (index read-le push-le))
+
+;; Fail with the case name, or count one passed check.
+(def- check ((name str) (ok bool)) -> i64
+  (if ok 1 (error (cat "[FAIL] dist_shm_dma_plan: " name))))
+;; Add check counts in order. Grids run one after another, so the first named failure wins.
+(defmacro total (&rest forms)
+  (if (null forms) 0 (list 'fx+ (car forms) (cons 'total (cdr forms)))))
+;; Largest int64_t, and 2^k.
+(def- m63 () -> int 9223372036854775807)
+;; 2^k for a small k.
+(def- pow2 ((k int)) -> int (if (= k 0) 1 (* 2 (pow2 (- k 1)))))
+;; Integers a to b-1.
+(def- range ((a int) (b int) (acc (vec int))) -> (vec int)
+  (if (>= a b) acc (range (+ a 1) b (vec-push acc a))))
+;; Fresh vector of the integers a to b-1.
+(def- upto ((a int) (b int)) -> (vec int) (range a b (vec)))
+;; C prints a bool as 0 or 1.
+(def- flag ((b bool)) -> int (if b 1 0))
+;; Integer element without the type loss of a plain at.
+(def- dim ((v (vec int)) (i int)) -> int (at v (index i)))
+;; Append b to a.
+(def- join ((a (vec int)) (b (vec int)) (i i64)) -> (vec int)
+  (if (= i (len b)) a (join (vec-push a (at b i)) b (fx+ i 1))))
+;; Append each pair as two integers.
+(def- pairs ((a (vec int)) (rs (vec (pair int int))) (i i64)) -> (vec int)
+  (if (= i (len rs)) a (pairs (vec-push (vec-push a (car (at rs i))) (cdr (at rs i))) rs (fx+ i 1))))
+
+;; Print one row of unsigned 64-bit values.
+(def- push-row ((out !strbuf) (v (vec int)) (i i64)) -> !strbuf
+  (if (= i (len v)) (strbuf-push-str! out "\n")
+    (let (((b !strbuf) (if (= i 0) out (strbuf-push-str! out " "))))
+      (push-row (strbuf-push-str! b (str (mod (at v i) (p/u64-end)))) v (fx+ i 1)))))
+;; Number of points of a grid.
+(def- volume ((dims (vec (vec int))) (i i64)) -> int
+  (if (= i (len dims)) 1 (* (len (at dims i)) (volume dims (fx+ i 1)))))
+;; Grid point k, with the last dimension moving fastest.
+(def- point ((dims (vec (vec int))) (k int) (i i64) (acc (vec int))) -> (vec int)
+  (if (= i (len dims)) acc
+    (let* ((d (at dims i)) (j (mod (/ k (volume dims (fx+ i 1))) (len d))))
+      (point dims k (fx+ i 1) (vec-push acc (dim d j))))))
+;; Hash the rows of points k to n.
+(def- sweep-from ((dims (vec (vec int))) (f (fn ((vec int)) (? (vec int)))) (k int) (n int) (out !strbuf)) -> str
+  (if (= k n) (sha256 (strbuf-to-str out))
+    (let ((r (f (point dims k 0 (vec)))))
+      (sweep-from dims f (+ k 1) n (if (null r) out (push-row out r 0))))))
+;; Digest of f over every grid point. A nil row is skipped.
+(def- sweep ((dims (vec (vec int))) (f (fn ((vec int)) (? (vec int))))) -> str
+  (sweep-from dims f 0 (volume dims 0) (strbuf-new 65536)))
+;; The C program draws samples with the same generator.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+;; Draw one value per dimension. The generator state is the first element.
+(def- draw ((dims (vec (vec int))) (i i64) (x i64) (acc (vec int))) -> (pair i64 (vec int))
+  (if (= i (len dims)) (cons x acc)
+    (let* ((y (lcg x)) (d (at dims i)))
+      (draw dims (fx+ i 1) y (vec-push acc (at d (mod (fxshr y 16) (len d))))))))
+;; Hash n more rows from generator state x.
+(def- sample-from ((dims (vec (vec int))) (f (fn ((vec int)) (vec int))) (n i64) (x i64) (out !strbuf)) -> str
+  (if (= n 0) (sha256 (strbuf-to-str out))
+    (let ((d (draw dims 0 x (vec))))
+      (sample-from dims f (fx- n 1) (car d) (push-row out (f (cdr d)) 0)))))
+;; Digest of f over n random grid points.
+(def- sample ((n i64) (dims (vec (vec int))) (f (fn ((vec int)) (vec int)))) -> str
+  (sample-from dims f n 1 (strbuf-new 65536)))
+
+;; Geometry rows.
+(def- const-row ((v (vec int))) -> (vec int)
+  (vec (p/max-w) (p/ag-depth) (p/ag-chunk) (p/rs-depth) (p/rs-chunk) (p/rs-max-jobs) (p/cp-max-jobs) (p/ctl-bytes)
+    (p/rec-bytes) (p/cap-depth) (p/cap-chunk) (p/cap-ctl-bytes) (p/zc-max-ctas) (p/zc-max) (c/magic-dma)
+    (c/magic-cp) (c/magic-cap) (p/dt-f32) (p/dt-f16) (p/dt-bf16) (p/ctl-off 'ag-up) (p/ctl-off 'ag-dn)
+    (p/ctl-off 'rs-up) (p/ctl-off 'rs-red) (p/ctl-off 'rs-dn) (p/ctl-off 'rs-go-up) (p/ctl-off 'rs-go-dn)
+    (p/ctl-off 'cp-kv-up) (p/ctl-off 'cp-kv-dn) (p/ctl-off 'cp-dkv-up) (p/ctl-off 'cp-dkv-dn)
+    (p/ctl-off 'cp-dkv-rdy) (p/ctl-off 'cp-dkv-get-dn) (p/cap-ctl-off 'up) (p/cap-ctl-off 'dn)
+    (p/cap-ctl-off 'abort-flag) (p/cap-ctl-off 'zc-up) (p/cap-ctl-off 'zc-rank-dn)
+    (p/width (p/dt-f32)) (p/width (p/dt-f16)) (p/width (p/dt-bf16))))
+;; Bases and sizes of one world.
+(def- size-row ((v (vec int))) -> (vec int)
+  (let ((w (dim v 0))) (vec (p/rs-base w) (p/total-bytes w) (p/cap-zc-base w) (p/cap-total-bytes w))))
+;; Every slot offset of one matrix cell.
+(def- offset-row ((v (vec int))) -> (vec int)
+  (let ((w (dim v 0)) (a (dim v 1)) (b (dim v 2)) (s (dim v 3)))
+    (vec (p/rs-slot-off w a b s) (p/rs-result-off w a s) (p/ar-result-off w s) (p/ag-slot-off a (mod s 4))
+      (p/cap-slot-off a (mod s 4)) (p/cap-zc-off w a (mod s 2)))))
+;; Context-parallel offsets for one stride pair.
+(def- cp-offset-row ((v (vec int))) -> (vec int)
+  (let ((w (dim v 0)) (kv (dim v 1)) (dk (dim v 2)) (r (dim v 3)) (s (dim v 4)))
+    (vec (p/cp-kv-off kv r s) (p/cp-dkv-off w kv dk r s) (p/cp-result-off w kv dk r))))
+;; Status, result and all lanes of one plan.
+(def- lane-row ((v (vec int))) -> (vec int)
+  (let* ((l (p/lane-plan (dim v 0) (dim v 1) (dim v 2) (dim v 3))) (n (p/laneplan-uploads l)))
+    (if (<= n 0) (vec n)
+      (join (join (join (vec n (p/laneplan-result l)) (p/laneplan-shm l) 0) (p/laneplan-tensor l) 0)
+        (p/laneplan-ctl l) 0))))
+;; Only real ranks belong to the 105 lane plans and 4,830 capture plans.
+(def- live-lane-row ((v (vec int))) -> (? (vec int)) (if (>= (dim v 2) (dim v 1)) nil (lane-row v)))
+;; NUMA ranges of all three segments.
+(def- range-row ((v (vec int))) -> (vec int)
+  (let* ((w (dim v 0)) (r (dim v 1)) (m (p/main-ranges w r)))
+    (if (null m) (vec 0)
+      (pairs (pairs (pairs (vec) m 0) (p/cp-ranges w 8192 12288 r) 0) (p/cap-ranges w r) 0))))
+;; One AllReduce shard of a real rank.
+(def- shard-row ((v (vec int))) -> (? (vec int))
+  (if (>= (dim v 1) (dim v 0)) nil
+    (let ((s (p/ar-shard (dim v 2) (dim v 1) (dim v 0)))) (vec (car s) (cdr s)))))
+;; One worker span: -1 rejected, 0 empty.
+(def- span-row ((v (vec int))) -> (vec int)
+  (let ((s (p/worker-span (dim v 0) (dim v 1) (dim v 2) (dim v 3) (dim v 4) (= 1 (dim v 5)))))
+    (cond ((null s) (vec -1)) ((= (p/workerspan-count s) 0) (vec 0))
+      (t (join (vec (p/workerspan-count s) (p/workerspan-dst s)) (p/workerspan-srcs s) 0)))))
+
+;; Collective plan rows.
+(def- shape-row ((v (vec int))) -> (vec int)
+  (vec (p/validate-ag-rs (dim v 0) (dim v 1) (dim v 2) (dim v 3) (= 1 (dim v 4)))))
+;; Status of one AllReduce slice.
+(def- slice-row ((v (vec int))) -> (vec int)
+  (vec (p/validate-ar-slice (dim v 1) (dim v 2) (= 1 (dim v 0)) (dim v 3) (dim v 4))))
+;; The rules that depend on one size only.
+(def- size-rule-row ((v (vec int))) -> (vec int)
+  (let ((x (dim v 0))) (vec (p/ar-chunk x) (p/row-blocks x) (p/tmo-ns x))))
+;; Capture chunk bytes and CTA count.
+(def- cap-chunk-row ((v (vec int))) -> (vec int)
+  (vec (p/cap-chunk-bytes (dim v 0) (dim v 1) (dim v 2)) (p/cap-zc-nctas (dim v 0) (dim v 1))))
+;; Checked reduction request. Word 6 picks a whole, scattered or mismatched output.
+(def- reduce-args-row ((v (vec int))) -> (vec int)
+  (let* ((w (dim v 3)) (in (dim v 5))
+         (out (case (dim v 6) (0 in) (1 (cond ((<= w 0) in) ((< in 0) (- 0 (/ (- 0 in) w))) (t (/ in w))))
+                (else (if (= in (m63)) (- in 1) (+ in 1)))))
+         (a (p/reduce-args (p/make-ReduceReq w (dim v 4) (if (= 1 (dim v 2)) 8 0) (= 1 (dim v 0)) (= 1 (dim v 1))
+                             in out (dim v 7) (dim v 8) (= 1 (dim v 9))))))
+    (if (not (= (p/reduceargs-status a) 0)) (vec (p/reduceargs-status a))
+      (vec 0 (p/reduceargs-off a) (p/reduceargs-numel a) (p/reduceargs-chunk a) (p/reduceargs-elem a)
+        (flag (p/reduceargs-full a))))))
+;; One stream plan.
+(def- rs-plan-row ((v (vec int))) -> (vec int)
+  (let ((r (p/rs-plan (= 1 (dim v 0)) (dim v 1) (dim v 2) (dim v 3) (dim v 4) (dim v 5) (dim v 6) (dim v 7))))
+    (if (null r) (vec -1)
+      (vec (p/rsplan-nch r) (p/rsplan-bytes r) (p/rsplan-byte-off r) (flag (p/rsplan-use-dma r)) (p/rsplan-tmo r)
+        (p/rsplan-go-up r) (p/rsplan-up r) (p/rsplan-go-dn r) (p/rsplan-dn r)))))
+;; One reduction chunk.
+(def- rs-step-row ((v (vec int))) -> (vec int)
+  (let ((s (p/rs-step (dim v 0) (dim v 1) (dim v 2) (dim v 3) (dim v 4) (dim v 5) (dim v 6) (= 1 (dim v 7)))))
+    (if (null s) (vec -1)
+      (vec (p/rsstep-g s) (p/rsstep-slot s) (p/rsstep-off s) (p/rsstep-clen s) (p/rsstep-elems s)
+        (flag (p/rsstep-wait-all s))))))
+;; One AllGather chunk.
+(def- ag-row ((v (vec int))) -> (vec int)
+  (let ((k (p/ag-chunk-plan (dim v 0) (dim v 1) (dim v 2) (dim v 3) (dim v 4))))
+    (if (null k) (vec -1)
+      (vec (p/agchunk-g k) (p/agchunk-slot k) (p/agchunk-off k) (p/agchunk-clen k) (p/agchunk-prev k)
+        (flag (p/agchunk-has-prev k)) (p/agchunk-nch k)))))
+;; One context-parallel segment size.
+(def- stride-row ((v (vec int))) -> (vec int)
+  (let ((s (p/cp-strides (dim v 0) (dim v 1) (dim v 2))))
+    (if (null s) (vec -1) (vec (p/cpstrides-kv s) (p/cpstrides-dkv s) (p/cpstrides-total s)))))
+;; Direction bits of one transfer.
+(def- direction-row ((v (vec int))) -> (vec int) (vec (p/cp-direction (dim v 0) (dim v 1) (dim v 2))))
+;; Route, pass count and the five plan words of one capture request.
+(def- pass-row ((q p/CapQuery) (rank int)) -> (vec int)
+  (let ((r (p/cap-passes q rank)))
+    (if (null r) (vec (p/cap-route q) 0)
+      (vec (p/cap-route q) (p/cappasses-count r) (flag (p/cappasses-zero-copy r)) (p/cappasses-mode r)
+        (p/cappasses-bytes r) (p/cappasses-mid r) (flag (p/cappasses-scatter r))))))
+;; One plan of a real rank with consistent tensor sizes.
+(def- live-pass-row ((v (vec int))) -> (? (vec int))
+  (let ((w (dim v 0)) (kind (dim v 2)) (b (dim v 4)))
+    (if (>= (dim v 1) w) nil
+      (pass-row (p/make-CapQuery w kind (dim v 3) 0 0 (if (= kind 3) (* b w) b) (if (= kind 2) (* b w) b) nil 0)
+        (dim v 1)))))
+;; One plan with independent and often invalid fields.
+(def- edge-pass-row ((v (vec int))) -> (vec int)
+  (pass-row (p/make-CapQuery (dim v 0) (dim v 2) (dim v 3) (dim v 4) (dim v 5) (dim v 6) (dim v 7) (= 1 (dim v 8))
+              (dim v 9)) (dim v 1)))
+;; Eligibility of one fused request.
+(def- rms-row ((v (vec int))) -> (vec int)
+  (vec (flag (p/cap-rmsnorm-ok? (p/make-RmsQuery (dim v 0) (dim v 1) (dim v 2) (dim v 3) (dim v 4) (dim v 5) (dim v 6)
+                                  (dim v 7) (dim v 8))))))
+;; Whether a span fits the address space.
+(def- address-row ((v (vec int))) -> (vec int) (vec (flag (p/span? (dim v 0) (dim v 1)))))
+
+;; Record rows. Names 0 to 6 cover empty, valid, foreign and over-long inputs.
+(def- names () -> (vec str)
+  (vec "" "/alien-dma-1-2_Az" "a" "/" "/alien-dma-" "/alien-dma-a.b"
+    "0123456789012345678901234567890123456789012345678901234567890123456789"))
+;; Name i of the list.
+(def- a-name ((i int)) -> str (at (names) (index i)))
+;; Prefix of channel i.
+(def- prefix ((i int)) -> str (at (vec (c/prefix-dma) (c/prefix-cp) (c/prefix-cap)) (index i)))
+;; One-byte string.
+(def- one-byte ((b int)) -> str (bytes-byte (index b)))
+;; Verdict of all three channels on a name.
+(def- name-row ((s str)) -> (vec int)
+  (vec (flag (c/shm-name-ok? s (c/prefix-dma))) (flag (c/shm-name-ok? s (c/prefix-cp)))
+    (flag (c/shm-name-ok? s (c/prefix-cap)))))
+;; Put a byte alone in the tail, inside it, over the slash or over the prefix.
+(def- name-byte-row ((v (vec int))) -> (vec int)
+  (let* ((pre (prefix (dim v 0))) (b (one-byte (dim v 1))) (s (cat pre "ab")))
+    (name-row (case (dim v 2) (0 (cat pre b)) (1 (cat pre "a" b "b")) (2 (cat b (sub s 1 (len s))))
+                (else (cat (sub s 0 5) b (sub s 6 (len s))))))))
+;; Append n copies of s.
+(def- repeat ((s str) (n int) (acc str)) -> str (if (= n 0) acc (repeat s (- n 1) (cat acc s))))
+;; A valid tail of the given length.
+(def- name-length-row ((v (vec int))) -> (vec int) (name-row (repeat "Z" (dim v 1) (prefix (dim v 0)))))
+;; Append the 8-byte words of s from i to n.
+(def- words ((acc (vec int)) (s str) (i int) (n int)) -> (vec int)
+  (if (>= i n) acc (words (vec-push acc (read-le s i 8)) s (+ i 8) n)))
+;; The record or name of an accepted request.
+(def- whole ((s (? str))) -> str (if (null s) (error "[FAIL] dist_shm_dma_plan: a whole record was refused") s))
+;; A record, its voted header and the name a peer reads back.
+(def- setup-row ((v (vec int))) -> (vec int)
+  (let* ((aux (dim v 4)) (r (c/setup-record (dim v 0) (dim v 1) (dim v 2) (= 1 (dim v 3)) aux (- -1 aux) (a-name
+      (dim v 5))))
+         (u (whole (c/record-vote r (dim v 6) (= 1 (dim v 7))))) (name (whole (c/record-name u 32))))
+    (vec-push (vec-push (words (words (vec) r 0 256) u 0 40) (len name)) (flag (c/shm-name-ok? name
+        (c/prefix-dma))))))
+;; Flip bits of byte off, or clear it when x is 256.
+(def- poke ((s str) (off int) (x int)) -> str
+  (let ((i (index off)))
+    (cat (sub s 0 i) (one-byte (if (= x 256) 0 (fxxor (byte s i) (index x)))) (sub s (fx+ i 1) (len s)))))
+;; Nine records in rank order, one more than any world holds.
+(def- gather ((f (fn (int) str)) (j int) (acc str)) -> str (if (= j 9) acc (gather f (+ j 1) (cat acc (f j)))))
+;; Context-parallel records that all vote yes.
+(def- cp-group () -> str (gather (lambda (j) (c/setup-record (c/magic-cp) j 1 t 8192 12288 (a-name 1))) 0 ""))
+;; Capture records of nine distinct GPUs on one host.
+(def- cap-group () -> str
+  (gather (lambda (j) (c/cap-record (c/make-CapRec j 1 t t t 16 5 11 -12 (+ 100 j) (- -200 j) (+ (p/i64-end) j 1) 1024
+      -1
+                                  (a-name 1)))) 0 ""))
+;; Votes on a group with one changed byte.
+(def- vote-row ((g str) (v (vec int))) -> (vec int)
+  (let* ((w (dim v 0)) (all (sub (poke g (+ (* 256 (dim v 1)) (dim v 2)) (dim v 3)) 0 (index (* w 256)))))
+    (vec (flag (c/records-ok? all w (c/magic-cp) 1)) (flag (c/records-ok? all w (c/magic-cp) 2))
+      (flag (c/records-ok? all w (c/magic-dma) 1)) (flag (c/cp-records-ok? all w 8192 12288))
+      (flag (c/cp-records-ok? all w 12288 8192))
+      (flag (c/records-ok? (if (= w 0) "" (sub all 0 (fx- (len all) 1))) w (c/magic-cp) 1)))))
+;; Capture vote on a group with one changed byte.
+(def- cap-vote-row ((g str) (v (vec int))) -> (vec int)
+  (vec (flag (c/cap-records-ok? (poke g (+ (* 256 (dim v 1)) (dim v 2)) (dim v 3)) (dim v 0)))))
+;; Overwrite n bytes at off.
+(def- splice ((s str) (off int) (x str)) -> str
+  (cat (sub s 0 (index off)) x (sub s (index (+ off (len x))) (len s))))
+;; Give rank q the device id, half of it, or the PCI address of rank p.
+(def- duplicate-row ((g str) (v (vec int))) -> (? (vec int))
+  (if (= (dim v 1) (dim v 2)) nil
+    (let* ((off (dim (vec 48 48 56 64 68) (dim v 3))) (n (dim (vec 16 8 8 8 4) (dim v 3)))
+           (a (+ off (* 256 (dim v 1)))) (id (sub g (index a) (index (+ a n)))))
+      (vec (flag (c/cap-records-ok? (splice g (+ off (* 256 (dim v 2))) id) (dim v 0)))))))
+;; Zero the identity and setting fields of mask in every record.
+(def- clear-fields ((g str) (mask int) (j int) (k int)) -> str
+  (cond ((= j 9) g) ((= k 8) (clear-fields g mask (+ j 1) 0))
+    ((= 0 (mod (/ mask (pow2 k)) 2)) (clear-fields g mask j (+ k 1)))
+    (t (clear-fields (splice g (+ (* 256 j) (dim (vec 32 40 48 56 64 16 72 24) k))
+                       (repeat (one-byte 0) (dim (vec 8 8 8 8 8 4 8 4) k) "")) mask j (+ k 1)))))
+;; Capture vote without the masked fields.
+(def- cleared-row ((g str) (v (vec int))) -> (vec int)
+  (vec (flag (c/cap-records-ok? (clear-fields g (dim v 1) 0 0) (dim v 0)))))
+;; C derives the remaining words of this row from word 6 with exclusive ors of small constants.
+(def- flip ((x int) (bits i64)) -> int (- (+ x bits) (* 2 (fxand (index (mod x 1024)) bits))))
+;; Words of one capture record.
+(def- cap-record-row ((v (vec int))) -> (vec int)
+  (let ((x (dim v 6)))
+    (words (vec) (c/cap-record (c/make-CapRec (dim v 0) (dim v 1) (= 1 (dim v 2)) (= 1 (dim v 3)) (= 1 (dim v 4))
+        (dim v 5)
+                                 (dim v 8) x (- -1 x) (flip x 5) (flip x 9) (flip x 17) (flip x 33) (flip x 65)
+                                 (a-name (dim v 7)))) 0 256)))
+;; Words of a job record, or -1 for a refused one.
+(def- bytes-row ((s (? str))) -> (vec int) (if (null s) (vec -1) (words (vec) s 0 (len s))))
+;; One reduction job record.
+(def- rs-job-row ((v (vec int))) -> (vec int)
+  (bytes-row (c/rs-job-record (dim v 0) (dim v 1) (dim v 2) (dim v 3) (dim v 4) (= 1 (dim v 5)) (dim v 6))))
+;; One dKV job record.
+(def- cp-job-row ((v (vec int))) -> (vec int)
+  (bytes-row (c/cp-job-record (dim v 0) (dim v 1) (dim v 2) (dim v 3) (dim v 4) (dim v 5) (dim v 6))))
+
+;; Encode element words as a byte row.
+(def- encode ((xs (vec int)) (es int) (i i64) (out !strbuf)) -> str
+  (if (= i (len xs)) (strbuf-to-str out) (encode xs es (fx+ i 1) (push-le out (at xs i) es))))
+;; Byte row of dt elements.
+(def- row-of ((xs (vec int)) (dt int)) -> str (encode xs (p/width dt) 0 (strbuf-new 64)))
+;; Edge encodings: zeros, subnormals, ties, limits, infinities and quiet or signaling NaNs of both signs.
+(def- specials ((dt int)) -> (vec int)
+  (case dt
+    (0 (vec 0 2147483648 1 2147483649 8388607 8388608 1065353216 3212836864 1065353217 864026624 864026625
+        1266679808
+         2139095039 4286578687 2130706432 2139095040 4286578688 2139095041 2143289344 4290847557 4286653253
+         1078530011
+         1065385984 1065451520))
+    (8 (vec 0 32768 1 32769 127 128 16256 49024 16257 16384 15360 15232 15233 32639 65407 32512 32640 65408 32641
+        32704
+         65477 65413 16457 17280))
+    (else (vec 0 32768 1 32769 1023 1024 15360 48128 15361 16384 4096 4097 3072 31743 64511 30720 31744 64512 31745
+        32256
+            65029 64517 16968 27647))))
+;; Column of the n-element grid of special values that repeats each one `step` times.
+(def- special-row ((xs (vec int)) (es int) (step int) (i int) (n int) (out !strbuf)) -> str
+  (if (= i n) (strbuf-to-str out)
+    (special-row xs es step (+ i 1) n (push-le out (dim xs (mod (/ i step) 24)) es))))
+;; Reduce whole rows, turning a refusal into a visible string.
+(def- reduced ((rows (vec str)) (dt int) (op int)) -> str
+  (let ((r (c/reduce-bytes rows dt op (len (at rows 0))))) (if (null r) "rejected" r)))
+;; Sum, mean and max of the same rows.
+(def- three-ops ((rows (vec str)) (dt int)) -> str (cat (reduced rows dt 0) (reduced rows dt 1) (reduced rows dt
+    2)))
+;; Every ordered pair of special values.
+(def- pair-digest ((dt int)) -> str
+  (let ((xs (specials dt)) (es (p/width dt)))
+    (sha256 (three-ops (vec (special-row xs es 24 0 576 (strbuf-new 2304)) (special-row xs es 1 0 576 (strbuf-new
+        2304))) dt))))
+;; Every ordered triple of special values.
+(def- triple-digest ((dt int)) -> str
+  (let ((xs (specials dt)) (es (p/width dt)))
+    (sha256 (three-ops (vec (special-row xs es 576 0 13824 (strbuf-new 65536)) (special-row xs es 24 0 13824
+        (strbuf-new 65536))
+                         (special-row xs es 1 0 13824 (strbuf-new 65536))) dt))))
+;; 256 random elements from generator state x, and the state after them.
+(def- noise ((es int) (i i64) (x i64) (out !strbuf)) -> (pair i64 str)
+  (if (= i 0) (cons x (strbuf-to-str out))
+    (let ((y (lcg x)))
+      (if (= es 2) (noise es (fx- i 1) y (push-le out (fxand (fxshr y 12) 65535) 2))
+        (let ((z (lcg y))) (noise es (fx- i 1) z (push-le (push-le out (fxand (fxshr y 12) 65535) 2)
+                                                   (fxand (fxshr z 12) 65535) 2)))))))
+;; w random rows and the state after them.
+(def- noise-rows ((es int) (w int) (x i64) (acc (vec str))) -> (pair i64 (vec str))
+  (if (= w 0) (cons x acc)
+    (let ((r (noise es 256 x (strbuf-new 1024)))) (noise-rows es (- w 1) (car r) (vec-push acc (cdr r))))))
+;; Three reductions for each world of w to 8 ranks.
+(def- world-bytes ((dt int) (w int) (op int) (x i64) (acc str)) -> str
+  (cond ((= w 9) acc) ((= op 3) (world-bytes dt (+ w 1) 0 x acc))
+    (t (let ((r (noise-rows (p/width dt) w x (vec)))) (world-bytes dt w (+ op 1) (car r) (cat acc (reduced (cdr r)
+        dt op)))))))
+;; Every 16-bit encoding alone and against a second permutation of all of them.
+(def- ramp ((k int) (i int) (out !strbuf)) -> str
+  (if (= i 65536) (strbuf-to-str out) (ramp k (+ i 1) (push-le out (* i k) 2))))
+;; Digest of all 16-bit encodings in worlds of 1 and 2.
+(def- all-digest ((dt int)) -> str
+  (let ((a (ramp 1 0 (strbuf-new 131072))) (b (ramp 40503 0 (strbuf-new 131072))))
+    (sha256 (cat (three-ops (vec a) dt) (three-ops (vec a b) dt)))))
+
+;; Rules a reader can check by hand. Most of them failed in an earlier draft of this port.
+(def- lane-cases () -> i64
+  (let ((rs (p/lane-plan 1 2 0 4096)) (rs1 (p/lane-plan 1 2 1 4096)) (ar (p/lane-plan 2 3 1 4096)) (base (p/rs-base 2)))
+    (total
+      (check "RS lanes of neighbouring ranks are eight slots apart"
+        (and (equal (p/laneplan-shm rs) (vec base (+ base 16777216)))
+          (equal (p/laneplan-shm rs1) (vec (+ base 8388608) (+ base 25165824)))))
+      (check "AR uploads to its own diagonal cell"
+        (equal (p/laneplan-shm ar) (vec (+ (p/rs-base 3) (* 4 8388608)))))
+      (check "the last RS slot of a rank ends where the next rank starts"
+        (= (+ (p/rs-slot-off 8 7 6 7) 1048576) (p/rs-slot-off 8 7 7 0))))))
+;; One capture request with aligned addresses and the default size threshold.
+(def- capture ((w int) (kind int) (dt int) (bytes int)) -> p/CapQuery (p/make-CapQuery w kind dt 0 0 bytes bytes nil 0))
+;; Plan rules.
+(def- plan-cases () -> i64
+  (total
+    (check "BF16 and FP16 take two bytes"
+      (equal (vec 2 2 4 0) (vec (p/width 8) (p/width 7) (p/width 0) (p/width 1))))
+    (check "an AR slice must also fit the output" (= -2 (p/validate-ar-slice 100 50 t 40 20)))
+    (check "an aliased RS has its own code" (= -2 (p/validate-ag-rs 1 2 8 4 t)))
+    (check "a negative KV slot is rejected" (= 0 (p/cp-direction 0 -1 2)))
+    (check "KV and dKV directions"
+      (equal (vec 5 1 7 3)
+        (vec (p/cp-direction 0 1 3) (p/cp-direction 1 0 1) (p/cp-direction 3 9 4) (p/cp-direction 4 0 2))))
+    (check "a large AR runs RS then AG with the local shard between"
+      (equal (pass-row (capture 4 1 8 4194304) 3) (vec 8 2 0 1 1048576 3145728 1)))
+    (check "FP16 takes the NCCL path"
+      (and (= 0 (p/cap-route (capture 4 1 7 1048576)))
+        (= -3 (p/reduceargs-status (p/reduce-args (p/make-ReduceReq 2 0 7 t nil 16 16 0 0 nil))))))))
+;; Whether each (address . bytes) span fits.
+(def- fits ((rows (list (pair int int))) (acc (vec bool))) -> (vec bool)
+  (if (null rows) acc (fits (cdr rows) (vec-push acc (p/span? (caar rows) (cdar rows))))))
+;; Address encodings. No C function covers spans, so these cases state the rule themselves.
+(def- address-cases () -> i64
+  (total
+    (check "address span grid against plain 64-bit math"
+      (equal "a983caf2f59afe03f024ba93c373c063f2ef5e5f8a53172d1fa2757f45f29fae"
+        (text/bytes-to-hex (sweep (vec
+              (vec 0 1 4096 (pow2 60) (pow2 62) (m63) (- 0 (p/i64-end)) -4096 -16 -2 -1)
+              (vec -1 0 1 2 15 16 17 4096 4097 (pow2 62) (m63)))
+            address-row))))
+    (check "the longest span at each address ends at 2^64"
+      (let ((top (p/u64-end)) (half (p/i64-end)))
+        (and
+          (equal (vec t t t t t t t t)
+            (fits (list (cons 0 top) (cons 1 (- top 1)) (cons 4096 (- top 4096)) (cons half half)
+                    (cons (- 0 half) half) (cons (- top 2) 2) (cons (- top 1) 1) (cons -1 1)) (vec)))
+          (equal (vec nil nil nil nil nil nil nil nil nil)
+            (fits (list (cons 0 (+ top 1)) (cons 1 top) (cons 4096 (- top 4095)) (cons half (+ half 1))
+                    (cons (- 0 half) (+ half 1)) (cons (- top 2) 3) (cons (- top 1) 2) (cons -1 2) (cons top 1))
+              (vec))))))
+    (check "one address in both encodings"
+      (and (= (p/u64 -4096) 18446744073709547520) (p/span? -4096 4096) (p/span? 18446744073709547520 4096)))
+    (check "a span may end at 2^64 but not pass it"
+      (and (not (p/span? -4096 4097)) (not (p/span? 18446744073709547520 4097)) (not (p/span? 4096 0))))
+    (check "a pointer is one 64-bit word"
+      (and (p/word? -9223372036854775808) (p/word? 18446744073709551615) (not (p/word? 18446744073709551616))
+        (not (p/word? -9223372036854775809)) (not (p/word? "4096"))))))
+;; First chunk of a one-chunk mean of that many bytes.
+(def- first-step ((g0 int) (bytes int) (chunk int)) -> (vec int) (rs-step-row (vec g0 0 bytes chunk 2 0 0 0)))
+;; A job record that varies only its 64-bit fields.
+(def- job ((g0 int) (nch int) (bytes int) (chunk int) (tmo int)) -> (? str)
+  (c/rs-job-record g0 nch bytes chunk 0 nil tmo))
+;; Timeouts at the ends of 48 bits and of int64_t, then both spellings of small negative ones.
+(def- timeouts () -> (list int)
+  (list 0 1 (- (pow2 48) 1) (pow2 48) (+ (pow2 48) 1) (m63) (p/i64-end) (+ (p/i64-end) 5) -1 (- 0 (p/i64-end))))
+;; Stored timeout of an RS job record for each input.
+(def- rs-timeouts ((xs (list int)) (acc (vec int))) -> (vec int)
+  (if (null xs) acc (rs-timeouts (cdr xs) (vec-push acc (read-le (whole (job 1 1 16 16 (car xs))) 40 8)))))
+;; Stored timeout of a dKV job record for each input.
+(def- cp-timeouts ((xs (list int)) (acc (vec int))) -> (vec int)
+  (if (null xs) acc
+    (cp-timeouts (cdr xs) (vec-push acc (read-le (whole (c/cp-job-record 2 1 1 16 0 0 (car xs))) 32 8)))))
+;; Eligibility of a valid fused request with this residual type.
+(def- rms-with ((res int)) -> int (dim (rms-row (vec 2 8 8 8 res 1 8 16 0)) 0))
+;; Timeout of a valid stream plan with this group timeout, or nil for a refused one.
+(def- plan-timeout ((ms int)) -> (? int)
+  (let ((r (p/rs-plan nil 2 0 2 0 16 1048576 ms))) (if (null r) nil (p/rsplan-tmo r))))
+;; Value of f, or its error, so that a raise fails the named case.
+(def- result-of ((f any)) -> any !try (at (xa-try f) 1))
+;; True when f raises.
+(def- raises? ((f any)) -> bool !try (eq 'err (at (xa-try f) 0)))
+;; Values at and past the ends of the 64-bit registers. A C program that calls the leaf objects confirmed every
+;; result that fits a register, except the AR shard rank limit, which C checks in the caller.
+(def- register-cases () -> i64 !try
+  (let ((top (p/u64-end)) (half (p/i64-end)))
+    (total
+      (check "an RS chunk plan stops below 2^63 bytes"
+        (and (equal (vec 1 0 0 (m63) (/ (m63) 4) 0) (first-step 1 (m63) (m63)))
+          (equal (vec -1) (first-step 1 half half))
+          (equal (vec -1) (first-step 1 half 1048576)) (equal (vec -1) (first-step 1 4096 half))
+          (equal (vec -1) (first-step 1 4096 (+ top 4096))) (equal (vec -1) (first-step half 4096 4096))))
+      (check "a job record keeps its generation in 0 to 2^63 - 1"
+        (and (= (m63) (read-le (whole (job (m63) 1 16 16 0)) 0 8)) (null (job half 1 16 16 0))
+          (null (job (- top 1) 1 16 16 0))
+          (null (job top 1 16 16 0)) (null (job (+ top 1) 1 16 16 0)) (null (job -1 1 16 16 0))))
+      (check "a job record keeps its counts and sizes below 2^63"
+        (and (not (null (job 1 (m63) (m63) (m63) (m63)))) (null (job 1 half 16 16 0)) (null (job 1 1 half 16 0))
+          (null (job 1 1 16 half 0)) (null (job 1 1 16 16 top)) (null (job 1 1 16 16 (- -1 half)))))
+      (check "a dKV job record keeps its stride and step below 2^63"
+        (and (not (null (c/cp-job-record 2 1 1 (m63) 0 (m63) (m63)))) (null (c/cp-job-record 2 1 1 half 0 0 0))
+          (null (c/cp-job-record 2 1 1 16 0 half 0)) (null (c/cp-job-record 2 1 1 16 0 0 top))))
+      (check "an RS job record keeps the low 48 timeout bits, and 0 means 60 s"
+        (equal (rs-timeouts (timeouts) (vec))
+          (vec 60000 1 (- (pow2 48) 1) 60000 1 (- (pow2 48) 1) 60000 5 (- (pow2 48) 1) 60000)))
+      (check "a dKV job record drops a negative timeout before it keeps 48 bits"
+        (equal (cp-timeouts (timeouts) (vec))
+          (vec 60000 1 (- (pow2 48) 1) 60000 1 (- (pow2 48) 1) 60000 60000 60000 60000)))
+      (check "a timeout of 2^63 or more is unset for the group and the watchdog"
+        (and (= 60000 (p/tmo-ms half)) (= 60000 (p/tmo-ms (- top 1))) (= (m63) (p/tmo-ms (m63)))
+          (= 60000000000 (p/tmo-ns half)) (= 60000 (dim (rs-plan-row (vec 1 2 0 2 0 16 1048576 half)) 4))))
+      (check "an AR shard reads both spellings of a length"
+        (and (equal (vec 3074457345618258560 6148914691236517184) (shard-row (vec 3 1 half)))
+          (equal (shard-row (vec 3 1 half)) (shard-row (vec 3 1 (- 0 half))))
+          (equal (vec 16140901064495857600 (- top 1)) (shard-row (vec 8 7 (- top 1))))
+          (equal (shard-row (vec 8 7 (- top 1))) (shard-row (vec 8 7 -1)))))
+      (check "shape checks stop below 2^63 elements"
+        (and (= -1 (p/validate-ag-rs 1 2 half (pow2 62) nil)) (= 0 (p/validate-ag-rs 1 1 (m63) (m63) nil))
+          (= -1 (p/validate-ag-rs 0 1 half half nil)) (= -1 (p/validate-ag-rs 0 half 0 0 nil))
+          (= -1 (p/validate-ag-rs 1 half 0 0 nil)) (= -1 (p/validate-ag-rs 1 half 0 0 t))
+          (= 0 (p/validate-ag-rs 0 (m63) 0 0 nil)) (= 0 (p/validate-ar-slice half (- 0 half) nil 0 0))
+          (= -2 (p/validate-ar-slice half 100 t 0 1))
+          (= -2 (p/validate-ar-slice 100 half t 0 1)) (= 0 (p/validate-ar-slice (m63) (m63) t 0 (m63)))))
+      (check "an AR shard needs a rank inside 1 to 8 ranks"
+        (and (equal (vec 0 512) (pairs (vec) (vec (p/ar-shard 4096 0 8)) 0)) (raises? (lambda () (p/ar-shard 64 0 0)))
+          (raises? (lambda () (p/ar-shard 64 0 9))) (raises? (lambda () (p/ar-shard 64 -1 2)))
+          (raises? (lambda () (p/ar-shard 64 2 2))) (raises? (lambda () (p/ar-shard 64 0 half)))))
+      (check "a residual type of 2^63 or more means no residual"
+        (equal (vec 1 1 0) (vec (rms-with half) (rms-with (- top 1)) (rms-with (m63)))))
+      (check "a reduction request stops below 2^63 bytes"
+        (= -3 (p/reduceargs-status (p/reduce-args (p/make-ReduceReq 2 0 0 t nil (pow2 61) (pow2 61) 0 0 nil)))))
+      (check "a context-parallel size is refused, never wrapped"
+        (and (equal (vec 4096 4096 40960) (stride-row (vec 2 1 1))) (equal (vec -1) (stride-row (vec 2 (+ top 1) 1)))
+          (equal (vec -1) (stride-row (vec 2 1 (+ top 1)))) (equal (vec -1) (stride-row (vec 2 top 1)))
+          (equal (vec -1) (stride-row (vec 2 1 top))) (equal (vec -1) (stride-row (vec 2 (- 1 top) 1)))
+          (equal (vec -1) (stride-row (vec 2 1 (- 1 top)))) (equal (vec -1) (stride-row (vec 2 -1 1)))
+          (equal (vec 17179856896 8192 68719476736) (stride-row (vec 2 17179856896 8192)))
+          (equal (vec -1) (stride-row (vec 2 17179856897 8192)))))
+      (check "whole AR tensors wider than 64 bits are a mismatch and slices of them are out of bounds"
+        (equal (vec -1 -1 -1 -1 -1 -2 -2)
+          (result-of (lambda ()
+              (vec (p/validate-ar-slice top 1 nil 0 0) (p/validate-ar-slice 1 top nil 0 0)
+                (p/validate-ar-slice top 0 nil 0 0) (p/validate-ar-slice top top nil 0 0)
+                (p/validate-ar-slice (- -1 half) (m63) nil 0 0) (p/validate-ar-slice top 1 t 0 0)
+                (p/validate-ar-slice 1 top t 0 0))))))
+      (check "a stream plan refuses a timeout wider than 64 bits"
+        (equal (vec nil nil nil nil 60000 60000)
+          (result-of (lambda ()
+              (vec (plan-timeout top) (plan-timeout (- 0 top)) (plan-timeout (+ top 5000)) (plan-timeout (- -1 half))
+                (plan-timeout (- 0 half)) (plan-timeout (- top 1)))))))
+      (check "a size wider than 64 bits raises instead of wrapping"
+        (and (raises? (lambda () (p/ar-chunk top))) (raises? (lambda () (p/ar-shard (+ top 1) 0 2)))
+          (raises? (lambda () (p/cap-route (capture 4 2 8 (+ top 65536))))) (raises? (lambda () (p/u64 (- -1 half))))
+          (= (- top 1) (p/u64 (- top 1))) (= half (p/u64 (- 0 half))))))))
+;; Whole-record rules of the two record editors.
+(def- frame-cases () -> i64
+  (let* ((name (a-name 1)) (rec (c/setup-record (c/magic-dma) 1 1 t -1 -1 name)) (long (cat rec "x"))
+         (cap (sub (cap-group) 0 256)) (marked (poke rec 140 90)))
+    (total
+      (check "a name is read only from a whole record"
+        (and (equal name (c/record-name rec 32)) (null (c/record-name (sub rec 0 255) 32))
+          (null (c/record-name "" 32)) (null (c/record-name "abc" 0)) (null (c/record-name long 32))
+          (null (c/record-name (cat rec rec) 32)) (null (c/record-name rec 193)) (null (c/record-name rec -1))))
+      (check "the last name field starts at byte 192"
+        (and (equal name (c/record-name (splice rec 192 name) 192)) (equal "" (c/record-name rec 192))))
+      (check "a capture name is read at its own offset"
+        (and (equal name (c/record-name cap 88)) (not (equal name (c/record-name cap 32)))))
+      (check "a vote changes only a whole record"
+        (and (null (c/record-vote "" 2 t)) (null (c/record-vote (sub rec 0 16) 2 t))
+          (null (c/record-vote (sub rec 0 255) 2 t)) (null (c/record-vote long 2 t))
+          (null (c/record-vote (cat rec rec) 2 t))))
+      (check "a vote changes only bytes 8 to 15"
+        (let ((voted (whole (c/record-vote marked 3 nil))))
+          (and (= 256 (len voted)) (equal (sub voted 0 8) (sub rec 0 8)) (= 0 (read-le voted 8 4))
+            (= 3 (read-le voted 12 4)) (= 90 (byte voted 140)) (equal (sub voted 16 256) (sub marked 16 256))))))))
+;; Sum of 17 equal elements on each side keeps every element of the left row.
+(def- left-stays? ((a int) (b int) (dt int)) -> bool
+  (let ((left (repeat (row-of (vec a) dt) 17 "")))
+    (equal left (reduced (vec left (repeat (row-of (vec b) dt) 17 "")) dt 0))))
+;; Segment name rules.
+(def- name-cases () -> i64
+  (total
+    (check "a name tail holds only letters, digits, dash and underscore"
+      (and (c/shm-name? "/alien-dma-1-2_Az") (c/shm-name? "/alien-cp-0") (c/shm-name? "/alien-dmacap-0")
+        (not (c/shm-name? "/alien-dma-a.b")) (not (c/shm-name? "/alien-dma-a b")) (not (c/shm-name? "/alien-dma-a;b"))
+        (not (c/shm-name? "/alien-dma-a\nb")) (not (c/shm-name? "/alien-dma-a/b"))))
+    (check "a name needs a tail" (and (not (c/shm-name? "/alien-dma-")) (not (c/shm-name? "/alien-cp-"))))
+    (check "a NUL cannot hide in a name" (not (c/shm-name? (cat "/alien-dma-a" (one-byte 0) "b"))))))
+;; Small reductions with exact answers.
+(def- reduce-cases () -> i64
+  (let ((one (row-of (vec 16256) 8)) (two (row-of (vec 16384) 8))
+        (h1 (row-of (vec 15360) 7)) (h2 (row-of (vec 16384) 7)))
+    (total
+      (check "BF16 1 + 2 = 3" (equal (reduced (vec one two) 8 0) (row-of (vec 16448) 8)))
+      (check "BF16 max(1, 2) = 2" (equal (reduced (vec one two) 8 2) two))
+      (check "BF16 mean(1, 2) = 1.5" (equal (reduced (vec one two) 8 1) (row-of (vec 16320) 8)))
+      (check "FP16 1 + 2 = 3" (equal (reduced (vec h1 h2) 7 0) (row-of (vec 16896) 7)))
+      (check "FP16 max(1, 2) = 2" (equal (reduced (vec h1 h2) 7 2) h2))
+      (check "BF16 rounds once, ties to even"
+        (equal (reduced (vec (row-of (vec 16256 16257) 8) (row-of (vec 15232 15232) 8)) 8 0)
+          (row-of (vec 16256 16258) 8)))
+      (check "a sum keeps the left NaN payload in all 17 elements of every dtype"
+        (and (left-stays? 2143354880 2143420416 0) (left-stays? 32705 32706 8) (left-stays? 32257 32258 7)))
+      (check "an empty reduction is empty" (equal "" (c/reduce-bytes (vec "" "") 8 0 0)))
+      (check "a reduction needs one to eight equal rows of whole elements"
+        (and (null (c/reduce-bytes (vec) 8 0 0)) (null (c/reduce-bytes (vec one "abc") 8 0 2))
+          (null (c/reduce-bytes (vec "abc") 8 0 3))
+          (null (c/reduce-bytes (vec one one one one one one one one one) 8 0 2))))
+      (check "an unknown dtype or op is refused"
+        (and (null (c/reduce-bytes (vec one one) 1 0 2)) (null (c/reduce-bytes (vec one one) 8 3 2)))))))
+
+;; Compare one raw SHA-256 digest with the hexadecimal digest of the compiled C.
+(def- parity ((name str) (want str) (got str)) -> i64
+  (check (cat "C parity: " name) (equal want (text/bytes-to-hex got))))
+
+;; One accepted request, the arguments to vary one at a time and the row they print.
+(struct Edge (base (vec int)) (args (vec int)) (row (fn ((vec int)) (vec int))))
+;; Ends of the 32-bit, 48-bit and 64-bit C types. The last four repeat the four before them in the signed spelling.
+(def- type-ends () -> (vec int)
+  (vec 0 1 (- (pow2 31) 1) (pow2 31) (pow2 32) (- (pow2 48) 1) (pow2 48) (+ (pow2 48) 1) (pow2 62) (m63) (p/i64-end)
+    (+ (p/i64-end) 1) (- (p/u64-end) 2) (- (p/u64-end) 1) (- 0 (p/i64-end)) (- 1 (p/i64-end)) -2 -1))
+;; Copy b from element i on, with element k set to x.
+(def- vary ((b (vec int)) (k int) (x int) (i int) (acc (vec int))) -> (vec int)
+  (if (= i (len b)) acc (vary b k x (+ i 1) (vec-push acc (if (= i k) x (dim b i))))))
+;; Rows of every varied request.
+(def- edge-rows ((es (list Edge)) (i int) (j int) (out !strbuf)) -> str
+  (cond ((null es) (strbuf-to-str out)) ((= i (len (edge-args (car es)))) (edge-rows (cdr es) 0 0 out))
+    ((= j (len (type-ends))) (edge-rows es (+ i 1) 0 out))
+    (t (let ((f (edge-row (car es))))
+         (edge-rows es i (+ j 1)
+           (push-row out (f (vary (edge-base (car es)) (dim (edge-args (car es)) i) (dim (type-ends) j) 0 (vec))) 0))))))
+;; True when no argument moved by 2^64 passes for the accepted one. It must be refused, raise or print another row.
+(def- unwrapped? ((es (list Edge)) (i int)) -> bool !try
+  (cond ((null es) t) ((= i (len (edge-args (car es)))) (unwrapped? (cdr es) 0))
+    (t (let* ((e (car es)) (f (edge-row e)) (b (edge-base e)) (k (dim (edge-args e) i))
+              (up (xa-try (lambda () (f (vary b k (+ (dim b k) (p/u64-end)) 0 (vec)))))))
+         (and (or (eq 'err (at up 0)) (not (equal (at up 1) (f b)))) (unwrapped? es (+ i 1)))))))
+;; True when every argument takes -2^63 as the word 2^63 and raises one below it.
+(def- floored? ((es (list Edge)) (i int)) -> bool !try
+  (cond ((null es) t) ((= i (len (edge-args (car es)))) (floored? (cdr es) 0))
+    (t (let* ((e (car es)) (f (edge-row e)) (b (edge-base e)) (k (dim (edge-args e) i)) (half (p/i64-end)))
+         (and (equal (f (vary b k (- 0 half) 0 (vec))) (f (vary b k half 0 (vec))))
+           (raises? (lambda () (f (vary b k (- -1 half) 0 (vec))))) (floored? es (+ i 1)))))))
+;; Compare the varied rows of one group with C and check that none of its arguments wraps.
+(def- edges ((name str) (want str) (es (list Edge))) -> i64 !try
+  (total (parity (cat "integer limits of " name) want (sha256 (edge-rows es 0 0 (strbuf-new 65536))))
+    (check (cat "no wrapped argument of " name) (unwrapped? es 0))))
+;; Slot offsets without the slot masks of the grid above.
+(def- wide-offset-row ((v (vec int))) -> (vec int)
+  (let ((w (dim v 0)) (a (dim v 1)) (b (dim v 2)) (s (dim v 3)))
+    (vec (p/rs-slot-off w a b s) (p/rs-result-off w a s) (p/ar-result-off w s) (p/ag-slot-off a s) (p/cap-slot-off a s)
+      (p/cap-zc-off w a s))))
+;; Checked reduction request with an independent output size.
+(def- request-row ((v (vec int))) -> (vec int)
+  (let ((a (p/reduce-args (p/make-ReduceReq (dim v 0) (dim v 1) (if (= 1 (dim v 2)) 8 0) (= 1 (dim v 3)) (= 1 (dim v 4))
+                            (dim v 5) (dim v 6) (dim v 7) (dim v 8) (= 1 (dim v 9))))))
+    (if (not (= (p/reduceargs-status a) 0)) (vec (p/reduceargs-status a))
+      (vec 0 (p/reduceargs-off a) (p/reduceargs-numel a) (p/reduceargs-chunk a)))))
+;; Header of a setup record with separate aux words, and of the same record after a vote.
+(def- header-row ((v (vec int))) -> (vec int)
+  (let ((r (c/setup-record (dim v 0) 1 1 t (dim v 1) (dim v 2) (a-name 1))))
+    (words (words (vec) r 0 40) (whole (c/record-vote r (dim v 3) t)) 0 40)))
+;; The three group votes on valid records.
+(def- group-row ((v (vec int))) -> (vec int)
+  (let ((w (dim v 0)))
+    (vec (flag (c/records-ok? (cp-group) w (dim v 1) (dim v 2)))
+      (flag (c/cp-records-ok? (cp-group) w (dim v 3) (dim v 4))) (flag (c/cap-records-ok? (cap-group) w)))))
+;; Every integer field of one capture record.
+(def- cap-fields-row ((v (vec int))) -> (vec int)
+  (words (vec) (c/cap-record (c/make-CapRec (dim v 0) (dim v 1) t t t (dim v 2) (dim v 3) (dim v 4) (dim v 5) (dim v 6)
+                               (dim v 7) (dim v 8) (dim v 9) (dim v 10) (a-name 1))) 0 96))
+;; Rank and phase of a setup record. C packs them side by side, so only their wrapping is checked.
+(def- rank-phase ((rank int) (phase int)) -> str (c/setup-record (c/magic-dma) rank phase t 0 0 ""))
+;; Integer limits of the exported functions, one argument at a time.
+(def- limit-parity () -> i64 !try
+  (total
+    (edges "the segment geometry" "6765bf49ad9f9d57c07ce9578c4f1bbace41d7ce1f64f0a5ab5ef952894ac782"
+      (list (make-Edge (vec 4) (vec 0) size-row) (make-Edge (vec 4 1 2 3) (upto 0 4) wide-offset-row)
+        (make-Edge (vec 2 4096 8192 1 1) (upto 0 3) cp-offset-row) (make-Edge (vec 1 4 2 4096) (upto 0 4) lane-row)
+        (make-Edge (vec 3 1 4096) (vec 2) (lambda (v) (pairs (vec) (vec (p/ar-shard (dim v 2) (dim v 1) (dim v 0))) 0)))))
+    (edges "the collective plans" "1dac726567393b490758d8210945ed4d7464b83ace7ac3d3e2250971ac98ef20"
+      (list (make-Edge (vec 0 2 4 8 0) (upto 0 4) shape-row) (make-Edge (vec 1 2 8 4 0) (upto 1 4) shape-row)
+        (make-Edge (vec 0 2 0 0 0) (vec 1) shape-row) (make-Edge (vec 1 2 0 0 1) (vec 1) shape-row)
+        (make-Edge (vec 1 100 100 0 1) (upto 1 5) slice-row)
+        (make-Edge (vec 0 5 5 0 1) (upto 1 3) slice-row) (make-Edge (vec 5000) (vec 0) size-rule-row)
+        (make-Edge (vec 2 0 0 0 0 32 16 0 0 0) (vec 0 1 5 6) request-row)
+        (make-Edge (vec 2 0 1 1 1 100 100 0 16 0) (vec 0 1 5 6 7 8) request-row)
+        (make-Edge (vec 1 2 1 2 16 524288 1048576 5000) (upto 1 8) rs-plan-row)
+        (make-Edge (vec 9 1 2097152 1048576 2 1 0 1) (upto 0 7) rs-step-row)
+        (make-Edge (vec 5 1 8388608 1 2) (upto 0 5) ag-row) (make-Edge (vec 2 4096 4096) (upto 0 3) stride-row)
+        (make-Edge (vec 0 1 2) (upto 0 3) direction-row) (make-Edge (vec 3 1 2) (vec 0 2) direction-row)))
+    (edges "the capture plans" "8c788c020fde747685f7f790232ca8f3beb83e7b5cca698b94f3d172c3bba03b"
+      (list (make-Edge (vec 4 1 1 8 0 0 4194304 4194304 1 16) (vec 0 1 2 3 4 5 6 7 9) edge-pass-row)
+        (make-Edge (vec 4 1 2 8 0 0 65536 262144 1 16) (vec 0 1 2 3 5 6 7 9) edge-pass-row)
+        (make-Edge (vec 4 1 3 8 0 0 262144 65536 1 16) (vec 0 1 2 3 4 5 6 7 9) edge-pass-row)
+        (make-Edge (vec 2 8 8 8 8 4 8 64 0) (upto 0 9) rms-row)
+        (make-Edge (vec 0 1048577 2097152) (upto 0 3) cap-chunk-row)))
+    (edges "the records" "5cb3660e708345d40f16c8f625c7e4d0b835a28ace08690e0b29ea6d7a772295"
+      (list (make-Edge (vec (c/magic-dma) 4096 4096 2) (upto 0 4) header-row)
+        (make-Edge (vec 2 (c/magic-cp) 1 8192 12288) (upto 0 5) group-row)
+        (make-Edge (vec 3 1 16 5 11 12 13 14 15 16 17) (upto 0 11) cap-fields-row)
+        (make-Edge (vec 1 3 4096 4096 1 1 5000) (vec 0 1 2 3 4 6) rs-job-row)
+        (make-Edge (vec 4 2 256 4096 1 9 5000) (upto 0 7) cp-job-row)))
+    (check "a record word stops at -2^63"
+      (and
+        (floored? (list (make-Edge (vec (c/magic-dma) 4096 4096 2) (upto 0 4) header-row)
+                    (make-Edge (vec 1 1) (upto 0 2) (lambda (v) (bytes-row (rank-phase (dim v 0) (dim v 1)))))
+                    (make-Edge (vec 2 (c/magic-cp) 1 8192 12288) (vec 3 4) group-row)
+                    (make-Edge (vec 3 1 16 5 11 12 13 14 15 16 17) (upto 0 11) cap-fields-row)) 0)
+        (null (c/cp-job-record 2 1 1 16 0 0 (- -1 (p/i64-end))))))
+    (check "the remaining functions refuse wide arguments"
+      (and (= 0 (p/width (+ (p/u64-end) 8))) (null (c/reduce-bytes (vec "ab") (+ (p/u64-end) 8) 0 2))
+        (null (c/reduce-bytes (vec "ab") 8 (p/u64-end) 2)) (null (c/reduce-bytes (vec "ab") 8 0 (+ (p/u64-end) 2)))
+        (unwrapped? (list (make-Edge (vec 0 4 1 3 4096 0) (upto 0 5) span-row)) 0)
+        (raises? (lambda () (rank-phase (p/u64-end) 1))) (raises? (lambda () (rank-phase 0 (p/u64-end))))
+        (null (p/main-ranges (+ (p/u64-end) 2) 0)) (null (p/main-ranges 2 (p/u64-end)))))))
+
+;; Size thresholds with their neighbours, plus both ends of int64_t.
+(def- sizes-of-interest () -> (vec int)
+  (vec -1 0 1 15 16 108 109 8192 16383 16384 16385 32768 65535 65536 65537 131072 262143 262144 262145 524287 524288
+    524289 1048575 1048576 1048577 4194304 4194305 8388607 8388608 16777216 16777217 33554432 33554433 2592000000
+    2592000001 (pow2 62) (m63) (- 0 (p/i64-end))))
+;; Context-parallel byte requests around the page size and the 64 GiB limit.
+(def- stride-requests () -> (vec int)
+  (vec 0 1 4095 4096 4097 1048576 1431655765 5726621696 5726621697 4294967296 17179869184 68719476736 (pow2 62) -1
+    -4095 -4096 -4097))
+
+;; Segment, lane and range grids.
+(def- geometry-parity () -> i64
+  (total
+    (parity "constants and control offsets"
+      "378d37b8f5e8a9abca2e87b5f3da1a753d54d95c391ee5c5dcd6d0dcf33920b9" (sweep (vec (vec 0)) const-row))
+    (parity "segment sizes"
+      "918fd2dc2f3c3f4c36f9c96cf2a9a3a6588c3fe5fd55e09ef682b3a65bba19b6" (sweep (vec (upto 0 9)) size-row))
+    (parity "slot offsets"
+      "efd76b246728c79170d61b561261f38d99845da69d517c9975c7f49d5b8a4cb5"
+      (sweep (vec (upto 2 9) (upto 0 8) (upto 0 8) (upto 0 8)) offset-row))
+    (parity "context-parallel offsets"
+      "be53b9061e4fb35dfa4d8feebceda4a23317f7110159586f645009d2b0db51c0"
+      (sweep (vec
+          (upto 2 9) (vec 4096 8192 1048576 17179869184) (vec 4096 12288 17179869184) (upto 0 8) (upto 0 2))
+        cp-offset-row))
+    (parity "105 lane plans"
+      "1ce5bc8bf02d176904d1ad0fcae47acc56e7012a5fcaea5d47f5051f1eaf4b97"
+      (sweep (vec (upto 0 3) (upto 2 9) (upto 0 8) (vec 4096)) live-lane-row))
+    (parity "lane plan limits"
+      "3a2c1d314055c17967f2ca869be617021d768ae191f6587a56a3c4008d32f9e9"
+      (sweep (vec
+          (upto -1 4) (vec -1 0 1 2 3 8 9 256 257) (vec -1 0 1 2 7 8 255)
+          (vec -16 -1 0 1 8 15 16 4080 1048576 (pow2 55) (- (pow2 60) 16) (pow2 60) (pow2 62) (- (m63) 15) (m63)))
+        lane-row))
+    (parity "NUMA ranges"
+      "44de13e6070b021241e40e7f3d51291fbeb55cacb5f2fb027809d808272ddb52"
+      (sweep (vec (upto -1 10) (upto -1 10)) range-row))
+    (parity "AR shards"
+      "3e95b3e811eaf601a89ac60b77313963d0df5cdcb4bf5dbab8f3fd2b146aa85f"
+      (sweep (vec
+          (upto 1 9) (upto 0 8)
+          (vec 0 1 15 16 17 48 63 64 65 112 128 448 511 512 513 4096 65552 1048560 1048576 (+ (pow2 40) 48)))
+        shard-row))
+    (parity "worker spans"
+      "57dc240c483d0787771f701aaea655a7fda60177ffbca3e89d7a98bb22bb7f62"
+      (sweep (vec
+          (upto -1 4) (upto 1 10) (upto -1 9) (vec 0 1 3 7)
+          (vec 2 4 16 48 64 112 128 496 512 4096 65552 1048560 1048576) (upto 0 2))
+        span-row))))
+;; AG, RS, AR and context-parallel plan grids.
+(def- collective-parity () -> i64
+  (total
+    (parity "AG and RS shapes"
+      "de5abfbf2cb98636a044c01032bf89b43d1eefddc6ac47fdfa4fa4d1859f985a"
+      (sweep (vec
+          (upto 0 2) (vec -1 0 1 2 3 7 8 256 (pow2 62)) (vec -1 0 1 7 8 21 24 56 (pow2 60) (pow2 62) (m63))
+          (vec -1 0 1 3 7 8 24 56 168 192 (pow2 61) (pow2 62) (- (m63) 7) (m63)) (upto 0 2))
+        shape-row))
+    (parity "AR slice bounds"
+      "1d20a0f0ec714418aa8bdbc7a2e8ed8c0df5d461312b825c8f8a2cd42a3ba48f"
+      (sweep (vec
+          (upto 0 2) (vec -1 0 16 99 100 (m63)) (vec -1 0 16 99 100 (m63)) (vec -1 0 1 16 50 99 100 101 (m63))
+          (vec -1 0 1 16 50 84 99 100 (m63)))
+        slice-row))
+    (parity "AR chunk sizes, row blocks and timeouts"
+      "b72f5ea781dfb5efb2cb8b35c25fe2c75e3ed3f21dfae9ceaf92a0711bbd30d1"
+      (sweep (vec (sizes-of-interest)) size-rule-row))
+    (parity "reduction requests"
+      "6f1756ebeb222a05f9a883028bc57d5dc5eb488c6aa65159e258b87acde24275"
+      (sample 40000 (vec
+          (upto 0 2) (upto 0 2) (upto 0 2) (vec 0 1 2 2 3 8 8 9 256 257) (vec -1 0 0 0 1 2 255)
+          (vec -1 0 16 48 1000 131072 131072 8388608 (- (pow2 61) 1) (pow2 61) (pow2 62) (m63)) (upto 0 3)
+          (vec -1 0 0 16 48 (pow2 61)) (vec -1 0 16 48 131072 131072 (pow2 62)) (vec 0 0 0 1))
+        reduce-args-row))
+    (parity "RS and AR stream plans"
+      "c77d45e214f6476bf953f56bc8bcf78d6aa13956b3b86b7cff1cb3fa636d6cd8"
+      (sample 40000 (vec
+          (upto 0 2) (vec 2 3 8 8 8 1 9 256 257 0) (vec 0 0 1 1 2 7 8 255) (vec 2 4 2 4 2 4 3)
+          (vec 0 0 16 1000 0 16 -1 (pow2 60) (pow2 61) (m63))
+          (vec 0 1 8 16 65535 65536 65540 131071 131072 (pow2 30) (pow2 20) -1 (pow2 60) (pow2 61) (pow2 62))
+          (vec 1 131072 262144 1048576 1048576 0 -1 (m63)) (vec -5 0 1 5000))
+        rs-plan-row))
+    (parity "RS and AR chunks"
+      "65db89de2a87b98a9067a90e6653445d959603b376adbc2df44b2be3e5b230fa"
+      (sweep (vec
+          (vec -1 0 1 7 8 (- (m63) 1) (m63)) (vec -1 0 1 2 7 8 (pow2 62)) (vec -1 0 1 18 131072 1048592 (pow2 40))
+          (vec 0 1 131072 1048576) (vec 1 2 8 9) (vec 0 1 8) (upto 0 4) (upto 0 2))
+        rs-step-row))
+    (parity "AG chunks"
+      "19b18b4b9cb621bb2a28a411376c55defc68ad83dda284ed764b21159fad3b1f"
+      (sweep (vec
+          (vec -1 0 1 3 4 5 (- (m63) 2) (- (m63) 1) (m63)) (vec -1 0 1 2 3 7 8 (pow2 62))
+          (vec -1 0 1 16 4194303 4194304 4194305 33554432 33554433 (pow2 62) (- (m63) 4194303) (- (m63) 4194302)
+            (m63))
+          (vec 0 1 7 8) (vec 1 2 8 9))
+        ag-row))
+    (parity "context-parallel strides"
+      "e4c3c1ff22d35cb86d1eb32c381c549075b6439fd8e96c8fc86a76c67a4dc8f6"
+      (sweep (vec (vec -1 1 2 3 4 5 6 7 8 9) (stride-requests) (stride-requests)) stride-row))
+    (parity "context-parallel directions"
+      "3f45b909fe9c2ec3284ab4a66d6099338341956484fdac55efcd877e199acc68"
+      (sweep (vec (upto -2 8) (vec (- 0 (p/i64-end)) -1 0 1 2 (m63)) (upto -2 8)) direction-row))))
+;; Capture route and pass grids.
+(def- capture-parity () -> i64
+  (total
+    (parity "4830 capture plans"
+      "8551fda0d3fa9d078efa3a2307fbe8e0b0056fb59921654c51345e2c151911ea"
+      (sweep (vec
+          (upto 2 9) (upto 0 8) (upto 1 4) (vec 0 8)
+          (vec 16 1024 8192 32768 65520 65536 65552 107520 131072 262144 524272 524288 524304 786432 786448 1048576
+            1048592 1075200 2097152 5376000 5505024 16777216 107520000))
+        live-pass-row))
+    (parity "capture plan limits"
+      "cd51a04e4fc16ea92b1c5e979ef05515074314135716819a6e87e566a7704719"
+      (sample 60000 (vec
+          (vec -1 1 2 2 3 4 5 8 8 9) (vec -1 0 0 1 2 7 8) (vec 0 1 1 1 2 2 3 3 4) (vec 0 0 8 8 8 1 7 -8)
+          (vec -1 0 0 1 2 3) (vec 0 0 0 16 8 1 -16 (- 8 (p/i64-end)))
+          (vec 0 16 24 65520 65536 65552 107520 131072 524272 524288 524304 1048576 1048592 1075200 2097152 5376000
+            (pow2 40) -16 -1)
+          (vec 0 16 24 8192 65520 65536 112352 112368 131072 262144 524288 524304 786432 786448 1048576 (pow2 40) -16
+            -1)
+          (vec 0 0 0 1) (vec 0 16 65536 524288 -1))
+        edge-pass-row))
+    (parity "fused RMSNorm requests"
+      "f01259004cb611b00a3f0a11012b8156e1c6f170a1fefebe713402c39441de43"
+      (sample 20000 (vec
+          (vec 2 3 8 8 8 1 9) (vec 8 8 8 8 0) (vec 8 8 8 8 7) (vec 8 8 8 8 0) (vec 8 8 -1 -5 0 7)
+          (vec 1 1 4 108 0 -1) (vec 8 8 16 4096 0 4 12 -8 -1) (vec 16 65536 1048576 1048576 1048577 1048592 0 -1)
+          (vec 0 0 16 -16 8 1))
+        rms-row))
+    (parity "capture chunk and CTA counts"
+      "66c378ea7305a46833de49252c27a9b02638f3f58d6651f1ab8a97136422d876"
+      (sweep (vec
+          (vec 0 1 4 16 65535 65536 65537 131073 2097152 2097153 -1 -65536 -70000) (sizes-of-interest)
+          (vec 0 8 65536 299008 2097152))
+        cap-chunk-row))))
+;; Name, record, vote and job grids.
+(def- record-parity () -> i64
+  (let ((cp (cp-group)) (cap (cap-group)))
+    (total
+      (parity "name bytes"
+        "77912ea099066798dc1e8fdc55aa65d9bbe9329420fa23ea695c2b3057f14112"
+        (sweep (vec (upto 0 3) (upto 1 256) (upto 0 4)) name-byte-row))
+      (parity "name lengths"
+        "fc7ec4b7f7fa308c60f386918a9dfe58ce0c9a1f1cad7141dbc0f43b24cc6dd3"
+        (sweep (vec (upto 0 3) (upto 0 70)) name-length-row))
+      (parity "foreign names"
+        "f4750d7b5fe2a650d56bae6b19429bed171905ecc1fe1185112e840b0c1e0549"
+        (sweep (vec (upto 0 7)) (lambda (v) (name-row (a-name (dim v 0))))))
+      (parity "setup records"
+        "621306fed04ff0a9b133c97399a27af97c4d0b85050bc6d9189b81267a61f196"
+        (sweep (vec
+            (vec (c/magic-dma) (c/magic-cp)) (vec 0 1 7) (upto 1 4) (upto 0 2) (vec 0 4096 -7 (- 0 (p/i64-end)))
+            (upto 0 7) (vec 2 3) (upto 0 2))
+          setup-row))
+      (parity "setup votes"
+        "126fee6d572b2df424f0b65a50a28d2749c68fff01af31a60a00e10cc57d62dd"
+        (sweep (vec (vec 0 1 2 3 8 9) (upto 0 9) (upto 0 40) (vec 0 1 128 256)) (lambda (v) (vote-row cp v))))
+      (parity "capture records"
+        "dc03da83e81c248f8ba5d8e1993f59cf03e81b9c59a9b6a24c26c1a9ddd3a51a"
+        (sweep (vec
+            (vec 0 7 -1) (vec 1 3 256) (upto 0 2) (upto 0 2) (upto 0 2) (vec 1 32 255)
+            (vec 0 1 -1 (pow2 62) (- 0 (p/i64-end))) (upto 0 7) (vec 0 254))
+          cap-record-row))
+      (parity "capture votes"
+        "3c781b9196f65f20074cf73c2e1528f2343a011de4f92da7451ac93adb53a245"
+        (sweep (vec
+            (vec 0 2 3 8 9) (upto 0 9) (upto 0 96) (vec 0 1 2 128 256))
+          (lambda (v) (cap-vote-row cap v))))
+      (parity "shared GPUs"
+        "4b539d1183a9ec5fbbf959d73a975ef7047901eddc90687c84b0592b598b37ea"
+        (sweep (vec (upto 2 9) (upto 0 8) (upto 0 8) (upto 0 5)) (lambda (v) (duplicate-row cap v))))
+      (parity "missing capture identity"
+        "230ada6892132b314a88dd0e60cc8624e723b65be5023fe0add4386385d3c520"
+        (sweep (vec (vec 2 8) (upto 0 256)) (lambda (v) (cleared-row cap v))))
+      (parity "RS job records"
+        "36e678fb7cd9dd2a48142704af711a805ee9afc8522d4f05e436518734b960e6"
+        (sweep (vec
+            (vec -1 0 1 (m63)) (vec -1 0 3 (pow2 40)) (vec -1 0 16 (pow2 50)) (vec -1 0 1 1048576) (upto 0 4)
+            (upto 0 2) (vec 0 1 5000 (pow2 40)))
+          rs-job-row))
+      (parity "dKV job records"
+        "cdae67c88dbbb62e836a8ebf413f38e54051e2e2133493d4c752b9303aeafdb7"
+        (sweep (vec
+            (vec 1 2 3 8 9) (vec -1 0 1 2 7 8) (vec -1 0 1 256 257 (pow2 59) (pow2 60) (m63))
+            (vec -1 0 16 4096 (m63)) (vec -1 0 1 (- (m63) 1) (m63)) (vec -1 0 9 (m63)) (vec -1 0 1 5000))
+          cp-job-row)))))
+;; Rank-ordered sum, mean and max for every dtype.
+(def- reduction-parity () -> i64
+  (total
+    (parity "FP32 special pairs"
+      "4f2d209100d4f27e57e5e49fba62b41143a11af053f86efd389572deb8dc35c0" (pair-digest 0))
+    (parity "FP32 special triples"
+      "da47a26a3851c4a38bd0a951a9d980c15318ebc92cca895fbcc2171418d31e66" (triple-digest 0))
+    (parity "FP32 random rows in worlds of 1 to 8"
+      "87563e61946a9e5e13adf97cad2857ea1e663578d2b5b7dee8dd09f851d3ef9e" (sha256 (world-bytes 0 1 0 1 "")))
+    (parity "BF16 special pairs"
+      "1bb851b270a59f9b20dffef6c014bc8e2ac69b9594f1c9c90cce94cd414af978" (pair-digest 8))
+    (parity "BF16 special triples"
+      "789df869b5f2df1eee3d8ea6de32c7c5394ecede4e82e007c6c21130c1d53675" (triple-digest 8))
+    (parity "BF16 random rows in worlds of 1 to 8"
+      "cec297c3dba4e2eeadcb272b9e6ea0aa896d8de65eabbf0ef3b1d3790d77f3ca" (sha256 (world-bytes 8 1 0 1 "")))
+    (parity "all BF16 encodings"
+      "891a62c0b04fad4bda0fe40db730267625bddeda7039f644017271e48ba8ea5a" (all-digest 8))
+    (parity "FP16 special pairs"
+      "325b5c46216a09af0070018320bbd21f0087437a1051c61ddb5ccc7b42ec1b00" (pair-digest 7))
+    (parity "FP16 special triples"
+      "c54ed84d3b71adb7e356ada5cb6af36a10a72e8b937e67fa24d679c29bfeddbe" (triple-digest 7))
+    (parity "FP16 random rows in worlds of 1 to 8"
+      "89e601ebcbffe1c0abab14a83ef2bdd51ee2c23b9b1a695a899ae5a2962f3469" (sha256 (world-bytes 7 1 0 1 "")))
+    (parity "all FP16 encodings"
+      "f6888c40cf6de1d7838633237f84c8b70924b911d6eef19d06973d88d863815f" (all-digest 7))))
+
+;; Standalone and native runs share this entry.
+(def xa-cli-main () (!io !try)
+  (let ((n (total (lane-cases) (plan-cases) (address-cases) (register-cases) (frame-cases) (name-cases)
+             (reduce-cases)
+             (geometry-parity) (collective-parity) (limit-parity) (capture-parity)
+             (record-parity) (reduction-parity))))
+    (print (cat "[PASS] dist_shm_dma_plan: " (str n) " checks"))
+    0))

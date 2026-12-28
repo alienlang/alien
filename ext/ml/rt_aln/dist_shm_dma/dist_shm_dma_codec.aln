@@ -1,0 +1,212 @@
+;;; Record and reduction codecs for ext/ml/rt_dist_shm_dma.h: segment names, the 256-byte setup and capture
+;;; records with their votes, the worker job records and the rank-ordered host reduction.
+;;;
+;;; Scope: bytes in, bytes out. Creating or mapping a segment, exchanging records and running a collective stay
+;;; in the C header until follow-up changes port them. Nothing imports this module yet.
+;;;
+;;; Buffers are byte strings, so NaN payloads and signed zeros never pass through decimal text.
+(module dist_shm_dma_codec
+  (import dist_shm_dma_plan :as p)
+  (import dist_hostred_codec :only (index read-le push-le))
+  (export magic-dma magic-cp magic-cap prefix-dma prefix-cp prefix-cap
+    shm-name-ok? shm-name? record-name setup-record record-vote records-ok? cp-records-ok?
+    CapRec make-CapRec cap-record cap-records-ok? rs-job-record cp-job-record reduce-bytes)
+
+  ;; Little-endian "DMA1", the main channel records.
+  (def magic-dma () -> int 826363204)
+  ;; "DMA2", the context-parallel records.
+  (def magic-cp () -> int 843140420)
+  ;; "DMA3", the capture records.
+  (def magic-cap () -> int 859917636)
+  ;; Name prefix of the main segment.
+  (def prefix-dma () -> str "/alien-dma-")
+  ;; Name prefix of the context-parallel segment.
+  (def prefix-cp () -> str "/alien-cp-")
+  ;; Name prefix of the capture segment.
+  (def prefix-cap () -> str "/alien-dmacap-")
+
+  ;; Append each word of a fixed record at the same width. A word wider than 64 bits is an error.
+  (def- push-words ((out !strbuf) (xs (list int)) (n int)) -> !strbuf
+    (if (null xs) out (push-words (push-le out (p/u64 (car xs)) n) (cdr xs) n)))
+  ;; The 8 bits a record keeps of a rank, phase or CTA count.
+  (def- low8 ((x int)) -> int (mod (p/u64 x) 256))
+  ;; Append n zero bytes.
+  (def- pad ((out !strbuf) (n int)) -> !strbuf
+    (if (<= n 0) out (pad (strbuf-push-byte! out 0) (- n 1))))
+
+  ;; ASCII letters, digits, '-' and '_' are the only bytes a segment name may hold after its slash.
+  (def- name-byte? ((c i64)) -> bool
+    (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90)) (and (>= c 48) (<= c 57)) (= c 45) (= c 95)))
+  ;; Check every byte from i to the end.
+  (def- name-bytes? ((s str) (i i64)) -> bool
+    (or (= i (len s)) (and (name-byte? (byte s i)) (name-bytes? s (fx+ i 1)))))
+  ;; Accept prefix plus a non-empty tail under 64 bytes. A name from a peer cannot leave /dev/shm.
+  (def shm-name-ok? ((name str) (prefix str)) -> bool
+    (and (> (len prefix) 0) (> (len name) (len prefix)) (>= (len name) 2) (< (len name) 64)
+      (= (byte name 0) 47) (string-eq-at name 0 prefix) (name-bytes? name 1)))
+  ;; Accept a name of any of the three channels.
+  (def shm-name? ((name str)) -> bool
+    (or (shm-name-ok? name (prefix-dma)) (shm-name-ok? name (prefix-cp)) (shm-name-ok? name (prefix-cap))))
+  ;; End of a C string that starts at i and may not pass stop.
+  (def- c-end ((s str) (i i64) (stop i64)) -> i64
+    (if (or (fx>= i stop) (= (byte s i) 0)) i (c-end s (fx+ i 1) stop)))
+  ;; Segment name from the 64-byte field at off, cut at the first NUL or at 63 bytes, or nil unless rec is
+  ;; one whole record that holds the field. The name is not checked yet.
+  (def record-name ((rec str) (off i64)) -> (? str)
+    (if (or (not (= (len rec) 256)) (< off 0) (> off 192)) nil (sub rec off (c-end rec off (fx+ off 63)))))
+  ;; Append a 64-byte name field and the zero tail that completes a 256-byte record.
+  (def- finish-record ((out !strbuf) (name str) (used int)) -> str
+    (let ((n (c-end name 0 (if (< (len name) 63) (len name) 63))))
+      (strbuf-to-str (pad (strbuf-push-str! out (sub name 0 n)) (- 256 used n)))))
+
+  ;; RtDmaRec: magic, rank, ok, phase, two aux words, name. The name is stored unchecked, as readers must check it.
+  (def setup-record ((magic int) (rank int) (phase int) (ok bool) (aux0 int) (aux1 int) (name str)) -> str
+    (let* (((b !strbuf) (push-words (strbuf-new 256) (list magic (low8 rank) (if ok 1 0) (low8 phase)) 4))
+           ((b !strbuf) (push-words b (list aux0 aux1) 8)))
+      (finish-record b name 32)))
+  ;; Replace the phase and vote of a record, or nil unless rec is one whole record. Both record kinds keep them
+  ;; at bytes 8 to 15.
+  (def record-vote ((rec str) (phase int) (ok bool)) -> (? str)
+    (if (not (= (len rec) 256)) nil
+      (cat (sub rec 0 8) (strbuf-to-str (push-words (strbuf-new 8) (list (if ok 1 0) phase) 4)) (sub rec 16 256))))
+  ;; Check records from j to w: a wrong magic, rank, phase or a zero vote rejects the group.
+  (def- votes-ok? ((all str) (w int) (magic int) (phase int) (j int)) -> bool
+    (or (= j w)
+      (let ((o (* j 256)))
+        (and (= (read-le all o 4) magic) (= (read-le all (+ o 4) 4) j) (= (read-le all (+ o 12) 4) phase)
+          (not (= (read-le all (+ o 8) 4) 0)) (votes-ok? all w magic phase (+ j 1))))))
+  ;; True when the w gathered records are in rank order and all vote yes for this phase.
+  (def records-ok? ((all str) (w int) (magic int) (phase int)) -> bool
+    (and (> w 0) (<= w 8) (>= (len all) (* w 256)) (votes-ok? all w magic phase 0)))
+  ;; Compare one n-byte field of every record from j to w with x.
+  (def- field-same? ((all str) (w int) (off int) (n int) (x int) (j int)) -> bool
+    (or (= j w) (and (= (read-le all (+ (* j 256) off) n) x) (field-same? all w off n x (+ j 1)))))
+  ;; Context-parallel phase 1 also needs one stride pair on every rank.
+  (def cp-records-ok? ((all str) (w int) (kv int) (dkv int)) -> bool
+    (and (records-ok? all w (magic-cp) 1) (field-same? all w 16 8 (p/u64 kv) 0) (field-same? all w 24 8 (p/u64 dkv) 0)))
+
+  ;; Fields of a RtDmaCapRec. ctas and phase keep 8 bits. The 128-bit boot and device ids are two words each.
+  (struct CapRec (rank int) (phase int) (ok bool) (eligible bool) (force bool) (ctas int) (p2p-mask int)
+    (boot-lo int) (boot-hi int) (uuid-lo int) (uuid-hi int) (bdf int) (chunk-kb int) (min-bytes int) (name str))
+  ;; Encode one capture setup record.
+  (def cap-record ((r CapRec)) -> str
+    (let* (((b !strbuf) (push-words (strbuf-new 256)
+                          (list (magic-cap) (caprec-rank r) (if (caprec-ok r) 1 0) (low8 (caprec-phase r))
+                            (if (caprec-eligible r) 1 0) (if (caprec-force r) 1 0) (low8 (caprec-ctas r))
+                            (caprec-p2p-mask r)) 4))
+           ((b !strbuf) (push-words b
+                          (list (caprec-boot-lo r) (caprec-boot-hi r) (caprec-uuid-lo r) (caprec-uuid-hi r)
+                            (caprec-bdf r) (caprec-chunk-kb r) (caprec-min-bytes r)) 8)))
+      (finish-record b (caprec-name r) 88)))
+  ;; True when no record from q to w shares the device id or PCI address of record p.
+  (def- device-unique? ((all str) (w int) (p int) (q int)) -> bool
+    (or (= q w)
+      (let ((a (* p 256)) (b (* q 256)))
+        (and (not (= (read-le all (+ a 48) 16) (read-le all (+ b 48) 16)))
+          (not (= (read-le all (+ a 64) 8) (read-le all (+ b 64) 8))) (device-unique? all w p (+ q 1))))))
+  ;; Every record from p to w needs a device id and a PCI address that no later record repeats.
+  (def- devices-ok? ((all str) (w int) (p int)) -> bool
+    (or (= p w)
+      (let ((o (* p 256)))
+        (and (not (= (read-le all (+ o 48) 16) 0)) (not (= (read-le all (+ o 64) 8) 0))
+          (device-unique? all w p (+ p 1)) (devices-ok? all w (+ p 1))))))
+  ;; Capture phase 1: every rank eligible on one booted host with equal settings and a distinct GPU.
+  (def cap-records-ok? ((all str) (w int)) -> bool
+    (and (records-ok? all w (magic-cap) 1) (field-same? all w 16 4 1 0) (not (= (read-le all 32 16) 0))
+      (field-same? all w 32 16 (read-le all 32 16) 0) (field-same? all w 72 16 (read-le all 72 16) 0)
+      (field-same? all w 20 8 (read-le all 20 8) 0) (devices-ok? all w 0)))
+
+  ;; Timeout of a job record. C packs it above 16 flag bits, so only its low 48 bits survive, and 0 means 60 s.
+  (def- tmo48 ((ms int)) -> int (p/tmo-ms (mod (p/u64 ms) 281474976710656)))
+  ;; RtDmaRsJob, 48 bytes, or nil on a bad request. mode is 0 = RS mean, 1 = AR sum, 2 = AR mean. C takes every
+  ;; field as an int64_t, so the generation, counts and sizes must lie in 0 to 2^63 - 1. C packs the timeout as it
+  ;; is here, so -1 becomes 2^48 - 1.
+  (def rs-job-record ((g0 int) (nch int) (bytes int) (chunk int) (mode int) (half bool) (tmo int)) -> (? str)
+    (if (or (not (p/count? g0)) (not (p/count? nch)) (not (p/count? bytes)) (<= chunk 0) (not (p/count? chunk))
+            (< mode 0) (> mode 2) (not (p/word? tmo))) nil
+      (let* (((b !strbuf) (push-words (strbuf-new 48) (list g0 nch bytes chunk) 8))
+             ((b !strbuf) (push-words b (list mode (if half 1 0)) 4)))
+        (strbuf-to-str (push-le b (tmo48 tmo) 8)))))
+  ;; RtDmaCpJob, 40 bytes, or nil on a bad request. It runs after generation gen and step seq, and the four
+  ;; FP32 tensors of elems elements must fit the dKV stride. C replaces a timeout <= 0 before it packs this one.
+  (def cp-job-record ((w int) (steps int) (elems int) (stride int) (gen int) (seq int) (tmo int)) -> (? str)
+    (if (or (< w 2) (> w 8) (< steps 1) (>= steps w) (<= elems 0) (> (* elems 16) stride) (not (p/count? stride))
+            (< gen 0) (>= gen (- (p/i64-end) 1)) (not (p/count? seq)) (not (p/word? tmo))) nil
+      (strbuf-to-str (push-words (strbuf-new 40) (list (+ gen 1) steps elems seq (tmo48 (p/tmo-ms tmo))) 8))))
+
+  ;; FP32 values below are binary32 encodings in an i64. The BF16 and FP16 conversions stay local to keep this
+  ;; codec free of !ffi: cpu/bf16.aln and cpu/qdecode.aln have the same ones in modules that need it, and those
+  ;; in dist_hostred_codec are pure but private.
+
+  ;; Encoding without its sign.
+  (def- f32-mag ((u i64)) -> i64 (fxand u 2147483647))
+  ;; True for every NaN encoding.
+  (def- nan32? ((u i64)) -> bool (fx> (f32-mag u) 2139095040))
+  ;; FP32 add. The left NaN wins and turns quiet, and Inf - Inf gives the default NaN. C has no single payload
+  ;; rule: which NaN survives depends on the compiler, its flags and the vector or scalar path.
+  (def- f32-add ((u i64) (v i64)) -> i64
+    (cond ((nan32? u) (fxor u 4194304)) ((nan32? v) (fxor v 4194304))
+      ((and (fx= (f32-mag u) 2139095040) (fx= (f32-mag v) 2139095040) (not (fx= u v))) 4290772992)
+      (t (f64->f32-bits (f64+ (f32-bits->f64 u) (f32-bits->f64 v))))))
+  ;; FP32 max with the fmax rule of ncclMax: a number beats a NaN and +0 beats -0.
+  (def- f32-max ((u i64) (v i64)) -> i64
+    (cond ((nan32? u) v) ((nan32? v) u)
+      ((and (fx= (f32-mag u) 0) (fx= (f32-mag v) 0)) (fxand u v))
+      ((f64< (f32-bits->f64 u) (f32-bits->f64 v)) v)
+      (t u)))
+  ;; Round a positive significand to nearest, ties to even, after dropping shift bits.
+  (def- round-even ((x i64) (shift i64)) -> i64
+    (let* ((q (fxshr x shift)) (half (fxshl 1 (fx- shift 1))) (rem (fxand x (fx- (fxshl 1 shift) 1))))
+      (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
+  ;; FP32 bits to FP16 bits, rounding once. A NaN turns quiet and keeps its top payload bits.
+  (def- f32-to-f16 ((u i64)) -> i64
+    (let* ((sign (fxshl (fxshr u 31) 15)) (exp (fx- (fxand (fxshr u 23) 255) 127)) (frac (fxand u 8388607))
+           (sig (fx+ 8388608 frac)))
+      (fx+ sign
+        (cond ((fx= exp 128) (if (fx= frac 0) 31744 (fx+ 31744 (fxor (fxshr frac 13) 512))))
+          ((fx> exp 15) 31744)
+          ((fx< exp -25) 0)
+          ((fx>= exp -14) (fx+ (fxshl (fx+ exp 14) 10) (round-even sig 13)))
+          (t (round-even sig (fx- -1 exp)))))))
+  ;; Decode one element to FP32 bits. FP16 keeps its NaN payload.
+  (def- widen ((u i64) (dt int)) -> i64
+    (case dt
+      (8 (fxshl u 16))
+      (7 (if (fx= (fxand u 31744) 31744)
+           (fx+ (fx+ (fxshl (fxshr u 15) 31) 2139095040)
+             (if (fx= (fxand u 1023) 0) 0 (fxor (fxshl (fxand u 1023) 13) 4194304)))
+           (f64->f32-bits (f16-bits->f32 u))))
+      (else u)))
+  ;; Encode FP32 bits as one element, rounding once to nearest even.
+  (def- narrow ((u i64) (dt int)) -> i64
+    (case dt
+      (8 (if (nan32? u) (fxor (fxshr u 16) 64) (round-even u 16)))
+      (7 (f32-to-f16 u))
+      (else u)))
+  ;; Fold ranks i and up into acc in rank order.
+  (def- fold-ranks ((rows (vec str)) (i i64) (off int) (dt int) (op int) (acc i64)) -> i64
+    (if (= i (len rows)) acc
+      (let ((v (widen (index (read-le (at rows i) off (p/width dt))) dt)))
+        (fold-ranks rows (fx+ i 1) off dt op (if (= op 2) (f32-max acc v) (f32-add acc v))))))
+  ;; Multiply by the FP32 reciprocal of the rank count, as the C mean does.
+  (def- scale-mean ((u i64) (w i64)) -> i64
+    (cond ((fx= w 1) u) ((nan32? u) (fxor u 4194304))
+      (t (f64->f32-bits (f64* (f32-bits->f64 u) (f32-bits->f64 (f64->f32-bits (f64/ 1.0 (f64 w)))))))))
+  ;; Reduce and append the elements from off to n.
+  (def- reduce-from ((rows (vec str)) (off int) (n int) (dt int) (op int) (out !strbuf)) -> str
+    (if (>= off n) (strbuf-to-str out)
+      (let* ((es (p/width dt)) (sum (fold-ranks rows 1 off dt op (widen (index (read-le (at rows 0) off es)) dt))))
+        (reduce-from rows (+ off es) n dt op
+          (push-le out (narrow (if (= op 1) (scale-mean sum (len rows)) sum) dt) es)))))
+  ;; True when every row holds exactly n bytes.
+  (def- rows-sized? ((rows (vec str)) (i i64) (n int)) -> bool
+    (or (= i (len rows)) (and (= (len (at rows i)) n) (rows-sized? rows (fx+ i 1) n))))
+  ;; Reduce 1 to 8 equal byte rows in rank order in FP32 and round once to dt, or nil on a bad request.
+  ;; op 0 = sum, 1 = mean, 2 = max. dt is FP32, BF16 or FP16. C reduces sum and mean of FP32 and BF16 here and
+  ;; leaves max to its GPU kernels, so max follows the C TCP reducer and FP16 the C cast rules.
+  (def reduce-bytes ((rows (vec str)) (dt int) (op int) (n int)) -> (? str)
+    (let ((es (p/width dt)))
+      (if (or (= es 0) (< op 0) (> op 2) (< n 0) (not (= (mod n es) 0)) (< (len rows) 1) (> (len rows) 8)
+              (not (rows-sized? rows 0 n))) nil
+        (reduce-from rows 0 n dt op (strbuf-new (index n))))))
+)
