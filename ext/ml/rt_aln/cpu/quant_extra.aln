@@ -73,8 +73,8 @@
   (def- load-f32 ((ptr i64) (i i64)) -> f64 !ffi (ffi-read-f32 ptr (fx* i 4)))
   ;; Round once at the output element boundary.
   (def- store-f32! ((ptr i64) (i i64) (x f64)) -> i64 !ffi (ffi-write-f32 ptr (fx* i 4) x) 0)
-  ;; Match the precision of materialized f32 weights in reference GEMMs.
-  (def- round-f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+  ;; Match materialized f32 weights without boxing or a round trip through integer bits.
+  (def- round-f32 ((x f64)) -> f64 (f32-round x))
   ;; Preserve the IEEE sign bit when selecting or decoding a signed zero.
   (def- abs-f64 ((x f64)) -> f64 (bits->f64 (u64-and (f64->bits x) 9223372036854775807)))
   ;; Infinities and NaNs are not valid quantizer or scale inputs.
@@ -110,12 +110,22 @@
     (ensures (= result (+ lo (* 16 hi))))
     (fxor lo (fxshl hi 4)))
 
-  ;; E2M1 magnitudes, in code order, with the sign bit applied even to zero.
+  ;; E2M1's 16 values as binary32 words in nibble order: 0, 0.5, 1, 1.5, 2, 3, 4,
+  ;; 6, then their negatives (including negative zero). Emit a static literal.
+  (defmacro e2m1-table ()
+    (let* ((half (lambda (self xs sign acc)
+                   (if (null xs)
+                     (bytes-concat (reverse acc))
+                     (let ((hi (fxor sign (car xs))))
+                       (self self (cdr xs) sign
+                             (cons (cat (bytes-byte 0) (bytes-byte 0)
+                                        (bytes-byte (fxand hi 255)) (bytes-byte (fxshr hi 8))) acc))))))
+           (words '(0 16128 16256 16320 16384 16448 16512 16576)))
+      (cat (half half words 0 nil) (half half words 32768 nil))))
+
+  ;; Widen a decoded nibble without any runtime allocation or data-dependent dispatch.
   (def- e2m1 ((code i64)) -> f64
-    (let* ((mag (fxand code 7))
-           (x (cond ((fx= mag 0) 0.0) ((fx= mag 1) 0.5) ((fx= mag 2) 1.0) ((fx= mag 3) 1.5)
-                    ((fx= mag 4) 2.0) ((fx= mag 5) 3.0) ((fx= mag 6) 4.0) (t 6.0))))
-      (bits->f64 (u64-or (f64->bits x) (if (fx= (fxand code 8) 0) 0 9223372036854775808)))))
+    (bytes-f32-at (e2m1-table) (fxshl code 2)))
 
   ;; Saturate and round to the closest E2M1 code, ties to an even low bit.
   (def- e2m1-code ((x f64) (scale f64)) -> i64
@@ -194,13 +204,14 @@
         (fp4-pack-block! w q i end (fp4-scale block code s2))
         (fp4-encode! w q s block s2 (fx+ bi 1) nb))))
 
-  ;; Decode each E2M1 block using one scale lookup and a single f32 rounding.
+  ;; Decode both nibbles of each packed byte with the block scale already hoisted.
   (def- fp4-unpack-block! ((q i64) (w i64) (i i64) (end i64) (scale f64)) -> i64 !ffi
     (if (fx= i end)
       0
-      (progn
-        (store-f32! w i (f64* scale (e2m1 (nibble q i))))
-        (fp4-unpack-block! q w (fx+ i 1) end scale))))
+      (let ((codes (ffi-read-u8 q (fxshr i 1))))
+        (store-f32! w i (f64* scale (e2m1 (fxand codes 15))))
+        (store-f32! w (fx+ i 1) (f64* scale (e2m1 (fxshr codes 4))))
+        (fp4-unpack-block! q w (fx+ i 2) end scale))))
 
   ;; Decode all row-aligned blocks into the caller's output.
   (def- fp4-decode! ((q i64) (s i64) (w i64) (block i64) (s2 f64) (bi i64) (nb i64)) -> i64 !ffi
@@ -250,12 +261,16 @@
                  (_sc (check-fp4-scales s (fx* n (fx/ k block)) block)))
         (rt/ok-val (fp4-decode! q s w block s2 0 (fx* n (fx/ k block)))))))
 
-  ;; Accumulate one FP4 block in column order against the f32-dequantized weights.
+  ;; Load each packed byte once, but round each weight and add each product in column order.
   (def- fp4-dot-block ((x i64) (q i64) (ai i64) (wi i64) (end i64) (sc f64) (acc f64)) -> f64 !ffi
     (if (fx= wi end)
       acc
-      (let ((w (round-f32 (f64* sc (e2m1 (nibble q wi))))))
-        (fp4-dot-block x q (fx+ ai 1) (fx+ wi 1) end sc (f64+ acc (f64* (load-f32 x ai) w))))))
+      (let* ((codes (ffi-read-u8 q (fxshr wi 1)))
+             (lo (round-f32 (f64* sc (e2m1 (fxand codes 15)))))
+             (hi (round-f32 (f64* sc (e2m1 (fxshr codes 4)))))
+             (sum (f64+ (f64+ acc (f64* (load-f32 x ai) lo))
+                        (f64* (load-f32 x (fx+ ai 1)) hi))))
+        (fp4-dot-block x q (fx+ ai 2) (fx+ wi 2) end sc sum))))
 
   ;; Reuse each decoded scale across a complete FP4 dot-product block.
   (def- fp4-dot ((x i64) (q i64) (s i64) (ai i64) (wi i64) (end i64) (block i64) (s2 f64) (acc f64)) -> f64 !ffi
@@ -331,12 +346,16 @@
   ;; Bind the packed-u4 to dense-u4 direction.
   (def- int4-unpack ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (int4-codec st args nil))
 
-  ;; Dequantize one group with its own zero-point and scale, rounding weights to f32.
+  ;; Reuse each byte and both group parameters while preserving f32 rounding and K order.
   (def- int4-dot-group ((x i64) (q i64) (ai i64) (wi i64) (end i64) (zp i64) (sc f64) (acc f64)) -> f64 !ffi
     (if (fx= wi end)
       acc
-      (let ((w (round-f32 (f64* (f64 (fx- (nibble q wi) zp)) sc))))
-        (int4-dot-group x q (fx+ ai 1) (fx+ wi 1) end zp sc (f64+ acc (f64* (load-f32 x ai) w))))))
+      (let* ((codes (ffi-read-u8 q (fxshr wi 1)))
+             (lo (round-f32 (f64* (f64 (fx- (fxand codes 15) zp)) sc)))
+             (hi (round-f32 (f64* (f64 (fx- (fxshr codes 4) zp)) sc)))
+             (sum (f64+ (f64+ acc (f64* (load-f32 x ai) lo))
+                        (f64* (load-f32 x (fx+ ai 1)) hi))))
+        (int4-dot-group x q (fx+ ai 2) (fx+ wi 2) end zp sc sum))))
 
   ;; Load group parameters in weight-row order instead of using an activation scale.
   (def- int4-dot ((x i64) (q i64) (z i64) (s i64) (ai i64) (wi i64) (end i64) (g i64) (acc f64)) -> f64 !ffi
