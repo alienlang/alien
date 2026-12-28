@@ -1,0 +1,181 @@
+;;; Write-ahead log rotation of an AlienDB Mobile database, in plain sequence (pure, --caps none --strict-types).
+;;; Replaces the resumable walker adm_s_rotate_walk, its request loop, and the salt tables adm_s_seal_{build,commit}_man_salts.
+;;; A running rotation, the first write after a deferred open, and an open that starts its log at once share one write
+;;; path but differ in what a failure does to the handle.
+(module direct_rotate
+  (export Verdict Keep Poison PoisonNow Rotated rotated-seq rotated-name rotated-gen rotated-salts rotated-obsolete
+    RotateFail rotatefail-st rotatefail-verdict rotatefail-admr
+    WalLog make-wallog rotate-log rotate-late rotate-open)
+
+  (import macros :only (let-result))
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.store :as st)
+  (import direct_state :as ds)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+
+  ;; What a failed rotation does to its handle: nothing, poison it, or poison it and drop the deferred open as well.
+  (data Verdict (Keep) (Poison) (PoisonNow))
+
+  ;; A finished rotation: the active log, the manifest generation, the salts now listed, and files made obsolete.
+  (struct Rotated (seq i64) (name str) (gen i64) (salts (list dh/LogSalt)) (obsolete (list str)))
+
+  ;; A failed rotation: its status, its verdict, and the ADMR status when the engine refused it (else 0).
+  (struct RotateFail (st i64) (verdict Verdict) (admr i64))
+
+  ;; What rotation needs to know about the database: whether to flush, its manifest generation, and its log salts.
+  (struct WalLog (flush bool) (gen i64) (salts (list dh/LogSalt)))
+
+  ;; A new log with the manifest slot that lists it.
+  (struct NewLog (seq i64) (name str) (header str) (slot i64) (gen i64) (manifest str))
+
+  ;; Fail with st and verdict v.
+  (def- (fail a) ((st i64) (v Verdict)) -> (res/Result a RotateFail) (res/Err (make-rotatefail (ds/fail-st st) v 0)))
+
+  ;; Tell the engine that generation gen was never written, then fail.
+  (def- (fail-gen a !e) ((io (dh/CoreIo !e)) (gen i64) (st i64) (v Verdict)) -> (res/Result a RotateFail) !e
+    (progn (dh/tell io (pr/OP-MANIFEST-FAILED) (rp/ask-gen gen)) (fail st v)))
+
+  ;; ---- Salts ----
+
+  ;; Salt row of log seq, or nil.
+  (def- salt-of ((ss (list dh/LogSalt)) (seq i64)) -> (? dh/LogSalt)
+    (cond ((null ss) nil) ((fx= (dh/logsalt-seq (car ss)) seq) (car ss)) (t (salt-of (cdr ss) seq))))
+
+  ;; Salts of the logs a manifest lists, taking new for its own log. A listed log without a salt could never be opened.
+  (def- salts-for ((logs (list sg/LogEntry)) (old (list dh/LogSalt)) (new dh/LogSalt) (acc (list dh/LogSalt)))
+      -> (res/Result (list dh/LogSalt) i64)
+    (if (null logs)
+      (if (null acc) (res/Err (ds/ADM-BAD-RECORD)) (res/Ok (reverse acc)))
+      (let* ((q (sg/logentry-seq (car logs))) (s (if (fx= q (dh/logsalt-seq new)) new (salt-of old q))))
+        (if (null s)
+          (res/Err (ds/ADM-CORRUPT))
+          (salts-for (cdr logs) old new
+                     (cons (if (fx= q (dh/logsalt-seq new)) new (dh/make-logsalt q (dh/logsalt-salt s) 1 0)) acc))))))
+
+  ;; ---- Writing ----
+
+  ;; Write a new log header, flush it, and only then put the manifest that names it.
+  (def- (write-pair !e) ((io (dh/CoreIo !e)) (flush bool) (l NewLog) (header str) (manifest str)) -> i64 !e
+    (ds/try-ok (funcall (dh/coreio-write io) (newlog-name l) 0 header)
+      (ds/try-ok (if flush (funcall (dh/coreio-flush io) (newlog-name l)) (ds/ADM-OK))
+        (funcall (dh/coreio-put-slot io) (newlog-slot l) manifest))))
+
+  ;; Write the new log and manifest of a plaintext or sealed database. Returns the log salts to keep.
+  (def- (write-log !e) ((io (dh/CoreIo !e)) (w WalLog) (l NewLog)) -> (res/Result (list dh/LogSalt) i64) !e
+    (let ((sl (dh/coreio-seal io)) (h (newlog-header l)) (man (newlog-manifest l)) (seq (newlog-seq l)))
+      (if (null sl)
+        (dh/when-ok (write-pair io (wallog-flush w) l h man) nil)
+        (let-result ((salt (dh/nonzero-salt io)) (first (res/Ok (if (fx< (len h) 36) 1 (sg/read-u60 h 24))))
+                     (sealed (dh/checked-result (funcall (dh/sealio-log-header sl) seq first salt)))
+                     (_ (dh/when-ok (if (fx= (len sealed) 100) (ds/ADM-OK) (ds/ADM-CORRUPT)) nil))
+                     (m (match (sg/admn-decode man) ((res/Ok m) (res/Ok m))
+                          ((res/Err _) (res/Err (ds/ADM-BAD-RECORD)))))
+                     (salts (salts-for (sg/manifest-logs m) (wallog-salts w) (dh/make-logsalt seq salt first 0) nil))
+                     (sman (dh/checked-result (funcall (dh/sealio-manifest sl) man salts))))
+          (dh/when-ok (write-pair io (wallog-flush w) l sealed sman) salts)))))
+
+  ;; The finished rotation to l, once its manifest is published.
+  (def- done ((l NewLog) (salts (list dh/LogSalt)) (obsolete (list str))) -> Rotated
+    (make-rotated (newlog-seq l) (newlog-name l) (newlog-gen l) salts obsolete))
+
+  ;; ---- The three rotations ----
+
+  ;; Rotate a running database to the planned log seq. A failure after the engine accepted the plan either says by itself
+  ;; that storage is gone, or leaves the engine ahead of the files and poisons the handle.
+  (def (rotate-log !e) ((io (dh/CoreIo !e)) (w WalLog) (seq i64)) -> (res/Result Rotated RotateFail) !e
+    (if (fx< seq 1)
+      (fail (ds/ADM-BAD-ARG) (Keep))
+    (match (funcall (dh/coreio-random io) 8)
+      ((res/Err s) (fail s (Keep)))
+      ((res/Ok nonce)
+       (match (funcall (dh/coreio-send io) (pr/OP-MAINTAIN) (rp/ask-rotate seq nonce))
+         ((dh/Refused c) (res/Err (make-rotatefail (ds/fail-st (ds/admr->adm c)) (Keep) c)))
+         ((dh/Failed s) (if (ds/fatal-status-p s) (fail s (Keep)) (fail (if (fx< s 0) (ds/ADM-POISONED) s) (Poison))))
+         ((dh/Body body)
+          (match (rp/rotate-reply body)
+            ((res/Err g) (fail-gen io (if (null g) (fx+ (wallog-gen w) 1) g) (ds/ADM-POISONED) (Poison)))
+            ((res/Ok r)
+             (let ((gen (rp/rotatereply-gen r)) (name (rp/rotatereply-name r)))
+               (if (not (fx= (rc/parse-log-seq name) seq))
+                 (fail-gen io gen (ds/ADM-POISONED) (Poison))
+                 (publish-running io w (make-newlog seq name (rp/rotatereply-header r) (rp/rotatereply-slot r) gen
+                                                    (rp/rotatereply-manifest r)))))))))))))
+
+  ;; Write and publish the log of a running rotation.
+  (def- (publish-running !e) ((io (dh/CoreIo !e)) (w WalLog) (l NewLog)) -> (res/Result Rotated RotateFail) !e
+    (match (write-log io w l)
+      ((res/Err s) (if (ds/fatal-status-p s)
+                     (fail-gen io (newlog-gen l) s (Keep))
+                     (fail-gen io (newlog-gen l) (ds/ADM-POISONED) (Poison))))
+      ((res/Ok salts)
+       (match (dh/ask io (pr/OP-MANIFEST-PUBLISHED) (rp/ask-gen (newlog-gen l)))
+         ((res/Ok body) (res/Ok (done l salts (rp/published-reply body))))
+         ((res/Err s) (if (ds/fatal-status-p s) (fail s (Keep)) (fail (ds/ADM-POISONED) (PoisonNow))))))))
+
+  ;; Finish a deferred open before the first write: start log seq with the free bytes of the moment. The engine has left
+  ;; its deferred state once it accepts, so every later failure poisons the handle for good.
+  (def (rotate-late !e) ((io (dh/CoreIo !e)) (w WalLog) (seq i64) (free i64)) -> (res/Result Rotated RotateFail) !e
+    (if (fx< seq 1)
+      (fail (ds/ADM-BAD-ARG) (Keep))
+    (match (funcall (dh/coreio-random io) 8)
+      ((res/Err s) (fail s (Keep)))
+      ((res/Ok nonce)
+       (match (funcall (dh/coreio-send io) (pr/OP-OPEN-END) (rp/ask-open-end-late seq nonce free))
+         ((dh/Refused c) (res/Err (make-rotatefail (ds/fail-st (ds/admr->adm c)) (Keep) c)))
+         ((dh/Failed s) (fail s (if (fx< s 0) (Keep) (PoisonNow))))
+         ((dh/Body body)
+          (let* ((r (rp/open-end-reply body)) (n (len (rp/openendreply-name r))) (slot (rp/openendreply-slot r))
+                 (degraded (rp/openendreply-degraded r)) (man (rp/openendreply-manifest r)))
+            (if (or (not (rp/openendreply-ok r)) (fx< n 1) (not (rp/openendreply-writable r)) degraded
+                  (rp/openendreply-fence r)
+                    (not (or (fx= slot 0) (fx= slot 1))) (not (fx= (len man) (sg/ADMN-SLOT-BYTES))))
+              (fail-late io r (if degraded (ds/ADM-DUR-DEGRADED) (ds/ADM-BAD-RECORD)))
+              (match (new-log-of r (rc/parse-log-seq (rp/openendreply-name r)))
+                ((res/Err s) (fail s (PoisonNow)))
+                ((res/Ok l) (publish-late io w l)))))))))))
+
+  ;; Fail a deferred open whose reply can't be used, naming the generation it wrote when it can still be read.
+  (def- (fail-late a !e) ((io (dh/CoreIo !e)) (r rp/OpenEndReply) (st i64)) -> (res/Result a RotateFail) !e
+    (if (rp/openendreply-writable r)
+      (match (sg/admn-slot-header (rp/openendreply-manifest r))
+        ((res/Ok h) (fail-gen io (sg/slotheader-generation h) st (PoisonNow)))
+        ((res/Err _) (fail st (PoisonNow))))
+      (fail st (PoisonNow))))
+
+  ;; The log that an open-end reply starts as seq, or BAD_RECORD.
+  (def- new-log-of ((r rp/OpenEndReply) (seq i64)) -> (res/Result NewLog i64)
+    (match (sg/admn-slot-header (rp/openendreply-manifest r))
+      ((res/Err _) (res/Err (ds/ADM-BAD-RECORD)))
+      ((res/Ok h)
+       (if (fx< seq 1)
+         (res/Err (ds/ADM-BAD-RECORD))
+         (res/Ok (make-newlog seq (rp/openendreply-name r) (rp/openendreply-header r) (rp/openendreply-slot r)
+                              (sg/slotheader-generation h) (rp/openendreply-manifest r)))))))
+
+  ;; Prepare the files for a first write, then write and publish the log of a deferred open.
+  (def- (publish-late !e) ((io (dh/CoreIo !e)) (w WalLog) (l NewLog)) -> (res/Result Rotated RotateFail) !e
+    (match (prepare-and-write io w l)
+      ((res/Err s) (fail-gen io (newlog-gen l) s (PoisonNow)))
+      ((res/Ok salts)
+       (match (dh/ask io (pr/OP-MANIFEST-PUBLISHED) (rp/ask-gen (newlog-gen l)))
+         ((res/Ok body) (res/Ok (done l salts (rp/published-reply body))))
+         ((res/Err s) (fail s (PoisonNow)))))))
+
+  ;; Mark the edition as written to, then write the new log.
+  (def- (prepare-and-write !e) ((io (dh/CoreIo !e)) (w WalLog) (l NewLog)) -> (res/Result (list dh/LogSalt) i64) !e
+    (let ((s (funcall (dh/coreio-prepare io)))) (if (fx= s 0) (write-log io w l) (res/Err (ds/fail-st s)))))
+
+  ;; Write the log that an opening database starts at once. The open itself publishes it, and any failure ends the open.
+  (def (rotate-open !e) ((io (dh/CoreIo !e)) (w WalLog) (r rp/OpenEndReply) (seq i64)) -> (res/Result Rotated i64) !e
+    (if (not (st/engine-file-name-p (rp/openendreply-name r)))
+      (res/Err (ds/ADM-BAD-RECORD))
+      (match (new-log-of r seq)
+        ((res/Err s) (res/Err s))
+        ((res/Ok l)
+         (match (prepare-and-write io w l)
+           ((res/Err s) (res/Err s))
+           ((res/Ok salts) (res/Ok (done l salts nil)))))))))

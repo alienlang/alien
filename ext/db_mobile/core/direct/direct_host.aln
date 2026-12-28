@@ -1,0 +1,120 @@
+;;; The effects a direct AlienDB Mobile host supplies: engine, files, mappings, and encryption (pure declarations,
+;;; --caps none --strict-types). Checkpoint, rotation, and open call these closures in plain sequence, so there is no
+;;; phase number, request array, or resume loop. A pure stand-in needs no capability; the shipped host adds its own.
+(module direct_host
+  (export Reply Small Body Refused Failed SmallAll SmallSize SmallBusy SmallFail
+    LogSalt make-logsalt logsalt-seq logsalt-salt logsalt-first logsalt-end
+    LogWindow make-logwindow logwindow-seq logwindow-salt logwindow-first logwindow-cut logwindow-required
+    logwindow-end logwindow-end-recorded
+    SealIo make-sealio sealio-segment sealio-open-segment sealio-log-header sealio-open-log sealio-open-suspect
+    sealio-manifest
+    CoreIo make-coreio coreio-send coreio-random coreio-size coreio-read coreio-read-small coreio-write coreio-flush
+    coreio-close coreio-delete coreio-prepare coreio-put-slot coreio-attach coreio-cancelled coreio-seal
+    coreio-open-readback Readback make-readback readback-size readback-read readback-close
+    checked-result when-ok ask tell nonzero-salt Reclaim make-reclaim reclaim-kept reclaim-freed reclaim-obsolete)
+
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.store :as st)
+  (import db_mobile.scalar :as scalar)
+  (import direct_state :as ds)
+
+  ;; What the engine answers: a body, an ADMR error status, or no reply at all (the AdmStatus of the failed call).
+  (data Reply (Body (v pr/Mv)) (Refused (admr i64)) (Failed (st i64)))
+
+  ;; First read of a small file in one system call: all of it, only its size when it is larger than the buffer, a
+  ;; request to ask for the size separately, or an AdmStatus.
+  (data Small (SmallAll (b str)) (SmallSize (n i64)) (SmallBusy) (SmallFail (st i64)))
+
+  ;; Salt of one sealed log, with its first LSN and the last LSN that its manifest records (0 for none).
+  (struct LogSalt (seq i64) (salt str) (first i64) (end i64))
+
+  ;; Replay frames above cut through at least required. end bounds the scan (-1 means unbounded). When required is -1,
+  ;; a rescue may end early even when end-recorded is true.
+  (struct LogWindow (seq i64) (salt str) (first i64) (cut i64) (required i64) (end i64) (end-recorded bool))
+
+  ;; Encryption of one database. Each closure draws its own fresh salt unless it is given one.
+  (struct (SealIo !e)
+    (segment (fn (i64 str str) (res/Result str i64) !e))
+    (open-segment (fn (i64 str str) (res/Result str i64) !e))
+    (log-header (fn (i64 i64 str) (res/Result str i64) !e))
+    (open-log (fn (str LogWindow) (res/Result str i64) !e))
+    (open-suspect (fn (i64 str) (res/Result str i64) !e))
+    (manifest (fn (str (list LogSalt)) (res/Result str i64) !e)))
+
+  ;; Size and positional reader of one opened regular file. Close releases the same file even if validation fails.
+  (struct (Readback !e) (size i64) (read (fn (i64 i64) (res/Result str i64) !e)) (close (fn () i64 !e)))
+
+  ;; One open database as its host sees it. Files are named inside the edition; write at offset 0 replaces the file,
+  ;; delete also revokes the file's mapping and returns the bytes freed, and attach maps a file into the engine, or
+  ;; answers false when the engine wants it sent instead. seal is nil for a plaintext database.
+  (struct (CoreIo !e)
+    (send (fn (i64 pr/Mv) Reply !e))
+    (random (fn (i64) (res/Result str i64) !e))
+    (size (fn (str) (res/Result i64 i64) !e))
+    (read (fn (str i64 i64) (res/Result str i64) !e))
+    (read-small (fn (str i64) Small !e))
+    (write (fn (str i64 str) i64 !e))
+    (flush (fn (str) i64 !e))
+    (close (fn (str) i64 !e))
+    (delete (fn (str) (res/Result i64 i64) !e))
+    (prepare (fn () i64 !e))
+    (put-slot (fn (i64 str) i64 !e))
+    (attach (fn (str i64 i64 bool) (res/Result bool i64) !e))
+    (cancelled (fn () bool !e))
+    ;; Open and stat a regular file for readback, closing it on a failed stat.
+    (open-readback (fn (str) (? (Readback !e)) !e))
+    (seal (? (SealIo !e))))
+
+  ;; Normalize the failure payload of a host result.
+  (def (checked-result a) ((r (res/Result a i64))) -> (res/Result a i64)
+    (match r ((res/Ok _) r) ((res/Err s) (res/Err (ds/fail-st s)))))
+
+  ;; Turn a status into a Result that carries v.
+  (def (when-ok a) ((st i64) (v a)) -> (res/Result a i64) (if (fx= st 0) (res/Ok v) (res/Err (ds/fail-st st))))
+
+  ;; Send one request and take its body, with an engine error as its AdmStatus.
+  (def (ask !e) ((io (CoreIo !e)) (op i64) (body pr/Mv)) -> (res/Result pr/Mv i64) !e
+    (match (funcall (coreio-send io) op body)
+      ((Body v) (res/Ok v))
+      ((Refused c) (res/Err (ds/fail-st (ds/admr->adm c))))
+      ((Failed s) (res/Err (ds/fail-st s)))))
+
+  ;; Send one request that only informs the engine; a failure changes nothing the host could still do.
+  (def (tell !e) ((io (CoreIo !e)) (op i64) (body pr/Mv)) -> i64 !e
+    (match (ask io op body) ((res/Ok _) (ds/ADM-OK)) ((res/Err s) s)))
+
+  ;; True iff every byte of s is 0.
+  (def- all-zero-p ((s str) (i i64)) -> bool (or (fx>= i (len s)) (and (fx= (at s i) 0) (all-zero-p s (fx+ i 1)))))
+
+  ;; A fresh 24-byte salt. Eight unusable draws mean the random source is broken.
+  (def (nonzero-salt !e) ((io (CoreIo !e))) -> (res/Result str i64) !e (salt-loop io 8))
+
+  ;; Draw up to n more times.
+  (def- (salt-loop !e) ((io (CoreIo !e)) (n i64)) -> (res/Result str i64) !e
+    (if (fx= n 0)
+      (res/Err (ds/ADM-IO))
+      (match (funcall (coreio-random io) 24)
+        ((res/Err s) (res/Err (ds/fail-st s)))
+        ((res/Ok s) (if (and (fx= (len s) 24) (not (all-zero-p s 0))) (res/Ok s) (salt-loop io (fx- n 1)))))))
+
+  ;; Outcome of deleting obsolete files: the names to retry later and the bytes freed.
+  (struct Reclaim (kept (list str)) (freed i64))
+
+  ;; Delete the obsolete files among names. The active log and names that are not engine files are left alone and
+  ;; forgotten; a file that is already gone counts as deleted.
+  (def (reclaim-obsolete !e) ((io (CoreIo !e)) (active str) (names (list str))) -> Reclaim !e
+    (reclaim-loop io active names nil 0))
+
+  ;; Delete names one by one, keeping the failed ones in order.
+  (def- (reclaim-loop !e) ((io (CoreIo !e)) (active str) (names (list str)) (kept (list str)) (freed i64)) -> Reclaim !e
+    (cond
+      ((null names) (make-reclaim (reverse kept) freed))
+      ((or (equal (car names) active) (not (st/engine-file-name-p (car names))))
+       (reclaim-loop io active (cdr names) kept freed))
+      (t (match (funcall (coreio-delete io) (car names))
+           ((res/Ok n) (reclaim-loop io active (cdr names) kept
+                                      (if (and (fx>= n 0) (fx<= n (fx- (scalar/DBM-U60-MAX) freed)))
+                                        (fx+ freed n) freed)))
+           ((res/Err s) (reclaim-loop io active (cdr names)
+                                      (if (fx= s (ds/ADM-NOT-FOUND)) kept (cons (car names) kept)) freed)))))))

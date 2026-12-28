@@ -1,0 +1,1172 @@
+;;; tests/db_mobile/direct/direct_core_unit_driver.aln -- Contracts of ext/db_mobile/core/direct on a pure host, with
+;;; the expected answers written out. Runs without capabilities under tests/db_mobile/direct/direct_core_test.aln and
+;;; stays after the old walkers and their differential drivers are gone.
+
+(import result :as res)
+(import db_mobile.proto :as pr)
+(import db_mobile.segment :as sg)
+(import db_mobile.log :as lg)
+(import direct_state :as ds)
+(import direct_budget :as bg)
+(import direct_vector :as vx)
+(import direct_dispatch :as dd)
+(import direct_files :as df)
+(import direct_host :as dh)
+(import direct_reply :as rp)
+(import direct_ckpt :as ck)
+(import direct_rotate :as rot)
+(import direct_open :as op)
+
+;; True, or an error that names the failed contract.
+(def- want ((what str) (ok bool)) -> bool (or ok (error (cat "[FAIL] direct_core contract: " what))))
+
+;; ---- Handles, cancels, and memory ----
+
+;; Two databases in one table: what happens to one never shows in the other, and no handle comes back.
+(def- handles-ok () -> bool
+  (let* ((a (ds/handles-open (ds/handles-new) "a")) (b (ds/handles-open (car a) "b")) (t0 (car b))
+         (up (ds/handles-update t0 1 "a2")) (bad (ds/handles-poison up 1)) (r1 (ds/handles-get bad 1))
+         (r2 (ds/handles-get bad 2))
+         (d (ds/handles-drain bad)) (again (ds/handles-drain (car d))) (half
+                                                                         (ds/handles-drained (car d)
+                                                                           1)) (c1
+                                                                                 (ds/handles-begin-close half
+                                                                                   1)) (c2
+                                                                                         (ds/handles-begin-close half
+                                                                                           2)) (gone
+                                                                                                 (ds/handles-end-close
+                                                                                                   (car c1) 1)) (new
+                                                                                                                  (ds/handles-open gone "c")))
+    (and (want "handles count from 1" (and (fx= (cdr a) 1) (fx= (cdr b) 2) (fx= (ds/handles-count t0) 2)))
+         (want "update keeps to its handle" (and r1 r2 (equal (ds/handlerow-db r1) "a2")
+                                              (equal (ds/handlerow-db r2) "b")))
+         (want "poison keeps to its handle" (and (fx= (ds/handles-check-live bad 1) -13)
+                                              (fx= (ds/handles-check-live bad 2)
+                                                0) (fx= (ds/handles-check-live bad 3) -1)))
+         (want "a drain claims live and poisoned handles once"
+           (and (fx= (len (cdr d)) 2) (null (cdr again)) (fx= (ds/handles-check-live (car d) 2) -13)))
+         (want "a close waits for the drain" (and (null (cdr c2)) (not (null (cdr c1)))))
+         (want "a second close is refused" (null (cdr (ds/handles-begin-close (car c1) 1))))
+         (want "a closed handle never comes back" (and (fx= (cdr new) 3) (null (ds/handles-get (car new) 1))
+                                                    (fx= (ds/handles-check-live (car new) 1) -1)))
+         (want "64 databases fit" (fill-ok (ds/handles-new) 64)))))
+
+;; Open n more handles, then one too many.
+(def- fill-ok ((ht (ds/HandleTable str)) (n i64)) -> bool
+  (let ((r (ds/handles-open ht "x"))) (if (fx= n 0) (fx= (cdr r) 0) (and (fx> (cdr r) 0) (fill-ok (car r) (fx- n 1))))))
+
+;; A cancel stops only the attempt it was meant for, and never one that is publishing.
+(def- gate-ok () -> bool
+  (let* ((g0 (ds/gate-new)) (c (car (ds/gate-request-cancel g0))) (e (ds/gate-enter-publish c))
+         (retry (ds/gate-enter-publish (car e))) (late (ds/gate-request-cancel (car retry)))
+         (next (ds/gate-leave-publish (car retry))))
+    (and (want "cancel once" (and (cdr (ds/gate-request-cancel g0)) (not (cdr (ds/gate-request-cancel c)))))
+         (want "a cancelled attempt does not publish" (not (cdr e)))
+         (want "the retry publishes" (cdr retry))
+         (want "a publish is not cancelled" (not (cdr late)))
+         (want "the next attempt can be cancelled" (cdr (ds/gate-request-cancel next)))
+         (want "a consumed cancel is gone" (let ((x (ds/gate-consume-cancel c)))
+                                             (and (cdr x) (not (cdr (ds/gate-consume-cancel (car x))))))))))
+
+;; A refused reservation changes nothing, and a release can't free more than is held.
+(def- budget-ok () -> bool
+  (let* ((b0 (bg/budget-new 10000000 2 0)) (a (bg/budget-reserve b0 1 6000000 nil))
+         (b (bg/budget-reserve (car a) 1 6000000 nil)) (c (bg/budget-reserve (car b) 1 4000000 nil))
+         (d (bg/budget-reserve (car c) 1 0 nil)) (r (bg/budget-release (car c) 9 99999999)))
+    (and (want "a first database fits" (cdr a))
+         (want "a second one does not" (and (not (cdr b)) (fx= (bg/membudget-bytes (car b)) 6000000)
+                                         (fx= (bg/membudget-slots (car b)) 1)))
+         (want "a smaller one does" (cdr c)) (want "slots run out by themselves" (not (cdr d)))
+         (want "the system's word counts" (not (cdr (bg/budget-reserve b0 1 100 99))))
+         (want "release stops at 0" (and (fx= (bg/membudget-bytes r) 0) (fx= (bg/membudget-slots r) 0)))
+         (want "nothing wraps at 2^60" (and (not (cdr (bg/budget-reserve (car a) 0 1152921504606846975 nil)))
+                                         (null (bg/create-charge 1152921504606846975))
+                                         (res/err-p
+                                           (bg/select-charge 5 1 1 1152921504606846975
+                                             (vec 1 1 1152921504606846975)))))
+         (want "known statuses" (and (fx= (ds/admr->adm 914) -6) (fx= (ds/admr->adm 110) -10)
+                                  (fx= (ds/admr->adm 7777) -2) (fx= (ds/abi->adm -7) -13)
+                                  (fx= (ds/seal->adm -7) -18))))))
+
+;; ---- A pure host ----
+
+;; What the pure host answers: files, replies, and the one call that fails, by name or by name and file. Some names bend
+;; an answer instead: "long" reports st as every size, "more" reads a byte too many, "wide" seals too long a log header,
+;; and "lone" draws bytes that are 0 except for number st.
+(struct Sim (files (map str str)) (replies (map i64 pr/Mv)) (bad str) (st i64) (cancel bool) (sealed bool))
+
+;; Status of call.
+(def- hit ((s Sim) (call str)) -> i64 (if (equal (sim-bad s) call) (sim-st s) 0))
+;; Status of call on file nm.
+(def- hit-at ((s Sim) (call str) (nm str)) -> i64
+  (let ((f (hit s call))) (if (fx= f 0) (hit s (cat call " " nm)) f)))
+;; n zero bytes.
+(def- zeros ((n i64)) -> str (fill-byte n 0))
+;; A string of n copies of byte b.
+(def- fill-byte ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+;; v, or the failure of call.
+(def- (give a) ((s Sim) (call str) (v a)) -> (res/Result a i64) (if (equal (sim-bad s) call) (res/Err (sim-st s)) (res/Ok v)))
+;; Bytes of a file.
+(def- text ((s Sim) (nm str)) -> str (get-or (sim-files s) nm ""))
+;; Seal and open by adding and taking off a tag.
+(def- tag ((b str)) -> str (cat "sealed:" b))
+;; Inverse of tag.
+(def- untag ((b str)) -> str (if (string-eq-at b 0 "sealed:") (sub b 7 (len b)) ""))
+;; Padded fixture ciphertext opens to the header alone.
+(def- untag-log ((s Sim) (b str)) -> str
+  (if (equal (sim-bad s) "padded seal") (untag (sub b 0 43)) (untag b)))
+;; Key of the reply to a directory check: 4 for the first one, else 400 and the number of proofs it brings.
+(def- inspect-key ((b pr/Mv)) -> i64
+  (match b ((pr/MvList (vec _ (pr/MvList ps) _)) (if (fx= (len ps) 0) 4 (fx+ 400 (len ps)))) (_ 4)))
+;; Read at most n bytes from b, or simulate an oversized read.
+(def- sim-read ((s Sim) (b str) (o i64) (n i64)) -> (res/Result str i64)
+  (if (fx< n 0) (error "negative file size reached the read callback") nil)
+  (let ((start (if (fx> o (len b)) (len b) o)) (end (fx+ o n)))
+    (give s "read" (cat (sub b start (if (fx> end (len b)) (len b) end))
+                       (if (or (equal (sim-bad s) "more") (equal (sim-bad s) "overread")) "+" "")))))
+
+;; Host over s.
+(def- host ((s Sim)) -> (dh/CoreIo !pure)
+  (dh/make-coreio
+    (lambda ((o i64) (b pr/Mv)) -> dh/Reply
+      (let ((f (hit s (cat "send" (str o)))))
+        (if (not (equal (sim-bad s) (cat "send" (str o))))
+          (dh/Body (get-or (sim-replies s) (if (fx= o 4) (inspect-key b) o) (pr/MvList (vec (pr/MvInt 40)))))
+          (dh/Failed f))))
+    (lambda ((n i64)) -> (res/Result str i64)
+      (cond
+        ((equal (sim-bad s) "no rotation I/O") (error "unexpected random draw"))
+        ((equal (sim-bad s) "salt length") (res/Ok (cat "x" (zeros (fx- (sim-st s) 1)))))
+        (t (give s "random" (sub (if (equal (sim-bad s) "lone") (cat (zeros (sim-st s)) "x" (zeros 24))
+                              "random bytes, always these") 0 n)))))
+    (lambda ((nm str)) -> (res/Result i64 i64)
+      (cond ((equal (sim-bad s) "long") (res/Ok (sim-st s))) ((has (sim-files s) nm) (give s "size" (len (text s nm))))
+        (t (res/Err -3))))
+    (lambda ((nm str) (o i64) (n i64)) -> (res/Result str i64)
+      (if (equal (sim-bad s) "grow") (error "readback reopened the pathname") (sim-read s (text s nm) o n)))
+    (lambda ((nm str) (_x i64)) -> dh/Small
+      (cond ((equal (sim-bad s) "long") (dh/SmallSize (sim-st s)))
+            ((equal (sim-bad s) "overread") (dh/SmallSize (len (text s nm)))) ((fx= (hit s "small") 0) (dh/SmallAll (text s nm)))
+        (t (dh/SmallFail (sim-st s)))))
+    (lambda ((nm str) (_o i64) (_b str)) -> i64
+      (if (equal (sim-bad s) "no checkpoint write") (error "sealed checkpoint wrote a file") (hit-at s "write" nm)))
+    (lambda ((nm str)) -> i64
+      (if (equal (sim-bad s) "flush blocks slot") -7 (hit-at s "flush" nm))) (lambda ((_nm str))
+                                                                                                      -> i64
+                                                                                                  (hit s "close"))
+    (lambda ((nm str)) -> (res/Result i64 i64)
+      (cond
+        ((equal nm "log-8.adml") (if (equal (sim-bad s) "active delete") (error "active log deleted") (give s "delete" 10)))
+        ((and (equal (sim-bad s) "credit overflow") (equal nm "log-1.adml")) (res/Ok 1152921504606846975))
+        (t (give s "delete" 10)))) (lambda ()
+                                                                            -> i64
+                                                                        (hit s "prepare")) (lambda ((_n i64) (_b str))
+                                                                                                 -> i64
+                                                                                             (if (equal (sim-bad s) "flush blocks slot") (error "manifest write preceded log flush") (hit s "slot")))
+    (lambda ((_nm str) (_n i64) (_k i64) (_c bool))
+          -> (res/Result bool i64) (give s "attach" (not (equal (sim-bad s) "send instead"))))
+    (lambda () -> bool (sim-cancel s))
+    (lambda ((nm str)) -> (? (dh/Readback !pure))
+      (if (or (not (has (sim-files s) nm)) (equal (sim-bad s) "size"))
+        nil
+        (let* ((b (text s nm)) (opened (if (equal (sim-bad s) "grow") (cat b "+") b)))
+          (dh/make-readback (len b)
+            (lambda ((off i64) (n i64)) -> (res/Result str i64) (sim-read s opened off n))
+            (lambda () -> i64 0)))))
+    (if (not (sim-sealed s))
+      nil
+      (dh/make-sealio (lambda ((_k i64) (_nm str) (b str)) -> (res/Result str i64) (give s "seal" (tag b)))
+        (lambda ((_k i64) (_nm str) (b str)) -> (res/Result str i64) (give s "unseal" (untag b)))
+        (lambda ((_q i64) (first i64) (_x str)) -> (res/Result str i64)
+          (if (and (equal (sim-bad s) "check first LSN") (not (fx= first 41)))
+            (error "sealed log header received the wrong first LSN")
+            (give s "loghead" (cat "0123456789012345678901234567890123456789"
+                              "012345678901234567890123456789012345678901234567890123456789"
+                              (if (equal (sim-bad s) "wide") "+" "")))))
+        (lambda ((b str) (_w dh/LogWindow)) -> (res/Result str i64) (give s "openlog" (untag-log s b)))
+        (lambda ((_q i64) (b str)) -> (res/Result str i64) (give s "suspect" (untag-log s b)))
+        (lambda ((b str) (_s (list dh/LogSalt))) -> (res/Result str i64) (give s "manifest" (tag b)))))))
+
+;; Status of a result.
+(def- (st-of a) ((r (res/Result a i64))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) e)))
+
+;; ---- Checkpoint ----
+
+;; Register segment, and row segment with one empty table.
+(def- seg-bytes ((kind i64)) -> str
+  (let ((p (if (fx= kind 3) "registers"
+             (cat "ADRS" (bytes-u32 2) (bytes-u32 1) (bytes-u32 38) (bytes-u32 62) (bytes-u32 14) "ADSC" (bytes-u32 1)
+               "schema" (bytes-u32 5) (bytes-u32 0) (bytes-u32 0) (bytes-u32 62) (bytes-u32 62) (bytes-u32 66)
+               (bytes-u32 66)))))
+    (match (sg/adms-encode (sg/make-segheader kind "0123456789abcdef0123456789abcdef" 1 0 0 40 (len p) 3) p)
+      ((res/Ok b) b) ((res/Err e) (error (sg/seg-err-msg e))))))
+
+;; Manifest of generation 9 that lists the segments and log 8.
+(def- man-bytes () -> str
+  (let* ((row (lambda ((nm str) (k i64)) -> sg/SegEntry
+                (let ((b (seg-bytes k))) (sg/make-segentry k nm (len b) (bytes-u32-at b (fx- (len b) 4)) 40 0 0)))))
+    (match (sg/admn-encode (sg/make-manifest 9 2 1 8388608 "0123456789abcdef0123456789abcdef" 1 40 40 9 nil
+                             (list (sg/make-segentry 1 "genesis.adms" 100 5 0 0 0) (row "seg-3-0.adms" 2)
+                               (row "seg-3-1.adms" 3))
+                                             (list (sg/make-logentry 9 "log-9.adml" "saltsalt" 41 0))))
+      ((res/Ok s) s) ((res/Err e) (error (sg/seg-err-msg e))))))
+
+;; Run one checkpoint on s and return its status.
+(def- ckpt-st ((s Sim)) -> i64 (ckpt-with s (seg-bytes 2) nil))
+
+;; Run one checkpoint of row segment b that starts log 9, with that many files mapped (nil when none may be).
+(def- ckpt-with ((s Sim) (b str) (mapped (? i64))) -> i64
+  (let* ((r (rp/ckpt-reply (ckpt-body "seg-3-0.adms" b (if (sim-sealed s) "" "log-9.adml")
+                                  (if (sim-sealed s) "" (header)))))
+         (p (if (null r) nil (ck/ckpt-plan r t mapped nil))))
+    (if (null p) 99 (match (ck/ckpt-persist (host s) p)
+                      ((res/Ok m) (if (equal m (if (sim-sealed s) (tag (man-bytes)) (man-bytes))) 0 98))
+                      ((res/Err e) e)))))
+
+;; Checkpoint reply with row segment nm of bytes b, and log ln with header h.
+(def- ckpt-body ((nm str) (b str) (ln str) (h str)) -> pr/Mv
+  (pr/MvList (vec (pr/MvStr nm) (pr/MvBytes b) (pr/MvInt 0) (pr/MvInt 9) (pr/MvBytes (man-bytes))
+               (pr/MvStr "seg-3-1.adms") (pr/MvBytes (seg-bytes 3)) (pr/MvStr ln) (pr/MvBytes h))))
+
+;; Disk that holds the segments, sealed or not.
+(def- disk ((sealed bool)) -> (map str str)
+  (let ((f (lambda ((k i64)) -> str (if sealed (tag (seg-bytes k)) (seg-bytes k)))))
+    (put (put (map) "seg-3-0.adms" (funcall f 2)) "seg-3-1.adms" (funcall f 3))))
+
+;; A checkpoint commits, stops for a cancel, and reports each failed call and damaged file; then a retry commits.
+(def- ckpt-ok () -> bool
+  (let* ((plain (make-sim (disk nil) (map) "" 0 nil nil)) (sealed (make-sim (disk t) (map) "" 0 nil t))
+         (fails (lambda ((s Sim) (call str) (st i64)) -> i64 (ckpt-st (sim-with-st (sim-with-bad s call) st))))
+         (hurt (put (disk nil) "seg-3-0.adms" (cat (sub (seg-bytes 2) 0 149) "!"))))
+    (and (want "a plaintext checkpoint commits" (fx= (ckpt-st plain) 0))
+      (want "a sealed checkpoint commits" (fx= (ckpt-st sealed) 0))
+         (want "a cancel stops it" (and (fx= (ckpt-st (sim-with-cancel plain t)) -20)
+                                     (fx= (ckpt-st (sim-with-cancel sealed t)) -20)))
+         (want "a full disk passes through" (fx= (funcall fails plain "write" -10)
+                                              -10)) (want "a failed flush passes through"
+                                                      (fx= (funcall fails sealed "flush" -7) -7))
+         (want "a new file that does not read back is not corruption"
+           (and (fx= (ckpt-st (sim-with-files plain hurt)) -7) (fx= (ckpt-st (sim-with-files plain (map))) -7)))
+         (want "a sealed file that does not open is" (fx= (ckpt-st (sim-with-files sealed (disk nil))) -6))
+         (want "the wrong key passes through" (fx= (funcall fails sealed "unseal" -19) -19))
+         (want "a positive status never counts as success"
+           (and (fx= (funcall fails plain "write" 5) -1) (fx= (funcall fails plain "flush seg-3-0.adms" 5) -1)
+             (fx= (funcall fails plain "flush log-9.adml" 5) -1) (fx= (funcall fails sealed "flush" 5) -1)))
+         (want "the new log is written and flushed" (and (fx= (funcall fails plain "write log-9.adml" -10) -10)
+                                                      (fx= (funcall fails plain "flush log-9.adml" -7) -7)))
+         (want "a row segment can be mapped, but not below 84 bytes, nor as file 449"
+           (and (fx= (ckpt-with plain (zeros 84) 447) 0) (fx= (ckpt-with plain (zeros 83) 0) -7)
+             (fx= (ckpt-with plain (zeros 84) 448) -11)))
+         (want "a register segment is no row segment"
+           (let ((r (rp/ckpt-reply (ckpt-body "seg-3-1.adms" "" "" "")))) (and r (null (ck/ckpt-plan r t nil nil))))))))
+
+;; ---- Rotation ----
+
+;; Status and verdict (0 keep, 1 poison, 2 poison at once) of one rotation, or 0 and 0.
+(def- rotate-st ((late bool) (s Sim)) -> (pair i64 i64)
+  (let* ((w (rot/make-wallog t 8 nil)) (r (if late (rot/rotate-late (host s) w 9 5000) (rot/rotate-log (host s) w 9))))
+    (match r
+      ((res/Ok d) (if (and (fx= (rot/rotated-seq d) 9) (fx= (rot/rotated-gen d) 9)
+                        (equal (rot/rotated-obsolete d) (list "log-8.adml"))) (cons 0 0)
+                    (cons 99 0)))
+      ((res/Err f) (cons (rot/rotatefail-st f) (match (rot/rotatefail-verdict f) ((rot/Keep) 0) ((rot/Poison) 1)
+                                                 ((rot/PoisonNow) 2)))))))
+
+;; Replies of an engine that starts log 9.
+(def- rotate-replies () -> (map i64 pr/Mv)
+  (let ((m (pr/MvBytes (man-bytes))) (h (pr/MvBytes "header")) (n (pr/MvStr "log-9.adml")))
+    (put (put (put (map) 70 (pr/MvList (vec n h (pr/MvInt 0) (pr/MvInt 9) m))) 6
+           (pr/MvList (vec (pr/MvBool t) (pr/MvBool nil) (pr/MvInt 0) m n h (pr/MvNull) (pr/MvBool nil)))) 68
+      (pr/MvList (vec (pr/MvList (vec (pr/MvStr "log-8.adml"))))))))
+
+;; What each failure does to a running and to a deferred database.
+(def- rotate-ok () -> bool
+  (let* ((s (make-sim (map) (rotate-replies) "" 0 nil nil))
+         (f (lambda ((late bool) (call str) (st i64))
+                  -> (pair i64 i64) (rotate-st late (sim-with-st (sim-with-bad s call) st))))
+         (is (lambda ((what str) (r (pair i64 i64)) (st i64) (v i64))
+                   -> bool (want what (and (fx= (car r) st) (fx= (cdr r) v))))))
+    (and (is "a running rotation publishes" (rotate-st nil s) 0 0) (is "a deferred open publishes" (rotate-st t s) 0 0)
+         (is "no nonce, no harm" (funcall f nil "random" -16) -16
+           0) (is "an unreachable engine poisons" (funcall f nil "send70" -20) -13
+                1) (is "a trapped engine says so itself" (funcall f nil "send70" -14) -14 0)
+         (is "a failed write says so itself" (funcall f nil "write" -7) -7
+           0) (is "an odd write failure poisons" (funcall f nil "write" -1) -13
+                1) (is "a lost publish poisons" (funcall f nil "send68" -20) -13 2)
+         (is "a deferred open keeps its state until the engine answers" (funcall f t "send6" -20) -20
+           0) (is "and is poisoned after that" (funcall f t "prepare" -7) -7
+                2) (is "also by the publish" (funcall f t "send68" -14) -14 2)
+         (is "a wrong log poisons" (rotate-st nil
+                                     (sim-with-replies s
+                                       (put (rotate-replies) 70
+                                         (pr/MvList (vec (pr/MvStr "log-8.adml") (pr/MvBytes "h") (pr/MvInt 0)
+                                                      (pr/MvInt 9) (pr/MvBytes (man-bytes))))))) -13
+           1))))
+
+;; ---- Open ----
+
+;; An intact frame, which makes a suspect log dirty.
+(def- frame () -> str (match (lg/adml-frame-encode "saltsalt" 1 60 "acknowledged") ((res/Ok b) b)
+                        ((res/Err _) (error "frame"))))
+;; Header of log 8, which is empty.
+(def- header () -> str (match (lg/adml-header-encode 8 "saltsalt" 41) ((res/Ok b) b) ((res/Err e) (error e))))
+
+;; Open a database whose engine ends with end. Returns the outcome.
+(def- open-it ((end pr/Mv) (writable bool) (need bool) (bad str) (st i64)) -> (res/Result op/Opened i64)
+  (let* ((sel (rp/make-selectreply 0 9 2 1 8388608 1 40 40 8 (map) 1 41))
+         (names (pr/MvList (vec (pr/MvStr "log-8.adml"))))
+         (in (pr/MvList (vec (pr/MvInt 8) (pr/MvInt 3) (pr/MvList (vec)) names (pr/MvList (vec))
+                          (pr/MvBool nil)))) (s (make-sim (put (map) "log-8.adml" (header))
+                                                  (put (put (rotate-replies) 4 in) 6 end) bad st nil nil)))
+    (op/open-run (host s) (op/make-openplan sel nil 0 writable need t t nil nil) (list "manifest.0" "log-8.adml"))))
+
+;; The three ways an open ends, and how it fails.
+(def- open-ok () -> bool
+  (let* ((quiet (pr/MvList (vec (pr/MvBool t) (pr/MvBool nil) (pr/MvInt -1) (pr/MvBytes "") (pr/MvStr "")
+                             (pr/MvBytes "") (pr/MvNull) (pr/MvBool nil))))
+         (ro (pr/MvList (vec (pr/MvBool nil) (pr/MvBool t) (pr/MvInt -1) (pr/MvBytes "") (pr/MvStr "") (pr/MvBytes "")
+                          (pr/MvNull) (pr/MvBool nil))))
+         (now (get-or (rotate-replies) 6 (pr/MvNull))))
+    (and (want "a clean open waits with its log" (match (open-it quiet t t "" 0)
+                                                   ((res/Ok o)
+                                                    (and (fx= (op/opened-deferred o) 9) (fx= (op/opened-active o) 8)
+                                                      (fx= (op/opened-next-seq o) 10) (op/opened-writable o)
+                                                      (fx= (op/opened-lsn o) 40)
+                                                      (fx= (op/opened-next-ckpt o) 4))) (_ nil)))
+         (want "an open can start its log" (match (open-it now t t "" 0)
+                                             ((res/Ok o)
+                                              (and (fx= (op/opened-deferred o) 0)
+                                                (equal (op/opened-active-name o) "log-9.adml")
+                                                (null (op/opened-kept o)) (not (op/opened-more o))))
+                                             (_ nil)))
+         (want "a file that can't be deleted is kept"
+           (match (open-it now t t "delete" -16)
+             ((res/Ok o) (and (equal (op/opened-kept o) (list "log-8.adml")) (op/opened-more o))) (_ nil)))
+         (want "a degraded open is read-only" (match (open-it ro t nil "" 0)
+                                                ((res/Ok o) (and (not (op/opened-writable o)) (op/opened-degraded o)))
+                                                (_ nil)))
+         (want "unless the app needs to write" (fx= (st-of (open-it ro t t "" 0)) -8))
+         (want "a writable reply for a read-only store is refused" (fx= (st-of (open-it now nil nil "" 0)) -2))
+         (want "failures pass through" (and (fx= (st-of (open-it now t t "send5" -14)) -14)
+                                         (fx= (st-of (open-it now t t "slot" -7)) -7)))
+         (want "an empty higher log is clean" (op/suspect-log-clean-p (header)))
+         (want "one with a frame is not, wherever it lies"
+           (and (not (op/suspect-log-clean-p (cat (header) (frame))))
+             (not (op/suspect-log-clean-p (cat (header) "xyz" (frame) "tail")))))
+         (want "a cut frame is no frame" (op/suspect-log-clean-p (cat (header) (sub (frame) 0 30)))))))
+
+;; ---- Dispatch and files ----
+
+;; Reply of one durable write whose engine answers status first and then 0.
+(def- write-st ((op i64) (status i64) (full bool) (rot i64) (lsn i64)) -> str
+  (let* ((body (pr/MvList (vec (pr/MvInt lsn) (pr/MvBytes "frame") (pr/MvBool nil))))
+         (d (dd/make-durableio (lambda ((_retry bool)) -> (res/Result dd/Answer i64)
+                                 (res/Ok (dd/make-answer status "engine" body))) (lambda () -> bool full)
+              (lambda () -> i64 rot) (lambda ((_f rp/DurableFrame)) -> (res/Result dd/Answer i64)
+                                       (res/Ok (dd/make-answer 0 "published" body))))))
+    (match (dd/exec-durable op d) ((res/Ok r) r) ((res/Err e) (str e)))))
+
+;; Calls, writes, and store tables.
+(def- dispatch-ok () -> bool
+  (let ((admit (lambda ((k dd/CallKind) (tr dd/Transport) (down bool)) -> i64
+                 (match (dd/call-admit k tr (dd/SealReady) t down nil) ((res/Ok w) (if w 1 0)) ((res/Err e) e)))))
+    (and (want "a write answers with its publish" (equal (write-st 16 0 nil 0 5) "published"))
+      (want "a write without a frame is a bad reply" (equal (write-st 16 0 nil 0 0) "-2"))
+      (want "a refusal is the answer" (equal (write-st 16 914 nil 0 5) "engine"))
+         (want "a full log that can't rotate ends the write"
+           (and (equal (write-st 16 109 t -7 5) "-7") (equal (write-st 16 109 t 1 5) "-1"))) (want "one retry is enough"
+                                                    (equal (write-st 16 109 t 0 5) "engine"))
+         (want "a keyed read waits for traps" (fx= (funcall admit (dd/CallPoint) (dd/OnWorker) nil)
+                                                1)) (want "a dead engine is an unknown outcome"
+                                                      (fx= (funcall admit (dd/CallPlain) (dd/OnWorker) t) -14))
+         (want "a serve loop has no callbacks" (fx= (funcall admit (dd/CallExtern) (dd/OnServeLoop) nil) -12))
+         (want "locks exclude" (let ((l (df/locks-take (df/locks-new) "db")))
+                                 (and (fx= (cdr (df/locks-take (car l) "db")) -5)
+                                   (fx= (cdr (df/locks-take (car l) "other")) 0)
+                                   (fx= (cdr (df/locks-take (df/locks-release (car l) "db") "db")) 0))))
+         (want "a new log starts with nothing appended"
+           (let* ((l (df/ledger-claim (df/ledger-new) 7 7 36)) (r (if (null l) nil (df/ledger-find l 7))))
+             (and r (fx= (df/ledgerrow-offset r) 36) (fx= (df/ledgerrow-appended r) 0)
+               (fx= (df/ledgerrow-flushed r) 0))))
+         (want "a full quarantine blocks all" (df/edition-quar-has-p (quar-fill (df/edition-quar-new) 65) "other"
+                                                "ed")) (want "a quarantine names one edition"
+                                                         (let ((q (quar-fill (df/edition-quar-new) 64)))
+                                                           (and (df/edition-quar-has-p q "db" "e64")
+                                                             (not (df/edition-quar-has-p q "db" "e65"))
+                                                             (df/edition-quar-name-p q "db")
+                                                             (not (df/edition-quar-name-p q "other")))))
+         (want "paths stay inside" (and (null (df/path-normalize "/data/app2" "/data/app"))
+                                     (equal (df/path-normalize "/data/app/x//" "/data/app/")
+                                       (cons "/data/app/x" "/data/app"))
+                                     (res/none-p (df/path-parts "a/../b"))))
+         (want "a mapping has one row" (let* ((r (vx/make-mappedrow (vx/MapSegment) "seg-3-0.adms" "" 0 9 1))
+                                              (m (vx/mapped-add (vx/mapped-new) r))) (and m (null (vx/mapped-add m r))
+                                                                                       (null
+                                                                                         (vx/mapped-add
+                                                                                           (vx/mapped-new)
+                                                                                           (vx/make-mappedrow
+                                                                                             (vx/MapSegment) "x" "" 0
+                                                                                             9 0)))))))))
+
+;; Quarantine editions e1 to en of db.
+(def- quar-fill ((q df/EditionQuar) (n i64)) -> df/EditionQuar
+  (if (fx= n 0) q (quar-fill (df/edition-quar-mark q "db" (cat "e" (str n))) (fx- n 1))))
+
+;; ---- Limits ----
+
+;; n names of k bytes as a reply list.
+(def- names ((n i64) (k i64)) -> pr/Mv
+  (pr/MvList
+    (vec-make n
+      (pr/MvStr
+        (sub "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789" 0
+          k)))))
+;; Status of a directory reply with these obsolete and required names.
+(def- inspect-st ((obs pr/Mv) (req pr/Mv)) -> i64
+  (st-of (rp/inspect-reply (pr/MvList (vec (pr/MvInt 8) (pr/MvInt 3) obs req (pr/MvList (vec)) (pr/MvBool nil))) t)))
+;; Whether a drop receipt may retire a name of k bytes.
+(def- receipt-p ((k i64)) -> bool (match (names 1 k)
+                                    ((pr/MvList (vec x))
+                                     (not (null (vx/vec-receipt (vx/VecDrop) (pr/MvList (vec (pr/MvBool t) x))))))
+                                    (_ nil)))
+;; Status of an open whose engine has seen these log and checkpoint numbers.
+(def- numbers-st ((log i64) (ckpt i64)) -> i64
+  (let* ((sel (rp/make-selectreply 0 9 2 1 8388608 1 40 40 8 (map) 1 41))
+         (in (pr/MvList (vec (pr/MvInt log) (pr/MvInt ckpt) (pr/MvList (vec)) (pr/MvList (vec)) (pr/MvList (vec))
+                          (pr/MvBool nil)))) (s
+                                               (make-sim (map)
+                                                 (put (put (rotate-replies) 4 in) 6
+                                                   (get-or (rotate-replies) 6 (pr/MvNull))) "" 0 nil
+                                                  nil)))
+    (st-of (op/open-run (host s) (op/make-openplan sel nil 0 t t t t nil nil) nil))))
+
+;; Every limit holds at its last allowed value and not one past it.
+(def- limits-ok () -> bool
+  (let* ((max 1152921504606846975)
+         (hdr (lambda ((k i64)) -> bool (res/ok-p
+                                          (rp/rotate-reply
+                                            (pr/MvList
+                                              (vec (pr/MvStr "log-9.adml")
+                                                (pr/MvBytes
+                                                  (match (names 1 100)
+                                                    ((pr/MvList (vec (pr/MvStr s))) (sub (cat s s s) 0 k)) (_ "")))
+                                                (pr/MvInt 0) (pr/MvInt 9) (pr/MvBytes (man-bytes)))))))))
+    (and (want "512 files to load" (and (fx= (inspect-st (names 0 1) (names 512 9)) 0)
+                                     (fx= (inspect-st (names 0 1) (names 513 9)) -11)))
+         (want "32768 obsolete files" (and (fx= (inspect-st (names 32768 9) (names 0 1)) 0)
+                                        (fx= (inspect-st (names 32769 9) (names 0 1)) -2)))
+         (want "names of 63 bytes" (and (fx= (inspect-st (names 1 63) (names 1 63)) 0)
+                                     (fx= (inspect-st (names 1 64) (names 0 1)) -2)
+                                     (fx= (inspect-st (names 0 1) (names 1 64)) -2)))
+         (want "import names of 95 bytes" (and (receipt-p 95) (not (receipt-p 96)))) (want "log headers of 256 bytes"
+                                                                                       (and (funcall hdr 256)
+                                                                                         (not (funcall hdr 257))))
+         (want "numbers below 2^60 - 2" (and (fx= (numbers-st (fx- max 2) (fx- max 2)) 0)
+                                          (fx= (numbers-st (fx- max 1) 3) -6) (fx= (numbers-st 8 (fx- max 1)) -6)
+                                          (fx= (numbers-st max max) -6)))
+         (want "32768 files in a directory"
+           (let ((st (lambda ((n i64)) -> i64
+                       (st-of (op/open-run (host (make-sim (map) (map) "" 0 nil nil))
+                                (op/make-openplan (rp/make-selectreply 0 9 2 1 8388608 1 40 40 8 (map) 1 41)
+                                  nil 0 t t t t nil nil) (many n nil))))))
+             (and (fx= (funcall st 32768) -2) (fx= (funcall st 32769) -11))))
+         (want "file spans" (and (df/span-ok-p 0 max) (df/span-ok-p max 0) (df/span-ok-p 1 (fx- max 1))
+                              (not (df/span-ok-p 1 max)) (not (df/span-ok-p -1 1)) (not (df/span-ok-p 0 -1))))
+         (want "state codes of the C ABI" (equal (list (ds/db-state-code (ds/DbLive)) (ds/db-state-code (ds/DbClosing))
+                                                   (ds/db-state-code (ds/DbDraining)) (ds/db-state-code (ds/DbDrained))
+                                                   (ds/db-state-code (ds/DbClosed)) (ds/db-state-code (ds/DbPoisoned)))
+                                            (list 0 1 2 3 4 5))))))
+
+;; n names.
+(def- many ((n i64) (acc (list str))) -> (list str) (if (fx= n 0) acc (many (fx- n 1) (cons "x" acc))))
+
+;; ---- Edges: one value on each side of a comparison ----
+
+;; Statuses, budgets, and calls.
+(def- edge-calls-ok () -> bool
+  (let ((freed (bg/budget-release (car (bg/budget-reserve (bg/budget-new 10 4 0) 2 6 nil)) 1 4))
+        (one (bg/budget-new 100 1 0)))
+    (and (want "a failed step never reports success"
+           (equal (list (ds/fail-st 0) (ds/fail-st 5) (ds/fail-st -7)) (list -1 -1 -7)))
+         (want "a gate word keeps both bits"
+           (let ((g (ds/gate-from-word 7))) (and (ds/ckptgate-cancel g) (ds/ckptgate-publish g))))
+         (want "a release frees what it names"
+           (and (fx= (bg/membudget-bytes freed) 2) (fx= (bg/membudget-slots freed) 1)))
+         (want "the last free byte can be used"
+           (and (cdr (bg/budget-reserve one 1 100 100)) (not (cdr (bg/budget-reserve one 1 100 99)))))
+         (want "only override 2 vetoes the shell's mapping"
+           (match (bg/open-policy 0 0 nil t 3 t) ((res/Ok p) (bg/openpolicy-mmap p)) (_ nil)))
+         (want "a sealed database aborts a sync itself, but seals passes and steps"
+           (equal (list (dd/durable-op-status 50 t t nil) (dd/durable-op-status 51 t t nil)
+                    (dd/durable-op-status 52 t t nil)) (list -17 -17 0)))
+         (want "a report to the engine succeeds"
+           (fx= (dh/tell (host (make-sim (map) (map) "" 0 nil nil)) 68 (rp/ask-gen 1)) 0)))))
+
+;; A salt whose only nonzero byte is number i, or the failure to draw one.
+(def- lone-salt-st ((i i64)) -> i64
+  (st-of (dh/nonzero-salt (host (make-sim (map) (map) "lone" i nil nil)))))
+
+;; Whether token and owner may bind import nm when exactly they are expected.
+(def- bind-p ((token i64) (owner i64) (nm str)) -> bool (vx/bind-ok-p token owner nm token owner nm))
+
+;; Table of n mappings, or nil once one is refused.
+(def- mapped-fill ((m (? vx/Mapped)) (n i64)) -> (? vx/Mapped)
+  (if (or (null m) (fx= n 0)) m
+    (mapped-fill (vx/mapped-add m (vx/make-mappedrow (vx/MapSegment) (str n) "" 0 9 1)) (fx- n 1))))
+
+;; Whether a call may answer with these two counts and a retired name of k bytes.
+(def- counts-p ((mode vx/VecMode) (a i64) (b i64) (k i64)) -> bool
+  (not (null (vx/vec-receipt mode (pr/MvList (vec (pr/MvInt a) (pr/MvInt b) (pr/MvStr (zeros k))))))))
+
+;; Mappings, heap costs, and receipts.
+(def- edge-vectors-ok () -> bool
+  (let ((max 288230376151711743) (u32 4294967295))
+    (and (want "a salt needs one nonzero byte, anywhere"
+           (equal (list (lone-salt-st 0) (lone-salt-st 1) (lone-salt-st 23) (lone-salt-st 24)) (list 0 0 0 -16)))
+         (want "448 mappings fit" (and (mapped-fill (vx/mapped-new) 448) (null (mapped-fill (vx/mapped-new) 449))))
+         (want "an odd revoke result keeps the row" (null (vx/revoke-verdict 0 1 nil)))
+         (want "a binding needs a token, an owner, and a name"
+           (and (bind-p 1 1 "a") (not (bind-p 0 1 "a")) (not (bind-p 1 0 "a")) (not (bind-p 1 1 ""))
+             (not (vx/bind-ok-p 1 1 "a" 1 2 "a"))))
+         (want "a heap cost stays below 2^60"
+           (and (vx/vec-heap-cost max (fx+ max 1) 0 0) (null (vx/vec-heap-cost (fx+ max 1) (fx+ max 1) 0 0))))
+         (want "a positive export status is an error"
+           (match (vx/vec-export-next nil 1 nil 0) ((vx/ExportDone st) (fx= st -1)) (_ nil)))
+         (want "a drop leaves nothing"
+           (let ((r (vx/vec-receipt (vx/VecDrop) (pr/MvList (vec (pr/MvBool t) (pr/MvStr ""))))))
+             (and r (fx= (vx/vecreceipt-live r) 0) (fx= (vx/vecreceipt-shards r) 0))))
+         (want "receipts name at most 95 bytes and 2^32 - 1 shards"
+           (and (counts-p (vx/VecReopen) 5 1 95) (not (counts-p (vx/VecReopen) 5 1 96))
+             (counts-p (vx/VecRebuild) u32 5 95) (not (counts-p (vx/VecRebuild) u32 5 96))
+             (not (counts-p (vx/VecRebuild) (fx+ u32 1) 5 95)))))))
+
+;; Header of a sealed log with this version, whose checksum is off by d.
+(def- sealed-header ((version i64) (d i64)) -> str
+  (let ((h (cat "ADME" (bytes-u32 version) (zeros 88)))) (cat h (bytes-u32 (fx+ (crc32c-str 0 h 0 96) d)))))
+
+;; Directory of n tables of 2048 rows, each a million bytes after the last one.
+(def- wide-dir ((n i64) (pos i64)) -> str
+  (if (fx= n 0) ""
+    (cat (bytes-u32 n) (bytes-u32 0) (bytes-u32 2048) (bytes-u32 pos) (bytes-u32 (fx+ pos 500000)) (bytes-u32 0)
+      (wide-dir (fx- n 1) (fx+ pos 1000000)))))
+
+;; Number of blocks to read ahead for a segment head with n such tables.
+(def- ahead ((magic str) (version i64) (n i64)) -> i64
+  (len (df/middle-blocks (cat magic (bytes-u32 version) (bytes-u32 n) (bytes-u32 24) (zeros 8) (wide-dir n 1000000))
+         9000000)))
+
+;; Sizes, headers, and paths.
+(def- edge-files-ok () -> bool
+  (and (want "free bytes are exact up to 2^60 - 1"
+         (and (fx= (df/free-bytes 576460752303423487 2) 1152921504606846974)
+           (fx= (df/free-bytes 576460752303423488 2) 1152921504606846975)))
+       (want "a sealed log header has 100 bytes, its version, and its checksum"
+         (and (df/sealed-log-header-ok-p (sealed-header 66049 0))
+           (not (df/sealed-log-header-ok-p (cat (sealed-header 66049 0) "+")))
+           (not (df/sealed-log-header-ok-p (sealed-header 66050 0)))
+           (not (df/sealed-log-header-ok-p (sealed-header 66049 1)))))
+       (want "a footer that starts on a page is read from there"
+         (let ((p (df/read-plan 73748))) (and (fx= (df/readplan-tail-off p) 69632) (fx= (df/readplan-tail p) 4116))))
+       (want "the first four tables are read ahead"
+         (equal (list (ahead "ADRS" 2 1) (ahead "ADRS" 2 4) (ahead "ADRS" 2 5)) (list 2 8 8)))
+       (want "but only of a whole ADRS v2 head"
+         (and (fx= (ahead "ADRX" 2 1) 0) (fx= (ahead "ADRS" 3 1) 0) (null (df/middle-blocks "ADRS" 9000000))))
+       (want "a path name has at most 255 bytes"
+         (and (not (res/none-p (df/path-parts (cat "a/" (fill-byte 255 97)))))
+           (res/none-p (df/path-parts (cat "a/" (fill-byte 256 97))))))
+       (want "slashes at the end do not count, but the root stays"
+         (and (equal (df/path-normalize "/a///" "") (cons "/a" ""))
+           (equal (df/path-normalize "///" "/") (cons "/" "/"))))
+       (want "an empty root is the working directory" (equal (df/rootplan-start (df/root-plan "" "")) "."))))
+
+;; ---- Edges of replies ----
+
+;; List body of xs.
+(def- ml ((xs (vec pr/Mv))) -> pr/Mv (pr/MvList xs))
+;; xs and one more value.
+(def- more ((xs (vec pr/Mv))) -> pr/Mv (pr/MvList (vec-append xs (vec (pr/MvInt 0)))))
+;; Manifest choice that lists one segment name of k bytes.
+(def- select-p ((k i64)) -> bool
+  (let ((i (pr/MvInt 1)))
+    (not (null (rp/select-reply (ml (vec (ml (vec i i i i i i i i)) i i i
+                                      (ml (vec (ml (vec i (pr/MvStr (zeros k)) i i i i i))))
+                                      (ml (vec)))) 7)))))
+;; Name and header that an open-end reply with these two values still gives.
+(def- end-text ((nm pr/Mv) (h pr/Mv)) -> (pair str str)
+  (let ((r (rp/open-end-reply (ml (vec (pr/MvBool t) (pr/MvBool nil) (pr/MvInt 0) (pr/MvBytes "m") nm h (pr/MvNull)
+                                    (pr/MvBool t))))))
+    (cons (rp/openendreply-name r) (rp/openendreply-header r))))
+;; Whether a checkpoint reply may name log ln with a header of k bytes.
+(def- log-header-p ((ln str) (k i64)) -> bool (not (null (rp/ckpt-reply (ckpt-body "seg-3-0.adms" "" ln (zeros k))))))
+;; Number of values that an open request with these overrides sends.
+(def- begin-len ((verify i64) (fmt i64)) -> i64
+  (match (rp/ask-begin 1 t t 1 0 0 verify fmt) ((pr/MvList xs) (len xs)) (_ 0)))
+
+;; Values that are missing, extra, or of the wrong kind, and requests of every length.
+(def- edge-replies-ok () -> bool
+  (let* ((b (pr/MvBool t)) (i (pr/MvInt 1)) (y (pr/MvBytes "x")) (s (pr/MvStr "log-9.adml"))
+         (man (pr/MvBytes (man-bytes)))
+         (end (vec b (pr/MvBool nil) i man s y i b)) (real (pr/MvReal 1.5)) (no (ml (vec))))
+    (and (want "a number that is no integer fits only where any value does"
+           (and (rp/create-reply (ml (vec y y man real i))) (null (rp/write-reply (ml (vec real y b))))))
+         (want "a manifest slot has 65536 bytes"
+           (null (rp/create-reply (ml (vec y y (pr/MvBytes (cat (man-bytes) "+")) i i)))))
+         (want "segment names of 63 bytes" (and (select-p 63) (not (select-p 64))))
+         (want "an open-end reply has 8 values"
+           (and (rp/openendreply-ok (rp/open-end-reply (ml end)))
+             (not (rp/openendreply-ok (rp/open-end-reply (more end))))))
+         (want "a broken one keeps what came before"
+           (and (equal (end-text y y) (cons "" "")) (equal (end-text s s) (cons "log-9.adml" ""))))
+         (want "other replies have no extra value"
+           (and (res/err-p (rp/rotate-reply (more (vec s y i i man))))
+             (null (rp/sealed-sync-reply nil (more (vec y b b i i i))))
+             (res/err-p (rp/inspect-reply (more (vec i i no no no b)) t))))
+         (want "a new log has a header of 36 bytes; without one 64 are ignored"
+           (and (log-header-p "log-9.adml" 36) (not (log-header-p "log-9.adml" 37)) (log-header-p "" 64)
+             (not (log-header-p "" 65))))
+         (want "published names of 63 bytes, up to the first bad one"
+           (equal (rp/published-reply (ml (vec (ml (vec s (pr/MvStr (zeros 63)) s (pr/MvStr (zeros 64)) s)))))
+             (list "log-9.adml" (zeros 63) "log-9.adml")))
+         (want "either override sends both" (equal (list (begin-len 0 0) (begin-len 1 0) (begin-len 0 1)) (list 7 9 9)))
+         (want "suspects keep their order and leave room for the directory"
+           (match (rp/ask-suspects (list (cons 1 "a") (cons 2 "b") (cons 3 "c")) 65)
+             ((pr/MvList (vec _ (pr/MvList (vec _ (pr/MvList (vec (pr/MvInt q) _)) _)) (pr/MvInt room)))
+              (and (fx= q 2) (fx= room 65))) (_ nil))))))
+
+;; ---- Edges of a readback ----
+
+;; A table: its id, row count, unused bytes before its keys and before its offsets, the step from key to key, the second
+;; row's offset, and the bytes of row data.
+(struct Tab (id i64) (rows i64) (gap i64) (gap2 i64) (step i64) (second i64) (data i64))
+
+;; A sound table of n rows, two bytes each.
+(def- tab ((id i64) (n i64)) -> Tab (make-tab id n 0 0 1 2 (fx* 2 n)))
+;; Offset of the keys of a table at pos.
+(def- keys-at ((x Tab) (pos i64)) -> i64 (fx+ pos (tab-gap x)))
+;; Offset of its row offsets.
+(def- offs-at ((x Tab) (pos i64)) -> i64 (fx+ (keys-at x pos) (fx+ (fx* 8 (tab-rows x)) (tab-gap2 x))))
+;; Offset of its end.
+(def- tab-end ((x Tab) (pos i64)) -> i64 (fx+ (offs-at x pos) (fx+ (fx* 4 (fx+ (tab-rows x) 1)) (tab-data x))))
+
+;; Append n rising keys.
+(def- push-keys ((sb !strbuf) (i i64) (n i64) (step i64)) -> !strbuf
+  (if (fx= i n) sb (push-keys (strbuf-push-u64! sb (fx* step i)) (fx+ i 1) n step)))
+;; Append the n + 1 offsets of rows that start at d.
+(def- push-offs ((sb !strbuf) (i i64) (d i64) (x Tab)) -> !strbuf
+  (if (fx= i (tab-rows x))
+    (strbuf-push-u32! sb (fx+ d (tab-data x)))
+    (push-offs (strbuf-push-u32! sb (fx+ d (if (fx= i 1) (tab-second x) (fx* 2 i)))) (fx+ i 1) d x)))
+
+;; Append the directory rows of xs, the first of which starts at pos.
+(def- push-dir ((sb !strbuf) (xs (list Tab)) (pos i64)) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((x (car xs)) ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u64! sb (tab-id x)) (tab-rows x)))
+           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 (keys-at x pos)) (offs-at x pos))))
+      (push-dir (strbuf-push-u32! s2 (tab-end x pos)) (cdr xs) (tab-end x pos)))))
+
+;; Append the tables xs.
+(def- push-tabs ((sb !strbuf) (xs (list Tab)) (pos i64)) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((x (car xs)) ((s1 !strbuf) (push-keys (strbuf-push-str! sb (zeros (tab-gap x))) 0 (tab-rows x) (tab-step x)))
+           (d (fx- (tab-end x pos) (tab-data x))) ((s2 !strbuf) (push-offs (strbuf-push-str! s1 (zeros (tab-gap2 x)))
+                                                                  0 d x)))
+      (push-tabs (strbuf-push-str! s2 (zeros (tab-data x))) (cdr xs) (tab-end x pos)))))
+
+;; ADRS v2 payload of tables xs, with unused bytes before its directory and after it.
+(def- rows-of ((gap i64) (gap2 i64) (xs (list Tab))) -> str
+  (let* ((dir (fx+ 38 gap)) (rows (fx+ dir (fx+ gap2 (fx* 24 (len xs)))))
+         (h (cat "ADRS" (bytes-u32 2) (bytes-u32 (len xs)) (bytes-u32 dir) (bytes-u32 rows) (bytes-u32 14) "ADSC"
+              (bytes-u32 1) "schema" (zeros gap)))
+         ((sb !strbuf) (push-dir (strbuf-push-str! (strbuf-new 1024) h) xs rows)))
+    (strbuf-to-str (push-tabs (strbuf-push-str! sb (zeros gap2)) xs rows))))
+
+;; Row segment of format fmt around payload p.
+(def- rows-seg ((fmt i64) (p str)) -> str
+  (let ((h (sg/make-segheader 2 "0123456789abcdef0123456789abcdef" 1 0 0 40 (len p) 3)))
+    (match (if (fx= fmt 2) (sg/adms-encode-v2 h p) (sg/adms-encode h p)) ((res/Ok b) b)
+      ((res/Err e) (error (sg/seg-err-msg e))))))
+
+;; Status of reading segment b of a kind and format back from a file that also holds tail.
+(def- readback-st ((kind i64) (fmt i64) (b str) (tail str) (bad str)) -> i64
+  (let ((n (len b)))
+    (ck/verify-readback (host (make-sim (put (map) "s" (cat b tail)) (map) bad 0 nil nil))
+      (sg/make-segentry kind "s" (fx+ n (len tail)) (bytes-u32-at b (fx- n 4)) 40 0 0) fmt)))
+
+;; Whether a v1 row segment of these tables reads back.
+(def- rows-ok-p ((gap i64) (gap2 i64) (xs (list Tab))) -> bool
+  (fx= (readback-st 2 1 (rows-seg 1 (rows-of gap gap2 xs)) "" "") 0))
+
+;; v2 segment b with word v at offset i of its footer, which starts at ft, and the checksum that belongs to it.
+(def- refoot ((b str) (ft i64) (i i64) (v i64)) -> str
+  (let* ((n (len b)) (f (cat (sub b ft (fx+ ft i)) (bytes-u32 v) (sub b (fx+ ft (fx+ i 4)) (fx- n 4)))))
+    (cat (sub b 0 ft) f (bytes-u32 (crc32c-str (crc32c-str 0 b 0 80) f 0 (len f))))))
+
+;; n empty tables, the last one with id n.
+(def- empty-tabs ((n i64) (acc (list Tab))) -> (list Tab)
+  (if (fx= n 0) acc (empty-tabs (fx- n 1) (cons (tab n 0) acc))))
+
+;; Damage that keeps every checksum right.
+(def- edge-readback-ok () -> bool
+  (let* ((x (tab 1 2)) (top 2147483647) (v2 (rows-seg 2 (rows-of 0 0 (list (tab-with-data x 65447)))))
+         (ft (fx+ 80 65537)))
+    (and (want "tables read back" (and (rows-ok-p 0 0 (list x (tab 2 3))) (rows-ok-p 0 0 nil)))
+         (want "a row may start where the one before it does" (rows-ok-p 0 0 (list (tab-with-second x 0))))
+         (want "keys and table ids rise"
+           (not (or (rows-ok-p 0 0 (list (tab-with-step x 0))) (rows-ok-p 0 0 (list x x)))))
+         (want "no byte is unused"
+           (not (or (rows-ok-p 1 0 (list x)) (rows-ok-p 0 1 (list x)) (rows-ok-p 0 0 (list (tab-with-gap x 1)))
+                    (rows-ok-p 0 0 (list (tab-with-gap2 x 4))))))
+         (want "a row has two bytes" (not (rows-ok-p 0 0 (list (tab-with-data x 3)))))
+         (want "table ids below 2^31" (and (rows-ok-p 0 0 (list (tab top 1)))
+                                        (not (rows-ok-p 0 0 (list (tab (fx+ top 1) 1))))))
+         (want "256 tables" (and (rows-ok-p 0 0 (empty-tabs 256 nil)) (not (rows-ok-p 0 0 (empty-tabs 257 nil)))))
+         (want "a million rows" (and (rows-ok-p 0 0 (list (tab 1 1000000)))
+                                  (not (rows-ok-p 0 0 (list (tab 1 1000001))))))
+         (want "a block-checked segment of one byte more than a block reads back" (fx= (readback-st 2 2 v2 "" "") 0))
+         (want "its footer has one form"
+           (and (fx= (readback-st 2 2 (refoot v2 ft 12 0) "" "") 0) (fx= (readback-st 2 2 (refoot v2 ft 12 1) "" "") -6)
+             (fx= (readback-st 2 2 (refoot v2 ft 4 65537) "" "") -6) (fx= (readback-st 2 2 (refoot v2 ft 8 3) "" "")
+                                                                       -6)))
+         (want "nothing follows a segment"
+           (and (fx= (readback-st 2 2 v2 "+" "") -6) (fx= (readback-st 3 1 (seg-bytes 3) "+" "") -6)))
+         (want "a read of the wrong length is no proof"
+           (and (fx= (readback-st 3 1 (seg-bytes 3) "" "") 0) (fx= (readback-st 3 1 (seg-bytes 3) "" "more") -6))))))
+
+;; ---- Edges of a rotation ----
+
+;; A writable end of an open that puts manifest man in slot 0 and names log nm.
+(def- end-reply ((man pr/Mv) (nm str)) -> pr/Mv
+  (ml (vec (pr/MvBool t) (pr/MvBool nil) (pr/MvInt 0) man (pr/MvStr nm) (pr/MvBytes (header)) (pr/MvNull)
+        (pr/MvBool nil))))
+
+;; Rotation of the database whose engine sends manifest man.
+(def- rotate-man ((late bool) (sealed bool) (man str) (bad str) (st i64)) -> (pair i64 i64)
+  (let* ((m (pr/MvBytes man)) (n "log-9.adml")
+         (r (put (put (rotate-replies) 70 (ml (vec (pr/MvStr n) (pr/MvBytes "header") (pr/MvInt 0) (pr/MvInt 9) m))) 6
+              (end-reply m n))))
+    (rotate-st late (make-sim (map) r bad st nil sealed))))
+
+;; Manifests that can't be read, and calls that answer oddly.
+(def- edge-rotate-ok () -> bool
+  (and (want "a sealed rotation publishes" (equal (rotate-man nil t (man-bytes) "" 0) (cons 0 0)))
+       (want "a manifest that can't be sealed poisons" (equal (rotate-man nil t (zeros 65536) "" 0) (cons -13 1)))
+       (want "one that can't be read ends a deferred open" (equal (rotate-man t nil (zeros 65536) "" 0) (cons -2 2)))
+       (want "a sealed log header has 100 bytes" (equal (rotate-man t t (man-bytes) "wide" 0) (cons -6 2)))
+       (want "a positive status is a failure" (equal (rotate-man t nil (man-bytes) "prepare" 5) (cons -1 2)))))
+
+;; ---- Edges of an open ----
+
+;; Frame with good checksums around payload p, whatever its operation and LSN are.
+(def- raw-frame ((o i64) (lsn i64) (p str)) -> str
+  (let* ((h (cat (bytes-u32 (len p)) (bytes-u32 o) (bytes-u32 lsn) (bytes-u32 0)))
+         (hc (crc32c-str (crc32c-str 0 "saltsalt" 0 8) h 0 16)))
+    (cat h (bytes-u32 hc) p (bytes-u32 (crc32c-str hc p 0 (len p))))))
+
+;; Whether a log with that frame is clean.
+(def- raw-clean-p ((o i64) (lsn i64) (p str)) -> bool (op/suspect-log-clean-p (cat (header) (raw-frame o lsn p))))
+
+;; Fill out with the names 1 to n between pre and end.
+(def- numbered ((n i64) (pre str) (end str) (out (!vec pr/Mv))) -> (vec pr/Mv)
+  (if (fx= n 0) out (numbered (fx- n 1) pre end (put out (fx- n 1) (pr/MvStr (cat pre (str n) end))))))
+;; Names 1 to n between pre and end, as reply values.
+(def- series ((n i64) (pre str) (end str)) -> (vec pr/Mv) (numbered n pre end (vec-make n (pr/MvNull))))
+
+;; File b under every name of xs.
+(def- files-of ((xs (vec pr/Mv)) (i i64) (b str) (m (map str str))) -> (map str str)
+  (if (fx= i (len xs)) m
+    (files-of xs (fx+ i 1) b (match (at xs i) ((pr/MvStr s) (put m s b)) (_ m)))))
+;; Row segments under every name of xs, all of n bytes.
+(def- segs-of ((xs (vec pr/Mv)) (i i64) (n i64) (m (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (fx= i (len xs)) m
+    (segs-of xs (fx+ i 1) n (match (at xs i) ((pr/MvStr s) (put m s (cons 2 n))) (_ m)))))
+
+;; First answer to a directory check: obsolete files, files to load, and suspects.
+(def- found ((obs (vec pr/Mv)) (req (vec pr/Mv)) (sus (vec pr/Mv))) -> pr/Mv
+  (ml (vec (pr/MvInt 8) (pr/MvInt 3) (ml obs) (ml req) (ml sus) (pr/MvBool nil))))
+
+;; Only mode 3 requests read-only access. Use plaintext to allow mode 2 as well.
+(def- policy-read-only-p ((verify i64) (expected bool)) -> bool
+  (want (cat "read-only request for verify mode " (str verify))
+    (match (bg/open-policy verify 0 nil t 1 nil)
+      ((res/Ok p) (equal (bg/openpolicy-read-only-requested p) expected)) (_ nil))))
+
+;; Rescue accepts both stores, with the expected segment-format and mapping policy for each store.
+(def- rescue-policy-ok () -> bool
+  (and (policy-read-only-p 0 nil) (policy-read-only-p 1 nil) (policy-read-only-p 2 nil) (policy-read-only-p 3 t)
+    (want "rescue policy accepts plaintext format 2 with mapping available"
+      (match (bg/open-policy 3 2 nil t 1 nil)
+        ((res/Ok p) (and (bg/openpolicy-mmap p) (fx= (bg/openpolicy-seg-format p) 2))) (_ nil)))
+    (want "rescue policy also accepts sealed mode and checks the option bounds"
+      (and (match (bg/open-policy 3 1 t t 1 nil)
+             ((res/Ok p) (and (bg/openpolicy-read-only-requested p) (not (bg/openpolicy-mmap p)))) (_ nil))
+           (fx= (st-of (bg/open-policy 3 2 t t 0 nil)) -1) (fx= (st-of (bg/open-policy 4 0 nil t 0 nil)) -1)))))
+
+;; Trap unexpected callbacks rather than returning a status the open could swallow.
+(def- (read-only-trap a) ((call str)) -> a (error (cat "unexpected read-only open callback: " call)))
+
+;; The read-only seal adapter can decrypt but must never mint a segment, log header, or manifest.
+(def- read-only-seal ((rescue bool)) -> (dh/SealIo !pure)
+  (dh/make-sealio
+    (lambda ((_k i64) (_nm str) (_b str)) -> (res/Result str i64) (read-only-trap "seal segment"))
+    (lambda ((_k i64) (_nm str) (b str)) -> (res/Result str i64) (res/Ok (untag b)))
+    (lambda ((_q i64) (_f i64) (_s str)) -> (res/Result str i64) (read-only-trap "seal log header"))
+    (lambda ((b str) (w dh/LogWindow)) -> (res/Result str i64)
+      (let ((first (fx= (dh/logwindow-seq w) 8)))
+        (want (if rescue "rescue sealed log required LSN" "ordinary sealed log required LSN")
+          (fx= (dh/logwindow-required w) (if rescue -1 (if first 49 54))))
+        (want "sealed open preserves recorded and unbounded log ends"
+          (if first (and (fx= (dh/logwindow-end w) 49) (dh/logwindow-end-recorded w))
+            (and (fx= (dh/logwindow-seq w) 9) (fx= (dh/logwindow-end w) -1) (not (dh/logwindow-end-recorded w)))))
+        (res/Ok (untag b))))
+    (lambda ((_q i64) (_b str)) -> (res/Result str i64) (read-only-trap "open unlisted log"))
+    (lambda ((_b str) (_s (list dh/LogSalt))) -> (res/Result str i64) (read-only-trap "seal manifest"))))
+
+;; Serve one row segment and two logs. Allow only read-only mapping on plaintext rescue and no mutating callbacks.
+(def- read-only-host ((sealed bool) (rescue bool) (names (list str))) -> (dh/CoreIo !pure)
+  (let* ((row (car names)) (first (car (cdr names))) (last (car (cdr (cdr names)))) (seg (seg-bytes 2))
+         (log (header)) (files (map row seg first log last log))
+         (read (lambda ((nm str)) -> str
+                 (let ((b (get files nm)))
+                   (cond ((null b) (read-only-trap (cat "read " nm))) (sealed (tag b)) (t b)))))
+         (required (if sealed (vec (pr/MvStr row) (pr/MvStr first) (pr/MvStr last))
+                     (vec (pr/MvStr first) (pr/MvStr last) (pr/MvStr row))))
+         (dir (found (vec (pr/MvStr "log-7.adml")) required (vec)))
+         (end (ml (vec (pr/MvBool nil) (pr/MvBool rescue) (pr/MvInt -1) (pr/MvBytes "") (pr/MvStr "")
+                       (pr/MvBytes "") (pr/MvNull) (pr/MvBool rescue)))))
+    (dh/make-coreio
+      (lambda ((o i64) (b pr/Mv)) -> dh/Reply
+        (case o
+          ((4) (want "read-only open inspects the directory" (equal b (rp/ask-inspect names))) (dh/Body dir))
+          ((5) (cond
+                 ;; The last plaintext file is mapped, so only the separate load-done gets its final LSN.
+                 ((equal b (if sealed (rp/ask-load t last log t) (rp/ask-load-done)))
+                  (dh/Body (ml (vec (pr/MvInt (if rescue 42 54))))))
+                 ((equal b (rp/ask-load nil row seg (not sealed)))
+                  (want "plaintext rescue maps the row segment instead of sending bytes" sealed)
+                  (dh/Body (pr/MvNull)))
+                 ((or (equal b (rp/ask-load t first log nil)) (and (not sealed) (equal b (rp/ask-load t last log nil))))
+                  (dh/Body (pr/MvNull)))
+                 (t (read-only-trap "unexpected load"))))
+          ((6) (want "read-only open sends no deferred start or random nonce" (equal b (rp/ask-open-end 10 (zeros 8))))
+               (dh/Body end))
+          (else (read-only-trap (cat "engine op " (str o))))))
+      (lambda ((_n i64)) -> (res/Result str i64) (read-only-trap "random"))
+      (lambda ((nm str)) -> (res/Result i64 i64) (res/Ok (len (funcall read nm))))
+      (lambda ((nm str) (off i64) (n i64)) -> (res/Result str i64) (res/Ok (sub (funcall read nm) off (fx+ off n))))
+      (lambda ((nm str) (_n i64)) -> dh/Small (dh/SmallAll (funcall read nm)))
+      (lambda ((_nm str) (_off i64) (_b str)) -> i64 (read-only-trap "write"))
+      (lambda ((_nm str)) -> i64 (read-only-trap "flush"))
+      (lambda ((_nm str)) -> i64 (read-only-trap "close-write"))
+      (lambda ((_nm str)) -> (res/Result i64 i64) (read-only-trap "delete"))
+      (lambda () -> i64 (read-only-trap "prepare"))
+      (lambda ((_n i64) (_b str)) -> i64 (read-only-trap "slot write"))
+      (lambda ((nm str) (n i64) (k i64) (checkpoint bool)) -> (res/Result bool i64)
+        (if (and (not sealed) rescue (not checkpoint) (equal nm row) (fx= n (len seg)) (fx= k (sg/SEG-KIND-ROWS)))
+          (res/Ok t)
+          (read-only-trap "attach")))
+      (lambda () -> bool nil)
+      (lambda ((_nm str)) -> (? (dh/Readback !pure)) (read-only-trap "checkpoint readback"))
+      (if sealed (read-only-seal rescue) nil))))
+
+;; Rescue stays read-only even with a writable, mapping-enabled plan, pending obsolete files, and a degraded fence reply.
+;; Ordinary sealed opens on the same fixture must keep both the first log's bound and the last log's frontier.
+(def- read-only-open-ok ((sealed bool) (rescue bool)) -> bool
+  (let* ((row "seg-3-0.adms") (names (list row "log-8.adml" "log-9.adml"))
+         (segs (map row (cons 2 (len (seg-bytes 2)))))
+         (salts (list (dh/make-logsalt 8 "s8" 41 49) (dh/make-logsalt 9 "s9" 50 0)))
+         (plan (lambda ((fr i64) (need bool)) -> op/OpenPlan
+                 (op/make-openplan (rp/make-selectreply 0 9 2 1 8388608 1 40 fr 9 segs 2 -1)
+                   salts 0 rescue need t t t nil)))
+         (p (funcall plan 54 nil)) (io (read-only-host sealed rescue names)))
+    (and (want (cond ((not rescue) "ordinary sealed open replays through the frontier")
+                     (sealed "sealed rescue replays read-only") (t "plaintext rescue replays with a mapped row"))
+           (match (if rescue (op/open-run-rescue io p names) (op/open-run io p names))
+             ((res/Ok o) (and (fx= (op/opened-lsn o) (if rescue 42 54)) (not (op/opened-writable o))
+                            (fx= (op/opened-deferred o) 0) (null (op/opened-kept o))
+                            (equal (op/opened-degraded o) rescue) (equal (op/opened-fence o) rescue)))
+             (_ nil)))
+         (want "rescue conflicts with require-writable"
+           (fx= (st-of (op/open-run-rescue io (funcall plan 54 t) nil)) (ds/ADM-BAD-ARG)))
+         (want "ordinary open refuses a negative frontier even in a constructed plan"
+           (fx= (st-of (op/open-run io (funcall plan -1 nil) nil)) (ds/ADM-BAD-RECORD))))))
+
+;; Open the database with these row segments and files, whose engine answers dir and then finds no more suspects.
+(def- open-dir ((dir pr/Mv) (segs (map str (pair i64 i64))) (files (map str str)) (sealed bool) (bad str) (st i64))
+      -> (res/Result op/Opened i64)
+  (let* ((sel (rp/make-selectreply 0 9 2 1 8388608 1 40 40 8 segs 1 41))
+         (done (found (vec) (vec) (vec))) (r (put (put (put (rotate-replies) 4 dir) 401 done) 432 done)))
+    (op/open-run (host (make-sim files r bad st nil sealed))
+      (op/make-openplan sel (list (dh/make-logsalt 8 "salt of the log number 8" 41 0)) 0 t t t t t nil) nil)))
+
+;; Status of loading file nm of bytes b, listed as a row segment of n bytes unless n is 0.
+(def- load-st ((nm str) (b str) (n i64) (sealed bool) (bad str) (st i64)) -> i64
+  (let ((xs (vec (pr/MvStr nm))))
+    (st-of (open-dir (found (vec) xs (vec)) (if (fx= n 0) (map) (segs-of xs 0 n (map)))
+             (put (map) nm (if sealed (tag b) b)) sealed bad st))))
+
+;; Status of an open with n suspects, all of bytes b.
+(def- suspect-st ((n i64) (b str) (sealed bool) (bad str) (st i64)) -> i64
+  (let ((xs (series n "log-" ".adml")))
+    (st-of (open-dir (found (vec) (vec) xs) (map) (files-of xs 0 (if sealed (tag b) b) (map)) sealed bad st))))
+
+;; Status of an open that maps n segments of k bytes and can send no file.
+(def- mapped-st ((n i64) (k i64)) -> i64
+  (let ((xs (series n "seg-1-" ".adms"))) (st-of (open-dir (found (vec) xs (vec)) (segs-of xs 0 k (map)) (map) nil
+                                                   "small" -7))))
+
+;; Whether an open of generation gen may leave starting log seq to the first write.
+(def- defer-p ((gen i64) (seq i64)) -> bool
+  (op/open-can-defer-p (op/make-openplan (rp/make-selectreply 0 gen 2 1 8388608 1 40 40 8 (map) 1 41) nil 0 t t t t
+                         nil nil)
+    nil nil seq 40 36 nil))
+
+;; Last LSN of the window of log 3 and whether it is recorded, from the last LSN its manifest records and the first one
+;; of the next log (-1 for no next log).
+(def- window-end ((end i64) (next i64)) -> (? (pair i64 bool))
+  (let ((w (op/log-window (cons (dh/make-logsalt 3 "s" 1 end)
+                            (if (fx< next 0) nil (list (dh/make-logsalt 5 "s" next 0))))
+             3 0 0 nil)))
+    (if (null w) nil (cons (dh/logwindow-end w) (dh/logwindow-end-recorded w)))))
+
+;; Frames, windows, and deferral.
+(def- edge-logs-ok () -> bool
+  (let ((max 1152921504606846975) (big 3669992))
+    (and (want "operations 1 to 5 from LSN 1 on are frames"
+           (equal (list (raw-clean-p 1 1 "p") (raw-clean-p 5 1 "p") (raw-clean-p 6 1 "p") (raw-clean-p 1 0 "p"))
+             (list nil nil t t)))
+         (want "a frame has at most 3.5 MiB" (and (not (raw-clean-p 1 1 (zeros big)))
+                                               (raw-clean-p 1 1 (zeros (fx+ big 1)))))
+         (want "a window ends at a recorded LSN"
+           (and (equal (window-end 1 -1) (cons 1 t)) (equal (window-end 0 -1) (cons -1 nil))))
+         (want "or just before the next log"
+           (and (equal (window-end 1 2) (cons 1 t)) (equal (window-end 5 4) (cons 3 nil))
+             (equal (window-end 0 1) (cons 0 nil))
+             (equal (window-end 0 0) (cons 0 nil))))
+         (want "a log that is not listed has no window"
+           (null (op/log-window (list (dh/make-logsalt 3 "s" 1 0) (dh/make-logsalt 5 "s" 9 0)) 4 0 0 nil)))
+         (want "a negative frontier has no log window even in rescue"
+           (null (op/log-window (list (dh/make-logsalt 3 "s" 1 0)) 3 0 -1 t)))
+         (want "a deferred open needs one more generation" (and (defer-p (fx- max 1) max) (not (defer-p max 9)))))))
+
+;; What an open loads, proves, and keeps.
+(def- edge-open-ok () -> bool
+  (let* ((v1 (seg-bytes 2)) (v2 (rows-seg 2 (sub v1 80 (fx- (len v1) 4)))) (h (header)) (log 16777216) (slog 28311552)
+         (l7 (pr/MvStr "log-7.adml")) (sealed-max (cat h (zeros (fx- slog (len (tag h))))))
+         (kept (open-dir (found (vec l7 l7 (pr/MvStr "")) (vec) (vec)) (map) (map) nil "delete" -16)))
+    (and (want "448 files are mapped, whatever their size"
+           (and (fx= (mapped-st 448 84) 0) (fx= (mapped-st 1 (sg/ADMS-MAX-FILE-BYTES)) 0)))
+         (want "one more is sent, as is one of a wrong size"
+           (and (fx= (mapped-st 449 84) -7) (fx= (mapped-st 1 83) -7)
+             (fx= (mapped-st 1 (fx+ (sg/ADMS-MAX-FILE-BYTES) 1)) -7)))
+         (want "a sealed segment must be listed and of format 1"
+           (and (fx= (load-st "seg-3-0.adms" v1 150 t "" 0) 0) (fx= (load-st "seg-3-0.adms" v1 0 t "" 0) -6)
+             (fx= (load-st "seg-3-0.adms" v2 150 t "" 0) -6)))
+         (want "a sealed log of at most 27 MiB"
+           (and (fx= (load-st "log-8.adml" sealed-max 0 t "padded seal" 0) 0)
+             (fx= (load-st "log-8.adml" h 0 t "long" (fx+ slog 1)) -6)))
+         (want "of at most 16 MiB of text"
+           (and (fx= (load-st "log-8.adml" (zeros log) 0 t "" 0) 0)
+             (fx= (load-st "log-8.adml" (zeros (fx+ log 1)) 0 t "" 0) -6)))
+         (want "a log that is too long or ends early is corrupt"
+           (and (fx= (load-st "log-8.adml" h 0 nil "long" (fx+ log 1)) -6)
+             (fx= (load-st "log-8.adml" h 0 nil "long" 2000000) -6)))
+         (want "one message proves at most 32 suspects"
+           (and (fx= (suspect-st 1 h nil "" 0) 0) (fx= (suspect-st 33 h nil "" 0) 0)))
+         (want "a suspect is as long as a log may be"
+           (and (fx= (suspect-st 1 (cat h (zeros (fx- log (len h)))) nil "" 0) 0) (fx= (suspect-st 1 h nil "long" (fx+ log 1)) -6)
+             (fx= (suspect-st 1 sealed-max t "padded seal" 0) 0) (fx= (suspect-st 1 h t "long" (fx+ slog 1)) -6)))
+         (want "a sealed suspect opens to its header alone" (fx= (suspect-st 1 (cat h "+") t "" 0) -6))
+         (want "a suspect without a name is a bad reply"
+           (fx= (st-of (open-dir (found (vec) (vec) (vec (pr/MvInt 1))) (map) (map) nil "" 0)) -2))
+         (want "an open that starts no log names no slot"
+           (fx= (st-of (open-it (end-reply (pr/MvBytes "") "") t t "" 0)) -2))
+         (want "log 1 is a log"
+           (match (open-it (end-reply (pr/MvBytes (man-bytes)) "log-1.adml") t t "" 0)
+             ((res/Ok o) (fx= (op/opened-active o) 1)) (_ nil)))
+         (want "an obsolete name counts once"
+           (match kept ((res/Ok o) (equal (op/opened-kept o) (list "log-7.adml" "log-8.adml"))) (_ nil))))))
+
+
+;; Reject nonexact reads before the engine or seal adapter receives any bytes.
+(def- hostile-reads-ok () -> bool
+  (let* ((nm "log-8.adml") (b (header)) (n (len b)) (big (fx+ (rp/PIECE-BYTES) 1)))
+    (and
+      (want "a short suspect is not proof of an empty log" (fx= (suspect-st 1 b nil "long" (fx+ n 1)) -6))
+      (want "an oversized suspect read is corrupt" (fx= (suspect-st 1 b t "more" 0) -6))
+      (want "plaintext whole-file short reads fail" (fx= (load-st nm b 0 nil "long" (fx+ n 1)) -6))
+      (want "plaintext chunk reads must be exact" (fx= (load-st nm b 0 nil "long" big) -6))
+      (want "sealed reads must be exact" (and (fx= (load-st nm b 0 t "long" (fx+ n 8)) -6)
+                                            (fx= (load-st nm b 0 t "more" 0) -6)))
+      (want "plaintext oversized reads fail" (fx= (load-st nm b 0 nil "overread" 0) -6))
+      (want "plaintext oversized chunk reads fail" (fx= (load-st nm (zeros big) 0 nil "overread" 0) -6))
+      (want "a negative file size is corrupt" (and (fx= (load-st nm b 0 t "long" -1) -6)
+                                                  (fx= (load-st nm b 0 nil "long" -1) -6)
+                                                  (fx= (suspect-st 1 b nil "long" -1) -6)))
+      (want "one byte appended after stat is caught by the EOF probe" (fx= (readback-st 3 1 (seg-bytes 3) "" "grow") -6)))))
+
+;; An immediate writable open must reject a malformed random callback error as BAD_ARG.
+(def- bad-open-random-ok ((sealed bool) (bad i64)) -> bool
+  (let* ((sel (rp/make-selectreply 0 9 2 1 8388608 1 40 40 8 (map) 1 41))
+         (p (op/make-openplan sel nil 0 t t nil t t nil))
+         (replies (put (rotate-replies) 4 (found (vec) (vec) (vec))))
+         (io (host (make-sim (map) replies "random" bad nil sealed))))
+    (match (op/open-run io p nil) ((res/Err e) (fx= e -1)) ((res/Ok _) nil))))
+
+;; A single bad host callback can return Err(0) or Err(5); both must remain failures.
+(def- hostile-status-ok ((bad i64)) -> bool
+  (let* ((plain (make-sim (disk nil) (rotate-replies) "attach" bad nil nil))
+         (sealed (make-sim (disk t) (rotate-replies) "manifest" bad nil t))
+         (reply (rp/open-end-reply (end-reply (pr/MvBytes (man-bytes)) "log-9.adml")))
+         (w (rot/make-wallog t 8 nil))
+         (a (dd/make-answer 0 "engine" (ml (vec (pr/MvInt 41) (pr/MvBytes "frame") (pr/MvBool nil)))))
+         (d (dd/make-durableio (lambda ((_retry bool)) -> (res/Result dd/Answer i64) (res/Ok a))
+              (lambda () -> bool nil) (lambda () -> i64 0)
+              (lambda ((_f rp/DurableFrame)) -> (res/Result dd/Answer i64) (res/Err bad))))
+         (send-bad (dd/make-durableio (lambda ((_retry bool)) -> (res/Result dd/Answer i64) (res/Err bad))
+                     (lambda () -> bool nil) (lambda () -> i64 0)
+                     (lambda ((_f rp/DurableFrame)) -> (res/Result dd/Answer i64) (error "unexpected append")))))
+    (and (want "invalid attach error status" (fx= (ckpt-with plain (seg-bytes 2) 0) -1))
+         (want "invalid checkpoint seal error status" (fx= (ckpt-st sealed) -1))
+         (want "invalid plaintext writable open random error status" (bad-open-random-ok nil bad))
+         (want "invalid sealed writable open random error status" (bad-open-random-ok t bad))
+         (want "invalid open size, read, or seal error status"
+           (and (fx= (load-st "log-8.adml" (header) 0 t "size" bad) -1)
+                (fx= (load-st "log-8.adml" (header) 0 t "read" bad) -1)
+                (fx= (load-st "log-8.adml" (header) 0 t "openlog" bad) -1)))
+         (want "invalid open rotation seal error status"
+           (fx= (st-of (rot/rotate-open (host (sim-with-bad sealed "loghead")) w reply 9)) -1))
+         (want "invalid deferred rotation RPC status poisons immediately"
+           (equal (rotate-st t (sim-with-bad plain "send6")) (cons -1 2)))
+         (want "invalid durable send or append status"
+           (and (fx= (st-of (dd/exec-durable 16 d)) -1) (fx= (st-of (dd/exec-durable 16 send-bad)) -1))))))
+
+;; Refuse unsafe replies and unusable salts before they can be used.
+(def- hostile-requests-ok () -> bool
+  (let* ((plain (make-sim (disk nil) (rotate-replies) "send instead" 0 nil nil))
+         (sealed (make-sim (disk t) (rotate-replies) "no checkpoint write" 0 nil t))
+         (r (rp/ckpt-reply (ckpt-body "seg-3-0.adms" (seg-bytes 2) "log-9.adml" (header))))
+         (p (if r (ck/ckpt-plan r t nil nil) nil))
+         (io (host (sim-with-bad plain "no rotation I/O"))) (w (rot/make-wallog t 8 nil))
+         (nul (cat "a/" (zeros 1) "b")))
+    (and (want "checkpoint attachment declining a map fails" (fx= (ckpt-with plain (seg-bytes 2) 0) -11))
+         (want "sealed checkpoints reject a new log before writes"
+           (and p (fx= (st-of (ck/ckpt-persist (host sealed) p)) -2)))
+         (want "sequence zero fails before either rotation calls the host"
+           (and (match (rot/rotate-log io w 0) ((res/Err e) (fx= (rot/rotatefail-st e) -1)) (_ nil))
+                (match (rot/rotate-late io w 0 0) ((res/Err e) (fx= (rot/rotatefail-st e) -1)) (_ nil))))
+         (want "NUL is rejected in paths and engine names"
+           (and (res/none-p (df/path-parts nul)) (res/none-p (rp/short-names (vec (pr/MvStr nul)) 1))))
+         (want "salts must be exactly 24 bytes and nonzero"
+           (let ((salt-len (lambda ((n i64)) -> i64
+                             (st-of (dh/nonzero-salt (host (sim-with-st (sim-with-bad plain "salt length") n)))))))
+             (and (fx= (funcall salt-len 23) -16) (fx= (funcall salt-len 24) 0) (fx= (funcall salt-len 25) -16)))))))
+
+;; A staged open accounts only for the new heap and checks both charges against available OS memory.
+(def- staged-budget-ok () -> bool
+  (let* ((seed (bg/budget-new 200 2 50)) (boot (car (bg/budget-reserve seed 1 60 60)))
+         (refused (bg/budget-reserve-open boot 60 90 149)) (yes (bg/budget-reserve-open boot 60 90 150)))
+    (and (want "budget-new deducts fixed bytes" (fx= (bg/membudget-limit seed) 150))
+         (want "a low OS limit leaves the existing reservation untouched"
+           (and (not (cdr refused)) (fx= (bg/membudget-bytes (car refused)) 60)
+             (fx= (bg/membudget-slots (car refused)) 1)))
+         (want "the OS threshold includes bootstrap, with only the heap added to the ledger"
+           (and (cdr yes) (fx= (bg/membudget-bytes (car yes)) 150) (fx= (bg/membudget-slots (car yes)) 1)))
+         (want "the staged OS threshold cannot wrap"
+           (not (cdr (bg/budget-reserve-open boot 1152921504606846975 1 nil)))))))
+
+;; Cap accounting without wrapping and fail closed when the packed checkpoint generation is exhausted.
+(def- overflow-ok () -> bool
+  (let* ((top 1152921504606846975) (plain (make-sim (map) (map) "credit overflow" 0 nil nil))
+         (g (ds/gate-from-word (fx- top 1))) (end (ds/gate-leave-publish g))
+         (first (vx/vec-heap-record (vx/vec-heap-new) 1 top)))
+    (and (want "an overflowing reclaim credit is skipped"
+           (fx= (dh/reclaim-freed (dh/reclaim-obsolete (host plain) "" (list "log-1.adml" "log-2.adml"))) top))
+         (want "retained bytes do not wrap on a second import, and a replacement still fits"
+           (and first (null (vx/vec-heap-record (car first) 2 1)) (not (null (vx/vec-heap-record (car first) 1 top)))))
+         (want "the last checkpoint generation cannot wrap to the first"
+           (and (fx= (ds/gate-word g) (fx- top 1)) (fx= (ds/gate-word end) top)
+             (not (cdr (ds/gate-request-cancel end))) (not (cdr (ds/gate-consume-cancel end)))
+             (not (cdr (ds/gate-enter-publish end))))))))
+
+;; Fill a log ledger in which the active log is the only flushed file.
+(def- full-ledger ((l df/LogLedger) (n i64)) -> df/LogLedger
+  (if (fx= n 0)
+    l
+    (full-ledger (df/ledger-put l (df/make-ledgerrow n 36 1 (if (fx= n 8) 1 0))) (fx- n 1))))
+
+;; Active logs survive both kinds of reclaim. The ledger can still evict a flushed inactive log.
+(def- active-log-ok () -> bool
+  (let* ((s (make-sim (map) (map) "active delete" 0 nil nil))
+         (r (dh/reclaim-obsolete (host s) "log-8.adml" (list "log-8.adml" "log-9.adml")))
+         (l (full-ledger (df/ledger-new) 16)) (claimed (df/ledger-claim l 17 9 36)))
+    (and (want "obsolete reclaim never deletes the active log" (and (fx= (dh/reclaim-freed r) 10) (null (dh/reclaim-kept r))))
+         (want "a full ledger never evicts the active log"
+           (and (null (df/ledger-claim l 17 8 36)) claimed (null (df/ledger-find claimed 8))
+             (df/ledger-find claimed 9) (not (null (df/ledger-find claimed 17))))))))
+
+;; A successful rotation resubmits the write and returns the second write's published result.
+(def- durable-retry-ok () -> bool
+  (let* ((body (ml (vec (pr/MvInt 41) (pr/MvBytes "frame") (pr/MvBool nil))))
+         (d (dd/make-durableio
+              (lambda ((retry bool)) -> (res/Result dd/Answer i64)
+                (if retry (res/Ok (dd/make-answer 0 "second" body)) (res/Ok (dd/make-answer 109 "first" body))))
+              (lambda () -> bool t) (lambda () -> i64 0)
+              (lambda ((f rp/DurableFrame)) -> (res/Result dd/Answer i64)
+                (if (fx= (rp/durableframe-lsn f) 41)
+                  (res/Ok (dd/make-answer 0 "published" body))
+                  (error "wrong retry frame"))))))
+    (want "durable write retries after rotating"
+      (match (dd/exec-durable 16 d) ((res/Ok b) (equal b "published")) (_ nil)))))
+
+;; Rotation stops before publishing its slot when flush fails, and binds the header's first LSN into the salt row.
+(def- rotation-contract-ok () -> bool
+  (let* ((s (make-sim (map) (rotate-replies) "flush blocks slot" 0 nil nil))
+         (sr (make-sim (map) (rotate-replies) "check first LSN" 0 nil t))
+         (reply (rp/open-end-reply (end-reply (pr/MvBytes (man-bytes)) "log-9.adml")))
+         (w (rot/make-wallog t 8 nil)))
+    (and (want "log flush must precede the slot write" (equal (rotate-st nil s) (cons -7 0)))
+         (want "rotation preserves first LSN in the sealed header and salt row"
+           (match (rot/rotate-open (host sr) w reply 9)
+             ((res/Ok r) (let ((salts (rot/rotated-salts r)))
+                           (and salts (fx= (dh/logsalt-first (car salts)) 41))))
+             (_ nil))))))
+
+;; Changing the v2 trailer CRC fails even if it matches the value supplied by the manifest.
+(def- v2-crc-ok () -> bool
+  (let* ((b (rows-seg 2 (rows-of 0 0 (list (tab 1 2))))) (n (len b))
+         (crc (bytes-u32-at b (fx- n 4))) (bad (cat (sub b 0 (fx- n 4)) (bytes-u32 (fxxor crc 1)))))
+    (want "the v2 trailer CRC must match recomputation and the manifest"
+      (and (fx= (readback-st 2 2 b "" "") 0) (fx= (readback-st 2 2 bad "" "") -6)
+        (fx= (ck/verify-readback (host (make-sim (map "s" bad) (map) "" 0 nil nil))
+               (sg/make-segentry 2 "s" n crc 40 0 0) 2) -6)))))
+
+;; One segment list row.
+(def- select-row ((nm str) (n i64)) -> pr/Mv
+  (let ((i (pr/MvInt 2))) (ml (vec i (pr/MvStr nm) (pr/MvInt n) i i i i))))
+
+;; Decode a select reply carrying the supplied segment rows and frontier.
+(def- select-rows ((rows (vec pr/Mv)) (fr i64)) -> (? rp/SelectReply)
+  (let ((i (pr/MvInt 1)))
+    (rp/select-reply (ml (vec (ml (vec i i i i i i (pr/MvInt 0) (pr/MvInt fr))) i i i (ml rows) (ml (vec)))) 7)))
+
+;; Rows beyond the cap are validated, and a duplicate in the retained prefix keeps the first value.
+(def- select-index-ok () -> bool
+  (let* ((nm "seg-1-0.adms") (inside (vec-append (vec (select-row nm 84)) (vec-make 447 (select-row nm 85))))
+         (r (select-rows (vec-append inside (vec (select-row "seg-1-1.adms" 86))) 0)))
+    (and (want "select indexes the first 448 rows with first-wins and validates the rest"
+           (and r (equal (get (rp/selectreply-segs r) nm) (cons 2 84))
+             (not (has (rp/selectreply-segs r) "seg-1-1.adms"))
+             (null (select-rows (vec-append inside (vec (pr/MvNull))) 0))))
+         (want "select refuses negative frontiers, including -1"
+           (and (null (select-rows (vec) -1)) (null (select-rows (vec) -2)))))))
+
+;; 0 when every contract holds; a broken one stops the run and names itself.
+(def main () -> i64 (if (and (handles-ok) (gate-ok) (budget-ok) (ckpt-ok) (rotate-ok) (open-ok) (dispatch-ok)
+                          (limits-ok) (edge-calls-ok) (edge-vectors-ok) (edge-files-ok) (edge-replies-ok)
+                          (edge-readback-ok) (edge-rotate-ok) (edge-logs-ok) (edge-open-ok)
+                          (hostile-reads-ok) (hostile-status-ok 0) (hostile-status-ok 5) (hostile-requests-ok)
+                          (staged-budget-ok) (overflow-ok) (active-log-ok) (durable-retry-ok) (rotation-contract-ok)
+                          (v2-crc-ok) (select-index-ok) (rescue-policy-ok)
+                          (read-only-open-ok nil t) (read-only-open-ok t t) (read-only-open-ok t nil)) 0 1))

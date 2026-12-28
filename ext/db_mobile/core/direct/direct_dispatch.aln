@@ -1,0 +1,115 @@
+;;; Admission of host calls and the durable write path of the AlienDB Mobile host (pure, --caps none --strict-types).
+;;; Replaces adm_s_rpc_plan, adm_s_durable_plan, adm_s_admq_check_op, adm_s_pk_args_ok, and adm_s_core_policy mode 5.
+(module direct_dispatch
+  (export CallKind Transport SealRun CallShutdown CallPlain CallFused CallPoint CallSeal CallExtern CallVectorWire
+    OnOwner OnWorker OnServeLoop SealAbsent SealReady SealTrapped call-admit call-finish
+    Answer make-answer DurableIo make-durableio exec-durable durable-op-status range-args-ok-p vector-args-ok-p
+    sync-seal-args-ok-p)
+
+  (import macros :only (let-result))
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_state :as ds)
+  (import direct_reply :as rp)
+
+  ;; Kinds of host call: stop the engine thread; run a plain command; execute and read in one call; read by primary key,
+  ;; one row or a range; use the keyring; run a host callback on the engine thread; or send a vector command by wire.
+  (data CallKind (CallShutdown) (CallPlain) (CallFused) (CallPoint) (CallSeal) (CallExtern) (CallVectorWire))
+
+  ;; Where the engine runs: on the calling thread, on a worker that calls it directly, or behind a serve loop.
+  (data Transport (OnOwner) (OnWorker) (OnServeLoop))
+
+  ;; Encryption runtime of a shell: not linked, usable, or trapped.
+  (data SealRun (SealAbsent) (SealReady) (SealTrapped))
+
+  ;; True iff transport tr can carry call k. Vector commands go by wire only to a serve loop, which in turn runs no
+  ;; callbacks and has no fused or keyed read.
+  (def- carries-p ((k CallKind) (tr Transport)) -> bool
+    (let ((serve (match tr ((OnServeLoop) t) (_ nil))))
+      (match k
+        ((CallVectorWire) serve)
+        ((CallFused) (not serve))
+        ((CallPoint) (not serve))
+        ((CallExtern) (not serve))
+        (_ t))))
+
+  ;; Admit one call, or say why not. down means the engine thread is gone and trapped that the engine has failed. True
+  ;; means that the wait for a worker must also end on a trap, as the caller then holds a lock the drain needs.
+  (def call-admit ((k CallKind) (tr Transport) (seal SealRun) (owner bool) (down bool) (trapped bool))
+        -> (res/Result bool i64)
+    (let ((sealing (match k ((CallSeal) t) (_ nil))) (local (match tr ((OnOwner) t) (_ nil))))
+      (cond
+        ((and sealing (match seal ((SealAbsent) t) (_ nil))) (res/Err (ds/ADM-UNSUP-PROFILE)))
+        ((and sealing (match seal ((SealTrapped) t) (_ nil))) (res/Err (ds/ADM-POISONED)))
+        ((not (carries-p k tr)) (res/Err (ds/ADM-UNSUP-PLATFORM)))
+        ((and local (not owner)) (res/Err (ds/ADM-LOCKED)))
+        ((and local sealing) (res/Ok nil))
+        ((or down trapped) (res/Err (ds/ADM-UNKNOWN-OUTCOME)))
+        (t (res/Ok (and (match tr ((OnWorker) t) (_ nil)) (or sealing (match k ((CallPoint) t) (_ nil)))))))))
+
+  ;; Status of a call that ended. Only a shutdown may end without a reply, and a trapped keyring fails its call alone.
+  (def call-finish ((k CallKind) (seal-trapped bool) (down bool) (trapped bool)) -> i64
+    (cond
+      ((and seal-trapped (match k ((CallSeal) t) (_ nil))) (ds/ADM-POISONED))
+      ((or trapped (and down (match k ((CallShutdown) nil) (_ t)))) (ds/ADM-UNKNOWN-OUTCOME))
+      (t (ds/ADM-OK))))
+
+  ;; ---- Durable writes ----
+
+  ;; One engine reply: its ADMR status, the encoded reply for the app, and its body.
+  (struct Answer (status i64) (raw str) (body pr/Mv))
+
+  ;; What a durable request needs: send it to the engine, ask whether the active log is full, rotate, and append one frame
+  ;; (append, flush as told, publish) for the engine's answer to the publish.
+  ;; Send receives true on the resubmission after a successful rotation.
+  (struct (DurableIo !e) (send (fn (bool) (res/Result Answer i64) !e)) (log-full (fn () bool !e)) (rotate (fn () i64 !e))
+    (append (fn (rp/DurableFrame) (res/Result Answer i64) !e)))
+
+  ;; Run one write (op 16) or sync request (48 to 52) and return the reply for the app. When the engine wants a new log
+  ;; and the active one is full, rotate and send the request once more.
+  (def (exec-durable !e) ((op i64) (d (DurableIo !e))) -> (res/Result str i64) !e (durable-try op d t))
+
+  ;; Send the request, with one rotation left if again holds. A rotation that fails without harm keeps the first answer.
+  (def- (durable-try !e) ((op i64) (d (DurableIo !e)) (again bool)) -> (res/Result str i64) !e
+    (let-result ((a (res/result-map-err (funcall (durableio-send d) (not again)) ds/fail-st)))
+      (cond
+        ((and again (fx= (answer-status a) 109) (funcall (durableio-log-full d)))
+         (let ((s (funcall (durableio-rotate d))))
+           (cond ((fx= s 0) (durable-try op d nil))
+                 ((or (fx> s 0) (ds/fatal-status-p s)) (res/Err (ds/fail-st s)))
+                 (t (res/Ok (answer-raw a))))))
+        ((or (not (fx= (answer-status a) 0)) (fx= op (pr/OP-SYNC-ABORT))) (res/Ok (answer-raw a)))
+        (t (append-frame op d a)))))
+
+  ;; Append the frame of answer a. A write must have one and answers with its publish; a sync request may have none, and
+  ;; answers with its own reply once the frame is safe.
+  (def- (append-frame !e) ((op i64) (d (DurableIo !e)) (a Answer)) -> (res/Result str i64) !e
+    (let* ((write (fx= op (pr/OP-WRITE))) (f (if write (rp/write-reply (answer-body a))
+                                               (rp/sync-reply op (answer-body a)))))
+      (cond
+        ((null f) (res/Err (ds/ADM-BAD-RECORD)))
+        ((or (fx< (rp/durableframe-lsn f) 1) (equal (rp/durableframe-frame f) ""))
+         (if write (res/Err (ds/ADM-BAD-RECORD)) (res/Ok (answer-raw a))))
+        (t (let-result ((p (res/result-map-err (funcall (durableio-append d) f) ds/fail-st)))
+             (cond (write (res/Ok (answer-raw p))) ((fx= (answer-status p) 0) (res/Ok (answer-raw a)))
+                   (t (res/Err (ds/admr->adm (answer-status p))))))))))
+
+  ;; ADM-OK iff op may use this entry point. A sealed database sends passes and steps only through the calls that seal
+  ;; their messages (sealing).
+  (def durable-op-status ((op i64) (sync bool) (sealed bool) (sealing bool)) -> i64
+    (cond
+      ((not sync) (if (fx= op (pr/OP-WRITE)) (ds/ADM-OK) (ds/ADM-BAD-ARG)))
+      ((or (fx< op (pr/OP-SYNC-CREATE-GROUP)) (fx> op (pr/OP-SYNC-ABORT))) (ds/ADM-BAD-ARG))
+      ((and sealed (not sealing) (or (fx= op (pr/OP-SYNC-PASS)) (fx= op (pr/OP-SYNC-STEP)))) (ds/ADM-UNSUP-PROFILE))
+      (t (ds/ADM-OK))))
+
+  ;; True for a usable primary key range and row limit. The i64 type already holds keys to the engine's 61 bits.
+  (def range-args-ok-p ((lo i64) (hi i64) (limit i64)) -> bool (and (fx<= lo hi) (fx>= limit 0)))
+
+  ;; True for a usable structure, definition version, incarnation, and import flags (0 to 3) of a vector call.
+  (def vector-args-ok-p ((sid i64) (version i64) (inc i64) (flags i64)) -> bool
+    (and (fx>= sid 1) (fx>= version 0) (fx>= inc 1) (fx>= flags 0) (fx<= flags 3)))
+
+  ;; True for a usable role, message length, time, and row limit of a sealed sync step.
+  (def sync-seal-args-ok-p ((role i64) (n i64) (now i64) (rows i64)) -> bool
+    (and (or (fx= role 0) (fx= role 1)) (fx>= n 1) (fx<= n 3670016) (fx>= now 0) (fx>= rows 0))))

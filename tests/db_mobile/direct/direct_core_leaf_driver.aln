@@ -1,0 +1,881 @@
+;;; tests/db_mobile/direct/direct_core_leaf_driver.aln -- Differential driver for ext/db_mobile/core/direct against the Typed
+;;; Alien-S leaves it replaces, linked in as objects. Built and run by tests/db_mobile/direct/direct_core_test.aln. Every case
+;;; asks both sides and stops at the first difference. Delete it together with adm_core_s.aln and adm_core_leaf_s.aln.
+
+(import result :as res)
+(import db_mobile.proto :as pr)
+(import db_mobile.store :as st)
+(import db_mobile.recover :as rc)
+(import db_mobile.log :as lg)
+(import direct_state :as ds)
+(import direct_budget :as bg)
+(import direct_vector :as vx)
+(import direct_dispatch :as dd)
+(import direct_files :as df)
+(import direct_host :as dh)
+(import direct_reply :as rp)
+(import direct_open :as op)
+(import direct_core_kit :only (buf vp outp out lend words wipe small rnd one-of b01 same times))
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-gate "adm_s_ckpt_state_op" ((p c-ptr) (n i64) (mode i64)) -> i64)
+(extern-c c-fatal "adm_s_rotate_err_is_fatal" ((st i64)) -> i64)
+(extern-c c-map "adm_s_map_status" ((kind i64) (c i64)) -> i64)
+(extern-c c-admit "adm_s_admit_check" ((cs i64) (as i64) (ms i64) (cb i64) (ab i64) (mb i64)) -> i64)
+(extern-c c-policy "adm_s_core_policy" ((mode i64) (v c-ptr) (out c-ptr)) -> i64)
+(extern-c c-rpc "adm_s_rpc_plan" ((op i64) (ph i64) (seal i64) (down i64) (trap i64) (owner i64)) -> i64)
+(extern-c c-durable "adm_s_durable_plan" ((op i64) (ph i64) (rc i64) (bl i64) (v c-ptr)) -> i64)
+(extern-c c-checkop "adm_s_admq_check_op" ((b c-ptr) (n i64) (mode i64) (sealed i64) (allow i64)) -> i64)
+(extern-c c-pk "adm_s_pk_args_ok" ((tid i64) (lo i64) (hi i64) (lim i64) (rng i64)) -> i64)
+(extern-c c-pcreate "adm_s_parse_create_resp" ((b c-ptr) (n i64) (out c-ptr)) -> i64)
+(extern-c c-pend "adm_s_parse_open_end_resp" ((b c-ptr) (n i64) (out c-ptr)) -> i64)
+(extern-c c-protate "adm_s_parse_rotate_resp" ((b c-ptr) (n i64) (out c-ptr)) -> i64)
+(extern-c c-pwrite "adm_s_parse_write_resp" ((b c-ptr) (n i64) (out c-ptr)) -> i64)
+(extern-c c-pckpt "adm_s_parse_ckpt_resp" ((b c-ptr) (n i64) (out c-ptr)) -> i64)
+(extern-c c-names "adm_s_ckpt_names" ((b c-ptr) (n i64) (cv c-ptr) (nm c-ptr) (nn i64) (h c-ptr) (hn i64)) -> i64)
+(extern-c c-psync "adm_s_parse_sync_resp" ((b c-ptr) (n i64) (mode i64) (out c-ptr)) -> i64)
+(extern-c c-pinspect "adm_s_parse_inspect_hdr" ((b c-ptr) (n i64) (skip i64) (out c-ptr)) -> i64)
+(extern-c c-pchunk "adm_s_parse_ckpt_chunk_resp" ((b c-ptr) (n i64) (want i64) (off i64) (max i64) (out c-ptr)) -> i64)
+(extern-c c-ppub "adm_s_parse_pub_or_load" ((b c-ptr) (n i64) (mode i64) (out c-ptr)) -> i64)
+(extern-c c-select "adm_s_open_select_plan" ((b c-ptr) (n i64) (gen i64) (out c-ptr)) -> i64)
+(extern-c c-index "adm_s_open_select_index" ((b c-ptr) (n i64) (segs c-ptr) (sn i64) (ht c-ptr) (v c-ptr) (out c-ptr))
+      -> i64)
+(extern-c c-lookup "adm_s_seal_lookup_seg_meta" ((segs c-ptr) (sn i64) (ht c-ptr) (nm c-ptr) (nn i64) (io c-ptr)) ->
+  i64)
+(extern-c c-small "adm_s_admq_enc_small" ((d c-ptr) (n i64) (op i64) (kind i64) (a0 i64) (a1 i64)) -> i64)
+(extern-c c-encop "adm_s_admq_enc_op" ((d c-ptr) (n i64) (mode i64) (v c-ptr) (s c-ptr) (sn i64)) -> i64)
+(extern-c c-blob "adm_s_admq_blob_frame" ((d c-ptr) (n i64) (mode i64) (v c-ptr) (s c-ptr) (sn i64)) -> i64)
+(extern-c c-dir "adm_s_admq_enc_inspect_dir" ((d c-ptr) (n i64) (f c-ptr) (fnn i64) (cnt i64) (dir i64)) -> i64)
+(extern-c c-susp "adm_s_admq_enc_inspect_susp" ((d c-ptr) (n i64) (v c-ptr) (s c-ptr) (sn i64)) -> i64)
+(extern-c c-receipt "adm_s_vec_parse_commit" ((segs c-ptr) (sn i64) (sid i64) (b c-ptr) (n i64) (mode i64)
+                                              (out c-ptr)) -> i64)
+(extern-c c-commit "adm_s_vec_commit" ((mode i64) (tok i64) (held i64) (rv c-ptr)) -> i64)
+(extern-c c-need "adm_s_vec_heap_need" ((r c-ptr) (rn i64) (cnt i64) (cap i64) (sid i64) (mapped i64)) -> i64)
+(extern-c c-upsert "adm_s_vec_heap_upsert" ((r c-ptr) (rn i64) (sid i64) (nb i64) (v c-ptr)) -> i64)
+(extern-c c-cost "adm_s_vec_heap_budget_check" ((f i64) (max i64) (res i64) (ret i64) (out c-ptr)) -> i64)
+(extern-c c-expnext "adm_s_vec_export_next" ((att i64) (cls i64) (need i64) (held i64) (extra c-ptr)) -> i64)
+(extern-c c-expcap "adm_s_vec_export_cap" ((segs c-ptr) (sn i64) (hp c-ptr) (hn i64) (sid i64)) -> i64)
+(extern-c c-putrow "adm_s_mapped_put_entry" ((segs c-ptr) (sn i64) (v c-ptr) (nm c-ptr) (nn i64) (stage c-ptr)) -> i64)
+(extern-c c-findname "adm_s_mapped_find_name" ((segs c-ptr) (sn i64) (cnt i64) (nm c-ptr) (nn i64)) -> i64)
+(extern-c c-findsid "adm_s_mapped_find_sid" ((segs c-ptr) (sn i64) (cnt i64) (sid i64) (any i64)) -> i64)
+(extern-c c-staged "adm_s_next_staged" ((segs c-ptr) (sn i64) (start i64)) -> i64)
+(extern-c c-revoke "adm_s_revoke_plan" ((rpc i64) (rc i64) (strict i64)) -> i64)
+(extern-c c-bind "adm_s_vec_bind_check" ((want c-ptr) (nm c-ptr) (nn i64) (tok i64) (own i64) (meta c-ptr) (ml i64))
+      -> i64)
+(extern-c c-engname "adm_s_eng_name" ((mode i64) (s c-ptr) (n i64) (d c-ptr) (dn i64)) -> i64)
+(extern-c c-fmtlog "adm_s_fmt_log_name" ((seq i64) (d c-ptr) (n i64)) -> i64)
+(extern-c c-norm "adm_s_path_norm_and_contain" ((r c-ptr) (rn i64) (rl i64) (c c-ptr) (cn i64) (cl i64)) -> i64)
+(extern-c c-comp "adm_s_path_next_comp" ((r c-ptr) (n i64) (pos i64) (out c-ptr)) -> i64)
+(extern-c c-split "adm_s_path_split_parent" ((p c-ptr) (n i64) (cap i64) (out c-ptr)) -> i64)
+(extern-c c-rootplan "adm_s_root_dir_plan" ((r c-ptr) (rn i64) (c c-ptr) (cn i64) (out c-ptr)) -> i64)
+(extern-c c-entry "adm_s_ed_scan_classify_name" ((p c-ptr) (n i64)) -> i64)
+(extern-c c-spans "adm_s_seg_prefetch_spans" ((n i64) (out c-ptr)) -> i64)
+(extern-c c-targets "adm_s_adrs_prefetch_targets" ((h c-ptr) (hn i64) (n i64) (out c-ptr)) -> i64)
+(extern-c c-avail "adm_s_statvfs_avail_bytes" ((b i64) (f i64)) -> i64)
+(extern-c c-hex "adm_s_hex16_encode" ((r c-ptr) (rn i64) (d c-ptr) (dn i64) (pre i64)) -> i64)
+(extern-c c-pair "adm_s_admn_fast_pair_decide" ((g c-ptr) (gn i64) (o c-ptr) (on i64) (has i64)) -> i64)
+(extern-c c-sealhdr "adm_s_adme_log_hdr_valid" ((h c-ptr) (n i64) (crc i64)) -> i64)
+(extern-c c-qmark "adm_s_quar_mark" ((q c-ptr) (qn i64) (nm c-ptr) (nn i64) (ed c-ptr) (en i64)) -> i64)
+(extern-c c-qhas "adm_s_quar_has" ((q c-ptr) (qn i64) (nm c-ptr) (nn i64) (ed c-ptr) (en i64)) -> i64)
+(extern-c c-lock "adm_s_inproc_lock_op" ((l c-ptr) (ln i64) (nm c-ptr) (nn i64) (mode i64)) -> i64)
+(extern-c c-ledger "adm_s_log_ledger_op" ((l c-ptr) (ln i64) (seq i64) (act i64) (off i64) (mode i64)) -> i64)
+(extern-c c-scan "adm_s_susp_log_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+(extern-c c-cand "adm_s_suspect_log_next_cand" ((b c-ptr) (n i64) (off i64) (out c-ptr)) -> i64)
+(extern-c c-defer "adm_s_open_can_defer" ((flags i64) (v c-ptr)) -> i64)
+(extern-c c-window "adm_s_seal_pack_unseal_log_req" ((l c-ptr) (ln i64) (cnt i64) (v c-ptr) (out c-ptr) (on i64)) ->
+  i64)
+
+;; ---- State ----
+
+;; Follow every sequence of depth gate operations from word w and gate g.
+(def- gate-walk ((m int) (depth i64) (w i64) (g ds/CkptGate) (o i64)) -> i64 !ffi
+  (if (or (fx= depth 0) (fx> o 4))
+    0
+    (let* ((p (words (vp m) (list w) 0)) (r (c-gate p 8 o)) (w2 (small (ffi-read-i64 p 0)))
+           (x (case o
+                ((0) (cons g (ds/ckptgate-cancel g)))
+                ((1) (ds/gate-consume-cancel g))
+                ((2) (ds/gate-enter-publish g))
+                ((3) (cons (ds/gate-leave-publish g) nil))
+                (else (ds/gate-request-cancel g)))))
+      (same m "gate" (cons (ds/gate-word (car x)) (b01 (cdr x))) (cons w2 r) (format-sexp (list w o)))
+      (same m "gate word" (ds/gate-word (ds/gate-from-word w2)) w2 "")
+      (gate-walk m (fx- depth 1) w2 (car x) 0)
+      (gate-walk m depth w g (fx+ o 1)))))
+
+;; Every status mapping and the fatal set.
+(def- check-status ((m int)) -> i64 !ffi
+  (gate-walk m 6 0 (ds/gate-new) 0)
+  (times 1300 (lambda ((i i64)) -> i64
+    (let* ((c (fx- i 1)) (s (format-sexp c)))
+      (same m "admr->adm" (ds/admr->adm c) (c-map 0 c) s)
+      (same m "vec-admr->adm" (ds/vec-admr->adm c) (c-map 1 c) s)
+      (same m "abi->adm" (ds/abi->adm (fx- 5 c)) (c-map 2 (fx- 5 c)) s)
+      (same m "seal->adm" (ds/seal->adm (fx- 5 c)) (c-map 3 (fx- 5 c)) s)
+      (same m "fatal" (b01 (ds/fatal-status-p (fx- 5 c))) (c-fatal (fx- 5 c)) s)))))
+
+;; ---- Budget ----
+
+;; Random byte count with the edges of a budget.
+(def- amount ((m int)) -> i64 !ffi
+  (one-of m (vec 0 1 2359296 8388608 67108864 67108863 67108865 (rnd m 70000000) (rnd m 5000000) 1152921504606846975
+              1152921504606846974)))
+
+;; Reservations under pressure, and every charge and policy.
+(def- check-budget ((m int)) -> i64 !ffi
+  (times 20000 (lambda ((_i i64)) -> i64
+    (let* ((cfg (one-of m (vec 0 1 1000 67108864 268435456))) (sl (rnd m 70)) (fixed (one-of m (vec 0 33152 100000)))
+           (b0 (bg/budget-new cfg sl fixed)))
+      (c-policy 0 (words (vp m) (list cfg sl fixed) 0) (outp m))
+      (same m "budget-new" (list (bg/membudget-limit b0) (bg/membudget-max-slots b0) (bg/RUNTIME-BYTES)
+                             (bg/BOOT-BYTES) (bg/DESTROY-BYTES) (bg/DEFAULT-HEAP-BYTES))
+            (list (out m 0) (out m 1) (out m 2) (out m 3) (out m 4) (out m 5)) (format-sexp (list cfg sl fixed)))
+      (pressure m b0 12))))
+  (times 20000 (lambda ((_i i64)) -> i64
+    (let* ((h (amount m)) (c (bg/create-charge h))
+           (r (c-policy 1 (words (vp m) (list h 8388608 2097152 262144) 0) (outp m)))
+           (total (if (fx= r 1) (out m 0) 0))
+           (md (rnd m 3)) (cl (rnd m 3)) (w (vec (rnd m 3) (rnd m 3) (if (fx= (rnd m 4) 0) 7 h))) (ch (amount m))
+           (s (c-policy 2 (words (vp m) (list h md cl (at w 0) (at w 1) (at w 2) ch) 0) (outp m))))
+      ;; The leaf sums in 64 bits. The direct one stops at 2^60 - 1, which no budget can hold.
+      (same m "create-charge" (or c 0) (if (> total 1152921504606846975) 0 total) (format-sexp h))
+      (same m "select-charge" (match (bg/select-charge ch md cl h w) ((res/Ok n) (cons 0 n)) ((res/Err e) (cons e 0)))
+            (cond ((not (fx= s 0)) (cons s 0)) ((> (out m 0) 1152921504606846975) (cons -11 0))
+              (t (cons 0 (out m 0)))) (format-sexp (list ch md cl h w))))))
+  (policy-loop m 0))
+
+;; A run of reservations and releases on one ledger. The leaf only decides, so its side keeps the same ledger.
+(def- pressure ((m int) (b bg/MemBudget) (n i64)) -> i64 !ffi
+  (if (fx= n 0)
+    0
+    (let* ((s (rnd m 3)) (by (amount m)) (r (bg/budget-reserve b s by nil))
+           (old (c-admit (bg/membudget-slots b) s (bg/membudget-max-slots b) (bg/membudget-bytes b) by
+                  (bg/membudget-limit b))))
+      (same m "budget-reserve" (b01 (cdr r)) old (format-sexp (list s by)))
+      (same m "budget-reserve system memory" (b01 (cdr (bg/budget-reserve b s by (fx- by 1)))) 0 "")
+      (pressure m (if (fx= (rnd m 3) 0) (bg/budget-release (car r) (rnd m 3) (amount m)) (car r)) (fx- n 1)))))
+
+;; Every open policy and load policy.
+(def- policy-loop ((m int) (i i64)) -> i64 !ffi
+  (if (fx= i 960)
+    0
+    (let* ((ver (fx- (fxmod i 5) 1)) (fmt (fx- (fxmod (fx/ i 5) 5) 1)) (k (fx/ i 25)) (sl (fxand k 1))
+           (r1 (fxand (fxshr k 1) 1)) (sm (fxand (fxshr k 2) 1)) (ov (fxmod (fxshr k 3) 3))
+           (r (c-policy 3 (words (vp m) (list ver fmt sl r1 ov sm 2097152 262144) 0)
+                (outp m))) (o (list (out m 0) (out m 1) (out m 2)))
+           (lg (fxand i 1)) (se (fxand (fxshr i 1) 1)) (kd
+                                                         (fxmod (fxshr i 2) 8)) (ft
+                                                                                  (fxshr i 5)) (lp
+                                                                                                 (bg/load-policy
+                                                                                                   (fx= se 1)
+                                                                                                   (fx= lg 1) kd ft)))
+      ;; The old leaf reports the same policy fields but not the read-only request.
+      (same m "open-policy" (match (bg/open-policy ver fmt (fx= sl 1) (fx= r1 1) ov (fx= sm 1))
+                              ((res/Err e) (list e)) ((res/Ok p)
+                                                      (list 0 (bg/openpolicy-charge p) (bg/openpolicy-seg-format p)
+                                                        (b01 (bg/openpolicy-mmap p))
+                                                        (b01 (bg/openpolicy-read-only-requested p)))))
+            (if (fx= r 0) (cons 0 (append o (list (b01 (fx= ver 3))))) (list r)) (format-sexp (list ver i)))
+      (c-policy 4 (words (vp m) (list se lg kd ft) 0) (outp m))
+      (same m "load-policy" (list (b01 (bg/loadpolicy-v2 lp)) (bg/loadpolicy-max-raw lp)) (list (out m 0) (out m 1))
+        (format-sexp i))
+      (policy-loop m (fx+ i 1)))))
+
+;; ---- Dispatch ----
+
+;; Kind of host command op.
+(def- kind-of ((o i64)) -> dd/CallKind
+  (case o ((0) (dd/CallShutdown)) ((5) (dd/CallFused)) ((6 7) (dd/CallPoint)) ((20) (dd/CallSeal))
+    ((21) (dd/CallExtern)) ((22 23 24 25 26) (dd/CallVectorWire))
+    (else (dd/CallPlain))))
+
+;; Every command on every transport in every state, at admission and at completion.
+(def- check-calls ((m int)) -> i64 !ffi
+  (times 1560 (lambda ((n i64)) -> i64
+    (let* ((i (fx- n 1)) (o (fxmod i 13)) (cmd (if (fx< o 8) o (fx+ o 12))) (k (fx/ i 13)) (ph (fxmod k 3))
+           (seal (fx- (fxmod (fx/ k 3) 3) 1)) (f (fx/ k 9))
+           (dn (fxand f 1)) (tr (fxand (fxshr f 1) 1)) (ow (fxand (fxshr f 2) 1))
+           (tp (case ph ((0) (dd/OnOwner)) ((1) (dd/OnWorker)) (else (dd/OnServeLoop))))
+           (sr (case seal ((-1) (dd/SealAbsent)) ((0) (dd/SealReady))
+                 (else (dd/SealTrapped)))) (in (format-sexp (list cmd ph seal dn tr ow))))
+      (same m "call-admit" (match (dd/call-admit (kind-of cmd) tp sr (fx= ow 1) (fx= dn 1) (fx= tr 1))
+                             ((res/Ok b) (b01 b)) ((res/Err e) e)) (c-rpc cmd ph seal dn tr ow) in)
+      (same m "call-finish" (dd/call-finish (kind-of cmd) (fx= seal 1) (fx= dn 1) (fx= tr 1))
+        (c-rpc cmd 3 (if (fx= seal 1) 1 0) dn tr 1) in)
+      (let* ((lo (fx- (rnd m 5) 2)) (hi (fx- (rnd m 5) 2)) (lm (fx- (rnd m 3) 1)) (c (fx- (rnd m 6) 1)))
+        (same m "range-args" (b01 (dd/range-args-ok-p lo hi lm)) (c-pk 1 lo hi lm 1) "")
+        (same m "vector-args" (b01 (dd/vector-args-ok-p lo hi lm c))
+          (c-policy 5 (words (vp m) (list 0 lo hi lm c) 0) (outp m)) "")
+        (let ((n2 (one-of m (vec 0 1 3670016 3670017))))
+          (same m "sync-seal-args" (b01 (dd/sync-seal-args-ok-p lo n2 hi lm))
+            (c-policy 5 (words (vp m) (list 1 lo n2 hi lm) 0) (outp m)) ""))))))
+  (times 1000 (lambda ((n i64)) -> i64
+    (let* ((o (fxmod n 90)) (sy (rnd m 2)) (se (rnd m 2)) (al (rnd m 2))
+           (r (c-checkop (lend m 0 (cat "ADMQ" (bytes-u32 1) (bytes-u32 20) (bytes-u32 o) (bytes-u32 0))) 20 sy se
+                al)))
+      (same m "durable-op-status" (dd/durable-op-status o (fx= sy 1) (fx= se 1) (fx= al 1)) (if (fx> r 0) 0 r)
+        (format-sexp (list o sy se al)))))))
+
+;; ---- Replies ----
+
+;; Encoded body of v.
+(def- body-bytes ((v pr/Mv)) -> str
+  (match (pr/admr-encode 0 v) ((res/Ok s) (sub s 16 (fx- (len s) 4)))
+    ((res/Err e) (error (cat "body: " (pr/proto-err-msg e))))))
+
+;; A random value of any kind.
+(def- any-mv ((m int)) -> pr/Mv !ffi
+  (case (rnd m 9)
+    ((0) (pr/MvNull)) ((1) (pr/MvBool t)) ((2)
+                                           (pr/MvBool nil)) ((3) (pr/MvInt (fx- (rnd m 5) 2))) ((4) (pr/MvInt 65536))
+    ((5) (pr/MvStr (one-of m (vec "" "log-7.adml" "seg-3-0.adms" "x")))) ((6)
+                                                                          (pr/MvBytes (one-of m (vec "" "abc")))) ((7)
+                                                                                                                   (pr/MvList (vec))) (else (pr/MvList (vec (pr/MvInt 1))))))
+
+;; xs without its last value.
+(def- butlast ((xs (vec pr/Mv)) (i i64) (o (!vec pr/Mv)))
+      -> (vec pr/Mv) (if (fx>= i (len o)) o (butlast xs (fx+ i 1) (put o i (at xs i)))))
+
+;; A reply list that is right, or has one value replaced, dropped, or added.
+(def- mutant ((m int) (xs (vec pr/Mv))) -> pr/Mv !ffi
+  (let ((n (len xs)))
+    (case (rnd m 6)
+      ((0) (pr/MvList (put xs (rnd m n) (any-mv m))))
+      ((1) (pr/MvList (butlast xs 0 (vec-make (fx- n 1) (pr/MvNull)))))
+      ((2) (pr/MvList (put (butlast xs 0 (vec-make n (pr/MvNull))) (fx- n 1) (any-mv m))))
+      (else (pr/MvList xs)))))
+
+;; Text of an output span {offset, length} at word i, or "".
+(def- span ((m int) (b str) (i i64)) -> str !ffi (let ((o (small (out m i))) (n (small (out m (fx+ i 1)))))
+                                                   (sub b o (fx+ o n))))
+
+;; A file name: valid, near miss, or long.
+(def- name ((m int)) -> str !ffi
+  (one-of m (vec "log-7.adml" "log-12.adml" "seg-3-0.adms" "seg-12-4.adms" "genesis.adms" "manifest.0" "manifest.2"
+              "log-07.adml" "log-.adml" "log-0.adml" "seg-0-1.adms" "x" ""
+                 "log-1152921504606846975.adml" "log-1152921504606846976.adml" "seg-1-01.adms" "log-7.adms" "0123456789012345678901234567890123456789012345678901234567890123"
+                 "012345678901234567890123456789012345678901234567890123456789012")))
+
+;; A manifest slot of the right size, or a short one.
+(def- slot ((m int)) -> str !ffi (if (fx= (rnd m 9) 0) "short" (strbuf-to-str (fill-64k (strbuf-new 65536) 8192))))
+
+;; Append n zero words.
+(def- fill-64k ((sb !strbuf) (n i64)) -> !strbuf (if (fx= n 0) sb (fill-64k (strbuf-push-u64! sb 0) (fx- n 1))))
+
+;; Compare the decoders on one random reply each.
+(def- check-replies ((m int)) -> i64 !ffi
+  (let* ((i (lambda ((n i64)) -> pr/Mv (pr/MvInt n))) (s (lambda ((x str)) -> pr/Mv (pr/MvStr x)))
+         (y (lambda ((x str)) -> pr/Mv (pr/MvBytes x)))
+         (b (lambda () -> pr/Mv (pr/MvBool (fx= (rnd m 2) 0)))) (sl (slot m)) (nm (name m)) (o (outp m)))
+    (let* ((v (mutant m (vec (y "gen") (y "log") (y sl) (i 1) (i 2)))) (bb (body-bytes v))
+           (r (c-pcreate (lend m 0 bb) (len bb) o)) (d (rp/create-reply v)))
+      (same m "create-reply" (if (null d) nil (list (rp/createreply-genesis d) (rp/createreply-log d)
+                                                (rp/createreply-manifest d)))
+            (if (fx= r 1) (list (span m bb 0) (span m bb 2) (span m bb 4)) nil) (format-sexp (len bb))))
+    (let* ((v (mutant m (vec (b) (b) (i (fx- (rnd m 4) 1)) (y sl) (s nm) (y "hdr") (pr/MvNull) (b))))
+           (bb (body-bytes v)) (r (c-pend (lend m 0 bb) (len bb) o)) (d (rp/open-end-reply v))
+           (keep (lambda ((ok i64) (x str)) -> str (if (fx= ok 1) x ""))))
+      ;; The leaf leaves the text of a broken reply where it stopped, so names count only when it ends well.
+      (same m "open-end-reply" (list (b01 (rp/openendreply-ok d)) (b01 (rp/openendreply-writable d))
+                                 (b01 (rp/openendreply-degraded d)) (rp/openendreply-slot d)
+                                     (rp/openendreply-manifest
+                                       d) (keep r
+                                            (rp/openendreply-name
+                                              d)) (keep r
+                                                    (rp/openendreply-header d)) (if (fx= r 1)
+                                                                                  (b01 (rp/openendreply-fence d)) 0))
+            (list r (out m 0) (out m 1) (out m 2) (span m bb 3) (keep r (span m bb 5)) (keep r (span m bb 7))
+              (if (fx= r 1) (out m 9) 0)) (format-sexp (list (len bb) r))))
+    (let* ((v (mutant m (vec (s nm) (y "header") (i (fx- (rnd m 4) 1)) (i (rnd m 3)) (y sl)))) (bb (body-bytes v))
+           (r (c-protate (lend m 0 bb) (len bb) o)))
+      (same m "rotate-reply" (match (rp/rotate-reply v)
+                               ((res/Err g) (if (null g) (list -1) (list -2 g)))
+                               ((res/Ok d) (list 1 (rp/rotatereply-gen d) (rp/rotatereply-slot d)
+                                             (rp/rotatereply-name d) (rp/rotatereply-header d)
+                                             (rp/rotatereply-manifest d))))
+            (case r ((-1) (list -1)) ((-2) (list -2 (out m 5)))
+              (else (list 1 (out m 5) (out m 4) (span m bb 0) (span m bb 2) (span m bb 6)))) (format-sexp (len bb))))
+    (let* ((reg (name m)) (nl (name m)) (h (one-of m (vec "" "012345678901234567890123456789012345" "short")))
+           (v (mutant m (if (fx= (rnd m 2) 0) (vec (s nm) (y "seg") (i (rnd m 3)) (i 9) (y sl) (s reg) (y "reg"))
+                          (vec (s nm) (y "") (i (rnd m 3)) (i 9) (y sl) (s reg) (y "reg") (s nl) (y h)))))
+           (bb (body-bytes v)) (p (lend m 0 bb)) (r
+                                                   (c-pckpt p (len bb)
+                                                     o)) (r2
+                                                           (if (fx= r 1)
+                                                             (c-names p (len bb) o (buf m 1) 192 (buf m 2) 36)
+                                                             0)) (d (rp/ckpt-reply v)))
+      (same m "ckpt-reply" (if (null d) nil (list (rp/ckptreply-seg d) (rp/ckptreply-seg-bytes d)
+                                              (rp/ckptreply-slot d) (rp/ckptreply-gen d) (rp/ckptreply-manifest d)
+                                              (rp/ckptreply-reg d) (rp/ckptreply-new-log d)))
+            (if (fx= r2 1) (list (span m bb 0) (span m bb 2) (out m 4) (out m 5) (span m bb 6)
+                             (if (= (out m 9) 0) nil (cons (span m bb 8) (span m bb 10)))
+                             (if (= (out m 13) 0) nil (cons (span m bb 12) (span m bb 14)))) nil)
+            (format-sexp (list nm reg nl h r r2))))
+    (let* ((v (mutant m (vec (i (rnd m 3)) (y (one-of m (vec "" "frame"))) (b)))) (bb (body-bytes v))
+           (r (c-pwrite (lend m 0 bb) (len bb) o)) (d (rp/write-reply v)))
+      (same m "write-reply" (frame-text d) (if (fx= r 1) (format-sexp (list (out m 0) (span m bb 1) (out m 3)))
+                                             "none") (format-sexp bb)))
+    (let* ((early (fx= (rnd m 2) 0)) (v (mutant m (if early (vec (i 5) (i (rnd m 3)) (y "frame") (b))
+                                                    (vec (y "a") (pr/MvNull) (b) (i (rnd m 3)) (y "") (b)))))
+           (bb (body-bytes v))
+           (r (c-psync (lend m 0 bb) (len bb) (if early 0 1) o)))
+      (same m "sync-reply" (frame-text (rp/sync-reply (if early 48 50) v))
+        (if (fx= r 1) (format-sexp (list (out m 0) (span m bb 1) (out m 3))) "none") (format-sexp bb)))
+    (let* ((pass (fx= (rnd m 2) 0)) (v (mutant m (if pass (vec (i 5) (y "req") (b) (i 0) (i 0) (i 0))
+                                                   (vec (y "resp") (b) (b) (i 1) (i 1) (i 1))))) (bb (body-bytes v))
+           (r (c-psync (lend m 0 bb) (len bb) (if pass 3 2) o)) (d (rp/sealed-sync-reply pass v)))
+      (same m "sealed-sync-reply" (if (null d) nil (list (car d) (b01 (car (cdr d))) (if pass 0 (b01 (cdr (cdr d))))))
+            (if (fx= r 1) (if pass (list (span m bb 0) (out m 3) 0) (list (span m bb 0) (out m 2) (out m 3)))
+              nil) (format-sexp bb)))
+    (let* ((names (pr/MvList (vec (s (name m)) (s "log-3.adml")))) (first (fx= (rnd m 2) 0))
+           (v (mutant m (vec (i 5) (i 6) (if (fx= (rnd m 3) 0) names (pr/MvList (vec))) names
+                          (if (fx= (rnd m 2) 0) names (pr/MvList (vec)))
+                          (b)))) (bb (body-bytes v))
+           (r (c-pinspect (lend m 0 bb) (len bb) (if first 0 1) o)))
+      (same m "inspect-reply" (match (rp/inspect-reply v first)
+                                ((res/Err e) (list e))
+                                ((res/Ok d) (list (rp/inspectreply-max-log d) (rp/inspectreply-max-ckpt d)
+                                              (len (rp/inspectreply-obsolete d)) (len (rp/inspectreply-required d))
+                                              (len (rp/inspectreply-suspects d)) (b01 (rp/inspectreply-more d)))))
+            (if (fx= r 1) (list (out m 0) (out m 1) (out m 2) (out m 4) (out m 6) (if (= (out m 8) 1) 1 0))
+              (list (if (fx= r -2) -11 -2))) (format-sexp bb)))
+    (let* ((c (one-of m (vec "" "abcd"))) (total (rnd m 12)) (v (mutant m (vec (y c) (i total) (b))))
+           (bb (body-bytes v)) (want (fx- (rnd m 13) 1)) (off (rnd m 12))
+           (r (c-pchunk (lend m 0 bb) (len bb) want off 10 o)) (d (rp/chunk-reply v want off 10)))
+      (same m "chunk-reply" (if (null d) nil (list (rp/chunk-bytes d) (rp/chunk-total d) (b01 (rp/chunk-done d))))
+        (if (fx= r 1) (list (span m bb 0) (out m 2) (out m 3)) nil) (format-sexp (list bb want off))))
+    (let* ((v (mutant m (vec (i (fx- (rnd m 4) 1)) (i 1)))) (bb (body-bytes v)) (r (c-ppub (lend m 0 bb) (len bb) 1 o)))
+      (same m "load-reply" (or (rp/load-reply v) -1) (if (fx= r 1) (out m 0) -1) (format-sexp bb)))))
+
+;; Fields of a durable frame, or none.
+(def- frame-text ((d (? rp/DurableFrame))) -> str
+  (if (null d) "none" (format-sexp (list (rp/durableframe-lsn d) (rp/durableframe-frame d)
+                                     (b01 (rp/durableframe-flush d))))))
+
+;; Compare the manifest choice of one random reply, with a lookup of each segment.
+(def- check-select ((m int)) -> i64 !ffi
+  (let* ((i (lambda ((n i64)) -> pr/Mv (pr/MvInt n)))
+         (seg (lambda ((k i64) (n str) (l i64))
+                    -> pr/Mv (pr/MvList (vec (pr/MvInt k) (pr/MvStr n) (pr/MvInt l) (pr/MvInt 0) (pr/MvInt 0)
+                                          (pr/MvInt 0) (pr/MvInt 0)))))
+         (log (lambda ((f i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt 7) (pr/MvStr "log-7.adml") (pr/MvBytes "saltsalt")
+                                                      (pr/MvInt f) (pr/MvInt 0)))))
+         (n1 (one-of m (vec "seg-3-0.adms" "genesis.adms" "x"))) (l1 (fx- (rnd m 100) 2))
+         (v (mutant m (vec (pr/MvList (vec (i (rnd m 2)) (i (rnd m 4)) (i 2) (i 1) (i 8388608) (i (rnd m 3)) (i 40)
+                                        (i 41))) (pr/MvList (vec)) (i 7) (i 0)
+                           (pr/MvList (if (fx= (rnd m 5) 0) (vec) (vec (seg 2 n1 l1) (seg 3 "seg-3-1.adms" 90))))
+                           (pr/MvList (if (fx= (rnd m 3) 0) (vec (log 4) (log 5)) (vec (log (fx- (rnd m 5) 2))))))))
+         (bb (body-bytes v)) (p (lend m 0 bb)) (o
+                                                 (words (buf m 3) nil
+                                                   0)) (r
+                                                         (c-select p (len bb) 77 o)) (w (lambda ((k i64))
+                                                                                              -> int
+                                                                                          (ffi-read-i64 o (fx* 8 k))))
+         (r2 (if (< r 0) 0 (c-index p (len bb) (buf m 1) (w 11) (buf m 2) (+ o 72)
+                             (outp m)))) (d (rp/select-reply v 77)))
+    (same m "select-reply" (if (null d) nil (list (rp/selectreply-slot d) (rp/selectreply-gen d)
+                                              (rp/selectreply-mode d) (rp/selectreply-cls d) (rp/selectreply-heap d)
+                                              (rp/selectreply-schema d)
+                                                  (rp/selectreply-cut
+                                                    d) (rp/selectreply-frontier
+                                                         d) (rp/selectreply-active
+                                                              d) (rp/selectreply-log-count
+                                                                   d) (rp/selectreply-first-lsn d)))
+          (if (fx= r2 1) (list (w 0) (w 1) (w 2) (w 3) (w 4) (w 5) (w 6) (w 7) (w 8) (out m 1) (out m 2))
+            nil) (format-sexp bb))
+    (if (or (null d) (= (out m 0) 0))
+      0
+      (let* ((nn (one-of m (vec n1 "seg-3-1.adms" "seg-9-9.adms"))) (row (get (rp/selectreply-segs d) nn))
+             (io (words (vp m) (list (out m 0) (out m 4)) 0))
+             (f (c-lookup (buf m 1) (out m 3) (buf m 2) (lend m 4 nn) (len nn) io)))
+        (same m "segment lookup" row (if (fx= f 1) (cons (small (ffi-read-i64 io 0)) (small (ffi-read-i64 io 8))) nil)
+          nn)))))
+
+;; The legacy leaf accepts signed frontiers; the direct parser must refuse negatives but still accept zero.
+(def- check-select-frontier ((m int) (fr i64)) -> i64 !ffi
+  (let* ((i (pr/MvInt 1)) (h (pr/MvList (vec i i i i i i (pr/MvInt 0) (pr/MvInt fr))))
+         (empty (pr/MvList (vec))) (v (pr/MvList (vec h empty i i empty empty)))
+         (b (body-bytes v)) (o (outp m)) (r (c-select (lend m 0 b) (len b) 1 o)) (d (rp/select-reply v 1)))
+    (same m "select frontier" (cons (if (null d) nil (rp/selectreply-frontier d)) (if (fx< r 0) nil (out m 7)))
+      (cons (if (fx< fr 0) nil fr) fr) (str fr))))
+
+;; ---- Requests ----
+
+;; Encoded request without its checksum.
+(def- request ((o i64) (v pr/Mv)) -> str
+  (match (pr/admq-encode o v) ((res/Ok s) (sub s 0 (fx- (len s) 4)))
+    ((res/Err e) (error (cat "request: " (pr/proto-err-msg e))))))
+
+;; Frame of n bytes that a leaf wrote into buffer 1.
+(def- frame ((m int) (n i64)) -> str !ffi (if (fx< n 0) "none" (ffi-read-str (buf m 1) n)))
+
+;; Every request against the frame the leaves write for it.
+(def- check-requests ((m int)) -> i64 !ffi
+  (let* ((a (rnd m 100000)) (c (rnd m 100000)) (bo (fx= (rnd m 2) 0))
+         (nm (one-of m (vec "log-7.adml" "seg-3-0.adms"))) (np (len nm)) (d (buf m 1)) (nonce "8bytes!!")
+         (data (one-of m (vec "" "file bytes")))
+         (sm (lambda ((o i64) (k i64) (x i64) (z i64)) -> str (frame m (c-small d 64 o k x z))))
+         (eo (lambda ((o i64) (mode i64) (xs (list int)) (s str)) -> str
+               (frame m (c-encop d 256 (fx+ (fx* o 65536) mode) (words (vp m) xs 0) (lend m 2 s) (len s)))))
+         (bl (lambda ((mode i64) (xs (list int)) (at-slot i64)) -> str
+               (let ((n (c-blob d 4096 mode (words (vp m) xs 0) (lend m 2 nm) np)))
+                 (if (equal data "") nil (ffi-write-bytes (+ d (ffi-read-i64 (vp m) (fx* 8 at-slot))) (len data)
+                                           data)) (frame m n)))))
+    (same m "ask-gen" (request 68 (rp/ask-gen a)) (sm 68 1 a 0) "")
+    (same m "ask-reclaimed" (request 70 (rp/ask-reclaimed a bo)) (sm 70 3 a (b01 bo)) "")
+    (same m "ask-load-done" (request 5 (rp/ask-load-done)) (sm 5 6 0 0) "")
+    (same m "ask-begin" (request 3 (rp/ask-begin a bo (not bo) 2 c 9 0 0))
+      (eo 3 0 (list a (b01 bo) (b01 (not bo)) 2 c 0 9 0 0 0) "") "")
+    (same m "ask-begin override" (request 3 (rp/ask-begin a bo bo 1 c 9 2 1))
+      (eo 3 0 (list a (b01 bo) (b01 bo) 1 c 0 9 2 1 1) "") "")
+    (same m "ask-open-end" (request 6 (rp/ask-open-end a nonce)) (eo 6 1 (list a 0 0) nonce) "")
+    (same m "ask-open-end-deferred" (request 6 (rp/ask-open-end-deferred a)) (eo 6 1 (list a 1 0) "") "")
+    (same m "ask-open-end-late" (request 6 (rp/ask-open-end-late a nonce c)) (eo 6 1 (list a 2 c) nonce) "")
+    (same m "ask-rotate" (request 70 (rp/ask-rotate a nonce)) (eo 70 2 (list a) nonce) "")
+    (same m "ask-checkpoint" (request 70 (rp/ask-checkpoint a c)) (eo 70 3 (list 0 a c 0) nonce) "")
+    (same m "ask-checkpoint-cut" (request 70 (rp/ask-checkpoint-cut a c 12 nonce)) (eo 70 3 (list 1 a c 12) nonce) "")
+    (same m "ask-chunk" (request 71 (rp/ask-chunk nm a)) (eo 71 4 (list a 1048576) nm) "")
+    (same m "ask-load" (request 5 (rp/ask-load bo nm data bo)) (bl 2 (list (b01 bo) (len data) (b01 bo) 0) 3) "")
+    (same m "ask-load-chunk" (request 9 (rp/ask-load-chunk nm a c data)) (bl 1 (list a c (len data) 0) 3) "")
+    (let ((k (one-of m (vec 0 1 2 70))))
+      (same m "ask-inspect" (request 4 (rp/ask-inspect (replicate k nm)))
+        (progn (times k (lambda ((j i64)) -> i64 (progn (wipe (+ (buf m 2) (fx* 64 (fx- j 1))) 8)
+                                                   (ffi-write-bytes (+ (buf m 2) (fx* 64 (fx- j 1))) np nm) 0)))
+          (frame m (c-dir d 65536 (buf m 2) (fx* 64 k) k k))) ""))
+    (let* ((s (lend m 2 data)) (p0 (c-susp d 4096 (words (vp m) (list 0 0 2) 0) 0 0))
+           (p1 (c-susp d 4096 (words (vp m) (list 1 p0 a) 0) s (len data)))
+           (p2 (c-susp d 4096 (words (vp m) (list 1 p1 c) 0) s
+                 (len data))) (p3 (c-susp d 4096 (words (vp m) (list 2 p2 70) 0) 0 0)))
+      (same m "ask-suspects" (request 4 (rp/ask-suspects (list (cons a data) (cons c data)) 70)) (frame m p3) ""))))
+
+;; n copies of s.
+(def- replicate ((n i64) (s str)) -> (list str) (if (fx= n 0) nil (cons s (replicate (fx- n 1) s))))
+
+;; ---- Durable path ----
+
+;; Run the old reply loop: attempt 0 may rotate and try once more.
+(def- old-durable ((m int) (o i64) (attempt i64) (sts (vec i64)) (body str) (full bool) (rot i64) (app i64)) -> str !ffi
+  (let ((a (c-durable o attempt (at sts attempt) 0 0)))
+    (cond
+      ((and (fx= a 1) full)
+       (let ((r (c-durable o 2 rot 0 0))) (case r ((2) (old-durable m o 1 sts body full rot app))
+                                            ((0) (cat "raw" (str attempt))) (else (str r)))))
+      ((or (fx= a 0) (fx= a 1)) (cat "raw" (str attempt)))
+      ((fx< a 0) (str a))
+      (t (let* ((p (lend m 0 body)) (ok (progn (wipe (outp m) 4)
+                                          (if (fx= a 3) (c-pwrite p (len body) (outp m))
+                                            (c-psync p (len body) (fx- a 4) (outp m)))))
+                (r (c-durable o 3 ok (len body) (outp m))))
+           (cond ((fx= r 0) (cat "raw" (str attempt))) ((fx< r 0) (str r)) ((fx< app 0) (str app))
+                 ((fx= o 0) "published") ((fx= app 0) (cat "raw" (str attempt))) (t (str (c-map 0 app)))))))))
+
+;; One random durable request through both paths. The old plan names a write 0.
+(def- check-durable ((m int)) -> i64 !ffi
+  (let* ((o (one-of m (vec 16 16 48 49 50 51 52)))
+         (sts (vec (one-of m (vec 0 0 109 109 110 914)) (one-of m (vec 0 0 0 109 111)))) (full (fx= (rnd m 3) 0))
+         (rot (one-of m (vec 0 0 -1 -8 -7 -13 -16 -20 5)))
+         (app (one-of m (vec 0 0 -7 -15 105))) (fr
+                                                 (pr/MvBytes
+                                                   (one-of m
+                                                     (vec "" "frame" "frame")))) (l
+                                                                                   (pr/MvInt (fx- (rnd m 4) 1))) (bl
+                                                                                                                   (pr/MvBool t))
+         (v (mutant m (cond ((fx= o 16) (vec l fr bl)) ((fx<= o 49) (vec (pr/MvInt 1) l fr bl))
+                        (t (vec bl bl bl l fr bl))))) (n (words (buf m 5) (list 0) 0))
+         (d (dd/make-durableio (lambda ((_retry bool)) -> (res/Result dd/Answer i64)
+                                 (let ((k (small (ffi-read-i64 n 0)))) (ffi-write-i64 n 0 (fx+ k 1))
+                                   (res/Ok (dd/make-answer (at sts k) (cat "raw" (str k))
+                                             (if (fx= (at sts k) 0) v (pr/MvNull))))))
+                               (lambda () -> bool full) (lambda () -> i64 rot)
+                               (lambda ((_f rp/DurableFrame)) -> (res/Result dd/Answer i64)
+                                 (if (fx< app 0) (res/Err app)
+                                   (res/Ok (dd/make-answer app "published" (pr/MvNull))))))))
+    (same m "exec-durable" (match (dd/exec-durable o d) ((res/Ok s) s) ((res/Err e) (str e)))
+          (old-durable m (if (fx= o 16) 0 o) 0 sts (body-bytes v) full rot
+            app) (format-sexp (list o sts full rot app (body-bytes v))))))
+
+;; ---- Vectors ----
+
+;; Every receipt outcome, export step, cost, revoke, and binding.
+(def- check-vector ((m int)) -> i64 !ffi
+  (times 20000 (lambda ((_i i64)) -> i64
+    (let* ((mode (rnd m 3)) (tok (rnd m 2)) (held (rnd m 2)) (old (one-of m (vec "" "" "imp-a" "imp-b")))
+           (sid (rnd m 3))
+           (md (case mode ((0) (vx/VecReopen)) ((1) (vx/VecRebuild))
+                 (else (vx/VecDrop)))) (n (lambda () -> pr/Mv (pr/MvInt (fx- (rnd m 4) 1))))
+           (v (mutant m (if (fx= mode 2) (vec (pr/MvBool (fx> (rnd m 4) 0)) (pr/MvStr old))
+                          (vec (n) (n) (pr/MvStr old))))) (bb (body-bytes v))
+           (rows (list (vx/make-mappedrow (vx/MapCopied) "imp-a" "stage-a" 1 (rnd m 2) 11)
+                   (vx/make-mappedrow (vx/MapSegment) "seg-3-0.adms" "" 0 0 12)
+                   (vx/make-mappedrow (vx/MapExternal) "imp-b" "" 2 500 13)))
+           (mp (add-rows (vx/mapped-new) rows)) (d
+                                                  (vx/vec-receipt md
+                                                    v)) (r (if (or (null d) (not (vx/retired-ok-p mp sid d))) nil d)))
+      (put-rows m rows 0)
+      (let* ((ok (c-receipt (buf m 2) 672 sid (lend m 0 bb) (len bb) mode (outp m)))
+             (bits (c-commit mode (fx* tok 7) (fx* held 9) (if (fx= ok 1) (outp m) 0))))
+        (same m "vector receipt" (b01 (not (null r))) ok (format-sexp (list bb mode sid)))
+        (same m "vec-commit" (plan-bits (vx/vec-commit md (fx= tok 1) (fx= held 1) r)) bits
+          (format-sexp (list mode tok held ok bb))))
+      (check-rows m mp rows sid)))))
+
+;; Export steps, heap cost, revoke verdicts, and bindings, then long runs of heap rows.
+(def- check-vector-steps ((m int)) -> i64 !ffi
+  (times 20000 (lambda ((_i i64)) -> i64
+    (let* ((att (rnd m 2)) (cls (one-of m (vec 1 1 0 -11 -20))) (need (one-of m (vec 0 1 500 67108864 67108865)))
+           (hd (one-of m (vec 1 400 4194304))) (r (c-expnext att cls need hd (outp m))) (x (out m 0))
+           (f (one-of m (vec 0 100 67108864 67108865))) (rs
+                                                          (one-of m (vec 0 65736 65735 200000000))) (rt
+                                                                                                      (one-of m
+                                                                                                        (vec 0 1
+                                                                                                          100000))) (k
+                                                                                                                      (c-cost f 67108864 rs rt (outp m)))
+           (a (one-of m (vec 0 0 1 -14))) (b (one-of m (vec 0 0 -13 -4))) (s
+                                                                            (rnd m 2)) (nm
+                                                                                         (one-of m
+                                                                                           (vec "imp-a" "imp-b" ""
+                                                                                             "imp-ab"))) (tk
+                                                                                                           (one-of m
+                                                                                                             (vec 5 5
+                                                                                                               0 6))) (ow (rnd m 2)))
+      (same m "vec-export-next" (match (vx/vec-export-next (fx= att 1) cls (if (fx= cls 1) need nil) hd)
+                                  ((vx/ExportDone st) (list st 0)) ((vx/ExportGrow cap extra) (list cap extra)))
+            (list r (if (fx> r 0) x 0)) (format-sexp (list att cls need hd)))
+      (same m "vec-heap-cost" (vx/vec-heap-cost f 67108864 rs rt) (if (fx= k 1) (cons (out m 0) (out m 1)) nil)
+        (format-sexp (list f rs rt)))
+      (same m "revoke-verdict" (or (vx/revoke-verdict a b (fx= s 1)) -1) (c-revoke a b s) (format-sexp (list a b s)))
+      (wipe (buf m 3) 12)
+      (same m "bind-ok-p" (b01 (vx/bind-ok-p 5 1 "imp-a" tk ow nm))
+            (c-bind (words (vp m) (list 5 1) 0) (lend m 3 "imp-a") 96 tk ow
+              (lend m 4 (cat "012345678901234567890123456789012345"
+                          nm)) (fx+ 36 (len nm))) (format-sexp (list tk ow nm))))))
+  (times 20 (lambda ((_i i64)) -> i64 (progn (wipe (buf m 7) 900)
+                                        (heap-run m (vx/vec-heap-new) (words (buf m 5) (list 0 448 0 0 0) 0) 4000)))))
+
+;; Bit form of a plan, as the old leaf returns it.
+(def- plan-bits ((p vx/VecPlan)) -> i64
+  (fx+ (b01 (vx/vecplan-poison p))
+       (fx* 2 (fx+ (b01 (vx/vecplan-keep-token p))
+                   (fx* 2 (fx+ (b01 (vx/vecplan-revoke p))
+                               (fx* 2 (fx+ (b01 (vx/vecplan-drop-heap p))
+                                           (fx* 2 (fx+ (b01 (vx/vecplan-retain p))
+                                                    (fx* 2
+                                                      (fx+ (b01 (vx/vecplan-refund p))
+                                                        (fx* 2 (b01 (vx/vecplan-retire p)))))))))))))))
+
+;; Map every row; none is refused here.
+(def- add-rows ((mp vx/Mapped) (rs (list vx/MappedRow))) -> vx/Mapped
+  (if (null rs) mp (let ((n (vx/mapped-add mp (car rs)))) (if (null n) (error "mapped-add") (add-rows n (cdr rs))))))
+
+;; Write rows into the old 224-byte table in buffer 2.
+(def- put-rows ((m int) (rs (list vx/MappedRow)) (i i64)) -> i64 !ffi
+  (if (null rs)
+    0
+    (let* ((r (car rs)) (k (match (vx/mappedrow-kind r) ((vx/MapSegment) 0) ((vx/MapCopied) 1) ((vx/MapExternal) 2)))
+           (nm (vx/mappedrow-name r)) (sg (vx/mappedrow-stage r)))
+      (c-putrow (buf m 2) 672 (words (vp m) (list i k (vx/mappedrow-sid r) (vx/mappedrow-bytes r)
+                                              (vx/mappedrow-token r) (len sg)) 0)
+        (lend m 3 nm) (len nm) (lend m 4 sg))
+      (put-rows m (cdr rs) (fx+ i 1)))))
+
+;; Name of old row i, or nil below 0.
+(def- row-name ((rows (list vx/MappedRow)) (i i64)) -> (? str)
+  (cond ((or (null rows) (fx< i 0)) nil) ((fx= i 0) (vx/mappedrow-name (car rows)))
+    (t (row-name (cdr rows) (fx- i 1)))))
+
+;; Lookups over the mapped rows, the staged files, and the first export size.
+(def- check-rows ((m int) (mp vx/Mapped) (rows (list vx/MappedRow)) (sid i64)) -> i64 !ffi
+  (let* ((segs (buf m 2)) (nm (one-of m (vec "imp-a" "imp-b" "seg-3-0.adms" "none"))) (f (vx/mapped-find mp nm))
+         (g (vx/mapped-vector mp sid)) (hb (one-of m (vec 0 700 67108865))) (h (vx/vec-heap-record (vx/vec-heap-new)
+                                                                                 sid hb)))
+    (same m "mapped-find" (if (null f) nil (vx/mappedrow-name f))
+      (row-name rows (c-findname segs 672 3 (lend m 3 nm) (len nm))) nm)
+    (same m "mapped-vector" (if (null g) nil (vx/mappedrow-name g)) (row-name rows (c-findsid segs 672 3 sid 0))
+      (format-sexp sid))
+    (same m "mapped-any-vector" (b01 (vx/mapped-any-vector-p mp)) (c-findsid segs 672 3 0 1) "")
+    (same m "mapped-any-vector after delete" (b01
+                                               (vx/mapped-any-vector-p
+                                                 (vx/mapped-del (vx/mapped-del mp "imp-a") "imp-b")))
+      (c-findsid (+ segs 224) 224 1 0 1) "")
+    (same m "mapped-staged" (len (vx/mapped-staged mp)) (fx+ 1 (c-staged segs 672 0)) "")
+    (same m "next staged" -1 (c-staged segs 672 1) "")
+    (same m "vec-export-cap" (if (null h) -1 (vx/vec-export-cap mp (car h) sid))
+      (c-expcap segs 672 (words (buf m 5) (list sid hb) 0) 16 sid)
+      (format-sexp (list sid hb)))))
+
+;; Record and drop heap rows on both sides, past the 448 row limit.
+(def- heap-run ((m int) (h vx/VecHeap) (v int) (n i64)) -> i64 !ffi
+  (if (fx= n 0)
+    0
+    (let* ((rows (buf m 7)) (cnt (small (ffi-read-i64 v 0))) (sid (rnd m 600)) (mapped (rnd m 2))
+           (need (c-need rows 7168 cnt 448 sid mapped)) (drop (fx= (rnd m 8) 0)) (by (rnd m 1000))
+           (r (if drop (vx/vec-heap-drop h sid) (vx/vec-heap-record h sid by))) (ok
+                                                                                  (c-upsert rows 7168 sid
+                                                                                    (if drop -1 by) v)))
+      (same m "vec-heap-admits" (b01 (vx/vec-heap-admits-p h sid (fx= mapped 1))) (if (fx< need 0) 0 1)
+        (format-sexp (list cnt sid mapped need)))
+      (same m "vec-heap update" (if (null r) nil (list (vx/vec-heap-count (car r)) (vx/vecheap-retained (car r))
+                                                   (vx/vecheap-extra (car r)) (cdr r)))
+            (if (fx= ok 1) (list (ffi-read-i64 v 0) (ffi-read-i64 v 16) (ffi-read-i64 v 24) (ffi-read-i64 v 32))
+              nil) (format-sexp (list sid by drop)))
+      (heap-run m (if (null r) h (car r)) v (fx- n 1)))))
+
+;; ---- Files ----
+
+;; A random path over few characters, so that dots and slashes meet.
+(def- path ((m int) (n i64)) -> str !ffi (if (fx= n 0) ""
+                                           (cat (one-of m (vec "/" "/" "." "a" "b" "..")) (path m (fx- n 1)))))
+
+;; Old answer to splitting rel into names.
+(def- old-parts ((m int) (rel str) (p int) (pos i64) (acc (list str))) -> (? (list str)) !ffi
+  (let ((r (c-comp p (len rel) pos (outp m))))
+    (case r ((1) (let ((a (small (out m 0))) (n (small (out m 1))))
+                   (old-parts m rel p (small (out m 2)) (cons (sub rel a (fx+ a n)) acc))))
+      ((0) (cons "ok" (reverse acc))) (else (list "bad")))))
+
+;; Code of an entry kind in the old classifier.
+(def- entry-code ((k df/EntryKind)) -> i64
+  (match k ((df/EntryDestroying) 1) ((df/EntryCreated) 2) ((df/EntryStable) 3) ((df/EntryWriteFailed) 4)
+    ((df/EntryStaging) 5) ((df/EntryManifest s) (fx+ 6 s))
+    ((df/EntryFirstLog) 8) ((df/EntryGenesis) 9) ((df/EntryOther) 0)))
+
+;; One random path and container.
+(def- check-paths ((m int)) -> i64 !ffi
+  (let* ((r (path m (fx+ 1 (rnd m 8)))) (c (path m (rnd m 4))) (n (len r)) (cn (len c))
+         (p (progn (wipe (buf m 1) 8) (lend m 1 r))) (q (progn (wipe (buf m 2) 8) (lend m 2 c)))
+         (ps (df/path-parts r)))
+    (same m "path-parts" (match ps ((res/None) (list "bad")) ((res/Some xs) (cons "ok" xs))) (old-parts m r p 0 nil) r)
+    (same m "path-split" (df/path-split r 3)
+          (if (fx= (c-split p n 3 (outp m)) 1)
+            (cons (case (small (out m 0)) ((0) ".") ((1) "/") (else (sub r 0 (small (out m 1)))))
+              (sub r (small (out m 2)) n)) nil) r)
+    (same m "path-parent" (df/path-parent r) (if (fx= (c-split p n 0 (outp m)) 1) (sub r 0 (small (out m 0))) nil) r)
+    (let* ((k (c-rootplan p n q cn (outp m))) (x (df/root-plan r c)))
+      (same m "root-plan" (list (df/rootplan-start x) (b01 (df/rootplan-single x)) (drop-slashes (df/rootplan-rest x)))
+            (list (case k ((0) c) ((1) "/") (else ".")) (out m 1)
+              (drop-slashes (sub r (small (out m 0)) n))) (format-sexp (list r c))))
+    (let ((k (c-norm p 64 n q 64 cn)))
+      (same m "path-normalize" (df/path-normalize r c) (if (fx= k 1) (cons (cstr p 0) (cstr q 0)) nil)
+        (format-sexp (list r c))))))
+
+;; Names, sizes, and headers.
+(def- check-names ((m int)) -> i64 !ffi
+  (let* ((nm (one-of m (vec (name m) ".destroying" ".created" ".stable" ".write-failed" "vec_staging" "manifest.1"
+                         "log-1.adml" ".stablE" "manifest.3"))) (p (lend m 1 nm)) (sq (rc/parse-log-seq nm)))
+    (same m "entry-kind" (entry-code (df/entry-kind nm)) (c-entry p (len nm)) nm)
+    (same m "engine-file-name-p" (b01 (st/engine-file-name-p nm)) (c-engname 0 p (len nm) 0 0) nm)
+    (same m "parse-log-seq" (if (fx< sq 0) 0 sq) (c-engname 1 p (len nm) 0 0) nm))
+  (let* ((s (one-of m (vec 1 9 10 1152921504606846975 (fx+ 1 (rnd m 100000000))))) (k (c-fmtlog s (buf m 3) 32)))
+    (same m "log name" (cat "log-" (rc/u60-to-dec s) ".adml") (ffi-read-str (buf m 3) k) ""))
+  (let* ((n (one-of m (vec 0 1 4116 65615 65616 65617 69732 262143 262144 (rnd m 70000000)))) (x (df/read-plan n)))
+    (c-spans n (outp m))
+    (same m "read-plan" (list (df/readplan-head x) (df/readplan-tail-off x) (df/readplan-tail x)
+                          (b01 (df/readplan-large x))) (list (out m 0) (out m 1) (out m 2) (out m 3))
+      (format-sexp n)))
+  (let* ((b (one-of m (vec 0 1 1000 1152921504606846975))) (f (one-of m (vec 0 1 512 4096 1048576))))
+    (same m "free-bytes" (df/free-bytes b f) (c-avail b f) (format-sexp (list b f))))
+  (let* ((rb (cat (bytes-u32 (rnd m 2147483647)) (bytes-u32 (rnd m 2147483647)))) (pre (rnd m 2)))
+    (c-hex (lend m 1 rb) 8 (buf m 3) 64 pre)
+    (same m "random-name" (df/random-name (if (fx= pre 1) "ed-" "") rb) (cstr (buf m 3) 0) "")))
+
+;; Text at p up to its NUL.
+(def- cstr ((p int) (n i64)) -> str !ffi (if (fx= (ffi-read-u8 p n) 0) (ffi-read-str p n) (cstr p (fx+ n 1))))
+
+;; s without leading slashes.
+(def- drop-slashes ((s str)) -> str (if (and (fx> (len s) 0) (fx= (at s 0) 47)) (drop-slashes (sub s 1 (len s))) s))
+
+;; First 32 bytes of a manifest slot with a random generation and flags.
+(def- slot-head ((m int)) -> str !ffi
+  (cat (one-of m (vec "ADMN" "ADMN" "ADMN" "ADMX")) (bytes-u32 (one-of m (vec 1 1 1 2))) (bytes-u32 (rnd m 3))
+    (bytes-u32 0) (bytes-u32 (fx* 65536 (one-of m (vec 0 0 1 3)))) "abcdefghijkl"))
+
+;; Slot choice, sealed log header, and read-ahead blocks.
+(def- check-headers ((m int)) -> i64 !ffi
+  (let* ((g (slot-head m)) (o (slot-head m)) (has (rnd m 2)))
+    (same m "fast-slot-pick" (match (df/fast-slot-pick g (if (fx= has 1) o nil)) ((df/PickGuess) 0) ((df/PickOther) 1)
+                               ((df/PickSlow) -1)) (c-pair (lend m 1 g) 32 (lend m 2 o) 32 has)
+      (format-sexp (list g o has)))
+    (let* ((h (sub (cat "ADME" (bytes-u32 (one-of m (vec 66049 66049 66048))) g o "0123456789012345678901234567") 0
+                96)) (c (crc32c-str 0 h 0 96)) (b (cat h (bytes-u32 (if (fx= (rnd m 3) 0) 5 c)))))
+      (same m "sealed-log-header" (b01 (df/sealed-log-header-ok-p b)) (c-sealhdr (lend m 1 b) 100 c) (format-sexp b)))
+    (let* ((e (lambda () -> str (cat (bytes-u32 1) (bytes-u32 0) (bytes-u32 (one-of m (vec 10 1024 5000 900000)))
+                                  (bytes-u32 (rnd m 9000000)) (bytes-u32 (rnd m 9000000)) (bytes-u32 0))))
+           (b (cat "ADRS" (bytes-u32 2) (bytes-u32 (rnd m 7)) (bytes-u32 (one-of m (vec 24 24 40 20))) (bytes-u32 0)
+                (bytes-u32 14) (e) (e) (e) (e) (sub "0123456789abcdefghijklmnop" 0 (rnd m 25))))
+           (n (one-of m (vec 65615 65616 200000 8000000))) (k (c-targets (lend m 1 b) (len b) n (outp m))))
+      (same m "middle-blocks" (df/middle-blocks b n) (old-blocks m 0 k) (format-sexp (list n (len b)))))))
+
+;; Old read-ahead blocks i..k.
+(def- old-blocks ((m int) (i i64) (k i64)) -> (list (pair i64 i64)) !ffi
+  (if (fx>= i k) nil (cons (cons (small (out m (fx* 2 i))) (small (out m (fx+ (fx* 2 i) 1))))
+                       (old-blocks m (fx+ i 1) k))))
+
+;; One random operation on the quarantine, the locks, and the ledger a step, past the limit of each. over is set once the
+;; old quarantine reported that it is full.
+(def- tables-run ((m int) (q df/EditionQuar) (l df/LockTable) (g df/LogLedger) (over bool) (n i64)) -> i64 !ffi
+  (if (fx= n 0)
+    0
+    (let* ((qt (buf m 5)) (lt (+ qt 16640)) (gt (+ lt 31000)) (nm (cat "db" (str (rnd m 12))))
+           (ed (cat "e" (str (rnd m 12)))) (np (lend m 1 nm)) (nn (len nm)) (ep (lend m 2 ed)) (en (len ed))
+           (mark (fx= (rnd m 3) 0)) (q2 (if mark (df/edition-quar-mark q nm ed)
+                                          q)) (over2
+                                                (or over
+                                                  (and mark
+                                                    (fx= (c-qmark qt 16576 np nn ep en)
+                                                      1)))) (ld
+                                                              (cat "k" (str (rnd m 200)))) (lp
+                                                                                             (lend m 3 ld)) (free
+                                                                                                              (fx= (rnd m 4) 0))
+           (tk (df/locks-take l ld)))
+      (same m "edition-quar-has" (b01 (df/edition-quar-has-p q2 nm ed)) (if over2 1 (c-qhas qt 16576 np nn ep en))
+        (cat nm ed))
+      (same m "edition-quar-name" (b01 (df/edition-quar-name-p q2 nm)) (if over2 1 (c-qhas qt 16576 np nn ep 0)) nm)
+      (same m "edition-quar-latched" (b01 (df/edition-quar-latched-p q2)) (b01 over2) "")
+      (if free (c-lock lt 30976 lp (len ld) 1) (same m "locks-take" (cdr tk) (c-lock lt 30976 lp (len ld) 0) ld))
+      (tables-run m q2 (if free (df/locks-release l ld) (car tk))
+        (ledger-step m g gt (fx+ 1 (rnd m 24)) (fx+ 1 (rnd m 24))) over2 (fx- n 1)))))
+
+;; Claim or drop log sq on both ledgers. A full table may forget a different idle log on each side, so the old table then
+;; takes over the direct rows.
+(def- ledger-step ((m int) (g df/LogLedger) (gt int) (sq i64) (act i64)) -> df/LogLedger !ffi
+  (if (fx= (rnd m 5) 0)
+    (progn (same m "ledger-drop" (b01 (not (null (df/ledger-find g sq)))) (c-ledger gt 640 sq 0 0 2) (format-sexp sq))
+      (df/ledger-drop g sq))
+    (let* ((had (df/ledger-find g sq)) (r (df/ledger-claim g sq act 36)) (k (c-ledger gt 640 sq act 36 1)))
+      (same m "ledger-claim" (b01 (not (null r))) (if (fx< k 0) 0 1) (format-sexp (list sq act (len g))))
+      (if (null r)
+        g
+        (let ((g2 (df/ledger-put r (if (null had) (df/make-ledgerrow sq 36 (rnd m 5) (rnd m 5)) had))))
+          (wipe gt 80) (sync-ledger gt g2 (map-keys g2) 0)
+          g2)))))
+
+;; Write the direct ledger into the old table.
+(def- sync-ledger ((gt int) (g df/LogLedger) (ks (list i64)) (i i64)) -> i64 !ffi
+  (if (null ks)
+    0
+    (let ((r (get g (car ks))))
+      (if (null r) nil (words (+ gt (fx* 40 i)) (list 1 (df/ledgerrow-seq r) (df/ledgerrow-offset r)
+                                                  (df/ledgerrow-appended r) (df/ledgerrow-flushed r)) 0))
+      (sync-ledger gt g (cdr ks) (fx+ i 1)))))
+
+;; ---- Recovery policy ----
+
+;; Drive the old suspect log scan over b, which lies in buffer 1: 0 is clean and -1 dirty.
+(def- old-scan ((m int) (b str) (ws int) (rq int) (rc i64)) -> i64 !ffi
+  (let ((k (c-scan ws rc rq)))
+    (if (not (fx= k 1))
+      k
+      (let ((o (small (ffi-read-i64 rq 0))) (a (small (ffi-read-i64 rq 8))) (s (small (ffi-read-i64 rq 16)))
+            (n (small (ffi-read-i64 rq 24))))
+        (old-scan m b ws rq (if (fx= o 0) (c-cand (buf m 1) (len b) a (+ ws 64)) (crc32c-str a b s n)))))))
+
+;; Log header for sequence 7 with a random salt, sometimes not that of the frames below.
+(def- log-bytes ((m int)) -> str !ffi
+  (match (lg/adml-header-encode 7 (if (fx= (rnd m 4) 0) "SALTsalt" "saltsalt") 5) ((res/Ok s) (frames m s (rnd m 4)))
+    ((res/Err _) (error "header"))))
+
+;; Append n frames to b that are intact, damaged, or cut short, some after noise.
+(def- frames ((m int) (b str) (n i64)) -> str !ffi
+  (if (fx= n 0)
+    b
+    (let* ((f (match (lg/adml-frame-encode "saltsalt" (fx+ 1 (rnd m 3)) (fx+ 5 n)
+                       (sub "payload bytes of one frame" 0 (rnd m 26))) ((res/Ok s) s)
+                ((res/Err _) (error "frame")))) (k (rnd m (len f)))
+           (g (case (rnd m 5) ((0) f) ((1) (sub f 0 k)) (else (cat (sub f 0 k) "!" (sub f (fx+ k 1) (len f)))))))
+      (frames m (cat b (one-of m (vec "" "x" "noise")) g) (fx- n 1)))))
+
+;; A log of n good frame headers whose payload checksums are bad. Each payload runs to the end of the log, room bytes past
+;; the last header, or is empty if flat.
+(def- hostile-log ((n i64) (room i64) (flat bool)) -> str
+  (let ((h (match (lg/adml-header-encode 7 "saltsalt" 5) ((res/Ok s) s) ((res/Err e) (error e)))))
+    (strbuf-to-str (hostile-loop (strbuf-push-str! (strbuf-new 65536) h) (crc32c-str 0 "saltsalt" 0 8) n room flat))))
+
+;; Header n, with a bad payload checksum behind it if flat.
+(def- hostile-head ((seed i64) (n i64) (room i64) (flat bool)) -> str
+  (let ((h (cat (bytes-u32 (if flat 0 (fx- (fx+ room (fx* 20 (fx- n 1))) 4))) (bytes-u32 1) (bytes-u32 9)
+             (bytes-u32 0)))) (cat h (bytes-u32 (crc32c-str seed h 0 16)) (if flat (bytes-u32 0) ""))))
+
+;; Append headers n to 1, then the room.
+(def- hostile-loop ((sb !strbuf) (seed i64) (n i64) (room i64) (flat bool)) -> !strbuf
+  (cond
+    ((fx> n 0) (hostile-loop (strbuf-push-str! sb (hostile-head seed n room flat)) seed (fx- n 1) room flat))
+    ((fx> room 0) (hostile-loop (strbuf-push-byte! sb 0) seed 0 (fx- room 1) flat))
+    (t sb)))
+
+;; Scan one log on both sides.
+(def- check-scan ((m int) (b str)) -> i64 !ffi
+  (let ((n (len b)) (ws (buf m 6)))
+    (lend m 1 b) (wipe ws 16) (words ws (list n (if (fx> n 16384) (fx* 4 n) 65536)) 0)
+    (same m "suspect-log-clean-p" (b01 (op/suspect-log-clean-p b)) (fx+ 1 (old-scan m b ws (+ ws 256) 0))
+      (cat (str n) " bytes"))))
+
+;; One suspect scan, one deferral with a few values off by one, and sealed windows with and without rescue.
+(def- check-recovery ((m int)) -> i64 !ffi
+  (check-scan m (log-bytes m))
+  (let* ((near (lambda ((v i64)) -> i64 (if (fx= (rnd m 14) 0) (fx+ v (one-of m (vec -1 1))) v))) (cut (rnd m 50))
+         (gen (near 2)) (cnt (near 1)) (dur (near cut)) (lsn (near cut)) (first (near (fx+ cut 1))) (sz (near 36))
+         (fl (if (fx= (rnd m 3) 0) (rnd m 256) 21)) (ob
+                                                      (if (fx= (rnd m 9) 0) 1 0)) (bit (lambda ((k i64))
+                                                                                             -> bool
+                                                                                         (fx= (fxand (fxshr fl k) 1)
+                                                                                           1)))
+         (sel (rp/make-selectreply 0 gen 2 1 8388608 1 cut dur 7 (map) cnt
+                first)) (p (op/make-openplan sel nil 0 (bit 0) nil
+                             (and (bit 2) (not (bit 3)) (bit 4) (not (bit 5)) (not (bit 6))) t nil nil)))
+    (same m "open-can-defer" (b01 (op/open-can-defer-p p (fx= ob 1) (bit 7) 8 lsn sz (bit 1)))
+      (c-defer fl (words (vp m) (list ob gen cnt cut 8 dur lsn first sz)
+                    0)) (format-sexp (list fl ob gen cnt cut dur lsn first sz))))
+  (let* ((k (fx+ 1 (rnd m 3))) (ss (salts m k 1)) (seq (fx+ 1 (rnd m 4))) (cut (rnd m 9)) (fr (rnd m 40)))
+    (wipe (buf m 1) 96) (put-salts (buf m 1) ss 0)
+    (check-window m ss k seq cut fr nil)
+    (check-window m ss k seq cut fr t)))
+
+;; The old leaf spells rescue with -1; the direct path takes an explicit flag and keeps the frontier intact.
+(def- check-window ((m int) (ss (list dh/LogSalt)) (k i64) (seq i64) (cut i64) (fr i64) (rescue bool)) -> i64 !ffi
+  (let ((w (op/log-window ss seq cut fr rescue))
+        (r (c-window (buf m 1) 768 k (words (vp m) (list seq cut (if rescue -1 fr)) 0) (buf m 2) 72))
+        (q (lambda ((i i64)) -> int (ffi-read-i64 (buf m 2) i))))
+    (same m "log-window" (if (null w) nil (list (dh/logwindow-seq w) (dh/logwindow-first w) (dh/logwindow-cut w)
+                                            (dh/logwindow-required w) (fx+ (dh/logwindow-end w) 1)
+                                            (b01 (dh/logwindow-end-recorded w))))
+          (if (fx= r 1) (list (q 0) (q 32) (q 40) (q 48) (q 56) (ffi-read-u32 (buf m 2) 64))
+            nil) (format-sexp (list seq cut fr k rescue)))
+    (same m "log-window salt" (if (null w) "" (dh/logwindow-salt w))
+      (if (fx= r 1) (ffi-read-str (+ (buf m 2) 8) 24) "") "")))
+
+;; Salts of k logs from sequence s on.
+(def- salts ((m int) (k i64) (s i64)) -> (list dh/LogSalt) !ffi
+  (if (fx= k 0) nil (cons (dh/make-logsalt s (cat "salt of the log no " (str s) "....") (fx* s 10)
+                            (one-of m (vec 0 (fx+ (fx* s 10) 9) (fx+ (fx* s 10) 4)))) (salts m (fx- k 1) (fx+ s 1)))))
+
+;; Write salts into the old 48-byte rows.
+(def- put-salts ((p int) (ss (list dh/LogSalt)) (i i64)) -> i64 !ffi
+  (if (null ss)
+    0
+    (let ((q (+ p (fx* 48 i))) (s (car ss)))
+      (words q (list (dh/logsalt-seq s)) 0) (ffi-write-bytes (+ q 8) 24
+                                              (dh/logsalt-salt
+                                                s)) (words (+ q 32) (list (dh/logsalt-first s) (dh/logsalt-end s)) 0)
+      (put-salts p (cdr ss) (fx+ i 1)))))
+
+;; Run every group and print how many answers agreed.
+(def main () -> i64 (!io !ffi)
+  (let ((m (c-calloc 9000000 1)))
+    (ffi-write-i64 m 0 20261228)
+    (check-status m) (check-budget m) (check-calls m) (check-vector m) (check-vector-steps m)
+    (times 6000 (lambda ((_i i64)) -> i64 (progn (check-replies m) (check-select m) (check-requests m)
+                                            (check-durable m))))
+    (times 30000 (lambda ((_i i64)) -> i64 (progn (check-paths m) (check-names m) (check-headers m)
+                                             (check-recovery m))))
+    (times 200 (lambda ((_i i64)) -> i64 (progn (wipe (buf m 5) 8000)
+                                           (tables-run m (df/edition-quar-new) (df/locks-new) (df/ledger-new) nil
+                                             900))))
+    (times 60 (lambda ((i i64)) -> i64 (progn (check-scan m (hostile-log (fx+ 995 i) 0 t))
+                                         (check-scan m (hostile-log i (fx+ 4 (rnd m 3000)) nil))
+                                         (check-scan m (hostile-log 20 (fx+ 3062 i) nil))
+                                         (check-scan m (hostile-log (fxmod i 7) (fx+ 16300 i) nil)))))
+    ;; Eight payloads of 65536 bytes together, which is the room of a log this short, then one byte more.
+    (check-scan m (hostile-log 8 8126 nil)) (check-scan m (hostile-log 8 8127 nil))
+    (check-select-frontier m -2) (check-select-frontier m -1) (check-select-frontier m 0)
+    (print (cat "[PASS] direct_core leaves: " (str (ffi-read-i64 m 8)) " answers agree"))
+    0))

@@ -1,0 +1,100 @@
+;;; Process memory and slot admission plus the create, open, select, and load policies of the AlienDB Mobile host
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md section 8). Pure (--caps none --strict-types).
+;;; Replaces adm_s_admit_check, adm_s_core_policy modes 0 to 4, and adm_s_mmap_seg_max_bytes. Every sum is checked by
+;;; subtraction, so no quantity can wrap; hosts clamp their 64-bit inputs to 2^60 - 1 first.
+(module direct_budget
+  (export RUNTIME-BYTES BOOT-BYTES DESTROY-BYTES DEFAULT-HEAP-BYTES
+    MemBudget membudget-limit membudget-max-slots membudget-slots membudget-bytes
+    budget-new budget-reserve budget-reserve-open budget-release create-charge
+    OpenPolicy openpolicy-charge openpolicy-seg-format openpolicy-mmap openpolicy-read-only-requested open-policy
+    select-charge
+    LoadPolicy loadpolicy-v2 loadpolicy-max-raw load-policy)
+
+  (import result :as res)
+  (import db_mobile.scalar :as sl)
+  (import db_mobile.segment :as sg)
+  (import direct_state :as ds)
+
+  ;; Engine runtime overhead charged to every open or create.
+  (def RUNTIME-BYTES () -> i64 2097152)
+  ;; Bootstrap allowance charged to every open or create.
+  (def BOOT-BYTES () -> i64 262144)
+  ;; Allowance charged while a database is destroyed.
+  (def DESTROY-BYTES () -> i64 262144)
+  ;; Heap of a new database whose creator names none.
+  (def DEFAULT-HEAP-BYTES () -> i64 8388608)
+
+  ;; One process ledger: every open database and every operation in flight holds slots and bytes in it.
+  (struct MemBudget (limit i64) (max-slots i64) (slots i64) (bytes i64))
+
+  ;; Ledger for a configured budget and slot count (0 picks 64 MiB and 8, at most 64) less fixed host bytes.
+  (def budget-new ((cfg-bytes i64) (cfg-slots i64) (fixed i64)) -> MemBudget
+    (let ((limit (if (fx= cfg-bytes 0) 67108864 cfg-bytes)) (n (if (fx= cfg-slots 0) 8 cfg-slots)))
+      (make-membudget (if (fx> limit fixed) (fx- limit fixed) 0) (if (fx> n 64) 64 n) 0 0)))
+
+  ;; Reserve slots and bytes, or change nothing and answer false. avail is the memory the system says is left, or nil.
+  (def budget-reserve ((b MemBudget) (slots i64) (bytes i64) (avail (? i64))) -> (pair MemBudget bool)
+    (if (or (fx< slots 0) (fx< bytes 0)
+            (fx> slots (membudget-max-slots b)) (fx> (membudget-slots b) (fx- (membudget-max-slots b) slots))
+            (fx> bytes (membudget-limit b)) (fx> (membudget-bytes b) (fx- (membudget-limit b) bytes))
+            (and avail (fx> bytes avail)))
+      (cons b nil)
+      (cons (make-membudget (membudget-limit b) (membudget-max-slots b) (fx+ (membudget-slots b) slots)
+                            (fx+ (membudget-bytes b) bytes))
+            t)))
+
+  ;; a - b, or 0 when b is larger.
+  (def- sub-floor ((a i64) (b i64)) -> i64 (if (fx>= a b) (fx- a b) 0))
+
+  ;; Give back slots and bytes; a second release can't take the ledger below 0.
+  (def budget-release ((b MemBudget) (slots i64) (bytes i64)) -> MemBudget
+    (make-membudget (membudget-limit b) (membudget-max-slots b) (sub-floor (membudget-slots b) slots)
+                    (sub-floor (membudget-bytes b) bytes)))
+
+  ;; a + b, or nil when either is negative or the sum passes 2^60 - 1.
+  (def- add-or-nil ((a i64) (b i64)) -> (? i64)
+    (if (or (fx< a 0) (fx< b 0) (fx> a (fx- (sl/DBM-U60-MAX) b))) nil (fx+ a b)))
+
+  ;; After reserving bootstrap bytes, reserve only the selected heap in the ledger. The OS must
+  ;; still report room for both reservations.
+  (def budget-reserve-open ((b MemBudget) (bootstrap i64) (heap i64) (avail (? i64))) -> (pair MemBudget bool)
+    (let ((total (add-or-nil bootstrap heap)))
+      (if (or (null total) (and avail (fx> total avail))) (cons b nil) (budget-reserve b 0 heap nil))))
+
+  ;; Bytes that creating a database with this heap (0 for the default) holds while it runs, or nil past 2^60 - 1.
+  (def create-charge ((heap i64)) -> (? i64)
+    (add-or-nil (if (fx= heap 0) (DEFAULT-HEAP-BYTES) heap) (fx+ (RUNTIME-BYTES) (BOOT-BYTES))))
+
+  ;; The first charge, segment format, mapping policy, and whether to request a read-only store.
+  (struct OpenPolicy (charge i64) (seg-format i64) (mmap bool) (read-only-requested bool))
+
+  ;; Verify mode 3 requests a read-only rescue. A sealed database takes neither lazy verification nor format 2.
+  ;; Mapping needs an engine called in process, a plaintext database, and override 1, or a shell default that 2 can veto.
+  (def open-policy ((verify i64) (fmt i64) (sealed bool) (in-process bool) (override i64) (shell-mmap bool))
+      -> (res/Result OpenPolicy i64)
+    (if (or (fx< verify 0) (fx> verify 3) (fx< fmt 0) (fx> fmt 2) (and sealed (or (fx= verify 2) (fx= fmt 2))))
+      (res/Err (ds/ADM-BAD-ARG))
+      (res/Ok (make-openpolicy (fx+ (RUNTIME-BYTES) (BOOT-BYTES)) (if (fx= fmt 2) 2 1)
+                               (and in-process (not sealed)
+                                    (or (fx= override 1) (and shell-mmap (not (fx= override 2)))))
+                               (fx= verify 3)))))
+
+  ;; Charge of an open once its manifest is chosen: the manifest must repeat the durability mode, class, and heap of the
+  ;; creation record want = #(mode class heap), else CORRUPT.
+  (def select-charge ((charge i64) (mode i64) (cls i64) (heap i64) (want (vec i64 3))) -> (res/Result i64 i64)
+    (if (or (fx< heap 1) (not (fx= mode (at want 0))) (not (fx= cls (at want 1))) (not (fx= heap (at want 2))))
+      (res/Err (ds/ADM-CORRUPT))
+      (let ((total (add-or-nil charge heap))) (if (null total) (res/Err (ds/ADM-CAPACITY)) (res/Ok total)))))
+
+  ;; Largest accepted file and whether a segment may be ADMS v2.
+  (struct LoadPolicy (v2 bool) (max-raw i64))
+
+  ;; Limits of one engine file: only a plaintext ROWS segment of a v2 manifest may be v2, and sealing adds overhead.
+  (def load-policy ((sealed bool) (log bool) (kind i64) (feat i64)) -> LoadPolicy
+    (let ((v2 (and (not sealed) (not log) (fx= kind (sg/SEG-KIND-ROWS)) (fx= (fxand feat (sg/ADMN-FEAT-ADMS-V2)) 1))))
+      (make-loadpolicy v2 (cond
+                            ((and sealed log) 28311552)
+                            (sealed 67371192)
+                            (log 16777216)
+                            (v2 (sg/ADMS-V2-MAX-FILE-BYTES))
+                            (t (sg/ADMS-MAX-FILE-BYTES)))))))
