@@ -1,0 +1,190 @@
+;;; tests/audio_rt/dsp/opus_ref_driver.aln -- Pure-Alien host driver around the pinned `libopus` 1.5.2 comparator.
+;;; `opus_parity_test.aln` compiles it once with `--out-obj` and links it against the staged `libopus.a`.
+;;; Usage: <driver> rc <trials> <out.bin>    (range-coder reference: `[stor, err, bytes when !err]` per trial)
+;;;        <driver> gen <dir>                (libopus packets and their decoded float PCM for every interop stream)
+;;;        <driver> dec <packets.bin> <channels> <voice 0|1> <min-snr-db> <delay-lo> <delay-hi>
+
+(extern-c c-sin "sin" ((x f64)) -> f64)
+(extern-c c-log10 "log10" ((x f64)) -> f64)
+(extern-c enc-init "ec_enc_init" ((e c-ptr) (buf c-ptr) (size u32)) -> void)
+(extern-c enc-bit-logp "ec_enc_bit_logp" ((e c-ptr) (val i32) (logp u32)) -> void)
+(extern-c enc-icdf "ec_enc_icdf" ((e c-ptr) (sym i32) (icdf c-ptr) (ftb u32)) -> void)
+(extern-c enc-uint "ec_enc_uint" ((e c-ptr) (fl u32) (ft u32)) -> void)
+(extern-c enc-bits "ec_enc_bits" ((e c-ptr) (fl u32) (bits u32)) -> void)
+(extern-c enc-range "ec_encode" ((e c-ptr) (fl u32) (fh u32) (ft u32)) -> void)
+(extern-c enc-range-bin "ec_encode_bin" ((e c-ptr) (fl u32) (fh u32) (bits u32)) -> void)
+(extern-c enc-laplace "ec_laplace_encode" ((e c-ptr) (val c-ptr) (fs u32) (decay i32)) -> void)
+(extern-c enc-done "ec_enc_done" ((e c-ptr)) -> void)
+(extern-c encoder-create "opus_encoder_create" ((rate i32) (ch i32) (app i32) (err c-ptr)) -> c-ptr)
+(extern-c encoder-destroy "opus_encoder_destroy" ((e c-ptr)) -> void)
+(extern-c encode-float "opus_encode_float" ((e c-ptr) (pcm c-ptr) (frames i32) (pkt c-ptr) (cap i32)) -> i32)
+(extern-c decoder-create "opus_decoder_create" ((rate i32) (ch i32) (err c-ptr)) -> c-ptr)
+(extern-c decoder-destroy "opus_decoder_destroy" ((d c-ptr)) -> void)
+(extern-c decode-float "opus_decode_float" ((d c-ptr) (pkt c-ptr) (n i32) (pcm c-ptr) (frames i32) (fec i32)) -> i32)
+;; `opus_encoder_ctl` is variadic. Repeating the value fills the third register and the first stack slot, which
+;; are the two places the SysV, AAPCS64, and Apple arm64 conventions look for the first variadic argument. SysV also
+;; wants a vector register count in `al`, which `extern-c` leaves unset. GCC and Clang callees at most test it for zero, to
+;; skip saving vector registers that this function never reads. `encoder-ctl` reads each option back to prove it arrived.
+(extern-c encoder-ctl-raw "opus_encoder_ctl"
+  ((e c-ptr) (req i32) (v i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (v8 i64) (v9 i64)) -> i32)
+
+;; Byte offset of `ec_ctx.error`, which only an inline function of `celt/entcode.h` reads.
+(def- EC-ERROR () -> i64 48)
+
+;; Frames per stream, samples per frame and the packet capacity of the interop streams.
+(def- FRAMES () -> i64 10)
+(def- FRAME () -> i64 960)
+(def- PKT-CAP () -> i64 1276)
+
+;; Deterministic xorshift32 step (unsigned 32-bit), the generator `run-rc-ops` draws its operations from.
+(def- prng-next ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295)) (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Encode `n` random operations with the libopus range coder.
+(def- rc-ops ((e int) (icdf int) (val int) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (let* ((s1 (prng-next seed)) (kind (fxand s1 7)) (s2 (prng-next s1)) (s3 (prng-next s2)))
+      (case kind
+        (0 (enc-bit-logp e (fxand s2 1) (fx+ 1 (fxand s3 7))))
+        (1 (enc-icdf e (fxmod s2 6) icdf 8))
+        (2 (let ((ft (fx+ 2 (fxand s2 1023)))) (enc-uint e (fxmod s3 ft) ft)))
+        (3 (let ((bits (fx+ 1 (fxand s2 7)))) (enc-bits e (fxand s3 (fx- (fxshl 1 bits) 1)) bits)))
+        (4 (let* ((ft (fx+ 2 (fxand s2 31))) (fl (fxmod s3 ft))) (enc-range e fl (fx+ fl 1) ft)))
+        (5 (let* ((bits (fx+ 2 (fxand s2 3))) (fl (fxand s3 (fx- (fxshl 1 bits) 1)))) (enc-range-bin e fl (fx+ fl 1) bits)))
+        (6 (ffi-write-i32 val 0 (fx- (fxand s2 15) 7)) (enc-laplace e val (fx+ 4096 (fxand s3 8191)) 8192))
+        (else (let ((bits (fx+ 1 (fxand s2 3)))) (enc-bits e (fxand s3 (fx- (fxshl 1 bits) 1)) bits))))
+      (rc-ops e icdf val (fx- n 1) (if (fx= kind 1) s2 s3)))))
+
+;; Append trials `t..n-1` to `out`. `mem` holds the 64-byte packet, the coder state, the ICDF table and a Laplace value.
+(def- rc-trials ((mem int) (t-idx i64) (n i64) (out !strbuf)) -> str !ffi
+  (if (fx= t-idx n) (strbuf-to-str out)
+    (let* ((s0 (prng-next (fxand (fx+ (fx* t-idx 2654435761) 1234567) 4294967295)))
+           (stor (if (fx= (fxand t-idx 1) 0) (fx+ 2 (fxand s0 15)) (fx+ 6 (fxand s0 23))))
+           (e (ffi-ptr-add mem 64)))
+      (ffi-memset mem 0 64)
+      (enc-init e mem stor)
+      (rc-ops e (ffi-ptr-add mem 128) (ffi-ptr-add mem 136) (fx+ 4 (fxand (fxshr s0 8) 31)) (prng-next s0))
+      (enc-done e)
+      (let* ((ok (fx= (ffi-read-i32 e (EC-ERROR)) 0))
+             ((head !strbuf) (strbuf-push-byte! (strbuf-push-byte! out stor) (if ok 0 1))))
+        (rc-trials mem (fx+ t-idx 1) n (if ok (strbuf-push-str! head (ffi-read-str mem stor)) head))))))
+
+;; Sum of `amp * sin(2 pi hz t)` over the partials `xs`, with the C library's sine.
+(def- partials ((xs (list (pair f64 f64))) (time f64) (acc f64)) -> f64 !ffi
+  (if (null xs) acc
+    (partials (cdr xs) time
+      (f64+ acc (f64* (car (car xs)) (c-sin (f64* (f64* 6.283185307179586 (cdr (car xs))) time)))))))
+
+;; The partials of channel `c`: voice-band tones for SILK, otherwise tones up to 10.2 kHz.
+(def- tones ((c i64) (voice bool)) -> (list (pair f64 f64))
+  (cond
+    ((and voice (fx= c 0)) (list (cons 0.25 140.0) (cons 0.20 280.0) (cons 0.15 560.0)))
+    (voice (list (cons 0.22 140.0) (cons 0.18 420.0)))
+    ((fx= c 0) (list (cons 0.25 180.0) (cons 0.18 440.0) (cons 0.14 1100.0) (cons 0.09 2900.0) (cons 0.05 9500.0)))
+    (t (list (cons 0.22 220.0) (cons 0.16 550.0) (cons 0.12 1400.0) (cons 0.08 3600.0) (cons 0.04 10200.0)))))
+
+;; Fill channel `c` of an interleaved f64 buffer with the clean test signal from sample `i` up.
+(def- fill-signal ((p int) (ch i64) (c i64) (xs (list (pair f64 f64))) (i i64)) -> i64 !ffi
+  (if (fx= i (fx* (FRAMES) (FRAME))) 0
+    (progn (ffi-write-f64 p (fx* 8 (fx+ (fx* i ch) c)) (partials xs (f64/ (f64 i) 48000.0) 0.0))
+           (fill-signal p ch c xs (fx+ i 1)))))
+
+;; Allocate the clean `ch`-channel test signal as interleaved f64 samples.
+(def- signal ((ch i64) (voice bool)) -> int !ffi
+  (let ((p (ffi-alloc-buf (fx* 8 (fx* ch (fx* (FRAMES) (FRAME)))))))
+    (fill-signal p ch 0 (tones 0 voice) 0)
+    (if (fx= ch 2) (fill-signal p ch 1 (tones 1 voice) 0) 0)
+    p))
+
+;; Narrow `n` f64 samples at `src` to f32 samples at `dst`.
+(def- narrow ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (ffi-write-f32 dst (fx* i 4) (ffi-read-f64 src (fx* i 8))) (narrow src dst (fx+ i 1) n))))
+
+;; Pass `v` for request `req`, true when libopus accepts it.
+(def- ctl-ok ((e int) (req i64) (v int)) -> bool !ffi (fx= (encoder-ctl-raw e req v v v v v v v) 0))
+
+;; Set one encoder option and read it back into `slot`. Each getter's request number follows its setter's.
+(def- encoder-ctl ((e int) (slot int) (req i64) (v i64)) -> i64 !ffi
+  (if (and (ctl-ok e req v) (ctl-ok e (fx+ req 1) slot) (fx= (ffi-read-i32 slot 0) v)) 0
+    (error (cat "opus_ref_driver: encoder option not set: " (str req) " = " (str v)))))
+
+;; Encode and decode one frame at a time, appending `[len, packet]` to `pkts` and the decoded PCM to `refs`.
+(def- gen-frames ((e int) (d int) (clean int) (mem int) (ch i64) (f i64) (pkts !strbuf) (refs !strbuf)) -> (values str str) !ffi
+  (if (fx= f (FRAMES)) (values (strbuf-to-str pkts) (strbuf-to-str refs))
+    (let* ((n (fx* (FRAME) ch)) (out (ffi-ptr-add mem 7680)) (pkt (ffi-ptr-add mem 15360))
+           (_ (narrow (ffi-ptr-add clean (fx* 8 (fx* f n))) mem 0 n))
+           (nb (encode-float e mem (FRAME) pkt (PKT-CAP))))
+      (if (or (fx<= nb 0) (not (fx= (decode-float d pkt nb out (FRAME) 0) (FRAME)))) (error "opus_ref_driver: libopus round trip failed") nil)
+      (gen-frames e d clean mem ch (fx+ f 1) (strbuf-push-str! (strbuf-push-u32! pkts nb) (ffi-read-str pkt nb))
+                  (strbuf-push-str! refs (ffi-read-str out (fx* n 4)))))))
+
+;; Write `ref_<tag>.bin` and `ref_<tag>.f32` for one constant-bitrate libopus stream.
+(def- gen ((dir str) (tag str) (ch i64) (voip bool) (bitrate i64) (voice bool)) -> i64 (!ffi !fs)
+  (let* ((mem (ffi-alloc-buf 16640))
+         (e (encoder-create 48000 ch (if voip 2048 2049) mem)) (d (decoder-create 48000 ch mem)))
+    (if (or (= e 0) (= d 0)) (error "opus_ref_driver: cannot create the codec") nil)
+    (encoder-ctl e mem 4024 (if voip 3001 3002)) ; signal: voice or music
+    (encoder-ctl e mem 4002 bitrate)
+    (encoder-ctl e mem 4004 (if voice 1103 1105)) ; bandwidth: wideband or fullband
+    (encoder-ctl e mem 4006 0) ; constant bitrate
+    (bind (pkts refs) (gen-frames e d (signal ch voice) mem ch 0 (strbuf-new 4096) (strbuf-new 76800))
+      (write-file (cat dir "/ref_" tag ".bin") pkts)
+      (write-file (cat dir "/ref_" tag ".f32") refs))
+    (encoder-destroy e)
+    (decoder-destroy d)
+    0))
+
+;; Decode the packets of `raw` from byte `pos` into consecutive frames at `pcm`, true when all of them decode in full.
+(def- decode-frames ((d int) (raw str) (pos i64) (pkt int) (pcm int) (ch i64) (f i64)) -> bool !ffi
+  (cond
+    ((fx= f (FRAMES)) t)
+    ((fx> (fx+ pos 4) (len raw)) nil)
+    (t (let* ((nb (bytes-u32-at raw pos)) (start (fx+ pos 4)) (end (fx+ start nb)))
+         (and (fx<= nb (PKT-CAP)) (fx<= end (len raw))
+              (progn (ffi-write-bytes pkt (PKT-CAP) (sub raw start end))
+                     (fx= (decode-float d pkt nb (ffi-ptr-add pcm (fx* 4 (fx* f (fx* (FRAME) ch)))) (FRAME) 0) (FRAME)))
+              (decode-frames d raw end pkt pcm ch (fx+ f 1)))))))
+
+;; SNR in dB of samples `i..n-1` of `pcm` against the clean signal `off` samples earlier.
+(def- snr-at ((clean int) (pcm int) (off i64) (i i64) (n i64) (sp f64) (ep f64)) -> f64 !ffi
+  (if (fx= i n) (f64* 10.0 (c-log10 (f64/ (f64+ sp 1e-18) (f64+ ep 1e-18))))
+    (let* ((r (ffi-read-f64 clean (fx* 8 (fx- i off)))) (d (f64- r (ffi-read-f32 pcm (fx* 4 i)))))
+      (snr-at clean pcm off (fx+ i 1) n (f64+ sp (f64* r r)) (f64+ ep (f64* d d))))))
+
+;; Best SNR over the delays `dl..hi` and its delay, scored on frames 2 to 8.
+(def- best-delay ((clean int) (pcm int) (ch i64) (dl i64) (hi i64) (best f64) (best-dl i64)) -> (values f64 i64) !ffi
+  (if (fx> dl hi) (values best best-dl)
+    (let* ((n (fx* (FRAME) ch)) (s (snr-at clean pcm (fx* dl ch) (fx* 2 n) (fx* 9 n) 0.0 0.0)))
+      (if (f64> s best) (best-delay clean pcm ch (fx+ dl 1) hi s dl) (best-delay clean pcm ch (fx+ dl 1) hi best best-dl)))))
+
+;; Decode an Alien-encoded stream with libopus and require `min-snr` dB at a delay within `[lo, hi]`.
+(def- dec ((path str) (ch i64) (voice bool) (min-snr i64) (lo i64) (hi i64)) -> i64 (!io !ffi !fs-ro)
+  (let* ((pcm (ffi-alloc-buf (fx* 4 (fx* ch (fx* (FRAMES) (FRAME)))))) (pkt (ffi-alloc-buf (PKT-CAP)))
+         (d (decoder-create 48000 ch pkt)))
+    (if (or (= d 0) (not (decode-frames d (read-file path) 0 pkt pcm ch 0)))
+      (progn (print-err (cat "opus_ref_driver: libopus rejected " path)) 1)
+      (bind (snr dl) (best-delay (signal ch voice) pcm ch lo hi -999.0 -1)
+        (decoder-destroy d)
+        (print (cat "SNR=" (str snr) " dB (dl=" (str dl) " in [" (str lo) ".." (str hi) "])"))
+        (if (and (or (f64> snr (f64 min-snr)) (f64= snr (f64 min-snr))) (fx>= dl lo)) 0 1)))))
+
+;; Run one of the three commands.
+(def main () -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (cmd (nth 0 args)) (num (lambda ((i i64)) -> i64 (string-to-number (nth i args)))))
+    (cond
+      ((equal cmd "rc")
+       (let ((mem (ffi-alloc-buf 144)))
+         (ffi-write-bytes (ffi-ptr-add mem 128) 6 (cat (bytes-byte 220) (bytes-byte 170) (bytes-byte 110) (bytes-byte 55) (bytes-byte 18) (bytes-byte 0)))
+         (write-file (nth 2 args) (rc-trials mem 0 (num 1) (strbuf-new 200000)))
+         0))
+      ((equal cmd "gen")
+       (let ((dir (nth 1 args)))
+         (gen dir "celt24m" 1 nil 24000 nil)
+         (gen dir "celt64m" 1 nil 64000 nil)
+         (gen dir "celt128s" 2 nil 128000 nil)
+         (gen dir "silk16m" 1 t 16000 t)
+         (gen dir "silk24s" 2 t 24000 t)
+         (gen dir "hyb48m" 1 t 48000 nil)))
+      ((equal cmd "dec") (dec (nth 1 args) (num 2) (fx= (num 3) 1) (num 4) (num 5) (num 6)))
+      (t (error "opus_ref_driver: unknown command")))))

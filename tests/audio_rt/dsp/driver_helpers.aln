@@ -1,0 +1,16 @@
+;;; tests/audio_rt/dsp/driver_helpers.aln -- Shared build step for the Alien host drivers of the comparator suites (not a suite itself).
+
+(module dsp.driver_helpers
+  (export compile-driver)
+
+  (import sh :as sh)
+  (import audio_rt_host_helpers :only (repo-root))
+
+  ;; Compile the host driver `<name>.aln` of tests/audio_rt/dsp to an object in `work`, or stop with the diagnostic.
+  (def compile-driver ((work str) (name str)) -> str (!fs-ro !exec)
+    (let* ((root (repo-root))
+           (lib (sh/path-join root "lib"))
+           (obj (sh/path-join work (cat name ".o")))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io,fs,fs-ro"
+                                 "--lib-dir" lib "--file" (sh/path-join root (cat "tests/audio_rt/dsp/" name ".aln")) "--out-obj" obj) "")))
+      (if (fx= (at r 0) 0) obj (error (cat "[FAIL] compile " name ": " (at r 1) (at r 2)))))))
