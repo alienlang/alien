@@ -64,10 +64,12 @@ _Static_assert(AM_MAGIC_AMEV == 1447382337U && AM_MAGIC_AMEF == 1178946881U && A
                "am_core_leaf_s codec constants");
 #endif
 
-/* Hidden am_codec_leaf_s.aln ABI, checked against --emit-header on every target. */
+/* Hidden am_codec_leaf_s.als ABI, checked against --emit-header on every target. */
 #pragma GCC visibility push(hidden)
 int64_t am_codec_s_scan(const uint8_t *s_base, int64_t s_len, int64_t limit, int64_t mode);
-int64_t am_codec_s_event(const uint8_t *w_base, int64_t w_len, uint8_t *r_base, int64_t r_len, int64_t profile, int64_t text);
+int64_t am_codec_s_event(const uint8_t *w_base, int64_t w_len, uint8_t *r_base, int64_t r_len, int64_t profile);
+int64_t am_codec_s_snapshot(const uint8_t *s_base, int64_t s_len, uint64_t *hash);
+int64_t am_codec_s_value(const uint8_t *s_base, int64_t s_len, int64_t pos, int64_t expected, int64_t *result);
 #pragma GCC visibility pop
 
 enum { AM_CODEC_SCAN_ID, AM_CODEC_SCAN_ROUTE, AM_CODEC_SCAN_BYTE };
@@ -155,12 +157,13 @@ int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmE
     const uint8_t *p = buf + AM_AMEV_HDR_SIZE, *end = buf + len;
     for (uint32_t i = 0; i < hdr->event_count; ++i) {
         const uint8_t *s = (const uint8_t *)((uintptr_t)p + AM_AMEV_REC_HDR_SIZE);
-        uint32_t rc = (uint32_t)am_codec_s_event(p, end - p, (uint8_t *)&recs[i], sizeof *recs, profile,
-                                                 (int64_t)(uintptr_t)s);
-        uint32_t n = rc & 0xFFFFU;
+        int32_t rc = (int32_t)am_codec_s_event(p, end - p, (uint8_t *)&recs[i], sizeof *recs, profile);
+        if (rc < 0) return AM_ERR_INVALID;
+        recs[i].str = s;
+        uint32_t n = (uint16_t)rc;
         if (n != 0U && text_status(s, n) != AM_OK) return AM_ERR_UTF8;
         /* DEEP_LINK text is a route and NATIVE_EVENT text has no NUL. Looking after UTF-8 keeps its early exit. */
-        if (rc != n || (p[0] == AM_EV_DEEP_LINK ? !am_deep_link_route_valid(s, n)
+        if (rc != (int32_t)n || (p[0] == AM_EV_DEEP_LINK ? !am_deep_link_route_valid(s, n)
                         : p[0] == AM_EV_NATIVE_EVENT && n != 0U && am_bytes_have_nul(s, n))) return AM_ERR_INVALID;
         p = s + n;
     }
@@ -462,24 +465,19 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
 #define SD_ADT    7U
 #define SD_REF    8U
 
-static int sd_name_end(const uint8_t *d, uint32_t len, uint32_t pos, bool strict) {
-    if (len - pos < 2U) return AM_ERR_VERIFY;
-    uint16_t nl = wire_rd_u16(d + pos);
-    pos += 2U;
-    if (nl > len - pos || (strict && (nl == 0U || nl > 255U || !am_utf8_valid(d + pos, nl))))
-        return AM_ERR_VERIFY;
-    return (int)(pos + nl);
-}
-
 #pragma GCC visibility push(hidden)
-ptrdiff_t am_core_s_sd_expr(const uint8_t *d, size_t n, size_t start, size_t tc);
+int64_t am_codec_s_sd_expr(const uint8_t *d_base, int64_t d_len, int64_t start, int64_t tc);
+int64_t am_codec_s_name(const uint8_t *s_base, int64_t s_len, int64_t pos, int64_t strict);
+int64_t am_codec_s_schema(const uint8_t *d_base, int64_t d_len, int64_t tc, uint32_t *types, int64_t strict);
+int64_t am_codec_s_ctor_at(const uint8_t *d_base, int64_t d_len, int64_t tc, int64_t type_off, int64_t index);
+int64_t am_codec_s_ctor(const uint8_t *d_base, int64_t d_len, int64_t tc, int64_t type_off,
+                        const uint8_t *name_base, int64_t name_len);
 #pragma GCC visibility pop
 _Static_assert(SD_NIL == 0U && SD_BOOL == 1U && SD_I59 == 2U && SD_UTF8 == 3U &&
                SD_LIST == 4U && SD_VEC == 5U && SD_REF == 8U &&
+               SD_STRUCT == 6U && SD_ADT == 7U && AM_USER_TYPE_ID_MAX == 28672U &&
                AM_AMST_MAX_DEPTH == 64U && AM_SCHEMA_MAX_BYTES == 65536U && AM_ERR_VERIFY == -22,
                "AMSD expression leaf constants drift");
-_Static_assert(_Generic(&am_core_s_sd_expr, ptrdiff_t (*)(const uint8_t *, size_t, size_t, size_t): 1, default: 0),
-               "am_core_s_sd_expr abi");
 
 /* Checks a descriptor and returns the root's offset, storing the named types' offsets in an array from arena. A
  * strict walk reports a bad descriptor before a full arena, so it checks the rest without that array. After an
@@ -487,42 +485,16 @@ _Static_assert(_Generic(&am_core_s_sd_expr, ptrdiff_t (*)(const uint8_t *, size_
 __attribute__((noinline)) static int sd_walk(AmArena *arena, const uint8_t *d, uint32_t len,
                                              uint32_t **out_types, bool strict) {
     if (d == NULL || len < 3U || len > AM_SCHEMA_MAX_BYTES) return AM_ERR_VERIFY;
-    uint32_t tc = wire_rd_u16(d), pos = 2U;
+    uint32_t tc = wire_rd_u16(d);
     if (tc > AM_USER_TYPE_ID_MAX) return AM_ERR_VERIFY;
-    uint32_t *types = tc != 0U ? am_arena_alloc_raw(arena, sizeof(*types) * tc) : NULL;
+    uint32_t *types = tc != 0U && arena != NULL ? am_arena_alloc_raw(arena, sizeof(*types) * tc) : NULL;
     bool oom = tc != 0U && types == NULL;
     if (oom && !strict) return AM_ERR_OOM;
-    for (uint32_t i = 0; i < tc; ++i) {
-        if (pos >= len) return AM_ERR_VERIFY;
-        if (types != NULL) types[i] = pos;
-        uint8_t k = d[pos++];
-        int next = sd_name_end(d, len, pos, strict);
-        if (next < 0 || len - (uint32_t)next < 2U || (k != SD_STRUCT && k != SD_ADT)) return AM_ERR_VERIFY;
-        uint16_t cnt = wire_rd_u16(d + next);
-        pos = (uint32_t)next + 2U;
-        if (strict && (cnt > 255U || (k == SD_ADT && cnt == 0U))) return AM_ERR_VERIFY;
-        for (uint32_t j = 0; j < cnt; ++j) {
-            next = sd_name_end(d, len, pos, strict);
-            if (next < 0) return AM_ERR_VERIFY;
-            pos = (uint32_t)next;
-            uint16_t fields = 1U; /* A struct field has one expression; an ADT constructor has a group. */
-            if (k == SD_ADT) {
-                if (len - pos < 2U) return AM_ERR_VERIFY;
-                fields = wire_rd_u16(d + pos);
-                pos += 2U;
-                if (strict && fields > 255U) return AM_ERR_VERIFY;
-            }
-            for (uint32_t f = 0; f < fields; ++f) {
-                ptrdiff_t end = am_core_s_sd_expr(d, len, pos, tc);
-                if (end < 0) return (int)end;
-                pos = (uint32_t)end;
-            }
-        }
-    }
-    if (strict ? am_core_s_sd_expr(d, len, pos, tc) != (ptrdiff_t)len : pos >= len) return AM_ERR_VERIFY;
+    int root = (int)am_codec_s_schema(d, len, tc, types, strict);
+    if (root < 0) return root;
     if (oom) return AM_ERR_OOM;
     if (out_types != NULL) *out_types = types;
-    return (int)pos;
+    return root;
 }
 
 int am_schema_check(const uint8_t *desc, uint32_t len) {
@@ -557,7 +529,7 @@ static uint32_t sd_skip_name(const uint8_t *d, uint32_t pos) {
 }
 
 static uint32_t sd_skip_texpr(const SdWalk *w, uint32_t pos) {
-    return (uint32_t)am_core_s_sd_expr(w->d, w->len, pos, w->type_count);
+    return (uint32_t)am_codec_s_sd_expr(w->d, w->len, pos, w->type_count);
 }
 
 static int sd_count_node(SdWalk *w, uint32_t depth) {
@@ -565,29 +537,6 @@ static int sd_count_node(SdWalk *w, uint32_t depth) {
     w->nodes += 1U;
     if (w->nodes > AM_AMST_MAX_NODES) return AM_ERR_STATE_TOO_LARGE;
     return AM_OK;
-}
-
-/* Locates ctor ctor_idx of ADT at type offset; returns field texpr offset. */
-static bool sd_adt_ctor(const SdWalk *w, uint32_t toff, uint32_t ctor_idx,
-                        uint32_t *name_off, uint32_t *field_count, uint32_t *fields_off) {
-    uint32_t pos = sd_skip_name(w->d, toff + 1U);
-    uint16_t cc = am_rd_u16(w->d + pos);
-    pos += 2U;
-    if (ctor_idx >= cc) return false;
-    for (uint32_t c = 0; c < cc; ++c) {
-        uint32_t noff = pos;
-        pos = sd_skip_name(w->d, pos);
-        uint16_t fc = am_rd_u16(w->d + pos);
-        pos += 2U;
-        if (c == ctor_idx) {
-            *name_off = noff;
-            *field_count = fc;
-            *fields_off = pos;
-            return true;
-        }
-        for (uint32_t j = 0; j < fc; ++j) pos = sd_skip_texpr(w, pos);
-    }
-    return false;
 }
 
 static int conf_val(SdWalk *w, AmVal v, uint32_t tpos, uint32_t depth) {
@@ -648,11 +597,9 @@ static int conf_val(SdWalk *w, AmVal v, uint32_t tpos, uint32_t depth) {
                 }
                 return AM_OK;
             }
-            uint32_t noff, fc, foff;
-            if (!sd_adt_ctor(w, toff, so->type_tag & 0xFFFFU, &noff, &fc, &foff)) {
-                return AM_ERR_SCHEMA_MISMATCH;
-            }
-            if (so->field_count != fc) return AM_ERR_SCHEMA_MISMATCH;
+            int64_t ctor = am_codec_s_ctor_at(w->d, w->len, w->type_count, toff, so->type_tag & 0xFFFFU);
+            uint32_t fc = (uint32_t)((uint64_t)ctor >> 40), foff = (uint16_t)ctor;
+            if (ctor < 0 || so->field_count != fc) return AM_ERR_SCHEMA_MISMATCH;
             for (uint32_t i = 0; i < fc; ++i) {
                 rc = conf_val(w, f[i], foff, depth + 1U);
                 if (rc != AM_OK) return rc;
@@ -799,9 +746,9 @@ static int enc_val(SdWalk *w, AmVal v, uint32_t tpos, uint32_t depth) {
                 }
                 return AM_OK;
             }
-            uint32_t noff, fc, foff;
-            if (!sd_adt_ctor(w, toff, so->type_tag & 0xFFFFU, &noff, &fc, &foff) || so->field_count != fc)
-                return AM_ERR_SCHEMA_MISMATCH;
+            int64_t ctor = am_codec_s_ctor_at(w->d, w->len, w->type_count, toff, so->type_tag & 0xFFFFU);
+            uint32_t fc = (uint32_t)((uint64_t)ctor >> 40), foff = (uint16_t)ctor, noff = (uint16_t)((uint64_t)ctor >> 16);
+            if (ctor < 0 || so->field_count != fc) return AM_ERR_SCHEMA_MISMATCH;
             if ((rc = st_u8(w, AMST_TAG_ADT)) != AM_OK || (rc = st_name_at(w, toff + 1U)) != AM_OK ||
                 (rc = st_name_at(w, noff)) != AM_OK || (rc = st_u16(w, (uint16_t)fc)) != AM_OK) return rc;
             for (uint32_t i = 0; i < fc; ++i) {
@@ -847,14 +794,11 @@ done:
 
 int am_amst_header(const uint8_t *buf, uint32_t len, uint64_t *schema_hash,
                    const uint8_t **desc, uint32_t *desc_len, uint32_t *values_off) {
-    if (schema_hash == NULL || desc == NULL || desc_len == NULL || values_off == NULL ||
-        !codec_hdr_ok(buf, len, AM_MAGIC_AMST, AM_AMST_HDR_SIZE + 4U, AM_AMST_MAX_BYTES)) return AM_ERR_INVALID;
-    if (am_rd_u16(buf + 6) != 0U) return AM_ERR_INVALID;
-    *schema_hash = am_rd_u64(buf + 8);
-    uint32_t dl = am_rd_u32(buf + 16);
-    if (dl > len - 20U) return AM_ERR_INVALID;
-    if (am_schema_check(buf + 20, dl) != AM_OK) return AM_ERR_INVALID;
-    if (am_schema_hash(buf + 20, dl) != *schema_hash) return AM_ERR_INVALID;
+    if (schema_hash == NULL || desc == NULL || desc_len == NULL || values_off == NULL) return AM_ERR_INVALID;
+    int64_t n = am_codec_s_snapshot(buf, len, schema_hash);
+    if (n < 0) return AM_ERR_INVALID;
+    uint32_t dl = (uint32_t)n;
+    if (am_schema_check(buf + 20, dl) != AM_OK || am_schema_hash(buf + 20, dl) != *schema_hash) return AM_ERR_INVALID;
     *desc = buf + 20;
     *desc_len = dl;
     *values_off = 20U + dl;
@@ -889,7 +833,7 @@ static bool in_take(SdWalk *w, uint32_t n, const uint8_t **p) {
 }
 
 static bool in_name(SdWalk *w, const uint8_t **s, uint16_t *l) {
-    int end = sd_name_end(w->in, w->in_len, w->in_pos, true);
+    int end = (int)am_codec_s_name(w->in, w->in_len, w->in_pos, 1);
     if (end < 0) return false;
     *s = w->in + w->in_pos + 2U;
     *l = (uint16_t)((uint32_t)end - w->in_pos - 2U);
@@ -900,6 +844,23 @@ static bool in_name(SdWalk *w, const uint8_t **s, uint16_t *l) {
 static bool name_eq_desc(const SdWalk *w, uint32_t off, const uint8_t *s, uint16_t l) {
     uint16_t nl = am_rd_u16(w->d + off);
     return nl == l && am_memcmp(w->d + off + 2U, s, l) == 0;
+}
+
+_Static_assert(AM_MAGIC_AMST == 0x54534d41U && AM_PROTO_VERSION == 1U && AM_AMST_HDR_SIZE == 16U &&
+               AM_AMST_MAX_BYTES == 4194304U && AM_AMST_MAX_NODES == 100000U && SD_REF == 8U &&
+               AM_AMST_CTOR_NIL == AMST_TAG_NIL && AM_AMST_CTOR_BOOL == AMST_TAG_BOOL &&
+               AM_AMST_CTOR_I59 == AMST_TAG_I59 && AM_AMST_CTOR_UTF8 == AMST_TAG_UTF8 && AMST_TAG_NIL == SD_NIL && AMST_TAG_BOOL == SD_BOOL && AMST_TAG_I59 == SD_I59 &&
+               AMST_TAG_UTF8 == SD_UTF8 && AMST_TAG_LIST == SD_LIST && AMST_TAG_VEC == SD_VEC &&
+               AMST_TAG_STRUCT == SD_STRUCT && AMST_TAG_ADT == SD_ADT && AM_ERR_INVALID == -1 &&
+               AM_ERR_STATE_TOO_LARGE == -9 && AM_ERR_SCHEMA_MISMATCH == -10 && AM_ERR_UTF8 == -24,
+               "AMST wire leaf drift");
+
+/* The leaf returns a wire tag; C owns the parse cursor and value construction. */
+static int in_value(SdWalk *w, int64_t expected, int64_t *payload) {
+    int64_t parsed[2];
+    int tag = (int)am_codec_s_value(w->in, w->in_len, w->in_pos, expected, parsed);
+    if (tag >= 0) { w->in_pos = (uint32_t)parsed[0]; *payload = parsed[1]; }
+    return tag;
 }
 
 /* R15 H-6: bound scratch allocation against attacker-controlled counts. */
@@ -959,67 +920,36 @@ dec_direct_ref(SdWalk *w, uint8_t tag, uint32_t tpos, uint32_t depth, AmVal *out
     const uint8_t *cn;
     uint16_t cl;
     if (!in_name(w, &cn, &cl)) return AM_ERR_INVALID;
-    uint32_t pos = sd_skip_name(w->d, toff + 1U);
-    uint16_t cc = am_rd_u16(w->d + pos);
-    pos += 2U;
-    uint32_t found = 0xFFFFFFFFU, fc = 0, foff = 0;
-    for (uint32_t c = 0; c < cc; ++c) {
-        uint32_t noff = pos;
-        pos = sd_skip_name(w->d, pos);
-        uint16_t cfc = am_rd_u16(w->d + pos);
-        pos += 2U;
-        if (name_eq_desc(w, noff, cn, cl)) { found = c; fc = cfc; foff = pos; break; }
-        for (uint32_t j = 0; j < cfc; ++j) pos = sd_skip_texpr(w, pos);
-    }
-    if (found == 0xFFFFFFFFU || !in_take(w, 2, &p) || am_rd_u16(p) != fc) return AM_ERR_SCHEMA_MISMATCH;
+    int64_t match = am_codec_s_ctor(w->d, w->len, w->type_count, toff, cn, cl);
+    uint32_t fc = (uint32_t)((uint64_t)match >> 40), foff = (uint16_t)match;
+    if (match < 0 || !in_take(w, 2, &p) || am_rd_u16(p) != fc) return AM_ERR_SCHEMA_MISMATCH;
     AmVal *fields = sd_alloc_vals(w, fc, &err);
     if (err != AM_OK) return err;
     for (uint32_t i = 0; i < fc; ++i) {
         if ((rc = dec_direct(w, foff, depth + 1U, &fields[i])) != AM_OK) return rc;
         foff = sd_skip_texpr(w, foff);
     }
-    *out = am_rt_mk_struct(w->ctx, am_struct_tag((uint16_t)(idx + 1U), (uint16_t)found), fields, fc, &err);
+    *out = am_rt_mk_struct(w->ctx, am_struct_tag((uint16_t)(idx + 1U), (uint8_t)((uint64_t)match >> 32)), fields, fc, &err);
     return err;
 }
 
 static int dec_direct(SdWalk *w, uint32_t tpos, uint32_t depth, AmVal *out) {
     int rc = sd_count_node(w, depth), err = 0;
     if (rc != AM_OK) return rc;
-    const uint8_t *p;
-    if (!in_take(w, 1, &p)) return AM_ERR_INVALID;
-    uint8_t tag = p[0], t = w->d[tpos];
+    int64_t payload;
+    uint8_t t = w->d[tpos];
+    int tag = in_value(w, t, &payload);
+    if (tag < 0) return tag;
     switch (t) {
-        case SD_NIL:
-            if (tag != AMST_TAG_NIL) return AM_ERR_SCHEMA_MISMATCH;
-            *out = AM_NIL;
-            return AM_OK;
-        case SD_BOOL:
-            if (tag != AMST_TAG_BOOL || !in_take(w, 1, &p)) return AM_ERR_SCHEMA_MISMATCH;
-            if (p[0] > 1U) return AM_ERR_INVALID;
-            *out = am_val_from_bool(p[0] == 1U);
-            return AM_OK;
-        case SD_I59: {
-            if (tag != AMST_TAG_I59 || !in_take(w, 8, &p)) return AM_ERR_SCHEMA_MISMATCH;
-            int64_t x = am_rd_i64(p);
-            if (!am_i_mob_in_range(x)) return AM_ERR_INVALID;
-            *out = am_val_from_i59(x);
-            return AM_OK;
-        }
-        case SD_UTF8: {
-            if (tag != AMST_TAG_UTF8 || !in_take(w, 4, &p)) return AM_ERR_SCHEMA_MISMATCH;
-            uint32_t l = am_rd_u32(p);
-            if (!in_take(w, l, &p)) return AM_ERR_INVALID;
-            if (!am_utf8_valid(p, l)) return AM_ERR_UTF8;
-            *out = am_rt_mk_str(w->ctx, p, l, &err);
+        case SD_NIL: *out = AM_NIL; return AM_OK;
+        case SD_BOOL: *out = am_val_from_bool(payload == 1); return AM_OK;
+        case SD_I59: *out = am_val_from_i59(payload); return AM_OK;
+        case SD_UTF8:
+            *out = am_rt_mk_str(w->ctx, w->in + (w->in_pos - (uint32_t)payload), (uint32_t)payload, &err);
             return err;
-        }
         case SD_LIST:
         case SD_VEC: {
-            if (tag != (t == SD_LIST ? AMST_TAG_LIST : AMST_TAG_VEC) || !in_take(w, 4, &p))
-                return AM_ERR_SCHEMA_MISMATCH;
-            uint32_t n = am_rd_u32(p);
-            if (n > AM_AMST_MAX_NODES) return AM_ERR_STATE_TOO_LARGE;
-            if (n > w->in_len - w->in_pos) return AM_ERR_INVALID;
+            uint32_t n = (uint32_t)payload;
             AmVal *tmp = sd_alloc_vals(w, n, &err);
             if (err != AM_OK) return err;
             for (uint32_t i = 0; i < n; ++i)
@@ -1034,7 +964,7 @@ static int dec_direct(SdWalk *w, uint32_t tpos, uint32_t depth, AmVal *out) {
             return AM_OK;
         }
         case SD_REF:
-            return dec_direct_ref(w, tag, tpos, depth, out);
+            return dec_direct_ref(w, (uint8_t)tag, tpos, depth, out);
         default:
             return AM_ERR_SCHEMA_MISMATCH;
     }
@@ -1062,41 +992,23 @@ static int dec_generic(SdWalk *w, uint32_t depth, AmVal *out) {
     if (rc != AM_OK) return rc;
     const uint8_t *p;
     AmVal f[3] = { AM_NIL, AM_NIL, AM_NIL };
-    if (!in_take(w, 1, &p)) return AM_ERR_INVALID;
-    uint8_t tg = p[0];
+    int64_t payload;
+    int tg = in_value(w, -1, &payload);
+    if (tg < 0) return tg;
     switch (tg) {
         case AMST_TAG_NIL:
-            *out = amst_ctor(w, AM_AMST_CTOR_NIL, f, 0, &err);
-            return err;
         case AMST_TAG_BOOL:
-            if (!in_take(w, 1, &p) || p[0] > 1U) return AM_ERR_INVALID;
-            f[0] = am_val_from_bool(p[0] == 1U);
-            *out = amst_ctor(w, AM_AMST_CTOR_BOOL, f, 1, &err);
+        case AMST_TAG_I59:
+        case AMST_TAG_UTF8:
+            if (tg == AMST_TAG_BOOL) f[0] = am_val_from_bool(payload == 1);
+            else if (tg == AMST_TAG_I59) f[0] = am_val_from_i59(payload);
+            else if (tg == AMST_TAG_UTF8)
+                f[0] = am_rt_mk_str(w->ctx, w->in + (w->in_pos - (uint32_t)payload), (uint32_t)payload, &err);
+            if (err == AM_OK) *out = amst_ctor(w, (uint16_t)tg, f, tg != AMST_TAG_NIL, &err);
             return err;
-        case AMST_TAG_I59: {
-            if (!in_take(w, 8, &p)) return AM_ERR_INVALID;
-            int64_t x = am_rd_i64(p);
-            if (!am_i_mob_in_range(x)) return AM_ERR_INVALID;
-            f[0] = am_val_from_i59(x);
-            *out = amst_ctor(w, AM_AMST_CTOR_I59, f, 1, &err);
-            return err;
-        }
-        case AMST_TAG_UTF8: {
-            if (!in_take(w, 4, &p)) return AM_ERR_INVALID;
-            uint32_t l = am_rd_u32(p);
-            if (!in_take(w, l, &p)) return AM_ERR_INVALID;
-            if (!am_utf8_valid(p, l)) return AM_ERR_UTF8;
-            f[0] = am_rt_mk_str(w->ctx, p, l, &err);
-            if (err != 0) return err;
-            *out = amst_ctor(w, AM_AMST_CTOR_UTF8, f, 1, &err);
-            return err;
-        }
         case AMST_TAG_LIST:
         case AMST_TAG_VEC: {
-            if (!in_take(w, 4, &p)) return AM_ERR_INVALID;
-            uint32_t n = am_rd_u32(p);
-            if (n > AM_AMST_MAX_NODES) return AM_ERR_STATE_TOO_LARGE;
-            if (n > w->in_len - w->in_pos) return AM_ERR_INVALID;
+            uint32_t n = (uint32_t)payload;
             AmVal *tmp = sd_alloc_vals(w, n, &err);
             if (err != AM_OK) return err;
             for (uint32_t i = 0; i < n; ++i)

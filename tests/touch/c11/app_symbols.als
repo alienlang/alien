@@ -5,7 +5,6 @@
 (def am_utf8_valid ((s i64) (n i64)) -> i64 (return 1))
 
 ;; Leaves the digest state alone.
-(def am_sha256_transform ((st i64) (blk i64)) -> i64 (return 0))
 
 ;; Finds no object.
 (def am_val_obj ((ctx i64) (v i64) (tag i64)) -> i64 (return 0))

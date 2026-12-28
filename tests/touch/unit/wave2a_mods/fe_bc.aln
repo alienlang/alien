@@ -82,12 +82,12 @@
            (yf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
                                    "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
            (df-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                   "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o) ""))
+                                   "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o) ""))
            (vf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                    "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
            (codec-o (cat dir "/am_codec_leaf_s.o"))
            (cf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                   "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o) ""))
+                                   "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) ""))
            (fails (+ fails (check "c-driver-core-leaf-compile"
                                   (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)
                                        (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0) (= (car cf-res) 0)))))

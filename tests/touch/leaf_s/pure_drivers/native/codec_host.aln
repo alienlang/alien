@@ -15,7 +15,7 @@
      (restore i64) (gen u32) (jump u32)) -> void)
   (extern-c c-scroll-to "am_pw_scroll_to" ((w c-ptr) (id u32) (target i64) (jump u32)) -> void)
   (extern-c c-event "am_codec_s_event"
-    ((w c-ptr) (wn i64) (r c-ptr) (rn i64) (profile i64) (text i64)) -> i64)
+    ((w c-ptr) (wn i64) (r c-ptr) (rn i64) (profile i64)) -> i64)
 
   (extern-c c-route "am_deep_link_route_valid" ((s c-ptr) (n u32)) -> bool)
   (extern-c c-name "am_ascii_id_valid" ((s c-ptr) (n u32) (max u32)) -> bool)
@@ -44,4 +44,4 @@
       0))
 
   ;; Decode a record whose length is the lowest 64-bit integer.
-  (def lowest-length ((w i64) (r i64)) -> i64 !ffi (c-event w -9223372036854775808 r 64 2 7)))
+  (def lowest-length ((w i64) (r i64)) -> i64 !ffi (c-event w -9223372036854775808 r 64 2)))

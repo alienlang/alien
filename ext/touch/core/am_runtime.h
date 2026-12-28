@@ -942,10 +942,6 @@ AM_CORE_LEAF_HIDDEN int64_t am_core_s_ambp_present(const uint8_t *buf, int64_t p
 AM_CORE_LEAF_HIDDEN int64_t am_core_s_ambp_list_win(const uint8_t *buf, int64_t poff, uint32_t *op_out);
 AM_CORE_LEAF_HIDDEN int64_t am_core_s_ambp_next_op(const uint8_t *buf, int64_t blen, int64_t profile, int64_t *pos_io, uint32_t *op_out);
 AM_CORE_LEAF_HIDDEN int64_t am_core_s_wire_op(uint8_t *buf, int64_t cap, int64_t mode, int64_t *meta, const uint8_t *str_p, int64_t str_len);
-#ifndef ALIEN_TOUCH_RELEASE
-AM_CORE_LEAF_HIDDEN int64_t am_core_s_reload_auth_op(uint8_t *auth, uint8_t *buf, int64_t buf_len,
-                                                     const uint8_t *extra, int64_t *meta, int64_t mode);
-#endif
 AM_CORE_LEAF_HIDDEN int64_t am_core_s_i59_op(int64_t op_id, int64_t av, int64_t bv, int64_t cv, int64_t *out_val);
 #endif
 

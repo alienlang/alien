@@ -125,11 +125,11 @@
                                                  "--out-obj" lay-o))))))))
                        (fd (run "am_reload_leaf_s compile"
                              (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)
-                                   "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.aln"
+                                   "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als"
                                    "--out-obj" delta-o)))
                        (fc (run "am_codec_leaf_s compile"
                              (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)
-                                   "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.aln"
+                                   "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als"
                                    "--out-obj" codec-o)))
                        (srcs (append (list obj "tests/touch/touch_test_abi.c" c-path)
                                      (list core-o aot-o rl-o lay-o rec-o codec-o vm-o) (core-srcs)))

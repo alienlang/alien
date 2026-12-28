@@ -128,9 +128,9 @@
            rc1
            (build-xcf alien-bin out-dir
                       (list "lib/touch/am_core_leaf_s.aln" "lib/touch/am_core_aot_leaf_s.aln"
-                            "lib/touch/am_core_reload_leaf_s.aln" "ext/touch/core/am_reload_leaf_s.aln"
+                            "lib/touch/am_core_reload_leaf_s.aln" "ext/touch/core/am_reload_leaf_s.als"
                             "ext/touch/core/am_anim_leaf_s.aln" "ext/touch/core/am_layout_leaf_s.aln"
                             "ext/touch/core/am_reconcile_leaf_s.aln"
                             "ext/touch/core/am_vm_leaf_s.aln"
-                            "ext/touch/core/am_codec_leaf_s.aln")
+                            "ext/touch/core/am_codec_leaf_s.als")
                       "" "am_core_leaf_s" "AlienTouchCoreLeafS")))))))

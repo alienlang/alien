@@ -3,7 +3,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (export checked need-written subdir opt-dir link-probe mutant-objs leaf-path build-leaf)
+  (export checked need-written subdir opt-dir link-probe mutant-objs leaf-path leaf-source build-leaf build-codec)
 
   ;; Stop on any tool failure; in particular, a crashed test is not a semantic kill.
   (def checked ((args (list str))) -> str (!io !exec)
@@ -32,7 +32,7 @@
     (let ((out (checked (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
                                       "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
                                       (cat "-I" (sh/dirname src)) "-Wl,--gc-sections")
-                                flags (list src reload) leaf (list "-o" bin)))))
+                                flags (list src reload (cat (sh/dirname src) "/am_codec_leaf_s.o")) leaf (list "-o" bin)))))
       (need-written (list bin))
       out))
 
@@ -50,12 +50,25 @@
   (def leaf-path ((core bool)) -> str
     (if core "lib/touch/am_core_reload_leaf_s" "ext/touch/core/am_reload_leaf_s"))
 
+  ;; The shared core leaf remains .aln; the typed reload boundary is .als.
+  (def leaf-source ((core bool)) -> str
+    (cat (leaf-path core) (if core ".aln" ".als")))
+
+  ;; Link the production digest and UTF-8 kernels used by the reload adapter.
+  (def build-codec ((target str) (opt str) (dir str)) -> str (!io !exec !fs-ro)
+    (let ((obj (cat dir "/am_codec_leaf_s.o")))
+      (oa/need-absent (list obj))
+      (checked (list "build/alien" "--hidden" "--target" target opt "--verify-ir"
+                     "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" obj))
+      (need-written (list obj))
+      obj))
+
   ;; Generate the ABI header in scratch; compiling the hosted probe verifies the C declarations.
   (def build-leaf ((core bool) (target str) (opt str) (dir str)) -> str (!io !exec !fs-ro)
     (let* ((stem (cat dir "/" (sh/basename (leaf-path core)))) (obj (cat stem ".o")) (hdr (cat stem ".h")))
       (oa/need-absent (list obj hdr))
       (checked (list "build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir"
-                     "--file" (cat (leaf-path core) ".aln") "--emit-struct-defs" "--emit-header" hdr
+                     "--file" (leaf-source core) "--emit-struct-defs" "--emit-header" hdr
                      "--out-obj" obj))
       (need-written (list obj hdr))
       obj)))

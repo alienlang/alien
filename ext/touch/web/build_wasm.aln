@@ -405,22 +405,22 @@
     (map "conf_val"
          (list "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349"
                "651e37fc2f05dee968bdffb2c4e499e98b3dee3706b4eb1be907c4cc14f58824"
-               "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349"
+               "de105311de1241d4b29d77052b7cdf7b924a2822fbf5171fcbffa184a52b9142"
                "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349")
          "dec_direct"
          (list "617eaec3867a4b7d72ae4a76e286d3f29e66211627dd21c22df0e9bec2e692eb"
                "eeca6bd38605d7ae8ddd962a4342dadf9025d9fafa5fcbf44750018dded2b7cf"
-               "617eaec3867a4b7d72ae4a76e286d3f29e66211627dd21c22df0e9bec2e692eb"
+               "c7984ee2c8acb10645df65167afb6232fa992755ec4df695df4615e451fe4908"
                "9904e84b37e29281ce5493650218e61e97280904b380d13ae04081de365c3694")
          "dec_generic"
          (list "5e5e1d1b43981a8e62dd27bf9d5c77bacd200035e17337f014bf3a2cbdba637c"
                "14a8e20323f68d1f97420f51a500fafb2dd59e24d50c42e55f2f79fdf991678b"
-               "d5c646e93bb14992ed4dada55aa4fe1f7e7f29bd6f31443dbd8c7d1ed1b494e9"
+               "d36249948e708b9343cbdb06dea6059ca15ac169099d2539c58f3e6333ddaa71"
                "d8226b281a46449462e85b6d330db410c457685f5e9ccec0a7964ab31329a50a")
          "enc_val"
          (list "4fc67632ca3e0bf217c13e0946f65ba6b28de1f075e81560d9f62444036509a4"
                "66d485ece7c69f2e4181b5b133c9302b1d3bd5966a63f39e05f8c578363deab0"
-               "4fc67632ca3e0bf217c13e0946f65ba6b28de1f075e81560d9f62444036509a4"
+               "18bc49056145134fc86f8e98390e0972fbcffee70d5c51c2cc96e6fe8e7fc59c"
                "3e0eebf3bb0fa9bea373739272f69abf31b7f0d3216f8376ed5d210c06a182ba")
          "lay_fill"
          (list "4e0829fed6bfe68f0afbe1a2a9a8789a92ace299bd4f3052afc0e40eedd7269f"
@@ -430,7 +430,7 @@
     (map "conf_val"
          (list "878eee42829c765fe919db151ac86a5087fb87027b79469dfbef28bac6277d28"
                "5f784cae7e937ec979cb544d8d35e1a6baa57cd8e15a11c5508e3250bf3db4cc"
-               "0141c406b79aa59451066b73cba9423b8ed7eeea370c05b2bf3545dff7052fe5"
+               "de105311de1241d4b29d77052b7cdf7b924a2822fbf5171fcbffa184a52b9142"
                "0141c406b79aa59451066b73cba9423b8ed7eeea370c05b2bf3545dff7052fe5")
          "lay_fill"
          (list "e8fe8dfc04dc594b6d746a548fbd1afc7c55507cf576839e0b41c83fc032b64e"
@@ -517,8 +517,8 @@
   (list (tuple "am_layout.c" "f66426d9529b1249b3fa05cec4068209d9cacd24bc39750a794782cd0384df84")
         (tuple "am_reconcile.c" "b799e8ebd8d1272bbd1b70544db2e03048cab94fc7259ed5d93e3c45ad8ff791")
         (tuple "am_vm.c" "10301943ca4ec9cb3387362b5a5e201f1d3182fbc7c92346c76658a92df259ea")
-        (tuple "am_codec.c" "83f690bfe9d1af54644959cd4beabc44d1e6b858b9a1a065e301da69cecd3dcf")
-        (tuple "am_reload.c" "c9f3ed4d3726c6ee3d4405cc7296654059d4f5915ce6b6d2cb34db5f4a3336a3")))
+        (tuple "am_codec.c" "9c7924351100bf69fbe34f41a2882fa051cd021369f9d43930540de27867dd8e")
+        (tuple "am_reload.c" "c4346d2fd591a06d338302b1279e8d1a71e1d9492d67c444789d5bb6810a59ec")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro
@@ -713,9 +713,9 @@
 
 ;; Both VM variants and the AOT-only core require these hidden integer kernels.
 (def- core-leaf ((alien str) (core str) (tmp str) (stem str)) -> str !exec
-  (let ((obj (cat tmp "/" stem ".o")))
+  (let ((obj (cat tmp "/" stem ".o")) (ext (if (includes stem '("am_reload_leaf_s" "am_codec_leaf_s")) ".als" ".aln")))
     (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
-                   "--file" (cat core "/" stem ".aln") "--out-obj" obj))
+                   "--file" (cat core "/" stem ext) "--out-obj" obj))
     obj))
 
 ;; Both engines use the bridge policy and the separate Wasm linear-memory leaf.
@@ -819,7 +819,7 @@
          (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
          (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-mbulk-memory" "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
-                      "-mllvm" "-inline-threshold=-10"
+                      "-mllvm" "-inline-threshold=0"
                       "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
                       "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core) (cat "-I" tmp)))
          (file "alien_touch_core.wasm")
@@ -829,8 +829,11 @@
       ;; Remove padded LEB slots from the mixed C/Alien-S AOT module.
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                              "--strip-debug" "--compress-relocations" "--merge-data-segments" "--lto-O3"
-                             "-mllvm" "-inline-threshold=-40" (cat "--Map=" tmp "/aot_core.map") "-o" wasm)
-                       (append (prefix-names "--export=am_rt_" (without "mk_effect" (rt-names (rt-exports)))) objects))))
+                             "-mllvm" "-inline-threshold=-25" (cat "--Map=" tmp "/aot_core.map") "-o" wasm)
+                       ;; Put C LTO inputs before the prebuilt leaves. This object order keeps the
+                       ;; compressed AlienPic core plus app within the existing cold bundle cap.
+                       (append (prefix-names "--export=am_rt_" (without "mk_effect" (rt-names (rt-exports))))
+                               (reverse objects)))))
     (check-aot-link-map (cat tmp "/aot_core.map"))
     (check-aot-exports (read-file wasm))
     (check-bound-sources core (bound-sources))

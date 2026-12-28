@@ -258,51 +258,12 @@ static inline void am_wr_i64(uint8_t *p, int64_t v) {
 /* Strict length-delimited RFC 3629 UTF-8 validation (allows embedded U+0000)*/
 /* ========================================================================= */
 
-#if defined(AM_WASM_OUTLINE_HELPERS) || defined(AM_COLD_OUTLINE)
-bool am_utf8_valid(const uint8_t *s, size_t len);
-#endif
-#if !((defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)) || (defined(AM_COLD_OUTLINE) && !defined(AM_NATIVE_OUTLINE_IMPL)))
-#if defined(AM_COLD_OUTLINE)
-AM_COLD_LINK bool am_utf8_valid(const uint8_t *s, size_t len) {
-#else
-AM_SHARED(AM_OUT_LINK, bool, am_utf8_valid, (const uint8_t *s, size_t len)) {
-#endif
-    size_t i = 0;
-    while (i < len) {
-        uint8_t b0 = s[i];
-        if (b0 <= 0x7FU) {
-            i += 1;
-        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
-            if (i + 1 >= len) return false;
-            uint8_t b1 = s[i + 1];
-            if ((b1 & 0xC0U) != 0x80U) return false;
-            i += 2;
-        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
-            if (i + 2 >= len) return false;
-            uint8_t b1 = s[i + 1];
-            uint8_t b2 = s[i + 2];
-            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) return false;
-            if (b0 == 0xE0U && b1 < 0xA0U) return false; /* overlong */
-            if (b0 == 0xEDU && b1 >= 0xA0U) return false; /* surrogate U+D800..U+DFFF */
-            i += 3;
-        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
-            if (i + 3 >= len) return false;
-            uint8_t b1 = s[i + 1];
-            uint8_t b2 = s[i + 2];
-            uint8_t b3 = s[i + 3];
-            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) {
-                return false;
-            }
-            if (b0 == 0xF0U && b1 < 0x90U) return false; /* overlong */
-            if (b0 == 0xF4U && b1 > 0x8FU) return false; /* > U+10FFFF */
-            i += 4;
-        } else {
-            return false;
-        }
-    }
-    return true;
+#pragma GCC visibility push(hidden)
+int64_t am_codec_s_utf8(const uint8_t *s_base, int64_t s_len);
+#pragma GCC visibility pop
+static inline bool am_utf8_valid(const uint8_t *s, size_t len) {
+    return am_codec_s_utf8(s, (int64_t)len) != 0;
 }
-#endif
 
 static inline size_t am_utf8_codepoints(const uint8_t *s, size_t len) {
     size_t count = 0;
@@ -483,155 +444,37 @@ static inline int64_t am_sat_sub_i64(int64_t a, int64_t b) {
 /* Freestanding SHA-256 and HMAC-SHA256 (FIPS 180-4 / RFC 2104)              */
 /* ========================================================================= */
 
-static inline uint32_t am_rotr32(uint32_t x, unsigned n) {
-    return (x >> n) | (x << (32U - n));
-}
-
-#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
-void am_sha256_transform(uint32_t st[8], const uint8_t *blk);
-#else
-AM_SHARED(AM_OUT_LINK, void, am_sha256_transform, (uint32_t st[8], const uint8_t *blk)) {
-    static const uint32_t k[64] = {
-        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
-        0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
-        0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
-        0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
-        0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
-        0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
-        0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
-        0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
-        0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
-        0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
-        0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
-        0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
-        0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
-        0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
-        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
-        0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
-    };
-    uint32_t w[64];
-    for (int i = 0; i < 16; ++i) {
-        w[i] = ((uint32_t)blk[i * 4] << 24) |
-               ((uint32_t)blk[i * 4 + 1] << 16) |
-               ((uint32_t)blk[i * 4 + 2] << 8) |
-               ((uint32_t)blk[i * 4 + 3]);
-    }
-    for (int i = 16; i < 64; ++i) {
-        uint32_t s0 = am_rotr32(w[i - 15], 7) ^ am_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = am_rotr32(w[i - 2], 17) ^ am_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
-    uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
-    for (int i = 0; i < 64; ++i) {
-        uint32_t s1 = am_rotr32(e, 6) ^ am_rotr32(e, 11) ^ am_rotr32(e, 25);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + s1 + ch + k[i] + w[i];
-        uint32_t s0 = am_rotr32(a, 2) ^ am_rotr32(a, 13) ^ am_rotr32(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = s0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
-    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
-}
-#endif
-
-typedef struct {
-    uint32_t st[8];
-    uint64_t bits;
-    uint8_t buf[64];
-    size_t len;
-} AmSha256Ctx;
-
-static inline void am_sha256_init(AmSha256Ctx *ctx) {
-    ctx->st[0] = 0x6a09e667U; ctx->st[1] = 0xbb67ae85U;
-    ctx->st[2] = 0x3c6ef372U; ctx->st[3] = 0xa54ff53aU;
-    ctx->st[4] = 0x510e527fU; ctx->st[5] = 0x9b05688cU;
-    ctx->st[6] = 0x1f83d9abU; ctx->st[7] = 0x5be0cd19U;
-    ctx->bits = 0;
-    ctx->len = 0;
-}
-
-static inline void am_sha256_update(AmSha256Ctx *ctx, const uint8_t *data, size_t n) {
-    size_t off = 0;
-    ctx->bits += (uint64_t)n * 8ULL;
-    if (ctx->len > 0) {
-        size_t take = 64 - ctx->len;
-        if (take > n) take = n;
-        am_memcpy(ctx->buf + ctx->len, data, take);
-        ctx->len += take;
-        off += take;
-        if (ctx->len == 64) {
-            am_sha256_transform(ctx->st, ctx->buf);
-            ctx->len = 0;
-        }
-    }
-    while (off + 64 <= n) {
-        am_sha256_transform(ctx->st, data + off);
-        off += 64;
-    }
-    if (off < n) {
-        ctx->len = n - off;
-        am_memcpy(ctx->buf, data + off, ctx->len);
-    }
-}
-
-static inline void am_sha256_final(AmSha256Ctx *ctx, uint8_t out[32]) {
-    ctx->buf[ctx->len++] = 0x80U;
-    if (ctx->len > 56) {
-        am_memset(ctx->buf + ctx->len, 0, 64 - ctx->len);
-        am_sha256_transform(ctx->st, ctx->buf);
-        ctx->len = 0;
-    }
-    am_memset(ctx->buf + ctx->len, 0, 56 - ctx->len);
-    for (int i = 0; i < 8; ++i) {
-        ctx->buf[56 + i] = (uint8_t)((ctx->bits >> (unsigned)(56 - i * 8)) & 0xFFULL);
-    }
-    am_sha256_transform(ctx->st, ctx->buf);
-    for (int i = 0; i < 8; ++i) {
-        out[i * 4 + 0] = (uint8_t)((ctx->st[i] >> 24) & 0xFFU);
-        out[i * 4 + 1] = (uint8_t)((ctx->st[i] >> 16) & 0xFFU);
-        out[i * 4 + 2] = (uint8_t)((ctx->st[i] >> 8) & 0xFFU);
-        out[i * 4 + 3] = (uint8_t)(ctx->st[i] & 0xFFU);
-    }
-}
+#pragma GCC visibility push(hidden)
+int64_t am_codec_s_sha256(const uint8_t *msg_base, int64_t msg_len, const uint8_t *prefix_base, int64_t prefix_len,
+                          uint8_t *out_base, int64_t out_len, uint8_t *work_base, int64_t work_len,
+                          uint8_t *tail_base, int64_t tail_len);
+#pragma GCC visibility pop
 
 static inline void am_sha256(const uint8_t *data, size_t n, uint8_t out[32]) {
-    AmSha256Ctx ctx;
-    am_sha256_init(&ctx);
-    am_sha256_update(&ctx, data, n);
-    am_sha256_final(&ctx, out);
+    uint8_t work[288], tail[64];
+    am_codec_s_sha256(data, (int64_t)n, NULL, 0, out, 32, work, sizeof(work), tail, sizeof(tail));
 }
 
+#ifndef ALIEN_TOUCH_RELEASE
+#pragma GCC visibility push(hidden)
+int64_t am_reload_s_hmac_pad(uint8_t *pad_base, int64_t pad_len, int64_t outer);
+int64_t am_reload_s_hmac_wipe(uint8_t *pad_base, int64_t pad_len, uint8_t *inner_base, int64_t inner_len,
+                              uint8_t *work_base, int64_t work_len, uint8_t *tail_base, int64_t tail_len);
+#pragma GCC visibility pop
+
+/* Typed Alien-S cannot call across object modules on Wasm32; sequence the common SHA leaf here. */
 static inline void am_hmac_sha256(const uint8_t *key, size_t key_len,
-                                  const uint8_t *msg, size_t msg_len,
-                                  uint8_t out[32]) {
-    uint8_t k_blk[64];
-    am_memset(k_blk, 0, sizeof(k_blk));
-    if (key_len > 64) {
-        am_sha256(key, key_len, k_blk);
-    } else {
-        am_memcpy(k_blk, key, key_len);
-    }
-    uint8_t ipad[64], opad[64];
-    for (int i = 0; i < 64; ++i) {
-        ipad[i] = (uint8_t)(k_blk[i] ^ 0x36U);
-        opad[i] = (uint8_t)(k_blk[i] ^ 0x5CU);
-    }
-    uint8_t inner[32];
-    AmSha256Ctx ctx;
-    am_sha256_init(&ctx);
-    am_sha256_update(&ctx, ipad, 64);
-    am_sha256_update(&ctx, msg, msg_len);
-    am_sha256_final(&ctx, inner);
-
-    am_sha256_init(&ctx);
-    am_sha256_update(&ctx, opad, 64);
-    am_sha256_update(&ctx, inner, 32);
-    am_sha256_final(&ctx, out);
+                                  const uint8_t *msg, size_t msg_len, uint8_t out[32]) {
+    uint8_t pad[64] = {0}, inner[32], work[288], tail[64];
+    if (key_len > sizeof(pad)) am_codec_s_sha256(key, (int64_t)key_len, NULL, 0, pad, 32, work, 288, tail, 64);
+    else if (key_len != 0) am_memcpy(pad, key, key_len);
+    am_reload_s_hmac_pad(pad, 64, 0);
+    am_codec_s_sha256(msg, (int64_t)msg_len, pad, 64, inner, 32, work, 288, tail, 64);
+    am_reload_s_hmac_pad(pad, 64, 1);
+    am_codec_s_sha256(inner, 32, pad, 64, out, 32, work, 288, tail, 64);
+    am_reload_s_hmac_wipe(pad, 64, inner, 32, work, 288, tail, 64);
 }
+#endif
 
 #ifdef __cplusplus
 }

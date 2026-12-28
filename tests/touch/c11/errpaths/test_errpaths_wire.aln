@@ -18,6 +18,8 @@
 (extern-abi c-challenge "am_reload_challenge")
 (extern-abi c-verify-req "am_reload_verify_request")
 (extern-abi c-client-mac "am_reload_client_mac")
+(extern-abi c-host-mac "am_reload_host_mac")
+(extern-abi c-prebody "am_reload_check_prebody")
 (extern-abi c-hot-reload "am_app_hot_reload")
 
 ;; A module whose init returns the one-byte string "a", so its pool has padding.
@@ -647,6 +649,53 @@
     (fc/xfree req) (fc/xfree nh) (fc/xfree key) (fc/xfree auth) (fc/xfree (car m))
     0))
 
+;; Fill an ascending byte sequence for the fixed handshake inputs.
+(def- reload-test-bytes! ((p int) (base i64) (i i64) (n i64)) -> i64 !ffi
+  (if (= i n) 0
+    (progn (fc/wr-u8! p i (fx+ base i))
+           (reload-test-bytes! p base (fx+ i 1) n))))
+
+;; Known answers independently computed over the documented wire bytes. A bad
+;; MAC must beat a stale sequence, and neither failure can advance the sequence.
+(def- check-reload-macs () -> i64 (!io !ffi)
+  (let* ((auth (fc/xalloc (abi-size "AmReloadAuth"))) (key (fc/xalloc 32)) (nonce (fc/xalloc 16))
+         (req (fc/xalloc 140)) (out (fc/xalloc 32)) (n (fc/xalloc 4)) (seq 9223372036854775813)
+         (tag (fc/ptr-add req 28)) (body (fc/ptr-add req 60)))
+    (ffi-memset req 0 140)
+    (reload-test-bytes! key 1 0 32)
+    (reload-test-bytes! nonce 16 0 16)
+    (reload-test-bytes! req 32 0 16)
+    (ffi-write-u64 req 16 seq)
+    (fc/wr-u32! req 24 80)
+    (c-auth-init 0 key)
+    (c-auth-init auth key)
+    (c-auth-init auth 0)
+    (ec/eq! (c-verify-req auth req 140 0 0 0 0) -28 "init closes the challenge")
+    (ec/eq! (c-prebody 0 60 n) -1 "null prebody")
+    (ec/eq! (c-prebody req 60 n) 0 "bare prebody admits the advertised body")
+    (ec/eq! (fc/rd-u32 n 0) 80 "bare prebody size")
+    (fc/wr-u32! req 24 79)
+    (ec/eq! (c-prebody req 60 n) -1 "prebody under minimum size")
+    (ec/eq! (fc/rd-u32 n 0) 80 "invalid prebody leaves the output alone")
+    (fc/wr-u32! req 24 80)
+    (c-client-mac key nonce req seq body 80 tag)
+    (c-host-mac key nonce req seq -28 out)
+    (ec/ok! (equal (fc/bytes-to-hex tag 32) "cf001f81e68faf97c68aaa4f9d5738e046b8fd03e55f7d05961fdbf3792a0db6")
+      "client HMAC known answer")
+    (ec/ok! (equal (fc/bytes-to-hex out 32) "681fce42ef2aa9f2047cb2954dc4f49b136fc75bc501a5ab6ae6cb43eb189b1a")
+      "host HMAC known answer")
+    (c-challenge auth nonce)
+    (ec/eq! (c-verify-req auth req 140 0 0 0 0) 0 "unsigned high-bit sequence is newer than zero")
+    (ec/eq! (abi-field "AmReloadAuth" "last_reload_seq" auth) seq "the unsigned sequence was stored")
+    (c-challenge auth nonce)
+    (ec/eq! (c-verify-req auth req 140 0 0 0 0) -29 "the same sequence cannot be accepted twice")
+    (fc/wr-u8! tag 31 0)
+    (c-challenge auth nonce)
+    (ec/eq! (c-verify-req auth req 140 0 0 0 0) -28 "bad final MAC byte wins over stale sequence")
+    (ec/eq! (abi-field "AmReloadAuth" "last_reload_seq" auth) seq "rejected MAC cannot store a sequence")
+    (fc/xfree n) (fc/xfree out) (fc/xfree req) (fc/xfree nonce) (fc/xfree key) (fc/xfree auth)
+    0))
+
 ;; Hot-reload image m into app with the events of e, or with none when e is 0, from a buffer of exactly their length.
 (def- reload ((app int) (m (pair int i64)) (e int) (pe int) (me int)) -> i64 (!io !ffi)
   (if (= e 0)
@@ -738,6 +787,7 @@
     (check-events)
     (check-delta)
     (check-reload-auth)
+    (check-reload-macs)
     (check-reload-viewport)
     (fc/xfree out) (fc/xfree sc)
     (print "[PASS] errpaths wire")

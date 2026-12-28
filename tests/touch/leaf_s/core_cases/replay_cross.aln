@@ -16,12 +16,12 @@
     (let ((cand (sh/path-join (sh/dirname cc) name)))
       (if (sh/exec-p cand) cand (oa/find-tool name))))
 
-  ;; Freestanding Wasm32 and AArch64 fixture exercising am_core_s_sd_expr ABI and depth boundaries. With SD_TURNS it
+  ;; Freestanding Wasm32 and AArch64 fixture exercising am_codec_s_sd_expr ABI and depth boundaries. With SD_TURNS it
   ;; then runs core_turn_cases.als, which only the replay objects hold, and returns the failing family times 16.
   (def- schema-cross-c () -> str
     (cat
       "#include <stddef.h>\n#include <stdint.h>\n"
-      "ptrdiff_t am_core_s_sd_expr(const uint8_t *d, size_t n, size_t start, size_t tc);\n"
+      "int64_t am_codec_s_sd_expr(const uint8_t *d, int64_t n, int64_t start, int64_t tc);\n"
       "int64_t am_core_t_turns(uint8_t *b, int64_t n, const uint8_t *none, int64_t zero);\n"
       "static uint8_t big[65537];\n"
       "static ptrdiff_t ref_expr(const uint8_t *d, size_t n, size_t p, size_t tc) {\n"
@@ -40,24 +40,24 @@
       "  uint8_t b[80];\n"
       "  const uint8_t r0[] = {8, 0, 0}, rmax[] = {8, 0xFF, 0xFF};\n"
       "  const uint8_t hi[] = {8, 0x2B, 0x01}, b6f[] = {8, 0xFF, 0x6F}, b70[] = {8, 0x00, 0x70};\n"
-      "  if (am_core_s_sd_expr(NULL, 0, 0, 0) != -22 || am_core_s_sd_expr(NULL, 1, 0, 0) != -22) return 1;\n"
-      "  if (am_core_s_sd_expr(b, 0, 0, 0) != -22 || am_core_s_sd_expr(b, 4, 4, 0) != -22) return 2;\n"
-      "  if (am_core_s_sd_expr(b, 4, 5, 0) != -22 || am_core_s_sd_expr(b, 4, SIZE_MAX, 0) != -22) return 3;\n"
-      "  if (am_core_s_sd_expr(b, 65537U, 0, 0) != -22 || am_core_s_sd_expr(b, SIZE_MAX, 0, 0) != -22) return 4;\n"
-      "  if (am_core_s_sd_expr(r0, 3, 0, SIZE_MAX) != 3 || am_core_s_sd_expr(rmax, 3, 0, SIZE_MAX) != 3) return 5;\n"
-      "  if (am_core_s_sd_expr(hi, 3, 0, 0x012CU) != 3 || am_core_s_sd_expr(hi, 3, 0, 0x012BU) != -22) return 6;\n"
-      "  if (am_core_s_sd_expr(b6f, 3, 0, 0x7000U) != 3 || am_core_s_sd_expr(b6f, 3, 0, 0x6FFFU) != -22) return 7;\n"
-      "  if (am_core_s_sd_expr(b70, 3, 0, 0x7000U) != -22 || am_core_s_sd_expr(b70, 3, 0, 0x7001U) != 3) return 8;\n"
+      "  if (am_codec_s_sd_expr(NULL, 0, 0, 0) != -22 || am_codec_s_sd_expr(NULL, 1, 0, 0) != -22) return 1;\n"
+      "  if (am_codec_s_sd_expr(b, 0, 0, 0) != -22 || am_codec_s_sd_expr(b, 4, 4, 0) != -22) return 2;\n"
+      "  if (am_codec_s_sd_expr(b, 4, 5, 0) != -22 || am_codec_s_sd_expr(b, 4, -1, 0) != -22) return 3;\n"
+      "  if (am_codec_s_sd_expr(b, 65537U, 0, 0) != -22 || am_codec_s_sd_expr(b, -1, 0, 0) != -22) return 4;\n"
+      "  if (am_codec_s_sd_expr(r0, 3, 0, -1) != 3 || am_codec_s_sd_expr(rmax, 3, 0, -1) != 3) return 5;\n"
+      "  if (am_codec_s_sd_expr(hi, 3, 0, 0x012CU) != 3 || am_codec_s_sd_expr(hi, 3, 0, 0x012BU) != -22) return 6;\n"
+      "  if (am_codec_s_sd_expr(b6f, 3, 0, 0x7000U) != 3 || am_codec_s_sd_expr(b6f, 3, 0, 0x6FFFU) != -22) return 7;\n"
+      "  if (am_codec_s_sd_expr(b70, 3, 0, 0x7000U) != -22 || am_codec_s_sd_expr(b70, 3, 0, 0x7001U) != 3) return 8;\n"
       "  big[65535] = 0; big[65536] = 0;\n"
-      "  if (am_core_s_sd_expr(big, 65536U, 65535U, 0) != 65536) return 9;\n"
-      "  if (am_core_s_sd_expr(big, 65537U, 65536U, 0) != -22) return 10;\n"
+      "  if (am_codec_s_sd_expr(big, 65536U, 65535U, 0) != 65536) return 9;\n"
+      "  if (am_codec_s_sd_expr(big, 65537U, 65536U, 0) != -22) return 10;\n"
       "  for (size_t depth = 0; depth <= 65; ++depth) {\n"
       "    for (size_t i = 0; i < depth; ++i) b[1 + i] = (uint8_t)(4 + (i & 1));\n"
       "    for (unsigned tag = 0; tag <= 255; ++tag) {\n"
       "      b[1 + depth] = (uint8_t)tag; b[2 + depth] = 1; b[3 + depth] = 0;\n"
       "      for (size_t n = 1 + depth; n <= 4 + depth; ++n)\n"
       "        for (size_t tc = 0; tc <= 2; ++tc)\n"
-      "          if (am_core_s_sd_expr(b, n, 1, tc) != ref_expr(b, n, 1, tc)) return 11;\n"
+      "          if (am_codec_s_sd_expr(b, n, 1, tc) != ref_expr(b, n, 1, tc)) return 11;\n"
       "    }\n"
       "  }\n"
       "#ifdef SD_TURNS\n"
@@ -89,10 +89,10 @@
           (error (cat "core replay object " tgt " " opt ":\n" (at r 1) (at r 2)))))))
 
   ;; Link the host fixture to one object and run it, optionally under a checker; returns the exit triple.
-  (def- cases-run ((cc str) (src str) (obj str) (vg (list str))) -> (tuple i64 str str) (!io !fs-ro !exec)
+  (def- cases-run ((cc str) (src str) (obj str) (codec str) (vg (list str))) -> (tuple i64 str str) (!io !fs-ro !exec)
     (let ((bin (cat obj ".bin")))
       (oa/need-absent (list bin))
-      (let ((r (sh/exec-cmd (list cc "-DSD_HOST" "-DSD_TURNS" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" src obj "-o" bin) "")))
+      (let ((r (sh/exec-cmd (list cc "-DSD_HOST" "-DSD_TURNS" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" src obj codec "-o" bin) "")))
         (if (= (at r 0) 0) (sh/exec-cmd (append vg (list bin)) "") (error (cat "core replay link:\n" (at r 2)))))))
 
   ;; One-site mutants of the turn leaves, each with the replay family that must reject it: 1 gestures and 2 resizes.
@@ -187,14 +187,22 @@
       (vec "(put-u32! env (offsetof TurnEnv keyboard_bot) d)" "(put-u32! env (offsetof TurnEnv keyboard_bot) 0)" 2)))
 
   ;; Every mutant must fail in its own family.
-  (def- kill-turn-mutants ((cc str) (root str) (wd str) (src str) (source str) (ms (list (tuple str str i64))) (k i64))
+  (def- kill-turn-mutants ((cc str) (root str) (wd str) (src str) (source str) (codec str) (ms (list (tuple str str i64))) (k i64))
     -> i64 (!io !fs !fs-ro !exec)
     (if (null ms) k
       (let* ((m (car ms)) (stem (cat wd "/turn-mutant-" (str k))))
         (if (= (len (s/split-str source (at m 0))) 2) nil (error (cat "ambiguous turn mutant: " (at m 0))))
-        (let ((r (cases-run cc src (cases-obj root (s/replace-all source (at m 0) (at m 1)) (host-target) "-Os" stem) nil)))
-          (if (= (at r 0) (* 16 (at m 2))) (kill-turn-mutants cc root wd src source (cdr ms) (+ k 1))
+        (let ((r (cases-run cc src (cases-obj root (s/replace-all source (at m 0) (at m 1)) (host-target) "-Os" stem) codec nil)))
+          (if (= (at r 0) (* 16 (at m 2))) (kill-turn-mutants cc root wd src source codec (cdr ms) (+ k 1))
             (error (cat "turn mutant " (at m 0) " -> " (at m 1) ": exit " (str (at r 0)))))))))
+
+  ;; The descriptor leaf now ships in the codec object. Keep its original C-ABI replay checks.
+  (def- schema-obj ((root str) (wd str) (tgt str) (opt str)) -> str (!exec !fs-ro)
+    (let* ((obj (cat wd "/codec-schema-" tgt opt ".o"))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--hidden" "--target" tgt opt "--verify-ir"
+                                 "--file" (sh/path-join root "ext/touch/core/am_codec_leaf_s.als") "--out-obj" obj) "")))
+      (if (and (= (at r 0) 0) (oa/outputs-written (list obj))) obj
+        (error (cat "codec object " tgt " " opt ":\n" (at r 1) (at r 2))))))
 
   ;; Replay the pinned gesture and resize cases on the host at both levels and under Valgrind, then the mutants.
   (def check-turns ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
@@ -203,19 +211,20 @@
              (src (sh/path-join wd "core_cases_host.c")) (_ (write-file src (schema-cross-c)))
              (fast (cases-obj root source tgt "-O2" (cat wd "/core_cases_host_o2")))
              (small (cases-obj root source tgt "-Os" (cat wd "/core_cases_host_os")))
-             (r2 (cases-run cc src fast nil)) (rs (cases-run cc src small nil)) (vg (oa/find-tool "valgrind")))
+             (codec (schema-obj root wd tgt "-Os"))
+             (r2 (cases-run cc src fast (schema-obj root wd tgt "-O2") nil)) (rs (cases-run cc src small codec nil)) (vg (oa/find-tool "valgrind")))
         (cond
           ((not (= (+ (at r2 0) (at rs 0)) 0))
            (print-err (cat "[FAIL] core turn replay: exit " (str (at r2 0)) " at -O2, " (str (at rs 0)) " at -Os")) -1)
           ((and vg (not (= (at (sh/exec-cmd (list vg "-q" "--error-exitcode=99" (cat small ".bin")) "") 0) 0)))
            (print-err "[FAIL] core turn replay under Valgrind") -1)
           (t (print (cat "[OK] core turn replay: 40,000 gesture and resize cases match the replaced C, "
-                         (str (kill-turn-mutants cc root wd src source (turn-mutants) 0)) " mutants killed"))
+                         (str (kill-turn-mutants cc root wd src source codec (turn-mutants) 0)) " mutants killed"))
              (if vg 0 (progn (print "[SKIP] core turn replay under Valgrind: valgrind not found") 1)))))
       (progn (print "[SKIP] core turn replay: no C compiler") 1)))
 
   ;; Link the Wasm32 fixture, built with `def`, to each of the -O2 and -Os objects and run it in Node.
-  (def- check-schema-wasm ((wd str) (tag str) (def str) (fast str) (small str)) -> i64 (!io !fs !fs-ro !exec)
+  (def- check-schema-wasm ((wd str) (tag str) (def str) (fast (list str)) (small (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((cc (or (find-env-exe "ALIEN_WASM_CLANG") (find-env-exe "ALIEN_ML_SAN_CC") (oa/find-tool "clang")))
            (wld (or (find-env-exe "ALIEN_WASM_LD") (if cc (find-sibling-tool cc "wasm-ld") nil)))
            (node (or (find-env-exe "NODE_BIN") (oa/find-tool "node"))))
@@ -229,9 +238,9 @@
                (m0 (sh/path-join wd (cat tag "_o2.wasm")))
                (m1 (sh/path-join wd (cat tag "_os.wasm")))
                (l0 (if (= (at r-cc 0) 0)
-                     (sh/exec-cmd (list wld "--no-entry" "--gc-sections" co fast "-o" m0) "") r-cc))
+                     (sh/exec-cmd (append (list wld "--no-entry" "--gc-sections" co "-o" m0) fast) "") r-cc))
                (l1 (if (= (at l0 0) 0)
-                     (sh/exec-cmd (list wld "--no-entry" "--gc-sections" co small "-o" m1) "") l0))
+                     (sh/exec-cmd (append (list wld "--no-entry" "--gc-sections" co "-o" m1) small) "") l0))
                (js (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
                         "process.exit(new WebAssembly.Instance(m, {}).exports.run());\n"))
                (e0 (if (= (at l1 0) 0) (sh/exec-cmd (list node "-e" js m0) "") l1))
@@ -241,7 +250,7 @@
             (progn (print-err (cat "[FAIL] Wasm32 " tag " parity:\n" (at e1 1) (at e1 2))) -1))))))
 
   ;; Link the AArch64 fixture, built with `def`, to each of the -O2 and -Os objects and run it under QEMU.
-  (def- check-schema-qemu ((wd str) (tag str) (def str) (fast str) (small str)) -> i64 (!io !fs !fs-ro !exec)
+  (def- check-schema-qemu ((wd str) (tag str) (def str) (fast (list str)) (small (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((qemu (sh/find-qemu-aarch64))
            (cc (or (find-env-exe "ALIEN_WASM_CLANG") (find-env-exe "ALIEN_ML_SAN_CC") (oa/find-tool "clang")))
            (ld (if cc (find-sibling-tool cc "ld.lld") (oa/find-tool "ld.lld"))))
@@ -257,9 +266,9 @@
                (b0 (sh/path-join wd (cat tag "_a64_o2")))
                (b1 (sh/path-join wd (cat tag "_a64_os")))
                (l0 (if (= (at r-cc 0) 0)
-                     (sh/exec-cmd (list ld "-static" "--gc-sections" co fast "-o" b0) "") r-cc))
+                     (sh/exec-cmd (append (list ld "-static" "--gc-sections" co "-o" b0) fast) "") r-cc))
                (l1 (if (= (at l0 0) 0)
-                     (sh/exec-cmd (list ld "-static" "--gc-sections" co small "-o" b1) "") l0))
+                     (sh/exec-cmd (append (list ld "-static" "--gc-sections" co "-o" b1) small) "") l0))
                (e0 (if (= (at l1 0) 0) (sh/exec-cmd (list qemu b0) "") l1))
                (e1 (if (= (at e0 0) 0) (sh/exec-cmd (list qemu b1) "") e0)))
           (if (= (at e1 0) 0)
@@ -267,15 +276,15 @@
             (progn (print-err (cat "[FAIL] AArch64 QEMU " tag " parity:\n" (at e1 1) (at e1 2))) -1))))))
 
   ;; Run the schema boundaries on the audited objects themselves, then the replay on objects that also hold its cases.
-  (def check-cross ((root str) (wd str) (small str)) -> i64 (!io !fs !fs-ro !exec)
+  (def check-cross ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((source (read-file (sh/path-join root "lib/touch/am_core_leaf_s.aln")))
            (case-obj (lambda ((tgt str) (opt str)) -> str (cases-obj root source tgt opt (cat wd "/core_cases_" tgt opt))))
-           (obj (lambda ((dir str) (tgt str)) -> str (sh/path-join dir (cat "am_core_leaf_s_" tgt ".o"))))
-           (w0 (check-schema-wasm wd "sd_expr" "-DSD_ONLY" (obj wd "wasm32-none") (obj small "wasm32-none")))
-           (w1 (if (>= w0 0) (check-schema-wasm wd "turns" "-DSD_TURNS" (case-obj "wasm32-none" "-O2")
-                               (case-obj "wasm32-none" "-Os")) -1))
-           (q0 (if (>= w1 0) (check-schema-qemu wd "sd_expr" "-DSD_ONLY" (obj wd "aarch64-linux")
-                               (obj small "aarch64-linux")) -1))
-           (q1 (if (>= q0 0) (check-schema-qemu wd "turns" "-DSD_TURNS" (case-obj "aarch64-linux" "-O2")
-                               (case-obj "aarch64-linux" "-Os")) -1)))
+           (wf (schema-obj root wd "wasm32-none" "-O2")) (ws (schema-obj root wd "wasm32-none" "-Os"))
+           (af (schema-obj root wd "aarch64-linux" "-O2")) (as (schema-obj root wd "aarch64-linux" "-Os"))
+           (w0 (check-schema-wasm wd "sd_expr" "-DSD_ONLY" (list wf) (list ws)))
+           (w1 (if (>= w0 0) (check-schema-wasm wd "turns" "-DSD_TURNS" (list wf (case-obj "wasm32-none" "-O2"))
+                               (list ws (case-obj "wasm32-none" "-Os"))) -1))
+           (q0 (if (>= w1 0) (check-schema-qemu wd "sd_expr" "-DSD_ONLY" (list af) (list as)) -1))
+           (q1 (if (>= q0 0) (check-schema-qemu wd "turns" "-DSD_TURNS" (list af (case-obj "aarch64-linux" "-O2"))
+                               (list as (case-obj "aarch64-linux" "-Os"))) -1)))
       (if (< q1 0) -1 (+ w0 w1 q0 q1)))))

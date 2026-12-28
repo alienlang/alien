@@ -53,7 +53,7 @@
                                (vec "ext/touch/core/am_layout_leaf_s.aln" "layout")
                                (vec "ext/touch/core/am_reconcile_leaf_s.aln" "rec")
                                (vec "ext/touch/core/am_vm_leaf_s.aln" "vm")
-                               (vec "ext/touch/core/am_codec_leaf_s.aln" "codec")
+                               (vec "ext/touch/core/am_codec_leaf_s.als" "codec")
                                (vec "lib/touch/am_ios_leaf_s.aln" "ios")) nil))
                (bin (cat dir "/ambc"))
                (defs (list (if (s/contains published ".when(configuration: .release)") "-DALIEN_TOUCH_RELEASE" "-DAM_MANIFEST_NO_RELEASE")))

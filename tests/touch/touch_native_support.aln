@@ -170,7 +170,7 @@
       (if (sh/file-p co) nil
         (run "Compile codec Typed Alien-S leaf"
           (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
-                "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" co)))
+                "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" co)))
       (list o ao lo rec co)))
 
   ;; Compile the dev-only authentication and delta validation leaves once per scratch dir.
@@ -183,7 +183,7 @@
       (if (sh/file-p delta) nil
         (run "Compile AMDP Typed Alien-S leaf"
           (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
-                "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta)))
+                "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta)))
       (list auth delta)))
 
   ;; Compile ext/touch/core/am_anim_leaf_s.aln (am_anim.c slot-pool leaves) once per scratch dir for the host.

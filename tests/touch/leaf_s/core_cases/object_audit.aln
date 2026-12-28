@@ -30,10 +30,10 @@
   (def expected-leaf-names ((kind i64)) -> (list str)
     (cond
       ((fx= kind 1) (list "am_core_s_i59_op"))
-      ((fx= kind 2) (list "am_core_s_reload_auth_op"))
+      ((fx= kind 2) nil)
       (t (list "am_core_s_rd_le" "am_core_s_wr_le" "am_core_s_utf8_at" "am_core_s_prop_i32_valid"
                "am_core_s_ambp_present" "am_core_s_ambp_list_win" "am_core_s_ambp_next_op"
-               "am_core_s_wire_op" "am_core_s_sd_expr" "am_core_s_vp_admit" "am_core_s_batch_route"
+               "am_core_s_wire_op" "am_core_s_vp_admit" "am_core_s_batch_route"
                "am_core_s_async" "am_core_s_table_cap" "am_core_s_measure_replies" "am_core_s_turn_begin"
                "am_core_s_turn_guard" "am_core_s_turn_commit" "am_core_s_turn_finish" "am_core_s_scroll_candidate"
                "am_core_s_scroll_window" "am_core_s_event_route" "am_prim_sticky_header" "am_prim_state_kind"

@@ -1,6 +1,6 @@
 ;;; Byte work of codec_driver.aln: filled buffers, comparisons, wire edges, packet mutations and digests. g is 16 bytes,
 ;;; the generator state and the digest. The pins are the digests of the C decoder and byte grammars that
-;;; am_codec_leaf_s.aln replaced, over the same cases.
+;;; am_codec_leaf_s.als replaced, over the same cases.
 
 ;; 64-bit field values around every limit of the wire format.
 (const-table Edges (array i64 63)

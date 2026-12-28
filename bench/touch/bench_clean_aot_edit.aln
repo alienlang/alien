@@ -499,7 +499,7 @@
       "compile am_layout_leaf_s")
     (must-exec-to 30
       (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-            "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o)
+            "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o)
       "compile am_reload_leaf_s")
     (must-exec-to 30
       (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
@@ -511,7 +511,7 @@
       "compile am_vm_leaf_s")
     (must-exec-to 30
       (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-            "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o)
+            "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)
       "compile am_codec_leaf_s")
     (must-exec-to 30
       (list (toolenv-clang-bin te) "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core"

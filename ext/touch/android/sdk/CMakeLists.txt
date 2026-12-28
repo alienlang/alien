@@ -113,6 +113,9 @@ function(am_configure_leaf prebuilt stem)
             if(ARGC GREATER 2)
                 set(_src "${ARGV2}/${stem}.aln")
             endif()
+            if("${stem}" STREQUAL "am_reload_leaf_s" OR "${stem}" STREQUAL "am_codec_leaf_s")
+                set(_src "${ARGV2}/${stem}.als")
+            endif()
             set(_obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
             add_custom_command(
                 OUTPUT "${_obj}"
