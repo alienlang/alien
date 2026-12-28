@@ -1,0 +1,70 @@
+;;; examples/touch/touch_dev_watch.aln -- File snapshots of the Touch dev watchers in `touch_dev_posix.aln`.
+;;;
+;;; A snapshot pairs a file's content digest with its size and mtime. The caller passes the stat and read functions,
+;;; so tests/touch/unit/test_dev_watch.aln can place a save at any point between them.
+
+(module touch_dev_watch
+  (import crypto :only (hex-decode))
+  (import result :as res)
+  (export FileSnap FileSnap-present FileSnap-size FileSnap-mtime FileSnap-digest
+          WatchStep WatchStep-changed WatchStep-snap WatchStep-settled
+          absent-snap seed-snap watch-step)
+
+  ;; Snapshot of a watched regular file for sub-5 ms change detection (direct and atomic saves). A size of -1 means
+  ;; that only the digest is known.
+  (struct FileSnap (present bool) (size i64) (mtime i64) (digest str))
+
+  ;; Result of one poll: whether the content or stat changed, the snapshot to compare the next poll with, and whether
+  ;; the poll settled. A poll that did not settle keeps the previous snapshot, so the next one must read again.
+  (struct WatchStep (changed bool) (snap FileSnap) (settled bool))
+
+  ;; Snapshot of a file that does not exist or cannot be read.
+  (def absent-snap () -> FileSnap (make-FileSnap nil 0 0 ""))
+
+  ;; Snapshot of content known only by the hex SHA-256 of what a caller already read, or nil if hex is not one.
+  (def seed-snap ((hex str)) -> (? FileSnap)
+    (match (hex-decode hex)
+      ((res/Ok d) (if (fx= (len d) 32) (make-FileSnap t -1 -1 d) nil))
+      ((res/Err _) nil)))
+
+  ;; Hash path, whose stat was st. A save can land between a stat and the read, so the digest is only paired with a
+  ;; stat that was the same on both sides of that read. Returns nil if a save raced each of the tries.
+  (def- (settled-snap !e) ((path str) (st (list i64)) (tries i64)
+                           (stat (fn (str) (? (list i64)) !e)) (rd (fn (str) (? str) !e))) -> (? FileSnap) !e
+    (let* ((body (rd path))
+           (st2 (if (null body) nil (stat path))))
+      (cond
+        ((or (null body) (null st2)) (absent-snap))
+        ((and (fx= (nth 0 st) (nth 0 st2)) (fx= (nth 1 st) (nth 1 st2)))
+         (make-FileSnap t (nth 0 st2) (nth 1 st2) (sha256 body)))
+        ((fx<= tries 1) nil)
+        (t (settled-snap path st2 (fx- tries 1) stat rd)))))
+
+  ;; True iff cur is a readable file that differs from prev in presence, size, mtime or digest.
+  (def- snap-changed-p ((prev FileSnap) (cur FileSnap)) -> bool
+    (and (FileSnap-present cur)
+         (or (not (FileSnap-present prev))
+             (not (equal (FileSnap-digest prev) (FileSnap-digest cur)))
+             (and (fx>= (FileSnap-size prev) 0)
+                  (or (not (fx= (FileSnap-size prev) (FileSnap-size cur)))
+                      (not (fx= (FileSnap-mtime prev) (FileSnap-mtime cur))))))))
+
+  ;; Poll path once. stat gives (size mtime ...) of a regular file or nil, and rd its content or nil. Without
+  ;; force-hash the read and hash are skipped while size and mtime match prev and mtime is over a second old. The
+  ;; mtime has whole seconds only, so a recent file is hashed each time.
+  (def (watch-step !e) ((path str) (prev FileSnap) (now-s i64) (force-hash bool)
+                        (stat (fn (str) (? (list i64)) !e)) (rd (fn (str) (? str) !e))) -> WatchStep !e
+    (let* ((st (stat path))
+           (cur
+             (cond
+               ((null st) (absent-snap))
+               ((and (not force-hash)
+                     (FileSnap-present prev)
+                     (fx= (nth 0 st) (FileSnap-size prev))
+                     (fx= (nth 1 st) (FileSnap-mtime prev))
+                     (fx< (nth 1 st) (fx- now-s 1)))
+                prev)
+               (t (settled-snap path st 4 stat rd)))))
+      (if (null cur)
+        (make-WatchStep nil prev nil)
+        (make-WatchStep (snap-changed-p prev cur) cur t)))))
