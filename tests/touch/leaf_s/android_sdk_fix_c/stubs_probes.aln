@@ -1,0 +1,103 @@
+;;; Android SDK asset cases, IME and view stubs, reject hook, and the joined live JVM decoration probes.
+
+(module android_sdk_fix_c.stubs_probes
+  (import str :as s)
+  (import sdk_fixtures_c.probes_batch :as a)
+  (import sdk_fixtures_c.probes_reopen :as b)
+  (export add-reject-hook jvm-decoration-probe asset-cases ime-stub view-stub)
+
+  ;; Exercise the byte interface directly, including embedded NULs invisible to strlen.
+  (def asset-cases () -> str
+    (cat
+      "  {\n"
+      "    const char *ok[] = {\"folder/name.png\", \"a/b/c\", \".hidden/file\", \"a.b/2.0.webp\", \"file\"};\n"
+      "    const char *bad[] = {\"\", \"/\", \"//a\", \"a//b\", \"b/\", \".\", \"..\", \"a/.\", \"a/..\",\n"
+      "      \"./b\", \"../b\",\n"
+      "      \"x/./b\", \"x/../b\", \"x\\\\b\", \"C:/x\", \"x:y\", \"a/\\177b\", \"a\\302\\205b\"};\n"
+      "    for (size_t j = 0; j < sizeof(ok)/sizeof(*ok); j++)\n"
+      "      assert(am_sdk_s_img_asset_op((const uint8_t *)ok[j], strlen(ok[j]), 4, 0, 0, 0, NULL) == 1);\n"
+      "    for (size_t j = 0; j < sizeof(bad)/sizeof(*bad); j++)\n"
+      "      assert(am_sdk_s_img_asset_op((const uint8_t *)bad[j], strlen(bad[j]), 4, 0, 0, 0, NULL) == 0);\n"
+      "    for (uint8_t c = 0; c < 32; c++) {\n"
+      "      uint8_t path[] = {'a', '/', 'b', c, 'c'};\n"
+      "      assert(am_sdk_s_img_asset_op(path, 5, 4, 0, 0, 0, NULL) == 0);\n"
+      "    }\n"
+      "    assert(am_sdk_s_img_asset_op(NULL, 1, 4, 0, 0, 0, NULL) == 0);\n"
+      "  }\n"))
+
+  ;; Record the actual editor and token; calling before window focus is a test failure, not a successful show.
+  (def ime-stub () -> str
+    (cat
+      "package android.view.inputmethod; import android.view.View;\n"
+      "public class InputMethodManager {\n"
+      "  public static final int SHOW_IMPLICIT = 1; public int shows, hides; public View shown;\n"
+      "  public boolean showSoftInput(View v, int flags) {\n"
+      "    if (!v.isAttachedToWindow() || !v.hasWindowFocus() || !v.isFocused() || !v.isEnabled()\n"
+      "        || flags != SHOW_IMPLICIT) throw new AssertionError(\"premature IME\");\n"
+      "    shows++; if (refusals > 0) { refusals--; return false; } shown = v; return true;\n"
+      "  }\n"
+      "  public int refusals;\n"
+      "  public boolean hideSoftInputFromWindow(Object token, int flags) {\n"
+      "    if (token == null || flags != 0) throw new AssertionError(\"invalid hide\");\n"
+      "    if (shown == token) shown = null; hides++; return true;\n"
+      "  }\n"
+      "}\n"))
+
+  ;; Control the attach, window-focus and queue edges independently of editor focus.
+  (def view-stub () -> str
+    (cat
+      "  private final Context context; private Drawable foreground;\n"
+      "  public View(Context c) { context = c; } public Context getContext() { return context; }\n"
+      "  public Drawable getForeground() { return foreground; }\n"
+      "  private int[] pad = {0, 0, 0, 0};\n"
+      "  public void setPadding(int l, int t, int r, int b) { pad = new int[] {l, t, r, b}; }\n"
+      "  private final java.util.Map<Integer, Object> keyed = new java.util.HashMap<>();\n"
+      "  public Object getTag(int key) { return keyed.get(key); }\n"
+      "  public void setTag(int key, Object x) { if (key >>> 24 < 2) throw new IllegalArgumentException(); keyed.put(key, x); }\n"
+      "  public void setForeground(Drawable d) { foreground = d; }\n"
+      "  public boolean attached, window = true, defer;\n"
+      "  boolean transientState; public boolean hasTransientState() { return transientState; }\n"
+      "  public boolean isAttachedToWindow() { return getParent() instanceof View\n"
+      "      ? ((View) getParent()).isAttachedToWindow() : attached; }\n"
+      "  public boolean hasWindowFocus() { return window; }\n"
+      "  public Object getWindowToken() { return isAttachedToWindow() ? this : null; }\n"
+      "  public void onWindowFocusChanged(boolean focus) { window = focus; }\n"
+      "  private final java.util.ArrayDeque<Runnable> pending = new java.util.ArrayDeque<>();\n"
+      "  protected void onFocusChanged(boolean gain, int dir, android.graphics.Rect rect) {}\n"
+      "  protected void onDetachedFromWindow() {}\n"
+      "  public void detach() { clearFocus(); onDetachedFromWindow(); attached = false; }\n"
+      "  public boolean postDelayed(Runnable r, long ms) { pending.add(r); return true; }\n"
+      "  public void turn() { pending.remove().run(); }\n"
+      "  public void drain() { for (int i = 0; !pending.isEmpty(); i++) {\n"
+      "    if (i > 12) throw new AssertionError(\"unbounded posts\"); turn(); } }\n"
+      "  public boolean post(Runnable r) { if (!isAttachedToWindow() || defer) pending.add(r); else r.run(); return true; }\n"))
+
+  ;; Fault one scalar-plan op after `skip` matches (arg -1 = any second arg) with a chosen reply; count op 12 calls.
+  (def add-reject-hook ((jni-c str)) -> str
+    (let ((gate "    if (fn == 6) return (jlong)am_sdk_s_scalar_plan("))
+      (cat "static long am_jni_reject_op = -1, am_jni_reject_arg, am_jni_reject_skip, am_jni_reject_reply;\n"
+           "static long am_jni_theme_calls;\n"
+           (s/replace-all jni-c gate
+             (cat "    if (fn == 6 && a0 == 12) am_jni_theme_calls++;\n"
+                  "    if (fn == 6 && a0 == am_jni_reject_op && (am_jni_reject_arg < 0 || a2 == am_jni_reject_arg)\n"
+                  "        && am_jni_reject_skip-- <= 0) return (jlong)am_jni_reject_reply;\n"
+                  gate))
+           "JNIEXPORT void JNICALL\n"
+           "Java_com_alien_touch_sdk_SdkLeafJniProbe_reject(JNIEnv *env, jclass c, jlong op, jlong arg,\n"
+           "                                               jlong skip, jlong reply) {\n"
+           "    (void)env; (void)c;\n    am_jni_reject_op = (long)op;\n    am_jni_reject_arg = (long)arg;\n"
+           "    am_jni_reject_skip = (long)skip;\n    am_jni_reject_reply = (long)reply;\n}\n"
+           "JNIEXPORT jlong JNICALL\n"
+           "Java_com_alien_touch_sdk_SdkLeafJniProbe_themeCalls(JNIEnv *env, jclass c) {\n"
+           "    (void)env; (void)c;\n    return (jlong)am_jni_theme_calls;\n}\n")))
+
+  ;; Record both Android setters. A rejected transition must leave the latches and the current palette untouched.
+  ;; Join the probes. styleProbe runs rollback, drain and reentry probes last, so earlier probes own failures.
+  (def jvm-decoration-probe () -> str
+    (cat (b/jvm-asset-paths) (b/jvm-native-events) (b/jvm-editor-focus) (b/jvm-ime-retries) (b/jvm-ime-detach)
+         (b/jvm-ime-retire) (b/jvm-clip-hosts) (b/jvm-rounded-box)
+         (a/jvm-theme-probe) (a/jvm-batch-probe) (a/jvm-drain-probe) (a/jvm-rollback-probe) (a/jvm-supersede-probe)
+         (a/jvm-recreate-probe) (a/jvm-sibling-probe) (a/jvm-owner-probes)
+         (a/jvm-stale-walk-probes) (a/jvm-getter-probe) (a/jvm-survivor-probe) (a/jvm-snapshot-probes)
+         (a/jvm-drain-reentry-probe) (a/jvm-asset-reentry-probe) (b/jvm-reopen-probes) (b/jvm-reopen-later-probes)
+         (b/jvm-reopen-nested-probe) (b/jvm-reopen-setter-probe) (b/jvm-late-reentry-probes) (b/jvm-moved-restore-probe))))

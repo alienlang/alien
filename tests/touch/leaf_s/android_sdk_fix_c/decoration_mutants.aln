@@ -1,0 +1,271 @@
+;;; Live JVM decoration mutants for batch drains, theme latches, reentry, and rejected replies.
+
+(module android_sdk_fix_c.decoration_mutants
+  (export decoration-specs)
+
+  ;; The chrome:root theme preflight in applyChromeRole.
+  (def- preflight () -> str
+    "long lightPlan = newId == 1 ? planTheme(false) : 0, darkPlan = newId == 1 ? planTheme(true) : 0;")
+
+  ;; The chrome:root theme preflight in setPropInt, then the style write it must precede.
+  (def- int-preflight () -> str "long lightPlan = root ? planTheme(false) : 0, darkPlan = root ? planTheme(true) : 0;")
+  (def- int-style () -> str "int act = TextMeasureCache.styleOp(rec.state, propId, value, density, out);")
+
+  ;; The end / abort / publish reply check in planBatch, accepting one extra in-range end reply.
+  (def- pop-rule () -> str "mode == 0 && applyBatchDepth > 1 ? 255L + applyBatchDepth : 256")
+  (def- pop-also ((reply str)) -> str
+    (cat "mode == 0 && applyBatchDepth > 1 ? (plan == " reply " ? plan : 255L + applyBatchDepth) : 256"))
+
+  ;; The clear-walk preflight, the public write's a11y role record and the clear walk, in that order.
+  (def- clear-plan () -> str "int clear = (tr & 1) != 0 ? AndroidViewChromeStyle.walkPlan(1, 0) : 0;")
+  (def- role-write () -> str "if (role != null) rec.a11yRole = role;")
+  (def- clear-walk () -> str
+    "AndroidViewChromeStyle.walkChrome(rec.view, 0, null, viewToNode, null, clear, rec, seq, null, 0L, false);")
+
+  ;; A public write that stamps before its preflights have succeeded.
+  (def- early-stamp () -> str "if (role != null) ++rec.roleSeq;\n        ")
+
+  ;; The superseded exit of a public role write.
+  (def- stale-exit () -> str
+    "if (!applyChromeRole(id, rec, chrome ? TextMeasureCache.chromeRoleId(text) : 0, text, null)) break;")
+
+  ;; The return of planTheme, after its reply check.
+  (def- theme-reply () -> str "throw new UnsatisfiedLinkError(\"Invalid SDK theme plan\");\n        return ")
+
+  ;; The end of createView: register the fresh record, then drop any tint entry left under its id.
+  (def- put-record () -> str "viewToNode.put(v, rec);")
+  (def- drop-tint () -> str
+    "/* Teardown callbacks may have recreated id as tinted chrome. */\n        tintedChromeNodes.remove(id);")
+
+  ;; m3ViewColor's filter fact, its plan, the check guarding the first setter, and a filter read moved past it.
+  (def- filter-fact () -> str "            | (iv != null && iv.getColorFilter() != null ? 512 : 0);\n")
+  (def- act-line () -> str "        int act = m3Plan(in, cur, tintList, fg);\n")
+  (def- early-check () -> str "        if (superseded(owner, seq, host, theme, publish)) return;\n")
+  ;; The plain TextView color read that precedes that check, and the role transition's early delist.
+  (def- plain-line () -> str
+    "        if ((act & 16) != 0 && (in & 48) == 0) act ^= AndroidViewTypes.showsColor((TextView) c, fg) ? 16 : 48;\n")
+  (def- plain-read () -> str
+    (cat "        /* Plain color getters may reenter: run them before the check (act 16 -> 32 or none). */\n"
+         (plain-line)))
+  (def- delist () -> str
+    (cat "        /* Leaving tinted: delist first, so no publish or re-theme re-tints restored views;"
+         " a throw relists. */\n"
+         "        if (clear != 0) tintedChromeNodes.remove(nodeId);\n"))
+  (def- late-filter () -> str
+    "        if (iv != null && iv.getColorFilter() != null) act = m3Plan(in | 512, cur, tintList, fg);\n")
+
+  ;; The live-slot loop that a snapshot replaced: a mid-walk rehash of table strands a surviving id.
+  (def- live-slots ((table str)) -> str
+    (cat "for (int i = 0, cap = " table ".capacity(); i < cap; i++) {\n"
+         "            if (!" table ".isSlotOccupied(i)) continue;\n"
+         "            long id = " table ".keyAt(i);"))
+
+  ;; flushNodes's reopened-batch stop, the two lines that consume an id after it, and the deferred-asset drain.
+  (def- reopen-check () -> str "                if (applyBatchDepth > 0) break;\n")
+  (def- take-line () -> str
+    "                NodeRecord rec = (tinting ? ids.contains(id) : ids.remove(id)) ? nodes.get(id) : null;\n")
+  (def- skip-line () -> str "                if (rec == null) continue;\n")
+  (def- asset-drain () -> str "if (plan == 256) flushNodes(pendingAssetNodes);")
+
+  ;; Stale dispatch, corrupted words, valid-but-wrong actions, early writes and removed preflights.
+  (def- core-specs () -> (list (vec str))
+    (list
+      (vec "leaf" "(= op 12) (return" "(= op -12) (return" "164")
+      (vec "leaf" "(= op 13)\n    (progn\n      (if (or (< a0 0)"
+           "(= op -13)\n    (progn\n      (if (or (< a0 0)" "177")
+      (vec "leaf" "((= a0 0) -791049)" "((<= a0 0) -791049)" "175")
+      (vec "leaf" "((= a0 1) -14869728)" "((>= a0 1) -14869728)" "175")
+      (vec "leaf" "((= a0 1) -14869728)" "((= a0 1) -791049)" "166")
+      (vec "leaf" "((= a0 1) -14869728)" "((= a0 1) 4280097568)" "163")
+      (vec "leaf" "((= a0 0) -791049)" "((= a0 0) 4294176247)" "164")
+      (vec "host" "long plan = TextMeasureCache.scalarOp(6, 12"
+           "hasThemeInit = true;\n        long plan = TextMeasureCache.scalarOp(6, 12" "166")
+      (vec "types" "dark ? 0 : mask" "dark ? mask : 0" "166")
+      (vec "host" "isDarkSurface = dark;" "isDarkSurface = !dark;" "167")
+      (vec "leaf" "(< a0 0) (> a0 2147483647))" "(< a0 -1) (> a0 2147483647))" "176")
+      (vec "leaf" "(< a0 0) (> a0 2147483647))" "(< a0 0) (> a0 2147483648))" "176")
+      (vec "leaf" "(+ 255 a0) 256" "(+ (if (= a0 2) 4294967551 255) a0) 256" "168")
+      (vec "leaf" "(= a1 1) (return 255)" "(= a1 1) (return 256)" "169")
+      (vec "leaf" "(= a1 2) (return 256)" "(= a1 2) (return 257)" "170")
+      (vec "leaf" "(+ 255 a0) 256" "(+ 255 a0) 255" "171")
+      (vec "leaf" "(> a0 1) (+ 255 a0)" "(!= a0 1) (+ 255 a0)" "172")
+      (vec "leaf" "(= a1 2) (return 256)" "(>= a1 2) (return 256)" "176")
+      (vec "host" "if (plan == 255) pendingAssetNodes.clear();" "" "174")
+      (vec "host" "if (plan == 256) flushNodes(pendingAssetNodes);" "" "174")
+      (vec "host" "if (plan != (mode == 1" "applyBatchDepth = 0;\n        if (plan != (mode == 1" "173")
+      (vec "host" "if (applyBatchDepth != 0) return;" "if (applyBatchDepth != 0) applyBatchDepth = 0;" "174")
+      (vec "host" "final long plan = planBatch(2);\n        liveCodeEpoch = codeEpoch;"
+           "liveCodeEpoch = codeEpoch;\n        final long plan = planBatch(2);" "173")
+      (vec "host" "final long plan = planBatch(2);" "final long plan = 256;" "180")
+      (vec "host" "} else if (rec.view instanceof ImageView && !rec.isIcon"
+           "} else if (rec.view instanceof ImageView && rec.isIcon" "178")
+      (vec "host" "if (applyBatchDepth != Integer.MAX_VALUE) applyBatchDepth++;" "applyBatchDepth++;" "181")
+      (vec "host" (preflight)
+           (cat "if ((tr & 2) != 0) AndroidViewChromeStyle.restoreAppChromeProps(rec, oldId);\n        " (preflight))
+           "184")
+      (vec "host" "darkPlan = newId == 1 ? planTheme(true)" "darkPlan = newId == 1 ? planTheme(false)" "185")
+      (vec "chrome" "out[2] != 0L ? darkPlan : lightPlan" "out[2] != 0L ? lightPlan : darkPlan" "185")
+      (vec "chrome" "host.applyThemePlan(out[2] != 0L, out[2] != 0L ? darkPlan : lightPlan);"
+           "host.applyThemePlan(out[2] != 0L, host.planTheme(out[2] != 0L));" "190")
+      (vec "host" (cat (int-preflight) "\n            " (int-style))
+           (cat (int-style) "\n            " (int-preflight)) "187")
+      (vec "host" "propOut[1] != 0L ? darkPlan : lightPlan" "propOut[1] != 0L ? lightPlan : darkPlan" "188")
+      (vec "host" "applyThemePlan(propOut[1] != 0L, propOut[1] != 0L ? darkPlan : lightPlan);"
+           "applyThemePlan(propOut[1] != 0L, planTheme(propOut[1] != 0L));" "191")
+      (vec "host" "boolean chrome = text.startsWith(\"chrome:\");"
+           "rec.a11yRole = text;\n                boolean chrome = text.startsWith(\"chrome:\");" "189")
+      (vec "host" (pop-rule) (pop-also "256") "192")
+      (vec "host" (pop-rule) (pop-also "257") "193")
+      (vec "host" (pop-rule) (pop-also "258") "194")
+      (vec "host" "AndroidViewChromeStyle.walkChrome(rec.view, tint"
+           "if (AndroidViewTypes.isTintedChrome(rec)) AndroidViewChromeStyle.walkChrome(rec.view, tint" "197")
+      (vec "host" "if (hasThemeInit && isDarkSurface == dark) return;" "" "166")
+      (vec "host" "1, rec, seq, this" "1, null, 0L, this" "213")
+      (vec "host" "if (rec.roleSeq != seq) return;" "" "214")
+      (vec "host" (theme-reply) (cat (theme-reply) "hasThemeInit && isDarkSurface == dark ? 0 : ") "203")
+      (vec "host" "rec.roleSeq++;\n" "\n" "205")
+      (vec "host" "final long seq = role == null ? rec.roleSeq : ++rec.roleSeq;" "final long seq = rec.roleSeq;" "207")
+      (vec "host" (stale-exit)
+           "applyChromeRole(id, rec, chrome ? TextMeasureCache.chromeRoleId(text) : 0, text, null);" "212")
+      (vec "host" "if (rec.roleSeq != seq) return false;" "" "207")
+      (vec "host" "if (flush && rec.roleSeq == seq)" "if (flush)" "206")
+      (vec "host" "(tr & 2) != 0 && rec.roleSeq == seq" "(tr & 2) != 0" "201")
+      (vec "host" (cat (put-record) "\n        " (drop-tint)) (put-record) "202")
+      (vec "chrome" "(owner != null && owner.roleSeq != seq)" "false" "208")
+      (vec "host" "viewToNode, null, clear, rec, seq, null" "viewToNode, null, clear, null, seq, null" "208")
+      (vec "chrome" "visited, 1, rec, rec.roleSeq, host" "visited, 1, null, 0L, host" "209")
+      (vec "chrome" "\n            if (superseded(owner, seq, host, theme, publish)) return;" "" "215")
+      (vec "chrome" "host.themeSeq != theme ||" "false ||" "216")
+      (vec "host" "themeSeq++;" "" "216")
+      (vec "host" "seq, this, theme, true);" "seq, null, 0L, true);" "216")
+      (vec "chrome" "rec.roleSeq, host, host.themeSeq, false);"
+           "rec.roleSeq, null, 0L, false);" "217")
+      (vec "chrome" "\n        if (superseded(owner, seq, host, theme, publish)) return;" "" "218")
+      (vec "chrome" (cat (filter-fact) (act-line) (plain-read) (early-check))
+           (cat "            | 0;\n" (act-line) (plain-read) (early-check) (late-filter)) "220")
+      (vec "chrome" (cat (act-line) (plain-read) (early-check)) (cat (early-check) (act-line) (plain-read)) "240")
+      (vec "host" "for (long id : snapshotIds(ids)) {" (live-slots "ids") "224")
+      (vec "host" "for (long id : snapshotIds(nodes)) {" (live-slots "nodes") "225")
+      (vec "host" "tinting ? ids.contains(id) : ids.remove(id)" "tinting || ids.remove(id)" "241")
+      ;; Clearing after the callbacks, as before, erases a write one of them queued.
+      (vec "host" "rec.assetId);\n                }\n            }\n        } finally {"
+           (cat "rec.assetId);\n                }\n            }\n            if (!tinting) ids.clear();\n"
+                "        } finally {")
+           "243")
+      (vec "chrome" "\n                    && !superseded(owner, seq, host, theme, publish)" "" "242")
+      (vec "host" "if (rec.roleSeq != seq || themeSeq != tseq) visited = new IdentityHashMap<>();" "" "222")
+      (vec "host" "if (!kept || themeSeq != tseq) visited = new IdentityHashMap<>();" "" "223")
+      (vec "host" (reopen-check) "" "249")
+      ;; Consuming the id before the check drops the reopened batch's queued write.
+      (vec "host" (cat (reopen-check) (take-line) (skip-line))
+           (cat (take-line) (skip-line) (reopen-check)) "249")
+      (vec "host" "(applyBatchDepth > 0) break;" "(applyBatchDepth > 0 && ids == dirtyBackgroundNodes) break;" "250")
+      (vec "host" (asset-drain)
+           (cat "if (plan == 256) {\n            int open = applyBatchDepth;\n            applyBatchDepth = 0;\n"
+                "            flushNodes(pendingAssetNodes);\n"
+                "            applyBatchDepth = Math.max(open, applyBatchDepth);\n        }") "252")
+      (vec "host" "chromeDirty |= tinting && applyBatchDepth > 0;" "" "253")
+      ;; The publish bit reaches the recursion and both setter-side checks, and stays off for direct role styling.
+      (vec "chrome" " || publish && host.applyBatchDepth > 0" "" "31")
+      (vec "host" "seq, this, theme, true);" "seq, this, theme, false);" "31")
+      (vec "chrome" "next, owner, seq, host, theme, publish);" "next, owner, seq, host, theme, false);" "31")
+      (vec "chrome" "\n        if (superseded(owner, seq, host, theme, publish)) return;"
+           "\n        if (superseded(owner, seq, host, theme, false)) return;" "32")
+      (vec "chrome" "\n            if (superseded(owner, seq, host, theme, publish)) return;"
+           "\n            if (superseded(owner, seq, host, theme, false)) return;" "33")
+      (vec "chrome" "rec.roleSeq, host, host.themeSeq, false);" "rec.roleSeq, host, host.themeSeq, true);" "34")
+      (vec "host" (preflight) (cat (early-stamp) (preflight)) "210")
+      (vec "host" (clear-plan) (cat (early-stamp) (clear-plan)) "210")
+      (vec "host" (clear-plan) (cat (role-write) "\n        " (clear-plan)) "211")
+      (vec "host" (cat (role-write) "\n" (delist) (enter-restore) "        try {\n            " (clear-walk))
+           (cat (delist) (enter-restore) "        try {\n            " (clear-walk)
+                "\n            if (role != null && rec.roleSeq == seq) rec.a11yRole = role;")
+           "211")))
+
+  ;; One plain color getter read before the check and the other after it, as two separate reads.
+  (def- split-read ((early str) (late str)) -> str
+    (cat "        ColorStateList own = (act & 16) != 0 && (in & 48) == 0 ? ((TextView) c).getTextColors() : null;\n"
+         "        boolean early = own != null && " early ";\n" (early-check)
+         "        if (own != null) act ^= " late " ? 16 : 48;\n"))
+
+  ;; The restore walk's depth entry and exit, and the rollback up to its dirty mark.
+  (def- enter-restore () -> str "        tintRestoreDepth++;\n")
+  (def- leave-restore () -> str "        } finally {\n            tintRestoreDepth--;\n")
+  (def- rollback-head () -> str
+    (cat "        try {\n            " (clear-walk) "\n"
+         "        } catch (RuntimeException | Error e) {\n"
+         "            if (clear != 0 && rec.roleSeq == seq) {\n"
+         "                tintedChromeNodes.add(nodeId);\n                chromeDirty = true;\n"))
+
+  ;; Color getters read after the check, a throwing tint getter, and restore writes that reenter the tint.
+  (def- late-specs () -> (list (vec str))
+    (list
+      (vec "chrome" (cat (plain-line) (early-check)) (cat (early-check) (plain-line)) "37")
+      (vec "chrome" (cat (plain-line) (early-check))
+           (split-read "!own.isStateful()" "early && own.getDefaultColor() == fg") "36")
+      (vec "chrome" (cat (plain-line) (early-check))
+           (split-read "own.getDefaultColor() == fg" "!own.isStateful() && early") "35")
+      (vec "host" "        } finally {\n            chromeDirty"
+           "        } catch (Error e) {\n            throw e;\n        }\n        {\n            chromeDirty" "38")
+      (vec "host" (delist) "" "23")
+      (vec "host" "tintedChromeNodes.add(nodeId);\n                chromeDirty" "chromeDirty" "26")
+      ;; The relisted tab must also follow a theme its throwing callback committed, through nested rollbacks too.
+      (vec "host" (cat "TextMeasureCache.chromeApply(rec.state, oldId,"
+                       " isDarkSurface ? 1 : 0, density, new long[3]);")
+           "" "17")
+      (vec "host" "dirtyBackgroundNodes.add(nodeId);\n            }\n            throw e;"
+           "}\n            throw e;" "17")
+      ;; Gating on a theme change seen by this frame misses a re-theme before a nested write.
+      (vec "host" (rollback-head)
+           (cat "        long before = themeSeq;\n" (rollback-head)
+                "                if (themeSeq == before) throw e;\n")
+           "14")
+      (vec "host" "tintedChromeNodes.add(nodeId);\n                chromeDirty = true;" "tintedChromeNodes.add(nodeId);"
+           "12")
+      ;; The departing tab is delisted: without the depth its moved child would keep the M3 tint.
+      (vec "host" "tintedChromeNodes.isEmpty() && tintRestoreDepth == 0" "tintedChromeNodes.isEmpty()" "29")
+      (vec "host" (enter-restore) "" "30")
+      (vec "host" (leave-restore) "        } finally {\n" "30")
+      (vec "host" (leave-restore) "        }\n        {\n            tintRestoreDepth--;\n" "30")
+      (vec "host"
+           (cat "\n                    || !tintedChromeNodes.contains(id)"
+                " && AndroidViewTypes.isTintedChrome(r)) continue;")
+           ") continue;" "22")))
+
+  ;; Independent exact-exit witnesses for the asset grammar, event binding, keyboard and decoration transitions.
+  (def- qa-specs () -> (list (vec str))
+    (list
+      (vec "leaf" "((= kind 18) 10)" "((= kind 18) 0)" "201")
+      (vec "leaf" "(< seg 3) (return 0)" "(<= seg 3) (return 0)" "201")
+      (vec "host" "key.indexOf('/') >= 0 ||" "" "202")
+      (vec "host" "key.indexOf(':', icon ? 5 : 0) >= 0" "false" "202")
+      (vec "leaf" "(< seg 3) (return 0)" "(< seg 2) (return 0)" "3")
+      (vec "leaf" "(= seg 3) 1 0" "(>= seg 0) 1 0" "3")
+      (vec "leaf" "(< c 32) (= c 127)" "(< c 0) (= c 127)" "3")
+      (vec "leaf" "(= c 92) (= c 58)" "(= c 58)" "3")
+      (vec "leaf" "(= c 92) (= c 58)" "(= c 92)" "3")
+      (vec "host" "explicit ? assetId :" "false ? assetId :" "4")
+      (vec "host" "new long[]{handlerId, viewEpoch}" "new long[]{0, viewEpoch}" "5")
+      (vec "host" "liveViewEpoch != epoch ||" "" "204")
+      (vec "host" "cur.nativeBinding != binding ||" "" "206")
+      (vec "host" "cur.mountGen != capturedMountGen ||" "" "6")
+      (vec "host" "focused && st.pendingIme != null" "false" "8")
+      (vec "host" "attempts < 4" "attempts < 2" "207")
+      (vec "host" "attempts < 4" "attempts < 5" "208")
+      (vec "host" "if (child.getParent() == vg) hideIme(child);" "" "215")
+      (vec "host" "hideIme(rec.view);" "if (rec.textField != null) hideIme(rec.view);" "232")
+      (vec "host" "if (imeTarget == rec.textField) imeTarget = null;" "" "233")
+      (vec "host" "hideIme(mainLayer);" "" "217")
+      (vec "host" "st.pendingIme = null;\n                        super.onDetachedFromWindow();"
+           "super.onDetachedFromWindow();" "222")
+      (vec "host" "DIRTY_GROUP_CLIP, on);" "DIRTY_GROUP_CLIP, on && rec.scrollView == null);" "223")
+      (vec "host" "ime.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)" "true" "8")
+      (vec "host" "ime.hideSoftInputFromWindow(v.getWindowToken(), 0);" "v.clearFocus();" "10")
+      (vec "leaf" "(bit-and dirty 512) (bit-or" "0 (bit-or" "201")
+      (vec "host" "\n                AndroidViewChromeStyle.applyRoundedClip(rec, viewPool, true);" "" "12")
+      (vec "chrome" "v.setForeground(edge);" "v.invalidate();" "13")
+      (vec "chrome" "edge.setCornerRadius(rad);" "edge.setCornerRadius(0);" "14")
+      (vec "host" "AndroidViewChromeStyle.clearBorder(rec, viewPool);" "" "18")))
+
+  ;; Every backend mutant of this module.
+  (def decoration-specs () -> (list (vec str)) (append (qa-specs) (append (core-specs) (late-specs)))))
