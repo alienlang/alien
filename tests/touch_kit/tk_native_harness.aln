@@ -2,10 +2,21 @@
 (module tk_native_harness
   (import sh :as sh)
   (import str :as s)
-  (export host-target core-srcs build-nsv-leaf build-touch-leaves compile-and-run-driver run-ios-flat-json-driver)
+  (import tk_parser_obj :as parser)
+  (export find-clang compile-and-run-driver run-ios-flat-json-driver)
+
+  ;; Honor an explicit compiler path, including an empty override, without falling back.
+  (def find-clang () -> (? str) (!fs-ro !exec)
+    (if-some (override (sh/getenv "CLANG"))
+      (if (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "[ -f \"$1\" ] && [ -x \"$1\" ]" "_" override) "") 0) 0)
+        (if (s/contains override "/") override (cat "./" override))
+        (error (cat "[FAIL] CLANG='" override "': expected an executable file")))
+      (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                                 "p=$(command -v clang) && [ -f \"$p\" ] && [ -x \"$p\" ] && printf '%s' \"$p\"") "")))
+        (if (fx= (at r 0) 0) (at r 1) (sh/sys-which "clang")))))
 
   ;; Resolve host --target triple for native Alien --out-obj compiles.
-  (def host-target () -> str !exec
+  (def- host-target () -> str !exec
     (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
           (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
       (cond
@@ -14,30 +25,30 @@
         (t "x86-64-linux"))))
 
   ;; Explicit freestanding C11 core sources linked by the touch_kit Pure-Alien drivers.
-  (def core-srcs () -> (list str)
+  (def- core-srcs () -> (list str)
     (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
           "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
   ;; Compile one Typed Alien-S hidden leaf object, failing fast on nonzero exit status.
-  (def- build-leaf ((tgt str) (opt str) (src str) (out-obj str) (hdr (? str))) -> str (!io !exec)
-    (let* ((base (list "build/alien" "--alien-s" "--hidden" "--target" tgt opt "--verify-ir" "--file" src "--out-obj" out-obj))
-           (r (sh/exec-cmd (if (null hdr) base (append base (list "--emit-header" hdr))) "")))
+  (def- build-leaf ((tgt str) (opt str) (src str) (out-obj str) (header str)) -> str (!io !exec)
+    (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt opt "--verify-ir" "--file" src "--out-obj" out-obj)
+                                (if (equal header "") nil (list "--emit-header" header))) "")))
       (if (not (fx= (at r 0) 0)) (error (cat "leaf build failed (" src "): " (at r 2))) out-obj)))
 
-  ;; Compile ext/touch/core/am_native_service.als into dir and return its object path.
-  (def build-nsv-leaf ((dir str)) -> str (!io !exec)
-    (build-leaf (host-target) "-O2" "ext/touch/core/am_native_service.als"
-      (cat dir "/am_native_service.o") (cat dir "/am_native_service.h")))
+  ;; Emit the production native-service object and header together for the C11 agreement check.
+  (def- build-nsv-leaf ((dir str)) -> str (!io !exec)
+    (build-leaf (host-target) "-O2" "ext/touch/core/am_native_service.als" (cat dir "/am_native_service.o")
+                (cat dir "/am_native_service.h")))
 
   ;; Compile each (opt src obj-name) Typed Alien-S leaf spec into dir.
   (def- build-leaves-loop ((tgt str) (dir str) (specs (list (vec str)))) -> (list str) (!io !exec)
     (if (null specs) nil
       (let ((sp (car specs)))
-        (cons (build-leaf tgt (at sp 0) (at sp 1) (cat dir "/" (at sp 2)) nil)
+        (cons (build-leaf tgt (at sp 0) (at sp 1) (cat dir "/" (at sp 2)) "")
               (build-leaves-loop tgt dir (cdr specs))))))
 
   ;; Compile all 8 core/layout/reconcile/reload/vm/codec leaves plus am_native_service into dir.
-  (def build-touch-leaves ((dir str)) -> (list str) (!io !exec)
+  (def- build-touch-leaves ((dir str)) -> (list str) (!io !exec)
     (let ((tgt (host-target)))
       (append
         (build-leaves-loop tgt dir
@@ -52,62 +63,35 @@
         (list (build-nsv-leaf dir)))))
 
   ;; Compile tests/touch_kit/tk_native_driver.aln, link with core + leaves + touch_test_abi.c, and run args.
-  (def compile-and-run-driver ((clang str) (dir str) (run-args (list str))) -> (vec any) (!io !fs !exec)
+  (def compile-and-run-driver ((clang str) (dir str) (run-args (list str))) -> (vec any) (!io !exec)
     (let* ((leaves (build-touch-leaves dir))
            (obj (cat dir "/tk_native_driver.o"))
-           (shim (cat dir "/tk_native_shim.c"))
-           (_w (write-file shim (ios-flat-shim-src)))
+           (parser (parser/build clang dir (cat dir "/am_native_service.h")))
            (bin (cat dir "/tk_native_driver"))
            (ar (sh/exec-cmd (list "build/alien" "--target" (host-target) "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                                   "--strict-types" "--caps" "ffi,io,fs-ro" "-O2"
                                   "--file" "tests/touch_kit/tk_native_driver.aln" "--out-obj" obj) "")))
       (if (not (fx= (at ar 0) 0))
         (vec 1 "" (cat "alien compile tk_native_driver.aln failed:\n" (at ar 2)))
-        (let ((cc (sh/exec-cmd (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" (cat "-I" dir)
-                                             "-Iext/touch/core" "-Iext/touch/ios" "-Iext/touch_kit/ios"
-                                             shim obj "tests/touch/touch_test_abi.c")
+        (let ((cc (sh/exec-cmd (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
+                                             parser obj "tests/touch/touch_test_abi.c")
                                        (append (core-srcs) (append leaves (list "-o" bin)))) "")))
           (if (not (fx= (at cc 0) 0))
             (vec 1 "" (cat "clang link failed:\n" (at cc 2)))
             (sh/exec-cmd (cons bin run-args) ""))))))
 
-  ;; Minimal ABI trampoline exposing AMTouchKitAdapter.h static-inline parsers to the Pure-Alien driver.
-  (def- ios-flat-shim-src () -> str
-    (cat "#include <stddef.h>\n#include \"AMTouchKitAdapter.h\"\n#include \"am_native_service.h\"\n"
-         "_Static_assert(sizeof(AmTkFlatJson) == 8272 && offsetof(AmTkFlatJson, vals) == 0 && sizeof(((AmTkFlatJson *)0)->vals[0]) == 2057 && offsetof(AmTkFlatJson, lens) == 8232 && offsetof(AmTkFlatJson, mask) == 8264, \"AmTkFlatJson\");\n"
-         "_Static_assert(sizeof(AmNativeServiceArgs) == 10016, \"AmNativeServiceArgs\");\n"
-         "_Static_assert(offsetof(AmTNode, extra_off) == 24 && offsetof(AmTNode, prop_count) == 28 && offsetof(AmTNode, field_id) == 36 && offsetof(AmTNode, total_items) == 68, \"AmTNode\");\n"
-         "_Static_assert(offsetof(AmTProp, prop_id) == 0 && offsetof(AmTProp, is_str) == 2 && offsetof(AmTProp, str_off) == 8 && offsetof(AmTProp, str_len) == 12, \"AmTProp\");\n"
-         "_Static_assert(sizeof(AmPatchEnvelope) == 72 && sizeof(AmMeasureEnvelope) == 32 && offsetof(AmMeasureEnvelope, measure_env_gen) == 8 && offsetof(AmMeasureEnvelope, round) == 12 && offsetof(AmMeasureEnvelope, ammq_len) == 24, \"Touch envelopes\");\n"
-         "_Static_assert(sizeof(AmEvRec) == 64 && offsetof(AmEvRec, aux_seq) == 52 && offsetof(AmEvRec, str) == 56 && sizeof(AmSlabConfig) == 68, \"Touch inputs\");\n"
-         "_Static_assert(AM_AMEV_HDR_SIZE == 20 && AM_AMEV_REC_HDR_SIZE == 44 && AM_AMMR_HDR_SIZE == 24, \"Touch wire sizes\");\n"
-         "_Static_assert(AM_OK == 0 && AM_ERR_CAP_DENIED == -23 && AM_ERR_DISPATCH_FAILED == -26, \"Touch status codes\");\n"
-         "_Static_assert(AM_PROFILE_UI_V1 == 2 && (AM_CAP_TIMER | AM_CAP_HAPTIC | AM_CAP_NATIVE) == 37, \"Touch profile/caps\");\n"
-         "_Static_assert(AM_EV_VIEWPORT == 1 && AM_EV_TAP == 2, \"Touch events\");\n"
-         "_Static_assert(AM_VIEW_BOX == 0 && AM_VIEW_VSTACK == 1 && AM_VIEW_BUTTON == 5 && AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_IMAGE == 7 && AM_VIEW_LAZY_LIST == 9 && AM_VIEW_NATIVE == 12, \"Touch view kinds\");\n"
-         "_Static_assert(AM_PROP_TEXT == 100 && AM_PROP_PLACEHOLDER == 101 && AM_PROP_ASSET_ID == 102 && AM_PROP_A11Y_ROLE == 104 && AM_PROP_NATIVE_KIND == 108 && AM_PROP_NATIVE_CONFIG == 109, \"Touch props\");\n"
-         "typedef int (*t_tk_re_fn)(AmApp *, const uint8_t **, uint32_t *);\n"
-         "_Static_assert(_Generic(&am_app_read_effects, t_tk_re_fn: 1, default: 0), \"am_app_read_effects sig\");\n"
-         "int t_tk_flat(const uint8_t *s, size_t n, const char *const *k, size_t nk, AmTkFlatJson *o) { return am_tk_parse_flat_json(s, (int64_t)n, k, nk, o); }\n"
-         "int t_tk_vault(const uint8_t *s, size_t n, AmTkFlatJson *o, int *op) { return am_tk_parse_vault_req(s, n, o, op); }\n"
-         "int t_tk_notify(const uint8_t *s, size_t n, AmTkFlatJson *o, int *d) { return am_tk_parse_notify_req(s, n, o, d); }\n"
-         "int t_tk_nsv(const char *id, const uint8_t *s, size_t n, AmNativeServiceArgs *o) { return am_validate_native_service_json(id, s, n, o); }\n"))
-
-  ;; Compile and run the Pure-Alien AMTouchKitAdapter.h flat-JSON/vault/notify driver via a 5-line shim.
-  (def run-ios-flat-json-driver ((cc str) (dir str)) -> (vec any) (!io !fs !exec)
+  ;; Compile and run the Alien flat-JSON/vault/notify cases against the production iOS parsers.
+  (def run-ios-flat-json-driver ((cc str) (dir str)) -> (vec any) (!io !exec)
     (let* ((nsv-o (build-nsv-leaf dir))
            (obj (cat dir "/tk_ios_flat_json_driver.o"))
-           (shim (cat dir "/tk_ios_shim.c"))
+           (parser (parser/build cc dir (cat dir "/am_native_service.h")))
            (bin (cat dir "/tk_ios_flat_json_driver"))
-           (_w (write-file shim (ios-flat-shim-src)))
            (ar (sh/exec-cmd (list "build/alien" "--target" (host-target) "--lib-dir" "lib" "--strict-types"
                                   "--caps" "ffi,io" "-O2" "--file" "tests/touch_kit/tk_ios_flat_json_driver.aln"
                                   "--out-obj" obj) "")))
       (if (not (fx= (at ar 0) 0))
         (vec 1 "" (cat "alien compile tk_ios_flat_json_driver.aln failed:\n" (at ar 2)))
-        (let ((cr (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" (cat "-I" dir)
-                                     "-Iext/touch_kit/ios" "-Iext/touch/ios" "-Iext/touch/core"
-                                     shim obj nsv-o "-o" bin) "")))
+        (let ((cr (sh/exec-cmd (list cc "-Wall" "-Wextra" "-Werror" parser obj nsv-o "-o" bin) "")))
           (if (not (fx= (at cr 0) 0))
-            (vec 1 "" (cat "shim link failed:\n" (at cr 2)))
+            (vec 1 "" (cat "iOS parser link failed:\n" (at cr 2)))
             (sh/exec-cmd (list bin) "")))))))

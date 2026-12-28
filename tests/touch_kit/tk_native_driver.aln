@@ -4,7 +4,7 @@
 
 (import touch_ffi_core :as fc)
 
-(extern-c c-nsv-validate "t_tk_nsv" ((id c-ptr) (s c-ptr) (sl u64) (out c-ptr)) -> i32)
+(extern-c c-nsv-validate "am_validate_native_service_json" ((id c-ptr) (s c-ptr) (sl u64) (out c-ptr)) -> i32)
 (extern-c c-https-url-valid "am_https_url_valid" ((s c-ptr) (n i64)) -> i64)
 (extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
 

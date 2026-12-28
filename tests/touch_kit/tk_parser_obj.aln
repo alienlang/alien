@@ -1,0 +1,187 @@
+;;; Build the existing C11 iOS parser for the Alien FFI cases without a generated C translation unit.
+(module tk_parser_obj
+  (import sh :as sh)
+  (import str :as s)
+  (export build check-metadata)
+
+  ;; Compiler failures must never be reported as optional-tool skips.
+  (def- run! ((argv (list str)) (input str) (label str)) -> str !exec
+    (let ((r (sh/exec-cmd argv input)))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat label ":\n" (at r 2))))))
+
+  ;; Ignore delimiters inside quoted strings or nested metadata values, including escaped quotes.
+  (def- field-end ((node str) (i i64) (depth i64) (quoted bool) (escaped bool)) -> i64
+    (if (fx>= i (len node)) i
+      (let ((b (byte node i)))
+        (cond
+          (quoted (field-end node (fx+ i 1) depth (if escaped t (not (fx= b 34)))
+                             (and (not escaped) (fx= b 92))))
+          ((fx= b 34) (field-end node (fx+ i 1) depth t nil))
+          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (field-end node (fx+ i 1) (fx+ depth 1) nil nil))
+          ((or (fx= b 41) (fx= b 93) (fx= b 125))
+           (if (fx= depth 0) i (field-end node (fx+ i 1) (fx- depth 1) nil nil)))
+          ((and (fx= b 44) (fx= depth 0)) i)
+          (t (field-end node (fx+ i 1) depth nil nil))))))
+
+  ;; Fetch a field's complete value from a single LLVM debug metadata node.
+  (def- field ((node str) (key str)) -> str
+    (let ((i (s/index-of node (cat key ": "))))
+      (if (fx< i 0) ""
+        (let ((start (fx+ i (fx+ (len key) 2))))
+          (s/trim (sub node start (field-end node start 0 nil nil)))))))
+
+  ;; Decimal C integer suffixes do not change a numeric macro's value.
+  (def- suffix-start ((value str) (end i64)) -> i64
+    (if (fx= end 0) end
+      (let ((b (byte value (fx- end 1))))
+        (if (or (fx= b 85) (fx= b 117) (fx= b 76) (fx= b 108))
+          (suffix-start value (fx- end 1)) end))))
+
+  ;; DIMacro values are quoted; reject non-integer spellings rather than accepting a numeric prefix.
+  (def- macro-int ((value str)) -> any
+    (let ((n (len value)))
+      (if (and (fx>= n 2) (fx= (byte value 0) 34) (fx= (byte value (fx- n 1)) 34))
+        (let ((text (sub value 1 (fx- n 1))))
+          (s/parse-int-strict (sub text 0 (suffix-start text (len text))))) nil)))
+
+  ;; Pure regressions run in the constants suite even when Clang is absent.
+  (def check-metadata () -> bool
+    (and (equal (macro-int "\"20U\"") 20) (equal (macro-int "\"20\"") 20)
+         (not (equal (macro-int "\"21U\"") 20)) (equal (macro-int "\"-26LL\"") -26)
+         (not (integerp (macro-int "\"20U+1\"")))
+         (equal (field "!DIMacro(name: \"M\", value: \"(10U+10U)\")" "value") "\"(10U+10U)\"")
+         (equal (field "!DI(name: \"x, ) \\\" y\", value: 20)" "name") "\"x, ) \\\" y\"")
+         (equal (field "!DI(value: (10, (20)), name: \"M\")" "value") "(10, (20))")
+         (equal (field "!DI(value: !{1, [2, 3]}, name: \"M\")" "value") "!{1, [2, 3]}")
+         (equal (field "!DI(name: \"M\")" "missing") "")))
+
+  ;; Index debug nodes by ID and named facts by their tag and name.
+  (def- index-debug ((lines (list str)) (out (map str str))) -> (map str str)
+    (if (null lines) out
+      (let* ((line (car lines)) (sep (if (s/starts-with line "!") (s/index-of line " = ") -1)))
+        (if (fx< sep 1) (index-debug (cdr lines) out)
+          (let* ((id (sub line 0 sep)) (node (sub line (fx+ sep 3) (len line)))
+                 (by-id (put out id node)) (name (field node "name"))
+                 (key (cond ((equal (field node "tag") "DW_TAG_typedef") (cat "type " name))
+                            ((s/starts-with node "!DIEnumerator(") (cat "enum " name))
+                            ((s/starts-with node "!DIMacro(") (cat "macro " name))
+                            (t ""))))
+            (index-debug (cdr lines) (if (equal key "") by-id (put by-id key node))))))))
+
+  ;; Report ABI drift before any Alien driver uses its raw C layouts.
+  (def- pin ((label str) (got str) (want str)) -> bool
+    (if (equal got want) t (error (cat "TouchKit C11 ABI: " label ": expected " want ", got " got))))
+
+  ;; A structure typedef resolves to a record with ordered member metadata.
+  (def- member-node ((facts (map str str)) (record str) (name str)) -> str
+    (let* ((members (get-or facts (field record "elements") ""))
+           (ids (if (s/starts-with members "!{") (s/split-str (sub members 2 (fx- (len members) 1)) ", ") nil)))
+      (find-member facts ids name)))
+
+  ;; Restrict each member lookup to the owning record's list.
+  (def- find-member ((facts (map str str)) (ids (list str)) (name str)) -> str
+    (if (null ids) (error (cat "TouchKit C11 ABI: missing field " name))
+      (let ((node (get-or facts (car ids) "")))
+        (if (equal (field node "name") (cat "\"" name "\"")) node (find-member facts (cdr ids) name)))))
+
+  ;; Check each field against the offset reported by the compiler, in bits.
+  (def- check-members ((facts (map str str)) (record str) (name str) (members (list (pair str i64)))) -> bool
+    (if (null members) t
+      (let* ((m (car members)) (off (field (member-node facts record (car m)) "offset")))
+        (pin (cat name "." (car m)) (if (equal off "") "0" off) (str (fx* (cdr m) 8)))
+        (check-members facts record name (cdr members)))))
+
+  ;; Follow typedefs to the concrete debug type that owns the bit size.
+  (def- underlying ((facts (map str str)) (id str)) -> str
+    (let ((node (get-or facts id "")))
+      (if (equal (field node "tag") "DW_TAG_typedef") (underlying facts (field node "baseType")) node)))
+
+  ;; DWARF reports sizes and offsets in bits and omits zero offsets.
+  (def- check-layout ((facts (map str str)) (name str) (size i64) (members (list (pair str i64)))) -> bool
+    (let* ((alias (get-or facts (cat "type \"" name "\"") ""))
+           (record (get-or facts (field alias "baseType") "")))
+      (if (fx> size 0) (pin name (field record "size") (str (fx* size 8))) t)
+      (check-members facts record name members)
+      (if (equal name "AmTkFlatJson")
+        (let* ((vals (member-node facts record "vals")) (arr (get-or facts (field vals "baseType") ""))
+               (dims (get-or facts (field arr "elements") ""))
+               (ids (if (s/starts-with dims "!{") (s/split-str (sub dims 2 (fx- (len dims) 1)) ", ") nil)))
+          (pin "AmTkFlatJson.vals dimensions" (str (len ids)) "2")
+          (pin "AmTkFlatJson.vals outer count" (field (get-or facts (car ids) "") "count") "4")
+          (pin "AmTkFlatJson.vals[0] count" (field (get-or facts (cadr ids) "") "count") "2057")
+          (pin "AmTkFlatJson.vals element bits" (field (underlying facts (field arr "baseType")) "size") "8"))
+        t)))
+
+  ;; Pin evaluated enum constants and integer macro values, independent of U/L suffixes.
+  (def- check-constants ((facts (map str str)) (kind str) (xs (list (pair str str)))) -> bool
+    (if (null xs) t
+      (let* ((p (car xs)) (meta (get-or facts (cat kind " \"" (car p) "\"") "")))
+        (let* ((value (field meta "value")) (got (if (equal kind "macro") (macro-int value) (s/parse-int-strict value))))
+          (pin (car p) (if (integerp got) (str got) value) (cdr p)))
+        (check-constants facts kind (cdr xs)))))
+
+  ;; AST types preserve signedness and pointee widths that the raw FFI cannot check.
+  (def- check-prototypes ((cc str) (header str) (xs (list (pair str str)))) -> bool !exec
+    (if (null xs) t
+      (let* ((p (car xs))
+             (ast (run! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c"
+                              "-fsyntax-only" "-Xclang" "-ast-dump" "-Xclang" (cat "-ast-dump-filter=" (car p)) header)
+                        "" (cat "TouchKit C11 prototype " (car p)))))
+        (if (s/contains ast (cat " " (car p) " '" (cdr p) "'")) t
+          (error (cat "TouchKit C11 ABI: " (car p) " prototype changed; expected " (cdr p))))
+        (check-prototypes cc header (cdr xs)))))
+
+  ;; Retain the old C shim's ABI, wire constant, and prototype pins in Alien.
+  (def- check-abi ((cc str) (header str) (lines (list str))) -> bool !exec
+    (let ((facts (index-debug lines (map))))
+      (check-layout facts "AmTkFlatJson" 8272 '(("vals" . 0) ("lens" . 8232) ("mask" . 8264)))
+      (check-layout facts "AmNativeServiceArgs" 10016 nil)
+      (check-layout facts "AmTNode" 0 '(("extra_off" . 24) ("prop_count" . 28) ("field_id" . 36) ("total_items" . 68)))
+      (check-layout facts "AmTProp" 0 '(("prop_id" . 0) ("is_str" . 2) ("str_off" . 8) ("str_len" . 12)))
+      (check-layout facts "AmPatchEnvelope" 72 nil)
+      (check-layout facts "AmMeasureEnvelope" 32 '(("measure_env_gen" . 8) ("round" . 12) ("ammq_len" . 24)))
+      (check-layout facts "AmEvRec" 64 '(("aux_seq" . 52) ("str" . 56)))
+      (check-layout facts "AmSlabConfig" 68 nil)
+      (check-constants facts "macro"
+        '(("AM_AMEV_HDR_SIZE" . "20") ("AM_AMEV_REC_HDR_SIZE" . "44") ("AM_AMMR_HDR_SIZE" . "24")
+          ("AM_CAP_TIMER" . "1") ("AM_CAP_HAPTIC" . "4") ("AM_CAP_NATIVE" . "32")))
+      (check-constants facts "enum"
+        '(("AM_OK" . "0") ("AM_ERR_CAP_DENIED" . "-23") ("AM_ERR_DISPATCH_FAILED" . "-26") ("AM_PROFILE_UI_V1" . "2")
+          ("AM_EV_VIEWPORT" . "1") ("AM_EV_TAP" . "2") ("AM_VIEW_BOX" . "0") ("AM_VIEW_VSTACK" . "1") ("AM_VIEW_BUTTON" . "5")
+          ("AM_VIEW_TEXT_FIELD" . "6") ("AM_VIEW_IMAGE" . "7") ("AM_VIEW_LAZY_LIST" . "9") ("AM_VIEW_NATIVE" . "12")
+          ("AM_PROP_TEXT" . "100") ("AM_PROP_PLACEHOLDER" . "101") ("AM_PROP_ASSET_ID" . "102") ("AM_PROP_A11Y_ROLE" . "104")
+          ("AM_PROP_NATIVE_KIND" . "108") ("AM_PROP_NATIVE_CONFIG" . "109")))
+      (check-prototypes cc header
+        '(("am_app_read_effects" . "int (AmApp *, const uint8_t **, uint32_t *)")
+          ("am_tk_parse_flat_json" . "int (const uint8_t *, int64_t, const char *const *, size_t, AmTkFlatJson *)")
+          ("am_tk_parse_vault_req" . "int (const uint8_t *, size_t, AmTkFlatJson *, int *)")
+          ("am_tk_parse_notify_req" . "int (const uint8_t *, size_t, AmTkFlatJson *, int *)")
+          ("am_validate_native_service_json" . "int (const char *, const uint8_t *, size_t, AmNativeServiceArgs *)")))))
+
+  ;; Publish just one named parser that Clang emitted from the header as an internal function.
+  (def- expose ((ir str) (name str)) -> str
+    (let* ((head (cat "\ndefine internal i32 @" name "(")) (i (s/index-of ir head)))
+      (if (fx< i 0) (error (cat "TouchKit C11 parser missing from Clang output: " name))
+        (cat (sub ir 0 i) "\ndefine i32 @" name "(" (sub ir (fx+ i (len head)) (len ir))))))
+
+  ;; Expose only the named entries used by the Alien drivers.
+  (def- expose-all ((ir str) (names (list str))) -> str
+    (if (null names) ir (expose-all (expose ir (car names)) (cdr names))))
+
+  ;; Emit the static parser definitions from the shipped header, then give only the four FFI entries external linkage.
+  ;; Clang's final optimization drops the remaining unreferenced internal functions.
+  (def build ((cc str) (dir str) (nsv-header str)) -> str !exec
+    ;; Including both headers makes Clang reject drift in every emitted native-service declaration.
+    (run! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c"
+                "-include" nsv-header "-fsyntax-only" "ext/touch/ios/am_ios_leaf_s.h")
+          "" "TouchKit native-service header agreement")
+    (let* ((header "ext/touch_kit/ios/AMTouchKitAdapter.h") (obj (cat dir "/tk_parser.o"))
+           (ir (run! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c" "-Dinline="
+                           "-O2" "-g" "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-fdebug-macro"
+                           "-Xclang" "-femit-all-decls" "-Xclang" "-disable-llvm-passes" "-S" "-emit-llvm" header "-o" "-")
+                     "" "TouchKit C11 parser frontend")))
+      (check-abi cc header (s/split-lines ir))
+      (run! (list cc "-x" "ir" "-O2" "-c" "-" "-o" obj)
+        (expose-all ir '("am_tk_parse_flat_json" "am_tk_parse_vault_req" "am_tk_parse_notify_req" "am_validate_native_service_json"))
+        "TouchKit C11 parser object")
+      obj)))
