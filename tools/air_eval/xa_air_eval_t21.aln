@@ -470,9 +470,47 @@
       (xaire-st-check "65f.usat_i8x8_type_trap" m-bad-w "main" nil 500 nil 'trap "type")
       (xaire-st-check "65g.usat_f32x4_type_trap" m-bad-f "main" nil 500 nil 'trap "type"))))
 
+;; Regression tests for the numeric-only `(f64 x)` cold paths H2L emits once it has proved `x` isn't a string.
+;; `rt_f64_from_i64_u` (unboxed) and `rt_b_f64_i64` (boxed) both round a BigInt the way the native routines
+;; do, so 2^64-1 lands on 2^64, and both refuse a string rather than parsing it the way `rt_b_f64` would.
+(def- xaire-tests-20d-f64-num ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let ((m-ok "(air-module m_f64num
+                 (data bi_0 bigint 18446744073709551615)
+                 (func main () -> (val)
+                   (block entry ()
+                     (= (b0 val) (h.const (data bi_0)) (facts (kind bigint)))
+                     (= (u f64) (call.rt (sym rt_f64_from_i64_u) b0))
+                     (= (ub val) (call.rt (sym rt_f64_box) u))
+                     (= (boxed val) (call.rt (sym rt_b_f64_i64) b0))
+                     (= (cm3 val) (h.const -3))
+                     (= (uf f64) (call.rt (sym rt_f64_from_i64_u) cm3))
+                     (= (ufb val) (call.rt (sym rt_f64_box) uf))
+                     (= (f15 val) (h.const (f 1.5)))
+                     (= (again val) (call.rt (sym rt_b_f64_i64) f15))
+                     (= (r val) (call.rt (sym rt_b_vec) ub boxed ufb again))
+                     (ret r))))")
+        (m-bad-u "(air-module m_f64num_bu
+                    (func main () -> (f64)
+                      (block entry ()
+                        (= (s val) (h.const (str \"1.5\")))
+                        (= (r f64) (call.rt (sym rt_f64_from_i64_u) s))
+                        (ret r))))")
+        (m-bad-b "(air-module m_f64num_bb
+                    (func main () -> (val)
+                      (block entry ()
+                        (= (s val) (h.const (str \"1.5\")))
+                        (= (r val) (call.rt (sym rt_b_f64_i64) s))
+                        (ret r))))"))
+    (->> acc
+      (xaire-st-check "65h.f64_num_bigint_fixnum_f64" m-ok "main" nil 500 nil 'done
+        "#(1.8446744073709552e+19 1.8446744073709552e+19 -3.0 1.5)")
+      (xaire-st-check "65i.f64_from_i64_u_string_trap" m-bad-u "main" nil 500 nil 'trap "type")
+      (xaire-st-check "65j.b_f64_i64_string_trap" m-bad-b "main" nil 500 nil 'trap "type"))))
+
 ;; Runs the Wave-T21 Pillar C AIR-eval self-test group (part 20).
 (def xaire-tests-20-t21 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
   (->> acc
     (xaire-tests-20a-values)
     (xaire-tests-20b-signed64-and-errors)
-    (xaire-tests-20c-usat)))
+    (xaire-tests-20c-usat)
+    (xaire-tests-20d-f64-num)))

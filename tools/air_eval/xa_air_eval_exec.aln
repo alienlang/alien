@@ -339,6 +339,22 @@
              (xaire-trap "type" "rt_b_string_to_symbol expects string")))))
       (else (xaire-call-rt-conv rname vals st)))))
 
+;; Interpret the numeric-only `(f64 x)` cold paths H2L emits when it has proved `x` cannot be a string.
+;; `rt_f64_from_i64_u` answers an unboxed f64 and `rt_b_f64_i64` a boxed one, and neither parses strings:
+;; both convert fixnums and BigInts, pass f64 values through, and trap with a type error on anything else.
+;; The boxed entry returns its argument unchanged for an f64, matching the native routine, which keeps
+;; `eq` true on an existing box instead of allocating a second one.
+(def- xaire-call-rt-f64-num ((rname str) (vals xaae-any-list) (st xaae-state)) !try
+  (xaire-with-rt-ctx
+    (xaire-req-arity 1 rname vals
+      (xaire-ok* ((fv (xaire-rt-unbox-f64 (nth 0 vals) dgen mem))
+                  (dv (xaire-deref-mem (nth 0 vals) dgen mem)))
+        (values t
+          (list (cond
+                  ((equal rname "rt_f64_from_i64_u") (xaire-mk-f64 fv))
+                  ((f64p dv) (nth 0 vals))
+                  (t (xaire-wrap-arena fv astk)))))))))
+
 ;; Runtime routines for symbol/int/f64 conversions, list `nth`/`reverse`, string append and map
 ;; construction/length, falling through to `xaire-call-rt-map`.
 (def- xaire-call-rt-conv ((rname str) (vals xaae-any-list) (st xaae-state)) !try
@@ -372,6 +388,8 @@
              ((f64p dv) (values t (list (xaire-wrap-arena dv astk))))
              ((or (numberp dv) (stringp dv)) (values t (list (xaire-wrap-arena (f64 dv) astk))))
              (t (xaire-trap "type" "rt_b_f64 expects number or string"))))))
+      (("rt_b_f64_i64" "rt_f64_from_i64_u")
+       (xaire-call-rt-f64-num rname vals st))
       ("rt_b_f64_to_int"
        (xaire-req-arity 1 "rt_b_f64_to_int" vals
          (xaire-ok* ((fv (xaire-rt-unbox-f64 (nth 0 vals) dgen mem)))

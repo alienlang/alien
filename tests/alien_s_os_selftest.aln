@@ -1709,8 +1709,14 @@
     '((struct-layout S (a u64)) (struct-layout S (b u64))) "duplicate struct-layout")
   (xa-os-s-assert-reject "dup-field"
     '((struct-layout S (a u64) (a u32))) "duplicate struct field")
+  ;; `f32` and `f64` are documented plain-data field types (docs/alien-s.md), alongside the integer,
+  ;; target-width and nested-struct types, so they must expand. The negatives below use a heap type and
+  ;; a non-symbol instead, which are the cases the layout parser still has to refuse.
+  (xa-air-rt-s-expand-mod '((struct-layout S (a f64) (b f32)) (def f () -> i64 (return (sizeof S)))))
   (xa-os-s-assert-reject "bad-field-ty"
-    '((struct-layout S (a f64))) "field type must be")
+    '((struct-layout S (a str))) "unknown struct-layout field type")
+  (xa-os-s-assert-reject "invalid-field-ty"
+    '((struct-layout S (a 42))) "invalid struct-layout field type")
   (xa-os-s-assert-reject "eager-if-literal-range"
     '((def f ((x i64)) -> i64 (return (if (< x 0) 9223372036854775808 0)))) "i64 literal out of range")
   (xa-os-s-assert-reject "eager-return-literal-range"
