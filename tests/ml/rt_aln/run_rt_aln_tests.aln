@@ -1,12 +1,14 @@
 #!/usr/bin/env alien-run
+;;; Runner: alien-run
 ;;; tests/ml/rt_aln/run_rt_aln_tests.aln -- Builds and runs every p1_*_test.aln of the pure Alien ML runtime
 ;;; (ext/ml/rt_aln). The tests call dlopen and take C callbacks, so each is linked as a native executable. No GPU needed.
 ;;; Usage, from the repository root:
 ;;;   build/alien-run --lib-dir lib tests/ml/rt_aln/run_rt_aln_tests.aln [--jobs 1..16] [--mode all|o1|o2|o1gc] [NAME...]
 ;;; NAME picks tests, such as p1_ffi_dl_test. ALIEN_ML_FAST=1 leaves -O1 out of all. A test passes when it exits with 0,
-;;; prints no failure line, and its last line is its own pass banner: for p1_x_test either "[PASS] p1_x: ... 0 failed", or
-;;; a first word P1_X or P1_X_TEST followed by _PASSED, _PASS or _OK. One more program, all_pr1a_modules, imports every module of
-;;; ext/ml/rt_aln, because modules that work alone can still clash in one program. A test that declares a whole-suite skip counts as one.
+;;; prints no failure line and ends with its own pass banner. Unless a test has a fixed marker, p1_x_test must end with
+;;; "[PASS] p1_x: ... 0 failed" or a line starting with P1_X or P1_X_TEST followed by _PASSED, _PASS or _OK.
+;;; The all_modules program imports the core and FFI modules together. The bridge links its own shared library and storage
+;;; object in p1_bridge_so_test. A test that declares a whole-suite skip counts as one.
 
 (import sh :as sh)
 (import str :as s)
@@ -15,10 +17,17 @@
 ;; Options: jobs, modes, test names (nil for every test), and an error message or "".
 (struct Opts (jobs i64) (modes (list str)) (names (list str)) (err str))
 
+;; A run distinguishes failures, whole-suite skips, and skipped checks within passing tests.
+(struct Tally (failed i64) (suites i64) (checks i64))
+
 ;; One executable: its label, test name, mode and path.
 (struct Exe (label str) (name str) (mode str) (path str))
 
+;; The folder containing the auto-discovered tests and their fixtures.
 (def- test-dir () -> str "tests/ml/rt_aln")
+
+;; Path to the Alien-built by-value NCCL test fixture.
+(def- rank-dso ((tmp str)) -> str (sh/path-join tmp "p1_ffi_nccl_rank_mock.so"))
 
 ;; Modes behind a --mode value, or nil when it is unknown.
 (def- modes-of ((mode str)) -> (list str) (!io !exec)
@@ -52,7 +61,7 @@
 (def- pick-tests ((files (list str)) (acc (list str))) -> (list str)
   (cond
     ((null files) (s/sort-strings acc))
-    ((and (or (s/starts-with (car files) "p1_core_") (s/starts-with (car files) "p1_ffi_")) (s/ends-with (car files) "_test.aln"))
+    ((and (or (s/starts-with (car files) "p1_bridge_") (s/starts-with (car files) "p1_core_") (s/starts-with (car files) "p1_ffi_")) (s/ends-with (car files) "_test.aln"))
      (pick-tests (cdr files) (cons (sub (car files) 0 (fx- (len (car files)) 4)) acc)))
     (t (pick-tests (cdr files) acc))))
 
@@ -60,9 +69,9 @@
 (def- unknown-name ((names (list str)) (all (list str))) -> str
   (cond ((null names) "") ((null (member (car names) all)) (car names)) (t (unknown-name (cdr names) all))))
 
-;; Source file of a test. all_pr1a_modules is generated.
+;; Source file of a test. all_modules is generated.
 (def- source-of ((name str) (tmp str)) -> str
-  (if (equal name "all_pr1a_modules") (sh/path-join tmp "all_pr1a_modules.aln") (cat (test-dir) "/" name ".aln")))
+  (if (equal name "all_modules") (sh/path-join tmp "all_modules.aln") (cat (test-dir) "/" name ".aln")))
 
 ;; Every test in every mode.
 (def- exes-of ((names (list str)) (modes (list str)) (tmp str)) -> (list Exe)
@@ -74,22 +83,68 @@
       (cons (make-exe label name (car modes) (sh/path-join tmp (cat name "." (car modes))))
             (exes-in-modes name (cdr modes) tmp)))))
 
-;; Exact list of PR-1A modules checked together for cross-module clashes.
-(def- pr1a-modules () -> (list str)
+;; Exact list of Phase 1 modules checked together for cross-module clashes, PR-1A core and FFI plus the PR-1B FFI bindings.
+(def- phase1-modules () -> (list str)
   (list "core.context" "core.device" "core.error" "core.kernel_launch" "core.mem_pool"
-        "core.ptx_module" "core.tensor_table" "ffi.cuda_driver" "ffi.cuda_vmm_ipc" "ffi.dl_loader"))
+        "core.ptx_module" "core.tensor_table" "ffi.cublaslt" "ffi.cuda_driver" "ffi.cuda_vmm_ipc" "ffi.dl_loader"
+        "ffi.nccl"))
 
-;; Program that imports every module in mods.
+;; Program that imports every module in mods, passing only when all Phase 1 modules are present.
 (def- all-modules-src ((mods (list str)) (acc str)) -> str
   (if (null mods)
     (let ((n (fx- (len (s/split-str acc "(import ")) 1)))
-      (cat acc "(def main () -> i64 !io (progn (print \"" (if (fx> n 0) "ALL_PR1A_MODULES_PASSED" "ALL_PR1A_MODULES_FAILED")
+      (cat acc "(def main () -> i64 !io (progn (print \"" (if (fx= n 12) "ALL_MODULES_PASSED" "ALL_MODULES_FAILED")
            " modules=" (str n) "\") 0))\n"))
     (all-modules-src (cdr mods) (cat acc "(import " (car mods) " :as m" (str (len acc)) ")\n"))))
 
-;; Environment of every child: the compiler for tests that build a mock library, under both names that they read.
-(def- child-env ((alien str)) -> (list (pair str str))
-  (list (cons "ALIEN" alien) (cons "ALIEN_BIN" alien)))
+;; Names and ordinals are the test oracle, independent of the production loader tables.
+(def- lt-exports () -> (list str)
+  '("cublasLtCreate" "cublasLtDestroy" "cublasLtMatmul"
+    "cublasLtMatmulDescCreate" "cublasLtMatmulDescDestroy" "cublasLtMatmulDescSetAttribute"
+    "cublasLtMatrixLayoutCreate" "cublasLtMatrixLayoutDestroy" "cublasLtMatrixLayoutSetAttribute"
+    "cublasLtMatmulPreferenceCreate" "cublasLtMatmulPreferenceDestroy" "cublasLtMatmulPreferenceSetAttribute"
+    "cublasLtMatmulAlgoGetHeuristic" "cublasLtMatrixTransformDescCreate" "cublasLtMatrixTransformDescDestroy"
+    "cublasLtMatrixTransformDescSetAttribute" "cublasLtMatrixTransform" "cublasLtMatmulAlgoCheck"
+    "cublasLtMatmulAlgoConfigGetAttribute" "cublasLtMatmulAlgoConfigSetAttribute" "cublasLtMatmulAlgoGetIds"
+    "cublasLtMatmulAlgoInit" "cublasLtMatmulAlgoCapGetAttribute" "cublasLtGetVersion"))
+
+;; Put classic cuBLAS in a separate DSO so it cannot be resolved through the Lt handle.
+(def- cb-exports () -> (list str)
+  '("cublasCreate_v2" "cublasDestroy_v2" "cublasSetStream_v2" "cublasSetMathMode"
+    "cublasSgemm_v2" "cublasDgemm_v2" "cublasSgemmStridedBatched" "cublasDgemmStridedBatched"
+    "cublasSetWorkspace_v2" "cublasGemmEx" "cublasGemmStridedBatchedEx"))
+
+;; Include optional entries that the older by-value rank fixture intentionally omits.
+(def- nccl-exports () -> (list str)
+  '("ncclGetVersion" "ncclGetUniqueId" "ncclCommInitRank" "ncclCommInitAll" "ncclCommDestroy" "ncclCommAbort"
+    "ncclCommGetAsyncError" "ncclCommCount" "ncclCommUserRank" "ncclCommCuDevice" "ncclCommSplit"
+    "ncclAllReduce" "ncclBroadcast" "ncclReduce" "ncclAllGather" "ncclReduceScatter" "ncclSend" "ncclRecv"
+    "ncclGroupStart" "ncclGroupEnd" "ncclGetErrorString" "ncclMemAlloc" "ncclMemFree" "ncclCommRegister" "ncclCommDeregister"))
+
+;; Each exported () -> i32 stub has a unique result; these are binding probes, not vendor ABI mocks.
+(def- symbol-stub ((names (list str)) (ordinal i64) (acc (list str))) -> str
+  (if (null names) (apply cat (reverse acc))
+    (let* ((id (str ordinal)) (fn (cat "stub-" id)))
+      (symbol-stub (cdr names) (fx+ ordinal 1)
+        (cons (cat "(def " fn " () -> i64 " id ")\n(export-c \"" (car names) "\" " fn " () -> i32)\n") acc)))))
+
+;; Generate and build a fixture before the native executables run.
+(def- stub-build ((alien str) (tmp str) (fixture str) (names (list str)) (first i64)) -> any !fs
+  (let ((base (sh/path-join tmp fixture)))
+    (write-file (cat base ".aln") (symbol-stub names first nil))
+    (vec fixture (list alien "-O2" "--lib" "--file" (cat base ".aln") "--link-shared" (cat base ".so")) nil nil 600)))
+
+;; Give children the compiler and the directory containing their private ABI fixtures.
+(def- child-env ((alien str) (tmp str)) -> (list (pair str str))
+  (list (cons "ALIEN" alien) (cons "ALIEN_BIN" alien) (cons "ALIEN_TEST_FFI_FIXTURES" tmp)
+        (cons "ALIEN_TEST_NCCL_RANK_DSO" (rank-dso tmp))))
+
+;; Build the shared fixture before executing the NCCL test.
+(def- rank-build ((alien str) (tmp str) (env (list (pair str str)))) -> any
+  (vec "p1_ffi_nccl_rank_mock"
+       (list alien "-O2" "--caps" "all" "--file" (cat (test-dir) "/p1_ffi_nccl_rank_mock.aln")
+             "--link-shared" (rank-dso tmp))
+       env nil 600))
 
 ;; Jobs for sh/run-parallel, as #(id argv env cwd timeout).
 (def- build-specs ((exes (list Exe)) (alien str) (env (list (pair str str))) (tmp str)) -> (list any)
@@ -106,17 +161,17 @@
 (def- run-specs ((exes (list Exe)) (env (list (pair str str)))) -> (list any)
   (if (null exes)
     nil
-    (cons (vec (exe-label (car exes)) (list (exe-path (car exes))) env nil 600) (run-specs (cdr exes) env))))
+    (let* ((x (car exes))
+           (child (if (equal (exe-name x) "p1_bridge_so_test") (cons (cons "ALIEN_RT_TEST_MODE" (exe-mode x)) env) env)))
+      (cons (vec (exe-label x) (list (exe-path x)) child nil 600) (run-specs (cdr exes) env)))))
 
 ;; Last line of xs that is not blank, or "".
 (def- last-line ((xs (list str)) (acc str)) -> str
   (if (null xs) acc (last-line (cdr xs) (if (equal (s/trim (car xs)) "") acc (s/trim (car xs))))))
 
-;; Prints the [SKIP] lines of a passed test, which the calling runner counts.
-(def- print-skips ((xs (list str))) -> nil !io
-  (cond ((null xs) nil)
-        ((s/starts-with (s/trim (car xs)) "[SKIP]") (print (car xs)) (print-skips (cdr xs)))
-        (t (print-skips (cdr xs)))))
+;; Show skip reasons without hiding which executable and mode produced each one.
+(def- print-skips ((label str) (xs (list str))) -> nil !io
+  (if (null xs) nil (progn (print (cat "[SKIP] " label ": " (sub (car xs) 7 (len (car xs))))) (print-skips label (cdr xs)))))
 
 ;; s with the ASCII letters a-z in upper case.
 (def- upper ((s str) (i i64) (acc (list str))) -> str
@@ -136,64 +191,93 @@
         (not (null (member word (list (cat up "_PASSED") (cat up "_PASS") (cat up "_OK") (cat up "_TEST_PASSED")
                                       (cat up "_TEST_PASS") (cat up "_TEST_OK"))))))))
 
-;; True when job result r of a phase, #(label status stdout stderr ms), is a success. A build only needs exit status 0.
-(def- job-ok? ((phase str) (r any)) -> bool
-  (let ((out (cat (at r 2) (at r 3)))
-        (label (at r 0)))
-    (and (fx= (at r 1) 0)
-         (or (not (equal phase "run"))
-             (and (null (tk/fail-lines out))
-                  (or (tk/has-skip-suite out)
-                      (pass-banner? (sub label 0 (string-find label " [" 0)) (last-line (s/split-lines (at r 2)) ""))))))))
+;; The ABI tests have fixed final markers. Other tests must match their own named pass banner.
+(def- passed? ((name str) (last str)) -> bool
+  (cond
+    ((equal name "p1_ffi_cublaslt_test") (equal last "P1_FFI_CUBLASLT_PASS 50"))
+    ((equal name "p1_ffi_nccl_test") (equal last "P1_FFI_NCCL_TEST_PASSED"))
+    ((equal name "p1_bridge_so_test") (equal last "P1_BRIDGE_SO_OK"))
+    ((equal name "all_modules") (s/starts-with last "ALL_MODULES_PASSED modules="))
+    (t (pass-banner? name last))))
 
-;; Number of (stdout . pass?) rows that job-ok? gets wrong for a run of p1_x_test that exits with 0.
-(def- wrong-verdicts ((rows (list (pair str bool))) (wrong i64)) -> i64 !io
+;; A build only needs exit status 0. A run must also have no failure line and a skip or its own pass banner.
+(def- job-ok? ((phase str) (r any) (out str) (last str) (skip? bool)) -> bool
+  (and (fx= (at r 1) 0)
+       (or (not (equal phase "run"))
+           (and (null (tk/fail-lines out))
+                (or skip? (passed? (sub (at r 0) 0 (string-find (at r 0) " [" 0)) last))))))
+
+;; Number of (stdout . pass?) rows that job-ok? gets wrong for a run that exits with 0.
+(def- wrong-verdicts ((name str) (rows (list (pair str bool))) (wrong i64)) -> i64 !io
   (if (null rows)
     wrong
-    (let ((good (equal (job-ok? "run" (vec "p1_x_test [o2]" 0 (car (car rows)) "" 1)) (cdr (car rows)))))
-      (if good nil (print (cat "[FAIL] runner: wrong verdict for the output " (format-sexp (car (car rows))))))
-      (wrong-verdicts (cdr rows) (if good wrong (fx+ wrong 1))))))
+    (let* ((out (car (car rows)))
+           (r (vec (cat name " [o2]") 0 out "" 1))
+           (good (equal (job-ok? "run" r out (last-line (s/split-lines out) "") (tk/has-skip-suite out)) (cdr (car rows)))))
+      (if good nil (print (cat "[FAIL] runner: " name " wrong verdict for the output " (format-sexp out))))
+      (wrong-verdicts name (cdr rows) (if good wrong (fx+ wrong 1))))))
 
 ;; Checks the runner's own rule before it judges any test: outputs without the banner must fail.
 (def- check-runner () -> i64 !io
-  (wrong-verdicts
-    (list (cons "[PASS] p1_x: 3 checks passed, 0 failed\n" t) (cons "note\nP1_X_TEST_PASSED\n\n" t) (cons "P1_X_OK 3\n" t)
-          (cons "[SKIP-SUITE] p1_x: no device\n" t)
-          (cons "BYPASS\n" nil) (cons "" nil) (cons "PASS\n" nil) (cons "all passed\n" nil) (cons "OTHER_OK\n" nil)
-          (cons "P1_Y_TEST_PASSED\n" nil) (cons "[PASS] p1_x: 3 checks passed, 10 failed\n" nil)
-          (cons "[PASS] p1_x: one check\n" nil) (cons "P1_X_TEST_PASSED\nBYPASS\n" nil)
-          (cons "[FAIL] a\nP1_X_TEST_PASSED\n" nil))
-    0))
+  (fx+ (wrong-verdicts "p1_x_test"
+         (list (cons "[PASS] p1_x: 3 checks passed, 0 failed\n" t) (cons "note\nP1_X_TEST_PASSED\n\n" t) (cons "P1_X_OK 3\n" t)
+               (cons "[SKIP-SUITE] p1_x: no device\n" t)
+               (cons "BYPASS\n" nil) (cons "" nil) (cons "PASS\n" nil) (cons "all passed\n" nil) (cons "OTHER_OK\n" nil)
+               (cons "P1_Y_TEST_PASSED\n" nil) (cons "[PASS] p1_x: 3 checks passed, 10 failed\n" nil)
+               (cons "[PASS] p1_x: one check\n" nil) (cons "P1_X_TEST_PASSED\nBYPASS\n" nil)
+               (cons "[FAIL] a\nP1_X_TEST_PASSED\n" nil))
+         0)
+       (wrong-verdicts "p1_ffi_cublaslt_test"
+         (list (cons "P1_FFI_CUBLASLT_PASS 50\n" t) (cons "P1_FFI_CUBLASLT_PASS 49\n" nil))
+         0)))
 
-;; Prints one line per finished job and returns how many failed. A build passes with exit status 0 and prints nothing.
-(def- report ((phase str) (results (list any)) (failed i64)) -> i64 !io
+;; Tally each finished job. Build jobs have no pass marker; run jobs must print one unless they skip as a suite.
+(def- report ((phase str) (results (list any)) (total Tally)) -> Tally !io
   (if (null results)
-    failed
+    total
     (let* ((r (car results))
-           (label (cat phase " " (at r 0)))
-           (out (cat (at r 2) (at r 3)))
+           (label (at r 0))
+           (out (cat (at r 2) "\n" (at r 3)))
            (last (last-line (s/split-lines (at r 2)) ""))
            (run? (equal phase "run"))
            (skip? (and run? (tk/has-skip-suite out)))
-           (ok (job-ok? phase r)))
+           (skips (if run? (tk/skip-scan out) nil))
+           (ok (job-ok? phase r out last skip?)))
       (cond
-        ((and ok skip?) (print-skips (s/split-lines out)))
-        ((not ok) (print (cat "[FAIL] " label ": exit status " (str (at r 1)) "\n" out)))
-        (run? (print (cat "[PASS] " (at r 0) " (" (str (at r 4)) " ms): " last))
-              (print-skips (s/split-lines out)))
+        ((not ok) (print (cat "[FAIL] " phase " " label ": exit status " (str (at r 1)) "\n" out)))
+        ((and run? (not skip?)) (print (cat "[PASS] " label " (" (str (at r 4)) " ms): " last)))
         (t nil))
-      (report phase (cdr results) (if ok failed (fx+ failed 1))))))
+      (print-skips label skips)
+      (report phase (cdr results)
+        (cond ((not ok) (tally-with-failed total (fx+ (tally-failed total) 1)))
+              (skip? (tally-with-suites total (fx+ (tally-suites total) 1)))
+              (t (tally-with-checks total (fx+ (tally-checks total) (len skips)))))))))
 
 ;; Builds all executables and then runs them. Runs nothing when a build fails, because a test may be missing then.
 (def- run-all! ((names (list str)) (o Opts) (alien str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((_w (write-file (source-of "all_pr1a_modules" tmp) (all-modules-src (pr1a-modules) "")))
+  (let* ((_w (write-file (source-of "all_modules" tmp) (all-modules-src (phase1-modules) "")))
          (exes (exes-of names (opts-modes o) tmp))
-         (env (child-env alien))
-         (bad-builds (report "build" (sh/run-parallel (opts-jobs o) (build-specs exes alien env tmp)) 0))
-         (failed (fx+ (check-runner)
-                      (if (fx= bad-builds 0) (report "run" (sh/run-parallel (opts-jobs o) (run-specs exes env)) 0) bad-builds))))
-    (print (cat (str (len names)) " tests, " (str (len exes)) " executables, " (str failed) " failed"))
-    (if (fx= failed 0) (progn (print "RT_ALN_TESTS_PASSED") 0) 1)))
+         (env (child-env alien tmp))
+         (fixtures (append
+                     (if (member "p1_ffi_nccl_test" names)
+                       (list (rank-build alien tmp env) (stub-build alien tmp "nccl" (nccl-exports) 36)) nil)
+                     (if (member "p1_ffi_cublaslt_test" names)
+                       (list (stub-build alien tmp "cublaslt" (lt-exports) 1) (stub-build alien tmp "cublas" (cb-exports) 25)) nil)))
+         (builds (append fixtures (build-specs exes alien env tmp)))
+         (empty (make-tally 0 0 0))
+         (built (report "build" (sh/run-parallel (opts-jobs o) builds) empty)))
+    (if (or (fx> (check-runner) 0) (fx> (tally-failed built) 0)) 1
+      (let* ((total (report "run" (sh/run-parallel (opts-jobs o) (run-specs exes env)) empty))
+             (failed (tally-failed total))
+             (suites (tally-suites total))
+             (checks (tally-checks total)))
+        (print (cat (str (len names)) " tests, " (str (len exes)) " executables, " (str failed) " failed, "
+                    (str suites) " suites skipped, " (str checks) " checks skipped"))
+        (if (fx> failed 0) 1
+          (progn
+            (if (fx> (fx+ suites checks) 0) (print "RT_ALN_TESTS PASSED-WITH-SKIPS") nil)
+            (print "RT_ALN_TESTS_PASSED")
+            0))))))
 
 ;; True on Linux with glibc's libraries, which the tests open by name.
 (def- linux? () -> bool !exec
@@ -209,7 +293,7 @@
   (let* ((av (sys-argv))
          (n (sh/nproc))
          (o (parse-args (if (pairp av) (cdr av) nil) (make-opts (cond ((fx> n 8) 8) ((fx< n 1) 1) (t n)) (modes-of "all") nil "")))
-         (all (if (sh/dir-p (test-dir)) (pick-tests (sys-readdir (test-dir)) (list "all_pr1a_modules")) nil))
+         (all (if (sh/dir-p (test-dir)) (pick-tests (sys-readdir (test-dir)) (list "all_modules")) nil))
          (names (if (null (opts-names o)) all (opts-names o)))
          (alien (alien-path)))
     (cond

@@ -1,0 +1,34 @@
+;;; Hosted Typed Alien-S storage for the ML ABI bridge. Kept out of the moving heap.
+(static-i64 bridge-root 0 :atomic)
+
+;; Loads the registry address published by the hosted bridge, or zero before initialization.
+(def ml_bridge_root_load () -> i64
+  (return (static-atomic-load-acq bridge-root)))
+
+;; Publishes the first registry without exposing a writable static address to the caller.
+(def ml_bridge_root_cas ((old i64) (new i64)) -> i64
+  (return (static-atomic-cas! bridge-root old new)))
+
+(const-cstr msg-ok "")
+(const-cstr msg-invalid "ERR_INVALID_ARG invalid argument")
+(const-cstr msg-busy "ERR_BUSY an in-process runtime is already live")
+(const-cstr msg-closed "ERR_CLOSED session is not live")
+(const-cstr msg-too-large "ERR_TOO_LARGE output buffer is too small")
+(const-cstr msg-rpc "ERR_RPC command failed")
+(const-cstr msg-oom "ERR_OOM allocation failed or tensor table is full")
+(const-cstr msg-stale "ERR_STALE_HANDLE stale handle")
+(const-cstr msg-dtype "ERR_BAD_DTYPE unknown or mismatched dtype")
+(const-cstr msg-unsupported "ERR_UNSUPPORTED backend unavailable in this bridge")
+(const-cstr msg-poisoned "ERR_SESSION_POISONED session is poisoned")
+(const-cstr msg-cuda "ERR_CUDA CUDA operation failed")
+(const-cstr msg-init "ERR_INIT bridge unavailable")
+
+;; Indexed by the negated ABI status, including zero for no error.
+(const-ptr-table messages
+  ((const-addr msg-ok) (const-addr msg-invalid) (const-addr msg-busy) (const-addr msg-closed)
+   (const-addr msg-too-large) (const-addr msg-rpc) (const-addr msg-oom) (const-addr msg-stale)
+   (const-addr msg-dtype) (const-addr msg-unsupported) (const-addr msg-poisoned) (const-addr msg-cuda) (const-addr msg-init)))
+
+;; Returns a NUL-terminated diagnostic whose lifetime is independent of the registry.
+(def ml_bridge_message ((idx i64)) -> i64
+  (return (table-ref messages idx)))

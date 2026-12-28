@@ -1,0 +1,394 @@
+;;; Run through tests/ml/rt_aln/run_rt_aln_tests.aln, or compile with --link-exe and --link-lib dl.
+;;; The executable builds and opens the bridge and its foreign pthread worker.
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(extern-c c-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-close "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-error "dlerror" () -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-thread-start "pthread_create" ((tid c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-thread-join "pthread_join" ((tid u64) (result c-ptr)) -> i32)
+(extern-c c-barrier-init "pthread_barrier_init" ((bar c-ptr) (attr c-ptr) (n u32)) -> i32)
+(extern-c c-barrier-wait "pthread_barrier_wait" ((bar c-ptr)) -> i32)
+(extern-c c-barrier-destroy "pthread_barrier_destroy" ((bar c-ptr)) -> i32)
+(extern-c c-key-create "pthread_key_create" ((key c-ptr) (destructor c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; Fail immediately rather than running the next operation with a bad pointer or handle.
+(def- check ((ok bool) (label str)) -> nil !io
+  (if ok (progn (print (cat "[PASS] " label)) nil) (error (cat "p1_bridge_so: " label))))
+
+;; Abort on tool failures and keep compiler diagnostics in the native test output.
+(def- checked-output ((argv (list str))) -> str !exec
+  (let ((run (sh/exec-cmd argv "")))
+    (if (fx= (at run 0) 0) (at run 1)
+      (error (cat (car argv) ": " (at run 2) (at run 1))))))
+
+;; Build the hosted DSOs in the same optimization and heap configuration as the caller.
+(def- hosted-flags ((mode str)) -> (list str)
+  (cond ((equal mode "o1") '("-O1")) ((equal mode "o1gc") '("-O1" "--gc-size" "65536")) (t '("-O2"))))
+
+;; Compile the hidden Typed Alien-S leaf and link the entry points as a single DSO.
+(def- build-bridge ((wd str) (alien str) (target str) (flags (list str))) -> str !exec
+  (let* ((base "ext/ml/rt_aln/bridge/libalien_ml_rt_") (so (sh/path-join wd "libalien_ml_rt.so")))
+    (checked-output
+      (list alien (car flags) "--alien-s" "--target" target "--allow-static-mut" "--hidden"
+            "--out-obj" (sh/path-join wd "ml_bridge_storage.o") "--file" (cat base "storage.aln")))
+    (checked-output
+      (cons alien (append flags
+        (list "--lib" "--caps" "all" "--strict-c-abi" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln"
+              "--link-shared" so "--soname" "libalien_ml_rt.so" "--link-dir" wd "--link-lib" ":ml_bridge_storage.o"
+              "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m" "--file" (cat base "exports.aln")))))
+    so))
+
+;; Look up an exact exported name and reject unresolved symbols before an indirect call.
+(def- sym ((lib int) (name str)) -> int !ffi
+  (let ((p (c-sym lib name)))
+    (if (= p 0) (error (cat "dlsym: " name)) p)))
+
+;; Collect only defined dynamic symbol names from the POSIX nm output.
+(def- collect-symbols ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((words (s/split-ws (car lines))))
+      (collect-symbols (cdr lines) (if (null words) acc (cons (car words) acc))))))
+
+;; Resolves every advertised ML symbol without dynamic effect dispatch.
+(def- resolve-symbols ((lib int) (suffixes (list str))) -> nil !ffi
+  (if (null suffixes) nil
+    (progn (sym lib (cat "alien_ml_" (car suffixes))) (resolve-symbols lib (cdr suffixes)))))
+
+;; Requires each ABI suffix to appear in the defined dynamic symbol list.
+(def- has-symbols? ((suffixes (list str)) (names (list str))) -> bool
+  (or (null suffixes)
+    (and (not (null (member (cat "alien_ml_" (car suffixes)) names))) (has-symbols? (cdr suffixes) names))))
+
+;; Counts only bridge ABI names, not the compiler-provided lifecycle exports.
+(def- count-ml-symbols ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (count-ml-symbols (cdr xs) (if (s/starts-with (car xs) "alien_ml_") (fx+ n 1) n))))
+
+;; Pins all 21 ML ABI names, the bridge's disposal entry point, and hidden storage helpers.
+(def- check-symbols ((nm str) (so str) (lib int)) -> nil (!ffi !io !exec)
+  (let* ((all (collect-symbols (s/split-lines (checked-output (list nm "-D" "--defined-only" "-P" so))) nil))
+         (expected '("ffi_abi_version" "ffi_create" "ffi_gpu_create" "ffi_destroy" "ffi_session_id" "ffi_live_state"
+                      "ffi_gpu_is_cuda" "ffi_last_error" "ffi_upload" "ffi_download" "ffi_download_f32" "ffi_free"
+                      "ffi_stats" "ctx_pool_stats" "ctx_set_pool_cap_mb" "ctx_trim_pool" "ffi_exec_cmd" "ffi_cuda_sync"
+                      "dlpack_abi_version" "dlpack_get_stream" "dlpack_set_stream" "bridge_dispose")))
+    (check (and (fx= (count-ml-symbols all 0) (len expected))
+                (not (member "ml_bridge_root_load" all)) (not (member "ml_bridge_root_cas" all))
+                (not (member "ml_bridge_message" all)) (has-symbols? expected all))
+      "21 core dynamic exports and one bridge lifecycle helper; storage symbols are hidden")
+    (resolve-symbols lib expected)
+    (print (cat "Defined dynamic symbols: " (str (len all))))
+    nil))
+
+;; Invoke the two creation entry points with their own exact signatures.
+(def- open-cpu ((lib int)) -> int !ffi
+  (call-c-fn (c-fn (c-str i32) -> c-ptr) (sym lib "alien_ml_ffi_create") "cpu" 1))
+
+;; Read this session's identity and verify that it has not been revoked.
+(def- session-id ((lib int) (st int)) -> int !ffi
+  (call-c-fn (c-fn (c-ptr) -> u64) (sym lib "alien_ml_ffi_session_id") st))
+
+;; Invoke a one-parameter status function.
+(def- session-call ((lib int) (name str) (st int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr) -> i32) (sym lib name) st))
+
+;; Query counters whose ABI output cells are all signed 64-bit integers.
+(def- stats ((lib int) (st int) (tmp int) (handles i64) (bytes i64)) -> bool !ffi
+  (let ((rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) (sym lib "alien_ml_ffi_stats")
+              st tmp (ffi-ptr-add tmp 8) (ffi-ptr-add tmp 16))))
+    (and (fx= rc 0) (fx= (ffi-read-i64-fx tmp 0) handles) (fx= (ffi-read-i64-fx tmp 8) bytes)
+         (fx= (ffi-read-i64-fx tmp 16) 0))))
+
+;; Borrow the diagnostic pointer, rejecting a NULL instead of treating it as empty text.
+(def- last-error-address ((lib int)) -> int !ffi
+  (let ((p (call-c-fn (c-fn () -> c-ptr) (sym lib "alien_ml_ffi_last_error"))))
+    (if (= p 0) (error "last error pointer is NULL") p)))
+
+;; Read the per-thread diagnostic without transferring ownership of its C string.
+(def- last-error ((lib int)) -> str !ffi
+  (or (ffi-read-cstr (last-error-address lib) 96) (error "last error has no text")))
+
+;; Dispose is separate from Alien's enclosing DSO lifecycle.
+(def- dispose ((lib int)) -> i64 !ffi
+  (call-c-fn (c-fn () -> i32) (sym lib "alien_ml_bridge_dispose")))
+
+;; Run the raw and typed download tests using the same tensor and exact native output layout.
+(def- check-downloads ((lib int) (st int) (h int) (dst int) (out int)) -> nil (!ffi !io)
+  (let ((raw (sym lib "alien_ml_ffi_download")) (f32 (sym lib "alien_ml_ffi_download_f32")))
+    (check (and (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32) raw st h dst 7 out) -4)
+                (= (ffi-read-u64 out 0) 8) (= (ffi-read-u64 dst 0) 0)
+                (s/starts-with (last-error lib) "ERR_TOO_LARGE"))
+      "download overflow reports required bytes without modifying data")
+    (check (and (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32) raw st h dst 18446744073709551615 out) 0)
+                (= (ffi-read-u64 out 0) 8) (= (ffi-read-u32 dst 0) 1069547520) (= (ffi-read-u32 dst 4) 3222274048)
+                (equal (last-error lib) ""))
+      "raw download preserves f32 bits, accepts UINT64_MAX capacity, and clears last error")
+    (check (and (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr i64 c-ptr) -> i32) f32 st h dst -1 out) -4)
+                (= (ffi-read-i64 out 0) 2)
+                (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr i64 c-ptr) -> i32) f32 st h dst 2 out) 0)
+                (f64= (ffi-read-f32 dst 0) 1.5) (f64= (ffi-read-f32 dst 4) -2.25))
+      "typed f32 download uses a signed element capacity and returns element count")))
+
+;; Exercise caller-owned tensor memory, stale generations, and cross-session rejection.
+(def- check-tensors ((lib int) (st int) (other int) (buf int)) -> nil (!ffi !io)
+  (let* ((upload (sym lib "alien_ml_ffi_upload")) (free (sym lib "alien_ml_ffi_free"))
+         (word (ffi-ptr-add buf 16)) (dst (ffi-ptr-add buf 24)))
+    (ffi-write-f32 buf 0 1.5)
+    (ffi-write-f32 buf 4 -2.25)
+    (check (fx= (call-c-fn (c-fn (c-ptr i32 c-ptr i64 c-ptr) -> i32) upload st 0 buf 2 word) 0) "upload f32")
+    (let ((h (ffi-read-u64 word 0)))
+      (ffi-memset buf 0 8)
+      (check (and (> h 0) (stats lib st buf 1 8) (stats lib other buf 0 0)) "session-local stats")
+      (check-downloads lib st h dst word)
+      (check (and (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) free other h) -7)
+                  (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) free st h) 0)
+                  (stats lib st buf 0 0)
+                  (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) free st h) -7))
+        "free revokes the handle and rejects repeated or cross-session frees")
+      (check (and (fx= (call-c-fn (c-fn (c-ptr i32 c-ptr i64 c-ptr) -> i32) upload st 9 0 0 word) 0)
+                  (not (= (ffi-read-u64 word 0) h))
+                  (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) free st h) -7) (stats lib st buf 1 0))
+        "reusing a slot never revives its old handle; empty uploads are legal")
+      (check (and (fx= (call-c-fn (c-fn (c-ptr i32 c-ptr i64 c-ptr) -> i32) upload st 123 buf 1 word) -8)
+                  (s/starts-with (last-error lib) "ERR_BAD_DTYPE")
+                  (fx= (call-c-fn (c-fn (c-ptr i32 c-ptr i64 c-ptr) -> i32) upload st 1 buf 9223372036854775807 word) -1))
+        "unknown dtype and overflowing signed counts fail before copying"))))
+
+;; Resolved entry points for the registry contention loop.
+(struct RaceApi (upload int) (download int) (drop int))
+
+;; Each pthread owns its cells, but all contend for the same generation, freelist and counters.
+(def- race-tensors ((api RaceApi) (st int) (arg int) (seed i64) (left i64)) -> bool !ffi
+  (if (fx= left 0) t
+    (let* ((src (ffi-ptr-add arg 48)) (cell (ffi-ptr-add arg 56))
+           (dst (ffi-ptr-add arg 64)) (out (ffi-ptr-add arg 72)) (payload (fx+ seed left)))
+      (ffi-write-i64 src 0 payload)
+      (and (fx= (call-c-fn (c-fn (c-ptr i32 c-ptr i64 c-ptr) -> i32) (raceapi-upload api) st 6 src 8 cell) 0)
+           (let ((h (ffi-read-u64 cell 0)))
+             (and (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32) (raceapi-download api) st h dst 8 out) 0)
+                  (= (ffi-read-u64 out 0) 8) (= (ffi-read-i64 dst 0) payload)
+                  (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (raceapi-drop api) st h) 0)))
+           (race-tensors api st arg seed (fx- left 1))))))
+
+;; Runs on foreign pthreads in a separate Alien-built library.
+(def- tls-worker ((arg int)) -> int !ffi
+  (let* ((lib (ffi-read-ptr arg 0)) (st (ffi-read-ptr arg 8))
+         (drop (sym lib "alien_ml_ffi_free"))
+         (api (make-raceapi (sym lib "alien_ml_ffi_upload") (sym lib "alien_ml_ffi_download") drop)))
+    (c-barrier-wait (ffi-read-ptr arg 16))
+    (let ((ok (and (fx= (session-call lib "alien_ml_ffi_gpu_is_cuda" st) 0)
+                   (equal (last-error lib) "")
+                   (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) drop st 0) -7)
+                   (s/starts-with (last-error lib) "ERR_STALE_HANDLE")
+                   (race-tensors api st arg (ffi-read-i64-fx arg 40) 512))))
+      (if (and (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_thread_detach")) 0) ok) 1 0))))
+
+(export-c "p1_bridge_tls_worker" tls-worker ((arg c-ptr)) -> c-ptr)
+
+;; A worker record holds the shared arguments, pthread id, join result, payload seed and four private cells.
+(def- start-workers ((arg int) (left i64) (start int) (lib int) (st int) (bar int)) -> nil (!ffi !io)
+  (if (fx= left 0) nil
+    (progn
+      (ffi-write-ptr arg 0 lib)
+      (ffi-write-ptr arg 8 st)
+      (ffi-write-ptr arg 16 bar)
+      (ffi-write-i64 arg 40 (fx* left 1024))
+      (if (fx= (c-thread-start (ffi-ptr-add arg 24) 0 start arg) 0)
+        (start-workers (ffi-ptr-add arg 80) (fx- left 1) start lib st bar)
+        (error "pthread_create for bridge contention")))))
+
+;; Join everyone even if one worker reports a bad tensor or diagnostic.
+(def- join-workers ((arg int) (left i64) (ok bool)) -> bool !ffi
+  (if (fx= left 0) ok
+    (let ((joined (c-thread-join (ffi-read-u64 arg 24) (ffi-ptr-add arg 32))))
+      (join-workers (ffi-ptr-add arg 80) (fx- left 1) (and (fx= joined 0) (= (ffi-read-ptr arg 32) 1) ok)))))
+
+;; The common start barrier makes eight writers overlap; the main thread's diagnostic must survive.
+(def- check-tls ((lib int) (worker int) (st int) (buf int)) -> nil (!ffi !io)
+  (let* ((n 8) (mem (c-calloc 1 (fx+ 64 (fx* n 80)))))
+    (check (and (not (= mem 0)) (fx= (c-barrier-init mem 0 n) 0)
+                (fx= (session-call lib "alien_ml_ffi_gpu_is_cuda" 1) -3)) "set up pthread contention")
+    (c-alarm 30)
+    (start-workers (ffi-ptr-add mem 64) n (sym worker "p1_bridge_tls_worker") lib st mem)
+    (let* ((ok (join-workers (ffi-ptr-add mem 64) n t)) (destroyed (c-barrier-destroy mem)))
+      (c-alarm 0)
+      (c-free mem)
+      (check (and ok (fx= destroyed 0) (s/starts-with (last-error lib) "ERR_CLOSED") (stats lib st buf 1 0))
+        "8 overlapping pthreads upload, download and free 4096 tensors with independent last-error state"))))
+
+;; Round trip raw bytes (including NUL and high bits) through the child's own tensor table.
+(def- fork-round-trip? ((lib int) (st int) (buf int)) -> bool !ffi
+  (let ((upload (sym lib "alien_ml_ffi_upload")) (download (sym lib "alien_ml_ffi_download"))
+        (h (ffi-ptr-add buf 8)) (dst (ffi-ptr-add buf 16)) (out (ffi-ptr-add buf 24))
+        (bytes (bytes-u64 18364758542531805184)))
+    (ffi-write-bytes buf 8 bytes)
+    (ffi-memset dst 0 8)
+    (and (fx= (call-c-fn (c-fn (c-ptr i32 c-ptr i64 c-ptr) -> i32) upload st 6 buf 8 h) 0)
+         (progn (ffi-memset buf 0 8)
+           (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32) download st (ffi-read-u64 h 0) dst 8 out) 0))
+         (= (ffi-read-u64 out 0) 8) (equal (ffi-read-str dst 8) bytes))))
+
+;; A parent token cannot be resolved or destroyed through the child's registry.
+(def- inherited-closed? ((lib int) (st int)) -> bool !ffi
+  (and (fx= (session-call lib "alien_ml_ffi_destroy" st) -3)
+       (s/starts-with (last-error lib) "ERR_CLOSED") (= (session-id lib st) 0)))
+
+;; Distinct exit codes identify inherited-handle, create, transfer, and destroy failures.
+(def- fork-child-status ((lib int) (inherited int) (buf int) (live bool)) -> i64 !ffi
+  (if (and live (not (inherited-closed? lib inherited))) 1
+    (let ((st (open-cpu lib)))
+      (cond
+        ((or (= st 0) (= st inherited) (not (equal (last-error lib) ""))) 2)
+        ((or (not (inherited-closed? lib inherited))
+             (not (stats lib st buf 0 0)) (not (fork-round-trip? lib st buf))) 3)
+        ((or (not (fx= (session-call lib "alien_ml_ffi_destroy" st) 0))
+             (not (fx= (dispose lib) 0))) 4)
+        (t 0)))))
+
+;; Force registry creation to fail in the child, which can reclaim its keys on exit.
+(def- exhaust-keys? ((cell int) (left i64)) -> bool !ffi
+  (and (fx> left 0) (or (not (fx= (c-key-create cell 0) 0)) (exhaust-keys? cell (fx- left 1)))))
+
+;; These cases must call dispose or last_error before any child-local registry exists.
+(def- child-status ((lib int) (st int) (buf int) (mode sym)) -> i64 !ffi
+  (cond
+    ((eq mode 'dispose)
+     (if (and (fx= (dispose lib) 0) (= (open-cpu lib) 0) (fx= (dispose lib) 0)
+              (equal (last-error lib) "ERR_INIT bridge unavailable")) 0 5))
+    ((eq mode 'key-exhaustion)
+     (if (and (exhaust-keys? buf 4096) (= (open-cpu lib) 0) (equal (last-error lib) "ERR_INIT bridge unavailable")
+              (= (last-error-address lib) (last-error-address lib))) 0 6))
+    (t (fork-child-status lib st buf (eq mode 'live)))))
+
+;; Fork only with the DSO quiescent. Reap the child and require a normal zero exit, not a signal.
+(def- check-fork ((lib int) (st int) (buf int) (mode sym) (label str)) -> nil (!ffi !io)
+  (let ((pid (c-fork)))
+    (if (fx= pid 0)
+      (progn (c-alarm 10) (c-exit (child-status lib st buf mode)))
+      (progn
+        (check (fx> pid 0) (cat "fork: " label))
+        (check (fx= (c-waitpid pid buf 0) pid) (cat "waitpid: " label))
+        (let ((status (ffi-read-i32 buf 0)))
+          (check (fx= status 0) (cat label "; child wait status " (str status))))))))
+
+;; Verify the sized command/reply ABI, including the lack of a NUL when capacity is exact.
+(def- check-exec ((lib int) (st int) (buf int)) -> nil (!ffi !io)
+  (let ((cmd (sym lib "alien_ml_ffi_exec_cmd")) (out (ffi-ptr-add buf 32)))
+    (ffi-write-bytes buf 32 "PING")
+    (check (and (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) cmd st buf 4 out 64) 10)
+                (equal (ffi-read-cstr out 64) "OK 1 PONG\n")) "PING gets the exact V1 PONG bytes")
+    (ffi-write-u8 out 10 90)
+    (check (and (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) cmd st buf 4 out 10) 10)
+                (= (ffi-read-u8 out 10) 90)
+                (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) cmd st buf 4 out 9) -4))
+      "exec respects exact and undersized response spans")
+    (ffi-write-bytes buf 32 (cat "PI" (bytes-byte 0) "NG"))
+    (check (and (> (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) cmd st buf 5 out 64) 0)
+                (equal (ffi-read-cstr out 64) "ERR 0 0 ERR_PARSE NUL byte not allowed\n"))
+      "embedded NUL in a sized command is a wire error, not a truncated command")
+    (ffi-write-bytes buf 32 "V1 17 SHUTDOWN\n")
+    (check (and (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) cmd st buf 15 out 64) 10)
+                (equal (ffi-read-cstr out 64) "OK 17 BYE\n")
+                (fx= (session-call lib "alien_ml_ffi_cuda_sync" st) -3)
+                (> (session-id lib st) 0)) "SHUTDOWN closes operations but preserves the session id until destroy")))
+
+;; Pin CPU-only stream, backend and pool behavior without initializing a GPU driver.
+(def- check-controls ((lib int) (st int) (buf int)) -> nil (!ffi !io)
+  (let ((gpu (sym lib "alien_ml_ffi_gpu_create")))
+    (check (and (fx= (session-call lib "alien_ml_ffi_gpu_is_cuda" st) 0)
+                (fx= (session-call lib "alien_ml_ffi_cuda_sync" st) 0)
+                (= (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) gpu "cuda" 0 1) 0)
+                (s/starts-with (last-error lib) "ERR_UNSUPPORTED")) "CPU sync succeeds; CUDA create is explicitly unsupported"))
+  (check (and (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (sym lib "alien_ml_dlpack_set_stream") st 18446744073709551615) 0)
+              (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (sym lib "alien_ml_dlpack_get_stream") st buf) 0)
+              (= (ffi-read-u64 buf 0) 0)) "CPU DLPack stream is zero, including after restore-default")
+  (ffi-memset buf 255 56)
+  (check (and (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (sym lib "alien_ml_ctx_set_pool_cap_mb") st 2) 0)
+              (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (sym lib "alien_ml_ctx_pool_stats") st buf) 0)
+              (equal (ffi-read-str buf 56) (cat (bytes-u64 0) (bytes-u64 2097152)
+                                           (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))
+              (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (sym lib "alien_ml_ctx_trim_pool") st 0 (ffi-ptr-add buf 8)) 0)
+              (= (ffi-read-u64 buf 8) 0)) "device pool telemetry has the exact layout and trims zero bytes on CPU"))
+
+;; Exercise every requested symbol, then cleanly tear down both the bridge and its embedding runtime.
+(def- exercise ((lib int) (worker int) (buf int)) -> nil (!ffi !io)
+  (check (and (= (call-c-fn (c-fn () -> u32) (sym lib "alien_ml_ffi_abi_version")) 1)
+              (= (call-c-fn (c-fn () -> u32) (sym lib "alien_ml_dlpack_abi_version")) 1)) "both ABI versions are 1")
+  (check-fork lib 0 buf 'dispose "child with an uninitialized registry can dispose on its first call")
+  (let* ((st (open-cpu lib)) (id (session-id lib st))
+         (other (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) (sym lib "alien_ml_ffi_gpu_create") "cpu" 0 1)))
+    (check (and (> id 0) (> (session-id lib other) id)
+                (> (call-c-fn (c-fn () -> c-ptr) (sym lib "alien_ml_ffi_live_state")) 0)
+                (= (open-cpu lib) 0) (s/starts-with (last-error lib) "ERR_BUSY"))
+      "singleton busy rule and independent context ids")
+    (check-tensors lib st other buf)
+    (check-controls lib st buf)
+    (check-tls lib worker st buf)
+    (session-call lib "alien_ml_ffi_gpu_is_cuda" 1)
+    (check-fork lib st buf 'dispose "child can dispose on its first call despite live parent sessions")
+    (check-fork lib st buf 'key-exhaustion "last error is static and non-NULL when registry initialization fails")
+    (check-fork lib st buf 'live "child rejects a live parent token and round trips a fresh CPU tensor")
+    (check (and (s/starts-with (last-error lib) "ERR_CLOSED") (= (session-id lib st) id)
+                (stats lib st buf 1 0)) "child leaves the parent's session, tensor and diagnostic intact")
+    (check-exec lib st buf)
+    (check (and (fx= (session-call lib "alien_ml_ffi_destroy" st) 0) (= (session-id lib st) 0)
+                (= (call-c-fn (c-fn () -> c-ptr) (sym lib "alien_ml_ffi_live_state")) 0)
+                (fx= (session-call lib "alien_ml_ffi_destroy" st) -3)
+                (fx= (session-call lib "alien_ml_ffi_destroy" other) 0))
+      "destroy drops payloads and ignores stale tokens")
+    (let ((next (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (sym lib "alien_ml_ffi_create") 0 1)))
+      (check (and (> (session-id lib next) id) (not (= next st))
+                  (fx= (session-call lib "alien_ml_ffi_destroy" st) -3) (stats lib next buf 0 0)
+                  (fx= (dispose lib) -2) (fx= (session-call lib "alien_ml_ffi_destroy" next) 0))
+        "NULL backend defaults to auto; a stale token cannot affect a new session")
+      (check-fork lib next buf 'idle "child can also initialize after the parent destroys all sessions")
+      (check-fork lib next buf 'dispose "child can dispose an inherited empty registry on its first call")))
+  (session-call lib "alien_ml_ffi_gpu_is_cuda" 1)
+  (let ((closed (last-error-address lib)))
+    (check (and (fx= (dispose lib) 0) (equal (ffi-read-cstr closed 96) "ERR_CLOSED session is not live")
+                (equal (last-error lib) "ERR_INIT bridge unavailable")
+                (= (last-error-address lib) (last-error-address lib)))
+      "last-error pointers remain static across terminal bridge disposal"))
+  (check (and (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_thread_detach")) 0)
+              (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_shutdown")) 0)) "bridge and Alien runtime release cleanly"))
+
+;; Open with RTLD_NOW so missing imports cannot pass silently.
+(def- open-library ((path str)) -> int !ffi
+  (let ((lib (c-open path 2)))
+    (if (= lib 0) (error (cat "dlopen: " (str (ffi-read-cstr (c-error) 4096)))) lib)))
+
+;; Build the DSO and the worker in a private directory; leave no generated source files.
+(def- run-in ((wd str) (alien str) (nm str) (target str) (flags (list str))) -> nil (!ffi !exec !io !try)
+  (let* ((so (build-bridge wd alien target flags)) (worker-so (sh/path-join wd "worker.so")))
+    (checked-output (cons alien (append flags
+      (list "--lib" "--lib-prefix" "p1_worker_" "--lib-dir" "lib" "--link-shared" worker-so
+            "--link-lib" "dl" "--link-lib" "pthread" "--file" "tests/ml/rt_aln/p1_bridge_so_test.aln"))))
+    (let* ((lib (open-library so)) (worker (open-library worker-so)) (buf (c-calloc 1 96)))
+      (if (= buf 0) (error "test scratch allocation failed")
+        (unwind-protect (progn (check-symbols nm so lib) (exercise lib worker buf)) (c-free buf)))
+      (check (and (fx= (call-c-fn (c-fn () -> i32) (sym worker "p1_worker_alien_lib_shutdown")) 0)
+                  (fx= (c-close worker) 0) (fx= (c-close lib) 0)) "dlclose succeeds for the worker and bridge"))))
+
+;; Run from the repository root; the outer suite preflights the hosted compiler and nm.
+(def main () -> i64 (!ffi !io !fs-ro !exec !try)
+  (let* ((arch (s/trim (checked-output '("uname" "-m"))))
+         (target (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
+         (nm (sh/which "nm"))
+         (alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
+         (flags (hosted-flags (sh/getenv-or "ALIEN_RT_TEST_MODE" "o2"))))
+    (cond
+      ((null nm) (tk/skip-suite! "p1_bridge_so" "nm not found") 0)
+      ((not (or (equal arch "aarch64") (equal arch "x86_64")))
+       (tk/skip-suite! "p1_bridge_so" "requires x86-64 or AArch64 Linux") 0)
+      (t
+        (sh/with-temp-dir "alien_ml_bridge_" (lambda ((wd str)) (run-in wd alien nm target flags)))
+        (print "P1_BRIDGE_SO_OK")
+        0))))

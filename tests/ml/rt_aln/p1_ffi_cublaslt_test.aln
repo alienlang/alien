@@ -1,0 +1,337 @@
+;;; CPU-only native cuBLASLt ABI test. The callbacks are C-ABI entry points compiled from Alien.
+(import ffi.cublaslt :as lt)
+(import core.error :as rt)
+(import ffi.dl_loader :as dl)
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+
+;; Fail at the first wrong value, with a label specific to the boundary under test.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] " label)) 1) (error (cat "[FAIL] " label))))
+
+;; Only inspect a payload as a runtime error on the error arm.
+(def- code? ((r (pair sym any)) (code str)) -> bool
+  (and (eq (car r) 'err) (equal (rt/rt-err-code r) code)))
+
+;; Verify the original C status and the exact originating operation.
+(def- status? ((r (pair sym any)) (name str) (status i64)) -> bool
+  (and (code? r "ERR_CUDA") (equal (rt/rt-err-msg r) (cat name " failed: status=" (str status)))))
+
+;; Simulate a real opaque handle written through the C output cell.
+(def- mock-create ((out int)) -> i64 !ffi (ffi-write-ptr out 0 501) 0)
+
+;; Deliberately violate a successful vendor constructor's output contract.
+(def- mock-empty ((out int)) -> i64 0)
+
+;; Verify the handle passed back for destruction.
+(def- mock-destroy ((h int)) -> i64 (if (= h 501) 0 7))
+
+;; Validate compute and scale enums independently from the production constants.
+(def- mock-desc-create ((out int) (compute i64) (scale i64)) -> i64 !ffi
+  (if (and (= compute 68) (= scale 0)) (progn (ffi-write-ptr out 0 701) 0) 7))
+
+;; Remember every attempted destruction, latest first, including teardown errors.
+(def- record-destroy ((obj int)) -> i64 !ffi
+  (ffi-state-set (cons obj (ffi-state-get))) 0)
+
+;; Accept only the operation descriptor we created.
+(def- mock-desc-destroy ((desc int)) -> i64 !ffi
+  (record-destroy desc) (if (= desc 701) 0 7))
+
+;; Check every descriptor attribute's numeric ID, byte width and native representation.
+(def- mock-desc-set ((desc int) (attr i64) (data int) (size int)) -> i64 !ffi
+  (if (and (= desc 701)
+           (cond
+             ((= attr 3) (and (= size 4) (= (ffi-read-i32 data 0) 1)))
+             ((= attr 4) (and (= size 4) (= (ffi-read-i32 data 0) 0)))
+             ((= attr 7) (and (= size 4) (= (ffi-read-i32 data 0) 36)))
+             ((= attr 12) (and (= size 8) (= (ffi-read-i64 data 0) 8589934577)))
+             ((= attr 17) (and (= size 8) (= (ffi-read-ptr data 0) 4886718345)))
+             ((= attr 25) (and (= size 1) (= (ffi-read-u8 data 0) 1)))
+             (t nil))) 0 7))
+
+;; Encode small layout geometry directly in the opaque number so the launch can verify it.
+;; A separate case uses dimensions and a leading dimension that cannot fit in a C int.
+(def- mock-layout-create ((out int) (dtype i64) (rows int) (cols int) (ld i64)) -> i64 !ffi
+  (cond
+    ((and (= dtype 14) (= rows 4294967299) (= cols 4294967301) (= ld 4294967313))
+     (ffi-write-ptr out 0 901) 0)
+    ((and (> rows 0) (< rows 10) (> cols 0) (< cols 10) (>= ld rows) (< ld 99))
+     (ffi-write-ptr out 0 (+ (* dtype 1000000) (* rows 10000) (* cols 100) ld)) 0)
+    (t 7)))
+
+;; Let the test distinguish launch errors from a subsequent teardown error.
+(def- mock-layout-destroy ((layout int)) -> i64 !ffi
+  (record-destroy layout)
+  (cond ((= (mod layout 100) 98) 14) ((or (= layout 901) (> layout 10000)) 0) (t 7)))
+
+;; Verify layout order, signed batch count marshalling and 64-bit stride.
+(def- mock-layout-set ((layout int) (attr i64) (data int) (size int)) -> i64 !ffi
+  (if (and (= layout 901)
+           (cond ((= attr 1) (and (= size 4) (= (ffi-read-i32 data 0) 1)))
+                 ((= attr 5) (and (= size 4) (= (ffi-read-i32 data 0) -3)))
+                 ((= attr 6) (and (= size 8) (= (ffi-read-i64 data 0) -4294967313)))
+                 (t nil))) 0 7))
+
+;; Write a distinct preference handle through the out parameter.
+(def- mock-pref-create ((out int)) -> i64 !ffi (ffi-write-ptr out 0 801) 0)
+
+;; Accept only the preference we created.
+(def- mock-pref-destroy ((pref int)) -> i64 !ffi
+  (record-destroy pref) (if (= pref 801) 0 7))
+
+;; Check exact u64/u32 preference widths, including the high bits.
+(def- mock-pref-set ((pref int) (attr i64) (data int) (size int)) -> i64 !ffi
+  (if (and (= pref 801)
+           (cond ((= attr 1) (and (= size 8) (member (ffi-read-u64 data 0) '(0 512 18446744073709551615))))
+                 ((= attr 3) (and (= size 4) (= (ffi-read-i32 data 0) -1)))
+                 (t nil))) 0 7))
+
+;; Validate all four column-major layouts, including distinct C and D leading dimensions.
+(def- gemm-layouts? ((la int) (lb int) (lc int) (ld int)) -> bool
+  (let ((types (list (/ la 1000000) (/ lb 1000000) (/ lc 1000000) (/ ld 1000000))))
+    (and (member types '((0 0 0 0) (2 2 2 2) (14 14 0 0) (28 29 14 14)))
+         (member (mod la 1000000) '(70309 70398)) (= (mod lb 1000000) 70510)
+         (= (mod lc 1000000) 30511) (= (mod ld 1000000) 30512))))
+
+;; Exercise stack-passed outputs and report one chosen result or a deliberately malformed response.
+(def- mock-heuristic ((h int) (desc int) (la int) (lb int) (lc int) (ld int) (pref int) (cap i64) (out int) (count int))
+  -> i64 !ffi
+  (if (and (<= 501 h) (<= h 507) (= desc 701) (= pref 801)
+           (or (and (= cap 2) (= la 901) (= lb 902) (= lc 903) (= ld 904))
+               (and (= cap 1) (gemm-layouts? la lb lc ld))))
+    (progn
+      (ffi-write-i64 out 0 32001)
+      (ffi-write-i64 out 56 32008)
+      (ffi-write-i64 out 64 (cond ((= h 504) 513) ((= h 507) 0) (t 256)))
+      (if (= h 503) nil (ffi-write-i32 out 72 0))
+      (ffi-write-i32 count 0 (cond ((= h 502) 0) ((= h 505) (+ cap 1)) (t 1)))
+      0)
+    7))
+
+;; Verify all sixteen C parameters, including stack arguments and f32 host scalars.
+(def- mock-matmul ((h int) (desc int) (alpha int) (a int) (la int) (b int) (lb int) (beta int)
+                   (c int) (lc int) (d int) (ld int) (algo int) (ws int) (size int) (stream int)) -> i64 !ffi
+  (cond
+    ((not (and (= desc 701) (= a 101) (= b 201) (= d 401) (= stream 601) (f64= (ffi-read-f32 alpha 0) 1.25))) 7)
+    ((and (= h 501) (= la 901) (= lb 902) (= lc 903) (= ld 904) (= c 301) (f64= (ffi-read-f32 beta 0) -0.5)
+          (= algo 0) (= ws 4096) (= size 4294967552)) 0)
+    ((and (gemm-layouts? la lb lc ld) (not (= algo 0)) (= (ffi-read-i64 algo 0) 32001) (= (ffi-read-i64 algo 56) 32008)
+          (if (= h 507) (and (= size 0) (= ws 0) (= c 0) (f64= (ffi-read-f32 beta 0) 0.0))
+            (and (= size 256) (= ws 4096) (= c 301) (f64= (ffi-read-f32 beta 0) -0.5))))
+     (if (= h 506) 13 0))
+    (t 7)))
+
+;; Bind CPU callback addresses with the same signature as the vendor exports.
+(def- mock-api ((create i64)) -> lt/CublasLtApi !ffi
+  (lt/make-cublasltapi 0 0 create
+    (ffi-callback mock-destroy ((h c-ptr)) -> i32)
+    (ffi-callback mock-matmul ((h c-ptr) (desc c-ptr) (alpha c-ptr) (a c-ptr) (la c-ptr) (b c-ptr) (lb c-ptr)
+                             (beta c-ptr) (c c-ptr) (lc c-ptr) (d c-ptr) (ld c-ptr) (algo c-ptr) (ws c-ptr)
+                             (size u64) (stream c-ptr)) -> i32)
+    (ffi-callback mock-desc-create ((out c-ptr) (compute i32) (scale i32)) -> i32)
+    (ffi-callback mock-desc-destroy ((desc c-ptr)) -> i32)
+    (ffi-callback mock-desc-set ((desc c-ptr) (attr i32) (data c-ptr) (size u64)) -> i32)
+    (ffi-callback mock-layout-create ((out c-ptr) (dtype i32) (rows u64) (cols u64) (ld i64)) -> i32)
+    (ffi-callback mock-layout-destroy ((layout c-ptr)) -> i32)
+    (ffi-callback mock-layout-set ((layout c-ptr) (attr i32) (data c-ptr) (size u64)) -> i32)
+    (ffi-callback mock-pref-create ((out c-ptr)) -> i32)
+    (ffi-callback mock-pref-destroy ((pref c-ptr)) -> i32)
+    (ffi-callback mock-pref-set ((pref c-ptr) (attr i32) (data c-ptr) (size u64)) -> i32)
+    (ffi-callback mock-heuristic ((h c-ptr) (desc c-ptr) (la c-ptr) (lb c-ptr) (lc c-ptr) (ld c-ptr) (pref c-ptr)
+                                 (cap i32) (out c-ptr) (count c-ptr)) -> i32)
+    0 0 0 0 0 0 0 0 0 0 0
+    0 0 0 0 0 0 0 0 0 0 0))
+
+;; Exercise deterministic loader failures and the host's normal soname probing without needing a GPU.
+(def- check-loader () -> i64 (!ffi !io)
+  (let* ((default (lt/cublaslt-load!))
+         (host-ok (if (eq (car default) 'ok) (equal (lt/cublaslt-unload! (cdr default)) '(ok))
+                    (or (code? default "ERR_NO_CUBLASLT") (code? default "ERR_NO_SYMBOL"))))
+         (missing (lt/cublaslt-load-from! "/proc/self/fd/-1" ""))
+         (incomplete (lt/cublaslt-load-from! "libc.so.6" "")))
+    (+ (check "default loader returns a complete API or a classified failure" host-ok)
+       (check "missing DSO fails closed" (code? missing "ERR_DLOPEN"))
+       (check "incomplete DSO identifies the missing required symbol"
+         (and (code? incomplete "ERR_NO_SYMBOL") (equal (rt/rt-err-msg incomplete) "missing cublasLtCreate")))
+       (check "path with embedded NUL is rejected" (code? (lt/cublaslt-load-from! (cat "libc.so.6" (bytes-byte 0)) "") "ERR_INVALID_ARG"))
+       (check "null function address is not dispatched" (code? (lt/cublaslt-create (mock-api 0)) "ERR_NO_SYMBOL"))
+       (check "a successful status with no handle is rejected"
+         (code? (lt/cublaslt-create (mock-api (ffi-callback mock-empty ((out c-ptr)) -> i32))) "ERR_CUDA")))))
+
+;; Pin the exported enum groups and native heuristic layout independently of the loader.
+(def- check-constants () -> i64 !io
+  (+ (check "CUDA dtypes, cuBLAS operations and compute modes"
+       (equal (list (lt/CUDA_R_32F) (lt/CUDA_R_64F) (lt/CUDA_R_16F) (lt/CUDA_R_8I) (lt/CUDA_R_32I) (lt/CUDA_R_16BF)
+                    (lt/CUDA_R_8F_E4M3) (lt/CUDA_R_8F_E5M2) (lt/CUDA_R_4F_E2M1)
+                    (lt/CUBLAS_OP_N) (lt/CUBLAS_OP_T) (lt/CUBLAS_OP_C)
+                    (lt/CUBLAS_COMPUTE_32F) (lt/CUBLAS_COMPUTE_32F_PEDANTIC) (lt/CUBLAS_COMPUTE_64F)
+                    (lt/CUBLAS_COMPUTE_32I) (lt/CUBLAS_COMPUTE_32F_FAST_TF32)
+                    (lt/CUBLAS_DEFAULT_MATH) (lt/CUBLAS_PEDANTIC_MATH) (lt/CUBLAS_GEMM_DEFAULT) (lt/CUBLAS_GEMM_DEFAULT_TENSOR_OP))
+         '(0 1 2 3 10 14 28 29 33 0 1 2 68 69 70 72 77 0 2 -1 99)))
+     (check "cuBLASLt descriptor attributes and scale modes"
+       (equal (list (lt/CUBLASLT_MATMUL_DESC_TRANSA) (lt/CUBLASLT_MATMUL_DESC_TRANSB) (lt/CUBLASLT_MATMUL_DESC_EPILOGUE)
+                    (lt/CUBLASLT_MATMUL_DESC_BIAS_POINTER) (lt/CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER)
+                    (lt/CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD) (lt/CUBLASLT_MATMUL_DESC_A_SCALE_POINTER)
+                    (lt/CUBLASLT_MATMUL_DESC_B_SCALE_POINTER) (lt/CUBLASLT_MATMUL_DESC_C_SCALE_POINTER)
+                    (lt/CUBLASLT_MATMUL_DESC_D_SCALE_POINTER) (lt/CUBLASLT_MATMUL_DESC_AMAX_D_POINTER)
+                    (lt/CUBLASLT_MATMUL_DESC_FAST_ACCUM) (lt/CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE)
+                    (lt/CUBLASLT_MATMUL_DESC_A_SCALE_MODE) (lt/CUBLASLT_MATMUL_DESC_B_SCALE_MODE)
+                    (lt/CUBLASLT_MATRIX_SCALE_SCALAR_32F) (lt/CUBLASLT_MATRIX_SCALE_VEC16_UE4M3)
+                    (lt/CUBLASLT_MATRIX_SCALE_VEC32_UE8M0) (lt/CUBLASLT_MATRIX_SCALE_OUTER_VEC_32F))
+         '(3 4 7 8 11 12 17 18 19 20 21 25 26 31 32 0 1 2 3)))
+     (check "cuBLASLt layout attributes and epilogues"
+       (equal (list (lt/CUBLASLT_MATRIX_LAYOUT_TYPE) (lt/CUBLASLT_MATRIX_LAYOUT_ORDER) (lt/CUBLASLT_MATRIX_LAYOUT_ROWS)
+                    (lt/CUBLASLT_MATRIX_LAYOUT_COLS) (lt/CUBLASLT_MATRIX_LAYOUT_LD) (lt/CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT)
+                    (lt/CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET) (lt/CUBLASLT_MATRIX_LAYOUT_PLANE_OFFSET)
+                    (lt/CUBLASLT_ORDER_COL) (lt/CUBLASLT_ORDER_ROW)
+                    (lt/CUBLASLT_EPILOGUE_DEFAULT) (lt/CUBLASLT_EPILOGUE_RELU) (lt/CUBLASLT_EPILOGUE_BIAS)
+                    (lt/CUBLASLT_EPILOGUE_RELU_BIAS) (lt/CUBLASLT_EPILOGUE_RELU_AUX_BIAS) (lt/CUBLASLT_EPILOGUE_GELU)
+                    (lt/CUBLASLT_EPILOGUE_GELU_BIAS) (lt/CUBLASLT_EPILOGUE_GELU_AUX_BIAS) (lt/CUBLASLT_EPILOGUE_DRELU_BGRAD)
+                    (lt/CUBLASLT_EPILOGUE_DGELU_BGRAD) (lt/CUBLASLT_EPILOGUE_BGRADB) (lt/CUBLASLT_EPILOGUE_BGRADA))
+         '(0 1 2 3 4 5 6 7 0 1 1 2 4 6 134 32 36 164 152 208 512 256)))
+     (check "cuBLASLt preferences, transform attribute and heuristic layout"
+       (equal (list (lt/CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES) (lt/CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK)
+                    (lt/CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSA) (lt/cublaslt-heuristic-bytes)
+                    (lt/cublaslt-heuristic-workspace-offset) (lt/cublaslt-heuristic-state-offset)) '(1 3 2 96 64 72)))))
+
+;; Each fixture export has a unique return code; a wrong, duplicate or null binding fails at its slot.
+(def- verify-slots ((slots (list i64)) (id i64)) -> bool !ffi
+  (if (null slots) t
+    (let ((fp (car slots)))
+      (if (and (fx> fp 0) (fx= (call-c-fn (c-fn () -> i32) fp) id))
+        (verify-slots (cdr slots) (fx+ id 1))
+        (error (cat "wrong cuBLAS binding for stub " (str id)))))))
+
+;; Bracket stub calls with their hosted runtime lifecycle, without taking another loader reference.
+(def- fixture-call ((lib i64) (name str)) -> bool !ffi
+  (fx= (call-c-fn (c-fn () -> i32) (rt/rt-val (dl/dl-sym-req lib name))) 0))
+
+;; RTLD_NOW | RTLD_NOLOAD observes an existing mapping and cannot remap a closed library.
+(def- still-mapped? ((path str) (name str) (addr i64)) -> bool !ffi
+  (let ((resident (dl/dl-open-first (list path) 6)))
+    (and (rt/rt-ok? resident)
+         (let* ((lib (cdr resident)) (same (fx= (dl/dl-sym lib name) addr)))
+           (dl/dl-close lib) same))))
+
+;; Test both physical DSOs independently, so classic addresses cannot be resolved through Lt.
+(def- check-slots ((api lt/CublasLtApi) (lt-path str) (cb-path str)) -> i64 (!ffi !io)
+  (match api
+    ((lt/CublasLtApi l b create destroy matmul desc-create desc-destroy desc-set layout-create layout-destroy layout-set
+                     pref-create pref-destroy pref-set heuristic transform-create transform-destroy transform-set transform
+                     algo-check config-get config-set algo-ids algo-init cap-get version
+                     cb-create cb-destroy stream math sgemm dgemm sgemm-batch dgemm-batch workspace gemm-ex gemm-batch-ex)
+     (+ (check "all 35 cuBLASLt and classic cuBLAS slots bind in exact order"
+          (and (fixture-call l "alien_lib_init") (fixture-call b "alien_lib_init")
+               (verify-slots (list create destroy matmul desc-create desc-destroy desc-set layout-create layout-destroy layout-set
+                                   pref-create pref-destroy pref-set heuristic transform-create transform-destroy transform-set transform
+                                   algo-check config-get config-set algo-ids algo-init cap-get version) 1)
+               (verify-slots (list cb-create cb-destroy stream math sgemm dgemm sgemm-batch dgemm-batch workspace gemm-ex gemm-batch-ex) 25)))
+        (check "both stub runtimes shut down and loader references close"
+          (and (fixture-call l "alien_lib_thread_detach") (fixture-call b "alien_lib_thread_detach")
+               (fixture-call l "alien_lib_shutdown") (fixture-call b "alien_lib_shutdown")
+               (equal (lt/cublaslt-unload! api) '(ok))))
+        (check "both cuBLAS mappings survive their final dlclose"
+          (and (still-mapped? lt-path "cublasLtCreate" create) (still-mapped? cb-path "cublasCreate_v2" cb-create)))))))
+
+;; The runner supplies full fixture DSOs instead of relying on what happens to be installed on the host.
+(def- check-loaded-api () -> i64 (!ffi !io)
+  (let* ((dir (or (ffi-read-cstr (c-getenv "ALIEN_TEST_FFI_FIXTURES") 4096) (error "missing FFI fixtures")))
+         (lt-path (cat dir "/cublaslt.so")) (cb-path (cat dir "/cublas.so")))
+    (check-slots (rt/rt-val (lt/cublaslt-load-from! lt-path cb-path)) lt-path cb-path)))
+
+;; Exercise the whole descriptor, layout and preference lifecycle through indirect calls.
+(def- check-objects ((api lt/CublasLtApi)) -> i64 (!ffi !io)
+  (let* ((h (lt/cublaslt-create api))
+         (desc (lt/cublaslt-matmul-desc-create api (lt/CUBLAS_COMPUTE_32F) (lt/CUDA_R_32F)))
+         (layout (lt/cublaslt-layout-create api (lt/CUDA_R_16BF) 4294967299 4294967301 4294967313))
+         (pref (lt/cublaslt-pref-create api)))
+    (+ (check "handle creation" (equal h '(ok . 501)))
+       (check "descriptor creation" (equal desc '(ok . 701)))
+       (check "layout creation preserves 64-bit dimensions" (equal layout '(ok . 901)))
+       (check "preference creation" (equal pref '(ok . 801)))
+       (check "i32 descriptor attribute" (equal (lt/cublaslt-matmul-desc-set-i32! api (cdr desc)
+                                                       (lt/CUBLASLT_MATMUL_DESC_EPILOGUE) (lt/CUBLASLT_EPILOGUE_GELU_BIAS)) '(ok)))
+       (check "i8 descriptor attribute" (equal (lt/cublaslt-matmul-desc-set-i8! api (cdr desc)
+                                                     (lt/CUBLASLT_MATMUL_DESC_FAST_ACCUM) 1) '(ok)))
+       (check "i64 descriptor attribute" (equal (lt/cublaslt-matmul-desc-set-i64! api (cdr desc)
+                                                      (lt/CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD) 8589934577) '(ok)))
+       (check "pointer descriptor attribute" (equal (lt/cublaslt-matmul-desc-set-ptr! api (cdr desc)
+                                                          (lt/CUBLASLT_MATMUL_DESC_A_SCALE_POINTER) 4886718345) '(ok)))
+       (check "i32 layout order" (equal (lt/cublaslt-layout-set-i32! api (cdr layout) (lt/CUBLASLT_MATRIX_LAYOUT_ORDER)
+                                              (lt/CUBLASLT_ORDER_ROW)) '(ok)))
+       (check "signed i32 layout attribute" (equal (lt/cublaslt-layout-set-i32! api (cdr layout)
+                                                         (lt/CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT) -3) '(ok)))
+       (check "signed i64 layout attribute" (equal (lt/cublaslt-layout-set-i64! api (cdr layout)
+                                                         (lt/CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET) -4294967313) '(ok)))
+       (check "u64 preference including the high bit" (equal (lt/cublaslt-pref-set-u64! api (cdr pref)
+         (lt/CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES) 18446744073709551615) '(ok)))
+       (check "u32 preference including the high bit" (equal (lt/cublaslt-pref-set-u32! api (cdr pref)
+         (lt/CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK) 4294967295) '(ok)))
+       (check "out-of-range i32 rejected before dispatch" (code? (lt/cublaslt-matmul-desc-set-i32! api (cdr desc) 3 2147483648) "ERR_INVALID_ARG"))
+       (check "out-of-range u64 rejected before dispatch" (code? (lt/cublaslt-pref-set-u64! api (cdr pref) 1 18446744073709551616) "ERR_INVALID_ARG"))
+       (check "preference destroy" (equal (lt/cublaslt-pref-destroy api (cdr pref)) '(ok)))
+       (check "layout destroy" (equal (lt/cublaslt-layout-destroy api (cdr layout)) '(ok)))
+       (check "descriptor destroy" (equal (lt/cublaslt-matmul-desc-destroy api (cdr desc)) '(ok)))
+       (check "handle destroy" (equal (lt/cublaslt-destroy api (cdr h)) '(ok)))
+       (check "returns the failing vendor status" (status? (lt/cublaslt-destroy api 999) "cublasLtDestroy" 7)))))
+
+;; Exercise raw heuristic/matmul ABI with distinct register and stack argument values.
+(def- check-raw ((api lt/CublasLtApi)) -> i64 (!ffi !io)
+  (let* ((buf (dl/c-alloc 192))
+         (_ (if (= buf 0) (error "test scratch OOM") nil))
+         (alpha (ffi-ptr-add buf 96)) (beta (ffi-ptr-add buf 100))
+         (r (lt/cublaslt-algo-get-heuristic api 501 701 901 902 903 904 801 2 buf 192)))
+    (ffi-write-f32 alpha 0 1.25)
+    (ffi-write-f32 beta 0 -0.5)
+    (let ((n (+ (check "heuristic count and native result layout" (and (equal r '(ok . 1)) (= (ffi-read-i64 buf 0) 32001)
+                     (= (ffi-read-i64 buf 56) 32008) (= (ffi-read-u64 buf 64) 256) (= (ffi-read-i32 buf 72) 0) ))
+                (check "out-of-range heuristic count rejected" (code? (lt/cublaslt-algo-get-heuristic api 505 701 901 902 903 904 801 2 buf 192) "ERR_CUDA"))
+                (check "short heuristic output buffer rejected" (code? (lt/cublaslt-algo-get-heuristic api 501 701 901 902 903 904 801 2 buf 191) "ERR_INVALID_ARG"))
+                (check "misaligned heuristic output buffer rejected" (code? (lt/cublaslt-algo-get-heuristic api 501 701 901 902 903 904 801 1 beta 96) "ERR_INVALID_ARG"))
+                (check "matmul preserves all sixteen C arguments" (equal (lt/cublaslt-matmul api 501 701 alpha 101 901 201 902 beta 301 903
+                                                                             401 904 0 4096 4294967552 601) '(ok))))))
+      (dl/c-free buf)
+      n)))
+
+;; Common f32 geometry, using an adjusted A leading dimension to exercise cleanup failures.
+(def- f32-gemm ((api lt/CublasLtApi) (h i64) (lda i64) (ldb i64)) -> (pair sym any) !ffi
+  (lt/cublaslt-gemm-f32! api h 3 5 7 (lt/CUBLAS_OP_T) (lt/CUBLAS_OP_N) 1.25 101 lda 201 ldb -0.5 301 11 401 12 4096 512 601))
+
+;; Use a distinct output dtype and layout without changing the host f32 scalar format.
+(def- typed-gemm ((api lt/CublasLtApi) (a i64) (b i64) (c i64) (d i64)) -> (pair sym any) !ffi
+  (lt/cublaslt-gemm-typed! api 501 3 5 7 1 0 a b c d 1.25 101 9 201 10 -0.5 301 11 401 12 4096 512 601))
+
+;; Exercise the complete high-level setup, heuristic eligibility, enqueue and cleanup path.
+(def- check-gemms ((api lt/CublasLtApi)) -> i64 (!ffi !io)
+  (+ (check "f32 GEMM with distinct padded layouts" (equal (f32-gemm api 501 9 10) '(ok)))
+     (check "f16 GEMM with f32 scalars" (equal (typed-gemm api (lt/CUDA_R_16F) (lt/CUDA_R_16F) (lt/CUDA_R_16F) (lt/CUDA_R_16F)) '(ok)))
+     (check "bf16 GEMM with f32 C and D" (equal (typed-gemm api (lt/CUDA_R_16BF) (lt/CUDA_R_16BF) (lt/CUDA_R_32F) (lt/CUDA_R_32F)) '(ok)))
+     (check "FP8 GEMM with f32 accumulation" (equal (typed-gemm api (lt/CUDA_R_8F_E4M3) (lt/CUDA_R_8F_E5M2) (lt/CUDA_R_16BF) (lt/CUDA_R_16BF)) '(ok)))
+     (check "beta zero and zero-workspace algorithm" (equal (lt/cublaslt-gemm-f32! api 507 3 5 7 1 0
+       1.25 101 9 201 10 0.0 0 11 401 12 0 0 601) '(ok)))
+     (check "GEMM rejects invalid leading dimension" (code? (f32-gemm api 501 6 10) "ERR_INVALID_ARG"))
+     (check "GEMM rejects missing heuristic" (code? (f32-gemm api 502 9 10) "ERR_UNSUPPORTED"))
+     (check "GEMM rejects unwritten heuristic state" (code? (f32-gemm api 503 9 10) "ERR_UNSUPPORTED"))
+     (check "GEMM rejects oversized heuristic workspace" (code? (f32-gemm api 504 9 10) "ERR_CUDA"))
+     (check "reports teardown failure after a successful launch" (status? (f32-gemm api 501 98 10) "cublasLtMatrixLayoutDestroy" 14))))
+
+;; Assert exact reverse-acquisition cleanup even after failures in setup or enqueue.
+(def- check-cleanup ((api lt/CublasLtApi)) -> i64 (!ffi !io)
+  (ffi-state-set nil)
+  (let* ((partial (f32-gemm api 501 98 99)) (partial-order (ffi-state-get)))
+    (ffi-state-set nil)
+    (let* ((launched (f32-gemm api 506 98 10)) (launch-order (ffi-state-get)))
+      (ffi-state-set nil)
+      (+ (check "partial setup cleans up only acquired objects" (and (status? partial "cublasLtMatrixLayoutCreate" 7)
+                                                                    (equal partial-order '(701 70398))))
+         (check "failed launch cleans up in reverse order and preserves its error"
+           (and (status? launched "cublasLtMatmul" 13) (equal launch-order '(701 70398 70510 30511 30512 801))))))))
+
+;; Run the test without loading a CUDA context or using any GPU device memory.
+(def xa-cli-main () (!ffi !io)
+  (let* ((api (mock-api (ffi-callback mock-create ((out c-ptr)) -> i32)))
+         (passed (+ (check-loader) (check-constants) (check-loaded-api)
+                    (check-objects api) (check-raw api) (check-gemms api) (check-cleanup api))))
+    (print (cat "P1_FFI_CUBLASLT_PASS " (str passed)))
+    0))
