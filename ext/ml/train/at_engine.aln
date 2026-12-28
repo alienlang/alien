@@ -1,7 +1,7 @@
 ;;; ext/ml/train/at_engine.aln -- Pure-Alien AlienTrain-GPU Engine & Exact 32 C-ABI v2 Exports.
 ;;;
 ;;; Zero nvcc, zero libcudart, zero .cu/.cuh. Reuses ext/ml/hopper/h100_cu_driver.c (+0 C LOC) and
-;;; freestanding Typed Alien-S at_arena_leaves.o for canonical 3-way Lean4/Pure-Alien/C slab planning.
+;;; freestanding Typed Alien-S engine_train_arena.als for canonical 3-way Lean4/Pure-Alien/C slab planning.
 
 (module at_engine
   (import at_cuda_ffi :as cu)

@@ -111,22 +111,17 @@
         ((try-c-probe cc busr nil dir (cat "plb" tag)) (make-ctool cc busr nil))
         (t (probe-plain-c-loop (cdr ccs) dir (fx+ idx 1)))))))
 
-;; Compiles freestanding Typed Alien-S ext/ml/vlm/vlm_arena_leaves.aln via atomic fail-closed builder.
-(def- build-vlm-leaves ((out-o str)) -> i64 (!io !fs-ro !exec)
-  (let ((ar (env-or-empty "ALIEN_RUN"))
-        (al (env-or-empty "ALIEN"))
+;; Compiles and verifies the freestanding Typed Alien-S arena planner.
+(def- build-vlm-arena ((out-o str)) -> i64 (!io !fs-ro !exec)
+  (let ((al (env-or-empty "ALIEN"))
         (av (env-or-empty "ALIEN_IR_VERIFY")))
-    (run-step "build+verify vlm_arena_leaves.o" nil
-              (list (if (equal ar "") "./build/alien-run" ar)
-                    "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                    "--src" "ext/ml/vlm/vlm_arena_leaves.aln"
-                    "--quoted-def" "xa-vlm-arena-leaves-src"
-                    "--out" out-o
-                    "--alien" (if (equal al "") "./build/alien" al)
-                    "--verifier" (if (equal av "") "./build/alien-ir-verify" av)))))
+    (run-step "build+verify vlm_arena.o" nil
+              (list (if (equal al "") "./build/alien" al) "-O2" "--verify-ir"
+                    "--ir-verify-bin" (if (equal av "") "./build/alien-ir-verify" av)
+                    "--file" "ext/ml/rt_aln/engines/engine_vlm_arena.als" "--out-obj" out-o))))
 
 ;; Builds Pure-Alien libalien_vlm_cuda.so linked against GPU-free mock CUDA Driver + cuBLASLt.
-(def- build-mock-engine-so ((tool CxxTool) (dir str) (leaves-o str) (so-out str)) -> i64 (!io !fs-ro !exec)
+(def- build-mock-engine-so ((tool CxxTool) (dir str) (arena-o str) (so-out str)) -> i64 (!io !fs-ro !exec)
   (let* ((cc (cxxtool-cc tool))
          (ldx (cxxtool-ld-extra tool))
          (al (let ((v (env-or-empty "ALIEN"))) (if (equal v "") "./build/alien" v)))
@@ -150,7 +145,7 @@
     (if (fx= r1 0)
       (run-step "link mock libalien_vlm_cuda.so" nil
                 (append (list cc "-shared" "-Wl,-z,nodelete" "-Wl,--version-script=ext/ml/vlm/vlm_exports.map")
-                        (append ldx (list eng-o leaves-o mock-o mock-st-o "-lstdc++" "-lpthread" "-ldl" "-lm" "-o" so-out))))
+                        (append ldx (list eng-o arena-o mock-o mock-st-o "-lstdc++" "-lpthread" "-ldl" "-lm" "-o" so-out))))
       1)))
 
 ;; Resolves the Alien compiler the suites build their drivers with.
@@ -363,13 +358,13 @@
          (cxx (probe-cxx-loop cxx-cands dir 0))
          (tsan-c (probe-tsan-loop c-cands dir 0))
          (ctool (if (null tsan-c) (probe-plain-c-loop c-cands dir 0) tsan-c))
-         (leaves-o (sh/path-join dir "vlm_arena_leaves.o"))
+         (arena-o (sh/path-join dir "vlm_arena.o"))
          (so-path (sh/path-join dir "libalien_vlm_cuda.so"))
          (r-host (if (null cxx)
                    (progn (print "[SKIP] verify-vlm Pure-Alien FFI whitebox: no C++ compiler found") 0)
-                   (let ((rl (build-vlm-leaves leaves-o)))
+                   (let ((rl (build-vlm-arena arena-o)))
                      (if (fx= rl 0)
-                       (let ((rs (build-mock-engine-so cxx dir leaves-o so-path)))
+                       (let ((rs (build-mock-engine-so cxx dir arena-o so-path)))
                          (if (fx= rs 0) (run-ffi-suite cxx dir so-path) 1))
                        1))))
          (r-gz (if (null ctool)

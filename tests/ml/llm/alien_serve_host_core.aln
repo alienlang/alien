@@ -206,7 +206,7 @@
 
 
 ;; Section 3 & 4: Diagnostic C-ABI + launch descriptor invariants (4a..4f + boundary pins). The Pure-Alien step validator
-;; (as_leaf_validate_step_desc in ext/ml/serve/as_plan_leaves.aln) reports a finer code per violated rule than the legacy
+;; (as_leaf_validate_step_desc in ext/ml/rt_aln/engines/engine_serve_plan.als) reports a finer code per violated rule than the legacy
 ;; engine's -8 / -9 / -10 / -11: -11 token position, -14 decode-row ownership, -15 decode position / kv_len, -16 prefill seq
 ;; slot, -17 prefill token range or overlap, -18 prefill kv_len / orphan tokens, -19 logits token index, -20 temperature,
 ;; -21 top_p.

@@ -7,7 +7,7 @@
 ;;; 2. All 14 PTX emitter modules ext/ml/serve/as_ptx_*.aln are --caps none pure.
 ;;; 3. All 99 AlienServe kernels (95 sm_80 + 95 sm_90a C-ABI + 4 sm_90a Hopper RS-WGMMA+TMA) pass
 ;;;    ptx_emit_cabi_verify + ml.ptx_verify_o2 + gpu_verify_sm90a + ml.ptx_verify_isa + ml.ptx_parse.
-;;; 4. as_plan_leaves.o AND as_fsm_leaves.o have 0 undefined symbols and ALL global symbols HIDDEN
+;;; 4. as_plan.o AND as_fsm.o have 0 undefined symbols and ALL global symbols HIDDEN
 ;;;    (0 `GLOBAL DEFAULT`), and no emitted Serve PTX touches memory (ld.*, atom, red, cp.async, st) through a nullable
 ;;;    `desc` / `d_shared_blks` pointer without a predicate proving it non-null (CFG fixed-point taint / proof check
 ;;;    over all 17 PTX module builds, with 35 negative and 6 positive self-test fixtures and an O(V+E) scaling check).
@@ -1254,7 +1254,7 @@
          (dl-o (cat td "/dl_probe.o")) (dl-bin (cat td "/dl_probe_bin"))
          (alien (resolve-tool "ALIEN" '("build/alien" "alien"))))
     (sh/exec-timeout 10 nil (list "mkdir" "-p" mk) "")
-    (sh/exec-timeout 30 nil (list "sh" "-c" (cat "cp -p " td "/as_host_engine.o " td "/as_plan_leaves.o " td "/as_fsm_leaves.o " td "/as_cu_drv.o " td "/as_exports.map " td "/.as_fsm_leaves.tools " mk "/")) "")
+    (sh/exec-timeout 30 nil (list "sh" "-c" (cat "cp -p " td "/as_host_engine.o " td "/as_plan.o " td "/as_fsm.o " td "/as_cu_drv.o " td "/as_exports.map " td "/.as_als.tools " mk "/")) "")
     (sh/exec-timeout 10 nil (list "ln" "-sf" "libcuda.so.1" (cat td "/libcuda.so")) "")
     (let ((cr (sh/exec-timeout 60 nil (list alien "-O2" "--verify-ir" "--out-obj" dl-o "--file"
                                                            "tests/ml/w16_pure_drivers/serve_dlopen_probe.aln") "")))
@@ -1317,9 +1317,9 @@
     (check-exports-quoted! td)
     (print "[PASS] exports-map generator ignores 49 quoted fake export-c strings (one per literal AND one multi-line literal) and 49 export-shaped lists inside '( (quote ( `( #( data, and still finds real top-level forms after `;` in strings / odd-quote comments")
     ;; Both freestanding Typed Alien-S leaf objects: 0 undefined symbols and every global symbol HIDDEN.
-    (check-leaf-hidden! "as_plan_leaves.o" pl-obj)
-    (check-leaf-hidden! "as_fsm_leaves.o" fl-obj)
-    (print "[PASS] as_plan_leaves.o + as_fsm_leaves.o: nm -u == 0, 0 GLOBAL DEFAULT, ALL GLOBAL HIDDEN")
+    (check-leaf-hidden! "as_plan.o" pl-obj)
+    (check-leaf-hidden! "as_fsm.o" fl-obj)
+    (print "[PASS] as_plan.o + as_fsm.o: nm -u == 0, 0 GLOBAL DEFAULT, ALL GLOBAL HIDDEN")
     ;; The REAL h100_cu_driver.c shim: same flags as the Makefile, plus Clang trapping UBSan when clang is present.
     (let ((dr (sh/exec-timeout 120 nil
                 (append (list ccomp "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror"
@@ -1939,8 +1939,8 @@
 
     ;; 4. Compile Pure-Alien objects + hidden Typed Alien-S leaves + real h100_cu_driver.c (+0 C LOC)
     (let* ((as-obj (cat td "/as_host_engine.o"))
-           (pl-obj (cat td "/as_plan_leaves.o"))
-           (fl-obj (cat td "/as_fsm_leaves.o"))
+           (pl-obj (cat td "/as_plan.o"))
+           (fl-obj (cat td "/as_fsm.o"))
            (drv-obj (cat td "/as_cu_drv.o"))
            (mk (sh/exec-timeout 240 nil
                  (list "make" "-C" "ext/ml/serve" (cat "BUILD_DIR=" td)

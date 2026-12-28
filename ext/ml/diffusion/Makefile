@@ -13,8 +13,9 @@ HOST_ABS       := $(abspath $(HOST_BUILD_DIR))
 ALIEN_DEP      := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
 ALIEN_RUN_DEP  := $(if $(findstring /,$(ALIEN_RUN)),$(ALIEN_RUN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_RUN)" ] && [ -x "$$d/$(ALIEN_RUN)" ]; then printf '%s' "$$d/$(ALIEN_RUN)"; break; fi; done),$(ALIEN_RUN)))
 VERIFIER_DEP   := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_IR_VERIFY)" ] && [ -x "$$d/$(ALIEN_IR_VERIFY)" ]; then printf '%s' "$$d/$(ALIEN_IR_VERIFY)"; break; fi; done),$(ALIEN_IR_VERIFY)))
-LEAF_TOOL_KEY  := $(ALIEN_DEP)|$(ALIEN_RUN_DEP)|$(VERIFIER_DEP)
-LEAF_TOOL_STAMP := $(HOST_BUILD_DIR)/.ad_leaves.tools
+ALS_TOOL_KEY   := $(ALIEN_DEP)|$(VERIFIER_DEP)
+ALS_TOOL_STAMP := $(HOST_BUILD_DIR)/.ad_als.tools
+ALS_DIR        := ../rt_aln/engines
 
 AD_PTX_SRCS := $(ALIEN_LIB)/common_util.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_all.aln \
                $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_norm.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_ops.aln \
@@ -48,15 +49,15 @@ ALN_SRCS := diff_slab.aln diff_scheduler.aln diff_ffi.aln \
 
 .DEFAULT_GOAL := all
 
-.PHONY: all cuda clean test-host test-aln test-interpose test-gate-mock test-cupti-leaves test-interpose-leaves ptx-check test-gpu sanitizer-check gpu-all force-leaf-tools
+.PHONY: all cuda clean test-host test-aln test-interpose test-gate-mock test-audit-kernels ptx-check test-gpu sanitizer-check gpu-all force-als-tools
 
 all: cuda ptx-check
 
-force-leaf-tools:
+force-als-tools:
 
-$(LEAF_TOOL_STAMP): force-leaf-tools | $(HOST_BUILD_DIR)
+$(ALS_TOOL_STAMP): force-als-tools | $(HOST_BUILD_DIR)
 	@set -eu; cur=$$(cat "$@" 2>/dev/null || true); \
-	if [ "$$cur" != "$(LEAF_TOOL_KEY)" ]; then printf '%s' "$(LEAF_TOOL_KEY)" > "$@"; fi
+	if [ "$$cur" != "$(ALS_TOOL_KEY)" ]; then printf '%s' "$(ALS_TOOL_KEY)" > "$@"; fi
 
 cuda: $(BUILD_DIR)/libalien_diffusion_cuda.so
 
@@ -75,7 +76,7 @@ $(HOST_BUILD_DIR)/test_host: $(HOST_BUILD_DIR)/test_host.o | $(HOST_BUILD_DIR)
 	  $(CC) -std=c11 -O2 -x c -c - -o $(HOST_BUILD_DIR)/test_host_main.o
 	$(CC) -O2 $(HOST_BUILD_DIR)/test_host_main.o $(HOST_BUILD_DIR)/test_host.o -lpthread -ldl -lm -o $@
 
-test-host: $(HOST_BUILD_DIR)/test_host test-cupti-leaves test-interpose-leaves
+test-host: $(HOST_BUILD_DIR)/test_host test-audit-kernels
 	$(HOST_BUILD_DIR)/test_host
 
 $(HOST_BUILD_DIR)/test_aln_wave1.o: test_aln_wave1.aln diff_slab.aln diff_scheduler.aln | $(HOST_BUILD_DIR)
@@ -99,14 +100,13 @@ $(HOST_BUILD_DIR)/diff_cli_host.o: $(ALN_SRCS) | $(HOST_BUILD_DIR)
 $(HOST_BUILD_DIR)/diff_cli_host: $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_DIR)/test_ffi_stub.o
 	$(CC) -O2 $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_DIR)/test_ffi_stub.o -lm -lpthread -o $@
 
-# Zero-UND freestanding Typed Alien-S policy leaves of the LD_PRELOAD interposer (arm/hit counters, atomic init, CAS bootstrap carve).
-$(HOST_BUILD_DIR)/ad_interpose_leaves.o: ad_interpose_leaves.aln ../kernels/build_fs_leaf_obj.aln Makefile $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(LEAF_TOOL_STAMP) | $(HOST_BUILD_DIR)
-	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB)" ../kernels/build_fs_leaf_obj.aln \
-	  --src ad_interpose_leaves.aln --quoted-def xa-ad-interpose-leaves-src --out "$@" \
-	  --alien "$(ALIEN_DEP)" --verifier "$(VERIFIER_DEP)" --visibility hidden
+# Freestanding Typed Alien-S halves of the allocation audit: ad_interpose.o is the policy of the LD_PRELOAD interposer
+# (arm/hit counters, atomic init, CAS bootstrap carve), ad_cupti.o the callback classification of the CUPTI gate.
+$(HOST_BUILD_DIR)/ad_%.o: $(ALS_DIR)/engine_diffusion_%.als Makefile $(ALIEN_DEP) $(VERIFIER_DEP) $(ALS_TOOL_STAMP) | $(HOST_BUILD_DIR)
+	"$(ALIEN)" -O2 --hidden --verify-ir --ir-verify-bin "$(VERIFIER_DEP)" --file "$<" --out-obj "$@"
 
-$(HOST_BUILD_DIR)/libad_malloc_interpose.so: ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose_leaves.o | $(HOST_BUILD_DIR)
-	$(CC) -O2 -Wall -Wextra -shared -fPIC ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose_leaves.o -ldl -o $@
+$(HOST_BUILD_DIR)/libad_malloc_interpose.so: ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o | $(HOST_BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -shared -fPIC ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o -ldl -o $@
 
 # Unit-test copy of the interposer: libc symbols and guard API renamed so the real wrappers can be driven white-box.
 AD_UT_RENAMES := -Dmalloc=ad_ut_malloc -Dcalloc=ad_ut_calloc -Drealloc=ad_ut_realloc -Dfree=ad_ut_free \
@@ -114,16 +114,16 @@ AD_UT_RENAMES := -Dmalloc=ad_ut_malloc -Dcalloc=ad_ut_calloc -Drealloc=ad_ut_rea
   -Dad_host_alloc_guard_reset_and_arm=ad_ut_reset_and_arm -Dad_host_alloc_guard_disarm=ad_ut_disarm \
   -Dad_host_alloc_guard_hits=ad_ut_hits
 
-$(HOST_BUILD_DIR)/libad_interpose_ut.so: ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose_leaves.o | $(HOST_BUILD_DIR)
-	$(CC) -O2 -Wall -Wextra -shared -fPIC -DAD_INTERPOSE_UT $(AD_UT_RENAMES) ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose_leaves.o -ldl -o $@
+$(HOST_BUILD_DIR)/libad_interpose_ut.so: ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o | $(HOST_BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -shared -fPIC -DAD_INTERPOSE_UT $(AD_UT_RENAMES) ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o -ldl -o $@
 
 # Second copy named libcuda.mock.so (all exports renamed ad_mk_*): its basename matches the "libcuda.*" caller filter, so
 # malloc(64) issued from inside it must record 0 hits while the same call from the libad_interpose_ut.so copy records 1.
 AD_MK_RENAMES := $(subst ad_ut_,ad_mk_,$(AD_UT_RENAMES)) -Dad_ia_ut_state=ad_mk_state -Dad_ia_ut_pool=ad_mk_pool \
   -Dad_ia_ut_tls_hook=ad_mk_tls_hook -Dad_ia_ut_is_driver_lib=ad_mk_is_driver_lib -Dad_ia_ut_malloc_here=ad_mk_malloc_here
 
-$(HOST_BUILD_DIR)/libcuda.mock.so: ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose_leaves.o | $(HOST_BUILD_DIR)
-	$(CC) -O2 -Wall -Wextra -shared -fPIC -DAD_INTERPOSE_UT $(AD_MK_RENAMES) ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose_leaves.o -ldl -o $@
+$(HOST_BUILD_DIR)/libcuda.mock.so: ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o | $(HOST_BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -shared -fPIC -DAD_INTERPOSE_UT $(AD_MK_RENAMES) ad_malloc_interpose.c $(HOST_BUILD_DIR)/ad_interpose.o -ldl -o $@
 
 # Production-path probe DSOs (generated, zero tracked C): each calls the REAL malloc/free, so under
 # LD_PRELOAD=libad_malloc_interpose.so the production wrappers and guard counters see the call. libcuda.probe.so matches the
@@ -298,21 +298,11 @@ $(BUILD_DIR)/ad_slab_c_bridge.o: ad_slab_c_bridge.aln diff_slab.aln $(ALIEN) | $
 	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix ad_slab_ --lib-dir . --lib-dir "$(ALIEN_LIB)" \
 	  --out-obj "$@" --file ad_slab_c_bridge.aln
 
-# CUPTI subscribe surface + Typed Alien-S classification leaves
-$(HOST_BUILD_DIR)/ad_cupti_leaves.o: ad_cupti_leaves.aln ../kernels/build_fs_leaf_obj.aln Makefile $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(LEAF_TOOL_STAMP) | $(HOST_BUILD_DIR)
-	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB)" ../kernels/build_fs_leaf_obj.aln \
-	  --src ad_cupti_leaves.aln --quoted-def xa-ad-cupti-leaves-src --out "$@" \
-	  --alien "$(ALIEN_DEP)" --verifier "$(VERIFIER_DEP)" --visibility hidden
-
-test-cupti-leaves: $(HOST_BUILD_DIR)/ad_cupti_leaves.o test_cupti_leaves.aln
-	"$(ALIEN)" -O2 --lib-dir "$(ALIEN_LIB)" --out-obj $(HOST_BUILD_DIR)/test_cupti_leaves.o --file test_cupti_leaves.aln
-	$(CC) -O2 $(HOST_BUILD_DIR)/test_cupti_leaves.o $(HOST_BUILD_DIR)/ad_cupti_leaves.o -lpthread -ldl -lm -o $(HOST_BUILD_DIR)/test_cupti_leaves
-	$(HOST_BUILD_DIR)/test_cupti_leaves
-
-test-interpose-leaves: $(HOST_BUILD_DIR)/ad_interpose_leaves.o test_interpose_leaves.aln
-	"$(ALIEN)" -O2 --lib-dir "$(ALIEN_LIB)" --out-obj $(HOST_BUILD_DIR)/test_interpose_leaves.o --file test_interpose_leaves.aln
-	$(CC) -O2 $(HOST_BUILD_DIR)/test_interpose_leaves.o $(HOST_BUILD_DIR)/ad_interpose_leaves.o -lpthread -ldl -lm -o $(HOST_BUILD_DIR)/test_interpose_leaves
-	$(HOST_BUILD_DIR)/test_interpose_leaves
+# Boundary checks of both audit kernels, without CUDA, CUPTI or LD_PRELOAD.
+test-audit-kernels: $(ALIEN_DEP) | $(HOST_BUILD_DIR)
+	"$(ALIEN)" -O2 --lib-dir "$(ALIEN_LIB)" --file ../../../tests/ml/rt_aln/engines/p3_engine_pure_deps_test.aln \
+	  --link-exe $(HOST_BUILD_DIR)/test_audit_kernels --link-lib dl
+	cd ../../.. && ALIEN="$(abspath $(ALIEN_DEP))" P3_ENGINE_KERNELS=diffusion $(HOST_ABS)/test_audit_kernels
 
 $(BUILD_DIR)/ad_cupti_shim.o: ad_cupti_gate.cpp | $(BUILD_DIR)
 	g++ -O2 -std=c++17 -I$(CUDA_ROOT)/include -I$(CUDA_ROOT)/extras/CUPTI/include -c ad_cupti_gate.cpp -o $@
@@ -320,8 +310,8 @@ $(BUILD_DIR)/ad_cupti_shim.o: ad_cupti_gate.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/ad_cupti_gate_aln.o: ad_cupti_gate.aln ad_slab_c_bridge.aln diff_slab.aln | $(BUILD_DIR)
 	"$(ALIEN)" -O2 --lib-dir . --lib-dir "$(ALIEN_LIB)" --out-obj "$@" --file ad_cupti_gate.aln
 
-$(BUILD_DIR)/ad_cupti_gate: $(BUILD_DIR)/ad_cupti_gate_aln.o $(BUILD_DIR)/ad_cupti_shim.o $(HOST_BUILD_DIR)/ad_cupti_leaves.o $(BUILD_DIR)/libalien_diffusion_cuda.so $(HOST_BUILD_DIR)/libad_malloc_interpose.so | $(BUILD_DIR)
-	g++ -O2 $(BUILD_DIR)/ad_cupti_gate_aln.o $(BUILD_DIR)/ad_cupti_shim.o $(HOST_BUILD_DIR)/ad_cupti_leaves.o -L$(BUILD_DIR) -L$(CUDA_LIB) -L$(CUDA_ROOT)/extras/CUPTI/lib64 \
+$(BUILD_DIR)/ad_cupti_gate: $(BUILD_DIR)/ad_cupti_gate_aln.o $(BUILD_DIR)/ad_cupti_shim.o $(HOST_BUILD_DIR)/ad_cupti.o $(BUILD_DIR)/libalien_diffusion_cuda.so $(HOST_BUILD_DIR)/libad_malloc_interpose.so | $(BUILD_DIR)
+	g++ -O2 $(BUILD_DIR)/ad_cupti_gate_aln.o $(BUILD_DIR)/ad_cupti_shim.o $(HOST_BUILD_DIR)/ad_cupti.o -L$(BUILD_DIR) -L$(CUDA_LIB) -L$(CUDA_ROOT)/extras/CUPTI/lib64 \
 	    -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,$(CUDA_LIB) -Wl,-rpath,$(CUDA_ROOT)/extras/CUPTI/lib64 \
 	    -lalien_diffusion_cuda -lcudart -lcuda -lcupti -ldl -lpthread -o $@
 

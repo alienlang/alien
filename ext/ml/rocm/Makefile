@@ -3,8 +3,6 @@ REPO ?= ../../..
 CC ?= cc
 ALIEN ?= $(REPO)/build/alien
 ALIEN_FMT ?= $(REPO)/build/alien-fmt
-ALIEN_RUN ?= $(REPO)/build/alien-run
-ALIEN_VERIFIER ?= $(REPO)/build/alien-ir-verify
 BUILD_DIR ?= $(REPO)/build/rocm
 ROCM_ROOT ?= /opt/rocm
 
@@ -16,18 +14,16 @@ ROCM_CLI_LIBS = -L$(ROCM_ROOT)/lib -Wl,-rpath,$(ROCM_ROOT)/lib -Wl,--as-needed \
 
 PURE_ALN_SRCS := rocm_abi.aln rocm_fp8.aln rocm_loans.aln rocm_lt_cache.aln rocm_kernels.aln
 FFI_ALN_SRCS := rocm_drv.aln rocm_c_abi.aln rocm_bench_cli.aln
-ALL_ALN_SRCS := $(PURE_ALN_SRCS) rocm_leaves.aln $(FFI_ALN_SRCS)
+ALL_ALN_SRCS := $(PURE_ALN_SRCS) $(FFI_ALN_SRCS)
 BUILD_DEPS := $(ALIEN) $(ALL_ALN_SRCS) $(shell find $(REPO)/lib -name '*.aln')
 
-.PHONY: all lib cli leaves check clean
+.PHONY: all lib cli check clean
 
 all: lib cli
 
 lib: $(BUILD_DIR)/libalien_rocm_rt.so
 
 cli: $(BUILD_DIR)/alien_rocm_bench
-
-leaves: $(BUILD_DIR)/rocm_leaves.o
 
 EXPORTED_C_SYMS := \
   alien_rocm_backend_id alien_rocm_device_type alien_rocm_init_device alien_rocm_thread_is_capturing \
@@ -36,17 +32,6 @@ EXPORTED_C_SYMS := \
   alien_embed_hip_rmsnorm_bf16 alien_embed_hip_flash_varlen_bf16 alien_embed_hip_pool_bf16 \
   alien_serve_hip_embed_lookup alien_serve_hip_rmsnorm alien_serve_hip_gemv_bf16 \
   alien_serve_hip_decode_attn_bf16
-
-$(BUILD_DIR)/rocm_leaves.o: $(ALIEN) $(ALIEN_RUN) $(ALIEN_VERIFIER) $(REPO)/ext/ml/kernels/build_fs_leaf_obj.aln rocm_leaves.aln
-	@mkdir -p $(BUILD_DIR)
-	$(ALIEN_RUN) --lib-dir $(REPO)/lib $(REPO)/ext/ml/kernels/build_fs_leaf_obj.aln \
-	  --src $(REPO)/ext/ml/rocm/rocm_leaves.aln --quoted-def xa-rocm-leaves-src --out $@ \
-	  --alien $(ALIEN) --verifier $(ALIEN_VERIFIER)
-
-$(BUILD_DIR)/librocm_leaves.a: $(BUILD_DIR)/rocm_leaves.o
-	@mkdir -p $(BUILD_DIR)
-	rm -f $@
-	ar rcs $@ $<
 
 $(BUILD_DIR)/rocm_c_abi.o: $(BUILD_DEPS)
 	@mkdir -p $(BUILD_DIR)
@@ -62,13 +47,12 @@ $(BUILD_DIR)/rocm_rt.ver: Makefile
 	@for s in $(EXPORTED_C_SYMS); do printf '    %s;\n' "$$s" >> $@; done
 	@printf '  local: *;\n};\n' >> $@
 
-$(BUILD_DIR)/libalien_rocm_rt.so: $(BUILD_DIR)/rocm_c_abi.o $(BUILD_DIR)/librocm_leaves.a $(BUILD_DIR)/rocm_rt.ver
+$(BUILD_DIR)/libalien_rocm_rt.so: $(BUILD_DIR)/rocm_c_abi.o $(BUILD_DIR)/rocm_rt.ver
 	@mkdir -p $(BUILD_DIR)
 	rm -f $@.tmp
 	$(CC) -shared -Wl,-soname,libalien_rocm_rt.so -Wl,-z,noexecstack -Wl,-z,defs \
 	  -Wl,--version-script,$(BUILD_DIR)/rocm_rt.ver \
-	  -Wl,--exclude-libs,librocm_leaves.a \
-	  -o $@.tmp $(BUILD_DIR)/rocm_c_abi.o $(BUILD_DIR)/librocm_leaves.a $(ROCM_SO_LIBS)
+	  -o $@.tmp $(BUILD_DIR)/rocm_c_abi.o $(ROCM_SO_LIBS)
 	@exp=$$(mktemp); got=$$(mktemp); \
 	  trap 'rm -f "$$exp" "$$got"' EXIT; \
 	  printf '%s\n' $(EXPORTED_C_SYMS) | LC_ALL=C sort > "$$exp"; \
@@ -80,10 +64,10 @@ $(BUILD_DIR)/libalien_rocm_rt.so: $(BUILD_DIR)/rocm_c_abi.o $(BUILD_DIR)/librocm
 	  fi; \
 	  mv -f $@.tmp $@
 
-$(BUILD_DIR)/alien_rocm_bench: $(BUILD_DIR)/rocm_bench_cli.o $(BUILD_DIR)/librocm_leaves.a
+$(BUILD_DIR)/alien_rocm_bench: $(BUILD_DIR)/rocm_bench_cli.o
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -Wl,-z,noexecstack \
-	  -o $@ $(BUILD_DIR)/rocm_bench_cli.o $(BUILD_DIR)/librocm_leaves.a $(ROCM_CLI_LIBS)
+	  -o $@ $(BUILD_DIR)/rocm_bench_cli.o $(ROCM_CLI_LIBS)
 
 check:
 	$(ALIEN_FMT) --check $(ALL_ALN_SRCS)
@@ -91,17 +75,13 @@ check:
 	  $(ALIEN) --lib-dir $(REPO)/lib --lib-dir . --caps none --check-only --file "$$f" || exit 1; \
 	done
 	@mkdir -p $(BUILD_DIR)
-	$(ALIEN_RUN) --lib-dir $(REPO)/lib $(REPO)/ext/ml/kernels/build_fs_leaf_obj.aln \
-	  --src $(REPO)/ext/ml/rocm/rocm_leaves.aln --quoted-def xa-rocm-leaves-src \
-	  --out $(BUILD_DIR)/.check_leaves.o --alien $(ALIEN) --verifier $(ALIEN_VERIFIER)
 	$(ALIEN) --lib-dir $(REPO)/lib --lib-dir . --out-obj $(BUILD_DIR)/.check_drv.o --file rocm_drv.aln
 	$(ALIEN) --lib-dir $(REPO)/lib --lib-dir . --lib --out-obj $(BUILD_DIR)/.check_c_abi.o --file rocm_c_abi.aln
 	$(ALIEN) --lib-dir $(REPO)/lib --lib-dir . --out-obj $(BUILD_DIR)/.check_cli.o --file rocm_bench_cli.aln
-	@rm -f $(BUILD_DIR)/.check_leaves.o $(BUILD_DIR)/.check_drv.o $(BUILD_DIR)/.check_c_abi.o $(BUILD_DIR)/.check_cli.o
+	@rm -f $(BUILD_DIR)/.check_drv.o $(BUILD_DIR)/.check_c_abi.o $(BUILD_DIR)/.check_cli.o
 
 clean:
 	rm -f $(BUILD_DIR)/libalien_rocm_rt.so $(BUILD_DIR)/libalien_rocm_rt.so.tmp \
 	      $(BUILD_DIR)/rocm_rt.ver $(BUILD_DIR)/alien_rocm_bench \
-	      $(BUILD_DIR)/rocm_leaves.o $(BUILD_DIR)/librocm_leaves.a \
 	      $(BUILD_DIR)/rocm_c_abi.o $(BUILD_DIR)/rocm_bench_cli.o \
-	      $(BUILD_DIR)/.check_leaves.o $(BUILD_DIR)/.check_drv.o $(BUILD_DIR)/.check_c_abi.o $(BUILD_DIR)/.check_cli.o
+	      $(BUILD_DIR)/.check_drv.o $(BUILD_DIR)/.check_c_abi.o $(BUILD_DIR)/.check_cli.o

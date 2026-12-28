@@ -207,8 +207,6 @@
   (extern-c x-reg-mu "h100_cu_reg_mu" () -> c-ptr)
   (extern-c x-reg-cv "h100_cu_reg_cv" () -> c-ptr)
   (extern-c x-reg-buf "h100_cu_reg_buf" () -> c-ptr)
-  (extern-c x-atomic-load-i32 "dw_atomic_load_i32" ((p c-ptr)) -> i32)
-  (extern-c x-atomic-store-i32 "dw_atomic_store_i32" ((p c-ptr) (v i32)) -> void)
   (extern-c x-getenv "getenv" ((name c-str)) -> c-ptr)
   (extern-c x-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
 
@@ -278,10 +276,10 @@
   (def dw-reg-cv () -> int !ffi (x-reg-cv))
   ;; Return pointer to static 8192-byte FFI handle registry storage buffer.
   (def dw-reg-buf () -> int !ffi (x-reg-buf))
-  ;; Acquire-load a 32-bit atomic engine health flag.
-  (def dw-atomic-load-i32 ((p int)) -> i64 !ffi (x-atomic-load-i32 p))
-  ;; Release-store a 32-bit atomic engine health flag.
-  (def dw-atomic-store-i32 ((p int) (v i64)) -> i64 !ffi (x-atomic-store-i32 p v) 0)
+  ;; Acquire-load a 32-bit atomic engine health flag, which is 0 or 1.
+  (def dw-atomic-load-i32 ((p int)) -> i64 !ffi (ffi-atomic-load-acq-u32 p 0))
+  ;; Release-store a 32-bit atomic engine health flag, which is 0 or 1.
+  (def dw-atomic-store-i32 ((p int) (v i64)) -> i64 !ffi (ffi-atomic-store-rel-u32! p 0 v) 0)
   ;; Return 1 when DW_SPLIT_ALLOC_MODE=1 is set for Gate M region-boundary sanitization.
   (def dw-split-alloc-enabled () -> i64 !ffi
     (let ((p (x-getenv "DW_SPLIT_ALLOC_MODE")))

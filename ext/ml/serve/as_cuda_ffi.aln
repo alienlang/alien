@@ -1,8 +1,8 @@
-;;; ext/ml/serve/as_cuda_ffi.aln -- CUDA Driver API, POSIX I/O, Typed Alien-S leaves,
+;;; ext/ml/serve/as_cuda_ffi.aln -- CUDA Driver API, POSIX I/O, Typed Alien-S kernels,
 ;;; and 64B-aligned AsEngine layout FFI for Pure-Alien AlienServe (+0 C LOC, zero libcudart).
 ;;;
 ;;; Reuses ext/ml/hopper/h100_cu_driver.c (-DALIEN_H100_DRV_ONLY) + freestanding Typed Alien-S
-;;; as_plan_leaves.o + as_fsm_leaves.o. Preserves exact C11 ABI from alien_serve_cuda.h.
+;;; as_plan.o + as_fsm.o (../rt_aln/engines/engine_serve_{plan,fsm}.als). Preserves exact C11 ABI from alien_serve_cuda.h.
 
 (module as_cuda_ffi
   (export
@@ -566,7 +566,7 @@
   (extern-c x-glaunch-pair "h100_cu_graph_launch_pair"
     ((c0 c-ptr) (g0 c-ptr) (s0 c-ptr) (c1 c-ptr) (g1 c-ptr) (s1 c-ptr)) -> i32)
 
-  ;; Freestanding Typed Alien-S planning/validation/FSM leaves (as_plan_leaves.o + as_fsm_leaves.o).
+  ;; Freestanding Typed Alien-S step and grammar kernels (ext/ml/rt_aln/engines/engine_serve_{plan,fsm}.als).
   (extern-c x-val-tp "as_leaf_validate_tp_cfg" ((cfg c-ptr) (n i64)) -> i64)
   (extern-c x-val-desc "as_leaf_validate_step_desc"
     ((d c-ptr) (dn i64) (aux c-ptr) (an i64) (wk c-ptr) (wn i64)) -> i64)
@@ -850,10 +850,10 @@
   ;; Finite-only BF16 deterministic argmax leaf wrapper (returns -1 when all non-finite).
   (def leaf-bf16-argmax ((lg int) (nb i64) (v i64) (r i64)) -> i64 !ffi (x-argmax lg nb v r))
 
-  ;; Strict RFC 3629 UTF-8 validator leaf wrapper (from as_fsm_leaves.o).
+  ;; Strict RFC 3629 UTF-8 validator leaf wrapper.
   (def leaf-fsm-valid-utf8 ((s int) (n i64)) -> i64 !ffi (x-fsm-utf8 s n))
 
-  ;; Token bitmask builder leaf wrapper (from as_fsm_leaves.o).
+  ;; Token bitmask builder leaf wrapper.
   (def leaf-fsm-build-mask ((cn int) (nb i64) (cm int) (mb i64) (vc i64) (mw i64)) -> i64 !ffi
     (x-fsm-mask cn nb cm mb vc mw))
 
@@ -872,23 +872,23 @@
   (def leaf-fsm-compact-next ((h int) (hb i64) (mr int) (mb i64)) -> i64 !ffi
     (x-fsm-compact h hb mr mb))
 
-  ;; Flat CSR NFA epsilon-closure bitset leaf wrapper (from as_fsm_leaves.o): returns 1 on success, 0 on work-cap/bounds.
+  ;; Flat CSR NFA epsilon-closure bitset leaf wrapper: returns 1 on success, 0 on work-cap/bounds.
   (def leaf-fsm-eps-closure ((csr int) (cn i64) (bs int) (bn i64) (mk int) (mn i64)) -> i64 !ffi
     (x-fsm-eps csr cn bs bn mk mn))
 
-  ;; Flat CSR NFA byte-transition fanout leaf wrapper (from as_fsm_leaves.o): returns active byte count or -1.
+  ;; Flat CSR NFA byte-transition fanout leaf wrapper: returns active byte count or -1.
   (def leaf-fsm-step-bytes ((csr int) (cn i64) (bs int) (bn i64) (ob int) (on i64)) -> i64 !ffi
     (x-fsm-step csr cn bs bn ob on))
 
-  ;; Exact JSON number lexeme scanner leaf wrapper (from as_fsm_leaves.o): src[0..n) -> (has_frac_or_exp << 32) | consumed,
+  ;; Exact JSON number lexeme scanner leaf wrapper: src[0..n) -> (has_frac_or_exp << 32) | consumed,
   ;; or -1 on invalid RFC 8259 syntax (strict != 0 also rejects leading zeros and lexemes longer than 64 bytes).
   (def leaf-fsm-scan-num ((s int) (n i64) (strict i64)) -> i64 !ffi (x-fsm-scan s n strict))
 
-  ;; Exact decimal/scientific integer leaf wrapper (from as_fsm_leaves.o): 1 and the exact |v| <= 2^53 in out[0..8) when
+  ;; Exact decimal/scientific integer leaf wrapper: 1 and the exact |v| <= 2^53 in out[0..8) when
   ;; the number lexeme s[0..n) is an exact integer, else 0.
   (def leaf-fsm-exact-int ((s int) (n i64) (out int)) -> i64 !ffi (x-fsm-xint s n out 8))
 
-  ;; Strict RFC 8259 string leaf wrapper (from as_fsm_leaves.o): decodes the string starting at s[0] == '"' into
+  ;; Strict RFC 8259 string leaf wrapper: decodes the string starting at s[0] == '"' into
   ;; out[0..cap); returns (consumed << 32) | out_len, -2 when out is too small, or -1 on a syntax/UTF-8 error.
   (def leaf-fsm-parse-str ((s int) (n i64) (out int) (cap i64)) -> i64 !ffi (x-fsm-pstr s n out cap 1))
 

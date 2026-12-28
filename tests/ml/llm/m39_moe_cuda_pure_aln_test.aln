@@ -112,30 +112,27 @@
 ;; Builds Pure-Alien libalien_moe.so & libalien_moe.a with REAL h100_cu_driver.c and runs the ABI driver on the CUDA mock.
 (def- verify-dso ((alien str) (cc str) (ubsan-cc str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((eng-o (sh/path-join dir "amoe_host_engine.o"))
-         (leaves-o (sh/path-join dir "moe_plan_leaves.o"))
+         (plan-o (sh/path-join dir "moe_plan.o"))
          (drv-prod-o (sh/path-join dir "amoe_cu_drv_prod.o"))
          (so-p (sh/path-join dir "libalien_moe.so"))
          (ar-all-o (sh/path-join dir "alien_moe_all.o"))
          (ar-pub-o (sh/path-join dir "alien_moe_pub.o"))
          (ar-syms (sh/path-join dir "keep.syms"))
          (ar-p (sh/path-join dir "libalien_moe.a"))
-         (alien-abs (if (and (fx> (len alien) 0) (equal (slice alien 0 1) "/")) alien (sh/path-join (sh/cwd) alien)))
-         (ver-abs (sh/path-join (sh/cwd) "build/alien-ir-verify"))
          (r1 (sh/exec-timeout 180 nil
                (list alien "--lib" "--target" (host-target) "-O2" "--strict-c-abi" "--lib-prefix" "amoe_"
                      "--lib-dir" "ext/ml/moe" "--lib-dir" "lib"
                      "--out-obj" eng-o "--file" "ext/ml/moe/amoe_host_engine.aln") ""))
          (r1b (sh/exec-timeout 120 nil
-                (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                      "--src" "ext/ml/moe/moe_plan_leaves.aln" "--quoted-def" "xa-amoe-plan-leaves-src"
-                      "--visibility" "hidden" "--out" leaves-o "--alien" alien-abs "--verifier" ver-abs) ""))
+                (list alien "--target" (host-target) "-O2" "--hidden" "--verify-ir"
+                      "--file" "ext/ml/rt_aln/engines/engine_moe_plan.als" "--out-obj" plan-o) ""))
          (use-ubsan (and (not (equal ubsan-cc "")) (sh/exec-p ubsan-cc)))
          (c-cc (if use-ubsan (list ubsan-cc "-fsanitize=undefined" "-fsanitize-trap=undefined") (list cc)))
          (r1c (sh/exec-timeout 60 nil
                 (append c-cc (list "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror"
                                    "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-prod-o)) "")))
     (check! (cat "build amoe_host_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
-    (check! (cat "build moe_plan_leaves.o: " (at r1b 2)) (fx= (at r1b 0) 0))
+    (check! (cat "build moe_plan.o: " (at r1b 2)) (fx= (at r1b 0) 0))
     (check! (cat "build prod h100_cu_driver.c: " (at r1c 2)) (fx= (at r1c 0) 0))
     (write-file ar-syms (cat (string-join (expected-exports) "\n") "\n"))
     (let* ((gate-o (build-gate-abi dir c-cc))
@@ -143,9 +140,9 @@
            (r-so (sh/exec-timeout 60 nil
                    (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_moe.so"
                          "-Wl,--version-script=ext/ml/moe/amoe_exports.map"
-                         eng-o leaves-o drv-prod-o gate-o mock-so (cat "-Wl,-rpath," dir)
+                         eng-o plan-o drv-prod-o gate-o mock-so (cat "-Wl,-rpath," dir)
                          "-lpthread" "-ldl" "-lm" "-o" so-p) ""))
-           (r-ld (sh/exec-timeout 60 nil (list "ld" "-r" eng-o leaves-o drv-prod-o gate-o "-o" ar-all-o) ""))
+           (r-ld (sh/exec-timeout 60 nil (list "ld" "-r" eng-o plan-o drv-prod-o gate-o "-o" ar-all-o) ""))
            (r-oc (sh/exec-timeout 60 nil (list "objcopy" (cat "--keep-global-symbols=" ar-syms) ar-all-o ar-pub-o) ""))
            (r-ar (sh/exec-timeout 60 nil (list "ar" "rcs" ar-p ar-pub-o) "")))
       (check! (cat "link libalien_moe.so with real h100_cu_driver.c: " (at r-so 2)) (fx= (at r-so 0) 0))
@@ -242,12 +239,12 @@
     (check! "ptxas gate rejects a wrong expected kernel count" (not (fx= (run-gate dir "g_count" good 3) 0)))
     0))
 
-;; Absolute-path make overrides so the staged private Makefile copy uses the repo's toolchain, libs, shim, and leaf builder.
+;; Absolute-path make overrides so the staged private Makefile copy uses the repo's toolchain, libs, shim, and planner source.
 (def- make-overrides () -> (list str) (!fs-ro)
   (let ((cwd (sh/cwd)))
     (list (cat "ALIEN=" (sh/path-join cwd "build/alien")) (cat "ALIEN_RUN=" (sh/path-join cwd "build/alien-run"))
           (cat "ALIEN_IR_VERIFY=" (sh/path-join cwd "build/alien-ir-verify")) (cat "ALIEN_LIB_DIR=" (sh/path-join cwd "lib"))
-          (cat "LEAF_BUILDER=" (sh/path-join cwd "ext/ml/kernels/build_fs_leaf_obj.aln"))
+          (cat "PLAN_ALS=" (sh/path-join cwd "ext/ml/rt_aln/engines/engine_moe_plan.als"))
           (cat "HOPPER_DRV=" (sh/path-join cwd "ext/ml/hopper/h100_cu_driver.c")) "CUDA_LIBS=")))
 
 ;; Tiny local fixture module (formatter-clean) named nm that only an import edge in the staged tree can reach.
@@ -1019,14 +1016,14 @@
        (or (try-dry-run-cache-root (car parents) dir built dac-bypass)
            (try-dry-run-cache-roots (cdr parents) dir built dac-bypass))))
 
-;; `make clean` after a real build removes every product, including the leaf builder's `moe_plan_leaves.o.sha256` sidecar (an untracked
-;; leftover would dirty the checkout): the staged tree must list no object, library, sidecar, stamp, or hidden temp afterwards.
+;; `make clean` after a real build removes every product (an untracked leftover would dirty the checkout): the staged tree must
+;; list no object, library, sidecar, stamp, or hidden temp afterwards.
 (def- verify-clean-products ((moe str)) -> i64 (!io !fs-ro !fs-rw !exec)
-  (let* ((side (sh/path-join moe "moe_plan_leaves.o.sha256")) (had (sh/file-p side))
+  (let* ((had (sh/file-p (sh/path-join moe "moe_plan.o")))
          (cl (sh/exec-timeout 60 nil (list "make" "-C" moe "clean") ""))
          (left (sh/exec-timeout 15 nil (list "find" moe "-maxdepth" "1" "(" "-name" "*.o" "-o" "-name" "*.so" "-o" "-name" "*.a" "-o" "-name" "*.sha256"
                                              "-o" "-name" ".moe_*" "-o" "-name" ".libalien_moe.*" ")") "")))
-    (check! "the real build published the leaf object's .sha256 sidecar (so the clean check below is not vacuous)" had)
+    (check! "the real build published moe_plan.o (so the clean check below is not vacuous)" had)
     (check! (cat "`make clean` succeeds: " (at cl 2)) (fx= (at cl 0) 0))
     (check! (cat "`make clean` leaves no object, library, .sha256 sidecar, stamp, or hidden temp behind: " (at left 1)) (equal (at left 1) ""))
     0))

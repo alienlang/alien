@@ -324,8 +324,8 @@
     ) "\n"))
 
 ;; Compiles production libalien_vlm_cuda.so (against mock driver) and runs ELF + C11 ABI checks.
-(def- run-abi-mock-suite ((alien str) (alien-run str) (verifier str) (cc str) (dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((leaves-o (sh/path-join dir "vlm_arena_leaves.o"))
+(def- run-abi-mock-suite ((alien str) (verifier str) (cc str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((arena-o (sh/path-join dir "vlm_arena.o"))
          (eng-o (sh/path-join dir "vlm_engine.o"))
          (mock-so (sh/path-join dir "libvlm_mock_drv.so"))
          (mock-o (sh/path-join dir "vlm_cuda_mocks.o"))
@@ -336,9 +336,8 @@
          (work-d (sh/path-join dir "ckpt"))
          (sm90-o (sh/path-join dir "test_vlm_sm90_ptx.o"))
          (r0 (sh/exec-timeout 120 nil
-               (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
-                     "--out" leaves-o "--alien" alien "--verifier" verifier) ""))
+               (list alien "-O2" "--verify-ir" "--ir-verify-bin" verifier
+                     "--file" "ext/ml/rt_aln/engines/engine_vlm_arena.als" "--out-obj" arena-o) ""))
          (r1 (sh/exec-timeout 120 nil
                (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "vlm_"
                      "--lib-dir" "ext/ml/vlm" "--lib-dir" "lib"
@@ -368,8 +367,8 @@
                (vec 1 "" (cat (at r2a 2) (at r2b 2)))))
          (r3 (sh/exec-timeout 60 nil
                (list cc "-shared" "-Wl,-z,nodelete" "-Wl,--version-script=ext/ml/vlm/vlm_exports.map"
-                     eng-o leaves-o mock-so (cat "-Wl,-rpath," dir) "-lstdc++" "-lpthread" "-ldl" "-lm" "-o" so-path) "")))
-    (check! (cat "build leaves: " (at r0 2)) (fx= (at r0 0) 0))
+                     eng-o arena-o mock-so (cat "-Wl,-rpath," dir) "-lstdc++" "-lpthread" "-ldl" "-lm" "-o" so-path) "")))
+    (check! (cat "build vlm_arena.o: " (at r0 2)) (fx= (at r0 0) 0))
     (check! (cat "build vlm_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
     (check! (cat "build test_vlm_sm90_ptx.o: " (at r1b 2)) (fx= (at r1b 0) 0))
     (check! (cat "build mock: " (at r2 2)) (fx= (at r2 0) 0))
@@ -458,7 +457,7 @@
           (check-ptxas-one ptxas p90 (sh/path-join dir "s90.cubin") "sm_90a" 3))
         (print "[SKIP] ptxas not installed; structural PTX checks passed")))
     ;; 5. Production libalien_vlm_cuda.so + mock-driver ABI suite
-    (run-abi-mock-suite alien alien-run verifier cc dir)
+    (run-abi-mock-suite alien verifier cc dir)
     (sh/rm-rf dir)
     (print "M35_VLM_CUDA_PURE_ALN_OK")
     0))

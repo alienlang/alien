@@ -5807,13 +5807,11 @@ verify-vlm: build/alien-compiler build/alien build/alien-run build/alien-ir-veri
 	build/alien-run --lib-dir lib ext/ml/vlm/alien_vlm.aln; \
 	tmp_bin=$$(mktemp "$${TMPDIR:-/tmp}/vlm_c11_plan.XXXXXX"); \
 	tmp_obj=$$(mktemp "$${TMPDIR:-/tmp}/vlm_ffi.XXXXXX.o"); \
-	tmp_leaf=$$(mktemp "$${TMPDIR:-/tmp}/vlm_leaves.XXXXXX.o"); \
-	trap 'rm -f "$$tmp_bin" "$$tmp_obj" "$$tmp_leaf"' EXIT; \
-	./build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln \
-	  --src ext/ml/vlm/vlm_arena_leaves.aln --quoted-def xa-vlm-arena-leaves-src \
-	  --out "$$tmp_leaf" --alien ./build/alien --verifier ./build/alien-ir-verify; \
+	tmp_arena=$$(mktemp "$${TMPDIR:-/tmp}/vlm_arena.XXXXXX.o"); \
+	trap 'rm -f "$$tmp_bin" "$$tmp_obj" "$$tmp_arena"' EXIT; \
+	./build/alien -O2 --verify-ir --file ext/ml/rt_aln/engines/engine_vlm_arena.als --out-obj "$$tmp_arena"; \
 	if command -v "$(CC)" >/dev/null 2>&1; then \
-	  $(CC) -std=c11 -Wall -Wextra -Werror -pedantic -Iext/ml/vlm bench/verify/vlm/check_c11_plan.c "$$tmp_leaf" -o "$$tmp_bin"; \
+	  $(CC) -std=c11 -Wall -Wextra -Werror -pedantic -Iext/ml/vlm bench/verify/vlm/check_c11_plan.c "$$tmp_arena" -o "$$tmp_bin"; \
 	  "$$tmp_bin"; \
 	else \
 	  echo "[SKIP] verify-vlm C11 conformance: $(CC) not found"; \

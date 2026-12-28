@@ -565,27 +565,28 @@
     (vop/dw-vec-download-results-impl e hd dc hi ic oq ok))
   ;; C-ABI export wrapper for vec-exact-search.
   (def- exp-vec-exact-search ((e int) (sp int) (m int)) -> i64 !ffi (vop/dw-vec-exact-search-impl e sp m))
-  ;; C-ABI export wrapper for vec-ivfpq-load-prebuilt-packed.
-  (def- exp-vec-ivfpq-load-prebuilt-packed ((a int)) -> i64 !ffi
+  ;; The two load functions take 18 C arguments, two more than an export may declare. By then every integer register is
+  ;; taken, so SysV and AAPCS64 pass a 16-byte integer struct in the same two stack words as two u64 arguments. The last
+  ;; four arguments therefore arrive as two (first, second) structs, and C callers see the header's prototype unchanged.
+  ;; C-ABI export wrapper for vec-ivfpq-load-prebuilt. codes is (pointer, length) and ids the same.
+  (def- exp-vec-ivfpq-load-prebuilt ((e int) (nl i64) (ms i64) (mt i64) (pn i64) (im i64) (ct int) (cl int) (cb int) (cbl int)
+                                     (of int) (ol int) (ln int) (ll int) (codes int) (ids int)) -> i64 !ffi
     (vop/dw-vec-ivfpq-load-prebuilt-impl
-      (ffi-read-u64 a 0) (ffi-read-i64 a 8) (ffi-read-i64 a 16) (ffi-read-i64 a 24)
-      (ffi-read-i64 a 32) (ffi-read-i64 a 40) (ffi-read-u64 a 48) (ffi-read-u64 a 56)
-      (ffi-read-u64 a 64) (ffi-read-u64 a 72) (ffi-read-u64 a 80) (ffi-read-u64 a 88)
-      (ffi-read-u64 a 96) (ffi-read-u64 a 104) (ffi-read-u64 a 112) (ffi-read-u64 a 120)
-      (ffi-read-u64 a 128) (ffi-read-u64 a 136)))
+      e nl ms mt pn im ct cl cb cbl of ol ln ll
+      (ffi-read-u64 codes 0) (ffi-read-u64 codes 8) (ffi-read-u64 ids 0) (ffi-read-u64 ids 8)))
   ;; C-ABI export wrapper for vec-ivfpq-build.
   (def- exp-vec-ivfpq-build ((e int) (nl i64) (ms i64) (mt i64) (pn i64) (im i64) (ki i64) (sd int) (m int)) -> i64 !ffi
     (vop/dw-vec-ivfpq-build-impl e nl ms pn))
   ;; C-ABI export wrapper for vec-ivfpq-search.
   (def- exp-vec-ivfpq-search ((e int) (sp int) (m int)) -> i64 !ffi (vop/dw-vec-ivfpq-search-impl e sp m))
-  ;; C-ABI export wrapper for vec-graph-load-packed.
-  (def- exp-vec-graph-load-packed ((a int)) -> i64 !ffi
+  ;; An element count as i64. One past the fixnum range matches no index, so it becomes -1, which every check rejects.
+  (def- count-i64 ((n int)) -> i64 (if (fixnump n) n -1))
+  ;; C-ABI export wrapper for vec-graph-load. ids and down are (pointer, length) structs, as above.
+  (def- exp-vec-graph-load ((e int) (deg i64) (lm i64) (nu i64) (ne i64) (ent i64) (adj int) (al int) (lo int) (ol int)
+                            (rp int) (rl int) (ci int) (cl int) (ids int) (down int)) -> i64 !ffi
     (vop/dw-vec-graph-load-impl
-      (ffi-read-u64 a 0) (ffi-read-i64 a 8) (ffi-read-i64 a 16) (ffi-read-i64 a 24)
-      (ffi-read-i64 a 32) (ffi-read-i64 a 40) (ffi-read-u64 a 48) (ffi-read-i64 a 56)
-      (ffi-read-u64 a 64) (ffi-read-i64 a 72) (ffi-read-u64 a 80) (ffi-read-i64 a 88)
-      (ffi-read-u64 a 96) (ffi-read-i64 a 104) (ffi-read-u64 a 112) (ffi-read-i64 a 120)
-      (ffi-read-u64 a 128) (ffi-read-i64 a 136)))
+      e deg lm nu ne ent adj (count-i64 al) lo (count-i64 ol) rp (count-i64 rl) ci (count-i64 cl)
+      (ffi-read-u64 ids 0) (count-i64 (ffi-read-u64 ids 8)) (ffi-read-u64 down 0) (count-i64 (ffi-read-u64 down 8))))
   ;; C-ABI export wrapper for vec-graph-search.
   (def- exp-vec-graph-search ((e int) (sp int) (m int)) -> i64 !ffi (vop/dw-vec-graph-search-impl e sp m))
 
@@ -716,10 +717,14 @@
   (export-c "dw_vec_upload_queries_fp32" exp-vec-upload-queries-fp32 ((e c-ptr) (hf c-ptr) (hb u64) (qc u32) (d u32) (st u32)) -> i32)
   (export-c "dw_vec_download_results" exp-vec-download-results ((e c-ptr) (hd c-ptr) (dc u64) (hi c-ptr) (ic u64) (oq c-ptr) (ok c-ptr)) -> i32)
   (export-c "dw_vec_exact_search" exp-vec-exact-search ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
-  (export-c "dw_vec_ivfpq_load_prebuilt_packed" exp-vec-ivfpq-load-prebuilt-packed ((a c-ptr)) -> i32)
+  (export-c "dw_vec_ivfpq_load_prebuilt" exp-vec-ivfpq-load-prebuilt
+    ((e c-ptr) (nl u32) (ms u32) (mt u32) (pn u32) (im u32) (ct c-ptr) (cl u64) (cb c-ptr) (cbl u64) (of c-ptr) (ol u64)
+     (ln c-ptr) (ll u64) (codes (c-struct "DwSpanArg" (ptr u64) (len u64))) (ids (c-struct "DwSpanArg" (ptr u64) (len u64)))) -> i32)
   (export-c "dw_vec_ivfpq_build" exp-vec-ivfpq-build ((e c-ptr) (nl u32) (ms u32) (mt u32) (pn u32) (im u32) (ki u32) (sd u64) (m c-ptr)) -> i32)
   (export-c "dw_vec_ivfpq_search" exp-vec-ivfpq-search ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
-  (export-c "dw_vec_graph_load_packed" exp-vec-graph-load-packed ((a c-ptr)) -> i32)
+  (export-c "dw_vec_graph_load" exp-vec-graph-load
+    ((e c-ptr) (deg u32) (lm u32) (nu u32) (ne u32) (ent u32) (adj c-ptr) (al u64) (lo c-ptr) (ol u64) (rp c-ptr) (rl u64)
+     (ci c-ptr) (cl u64) (ids (c-struct "DwSpanArg" (ptr u64) (len u64))) (down (c-struct "DwSpanArg" (ptr u64) (len u64)))) -> i32)
   (export-c "dw_vec_graph_search" exp-vec-graph-search ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
   (export-c "dw_ffi_engine_create" exp-ffi-engine-create ((cfg c-ptr) (oh c-ptr)) -> i32)
   (export-c "dw_ffi_engine_destroy" exp-ffi-engine-destroy ((h u64)) -> i32)

@@ -183,7 +183,7 @@
          (f23 (chk-eq "qwen3_4b_slab" (tp/trainplan-total-bytes pq3) 9165731072))
          (f24 (chk-eq "edge_lora_t3"  (tp/trainplan-total-bytes pe1) 822784))
          (f25 (chk-eq "edge_h64_dh128" (tp/trainplan-total-bytes pe2) 1259776))
-         ;; Exact ALL 13 (offset, size) pairs for W1_1B_none & W4_8B_grpo matching at_arena_leaves.aln & Lean rfl
+         ;; Exact ALL 13 (offset, size) pairs for W1_1B_none & W4_8B_grpo matching engine_train_arena.als & Lean rfl
          (f26 (chk-eq "w4_off_w_base"  (tp/trainplan-off-w-base p4)   0))
          (f27 (chk-eq "w4_sz_w_base"   (tp/trainplan-sz-w-base p4)    16060522496))
          (f28 (chk-eq "w4_off_w_bf16"  (tp/trainplan-off-w-bf16 p4)   16060522496))

@@ -98,7 +98,7 @@
              (fx+ (fx* 2 (align-up-128-raw (fx* iw r)))
                   (fx+ (align-up-128-raw (fx* r iw)) (align-up-128-raw (fx* h r))))))))
 
-  ;; Symmetric 32-bit interference bitmasks for layer_bufs[0..31] (mirrors at_arena_leaves.aln).
+  ;; Symmetric 32-bit interference bitmasks for layer_bufs[0..31] (mirrors engine_train_arena.als).
   (def lw-mask1 ((bid i64)) -> i64
     (case bid
       (0 4294311934) (1 4293201853) (2 4293201339) (3 4294311927)
@@ -208,7 +208,7 @@
                  (end (fx+ cur sz)))
             (lw-pack-loop (cdr ord) s (cons (cons bid cur) placed) ckpt (max-i64 tot end)))))))
 
-  ;; Exact interval-graph packed layer_work bytes (mirrors at_arena_leaves.aln & diff_planner_check.lean).
+  ;; Exact interval-graph packed layer_work bytes (mirrors engine_train_arena.als & diff_planner_check.lean).
   (def- calc-layer-work-bytes ((d ModelDims) (mode i64) (m i64) (r i64) (ckpt i64)) -> i64
     (let* ((h (modeldims-h d))
            (iw (modeldims-i d))

@@ -362,33 +362,31 @@
 
 (def- verify-dso ((alien str) (cc (list str)) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((eng-o (sh/path-join dir "at_engine.o"))
-         (leaves-o (sh/path-join dir "at_arena_leaves.o"))
+         (arena-o (sh/path-join dir "at_arena.o"))
          (drv-prod-o (sh/path-join dir "at_cu_drv_prod.o"))
          (mock-so (sh/path-join dir "libat_mock_drv.so"))
          (so-p (sh/path-join dir "libalien_train_cuda.so"))
          (c-src (sh/path-join dir "test_abi.c"))
          (c-bin (sh/path-join dir "test_abi"))
-         (alien-abs (if (and (fx> (len alien) 0) (equal (slice alien 0 1) "/")) alien (sh/path-join (sh/cwd) alien)))
          (ver-abs (tool! "ALIEN_IR_VERIFY" "build/alien-ir-verify" "alien-ir-verify"))
          (r1 (sh/exec-timeout 180 nil
                (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "at_"
                      "--lib-dir" "ext/ml/train" "--lib-dir" "lib"
                      "--out-obj" eng-o "--file" "ext/ml/train/at_engine.aln") ""))
          (r1b (sh/exec-timeout 120 nil
-                (list (tool! "ALIEN_RUN" "build/alien-run" "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                      "--src" "ext/ml/train/at_arena_leaves.aln" "--quoted-def" "xa-at-arena-leaves-src"
-                      "--out" leaves-o "--alien" alien-abs "--verifier" ver-abs) ""))
+                (list alien "-O2" "--verify-ir" "--ir-verify-bin" ver-abs
+                      "--file" "ext/ml/rt_aln/engines/engine_train_arena.als" "--out-obj" arena-o) ""))
          (r1c (sh/exec-timeout 60 nil
                 (append cc (list "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror"
                       "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-prod-o)) "")))
     (check! (cat "build at_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
-    (check! (cat "build at_arena_leaves.o: " (at r1b 2)) (fx= (at r1b 0) 0))
+    (check! (cat "build at_arena.o: " (at r1b 2)) (fx= (at r1b 0) 0))
     (check! (cat "build prod h100_cu_driver.c: " (at r1c 2)) (fx= (at r1c 0) 0))
     (build-mock! alien cc dir mock-so)
     (let* ((r-so (sh/exec-timeout 60 nil
                    (append cc (list "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_train_cuda.so"
                          "-Wl,--version-script=ext/ml/train/at_exports.map" "-Wl,--wrap=free"
-                         eng-o leaves-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
+                         eng-o arena-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
                          "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" so-p)) "")))
       (check! (cat "link libalien_train_cuda.so: " (at r-so 2)) (fx= (at r-so 0) 0))
       (let* ((r-nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-p) ""))

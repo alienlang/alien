@@ -1,0 +1,680 @@
+;;; tests/ml/rt_aln/engines/p3_engine_pure_deps_test.aln -- Engine packages build and work without the Phase 3 deletion set.
+;;;
+;;; 1. Audit: no package Makefile or source names a leaf file, and the C files a Makefile still names are a known few.
+;;; 2. Build: a scratch copy of the engine tree without any leaf, C, C++ or header file compiles every switched engine and
+;;;    links it with -z defs against generated driver stubs, so a missing kernel or adapter fails here.
+;;; 3. Behavior: the kernels in ext/ml/rt_aln/engines/*.als at -O1 and -O2, the two 18-argument DW-GPU exports and the ROCm
+;;;    argument checks.
+;;;
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone, also with -O1 and with
+;;; -O1 --gc-size 65536:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/rt_aln/engines/p3_engine_pure_deps_test.aln \
+;;;     --link-exe /tmp/p3_engine --link-lib dl && /tmp/p3_engine
+;;; P3_ENGINE_KERNELS=diffusion only checks the audit kernels of that package, for its Makefile. The Gate Z cases are in
+;;; p3_dw_gpu_gate_z_cases.aln, which the small p3_dw_gpu_gate_z_test.aln of the dw_gpu Makefile shares.
+(import sh :as sh)
+(import str :as s)
+(import p3_dw_gpu_gate_z_cases :as gz)
+
+(extern-c dl-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c dl-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+;; ---- checks ----
+
+;; Fails the suite with label unless ok holds.
+(def- chk ((label str) (ok any)) -> bool (if ok t (error (cat "p3_engine_pure_deps_test FAIL: " label))))
+;; Fails the suite unless got equals want.
+(def- same ((label str) (want any) (got any)) -> bool
+  (chk (cat label ": want " (format-sexp want) " got " (format-sexp got)) (equal want got)))
+;; Runs one tool and returns its output, or fails with both streams.
+(def- run! ((label str) (args (list str))) -> str !exec
+  (let ((r (sh/exec-cmd args "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "p3_engine_pure_deps_test FAIL: " label ": " (at r 1) (at r 2))))))
+;; The compiler under test.
+(def- alien () -> str !exec (sh/getenv-or "ALIEN" "build/alien"))
+;; Calls f on every row.
+(def- (each a !e) ((f (fn (a) any !e)) (rows (list a))) -> bool !e
+  (if (null rows) t (progn (funcall f (car rows)) (each f (cdr rows)))))
+
+;; ---- 1. audit ----
+
+;; Every engine package with the legacy files its Makefile may still name. The shared driver shim has its own port. The
+;; other C files are audit tools, test stubs and benchmark harnesses that no engine library links, and the headers are
+;; public. The one leaf file serves the host test of dw_guards.h, which goes when that header does.
+(def- legacy-rows () -> (list (list str))
+  '(("audio_gpu")
+    ("diffusion" "../hopper/h100_cu_driver.c" "ad_malloc_interpose.c" "ad_cupti_gate.cpp")
+    ("dw_gpu" "../hopper/h100_cu_driver.c" "dw_gate_z_preload.c" "alien_dw_gpu_cuda.h" "dw_abi_types.h" "dw_guards.h"
+              "../kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln"
+              "tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln")
+    ("embed" "../hopper/h100_cu_driver.c" "tests/cuda_stubs/ae_cuda_host_stub.c")
+    ("fsm" "../hopper/h100_cu_driver.c")
+    ("hopper" "h100_cu_driver.c" "alien_h100_batch1.h" "alien_h100_batch2.h")
+    ("moe" "../hopper/h100_cu_driver.c" "alien_moe_cuda.h" "$(BENCH_DIR)/test_zero_alloc.c"
+           "$(CUDA_INC)/cuda_runtime.h" "cuda_runtime.h")
+    ("rocm")
+    ("serve" "../hopper/h100_cu_driver.c" "alien_serve_cuda.h")
+    ("train" "../hopper/h100_cu_driver.c" "alien_train_cuda.h")
+    ("vlm" "../hopper/h100_cu_driver.c")))
+
+;; Bytes that separate two file names in a Makefile.
+(def- sep-p ((b i64)) -> bool
+  (or (fx<= b 32) (fx= b 34) (fx= b 39) (fx= b 44) (fx= b 58) (fx= b 59) (fx= b 61) (fx= b 92) (fx= b 124)))
+;; Tokens of text from i on, newest first.
+(def- tokens ((text str) (i i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i (len text)) (if (fx> i start) (cons (sub text start i) acc) acc))
+    ((sep-p (byte text i)) (tokens text (fx+ i 1) (fx+ i 1) (if (fx> i start) (cons (sub text start i) acc) acc)))
+    (t (tokens text (fx+ i 1) start acc))))
+;; True for a leaf file or a C family file. Files a recipe generates sit under a shell or build directory variable.
+(def- legacy-p ((tok str)) -> bool
+  (and (or (s/contains tok "_leaves")
+           (and (or (s/ends-with tok ".c") (s/ends-with tok ".cpp") (s/ends-with tok ".h") (s/ends-with tok ".m"))
+                (not (s/contains tok "*")) (not (s/contains tok "<"))))
+       (not (s/contains tok "$$")) (not (s/contains tok "$(BUILD"))))
+;; The recipe and rule lines of a Makefile, without comments.
+(def- code-lines ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join acc "\n")
+    (code-lines (cdr lines) (if (s/starts-with (s/trim (car lines)) "#") acc (cons (car lines) acc)))))
+;; Legacy files that pkg's Makefile names outside allowed.
+(def- strays ((toks (list str)) (allowed (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null toks) (s/sort-strings acc))
+    ((and (legacy-p (car toks)) (not (member (car toks) allowed)) (not (member (car toks) acc)))
+     (strays (cdr toks) allowed (cons (car toks) acc)))
+    (t (strays (cdr toks) allowed acc))))
+;; Source files of a package that still point at a leaf file. The leaf files themselves and their tests don't count.
+(def- pointers ((names (list str)) (dir str) (acc (list str))) -> (list str) !fs-ro
+  (if (null names) acc
+    (let* ((n (car names)) (path (sh/path-join dir n)))
+      (pointers (cdr names) dir
+        (if (and (or (s/ends-with n ".aln") (s/ends-with n ".c") (s/ends-with n ".cpp")) (not (s/contains n "_leaves"))
+                 (let ((x (read-file path)))
+                   (or (s/contains x "_leaves.aln") (s/contains x "_leaves.o") (s/contains x "_leaves.als"))))
+          (cons path acc) acc)))))
+;; Names under ext/ml that have a Makefile, sorted.
+(def- packages ((names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names) (s/sort-strings acc)
+    (packages (cdr names) (if (sh/file-p (cat "ext/ml/" (car names) "/Makefile")) (cons (car names) acc) acc))))
+;; First words of rows.
+(def- heads ((rows (list (list str)))) -> (list str) (if (null rows) nil (cons (car (car rows)) (heads (cdr rows)))))
+;; Audits all packages.
+(def- audit! () -> bool (!io !fs-ro)
+  (same "engine packages" (heads (legacy-rows)) (packages (sys-readdir "ext/ml") nil))
+  (each (lambda ((row (list str)))
+      (let ((dir (cat "ext/ml/" (car row))))
+        (same (cat dir "/Makefile: unexpected legacy inputs") nil
+              (strays (tokens (code-lines (s/split-lines (read-file (cat dir "/Makefile"))) nil) 0 0 nil) (cdr row) nil))
+        (same (cat dir ": sources that point at a leaf file") nil (pointers (sys-readdir dir) dir nil))))
+    (legacy-rows))
+  (print "[PASS] audit: 11 engine packages, no leaf build input"))
+
+;; ---- 2. build ----
+
+;; A switched engine: package, main module, prefix of the object, kernels it links, version script ("" when it is generated
+;; or inline) and the exports a Makefile recipe adds.
+(struct Eng (pkg str) (file str) (flags (list str)) (kernels (list str)) (map str) (gap (list str)))
+(def- engines () -> (list Eng)
+  (list (make-eng "diffusion" "ad_engine" '("--strict-c-abi" "--lib-prefix" "ad_") nil "ad_exports.map" nil)
+        (make-eng "dw_gpu" "dw_engine" '("--strict-c-abi" "--lib-prefix" "dw_") nil "dw_exports.map" nil)
+        (make-eng "moe" "amoe_host_engine" '("--strict-c-abi" "--lib-prefix" "amoe_") '("engine_moe_plan") "amoe_exports.map"
+                  '("alien_moe_gate_dispatch"))
+        (make-eng "rocm" "rocm_c_abi" nil nil "" nil)
+        (make-eng "serve" "as_host_engine" '("--strict-c-abi" "--lib-prefix" "as_pure_") '("engine_serve_plan" "engine_serve_fsm") "" nil)
+        (make-eng "train" "at_engine" '("--strict-c-abi" "--lib-prefix" "at_") '("engine_train_arena") "at_exports.map" nil)
+        (make-eng "vlm" "vlm_engine" '("--strict-c-abi" "--lib-prefix" "vlm_") '("engine_vlm_arena") "vlm_exports.map" nil)))
+;; All kernels, the audit-only ones included.
+(def- kernels () -> (list str)
+  '("engine_moe_plan" "engine_vlm_arena" "engine_train_arena" "engine_serve_plan" "engine_serve_fsm"
+    "engine_diffusion_interpose" "engine_diffusion_cupti" "engine_dw_gpu_gate"))
+
+;; Copies the packages and rt_aln into dir/ml and removes every leaf, C, C++ and header file.
+(def- stage! ((dir str)) -> str (!fs !exec)
+  (let ((ml (sh/path-join dir "ml")))
+    (sh/mkdir-p ml)
+    (run! "copy the engine tree" (append (list "cp" "-R") (append (paths (heads (legacy-rows))) (list "ext/ml/rt_aln" ml))))
+    (run! "remove the deletion set"
+      (list "find" ml "(" "-name" "*_leaves*" "-o" "-name" "*.c" "-o" "-name" "*.cpp" "-o" "-name" "*.h" ")" "-delete"))
+    ml))
+;; Package directories of names.
+(def- paths ((names (list str))) -> (list str) (if (null names) nil (cons (cat "ext/ml/" (car names)) (paths (cdr names)))))
+
+;; Compile job of one engine from the staged tree.
+(def- engine-job ((ml str) (dir str) (e Eng)) -> any !exec
+  (let ((src (sh/path-join ml (eng-pkg e))))
+    (vec (eng-pkg e)
+         (append (list (alien) "--lib" "-O2")
+           (append (eng-flags e)
+             (list "--lib-dir" src "--lib-dir" "lib" "--out-obj" (cat dir "/" (eng-pkg e) ".o")
+                   "--file" (cat src "/" (eng-file e) ".aln"))))
+         nil nil 170)))
+(def- engine-jobs ((ml str) (dir str) (es (list Eng))) -> (list any) !exec
+  (if (null es) nil (cons (engine-job ml dir (car es)) (engine-jobs ml dir (cdr es)))))
+
+;; First words of lines, which are the symbol names in nm -P output, without a version suffix.
+(def- names-of ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((f (s/split-ws (car lines))))
+      (names-of (cdr lines) (if (null f) acc (cons (car (s/split-str (car f) "@")) acc))))))
+;; Symbols nm prints for obj under flags.
+(def- symbols ((obj str) (flags (list str))) -> (list str) !exec
+  (names-of (s/split-lines (run! (cat "nm " obj) (append (cons "nm" flags) (list "-P" obj)))) nil))
+;; Driver entry points among names that stubs don't have yet.
+(def- driver-syms ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc
+    (let ((n (car names)))
+      (driver-syms (cdr names)
+        (if (and (or (s/starts-with n "cu") (s/starts-with n "hip") (s/starts-with n "h100_cu_")) (not (member n acc)))
+          (cons n acc) acc)))))
+(def- all-driver-syms ((dir str) (es (list Eng)) (acc (list str))) -> (list str) !exec
+  (if (null es) acc
+    (all-driver-syms dir (cdr es) (driver-syms (symbols (cat dir "/" (eng-pkg (car es)) ".o") '("-u")) acc))))
+;; One export per driver entry point. All of them report success and do nothing.
+(def- stub-src ((names (list str)) (acc str)) -> str
+  (if (null names) acc (stub-src (cdr names) (cat acc "(export-c \"" (car names) "\" stub () -> i64)\n"))))
+;; Compiles one Typed Alien-S file.
+(def- als! ((src str) (obj str) (opt str)) -> bool !exec
+  (run! (cat "compile " src) (list (alien) opt "--verify-ir" "--file" src "--out-obj" obj))
+  (same (cat src " undefined symbols") nil (symbols obj '("-u"))))
+;; Turns object files into a shared library with no unresolved symbol.
+(def- so! ((label str) (so str) (inputs (list str))) -> str !exec
+  (run! label (append (list "cc" "-shared" "-Wl,-z,defs" "-o" so) (append inputs (list "-lpthread" "-ldl" "-lm")))))
+
+;; Names a version script exports.
+(def- map-names ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((x (s/trim (car lines))))
+      (map-names (cdr lines)
+        (if (and (s/ends-with x ";") (not (s/contains x "*")) (not (s/contains x "}"))) (cons (sub x 0 (fx- (len x) 1)) acc) acc)))))
+;; Items of xs that ys lacks.
+(def- minus ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (minus (cdr xs) ys (if (member (car xs) ys) acc (cons (car xs) acc)))))
+;; Objects of kernels in dir.
+(def- objs ((dir str) (ks (list str))) -> (list str) (if (null ks) nil (cons (cat dir "/" (car ks) ".O2.o") (objs dir (cdr ks)))))
+;; Links one engine from Pure Alien objects only and checks the exports its version script promises.
+(def- link! ((ml str) (dir str) (stubs str) (e Eng)) -> bool (!fs-ro !exec)
+  (let ((so (cat dir "/lib" (eng-pkg e) ".so")))
+    (so! (cat "link " (eng-pkg e)) so (cons (cat dir "/" (eng-pkg e) ".o") (append (objs dir (eng-kernels e)) (list stubs))))
+    (if (equal (eng-map e) "") t
+      (same (cat (eng-pkg e) " exports missing from the library") (eng-gap e)
+            (minus (map-names (s/split-lines (read-file (cat ml "/" (eng-pkg e) "/" (eng-map e)))) nil)
+                   (symbols so '("-D" "--defined-only")) nil)))))
+;; Reports the first failed compile.
+(def- jobs-ok! ((rs (list any))) -> bool
+  (if (null rs) t (progn (chk (cat "compile " (at (car rs) 0) ": " (at (car rs) 2) (at (car rs) 3)) (fx= (at (car rs) 1) 0)) (jobs-ok! (cdr rs)))))
+;; Builds every engine in the staged tree.
+(def- build! ((ml str) (dir str)) -> str (!io !fs !fs-ro !exec !try !actors)
+  (jobs-ok! (sh/run-parallel 7 (engine-jobs ml dir (engines))))
+  (let ((stubs (cat dir "/libdriver_stubs.so")))
+    (write-file (cat dir "/stubs.aln") (stub-src (all-driver-syms dir (engines) nil) "(def stub () -> i64 0)\n"))
+    (run! "compile the driver stubs"
+      (list (alien) "--lib" "--freestanding" "-O2" "--file" (cat dir "/stubs.aln") "--out-obj" (cat dir "/stubs.o")))
+    (so! "link the driver stubs" stubs (list (cat dir "/stubs.o")))
+    (each (lambda ((e Eng)) (link! ml dir stubs e)) (engines))
+    (print "[PASS] build: 7 engines compile and link with no leaf, C, C++ or header file in the tree")
+    stubs))
+
+;; ---- 3. kernels ----
+
+;; Address of a kernel, called with its slice arguments as (pointer, byte length) words.
+(def- fn-of ((l int) (name str)) -> int !ffi (let ((f (dl-sym l name))) (chk (cat "kernel " name) (not (= f 0))) f))
+(def- k1 ((l int) (f str) (a int)) -> int !ffi (call-c-fn (c-fn (i64) -> i64) (fn-of l f) a))
+(def- k2 ((l int) (f str) (a int) (b int)) -> int !ffi (call-c-fn (c-fn (i64 i64) -> i64) (fn-of l f) a b))
+(def- k3 ((l int) (f str) (a int) (b int) (c int)) -> int !ffi (call-c-fn (c-fn (i64 i64 i64) -> i64) (fn-of l f) a b c))
+(def- k4 ((l int) (f str) (a int) (b int) (c int) (d int)) -> int !ffi (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (fn-of l f) a b c d))
+(def- k5 ((l int) (f str) (a int) (b int) (c int) (d int) (e int)) -> int !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64) -> i64) (fn-of l f) a b c d e))
+(def- k6 ((l int) (f str) (a int) (b int) (c int) (d int) (e int) (g int)) -> int !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64) -> i64) (fn-of l f) a b c d e g))
+
+;; A fresh buffer of n bytes, all v. Buffers live until the suite ends.
+(def- buf ((n i64) (v i64)) -> int !ffi (let ((p (ffi-alloc-buf n))) (ffi-memset p v n) p))
+;; Writes 32-bit words from off on.
+(def- w32! ((p int) (off i64) (xs (list int))) -> int !ffi
+  (if (null xs) p (progn (ffi-write-i32 p off (if (> (car xs) 2147483647) (- (car xs) 4294967296) (car xs))) (w32! p (fx+ off 4) (cdr xs)))))
+;; Writes 64-bit words from off on.
+(def- w64! ((p int) (off i64) (xs (list int))) -> int !ffi
+  (if (null xs) p (progn (ffi-write-u64 p off (car xs)) (w64! p (fx+ off 8) (cdr xs)))))
+;; Writes 16-bit words from off on.
+(def- w16! ((p int) (off i64) (xs (list i64))) -> int !ffi
+  (if (null xs) p (progn (ffi-write-u16 p off (fxand (car xs) 65535)) (w16! p (fx+ off 2) (cdr xs)))))
+;; Writes the bytes of x at p and returns p.
+(def- bytes! ((p int) (x str) (i i64)) -> int !ffi (if (fx>= i (len x)) p (progn (ffi-write-u8 p i (byte x i)) (bytes! p x (fx+ i 1)))))
+;; A buffer that holds x.
+(def- text ((x str)) -> int !ffi (bytes! (buf (fx+ (len x) 1) 0) x 0))
+;; 64-bit words of p at the byte offsets in offs.
+(def- r64 ((p int) (offs (list i64))) -> (list int) !ffi (if (null offs) nil (cons (ffi-read-u64 p (car offs)) (r64 p (cdr offs)))))
+;; n words of p from off on: signed 32-bit, then 16-bit.
+(def- r32 ((p int) (off i64) (n i64)) -> (list i64) !ffi (if (fx= n 0) nil (cons (ffi-read-i32 p off) (r32 p (fx+ off 4) (fx- n 1)))))
+(def- r16 ((p int) (off i64) (n i64)) -> (list i64) !ffi (if (fx= n 0) nil (cons (ffi-read-u16 p off) (r16 p (fx+ off 2) (fx- n 1)))))
+;; Offsets 0, 8, ... of n words.
+(def- upto ((i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons (fx* i 8) (upto (fx+ i 1) n))))
+
+;; Qwen3-30B and DeepSeek-V3 configurations.
+(def- moe-cfg ((big bool)) -> int !ffi
+  (w32! (buf 72 0) 0 (append (if big '(72 1 0 1024 256 8 7168 2048 2048 1 1 1 1 8 4 0) '(72 1 0 512 128 8 2048 768 0 1 0 0 1 0 0 0))
+                             '(1065353216 897988541))))
+;; MoE validation, workspace plan and dispatch selection.
+(def- moe-cases! ((l int)) -> bool !ffi
+  (each (lambda (r)
+      (let ((plan (buf 432 165)))
+        (same "moe plan rc" 0 (k6 l "amoe_as_plan_workspace" (moe-cfg (at r 0)) 72 plan 432 (buf 24 0) 24))
+        (same "moe plan words" (at r 1) (r64 plan '(0 8 24 40 112 256 304 392 400)))
+        (same "moe plan counts" (at r 2) (r32 plan 408 5))))
+    (list (vec nil '(103575040 103575040 103575040 24903680 69763072 103477248 48640 0 0) '(12160 64 8 1 384))
+          (vec t '(491030784 466618624 491030784 174325760 341803008 459607040 1556480 490965248 65536) '(24320 64 16 1 768))))
+  (each (lambda (r)
+      (let ((c (moe-cfg t)))
+        (w32! c (at r 0) (list (at r 1)))
+        (same (cat "moe config " (str r)) (at r 2) (k2 l "amoe_as_validate_config" c (at r 3)))))
+    '(#(0 72 0 72) #(0 71 1 72) #(4 2 1 72) #(8 -1 1 72) #(20 257 1 72) #(24 7169 1 72) #(44 2 1 72) #(52 7 1 72) #(56 0 1 72)
+      #(64 2139095040 1 72) #(68 0 1 72) #(0 72 1 71)))
+  (same "moe top-k above the expert count" 1 (k2 l "amoe_as_validate_config" (w32! (moe-cfg nil) 16 '(4)) 72))
+  (each (lambda (r) (same (cat "moe w4 " (str r)) (at r 3) (k3 l "amoe_as_validate_w4_dims" (at r 0) (at r 1) (at r 2))))
+    '(#(1 1 128 0) #(512 131072 65536 0) #(513 1 128 1) #(1 0 128 1) #(1 1 129 1)))
+  (each (lambda (r) (same (cat "moe tile " (str r)) (at r 3) (k3 l "amoe_as_select_tm" (at r 0) (at r 1) (at r 2))))
+    '(#(32 8 1 16) #(33 1 8 16) #(512 8 128 64) #(128 8 64 64) #(127 8 64 16)))
+  (each (lambda (r) (same (cat "moe split " (str r)) (cdr r) (k2 l "amoe_as_select_split_k" (w32! (buf 28 0) 0 (car r)) 28)))
+    '(((1 8 128 2048 512 2048 144) . 4) ((8 8 128 768 512 2048 144) . 1) ((33 8 128 768 512 2048 144) . 1) ((1 2 8 256 512 256 144) . 2)))
+  (each (lambda (r) (same (cat "moe overlap " (str r)) (at r 4) (k4 l "amoe_as_spans_overlap" (at r 0) (at r 1) (at r 2) (at r 3))))
+    '(#(0 16 16 16 0) #(0 17 16 16 1) #(16 16 0 17 1) #(0 0 0 16 0)))
+  (each (lambda (r) (same (cat "moe tma " (str r)) (cdr r) (k2 l "amoe_as_tma_legal" (w64! (buf 88 0) 0 (car r)) 88)))
+    '(((4096 2 64 64 0 256 0 16 256 2 0) . 1) ((4104 2 64 64 0 256 0 16 256 2 0) . 0) ((4096 3 64 64 0 256 0 16 256 2 0) . 0)
+      ((4096 2 64 64 0 256 0 64 256 2 1) . 1) ((4096 2 64 64 0 256 0 16 257 2 0) . 0) ((4096 2 64 64 0 1099511627776 0 16 1 2 0) . 0))))
+
+;; VLM presets, plans and the public C entry points that share them.
+(def- vlm-cases! ((l int)) -> bool !ffi
+  (each (lambda (r)
+      (let ((cfg (buf 160 0)) (slo (buf 112 0)) (plan (buf 144 165)))
+        (same "vlm preset" 1 (if (fx= (at r 0) 3) (k2 l "vlm_as_preset_siglip" cfg 160) (k3 l "vlm_as_preset_qwen25" (at r 0) cfg 160)))
+        (same "vlm validate" 1 (k1 l "vlm_validate_config" cfg))
+        (same "vlm plan rc" 1 (k6 l "vlm_as_compute_arena_plan" cfg 160 slo 112 plan 144))
+        (same (cat "vlm plan " (str (at r 0))) (at r 1) (r64 plan (upto 0 18)))
+        (same "vlm plan equals itself" 1 (k2 l "vlm_arena_plan_eq" plan plan))
+        (ffi-write-i32 cfg 156 1)
+        (same "vlm reserved field" 0 (k1 l "vlm_validate_config" cfg))
+        (same "vlm rejected plan" 0 (k6 l "vlm_as_compute_arena_plan" cfg 160 slo 112 plan 144))
+        (same "vlm rejected plan keeps the output" (at r 1) (r64 plan (upto 0 18)))))
+    '(#(0 (0 1355603456 1355603456 15231233024 16586836480 1879048192 18465884672 46686720 18512571392 685703168 685703168
+           566018048 9752576 0 19198274560 67108864 19265383424 67108864))
+      #(1 (0 2275346944 2275346944 0 2275346944 1879048192 4154395136 46686720 4201081856 685703168 685703168
+           566018048 9752576 7219167232 12105952256 67108864 12173061120 67108864))
+      #(2 (0 1355603456 1355603456 15231233024 16586836480 1879048192 18465884672 46686720 18512571392 685703168 685703168
+           566018048 9752576 7219167232 26417441792 67108864 26484550656 67108864))
+      #(3 (0 856463104 856463104 0 856463104 0 856463104 37120 856500224 497906688 497906688
+           0 0 0 1354406912 67108864 1421515776 67108864))))
+  (let ((cfg (buf 160 0)) (lo (buf 112 0)) (o (w64! (buf 8 0) 0 '(5))))
+    (k2 l "vlm_as_preset_siglip" cfg 160)
+    (same "vlm siglip layout rc" 1 (k2 l "vlm_compute_siglip_work_layout" cfg lo))
+    (same "vlm siglip layout" '(0 67108864 92274688 113246208 127056384 153930240 180804096 261425664 381848064 408721920
+                                443980288 497728000 120422400 497906688) (r64 lo (upto 0 14)))
+    (same "vlm add overflow" '(0 5) (cons (k3 l "vlm_add_u64" -1 1 o) (r64 o '(0))))
+    (same "vlm mul overflow" '(0 5) (cons (k3 l "vlm_mul_u64" 4294967296 4294967296 o) (r64 o '(0))))
+    (same "vlm align" '(1 512) (cons (k2 l "vlm_align256_u64" 257 o) (r64 o '(0))))
+    (same "vlm add aligned" '(1 768) (cons (k2 l "vlm_add_aligned" o 1) (r64 o '(0))))
+    (same "vlm mul3" '(1 105) (cons (k4 l "vlm_mul3_u64" 3 5 7 o) (r64 o '(0))))
+    (same "vlm null inputs" '(0 0 0) (list (k1 l "vlm_validate_config" 0) (k2 l "vlm_arena_plan_eq" 0 lo) (k3 l "vlm_add_u64" 1 1 0)))))
+
+;; A training configuration. head is fields 2 to 12, run 13 to 24.
+(def- train-cfg ((head (list int)) (run (list int))) -> int !ffi
+  (let ((c (buf 176 0)))
+    (w32! c 0 '(2 176)) (w32! c 8 head) (w32! c 52 run)
+    (w32! c 100 '(0 8192 1098907648 925353388 1223959552 1090519040 1065353216 1082130432 0 1045220557 1025758986 1036831949
+                  1063675494 1064514355 841731191 1065353216 0))))
+;; Polynomial digest of the 64-bit words of p from i to n bytes.
+(def- digest ((p int) (i i64) (n i64) (h int)) -> int !ffi
+  (if (fx>= i n) h (digest p (fx+ i 8) n (mod (+ (* h 1000003) (ffi-read-u64 p i)) 2305843009213693951))))
+;; Training plans, whole plan and layout bundle by digest, and the rejections in front of them.
+(def- train-cases! ((l int)) -> bool !ffi
+  (let ((b1 '(0 0 16 2048 8192 32 8 64 128256 0 1)) (r1 '(-100 1 2048 1 0 0 0 0 0 0 1 0)))
+    (each (lambda (r)
+        (let ((plan (buf 1136 165)) (sub (buf 672 165)))
+          (same (cat "train rc " (at r 0)) 0 (k6 l "at_as_compute_plan" (train-cfg (at r 1) (at r 2)) 176 sub 672 plan 1136))
+          (same (cat "train total and digests " (at r 0)) (at r 3)
+            (list (ffi-read-u64 plan 1128) (digest plan 0 1136 0) (digest sub 0 672 0)))))
+      (list (vec "1B" b1 r1 '(20166916352 2116312471881510115 2085176090268825831))
+            (vec "1B FP8 checkpointed" b1 '(-100 1 2048 1 0 0 0 0 1 0 1 1) '(20258651136 217142228603540568 846932739296622193))
+            (vec "8B GRPO FP8" '(2 0 32 4096 14336 32 8 128 128256 0 0) '(-100 4 1024 1 512 2 2 16 1 0 1 1)
+                 '(18401050112 477014650309727387 1283259121094671559))
+            (vec "3B LoRA" '(1 0 28 3072 8192 24 8 128 128256 1 1) '(-100 2 512 4 0 0 0 8 1 0 1 0)
+                 '(7078058240 729603468449911563 1041292725090365790))
+            (vec "3B LoRA padded, no checkpoint" '(1 0 28 3072 8200 24 8 128 128256 1 1) '(-100 2 512 1 0 0 0 8 0 0 1 0)
+                 '(8916220160 472588880626774835 2137532896463536161))))
+    (each (lambda (r)
+        (let ((c (train-cfg b1 r1)) (plan (buf 1136 165)))
+          (w32! c (at r 0) (list (at r 1)))
+          (same (cat "train config " (str r)) (at r 2) (k2 l "at_as_validate_config" c 176))
+          (if (fx= (at r 2) 0) t
+            (progn (same "train plan rc" (at r 2) (k6 l "at_as_compute_plan" c 176 (buf 672 0) 672 plan 1136))
+                   (same "rejected train plan is untouched" -1515870811 (ffi-read-i32 plan 0))))))
+      '(#(0 1 -2) #(8 3 -1) #(16 257 -1) #(20 2052 -1) #(36 96 -6) #(60 2147483647 -5) #(80 8 -1) #(112 0 -1) #(112 1 0)
+        #(148 1065353216 -1)))
+    (same "short train config" -1 (k2 l "at_as_validate_config" (train-cfg b1 r1) 175))))
+
+;; A one-row decode step for sequence slot 5 at position 4.
+(def- step-desc () -> int !ffi
+  (let ((d (buf 179312 0)))
+    (w32! d 8 '(1 1 0 1))
+    (each (lambda ((r (pair i64 int))) (w32! d (car r) (list (cdr r))))
+      '((108 . 7) (16492 . 4) (32876 . 5) (49260 . -1) (65644 . 5) (66668 . 5) (73836 . 1065353216)))
+    d))
+;; Step validation, one broken field per row.
+(def- step-cases! ((l int)) -> bool !ffi
+  (let ((aux (w32! (buf 148 0) 0 '(64 1000 2048 0))) (work (buf 82464 0)))
+    (w32! aux 144 '(1))
+    (each (lambda (r)
+        (let ((d (step-desc)))
+          (w32! d (at r 0) (list (at r 1)))
+          (same (cat "step " (str r)) (at r 2) (k6 l "as_leaf_validate_step_desc" d 179312 aux 148 work 82464))))
+      '(#(0 1 0) #(0 2 -2) #(4 3 -36) #(8 0 -3) #(12 2 -4) #(20 257 -6) #(24 8193 -7) #(40 9 -9) #(108 1000 -13) #(16492 2048 -11)
+        #(49260 0 -37) #(66668 6 -15) #(65644 6 -14) #(71788 1 -19) #(72812 1120403457 -20) #(73836 0 -21) #(73836 1065353217 -21)))
+    (same "short step" -1 (k6 l "as_leaf_validate_step_desc" (step-desc) 179311 aux 148 work 82464))))
+;; Status of the KV page checks over a four block pool.
+(def- pages ((l int) (d int) (bt int) (ref int)) -> int !ffi (k6 l "as_leaf_validate_kv_pages" d 179312 bt 2654208 ref 16))
+;; Block table deltas, rollback, page checks and slot release.
+(def- block-cases! ((l int)) -> bool !ffi
+  (let* ((bt (buf 2654208 255)) (ref (buf 16 0)) (d (buf 179312 0)) (cell (fx* (fx+ 2560 1) 4)))
+    (w32! d 12 '(1)) (w32! d 24 '(3)) (w32! d 65644 '(1)) (w32! d 66668 '(17))
+    (w32! d 78960 '(1 0 3 1 1 2 1 1 1))
+    (same "pages before the deltas" -40 (pages l d bt ref))
+    (same "apply" 0 (k6 l "as_leaf_apply_block_deltas" bt 2654208 ref 16 d 179312))
+    (same "applied table and counts" '((3 1) (0 1 0 1)) (list (r32 bt (fx- cell 4) 2) (r32 ref 0 4)))
+    (same "pages are mapped and private" 0 (pages l d bt ref))
+    (w32! ref 4 '(2))
+    (same "a shared written page is refused" -42 (pages l d bt ref))
+    (w32! ref 4 '(1))
+    (same "undo" 0 (k6 l "as_leaf_undo_block_deltas" bt 2654208 ref 16 d 179312))
+    (same "undone table and counts" '((-1 -1) (0 0 0 0)) (list (r32 bt (fx- cell 4) 2) (r32 ref 0 4)))
+    (k6 l "as_leaf_apply_block_deltas" bt 2654208 ref 16 d 179312)
+    (same "clear slot" 0 (k5 l "as_leaf_clear_seq_slot" bt 2621440 ref 16 1))
+    (same "cleared table and counts" '((-1 -1) (0 0 0 0)) (list (r32 bt (fx- cell 4) 2) (r32 ref 0 4)))
+    (same "clear slot range" -1 (k5 l "as_leaf_clear_seq_slot" bt 2621440 ref 16 256))
+    (w32! d 78968 '(4))
+    (same "delta past the pool" -7 (k6 l "as_leaf_apply_block_deltas" bt 2654208 ref 16 d 179312))))
+;; Remaining serve step kernels.
+(def- serve-cases! ((l int)) -> bool !ffi
+  (step-cases! l)
+  (block-cases! l)
+  (each (lambda (r)
+      (let ((c (buf 64 0)))
+        (w32! c 0 (car r))
+        (same (cat "tp config " (str r)) (cdr r) (k2 l "as_leaf_validate_tp_cfg" c 64))))
+    '(((64 1 2 0 0 0) . 0) ((63 1 2) . -2) ((64 2 2) . -3) ((64 1 3) . -4) ((64 1 2 4) . -5) ((64 1 2 0 2) . -6) ((64 1 2 0 0 1) . -7)
+      ((64 1 2 0 0 2 0 1) . 0) ((64 1 2 0 0 2 3 3) . -10) ((64 1 2 0 0 2 3 64) . -9)))
+  (let ((p (buf 72 0)) (o (buf 40 0)))
+    (each (lambda ((r (pair i64 int))) (w32! p (car r) (list (cdr r))))
+      '((0 . 4096) (8 . 14336) (16 . 32) (24 . 32) (32 . 8) (40 . 128256) (56 . 512) (64 . 2)))
+    (same "buffer plan" '(0 8555864064 536870912 217382912 9310117888 512) (cons (k4 l "as_leaf_plan_buffers" p 72 o 40) (r64 o (upto 0 5)))))
+  (each (lambda (r) (same (cat "split-K " (str r)) (at r 5) (k5 l "as_leaf_select_splitk" (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
+    '(#(1 4096 4096 0 0 4) #(16 4096 4096 0 1 2) #(4 6144 8192 1 0 8) #(48 4096 4096 1 0 6) #(256 6144 8192 1 0 2) #(1 4096 896 0 0 1)))
+  (each (lambda (r) (same (cat "collective " (str r)) (cdr r) (k2 l "as_leaf_select_tp_sched" (w32! (buf 28 0) 0 (car r)) 28)))
+    '(((32 4096 1 0 1 0 0) . 0) ((32 4096 2 2 1 0 0) . 4) ((32 4096 2 0 1 262144 1) . 1) ((32 4096 2 0 1 0 0) . 3) ((31 4096 2 0 1 0 0) . 2)))
+  (let ((x (w16! (buf 20 0) 0 '(16256 16384 32704 32640 16384 32704 65408 32640 32704 32704))))
+    (same "argmax skips NaN and Inf, first of a tie" '(1 -1 -1)
+      (list (k4 l "as_leaf_bf16_argmax_finite" x 20 5 0) (k4 l "as_leaf_bf16_argmax_finite" x 20 5 1)
+            (k4 l "as_leaf_bf16_argmax_finite" x 19 5 1))))
+  (let ((a (buf 64 0)) (b (buf 64 0)))
+    (k4 l "as_leaf_tp_store_u32" a 56 4 7)
+    (k4 l "as_leaf_tp_store_u64" a 56 48 81985529216486895)
+    (same "published fields" '(7 81985529216486895) (list (k4 l "as_leaf_tp_load" a 56 4 4) (k4 l "as_leaf_tp_load" a 56 48 8)))
+    (same "snapshot" '(0 30064771072 81985529216486895 0) (cons (k4 l "as_leaf_tp_snapshot" a 56 b 56) (r64 b '(0 48 56))))
+    (same "short snapshot" -1 (k4 l "as_leaf_tp_snapshot" a 56 b 55))))
+
+;; Lexing: UTF-8, JSON strings and numbers, ByteLevel tokens.
+(def- lex-cases! ((l int)) -> bool !ffi
+  (each (lambda ((r (pair (list i64) i64)))
+      (let ((x (bytes-of (car r))))
+        (same (cat "utf8 " (str (car r))) (cdr r) (k2 l "as_fsm_valid_utf8" (text x) (len x)))))
+    '((nil . 1) ((97 195 169 226 130 172 240 159 152 128) . 1) ((192 128) . 0) ((237 160 128) . 0) ((244 144 128 128) . 0)
+      ((226 130) . 0) ((224 159 191) . 0) ((255) . 0)))
+  (each (lambda (r)
+      (let ((out (buf 16 0)))
+        (same (cat "json string " (at r 0)) (at r 2) (k5 l "as_fsm_parse_str" (text (at r 0)) (len (at r 0)) out (at r 1) 1))
+        (chk (cat "json string bytes of " (at r 0)) (ffi-span-eq out 0 (bytes-of (at r 3))))))
+    (list (vec "\"a\\u00e9\\n\", 1" 16 (fx+ (fx* 11 4294967296) 4) '(97 195 169 10))
+          (vec "\"\\ud83d\\ude00\"" 16 (fx+ (fx* 14 4294967296) 4) '(240 159 152 128))
+          (vec "\"\\ud83d\"" 16 -1 nil) (vec "\"\\q\"" 16 -1 nil) (vec "\"abc" 16 -1 nil) (vec "\"abc\"" 2 -2 '(97 98))))
+  (each (lambda (r)
+      (let ((x (text (at r 0))) (n (len (at r 0))) (o (buf 8 0)))
+        (same (cat "number " (at r 0)) (at r 1) (k3 l "as_fsm_scan_num" x n 1))
+        (same (cat "exact integer " (at r 0)) (at r 2) (list (k4 l "as_fsm_exact_int" x n o 8) (ffi-read-i64 o 0)))))
+    '(#("-120" 4 (1 -120)) #("12.50e1" 4294967303 (1 125)) #("1.5" 4294967299 (0 0)) #("01" -1 (1 1)) #("1e" -1 (1 1)) #("-" -1 (0 0))
+      #("9007199254740992" 16 (1 9007199254740992)) #("9007199254740993" 16 (0 0))))
+  (let ((u2b (buf 1024 0)) (out (buf 8 0)))
+    (same "byte table" 1 (k2 l "as_fsm_build_u2b" u2b 1024))
+    (same "byte table entries" '(65 256 0) (list (ffi-read-u16 u2b 130) (fx+ (ffi-read-u16 u2b 512) 256) (ffi-read-u16 u2b 512)))
+    (same "leading space token" 2 (k6 l "as_fsm_decode_bpe_tok" (text (bytes-of '(196 160 97))) 3 u2b 1024 out 8))
+    (same "leading space bytes" '(32 97) (list (ffi-read-u8 out 0) (ffi-read-u8 out 1)))
+    (same "truncated token" -1 (k6 l "as_fsm_decode_bpe_tok" (text (bytes-of '(196))) 1 u2b 1024 out 8))))
+;; Bytes of xs as a string.
+(def- bytes-of ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (bytes-of (cdr xs)))))
+;; NFA closure and fanout.
+(def- nfa-cases! ((l int)) -> bool !ffi
+  (let ((csr (w32! (buf 32 0) 0 '(3 2 0 1 2 2 1 2))) (sym (w32! (buf 36 0) 0 '(2 2 0 2 2 1 0 1627389953 1644167168))))
+    (each (lambda ((r (vec any)))
+        (let ((bs (w64! (buf 8 0) 0 '(1))) (meta (w64! (buf 32 0) 0 (list 0 (at r 0)))))
+          (same (cat "closure with budget " (str (at r 0))) (at r 1) (k6 l "as_fsm_eps_closure" csr 32 bs 8 meta 28))
+          (same "closure set and work" (at r 2) (list (ffi-read-u64 bs 0) (ffi-read-u64 meta 0)))))
+      '(#(100 1 (7 3)) #(3 1 (7 3)) #(2 0 (7 2))))
+    (each (lambda ((r (vec any)))
+        (let ((out (w64! (buf 2576 0) 0 (list 0 (at r 0)))) (bs (w64! (buf 8 0) 0 '(1))))
+          (same (cat "fanout with budget " (str (at r 0))) (at r 1) (k6 l "as_fsm_step_bytes" sym 36 bs 8 out 2576))
+          (same "fanout bytes, sets and work" (at r 2) (list (ffi-read-u8 out 272) (ffi-read-u64 out 1304) (ffi-read-u64 out 1312) (ffi-read-u64 out 0)))
+          (same "active flags are cleared" 0 (ffi-read-u16 out 113))))
+      '(#(100 2 (97 2 1 3)) #(3 2 (97 2 1 3)) #(2 -1 (97 2 0 2))))))
+;; Token table pruning, compaction and masks, through the sparse (2 tokens) and the dense (4 tokens) route.
+(def- table-cases! ((l int)) -> bool !ffi
+  (each (lambda ((r (vec any)))
+      (let* ((v (at r 0)) (n (fx* (fx* 3 v) 2)) (h (w16! (buf n 0) 0 (at r 1))) (mr (w32! (buf 18 0) 0 (list 3 v))) (mask (buf 8 255)))
+        (same "live states" 2 (k6 l "as_fsm_prune_tok_live" h n (buf 256 165) 256 mr 18))
+        (same "state map" '(0 1 65535) (r16 mr 12 3))
+        (same "compact" 1 (k4 l "as_fsm_compact_tok_next" h n mr 18))
+        (same "compacted rows" (at r 2) (r16 h 0 (fx* 2 v)))
+        (same "mask" 1 (k6 l "as_fsm_build_tok_mask" h (fx* 4 v) mask 8 v 1))
+        (same "mask words" (at r 3) (r32 mask 0 2))))
+    '(#(2 (1 -1 -2 2 2 2) (1 65535 65534 65535) (1 1))
+      #(4 (1 -1 2 0 -2 2 1 -1 2 2 2 2) (1 65535 65535 0 65534 65535 1 65535) (9 5))))
+  (same "no live state" 0 (k6 l "as_fsm_prune_tok_live" (w16! (buf 4 0) 0 '(0 -1)) 4 (buf 64 0) 64 (w32! (buf 16 0) 0 '(1 2)) 14)))
+;; All grammar kernels.
+(def- fsm-cases! ((l int)) -> bool !ffi (and (lex-cases! l) (nfa-cases! l) (table-cases! l)))
+
+;; Interposer policy: resolver state, armed counters, bootstrap pool and caller filter.
+(def- interpose-cases! ((l int)) -> bool !ffi
+  (let ((st (buf 128 0)) (pool (buf 16 0)) (dst (buf 16 0)) (big 4611686018427387904))
+    (same "resolver runs once" '(0 1 0 1 0 2)
+      (list (k2 l "ad_ia_init_state" st 128) (k2 l "ad_ia_init_begin" st 128) (k2 l "ad_ia_init_begin" st 128)
+            (k2 l "ad_ia_init_state" st 128) (k2 l "ad_ia_init_done" st 128) (k2 l "ad_ia_init_state" st 128)))
+    (k3 l "ad_ia_hit" st 128 0)
+    (k2 l "ad_ia_arm" st 128)
+    (same "hits by family and in total" '(1 1 1 0 1 2 3 0)
+      (list (k3 l "ad_ia_hit" st 128 0) (k3 l "ad_ia_hit" st 128 6) (k3 l "ad_ia_hit" st 128 6) (k3 l "ad_ia_hit" st 128 7)
+            (k3 l "ad_ia_hits" st 128 0) (k3 l "ad_ia_hits" st 128 6) (k3 l "ad_ia_hits" st 128 7) (k3 l "ad_ia_hits" st 128 1)))
+    (same "disarm" '(1 0 0) (list (k2 l "ad_ia_armed" st 128) (k2 l "ad_ia_disarm" st 128) (k2 l "ad_ia_armed" st 128)))
+    (same "bootstrap blocks" '(0 16 48 -1 -1)
+      (list (k4 l "ad_ia_boot_alloc" st 128 0 64) (k4 l "ad_ia_boot_alloc" st 128 17 64) (k4 l "ad_ia_boot_alloc" st 128 16 64)
+            (k4 l "ad_ia_boot_alloc" st 128 1 64) (k4 l "ad_ia_boot_alloc" st 128 65 64)))
+    (each (lambda ((r (pair str i64))) (same (cat "driver library " (car r)) (cdr r) (k2 l "ad_ia_is_driver_lib" (text (car r)) (len (car r)))))
+      '(("/usr/lib/libcuda.so.1" . 1) ("libcupti.so" . 1) ("/libcuda.d/app" . 0) ("libcudart.so" . 0) ("libcuda" . 0) ("" . 0)))
+    (bytes! pool (bytes-of '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)) 0)
+    (same "copy out" '(4 2 0 0 0 0)
+      (list (k5 l "ad_ia_pool_copy_out" dst 16 pool 16 12) (k5 l "ad_ia_pool_copy_out" (buf 2 0) 2 pool 16 0)
+            (k5 l "ad_ia_pool_copy_out" dst 0 pool 16 0) (k5 l "ad_ia_pool_copy_out" dst 16 pool 16 16)
+            (k5 l "ad_ia_pool_copy_out" dst 16 pool 16 17) (k5 l "ad_ia_pool_copy_out" dst 16 pool 16 -1)))
+    (chk "copied bytes" (ffi-span-eq dst 0 (bytes-of '(13 14 15 16 0))))
+    (same "bootstrap copy stops at the new block" 4 (k5 l "ad_ia_boot_copy" pool 16 4 8 99))
+    (same "calloc size" '(0 21 -1) (list (k2 l "ad_ia_calloc_bytes" 0 99) (k2 l "ad_ia_calloc_bytes" 3 7) (k2 l "ad_ia_calloc_bytes" big 4)))
+    (same "pool offset" '(0 15 -1 -1)
+      (list (k3 l "ad_ia_pool_off" 4096 4096 16) (k3 l "ad_ia_pool_off" 4096 4111 16) (k3 l "ad_ia_pool_off" 4096 4112 16)
+            (k3 l "ad_ia_pool_off" 4096 4095 16)))))
+;; CUPTI callback classification with ids that collide across the two domains.
+(def- cupti-cases! ((l int)) -> bool !ffi
+  (let ((st (buf 88 0)) (tab (w32! (buf 48 0) 0 '(0 20 0 1 20 6 1 21 9 0 22 10))))
+    (same "disarmed" -1 (k6 l "ad_cgl_record" st 88 tab 48 0 20))
+    (k2 l "ad_cgl_arm" st 88)
+    (same "families" '(0 6 6 9 -1 -1 -1)
+      (list (k6 l "ad_cgl_record" st 88 tab 48 0 20) (k6 l "ad_cgl_record" st 88 tab 48 1 20) (k6 l "ad_cgl_record" st 88 tab 48 1 20)
+            (k6 l "ad_cgl_record" st 88 tab 48 1 21) (k6 l "ad_cgl_record" st 88 tab 48 0 21) (k6 l "ad_cgl_record" st 88 tab 48 0 22)
+            (k6 l "ad_cgl_record" st 88 tab 35 1 21)))
+    (same "hits" '(1 2 1 0 0) (list (k3 l "ad_cgl_hits" st 88 0) (k3 l "ad_cgl_hits" st 88 6) (k3 l "ad_cgl_hits" st 88 9)
+                                    (k3 l "ad_cgl_hits" st 88 10) (k3 l "ad_cgl_hits" st 88 -1)))
+    (same "disarm keeps the hits" '(1 0 0 2)
+      (list (k2 l "ad_cgl_armed" st 88) (k2 l "ad_cgl_disarm" st 88) (k2 l "ad_cgl_armed" st 88) (k3 l "ad_cgl_hits" st 88 6)))
+    (k2 l "ad_cgl_arm" st 88)
+    (same "arming clears the hits" 0 (k3 l "ad_cgl_hits" st 88 6))))
+
+;; Runs the cases of one kernel library.
+(def- cases! ((name str) (l int)) -> bool !ffi
+  (cond
+    ((equal name "engine_moe_plan") (moe-cases! l))
+    ((equal name "engine_vlm_arena") (vlm-cases! l))
+    ((equal name "engine_train_arena") (train-cases! l))
+    ((equal name "engine_serve_plan") (serve-cases! l))
+    ((equal name "engine_serve_fsm") (fsm-cases! l))
+    ((equal name "engine_diffusion_interpose") (interpose-cases! l))
+    ((equal name "engine_diffusion_cupti") (cupti-cases! l))
+    ((equal name "engine_dw_gpu_gate") (gz/gate-cases! l) t)
+    (t (error (cat "no cases for " name)))))
+;; Builds one kernel from src at -O1 and -O2 and runs its cases on both.
+(def- kernel! ((src str) (dir str) (name str)) -> bool (!io !exec !ffi)
+  (each (lambda ((opt str))
+      (let ((obj (cat dir "/" name "." (sub opt 1 3) ".o")) (so (cat dir "/" name "." (sub opt 1 3) ".so")))
+        (als! (cat src "/" name ".als") obj opt)
+        (so! (cat "link " name) so (list obj))
+        (let ((l (dl-open so 2))) (chk (cat "load " so) (not (= l 0))) (cases! name l))))
+    '("-O1" "-O2"))
+  (print (cat "[PASS] kernel " name " at -O1 and -O2")))
+
+;; ---- 4. adapters ----
+
+;; Client of libdw_gpu.so: calls both 18-argument exports like a C caller and prints the status of each case. The engine is a
+;; zeroed block with only the fields that the checks in front of the first driver call read, so a good call stops at
+;; DW_ERR_PLAN_INVALID (2) for IVF-PQ and at DW_ERR_CUDA (11) for the graph. An argument that arrives wrong gives 1.
+(def- dw-client () -> str
+  "(extern-c alloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)
+(extern-c ivf \"dw_vec_ivfpq_load_prebuilt\" ((e c-ptr) (nl u32) (ms u32) (mt u32) (pn u32) (im u32) (ct c-ptr) (cl u64) (cb c-ptr)
+  (cbl u64) (of c-ptr) (ol u64) (ln c-ptr) (ll u64) (cd c-ptr) (cdl u64) (id c-ptr) (idl u64)) -> i32)
+(extern-c graph \"dw_vec_graph_load\" ((e c-ptr) (deg u32) (lm u32) (nu u32) (ne u32) (ent u32) (adj c-ptr) (al u64) (lo c-ptr)
+  (ol u64) (rp c-ptr) (rl u64) (ci c-ptr) (cl u64) (ni c-ptr) (nl u64) (dp c-ptr) (dl u64)) -> i32)
+(def- w! ((p int) (off i64) (xs (list i64))) -> int !ffi
+  (if (null xs) p (progn (ffi-write-i32 p off (car xs)) (w! p (fx+ off 4) (cdr xs)))))
+;; An engine with a 64 row, 4 wide base vector set.
+(def- eng () -> int !ffi
+  (let ((e (alloc 1 65536))) (w! e 35160 '(1)) (w! e 35188 '(64 4)) (w! e 128 '(8 4 32 4 8 8)) e))
+(def- ivf-case ((e int) (cl int) (cbl int) (ol int) (ll int) (cd int) (cdl int) (id int) (idl int)) -> i64 !ffi
+  (ivf e 2 2 0 0 0 (alloc 1 64) cl (alloc 1 64) cbl (w! (alloc 1 16) 0 '(0 32 64)) ol (w! (alloc 1 8) 0 '(1 32)) ll cd cdl id idl))
+(def- graph-case ((e int) (lm i64) (al int) (rl int) (cl int) (ni int) (nl int) (dp int) (dl int)) -> i64 !ffi
+  (if (fx= lm 0) (graph e 32 0 0 0 3 (alloc 2048 4) al 0 0 0 0 0 0 ni nl dp dl)
+    (graph e 32 1 2 2 1 (alloc 2048 4) al (w! (alloc 1 8) 0 '(0 2)) 2 (w! (alloc 1 12) 0 '(0 1 2)) rl (w! (alloc 1 8) 0 '(1 0)) cl
+           ni nl dp dl)))
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((p (alloc 1 64)) (n (w! (alloc 1 8) 0 '(0 1))) (d (w! (alloc 1 8) 0 '(0 1))) (e (eng)))
+    (print (format-sexp (list
+      (ivf-case (eng) 8 1024 3 2 p 128 p 64) (ivf-case (eng) 7 1024 3 2 p 128 p 64) (ivf-case (eng) 8 1025 3 2 p 128 p 64)
+      (ivf-case (eng) 8 1024 4 2 p 128 p 64) (ivf-case (eng) 8 1024 3 1 p 128 p 64) (ivf-case (eng) 8 1024 3 2 0 128 p 64)
+      (ivf-case (eng) 8 1024 3 2 p 127 p 64) (ivf-case (eng) 8 1024 3 2 p 128 0 64) (ivf-case (eng) 8 1024 3 2 p 128 p 65)
+      (ivf-case 0 8 1024 3 2 p 128 p 64))))
+    (print (format-sexp (list
+      (graph-case (eng) 0 2048 0 0 0 0 0 0) (graph-case (eng) 0 2047 0 0 0 0 0 0) (graph-case (eng) 0 2048 0 0 p 0 0 0)
+      (graph-case (eng) 0 2048 0 0 0 0 p 0) (graph-case (eng) 0 18446744073709551615 0 0 0 0 0 0)
+      (graph-case (eng) 1 2048 3 2 n 2 d 2) (graph-case (eng) 1 2048 4 2 n 2 d 2) (graph-case (eng) 1 2048 3 1 n 2 d 2)
+      (graph-case (eng) 1 2048 3 2 n 3 d 2) (graph-case (eng) 1 2048 3 2 n 2 d 3) (graph-case (eng) 1 2048 3 2 n 2 0 2)
+      (graph-case (eng) 1 2048 3 2 n 2 d 18446744073709551615))))
+    ;; A failed context switch poisons the engine through the release store, and the next call sees it.
+    (print (format-sexp (list (ffi-read-i32 e 480) (graph-case e 0 2048 0 0 0 0 0 0) (ffi-read-i32 e 480) (graph-case e 0 2048 0 0 0 0 0 0)
+                              (ivf-case e 8 1024 3 2 p 128 p 64))))
+    0))
+")
+;; Client of the pure ROCm argument checks. Both span checks run on every combination of 15 boundary values, the span starts
+;; and ends included that look negative as signed numbers, and must agree with exact integer arithmetic.
+(def- rocm-client () -> str
+  "(import rocm_abi :as r)
+(def- edges () -> (list int)
+  '(0 1 4096 576460752303423487 576460752303423488 1152921504606846975 1152921504606846976 9223372036854775807 9223372036854775808
+    9223372036854775809 13006683848484913152 18446744073709547520 18446744073709551600 18446744073709551614 18446744073709551615))
+;; Sums f over the edges.
+(def- over ((f (fn (int) i64)) (xs (list int)) (acc i64)) -> i64 (if (null xs) acc (over f (cdr xs) (fx+ acc (funcall f (car xs))))))
+;; Adds 1 for an accepted case and 1000000 for a case that differs from the exact answer.
+(def- tally ((got bool) (want bool)) -> i64 (fx+ (if got 1 0) (if (equal got want) 0 1000000)))
+(def- span-cases () -> i64
+  (over (lambda ((b int)) (over (lambda ((o int)) (over (lambda ((n int))
+    (tally (r/rocm-span-valid? b o n) (and (> b 0) (< (+ b o n) 18446744073709551616)))) (edges) 0)) (edges) 0)) (edges) 0))
+(def- overlap-cases () -> i64
+  (over (lambda ((a int)) (over (lambda ((b int)) (over (lambda ((c int)) (over (lambda ((d int))
+    (tally (r/rocm-spans-overlap? a b c d) (and (< a b) (< c d) (< a d) (< c b)))) (edges) 0)) (edges) 0)) (edges) 0)) (edges) 0))
+(def xa-cli-main () -> i64 !io
+  (let ((top 18446744073709551615))
+    (print (format-sexp (list (r/rocm-span-valid? 4096 0 1) (r/rocm-span-valid? 0 4096 1) (r/rocm-span-valid? top 0 0)
+      (r/rocm-span-valid? top 0 1) (r/rocm-span-valid? 1 top 0) (r/rocm-spans-overlap? 0 16 16 32) (r/rocm-spans-overlap? 0 17 16 32)
+      (r/rocm-spans-overlap? 16 32 0 16) (r/rocm-spans-overlap? 16 32 0 17) (r/rocm-spans-overlap? 8 8 0 16) (r/rocm-spans-overlap? 0 top 4096 4097))))
+    (print (format-sexp (list
+      (equal (r/rocm-fsm-dims-rc 2 33 2 66 4) (r/ROCM-OK)) (equal (r/rocm-fsm-dims-rc 2 33 2 65 4) (r/ROCM-ERR-OOB))
+      (equal (r/rocm-fsm-dims-rc 2 33 2 66 3) (r/ROCM-ERR-OOB)) (equal (r/rocm-fsm-dims-rc 2 33 2 66 -1) (r/ROCM-ERR-OOB))
+      (equal (r/rocm-fsm-dims-rc 2 33 1 66 4) (r/ROCM-ERR-INVALID)) (equal (r/rocm-fsm-dims-rc 0 33 2 66 4) (r/ROCM-ERR-INVALID))
+      (equal (r/rocm-fsm-dims-rc 2147483648 1 1 top top) (r/ROCM-ERR-INVALID)) (equal (r/rocm-fsm-ptrs-rc 4096 2 4100) (r/ROCM-OK))
+      (equal (r/rocm-fsm-ptrs-rc 4097 2 4100) (r/ROCM-ERR-ALIGN)) (equal (r/rocm-fsm-ptrs-rc 4096 2 4098) (r/ROCM-ERR-ALIGN))
+      (equal (r/rocm-fsm-ptrs-rc 0 2 4100) (r/ROCM-ERR-INVALID)) (equal (r/rocm-fsm-ptrs-rc 4096 3 4100) (r/ROCM-ERR-INVALID))
+      (equal (r/rocm-fsm-ptrs-rc top 4 4100) (r/ROCM-ERR-ALIGN)))))
+    (print (format-sexp (list (span-cases) (overlap-cases) (r/rocm-span-valid? -2 0 1) (r/rocm-span-valid? 1 -2 0)
+      (r/rocm-span-valid? 1 0 -2))))
+    (print (format-sexp (list
+      (r/rocm-fsm-dims-rc 2147483647 2147483647 67108864 4611686014132420609 144115188008747008)
+      (r/rocm-fsm-dims-rc 2147483647 2147483647 67108864 4611686014132420608 144115188008747008)
+      (r/rocm-fsm-dims-rc 2147483647 2147483647 67108864 4611686014132420609 144115188008747007)
+      (r/rocm-fsm-dims-rc 2147483647 2147483647 67108863 top top) (r/rocm-fsm-dims-rc 1 32 1 32 1) (r/rocm-fsm-dims-rc 2 33 2 -1 4)
+      (r/rocm-fsm-dims-rc 1 1 2147483648 top top) (r/rocm-fsm-dims-rc 1 2147483648 2147483647 top top)
+      (r/rocm-fsm-ptrs-rc 18446744073709551612 4 9223372036854775808) (r/rocm-fsm-ptrs-rc 9223372036854775810 4 4096)
+      (r/rocm-fsm-ptrs-rc 4096 4 18446744073709551614) (r/rocm-fsm-ptrs-rc -4 4 4096))))
+    0))
+")
+;; Client of librocm.so. The argmax reads 32 bytes and writes 8, and the mask reads 16 bytes and writes 132. A call with good
+;; arguments gets past the checks to the driver stub, whose version 0 is refused.
+(def- rocm-abi-client () -> str
+  "(extern-c argmax \"alien_fsm_gpu_argmax_fp16\" ((x c-ptr) (xc i64) (o c-ptr) (oc i64) (b i32) (v i32) (s c-ptr)) -> i32)
+(extern-c mask \"alien_fsm_gpu_apply_mask_fp16\" ((x c-ptr) (xc i64) (m c-ptr) (mc i64) (b i32) (v i32) (w i32) (s c-ptr)) -> i32)
+(def- am ((x int) (o int)) -> i64 !ffi (argmax x 16 o 2 2 8 0))
+(def- mk ((x int) (m int)) -> i64 !ffi (mask x 66 m 4 2 33 2 0))
+(def xa-cli-main () -> i64 (!io !ffi)
+  (print (format-sexp (list (am 4096 4128) (am 4096 4124) (am 4096 4088) (am 4096 4092) (am 4096 4096) (am 0 4096) (am 4096 0)
+    (am 4097 8192) (am 4096 8194))))
+  (print (format-sexp (list (am 1152921504606846944 4096) (am 1152921504606846944 1152921504606846968) (am 1152921504606846976 4096)
+    (am 9223372036854775808 4096) (am 4096 13006683848484913152) (am 18446744073709551584 4096) (am 18446744073709551600 4096)
+    (am 4096 18446744073709551612))))
+  (print (format-sexp (list (mk 4096 4228) (mk 4096 4224) (mk 4096 4080) (mk 4096 4084) (mk 0 4096) (mk 4097 8192) (mk 4096 8194)
+    (mk 9223372036854775808 4096) (mk 4096 18446744073709551600))))
+  0)
+")
+;; Compiles a client, links it with flags and returns its output lines.
+(def- client! ((dir str) (name str) (src str) (flags (list str))) -> (list str) (!fs !exec)
+  (let ((file (cat dir "/" name ".aln")) (bin (cat dir "/" name)))
+    (write-file file src)
+    (run! (cat "build " name) (append (list (alien) "-O2" "--lib-dir" "lib" "--file" file "--link-exe" bin) flags))
+    (s/split-lines (s/trim (run! (cat "run " name) (list "env" (cat "LD_LIBRARY_PATH=" dir) bin))))))
+;; Checks both adapters.
+(def- adapters! ((ml str) (dir str)) -> bool (!io !fs !exec)
+  (same "DW-GPU load exports, engine flags and poison"
+    '("(2 1 1 1 1 1 1 1 1 1)" "(11 1 1 1 1 11 1 1 1 1 1 1)" "(0 11 1 10 10)")
+    (client! dir "dw_client" (dw-client) (list "--link-lib" "dw_gpu" "--link-lib" "driver_stubs" "--link-dir" dir)))
+  (same "ROCm argument checks" '("(t nil t nil nil nil t nil t nil t)" "(t t t t t t t t t t t t t)" "(857 7385 nil nil nil)" "(0 -15 -15 -1 0 -15 -1 -1 0 -16 -16 -1)")
+    (client! dir "rocm_client" (rocm-client) (list "--lib-dir" (cat ml "/rocm"))))
+  (same "ROCm exports: span order, alignment and range"
+    '("(-6 -5 -6 -5 -5 -1 -1 -16 -16)" "(-6 -5 -15 -15 -15 -15 -15 -15)" "(-6 -5 -6 -5 -1 -16 -16 -15 -15)")
+    (client! dir "rocm_abi_client" (rocm-abi-client) (list "--link-lib" "rocm" "--link-lib" "driver_stubs" "--link-dir" dir)))
+  (print "[PASS] adapters: 18-argument DW-GPU exports, health flags and ROCm argument checks"))
+
+;; Everything, in a private directory.
+(def- suite! ((dir str)) -> bool (!io !fs !fs-ro !exec !ffi !try !actors)
+  (audit!)
+  (let ((ml (stage! dir)))
+    (each (lambda ((k str)) (kernel! (cat ml "/rt_aln/engines") dir k)) (kernels))
+    (build! ml dir)
+    (adapters! ml dir)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !ffi !try !actors)
+  (let ((only (sh/getenv-or "P3_ENGINE_KERNELS" "")))
+    (sh/with-temp-dir "p3-engine-deps"
+      (lambda ((dir str))
+        (if (equal only "") (suite! dir)
+          (each (lambda ((k str)) (if (s/starts-with k (cat "engine_" only)) (kernel! "ext/ml/rt_aln/engines" dir k) t)) (kernels)))))
+    (print "P3_ENGINE_PURE_DEPS_OK")
+    0))

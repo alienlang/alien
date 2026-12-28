@@ -1,7 +1,7 @@
 ;;; ext/ml/moe/amoe_host_engine.aln -- Pure-Alien AlienMoE Host Engine & C11 ABI Exports.
 ;;;
 ;;; Zero nvcc, zero libcudart, zero .cu/.cuh. Reuses ext/ml/hopper/h100_cu_driver.c (+0 C LOC)
-;;; and freestanding Typed Alien-S moe_plan_leaves.o. Exports exact C11 ABI from alien_moe_cuda.h.
+;;; and freestanding Typed Alien-S planner engine_moe_plan.als. Exports exact C11 ABI from alien_moe_cuda.h.
 
 (module amoe_host_engine
   (import amoe_cuda_ffi :as cu)

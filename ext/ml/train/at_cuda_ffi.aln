@@ -1,6 +1,6 @@
-;;; ext/ml/train/at_cuda_ffi.aln -- CUDA Driver API, cuBLASLt, Alien-S arena leaves & libc FFI for AlienTrain.
+;;; ext/ml/train/at_cuda_ffi.aln -- CUDA Driver API, cuBLASLt, Alien-S arena planner & libc FFI for AlienTrain.
 ;;;
-;;; Reuses ext/ml/hopper/h100_cu_driver.c (-DALIEN_H100_DRV_ONLY, +0 C LOC) and at_arena_leaves.o.
+;;; Reuses ext/ml/hopper/h100_cu_driver.c (-DALIEN_H100_DRV_ONLY, +0 C LOC) and ../rt_aln/engines/engine_train_arena.als.
 ;;; Zero nvcc, zero libcudart.
 
 (module at_cuda_ffi
@@ -149,7 +149,7 @@
   (extern-c x-launch "h100_cu_launch"
     ((tok i64) (fn c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (st c-ptr) (pp c-ptr)) -> i32)
 
-  ;; Freestanding Alien-S arena planner leaves (at_arena_leaves.o)
+  ;; Freestanding Typed Alien-S arena planner (ext/ml/rt_aln/engines/engine_train_arena.als)
   (extern-c x-as-val "at_as_validate_config" ((cfg c-ptr) (n i64)) -> i64)
   (extern-c x-as-sub "at_as_compute_sublayouts" ((cfg c-ptr) (cn i64) (out c-ptr) (on i64)) -> i64)
   (extern-c x-as-plan "at_as_compute_plan" ((cfg c-ptr) (cn i64) (sub c-ptr) (sn i64) (pl c-ptr) (pn i64)) -> i64)

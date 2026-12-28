@@ -1,6 +1,6 @@
 ;;; ext/ml/diffusion/ad_cupti_gate.aln -- Pure-Alien Section 5.2 Zero-Allocation Replay Gate (CUPTI + LD_PRELOAD).
 ;;;
-;;; Retires the 494-line ad_cupti_gate.cpp driver; classification and counters live in ad_cupti_leaves.aln, while the
+;;; Retires the 494-line ad_cupti_gate.cpp driver; classification and counters live in engine_diffusion_cupti.als, while the
 ;;; thin ad_cupti_gate.cpp shim (ad_cg_* exports) keeps only the subscribe calls and header-defined callback-id table. Audits ALL 11 device + host allocation families across BOTH graph_e2e and
 ;;; graph_step replay windows:
 ;;;   0 cudaMalloc* 1 cudaFree* 2 cudaHostAlloc/MallocHost 3 cudaFreeHost 4 cudaMallocAsync/FromPool 5 cudaFreeAsync

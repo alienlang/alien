@@ -1,7 +1,7 @@
 /* CUPTI subscribe surface for the Pure-Alien zero-allocation replay gate. The subscriber callback runs on
  * CUDA driver threads and its signature, domains, and enum values come from the installed CUPTI header, so
  * this file builds the callback-id table from those enums and hands every callback to the Typed Alien-S
- * leaves in ad_cupti_leaves.aln, which own classification and the ten family counters. Audit orchestration
+ * kernel ext/ml/rt_aln/engines/engine_diffusion_cupti.als, which owns classification and the ten family counters. Audit orchestration
  * (11 families, positive controls, replays) lives in ad_cupti_gate.aln. CUDA families: 0 rt_malloc 1 rt_free
  * 2 rt_host_alloc 3 rt_host_free 4 rt_async_alloc 5 rt_async_free 6 drv_alloc 7 drv_free 8 drv_async
  * 9 drv_vmm. */
