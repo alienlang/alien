@@ -3,6 +3,7 @@
 ;;; and `--strict-c-abi` fail-closed `:on-error` defaults across x86-64, AArch64, and Wasm32.
 
 (import sh :as sh)
+(import str :as s)
 (import mt_test_helpers :only (resolve-cmd))
 
 (def- must-run ((argv (list str)) (label str)) -> str (!io !exec !fs)
@@ -330,6 +331,14 @@
   (let ((got (must-run (cons "./build/alien-compiler" argv) label)))
     (assert-true (equal got want) (cat label ": expected " want ", got: " got))))
 
+;; Require a direct scanner call to reject contradictory DotProd flags with the CLI diagnostic.
+(def- check-dotprod-conflict ((first str) (second str)) -> nil (!io !exec !fs)
+  (let* ((r (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-a64-cli-dotprod-p" "--" first second) ""))
+         (err (vec-ref r 2)))
+    (assert-true (and (= (vec-ref r 0) 1)
+                   (s/contains err "cannot combine --a64-dotprod with --no-a64-dotprod"))
+      (cat "expected DotProd conflict for " first " " second ", got: " (vec-ref r 1) err))))
+
 ;; Regression pins for all value-aware post-`--` CLI scanners: LSE, dotprod, `-O2`, ACR mode,
 ;; freestanding target routing, and `--mod-cache-comp-fp` value skipping.
 (def- test-cli-scanner-pins () -> nil (!io !exec !fs)
@@ -341,7 +350,9 @@
     (check-scanner-pin (list "--call" "xa-be-a64-cli-dotprod-p" "--" "--mod-cache" "--a64-dotprod") "nil\n" "dotprod skip mod-cache")
     (check-scanner-pin (list "--call" "xa-be-a64-cli-dotprod-p" "--" "--file" "--no-a64-dotprod") "nil\n" "dotprod skip file")
     (check-scanner-pin (list "--call" "xa-be-a64-cli-dotprod-p" "--" "--a64-dotprod") "on\n" "dotprod explicit on")
-    (check-scanner-pin (list "--call" "xa-be-a64-cli-dotprod-p" "--" "--a64-dotprod" "--no-a64-dotprod") "off\n" "dotprod explicit off")
+    (check-scanner-pin (list "--call" "xa-be-a64-cli-dotprod-p" "--" "--no-a64-dotprod") "off\n" "dotprod explicit off")
+    (check-dotprod-conflict "--a64-dotprod" "--no-a64-dotprod")
+    (check-dotprod-conflict "--no-a64-dotprod" "--a64-dotprod")
     (check-scanner-pin (list "--call" "xa-cli-o2-p" "--" "--mod-cache" "-O2") "nil\n" "o2 skip mod-cache")
     (check-scanner-pin (list "--call" "xa-cli-o2-p" "--" "--file" "--O2") "nil\n" "o2 skip file")
     (check-scanner-pin (list "--call" "xa-cli-o2-p" "--" "-O2") "t\n" "o2 explicit -O2")

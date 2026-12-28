@@ -82,10 +82,14 @@
 ;; True when reversed local-type list `lts` contains at least one `v128` (123) local.
 (def xa-be-wasm-has-v128-local-p (lts)
   (cond ((null lts) nil) ((fx= (car lts) 123) t) (t (xa-be-wasm-has-v128-local-p (cdr lts)))))
+;; Wasm's hosted and freestanding routes use different local/operand encodings.
+(def- xa-be-wasm-sdot-push (op fx mc fs acc)
+  (if fs (cons (xa-fs-wasm-push-op op 123 fx acc) mc) (xa-be-wasm-op op 123 nil fx mc acc)))
+
 ;; Push a signed byte dot's four pair sums from the selected half of both inputs.
-(def- xa-be-wasm-sdot-byte-half (a b extend fx mc acc)
-  (let* ((ra (xa-be-wasm-op a 123 nil fx mc acc))
-         (rb (xa-be-wasm-op b 123 nil fx (cdr ra) (xa-obj-wasm-simd extend (car ra)))))
+(def- xa-be-wasm-sdot-byte-half (a b extend fx mc fs acc)
+  (let* ((ra (xa-be-wasm-sdot-push a fx mc fs acc))
+         (rb (xa-be-wasm-sdot-push b fx (cdr ra) fs (xa-obj-wasm-simd extend (car ra)))))
     (cons (xa-obj-wasm-simd 186 (xa-obj-wasm-simd extend (car rb))) (cdr rb))))
 ;; True when any instruction in block `insts` is `v.sdot` or `v.umulhs` (needs `tv0`/`tv1` v128 scratch locals).
 (def- xa-be-wasm-insts-has-sdot-p (insts i n)
@@ -102,24 +106,42 @@
         t
         (xa-be-wasm-fn-has-sdot-p blks (fx+ bi 1) nb)))))
 ;; Combine cached low/high pair-sum locals (`tv0`, `tv1`) via an `i8x16.shuffle` mask.
-(def- xa-be-wasm-sdot-shuf-locals (tv0 tv1 mask acc)
-  (xa-obj-wasm-simd-bytes 13 mask (xa-obj-wasm-local-get tv1 (xa-obj-wasm-local-get tv0 acc))))
-;; Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition; caches each i8 half once in tv0/tv1.
-(def xa-be-wasm-emit-vsdot (ins fx mc acc)
-  (let* ((args (xa-air-inst-args ins)) (a (nth 1 args)) (b (nth 2 args))
-         (d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))
-         (ety (car (xa-be-wasm-vinfo (xa-be-wasm-vop-ty a fx)))))
+(def- xa-be-wasm-sdot-shuf-locals (tv0 tv1 mask fs acc)
+  (let* ((a0 (if fs (xa-fs-wasm-lget tv0 acc) (xa-obj-wasm-local-get tv0 acc)))
+         (a1 (if fs (xa-fs-wasm-lget tv1 a0) (xa-obj-wasm-local-get tv1 a0))))
+    (xa-obj-wasm-simd-bytes 13 mask a1)))
+
+;; Emit and cache both halves once, then sum adjacent pairs and add the wrapping accumulator.
+(def- xa-be-wasm-sdot-stack (args ety fx mc fs acc)
+  (let ((a (nth 1 args)) (b (nth 2 args)))
     (if (equal ety "i16")
-      (let* ((r0 (xa-be-wasm-op (car args) 123 nil fx mc acc))
-             (r (xa-be-wasm-vpush2 a b 186 fx (cdr r0) (car r0))))
-        (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd 174 (car r))) (cdr r)))
+      (let* ((r0 (xa-be-wasm-sdot-push (car args) fx mc fs acc))
+             (r (if fs (cons (xa-obj-wasm-simd 186 (xa-fs-wasm-push-op b 123 fx (xa-fs-wasm-push-op a 123 fx (car r0)))) (cdr r0))
+                  (xa-be-wasm-vpush2 a b 186 fx (cdr r0) (car r0)))))
+        (cons (xa-obj-wasm-simd 174 (car r)) (cdr r)))
       (let* ((tv0 (get fx "tv0")) (tv1 (get fx "tv1"))
-             (lo (xa-be-wasm-sdot-byte-half a b 135 fx mc acc))
-             (hi (xa-be-wasm-sdot-byte-half a b 136 fx (cdr lo) (xa-obj-wasm-local-set tv0 (car lo))))
-             (r0 (xa-be-wasm-op (car args) 123 nil fx (cdr hi) (xa-obj-wasm-local-set tv1 (car hi))))
-             (ev (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27) (car r0)))
-             (od (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(4 5 6 7 12 13 14 15 20 21 22 23 28 29 30 31) ev)))
-        (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd 174 (xa-obj-wasm-simd 174 od))) (cdr r0))))))
+             (lo (xa-be-wasm-sdot-byte-half a b 135 fx mc fs acc))
+             (l0 (if fs (xa-fs-wasm-lset tv0 (car lo)) (xa-obj-wasm-local-set tv0 (car lo))))
+             (hi (xa-be-wasm-sdot-byte-half a b 136 fx (cdr lo) fs l0))
+             (l1 (if fs (xa-fs-wasm-lset tv1 (car hi)) (xa-obj-wasm-local-set tv1 (car hi))))
+             (r0 (xa-be-wasm-sdot-push (car args) fx (cdr hi) fs l1))
+             (ev (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27) fs (car r0)))
+             (od (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(4 5 6 7 12 13 14 15 20 21 22 23 28 29 30 31) fs ev)))
+        (cons (xa-obj-wasm-simd 174 (xa-obj-wasm-simd 174 od)) (cdr r0))))))
+
+;; Lower signed dot in the hosted SIMD128 backend.
+(def xa-be-wasm-emit-vsdot (ins fx mc acc)
+  (let* ((args (xa-air-inst-args ins)) (d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))
+         (ety (car (xa-be-wasm-vinfo (xa-be-wasm-vop-ty (nth 1 args) fx))))
+         (r (xa-be-wasm-sdot-stack args ety fx mc nil acc)))
+    (cons (xa-be-wasm-set d0 123 fx (car r)) (cdr r))))
+
+;; Lower signed dot using the freestanding backend's virtual locals.
+(def xa-fs-wasm-emit-vsdot (args d0 fx acc)
+  (let* ((ety (car (xa-be-wasm-vinfo (xa-fs-wasm-op-aty (nth 1 args) fx))))
+         (r (xa-be-wasm-sdot-stack args ety fx nil t acc)))
+    (xa-fs-wasm-set-dst d0 123 fx (car r))))
+
 ;; Lower unsigned byte `v.sad` (`(vec i8 16) -> (vec i64 2)`): `max_u - min_u` then pairwise unsigned widening sums.
 (def xa-be-wasm-emit-vsad (ins fx mc acc)
   (let* ((args (xa-air-inst-args ins)) (a (nth 0 args)) (b (nth 1 args))
@@ -128,7 +150,7 @@
          (r0 (xa-be-wasm-vpush2 a b 121 fx mc acc))
          (r1 (xa-be-wasm-vpush2 a b 119 fx (cdr r0) (car r0)))
          (c0 (xa-obj-wasm-local-set tv0 (xa-obj-wasm-simd 127 (xa-obj-wasm-simd 125 (xa-obj-wasm-simd 113 (car r1))))))
-         (sh (xa-obj-wasm-local-set tv0 (xa-be-wasm-sdot-shuf-locals tv0 tv0 '(0 1 2 3 8 9 10 11 4 5 6 7 12 13 14 15) c0)))
+         (sh (xa-obj-wasm-local-set tv0 (xa-be-wasm-sdot-shuf-locals tv0 tv0 '(0 1 2 3 8 9 10 11 4 5 6 7 12 13 14 15) nil c0)))
          (ev (xa-obj-wasm-simd 201 (xa-obj-wasm-local-get tv0 sh)))
          (od (xa-obj-wasm-simd 202 (xa-obj-wasm-local-get tv0 ev))))
     (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd 206 od)) (cdr r1))))
@@ -146,7 +168,7 @@
               (c0 (xa-obj-wasm-local-set tv0 (xa-obj-wasm-simd 205 (xa-obj-wasm-i32-const sh (car r0)))))
               (r1 (xa-be-wasm-vpush2 a b 223 fx (cdr r0) c0))
               (c1 (xa-obj-wasm-local-set tv1 (xa-obj-wasm-simd 205 (xa-obj-wasm-i32-const sh (car r1)))))
-              (shuf (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27) c1)))
+              (shuf (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27) nil c1)))
          (cons (xa-be-wasm-set d0 123 fx shuf) (cdr r1))))
       (t
        (let* ((r (xa-be-wasm-op (nth 0 args) 123 nil fx mc acc))

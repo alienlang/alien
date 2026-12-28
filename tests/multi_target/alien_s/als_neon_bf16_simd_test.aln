@@ -1,0 +1,322 @@
+#!/usr/bin/env alien-run
+;;; Exercise Typed Alien-S ML SIMD on native ELF, Win64 COFF, and linked Wasm32.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Run one command and retain its diagnostic on failure.
+(def- neon-run ((args (list str))) -> str (!io !exec)
+  (let* ((r (sys-exec args "")) (out (cat (at r 1) (at r 2))))
+    (if (= (at r 0) 0) out
+      (error (cat (format-sexp args) " exited " (str (at r 0)) "\n" out)))))
+
+;; Require a specific diagnostic from a negative compilation.
+(def- neon-reject ((args (list str)) (needle str)) -> void (!io !exec)
+  (let* ((r (sys-exec args "")) (out (cat (at r 1) (at r 2))))
+    (if (and (not (= (at r 0) 0)) (s/contains out needle))
+      (print (cat "[PASS] rejects " needle))
+      (error (cat "expected rejection containing " needle "\n" out)))))
+
+;; Generate scalar reference cases with literal stack offsets for the freestanding verifier.
+(def- neon-lanes ((body str) (i i64) (n i64) (out str)) -> str
+  (if (= i n) out
+    (neon-lanes body (+ i 1) n (cat out "\n" (s/replace-all body "@" (str i))))))
+
+;; Compare the four dot result lanes against scalar signed and unsigned accumulation.
+(def- neon-dot-reference ((k i64) (out str)) -> str
+  (if (= k 4) out
+    (let* ((base (* k 4))
+           (term "(let ((x i64 (at a (+ BASE @))) (y i64 (at b (+ BASE @))))
+             (set! sd (+ sd (* (- (bit-xor x 128) 128) (- (bit-xor y 128) 128))))
+             (set! ud (+ ud (* x y))))")
+           (check "(if (!= (load-u32 d BASE) (bit-and sd 4294967295)) (return 1))
+                   (if (!= (load-u32 d (+ 16 BASE)) (bit-and ud 4294967295)) (return 2)))"))
+      (neon-dot-reference (+ k 1)
+        (cat out (s/replace-all (cat "\n(let ((sd i64 2147483640) (ud i64 2147483640))"
+                                    (neon-lanes term 0 4 "") check) "BASE" (str base)))))))
+
+;; Generate a zero-runtime test with scalar references and exact FP fixtures.
+(def- neon-source () -> str
+  (cat "(def- check_dot ((seed i64)) -> i64
+     (local-buf a 16)
+     (local-buf b 16)
+     (local-buf d 32)"
+     (neon-lanes "(put! a @ (bit-and (+ (+ 128 (* @ 17)) seed) 255))
+                  (put! b @ (bit-and (+ (+ 127 (* @ 43)) seed) 255))" 0 16 "")
+     "
+     (let* ((x v128 (load-v128 a 0)) (y v128 (load-v128 b 0))
+            (acc v128 (v128-splat-i32 2147483640)))
+       (put-v128! d 0 (v128-sdot-i8->i32 acc x y))
+       (put-v128! d 16 (v128-udot-u8->i32 acc x y)))
+     "
+     (neon-dot-reference 0 "")
+     "(return 0))
+
+   (def- check_widen ((seed i64)) -> i64
+     (local-buf a 16)
+     (local-buf d 96)"
+     (neon-lanes "(put! a @ (bit-and (+ (+ 128 (* @ 11)) seed) 255))" 0 16 "")
+     "
+     (let ((x v128 (load-v128 a 0)))
+       (put-v128! d 0 (v128-widen-lo-i16->i32 x))
+       (put-v128! d 16 (v128-widen-hi-i16->i32 x))
+       (put-v128! d 32 (v128-widen-lo-u8->i16 x))
+       (put-v128! d 48 (v128-widen-hi-u8->i16 x))
+       (put-v128! d 64 (v128-widen-lo-i8->i16 x))
+       (put-v128! d 80 (v128-widen-hi-i8->i16 x)))
+     "
+     (neon-lanes "(let ((x i64 (at a @)))
+       (if (!= (load-u16 d (+ 32 (* @ 2))) x) (return 3))
+       (if (!= (load-u16 d (+ 64 (* @ 2))) (bit-and (- (bit-xor x 128) 128) 65535)) (return 4)))" 0 16 "")
+     (neon-lanes "(let ((x i64 (load-u16 a (* @ 2))))
+       (if (!= (load-u32 d (* @ 4)) (bit-and (- (bit-xor x 32768) 32768) 4294967295)) (return 5)))" 0 8 "")
+     "(return 0))
+
+   (def- check_float ((seed i64)) -> i64
+     (local-buf d 16)
+     (let* ((x f32 (i64->f32 (+ seed 3))) (y f64 (i64->f64 (+ seed 3)))
+            (v v128 (v128-splat-f32 x))
+            (a v128 (v128-insert-f32 v 1 -2.0))
+            (b v128 (v128-insert-f32 a 2 9.0))
+            (c v128 (v128-insert-f32 b 3 1.0))
+            (r v128 (v128-fma-f32 c v v))
+            (doubles v128 (v128-splat-f64 y)))
+       (if (!= (f32-ne (v128-extract-f32 r 1) (f32+ -2.0 (f32* x x))) 0) (return 6))
+       (if (!= (f32-ne (v128-reduce-add-f32 c) (f32+ (f32+ x -2.0) (f32+ 9.0 1.0))) 0) (return 7))
+       (if (!= (f32-ne (v128-reduce-min-f32 c) -2.0) 0) (return 8))
+       (if (!= (f32-ne (v128-reduce-max-f32 c) 9.0) 0) (return 9))
+       (put-v128! d 0 (v128-fma-f64 (v128-splat-f64 2.0) doubles doubles))
+       (if (!= (load-u64 d 8) (f64->bits (f64+ 2.0 (f64* y y)))) (return 10))
+       (if (!= (v128-reduce-add-i32 (v128-splat-i32 (+ seed 2147483640)))
+               (* 4 (+ seed 2147483640))) (return 11)))
+     (return 0))
+
+   (def- check_conversions () -> i64
+     (local-buf d 16)
+     (let* ((x v128 (v128-splat-i32 1065385984))
+            (y v128 (v128-insert-i32 x 1 1065451520))
+            (z v128 (v128-insert-i32 y 2 2139095041))
+            (w v128 (v128-insert-i32 z 3 2147483648)))
+       (put-v128! d 0 (v128-f32x4->bf16x4 w))
+       (if (!= (load-u16 d 0) 16256) (return 12))
+       (if (!= (load-u16 d 2) 16258) (return 13))
+       (if (!= (load-u16 d 4) 32704) (return 14))
+       (if (!= (load-u16 d 6) 32768) (return 15))
+       (if (!= (load-u64 d 8) 0) (return 16))
+       (put-v128! d 0 (v128-bf16x4->f32x4 (load-v128 d 0)))
+       (if (!= (load-u32 d 4) 1065484288) (return 17))
+       (if (!= (load-u32 d 8) 2143289344) (return 18)))
+     (put-u16! d 0 1)
+     (put-u16! d 2 32768)
+     (put-u16! d 4 31744)
+     (put-u16! d 6 31745)
+     (let ((x v128 (v128-f16x4->f32x4 (load-v128 d 0))))
+       (put-v128! d 0 x)
+       (if (!= (load-u32 d 0) 864026624) (return 19))
+       (if (!= (load-u32 d 4) 2147483648) (return 20))
+       (if (!= (load-u32 d 8) 2139095040) (return 21))
+       (if (!= (load-u32 d 12) 2143297536) (return 22))
+       (put-v128! d 0 (v128-f32x4->f16x4 x))
+       (if (!= (load-u16 d 0) 1) (return 23))
+       (if (!= (load-u16 d 2) 32768) (return 24))
+       (if (!= (load-u16 d 4) 31744) (return 25))
+       (if (!= (load-u16 d 6) 32256) (return 26))
+       (if (!= (load-u64 d 8) 0) (return 27)))
+     (put-u16! d 0 48128)
+     (put-u16! d 2 33791)
+     (put-u16! d 4 65535)
+     (put-u16! d 6 0)
+     (put-v128! d 0 (v128-f16x4->f32x4 (load-v128 d 0)))
+     (if (!= (load-u32 d 0) 3212836864) (return 28))
+     (if (!= (load-u32 d 4) 3095379968) (return 29))
+     (if (!= (load-u32 d 8) 4294959104) (return 30))
+     (if (!= (load-u32 d 12) 0) (return 31))
+     (return 0))
+
+   (def neon_test ((seed i64)) -> i64
+     (let* ((d i64 (call-leaf check_dot seed)) (w i64 (call-leaf check_widen seed))
+            (f i64 (call-leaf check_float seed)) (c i64 (call-leaf check_conversions)))
+       (return (if (!= d 0) d (if (!= w 0) w (if (!= f 0) f c))))))"))
+
+;; Assemble a freestanding Linux entry shim for the ELF calling convention.
+(def- neon-native ((d str) (obj str) (arch str) (entry str) (runner (list str))) -> i64 (!fs !io !exec)
+  (let* ((shim (cat d "/entry.s")) (o (cat d "/entry.o")) (exe (cat obj ".exe"))
+         (a64 (equal arch "aarch64")) (clang (sh/which "clang")) (ld (sh/which "ld.lld")))
+    (if (and (stringp clang) (stringp ld))
+      (progn
+    (write-file shim (cat ".text\n.globl _start\n_start:\n"
+      (if a64 (cat "mov x0,#0\nbl " entry "\nmov x8,#93\nsvc #0\n")
+        "andq $-16,%rsp\nxorl %edi,%edi\ncall neon_test\nmovl %eax,%edi\nmovl $60,%eax\nsyscall\n")))
+    (neon-run (list clang (cat "--target=" arch "-linux-gnu") "-c" shim "-o" o))
+    (neon-run (list ld "-static" o obj "-o" exe))
+    (neon-run (append runner (list exe)))
+    (print (cat "[PASS] " arch " numeric parity " (if (null runner) "native" (format-sexp runner))))
+        0)
+      (progn (print (cat "[SKIP] " arch " execution: clang or ld.lld not found")) 1))))
+
+;; Check each GNU objdump mnemonic against its expected presence.
+(def- neon-insns ((out str) (expected bool) (names (list str))) -> bool
+  (if (pairp names)
+    (let ((mn (car names)))
+      (if (equal expected (or (s/contains out (cat "\t" mn "\t")) (s/contains out (cat "\t" mn " "))))
+        (neon-insns out expected (cdr names))
+        (error (cat "incorrect instruction selection for " mn))))
+    t))
+
+;; Check the AArch64 object and instruction matrix, then run both feature settings under QEMU.
+(def- neon-a64 ((d str) (src str) (dot bool)) -> i64 (!fs !io !exec)
+  (let* ((obj (cat d (if dot "/dot.o" "/baseline.o")))
+         (mir (cat obj ".mir"))
+         (args (list "build/alien" "--alien-s" "--target" "aarch64-linux" "-O2" "--allow-fp-simd"
+                     "--file" src "--out-obj" obj "--emit-mir" mir "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify"))
+         (qemu (sh/which "qemu-aarch64"))
+         (dump (or (sh/which "aarch64-linux-gnu-objdump") (sh/which "llvm-objdump"))))
+    (neon-run (append args (list (if dot "--a64-dotprod" "--no-a64-dotprod") "--sym-prefix" (if dot "dot_" ""))))
+    (print (cat "[PASS] AArch64 --verify-ir " (if dot "DotProd" "baseline")))
+    (if dot
+      (neon-reject (list "build/alien-ir-verify" "--arch" "aarch64" "--strict-unpriv"
+                         "--allow-fp-simd" "--air-file" mir) "DotProd instruction requires --a64-dotprod")
+      nil)
+    (if (stringp dump)
+      (let ((out (neon-run (list dump "-d" obj))))
+        (neon-insns out t '("fmla" "faddp" "fmaxv" "fminv" "saddlv" "sxtl" "sxtl2" "uxtl" "uxtl2" "fcvtl" "fcvtn"))
+        (neon-insns out dot '("sdot" "udot"))
+        (print "[PASS] AArch64 disassembly"))
+      (print "[SKIP] AArch64 disassembly: AArch64 objdump not found"))
+    (+ (if (stringp dump) 0 1)
+      (if (stringp qemu)
+        (neon-native d obj "aarch64" (if dot "dot_neon_test" "neon_test") (list qemu "-cpu" (if dot "max" "cortex-a53")))
+        (progn (print "[SKIP] AArch64 execution: qemu-aarch64 not found") 1)))))
+
+;; Test a single Linux executable that selects its leaf object using AT_HWCAP.ASIMDDP.
+(def- neon-guard ((d str)) -> i64 (!fs !io !exec)
+  (let* ((clang (sh/which "clang")) (ld (sh/which "ld.lld")) (qemu (sh/which "qemu-aarch64"))
+         (shim (cat d "/guard.s")) (obj (cat d "/guard.o")) (exe (cat d "/guard.exe")))
+    (if (and (stringp clang) (stringp ld) (stringp qemu))
+      (progn
+        (write-file shim ".text
+.globl _start
+_start:
+ldr x9,[sp]
+add x10,sp,#16
+add x10,x10,x9,lsl #3
+.Lenv:
+ldr x9,[x10],#8
+cbnz x9,.Lenv
+mov x0,#0
+.Laux:
+ldp x9,x11,[x10],#16
+cbz x9,.Lbase
+cmp x9,#16
+b.ne .Laux
+tbz x11,#20,.Lbase
+bl dot_neon_test
+b .Lexit
+.Lbase:
+bl neon_test
+.Lexit:
+mov x8,#93
+svc #0
+")
+        (neon-run (list clang "--target=aarch64-linux-gnu" "-c" shim "-o" obj))
+        (neon-run (list ld "-static" obj (cat d "/baseline.o") (cat d "/dot.o") "-o" exe))
+        (neon-run (list qemu "-cpu" "cortex-a53" exe))
+        (neon-run (list qemu "-cpu" "max" exe))
+        (print "[PASS] AArch64 AT_HWCAP-guarded dispatch on Cortex-A53 and max")
+        0)
+      (progn (print "[SKIP] AArch64 guarded dispatch: clang, ld.lld, or qemu-aarch64 not found") 1))))
+
+;; Compile the all-op fixture and require successful independent IR verification.
+(def- neon-verify ((src str) (obj str) (target str) (profile str)) -> void (!io !exec)
+  (neon-run (list "build/alien" "--alien-s" "--target" target profile "--allow-fp-simd"
+                  "--file" src "--out-obj" obj "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify"))
+  (print (cat "[PASS] " target " " profile " --verify-ir (all 18 operations)")))
+
+;; Check each packed lowering in its own symbol so the other operations cannot satisfy it.
+(def- neon-x64-packed ((d str) (dump str)) -> void (!fs !io !exec)
+  (let ((src (cat d "/packed.als")) (obj (cat d "/packed.o")))
+    (write-file src "(def neon_udot ((dst (ptr u8 mut)) (acc (ptr u8)) (a (ptr u8)) (b (ptr u8))) -> i64
+      (put-v128! dst 0 (v128-udot-u8->i32 (load-v128 acc 0) (load-v128 a 0) (load-v128 b 0)))
+      (return 0))
+    (def neon_widen ((dst (ptr u8 mut)) (src (ptr u8))) -> i64
+      (put-v128! dst 0 (v128-widen-lo-i16->i32 (load-v128 src 0)))
+      (return 0))
+    (def neon_f16 ((dst (ptr u8 mut)) (src (ptr u8))) -> i64
+      (put-v128! dst 0 (v128-f16x4->f32x4 (load-v128 src 0)))
+      (return 0))")
+    (neon-run (list "build/alien" "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-fp-simd"
+                    "--file" src "--out-obj" obj "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify"))
+    (neon-insns (neon-run (list dump "-d" "--disassemble=neon_udot" obj)) t
+                '("punpcklbw" "punpckhbw" "pmullw" "punpcklwd" "punpckhwd" "paddd"))
+    (neon-insns (neon-run (list dump "-d" "--disassemble=neon_widen" obj)) t
+                '("pmullw" "pmulhw" "punpcklwd"))
+    (neon-insns (neon-run (list dump "-d" "--disassemble=neon_f16" obj)) t
+                '("punpcklwd" "pcmpgtd" "subps" "paddd"))
+    (print "[PASS] x86-64 UDOT, i16 widening, and f16 conversion packed SSE2")))
+
+;; Require packed signed-byte widening, pair multiply-add, and wrapping accumulation
+;; in a standalone SDOT object so unrelated SIMD code cannot satisfy the check.
+(def- neon-x64-sdot ((d str)) -> i64 (!fs !io !exec)
+  (let ((src (cat d "/sdot.als")) (obj (cat d "/sdot.o")) (dump (sh/which "objdump")))
+    (write-file src "(def neon_sdot ((dst (ptr u8 mut)) (acc (ptr u8)) (a (ptr u8)) (b (ptr u8))) -> i64
+      (put-v128! dst 0 (v128-sdot-i8->i32 (load-v128 acc 0) (load-v128 a 0) (load-v128 b 0)))
+      (return 0))")
+    (neon-run (list "build/alien" "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-fp-simd"
+                    "--file" src "--out-obj" obj "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify"))
+    (if (stringp dump)
+      (let ((out (neon-run (list dump "-d" "--disassemble=neon_sdot" obj)))
+            (bytes (sh/file-size obj)))
+        (neon-insns out t '("punpcklbw" "punpckhbw" "psraw" "pmaddwd" "paddd"))
+        (if (and (numberp bytes) (< bytes 2048))
+          (print (cat "[PASS] x86-64 SDOT packed SSE2 (" (str bytes) " B object)"))
+          (error (cat "oversized x86-64 SDOT object: " (str bytes))))
+        (neon-x64-packed d dump)
+        0)
+      (progn (print "[SKIP] x86-64 packed SSE2 disassembly: objdump not found") 1))))
+
+;; Verify and execute the portable SIMD128 fallback in a Wasm32 module.
+(def- neon-wasm ((d str) (obj str)) -> i64 (!fs !io !exec)
+  (let* ((mod (cat d "/test.wasm")) (js (cat d "/test.js"))
+         (node (sh/which "node")) (linker (sh/which "wasm-ld")))
+    (if (and (stringp node) (stringp linker))
+      (progn
+        (neon-run (list linker "--no-entry" "--export=neon_test" obj "-o" mod))
+        (neon-run (list "build/alien-ir-verify" "--verify-wasm-fs" mod "--wasm-kind" "linked" "--strict-unpriv" "--allow-fp-simd"))
+        (write-file js "const r=new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[2]))); const n=r.exports.neon_test(0n); if(n!==0n) throw Error(String(n));")
+        (neon-run (list node js mod))
+        (print "[PASS] Wasm32 numeric parity and verification")
+        0)
+      (progn (print "[SKIP] Wasm32 execution: node or wasm-ld not found") 1))))
+
+;; Check x86-64, Win64 and Wasm32 at each requested optimization level.
+(def- neon-portable ((d str) (src str) (profiles (list str))) -> i64 (!fs !io !exec)
+  (if (null profiles) 0
+    (let* ((profile (car profiles)) (obj (cat d "/x64" profile ".o"))
+           (wasm (cat d "/wasm" profile ".o")))
+      (neon-verify src obj "x86-64-linux" profile)
+      (neon-verify src (cat d "/win64" profile ".obj") "x86-64-windows" profile)
+      (neon-verify src wasm "wasm32-none" profile)
+      (+ (neon-native d obj "x86_64" "neon_test" nil) (neon-wasm d wasm)
+         (neon-portable d src (cdr profiles))))))
+
+;; Build each backend and check the public CLI and source policy.
+(def- neon-suite ((d str)) -> i64 (!fs !io !exec)
+  (let* ((src (cat d "/ml.als")) (obj (cat d "/reject.o")) (reject (cat d "/reject.als"))
+         (args (list "build/alien" "--alien-s" "--file" src "--out-obj" obj))
+         (a64 (append args '("--target" "aarch64-linux" "--allow-fp-simd")))
+         (conflict "cannot combine --a64-dotprod with --no-a64-dotprod"))
+    (write-file src (neon-source))
+    (neon-reject (append args '("--target" "x86-64-linux")) "--allow-fp-simd")
+    (neon-reject (append a64 '("--a64-dotprod" "--no-a64-dotprod")) conflict)
+    (neon-reject (append a64 '("--no-a64-dotprod" "--a64-dotprod")) conflict)
+    (write-file reject "(def irq () -> i64 (attrs isr) (return (v128-reduce-add-i32 (v128-splat-i32 0))))")
+    (neon-reject (list "build/alien" "--target" "x86-64-none" "--allow-fp-simd" "--file" reject "--out-obj" obj) "isr")
+    (+ (neon-portable d src '("-O1" "-O2" "-Os")) (neon-x64-sdot d)
+       (neon-a64 d src nil) (neon-a64 d src t) (neon-guard d))))
+
+;; Preserve the runner's skip reporting for optional platform execution tools.
+(def main () -> i64 (!fs !io !exec !try)
+  (let ((skips (sh/with-temp-dir "alien-neon-ml" neon-suite)))
+    (progn (print (if (= skips 0) "[PASSED] v128 ML SIMD" "[PASSED-WITH-SKIPS] v128 ML SIMD")) 0)))
+
+(main)

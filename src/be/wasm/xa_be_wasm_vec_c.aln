@@ -1767,7 +1767,8 @@
       (98 (if (equal op "v.broadcast") (xa-fs-wasm-emit-vbcast args d0 dt fx acc) (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))
       (114 (if (equal op "v.reduce") (xa-fs-wasm-emit-vred args d0 fx acc) (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))
       ((101 119) (if (or (equal op "v.extract") (equal op "v.widen")) (xa-fs-wasm-emit-vext op args d0 dt fx acc) (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))
-      (115 (cond ((equal op "v.store") (xa-fs-wasm-emit-vmem op args d0 fx acc))
+      (115 (cond ((equal op "v.sdot") (xa-fs-wasm-emit-vsdot args d0 fx acc))
+                 ((equal op "v.store") (xa-fs-wasm-emit-vmem op args d0 fx acc))
                  ((or (equal op "v.sqrt") (equal op "v.select")) (xa-fs-wasm-emit-vext op args d0 dt fx acc))
                  ((equal op "v.sub") (xa-fs-wasm-emit-vbin op args d0 fx acc))
                  (t (error (cat "freestanding wasm32-none: unsupported AIR-L op " op)))))
@@ -2355,7 +2356,7 @@
 (def- xa-fs-wasm-vts-fflags (vts ff)
   (if (null vts) ff (xa-fs-wasm-vts-fflags (cdr vts) (fxor ff (xa-fs-wasm-vt-fflag (car vts))))))
 
-;; Update FP/SIMD scratch/feature bitmask `ff` for one AIR-L instruction `op`.
+;; Update FP/SIMD feature bits and mark signed-dot scratch use with bit 8.
 (def- xa-fs-wasm-op-fflags (op args dt amap ff)
   (cond
     ((equal op "l.cvt.i64.f64") (fxor ff 1))
@@ -2367,6 +2368,7 @@
                       (and (eq (xa-air-v-op-tag b) 'var) (equal (get amap (xa-air-v-op-arg1 b)) "f32")))))
        (fxor ff (if f32p 2 1))))
     ((equal op "v.reduce") (fxor ff 5))
+    ((equal op "v.sdot") (fxor ff 12))
     ((and (fx> (len op) 2) (fx= (char-code-at op 0) 118) (fx= (char-code-at op 1) 46)) (fxor ff 4))
     (t ff)))
 
@@ -2445,7 +2447,6 @@
 ;; `sp` i32, `tf64`/`tf64b` f64, `tf32`/`tf32b` f32, `sp-save` i32); `xa-fs-wasm-renum` drops whichever stay unused.
 (def- xa-fs-wasm-scratch-vts (lrev)
   (cons 127 (cons 125 (cons 125 (cons 124 (cons 124 (cons 127 (cons 127 (cons 126 (cons 126 (cons 126 (cons 126 lrev))))))))))))
-
 ;; Set of function parameter names (stable for copy aliasing when the entry block has no predecessors).
 (def- xa-fs-wasm-param-set (ps m) (if (null ps) m (xa-fs-wasm-param-set (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
 
@@ -2538,7 +2539,8 @@
                 (xa-be-wasm-mput "aff-def" (nth 2 rng)) (xa-be-wasm-mput "blk-rng" (nth 3 rng))))
          (wpr (xa-fs-wasm-wplan blks nb preds (fx+ n0 10) fxr))
          (wp (car wpr)) (n-ea (cdr wpr))
-         (fxw (put fxr "wplan" wp))
+         (dot-base (if (fx= (fxand (nth 10 sr) 8) 0) nil (fx+ (fx+ n0 11) n-ea)))
+         (fxw (xa-fs-wasm-dot-scratch (put fxr "wplan" wp) dot-base))
          (uc (xa-fs-wasm-count-blks blks 0 nb wp (cons (map) (map))))
          (fxd (put (put fxw "uc" (car uc)) "dfr" (xa-fs-wasm-dfr-blks blks 0 nb (car uc) (cdr uc) (map))))
          (sw (xa-fs-wasm-stk-blks blks 0 nb (car uc) (cdr uc) fxd (list (map) (map))))
@@ -2560,7 +2562,7 @@
                      (xa-fs-wasm-emit-body blks nb cfg p1 n0 (put fx "out-chk" nil))
                      body-rev0))
          (vts-rev (xa-fs-wasm-rep 127 n-ea (xa-fs-wasm-scratch-vts (nth 8 sr))))
-         (rn (xa-fs-wasm-renum (reverse body-rev) np (xa-air-list-to-vec (reverse vts-rev)) (nth 0 lf))))
+         (rn (xa-fs-wasm-renum (reverse body-rev) np (xa-air-list-to-vec (reverse (if (null dot-base) vts-rev (cons 123 (cons 123 vts-rev))))) (nth 0 lf))))
     (list (nth 0 rn) (nth 1 rn) has-simd)))
 
 ;; Compile all leaves in `lfuncs` / `leaves` into forward list of `(list locals body-toks has-simd)`.

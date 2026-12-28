@@ -548,14 +548,17 @@
 ;; Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 (def xa-be-a64-cli-lse-p () (!io !try) (xa-be-a64-cli-lse-after-dd-p (xa-cli-argv-after-dd) nil))
 
+;; Reject contradictory DotProd flags in direct compiler entry points.
+(def xa-be-a64-dotprod-mode (old mode)
+  (if (and old (not (eq old mode))) (error "cannot combine --a64-dotprod with --no-a64-dotprod") mode))
 ;; Scan delimited post-`--` argv for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
 (def- xa-be-a64-cli-dp-after-dd-p (argv mode)
   (if (not (pairp argv))
     mode
     (let ((a (car argv)) (rest (cdr argv)))
       (cond
-        ((equal a "--a64-dotprod") (xa-be-a64-cli-dp-after-dd-p rest 'on))
-        ((equal a "--no-a64-dotprod") (xa-be-a64-cli-dp-after-dd-p rest 'off))
+        ((equal a "--a64-dotprod") (xa-be-a64-cli-dp-after-dd-p rest (xa-be-a64-dotprod-mode mode 'on)))
+        ((equal a "--no-a64-dotprod") (xa-be-a64-cli-dp-after-dd-p rest (xa-be-a64-dotprod-mode mode 'off)))
         ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-be-a64-cli-dp-after-dd-p (cdr rest) mode) mode))
         (t (xa-be-a64-cli-dp-after-dd-p rest mode))))))
 
@@ -1205,14 +1208,15 @@
     (xa-be-a64-v-put d0-xloc rd fr (xa-be-a64-e4 mn arr rd (car pa) (cdr pa)))))
 
 ;; Widen the products and reduce adjacent lanes without overflowing an i16 intermediate.
-(def- xa-be-a64-vsdot-partials (byte-p r0 r1 ra rb st)
-  (let* ((s0 (xa-be-a64-e4 (if byte-p 'v-smull-h8 'v-smull-s4) r0 ra rb st))
-         (s1 (xa-be-a64-e4 (if byte-p 'v-smull2-h8 'v-smull2-s4) r1 ra rb s0))
-         (s2 (if byte-p (->> s1 (xa-be-a64-e3 'v-saddlp-s4 r0 r0) (xa-be-a64-e3 'v-saddlp-s4 r1 r1)) s1)))
+(def- xa-be-a64-vdot-partials (unsigned byte-p r0 r1 ra rb st)
+  (let* ((s0 (xa-be-a64-e4 (cond (unsigned 'v-umull-h8) (byte-p 'v-smull-h8) (t 'v-smull-s4)) r0 ra rb st))
+         (s1 (xa-be-a64-e4 (cond (unsigned 'v-umull2-h8) (byte-p 'v-smull2-h8) (t 'v-smull2-s4)) r1 ra rb s0))
+         (pair-op (if unsigned 'v-uaddlp-s4 'v-saddlp-s4))
+         (s2 (if byte-p (->> s1 (xa-be-a64-e3 pair-op r0 r0) (xa-be-a64-e3 pair-op r1 r1)) s1)))
     (xa-be-a64-e4 'v-addp-s4 r0 r0 r1 s2)))
 
-;; Lower signed byte dot using ARMv8.2-A `+dotprod` `sdot vD.4s, vA.16b, vB.16b` in place when possible.
-(def- xa-be-a64-emit-vsdot-dp (dst acc a b loc-map vmap fr data-map st)
+;; Lower a byte dot with ARMv8.2-A DotProd, accumulating in place when possible.
+(def- xa-be-a64-emit-vdot-dp (mn dst acc a b loc-map vmap fr data-map st)
   (let* ((pa (xa-be-a64-v-src a 30 loc-map vmap fr data-map st))
          (pb (xa-be-a64-v-src b 31 loc-map vmap fr data-map (cdr pa)))
          (ra (car pa)) (rb (car pb))
@@ -1230,23 +1234,23 @@
          (s1 (cond ((fx= cx rc) s0)
                    ((fx>= cx 0) (xa-be-a64-e3 'v-mov rc cx s0))
                    (t (xa-be-a64-load-op-fpr acc rc loc-map vmap fr data-map s0))))
-         (s2 (xa-be-a64-e4 'v-sdot-s4 rc ra rb s1))
+         (s2 (xa-be-a64-e4 mn rc ra rb s1))
          (s3 (if in-dst s2 (xa-be-a64-v-put dst rc fr s2))))
     (if borrow (->> s3 (xa-be-a64-e4 'ldr-q rc 31 0) (xa-be-a64-e4 'add-i 31 31 16)) s3)))
 
-;; Lower signed byte or halfword dots: uses ARMv8.2-A `sdot` when `+dotprod` is enabled, else zero-spill baseline NEON in `v30`/`v31`.
-(def- xa-be-a64-emit-vsdot (dst args valtbl loc-map vmap fr data-map st)
+;; Lower a byte or signed halfword dot with DotProd when enabled or widening baseline NEON.
+(def xa-be-a64-emit-vdot (unsigned dst args valtbl loc-map vmap fr data-map st)
   (let* ((acc (car args)) (a (nth 1 args)) (b (nth 2 args))
          (byte-p (equal (nth 0 (xa-be-x64-vec-info (xa-air-v-op-type a valtbl))) "i8")))
     (if (and byte-p (xa-be-a64-use-dotprod-p (nth 2 st)))
-      (xa-be-a64-emit-vsdot-dp dst acc a b loc-map vmap fr data-map st)
+      (xa-be-a64-emit-vdot-dp (if unsigned 'v-udot-s4 'v-sdot-s4) dst acc a b loc-map vmap fr data-map st)
       (let* ((pa (xa-be-a64-v-src a 30 loc-map vmap fr data-map st))
              (pb (xa-be-a64-v-src b 31 loc-map vmap fr data-map (cdr pa)))
              (ra (car pa)) (rb (car pb))
              (rd (xa-be-a64-v-dst-reg dst 30))
              (fast-p (and (not (fx= ra 30)) (not (fx= rb 30)) (not (fx= ra 31)) (not (fx= rb 31)))))
         (if fast-p
-          (let* ((s1 (xa-be-a64-vsdot-partials byte-p 30 31 ra rb (cdr pb)))
+          (let* ((s1 (xa-be-a64-vdot-partials unsigned byte-p 30 31 ra rb (cdr pb)))
                  (pc (xa-be-a64-v-src acc 31 loc-map vmap fr data-map s1)))
             (->> (cdr pc)
               (xa-be-a64-e5 'v-add 's4 rd 30 (car pc))
@@ -1255,7 +1259,7 @@
                  (r0 (xa-be-a64-pick-fpr-temp avoid))
                  (r1 (xa-be-a64-pick-fpr-temp (cons r0 avoid)))
                  (s0 (->> (cdr pb) (xa-be-a64-e4 'sub-i 31 31 32) (xa-be-a64-e5 'stp-q-off r0 r1 31 0)))
-                 (s1 (xa-be-a64-vsdot-partials byte-p r0 r1 ra rb s0))
+                 (s1 (xa-be-a64-vdot-partials unsigned byte-p r0 r1 ra rb s0))
                  (pc (xa-be-a64-v-src acc 31 loc-map vmap fr data-map s1)))
             (->> (cdr pc)
               (xa-be-a64-e5 'v-add 's4 rd r0 (car pc)) (xa-be-a64-e5 'ldp-q-off r0 r1 31 0)
@@ -1808,6 +1812,7 @@
 (def- xa-be-a64-lower-inst-op-v (st opstr args data-map loc-map vmap fr valtbl d0-ty d0-xloc)
   (cond
     ((not (xa-be-a64-v-chk-inst opstr args d0-ty valtbl)) st)
+    ((equal opstr "v.neon") (xa-s3-neon-a64-emit args d0-xloc valtbl loc-map vmap fr data-map st))
     ((xa-s3-v128-air-op-p opstr)
      (xa-s3-v128-a64-emit opstr args d0-xloc d0-ty loc-map vmap fr data-map st))
     (t (case (if (fx> (len opstr) 2) (char-code-at opstr 2) 0)
@@ -1829,7 +1834,7 @@
          ((equal opstr "v.sad") (xa-be-a64-emit-vsad d0-xloc args loc-map vmap fr data-map st))
          ((equal opstr "v.sqrt")
           (xa-be-a64-emit-v-neon-un 'v-fsqrt (xa-be-a64-v-arr-of d0-ty) d0-xloc (car args) loc-map vmap fr data-map st))
-         ((equal opstr "v.sdot") (xa-be-a64-emit-vsdot d0-xloc args valtbl loc-map vmap fr data-map st))
+         ((equal opstr "v.sdot") (xa-be-a64-emit-vdot nil d0-xloc args valtbl loc-map vmap fr data-map st))
          (t (xa-be-a64-bad-op opstr))))
       ((97 99 100 111 120) ;; 'a','c','d','o','x': v.add, v.and, v.cmpeq, v.cmpgt, v.div, v.or, v.xor
        (if (or (equal opstr "v.add") (equal opstr "v.and") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt")

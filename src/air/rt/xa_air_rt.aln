@@ -1354,6 +1354,7 @@
      (let* ((ty0 (cdr (nth 0 vals)))
             (dty (if (equal extra "v.sad") (list 'vec "i64" (fxshr (nth 2 ty0) 3)) ty0)))
        (xa-air-rt-emit1 "vb_" dty extra (list (car (nth 0 vals)) (car (nth 1 vals))) st)))
+    ((eq kind 'neon-select) (xa-s3-neon-rt-select vals st))
     ((eq kind 'vfma)
      (xa-air-rt-emit1 "vf_" (cdr (nth 2 vals)) "v.fma"
        (list (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
@@ -1690,6 +1691,7 @@
       ((eq kt 'k-args)
        ;; k: (k-args fn-kind extra rem-exprs acc-pairs is-stmt)
        (xa-air-rt-eval-args-fast (nth 1 k) (nth 2 k) (nth 3 k) (cons val-pair (nth 4 k)) (nth 5 k) krem st))
+      ((or (eq kt 'k-neon-bind) (eq kt 'k-neon-unbind)) (xa-s3-neon-rt-bind kt k val-pair krem st))
       ((eq kt 'k-fold)
        ;; k: (k-fold air-op out-ty rem-exprs prev-pair)
        (let* ((air-op (nth 1 k))
@@ -1863,10 +1865,13 @@
 (def- xa-air-rt-eval-args-fast (kind extra exprs acc-pairs is-stmt kstk st)
   (if (null exprs)
     (let ((vals (reverse acc-pairs)))
-      (if is-stmt
-        (xa-air-rt-apply-k-unit kstk (xa-air-rt-finish-stmt-call kind extra vals st))
-        (let ((res (xa-air-rt-finish-expr-call kind extra vals st)))
-          (xa-air-rt-apply-k-val (car res) kstk (cdr res)))))
+      (cond
+        (is-stmt
+         (xa-air-rt-apply-k-unit kstk (xa-air-rt-finish-stmt-call kind extra vals st)))
+        ((eq kind 's3-neon) (xa-s3-neon-rt-finish extra vals kstk st))
+        (t
+         (let ((res (xa-air-rt-finish-expr-call kind extra vals st)))
+           (xa-air-rt-apply-k-val (car res) kstk (cdr res))))))
     (let* ((e (car exprs)) (av (xa-air-rt-atom-val e st)))
       (if (not (null av))
         (xa-air-rt-eval-args-fast kind extra (cdr exprs) (cons av acc-pairs) is-stmt kstk st)
@@ -2193,6 +2198,7 @@
        (if (not (and (numberp k) (>= k 0) (< k 64)))
          (error "xa-air-rt: vget lane/half index must be a literal 0..63")
          (xa-air-rt-eval-args 'vget (cons (xa-air-rt-parse-ty (nth 1 form)) k) (list (nth 2 form)) nil kstk st))))
+    ((xa-set-has hd " vneon vneon-value vneon-bind vneon-select ") (xa-s3-neon-rt-step hd form kstk st))
     ((xa-s3-v128-rt-hd-p hd) (xa-s3-v128-rt-step hd form kstk st))
     (t (error (cat "xa-air-rt: unsupported expr op " (if (stringp hd) hd (format-sexp form)))))))
 

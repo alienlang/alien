@@ -129,6 +129,7 @@
         ((equal a "-Os") (xa-fs-parse-cli rest (put (put opts "o2" t) "opt-size" t)))
         ((equal a "--a64-lse") (xa-fs-parse-cli rest (put opts "a64-lse" 'on)))
         ((equal a "--no-a64-lse") (xa-fs-parse-cli rest (put opts "a64-lse" 'off)))
+        ((or (equal a "--a64-dotprod") (equal a "--no-a64-dotprod")) (xa-fs-parse-cli rest (put opts "a64-dotprod" (xa-be-a64-dotprod-mode (get opts "a64-dotprod") (if (equal a "--a64-dotprod") 'on 'off)))))
         ((equal a "--caps")
          (if (or (null rest) (not (equal (car rest) "none")))
            (error (cat "freestanding: only --caps none is permitted, got: " (if (null rest) "<missing>" (car rest))))
@@ -795,7 +796,6 @@
       dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-sy brk
       b b-far bl bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret) t)
     (else (xa-fs-a64-ord-atomic-p op))))
-
 ;; True when AArch64 opcode `op` is in the opt-in `--allow-fp-simd` ARMv8 FP/NEON/popcnt matrix.
 (def- xa-fs-a64-op-fp-p (op) (xa-fs-a64-op-fp-ext-p op))
 
@@ -2043,8 +2043,8 @@
                    (error "freestanding: --minos/--sdk-version require an Apple AArch64 target"))
                   ((and (not android-p) (has opts "android-api"))
                    (error "freestanding: --android-api requires an Android target"))
-                  ((and (not (equal isa "aarch64")) (not (null (get opts "a64-lse"))))
-                   (error "freestanding: --a64-lse/--no-a64-lse require an AArch64 target"))
+                  ((and (not (equal isa "aarch64")) (or (get opts "a64-lse") (get opts "a64-dotprod")))
+                   (error (if (get opts "a64-lse") "freestanding: --a64-lse/--no-a64-lse require an AArch64 target" "freestanding: --a64-dotprod/--no-a64-dotprod require an AArch64 target")))
                   ((and (get opts "header-size-t") (not (and (stringp (get opts "emit-header")) (fx> (len (get opts "emit-header")) 0))))
                    (error "freestanding: --header-size-t requires --emit-header <path>"))
                   ((and (get opts "emit-struct-defs") (not (and (stringp (get opts "emit-header")) (fx> (len (get opts "emit-header")) 0))))
@@ -2095,7 +2095,7 @@
          (get opts "rodata-addr") eb-specs (get opts "rodata-phys-addr") (not (null (get opts "smap")))
          (not (null (get opts "tsan-atomics"))) (not (null (get opts "allow-wasm-atomics")))
          (not (null (get opts "emit-leaf-sigs")))
-         (reverse (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil)) (xa-fs-coff-parse-exports (get opts "export-dll")))))
+         (reverse (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil)) (xa-fs-coff-parse-exports (get opts "export-dll")) (get opts "a64-dotprod"))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -2123,7 +2123,7 @@
          (cmod0 (let ((cm (if o2-p (xa-cmod-set-o2 (xa-cmod-new) (if opt-size 'size t)) (xa-cmod-new))))
                   (if (and is-x64 (not (cdr hw)) (not w64)) cm
                     (let* ((mo (xa-mt-opts-mk (vec-ref cfg 0) (not (null (vec-ref cfg 4))) nil "" (or (vec-ref cfg 22) 0) (or (vec-ref cfg 23) 0)))
-                           (mt (if is-x64 mo (xa-be-a64-mt-opts-with-lse mo (vec-ref cfg 25)))))
+                           (mt (if is-x64 mo (xa-be-a64-mt-opts-with-dotprod (xa-be-a64-mt-opts-with-lse mo (vec-ref cfg 25)) (vec-ref cfg 47)))))
                       (xa-cmod-set-cflags cm (xa-cflags-with-mt (xa-cmod-cflags cm) mt))))))
          (cres (if is-x64
                  (xa-be-x64-compile-mod-full-opts-fs lmod lmap cmod0 nil t nil t ext-trap-p t)

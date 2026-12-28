@@ -453,6 +453,10 @@
       (xa-v3-wmask (if dup-p base (fx+ base eb)) eb (fx- cnt 1) dup-p
         (if dup-p a1 (xa-v3-wb (fx+ 16 base) eb 0 a1))))))
 
+;; Reserve the two freestanding signed-dot scratch locals after the address locals.
+(def xa-fs-wasm-dot-scratch (fx base)
+  (if (null base) fx (put (put fx "tv0" base) "tv1" (fx+ base 1))))
+
 ;; Top-level freestanding `wasm32-none` SIMD128 lowering dispatcher for all portable `v.*` instructions.
 (def xa-s3-v128-wasm-emit (op args d0 dt fx acc)
   (if (not (get fx "allow-fp"))

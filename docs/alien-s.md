@@ -905,7 +905,7 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
       `v128` SIMD locals and computations (`v128`, `f32x4`, `f64x2`, `u8x16`,
       `i16x8`, `i32x4`, `i64x2`; `v128` is not supported for ABI parameters or returns and crosses C/Wasm
       boundaries via memory) with bounds-checked 16-byte `load-v128`/`put-v128!` (and explicit `-f32`/`-u8`
-      variants) on `(slice u8|f32|f64 [mut])` and `(ptr u8|f32|f64 [mut])`, plus full cross-target parity for:
+      variants) on `(slice u8|f32|f64 [mut])` and `(ptr u8|f32|f64 [mut])`, plus cross-target support for:
       - Lane broadcast and lane duplication: `v128-splat-{u8,i16,i32,i64,f32,f64}` and compile-time
         `v128-dup-lane-{f32,i32,i16,u8}` (`0..3`/`0..7`/`0..15`).
       - Elementwise arithmetic and bitwise ops: `v128-f32x4-{add,sub,mul,min,max,extract,hsum}` and
@@ -920,6 +920,26 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
         unsigned `u8` saturating), and `v128-insert-{f32,i32}` / `v128-extract-{f32,i32}` (`0..3`, with
         `v128-extract-i32` sign-extending to `i64`).
       - Widening multiplies: `v128-mull-{lo,hi}-{i16->i32,u8->u16,i8->i16}`.
+      - ML multiply-add: `(v128-fma-f32 acc a b)` and `(v128-fma-f64 acc a b)` compute
+        `acc + a * b` per lane. AArch64 `FMLA` rounds once. The x86-64 and Wasm32
+        multiply and add round separately.
+      - Int8 dot products: `(v128-sdot-i8->i32 acc a b)` and `(v128-udot-u8->i32 acc a b)`
+        sum four adjacent signed or unsigned byte products into each `i32x4` accumulator lane,
+        modulo 2^32. Portable code and baseline AArch64 require no DotProd extension.
+        `--a64-dotprod` enables `SDOT` and `UDOT` in code generation and verification. For
+        runtime dispatch, the host can select that object using the Linux `AT_HWCAP`
+        `ASIMDDP` bit. The default `--no-a64-dotprod` keeps the object baseline-compatible.
+        The compiler rejects combining the two DotProd flags.
+      - Reductions: `v128-reduce-add-f32` sums adjacent pairs before adding the two results,
+        `v128-reduce-{min,max}-f32` propagate NaN, and `v128-reduce-add-i32` returns
+        the exact signed sum as `i64` using AArch64 `SADDLV`. The sign and payload of a
+        NaN result from a floating-point reduction or FMA may differ between targets.
+      - Widening: `v128-widen-{lo,hi}-{i16->i32,u8->i16,i8->i16}` extend the selected
+        half of the input. Only the `u8` operations zero-extend.
+      - Packed conversions: `v128-{bf16,f16}x4->f32x4` read the low four 16-bit lanes.
+        `v128-f32x4->{bf16,f16}x4` round to nearest, ties to even, and clear the high four
+        lanes. BF16 narrowing preserves the NaN sign and available payload bits and sets
+        the quiet bit. F16 narrowing produces the canonical quiet NaN `0x7e00`.
       - All lowered with zero `.rodata` constant pools, zero libc math calls, zero `gs:`, and zero
         `x18`/`x28`, and verified by `--verify-ir` across x86-64, AArch64, and `wasm32-none`
         (`--verify-wasm-fs`). On `wasm32-none`, `f64->i64` / `f32->i64` use guarded total truncation
@@ -1239,6 +1259,6 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
       rejects the image for the missing `_start`. Forging the signature companion and teaching the linker to alias
       the entry would hide the missing compiler form behind two unchecked claims, so the build does not do either.
   - Starting a thread with a raw `clone` system call, because `linux-syscall` may not return on another stack.
-  - Wider SIMD and low-precision lanes (`v256`/`v512`, `f16`/`bf16`, NEON `SDOT`) beyond portable 128-bit `v128`.
+  - Wider SIMD (`v256`/`v512`) and standalone scalar `f16`/`bf16` types.
   - `const-ptr-table` and `extern-object` on Mach-O (`aarch64-apple-*`), Windows, and `wasm32-none` targets (rejected fail-closed).
     [Windows](#windows-x64-objects) also rejects struct pointers, `:borrowed`, and checked array access.
