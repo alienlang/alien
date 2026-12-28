@@ -1,0 +1,956 @@
+;;; Runner: alien-run
+;;; Strict-mock runtime parity suite. No CUDA device, native source, or stored callbacks.
+(import cuda_runtime :as rt)
+(import cuda_numeric :as num)
+(import cuda_ffi_swish_ln :as sw)
+(import cuda_quant_matmul :as qm)
+(import ml.num :as ieee)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import cuda_quant_emit :as ge)
+(import emit_quant_matmul :as emit)
+(import cuda_swl_goldens :as gold)
+(import str :as text)
+
+;; A strict driver records effects separately from read-only live capture observations.
+(struct Mock
+  (calls (list any)) (queries (list int)) (fail sym) (code int) (cap int)
+  (next int) (function int) (live (list int)) (fault bool))
+
+;; Every driver branch validates the ownership/lifetime protocol and refuses extra verbs.
+(impl (rt/CudaDriver Mock)
+  (def driver-call ((d Mock) (tag sym) (args (list any))) -> (tuple Mock int any)
+    (if (mock-fault d) (error "driver touched after fatal status"))
+    (if (not (member tag '(load resolve launch alloc free unload wait zero lt-plan lt-run lt-destroy)))
+      (error "unknown driver verb"))
+    (if (and (member tag '(free unload)) (not (null (mock-live d)))) (error "release before all-stream drain"))
+    (if (and (member tag '(free unload)) (not (> (car args) 0))) (error "zero release handle"))
+    (if (and (eq tag 'launch) (not (> (car args) 0))) (error "zero function handle"))
+    (if (and (eq tag 'lt-destroy) (member (car args) (verb-args (mock-calls d) 'lt-destroy)))
+      (error "plan destroy replayed"))
+    (let* ((old (mock-calls d))
+           (rc (if (or (eq tag (mock-fail d))
+                       (and (eq tag 'alloc) (eq (mock-fail d) 'alloc-2) (= (verb-count old 'alloc) 1))
+                       (and (eq tag 'alloc) (eq (mock-fail d) 'alloc-3) (= (verb-count old 'alloc) 2))
+                       (and (eq tag 'load) (eq (mock-fail d) 'load-2) (= (verb-count old 'load) 1))
+                       (and (eq tag 'free) (eq (mock-fail d) 'free-2) (= (verb-count old 'free) 1))
+                       (and (eq tag 'unload) (eq (mock-fail d) 'unload-2) (= (verb-count old 'unload) 1))
+                       (and (eq tag 'launch) (eq (mock-fail d) 'launch-2) (= (verb-count old 'launch) 1))
+                       (and (eq tag 'lt-destroy) (eq (mock-fail d) 'destroy-3) (= (verb-count old 'lt-destroy) 2))) (mock-code d) 0))
+           (payload (cond ((eq tag 'alloc) (mock-next d)) ((eq tag 'load) (+ 11 (verb-count old 'load)))
+                          ((eq tag 'resolve) (mock-function d)) ((eq tag 'lt-plan) (vec (+ 91 (verb-count old 'lt-plan)) 128)) (t nil)))
+           (live (if (and (eq tag 'wait) (= rc 0)) (remove-stream (mock-live d) (car args)) (mock-live d))))
+      (vec (make-mock (append (mock-calls d) (list (cons tag args))) (mock-queries d)
+             (mock-fail d) (mock-code d) (mock-cap d)
+             (if (eq tag 'alloc) (+ (mock-next d) (if (> (car args) 1048576) (car args) 1048576)) (mock-next d))
+             (mock-function d) live (rt/sticky? rc)) rc payload)))
+  (def capture-state ((d Mock) (stream int)) -> (tuple Mock int int)
+    (if (mock-fault d) (error "capture queried after fatal status"))
+    (let ((rc (if (eq (mock-fail d) 'query) (mock-code d) 0)))
+      (vec (make-mock (mock-calls d) (append (mock-queries d) (list stream))
+             (mock-fail d) (mock-code d) (mock-cap d) (mock-next d) (mock-function d)
+             (mock-live d) (rt/sticky? rc)) rc (mock-cap d)))))
+
+;; Scripted driver refuses unexpected symbols, module/function ids, launch frames and allocations.
+(struct Strict (events (list any)))
+
+;; Check the object representation directly, independent of runtime wire codecs.
+(def bytes-match? ((actual str) (off i64) (left i64) (value int)) -> bool
+  (if (fx= left 0) (= value 0)
+    (and (= (byte actual off) (mod value 256)) (bytes-match? actual (fx+ off 1) (fx- left 1) (/ value 256)))))
+
+;; ABI arguments must agree in count, width and every byte, not just numeric values.
+(def cells-match? ((actual (list any)) (expected (list any)) (wide i64)) -> bool
+  (if (null expected) (null actual)
+    (let ((width (if (fx> wide 0) 8 4)) (cell (car actual)))
+      (and (stringp cell) (fx= (len cell) width) (bytes-match? cell 0 width (car expected))
+           (cells-match? (cdr actual) (cdr expected) (fx- wide 1))))))
+
+;; Also pin the launch name, grid, block, dynamic shared size and selected stream.
+(def frame-matches? ((args (list any)) (want (list any))) -> bool
+  (let ((f (nth 1 args)) (frame (nth 2 want)))
+    (and (= (length args) 3) (= (car args) (car want)) (equal (rt/launch-name f) (nth 1 want))
+         (equal (rt/launch-grid f) (nth 0 frame)) (equal (rt/launch-block f) (nth 1 frame))
+         (= (rt/launch-shared f) (nth 2 frame)) (= (nth 2 args) (nth 3 frame))
+         (cells-match? (rt/launch-args f) (nth 5 frame) (nth 4 frame)))))
+
+;; Consume an expectation before returning its injected status or payload.
+(impl (rt/CudaDriver Strict)
+  (def driver-call ((d Strict) (tag sym) (args (list any))) -> (tuple Strict int any)
+    (let* ((events (strict-events d)) (e (car events)) (want (nth 1 e)))
+      (if (or (null events) (not (eq tag (car e)))
+              (not (cond ((eq tag 'launch) (frame-matches? args want))
+                         ((eq tag 'load) (and (= (length args) 1) (text/contains (car args) want)))
+                         (t (equal args want)))))
+        (error (cat "unexpected C-oracle driver call: " (str tag) " " (str (if (eq tag 'launch) (rt/launch-name (nth 1 args)) want)))))
+      (vec (make-strict (cdr events)) (nth 3 e) (nth 2 e))))
+  (def capture-state ((d Strict) (stream int)) -> (tuple Strict int int)
+    (vec d 0 0)))
+
+;; The strict driver expects both the correct module/name resolve and identical launch bytes.
+(def expect-launch ((oracle sym) (name str) (module int) (fn int)) -> (list any)
+  (list (list 'resolve (list module name) fn 0)
+        (list 'launch (list fn name (get-or (gold/frames) oracle nil)) nil 0)))
+
+;; Remove a completed stream without treating stream zero as false.
+(def remove-stream ((xs (list int)) (stream int)) -> (list int)
+  (cond
+    ((null xs) nil)
+    ((= (car xs) stream) (remove-stream (cdr xs) stream))
+    (t (cons (car xs) (remove-stream (cdr xs) stream)))))
+
+;; Default pointer deliberately exceeds both signed-61-bit and signed-64-bit boundaries.
+(def mock () -> Mock (make-mock nil nil 'none 0 0 9223372036855824384 33 nil nil))
+
+;; Select a deterministic non-overlapping address for exact launch traces.
+(def mock-at ((addr int)) -> Mock
+  (make-mock nil nil 'none 0 0 addr 33 nil nil))
+
+;; Configure one failing operation; calls after a sticky failure cause an independent mock error.
+(def failing ((tag sym) (code int)) -> Mock
+  (make-mock nil nil tag code 0 9223372036855824384 33 nil nil))
+
+;; Assert at runtime and count each check, failing the process on the first mismatch.
+(def check! ((label str) (ok bool)) -> int !io
+  (if ok 1 (progn (print (cat "[FAIL] " label)) (error label))))
+
+;; Numeric comparison treats NaN as a failure and supports f32/reference roundoff.
+(def near? ((a f64) (b f64) (tol f64)) -> bool
+  (let ((v (f64- a b))) (and (f64= v v) (f64< (ieee/f64-abs v) tol))))
+
+;; Build contiguous external buffers with distinct, naturally aligned full-width addresses.
+(def buffers ((s rt/Session) (counts (list int)) (dts (list int)) (addr int) (hs (list int))) -> (tuple rt/Session (list int))
+  (if (null counts) (vec s (reverse hs))
+    (let ((r (rt/register-buffer s addr (car counts) (car dts) "")))
+      (buffers (at r 0) (cdr counts) (cdr dts) (+ addr 1048576) (cons (rt/buffer-handle (at r 1)) hs)))))
+
+;; Forward fixture includes all optional operands to pin their ABI and alias checks.
+(def fwd-fixture ((m int) (d int) (dt int)) -> (tuple rt/Session (list int))
+  (buffers (at (rt/new-session 0 17 7) 1) (list (* m d) (* m d) d d (* m d) (* m d) (* m d) m m m 1)
+    (list dt dt dt dt dt dt 9 0 0 0 3) 9223372036854775808 nil))
+
+;; Backward fixture includes both external scratch buffers and both parameter gradients.
+(def bwd-fixture ((m int) (d int) (dt int) (tiles int)) -> (tuple rt/Session (list int))
+  (buffers (at (rt/new-session 0 17 7) 1)
+    (list (* m d) (* m d) d d m m (* m d) (* m d) m 1 d d (* tiles d) (* tiles d))
+    (list dt dt dt dt 0 0 dt 9 0 3 0 0 0 0) 9223372036854775808 nil))
+
+;; Reuse a prepared inert module id so lifecycle fault tests do not execute emitters repeatedly.
+(def ready ((s rt/Session)) -> sw/SwishState
+  (sw/make-swishstate s 11 (map) 0 0 0 nil nil 80))
+
+;; Replace one descriptor handle while preserving exact wire size.
+(def replace-at ((xs (list int)) (i int) (v int)) -> (list int)
+  (if (= i 0) (cons v (cdr xs)) (cons (car xs) (replace-at (cdr xs) (- i 1) v))))
+
+;; Collect only mutating driver tags; capture queries are separately observable.
+(def tags ((d Mock)) -> (list sym) (tags-loop (mock-calls d)))
+
+;; Count driver verbs independently of runtime state inspection.
+(def verb-count ((xs (list any)) (tag sym)) -> int
+  (if (null xs) 0 (+ (if (eq (car (car xs)) tag) 1 0) (verb-count (cdr xs) tag))))
+
+;; Project the first argument of each occurrence, keeping the observed order.
+(def verb-args ((xs (list any)) (tag sym)) -> (list any)
+  (cond ((null xs) nil) ((eq (car (car xs)) tag) (cons (nth 1 (car xs)) (verb-args (cdr xs) tag)))
+        (t (verb-args (cdr xs) tag))))
+
+;; Extract the full argument lists of one driver verb, in call order.
+(def calls-for ((xs (list any)) (tag sym)) -> (list any)
+  (cond ((null xs) nil) ((eq (caar xs) tag) (cons (cdar xs) (calls-for (cdr xs) tag)))
+        (t (calls-for (cdr xs) tag))))
+
+;; Strip argument data from the recorded driver sequence.
+(def tags-loop ((xs (list any))) -> (list sym)
+  (if (null xs) nil (cons (car (car xs)) (tags-loop (cdr xs)))))
+
+;; Last launch frame can be inspected without using a production planner as the oracle.
+(def last-plan ((xs (list any))) -> rt/Launch
+  (if (null (cdr xs)) (nth 1 (cdr (car xs))) (last-plan (cdr xs))))
+
+;; Handle, pointer, exact-int overflow, and POSIX fd validation boundary cases.
+(def boundary-tests () -> int !io
+  (let* ((s (at (rt/new-session 0 17 7) 1)) (s2 (at (rt/new-session 1 17 7) 1))
+         (b (rt/register-buffer s 9223372036854775808 2 0 ""))
+         (bad (rt/make-buffer 1 1 0 1 4 0 1 0 -1 "")))
+    (+ (check! "zero pointer" (= (rt/buffers-code (list bad)) 1004))
+       (check! "zero handle" (null (rt/lookup-buffer (at b 0) 0)))
+       (check! "monotonic session-id" (= (rt/session-id s2) (+ (rt/session-id s) 1)))
+       (check! "cross-session handle" (null (rt/lookup-buffer s2 (rt/buffer-handle (at b 1)))))
+       (check! "fd -1 is absent and legal" (= (rt/buffers-code (list (at b 1))) 0))
+       (check! "address 2^62" (rt/range-ok? 4611686018427387904 64))
+       (check! "address 2^63" (rt/range-ok? 9223372036854775808 64))
+       (check! "one-past end 2^64" (rt/range-ok? 18446744073709551608 8))
+       (check! "overflow above 2^64" (not (rt/range-ok? 18446744073709551608 9)))
+       (check! "null span zero bytes" (not (rt/range-ok? 0 0)))
+       (check! "wire full-width" (= (rt/read-int (rt/wire-int 18446744073709551615 8) 0 8) 18446744073709551615)))))
+
+;; Every supported width pins fast/generic geometry, argument widths, dimensions and zero dynamic smem.
+(def geometry-tests ((widths (list int))) -> int !io
+  (if (null widths) 0
+    (let* ((d (car widths)) (f (fwd-fixture 17 d 8))
+           (wire (sw/fwd-wire (at f 1) 17 d 1e-5 1.0 3))
+           (xs (sw/decode-desc wire nil)) (p (sw/fwd-plan (at f 0) xs 80))
+           (r (sw/forward! (ready (at f 0)) (mock) 17 wire)))
+      (+ (check! "forward descriptor 120 bytes" (= (len wire) 120))
+         (check! "forward slots" (= (sw/slots-code (at f 0) xs nil) 0))
+         (check! "fast symbol" (equal (rt/launch-name p) (cat "alien_swishln_fwd_bf16_d" (str d) "_sm_80")))
+         (check! "fast grid" (equal (rt/launch-grid p) (list (if (<= d 1024) 3 17) 1 1)))
+         (check! "fast block" (equal (rt/launch-block p) '(256 1 1)))
+         (check! "shared memory zero" (= (rt/launch-shared p) 0))
+         (check! "fast argument count" (= (length (rt/launch-args p)) 16))
+         (check! "full-width pointer argument" (= (rt/read-int (car (rt/launch-args p)) 0 8) 9223372036854775808))
+         (check! "M is signed64 wire" (equal (nth 11 (rt/launch-args p)) (rt/wire-int 17 8)))
+         (check! "mode signed32 wire" (equal (nth 14 (rt/launch-args p)) (rt/wire-int 3 4)))
+         (check! "actual launch success" (= (at r 2) 0))
+         (check! "actual frame matches independent grid" (equal (rt/launch-grid (last-plan (mock-calls (at r 1)))) (rt/launch-grid p)))
+         (geometry-tests (cdr widths))))))
+
+;; F32 and legal unaligned BF16 use generic fallback; deterministic dwdb pins both launch stages.
+(def generic-tests () -> int !io
+  (let* ((f (fwd-fixture 9 257 0)) (xs (sw/decode-desc (sw/fwd-wire (at f 1) 9 257 1e-5 0.0 0) nil))
+         (p (sw/fwd-plan (at f 0) xs 80)) (b (bwd-fixture 17 257 0 3))
+         (bw (sw/bwd-wire (at b 1) 17 257 1.0 0 3))
+         (ps (sw/bwd-plans (ready (at b 0)) (sw/decode-desc bw t)))
+         (r (sw/backward! (ready (at b 0)) (mock) 17 bw)))
+    (+ (check! "generic symbol" (equal (rt/launch-name p) "alien_swishln_fwd_f32_generic_sm_80"))
+       (check! "generic grid" (equal (rt/launch-grid p) '(9 1 1)))
+       (check! "generic argument count" (= (length (rt/launch-args p)) 17))
+       (check! "generic D signed64" (equal (nth 12 (rt/launch-args p)) (rt/wire-int 257 8)))
+       (check! "backward descriptor144" (= (len bw) 144))
+       (check! "three backward launches" (= (length ps) 3))
+       (check! "dwdb stage1 grid" (equal (rt/launch-grid (nth 1 ps)) '(9 3 1)))
+       (check! "dwdb stage1 block" (equal (rt/launch-block (nth 1 ps)) '(128 1 1)))
+       (check! "dwdb stage1 ABI" (= (length (rt/launch-args (nth 1 ps))) 12))
+       (check! "dwdb stage2 grid" (equal (rt/launch-grid (nth 2 ps)) '(2 1 1)))
+       (check! "dwdb stage2 block" (equal (rt/launch-block (nth 2 ps)) '(256 1 1)))
+       (check! "dwdb stage2 ABI" (= (length (rt/launch-args (nth 2 ps))) 6))
+       (check! "backward actual dispatch" (and (= (at r 2) 0) (= (length (mock-calls (at r 1))) 6))))))
+
+;; Scalar, shape, alias, stride and backing failures must make no driver calls or capture queries.
+(def validation-tests () -> int !io
+  (let* ((f (fwd-fixture 2 32 0)) (s (at f 0)) (hs (at f 1))
+         (w (sw/fwd-wire hs 2 32 1e-5 0.0 0))
+         (alias (sw/forward! (ready s) (mock) 17 (sw/fwd-wire (replace-at hs 5 (car hs)) 2 32 1e-5 0.0 0)))
+         (zero (sw/forward! (ready s) (mock) 17 (sw/fwd-wire (replace-at hs 0 0) 2 32 1e-5 0.0 0)))
+         (malformed (sw/forward! (ready s) (mock) 99 'unparseable))
+         (bad-scalar (sw/forward! (ready s) (mock) 99 (sw/fwd-wire hs 2 32 0.0 0.0 0)))
+         (bad-tiles (sw/backward! (ready s) (mock) 99 (sw/bwd-wire '(0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 9223372036854775807 0.0 0 2)))
+         (owner (sw/forward! (ready s) (mock) 99 w))
+         (poison (sw/forward! (sw/initial-state (rt/record-code s 700 nil) 80) (mock) 17 w))
+         (prep (sw/prepare! (sw/initial-state (rt/record-code s 700 nil) 80) (mock) 17 -1))
+         (badshape (sw/forward! (ready s) (mock) 17 (sw/fwd-wire hs 0 32 1e-5 0.0 0)))
+         (q (qm/execute! (qm/initial-state (rt/record-code s 700 nil) nil) (mock) 17 'unparseable)))
+    (+ (check! "descriptor length before owner" (and (= (at malformed 2) 1004) (null (mock-queries (at malformed 1)))))
+       (check! "descriptor scalar validation before owner" (= (at bad-scalar 2) 1004))
+       (check! "backward partial extent overflow before owner" (= (at bad-tiles 2) 1004))
+       (check! "owner validation after valid descriptor" (and (= (at owner 2) 1001) (null (mock-calls (at owner 1))) (null (mock-queries (at owner 1)))))
+       (check! "poison refusal with valid descriptor" (and (= (at poison 2) 1002) (null (mock-calls (at poison 1))) (null (mock-queries (at poison 1)))))
+       (check! "prepare descriptor before poison" (= (at prep 2) 1004))
+       (check! "quant poison before parse" (and (= (at q 2) 1002) (null (mock-calls (at q 1)))))
+       (check! "alias refusal" (and (= (at alias 2) 1004) (null (mock-calls (at alias 1))) (null (mock-queries (at alias 1)))))
+       (check! "handle zero refusal" (and (= (at zero 2) 1004) (null (mock-calls (at zero 1)))))
+       (check! "dimension shape mismatch" (and (= (at badshape 2) 1004) (null (mock-calls (at badshape 1)))))
+       (eps-tests s hs (list 0.0 -0.0 -1.0 (ieee/f64-nan) (ieee/f64-inf) (ieee/f64-ninf))))))
+
+;; NaN/Inf/non-positive eps are refused after f32 rounding, with no driver observation.
+(def eps-tests ((s rt/Session) (hs (list int)) (es (list f64))) -> int !io
+  (if (null es) 0
+    (let ((r (sw/forward! (ready s) (mock) 17 (sw/fwd-wire hs 2 32 (car es) 1.0 0))))
+      (+ (check! "invalid epsilon" (and (= (at r 2) 1004) (null (mock-calls (at r 1))) (null (mock-queries (at r 1)))))
+         (eps-tests s hs (cdr es))))))
+
+;; Check every fatal code through an actual launch, then retry with malformed arguments.
+(def sticky-tests ((codes (list int))) -> int !io
+  (if (null codes) 0
+    (let* ((f (fwd-fixture 1 32 0)) (s (at f 0)) (code (car codes))
+           (r (sw/forward! (ready s) (failing 'launch code) 17 (sw/fwd-wire (at f 1) 1 32 1e-5 1.0 0)))
+           (p (sw/forward! (at r 0) (at r 1) 17 (sw/fwd-wire (at f 1) 1 32 1e-5 1.0 0))))
+      (+ (check! "fatal status propagated" (= (at r 2) code))
+         (check! "fatal immediately poisoned" (rt/session-poison (sw/swishstate-session (at r 0))))
+         (check! "fatal first code preserved" (= (rt/session-first (sw/swishstate-session (at r 0))) code))
+         (check! "poison refused without driver" (and (= (at p 2) 1002) (equal (mock-calls (at p 1)) (mock-calls (at r 1)))
+           (equal (mock-queries (at p 1)) (mock-queries (at r 1)))))
+         (sticky-tests (cdr codes))))))
+
+;; Live capture observation is read-only; refusals perform zero mutating driver calls.
+(def lifecycle-tests () -> int !io
+  (let* ((f (fwd-fixture 1 32 0)) (s (rt/track-stream (at f 0) 19))
+         (d (make-mock nil nil 'none 0 0 9223372036855824384 33 '(7 19) nil))
+         (closed (sw/close! (ready (rt/add-module s 11)) d))
+         (cap (sw/prepare! (ready s) (make-mock nil nil 'none 0 1 4096 33 nil nil) 17 0))
+         (wait (sw/close! (ready s) (make-mock nil nil 'wait 900 0 4096 33 '(7 19) nil)))
+         (first (rt/record-code s 704 nil))
+         (owned (rt/allocate! first (make-mock nil nil 'none 0 0 4096 33 nil nil) 1 0))
+         (clean (sw/close! (ready (at owned 0)) (make-mock nil nil 'free 715 0 4096 33 '(7 19) nil)))
+         (borrowed (rt/release! s (mock) (car (rt/session-buffers s))))
+         (zfn (sw/forward! (ready (at f 0)) (make-mock nil nil 'none 0 0 4096 0 nil nil) 17
+                (sw/fwd-wire (at f 1) 1 32 1e-5 1.0 0))))
+    (+ (check! "704 nonsticky" (not (rt/sticky? 704))) (check! "713 nonsticky" (not (rt/sticky? 713)))
+       (check! "all-stream drain before teardown" (and (= (at closed 2) 0) (equal (list (nth 0 (tags (at closed 1))) (nth 1 (tags (at closed 1)))) '(wait wait))))
+       (check! "all owning streams queried" (equal (mock-queries (at closed 1)) '(7 19)))
+       (check! "close never frees borrowed buffers" (equal (tags (at closed 1)) '(wait wait unload)))
+       (check! "explicit release also refuses borrowed buffers" (and (= (at borrowed 2) 1004) (null (tags (at borrowed 1)))))
+       (check! "live capture refusal" (and (= (at cap 2) 1003) (null (mock-calls (at cap 1))) (= (length (mock-queries (at cap 1))) 1)))
+       (check! "status900 wait-poison" (and (= (at wait 2) 900) (rt/session-poison (sw/swishstate-session (at wait 0))) (equal (tags (at wait 1)) '(wait))))
+       (check! "in-flight buffers retained" (= (length (rt/session-buffers (sw/swishstate-session (at wait 0)))) 11))
+       (check! "cleanup first error" (= (rt/session-first (sw/swishstate-session (at clean 0))) 704))
+       (check! "cleanup fatal stops calls" (equal (tags (at clean 1)) '(wait wait free)))
+       (check! "function zero no launch" (and (= (at zfn 2) 1004) (equal (tags (at zfn 1)) '(resolve)))))))
+
+;; Independent CPU expected values pin f32 narrowing, SiLU/gating, LN/RMS statistics and gradients.
+(def numeric-tests () -> int !io
+  (let* ((ln (num/swish-row '(1.0 3.0) nil nil nil 1.0 0))
+         (rms (num/swish-row '(1.0 3.0) nil nil nil 1.0 2))
+         (gate (num/swish-row '(1.0 3.0) nil nil nil 1.0 1))
+         (back (num/swish-backward '(1.0 1.0) '(1.0 3.0) nil nil (at ln 1) (at ln 2) 0)))
+    (+ (check! "LN mean" (f64= (at ln 1) 2.0))
+       (check! "LN rstd" (near? (at ln 2) 0.7071067811865475 1e-7))
+       (check! "SiLU LN output0" (near? (car (at ln 0)) -0.233513861 1e-6))
+       (check! "SiLU LN output1" (near? (nth 1 (at ln 0)) 0.47359292 1e-6))
+       (check! "RMS mean0" (f64= (at rms 1) 0.0))
+       (check! "RMS rstd" (near? (at rms 2) 0.4082482904638631 1e-7))
+       (check! "gated LN output0" (near? (car (at gate 0)) 0.33023845 1e-6))
+       (check! "backward dx antisymmetry" (near? (f64+ (car (at back 0)) (nth 1 (at back 0))) 0.0 1e-7))
+       (check! "bf16 RN-even" (= (num/bf16-encode 1.00390625) 16256))
+       (check! "bf16 no double rounding" (= (num/bf16-encode 1.0039062501) 16257))
+       (check! "fp16 RN-even" (= (num/half-encode 1.00048828125) 15360))
+       (check! "fp16 no double rounding" (= (num/half-encode 1.00048828126) 15361))
+       (check! "int8 tie even" (and (= (num/round-i8 63.5) 64) (= (num/round-i8 -62.5) -62)))
+       (check! "int8 NaN0" (= (num/round-i8 (ieee/f64-nan)) 0))
+       (check! "dynamic row scale floor" (near? (num/row-scale 0.0 nil) 1e-12 1e-18))
+       (fp8-tests 0))))
+
+;; Exhaustively round-trip every finite signed FP8 encoding in both formats.
+(def fp8-tests ((i int)) -> int !io
+  (if (= i 256) 0
+    (+ (if (= (mod i 128) 127) 0 (check! "E4M3 roundtrip" (= (num/fp8-encode (num/fp8-decode i nil) nil) i)))
+       (if (>= (mod i 128) 124) 0 (check! "E5M2 roundtrip" (= (num/fp8-encode (num/fp8-decode i t) t) i)))
+       (fp8-tests (+ i 1)))))
+
+;; Build CPU reference input bytes directly, independently of dequantization implementation.
+(def float-bytes ((xs (list f64))) -> str
+  (if (null xs) "" (cat (num/f32-wire (car xs)) (float-bytes (cdr xs)))))
+
+;; Fixed native fixture has A=[1,2,3,4], W=[-1,2,-3,4], scale=.25, bias=1.
+(def quant-fixture () -> (tuple rt/Session (list int))
+  (let* ((s (at (rt/new-session 0 17 7) 1))
+         (a (rt/register-buffer s 9223372036854775808 4 0 (float-bytes '(1.0 2.0 3.0 4.0))))
+         (w (rt/register-buffer (at a 0) 9223372036855824384 4 9 (cat (rt/wire-int 255 1) (rt/wire-int 2 1) (rt/wire-int 253 1) (rt/wire-int 4 1))))
+         (sc (rt/register-buffer (at w 0) 9223372036856872960 1 0 (num/f32-wire 0.25)))
+         (b (rt/register-buffer (at sc 0) 9223372036857921536 1 0 (num/f32-wire 1.0))))
+    (vec (at b 0) (list (rt/buffer-handle (at a 1)) (rt/buffer-handle (at w 1)) (rt/buffer-handle (at sc 1)) 0 (rt/buffer-handle (at b 1)) 0))))
+
+;; Native launch and numerical reference are both tested; malformed requests never invoke a driver.
+(def quant-tests () -> int !io
+  (let* ((f (quant-fixture)) (s (at f 0)) (hs (at f 1)) (q (qm/make-quantrequest hs 0 1 1 4 0 -1 0))
+         (out (rt/make-buffer 999 1 9223372036860018688 1 4 0 1 0 -1 ""))
+         (p (qm/plan s q out nil))
+         (st (qm/make-quantstate s (map -1 11) (map) (map) nil nil nil))
+         (r (qm/execute! st (make-mock nil nil 'none 0 0 9223372036860018688 33 nil nil) 17 q))
+         (invalid (qm/execute! st (mock) 17 (qm/make-quantrequest hs 0 0 1 4 0 -1 0)))
+         (owner (qm/execute! st (mock) 99 'invalid))
+         (v (rt/read-int (qm/reference s q) 0 4)))
+    (+ (check! "native quant validation" (= (qm/validate-request s q) 0))
+       (check! "native quant numerical" (and (fixnump v) (f64= (f32-bits->f64 v) 3.5)))
+       (check! "native quant symbol" (equal (rt/launch-name p) "qm_w8a16_matmul"))
+       (check! "quant grid" (equal (rt/launch-grid p) '(1 1 1)))
+       (check! "quant block" (equal (rt/launch-block p) '(16 16 1)))
+       (check! "quant shared" (= (rt/launch-shared p) 0))
+       (check! "quant ABI" (and (= (length (rt/launch-args p)) 10) (= (len (nth 0 (rt/launch-args p))) 8) (= (len (nth 5 (rt/launch-args p))) 4)))
+       (check! "quant runtime success" (and (= (at r 2) 0) (equal (tags (at r 1)) '(alloc resolve launch))))
+       (check! "quant zero dimensions" (and (= (at invalid 2) 1004) (null (mock-calls (at invalid 1)))))
+       (check! "quant ownership before parse" (and (= (at owner 2) 1001) (null (mock-calls (at owner 1)))))
+       (group-tests 0 '(32 64 128)))))
+
+;; Constant packed rows exercise every format with nontrivial scales and zero points.
+(def repeat-byte ((b int) (n int)) -> str
+  (if (= n 0) "" (cat (rt/wire-int b 1) (repeat-byte b (- n 1)))))
+
+;; Groupwise parity pins scale multiplication and asymmetric zero subtraction independently.
+(def group-tests ((fmt int) (groups (list int))) -> int !io
+  (cond ((= fmt 5) 0) ((null groups) (group-tests (+ fmt 1) '(32 64 128)))
+    (t (let* ((g (car groups)) (scount (/ 128 g)) (packed (or (= fmt 1) (= fmt 2)))
+              ;; The same 0x3c weight is 1.5 in E4M3 and 1.0 in E5M2.
+              (code (cond ((= fmt 0) 3) ((= fmt 1) 51) ((= fmt 2) 255) (t 60)))
+              (s (at (rt/new-session 0 17 7) 1))
+              (a (rt/register-buffer s 9223372036854775808 128 0 (repeat-float 1.0 128)))
+              (w (rt/register-buffer (at a 0) 9223372036855824384 (if packed 64 128) 9 (repeat-byte code (if packed 64 128))))
+              (sc (rt/register-buffer (at w 0) 9223372036856872960 scount 0 (repeat-float 2.0 scount)))
+              (z (rt/register-buffer (at sc 0) 9223372036857921536 scount 0 (repeat-float 0.5 scount)))
+              (hs (list (rt/buffer-handle (at a 1)) (rt/buffer-handle (at w 1)) (rt/buffer-handle (at sc 1)) 0 0 (rt/buffer-handle (at z 1))))
+              (q (qm/make-quantrequest hs 0 1 1 128 0 fmt g))
+              (bad (qm/make-quantrequest hs 0 1 1 128 0 fmt 33))
+              (bits (rt/read-int (qm/reference (at z 0) q) 0 4))
+              (want (cond ((or (= fmt 0) (= fmt 1)) 640.0) ((= fmt 3) 256.0) (t 128.0))))
+         (+ (check! "group validation" (= (qm/validate-request (at z 0) q) 0))
+            (check! "group divisibility refusal" (= (qm/validate-request (at z 0) bad) 1004))
+            (check! (cond ((= fmt 3) "group E4M3 decodes 0x3c as 1.5") ((= fmt 4) "group E5M2 decodes 0x3c as 1.0")
+                          (t "group dequant numerical"))
+              (and (fixnump bits) (f64= (f32-bits->f64 bits) want)))
+            (group-tests fmt (cdr groups)))))))
+
+;; Asymmetric, non-tile-aligned dimensions and distinct scale/zero/bias pointers pin the groupwise ABI.
+(def group-dispatch-tests ((formats (list int))) -> int !io
+  (if (null formats) 0
+    (let* ((fmt (car formats)) (packed (or (= fmt 1) (= fmt 2)))
+           (f (buffers (at (rt/new-session 0 17 7) 1) (list 1088 (if packed 1056 2112) 66 33 66)
+                '(7 9 0 0 0) 9223372036854775808 nil))
+           (hs (at f 1)) (q (qm/make-quantrequest (list (car hs) (nth 1 hs) (nth 2 hs) 0 (nth 3 hs) (nth 4 hs))
+                                 0 17 33 64 8 fmt 32))
+           (st (qm/make-quantstate (at f 0) (map 0 12) (map) (map) nil nil nil))
+           (r (qm/execute! st (mock-at 9223372036860018688) 17 q))
+           (calls (mock-calls (at r 1))) (launches (calls-for calls 'launch))
+           (frame (list '(3 2 1) '(16 16 1) 0 7 6
+                    (append '(9223372036854775808 9223372036855824384 9223372036856872960
+                              9223372036858970112 9223372036857921536 9223372036860018688 17 33 64 32)
+                            (list fmt 7 8)))))
+      (+ (check! "groupwise resolves the exact kernel and module"
+           (and (= (at r 2) 0) (equal (tags (at r 1)) '(alloc resolve launch))
+                (equal (calls-for calls 'resolve) '((12 "qm_groupwise")))
+                (equal (calls-for calls 'alloc) '((1122)))))
+         (check! "groupwise grid and ordered ABI bytes (scale, zero, group, format)"
+           (frame-matches? (car launches) (list 33 "qm_groupwise" frame)))
+         (group-dispatch-tests (cdr formats))))))
+
+;; Repeated f32 data remains source-level values, not precompiled payloads.
+(def repeat-float ((x f64) (n int)) -> str
+  (if (= n 0) "" (cat (num/f32-wire x) (repeat-float x (- n 1)))))
+
+;; Run the emitted groupwise kernel on A=1, W=0x3c, scale=2, zero=0.5, and no bias.
+(def group-fp8-ptx-test ((ptx str) (fmt i64) (label str) (want f64)) -> int !io
+  (let ((r (pi/ptx-launch ptx '(1 1 1) '(1 1 1)
+             (list (pi/ptx-arg-ptr (sim/buf-f32-make 1 1.0))
+                   (pi/ptx-arg-ptr (sim/make-simbuf 2 'u8 (pvec-push (pvec-empty) 60)))
+                   (pi/ptx-arg-ptr (sim/buf-f32-make 1 2.0))
+                   (pi/ptx-arg-ptr (sim/buf-f32-make 1 0.5))
+                   (sim/sim-arg-scalar 'u64 0)
+                   (pi/ptx-arg-ptr (sim/buf-f32-make 1 0.0))
+                   (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1)
+                   (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 fmt)
+                   (sim/sim-arg-scalar 'u32 0) (sim/sim-arg-scalar 'u32 0)) 10000)))
+    (check! label (and (eq (car r) 'ok) (= (cadr r) 0)
+                       (f64= (sim/buf-f32-ref (get (nth 2 r) "out") 0) want)))))
+
+;; Add only the launch-limit metadata required by the interpreter, keeping the emitted code unchanged.
+(def emitter-tests () -> int !io
+  (let ((ptx (text/replace-all (ge/emit-group-ptx) "\n)\n{\n" "\n)\n.maxntid 16, 16, 1\n{\n")))
+    (+ (check! "native GIR emitter executed" (> (len (emit/emit-quant-matmul-ptx)) 0))
+       (group-fp8-ptx-test ptx 3 "group kernel E4M3 output is exactly 2.0" 2.0)
+       (group-fp8-ptx-test ptx 4 "group kernel E5M2 output is exactly 1.0" 1.0))))
+
+;; Static/caller capture flags refuse without even a query; live faults poison before launch.
+(def capture-tests () -> int !io
+  (let* ((f (fwd-fixture 1 32 0)) (s (at f 0))
+         (flag (rt/make-session (rt/session-id s) 17 nil 0 t nil 7 '(7) (rt/session-buffers s) (rt/session-owned s) nil 12))
+         (r (sw/prepare! (ready flag) (mock) 17 0))
+         (query (sw/forward! (ready s) (failing 'query 700) 17 (sw/fwd-wire (at f 1) 1 32 1e-5 1.0 0)))
+         (blank (rt/invoke! s (mock) 'free '(0)))
+         (overflow (rt/allocate! s (make-mock nil nil 'none 0 0 18446744073709551612 33 nil nil) 2 0))
+         (alias (rt/allocate! s (make-mock nil nil 'none 0 0 9223372036854775808 33 nil nil) 2 0))
+         (s2 (at (rt/new-session 1 17 7) 1))
+         (cross (sw/forward! (ready s2) (mock) 17 (sw/fwd-wire (at f 1) 1 32 1e-5 1.0 0))))
+    (+ (check! "capture flag no query" (and (= (at r 2) 1003) (null (mock-calls (at r 1))) (null (mock-queries (at r 1)))))
+       (check! "live query fatal" (and (= (at query 2) 700) (rt/session-poison (sw/swishstate-session (at query 0))) (null (mock-calls (at query 1)))))
+       (check! "zero free zero driver calls" (and (= (at blank 2) 1004) (null (mock-calls (at blank 1)))))
+       (check! "allocator overflow rejection" (and (= (at overflow 2) 1004) (equal (tags (at overflow 1)) '(alloc))))
+       (check! "allocator alias rejection" (and (= (at alias 2) 1004) (equal (tags (at alias 1)) '(alloc))))
+       (check! "cross session before driver" (and (= (at cross 2) 1004) (null (mock-calls (at cross 1)))))
+       (nonsticky-tests '(704 713)))))
+
+;; Nonsticky launch failures retain a usable session but still return their original error.
+(def nonsticky-tests ((codes (list int))) -> int !io
+  (if (null codes) 0
+    (let* ((f (fwd-fixture 1 32 0)) (r (sw/forward! (ready (at f 0)) (failing 'launch (car codes)) 17
+             (sw/fwd-wire (at f 1) 1 32 1e-5 1.0 0))))
+      (+ (check! "nonsticky runtime classification" (and (= (at r 2) (car codes))
+            (not (rt/session-poison (sw/swishstate-session (at r 0)))))) (nonsticky-tests (cdr codes))))))
+
+;; Backward auto tiles, M=0 zero fills, scratch growth and capture-reuse refusal.
+(def scratch-tests () -> int !io
+  (let* ((b (bwd-fixture 0 32 0 1)) (r (sw/backward! (ready (at b 0)) (mock) 17 (sw/bwd-wire (at b 1) 0 32 1.0 0 0)))
+         (s (at (rt/new-session 0 17 7) 1))
+         (prep (sw/prepare! (ready s) (mock) 17 32))
+         (growth (sw/prepare! (at prep 0) (at prep 1) 17 128))
+         (p (sw/swishstate-session (at growth 0)))
+         (cap-s (rt/make-session (rt/session-id p) 17 nil 0 t nil 7 '(7) (rt/session-buffers p) (rt/session-owned p) nil (rt/session-next p)))
+         (cap-st (sw/make-swishstate cap-s 11 (map) (sw/swishstate-dg (at growth 0)) (sw/swishstate-db (at growth 0)) 128 t nil 80))
+         (refused (sw/prepare! cap-st (mock) 17 256)))
+    (+ (check! "M0 backward zero fills" (and (= (at r 2) 0) (equal (tags (at r 1)) '(zero zero))))
+       (check! "paired scratch allocation" (and (= (at prep 2) 0) (equal (tags (at prep 1)) '(alloc alloc)) (= (sw/swishstate-cap (at prep 0)) 32)))
+       (check! "scratch growth" (and (= (at growth 2) 0) (= (sw/swishstate-cap (at growth 0)) 128)))
+       (check! "old unpinned scratch released" (and (null (sw/swishstate-retired (at growth 0))) (= (length (rt/session-owned p)) 2)))
+       (check! "capture growth refused" (and (= (at refused 2) 1003) (null (mock-calls (at refused 1))))))))
+
+;; Both native W8A8 modes, dynamic scratch isolation, LT dispatch and fatal fallthrough prohibition.
+(def quant-dispatch-tests () -> int !io
+  (let* ((f (buffers (at (rt/new-session 0 17 7) 1) '(64 16 4 16) '(9 9 0 0) 9223372036854775808 nil))
+         (hs (append (at f 1) '(0 0))) (q (qm/make-quantrequest hs 1 16 4 4 0 -1 0))
+         (st (qm/make-quantstate (at f 0) (map -1 11) (map) (map) nil nil t))
+         (d (make-mock nil nil 'none 0 0 9223372037000000000 33 nil nil))
+         (lt (qm/execute! st d 17 q))
+         (fatal (qm/execute! st (make-mock nil nil 'lt-run 700 0 9223372037000000000 33 nil nil) 17 q))
+         (dynf (buffers (at (rt/new-session 0 17 7) 1) '(8 4 1) '(0 9 0) 9223372036854775808 nil))
+         (dynhs (append (at dynf 1) '(0 0 0))) (dynq (qm/make-quantrequest dynhs 2 2 1 4 0 -1 0))
+         (dynst (qm/make-quantstate (at dynf 0) (map -1 11) (map) (map) nil nil nil))
+         (dyn (qm/execute! dynst d 17 dynq))
+         (cap (qm/execute! dynst (make-mock nil nil 'none 0 1 4096 33 nil nil) 17 dynq))
+         (p (last-plan (mock-calls (at dyn 1)))))
+    (+ (check! "W8A8 static validation" (= (qm/validate-request (at f 0) q) 0))
+       (check! "LT int8 dispatch" (and (= (at lt 2) 0) (equal (tags (at lt 1)) '(alloc lt-plan alloc alloc lt-run resolve launch))))
+       (check! "LT epilogue geometry" (equal (rt/launch-grid (last-plan (mock-calls (at lt 1)))) '(1 1 1)))
+       (check! "LT fatal prevents fallback" (and (= (at fatal 2) 700) (rt/session-poison (qm/quantstate-session (at fatal 0)))
+          (equal (tags (at fatal 1)) '(alloc lt-plan alloc alloc lt-run))))
+       (check! "dynamic actual dispatch" (and (= (at dyn 2) 0) (equal (tags (at dyn 1)) '(alloc alloc alloc resolve launch resolve launch))))
+       (check! "dynamic scale length ABI" (equal (nth 9 (rt/launch-args p)) (rt/wire-int 2 4)))
+       (check! "dynamic live capture zero driver calls" (and (= (at cap 2) 1003) (null (mock-calls (at cap 1)))))
+       (check! "dynamic workspace per stream" (= (length (map-keys (qm/quantstate-workspaces (at dyn 0)))) 1)))))
+
+;; Grow both AQ and AS past the original 256-byte alignment bucket on the same stream.
+(def quant-growth-test () -> int !io
+  (let* ((f (buffers (at (rt/new-session 0 17 7) 1) '(16 8 1 520) '(0 9 0 0) 9223372036854775808 nil))
+         (hs (at f 1)) (q (qm/make-quantrequest (list (car hs) (nth 1 hs) (nth 2 hs) 0 0 0) 2 2 1 8 0 -1 0))
+         (big (qm/make-quantrequest (list (nth 3 hs) (nth 1 hs) (nth 2 hs) 0 0 0) 2 65 1 8 0 -1 0))
+         (st (qm/make-quantstate (at f 0) (map -1 11) (map) (map) nil nil nil))
+         (first (qm/execute! st (mock-at 268435456) 17 q))
+         (grown (qm/execute! (at first 0) (at first 1) 17 big))
+         (calls (mock-calls (at grown 1))) (launches (calls-for calls 'launch)))
+    (+ (check! "quant AQ and AS grow to 768 and 512 bytes and retire the old pair"
+         (and (= (at first 2) 0) (= (at grown 2) 0)
+              (equal (verb-args calls 'alloc) '(256 256 8 768 512 260))
+              (equal (verb-args calls 'free) '(268435456 269484032))))
+       (check! "grown quant scratch addresses reach both kernel launch frames"
+         (and (= (length launches) 4)
+              (frame-matches? (nth 2 launches) '(33 "qm_dyn_quant_row"
+                ((65 1 1) (256 1 1) 0 7 3 (9223372036857921536 271581184 272629760 65 8 0))))
+              (frame-matches? (nth 3 launches) '(33 "qm_w8a8_dp4a_matmul"
+                ((1 5 1) (16 16 1) 0 7 6 (271581184 9223372036855824384 272629760 9223372036856872960 0 273678336 65 1 8 65 0)))))))))
+
+;; Dynamic execution and the standalone scratch API must both reject the per-thread sentinel.
+(def quant-per-thread-test () -> int !io
+  (let* ((f (buffers (at (rt/new-session 0 17 2) 1) '(8 4 1) '(0 9 0) 9223372036854775808 nil))
+         (q (qm/make-quantrequest (append (at f 1) '(0 0 0)) 2 2 1 4 0 -1 0))
+         (st (qm/make-quantstate (at f 0) (map -1 11) (map) (map) nil nil t))
+         (run (qm/execute! st (mock-at 4096) 17 q)) (ws (qm/workspace! st (mock-at 4096) q)))
+    (+ (check! "dynamic execute refuses per-thread stream after one query and before effects"
+         (and (= (at run 2) 1004) (null (at run 3)) (equal (mock-queries (at run 1)) '(2)) (null (tags (at run 1)))))
+       (check! "workspace refuses per-thread stream after one query and before effects"
+         (and (= (at ws 2) 1004) (null (at ws 3)) (equal (mock-queries (at ws 1)) '(2)) (null (tags (at ws 1))))))))
+
+;; More CPU numerical edge cases independently pin native W8A8 scaling and dynamic rounding.
+(def quant-numeric-tests () -> int !io
+  (let* ((s (at (rt/new-session 0 17 7) 1))
+         (a (rt/register-buffer s 4096 4 0 (float-bytes '(0.0 127.0 63.5 -127.0))))
+         (dr (qm/dynamic-row (at a 1) 0 4))
+         (sub (rt/register-buffer (at a 0) 8192 1 0 (rt/wire-int 1 4)))
+         (sr (qm/dynamic-row (at sub 1) 0 1))
+         (rs (num/swish-row '(1.0 3.0) '(1.0 -1.0) '(2.0 2.0) '(0.5 0.5) 1.0 3)))
+    (+ (check! "dynamic exact scale" (f64= (at dr 1) 1.0))
+       (check! "dynamic ties" (equal (at dr 0) '(0 127 64 -127)))
+       (check! "dynamic subnormal stored scale" (= (f64->f32-bits (at sr 1)) 1))
+       (check! "dynamic subnormal continuity" (equal (at sr 0) '(1)))
+       (check! "gated RMS residual" (and (= (length (at rs 0)) 2) (f64= (at rs 1) 0.0))))))
+
+;; Stress the native sixteen-stream bound; the seventeenth stream must quiesce before eviction.
+(def workspace-tests () -> int !io
+  (let* ((s (at (rt/new-session 0 17 7) 1)) (st (qm/initial-state s nil))
+         (q (qm/make-quantrequest nil 2 1 1 4 0 -1 0))
+         (r (workspace-cycle st (make-mock nil nil 'none 0 0 9223372037000000000 33 '(11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27) nil) q 1))
+         (ks (map-keys (qm/quantstate-workspaces (at r 0)))))
+    (+ (check! "sixteen-stream LRU cap" (= (length ks) 16))
+       (check! "least recently used evicted" (and (null (member 11 ks)) (member 27 ks)))
+       (check! "eviction waits all live streams" (null (mock-live (at r 1)))))))
+
+;; Thread data-only driver and session state through explicit stream switches.
+(def workspace-cycle ((st qm/QuantState) (d Mock) (q qm/QuantRequest) (stream int)) -> (tuple qm/QuantState Mock)
+  (if (= stream 18) (vec st d)
+    (let* ((ns (qm/with-session st (rt/track-stream (qm/quantstate-session st) (+ stream 10))))
+           (r (qm/workspace! ns d q)))
+      (if (not (= (at r 2) 0)) (error "workspace churn failed")
+        (workspace-cycle (at r 0) (at r 1) q (+ stream 1))))))
+
+;; Run a fast forward on each supported width using the C driver trace.
+(def strict-widths ((widths (list int))) -> int !io
+  (if (null widths) 0
+    (let* ((d (car widths)) (f (fwd-fixture 17 d 8))
+           (name (cat "alien_swishln_fwd_bf16_d" (str d) "_sm_80"))
+           (events (expect-launch (if (<= d 1024) 'fwd-fast 'fwd-wide) name 11 21))
+           (r (sw/forward! (ready (at f 0)) (make-strict events) 17 (sw/fwd-wire (at f 1) 17 d 1e-5 1.0 3))))
+      (+ (check! "C-oracle BF16 fast forward" (and (= (at r 2) 0) (null (strict-events (at r 1)))))
+         (strict-widths (cdr widths))))))
+
+;; Check sm_89 load success and fallback with exact module-to-symbol routing.
+(def strict-fallback ((fail int)) -> int !io
+  (let* ((f (fwd-fixture 9 257 0)) (loaded (= fail 0))
+         (name (if loaded "alien_swishln_fwd_f32_generic_sm_89" "alien_swishln_fwd_f32_generic_sm_80"))
+         (events (append (list '(load ".target sm_80" 11 0) (list 'load ".target sm_89" (if loaded 12 0) fail))
+                         (expect-launch 'fwd name (if loaded 12 11) 22)))
+         (r (sw/forward! (sw/initial-state (at f 0) 89) (make-strict events) 17
+                (sw/fwd-wire (at f 1) 9 257 1e-5 0.0 0))))
+    (check! "C-oracle generic forward module/symbol agreement" (and (= (at r 2) 0) (null (strict-events (at r 1)))))))
+
+;; Native uses neither an undersized nor an otherwise valid partial for an absent gradient.
+(def strict-backward ((beta-only bool)) -> int !io
+  (let* ((b (bwd-fixture 17 257 0 3)) (s (at b 0)) (hs (at b 1))
+         (small (rt/register-buffer s 4096 1 0 ""))
+         (tiny-hs (replace-at hs 12 (rt/buffer-handle (at small 1))))
+         (use-hs (if beta-only (replace-at hs 10 0) hs))
+         (wire (sw/bwd-wire use-hs 17 257 1.0 0 3))
+         (events (append (expect-launch 'dx "alien_swishln_bwd_dx_f32_generic_sm_80" 11 31)
+                   (expect-launch (if beta-only 'db1 'dw1) "alien_swishln_bwd_dwdb_s1_f32_sm_80" 11 32)
+                   (expect-launch (if beta-only 'db2 'dw2) "alien_swishln_bwd_dwdb_s2_f32_sm_80" 11 33)))
+         (r (sw/backward! (ready s) (make-strict events) 17 wire))
+         (tiny (sw/decode-desc (sw/bwd-wire (if beta-only (replace-at tiny-hs 10 0) tiny-hs) 17 257 1.0 0 3) t)))
+    (+ (check! "C-oracle backward exact frames" (and (= (at r 2) 0) (null (strict-events (at r 1)))))
+       (check! "partial DG capacity checked only with dgamma" (= (sw/slots-code (at small 0) tiny t) (if beta-only 0 1004))))))
+
+;; Exercise the fast backward ABI independently of the generic dwdb frames.
+(def strict-fast-dx () -> int !io
+  (let* ((b (bwd-fixture 17 256 8 3)) (hs (replace-at (replace-at (at b 1) 10 0) 11 0))
+         (events (expect-launch 'dx-fast "alien_swishln_bwd_dx_bf16_d256_sm_80" 11 41))
+         (r (sw/backward! (ready (at b 0)) (make-strict events) 17 (sw/bwd-wire hs 17 256 1.0 0 3))))
+    (check! "C-oracle BF16 fast backward" (and (= (at r 2) 0) (null (strict-events (at r 1)))))))
+
+;; A BF16 pointer can be element-aligned but not vector-aligned; this must use the generic ABI.
+(def unaligned-forward-test () -> int !io
+  (let* ((f (fwd-fixture 9 256 8))
+         (x (rt/register-buffer (at f 0) 9223372036900000002 2304 8 ""))
+         (wire (sw/fwd-wire (cons (rt/buffer-handle (at x 1)) (cdr (at f 1))) 9 256 1e-5 0.0 0))
+         (r (sw/forward! (ready (at x 0)) (mock) 17 wire))
+         (name "alien_swishln_fwd_bf16_generic_sm_80")
+         (frame '((9 1 1) (256 1 1) 0 7 13
+                   (9223372036900000002 9223372036855824384 9223372036856872960 9223372036857921536
+                    9223372036858970112 9223372036860018688 9223372036861067264 9223372036862115840
+                    9223372036863164416 9223372036864212992 9223372036865261568 9 256 925353388 0 0 0))))
+    (check! "unaligned BF16 forward selects exact generic launch"
+      (and (= (at r 2) 0) (equal (tags (at r 1)) '(resolve launch))
+           (equal (calls-for (mock-calls (at r 1)) 'resolve) (list (list 11 name)))
+           (frame-matches? (car (calls-for (mock-calls (at r 1)) 'launch)) (list 33 name frame))))))
+
+;; BF16 inputs use the BF16 stage 1; F32 gradient outputs still use the F32 stage 2.
+(def bf16-dwdb-test () -> int !io
+  (let* ((b (bwd-fixture 17 257 8 3)) (all (at b 1))
+         (hs (list (car all) (nth 1 all) (nth 2 all) (nth 3 all) (nth 4 all) (nth 5 all)
+                   0 0 0 0 (nth 10 all) (nth 11 all) (nth 12 all) (nth 13 all)))
+         (r (sw/backward! (ready (at b 0)) (mock) 17 (sw/bwd-wire hs 17 257 1.0 0 3)))
+         (calls (mock-calls (at r 1))) (launches (calls-for calls 'launch))
+         (s1 "alien_swishln_bwd_dwdb_s1_bf16_sm_80") (s2 "alien_swishln_bwd_dwdb_s2_f32_sm_80")
+         (frame '((9 3 1) (128 1 1) 0 7 10
+                   (9223372036854775808 9223372036855824384 9223372036856872960 9223372036857921536
+                    9223372036858970112 9223372036860018688 9223372036867358720 9223372036868407296 17 257 0 0))))
+    (+ (check! "BF16 dwdb resolves BF16 stage 1 and F32 stage 2"
+         (and (= (at r 2) 0) (equal (tags (at r 1)) '(resolve launch resolve launch))
+              (equal (calls-for calls 'resolve) (list (list 11 s1) (list 11 s2)))))
+       (check! "BF16 dwdb stage 1 uses ceil(D/32) and exact ABI bytes"
+         (frame-matches? (car launches) (list 33 s1 frame)))
+       (check! "BF16 dwdb F32-output stage 2 exact frame"
+         (frame-matches? (nth 1 launches) (list 33 s2 (get-or (gold/frames) 'dw2 nil)))))))
+
+;; Native quant launch arguments cover both DP4A scale layouts and Lt's INT32 epilogue.
+(def strict-quant () -> int !io
+  (let* ((f (quant-fixture)) (q (qm/make-quantrequest (at f 1) 0 1 1 4 0 -1 0))
+         (d (buffers (at (rt/new-session 0 17 7) 1) '(8 4 1) '(0 9 0) 9223372036854775808 nil))
+         (dy (qm/make-quantrequest (append (at d 1) '(0 0 0)) 2 2 1 4 0 -1 0))
+         (b (buffers (at (rt/new-session 0 17 7) 1) '(64 16 4 16) '(9 9 0 0) 9223372036854775808 nil))
+         (st (qm/make-quantrequest (append (at b 1) '(0 0)) 1 16 4 4 0 -1 0))
+         (sizes (gold/scratch-sizes))
+         (a16 (append '((alloc (4) 9223372036858970112 0)) (expect-launch 'w8a16 "qm_w8a16_matmul" 11 51)))
+         (dyn (append (list (list 'alloc (list (nth 0 sizes)) 9223372037000295424 0)
+                            (list 'alloc (list (nth 1 sizes)) 9223372037001344000 0)
+                            '(alloc (8) 9223372037002392576 0))
+                (expect-launch 'dyn "qm_dyn_quant_row" 11 52) (expect-launch 'dp4a-dyn "qm_w8a8_dp4a_matmul" 11 53)))
+         (dp (append '((alloc (256) 9223372037002392576 0)) (expect-launch 'dp4a-static "qm_w8a8_dp4a_matmul" 11 54)))
+         (lt (append (list '(alloc (256) 9223372037001344000 0) (list 'lt-plan '(16 4 4) (vec 91 128) 0)
+                           (list 'alloc (list (nth 3 sizes)) 9223372037002392576 0)
+                           (list 'alloc (list (nth 2 sizes)) 9223372037035947008 0)
+                           (list 'lt-run (gold/lt-run-args) nil 0))
+               (expect-launch 'lt-epilogue "qm_dequant_i32_bias" 11 55))))
+    (+ (strict-quant-run (at f 0) q a16 nil) (strict-quant-run (at d 0) dy dyn nil)
+       (strict-quant-run (at b 0) st dp nil) (strict-quant-run (at b 0) st lt t))))
+
+;; Use the same dispatch entrypoint as non-oracle tests, with every driver call scripted.
+(def strict-quant-run ((s rt/Session) (q qm/QuantRequest) (events (list any)) (lt bool)) -> int !io
+  (let* ((st (qm/make-quantstate s (map -1 11) (map) (map) nil nil lt))
+         (r (qm/execute! st (make-strict events) 17 q)))
+    (check! "C-oracle quant execution" (and (= (at r 2) 0) (null (strict-events (at r 1)))))))
+
+;; Serialize tested CPU output fixtures from explicit bits, with no math in the expected path.
+(def oracle-bytes ((values (list any)) (width int)) -> str
+  (if (null values) "" (cat (rt/wire-int (car values) width) (oracle-bytes (cdr values) width))))
+
+;; Add the requested fixture tensors with distinct address backing.
+(def cpu-fixture ((s rt/Session) (cells (list any)) (addr int) (acc (list int))) -> (tuple rt/Session (list int))
+  (if (null cells) (vec s (reverse acc))
+    (let* ((cell (car cells)) (b (rt/register-buffer s addr (car cell) (nth 1 cell) (nth 2 cell))))
+      (cpu-fixture (at b 0) (cdr cells) (+ addr 4096) (cons (rt/buffer-handle (at b 1)) acc)))))
+
+;; Check one CPU result as exact bytes, never using the Alien result to derive its expected value.
+(def cpu-check! ((label str) (out (map int str)) (hs (list int)) (i i64) (bits (list any)) (width int)) -> int !io
+  (let ((h (nth i hs)) (v (get-or out (nth i hs) "")))
+    (check! label (if (null bits) (not (member h (map-keys out))) (equal v (oracle-bytes bits width))))))
+
+;; Two rows and a nontrivial residual/affine path make all four modes distinguishable.
+(def cpu-golden-tests ((cases (list any))) -> int !io
+  (if (null cases) 0
+    (let* ((c (car cases)) (s (at (rt/new-session 0 17 7) 1))
+           (f (cpu-fixture s (list (list 6 0 (float-bytes '(1.0 3.0 -2.0 4.0 0.0 1.0)))
+                    (list 6 0 (float-bytes '(0.5 -0.5 1.0 -2.0 1.0 0.0)))
+                    (list 3 0 (float-bytes '(2.0 -0.5 1.0))) (list 3 0 (float-bytes '(0.25 0.125 -0.5)))
+                    '(6 0 "") '(6 0 "") '(6 9 "") '(2 0 "") '(2 0 "") '(2 0 "") (list 1 3 (rt/wire-int 0 4))) 4096 nil))
+           (b (cpu-fixture s (list (list 6 0 (float-bytes '(1.0 2.0 -3.0 0.5 -1.0 4.0)))
+                    (list 6 0 (float-bytes '(1.5 2.5 -1.0 2.0 1.0 1.0)))
+                    (list 3 0 (float-bytes '(2.0 -0.5 1.0))) (list 3 0 (float-bytes '(0.25 0.125 -0.5)))
+                    (list 2 0 (oracle-bytes (nth 4 c) 4)) (list 2 0 (oracle-bytes (nth 5 c) 4))
+                    '(6 0 "") '(6 9 "") '(2 0 "") (list 1 3 (rt/wire-int 1073741824 4))
+                    '(3 0 "") '(3 0 "") '(3 0 "") '(3 0 "")) 4096 nil)))
+      (+ (cpu-check-mode f b c 0.0 t) (cpu-check-mode f b c 2.0 nil) (cpu-golden-tests (cdr cases))))))
+
+;; Static uses the given inverse scale and leaves row scales unchanged; dynamic writes both scales.
+(def cpu-check-mode ((f any) (b any) (c any) (scale f64) (dyn bool)) -> int !io
+  (let* ((fh (at f 1)) (bh (at b 1))
+         (fr (sw/reference (at f 0) (sw/fwd-wire fh 2 3 0.25 scale (car c)) nil))
+         (br (sw/reference (at b 0) (sw/bwd-wire bh 2 3 scale (car c) 0) t))
+         (fo (at fr 1)) (bo (at br 1)))
+    (+ (check! "C CPU FWD returned success" (= (at fr 0) 0)) (check! "C CPU BWD returned success" (= (at br 0) 0))
+       (cpu-check! "C residual output" fo fh 4 '(1069547520 1075838976 3212836864 1073741824 1065353216 1065353216) 4)
+       (cpu-check! "C Swish output" fo fh 5 (nth 1 c) 4)
+       (cpu-check! "C E4M3 output" fo fh 6 (nth (if dyn 2 3) c) 1)
+       (cpu-check! "C mean output" fo fh 7 (nth 4 c) 4) (cpu-check! "C rstd output" fo fh 8 (nth 5 c) 4)
+       (cpu-check! "C forward row scale" fo fh 9 (if dyn (nth 6 c) nil) 4)
+       (cpu-check! "C forward amax" fo fh 10 (nth 7 c) 4)
+       (cpu-check! "C dx output" bo bh 6 (nth 8 c) 4)
+       (cpu-check! "C E5M2 output" bo bh 7 (nth (if dyn 9 10) c) 1)
+       (cpu-check! "C backward row scale" bo bh 8 (if dyn (nth 11 c) nil) 4)
+       (cpu-check! "C merged backward amax" bo bh 9 (nth 12 c) 4)
+       (cpu-check! "C dgamma output" bo bh 10 (nth 13 c) 4) (cpu-check! "C dbeta output" bo bh 11 (nth 14 c) 4))))
+
+;; Independent fp8 inputs pin the finite saturation plateau and both signs, including NaNs.
+(def fp8-goldens ((in (list any)) (e4 (list any)) (e5 (list any))) -> int !io
+  (if (null in) 0
+    (let* ((bits (car in)) (v (if (fixnump bits) (f32-bits->f64 bits) 0.0)))
+      (+ (check! "C-oracle E4M3 edge" (= (num/fp8-encode v nil) (car e4)))
+         (check! "C-oracle E5M2 edge" (= (num/fp8-encode v t) (car e5)))
+         (fp8-goldens (cdr in) (cdr e4) (cdr e5))))))
+
+;; Decode every NF4 index both directly and via a packed low/high nibble at its real position.
+(def nf4-goldens ((want (list int)) (i int) (w rt/Buffer) (s rt/Buffer)) -> int !io
+  (if (null want) 0
+    (+ (check! "NF4 codebook bit pattern" (= (f64->f32-bits (num/nf4-value i)) (car want)))
+       (check! "NF4 packed nibble and decode" (= (f64->f32-bits (qm/dequant-value w s nil 2 16 16 0 i)) (car want)))
+       (nf4-goldens (cdr want) (+ i 1) w s))))
+
+;; Exercise native quant mode outputs with the independently captured C reference bits.
+(def quant-goldens () -> int !io
+  (let* ((f (quant-fixture)) (s (at f 0)) (hs (at f 1)) (want (gold/quant-bits))
+         (a (rt/register-buffer s 4096 4 9 (oracle-bytes '(1 2 3 4) 1)))
+         (sc (rt/register-buffer (at a 0) 8192 1 0 (num/f32-wire 0.0625)))
+         (static (replace-at (replace-at hs 0 (rt/buffer-handle (at a 1))) 3 (rt/buffer-handle (at sc 1))))
+         (w (rt/make-buffer 1 1 4096 8 8 9 1 0 -1 (oracle-bytes '(16 50 84 118 152 186 220 254) 1)))
+         (scale (rt/make-buffer 2 1 8192 1 4 0 1 0 -1 (num/f32-wire 1.0)))
+         (fp (gold/fp8-codes)))
+    (+ (check! "C-oracle W8A16" (equal (qm/reference s (qm/make-quantrequest hs 0 1 1 4 0 -1 0)) (oracle-bytes (list (nth 0 want)) 4)))
+       (check! "C-oracle W8A8 static" (equal (qm/reference (at sc 0) (qm/make-quantrequest static 1 1 1 4 0 -1 0)) (oracle-bytes (list (nth 1 want)) 4)))
+       (check! "C-oracle W8A8 dynamic" (equal (qm/reference s (qm/make-quantrequest hs 2 1 1 4 0 -1 0)) (oracle-bytes (list (nth 2 want)) 4)))
+       (fp8-goldens (car fp) (nth 1 fp) (nth 2 fp)) (nf4-goldens (gold/nf4-bits) 0 w scale))))
+
+;; Change the injected fault without forgetting already allocated/destroyed handles.
+(def with-fault ((d Mock) (tag sym) (code int)) -> Mock
+  (make-mock (mock-calls d) (mock-queries d) tag code (mock-cap d) (mock-next d) (mock-function d) (mock-live d) (mock-fault d)))
+
+;; Live scratch and output addresses are taken from the registry, not from driver history.
+(def owned-count ((st qm/QuantState)) -> int (length (rt/session-owned (qm/quantstate-session st))))
+
+;; A recoverable second allocation and an enqueued-then-failed launch both roll back safely.
+(def rollback-tests () -> int !io
+  (let* ((s (at (rt/new-session 0 17 7) 1))
+         (sw-result (sw/prepare! (ready s) (failing 'alloc-2 2) 17 32))
+         (f (buffers s '(8 4 1) '(0 9 0) 9223372036854775808 nil))
+         (q (qm/make-quantrequest (append (at f 1) '(0 0 0)) 2 2 1 4 0 -1 0))
+         (st (qm/make-quantstate (at f 0) (map -1 11) (map) (map) nil nil nil))
+         (d (make-mock nil nil 'alloc-2 2 0 9223372037000295424 33 nil nil))
+         (alloc (qm/execute! st d 17 q))
+         (r (qm/execute! st (make-mock nil nil 'launch-2 704 0 9223372037000295424 33 '(7) nil) 17 q))
+         (retry (qm/execute! (at r 0) (with-fault (at r 1) 'none 0) 17 q))
+         (lt (lt-rollback s)))
+    (+ (check! "Swish second OOM frees only first new allocation"
+          (and (= (at sw-result 2) 2) (= (sw/swishstate-cap (at sw-result 0)) 0)
+               (null (rt/session-owned (sw/swishstate-session (at sw-result 0))))
+               (equal (tags (at sw-result 1)) '(alloc alloc wait free))
+               (equal (verb-args (mock-calls (at sw-result 1)) 'alloc) (list (nth 4 (gold/scratch-sizes)) (nth 4 (gold/scratch-sizes))))))
+       (check! "dynamic AS OOM rolls back AQ"
+          (and (= (at alloc 2) 2) (= (owned-count (at alloc 0)) 0) (equal (tags (at alloc 1)) '(alloc alloc wait free))
+               (equal (verb-args (mock-calls (at alloc 1)) 'free) '(9223372037000295424))))
+       (check! "failed DP4A drains and frees output, not reusable AQ/AS"
+          (and (= (at r 2) 704) (null (at r 3)) (= (owned-count (at r 0)) 2)
+               (equal (tags (at r 1)) '(alloc alloc alloc resolve launch resolve launch wait free))
+               (equal (verb-args (mock-calls (at r 1)) 'free) '(9223372037002392576))))
+       (check! "dynamic retry reuses both scratch addresses on the same stream"
+          (and (= (at retry 2) 0) (= (verb-count (mock-calls (at retry 1)) 'alloc) 4)
+               (equal (rt/launch-args (nth 1 (cdr (nth 4 (mock-calls (at r 1))))))
+                      (rt/launch-args (nth 1 (cdr (nth 10 (mock-calls (at retry 1)))))))))
+       lt)))
+
+;; If the INT32 allocation fails, discard the new Lt workspace and use DP4A.
+(def lt-rollback ((s rt/Session)) -> int !io
+  (let* ((f (buffers s '(64 16 4 1) '(9 9 0 0) 9223372036854775808 nil))
+         (q (qm/make-quantrequest (append (at f 1) '(0 0)) 1 16 4 4 0 -1 0))
+         (st (qm/make-quantstate (at f 0) (map -1 11) (map) (map) nil nil t))
+         (d (make-mock nil nil 'alloc-3 2 0 9223372037000295424 33 nil nil))
+         (r (qm/execute! st d 17 q)))
+    (check! "LT second OOM frees workspace before DP4A"
+      (and (= (at r 2) 0) (= (owned-count (at r 0)) 1)
+           (equal (tags (at r 1)) '(alloc lt-plan alloc alloc wait free resolve launch))
+           (equal (verb-args (mock-calls (at r 1)) 'free) '(9223372037001344000))))))
+
+;; Verify a captured backward pins both old scratch addresses through later growth and close.
+(def pinned-scratch-tests () -> int !io
+  (let* ((b (bwd-fixture 1 32 0 1)) (hs (replace-at (replace-at (at b 1) 12 0) 13 0))
+         (p (sw/prepare! (ready (at b 0)) (make-mock nil nil 'none 0 0 4096 33 nil nil) 17 32))
+         (d (at p 1)) (capturing (make-mock nil nil 'none 0 1 (mock-next d) 33 nil nil))
+         (r (sw/backward! (at p 0) capturing 17 (sw/bwd-wire hs 1 32 1.0 0 1)))
+         (g (sw/prepare! (at r 0) (make-mock nil nil 'none 0 0 (mock-next (at r 1)) 33 nil nil) 17 128))
+         (end (sw/close! (at g 0) (at g 1))))
+    (+ (check! "captured backward pins internal scratch" (and (= (at r 2) 0) (sw/swishstate-pinned (at r 0))))
+       (check! "captured scratch retirement does not free on growth"
+         (and (= (at g 2) 0) (equal (tags (at g 1)) '(alloc alloc))
+              (equal (verb-args (mock-calls (at g 1)) 'alloc) (list (nth 5 (gold/scratch-sizes)) (nth 5 (gold/scratch-sizes))))
+              (= (length (sw/swishstate-retired (at g 0))) 2)))
+       (check! "captured scratch close frees all and only owned scratch"
+         (and (= (at end 2) 0) (equal (tags (at end 1)) '(alloc alloc wait free free free free)))))))
+
+;; Exercise an ordinary teardown error after scratch was freed, then launch from returned state.
+(def swish-close-retry-test ((fault sym) (unloads (list int)) (surviving int)) -> int !io
+  (let* ((b (bwd-fixture 1 32 0 1)) (hs (replace-at (replace-at (at b 1) 12 0) 13 0))
+         (p (sw/prepare! (sw/initial-state (at b 0) (if (eq fault 'unload-2) 89 80)) (mock-at 4096) 17 32))
+         (end (sw/close! (at p 0) (with-fault (at p 1) fault 1)))
+         (s (sw/swishstate-session (at end 0)))
+         (r (sw/backward! (at end 0) (with-fault (at end 1) 'none 0) 17 (sw/bwd-wire hs 1 32 1.0 0 1)))
+         (calls (mock-calls (at r 1))) (launches (calls-for calls 'launch)))
+    (+ (check! "Swish close returns ordinary error after releasing scratch"
+         (and (= (at p 2) 0) (= (at end 2) 1) (not (rt/session-poison s))
+              (equal (verb-args (mock-calls (at end 1)) 'free) '(1052672 4096))
+              (equal (verb-args (mock-calls (at end 1)) 'unload) unloads)
+              (= (length (rt/session-owned s)) surviving)))
+       (check! (cat "Swish backward after " (str fault) " error launches with fresh scratch")
+         (and (= (at r 2) 0) (= (length launches) 3)
+              (frame-matches? (nth 1 launches) '(33 "alien_swishln_bwd_dwdb_s1_f32_sm_80"
+                ((1 1 1) (128 1 1) 0 7 10 (9223372036854775808 9223372036855824384 9223372036856872960
+                  9223372036857921536 9223372036858970112 9223372036860018688 2101248 3149824 1 32 0 1))))
+              (frame-matches? (nth 2 launches) '(33 "alien_swishln_bwd_dwdb_s2_f32_sm_80"
+                ((1 1 1) (256 1 1) 0 7 6 (2101248 3149824 9223372036865261568 9223372036866310144 32 1)))))))))
+
+;; Close hits the second free after releasing AS; reuse would send that freed pointer to both kernels.
+(def quant-close-retry-test () -> int !io
+  (let* ((f (buffers (at (rt/new-session 0 17 7) 1) '(8 4 1) '(0 9 0) 9223372036854775808 nil))
+         (q (qm/make-quantrequest (append (at f 1) '(0 0 0)) 2 2 1 4 0 -1 0))
+         (p (qm/prepare! (qm/initial-state (at f 0) nil) (mock-at 4096) 17))
+         (w (qm/workspace! (at p 0) (at p 1) q))
+         (end (qm/close! (at w 0) (with-fault (at w 1) 'free-2 1)))
+         (s (qm/quantstate-session (at end 0)))
+         (r (qm/execute! (at end 0) (with-fault (at end 1) 'none 0) 17 q))
+         (launches (calls-for (mock-calls (at r 1)) 'launch)))
+    (+ (check! "quant second free fails after AS is removed from the registry"
+         (and (= (at p 2) 0) (= (at w 2) 0) (= (at end 2) 1) (not (rt/session-poison s))
+              (equal (verb-args (mock-calls (at end 1)) 'free) '(1052672 4096))
+              (= (owned-count (at end 0)) 1) (= (rt/buffer-addr (car (rt/session-owned s))) 4096)))
+       (check! "quant execute after second free error launches with fresh AQ and AS"
+         (and (= (at r 2) 0) (= (length launches) 2)
+              (frame-matches? (car launches) '(33 "qm_dyn_quant_row"
+                ((2 1 1) (256 1 1) 0 7 3 (9223372036854775808 2101248 3149824 2 4 0))))
+              (frame-matches? (nth 1 launches) '(33 "qm_w8a8_dp4a_matmul"
+                ((1 1 1) (16 16 1) 0 7 6 (2101248 9223372036855824384 3149824 9223372036856872960 0 4198400 2 1 4 2 0)))))))))
+
+;; Add a shape-specific activation while reusing fixed aligned W, W scale and tensor A scale.
+(def lt-shape ((st qm/QuantState) (d Mock) (hs (list int)) (m int)) -> (tuple qm/QuantState Mock)
+  (let* ((s (qm/quantstate-session st)) (a (rt/register-buffer s (+ 1048576 (* m 4096)) (* m 4) 9 ""))
+         (r (qm/execute! (qm/with-session st (at a 0)) d 17
+              (qm/make-quantrequest (cons (rt/buffer-handle (at a 1)) hs) 1 m 4 4 0 -1 0))))
+    (if (not (= (at r 2) 0)) (error "Lt shape failed") (vec (at r 0) (at r 1)))))
+
+;; Warm sixteen distinct entries without hitting the eviction path prematurely.
+(def lt-fill ((st qm/QuantState) (d Mock) (hs (list int)) (m int)) -> (tuple qm/QuantState Mock)
+  (if (= m 32) (vec st d)
+    (let ((r (lt-shape st d hs m))) (lt-fill (at r 0) (at r 1) hs (+ m 1)))))
+
+;; Compare Lt operand scratch across separate invocations and across stream changes.
+(def lt-operands ((xs (list any))) -> (list any)
+  (cond ((null xs) nil) ((eq (car (car xs)) 'lt-run) (cons (list (nth 4 (car xs)) (nth 5 (car xs))) (lt-operands (cdr xs))))
+        (t (lt-operands (cdr xs)))))
+
+;; Lt hits reuse scratch only on the same stream, while plan descriptors are shared.
+(def lt-reuse-tests ((st qm/QuantState) (d Mock) (hs (list int))) -> int !io
+  (let* ((r (lt-shape st d hs 16)) (hit (lt-shape (at r 0) (at r 1) hs 16))
+         (s2 (rt/track-stream (qm/quantstate-session (at hit 0)) 19))
+         (other (lt-shape (qm/with-session (at hit 0) s2) (at hit 1) hs 16))
+         (ops (lt-operands (mock-calls (at other 1)))))
+    (+ (check! "Lt same stream reuses both i32 and library workspace" (and (equal (car ops) (nth 1 ops))
+            (= (verb-count (mock-calls (at hit 1)) 'alloc) 4)))
+       (check! "Lt second stream receives private buffers" (and (not (= (car (car ops)) (car (nth 2 ops))))
+            (not (= (nth 1 (car ops)) (nth 1 (nth 2 ops)))) (= (verb-count (mock-calls (at other 1)) 'alloc) 7)))
+       (check! "Lt plan shared across streams" (= (verb-count (mock-calls (at other 1)) 'lt-plan) 1)))))
+
+;; The same M,N with unequal K creates two distinct descriptors and switching back hits the old one.
+(def lt-key-test () -> int !io
+  (let* ((f (buffers (at (rt/new-session 0 17 7) 1) '(64 16 4 16 128 32) '(9 9 0 0 9 9) 9223372036854775808 nil))
+         (hs (at f 1)) (small (qm/make-quantrequest (list (car hs) (nth 1 hs) (nth 2 hs) (nth 3 hs) 0 0) 1 16 4 4 0 -1 0))
+         (big (qm/make-quantrequest (list (nth 4 hs) (nth 5 hs) (nth 2 hs) (nth 3 hs) 0 0) 1 16 4 8 0 -1 0))
+         (st (qm/make-quantstate (at f 0) (map -1 11) (map) (map) nil nil t))
+         (a (qm/execute! st (mock-at 268435456) 17 small))
+         (b (qm/execute! (at a 0) (at a 1) 17 big))
+         (c (qm/execute! (at b 0) (at b 1) 17 small))
+         (calls (mock-calls (at c 1))))
+    (check! "Lt plan key includes K and revisiting K reuses the original descriptor"
+      (and (= (at a 2) 0) (= (at b 2) 0) (= (at c 2) 0)
+           (equal (calls-for calls 'lt-plan) '((16 4 4) (16 4 8)))
+           (equal (verb-args calls 'lt-run) '(91 92 91))))))
+
+;; Lt must use DP4A for a per-thread stream or a byte-aligned but not 16-byte-aligned input.
+(def lt-fallback-test ((stream int) (addr int)) -> int !io
+  (let* ((f (buffers (at (rt/new-session 0 17 stream) 1) '(64 16 4 16) '(9 9 0 0) 9223372036854775808 nil))
+         (a (rt/register-buffer (at f 0) addr 64 9 "")) (hs (cons (rt/buffer-handle (at a 1)) (cdr (at f 1))))
+         (q (qm/make-quantrequest (append hs '(0 0)) 1 16 4 4 0 -1 0))
+         (st (qm/make-quantstate (at a 0) (map -1 11) (map) (map) nil nil t))
+         (r (qm/execute! st (mock-at 8192) 17 q))
+         (frame (list '(1 1 1) '(16 16 1) 0 stream 6 (cons addr
+                   '(9223372036855824384 9223372036857921536 9223372036856872960 0 8192 16 4 4 16 0)))))
+    (check! (if (= stream 2) "Lt per-thread stream falls back to exact DP4A launch" "Lt unaligned input falls back to exact DP4A launch")
+      (and (= (at r 2) 0) (equal (mock-queries (at r 1)) (list stream)) (equal (tags (at r 1)) '(alloc resolve launch))
+           (frame-matches? (car (calls-for (mock-calls (at r 1)) 'launch)) (list 33 "qm_w8a8_dp4a_matmul" frame))))))
+
+;; Touch the oldest entry, then overflow and retry partial closes without replaying any destructor.
+(def lt-cache-tests () -> int !io
+  (let* ((s (at (rt/new-session 0 17 7) 1))
+         (f (buffers s '(16 4 1) '(9 0 0) 9223372036854775808 nil))
+         (hs (append (at f 1) '(0 0)))
+         (st (qm/make-quantstate (rt/add-module (at f 0) 11) (map -1 11) (map) (map) nil nil t))
+         (d (make-mock nil nil 'none 0 0 9223372037000295424 33 nil nil))
+         (full (lt-fill st d hs 16)) (hit (lt-shape (at full 0) (at full 1) hs 16))
+         (evict (lt-shape (at hit 0) (at hit 1) hs 32))
+         (partial (qm/close! (at evict 0) (with-fault (at evict 1) 'destroy-3 704)))
+         (free-fail (qm/close! (at partial 0) (with-fault (at partial 1) 'free 713)))
+         (end (qm/close! (at free-fail 0) (with-fault (at free-fail 1) 'none 0)))
+         (repeat (qm/close! (at end 0) (at end 1))))
+    (+ (check! "Lt holds exactly sixteen plans after a seventeenth key" (and (= (length (qm/quantstate-plans (at evict 0))) 16)
+             (= (verb-count (mock-calls (at evict 1)) 'lt-plan) 17)))
+       (check! "Lt eviction respects hit recency" (equal (verb-args (mock-calls (at evict 1)) 'lt-destroy) '(92)))
+       (check! "partial close removes both attempted destroys" (and (= (at partial 2) 704) (= (length (qm/quantstate-plans (at partial 0))) 14)))
+       (check! "later teardown failure keeps destroyed plans out of state" (and (= (at free-fail 2) 713) (null (qm/quantstate-plans (at free-fail 0)))))
+       (check! "every created plan destroyed exactly once through all retries" (and (= (at end 2) 0) (= (at repeat 2) 0)
+             (= (verb-count (mock-calls (at repeat 1)) 'lt-destroy) 17)
+             (equal (mock-calls (at end 1)) (mock-calls (at repeat 1)))))
+       (lt-reuse-tests st d hs))))
+
+;; One deterministic strict-mock suite, identical under alien-run and all native optimization levels.
+(def main () -> int !io
+  (let ((count (+ (boundary-tests) (geometry-tests '(256 384 512 1024 2048 4096)) (bf16-dwdb-test) (generic-tests)
+                 (validation-tests) (sticky-tests '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911))
+                 (lifecycle-tests) (numeric-tests) (quant-tests) (group-dispatch-tests '(0 1 2 3 4)) (capture-tests) (scratch-tests)
+                 (quant-dispatch-tests) (quant-growth-test) (quant-per-thread-test) (quant-numeric-tests) (workspace-tests) (emitter-tests)
+                 (strict-widths '(256 384 512 1024 2048 4096)) (strict-fallback 209) (strict-fallback 0)
+                 (strict-backward nil) (strict-backward t) (strict-fast-dx) (unaligned-forward-test) (strict-quant)
+                 (cpu-golden-tests (gold/cpu-cases)) (quant-goldens) (rollback-tests) (pinned-scratch-tests)
+                 (swish-close-retry-test 'free-2 nil 1) (swish-close-retry-test 'unload '(11) 0)
+                 (swish-close-retry-test 'unload-2 '(12 11) 0)
+                 (quant-close-retry-test) (lt-key-test) (lt-fallback-test 7 4097) (lt-fallback-test 2 4096) (lt-cache-tests))))
+    (print (cat "[PASS] cuda_ffi_swish_ln strict mocks: " (str count) " checks")) 0))
+(main)

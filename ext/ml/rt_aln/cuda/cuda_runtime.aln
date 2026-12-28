@@ -1,0 +1,301 @@
+;;; Shared CUDA safety protocol. State contains data only; drivers are trait parameters.
+(module cuda_runtime
+  (export CudaDriver Session Buffer Launch make-session session-id session-owner session-poison
+          session-first session-capture session-stuck session-stream session-streams session-buffers
+          session-owned session-modules session-next make-buffer buffer-handle buffer-sid buffer-addr buffer-count
+          buffer-bytes buffer-dtype buffer-stride buffer-flags buffer-fd buffer-data
+          make-launch launch-name launch-grid launch-block launch-shared launch-args
+          new-session enter-code range-ok? sticky? record-code invoke! capture! drain! teardown!
+          register-buffer lookup-buffer buffers-code disjoint? track-stream add-module
+          allocate! release! release-many! verb-tag-register! wire-int read-int wire-fields dtype-bytes)
+
+  ;; Implementations return updated driver data, a CUDA status, and a data payload.
+  ;; lt-plan transfers a fresh opaque descriptor bundle. lt-destroy consumes that
+  ;; bundle and the driver attempts all underlying destructors even on an error.
+  (trait (CudaDriver d !e)
+    (driver-call ((driver d) (tag sym) (args (list any))) -> (tuple d int any) !e)
+    (capture-state ((driver d) (stream int)) -> (tuple d int int) !e))
+
+  ;; Every tensor token includes the never-reused session identity.
+  (struct Buffer
+    (handle int) (sid int) (addr int) (count int) (bytes int) (dtype int)
+    (stride int) (flags int) (fd int) (data str))
+
+  ;; Launch arguments are exact little-endian C scalar objects, in parameter order.
+  (struct Launch (name str) (grid (list int)) (block (list int)) (shared int) (args (list str)))
+
+  ;; The caller threads this registry affinely across opens; ids are not device addresses.
+  (struct Session
+    (id int) (owner int) (poison bool) (first int) (capture bool) (stuck bool)
+    (stream int) (streams (list int)) (buffers (list Buffer)) (owned (list Buffer))
+    (modules (list int)) (next int))
+
+  ;; Open consumes the global monotonic registry counter and returns its successor.
+  (def new-session ((clock int) (owner int) (stream int)) -> (tuple int Session)
+    (vec (+ clock 1) (make-session (+ clock 1) owner nil 0 nil nil stream (list stream) nil nil nil 1)))
+
+  ;; Check session identity and poison; callers decide descriptor-validation precedence.
+  (def enter-code ((s Session) (owner int)) -> int
+    (cond ((or (<= (session-id s) 0) (not (= owner (session-owner s)))) 1001)
+          ((session-poison s) 1002)
+          (t 0)))
+
+  ;; Exact sticky CUDA set shared by every driver operation, excluding 704 and 713.
+  (def sticky? ((rc int)) -> bool
+    (not (null (member rc '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911)))))
+
+  ;; Full-width arithmetic rejects null and wraparound, but permits a one-past 2^64 end.
+  (def range-ok? ((addr int) (nbytes int)) -> bool
+    (and (> addr 0) (< addr 18446744073709551616) (>= nbytes 0)
+         (<= (+ addr nbytes) 18446744073709551616)))
+
+  ;; Preserve the first failure even when a later cleanup operation fails differently.
+  (def record-code ((s Session) (rc int) (wait bool)) -> Session
+    (make-session (session-id s) (session-owner s)
+      (or (session-poison s) (sticky? rc) (and wait (not (= rc 0))))
+      (if (and (= (session-first s) 0) (not (= rc 0))) rc (session-first s))
+      (session-capture s) (session-stuck s) (session-stream s) (session-streams s)
+      (session-buffers s) (session-owned s) (session-modules s) (session-next s)))
+
+  ;; Static verbs are symbols, never closures or function pointers stored in runtime state.
+  (def verb-tag-register! ((tag sym)) -> sym
+    (if (member tag '(load resolve launch alloc free unload wait zero lt-plan lt-run lt-destroy))
+      tag 'invalid))
+
+  ;; Central driver boundary poisons immediately, with no call after a fatal status.
+  (def (invoke! d !e :where (CudaDriver d !e))
+      ((s Session) (driver d) (tag sym) (args (list any))) -> (tuple Session d int any) !e
+    (cond ((session-poison s) (vec s driver 1002 nil))
+          ((not (= (driver-args-code tag args) 0)) (vec s driver 1004 nil))
+          (t (let* ((verb (verb-tag-register! tag))
+             (r (driver-call driver verb args))
+             (rc (at r 1))
+             (ns (record-code s rc (eq tag 'wait))))
+        (vec ns (at r 0) rc (at r 2))))))
+
+  ;; Reject invalid driver object handles before crossing the effect boundary.
+  (def- driver-args-code ((tag sym) (args (list any))) -> int
+    (cond ((eq (verb-tag-register! tag) 'invalid) 1004)
+          ((null args) 1004)
+          ((member tag '(resolve launch free unload wait zero lt-run lt-destroy))
+           (if (and (integerp (car args)) (> (car args) 0) (< (car args) 18446744073709551616)) 0 1004))
+          ((eq tag 'alloc) (if (and (integerp (car args)) (> (car args) 0) (< (car args) 18446744073709551616)) 0 1004))
+          (t 0)))
+
+  ;; Session capture flags refuse without querying; otherwise observe the live driver once.
+  (def (capture! d !e :where (CudaDriver d !e))
+      ((s Session) (driver d) (reject bool)) -> (tuple Session d int bool) !e
+    (cond ((session-poison s) (vec s driver 1002 nil))
+          ((<= (session-stream s) 0) (vec s driver 1004 nil))
+          ((or (session-capture s) (session-stuck s))
+           (vec s driver (if reject 1003 0) t))
+          (t
+           (let* ((r (capture-state driver (session-stream s))) (rc (at r 1))
+                  (capturing (or (= rc 906) (> (at r 2) 0))))
+             (cond ((and (not (= rc 0)) (not (= rc 906)))
+                    (vec (record-code s rc t) (at r 0) rc nil))
+                   ((and reject capturing) (vec s (at r 0) 1003 t))
+                   (t (vec s (at r 0) 0 capturing)))))))
+
+  ;; Track all owning streams, not just the currently selected stream.
+  (def track-stream ((s Session) (stream int)) -> Session
+    (make-session (session-id s) (session-owner s) (session-poison s) (session-first s)
+      (session-capture s) (session-stuck s) stream
+      (if (member stream (session-streams s)) (session-streams s) (append (session-streams s) (list stream)))
+      (session-buffers s) (session-owned s) (session-modules s) (session-next s)))
+
+  ;; Query every stream before ANY wait, then drain every stream before ANY release.
+  (def (check-streams! d !e :where (CudaDriver d !e)) ((s Session) (driver d) (streams (list int))) -> (tuple Session d int) !e
+    (cond
+      ((null streams) (vec s driver 0))
+      ((<= (car streams) 0) (vec s driver 1004))
+      (t
+       (let* ((r (capture-state driver (car streams))) (rc (at r 1)))
+         (cond ((and (not (= rc 0)) (not (= rc 906))) (vec (record-code s rc t) (at r 0) rc))
+               ((or (= rc 906) (> (at r 2) 0)) (vec s (at r 0) 1003))
+               (t (check-streams! s (at r 0) (cdr streams))))))))
+
+  ;; A failed wait, including status 900, retains all potentially in-flight allocations.
+  (def (wait-streams! d !e :where (CudaDriver d !e))
+      ((s Session) (driver d) (streams (list int))) -> (tuple Session d int) !e
+    (if (null streams) (vec s driver 0)
+      (let ((r (invoke! s driver 'wait (list (car streams)))))
+        (if (not (= (at r 2) 0)) (vec (at r 0) (at r 1) (at r 2))
+          (wait-streams! (at r 0) (at r 1) (cdr streams))))))
+
+  ;; Capture and poison refusal perform no mutating driver operation.
+  (def (drain! d !e :where (CudaDriver d !e))
+      ((s Session) (driver d)) -> (tuple Session d int) !e
+    (cond ((session-poison s) (vec s driver 1002))
+          ((or (session-capture s) (session-stuck s)) (vec s driver 1003))
+          (t (let ((q (check-streams! s driver (session-streams s))))
+               (if (not (= (at q 2) 0)) q
+                 (wait-streams! (at q 0) (at q 1) (session-streams s)))))))
+
+  ;; Byte widths are runtime dtype codes pinned by the native C wire ABI.
+  (def dtype-bytes ((dt int)) -> int
+    (cond ((or (= dt 7) (= dt 8)) 2) ((= dt 9) 1)
+          ((or (= dt 1) (= dt 4) (= dt 5)) 8) (t 4)))
+
+  ;; Invalid backing, non-contiguous stride, or forbidden backend flags fail before a driver call.
+  (def buffers-code ((bs (list Buffer))) -> int
+    (if (null bs) 0
+      (let ((b (car bs)))
+        (if (or (<= (buffer-handle b) 0) (<= (buffer-sid b) 0)
+                (< (buffer-count b) 0) (< (buffer-bytes b) (* (buffer-count b) (dtype-bytes (buffer-dtype b))))
+                (not (= (buffer-stride b) 1)) (not (= (buffer-flags b) 0))
+                (not (range-ok? (buffer-addr b) (buffer-bytes b))))
+          1004 (buffers-code (cdr bs))))))
+
+  ;; Attach external tensor metadata without touching a driver, issuing a session-qualified token.
+  (def register-buffer ((s Session) (addr int) (count int) (dt int) (data str)) -> (tuple Session Buffer)
+    (let* ((h (+ (* (session-id s) 4294967296) (session-next s)))
+           (b (make-buffer h (session-id s) addr count (* count (dtype-bytes dt)) dt 1 0 -1 data)))
+      (vec (make-session (session-id s) (session-owner s) (session-poison s) (session-first s)
+               (session-capture s) (session-stuck s) (session-stream s) (session-streams s)
+               (cons b (session-buffers s)) (session-owned s) (session-modules s) (+ (session-next s) 1)) b)))
+
+  ;; Lookup rejects zero and cross-session tokens without consulting the driver.
+  (def lookup-buffer ((s Session) (handle int)) -> (? Buffer)
+    (if (or (= handle 0) (not (= (/ handle 4294967296) (session-id s)))) nil
+      (find-buffer (session-buffers s) handle (session-id s))))
+
+  ;; A generation/session check is kept even after decoding the token prefix.
+  (def- find-buffer ((bs (list Buffer)) (handle int) (sid int)) -> (? Buffer)
+    (cond ((null bs) nil)
+          ((and (= (buffer-handle (car bs)) handle) (= (buffer-sid (car bs)) sid)) (car bs))
+          (t (find-buffer (cdr bs) handle sid))))
+
+  ;; Any overlap with a written operand is refused, including exact in-place aliases.
+  (def disjoint? ((a Buffer) (b Buffer)) -> bool
+    (or (= (buffer-bytes a) 0) (= (buffer-bytes b) 0)
+        (<= (+ (buffer-addr a) (buffer-bytes a)) (buffer-addr b))
+        (<= (+ (buffer-addr b) (buffer-bytes b)) (buffer-addr a))))
+
+  ;; Remember successfully loaded modules for quiescent teardown.
+  (def add-module ((s Session) (mod int)) -> Session
+    (make-session (session-id s) (session-owner s) (session-poison s) (session-first s)
+      (session-capture s) (session-stuck s) (session-stream s) (session-streams s)
+      (session-buffers s) (session-owned s) (cons mod (session-modules s)) (session-next s)))
+
+  ;; Allocation validates the returned full-width pointer before registering it.
+  (def (allocate! d !e :where (CudaDriver d !e))
+      ((s Session) (driver d) (count int) (dt int)) -> (tuple Session d int any) !e
+    (if (or (< count 0) (> (* count (dtype-bytes dt)) 18446744073709551615))
+      (vec s driver 1004 nil)
+      (let ((r (invoke! s driver 'alloc (list (* count (dtype-bytes dt))))))
+        (cond ((not (= (at r 2) 0)) r)
+              ((not (range-ok? (at r 3) (* count (dtype-bytes dt))))
+               (vec (at r 0) (at r 1) 1004 nil))
+              (t (let ((b (register-buffer (at r 0) (at r 3) count dt "")))
+                   (if (not (allocation-disjoint? (at b 1) (session-buffers (at r 0))))
+                     (vec (at r 0) (at r 1) 1004 nil)
+                     (vec (own-buffer (at b 0) (at b 1)) (at r 1) 0 (at b 1)))))))))
+
+  ;; Only a successful allocation confers permission to free device memory.
+  (def- own-buffer ((s Session) (b Buffer)) -> Session
+    (make-session (session-id s) (session-owner s) (session-poison s) (session-first s)
+      (session-capture s) (session-stuck s) (session-stream s) (session-streams s)
+      (session-buffers s) (cons b (session-owned s)) (session-modules s) (session-next s)))
+
+  ;; A successful allocator must not return memory aliasing any live tensor or scratch.
+  (def- allocation-disjoint? ((b Buffer) (bs (list Buffer))) -> bool
+    (if (null bs) t (and (disjoint? b (car bs)) (allocation-disjoint? b (cdr bs)))))
+
+  ;; Explicit cleanup may run after a recoverable error but never after poison.
+  (def (free-list! d !e :where (CudaDriver d !e))
+      ((s Session) (driver d) (bs (list Buffer))) -> (tuple Session d int) !e
+    (if (null bs) (vec s driver 0)
+      (let ((r (invoke! s driver 'free (list (buffer-addr (car bs))))))
+        (if (not (= (at r 2) 0)) (vec (at r 0) (at r 1) (at r 2))
+          (free-list! (without-buffer (at r 0) (buffer-handle (car bs))) (at r 1) (cdr bs))))))
+
+  ;; Successful frees remove the record immediately, making partial teardown retry-safe.
+  (def- without-buffer ((s Session) (h int)) -> Session
+    (make-session (session-id s) (session-owner s) (session-poison s) (session-first s)
+      (session-capture s) (session-stuck s) (session-stream s) (session-streams s)
+      (remove-buffer (session-buffers s) h) (remove-buffer (session-owned s) h)
+      (session-modules s) (session-next s)))
+
+  ;; Remove one token, never an unrelated allocation that happens to reuse an address.
+  (def- remove-buffer ((bs (list Buffer)) (h int)) -> (list Buffer)
+    (cond
+      ((null bs) nil)
+      ((= (buffer-handle (car bs)) h) (cdr bs))
+      (t (cons (car bs) (remove-buffer (cdr bs) h)))))
+
+  ;; Unload occurs only after all buffers and all live streams are quiescent.
+  (def (unload-list! d !e :where (CudaDriver d !e)) ((s Session) (driver d) (mods (list int))) -> (tuple Session d int) !e
+    (cond
+      ((null mods) (vec s driver 0))
+      ((<= (car mods) 0) (vec s driver 1004))
+      (t
+       (let ((r (invoke! s driver 'unload (list (car mods)))))
+         (if (not (= (at r 2) 0)) (vec (at r 0) (at r 1) (at r 2))
+           (unload-list! (without-module (at r 0) (car mods)) (at r 1) (cdr mods)))))))
+
+  ;; Successful unloads likewise invalidate module records before a later cleanup can fail.
+  (def- without-module ((s Session) (mod int)) -> Session
+    (make-session (session-id s) (session-owner s) (session-poison s) (session-first s)
+      (session-capture s) (session-stuck s) (session-stream s) (session-streams s)
+      (session-buffers s) (session-owned s) (remove-module (session-modules s) mod) (session-next s)))
+
+  ;; Filter the unloaded id with exact full-width comparisons.
+  (def- remove-module ((mods (list int)) (mod int)) -> (list int)
+    (cond
+      ((null mods) nil)
+      ((= (car mods) mod) (cdr mods))
+      (t (cons (car mods) (remove-module (cdr mods) mod)))))
+
+  ;; Release one buffer only after a complete all-stream drain.
+  (def (release! d !e :where (CudaDriver d !e))
+      ((s Session) (driver d) (b Buffer)) -> (tuple Session d int) !e
+    (release-many! s driver (list b)))
+
+  ;; Resolve ownership against the canonical registry, never a caller-supplied address.
+  (def- owned-buffers ((s Session) (bs (list Buffer)) (acc (list Buffer)) (seen (map int bool))) -> any
+    (if (null bs) (vec (reverse acc))
+      (let* ((b (car bs)) (h (buffer-handle b))
+             (owned (find-buffer (session-owned s) h (session-id s))))
+        (if (or (null owned) (not (= (buffer-sid b) (session-id s))) (get-or seen h nil)) nil
+          (owned-buffers s (cdr bs) (cons owned acc) (put seen h t))))))
+
+  ;; Drain once for a group of owned allocations; no free occurs on invalid input.
+  (def (release-many! d !e :where (CudaDriver d !e))
+      ((s Session) (driver d) (bs (list Buffer))) -> (tuple Session d int) !e
+    (if (null bs) (vec s driver 0)
+      (let ((owned (owned-buffers s bs nil (map))))
+        (if (null owned) (vec s driver 1004)
+          (let ((r (drain! s driver)))
+            (if (not (= (at r 2) 0)) r (free-list! (at r 0) (at r 1) (at owned 0))))))))
+
+  ;; Teardown retains state on failure; successful teardown invalidates the session.
+  (def (teardown! d !e :where (CudaDriver d !e))
+      ((s Session) (driver d)) -> (tuple Session d int) !e
+    (let ((r (drain! s driver)))
+      (if (not (= (at r 2) 0)) r
+        (let ((f (free-list! (at r 0) (at r 1) (session-owned s))))
+          (if (not (= (at f 2) 0)) f
+            (let ((u (unload-list! (at f 0) (at f 1) (session-modules s))))
+              (if (not (= (at u 2) 0)) u
+                (vec (make-session 0 (session-owner s) nil (session-first (at u 0))
+                         nil nil (session-stream s) nil nil nil nil 1) (at u 1) 0))))))))
+
+  ;; Pack exact little-endian bytes without signed fixnum narrowing.
+  (def wire-int ((v int) (width int)) -> str
+    (wire-loop v width (strbuf-new 16)))
+
+  ;; Byte-sized conversions alone use strbuf's small scalar interface.
+  (def- wire-loop ((v int) (width int) (sb !strbuf)) -> str
+    (if (= width 0) (strbuf-to-str sb)
+      (let ((b (mod v 256)))
+        (wire-loop (/ v 256) (- width 1) (if (fixnump b) (strbuf-push-byte! sb b) sb)))))
+
+  ;; Decode unsigned little-endian wire scalars into exact int.
+  (def read-int ((s str) (offset int) (width int)) -> int
+    (if (= width 0) 0
+      (+ (if (fixnump offset) (byte s offset) 0) (* 256 (read-int s (+ offset 1) (- width 1))))))
+
+  ;; Concatenate scalar wire objects in ABI order.
+  (def wire-fields ((xs (list str))) -> str
+    (if (null xs) "" (cat (car xs) (wire-fields (cdr xs))))))

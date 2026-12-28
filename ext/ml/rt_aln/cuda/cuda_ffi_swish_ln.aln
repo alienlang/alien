@@ -1,0 +1,530 @@
+;;; Standalone Pure-Alien SwishLN/RMSNorm runtime with the native descriptor and launch ABI.
+;;; Ready for Phase-3 router/FFI wiring; not yet wired into the live router.
+(module cuda_ffi_swish_ln
+  (import cuda_runtime :as rt)
+  (import cuda_numeric :as num)
+  (import emit_swish_ln :as emit)
+  (export SwishState make-swishstate swishstate-session swishstate-module swishstate-functions
+          swishstate-dg swishstate-db swishstate-cap swishstate-pinned swishstate-retired
+          swishstate-arch initial-state descriptor-code slots-code fwd-plan bwd-plans
+          prepare! forward! backward! close! decode-desc fwd-wire bwd-wire reference)
+
+  ;; Loaded function ids and scratch are inert data, never FFI callbacks.
+  (struct SwishState
+    (session rt/Session) (module int) (functions (map str int))
+    (dg int) (db int) (cap int) (pinned bool) (retired (list int)) (arch int))
+
+  ;; Cold state retains session status and the requested architecture.
+  (def initial-state ((s rt/Session) (arch int)) -> SwishState
+    (make-swishstate s 0 (map) 0 0 0 nil nil arch))
+
+  ;; Rebind session state after every driver call, including unsuccessful calls.
+  (def- with-session ((st SwishState) (s rt/Session)) -> SwishState
+    (make-swishstate s (swishstate-module st) (swishstate-functions st) (swishstate-dg st)
+      (swishstate-db st) (swishstate-cap st) (swishstate-pinned st) (swishstate-retired st) (swishstate-arch st)))
+
+  ;; Decode a size-checked descriptor: 120 bytes forward or 144 backward.
+  (def decode-desc ((wire str) (bwd bool)) -> (list int)
+    (decode-fields wire 0 (if bwd 16 13) (if bwd '(4 4 4 4) '(4 4 4 4))))
+
+  ;; First 13/16 fields are 64-bit; four trailing fields are 32-bit bit patterns.
+  (def- decode-fields ((wire str) (off int) (n64 int) (tail (list int))) -> (list int)
+    (cond ((> n64 0) (cons (rt/read-int wire off 8) (decode-fields wire (+ off 8) (- n64 1) tail)))
+          ((null tail) nil)
+          (t (cons (rt/read-int wire off (car tail)) (decode-fields wire (+ off (car tail)) 0 (cdr tail))))))
+
+  ;; Wire constructors preserve handles above 2^63 and every C field offset.
+  (def fwd-wire ((handles (list int)) (m int) (d int) (eps f64) (scale f64) (mode int)) -> str
+    (cat (pack-ptrs handles) (rt/wire-int m 8) (rt/wire-int d 8)
+      (num/f32-wire eps) (num/f32-wire scale) (rt/wire-int mode 4) (rt/wire-int 0 4)))
+
+  ;; Backward descriptor includes explicit signed-i32 tiles and reserved field.
+  (def bwd-wire ((handles (list int)) (m int) (d int) (scale f64) (mode int) (tiles int)) -> str
+    (cat (pack-ptrs handles) (rt/wire-int m 8) (rt/wire-int d 8) (num/f32-wire scale)
+      (rt/wire-int mode 4) (rt/wire-int tiles 4) (rt/wire-int 0 4)))
+
+  ;; Pack pointer/handle wire scalars without ever using signed i64 arithmetic.
+  (def- pack-ptrs ((ps (list int))) -> str
+    (if (null ps) "" (cat (rt/wire-int (car ps) 8) (pack-ptrs (cdr ps)))))
+
+  ;; Safe small-index projection; all dimensions themselves stay exact int.
+  (def- ix ((xs (list int)) (i int)) -> int
+    (if (= i 0) (car xs) (ix (cdr xs) (- i 1))))
+
+  ;; Exact descriptor validation ordering and native signed-int64 product bound.
+  (def descriptor-code ((xs (list int)) (bwd bool)) -> int
+    (let* ((base (if bwd 14 11)) (m (ix xs base)) (d (ix xs (+ base 1)))
+           (scale (ix xs (+ base (if bwd 2 3)))) (mode (ix xs (+ base (if bwd 3 4))))
+           (reserved (ix xs (+ base 5))))
+      (cond ((not (= reserved 0)) 1004) ((> mode 3) 1004)
+            ((or (>= m 9223372036854775808) (>= d 9223372036854775808)
+                 (> (* m d) 9223372036854775807)) 1004)
+            ((and (not bwd) (or (= (ix xs (+ base 2)) 0) (>= (ix xs (+ base 2)) 2139095040))) 1004)
+            ((and (>= scale 2139095040) (not (= scale 2147483648))) 1004)
+            ((and bwd (or (> (ix xs (+ base 4)) 65535)
+                          (> (* (tiles-for m (ix xs (+ base 4))) d) 9223372036854775807))) 1004)
+            (t 0))))
+
+  ;; Full-width integer minimum for launch bounds.
+  (def- min ((a int) (b int)) -> int (if (< a b) a b))
+
+  ;; Full-width integer maximum for auto tiles.
+  (def- max ((a int) (b int)) -> int (if (> a b) a b))
+
+  ;; Auto tile count matches native min(32,max(1,ceil(M/8))).
+  (def- tiles-for ((m int) (tiles int)) -> int
+    (if (> tiles 0) tiles (min 32 (max 1 (/ (+ m 7) 8)))))
+
+  ;; Lookup every supplied handle; absent optionals become nil, never a fabricated pointer.
+  (def- lookup-slots ((s rt/Session) (xs (list int)) (n int)) -> (list any)
+    (if (= n 0) nil
+      (cons (if (= (car xs) 0) nil (rt/lookup-buffer s (car xs))) (lookup-slots s (cdr xs) (- n 1)))))
+
+  ;; Required inputs and stale optional handles are checked before shape/dtype work.
+  (def- handle-code ((xs (list int)) (bs (list any)) (req (list int)) (i int)) -> int
+    (cond ((null bs) 0)
+          ((and (null (car bs)) (or (not (= (car xs) 0)) (member i req))) 1004)
+          ((and (not (null (car bs))) (not (= (rt/buffers-code (list (car bs))) 0))) 1004)
+          (t (handle-code (cdr xs) (cdr bs) req (+ i 1)))))
+
+  ;; Operand shape and natural alignment checks operate only on validated backing.
+  (def- operand-code ((b any) (dt int) (count int) (at-least bool)) -> int
+    (cond
+      ((null b) 0)
+      ((or (not (= (rt/buffer-dtype b) dt))
+           (if at-least (< (rt/buffer-count b) count) (not (= (rt/buffer-count b) count)))
+           (not (= (mod (rt/buffer-addr b) (rt/dtype-bytes dt)) 0)))
+       1004)
+      (t 0)))
+
+  ;; Shared affine weight dtypes must agree whenever both gamma and beta exist.
+  (def- weight-code ((bs (list any)) (d int)) -> int
+    (let ((g (nth 2 bs)) (b (nth 3 bs)))
+      (cond ((and (not (null g)) (not (member (rt/buffer-dtype g) '(0 8)))) 1004)
+            ((and (not (null b)) (not (member (rt/buffer-dtype b) '(0 8)))) 1004)
+            ((and (not (null g)) (not (null b)) (not (= (rt/buffer-dtype g) (rt/buffer-dtype b)))) 1004)
+            (t (+ (operand-code g (if (null g) 8 (rt/buffer-dtype g)) d nil)
+                  (operand-code b (if (null b) 8 (rt/buffer-dtype b)) d nil))))))
+
+  ;; All written operands must be disjoint from all others, including other writes.
+  (def- alias-code ((bs (list any)) (all (list any)) (start int) (i int)) -> int
+    (cond
+      ((null bs) 0)
+      ((and (>= i start) (not (null (car bs))) (not (against-all? (car bs) all i 0)))
+       1004)
+      (t (alias-code (cdr bs) all start (+ i 1)))))
+
+  ;; Skip only the same operand index, not equal handles or equal backing addresses.
+  (def- against-all? ((b rt/Buffer) (bs (list any)) (self int) (i int)) -> bool
+    (if (null bs) t
+      (and (or (= self i) (null (car bs)) (rt/disjoint? b (car bs)))
+           (against-all? b (cdr bs) self (+ i 1)))))
+
+  ;; Per-position dtype/count contract for all forward and backward optionals.
+  (def- shapes-code ((bs (list any)) (bwd bool) (m int) (d int) (i int) (dt int)) -> int
+    (if (null bs) 0
+      (let* ((b (car bs))
+             (want-dt (cond ((or (= i 2) (= i 3)) (if (null b) 8 (rt/buffer-dtype b)))
+                           ((if bwd (or (= i 0) (= i 1) (= i 6)) (or (= i 0) (= i 1) (= i 4) (= i 5))) dt)
+                           ((= i (if bwd 7 6)) 9)
+                           ((and bwd (or (= i 10) (= i 11))) (if (null b) 0 (rt/buffer-dtype b)))
+                           ((= i (if bwd 9 10)) (if (null b) 0 (rt/buffer-dtype b)))
+                           (t 0)))
+             (count (cond ((or (= i 2) (= i 3) (and bwd (or (= i 10) (= i 11)))) d)
+                          ((and bwd (>= i 12)) 0)
+                          ((= i (if bwd 9 10)) 1)
+                          ((if bwd (or (= i 4) (= i 5) (= i 8)) (and (>= i 7) (<= i 9))) m)
+                          (t (* m d))))
+             (scratch (and bwd (>= i 12)))
+             (rc (operand-code b want-dt count scratch)))
+        (cond ((not (= rc 0)) rc)
+              ((and (not (null b)) (= i (if bwd 9 10)) (not (member want-dt '(0 2 3)))) 1004)
+              ((and bwd (not (null b)) (or (= i 10) (= i 11)) (not (member want-dt '(0 8)))) 1004)
+              (t (shapes-code (cdr bs) bwd m d (+ i 1) dt))))))
+
+  ;; Validation is complete before module loading, scratch allocation, or partial backward launch.
+  (def slots-code ((s rt/Session) (xs (list int)) (bwd bool)) -> int
+    (let* ((base (if bwd 14 11)) (bs (lookup-slots s xs base))
+           (m (ix xs base)) (d (ix xs (+ base 1)))
+           (req (if bwd (if (>= (ix xs 17) 2) '(0 1 5) '(0 1 4 5)) '(0)))
+           (hc (handle-code xs bs req 0)))
+      (if (not (= hc 0)) hc
+        (let ((dt (rt/buffer-dtype (car bs))) (tiles (if bwd (tiles-for m (ix xs 18)) 1)))
+          (cond ((not (member dt '(0 8))) 1004)
+                ((not (= (weight-code bs d) 0)) 1004)
+                ((not (= (shapes-code bs bwd m d 0 dt) 0)) 1004)
+                ((and bwd (not (null (nth 10 bs))) (not (null (nth 11 bs)))
+                      (not (= (rt/buffer-dtype (nth 10 bs)) (rt/buffer-dtype (nth 11 bs))))) 1004)
+                ((and bwd (or (not (= (partial-code bs 10 (* tiles d)) 0))
+                              (not (= (partial-code bs 11 (* tiles d)) 0)))) 1004)
+                ((and bwd (> m 0) (or (not (null (nth 10 bs))) (not (null (nth 11 bs)))) (> d 68719476704)) 1004)
+                (t (alias-code bs bs (if bwd 6 4) 0)))))))
+
+  ;; A supplied partial has F32 backing; its capacity matters only for the corresponding gradient.
+  (def- partial-code ((bs (list any)) (grad i64) (need int)) -> int
+    (if (null (nth grad bs)) 0 (operand-code (nth (fx+ grad 2) bs) 0 need t)))
+
+  ;; Pointer zero for an omitted optional is an ABI sentinel, never a driver object.
+  (def- ptrs ((bs (list any))) -> (list int)
+    (if (null bs) nil (cons (if (null (car bs)) 0 (rt/buffer-addr (car bs))) (ptrs (cdr bs)))))
+
+  ;; Fast BF16 paths use native vector alignment; unaligned legal inputs use generic kernels.
+  (def- aligned? ((ps (list int)) (indices (list int)) (align int)) -> bool
+    (if (null indices) t (and (= (mod (ix ps (car indices)) align) 0) (aligned? ps (cdr indices) align))))
+
+  ;; Fast width selection is static data dispatch, not a closure table.
+  (def- fast? ((ps (list int)) (d int) (dt int) (wb int) (bwd bool)) -> bool
+    (and (= dt 8) (member d '(256 384 512 1024 2048 4096))
+         (aligned? ps (if bwd '(0 1 6) '(0 1 4 5)) (if (= d 384) 8 16))
+         (aligned? ps '(2 3) (if (= wb 1) 16 8))
+         (aligned? ps (if bwd '(7) '(6)) (if (= d 384) 4 8))))
+
+  ;; Build a forward or dx launch frame with exact 64-bit dimensions and 32-bit flags.
+  (def- row-plan ((s rt/Session) (xs (list int)) (bwd bool) (arch int)) -> rt/Launch
+    (let* ((base (if bwd 14 11)) (bs (lookup-slots s xs base)) (ps (ptrs bs))
+           (m (ix xs base)) (d (ix xs (+ base 1))) (dt (rt/buffer-dtype (car bs)))
+           (g (nth 2 bs)) (b (nth 3 bs))
+           (wb (if (or (and (not (null g)) (= (rt/buffer-dtype g) 0))
+                       (and (not (null b)) (= (rt/buffer-dtype b) 0))) 1 0))
+           (fast (fast? ps d dt wb bwd))
+           (name (cat "alien_swishln_" (if bwd "bwd_dx_" "fwd_")
+              (if (= dt 0) "f32" "bf16")
+              (if fast (cat "_d" (str d)) "_generic") (if (>= arch 89) "_sm_89" "_sm_80")))
+           (gx (min 65535 (if (and fast (<= d 1024)) (/ (+ m 7) 8) m)))
+           (pcount (if bwd 10 11))
+           (args (append (pack-args ps pcount) (list (rt/wire-int m 8))
+             (if fast nil (list (rt/wire-int d 8)))
+             (if bwd nil (list (rt/wire-int (ix xs 13) 4)))
+             (list (rt/wire-int (ix xs (if bwd 16 14)) 4)
+                   (rt/wire-int (ix xs (if bwd 17 15)) 4) (rt/wire-int wb 4)))))
+      (rt/make-launch name (list gx 1 1) '(256 1 1) 0 args)))
+
+  ;; Pointer argument objects are each eight bytes, preserving unsigned address bit patterns.
+  (def- pack-args ((ps (list int)) (n int)) -> (list str)
+    (if (= n 0) nil (cons (rt/wire-int (car ps) 8) (pack-args (cdr ps) (- n 1)))))
+
+  ;; Public pure launch-plan API used by strict mocks and production dispatch alike.
+  (def fwd-plan ((s rt/Session) (xs (list int)) (arch int)) -> rt/Launch (row-plan s xs nil arch))
+
+  ;; Deterministic two-stage dgamma/dbeta plans have static shared memory in GIR, dynamic size zero.
+  (def bwd-plans ((st SwishState) (xs (list int))) -> (list rt/Launch)
+    (let* ((s (swishstate-session st))
+           (bs (lookup-slots s xs 14))
+           (ps (ptrs bs))
+           (m (ix xs 14))
+           (d (ix xs 15))
+           (tiles (tiles-for m (ix xs 18)))
+           (dt (rt/buffer-dtype (car bs)))
+           (g (nth 2 bs))
+           (b (nth 3 bs))
+           (wb (if (or (and (not (null g)) (= (rt/buffer-dtype g) 0))
+                       (and (not (null b)) (= (rt/buffer-dtype b) 0))) 1 0))
+           (pdg
+             (cond
+               ((= (ix ps 10) 0) 0)
+               ((> (ix ps 12) 0) (ix ps 12))
+               (t (swishstate-dg st))))
+           (pdb
+             (cond
+               ((= (ix ps 11) 0) 0)
+               ((> (ix ps 13) 0) (ix ps 13))
+               (t (swishstate-db st))))
+           (dw (or (> (ix ps 10) 0) (> (ix ps 11) 0)))
+           (dx (or (> (ix ps 6) 0) (> (ix ps 7) 0) (> (ix ps 8) 0) (> (ix ps 9) 0))))
+      (append (if dx (list (row-plan s xs t (swishstate-arch st))) nil)
+        (if dw
+
+          (list (rt/make-launch (cat "alien_swishln_bwd_dwdb_s1_" (if (= dt 0) "f32" "bf16") "_sm_80")
+            (list (/ (+ d 31) 32) tiles 1) '(128 1 1) 0
+            (append (pack-args ps 6) (list (rt/wire-int pdg 8) (rt/wire-int pdb 8)
+              (rt/wire-int m 8) (rt/wire-int d 8) (rt/wire-int (ix xs 17) 4) (rt/wire-int wb 4))))
+            (rt/make-launch (cat "alien_swishln_bwd_dwdb_s2_"
+              (if (or (and (not (null (nth 10 bs))) (= (rt/buffer-dtype (nth 10 bs)) 8))
+                      (and (not (null (nth 11 bs))) (= (rt/buffer-dtype (nth 11 bs)) 8))) "bf16" "f32") "_sm_80")
+              (list (/ (+ d 255) 256) 1 1) '(256 1 1) 0
+              (list (rt/wire-int pdg 8) (rt/wire-int pdb 8) (rt/wire-int (ix ps 10) 8)
+                (rt/wire-int (ix ps 11) 8) (rt/wire-int d 8) (rt/wire-int tiles 8)))) nil))))
+
+  ;; Clean existing GIR->PTX emitter, never embedded native or raw assembly source.
+  (def (load! d !e :where (rt/CudaDriver d !e))
+      ((st SwishState) (driver d) (capturing bool)) -> (tuple SwishState d int) !e
+    (cond ((> (swishstate-module st) 0) (vec st driver 0))
+          (capturing (vec st driver 1003))
+          (t (let* ((ptx (emit/emit-swish-ln-sm80-ptx))
+                    ((r (tuple rt/Session d int any)) (rt/invoke! (swishstate-session st) driver 'load (list ptx)))
+                    (s (at r 0)) (mod (at r 3)))
+               (cond ((not (= (at r 2) 0)) (vec (with-session st s) (at r 1) (at r 2)))
+                     ((or (not (integerp mod)) (<= mod 0)) (vec (with-session st s) (at r 1) 1004))
+                     (t (let ((ready (make-swishstate (rt/add-module s mod) mod
+                              (put (swishstate-functions st) "module-sm80" mod)
+                              (swishstate-dg st) (swishstate-db st) (swishstate-cap st) (swishstate-pinned st)
+                              (swishstate-retired st) (swishstate-arch st))))
+                          (if (>= (swishstate-arch st) 89) (load-sm89! ready (at r 1))
+                            (vec ready (at r 1) 0)))))))))
+
+  ;; Optional HW-FP8 module falls back only on nonsticky errors; dwdb stays on sm80.
+  (def (load-sm89! d !e :where (rt/CudaDriver d !e))
+      ((st SwishState) (driver d)) -> (tuple SwishState d int) !e
+    (let* (((r (tuple rt/Session d int any)) (rt/invoke! (swishstate-session st) driver 'load
+               (list (emit/emit-swish-ln-sm89-ptx))))
+           (s (at r 0)) (mod (at r 3)))
+      (cond ((rt/session-poison s) (vec (with-session st s) (at r 1) (at r 2)))
+            ((or (not (= (at r 2) 0)) (not (integerp mod)) (<= mod 0))
+             (vec (make-swishstate s (swishstate-module st) (swishstate-functions st)
+                    (swishstate-dg st) (swishstate-db st) (swishstate-cap st) (swishstate-pinned st)
+                    (swishstate-retired st) 80) (at r 1) 0))
+            (t (vec (make-swishstate (rt/add-module s mod) mod (swishstate-functions st)
+                      (swishstate-dg st) (swishstate-db st) (swishstate-cap st) (swishstate-pinned st)
+                      (swishstate-retired st) 89) (at r 1) 0)))))
+
+  ;; Resolve once by symbol name, rejecting function handle zero before launching.
+  (def (launch-plans! d !e :where (rt/CudaDriver d !e))
+      ((st SwishState) (driver d) (plans (list rt/Launch))) -> (tuple SwishState d int) !e
+    (if (null plans) (vec st driver 0)
+      (let* ((p (car plans)) (cached (get-or (swishstate-functions st) (rt/launch-name p) 0))
+             ((r (tuple rt/Session d int any)) (if (> cached 0) (vec (swishstate-session st) driver 0 cached)
+                  (rt/invoke! (swishstate-session st) driver 'resolve
+                    (list (if (member (rt/launch-name p) '("alien_swishln_bwd_dwdb_s1_f32_sm_80" "alien_swishln_bwd_dwdb_s1_bf16_sm_80"
+                              "alien_swishln_bwd_dwdb_s2_f32_sm_80" "alien_swishln_bwd_dwdb_s2_bf16_sm_80"))
+                            (get-or (swishstate-functions st) "module-sm80" (swishstate-module st))
+                            (swishstate-module st)) (rt/launch-name p)))))
+             (fn (at r 3)) (ns (with-session st (at r 0))))
+        (cond ((not (= (at r 2) 0)) (vec ns (at r 1) (at r 2)))
+              ((or (not (integerp fn)) (<= fn 0)) (vec ns (at r 1) 1004))
+              (t (let* ((ready (make-swishstate (swishstate-session ns) (swishstate-module ns)
+                         (put (swishstate-functions ns) (rt/launch-name p) fn)
+                         (swishstate-dg ns) (swishstate-db ns) (swishstate-cap ns) (swishstate-pinned ns)
+                         (swishstate-retired ns) (swishstate-arch ns)))
+                        ((l (tuple rt/Session d int any)) (rt/invoke! (swishstate-session ready) (at r 1) 'launch
+                          (list fn p (rt/session-stream (swishstate-session ready))))))
+                   (if (not (= (at l 2) 0)) (vec (with-session ready (at l 0)) (at l 1) (at l 2))
+                     (launch-plans! (with-session ready (at l 0)) (at l 1) (cdr plans)))))))))
+
+  ;; Find the internal scratch pair by device address, never through borrowed metadata.
+  (def- old-scratch ((bs (list rt/Buffer)) (st SwishState)) -> (list rt/Buffer)
+    (cond ((null bs) nil)
+          ((or (= (rt/buffer-addr (car bs)) (swishstate-dg st)) (= (rt/buffer-addr (car bs)) (swishstate-db st)))
+           (cons (car bs) (old-scratch (cdr bs) st)))
+          (t (old-scratch (cdr bs) st))))
+
+  ;; Captured graphs can reuse a retired pair until close; ordinary growth frees after a drain.
+  (def (install-scratch! d !e :where (rt/CudaDriver d !e))
+      ((st SwishState) (driver d) (a rt/Buffer) (b rt/Buffer) (need int)) -> (tuple SwishState d int) !e
+    (let* ((s (swishstate-session st)) (previous (old-scratch (rt/session-owned s) st))
+           (pinned (swishstate-pinned st))
+           ((r (tuple rt/Session d int)) (rt/release-many! s driver (if pinned nil previous)))
+           (retired (if (and pinned (not (null previous)))
+                        (cons (swishstate-dg st) (cons (swishstate-db st) (swishstate-retired st)))
+                        (swishstate-retired st))))
+      ;; From here on the new pair is authoritative even if releasing retired storage failed.
+      (vec (make-swishstate (at r 0) (swishstate-module st) (swishstate-functions st)
+             (rt/buffer-addr a) (rt/buffer-addr b) need nil retired (swishstate-arch st)) (at r 1) (at r 2))))
+
+  ;; Capture pins internal scratch until all graphs referencing it are gone at session close.
+  (def- pin-scratch ((st SwishState)) -> SwishState
+    (make-swishstate (swishstate-session st) (swishstate-module st) (swishstate-functions st)
+      (swishstate-dg st) (swishstate-db st) (swishstate-cap st) t (swishstate-retired st) (swishstate-arch st)))
+
+  ;; Allocate paired scratch; a recoverable second-allocation error rolls back the first.
+  (def (scratch! d !e :where (rt/CudaDriver d !e))
+      ((st SwishState) (driver d) (need int) (capturing bool)) -> (tuple SwishState d int) !e
+    (cond ((and (>= (swishstate-cap st) need) (> (swishstate-dg st) 0) (> (swishstate-db st) 0)) (vec st driver 0))
+          (capturing (vec st driver 1003))
+          ((> need 2305843009213693951) (vec st driver 1004))
+          (t (let* (((a (tuple rt/Session d int any)) (rt/allocate! (swishstate-session st) driver need 0)) (ns (with-session st (at a 0))))
+               (if (not (= (at a 2) 0)) (vec ns (at a 1) (at a 2))
+                 (let* (((b (tuple rt/Session d int any)) (rt/allocate! (at a 0) (at a 1) need 0)) (bs (with-session ns (at b 0))))
+                   (if (not (= (at b 2) 0))
+                     (let (((r (tuple rt/Session d int)) (rt/release! (at b 0) (at b 1) (at a 3))))
+                       (vec (with-session bs (at r 0)) (at r 1) (at b 2)))
+                     (install-scratch! bs (at b 1) (at a 3) (at b 3) need))))))))
+
+  ;; Native prepare rejects invalid scratch size before entering the session.
+  (def (prepare! d !e :where (rt/CudaDriver d !e))
+      ((st SwishState) (driver d) (owner int) (need any)) -> (tuple SwishState d int) !e
+    (let ((ec (rt/enter-code (swishstate-session st) owner)))
+      (cond ((or (not (integerp need)) (< need 0)) (vec st driver 1004))
+            ((not (= ec 0)) (vec st driver ec))
+            (t (let (((cap (tuple rt/Session d int bool)) (rt/capture! (swishstate-session st) driver t)))
+                 (if (not (= (at cap 2) 0)) (vec (with-session st (at cap 0)) (at cap 1) (at cap 2))
+                   (let (((l (tuple SwishState d int)) (load! (with-session st (at cap 0)) (at cap 1) nil)))
+                     (if (or (not (= (at l 2) 0)) (= need 0)) l (scratch! (at l 0) (at l 1) need nil)))))))))
+
+  ;; Native FFI validates the entire descriptor before owner/poison, then resolves slots.
+  (def (run! d !e :where (rt/CudaDriver d !e))
+      ((st SwishState) (driver d) (owner int) (wire any) (bwd bool)) -> (tuple SwishState d int) !e
+    (if (or (not (stringp wire)) (not (= (len wire) (if bwd 144 120)))) (vec st driver 1004)
+      (let* ((xs (decode-desc wire bwd)) (dc (descriptor-code xs bwd)))
+        (if (not (= dc 0)) (vec st driver dc)
+          (let ((ec (rt/enter-code (swishstate-session st) owner)))
+            (cond ((not (= ec 0)) (vec st driver ec))
+                  ((not (= (slots-code (swishstate-session st) xs bwd) 0)) (vec st driver 1004))
+                  (t (run-valid! st driver xs bwd))))))))
+
+  ;; Empty forward is a no-op; M=0 backward zeroes parameter gradients without a module load.
+  (def (run-valid! d !e :where (rt/CudaDriver d !e)) ((st SwishState) (driver d) (xs (list int)) (bwd bool)) -> (tuple SwishState d int) !e
+    (let* ((base (if bwd 14 11))
+           (m (ix xs base))
+           (d (ix xs (+ base 1)))
+           ((cap (tuple rt/Session d int bool)) (rt/capture! (swishstate-session st) driver nil))
+           (ns (with-session st (at cap 0)))
+           (bs (if bwd (lookup-slots (swishstate-session ns) xs 14) nil)))
+      (cond
+        ((not (= (at cap 2) 0)) (vec ns (at cap 1) (at cap 2)))
+        ((or (= d 0) (and (= m 0) (not bwd))) (vec ns (at cap 1) 0))
+        ((and bwd (= m 0)) (zero-grads! ns (at cap 1) bs 0))
+        ((and bwd (not (backward-outputs? bs 0))) (vec ns (at cap 1) 0))
+        (t
+         (let (((l (tuple SwishState d int)) (load! ns (at cap 1) (at cap 3))))
+           (cond
+             ((not (= (at l 2) 0)) l)
+             ((not bwd)
+              (launch-plans! (at l 0) (at l 1) (list (fwd-plan (swishstate-session (at l 0)) xs (swishstate-arch (at l 0))))))
+             (t
+              (let* ((ps (ptrs bs))
+                     (internal (or (and (> (ix ps 10) 0) (= (ix ps 12) 0)) (and (> (ix ps 11) 0) (= (ix ps 13) 0))))
+                     ((sr (tuple SwishState d int)) (if internal (scratch! (at l 0) (at l 1) (* d (tiles-for m (ix xs 18))) (at cap 3)) l)))
+                (if (not (= (at sr 2) 0)) sr
+                  (let ((ready (if (and internal (at cap 3)) (pin-scratch (at sr 0)) (at sr 0))))
+                    (launch-plans! ready (at sr 1) (bwd-plans ready xs))))))))))))
+
+  ;; The two partial buffers alone do not request computation.
+  (def- backward-outputs? ((bs (list any)) (i int)) -> bool
+    (and (< i 12) (or (and (>= i 6) (not (null (car bs)))) (backward-outputs? (cdr bs) (+ i 1)))))
+
+  ;; Zero fills also pass through central sticky error classification.
+  (def (zero-grads! d !e :where (rt/CudaDriver d !e)) ((st SwishState) (driver d) (bs (list any)) (i int)) -> (tuple SwishState d int) !e
+    (cond
+      ((null bs) (vec st driver 0))
+      ((and (or (= i 10) (= i 11)) (not (null (car bs))))
+       (let (((r (tuple rt/Session d int any)) (rt/invoke! (swishstate-session st) driver 'zero
+         (list (rt/buffer-addr (car bs)) (rt/buffer-bytes (car bs)) (rt/session-stream (swishstate-session st))))))
+         (if (not (= (at r 2) 0)) (vec (with-session st (at r 0)) (at r 1) (at r 2))
+           (zero-grads! (with-session st (at r 0)) (at r 1) (cdr bs) (+ i 1)))))
+      (t (zero-grads! st driver (cdr bs) (+ i 1)))))
+
+  ;; Static forward verb, with no stored effectful dispatch closure.
+  (def (forward! d !e :where (rt/CudaDriver d !e))
+      ((st SwishState) (driver d) (owner int) (wire any)) -> (tuple SwishState d int) !e
+    (run! st driver owner wire nil))
+
+  ;; Static backward verb; all scratch validation precedes the dx launch.
+  (def (backward! d !e :where (rt/CudaDriver d !e))
+      ((st SwishState) (driver d) (owner int) (wire any)) -> (tuple SwishState d int) !e
+    (run! st driver owner wire t))
+
+  ;; Explicit teardown bypasses argument parsing but cannot bypass poison or live capture.
+  (def (close! d !e :where (rt/CudaDriver d !e))
+      ((st SwishState) (driver d)) -> (tuple SwishState d int) !e
+    (let* ((s (swishstate-session st))
+           ((r (tuple rt/Session d int)) (rt/teardown! s driver))
+           (next (at r 0)))
+      ;; The registry retains survivors for a close retry, but released objects cannot be cached.
+      (vec (if (or (= (at r 2) 0) (not (equal (rt/session-owned s) (rt/session-owned next)))
+                    (not (equal (rt/session-modules s) (rt/session-modules next))))
+             (initial-state next (swishstate-arch st)) (with-session st next))
+           (at r 1) (at r 2))))
+
+  ;; Run the CPU reference against the same descriptors and slots. The result maps written
+  ;; handles to replacement bytes; absent outputs and static row scales are left untouched.
+  (def reference ((s rt/Session) (wire any) (bwd bool)) -> (tuple int (map int str))
+    (if (or (not (stringp wire)) (not (= (len wire) (if bwd 144 120)))) (vec 1004 (map))
+      (let ((xs (decode-desc wire bwd)))
+        (if (or (not (= (descriptor-code xs bwd) 0)) (not (= (slots-code s xs bwd) 0))) (vec 1004 (map))
+          (let* ((base (if bwd 14 11)) (bs (lookup-slots s xs base)) (m (ix xs base)) (d (ix xs (+ base 1)))
+                 (scale (f32-bits->f64 (ix xs (+ base (if bwd 2 3)))))
+                 (mode (ix xs (+ base (if bwd 3 4)))))
+            (cond ((= d 0) (vec 0 (map)))
+                  ((= m 0) (vec 0 (if bwd (write-grads bs nil nil d (map)) (map))))
+                  ((not (host-inputs? bs (if bwd '(0 1 2 3 4 5 9) '(0 1 2 3 10)))) (vec 1004 (map)))
+                  (t (vec 0 (reference-rows bs bwd m d mode scale (if bwd 0.0 (f32-bits->f64 (ix xs 13))))))))))))
+
+  ;; CPU references may use opaque output slots, but every slot read needs host bytes.
+  (def- host-inputs? ((bs (list any)) (indices (list i64))) -> bool
+    (if (null indices) t
+      (let ((b (nth (car indices) bs)))
+        (and (or (null b) (>= (len (rt/buffer-data b)) (* (rt/buffer-count b) (rt/dtype-bytes (rt/buffer-dtype b)))))
+             (host-inputs? bs (cdr indices))))))
+
+  ;; Load rounded f32 input from optional F32/BF16 slots; nil means use the row primitive default.
+  (def- cpu-load ((b any) (start int) (count int) (acc (list f64))) -> (list f64)
+    (if (or (null b) (= count 0)) (reverse acc)
+      (cpu-load b (+ start 1) (- count 1) (cons (num/load-value b start) acc))))
+
+  ;; Scan unsigned f32 magnitudes exactly, including NaNs and infinities.
+  (def- amax-bits ((xs (list f64)) (v int)) -> int
+    (if (null xs) v (amax-bits (cdr xs) (max v (mod (f64->f32-bits (car xs)) 2147483648)))))
+
+  ;; Pack a row with native FP8 f32 multiplication or the output slot's dtype.
+  (def- cpu-pack ((xs (list f64)) (dt int) (fp8 bool) (e5 bool) (qinv f64) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out)
+      (cpu-pack (cdr xs) dt fp8 e5 qinv (strbuf-push-str! out
+        (if fp8 (rt/wire-int (num/fp8-encode (num/f32 (f64* (car xs) qinv)) e5) 1)
+          (num/store-value (car xs) dt))))))
+
+  ;; Accumulate one written row in reverse; join it only once when the output is complete.
+  (def- put-row ((rows (map int (list str))) (b any) (bytes str)) -> (map int (list str))
+    (let ((h (rt/buffer-handle b))) (put rows h (cons bytes (get-or rows h nil)))))
+
+  ;; Append exactly the output slots requested by this row, including dynamic-only scale.
+  (def- cpu-write-row ((rows (map int (list str))) (bs (list any)) (bwd bool) (values (list f64))
+                       (scale f64) (amax int)) -> (map int (list str))
+    (let* ((plain (nth (if bwd 6 5) bs)) (fp8 (nth (if bwd 7 6) bs)) (rsc (nth (if bwd 8 9) bs))
+           (dyn (not (f64> scale 0.0))) (row-sc (if dyn (num/row-scale (f32-bits->f64 amax) bwd) 0.0))
+           (qinv (if dyn (num/f32 (f64/ 1.0 row-sc)) scale))
+           (a (if (null plain) rows (put-row rows plain (cpu-pack values (rt/buffer-dtype plain) nil nil 0.0 (strbuf-new 64)))))
+           (b (if (null fp8) a (put-row a fp8 (cpu-pack values 9 t bwd qinv (strbuf-new 64))))))
+      (if (and dyn (not (null rsc))) (put-row b rsc (num/f32-wire row-sc)) b)))
+
+  ;; Double accumulation of per-row parameter gradients, in native row order.
+  (def- add-grads ((xs (list f64)) (acc (list f64)) (out (list f64))) -> (list f64)
+    (if (null xs) (reverse out)
+      (add-grads (cdr xs) (cdr acc) (cons (f64+ (if (null acc) 0.0 (car acc)) (car xs)) out))))
+
+  ;; Null sums represent the M=0 path, which zeroes the entire gradient slot.
+  (def- grad-bytes ((xs (list f64)) (n int) (dt int) (out !strbuf)) -> str
+    (if (= n 0) (strbuf-to-str out)
+      (grad-bytes (cdr xs) (- n 1) dt (strbuf-push-str! out
+        (num/store-value (if (null xs) 0.0 (num/f32 (car xs))) dt)))))
+
+  ;; Put dgamma and dbeta in their requested F32/BF16 output slots.
+  (def- write-grads ((bs (list any)) (dg (list f64)) (db (list f64)) (d int) (out (map int str))) -> (map int str)
+    (let* ((g (nth 10 bs)) (b (nth 11 bs))
+           (a (if (null g) out (put out (rt/buffer-handle g) (grad-bytes dg d (rt/buffer-dtype g) (strbuf-new 64))))))
+      (if (null b) a (put a (rt/buffer-handle b) (grad-bytes db d (rt/buffer-dtype b) (strbuf-new 64))))))
+
+  ;; Assemble completed row buffers in order with one linear join per written slot.
+  (def- finish-rows ((ks (list int)) (rows (map int (list str))) (out (map int str))) -> (map int str)
+    (if (null ks) out
+      (finish-rows (cdr ks) rows (put out (car ks) (string-join (reverse (get-or rows (car ks) nil)) "")))))
+
+  ;; Preserve the native unsigned max merge and only materialize requested output buffers.
+  (def- reference-rows ((bs (list any)) (bwd bool) (m int) (d int) (mode int) (scale f64) (eps f64)) -> (map int str)
+    (let* ((g (cpu-load (nth 2 bs) 0 d nil)) (b (cpu-load (nth 3 bs) 0 d nil))
+           (r (cpu-rows bs bwd m d mode scale eps g b 0 (map) 0 nil nil))
+           (rows (at r 0)) (amax (nth (if bwd 9 10) bs)) (out (finish-rows (map-keys rows) rows (map)))
+           (end (if (null amax) out (put out (rt/buffer-handle amax)
+                    (rt/wire-int (max (at r 1) (rt/read-int (rt/buffer-data amax) 0 4)) 4)))))
+      (if bwd (write-grads bs (at r 2) (at r 3) d end) end)))
+
+  ;; Forward CPU also writes residual, mean and reciprocal standard deviation when requested.
+  (def- forward-extra ((bs (list any)) (r any) (rows (map int (list str)))) -> (map int (list str))
+    (let* ((res (nth 4 bs)) (mean (nth 7 bs)) (rs (nth 8 bs))
+           (a (if (null res) rows (put-row rows res (cpu-pack (at r 3) (rt/buffer-dtype res) nil nil 0.0 (strbuf-new 64)))))
+           (b (if (null mean) a (put-row a mean (num/f32-wire (at r 1))))))
+      (if (null rs) b (put-row b rs (num/f32-wire (at r 2))))))
+
+  ;; Traverse each row once, preserving f32 assignment and double reduction boundaries.
+  (def- cpu-rows ((bs (list any)) (bwd bool) (m int) (d int) (mode int) (scale f64) (eps f64)
+                  (g (list f64)) (b (list f64)) (i int) (rows (map int (list str))) (amax int)
+                  (dg (list f64)) (db (list f64))) -> any
+    (if (= i m) (vec rows amax dg db)
+      (let* ((x (cpu-load (car bs) (* i d) d nil)) (y (cpu-load (nth 1 bs) (* i d) d nil))
+             (r (if bwd (num/swish-backward x y g b (if (>= mode 2) 0.0 (num/load-value (nth 4 bs) i))
+                          (num/load-value (nth 5 bs) i) mode)
+                    (num/swish-row x y g b eps mode)))
+             (row-amax (amax-bits (at r 0) 0))
+             (next (cpu-write-row (if bwd rows (forward-extra bs r rows)) bs bwd (at r 0) scale row-amax)))
+        (cpu-rows bs bwd m d mode scale eps g b (+ i 1) next (max amax row-amax)
+          (if (and bwd (not (null (nth 10 bs)))) (add-grads (at r 1) dg nil) nil)
+          (if (and bwd (not (null (nth 11 bs)))) (add-grads (at r 2) db nil) nil))))))

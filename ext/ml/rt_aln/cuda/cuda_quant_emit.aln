@@ -1,0 +1,125 @@
+;;; GIR extension for groupwise INT8/INT4/NF4/OFP8; no raw assembly or native source.
+(module cuda_quant_emit
+  (import ptx_emit_cabi :as cg)
+  (import emit_quant_util :as qu)
+  (import cuda_numeric :as num)
+  (export emit-group-ptx)
+
+  ;; Typed GIR register expression shorthand, kept local to this emitter.
+  (def- v ((dt sym) (name str)) -> any (cg/c-var dt name))
+
+  ;; Typed GIR literal expression shorthand.
+  (def- lit ((dt sym) (n any)) -> any (cg/c-lit dt n))
+
+  ;; Canonical NF4 codebook emitted as typed selects, not a binary payload.
+  (def- nf4 ((q any) (i i64)) -> any
+    (if (fx= i 15) (lit 'f32 1.0)
+      (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 q (lit 'u32 i))
+        (lit 'f32 (num/nf4-value i)) (nf4 q (fx+ i 1)))))
+
+  ;; Exact FP8 widening via integer exponent/mantissa construction; subnormals use exact f32 multiply.
+  (def- fp8 ((q any) (e5 bool)) -> any
+    (let* ((base (if e5 4 8)) (mant (if e5 2 3))
+           (mag (cg/c-binop 'u32 'bit-and q (lit 'u32 127)))
+           (e (cg/c-binop 'u32 'shr mag (lit 'u32 mant)))
+           (m (cg/c-binop 'u32 'bit-and mag (lit 'u32 (fx- base 1))))
+           (sign (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and q (lit 'u32 128)) (lit 'u32 24)))
+           (normal (cg/c-binop 'u32 'bit-or sign
+             (cg/c-binop 'u32 'bit-or
+               (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'add e (lit 'u32 (if e5 112 120))) (lit 'u32 23))
+               (cg/c-binop 'u32 'shl m (lit 'u32 (if e5 21 20))))))
+           (sub (cg/c-binop 'f32 'mul (cg/c-cast 'f32 'u32 m)
+             (lit 'f32 (if e5 0.0000152587890625 0.001953125))))
+           (sub-s (cg/c-binop 'f32 'mul sub
+             (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 sign (lit 'u32 0)) (lit 'f32 1.0) (lit 'f32 -1.0))))
+           (special (if e5 (cg/c-cmp 'eq 'u32 e (lit 'u32 31)) (cg/c-cmp 'eq 'u32 mag (lit 'u32 127))))
+           (special-bits (cg/c-binop 'u32 'bit-or sign
+             (cg/c-select 'u32 (if e5 (cg/c-cmp 'eq 'u32 m (lit 'u32 0)) (lit 'bool nil))
+               (lit 'u32 2139095040) (lit 'u32 2143289344)))))
+      (cg/c-select 'f32 special (cg/c-bitcast 'f32 'u32 special-bits)
+        (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 e (lit 'u32 0)) sub-s (cg/c-bitcast 'f32 'u32 normal)))))
+
+  ;; Native-compatible f64 epilogue with round-to-odd before narrowing half outputs.
+  (def- store ((value any) (addr any) (dt any)) -> any
+    (cg/c-if (cg/c-cmp 'eq 'u32 dt (lit 'u32 0))
+      (list (cg/c-st 'global 'f32 addr (cg/c-cast 'f32 'f64 value)))
+      (list
+        (cg/c-let "sf" 'f32 (cg/c-cvt-round 'rz 'f32 'f64 value))
+        (cg/c-let "su" 'u32 (cg/c-bitcast 'u32 'f32 (v 'f32 "sf")))
+        (cg/c-if (cg/c-binop 'bool 'bit-and
+          (cg/c-cmp 'ne 'f64 (cg/c-cast 'f64 'f32 (v 'f32 "sf")) value)
+          (cg/c-cmp 'lt 'u32 (cg/c-binop 'u32 'bit-and (v 'u32 "su") (lit 'u32 2139095040)) (lit 'u32 2139095040)))
+          (list (cg/c-set "su" 'u32 (cg/c-binop 'u32 'bit-or (v 'u32 "su") (lit 'u32 1)))) nil)
+        (cg/c-set "sf" 'f32 (cg/c-bitcast 'f32 'u32 (v 'u32 "su")))
+        (cg/c-st 'global 'u16 addr
+          (cg/c-select 'u16 (cg/c-cmp 'eq 'u32 dt (lit 'u32 7))
+            (cg/c-f32-to-f16 (v 'f32 "sf")) (cg/c-f32-to-bf16 (v 'f32 "sf")))))))
+
+  ;; Full-width activation indexing does not narrow the row*K product to u32.
+  (def- load-act ((base any) (index any) (dt any)) -> any
+    (cg/c-if (cg/c-cmp 'eq 'u32 dt (lit 'u32 0))
+      (list (cg/c-set "af" 'f32 (cg/c-ld 'f32 'global
+        (cg/c-ptr-add base (cg/c-binop 'u64 'shl index (lit 'u32 2))))))
+      (list (cg/c-let "ah" 'u16 (cg/c-ld 'u16 'global
+        (cg/c-ptr-add base (cg/c-binop 'u64 'shl index (lit 'u32 1)))))
+        (cg/c-set "af" 'f32 (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 dt (lit 'u32 7))
+          (cg/c-f16-to-f32 (v 'u16 "ah")) (cg/c-bf16-to-f32 (v 'u16 "ah")))))))
+
+  ;; One thread computes one output, with a tail-safe packed nibble and group-index contract.
+  (def- kernel () -> cg/CabiKernel
+    (let* ((a (v 'u64 "a")) (w (v 'u64 "w")) (s (v 'u64 "s")) (z (v 'u64 "z"))
+           (bias (v 'u64 "bias")) (out (v 'u64 "out"))
+           (m (v 'u32 "m")) (n (v 'u32 "n")) (k (v 'u32 "k"))
+           (group (v 'u32 "group")) (fmt (v 'u32 "fmt")) (adt (v 'u32 "adt")) (odt (v 'u32 "odt"))
+           (row (v 'u32 "row")) (col (v 'u32 "col")) (j (v 'u32 "j"))
+           (wi (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 col k) (cg/c-cast 'u64 'u32 j)))
+           (packed (cg/c-binop 'bool 'bit-or (cg/c-cmp 'eq 'u32 fmt (lit 'u32 1)) (cg/c-cmp 'eq 'u32 fmt (lit 'u32 2))))
+           (q (v 'u32 "q")) (qf (v 'f32 "qf")) (sc (v 'f32 "sc")) (zp (v 'f32 "zp"))
+           (acc (v 'f64 "acc"))
+           (index (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 row n) (cg/c-cast 'u64 'u32 col))))
+      (cg/make-cabikernel "qm_groupwise"
+        (append (list (cg/cparam-ptr "a") (cg/cparam-ptr "w") (cg/cparam-ptr "s") (cg/cparam-ptr "z")
+                      (cg/cparam-ptr "bias") (cg/cparam-ptr "out"))
+                (list (cg/cparam-scalar "m" 'u32) (cg/cparam-scalar "n" 'u32) (cg/cparam-scalar "k" 'u32)
+                      (cg/cparam-scalar "group" 'u32) (cg/cparam-scalar "fmt" 'u32)
+                      (cg/cparam-scalar "adt" 'u32) (cg/cparam-scalar "odt" 'u32))) nil nil nil
+        (list
+          (cg/c-let "col" 'u32 (cg/c-mad 'u32 (cg/c-coord 'bid-x) (lit 'u32 16) (cg/c-coord 'tid-x)))
+          (cg/c-let "row" 'u32 (cg/c-mad 'u32 (cg/c-coord 'bid-y) (lit 'u32 16) (cg/c-coord 'tid-y)))
+          (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'ge 'u32 row m) (cg/c-cmp 'ge 'u32 col n)) (list (cg/c-return)) nil)
+          (cg/c-let "acc" 'f64 (lit 'f64 0.0)) (cg/c-let "af" 'f32 (lit 'f32 0.0))
+          (cg/c-let "qf" 'f32 (lit 'f32 0.0)) (cg/c-let "zp" 'f32 (lit 'f32 0.0))
+          (cg/c-for "j" 'u32 (lit 'u32 0) k (lit 'u32 1)
+            (list
+              (load-act a (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 row k) (cg/c-cast 'u64 'u32 j)) adt)
+              (cg/c-let "q" 'u32 (cg/c-ld 'u8 'global (cg/c-ptr-add w
+                (cg/c-select 'u64 packed (cg/c-binop 'u64 'shr wi (lit 'u32 1)) wi))))
+              (cg/c-if packed
+                (list (cg/c-set "q" 'u32 (cg/c-binop 'u32 'bit-and
+                  (cg/c-binop 'u32 'shr q (cg/c-cast 'u32 'u64
+                    (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'bit-and wi (lit 'u64 1)) (lit 'u32 2)))) (lit 'u32 15)))) nil)
+              (cg/c-set "qf" 'f32 (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 fmt (lit 'u32 0))
+                (cg/c-cast 'f32 'i32 (cg/c-binop 'i32 'shr (cg/c-binop 'i32 'shl (cg/c-cast 'i32 'u32 q) (lit 'u32 24)) (lit 'u32 24)))
+                (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 fmt (lit 'u32 1)) (cg/c-cast 'f32 'u32 q)
+                  (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 fmt (lit 'u32 2)) (nf4 q 0)
+                    (cg/c-select 'f32 (cg/c-cmp 'eq 'u32 fmt (lit 'u32 3)) (fp8 q nil) (fp8 q t))))))
+              (cg/c-let "gi" 'u32 (cg/c-binop 'u32 'add
+                (cg/c-binop 'u32 'mul col (cg/c-binop 'u32 'div k group)) (cg/c-binop 'u32 'div j group)))
+              (cg/c-let "sc" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add s (cg/c-idx-u64 (v 'u32 "gi") 4))))
+              (cg/c-if (cg/c-cmp 'ne 'u64 z (lit 'u64 0))
+                (list (cg/c-set "zp" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add z (cg/c-idx-u64 (v 'u32 "gi") 4))))) nil)
+              (cg/c-set "acc" 'f64 (cg/c-fma 'f64 (cg/c-cast 'f64 'f32 (v 'f32 "af"))
+                (cg/c-binop 'f64 'mul (cg/c-binop 'f64 'sub (cg/c-cast 'f64 'f32 qf) (cg/c-cast 'f64 'f32 zp))
+                  (cg/c-cast 'f64 'f32 sc)) acc))))
+          (cg/c-if (cg/c-cmp 'ne 'u64 bias (lit 'u64 0))
+            (list (cg/c-set "acc" 'f64 (cg/c-binop 'f64 'add acc
+              (cg/c-cast 'f64 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add bias (cg/c-idx-u64 col 4))))))) nil)
+          (store acc (cg/c-ptr-add out (cg/c-binop 'u64 'mul index
+            (cg/c-select 'u64 (cg/c-cmp 'eq 'u32 odt (lit 'u32 0)) (lit 'u64 4) (lit 'u64 2)))) odt)))))
+
+  ;; Compile and verify the new typed GIR kernel through the existing C-ABI emitter.
+  (def emit-group-ptx () -> str
+    (let ((r (cg/emit-cabi-module 'sm_80 (list (kernel)))))
+      (if (eq (car r) 'err) (error (str (cdr r)))
+        (let ((v (cg/verify-cabi-ptx (cdr r))))
+          (if (eq (car v) 'err) (error (str (cdr v))) (cdr r)))))))
