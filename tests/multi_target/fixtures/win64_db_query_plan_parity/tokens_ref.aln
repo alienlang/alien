@@ -1,0 +1,99 @@
+;;; Reference vectors for tokens.aln. A tokenizer of regular expressions in Python gave the tokens, and SQLite 3.36 refused the wrong
+;;; texts with these messages. A token is its kind, text, first and last offset, and number. Kinds: 1 name, 2 quoted name, 3 integer,
+;;; 4 real, 5 string, 6 operator, 7 parameter, 8 end. Never paste output of store.sql_lex here.
+(module tokens_ref
+  (export texts script script-parts plain-script plain-parts refused-texts reserved free-words)
+  ;; Name, SQL text and all tokens.
+  (def texts () -> (list (tuple str str (list str)))
+    (list
+      (vec "operators" "a,(b.c)+7-d*e/f%g||h=i==j<>k!=l<m<=n>o>=p&q|r<<s>>t~u;v"
+        (list "1 a 0-1 0" "6 , 1-2 1" "6 ( 2-3 4" "1 b 3-4 0" "6 . 4-5 5" "1 c 5-6 0" "6 ) 6-7 2" "6 + 7-8 10" "3  8-9 7"
+          "6 - 9-10 11" "1 d 10-11 0" "6 * 11-12 12" "1 e 12-13 0" "6 / 13-14 13" "1 f 14-15 0" "6 % 15-16 14" "1 g 16-17 0"
+          "6 || 17-19 15" "1 h 19-20 0" "6 = 20-21 16" "1 i 21-22 0" "6 == 22-24 17" "1 j 24-25 0" "6 <> 25-27 18"
+          "1 k 27-28 0" "6 != 28-30 19" "1 l 30-31 0" "6 < 31-32 20" "1 m 32-33 0" "6 <= 33-35 21" "1 n 35-36 0" "6 > 36-37 22"
+          "1 o 37-38 0" "6 >= 38-40 23" "1 p 40-41 0" "6 & 41-42 24" "1 q 42-43 0" "6 | 43-44 25" "1 r 44-45 0" "6 << 45-47 26"
+          "1 s 47-48 0" "6 >> 48-50 27" "1 t 50-51 0" "6 ~ 51-52 28" "1 u 52-53 0" "6 ; 53-54 3" "1 v 54-55 0" "8  55-55 0"))
+      (vec "keywords" "X Or aNd NOT is ISNULL notnull In like BETWEEN collate null True FALSE ore ands"
+        (list "1 x 0-1 0" "1 or 2-4 30" "1 and 5-8 31" "1 not 9-12 32" "1 is 13-15 33" "1 isnull 16-22 34" "1 notnull 23-30 35"
+          "1 in 31-33 36" "1 like 34-38 37" "1 between 39-46 38" "1 collate 47-54 39" "1 null 55-59 40" "1 true 60-64 41"
+          "1 false 65-70 42" "1 ore 71-74 0" "1 ands 75-79 0" "8  79-79 0"))
+      (vec "identifiers" (cat "Total_1$x abcdefg abcdefgh Abcdefghi abcdefghijklmnopQ_9 _x a" (bytes-byte 195) (bytes-byte 169) "b" (bytes-byte 195) (bytes-byte 137) "Cdefghijk pizzazz_zone x0y0z0a0b0c0 q_Zz$9")
+        (list "1 total_1$x 0-9 0" "1 abcdefg 10-17 0" "1 abcdefgh 18-26 0" "1 abcdefghi 27-36 0"
+          "1 abcdefghijklmnopq_9 37-56 0" "1 _x 57-59 0" "1 a\\c3\\a9b\\c3\\89cdefghijk 60-75 0" "1 pizzazz_zone 76-88 0"
+          "1 x0y0z0a0b0c0 89-101 0" "1 q_zz$9 102-108 0" "8  108-108 0"))
+      (vec "quoted" "\"Q\"\"uote\" `t``ick` [odd \"name] \"And\" 'it''s ''' 'Plain; -- no comment' \"x y\""
+        (list "2 Q\"uote 0-9 0" "2 t`ick 10-18 0" "2 odd \"name 19-30 0" "2 And 31-36 0" "5 it's ' 37-47 0"
+          "5 Plain; -- no comment 48-70 0" "2 x y 71-76 0" "8  76-76 0"))
+      (vec "integers" (cat "8 007,42;9)3" (bytes-byte 10) "5" (bytes-byte 13) "6 123456789012345 1234567890123456,000000000000012 0000000000000012 31+4")
+        (list "3  0-1 8" "3  2-5 7" "6 , 5-6 1" "3  6-8 42" "6 ; 8-9 3" "3  9-10 9" "6 ) 10-11 2" "3  11-12 3" "3  13-14 5"
+          "3  15-16 6" "3  17-32 123456789012345" "3 1234567890123456 33-49 -1" "6 , 49-50 1" "3  50-65 12"
+          "3 0000000000000012 66-82 -1" "3  83-85 31" "6 + 85-86 10" "3  86-87 4" "8  87-87 0"))
+      (vec "reals" "1.5 .25 3. 6e2 6E-7 1.e+3 .5E9 12.25/2 7.5e02-1"
+        (list "4 1.5 0-3 -1" "4 .25 4-7 -1" "4 3. 8-10 -1" "4 6e2 11-14 -1" "4 6E-7 15-19 -1" "4 1.e+3 20-25 -1"
+          "4 .5E9 26-30 -1" "4 12.25 31-36 -1" "6 / 36-37 13" "3  37-38 2" "4 7.5e02 39-45 -1" "6 - 45-46 11" "3  46-47 1"
+          "8  47-47 0"))
+      (vec "parameters" "? ?7 ?,?3 $12 ? ?0012 ?32765 ?"
+        (list "7 ? 0-1 1" "7 ?7 2-4 7" "7 ? 5-6 8" "6 , 6-7 1" "7 ?3 7-9 3" "7 $12 10-13 12" "7 ? 14-15 13" "7 ?0012 16-21 12"
+          "7 ?32765 22-28 32765" "7 ? 29-30 32766" "8  30-30 0"))
+      (vec "comments" (cat "a--b c" (bytes-byte 10) " d/*e*/f/**/g/ *h--i" (bytes-byte 10) "/***/j-- k")
+        (list "1 a 0-1 0" "1 d 8-9 0" "1 f 14-15 0" "1 g 19-20 0" "6 / 20-21 13" "6 * 22-23 12" "1 h 23-24 0" "1 j 33-34 0"
+          "8  38-38 0"))
+      (vec "unclosed-comment" "p /* q */ r /* s"
+        (list "1 p 0-1 0" "1 r 10-11 0" "8  16-16 0"))
+      (vec "spaces" (cat (bytes-byte 9) " a" (bytes-byte 11) (bytes-byte 12) "b" (bytes-byte 13) (bytes-byte 10) "c " (bytes-byte 10) "  d   e" (bytes-byte 9))
+        (list "1 a 2-3 0" "1 b 5-6 0" "1 c 8-9 0" "1 d 13-14 0" "1 e 17-18 0" "8  19-19 0"))))
+  ;; Several statements for lex-stmt, which starts with parameter 5 as the largest number.
+  (def script () -> str (cat "; ;Select ?,?4 ; update t set x=? where y=?2;;  -- rest" (bytes-byte 10) " ; insert into v values (?) "))
+  ;; For each call: where it starts and where the next one does, the largest parameter number after it, and its tokens.
+  (def script-parts () -> (list (tuple i64 i64 i64 (list str)))
+    (list
+      (vec 0 16 6
+        (list "1 select 3-9 0" "7 ? 10-11 6" "6 , 11-12 1" "7 ?4 12-14 4" "6 ; 15-16 3" "8  16-16 0"))
+      (vec 16 45 7
+        (list "1 update 17-23 0" "1 t 24-25 0" "1 set 26-29 0" "1 x 30-31 0" "6 = 31-32 16" "7 ? 32-33 7" "1 where 34-39 0"
+          "1 y 40-41 0" "6 = 41-42 16" "7 ?2 42-44 2" "6 ; 44-45 3" "8  45-45 0"))
+      (vec 45 84 8
+        (list "1 insert 59-65 0" "1 into 66-70 0" "1 v 71-72 0" "1 values 73-79 0" "6 ( 80-81 4" "7 ? 81-82 8" "6 ) 82-83 2"
+          "8  84-84 0"))
+      (vec 84 84 8
+        (list "8  84-84 0"))))
+  ;; A statement without a parameter before one with a parameter.
+  (def plain-script () -> str "select 1;select ?")
+  ;; The same fields for it when `most` is the largest number before the script.
+  (def plain-parts ((most i64)) -> (list (tuple i64 i64 i64 (list str)))
+    (list
+      (vec 0 9 most
+        (list "1 select 0-6 0" "3  7-8 1" "6 ; 8-9 3" "8  9-9 0"))
+      (vec 9 17 (fx+ most 1)
+        (list "1 select 9-15 0" (cat "7 ? 16-17 " (str (fx+ most 1))) "8  17-17 0"))))
+  ;; Texts with one wrong token, each with the message of SQLite.
+  (def refused-texts () -> (list (pair str str))
+    (list
+      (cons "12abc" "sql: unrecognized token: \"12abc\"") (cons "1e+" "sql: unrecognized token: \"1e\"")
+      (cons "1e+ 2" "sql: unrecognized token: \"1e\"") (cons ".5x" "sql: unrecognized token: \".5x\"")
+      (cons "3e5e" "sql: unrecognized token: \"3e5e\"") (cons "1$" "sql: unrecognized token: \"1$\"")
+      (cons "'open" "sql: unrecognized token: \"'open\"") (cons "'a''" "sql: unrecognized token: \"'a''\"")
+      (cons "\"open" "sql: unrecognized token: \"\"open\"") (cons "[open" "sql: unrecognized token: \"[open\"")
+      (cons "`open" "sql: unrecognized token: \"`open\"") (cons "$" "sql: unrecognized token: \"$\"")
+      (cons "!" "sql: unrecognized token: \"!\"") (cons "1 ! 2" "sql: unrecognized token: \"!\"")
+      (cons "#" "sql: unrecognized token: \"#\"") (cons "@" "sql: unrecognized token: \"@\"")
+      (cons "^" "sql: unrecognized token: \"^\"") (cons "\\" "sql: unrecognized token: \"\\\"")
+      (cons "?0" "sql: variable number must be between ?1 and ?32766")
+      (cons "?32767" "sql: variable number must be between ?1 and ?32766")
+      (cons "?123456" "sql: variable number must be between ?1 and ?32766")))
+  ;; Every reserved word.
+  (def reserved () -> (list str)
+    (list
+      "all" "and" "as" "asc" "between" "by" "case" "cast" "check" "collate" "constraint" "create" "cross" "default" "delete"
+      "desc" "distinct" "drop" "else" "end" "escape" "except" "exists" "false" "foreign" "from" "full" "glob" "group" "having"
+      "in" "index" "inner" "insert" "intersect" "into" "is" "isnull" "join" "left" "like" "limit" "natural" "not" "notnull"
+      "null" "offset" "on" "or" "order" "outer" "primary" "references" "right" "select" "set" "table" "then" "true" "union"
+      "unique" "update" "using" "values" "when" "where" "with"))
+  ;; Words that look alike or are keywords that may be names.
+  (def free-words () -> (list str)
+    (list
+      "a" "al" "alll" "anc" "ad" "between_" "bz" "buy" "cased" "casts" "checks" "collation" "constraints" "creates" "crosses"
+      "defaults" "deleted" "dist" "distincts" "drops" "elsee" "ends" "exist" "falsy" "fromm" "globe" "grouped" "ina" "indexed"
+      "insect" "intersects" "isn" "joins" "lefty" "likes" "limits" "no" "nots" "nulls" "off" "ons" "orders" "primaryy"
+      "reference" "rights" "selects" "sets" "tables" "thens" "trues" "unions" "uniques" "updates" "used" "value" "whens"
+      "whereas" "without" "key" "replace")))

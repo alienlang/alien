@@ -1,0 +1,227 @@
+;;; Cost-based AQL planning: column statistics, selectivity, the chosen access path or join of each query, its cost and its rows.
+;;; The tables follow formulas that planner_ref.aln computes in Python too.
+(import db.aql :as aq)
+(import db.aql_opt :as opt)
+(import db.store :as st)
+(import db.types :as dbt)
+(import planner_ref :as ref)
+(import qp_show :as w)
+(import result :as res)
+(import str :as s)
+
+;; The value, or stop with the reason and the name of the step.
+(def- (must a) ((name str) (r (res/Result a dbt/DbErr))) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error (cat "wrong " name ": " (dbt/db-err-msg e))))))
+
+;; ---- Tables ----
+
+;; Integer as a value of a row.
+(def- int-val ((n i64)) -> dbt/DbVal (dbt/DbInt n))
+;; Text as a value of a row.
+(def- text-val ((x str)) -> dbt/DbVal (dbt/DbText x))
+
+;; Remainder of i*a by m, plus b.
+(def- mix ((i i64) (a i64) (m i64) (b i64)) -> i64 (fx+ (fxmod (fx* i a) m) b))
+
+;; Orders: region, key, quantity or NULL, and price in eighths or NULL. The key is not the first column, and `north` is frequent.
+(def- order-row ((i i64)) -> dbt/DbRow
+  (dbt/make-dbrow (fx+ i 5)
+    (vec (text-val (if (fx< (mix i 7 10 0) 4) "north" (nth (fxmod (fx/ i 2) 5) (list "south" "east" "rim" "west-2" "bay")))) (int-val (fx+ i 5))
+      (if (fx= (fxmod i 9) 4) (dbt/DbNull) (int-val (mix i 17 31 -9)))
+      (if (fx= (fxmod i 13) 6) (dbt/DbNull) (dbt/DbReal (f64/ (f64 (mix i 29 37 -12)) 8.0))))))
+
+;; Items with keys 100, 103 and so on; some orders do not exist.
+(def- item-row ((i i64)) -> dbt/DbRow
+  (let ((id (fx+ 100 (fx* 3 i)))) (dbt/make-dbrow id (vec (int-val id) (int-val (mix i 5 48 3)) (text-val (cat "s" (str (fxmod i 4))))))))
+
+;; Customers: `north` and `east` occur twice, and two regions have no order.
+(def- customer-row ((i i64)) -> dbt/DbRow
+  (dbt/make-dbrow (fx+ i 2)
+    (vec (int-val (fx+ i 2)) (text-val (nth i (list "north" "polar" "east" "south" "north" "west-2" "east" "ice"))) (int-val (mix (fx* i i) 13 50 -20)))))
+
+;; Payments with odd keys from 7 to 69, of which some are keys of orders.
+(def- payment-row ((i i64)) -> dbt/DbRow
+  (let ((id (fx+ 7 (fx* 2 i)))) (dbt/make-dbrow id (vec (int-val id) (int-val (mix (fx* i i) 3 23 -7))))))
+
+;; Row i of a table of two columns: a key from `first` on, and item i of xs.
+(def- link-row ((first i64) (xs (list i64))) -> (fn (i64) dbt/DbRow)
+  (lambda ((i i64)) -> dbt/DbRow (dbt/make-dbrow (fx+ first i) (vec (int-val (fx+ first i)) (int-val (nth i xs))))))
+
+;; Rows whose declared key column is not their key, and a column with only NULL.
+(def- shifted-row ((i i64)) -> dbt/DbRow
+  (dbt/make-dbrow (fx+ i 4) (vec (int-val (fx- 12 (fx* 2 i))) (text-val (cat "v" (str (fxmod i 3)))) (dbt/DbNull))))
+
+;; Rows of 33 keys. Label and count have one NULL and so 32 values: the most for 16 buckets of 2, while 33 values need buckets of 3.
+(def- size-row ((i i64)) -> dbt/DbRow
+  (let ((label (cat (if (fx< (mix i 7 33 0) 10) "L0" "L") (str (mix i 7 33 0)))))
+    (dbt/make-dbrow (fx+ i 70)
+      (vec (int-val (fx+ i 70)) (if (fx= i 11) (dbt/DbNull) (text-val label)) (dbt/DbReal (f64- (f64/ (f64 (mix i 10 33 0)) 4.0) 3.0))
+        (if (fx= i 20) (dbt/DbNull) (int-val (mix i 13 29 -14))) (int-val (mix i 8 31 2)) (int-val (fx+ (fx* 2 (fx/ i 3)) 1))))))
+
+;; Columns from `name type` words; all may be NULL.
+(def- columns ((words (list str))) -> (list dbt/ColDef)
+  (if (null words) nil (cons (dbt/make-coldef (car words) (string-to-symbol (car (cdr words))) t "") (columns (cdr (cdr words))))))
+
+;; Rows i to n-1 put into table tid.
+(def- filled ((snap st/DbSnap) (tid i64) (row (fn (i64) dbt/DbRow)) (i i64) (n i64)) -> st/DbSnap
+  (if (fx= i n) snap (filled (must "table row" (st/db-snap-put snap tid (funcall row i))) tid row (fx+ i 1) n)))
+
+;; Create table tid with key column `key` and n rows.
+(def- with-table ((snap st/DbSnap) (tid i64) (key str) (words (list str)) (idx (list dbt/IndexDef)) (n i64) (row (fn (i64) dbt/DbRow))) -> st/DbSnap
+  (filled (must "table" (st/db-create-table snap (dbt/make-tableschema tid (cat "t" (str tid)) 1 key (columns words) idx 'full))) tid row 0 n))
+
+;; All tables. Only orders have declared indexes: one for equality and an ordered one.
+(def- database () -> st/DbSnap
+  (let* ((s0 (st/db-empty-snap "query-plan-parity"))
+         (s1 (with-table s0 7 "oid" (list "region" "text" "oid" "int" "qty" "int" "price" "real")
+               (list (dbt/make-indexdef "by_region" "region" nil) (dbt/make-indexdef "by_qty" "qty" t)) 40 order-row))
+         (s2 (with-table s1 11 "iid" (list "iid" "int" "order_id" "int" "sku" "text") nil 25 item-row))
+         (s3 (with-table s2 13 "cid" (list "cid" "int" "region" "text" "credit" "int") nil 8 customer-row))
+         (s4 (with-table s3 17 "pid" (list "pid" "int" "amount" "int") nil 32 payment-row))
+         (s5 (with-table s4 19 "aid" (list "aid" "int" "b_ref" "int") nil 7 (link-row 3 (list 4 9 2 7 4 8 5))))
+         (s6 (with-table s5 23 "bid" (list "bid" "int" "c_ref" "int") nil 7 (link-row 2 (list 5 3 1 8 6 2 8))))
+         (s7 (with-table s6 29 "cid" (list "cid" "int" "b_ref" "int") nil 7 (link-row 1 (list 3 8 11 2 5 7 4))))
+         (s8 (with-table s7 37 "id" (list "id" "int" "tag" "text" "gap" "int") nil 6 shifted-row))
+         (s9 (with-table s8 43 "nid" (list "nid" "int" "n_ref" "int") nil 12 (link-row -2 (list 3 1 4 1 5 9 2 6 5 3 5 8)))))
+    (with-table s9 41 "key" (list "key" "int" "label" "text" "level" "real" "count" "int" "spread" "int" "step" "int") nil 33 size-row)))
+
+;; ---- Statistics and selectivity ----
+
+;; One value with a letter for its type; a real shows its bits.
+(def- value ((v dbt/DbVal)) -> str
+  (match v (dbt/DbNull "N") ((dbt/DbInt n) (cat "I" (str n))) ((dbt/DbReal x) (cat "R" (w/bits x))) ((dbt/DbText x) (cat "T" x))
+    ((dbt/DbBool b) (if b "B1" "B0")) ((dbt/DbBytes x) (cat "X" (s/bytes-to-hex x)))))
+
+;; Both ends and the rows of each bucket.
+(def- buckets ((bs (list opt/Bucket))) -> str
+  (if (null bs) ""
+    (let ((b (car bs))) (cat " " (value (opt/bucket-low b)) ".." (value (opt/bucket-high b)) "*" (str (opt/bucket-rows b)) (buckets (cdr bs))))))
+
+;; Keys of a map in order.
+(def- (ids-of a) ((m (map i64 a))) -> (list i64) (s/sort-i64s (map-keys m)))
+
+;; Numbers separated by spaces.
+(def- numbers ((xs (list i64))) -> str (if (null xs) "" (cat (str (car xs)) (if (null (cdr xs)) "" " ") (numbers (cdr xs)))))
+
+;; Columns `is` of table tid.
+(def- column-stats ((tid i64) (m (map i64 opt/ColumnStats)) (is (list i64))) -> (list str)
+  (if (null is) nil
+    (let* ((i (car is)) (c (or (get m i) (error (cat "wrong statistics: no column " (str i))))))
+      (cons (cat (str tid) "." (str i) ": ndv " (str (opt/columnstats-ndv c)) " nulls " (str (opt/columnstats-nulls c)) " " (value (opt/columnstats-minimum c))
+                 ".." (value (opt/columnstats-maximum c)) (buckets (opt/columnstats-buckets c)))
+        (column-stats tid m (cdr is))))))
+
+;; The tables by number.
+(def- table-ids () -> (list i64) (list 7 11 13 17 19 23 29 37 41 43))
+
+;; Statistics of each table, from `analyze`: the number of its columns, and then every column that the map has.
+(def- stats-of ((ids (list i64)) (analyze (fn (i64) opt/AqlStats))) -> (list str)
+  (if (null ids) nil
+    (let* ((tid (car ids)) (a (funcall analyze tid)))
+      (append (cons (cat (str tid) ": " (str (opt/aqlstats-rows a)) " rows, " (str (len (opt/aqlstats-columns a))) " columns, key column " (str (opt/aqlstats-pk-column a)))
+                      (column-stats tid (opt/aqlstats-columns a) (ids-of (opt/aqlstats-columns a))))
+        (stats-of (cdr ids) analyze)))))
+
+;; Statistics of table tid in the catalog.
+(def- known ((c opt/Catalog) (tid i64)) -> opt/AqlStats (or (get (opt/catalog-stats c) tid) (error (cat "wrong catalog: no table " (str tid)))))
+
+;; Estimated share of the rows for each filter.
+(def- shares ((c opt/Catalog) (cs (list (tuple str i64 aq/AqlPred f64)))) -> str
+  (if (null cs) ""
+    (let ((x (car cs))) (cat (w/near (cat "selectivity." (at x 0)) (opt/aql-opt-selectivity (known c (at x 1)) (at x 2)) (at x 3)) (shares c (cdr cs))))))
+
+;; ---- Plans ----
+
+;; A plan with parents before children.
+(def- flat ((e opt/Explain)) -> (list opt/Explain) (cons e (flat-all (opt/explain-children e))))
+;; The same for each plan of a list, one after another.
+(def- flat-all ((es (list opt/Explain))) -> (list opt/Explain) (if (null es) nil (append (flat (car es)) (flat-all (cdr es)))))
+
+;; Node, index, rows and cost of node i and later.
+(def- check-nodes ((name str) (got (list opt/Explain)) (want (list (tuple str str f64 f64))) (i i64)) -> str
+  (if (or (null got) (null want)) (w/check (cat name ".nodes") (fx+ i (len got)) (fx+ i (len want)))
+    (let ((g (car got)) (x (car want)) (at-node (cat name "." (str i))))
+      (cat (w/check (cat at-node ".node") (cat (str (opt/explain-node g)) " " (opt/explain-index g)) (cat (at x 0) " " (at x 1)))
+           (w/near (cat at-node ".rows") (opt/explain-rows g) (at x 2)) (w/near (cat at-node ".cost") (opt/explain-cost g) (at x 3))
+           (check-nodes name (cdr got) (cdr want) (fx+ i 1))))))
+
+;; Values i and later of a row behind bars.
+(def- row-text ((row (vec dbt/DbVal)) (i i64)) -> str
+  (if (fx>= i (len row)) "" (cat (if (fx= i 0) "" "|") (value (at row i)) (row-text row (fx+ i 1)))))
+
+;; Result rows as sorted text, because a plan promises no order.
+(def- bag ((rows (list (vec dbt/DbVal))) (acc (list str))) -> (list str)
+  (if (null rows) (s/sort-strings acc) (bag (cdr rows) (cons (row-text (car rows) 0) acc))))
+
+;; Rows of a plan, or the error that stops it as the only item.
+(def- results ((p opt/Planned)) -> (list str) !try
+  (let ((r (xa-try (lambda () -> (list str) (bag (opt/aql-opt-execute p) nil))))) (if (eq (at r 0) 'ok) (at r 1) (list (cat "error: " (str (at r 1)))))))
+
+;; Plan, explain and run each query.
+(def- queries ((c opt/Catalog) (cs (list ref/Case))) -> str !try
+  (if (null cs) ""
+    (let* ((x (car cs)) (name (ref/case-name x)) (plan (must name (opt/aql-opt-plan c (ref/case-relations x) (ref/case-edges x) (ref/case-columns x)))))
+      (cat (check-nodes name (flat (opt/aql-explain plan)) (ref/case-explain x) 0) (w/same-list name (results plan) (ref/case-rows x) 0)
+           (queries c (cdr cs))))))
+
+;; ---- Refusals ----
+
+;; Every result row on one line, or the reason of a refusal.
+(def- outcome ((c opt/Catalog) (rs (list opt/Relation)) (es (list opt/JoinEdge)) (cols (list i64))) -> str !try
+  (w/guarded (lambda () -> str
+    (match (opt/aql-opt-plan c rs es cols) ((res/Ok p) (string-join (bag (opt/aql-opt-execute p) nil) " ")) ((res/Err e) (dbt/db-err-msg e))))))
+
+;; Payments (relation 0, two columns) joined with customers (relation 1, three columns) by one edge.
+(def- edge-outcome ((c opt/Catalog) (l i64) (lc i64) (r i64) (rc i64)) -> str !try
+  (outcome c (list (opt/make-relation 17 (aq/AqlTrue)) (opt/make-relation 13 (aq/AqlTrue))) (list (opt/make-joinedge l lc r rc)) (list 4 1)))
+
+;; Each query breaks one rule; its neighbor on the edge of the rule passes.
+(def- refused-plans ((c opt/Catalog) (snap st/DbSnap)) -> str !try
+  (let* ((orders (list (opt/make-relation 7 (aq/AqlGe 1 (dbt/DbInt 40))))) (graph "range: invalid join graph") (columns-bad "range: invalid projection")
+         (part (must "partial catalog" (opt/aql-opt-catalog snap (list 17 11)))))
+    (cat (w/check "refuse.projection-last" (outcome c orders nil (list 3 1))
+           "R13826050856027422720|I41 R13832806255468478464|I42 R4602678819172646912|I40 R4607745368753438720|I44 R4611967493404098560|I43")
+         (w/check "refuse.projection-behind-last" (outcome c orders nil (list 3 4)) columns-bad)
+         (w/check "refuse.projection-negative" (outcome c orders nil (list -1 3)) columns-bad)
+         (w/check "refuse.no-relation" (outcome c nil nil nil) graph)
+         (w/check "refuse.edge-good" (edge-outcome c 0 0 1 0) "I17|I-4 I5|I-7")
+         (w/check "refuse.edge-left-column-last" (edge-outcome c 0 1 1 0)
+           "I-12|I6 I-12|I6 I-20|I2 I-20|I2 I-20|I2 I-3|I5 I-3|I5 I-3|I5 I17|I9 I17|I9 I17|I9")
+         (w/check "refuse.edge-left-column-behind-last" (edge-outcome c 0 2 1 0) graph)
+         (w/check "refuse.edge-left-column-negative" (edge-outcome c 0 -1 1 0) graph)
+         (w/check "refuse.edge-right-column-last" (edge-outcome c 0 1 1 2) "I-3|I-3 I-3|I-3 I-3|I-3 I-7|I-7 I-7|I-7 I5|I5 I5|I5 I5|I5")
+         (w/check "refuse.edge-right-column-behind-last" (edge-outcome c 0 1 1 3) graph)
+         (w/check "refuse.edge-right-column-negative" (edge-outcome c 0 1 1 -1) graph)
+         (w/check "refuse.edge-same-relation" (edge-outcome c 1 0 1 2) graph)
+         (w/check "refuse.edge-left-behind-last" (edge-outcome c 2 1 1 0) graph)
+         (w/check "refuse.edge-right-behind-last" (edge-outcome c 0 1 2 0) graph)
+         (w/check "refuse.edge-left-negative" (edge-outcome c -1 1 1 0) graph)
+         (w/check "refuse.edge-right-negative" (edge-outcome c 0 1 -1 0) graph)
+         (w/check "refuse.table-not-analyzed" (outcome part orders nil nil) "not-found: table not analyzed"))))
+
+;; Error text, or how the new composite index serves a query for one price: node, index, cost and rows.
+(def- composite ((c opt/Catalog) (tid i64) (cols (list i64))) -> str !try
+  (w/guarded (lambda () -> str
+    (match (opt/aql-opt-add-composite c tid "pair" cols) ((res/Err e) (dbt/db-err-msg e))
+      ((res/Ok c2)
+       (let* ((p (must "composite query" (opt/aql-opt-plan c2 (list (opt/make-relation 7 (aq/AqlEq 3 (dbt/DbReal -1.5)))) nil (list 1 3)))) (e (opt/aql-explain p)))
+         (cat (str (opt/explain-node e)) " " (opt/explain-index e) " " (w/bits (opt/explain-cost e)) " " (string-join (bag (opt/aql-opt-execute p) nil) " "))))))))
+
+;; Wrong columns or table of a composite index, and a table that does not exist.
+(def- refused-catalogs ((c opt/Catalog) (snap st/DbSnap)) -> str !try
+  (let ((bad "range: invalid composite columns or table"))
+    (cat (w/check "refuse.composite-last-column" (composite c 7 (list 3 1))
+           "compositeseek pair 4622017805807826100 I42|R13832806255468478464 I5|R13832806255468478464")
+         (w/check "refuse.composite-column-behind-last" (composite c 7 (list 3 4)) bad)
+         (w/check "refuse.composite-column-negative" (composite c 7 (list -1 3)) bad) (w/check "refuse.composite-no-column" (composite c 7 nil) bad)
+         (w/check "refuse.composite-table" (composite c 31 (list 1 2)) bad)
+         (w/check "refuse.catalog-table" (match (opt/aql-opt-catalog snap (list 17 31)) ((res/Ok _) "analyzed") ((res/Err e) (dbt/db-err-msg e))) "not-found: table id not found: 31")
+         (w/check "refuse.analyze-table" (match (opt/aql-analyze snap 31) ((res/Ok _) "analyzed") ((res/Err e) (dbt/db-err-msg e))) "not-found: table id not found: 31"))))
+
+;; Print every group of checks, and the completion line after the last one. The catalog must hold the listed tables and no other.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (let* ((snap (database)) (plain (must "catalog" (opt/aql-opt-catalog snap (table-ids)))) (c (must "composite index" (opt/aql-opt-add-composite plain 7 "region_qty" (list 0 2)))))
+    (w/finish (cat (w/same-list "analyze" (stats-of (table-ids) (lambda ((tid i64)) -> opt/AqlStats (must "analyze" (opt/aql-analyze snap tid)))) (ref/table-stats) 0)
+                   (w/check "catalog.tables" (numbers (ids-of (opt/catalog-stats c))) "7 11 13 17 19 23 29 37 41 43")
+                   (w/same-list "catalog" (stats-of (table-ids) (lambda ((tid i64)) -> opt/AqlStats (known c tid))) (ref/table-stats) 0)
+                   (shares c (ref/selectivities)) (queries c (ref/single-cases)) (queries c (ref/join-cases)) (refused-plans c snap) (refused-catalogs c snap)))))
