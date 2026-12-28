@@ -402,220 +402,227 @@
   ;; 6. Streaming SafeHtmlBuilder (no HtmlNode tree, same escaping and allowlists)
   ;; ---------------------------------------------------------------------------
 
-  ;; Hard cap on the bytes of one SafeHtmlBuilder document (16 MiB). Every builder state satisfies
-  ;; total-bytes + reserved-close-bytes <= cap, so completing and closing the open elements never exceeds it.
+  ;; Hard cap on the bytes of one SafeHtmlBuilder document (16 MiB). In every builder state the emitted bytes plus the
+  ;; bytes reserved for the pending ">" and every open element's close tag fit the cap, so completing and closing the
+  ;; open elements never exceeds it.
   (def HTML-MAX-BUILDER-BYTES () -> i64 16777216)
 
-  ;; One segment of a compiled builder program (see html-sb-run): static markup derived from the allowlist tables,
-  ;; an operand to escape as text, or an attribute operation on a tag the program itself opened.
-  (data ProgSeg (SegLit (s str)) (SegText (h i64)) (SegAttr (op i64) (tag sym) (nm (? sym)) (x i64) (y i64)))
+  ;; One segment of a compiled builder program (see html-sb-run): static markup derived from the allowlist tables, an
+  ;; operand to escape after its static lead as text (kind 0), attribute value (1) or URL (2), or an attribute
+  ;; operation whose name or value needs checking against the tag the program itself opened.
+  (data ProgSeg (SegLit (s str)) (SegVal (lead str) (kind i64) (h i64)) (SegAttr (op i64) (tag sym) (nm (? sym)) (x i64) (y i64)))
 
   ;; Builder program compiled from a sealed start outside RCDATA, valid only for runs that never close an element
-  ;; they did not open: its segments, the tags it leaves open (innermost first), whether it ends pending, its depth
-  ;; gain and deepest relative level, reservation delta, sticky doc-root / form / interactive flags, open form and
-  ;; interactive counts it adds, its largest operand index, and whether its first operation is an attribute. state
-  ;; is 0 for a program seen once (compiled on its next run), 1 for a compiled plan and 2 for one that never caches;
-  ;; lit-bytes is the total size of its static segments.
-  (struct ProgPlan (prog str) (state i64) (lit-bytes i64) (segs (list ProgSeg)) (opened (list sym)) (pend bool)
-    (dd i64) (maxrel i64) (dres i64) (root bool) (form bool) (inter bool) (dform i64) (dinter i64) (maxh i64)
+  ;; they did not open: its segments, the tags it leaves open (innermost first), the state word it reaches from an
+  ;; all-zero start (see SafeHtmlBuilder; its room is minus the bytes it leaves reserved), its largest operand index, and
+  ;; whether its first operation is an attribute. state is 0 for a program seen once (compiled on its next run), 1 for a
+  ;; compiled plan and 2 for one that never caches; lit-bytes is the total size of its static segments.
+  (struct ProgPlan (prog str) (state i64) (lit-bytes i64) (segs (list ProgSeg)) (opened (list sym)) (w i64) (maxh i64)
     (attr-first bool))
 
-  ;; Builder metadata that changes only rarely (kept out of the per-operation builder record): byte cap, sticky
-  ;; byte-cap overflow flag, deepest nesting reached, doc root and live root flags, open <form> and <a>/<button>
-  ;; counts on the stack, sticky contains-form/contains-interactive flags, emitted aw-* script ids (newest first) and
-  ;; the document's compiled builder programs (most recent first, at most 16).
-  (struct ShbMeta (max-bytes i64) (overflowed bool) (max-depth i64) (has-doc-root bool) (form-depth i64)
-    (interactive-depth i64) (contains-form bool) (contains-interactive bool) (script-ids (list str))
-    (has-live-root bool) (plans (list ProgPlan)))
+  ;; Builder metadata that changes only rarely (kept out of the per-operation builder record): byte cap, skip state (-1
+  ;; once the cap was exceeded, which freezes the builder, else twice the depth of the dropped (disallowed) subtree
+  ;; plus 1 while a suppressed void tag, which only RCDATA or the depth bound causes, awaits its seal), emitted aw-*
+  ;; script ids (newest first) and the document's compiled builder programs (most recent first, at most 16).
+  (struct ShbMeta (max-bytes i64) (skip i64) (script-ids (list str)) (plans (list ProgPlan)))
 
-  ;; Opaque streaming builder: reversed list of already-escaped chunks, open-element stack (innermost first), whether
-  ;; the innermost start tag still accepts attributes, nesting depth, the depth of a dropped (disallowed) subtree, a
-  ;; suppressed void tag awaiting its seal, emitted bytes, bytes reserved for the pending ">" plus every open non-void
-  ;; element's close tag, and the ShbMeta metadata.
+  ;; Opaque streaming builder: reversed list of already-escaped chunks, open-element stack (innermost first), state
+  ;; word w and the ShbMeta metadata. w packs everything an operation updates, so each update is one or two additions:
+  ;;   bits 0-3   start tag still accepts attributes (1), it is void (2), innermost element is RCDATA (4), skip /= 0 (8)
+  ;;   bits 4-7   sticky: doc root (16), contains form (32), contains <a>/<button> (64), live root (128)
+  ;;   bits 8-23  nesting depth, then deepest nesting reached (8 bits each, at most 128)
+  ;;   bits 24-25 a <form> is open (16777216), an <a> or <button> is open (33554432); see stack-tag
+  ;;   bits 26-   room: byte cap - emitted bytes - reserved bytes; below 0 after an operation that exceeds the cap
   ;; Its constructor is unexported, so every chunk comes from this module's escapers and validated markup.
-  (struct SafeHtmlBuilder (chunks (list str)) (stack (list sym)) (pending bool) (depth i64) (drop i64)
-    (ignored-void bool) (total-bytes i64) (reserved-close-bytes i64) (meta ShbMeta))
+  (struct SafeHtmlBuilder (chunks (list str)) (stack (list sym)) (w i64) (meta ShbMeta))
 
   ;; Fresh empty builder whose byte cap is max-bytes clamped to 0..HTML-MAX-BUILDER-BYTES (small caps exercise the
   ;; exact-cap behavior deterministically without 16 MiB documents).
   (def html-builder-new-with-limit ((max-bytes i64)) -> SafeHtmlBuilder
     (let ((cap (cond ((fx< max-bytes 0) 0) ((fx> max-bytes (HTML-MAX-BUILDER-BYTES)) (HTML-MAX-BUILDER-BYTES)) (t max-bytes))))
-      (make-safehtmlbuilder nil nil nil 0 0 nil 0 0 (make-shbmeta cap nil 0 nil 0 0 nil nil nil nil nil))))
+      (make-safehtmlbuilder nil nil (fxshl cap 26) (make-shbmeta cap 0 nil nil))))
 
   ;; Fresh empty builder with the default 16 MiB byte cap.
   (def html-builder-new () -> SafeHtmlBuilder
     (html-builder-new-with-limit (HTML-MAX-BUILDER-BYTES)))
 
-  ;; Rebuild b with new chunk/stack state and byte-count deltas, keeping its metadata.
-  (def- shb-set ((b SafeHtmlBuilder) (chunks (list str)) (stack (list sym)) (pending bool) (depth i64) (drop i64)
-                 (ivoid bool) (dbytes i64) (dres i64)) -> SafeHtmlBuilder
-    (make-safehtmlbuilder chunks stack pending depth drop ivoid (fx+ (safehtmlbuilder-total-bytes b) dbytes)
-      (fx+ (safehtmlbuilder-reserved-close-bytes b) dres) (safehtmlbuilder-meta b)))
+  ;; Nesting depth in state word w.
+  (defmacro w-depth (w) `(fxand (fxshr ,w 8) 255))
+
+  ;; State word after sealing a pending start tag: its reserved ">" is emitted and a void element is complete.
+  (def- w-seal ((w i64)) -> i64
+    (cond ((fx= (fxand w 1) 0) w) ((fx= (fxand w 2) 0) (fx- w 1)) (t (fx- w 259))))
+
+  ;; State word with the deepest nesting raised to lvl.
+  (def- w-deeper ((w i64) (lvl i64)) -> i64
+    (let ((d (fx- lvl (fxand (fxshr w 16) 255)))) (if (fx> d 0) (fx+ w (fxshl d 16)) w)))
+
+  ;; State word after opening a tag of class c (see tag-class) whose "<tag" is n bytes from the sealed state w,
+  ;; reserving its ">" and close tag and emitting out bytes.
+  (def- w-open ((w i64) (c i64) (n i64) (out i64)) -> i64
+    (let ((w1 (fx- (fx+ w 257) (fxshl (fx+ out (if (fx= (fxand c 2) 0) (fx+ n 3) 1)) 26))))
+      (fxor (w-deeper w1 (w-depth w1)) c)))
+
+  ;; State word after emitting n bytes, or -1 when they exceed the room (compared unshifted: n can be any length).
+  (def- w-emit ((w i64) (n i64)) -> i64 (if (fx> n (fxshr w 26)) -1 (fx- w (fxshl n 26))))
+
+  ;; b with skip state k (see ShbMeta).
+  (def- shb-skip ((b SafeHtmlBuilder) (k i64)) -> SafeHtmlBuilder
+    (let ((w (safehtmlbuilder-w b)))
+      (make-safehtmlbuilder (safehtmlbuilder-chunks b) (safehtmlbuilder-stack b) (if (fx= k 0) (fxand w -9) (fxor w 8))
+        (shbmeta-with-skip (safehtmlbuilder-meta b) k))))
 
   ;; True iff b exceeded its byte cap at some point (sticky).
   (def- shb-over-p ((b SafeHtmlBuilder)) -> bool
-    (shbmeta-overflowed (safehtmlbuilder-meta b)))
+    (fx< (shbmeta-skip (safehtmlbuilder-meta b)) 0))
 
-  ;; True iff b has not overflowed and a write adding net bytes (new output plus new close reservations) keeps
-  ;; total-bytes + reserved-close-bytes within the cap. A pending ">" is already inside the reservation.
+  ;; True iff net more bytes (new output plus new close reservations) keep b within its cap. A pending ">" is already
+  ;; inside the reservation.
   (def- shb-fits-p ((b SafeHtmlBuilder) (net i64)) -> bool
-    (let ((m (safehtmlbuilder-meta b)))
-      (and (not (shbmeta-overflowed m))
-           (fx<= (fx+ (fx+ (safehtmlbuilder-total-bytes b) (safehtmlbuilder-reserved-close-bytes b)) net)
-                 (shbmeta-max-bytes m)))))
+    (fx<= net (fxshr (safehtmlbuilder-w b) 26)))
 
-  ;; Mark b overflowed (sticky) leaving its chunks, stack and pending tag untouched.
+  ;; Mark b overflowed (sticky): no later operation changes it.
   (def- shb-overflow ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
-    (if (shb-over-p b)
-      b
-      (safehtmlbuilder-with-meta b (shbmeta-with-overflowed (safehtmlbuilder-meta b) t))))
-
-  ;; Metadata with the deepest nesting raised to lvl (m itself when not deeper).
-  (def- shb-meta-deeper ((m ShbMeta) (lvl i64)) -> ShbMeta
-    (if (fx> lvl (shbmeta-max-depth m)) (shbmeta-with-max-depth m lvl) m))
+    (if (shb-over-p b) b (shb-skip b -1)))
 
   ;; Close a pending start tag with ">" (moving its reserved byte into the output, a net-zero change); a void
-  ;; element is complete at that point and leaves the stack.
+  ;; element is complete at that point and leaves the stack. A suppressed void tag only stops being pending.
   (def- shb-seal ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
-    (let ((cs (safehtmlbuilder-chunks b))
-          (st (safehtmlbuilder-stack b))
-          (d (safehtmlbuilder-depth b)))
+    (let ((w (safehtmlbuilder-w b)))
       (cond
-        ((safehtmlbuilder-ignored-void b) (shb-set b cs st nil d (safehtmlbuilder-drop b) nil 0 0))
-        ((not (safehtmlbuilder-pending b)) b)
-        ((html-void-tag-p (car st)) (shb-set b (cons ">" cs) (cdr st) nil (fx- d 1) 0 nil 1 -1))
-        (t (shb-set b (cons ">" cs) st nil d 0 nil 1 -1)))))
+        ((fx= (fxand w 9) 1)
+         (make-safehtmlbuilder (cons ">" (safehtmlbuilder-chunks b)) (shb-eff-stack b) (w-seal w) (safehtmlbuilder-meta b)))
+        ((fx= (fxand w 8) 0) b)
+        (t (let ((k (shbmeta-skip (safehtmlbuilder-meta b))))
+             (if (or (fx< k 0) (fx= (fxand k 1) 0)) b (shb-skip b (fx- k 1))))))))
 
-  ;; Track skipped elements; a skipped void tag can be sealed but never adds a subtree level.
-  (def- shb-drop ((b SafeHtmlBuilder) (delta i64) (ignored-void bool)) -> SafeHtmlBuilder
-    (shb-set b (safehtmlbuilder-chunks b) (safehtmlbuilder-stack b) nil (safehtmlbuilder-depth b)
-      (fx+ (safehtmlbuilder-drop b) delta) ignored-void 0 0))
+  ;; Tag properties as state word bits: void (2), RCDATA (4), doc root (16), form (32) and <a>/<button> (64), the last
+  ;; two with the bit that marks them open.
+  (def- tag-class ((tag sym)) -> i64
+    (case tag
+      ((meta link input img br hr) 2)
+      ((title textarea) 4)
+      ((html head body) 16)
+      (form 16777248)
+      ((a button) 33554496)
+      (else 0)))
 
-  ;; Metadata after opening tag at nesting d: deepest nesting, doc root for html/head/body, open <form> and
-  ;; <a>/<button> counts with their sticky contains flags (m itself for an ordinary element that is not deeper).
-  (def- shb-meta-open ((m ShbMeta) (tag sym) (d i64)) -> ShbMeta
-    (let ((root (or (eq tag 'html) (eq tag 'head) (eq tag 'body)))
-          (form (eq tag 'form))
-          (inter (or (eq tag 'a) (eq tag 'button))))
-      (if (and (fx<= d (shbmeta-max-depth m)) (not root) (not form) (not inter))
-        m
-        (make-shbmeta (shbmeta-max-bytes m) (shbmeta-overflowed m) (if (fx> d (shbmeta-max-depth m)) d (shbmeta-max-depth m))
-          (or (shbmeta-has-doc-root m) root) (if form (fx+ (shbmeta-form-depth m) 1) (shbmeta-form-depth m))
-          (if inter (fx+ (shbmeta-interactive-depth m) 1) (shbmeta-interactive-depth m))
-          (or (shbmeta-contains-form m) form) (or (shbmeta-contains-interactive m) inter) (shbmeta-script-ids m)
-          (shbmeta-has-live-root m) (shbmeta-plans m)))))
+  ;; Inner stack tag of <form>, <a> or <button> (cold, non-acyclic so it stays out of line).
+  (def- inner-tag ((tag sym)) -> sym
+    (case tag (form '___form) (a '___a) (___never-tag (inner-tag 'a)) (else '___button)))
 
-  ;; Metadata after closing tag: one fewer open <form> or <a>/<button>.
-  (def- shb-meta-close ((m ShbMeta) (tag sym)) -> ShbMeta
-    (cond
-      ((eq tag 'form) (shbmeta-with-form-depth m (fx- (shbmeta-form-depth m) 1)))
-      ((or (eq tag 'a) (eq tag 'button)) (shbmeta-with-interactive-depth m (fx- (shbmeta-interactive-depth m) 1)))
-      (t m)))
+  ;; Stack entry for tag of class c opened from state word w: tag itself, or its inner tag when the state already has its
+  ;; kind open, so that closing the outermost <form> (or <a>/<button>) alone clears the open bit.
+  (def- stack-tag ((w i64) (c i64) (tag sym)) -> sym
+    (if (fx= (fxand (fxand w c) 50331648) 0) tag (inner-tag tag)))
+
+  ;; "</tag>" for stack entry tag.
+  (def- stack-close-lit ((tag sym)) -> str
+    (let ((lit (tag-close-lit tag)))
+      (if (fx> (len lit) 0) lit (case tag (___form "</form>") (___a "</a>") (else "</button>")))))
+
+  ;; State word w without the open bit that closing stack entry tag clears.
+  (def- w-unopen ((w i64) (tag sym)) -> i64
+    (if (fx= (fxand w 50331648) 0) w
+      (case tag (form (fxand w -16777217)) ((a button) (fxand w -33554433)) (else w))))
 
   ;; True iff the innermost open element is RCDATA (<title>, <textarea>).
   (def- rcdata-top-p ((st (list sym))) -> bool
     (and (pairp st) (html-rcdata-tag-p (car st))))
 
-  ;; True iff sealing b would complete a pending void start tag (popping it off the stack).
-  (def- shb-pending-void-p ((b SafeHtmlBuilder)) -> bool
-    (and (safehtmlbuilder-pending b) (html-void-tag-p (car (safehtmlbuilder-stack b)))))
-
   ;; Open an element unless its subtree is excluded by the tag, RCDATA or depth rules. Its start tag, pending ">"
   ;; and (non-void) close tag must fit the byte cap; otherwise b only becomes overflowed. A pending start tag is sealed
-  ;; in the same step: st0 and d0 are the stack and depth after it.
+  ;; in the same step.
   (def html-sb-open ((b SafeHtmlBuilder) (tag sym)) -> SafeHtmlBuilder
-    (if (shb-over-p b) b
-      (let* ((m (safehtmlbuilder-meta b)) (pend (safehtmlbuilder-pending b)) (pv (shb-pending-void-p b))
-             (st0 (if pv (cdr (safehtmlbuilder-stack b)) (safehtmlbuilder-stack b)))
-             (d0 (if pv (fx- (safehtmlbuilder-depth b) 1) (safehtmlbuilder-depth b)))
-             (lit (tag-open-lit tag)) (n (len lit)) (void (html-void-tag-p tag)))
-        (if (or (fx= n 0) (fx> (safehtmlbuilder-drop b) 0) (rcdata-top-p st0) (fx>= d0 128))
-          (shb-drop (shb-seal b) (if void 0 1) void)
-          (let* ((d (fx+ d0 1)) (cs (safehtmlbuilder-chunks b))
-                 (tot (fx+ (safehtmlbuilder-total-bytes b) (if pend (fx+ n 1) n)))
-                 (res (fx+ (safehtmlbuilder-reserved-close-bytes b) (fx+ (if void 0 (fx+ 2 n)) (if pend 0 1)))))
-            (if (fx> (fx+ tot res) (shbmeta-max-bytes m)) (shb-overflow b)
-              (make-safehtmlbuilder (cons lit (if pend (cons ">" cs) cs)) (cons tag st0) t d 0 nil tot res
-                (shb-meta-open m tag d))))))))
+    (let* ((w0 (safehtmlbuilder-w b)) (w (w-seal w0)) (lit (tag-open-lit tag)) (n (len lit)) (c (tag-class tag)))
+      (if (or (not (fx= (fxand w 12) 0)) (fx= n 0) (fx>= (w-depth w) 128)) (shb-open-skip b tag)
+        (let ((w1 (w-open w c n n)) (cs (safehtmlbuilder-chunks b)))
+          (if (fx< w1 0) (shb-overflow b)
+            (make-safehtmlbuilder (cons lit (if (fx= (fxand w0 1) 0) cs (cons ">" cs))) (cons (stack-tag w c tag) (shb-eff-stack b)) w1
+              (safehtmlbuilder-meta b)))))))
 
-  ;; Emit pre-formatted attribute string s onto the pending start tag of b, checking the byte cap.
-  (def- shb-emit-attr ((b SafeHtmlBuilder) (s str)) -> SafeHtmlBuilder
-    (let ((n (len s)))
-      (cond ((fx= n 0) b)
-            ((shb-fits-p b n) (shb-set b (cons s (safehtmlbuilder-chunks b)) (safehtmlbuilder-stack b) t (safehtmlbuilder-depth b) 0 nil n 0))
-            (t (shb-overflow b)))))
+  ;; Cold html-sb-open: skip the element (a void tag never adds a subtree level). An overflowed builder stays as it is.
+  (def- shb-open-skip ((b SafeHtmlBuilder) (tag sym)) -> SafeHtmlBuilder
+    (let ((k (shbmeta-skip (safehtmlbuilder-meta b))))
+      (if (fx< k 0) b (shb-skip (shb-seal b) (fx+ (fxand k -2) (if (html-void-tag-p tag) 1 2))))))
 
-  ;; True iff b can accept an attribute on a pending start tag (not dropped, pending, and not overflowed).
+  ;; Emit attribute markup lead, value v and its closing quote onto the pending start tag of b, checking the byte cap.
+  (def- shb-emit-attr ((b SafeHtmlBuilder) (lead str) (v str)) -> SafeHtmlBuilder
+    (let ((w (w-emit (safehtmlbuilder-w b) (fx+ (fx+ (len lead) (len v)) 1))))
+      (if (fx< w 0) (shb-overflow b)
+        (make-safehtmlbuilder (cons "\"" (cons v (cons lead (safehtmlbuilder-chunks b)))) (safehtmlbuilder-stack b) w
+          (safehtmlbuilder-meta b)))))
+
+  ;; True iff b can accept an attribute on a pending start tag (pending, not dropped, and not overflowed).
   (def- shb-can-attr-p ((b SafeHtmlBuilder)) -> bool
-    (and (safehtmlbuilder-pending b) (fx= (safehtmlbuilder-drop b) 0) (not (shb-over-p b))))
+    (fx= (fxand (safehtmlbuilder-w b) 9) 1))
 
-  ;; Emit one data-*/aria-*/boolean attribute on the pending start tag with exactly the HtmlNode attribute rules
-  ;; (dropped otherwise), additionally refused where tag-attr-ok-p restricts <meta>/<link>.
-  (def- shb-attr-tagged ((b SafeHtmlBuilder) (kind sym) (a HtmlAttr)) -> SafeHtmlBuilder
-    (if (not (shb-can-attr-p b)) b
-      (let ((tag (car (safehtmlbuilder-stack b))))
-        (if (tag-attr-ok-p tag kind "") (shb-emit-attr b (strbuf-to-str (render-attr! tag a (strbuf-new 32)))) b))))
+  ;; Emit one data-*/aria-* attribute (lead " data-" or " aria-") on the pending start tag with exactly the HtmlNode
+  ;; attribute rules (dropped otherwise), additionally refused where tag-attr-ok-p restricts <meta>/<link>.
+  (def- shb-attr-suffix ((b SafeHtmlBuilder) (lead str) (suf str) (val str)) -> SafeHtmlBuilder
+    (if (and (shb-can-attr-p b) (tag-attr-ok-p (car (safehtmlbuilder-stack b)) 'data "") (html-safe-suffix-p suf))
+      (shb-emit-attr b (cat lead suf "=\"") (html-escape-attr val)) b))
 
   ;; Plain attribute (AAttr rules: allowlist, <meta>/<link> limits, "u-" prefix on id/name, attribute escaping).
   (def html-sb-attr ((b SafeHtmlBuilder) (name sym) (val str)) -> SafeHtmlBuilder
     (if (not (shb-can-attr-p b)) b
       (let ((tag (car (safehtmlbuilder-stack b))))
         (if (and (html-attr-allowed-p name) (tag-attr-ok-p tag name val))
-          (shb-emit-attr b (esc/fmt-plain-attr (attr-lead name) (uid-attr-p tag name) val)) b))))
+          (shb-emit-attr b (if (uid-attr-p tag name) (if (eq name 'id) " id=\"u-" " name=\"u-") (attr-lead name)) (html-escape-attr val)) b))))
 
   ;; URL attribute (AUrl rules: URL attribute allowlist and html-safe-url validation, then attribute escaping).
   (def html-sb-attr-url ((b SafeHtmlBuilder) (name sym) (url str)) -> SafeHtmlBuilder
     (if (not (shb-can-attr-p b)) b
       (let ((tag (car (safehtmlbuilder-stack b))))
         (if (and (html-url-attr-p name) (tag-attr-ok-p tag name url))
-          (shb-emit-attr b (esc/fmt-url-attr (attr-lead name) url)) b))))
+          (shb-emit-attr b (attr-lead name) (html-escape-attr (html-safe-url url))) b))))
 
   ;; id attribute, always namespaced with the "u-" user prefix.
   (def html-sb-attr-id ((b SafeHtmlBuilder) (id str)) -> SafeHtmlBuilder (html-sb-attr b 'id id))
   ;; data-<suffix> attribute (AData rules: 1..64 lowercase [a-z0-9-] suffix, attribute-escaped value).
-  (def html-sb-data ((b SafeHtmlBuilder) (suffix str) (val str)) -> SafeHtmlBuilder (shb-attr-tagged b 'data (AData suffix val)))
+  (def html-sb-data ((b SafeHtmlBuilder) (suffix str) (val str)) -> SafeHtmlBuilder (shb-attr-suffix b " data-" suffix val))
   ;; aria-<suffix> attribute (AAria rules: 1..64 lowercase [a-z0-9-] suffix, attribute-escaped value).
-  (def html-sb-aria ((b SafeHtmlBuilder) (suffix str) (val str)) -> SafeHtmlBuilder (shb-attr-tagged b 'aria (AAria suffix val)))
+  (def html-sb-aria ((b SafeHtmlBuilder) (suffix str) (val str)) -> SafeHtmlBuilder (shb-attr-suffix b " aria-" suffix val))
   ;; Allowlisted boolean attribute, emitted bare when on is true (ABool rules).
-  (def html-sb-bool ((b SafeHtmlBuilder) (name sym) (on bool)) -> SafeHtmlBuilder (shb-attr-tagged b name (ABool name on)))
-  ;; Finish a start tag (always runs, even on an overflowed builder, because ">" is reserved).
+  (def html-sb-bool ((b SafeHtmlBuilder) (name sym) (on bool)) -> SafeHtmlBuilder
+    (if (not (and on (shb-can-attr-p b) (html-bool-attr-p name) (tag-attr-ok-p (car (safehtmlbuilder-stack b)) name ""))) b
+      (let* ((s (bool-lit name)) (w (w-emit (safehtmlbuilder-w b) (len s))))
+        (if (fx< w 0) (shb-overflow b)
+          (make-safehtmlbuilder (cons s (safehtmlbuilder-chunks b)) (safehtmlbuilder-stack b) w (safehtmlbuilder-meta b))))))
+  ;; Finish a start tag (always within the cap, because ">" is reserved).
   (def html-sb-end-open ((b SafeHtmlBuilder)) -> SafeHtmlBuilder (shb-seal b))
 
-  ;; Emit text s into b, which has not overflowed (escaping only when not suppressed and raw length fits the cap),
-  ;; sealing a pending start tag in the same step.
+  ;; Emit text s into b (escaping only when not suppressed and raw length fits the cap), sealing a pending start tag in
+  ;; the same step. RCDATA text is part of its parent even at the depth bound.
   (def- shb-text-impl ((b SafeHtmlBuilder) (s str) (esc bool)) -> SafeHtmlBuilder
-    (let* ((pend (safehtmlbuilder-pending b)) (pv (shb-pending-void-p b))
-           (st (if pv (cdr (safehtmlbuilder-stack b)) (safehtmlbuilder-stack b)))
-           (d (if pv (fx- (safehtmlbuilder-depth b) 1) (safehtmlbuilder-depth b)))
-           (m (safehtmlbuilder-meta b)) (tot (safehtmlbuilder-total-bytes b)) (res (safehtmlbuilder-reserved-close-bytes b))
-           (room (fx- (shbmeta-max-bytes m) (fx+ tot res))))
+    (let* ((w0 (safehtmlbuilder-w b)) (w (w-seal w0)))
       (cond
-        ((or (fx> (safehtmlbuilder-drop b) 0) (and (fx>= d 128) (not (rcdata-top-p st)))) (shb-seal b))
-        ((fx> (len s) room) (shb-overflow b))
-        (t (let* ((e (if esc (html-escape-text s) s)) (n (len e)) (cs (safehtmlbuilder-chunks b)))
-             (if (fx> n room) (shb-overflow b)
-               (make-safehtmlbuilder (cons e (if pend (cons ">" cs) cs)) st nil d 0 nil (fx+ tot (if pend (fx+ n 1) n))
-                 (if pend (fx- res 1) res) m)))))))
+        ((not (fx= (fxand w 8) 0))
+         (let ((k (shbmeta-skip (safehtmlbuilder-meta b)))) (if (fx= k 1) (shb-text-impl (shb-skip b 0) s esc) (shb-seal b))))
+        ((and (fx>= (w-depth w) 128) (fx= (fxand w 4) 0)) (shb-seal b))
+        ((not (shb-fits-p b (len s))) (shb-overflow b))
+        (t (let* ((e (if esc (html-escape-text s) s)) (w1 (w-emit w (len e))) (cs (safehtmlbuilder-chunks b)))
+             (if (fx< w1 0) (shb-overflow b)
+               (make-safehtmlbuilder (cons e (if (fx= (fxand w0 1) 0) cs (cons ">" cs))) (shb-eff-stack b) w1
+                 (safehtmlbuilder-meta b))))))))
 
-  ;; Match the tree renderer: RCDATA text is part of its parent even at the depth bound; overflow does not seal.
-  (def html-sb-text ((b SafeHtmlBuilder) (s str)) -> SafeHtmlBuilder (if (shb-over-p b) b (shb-text-impl b s t)))
+  ;; Append escaped text; overflow does not seal.
+  (def html-sb-text ((b SafeHtmlBuilder) (s str)) -> SafeHtmlBuilder (shb-text-impl b s t))
   ;; Append the decimal digits of an integer directly (decimal digits never contain HTML special bytes).
-  (def html-sb-int ((b SafeHtmlBuilder) (i i64)) -> SafeHtmlBuilder (if (shb-over-p b) b (shb-text-impl b (str i) nil)))
+  (def html-sb-int ((b SafeHtmlBuilder) (i i64)) -> SafeHtmlBuilder (shb-text-impl b (str i) nil))
 
-  ;; Close the innermost element. Always runs, even on an overflowed builder (the close tag was reserved on open).
+  ;; Close the innermost element (always within the cap: the close tag was reserved on open). Closing a pending void
+  ;; tag only seals it.
   (def html-sb-close ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
-    (let ((st (safehtmlbuilder-stack b)) (pend (safehtmlbuilder-pending b)))
+    (let ((w (safehtmlbuilder-w b)) (st (safehtmlbuilder-stack b)))
       (cond
-        ((safehtmlbuilder-ignored-void b) (shb-seal b))
-        ((fx> (safehtmlbuilder-drop b) 0) (shb-drop b -1 nil))
-        ((and pend (pairp st) (html-void-tag-p (car st))) (shb-seal b))
+        ((not (fx= (fxand w 8) 0))
+         (let ((k (shbmeta-skip (safehtmlbuilder-meta b)))) (if (fx> k 1) (shb-skip b (if (fx= (fxand k 1) 0) (fx- k 2) (fx- k 1))) (shb-seal b))))
         ((null st) b)
-        (t
-         (let* ((top (car st)) (c (tag-close-lit top)) (cn (len c)) (cs0 (safehtmlbuilder-chunks b)))
-           (make-safehtmlbuilder (cons c (if pend (cons ">" cs0) cs0)) (cdr st) nil (fx- (safehtmlbuilder-depth b) 1)
-             0 nil (fx+ (safehtmlbuilder-total-bytes b) (if pend (fx+ cn 1) cn))
-             (fx- (safehtmlbuilder-reserved-close-bytes b) (if pend (fx+ cn 1) cn))
-             (shb-meta-close (safehtmlbuilder-meta b) top)))))))
+        ((not (fx= (fxand w 2) 0)) (shb-seal b))
+        (t (let ((c (stack-close-lit (car st))) (cs (safehtmlbuilder-chunks b)))
+             (make-safehtmlbuilder (cons c (if (fx= (fxand w 1) 0) cs (cons ">" cs))) (cdr st)
+               (fx- (fxand (w-unopen w (car st)) -6) 256) (safehtmlbuilder-meta b)))))))
 
   ;; Open-class shorthand: html-sb-open plus a class attribute under tag-attr-ok-p (never on <meta>/<link>).
   (def html-sb-open-class ((b SafeHtmlBuilder) (tag sym) (cls str)) -> SafeHtmlBuilder
@@ -632,56 +639,56 @@
 
   ;; Zero-plan-compile fast <form> opener matching html-sb-open/attr/end-open depth, nesting, and metadata rules.
   (def html-sb-form-open ((b SafeHtmlBuilder) (action str) (method str) (csrf str)) -> SafeHtmlBuilder
-    (let ((m0 (safehtmlbuilder-meta b)))
-      (if (or (not (shb-block-ok-p b)) (fx> (shbmeta-form-depth m0) 0) (fx>= (fx+ (shb-eff-depth b) 2) 128))
-        (let* ((b1 (html-sb-attr (html-sb-attr-url (html-sb-open b (quote form)) (quote action) action) (quote method) "POST"))
-               (b2 (if (or (equal method "PATCH") (equal method "PUT") (equal method "DELETE"))
-                     (html-sb-end-open (html-sb-attr (html-sb-attr (html-sb-attr (html-sb-open b1 (quote input)) (quote type) "hidden") (quote name) "_method") (quote value) method)) b1)))
-          (html-sb-end-open (html-sb-attr (html-sb-attr (html-sb-attr (html-sb-open b2 (quote input)) (quote type) "hidden") (quote name) "_csrf") (quote value) csrf)))
-        (let* ((b1 (shb-seal b)) (d (fx+ (safehtmlbuilder-depth b1) 1)) (out (esc/fmt-form-open action method csrf))
-               (m1 (shb-meta-deeper (shb-meta-open m0 (quote form) d) (fx+ d 1))))
-          (if (not (shb-fits-p b1 (fx+ (len out) 7))) (shb-overflow b1)
-            (make-safehtmlbuilder (cons out (safehtmlbuilder-chunks b1)) (cons (quote form) (safehtmlbuilder-stack b1)) nil d 0 nil
-              (fx+ (safehtmlbuilder-total-bytes b1) (len out)) (fx+ (safehtmlbuilder-reserved-close-bytes b1) 7) m1))))))
+    (if (or (not (shb-block-ok-p b)) (fx>= (fx+ (shb-eff-depth b) 2) 128))
+      (let* ((b1 (html-sb-attr (html-sb-attr-url (html-sb-open b (quote form)) (quote action) action) (quote method) "POST"))
+             (b2 (if (or (equal method "PATCH") (equal method "PUT") (equal method "DELETE"))
+                   (html-sb-end-open (html-sb-attr (html-sb-attr (html-sb-attr (html-sb-open b1 (quote input)) (quote type) "hidden") (quote name) "_method") (quote value) method)) b1)))
+        (html-sb-end-open (html-sb-attr (html-sb-attr (html-sb-attr (html-sb-open b2 (quote input)) (quote type) "hidden") (quote name) "_csrf") (quote value) csrf)))
+      (shb-push-container b (esc/fmt-form-open action method csrf) (quote form) 16777248 2)))
 
-  ;; Emit a validated single-element form block checking depth < 128, byte cap, and interactive nesting.
-  (def- shb-fast-block ((b SafeHtmlBuilder) (out str) (inter bool)) -> SafeHtmlBuilder
-    (let* ((b1 (shb-seal b)) (d (fx+ (safehtmlbuilder-depth b1) 1))
-           (m0 (safehtmlbuilder-meta b1))
-           (m1 (if inter (shbmeta-with-contains-interactive m0 t) m0)))
-      (if (not (shb-fits-p b1 (len out))) (shb-overflow b1) (shb-emit-block b1 out d m1))))
+  ;; Seal b, then append the complete start markup s of a fast container tag whose deepest element sits lvls levels
+  ;; below b, reserving its close tag and setting flags (as in tag-class).
+  (def- shb-push-container ((b SafeHtmlBuilder) (s str) (tag sym) (flags i64) (lvls i64)) -> SafeHtmlBuilder
+    (let* ((b1 (shb-seal b)) (w (safehtmlbuilder-w b1)) (cn (len (tag-close-lit tag)))
+           (w1 (w-emit w (fx+ (len s) cn))))
+      (if (fx< w1 0) (shb-overflow b)
+        (make-safehtmlbuilder (cons s (safehtmlbuilder-chunks b1)) (cons (stack-tag w flags tag) (safehtmlbuilder-stack b1))
+          (fxor (w-deeper (fx+ w1 256) (fx+ (w-depth w) lvls)) flags) (safehtmlbuilder-meta b1)))))
+
+  ;; Emit a validated single-element form block one level below b checking the byte cap, setting flags.
+  (def- shb-fast-block ((b SafeHtmlBuilder) (out str) (flags i64)) -> SafeHtmlBuilder
+    (shb-emit-block b out (fx+ (shb-eff-depth b) 1) flags (safehtmlbuilder-meta b)))
 
   ;; Fast <input> emitter matching html-sb-open/attr/attr-id/end-open rules (falls back near depth limit).
   (def html-sb-form-input ((b SafeHtmlBuilder) (kind str) (key str) (val str) (with-id bool)) -> SafeHtmlBuilder
     (if (and (shb-block-ok-p b) (fx< (fx+ (shb-eff-depth b) 1) 128))
-      (shb-fast-block b (esc/fmt-form-input kind key val with-id) nil)
+      (shb-fast-block b (esc/fmt-form-input kind key val with-id) 0)
       (let ((b1 (html-sb-attr (html-sb-attr (html-sb-attr (html-sb-open b (quote input)) (quote type) kind) (quote name) key) (quote value) val)))
         (html-sb-end-open (if with-id (html-sb-attr-id b1 key) b1)))))
 
   ;; Fast <label> emitter matching html-sb-open/attr/text/close rules (falls back near depth limit).
   (def html-sb-form-label ((b SafeHtmlBuilder) (key str) (label str)) -> SafeHtmlBuilder
     (if (and (shb-block-ok-p b) (fx< (fx+ (shb-eff-depth b) 1) 128))
-      (shb-fast-block b (esc/fmt-form-label key label) nil)
+      (shb-fast-block b (esc/fmt-form-label key label) 0)
       (let ((b1 (html-sb-open b (quote label))))
-        (html-sb-close (html-sb-text (if (shb-over-p b1) b1 (html-sb-attr b1 (quote for) (html-sanitize-user-id key))) label)))))
+        (html-sb-close (html-sb-text (if (shb-can-attr-p b1) (html-sb-attr b1 (quote for) (html-sanitize-user-id key)) b1) label)))))
 
   ;; Fast <textarea> emitter matching html-sb-open/attr-id/attr/text/close rules (falls back near depth limit).
   (def html-sb-form-textarea ((b SafeHtmlBuilder) (key str) (val str)) -> SafeHtmlBuilder
     (if (and (shb-block-ok-p b) (fx< (fx+ (shb-eff-depth b) 1) 128))
-      (shb-fast-block b (esc/fmt-form-textarea key val) nil)
+      (shb-fast-block b (esc/fmt-form-textarea key val) 0)
       (html-sb-close (html-sb-text (html-sb-attr (html-sb-attr-id (html-sb-open b (quote textarea)) key) (quote name) key) val))))
 
-  ;; Fast <button type="submit"> emitter refusing nested interactive elements (<a>/<button>) via slow fallback.
+  ;; Fast <button type="submit"> emitter matching html-sb-open/attr/text/close rules.
   (def html-sb-form-submit ((b SafeHtmlBuilder) (text str)) -> SafeHtmlBuilder
-    (if (and (shb-block-ok-p b) (fx< (fx+ (shb-eff-depth b) 1) 128)
-             (fx= (shbmeta-interactive-depth (safehtmlbuilder-meta b)) 0))
-      (shb-fast-block b (esc/fmt-form-submit text) t)
+    (if (and (shb-block-ok-p b) (fx< (fx+ (shb-eff-depth b) 1) 128))
+      (shb-fast-block b (esc/fmt-form-submit text) 64)
       (html-sb-close (html-sb-text (html-sb-attr (html-sb-open b (quote button)) (quote type) "submit") text))))
 
   ;; Fast <p class="field-error"> emitter matching html-sb-open-class/text/close rules.
   (def html-sb-form-err ((b SafeHtmlBuilder) (msg str)) -> SafeHtmlBuilder
     (if (and (shb-block-ok-p b) (fx< (fx+ (shb-eff-depth b) 1) 128))
-      (shb-fast-block b (esc/fmt-form-err msg) nil)
+      (shb-fast-block b (esc/fmt-form-err msg) 0)
       (html-sb-close (html-sb-text (html-sb-open-class b (quote p) "field-error") msg))))
 
   ;; ---------------------------------------------------------------------------
@@ -723,19 +730,23 @@
           ((and (fx= op 114) (not (null x)) (not (null y))) (run-slow (html-sb-aria b x y) prog (fx+ i 3) vals))
           (t (shb-overflow b))))))
 
-  ;; Seal a completed fast run into one builder: its bytes become one chunk and its stack, depth, byte counts and
-  ;; metadata replace the starting builder's (never dropped, overflowed or holding an ignored void tag). Within a
-  ;; run total-bytes + reserved-close-bytes never decreases, so the run fits the cap at every step iff it fits at
-  ;; its end; otherwise nil leaves it to the reference fold, which overflows at the exact operation.
-  (def- run-finish ((b0 SafeHtmlBuilder) (st (list sym)) (pend bool) (d i64) (res i64) (m ShbMeta) (sb !strbuf))
-      -> (? SafeHtmlBuilder)
-    (let* ((out (strbuf-to-str sb)) (tot (fx+ (safehtmlbuilder-total-bytes b0) (len out))))
-      (cond
-        ((fx> (fx+ tot res) (shbmeta-max-bytes m)) nil)
-        ((fx= (len out) 0) (make-safehtmlbuilder (safehtmlbuilder-chunks b0) st pend d 0 nil tot res m))
-        (t (make-safehtmlbuilder (cons out (safehtmlbuilder-chunks b0)) st pend d 0 nil tot res m)))))
+  ;; Seal a completed fast run into one builder: its bytes become one chunk and its stack and state word (whose room
+  ;; does not count the run's output yet) replace the starting builder's. Within a run emitted plus reserved bytes never
+  ;; decrease, so the run fits the cap at every step iff it fits at its end; otherwise nil leaves it to the reference
+  ;; fold, which overflows at the exact operation.
+  (def- run-finish ((b0 SafeHtmlBuilder) (st (list sym)) (w i64) (sb !strbuf)) -> (? SafeHtmlBuilder)
+    (let* ((n (strbuf-len sb)) (w1 (w-emit w n)))
+      (if (fx< w1 0) nil
+        (let ((cs (safehtmlbuilder-chunks b0)))
+          (make-safehtmlbuilder (if (fx= n 0) cs (cons (strbuf-to-str sb) cs)) st w1 (safehtmlbuilder-meta b0))))))
 
-  ;; Emit attribute operation op on the pending start tag of tag (exactly the html-sb-attr / shb-attr-tagged rules).
+  ;; w-seal for a run, whose ">" is counted with the run's output.
+  (def- run-seal ((w i64)) -> i64 (fx+ (w-seal w) 67108864))
+
+  ;; State word after a run closes stack entry tag with an n-byte close tag, which is counted with the run's output.
+  (def- run-close ((w i64) (tag sym) (n i64)) -> i64 (fx+ (fx- (fxand (w-unopen w tag) -5) 256) (fxshl n 26)))
+
+  ;; Emit attribute operation op on the pending start tag of tag (exactly the html-sb-attr / shb-attr-suffix rules).
   (def- push-prog-attr! ((op i64) (tag sym) (nm (? sym)) (x str) (y str) (sb !strbuf)) -> !strbuf
     (cond
       ((and (fx= op 97) (not (null nm))) (push-plain-attr! tag nm y sb))
@@ -746,43 +757,41 @@
   ;; True iff op is an attribute opcode ("a", "u", "d" or "r").
   (def- attr-op-p ((op i64)) -> bool (or (fx= op 97) (fx= op 117) (fx= op 100) (fx= op 114)))
 
-  ;; Fast-path interpreter of one run, a single self tail-recursive loop: sealing operations first close a pending
-  ;; start tag (">" moves from the reservation into the output and a void element leaves the stack; closing a
-  ;; pending void tag only seals it). It returns nil, leaving the run to the reference fold, wherever that fold
-  ;; would drop, overflow or reject: depth 128, content inside RCDATA, a malformed operation or (checked at the
-  ;; end) the byte cap.
-  (def- run-fast ((b0 SafeHtmlBuilder) (prog str) (i i64) (vals (vec str)) (st (list sym)) (pend bool) (d i64)
-                  (res i64) (m ShbMeta) (sb !strbuf)) -> (? SafeHtmlBuilder)
+  ;; Fast-path interpreter of one run, a single self tail-recursive loop over the stack and state word: sealing
+  ;; operations first close a pending start tag (">" moves from the reservation into the output and a void element
+  ;; leaves the stack; closing a pending void tag only seals it). It returns nil, leaving the run to the reference
+  ;; fold, wherever that fold would drop, overflow or reject: depth 128, content inside RCDATA, a malformed operation or
+  ;; (checked at the end) the byte cap.
+  (def- run-fast ((b0 SafeHtmlBuilder) (prog str) (i i64) (vals (vec str)) (st (list sym)) (w i64) (sb !strbuf))
+      -> (? SafeHtmlBuilder)
     (if (fx>= i (len prog))
-      (run-finish b0 st pend d res m sb)
-      (let ((op (byte prog i)))
+      (run-finish b0 st w sb)
+      (let ((op (byte prog i)) (pend (not (fx= (fxand w 1) 0))))
         (cond
           ((attr-op-p op)
            (let* ((named (or (fx= op 97) (fx= op 117)))
                   (nm (if named (attr-of-code (code-at prog (fx+ i 1))) nil))
                   (x (if named "" (val-at prog (fx+ i 1) vals))) (y (val-at prog (fx+ i 2) vals)))
              (if (or (and named (null nm)) (null x) (null y)) nil
-               (run-fast b0 prog (fx+ i 3) vals st pend d res m (if pend (push-prog-attr! op (car st) nm x y sb) sb)))))
-          ((and pend (fx= op 99) (html-void-tag-p (car st)))
-           (run-fast b0 prog (fx+ i 1) vals (cdr st) nil (fx- d 1) (fx- res 1) m (strbuf-push-byte! sb 62)))
+               (run-fast b0 prog (fx+ i 3) vals st w (if pend (push-prog-attr! op (car st) nm x y sb) sb)))))
           (pend
-           (let ((void (html-void-tag-p (car st))))
-             (run-fast b0 prog i vals (if void (cdr st) st) nil (if void (fx- d 1) d) (fx- res 1) m (strbuf-push-byte! sb 62))))
+           (let ((void (not (fx= (fxand w 2) 0))))
+             (run-fast b0 prog (if (and void (fx= op 99)) (fx+ i 1) i) vals (if void (cdr st) st) (run-seal w) (strbuf-push-byte! sb 62))))
           ((fx= op 116)
            (let ((v (val-at prog (fx+ i 1) vals)))
-             (if (or (null v) (and (fx>= d 128) (not (rcdata-top-p st)))) nil
-               (run-fast b0 prog (fx+ i 2) vals st nil d res m (strbuf-push-html-text! sb v)))))
+             (if (or (null v) (and (fx>= (w-depth w) 128) (fx= (fxand w 4) 0))
+                     (fx> (fx+ (strbuf-len sb) (len v)) (fxshr w 26)))
+               nil
+               (run-fast b0 prog (fx+ i 2) vals st w (strbuf-push-html-text! sb v)))))
           ((fx= op 111)
            (let* ((c (code-at prog (fx+ i 1))) (tag (tag-of-code c)))
-             (if (or (null tag) (rcdata-top-p st) (fx>= d 128)) nil
-               (let* ((lit (tag-open-lit-code c)) (close (if (html-void-tag-p tag) 0 (fx+ 2 (len lit)))))
-                 (run-fast b0 prog (fx+ i 2) vals (cons tag st) t (fx+ d 1) (fx+ res (fx+ close 1))
-                   (shb-meta-open m tag (fx+ d 1)) (strbuf-push-str! sb lit))))))
+             (if (or (null tag) (not (fx= (fxand w 4) 0)) (fx>= (w-depth w) 128)) nil
+               (let ((lit (tag-open-lit-code c)) (k (tag-class tag)))
+                 (run-fast b0 prog (fx+ i 2) vals (cons (stack-tag w k tag) st) (w-open w k (len lit) 0) (strbuf-push-str! sb lit))))))
           ((and (fx= op 99) (pairp st))
-           (let* ((tag (car st)) (lit (tag-close-lit tag)))
-             (run-fast b0 prog (fx+ i 1) vals (cdr st) nil (fx- d 1) (fx- res (len lit)) (shb-meta-close m tag)
-               (strbuf-push-str! sb lit))))
-          ((or (fx= op 99) (fx= op 101)) (run-fast b0 prog (fx+ i 1) vals st nil d res m sb))
+           (let ((lit (stack-close-lit (car st))))
+             (run-fast b0 prog (fx+ i 1) vals (cdr st) (run-close w (car st) (len lit)) (strbuf-push-str! sb lit))))
+          ((or (fx= op 99) (fx= op 101)) (run-fast b0 prog (fx+ i 1) vals st w sb))
           (t nil)))))
 
   ;; Total operand bytes, sizing a run's buffer so typical runs never regrow it.
@@ -793,71 +802,73 @@
   (def- run-cap ((prog str) (vals (vec str))) -> i64
     (let ((n (fx+ (fx* 8 (len prog)) (fx+ 16 (vals-bytes vals 0 0))))) (if (fx> n 1048576) 1048576 n)))
 
-  ;; Plan compiler state between operations: pending flag, tags the program opened (innermost first), relative depth,
-  ;; deepest relative level, reservation delta, sticky flags (1 doc root, 2 form, 4 interactive), open form and
-  ;; interactive deltas, largest operand index, finished segments and pending static markup (both newest first).
-  (struct PlanAcc (pend bool) (st (list sym)) (d i64) (maxrel i64) (dres i64) (flags i64) (dform i64) (dinter i64)
-    (maxh i64) (segs (list ProgSeg)) (lit (list str)))
+  ;; Plan compiler state between operations: state word relative to the start of the program (see ProgPlan), tags the
+  ;; program opened (innermost first), largest operand index, finished segments and pending static markup (both newest
+  ;; first).
+  (struct PlanAcc (w i64) (st (list sym)) (maxh i64) (segs (list ProgSeg)) (lit (list str)))
 
-  ;; Append static markup to the plan.
-  (def- plan-lit ((a PlanAcc) (s str)) -> PlanAcc (planacc-with-lit a (cons s (planacc-lit a))))
+  ;; Append static markup to the plan, reaching state word w with tags st open.
+  (def- plan-lit ((a PlanAcc) (s str) (w i64) (st (list sym))) -> PlanAcc
+    (make-planacc w st (planacc-maxh a) (planacc-segs a) (cons s (planacc-lit a))))
+
+  ;; The pending static markup as one string.
+  (def- plan-lead ((a PlanAcc)) -> str (bytes-concat (reverse (planacc-lit a))))
 
   ;; Finished segments with the pending static markup flushed into one literal segment.
   (def- plan-flushed ((a PlanAcc)) -> (list ProgSeg)
-    (if (null (planacc-lit a)) (planacc-segs a) (cons (SegLit (bytes-concat (reverse (planacc-lit a)))) (planacc-segs a))))
+    (if (null (planacc-lit a)) (planacc-segs a) (cons (SegLit (plan-lead a)) (planacc-segs a))))
 
-  ;; Append an operand segment (after the pending static markup).
-  (def- plan-seg ((a PlanAcc) (seg ProgSeg)) -> PlanAcc
-    (planacc-with-lit (planacc-with-segs a (cons seg (plan-flushed a))) nil))
+  ;; Append segment seg in front of segs, leaving static markup lit pending.
+  (def- plan-seg ((a PlanAcc) (seg ProgSeg) (segs (list ProgSeg)) (lit (list str))) -> PlanAcc
+    (make-planacc (planacc-w a) (planacc-st a) (planacc-maxh a) (cons seg segs) lit))
+
+  ;; Append operand h, escaped as kind (see ProgSeg) after the pending static markup and before static markup lit.
+  (def- plan-val ((a PlanAcc) (kind i64) (h i64) (lit (list str))) -> PlanAcc
+    (plan-seg a (SegVal (plan-lead a) kind h) (planacc-segs a) lit))
 
   ;; Raise the largest operand index.
   (def- plan-hole ((a PlanAcc) (h i64)) -> PlanAcc (if (fx> h (planacc-maxh a)) (planacc-with-maxh a h) a))
 
   ;; Seal the plan's pending start tag exactly like shb-seal.
   (def- plan-seal ((a PlanAcc)) -> PlanAcc
-    (let* ((st (planacc-st a)) (void (html-void-tag-p (car st))) (a1 (plan-lit a ">")))
-      (make-planacc nil (if void (cdr st) st) (if void (fx- (planacc-d a) 1) (planacc-d a)) (planacc-maxrel a)
-        (fx- (planacc-dres a) 1) (planacc-flags a) (planacc-dform a) (planacc-dinter a) (planacc-maxh a)
-        (planacc-segs a1) (planacc-lit a1))))
+    (let ((w (planacc-w a)) (st (planacc-st a)))
+      (plan-lit a ">" (run-seal w) (if (fx= (fxand w 2) 0) st (cdr st)))))
 
-  ;; Open tag in the plan exactly like html-sb-open from a sealed state (never inside RCDATA).
+  ;; Open tag in the plan exactly like html-sb-open from a sealed state (never inside RCDATA or 128 levels deep).
   (def- plan-open ((a PlanAcc) (tag sym)) -> (? PlanAcc)
-    (if (rcdata-top-p (planacc-st a)) nil
-      (let* ((lit (tag-open-lit tag)) (close (if (html-void-tag-p tag) 0 (fx+ 2 (len lit)))) (d (fx+ (planacc-d a) 1))
-             (f (cond ((or (eq tag 'html) (eq tag 'head) (eq tag 'body)) 1) ((eq tag 'form) 2)
-                      ((or (eq tag 'a) (eq tag 'button)) 4) (t 0))))
-        (make-planacc t (cons tag (planacc-st a)) d (if (fx> d (planacc-maxrel a)) d (planacc-maxrel a))
-          (fx+ (planacc-dres a) (fx+ close 1)) (fxor (planacc-flags a) f)
-          (if (fx= f 2) (fx+ (planacc-dform a) 1) (planacc-dform a)) (if (fx= f 4) (fx+ (planacc-dinter a) 1) (planacc-dinter a))
-          (planacc-maxh a) (planacc-segs a) (cons lit (planacc-lit a))))))
+    (let ((w (planacc-w a)) (lit (tag-open-lit tag)) (c (tag-class tag)))
+      (if (or (not (fx= (fxand w 4) 0)) (fx>= (w-depth w) 128)) nil
+        (plan-lit a lit (w-open w c (len lit) 0) (cons (stack-tag w c tag) (planacc-st a))))))
 
   ;; Close the innermost element the program itself opened (nil: closing an outer element never caches).
   (def- plan-close ((a PlanAcc)) -> (? PlanAcc)
     (let ((st (planacc-st a)))
       (if (null st) nil
-        (let* ((tag (car st)) (lit (tag-close-lit tag)))
-          (make-planacc nil (cdr st) (fx- (planacc-d a) 1) (planacc-maxrel a) (fx- (planacc-dres a) (len lit))
-            (planacc-flags a) (if (eq tag 'form) (fx- (planacc-dform a) 1) (planacc-dform a))
-            (if (or (eq tag 'a) (eq tag 'button)) (fx- (planacc-dinter a) 1) (planacc-dinter a))
-            (planacc-maxh a) (planacc-segs a) (cons lit (planacc-lit a)))))))
+        (let ((lit (stack-close-lit (car st)))) (plan-lit a lit (run-close (planacc-w a) (car st) (len lit)) (cdr st))))))
 
-  ;; Plan an attribute operation: a no-op without a pending start tag, else a segment on the tag it targets.
-  (def- plan-attr ((prog str) (i i64) (op i64) (a PlanAcc)) -> (? PlanAcc)
+  ;; Plan an attribute operation: a no-op without a pending start tag, else a segment on the tag it targets (nothing
+  ;; for a name its kind does not allow).
+  (def- plan-attr ((prog str) (i i64) (op i64) (a0 PlanAcc)) -> (? PlanAcc)
     (let* ((named (or (fx= op 97) (fx= op 117))) (nm (if named (attr-of-code (code-at prog (fx+ i 1))) nil))
-           (x (if named -1 (code-at prog (fx+ i 1)))) (y (code-at prog (fx+ i 2))))
+           (x (if named -1 (code-at prog (fx+ i 1)))) (y (code-at prog (fx+ i 2)))
+           (a (plan-hole (plan-hole a0 x) y)) (w (planacc-w a)) (st (planacc-st a)))
       (cond
         ((or (and named (null nm)) (and (not named) (fx< x 0)) (fx< y 0)) nil)
-        ((not (planacc-pend a)) (plan-hole (plan-hole a x) y))
-        (t (plan-seg (plan-hole (plan-hole a x) y) (SegAttr op (car (planacc-st a)) nm x y))))))
+        ((fx= (fxand w 1) 0) a)
+        ((or (null nm) (eq (car st) 'meta) (eq (car st) 'link))
+         (plan-seg a (SegAttr op (car st) nm x y) (plan-flushed a) nil))
+        ((not (if (fx= op 97) (html-attr-allowed-p nm) (html-url-attr-p nm))) a)
+        (t (let ((a1 (plan-lit a (attr-lead nm) w st)))
+             (plan-val (if (and (fx= op 97) (uid-attr-p (car st) nm)) (plan-lit a1 "u-" w st) a1) (if (fx= op 97) 1 2) y (list "\"")))))))
 
   ;; Plan one operation (after sealing for a sealing operation); nil when the program cannot be cached.
   (def- plan-op ((prog str) (i i64) (op i64) (a PlanAcc)) -> (? PlanAcc)
-    (let ((pend (planacc-pend a)))
+    (let ((pend (not (fx= (fxand (planacc-w a) 1) 0))))
       (cond
         ((attr-op-p op) (plan-attr prog i op a))
-        ((and pend (fx= op 99) (html-void-tag-p (car (planacc-st a)))) (plan-seal a))
+        ((and pend (fx= op 99) (not (fx= (fxand (planacc-w a) 2) 0))) (plan-seal a))
         ((and pend (or (fx= op 99) (fx= op 101) (fx= op 111) (fx= op 116))) (plan-op prog i op (plan-seal a)))
-        ((fx= op 116) (let ((h (code-at prog (fx+ i 1)))) (if (fx< h 0) nil (plan-seg (plan-hole a h) (SegText h)))))
+        ((fx= op 116) (let ((h (code-at prog (fx+ i 1)))) (if (fx< h 0) nil (plan-val (plan-hole a h) 0 h nil))))
         ((fx= op 111) (let ((tag (tag-of-code (code-at prog (fx+ i 1))))) (if (null tag) nil (plan-open a tag))))
         ((fx= op 99) (plan-close a))
         ((fx= op 101) a)
@@ -870,20 +881,19 @@
   ;; Compile prog from a sealed start: a state-1 plan, or a state-2 marker when it cannot be cached.
   (def- plan-loop ((prog str) (i i64) (a PlanAcc)) -> ProgPlan
     (if (fx>= i (len prog))
-      (make-progplan prog 1 (segs-bytes (plan-flushed a) 0) (reverse (plan-flushed a)) (planacc-st a) (planacc-pend a) (planacc-d a) (planacc-maxrel a)
-        (planacc-dres a) (not (fx= (fxand (planacc-flags a) 1) 0)) (not (fx= (fxand (planacc-flags a) 2) 0))
-        (not (fx= (fxand (planacc-flags a) 4) 0)) (planacc-dform a) (planacc-dinter a) (planacc-maxh a)
-        (and (fx> (len prog) 0) (attr-op-p (byte prog 0))))
+      (let ((segs (plan-flushed a)))
+        (make-progplan prog 1 (segs-bytes segs 0) (reverse segs) (planacc-st a) (planacc-w a) (planacc-maxh a)
+          (attr-op-p (byte prog 0))))
       (let* ((op (byte prog i)) (a1 (plan-op prog i op a)))
         (if (null a1) (plan-marker prog 2) (plan-loop prog (fx+ i (op-width op)) a1)))))
 
   ;; A plan without segments in the given state (0 seen once, 2 never caches).
   (def- plan-marker ((prog str) (state i64)) -> ProgPlan
-    (make-progplan prog state 0 nil nil nil 0 0 0 nil nil nil 0 0 -1 nil))
+    (make-progplan prog state 0 nil nil 0 -1 nil))
 
   ;; Total bytes of the static segments in segs.
   (def- segs-bytes ((segs (list ProgSeg)) (acc i64)) -> i64
-    (if (null segs) acc (segs-bytes (cdr segs) (match (car segs) ((SegLit s) (fx+ acc (len s))) (_ acc)))))
+    (if (null segs) acc (segs-bytes (cdr segs) (match (car segs) ((SegLit s) (fx+ acc (len s))) ((SegVal s _k _h) (fx+ acc (len s))) (_ acc)))))
 
   ;; The document's plan for this exact program object (eq), if any.
   (def- find-plan ((prog str) (ps (list ProgPlan))) -> (? ProgPlan)
@@ -902,53 +912,43 @@
       (exec-segs (cdr segs) vals
         (match (car segs)
           ((SegLit s) (strbuf-push-str! sb s))
-          ((SegText h) (strbuf-push-html-text! sb (at vals h)))
+          ((SegVal lead kind h)
+           (let (((sb1 !strbuf) (strbuf-push-str! sb lead)) (v (at vals h)))
+             (cond ((fx= kind 0) (esc/strbuf-push-html-text! sb1 v)) ((fx= kind 1) (esc/strbuf-push-html-attr! sb1 v))
+                   (t (esc/strbuf-push-safe-url! sb1 v)))))
           ((SegAttr op tag nm x y) (push-prog-attr! op tag nm (if (fx< x 0) "" (at vals x)) (at vals y) sb))))))
 
-  ;; Metadata after a planned run starting at depth d: deeper nesting, sticky flags and open counts.
-  (def- plan-meta ((m ShbMeta) (p ProgPlan) (d i64)) -> ShbMeta
-    (let ((md (if (fx> (fx+ d (progplan-maxrel p)) (shbmeta-max-depth m)) (fx+ d (progplan-maxrel p)) (shbmeta-max-depth m))))
-      (if (and (fx= md (shbmeta-max-depth m)) (not (progplan-root p)) (not (progplan-form p)) (not (progplan-inter p))
-               (fx= (progplan-dform p) 0) (fx= (progplan-dinter p) 0))
-        m
-        (make-shbmeta (shbmeta-max-bytes m) (shbmeta-overflowed m) md (or (shbmeta-has-doc-root m) (progplan-root p))
-          (fx+ (shbmeta-form-depth m) (progplan-dform p)) (fx+ (shbmeta-interactive-depth m) (progplan-dinter p))
-          (or (shbmeta-contains-form m) (progplan-form p)) (or (shbmeta-contains-interactive m) (progplan-inter p))
-          (shbmeta-script-ids m) (shbmeta-has-live-root m) (shbmeta-plans m)))))
+  ;; Bytes reserved for closing every open element on st.
+  (def- stack-close-bytes ((st (list sym)) (acc i64)) -> i64
+    (if (null st) acc (stack-close-bytes (cdr st) (fx+ acc (len (stack-close-lit (car st)))))))
 
   ;; Run a compiled plan: seal a pending start tag first (as the program's first operation would), then append the
-  ;; segments. nil (fall back) when an attribute would target the outer pending tag, the start is inside RCDATA, the
-  ;; run would reach depth 128, an operand is missing, or the bytes would exceed the cap.
+  ;; segments to a buffer bounded by the bytes this run can emit without exceeding the cap (at most 1 MiB, subject to
+  ;; strbuf's 32-byte minimum). nil (fall back) when an attribute would target the outer pending tag, the start is
+  ;; inside RCDATA, the run would reach depth 128 or leave a form or link open inside another, an operand is missing,
+  ;; or the bytes would exceed the cap.
   (def- run-plan ((b SafeHtmlBuilder) (p ProgPlan) (vals (vec str))) -> (? SafeHtmlBuilder)
-    (let* ((m (safehtmlbuilder-meta b))
-           (pend0 (safehtmlbuilder-pending b))
-           (st0 (safehtmlbuilder-stack b))
-           (void0 (and pend0 (html-void-tag-p (car st0))))
-           (st (if void0 (cdr st0) st0))
-           (d (if void0 (fx- (safehtmlbuilder-depth b) 1) (safehtmlbuilder-depth b)))
-           (res (fx+ (safehtmlbuilder-reserved-close-bytes b) (fx- (progplan-dres p) (if pend0 1 0)))))
-      (if (or (and pend0 (progplan-attr-first p)) (rcdata-top-p st) (fx>= (fx+ d (progplan-maxrel p)) 128)
-              (fx<= (len vals) (progplan-maxh p)))
+    (let* ((w0 (safehtmlbuilder-w b)) (pend (fxand w0 1)) (w (if (fx= pend 0) w0 (run-seal w0))) (pw (progplan-w p))
+           (lvl (fx+ (w-depth w) (fxand (fxshr pw 16) 255)))
+           (w1 (fxor (fx+ (w-deeper w lvl) (fxand pw -16711936)) (fxand pw 255))) (room (fxshr w1 26)))
+      (if (or (and (fx= pend 1) (progplan-attr-first p)) (not (fx= (fxand w 4) 0)) (fx>= lvl 128) (fx< room 0)
+              (not (fx= (fxand (fxand w pw) 50331648) 0)) (fx<= (len vals) (progplan-maxh p)))
         nil
-        (let* ((rem (fx+ 1 (fx- (shbmeta-max-bytes m) (safehtmlbuilder-total-bytes b))))
-               (est (let ((v (vals-bytes vals 0 0))) (fx+ (fx+ (progplan-lit-bytes p) 8) (fx+ v (fxshr v 1)))))
-               (cap0 (if (fx> est 1048576) 1048576 est))
-               (cap
-                 (cond
-                   ((fx< rem 1) 1)
-                   ((fx> cap0 rem) rem)
-                   (t cap0)))
-               ((sb0 !strbuf) (strbuf-new cap))
-               (out (strbuf-to-str (exec-segs (progplan-segs p) vals (if pend0 (strbuf-push-byte! sb0 62) sb0))))
-               (tot (fx+ (safehtmlbuilder-total-bytes b) (len out))))
-          (if (fx> (fx+ tot res) (shbmeta-max-bytes m)) nil
-            (make-safehtmlbuilder (cons out (safehtmlbuilder-chunks b)) (append (progplan-opened p) st) (progplan-pend p)
-              (fx+ d (progplan-dd p)) 0 nil tot res (plan-meta m p d)))))))
+        (let* ((lit (progplan-lit-bytes p))
+               (est (let ((v (vals-bytes vals 0 0))) (fx+ (fx+ lit 8) (fx+ v (fxshr v 1)))))
+               (most (if (fx> room 1048576) 1048576 room)) ((sb0 !strbuf) (strbuf-new (if (fx> est most) most est))))
+          (run-finish b (append (progplan-opened p) (shb-eff-stack b)) w1
+            (exec-segs (progplan-segs p) vals (if (fx= pend 1) (strbuf-push-byte! sb0 62) sb0)))))))
 
-  ;; Interpret prog with the one-buffer fast path, or the reference fold when the fast path declines.
+  ;; Interpret prog with the one-buffer fast path (initial buffer capped to the remaining bytes the cap allows this run
+  ;; to emit, checking pending '>' and reserved close tags only when the estimate exceeds room, subject to strbuf's
+  ;; 32-byte minimum), or the reference fold when the fast path declines.
   (def- run-interp ((b SafeHtmlBuilder) (prog str) (vals (vec str))) -> SafeHtmlBuilder
-    (let ((fast (run-fast b prog 0 vals (safehtmlbuilder-stack b) (safehtmlbuilder-pending b) (safehtmlbuilder-depth b)
-                  (safehtmlbuilder-reserved-close-bytes b) (safehtmlbuilder-meta b) (strbuf-new (run-cap prog vals)))))
+    (let* ((w (safehtmlbuilder-w b)) (room (fxshr w 26)) (est (run-cap prog vals))
+           (cap (if (fx<= est room) est
+                  (let ((lim (fx+ room (fx+ (fxand w 1) (stack-close-bytes (shb-eff-stack b) 0)))))
+                    (if (fx> est lim) lim est))))
+           (fast (run-fast b prog 0 vals (safehtmlbuilder-stack b) w (strbuf-new cap))))
       (if (null fast) (run-slow b prog 0 vals) fast)))
 
   ;; b with plan p recorded in its metadata.
@@ -962,7 +962,7 @@
       ((null hit) (run-interp (with-plan b (plan-marker prog 0)) prog vals))
       ((fx= (progplan-state hit) 2) (run-interp b prog vals))
       ((fx= (progplan-state hit) 0)
-       (let ((p (plan-loop prog 0 (make-planacc nil nil 0 0 0 0 0 0 -1 nil nil)))) (run-cached (with-plan b p) prog vals p)))
+       (let ((p (plan-loop prog 0 (make-planacc 0 nil -1 nil nil)))) (run-cached (with-plan b p) prog vals p)))
       (t (let ((r (run-plan b hit vals))) (if (null r) (run-interp b prog vals) r)))))
 
   ;; Apply builder program prog over operands vals (see section 6b): a loop body's repeated program runs from its
@@ -971,72 +971,54 @@
   (def html-sb-run ((b SafeHtmlBuilder) (prog str) (vals (vec str))) -> SafeHtmlBuilder
     (cond
       ((fx= (len prog) 0) b)
-      ((or (shbmeta-overflowed (safehtmlbuilder-meta b)) (fx> (safehtmlbuilder-drop b) 0) (safehtmlbuilder-ignored-void b))
-       (run-slow b prog 0 vals))
+      ((not (fx= (fxand (safehtmlbuilder-w b) 8) 0)) (run-slow b prog 0 vals))
       (t (run-cached b prog vals (find-plan prog (shbmeta-plans (safehtmlbuilder-meta b)))))))
 
   ;; Nesting depth after sealing b, computed without sealing.
   (def- shb-eff-depth ((b SafeHtmlBuilder)) -> i64
-    (if (shb-pending-void-p b) (fx- (safehtmlbuilder-depth b) 1) (safehtmlbuilder-depth b)))
+    (let ((w (safehtmlbuilder-w b))) (fx- (w-depth w) (fxand (fxshr w 1) 1))))
 
   ;; Open-element stack after sealing b, computed without sealing.
   (def- shb-eff-stack ((b SafeHtmlBuilder)) -> (list sym)
-    (if (shb-pending-void-p b) (cdr (safehtmlbuilder-stack b)) (safehtmlbuilder-stack b)))
+    (let ((st (safehtmlbuilder-stack b))) (if (fx= (fxand (safehtmlbuilder-w b) 2) 0) st (cdr st))))
 
   ;; True iff a complete block (script, live root) may start at b: not overflowed, outside dropped subtrees, at an
   ;; effective depth below 128 and not inside an RCDATA element.
   (def- shb-block-ok-p ((b SafeHtmlBuilder)) -> bool
-    (and (not (shb-over-p b))
-         (fx= (safehtmlbuilder-drop b) 0)
-         (fx< (shb-eff-depth b) 128)
-         (not (rcdata-top-p (shb-eff-stack b)))))
+    (and (fx= (fxand (safehtmlbuilder-w b) 12) 0) (fx< (shb-eff-depth b) 128)))
 
-  ;; Seal b, then append the complete markup s whose deepest element sits at nesting lvl, with new metadata m.
-  (def- shb-emit-block ((b SafeHtmlBuilder) (s str) (lvl i64) (m ShbMeta)) -> SafeHtmlBuilder
-    (let ((b1 (shb-seal b)))
-      (make-safehtmlbuilder (cons s (safehtmlbuilder-chunks b1)) (safehtmlbuilder-stack b1) nil
-        (safehtmlbuilder-depth b1) 0 nil (fx+ (safehtmlbuilder-total-bytes b1) (len s))
-        (safehtmlbuilder-reserved-close-bytes b1) (shb-meta-deeper m lvl))))
+  ;; Seal b (a block may start there), then append the complete markup s whose deepest element sits at nesting lvl,
+  ;; setting state flags and metadata m; b only overflows when s does not fit the cap.
+  (def- shb-emit-block ((b SafeHtmlBuilder) (s str) (lvl i64) (flags i64) (m ShbMeta)) -> SafeHtmlBuilder
+    (let* ((b1 (shb-seal b)) (w (w-emit (safehtmlbuilder-w b1) (len s))))
+      (if (fx< w 0) (shb-overflow b)
+        (make-safehtmlbuilder (cons s (safehtmlbuilder-chunks b1)) (safehtmlbuilder-stack b1) (fxor (w-deeper w lvl) flags) m))))
 
   ;; Emit "<!doctype html>" as the very first bytes of an empty top-level document (no-op otherwise).
   (def html-sb-doctype ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
-    (let ((m (safehtmlbuilder-meta b)))
-      (cond
-        ((or (shb-over-p b) (fx> (safehtmlbuilder-drop b) 0) (pairp (safehtmlbuilder-stack b))
-             (fx> (safehtmlbuilder-total-bytes b) 0) (shbmeta-has-doc-root m) (safehtmlbuilder-pending b)
-             (safehtmlbuilder-ignored-void b))
-         b)
-        ((shb-fits-p b 15) (shb-emit-block b "<!doctype html>" 0 (shbmeta-with-has-doc-root m t)))
-        (t (shb-overflow b)))))
+    (if (or (not (fx= (fxand (safehtmlbuilder-w b) 8) 0)) (pairp (safehtmlbuilder-stack b)) (fx> (shb-total b) 0)) b
+      (shb-emit-block b "<!doctype html>" 0 16 (safehtmlbuilder-meta b))))
+
+  ;; Bytes b emitted and reserved so far: exactly the emitted bytes when no element is open.
+  (def- shb-total ((b SafeHtmlBuilder)) -> i64
+    (fx- (shbmeta-max-bytes (safehtmlbuilder-meta b)) (fxshr (safehtmlbuilder-w b) 26)))
 
   ;; Open the trusted stream container <div id="aw-live-root"> (at most once per document; closed by html-sb-close).
-  ;; All checks run before sealing; 23 output bytes plus the 6-byte reserved "</div>" must fit the cap.
   (def html-sb-live-root-open ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
-    (let ((m (safehtmlbuilder-meta b)))
-      (cond
-        ((or (not (shb-block-ok-p b)) (shbmeta-has-live-root m)) b)
-        ((not (shb-fits-p b 29)) (shb-overflow b))
-        (t
-         (let* ((b1 (shb-seal b))
-                (d (fx+ (safehtmlbuilder-depth b1) 1)))
-           (make-safehtmlbuilder (cons "<div id=\"aw-live-root\">" (safehtmlbuilder-chunks b1))
-             (cons 'div (safehtmlbuilder-stack b1)) nil d 0 nil (fx+ (safehtmlbuilder-total-bytes b1) 23)
-             (fx+ (safehtmlbuilder-reserved-close-bytes b1) 6) (shb-meta-deeper (shbmeta-with-has-live-root m t) d)))))))
+    (if (or (not (shb-block-ok-p b)) (not (fx= (fxand (safehtmlbuilder-w b) 128) 0))) b
+      (shb-push-container b "<div id=\"aw-live-root\">" 'div 128 1)))
 
   ;; Emit <script type="application/json" id="aw-..."> with the HJsonScript rules (valid reserved id other than
   ;; aw-live-root, not already emitted, RFC 8259 payload). Refusals are no-ops; a byte-cap miss overflows.
   (def html-sb-json-script ((b SafeHtmlBuilder) (id str) (json-str str)) -> SafeHtmlBuilder
-    (let ((m (safehtmlbuilder-meta b)))
-      (if (or (not (shb-block-ok-p b)) (not (esc/valid-json-script-id-p id)) (esc/str-member-p id (shbmeta-script-ids m)))
+    (let* ((m (safehtmlbuilder-meta b)) (ids (shbmeta-script-ids m)))
+      (if (or (not (shb-block-ok-p b)) (not (esc/valid-json-script-id-p id)) (esc/str-member-p id ids))
         b
         (match (html-escape-json-script json-str)
           ((res/Err _) b)
           ((res/Ok safe-js)
-           (let ((s (cat "<script type=\"application/json\" id=\"" id "\">" safe-js "</script>")))
-             (if (shb-fits-p b (len s))
-               (shb-emit-block b s (fx+ (shb-eff-depth b) 1)
-                 (shbmeta-with-script-ids m (cons id (shbmeta-script-ids m))))
-               (shb-overflow b))))))))
+           (shb-emit-block b (cat "<script type=\"application/json\" id=\"" id "\">" safe-js "</script>") (fx+ (shb-eff-depth b) 1) 0
+             (shbmeta-with-script-ids m (cons id ids))))))))
 
   ;; Emit the manifest-only classic bootstrap <script src nonce defer> with the HScriptBootstrap rules (manifest hit
   ;; with a local single-slash URL and a valid CSP nonce). Refusals are no-ops; a byte-cap miss overflows.
@@ -1047,10 +1029,8 @@
                (esc/html-local-single-slash-p src)
                (not (esc/html-url-has-bad-byte-p src 0 (len src)))
                (html-nonce-valid-p nonce))
-        (let ((s (cat "<script src=\"" (html-escape-attr src) "\" nonce=\"" nonce "\" defer></script>")))
-          (if (shb-fits-p b (len s))
-            (shb-emit-block b s (fx+ (shb-eff-depth b) 1) (safehtmlbuilder-meta b))
-            (shb-overflow b)))
+        (shb-emit-block b (cat "<script src=\"" (html-escape-attr src) "\" nonce=\"" nonce "\" defer></script>") (fx+ (shb-eff-depth b) 1)
+          0 (safehtmlbuilder-meta b))
         b)))
 
   ;; Structural refusal code at the post-seal depth and stack, or 0 when frag can be embedded.
@@ -1086,26 +1066,20 @@
   ;; embed-why at b, evaluated on the post-seal state of b without sealing it, so a refusal never consumes a pending
   ;; void tag (1 when b overflowed, 2 inside a dropped subtree).
   (def- embed-refusal ((b SafeHtmlBuilder) (frag SafeHtml)) -> i64
-    (let ((m (safehtmlbuilder-meta b)))
+    (let* ((m (safehtmlbuilder-meta b)) (w (safehtmlbuilder-w b)) (k (if (fx= (fxand w 8) 0) 0 (shbmeta-skip m))))
       (cond
-        ((shbmeta-overflowed m) 1)
-        ((fx> (safehtmlbuilder-drop b) 0) 2)
-        (t (embed-why frag (shb-eff-depth b) (shb-eff-stack b) (safehtmlbuilder-total-bytes b) (shbmeta-has-doc-root m)
-             (shbmeta-has-live-root m) (fx> (shbmeta-form-depth m) 0) (fx> (shbmeta-interactive-depth m) 0)
+        ((fx< k 0) 1)
+        ((fx> k 1) 2)
+        (t (embed-why frag (shb-eff-depth b) (shb-eff-stack b) (shb-total b) (not (fx= (fxand w 16) 0))
+             (not (fx= (fxand w 128) 0)) (not (fx= (fxand w 16777216) 0)) (not (fx= (fxand w 33554432) 0))
              (shbmeta-script-ids m))))))
 
-  ;; Seal b and append the pre-sealed bytes of frag, merging its metadata.
-  (def- shb-embed-apply ((b SafeHtmlBuilder) (frag SafeHtml)) -> SafeHtmlBuilder
-    (let* ((b1 (shb-seal b)) (m (safehtmlbuilder-meta b)) (d (safehtmlbuilder-depth b1)) (lvl (fx+ d (safehtml-max-depth frag)))
-           (s (doc-raw-str frag)))
-      (make-safehtmlbuilder (cons s (safehtmlbuilder-chunks b1)) (safehtmlbuilder-stack b1) nil d 0 nil
-        (fx+ (safehtmlbuilder-total-bytes b1) (len s)) (safehtmlbuilder-reserved-close-bytes b1)
-        (make-shbmeta (shbmeta-max-bytes m) nil (if (fx> lvl (shbmeta-max-depth m)) lvl (shbmeta-max-depth m))
-          (or (shbmeta-has-doc-root m) (safehtml-has-doc-root frag)) (shbmeta-form-depth m) (shbmeta-interactive-depth m)
-          (or (shbmeta-contains-form m) (safehtml-contains-form frag))
-          (or (shbmeta-contains-interactive m) (safehtml-contains-interactive frag))
-          (esc/prepend-ids (safehtml-script-ids frag) (shbmeta-script-ids m))
-          (or (shbmeta-has-live-root m) (safehtml-has-live-root frag)) (shbmeta-plans m)))))
+  ;; Seal b and append the pre-sealed bytes of frag, which fit the cap, merging its metadata into the sealed builder's.
+  (def- shb-embed-apply ((b0 SafeHtmlBuilder) (frag SafeHtml)) -> SafeHtmlBuilder
+    (let* ((b (shb-seal b0)) (m (safehtmlbuilder-meta b)) (w (safehtmlbuilder-w b)) (s (doc-raw-str frag)))
+      (make-safehtmlbuilder (cons s (safehtmlbuilder-chunks b)) (safehtmlbuilder-stack b)
+        (fxor (w-deeper (fx- w (fxshl (len s) 26)) (fx+ (w-depth w) (safehtml-max-depth frag))) (fxshl (frag-flags frag) 4))
+        (shbmeta-with-script-ids m (esc/prepend-ids (safehtml-script-ids frag) (shbmeta-script-ids m))))))
 
   ;; Embed a pre-sealed SafeHtml. A structural refusal (see embed-refusal) returns b unchanged; bytes beyond the cap
   ;; make b overflowed (sticky) without sealing or emitting.
@@ -1124,31 +1098,27 @@
         ((shb-fits-p b (safehtml-nbytes frag)) (res/Ok (shb-embed-apply b frag)))
         (t (res/Err "html-builder: byte limit exceeded")))))
 
-  ;; Close every open element (always within the cap: their close tags are reserved).
+  ;; Close every open element (always within the cap: their close tags are reserved) of a builder that has not
+  ;; overflowed.
   (def- shb-close-all ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
-    (if (or (fx> (safehtmlbuilder-drop b) 0) (pairp (safehtmlbuilder-stack b)))
-      (shb-close-all (html-sb-close b))
-      b))
+    (if (null (safehtmlbuilder-stack b)) b
+      (shb-close-all (html-sb-close b))))
 
-  ;; Seal a fully closed builder: one exact-capacity buffer receives every chunk; metadata is carried over.
-  (def- shb-seal-doc ((b SafeHtmlBuilder)) -> SafeHtml
-    (let* ((m (safehtmlbuilder-meta b))
-           (tot (safehtmlbuilder-total-bytes b))
-           ((sb !strbuf) (strbuf-new tot)))
+  ;; Close every open element and seal a builder that has not overflowed: one exact-capacity buffer receives every
+  ;; chunk; metadata is carried over.
+  (def- shb-seal-doc ((b0 SafeHtmlBuilder)) -> SafeHtml
+    (let* ((b (shb-close-all b0)) (w (safehtmlbuilder-w b)) (tot (shb-total b)) ((sb !strbuf) (strbuf-new tot)))
       (make-safehtml (strbuf-to-str (esc/push-chunks! sb (reverse (safehtmlbuilder-chunks b)))) nil tot nil 1
-        (shbmeta-max-depth m) (shbmeta-has-doc-root m) (shbmeta-contains-form m)
-        (shbmeta-contains-interactive m) (reverse (shbmeta-script-ids m)) nil (shbmeta-has-live-root m))))
+        (fxand (fxshr w 16) 255) (not (fx= (fxand w 16) 0)) (not (fx= (fxand w 32) 0)) (not (fx= (fxand w 64) 0))
+        (reverse (shbmeta-script-ids (safehtmlbuilder-meta b))) nil (not (fx= (fxand w 128) 0)))))
 
   ;; Close every open element and seal the document into an unforgeable SafeHtml (the empty document if the builder
   ;; overflowed its byte cap).
-  (def html-sb-finish ((b SafeHtmlBuilder)) -> SafeHtml
-    (let ((c (shb-close-all b)))
-      (if (shb-over-p c) (make-safehtml "" nil 0 nil 1 0 nil nil nil nil nil nil) (shb-seal-doc c))))
+  (def html-sb-finish ((b SafeHtmlBuilder)) -> SafeHtml (if (shb-over-p b) (dx-empty) (shb-seal-doc b)))
 
   ;; html-sb-finish that reports an overflowed builder as Err instead of the empty document.
   (def html-sb-finish-checked ((b SafeHtmlBuilder)) -> (res/Result SafeHtml str)
-    (let ((c (shb-close-all b)))
-      (if (shb-over-p c) (res/Err "html-builder: byte limit exceeded") (res/Ok (shb-seal-doc c)))))
+    (if (shb-over-p b) (res/Err "html-builder: byte limit exceeded") (res/Ok (shb-seal-doc b))))
 
   ;; Materialize doc as an opaque send-safe stream fragment, refusing deferred table pages, document roots,
   ;; duplicate aw-* script ids, the live root container, depth > 128 and more than 256 KiB of bytes.
