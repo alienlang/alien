@@ -423,8 +423,8 @@
     (let ((allow 16777216) (base 104857600) (fp (ma/make-fp-box)))
       (ffi-write-i32 opts 0 (ma/k-w-copy))
       (ffi-write-i32 opts 12 (ma/k-be-mtl-req))
-      ;; 1. Retry succeeds on 2nd measurement.
-      (ma/write-fp-box fp base (+ (+ base allow) 1048576) (- (+ base allow) 4096) 3)
+      ;; 1. Retry succeeds at the exact footprint allowance.
+      (ma/write-fp-box fp base (+ (+ base allow) 1048576) (+ base allow) 3)
       (ma/set-fp-hook fp)
       (let* ((rc1 (ma/open-path q-path opts out-m err))
              (m1 (ffi-read-ptr out-m 0))

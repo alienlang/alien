@@ -8,7 +8,7 @@
           validator-parts validator-defs nolibc-objs leaf-obj counters-obj counters-path
           audit-gap wasm-mem-objs wasm-fp-obj fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
-          text-native-objs open-native-objs build-metal-native-obj build-metal-e3-obj
+          text-native-objs open-native-objs metal-objs build-metal-native-obj build-metal-e3-obj
           build-metal-apple-e3-obj build-fs-core-pair build-open-native-pair)
 
   ;; Map an Alien target triple to (fs-target fmt plat minos) for build_fs_leaf_obj.aln, or nil if unsupported.
@@ -41,7 +41,7 @@
                                (cond ((member (sh/basename src) (list "ampk_whisper_s.als" "ampk_ops_vision_s.als")) (list "--optimize-size" "--allow-fp-simd"))
                                      ((or (s/starts-with src "ext/ml_mobile/open/ampk_open")
                                           (equal qdef (validator-defs))
-                                          (equal (sh/basename src) "ampk_xxh64_e11_s.als")) (list "--optimize-size"))
+                                          (member (sh/basename src) (list "ampk_xxh64_e11_s.als" "ampk_metal_meta_s.als"))) (list "--optimize-size"))
                                      (t nil))
                                flags) "")))))
 
@@ -337,11 +337,17 @@
 
   ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
   (def build-metal-native-obj ((src str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
-    (build-open-leaf-one src "" tgt out))
+    (build-open-leaf-one src (if (s/contains tgt "apple") "xa-mlm-metal-apple-src" "xa-mlm-metal-meta-src") tgt out))
 
   ;; Compile freestanding Typed Alien-S metal_e3_native.o (portable) or metal_apple_e3_native.o (Apple probes/ops).
   (def build-metal-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (build-open-leaf-one "ext/ml_mobile/ampk_metal_e3_s.als" "" tgt out))
+
+  ;; The two Metal objects behind ampk_run.c, for links that list their own C units and leaves.
+  (def metal-objs ((src str) (tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (let* ((meta (cat dir "/metal_meta-" tgt ".o")) (e3 (cat dir "/metal_e3-" tgt ".o"))
+           (r (build-metal-native-obj src tgt meta)) (r2 (if (fx= (at r 0) 0) (build-metal-e3-obj tgt e3) r)))
+      (if (fx= (at r2 0) 0) (list meta e3) (error (cat "metal leaves " tgt ": " (at r2 1) (at r2 2))))))
 
   ;; Build the Apple-only Metal probes separately from the portable metadata leaf.
   (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)

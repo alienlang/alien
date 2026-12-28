@@ -36,7 +36,7 @@
   (def- core-unit-p ((path str)) -> bool
     (or (s/contains path "ampk_fenv")
         (s/contains path "ampk_run") (s/contains path "ampk_sample") (s/contains path "ampk_tok")
-        (s/contains path "ampk_metal_meta") (hosted-unit-p path)))
+        (hosted-unit-p path)))
 
   ;; Unit filters remove hosted, attention, or core and attention units.
   (def- unit-drop-p ((p str) (k i64)) -> bool

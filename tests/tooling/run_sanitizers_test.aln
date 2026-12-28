@@ -140,8 +140,7 @@
     (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
-          "ext/ml_mobile/ampk_metal_meta.c")))
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c")))
 
 ;; The ml_mobile rt_runtime_state inputs, with the pool-audit callbacks and the C entries that give them a checked type.
 (def- mlm-rt-state-srcs ((wd str)) -> (list str)
@@ -209,7 +208,8 @@
                      "--visibility" "hidden" "--out" (sh/path-join wd out-name))
                (if (equal qdef "") (list "--file" src) (list "--src" src "--quoted-def" qdef))
                (cond ((member (sh/basename src) (list "ampk_whisper_s.als" "ampk_ops_vision_s.als")) (list "--optimize-size" "--allow-fp-simd"))
-                     ((or (s/starts-with src "ext/ml_mobile/open/ampk_open")
+                     ((or (equal qdef "xa-mlm-metal-meta-src")
+                          (s/starts-with src "ext/ml_mobile/open/ampk_open")
                           (equal qdef (mlm-validator-defs))
                           (equal src "ext/ml_mobile/leaves/ampk_view_leaf_s.als")
                           (equal src "ext/ml_mobile/ampk_xxh64_e11_s.als")) (list "--optimize-size"))
@@ -986,7 +986,7 @@
                                                        "ext/ml_mobile/open/ampk_open_proc_s.als" ""
                                                        "mlm_open_native_proc.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile metal_meta_native.o build"
-                                                       "ext/ml_mobile/ampk_metal_meta_leaf_s.als" ""
+                                                       "ext/ml_mobile/ampk_metal_meta_s.als" "xa-mlm-metal-meta-src"
                                                        "mlm_metal_meta_native.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile metal_e3_native.o build"
                                                        "ext/ml_mobile/ampk_metal_e3_s.als" ""

@@ -72,7 +72,6 @@ static inline uint16_t ampk_f32_to_f16(float f) {
     if (rem > half || (rem == half && (h & 1u))) h += 1u;
     return (uint16_t)(sign | h);
 }
-static inline float ampk_rne_small(float v) { const float magic = 12582912.0f; float t = v + magic; return t - magic; }
 static inline float ampk_fmax(float a, float b) { if (a > b) return a; if (b > a) return b; return a == 0.0f ? 0.0f : a; }
 static inline float ampk_fmin(float a, float b) { if (a < b) return a; if (b < a) return b; return a == 0.0f ? -0.0f : a; }
 static inline float ampk_relu(float x) { return x > 0.0f ? x : 0.0f; }

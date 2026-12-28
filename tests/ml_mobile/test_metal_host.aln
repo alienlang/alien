@@ -24,7 +24,7 @@
         (cons "rt-metal-abi" (list "tests/ml_mobile/runtime/rt_metal_host_abi.aln"))
         (cons "gate-oracle" (list "tests/ml_mobile/runtime/rt_metal_gate.aln"))
         (cons "open-native" (list "ext/ml_mobile/open/ampk_open_layout_s.als"))
-        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))
+        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_s.als"))
         (cons "metal-qual" (list "lib/ml_mobile/metal_qual.aln"))))
 
 ;; Lookup single input file by group name.
@@ -277,7 +277,7 @@
         "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"
-        "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_metal_meta.c"))
+        "ext/ml_mobile/ampk_open.c"))
 
 ;; Compile a list of C source files into per-tier .o files linked into rt_metal_host.
 (def- compile-c-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str)))
@@ -462,51 +462,27 @@
           (if (and (fx= (at ra 0) 0) (s/contains (at ra 1) "[PASS]") (not (s/contains (at ra 1) "[FAIL]")))
             (progn
               (print (cat "[PASS] " (cat label (cat ": " (s/trim (at ra 1))))))
-              (if mutants (mg/c-mutants cc dir base (cons rt-obj shared) (list pq pf16 pf32 pvad)) 0))
+              (if mutants (mg/c-mutants cc dir (input-of "metal-native") base (cons rt-obj shared) (list pq pf16 pf32 pvad)) 0))
             (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat (at ra 1) (at ra 2)))))) 1)))))))
 
-;; Verify -ffreestanding (with system headers visible, NO -nostdlibinc and NO -DAMPK_FREESTANDING)
-;; compiles ampk_metal_meta.c and links the row check, the plan gate, and metal_meta_native.o with -nostdlib
-;; (zero libc references).
+;; Link the shipped metal_{meta,e3}_native.o with -nostdlib and no undefined symbols: zero libc references.
 (def- run-freestanding-nolibc-canary ((cc (? str)) (dir str) (is-mac bool)) -> i64 (!io !fs !fs-ro !exec)
   (cond
-    (is-mac (tc/skip "metal host freestanding no-libc canary: ELF static -nostdlib skipped on Darwin"))
+    (is-mac (tc/skip "metal host freestanding no-libc canary: ELF -nostdlib skipped on Darwin"))
     ((null cc) (tc/skip "metal host freestanding no-libc canary: clang not found"))
-    (t (let* ((fdir (cat dir "/fs_nolibc"))
-              (_ (sh/mkdir-p fdir))
-              (stub-c (cat fdir "/stub.c"))
-              (_ (write-file stub-c
-                             (cat "#include \"ampk_metal.h\"\n"
-                                  "void _start(void) { size_t n; "
-                                  "(void)ampk_metal_plan_eligible(NULL, NULL, NULL, NULL);\n"
-                                  "(void)ampk_metal_qual_entry_valid(ampk_metal_qual_table(&n)); }\n")))
-              (meta-o (cat fdir "/meta.o"))
-              (stub-o (cat fdir "/stub.o"))
-              (leaf-o (cat fdir "/metal_meta_native.o"))
-              (e3-o (cat fdir "/metal_e3_native.o"))
-              (bin (cat fdir "/fs_nolibc_bin"))
-              (fl (list "-std=c11" "-Os" "-ffreestanding" "-fno-builtin" "-fno-stack-protector"
-                        "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"))
-              (c1 (sh/exec-cmd (cons cc (append fl (list "-c" "ext/ml_mobile/ampk_metal_meta.c" "-o" meta-o))) ""))
-              (c2 (if (fx= (at c1 0) 0)
-                    (sh/exec-cmd (cons cc (append fl (list "-c" stub-c "-o" stub-o))) "")
-                    c1))
+    (t (let* ((leaf-o (cat dir "/nolibc_metal_meta_native.o")) (e3-o (cat dir "/nolibc_metal_e3_native.o"))
+              (c1 (tc/build-metal-native-obj (input-of "metal-native") (tc/host-alien-target) leaf-o))
+              (c2 (if (fx= (at c1 0) 0) (tc/build-metal-e3-obj (tc/host-alien-target) e3-o) c1))
               (c3 (if (fx= (at c2 0) 0)
-                    (tc/build-metal-native-obj (input-of "metal-native") (tc/host-alien-target) leaf-o)
-                    c2))
-              (c3b (if (fx= (at c3 0) 0)
-                     (tc/build-metal-e3-obj (tc/host-alien-target) e3-o)
-                     c3))
-              (c4 (if (fx= (at c3b 0) 0)
-                    (sh/exec-cmd (list cc "-nostdlib" "-static" "-Wl,--gc-sections" "-Wl,-e,_start"
-                                       stub-o meta-o leaf-o e3-o "-o" bin) "")
-                    c3b)))
-         (if (fx= (at c4 0) 0)
+                    (sh/exec-cmd (list cc "-nostdlib" "-shared" "-Wl,-z,defs" leaf-o e3-o "-o"
+                                       (cat dir "/nolibc_metal.so")) "")
+                    c2)))
+         (if (fx= (at c3 0) 0)
            (progn
-             (print (cat "[PASS] metal host freestanding no-libc canary: -ffreestanding (system headers "
-                         "visible) linked the plan gate + metal_{meta,e3}_native.o with -nostdlib"))
+             (print (cat "[PASS] metal host freestanding no-libc canary: metal_{meta,e3}_native.o linked with "
+                         "-nostdlib -z defs"))
              0)
-           (progn (print-err (cat "[FAIL] metal host freestanding no-libc canary: " (at c4 2))) 1))))))
+           (progn (print-err (cat "[FAIL] metal host freestanding no-libc canary: " (at c3 2))) 1))))))
 
 ;; Parse CLI args: [--fast|--full] SCRATCH_DIR -> #(ok tier scratch).
 (def- parse-args ((args (list str)) (tier str) (scratch (? str))) -> (vec any)

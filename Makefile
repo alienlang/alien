@@ -2630,7 +2630,7 @@ MLM_TYPED_UNITS := cpu-tiers pool
 MLM_FS_MINOS := $(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),)
 MLM_WT_TARGET := $(if $(DARWIN_HOST),aarch64-apple-none,$(MLM_FS_TARGET))
 MLM_WT_SRCS := $(MLM_DIR)/leaves/ampk_tok_e9_s.als $(MLM_DIR)/ampk_xxh64_e11_s.als
-MLM_NATIVE_TYPED := metal_meta_leaf metal_e3
+MLM_NATIVE_TYPED := metal_e3
 MLM_OPEN_DIR := $(MLM_DIR)/open
 MLM_OPEN_PROC_SRC := $(MLM_OPEN_DIR)/ampk_open_proc_s.als
 # Audit ELF on every host and preserve dead-strip metadata when emitting Mach-O.
@@ -2658,7 +2658,7 @@ MLM_ABI_SRC := $(MLM_DIR)/ampk_validate_plan_s.als
 MLM_VALIDATORS := $(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_ABI_SRC)
 MLM_UNITS := ampk_tier_neon ampk_tier_wasm ampk_tier_wasm_relaxed ampk_ops_text ampk_ops_full_attn
 # The cold scalar/dispatch, open, pool, state, sampler and tokenizer units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_cpu ampk_run ampk_tok ampk_pool ampk_open ampk_wasm ampk_wasi ampk_metal_meta
+MLM_COLD_UNITS := ampk_cpu ampk_run ampk_tok ampk_pool ampk_open ampk_wasm ampk_wasi
 # Match the freestanding leaves: cold C adapters return status codes and do not need asynchronous stack traces.
 MLM_COLD_FLAGS := -Oz -fno-asynchronous-unwind-tables
 MLM_TEST_JOBS ?= 4
@@ -2725,7 +2725,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(MLM_DIR)/text/ampk_ops_text_s.als \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
 	$(MLM_DIR)/runtime/ampk_cpu_tiers_s.als $(MLM_DIR)/ampk_pool_s.als $(MLM_DIR)/runtime/build_pool.aln \
-	$(MLM_DIR)/ampk_math_e10_s.als $(MLM_WT_SRCS) $(MLM_DIR)/ampk_whisper_s.als \
+	$(MLM_DIR)/ampk_math_e10_s.als $(MLM_DIR)/ampk_metal_meta_s.als $(MLM_WT_SRCS) $(MLM_DIR)/ampk_whisper_s.als \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
@@ -2737,7 +2737,9 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(call MLM_TYPED_BUILD,$(MLM_OPEN_DIR)/ampk_open_layout_s.als,open_native_fits,--optimize-size)
 	$(call MLM_TYPED_BUILD,$(MLM_OPEN_PROC_SRC),open_native_proc,--optimize-size)
 	$(call MLM_TYPED_BUILD,$(MLM_OPEN_DIR)/ampk_open_s.als,ampk_open_s,--optimize-size)
-	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_metal_meta_leaf_s.als,metal_meta_native)
+	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src $(MLM_DIR)/ampk_metal_meta_s.als \
+		--quoted-def $(if $(DARWIN_HOST),xa-mlm-metal-apple-src,xa-mlm-metal-meta-src) --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
+		$(MLM_FS_MINOS) --visibility hidden --optimize-size --out $(MLM_BUILD)/metal_meta_native.o
 	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_metal_e3_s.als,metal_e3_native)
 	$(call MLM_TYPED_BUILD,$(MLM_OPEN_DIR)/ampk_host_s.als,host_e3_native)
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_scalar.aln $(MLM_FP_TARGET) $(MLM_BUILD)/ampk_scalar_s.o \

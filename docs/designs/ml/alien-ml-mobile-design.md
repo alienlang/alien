@@ -78,10 +78,11 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32).
     Every symbol is hidden except the seven C entry points of the validators:
     - 8 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
-      - `open_native_{fits,proc}.o` and `metal_meta_native.o` from `ext/ml_mobile/open/ampk_open_{layout,proc}_s.als` and
-        `ampk_metal_meta_leaf_s.als` in `ext/ml_mobile/`.
+      - `open_native_{fits,proc}.o` from `ext/ml_mobile/open/ampk_open_{layout,proc}_s.als`.
       - `ampk_open_s.o` runs the native open sequence and `open_native_proc.o` handles Linux headroom probing.
         `ampk_open.c` executes the requested OS calls and reader callbacks, admits under the ledger lock and closes.
+      - `metal_meta_native.o` from `ext/ml_mobile/ampk_metal_meta_s.als`: qualification, eligibility, plan gate
+        and stats. `ampk_run.c` keeps the open and hook mutexes, the test hooks and the host probe.
       - `metal_e3_native.o` from `ampk_metal_e3_s.als` and `host_e3_native.o` from `open/ampk_host_s.als`.
         Apple `metal_apple_e3_native.o` uses `ext/ml_mobile/metal/ampk_metal_apple_e3_s.als`.
       - `ampk_validate_plan_s.o`, one module joined from three sources. `ext/ml_mobile/ampk_validate_plan_s.als` holds

@@ -59,7 +59,7 @@
         (cons "hf-clip" (list "tests/ml_mobile/vision_data/vision_hf_clip_vit_base_patch32_pr15.json"))
         (cons "pillow" (list "tests/ml_mobile/vision_data/vision_pillow_goldens.txt"))
         (cons "open-native" (list "ext/ml_mobile/open/ampk_open_layout_s.als"))
-        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))))
+        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_s.als"))))
 
 ;; Lookup single input path from suite-inputs.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -673,8 +673,7 @@
       "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
             "ext/ml_mobile/ampk_run.c"
-        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
-        "ext/ml_mobile/ampk_metal_meta.c"))
+        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"))
 
 ;; The DotProd, I8MM and FP-environment objects every hosted build links, compiled with cc, opt and extra flags:
 ;; (dp i8 fenv) or nil after printing the compiler error.
@@ -1153,6 +1152,7 @@
                 (c3 (if (fx= (at (car e10r) 0) 0)
                       (let ((tail (append (cdr e10r) (tc/nolibc-objs (input-of "mem") (input-of "io") dir)
                                           (tc/runtime-leaves (input-of "open-native") "aarch64-linux" dir t)
+                                          (tc/metal-objs (input-of "metal-native") "aarch64-linux" dir)
                                           (list alno dp i8 fenv "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-DAMPK_SPEECH_STRONG=1"

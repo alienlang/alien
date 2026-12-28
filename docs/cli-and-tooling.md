@@ -167,7 +167,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   with `-DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1` on the cold units, plus freestanding Typed Alien-S
   `open_native_fits.o` and `open_native_proc.o` ([`ext/ml_mobile/open/ampk_open_layout_s.als`](../ext/ml_mobile/open/ampk_open_layout_s.als)),
   `ampk_open_s.o` ([`ext/ml_mobile/open/ampk_open_s.als`](../ext/ml_mobile/open/ampk_open_s.als), the native open sequence),
-  `metal_meta_native.o` ([`ext/ml_mobile/ampk_metal_meta_leaf_s.als`](../ext/ml_mobile/ampk_metal_meta_leaf_s.als)), `metal_e3_native.o`
+  `metal_meta_native.o` ([`ext/ml_mobile/ampk_metal_meta_s.als`](../ext/ml_mobile/ampk_metal_meta_s.als)), `metal_e3_native.o`
   ([`ext/ml_mobile/ampk_metal_e3_s.als`](../ext/ml_mobile/ampk_metal_e3_s.als)), `host_e3_native.o`
   ([`ext/ml_mobile/open/ampk_host_s.als`](../ext/ml_mobile/open/ampk_host_s.als)), `ampk_validate_plan_s.o`
   (one module: [`ampk_view_s.aln`](../ext/ml_mobile/ampk_view_s.aln), tensor storage, PLAN views and MEMPLAN;

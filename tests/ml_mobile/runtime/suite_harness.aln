@@ -42,16 +42,14 @@
     (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
-          "ext/ml_mobile/ampk_metal_meta.c"))
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"))
 
   ;; Freestanding C units for AArch64 static E2E build.
   (def- a64-c-units () -> (list str)
     (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
-          "ext/ml_mobile/ampk_metal_meta.c"))
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"))
 
   ;; Compile one pure-Alien harness file to a host target object file; returns path or "".
   (def- compile-alien-obj ((label str) (caps str) (src str) (obj str) (tgt str)) -> str (!io !fs-ro !exec)
