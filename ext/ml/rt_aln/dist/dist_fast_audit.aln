@@ -1,0 +1,174 @@
+;; Exact wire codecs and policy for the fast distributed exchange.
+(module dist_fast_audit
+  (export end64 handle? span? width fnv record header audit-record eligible? trusted?
+    verify post-plan words lane-header fatal? env-u32 payload u32?)
+
+  ;; Only bounded string offsets/bytes are fixnums; addresses and extents never use this helper.
+  (def- idx ((x int)) -> i64 (match x ((: k i64) k) (_ (error "unbounded header offset"))))
+  ;; Exact comparison helpers never narrow byte geometry.
+  (def- min ((x int) (y int)) -> int (if (< x y) x y))
+  ;; Exact maximum for adaptive payload geometry.
+  (def- max ((x int) (y int)) -> int (if (> x y) x y))
+  ;; Pointer arithmetic uses exact integers, including an end equal to 2^64.
+  (def end64 () -> int 18446744073709551616)
+  ;; Zero is truthy in Alien; it is never a valid handle here.
+  (def handle? ((x any)) -> bool
+    (match x ((: n int) (and (> n 0) (< n (end64)))) (_ nil)))
+  ;; A nonzero base and a nonnegative, representable byte extent.
+  (def span? ((p any) (n any)) -> bool
+    (and (handle? p) (match n ((: k int) (and (>= k 0) (< k (end64)) (<= (+ p k) (end64)))) (_ nil))))
+  ;; Runtime dtype codes, not the narrower fixnum representation.
+  (def width ((dt int)) -> int
+    (case dt ((0 2 3) 4) ((1 4 5) 8) ((7 8) 2) (9 1) (else 0)))
+  ;; CUDA context-fatal statuses. 704 and 713 deliberately are absent.
+  (def fatal? ((rc int)) -> bool
+    (not (null (member rc '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999)))))
+  ;; FNV-1a with the native seed and unsigned 64-bit multiplication.
+  (def fnv ((s str) (i int) (e int) (h int)) -> int
+    (if (>= i e) h
+      (let* ((lo (mod h 256)) (x (+ (- h lo) (fxxor (idx lo) (byte s (idx i))))))
+        (fnv s (+ i 1) e (mod (* x 1099511628211) (end64))))))
+  ;; Saturate at the uint64 overflow sentinel while still validating all remaining digits.
+  (def- digits ((s str) (i int) (v int)) -> (? int)
+    (if (= i (len s)) v
+      (let ((b (byte s (idx i))))
+        (if (or (< b 48) (> b 57)) nil
+          (digits s (+ i 1) (min (end64) (+ (* v 10) (- b 48))))))))
+  ;; strtoull consumes leading ASCII whitespace, but not trailing junk.
+  (def- skip-space ((s str) (i int)) -> int
+    (if (and (< i (len s)) (member (byte s (idx i)) '(9 10 11 12 13 32)))
+      (skip-space s (+ i 1)) i))
+  ;; Match C's first-byte sign refusal and uint64 saturation, even for signs after whitespace.
+  (def env-u32 ((s any) (dflt int) (limit int)) -> int
+    (if (or (not (stringp s)) (= (len s) 0) (member (byte s 0) '(43 45))) dflt
+      (let* ((i (skip-space s 0)) (sign (and (< i (len s)) (member (byte s (idx i)) '(43 45))))
+             (start (if sign (+ i 1) i)) (neg (and sign (= (byte s (idx i)) 45)))
+             (n (if (= start (len s)) nil (digits s start 0))))
+        (cond ((null n) dflt) ((>= n (end64)) limit)
+          (t (min limit (if neg (mod (- 0 n) (end64)) n)))))))
+  ;; DistPreflight: pg, op, signed sequence, element count, dtype and reduction/root.
+  (def record ((pg int) (op int) (seq int) (n int) (dt int) (arg int)) -> str
+    (if (or (< pg 0) (>= pg 4294967296)) ""
+      (bytes-concat (list (bytes-u32 pg) (bytes-u32 op) (bytes-u64 seq)
+        (bytes-u64 n) (bytes-u32 dt) (bytes-u32 arg)))))
+  ;; Check before narrowing, since bytes-u32 intentionally packs modulo 2^32.
+  (def u32? ((x any)) -> bool
+    (match x ((: n int) (and (>= n 0) (< n 4294967296))) (_ nil)))
+  ;; A header is built only when every u32 field is representable.
+  (def- u32-fields? ((xs list)) -> bool
+    (or (null xs) (and (u32? (car xs)) (u32-fields? (cdr xs)))))
+  ;; A failed build returns nil, never bytes the stage kernel could consume.
+  (def header ((pf str) (rank int) (cap int) (flags int) (g map) (cfg map)) -> (? str)
+    (let ((tn (get g 'trust-n)) (ir (get cfg 'inline)) (tr (get cfg 'trust)) (an (get g 'audit-n))
+          (ar (get cfg 'audit)) (gr (get cfg 'graph)) (ob (get cfg 'os-bytes)) (om (get cfg 'os-mask)) (ot (get cfg 'two)))
+      (if (and (= (len pf) 32) (u32-fields? (list rank cap flags tn ir tr an ar gr ob om ot)))
+        (let ((b (bytes-concat (list "AFX1" (bytes-u32 rank) (bytes-u32 cap) (bytes-u32 flags) pf
+                   (bytes-u64 (get g 'trust-hash)) (bytes-u32 tn) (bytes-u32 ir) (bytes-u32 tr) (bytes-u32 an)
+                   (bytes-u64 (get g 'audit-hash)) (bytes-u32 ar) (bytes-u32 gr) (bytes-u32 ob) (bytes-u32 om)
+                   (bytes-u64 (get cfg 'host)) (bytes-u32 ot) (bytes-u32 0) (bytes-u64 0)))))
+          (cat b (bytes-u64 (fnv b 0 120 1469598103934665603))))
+        nil)))
+  ;; Deferred async record has a disjoint kind and includes bucket partition layout.
+  (def audit-record ((pg int) (kind int) (n int) (dt int) (arg int) (layout int)) -> str
+    (bytes-concat (list (bytes-u32 pg) (bytes-u32 kind) (bytes-u64 n)
+      (bytes-u32 dt) (bytes-u32 arg) (bytes-u64 layout))))
+  ;; Header-only lane audits are a separate fixed-count protocol, always 128 bytes.
+  (def lane-header ((pg int) (g map)) -> (? str)
+    (header (record pg 288 (get g 'lane-k) 0 0 0) (get g 'rank) 0 2
+      (map-merge g (map 'trust-hash 0 'trust-n 0))
+      (map 'inline 0 'trust 0 'audit 0 'graph 0 'os-bytes 0 'os-mask 0 'host 0 'two 0)))
+  ;; Signed schedule codes are decoded explicitly, not by a truthiness test.
+  (def- signed32 ((n int)) -> int (if (>= n 2147483648) (- n 4294967296) n))
+  ;; Payload length of a valid nonempty record; rejected records carry no payload.
+  (def payload ((pf str)) -> int
+    (if (or (not (stringp pf)) (< (len pf) 32)) 0
+      (let ((n (bytes-i64-at pf 16)) (op (signed32 (bytes-u32-at pf 4))))
+        (if (or (< op 0) (< n 0)) 0 (* n (width (bytes-u32-at pf 24)))))))
+  ;; C op codes: 1 reduction, 2 gather, 4 broadcast, 7 all-to-all.
+  (def eligible? ((pf str) (w int) (cap int)) -> bool
+    (if (or (not (stringp pf)) (< (len pf) 32)) nil
+      (let ((op (signed32 (bytes-u32-at pf 4))) (n (bytes-i64-at pf 16))
+            (dt (bytes-u32-at pf 24)) (arg (signed32 (bytes-u32-at pf 28))))
+        (and (> cap 0) (>= n 0) (<= (payload pf) cap)
+          (case op
+            (1 (and (not (null (member dt '(0 1 2 4 7 8)))) (>= arg 0) (<= arg 2)))
+            (2 (> (width dt) 0))
+            (4 (and (> (width dt) 0) (>= arg 0) (< arg w)))
+            (7 (and (> (width dt) 0) (> w 0) (= (mod n w) 0)))
+            (else nil))))))
+  ;; Trusted NCCL admission on a validated request uses byte size, not inline kernel availability.
+  (def trusted? ((pf str) (w int) (cap int) (count int) (forced bool)) -> bool
+    (if (or (not (stringp pf)) (< (len pf) 32)) nil
+      (let ((op (signed32 (bytes-u32-at pf 4))) (n (bytes-i64-at pf 16)))
+        (and (not forced) (> w 1) (> cap 0) (>= count 0) (< count 4294967296) (< count 64) (>= n 0)
+          (or (= op 1) (and (= op 7) (= (mod n w) 0)))
+          (<= (payload pf) cap)))))
+  ;; Header words are passed as by-value kernel parameters, not pinned host DMA inputs.
+  (def words ((b str) (i int) (acc list)) -> list
+    (if (< i 0) acc (words b (- i 8) (cons (bytes-u64-at b (idx i)) acc))))
+  ;; Post kernel index, grid dimensions, payload offset and copy chunk bytes.
+  (def post-plan ((op int) (dt int) (n int) (nb int) (w int) (rank int) (root int) (stride int)) -> vec
+    (if (= op 1)
+      (vec (case dt (0 0) (1 1) ((7 8) 2) (2 3) (4 4) (else -1))
+        (max 1 (min 1024 (/ (+ n 255) 256))) 1 128 0)
+      (let* ((cb (if (= op 7) (/ nb w) nb)) (rows (if (= op 4) 1 w))
+             (off (+ 128 (case op (7 (* cb rank)) (4 (* stride root)) (else 0)))))
+        (vec 6 (max 1 (min 64 (/ (+ cb 1023) 1024))) rows off cb))))
+  ;; Reads a field from an already length-checked array of compact headers.
+  (def- u ((b str) (j int) (o int)) -> int (bytes-u32-at b (idx (+ (* j 128) o))))
+  ;; Full-width unsigned hash fields.
+  (def- q ((b str) (j int) (o int)) -> int (bytes-u64-at b (idx (+ (* j 128) o))))
+  ;; Minimum over every rank, with limits clamped after negotiation.
+  (def- min-field ((b str) (w int) (o int) (j int) (m int)) -> int
+    (if (= j w) m (min-field b w o (+ j 1) (min m (u b j o)))))
+  ;; First malformed rank, including checksum, rank identity and the issued capacity.
+  (def- malformed ((b str) (mine str) (w int) (cap int) (j int)) -> int
+    (cond ((= j w) -1)
+      ((or (not (string-eq-at b (idx (* j 128)) "AFX1")) (not (= (u b j 4) j)) (not (= (u b j 8) cap))
+        (not (= (u b j 8) (u mine 0 8)))
+        (not (= (q b j 120) (fnv b (* j 128) (+ (* j 128) 120) 1469598103934665603)))) j)
+      (t (malformed b mine w cap (+ j 1)))))
+  ;; History comparison is against the local submitted header, never rank 0.
+  (def- history ((b str) (mine str) (w int) (co int) (ho int) (j int)) -> int
+    (cond ((= j w) -1)
+      ((or (not (= (u b j co) (u mine 0 co))) (not (= (q b j ho) (q mine 0 ho)))) j)
+      (t (history b mine w co ho (+ j 1)))))
+  ;; Local rejection wins over schedule differences, but not malformed/history failures.
+  (def- rejected-rank ((b str) (w int) (j int)) -> int
+    (cond ((= j w) -1) ((< (signed32 (u b j 20)) 0) j) (t (rejected-rank b w (+ j 1)))))
+  ;; Gather permits unequal counts and flags; all other records require both equal.
+  ;; Every rank count must be non-negative; stale headers compare against mine.
+  (def- mismatch ((b str) (mine str) (w int) (check bool) (j int)) -> int
+    (cond ((= j w) -1)
+      ((or (< (bytes-i64-at b (idx (+ (* j 128) 32))) 0)
+        (not (= (u b j 16) (u mine 0 16))) (not (= (u b j 20) (u mine 0 20)))
+        (not (= (q b j 24) (q mine 0 24))) (not (= (u b j 40) (u mine 0 40)))
+        (not (= (u b j 44) (u mine 0 44)))
+        (and check (not (= (q b j 32) (q mine 0 32))))
+        (and (not (= (u mine 0 20) 2)) (not (= (u b j 12) (u mine 0 12))))) j)
+      (t (mismatch b mine w check (+ j 1)))))
+  ;; Accumulates every count, inline eligibility and uniform ride decision.
+  (def- scan ((b str) (mine str) (w int) (im int) (j int) (counts vec) (top int) (elig bool) (rode bool)) -> vec
+    (if (= j w) (vec counts top elig rode)
+      (let* ((pf (sub b (idx (+ (* j 128) 16)) (idx (+ (* j 128) 48)))) (n (bytes-i64-at pf 16)))
+        (scan b mine w im (+ j 1) (vec-push counts n) (max top (payload pf))
+          (and elig (eligible? pf w im)) (and rode (= (u b j 12) 1) (= (q b j 32) (q mine 0 32)))))))
+  ;; Verdict: status, bad rank, negotiated limits, counts, rode. No rank-local env clamps.
+  (def verify ((all str) (mine str) (w int) (cap int) (check bool)) -> vec
+    (if (or (< w 1) (> w 256) (not (= (len all) (* w 128))) (not (= (len mine) 128)))
+      (vec 1 -1 nil (vec) nil)
+      (let* ((bad (malformed all mine w cap 0)) (tr (history all mine w 56 48 0)) (au (history all mine w 68 72 0)))
+        (cond ((>= bad 0) (vec 1 bad nil (vec) nil)) ((>= tr 0) (vec 2 tr nil (vec) nil))
+          ((>= au 0) (vec 3 au nil (vec) nil))
+          (t (let* ((im (* 256 (/ (min 1048576 (min (/ 131072 w) (min-field all w 60 0 4294967295))) 256)))
+                    (lim (map 'inline im 'trust (min 1073741824 (min-field all w 64 0 4294967295))
+                      'audit (min 1048576 (min-field all w 80 0 4294967295))
+                      'cap (min cap im) 'graph (if (= (min-field all w 84 0 4294967295) 0) 0 1)))
+                    (rej (rejected-rank all w 0)) (dif (mismatch all mine w check 0))
+                    (s (scan all mine w im 0 (vec) 0 t t)))
+              (cond ((>= rej 0) (vec 4 rej lim (at s 0) nil))
+                ((>= dif 0) (vec 5 dif lim (at s 0) nil))
+                (t (let* ((top (at s 1)) (up (* 256 (/ (+ top 255) 256)))
+                          (next (cond ((at s 2) (min up im)) ((> top im) 0) (t (get lim 'cap)))))
+                    (vec 0 -1 (put lim 'cap next) (at s 0) (at s 3)))))))))))
+)

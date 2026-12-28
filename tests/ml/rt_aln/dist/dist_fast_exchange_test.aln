@@ -1,0 +1,1474 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;; Strict multi-rank runtime tests. No peer header is synthesized: all ranks submit
+;; through the real runtime into one shared NCCL barrier before any rank completes.
+(import dist_fast_exchange :as fx)
+(import dist_fast_audit :as a)
+(import str :as s)
+(import ml.bin_codec :as bc)
+
+;; Static driver tag; all simulator state is data in the explicitly threaded cookie.
+(struct Mock (strict bool))
+;; Bounded byte-array indices only; full-width addresses remain int throughout.
+(def- idx ((n int)) -> i64 (match n ((: x i64) x) (_ (error "mock index overflow"))))
+;; The public byte codec exposes 32-bit packing; half values use its low two bytes.
+(def- bytes-u16 ((v int)) -> str (sub (bytes-u32 v) 0 2))
+;; Decode two bytes without reading beyond the final half element.
+(def- bytes-u16-at ((b str) (o i64)) -> i64 (+ (byte b o) (* 256 (byte b (+ o 1)))))
+;; NUL bytes without source-language escape assumptions.
+(def- zeros ((n int)) -> str (s/repeat (sub (bytes-u32 0) 0 1) n))
+;; Nonzero high addresses exercise both unsigned halves of the address space.
+(def- src ((r int)) -> int (+ 4611686018427392000 (* r 1048576)))
+;; Output addresses exceed the signed 64-bit midpoint.
+(def- dst ((r int)) -> int (+ 9223372036854779904 (* r 1048576)))
+;; Every stream is a full-width, live handle, never a default-stream sentinel.
+(def- stream ((r int) (lane int)) -> int (+ 9223372036854775850 (* r 16) lane))
+;; One communicator identity is shared across the simulated ranks.
+(def- comm () -> int 4611686018427388500)
+;; Mock objects: kind, byte extent, owner rank, data or kernel name.
+(def- os ((c map)) -> map (get-or c 'objects (map)))
+;; Add a live resource with a full-width key.
+(def- obj ((c map) (h int) (tag sym) (n int) (owner int) (data any)) -> map
+  (put c 'objects (put (os c) h (vec tag n owner data))))
+;; Aliases point at host allocation ownership rather than copying its bytes.
+(def- unalias ((c map) (p int)) -> int (get-or (get-or c 'aliases (map)) p p))
+;; Locate a containing region, independent of the runtime's span predicate.
+(def- locate-loop ((c map) (ks list) (p int) (n int)) -> any
+  (if (null ks) nil
+    (let* ((h (car ks)) (o (get (os c) h)))
+      (if (and (member (at o 0) '(mem host)) (>= p h) (>= n 0) (<= (+ p n) (+ h (at o 1))))
+        (cons h o) (locate-loop c (cdr ks) p n)))))
+;; Exact half-open region check, including address-zero refusal.
+(def- locate ((c map) (p int) (n int)) -> any
+  (if (or (<= p 0) (< n 0) (> (+ p n) 18446744073709551616)) nil
+    (locate-loop c (map-keys (os c)) (unalias-range c p) n)))
+;; Mapped host aliases also resolve interior pointers.
+(def- alias-loop ((c map) (ks list) (p int)) -> int
+  (if (null ks) p
+    (let* ((h (car ks)) (base (get (get c 'aliases) h)) (o (get (os c) base)))
+      (if (and (>= p h) (< p (+ h (at o 1)))) (+ base (- p h)) (alias-loop c (cdr ks) p)))))
+;; Resolve only host-device aliases; ordinary device addresses stay unchanged.
+(def- unalias-range ((c map) (p int)) -> int (alias-loop c (map-keys (get-or c 'aliases (map))) p))
+;; Reads fail hard if the mock's own object bounds are violated.
+(def- read-mem ((c map) (p int) (n int)) -> str
+  (let* ((p (unalias-range c p)) (o (locate c p n)))
+    (if (null o) (error "MOCK_READ_BOUNDS")
+      (sub (at (cdr o) 3) (idx (- p (car o))) (idx (+ (- p (car o)) n))))))
+;; Writes preserve every byte outside the checked target interval.
+(def- write-mem ((c map) (p int) (b str)) -> map
+  (let* ((p (unalias-range c p)) (found (locate c p (len b))))
+    (if (null found) (error "MOCK_WRITE_BOUNDS")
+      (let* ((h (car found)) (o (cdr found)) (old (at o 3)) (off (idx (- p h)))
+             (data (cat (sub old 0 off) b (sub old (+ off (len b)) (len old)))))
+        (obj c h (at o 0) (at o 1) (at o 2) data)))))
+;; Resource kind uses live handle identity, not ranges or truthiness.
+(def- kind? ((c map) (h any) (tag sym)) -> bool
+  (let ((o (get (os c) h))) (and (not (null o)) (eq (at o 0) tag))))
+;; Stream watermarks are submitted, synchronized, owner rank.
+(def- ss ((c map)) -> map (get-or c 'streams (map)))
+;; All live streams of the owner must join before destruction or unscoped readback.
+(def- quiet-loop? ((c map) (ks list) (owner int)) -> bool
+  (or (null ks)
+    (let ((v (get (ss c) (car ks))))
+      (and (or (not (= (at v 2) owner)) (= (at v 0) (at v 1)))
+        (quiet-loop? c (cdr ks) owner)))))
+;; The independent mock rejects a missing stream as well as a busy owner.
+(def- quiet? ((c map) (owner int)) -> bool (quiet-loop? c (map-keys (ss c)) owner))
+;; Mark submitted work before the driver can fail or the host can read it.
+(def- bump ((c map) (h int)) -> map
+  (let ((v (get (ss c) h)))
+    (if (null v) (error "MOCK_LIVE_STREAM") (put c 'streams (put (ss c) h (vec (+ (at v 0) 1) (at v 1) (at v 2)))))))
+;; Return a raw status and cookie; success zero is never interpreted as false.
+(def- reply ((c map) (rc int) (v any)) -> fx/Reply (fx/make-Reply rc v c))
+;; New allocations use monotonically increasing unsigned high addresses.
+(def- allocate ((c map) (tag sym) (n int)) -> fx/Reply
+  (let* ((h (get-or c 'next 13835058055282229248)) (owner (get c 'rank))
+         (data (if (and (eq tag 'host) (= n 64) (get c 'dirty-verdict))
+                 (cat (bytes-u64 4294967297) (s/repeat "D" 56)) (zeros n)))
+         (next (put (obj c h tag n owner data) 'next (+ h 4194304))))
+    (reply next 0 h)))
+;; Decode independent payload values for all supported inline reduction dtypes.
+(def- decode ((b str) (dt int) (i int)) -> any
+  (let ((o (idx (* i (a/width dt)))))
+    (case dt
+      (0 (bc/bits-to-f32 (bytes-u32-at b o))) (1 (bits->f64 (bytes-u64-at b o)))
+      (7 (bc/bits-to-f16 (bytes-u16-at b o))) (8 (bc/bits-to-bf16 (bytes-u16-at b o)))
+      (2 (let ((v (bytes-u32-at b o))) (if (>= v 2147483648) (- v 4294967296) v)))
+      (3 (bytes-u32-at b o)) (4 (bytes-i64-at b o)) (else (error "MOCK_DTYPE")))))
+;; Independent scalar packing rounds once to half or bf16.
+(def- encode ((v any) (dt int)) -> str
+  (case dt
+    (0 (bytes-u32 (bc/f32-to-bits (f64 v)))) (1 (bytes-u64 (f64->bits (f64 v))))
+    (7 (bytes-u16 (bc/f16-to-bits (f64 v)))) (8 (bytes-u16 (bc/bf16-to-bits (f64 v))))
+    ((2 3) (bytes-u32 v)) (4 (bytes-u64 v)) (else (error "MOCK_PACK_DTYPE"))))
+;; Rank-order scalar sum/max; float mean pre-multiplies each rank's term.
+(def- reduction ((c map) (in int) (stride int) (w int) (dt int) (op int) (i int) (r int) (acc any) (mean f64)) -> any
+  (if (= r w)
+    (if (and (= op 1) (member dt '(2 4))) (/ acc w) acc)
+    (let* ((v (decode (read-mem c (+ in (* r stride)) (* (+ i 1) (a/width dt))) dt i))
+           (v (if (and (= op 1) (not (member dt '(2 4)))) (* (f64 v) mean) v))
+           (next
+             (cond
+               ((= r 0) v)
+               ((= op 2) (if (> v acc) v acc))
+               (t (+ acc v)))))
+      (reduction c in stride w dt op i (+ r 1) next mean))))
+;; Gated post kernels compare all protocol words selected by the existing emitter.
+(def- gate-words? ((x str) (y str) (offs list)) -> bool
+  (or (null offs) (and (= (bytes-u32-at x (car offs)) (bytes-u32-at y (car offs)))
+    (gate-words? x y (cdr offs)))))
+;; Global gate also prevents stores for any local rejection, including rank zero.
+(def- gate-all? ((c map) (base int) (stride int) (w int) (rank int) (j int)) -> bool
+  (or (= j w)
+    (let* ((own (read-mem c (+ base (* rank stride)) 128)) (cur (read-mem c (+ base (* j stride)) 128)))
+      (and (gate-words? own cur '(0 8 12 16 20 24 28 32 36 40 44 48 52 56 68 72 76))
+        (< (bytes-u32-at cur 20) 2147483648) (gate-all? c base stride w rank (+ j 1))))))
+;; A real allgather round is complete only after every rank actually submitted it.
+(def- gather-complete? ((rows map) (w int) (j int) (count int)) -> bool
+  (or (= j w) (let ((r (get rows j)))
+    (and (not (null r)) (= (at r 2) count) (gather-complete? rows w (+ j 1) count)))))
+;; Copy real rank blocks into one rank's receive region in rank order.
+(def- gather-copy ((c map) (rows map) (recv int) (count int) (w int) (j int)) -> map
+  (if (= j w) c
+    (gather-copy (write-mem c (+ recv (* j count)) (at (get rows j) 7))
+      rows recv count w (+ j 1))))
+;; Resolve every recipient of a complete multi-rank barrier.
+(def- gather-recipients ((c map) (rows map) (count int) (w int) (j int)) -> map
+  (if (= j w) c (gather-recipients (gather-copy c rows (at (get rows j) 1) count w 0) rows count w (+ j 1))))
+;; A stream fence only waits on rounds that this stream submitted.
+(def- resolve-gathers ((c map) (keys list) (h int)) -> any
+  (if (null keys) (cons 0 c)
+    (let* ((k (car keys)) (rows (get (get c 'gathers) k)) (own (get rows (at (get (ss c) h) 2))))
+      (if (or (null own) (not (= (at own 4) h))) (resolve-gathers c (cdr keys) h)
+        (let ((w (at own 5)) (n (at own 2)))
+          (if (not (gather-complete? rows w 0 n)) (cons -600 c)
+            (let ((next (gather-recipients c rows n w 0)))
+              (resolve-gathers (put next 'gathers (del (get next 'gathers) k)) (cdr keys) h))))))))
+;; Compact header writeback happens before the device verdict gate, just like PTX.
+(def- write-headers ((c map) (base int) (stride int) (hd int) (w int) (j int)) -> map
+  (if (= j w) c (write-headers (write-mem c (+ hd (* j 128)) (read-mem c (+ base (* j stride)) 128))
+    base stride hd w (+ j 1))))
+;; Post reductions really write scalar output bytes, not a precomputed success token.
+(def- reduce-write ((c map) (ps vec) (dt int) (i int) (acc list)) -> map
+  (if (= i (at ps 4)) (write-mem c (at ps 0) (bytes-concat (reverse acc)))
+    (reduce-write c ps dt (+ i 1) (cons (encode (reduction c (at ps 1) (at ps 2) (at ps 3) dt (at ps 5) i 0 0 (bits->f64 (at ps 7))) dt) acc))))
+;; Chunk picking exercises the actual launch rows and pointer offsets.
+(def- pick-write ((c map) (ps vec) (rows int) (j int)) -> map
+  (if (= j rows) c
+    (pick-write (write-mem c (+ (at ps 0) (* j (at ps 4)))
+      (read-mem c (+ (at ps 1) (* j (at ps 2))) (at ps 4))) ps rows (+ j 1))))
+;; Lane audits compare async histories and write a generation-tagged sticky verdict.
+(def- audit-bad ((c map) (ps vec) (j int)) -> int
+  (if (= j (at ps 1)) -1
+    (let ((own (read-mem c (+ (at ps 0) (* (at ps 2) 128)) 128))
+          (cur (read-mem c (+ (at ps 0) (* j 128)) 128)))
+      (if (and (= (bytes-u32-at cur 4) j) (gate-words? own cur '(0 8 12 16 20 24 28 32 36 40 44 68 72 76)))
+        (audit-bad c ps (+ j 1)) j))))
+;; A prior verdict from this generation must never be overwritten by a later audit.
+(def- audit-write ((c map) (ps vec)) -> map
+  (let* ((j (audit-bad c ps 0)) (old (bytes-u64-at (read-mem c (at ps 3) 64) 0)))
+    (if (or (< j 0) (and (= (/ old 4294967296) (at ps 4)) (> (mod old 4294967296) 0))) c
+      (write-mem c (at ps 3) (cat (bytes-u64 (+ (* (at ps 4) 4294967296) (+ j 1)))
+        (bytes-u32 (at ps 5)) (zeros 52))))))
+;; Execute one post job only after its allgather really resolved.
+(def- post-job ((c map) (job vec)) -> map
+  (let* ((name (at job 0))
+         (ps (at job 1))
+         (rows (at job 2)))
+    (if (equal name "alien_fx_audit")
+      (audit-write c ps)
+      (let* ((red (s/starts-with name "alien_fx_reduce_"))
+             (base (at ps (if red 8 5)))
+             (hd (at ps (if red 9 6)))
+             (rank (at ps (if red 10 7)))
+             (c (write-headers c base (at ps 2) hd (at ps 3) 0)))
+        (cond
+          ((not (gate-all? c base (at ps 2) (at ps 3) rank 0)) c)
+          (red
+           (reduce-write c ps (cond ((equal name "alien_fx_reduce_f32") 0) ((equal name "alien_fx_reduce_f64") 1)
+             ((equal name "alien_fx_reduce_half") (if (= (at ps 6) 1) 8 7))
+             ((equal name "alien_fx_reduce_i32") 2) (t 4)) 0 nil))
+          ((= (at ps 4) 0) c)
+          (t (pick-write c ps rows 0)))))))
+;; Each stream keeps its own queue and sync watermark; syncing another stream does not count.
+(def- post-jobs ((c map) (jobs list) (h int) (keep list)) -> map
+  (cond
+    ((null jobs) (put c 'jobs (reverse keep)))
+    ((= (at (car jobs) 3) h)
+     (post-jobs (post-job c (car jobs)) (cdr jobs) h keep))
+    (t (post-jobs c (cdr jobs) h (cons (car jobs) keep)))))
+;; Typed collectives enqueue real rank arguments; barriers validate equal op/count/dtype/root.
+(def- coll-rows-ok? ((rows map) (w int) (j int) (ref vec)) -> bool
+  (or (= j w) (let ((r (get rows j)))
+    (and (not (null r)) (equal (at r 0) (at ref 0))
+      (= (at (at r 1) 2) (at (at ref 1) 2)) (= (at (at r 1) 3) (at (at ref 1) 3))
+      (= (at (at r 1) 4) (at (at ref 1) 4)) (coll-rows-ok? rows w (+ j 1) ref)))))
+;; Collectives use an independent rank source list, with no schedule-header fabrication.
+(def- coll-reduce ((c map) (rows map) (dt int) (op int) (n int) (w int) (i int) (r int) (acc any)) -> any
+  (if (= r w)
+    (if (= op 1) (/ acc w) acc)
+    (let* ((args (at (get rows r) 1))
+           (v (decode (read-mem c (at args 0) (* n (a/width dt))) dt i))
+           (next
+             (cond
+               ((= r 0) v)
+               ((= op 2) (if (> v acc) v acc))
+               (t (+ acc v)))))
+      (coll-reduce c rows dt op n w i (+ r 1) next))))
+;; Reduce-scatter receives a per-rank count, but reads a full concatenated input on each rank.
+(def- coll-reduce-bytes ((c map) (rows map) (a0 vec) (scatter bool) (i int) (acc list)) -> str
+  (let* ((count (at a0 2)) (w (at a0 7)) (dt (at a0 3))
+         (n (if scatter (* count w) count)) (off (if scatter (* count (at a0 8)) 0)))
+    (if (= i count) (bytes-concat (reverse acc))
+      (coll-reduce-bytes c rows a0 scatter (+ i 1)
+        (cons (encode (coll-reduce c rows dt (at a0 4) n w (+ i off) 0 0) dt) acc)))))
+;; Gather, broadcast and transpose chunks have distinct rank-order references.
+(def- coll-copy-bytes ((c map) (rows map) (tag sym) (a0 vec) (rank int) (j int) (acc list)) -> str
+  (let* ((w (at a0 7)) (nb (* (at a0 2) (a/width (at a0 3)))))
+    (cond ((eq tag 'nccl-broadcast) (read-mem c (at (at (get rows (at a0 4)) 1) 0) nb))
+      ((= j w) (bytes-concat (reverse acc)))
+      (t (let* ((src (at (at (get rows j) 1) 0)) (chunk (if (eq tag 'nccl-alltoall) (/ nb w) nb))
+                (off (if (eq tag 'nccl-alltoall) (* rank chunk) 0)))
+           (coll-copy-bytes c rows tag a0 rank (+ j 1) (cons (read-mem c (+ src off) chunk) acc)))))))
+;; One completed typed NCCL round writes every destination.
+(def- coll-results ((c map) (rows map) (ref vec) (w int) (j int)) -> map
+  (if (= j w) c
+    (let* ((args (at (get rows j) 1)) (tag (at ref 0))
+           (b (if (member tag '(nccl-allreduce nccl-reducescatter))
+                (coll-reduce-bytes c rows args (eq tag 'nccl-reducescatter) 0 nil)
+                (coll-copy-bytes c rows tag args j 0 nil))))
+      (coll-results (write-mem c (at args 1) b) rows ref w (+ j 1)))))
+;; Unknown or incomplete NCCL outcomes are failures, never silent success.
+(def- resolve-colls ((c map) (keys list) (h int)) -> any
+  (if (null keys) (cons 0 c)
+    (let* ((k (car keys)) (rows (get (get c 'colls) k)) (own (get rows (at (get (ss c) h) 2))))
+      (if (or (null own) (not (= (at (at own 1) 6) h))) (resolve-colls c (cdr keys) h)
+        (let ((w (at (at own 1) 7)))
+          (if (not (coll-rows-ok? rows w 0 own)) (cons -601 c)
+            (let ((c (coll-results c rows own w 0)))
+              (resolve-colls (put c 'colls (del (get c 'colls) k)) (cdr keys) h))))))))
+;; Stage launch executes by-value words and valid payload bytes, then queues post work separately.
+(def- launch-call ((c map) (args vec)) -> fx/Reply
+  (let* ((f (at args 0)) (h (at args 4)) (ps (at args 5)) (name (at (get (os c) f) 3)) (c (bump c h)))
+    (if (equal name "alien_fx_stage")
+      (let* ((header (pack-words ps 3 nil)) (header (corrupt-header c header)) (nb (at ps 2))
+             (b (if (= nb 0) header (cat header (read-mem c (at ps 1) nb)))))
+        (reply (write-mem c (at ps 0) b) 0 nil))
+      (let* ((device (cond ((equal name "alien_fx_audit") (at ps 3))
+                           ((s/starts-with name "alien_fx_reduce_") (at ps 9)) (t (at ps 6))))
+             (page (unalias-range c device))
+             (c (put c 'writers (put (get-or c 'writers (map)) page h))))
+        (reply (put c 'jobs (append (get-or c 'jobs nil) (list (vec name ps (at args 2) h)))) 0 nil)))))
+;; Protocol corruption is injected before NCCL takes its actual stage snapshot.
+(def- corrupt-header ((c map) (header str)) -> str
+  (if (not (= (get-or c 'corrupt-rank -1) (get c 'rank))) header
+    (let* ((o (get c 'corrupt-off)) (b (mod (+ (byte header o) 1) 256)))
+      (cat (sub header 0 o) (sub (bytes-u32 b) 0 1) (sub header (+ o 1) 128)))))
+;; Parameter header bytes independently reconstruct the C wire words.
+(def- pack-words ((ps vec) (i i64) (acc list)) -> str
+  (if (= i (len ps)) (bytes-concat (reverse acc)) (pack-words ps (+ i 1) (cons (bytes-u64 (at ps i)) acc))))
+;; Enqueue a rank's real fixed-count allgather, recording one shared round key.
+(def- allgather-call ((c map) (args vec)) -> fx/Reply
+  (let* ((h (at args 4)) (seqs (get-or c 'gseq (map))) (k0 (vec (at args 3) h)) (seq (get-or seqs k0 0))
+         (lane (mod h 16)) (k (vec (at args 3) lane seq)) (gs (get-or c 'gathers (map)))
+         (rows (get-or gs k (map))) (rank (at args 6))
+         (c (put c 'gowners (put (get-or c 'gowners (map)) h (at args 3)))))
+    (if (has rows rank) (reply c -90 nil)
+      (reply (put (put (bump c h) 'gseq (put seqs k0 (+ seq 1))) 'gathers (put gs k (put rows rank (vec-push args (read-mem c (at args 0) (at args 2)))))) 0 nil))))
+;; Typed NCCL calls use the same actual submission barrier for all ranks.
+(def- collective-call ((c map) (op sym) (args vec)) -> fx/Reply
+  (if (and (eq op 'nccl-alltoall) (not (= (mod (at args 2) (at args 7)) 0))) (reply c -601 nil)
+    (let* ((h (at args 6)) (seqs (get-or c 'cseq (map))) (seq (get-or seqs h 0))
+           (k (vec (at args 5) (mod h 16) seq)) (cs (get-or c 'colls (map))) (rows (get-or cs k (map))))
+      (reply (put (put (bump c h) 'cseq (put seqs h (+ seq 1))) 'colls
+        (put cs k (put rows (at args 8) (vec op args)))) 0 nil))))
+;; The simulated communicator identity has one owned handle per rank.
+(def- comm-live? ((c map) (h int)) -> bool
+  (and (kind? c h 'comm) (not (has (get-or c 'released-comms (map)) (vec h (get c 'rank))))))
+;; Cancel the aborting rank's unfinished round and jobs, without invalidating peer handles.
+(def- cancel-rounds ((rounds map) (ks list) (h int) (rank int)) -> map
+  (if (null ks) rounds
+    (let ((k (car ks)))
+      (cancel-rounds (if (and (= (at k 0) h) (has (get rounds k) rank)) (del rounds k) rounds)
+        (cdr ks) h rank))))
+;; Discard only this communicator and rank's jobs when it aborts with work in flight.
+(def- cancel-jobs ((c map) (jobs list) (comm int) (rank int) (keep list)) -> list
+  (if (null jobs) (reverse keep)
+    (let* ((job (car jobs)) (h (at job 3))
+           (owned (and (= (at (get (ss c) h) 2) rank) (equal (get (get-or c 'gowners (map)) h) comm))))
+      (cancel-jobs c (cdr jobs) comm rank (if owned keep (cons job keep))))))
+;; Abort and destroy both release the local handle; a second destructor is a mock invariant failure.
+(def- release-comm ((c map) (op sym) (h int)) -> fx/Reply
+  (cond ((not (comm-live? c h)) (error "MOCK_COMM_USE_AFTER_RELEASE"))
+    ((and (eq op 'comm-destroy) (not (quiet? c (get c 'rank)))) (reply c -93 nil))
+    (t (let* ((rank (get c 'rank)) (c (put c 'released-comms (put (get-or c 'released-comms (map)) (vec h rank) t))))
+      (if (eq op 'comm-destroy) (reply c 0 nil)
+        (let* ((gs (get-or c 'gathers (map))) (cs (get-or c 'colls (map)))
+               (c (put (put c 'gathers (cancel-rounds gs (map-keys gs) h rank))
+                    'colls (cancel-rounds cs (map-keys cs) h rank)))
+               (c (put c 'jobs (cancel-jobs c (get-or c 'jobs nil) h rank nil))))
+          (reply (put c 'aborts (+ (get-or c 'aborts 0) 1)) 0 nil)))))))
+;; Dirty verdicts must be cleared only while no queued audit can write into the page.
+(def- verdict-idle? ((c map) (jobs list) (page int)) -> bool
+  (or (null jobs)
+    (let ((job (car jobs)))
+      (and (not (and (equal (at job 0) "alien_fx_audit") (= (unalias c (at (at job 1) 3)) page)))
+        (verdict-idle? c (cdr jobs) page)))))
+;; Independent primitive validation and real stream synchronization.
+(def- apply-call ((c map) (op sym) (args vec)) -> fx/Reply
+  (case op
+    (capture-state (if (has (ss c) (at args 0)) (reply c 0 (if (get-or (get-or c 'captures (map)) (at args 0) nil) 1 0)) (reply c -90 nil)))
+    (env (reply c 0 (get (get-or c 'env (map)) (at args 0))))
+    (clock (reply c 0 (+ (get-or c 'clock 0) 1)))
+    ((mem-alloc host-alloc) (allocate c (if (eq op 'mem-alloc) 'mem 'host) (at args 0)))
+    (host-device (if (kind? c (at args 0) 'host)
+      (let ((alias (+ (at args 0) 1048576))) (reply (put c 'aliases (put (get-or c 'aliases (map)) alias (at args 0))) 0 alias)) (reply c -90 nil)))
+    (module-load (if (and (s/contains (at args 0) "alien_fx_stage") (s/contains (at args 0) "alien_fx_audit"))
+      (let ((r (allocate c 'module 0))) (reply (fx/reply-cookie r) 0 (fx/reply-value r))) (reply c -90 nil)))
+    (module-function (if (kind? c (at args 0) 'module)
+      (let* ((h (get-or c 'next 13835058055282229248)) (c (obj c h 'function 0 (get c 'rank) (at args 1))))
+        (reply (put c 'next (+ h 4194304)) 0 h)) (reply c -90 nil)))
+    (launch (if (and (kind? c (at args 0) 'function) (has (ss c) (at args 4))) (launch-call c args) (reply c -90 nil)))
+    (allgather-bytes (if (and (comm-live? c (at args 3)) (not (null (locate c (at args 0) (at args 2))))
+      (not (null (locate c (at args 1) (* (at args 2) (at args 5))))) (has (ss c) (at args 4)))
+      (allgather-call c args) (reply c -90 nil)))
+    ((nccl-allreduce nccl-alltoall nccl-allgather nccl-broadcast nccl-reducescatter)
+      (if (and (comm-live? c (at args 5)) (has (ss c) (at args 6))
+        (not (null (locate c (at args 0) (* (at args 2) (a/width (at args 3))
+          (if (eq op 'nccl-reducescatter) (at args 7) 1))))))
+        (collective-call c op args) (reply c -90 nil)))
+    (stream-sync
+      ;; Model a compute stream waiting on an event behind a lane's NCCL audit.
+      (let* ((h (at args 0)) (lane (get (get-or c 'wait-on (map)) h))
+             (dep (if lane (resolve-gathers c (map-keys (get-or c 'gathers (map))) lane) (cons 0 c)))
+             (g (if (= (car dep) 0) (resolve-gathers (cdr dep) (map-keys (get-or (cdr dep) 'gathers (map))) h) dep))
+             (cols (if (= (car g) 0) (resolve-colls (cdr g) (map-keys (get-or (cdr g) 'colls (map))) h) g)))
+        (if (not (= (car cols) 0)) (reply (cdr cols) (car cols) nil)
+          (let* ((c (post-jobs (cdr cols) (get-or (cdr cols) 'jobs nil) h nil)) (v (get (ss c) h)))
+            (reply (put c 'streams (put (ss c) h (vec (at v 0) (at v 0) (at v 2)))) 0 nil)))))
+    (host-zero (let ((p (at args 0)))
+      (if (and (kind? c p 'host) (verdict-idle? c (get-or c 'jobs nil) p))
+        (reply (write-mem c p (zeros (at args 1))) 0 nil) (reply c -91 nil))))
+    (host-read (let* ((p (at args 0)) (n (at args 1)) (o (locate c p n))
+                      (h (get (get-or c 'writers (map)) p)) (watermark (get (ss c) h)))
+      (if (and (not (null o)) (eq (at (cdr o) 0) 'host)
+            (if (null h) (quiet? c (at (cdr o) 2)) (= (at watermark 0) (at watermark 1))))
+        (reply c 0 (read-mem c p n)) (reply c -91 nil))))
+    ((mem-free host-free module-unload)
+      (let* ((h (at args 0)) (o (get (os c) h)) (tag (case op (mem-free 'mem) (host-free 'host) (else 'module))))
+        (if (and (not (null o)) (eq (at o 0) tag) (quiet? c (at o 2)))
+          (reply (put c 'objects (del (os c) h)) 0 nil) (reply c -92 nil))))
+    ((comm-abort comm-destroy) (release-comm c op (at args 0)))
+    (event-record (if (and (kind? c (at args 0) 'event) (has (ss c) (at args 1))) (reply (bump c (at args 1)) 0 nil) (reply c -94 nil)))
+    (event-destroy (if (kind? c (at args 0) 'event) (reply (put c 'objects (del (os c) (at args 0))) 0 nil) (reply c -94 nil)))
+    (else (reply c -99 nil))))
+;; An attempted abort consumes its handle even if the driver reports a failure.
+(def- fault-reply ((c map) (op sym) (args vec) (rc int)) -> fx/Reply
+  (if (eq op 'comm-abort) (reply (fx/reply-cookie (release-comm c op (at args 0))) rc nil)
+    (reply c rc nil)))
+;; Every call is logged, every call site is independently injectable, including queries and cleanup.
+(impl (fx/DistFastDriver Mock !pure)
+  (def fx-driver-call ((m Mock) (cookie map) (op sym) (args vec)) -> fx/Reply
+    (let* ((n (+ (get-or cookie 'calls 0) 1)) (c (put (put cookie 'calls n) 'trace
+              (append (get-or cookie 'trace nil) (list (vec op args)))))
+           (fail (or (= n (get-or c 'fail-index -1)) (eq op (get-or c 'fail-op 'none)))))
+      (cond
+        (fail (fault-reply (if (get c 'fault-once) (put c 'fail-op 'none) c) op args (get-or c 'fault 700)))
+        ((eq op (get-or c 'fault2-op 'none)) (fault-reply c op args (get-or c 'fault2 700)))
+        ((and (not (eq op 'capture-state)) (get-or c 'forbid-mutation nil)) (reply c -95 nil))
+        ((eq op (get-or c 'zero-op 'none)) (reply c 0 0))
+        (t (apply-call c op args))))))
+;; Fixture creation registers each owner stream, even the non-collective third stream.
+(def- fixture-ranks ((w int) (r int) (states vec) (c map)) -> vec
+  (if (= r w) (vec states c (vec) (vec))
+    (let* ((c (obj (obj c (src r) 'mem 16384 r (zeros 16384)) (dst r) 'mem 131072 r (s/repeat "Z" 131072)))
+           (sm (put (put (put (ss c) (stream r 0) (vec 0 0 r)) (stream r 1) (vec 0 0 r)) (stream r 2) (vec 0 0 r)))
+           (c (put c 'streams sm)) (m (+ 4611686018427389000 (* r 100)))
+           (c (obj c m 'module 0 r "")) (fs (vec (+ m 1) (+ m 2) (+ m 3) (+ m 4) (+ m 5) (+ m 6) (+ m 7) (+ m 8)))
+           (c (function-objs c fs r 0))
+           (st (fx/open-session (list (stream r 0) (stream r 1) (stream r 2)) c))
+           (st (put (put (put st 'module m) 'functions fs) 'cfg
+             (map 'inline 512 'trust 0 'audit 16 'graph 0 'os-bytes 0 'os-mask 0 'host 0 'two 0)))
+           (st (put st 'resources (list (vec 'module-unload m))))
+           (st (fx/put-group st 0 (fx/open-group (comm) r w (stream r 0) (stream r 1)))))
+      (fixture-ranks w (+ r 1) (vec-push states st) c))))
+;; Resolve the same eight kernel names without paying code-generation cost in every scenario.
+(def- function-objs ((c map) (fs vec) (r int) (i i64)) -> map
+  (if (= i 8) c (function-objs (obj c (at fs i) 'function 0 r
+    (nth i '("alien_fx_reduce_f32" "alien_fx_reduce_f64" "alien_fx_reduce_half" "alien_fx_reduce_i32"
+      "alien_fx_reduce_i64" "alien_fx_stage" "alien_fx_pick" "alien_fx_audit"))) fs r (+ i 1))))
+;; World = states, shared cookie, real pending tickets, per-rank results.
+(def- fixture ((w int)) -> vec (fixture-ranks w 0 (vec) (obj (map) (comm) 'comm 0 -1 "")))
+;; Set the adapter rank while sharing every real submission and resource.
+(def- bind-state ((st map) (c map) (r int)) -> map (put st 'cookie (put c 'rank r)))
+;; Update exactly one rank after a real runtime operation.
+(def- save ((world vec) (r i64) (step fx/Step)) -> vec
+  (vec (vec-set (at world 0) r (fx/step-state step)) (get (fx/step-state step) 'cookie) (at world 2) (at world 3)))
+;; Prepare every rank's independent persistent buffers.
+(def- prepare-world ((world vec) (r i64)) -> vec
+  (if (= r (len (at world 0))) world
+    (let* ((st (bind-state (at (at world 0) r) (at world 1) r)) (x (fx/prepare! (make-Mock t) st 0)))
+      (if (not (= (fx/step-rc x) 0)) (error (cat "PREPARE " (str (fx/step-rc x))))
+        (prepare-world (save world r x) (+ r 1))))))
+;; Caller-controlled requests and payload bytes, not synthetic remote headers.
+(def- request ((op int) (dt int) (n int) (arg int) (seq int) (r int)) -> fx/Request
+  (fx/make-Request op seq n dt arg (src r) (dst r) (+ r 1) (+ r 101)))
+;; Different elements and rank payloads make transpose and rank-order errors visible.
+(def- input-bytes ((dt int) (n int) (r int) (i int) (acc list)) -> str
+  (if (= i n) (bytes-concat (reverse acc)) (input-bytes dt n r (+ i 1) (cons (encode (+ (* r 10) i 1) dt) acc))))
+;; Fill actual per-rank input buffers, then build requests.
+(def- inputs ((world vec) (op int) (dt int) (n int) (arg int) (seq int) (r int) (qs vec)) -> vec
+  (if (= r (len (at world 0))) (vec world qs)
+    (let* ((c (write-mem (at world 1) (src r) (input-bytes dt n r 0 nil)))
+           (world (vec (at world 0) c (at world 2) (at world 3))))
+      (inputs world op dt n arg seq (+ r 1) (vec-push qs (request op dt n arg seq r))))))
+;; Submit each real rank before attempting ANY complete/readback.
+(def- submit-world ((world vec) (qs vec) (r i64) (ps vec)) -> vec
+  (if (= r (len qs)) (vec (at world 0) (at world 1) ps (vec))
+    (let* ((st (bind-state (at (at world 0) r) (at world 1) r))
+           (x (fx/submit! (make-Mock t) st 0 (at qs r))))
+      (if (not (= (fx/step-rc x) 0)) (error (cat "SUBMIT " (str (fx/step-rc x))))
+        (submit-world (save world r x) qs (+ r 1) (vec-push ps (fx/step-value x)))))))
+;; Complete every rank and record exact codes, including healthy peer rejections.
+(def- complete-world ((world vec) (r i64) (rs vec)) -> vec
+  (if (= r (len (at world 0))) (vec (at world 0) (at world 1) (at world 2) rs)
+    (let* ((st (bind-state (at (at world 0) r) (at world 1) r))
+           (x (fx/complete! (make-Mock t) st (at (at world 2) r))))
+      (complete-world (save world r x) (+ r 1) (vec-push rs x)))))
+;; Run the protocol with a real shared barrier and no per-rank loopback shortcut.
+(def- round ((world vec) (qs vec)) -> vec (complete-world (submit-world world qs 0 (vec)) 0 (vec)))
+;; Enable adaptive inline capacity by first verifying the request at cap zero.
+(def- warmed ((w int) (op int) (dt int) (n int) (arg int)) -> vec
+  (let* ((x (inputs (prepare-world (fixture w) 0) op dt n arg 1 0 (vec)))) (round (at x 0) (at x 1))))
+;; A counted named assertion is the only way a runtime check earns credit.
+(def- check ((tally int) (name str) (condition bool)) -> int
+  (if condition (+ tally 1) (error (cat "ASSERTION_FAILED: " name))))
+;; Assert every rank's result and group health separately.
+(def- rank-codes ((world vec) (code int) (dead bool) (r i64) (tally int) (tag str)) -> int
+  (if (= r (len (at world 0))) tally
+    (let* ((x (at (at world 3) r)) (g (fx/group (fx/step-state x) 0))
+           (tally (check tally (cat tag "/rc/r" (str r)) (= (fx/step-rc x) code)))
+           (tally (check tally (cat tag "/health/r" (str r)) (equal (get g 'dead) dead))))
+      (rank-codes world code dead (+ r 1) tally tag))))
+;; Reference output is computed from specification formulas, independent of kernel pointer planning.
+(def- expected ((op int) (dt int) (n int) (arg int) (w int) (rank int) (i int) (acc list)) -> str
+  (let ((total (if (= op 2) (* n w) n)))
+    (if (= i total) (bytes-concat (reverse acc))
+      (let ((v (case op
+        (1 (case arg (0 (+ (* w (+ i 1)) (* 10 (/ (* w (- w 1)) 2))))
+             (1 (+ i 1 (* 5 (- w 1)))) (else (+ (* (- w 1) 10) i 1))))
+        (2 (+ (* (/ i n) 10) (mod i n) 1))
+        (4 (+ (* arg 10) i 1))
+        (7 (let ((chunk (/ n w))) (+ (* (/ i chunk) 10) (* rank chunk) (mod i chunk) 1)))
+        (else 0))))
+        (expected op dt n arg w rank (+ i 1) (cons (encode v dt) acc))))))
+;; Each rank checks actual output bytes, ride decision, agreed capacity and count barrier.
+(def- inline-ranks ((world vec) (op int) (dt int) (n int) (arg int) (r i64) (tally int)) -> int
+  (if (= r (len (at world 0))) tally
+    (let* ((w (len (at world 0))) (tag (cat "inline/w" (str w) "/op" (str op) "/dt" (str dt) "/arg" (str arg) "/r" (str r)))
+           (x (at (at world 3) r)) (g (fx/group (at (at world 0) r) 0)) (nb (* n (a/width dt) (if (= op 2) w 1)))
+           (tally (check tally (cat tag "/ride") (at (fx/step-value x) 0)))
+           (tally (check tally (cat tag "/payload") (equal (read-mem (at world 1) (dst r) nb) (expected op dt n arg w r 0 nil))))
+           (tally (check tally (cat tag "/adapt") (= (get g 'cap) (* 256 (/ (+ (* n (a/width dt)) 255) 256))))))
+      (inline-ranks world op dt n arg (+ r 1) tally))))
+;; Run one accepting inline scenario at each width and compare every byte.
+(def- inline-case ((w int) (op int) (dt int) (n int) (arg int) (tally int)) -> int
+  (let* ((world (warmed w op dt n arg)) (x (inputs world op dt n arg 2 0 (vec)))
+         (world (round (at x 0) (at x 1))) (tally (rank-codes world 0 nil 0 tally "inline")))
+    (inline-ranks world op dt n arg 0 tally)))
+;; All six reduction types, all three operators, all three multi-rank widths.
+(def- reduction-cases ((widths list) (dts list) (ops list) (tally int)) -> int
+  (cond ((null widths) tally)
+    ((null dts) (reduction-cases (cdr widths) '(0 1 7 8 2 4) '(0 1 2) tally))
+    ((null ops) (reduction-cases widths (cdr dts) '(0 1 2) tally))
+    (t (reduction-cases widths dts (cdr ops) (inline-case (car widths) 1 (car dts) 8 (car ops) tally)))))
+;; Pick kernels cover transpose, rank-ordered gather and each broadcast root.
+(def- pick-cases ((ws list) (tally int)) -> int
+  (if (null ws)
+    tally
+    (let ((w (car ws)))
+      (->> tally
+        (inline-case w 7 0 (* w 2) 0)
+        (inline-case w 2 2 5 0)
+        (broadcast-roots w 0)
+        (pick-cases (cdr ws))))))
+;; Broadcast off-root source is deliberately handle zero; it must never be staged.
+(def- broadcast-roots ((w int) (root int) (tally int)) -> int
+  (if (= root w) tally
+    (broadcast-roots w (+ root 1) (inline-case w 4 7 7 root tally))))
+;; Alter one rank's request without replacing any generated header.
+(def- rejection-case ((w int) (bad int) (tally int)) -> int
+  (let* ((world (warmed w 1 0 8 0)) (x (inputs world 1 0 8 0 2 0 (vec)))
+         (qs (vec-set (at x 1) (idx bad) (fx/make-Request 1 2 8 0 0 0 (dst bad) 0 (+ bad 101))))
+         (world (round (at x 0) qs)) (tally (rank-codes world -101 nil 0 tally "peer-rejected"))
+         (tally (unchanged-ranks world 32 0 tally "peer-rejected/no-output"))
+         (next (round world (at x 1))))
+    (rank-codes next 0 nil 0 tally "peer-rejected/recovery")))
+;; Output sentinels prove rejected/mismatched schedules cannot write or expose tensors.
+(def- unchanged-ranks ((world vec) (nb int) (r i64) (tally int) (tag str)) -> int
+  (if (= r (len (at world 0))) tally
+    (unchanged-ranks world nb (+ r 1) (check tally (cat tag "/r" (str r))
+      (equal (read-mem (at world 1) (dst r) nb) (s/repeat "Z" nb))) tag)))
+;; Four schedule dimensions and one payload-flag divergence poison every rank consistently.
+(def- mismatch-case ((field int) (tally int)) -> int
+  (let* ((w 4) (world (warmed w 1 0 8 0)) (x (inputs world 1 0 8 0 2 0 (vec)))
+         (q (request (if (= field 0) 7 1) (if (= field 1) 1 0) (if (= field 2) 4 8)
+              (if (= field 3) 2 0) (if (= field 4) 3 2) 1))
+         (world (round (at x 0) (vec-set (at x 1) 1 q)))
+         (tally (rank-codes world -102 t 0 tally (cat "mismatch/field" (str field)))))
+    (unchanged-ranks world 32 0 tally "mismatch/no-output")))
+;; Cross-rank local configuration is negotiated by minimum, never rank-local clamping.
+(def- set-config ((world vec) (r i64) (cfg map)) -> vec
+  (vec (vec-set (at world 0) r (put (at (at world 0) r) 'cfg cfg)) (at world 1) (at world 2) (at world 3)))
+;; Header-only large messages switch the NEXT exchange capacity to zero identically.
+(def- policy-case ((w int) (tally int)) -> int
+  (let* ((world (prepare-world (fixture w) 0)) (cfg (put (get (at (at world 0) 1) 'cfg) 'inline 256))
+         (world (set-config world 1 cfg)) (x (inputs world 1 0 80 0 1 0 (vec)))
+         (world (round (at x 0) (at x 1)))
+         (tally (rank-codes world 0 nil 0 tally "large/header-only")))
+    (policy-ranks world 0 tally)))
+;; Every rank sees the same negotiated minimum and no speculative large output.
+(def- policy-ranks ((world vec) (r i64) (tally int)) -> int
+  (if (= r (len (at world 0))) tally
+    (let* ((g (fx/group (at (at world 0) r) 0)) (x (at (at world 3) r))
+           (tally (check tally "large/header-only/no-ride" (not (at (fx/step-value x) 0))))
+           (tally (check tally "large/header-only/adaptive-zero" (= (get g 'cap) 0)))
+           (tally (check tally "policy/min-inline" (= (get g 'inline) 256))))
+      (policy-ranks world (+ r 1) tally))))
+;; Primitive traces make the equal-count NCCL guarantee observable.
+(def- count-op ((trace list) (op sym) (n int)) -> int
+  (if (null trace) n (count-op (cdr trace) op (+ n (if (eq (at (car trace) 0) op) 1 0)))))
+;; Public poison and cached capture gates must have ZERO adapter attempts, even malformed args.
+(def- pre-gates ((tally int)) -> int
+  (let* ((world (prepare-world (fixture 2) 0)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (st (put st 'cookie (put (get st 'cookie) 'trace nil)))
+         (p (fx/dispatch! (make-Mock t) (put st 'cause 700) 0 "ALLREDUCE" '("malformed")))
+         (tally (check tally "poison-before-parse" (= (fx/step-rc p) -105)))
+         (tally (check tally "poison-zero-driver" (null (get (get (fx/step-state p) 'cookie) 'trace))))
+         (dead (fx/dispatch! (make-Mock t) (fx/put-group st 0 (put (fx/group st 0) 'dead t)) 0 "ALLREDUCE" '("malformed")))
+         (tally (check tally "group-poison-before-parse" (= (fx/step-rc dead) -104)))
+         (tally (check tally "group-poison-zero-driver" (null (get (get (fx/step-state dead) 'cookie) 'trace))))
+         (cap (fx/teardown! (make-Mock t) (put st 'capturing t) 0))
+         (tally (check tally "cached-capture-refusal" (= (fx/step-rc cap) -107)))
+         (tally (check tally "cached-capture-zero-driver" (null (get (get (fx/step-state cap) 'cookie) 'trace))))
+         (c (put (get st 'cookie) 'captures (map (stream 0 2) t)))
+         (cap (fx/teardown! (make-Mock t) (put st 'cookie c) 0))
+         (tally (check tally "live-capture-third-stream-refusal" (= (fx/step-rc cap) -107)))
+         (tally (check tally "live-capture-no-free" (= (count-op (get (get (fx/step-state cap) 'cookie) 'trace) 'mem-free 0) 0))))
+    tally))
+;; Explicit high-address, upper endpoint and handle-zero tests are counted individually.
+(def- address-checks ((tally int)) -> int
+  (let* ((tally (check tally "high-62-valid" (fx/span? 4611686018427387904 128)))
+         (tally (check tally "high-63-valid" (fx/span? 9223372036854775808 128)))
+         (tally (check tally "end64-valid" (fx/span? 18446744073709551615 1)))
+         (tally (check tally "end64-overflow-refused" (not (fx/span? 18446744073709551615 2))))
+         (tally (check tally "zero-pointer-refused-even-empty" (not (fx/span? 0 0))))
+         (tally (check tally "zero-handle-refused" (not (fx/handle? 0))))
+         (tally (check tally "negative-pointer-refused" (not (fx/span? -1 4))))
+         (tally (check tally "negative-size-refused" (not (fx/span? 123 -1))))
+         (tally (check tally "alien-zero-is-truthy" (if 0 t nil)))) tally))
+;; Fatal codes poison immediately; nonfatal 704/713 must not be reclassified.
+(def- fatal-cases ((codes list) (tally int)) -> int
+  (if (null codes) tally
+    (let* ((world (prepare-world (fixture 2) 0)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+           (c (put (put (put (get st 'cookie) 'trace nil) 'fail-op 'mem-alloc) 'fault (car codes)))
+           (r (fx/fx-call! (make-Mock t) (put st 'cookie c) 'mem-alloc (vec 64)))
+           (fatal (not (member (car codes) '(704 713)))) (s0 (fx/step-state r))
+           (tally (check tally (cat "fatal-code/" (str (car codes))) (= (get s0 'cause) (if fatal (car codes) 0))))
+           (calls (get (get s0 'cookie) 'calls)) (r2 (fx/teardown! (make-Mock t) s0 0))
+           (tally (if fatal (check tally "fatal-zero-subsequent-driver" (= calls (get (get (fx/step-state r2) 'cookie) 'calls))) tally)))
+      (fatal-cases (cdr codes) tally))))
+;; Async enqueues every rank's actual collective, auditing ahead of the sixteenth.
+(def- async-ranks ((world vec) (qs vec) (layout int) (r i64)) -> vec
+  (if (= r (len qs)) world
+    (let* ((st (bind-state (at (at world 0) r) (at world 1) r))
+           (x (fx/async! (make-Mock t) st 0 (at qs r) (if (and (= r 1) (not (= layout 0))) layout 0))))
+      (if (not (= (fx/step-rc x) 0)) (error (cat "ASYNC " (str (fx/step-rc x))))
+        (async-ranks (save world r x) qs layout (+ r 1))))))
+;; Lane synchronization returns the sticky device verdict after true owner-stream drains.
+(def- lane-ranks ((world vec) (r i64) (rs vec)) -> vec
+  (if (= r (len (at world 0))) (vec (at world 0) (at world 1) (at world 2) rs)
+    (let* ((st (bind-state (at (at world 0) r) (at world 1) r)) (x (fx/lane-sync! (make-Mock t) st 0)))
+      (lane-ranks (save world r x) (+ r 1) (vec-push rs x)))))
+;; Drive async program order identically, with optional per-rank bucket-layout divergence.
+(def- async-rounds ((world vec) (qs vec) (n int) (layout int)) -> vec
+  (if (= n 0) world (async-rounds (async-ranks world qs layout 0) qs (- n 1) layout)))
+;; Default interval, no host wait at enqueue, and running hash comparison on next exchange.
+(def- async-case ((w int) (bad bool) (tally int)) -> int
+  (let* ((world (warmed w 1 0 8 0)) (x (inputs world 1 0 8 0 2 0 (vec)))
+         (world (async-rounds (at x 0) (at x 1) 15 (if bad 55 0)))
+         (before (count-op (get (at world 1) 'trace) 'stream-sync 0))
+         (tally (check tally "async-before-16/no-lane-audit" (= (get (fx/group (at (at world 0) 0) 0) 'lane-k) 0)))
+         (world (async-ranks world (at x 1) (if bad 55 0) 0))
+         (tally (check tally "async-16/lane-audit" (= (get (fx/group (at (at world 0) 0) 0) 'lane-k) 1)))
+         (tally (check tally "async-16/no-host-wait" (= before (count-op (get (at world 1) 'trace) 'stream-sync 0))))
+         (world (lane-ranks world 0 (vec)))
+         (tally (rank-codes world (if bad -102 0) bad 0 tally "async/lane-verdict")))
+    (if bad tally
+      (let* ((world (round world (at x 1))) (tally (rank-codes world 0 nil 0 tally "async/next-verified")))
+        (check tally "async/history-reset" (= (get (fx/group (at (at world 0) 0) 0) 'audit-n) 0))))))
+;; Deferred mismatch is caught even before a lane audit threshold is reached.
+(def- deferred-case ((tally int)) -> int
+  (let* ((world (warmed 4 1 0 8 0)) (x (inputs world 1 0 8 0 2 0 (vec)))
+         (world (async-rounds (at x 0) (at x 1) 3 77))
+         (world (lane-ranks world 0 (vec))) (world (round world (at x 1))))
+    (rank-codes world -102 t 0 tally "async/deferred-hash")))
+;; Trusted path submissions are real NCCL calls and fold exact records in runtime state.
+(def- trusted-ranks ((world vec) (qs vec) (r i64)) -> vec
+  (if (= r (len qs)) world
+    (let* ((st (bind-state (at (at world 0) r) (at world 1) r))
+           (x (fx/trusted-submit! (make-Mock t) st 0 (at qs r) nil)))
+      (if (not (= (fx/step-rc x) 0)) (error (cat "TRUST " (str (fx/step-rc x))))
+        (trusted-ranks (save world r x) qs (+ r 1))))))
+;; Enable trust by negotiated headers, never by directly setting the trusted group cap.
+(def- trusted-configs ((world vec) (r i64)) -> vec
+  (if (= r (len (at world 0))) world
+    (trusted-configs (set-config world r (put (get (at (at world 0) r) 'cfg) 'trust 128)) (+ r 1))))
+;; Verify ceiling, opt-in negotiation, no exchange, and running hash mismatch detection.
+(def- trust-case ((tally int)) -> int
+  (let* ((world (trusted-configs (prepare-world (fixture 4) 0) 0)) (x (inputs world 1 0 8 0 1 0 (vec)))
+         (world (round (at x 0) (at x 1))) (world (round world (at x 1)))
+         (before (count-op (get (at world 1) 'trace) 'allgather-bytes 0))
+         (world (trusted-ranks world (at x 1) 0)) (world (lane-ranks world 0 (vec)))
+         (g (fx/group (at (at world 0) 0) 0))
+         (tally (check tally "trusted/no-exchange" (= before (count-op (get (at world 1) 'trace) 'allgather-bytes 0))))
+         (tally (check tally "trusted/runtime-fold-count" (= (get g 'trust-n) 1)))
+         (pf (a/record 0 1 1 8 0 0))
+         (tally (check tally "trusted/default-off" (not (a/trusted? pf 4 0 0 nil))))
+         (tally (check tally "trusted/63-accept" (a/trusted? pf 4 128 63 nil)))
+         (tally (check tally "trusted/64-force-verified" (not (a/trusted? pf 4 128 64 nil))))
+         (tally (check tally "trusted/forced-verified" (not (a/trusted? pf 4 128 1 t))))
+         (st1 (at (at world 0) 1)) (g1 (fx/group st1 0))
+         (st1 (fx/put-group st1 0 (put g1 'trust-hash (+ (get g1 'trust-hash) 1))))
+         (world (vec (vec-set (at world 0) 1 st1) (at world 1) (at world 2) (at world 3)))
+         (world (round world (at x 1))))
+    (rank-codes world -102 t 0 tally "trusted/hash-mismatch")))
+;; Teardown uses real busy owner streams, not only the collective's stream.
+(def- teardown-case ((tally int)) -> int
+  (let* ((world (prepare-world (fixture 2) 0)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (c (bump (bump (get st 'cookie) (stream 0 1)) (stream 0 2))) (c (put c 'trace nil))
+         (x (fx/teardown! (make-Mock t) (put st 'cookie c) 0)) (c (get (fx/step-state x) 'cookie))
+         (tally (check tally "teardown/success" (= (fx/step-rc x) 0)))
+         (tally (check tally "teardown/all-three-streams" (>= (count-op (get c 'trace) 'stream-sync 0) 3)))
+         (tally (check tally "teardown/drained-before-free" (quiet? c 0)))
+         (tally (check tally "teardown/freed-all-device-resources" (= (count-op (get c 'trace) 'mem-free 0) 2)))
+         (tally (check tally "teardown/unloaded-module" (= (count-op (get c 'trace) 'module-unload 0) 1)))) tally))
+;; Full trace fault injection at EVERY successful preparation, submission, completion and teardown call site.
+(def- fault-sites ((st map) (trace list) (index int) (kind sym) (ticket any) (tally int)) -> int
+  (if (null trace) tally
+    (let* ((c (put (put (put (get st 'cookie) 'calls 0) 'fail-index index) 'fault 700))
+           (s0 (put st 'cookie c))
+           (x (case kind (prepare (fx/prepare! (make-Mock t) s0 0))
+                (submit (fx/submit! (make-Mock t) s0 0 ticket))
+                (complete (fx/complete! (make-Mock t) s0 ticket))
+                (async (fx/async! (make-Mock t) s0 0 ticket 0))
+                (lane (fx/lane-sync! (make-Mock t) s0 0))
+                (else (fx/teardown! (make-Mock t) s0 0))))
+           (next (fx/step-state x)) (calls (get (get next 'cookie) 'calls))
+           (tally (check tally (cat "fault/" (str kind) "/site" (str index) "/poison") (= (get next 'cause) 700)))
+           (tally (check tally (cat "fault/" (str kind) "/site" (str index) "/zero-later-calls") (= calls index))))
+      (fault-sites st (cdr trace) (+ index 1) kind ticket tally))))
+;; Obtain clean traces first; mutants and injected runs earn no compile-error credit.
+(def- injection-case ((tally int)) -> int
+  (let* ((world (fixture 2)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (st (put st 'cookie (put (put (get st 'cookie) 'trace nil) 'calls 0)))
+         (p (fx/prepare! (make-Mock t) st 0)) (tr (get (get (fx/step-state p) 'cookie) 'trace))
+         (tally (fault-sites st tr 1 'prepare nil tally))
+         (world (warmed 2 1 0 8 0)) (x (inputs world 1 0 8 0 2 0 (vec)))
+         (st (bind-state (at (at world 0) 0) (at (at x 0) 1) 0))
+         (st (put st 'cookie (put (put (get st 'cookie) 'trace nil) 'calls 0)))
+         (sub (fx/submit! (make-Mock t) st 0 (at (at x 1) 0)))
+         (tr (get (get (fx/step-state sub) 'cookie) 'trace))
+         (tally (fault-sites st tr 1 'submit (at (at x 1) 0) tally))
+         (world (submit-world (at x 0) (at x 1) 0 (vec)))
+         (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (st (put st 'cookie (put (put (get st 'cookie) 'trace nil) 'calls 0)))
+         (done (fx/complete! (make-Mock t) st (at (at world 2) 0)))
+         (tr (get (get (fx/step-state done) 'cookie) 'trace))
+         (tally (fault-sites st tr 1 'complete (at (at world 2) 0) tally))
+         (st (fx/step-state done)) (st (put st 'cookie (put (put (get st 'cookie) 'trace nil) 'calls 0)))
+         (close (fx/teardown! (make-Mock t) st 0)) (tr (get (get (fx/step-state close) 'cookie) 'trace)))
+    (fault-sites st tr 1 'teardown nil tally)))
+;; The strict driver itself detects early readback and incomplete rank submission.
+(def- strict-negative-case ((tally int)) -> int
+  (let* ((world (prepare-world (fixture 2) 0)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (g (fx/group st 0)) (c (bump (get st 'cookie) (stream 0 2)))
+         (read (fx/fx-driver-call (make-Mock t) c 'host-read (vec (get g 'hbuf) 128)))
+         (tally (check tally "mock/reject-read-before-all-watermarks" (= (fx/reply-rc read) -91)))
+         (sub (fx/submit! (make-Mock t) st 0 (request 1 0 8 0 1 0)))
+         (done (fx/complete! (make-Mock t) (fx/step-state sub) (fx/step-value sub)))
+         (tally (check tally "mock/incomplete-barrier-times-out" (= (fx/step-rc done) -600)))) tally))
+;; Real fallback collectives are submitted by every rank after the verified receipt.
+(def- verified-ranks ((world vec) (r i64)) -> vec
+  (if (= r (len (at world 0))) world
+    (let* ((st (bind-state (at (at world 0) r) (at world 1) r))
+           (x (fx/verified-submit! (make-Mock t) st (at (at world 2) r))))
+      (if (not (= (fx/step-rc x) 0)) (error (cat "VERIFIED_SUBMIT " (str (fx/step-rc x))))
+        (verified-ranks (save world r x) (+ r 1))))))
+;; Actual output checks for header-only and trusted collectives use an independent formula.
+(def- result-ranks ((world vec) (op int) (dt int) (n int) (arg int) (r i64) (tally int) (tag str)) -> int
+  (if (= r (len (at world 0))) tally
+    (let* ((w (len (at world 0))) (nb (* n (a/width dt) (if (= op 2) w 1)))
+           (tally (check tally (cat tag "/payload/r" (str r))
+             (equal (read-mem (at world 1) (dst r) nb) (expected op dt n arg w r 0 nil)))))
+      (result-ranks world op dt n arg (+ r 1) tally tag))))
+;; Inline-off is advertised by records and keeps every exchange fixed at 128 bytes.
+(def- disable-inline ((world vec) (r i64)) -> vec
+  (if (= r (len (at world 0))) world
+    (disable-inline (set-config world r (put (get (at (at world 0) r) 'cfg) 'inline 0)) (+ r 1))))
+;; Four real large NCCL paths, not merely header-only preflight checks.
+(def- large-case ((w int) (op int) (tally int)) -> int
+  (let* ((world (prepare-world (disable-inline (fixture w) 0) 0))
+         (x (inputs world op 0 (* w 4) (if (= op 4) (- w 1) 0) 1 0 (vec)))
+         (world (round (at x 0) (at x 1))) (world (verified-ranks world 0))
+         (world (lane-ranks world 0 (vec)))
+         (tally (rank-codes world 0 nil 0 tally "large/real-NCCL")))
+    (result-ranks world op 0 (* w 4) (if (= op 4) (- w 1) 0) 0 tally "large/real-NCCL")))
+;; Explicitly refuse default/zero handles before capture queries or any driver action.
+(def- zero-call-cases ((ops list) (st map) (tally int)) -> int
+  (if (null ops) tally
+    (let* ((st (put st 'cookie (put (get st 'cookie) 'trace nil)))
+           (x (fx/fx-call! (make-Mock t) st (car ops) (vec 0)))
+           (tally (check tally (cat "zero-call/" (str (car ops)) "/refused") (= (fx/step-rc x) -100)))
+           (tally (check tally "zero-call/no-driver" (null (get (get (fx/step-state x) 'cookie) 'trace)))))
+      (zero-call-cases (cdr ops) st tally))))
+;; Zero-valued successful acquisitions cannot be used as live CUDA resources.
+(def- zero-acquire-cases ((ops list) (tally int)) -> int
+  (if (null ops) tally
+    (let* ((world (fixture 2)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+           (st (if (member (car ops) '(module-load module-function)) (put st 'cfg nil) st))
+           (st (put st 'cookie (put (get st 'cookie) 'zero-op (car ops))))
+           (x (fx/prepare! (make-Mock t) st 0))
+           (tally (check tally (cat "zero-acquire/" (str (car ops))) (= (fx/step-rc x) -108))))
+      (zero-acquire-cases (cdr ops) tally))))
+;; Corrupted rank identity/cap/checksum is rejected by every real recipient.
+(def- corrupt-case ((off i64) (tally int)) -> int
+  (let* ((world (warmed 4 1 0 8 0)) (x (inputs world 1 0 8 0 2 0 (vec)))
+         (c (put (put (at (at x 0) 1) 'corrupt-rank 1) 'corrupt-off off))
+         (world (vec (at (at x 0) 0) c (vec) (vec))) (world (round world (at x 1))))
+    (rank-codes world -102 t 0 tally (cat "corrupt-header/" (str off)))))
+;; Off-root broadcast accepts pointer zero but still requires a live nonzero input handle.
+(def- root-only-requests ((qs vec) (root int) (r i64)) -> vec
+  (if (= r (len qs)) qs
+    (let ((q (at qs r)))
+      (root-only-requests (if (= r root) qs (vec-set qs r
+        (fx/make-Request 4 2 8 0 root 0 (dst r) (+ r 1) (+ r 101)))) root (+ r 1)))))
+;; Stage only root payload, exactly one collective and W headers.
+(def- root-only-case ((tally int)) -> int
+  (let* ((world (warmed 4 4 0 8 2)) (x (inputs world 4 0 8 2 2 0 (vec)))
+         (world (round (at x 0) (root-only-requests (at x 1) 2 0)))
+         (tally (rank-codes world 0 nil 0 tally "broadcast/root-only")))
+    (result-ranks world 4 0 8 2 0 tally "broadcast/root-only")))
+;; Run all 64 trusted collectives at runtime, then require the next one to verify.
+(def- trusted-rounds ((world vec) (qs vec) (n int)) -> vec
+  (if (= n 0) world
+    (trusted-rounds (lane-ranks (trusted-ranks world qs 0) 0 (vec)) qs (- n 1))))
+;; Force the 65th verification and prove all running hashes reset after agreement.
+(def- trust-ceiling-case ((op int) (tally int)) -> int
+  (let* ((world (trusted-configs (prepare-world (fixture 2) 0) 0)) (x (inputs world op 0 8 0 1 0 (vec)))
+         (world (round (at x 0) (at x 1))) (world (round world (at x 1)))
+         (world (trusted-rounds world (at x 1) 64))
+         (st (bind-state (at (at world 0) 0) (at world 1) 0)) (calls (get (get st 'cookie) 'calls))
+         (r (fx/trusted-submit! (make-Mock t) st 0 (at (at x 1) 0) nil))
+         (tally (check tally "trusted/64-runtime-folds" (= (get (fx/group st 0) 'trust-n) 64)))
+         (tally (check tally "trusted/65-runtime-refusal" (= (fx/step-rc r) -110)))
+         (tally (check tally "trusted/65-no-driver" (= calls (get (get (fx/step-state r) 'cookie) 'calls))))
+         (world (round world (at x 1))) (tally (rank-codes world 0 nil 0 tally "trusted/ceiling-verified"))
+         (tally (check tally "trusted/ceiling-history-reset" (= (get (fx/group (at (at world 0) 0) 0) 'trust-n) 0))))
+    (result-ranks world op 0 8 0 0 tally "trusted/ceiling")))
+;; Exact C environment cases include saturation, unsigned wrap and leading-space signs.
+(def- env-cases ((rows list) (tally int)) -> int
+  (if (null rows) tally
+    (env-cases (cdr rows) (check tally (cat "env/" (str (caar rows)))
+      (= (a/env-u32 (caar rows) 16 1024) (cadr (car rows)))))))
+;; Negotiate async interval zero or one uniformly from mixed local environments.
+(def- interval-case ((every int) (tally int)) -> int
+  (let* ((world (prepare-world (fixture 4) 0))
+         (world (set-config world 1 (put (get (at (at world 0) 1) 'cfg) 'audit every)))
+         (x (inputs world 1 0 8 0 1 0 (vec))) (world (round (at x 0) (at x 1)))
+         (world (round world (at x 1))) (world (async-ranks world (at x 1) 0 0))
+         (tally (check tally "async/negotiated-interval" (= (get (fx/group (at (at world 0) 0) 0) 'lane-every) every)))
+         (tally (check tally "async/negotiated-trigger" (= (get (fx/group (at (at world 0) 0) 0) 'lane-k) (if (= every 1) 1 0))))
+         (world (lane-ranks world 0 (vec))))
+    (rank-codes world 0 nil 0 tally "async/negotiated-sync")))
+;; First error code survives fatal abort cleanup; no driver action follows the fatal abort.
+(def- cleanup-error-case ((tally int)) -> int
+  (let* ((world (prepare-world (fixture 2) 0)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (c (put (put (put (put (put (get st 'cookie) 'trace nil) 'fail-op 'launch) 'fault -88) 'fault2-op 'comm-abort) 'fault2 700))
+         (x (fx/submit! (make-Mock t) (put st 'cookie c) 0 (request 1 0 8 0 1 0)))
+         (next (fx/step-state x)) (trace (get (get next 'cookie) 'trace))
+         (tally (check tally "cleanup/preserve-first-error" (= (fx/step-rc x) -88)))
+         (tally (check tally "cleanup/sticky-fatal-cause" (= (get next 'cause) 700)))
+         (tally (check tally "cleanup/zero-postfatal-calls" (eq (at (car (reverse trace)) 0) 'comm-abort)))
+         (c (put (put (get st 'cookie) 'fail-op 'stream-sync) 'fault 704))
+         (x (fx/drain! (make-Mock t) (put st 'cookie c)))
+         (tally (check tally "drain/failed-fence-poisons-nonfatal-code" (= (get (fx/step-state x) 'cause) 704)))) tally))
+;; Execute the real emitter, not just a mock module-key shortcut, with all call sites injected.
+(def- emitter-case ((tally int)) -> int
+  (let* ((world (fixture 2)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (st (put st 'cfg nil)) (st (put st 'cookie (put (put (get st 'cookie) 'trace nil) 'calls 0)))
+         (p (fx/prepare! (make-Mock t) st 0)) (trace (get (get (fx/step-state p) 'cookie) 'trace))
+         (tally (check tally "emitter/direct-runtime-load" (= (fx/step-rc p) 0)))
+         (tally (check tally "emitter/exact-eight-functions" (= (len (get (fx/step-state p) 'functions)) 8)))
+         (tally (fault-sites st trace 1 'prepare nil tally))
+         (st (fx/step-state p)) (st (put st 'cookie (put (put (get st 'cookie) 'trace nil) 'calls 0)))
+         (st (fx/put-group st 0 (put (fx/group st 0) 'lane-cnt 15)))
+         (p (fx/async! (make-Mock t) st 0 (request 1 0 8 0 1 0) 0))
+         (trace (get (get (fx/step-state p) 'cookie) 'trace)))
+    (fault-sites st trace 1 'async (request 1 0 8 0 1 0) tally)))
+;; Additional targeted boundary checks complement the full rank/type/operator matrix.
+(def- extended-cases ((tally int)) -> int
+  (let* ((tally (large-case 2 1 tally)) (tally (large-case 4 1 tally)) (tally (large-case 8 1 tally))
+         (tally (large-case 2 7 tally)) (tally (large-case 4 7 tally)) (tally (large-case 8 7 tally))
+         (tally (large-case 2 2 tally)) (tally (large-case 4 2 tally)) (tally (large-case 8 2 tally))
+         (tally (large-case 2 4 tally)) (tally (large-case 4 4 tally)) (tally (large-case 8 4 tally))
+         (world (fixture 2)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (tally (zero-call-cases '(mem-free host-free host-device module-unload comm-abort comm-destroy event-destroy) st tally))
+         (tally (zero-acquire-cases '(mem-alloc host-alloc host-device module-load module-function) tally))
+         (tally (corrupt-case 0 tally)) (tally (corrupt-case 4 tally)) (tally (corrupt-case 8 tally)) (tally (corrupt-case 120 tally))
+         (tally (root-only-case tally)) (tally (trust-ceiling-case 1 tally)) (tally (trust-ceiling-case 7 tally))
+         (tally (interval-case 0 tally)) (tally (interval-case 1 tally))
+         (tally (env-cases '((nil 16) ("" 16) ("0" 0) ("2048" 1024) ("+2" 16) ("-2" 16)
+             (" 2" 2) (" +2" 2) (" -0" 0) (" -2" 1024) ("2 " 16) ("999999999999999999999999" 1024) ("junk" 16)) tally))
+         (tally (cleanup-error-case tally)) (tally (emitter-case tally))) tally))
+;; Direct audit verification: stale, pg, flags, history, negatives, rank, short, trusted.
+(def- tg () -> map (map 'trust-hash 0 'trust-n 0 'audit-n 0 'audit-hash 0))
+;; Negotiation configuration shared by every crafted header.
+(def- tcfg () -> map (map 'inline 512 'trust 0 'audit 16 'graph 0 'os-bytes 0 'os-mask 0 'host 0 'two 0))
+;; One crafted header with caller history; these fixtures are all strictly representable.
+(def- hdr-g ((pf str) (rank int) (cap int) (flags int) (g map)) -> str
+  (hdr-config pf rank cap flags g (tcfg)))
+;; Unwrap an explicitly configured, representable header for the policy tests.
+(def- hdr-config ((pf str) (rank int) (cap int) (flags int) (g map) (cfg map)) -> str
+  (match (a/header pf rank cap flags g cfg) ((: h str) h) (_ (error "invalid test header"))))
+;; One crafted 128-byte header with default history.
+(def- hdr ((pf str) (rank int) (cap int) (flags int)) -> str (hdr-g pf rank cap flags (tg)))
+;; Gaps: stale, pg, flags, history, H2 negatives, M7 rank/short, M4 trusted, M2 fatal audit.
+(def- audit-direct-cases ((tally int)) -> int
+  (let* ((pf (a/record 0 1 1 8 0 0)) (mine-pf (a/record 0 1 2 8 0 0))
+         (all (cat (hdr pf 0 512 1) (hdr pf 1 512 1))) (mine (hdr mine-pf 0 512 1))
+         (v (a/verify all mine 2 512 t))
+         (tally (check tally "audit/stale-seq-status5" (= (at v 0) 5)))
+         (tally (check tally "audit/stale-seq-rank0" (= (at v 1) 0)))
+         (same (a/verify all (hdr pf 0 512 1) 2 512 t))
+         (tally (check tally "audit/same-ok" (= (at same 0) 0)))
+         (pg1 (a/record 1 1 1 8 0 0)) (allpg (cat (hdr pf 0 512 1) (hdr pg1 1 512 1)))
+         (vpg (a/verify allpg (hdr pf 0 512 1) 2 512 t))
+         (tally (check tally "audit/pg-mismatch" (= (at vpg 0) 5)))
+         (tally (check tally "audit/pg-mismatch-rank1" (= (at vpg 1) 1)))
+         (allpg0 (cat (hdr pg1 0 512 1) (hdr pg1 1 512 1)))
+         (vpg0 (a/verify allpg0 (hdr pf 0 512 1) 2 512 t))
+         (tally (check tally "audit/pg-both-stale" (= (at vpg0 0) 5)))
+         (tally (check tally "audit/pg-both-rank0" (= (at vpg0 1) 0)))
+         (allfl (cat (hdr pf 0 512 1) (hdr pf 1 512 0)))
+         (vfl (a/verify allfl (hdr pf 0 512 1) 2 512 t))
+         (tally (check tally "audit/flags-mismatch" (= (at vfl 0) 5)))
+         (tally (check tally "audit/flags-rank1" (= (at vfl 1) 1)))
+         (allfl0 (cat (hdr pf 0 512 0) (hdr pf 1 512 0)))
+         (vfl0 (a/verify allfl0 (hdr pf 0 512 1) 2 512 t))
+         (tally (check tally "audit/flags-both-stale" (= (at vfl0 0) 5)))
+         (tally (check tally "audit/flags-both-rank0" (= (at vfl0 1) 0)))
+         (g1 (map 'trust-hash 123 'trust-n 0 'audit-n 0 'audit-hash 0))
+         (allh (cat (hdr-g pf 0 512 1 (tg)) (hdr-g pf 1 512 1 (tg))))
+         (vh (a/verify allh (hdr-g pf 0 512 1 g1) 2 512 t))
+         (tally (check tally "audit/trust-differ" (= (at vh 0) 2)))
+         (tally (check tally "audit/trust-rank0" (= (at vh 1) 0)))
+         (g2 (map 'trust-hash 0 'trust-n 0 'audit-n 7 'audit-hash 0))
+         (va (a/verify allh (hdr-g pf 0 512 1 g2) 2 512 t))
+         (tally (check tally "audit/audit-differ" (= (at va 0) 3)))
+         (tally (check tally "audit/audit-rank0" (= (at va 1) 0)))
+         (neg (a/record 0 2 1 -1 0 0)) (pos (a/record 0 2 1 8 0 0))
+         (alln (cat (hdr neg 0 512 1) (hdr pos 1 512 1)))
+         (vn (a/verify alln (hdr pos 0 512 1) 2 512 nil))
+         (tally (check tally "audit/neg-one" (= (at vn 0) 5)))
+         (tally (check tally "audit/neg-one-rank0" (= (at vn 1) 0)))
+         (alln1 (cat (hdr pos 0 512 1) (hdr neg 1 512 1)))
+         (vn1 (a/verify alln1 (hdr pos 0 512 1) 2 512 nil))
+         (tally (check tally "audit/neg-two" (= (at vn1 0) 5)))
+         (tally (check tally "audit/neg-two-rank1" (= (at vn1 1) 1)))
+         (allnb (cat (hdr neg 0 512 1) (hdr neg 1 512 1)))
+         (vnb (a/verify allnb (hdr pos 0 512 1) 2 512 nil))
+         (tally (check tally "audit/neg-both" (= (at vnb 0) 5)))
+         (vnb2 (a/verify allnb (hdr neg 0 512 1) 2 512 nil))
+         (tally (check tally "audit/neg-both-mine" (= (at vnb2 0) 5)))
+         (tally (check tally "audit/rank-2pow32" (null (a/header pf 4294967296 512 1 (tg) (tcfg)))))
+         (tally (check tally "audit/rank-neg" (null (a/header pf -1 512 1 (tg) (tcfg)))))
+         (tally (check tally "audit/pg-2pow32" (equal (a/record 4294967296 1 1 8 0 0) "")))
+         (tally (check tally "short/payload" (= (a/payload "short") 0)))
+         (tally (check tally "short/eligible" (null (a/eligible? "short" 4 512))))
+         (tally (check tally "short/trusted" (null (a/trusted? "short" 4 128 0 nil))))
+         (tpf (a/record 0 1 1 8 0 0))
+         (tally (check tally "trusted/neg-count" (null (a/trusted? tpf 4 128 -1 nil))))
+         (tally (check tally "trusted/u32max" (null (a/trusted? tpf 4 128 4294967295 nil))))
+         (tally (check tally "trusted/u32over" (null (a/trusted? tpf 4 128 4294967296 nil))))
+         (tally (check tally "trusted/zero-ok" (a/trusted? tpf 4 128 0 nil)))
+         (tally (check tally "trusted/63-ok" (a/trusted? tpf 4 128 63 nil)))
+         (tally (check tally "trusted/64-refused" (null (a/trusted? tpf 4 128 64 nil))))
+         (tally (check tally "fatal-999-audit" (a/fatal? 999)))
+         (tally (check tally "fatal-3-explicit" (a/fatal? 3)))
+         (tally (check tally "fatal-4-explicit" (a/fatal? 4)))
+         (tally (check tally "fatal-46-explicit" (a/fatal? 46)))
+         (tally (check tally "fatal-201-explicit" (a/fatal? 201)))
+         (tally (check tally "fatal-214-explicit" (a/fatal? 214)))
+         (tally (check tally "fatal-700-explicit" (a/fatal? 700)))
+         (tally (check tally "fatal-702-explicit" (a/fatal? 702)))
+         (tally (check tally "fatal-709-explicit" (a/fatal? 709)))
+         (tally (check tally "fatal-710-explicit" (a/fatal? 710)))
+         (tally (check tally "fatal-714-explicit" (a/fatal? 714)))
+         (tally (check tally "fatal-715-explicit" (a/fatal? 715)))
+         (tally (check tally "fatal-716-explicit" (a/fatal? 716)))
+         (tally (check tally "fatal-717-explicit" (a/fatal? 717)))
+         (tally (check tally "fatal-718-explicit" (a/fatal? 718)))
+         (tally (check tally "fatal-719-explicit" (a/fatal? 719)))
+         (tally (check tally "fatal-803-explicit" (a/fatal? 803)))
+         (tally (check tally "fatal-810-explicit" (a/fatal? 810)))
+         (tally (check tally "fatal-911-explicit" (a/fatal? 911)))
+         (tally (check tally "fatal-704-nonfatal" (not (a/fatal? 704))))
+         (tally (check tally "fatal-713-nonfatal" (not (a/fatal? 713))))) tally))
+;; Every fatal code poisons the runtime; several beyond 700 chain explicitly.
+(def- fatal-explicit-cases ((tally int)) -> int
+  (let* ((world (prepare-world (fixture 2) 0)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (codes '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999))
+         (tally (fatal-codes-loop codes st tally))) tally))
+;; Runtime poison for each explicit fatal code.
+(def- fatal-codes-loop ((codes list) (st map) (tally int)) -> int
+  (if (null codes) tally
+    (let* ((c (put (put (put (get st 'cookie) 'trace nil) 'fail-op 'mem-alloc) 'fault (car codes)))
+           (r (fx/fx-call! (make-Mock t) (put st 'cookie c) 'mem-alloc (vec 64)))
+           (tally (check tally (cat "fatal-runtime/" (str (car codes))) (= (get (fx/step-state r) 'cause) (car codes)))))
+      (fatal-codes-loop (cdr codes) st tally))))
+;; Invalid driver args return -100 with zero adapter attempts.
+(def- pre-driver-cases ((tally int)) -> int
+  (let* ((world (prepare-world (fixture 2) 0)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (c (put (get st 'cookie) 'trace nil))
+         (a1 (fx/fx-call! (make-Mock t) (put st 'cookie c) 'nccl-allreduce (vec (src 0) (dst 0) 8 0 0 (comm) (stream 0 0) 0 0)))
+         (tally (check tally "predriver/world-dtype-rc" (= (fx/step-rc a1) -100)))
+         (tally (check tally "predriver/world-dtype-zero" (null (get (get (fx/step-state a1) 'cookie) 'trace))))
+         (a2 (fx/fx-call! (make-Mock t) (put st 'cookie c) 'nccl-allreduce (vec (src 0) (dst 0) 8 99 0 (comm) (stream 0 0) 2 0)))
+         (tally (check tally "predriver/dtype99-rc" (= (fx/step-rc a2) -100)))
+         (tally (check tally "predriver/dtype99-zero" (null (get (get (fx/step-state a2) 'cookie) 'trace))))
+         (f (at (get st 'functions) 0))
+         (a3 (fx/fx-call! (make-Mock t) (put st 'cookie c) 'launch (vec f 0 1 256 (stream 0 0) (vec 0))))
+         (tally (check tally "predriver/launch0-rc" (= (fx/step-rc a3) -100)))
+         (tally (check tally "predriver/launch0-zero" (null (get (get (fx/step-state a3) 'cookie) 'trace))))
+         (a4 (fx/fx-call! (make-Mock t) (put st 'cookie c) 'launch (vec f 1 0 256 (stream 0 0) (vec 0))))
+         (tally (check tally "predriver/launch0b-rc" (= (fx/step-rc a4) -100)))
+         (a5 (fx/fx-call! (make-Mock t) (put st 'cookie c) 'nccl-reducescatter (vec (src 0) (dst 0) 8 0 99 (comm) (stream 0 0) 2 0)))
+         (tally (check tally "predriver/op3-arg99-rc" (= (fx/step-rc a5) -100)))
+         (tally (check tally "predriver/op3-arg99-zero" (null (get (get (fx/step-state a5) 'cookie) 'trace))))
+         (a6 (fx/trusted-submit! (make-Mock t) st 0 (fx/make-Request 3 1 8 0 99 (src 0) (dst 0) 1 101) nil))
+         (tally (check tally "predriver/op3-trusted" (= (fx/step-rc a6) -100)))
+         (spg (fx/put-group st 4294967296 (fx/open-group (comm) 0 2 (stream 0 0) (stream 0 1))))
+         (spg2 (fx/submit! (make-Mock t) spg 4294967296 (request 1 0 8 0 1 0)))
+         (tally (check tally "predriver/pg-overflow" (= (fx/step-rc spg2) -100)))) tally))
+;; Calls after teardown return -106 with zero adapter attempts.
+(def- closed-cases ((tally int)) -> int
+  (let* ((world (prepare-world (fixture 2) 0)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (td (fx/teardown! (make-Mock t) st 0))
+         (tally (check tally "closed/teardown-ok" (= (fx/step-rc td) 0)))
+         (st (fx/step-state td)) (c (get st 'cookie)) (calls (get c 'calls))
+         (a (fx/fx-call! (make-Mock t) st 'mem-alloc (vec 64)))
+         (tally (check tally "closed/fxcall-rc" (= (fx/step-rc a) -106)))
+         (tally (check tally "closed/fxcall-zero" (= calls (get (get (fx/step-state a) 'cookie) 'calls))))
+         (d (fx/drain! (make-Mock t) st))
+         (tally (check tally "closed/drain-rc" (= (fx/step-rc d) -106)))
+         (tally (check tally "closed/drain-zero" (= calls (get (get (fx/step-state d) 'cookie) 'calls))))
+         (tally (check tally "closed/drain-cause" (= (get (fx/step-state d) 'cause) 0)))) tally))
+;; Teardown surfaces pending lane mismatch instead of returning success.
+(def- teardown-pending-cases ((tally int)) -> int
+  (let* ((world (warmed 4 1 0 8 0)) (x (inputs world 1 0 8 0 2 0 (vec)))
+         (world (async-rounds (at x 0) (at x 1) 16 77))
+         (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (c0 (get (get st 'cookie) 'trace))
+         (x (fx/teardown! (make-Mock t) st 0))
+         (tally (check tally "teardown/lane-rc" (= (fx/step-rc x) -102)))
+         (c (get (fx/step-state x) 'cookie))
+         (tally (check tally "teardown/lane-freed" (>= (count-op (get c 'trace) 'mem-free 0) 2)))
+         (tally (check tally "teardown/lane-unloaded" (= (count-op (get c 'trace) 'module-unload 0) 1)))
+         (world (warmed 4 1 0 8 0)) (x (inputs world 1 0 8 0 2 0 (vec)))
+         (world (submit-world (at x 0) (at x 1) 0 (vec)))
+         (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (x (fx/teardown! (make-Mock t) st 0)))
+    (check tally "teardown/pending-rc" (= (fx/step-rc x) -102))))
+;; Uneven allgather counts must fail the equal-count check.
+(def- uneven-case ((tally int)) -> int
+  (let* ((world (warmed 4 2 0 5 0)) (x (inputs world 2 0 5 0 2 0 (vec)))
+         (qs (vec-set (at x 1) 0 (request 2 0 8 0 2 0)))
+         (world (round (at x 0) qs))
+         (tally (rank-codes world 0 nil 0 tally "uneven/verify"))
+         (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (x (fx/verified-submit! (make-Mock t) st (at (at world 2) 0))))
+    (check tally "uneven/equal-count-rc" (= (fx/step-rc x) -100))))
+;; Lane counter resets when the negotiated interval changes.
+(def- lane-reset-case ((tally int)) -> int
+  (let* ((world (prepare-world (fixture 4) 0))
+         (g (fx/group (at (at world 0) 0) 0))
+         (world (vec (vec-set (at world 0) 0 (fx/put-group (at (at world 0) 0) 0 (put g 'lane-cnt 5))) (at world 1) (at world 2) (at world 3)))
+         (world (set-config world 1 (put (get (at (at world 0) 1) 'cfg) 'audit 32)))
+         (x (inputs world 1 0 8 0 1 0 (vec))) (world (round (at x 0) (at x 1)))
+         (world (round world (at x 1))) (g (fx/group (at (at world 0) 0) 0)))
+    (check tally "lane/reset-on-interval" (= (get g 'lane-cnt) 0))))
+;; Per-rank count upper bound rejects cleanly before any driver call.
+(def- upper-limit-case ((tally int)) -> int
+  (let* ((world (prepare-world (fixture 2) 0)) (st (bind-state (at (at world 0) 0) (at world 1) 0))
+         (calls (get (get st 'cookie) 'calls))
+         (q (fx/make-Request 1 1 9223372036854775808 9 0 1000000 2000000 1 101))
+         (x (fx/trusted-submit! (make-Mock t) st 0 q nil))
+         (tally (check tally "limit/over-rc" (= (fx/step-rc x) -100)))
+         (tally (check tally "limit/over-zero" (= calls (get (get (fx/step-state x) 'cookie) 'calls))))
+         (q2 (fx/make-Request 1 1 -1 0 0 (src 0) (dst 0) 1 101))
+         (x2 (fx/async! (make-Mock t) st 0 q2 0)))
+    (check tally "limit/neg-rc" (= (fx/step-rc x2) -100))))
+;; Non-power-of-two world sizes across types and operators.
+(def- odd-cases ((tally int)) -> int
+  (->> tally (inline-case 3 1 0 8 0) (inline-case 3 1 7 8 0) (inline-case 3 1 8 8 0)
+    (inline-case 5 1 0 8 0) (inline-case 5 1 7 8 1) (inline-case 5 1 8 8 2)
+    (inline-case 7 1 0 8 2) (inline-case 7 1 2 8 0) (inline-case 3 2 2 5 0)
+    (inline-case 5 4 7 7 2) (inline-case 7 7 0 14 0)))
+;; Special float values per rank and index.
+(def- special-val ((r int) (i int)) -> f64
+  (case i (0 0.1) (1 (/ 1.0 3.0)) (2 -0.0) (3 (+ (* (f64 r) 1.5) 2.25)) (4 -1.5) (5 0.0)
+    (6 (if (= r 0) (/ 1.0 0.0) 1.0)) (else (if (= r 1) (/ 0.0 0.0) 2.5))))
+;; Round-tripped term through the dtype codec.
+(def- special-term ((dt int) (r int) (i int)) -> f64
+  (f64 (decode (encode (special-val r i) dt) dt 0)))
+;; Cross-rank fold for one element, matching the mock reduction order.
+(def- special-fold ((dt int) (n int) (arg int) (w int) (i int) (r int) (acc any)) -> any
+  (if (= r w)
+    (if (= arg 0) acc acc)
+    (let* ((v (special-term dt r i))
+           (next (cond ((= r 0) (if (= arg 1) (* v (/ 1.0 (f64 w))) v))
+             ((= arg 2) (if (> v acc) v acc)) (t (+ acc (if (= arg 1) (* v (/ 1.0 (f64 w))) v))))))
+      (special-fold dt n arg w i (+ r 1) next))))
+;; Encode one special element row.
+(def- special-row ((dt int) (arg int) (w int) (i int)) -> str
+  (encode (special-fold dt 8 arg w i 0 0) dt))
+;; All special elements in order.
+(def- special-expected ((dt int) (arg int) (w int) (i int) (acc list)) -> str
+  (if (= i 8) (bytes-concat (reverse acc)) (special-expected dt arg w (+ i 1) (cons (special-row dt arg w i) acc))))
+;; Fill real buffers with special values.
+(def- special-inputs ((world vec) (op int) (dt int) (n int) (arg int) (seq int) (r int) (qs vec)) -> vec
+  (if (= r (len (at world 0))) (vec world qs)
+    (let* ((bs (special-bytes dt n r 0 nil)) (c (write-mem (at world 1) (src r) bs))
+           (world (vec (at world 0) c (at world 2) (at world 3))))
+      (special-inputs world op dt n arg seq (+ r 1) (vec-push qs (request op dt n arg seq r))))))
+;; Build special bytes for one rank.
+(def- special-bytes ((dt int) (n int) (r int) (i int) (acc list)) -> str
+  (if (= i n) (bytes-concat (reverse acc)) (special-bytes dt n r (+ i 1) (cons (encode (special-val r i) dt) acc))))
+;; Check special outputs byte for byte.
+(def- special-ranks ((world vec) (dt int) (arg int) (r i64) (tally int)) -> int
+  (if (= r (len (at world 0))) tally
+    (let* ((w (len (at world 0))) (tag (cat "special/w" (str w) "/dt" (str dt) "/arg" (str arg) "/r" (str r)))
+           (tally (check tally (cat tag "/payload")
+             (equal (read-mem (at world 1) (dst r) (* 8 (a/width dt))) (special-expected dt arg w 0 nil)))))
+      (special-ranks world dt arg (+ r 1) tally))))
+;; Run one special float scenario.
+(def- special-case ((w int) (dt int) (arg int) (tally int)) -> int
+  (let* ((world (warmed w 1 dt 8 arg)) (x (special-inputs world 1 dt 8 arg 2 0 (vec)))
+         (world (round (at x 0) (at x 1))) (tally (rank-codes world 0 nil 0 tally "special")))
+    (special-ranks world dt arg 0 tally)))
+;; Rounding plus NaN and Inf across f32, f16 and bf16.
+(def- float-special-cases ((tally int)) -> int
+  (->> tally (special-case 3 0 0) (special-case 3 0 1) (special-case 5 7 0) (special-case 5 7 1)
+    (special-case 7 8 0) (special-case 7 8 2) (special-case 3 7 2) (special-case 5 8 0)))
+;; Bind one rank to the latest real submissions and mock resource state.
+(def- rank-state ((world vec) (r i64)) -> map (bind-state (at (at world 0) r) (at world 1) r))
+;; Driver operations already logged by a completed step.
+(def- step-ops ((x fx/Step) (op sym)) -> int (count-op (get (get (fx/step-state x) 'cookie) 'trace) op 0))
+;; A rejected operation must not cause a capture query or any other adapter attempt.
+(def- refused ((tally int) (tag str) (x fx/Step) (st map) (rc int)) -> int
+  (let ((tally (check tally (cat tag "/rc") (= (fx/step-rc x) rc))))
+    (check tally (cat tag "/no-adapter") (= (get-or (get (fx/step-state x) 'cookie) 'calls 0) (get-or (get st 'cookie) 'calls 0)))))
+;; Blocking dispatch must join the real peer whether tokens are absent, malformed, or out of range.
+(def- dispatch-reject-case ((tokens list) (tally int)) -> int
+  (let* ((world (warmed 2 1 0 8 0)) (qs (vec (request 1 0 8 0 2 0) (request 1 0 8 0 2 1)))
+         (p (fx/submit! (make-Mock t) (rank-state world 0) 0 (at qs 0))) (world (save world 0 p))
+         (x (fx/dispatch! (make-Mock t) (rank-state world 1) 0 "ALLREDUCE" tokens))
+         (tally (check tally "dispatch/bad-request-joined" (= (fx/step-rc x) -101)))
+         (world (save world 1 x)) (y (fx/complete! (make-Mock t) (rank-state world 0) (fx/step-value p)))
+         (tally (check tally "dispatch/peer-saw-rejection" (= (fx/step-rc y) -101)))
+         (world (save world 0 y)) (tally (unchanged-ranks world 32 0 tally "dispatch/no-output")))
+    (rank-codes (round world qs) 0 nil 0 tally "dispatch/recovered")))
+;; Verify the complete and launch receipts independently, including replay of an identical wire header.
+(def- ticket-case ((tally int)) -> int
+  (let* ((world (disable-inline (fixture 2) 0)) (qs (vec (request 1 0 8 0 1 0) (request 1 0 8 0 1 1)))
+         (world (submit-world world qs 0 (vec))) (old (at (at world 2) 0)) (st (rank-state world 0))
+         (tally (refused tally "ticket/double-submit" (fx/submit! (make-Mock t) st 0 (at qs 0)) st -109))
+         (tally (refused tally "receipt/before-complete" (fx/verified-submit! (make-Mock t) st old) st -109))
+         (world (complete-world world 0 (vec))) (st (rank-state world 0))
+         (tally (refused tally "ticket/after-complete" (fx/complete! (make-Mock t) st old) st -109))
+         (world (submit-world world qs 0 (vec))) (ps (at world 2)) (st (rank-state world 0))
+         (other-qs (vec-set qs 0 (request 1 0 8 0 1 1)))
+         (other (submit-world (round (disable-inline (fixture 2) 0) qs) other-qs 0 (vec)))
+         (foreign (at (at other 2) 0))
+         (tally (check tally "ticket/foreign-same-wire" (equal (fx/pending-header (at ps 0)) (fx/pending-header foreign))))
+         (tally (refused tally "ticket/foreign-buffers" (fx/complete! (make-Mock t) st foreign) st -109))
+         (tally (check tally "ticket/same-wire-header" (equal (fx/pending-header old) (fx/pending-header (at ps 0)))))
+         (tally (refused tally "ticket/stale-identical" (fx/complete! (make-Mock t) st old) st -109))
+         (changed (round (disable-inline (fixture 2) 0) qs))
+         (changed (set-config changed 0 (put (get (rank-state changed 0) 'cfg) 'trust 1)))
+         (changed (at (at (submit-world changed qs 0 (vec)) 2) 0))
+         (tally (check tally "ticket/changed-wire-header" (not (equal (fx/pending-header changed) (fx/pending-header (at ps 0))))))
+         (tally (refused tally "ticket/foreign-header" (fx/complete! (make-Mock t) st changed) st -109))
+         (world (complete-world world 0 (vec))) (st (rank-state world 0))
+         (tally (refused tally "receipt/foreign-buffers" (fx/verified-submit! (make-Mock t) st foreign) st -109))
+         (tally (refused tally "receipt/stale-identical" (fx/verified-submit! (make-Mock t) st old) st -109))
+         (tally (refused tally "receipt/foreign-header" (fx/verified-submit! (make-Mock t) st changed) st -109))
+         (world (verified-ranks world 0)) (st (rank-state world 0)))
+    (refused tally "receipt/one-shot" (fx/verified-submit! (make-Mock t) st (at ps 0)) st -109)))
+;; Abort closes the handle and leaves ordinary teardown able to release everything else.
+(def- abort-check ((tally int) (x fx/Step) (rc int) (tag str)) -> int
+  (let* ((next (fx/step-state x)) (c (get next 'cookie)) (g (fx/group next 0))
+         (tally (check tally (cat tag "/first-error") (= (fx/step-rc x) rc)))
+         (tally (check tally (cat tag "/abort-once") (= (step-ops x 'comm-abort) 1)))
+         (tally (check tally (cat tag "/comm-cleared") (= (get g 'comm) 0)))
+         (tally (check tally (cat tag "/dead") (get g 'dead)))
+         (tally (check tally (cat tag "/mock-invalidates") (not (comm-live? c (comm)))))
+         (y (fx/teardown! (make-Mock t) (put next 'cookie (put c 'captures (map))) 0))
+         (tally (check tally (cat tag "/no-double-destroy") (= (step-ops y 'comm-destroy) 0))))
+    (check tally (cat tag "/teardown") (and (= (fx/step-rc y) 0) (get (fx/step-state y) 'closed)))))
+;; Timeout from the driver and capture refusal at completion both require a host-only abort.
+(def- abort-cases ((tally int)) -> int
+  (let* ((st (rank-state (prepare-world (fixture 2) 0) 0)) (q (request 1 0 8 0 1 0))
+         (p (fx/submit! (make-Mock t) st 0 q)) (st (fx/step-state p)) (ticket (fx/step-value p))
+         (x (fx/complete! (make-Mock t) st ticket)) (tally (abort-check tally x -600 "abort/timeout"))
+         (c (put (get st 'cookie) 'captures (map (stream 0 2) t)))
+         (x (fx/complete! (make-Mock t) (put st 'cookie c) ticket)))
+    (abort-check tally x -107 "abort/capture")))
+;; An error during abort cannot resurrect the consumed handle or authorize risky frees.
+(def- abort-error-case ((tally int)) -> int
+  (let* ((st (rank-state (prepare-world (fixture 2) 0) 0))
+         (c (map-merge (get st 'cookie) (map 'fail-op 'launch 'fault -88 'fault2-op 'comm-abort 'fault2 -89)))
+         (x (fx/submit! (make-Mock t) (put st 'cookie c) 0 (request 1 0 8 0 1 0)))
+         (next (fx/step-state x))
+         (tally (check tally "abort/error-preserve-first" (= (fx/step-rc x) -88)))
+         (tally (check tally "abort/error-keeps-handle-cleared" (= (get (fx/group next 0) 'comm) 0)))
+         (tally (check tally "abort/error-quarantine" (and (= (get next 'cause) -89) (not (get next 'closed))
+                  (equal (get next 'resources) (get st 'resources))))))
+    (refused tally "abort/error-no-further-driver" (fx/teardown! (make-Mock t) next 0) next -105)))
+;; A transient refusal preserves ownership and can be retried, even after partial release.
+(def- teardown-retry ((fault sym) (rc int) (tally int)) -> int
+  (let* ((st (rank-state (prepare-world (fixture 2) 0) 0)) (c (put (get st 'cookie) 'trace nil))
+         (c (if (eq fault 'capture-state) (put c 'captures (map (stream 0 2) t))
+              (put (put c 'fail-op fault) 'fault rc)))
+         (x (fx/teardown! (make-Mock t) (put st 'cookie c) 0)) (next (fx/step-state x)) (c (get next 'cookie))
+         (tally (check tally "teardown/retry-first-error" (= (fx/step-rc x) rc)))
+         (tally (check tally "teardown/retry-not-closed" (not (get next 'closed))))
+         (tally (check tally "teardown/retry-ledger" (if (eq fault 'module-unload) (= (length (get next 'resources)) 1)
+                  (and (equal (get next 'resources) (get st 'resources)) (= (step-ops x 'mem-free) 0)
+                    (= (step-ops x 'host-free) 0) (= (step-ops x 'module-unload) 0) (comm-live? c (comm))))))
+         (next (put next 'cookie (put (put c 'captures (map)) 'fail-op 'none)))
+         (y (fx/teardown! (make-Mock t) next 0)) (last (fx/step-state y))
+         (tally (check tally "teardown/retry-finished" (and (= (fx/step-rc y) 0) (get last 'closed) (null (get last 'resources)))))
+         (tally (check tally "teardown/destroy-released-handle" (not (comm-live? (get last 'cookie) (comm))))))
+    (refused tally "teardown/already-closed" (fx/teardown! (make-Mock t) last 0) last -106)))
+;; Dirty allocator pages and reused pages must both be cleared before an equal schedule sees them.
+(def- dirty-verdict-case ((tally int)) -> int
+  (let* ((world (fixture 2)) (world (vec (at world 0) (put (at world 1) 'dirty-verdict t) (vec) (vec)))
+         (world (prepare-world world 0)) (page (get (fx/group (rank-state world 0) 0) 'vdhost))
+         (tally (check tally "verdict/dirty-allocator-zero" (equal (read-mem (at world 1) page 64) (zeros 64))))
+         (qs (vec (request 1 0 8 0 1 0) (request 1 0 8 0 1 1))) (world (round world qs))
+         (dirty (write-mem (at world 1) page (cat (bytes-u64 4294967297) (s/repeat "D" 56))))
+         (world (round (vec (at world 0) dirty (vec) (vec)) qs))
+         (tally (check tally "verdict/reused-page-zero" (equal (read-mem (at world 1) page 64) (zeros 64))))
+         (world (lane-ranks (async-rounds world qs 16 0) 0 (vec))))
+    (rank-codes world 0 nil 0 tally "verdict/equal-after-reuse")))
+;; Pre-submit verdict inspection must not wash away a real sticky mismatch.
+(def- sticky-verdict-case ((tally int)) -> int
+  (let* ((world (warmed 2 1 0 8 0)) (qs (vec (request 1 0 8 0 1 0) (request 1 0 8 0 1 1)))
+         (world (async-rounds world qs 16 55))
+         (x (fx/submit! (make-Mock t) (rank-state world 0) 0 (at qs 0))))
+    (check tally "verdict/never-clear-unread-mismatch" (= (fx/step-rc x) -102))))
+;; Check the actual histories on both sides of a skewed complete, including a cadence change.
+(def- overlap-case ((bad bool) (tally int)) -> int
+  (let* ((world (trusted-configs (prepare-world (fixture 2) 0) 0))
+         (x (inputs world 1 0 8 0 2 0 (vec))) (qs (at x 1)) (world (round (at x 0) qs))
+         (cfg (get (rank-state world 1) 'cfg))
+         (world (set-config world 1 (put (put cfg 'audit 1) 'trust 0)))
+         (world (submit-world world qs 0 (vec))) (ps (at world 2))
+         (p0 (fx/complete! (make-Mock t) (rank-state world 0) (at ps 0))) (world (save world 0 p0))
+         (tally (check tally "overlap/early-complete" (= (fx/step-rc p0) 0)))
+         (tally (check tally "overlap/trust-cap-lockstep"
+                  (and (= (get (fx/group (rank-state world 0) 0) 'active-trust) 128)
+                       (= (get (fx/group (rank-state world 1) 0) 'active-trust) 128))))
+         (world (trusted-ranks world qs 0)) (world (async-ranks world qs (if bad 55 0) 0))
+         (p1 (fx/complete! (make-Mock t) (rank-state world 1) (at ps 1))) (world (save world 1 p1))
+         (tally (check tally "overlap/late-complete" (= (fx/step-rc p1) 0)))
+         (g0 (fx/group (rank-state world 0) 0)) (g1 (fx/group (rank-state world 1) 0))
+         (tally (check tally "overlap/trust-retained" (and (= (get g1 'trust-n) 1) (= (get g1 'trust-hash) 16932424937095066968))))
+         (tally (check tally "overlap/async-retained" (and (= (get g1 'audit-n) 1) (= (get g0 'audit-hash) 38253316512350677))))
+         (tally (check tally "overlap/cadence-not-reset-by-complete" (and (= (get g0 'lane-cnt) 1) (= (get g1 'lane-cnt) 1)
+                  (= (get g0 'lane-k) 0) (= (get g1 'lane-k) 0))))
+         (world (round world qs)) (tally (rank-codes world (if bad -102 0) bad 0 tally "overlap/next-exchange")))
+    (if bad tally
+      (let* ((g (fx/group (rank-state world 1) 0))
+             (tally (check tally "overlap/consumed-once" (and (= (get g 'trust-n) 0) (= (get g 'audit-n) 0)
+                      (= (get g 'trust-hash) 0) (= (get g 'audit-hash) 0))))
+             (st (rank-state world 0))
+             (tally (refused tally "overlap/new-trust-limit-activated" (fx/trusted-submit! (make-Mock t) st 0 (at qs 0) nil) st -110))
+             (world (lane-ranks (async-ranks world qs 0 0) 0 (vec)))
+             (tally (check tally "overlap/new-interval-in-lockstep" (and (= (get (fx/group (rank-state world 0) 0) 'lane-k) 1)
+                      (= (get (fx/group (rank-state world 1) 0) 'lane-k) 1)))))
+        (rank-codes world 0 nil 0 tally "overlap/no-lane-hang")))))
+;; Any rank can set the trust limit, including for NCCL-only u32 reductions.
+(def- trust-min-case ((low i64) (tally int)) -> int
+  (let* ((world (trusted-configs (fixture 4) 0)) (world (set-config world low (put (get (rank-state world low) 'cfg) 'trust 32)))
+         (x (inputs world 1 3 8 1 1 0 (vec))) (world (round (at x 0) (at x 1)))
+         (qs (at x 1)) (world (round world qs)) (st (rank-state world 0)) (before (count-op (get (at world 1) 'trace) 'allgather-bytes 0))
+         (tally (trust-min-ranks world low 0 tally))
+         (tally (refused tally "trusted/min-refuses-36-bytes" (fx/trusted-submit! (make-Mock t) st 0 (request 1 3 9 1 1 0) nil) st -110))
+         (u (a/record 0 1 1 8 3 1))
+         (tally (check tally "trusted/u32-not-inline" (not (a/eligible? u 4 32))))
+         (tally (check tally "trusted/u32-mean-admitted" (a/trusted? u 4 32 0 nil)))
+         (world (lane-ranks (trusted-ranks world qs 0) 0 (vec)))
+         (tally (check tally "trusted/u32-no-exchange" (= before (count-op (get (at world 1) 'trace) 'allgather-bytes 0)))))
+    (result-ranks world 1 3 8 1 0 tally "trusted/u32-real-mean")))
+;; Every rank adopts the same trust minimum, not its own local preference.
+(def- trust-min-ranks ((world vec) (low i64) (r i64) (tally int)) -> int
+  (if (= r (len (at world 0))) tally
+    (trust-min-ranks world low (+ r 1) (check tally (cat "trusted/min-from-" (str low) "/r" (str r))
+      (= (get (fx/group (rank-state world r) 0) 'trust) 32)))))
+;; Each known answer isolates one of the eight little-endian 32-bit words of a schedule record.
+(def- hash-words-case ((gold list) (i i64) (tally int)) -> int
+  (if (null gold) tally
+    (let* ((word (if (= i -1) (zeros 32) (cat (zeros (* i 4)) (bytes-u32 1) (zeros (* (- 7 i) 4)))))
+           (tally (check tally (cat "hash/word-" (str i)) (= (a/fnv word 0 32 1469598103934665603) (car gold)))))
+      (hash-words-case (cdr gold) (+ i 1) tally))))
+;; Test each u32 header field at the overflow boundary through the public codec.
+(def- overflow-fields ((keys list) (g map) (cfg map) (tally int)) -> int
+  (if (null keys) tally
+    (let* ((k (car keys)) (hist (has g k)) (pf (a/record 0 1 1 8 0 0))
+           (gs (if hist (put g k 4294967296) g)) (cs (if hist cfg (put cfg k 4294967296))))
+      (overflow-fields (cdr keys) g cfg (check tally (cat "header/overflow/" (str k)) (null (a/header pf 0 0 0 gs cs)))))))
+;; No stage may consume an absent header, in either the checked or async lane path.
+(def- header-failure-case ((tally int)) -> int
+  (let* ((st (rank-state (prepare-world (fixture 2) 0) 0)) (g (fx/group st 0)) (q (request 1 0 8 0 1 0))
+         (st (put st 'cookie (put (get st 'cookie) 'trace nil))) (pf (a/record 0 1 1 8 0 0))
+         (tally (check tally "header/max-u32" (stringp (a/header pf 4294967295 4294967295 4294967295 (tg) (tcfg)))))
+         (tally (check tally "header/cap-overflow" (null (a/header pf 0 4294967296 0 (tg) (tcfg)))))
+         (tally (check tally "header/flags-overflow" (null (a/header pf 0 0 4294967296 (tg) (tcfg)))))
+         (tally (overflow-fields '(trust-n audit-n inline trust audit graph os-bytes os-mask two) (tg) (tcfg) tally))
+         (x (fx/submit! (make-Mock t) (put st 'cfg (put (get st 'cfg) 'trust 4294967296)) 0 q))
+         (tally (check tally "header/checked-build-error" (and (= (fx/step-rc x) -100) (= (step-ops x 'launch) 0) (= (step-ops x 'comm-abort) 1))))
+         (g (put (put g 'audit-n 4294967295) 'lane-cnt 15))
+         (x (fx/async! (make-Mock t) (fx/put-group st 0 g) 0 q 0)))
+    (check tally "header/lane-build-error" (and (= (fx/step-rc x) -100) (= (step-ops x 'launch) 0) (= (step-ops x 'comm-abort) 1)))))
+;; Equal-count reduce-scatter truncates neither an invalid input nor the output chunk.
+(def- scatter-case ((tally int)) -> int
+  (let* ((x (inputs (fixture 4) 3 2 8 0 1 0 (vec))) (world (at x 0)) (qs (at x 1)) (st (rank-state world 0))
+         (bad (request 3 2 7 0 1 0)) (c (comm))
+         (direct (fx/fx-call! (make-Mock t) st 'nccl-reducescatter (vec (src 0) (dst 0) 7 2 0 c (stream 0 0) 4 0)))
+         (tally (refused tally "scatter/driver-divisibility" direct st -100))
+         (tally (refused tally "scatter/async-divisibility" (fx/async! (make-Mock t) st 0 bad 0) st -100))
+         (world (round world (vec-set qs 0 bad))) (tally (rank-codes world -101 nil 0 tally "scatter/checked-reject"))
+         (world (round world qs)) (world (verified-ranks world 0)) (world (lane-ranks world 0 (vec)))
+         (tally (rank-codes world 0 nil 0 tally "scatter/real-driver")))
+    (scatter-outputs world 0 tally)))
+;; The chunk is rank-specific and no byte past the two receive elements may change.
+(def- scatter-outputs ((world vec) (r i64) (tally int)) -> int
+  (if (= r 4) tally
+    (let* ((v (+ 64 (* r 8))) (gold (cat (bytes-u32 v) (bytes-u32 (+ v 4)) "Z"))
+           (tally (check tally (cat "scatter/exact-chunk/r" (str r)) (equal (read-mem (at world 1) (dst r) 9) gold))))
+      (scatter-outputs world (+ r 1) tally))))
+;; Focused R2 regressions supplement the full collective matrix.
+(def- review-cases ((tally int)) -> int
+  (->> tally (dispatch-reject-case nil) (dispatch-reject-case '("invalid" "8" "0" "0" "1" "1" "1" "1"))
+    (dispatch-reject-case '("9223372036854775808" "8" "0" "0" "4611686018428440576" "9223372036855828480" "2" "102"))
+    (ticket-case) (abort-cases) (abort-error-case) (teardown-retry 'capture-state -107) (teardown-retry 'comm-destroy -93)
+    (teardown-retry 'module-unload -92) (dirty-verdict-case) (sticky-verdict-case) (overlap-case nil) (overlap-case t)
+    (trust-min-case 0) (trust-min-case 1) (trust-min-case 2) (trust-min-case 3) (hash-words-case '(1665126375551501571 1279871903765054594 13860587596904630290
+      17326489480663112354 3814262717702343730 14419859521160375490 2438756361787624530
+      17879555042293463778 8584155101246769266) -1) (header-failure-case) (scatter-case)))
+;; The advertised local cap must not hide the per-world bound, rounded down to 256 bytes.
+(def- inline-limit-case ((tally int)) -> int
+  (let* ((cfg (put (tcfg) 'inline 1048576)) (pf (a/record 0 1 3 8 0 0))
+         (h0 (hdr-config pf 0 0 0 (tg) cfg)) (h1 (hdr-config pf 1 0 0 (tg) cfg))
+         (h2 (hdr-config pf 2 0 0 (tg) cfg)) (v (a/verify (cat h0 h1 h2) h0 3 0 t))
+         (tally (check tally "r4/inline-world-limit/accepted" (= (at v 0) 0))))
+    (check tally "r4/inline-world-limit/floor-131072-div-3" (= (get (at v 2) 'inline) 43520))))
+;; Each invalid endpoint dies before even a capture query reaches the adapter.
+(def- primitive-bounds ((tally int)) -> int
+  (let* ((st (rank-state (fixture 2) 0)) (m (make-Mock t)) (h (stream 0 0))
+         (ag (vec (src 0) (dst 0) 128 (comm) h 2 0))
+         (bc (vec (src 0) (dst 0) 8 0 0 (comm) h 2 0)))
+    (->> tally
+      (bounds-refused "r4/allgather/world-zero" m st 'allgather-bytes (vec-set ag 5 0))
+      (bounds-refused "r4/allgather/world-257" m st 'allgather-bytes (vec-set ag 5 257))
+      (bounds-refused "r4/allgather/rank-negative" m st 'allgather-bytes (vec-set ag 6 -1))
+      (bounds-refused "r4/allgather/rank-equals-world" m st 'allgather-bytes (vec-set ag 6 2))
+      (bounds-refused "r4/broadcast/root-negative" m st 'nccl-broadcast (vec-set bc 4 -1))
+      (bounds-refused "r4/broadcast/root-equals-world" m st 'nccl-broadcast (vec-set bc 4 2)))))
+;; Assert both the exact refusal and absence of all adapter attempts.
+(def- bounds-refused ((tag str) (m Mock) (st map) (op sym) (args vec) (tally int)) -> int
+  (refused tally tag (fx/fx-call! m st op args) st -100))
+;; Warm a nonzero cap, then prove a large header-only exchange clears, not retains, that cap.
+(def- zero-cap-case ((tally int)) -> int
+  (let* ((world (warmed 2 1 0 8 0)) (tally (check tally "r4/large-cap/warmed" (= (get (fx/group (rank-state world 0) 0) 'cap) 256)))
+         (qs (vec (request 1 0 129 0 2 0) (request 1 0 129 0 2 1))) (world (round world qs))
+         (tally (rank-codes world 0 nil 0 tally "r4/large-cap/header-only")))
+    (check tally "r4/large-cap/reset-to-zero" (and (= (get (fx/group (rank-state world 0) 0) 'cap) 0)
+      (= (get (fx/group (rank-state world 1) 0) 'cap) 0)))))
+;; Fault the requested primitive once, or leave a real asynchronous peer unmatched.
+(def- fault-state ((st map) (op sym) (rc int)) -> map
+  (put st 'cookie (map-merge (get st 'cookie) (map 'fail-op op 'fault rc 'fault-once t 'trace nil))))
+;; All three already-admitted failure paths must abort and consume the handle.
+(def- failure-cases ((tally int)) -> int
+  (let* ((m (make-Mock t)) (q (request 1 0 8 0 2 0)) (st (rank-state (prepare-world (fixture 2) 0) 0))
+         (trusted (fx/put-group st 0 (put (fx/group st 0) 'active-trust 128)))
+         (x (fx/run! m trusted 0 q nil)) (tally (abort-check tally x -601 "r4/join-result/failed-wait"))
+         (p (fx/async! m st 0 q 0)) (x (fx/lane-sync! m (fx/step-state p) 0))
+         (tally (abort-check tally x -601 "r4/lane/failed-drain"))
+         (world (warmed 2 1 0 8 0)) (qs (vec q (request 1 0 8 0 2 1)))
+         (world (async-rounds world qs 16 0))
+         (x (fx/lane-sync! m (fault-state (rank-state world 0) 'host-read -91) 0))
+         (tally (abort-check tally x -91 "r4/lane/failed-read"))
+         (st (rank-state (fixture 2) 0)) (x (fx/submit! m (fault-state st 'mem-alloc -88) 0 q)))
+    (abort-check tally x -88 "r4/prepare/local-shortage")))
+;; A destructor failure after the communicator is gone must not erase the earlier verdict.
+(def- stored-verdict-case ((tally int)) -> int
+  (let* ((m (make-Mock t)) (qs (vec (request 1 0 8 0 4 0) (request 1 0 8 0 4 1)))
+         (world (submit-world (fixture 2) qs 0 (vec)))
+         (x (fx/teardown! m (fault-state (rank-state world 0) 'module-unload -92) 0))
+         (next (fx/step-state x))
+         (tally (check tally "r4/teardown/partial-release" (and (= (fx/step-rc x) -92) (not (get next 'closed)) (= (get (fx/group next 0) 'comm) 0))))
+         (y (fx/teardown! m next 0))
+         (tally (check tally "r4/teardown/retry-stored-verdict" (= (fx/step-rc y) -102))))
+    (check tally "r4/teardown/verdict-retry-closed" (get (fx/step-state y) 'closed))))
+;; Read the actual staged header before any remote peer can contribute bytes.
+(def- rejection-sequence ((seq int) (expected int) (tally int)) -> int
+  (let* ((q (fx/make-Request 1 seq 8 0 0 0 (dst 0) 0 101)) (m (make-Mock t))
+         (p (fx/submit! m (rank-state (fixture 2) 0) 0 q)) (st (fx/step-state p))
+         (tally (check tally "r4/rejection/submitted" (= (fx/step-rc p) 0)))
+         (wire (read-mem (get st 'cookie) (get (fx/group st 0) 'dbuf) 128))
+         (tally (check tally "r4/rejection/wire-op-minus-one" (= (bytes-u32-at wire 20) 4294967295))))
+    (check tally (if (= expected 0) "r4/rejection/unrepresentable-sequence-zero" "r4/rejection/preserve-signed-sequence")
+      (= (bytes-i64-at wire 24) expected))))
+;; Capture may be cached or discovered live, even after local validation passed.
+(def- capture-refusal ((st map) (mode str) (call sym) (tally int)) -> int
+  (let* ((m (make-Mock t)) (q (request 1 0 8 0 2 0)) (tag (cat "r4/capture/" (str call) "/" mode))
+         (x (case call (lane-sync (fx/lane-sync! m st 0)) (trusted-submit (fx/trusted-submit! m st 0 q nil))
+              (else (fx/async! m st 0 q 0))))
+         (tally (check tally (cat tag "/rc") (= (fx/step-rc x) -107)))
+         (tally (check tally (cat tag "/no-abort") (= (step-ops x 'comm-abort) 0))))
+    (check tally (cat tag "/group-unchanged") (equal (fx/group (fx/step-state x) 0) (fx/group st 0)))))
+;; Cover the idle third stream and a refusal at the first would-be enqueue (both async cadences).
+(def- capture-cases ((calls list) (st map) (tally int)) -> int
+  (if (null calls) tally
+    (let* ((call (car calls)) (c (get st 'cookie))
+           (tally (capture-refusal (put st 'capturing t) "stored" call tally))
+           (tally (capture-refusal (put st 'capture-stuck t) "stored-stuck" call tally))
+           (tally (capture-refusal (put st 'cookie (put c 'captures (map (stream 0 2) t))) "live" call tally))
+           (tally (capture-refusal (fault-state st 'capture-state -107) "driver-status" call tally))
+           (tally (if (eq call 'lane-sync) tally (capture-refusal (fault-state st 'nccl-allreduce -107) "first-enqueue" call tally)))
+           (audit (fx/put-group st 0 (put (fx/group st 0) 'lane-cnt 15)))
+           (tally (if (eq call 'async) (capture-refusal (fault-state audit 'launch -107) "first-audit-launch" call tally) tally)))
+      (capture-cases (cdr calls) st tally))))
+;; The same failure policy is exercised by the real calls and checked independently here.
+(def- failure-actions ((rows list) (tally int)) -> int
+  (if (null rows) tally
+    (let* ((row (car rows)) (call (nth 0 row)) (rc (nth 1 row)) (busy (nth 2 row)) (action (nth 3 row)))
+      (failure-actions (cdr rows) (check tally (cat "r4/action/" (str call) "/" (str rc) "/" (str busy))
+        (eq (fx/failure-action call rc busy) action))))))
+;; Bounded recovery aborts before the second fence and drops every owned resource.
+(def- stuck-teardown ((kind sym) (rc int) (tally int)) -> int
+  (let* ((st (rank-state (prepare-world (fixture 2) 0) 0)) (m (make-Mock t))
+         (q (request 1 0 8 0 1 0)) (p (if (eq kind 'checked) (fx/submit! m st 0 q) (fx/async! m st 0 q 0)))
+         (st (fx/step-state p)) (ids (get st 'resources))
+         (x (fx/teardown! m (put st 'cookie (put (get st 'cookie) 'trace nil)) 0)) (next (fx/step-state x))
+         (trace (get (get next 'cookie) 'trace)) (tag (cat "r4/teardown/stuck-" (str kind)))
+         (tally (check tally (cat tag "/closed-with-first-error") (and (get next 'closed) (= (fx/step-rc x) rc))))
+         (tally (check tally (cat tag "/one-abort-no-destroy") (and (= (step-ops x 'comm-abort) 1) (= (step-ops x 'comm-destroy) 0)
+                   (= (get (fx/group next 0) 'comm) 0))))
+         (first-fences (fence-trace trace nil))
+         (before (if (eq kind 'checked) 0 1))
+         (tally (check tally (cat tag "/abort-before-retry")
+           (and (eq (at (nth before first-fences) 0) 'stream-sync) (eq (at (nth (+ before 1) first-fences) 0) 'comm-abort)
+             (equal (nth before first-fences) (nth (+ before 2) first-fences)) (= (step-ops x 'stream-sync) 4)))))
+    (check tally (cat tag "/released-all-five")
+      (and (= (length ids) 5) (null (get next 'resources)) (released-resources? ids (get next 'cookie))))))
+;; Keep just the ordering edges needed to prove abort precedes the retry.
+(def- fence-trace ((trace list) (acc list)) -> list
+  (if (null trace) (reverse acc)
+    (fence-trace (cdr trace) (if (member (at (car trace) 0) '(stream-sync comm-abort)) (cons (car trace) acc) acc))))
+;; Check actual resource lifetime independently of the runtime's ownership ledger.
+(def- released-resources? ((rs list) (c map)) -> bool
+  (or (null rs) (and (not (has (os c) (at (car rs) 1))) (released-resources? (cdr rs) c))))
+;; Only rank 0 submits: its first fence is on compute, but the unfinished audit is on the lane.
+(def- compute-waits-on-lane ((tally int)) -> int
+  (let* ((st (rank-state (prepare-world (fixture 2) 0) 0)) (m (make-Mock t))
+         (compute (stream 0 0)) (lane (stream 0 1))
+         (st (fx/put-group st 0 (put (fx/group st 0) 'lane-period 1)))
+         (p (fx/async! m st 0 (request 1 0 8 0 1 0) 0))
+         (st (fx/step-state p)) (g (fx/group st 0)) (c (get st 'cookie)) (rs (get st 'resources))
+         (tally (check tally "r5/teardown/lane-only-unfinished" (and (= (fx/step-rc p) 0)
+                   (not (get g 'stream-work)) (get g 'lane-work)
+                   (= (car (resolve-gathers c (map-keys (get-or c 'gathers (map))) lane)) -600))))
+         ;; Return a visible error if teardown tries to destroy the aborted handle.
+         (c (map-merge c (map 'trace nil 'wait-on (map compute lane) 'fail-op 'comm-destroy 'fault -93)))
+         (x (fx/teardown! m (put st 'cookie c) 0)) (next (fx/step-state x)) (c (get next 'cookie))
+         (tally (check tally "r5/teardown/no-destroy-after-abort" (= (step-ops x 'comm-destroy) 0)))
+         (tally (check tally "r5/teardown/abort-once-and-clear" (and (= (step-ops x 'comm-abort) 1)
+                   (= (get (fx/group next 0) 'comm) 0) (not (comm-live? c (comm))))))
+         (tally (check tally "r5/teardown/closed-with-compute-timeout" (and (= (fx/step-rc x) -600) (get next 'closed))))
+         (fence (vec 'stream-sync (vec compute 5000)))
+         (tally (check tally "r5/teardown/compute-abort-retry-order" (equal (fence-trace (get c 'trace) nil)
+                   (list fence (vec 'comm-abort (vec (comm))) fence
+                     (vec 'stream-sync (vec lane 5000)) (vec 'stream-sync (vec (stream 0 2) 5000)))))))
+    (check tally "r5/teardown/released-all-five"
+      (and (= (length rs) 5) (null (get next 'resources)) (released-resources? rs c)))))
+;; Register a second communicator with disjoint streams, first in the session stream list.
+(def- add-group-seven ((st map) (h int)) -> map
+  (let* ((s (stream 0 4)) (lane (stream 0 3)) (c (get st 'cookie))
+         (c (put (obj c h 'comm 0 -1 "") 'streams (put (put (ss c) s (vec 0 0 0)) lane (vec 0 0 0))))
+         (st (put (put st 'cookie c) 'streams (cons s (cons lane (get st 'streams))))))
+    (fx/put-group st 7 (fx/open-group h 0 2 s lane))))
+;; Group 0 completes with group 7 stuck, then keeps exchanging after 7 alone is aborted.
+(def- group-isolation ((tally int)) -> int
+  (let* ((m (make-Mock t)) (h (+ (comm) 7)) (world (fixture 2))
+         (qs (vec (request 1 0 8 0 7 0) (request 1 0 8 0 7 1)))
+         (st (add-group-seven (rank-state world 0) h)) (p (fx/submit! m st 7 (at qs 0)))
+         (world (submit-world (save world 0 p) qs 0 (vec)))
+         (st (rank-state world 0)) (st (put st 'cookie (put (get st 'cookie) 'trace nil)))
+         (x (fx/complete! m st (at (at world 2) 0)))
+         (tally (check tally "r4/group-isolation/group-0-completes-with-7-stuck" (= (fx/step-rc x) 0)))
+         (tally (check tally "r4/group-isolation/only-one-fence" (= (step-ops x 'stream-sync) 1)))
+         (world (save world 0 x)) (y (fx/complete! m (rank-state world 0) (fx/step-value p))) (st (fx/step-state y))
+         (tally (check tally "r4/group-isolation/group-7-times-out" (= (fx/step-rc y) -600)))
+         (tally (check tally "r4/group-isolation/abort-7-only" (and (= (step-ops y 'comm-abort) 1)
+                   (not (comm-live? (get st 'cookie) h)) (comm-live? (get st 'cookie) (comm))
+                   (= (get (fx/group st 7) 'comm) 0) (not (get (fx/group st 0) 'dead)))))
+         (world (save world 0 y)) (x (fx/complete! m (rank-state world 1) (at (at world 2) 1)))
+         (tally (check tally "r4/group-isolation/peer-completes" (= (fx/step-rc x) 0))))
+    (rank-codes (round (save world 1 x) qs) 0 nil 0 tally "r4/group-isolation/healthy-round-after-abort")))
+;; Run R4 regressions first so mutations identify the exact missing invariant.
+(def- round-four ((tally int)) -> int
+  (let* ((st (rank-state (prepare-world (fixture 2) 0) 0))
+         (st (fx/put-group st 0 (put (fx/group st 0) 'active-trust 128))) (st (put st 'cookie (put (get st 'cookie) 'trace nil))))
+    (->> tally (inline-limit-case) (primitive-bounds) (zero-cap-case) (failure-cases) (stored-verdict-case)
+      (rejection-sequence -123 -123) (rejection-sequence 9223372036854775808 0)
+      (capture-cases '(lane-sync async trusted-submit) st) (stuck-teardown 'checked -600) (stuck-teardown 'async -601)
+      (group-isolation)
+      (failure-actions '((complete 0 t keep) (complete -107 t abort-this-group) (complete -600 t abort-this-group)
+        (lane-sync -107 t refuse-only) (async -107 nil refuse-only) (async -107 t abort-this-group)
+        (trusted-submit -107 nil refuse-only) (teardown -107 t refuse-only) (teardown -600 nil keep)
+        (teardown -600 t abort-this-group) (teardown -601 t abort-this-group))))))
+;; The suite count is printed identically in alien-run and every native ELF optimization mode.
+(def xa-cli-main () -> i64 !io
+  (let* ((tally (review-cases (round-four (compute-waits-on-lane 0)))) (tally (address-checks tally)) (tally (pre-gates tally))
+         (tally (fatal-cases '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999 704 713) tally))
+         (tally (fatal-explicit-cases tally)) (tally (audit-direct-cases tally))
+         (tally (reduction-cases '(2 4 8) '(0 1 7 8 2 4) '(0 1 2) tally))
+         (tally (pick-cases '(2 4 8) tally))
+         (tally (rejection-case 2 0 tally)) (tally (rejection-case 4 2 tally)) (tally (rejection-case 8 7 tally))
+         (tally (mismatch-case 0 tally)) (tally (mismatch-case 1 tally)) (tally (mismatch-case 2 tally))
+         (tally (mismatch-case 3 tally)) (tally (mismatch-case 4 tally))
+         (tally (policy-case 2 tally)) (tally (policy-case 4 tally)) (tally (policy-case 8 tally))
+         (tally (async-case 2 nil tally)) (tally (async-case 4 nil tally)) (tally (async-case 8 nil tally))
+         (tally (async-case 4 t tally)) (tally (deferred-case tally)) (tally (trust-case tally))
+         (tally (teardown-case tally)) (tally (injection-case tally)) (tally (strict-negative-case tally))
+         (tally (extended-cases tally)) (tally (pre-driver-cases tally)) (tally (closed-cases tally))
+         (tally (teardown-pending-cases tally)) (tally (uneven-case tally)) (tally (lane-reset-case tally))
+         (tally (upper-limit-case tally)) (tally (odd-cases tally)) (tally (float-special-cases tally)))
+    (if (< tally 150) (error "ASSERTION_FAILED: minimum-runtime-check-count") nil)
+    (print (cat "DIST_FAST_EXCHANGE_PASS checks=" (str tally)))
+    0))
