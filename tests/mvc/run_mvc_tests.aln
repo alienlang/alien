@@ -489,6 +489,14 @@
        (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" "tests/mvc/constant_time/mvc_mfa_ct_test.aln")
        (thread-vars env) (at env 0) 905))
 
+;; Build the job for the live channel CT test, a line-mode job because a missing qemu-aarch64
+;; skips only the AArch64 runtime runs (LIVE_CH_CT_PASSED-WITH-SKIPS).
+(def- mk-livech-job ((env runner)) -> mvc-job
+  (vec (vec "live_ct/mvc_w8_live_ch_ct_test" 'line "LIVE_CH_CT_PASSED")
+       (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
+             "--lib-dir" "lib" "tests/mvc/live_ct/mvc_w8_live_ch_ct_test.aln")
+       (thread-vars env) (at env 0) 905))
+
 ;; Join plans in order.
 (def- join-plans ((plans (list mvc-plan))) -> mvc-plan
   (if (null plans) (cons nil nil)
@@ -647,7 +655,8 @@
   (let ((tools (if fast nil
                  (append (mk-cli-jobs env) (list (cons "" (mk-token-job env)) (cons "" (mk-mfa-job env)) (cons "" (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED"))
                       (cons "" (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED"))
-                      (cons "" (mk-ct-job env "mvc_stream_ct_test" "MVC_STREAM_CT_PASSED")))))))
+                      (cons "" (mk-ct-job env "mvc_stream_ct_test" "MVC_STREAM_CT_PASSED"))
+                      (cons "" (mk-livech-job env)))))))
     (join-plans
       (append
         (list (cons (list (prod-build env dir)) nil) (acr-o2-long-plan env dir) (cons nil tools) (pure-plan env dir fast) (acr-o2-plan env dir)

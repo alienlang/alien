@@ -32,8 +32,8 @@
 ;;; regression test below sends raw malformed acks (nil and integer channels, built as vectors carrying the
 ;;; LiveLaneAck tag so the typed constructor does not reject them) followed by a valid ack and proves the
 ;;; probe returns the valid reply. The unguarded comparison throws "Runtime type error" on those values.
-;;; Out of scope and still open: lib/mvc/live_core.aln livebinding-same-p and lib/mvc/live.aln probe guards
-;;; at the two LiveLaneAck sites, which keep their equal form and are not checked here.
+;;; Closed here only by reference: lib/mvc/live_core.aln livebinding-same-p and lib/mvc/live.aln probe
+;;; guards at the two LiveLaneAck sites are checked by tests/mvc/live_ct/mvc_w8_live_ch_ct_test.aln.
 ;;; Without the verifier, the extraction tests, the source scan and the output comparison still run.
 ;;; Standalone without build/alien-ir-verify, build/alien-compiler or build/alien this test prints
 ;;; [PASS-WITH-SKIPS] with skipped=N (per missing tool) instead of its marker; make test-mvc builds all three, so there a skip

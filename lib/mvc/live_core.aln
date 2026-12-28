@@ -42,6 +42,7 @@
     live-wire-event-body live-render-json live-framed-bytes live-ops-framed live-client-js live-client-ev-js)
 
   (import result :as res)
+  (import ct :as ct)
   (import crypto :as crypto)
   (import base64 :as b64)
   (import json :as json)
@@ -173,9 +174,11 @@
       ((LiveErrBinding) "binding") ((LiveErrExhausted) "exhausted") ((LiveErrBad w) w)))
 
   ;; True iff two bindings agree on tenant, uid and epoch (the incarnation is checked by the session).
+  ;; The tenant is compared byte-wise without an early exit, like the other tenancy checks, and is
+  ;; the last conjunct so the verdict does not guard later code.
   (def livebinding-same-p ((a LiveBinding) (b LiveBinding)) -> bool
-    (and (equal (livebinding-tenant a) (livebinding-tenant b)) (fx= (livebinding-uid a) (livebinding-uid b))
-         (fx= (livebinding-auth-epoch a) (livebinding-auth-epoch b))))
+    (and (fx= (livebinding-uid a) (livebinding-uid b)) (fx= (livebinding-auth-epoch a) (livebinding-auth-epoch b))
+         (ct/ct-eq (livebinding-tenant a) (livebinding-tenant b))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Names, keys and ids

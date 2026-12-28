@@ -1,0 +1,799 @@
+#!/usr/bin/env alien-run
+;;; tests/mvc/live_ct/mvc_w8_live_ch_ct_test.aln -- the session channel guard of lib/mvc/live.aln and the binding
+;;; tenant check of lib/mvc/live_core.aln compared byte-wise without an early exit: each LiveLaneAck channel
+;;; must be checked with live-ch-eq-p behind (stringp ch), and a LiveBinding tenant with ct/ct-eq.
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/mvc/live_ct/mvc_w8_live_ch_ct_test.aln
+;;; The verifier reads the compiler dumps of the two shipped helpers for x86-64 and AArch64 at -O1 and -O2.
+;;; A whole lib/mvc/live.aln import cannot be dumped (it exceeds the dump size limit), so the checked module
+;;; carries the two shipped definitions verbatim: each definition is taken whole from the parsed
+;;; S-expressions of its file (try-parse-lisp), verified against the exact expected form, and formatted
+;;; back into the module, so no text search decides a check. Each of await-ack and sess-loop in
+;;; lib/mvc/live.aln is pinned whole against its exact expected parsed form; any change needs
+;;; a deliberate update here -- and every LiveLaneAck symbol in the whole module must number two.
+;;; Harmless line breaks and comments still parse to the same forms.
+;;; Compiled regression on both ISAs: the same checks run the shipped helpers (imported for real) over
+;;; matching, wrong and malformed LiveLaneAck channels and over bindings that differ in each field. The
+;;; behavioral driver then runs live-ch-eq-p and livebinding-same-p over matching, wrong and malformed
+;;; inputs, so it cannot notice a guard change in lib/mvc/live.aln by itself; a guard that is not the
+;;; exact parsed function -- for example an (or ...) -- is caught by the parsed comparison, and a raw
+;;; equal is caught only there since await-ack behaves the same. The real await-ack run through the
+;;; export-only copy made from the parsed form still checks the live guard. A missing qemu-aarch64
+;;; skips only the AArch64 runtime runs; a missing or unsafe verifier, compiler or alien fails the
+;;; test at once.
+;;; Scope: a pass is about dumps at -O1 and -O2 of the two helpers plus the shipped ct/ct-eq, -Os is
+;;; not covered, and it is no guarantee about timing.
+
+(import sh :as sh)
+(import str :as s)
+
+;; ===========================================================================
+;; 1. Shipped helpers, taken whole from the parsed S-expressions
+;; ===========================================================================
+
+;; Body of a def-like form after its name, params and type/effects tail, or nil.
+(def- defined ((f any)) -> any
+  (if (and (pairp f) (member (car f) '(def def- defun defun-local defmacro struct data type)) (pairp (cdr f)))
+    (if (pairp (car (cdr f))) (car (car (cdr f))) (car (cdr f)))
+    nil))
+
+;; Number of definitions of name in x, nested ones too, added to n. Vectors are recursed into.
+(def- defs-in ((x any) (name sym) (n i64)) -> i64
+  (cond ((vecp x) (defs-in-vec x name 0 n))
+        ((not (pairp x)) n)
+        (t (defs-in (cdr x) name (defs-in (car x) name (if (eq (defined x) name) (fx+ n 1) n))))))
+
+;; Definitions of name in vec v from index i, added to n.
+(def- defs-in-vec ((v any) (name sym) (i i64) (n i64)) -> i64
+  (if (fx>= i (len v)) n (defs-in-vec v name (fx+ i 1) (defs-in (at v i) name n))))
+
+;; The definition of name among the forms fs, or nil.
+(def- pick ((fs any) (name sym)) -> any
+  (cond ((not (pairp fs)) nil) ((eq (defined (car fs)) name) (car fs)) (t (pick (cdr fs) name))))
+
+;; The one top-level definition of name with a head of heads in the only module of text, or nil.
+(def- shipped ((text str) (module sym) (heads (list sym)) (name sym)) -> any
+  (let* ((r (try-parse-lisp text)) (fs (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (if (or (not (pairp fs)) (not (null (cdr fs))) (not (pairp (car fs))) (not (eq (car (car fs)) 'module))
+            (not (eq (car (cdr (car fs))) module)) (not (fx= (defs-in (car fs) name 0) 1)))
+      nil
+      (let ((d (pick (cdr (cdr (car fs))) name))) (if (and (pairp d) (member (car d) heads)) d nil)))))
+
+;; shipped, or an error that names the missing definition.
+(def- need ((text str) (module sym) (heads (list sym)) (name sym)) -> any
+  (or (shipped text module heads name)
+      (error (cat "mvc_w8_live_ch_ct_test: not exactly one top-level definition of " (str name) " in " (str module)))))
+
+;; src with the one occurrence of from replaced by to; raises when it is missing or repeated.
+(def- swap-once ((src str) (from str) (to str)) -> str
+  (let ((k (string-find src from 0)))
+    (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+      (error (cat "mvc_w8_live_ch_ct_test: text missing or repeated: " from))
+      (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
+
+;; True iff x is a (quote ...) form: its contents are data and are never walked.
+(def- quote-p ((x any)) -> bool (and (pairp x) (eq (car x) 'quote)))
+
+;; The export form of parsed module mod, or nil.
+(def- export-of ((mod any)) -> any
+  (if (and (pairp mod) (eq (car mod) 'module) (pairp (cdr (cdr mod)))) (car (cdr (cdr mod))) nil))
+
+;; Rest of mod after its export form, for diff checks.
+(def- mod-rest ((mod any)) -> any
+  (if (and (pairp mod) (pairp (cdr (cdr mod)))) (cdr (cdr (cdr mod))) nil))
+
+;; x with each form equal to from replaced by to, never descending into (quote ...). Vectors mapped.
+(def- swap-all-nq ((x any) (from any) (to any)) -> any
+  (cond ((quote-p x) x)
+        ((equal x from) to)
+        ((pairp x) (cons (swap-all-nq (car x) from to) (swap-all-nq (cdr x) from to)))
+        ((vecp x) (apply vec (swap-vec-list-nq x from to 0 nil)))
+        (t x)))
+
+;; Swapped elements of vec v from index i as a list in order.
+(def- swap-vec-list-nq ((v any) (from any) (to any) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i (len v)) (reverse acc)
+    (swap-vec-list-nq v from to (fx+ i 1) (cons (swap-all-nq (at v i) from to) acc))))
+
+;; The extra export names for the await-ack copy, as symbols.
+(def- await-extras () -> (list sym) (list 'await-ack 'sess 'make-sess 'sess-pend))
+
+;; mod with its export list extended by the await names.
+(def- with-await-export ((mod any)) -> any
+  (let* ((exp (export-of mod)) (new-exp (cons (car exp) (append (cdr exp) (await-extras)))))
+    (cons (car mod) (cons (cadr mod) (cons new-exp (mod-rest mod))))))
+
+;; Copy of lib/mvc/live.aln with only the export list extended by await-extras, on the parsed form.
+(def- live-copy-text () -> str !fs-ro
+  (let* ((ro (try-parse-lisp (read-file "lib/mvc/live.aln"))) (mod (car (at ro 1))) (mod2 (with-await-export mod)))
+    (format-sexp mod2)))
+
+;; Copy with the same export change plus the (and ...) guard changed to (or ...) on the parsed form.
+(def- live-copy-or-text () -> str !fs-ro
+  (let* ((ro (try-parse-lisp (read-file "lib/mvc/live.aln"))) (mod (car (at ro 1))) (mod2 (with-await-export mod))
+         (mod3 (swap-all-nq mod2 '(and (stringp ch) (live-ch-eq-p ch (sess-ch ss))) '(or (stringp ch) (live-ch-eq-p ch (sess-ch ss))))))
+    (format-sexp mod3)))
+
+;; True iff copy is orig with only the export list extended by the await names.
+(def- live-copy-proof ((orig str) (copy str)) -> bool
+  (let* ((ro (try-parse-lisp orig)) (rc (try-parse-lisp copy)))
+    (if (or (not (eq (at ro 0) 'ok)) (not (eq (at rc 0) 'ok))) nil
+      (let* ((mo (car (at ro 1))) (mc (car (at rc 1)))
+             (eo (export-of mo)) (ec (export-of mc)))
+        (and (equal (mod-rest mo) (mod-rest mc))
+             (equal (car mo) (car mc))
+             (equal (cadr mo) (cadr mc))
+             (not (null eo)) (not (null ec))
+             (equal (car eo) (car ec))
+             (member 'await-ack (cdr ec))
+             (member 'sess-pend (cdr ec))
+             (not (member 'await-ack (cdr eo))))))))
+
+;; True iff x holds any quasiquote, unquote or unquote-splicing outside (quote ...).
+(def- has-quasi-p ((x any)) -> bool
+  (cond ((quote-p x) nil)
+        ((and (pairp x) (member (car x) '(quasiquote unquote unquote-splicing))) t)
+        ((vecp x) (vec-has-quasi-p x 0))
+        ((not (pairp x)) nil)
+        (t (or (has-quasi-p (car x)) (has-quasi-p (cdr x))))))
+
+;; True iff any element of vec v from index i holds a quasiquote outside (quote ...).
+(def- vec-has-quasi-p ((v any) (i i64)) -> bool
+  (cond ((fx>= i (len v)) nil)
+        ((has-quasi-p (at v i)) t)
+        (t (vec-has-quasi-p v (fx+ i 1)))))
+
+;; Number of symbols in x whose name ends in LiveLaneAck, outside (quote ...), added to n.
+;; Parsed symbols stringify lowercased, so the suffix is checked lowercased.
+(def- count-live-sym ((x any) (n i64)) -> i64
+  (cond ((quote-p x) n)
+        ((and (symbolp x) (s/ends-with (str x) "livelaneack")) (fx+ n 1))
+        ((vecp x) (count-live-vec x 0 n))
+        ((not (pairp x)) n)
+        (t (count-live-sym (cdr x) (count-live-sym (car x) n)))))
+
+;; Symbols in vec v from index i, added to n.
+(def- count-live-vec ((v any) (i i64) (n i64)) -> i64
+  (if (fx>= i (len v)) n (count-live-vec v (fx+ i 1) (count-live-sym (at v i) n))))
+
+;; Number of occurrences of from in x, outside (quote ...), added to n.
+(def- uses-nq ((x any) (from any) (n i64)) -> i64
+  (cond ((quote-p x) n)
+        ((equal x from) (fx+ n 1))
+        ((vecp x) (uses-nq-vec x from 0 n))
+        ((not (pairp x)) n)
+        (t (uses-nq (cdr x) from (uses-nq (car x) from n)))))
+
+;; Occurrences of from in vec v from index i, added to n.
+(def- uses-nq-vec ((v any) (from any) (i i64) (n i64)) -> i64
+  (if (fx>= i (len v)) n (uses-nq-vec v from (fx+ i 1) (uses-nq (at v i) from n))))
+
+;; Exact expected parsed forms of await-ack and sess-loop (10 and 20 lines of lib/mvc/live.aln).
+(def- want-ack () -> any
+  '(def- (await-ack s) ((ss (Sess s)) (dl i64)) -> (Sess s) (!io !actors)
+    (let ((ms (fx/ (fx- dl (now-ns)) 1000000)))
+      (if (or (fx< (sess-pend ss) 0) (fx<= ms 0)) ss
+        (await-ack
+          (recv-match
+            ((ms/StreamLivePubAck c ok) (late-ack ss c (if ok 'applied 'dropped)))
+            ((ms/LiveLaneAck ch c st) :when (and (stringp ch) (live-ch-eq-p ch (sess-ch ss))) (late-ack ss c st))
+            ((ms/StreamLiveMintAck c ok) (late-ack ss c (if ok 'minted 'refused)))
+            ((:after ms) ss))
+          dl)))))
+
+;; Exact expected parsed form of sess-loop (20 lines of lib/mvc/live.aln).
+(def- want-loop () -> any
+  '(def- (sess-loop s) ((v (LiveSpec s)) (cm (fn (app/MvcServices mt/MvcCtx s s) (res/Result s str) (!io !actors !try !fs-ro !fs))) (env SessEnv) (ss (Sess s))) -> bool (!io !actors !try !fs-ro !fs)
+    (if (sess-gone ss) t
+      (let ((stop (stop-queued)) (g (sessenv-gen env)))
+        (if (not (null stop)) (sess-loop v cm env (stop-now env ss (car stop) (cdr stop)))
+          (sess-loop v cm env
+            (sess-after env
+              (recv-match
+                ((lr/LsEvent gg r e rc cx d p) :when (fx= gg g) (on-event v cm env (touch env ss) e rc cx d r p))
+                ((lr/LsRender gg r i a d p) :when (fx= gg g) (on-render env (touch env ss) i a d r p))
+                ((lr/LsGrant gg r i a nu d p) :when (fx= gg g) (on-grant env (touch env ss) i a nu d r p))
+                ((lr/LsStop gg r) (stop-now env ss gg r))
+                ((lr/LrHeartbeatAck _) (sess-with-hb-out ss nil))
+                ((ms/StreamLivePubAck c ok) (late-ack ss c (if ok 'applied 'dropped)))
+                ((ms/LiveLaneAck ch c st) :when (and (stringp ch) (live-ch-eq-p ch (sess-ch ss))) (late-ack ss c st))
+                ((ms/StreamLiveMintAck c ok) (late-ack ss c (if ok 'minted 'refused)))
+                (_ ss)
+                ((:after (wait-ms ss)) ss)))))))))
+
+;; The exact shipped forms the harness and the checks need:
+;; (#(LiveBinding struct) live-ch-eq-p def, livebinding-same-p def, the two LiveLaneAck arms).
+;; Each is verified against its exact expected S-expression, so formatting, comments and decoys
+;; cannot change the verdict. Each of await-ack and sess-loop is pinned whole against its exact
+;; expected parsed form quoted above -- any change needs a deliberate update here, after checking
+;; that the LiveLaneAck arm still guards with live-ch-eq-p and is reached before any catch-all.
+;; Every symbol in lib/mvc/live.aln whose name ends in LiveLaneAck must number two. (quote ...)
+;; data is never walked for arms.
+(def- shipped-live ((live str) (core str)) -> any !fs-ro
+  (let* ((ch (need live 'mvc.live '(def def-) 'live-ch-eq-p))
+         (st (need core 'mvc.live_core '(struct) 'LiveBinding))
+         (fn (need core 'mvc.live_core '(def) 'livebinding-same-p))
+         (live-parsed (try-parse-lisp live))
+         (live-ok (eq (at live-parsed 0) 'ok))
+         (live-mod (if live-ok (car (at live-parsed 1)) nil))
+         (ack (need live 'mvc.live '(def def- defun defun-local) 'await-ack))
+         (loop (need live 'mvc.live '(def def- defun defun-local) 'sess-loop))
+         (sess-struct (need live 'mvc.live '(struct) 'Sess)))
+    (if (not live-ok) (error "mvc_w8_live_ch_ct_test: live.aln does not parse"))
+    (if (has-quasi-p ch) (error "mvc_w8_live_ch_ct_test: quasiquote in live-ch-eq-p"))
+    (if (has-quasi-p fn) (error "mvc_w8_live_ch_ct_test: quasiquote in livebinding-same-p"))
+    (if (not (equal ch '(def live-ch-eq-p ((ch str) (want str)) -> bool (ct/ct-eq ch want))))
+      (error "mvc_w8_live_ch_ct_test: live-ch-eq-p is not the exact shipped form"))
+    (if (not (equal st '(struct LiveBinding (tenant str) (uid i64) (auth-epoch i64) (inst str))))
+      (error "mvc_w8_live_ch_ct_test: LiveBinding is not the exact shipped form"))
+    (if (not (equal fn '(def livebinding-same-p ((a LiveBinding) (b LiveBinding)) -> bool (and (fx= (livebinding-uid a) (livebinding-uid b)) (fx= (livebinding-auth-epoch a) (livebinding-auth-epoch b)) (ct/ct-eq (livebinding-tenant a) (livebinding-tenant b))))))
+      (error "mvc_w8_live_ch_ct_test: livebinding-same-p is not the exact shipped form"))
+    (if (not (equal ack (want-ack)))
+      (error "mvc_w8_live_ch_ct_test: await-ack differs from the reviewed form; check that the LiveLaneAck arm still guards with live-ch-eq-p and is reached before any catch-all, then update the expected form here"))
+    (if (not (equal loop (want-loop)))
+      (error "mvc_w8_live_ch_ct_test: sess-loop differs from the reviewed form; check that the LiveLaneAck arm still guards with live-ch-eq-p and is reached before any catch-all, then update the expected form here"))
+    (if (not (fx= (defs-in live-mod 'sess-ch 0) 0))
+      (error "mvc_w8_live_ch_ct_test: sess-ch must not be defined"))
+    (if (not (fx= (defs-in live-mod 'Sess 0) 1))
+      (error "mvc_w8_live_ch_ct_test: Sess must be defined once"))
+    (if (not (fx= (count-live-sym live-mod 0) 2))
+      (error "mvc_w8_live_ch_ct_test: LiveLaneAck symbols must number two"))
+    (if (not (fx= (uses-nq sess-struct '(ch str) 0) 1))
+      (error "mvc_w8_live_ch_ct_test: Sess must hold one (ch str) field"))
+    (vec st ch fn)))
+
+;; Module text with the verbatim shipped helpers; leaky swaps each ct/ct-eq for equal.
+(def- harness-text ((leaky bool)) -> str !fs-ro
+  (let* ((x (shipped-live (read-file "lib/mvc/live.aln") (read-file "lib/mvc/live_core.aln")))
+         (st (at x 0)) (ch (at x 1)) (fn (at x 2))
+         (c (if leaky (swap-once (format-sexp ch) "(ct/ct-eq " "(equal ") (format-sexp ch)))
+         (f (if leaky (swap-once (format-sexp fn) "(ct/ct-eq " "(equal ") (format-sexp fn))))
+    (cat "(module livech_text\n  (export live-ch-eq-p LiveBinding make-livebinding livebinding-tenant livebinding-uid livebinding-auth-epoch livebinding-inst livebinding-same-p)\n"
+         "  (import ct :as ct)\n  " (format-sexp st) "\n  " c "\n  " f "\n)\n")))
+
+;; ===========================================================================
+;; 2. --ct-check plumbing (same invocation as the other CT suites)
+;; ===========================================================================
+
+;; Functions that must pass, with their secret parameters.
+(def- specs () -> (list str)
+  (list "livech_text/live-ch-eq-p:0s,1s" "livech_text/livebinding-same-p:0[sppS],1[sppS]" "ct/ct-eq:0s,1s"))
+
+;; "--ct-check spec" pairs.
+(def- ct-args ((xs (list str))) -> (list str) (if (null xs) nil (cons "--ct-check" (cons (car xs) (ct-args (cdr xs))))))
+
+;; Run the verifier with the modules in dir/lib for arch: (exit code . output).
+(def- verify ((ivf str) (comp str) (dir str) (lib str) (arch str) (xs (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/driver.aln")
+                                      "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib") (ct-args xs)) nil)))
+    (cons (at r 0) (cat "\n" (at r 1) (at r 2)))))
+
+;; ===========================================================================
+;; 3. Strict whole-output parser
+;; ===========================================================================
+;; Trimmed full-line comparison: every trimmed CT-CHECK line must be an expected
+;; full line or exactly one SUMMARY line, with the job-derived isa/opt/fn/secret
+;; and levelA/levelB of each row, and every violation followed by a non-empty
+;; class line.
+
+;; Trim ASCII whitespace (bytes <= 32) from both ends.
+(def- trim-class ((s str)) -> str (trim-class-r (trim-class-l s)))
+
+;; Trim leading ASCII whitespace.
+(def- trim-class-l ((s str)) -> str
+  (if (or (fx= (len s) 0) (not (fx<= (byte s 0) 32))) s (trim-class-l (sub s 1 (len s)))))
+
+;; Trim trailing ASCII whitespace.
+(def- trim-class-r ((s str)) -> str
+  (if (or (fx= (len s) 0) (not (fx<= (byte s (fx- (len s) 1)) 32))) s (trim-class-r (sub s 0 (fx- (len s) 1)))))
+
+;; Lines of out split on newlines, in order, keeping a trailing line with no newline.
+(def- out-lines ((out str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find out "\n" i)))
+    (if (fx< k 0) (if (fx< i (len out)) (reverse (cons (sub out i (len out)) acc)) (reverse acc))
+      (out-lines out (fx+ k 1) (cons (sub out i k) acc)))))
+
+;; Opt flag of a tag.
+(def- opt-of-tag ((tag str)) -> str (if (fx>= (string-find tag "O1" 0) 0) "-O1" "-O2"))
+
+;; Function of a spec, up to the first colon.
+(def- fn-of-spec ((spec str)) -> str
+  (let ((k (string-find spec ":" 0))) (if (fx< k 0) spec (sub spec 0 k))))
+
+;; Secret= value of one param token ("0s" -> "#0:str", "0[sppS]" -> "#0:struct").
+(def- secret-of-param ((tok str)) -> str
+  (let* ((k (string-find tok "[" 0)))
+    (cond ((fx>= k 0) (cat "#" (sub tok 0 k) ":struct"))
+          ((fx>= (string-find tok "s" 0) 0) (cat "#" (sub tok 0 (fx- (len tok) 1)) ":str"))
+          (t (cat "#" tok ":str")))))
+
+;; Secret list of spec: #i:str per secret parameter, in order.
+(def- secret-of-spec ((spec str)) -> str (secret-of-params (sub spec (fx+ (string-find spec ":" 0) 1) (len spec)) ""))
+
+;; Accumulate secret tokens of ps.
+(def- secret-of-params ((ps str) (acc str)) -> str
+  (if (equal ps "") acc
+    (let ((k (string-find ps "," 0)))
+      (if (fx< k 0) (cat acc (if (equal acc "") "" ",") (secret-of-param ps))
+        (secret-of-params (sub ps (fx+ k 1) (len ps)) (cat acc (if (equal acc "") "" ",") (secret-of-param (sub ps 0 k))))))))
+
+;; The full expected CT-CHECK line of key (verdict/tag/spec) for arch, single spaces throughout.
+(def- expected-line ((key (tuple str str str)) (arch str)) -> str
+  (let* ((v (at key 0)) (tag (at key 1)) (spec (at key 2)) (low (if (equal v "PASS") "pass" "fail")))
+    (cat "CT-CHECK " v " [" tag "] " spec " levelA=" low " levelB=" low " isa=" arch " opt=" (opt-of-tag tag) " fn=" (fn-of-spec spec) " secret=" (secret-of-spec spec))))
+
+;; Full expected lines of expected keys for arch.
+(def- expected-lines ((expected (list (tuple str str str))) (arch str) (acc (list str))) -> (list str)
+  (if (null expected) acc (expected-lines (cdr expected) arch (cons (expected-line (car expected) arch) acc))))
+
+;; Trimmed non-empty CT-CHECK lines of raw lines, each trimmed once.
+(def- trimmed-ct-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (cond ((null lines) acc)
+        (t (let ((tline (trim-class (car lines))))
+             (if (or (equal tline "") (not (s/starts-with tline "CT-CHECK")))
+               (trimmed-ct-lines (cdr lines) acc)
+               (trimmed-ct-lines (cdr lines) (cons tline acc)))))))
+
+;; Count of lines equal to summary, on the trimmed lines.
+(def- count-summary ((lines (list str)) (summary str) (n i64)) -> i64
+  (cond ((null lines) n) ((equal (car lines) summary) (count-summary (cdr lines) summary (fx+ n 1))) (t (count-summary (cdr lines) summary n))))
+
+;; Lines of xs with every occurrence of s removed.
+(def- without-line ((xs (list str)) (s str)) -> (list str)
+  (cond ((null xs) nil)
+        ((equal (car xs) s) (without-line (cdr xs) s))
+        (t (cons (car xs) (without-line (cdr xs) s)))))
+
+;; Number of times s occurs in xs, added to n.
+(def- count-line-in ((xs (list str)) (s str) (n i64)) -> i64
+  (cond ((null xs) n) ((equal (car xs) s) (count-line-in (cdr xs) s (fx+ n 1))) (t (count-line-in (cdr xs) s n))))
+
+;; True iff a and b hold the same lines with the same multiplicities.
+(def- lines-same-set ((a (list str)) (b (list str))) -> bool
+  (cond ((null a) (null b))
+        (t (and (fx> (count-line-in b (car a) 0) 0) (fx= (count-line-in a (car a) 0) (count-line-in b (car a) 0)) (lines-same-set (without-line a (car a)) (without-line b (car a)))))))
+
+;; True iff every trimmed CT-CHECK line of out is an expected full line or exactly one summary.
+(def- exact-lines-ok ((out str) (expected (list (tuple str str str))) (arch str) (summary str)) -> bool
+  (let* ((ct (trimmed-ct-lines (out-lines out 0 nil) nil)) (want (expected-lines expected arch nil)))
+    (and (fx= (count-summary ct summary 0) 1) (lines-same-set (without-line ct summary) want))))
+
+;; Every CT-CHECK PASS or FAIL row of out, split once on the row markers. The SUMMARY line is not
+;; a verdict row and is not returned.
+(def- parse-ct-rows ((out str)) -> (list str) (rows-from out 0 nil))
+
+;; Rows from index i, prepended by the earliest first.
+(def- rows-from ((out str) (i i64) (acc (list str))) -> (list str)
+  (let* ((kp (string-find out "\nCT-CHECK PASS [" i))
+         (kf (string-find out "\nCT-CHECK FAIL [" i))
+         (k
+           (cond
+             ((fx< kp 0) kf)
+             ((fx< kf 0) kp)
+             ((fx< kp kf) kp)
+             (t kf))))
+    (if (fx< k 0) (reverse acc)
+      (let* ((e (string-find out "\nCT-CHECK " (fx+ k 1)))
+             (r (sub out k (if (fx< e 0) (len out) e))))
+        (rows-from out (fx+ k 1) (cons r acc))))))
+
+;; Key of one row: (verdict tag spec) vectors, or nil when the header is malformed or the levels disagree.
+(def- row-key ((r str)) -> any
+  (let* ((he (string-find r "\n" 1))
+         (hd (if (fx< he 0) (sub r 1 (len r)) (sub r 1 he)))
+         (tag (row-tag hd (fx+ (string-find hd "[" 0) 1)))
+         (spec (row-spec hd tag))
+         (qq (string-find hd "CT-CHECK PASS [" 0)))
+    (if (fx>= qq 0)
+      (if (and (not (equal tag "")) (not (equal spec "")) (row-levels-ok hd "PASS")) (vec "PASS" tag spec) nil)
+      (let ((ww (string-find hd "CT-CHECK FAIL [" 0)))
+        (if (and (fx>= ww 0)
+              (not (equal tag ""))
+              (not (equal spec ""))
+              (row-levels-ok hd "FAIL"))
+          (vec "FAIL" tag spec)
+          nil)))))
+
+(def- row-tag ((head str) (i i64)) -> str
+  (let ((k (string-find head "]" i))) (if (fx< k 0) "" (sub head i k))))
+
+;; Spec of head for tag, between the tag bracket and the first space.
+(def- row-spec ((head str) (tag str)) -> str
+  (let* ((i (fx+ (fx+ (string-find head (cat "[" tag "] ") 0) (len tag)) 3))
+         (k (string-find head " " i)))
+    (if (or (fx< i 0) (fx< k 0)) "" (sub head i k))))
+
+;; True iff head declares the same level for A and B, matching the verdict.
+(def- row-levels-ok ((head str) (v str)) -> bool
+  (let* ((low (if (equal v "PASS") "pass" "fail"))
+         (want (cat "levelA=" low " levelB=" low " ")))
+    (fx> (string-find head want 0) 0)))
+
+;; True iff out holds exactly the rows of expected for arch with the exact summary line.
+(def- whole-output-ok ((out str) (expected (list (tuple str str str))) (arch str) (summary str)) -> bool
+  (let ((rows (parse-ct-rows out)))
+    (and (whole-keys-ok (keys-of rows nil) expected) (exact-lines-ok out expected arch summary))))
+
+;; Keys of rows, or nil entry when any row is malformed.
+(def- keys-of ((rows (list str)) (acc (list any))) -> (list any)
+  (if (null rows) acc (keys-of (cdr rows) (cons (row-key (car rows)) acc))))
+
+;; True iff keys is exactly expected as multisets with no nil.
+(def- whole-keys-ok ((keys (list any)) (expected (list (tuple str str str)))) -> bool
+  (and (fx= (len keys) (len expected)) (whole-no-nil keys) (whole-same-set keys expected)))
+
+;; True iff no key is nil.
+(def- whole-no-nil ((keys (list any))) -> bool
+  (cond ((null keys) t) ((null (car keys)) nil) (t (whole-no-nil (cdr keys)))))
+
+;; True iff keys and expected hold the same keys with the same multiplicities.
+(def- whole-same-set ((keys (list any)) (expected (list (tuple str str str)))) -> bool
+  (cond ((null keys) (null expected))
+        (t (and (fx> (count-key (car keys) keys) 0) (fx> (count-key (car keys) expected) 0) (whole-same-set (remove-key keys (car keys)) (remove-key expected (car keys)))))))
+
+;; Number of times key occurs in keys.
+(def- count-key ((key any) (keys (list any))) -> i64 (count-key-in keys key 0))
+
+;; Count from the head of keys, added to n.
+(def- count-key-in ((keys (list any)) (key any) (n i64)) -> i64
+  (cond ((null keys) n) ((equal (car keys) key) (count-key-in (cdr keys) key (fx+ n 1))) (t (count-key-in (cdr keys) key n))))
+
+;; Keys with the first occurrence of key removed.
+(def- remove-key ((keys (list any)) (key any)) -> (list any)
+  (cond ((null keys) nil) ((equal (car keys) key) (cdr keys)) (t (cons (car keys) (remove-key (cdr keys) key)))))
+
+;; Lines of s that name a violation, without assuming any phrase after the marker.
+(def- violation-lines ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find s "violation:" i)))
+    (if (fx< k 0) acc
+      (let* ((e (string-find s "\n" k)) (e1 (if (fx< e 0) (len s) e)) (line (sub s k e1)))
+        (violation-lines s (fx+ e1 1) (cons line acc))))))
+
+;; Every violation line in row followed by a non-empty class line: the class text is the run after
+;; "class:" on the next line, trimmed, and must be non-empty. Returns the list of class texts.
+(def- class-texts ((row str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find row "violation:" i)))
+    (if (fx< k 0) acc
+      (let* ((e (string-find row "\n" k)) (e1 (if (fx< e 0) (len row) e))
+             (nb (string-find row "\n" (fx+ e1 1)))
+             (nb1 (if (fx< nb 0) (len row) nb))
+             (next-line (if (fx< e 0) "" (sub row (fx+ e1 1) nb1)))
+             (c (string-find next-line "class:" 0))
+             (ct (if (fx< c 0) "" (trim-class (sub next-line (fx+ c 6) (len next-line))))))
+        (class-texts row (fx+ e1 1) (cons ct acc))))))
+
+;; True iff every class text is non-empty.
+(def- classes-ok-p ((xs (list str))) -> bool
+  (cond ((null xs) t) ((equal (car xs) "") nil) (t (classes-ok-p (cdr xs)))))
+
+;; Number of times x occurs in s, added to n.
+(def- hits ((s str) (x str) (i i64) (n i64)) -> i64
+  (let ((k (string-find s x i))) (if (fx< k 0) n (hits s x (fx+ k (len x)) (fx+ n 1)))))
+
+;; Is c one of the characters that may follow rt_ in a helper name.
+(def- rt-char-p ((c i64)) -> bool (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+
+;; Characters of s[i..e) as a string.
+(def- rt-text ((s str) (i i64) (e i64)) -> str (sub s i e))
+
+;; All rt_ tokens in s, one per occurrence, before acc. No phrase is assumed: the token is just
+;; the maximal rt_ plus word characters after it, with a non-word boundary before rt_.
+(def- rt-tokens ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find s "rt_" i)))
+    (cond
+      ((fx< k 0) acc)
+      ((or (fx= k 0) (not (rt-char-p (byte s (fx- k 1)))))
+       (rt-tokens s (fx+ k 1) (cons (rt-token-at s k) acc)))
+      (t (rt-tokens s (fx+ k 1) acc)))))
+
+;; The rt_ token starting at k (must start with rt_).
+(def- rt-token-at ((s str) (k i64)) -> str (rt-token-end s (fx+ k 3) (len s) (sub s k (fx+ k 3))))
+
+;; Keep extending the token while word characters follow, added to acc0.
+(def- rt-token-end ((s str) (i i64) (n i64) (acc0 str)) -> str
+  (if (or (fx>= i n) (not (rt-char-p (byte s i)))) acc0
+    (rt-token-end s (fx+ i 1) n (cat acc0 (sub s i (fx+ i 1))))))
+
+;; The rt_ set of a row: tokens on its violation lines only, deduplicated, in order of first
+;; appearance reversed for the equality test below.
+(def- row-tokens ((row str)) -> (list str) (rt-tokens (string-join (violation-lines row 0 nil) "\n") 0 nil))
+
+;; True iff a and b hold the same rt_ tokens as sets (order free, duplicates free).
+(def- same-set-p ((a (list str)) (b (list str))) -> bool
+  (and (fx= (dedup-len a 0) (dedup-len b 0)) (all-in a b) (all-in b a)))
+
+;; Number of distinct tokens in xs, added to n.
+(def- dedup-len ((xs (list str)) (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((member (car xs) (cdr xs)) (dedup-len (cdr xs) n))
+    (t (dedup-len (cdr xs) (fx+ n 1)))))
+
+;; True iff every token of xs occurs in ys.
+(def- all-in ((xs (list str)) (ys (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((member (car xs) ys) (all-in (cdr xs) ys))
+    (t nil)))
+
+;; True iff row names rt_b_str_eq on a violation line at both levels, and every violation
+;; has a non-empty class line.
+(def- leak-row-ok-p ((row str)) -> bool
+  (let* ((ls (violation-lines row 0 nil)))
+    (and (not (null ls)) (same-set-p (row-tokens row) (list "rt_b_str_eq"))
+         (classes-ok-p (class-texts row 0 nil))
+         (has-level-rt-p ls "violation: [A]") (has-level-rt-p ls "violation: [B]"))))
+
+;; True iff some line in ls starts its marker at mark and names rt_b_str_eq.
+(def- has-level-rt-p ((ls (list str)) (mark str)) -> bool
+  (cond ((null ls) nil)
+        ((and (fx> (hits (car ls) mark 0 0) 0) (same-set-p (rt-tokens (car ls) 0 nil) (list "rt_b_str_eq"))) t)
+        (t (has-level-rt-p (cdr ls) mark))))
+
+;; True iff row is a PASS row with no violation line at all.
+(def- pass-clean-p ((row str)) -> bool (and (fx= (hits row "violation:" 0 0) 0) (null (row-tokens row))))
+
+;; The report of spec at tag with this verdict at both levels, up to the next one; "" when there is none or a second one.
+(def- row ((out str) (verdict str) (tag str) (spec str)) -> str
+  (let* ((low (if (equal verdict "PASS") "pass" "fail"))
+         (head (cat "\nCT-CHECK " verdict " [" tag "] " spec " levelA=" low " levelB=" low " ")) (k (string-find out head 0)))
+    (if (or (fx< k 0) (fx>= (string-find out head (fx+ k 1)) 0)) ""
+      (let ((e (string-find out "\nCT-CHECK " (fx+ k 1)))) (sub out k (if (fx< e 0) (len out) e))))))
+
+;; The row of spec at tag verdict is strictly clean: exactly one row of the expected verdict, no
+;; row of the opposite verdict for the same spec and tag, every class non-empty.
+(def- row-ok-p ((out str) (verdict str) (tag str) (spec str) (leaky bool)) -> bool
+  (let* ((r (row out verdict tag spec))
+         (opp (row out (if leaky "PASS" "FAIL") tag spec)))
+    (and (not (equal r ""))
+      (equal opp "")
+      (classes-ok-p (class-texts r 0 nil))
+      (if leaky (and (equal verdict "FAIL") (leak-row-ok-p r))
+        (and (equal verdict "PASS") (pass-clean-p r))))))
+
+;; Those of specs without the expected report at tag, one per line.
+(def- missing ((out str) (tag str) (specs (list str)) (leaky bool)) -> str
+  (if (null specs) ""
+    (let ((spec (car specs)))
+      (cat (if (row-ok-p out (if leaky "FAIL" "PASS") tag spec leaky) "" (cat "[" tag "] " spec "\n")) (missing out tag (cdr specs) leaky)))))
+
+;; missing at -O1 and at -O2; the tags of AArch64 start with a64-.
+(def- missing-both ((out str) (arch str) (specs (list str)) (leaky bool)) -> str
+  (let ((pre (if (equal arch "aarch64") "a64-" "")))
+    (cat (missing out (cat pre "O1") specs leaky) (missing out (cat pre "O2") specs leaky))))
+
+;; ===========================================================================
+;; 4. Parser self-tests, drivers and main
+;; ===========================================================================
+
+;; Print one verdict line; 1 when it failed.
+(def- report ((ok bool) (what str) (out str)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") what (if ok "" (cat "\n" out)))) (if ok 0 1)))
+
+;; Parser self-tests: synthetic verifier output with known rows and tokens.
+(def- self-tests () -> i64 (!io)
+  (let* ((p0 "\nCT-CHECK PASS [O1] livech_text/live-ch-eq-p:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=livech_text/live-ch-eq-p secret=#0:str,#1:str\n")
+         (p1 "\nCT-CHECK PASS [O2] livech_text/live-ch-eq-p:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=livech_text/live-ch-eq-p secret=#0:str,#1:str\n")
+         (good-summary "CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")
+         (good (cat p0 p1 "\n" good-summary "\n"))
+         (row-fail (cat "\nCT-CHECK FAIL [O1] livech_text/live-ch-eq-p:0s,1s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=livech_text/live-ch-eq-p secret=#0:str,#1:str\n"
+                   "  violation: [A] livech_text/live-ch-eq-p: block body_0: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                   "    class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                   "  violation: [B] livech_text/live-ch-eq-p (xfn_194): inst 14 (9 \"rt_b_str_eq\"): call to unaudited runtime helper rt_b_str_eq (fail closed)\n"
+                   "    class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"))
+         (empty-class (cat "\nCT-CHECK FAIL [O1] livech_text/live-ch-eq-p:0s,1s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=livech_text/live-ch-eq-p secret=#0:str,#1:str\n"
+                      "  violation: [A] livech_text/live-ch-eq-p: block body_0: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                      "    class:   \n"
+                      "  violation: [B] livech_text/live-ch-eq-p (xfn_194): call to unaudited runtime helper rt_b_str_eq (fail closed)\n"
+                      "    class: unaudited call; hint: x\n"))
+         (missing-b (cat "\nCT-CHECK FAIL [O1] livech_text/live-ch-eq-p:0s,1s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=livech_text/live-ch-eq-p secret=#0:str,#1:str\n"
+                    "  violation: [A] livech_text/live-ch-eq-p: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                    "    class: unaudited call; hint: x\n"))
+         (bad-isa (cat p0 "\nCT-CHECK PASS [O2] livech_text/live-ch-eq-p:0s,1s levelA=pass levelB=pass isa=ppc64 opt=-O2 fn=livech_text/live-ch-eq-p secret=#0:str,#1:str\n" "\n" good-summary "\n"))
+         (bad-opt (cat p0 "\nCT-CHECK PASS [O2] livech_text/live-ch-eq-p:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O3 fn=livech_text/live-ch-eq-p secret=#0:str,#1:str\n" "\n" good-summary "\n"))
+         (bad-fn (cat p0 "\nCT-CHECK PASS [O2] livech_text/live-ch-eq-p:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=livech_text/other secret=#0:str,#1:str\n" "\n" good-summary "\n"))
+         (bad-secret (cat p0 "\nCT-CHECK PASS [O2] livech_text/live-ch-eq-p:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=livech_text/live-ch-eq-p secret=none\n" "\n" good-summary "\n"))
+         (expected-good (list (vec "PASS" "O1" "livech_text/live-ch-eq-p:0s,1s") (vec "PASS" "O2" "livech_text/live-ch-eq-p:0s,1s")))
+         (bad (cat (if (row-ok-p good "PASS" "O1" "livech_text/live-ch-eq-p:0s,1s" nil) "" "good pass rejected\n")
+                   (if (row-ok-p row-fail "FAIL" "O1" "livech_text/live-ch-eq-p:0s,1s" t) "" "good leak rejected\n")
+                   (if (not (row-ok-p empty-class "FAIL" "O1" "livech_text/live-ch-eq-p:0s,1s" t)) "" "empty class passed\n")
+                   (if (not (row-ok-p missing-b "FAIL" "O1" "livech_text/live-ch-eq-p:0s,1s" t)) "" "missing Level B passed\n")
+                   (if (not (row-ok-p (cat good row-fail) "FAIL" "O1" "livech_text/live-ch-eq-p:0s,1s" t)) "" "PASS beside FAIL passed as leaky\n")
+                   (if (whole-output-ok good expected-good "x86-64" good-summary) "" "good whole output rejected\n")
+                   (if (not (whole-output-ok (cat good row-fail) expected-good "x86-64" good-summary)) "" "extra FAIL row passed whole-output\n")
+                   (if (not (whole-output-ok (cat good p0) expected-good "x86-64" good-summary)) "" "duplicate PASS row passed whole-output\n")
+                   (if (not (whole-output-ok bad-isa expected-good "x86-64" good-summary)) "" "wrong isa passed\n")
+                   (if (not (whole-output-ok bad-opt expected-good "x86-64" good-summary)) "" "wrong opt passed\n")
+                   (if (not (whole-output-ok bad-fn expected-good "x86-64" good-summary)) "" "wrong fn passed\n")
+                   (if (not (whole-output-ok bad-secret expected-good "x86-64" good-summary)) "" "secret=none row passed\n")
+                   (if (not (whole-output-ok (cat good "\n  " good-summary "\n") expected-good "x86-64" good-summary)) "" "indented second SUMMARY passed\n")
+                   (if (not (whole-output-ok (cat good "\n\t" good-summary "\n") expected-good "x86-64" good-summary)) "" "tab-indented SUMMARY passed\n")
+                   (if (whole-output-ok (cat p0 p1 "\r\n" good-summary "\r\n") expected-good "x86-64" good-summary) "" "CRLF output rejected\n")
+                   (if (whole-output-ok (cat p0 p1 "\n" good-summary "\t\n") expected-good "x86-64" good-summary) "" "trailing-tab SUMMARY rejected\n")
+                   (if (whole-output-ok good expected-good "x86-64" good-summary) "" "good output rejected again\n"))))
+    (report (equal bad "") "strict trimmed parser: exact rows, class per violation, CRLF and trailing lines" bad)))
+
+;; Program that keeps the checked functions alive.
+(def- driver () -> str
+  (cat "(import livech_text :as g)\n(import ct :as ct)\n"
+       "(def xa-cli-main () -> i64 !io\n  (let* ((k (str (sys-argv))) (n (len k)) (b1 (g/make-livebinding k n n k)) (b2 (g/make-livebinding k n n k)))\n"
+       "    (print (g/live-ch-eq-p k k)) (print (g/livebinding-same-p b1 b2)) (print (ct/ct-eq k k)) 0))\n"))
+
+;; Behavioral driver over the shipped helpers: matching accepted, wrong and malformed ignored.
+(def- beh-driver () -> str
+  (cat "(import mvc.live :as live)\n(import mvc.live_core :as lc)\n(import mvc.stream :as ms)\n"
+       "(def- eat ((want str) (left i64) (seen (list i64))) -> (list i64) (!io !actors !try)\n"
+       "  (if (fx<= left 0) seen\n"
+       "    (recv-match\n"
+       "      ((ms/LiveLaneAck ch c st) (eat want (fx- left 1) (cons (if (and (stringp ch) (live/live-ch-eq-p ch want)) 1 0) seen)))\n"
+       "      ((:after 2000) (cons -1 seen)))))\n"
+       "(def xa-cli-main () -> i64 (!io !actors !try)\n"
+       "  (let ((tag (vec-ref (ms/LiveLaneAck \"x\" 0 'x) 0)))\n"
+       "    (send (self) (vec tag nil 7 'bad)) (send (self) (vec tag 42 7 'bad)) (send (self) (vec tag \"lv:zz:other\" 7 'bad)) (send (self) (vec tag \"lv:kk\" 7 'ok))\n"
+       "    (let* ((b1 (lc/make-livebinding \"u:7\" 7 3 \"i\")) (b2 (lc/make-livebinding \"u:7\" 7 3 \"j\"))\n"
+       "           (bt (lc/make-livebinding \"u:8\" 7 3 \"i\")) (bu (lc/make-livebinding \"u:7\" 8 3 \"i\")) (be (lc/make-livebinding \"u:7\" 7 4 \"i\")))\n"
+       "      (if (and (live/live-ch-eq-p \"lv:kk\" \"lv:kk\") (not (live/live-ch-eq-p \"lv:zz\" \"lv:kk\")) (not (live/live-ch-eq-p \"\" \"lv:kk\"))\n"
+       "               (not (live/live-ch-eq-p \"lv:kk\" \"lv:kkx\")) (equal (eat \"lv:kk\" 4 nil) (list 1 0 0 0))\n"
+       "               (lc/livebinding-same-p b1 b2) (not (lc/livebinding-same-p b1 bt)) (not (lc/livebinding-same-p b1 bu)) (not (lc/livebinding-same-p b1 be)))\n"
+       "        (progn (print \"LIVE_CH_BEH_OK\") 0) (progn (print \"LIVE_CH_BEH_FAIL\") 1)))))\n"))
+
+;; Run a command with a limit of ten minutes: (exit code . output).
+(def- run ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list "timeout" "-k" "5" "600") argv) nil))) (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Build and run the behavioral driver: 1 unless it prints LIVE_CH_BEH_OK.
+(def- check-beh ((alien str) (dir str) (target str) (level str) (qemu str)) -> i64 (!io !exec)
+  (let* ((bin (cat dir "/beh-" target "-" level))
+         (argv (if (equal target "x86-64-linux") (list alien "--acr" "--strict-types" level "--lib-dir" "lib" "--file" (cat dir "/beh.aln") "--bin" bin)
+                   (list alien "--acr" "--strict-types" level "--target" target "--lib-dir" "lib" "--file" (cat dir "/beh.aln") "--bin" bin)))
+         (b (run argv))
+         (r (if (not (fx= (car b) 0)) b
+                (run (if (equal target "x86-64-linux") (list bin "--call" "xa-cli-main") (list qemu bin "--call" "xa-cli-main"))))))
+    (report (and (fx= (car r) 0) (s/contains (cdr r) "LIVE_CH_BEH_OK")) (cat "behavioral (" target ", " level ")") (cdr r))))
+
+;; Tags of one arch.
+(def- tags-for ((arch str)) -> (list str)
+  (if (equal arch "aarch64") (list "a64-O1" "a64-O2") (list "O1" "O2")))
+
+;; Verdict list of length of specs, each entry v.
+(def- verdicts-for ((specs (list str)) (v str)) -> (list str)
+  (if (null specs) nil (cons v (verdicts-for (cdr specs) v))))
+
+;; Verdicts for the leak run: the shipped ct check passes, both helpers fail.
+(def- verdicts-mixed ((all (list str))) -> (list str)
+  (list "FAIL" "FAIL" "PASS"))
+
+;; Expected keys for specs with the verdict of list vs, one per tag.
+(def- expected-for ((specs (list str)) (vs (list str)) (tags (list str)) (acc (list (tuple str str str)))) -> (list (tuple str str str))
+  (if (null specs) acc
+    (expected-for (cdr specs) (cdr vs) tags (expected-one-tag (car specs) (car vs) tags acc))))
+
+;; One key per tag for a spec with verdict v.
+(def- expected-one-tag ((spec str) (v str) (tags (list str)) (acc (list (tuple str str str)))) -> (list (tuple str str str))
+  (if (null tags) acc (expected-one-tag spec v (cdr tags) (cons (vec v (car tags) spec) acc))))
+
+;; Failures on one target: the verbatim helpers pass, the equal leaks fail with exit 1.
+(def- check-arch ((ivf str) (comp str) (dir str) (arch str)) -> i64 (!io !exec)
+  (let* ((n (str (fx* 2 (len (specs))))) (tail (cat " (" arch ", -O1 and -O2)"))
+         (all (specs)) (tags (tags-for arch))
+         (ea (expected-for all (verdicts-for all "PASS") tags nil))
+         (eb (expected-for all (verdicts-mixed all) tags nil))
+         (sum-a (cat "CT-CHECK SUMMARY PASS: " n " of " n " checks passed, 0 failed (isa=" arch ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)"))
+         (sum-b (cat "CT-CHECK SUMMARY FAIL: 2 of " n " checks passed, 4 failed (isa=" arch ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)"))
+         (a (verify ivf comp dir "lib" arch all))
+         (b (verify ivf comp dir "leak" arch all))
+         (leak-fn1 "livech_text/live-ch-eq-p:0s,1s") (leak-fn2 "livech_text/livebinding-same-p:0[sppS],1[sppS]")
+         (mb (cat (missing-both (cdr b) arch (list leak-fn1 leak-fn2) t) (missing-both (cdr b) arch (list "ct/ct-eq:0s,1s") nil))))
+    (fx+ (report (and (fx= (car a) 0) (equal (missing-both (cdr a) arch all nil) "")
+                      (whole-output-ok (cdr a) ea arch sum-a)
+                      (s/contains (cdr a) (cat "\nCT-CHECK SUMMARY PASS: " n " of " n " checks passed, 0 failed ")))
+                 (cat n " checks" tail) (cat "exit " (str (car a)) "\n" (cdr a)))
+         (report (and (fx= (car b) 1) (equal mb "") (whole-output-ok (cdr b) eb arch sum-b)
+                      (s/contains (cdr b) "\nCT-CHECK SUMMARY FAIL: 2 of 6 checks passed, 4 failed "))
+                 (cat "2 planted equal helpers reported" tail) (cat "exit " (str (car b)) "\n" mb (cdr b))))))
+
+;; Small program against the await copy: wrong leaves pend, wrong then matching clears it.
+;; It runs a wrong-only await then a wrong-then-matching await, both through the real await-ack
+;; from the copy. The child waits for a go message before computing the deadline, so a stall
+;; after spawn and before sends cannot make it expire early; the parent sends acks first and go
+;; last. The parent waits well above the deadline. The wrong-only case ends by that deadline
+;; itself. Prints LIVE_AWAIT_ACK_OK only when both hold.
+(def- await-driver () -> str
+  (cat
+       "(import mvc.live :as live)\n"
+       "(import mvc.live_core :as lc)\n"
+       "(import mvc.stream :as ms)\n"
+       "(import acr_net :as net)\n"
+       "(data AwaitRes (AwaitResOk (pend i64)) (AwaitResTimeout))\n"
+       "(def- mk-sess ((ch str) (pend i64)) -> (live/Sess i64)\n"
+       "  (let* ((bind (lc/make-livebinding \"u:1\" 1 1 \"i\"))\n"
+       "         (snap (lc/live-snap-empty))\n"
+       "         (lst (lc/make-livestate 0 0 0 snap bind nil)))\n"
+       "    (live/make-sess 0 lst ch 1 pend 0 0 nil 0 0 nil nil 9007199254740991 9007199254740991 9007199254740991 nil nil)))\n"
+       "(def- run-await ((sess (live/Sess i64)) (wait-ms i64) (wrong bool) (matching bool)) -> i64 (!io !actors !try)\n"
+       "  (let* (((parent (pid AwaitRes)) (self))\n"
+       "         ((child (pid ms/StreamReply)) (spawn (lambda () -> bool\n"
+       "           (let ((go (recv-match ((ms/RevokeAck 999999) 0) ((:after 5000) -1))))\n"
+       "             (if (fx= go 0)\n"
+       "               (let ((dl (fx+ (net/acr-monotonic-ns) (fx* wait-ms 1000000))))\n"
+       "                 (let ((res (live/await-ack sess dl)))\n"
+       "                   (send parent (AwaitResOk (live/sess-pend res))) t))\n"
+       "               (progn (send parent (AwaitResTimeout)) t))))\n"
+       "          nil)))\n"
+       "    (if wrong (send child (ms/LiveLaneAck \"lv:zz:other\" 42 'applied)) nil)\n"
+       "    (if matching (send child (ms/LiveLaneAck \"lv:kk\" 42 'applied)) nil)\n"
+       "    (send child (ms/RevokeAck 999999))\n"
+       "    (recv-match\n"
+       "      ((AwaitResOk p) p)\n"
+       "      ((AwaitResTimeout) -999)\n"
+       "      ((:after 10000) -999))))\n"
+       "(def xa-cli-main () -> i64 (!io !actors !try)\n"
+       "  (let* ((s1 (mk-sess \"lv:kk\" 42))\n"
+       "         (p1 (run-await s1 500 t nil))\n"
+       "         (s2 (mk-sess \"lv:kk\" 42))\n"
+       "         (p2 (run-await s2 2000 t t)))\n"
+       "    (if (and (fx= p1 42) (fx= p2 -1)) (progn (print \"LIVE_AWAIT_ACK_OK\") 0) (progn (print \"LIVE_AWAIT_ACK_FAIL\") 1))))\n"))
+
+;; Write the await copy to dir/lib/mvc/live.aln (and, when or-copy, to dir/lib-or/mvc/live.aln).
+(def- write-live-copy ((dir str) (lib str) (or-copy bool)) -> i64 (!fs !fs-ro)
+  (let ((d (cat dir "/" lib "/mvc"))) (sh/mkdir-p d) (write-file (cat d "/live.aln") (if or-copy (live-copy-or-text) (live-copy-text))) 0))
+
+;; Build and run the await driver with lib dir pair and bin target/level.
+(def- run-await-bin ((alien str) (dir str) (lib str) (target str) (level str) (qemu str) (bin str)) -> (pair i64 str) (!io !exec)
+  (let* ((argv (if (equal target "x86-64-linux") (list alien "--acr" "--strict-types" level "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib" "--file" (cat dir "/await.aln") "--bin" bin)
+                 (list alien "--acr" "--strict-types" level "--target" target "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib" "--file" (cat dir "/await.aln") "--bin" bin)))
+         (b (run argv)))
+    (if (not (fx= (car b) 0)) b
+      (run (if (equal target "x86-64-linux") (list bin "--call" "xa-cli-main") (list qemu bin "--call" "xa-cli-main"))))))
+
+;; Await checks: good copy passes at both levels and both ISAs (when qemu present), (or ...) copy fails.
+(def- check-await ((alien str) (dir str) (qemu (? str))) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((_w (write-live-copy dir "lib" nil)) (_w2 (write-live-copy dir "lib-or" t)) (_a (write-file (cat dir "/await.aln") (await-driver)))
+         (proof (live-copy-proof (read-file "lib/mvc/live.aln") (live-copy-text))))
+    (fx+ (report proof "await copy differs only in export list" (if proof "" "export diff beyond await-ack"))
+         (fx+ (let* ((b1 (run-await-bin alien dir "lib" "x86-64-linux" "-O1" "" (cat dir "/await-x1")))
+                (b2 (run-await-bin alien dir "lib" "x86-64-linux" "-O2" "" (cat dir "/await-x2")))
+                (o1 (run-await-bin alien dir "lib-or" "x86-64-linux" "-O1" "" (cat dir "/await-ox1")))
+                (o2 (run-await-bin alien dir "lib-or" "x86-64-linux" "-O2" "" (cat dir "/await-ox2"))))
+           (fx+ (report (and (fx= (car b1) 0) (s/contains (cdr b1) "LIVE_AWAIT_ACK_OK")) "await-ack (x86-64, -O1)" (cdr b1))
+                (fx+ (report (and (fx= (car b2) 0) (s/contains (cdr b2) "LIVE_AWAIT_ACK_OK")) "await-ack (x86-64, -O2)" (cdr b2))
+                     (fx+ (report (and (fx= (car o1) 1) (s/contains (cdr o1) "LIVE_AWAIT_ACK_FAIL")) "await-ack (or-guard, -O1) fails" (cdr o1))
+                          (report (and (fx= (car o2) 1) (s/contains (cdr o2) "LIVE_AWAIT_ACK_FAIL")) "await-ack (or-guard, -O2) fails" (cdr o2))))))
+         (if (null qemu) 0
+           (let* ((a1 (run-await-bin alien dir "lib" "aarch64-linux" "-O1" qemu (cat dir "/await-a1")))
+                  (a2 (run-await-bin alien dir "lib" "aarch64-linux" "-O2" qemu (cat dir "/await-a2"))))
+             (fx+ (report (and (fx= (car a1) 0) (s/contains (cdr a1) "LIVE_AWAIT_ACK_OK")) "await-ack (aarch64, -O1)" (cdr a1))
+                  (report (and (fx= (car a2) 0) (s/contains (cdr a2) "LIVE_AWAIT_ACK_OK")) "await-ack (aarch64, -O2)" (cdr a2)))))))))
+
+;; Write the harness module to dir/lib.
+(def- write-module ((dir str) (lib str) (leaky bool)) -> i64 (!fs !fs-ro)
+  (let ((d (cat dir "/" lib))) (sh/mkdir-p d) (write-file (cat d "/livech_text.aln") (harness-text leaky)) 0))
+
+;; Build the copies in a temporary directory and check both targets. The verifier, the compiler and
+;; the alien binary are checked first: any of them missing or not safe to run fails the test at once,
+;; before any command runs. Only a missing qemu-aarch64 skips, and only the AArch64 runtime runs;
+;; then every other check runs and the test prints LIVE_CH_CT_PASSED-WITH-SKIPS with exit 0.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler"))
+        (alien (sh/realpath-existing "build/alien")) (qemu (sh/find-qemu-aarch64)) (bad0 (self-tests)))
+    (cond
+      ((not (fx= bad0 0)) 1)
+      ((or (null ivf) (not (sh/safe-exe-p ivf)) (null comp) (not (sh/safe-exe-p comp)) (null alien) (not (sh/safe-exe-p alien)))
+       (progn (if (or (null ivf) (not (sh/safe-exe-p ivf))) (print "[FAIL] mvc_w8_live_ch_ct_test: build/alien-ir-verify missing or not safe to run") nil)
+              (if (or (null comp) (not (sh/safe-exe-p comp))) (print "[FAIL] mvc_w8_live_ch_ct_test: build/alien-compiler missing or not safe to run") nil)
+              (if (or (null alien) (not (sh/safe-exe-p alien))) (print "[FAIL] mvc_w8_live_ch_ct_test: build/alien missing or not safe to run") nil) 1))
+      (t
+       (sh/with-temp-dir "live-ch-ct"
+         (lambda ((dir str)) -> i64
+           (let* ((_m (write-module dir "lib" nil)) (_l (write-module dir "leak" t)) (_d (write-file (cat dir "/driver.aln") (driver)))
+                  (_bh (write-file (cat dir "/beh.aln") (beh-driver)))
+                  (noemu (null qemu))
+                  (badbeh (fx+ (fx+ (check-beh alien dir "x86-64-linux" "-O1" "") (check-beh alien dir "x86-64-linux" "-O2" ""))
+                               (if (null qemu) 0 (fx+ (check-beh alien dir "aarch64-linux" "-O1" qemu) (check-beh alien dir "aarch64-linux" "-O2" qemu)))))
+                  (badct (fx+ (check-arch ivf comp dir "x86-64") (check-arch ivf comp dir "aarch64")))
+                  (badawait (check-await alien dir qemu)))
+             (if noemu
+               (progn (print "[SKIP] mvc_w8_live_ch_ct_test: qemu-aarch64 missing, AArch64 runtime runs skipped")
+                      (if (fx= (fx+ (fx+ badbeh badct) badawait) 0) (progn (print "LIVE_CH_CT_PASSED-WITH-SKIPS") 0) 1))
+               (let ((bad (fx+ (fx+ badbeh badct) badawait)))
+                 (if (fx= bad 0) (progn (print "LIVE_CH_CT_PASSED") 0) 1)))))))))
+)
