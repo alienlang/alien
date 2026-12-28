@@ -2,7 +2,7 @@
 
 Daily engineering summaries of `main` since Alien's initial public snapshot (`9e1daddf40`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones. Every community GitHub PR and issue contributor is credited with their public `@handle` and clickable PR/issue link (with no cap on how many contributors are thanked; inline or cleanly grouped on high-volume days).
 
-**Coverage:** `2026-12-02` through `2026-12-25` (`24` complete days, `7,973` first-parent commits on `main`).
+**Coverage:** `2026-12-02` through `2026-12-27` (`26` complete days, `9,832` first-parent commits on `main`).
 
 ## Unreleased
 
@@ -3240,6 +3240,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and checks that the public opcodes and internal checkpoint exclusions cover every valid opcode.
 
 ## Daily Entries (Newest First)
+
+- **[2026-12-27](changelog/2026-12-27.md)** (1,148 commits):
+  - [Typed Alien-S](alien-s.md) added Windows x64 COFF objects, 18 AArch64 NEON ML SIMD ops, and x86-64 AVX-512/VNNI vectors (bringing the compiler to 277 modules). The Pure-Alien ML runtime added freestanding Metal and Vulkan/SPIR-V helper leaves, Hopper/Blackwell host orchestration, and an NCCL implementation in Alien, tested only with mock drivers (not yet run on a GPU; the runtime still used its C entry points), ring-3 AlienFS retired C, and [AlienDB Mobile](db-mobile.md) added read-only `rescue` open.
+  - Expanded Windows x64 parity suites and hosted measurements, withdrew non-comparable crypto claims and synced stdlib charts, and regenerated [ML overview SVGs](ml.md) to match the latest certified H100 sweep (`1.30x`, `35W/9T/1L` against the strongest baseline, Llama-3 8B BF16 at length 128 at `0.973x`, superseding earlier `41W/4T/0L` and `36W/8T/1L` sweeps).
+  - Split 30-shard Lean verification into `lean-verify.yml`, enabled `sync-doc-links --check` on every push, and split 18 guides into `docs/{internals,os,ml}/` (top-level `docs/` 65 -> 47).
+  - Thanks to [@tuannx](https://github.com/tuannx) for [#51](https://github.com/alienlang/alien/pull/51), [#53](https://github.com/alienlang/alien/pull/53), [#54](https://github.com/alienlang/alien/pull/54), [#57](https://github.com/alienlang/alien/issues/57), open PRs [#52](https://github.com/alienlang/alien/pull/52), [#55](https://github.com/alienlang/alien/pull/55), [#56](https://github.com/alienlang/alien/pull/56) (plus updates to [#46](https://github.com/alienlang/alien/pull/46), [#48](https://github.com/alienlang/alien/pull/48), [#50](https://github.com/alienlang/alien/pull/50)), and issues [#58](https://github.com/alienlang/alien/issues/58)-[#65](https://github.com/alienlang/alien/issues/65); and to [anthropics/rattle](https://github.com/anthropics/rattle) for clean-room inspiration. [Full credits](changelog/2026-12-27.md#community-and-project-credits).
+
+- **[2026-12-26](changelog/2026-12-26.md)** (711 commits):
+  - Typed Alien-S gained portable 128-bit SIMD and `-O2` loop-invariant code motion. Zstandard compression now supports levels 1 through 19 with a reusable context.
+  - [A100 and H100 training](changelog/2026-12-26.md#measured-performance) led in all 15 paired chunked-loss comparisons, but not in two separate single-run standard-loss comparisons. RecSys and GBDT led in 16 of 17 cases per GPU.
+  - Lean proofs supplement tests. Added boundary cases for Zstandard, Deflate, Snappy, XZ/LZMA2, and bzip2.
+  - Thanks to [@tuannx](https://github.com/tuannx) for [#46](https://github.com/alienlang/alien/pull/46)-[#50](https://github.com/alienlang/alien/pull/50), [#22](https://github.com/alienlang/alien/issues/22), and [#42](https://github.com/alienlang/alien/issues/42); to [@knevan](https://github.com/knevan) for [#21](https://github.com/alienlang/alien/issues/21#issuecomment-8110436986); and to [anthropics/rattle](https://github.com/anthropics/rattle). [Full credits](changelog/2026-12-26.md#community-and-project-credits).
 
 - **[2026-12-25](changelog/2026-12-25.md)** (523 commits):
   - [Alien-H](language-guide.md) now uses `::` module paths, `snake_case` names, and fewer backticks. The CLI gained JSON diagnostics, and the new [repository template](../tools/repo-template/README.md) provides trusted Git hooks and a pinned toolchain.
