@@ -1,0 +1,70 @@
+;;; tests/media/jpeg_mutants_test.aln jpeg_mutants_mods.mutators_b -- topic module for jpeg_mutants_test.aln.
+
+(module jpeg_mutants_mods.mutators_b
+  (import media_mutant_helpers :as mh)
+  (import jpeg_mutants_mods.seed :only (byte-str flip-bits rd16 rep-s set-byte unhex))
+  (import jpeg_mutants_mods.markers :only (find-marker find-sof mut-dht mut-dqt mut-sos))
+  (import jpeg_mutants_mods.mutators_a :only (mut-cmyk-comp mut-dri-rst mut-ff-stuff mut-oom-dims))
+  (export mut-sampling mut-ac-overshoot mut-splice mutate)
+
+  ;; Mutator 9: fractional sampling (3:4), extreme 4x4, invalid 0/5 sampling, and interleaved blk-sum > 10.
+  (def mut-sampling ((s str) (s1 i64) (s2 i64)) -> str
+    (let ((p (find-sof s)))
+      (if (or (fx< p 0) (fx> (fx+ p 13) (len s)))
+        (flip-bits s 2 2 (len s) s1)
+        (let* ((nf (byte s (fx+ p 9)))
+               (mode (mh/pick s1 4)))
+          (cond
+            ((fx= mode 0) (set-byte s (fx+ p 11) (nth (mh/pick s2 4) (list 0 5 80 255))))
+            ((fx= mode 1) (set-byte s (fx+ p 11) 68))
+            ((and (fx= mode 2) (fx>= nf 3) (fx<= (fx+ p 19) (len s)))
+             (set-byte (set-byte s (fx+ p 11) 68) (fx+ p 14) 51))
+            (t (set-byte s (fx+ p 11) (fxor (fxshl (fx+ 1 (mh/pick s2 4)) 4) (fx+ 1 (mh/pick (mh/lcg s2) 4))))))))))
+
+  ;; Mutator 10: AC run overshoot and ZRL k=48/k=49 boundary mutations.
+  (def mut-ac-overshoot ((s str) (s1 i64) (s2 i64)) -> str
+    (let ((p (find-marker s 218 2))
+          (mode (mh/pick s1 3)))
+      (if (or (fx< p 0) (fx> (fx+ p 10) (len s)))
+        (flip-bits s 2 2 (len s) s2)
+        (let* ((seglen (rd16 s (fx+ p 2)))
+               (ent (fx+ (fx+ p 2) seglen)))
+          (cond
+            ((fx>= ent (fx- (len s) 2)) (flip-bits s 1 2 (len s) s2))
+            ((fx= mode 0) (set-byte s ent (nth (mh/pick s2 4) (list 81 104 163 209))))
+            ((fx= mode 1) (cat (sub s 0 ent) (rep-s (byte-str (mh/pick s2 256)) 4) (sub s ent (len s))))
+            (t (flip-bits s (fx+ 1 (mh/pick s2 3)) ent (fx- (len s) 2) (mh/lcg s2))))))))
+
+  ;; Mutator 11: unsupported SOF markers (SOF3 lossless, SOF9 arithmetic) and marker drops/duplicates.
+  (def mut-splice ((s str) (s1 i64) (s2 i64)) -> str
+    (let ((p (find-sof s))
+          (mode (mh/pick s1 4)))
+      (cond
+        ((and (fx= mode 0) (fx>= p 0))
+         (set-byte s (fx+ p 1) (nth (mh/pick s2 4) (list 195 201 202 205))))
+        ((fx= mode 1) (cat (unhex "ffd8") s))
+        ((fx= mode 2) (sub s 0 (fx- (len s) 2)))
+        ((and (fx>= p 0) (fx<= (fx+ p 10) (len s)))
+         (let* ((sl (rd16 s (fx+ p 2)))
+                (pe (fx+ (fx+ p 2) sl)))
+           (if (fx<= pe (len s)) (cat (sub s 0 pe) (sub s p pe) (sub s pe (len s))) (flip-bits s 1 2 (len s) s2))))
+        (t (flip-bits s 2 2 (len s) s2)))))
+
+  ;; Applies mutator k (0..11) to seed JPEG s using PRNG state st.
+  (def mutate ((s str) (k i64) (st i64)) -> str
+    (let* ((s1 (mh/lcg st)) (s2 (mh/lcg s1)) (n (len s)))
+      (cond
+        ((fx= k 0) (flip-bits s (fx+ 1 (mh/pick s1 4)) 2 n s2))
+        ((fx= k 1) (sub s 0 (mh/pick s1 n)))
+        ((fx= k 2) (mut-dqt s s1 s2))
+        ((fx= k 3) (mut-dht s s1 s2))
+        ((fx= k 4) (mut-sos s s1 s2))
+        ((fx= k 5) (mut-dri-rst s s1 s2))
+        ((fx= k 6) (mut-ff-stuff s s1 s2))
+        ((fx= k 7) (mut-oom-dims s s1 s2))
+        ((fx= k 8) (mut-cmyk-comp s s1 s2))
+        ((fx= k 9) (mut-sampling s s1 s2))
+        ((fx= k 10) (mut-ac-overshoot s s1 s2))
+        (t (mut-splice s s1 s2)))))
+
+)

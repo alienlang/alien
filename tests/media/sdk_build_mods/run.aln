@@ -1,0 +1,14 @@
+;;; tests/media/sdk_build_test.aln sdk_build_mods.run -- topic module for sdk_build_test.aln.
+
+(module sdk_build_mods.run
+  (import sdk_build_mods.support :only (Job))
+  (import sdk_build_mods.readme :only (readme-job))
+  (export readme-jobs)
+
+  ;; Both README blocks for every target in the list.
+  (def readme-jobs ((root str) (tmp str) (targets (list str)) (cc str)) -> (list Job) (!fs !fs-ro !exec)
+    (if (null targets) nil
+      (cons (readme-job root tmp 0 (car targets) cc)
+            (cons (readme-job root tmp 1 (car targets) cc) (readme-jobs root tmp (cdr targets) cc)))))
+
+)

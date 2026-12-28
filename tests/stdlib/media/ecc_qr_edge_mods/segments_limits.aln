@@ -1,0 +1,61 @@
+;;; tests/stdlib/media/ecc_qr_edge_test.aln ecc_qr_edge_mods.segments_limits -- topic module for ecc_qr_edge_test.aln.
+
+(module ecc_qr_edge_mods.segments_limits
+  (import result :as r)
+  (import qr.qr_layout :as q)
+  (import qr.qr_segments :as seg)
+  (import qr.qr_render :as rn)
+  (import ecc_qr_edge_mods.core_edges :only (repeat-byte))
+  (export segment-error? segment-edges? segment-value? byte-segment-edges? ascii-limits?)
+
+  ;; Compares exact decode errors, including when several input constraints fail together.
+  (def segment-error? ((s str) (budget i64) (expected str)) -> bool
+    (match (seg/qr-segments s 1 budget) ((r/Err e) (equal e expected)) (_ nil)))
+
+  ;; Checks segment failures that cannot be reached by our well-formed single-segment encoder.
+  (def segment-edges? () -> bool
+    (let ((invalid-digit (cat (bytes-byte 16) (bytes-byte 7) (bytes-byte 192))))
+      (and (segment-error? (bytes-byte 255) 10 "qr: unsupported segment mode")
+           (segment-error? (bytes-byte 23) 10 "qr: truncated character count")
+           (segment-error? invalid-digit 10 "qr: invalid grouped digits")
+           (segment-error? invalid-digit 0 "qr: decoded payload exceeds byte limit")
+           (segment-error? (bytes-byte 127) 10 "qr: invalid ECI assignment")
+           (segment-error? (cat (bytes-byte 126) (bytes-byte 0)) 10 "qr: invalid ECI assignment")
+           (segment-error? (cat (bytes-byte 79) (bytes-byte 255)) 10 "qr: truncated segment")
+           (segment-error? (cat (bytes-byte 16) (bytes-byte 8) (bytes-byte 1)) 10 "qr: truncated mode")
+           (segment-error? (repeat-byte 2957 0) 10 "qr: segment input exceeds limits"))))
+
+  ;; Compares a decoded byte segment and its exact output length against the expected payload.
+  (def segment-value? ((s str) (expected str)) -> bool
+    (match (seg/qr-segments s 1 (len expected)) ((r/Ok b) (equal b expected)) (_ nil)))
+
+  ;; Checks the byte segment's scalar tail, exact seven-byte word, and truncated successor.
+  (def byte-segment-edges? () -> bool
+    (let ((raw (bytes-from-tvec (u8-vec-from-list '(0 128 254 1 255 31 170 229)) 0 8))
+          (short (bytes-from-tvec (u8-vec-from-list '(64 96 8 15 224 31 241 240)) 0 8))
+          (word (bytes-from-tvec (u8-vec-from-list '(64 112 8 15 224 31 241 250 160)) 0 9))
+          (long (bytes-from-tvec (u8-vec-from-list '(64 128 8 15 224 31 241 250 174 80)) 0 10)))
+      (and (segment-value? short (sub raw 0 6))
+           (segment-value? word (sub raw 0 7))
+           (segment-value? long raw)
+           (segment-error? long 7 "qr: decoded payload exceeds byte limit")
+           (segment-error? (sub long 0 9) 8 "qr: truncated segment"))))
+
+  ;; Places a dark and a nonbinary module before checking exact line and output byte limits.
+  (def ascii-limits? () -> bool
+    (let ((m (u8-vec-set (u8-vec-set (u8-vec-make 441 0) 0 1) 1 2)))
+      (match (q/qr-limits 441 0 903)
+        ((r/Ok lim)
+         (match (rn/qr-ascii 21 m 0 lim)
+           ((r/Ok text)
+            (and (fx= (len text) 903) (string-eq-at text 0 "##  ")
+                 (fx= (byte text 42) 10) (fx= (byte text 902) 10)
+                 (match (q/qr-limits 441 0 902)
+                   ((r/Ok short)
+                    (match (rn/qr-ascii 21 m 0 short)
+                      ((r/Err e) (equal e "qr: ASCII exceeds byte limit")) (_ nil)))
+                   (_ nil))))
+           (_ nil)))
+        (_ nil))))
+
+)

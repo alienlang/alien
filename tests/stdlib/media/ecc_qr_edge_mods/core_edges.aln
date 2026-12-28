@@ -1,0 +1,72 @@
+;;; tests/stdlib/media/ecc_qr_edge_test.aln ecc_qr_edge_mods.core_edges -- topic module for ecc_qr_edge_test.aln.
+
+(module ecc_qr_edge_mods.core_edges
+  (import result :as r)
+  (import gf256 :as g)
+  (import reed_solomon :as rs)
+  (import qr.qr :as qr)
+  (import qr.qr_decode :as d)
+  (export repeat-byte rs-ambiguity? rs-edges? budgets? capacity?)
+
+  ;; Produces repeated bytes without constructing a list of intermediate strings.
+  (def repeat-byte ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+  ;; Exercises the documented ambiguity of a word outside the guaranteed radius.
+  (def rs-ambiguity? () -> bool
+    (match (rs/rs-encode "B" 2)
+      ((r/Ok valid-b)
+       (match (rs/rs-decode (cat "A" (sub valid-b 1 3)) 2 (i64-vec-make 0 0))
+         ((r/Ok p) (equal p "B")) (_ nil)))
+      (_ nil)))
+
+  ;; Checks endpoint parity counts and catches invalid lengths, parameters and erasure indices.
+  (def rs-edges? ((empty i64-vec)) -> bool
+    (and (r/err-p (rs/rs-encode "" 1)) (r/err-p (rs/rs-encode "a" 0)) (r/err-p (rs/rs-encode "a" 255))
+         (r/err-p (rs/rs-encode "a" 9223372036854775807)) (r/err-p (rs/rs-encode (repeat-byte 255 42) 1))
+         (r/err-p (rs/rs-decode "x" -1 empty)) (r/err-p (rs/rs-decode "x" 1 empty))
+         (r/err-p (rs/rs-decode "abcdef" 4 (i64-vec-make 1 -1)))
+         (r/err-p (rs/rs-decode "abcdef" 4 (i64-vec-make 1 6)))
+         (r/err-p (rs/rs-decode "abcdef" 4 (i64-vec-make 2 0)))
+         (r/err-p (rs/rs-decode "abcdef" 4 (i64-vec-make 5 0)))
+         (r/err-p (g/gf-field 284))
+         (r/err-p (rs/rs-codec (g/gf-default) 1 255))
+         (match (rs/rs-default-codec 2)
+           ((r/Ok c) (r/err-p (rs/rs-decode-exact-with c (repeat-byte 10 0) 11 empty))) (_ nil))
+         (r/err-p (g/gf-poly-divmod (g/gf-default) "a" (bytes-byte 0)))
+         (match (rs/rs-encode "a" 1)
+           ((r/Ok w) (match (rs/rs-decode (cat "b" (sub w 1 2)) 1 (i64-vec-make 1 0)) ((r/Ok p) (equal p "a")) (_ nil)))
+           (_ nil))
+         (match (rs/rs-encode "a" 254)
+           ((r/Ok w) (match (rs/rs-decode (cat "b" (sub w 1 255)) 254 empty) ((r/Ok p) (equal p "a")) (_ nil)))
+           (_ nil))
+         (rs-ambiguity?)))
+
+  ;; Tests that zero/small budgets fail before allocating a matrix, raster or oversized output.
+  (def budgets? ((c qr/QrCode)) -> bool
+    (and (r/err-p (qr/qr-limits 33554433 0 1)) (r/err-p (qr/qr-limits 0 33554433 1))
+         (r/err-p (qr/qr-limits 0 0 67108865)) (r/err-p (qr/qr-limits 0 0 18446744073709551616))
+         (match (qr/qr-limits 441 0 2)
+           ((r/Ok lim)
+            (and (r/err-p (d/qr-decode-matrix-opts (qr/qrcode-size c) (qr/qrcode-modules c) lim))
+                 (r/err-p (qr/qr-to-ascii c 0 lim)) (r/err-p (qr/qr-to-svg c 1 0 lim))
+                 (r/err-p (qr/qr-to-png c 1 0 lim)))) (_ nil))
+         (r/err-p (qr/qr-to-png c 33554432 8192 (qr/qr-default-limits)))
+         (r/err-p (qr/qr-to-ascii c -1 (qr/qr-default-limits)))
+         (r/err-p (qr/qr-to-svg c 0 0 (qr/qr-default-limits)))))
+
+  ;; Forces version/level/mode boundaries, including nonbyte capacities larger than 2,953.
+  (def capacity? ((lim qr/QrLimits)) -> bool
+    (and (match (qr/qr-encode "")
+           ((r/Ok c) (match (d/qr-decode-matrix 21 (qr/qrcode-modules c)) ((r/Ok x) (equal x "")) (_ nil))) (_ nil))
+         (match (qr/qr-options 40 'L 'byte 0 lim)
+           ((r/Ok opts) (and (r/ok-p (qr/qr-encode-opts (repeat-byte 2953 255) opts))
+                             (r/err-p (qr/qr-encode-opts (repeat-byte 2954 255) opts)))) (_ nil))
+         (match (qr/qr-options 40 'L 'numeric 0 lim)
+           ((r/Ok opts) (and (r/ok-p (qr/qr-encode-opts (repeat-byte 7089 49) opts))
+                             (r/err-p (qr/qr-encode-opts (repeat-byte 7090 49) opts))
+                             (r/err-p (qr/qr-encode-opts "12a" opts)))) (_ nil))
+         (r/err-p (qr/qr-options -1 'M 'auto 0 lim)) (r/err-p (qr/qr-options 41 'M 'auto 0 lim))
+         (r/err-p (qr/qr-options 1 'Z 'auto 0 lim)) (r/err-p (qr/qr-options 1 'M 'kanji 0 lim))
+         (r/err-p (qr/qr-options 1 'M 'auto 8 lim))))
+
+)

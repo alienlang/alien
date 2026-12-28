@@ -1,0 +1,40 @@
+;;; tests/media/sdk_build_test.aln sdk_build_mods.readme -- topic module for sdk_build_test.aln.
+
+(module sdk_build_mods.readme
+  (import sh :as sh)
+  (import str :as s)
+  (import sdk_build_mods.support :only (Job app-c fake-env host-target make-tree sh-block))
+  (export readme-job le obj-arch readme-archs want-archs)
+
+  ;; Prepares a tree for README block n and returns the job that runs it with only the target name replaced. A build for this
+  ;; host also runs the program. A build for another target uses stand-ins for gcc and ar.
+  (def readme-job ((root str) (tmp str) (n i64) (target str) (cc str)) -> Job (!fs !fs-ro !exec)
+    (let* ((native (equal target (host-target)))
+           (d (make-tree root tmp (cat "readme-" (if (fx= n 0) "decode-" "full-") target) (if native nil (list "gcc" "ar"))))
+           (block (sh-block (read-file (cat root "/ext/media_mobile/README.md")) 0 n)))
+      (if (s/contains block "x86-64-linux") nil (error "sdk_build_test: README build commands not found"))
+      (write-file (cat d "/app.c") (app-c))
+      (write-file (cat d "/run.sh") (cat "set -eu\n" (s/replace-all block "x86-64-linux" target) (if native (cat "./app " (str n) "\n") "")))
+      (vec (sh/basename d) (list "sh" "run.sh") (if native nil (fake-env d cc)) d 240)))
+
+  ;; Little-endian n-byte integer at offset pos of o.
+  (def le ((o str) (pos i64) (n i64)) -> i64
+    (if (fx<= n 0) 0 (fx+ (byte o pos) (fx* 256 (le o (fx+ pos 1) (fx- n 1))))))
+
+  ;; Object format and machine of a relocatable file, read from its ELF (0x7f454c46) or 64-bit Mach-O (0xfeedfacf) header.
+  (def obj-arch ((path str)) -> str !fs-ro
+    (let* ((o (if (sh/file-p path) (read-file path) "")) (magic (if (fx< (len o) 20) 0 (le o 0 4))))
+      (cond ((fx= magic 1179403647) (let ((m (le o 18 2))) (cond ((fx= m 62) "ELF x86-64") ((fx= m 183) "ELF aarch64") (t (cat "ELF machine " (str m))))))
+            ((fx= magic 4277009103) (if (fx= (le o 4 4) 16777228) "Mach-O aarch64" "Mach-O other"))
+            (t "no object"))))
+
+  ;; Architectures of the two objects that README block n compiled from Alien, and the expected text for a target.
+  (def readme-archs ((d str) (n i64)) -> str !fs-ro
+    (let ((b (cat d "/build/media_sdk/" (if (fx= n 0) "decode" "full"))))
+      (cat (obj-arch (cat b "/amm_core_leaf_s.o")) ", " (obj-arch (cat b "/amm_native.o")))))
+
+  (def want-archs ((target str)) -> str
+    (let ((a (cond ((equal target "x86-64-linux") "ELF x86-64") ((equal target "aarch64-linux") "ELF aarch64") (t "Mach-O aarch64"))))
+      (cat a ", " a)))
+
+)
