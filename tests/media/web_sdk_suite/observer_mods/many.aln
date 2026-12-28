@@ -3,7 +3,7 @@
 (module web_sdk_suite.observer_mods.many
   (export js-obs-many)
 
-  ;; Thin JS observer of many pictures on one SDK object whose module has a 448-page memory. Each job runs on the shared
+  ;; Thin JS observer of many pictures on one SDK object whose module has a 292-page memory. Each job runs on the shared
   ;; object and on a new one; it reports equality of every value and byte, the error code, the linear memory and how many
   ;; instances the job started. Faked exports and a faked WebAssembly.Instance inject the faults no real module produces.
   (def js-obs-many () -> str
@@ -33,13 +33,14 @@
          "    return o;\n"
          "  };\n"
          "  const row = observe(Array.from({ length: 20 }, (_, i) => pics[i % pics.length]));\n"
-         "  const errs = observe([big, truncated, refused, (s) => s.decode(garbled), (s) => s.probe(garbled), big, refused, truncated, big]);\n"
+         "  const errs = observe([pics[1], truncated, refused, (s) => s.decode(garbled), (s) => s.probe(garbled), big, refused, truncated, big]);\n"
          "  const late = observe([big, big, pics[3], big, pics[6]], 1 << 20);\n"
          "  const two = observe([big, pics[1], big, big, pics[4], big, big, pics[2]], undefined, [mk(), mk()]);\n"
          "  const mixed = observe(ops.flatMap((op) => [big, op]));\n"
          "  const region = (s) => s.decodeRegion(wll, 3, 5, 901, 901), outside = (s) => s.decodeRegion(wll, 1000, 0, 200, 200);\n"
-         "  const grown = observe([region, region, region, outside, pics[3]], 1 << 16);\n"
-         "  const hugePx = enc(rgb, 1024, 1024, 2, 1), huge = (x) => x.decode(hugePx), h = mk(); h.decode(pngFx); const n0 = opens;\n"
+         "  const grown = observe([big, region, region, outside, pics[3]], 1 << 16);\n"
+         "  const hugePx = enc(rgb, 1024, 1024, 2, 1), tall = enc(new Uint8Array(1024*2048*3).map((_, i) => i*13+7), 1024, 2048, 2, 1);\n"
+         "  const huge = (x) => x.decode(tall), h = mk(); h.decode(pngFx); const n0 = opens;\n"
          "  const over = [run(h, huge)[0], run(h, big)[0], opens - n0, run(mk(), huge)[0], opens - n0];\n"
          "  let sizes = [], refuse = false; const hooked = WebAssembly.Instance;\n"
          "  const spied = (f) => { WebAssembly.Instance = function (m, i) { const x = hooked(m, i).exports; let k = 0;\n"
@@ -98,10 +99,10 @@
          "    WebAssembly.Instance = function (m, i) { return { exports: swap(open(m, i).exports, 1) }; }; u._exports = swap(u._exports, 0);\n"
          "    const r = run(u, (s) => s.extractMeta(all))[0]; WebAssembly.Instance = open; return [r, opens - n, u.trapped ? 1 : 0]; };\n"
          "  const budget = [again((i, asks) => (i && asks ? -3n : 0n)), again((i, asks) => (i ? null : asks ? -3n : 0n))].flat();\n"
-         "  const d = mk(); let freed = 0; d.decode(wll);\n"
+         "  const d = mk(); let freed = 0; d.decode(jpg);\n"
          "  WebAssembly.Instance = function () { freed = d._exports === null ? 1 : 0; throw new RangeError('no memory'); };\n"
          "  const denied = [run(d, big)[0], d.trapped ? 1 : 0, run(d, pics[3])[0], freed];\n"
-         "  WebAssembly.Instance = RealInstance; const c = mk(); c.decode(wll);\n"
+         "  WebAssembly.Instance = RealInstance; const c = mk(); c.decode(jpg);\n"
          "  WebAssembly.Instance = function (m, i) { c.dispose(); return new RealInstance(m, i); };\n"
          "  const closed = [run(c, big)[0], c.trapped ? 1 : 0, c.disposed ? 1 : 0, c.memoryByteLength, c._module ? 1 : 0, run(c, big)[0]];\n"
          "  WebAssembly.Instance = RealInstance;\n"

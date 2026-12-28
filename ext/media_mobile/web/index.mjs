@@ -223,7 +223,7 @@ export class AlienMediaWasm {
     return textDecoder.decode(this._sliceSpan(this._errPtr, copied, 'error'));
   }
 
-  // The collector frees memory only by copying to a second space, so a large picture's garbage can block the next.
+  // Data kept from earlier calls can leave too little room for a large picture that fits a new instance.
   // Exports depend on the staged input alone, so one new instance per public call may repeat a call.
   _callGuarded(fn) {
     this._ensureAlive();

@@ -15,6 +15,22 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   mobile database core at 592 instead of 629 MiB. The objects are byte-identical, and builds aren't slower. The largest
   AArch64 objects that aren't libraries (from 2,048 definitions, or 4,096 at `-O2`) usually compile in fused parallel
   chunks. That path doesn't collect here, and neither do Wasm32 objects, ELF executables or the native Windows compiler.
+- **Wasm32 copying GC:** a program no longer runs out of memory because the collector has no room for a second copy of the
+  old generation. When a major collection cannot map a to-space, it now marks the live objects and slides them together
+  in place, and reports out of memory only if they and the pending request still do not fit.
+  - Until that point nothing changes: a program that never got there keeps its collections, addresses and page counts.
+  - With 300 rounds that each drop 4 MB under the default 256 MiB maximum, live sets of up to 94% of the maximum now
+    finish; before, 16% failed. The in-place collections become frequent above about 85%.
+  - It works the same way for an imported memory whose host grants less than the module declares, including one that cannot
+    grow at all, and above 1 GiB, which is the most that one to-space can hold.
+  - An instance without exceptions can be used again after `alien_wasm_reset()` even when it ran out of memory with a full
+    old generation.
+  - A program that catches out of memory can see a request succeed that used to fail.
+  - One `AlienMediaWasm` object now decodes 12 MP pictures one after another in the same instance. Before, each one after
+    the first started a new instance.
+  - Modules with the copying collector grow by about 1.2 KB. Embedded and heap-free modules do not change.
+  - The Wasm suite runner also turns off V8 fast API calls, because Node 22 can crash inside its own `fd_write` when that
+    call collects the V8 heap. That host crash looked like a Wasm heap failure in list-building loops.
 - The `make verify` wiring check temporarily accepts either of two complete sets of Make cache macros, so a follow-up can replace them and narrow it back.
   It now also refuses a pinned macro that is conditional, uses `?=`, `+=` or `override`, or has the `CACHE_OS_SH` body of the other system.
 - `--verify-ir` on `wasm32-none` no longer rejects valid code that mixes more than 16 large integers into one value, such as

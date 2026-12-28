@@ -134,8 +134,8 @@ The compiler source is organized into **278 modular `.aln` files** (258 core mod
     [`src/be/wasm/xa_be_wasm_diet.aln`](../src/be/wasm/xa_be_wasm_diet.aln),
     [`src/be/wasm/xa_be_wasm_cfg.aln`](../src/be/wasm/xa_be_wasm_cfg.aln)): verified AIR-L -> Wasm32
     lowering (2x128-bit SIMD128 `v128` auto-vec, native SIMD128 R4 media leaves, and lowering of every `v.*`
-    op), shadow-stack copying GC with zero-alloc Jonkers threaded in-place mark-compact fallback under
-    `--wasm-embedded`, WASI/host FFI bridge, single-pass closed-world runtime shake, fail-closed stub
+    op), shadow-stack copying GC with a zero-alloc Jonkers threaded in-place mark-compact fallback for when no to-space
+    can be mapped, WASI/host FFI bridge, single-pass closed-world runtime shake, fail-closed stub
     verifier, and flow-sensitive string-print specialization
 - **Frontend (42 core `xa_comp_*.aln` modules in `src/comp/` and its `macro/`, `traits/` and `types/` folders; 56 `xa_comp_*.aln` total across `src/comp/` and held flat `src/xa_comp_mod*.aln` / `src/xa_comp_aead_x64.aln`):**
   - **Module:** [`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_mac.aln)

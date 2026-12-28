@@ -66,6 +66,10 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   - **Object Format:** `WebAssembly`
   - **Symbol Prefix:** *(none)*
   - **Default Mode & Target Restrictions:** Final `.wasm` via `--out-obj`; WASI Preview 1 for stdio and clocks
+  - **Node 22:** Run your own `node:wasi` loader with `node --no-turbo-fast-api-calls`, or call
+    `v8.setFlagsFromString('--no-turbo-fast-api-calls')` before creating the `WASI` object. Otherwise Node's fast
+    `fd_write` can collect the V8 heap inside the call and crash Node itself (exit 139) once a program has printed and
+    grown its memory by tens of megabytes. The Wasm suite runner sets the flag.
 - **`x86-64-alienos` *(hosted AlienOS guest)*:**
   - **Accepted Aliases:** `x86_64-alienos`
   - **Object Format:** `ELF64`

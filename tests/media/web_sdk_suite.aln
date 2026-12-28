@@ -54,7 +54,7 @@
     (lambda ((fx-dir str))
       (write-pure-fixtures fx-dir)
       (write-file (sh/path-join fx-dir "capped.wasm")
-                  (cap-wasm-memory (read-file (sh/path-join dist-dir "alien_media_full.wasm")) 8 448))
+                  (cap-wasm-memory (read-file (sh/path-join dist-dir "alien_media_full.wasm")) 8 292))
       (let* ((sdk-path (sh/path-join root "ext/media_mobile/web/index.mjs"))
              (cfg (j/encode (put (put (put (put (map) "sdkPath" sdk-path)
                                            "distDir" dist-dir)

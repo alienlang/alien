@@ -32,15 +32,15 @@
                   "050000000000000006000000000000000000000007000000")
              "many.wire")
     (chk-many-row m "row" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
-                  (list 0 1 0 0 0 0 0 0 1 0 0 0 0 0 0 1 0 0 0 0))
+                  (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
     (let ((mem (j/jget-vec (j/jget-map m "row" (map)) "mem" (vec))))
       (chk (fx<= (max-jint mem 10 20 0) (max-jint mem 0 10 0)) "many.row.mem grows after the first 10 pictures"))
     ;; Corrupt input and refused limits never start an instance, even on a full heap.
-    (chk-many-row m "errs" (list 0 4 3 2 4 0 3 4 0) (list 0 0 0 0 0 1 0 0 1))
-    (chk-many-row m "late" (list 3 3 0 3 0) (list 0 1 0 1 0))
-    (chk-many-row m "two" (list 0 0 0 0 0 0 0 0) (list 0 0 1 0 1 1 1 1))
-    (chk-many-row m "mixed" (list 0 0 0 0 0 0 0 0 0 0 0 0) (list 0 1 1 1 1 1 0 0 1 1 0 0))
-    (chk-many-row m "grown" (list 0 0 0 1 0) (list 0 1 1 0 0))
+    (chk-many-row m "errs" (list 0 4 3 2 4 0 3 4 0) (list 0 0 0 0 0 1 0 0 0))
+    (chk-many-row m "late" (list 3 3 0 3 0) (list 0 0 0 0 0))
+    (chk-many-row m "two" (list 0 0 0 0 0 0 0 0) (list 0 0 0 1 0 0 0 0))
+    (chk-many-row m "mixed" (list 0 0 0 0 0 0 0 0 0 0 0 0) (list 0 1 0 0 0 0 0 0 0 0 0 0))
+    (chk-many-row m "grown" (list 3 0 0 1 0) (list 0 1 0 0 0))
     ;; Regions on a new object | on a full one: code, new instances, then each header probe, result buffer asked for beside
     ;; the exchange buffer, and region decoder call. The object works afterwards. Wrong or unsupported input asks for no
     ;; buffer and keeps the decoder's own code: outside (3), garbled, cut off, GIF, interlaced, 16-bit, above 16 MiB; then
@@ -53,7 +53,7 @@
                     "3 0 probe region | 3 0 probe region" "0 0 probe region | 0 0 probe region"
                     "0 0 probe region | 0 0 probe region" "0 0 probe 630000 region | 0 0 probe 630000 region"
                     "0 0 probe 810000 region | 0 0 probe 810000 region" "0 0 probe 600000 region | 0 0 probe 600000 region"
-                    "0 0 probe 3247204 region | 0 1 probe 3247204 region 3247204 region" "0 0 region | 0 1 region region")
+                    "0 0 probe 3247204 region | 0 1 probe 3247204 region 3247204 region" "0 0 region | 0 0 region")
               0 "many.regions")
     (chk-all-true (j/jget-vec m "regionsEq" (vec)) 0 "many.regionsEq")
     ;; A buffer refused again in the new instance is code 5, and the object still works.
@@ -67,7 +67,7 @@
                     "2 0 probe 1260000 region | 2 0 probe 1260000 region"
                     "2 0 probe 2520000 region | 2 0 probe 2520000 region"
                     "2 0 probe 1890000 region | 2 0 probe 1890000 region"
-                    "4 0 probe 1890000 region | 4 1 probe 1890000 region 1890000 region"
+                    "4 0 probe 1890000 region | 4 0 probe 1890000 region"
                     "0 0 probe 2520000 region | 0 1 probe 2520000 region 2520000 region")
               0 "many.granted")
     (chk-strs (j/jget-vec m "denied5" (vec))

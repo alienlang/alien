@@ -1773,10 +1773,10 @@
       (xrt-cmd-job "lib-gc-sections" "" (xrt-aln-script repo "tests/multi_target/lib_objects/lib_gc_sections_test.aln" nil) env wd 180)
       (xrt-cmd-job "alienos-target" ""
         (xrt-aln-script repo "tests/multi_target/freestanding/alienos_target_test.aln"
-          (if (or (sh/getenv "QEMU_AARCH64") (xrt-probe-path-tool "qemu-aarch64" (get cfg "script-path")))
-            (list "--require-live-a64") nil))
+          (if (or (sh/getenv "QEMU_AARCH64") (xrt-probe-path-tool "qemu-aarch64" (get cfg "script-path"))) (list "--require-live-a64") nil))
         env wd 300)
       (xrt-cmd-job "wasm-embedded-gc-peak" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm_embedded_gc_peak_test.aln" nil) env wd 180)
+      (xrt-cmd-job "wasm32-copy-gc-room" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_copy_gc_room_test.aln" nil) env wd 300)
       (xrt-cmd-job "wasm32-strip-embedded-parity" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_strip_embedded_parity_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-embedded-switch-data-order" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_embedded_switch_data_order_test.aln" nil) env wd 180)
       (xrt-cmd-job "a64-branch-mulovf-pairing" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_branch_mulovf_pairing_test.aln" nil) env wd 300)
