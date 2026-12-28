@@ -1875,6 +1875,42 @@
       (run-wasm32-compact-opt repo-dir alien tmp-dir "zstd_4096p" wsrc "-O2"
         (list "--strict-types" "--caps" "io") "ZSTD_WASM_4096P_OK" nil))))
 
+;; Joins two 512 KiB text frames and 20,000 empty ones (1 MiB of output) in 256 pages of compact Wasm32. That takes about
+;; 150 pages, but a joined buffer sized from the ratio of the first two frames alone takes over 1,000.
+(def- run-zstd-wasm32-small-output ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((wsrc (sh/path-join tmp-dir "zstd_small_output_wasi.aln"))
+         (_w (write-file wsrc
+               (cat "(import zstd :as z)\n(import zstd_compress :as ze)\n"
+                    "(import compress_bytes :as b)\n"
+                    "(import result :as res)\n"
+                    "(def main () -> i64 !io\n"
+                    "  (let ((p (b/repeat-pattern \"The quick brown fox jumps over the lazy dog 0123456789 \" 524288)))\n"
+                    "    (match (ze/zstd-compress-level-par p 3 1)\n"
+                    "      ((res/Err _) 1)\n"
+                    "      ((res/Ok c)\n"
+                    "       (match (z/decompress (cat c c (b/repeat-pattern (cat (bytes-u32 4247762216) (bytes-u32 65568) (bytes-byte 0)) 180000)))\n"
+                    "         ((res/Ok d) (if (equal d (cat p p)) (progn (print \"ZSTD_SMALL_OUTPUT_OK\") 0) 1))\n"
+                    "         ((res/Err _) 1))))))\n")))
+         (flags (list "--strict-types" "--caps" "io" "--wasm-max-pages" "256")))
+    (->> tally
+      (run-wasm32-compact-opt repo-dir alien tmp-dir "zstd_small_output" wsrc "-O1" flags "ZSTD_SMALL_OUTPUT_OK" nil)
+      (run-wasm32-compact-opt repo-dir alien tmp-dir "zstd_small_output" wsrc "-O2" flags "ZSTD_SMALL_OUTPUT_OK" nil))))
+
+;; Runs the full zstd_test.aln corpus at -Os under the same default heap cap, from the WASI wrapper and runner that the
+;; -O1/-O2 pass of run-pure-wasm32-compact has just written.
+(def- run-zstd-wasm32-corpus-os (repo-dir alien tmp-dir name tally) (!io !fs !exec)
+  (let ((node (sh/sys-which "node")) (wasm (sh/path-join tmp-dir (cat name "_cmp_ws.wasm"))))
+    (cond
+      ((pkg-fast-p) tally)
+      ((null node) (progn (print (cat "[SKIP] " name " wasm32 compact/no-tail-call -Os: node not found")) tally))
+      (t (->> tally
+           (run-marker-check repo-dir (cat name " build wasm32 compact/no-tail-call -Os")
+             (list alien "-Os" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call" "--strict-types" "--caps" "io"
+                   "--lib-dir" "lib" "--file" (sh/path-join tmp-dir (cat name "_cmp_wasi.aln")) "--out-obj" wasm)
+             nil nil)
+           (run-wasi-bin-strict repo-dir node (sh/path-join tmp-dir "run_wasi.cjs") wasm
+             (cat name " wasm32 compact/no-tail-call -Os (node wasi)")))))))
+
 ;; Runs the combined Huffman and FSE blocks in every native mode plus -Os, on AArch64 and in
 ;; compact Wasm32 without tail calls, then puts the same frames to the reference decoder. The
 ;; suite is small on purpose, because its job is the join between the two encoders rather than
@@ -1932,13 +1968,17 @@
                    (if (equal kind "zstd") (list "zstd-many") (list "lz4-many" "lz4-past-128mib")) "COMPRESSION_R54_OK"))))
     (cond
       ((equal kind "zstd")
-       ;; Retain default 256 MiB (4096-page) compact Wasm32 coverage via run-zstd-wasm32-4096p, while running the full
-       ;; zstd_test.aln corpus (observed 6304-page peak on its large multi-frame/64.5 MiB bomb cases) at 8192 pages.
+       ;; The full zstd_test.aln corpus, its 64.5 MiB bombs included, runs under the default 256 MiB (4096-page) compact Wasm32
+       ;; heap cap at -O1, -O2 and -Os (3599-page peak), next to the small run-zstd-wasm32-4096p roundtrip.
        (->> done
          (run-zstd-wasm32-4096p repo-dir alien tmp-dir)
-         (run-pure-wasm32-opts repo-dir alien tmp-dir name file
-           (list "--wasm-compact" "--wasm-no-tail-call" "--wasm-max-pages" "8192")
-           " compact/no-tail-call" "_cmp")
+         (run-zstd-wasm32-small-output repo-dir alien tmp-dir)
+         (run-pure-wasm32-compact repo-dir alien tmp-dir name file)
+         (run-zstd-wasm32-corpus-os repo-dir alien tmp-dir name)
+         (run-peak-live-cases-rt repo-dir alien tmp-dir "zstd joined output" file (list "--strict-types" "--caps" "none")
+           (list (cons "joined-mixed-start-allocation" (mem-limits 160000000 265000000 0))
+                 (cons "joined-small-output-memory" (mem-limits 8388608 16777216 0)) "joined-declared-bomb-memory")
+           "ZSTD_JOINED_BOUNDS_OK" (mem-limits 16777216 260000000 0) (all-modes))
          (run-zstd-fse-enc repo-dir alien tmp-dir)
          (run-zstd-rfc8878-parity repo-dir alien tmp-dir)
          (run-zstd-compress repo-dir alien tmp-dir)
@@ -1959,6 +1999,8 @@
            (list "main") "ZSTD_MALFORMED_MATRIX_OK")
          (run-pure-wasm32-compact repo-dir alien tmp-dir "zstd_malformed"
            "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln")
+         (run-modes-call repo-dir alien "zstd size scan stops at a doomed frame" "tests/stdlib/codec/compression/compression_scale_test.aln"
+           (list "--strict-types" "--caps" "io,fs") "zstd-scan-bombs" nil "COMPRESSION_SCALE_OK zstd scan" (list 'o1 'o2))
          (run-modes-call repo-dir alien "zstd frame past 2^28 bytes" "tests/stdlib/codec/compression/compression_scale_test.aln"
            (list "--strict-types" "--caps" "io,fs") "zstd-sparse-cursor" nil "COMPRESSION_SCALE_OK" (all-modes))))
       ((equal kind "lz4")
