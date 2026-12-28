@@ -12,16 +12,61 @@
 ;;; This runner holds no C source text of its own. Clang gets the real headers through `-include` on
 ;;; `/dev/null` for layout, signature and macro checks, and the linker gets the real C shims plus the
 ;;; W9 kernel that the Alien C11 emitter generates, never a hand-written test string.
+;;; Compiles, links and runs that don't depend on each other share one bounded pool per stage. The W9 kernel includes no
+;;; project header, so its slow sanitizer compiles start with the first stage, and both uninstrumented modes link one object.
 (import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target
-           compile-driver-object compile-alien-s-obj compile-shim-bridge compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
+           compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
            check-clang-layouts check-clang-prototypes shim-common-layout-pins))
 (import bridges.leaf_suite_helpers :only (compile-gate-inlines))
+(import common_util :only (imax imin))
 (import result :as res)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
 (import audio_rt.kernels_w5 :as kw5)
 (import audio_rt.emit_c11 :as c11)
+
+;; One command with its label, and the exit code, stdout and stderr of every finished command by label.
+(type Job (pair str (list str)))
+(type Done (map str (tuple i64 str str)))
+
+;; How many commands run at once: AUDIO_RT_SUB_JOBS in 1..16, else at most 2 when the package runner already runs other
+;; suites beside this one (ALIEN_AUDIO_RT_JOBS above 1), else at most 4. This is c11_oracle_test.aln's policy.
+(def- pool-width () -> i64 (!fs-ro !exec)
+  (let ((fixed (env-width "AUDIO_RT_SUB_JOBS")))
+    (if (fx> fixed 0) fixed
+      (imax 1 (imin (sh/nproc) (if (fx> (env-width "ALIEN_AUDIO_RT_JOBS") 1) 2 4))))))
+
+;; Environment variable `name` as a pool width in 1..16, or 0 when it isn't one.
+(def- env-width ((name str)) -> i64 !exec
+  (let ((n (or (s/parse-uint (or (sh/getenv name) "")) 0)))
+    (if (and (fixnump n) (fx> n 0) (fx<= n 16)) n 0)))
+
+;; Run independent commands in one bounded pool. Put the longest first.
+(def- pool ((jobs (list Job))) -> Done (!io !fs-ro !exec !actors !try)
+  (by-label (sh/run-parallel (pool-width) (job-specs jobs)) (map)))
+
+;; The pool's form of each command: no extra environment, directory or time limit.
+(def- job-specs ((jobs (list Job))) -> (list (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
+  (if (null jobs) nil (cons (vec (car (car jobs)) (cdr (car jobs)) nil nil nil) (job-specs (cdr jobs)))))
+
+;; Index pool results by label.
+(def- by-label ((results (list (tuple str i64 str str i64))) (acc Done)) -> Done
+  (if (null results) acc
+    (let ((r (car results))) (by-label (cdr results) (put acc (at r 0) (vec (at r 1) (at r 2) (at r 3)))))))
+
+;; The result of the command labeled `what`. One that never ran counts as failed.
+(def- result-of ((done Done) (what str)) -> (tuple i64 str str)
+  (map-get-or done what (vec 127 "" "the pool returned no result")))
+
+;; True when the command labeled `what` succeeded, printing its output when it didn't.
+(def- passed ((done Done) (what str)) -> bool !io
+  (let ((r (result-of done what)))
+    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] " what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) nil))))
+
+;; True when every one of `jobs` succeeded. Every failure is printed.
+(def- all-passed ((done Done) (jobs (list Job))) -> bool !io
+  (or (null jobs) (let ((ok (passed done (car (car jobs))))) (and (all-passed done (cdr jobs)) ok))))
 
 ;; Add the M1 regression to the native driver so it uses the same vtable, FFI and host matrix.
 (def- kernel-call-check-forms () -> (list any)
@@ -87,18 +132,17 @@
              (suite (duplex-driver-main)))
         (if (and (fx= m1 0) (fx= suite 0)) 0 1)))))
 
-;; Append the M1 Alien forms to a temporary copy with the original main renamed.
-(def- compile-driver-obj ((root str) (tmp str)) -> (? str) (!io !fs !fs-ro !exec)
+;; Write a copy of the driver with the original main renamed and the M1 Alien forms appended. Returns its path.
+(def- write-driver-source ((root str) (tmp str)) -> (? str) (!io !fs !fs-ro)
   (let* ((driver (read-file (sh/path-join root "tests/audio_rt/duplex_shim_driver.aln")))
          (body (s/replace-all driver "(def main ()" "(def duplex-driver-main ()"))
          (forms (format-sexp (kernel-call-check-forms)))
-         (src (sh/path-join tmp "duplex_shim_driver.aln"))
-         (obj (sh/path-join tmp "duplex_shim_driver.o")))
+         (src (sh/path-join tmp "duplex_shim_driver.aln")))
     (if (equal body driver)
       (progn (print-err "[FAIL] duplex driver main not found") nil)
       (progn
         (write-file src (cat body "\n" (sub forms 1 (fx- (len forms) 1)) "\n"))
-        (compile-driver-object root src "" obj nil)))))
+        src))))
 
 ;; Headers preincluded into an empty C or C++ translation unit by Clang.
 (def- duplex-headers () -> (list str)
@@ -244,42 +288,130 @@
                 (check-clang-prototypes (s/split-lines (at w 1)) w9-pins)
                 (check-header-macros (at m 1) w9-pins)))))))
 
-;; Link the Alien driver and bridge with the real sanitizer-instrumented C adapters and Alien-S leaves.
-(def- build-and-run ((clang str) (cc str) (root str) (tmp str) (w9-source str) (drv-obj str) (leaf-obj str) (shim-obj str) (aa-leaf str) (cb-obj str) (xtra (list str))
-                     (tag str) (extra-cc (list str)) (preload str) (vg (? str))) -> i64 (!io !exec)
-  (if (and (or (equal tag "asan_ubsan") (equal tag "tsan"))
-           (not (probe-sanitizer cc tmp tag extra-cc (sh/path-join tmp "san_probe_main.o"))))
-    (progn (print (cat "[SKIP] duplex_shim_test (" tag "): sanitizer runtime unavailable")) 0)
-    (let* ((bin (sh/path-join tmp (cat "dup_" tag)))
-           (inc (sh/path-join root "ext/audio_rt"))
-           (gate (compile-gate-inlines clang inc tmp tag
-                     (if (equal preload "") extra-cc (list "-DADSP_USE_RT_INTERPOSE"))))
-           (srcs (list drv-obj leaf-obj shim-obj aa-leaf cb-obj (sh/path-join tmp (if (equal tag "tsan") "adsp_native_core_leaf_s_tsan.o" "adsp_native_core_leaf_s.o")) (at xtra 0)
-                       (if (equal tag "tsan") (at xtra 2) (at xtra 1))
-                       (if (equal tag "tsan") (at xtra 4) (at xtra 3))
-                       (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                       (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
-                       (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
-                       (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
-                       "-x" "c" "-" "-x" "none"))
-           (cmd (append (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
-                              "-Wno-unused-function" "-D_GNU_SOURCE" (cat "-I" inc) (cat "-I" tmp))
-                        (append extra-cc (append srcs (list (or gate "") "-ldl" "-pthread" "-lm" "-o" bin)))))
-           (cr (if (null gate) (list 1 "" "gate build failed") (sh/exec-cmd cmd w9-source))))
-      (if (not (fx= (at cr 0) 0))
-        (progn (print-err (cat "[FAIL] compile duplex_shim_test (" tag "):\n" (at cr 2))) 1)
-        (let* ((run-cmd
-                 (cond
-                   ((not (equal preload ""))
-                    (list "env" "ALIEN_DUPLEX_REQUIRE_RT=1" (cat "LD_PRELOAD=" preload) bin))
-                   ((not (null vg))
-                    (vgs/valgrind-argv vg tmp
-                      (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite" bin)))
-                   (t (list bin))))
-               (rr (sh/exec-cmd run-cmd "")))
-          (if (not (fx= (at rr 0) 0))
-            (progn (print-err (cat "[FAIL] run duplex_shim_test (" tag ") rc=" (str (at rr 0)) ":\n" (at rr 1) "\n" (at rr 2))) 1)
-            (progn (print (cat "[OK] duplex_shim_test (" tag ")")) 0)))))))
+;; One build and run of the suite: its tag, the C compiler, and the flags for every C source it compiles.
+(type Mode (tuple str str (list str)))
+(def- mode ((tag str) (cc str) (flags (list str))) -> Mode (vec tag cc flags))
+
+;; The modes that instrument the kernel, in report order. ASan and TSan are left out when `san` says their runtime is
+;; missing, and use the ALIEN_SANITIZER_CC compiler when that is set.
+(def- instrumented-modes ((clang str) (san-cc str) (san (list str))) -> (list Mode)
+  (append (list (mode "ubsan_trap" clang (list "-fsanitize=undefined" "-fsanitize-trap=undefined")))
+          (if (null (member "asan_ubsan" san)) nil (list (mode "asan_ubsan" san-cc (sanitizer-flags "asan_ubsan"))))
+          (if (null (member "tsan" san)) nil (list (mode "tsan" san-cc (sanitizer-flags "tsan"))))))
+
+;; Compiler flags of the two sanitizers that need a runtime library.
+(def- sanitizer-flags ((tag str)) -> (list str)
+  (list (if (equal tag "tsan") "-fsanitize=thread" "-fsanitize=address,undefined") "-fno-omit-frame-pointer"))
+
+;; The sanitizers whose runtime this host has. Print a [SKIP] line for each one it doesn't have.
+(def- available-sanitizers ((cc str) (tmp str) (tags (list str))) -> (list str) (!io !exec)
+  (cond ((null tags) nil)
+        ((probe-sanitizer cc tmp (car tags) (sanitizer-flags (car tags)) (sh/path-join tmp "san_probe_main.o"))
+         (cons (car tags) (available-sanitizers cc tmp (cdr tags))))
+        (t (print (cat "[SKIP] duplex_shim_test (" (car tags) "): sanitizer runtime unavailable"))
+           (available-sanitizers cc tmp (cdr tags)))))
+
+;; Strict C11 compile command shared by the C shims and the W9 kernel.
+(def- c11-cmd ((cc str) (root str) (tmp str) (flags (list str))) -> (list str)
+  (append (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-D_GNU_SOURCE"
+                (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp))
+          flags))
+
+;; The W9 object with one set of flags. The interposer and Valgrind modes share `plain`.
+(def- w9-obj ((tmp str) (tag str)) -> str (sh/path-join tmp (cat "adsp_w9_aec_" tag ".o")))
+(def- w9-job ((root str) (tmp str) (tag str) (cc str) (flags (list str))) -> Job
+  (cons (cat "compile W9 kernel (" tag ")")
+        (append (c11-cmd cc root tmp flags) (list "-c" (sh/path-join tmp "adsp_w9_aec.c") "-o" (w9-obj tmp tag)))))
+
+;; The W9 compile of every instrumented mode.
+(def- w9-jobs ((root str) (tmp str) (modes (list Mode))) -> (list Job)
+  (if (null modes) nil
+    (let ((m (car modes))) (cons (w9-job root tmp (at m 0) (at m 1) (at m 2)) (w9-jobs root tmp (cdr modes))))))
+
+;; One verified Alien compile of `src` to `out` in `tmp`. `leaf-job` compiles a hidden Typed Alien-S module this way and
+;; also generates its header next to the object, so the C shims use prototypes from the compile that made the object.
+(def- alien-job ((root str) (tmp str) (target str) (src str) (out str) (flags (list str))) -> Job
+  (cons (cat "compile " out)
+        (append (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--target" target "--file" src "--out-obj" (sh/path-join tmp out)) flags)))
+(def- leaf-job ((root str) (tmp str) (target str) (rel str) (name str) (flags (list str))) -> Job
+  (alien-job root tmp target (sh/path-join root rel) (cat name ".o")
+             (append (list "--alien-s" "--hidden" "--emit-header" (sh/path-join tmp (cat name ".h"))) flags)))
+
+;; The Alien driver, the bridge and its atomics, and every leaf the C shims call, with TSan builds of the ones that
+;; synchronize.
+(def- alien-jobs ((root str) (tmp str) (target str) (driver-src str)) -> (list Job)
+  (let* ((lib (list "--lib-dir" (sh/path-join root "lib") "--strict-types"))
+         (atomics (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln"))
+         (atomic-flags (list "--alien-s" "--hidden" "--allow-static-mut"))
+         (core "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
+         (ca "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"))
+    (list
+      (alien-job root tmp target driver-src "duplex_shim_driver.o" (append lib (list "--caps" "ffi,io")))
+      (alien-job root tmp target (sh/path-join root "tests/audio_rt/bridges/duplex_shim_bridge.aln") "dpb_bridge.o"
+                 (append lib (list "--lib" "--lib-prefix" "dpb_" "--caps" "ffi")))
+      (leaf-job root tmp target "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s" (list "--allow-fp-simd" "--emit-leaf-sigs"))
+      (leaf-job root tmp target "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
+      (leaf-job root tmp target ca "adsp_coreaudio_duplex_leaf_s" nil)
+      (leaf-job root tmp target ca "adsp_coreaudio_duplex_leaf_s_tsan" (list "--tsan-atomics"))
+      (leaf-job root tmp target core "adsp_native_core_leaf_s" (list "--allow-fp-simd"))
+      (leaf-job root tmp target core "adsp_native_core_leaf_s_tsan" (list "--allow-fp-simd" "--tsan-atomics"))
+      (leaf-job root tmp target "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s" (list "--allow-fp-simd"))
+      (leaf-job root tmp target "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s" nil)
+      (leaf-job root tmp target "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s" nil)
+      (alien-job root tmp target atomics "audio_bridge_atomic.o" atomic-flags)
+      (alien-job root tmp target atomics "audio_bridge_atomic_tsan.o" (append atomic-flags (list "--tsan-atomics"))))))
+
+;; Link the RT interposer from its C source and leaves, or report why it can't be built.
+(def- build-interposer ((clang str) (root str) (tmp str) (so str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list clang "-std=c11" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-shared" "-fPIC"
+                              (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
+                              (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
+                              (sh/path-join tmp "adsp_interpose_s.o") (sh/path-join tmp "adsp_rt_interpose_leaf_s.o")
+                              "-ldl" "-pthread" "-o" so) "")))
+    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] build duplex RT interposer:\n" (at r 2))) nil))))
+
+;; Link the Alien driver and bridge with the real sanitizer-instrumented C adapters and Alien-S leaves in every mode.
+(def- link-label ((tag str)) -> str (cat "compile duplex_shim_test (" tag ")"))
+(def- link-jobs ((clang str) (root str) (tmp str) (modes (list Mode))) -> (list Job) (!io !exec)
+  (if (null modes) nil
+    (let* ((m (car modes)) (tag (at m 0)) (flags (at m 2)) (inc (sh/path-join root "ext/audio_rt"))
+           (tsan (if (equal tag "tsan") "_tsan.o" ".o"))
+           (obj (lambda ((name str)) -> str (sh/path-join tmp name)))
+           (src (lambda ((rel str)) -> str (sh/path-join inc rel)))
+           (gate (compile-gate-inlines clang inc tmp tag (if (equal tag "rt_interpose") (list "-DADSP_USE_RT_INTERPOSE") flags))))
+      (cons (cons (link-label tag)
+                  (append (c11-cmd (at m 1) root tmp flags)
+                          (list (obj "duplex_shim_driver.o") (obj "adsp_native_leaf_s.o") (obj "adsp_shim_leaf_s.o")
+                                (obj "adsp_aaudio_duplex_leaf_s.o") (obj "audio_test_cb_s.o") (obj (cat "adsp_native_core_leaf_s" tsan))
+                                (obj "dpb_bridge.o") (obj (cat "audio_bridge_atomic" tsan)) (obj (cat "adsp_coreaudio_duplex_leaf_s" tsan))
+                                (src "native/adsp_gate.c") (src "native/adsp_fifo.c") (src "apple/adsp_coreaudio_duplex.c")
+                                (src "android/adsp_aaudio_duplex.c")
+                                (w9-obj tmp (if (or (equal tag "rt_interpose") (equal tag "valgrind")) "plain" tag))
+                                (or gate (obj "missing_gate_inlines.o")) "-ldl" "-pthread" "-lm" "-o" (obj (cat "dup_" tag)))))
+            (link-jobs clang root tmp (cdr modes))))))
+
+;; Run every mode whose binary linked. Valgrind needs its fair scheduler: the default one can starve one of the two
+;; FIFO stress threads while the other spins, which stalled about 4% of runs, some for over 2 minutes.
+(def- run-label ((tag str)) -> str (cat "run duplex_shim_test (" tag ")"))
+(def- run-jobs ((tmp str) (so str) (vg (? str)) (linked Done) (modes (list Mode))) -> (list Job) (!io !fs-ro !exec)
+  (if (null modes) nil
+    (let* ((tag (at (car modes) 0)) (bin (sh/path-join tmp (cat "dup_" tag))) (rest (run-jobs tmp so vg linked (cdr modes))))
+      (if (not (passed linked (link-label tag))) rest
+        (cons (cons (run-label tag)
+                    (cond ((equal tag "rt_interpose") (list "env" "ALIEN_DUPLEX_REQUIRE_RT=1" (cat "LD_PRELOAD=" so) bin))
+                          ((equal tag "valgrind")
+                           (vgs/valgrind-argv (or vg "") tmp
+                             (list "--fair-sched=yes" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite" bin)))
+                          (t (list bin))))
+              rest)))))
+
+;; Report every mode's run and return how many failed. A mode that never linked failed too.
+(def- check-runs ((linked Done) (done Done) (modes (list Mode))) -> i64 !io
+  (if (null modes) 0
+    (let* ((tag (at (car modes) 0))
+           (ok (and (fx= (at (result-of linked (link-label tag)) 0) 0) (passed done (run-label tag)))))
+      (if ok (print (cat "[OK] duplex_shim_test (" tag ")")))
+      (fx+ (if ok 0 1) (check-runs linked done (cdr modes))))))
 
 ;; Optional Android NDK API-29 syntax & compile check for duplex shims.
 (def- probe-ndk ((root str) (tmp str)) -> i64 (!io !fs-ro !exec)
@@ -335,33 +467,58 @@
     r-plt))
 
 ;; Execute every host leg, even if a prior native run failed.
-(def- run-host-matrix ((clang str) (root str) (tmp str) (w9-source str) (drv str) (leaf str)
-                       (shim str) (aa str) (cb str) (objs (list str)) (preload str)) -> i64 (!io !fs-ro !exec)
-  (let* ((r1 (if (equal preload "") 1
-               (build-and-run clang clang root tmp w9-source drv leaf shim aa cb objs "rt_interpose"
-                              (list "-DADSP_USE_RT_INTERPOSE" preload (cat "-Wl,-rpath," tmp)) preload nil)))
-         (r2 (build-and-run clang clang root tmp w9-source drv leaf shim aa cb objs "ubsan_trap"
-                           (list "-fsanitize=undefined" "-fsanitize-trap=undefined") "" nil))
+(def- run-host-matrix ((clang str) (root str) (tmp str) (ip-ok bool) (instrumented (list Mode))) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((so (sh/path-join tmp "libadsp_rt_interpose.so"))
          (vg (sh/which "valgrind"))
-         (r3 (if (null vg)
-               (progn (print "[SKIP] duplex_shim_test (valgrind): valgrind not found") 0)
-               (build-and-run clang clang root tmp w9-source drv leaf shim aa cb objs "valgrind" nil "" vg)))
-         (san-env (sh/getenv "ALIEN_SANITIZER_CC"))
-         (san-cc
-           (or
-             (cond
-               ((or (null san-env) (equal san-env "")) nil)
-               ((sh/file-p san-env) san-env)
-               (t (find-tool san-env)))
-             clang))
-         (r4 (build-and-run clang san-cc root tmp w9-source drv leaf shim aa cb objs "asan_ubsan"
-                           (list "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "" nil))
-         (r5 (build-and-run clang san-cc root tmp w9-source drv leaf shim aa cb objs "tsan"
-                           (list "-fsanitize=thread" "-fno-omit-frame-pointer") "" nil)))
-    (fx+ (fx+ r1 r2) (fx+ r3 (fx+ r4 r5)))))
+         (modes (append (if ip-ok (list (mode "rt_interpose" clang (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp)))) nil)
+                        (if (null vg) nil (list (mode "valgrind" clang nil)))
+                        instrumented))
+         (linked (pool (link-jobs clang root tmp modes)))
+         (done (pool (run-jobs tmp so vg linked modes))))
+    (if (null vg) (print "[SKIP] duplex_shim_test (valgrind): valgrind not found"))
+    (fx+ (if ip-ok 0 1) (check-runs linked done modes))))
+
+;; The compiler for ASan and TSan: ALIEN_SANITIZER_CC when it names one, else Clang.
+(def- sanitizer-cc ((clang str)) -> str (!fs-ro !exec)
+  (let ((san-env (or (sh/getenv "ALIEN_SANITIZER_CC") "")))
+    (or (cond ((equal san-env "") nil) ((sh/file-p san-env) san-env) (t (find-tool san-env))) clang)))
+
+;; Build the objects all modes share together with the W9 kernel of each mode, then run the host matrix and the checks
+;; that read those objects. Returns the number of failures.
+(def- run-suite ((clang str) (root str) (tmp str) (tgt str) (w9-source str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((driver-src (write-driver-source root tmp))
+         (san-main (compile-sanitizer-main root tgt (sh/path-join tmp "san_probe_main.o")))
+         (san-cc (sanitizer-cc clang))
+         (san (if (null san-main) nil (available-sanitizers san-cc tmp (list "asan_ubsan" "tsan"))))
+         (instrumented (instrumented-modes clang san-cc san))
+         (_ (write-file (sh/path-join tmp "adsp_w9_aec.c") w9-source))
+         (aa-leaf (compile-aa-duplex-leaf root tmp tgt
+                    (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s"))
+         ;; The sanitizer compiles of W9 take longest, so they go first.
+         (jobs (append (w9-jobs root tmp instrumented)
+                       (alien-jobs root tmp tgt (or driver-src "/dev/null"))
+                       (list (w9-job root tmp "plain" clang nil))))
+         (built (all-passed (pool jobs) jobs))
+         (r-host (if (or (null driver-src) (null san-main) (null aa-leaf) (not built) (not (check-headers clang root tmp w9-source))) 1
+                   (run-host-matrix clang root tmp (build-interposer clang root tmp (sh/path-join tmp "libadsp_rt_interpose.so")) instrumented)))
+         (r-ndk (probe-ndk root tmp))
+         (r-cxx (check-cxx17-headers root))
+         (r-relocs (if (or (null aa-leaf) (not built)) 1 (check-callback-relocs clang root tmp))))
+    (fx+ (fx+ r-host r-ndk) (fx+ r-cxx r-relocs))))
+
+;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17).
+(def- check-cxx17-headers ((root str)) -> i64 (!io !exec)
+  (if-some (cxx (find-tool "clang++"))
+    (let ((cr (sh/exec-cmd
+                (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt")))
+                        (append (duplex-headers) (list "-fsyntax-only" "-x" "c++" "/dev/null"))) "")))
+      (if (fx= (at cr 0) 0)
+        (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)
+        (progn (print-err (cat "[FAIL] cpp17 header check:\n" (at cr 2))) 1)))
+    (progn (print "[SKIP] duplex_shim_test (cpp17-hdr): clang++ not found") 0)))
 
 ;; Main entry point.
-(def main () -> i64 (!io !fs !fs-ro !exec)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((clang (find-tool "clang"))
         (tgt (host-alien-target)))
     (cond
@@ -369,49 +526,10 @@
       ((equal tgt "") (progn (print "[SKIP] duplex_shim_test: unsupported host target for --out-obj") 0))
       (t
        (let* ((root (find-root-at (sh/cwd) "ext/audio_rt/native/adsp_fifo.h"))
-             (tmp (sh/mktemp-dir "adsp_dup_shim"))
-             (w9-source (match (c11/emit-c11 (kw5/w9-aec 16000 t))
-                          ((res/Ok source) source)
-                          ((res/Err msg) (error msg))))
-             (so (sh/path-join tmp "libadsp_rt_interpose.so"))
-             (ip-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o" nil))
-             (ip-leaf-obj (compile-alien-s-obj root tmp "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s.o" nil))
-             (ri (if (or (null ip-obj) (null ip-leaf-obj))
-                   (list 1 "" "interpose leaf objects failed")
-                   (sh/exec-cmd (list clang "-std=c11" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-shared" "-fPIC"
-                                      (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
-                                      (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
-                                      ip-obj ip-leaf-obj "-ldl" "-pthread" "-o" so) "")))
-             (ip-ok (if (fx= (at ri 0) 0) t
-                      (progn (print-err (cat "[FAIL] build duplex RT interposer:\n" (at ri 2))) nil)))
-             (drv-obj (compile-driver-obj root tmp))
-             (leaf-obj0 (compile-alien-s-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))
-             (core-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "adsp_native_core_leaf_s.o" nil))
-             (core-tsan (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "adsp_native_core_leaf_s_tsan.o" (list "--tsan-atomics")))
-             (leaf-obj (if (or (null core-obj) (null core-tsan)) nil leaf-obj0))
-             (shim-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o" nil))
-             (aa-leaf (compile-aa-duplex-leaf root tmp tgt
-                        (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s"))
-             (cb-obj (compile-alien-s-obj root tmp "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s.o"
-                                     (list "--allow-fp-simd")))
-             (xtra (if (compile-sanitizer-main root tgt (sh/path-join tmp "san_probe_main.o")) (compile-shim-bridge root tmp "duplex_shim_bridge" "dpb_") nil))
-               (r-host (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null aa-leaf)
-                             (null cb-obj) (null xtra) (not (check-headers clang root tmp w9-source)))
-                       1
-                       (run-host-matrix clang root tmp w9-source drv-obj leaf-obj shim-obj aa-leaf cb-obj xtra
-                                        (if ip-ok so ""))))
-             (r6 (probe-ndk root tmp))
-               ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17)
-               (cxx (find-tool "clang++"))
-               (r7 (if (null cxx)
-                     (progn (print "[SKIP] duplex_shim_test (cpp17-hdr): clang++ not found") 0)
-                     (let ((cr (sh/exec-cmd
-                                 (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror"
-                                               (cat "-I" (sh/path-join root "ext/audio_rt")))
-                                         (append (duplex-headers) (list "-fsyntax-only" "-x" "c++" "/dev/null"))) "")))
-                       (if (fx= (at cr 0) 0)
-                         (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)
-                         (progn (print-err (cat "[FAIL] cpp17 header check:\n" (at cr 2))) 1)))))
-               (r8 (if (or (null aa-leaf) (null shim-obj)) 1 (check-callback-relocs clang root tmp)))
-               (_ (sh/exec-cmd (list "rm" "-rf" tmp) "")))
-          (if (and (fx= r-host 0) (fx= r6 0) (fx= r7 0) (fx= r8 0)) 0 1))))))
+              (tmp (sh/mktemp-dir "adsp_dup_shim"))
+              (w9-source (match (c11/emit-c11 (kw5/w9-aec 16000 t))
+                           ((res/Ok source) source)
+                           ((res/Err msg) (error msg))))
+              (fails (run-suite clang root tmp tgt w9-source)))
+         (sh/exec-cmd (list "rm" "-rf" tmp) "")
+         (if (fx= fails 0) 0 1))))))
