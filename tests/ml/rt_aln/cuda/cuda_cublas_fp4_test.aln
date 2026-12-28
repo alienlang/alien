@@ -1,0 +1,962 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; Strict stateful driver oracle. It returns updated state even on injected errors.
+(import cuda_cublas_classic :as cb)
+(import cuda_cublaslt_fp4 :as fp)
+
+(struct Mock (major int) (version int) (heur sym))
+
+;; A failed assertion identifies the actual runtime invariant, not a compiler failure.
+(def check ((label str) (pass bool)) -> int
+  (if pass 1 (error (cat "CB4_ASSERT " label))))
+
+;; Test operand i is 256 KiB at 2^62 + i MiB. Slots 1, 2, 3, 4, 7 and 8 are inputs, so no driver
+;; call may write to them; 5 is the usual output.
+(def slot-base ((i int)) -> int (+ 4611686018427387904 (* 1048576 i)))
+(def input-slots () -> (list any)
+  (list (cons (slot-base 1) 262144) (cons (slot-base 2) 262144) (cons (slot-base 3) 262144)
+        (cons (slot-base 4) 262144) (cons (slot-base 7) 262144) (cons (slot-base 8) 262144)))
+
+;; Creates independently tracked CUDA and cuBLAS namespaces above the signed boundary.
+;; skew misaligns the nth allocation; bad-scale is a pointer the descriptor setter refuses.
+(def mock-state () -> (map sym any)
+  (map 'ctx 0 'expected 4611686018427388160 'id 9223372036854775808 'log nil
+       'streams (map) 'graphs (map) 'classic (map) 'lt (map) 'ops (map) 'layouts (map) 'prefs (map)
+       'work (map) 'faults nil 'fatal nil 'peak 0 'inputs (input-slots) 'writes nil 'skew 0 'bad-scale 0))
+
+(def driver () -> Mock (make-Mock 10 120800 'both))
+(def bk ((s cb/CbSession)) -> (map sym any) (cb/CbSession-backend s))
+(def count-op ((s cb/CbSession) (op sym)) -> int (mock-count (get (bk s) 'log) op 0))
+(def mock-count ((log (list any)) (op sym) (n int)) -> int
+  (if (null log) n (mock-count (cdr log) op (if (eq op (caar log)) (+ n 1) n))))
+(def last-args ((s cb/CbSession) (op sym)) -> any
+  (cdr (assoc op (get (bk s) 'log))))
+(def first-args ((s cb/CbSession) (op sym)) -> any
+  (cdr (assoc op (reverse (get (bk s) 'log)))))
+(def writes ((s cb/CbSession)) -> (list any) (get (bk s) 'writes))
+(def field-count ((s cb/CbSession) (k sym)) -> int (len (get (bk s) k)))
+(def calls ((s cb/CbSession)) -> int (len (get (bk s) 'log)))
+
+;; The nth matching call can fail independently of all other call sites, with an API-domain tag.
+(def fault ((op sym) (nth int) (domain sym) (status int)) -> any (vec op nth domain status))
+(def faults-find ((fs (list any)) (op sym) (n int)) -> any
+  (cond ((null fs) nil)
+        ((and (eq (at (car fs) 0) op) (= (at (car fs) 1) n)) (car fs))
+        (t (faults-find (cdr fs) op n))))
+(def mock-cuda-fatal? ((n int)) -> bool
+  (not (null (member n (cb/cuda-fatal-codes)))))
+
+;; True when [a, a+an) lies inside one registered input, or is disjoint from all of them.
+(def inside-input? ((rows (list any)) (a int) (an int)) -> bool
+  (and (not (null rows))
+       (or (and (>= a (caar rows)) (<= (+ a an) (+ (caar rows) (cdar rows)))) (inside-input? (cdr rows) a an))))
+(def outside-inputs? ((rows (list any)) (a int) (an int)) -> bool
+  (or (null rows)
+      (and (or (<= (+ a an) (caar rows)) (>= a (+ (caar rows) (cdar rows)))) (outside-inputs? (cdr rows) a an))))
+
+;; Device memory effects. Reads must stay in an input; writes must miss every input.
+(def mock-read ((s any) (what str) (a int) (n int)) -> int
+  (check (cat what " reads inside an input") (inside-input? (get s 'inputs) a n)))
+(def mock-write ((s any) (what str) (a int) (n int)) -> any
+  (check (cat what " does not overwrite an input") (and (> n 0) (outside-inputs? (get s 'inputs) a n)))
+  (put s 'writes (cons (cons a n) (get s 'writes))))
+
+;; Counts all invocations before fault injection. No call (even binding) follows a fatal status.
+(impl (cb/CublasFp4Driver Mock)
+  (def cb-driver-call ((d Mock) (s any) (op sym) (a (vec any))) -> cb/DriverReply
+    (let* ((log (get s 'log)) (n (+ (mock-count log op 0) 1)) (f (faults-find (get s 'faults) op n))
+           (next (put s 'log (cons (cons op a) log))))
+      (check "no driver after fatal" (not (get s 'fatal)))
+      (check "context bound" (or (eq op 'bind-context) (= (get s 'ctx) (get s 'expected))))
+      (mock-validate next op a)
+      (if (null f) (mock-step d next op a)
+        (let ((status (at f 3)) (domain (at f 2)))
+          (cb/make-DriverReply
+            (if (and (eq domain 'cuda) (mock-cuda-fatal? status)) (put next 'fatal t) next)
+            domain status (if (= status 0) 0 nil)))))))
+
+(def mock-ok ((s any) (x any)) -> cb/DriverReply (cb/make-DriverReply s 'cuda 0 x))
+(def obj ((s any) (k sym) (h int)) -> any (and (> h 0) (get (get s k) h)))
+(def set-obj ((s any) (k sym) (h int) (v any)) -> any (put s k (put (get s k) h v)))
+(def drop-obj ((s any) (k sym) (h int)) -> cb/DriverReply (mock-ok (put s k (del (get s k) h)) nil))
+(def mint ((s any) (k sym) (v any)) -> cb/DriverReply (mint-skewed s k v 0))
+(def mint-skewed ((s any) (k sym) (v any) (skew int)) -> cb/DriverReply
+  (let* ((id (+ 256 (get s 'id))) (h (+ id skew)) (s1 (set-obj (put s 'id id) k h v)) (n (len (get s1 'work))))
+    (mock-ok (if (and (eq k 'work) (> n (get s 'peak))) (put s1 'peak n) s1) h)))
+
+;; All streams, not just the one about to be destroyed, must reach their submit watermark.
+(def clean-streams? ((rows any) (keys (list int))) -> bool
+  (or (null keys)
+      (let ((row (get rows (car keys))))
+        (and (= (get row 'done) (get row 'submitted)) (clean-streams? rows (cdr keys))))))
+
+(def mock-capturing? ((rows any) (keys (list int))) -> bool
+  (and (not (null keys)) (or (get (get rows (car keys)) 'capt) (mock-capturing? rows (cdr keys)))))
+
+(def mock-validate ((s any) (op sym) (a (vec any))) -> any
+  (let* ((key (if (> (len a) 0) (at a 0) 0)) (streams (get s 'streams)) (keys (map-keys streams))
+         (capt (mock-capturing? streams keys)))
+    (if (member op '(stream-create classic-create lt-create op-create layout-create pref-create mem-alloc
+                        pref-set heuristic mem-free stream-sync classic-destroy lt-destroy stream-destroy
+                        pref-destroy layout-destroy op-destroy capture-release))
+      (check "capture does not allocate or destroy" (not capt)) nil)
+    (if (member op '(mem-free classic-destroy lt-destroy stream-destroy capture-release))
+      (check "all stream watermarks drained" (clean-streams? streams keys)) nil)
+    (cond ((eq op 'bind-context) (check "full context handle" (= key (get s 'expected))))
+          ((member op '(stream-sync stream-destroy capture-begin capture-end capture-release mem-alloc mem-zero skinny lt))
+           (check "stream live" (not (null (obj s 'streams key)))))
+          ((member op '(classic-stream classic-math classic-workspace classic-destroy sgemm dgemm sbmm dbmm gemm-ex bmm-ex))
+           (check "classic handle live" (not (null (obj s 'classic key)))))
+          ((member op '(heuristic matmul lt-destroy)) (check "Lt handle live" (not (null (obj s 'lt key)))))
+          ((member op '(op-set op-destroy)) (check "op live" (not (null (obj s 'ops key)))))
+          ((eq op 'layout-destroy) (check "layout live" (not (null (obj s 'layouts key)))))
+          ((member op '(pref-set pref-destroy)) (check "preference live" (not (null (obj s 'prefs key)))))
+          ((eq op 'mem-free) (check "workspace live" (not (null (obj s 'work key))))))))
+
+;; Simple stream state transitions, graph ownership, and stream-ordered allocation.
+(def mock-stream ((s any) (op sym) (a (vec any))) -> cb/DriverReply
+  (let* ((h (at a 0)) (row (obj s 'streams h)))
+    (cond ((eq op 'mem-alloc)
+           (mint-skewed s 'work (cons h (at a 1)) (if (= (mock-count (get s 'log) op 0) (get s 'skew)) 8 0)))
+          ((eq op 'mem-zero)
+           (check "zero destination" (and (cb/range? (at a 1) (at a 2)) (> (at a 2) 0)))
+           (submit (mock-write s "zero fill" (at a 1) (at a 2)) h))
+          ((eq op 'stream-sync) (mock-ok (set-obj s 'streams h (put row 'done (get row 'submitted))) nil))
+          ((eq op 'capture-begin)
+           (check "capture begins once" (not (get row 'graph)))
+           (mock-ok (set-obj s 'streams h (put (put row 'capt t) 'graph t)) nil))
+          ((eq op 'capture-end)
+           (check "capture end owns recording" (get row 'capt))
+           (mint (set-obj s 'streams h (put row 'capt nil)) 'graphs h))
+          ((eq op 'capture-release)
+           (check "capture release owns graph" (get row 'graph))
+           (mock-ok (set-obj s 'streams h (put row 'graph nil)) nil))
+          ((eq op 'stream-destroy)
+           (check "stream has no graph" (not (get row 'graph)))
+           (check "stream owns no workspace" (not (owns-pool? (get s 'work) (map-keys (get s 'work)) h)))
+           (drop-obj s 'streams h))
+          (t (error "unexpected mock stream operation")))))
+
+(def owns-pool? ((ws any) (ks (list int)) (stream int)) -> bool
+  (and (not (null ks)) (or (= (car (get ws (car ks))) stream) (owns-pool? ws (cdr ks) stream))))
+
+(def submit ((s any) (stream int)) -> cb/DriverReply
+  (let ((row (obj s 'streams stream)))
+    (check "submit to live stream" (not (null row)))
+    (mock-ok (set-obj s 'streams stream (put row 'submitted (+ 1 (get row 'submitted)))) nil)))
+
+;; The classic library resets workspace on set-stream. Enforce device address and ownership.
+(def mock-classic ((s any) (op sym) (a (vec any))) -> cb/DriverReply
+  (let* ((h (at a 0)) (row (obj s 'classic h)) (arg (at a 1)))
+    (cond ((eq op 'classic-stream)
+           (check "binding live stream" (not (null (obj s 'streams arg))))
+           (mock-ok (set-obj s 'classic h (put (put row 'stream arg) 'ws 0)) nil))
+          ((eq op 'classic-math)
+           (check "legal math mode" (not (null (member arg '(0 2 16)))))
+           (mock-ok (set-obj s 'classic h (put row 'math arg)) nil))
+          ((eq op 'classic-workspace)
+           (let ((w (obj s 'work arg)))
+             (check "classic workspace owned and bounded" (and w (= (car w) (get row 'stream)) (<= (at a 2) (cdr w)))))
+           (mock-ok (set-obj s 'classic h (put row 'ws arg)) nil))
+          (t (let* ((p (at a 2)) (compute (get p 'compute)) (mode (get row 'math)))
+               (check "classic launch stream bound" (= arg (get row 'stream)))
+               (check "classic launch dimensions" (and (> (get p 'm) 0) (> (get p 'n) 0) (> (get p 'k) 0)))
+               (check "classic launch nonzero pointers" (and (cb/address? (get p 'x)) (cb/address? (get p 'y)) (cb/address? (get p 'out))))
+               (check "classic TF32 and pedantic mode" (cond ((= compute 77) (= mode 0)) ((= compute 69) (= mode 2)) (t (member mode '(0 2 16)))))
+               (check "classic launch math" (or (not (eq op 'sgemm)) (= mode 2)))
+               (submit (mock-classic-memory s op p) arg))))))
+
+(def elem-bytes ((dt sym)) -> int (cond ((eq dt 'f64) 8) ((eq dt 'f32) 4) (t 2)))
+
+;; cuBLAS reads a column-major m2 x n2 product op(x) * op(y) where m2 is our N and n2 our M. A dense
+;; x therefore has ldx = N, or K when transposed, and a dense y has ldy = K, or M when transposed.
+(def mock-classic-memory ((s any) (op sym) (p (map sym any))) -> any
+  (let* ((m (get p 'm)) (n (get p 'n)) (k (get p 'k)) (b (get p 'batch)) (sz (elem-bytes (get p 'dt))))
+    (check "classic dense x leading dimension" (= (get p 'ldx) (if (= (get p 'tx) 0) n k)))
+    (check "classic dense y leading dimension" (= (get p 'ldy) (if (= (get p 'ty) 0) k m)))
+    (check "classic dense output leading dimension" (= (get p 'ldout) n))
+    (check "classic batch strides" (and (= (get p 'sx) (* n k)) (= (get p 'sy) (* m k)) (= (get p 'sout) (* m n))))
+    (check "unbatched launch has one matrix" (or (= b 1) (not (null (member op '(sbmm dbmm bmm-ex))))))
+    (mock-read s "classic x" (get p 'x) (* n k b sz))
+    (mock-read s "classic y" (get p 'y) (* m k b sz))
+    (mock-write s "classic launch" (get p 'out) (* m n b (elem-bytes (get p 'out-dt))))))
+
+;; Validates descriptor attributes, including both scale pointer widths and transposes.
+(def mock-set-attr ((s any) (a (vec any))) -> cb/DriverReply
+  (let* ((h (at a 0)) (attr (at a 1)) (w (at a 2)) (v (at a 3)) (row (obj s 'ops h)))
+    (check "descriptor attr ABI"
+      (cond ((= attr 3) (and (= w 4) (= v 1))) ((= attr 4) (and (= w 4) (= v 0)))
+            ((or (= attr 31) (= attr 32)) (and (= w 4) (= v 1)))
+            ((or (= attr 17) (= attr 18)) (and (= w 8) (cb/address? v) (= (mod v 16) 0)))
+            (t nil)))
+    (if (and (= w 8) (= v (get s 'bad-scale))) (cb/make-DriverReply s 'cublas 7 nil)
+      (mock-ok (set-obj s 'ops h (put row attr v)) nil))))
+
+(def mock-descriptors ((s any) (ds (vec any))) -> any
+  (let ((attrs (obj s 'ops (at ds 0))))
+    (check "live complete descriptors"
+      (and attrs (= (len attrs) 6) (obj s 'layouts (at ds 1)) (obj s 'layouts (at ds 2)) (obj s 'layouts (at ds 3))))
+    attrs))
+
+(def mock-heuristic ((d Mock) (s any) (a (vec any))) -> cb/DriverReply
+  (let ((p (obj s 'prefs (at a 2))) (limit (at a 3)) (attrs (mock-descriptors s (at a 1))))
+    (check "heuristic preference initialized" (and p (integerp (get p 'cap)) (or (= limit 1) (= limit 64))))
+    (mock-ok s
+      (cond ((eq (Mock-heur d) 'none) nil)
+            ((= (get p 'cap) 0) (if (eq (Mock-heur d) 'work-only) nil (list (fp/make-LtAlgo 'free 0 0))))
+            ((eq (Mock-heur d) 'free-only) (list (fp/make-LtAlgo 'free 0 0)))
+            ((eq (Mock-heur d) 'inline-free) (list (fp/make-LtAlgo 'work 4096 0) (fp/make-LtAlgo 'free 0 0)))
+            (t (list (fp/make-LtAlgo 'bad-status 0 7) (fp/make-LtAlgo 'too-big (+ 1 (get p 'cap)) 0)
+                     (fp/make-LtAlgo 'work 4096 0)))))))
+
+(def mock-matmul ((s any) (a (vec any))) -> cb/DriverReply
+  (let* ((stream (at a 1)) (ds (at a 2)) (p (at a 3)) (algo (at a 4)) (ptr (at a 5)) (n (at a 6))
+         (attrs (mock-descriptors s ds)) (x (obj s 'layouts (at ds 1))) (y (obj s 'layouts (at ds 2)))
+         (o (obj s 'layouts (at ds 3))) (m (get p 'm)) (cols (get p 'n)) (k (get p 'k))
+         (pool (obj s 'work ptr)))
+    (check "FP4 row-major layout ABI"
+      (and (equal x (vec 33 k cols k)) (equal y (vec 33 k m k)) (equal o (vec (get p 'out-dt) cols m cols))))
+    (check "FP4 scales rebound"
+      (and (= (get attrs 17) (get p 'sx)) (= (get attrs 18) (get p 'sy))
+           (= (get attrs 31) (get p 'scale-mode)) (= (get attrs 32) (get p 'scale-mode))))
+    (check "FP4 launch workspace bounds"
+      (cond ((eq algo 'free) (and (= n 0) (= ptr 0)))
+            ((eq algo 'work) (and (= n 4096) pool (= (car pool) stream) (<= n (cdr pool))))
+            (t nil)))
+    (check "FP4 launch scalar and pointer ABI"
+      (and (cb/address? (get p 'x)) (cb/address? (get p 'y)) (cb/address? (get p 'c)) (cb/address? (get p 'out))
+           (cb/f32-scalar? (get p 'alpha)) (cb/f32-scalar? (get p 'beta))))
+    (mock-read s "FP4 x" (get p 'x) (* cols (/ k 2)))
+    (mock-read s "FP4 y" (get p 'y) (* m (/ k 2)))
+    (mock-read s "FP4 x scale" (get p 'sx) (* (pad cols 128) (pad (/ k 16) 4)))
+    (mock-read s "FP4 y scale" (get p 'sy) (* (pad m 128) (pad (/ k 16) 4)))
+    (submit (mock-write s "FP4 launch" (get p 'out) (* m cols (if (= (get p 'out-dt) 0) 4 2))) stream)))
+
+(def pad ((n int) (to int)) -> int (* to (/ (+ n (- to 1)) to)))
+
+;; Static tag dispatch for the test implementation. It has no function-valued fields.
+(def mock-step ((d Mock) (s any) (op sym) (a (vec any))) -> cb/DriverReply
+  (cond ((eq op 'bind-context) (mock-ok (put s 'ctx (at a 0)) nil))
+        ((eq op 'stream-create) (mint s 'streams (map 'submitted 0 'done 0)))
+        ((member op '(stream-sync stream-destroy capture-begin capture-end capture-release mem-zero mem-alloc)) (mock-stream s op a))
+        ((eq op 'mem-free) (drop-obj s 'work (at a 0)))
+        ((eq op 'classic-create) (mint s 'classic (map 'stream 0 'math 0 'ws 0)))
+        ((eq op 'classic-destroy) (drop-obj s 'classic (at a 0)))
+        ((member op '(classic-stream classic-math classic-workspace sgemm dgemm sbmm dbmm gemm-ex bmm-ex)) (mock-classic s op a))
+        ((eq op 'device-major) (mock-ok s (Mock-major d)))
+        ((eq op 'lt-version) (mock-ok s (Mock-version d)))
+        ((eq op 'lt-create) (mint s 'lt t))
+        ((eq op 'lt-destroy)
+         (check "Lt destroy owns no descriptors" (and (= (len (get s 'ops)) 0) (= (len (get s 'layouts)) 0) (= (len (get s 'prefs)) 0)))
+         (drop-obj s 'lt (at a 0)))
+        ((eq op 'op-create) (check "FP4 compute and scale type" (equal a (vec 68 0))) (mint s 'ops (map)))
+        ((eq op 'op-set) (mock-set-attr s a))
+        ((eq op 'op-destroy) (drop-obj s 'ops (at a 0)))
+        ((eq op 'layout-create)
+         (check "layout dimensions" (and (> (at a 1) 0) (> (at a 2) 0) (= (at a 1) (at a 3))))
+         (mint s 'layouts a))
+        ((eq op 'layout-destroy) (drop-obj s 'layouts (at a 0)))
+        ((eq op 'pref-create) (mint s 'prefs (map 'cap nil)))
+        ((eq op 'pref-set) (mock-ok (set-obj s 'prefs (at a 0) (map 'cap (at a 1))) nil))
+        ((eq op 'pref-destroy) (drop-obj s 'prefs (at a 0)))
+        ((eq op 'heuristic) (mock-heuristic d s a))
+        ((eq op 'matmul) (mock-matmul s a))
+        ((member op '(skinny lt)) (mock-ok s 'refused))
+        (t (error (cat "unexpected mock operation: " (str op))))))
+
+(def sess ((opts (map sym any)) (fs (list any))) -> cb/CbSession
+  (cdr (cb/open-session (cb/session-ids) 4611686018427388160 (put (mock-state) 'faults fs) opts)))
+(def view ((s cb/CbSession) (id int) (addr int) (n int) (dt sym)) -> cb/CudaView
+  (cb/make-CudaView (cb/CbSession-id s) id addr n 0 n dt))
+(def v4 ((s cb/CbSession) (i int) (dt sym)) -> cb/CudaView
+  (view s (+ 9223372036854775808 i) (slot-base i) 262144 dt))
+(def q4 ((m int) (mode sym)) -> (map sym any) (map 'm m 'n 16 'k 32 'mode mode))
+(def qc ((kind sym)) -> (map sym any) (map 'm 2 'n 3 'k 4 'kind kind 'batch 2 'ta t 'tb nil))
+(def fp-run ((d Mock) (s cb/CbSession) (st cb/CudaStream) (m int)) -> cb/CbResult
+  (fp/fp4-gemm d s st (q4 m 'nvfp4) (v4 s 1 'fp4) (v4 s 2 'fp4)
+    (v4 s 3 'ue4m3) (v4 s 4 'ue4m3) nil (v4 s 5 'f32)))
+(def fp-warm ((d Mock) (s cb/CbSession) (st cb/CudaStream) (graph bool)) -> cb/CbResult
+  (fp/fp4-prepare d s st (q4 1 'nvfp4) (v4 s 1 'fp4) (v4 s 2 'fp4)
+    (v4 s 3 'ue4m3) (v4 s 4 'ue4m3) nil (v4 s 5 'f32) graph))
+(def classic ((d Mock) (s cb/CbSession) (st cb/CudaStream) (q (map sym any)) (dt sym) (ot sym)) -> cb/CbResult
+  (cb/classic-gemm d s st q (v4 s 1 dt) (v4 s 2 dt) (v4 s 5 ot)))
+(def good ((label str) (r cb/CbResult)) -> cb/CbSession
+  (check label (cb/ok? r)) (cb/CbResult-session r))
+(def clean ((s cb/CbSession)) -> bool
+  (and (= (field-count s 'work) 0) (= (field-count s 'streams) 0) (= (field-count s 'classic) 0)
+       (= (field-count s 'lt) 0) (= (field-count s 'ops) 0) (= (field-count s 'layouts) 0) (= (field-count s 'prefs) 0)))
+(def code ((r cb/CbResult) (expected sym)) -> bool (eq (cb/CbResult-code r) expected))
+
+;; Geometry, checked arithmetic, exact views, wide context, stream, slot and device addresses.
+(def test-geometry () -> int
+  (let* ((s (sess (map) nil)) (nv (fp/fp4-scale-layout 'nvfp4 129 96)) (mx (fp/fp4-scale-layout 'mxfp4 129 96))
+         (p (fp/fp4-plan s (q4 1 'nvfp4) (v4 s 1 'fp4) (v4 s 2 'fp4)
+              (v4 s 3 'ue4m3) (v4 s 4 'ue4m3) nil (v4 s 5 'f32)))
+         (mxp (fp/fp4-plan s (q4 17 'mxfp4) (v4 s 1 'fp4) (v4 s 2 'fp4)
+                (v4 s 3 'ue4m3) (v4 s 4 'ue4m3) nil (v4 s 5 'bf16))))
+    (+ (check "zero is not a device address" (not (cb/address? 0)))
+       (check "2^62 address" (cb/address? 4611686018427387904))
+       (check "2^63 address" (cb/address? 9223372036854775808))
+       (check "u64 endpoint allowed" (cb/range? 18446744073709551600 16))
+       (check "u64 overflow refused" (not (cb/range? 18446744073709551600 17)))
+       (check "u64 base overflow refused" (not (cb/address? 18446744073709551616)))
+       (check "u64 negative refused" (not (cb/range? -1 1)))
+       (check "u64 product overflow refused" (null (cb/checked-bytes 4294967296 4294967296)))
+       (check "u64 exact product" (= (cb/checked-bytes 4294967296 2147483648) 9223372036854775808))
+       (check "NVFP4 scale block 16" (= (get nv 'block) 16))
+       (check "MXFP4 scale block 16" (= (get mx 'block) 16))
+       (check "NVFP4 column tile padding" (= (get nv 'bytes) 2048))
+       (check "MXFP4 column tile padding" (= (get mx 'bytes) 2048))
+       (check "MXFP4 and NVFP4 share a layout" (equal (get mx 'padded-cols) (get nv 'padded-cols)))
+       (check "MXFP4 swizzle second tile" (= (fp/fp4-scale-offset 'mxfp4 129 96 128 4) 1536))
+       (check "unknown FP4 mode has no layout" (null (fp/fp4-scale-layout 'fp4 129 96)))
+       (check "swizzle index in first warp" (= (fp/fp4-scale-offset 'nvfp4 129 96 1 3) 19))
+       (check "swizzle index in second warp" (= (fp/fp4-scale-offset 'nvfp4 129 96 32 3) 7))
+       (check "swizzle second tile" (= (fp/fp4-scale-offset 'nvfp4 129 96 128 4) 1536))
+       (check "swizzle rejects padding column" (null (fp/fp4-scale-offset 'nvfp4 129 96 0 6)))
+       (check "swizzle rejects padding row" (null (fp/fp4-scale-offset 'nvfp4 129 96 129 0)))
+       (check "NVFP4 plan" (cb/ok? p))
+       (check "NVFP4 M=1 pads to 16" (= (get (cb/CbResult-value p) 'm) 16))
+       (check "MXFP4 plan" (cb/ok? mxp))
+       (check "MXFP4 mode ABI" (= (get (cb/CbResult-value mxp) 'scale-mode) 1))
+       (check "FP4 BF16 dtype ABI" (= (get (cb/CbResult-value mxp) 'out-dt) 14))
+       (check "FP4 missing C aliases D" (= (get (cb/CbResult-value p) 'c) (get (cb/CbResult-value p) 'out))))))
+
+(def test-views () -> int
+  (let* ((s (sess (map) nil)) (id (cb/CbSession-id s)) (q (q4 1 'nvfp4))
+         (base 9223372036854841344) (a (cb/make-CudaView id 1 base 8192 0 256 'fp4))
+         (b (v4 s 2 'fp4)) (sa (v4 s 3 'ue4m3)) (sb (v4 s 4 'ue4m3))
+         (d (cb/make-CudaView id 1 base 8192 256 1024 'f32))
+         (bad (cb/make-CudaView id 1 base 8192 240 1024 'f32))
+         (scale-d (view s 99 (cb/CudaView-base sa) 1024 'f32))
+         (c-partial (cb/make-CudaView id 1 base 8192 272 1024 'f32))
+         (aligned (view s 7 18446744073709550592 1024 'f32)))
+    (+ (check "same slot disjoint views accepted" (cb/ok? (fp/fp4-plan s q a b sa sb nil d)))
+       (check "D overlaps A by 16 bytes" (code (fp/fp4-plan s q a b sa sb nil bad) 'ERR_INVALID_ARG))
+       (check "D overlaps reserved view tail" (code (fp/fp4-plan s q (cb/make-CudaView id 1 base 8192 0 512 'fp4) b sa sb nil d) 'ERR_INVALID_ARG))
+       (check "D overlaps scale A" (code (fp/fp4-plan s q a b sa sb nil scale-d) 'ERR_INVALID_ARG))
+       (check "D overlaps scale B" (code (fp/fp4-plan s q a b sa sb nil (view s 7 (cb/CudaView-base sb) 1024 'f32)) 'ERR_INVALID_ARG))
+       (check "D overlaps B" (code (fp/fp4-plan s q a b sa sb nil (view s 7 (cb/CudaView-base b) 1024 'f32)) 'ERR_INVALID_ARG))
+       (check "D overlaps C partially" (code (fp/fp4-plan s q a b sa sb c-partial d) 'ERR_INVALID_ARG))
+       (check "exact C and D in-place" (cb/ok? (fp/fp4-plan s (put q 'beta 1.0) a b sa sb d d)))
+       (check "nonzero beta needs C" (code (fp/fp4-plan s (put q 'beta 1.0) a b sa sb nil d) 'ERR_INVALID_ARG))
+       (check "alpha finite in f32" (code (fp/fp4-plan s (put q 'alpha 1e100) a b sa sb nil d) 'ERR_INVALID_ARG))
+       (check "beta finite in f32" (code (fp/fp4-plan s (put q 'beta -1e100) a b sa sb d d) 'ERR_INVALID_ARG))
+       (check "scale pointer not NULL" (code (fp/fp4-plan s q a b (view s 3 0 512 'ue4m3) sb nil d) 'ERR_INVALID_ARG))
+       (check "scale pointer aligned" (code (fp/fp4-plan s q a b (view s 3 (+ 1 (cb/CudaView-base sa)) 512 'ue4m3) sb nil d) 'ERR_INVALID_ARG))
+       (check "scale swizzle requires padded extent" (code (fp/fp4-plan s q a b (view s 3 (cb/CudaView-base sa) 511 'ue4m3) sb nil d) 'ERR_INVALID_ARG))
+       (check "D can end exactly at u64 bound" (cb/ok? (fp/fp4-plan s q a b sa sb nil aligned)))
+       (check "D u64 range overflow rejected" (code (fp/fp4-plan s q a b sa sb nil (view s 7 18446744073709550608 1024 'f32)) 'ERR_INVALID_ARG))
+       (check "slot handle zero rejected" (code (fp/fp4-plan s q a b sa sb nil (view s 0 65536 1024 'f32)) 'ERR_INVALID_ARG))
+       (check "foreign view rejected" (code (fp/fp4-plan s q a b sa sb nil (cb/make-CudaView (+ id 1) 1 base 8192 256 1024 'f32)) 'ERR_INVALID_ARG))
+       (check "odd N refused" (code (fp/fp4-plan s (put q 'n 17) a b sa sb nil d) 'ERR_INVALID_ARG))
+       (check "odd K refused" (code (fp/fp4-plan s (put q 'k 48) a b sa sb nil d) 'ERR_INVALID_ARG))
+       (check "M padding overflow refused" (code (fp/fp4-plan s (put q 'm 2147483633) a b sa sb nil d) 'ERR_INVALID_ARG)))))
+
+;; A real execution across both address thresholds, with cache reuse and distinct scale pointers.
+(def test-fp4 () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) nil))) (st (cb/CbResult-value sr))
+         (s0 (good "FP4 stream created" sr)) (s1 (good "FP4 first launch" (fp-run d s0 st 1)))
+         (args (last-args s1 'matmul)) (p (at args 3))
+         (r2 (fp/gemm-dispatch d s1 st (q4 16 'nvfp4) (v4 s1 1 'fp4) (v4 s1 2 'fp4)
+                (v4 s1 7 'ue4m3) (v4 s1 8 'ue4m3) nil (v4 s1 5 'f32)))
+         (s2 (good "FP4 same padded shape launch" r2))
+         (rm (fp/gemm-dispatch d s2 st (q4 1 'mxfp4) (v4 s2 1 'fp4) (v4 s2 2 'fp4)
+                (v4 s2 3 'ue4m3) (v4 s2 4 'ue4m3) nil (v4 s2 5 'f32)))
+         (s3 (good "MXFP4 real route" rm)) (r3 (fp/shutdown d s3)) (s4 (good "FP4 shutdown" r3)))
+    (+ (check "wide stream handle delivered" (> (at args 1) 9223372036854775808))
+       (check "FP4 operand order passes B then A" (and (= (get p 'x) (cb/CudaView-base (v4 s1 2 'fp4))) (= (get p 'y) (cb/CudaView-base (v4 s1 1 'fp4)))))
+       (check "FP4 swapped scales delivered" (and (= (get p 'sx) (cb/CudaView-base (v4 s1 4 'ue4m3))) (= (get p 'sy) (cb/CudaView-base (v4 s1 3 'ue4m3)))))
+       (check "FP4 wide workspace delivered" (> (at args 5) 9223372036854775808))
+       (check "FP4 first supported heuristic" (eq (at args 4) 'work))
+       (check "FP4 preference drops on success" (= (field-count s1 'prefs) 0))
+       (check "same padded shape cached" (= (count-op s2 'op-create) 1))
+       (check "cache hit rebind scale B" (= (get (at (last-args s2 'matmul) 3) 'sx) (cb/CudaView-base (v4 s2 8 'ue4m3))))
+       (check "MXFP4 shares the NVFP4 descriptor" (= (count-op s3 'op-create) 1))
+       (check "MXFP4 launch delivers scale mode 1" (= (get (at (last-args s3 'matmul) 3) 'scale-mode) 1))
+       (check "FP4 shutdown leaves no ownership" (clean s4))
+       (check "shutdown idempotent without driver" (= (calls (cb/CbResult-session (fp/shutdown d s4))) (calls s4))))))
+
+;; A cold capture and a warm-but-undersized graph workspace fail with zero calls.
+(def test-capture () -> int
+  (let* ((d (make-Mock 10 120800 'work-only)) (sr (cb/stream-create d (sess (map) nil))) (st (cb/CbResult-value sr))
+         (s0 (good "capture stream" sr)) (s1 (good "capture begin" (cb/capture-begin d s0 st)))
+         (cold (fp-run d s1 st 1)) (cc (classic d s1 st (qc 'gemm) 'f32 'f32))
+         (s2 (good "capture end" (cb/capture-end d s1 st))) (s3 (good "graph release" (cb/capture-release d s2 st)))
+         (s4 (good "warm eager FP4" (fp-run d s3 st 1)))
+         (s5 (good "start capture without graph pool" (cb/capture-begin d s4 st)))
+         (short (fp-run d s5 st 1)) (stop (fp/shutdown d s5))
+         (s6 (good "end before warm" (cb/capture-end d s5 st)))
+         (s7 (good "release before warm" (cb/capture-release d s6 st)))
+         (s8 (good "prewarm graph pool" (fp-warm d s7 st t)))
+         (pool (cb/workspace (cb/stream-record s8 st) 'fp4-graph))
+         (s9 (good "start warmed capture" (cb/capture-begin d s8 st)))
+         (s10 (good "warm captured FP4 GEMM" (fp-run d s9 st 1)))
+         (s11 (good "end warmed capture" (cb/capture-end d s10 st)))
+         (pinned (cb/stream-destroy d s11 st))
+         (s12 (good "release warmed capture" (cb/capture-release d s11 st)))
+         (s13 (good "capture close" (fp/shutdown d s12))))
+    (+ (check "cold capture is refused" (code cold 'ERR_CAPTURE))
+       (check "cold capture has zero driver calls" (= (calls s1) (calls (cb/CbResult-session cold))))
+       (check "cold classic capture refuses" (code cc 'ERR_CAPTURE))
+       (check "cold classic capture has zero driver calls" (= (calls s1) (calls (cb/CbResult-session cc))))
+       (check "capture cannot use eager pool" (code short 'ERR_CAPTURE))
+       (check "workspace capture refusal zero driver calls" (= (calls s5) (calls (cb/CbResult-session short))))
+       (check "capture refusal retains eager allocation" (= (field-count (cb/CbResult-session short) 'work) 1))
+       (check "active capture blocks teardown" (and (code stop 'ERR_CAPTURE) (= (calls (cb/CbResult-session stop)) (calls s5))))
+       (check "captures require private pool" (= (at (last-args s10 'matmul) 5) pool))
+       (check "capture creates no descriptor or workspace" (and (= (count-op s9 'mem-alloc) (count-op s10 'mem-alloc)) (= (count-op s9 'op-create) (count-op s10 'op-create))))
+       (check "graph pins stream after capture-end" (and (code pinned 'ERR_CAPTURE) (= (calls (cb/CbResult-session pinned)) (calls s11))))
+       (check "capture shutdown clean" (clean s13)))))
+
+;; No-workspace algorithms cover both graph recording and recoverable CUDA memory exhaustion.
+(def test-fallback () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) (list (fault 'mem-alloc 1 'cuda 2)))))
+         (st (cb/CbResult-value sr)) (s0 (good "fallback stream" sr))
+         (s1 (good "OOM fallback" (fp-run d s0 st 1))) (s2 (good "fallback capture begin" (cb/capture-begin d s1 st)))
+         (s3 (good "capture fallback" (fp-run d s2 st 1))) (args (last-args s3 'matmul))
+         (s4 (good "fallback capture end" (cb/capture-end d s3 st)))
+         (s5 (good "fallback capture release" (cb/capture-release d s4 st)))
+         (s6 (good "fallback shutdown" (fp/shutdown d s5))))
+    (+ (check "OOM fallback chooses zero workspace" (eq (at (last-args s1 'matmul) 4) 'free))
+       (check "capture fallback chooses zero workspace" (and (eq (at args 4) 'free) (= (at args 5) 0) (= (at args 6) 0)))
+       (check "capture fallback does not try allocation" (= (count-op s3 'mem-alloc) 1))
+       (check "fallback shutdown clean" (clean s6)))))
+
+;; Descriptor refusals are negative-cache hits. Runtime op-set and matmul failures are retryable errors.
+(def test-refusal ((op sym) (nth int) (status int) (is-refusal bool)) -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) (list (fault op nth 'cublas status)))))
+         (st (cb/CbResult-value sr)) (s (good "refusal stream" sr)) (r (fp-run d s st 1)) (s1 (cb/CbResult-session r))
+         (r2 (fp-run d s1 st 1)) (s2 (cb/CbResult-session r2)) (s3 (good "refusal shutdown" (fp/shutdown d s2))))
+    (+ (check (if is-refusal "descriptor refusal returned" "execution status 7 returns ERR_CUDA")
+         (and (code r (if is-refusal 'ERR_UNSUPPORTED 'ERR_CUDA)) (= (cb/CbResult-status r) status)))
+       (check (if is-refusal "descriptor refusal cached without driver" "execution failure never cached")
+         (if is-refusal (and (code r2 'ERR_UNSUPPORTED) (= (calls s1) (calls s2))) (cb/ok? r2)))
+       (check "refusals leave no descriptor leaks" (clean s3)))))
+
+;; Checks both first-failure propagation and eventual cleanup for each recoverable call-site fault.
+(def test-fault ((op sym) (nth int)) -> int
+  (let* ((d (driver)) (site (if (and (eq op 'op-set) (>= nth 5)) 'scale-pointer op)) (sr (cb/stream-create d (sess (map 'optional-cuda-routes t) (list (fault op nth 'cublas 13)))))
+         (s0 (good "fault stream" sr)) (st (cb/CbResult-value sr))
+         (r (fp-run d s0 st 1)) (s1 (cb/CbResult-session r))
+         (done (fp/shutdown d s1)) (s2 (good "recoverable setup fault teardown" done)))
+    (+ (check (cat "fault status at " (str op) "/" (str nth))
+         (and (code r 'ERR_CUDA) (= (cb/CbResult-status r) 13) (eq (cb/CbResult-site r) site)))
+       (check "fault leaves no live descriptors at teardown" (clean s2)))))
+
+(def test-faults ((cases (list any)) (sum int)) -> int
+  (if (null cases) sum
+    (test-faults (cdr cases) (+ sum (test-fault (caar cases) (cdar cases))))))
+
+;; Fatal errors in matmul stop immediately, including cleanup and bad subsequent requests.
+(def test-fatal ((status int) (fatal bool)) -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) (list (fault 'matmul 1 'cuda status)))))
+         (s0 (good "fatal stream" sr)) (st (cb/CbResult-value sr)) (r (fp-run d s0 st 1))
+         (s1 (cb/CbResult-session r)) (bad (fp-run d s1 st 0))
+         (again (fp-run d s1 st 1)) (s2 (cb/CbResult-session again))
+         (done (fp/shutdown d s2)))
+    (+ (check "fatal original CUDA code" (and (code r 'ERR_CUDA) (= (cb/CbResult-status r) status)))
+       (check "poison checked before argument parsing" (code bad (if fatal 'ERR_POISONED 'ERR_INVALID_ARG)))
+       (check "exact fatal status membership" (if fatal (and (code again 'ERR_POISONED) (= (calls s1) (calls s2))) (cb/ok? again)))
+       (check "poisoned teardown is quarantined" (if fatal (and (code done 'ERR_POISONED) (= (calls (cb/CbResult-session done)) (calls s2))) (clean (cb/CbResult-session done)))))))
+
+;; The mock shares the runtime's list, so pin its content here by size and sum of squares.
+(def sum-squares ((xs (list int)) (n int)) -> int (if (null xs) n (sum-squares (cdr xs) (+ n (* (car xs) (car xs))))))
+(def test-fatal-codes () -> int
+  (+ (check "fatal code count" (= (len (cb/cuda-fatal-codes)) 19))
+     (check "fatal code sum of squares" (= (sum-squares (cb/cuda-fatal-codes) 0) 8287005))
+     (check "unknown CUDA error is fatal" (not (null (member 999 (cb/cuda-fatal-codes)))))
+     (check "status 0 is not fatal" (null (member 0 (cb/cuda-fatal-codes))))))
+
+(def fatal-set ((xs (list int)) (sum int)) -> int
+  (if (null xs) sum (fatal-set (cdr xs) (+ sum (test-fatal (car xs) t)))))
+
+;; Preserve the layout error even when a descriptor destructor also fails.
+(def test-double-fault () -> int
+  (let* ((d (driver)) (fs (list (fault 'layout-create 2 'cublas 13) (fault 'op-destroy 1 'cublas 14)))
+         (sr (cb/stream-create d (sess (map) fs))) (st (cb/CbResult-value sr))
+         (r (fp-run d (good "double fault stream" sr) st 1)) (s (cb/CbResult-session r))
+         (done (good "cleanup retry" (fp/shutdown d s))))
+    (+ (check "first error wins over cleanup" (and (= (cb/CbResult-status r) 13) (eq (cb/CbResult-site r) 'layout-create)))
+       (check "failed destructor retains ownership" (= (field-count s 'ops) 1))
+       (check "failed destructor retried without leak" (clean done)))))
+
+;; Validate classic matmul argument order, element strides, compute and math restoration.
+(def test-classic () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map 'tf32 t 'fp32-reduction "1") nil))) (st (cb/CbResult-value sr))
+         (s0 (good "classic stream" sr))
+         (s1 (good "TF32 GEMM" (classic d s0 st (qc 'gemm) 'f32 'f32))) (p (at (last-args s1 'gemm-ex) 2))
+         (s2 (good "BMM_EX bf16/f32" (classic d s1 st (put (qc 'bmm-ex) 'alpha 0.25) 'bf16 'f32)))
+         (px (at (last-args s2 'bmm-ex) 2))
+         (s3 (good "Dgemm" (classic d s2 st (qc 'gemm) 'f64 'f64)))
+         (s4 (good "Dgemm batched" (classic d s3 st (qc 'bmm) 'f64 'f64)))
+         (s5 (good "empty K zeroes output" (classic d s4 st (put (qc 'gemm) 'k 0) 'f32 'f32)))
+         (s6 (good "empty M no-op" (classic d s5 st (put (qc 'gemm) 'm 0) 'f32 'f32)))
+         (done (good "classic shutdown" (fp/shutdown d s6))))
+    (+ (check "TF32 compute 77" (= (get p 'compute) 77))
+       (check "tensor op algorithm" (= (get p 'algo) 99))
+       (check "classic row-major reversed geometry" (and (= (get p 'n) 3) (= (get p 'm) 2) (= (get p 'ldx) 3) (= (get p 'ldy) 2) (= (get p 'tx) 0) (= (get p 'ty) 1)))
+       (check "classic batched element strides" (and (= (get px 'sx) 12) (= (get px 'sy) 8) (= (get px 'sout) 6) (= (get px 'batch) 2)))
+       (check "FP32 split-K reduction mode 16" (mock-mode-seen? (get (bk s2) 'log) 16))
+       (check "half compute uses 32F" (= (get px 'compute) 68))
+       (check "BMM_EX scalar passed unchanged" (f64= (get px 'alpha) 0.25))
+       (check "classic restores pedantic" (= (at (last-args s2 'classic-math) 1) 2))
+       (check "Dgemm ABI selected" (= (count-op s4 'dgemm) 1))
+       (check "Dgemm strided ABI selected" (= (count-op s4 'dbmm) 1))
+       (check "zero K exact write size" (= (at (last-args s5 'mem-zero) 2) 24))
+       (check "no-op performs zero calls" (= (calls s5) (calls s6)))
+       (check "classic shutdown no leaks" (clean done)))))
+
+(def mock-mode-seen? ((rows (list any)) (mode int)) -> bool
+  (and (not (null rows)) (or (and (eq (caar rows) 'classic-math) (= (at (cdar rows) 1) mode))
+                             (mock-mode-seen? (cdr rows) mode))))
+
+;; Exercises repeated creation, execution and destruction without accumulating stream workspaces.
+(def churn ((d Mock) (s cb/CbSession) (fp4 bool) (i int) (n int)) -> int
+  (if (= i 100)
+    (+ n (check "100 stream cycles peak one workspace" (= (get (bk s) 'peak) 1))
+         (check "100 stream cycles final live workspace zero" (= (field-count s 'work) 0))
+         (check "100 stream cycles no ownership" (clean (good "churn shutdown" (fp/shutdown d s)))))
+    (let* ((rs (cb/stream-create d s)) (st (cb/CbResult-value rs))
+           (s1 (good "churn stream" rs))
+           (s2 (good "churn GEMM" (if fp4 (fp-run d s1 st 1) (classic d s1 st (qc 'gemm) 'f32 'f32))))
+           (s3 (good "churn stream destroyed" (cb/stream-destroy d s2 st)))
+           (retry (classic d s3 st (qc 'gemm) 'f32 'f32)))
+      (churn d s3 fp4 (+ i 1) (+ n (check "churn one live then zero" (and (= (field-count s2 'work) 1) (= (field-count s3 'work) 0)))
+         (check "stale stream no driver calls" (and (code retry 'ERR_INVALID_ARG) (= (calls (cb/CbResult-session retry)) (calls s3)))))))))
+
+;; Two legitimate sessions can have identical raw driver handles but cannot share stream references.
+(def test-ownership () -> int
+  (let* ((d (driver)) (x (cb/open-session (cb/session-ids) 4611686018427388160 (mock-state) (map)))
+         (y (cb/open-session (car x) 4611686018427388160 (mock-state) (map)))
+         (a (cb/stream-create d (cdr x))) (b (cb/stream-create d (cdr y)))
+         (s1 (good "first session stream" a)) (s2 (good "second session stream" b))
+         (cross (classic d s2 (cb/CbResult-value a) (qc 'gemm) 'f32 'f32))
+         (bad (cb/stream-create d (cdr (cb/open-session (car y) 0 (mock-state) (map)))))
+         (z (cb/stream-create d (sess (map) (list (fault 'stream-create 1 'cuda 0))))))
+    (+ (check "monotonic session IDs" (= (+ 1 (cb/CbSession-id s1)) (cb/CbSession-id s2)))
+       (check "raw handle collision setup" (= (cb/CudaStream-raw (cb/CbResult-value a)) (cb/CudaStream-raw (cb/CbResult-value b))))
+       (check "foreign stream rejected despite raw collision" (and (code cross 'ERR_INVALID_ARG) (= (calls (cb/CbResult-session cross)) (calls s2))))
+       (check "zero context refused before driver" (and (code bad 'ERR_INVALID_ARG) (= (calls (cb/CbResult-session bad)) 0)))
+       (check "zero stream creation result refused" (and (code z 'ERR_CUDA) (= (field-count (cb/CbResult-session z) 'streams) 0)))
+       (check "ownership sessions clean" (and (clean (good "shutdown first" (fp/shutdown d s1)))
+                                              (clean (good "shutdown second" (fp/shutdown d s2))))))))
+
+;; Teardown and stream destroy must synchronize the other stream even when it owns no classic handle.
+(def test-drain () -> int
+  (let* ((d (driver)) (ar (cb/stream-create d (sess (map) nil))) (a (cb/CbResult-value ar))
+         (br (cb/stream-create d (good "stream A" ar))) (b (cb/CbResult-value br))
+         (s0 (good "stream B" br)) (s1 (good "enqueue A" (classic d s0 a (qc 'gemm) 'f32 'f32)))
+         (s2 (good "enqueue B" (fp-run d s1 b 1))) (s3 (good "destroy A" (cb/stream-destroy d s2 a)))
+         (s4 (good "enqueue B again" (fp-run d s3 b 1))) (s5 (good "drained teardown" (fp/shutdown d s4))))
+    (+ (check "destroy drained both streams" (= (count-op s3 'stream-sync) 2))
+       (check "stream B pool remains after destroying A" (= (field-count s3 'work) 1))
+       (check "teardown drains remaining stream" (= (count-op s5 'stream-sync) 3))
+       (check "two-stream teardown clean" (clean s5)))))
+
+;; The ordinary dispatcher falls back only when optional kernels explicitly decline.
+(def test-routing () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map 'optional-cuda-routes t) nil))) (st (cb/CbResult-value sr))
+         (s0 (good "route stream" sr)) (q (put (qc 'gemm) 'ta nil))
+         (r (fp/gemm-dispatch d s0 st q (v4 s0 1 'f32) (v4 s0 2 'f32) nil nil nil (v4 s0 5 'f32)))
+         (s1 (good "route classic fallback" r)) (s2 (good "route close" (fp/shutdown d s1))))
+    (+ (check "skinny then Lt then classic route" (equal (fp/gemm-route 'cuda nil 'gemm 'f32 2 nil t nil) '(skinny lt classic)))
+       (check "classic fallback actually executed" (and (= (count-op s1 'skinny) 1) (= (count-op s1 'lt) 1) (= (count-op s1 'sgemm) 1)))
+       (check "packed CPU route" (equal (fp/gemm-route 'cpu nil 'gemm 'f32 3 nil t 'f32) '(cpu-packed cpu-reference)))
+       (check "small CPU NT fallback" (equal (fp/gemm-route 'cpu nil 'gemm 'f32 3 nil t nil) '(cpu-reference)))
+       (check "FP4 routing never falls into classic" (equal (fp/gemm-route 'cuda 'nvfp4 'gemm 'f32 3 nil t nil) '(fp4)))
+       (check "routes teardown clean" (clean s2)))))
+
+;; Injects every resource-retirement tag, then retries the same ownership record.
+(def test-drop-fault ((op sym) (nth int)) -> int
+  (let* ((d (driver)) (rs (cb/stream-create d (sess (map) (list (fault op nth 'cublas 13)))))
+         (st (cb/CbResult-value rs)) (s0 (good "retirement stream" rs))
+         (s1 (good "retirement classic setup" (classic d s0 st (qc 'gemm) 'f32 'f32)))
+         (s2 (good "retirement FP4 setup" (fp-run d s1 st 1)))
+         (r (fp/shutdown d s2)) (s3 (cb/CbResult-session r))
+         (done (good "retirement retry" (fp/shutdown d s3))))
+    (+ (check (cat "retirement failure at " (str op))
+         (and (code r 'ERR_CUDA) (= (cb/CbResult-status r) 13) (eq (cb/CbResult-site r) op)))
+       (check "retirement retry clean" (clean done)))))
+
+(def test-drop-faults ((cases (list any)) (n int)) -> int
+  (if (null cases) n
+    (test-drop-faults (cdr cases) (+ n (test-drop-fault (caar cases) (cdar cases))))))
+
+;; Classic setup and dispatch errors keep recoverable ownership for teardown.
+(def test-classic-fault ((op sym) (nth int) (kind sym) (dt sym)) -> int
+  (let* ((d (driver)) (rs (cb/stream-create d (sess (map) (list (fault op nth 'cublas 13)))))
+         (st (cb/CbResult-value rs)) (s0 (good "classic fault stream" rs))
+         (r (classic d s0 st (if (eq op 'mem-zero) (put (qc kind) 'k 0) (qc kind)) dt dt))
+         (s1 (cb/CbResult-session r)) (done (fp/shutdown d s1)))
+    (+ (check (cat "classic failure at " (str op) "/" (str nth))
+         (and (code r 'ERR_CUDA) (= (cb/CbResult-status r) 13) (eq (cb/CbResult-site r) op)))
+       (check "classic restore error quarantines" (if (and (eq op 'classic-math) (= nth 3))
+         (and (code done 'ERR_POISONED) (= (calls s1) (calls (cb/CbResult-session done))))
+         (and (cb/ok? done) (clean (cb/CbResult-session done))))))))
+
+(def test-classic-faults ((cases (list any)) (n int)) -> int
+  (if (null cases) n
+    (let ((x (car cases)))
+      (test-classic-faults (cdr cases) (+ n (test-classic-fault (at x 0) (at x 1) (at x 2) (at x 3)))))))
+
+;; Compare capture and eager classic buffers, including restoration after a failed launch.
+(def test-classic-graph () -> int
+  (let* ((d (driver)) (rs (cb/stream-create d (sess (map) (list (fault 'sgemm 1 'cublas 13)))))
+         (st (cb/CbResult-value rs)) (s0 (good "classic graph stream" rs))
+         (s1 (good "classic graph warmup" (cb/classic-prepare d s0 st t)))
+         (row (cb/stream-record s1 st)) (eager (cb/workspace row 'classic-ws)) (graph (cb/workspace row 'classic-graph))
+         (s2 (good "classic capture begin" (cb/capture-begin d s1 st)))
+         (r (classic d s2 st (qc 'gemm) 'f32 'f32)) (s3 (cb/CbResult-session r))
+         (s4 (good "classic capture end" (cb/capture-end d s3 st)))
+         (s5 (good "classic graph release" (cb/capture-release d s4 st)))
+         (s6 (good "classic graph shutdown" (fp/shutdown d s5))))
+    (+ (check "classic graph buffers distinct" (and (> eager 0) (> graph 0) (not (= eager graph))))
+       (check "classic capture launch error remains visible" (and (code r 'ERR_CUDA) (= (cb/CbResult-status r) 13)))
+       (check "classic capture restores eager after launch error" (= (at (last-args s3 'classic-workspace) 1) eager))
+       (check "classic capture no workspace allocations" (= (count-op s3 'mem-alloc) 2))
+       (check "classic graph shutdown clean" (clean s6)))))
+
+;; Capture failures must retain the state needed to retry, or quarantine on a fatal CUDA result.
+(def test-capture-faults () -> int
+  (let* ((d (driver)) (fs (list (fault 'capture-begin 1 'cuda 704) (fault 'capture-end 1 'cuda 713)
+                                (fault 'capture-release 1 'cuda 704)))
+         (rs (cb/stream-create d (sess (map) fs))) (st (cb/CbResult-value rs)) (s0 (good "capture fault stream" rs))
+         (b (cb/capture-begin d s0 st)) (s1 (cb/CbResult-session b))
+         (s2 (good "capture begin retry" (cb/capture-begin d s1 st)))
+         (e (cb/capture-end d s2 st)) (s3 (cb/CbResult-session e))
+         (s4 (good "capture end retry" (cb/capture-end d s3 st)))
+         (rl (cb/capture-release d s4 st)) (s5 (cb/CbResult-session rl))
+         (s6 (good "capture release retry" (cb/capture-release d s5 st)))
+         (done (good "capture faults shutdown" (fp/shutdown d s6))))
+    (+ (check "capture begin failure not active" (and (code b 'ERR_CUDA) (not (cb/capturing? s1))))
+       (check "capture end failure still active" (and (code e 'ERR_CUDA) (cb/capturing? s3)))
+       (check "capture release failure still pins stream" (and (code rl 'ERR_CUDA) (get (cb/stream-record s5 st) 'pinned)))
+       (check "capture failure retry clean" (clean done)))))
+
+;; Cache eviction retires exactly one shape; a second start with the same key stays bounded.
+(def fill-cache ((d Mock) (s cb/CbSession) (st cb/CudaStream) (n int) (last int)) -> cb/CbSession
+  (if (> n last) s
+    (fill-cache d (good "cache fill GEMM" (fp-run d s st (+ 1 (* n 16)))) st (+ n 1) last)))
+
+(def test-cache-bound () -> int
+  (let* ((d (make-Mock 10 120800 'free-only)) (rs (cb/stream-create d (sess (map) nil)))
+         (st (cb/CbResult-value rs)) (s0 (good "cache bound stream" rs))
+         (s1 (fill-cache d s0 st 1 129))
+         (s2 (good "old entry rebuilt" (fp-run d s1 st 17)))
+         (done (good "cache bound teardown" (fp/shutdown d s2))))
+    (+ (check "descriptor cache bounded to 128" (and (= (field-count s1 'ops) 128) (= (field-count s1 'layouts) 384)))
+       (check "LRU evicts oldest shape" (= (count-op s2 'op-create) 130))
+       (check "LRU teardown clean" (clean done)))))
+
+;; A hit refreshes an entry. A failed eviction drop keeps its object owned for teardown and
+;; forgets only what the driver destroyed.
+(def test-eviction () -> int
+  (let* ((d (make-Mock 10 120800 'free-only)) (rs (cb/stream-create d (sess (map) (list (fault 'op-destroy 1 'cublas 13)))))
+         (st (cb/CbResult-value rs)) (s0 (fill-cache d (good "eviction stream" rs) st 1 128))
+         (s1 (good "refresh oldest" (fp-run d s0 st 17)))
+         (r (fp-run d s1 st 4001)) (s2 (cb/CbResult-session r))
+         (s3 (good "insert after failed eviction" (fp-run d s2 st 4001)))
+         (s4 (good "refreshed entry survived" (fp-run d s3 st 17)))
+         (s5 (good "evicted entry rebuilt" (fp-run d s4 st 33)))
+         (done (good "eviction teardown" (fp/shutdown d s5))))
+    (+ (check "eviction failure reported" (and (code r 'ERR_CUDA) (= (cb/CbResult-status r) 13) (eq (cb/CbResult-site r) 'op-destroy)))
+       (check "eviction drops its other objects" (and (= (field-count s2 'ops) 128) (= (field-count s2 'layouts) 381)))
+       (check "refresh costs no descriptor" (= (count-op s4 'op-create) 129))
+       (check "least recent entry was evicted" (= (count-op s5 'op-create) 130))
+       (check "failed eviction leaves no leak" (clean done)))))
+
+;; Capability checks and successful NULL-return protocol errors never attempt child calls.
+(def test-capability-and-null () -> int
+  (let* ((old (make-Mock 10 120799 'both)) (gpu (make-Mock 9 130000 'both)) (d (driver))
+         (rs (cb/stream-create d (sess (map) nil))) (st (cb/CbResult-value rs)) (s (good "capability stream" rs))
+         (r1 (fp-run old s st 1)) (r2 (fp-run gpu s st 1))
+         (rs0 (cb/stream-create d (sess (map) (list (fault 'op-create 1 'cublas 0))))) (st0 (cb/CbResult-value rs0))
+         (rp (fp-run d (good "null descriptor stream" rs0) st0 1)) (sp (cb/CbResult-session rp))
+         (rsh (cb/stream-create d (sess (map) (list (fault 'classic-create 1 'cublas 0))))) (sth (cb/CbResult-value rsh))
+         (rh (classic d (good "null classic stream" rsh) sth (qc 'gemm) 'f32 'f32)) (sh (cb/CbResult-session rh))
+         (rss (cb/stream-create d (sess (map) (list (fault 'stream-create 1 'cuda 13)))))
+         (rb (cb/stream-create d (sess (map) (list (fault 'bind-context 1 'cuda 13))))))
+    (+ (check "cuBLASLt 12.7 refused" (and (code r1 'ERR_UNSUPPORTED) (= (count-op (cb/CbResult-session r1) 'lt-create) 0)))
+       (check "pre-Blackwell refused" (and (code r2 'ERR_UNSUPPORTED) (= (count-op (cb/CbResult-session r2) 'lt-create) 0)))
+       (check "zero descriptor creation refused" (and (code rp 'ERR_CUDA) (= (count-op sp 'op-set) 0)))
+       (check "zero classic handle creation refused" (and (code rh 'ERR_CUDA) (= (count-op sh 'classic-stream) 0)))
+       (check "failed binding stops before stream creation" (and (code rb 'ERR_CUDA) (= (count-op (cb/CbResult-session rb) 'stream-create) 0)))
+       (check "stream-create error owns no stream" (and (code rss 'ERR_CUDA) (= (field-count (cb/CbResult-session rss) 'streams) 0)))
+       (check "capability and NULL cleanup" (and (clean (good "capability shutdown" (fp/shutdown d s)))
+         (clean (good "NULL descriptor shutdown" (fp/shutdown d sp))) (clean (good "NULL classic shutdown" (fp/shutdown d sh))))))))
+
+;; True when a refusal reached neither the driver nor device memory.
+(def untouched ((r cb/CbResult) (before cb/CbSession)) -> bool
+  (and (= (calls (cb/CbResult-session r)) (calls before)) (equal (writes (cb/CbResult-session r)) (writes before))))
+(def refused ((r cb/CbResult) (before cb/CbSession) (expected sym) (site sym)) -> bool
+  (and (code r expected) (= (cb/CbResult-status r) 0) (eq (cb/CbResult-site r) site) (untouched r before)))
+
+;; MXFP4 scales have C's size: M=129 pads to 256 rows and K=96 to 8 columns, 2,048 bytes for A, and
+;; N=16 pads to 128 rows, 1,024 bytes for B. Half-size block-32 buffers and raw UE8M0 are refused.
+(def test-mxfp4-scales () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) nil))) (st (cb/CbResult-value sr)) (s (good "MX stream" sr))
+         (q (map 'm 129 'n 16 'k 96 'mode 'mxfp4))
+         (run (lambda ((an int) (bn int) (dt sym))
+                (fp/fp4-gemm d s st q (v4 s 1 'fp4) (v4 s 2 'fp4) (view s 3 (slot-base 3) an dt)
+                  (view s 4 (slot-base 4) bn dt) nil (v4 s 5 'f32))))
+         (s1 (good "MX exact scale sizes" (run 2048 1024 'ue4m3))) (done (good "MX shutdown" (fp/shutdown d s1))))
+    (+ (check "MX refuses block-32 scale A" (refused (run 1024 1024 'ue4m3) s 'ERR_INVALID_ARG 'fp4-view))
+       (check "MX refuses one byte short scale A" (refused (run 2047 1024 'ue4m3) s 'ERR_INVALID_ARG 'fp4-view))
+       (check "MX refuses block-32 scale B" (refused (run 2048 512 'ue4m3) s 'ERR_INVALID_ARG 'fp4-view))
+       (check "MX refuses one byte short scale B" (refused (run 2048 1023 'ue4m3) s 'ERR_INVALID_ARG 'fp4-view))
+       (check "MX refuses raw UE8M0 scales" (refused (run 2048 1024 'ue8m0) s 'ERR_INVALID_ARG 'fp4-dtype))
+       (check "MX shutdown clean" (clean done)))))
+
+;; A driver that refuses one scale pointer on the first use of a shape must not poison that shape.
+(def test-scale-retry () -> int
+  (let* ((d (driver)) (bad (slot-base 8))
+         (sr (cb/stream-create d (cdr (cb/open-session (cb/session-ids) 4611686018427388160 (put (mock-state) 'bad-scale bad) (map)))))
+         (st (cb/CbResult-value sr)) (s0 (good "scale retry stream" sr))
+         (run (lambda ((s cb/CbSession) (a int) (b int))
+                (fp/fp4-gemm d s st (q4 1 'nvfp4) (v4 s 1 'fp4) (v4 s 2 'fp4) (v4 s a 'ue4m3) (v4 s b 'ue4m3) nil (v4 s 5 'f32))))
+         (r1 (run s0 3 8)) (r2 (run (cb/CbResult-session r1) 8 4)) (s2 (cb/CbResult-session r2))
+         (s3 (good "valid scales after two bad ones" (run s2 3 4)))
+         (r4 (run s3 3 8)) (s5 (good "valid scales after a warm bad one" (run (cb/CbResult-session r4) 3 4)))
+         (done (good "scale retry shutdown" (fp/shutdown d s5)))
+         (bad? (lambda ((r cb/CbResult)) (and (code r 'ERR_CUDA) (= (cb/CbResult-status r) 7) (eq (cb/CbResult-site r) 'scale-pointer)))))
+    (+ (check "cold bad scale B is an execution error" (bad? r1))
+       (check "cold bad scale A is an execution error" (bad? r2))
+       (check "cold bad scales launch nothing" (and (= (count-op s2 'matmul) 0) (null (writes s2))))
+       (check "cold bad scales leak no descriptor" (and (= (field-count s2 'ops) 0) (= (field-count s2 'layouts) 0)))
+       (check "valid scales rebuild the shape" (and (= (count-op s3 'op-create) 3) (= (count-op s3 'matmul) 1)))
+       (check "warm bad scale is an execution error" (bad? r4))
+       (check "warm retry keeps the descriptor" (and (= (count-op s5 'op-create) 3) (= (count-op s5 'matmul) 2)))
+       (check "scale retry clean" (clean done)))))
+
+;; A cached refusal is ERR_CAPTURE during capture and ERR_UNSUPPORTED before and after it.
+(def test-refusal-capture () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) (list (fault 'op-create 1 'cublas 7)))))
+         (st (cb/CbResult-value sr)) (r0 (fp-run d (good "refusal capture stream" sr) st 1))
+         (s1 (good "refusal capture begin" (cb/capture-begin d (cb/CbResult-session r0) st))) (r1 (fp-run d s1 st 1))
+         (s2 (good "refusal capture end" (cb/capture-end d s1 st))) (s3 (good "refusal capture release" (cb/capture-release d s2 st)))
+         (r3 (fp-run d s3 st 1)) (done (good "refusal capture shutdown" (fp/shutdown d s3))))
+    (+ (check "shape refused before capture" (code r0 'ERR_UNSUPPORTED))
+       (check "cached refusal in capture is ERR_CAPTURE" (refused r1 s1 'ERR_CAPTURE 'fp4-prepare))
+       (check "cached refusal after capture is ERR_UNSUPPORTED" (and (code r3 'ERR_UNSUPPORTED) (= (cb/CbResult-status r3) 7) (untouched r3 s3)))
+       (check "refusal capture clean" (clean done)))))
+
+;; Status 0 with a NULL graph is a failed end, so the capture stays open and pinned.
+(def test-null-graph () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) (list (fault 'capture-end 1 'cuda 0))))) (st (cb/CbResult-value sr))
+         (s1 (good "null graph begin" (cb/capture-begin d (good "null graph stream" sr) st)))
+         (r (cb/capture-end d s1 st)) (s2 (cb/CbResult-session r)) (early (cb/capture-release d s2 st))
+         (ended (cb/capture-end d s2 st)) (s3 (good "null graph second end" ended))
+         (s4 (good "null graph release" (cb/capture-release d s3 st))) (done (good "null graph shutdown" (fp/shutdown d s4))))
+    (+ (check "NULL graph refused" (and (code r 'ERR_CUDA) (= (cb/CbResult-status r) 0) (eq (cb/CbResult-site r) 'capture-end)))
+       (check "NULL graph leaves capture open" (and (cb/capturing? s2) (get (cb/stream-record s2 st) 'pinned)))
+       (check "NULL graph cannot be released" (refused early s2 'ERR_CAPTURE 'capture-release))
+       (check "capture end returns its graph" (cb/address? (cb/CbResult-value ended)))
+       (check "NULL graph clean" (clean done)))))
+
+;; While one stream records, no other stream of the session may launch or fill.
+(def test-other-stream-capture () -> int
+  (let* ((d (driver)) (ar (cb/stream-create d (sess (map) nil))) (a (cb/CbResult-value ar))
+         (br (cb/stream-create d (good "recording stream" ar))) (b (cb/CbResult-value br))
+         (s0 (good "warm idle classic" (cb/classic-prepare d (good "idle stream" br) b t)))
+         (s1 (good "warm idle FP4" (fp-warm d s0 b t))) (s2 (good "other capture begin" (cb/capture-begin d s1 a))))
+    (+ (check "idle stream classic refused" (refused (classic d s2 b (qc 'gemm) 'f32 'f32) s2 'ERR_CAPTURE 'stream))
+       (check "idle stream fill refused" (refused (classic d s2 b (put (qc 'gemm) 'k 0) 'f32 'f32) s2 'ERR_CAPTURE 'stream))
+       (check "idle stream FP4 refused" (refused (fp-run d s2 b 1) s2 'ERR_CAPTURE 'fp4-prepare))
+       (check "capture refuses preparation" (refused (cb/classic-prepare d s2 a t) s2 'ERR_CAPTURE 'classic-prepare)))))
+
+;; Each fp4-cap option value, and the limit that must reach the preference and the allocation.
+(def test-cap ((cap any) (limit int)) -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map 'fp4-cap cap) nil))) (st (cb/CbResult-value sr))
+         (s (good "cap stream" sr)) (s1 (good (cat "cap launch " (str cap)) (fp-run d s st 1))) (work (>= limit 4096))
+         (w (make-Mock 10 120800 'work-only)) (r (fp-run w s st 1)))
+    (+ (check (cat "cap reaches the preference " (str cap)) (= (at (first-args s1 'pref-set) 1) limit))
+       (check (cat "cap selects the algorithm " (str cap)) (eq (at (last-args s1 'matmul) 4) (if work 'work 'free)))
+       (check (cat "cap sizes the pool " (str cap))
+         (if work (= (at (last-args s1 'mem-alloc) 1) limit) (= (count-op s1 'mem-alloc) 0)))
+       (check (cat "cap bounds a shape that needs workspace " (str cap))
+         (if work (cb/ok? r) (and (code r 'ERR_UNSUPPORTED) (eq (cb/CbResult-site r) 'no-heuristic))))
+       (check "cap shutdown clean" (clean (good "cap shutdown" (fp/shutdown d s1)))))))
+
+(def caps-loop ((rows (list any)) (n int)) -> int
+  (if (null rows) n (caps-loop (cdr rows) (+ n (test-cap (caar rows) (cdar rows))))))
+
+;; A stream allocates one FP4 pool, reuses it for every shape, and never grows it.
+(def test-pool () -> int
+  (let* ((d (make-Mock 10 120800 'work-only)) (sr (cb/stream-create d (sess (map) nil))) (st (cb/CbResult-value sr))
+         (s0 (good "pool stream" sr)) (s1 (good "pool first launch" (fp-run d s0 st 1))) (s2 (good "pool second shape" (fp-run d s1 st 17)))
+         (ptr (at (last-args s1 'matmul) 5)) (same (cb/workspace-ensure d s2 st 'fp4-ws 268435456))
+         (done (good "pool shutdown" (fp/shutdown d s2))))
+    (+ (check "pool allocated once" (and (= (count-op s1 'mem-alloc) 1) (= (count-op s2 'mem-alloc) 1)))
+       (check "pool pointer reused" (and (cb/address? ptr) (= (at (last-args s2 'matmul) 5) ptr)))
+       (check "full pool is reused" (and (cb/ok? same) (= (cb/CbResult-value same) ptr) (untouched same s2)))
+       (check "pool never grows" (refused (cb/workspace-ensure d s2 st 'fp4-ws 268435457) s2 'ERR_UNSUPPORTED 'workspace-capacity))
+       (check "empty pool refused" (refused (cb/workspace-ensure d s2 st 'fp4-graph 0) s2 'ERR_INVALID_ARG 'workspace))
+       (check "2^64 pool refused" (refused (cb/workspace-ensure d s2 st 'fp4-graph 18446744073709551616) s2 'ERR_INVALID_ARG 'workspace))
+       (check "pool freed" (clean done)))))
+
+;; With no zero-workspace algorithm, memory exhaustion is the caller's error and can be retried.
+(def test-pool-failure () -> int
+  (let* ((d (make-Mock 10 120800 'work-only)) (sr (cb/stream-create d (sess (map) (list (fault 'mem-alloc 1 'cuda 2)))))
+         (st (cb/CbResult-value sr)) (r (fp-run d (good "exhausted stream" sr) st 1)) (s1 (cb/CbResult-session r))
+         (s2 (good "exhausted retry" (fp-run d s1 st 1))) (done (good "exhausted shutdown" (fp/shutdown d s2))))
+    (+ (check "exhaustion reported" (and (code r 'ERR_CUDA) (= (cb/CbResult-status r) 2) (eq (cb/CbResult-site r) 'mem-alloc)))
+       (check "exhaustion launches nothing" (and (= (count-op s1 'matmul) 0) (null (writes s1)) (= (cb/workspace-bytes (cb/stream-record s1 st) 'fp4-ws) 0)))
+       (check "exhaustion keeps the descriptor" (= (count-op s2 'op-create) 1))
+       (check "exhaustion clean" (clean done)))))
+
+(def skewed ((nth int) (heur sym)) -> (pair Mock cb/CbResult)
+  (let ((d (make-Mock 10 120800 heur)))
+    (cons d (cb/stream-create d (cdr (cb/open-session (cb/session-ids) 4611686018427388160 (put (mock-state) 'skew nth) (map)))))))
+
+;; A misaligned allocation is refused but stays owned, so it is never used and still gets freed.
+(def test-skewed-pool () -> int
+  (let* ((x (skewed 1 'work-only)) (d (car x)) (st (cb/CbResult-value (cdr x))) (r (fp-run d (good "skewed stream" (cdr x)) st 1))
+         (s1 (cb/CbResult-session r)) (again (fp-run d s1 st 1)) (s2 (cb/CbResult-session again)) (done (good "skewed shutdown" (fp/shutdown d s2))))
+    (+ (check "misaligned pool refused" (and (code r 'ERR_CUDA) (= (cb/CbResult-status r) 0) (eq (cb/CbResult-site r) 'mem-alloc)))
+       (check "misaligned pool stays owned" (= (field-count s1 'work) 1))
+       (check "misaligned pool never launches" (and (code again 'ERR_UNSUPPORTED) (= (count-op s2 'matmul) 0) (= (count-op s2 'mem-alloc) 1)))
+       (check "misaligned pool freed" (clean done)))))
+
+;; Capture checks the classic graph pool by usable capacity, not by whether a pointer exists.
+(def test-classic-pool-refusal () -> int
+  (let* ((x (skewed 2 'both)) (d (car x)) (st (cb/CbResult-value (cdr x)))
+         (r (cb/classic-prepare d (good "skewed graph stream" (cdr x)) st t)) (s1 (cb/CbResult-session r))
+         (s2 (good "skewed graph capture" (cb/capture-begin d s1 st)))
+         (off (cb/stream-create d (sess (map 'classic-workspace nil) nil))) (so (good "no classic pool stream" off)))
+    (+ (check "misaligned graph pool refused" (and (code r 'ERR_CUDA) (eq (cb/CbResult-site r) 'mem-alloc) (> (cb/workspace (cb/stream-record s1 st) 'classic-graph) 0)))
+       (check "capture refuses a misaligned graph pool" (refused (classic d s2 st (qc 'gemm) 'f32 'f32) s2 'ERR_CAPTURE 'classic-workspace))
+       (check "graph pool needs workspace support" (code (cb/classic-prepare d so (cb/CbResult-value off) t) 'ERR_UNSUPPORTED)))))
+
+;; A half-finished stream destroy leaves pools without a handle, which capture must not use.
+(def test-detached-pool () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) (list (fault 'mem-free 1 'cuda 1))))) (st (cb/CbResult-value sr))
+         (s1 (good "detached prepare" (cb/classic-prepare d (good "detached stream" sr) st t)))
+         (r (cb/stream-destroy d s1 st)) (s2 (cb/CbResult-session r)) (s3 (good "detached capture" (cb/capture-begin d s2 st))))
+    (+ (check "failed destroy keeps both pools" (and (code r 'ERR_CUDA) (= (field-count s2 'classic) 0) (= (field-count s2 'work) 2)))
+       (check "capture refuses detached pools" (refused (classic d s3 st (qc 'gemm) 'f32 'f32) s3 'ERR_CAPTURE 'classic-workspace))
+       (check "failed destroy retried" (clean (good "detached retry" (fp/shutdown d s2)))))))
+
+;; Outputs that overlap input slot i. Each is 48 bytes: at the base, over the first 4 bytes, and
+;; over the last 4 bytes of the 256 KiB view, far past the bytes that the product reads.
+(def test-overlap ((kind sym) (k int) (alpha f64) (i int)) -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) nil))) (st (cb/CbResult-value sr)) (s (good "overlap stream" sr))
+         (q (put (put (qc kind) 'k k) 'alpha alpha)) (base (slot-base i)) (tag (cat (str kind) " k=" (str k) " slot " (str i)))
+         (run (lambda ((addr int)) (cb/classic-gemm d s st q (v4 s 1 'f32) (v4 s 2 'f32) (view s 9 addr 48 'f32))))
+         (hit (lambda ((addr int)) (let ((r (run addr))) (and (refused r s 'ERR_INVALID_ARG 'classic-view) (null (writes (cb/CbResult-session r)))))))
+         (s1 (good "output just before input" (run (- base 48)))) (s2 (good "output just after input" (run (+ base 262144)))))
+    (+ (check (cat "in-place output refused " tag) (hit base))
+       (check (cat "output over input head refused " tag) (hit (- base 44)))
+       (check (cat "output over input tail refused " tag) (hit (+ base 262140)))
+       (check (cat "touching outputs accepted " tag) (and (= (caar (writes s1)) (- base 48)) (= (caar (writes s2)) (+ base 262144)))))))
+
+(def overlap-kinds ((kinds (list sym)) (n int)) -> int
+  (if (null kinds) n
+    (overlap-kinds (cdr kinds)
+      (+ n (test-overlap (car kinds) 0 1.0 1) (test-overlap (car kinds) 0 1.0 2)
+         (test-overlap (car kinds) 4 1.0 1) (test-overlap (car kinds) 4 1.0 2)))))
+
+;; A zero-alpha fill is also a write. Empty views count as one byte, and A may alias B.
+(def test-overlap-edges () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) nil))) (st (cb/CbResult-value sr)) (s (good "edge stream" sr))
+         (q (put (qc 'gemm) 'k 0)) (out (v4 s 5 'f32))
+         (empty (lambda ((addr int)) (cb/classic-gemm d s st q (view s 1 addr 0 'f32) (v4 s 2 'f32) (view s 5 (slot-base 5) 24 'f32)))))
+    (+ (test-overlap 'bmm-ex 4 0.0 1) (test-overlap 'bmm-ex 4 0.0 2)
+       (check "empty input at the output base refused" (refused (empty (slot-base 5)) s 'ERR_INVALID_ARG 'classic-view))
+       (check "empty input at the last output byte refused" (refused (empty (+ 20 (slot-base 5))) s 'ERR_INVALID_ARG 'classic-view))
+       (check "empty input past the output accepted" (cb/ok? (empty (+ 24 (slot-base 5)))))
+       (check "A may alias B" (cb/ok? (cb/classic-gemm d s st (qc 'gemm) (v4 s 1 'f32) (v4 s 1 'f32) out)))
+       (check "empty product ignores aliasing" (let ((r (cb/classic-gemm d s st (put (qc 'gemm) 'm 0) out (v4 s 2 'f32) out)))
+                                                 (and (cb/ok? r) (untouched r s)))))))
+
+;; M=2, N=3, K=4 with B passed as x and A as y: exact leading dimensions for each transpose pair.
+(def test-layout ((kind sym) (ta bool) (tb bool)) -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) nil))) (st (cb/CbResult-value sr))
+         (s (good "layout launch" (classic d (good "layout stream" sr) st (put (put (qc kind) 'ta ta) 'tb tb) 'f32 'f32)))
+         (op (cond ((eq kind 'gemm) 'sgemm) ((eq kind 'bmm) 'sbmm) (t 'bmm-ex))) (p (at (last-args s op) 2))
+         (tag (cat (str kind) " ta=" (str ta) " tb=" (str tb))))
+    (+ (check (cat "B leading dimension " tag) (and (= (get p 'tx) (if tb 1 0)) (= (get p 'ldx) (if tb 4 3))))
+       (check (cat "A leading dimension " tag) (and (= (get p 'ty) (if ta 1 0)) (= (get p 'ldy) (if ta 2 4))))
+       (check (cat "output leading dimension " tag) (= (get p 'ldout) 3))
+       (check (cat "operand order " tag) (and (= (get p 'x) (slot-base 2)) (= (get p 'y) (slot-base 1)) (= (get p 'out) (slot-base 5))))
+       (check (cat "element strides " tag) (and (= (get p 'sx) 12) (= (get p 'sy) 8) (= (get p 'sout) 6)))
+       (check (cat "output extent " tag) (equal (writes s) (list (cons (slot-base 5) (if (eq kind 'gemm) 24 48))))))))
+
+(def layout-kinds ((kinds (list sym)) (n int)) -> int
+  (if (null kinds) n
+    (layout-kinds (cdr kinds)
+      (+ n (test-layout (car kinds) nil nil) (test-layout (car kinds) nil t)
+         (test-layout (car kinds) t nil) (test-layout (car kinds) t t)))))
+
+;; cuBLAS receives alpha as f32, so a nonzero f64 that rounds to zero must take the fill path.
+(def test-alpha-value ((alpha f64) (zero bool)) -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) nil))) (st (cb/CbResult-value sr))
+         (s (good "alpha launch" (classic d (good "alpha stream" sr) st (put (qc 'bmm-ex) 'alpha alpha) 'f32 'f32))))
+    (+ (check (cat "alpha path " (str alpha)) (and (= (count-op s 'mem-zero) (if zero 1 0)) (= (count-op s 'bmm-ex) (if zero 0 1))))
+       (check (cat "alpha output extent " (str alpha)) (equal (writes s) (list (cons (slot-base 5) 48)))))))
+
+(def test-alpha () -> int
+  (+ (test-alpha-value 0.0 t) (test-alpha-value -0.0 t) (test-alpha-value 1e-46 t) (test-alpha-value -1e-46 t)
+     (test-alpha-value 1e-45 nil) (test-alpha-value -1e-45 nil) (test-alpha-value 0.5 nil)))
+
+;; A missing BMM_EX function is reported for every shape, including empty and K=0 batches.
+(def test-missing-ex ((kind sym) (dt sym) (field sym)) -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map 'bmm-ex nil) nil))) (st (cb/CbResult-value sr)) (s (good "missing ex stream" sr))
+         (r (classic d s st (if (eq field 'none) (qc kind) (put (qc kind) field 0)) dt dt)))
+    (check (cat "missing BMM_EX reported " (str kind) " " (str dt) " empty " (str field)) (refused r s 'ERR_UNSUPPORTED 'classic-ex))))
+
+(def missing-ex-loop ((rows (list any)) (n int)) -> int
+  (if (null rows) n
+    (let ((kind (caar rows)) (dt (cdar rows)))
+      (missing-ex-loop (cdr rows)
+        (+ n (test-missing-ex kind dt 'none) (test-missing-ex kind dt 'k) (test-missing-ex kind dt 'm)
+           (test-missing-ex kind dt 'n) (test-missing-ex kind dt 'batch))))))
+
+;; Full-precision products do not need the EX functions, and a half GEMM needs one only to launch.
+(def test-missing-ex-fallbacks () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map 'bmm-ex nil 'gemm-ex nil 'tf32 t) nil))) (st (cb/CbResult-value sr))
+         (s (good "fallback ex stream" sr)) (ran (lambda ((r cb/CbResult) (op sym)) (and (cb/ok? r) (= (count-op (cb/CbResult-session r) op) 1)))))
+    (+ (check "f32 BMM without EX" (ran (classic d s st (qc 'bmm) 'f32 'f32) 'sbmm))
+       (check "f64 BMM without EX" (ran (classic d s st (qc 'bmm) 'f64 'f64) 'dbmm))
+       (check "f32 GEMM without EX" (ran (classic d s st (qc 'gemm) 'f32 'f32) 'sgemm))
+       (check "half GEMM without EX refused" (refused (classic d s st (qc 'gemm) 'f16 'f16) s 'ERR_UNSUPPORTED 'classic-ex))
+       (check "K=0 half GEMM without EX fills" (ran (classic d s st (put (qc 'gemm) 'k 0) 'f16 'f16) 'mem-zero)))))
+
+;; Runs the same checks as a script and as a standalone native ELF.
+(def main () -> int !io
+  (let ((n (+ (test-geometry) (test-views) (test-fp4) (test-capture) (test-fallback)
+              (test-refusal 'op-create 1 7 t) (test-refusal 'op-create 1 15 t)
+              (test-refusal 'op-set 3 7 t) (test-refusal 'op-set 4 15 t)
+              (test-refusal 'layout-create 2 7 t) (test-refusal 'layout-create 3 15 t)
+              (test-refusal 'op-set 5 7 nil) (test-refusal 'op-set 5 15 nil) (test-refusal 'op-set 6 7 nil)
+              (test-refusal 'matmul 1 7 nil) (test-refusal 'matmul 1 3 nil) (test-refusal 'op-set 7 7 nil)
+              (test-faults '((bind-context . 2) (device-major . 1) (lt-version . 1) (lt-create . 1) (op-create . 1)
+                              (op-set . 1) (op-set . 2) (op-set . 3) (op-set . 4) (op-set . 5) (op-set . 6)
+                              (layout-create . 1) (layout-create . 2) (layout-create . 3)
+                              (pref-create . 1) (pref-set . 1) (heuristic . 1) (pref-destroy . 1)
+                              (pref-create . 2) (pref-set . 2) (heuristic . 2) (pref-destroy . 2)
+                              (mem-alloc . 1) (op-set . 7) (op-set . 8) (matmul . 1)) 0)
+              (test-fatal-codes) (fatal-set (cb/cuda-fatal-codes) 0)
+              (test-fatal 1 nil) (test-fatal 400 nil) (test-fatal 701 nil) (test-fatal 704 nil) (test-fatal 713 nil) (test-double-fault) (test-classic)
+              (churn (driver) (sess (map) nil) nil 0 0) (churn (driver) (sess (map) nil) t 0 0) (test-ownership) (test-drain) (test-routing)
+              (test-drop-faults '((stream-sync . 1) (op-destroy . 1) (layout-destroy . 1) (layout-destroy . 2)
+                                   (layout-destroy . 3) (lt-destroy . 1) (classic-destroy . 1)
+                                   (mem-free . 1) (mem-free . 2) (stream-destroy . 1)) 0)
+              (test-classic-faults '((classic-create 1 gemm f32) (classic-stream 1 gemm f32)
+                (classic-math 1 gemm f32) (classic-workspace 1 gemm f32) (mem-alloc 1 gemm f32)
+                (classic-math 3 gemm f16) (mem-zero 1 gemm f32) (gemm-ex 1 gemm f16)
+                (bmm-ex 1 bmm-ex bf16) (sgemm 1 gemm f32) (sbmm 1 bmm f32)
+                (dgemm 1 gemm f64) (dbmm 1 bmm f64)) 0)
+              (test-classic-graph) (test-capture-faults) (test-cache-bound) (test-eviction) (test-capability-and-null)
+              (test-mxfp4-scales) (test-scale-retry) (test-refusal-capture) (test-null-graph) (test-other-stream-capture)
+              (caps-loop '((0 . 0) (4095 . 4095) (4096 . 4096) (268435455 . 268435455) (268435456 . 268435456)
+                           (268435457 . 268435456) (536870912 . 268435456) (18446744073709551616 . 268435456)
+                           (1267650600228229401496703205376 . 268435456) (-1 . 0) (bad . 0)) 0)
+              (test-pool) (test-pool-failure) (test-skewed-pool) (test-classic-pool-refusal) (test-detached-pool)
+              (overlap-kinds '(gemm bmm bmm-ex) 0) (test-overlap-edges)
+              (layout-kinds '(gemm bmm bmm-ex) 0) (test-alpha) (missing-ex-loop '((bmm . f16) (bmm . bf16) (bmm-ex . f16) (bmm-ex . bf16) (bmm-ex . f32)) 0)
+              (test-missing-ex-fallbacks))))
+    (print (cat "[PASS] CUDA cuBLAS FP4: " (str n) " checks passed"))
+    0))
+
+(main)

@@ -1,0 +1,576 @@
+;;; CUDA 12.8+ Blackwell block-scaled GEMM and unified GEMM routing.
+;;; This module owns Lt descriptors and algorithm selection, not CUDA symbols.
+(module cuda_cublaslt_fp4
+  (import cuda_cublas_classic :as cb)
+  (export LtAlgo make-LtAlgo LtAlgo-blob LtAlgo-bytes LtAlgo-status
+          fp4-scale-layout fp4-scale-offset fp4-plan fp4-prepare fp4-gemm
+          gemm-route gemm-dispatch shutdown
+          install-native-cublas-driver install-native-cublas-externs install-native-cublas-marshal
+          install-native-cublas-calls)
+
+  ;; The algorithm blob is an opaque driver value, never a callback or an owning pointer.
+  (struct LtAlgo (blob any) (bytes int) (status int))
+
+  ;; The block-scaled modes this module accepts.
+  (def- fp4-mode? ((mode any)) -> bool (or (eq mode 'nvfp4) (eq mode 'mxfp4)))
+
+  ;; Both modes take the one scale layout that C sizes and binds in fp4_plan_gemm: a UE4M3 byte per
+  ;; 16 columns, four to a row in 128-row tiles of 512 bytes. MXFP4's native UE8M0 scales, one per
+  ;; 32 columns, must go through FP4_SWIZZLE_SF first, which writes each as two UE4M3 bytes.
+  (def fp4-scale-layout ((mode sym) (rows int) (k int)) -> any
+    (if (and (fp4-mode? mode) (cb/dim? rows) (> rows 0) (cb/dim? k) (>= k 32) (= (mod k 32) 0))
+      (let* ((cols (/ k 16)) (pr (* 128 (/ (+ rows 127) 128))) (pc (* 4 (/ (+ cols 3) 4)))
+             (bytes (cb/checked-bytes pr pc)))
+        (if bytes (map 'block 16 'rows rows 'cols cols 'padded-rows pr 'padded-cols pc 'bytes bytes) nil))
+      nil))
+
+  ;; Locates one logical scale byte. The padding is part of the required view, not addressable here.
+  (def fp4-scale-offset ((mode sym) (rows int) (k int) (row int) (col int)) -> (? int)
+    (let ((g (fp4-scale-layout mode rows k)))
+      (if (and g (>= row 0) (< row rows) (>= col 0) (< col (get g 'cols)))
+        (+ (* 512 (+ (* (/ row 128) (/ (get g 'padded-cols) 4)) (/ col 4)))
+           (* 16 (mod row 32)) (* 4 (mod (/ row 32) 4)) (mod col 4))
+        nil)))
+
+  ;; Verifies scale representation, optional C, finite host scalars and int32 geometry.
+  (def fp4-plan ((s cb/CbSession) (q (map sym any)) (a cb/CudaView) (b cb/CudaView)
+                 (sa cb/CudaView) (sb cb/CudaView) (c (? cb/CudaView)) (out cb/CudaView)) -> cb/CbResult
+    (let* ((mode (get q 'mode)) (m (get q 'm)) (n (get q 'n)) (k (get q 'k))
+           (alpha (map-get-or q 'alpha 1.0)) (beta (map-get-or q 'beta 0.0))
+           (dt (cb/CudaView-dtype out)) (sz (cond ((eq dt 'f32) 4) ((eq dt 'bf16) 2) (t 0))))
+      (cond ((not (and (fp4-mode? mode) (cb/dim? m) (>= m 1) (<= m 2147483632) (cb/dim? n) (>= n 16)
+                       (= (mod n 16) 0) (cb/dim? k) (>= k 32) (= (mod k 32) 0)
+                       (cb/f32-scalar? alpha) (cb/f32-scalar? beta)))
+             (cb/fail s 'ERR_INVALID_ARG 0 'fp4-shape))
+            ((or (not (eq (cb/CudaView-dtype a) 'fp4)) (not (eq (cb/CudaView-dtype b) 'fp4))
+                 (not (eq (cb/CudaView-dtype sa) 'ue4m3)) (not (eq (cb/CudaView-dtype sb) 'ue4m3))
+                 (= sz 0) (and c (not (eq (cb/CudaView-dtype c) dt))))
+             (cb/fail s 'ERR_INVALID_ARG 0 'fp4-dtype))
+            ((and (null c) (not (f64= beta 0.0))) (cb/fail s 'ERR_INVALID_ARG 0 'fp4-beta))
+            (t (fp4-geometry s a b sa sb c out mode (* 16 (/ (+ m 15) 16)) n k sz alpha beta)))))
+
+  ;; Checks full view intervals after proving the kernel's required extent fits each view.
+  ;; Exact in-place C=D is legal; partial C/D alias is not. Scale mode is always 1 (VEC16_UE4M3),
+  ;; as in C, so NVFP4 and MXFP4 calls of one shape share a cache key.
+  (def- fp4-geometry ((s cb/CbSession) (a cb/CudaView) (b cb/CudaView) (sa cb/CudaView) (sb cb/CudaView)
+                      (c (? cb/CudaView)) (out cb/CudaView) (mode sym) (m int) (n int) (k int)
+                      (sz int) (alpha f64) (beta f64)) -> cb/CbResult
+    (let* ((an (cb/checked-bytes m (/ k 2))) (bn (cb/checked-bytes n (/ k 2)))
+           (dn (cb/checked-bytes (* m n) sz))
+           (san (get (fp4-scale-layout mode m k) 'bytes)) (sbn (get (fp4-scale-layout mode n k) 'bytes))
+           (ap (if an (cb/view-address s a an 16) nil)) (bp (if bn (cb/view-address s b bn 16) nil))
+           (sap (if san (cb/view-address s sa san 16) nil)) (sbp (if sbn (cb/view-address s sb sbn 16) nil))
+           (dp (if dn (cb/view-address s out dn 16) nil)) (cp (if (and c dn) (cb/view-address s c dn 16) dp))
+           (len-d (cb/CudaView-length out)))
+      (if (or (null ap) (null bp) (null sap) (null sbp) (null dp) (null cp)
+              (cb/overlap? dp len-d ap (cb/CudaView-length a)) (cb/overlap? dp len-d bp (cb/CudaView-length b))
+              (cb/overlap? dp len-d sap (cb/CudaView-length sa)) (cb/overlap? dp len-d sbp (cb/CudaView-length sb))
+              (and c (not (= cp dp)) (cb/overlap? dp len-d cp (cb/CudaView-length c))))
+        (cb/fail s 'ERR_INVALID_ARG 0 'fp4-view)
+        (let ((dt (if (= sz 4) 0 14)))
+          (cb/ok s (map 'key (list m n k dt (not (f64= beta 0.0)))
+                        'm m 'n n 'k k 'out-dt dt 'scale-mode 1
+                        'x bp 'y ap 'sx sbp 'sy sap 'c cp 'out dp
+                        'alpha (f32-bits->f64 (f64->f32-bits alpha))
+                        'beta (f32-bits->f64 (f64->f32-bits beta))))))))
+
+  ;; Clamps the session's FP4 workspace limit to C's RT_FP4_LT_WORKSPACE_BYTES, 256 MiB. A limit
+  ;; that is negative or not an integer allows no workspace.
+  (def- ws-cap ((s cb/CbSession)) -> int
+    (let ((n (cb/option s 'fp4-cap 268435456)))
+      (cond ((not (and (integerp n) (>= n 0))) 0) ((> n 268435456) 268435456) (t n))))
+
+  ;; Opens an Lt handle only after querying the Blackwell and Lt version gates.
+  (def- (lt-ready d !e :where (cb/CublasFp4Driver d !e)) ((d d) (s cb/CbSession)) -> cb/CbResult !e
+    (let ((h (map-get-or (cb/CbSession-data s) 'lt 0)))
+      (if (> h 0) (cb/ok s h)
+        (let* ((major (cb/invoke d s 'device-major (vec)))
+               (version (if (cb/ok? major) (cb/invoke d (cb/CbResult-session major) 'lt-version (vec)) major)))
+          (cond ((not (cb/ok? version)) version)
+                ((not (and (integerp (cb/CbResult-value major)) (>= (cb/CbResult-value major) 10)
+                           (integerp (cb/CbResult-value version)) (>= (cb/CbResult-value version) 120800)))
+                 (cb/fail (cb/CbResult-session version) 'ERR_UNSUPPORTED 0 'fp4-capability))
+                (t (let ((r (cb/acquire d (cb/CbResult-session version) 'lt-create (vec))))
+                     (if (cb/ok? r)
+                       (cb/ok (cb/session-put (cb/CbResult-session r) 'lt (cb/CbResult-value r)) (cb/CbResult-value r)) r))))))))
+
+  ;; The cache is most-recent-first and bounded, including negative descriptor entries.
+  (def- cache-put ((s cb/CbSession) (key any) (entry any)) -> cb/CbSession
+    (cb/session-put s 'fp4-cache (cons (cons key entry) (cache-omit (get (cb/CbSession-data s) 'fp4-cache) key))))
+
+  ;; Removes one shape without depending on structural keys in a hash map.
+  (def- cache-omit ((rows (list any)) (key any)) -> (list any)
+    (cond ((null rows) nil) ((equal (caar rows) key) (cdr rows))
+          (t (cons (car rows) (cache-omit (cdr rows) key)))))
+
+  ;; A descriptor is owned as soon as creation returns a nonzero pointer.
+  (def- (desc-create d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (op sym) (destroy sym) (args (vec any))) -> cb/CbResult !e
+    (let ((r (cb/acquire d s op args)))
+      (if (not (cb/ok? r)) r
+        (let* ((s1 (cb/CbResult-session r)) (h (cb/CbResult-value r)))
+          (cb/ok (cb/session-put s1 'fp4-owned (cons (cons destroy h) (get (cb/CbSession-data s1) 'fp4-owned))) h)))))
+
+  ;; Removes destroyed objects in one pass that ends at the last one. Both lists are in ownership
+  ;; order, newest first: every caller drops a subsequence of the owned list.
+  (def- without-descs ((ls (list any)) (gone (list any))) -> (list any)
+    (cond ((or (null gone) (null ls)) ls)
+          ((equal (car ls) (car gone)) (without-descs (cdr ls) (cdr gone)))
+          (t (cons (car ls) (without-descs (cdr ls) gone)))))
+
+  ;; Nonfatal failures do not suppress other independent descriptor drops; fatal ones stop all calls.
+  ;; An object whose destruction failed stays owned, so a later teardown retries it.
+  (def- (drop-descs d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (first cb/CbResult) (objects (list any))) -> cb/CbResult !e
+    (drop-each d first objects nil))
+
+  ;; Collects the destroyed objects, then forgets them together.
+  (def- (drop-each d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (first cb/CbResult) (objects (list any)) (gone (list any))) -> cb/CbResult !e
+    (let ((s (cb/CbResult-session first)))
+      (cond ((not (or (null objects) (cb/blocked s)))
+             (let ((r (cb/release-handle d s (caar objects) (cdar objects))))
+               (drop-each d (cb/carry first r) (cdr objects) (if (cb/ok? r) (cons (car objects) gone) gone))))
+            ((null gone) first)
+            (t (let ((owned (without-descs (get (cb/CbSession-data s) 'fp4-owned) (reverse gone))))
+                 (cb/carry first (cb/ok (cb/session-put s 'fp4-owned owned) nil)))))))
+
+  ;; Splits a most-recent-first cache into its first n rows and the row after them, if any.
+  (def- cache-split ((rows (list any)) (n int)) -> (pair (list any) any)
+    (cond ((null rows) (cons nil nil))
+          ((= n 0) (cons nil (car rows)))
+          (t (let ((r (cache-split (cdr rows) (- n 1)))) (cons (cons (car rows) (car r)) (cdr r))))))
+
+  ;; Leaves room for one entry in a 128-entry cache by evicting the least recently used one.
+  ;; Eviction is never performed while a stream is capturing.
+  (def- (make-room d !e :where (cb/CublasFp4Driver d !e)) ((d d) (s cb/CbSession)) -> cb/CbResult !e
+    (let* ((cut (cache-split (get (cb/CbSession-data s) 'fp4-cache) 127)) (oldest (cdr cut)))
+      (if (null oldest) (cb/ok s nil)
+        (drop-descs d (cb/ok (cb/session-put s 'fp4-cache (car cut)) nil) (get (cdr oldest) 'objects)))))
+
+  ;; Descriptor-build 7 and 15 are permanent shape refusals, not execution errors. The shape alone
+  ;; decides these sites. A scale-pointer failure depends on the caller's buffers, so it is retryable.
+  (def- descriptor-refused? ((r cb/CbResult)) -> bool
+    (and (member (cb/CbResult-site r) '(op-create op-set layout-create))
+         (or (= (cb/CbResult-status r) 7) (= (cb/CbResult-status r) 15))
+         (not (cb/blocked (cb/CbResult-session r)))))
+
+  ;; Only objects pushed by the failed build are retired here; cached entries remain intact.
+  (def- added-descs ((new (list any)) (old (list any))) -> (list any)
+    (if (or (null new) (eq new old)) nil
+      (cons (car new) (added-descs (cdr new) old))))
+
+  ;; Sets one descriptor attribute at a time, preserving the first error and its site.
+  (def- (set-attrs d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (op int) (attrs (list any))) -> cb/CbResult !e
+    (if (null attrs) (cb/ok s nil)
+      (let* ((item (car attrs)) (r (cb/invoke d s 'op-set (vec op (at item 0) (at item 1) (at item 2)))))
+        (if (cb/ok? r) (set-attrs d (cb/CbResult-session r) op (cdr attrs)) r))))
+
+  ;; Binds this call's scales, B then A like the operands. Failures get their own site because
+  ;; descriptor-refused? must not cache them.
+  (def- (bind-scales d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (op int) (p (map sym any))) -> cb/CbResult !e
+    (let ((r (set-attrs d s op (list (vec 17 8 (get p 'sx)) (vec 18 8 (get p 'sy))))))
+      (if (cb/ok? r) r
+        (cb/fail (cb/CbResult-session r) (cb/CbResult-code r) (cb/CbResult-status r) 'scale-pointer))))
+
+  ;; Swaps the original A/B to give the column-major API the equivalent B^T,A operands.
+  (def- (build-descs d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (p (map sym any))) -> cb/CbResult !e
+    (let* ((r (desc-create d s 'op-create 'op-destroy (vec 68 0)))
+           (op (cb/CbResult-value r)) (sm (get p 'scale-mode))
+           (modes (if (cb/ok? r) (set-attrs d (cb/CbResult-session r) op
+                                   (list (vec 3 4 1) (vec 4 4 0) (vec 31 4 sm) (vec 32 4 sm))) r))
+           (attrs (if (cb/ok? modes) (bind-scales d (cb/CbResult-session modes) op p) modes))
+           (m (get p 'm)) (n (get p 'n)) (k (get p 'k))
+           (x (if (cb/ok? attrs) (desc-create d (cb/CbResult-session attrs) 'layout-create 'layout-destroy (vec 33 k n k)) attrs))
+           (y (if (cb/ok? x) (desc-create d (cb/CbResult-session x) 'layout-create 'layout-destroy (vec 33 k m k)) x))
+           (out (if (cb/ok? y) (desc-create d (cb/CbResult-session y) 'layout-create 'layout-destroy
+                                (vec (get p 'out-dt) n m n)) y)))
+      (if (not (cb/ok? out)) out
+        (cb/ok (cb/CbResult-session out) (vec op (cb/CbResult-value x) (cb/CbResult-value y) (cb/CbResult-value out))))))
+
+  ;; Finds the first successful candidate within the preference; cap 0 selects no-workspace only.
+  (def- pick-algo ((candidates (list LtAlgo)) (cap int) (remaining int)) -> (? LtAlgo)
+    (if (or (null candidates) (= remaining 0)) nil
+      (let ((h (car candidates)))
+        (if (and (= (LtAlgo-status h) 0) (not (null (LtAlgo-blob h)))
+                 (>= (LtAlgo-bytes h) 0) (<= (LtAlgo-bytes h) cap)) h
+          (pick-algo (cdr candidates) cap (- remaining 1))))))
+
+  ;; Captures a preference lifetime even if the query or its cleanup fails.
+  (def- (ask-heuristic d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (h int) (ds (vec any)) (cap int) (count int)) -> cb/CbResult !e
+    (let* ((pref (desc-create d s 'pref-create 'pref-destroy (vec))) (id (cb/CbResult-value pref)))
+      (if (not (cb/ok? pref)) pref
+        (let* ((pr (cb/invoke d (cb/CbResult-session pref) 'pref-set (vec id cap)))
+               (r (if (cb/ok? pr) (cb/invoke d (cb/CbResult-session pr) 'heuristic (vec h ds id count)) pr))
+               (done (drop-descs d r (list (cons 'pref-destroy id)))))
+          (if (cb/ok? done) (cb/ok (cb/CbResult-session done) (cb/CbResult-value r)) done)))))
+
+  ;; Choose a preferred algorithm and remember a zero-workspace alternative for capture and OOM.
+  (def- (build-entry d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (h int) (p (map sym any))) -> cb/CbResult !e
+    (let* ((build (build-descs d s p)) (ds (cb/CbResult-value build)))
+      (if (not (cb/ok? build)) build
+        (let* ((cap (ws-cap s)) (r (ask-heuristic d (cb/CbResult-session build) h ds cap 64)))
+          (if (not (cb/ok? r)) r
+            (let* ((list1 (cb/CbResult-value r)) (best (pick-algo list1 cap 64)) (free (pick-algo list1 0 64))
+                   (r0 (if (or free (= cap 0)) (cb/ok (cb/CbResult-session r) nil)
+                         (ask-heuristic d (cb/CbResult-session r) h ds 0 1)))
+                   (nw (if (cb/ok? r0) (or free (pick-algo (cb/CbResult-value r0) 0 1)) nil)))
+              (cond ((not (cb/ok? r0)) r0)
+                    ((not (or best nw)) (cb/fail (cb/CbResult-session r0) 'ERR_UNSUPPORTED 0 'no-heuristic))
+                    (t (cb/ok (cb/CbResult-session r0) (map 'ds ds 'best (or best nw) 'no-ws nw))))))))))
+
+  ;; Builds one cache entry transactionally. A failed destruction never gets hidden by a refusal.
+  (def- (prepare-entry d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (p (map sym any))) -> cb/CbResult !e
+    (let* ((ready (lt-ready d s))
+           (room (if (cb/ok? ready) (make-room d (cb/CbResult-session ready)) ready))
+           (start (cb/CbResult-session room)) (key (get p 'key))
+           (old (get (cb/CbSession-data start) 'fp4-owned)))
+      (if (not (cb/ok? room)) room
+        (let* ((r (build-entry d start (cb/CbResult-value ready) p))
+               (s1 (cb/CbResult-session r)) (owned (added-descs (get (cb/CbSession-data s1) 'fp4-owned) old)))
+          (if (cb/ok? r)
+            (let ((entry (put (cb/CbResult-value r) 'objects owned))) (cb/ok (cache-put s1 key entry) entry))
+            (let* ((cleanup (drop-descs d (cb/ok s1 nil) owned)) (s2 (cb/CbResult-session cleanup)))
+              (if (and (cb/ok? cleanup) (or (descriptor-refused? r) (eq (cb/CbResult-site r) 'no-heuristic)))
+                (cb/fail (cache-put s2 key (map 'refusal (cons (cb/CbResult-status r) (cb/CbResult-site r))))
+                         'ERR_UNSUPPORTED (cb/CbResult-status r) (cb/CbResult-site r))
+                (cb/carry r cleanup))))))))
+
+  ;; Returns a cached shape by value. Cache hits do not retain caller scale pointers.
+  (def- find-entry ((s cb/CbSession) (p (map sym any))) -> any
+    (cdr (assoc (get p 'key) (get (cb/CbSession-data s) 'fp4-cache))))
+
+  ;; Captures only from a prebuilt descriptor and a bounded pool or a no-workspace algorithm.
+  (def- select-algo ((s cb/CbSession) (row any) (entry any)) -> (? LtAlgo)
+    (let* ((best (get entry 'best)) (n (LtAlgo-bytes best)))
+      (if (or (not (get row 'capture)) (= n 0) (>= (cb/workspace-bytes row 'fp4-graph) n))
+        best (get entry 'no-ws))))
+
+  ;; Entry preflight does not invoke even context binding when capture will refuse. Like C, a
+  ;; cached refusal reads as ERR_CAPTURE while capturing and as ERR_UNSUPPORTED otherwise.
+  (def- (fp4-run d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (stream cb/CudaStream) (p (map sym any)) (prepare bool) (graph bool)) -> cb/CbResult !e
+    (let* ((row (cb/stream-record s stream)) (entry (find-entry s p)) (refusal (if entry (get entry 'refusal) nil)))
+      (cond ((and (cb/capturing? s)
+                  (or prepare (not (get row 'capture)) (null entry) refusal (null (select-algo s row entry))))
+             (cb/fail s 'ERR_CAPTURE 0 'fp4-prepare))
+            (refusal (cb/fail s 'ERR_UNSUPPORTED (car refusal) (cdr refusal)))
+            (t (let* ((ctx (cb/bind-context d s))
+                      (r (cond ((not (cb/ok? ctx)) ctx)
+                               (entry (cb/ok (cache-put (cb/CbResult-session ctx) (get p 'key) entry) entry))
+                               (t (prepare-entry d (cb/CbResult-session ctx) p)))))
+                 (if (not (cb/ok? r)) r
+                   (fp4-dispatch d (cb/CbResult-session r) stream row p (cb/CbResult-value r) prepare graph)))))))
+
+  ;; Cold preparation reserves a private graph pool only when requested and actually needed.
+  (def- (fp4-dispatch d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (stream cb/CudaStream) (row any) (p (map sym any)) (entry any)
+     (prepare bool) (graph bool)) -> cb/CbResult !e
+    (let ((h (select-algo s row entry)))
+      (if (null h) (cb/fail s 'ERR_CAPTURE 0 'fp4-workspace)
+        (fp4-with-pool d s stream row p entry h prepare graph))))
+
+  ;; Workspace allocation is unreachable after a negative capture preflight.
+  (def- (fp4-with-pool d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (stream cb/CudaStream) (row any) (p (map sym any)) (entry any)
+     (h LtAlgo) (prepare bool) (graph bool)) -> cb/CbResult !e
+    (let* ((n (LtAlgo-bytes h)) (capt (get row 'capture))
+           (kind (if (or capt graph) 'fp4-graph 'fp4-ws))
+           (w (cond ((or (= n 0) (and prepare (not graph))) (cb/ok s 0))
+                    (capt (cb/ok s (cb/workspace row kind)))
+                    (t (cb/workspace-ensure d s stream kind (ws-cap s)))))
+           (nw (get entry 'no-ws)) (s1 (cb/CbResult-session w)))
+      (cond ((cb/ok? w)
+             (if prepare (cb/ok s1 nil) (fp4-launch d s1 stream p entry h (cb/CbResult-value w))))
+            ((and nw (= (cb/CbResult-status w) 2) (eq (cb/CbResult-site w) 'mem-alloc) (not (cb/blocked s1)))
+             (if prepare (cb/ok s1 nil) (fp4-launch d s1 stream p entry nw 0)))
+            (t w))))
+
+  ;; Rebinds both scale pointers on every launch. Matmul error status 7 is not a cache refusal.
+  (def- (fp4-launch d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (stream cb/CudaStream) (p (map sym any)) (entry any) (h LtAlgo) (ptr int)) -> cb/CbResult !e
+    (let* ((ds (get entry 'ds)) (handle (get (cb/CbSession-data s) 'lt)) (n (LtAlgo-bytes h)))
+      (if (or (not (cb/address? handle)) (and (> n 0) (not (cb/range? ptr n))))
+        (cb/fail s 'ERR_CUDA 0 'fp4-workspace)
+        (let ((r (bind-scales d s (at ds 0) p)))
+          (if (cb/ok? r)
+            (cb/invoke d (cb/CbResult-session r) 'matmul
+              (vec handle (cb/CudaStream-raw stream) ds p (LtAlgo-blob h) ptr n)) r)))))
+
+  ;; Public common entry: poison and stream ownership precede all request validation.
+  (def- (fp4-entry d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (stream cb/CudaStream) (q (map sym any)) (a cb/CudaView) (b cb/CudaView)
+     (sa cb/CudaView) (sb cb/CudaView) (c (? cb/CudaView)) (out cb/CudaView) (prepare bool) (graph bool)) -> cb/CbResult !e
+    (let ((blocked (cb/blocked s)))
+      (cond (blocked blocked)
+            ((null (cb/stream-record s stream)) (cb/fail s 'ERR_INVALID_ARG 0 'stream))
+            (t (let ((r (fp4-plan s q a b sa sb c out)))
+                 (if (cb/ok? r) (fp4-run d s stream (cb/CbResult-value r) prepare graph) r))))))
+
+  ;; Warms exactly the shape and scale mode used by execution, without launching GEMM.
+  (def (fp4-prepare d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (stream cb/CudaStream) (q (map sym any)) (a cb/CudaView) (b cb/CudaView)
+     (sa cb/CudaView) (sb cb/CudaView) (c (? cb/CudaView)) (out cb/CudaView) (graph bool)) -> cb/CbResult !e
+    (fp4-entry d s stream q a b sa sb c out t graph))
+
+  ;; Executes an explicit block-scaled GEMM; packed operands never fall through to classic.
+  (def (fp4-gemm d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (stream cb/CudaStream) (q (map sym any)) (a cb/CudaView) (b cb/CudaView)
+     (sa cb/CudaView) (sb cb/CudaView) (c (? cb/CudaView)) (out cb/CudaView)) -> cb/CbResult !e
+    (fp4-entry d s stream q a b sa sb c out nil nil))
+
+  ;; Unified policy keeps CPU resident-pack and tiled choices distinct from CUDA routes.
+  ;; CPU and non-FP4 Lt kernels remain external to this module.
+  (def gemm-route ((device sym) (mode any) (kind sym) (dt sym) (m int) (ta bool) (tb bool) (pack any)) -> (list sym)
+    (cond ((or (eq mode 'nvfp4) (eq mode 'mxfp4)) (if (eq device 'cuda) '(fp4) nil))
+          ((not (null mode)) nil)
+          ((eq device 'cuda)
+           (cond ((not (eq kind 'gemm)) '(classic))
+                 ((and (eq dt 'f32) (not ta) (<= m 64)) '(skinny lt classic))
+                 ((or (eq dt 'f32) (eq dt 'f16) (eq dt 'bf16)) '(lt classic))
+                 (t '(classic))))
+          ((eq device 'cpu)
+           (cond ((or (not (eq dt 'f32)) (eq kind 'bmm-ex)) '(cpu-reference))
+                 ((and (eq kind 'gemm) (not ta) tb (or (eq pack 'bf16) (and (eq pack 'f32) (not (= m 1)))))
+                  (if (and (>= m 2) (<= m 8)) '(cpu-packed cpu-reference) '(cpu-packed cpu-tiled cpu-reference)))
+                 ((and (eq kind 'gemm) (not ta) tb (>= m 2) (<= m 8)) '(cpu-reference))
+                 (t '(cpu-tiled cpu-reference))))
+          (t nil)))
+
+  ;; Device dispatch validates the classic plan before trying any optional CUDA route.
+  ;; A driver can decline an optional route by returning success with the symbol 'refused.
+  (def (gemm-dispatch d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (stream cb/CudaStream) (q (map sym any)) (a cb/CudaView) (b cb/CudaView)
+     (sa (? cb/CudaView)) (sb (? cb/CudaView)) (c (? cb/CudaView)) (out cb/CudaView)) -> cb/CbResult !e
+    (let ((blocked (cb/blocked s)))
+      (cond (blocked blocked)
+            ((null (cb/stream-record s stream)) (cb/fail s 'ERR_INVALID_ARG 0 'stream))
+            ((get q 'mode)
+             (if (and sa sb) (fp4-gemm d s stream q a b sa sb c out)
+               (cb/fail s 'ERR_INVALID_ARG 0 'fp4-scale)))
+            (t (let* ((r (cb/classic-plan s q a b out)) (p (cb/CbResult-value r)))
+                 (if (or (not (cb/ok? r)) (member (get p 'tag) '(noop zero)) (cb/capturing? s)
+                         (not (cb/option s 'optional-cuda-routes nil)))
+                   (cb/classic-gemm d s stream q a b out)
+                   (let* ((routes (gemm-route 'cuda nil (get p 'kind) (get p 'dt) (get p 'm) (get q 'ta) (get q 'tb) nil))
+                          (routes (if (and (eq (car routes) 'skinny) (or (cb/option s 'tf32 nil) (cb/option s 'mock-policy nil)))
+                                    (cdr routes) routes)))
+                     (try-routes d s stream q a b out p routes))))))))
+
+  ;; Only explicit refusal falls through; never retry after a launch error.
+  (def- (try-routes d !e :where (cb/CublasFp4Driver d !e))
+    ((d d) (s cb/CbSession) (stream cb/CudaStream) (q (map sym any)) (a cb/CudaView) (b cb/CudaView)
+     (out cb/CudaView) (p (map sym any)) (routes (list sym))) -> cb/CbResult !e
+    (if (or (null routes) (eq (car routes) 'classic)) (cb/classic-gemm d s stream q a b out)
+      (let* ((ctx (cb/bind-context d s))
+             (r (if (cb/ok? ctx) (cb/invoke d (cb/CbResult-session ctx) (car routes) (vec (cb/CudaStream-raw stream) p)) ctx)))
+        (if (and (cb/ok? r) (eq (cb/CbResult-value r) 'refused))
+          (try-routes d (cb/CbResult-session r) stream q a b out p (cdr routes)) r))))
+
+  ;; Drain first; keep ownership across recoverable failures and quarantine on poison/capture.
+  (def (shutdown d !e :where (cb/CublasFp4Driver d !e)) ((d d) (s cb/CbSession)) -> cb/CbResult !e
+    (if (get (cb/CbSession-data s) 'closed) (cb/ok s nil)
+      (let* ((dr (cb/release-streams d s)) (s1 (cb/CbResult-session dr))
+             (desc (if (cb/ok? dr)
+                     (drop-descs d (cb/ok (cb/session-put s1 'fp4-cache nil) nil) (get (cb/CbSession-data s1) 'fp4-owned))
+                     dr))
+             (s2 (cb/CbResult-session desc))
+             (lt (if (cb/ok? desc) (cb/release-handle d s2 'lt-destroy (map-get-or (cb/CbSession-data s2) 'lt 0)) desc)))
+        (if (cb/ok? lt)
+          (cb/finish-session d (cb/session-put (cb/CbResult-session lt) 'lt 0)) lt))))
+
+  ;; Expand in a native owner that imports these modules as cb and fp. Use --link-exe
+  ;; or --out-obj and link cuda, cublas and cublasLt. The default (mock) import has
+  ;; no link dependency. All values crossing a pointer/uint64 ABI stay exact ints.
+  ;; In that owner define `(impl (cb/CublasFp4Driver NativeCublasDriver !ffi)`
+  ;; with cb-driver-call delegating to cbn-call d state tag args. Use (map) as
+  ;; the initial backend token and pass the context's CUdevice to the constructor.
+  ;; Destroy any graph executables before asking capture-release to drop their graph.
+  (defmacro install-native-cublas-driver ()
+    '(progn
+       (cuda_cublaslt_fp4/install-native-cublas-externs)
+       (cuda_cublaslt_fp4/install-native-cublas-marshal)
+       (cuda_cublaslt_fp4/install-native-cublas-calls)))
+
+  ;; Declares the driver struct and every imported CUDA, cuBLAS and cuBLASLt symbol.
+  (defmacro install-native-cublas-externs ()
+    '(progn
+       (struct NativeCublasDriver (device i64))
+       (extern-c cbn-context "cuCtxSetCurrent" ((ctx u64)) -> i32)
+       (extern-c cbn-device-attr "cuDeviceGetAttribute" ((out c-ptr) (attr i32) (dev i32)) -> i32)
+       (extern-c cbn-stream-create "cuStreamCreate" ((out c-ptr) (flags u32)) -> i32)
+       (extern-c cbn-stream-sync "cuStreamSynchronize" ((stream u64)) -> i32)
+       (extern-c cbn-stream-drop "cuStreamDestroy_v2" ((stream u64)) -> i32)
+       (extern-c cbn-capture-begin "cuStreamBeginCapture_v2" ((stream u64) (mode i32)) -> i32)
+       (extern-c cbn-capture-end "cuStreamEndCapture" ((stream u64) (out c-ptr)) -> i32)
+       (extern-c cbn-graph-drop "cuGraphDestroy" ((graph u64)) -> i32)
+       (extern-c cbn-mem-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> i32)
+       (extern-c cbn-mem-free "cuMemFree_v2" ((ptr u64)) -> i32)
+       (extern-c cbn-mem-zero "cuMemsetD8Async" ((ptr u64) (zero u32) (n u64) (stream u64)) -> i32)
+       (extern-c cbn-classic-create "cublasCreate_v2" ((out c-ptr)) -> i32)
+       (extern-c cbn-classic-drop "cublasDestroy_v2" ((h u64)) -> i32)
+       (extern-c cbn-classic-stream "cublasSetStream_v2" ((h u64) (stream u64)) -> i32)
+       (extern-c cbn-classic-math "cublasSetMathMode" ((h u64) (mode i32)) -> i32)
+       (extern-c cbn-classic-workspace "cublasSetWorkspace_v2" ((h u64) (ws u64) (n u64)) -> i32)
+       (extern-c cbn-sgemm "cublasSgemm_v2"
+         ((h u64) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr)
+          (a u64) (lda i32) (b u64) (ldb i32) (beta c-ptr) (c u64) (ldc i32)) -> i32)
+       (extern-c cbn-dgemm "cublasDgemm_v2"
+         ((h u64) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr)
+          (a u64) (lda i32) (b u64) (ldb i32) (beta c-ptr) (c u64) (ldc i32)) -> i32)
+       (extern-c cbn-sbmm "cublasSgemmStridedBatched"
+         ((h u64) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr)
+          (a u64) (lda i32) (sa i64) (b u64) (ldb i32) (sb i64) (beta c-ptr) (c u64) (ldc i32) (sc i64)
+          (batch i32)) -> i32)
+       (extern-c cbn-dbmm "cublasDgemmStridedBatched"
+         ((h u64) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr)
+          (a u64) (lda i32) (sa i64) (b u64) (ldb i32) (sb i64) (beta c-ptr) (c u64) (ldc i32) (sc i64)
+          (batch i32)) -> i32)
+       (extern-c cbn-gemm-ex "cublasGemmEx"
+         ((h u64) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr)
+          (a u64) (adt i32) (lda i32) (b u64) (bdt i32) (ldb i32) (beta c-ptr) (c u64) (cdt i32) (ldc i32)
+          (compute i32) (algo i32)) -> i32)
+       (extern-c cbn-bmm-ex "cublasGemmStridedBatchedEx"
+         ((h u64) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr)
+          (a u64) (adt i32) (lda i32) (sa i64) (b u64) (bdt i32) (ldb i32) (sb i64)
+          (beta c-ptr) (c u64) (cdt i32) (ldc i32) (sc i64) (batch i32) (compute i32) (algo i32)) -> i32)
+       (extern-c cbn-lt-version "cublasLtGetVersion" () -> u64)
+       (extern-c cbn-lt-create "cublasLtCreate" ((out c-ptr)) -> i32)
+       (extern-c cbn-lt-drop "cublasLtDestroy" ((h u64)) -> i32)
+       (extern-c cbn-op-create "cublasLtMatmulDescCreate" ((out c-ptr) (compute i32) (scale i32)) -> i32)
+       (extern-c cbn-op-set "cublasLtMatmulDescSetAttribute" ((h u64) (attr i32) (value c-ptr) (bytes u64)) -> i32)
+       (extern-c cbn-op-drop "cublasLtMatmulDescDestroy" ((h u64)) -> i32)
+       (extern-c cbn-layout-create "cublasLtMatrixLayoutCreate" ((out c-ptr) (dt i32) (r u64) (c u64) (ld i64)) -> i32)
+       (extern-c cbn-layout-drop "cublasLtMatrixLayoutDestroy" ((h u64)) -> i32)
+       (extern-c cbn-pref-create "cublasLtMatmulPreferenceCreate" ((out c-ptr)) -> i32)
+       (extern-c cbn-pref-set "cublasLtMatmulPreferenceSetAttribute" ((h u64) (attr i32) (v c-ptr) (sz u64)) -> i32)
+       (extern-c cbn-pref-drop "cublasLtMatmulPreferenceDestroy" ((h u64)) -> i32)
+       (extern-c cbn-heuristic "cublasLtMatmulAlgoGetHeuristic"
+         ((h u64) (op u64) (a u64) (b u64) (c u64) (d u64) (pref u64) (n i32) (out c-ptr) (count c-ptr)) -> i32)
+       (extern-c cbn-matmul "cublasLtMatmul"
+         ((h u64) (op u64) (alpha c-ptr) (a u64) (ad u64) (b u64) (bd u64) (beta c-ptr)
+          (c u64) (cd u64) (d u64) (dd u64) (algo c-ptr) (ws u64) (n u64) (stream u64)) -> i32)))
+
+  ;; Defines launch marshaling for the classic and Lt entry points.
+  (defmacro install-native-cublas-marshal ()
+    '(progn
+       ;; The supported classic input/output data encodings are also the CUDA ABI values.
+       (def cbn-dtype ((dt sym)) -> i64
+         (cond ((eq dt 'f16) 2) ((eq dt 'bf16) 14) ((eq dt 'f64) 1) (t 0)))
+
+       ;; Marshals the classic row-major plan to one of the six native entry points. Beta is written as
+       ;; eight zero bytes, which read as 0.0 in both f32 and f64.
+       (def cbn-classic-launch ((tag sym) (h int) (p (map sym any)) (buf int)) -> i64 !ffi
+         (let* ((beta (ffi-ptr-add buf 8)) (alpha (get p 'alpha))
+                (tx (get p 'tx)) (ty (get p 'ty)) (m (get p 'n)) (n (get p 'm)) (k (get p 'k))
+                (x (get p 'x)) (y (get p 'y)) (o (get p 'out)) (lx (get p 'ldx)) (ly (get p 'ldy)) (lo (get p 'ldout))
+                (sx (get p 'sx)) (sy (get p 'sy)) (so (get p 'sout)) (batch (get p 'batch))
+                (dt (cbn-dtype (get p 'dt))) (ot (cbn-dtype (get p 'out-dt)))
+                (compute (get p 'compute)) (algo (get p 'algo)))
+           (if (or (eq tag 'dgemm) (eq tag 'dbmm)) (ffi-write-f64 buf 0 alpha) (ffi-write-f32 buf 0 alpha))
+           (ffi-write-f64 buf 8 0.0)
+           (cond ((eq tag 'sgemm) (cbn-sgemm h tx ty m n k buf x lx y ly beta o lo))
+                 ((eq tag 'dgemm) (cbn-dgemm h tx ty m n k buf x lx y ly beta o lo))
+                 ((eq tag 'sbmm) (cbn-sbmm h tx ty m n k buf x lx sx y ly sy beta o lo so batch))
+                 ((eq tag 'dbmm) (cbn-dbmm h tx ty m n k buf x lx sx y ly sy beta o lo so batch))
+                 ((eq tag 'gemm-ex) (cbn-gemm-ex h tx ty m n k buf x dt lx y dt ly beta o ot lo compute algo))
+                 (t (cbn-bmm-ex h tx ty m n k buf x dt lx sx y dt ly sy beta o ot lo so batch compute algo)))))
+
+       ;; Copies opaque 64-byte algorithm payloads out of bounded 96-byte heuristic records.
+       (def cbn-read-algos ((buf int) (n i64) (acc (list cuda_cublaslt_fp4/LtAlgo))) -> (list cuda_cublaslt_fp4/LtAlgo) !ffi
+         (if (fx<= n 0) acc
+           (let* ((off (fx* (fx- n 1) 96)) (ptr (ffi-ptr-add buf off)))
+             (cbn-read-algos buf (fx- n 1)
+               (cons (cuda_cublaslt_fp4/make-LtAlgo (ffi-read-bytes ptr 64) (ffi-read-u64 ptr 64) (ffi-read-i32 ptr 72)) acc)))))
+
+       ;; Native Lt launch consumes an exact byte copy of the selected algorithm payload.
+       (def cbn-lt-launch ((a (vec any)) (buf int)) -> i64 !ffi
+         (let* ((p (at a 3)) (ds (at a 2)) (beta (ffi-ptr-add buf 8)) (algo (ffi-ptr-add buf 16)))
+           (ffi-write-f32 buf 0 (get p 'alpha))
+           (ffi-write-f32 buf 8 (get p 'beta))
+           (ffi-write-bytes algo 64 (at a 4))
+           (cbn-matmul (at a 0) (at ds 0) buf (get p 'x) (at ds 1) (get p 'y) (at ds 2) beta
+             (get p 'c) (at ds 3) (get p 'out) (at ds 3) algo (at a 5) (at a 6) (at a 1))))))
+
+  ;; Defines cbn-call, the dispatcher that an owner's cb-driver-call delegates to.
+  (defmacro install-native-cublas-calls ()
+    '(progn
+       ;; Handles calls that require an out-parameter or scalar/descriptor scratch.
+       ;; The host buffer is allocated once per call and never contains GPU ownership.
+       (def cbn-scratch ((d NativeCublasDriver) (tag sym) (a (vec any)) (buf int) (domain sym) (s any)) -> cuda_cublas_classic/DriverReply !ffi
+         (let* ((x (if (fx> (len a) 0) (at a 0) 0))
+                (count (if (eq tag 'heuristic) (ffi-ptr-add buf 6144) 0))
+                (status (cond ((eq tag 'stream-create) (cbn-stream-create buf 1))
+                              ((eq tag 'device-major) (cbn-device-attr buf 75 (NativeCublasDriver-device d)))
+                              ((eq tag 'capture-end) (cbn-capture-end x buf))
+                              ((eq tag 'mem-alloc) (cbn-mem-alloc buf (at a 1)))
+                              ((eq tag 'classic-create) (cbn-classic-create buf))
+                              ((eq tag 'lt-create) (cbn-lt-create buf))
+                              ((eq tag 'op-create) (cbn-op-create buf x (at a 1)))
+                              ((eq tag 'layout-create) (cbn-layout-create buf x (at a 1) (at a 2) (at a 3)))
+                              ((eq tag 'pref-create) (cbn-pref-create buf))
+                              ((eq tag 'op-set)
+                               (ffi-write-u64 buf 0 (at a 3))
+                               (cbn-op-set x (at a 1) buf (at a 2)))
+                              ((eq tag 'pref-set)
+                               (ffi-write-u64 buf 0 (at a 1)) (cbn-pref-set x 1 buf 8))
+                              ((eq tag 'heuristic)
+                               (let ((ds (at a 1)))
+                                 (cbn-heuristic x (at ds 0) (at ds 1) (at ds 2) (at ds 3) (at ds 3)
+                                   (at a 2) (at a 3) buf count)))
+                              ((eq tag 'matmul) (cbn-lt-launch a buf))
+                              (t (cbn-classic-launch tag x (at a 2) buf))))
+                (value (cond ((not (= status 0)) nil)
+                             ((eq tag 'heuristic)
+                              (let ((n (ffi-read-i32 count 0)))
+                                (if (and (>= n 0) (<= n (at a 3))) (cbn-read-algos buf n nil) nil)))
+                             ((eq tag 'device-major) (ffi-read-i32 buf 0))
+                             ((member tag '(stream-create mem-alloc classic-create lt-create op-create layout-create pref-create capture-end))
+                              (ffi-read-u64 buf 0))
+                             (t nil)))
+                (next (if (and (eq tag 'capture-end) (= status 0) (> value 0)) (put s x value) s)))
+           (cuda_cublas_classic/make-DriverReply next domain status value)))
+
+       ;; Separates native status domains without an effectful lookup table. Optional CUDA
+       ;; routes belong to the embedding runtime; the stock driver explicitly declines them.
+       (def cbn-call ((d NativeCublasDriver) (s any) (tag sym) (a (vec any))) -> cuda_cublas_classic/DriverReply !ffi
+           (let* ((x (if (fx> (len a) 0) (at a 0) 0))
+                  (domain (if (member tag '(bind-context device-major stream-create stream-sync stream-destroy
+                                            capture-begin capture-end capture-release mem-alloc mem-free mem-zero))
+                            'cuda 'cublas)))
+             (cond ((member tag '(skinny lt)) (cuda_cublas_classic/make-DriverReply s domain 0 'refused))
+                   ((eq tag 'lt-version) (cuda_cublas_classic/make-DriverReply s domain 0 (cbn-lt-version)))
+                   ((eq tag 'capture-release)
+                    (let* ((g (map-get-or s x 0)) (status (if (> g 0) (cbn-graph-drop g) 0)))
+                      (cuda_cublas_classic/make-DriverReply (if (= status 0) (del s x) s) domain status nil)))
+                   ((member tag '(bind-context stream-sync stream-destroy capture-begin mem-free mem-zero
+                                 classic-destroy classic-stream classic-math classic-workspace lt-destroy op-destroy layout-destroy pref-destroy))
+                    (cuda_cublas_classic/make-DriverReply s domain
+                      (cond ((eq tag 'bind-context) (cbn-context x))
+                            ((eq tag 'stream-sync) (cbn-stream-sync x))
+                            ((eq tag 'stream-destroy) (cbn-stream-drop x))
+                            ((eq tag 'capture-begin) (cbn-capture-begin x 1))
+                            ((eq tag 'mem-free) (cbn-mem-free x))
+                            ((eq tag 'mem-zero) (cbn-mem-zero (at a 1) 0 (at a 2) x))
+                            ((eq tag 'classic-destroy) (cbn-classic-drop x))
+                            ((eq tag 'classic-stream) (cbn-classic-stream x (at a 1)))
+                            ((eq tag 'classic-math) (cbn-classic-math x (at a 1)))
+                            ((eq tag 'classic-workspace) (cbn-classic-workspace x (at a 1) (at a 2)))
+                            ((eq tag 'lt-destroy) (cbn-lt-drop x))
+                            ((eq tag 'op-destroy) (cbn-op-drop x))
+                            ((eq tag 'layout-destroy) (cbn-layout-drop x))
+                            (t (cbn-pref-drop x))) nil))
+                   ((member tag '(stream-create device-major capture-end mem-alloc classic-create lt-create
+                                 op-create layout-create pref-create op-set pref-set heuristic matmul
+                                 sgemm dgemm sbmm dbmm gemm-ex bmm-ex))
+                    (let* ((n (if (eq tag 'heuristic) 6160 80)) (buf (ffi-alloc-buf n))
+                           (r (cbn-scratch d tag a buf domain s)))
+                      (ffi-free-buf buf n)
+                      r))
+                   (t (cuda_cublas_classic/make-DriverReply s domain 15 nil))))))))
