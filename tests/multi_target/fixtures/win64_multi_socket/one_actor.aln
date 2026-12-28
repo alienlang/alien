@@ -1,0 +1,197 @@
+;;; One actor that holds many TCP sockets at once, for win64_multi_socket_parity_test.aln. Both ends are single actors: a
+;;; client that opened every connection and a server that accepted them all. Data, the end of a stream or both reach sockets
+;;; that nobody reads at that time, and must still be there when the client gets to them.
+;;; The order is forced, not timed. The client says when it is done with its sockets, and only then does the server write or
+;;; close. The client reads such a socket only after a message, or after the answer on its first socket, which is sent last.
+;;; A runtime may still try a receive before it waits, and then a forgotten event does no harm. So two states are set up in
+;;; which it goes straight to waiting: on Windows after a wait in vain (find-empty), on Linux with epoll after a read that got
+;;; less than it asked for (a limit of 0 in read-each), if an earlier read of that socket has waited.
+;;; A read waits up to 30 s and is never tried again, so a lost wake-up fails. The error output then names the check, and the
+;;; program ends within about a minute.
+
+(import acr_net :as net)
+
+;; Name the failed check, because the error of an actor is not shown, and end the actor.
+(def- fail ((label str)) !io
+  (print-err (cat "win64_multi_socket FAIL: " label))
+  (error label))
+
+;; End the actor unless ok.
+(def- need ((label str) (ok bool)) -> bool !io
+  (if ok t (fail label)))
+
+;; Do nothing for ms milliseconds.
+(def- pause ((ms i64)) -> any !actors
+  (recv-match ('never nil) ((:after ms) nil)))
+
+;; Give both runtimes time to handle the events of what was just written or closed, while still nobody reads it. The order
+;; does not depend on it. A runtime that needed longer would meet a reader, and that socket would check less.
+(def- settle () -> any !actors
+  (pause 100))
+
+;; Wait for the next message, which must be the symbol tag.
+(def- await ((tag sym)) -> bool (!io !actors)
+  (need (cat "waiting for " (str tag)) (recv-match (m (eq m tag)) ((:after 60000) nil))))
+
+;; Accept one connection within about 30 s. Each short wait is followed by a zero wait, which calls accept itself. Wine 11.22
+;; can lose the event for a waiting accept (its accept_socket leaves FD_ACCEPT disabled after a call that would block, where
+;; Windows enables it again), and these checks are about reads. win64_winsock_reactor.aln covers waiting accepts.
+(def- accept-one ((lfd i64) (tries i64)) -> i64 !io
+  (let ((fd (or (net/acr-tcp-accept lfd 250) (net/acr-tcp-accept lfd 0))))
+    (cond (fd fd) ((fx<= tries 0) (fail "accept")) (t (accept-one lfd (fx- tries 1))))))
+
+;; Accept n connections in order.
+(def- accept-all ((lfd i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx= n 0) (reverse acc) (accept-all lfd (fx- n 1) (cons (accept-one lfd 120) acc))))
+
+;; Open n connections one after another.
+(def- connect-all ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx= n 0) (reverse acc)
+    (connect-all port (fx- n 1) (cons (or (net/acr-tcp-connect "127.0.0.1" port 30000) (fail "connect")) acc))))
+
+;; Text number i of a kind, with a length that differs between sockets.
+(def- text ((kind str) (i i64)) -> str
+  (cat kind "-" (str i) "-" (sub "abcdefghijklmnopqrstuvwxyz" 0 (fx+ 1 (mod (fx* i 7) 26))) "."))
+
+;; Write text i, i + step, ... of a kind to the sockets in the given order.
+(def- write-each ((fds (list i64)) (kind str) (i i64) (step i64)) -> bool !io
+  (if (null fds) t
+    (let ((m (text kind i)))
+      (need (cat "write " m) (equal (net/acr-tcp-write (car fds) m 30000) (len m)))
+      (write-each (cdr fds) kind (fx+ i step) step))))
+
+;; Read n bytes, part of the text what, in pieces of at most most bytes. If most is 0, ask for 4096 bytes each time.
+(def- read-n ((what str) (fd i64) (n i64) (most i64) (acc str)) -> str !io
+  (if (fx<= n 0) acc
+    (let ((m (net/acr-tcp-read fd (cond ((fx= most 0) 4096) ((fx< n most) n) (t most)) 30000)))
+      (if (or (null m) (equal m "")) (fail (cat "read of " what " after \"" acc "\" gave " (format-sexp m)))
+        (read-n what fd (fx- n (len m)) most (cat acc m))))))
+
+;; Read text i, i + step, ... of a kind from the sockets in the given order, in pieces of at most most bytes. A most of 0 asks
+;; for more than the text, which must then be all that is on its way.
+(def- read-each ((fds (list i64)) (kind str) (i i64) (step i64) (most i64)) -> bool !io
+  (if (null fds) t
+    (let ((m (text kind i)))
+      (need (cat "read " m) (equal (read-n m (car fds) (len m) most "") m))
+      (read-each (cdr fds) kind (fx+ i step) step most))))
+
+;; Read the first cut bytes of text i, i + 1, ... from every socket, and leave the rest in its buffer.
+(def- read-starts ((fds (list i64)) (kind str) (i i64) (cut i64)) -> bool !io
+  (or (null fds)
+      (progn (need (cat "start of " (text kind i)) (equal (read-n (text kind i) (car fds) cut cut "") (sub (text kind i) 0 cut)))
+        (read-starts (cdr fds) kind (fx+ i 1) cut))))
+
+;; Read those rests.
+(def- read-rests ((fds (list i64)) (kind str) (i i64) (cut i64)) -> bool !io
+  (or (null fds)
+      (let ((m (text kind i)))
+        (need (cat "rest of " m) (equal (read-n m (car fds) (fx- (len m) cut) 4096 "") (sub m cut (len m))))
+        (read-rests (cdr fds) kind (fx+ i 1) cut))))
+
+;; Wait in vain on one socket and tell the owner.
+(def- wait-in-vain ((fd i64) (owner pid)) (!io !actors)
+  (need "an empty socket gives nil" (null (net/acr-tcp-read fd 64 250)))
+  (send owner 'quiet))
+
+;; Start a helper that does so for each socket.
+(def- watch-each ((fds (list i64))) -> bool (!io !actors)
+  (or (null fds) (progn (spawn wait-in-vain (list (car fds) (self))) (watch-each (cdr fds)))))
+
+;; Await n such reports.
+(def- await-quiet ((n i64)) -> bool (!io !actors)
+  (or (fx= n 0) (progn (await 'quiet) (await-quiet (fx- n 1)))))
+
+;; Wait in vain on every socket, before the peer may write or close. Afterwards the runtime knows each to be empty and tries
+;; no receive before the next event. The wait has to be long for that: one that expired before its receive had run would
+;; leave that try to the next read. So each socket has a helper actor, and all wait at the same time. They end here, and what
+;; the runtime knows belongs to the socket, not to its reader.
+(def- find-empty ((fds (list i64))) -> bool (!io !actors)
+  (watch-each fds) (await-quiet (len fds)))
+
+;; Read the end of every stream.
+(def- read-ends ((fds (list i64))) -> bool !io
+  (or (null fds) (progn (need "end of stream" (equal (net/acr-tcp-read (car fds) 64 30000) "")) (read-ends (cdr fds)))))
+
+;; Close every socket.
+(def- close-all ((fds (list i64))) -> bool !io
+  (or (null fds) (progn (need "close" (net/acr-tcp-close (car fds))) (close-all (cdr fds)))))
+
+;; Answer the first socket last. Its reader starts there, so nobody can be reading the others when their answers arrive. The
+;; first pause only makes it likely that the reader already waits.
+(def- answer-first-last ((fds (list i64)) (kind str) (n i64)) -> bool (!io !actors)
+  (pause 20) (write-each (reverse (cdr fds)) kind (fx- n 1) -1)
+  (settle) (write-each (list (car fds)) kind 0 1))
+
+;; Answer every socket while the client waits for a message and reads none.
+(def- answer-all ((fds (list i64)) (kind str) (client pid)) -> any (!io !actors)
+  (write-each fds kind 0 1) (settle) (send client 'sent))
+
+;; The server. The comments of the client say what each line is for.
+(def- server ((lfd i64) (n i64) (client pid)) (!io !actors)
+  (let* ((fds (accept-all lfd n nil)) (back (reverse fds)))
+    (send client 'accepted)
+    (read-each fds "ask" 0 1 0) (answer-first-last fds "reply" n)
+    (await 'empty) (answer-all fds "late" client)
+    (await 'read) (answer-first-last fds "next" n)
+    (await 'empty) (answer-first-last back "last" n)
+    (read-each fds "head" 0 1 4096) (read-each back "tail" 0 1 3) (write-each fds "whole" 0 1)
+    (await 'empty) (write-each (cdr fds) "bye" 1 1) (close-all (cdr fds))
+    (settle) (write-each (list (car fds)) "bye" 0 1) (close-all (list (car fds)))
+    (send client 'closed)))
+
+;; Learn who the server is, and wait until it has accepted every connection.
+(def- meet () -> pid (!io !actors)
+  (let ((srv (recv-match ((list 'server p) p) ((:after 60000) (fail "no server")))))
+    (await 'accepted) srv))
+
+;; The client.
+(def- client ((port i64) (n i64) (main pid)) (!io !actors)
+  (let* ((fds (connect-all port n nil)) (back (reverse fds)) (srv (meet)))
+    ;; Replies: all but the first arrive before the client can read past the first.
+    (write-each fds "ask" 0 1) (read-each fds "reply" 0 1 0)
+    ;; Late: after a wait in vain on every socket, all answers arrive while the client reads none.
+    (find-empty fds) (send srv 'empty) (await 'sent) (read-each fds "late" 0 1 0)
+    ;; Next: right after those reads, which asked for more than they got, all but the first arrive as the replies did.
+    (send srv 'read) (read-each fds "next" 0 1 0)
+    ;; Last: after a wait in vain, all but the last socket get theirs before the client can read past the last one. It reads the
+    ;; start of every answer before the rest of any.
+    (find-empty fds) (send srv 'empty) (read-starts back "last" 0 3) (read-rests back "last" 0 3)
+    ;; Heads and tails: two writes to each socket, the second in the other order. No order of events is forced here.
+    (write-each fds "head" 0 1) (pause 20) (write-each back "tail" 0 1) (read-each fds "whole" 0 1 4096)
+    ;; Ends: after a wait in vain, all but the first socket get data and the end of the stream before the client can read past
+    ;; the first.
+    (find-empty fds) (send srv 'empty) (read-each fds "bye" 0 1 0) (read-ends fds)
+    (await 'closed) (close-all fds)
+    (send main 'done)))
+
+;; Connections that carry nothing. All are closed while the client waits for a message and reads none.
+(def- idle-server ((lfd i64) (n i64) (client pid)) (!io !actors)
+  (let ((fds (accept-all lfd n nil)))
+    (send client 'accepted)
+    (await 'empty) (close-all (reverse fds)) (settle)
+    (send client 'closed)))
+
+;; Its client. On Windows a new socket gets one receive without an event, so only after the wait in vain does a forgotten close
+;; show. On Linux an idle socket reads the close directly rather than via the close event.
+(def- idle-client ((port i64) (n i64) (main pid)) (!io !actors)
+  (let* ((fds (connect-all port n nil)) (srv (meet)))
+    (find-empty fds) (send srv 'empty) (await 'closed) (read-ends fds) (close-all fds)
+    (send main 'done)))
+
+;; Run both with n sockets on each side.
+(def- round ((n i64)) -> bool (!io !actors)
+  (let* ((me (self)) (lp (or (net/acr-tcp-listen 0) (fail "listen"))) (c (spawn client (list (cdr lp) n me))))
+    (send c (list 'server (spawn server (list (car lp) n c))))
+    (await 'done)
+    (let ((q (spawn idle-client (list (cdr lp) n me))))
+      (send q (list 'server (spawn idle-server (list (car lp) n q)))))
+    (await 'done)
+    (need "close the listener" (net/acr-tcp-close (car lp)))
+    (print (cat (str n) " socket(s) per actor: replies, late, next and last answers, heads and tails, ends, idle"))
+    t))
+
+;; 80 sockets are more than one Windows wait can hold.
+(def xa-cli-main () -> i64 (!io !actors)
+  (round 1) (round 2) (round 4) (round 4) (round 16) (round 16) (round 80)
+  (print "complete")
+  0)
