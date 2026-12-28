@@ -1,0 +1,66 @@
+;;; Launch a suite through an extra process hop without losing the harness's signal cleanup.
+
+(module win64_suite_launch_impl
+  (import sh :as sh)
+  (import str :as s)
+  (export forward rerun)
+
+  ;; Fields from the process state onwards. The name before them can itself contain spaces or parentheses.
+  (def- status-fields ((pid str)) -> (list str) (!fs-ro !try)
+    (let* ((text (sh/read-file-or (cat "/proc/" pid "/stat") "")) (end (s/last-index-of text ")")))
+      (if (fx< end 0) nil (s/split-ws (sub text (fx+ end 1) (len text))))))
+
+  ;; The new command and its watcher share a private process group. The watcher keeps that group ID allocated until its
+  ;; final signal, even if the command exits and all its children are reparented. It does not depend on their parent IDs.
+  ;; Outer PIDs, unlike the group ID, can be reused; check their original start times and reject zombies.
+  (def- watch-script () -> str
+    (cat "running() { s=$(cat \"/proc/$1/stat\") || return 1; set -- \"$2\" ${s##*) }; case $2 in [ZXx]) return 1;; esac; [ \"${21}\" = \"$1\" ]; } 2>/dev/null\n"
+         "outer=$1 outer_born=$2 launcher=$3 launcher_born=$4; shift 4; group=$$\n"
+         "called() { running \"$outer\" \"$outer_born\" && running \"$launcher\" \"$launcher_born\"; }\n"
+         "identity() { s=$(cat \"/proc/$group/stat\") || return 1; set -- ${s##*) }; [ \"$3\" = \"$group\" ] && [ \"$4\" = \"$group\" ] && printf '%s' \"${20}\"; }\n"
+         "born=$(identity) || exit 1; called || exit 1\n"
+         "{ trap '' HUP INT TERM; while running \"$group\" \"$born\" && called; do sleep 0.2; done\n"
+         "  kill -s TERM -- \"-$group\"; sleep 0.2; kill -s KILL -- \"-$group\"; } </dev/null >/dev/null 2>&1 &\n"
+         "exec \"$@\""))
+
+  ;; Watch this compiled script and its alien-run parent. Use the proc link itself for re-entry: its target pathname can
+  ;; name a replacement runner (or end in " (deleted)") after an install. The link still refers to the running binary.
+  (def- forward-command ((argv (list str)) (vars (list (pair str (? str)))) (again bool)) -> i64 (!io !fs-ro !exec !try)
+    (let* ((self (status-fields "self")) (parent (or (nth 1 self) "")) (caller (status-fields parent))
+           (pid (or (car (s/split-ws (sh/read-file-or "/proc/self/stat" ""))) ""))
+           (exe (cat "/proc/" parent "/exe")) (launcher (str (sys-readlink exe))))
+      (if (or (null self) (null caller) (not (s/contains launcher "/alien-run")))
+        (progn (print-err "win64 suite: alien-run ended before forwarding") 1)
+        (let* ((cmd (if again (cons exe argv) argv))
+               (r (sh/exec-env vars (append (list "setsid" "--wait" "/bin/sh" "-c" (watch-script) "sh" pid (nth 19 self) parent (nth 19 caller)) cmd) "")))
+          (write-stdout (at r 1)) (if (equal (at r 2) "") nil (print-err (at r 2))) (at r 0)))))
+
+  ;; Watch a forwarded command even when it is not another Alien script.
+  (def forward ((argv (list str)) (vars (list (pair str (? str))))) -> i64 (!io !fs-ro !exec !try)
+    (forward-command argv vars nil))
+
+  ;; The caller chooses its checkout; the parent executable chooses the runner, without PATH or checkout runner lookup.
+  (def rerun ((repo str) (script str) (args (list str)) (vars (list (pair str (? str))))) -> i64 (!io !fs-ro !exec !try)
+    (forward-command (append (list "--lib-dir" (sh/path-join repo "lib") "--lib-dir" (sh/path-join repo "tests/multi_target")
+                               (sh/path-join repo script)) args) vars t)))
+
+;; The cache entry imports from its own directory; other suites import via the multi-target library root.
+(module win64_suite_launch
+  (import win64_suite_launch_impl :as local)
+  (export rerun)
+
+  ;; The cache entry imports from its own directory with only lib on the module path.
+  (def rerun ((repo str) (script str) (args (list str)) (vars (list (pair str (? str))))) -> i64 (!io !fs-ro !exec !try)
+    (local/rerun repo script args vars)))
+
+(module toolchain.win64_suite_launch
+  (import win64_suite_launch_impl :as local)
+  (export forward rerun)
+
+  ;; Both import roots use exactly the same watcher.
+  (def forward ((argv (list str)) (vars (list (pair str (? str))))) -> i64 (!io !fs-ro !exec !try)
+    (local/forward argv vars))
+
+  ;; Re-enter with the suite's chosen checkout and the original runner.
+  (def rerun ((repo str) (script str) (args (list str)) (vars (list (pair str (? str))))) -> i64 (!io !fs-ro !exec !try)
+    (local/rerun repo script args vars)))

@@ -1,0 +1,346 @@
+;;; Compare uncached and cached Win64 COFF builds, including concurrent writers, and check alien-pkg manifest parity.
+;;; Invoked by win64_cache_pkg_test.aln with the shared parity harness on the module path.
+;;; See win64_parity_harness.aln for tool selection, --no-skip and cleanup. ALIEN_WIN64_LINK is a legacy alias for WIN64_LINK.
+;;; Run from the repository root with build/alien, build/alien-run and build/alien-pkg available.
+;;; Scratch is under /tmp for the compiler's cache permission checks. Wine uses a private prefix for drive T:;
+;;; a caller's WINEPREFIX is left untouched, including with --no-skip.
+
+(import mt_test_helpers :only (first-exe tally3-check tally3-skip))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+(import win64_suite_setup :as setup)
+
+;; Stop at the first failed invariant and name it in the gate log.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Search absolute PATH entries only so a host can deliberately omit tools from PATH.
+(def- path-tool-in ((name str) (dirs (list str))) -> (? str) !fs-ro
+  (if (null dirs) nil
+    (let* ((dir (car dirs)) (path (sh/path-join dir name)))
+      (if (and (s/starts-with dir "/") (sh/exec-p path)) path (path-tool-in name (cdr dirs))))))
+
+;; Return the executable's full path from the suite's PATH.
+(def- path-tool ((name str)) -> (? str) (!fs-ro !exec)
+  (path-tool-in name (s/split-char (sh/getenv-or "PATH" "/usr/bin:/bin") ":")))
+
+;; Run one host command under the harness's timeout and cleanup supervisor.
+(def- run ((env h/Env) (argv (list str))) -> h/Run (!fs-ro !exec !try)
+  (h/run-file env nil 90 (cat (h/env-dir env) "/host-command") argv))
+
+;; Legacy explicit selections require the optional host tools, including on hosted CI.
+(def- explicit? ((name str)) -> bool !exec
+  (not (equal (s/trim (sh/getenv-or name "")) "")))
+
+;; Hosted CI may skip Wine but still requires the host-side tools under ALIEN_NO_SKIP.
+(def- require-host-tools? ((args (list str))) -> bool !exec
+  (or (h/strict? args) (equal (sh/getenv-or "ALIEN_NO_SKIP" "") "1")
+      (explicit? "ALIEN_WINE") (explicit? "ALIEN_WIN64_LINK") (explicit? "WINESERVER")))
+
+;; Check an expected successful subprocess before reading anything it produced.
+(def- ran ((label str) (r any)) -> str !io
+  (check (if (fx= (at r 0) 0) label (cat label " (exit " (str (at r 0)) ")\n" (at r 1) (at r 2))) (fx= (at r 0) 0))
+  (at r 1))
+
+;; Compile with the cache-bypass environment cleared by the suite entry point.
+(def- obj-args ((src str) (obj str) (flags (list str))) -> (list str)
+  (append (list "env" "-u" "NO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE" "-u" "ALIEN_NO_MOD_CACHE"
+                "-u" "ALIEN_SCRIPT_NO_CACHE" "-u" "ALIEN_NO_STDLIB_CACHE" "-u" "ALIEN_MOD_CACHE" "-u" "ALIEN_STDLIB_CACHE"
+                "build/alien" "--target" "win64" "--no-macro-cache" "--file" src "--out-obj" obj "--json") flags))
+
+;; Derive an uncached byte oracle using the same source spelling and target as cached builds.
+(def- reference ((env h/Env) (src str) (obj str)) -> str (!io !fs-ro !exec !try)
+  (ran "uncached Win64 COFF build" (run env (obj-args src obj nil)))
+  (let ((b (read-file obj)))
+    (check "uncached result is AMD64 COFF" (and (fx> (len b) 20) (fx= (bytes-u16-at b 0) 34404)))
+    b))
+
+;; Simulate a crashed writer and leave a fresh temporary file for another process.
+(def- stale-check ((env h/Env) (cache str) (src str) (out str) (stdlib str)) (!io !fs !fs-ro !exec !try)
+  (let ((old (cat cache "/.tmp.12345678-0000-0000-0000-000000123456.mc1"))
+        (live (cat cache "/.tmp.87654321-0000-0000-0000-000000123456.mc3")))
+    (bytes-write-file "abandoned stage" old 384)
+    (bytes-write-file "active stage" live 384)
+    (ran "age the abandoned cache stage" (run env (list "touch" "-t" "200001010000" old)))
+    (ran "publish a fresh cache key" (run env (obj-args src out (cons "-O2" (cache-flags cache stdlib)))))
+    (check "publication reaps abandoned stage and preserves the fresh one"
+      (and (null (sys-lstat old)) (equal (read-file live) "active stage")))
+    (sys-unlink live)))
+
+;; A small CRLF module whose body changes the returned program value without changing the import graph.
+(def- write-module ((p str) (n i64)) (!fs)
+  (write-file p (cat "(module val\r\n  (export answer)\r\n  (def answer () -> i64 " (str n) "))\r\n")))
+
+;; Use a missing stdlib store as a sentinel. Win64 must report the unsupported-target bypass without creating this path.
+(def- cache-flags ((mod-dir str) (stdlib-dir str)) -> (list str)
+  (list "--mod-cache" mod-dir "--stdlib-cache" stdlib-dir "--stdlib-cache-strict" "--stdlib-cache-verify-ir"))
+
+;; Verify the selected route and the exact COFF bytes, including on replacement of an existing file.
+(def- check-obj ((label str) (json str) (backend str) (obj str) (want str)) -> bool (!io !fs-ro)
+  (check label (and (s/contains json (cat "\"backend\":\"" backend "\""))
+                    (s/contains json "\"stdlib_cache_active\":false")
+                    (s/contains json "stdlib-cache-bypass: unsupported-target:")
+                    (equal (read-file obj) want))))
+
+;; Cache artifact and staging names only, independent of directory iteration order.
+(def- matching ((names (list str)) (prefix str) (suffix str)) -> (list str)
+  (matching-loop names prefix suffix nil))
+
+;; Collect matching names in directory iteration order.
+(def- matching-loop ((names (list str)) (prefix str) (suffix str) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc)
+    (let ((name (car names)))
+      (matching-loop (cdr names) prefix suffix
+        (if (and (s/starts-with name prefix) (s/ends-with name suffix)) (cons name acc) acc)))))
+
+;; Corrupt the only existing artifact to require in-place repair under the original source key.
+(def- damage-art ((cache str)) -> str (!io !fs !fs-ro)
+  (let ((arts (matching (sys-readdir cache) "art_" ".mc3")))
+    (check "cold build publishes one object cache entry" (fx= (len arts) 1))
+    (let ((p (cat cache "/" (car arts)))) (write-file p "corrupt cache entry") p)))
+
+;; Check a cold build, hit, corruption recovery, transitive source edit and the next hit.
+(def- cache-checks ((env h/Env) (dir str) (src str) (dep str) (out str) (cache str) (stdlib str)) (!io !fs !fs-ro !exec !try)
+  (let* ((args (obj-args src out (cache-flags cache stdlib)))
+         (ref (cat dir "/uncached.obj")) (a (reference env src ref)))
+    (write-file out "previous object")
+    (check-obj "cold build replaces existing output" (ran "cold command" (run env args)) "obj" out a)
+    (let ((id (car (matching (sys-readdir cache) "art_" ".mc3"))))
+      (write-file out "previous object")
+      (check-obj "warm hit replaces output with the uncached bytes" (ran "warm command" (run env args)) "mod-cache" out a)
+      (check "warm hit keeps its cache key" (equal (matching (sys-readdir cache) "art_" ".mc3") (list id))))
+    (let ((broken (damage-art cache)))
+      (check-obj "corrupt entry is rebuilt and overwritten" (ran "repair command" (run env args)) "obj" out a)
+      (check "repair replaced the corrupt cache file" (s/starts-with (read-file broken) "ALNMC3\n")))
+    (write-module dep 29)
+    (let ((b (reference env src ref)))
+      (check "editing only the imported module changes COFF bytes" (not (equal a b)))
+      (check-obj "dependency edit misses the old object key" (ran "edited command" (run env args)) "obj" out b)
+      (check-obj "edited build warms under its new key" (ran "edited warm command" (run env args)) "mod-cache" out b)
+      (check "unsupported stdlib store was never created" (null (sys-lstat stdlib)))
+      (check "ordinary cache and output staging files were removed"
+        (and (null (matching (sys-readdir cache) ".tmp." "")) (null (matching (sys-readdir dir) ".alien-" "")))))))
+
+;; Intentionally run two writers concurrently, even if ALIEN_MT_JOBS otherwise limits one suite to one compiler.
+(def- concurrent ((env h/Env) (vars h/Vars) (a (list str)) (b (list str))) (!io !fs-ro !exec !actors !try)
+  (let* ((dir (h/env-dir env)) (results (h/run-files env 2 (list (vec vars 90 (cat dir "/writer-a") a) (vec vars 90 (cat dir "/writer-b") b)))))
+    (ran "first writer" (car results))
+    (ran "second writer" (cadr results))))
+
+;; Two writers may win in either order. Each warmed key must still serve the bytes of its own source.
+(def- race-check ((env h/Env) (dir str) (a-src str) (b-src str) (out str) (flags (list str))) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ref (cat dir "/uncached.obj")) (a (reference env a-src ref)) (b (reference env b-src ref))
+         (a-args (obj-args a-src out flags)) (b-args (obj-args b-src out flags)))
+    (check "concurrent inputs produce distinct COFF" (not (equal a b)))
+    (write-file out "previous object")
+    (concurrent env nil a-args b-args)
+    (let ((won (read-file out))) (check "shared output contains one complete COFF object" (or (equal won a) (equal won b))))
+    (check-obj "concurrent key A kept A's object" (ran "warm key A" (run env a-args)) "mod-cache" out a)
+    (check-obj "concurrent key B kept B's object" (ran "warm key B" (run env b-args)) "mod-cache" out b)))
+
+;; Extract through a file so the comparison sees raw binary bytes.
+(def- archive-member ((env h/Env) (ar str) (lib str) (path str)) -> str (!io !fs-ro !exec !try)
+  (ran "extract archive member" (run env (list "/bin/sh" "-c" "\"$1\" p \"$2\" out.obj > \"$3\"" "_" ar lib path)))
+  (read-file path))
+
+;; Library mode is implicit for archives. Compile the reference in the same mode.
+(def- lib-reference ((env h/Env) (src str) (obj str)) -> str (!io !fs-ro !exec !try)
+  (ran "uncached Win64 library object" (run env (obj-args src obj (list "--lib" "--lib-prefix" "cache_test_"))))
+  (read-file obj))
+
+;; Read back the only archive member and compare it to a direct compile, including after replacing the archive.
+(def- archive-check ((env h/Env) (ar str) (src str) (dep str) (obj str) (lib str)) (!io !fs !fs-ro !exec !try)
+  (write-file lib "previous archive")
+  (ran "build Win64 static archive over an existing file"
+    (run env (list "build/alien" "--target" "win64" "--no-macro-cache" "--lib-prefix" "cache_test_" "--file" src "--link-staticlib" lib)))
+  (check "archive has one COFF member with the direct object's bytes"
+    (and (equal (ran "list archive" (run env (list ar "t" lib))) "out.obj\n")
+         (equal (archive-member env ar lib (cat obj ".member")) (lib-reference env src obj))))
+  (write-module dep 57)
+  (ran "replace the static archive after a module edit"
+    (run env (list "build/alien" "--target" "win64" "--no-macro-cache" "--lib-prefix" "cache_test_" "--file" src "--link-staticlib" lib)))
+  (check "replaced archive contains only the new object"
+    (and (equal (ran "list replaced archive" (run env (list ar "t" lib))) "out.obj\n")
+         (equal (archive-member env ar lib (cat obj ".member")) (lib-reference env src obj)))))
+
+;; A minimal real alien-pkg bundle spec with a relative payload and optional CRLF.
+(def- spec ((eol str)) -> str
+  (string-join (list "# package fixture" "" "app_id example.alienos.files" "version 1 0 0" "app_svn 1" "min_os_svn 1"
+                     "chunk_size 4096" "tier_mask 2" "isolation 0" "dom_sinks_cap 63" "data_schema 1"
+                     "display_name Files" "entry 1 payload/main.bin main" "")
+               eol))
+
+;; Ensure the POSIX package tool builds the same bytes from LF and CRLF manifests.
+(def- package-check ((env h/Env) (dir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((lf (cat dir "/lf.spec")) (crlf (cat dir "/crlf.spec"))
+        (a (cat dir "/lf.bundle")) (b (cat dir "/crlf.bundle")))
+    (check "create payload directory" (sh/mkdir-p (cat dir "/payload")))
+    (write-file (cat dir "/payload/main.bin") "payload bytes\n")
+    (write-file lf (spec "\n"))
+    (write-file crlf (spec "\r\n"))
+    (ran "alien-pkg builds LF manifest" (run env (list "build/alien-pkg" "build" "--spec" lf "--out" a)))
+    (ran "alien-pkg builds CRLF manifest" (run env (list "build/alien-pkg" "build" "--spec" crlf "--out" b)))
+    (check "LF and CRLF specs yield byte-identical packages" (equal (read-file a) (read-file b)))
+    b))
+
+;; Convert an absolute Unix fixture path to Wine's Z drive spelling.
+(def- wine-path ((path str)) -> str (cat "Z:" (s/replace-all path "/" "\\")))
+
+;; Append a Windows program that drives production temp lookup, sibling staging and atomic publication.
+(def- worker-source () -> str
+  (cat "\n(export xa-cli-main)\n"
+       "(def- must ((ok bool) (msg str)) -> bool (if ok t (error msg)))\n"
+       "(def- publish ((dst str) (text str)) (!io !fs-ro !fs !ffi)\n"
+       "  (xawh-with-sibling dst (lambda ((stage str))\n"
+       "    (let ((p (cat stage \"/entry.tmp\"))) (bytes-write-file text p 384) (xawh-publish p dst)))))\n"
+       "(def xa-cli-main () -> i64 (!io !fs-ro !fs !ffi)\n"
+       "  (let* ((args (cdr (sys-argv))) (dst (xawh-full-path (at args 0))) (tmp (at args 1)) (tmp2 (at args 2))\n"
+       "         (src (xawh-full-path (at args 3))) (want (at args 4)) (payload (read-file src)))\n"
+       "    (must (xawh-setenv \"TEMP\" tmp) \"setting TEMP failed\")\n"
+       "    (must (xawh-setenv \"TMP\" tmp2) \"setting TMP failed\")\n"
+       "    (xawh-with-temp (lambda ((d str))\n"
+       "      (must (equal (xawh-parent d) (xawh-full-path tmp2)) \"TMP did not take precedence\")\n"
+       "      (bytes-write-file payload (cat d \"/input.aln\") 384)))\n"
+       "    (must (xawh-with-wide \"TMP\" (lambda ((k int)) (fx> (xawh-c-setenv k 0) 0))) \"clearing TMP failed\")\n"
+       "    (xawh-with-temp (lambda ((d str))\n"
+       "      (must (equal (xawh-parent d) (xawh-full-path tmp)) \"TEMP was not used when TMP was absent\")))\n"
+       "    (must (xawh-with-wide \"TEMP\" (lambda ((k int)) (fx> (xawh-c-setenv k 0) 0))) \"clearing TEMP failed\")\n"
+       "    (must (xawh-setenv \"USERPROFILE\" tmp2) \"setting USERPROFILE failed\")\n"
+       "    (xawh-with-temp (lambda ((d str))\n"
+       "      (must (equal (xawh-parent d) (xawh-full-path tmp2)) \"USERPROFILE fallback failed\")))\n"
+       "    (must (equal (parse-lisp payload) (list 83)) \"CRLF source parse failed\")\n"
+       "    (publish dst payload)\n"
+       "    (publish dst want)\n"
+       "    (print \"win64-cache-worker OK\")\n"
+       "    0))\n"))
+
+;; Exercise Windows writers and package handling, plus the archive consumer when its input is available.
+(def- wine-check ((env h/Env) (tools h/Tools) (dir str) (lib str) (bundle str) (st (list i64))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((driver (cat dir "/cache_worker.aln")) (obj (cat dir "/worker.obj")) (exe (cat dir "/worker.exe"))
+         (input (cat dir "/crlf source.aln"))
+         (cache (cat dir "/cache " (s/hex-to-bytes "c3a9"))) (dst (cat cache "/entry.mc3"))
+         (temp-root (cat dir "/TEMP root")) (tmp2 (cat dir "/TMP root"))
+         (worker (list exe (wine-path dst) (wine-path temp-root) (wine-path tmp2) (wine-path input))))
+    (check "create Windows cache and temp roots" (and (sh/mkdir-p cache) (sh/mkdir-p temp-root) (sh/mkdir-p tmp2)))
+    (write-file input ";; CRLF input\r\n83\r\n")
+    (write-file driver (cat (read-file "tools/cli/xa_windows_host.aln") (worker-source)))
+    (ran "cross-compile the Windows publication worker" (run env (obj-args driver obj nil)))
+    (ran "link the Windows publication worker" (setup/link env tools obj exe nil 0))
+    (write-file dst "preexisting cache entry")
+    (let ((probe (ran "Win64 cache and temp worker" (wine-run env tools (append worker (list "first"))))))
+      (check "native worker checks TMP, TEMP and fallback and replaces the cache entry twice"
+        (and (s/contains probe "win64-cache-worker OK") (equal (read-file dst) "first")))
+      (let ((cmd (cons (h/tools-runner tools) worker)))
+        (concurrent env (h/wine-vars env tools) (append cmd (list "left")) (append cmd (list "right"))))
+      (let ((last (read-file dst))) (check "Windows cache entry contains one complete write" (or (equal last "left") (equal last "right"))))
+      (check "Windows writers left no staging directories"
+        (and (null (sys-readdir temp-root)) (null (sys-readdir tmp2)) (equal (sys-readdir cache) (list "entry.mc3"))))
+      (if (equal lib "") nil (wine-archive-check env tools dir lib))
+      (win-pkg-parser env tools dir)
+      (win-pkg env tools dir bundle (tally3-check st "native cache writers and package parser" t)))))
+
+;; Link and run a consumer of the updated COFF archive.
+(def- wine-archive-check ((env h/Env) (tools h/Tools) (dir str) (lib str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((linked (cat dir "/archive.exe")) (caller (cat dir "/caller.aln")) (caller-obj (cat dir "/caller.obj")))
+    (write-file caller
+      "(extern-c answer \"cache_answer\" () -> i64)\n(def xa-cli-main () -> i64 (!io !ffi) (print (str (answer))) 0)\n")
+    (ran "compile a consumer of the replacement archive" (run env (obj-args caller caller-obj nil)))
+    (ran "link a program against the replaced COFF archive" (setup/link env tools caller-obj linked (list lib) 0))
+    (check "Win64 program linked from archive runs the updated module"
+      (equal (s/trim (ran "run linked archive under Wine" (wine-run env tools (list linked)))) "57"))))
+
+;; Run a Windows consumer with the same prefix, file capture and timeout for each invocation.
+(def- wine-run ((env h/Env) (tools h/Tools) (argv (list str))) -> h/Run (!fs-ro !exec !try)
+  (h/run-file env (h/wine-vars env tools) 90 (cat (h/env-dir env) "/wine-command") (cons (h/tools-runner tools) argv)))
+
+;; Run the actual spec parser with native file reads.
+(def- win-pkg-parser ((env h/Env) (tools h/Tools) (dir str)) (!io !fs !fs-ro !exec !try)
+  (let* ((src (cat dir "/pkg_parser.aln")) (obj (cat dir "/pkg_parser.obj")) (exe (cat dir "/pkg_parser.exe"))
+         (driver (read-file "tools/scripts/alien-pkg.aln"))
+         (entry "(def xa-cli-main "))
+    (check "locate the package driver entry" (s/contains driver entry))
+    (write-file src
+      (cat (s/replace-all driver entry "(def- pkg-command-main ")
+           "\n(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+           "  (let* ((a (cadr (sys-argv))) (b (nth 2 (sys-argv)))\n"
+           "         (lf (spec-of a (read-file a))) (crlf (spec-of b (read-file b))))\n"
+           "    (if (and (equal (spec-lines lf) (spec-lines crlf))\n"
+           "             (equal (sget crlf \"version\") (list \"1\" \"0\" \"0\")))\n"
+           "      (progn (print \"win64-package-parser OK\") 0) 1)))\n"))
+    (ran "cross-compile the native manifest parser"
+      (run env (obj-args src obj (list "--shake" "--lib-dir" "lib" "--lib-dir" "tools/scripts"))))
+    (ran "link the native manifest parser" (setup/link env tools obj exe nil 0))
+    (check "native alien-pkg parser agrees on LF and CRLF manifests"
+      (equal (s/trim (ran "run native alien-pkg parser"
+                      (wine-run env tools (list exe (wine-path (cat dir "/lf.spec")) (wine-path (cat dir "/crlf.spec"))))))
+             "win64-package-parser OK"))))
+
+;; Build the actual driver at each optimization level and compare its binary bundle without text normalization.
+(def- pkg-build ((env h/Env) (dir str) (opt str) (win bool) (tools h/Tools) (want str) (st (list i64))) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((src "tools/scripts/alien-pkg.aln") (tag (cat (if win "Win64 " "Linux ") opt))
+         (base (cat dir (if win "/pkg-win" "/pkg-linux") opt)) (obj (cat base ".obj")) (exe (cat base ".exe")) (out (cat base ".bundle"))
+         (flags (list opt "--shake" "--lib-dir" "lib")))
+    (if win
+      (progn
+        (ran (cat "cross-compile alien-pkg " opt) (run env (obj-args src obj flags)))
+        (ran (cat "link Win64 alien-pkg " opt) (setup/link env tools obj exe nil 0)))
+      (ran (cat "compile Linux alien-pkg " opt) (run env (append (list "build/alien" "--file" src "--bin" exe) flags))))
+    (ran (cat tag " alien-pkg builds a CRLF manifest")
+      (if win (h/run-file env (h/wine-vars env tools) 90 (cat exe ".run")
+                (list "env" "-C" dir (h/tools-runner tools) exe "build" "--spec" "/crlf.spec" "--out" (cat "/" (sh/basename out))))
+        (run env (list exe "build" "--spec" (cat dir "/crlf.spec") "--out" out))))
+    (tally3-check st (cat tag " package bytes agree with the POSIX fixture") (setup/exact? want (read-file out)))))
+
+;; The driver refuses paths through links; a private T drive gives it a direct path on Windows.
+(def- win-pkg ((env h/Env) (tools h/Tools) (dir str) (bundle str) (st (list i64))) -> (list i64) (!io !fs-ro !exec !try)
+  (ran "map drive T" (run env (list "ln" "-s" "--" dir (cat (h/env-prefix env) "/dosdevices/t:"))))
+  (let* ((want (read-file bundle)) (s1 (pkg-build env dir "-O1" t tools want st)))
+    (pkg-build env dir "-O2" t tools want s1)))
+
+;; Compile from a private scratch tree, with both cache and output directories containing spaces and UTF-8.
+(def- suite ((env h/Env) (tools h/Tools) (host-strict bool)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (cat (h/env-dir env) "/win64 " (s/hex-to-bytes "c3a9"))) (src (cat dir "/main.aln")) (dep (cat dir "/val.aln"))
+         (rival (cat dir "/rival.aln")) (lib-src (cat dir "/library.aln")) (out (cat dir "/shared object.obj")) (archive (cat dir "/win64 archive.lib"))
+         (cache (cat dir "/module cache")) (stdlib (cat dir "/absent stdlib cache")))
+    (check "create private spaced UTF-8 roots" (and (sh/mkdir-p dir) (sh/mkdir-p cache)))
+    (ran "make module cache private" (run env (list "chmod" "0700" dir cache)))
+    (write-file src "(import val :as v)\r\n(def main () !io (print (str (v/answer))))\r\n")
+    (write-file rival "(def main () !io (print (str 91)))\r\n")
+    (write-module dep 11)
+    (cache-checks env dir src dep out cache stdlib)
+    (stale-check env cache src out stdlib)
+    (write-module dep 41)
+    (race-check env dir src rival out (cache-flags cache stdlib))
+    (let* ((ar (path-tool "ar"))
+           (s1 (tally3-check (list 0 0 0) "Win64 cache checks and concurrent writers" t))
+           (s2 (cond (ar (write-file lib-src "(import val :as v)\r\n(def answer () -> i64 (v/answer))\r\n(export-c \"cache_answer\" answer () -> i64)\r\n")
+                         (archive-check env ar lib-src dep out archive)
+                         (tally3-check s1 "Win64 archive build and replacement" t))
+                 (host-strict (tally3-check s1 "Win64 archive checks: ar not found" nil))
+                 (t (tally3-skip s1 "Win64 archive checks" "ar not found"))))
+           (bundle (package-check env dir)) (want (read-file bundle))
+           (s3 (tally3-check s2 "tampered bundle bytes are refused" (and (fx> (len want) 0) (h/tampering-refused? (setup/framed want)))))
+           (s4 (pkg-build env dir "-O1" nil tools want s3)) (s5 (pkg-build env dir "-O2" nil tools want s4)))
+      (if (equal (h/missing tools) "") (wine-check env tools dir (if ar archive "") bundle s5) s5))))
+
+;; Require the old optional host tools under the same conditions as before, in addition to the common policy.
+(def- main-with-tools ((args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((strict (require-host-tools? args)) (tools (h/find-tools))
+         (preflight (h/refuse "win64_cache_pkg" args (h/parent-pid) tools (or (h/strict? args) (explicit? "ALIEN_WINE") (explicit? "ALIEN_WIN64_LINK")))))
+    (cond ((fx>= preflight 0) preflight)
+      ((null (path-tool "timeout"))
+       (h/finish "win64_cache_pkg" strict (tally3-skip (list 0 0 0) "Win64 cache and package checks" "timeout not found")))
+      ;; A private child of an arbitrary TMPDIR is not enough: the compiler checks every ancestor of the cache.
+      (t (h/suite-main-in "win64_cache_pkg" args 250 "/tmp"
+           (lambda ((env h/Env) (actual h/Tools)) -> (list i64) (suite env actual strict)))))))
+
+;; Resolve the old wrapper override explicitly, including when another linker option is present.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (given (sh/getenv-or "ALIEN_WIN64_LINK" "")) (explicit (explicit? "ALIEN_WIN64_LINK"))
+         (wrapper (cond (explicit (first-exe (list given)))
+                    ((explicit? "LLD_LINK") "") (t (first-exe (list "win64-link" "win64-link.sh"))))))
+    (if (and explicit (equal wrapper ""))
+      (progn (print-err (cat "[FAIL] ALIEN_WIN64_LINK names " given ", which is not a program")) 1)
+      (setup/with-tool-env (if (equal wrapper "") nil (list (cons "WIN64_LINK" (sh/path-join (sh/cwd) wrapper)))) t "."
+        "tests/multi_target/toolchain/win64_cache_pkg_suite.aln" args (lambda () -> i64 (main-with-tools args))))))

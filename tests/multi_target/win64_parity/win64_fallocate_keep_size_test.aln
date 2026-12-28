@@ -1,105 +1,71 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Compile the allocation probe for Linux and Win64 ACR. Run each Windows binary three times.
-;;; WIN64_RUN and WINESERVER override Wine. WIN64_LINK is a linker wrapper taking an object and executable.
-;;; Otherwise lld-link and the MinGW import libraries are used. --expect-unsupported checks Wine's ENOSYS path.
+;;; See win64_parity_harness.aln for the tool and skip settings. WIN64_STOCK_LINK optionally links the stock file helper.
+;;; --expect-unsupported checks Wine's ENOSYS path; --instrumented checks the reservation synchronization adapter.
 
-(import mt_test_helpers :only (first-exe mingw-import-libs which-or-empty))
+(import mt_test_helpers :only (first-exe tally3-check tally3-skip))
 (import sh :as sh)
 (import str :as s)
+(import win64_parity_harness :as h)
+(import win64_suite_setup :as setup)
 
-;; Stop the private Wine server on suite exit, including incomplete startup.
-(def- stop-wine (dir vars server) !exec
-  (sh/exec-in-dir dir vars (list "timeout" "15" server "-k") "")
-  (sh/exec-in-dir dir vars (list "timeout" "30" server "-w") ""))
+;; Keep stdout a pipe for the ESPIPE check, even when the harness captures it in a file. Preserve the probe's status.
+(def- probe ((env h/Env) (vars h/Vars) (b h/Build) (argv (list str)) (n i64)) -> h/Run (!fs-ro !exec !try)
+  (let ((pipe "cd \"$1\" && status=$2 && shift 2 || exit 1; (\"$@\"; echo $? >\"$status\") | cat; test -s \"$status\" && exit \"$(cat \"$status\")\"; exit 1")
+        (base (h/file-of env b (cat ".run-" (str n)))))
+    (h/run-file env vars 60 base (append (list "/bin/sh" "-c" pipe "sh" (h/env-dir env) (cat base ".status")) argv))))
 
-;; Keep stdout a pipe for the ESPIPE check, even when the test runner captures it in a file.
-(def- checked-run (dir vars cmd label) (!io !fs-ro !exec !try)
-  (let* ((pipe "status=run.status; (timeout -k 5 60 \"$@\"; echo $? > \"$status\") | cat; test -s \"$status\" && exit \"$(cat \"$status\")\"; exit 1")
-         (r (sh/exec-in-dir dir vars (append (list "sh" "-c" pipe "sh") cmd) "")))
-    (if (and (fx= (at r 0) 0) (equal (at r 1) "fallocate-keep-size OK\n"))
-      (print (cat "[PASS] " label))
-      (error (cat label ": exit " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+;; Each invocation must complete on its first attempt and print exactly the known answer.
+(def- check-probe ((st (list i64)) (b h/Build) (n i64) (r h/Run) (want str)) -> (list i64) !io
+  (let ((st1 (h/check-run st (cat (h/label b) " run " (str n)) r)))
+    (tally3-check st1 (cat (h/label b) " run " (str n) " prints the same bytes") (setup/exact? want (at r 1)))))
 
-;; Execute a bounded compiler or linker and report its diagnostics on failure.
-(def- checked-command (label cmd) (!exec !try)
-  (let ((r (sh/exec-cmd (append (list "timeout" "-k" "5" "180") cmd) "")))
-    (if (fx= (at r 0) 0) t (error (cat label ": exit " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+;; Compare all three Wine runs with the Linux oracle, without retries or newline conversion.
+(def- wine-probes ((st (list i64)) (env h/Env) (tools h/Tools) (b h/Build) (mode str) (want str) (n i64)) -> (list i64) (!io !fs-ro !exec !try)
+  (if (fx> n 3) st
+    (let ((r (probe env (h/wine-vars env tools) b (list (h/tools-runner tools) (h/file-of env b ".exe") mode ".\\fallocate-host.exe") n)))
+      (wine-probes (check-probe st b n r want) env tools b mode want (fx+ n 1)))))
 
-;; Compile both targets even when the Wine tools are missing.
-(def- compile-one (source opt out win) (!exec !try)
-  (checked-command (cat "compile " opt)
-    (append (list "build/alien" "--acr" opt "--lib-dir" "lib" "--lib-dir" "tests/acr" "--file" source)
-      (if win (list "--target" "win64" "--out-obj" out) (list "--bin" out)))))
+;; Link the stock companion without sending ACR-only options to a wrapper. Its filename is part of the probe's argv.
+(def- stock-host ((st (list i64)) (env h/Env) (tools h/Tools) (stock str)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((b (car (h/builds (list "fallocate_keep_size_host") "-O1" t)))
+         (s1 (h/check-compiled st env (list b) (h/compile-all env "tests/multi_target/win64_parity" (list b))))
+         (linker (if (equal stock "") tools (h/make-tools "" "" (list stock) nil "" ""))))
+    (h/check-run s1 "link native file host" (setup/link env linker (h/file-of env b ".obj") (cat (h/env-dir env) "/fallocate-host.exe") nil 0))))
 
-;; Use the same entry and stack size as the production CLI.
-(def- link-one (wrapper lld libs obj exe) (!exec !try)
-  (checked-command "link Win64"
-    (if (equal wrapper "")
-      (append (list lld "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608" (cat "/out:" exe) obj) libs)
-      (list wrapper obj exe))))
+;; Compile both targets even without Wine, and use Linux -O1 as the exact byte oracle for Linux -O2 and every Windows run.
+(def- suite ((env h/Env) (tools h/Tools) (mode str) (stock str)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((more (h/make-more "" (list "--acr" "--lib-dir" "tests/acr") nil nil 0))
+         (l1 (h/make-build "fallocate_keep_size" "-O1" nil more)) (l2 (h/make-build "fallocate_keep_size" "-O2" nil more))
+         (w1 (h/make-build "fallocate_keep_size" "-O1" t more)) (w2 (h/make-build "fallocate_keep_size" "-O2" t more))
+         (all (list l1 l2 w1 w2)) (wins (list w1 w2))
+         (s1 (h/check-compiled (list 0 0 0) env all (h/compile-all env "tests/acr/win64" all)))
+         (r1 (probe env nil l1 (list (h/file-of env l1 ".exe")) 1))
+         (s2 (check-probe s1 l1 1 r1 "fallocate-keep-size OK\n"))
+         (s3 (check-probe s2 l2 1 (probe env nil l2 (list (h/file-of env l2 ".exe")) 1) (at r1 1)))
+         (s4 (tally3-check s3 "tampered allocation output is refused" (h/tampering-refused? (setup/framed (at r1 1))))))
+    (if (not (equal (h/missing tools) "")) s4
+      (let* ((s5 (stock-host s4 env tools stock)) (s6 (h/link-all s5 env wins tools))
+             (s7 (h/check-run s6 "initialize private Wine prefix"
+                   (h/run-file env (h/wine-vars env tools) 60 (cat (h/env-dir env) "/wineboot") (list (h/tools-runner tools) "cmd" "/c" "exit" "0"))))
+             (s8 (wine-probes s7 env tools w1 mode (at r1 1) 1)) (s9 (wine-probes s8 env tools w2 mode (at r1 1) 1)))
+        (tally3-check s9 (if (equal mode "enosys") "Wine FileAllocationInfo ENOSYS path" "Win64 FileAllocationInfo success path") (fx= (nth 1 s9) 0))))))
 
-;; Each invocation must complete on the first attempt.
-(def- run-wine (dir vars cmd opt run) (!io !fs-ro !exec !try)
-  (checked-run dir vars cmd (cat "Win64 ACR " opt " run " (str run)))
-  (if (fx< run 3) (run-wine dir vars cmd opt (fx+ run 1))))
-
-;; Compile and link one optimization level, then run it three times with the same private Wine server.
-(def- run-level (dir source opt wine vars wrapper lld libs mode live) (!io !fs !exec !try)
-  (let* ((out (cat dir "/probe" opt)) (obj (cat out ".obj")) (exe (cat out ".exe")))
-    (compile-one source opt out nil)
-    (compile-one source opt obj t)
-    (checked-run dir nil (list out) (cat "Linux ACR " opt))
-    (if live
-      (progn
-        (link-one wrapper lld libs obj exe)
-        (run-wine dir vars (list wine exe mode ".\\fallocate-host.exe") opt 1)))))
-
-;; Each optimization level gets a Linux control and three Windows runs in order.
-(def- suite (dir source wine server wrapper lld libs mode) (!io !fs !exec !try)
-  (let* ((prefix (cat dir "/prefix"))
-         (vars (list (cons "WINEPREFIX" prefix) (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")))
-         (live (and (not (equal wine "")) (not (equal server ""))
-                 (or (not (equal wrapper "")) (and (not (equal lld "")) (pairp libs))))))
-    (unwind-protect
-      (progn
-        (if live
-          (checked-command "start private Wine prefix"
-            (list "sh" "-c" "log=$1; shift; exec \"$@\" >\"$log\" 2>&1" "sh" (cat dir "/wineboot.log")
-              "env" (cat "WINEPREFIX=" prefix) "WINEDEBUG=-all" "WINEDLLOVERRIDES=mscoree,mshtml=" wine "cmd" "/c" "exit" "0")))
-        (if live
-          (let ((obj (cat dir "/fallocate-host.obj")) (exe (cat dir "/fallocate-host.exe")))
-            (checked-command "compile native file host"
-              (list "build/alien" "--target" "win64" "--file"
-                "tests/multi_target/win64_parity/fallocate_keep_size_host.aln" "--out-obj" obj))
-            (link-one (or (first-exe (list (sh/getenv-or "WIN64_STOCK_LINK" ""))) wrapper) lld libs obj exe)))
-        (run-level dir source "-O1" wine vars wrapper lld libs mode live)
-        (run-level dir source "-O2" wine vars wrapper lld libs mode live)
-        live)
-      (if live
-        (let ((r (stop-wine dir vars server)))
-          (if (not (fx= (at r 0) 0)) (error "private wineserver failed to stop")))))))
-
-;; Run independently from the repository root, with --no-skip for the live gate.
-(def xa-cli-main () (!io !fs !exec !try)
-  (let* ((args (cdr (sys-argv))) (strict (or (member "--no-skip" args) (equal (sh/getenv-or "ALIEN_REQUIRE_WINE" "") "1")
-                                          (and (equal (sh/getenv-or "ALIEN_NO_SKIP" "") "1") (not (equal (sh/getenv-or "CI" "") "true")))))
-         (enosys (member "--expect-unsupported" args))
-         (instrumented (member "--instrumented" args))
-         (wine (first-exe (list (sh/getenv-or "WIN64_RUN" "") (sh/getenv-or "ALIEN_WINE" "") (sh/getenv-or "WINE" "") "wine")))
-         (server (first-exe (list (sh/getenv-or "WINESERVER" "") (cat (sh/dirname wine) "/wineserver") "wineserver")))
-         (wrapper (first-exe (list (sh/getenv-or "WIN64_LINK" ""))))
-         (lld (first-exe (list (sh/getenv-or "LLD_LINK" "") "lld-link")))
-         (libs (or (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" ""))
-                 (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc") (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil)))
-         (src "tests/acr/win64/fallocate_keep_size.aln"))
+;; Preserve the two probe modes and send only the common no-skip option to the harness.
+(def- main-with-tools ((args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((strict (member "--no-skip" args)) (enosys (member "--expect-unsupported" args)) (instrumented (member "--instrumented" args))
+         (given (sh/getenv-or "WIN64_STOCK_LINK" "")) (stock (if (equal (s/trim given) "") "" (first-exe (list given)))))
     (cond
-      ((or (and enosys instrumented)
-           (not (equal (length args) (+ (if (member "--no-skip" args) 1 0)
-                                         (if enosys 1 0) (if instrumented 1 0)))))
+      ((or (and enosys instrumented) (not (equal (length args) (+ (if strict 1 0) (if enosys 1 0) (if instrumented 1 0)))))
        (print-err "usage: win64_fallocate_keep_size_test.aln [--no-skip] [--expect-unsupported | --instrumented]") 2)
-      ((sh/with-temp-dir "alien-win64-fallocate"
-         (lambda (dir) (suite (sh/path-join (sh/cwd) dir) src wine server wrapper lld libs
-                         (cond (enosys "enosys") (instrumented "instrumented") (t "native")))))
-       (print (if enosys "[PASS] Wine FileAllocationInfo ENOSYS path" "[PASS] Win64 FileAllocationInfo success path")) 0)
-      (strict (print-err "[FAIL] Wine, wineserver, or Win64 linker/import libraries missing") 1)
-      (t (print "[SKIP] Wine, wineserver, or Win64 linker/import libraries missing") 0))))
+      ((and (not (equal (s/trim given) "")) (equal stock ""))
+       (print-err (cat "[FAIL] WIN64_STOCK_LINK names " given ", which is not a program")) 1)
+      (t (h/suite-main "win64_fallocate_keep_size" (if strict (list "--no-skip") nil) 240
+           (lambda ((env h/Env) (tools h/Tools)) -> (list i64)
+             (suite env tools (cond (enosys "enosys") (instrumented "instrumented") (t "native")) stock)))))))
+
+;; Always use an isolated Wine prefix for this probe, as it runs a companion process.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (setup/with-tool-env nil t "." "tests/multi_target/win64_parity/win64_fallocate_keep_size_test.aln" args
+      (lambda () -> i64 (main-with-tools args)))))
