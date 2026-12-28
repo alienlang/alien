@@ -18,7 +18,7 @@
 
   ;; A compiled byte DFA: start state, dead state (self-looping row in trans), whether `$` anchors the end,
   ;; minimum/maximum matched byte length (max-len -1 = unbounded), the row-major transition table with 256 entries
-  ;; per state (including the dead row) and one accept flag byte per state.
+  ;; per state (including the dead row; without `$` an accepting state loops on itself) and one accept flag byte per state.
   (struct Dfa (start i64) (dead i64) (anch-end bool) (min-len i64) (max-len i64) (trans str) (acc str))
 
   ;; A compiled 3-segment delimited anchored pattern ^C1{lo1,hi1} b1 C2{lo2,hi2} b2 C3{lo3,hi3}$ (b1 not in C1, b2 not in C3).
@@ -132,8 +132,7 @@
            (cond
              ((fx< n (dfa-min-len d)) nil)
              ((and (fx>= mx 0) (fx> n mx)) nil)
-             ((dfa-anch-end d) (run-end (dfa-trans d) (dfa-acc d) s 0 n (dfa-start d) (dfa-dead d)))
-             (t (run-any (dfa-trans d) (dfa-acc d) s 0 n (dfa-start d) (dfa-dead d))))))
+             (t (run-dfa (dfa-trans d) (dfa-acc d) s 0 n (dfa-start d) (dfa-dead d) (not (dfa-anch-end d)))))))
         ((PRe re) (rx/regex-match-p re s)))))
 
   ;; Verifies s[0..n) against packed 7-byte SWAR words los[k]/chis[k], overlapping the final word at n-7.
@@ -241,27 +240,24 @@
                (run-class (seg3-bad1 g) s 0 p1)
                (run-class (seg3-bad2 g) s (fx+ p1 1) p2))))))
 
-  ;; Runs a `$`-anchored DFA over s[i, n) with a self-looping dead state, unrolled 4 bytes per step via 1x u32 load.
-  (def- run-end ((trans str) (acc str) (s str) (i i64) (n i64) (st i64) (dead i64)) -> bool
+  ;; Runs a DFA over s[i, n), unrolled 4 bytes per step via 1x u32 load. Without a `$` (any) an accepting state loops on
+  ;; itself and ends the run. The dead state loops too, so only a step that keeps its state tests for it; that branch also
+  ;; lets the CPU predict a self-loop (most bytes of `[a-z]+` or of a search) instead of waiting for four dependent loads.
+  (def- run-dfa ((trans str) (acc str) (s str) (i i64) (n i64) (st i64) (dead i64) (any bool)) -> bool
     (cond
-      ((fx= st dead) nil)
+      ((and any (fx= (byte acc st) 1)) t)
       ((fx<= (fx+ i 4) n)
        (let* ((w (bytes-u32-at s i))
               (s1 (byte trans (fx+ (fxshl st 8) (fxand w 255))))
               (s2 (byte trans (fx+ (fxshl s1 8) (fxand (fxshr w 8) 255))))
               (s3 (byte trans (fx+ (fxshl s2 8) (fxand (fxshr w 16) 255))))
               (s4 (byte trans (fx+ (fxshl s3 8) (fxshr w 24)))))
-         (run-end trans acc s (fx+ i 4) n s4 dead)))
-      ((fx< i n) (run-end trans acc s (fx+ i 1) n (byte trans (fx+ (fxshl st 8) (byte s i))) dead))
+         (cond
+           ((not (fx= s4 st)) (run-dfa trans acc s (fx+ i 4) n s4 dead any))
+           ((fx= st dead) nil)
+           (t (run-dfa trans acc s (fx+ i 4) n st dead any)))))
+      ((fx< i n) (run-dfa trans acc s (fx+ i 1) n (byte trans (fx+ (fxshl st 8) (byte s i))) dead any))
       (t (fx= (byte acc st) 1))))
-
-  ;; Runs an unanchored-end DFA over s[i, n): accepts at the first accepting state.
-  (def- run-any ((trans str) (acc str) (s str) (i i64) (n i64) (st i64) (dead i64)) -> bool
-    (cond
-      ((fx= st dead) nil)
-      ((fx= (byte acc st) 1) t)
-      ((fx>= i n) nil)
-      (t (run-any trans acc s (fx+ i 1) n (byte trans (fx+ (fxshl st 8) (byte s i))) dead))))
 
   ;; ---------------------------------------------------------------------------
   ;; Parsing the simple subset
@@ -385,14 +381,10 @@
             (let ((los (car rh)) (his (cdr rh)))
               (cond
                 ((fx= flen 1) (cons (PFSwar2 1 1 0 (byte los 0) (byte his 0) 0 0) 0))
-                ((fx<= flen 3)
-                 (let ((o1 (fx- flen 2)))
-                   (cons (PFSwar2 flen 2 o1 (pack-swar los 0 2 0 nil 0) (pack-swar his 0 2 0 t 0)
-                                  (pack-swar los o1 2 0 nil 0) (pack-swar his o1 2 0 t 0)) 0)))
                 ((fx<= flen 6)
-                 (let ((o1 (fx- flen 4)))
-                   (cons (PFSwar2 flen 4 o1 (pack-swar los 0 4 0 nil 0) (pack-swar his 0 4 0 t 0)
-                                  (pack-swar los o1 4 0 nil 0) (pack-swar his o1 4 0 t 0)) 0)))
+                 (let* ((w (if (fx<= flen 3) 2 4)) (o1 (fx- flen w)))
+                   (cons (PFSwar2 flen w o1 (pack-swar los 0 w 0 nil 0) (pack-swar his 0 w 0 t 0)
+                                  (pack-swar los o1 w 0 nil 0) (pack-swar his o1 w 0 t 0)) 0)))
                 ((fx<= flen 14)
                  (let ((o1 (fx- flen 7)))
                    (cons (PFSwar2 flen 7 o1 (pack-swar los 0 7 0 nil 0) (pack-swar his 0 7 0 t 0)
@@ -423,6 +415,9 @@
   (def- cls-bad-row ((it Item) (i i64) (out !strbuf)) -> !strbuf
     (if (fx>= i 128) (fill out 128 1)
       (cls-bad-row it (fx+ i 1) (strbuf-push-byte! out (if (cset-has? (item-m0 it) (item-m1 it) (item-m2 it) i) 0 1)))))
+
+  ;; The 256-byte bad-byte table of one item.
+  (def- bad-row ((it Item)) -> str (strbuf-to-str (cls-bad-row it 0 (strbuf-new 256))))
 
   ;; Total fixed length of items if every item has lo == hi and total <= max-pos, else -1.
   (def- fixed-len-of ((its (list Item)) (acc i64)) -> i64
@@ -461,9 +456,9 @@
                     (cset-has? (item-m0 i1) (item-m1 i1) (item-m2 i1) b1)
                     (cset-has? (item-m0 i3) (item-m1 i3) (item-m2 i3) b2))
               nil
-              (let ((bad1 (strbuf-to-str (cls-bad-row i1 0 (strbuf-new 256))))
-                    (bad2 (strbuf-to-str (cls-bad-row i2 0 (strbuf-new 256))))
-                    (bad3 (if (fx< r3lo 0) (strbuf-to-str (cls-bad-row i3 0 (strbuf-new 256))) ""))
+              (let ((bad1 (bad-row i1))
+                    (bad2 (bad-row i2))
+                    (bad3 (if (fx< r3lo 0) (bad-row i3) ""))
                     (r3sp (if (fx< r3lo 0) 0 (fx- r3hi r3lo))))
                 (cons (PSeg3 (make-seg3 b1 b2 (item-lo i1) (item-hi i1) (item-lo i2) (item-hi i2)
                                         (item-lo i3) (item-hi i3) r3lo r3sp bad1 bad2 bad3))
@@ -490,7 +485,7 @@
                           0))
                    ((fx< budget 256) nil)
                    (t (cons (PClassRun plen pref (item-lo it) (item-hi it)
-                                       (strbuf-to-str (cls-bad-row it 0 (strbuf-new 256))))
+                                       (bad-row it))
                             256))))))
             (t
              (let ((rem (fixed-len-of rest 0)))
@@ -730,16 +725,19 @@
                 (explore nx col-sigs restart st0 1 (map 1 0) 0 -1 0 (strbuf-new (len col-sigs)) nil lim)
             (if (not ok)
               nil
-              (make-dfa 0 nst anch-end minl maxl
-                        (widen (reverse rows) (byte-cols sg cols-of 0 (strbuf-new 256)) nst
-                               (strbuf-new (fx* 256 (fx+ nst 1))))
-                        (acc-flags states nst fin 0 (strbuf-new (fx+ nst 1))))))))))
+              (let ((acc (acc-flags states nst fin 0 (strbuf-new (fx+ nst 1)))))
+                (make-dfa 0 nst anch-end minl maxl
+                          (widen (reverse rows) (byte-cols sg cols-of 0 (strbuf-new 256)) nst 0 (if anch-end "" acc)
+                                 (strbuf-new (fx* 256 (fx+ nst 1))))
+                          acc))))))))
 
-  ;; Expands rows of per-column entries to 256 entries per state (remapping sentinel 255 to dead) plus the dead row.
-  (def- widen ((rows (list str)) (cols str) (dead i64) (out !strbuf)) -> str
+  ;; Expands rows of per-column entries (state i first) to 256 entries per state (remapping sentinel 255 to dead) plus the
+  ;; dead row. States flagged in halt, the accept flags of a pattern without `$`, loop on themselves.
+  (def- widen ((rows (list str)) (cols str) (dead i64) (i i64) (halt str) (out !strbuf)) -> str
     (if (null rows)
       (strbuf-to-str (fill out 256 dead))
-      (widen (cdr rows) cols dead (widen-row (car rows) cols dead 0 out))))
+      (widen (cdr rows) cols dead (fx+ i 1) halt
+             (if (and (fx< i (string-length halt)) (fx= (byte halt i) 1)) (fill out 256 i) (widen-row (car rows) cols dead 0 out)))))
 
   ;; Appends one state's 256 entries, remapping sentinel 255 to dead.
   (def- widen-row ((row str) (cols str) (dead i64) (b i64) (out !strbuf)) -> !strbuf

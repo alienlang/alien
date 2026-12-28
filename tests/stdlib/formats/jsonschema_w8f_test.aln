@@ -1,5 +1,7 @@
-;;; Wave-8F differential, carry-free SWAR, calendar, bounds, and O(1)-stack Wasm32 parity test for jsonschema_format.
+;;; Wave-8F differential, carry-free SWAR, calendar, bounds, and O(1)-stack Wasm32 parity test for jsonschema_format,
+;;; plus the byte DFA and specialized matchers of jsonschema_dfa checked against the regex engine.
 
+(import jsonschema_dfa :as jdfa)
 (import jsonschema_format :as fmt)
 (import regex :as rx)
 (import result :as res)
@@ -282,6 +284,33 @@
          ((o12 !strbuf) (push-bool (push-bool o11 (fmt/format-known? "uuid")) (fmt/format-known? "nope"))))
     (hex-str (sha256 (strbuf-to-str o12)) 0 (strbuf-new 64))))
 
+;; Compares DFA pattern p with regex re on a run of i "a", core, then a run of j "c", for every i and j up to 9, so
+;; each match and each self-looping run starts and ends in every lane of the 4-byte step and in its tail.
+(def- check-dfa-lanes ((src str) (p jdfa/Pat) (re rx/Regex) (cores (vec str)) (c i64) (i i64) (j i64)) -> i64
+  (cond
+    ((fx>= c (len cores)) 0)
+    ((fx> i 9) (check-dfa-lanes src p re cores (fx+ c 1) 0 0))
+    ((fx> j 9) (check-dfa-lanes src p re cores c (fx+ i 1) 0))
+    (t (let ((s (cat (rep-str "a" i (strbuf-new 16)) (at cores c) (rep-str "c" j (strbuf-new 16)))))
+         (if (eq (jdfa/pat-search p s) (rx/regex-match-p re s))
+           (check-dfa-lanes src p re cores c i (fx+ j 1))
+           (error (cat "jsonschema_w8f_test FAIL: dfa " src " on " s)))))))
+
+;; Runs check-dfa-lanes for each pattern, which must compile to the general DFA when general and else to a specialized matcher.
+(def- check-dfas ((pats (list str)) (general bool) (cores (vec str))) -> i64
+  (if (null pats)
+    0
+    (let ((src (car pats)))
+      (match (jdfa/pattern-compile src 65536)
+        ((res/Err e) (error e))
+        ((res/Ok r)
+         (match (fmt/ecma-to-regex src)
+           ((res/Err e) (error e))
+           ((res/Ok re)
+            (let* ((_ (assert-eq (eq (match (car r) ((jdfa/PDfa _) t) (_ nil)) general) (cat "matcher kind: " src)))
+                   (_ (check-dfa-lanes src (car r) re cores 0 0 0)))
+              (check-dfas (cdr pats) general cores)))))))))
+
 ;; Entrypoint executing all Wave-8F differential, SWAR, calendar, O(1)-stack, and golden-digest assertions.
 (def main () -> str
   (let* ((_ (check-uuid-pairs 0 0))
@@ -289,6 +318,11 @@
          (_ (check-digit-lanes 0 0))
          (_ (check-edges))
          (_ (check-o1-stack))
+         (_ (check-dfas (list "lazy" "^https?://" "a*bc" "x?" "ab+c$" "^[a-c]+-?[0-9]*z?$" "[0-9]{2}x" "^aab" "c$" "^a[a-z]*-c+$" "^[a-c]{2,4}z[a-c]*$" "^[acz]+z[acy]+y[c]+$") t
+                        (vec "" "lazy" "laz" "http://" "https://" "htt" "abbc" "-12z" "zz" "42x" "ab" "-" (cat (bytes-byte 195) (bytes-byte 169)))))
+         (_ (check-dfas (list "^[ab]$" "^[ab]c$" "^a[a-c][c-z]$" "^aa[b-z]c$" "^[ab]a[x-z]{2}c$" "^aa[y-z]{2}c{2}$" "^a[a-z]{5}c$" "^[ab]{8}$"
+                              "^a+$" "^aa[ac]+$" "^[ac]{2}[ac-z]$" "^[acz]{9}$" "^a+z[ac]+z[ac]{1,3}$") nil
+                        (vec "" "a" "b" "z" "zz" "yy" "xz" "bc" "azc" "zcz" "zaccz" "zy" "zccy" "A")))
          (dg (compute-golden-digest))
          (_ (assert-eq (equal dg "b9efcac920bd4557b90cbb00126e89e320a69d4cbb5229202b76087b0ae69f43")
                        (cat "golden digest mismatch: got " dg))))
