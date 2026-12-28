@@ -302,14 +302,28 @@
           ((fx= k 0) (unpack-row-blk! cf kq o 1 0 0 (i64-vec-set st 16 (fx* (s16 u) (fxshr e 14)))))
           (t (unpack-row-blk! cf kq o (fx+ i 1) k (fx+ nw 1) (put-ac! st (fxshr e 6) (s16 u) nw)))))))
 
-  ;; @opt-hot Writes the 1x1 IDCT of blocks bx..bw-1, whose DC is at byte o, as packed pixels from word di. acc gathers four pixels.
-  (def- prog-dc-pixels! ((cf &u8-vec) (q i64) (o i64) (bx i64) (bw i64) (acc i64) (di i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx>= bx bw) dst
-      (let* ((lane (fxand bx 3))
-             (v (fxor acc (fxshl (clamp255 (fx+ 128 (fxshr (fx+ (fx* (s16 (u8-vec-u16-at cf o)) q) 4) 3))) (fxshl lane 3)))))
-        (if (or (fx= lane 3) (fx= (fx+ bx 1) bw))
-          (prog-dc-pixels! cf q (fx+ o 128) (fx+ bx 1) bw 0 (fx+ di 1) (i32-vec-set dst di (to-s32 v)))
-          (prog-dc-pixels! cf q (fx+ o 128) (fx+ bx 1) bw v di dst)))))
+  ;; Dequantized 1x1 IDCT sample of the DC at byte o, in [0, 255].
+  (def- prog-dc-px ((cf &u8-vec) (q i64) (o i64)) -> i64
+    (clamp255 (fx+ 128 (fxshr (fx+ (fx* (s16 (u8-vec-u16-at cf o)) q) 4) 3))))
+
+  ;; @opt-hot Writes the 1x1 IDCT of blocks [o, o-end) as packed pixels from word di.
+  (def- prog-dc-pixels! ((cf &u8-vec) (q i64) (o i64) (o-end i64) (di i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= o o-end)
+      dst
+      (let ((rem (fx- o-end o)))
+        (cond
+          ((fx> rem 384)
+           (prog-dc-pixels! cf q (fx+ o 512) o-end (fx+ di 1)
+                            (i32-vec-set dst di (to-s32 (fxor (prog-dc-px cf q o)
+                                                                (fxor (fxshl (prog-dc-px cf q (fx+ o 128)) 8)
+                                                                      (fxor (fxshl (prog-dc-px cf q (fx+ o 256)) 16)
+                                                                            (fxshl (prog-dc-px cf q (fx+ o 384)) 24))))))))
+          ((fx= rem 128) (i32-vec-set dst di (to-s32 (prog-dc-px cf q o))))
+          ((fx= rem 256)
+           (i32-vec-set dst di (to-s32 (fxor (prog-dc-px cf q o) (fxshl (prog-dc-px cf q (fx+ o 128)) 8)))))
+          (t (i32-vec-set dst di (to-s32 (fxor (prog-dc-px cf q o)
+                                              (fxor (fxshl (prog-dc-px cf q (fx+ o 128)) 8)
+                                                    (fxshl (prog-dc-px cf q (fx+ o 256)) 16))))))))))
 
   ;; Writes the scaled IDCT of block rows by..bh-1 of the row buffer into rows by+dy.. of a packed plane.
   (def- prog-scaled-loop ((cf &u8-vec) (kq i64-vec) (bw i64) (bh i64) (stride4 i64) (cscale i64)
@@ -319,7 +333,7 @@
       ((fx>= bx bw) (prog-scaled-loop cf kq bw bh stride4 cscale 0 (fx+ by 1) dy st dst))
       ((fx= cscale 8)
        (prog-scaled-loop cf kq bw bh stride4 cscale 0 (fx+ by 1) dy st
-                         (prog-dc-pixels! cf (fxshr (i64-vec-ref kq 0) 14) (fxshl (fx* by bw) 7) 0 bw 0 (fx* (fx+ by dy) stride4) dst)))
+                         (prog-dc-pixels! cf (fxshr (i64-vec-ref kq 0) 14) (fxshl (fx* by bw) 7) (fxshl (fx* (fx+ by 1) bw) 7) (fx* (fx+ by dy) stride4) dst)))
       (t (let* ((o (fxshl (fx+ (fx* by bw) bx) 7)) (nw0 (i64-vec-ref st 13))
                 ((s0 !i64-vec) (if (fx> nw0 0) (zero-written! st 0 nw0) st))
                 ((s1 !i64-vec) (scaled-pass1! (unpack-row-blk! cf kq o 0 0 0 (i64-vec-set s0 16 0)) cscale))
