@@ -1,0 +1,50 @@
+;;; Helpers for independent wire vectors, not format encoders.
+(module checked_vectors
+  (import result :as r)
+  (import str :as s)
+  (export check holds outcome raw wire patch repeat slots finish)
+
+  ;; Serialize a checked value, or fail with the exact case name.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": got " (str got) ", expected " (str want)))))
+
+  ;; Require a predicate to hold before adding it to the transcript.
+  (def holds ((name str) (ok bool)) -> str (check name ok t))
+
+  ;; Preserve the distinction between a successful offset and an error message.
+  (def outcome ((answer (r/Result i64 str))) -> str
+    (match answer ((r/Ok n) (cat "ok:" (str n))) ((r/Err msg) msg)))
+
+  ;; Copy one byte string to a typed vector without using a format encoder.
+  (def- copy-octets ((text str) (i i64) (out !u8-vec)) -> !u8-vec
+    (if (fx= i (len text)) out
+      (copy-octets text (fx+ i 1) (u8-vec-set out i (byte text i)))))
+
+  ;; Typed view of a byte string for the checked-codec APIs.
+  (def raw ((text str)) -> u8-vec (copy-octets text 0 (u8-vec-make (len text) 0)))
+
+  ;; Decode an ASCII hex literal and reject a broken fixture literal.
+  (def wire ((hex str)) -> str
+    (let ((data (s/hex-to-bytes hex)))
+      (if (and (stringp data) (fx= (fx* 2 (len data)) (len hex))) data (error (cat "bad fixture hex: " hex)))))
+
+  ;; Replace the same number of octets at an exact byte offset.
+  (def patch ((data str) (i i64) (replacement str)) -> str
+    (let ((j (fx+ i (len replacement))))
+      (if (and (fx>= i 0) (fx<= j (len data))) (cat (sub data 0 i) replacement (sub data j (len data)))
+        (error "fixture patch out of bounds"))))
+
+  ;; Repeat one byte without carrying long padded literals in the fixtures.
+  (def repeat ((n i64) (octet i64)) -> str (bytes-from-tvec (u8-vec-make n octet) 0 n))
+
+  ;; Project exactly the published metadata slots, excluding caller scratch space.
+  (def- slot-list ((meta &i64-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx= i n) (reverse acc) (slot-list meta (fx+ i 1) n (cons (i64-vec-ref meta i) acc))))
+
+  ;; Borrow a record without copying its scratch state into the transcript.
+  (def slots ((meta &i64-vec) (n i64)) -> (list i64) (slot-list meta 0 n nil))
+
+  ;; No case is printed unless all assertions in the fixture succeeded.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (progn (write-stdout text) (write-stdout "complete\n") 0)))

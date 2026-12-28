@@ -1,0 +1,160 @@
+;;; RFC 1950/1951/1952, XZ 1.0.4, and WebAssembly Core binary grammar.
+;;; Python zlib and lzma supplied the checksum and compressed-frame references.
+(import checked_vectors :as w)
+(import gzip_checked :as g)
+(import wasm_checked :as a)
+(import xz_checked :as x)
+
+;; Gzip stored member with independently computed FHCRC and payload CRC32.
+(def- gzip-image () -> str
+  (w/wire (cat "1f8b081e0403020100030600414202007879666f6f00686900c897"
+            "010300fcff616263c241243503000000")))
+
+;; The header offset and byte limits are caller arguments, not hidden defaults.
+(def- gzip ((data str) (flags i64) (extra i64) (text i64) (isize i64) (ratio i64)) -> i64
+  (g/gzip-validate-single (w/raw data) 0 (len data) flags extra text isize ratio))
+
+;; Patch a gzip header field and keep its independently computed FHCRC valid.
+(def- gzip-field ((data str) (at i64) (new str) (crc str)) -> str
+  (w/patch (w/patch data at new) 25 (w/wire crc)))
+
+;; Header rules precede DEFLATE framing, then trailer integrity and limits.
+(def- gzip-cases () -> str
+  (let* ((data (gzip-image)) (buf (w/raw (cat "x" data "y")))
+         (meta (g/gzip-validate-single-into buf 1 44 14 6 3 3 1 (g/gzip-meta-new)))
+         (header (g/gzip-parse-header-into buf 1 28 14 6 3 (g/gzip-meta-new)))
+         (comment-only (w/wire "1f8b0810040302010003686900010300fcff616263c241243503000000")))
+    (cat
+      (w/check "gzip.window-meta" (w/slots meta 10) (list 44 30 16909060 0 3 28 8 891568578 3 3))
+      (w/check "gzip.header-meta" (w/slots header 10) (list 28 30 16909060 0 3 28 0 0 0 3))
+      (w/check "gzip.limits-N" (gzip data 14 6 3 3 1) 43)
+      (w/check "gzip.extra-N+1" (gzip data 14 5 3 3 1) -5)
+      (w/check "gzip.name-N+1" (gzip data 14 6 2 3 1) -6)
+      (w/check "gzip.comment-N" (gzip comment-only 14 6 2 3 1) 29)
+      (w/check "gzip.comment-N+1" (gzip comment-only 14 6 1 3 1) -7)
+      (w/check "gzip.isize-N+1" (gzip data 14 6 3 2 1) -10)
+      (w/check "gzip.ratio" (gzip data 14 6 3 3 0) -10)
+      (w/check "gzip.magic" (gzip (gzip-field data 0 "x" "45be") 14 6 3 3 1) -2)
+      (w/check "gzip.method" (gzip (gzip-field data 2 (w/wire "09") "1c7d") 14 6 3 3 1) -3)
+      (w/check "gzip.reserved" (gzip (gzip-field data 3 (w/wire "3e") "0b05") 14 6 3 3 1) -4)
+      (w/check "gzip.xfl" (gzip (gzip-field data 8 (w/wire "01") "8b5c") 14 6 3 3 1) -4)
+      (w/check "gzip.extra-si2" (gzip (gzip-field data 13 (w/wire "00") "a7be") 14 6 3 3 1) -5)
+      (w/check "gzip.extra-overrun" (gzip (gzip-field data 14 (w/wire "03") "0848") 14 6 3 3 1) -5)
+      (w/check "gzip.name-slash" (gzip (gzip-field data 19 "/" "a49d") 14 6 3 3 1) -6)
+      (w/check "gzip.fhcrc" (gzip (w/patch data 25 (w/wire "c9")) 14 6 3 3 1) -8)
+      (w/check "gzip.deflate-btype" (gzip (w/patch data 27 (w/wire "07")) 14 6 3 3 1) -9)
+      (w/check "gzip.deflate-nlen" (gzip (w/patch data 30 (w/wire "fd")) 14 6 3 3 1) -9)
+      (w/check "gzip.deflate-len-overrun" (gzip (w/patch data 28 (w/wire "0400fbff")) 14 6 3 3 1) -9)
+      (w/check "gzip.deflate-bfinal" (gzip (w/patch data 27 (w/wire "00")) 14 6 3 3 1) -9)
+      (w/check "gzip.crc32" (gzip (w/patch data 35 (w/wire "c3")) 14 6 3 3 1) -8)
+      (w/check "gzip.isize-mismatch" (gzip (w/patch data 39 (w/wire "02")) 14 6 3 3 1) -8)
+      (w/check "gzip.trailing" (gzip (cat data "x") 14 6 3 3 1) -9)
+      (w/check "gzip.trailing-allowed" (gzip (cat data "x") 15 6 3 3 1) 43))))
+
+;; RFC 1950 wrapper has big-endian Adler32, unlike the gzip CRC32 trailer.
+(def- zlib-status ((data str)) -> i64
+  (g/zlib-validate (w/raw data) 0 (len data) 0))
+
+;; Store one block, checking FCHECK, FDICT, DEFLATE and Adler32 separately.
+(def- zlib-cases () -> str
+  (let* ((data (w/wire "7801010300fcff616263024d0127"))
+         (meta (g/zlib-validate-into (w/raw data) 0 14 0 (g/gzip-meta-new))))
+    (cat
+      (w/check "zlib.meta" (w/slots meta 10) (list 14 8 7 0 0 2 8 38600999 0 0))
+      (w/check "zlib.fcheck" (zlib-status (w/patch data 1 (w/wire "00"))) -4)
+      (w/check "zlib.cinfo" (zlib-status (w/patch data 0 (w/wire "881c"))) -3)
+      (w/check "zlib.fdict" (zlib-status (cat (w/wire "782000000000") (sub data 2 14))) -11)
+      (w/check "zlib.adler" (zlib-status (w/patch data 13 (w/wire "26"))) -8))))
+
+;; liblzma stream: CRC32 check, LZMA2 dictionary property 0, one raw chunk "abc".
+(def- xz-image () -> str
+  (w/wire (cat "fd377a585a0000016922de360200210100000000372797d60100026162630000"
+            "c24124350001170307600cbc9042990d010000000001595a")))
+
+;; Return the next offset, not a lossy accept/refuse boolean.
+(def- xz ((data str) (flags i64) (blocks i64) (size i64) (dict i64)) -> i64
+  (x/xz-validate (w/raw data) 0 (len data) flags blocks size dict))
+
+;; Header, block, index, footer and stream padding use separate reference checks.
+(def- xz-cases () -> str
+  (let* ((data (xz-image)) (b (w/raw (cat "x" data (w/repeat 4 0))))
+         (meta (x/xz-validate-into b 1 61 2 1 3 4096 (x/xz-meta-new)))
+         (head (x/xz-validate-header-into b 1 13 2 (x/xz-meta-new))))
+    (cat
+      (w/check "xz.window-meta" (w/slots meta 10) (list 61 1 1 3 4096 37 57 4 0 1))
+      (w/check "xz.header-meta" (w/slots head 10) (list 13 1 0 0 0 0 0 4 0 0))
+      (w/check "xz.limits-N" (xz data 2 1 3 4096) 56)
+      (w/check "xz.block-N+1" (xz data 2 0 3 4096) -6)
+      (w/check "xz.uncomp-N+1" (xz data 2 1 2 4096) -6)
+      (w/check "xz.dict-N+1" (xz data 2 1 3 4095) -8)
+      (w/check "xz.magic" (xz (w/patch data 0 "x") 2 1 3 6144) -2)
+      (w/check "xz.flags-reserved" (xz (w/patch data 6 (w/wire "100138301c7c")) 2 1 3 6144) -3)
+      (w/check "xz.header-crc" (xz (w/patch data 8 (w/wire "68")) 2 1 3 6144) -3)
+      (w/check "xz.check-required" (x/xz-meta-rc (x/xz-validate-header-into
+        (w/raw (w/wire "fd377a585a000000ff12d941")) 0 12 2 (x/xz-meta-new))) -10)
+      (w/check "xz.block-header-crc" (xz (w/patch data 20 (w/wire "36")) 2 1 3 6144) -7)
+      (w/check "xz.block-header-reserved" (xz (w/patch data 12 (w/wire "02042101000000002403d822")) 2 1 3 6144) -7)
+      (w/check "xz.block-header-padding" (xz (w/patch data 12 (w/wire "0200210100010000004d55d7")) 2 1 3 6144) -7)
+      (w/check "xz.filter-id" (xz (w/patch data 12 (w/wire "020022010000000099550350")) 2 1 3 6144) -8)
+      (w/check "xz.chunk-control" (xz (w/patch data 24 (w/wire "03")) 2 1 3 6144) -9)
+      (w/check "xz.block-padding" (xz (w/patch data 31 (w/wire "01")) 2 1 3 6144) -9)
+      (w/check "xz.index-crc" (xz (w/patch data 40 (w/wire "06")) 2 1 3 6144) -5)
+      (w/check "xz.index-lockstep" (xz (w/patch data 36 (w/wire "00011603465117a5")) 2 1 3 6144) -9)
+      (w/check "xz.footer-magic" (xz (w/patch data 55 "x") 2 1 3 6144) -2)
+      (w/check "xz.footer-overrun" (xz (sub data 0 55) 2 1 3 6144) -2)
+      (w/check "xz.footer-crc" (xz (w/patch data 44 (w/wire "91")) 2 1 3 6144) -3)
+      (w/check "xz.footer-backward-size" (xz (w/patch data 44 (w/wire "3e300d8b02000000")) 2 1 3 6144) -4)
+      (w/check "xz.padding-N" (xz (cat data (w/repeat 4 0)) 2 1 3 6144) 60)
+      (w/check "xz.padding-N+1" (xz (cat data (w/repeat 5 0)) 2 1 3 6144) -11)
+      (w/check "xz.trailing-allowed" (xz (cat data "x") 3 1 3 6144) 56))))
+
+;; All LEB values come with their independently known next cursor.
+(def- leb ((hex str) (signed bool)) -> (list i64)
+  (let* ((data (w/wire hex)) (b (w/raw (cat "x" data)))
+         (r (if signed (a/read-s32-leb b 1 (fx+ 1 (len data))) (a/read-u32-leb b 1 (fx+ 1 (len data))))))
+    (list (a/wasmlebres-val r) (a/wasmlebres-next r))))
+
+;; WebAssembly permits nonminimal LEBs, but only five octets for 32-bit values.
+(def- wasm-lebs () -> str
+  (cat
+    (w/check "wasm.uleb-N" (leb "ffffffff0f" nil) (list 4294967295 6))
+    (w/check "wasm.uleb-overflow" (leb "8080808010" nil) (list 0 -3))
+    (w/check "wasm.uleb-N+1" (leb "808080808000" nil) (list 0 -2))
+    (w/check "wasm.uleb-eof" (leb "80" nil) (list 0 -1))
+    (w/check "wasm.uleb-nonminimal" (leb "8000" nil) (list 0 3))
+    (w/check "wasm.sleb-max" (leb "ffffffff07" t) (list 2147483647 6))
+    (w/check "wasm.sleb-min" (leb "8080808078" t) (list -2147483648 6))
+    (w/check "wasm.sleb-pos-overflow" (leb "8080808008" t) (list 0 -3))
+    (w/check "wasm.sleb-neg-overflow" (leb "ffffffff77" t) (list 0 -3))
+    (w/check "wasm.sleb-N+1" (leb "808080808000" t) (list 0 -2))
+    (w/check "wasm.sleb-eof" (leb "80" t) (list 0 -1))
+    (w/check "wasm.sleb-short-neg" (leb "7f" t) (list -1 2))))
+
+;; The section checker starts just after the independently supplied 8-byte header.
+(def- sections ((data str) (mvp bool)) -> i64
+  (a/wasm-validate-sections (w/raw data) 8 (len data) 0 mvp))
+
+;; Type, custom, function and code section envelopes with empty standard vectors.
+(def- wasm-sections () -> str
+  (let* ((hdr (w/wire "0061736d01000000")) (data (cat hdr (w/wire "010100000302c2a20301000a0100"))))
+    (cat
+      (w/holds "wasm.module" (a/wasm-module-envelope-valid? (w/raw data) t))
+      (w/check "wasm.header-magic" (a/wasm-module-envelope-valid? (w/raw (w/patch data 1 "x")) t) nil)
+      (w/check "wasm.header-version" (a/wasm-module-envelope-valid? (w/raw (w/patch data 4 (w/wire "02"))) t) nil)
+      (w/check "wasm.header-short" (a/wasm-module-envelope-valid? (w/raw (sub hdr 0 7)) t) nil)
+      (w/check "wasm.section-N" (sections data t) 22)
+      (w/check "wasm.section-N+1" (sections (sub data 0 21) t) -3)
+      (w/check "wasm.section-bad-length" (sections (cat hdr (w/wire "0180")) t) -3)
+      (w/check "wasm.custom-name-length" (sections (w/patch data 13 (w/wire "03")) t) -3)
+      (w/check "wasm.custom-utf8" (sections (w/patch data 15 (w/wire "61")) t) -3)
+      (w/check "wasm.custom-empty" (sections (cat hdr (w/wire "000100")) t) 11)
+      (w/check "wasm.section-id" (sections (w/patch data 19 (w/wire "0e")) t) -1)
+      (w/check "wasm.section-duplicate" (sections (w/patch data 16 (w/wire "01")) t) -2)
+      (w/check "wasm.section-order" (sections (cat hdr (w/wire "030100010100")) t) -2)
+      (w/check "wasm.data-count-modern" (sections (cat hdr (w/wire "0c01000a0100")) nil) 14)
+      (w/check "wasm.data-count-mvp" (sections (cat hdr (w/wire "0c01000a0100")) t) -1)
+      (w/check "wasm.section-bounds" (a/wasm-validate-sections (w/raw data) 8 23 0 t) -1))))
+
+;; Include only asserted values in the transcript.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (gzip-cases) (zlib-cases) (xz-cases) (wasm-lebs) (wasm-sections))))

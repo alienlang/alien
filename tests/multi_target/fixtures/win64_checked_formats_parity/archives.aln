@@ -1,0 +1,169 @@
+;;; Python tarfile (USTAR), zipfile (PKWARE APPNOTE), and sqlite3 (file format 3)
+;;; supplied the wire records below. No extractor, OS path probe, or DB is run.
+(import checked_vectors :as w)
+(import sqlite_checked :as s)
+(import tar_checked :as t)
+(import zip_checked :as z)
+
+;; 512-byte POSIX header, its three data octets, and one zero-padded block tail.
+(def- tar-entry ((name str) (sum str)) -> str
+  (let ((nul (w/wire "00")))
+    (cat name (w/repeat (fx- 100 (len name)) 0)
+      "0000644" nul "0000000" nul "0000000" nul "00000000003" nul "00000000001" nul
+      sum nul " 0" (w/repeat 100 0) "ustar" nul "00" (w/repeat 247 0)
+      "abc" (w/repeat 509 0))))
+
+;; Replace one header field and install its independently recomputed octal checksum.
+(def- tar-field ((data str) (off i64) (new str) (sum str)) -> str
+  (w/patch (w/patch data off new) 148 sum))
+
+;; Return the exact tar status for the complete supplied span.
+(def- tar ((data str) (flags i64) (entries i64) (entry i64) (total i64)) -> i64
+  (t/tar-validate (w/raw data) 0 (len data) flags entries entry total))
+
+;; Cover separate ustar fields and payload rules with a good checksum except its own case.
+(def- tar-cases () -> str
+  (let* ((entry (tar-entry "ok.txt" "007111")) (end (w/repeat 1024 0)) (data (cat entry end))
+         (two (cat entry (tar-entry "by.txt" "007112") end))
+         (result (t/tar-parse-into (w/raw (cat "x" data "y")) 1 2049 0 1 3 3 (i64-vec-make 14 777)))
+         (link-head (tar-field (w/patch (sub entry 0 512) 124 "00000000000") 156 "2ok.txt" "010260"))
+         (link (cat link-head end))
+         (pax (cat (tar-field (w/patch (sub entry 0 512) 124 "00000000017") 156 "x" "007226")
+                "15 path=ok.txt\n" (w/repeat 497 0) data)))
+    (cat
+      (w/check "tar.window-index" (w/slots result 14) (list 2048 2048 1 3 0 0 0 0 1 513 3 48 420 1))
+      (w/check "tar.entry-count-N" (tar data 0 1 3 6) 2048)
+      (w/check "tar.entry-count-N-at-two" (tar two 0 2 3 6) 3072)
+      (w/check "tar.entry-count-N+1" (tar two 0 1 3 6) -10)
+      (w/check "tar.entry-bytes-N+1" (tar data 0 1 2 3) -11)
+      (w/check "tar.total-bytes-N+1" (tar two 0 2 3 5) -11)
+      (w/check "tar.truncated-block" (tar (sub two 0 2047) 8 2 3 6) -2)
+      (w/check "tar.truncated-end" (tar (sub data 0 2047) 8 1 3 3) -2)
+      (w/check "tar.second-end-block" (tar (w/patch data 1536 "x") 0 1 3 3) -2)
+      (w/check "tar.bad-padding" (tar (w/patch data 515 "x") 0 1 3 3) -12)
+      (w/check "tar.unexpected-trailing" (tar (cat data (w/repeat 512 0)) 0 1 3 3) -12)
+      (w/check "tar.allowed-trailing" (tar (cat data "x") 8 1 3 3) 2048)
+      (w/check "tar.magic" (tar (tar-field data 257 "x" "007114") 0 1 3 3) -3)
+      (w/check "tar.checksum" (tar (w/patch data 153 "2") 0 1 3 3) -4)
+      (w/check "tar.octal" (tar (tar-field data 134 "8" "007116") 0 1 3 3) -5)
+      (w/check "tar.type" (tar (tar-field data 156 "3" "007114") 0 1 3 3) -6)
+      (w/check "tar.mode" (tar (tar-field data 103 "4" "007115") 0 1 3 3) -13)
+      (w/check "tar.directory-size" (tar (tar-field data 156 "5" "007116") 0 1 3 3) -7)
+      (w/check "tar.windows-device" (tar (cat (tar-entry "CON.txt" "007117") end) 0 1 3 3) -7)
+      (w/check "tar.parent-component" (tar (tar-field data 0 "../bad" "006623") 0 1 3 3) -7)
+      (w/check "tar.link-enabled" (tar link 1 1 3 3) 1536)
+      (w/check "tar.link-policy" (tar link 0 1 3 3) -8)
+      (w/check "tar.link-unsafe" (tar (cat (tar-field link-head 157 "../bad" "007772") end) 1 1 3 3) -8)
+      (w/check "tar.pax-enabled" (tar pax 2 1 15 15) 3072)
+      (w/check "tar.pax-policy" (tar pax 0 1 15 15) -6)
+      (w/check "tar.pax-record-length" (tar (w/patch pax 513 "6") 2 1 15 15) -9)
+      (w/check "tar.pax-orphan" (tar (cat (sub pax 0 1024) end) 2 1 15 15) -9))))
+
+;; The two entries have six-byte names, CRC32(abc) = 0x352441c2, and method 0.
+(def- zip-lfh ((name str)) -> str
+  (cat (w/wire "504b030414000000000000002100c2412435030000000300000006000000") name "abc"))
+
+;; Python zipfile's central directory header, with caller-selected local offset.
+(def- zip-cd ((name str) (offset str)) -> str
+  (cat (w/wire "504b0102140314000000000000002100c241243503000000030000000600000000000000000000008001")
+    (w/wire offset) name))
+
+;; Return the exact status for this archive window.
+(def- zip ((data str) (flags i64) (entries i64) (total i64) (ratio i64)) -> i64
+  (z/zip-validate-archive (w/raw data) 0 (len data) flags entries total ratio))
+
+;; Python zipfile DEFLATEs ten or eleven 'a' octets to five compressed bytes.
+(def- zip-deflated ((crc-size str) (deflate str)) -> str
+  (w/wire (cat "504b030414000000080000002100" crc-size "060000006f6b2e747874" deflate
+            "504b0102140314000000080000002100" crc-size
+            "0600000000000000000000008001000000006f6b2e747874504b0506000000000100010034000000290000000000")))
+
+;; Size and CRC copies are patched together where their agreement is not under test.
+(def- zip-cases () -> str
+  (let* ((lfh (zip-lfh "ok.txt")) (cd (zip-cd "ok.txt" "00000000"))
+         (data (cat lfh cd (w/wire "504b0506000000000100010034000000270000000000")))
+         (two (cat lfh (zip-lfh "by.txt") cd (zip-cd "by.txt" "27000000")
+                (w/wire "504b05060000000002000200680000004e0000000000")))
+         (ratio-at (zip-deflated "f0cd114c050000000a000000" "4b4c840100"))
+         (ratio-over (zip-deflated "925d4655050000000b000000" "4b4c840300"))
+         (over (w/patch (w/patch data 18 (w/wire "0400000004000000")) 59 (w/wire "0400000004000000")))
+         (b (w/raw (cat "x" data "y")))
+         (meta (z/zip-validate-archive-into b 1 114 8 1 3 1 (z/zip-meta-new)))
+         (item (z/zip-validate-entry-header-into b 1 114 39 91 39 8 1 (z/zip-meta-new))))
+    (cat
+      (w/check "zip.window-meta" (w/slots meta 10) (list 113 1 39 52 91 3 3 0 39 0))
+      (w/check "zip.entry-meta" (w/slots item 10) (list 91 0 39 36 3 3 891568578 0 85 6))
+      (w/check "zip.count-N" (zip data 8 1 3 1) 113)
+      (w/check "zip.count-N-at-two" (zip two 8 2 6 1) 204)
+      (w/check "zip.count-N+1" (zip two 8 1 6 1) -13)
+      (w/check "zip.total-N+1" (zip two 8 2 5 1) -13)
+      (w/check "zip.ratio-N" (zip ratio-at 0 1 11 2) 115)
+      (w/check "zip.ratio-N+1" (zip ratio-over 0 1 11 2) -13)
+      (w/check "zip.method-policy" (zip ratio-at 8 1 11 2) -9)
+      (w/check "zip.truncated-eocd" (zip (sub data 0 112) 8 1 3 1) -2)
+      (w/check "zip.eocd-magic" (zip (w/patch data 91 "x") 8 1 3 1) -2)
+      (w/check "zip.multi-disk" (zip (w/patch data 95 (w/wire "01")) 8 1 3 1) -2)
+      (w/check "zip.cd-envelope" (zip (w/patch data 103 (w/wire "33")) 8 1 3 1) -4)
+      (w/check "zip.cd-magic" (zip (w/patch data 39 "x") 8 1 3 1) -5)
+      (w/check "zip.cd-name-length" (zip (w/patch data 67 (w/wire "07")) 8 1 3 1) -5)
+      (w/check "zip.cd-disk" (zip (w/patch data 73 (w/wire "01")) 8 1 3 1) -5)
+      (w/check "zip.lfh-magic" (zip (w/patch data 0 "x") 8 1 3 1) -6)
+      (w/check "zip.data-overrun" (zip over 8 1 4 1) -6)
+      (w/check "zip.crc-disagrees" (zip (w/patch data 14 (w/wire "c3")) 8 1 3 1) -7)
+      (w/check "zip.name-disagrees" (zip (w/patch data 30 "a") 8 1 3 1) -7)
+      (w/check "zip.encryption-policy" (zip (w/patch (w/patch data 6 (w/wire "01")) 47 (w/wire "01")) 8 1 3 1) -8)
+      (w/check "zip.name-windows-device" (zip (w/patch (w/patch data 30 "NUL.tx") 85 "NUL.tx") 8 1 3 1) -10)
+      (w/check "zip.special-mode" (zip (w/patch data 80 (w/wire "20")) 8 1 3 1) -11)
+      (w/check "zip.entry-overlap" (zip (w/patch two 172 (w/wire "00")) 8 2 6 1) -12))))
+
+;; First and second SQLite pages from a fresh DB after CREATE TABLE t(x).
+(def- db-image () -> str
+  (cat (w/wire (cat "53514c69746520666f726d617420330002000101004020200000000100000002"
+                 "0000000000000000000000010000000400000000000000000000000100000000"
+                 "0000000000000000000000000000000000000000000000000000000000000001"
+                 "002e53600d0000000101df0001df"))
+    (w/repeat 369 0) (w/wire "1f0106170f0f012f7461626c65747402435245415445205441424c452074287829")
+    (w/wire "0d00000000020000") (w/repeat 504 0)))
+
+;; Check exactly the DB header and Page-1 cell/freeblock envelope.
+(def- db ((data str) (flags i64) (pages i64) (cells i64)) -> i64
+  (s/sqlite-validate (w/raw data) 0 (len data) flags 512 pages cells))
+
+;; Pin header limits, then distinguish clipping a cell from colliding with a freeblock.
+(def- db-cases () -> str
+  (let* ((data (db-image)) (b (w/raw (cat "z" data)))
+         (meta (s/sqlite-validate-into b 1 1025 14 512 2 1 (s/sqlite-meta-new)))
+         (free (w/patch (w/patch (w/patch data 101 (w/wire "0190")) 105 (w/wire "0190")) 400 (w/wire "00000004"))))
+    (cat
+      (w/check "sqlite.window-meta" (w/slots meta 10) (list 1025 512 512 2 1 4 13 1 479 0))
+      (w/check "sqlite.pages-N" (db data 14 2 1) 1024)
+      (w/check "sqlite.pages-N+1" (db data 14 1 1) -6)
+      (w/check "sqlite.cells-N+1" (db data 14 2 0) -7)
+      (w/check "sqlite.page-size-cap" (db (w/patch data 16 (w/wire "0400")) 14 2 1) -3)
+      (w/check "sqlite.magic" (db (w/patch data 15 "x") 14 2 1) -2)
+      (w/check "sqlite.pages-overrun" (db (sub data 0 1023) 14 2 1) -6)
+      (w/check "sqlite.usable-size-N" (db (w/patch (w/patch (w/patch data 20 (w/wire "20")) 105 (w/wire "01dc")) 108 (w/wire "01dc")) 14 2 1) 1024)
+      (w/check "sqlite.usable-size-N+1" (db (w/patch data 20 (w/wire "21")) 14 2 1) -3)
+      (w/check "sqlite.write-version" (db (w/patch data 18 (w/wire "02")) 14 2 1) -4)
+      (w/check "sqlite.payload-fractions" (db (w/patch data 22 (w/wire "21")) 14 2 1) -4)
+      (w/check "sqlite.schema" (db (w/patch data 47 (w/wire "05")) 14 2 1) -5)
+      (w/check "sqlite.encoding" (db (w/patch data 59 (w/wire "04")) 14 2 1) -5)
+      (w/check "sqlite.reserved" (db (w/patch data 72 "x") 14 2 1) -5)
+      (w/check "sqlite.freelist-forbidden" (db (w/patch (w/patch data 35 (w/wire "02")) 39 (w/wire "01")) 14 2 1) -8)
+      (w/check "sqlite.trailing" (db (cat data "x") 14 2 1) -11)
+      (w/check "sqlite.page-type" (db (w/patch data 100 (w/wire "0c")) 14 2 1) -7)
+      (w/check "sqlite.fragment-N" (db (w/patch data 107 (w/wire "3c")) 14 2 1) 1024)
+      (w/check "sqlite.fragment-N+1" (db (w/patch data 107 (w/wire "3d")) 14 2 1) -7)
+      (w/check "sqlite.cell-at-last" (db (w/patch data 108 (w/wire "01fc")) 14 2 1) 1024)
+      (w/check "sqlite.cell-overrun" (db (w/patch data 108 (w/wire "01fd")) 14 2 1) -9)
+      (w/check "sqlite.freeblock-ok" (db free 14 2 1) 1024)
+      (w/check "sqlite.freeblock-header-range" (db (w/patch free 101 (w/wire "018f")) 14 2 1) -7)
+      (w/check "sqlite.freeblock-too-small" (db (w/patch free 403 (w/wire "03")) 14 2 1) -9)
+      (w/check "sqlite.freeblock-cycle" (db (w/patch free 400 (w/wire "0190")) 14 2 1) -9)
+      (w/check "sqlite.freeblock-cell-overlap" (db (w/patch free 108 (w/wire "0193")) 14 2 1) -10)
+      (w/check "sqlite.error-text" (s/sqlite-err-msg (db (cat data "x") 14 2 1))
+        "sqlite: trailing bytes past db_size_pages * page_size"))))
+
+;; All numbers in the archive transcript have an independent asserted value.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (tar-cases) (zip-cases) (db-cases))))
