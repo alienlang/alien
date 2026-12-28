@@ -1,0 +1,154 @@
+;;; Shared checks, deterministic payloads and monitored clients for win64_http_ws_live_parity_test.aln.
+
+(module live_show
+  (export expect must line check finish pattern ascii-pattern digest show hex parse-dec spawn-monitored collect-clients)
+
+  ;; One hex digit.
+  (def- hex-digit ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Append the bytes of s from i, escaping everything that is not printable ASCII.
+  (def- put-bytes! ((b !strbuf) (s str) (i i64)) -> !strbuf
+    (if (fx>= i (len s)) b
+      (let ((c (byte s i)))
+        (put-bytes!
+          (strbuf-push-str! b
+            (if (and (fx>= c 32) (fx< c 127) (not (fx= c 92))) (bytes-byte c)
+              (cat "\\x" (hex-digit (fxshr c 4)) (hex-digit (fxand c 15)))))
+          s (fx+ i 1)))))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append every element of a vector.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append x. A string carries its byte length with every non-printable byte escaped, so the NUL, CR and
+  ;; high bytes that a text-mode socket would mangle stay visible without ending a transcript line early.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (put-bytes! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x 0))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((vecp x) (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Render a value on one printable line.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; Fail at the operation that broke the transcript, rather than printing a wrong value on both targets.
+  (def (expect a) ((label str) (got a) (want a)) -> a
+    (if (equal got want) got (error (cat "wrong " label ": " (show got) ", expected " (show want)))))
+
+  ;; Require a successful listen, connect, read or write before using its result.
+  (def (must a) ((label str) (value (? a))) -> a
+    (if (null value) (error (cat "missing " label)) value))
+
+  ;; One named case.
+  (def line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; Record a case whose answer is known independently, and stop the program when it is wrong.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (line name got)
+      (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Append bytes i to n of a pattern. The step is coprime with 256 and the slow term moves once per 251
+  ;; bytes, so a lost, repeated or swapped block of any common buffer size changes the bytes that follow.
+  (def- pattern-into! ((b !strbuf) (i i64) (n i64) (seed i64)) -> !strbuf
+    (if (fx>= i n) b
+      (pattern-into!
+        (strbuf-push-byte! b (fxand (fx+ (fx+ (fx* i 37) (fx* seed 17)) (fx* (fx/ i 251) 11)) 255))
+        (fx+ i 1) n seed)))
+
+  ;; n deterministic bytes covering the whole byte range, distinct for each seed.
+  (def pattern ((n i64) (seed i64)) -> str (strbuf-to-str (pattern-into! (strbuf-new n) 0 n seed)))
+
+  ;; Append bytes i to n of a printable pattern, for text messages that must stay valid UTF-8.
+  (def- ascii-into! ((b !strbuf) (i i64) (n i64) (seed i64)) -> !strbuf
+    (if (fx>= i n) b
+      (ascii-into!
+        (strbuf-push-byte! b (fx+ 33 (fxmod (fx+ (fx+ (fx* i 37) (fx* seed 17)) (fx* (fx/ i 251) 11)) 94)))
+        (fx+ i 1) n seed)))
+
+  ;; n deterministic printable ASCII bytes, distinct for each seed.
+  (def ascii-pattern ((n i64) (seed i64)) -> str (strbuf-to-str (ascii-into! (strbuf-new n) 0 n seed)))
+
+  ;; Fold the bytes of s from i into an order-dependent word. A payload is always compared whole before
+  ;; its digest is printed, so the digest only has to keep a large body visible in the transcript.
+  (def- digest-from ((s str) (i i64) (h int)) -> int
+    (if (fx>= i (len s)) h
+      (digest-from s (fx+ i 1) (u64* (u64-rotl (u64-xor h (byte s i)) 23) 11400714819323198485))))
+
+  ;; Digest of a byte string with its length, so a truncated payload cannot agree by accident.
+  (def digest ((s str)) -> any (list (len s) (digest-from s 0 1469598103934665603)))
+
+  ;; Lowercase hexadecimal of a non-negative number, without leading zeros.
+  (def hex ((n i64)) -> str
+    (if (fx< n 16) (hex-digit n) (cat (hex (fxshr n 4)) (hex-digit (fxand n 15)))))
+
+  ;; Decimal value of the digits of s from i, stopping at the first byte that is not a digit.
+  (def parse-dec ((s str) (i i64) (acc i64)) -> i64
+    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (parse-dec s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+      acc))
+
+  ;; ---- Monitored clients ----
+
+  ;; Start client i, but only once the caller monitors it, because monitoring an actor that has already ended
+  ;; reports noproc and loses how it ended. A failure inside body goes to boss with its exact message before
+  ;; the actor ends. The monitor is still what catches a death that no message can describe, such as a kill.
+  (def (spawn-monitored !e) ((boss pid) (i i64) (body (fn () bool !e))) -> pid (!actors !try !e)
+    (let ((p (spawn
+               (lambda ()
+                 (recv-match ('live-client-go t) ((:after 60000) (error "a client was never started")))
+                 (let ((r (xa-try (lambda () (funcall body)))))
+                   (if (eq (at r 0) 'ok) t (send boss (list 'client-failed i (at r 1))))))
+               nil)))
+      (monitor p)
+      (send p 'live-client-go)
+      p))
+
+  ;; Number of the client whose pid is p, or nil when the roster does not hold it.
+  (def- client-id-of ((roster (list (pair i64 pid))) (p pid)) -> (? i64)
+    (cond ((null roster) nil) ((equal (cdr (car roster)) p) (car (car roster))) (t (client-id-of (cdr roster) p))))
+
+  ;; Whether the roster holds client i.
+  (def- client-known? ((roster (list (pair i64 pid))) (i i64)) -> bool
+    (and (pairp roster) (or (fx= (car (car roster)) i) (client-known? (cdr roster) i))))
+
+  ;; Collect reports with tag and normal endings from the clients of roster, failing as soon as one of them
+  ;; fails instead of leaving the caller to call it silent a minute later. The count of endings is zero while
+  ;; clients are only meant to say that they are ready, so an ending then is a failure too. Other mail, such
+  ;; as the endings a WebSocket server reports for its connections, stays in the mailbox.
+  (def collect-clients ((kind str) (tag sym) (roster (list (pair i64 pid))) (reports i64) (endings i64))
+                       -> (map i64 any) !actors
+    (collect-clients-from kind tag roster reports endings (map)))
+
+  ;; `collect-clients` with the reports in hand.
+  (def- collect-clients-from ((kind str) (tag sym) (roster (list (pair i64 pid))) (reports i64) (endings i64)
+                              (acc (map i64 any)))
+                             -> (map i64 any) !actors
+    (if (and (fx= reports 0) (fx= endings 0)) acc
+      (let ((m (recv-match
+                 ((list tg i v) :when (and (eq tg tag) (client-known? roster i)) (list 'report i v))
+                 ((list 'client-failed i msg) :when (client-known? roster i) (list 'failed i msg))
+                 ((list 'down p why) :when (not (null (client-id-of roster p))) (list 'down (client-id-of roster p) why))
+                 ((:after 60000) (error (cat kind " clients never answered"))))))
+        (cond
+          ((eq (car m) 'failed) (error (cat kind " client " (str (nth 1 m)) " failed: " (show (nth 2 m)))))
+          ((eq (car m) 'down)
+           (cond
+             ((and (eq (nth 2 m) 'normal) (fx> endings 0) (has acc (nth 1 m)))
+              (collect-clients-from kind tag roster reports (fx- endings 1) acc))
+             (t (error (cat kind " client " (str (nth 1 m)) " ended " (show (nth 2 m)) " before it was done")))))
+          ((has acc (nth 1 m)) (error (cat kind " client " (str (nth 1 m)) " answered twice")))
+          (t (collect-clients-from kind tag roster (fx- reports 1) endings (put acc (nth 1 m) (nth 2 m))))))))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 !io
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))

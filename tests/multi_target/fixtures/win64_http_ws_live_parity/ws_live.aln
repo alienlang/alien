@@ -1,0 +1,541 @@
+;;; Live WebSocket loopback for win64_http_ws_live_parity_test.aln. A raw socket checks the upgrade and the
+;;; framing byte for byte, because the library at both ends would hide a mistake they share, and library
+;;; clients then move the sizes, fragments and schedules that matter. Ports, masking keys and schedules
+;;; never reach the transcript.
+
+(import acr_net :as net)
+(import acr_ws :as ws)
+(import live_show :as w)
+(import str :as s)
+
+;; One raw frame from the server: whether it finishes its message, its opcode, whether it was masked, the
+;; exact bytes of its header as they arrived, and its payload with any mask already removed. The header
+;; stays whole because decoding a length would hide which form the server chose to write it in.
+(struct Frame (fin bool) (opcode i64) (masked bool) (head str) (payload str))
+
+;; Long enough for a loaded machine, short enough that a hang fails inside the suite budget.
+(def- timeout () -> i64 30000)
+
+;; ---- The server ----
+
+;; Echo each reassembled message, name an unsolicited pong, and report how the connection ended. The path
+;; rides along with that report, so concurrent endings can be told apart without a schedule.
+(def- echo ((conn ws/WsConn) (parent pid)) -> bool !actors
+  (let ((m (w/must "server receive" (ws/acr-ws-recv-timeout conn (timeout)))))
+    (case (ws/wsmessage-kind m)
+      (text (w/expect "server text echo" (ws/acr-ws-send-text conn (ws/wsmessage-data m)) t) (echo conn parent))
+      (binary (w/expect "server binary echo" (ws/acr-ws-send-binary conn (ws/wsmessage-data m)) t) (echo conn parent))
+      (pong (w/expect "server pong note" (ws/acr-ws-send-text conn (cat "saw-pong " (ws/wsmessage-data m))) t)
+            (echo conn parent))
+      (close (send parent (list 'closed (ws/wsconn-path conn) (ws/wsmessage-code m) (ws/wsmessage-data m))) t)
+      (else (send parent (list 'failed (ws/wsconn-path conn) (ws/wsmessage-code m) (ws/wsmessage-data m))) t))))
+
+;; Greet a connection with what the upgrade carried, then echo for as long as it lasts.
+(def- handler ((conn ws/WsConn) (parent pid)) -> bool !actors
+  (progn
+    (w/expect "server greeting"
+      (ws/acr-ws-send-text conn
+        (cat "ready " (ws/wsconn-path conn) " " (get-or (ws/wsconn-headers conn) "x-tag" "none")
+             " " (if (ws/wsconn-is-client conn) "client" "server")))
+      t)
+    (echo conn parent)))
+
+;; The report of one ending, whichever kind it was.
+(def- ending () -> any !actors
+  (recv-match
+    ((list 'closed path code data) (list 'closed path code data))
+    ((list 'failed path code data) (list 'failed path code data))
+    ((:after 60000) (error "the server never reported an ending"))))
+
+;; Endings of k connections, kept by path.
+(def- endings ((k i64) (acc (map str any))) -> (map str any) !actors
+  (if (fx= k 0) acc (let ((e (ending))) (endings (fx- k 1) (put acc (nth 1 e) e)))))
+
+;; ---- A raw client ----
+
+;; A connected socket.
+(def- connect ((port i64)) -> i64 !io (w/must "raw connect" (net/acr-tcp-connect-opt "127.0.0.1" port (timeout))))
+
+;; Write every byte.
+(def- write-all ((fd i64) (data str)) -> bool !io
+  (progn (w/expect "raw write length" (w/must "raw write" (net/acr-tcp-write-opt fd data (timeout))) (len data)) t))
+
+;; Everything the peer sends until it closes.
+(def- read-to-close ((fd i64) (acc str)) -> str !io
+  (let ((part (w/must "raw read" (net/acr-tcp-read-opt fd 65536 (timeout)))))
+    (if (equal part "") acc (read-to-close fd (cat acc part)))))
+
+;; Read until the header block is whole, returning it with whatever frames arrived behind it.
+(def- read-head ((fd i64) (buf str)) -> (pair str str) !io
+  (let ((end (string-find buf "\r\n\r\n" 0)))
+    (if (fx>= end 0) (cons (sub buf 0 (fx+ end 4)) (sub buf (fx+ end 4) (len buf)))
+      (let ((part (w/must "upgrade read" (net/acr-tcp-read-opt fd 65536 (timeout)))))
+        (if (equal part "") (error "the server closed inside the upgrade") (read-head fd (cat buf part)))))))
+
+;; The key and answer of the RFC 6455 example, so the accept value is known before either end computes it.
+(def- rfc-key () -> str "dGhlIHNhbXBsZSBub25jZQ==")
+
+;; An upgrade request for path, with the given version and extra headers.
+(def- upgrade-wire ((path str) (version str) (more str)) -> str
+  (cat "GET " path " HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+       "Sec-WebSocket-Key: " (rfc-key) "\r\nSec-WebSocket-Version: " version "\r\n" more "\r\n"))
+
+;; The fixed masking key of the raw client. A known key makes the masked bytes a check rather than noise.
+(def- mask () -> str (cat (bytes-byte 18) (bytes-byte 52) (bytes-byte 86) (bytes-byte 120)))
+
+;; Payload bytes from i with the masking key applied, which is also how a mask comes off.
+(def- masked-into! ((b !strbuf) (s str) (i i64) (key str)) -> !strbuf
+  (if (fx>= i (len s)) b
+    (masked-into! (strbuf-push-byte! b (fxxor (byte s i) (byte key (fxmod i 4)))) s (fx+ i 1) key)))
+
+;; A payload under a masking key.
+(def- apply-mask ((s str) (key str)) -> str (strbuf-to-str (masked-into! (strbuf-new (len s)) s 0 key)))
+
+;; Two big-endian bytes.
+(def- u16be ((n i64)) -> str (cat (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255))))
+
+;; Eight big-endian bytes of a length that fits in an i64.
+(def- u64be ((n i64) (left i64)) -> str
+  (if (fx= left 0) "" (cat (bytes-byte (fxand (fxshr n (fx* (fx- left 1) 8)) 255)) (u64be n (fx- left 1)))))
+
+;; Length bytes of a frame, in the shortest form the length allows.
+(def- length-wire ((n i64) (masked bool)) -> str
+  (let ((bit (if masked 128 0)))
+    (cond
+      ((fx< n 126) (bytes-byte (fxor bit n)))
+      ((fx< n 65536) (cat (bytes-byte (fxor bit 126)) (u16be n)))
+      (t (cat (bytes-byte (fxor bit 127)) (u64be n 8))))))
+
+;; One client frame, masked as a client must mask it unless the case is about refusing that.
+(def- frame-wire ((opcode i64) (fin bool) (masked bool) (payload str)) -> str
+  (cat (bytes-byte (fxor (if fin 128 0) opcode)) (length-wire (len payload) masked)
+       (if masked (cat (mask) (apply-mask payload (mask))) payload)))
+
+;; Big-endian value of the n bytes of s at i.
+(def- be-at ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx= n 0) acc (be-at s (fx+ i 1) (fx- n 1) (fxor (fxshl acc 8) (byte s i)))))
+
+;; Where the payload of the frame in buf starts and how long it is, or nil while the head is still short.
+(def- frame-shape ((buf str)) -> (? (pair i64 i64))
+  (if (fx< (len buf) 2) nil
+    (let* ((small (fxand (byte buf 1) 127)) (masked (fx> (fxand (byte buf 1) 128) 0))
+           (head (cond ((fx< small 126) 2) ((fx= small 126) 4) (t 10))))
+      (if (fx< (len buf) head) nil
+        (cons (fx+ head (if masked 4 0))
+              (cond ((fx< small 126) small) ((fx= small 126) (be-at buf 2 2 0)) (t (be-at buf 2 8 0))))))))
+
+;; Read one whole frame, returning it with whatever arrived behind it.
+(def- read-frame ((fd i64) (buf str)) -> (pair Frame str) !io
+  (let ((shape (frame-shape buf)))
+    (if (and (not (null shape)) (fx>= (len buf) (fx+ (car shape) (cdr shape))))
+      (let* ((masked (fx> (fxand (byte buf 1) 128) 0))
+             (payload (sub buf (car shape) (fx+ (car shape) (cdr shape)))))
+        (cons (make-frame (fx> (fxand (byte buf 0) 128) 0) (fxand (byte buf 0) 15) masked (sub buf 0 (car shape))
+                (if masked (apply-mask payload (sub buf (fx- (car shape) 4) (car shape))) payload))
+              (sub buf (fx+ (car shape) (cdr shape)) (len buf))))
+      (let ((part (w/must "frame read" (net/acr-tcp-read-opt fd 65536 (timeout)))))
+        (if (equal part "") (error "the server closed inside a frame") (read-frame fd (cat buf part)))))))
+
+;; What a frame prints, with a large payload reduced to its digest after it was compared whole.
+(def- frame-of ((f Frame)) -> any
+  (list (frame-fin f) (frame-opcode f) (frame-masked f)
+    (if (fx> (len (frame-payload f)) 64) (w/digest (frame-payload f)) (frame-payload f))))
+
+;; Send one masked frame and read the answer it earns.
+(def- raw-round ((fd i64) (buf str) (opcode i64) (fin bool) (payload str)) -> (pair Frame str) !io
+  (progn (write-all fd (frame-wire opcode fin t payload)) (read-frame fd buf)))
+
+;; Bytes with the given values, so a header the case expects is written out rather than encoded again.
+(def- bytes-of ((ns (list i64))) -> str
+  (if (null ns) "" (cat (bytes-byte (car ns)) (bytes-of (cdr ns)))))
+
+;; One binary message at a size where the length form is about to change, with the header the server must
+;; put in front of its echo. The payload is compared whole and only its digest printed, while the header
+;; is checked byte for byte: a server that wrote a longer form than the length needs, or that wrote the
+;; extended length in the wrong order, would still decode correctly here.
+(def- length-case ((fd i64) (buf str) (n i64) (seed i64) (head (list i64))) -> (pair str str) !io
+  (let* ((body (w/pattern n seed)) (got (raw-round fd buf 2 t body)) (f (car got)))
+    (cons
+      (w/check (cat "raw length form of " (str n) " bytes")
+        (list (frame-head f) (w/digest (w/expect "raw length bytes" (frame-payload f) body)))
+        (list (bytes-of head) (w/digest body)))
+      (cdr got))))
+
+;; The four sizes around the two changes of form, on one connection and in order. 125 still fits the
+;; seven bits of the second byte, 126 and 65535 take 126 and two big-endian bytes, and 65536 takes 127
+;; and eight. The first byte is 130 throughout, which is a final binary frame with no reserved bit set,
+;; and no header carries a mask, because a server must not mask what it sends.
+(def- length-cases ((fd i64) (buf str)) -> (pair str str) !io
+  (let* ((a (length-case fd buf 125 20 (list 130 125)))
+         (b (length-case fd (cdr a) 126 21 (list 130 126 0 126)))
+         (c (length-case fd (cdr b) 65535 22 (list 130 126 255 255)))
+         (d (length-case fd (cdr c) 65536 23 (list 130 127 0 0 0 0 0 1 0 0))))
+    (cons (cat (car a) (car b) (car c) (car d)) (cdr d))))
+
+;; The upgrade and a whole conversation on a raw socket: the exact 101, the greeting with the custom
+;; header, text, binary frames in the 16-bit and 64-bit length forms, a ping between fragments, an unsolicited pong, and
+;; the close handshake with nothing behind it.
+(def- raw-cases ((port i64)) -> str (!io !actors)
+  (let* ((fd (connect port))
+         (_sent (write-all fd (upgrade-wire "/raw?n=1" "13" "X-Tag: raw-tag\r\n")))
+         (head (read-head fd ""))
+         (greeting (read-frame fd (cdr head)))
+         (text (raw-round fd (cdr greeting) 1 t "hello wire"))
+         (binary-body (w/pattern 200 4))
+         (binary (raw-round fd (cdr text) 2 t binary-body))
+         (big-body (w/pattern 70003 5))
+         (big (raw-round fd (cdr binary) 2 t big-body))
+         (lengths (length-cases fd (cdr big)))
+         (_frag (write-all fd (cat (frame-wire 1 nil t "frag-") (frame-wire 9 t t "mid") (frame-wire 0 t t "done"))))
+         (pong (read-frame fd (cdr lengths)))
+         (joined (read-frame fd (cdr pong)))
+         (free (raw-round fd (cdr joined) 10 t "free"))
+         (closing (raw-round fd (cdr free) 8 t (cat (u16be 1000) "raw done")))
+         (rest (read-to-close fd (cdr closing))))
+    (net/acr-tcp-close fd)
+    (cat
+      (w/check "accept key of the rfc example" (ws/acr-ws-accept-key (rfc-key)) "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+      (w/check "upgrade answer" (car head)
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+      (w/check "raw greeting" (frame-of (car greeting)) (list t 1 nil "ready /raw?n=1 raw-tag server"))
+      (w/check "raw text echo" (frame-of (car text)) (list t 1 nil "hello wire"))
+      (w/check "raw binary echo"
+        (list (frame-fin (car binary)) (frame-opcode (car binary)) (frame-masked (car binary))
+          (w/digest (w/expect "raw binary bytes" (frame-payload (car binary)) binary-body)))
+        (list t 2 nil (w/digest binary-body)))
+      (w/check "raw frame with a 64-bit length"
+        (list (frame-fin (car big)) (frame-opcode (car big)) (frame-masked (car big))
+          (w/digest (w/expect "raw large bytes" (frame-payload (car big)) big-body)))
+        (list t 2 nil (w/digest big-body)))
+      (car lengths)
+      (w/check "pong between fragments" (frame-of (car pong)) (list t 10 nil "mid"))
+      (w/check "fragments rejoined" (frame-of (car joined)) (list t 1 nil "frag-done"))
+      (w/check "unsolicited pong" (frame-of (car free)) (list t 1 nil "saw-pong free"))
+      (w/check "close answer" (list (frame-of (car closing)) rest)
+        (list (list t 8 nil (cat (u16be 1000) "raw done")) ""))
+      (w/check "raw ending" (ending) (list 'closed "/raw?n=1" 1000 "raw done")))))
+
+;; One refused upgrade, as the whole answer the server sends before it closes.
+(def- refused-upgrade ((port i64) (wire str)) -> str !io
+  (let* ((fd (connect port)) (_sent (write-all fd wire)) (got (read-to-close fd "")))
+    (net/acr-tcp-close fd)
+    got))
+
+;; The status line and body of a refusal, which is where the meaning is.
+(def- refusal-of ((wire str)) -> any
+  (let ((end (string-find wire "\r\n\r\n" 0)))
+    (list (sub wire 0 (string-find wire "\r\n" 0)) (s/contains (string-downcase wire) "sec-websocket-version: 13")
+      (if (fx< end 0) "" (sub wire (fx+ end 4) (len wire))))))
+
+;; A connection that upgrades cleanly and then sends one last thing, whether that breaks the framing
+;; rules or closes politely. What comes back is the closing frame, whatever followed it, and the ending
+;; the handler saw, so the wire and the handler have to agree on the code.
+(def- last-frame ((port i64) (path str) (wire str)) -> any (!io !actors)
+  (let* ((fd (connect port))
+         (_sent (write-all fd (upgrade-wire path "13" "")))
+         (head (read-head fd ""))
+         (greeting (read-frame fd (cdr head)))
+         (_bad (write-all fd wire))
+         (closing (read-frame fd (cdr greeting)))
+         ;; Name a data frame here, rather than waiting for a close that a server which accepted the
+         ;; fault has no reason to send.
+         (_close (w/expect "the answer is a closing frame" (frame-opcode (car closing)) 8))
+         (rest (read-to-close fd (cdr closing))))
+    (net/acr-tcp-close fd)
+    (list (frame-opcode (car closing)) (be-at (frame-payload (car closing)) 0 2 0)
+      (sub (frame-payload (car closing)) 2 (len (frame-payload (car closing)))) rest (ending))))
+
+;; Refusals at the upgrade and inside the framing.
+(def- refusal-cases ((port i64)) -> str (!io !actors)
+  (cat
+    (w/check "old version refused" (refusal-of (refused-upgrade port (upgrade-wire "/old" "12" "")))
+      (list "HTTP/1.1 426 Upgrade Required" t "Unsupported WebSocket Version"))
+    (w/check "missing key refused"
+      (refusal-of (refused-upgrade port
+        "GET /nokey HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+      (list "HTTP/1.1 400 Bad Request" nil "Missing or Invalid WebSocket Headers"))
+    (w/check "plain request refused"
+      (refusal-of (refused-upgrade port "GET /plain HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
+      (list "HTTP/1.1 426 Upgrade Required" t "Unsupported WebSocket Version"))
+    (w/check "unmasked client frame"
+      (last-frame port "/unmasked" (frame-wire 1 t nil "plain"))
+      (list 8 1002 "unmasked client frame" "" (list 'failed "/unmasked" 1002 "unmasked client frame")))
+    (w/check "invalid utf-8 text"
+      (last-frame port "/badutf8" (frame-wire 1 t t (cat "bad" (bytes-byte 255) "text")))
+      (list 8 1007 "invalid UTF-8 in text frame" "" (list 'failed "/badutf8" 1007 "invalid UTF-8 in text frame")))
+    (w/check "continuation from nowhere"
+      (last-frame port "/continuation" (frame-wire 0 t t "orphan"))
+      (list 8 1002 "unexpected continuation frame" "" (list 'failed "/continuation" 1002 "unexpected continuation frame")))
+    ;; The payload is all there, so a server that accepted the longer form would echo it instead of closing.
+    (w/check "a length in a longer form than it needs"
+      (last-frame port "/nonminimal"
+        (let ((body (w/pattern 125 24)))
+          (cat (bytes-of (list 130 254 0 125)) (mask) (apply-mask body (mask)))))
+      (list 8 1002 "non-minimal 16-bit payload length" ""
+        (list 'failed "/nonminimal" 1002 "non-minimal 16-bit payload length")))
+    (w/check "a reserved bit set"
+      (last-frame port "/rsv" (let ((wire (frame-wire 1 t t "rsv"))) (cat (bytes-byte 193) (sub wire 1 (len wire)))))
+      (list 8 1002 "non-zero RSV bits" "" (list 'failed "/rsv" 1002 "non-zero RSV bits")))
+    (w/check "a ping that does not finish itself"
+      (last-frame port "/fragping" (frame-wire 9 nil t "mid"))
+      (list 8 1002 "fragmented control frame" "" (list 'failed "/fragping" 1002 "fragmented control frame")))
+    ;; Neither fragment is valid text on its own, and neither is refused on its own. Together they are
+    ;; not valid either, which only a server that checks the rejoined message can notice.
+    (w/check "bad utf-8 split across fragments"
+      (last-frame port "/splitutf8"
+        (cat (frame-wire 1 nil t (cat "bad" (bytes-byte 195))) (frame-wire 0 t t (cat (bytes-byte 255) "text"))))
+      (list 8 1007 "invalid UTF-8 in text message" ""
+        (list 'failed "/splitutf8" 1007 "invalid UTF-8 in text message")))
+    ;; A library client would take the answer in, so the echo of a code that is not 1000 is read raw here.
+    (w/check "a close code that is not 1000 comes back"
+      (last-frame port "/goingaway" (frame-wire 8 t t (cat (u16be 1001) "going away")))
+      (list 8 1001 "going away" "" (list 'closed "/goingaway" 1001 "going away")))))
+
+;; ---- Library clients ----
+
+;; The next message, which must be of the given kind and carry exactly the given bytes.
+(def- receive ((conn ws/WsConn) (kind sym) (want str)) -> str !actors
+  (let ((m (w/must "client receive" (ws/acr-ws-recv-timeout conn (timeout)))))
+    (w/expect "message kind" (ws/wsmessage-kind m) kind)
+    (w/expect "message bytes" (ws/wsmessage-data m) want)))
+
+;; Open a library connection and take its greeting.
+(def- open ((port i64) (path str)) -> (pair ws/WsConn str) (!io !fs-ro !actors)
+  (let ((conn (w/must (cat "websocket connect " path) (ws/acr-ws-connect "127.0.0.1" port path))))
+    (cons conn (receive conn 'text (cat "ready " path " none server")))))
+
+;; Send a binary payload and report the echo, which was compared whole.
+(def- binary-round ((conn ws/WsConn) (payload str)) -> any !actors
+  (progn
+    (w/expect "binary send" (ws/acr-ws-send-binary conn payload) t)
+    (w/digest (receive conn 'binary payload))))
+
+;; Binary messages at the sizes where the frame length changes form, and past 64 KiB.
+(def- size-cases ((conn ws/WsConn) (sizes (list i64))) -> str !actors
+  (if (null sizes) ""
+    (let ((n (car sizes)))
+      (cat (w/check (cat "binary of " (str n) " bytes") (binary-round conn (w/pattern n 6)) (w/digest (w/pattern n 6)))
+        (size-cases conn (cdr sizes))))))
+
+;; Every byte value, in order.
+(def- all-bytes ((i i64)) -> str (if (fx>= i 256) "" (cat (bytes-byte i) (all-bytes (fx+ i 1)))))
+
+;; Text with two, three and four byte characters, written as bytes so the source stays ASCII.
+(def- unicode () -> str
+  (cat "caf" (bytes-byte 195) (bytes-byte 169) " " (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)
+       " " (bytes-byte 240) (bytes-byte 159) (bytes-byte 154) (bytes-byte 128) " " (bytes-byte 230)
+       (bytes-byte 151) (bytes-byte 165) (bytes-byte 230) (bytes-byte 156) (bytes-byte 172)))
+
+;; Text, empty messages, every byte, the length boundaries, and large messages of both kinds.
+(def- message-cases ((conn ws/WsConn)) -> str !actors
+  (let* ((big-text (w/ascii-pattern 70001 8)) (big-binary (w/pattern 100003 9)))
+    (w/expect "empty text send" (ws/acr-ws-send-text conn "") t)
+    (w/expect "empty binary send" (ws/acr-ws-send-binary conn "") t)
+    (w/expect "unicode send" (ws/acr-ws-send-text conn (unicode)) t)
+    (cat
+      (w/check "empty text" (receive conn 'text "") "")
+      (w/check "empty binary" (receive conn 'binary "") "")
+      (w/check "unicode text" (receive conn 'text (unicode)) (unicode))
+      (w/check "every byte" (binary-round conn (cat (all-bytes 0) (all-bytes 0))) (w/digest (cat (all-bytes 0) (all-bytes 0))))
+      (size-cases conn (list 1 125 126 127 255 256 1024 65535 65536))
+      (w/check "binary over 64 kib" (binary-round conn big-binary) (w/digest big-binary))
+      (progn (w/expect "large text send" (ws/acr-ws-send-text conn big-text) t)
+             (w/check "text over 64 kib" (w/digest (receive conn 'text big-text)) (w/digest big-text))))))
+
+;; Send the fragments of one binary message, an empty one among them.
+(def- send-fragments ((conn ws/WsConn) (parts (list str)) (first bool)) -> bool !actors
+  (if (null parts) t
+    (progn
+      (w/expect "fragment send" (ws/acr-ws-send-fragment conn (if first 2 0) (null (cdr parts)) (car parts)) t)
+      (send-fragments conn (cdr parts) nil))))
+
+;; Fragmentation, including a character split across two fragments, and pings of the smallest and
+;; largest sizes a control frame allows. Each ping is answered before the next goes out, because the reader
+;; bounds the pongs it owes and a client that races them may lawfully be answered only once.
+(def- fragment-cases ((conn ws/WsConn)) -> str !actors
+  (let* ((body (w/pattern 90001 11))
+         (parts (list (sub body 0 1) "" (sub body 1 40000) (sub body 40000 40001) (sub body 40001 90001)))
+         (_parts (send-fragments conn parts t))
+         (joined (w/digest (receive conn 'binary body)))
+         (text (unicode)))
+    (w/expect "split character first" (ws/acr-ws-send-fragment conn 1 nil (sub text 0 4)) t)
+    (w/expect "ping inside a message" (ws/acr-ws-ping conn "inside") t)
+    (w/expect "split character rest" (ws/acr-ws-send-fragment conn 0 t (sub text 4 (len text))) t)
+    (let ((pong (receive conn 'pong "inside")) (whole (receive conn 'text text)))
+      (w/expect "empty ping" (ws/acr-ws-ping conn "") t)
+      (let ((empty-pong (receive conn 'pong "")))
+        (w/expect "largest ping" (ws/acr-ws-ping conn (w/ascii-pattern 125 2)) t)
+      (cat
+        (w/check "binary fragments rejoined" joined (w/digest body))
+        (w/check "pong inside a message" pong "inside")
+        (w/check "character split across fragments" whole text)
+        (w/check "empty pong" empty-pong "")
+        (w/check "largest pong" (receive conn 'pong (w/ascii-pattern 125 2)) (w/ascii-pattern 125 2))
+        (w/check "ping past the control limit" (ws/acr-ws-ping conn (w/ascii-pattern 126 2)) nil)
+        (w/check "invalid utf-8 not sent" (ws/acr-ws-send-text conn (cat "bad" (bytes-byte 255))) nil))))))
+
+;; Send numbered messages i to n without waiting for any answer.
+(def- send-numbered ((conn ws/WsConn) (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n) t
+    (progn (w/expect "numbered send" (ws/acr-ws-send-text conn (cat "message-" (str i))) t)
+           (send-numbered conn (fx+ i 1) n))))
+
+;; The answers to messages i to n, which must arrive in the order they were sent.
+(def- receive-numbered ((conn ws/WsConn) (i i64) (n i64)) -> any !actors
+  (if (fx>= i n) nil
+    (cons (receive conn 'text (cat "message-" (str i))) (receive-numbered conn (fx+ i 1) n))))
+
+;; Twenty-four messages in flight at once on one connection, then a clean close the server reports.
+(def- order-cases ((port i64)) -> str (!io !fs-ro !actors)
+  (let* ((opened (open port "/library")) (conn (car opened))
+         (cases (cat (w/check "library greeting" (cdr opened) "ready /library none server")
+                  (message-cases conn) (fragment-cases conn)
+                  (progn (send-numbered conn 0 24)
+                         (w/line "messages keep their order" (receive-numbered conn 0 24))))))
+    (w/expect "library close" (ws/acr-ws-close conn 1000 "done") t)
+    (cat cases (w/check "library ending" (ending) (list 'closed "/library" 1000 "done")))))
+
+;; A close with another code and no reason, on a connection that never sent a message.
+(def- close-cases ((port i64)) -> str (!io !fs-ro !actors)
+  (let* ((opened (open port "/quiet")) (conn (car opened)))
+    (w/expect "quiet close" (ws/acr-ws-close conn 1001 "") t)
+    (cat (w/check "quiet greeting" (cdr opened) "ready /quiet none server")
+      (w/check "quiet ending" (ending) (list 'closed "/quiet" 1001 "")))))
+
+;; ---- Many clients at once ----
+
+;; Connections i to n, all open before any of them sends its message.
+(def- open-many ((port i64) (i i64) (n i64)) -> (list (pair i64 ws/WsConn)) (!io !fs-ro !actors)
+  (if (fx>= i n) nil (cons (cons i (car (open port (cat "/held-" (str i))))) (open-many port (fx+ i 1) n))))
+
+;; Send each held connection its own bytes.
+(def- send-many ((open (list (pair i64 ws/WsConn)))) -> bool !actors
+  (if (null open) t
+    (progn (w/expect "held send" (ws/acr-ws-send-binary (cdr (car open)) (w/pattern (fx+ 2048 (fx* (car (car open)) 8191)) (car (car open)))) t)
+           (send-many (cdr open)))))
+
+;; Read and close the held connections in the order given, keeping each answer by number.
+(def- close-many ((open (list (pair i64 ws/WsConn)))) -> (map i64 any) !actors
+  (if (null open) (map)
+    (let* ((i (car (car open))) (conn (cdr (car open))) (body (w/pattern (fx+ 2048 (fx* i 8191)) i))
+           (got (w/digest (receive conn 'binary body))))
+      (w/expect "held close" (ws/acr-ws-close conn 1000 (cat "held-" (str i))) t)
+      (put (close-many (cdr open)) i got))))
+
+;; Lines for held connections i to n, with the ending the server reported for each.
+(def- held-lines ((got (map i64 any)) (ends (map str any)) (i i64) (n i64)) -> str
+  (if (fx>= i n) ""
+    (cat (w/check (cat "held connection " (str i))
+           (list (get got i) (get ends (cat "/held-" (str i))))
+           (list (w/digest (w/pattern (fx+ 2048 (fx* i 8191)) i))
+             (list 'closed (cat "/held-" (str i)) 1000 (cat "held-" (str i)))))
+      (held-lines got ends (fx+ i 1) n))))
+
+;; Six connections held open together, each with a message in flight, answered in reverse order.
+(def- held-cases ((port i64)) -> str (!io !fs-ro !actors)
+  (let ((conns (open-many port 0 6)))
+    (send-many conns)
+    (let ((got (close-many (reverse conns)))) (held-lines got (endings 6 (map)) 0 6))))
+
+;; One spawned client: it opens its own connection, moves three messages and reports by number.
+(def- spawn-client ((boss pid) (port i64) (i i64)) -> pid (!io !fs-ro !actors !try)
+  (w/spawn-monitored boss i
+    (lambda ()
+      (let* ((conn (car (open port (cat "/actor-" (str i)))))
+             (text (cat "actor " (str i) " " (w/ascii-pattern (fx+ 100 (fx* i 17)) i))))
+        (w/expect "actor text send" (ws/acr-ws-send-text conn text) t)
+        (let* ((a (w/digest (receive conn 'text text)))
+               (b (binary-round conn (w/pattern (fx+ 8192 (fx* i 7919)) i))))
+          (w/expect "actor ping" (ws/acr-ws-ping conn (cat "p" (str i))) t)
+          (let ((c (receive conn 'pong (cat "p" (str i)))))
+            (w/expect "actor close" (ws/acr-ws-close conn 1000 (cat "actor-" (str i))) t)
+            (send boss (list 'client i (list a b c)))))))))
+
+;; Start clients i to n, and keep their roster so the collector can name one that dies. Their reports are
+;; collected with the endings of the client actors, which leaves the endings the server reports for the
+;; connections themselves in the mailbox.
+(def- spawn-clients ((boss pid) (port i64) (i i64) (n i64)) -> (list (pair i64 pid)) (!io !fs-ro !actors !try)
+  (if (fx>= i n) nil (cons (cons i (spawn-client boss port i)) (spawn-clients boss port (fx+ i 1) n))))
+
+;; What the spawned client of number i must report.
+(def- actor-want ((i i64)) -> any
+  (list (w/digest (cat "actor " (str i) " " (w/ascii-pattern (fx+ 100 (fx* i 17)) i)))
+    (w/digest (w/pattern (fx+ 8192 (fx* i 7919)) i)) (cat "p" (str i))))
+
+;; Lines for spawned clients i to n.
+(def- actor-lines ((got (map i64 any)) (ends (map str any)) (i i64) (n i64)) -> str
+  (if (fx>= i n) ""
+    (cat (w/check (cat "actor client " (str i))
+           (list (get got i) (get ends (cat "/actor-" (str i))))
+           (list (actor-want i) (list 'closed (cat "/actor-" (str i)) 1000 (cat "actor-" (str i)))))
+      (actor-lines got ends (fx+ i 1) n))))
+
+;; Eight actor clients at once, which is where a reactor that handed one socket's frames to another
+;; would show.
+(def- actor-cases ((port i64)) -> str (!io !fs-ro !actors !try)
+  (let* ((roster (spawn-clients (self) port 0 8)) (got (w/collect-clients "actor" 'client roster 8 8)))
+    (actor-lines got (endings 8 (map)) 0 8)))
+
+;; ---- The program ----
+
+;; Fresh probe token that only the rebound listener below can answer.
+(def- rebound-token () -> str "fresh-rebound-listener-proof")
+
+;; One try at rebinding port: a fresh TCP listener binds the exact same port, accepts one loopback
+;; connection and exchanges the fresh token both ways, then closes. While the old listener is
+;; still open the fresh bind returns nil, so the try fails instead of mistaking a refused
+;; connection for a released port. A foreign holder fails the same way rather than passing; the
+;; outer run may be tried again with a new ephemeral port.
+(def- rebound-try ((port i64)) -> bool !io
+  (let ((lp (net/acr-tcp-listen-opt port)))
+    (if (null lp)
+      nil
+      (let ((lfd (car lp)))
+        (if (not (fx= (cdr lp) port))
+          (progn (net/acr-tcp-close lfd) nil)
+          (let ((tok (rebound-token)) (ping "fresh-probe-ping") (cfd (net/acr-tcp-connect-opt "127.0.0.1" port 10000)))
+            (if (null cfd)
+              (progn (net/acr-tcp-close lfd) nil)
+              (let ((afd (net/acr-tcp-accept-opt lfd 10000)))
+                (if (null afd)
+                  (progn (net/acr-tcp-close cfd) (net/acr-tcp-close lfd) nil)
+                  (let ((w1 (net/acr-tcp-write-opt cfd ping 10000)) (r1 (net/acr-tcp-read-opt afd (len ping) 10000)))
+                    (if (or (null w1) (not (fx= w1 (len ping))) (not (equal r1 ping)))
+                      (progn (net/acr-tcp-close cfd) (net/acr-tcp-close afd) (net/acr-tcp-close lfd) nil)
+                      (let ((w2 (net/acr-tcp-write-opt afd tok 10000)) (r2 (net/acr-tcp-read-opt cfd (len tok) 10000)))
+                        (progn (net/acr-tcp-close cfd) (net/acr-tcp-close afd) (net/acr-tcp-close lfd)
+                          (and (not (null w2)) (fx= w2 (len tok)) (equal r2 tok)))))))))))))))
+
+;; True when rebinding port succeeds after the server stopped. One attempt waits up to about 11
+;; seconds, because a silent client that connects first holds the probe read for its full
+;; 10-second timeout. Retries ride out a brief close of the old listener, while a listener
+;; that never leaves fails after the wait.
+(def- rebound-on-port? ((port i64) (left i64)) -> bool (!io !actors)
+  (cond
+    ((rebound-try port) t)
+    ((fx<= left 0) nil)
+    (t
+     (progn (recv-match ((:after 200) t)) (rebound-on-port? port (fx- left 1))))))
+
+;; Start a server on an ephemeral port, run every case, then stop it, show that its old port rebinds
+;; and answers a fresh connection, and start another one on that same port.
+(def- run () -> str (!io !fs-ro !actors !try)
+  (let* ((me (self))
+         (srv (w/must "websocket listen" (ws/acr-ws-serve 0 (lambda ((conn ws/WsConn)) (handler conn me)))))
+         (port (ws/acr-ws-port srv))
+         (cases (cat (raw-cases port) (refusal-cases port) (order-cases port) (close-cases port)
+                  (held-cases port) (actor-cases port)))
+         (stopped (w/expect "websocket stop" (ws/acr-ws-stop srv) t))
+         (gone (rebound-on-port? port 25))
+         (again (w/must "websocket listen again" (ws/acr-ws-serve port (lambda ((conn ws/WsConn)) (handler conn me)))))
+         (opened (open (ws/acr-ws-port again) "/again")))
+    (w/expect "again close" (ws/acr-ws-close (car opened) 1000 "again") t)
+    (let ((end (ending)) (stopped-again (w/expect "websocket stop again" (ws/acr-ws-stop again) t)))
+      (cat cases
+        (w/check "the stopped port rebinds and answers a fresh connection" gone t)
+        (w/check "server restarts" (list stopped stopped-again (cdr opened) end)
+          (list t t "ready /again none server" (list 'closed "/again" 1000 "again")))))))
+
+;; Print only stable protocol values, independently of the ephemeral port and of every schedule.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (w/finish (run)))

@@ -1,0 +1,558 @@
+;;; Live HTTP/1.1 loopback for win64_http_ws_live_parity_test.aln. One server on an ephemeral port answers
+;;; the library client, raw sockets that check the wire themselves, and many clients at once. Ports and
+;;; schedules never reach the transcript: concurrent answers are collected by number and printed in order.
+
+(import acr_http :as h)
+(import acr_net :as net)
+(import live_show :as w)
+(import str :as s)
+
+;; One parsed raw response: its status, its header block in lowercase, and its body.
+(struct Resp (status i64) (head str) (body str))
+
+;; Long enough for a loaded machine, short enough that a hang fails inside the suite budget.
+(def- timeout () -> i64 30000)
+
+;; Header value as text, or "" when the header is absent. A repeated header arrives as a list.
+(def- header-str (hs (name str)) -> str
+  (let ((v (get-or hs name "")))
+    (cond
+      ((stringp v) v)
+      ((pairp v) (car v))
+      (t ""))))
+
+;; The sixteen numbered request headers, in order, so a lost or merged header shows in the body.
+(def- numbered (hs (i i64)) -> str
+  (if (fx>= i 16) ""
+    (cat (if (fx= i 0) "" ",") (header-str hs (cat "x-h" (str i))) (numbered hs (fx+ i 1)))))
+
+;; Chunks of the streamed response. Their sizes differ and one holds binary bytes, so the raw probe can
+;; check each chunk header and the client still has to hand back exactly their concatenation.
+(def- stream-chunks () -> (list str)
+  (list "alpha" (w/pattern 300 3) "x" (w/ascii-pattern 8192 4) "omega"))
+
+;; Send every chunk of the list, refusing a stream that drops one.
+(def- send-chunks ((st h/HttpStreamHandle) (chunks (list str))) -> bool (!io !actors)
+  (if (null chunks) t
+    (progn (w/expect "stream chunk" (h/acr-http-stream-chunk st (car chunks)) t) (send-chunks st (cdr chunks)))))
+
+;; The server: an echo that reflects method, query and custom headers, a bodyless 204, a chunked stream,
+;; a large body, the numbered headers, and a 404 for everything else.
+(def- handler ((req h/HttpReq)) -> h/HttpHandlerOut (!io !actors)
+  (let ((path (get req ':path)) (hs (get req ':headers)) (body (get req ':body)))
+    (cond
+      ((equal path "/empty") (h/acr-http-response 204 (map "x-empty" "yes") "a body that must not be sent"))
+      ((equal path "/stream")
+       (let ((st (h/acr-http-stream-start req 200 (map "x-stream" "chunked" "content-type" "application/octet-stream"))))
+         (send-chunks st (stream-chunks))
+         (h/acr-http-stream-end st)))
+      ((equal path "/large") (h/acr-http-response 200 (map "x-large" "server") (w/pattern 270001 9)))
+      ((equal path "/headers") (h/acr-http-response 200 (map "x-count" "16") (numbered hs 0)))
+      ((equal path "/echo")
+       (h/acr-http-response 200
+         (map "x-method" (get req ':method)
+              "x-query" (if (equal (get req ':query) "") "none" (get req ':query))
+              "x-test" (if (equal (header-str hs "x-test") "") "none" (header-str hs "x-test"))
+              "x-second" (if (equal (header-str hs "x-second") "") "none" (header-str hs "x-second"))
+              "content-type" "application/octet-stream")
+         ;; RFC 9110 Sec. 8.6: a HEAD answer carries the headers a GET would carry, so its
+         ;; body length is the GET one. The echoed line uses GET for a HEAD request.
+         (if (fx> (len body) 0) body (cat (if (equal (get req ':method) "HEAD") "GET" (get req ':method)) " " path "?" (get req ':query)))))
+      (t (h/acr-http-response 404 (map "x-missing" "yes") (cat "missing " path))))))
+
+;; ---- The library client ----
+
+;; One library request that must answer.
+(def- request ((port i64) (method str) (path str) (hs (map str str)) (body str)) -> h/HttpClientResp !io
+  (w/must (cat "library " method " " path) (h/acr-http-request "127.0.0.1" port method path hs body (timeout))))
+
+;; What a library answer prints: status, reason, version, the headers the case is about, and the body.
+(def- answer ((r h/HttpClientResp) (names (list str))) -> any
+  (list (get r ':status) (get r ':reason) (get r ':version) (header-values (get r ':headers) names) (get r ':body)))
+
+;; The named headers of a response, in the order asked for, with nil for an absent one.
+(def- header-values (hs (names (list str))) -> any
+  (if (null names) nil
+    (cons (list (car names) (if (has hs (car names)) (header-str hs (car names)) nil)) (header-values hs (cdr names)))))
+
+;; GET and POST through the client library, custom headers in mixed case, a query the server must not
+;; decode, binary body bytes, and the 204 and 404 answers with the headers that frame them.
+(def- library-cases ((port i64)) -> str !io
+  (let* ((small (cat "echo" (bytes-byte 0) "\r\n" (bytes-byte 255) (bytes-byte 128) "end"))
+         (get-r (request port "GET" "/echo?x=a%20b&y=1+2" (map "X-TeSt" "fixture" "x-second" "two") ""))
+         (post-r (request port "POST" "/echo?n=post" (map "x-test" "binary") small))
+         (empty-r (request port "GET" "/empty" (map) ""))
+         (missing-r (request port "GET" "/no-such-thing?z=9" (map) ""))
+         (head-r (request port "HEAD" "/echo?n=head" (map "x-test" "head") "")))
+    (cat
+      (w/check "library get" (answer get-r (list "x-method" "x-query" "x-test" "x-second" "content-length"))
+        (list 200 "OK" "HTTP/1.1"
+          (list (list "x-method" "GET") (list "x-query" "x=a%20b&y=1+2") (list "x-test" "fixture")
+            (list "x-second" "two") (list "content-length" (str (len "GET /echo?x=a%20b&y=1+2"))))
+          "GET /echo?x=a%20b&y=1+2"))
+      (w/check "library post binary" (answer post-r (list "x-method" "x-test" "content-length"))
+        (list 200 "OK" "HTTP/1.1" (list (list "x-method" "POST") (list "x-test" "binary") (list "content-length" (str (len small)))) small))
+      (w/check "library 204" (answer empty-r (list "x-empty" "content-length" "transfer-encoding"))
+        (list 204 "No Content" "HTTP/1.1" (list (list "x-empty" "yes") (list "content-length" nil) (list "transfer-encoding" nil)) ""))
+      (w/check "library 404" (answer missing-r (list "x-missing" "content-length"))
+        (list 404 "Not Found" "HTTP/1.1" (list (list "x-missing" "yes") (list "content-length" "22")) "missing /no-such-thing"))
+      (w/check "library head" (answer head-r (list "x-method" "x-test"))
+        (list 200 "OK" "HTTP/1.1" (list (list "x-method" "HEAD") (list "x-test" "head")) "")))))
+
+;; Bodies past the buffers of both ends: a POST over 256 KiB that the server echoes, a large body the
+;; server makes, and the chunked stream as the client library reassembles it. Each body is compared
+;; whole, and only its digest is printed.
+(def- large-cases ((port i64)) -> str !io
+  (let* ((sent (w/pattern 300007 5))
+         (echoed (request port "POST" "/echo?n=large" (map "x-test" "large") sent))
+         (made (request port "GET" "/large" (map) ""))
+         (streamed (request port "GET" "/stream" (map) ""))
+         (want-stream (bytes-concat (stream-chunks))))
+    (cat
+      (w/check "post over 256 kib"
+        (list (get echoed ':status) (header-str (get echoed ':headers) "content-length")
+          (w/digest (w/expect "large echo body" (get echoed ':body) sent)))
+        (list 200 "300007" (w/digest sent)))
+      (w/check "large server body"
+        (list (get made ':status) (header-str (get made ':headers) "x-large")
+          (w/digest (w/expect "large server bytes" (get made ':body) (w/pattern 270001 9))))
+        (list 200 "server" (w/digest (w/pattern 270001 9))))
+      (w/check "chunked stream through the client"
+        (list (get streamed ':status) (header-str (get streamed ':headers) "x-stream")
+          (header-str (get streamed ':headers) "transfer-encoding")
+          (w/digest (w/expect "streamed bytes" (get streamed ':body) want-stream)))
+        (list 200 "chunked" "chunked" (w/digest want-stream))))))
+
+;; ---- Raw sockets ----
+
+;; A connected socket.
+(def- connect ((port i64)) -> i64 !io (w/must "raw connect" (net/acr-tcp-connect-opt "127.0.0.1" port (timeout))))
+
+;; Write every byte, because a short write would leave the server waiting for the rest of a request.
+(def- write-all ((fd i64) (data str)) -> bool !io
+  (progn (w/expect "raw write length" (w/must "raw write" (net/acr-tcp-write-opt fd data (timeout))) (len data)) t))
+
+;; Everything the peer sends until it closes.
+(def- read-to-close ((fd i64) (acc str)) -> str !io
+  (let ((part (w/must "raw read" (net/acr-tcp-read-opt fd 65536 (timeout)))))
+    (if (equal part "") acc (read-to-close fd (cat acc part)))))
+
+;; Send one raw request on a new socket and return everything the server sends before it closes.
+(def- raw-exchange ((port i64) (wire str)) -> str !io
+  (let* ((fd (connect port)) (_sent (write-all fd wire)) (got (read-to-close fd "")))
+    (net/acr-tcp-close fd)
+    got))
+
+;; Header value from a lowercase header block, or nil when the header is absent.
+(def- raw-header ((head str) (name str)) -> (? str)
+  (let ((at (string-find head (cat "\r\n" name ": ") 0)))
+    (if (fx< at 0) nil
+      (let* ((start (fx+ at (fx+ (len name) 4))) (end (string-find head "\r\n" start)))
+        (sub head start (if (fx< end 0) (len head) end))))))
+
+;; Status of a lowercase header block, refusing anything that is not an HTTP/1.1 status line.
+(def- raw-status ((head str)) -> i64
+  (if (s/starts-with head "http/1.1 ") (w/parse-dec head 9 0) (error (cat "no status line in " (w/show head)))))
+
+;; Length of the response that starts at off, or -1 while the wire is still short. A 204 ends at its
+;; headers, which is what lets a pipelined answer after it be found at all.
+(def- response-end ((wire str) (off i64)) -> i64
+  (let ((end (string-find wire "\r\n\r\n" off)))
+    (if (fx< end 0) -1
+      (let* ((head (string-downcase (sub wire off (fx+ end 2)))) (status (raw-status head))
+             (cl (raw-header head "content-length"))
+             (body (cond ((fx= status 204) 0) ((null cl) -1) (t (w/parse-dec cl 0 0)))))
+        (if (or (fx< body 0) (fx> (fx+ (fx+ end 4) body) (len wire))) -1 (fx+ (fx+ end 4) body))))))
+
+;; The response that starts at off, which must be complete.
+(def- response-at ((wire str) (off i64)) -> Resp
+  (let* ((stop (response-end wire off))
+         (end (string-find wire "\r\n\r\n" off))
+         (head (if (fx< stop 0) (error (cat "cut response at " (str off) " of " (str (len wire))))
+                 (string-downcase (sub wire off (fx+ end 2))))))
+    (make-resp (raw-status head) head (sub wire (fx+ end 4) stop))))
+
+;; Every response in the wire, in order, refusing trailing bytes that no response accounts for.
+(def- responses ((wire str) (off i64)) -> (list Resp)
+  (if (fx>= off (len wire)) nil
+    (let ((r (response-at wire off))) (cons r (responses wire (response-end wire off))))))
+
+;; Read until one whole response is in hand, and return it with whatever arrived behind it. That rest is
+;; where an over-eager read would lose the next answer on a keep-alive connection.
+(def- read-one ((fd i64) (buf str)) -> (pair Resp str) !io
+  (let ((stop (response-end buf 0)))
+    (if (fx>= stop 0) (cons (response-at buf 0) (sub buf stop (len buf)))
+      (let ((part (w/must "keep-alive read" (net/acr-tcp-read-opt fd 65536 (timeout)))))
+        (if (equal part "") (error "the server closed before a whole response") (read-one fd (cat buf part)))))))
+
+;; What a raw answer prints: status, the headers the case is about, and the body.
+(def- raw-answer ((r Resp) (names (list str))) -> any
+  (list (resp-status r) (raw-values (resp-head r) names) (resp-body r)))
+
+;; The named headers of a raw response, in the order asked for.
+(def- raw-values ((head str) (names (list str))) -> any
+  (if (null names) nil (cons (list (car names) (raw-header head (car names))) (raw-values head (cdr names)))))
+
+;; Answers of a list of raw responses.
+(def- raw-answers ((rs (list Resp)) (names (list str))) -> any
+  (if (null rs) nil (cons (raw-answer (car rs) names) (raw-answers (cdr rs) names))))
+
+;; One request line and the headers every raw request carries.
+(def- raw-head ((method str) (path str) (more str)) -> str
+  (cat method " " path " HTTP/1.1\r\nHost: 127.0.0.1\r\n" more))
+
+;; Five requests in a single write, the last of them closing the connection. The answers must come back
+;; in order, each framed so that the next one starts exactly where it ends, with a bodyless 204 and a
+;; 404 in the middle of the pipeline.
+(def- pipeline-cases ((port i64)) -> str !io
+  (let* ((wire (cat
+                 (raw-head "GET" "/echo?n=1" "X-Test: one\r\n\r\n")
+                 (raw-head "POST" "/echo?n=2" "X-Test: two\r\nContent-Length: 7\r\n\r\npipelin")
+                 (raw-head "GET" "/empty" "\r\n")
+                 (raw-head "GET" "/gone" "\r\n")
+                 (raw-head "GET" "/echo?n=5" "X-Test: five\r\nConnection: close\r\n\r\n")))
+         (rs (responses (raw-exchange port wire) 0))
+         (names (list "x-test" "x-query" "connection" "content-length")))
+    (w/check "pipelined requests" (raw-answers rs names)
+      (list
+        (list 200 (list (list "x-test" "one") (list "x-query" "n=1") (list "connection" "keep-alive") (list "content-length" "13")) "GET /echo?n=1")
+        (list 200 (list (list "x-test" "two") (list "x-query" "n=2") (list "connection" "keep-alive") (list "content-length" "7")) "pipelin")
+        (list 204 (list (list "x-test" nil) (list "x-query" nil) (list "connection" "keep-alive") (list "content-length" nil)) "")
+        (list 404 (list (list "x-test" nil) (list "x-query" nil) (list "connection" "keep-alive") (list "content-length" "13")) "missing /gone")
+        (list 200 (list (list "x-test" "five") (list "x-query" "n=5") (list "connection" "close") (list "content-length" "13")) "GET /echo?n=5")))))
+
+;; A HEAD answer on the wire, with another request behind it on the same connection. The library client
+;; above knows that HEAD has no body, so it would drop a body the server should not have sent and still
+;; report an empty one. Here the headers promise the length of the body a GET would have returned, and
+;; the next status line has to follow them at once, which leaves nowhere for a stray body to hide.
+(def- head-cases ((port i64)) -> str !io
+  (let* ((wire (raw-exchange port
+                 (cat (raw-head "HEAD" "/echo?n=head" "X-Test: head\r\n\r\n")
+                      (raw-head "GET" "/echo?n=after-head" "X-Test: after-head\r\nConnection: close\r\n\r\n"))))
+         (end (string-find wire "\r\n\r\n" 0))
+         (head (if (fx< end 0) (error "no end of headers in the HEAD answer")
+                 (string-downcase (sub wire 0 (fx+ end 2)))))
+         (rs (responses (sub wire (fx+ end 4) (len wire)) 0)))
+    (w/check "head sends headers and no body"
+      (list (raw-status head) (raw-values head (list "x-method" "x-test" "connection" "content-length"))
+        (len rs) (raw-answer (car rs) (list "x-test" "connection")))
+      (list 200 (list (list "x-method" "head") (list "x-test" "head") (list "connection" "keep-alive")
+                  (list "content-length" "16"))
+        1 (list 200 (list (list "x-test" "after-head") (list "connection" "close")) "GET /echo?n=after-head")))))
+
+;; One request in turn on a keep-alive connection: write it, then read its whole answer.
+(def- turn ((fd i64) (buf str) (wire str)) -> (pair Resp str) !io
+  (progn (write-all fd wire) (read-one fd buf)))
+
+;; The repeated request of the keep-alive case, with only its X-Test value left to change.
+(def- repeat-get ((v str)) -> str (raw-head "GET" "/echo?n=repeat" (cat "X-Test: " v "\r\n\r\n")))
+
+;; The same connection used in turn: each answer is read whole before the next request goes out, which is
+;; the keep-alive pattern a client really uses, and the buffered rest must never swallow an answer. The
+;; first five requests are the ones a server that remembers the last head on a connection treats
+;; specially, and every suite that only ever changed the request would leave those paths unrun: two
+;; identical GETs, then the same head with one header value changed, then that value changed again to a
+;; longer one, then that head repeated. A server that reused too much would answer with an old X-Test,
+;; and the POST, the 204 and the closing GET behind them show that it can still leave those paths.
+(def- keep-alive-cases ((port i64)) -> str !io
+  (let* ((fd (connect port))
+         (a (turn fd "" (repeat-get "a")))
+         (a2 (turn fd (cdr a) (repeat-get "a")))
+         (b (turn fd (cdr a2) (repeat-get "b")))
+         (c (turn fd (cdr b) (repeat-get "ccc")))
+         (c2 (turn fd (cdr c) (repeat-get "ccc")))
+         (post (turn fd (cdr c2) (raw-head "POST" "/echo?n=b" "X-Test: b\r\nContent-Length: 4\r\n\r\nbody")))
+         (empty (turn fd (cdr post) (raw-head "GET" "/empty" "\r\n")))
+         (last (turn fd (cdr empty) (raw-head "GET" "/echo?n=d" "X-Test: d\r\nConnection: close\r\n\r\n")))
+         (rest (read-to-close fd (cdr last))))
+    (net/acr-tcp-close fd)
+    (cat
+      (w/check "keep-alive answers"
+        (raw-answers (list (car a) (car a2) (car b) (car c) (car c2) (car post) (car empty) (car last))
+          (list "x-test" "connection"))
+        (list
+          (list 200 (list (list "x-test" "a") (list "connection" "keep-alive")) "GET /echo?n=repeat")
+          (list 200 (list (list "x-test" "a") (list "connection" "keep-alive")) "GET /echo?n=repeat")
+          (list 200 (list (list "x-test" "b") (list "connection" "keep-alive")) "GET /echo?n=repeat")
+          (list 200 (list (list "x-test" "ccc") (list "connection" "keep-alive")) "GET /echo?n=repeat")
+          (list 200 (list (list "x-test" "ccc") (list "connection" "keep-alive")) "GET /echo?n=repeat")
+          (list 200 (list (list "x-test" "b") (list "connection" "keep-alive")) "body")
+          (list 204 (list (list "x-test" nil) (list "connection" "keep-alive")) "")
+          (list 200 (list (list "x-test" "d") (list "connection" "close")) "GET /echo?n=d")))
+      (w/check "keep-alive closes cleanly" rest ""))))
+
+;; Chunk headers in both hex cases with an extension and a trailer, sent in two writes that split a chunk,
+;; with another request behind them on the same connection. The server has to hand the handler exactly the
+;; bytes the chunks carry, and a trailer it misread by one byte would lose the request that follows.
+(def- chunked-request-cases ((port i64)) -> str !io
+  (let* ((body (w/pattern 20011 7))
+         (sizes (list 1 250 8192 3 4096))
+         (wire (chunk-wire body sizes 0))
+         (fd (connect port))
+         (head (raw-head "POST" "/echo?n=chunked" "X-Test: chunks\r\nTransfer-Encoding: chunked\r\n\r\n"))
+         (cut (fx/ (len wire) 3))
+         (_a (write-all fd (cat head (sub wire 0 cut))))
+         (_b (write-all fd (cat (sub wire cut (len wire)) (raw-head "GET" "/echo?n=after" "X-Test: after\r\nConnection: close\r\n\r\n"))))
+         (rs (responses (read-to-close fd "") 0)))
+    (net/acr-tcp-close fd)
+    (w/check "chunked request"
+      (list (len rs) (resp-status (car rs)) (raw-header (resp-head (car rs)) "x-test")
+        (raw-header (resp-head (car rs)) "content-length")
+        (w/digest (w/expect "chunked echo body" (resp-body (car rs)) body))
+        (raw-answer (nth 1 rs) (list "x-test")))
+      (list 2 200 "chunks" "20011" (w/digest body)
+        (list 200 (list (list "x-test" "after")) "GET /echo?n=after")))))
+
+;; Chunks of the given sizes over body from off, then what is left as one chunk, a trailer and the end.
+;; The first chunk carries an extension and the second writes its size in capital hex.
+(def- chunk-wire ((body str) (sizes (list i64)) (off i64)) -> str
+  (if (null sizes)
+    (cat (w/hex (fx- (len body) off)) "\r\n" (sub body off (len body)) "\r\n0\r\nX-Trailer: done\r\n\r\n")
+    (let ((n (car sizes)))
+      (cat
+        (cond
+          ((fx= off 0) (cat (w/hex n) ";note=first"))
+          ((fx= off 1) "FA")
+          (t (w/hex n)))
+        "\r\n"
+        (sub body off (fx+ off n))
+        "\r\n"
+        (chunk-wire body (cdr sizes) (fx+ off n))))))
+
+;; Value of a hexadecimal chunk size at i, stopping at the first byte that is not a hex digit.
+(def- parse-hex ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-hex s (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48))))
+        ((and (fx>= c 97) (fx<= c 102)) (parse-hex s (fx+ i 1) (fx+ (fx* acc 16) (fx- c 87))))
+        ((and (fx>= c 65) (fx<= c 70)) (parse-hex s (fx+ i 1) (fx+ (fx* acc 16) (fx- c 55))))
+        (t acc)))))
+
+;; Chunk sizes and the body they carry, refusing a missing CRLF or bytes after the last chunk.
+(def- chunks-of ((wire str) (off i64)) -> (pair (list i64) str)
+  (let* ((eol (string-find wire "\r\n" off))
+         (n (if (fx< eol 0) (error "a chunk without a size line") (parse-hex wire off 0))))
+    (if (fx= n 0)
+      (progn (w/expect "chunked terminator" (sub wire off (len wire)) "0\r\n\r\n") (cons nil ""))
+      (let* ((start (fx+ eol 2)) (more (chunks-of wire (fx+ (fx+ start n) 2))))
+        (w/expect "chunk ending" (sub wire (fx+ start n) (fx+ (fx+ start n) 2)) "\r\n")
+        (cons (cons n (car more)) (cat (sub wire start (fx+ start n)) (cdr more)))))))
+
+;; The chunked response on the wire itself: no Content-Length, one chunk per stream write, and the
+;; terminator with nothing behind it.
+(def- chunked-response-cases ((port i64)) -> str !io
+  (let* ((wire (raw-exchange port (raw-head "GET" "/stream" "Connection: close\r\n\r\n")))
+         (end (string-find wire "\r\n\r\n" 0))
+         (head (if (fx< end 0) (error "no end of headers in the streamed response")
+                 (string-downcase (sub wire 0 (fx+ end 2)))))
+         (chunks (chunks-of wire (fx+ end 4)))
+         (want (bytes-concat (stream-chunks))))
+    (w/check "chunked response wire"
+      (list (raw-status head) (raw-header head "transfer-encoding") (raw-header head "content-length")
+        (raw-header head "x-stream") (car chunks)
+        (w/digest (w/expect "chunked wire body" (cdr chunks) want)))
+      (list 200 "chunked" nil "chunked" (list 5 300 1 8192 5) (w/digest want)))))
+
+;; Sixteen headers of one request, with the name case changing halfway through them.
+(def- header-cases ((port i64)) -> str !io
+  (let* ((wire (cat (raw-head "GET" "/headers" "Connection: close\r\n") (numbered-wire 0) "\r\n"))
+         (rs (responses (raw-exchange port wire) 0)))
+    (w/check "sixteen headers" (raw-answer (car rs) (list "x-count"))
+      (list 200 (list (list "x-count" "16")) "v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15"))))
+
+;; The sixteen numbered headers as wire text, with the name case changing halfway.
+(def- numbered-wire ((i i64)) -> str
+  (if (fx>= i 16) ""
+    (cat (if (fx< i 8) "X-H" "x-h") (str i) ": v" (str i) "\r\n" (numbered-wire (fx+ i 1)))))
+
+;; Status and body of one refused request, with the connection closed behind it.
+(def- refusal ((port i64) (wire str)) -> any !io
+  (let ((rs (responses (raw-exchange port wire) 0)))
+    (list (len rs) (resp-status (car rs)) (raw-header (resp-head (car rs)) "connection") (resp-body (car rs)))))
+
+;; A refusal that must carry the given status, and nothing but one response.
+(def- expect-status ((r any) (status i64)) -> any
+  (w/expect "refusal" r (list 1 status "close" (if (fx= status 400) "Bad Request" "Content Too Large"))))
+
+;; Malformed requests earn a 400 and bodies past the limit a 413, from the headers alone where the length
+;; is already too large. The limit is 1 MiB here, so the large cases above stay comfortably inside it.
+(def- refusal-cases ((port i64)) -> str !io
+  (cat
+    (w/line "bad request line" (expect-status (refusal port "GARBAGE\r\n\r\n") 400))
+    (w/line "bad content length"
+      (expect-status (refusal port (raw-head "POST" "/echo" "Content-Length: nope\r\nConnection: close\r\n\r\n")) 400))
+    (w/line "conflicting content lengths"
+      (expect-status (refusal port (raw-head "POST" "/echo" "Content-Length: 4\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbody")) 400))
+    (w/line "length past the limit"
+      (expect-status (refusal port (raw-head "POST" "/echo" "Content-Length: 1048577\r\n\r\n")) 413))
+    (w/line "chunk past the limit"
+      (expect-status (refusal port (raw-head "POST" "/echo" "Transfer-Encoding: chunked\r\n\r\n100001\r\n")) 413))
+    (w/line "transfer encoding with a content length"
+      (expect-status (refusal port (raw-head "POST" "/echo" "Transfer-Encoding: chunked\r\nContent-Length: 4\r\nConnection: close\r\n\r\n4\r\nbody\r\n0\r\n\r\n")) 400))
+    ;; Each chunk is well under 1 MiB on its own, so only a server that adds the chunks together can refuse this.
+    ;; The second chunk carries no data, because its size alone puts the total over the limit.
+    (w/line "chunks that pass the limit together"
+      (expect-status
+        (refusal port
+          (cat (raw-head "POST" "/echo" "Transfer-Encoding: chunked\r\n\r\n") (w/hex 600000) "\r\n" (w/pattern 600000 13)
+            "\r\n" (w/hex 500000) "\r\n"))
+        413))))
+
+;; The echo of one body at the limit itself, which must be answered whole rather than refused.
+(def- exact-answer ((rs (list Resp)) (body str)) -> any
+  (list (len rs) (resp-status (car rs)) (raw-header (resp-head (car rs)) "content-length")
+    (w/digest (w/expect "body at the limit" (resp-body (car rs)) body))))
+
+;; A body of exactly 1 MiB under a Content-Length, and another one split into two chunks that reach the
+;; limit only together. A limit that was off by one in either direction of the comparison would refuse
+;; one of these, and the refusals above cover the first byte past it.
+(def- exact-limit-cases ((port i64)) -> str !io
+  (let* ((plain (w/pattern 1048576 14))
+         (chunked (w/pattern 1048576 15))
+         (half 524288)
+         (plain-rs (responses (raw-exchange port (cat (raw-head "POST" "/echo?n=exact" "Content-Length: 1048576\r\nConnection: close\r\n\r\n") plain)) 0))
+         (chunked-rs
+           (responses
+             (raw-exchange port
+               (cat (raw-head "POST" "/echo?n=exact-chunked" "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                 (w/hex half) "\r\n" (sub chunked 0 half) "\r\n" (w/hex half) "\r\n" (sub chunked half 1048576) "\r\n0\r\n\r\n"))
+             0)))
+    (cat
+      (w/check "body at the exact limit" (exact-answer plain-rs plain) (list 1 200 "1048576" (w/digest plain)))
+      (w/check "chunks at the exact limit" (exact-answer chunked-rs chunked) (list 1 200 "1048576" (w/digest chunked))))))
+
+;; ---- Many clients at once ----
+
+;; One raw client actor. It connects, writes a request head that is not finished yet, says so, and only
+;; finishes the head when it is released, so no connection can be answered before all of them are live.
+;; The actor that opened the socket reads it, as a client of a real program would.
+(def- spawn-partial ((boss pid) (port i64) (i i64)) -> pid (!io !actors !try)
+  (w/spawn-monitored boss i
+    (lambda ()
+      (let ((fd (connect port)))
+        (write-all fd (cat "GET /echo?n=raw" (str i) " HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Test: raw" (str i) "\r\n"))
+        (send boss (list 'ready i t))
+        (recv-match ('go t) ((:after 60000) (error "a raw client was never released")))
+        (write-all fd "Connection: close\r\n\r\n")
+        (let ((rs (responses (read-to-close fd "") 0)))
+          (net/acr-tcp-close fd)
+          (send boss (list 'raw i (raw-answer (car rs) (list "x-test" "x-query")))))))))
+
+;; Start raw clients i to n, and keep their roster so the collector can name one that dies.
+(def- spawn-partials ((boss pid) (port i64) (i i64) (n i64)) -> (list (pair i64 pid)) (!io !actors !try)
+  (if (fx>= i n) nil (cons (cons i (spawn-partial boss port i)) (spawn-partials boss port (fx+ i 1) n))))
+
+;; Release every client.
+(def- release ((roster (list (pair i64 pid)))) -> bool !actors
+  (if (null roster) t (progn (send (cdr (car roster)) 'go) (release (cdr roster)))))
+
+;; What the raw client of number i must be answered.
+(def- raw-want ((i i64)) -> any
+  (list 200 (list (list "x-test" (cat "raw" (str i))) (list "x-query" (cat "n=raw" (str i))))
+    (cat "GET /echo?n=raw" (str i))))
+
+;; Lines for clients i to n, taken from the collected answers so the schedule cannot move a line.
+(def- client-lines ((kind str) (got (map i64 any)) (want (fn (i64) any)) (i i64) (n i64)) -> str
+  (if (fx>= i n) ""
+    (cat (w/check (cat kind " client " (str i)) (get got i) (funcall want i)) (client-lines kind got want (fx+ i 1) n))))
+
+;; Sixteen raw connections with unfinished heads, and a seventeenth that is answered whole while every
+;; one of them is still held open. Only then are the sixteen released together. A server that worked on
+;; one connection at a time would still be waiting for the rest of an unfinished head when the
+;; seventeenth arrived, so it could not answer that one, and a server that mixed up two sockets could
+;; not answer the sixteen either.
+(def- concurrent-raw ((port i64)) -> str (!io !actors !try !dyn)
+  (let* ((held (spawn-partials (self) port 0 16))
+         (_ready (w/collect-clients "raw" 'ready held 16 0))
+           (rs (responses (raw-exchange port (raw-head "GET" "/echo?n=seventeenth" "X-Test: seventeenth\r\nConnection: close\r\n\r\n")) 0))
+           (line (w/check "answered while sixteen heads are held" (list (len rs) (raw-answer (car rs) (list "x-test" "x-query" "connection")))
+                   (list 1 (list 200 (list (list "x-test" "seventeenth") (list "x-query" "n=seventeenth") (list "connection" "close"))
+                             "GET /echo?n=seventeenth")))))
+      (release held)
+      (cat line (client-lines "raw" (w/collect-clients "raw" 'raw held 16 16) raw-want 0 16))))
+
+;; One spawned library client: it posts its own bytes and reports what came back, by number.
+(def- spawn-client ((boss pid) (port i64) (i i64)) -> pid (!io !actors !try)
+  (w/spawn-monitored boss i
+    (lambda ()
+      (let* ((body (w/pattern (fx+ 4096 (fx* i 733)) i))
+             (r (request port "POST" (cat "/echo?n=actor" (str i)) (map "x-test" (cat "actor" (str i))) body)))
+        (send boss (list 'client i (list (get r ':status) (header-str (get r ':headers) "x-test")
+                                     (w/digest (w/expect "concurrent echo" (get r ':body) body)))))))))
+
+;; Start clients i to n, and keep their roster so the collector can name one that dies.
+(def- spawn-clients ((boss pid) (port i64) (i i64) (n i64)) -> (list (pair i64 pid)) (!io !actors !try)
+  (if (fx>= i n) nil (cons (cons i (spawn-client boss port i)) (spawn-clients boss port (fx+ i 1) n))))
+
+(def- actor-want ((i i64)) -> any
+  (list 200 (cat "actor" (str i)) (w/digest (w/pattern (fx+ 4096 (fx* i 733)) i))))
+
+;; Twelve actor clients posting different bodies at once, which is where a reactor that handed one
+;; socket's bytes to another would show.
+(def- concurrent-actors ((port i64)) -> str (!io !actors !try !dyn)
+  (let ((roster (spawn-clients (self) port 0 12)))
+    (client-lines "actor" (w/collect-clients "actor" 'client roster 12 12) actor-want 0 12)))
+
+;; ---- The program ----
+
+;; Fresh probe token that only the rebound listener below can answer.
+(def- rebound-token () -> str "fresh-rebound-listener-proof")
+
+;; One try at rebinding port: a fresh TCP listener binds the exact same port, accepts one loopback
+;; connection and exchanges the fresh token both ways, then closes. While the old listener is
+;; still open the fresh bind returns nil, so the try fails instead of mistaking a refused
+;; connection for a released port. A foreign holder fails the same way rather than passing; the
+;; outer run may be tried again with a new ephemeral port.
+(def- rebound-try ((port i64)) -> bool !io
+  (let ((lp (net/acr-tcp-listen-opt port)))
+    (if (null lp)
+      nil
+      (let ((lfd (car lp)))
+        (if (not (fx= (cdr lp) port))
+          (progn (net/acr-tcp-close lfd) nil)
+          (let ((tok (rebound-token)) (ping "fresh-probe-ping") (cfd (net/acr-tcp-connect-opt "127.0.0.1" port 10000)))
+            (if (null cfd)
+              (progn (net/acr-tcp-close lfd) nil)
+              (let ((afd (net/acr-tcp-accept-opt lfd 10000)))
+                (if (null afd)
+                  (progn (net/acr-tcp-close cfd) (net/acr-tcp-close lfd) nil)
+                  (let ((w1 (net/acr-tcp-write-opt cfd ping 10000)) (r1 (net/acr-tcp-read-opt afd (len ping) 10000)))
+                    (if (or (null w1) (not (fx= w1 (len ping))) (not (equal r1 ping)))
+                      (progn (net/acr-tcp-close cfd) (net/acr-tcp-close afd) (net/acr-tcp-close lfd) nil)
+                      (let ((w2 (net/acr-tcp-write-opt afd tok 10000)) (r2 (net/acr-tcp-read-opt cfd (len tok) 10000)))
+                        (progn (net/acr-tcp-close cfd) (net/acr-tcp-close afd) (net/acr-tcp-close lfd)
+                          (and (not (null w2)) (fx= w2 (len tok)) (equal r2 tok)))))))))))))))
+
+;; True when rebinding port succeeds after the server stopped. One attempt waits up to about 11
+;; seconds, because a silent client that connects first holds the probe read for its full
+;; 10-second timeout. Retries ride out a brief close of the old listener, while a listener
+;; that never leaves fails after the wait.
+(def- rebound-on-port? ((port i64) (left i64)) -> bool (!io !actors)
+  (cond
+    ((rebound-try port) t)
+    ((fx<= left 0) nil)
+    (t
+     (progn (recv-match ((:after 200) t)) (rebound-on-port? port (fx- left 1))))))
+
+;; Start a server with several acceptors and a 1 MiB body limit, run every case, then stop it, show that
+;; its old port rebinds and answers a fresh connection, and start another one on that same port.
+(def- run () -> str (!io !actors !try !dyn)
+  (let* ((srv (w/must "http listen" (h/acr-http-start 0 handler (map ':acceptors 4 ':max-body-bytes 1048576 ':read-timeout-ms 60000 ':write-timeout-ms 60000))))
+         (port (h/acr-http-port srv))
+         (cases (cat (library-cases port) (large-cases port) (pipeline-cases port) (head-cases port) (keep-alive-cases port)
+                  (chunked-request-cases port) (chunked-response-cases port) (header-cases port)
+                  (refusal-cases port) (exact-limit-cases port) (concurrent-raw port) (concurrent-actors port)))
+         (stopped (w/expect "http stop" (h/acr-http-stop srv) t))
+         (gone (rebound-on-port? port 25))
+         (again (w/must "http listen again" (h/acr-http-start port handler (map ':acceptors 1))))
+         (r (request (h/acr-http-port again) "GET" "/echo?n=again" (map "x-test" "again") ""))
+         (stopped-again (w/expect "http stop again" (h/acr-http-stop again) t)))
+    (cat cases
+      (w/check "the stopped port rebinds and answers a fresh connection" gone t)
+      (w/check "server restarts" (list stopped stopped-again (get r ':status) (get r ':body))
+        (list t t 200 "GET /echo?n=again")))))
+
+;; Print only stable protocol values, independently of the ephemeral port and of every schedule.
+(def xa-cli-main () -> i64 (!io !actors !try !dyn)
+  (w/finish (run)))

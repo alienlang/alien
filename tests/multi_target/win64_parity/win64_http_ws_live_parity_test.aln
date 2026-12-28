@@ -1,0 +1,178 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_http_ws_live_parity_test.aln -- live HTTP/1.1 and WebSocket
+;;; loopback prints the same bytes on Linux and Windows x64
+;;; The programs in fixtures/win64_http_ws_live_parity start ACR servers on ephemeral ports and talk to
+;;; them over 127.0.0.1. The HTTP program drives the library client and raw sockets through GET and POST,
+;;; custom headers, bodies over 256 KiB in both directions, keep-alive in turn and pipelined in one write,
+;;; chunked requests and responses checked on the wire, the 200, 204, 400, 404 and 413 answers at their
+;;; exact limits, and a full request answered while sixteen unfinished heads are held open beside it.
+;;; The WebSocket program checks the exact 101 and the framing on a raw socket, including every length
+;;; form at the byte where it changes and the refusals for the shapes a peer must not send, then moves
+;;; text, binary and fragmented messages, pings, closes and messages over 64 KiB through library clients,
+;;; several of them at once. Ports, masking keys and schedules never reach a transcript, because
+;;; concurrent answers are collected by number and printed in order.
+;;; Nothing an earlier suite covers is repeated. The web and network suite has one HTTP echo, one HTTP/2
+;;; connection and one WebSocket conversation, and the wire codec suite never opens a socket; here the
+;;; subject is what a live server does with pipelines, chunks, limits, refusals and competing clients.
+;;; Each program checks answers that are known independently, then its output on Linux at -O1 is compared
+;;; byte for byte with Linux at -O2 and with a Windows program at -O1 and -O2, all four built with --acr.
+;;; The programs run on four ACR workers, except under Wine, where they run on one. Wine 11.22 loses
+;;; connections when sockets close at the same time as others open, which is exactly what the clients here
+;;; do, and the design in docs/designs/compiler/alien-acr-win64-design.md records both defects: a failed
+;;; nonblocking accept may not re-enable FD_ACCEPT, so the listener stays deaf with connections queued in
+;;; its backlog, and TpSetWait may close a duplicated handle that its wait thread still uses, so an
+;;; unrelated socket call then fails with WSAENOTSOCK. A tracer between this suite's HTTP program and
+;;; Winsock caught both, with no socket call of Alien's in between that could explain either. One worker
+;;; is the choice the socket suites of win64_acr_live already make for Wine, and it does not repair Wine:
+;;; a connection lost there stays inconclusive rather than becoming a pass, while Linux here and a runner
+;;; that is not Wine keep the four workers. One worker under Wine no longer tests multi-worker scheduling
+;;; and inter-worker races on Windows; only Linux and real (non-Wine) Windows runs with four workers
+;;; exercise those paths. Which worker count a Windows run uses is decided by the wine_probe program,
+;;; which checks ntdll!wine_get_version inside the Windows executable itself, not by the runner's
+;;; filename, so a wrapper named win64-run that invokes Wine still gets one worker and a tool named
+;;; winexe that is not Wine gets four.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_http_ws_live_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
+;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
+;;; objects are always compiled and checked. These parity programs are --acr programs, so each build carries that flag and each Windows link
+;;; carries /cetcompat for the shadow stack its address waits need, beside the import libraries the harness always links. The wine_probe
+;;; program is a stock Win64 program built without --acr and without /cetcompat, beside them and never compared with them.
+
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite.
+(def- programs () -> (list str) (list "http_live" "ws_live"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_http_ws_live_parity")
+
+;; The same builds as ACR programs, linked for the shadow stack on Windows.
+(def- acr ((bs (list h/Build))) -> (list h/Build)
+  (h/with-more bs (h/make-more "" (list "--acr") (list "/cetcompat") nil 0)))
+
+;; The Wine probe build: a stock Win64 program that checks ntdll!wine_get_version and prints wine or
+;; native. It is built without --acr and without /cetcompat and linked beside the parity programs but
+;; never compared with them.
+(def- probe-builds () -> (list h/Build)
+  (list (h/make-build "wine_probe" "-O1" t (h/make-more "" nil nil nil 0))))
+
+;; True when a path names Wine.
+(def- wine-name? ((path str)) -> bool (s/starts-with (sh/basename path) "wine"))
+
+;; Whether a runner name looks like Wine. This is only a fallback: the worker count itself is decided
+;; by running the wine_probe program under the runner, which checks ntdll!wine_get_version inside the
+;; Windows executable, so a wrapper script named win64-run that invokes Wine is still seen as Wine and
+;; a tool named winexe that is not Wine is not.
+(def- wine-runner? ((runner str)) -> bool !exec
+  (or (wine-name? runner) (wine-name? (or (sh/realpath runner) runner))))
+
+;; The Wine check must take wine and wine64 wherever they sit, and leave another runner alone.
+(def- wine-check-ok () -> bool
+  (and (wine-name? "wine") (wine-name? "/opt/wine/bin/wine64") (not (wine-name? "/opt/bin/win64-run"))
+       (not (wine-name? "/opt/wine/bin/runner"))))
+
+;; Probe output with each CRLF folded to LF, so a CRLF line end matches the probe's own like an LF one
+;; does. Only a CR immediately followed by an LF is dropped; a lone CR never folds into a line end.
+(def- normalize-probe-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (strbuf-to-str sb))
+    ((and (fx= (byte s i) 13) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
+     (normalize-probe-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+    (t (normalize-probe-loop s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
+
+;; Returns the probe output with each CRLF folded to LF and lone CR bytes kept as they are.
+(def- normalize-probe ((probe-out str)) -> str
+  (normalize-probe-loop probe-out 0 (len probe-out) (strbuf-new (len probe-out))))
+
+;; True only when the probe printed exactly wine or native and then complete. h/output already
+;; requires exit code 0 and an empty error stream, so an exact match is the whole result: a prefix
+;; without the end mark, a longer line, or extra text after the end mark never passes.
+(def- probe-ok? ((probe-out str)) -> bool
+  (let ((n (normalize-probe probe-out)))
+    (or (equal n "wine\ncomplete\n") (equal n "native\ncomplete\n"))))
+
+;; Worker count from the probe output, with the runner name only when the probe gave nothing.
+;; A non-empty answer that is not exactly one of those two results gives nil, so a prefix never
+;; borrows a worker count; the suite below fails closed for it instead of running with a guess.
+(def- workers-from-probe ((probe-out str) (runner str)) -> (? str) !exec
+  (let ((n (normalize-probe probe-out)))
+    (cond ((equal n "wine\ncomplete\n") "1")
+          ((equal n "native\ncomplete\n") "4")
+          ((equal probe-out "") (if (wine-runner? runner) "1" "4"))
+          (t nil))))
+
+;; Variables of one run: base, with the worker count last so it wins over anything the caller set.
+(def- run-vars ((base h/Vars) (workers str)) -> h/Vars
+  (append base (list (cons "ALIEN_ACR_WORKERS" workers))))
+
+;; Run the Linux -O1 programs on four workers, which check known answers and end with `complete`. Returns the
+;; tally and the outputs by title. The harness reference runner takes no variables, so this suite has its own.
+(def- references ((st (list i64)) (env h/Env) (bs (list h/Build)) (acc (map str str)))
+                -> (pair (list i64) (map str str)) (!io !fs-ro !exec !try)
+  (if (null bs) (cons st acc)
+    (let* ((b (car bs)) (got (h/output env b (run-vars nil "4") nil)) (ok (h/same? got got)))
+      (references (tally3-check st (cat (h/label b) " gives the known answers") ok) env (cdr bs)
+        (if ok (put acc (h/title b) got) acc)))))
+
+;; Negative control: the comparison must refuse damaged copies of the output of each build. `h/tampered-ok` has no copy
+;; with more bytes, and asks for only 64 bytes, but both programs print more than 1000.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") ""))
+           (ok (and (h/tampered-ok out) (not (h/same-bytes? out (cat out "x"))) (fx> (len out) 1000))))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") ok) env (cdr bs)))))
+
+;; True when DLL i of an import table, or a later one, is kernel32 and gives some function.
+(def- kernel32-in? ((dlls (vec pe/PeImportDll)) (i i64)) -> bool
+  (and (fx< i (len dlls))
+       (or (and (equal (string-downcase (pe/peimportdll-name (at dlls i))) "kernel32.dll") (fx> (len (pe/peimportdll-functions (at dlls i))) 0))
+           (kernel32-in? dlls (fx+ i 1)))))
+
+;; One DLL of an import table, which gives the functions fns.
+(def- dll ((name str) (fns (vec pe/PeImportFn))) -> pe/PeImportDll (pe/make-peimportdll name 0 0 fns))
+
+;; kernel32-in? must find kernel32 in any case and at any place, but not in an empty table, in one of other DLLs only, or without functions.
+(def- kernel32-check-ok () -> bool
+  (let* ((fns (vec (pe/make-peimportfn "Sleep" 0 0 nil))) (sockets (dll "ws2_32.dll" fns)) (bare (dll "kernel32.dll" (vec))) (good (dll "KERNEL32.dll" fns)))
+    (and (not (kernel32-in? (vec) 0)) (not (kernel32-in? (vec sockets) 0)) (not (kernel32-in? (vec bare) 0)) (not (kernel32-in? (vec bare sockets) 0))
+         (kernel32-in? (vec good) 0) (kernel32-in? (vec sockets good) 0))))
+
+;; Check that each linked program imports kernel32. `h/link-all` refuses every DLL that is not of Windows, and so each C runtime, but
+;; does not ask for a certain one.
+(def- check-kernel32 ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let ((ok (match (pe/pe-parse (sh/read-file-or (h/file-of env (car bs) ".exe") ""))
+                ((res/Err _) nil)
+                ((res/Ok f) (kernel32-in? (pe/pefile-imports f) 0)))))
+      (check-kernel32 (tally3-check st (cat (h/label (car bs)) " imports kernel32") ok) env (cdr bs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip. The Windows worker count comes from running its Wine probe, not from the runner name.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (acr (h/builds names "-O1" nil))) (l2 (acr (h/builds names "-O2" nil)))
+         (w1 (acr (h/builds names "-O1" t))) (w2 (acr (h/builds names "-O2" t))) (wins (append w1 w2)) (pb (probe-builds))
+         (all (append w2 l2 w1 l1 pb))
+         (st0 (tally3-check (tally3-check (list 0 0 0) "the import check needs a kernel32 that gives a function" (kernel32-check-ok))
+                "the Wine check takes wine and wine64 and leaves another runner alone" (wine-check-ok)))
+         (st1 (h/check-compiled st0 env all (h/compile-all env (fixtures) all)))
+         (ref (references st1 env l1 (map))) (st2 (check-damage (h/check-outputs (car ref) env l2 (run-vars nil "4") nil (cdr ref)) env (append l1 l2))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (check-kernel32 (h/link-all st2 env (append wins pb) tools) env wins)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (let* ((probe-out (h/output env (car pb) (h/wine-vars env tools) (list (h/tools-runner tools))))
+                 (workers (workers-from-probe probe-out (h/tools-runner tools)))
+                 (st4 (tally3-check st3 "the Wine probe distinguishes Wine from native Windows" (probe-ok? probe-out))))
+            (if (equal probe-out "") (print (cat "    the Wine probe gave nothing; the runner name picks " (or workers "none") " workers")) nil)
+            (if (null workers)
+              (check-damage st4 env wins)
+              (check-damage (h/check-outputs st4 env wins (run-vars (h/wine-vars env tools) workers)
+                              (list (h/tools-runner tools)) (cdr ref)) env wins))))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_http_ws_live_parity" (cdr (sys-argv)) 520 suite))
