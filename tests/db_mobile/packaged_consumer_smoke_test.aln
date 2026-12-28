@@ -133,7 +133,7 @@
                 nil))
          (f5 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBBridge.swift"
                (list "touch.bridge.db.v1" "maxStoreIdBytes = 64" "validateQueryTag"
-                     "adm_bridge_validate_store_id" "adm_bridge_emit_hint" "AlienDBLiveHint")
+                     "adm_bridge_validate_store_id" "adm_bridge_query_tag_valid" "adm_bridge_emit_hint" "AlienDBLiveHint")
                nil))
          (f6 (audit-file root "ext/db_mobile/ios/build_xcframework.aln"
                (list "aarch64-apple-ios" "aarch64-apple-ios-sim" "Info.plist"

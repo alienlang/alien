@@ -21,15 +21,9 @@ public enum AlienDBDurabilityClass: Int32, Sendable, Equatable, Hashable {
     case terminationSafe = 1
     case powerSafe = 2
 
+    /// The class of a native ADM_DUR_CLASS_* code, or none for an unknown one.
     internal init(rawCode: Int32) {
-        switch rawCode {
-        case Int32(ADM_DUR_CLASS_POWER):
-            self = .powerSafe
-        case Int32(ADM_DUR_CLASS_TERM):
-            self = .terminationSafe
-        default:
-            self = .none
-        }
+        self = Self(rawValue: rawCode) ?? .none
     }
 }
 

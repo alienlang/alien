@@ -69,9 +69,11 @@ import kotlin.concurrent.thread
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -100,9 +102,13 @@ object Fake {
   @Volatile var entered = CountDownLatch(1)
   @Volatile var reply = ByteArray(0)
   @Volatile var request = ByteArray(0)
+  /** The arguments after the handle of the last call that answers with bytes, without the array for its status. */
+  @Volatile var passed: List<Any?> = listOf()
   @Volatile var closeStatus = 0
   @Volatile var destroyStatus = 0
   @Volatile var execStatus = 0
+  @Volatile var scalarStatus = 0
+  @Volatile var random: ByteArray? = null
   @Volatile var losses = 0L
 
   @Synchronized fun reset() {
@@ -110,6 +116,7 @@ object Fake {
     log.clear()
     openGate = CountDownLatch(0); closeGate = CountDownLatch(0); cancelGate = CountDownLatch(0)
     entered = CountDownLatch(1); closeStatus = 0; destroyStatus = 0; execStatus = 0; losses = 0L
+    scalarStatus = 0; random = null
   }
   @Synchronized fun count(name: String) = log.count { it == name }
   @Synchronized fun idle() = shells.isEmpty() && dbs.isEmpty()
@@ -157,12 +164,21 @@ object Fake {
         \"nativePollDurabilityLoss\" ->
           if (losses == 0L) 0 else { longArrayOf(losses, losses + 1L).copyInto(args[1] as LongArray); 1 }
         \"nativeDbManifestGeneration\" -> { (args[1] as LongArray)[0] = 42L; 0 }
-        \"nativeDbExecRaw\", \"nativeDbSyncStepDurable\" -> {
-          request = (args[1] as ByteArray).copyOf()
-          (args[2] as IntArray)[0] = execStatus
-          reply
+        \"nativeDbExecRaw\", \"nativeDbSyncStepDurable\", \"nativeDbWriteRaw\", \"nativeDbMaintainCheckpoint\", \"nativeDbCreate\",
+        \"nativeDbCreateSealed\", \"nativeDbSyncSeal\", \"nativeDbSyncOpen\", \"nativeDbSyncPassSealed\", \"nativeDbSyncStepSealed\" -> {
+          request = (args[1] as? ByteArray)?.copyOf() ?: ByteArray(0)
+          passed = args.drop(1).dropLast(1).map { if (it is ByteArray) it.toList() else it }
+          val meta = args.last() as IntArray
+          meta[0] = execStatus
+          if (meta.size == 3) { meta[1] = 6; meta[2] = 1 }
+          if (execStatus == -99) null else reply
         }
-        \"nativeRandomBytes\" -> null
+        \"nativeFreeSpaceBytes\" -> { (args[1] as LongArray)[0] = 5000L; scalarStatus }
+        \"nativeDetectDurabilityClass\" -> { (args[1] as IntArray)[0] = 2; scalarStatus }
+        \"nativeSetMmapEnabled\", \"nativeSetSegFormat\", \"nativeDbDestroy\", \"nativeDbFlush\" -> scalarStatus
+        \"nativeMmapEnabled\" -> true
+        \"nativeProfileLevel\" -> 3
+        \"nativeRandomBytes\" -> random
         else -> 0
       }
     }
@@ -447,7 +463,7 @@ suspend fun races() = withTimeout(60_000) {
 }
 ")
 
-;; Driver, part 5: observers, engine statuses, constructors, and main.
+;; Driver, part 6: observers, engine statuses, constructors, and main.
 (def- driver-observe () -> str
   "
 /** A busy collector still gets the newest hint and the newest 16 losses, and both flows end with the database. */
@@ -662,10 +678,254 @@ fun oldConstructors() {
 fun main(args: Array<String>) = runBlocking {
   wireContract(java.io.File(args.single()))
   val checks = listOf<suspend () -> Unit>({ standIn() }, ::cancelledCallers, ::allOpens, { joinedTeardown { it.shutdown() } },
-    { joinedTeardown { it.close() } }, ::closeOnDatabaseThread, ::closeBeforeTeardownStarts, ::deadExecutor, ::races, ::slowCollectors, ::engineStatuses, ::wireRouting)
+    { joinedTeardown { it.close() } }, ::closeOnDatabaseThread, ::closeBeforeTeardownStarts, ::deadExecutor, ::races, ::slowCollectors, ::engineStatuses, ::wireRouting,
+    ::typedCalls, ::nativeCalls, ::reopenObservers)
   for (check in checks) { check(); Fake.reset() }
   oldConstructors()
   println(\"KOTLIN_HOST_OK\")
+}
+
+fun v(x: Any?): AdmqValue = when (x) {
+  null -> AdmqValue.Null
+  is AdmqValue -> x
+  is Boolean -> AdmqValue.BoolVal(x)
+  is Int -> AdmqValue.IntVal(x.toLong())
+  is Long -> AdmqValue.IntVal(x)
+  is Double -> AdmqValue.DoubleVal(x)
+  is String -> AdmqValue.StringVal(x)
+  is ByteArray -> AdmqValue.BytesVal(x)
+  else -> AdmqValue.ListVal((x as List<*>).map { v(it) })
+}
+/** Text for a result, without the identity of its byte arrays. */
+fun show(x: Any?): String = (if (x is ByteArray) x.toList() else x).toString().replace(Regex(\"\\\\[B@[0-9a-f]+\"), \"bytes\")
+
+/**
+ * A typed call, the body that the core must get, a good answer and what it means. `size` tells whether the length of the
+ * answer is checked, `strict` has the message for a value of another type at each position where one is refused.
+ */
+class Call(val name: String, val op: Int, val body: Any?, val answer: List<Any?>, val want: Any?, val size: Boolean = true,
+           val strict: Map<Int, String> = mapOf(), val run: suspend (AlienDB) -> Any?)
+
+suspend fun typedCalls() {
+  val wire = byteArrayOf(7, 8)
+  val ids = listOf(4, 9)
+  val row = AlienDBRow(5L, listOf(AdmrValue.StringVal(\"x\"), AdmrValue.Null))
+  val rowValue = listOf(5, listOf(\"x\", null))
+  val rowIn = listOf(v(\"x\"), v(null))
+  val hits = listOf(listOf(3, 0.5), listOf(2, 0.25))
+  val ops = listOf(AlienDBWriteOp.Insert(1L, 5L, rowIn), AlienDBWriteOp.Upsert(2L, 5L, rowIn),
+    AlienDBWriteOp.Update(3L, 4L, listOf(AlienDBColumnPatch(1L, v(9)))), AlienDBWriteOp.Delete(5L, 6L))
+  val opValues = listOf(listOf(1, 1, rowValue), listOf(2, 2, rowValue), listOf(3, 3, 4, listOf(listOf(1, 9))), listOf(4, 5, 6))
+  val page = listOf(1, 2, listOf(rowValue), true, 6, 7, 8)
+  val groups = listOf(1, 2, null, \"a\", 5)
+  val state = listOf(1, 2, 3, 4, true, false)
+  val sync = listOf(2, wire, true, 40, null, null)
+  val written = AlienDBWriteResult(1L, 2L, listOf(4L, 9L))
+  val writeStrict = mapOf(0 to \"invalid publishedLsn\", 1 to \"invalid durableFrontier\", 2 to \"expected int list\")
+  val queryStrict = mapOf(0 to \"invalid query hid\", 1 to \"invalid query lsn\")
+  val searchStrict = mapOf(0 to \"invalid search hid\", 1 to \"invalid search lsn\")
+  fun raw(xs: List<Any?>) = AdmrCodec.decodeOkBody(response(v(xs))).asList()!!
+  fun stats(n: List<Long>) = AlienDBStats(1L, 2L, 3L, 4L, true, false, n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7])
+  val calls = listOf(
+    Call(\"newId\", 17, listOf(wire), listOf(77), 77L, false, mapOf(0 to \"invalid newId pk\")) { it.newId() },
+    Call(\"write response\", 16, listOf(opValues, 5000, 12), listOf(1, 2, ids), written, strict = writeStrict) { it.write(ops, 12L, true) },
+    Call(\"write response\", 16, listOf(opValues, 5000), listOf(1, 2, ids), written, strict = writeStrict) { it.write(ops) },
+    Call(\"get\", 18, listOf(1, 5), listOf(true, rowValue), row, strict = mapOf(0 to \"invalid get found flag\", 1 to \"invalid row\")) { it.get(1L, 5L) },
+    Call(\"get\", 18, listOf(1, 5), listOf(false, 3), null, strict = mapOf(0 to \"invalid get found flag\")) { it.get(1L, 5L) },
+    Call(\"get\", 18, listOf(1, 5), listOf(true, null), null, strict = mapOf(0 to \"invalid get found flag\", 1 to \"invalid row\")) { it.get(1L, 5L) },
+    Call(\"query\", 19, listOf(1), page, AlienDBQueryResult(1L, 2L, listOf(row), true, 6L, 7L, 8L, raw(page)), false,
+      queryStrict + (2 to \"invalid query rows\")) { it.query(listOf(v(1))) },
+    Call(\"query\", 19, listOf<Any?>(), groups, AlienDBQueryResult(1L, 2L, listOf(), false, 0L, 0L, 5L, raw(groups)), false, queryStrict) {
+      it.query(listOf()) },
+    Call(\"search\", 20, listOf(1, \"q\", 9, true, false), listOf(1, 2, hits, true, 4), AlienDBSearchResult(1L, 2L,
+      listOf(AlienDBSearchHit(3L, 0.5), AlienDBSearchHit(2L, 0.25)), listOf(), true, 4L), strict = searchStrict + (2 to \"invalid search hits\")) {
+      it.search(1L, \"q\", 9L, allPrefix = true) },
+    Call(\"search\", 20, listOf(1, \"q\", 9, false, true), listOf(1, 2, ids, false, 4), AlienDBSearchResult(1L, 2L, listOf(), listOf(4L, 9L), false, 4L),
+      strict = searchStrict + (2 to \"expected int list\")) { it.search(1L, \"q\", 9L, unrankedOnly = true) },
+    Call(\"vectorSearch\", 21, listOf(1, listOf(0.5, 2.0), 3, 64, false, null, null, 60.0), listOf(hits),
+      listOf(AlienDBVectorHit(3L, 0.5), AlienDBVectorHit(2L, 0.25)), false, mapOf(0 to \"invalid vectorSearch hits\")) {
+      it.vectorSearch(1L, listOf(0.5, 2.0), 3L) },
+    Call(\"vectorSearch\", 21, listOf(1, listOf<Any?>(), 3, 8, true, ids, listOf<Any?>(), 1.0), listOf(listOf<Any?>()), listOf<Any?>(), false,
+      mapOf(0 to \"invalid vectorSearch hits\")) { it.vectorSearch(1L, listOf(), 3L, 8L, true, listOf(4L, 9L), listOf(), 1.0) },
+    Call(\"saveVectorIndex\", 70, listOf(25, 3), listOf(wire), wire, strict = mapOf(0 to \"invalid saveVectorIndex payload\")) { it.saveVectorIndex(3L) },
+    Call(\"loadVectorIndex\", 70, listOf(26, 3, 16 shl 20, wire), listOf(8, 2), AlienDBVectorLoadResult(8L, 2L),
+      strict = mapOf(0 to \"invalid loadVectorIndex liveCount\", 1 to \"invalid loadVectorIndex shardCount\")) { it.loadVectorIndex(3L, wire) },
+    Call(\"loadVectorIndex\", 70, listOf(26, 3, 99, wire, 4), listOf(8, 2), AlienDBVectorLoadResult(8L, 2L),
+      strict = mapOf(0 to \"invalid loadVectorIndex liveCount\", 1 to \"invalid loadVectorIndex shardCount\")) { it.loadVectorIndex(3L, wire, 4L, 99L) },
+    Call(\"checkpoint\", 0, null, listOf(listOf(\"a\", \"b\")), AlienDBCheckpointResult(listOf(\"a\", \"b\")), false, mapOf(0 to \"expected string list\")) {
+      it.maintainCheckpoint() },
+    Call(\"stats\", 7, null, listOf(state + listOf(5, 6), (7..12).toList()), stats((5L..12L).toList()), false) { it.stats() },
+    Call(\"stats\", 7, null, state, stats(List(8) { 0L }), false) { it.stats() },
+    Call(\"poll\", 8, null, listOf(ids, true, false, true), AlienDBPollResult(listOf(4L, 9L), true, false, true),
+      strict = mapOf(0 to \"expected int list\")) { it.poll() },
+    Call(\"syncCreateGroup\", 48, listOf(3, 5000), listOf(3, 4, null, true), AlienDBSyncBindResult(3L, 4L, true)) { it.syncCreateGroup(3L) },
+    Call(\"syncJoin\", 49, listOf(3, 6), listOf(3, 4, null, false), AlienDBSyncBindResult(3L, 4L, false)) { it.syncJoin(3L, 6L) },
+    Call(\"syncPass\", 50, listOf(\"p\", 8, 16), sync, AlienDBSyncPassStep(2L, wire, true, 40L)) { it.syncPass(\"p\", 8L) },
+    Call(\"syncStep\", 51, listOf(1, \"p\", wire, 9, 256, 5000), sync, raw(sync)) { it.syncStep(1L, \"p\", wire, 9L) },
+    Call(\"syncStep\", 51, listOf(0, \"p\", wire, 9, 3, 4), listOf(wire, true, false, 40, null, null), AlienDBSyncRespondResult(wire, true, false, 40L)) {
+      it.syncStepRespond(\"p\", wire, 9L, 3L, 4L) },
+    Call(\"syncStep\", 51, listOf(1, \"p\", wire, 9, 256, 4), sync, AlienDBSyncPassStep(2L, wire, true, 40L)) {
+      it.syncStepRequest(\"p\", wire, 9L, freeBytes = 4L) },
+    Call(\"syncAbort\", 52, listOf(\"p\"), listOf(2), 2L, false) { it.syncAbort(\"p\") })
+  Fake.random = wire
+  val db = newDb()
+  db.open(\"a\")
+  suspend fun reads(call: Call, answer: List<Any?>): AlienDBException? {
+    Fake.reply = response(v(answer))
+    return fails { call.run(db) }
+  }
+  for (call in calls) {
+    Fake.reply = response(v(call.answer))
+    val got = show(call.run(db))
+    need(got == show(call.want), \"${call.name} reads $got and not ${show(call.want)}\")
+    if (call.op != 0) need(Fake.request.contentEquals(AdmqValue.encodeRequest(call.op, v(call.body))), \"${call.name} sends ${Fake.request.toList()}\")
+    if (call.op == 16) need(Fake.passed[1] == (call.body as List<*>).size.let { it == 3 }, \"write passes ${Fake.passed[1]} for flush\")
+    for (i in call.answer.indices) {
+      val e = reads(call, call.answer.toMutableList().also { it[i] = \"other\" })
+      need(e?.message == call.strict[i] && (e == null || e.status == AlienDBStatus.BAD_RECORD), \"${call.name}: another type at $i reads as $e\")
+    }
+    val arity = if (call.size) \"invalid ${call.name} arity\" else null
+    for (answer in listOf(call.answer + null, call.answer.dropLast(1))) {
+      val want = when {
+        call.size -> if (call.op == 16) \"invalid write response arity\" else arity
+        answer.size == 4 && call.op == 19 -> \"invalid query arity\"
+        answer.isEmpty() -> mapOf(17 to \"invalid newId pk\", 21 to \"invalid vectorSearch hits\")[call.op]
+        else -> null
+      }
+      val e = reads(call, answer)
+      need(e?.message == want, \"${call.name}: ${answer.size} values read as $e\")
+    }
+    Fake.reply = response(v(1))
+    val e = fails { call.run(db) }
+    need(e?.message == \"invalid ${call.name.removeSuffix(\" response\")} response\", \"${call.name}: a scalar reads as $e\")
+  }
+  val extended = groups + listOf(6, 7, 8)
+  Fake.reply = response(v(extended))
+  val groupResult = db.query(listOf())
+  need(groupResult.rows.isEmpty() && groupResult.heapCharged == 5L && groupResult.rawBody == raw(extended),
+    \"only seven fields form a query page\")
+  Fake.reply = response(v(state + listOf(99, 98, 97)))
+  need(db.stats() == stats(List(8) { 0L }), \"flat stats must ignore trailing values\")
+
+  // Mistyped hits, rows and counters.
+  for ((hit, what) in listOf(\"x\" to \"\", listOf(1) to \" arity\", listOf(\"x\", 0.5) to \" pk\", listOf(1, 2) to \" score\")) {
+    Fake.reply = response(v(listOf(1, 2, listOf(hit), true, 4)))
+    need(fails { db.search(1L, \"q\", 1L) }?.message == \"invalid hit$what\", \"search hit $hit\")
+    Fake.reply = response(v(listOf(listOf(hit))))
+    need(fails { db.vectorSearch(1L, listOf(), 1L) }?.message == \"invalid vec hit$what\", \"vector hit $hit\")
+  }
+  Fake.reply = response(v(listOf(state + listOf(\"x\", 6), listOf(7, \"x\", 9, 10, 11, 12))))
+  need(db.stats() == stats(listOf(0L, 6L, 7L, 0L, 9L, 10L, 11L, 12L)), \"mistyped counters: ${db.stats()}\")
+  for (lists in listOf(listOf(state + 5, (6..12).toList()), listOf(state + listOf(5, 6), listOf(7)), listOf(state + listOf(5, 6), null))) {
+    Fake.reply = response(v(lists))
+    need(db.stats() == AlienDBStats(0L, 0L, 0L, 0L, false, false, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L), \"stats of other lists: ${db.stats()}\")
+  }
+  val wide = 1L shl 60
+  val before = Fake.count(\"nativeDbExecRaw\")
+  val refused = listOf<Pair<String, suspend () -> Any?>>(
+    \"write ops cannot be empty\" to { db.write(listOf()) }, \"structId must be >= 1\" to { db.saveVectorIndex(0L) },
+    \"tableId must be >= 1\" to { db.loadVectorIndex(0L, wire, 0L) }, \"invalid loadVectorIndex arguments\" to { db.loadVectorIndex(0L, wire) },
+    \"invalid loadVectorIndex arguments\" to { db.loadVectorIndex(1L, ByteArray(0)) },
+    \"invalid loadVectorIndex arguments\" to { db.loadVectorIndex(1L, wire, null, 0L) },
+    \"vector snapshot exceeds 16 MiB ADMQ limit\" to { db.loadVectorIndex(1L, ByteArray(AlienDB.MAX_REQUEST_BYTES)) },
+    \"Integer $wide outside Alien signed 61-bit range [${-wide}, ${wide - 1L}]\" to { db.loadVectorIndex(0L, wire, wide) },
+    \"segFormat must be V1 or V2\" to { db.setSegFormat(SegFormat.DEFAULT) })
+  for ((want, run) in refused) need(fails { run() }.let { it?.message == want && it.status == AlienDBStatus.BAD_ARG }, \"not refused: $want\")
+  need(Fake.count(\"nativeDbExecRaw\") == before, \"bad arguments reached the core\")
+  Fake.random = null
+  need(fails { db.newId() }?.message == \"failed to generate random bytes\", \"newId without random bytes\")
+  Fake.random = wire
+  db.closeDatabase()
+  for (call in calls) {
+    val e = fails { call.run(db) }
+    val durable = call.op == 16 || call.op in 48..51 || call.op == 0
+    need(e?.status == if (durable) AlienDBStatus.BAD_ARG else AlienDBStatus.NOT_OPEN, \"${call.name} without a database: $e\")
+    need(e?.message == \"database handle is not open\", \"${call.name} without a database: $e\")
+  }
+  db.shutdown()
+}
+
+/** Calls that hand bytes over as they are, and those that only have a status. */
+suspend fun nativeCalls() {
+  val key = SealConfig(ByteArray(32) { 1 }, ByteArray(32) { 2 }, 77L, ByteArray(32) { 3 }, 88L)
+  val input = byteArrayOf(9, 8)
+  val keys = listOf(key.dbId.toList(), key.dekAtRest.toList(), 77L, key.dekSync!!.toList())
+  val db = newDb()
+  Fake.reply = byteArrayOf(1, 2, 3)
+  val creates = listOf<Pair<List<Any?>, suspend (ByteArray) -> ByteArray>>(
+    listOf(\"n\", 2, 32L shl 20) to { db.create(\"n\", createRequest = it) },
+    listOf(\"n\", 1, 5L) + keys to { db.createSealed(\"n\", key, AlienDBDurabilityMode.NORMAL, 5L, it) })
+  for ((passed, run) in creates) {
+    for (bad in listOf(ByteArray(0), ByteArray(AlienDB.MAX_REQUEST_BYTES + 1)))
+      need(fails { run(bad) }?.message == \"create request exceeds 16 MiB ADMQ limit\", \"create with ${bad.size} bytes\")
+  }
+  need(Fake.count(\"nativeShellCreate\") == 0, \"a refused create starts the shell\")
+  val sealed = listOf<Pair<List<Any?>, suspend () -> Any?>>(
+    listOf(2, input.toList()) to { db.syncSeal(2, input) }, listOf(1, input.toList()) to { db.syncOpen(1, input) },
+    listOf(\"p\", 3L, 16L) to { db.syncPassSealed(\"p\", 3L) },
+    listOf(1, \"p\", input.toList(), 0L, 256L) to { db.syncStepSealed(1, \"p\", input) })
+  for ((_, run) in sealed) need(fails { run() }?.status == AlienDBStatus.NOT_OPEN, \"a sealed call without a database\")
+  db.open(\"a\")
+  need(fails { db.syncStepSealed(2, \"p\", input) }?.message == \"syncStepSealed role must be 0 or 1\", \"role 2\")
+  for ((passed, run) in creates.map { (p, run) -> (p + listOf(input.toList())) to suspend { run(input) } } + sealed) {
+    val got = run()
+    need(Fake.passed == passed, \"${Fake.log.last()} passes ${Fake.passed} and not $passed\")
+    if (got is AlienDBSealedSyncResult) need(got.kindOrChanged == 6 && got.clockSkew && got.outEnvelope.contentEquals(Fake.reply), \"sealed sync: $got\")
+    else need((got as ByteArray).contentEquals(Fake.reply), \"${Fake.log.last()} returns ${got.toList()}\")
+    Fake.execStatus = -20
+    need(fails { run() }.let { it?.message == \"AlienDB error: BUSY (-20)\" && it.status == AlienDBStatus.BUSY }, \"${Fake.log.last()} hides its status\")
+    Fake.execStatus = -99
+    need(fails { run() }?.status == AlienDBStatus.IO, \"${Fake.log.last()} without bytes\")
+    Fake.execStatus = 0
+  }
+  val scalars = listOf<Pair<Any?, suspend () -> Any?>>(Unit to { db.setMmapEnabled(true) }, Unit to { db.setSegFormat(SegFormat.V1) }, 0L to { db.flush() },
+    Unit to { db.destroy(\"n\") }, AlienDBDurabilityClass.POWER_SAFE to { db.detectDurabilityClass() }, 5000L to { db.freeSpaceBytes() })
+  for ((want, run) in scalars) {
+    need(run() == want, \"${Fake.log.last()} does not return $want\")
+    Fake.scalarStatus = -10
+    need(fails { run() }?.message == \"AlienDB error: QUOTA_FULL (-10)\", \"a scalar call hides its status\")
+    Fake.scalarStatus = 0
+  }
+  need(db.mmapEnabled() && db.profileLevel() == 3 && db.manifestGeneration() == 42L && db.mappedSegmentCount() == 0, \"plain getters\")
+  db.shutdown()
+}
+
+/** Retire a subscriber even when its dispatcher cannot run the close callback yet. */
+suspend fun reopenObservers() = withTimeout(20_000) {
+  val db = newDb()
+  db.open(\"a\")
+  val queue = java.util.concurrent.Executors.newSingleThreadExecutor()
+  val dispatcher = queue.asCoroutineDispatcher()
+  val paused = CountDownLatch(1)
+  val resume = CountDownLatch(1)
+  val old = launch(dispatcher) { db.observeLiveHints(\"q\").collect {} }
+  try {
+    while (subscribers(db, \"liveSubscribers\") != 1) delay(1)
+    db.emitLiveHint(\"a\", \"q\", 8L)
+    queue.execute { paused.countDown(); resume.await() }
+    need(paused.await(5, java.util.concurrent.TimeUnit.SECONDS), \"observer dispatcher did not pause\")
+    Fake.closeStatus = AlienDBStatus.DURABILITY_LOST.code
+    val error = fails { db.closeDatabase() }
+    need(error?.status == AlienDBStatus.DURABILITY_LOST &&
+      error.message == \"AlienDB durability lost for LSN range 7..9\", \"closeDatabase lost its error: $error\")
+    need(subscribers(db, \"liveSubscribers\") == 0, \"closed handle still retains the old subscriber\")
+    Fake.closeStatus = 0
+    db.open(\"a\")
+    val latest = CompletableDeferred<Long>()
+    val current = launch(Dispatchers.Unconfined) { latest.complete(db.observeLiveHints(\"q\").first().generation) }
+    try {
+      while (subscribers(db, \"liveSubscribers\") != 1) delay(1)
+      db.emitLiveHint(\"a\", \"q\", 1L)
+      need(withTimeout(5_000) { latest.await() } == 1L, \"old handle's generation suppressed a new hint\")
+    } finally {
+      current.cancelAndJoin()
+    }
+  } finally {
+    resume.countDown()
+    old.cancelAndJoin()
+    dispatcher.close()
+    db.shutdown()
+  }
 }
 ")
 
