@@ -1,7 +1,7 @@
 ;;; tests/db_mobile/c_core/c_core_open_scan_suite.aln -- Pure-Alien adm_s_open_scan_walk differential and edge driver.
 ;;; Generates randomized open-phase scans (sealed or plaintext, optional OP-OPEN-DEFS) with table-driven engine file
 ;;; lists, inspect headers, suspect sizes, reads, unseals, plaintext scans, frames, loads, and send outcomes, drives the
-;;; Typed Alien-S walker through the thin C bridge (osw_walk), replays the same outcome table through the independent
+;;; Typed Alien-S walker directly, replays the same outcome table through the independent
 ;;; Pure-Alien legacy oracle (ref-run, a transcription of the retired adm_core.c open_phase_inspect,
 ;;; open_inspect_suspect_batch, open_phase_begin_and_load tail, and open_phase_end calling the real
 ;;; adm_s_open_flow_plan leaf), and compares results, request traces, max log sequences, max checkpoint ids, and
@@ -10,7 +10,7 @@
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-walk "osw_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+(extern-c c-walk "adm_s_open_scan_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
 (extern-c c-flow "adm_s_open_flow_plan" ((mode i64) (b c-ptr) (bl i64) (vals c-ptr) (out c-ptr)) -> i64)
 
 ;; Slot layout of the one i64 block m: ws[0..96) at 0, rq[0..4) at 96, plan {flags, definitions length, active log,

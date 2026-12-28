@@ -7,10 +7,10 @@
   (import san_probe :as sp)
   (export run-c-drv run-core-s-walk-check run-walk-list walk-spec wd-objs)
 
-  ;; Construct one walker driver spec {label, stem, suite path, shim, extra objs, pass banner, section, mutants}.
-  (def walk-spec ((wd str) (lbl str) (stem str) (suite str) (shim str) (extra (? str)) (pass str) (sec str)
+  ;; Construct one walker driver spec {label, stem, suite path, extra objs, pass banner, section, mutants}.
+  (def walk-spec ((wd str) (lbl str) (stem str) (suite str) (extra (? str)) (pass str) (sec str)
                   (muts (list (vec str)))) -> (vec any)
-    (vec lbl stem (cat "tests/db_mobile/c_core/" suite) shim
+    (vec lbl stem (cat "tests/db_mobile/c_core/" suite)
          (if (null extra) nil (list (sh/path-join wd extra)))
          (cat "[PASS] adm_core_s " pass " differential") sec muts))
 
@@ -23,13 +23,13 @@
       -> i64 (!io !fs !fs-ro !exec)
     (let* ((drv-c (sh/path-join wd (cat name ".c")))
            (_w (write-file drv-c src))
-           (out (run-asan-drv cc (sh/path-join root "ext/db_mobile/core") name drv-c objs
+           (out (run-asan-drv cc (sh/path-join root "ext/db_mobile/core") name (cons drv-c objs)
                               (sh/path-join wd name) args tag)))
       (if (null out) 1 (progn (print out) 0))))
 
-  ;; Build drv-c plus objs with strict C11 (ASan/UBSan when available), run it with args, and return its stdout when
+  ;; Build the source and object inputs with strict C11 (ASan/UBSan when available), run it with args, and return its stdout when
   ;; it exits 0 printing tag, else print a diagnostic and return nil.
-  (def- run-asan-drv ((cc str) (core-dir str) (label str) (drv-c str) (objs (list str)) (exe str) (args (list str))
+  (def- run-asan-drv ((cc str) (core-dir str) (label str) (inputs (list str)) (exe str) (args (list str))
                       (tag str)) -> (? str)
         (!io !fs-ro !exec)
     (let* ((asan-fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
@@ -38,7 +38,7 @@
            (_sk (if ok nil (print (cat "[SKIP] " label ": ASan/UBSan runtime unavailable"))))
            (cmd (append (list (if ok (cdr p-asan) cc) "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                               (cat "-I" core-dir))
-                        (append (if ok asan-fl nil) (cons drv-c (append objs (list "-o" exe))))))
+                        (append (if ok asan-fl nil) (append inputs (list "-o" exe)))))
            (rc (sh/exec-cmd cmd "")))
       (if (not (fx= (at rc 0) 0))
         (progn (print-err (cat "[FAIL] " label " build: " (at rc 2))) nil)
@@ -150,53 +150,43 @@
                       1))
               (t (run-core-s-walk-mutants alien tgt wd cc objs src lbl (cdr ms) (fx+ idx 1)))))))))
 
-  ;; Mutant gate of one driver spec: build the uninstrumented shim object once, require the unmutated sliced leaves to
-  ;; pass, then run every mutant against that same slice and shim object.
-  (def- run-core-s-mutant-gate ((root str) (wd str) (cc str) (tgt str) (spec (vec any)) (drv-obj str) (shim-c str)
-                                (src str)) -> i64
-        (!io !fs !fs-ro !exec)
-    (let* ((alien (sh/path-join root "build/alien"))
-           (shim-o (cat shim-c ".o"))
-           (objs (cons shim-o (cons drv-obj (at spec 4))))
-           (cut (slice-leaves src (cat (at spec 3) (read-file (sh/path-join root (at spec 2))))))
-           (rc (sh/exec-cmd (list cc "-std=c11" "-O1" (cat "-I" (sh/path-join root "ext/db_mobile/core")) "-c" shim-c
-                                  "-o" shim-o) "")))
-      (if (not (fx= (at rc 0) 0))
-        (progn (print-err (cat "[FAIL] " (at spec 1) " shim compile: " (at rc 2))) 1)
-        (let* ((ran (run-walk-src alien tgt wd cc objs cut (cat (at spec 1) "_slice"))) (rr (at ran 1)))
-          (if (and (at ran 0) (fx= (at rr 0) 0) (s/contains (at rr 1) (at spec 5)))
-            (run-core-s-walk-mutants alien tgt wd cc objs cut (at spec 0) (at spec 7) 1)
-            (progn (print-err (cat "[FAIL] " (at spec 1) " unmutated slice rc=" (str (at rr 0)) ": " (at rr 1)
-                                   (at rr 2)))
-                   1))))))
+  ;; Require the unmutated slice to pass before testing each mutant with the same driver and extra objects.
+  (def- run-core-s-mutant-gate ((alien str) (wd str) (cc str) (tgt str) (spec (vec any)) (objs (list str))
+                                (src str) (driver str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((cut (slice-leaves src driver))
+           (ran (run-walk-src alien tgt wd cc objs cut (cat (at spec 1) "_slice")))
+           (rr (at ran 1)))
+      (if (and (at ran 0) (fx= (at rr 0) 0) (s/contains (at rr 1) (at spec 4)))
+        (run-core-s-walk-mutants alien tgt wd cc objs cut (at spec 0) (at spec 6) 1)
+        (progn (print-err (cat "[FAIL] " (at spec 1) " unmutated slice rc=" (str (at rr 0)) ": "
+                               (at rr 1) (at rr 2)))
+               1))))
 
-  ;; Compile one Pure-Alien walker driver spec {label, file stem, suite path, shim source, extra objs, pass tag,
-  ;; section, mutants, optional object and source}, link with its shim, then run ASan/UBSan and exact-exit mutants.
+  ;; Build the Alien driver once and link it directly with the Typed Alien-S object for the baseline and mutants.
   (def run-core-s-walk-check ((root str) (wd str) (cc str) (tgt str) (spec (vec any))) -> i64
         (!io !fs !fs-ro !exec)
     (let* ((alien (sh/path-join root "build/alien"))
            (core-dir (sh/path-join root "ext/db_mobile/core"))
            (stem (at spec 1))
-           (obj (if (fx= (len spec) 10) (at spec 8) "adm_core_s.o"))
-           (src (if (fx= (len spec) 10) (sh/path-join root (at spec 9)) (sh/path-join core-dir "adm_core_s.aln")))
-           (shim-c (sh/path-join wd (cat stem "_shim.c")))
+           (driver (sh/path-join root (at spec 2)))
+           (obj (if (fx= (len spec) 9) (at spec 7) "adm_core_s.o"))
+           (src (if (fx= (len spec) 9) (sh/path-join root (at spec 8)) (sh/path-join core-dir "adm_core_s.aln")))
            (drv-obj (sh/path-join wd (cat stem "_suite.o")))
-           (extra (at spec 4))
-           (_w (write-file shim-c (at spec 3)))
+           (objs (cons drv-obj (at spec 3)))
            (rc (sh/exec-cmd (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
-                                  "--file" (sh/path-join root (at spec 2)) "--out-obj" drv-obj) "")))
+                                  "--lib-dir" (sh/path-join root "tests/db_mobile")
+                                  "--file" driver "--out-obj" drv-obj) "")))
       (if (not (fx= (at rc 0) 0))
         (progn (print-err (cat "[FAIL] " (at spec 2) " compile: " (at rc 2))) 1)
-        (let ((out (run-asan-drv cc core-dir (cat stem "_drv") shim-c
-                                 (append (list drv-obj (sh/path-join wd obj))
-                                         (append extra (list "-pthread" "-lm")))
-                                 (sh/path-join wd (cat stem "_drv")) nil (at spec 5))))
+        (let ((out (run-asan-drv cc core-dir (cat stem "_drv")
+                                 (cons (sh/path-join wd obj) (append objs (list "-pthread" "-lm")))
+                                 (sh/path-join wd (cat stem "_drv")) nil (at spec 4))))
           (if (null out)
             1
-            (let* ((ms (at spec 7))
-                   (rm (run-core-s-mutant-gate root wd cc tgt spec drv-obj shim-c (read-file src))))
+            (let* ((ms (at spec 6))
+                   (rm (run-core-s-mutant-gate alien wd cc tgt spec objs (read-file src) (read-file driver))))
               (if (fx= rm 0)
-                (progn (print (cat out " + " (str (len ms)) "/" (str (len ms)) " " (at spec 6) " mutants killed")) 0)
+                (progn (print (cat out " + " (str (len ms)) "/" (str (len ms)) " " (at spec 5) " mutants killed")) 0)
                 1)))))))
 
   ;; Execute each walker check spec in order, returning the first non-zero exit status (or 0 on full pass).

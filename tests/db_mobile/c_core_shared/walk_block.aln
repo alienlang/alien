@@ -1,0 +1,126 @@
+;;; tests/db_mobile/c_core_shared/walk_block.aln -- The slot block and the edge-script interpreter that the native walker
+;;; drivers share. A driver keeps the walker state, its request, the plan, the outcome table and both traces in one libc
+;;; block of 64-bit slots, so a walker sees plain C memory and a failed plan can be replayed from its seed.
+
+(module c_core_shared.walk_block
+  (export slot uslot sfx put put4 bump sp zero-slots copy-slots slots-eq rnd-at run-walk-suite)
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Slot i of block m as a signed 64-bit value.
+  (def slot ((m int) (i i64)) -> int !ffi
+    (ffi-read-i64 m (fx* i 8)))
+
+  ;; Slot i of block m as an unsigned 64-bit value.
+  (def uslot ((m int) (i i64)) -> int !ffi
+    (ffi-read-u64 m (fx* i 8)))
+
+  ;; Small slot i of block m as a fixnum (counters, masks, ops and lengths; anything else reads as -1).
+  (def sfx ((m int) (i i64)) -> i64 !ffi
+    (let ((v (ffi-read-i64 m (fx* i 8))))
+      (if (fixnump v) v -1)))
+
+  ;; Store v into slot i of block m; values from 2^63 on keep their unsigned bit pattern.
+  (def put ((m int) (i i64) (v int)) -> i64 !ffi
+    (if (>= v 9223372036854775808) (ffi-write-u64 m (fx* i 8) v) (ffi-write-i64 m (fx* i 8) v))
+    0)
+
+  ;; Store the row {a, b, c, d}, an outcome or a request, from slot e on; returns e.
+  (def put4 ((m int) (e i64) (a int) (b int) (c int) (d int)) -> i64 !ffi
+    (put m e a)
+    (put m (fx+ e 1) b)
+    (put m (fx+ e 2) c)
+    (put m (fx+ e 3) d)
+    e)
+
+  ;; Add one to the counter in slot i; returns its old value.
+  (def bump ((m int) (i i64)) -> i64 !ffi
+    (let ((v (sfx m i)))
+      (put m i (fx+ v 1))
+      v))
+
+  ;; C pointer to slot i of block m.
+  (def sp ((m int) (i i64)) -> int
+    (+ m (fx* i 8)))
+
+  ;; Zero slots [i, end) of block m.
+  (def zero-slots ((m int) (i i64) (end i64)) -> i64 !ffi
+    (if (fx>= i end)
+      0
+      (progn (put m i 0) (zero-slots m (fx+ i 1) end))))
+
+  ;; Copy n slots from src to dst.
+  (def copy-slots ((m int) (dst i64) (src i64) (n i64)) -> i64 !ffi
+    (if (fx<= n 0)
+      0
+      (progn (put m dst (slot m src)) (copy-slots m (fx+ dst 1) (fx+ src 1) (fx- n 1)))))
+
+  ;; True iff the n slots from a on equal those from b on.
+  (def slots-eq ((m int) (a i64) (b i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx<= n 0) t)
+      ((not (= (slot m a) (slot m b))) nil)
+      (t (slots-eq m (fx+ a 1) (fx+ b 1) (fx- n 1)))))
+
+  ;; One xorshift32 step of the generator in slot i; returns the next state in 1..2^32-1.
+  (def rnd-at ((m int) (i i64)) -> i64 !ffi
+    (let* ((x (sfx m i))
+           (x1 (fxand (fxxor x (fxshl x 13)) 4294967295))
+           (x2 (fxxor x1 (fxshr x1 17)))
+           (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+      (put m i x3)
+      x3))
+
+  ;; Run one edge script of (code a b) triples from index i; returns 0 or the 1-based failing triple. The state ws starts at
+  ;; slot 0 and the request rq at slot q. Code 0 resets both with (reset m a b); 1 sets ws[a] = b; 2 steps with rc a and
+  ;; expects b; 3 expects rq[a] = b; 4 expects ws[a] = b; 5 steps with rc a; 6 and 7 step with a null ws or rq and expect b.
+  (def- edge-run ((m int) (q i64) (step (fn (int int int) int !ffi)) (reset (fn (int i64 i64) i64 !ffi)) (xs (vec i64)) (i i64))
+      -> i64 !ffi
+    (if (fx>= i (len xs))
+      0
+      (let* ((c (at xs i))
+             (a (at xs (fx+ i 1)))
+             (b (at xs (fx+ i 2)))
+             (ok (cond
+                   ((fx= c 0) (progn (funcall reset m a b) t))
+                   ((fx= c 1) (progn (put m a b) t))
+                   ((fx= c 2) (= (funcall step (sp m 0) a (sp m q)) b))
+                   ((fx= c 3) (= (slot m (fx+ q a)) b))
+                   ((fx= c 4) (= (slot m a) b))
+                   ((fx= c 5) (progn (funcall step (sp m 0) a (sp m q)) t))
+                   ((fx= c 6) (= (funcall step 0 a (sp m q)) b))
+                   (t (= (funcall step (sp m 0) a 0) b)))))
+        (if ok (edge-run m q step reset xs (fx+ i 3)) (fx+ (fx/ i 3) 1)))))
+
+  ;; Run every edge script; prints the first failing step and returns 1, else 0. The mutants pin this message.
+  (def- run-edges ((m int) (lbl str) (q i64) (step (fn (int int int) int !ffi)) (reset (fn (int i64 i64) i64 !ffi))
+                   (xs (list (vec i64))) (id i64)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let ((r (edge-run m q step reset (car xs) 0)))
+        (if (fx= r 0)
+          (run-edges m lbl q step reset (cdr xs) (fx+ id 1))
+          (progn (print (cat "[FAIL] core_s " lbl " edge " (str id) " step " (str r))) 1)))))
+
+  ;; Run plans it..count with (diff m it), which returns 0 or, after a diagnostic, 1; stops at the first mismatch.
+  (def- run-plans ((m int) (diff (fn (int i64) i64 (!io !ffi))) (it i64) (count i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx>= it count) 0)
+      ((fx= (funcall diff m it) 0) (run-plans m diff (fx+ it 1) count))
+      (t 1)))
+
+  ;; Allocate a block of n slots, seed the generator in slot rng, then run the edge scripts and count random plans. Prints
+  ;; what (report m) returns when both pass; returns the exit status.
+  (def run-walk-suite ((lbl str) (n i64) (rng i64) (seed i64) (q i64) (step (fn (int int int) int !ffi))
+                       (reset (fn (int i64 i64) i64 !ffi)) (edges (list (vec i64))) (diff (fn (int i64) i64 (!io !ffi)))
+                       (count i64) (report (fn (int) str !ffi))) -> i64 (!io !ffi)
+    (let ((m (c-calloc n 8)))
+      (if (= m 0)
+        (progn (print (cat "[FAIL] core_s " lbl ": out of memory")) 1)
+        (progn
+          (put m rng seed)
+          (let ((r (if (fx= (run-edges m lbl q step reset edges 1) 0) (run-plans m diff 0 count) 1)))
+            (if (fx= r 0) (print (funcall report m)) nil)
+            (c-free m)
+            r))))))

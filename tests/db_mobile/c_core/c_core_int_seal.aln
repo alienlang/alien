@@ -6,49 +6,24 @@
   (import adm_test_ffi :as tf)
   (import c_core_int_threads :as thr)
   (import c_core_int_helpers :as h)
+  (import c_core_shared.int_api :as a)
+  (import c_core_shared.int_api :only (c-encode-name c-getpid c-symlink c-vec-drp c-vec-exp
+                                       c-db-ckpt c-db-close c-db-create c-db-destroy c-db-flush c-db-mgen c-db-open c-db-open-o
+                                c-db-prof c-db-rresp c-db-sfmt c-db-sopen c-db-sseal c-db-sth c-db-sync c-db-write c-sh-st
+                                c-vec-reo))
   (export run-sealed-e2e-tests)
 
-  (extern-c c-getpid "getpid" () -> i32)
-  (extern-c c-encode-name "adm_encode_name" ((raw c-ptr) (out c-ptr) (cap u64)) -> i32)
-  (extern-c c-sh-st "adm_shell_store" ((sh c-ptr)) -> c-ptr)
-  (extern-c c-db-prof "adm_db_profile_level" ((sh c-ptr)) -> i32)
-  (extern-c c-db-create "adm_db_create"
-            ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
   (extern-c c-db-create-s "adm_db_create_sealed"
             ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (sc c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
-  (extern-c c-db-open-o "adm_db_open_with_opts"
-            ((sh c-ptr) (nm c-str) (opts c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
   (extern-c c-db-open-s "adm_db_open_sealed"
             ((sh c-ptr) (nm c-str) (rw i32) (sc c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
-  (extern-c c-db-sfmt "adm_db_set_seg_format" ((db c-ptr) (fmt i32)) -> i32)
-  (extern-c c-db-mgen "adm_db_manifest_generation" ((db c-ptr) (og c-ptr)) -> i32)
-  (extern-c c-db-sth "adm_db_store_handle" ((db c-ptr)) -> c-ptr)
-  (extern-c c-db-write "adm_db_write_raw"
-            ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-flush "adm_db_flush" ((db c-ptr) (ofl c-ptr)) -> i32)
-  (extern-c c-db-ckpt "adm_db_maintain_checkpoint" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-sync "adm_db_sync_step_durable"
-            ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-rresp "adm_db_read_response" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-sseal "adm_db_sync_seal"
-            ((db c-ptr) (dir i32) (in c-ptr) (il u64) (oe c-ptr) (oc u64) (ol c-ptr)) -> i32)
-  (extern-c c-db-sopen "adm_db_sync_open"
-            ((db c-ptr) (dir i32) (in c-ptr) (il u64) (op c-ptr) (oc u64) (ol c-ptr)) -> i32)
   (extern-c c-db-spass "adm_db_sync_pass_sealed"
             ((db c-ptr) (peer c-str) (pid i64) (brt i64) (ob c-ptr) (oc u64) (ol c-ptr) (ok c-ptr) (os c-ptr)) -> i32)
   (extern-c c-db-sstep "adm_db_sync_step_sealed"
             ((db c-ptr) (role i32) (peer c-str) (in c-ptr) (il u64) (pt i64) (mr i64)
              (ob c-ptr) (oc u64) (ol c-ptr) (ok c-ptr) (os c-ptr)) -> i32)
-  (extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
-  (extern-c c-db-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
-  (extern-c c-vec-reo "adm_db_vec_reopen_file"
-            ((db c-ptr) (sid i64) (tid i64) (p c-str) (mb u64) (fl u32) (olc c-ptr) (osc c-ptr)) -> i32)
-  (extern-c c-vec-exp "adm_db_vec_export_file" ((db c-ptr) (sid i64) (p c-str)) -> i32)
-  (extern-c c-vec-drp "adm_db_vec_drop" ((db c-ptr) (sid i64)) -> i32)
   (extern-c c-st-alog "adm_store_handle_append_log"
             ((h c-ptr) (ls u64) (lsn u64) (fr c-ptr) (fl u64)) -> i32)
-  (extern-c c-symlink "symlink" ((tgt c-str) (lnk c-str)) -> i32)
 
   ;; Fill 32-byte key buffer with sequential bytes starting at base.
   (def- fill-key32 ((p int) (base i64) (i i64)) -> i64 !ffi
@@ -72,11 +47,9 @@
            ((b3 !strbuf) (tf/mv-int! (tf/mv-int! b2 268435456) (fx+ 1000 pk))))
       (tf/finish-admq 16 (strbuf-to-str b3))))
 
-  ;; Execute sealed 3-column write (op-kind: 1=insert, 2=upsert) and return ADMR status (or 999 on error).
-  (def- seal-write-row-op ((db int) (op-kind i64) (pk i64) (title str) (rank i64) (fl i64) (resp int) (rcap i64) (rlen int))
-      -> i64 !ffi
-    (let* ((req (build-seal-write-req op-kind pk title rank))
-           (rp (tf/xalloc-bytes req))
+  ;; Execute an OP-WRITE frame and return its ADMR status (or 999 on a transport or frame error).
+  (def- seal-write-status ((db int) (req str) (fl i64) (resp int) (rcap i64) (rlen int)) -> i64 !ffi
+    (let* ((rp (tf/xalloc-bytes req))
            (st (c-db-write db rp (len req) fl resp rcap rlen)))
       (tf/xfree rp)
       (if (not (fx= st 0))
@@ -85,19 +58,16 @@
                (ast (if (fx>= rl 21) (tf/admr-status resp rl) -1)))
           (if (fx< ast 0) 999 ast)))))
 
+  ;; Execute sealed 3-column write (op-kind: 1=insert, 2=upsert) and return ADMR status (or 999 on error).
+  (def- seal-write-row-op ((db int) (op-kind i64) (pk i64) (title str) (rank i64) (fl i64) (resp int) (rcap i64) (rlen int))
+      -> i64 !ffi
+    (seal-write-status db (build-seal-write-req op-kind pk title rank) fl resp rcap rlen))
+
   ;; Execute sealed 3-column delete (op-kind=4) and return ADMR status (or 999 on error).
   (def- seal-delete-row-status ((db int) (pk i64) (fl i64) (resp int) (rcap i64) (rlen int)) -> i64 !ffi
     (let* (((b0 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new 128) 3) 1) 3) 4) 1) pk))
-           ((b1 !strbuf) (tf/mv-int! (tf/mv-int! b0 268435456) (fx+ 2000 pk)))
-           (req (tf/finish-admq 16 (strbuf-to-str b1)))
-           (rp (tf/xalloc-bytes req))
-           (st (c-db-write db rp (len req) fl resp rcap rlen)))
-      (tf/xfree rp)
-      (if (not (fx= st 0))
-        999
-        (let* ((rl (tf/read-size-bounded rlen rcap))
-               (ast (if (fx>= rl 21) (tf/admr-status resp rl) -1)))
-          (if (fx< ast 0) 999 ast)))))
+           ((b1 !strbuf) (tf/mv-int! (tf/mv-int! b0 268435456) (fx+ 2000 pk))))
+      (seal-write-status db (tf/finish-admq 16 (strbuf-to-str b1)) fl resp rcap rlen)))
 
   ;; Verify an already-populated OP-GET ADMR response matches (pk, expect-title, expect-rank).
   (def- seal-verify-get-resp ((resp int) (rlen i64) (pk i64) (expect-title str) (expect-rank i64)) -> bool !ffi
@@ -144,7 +114,7 @@
 
   ;; Verify RO + RW reopen + post-reopen delete/WAL-write parity at exact admission ceiling.
   (def- run-sealed-reopen-ceiling-case ((chk int) (sh int) (scfg int) (db-name str)
-                                        (budget i64) (row-bytes i64) (flt-off i64) (resp int)) -> i64 (!io !ffi)
+                                        (budget i64) (row-bytes i64) (resp int)) -> i64 (!io !ffi)
     (let* ((rlen (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4)) (fl (tf/xalloc 8))
            (salt (tf/bytes-of (list 41 42 43 44 45 46 47 48)))
            (cm (h/build-create-3col-ext "capitems" "payload" 0 t 262144 1 budget 0 salt)) (cp (tf/xalloc-bytes cm))
@@ -162,9 +132,9 @@
         (tf/chk-ok chk (> (* wr row-bytes) 1048576) "seal-cap: checkpoint segment exceeds 1 MiB OP-LOAD-CHUNK threshold")
         (tf/chk-ok chk (fx= (c-db-ckpt db resp 4194304 rlen) 0) "seal-cap: checkpoint at admission ceiling succeeds")
         (tf/chk-ok chk (fx= (c-db-close db) 0) "seal-cap: close after ceiling checkpoint")
-        (ffi-write-i32 st flt-off 0) (ffi-write-ptr odb 0 0)
+        (tf/set-class! st 0) (ffi-write-ptr odb 0 0)
         (let ((rost (c-db-open-s sh db-name 0 scfg odb ow od)))
-          (ffi-write-i32 st flt-off 2)
+          (tf/set-class! st (tf/class-power))
           (tf/chk-ok chk (and (fx= rost 0) (not (= (ffi-read-ptr odb 0) 0)) (fx= (ffi-read-i32 ow 0) 0) (fx= (ffi-read-i32 od 0) 1))
                      "seal-cap: read-only reopen at ceiling succeeds cleanly")
           (let* ((dbro (ffi-read-ptr odb 0))
@@ -223,9 +193,9 @@
 
   ;; Verify overwrite-heavy post-checkpoint WAL replays cleanly on RO and RW reopen (sealed or plain).
   (def- run-overwrite-wal-reopen-case ((chk int) (sh int) (scfg int) (db-name str) (budget i64) (row-bytes i64)
-                                       (dm i64) (ops i64) (use-seal bool) (flt-off i64) (resp int)) -> i64 (!io !ffi)
+                                       (dm i64) (ops i64) (use-seal bool) (resp int)) -> i64 (!io !ffi)
     (let* ((rlen (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4)) (fl (tf/xalloc 8))
-           (opts (tf/xalloc 24))
+           (mmap (if use-seal 0 2)) (opts (a/new-open-opts 1 mmap))
            (salt (tf/bytes-of (list 71 72 73 74 75 76 77 78)))
            (cm (h/build-create-3col-ext "ovitems" "payload" 0 t 262144 dm budget 0 salt)) (cp (tf/xalloc-bytes cm))
            (cst (if use-seal
@@ -238,7 +208,6 @@
            (st (c-sh-st sh)))
       (tf/xfree cp)
       (tf/chk-ok chk (fx= cst 0) "ov-wal: create DB")
-      (ffi-write-i32 opts 0 1) (ffi-write-i32 opts 4 (if use-seal 0 2))
       (let ((ost (if use-seal (c-db-open-s sh db-name 1 scfg odb ow od) (c-db-open-o sh db-name opts odb ow od))))
         (tf/chk-ok chk (and (fx= ost 0) (not (= (ffi-read-ptr odb 0) 0)) (fx= (ffi-read-i32 ow 0) 1)) "ov-wal: initial open"))
       (let ((db (ffi-read-ptr odb 0)))
@@ -248,9 +217,9 @@
         (ov-upsert-loop chk db 1 ops nrows mid dm lv resp rlen fl)
         (tf/chk-ok chk (fx= (c-db-flush db fl) 0) "ov-wal: final flush")
         (tf/chk-ok chk (fx= (c-db-close db) 0) "ov-wal: clean close"))
-      (ffi-write-i32 st flt-off 0) (ffi-write-i32 opts 0 0) (ffi-write-ptr odb 0 0)
+      (tf/set-class! st 0) (a/open-opts! opts 0 mmap) (ffi-write-ptr odb 0 0)
       (let ((rost (if use-seal (c-db-open-s sh db-name 0 scfg odb ow od) (c-db-open-o sh db-name opts odb ow od))))
-        (ffi-write-i32 st flt-off 2)
+        (tf/set-class! st (tf/class-power))
         (tf/chk-ok chk (and (fx= rost 0) (not (= (ffi-read-ptr odb 0) 0)) (fx= (ffi-read-i32 ow 0) 0))
                    "ov-wal: RO reopen succeeds without -11 brick")
         (let* ((dbro (ffi-read-ptr odb 0))
@@ -263,7 +232,7 @@
           (tf/chk-ok chk (seal-get-row dbro nrows (make-row-payload mid (fx+ 65 (fxmod vn 26)) (fx+ 97 (fxmod (fx/ vn 26) 26))) vn resp 4194304 rlen)
                      "ov-wal: RO last row matches latest overwritten version")
           (tf/chk-ok chk (fx= (c-db-close dbro) 0) "ov-wal: close after RO reopen")))
-      (ffi-write-i32 opts 0 1) (ffi-write-ptr odb 0 0)
+      (a/open-opts! opts 1 mmap) (ffi-write-ptr odb 0 0)
       (let ((rwst (if use-seal (c-db-open-s sh db-name 1 scfg odb ow od) (c-db-open-o sh db-name opts odb ow od))))
         (tf/chk-ok chk (and (fx= rwst 0) (not (= (ffi-read-ptr odb 0) 0)) (fx= (ffi-read-i32 ow 0) 1))
                    "ov-wal: RW reopen succeeds without -11 brick")
@@ -326,15 +295,12 @@
   ;; End-to-end two-replica sealed sync (plain OP-SYNC-PASS refused, short-buf drain, ADME wire convergence).
   (def- seal-test-two-replica-sync ((chk int) (sh int) (salt8 str) (resp int)) -> i64 (!io !ffi)
     (let* ((da (tf/xalloc 32)) (db (tf/xalloc 32)) (aa (tf/xalloc 32)) (ab (tf/xalloc 32)) (sy (tf/xalloc 32))
-           (sca (tf/xalloc 64)) (scb (tf/xalloc 64)) (rlen (tf/xalloc 8)) (oa (tf/xalloc 8)) (ob (tf/xalloc 8))
+           (sca (a/new-seal-config da aa 777 sy)) (scb (a/new-seal-config db ab 777 sy))
+           (rlen (tf/xalloc 8)) (oa (tf/xalloc 8)) (ob (tf/xalloc 8))
            (ow (tf/xalloc 4)) (od (tf/xalloc 4)) (wa (tf/xalloc 262144)) (wb (tf/xalloc 262144)) (tiny (tf/xalloc 8))
            (wan (tf/xalloc 8)) (wbn (tf/xalloc 8)) (nn (tf/xalloc 8))
            (ka (tf/xalloc 4)) (sa (tf/xalloc 4)) (cb (tf/xalloc 4)) (sb (tf/xalloc 4)) (seen (tf/xalloc 4)))
       (fill-key32 da 33 0) (fill-key32 db 49 0) (fill-key32 aa 81 0) (fill-key32 ab 97 0) (fill-key32 sy 145 0)
-      (ffi-write-ptr sca 0 da) (ffi-write-u64 sca 8 32) (ffi-write-ptr sca 16 aa) (ffi-write-u64 sca 24 32)
-      (ffi-write-u64 sca 32 777) (ffi-write-ptr sca 40 sy) (ffi-write-u64 sca 48 32)
-      (ffi-write-ptr scb 0 db) (ffi-write-u64 scb 8 32) (ffi-write-ptr scb 16 ab) (ffi-write-u64 scb 24 32)
-      (ffi-write-u64 scb 32 777) (ffi-write-ptr scb 40 sy) (ffi-write-u64 scb 48 32)
       (let* ((ca (h/build-create-3col-ext "tasks" "title" 1 t 256 2 8388608 101 salt8)) (pca (tf/xalloc-bytes ca))
              (cbm (h/build-create-3col-ext "tasks" "title" 1 t 256 2 8388608 202 salt8)) (pcb (tf/xalloc-bytes cbm)))
         (tf/chk-ok chk (fx= (c-db-create-s sh "sealed_sync_a" 2 0 sca pca (len ca) resp 4194304 rlen) 0) "seal-sync: create replica A ok")
@@ -461,12 +427,13 @@
   (def- check-sealed-reopen-and-xthread ((chk int) (sh int) (root-dir str) (scfg int) (wrong-ar int)
                                          (mgen-ckpt int) (resp int) (rlen int)) -> i64 (!io !fs-ro !ffi !try !actors)
     (let* ((odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
-           (wcfg (tf/xalloc 64)) (rbcfg (tf/xalloc 64)) (oobcfg (tf/xalloc 64)) (okcfg (tf/xalloc 64))
+           (wcfg (a/copy-seal-config scfg)) (rbcfg (a/copy-seal-config scfg))
+           (oobcfg (a/copy-seal-config scfg)) (okcfg (a/copy-seal-config scfg))
            (hbef (h/hash-dir-tree root-dir)))
-      (tf/mem-copy wcfg scfg 64) (ffi-write-ptr wcfg 16 wrong-ar)
-      (tf/mem-copy rbcfg scfg 64) (ffi-write-u64 rbcfg 56 (+ mgen-ckpt 10))
-      (tf/mem-copy oobcfg scfg 64) (ffi-write-i32 oobcfg 56 -1) (ffi-write-i32 oobcfg 60 -1)
-      (tf/mem-copy okcfg scfg 64) (ffi-write-u64 okcfg 56 mgen-ckpt)
+      (a/seal-key! wcfg wrong-ar)
+      (a/seal-min-generation! rbcfg (+ mgen-ckpt 10))
+      (a/seal-min-generation! oobcfg 18446744073709551615)
+      (a/seal-min-generation! okcfg mgen-ckpt)
       (tf/chk-ok chk (and (fx= (c-db-open sh "sealed_c_db" 1 odb ow od) -17) (= (ffi-read-ptr odb 0) 0))
                  "seal: unsealed open of sealed DB fails closed")
       (let ((wrc (c-db-open-s sh "sealed_c_db" 1 wcfg odb ow od)))
@@ -572,19 +539,17 @@
           0))))
 
   ;; Run the complete ADME v1 sealed E2E test suite on shell sh.
-  (def run-sealed-e2e-tests ((chk int) (sh int) (root-dir str) (flt-off i64)) -> i64 (!io !fs-ro !ffi !try !actors)
+  (def run-sealed-e2e-tests ((chk int) (sh int) (root-dir str) (_flt-off i64)) -> i64 (!io !fs-ro !ffi !try !actors)
     (check-tree-hash-and-rmrf-controls chk)
     (let* ((resp (tf/xalloc 4194304)) (rlen (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
            (og0 (tf/xalloc 8)) (og1 (tf/xalloc 8))
            (did (tf/xalloc 32)) (ar (tf/xalloc 32)) (sy (tf/xalloc 32)) (war (tf/xalloc 32)) (zk (tf/xalloc 32))
-           (scfg (tf/xalloc 64)) (zcfg (tf/xalloc 64))
+           (scfg (a/new-seal-config did ar 42 sy)) (zcfg (a/copy-seal-config scfg))
            (salt8 (tf/bytes-of (list 1 2 3 4 5 6 7 8)))
            (cre (h/build-create-3col-table "sealed_items" salt8)) (cp (tf/xalloc-bytes cre)))
       (tf/chk-ok chk (not (= resp 0)) "seal: alloc resp")
       (fill-key32 did 17 0) (fill-key32 ar 65 0) (fill-key32 sy 129 0) (fill-key32 war 193 0)
-      (ffi-write-ptr scfg 0 did) (ffi-write-u64 scfg 8 32) (ffi-write-ptr scfg 16 ar) (ffi-write-u64 scfg 24 32)
-      (ffi-write-u64 scfg 32 42) (ffi-write-ptr scfg 40 sy) (ffi-write-u64 scfg 48 32)
-      (tf/mem-copy zcfg scfg 64) (ffi-write-ptr zcfg 16 zk)
+      (a/seal-key! zcfg zk)
       (tf/chk-ok chk (fx= (c-db-create-s sh "seal_zero_db" 2 0 zcfg cp (len cre) resp 4194304 rlen) -19)
                  "seal: all-zero DEK rejected fail-closed")
       (tf/chk-ok chk (fx= (c-db-create-s sh "sealed_c_db" 2 0 scfg cp (len cre) resp 4194304 rlen) 0)
@@ -612,13 +577,13 @@
       (tf/chk-ok chk (fx= (c-db-destroy sh "plain_c_db") 0) "seal: destroy plain_c_db")
       (seal-test-two-replica-sync chk sh salt8 resp)
       (seal-test-big-3m chk sh scfg resp)
-      (run-sealed-reopen-ceiling-case chk sh scfg "sealed_cap_2m5" 2621440 256000 flt-off resp)
-      (run-sealed-reopen-ceiling-case chk sh scfg "sealed_cap_32m" 33554432 256000 flt-off resp)
-      (run-sealed-reopen-ceiling-case chk sh scfg "sealed_cap_40m" 41943040 256000 flt-off resp)
-      (run-sealed-reopen-ceiling-case chk sh scfg "sealed_cap_48m" 50331648 256000 flt-off resp)
-      (run-overwrite-wal-reopen-case chk sh scfg "ov_wal_seal_2m5" 2621440 250000 1 24 t flt-off resp)
-      (run-overwrite-wal-reopen-case chk sh scfg "ov_wal_seal_32m" 33554432 200000 2 300 t flt-off resp)
-      (run-overwrite-wal-reopen-case chk sh scfg "ov_wal_plain_32m" 33554432 200000 2 300 nil flt-off resp)
+      (run-sealed-reopen-ceiling-case chk sh scfg "sealed_cap_2m5" 2621440 256000 resp)
+      (run-sealed-reopen-ceiling-case chk sh scfg "sealed_cap_32m" 33554432 256000 resp)
+      (run-sealed-reopen-ceiling-case chk sh scfg "sealed_cap_40m" 41943040 256000 resp)
+      (run-sealed-reopen-ceiling-case chk sh scfg "sealed_cap_48m" 50331648 256000 resp)
+      (run-overwrite-wal-reopen-case chk sh scfg "ov_wal_seal_2m5" 2621440 250000 1 24 t resp)
+      (run-overwrite-wal-reopen-case chk sh scfg "ov_wal_seal_32m" 33554432 200000 2 300 t resp)
+      (run-overwrite-wal-reopen-case chk sh scfg "ov_wal_plain_32m" 33554432 200000 2 300 nil resp)
       (tf/mem-set did 0 32) (tf/mem-set ar 0 32) (tf/mem-set sy 0 32) (tf/mem-set war 0 32)
       (tf/xfree resp) (tf/xfree rlen) (tf/xfree odb) (tf/xfree ow) (tf/xfree od) (tf/xfree og0) (tf/xfree og1)
       (tf/xfree did) (tf/xfree ar) (tf/xfree sy) (tf/xfree war) (tf/xfree zk) (tf/xfree scfg) (tf/xfree zcfg) 0)))

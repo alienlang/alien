@@ -365,6 +365,8 @@
   ;; Test source formatter manifest, part 3 (plain repository-relative paths only).
   (def- xrt-fmt-check-test-files-c () -> (list str)
     (list
+      "tests/db_mobile/c_core_shared/int_api.aln"
+      "tests/db_mobile/c_core_shared/walk_block.aln"
       "tests/db_mobile/posix_leaf_s_test.aln"
       "tests/db_mobile/posix_cases/leaf.aln"
       "tests/db_mobile/posix_cases/mutants.aln"

@@ -6,36 +6,13 @@
   (import adm_test_ffi :as tf)
   (import c_core_int_threads :as thr)
   (import c_core_int_helpers :as h)
+  (import adm_abi :only (abi-get abi-size))
+  (import c_core_shared.int_api :as a)
+  (import c_core_shared.int_api :only (c-admn-hdr c-db-ckpt c-db-close c-db-create c-db-destroy c-db-mapped c-db-mgen c-db-open
+                                c-db-open-o c-db-open2 c-db-rresp c-db-sfmt c-db-write c-pwrite c-read))
   (export run-search-deferred-admf-test run-search-tests run-full-tests)
 
-  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
-  (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
   (extern-c c-memmove "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
-  (extern-c c-admn-hdr "adm_admn_slot_header" ((slot c-ptr) (n u64) (out c-ptr)) -> i32)
-  (extern-c c-sh-rand "adm_shell_random_bytes" ((buf c-ptr) (n u64)) -> i32)
-  (extern-c c-db-create "adm_db_create"
-            ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
-  (extern-c c-db-open-o "adm_db_open_with_opts"
-            ((sh c-ptr) (nm c-str) (opts c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
-  (extern-c c-db-open2 "adm_db_open_with_opts2"
-            ((sh c-ptr) (nm c-str) (opts c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
-  (extern-c c-db-sfmt "adm_db_set_seg_format" ((db c-ptr) (fmt i32)) -> i32)
-  (extern-c c-db-mgen "adm_db_manifest_generation" ((db c-ptr) (og c-ptr)) -> i32)
-  (extern-c c-db-mapped "adm_db_mapped_segment_count" ((db c-ptr)) -> u32)
-  (extern-c c-db-write "adm_db_write_raw"
-            ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-ckpt "adm_db_maintain_checkpoint" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-rresp "adm_db_read_response" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
-  (extern-c c-db-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
-
-  ;; Generate 8 random salt bytes from adm_shell_random_bytes.
-  (def- rand-salt8 ((chk int) (lbl str)) -> str (!io !ffi)
-    (let* ((b (tf/xalloc 8)) (rc (c-sh-rand b 8)) (s (ffi-read-str b 8)))
-      (tf/xfree b)
-      (tf/chk-ok chk (fx= rc 0) lbl)
-      s))
 
   ;; Write an ADMS v1 segment file (<80B header> + payload + 4B CRC32C) into ed-dir; returns (ok tot crc).
   (def- write-adms-v1-fixture-seg ((ed-dir str) (seg-name str) (kind i64) (sfp str) (sver i64)
@@ -66,7 +43,7 @@
         (let ((n (c-read fd tmp 65536)))
           (tf/fd-close fd)
           (if (and (fx= n 65536) (fx= (c-admn-hdr tmp 65536 hdr) 0))
-            (let ((g (ffi-read-u64 hdr 0)))
+            (let ((g (abi-get "AdmSlotHeader" "generation" hdr)))
               (if (> g bg) (progn (tf/mem-copy slot tmp 65536) (cons idx g)) (cons bi bg)))
             (cons bi bg))))))
 
@@ -83,7 +60,7 @@
   (def- patch-manifest-search-segs ((ed-dir str) (admf-nm str) (admf-len i64) (admf-crc i64)
                                     (admd-nm str) (admd-len i64) (admd-crc i64) (dry bool))
       -> (tuple bool int i64 str) !ffi
-    (let* ((slot (tf/xalloc 65536)) (tmp (tf/xalloc 65536)) (hdr (tf/xalloc 24))
+    (let* ((slot (tf/xalloc 65536)) (tmp (tf/xalloc 65536)) (hdr (tf/xalloc (abi-size "AdmSlotHeader")))
            (p0 (probe-manifest-slot ed-dir 0 slot tmp hdr -1 0))
            (p1 (probe-manifest-slot ed-dir 1 slot tmp hdr (car p0) (cdr p0)))
            (bi (car p1)))
@@ -184,7 +161,7 @@
   ;; Verify deferred writable open of a persisted ADMF+ADMD search fixture and subsequent writes/checkpoint.
   (def run-search-deferred-admf-test ((chk int) (sh int) (root str) (db-name str)) -> i64 (!io !fs-ro !ffi !try)
     (let* ((resp (tf/xalloc 262144)) (rlen (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
-           (sopts (tf/xalloc 40))
+           (sopts (a/new-open-opts2 1 1 2 2))
            (salt (tf/bytes-of (list 51 52 53 54 55 56 57 58)))
            (cm (h/build-create-3col-table "docs" salt)) (cp (tf/xalloc-bytes cm)))
       (tf/chk-ok chk (fx= (c-db-create sh db-name 2 16777216 cp (len cm) resp 262144 rlen) 0) "c1-defsearch: create db")
@@ -220,9 +197,7 @@
                    (defs (h/build-open-defs-mv 1 1.0)) (dp (tf/xalloc-bytes defs)))
               (tf/chk-ok chk (and (>= gen0 2) (fx= (car lc) 1) (fx= (cdr lc) 36))
                          "c1-defsearch: fixture has gen >= 2 + single 36B header-only log")
-              (ffi-write-i32 sopts 0 40) (ffi-write-i32 sopts 4 2) (ffi-write-i32 sopts 8 1) (ffi-write-i32 sopts 12 1)
-              (ffi-write-ptr sopts 16 dp) (ffi-write-u64 sopts 24 (len defs))
-              (ffi-write-i32 sopts 32 2) (ffi-write-i32 sopts 36 2)
+              (a/open-defs2! sopts dp (len defs))
               (tf/chk-ok chk (and (fx= (c-db-open2 sh db-name sopts odb ow od) 0)
                                   (not (= (ffi-read-ptr odb 0) 0)) (fx= (ffi-read-i32 ow 0) 1) (fx= (ffi-read-i32 od 0) 0))
                          "c1-defsearch: deferred writable open of persisted ADMF+ADMD fixture succeeds")
@@ -241,8 +216,8 @@
   ;; Test adm_db_open_with_opts OP-OPEN-DEFS validation (mismatched def-version fails closed, matching ranks post-cut WAL).
   (def- run-search-open-defs-test ((chk int) (sh int) (resp int) (rcap i64)) -> i64 (!io !ffi)
     (let* ((rlen (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
-           (bopt (tf/xalloc 24)) (gopt (tf/xalloc 24))
-           (salt (rand-salt8 chk "search-od: random salt"))
+           (bopt (a/new-open-opts 1 1)) (gopt (a/new-open-opts 1 1))
+           (salt (a/rand-salt8 chk "search-od: random salt"))
            (cm (h/build-create-3col-table "od_docs" salt)) (cp (tf/xalloc-bytes cm)))
       (tf/chk-ok chk (fx= (c-db-create sh "search_open_defs_db" 2 8388608 cp (len cm) resp rcap rlen) 0) "search-od: create db")
       (tf/xfree cp)
@@ -257,11 +232,11 @@
         (tf/chk-ok chk (fx= (c-db-close db) 0) "search-od: close before adm_db_open_with_opts"))
       (let* ((bd (h/build-open-defs-mv 2 2.0)) (bdp (tf/xalloc-bytes bd))
              (gd (h/build-open-defs-mv 1 2.0)) (gdp (tf/xalloc-bytes gd)))
-        (ffi-write-i32 bopt 0 1) (ffi-write-i32 bopt 4 1) (ffi-write-ptr bopt 8 bdp) (ffi-write-u64 bopt 16 (len bd))
+        (a/open-defs! bopt bdp (len bd))
         (ffi-write-ptr odb 0 0)
         (tf/chk-ok chk (and (not (fx= (c-db-open-o sh "search_open_defs_db" bopt odb ow od) 0)) (= (ffi-read-ptr odb 0) 0))
                    "search-od: mismatched OP-OPEN-DEFS def-version fails closed")
-        (ffi-write-i32 gopt 0 1) (ffi-write-i32 gopt 4 1) (ffi-write-ptr gopt 8 gdp) (ffi-write-u64 gopt 16 (len gd))
+        (a/open-defs! gopt gdp (len gd))
         (tf/chk-ok chk (and (fx= (c-db-open-o sh "search_open_defs_db" gopt odb ow od) 0) (not (= (ffi-read-ptr odb 0) 0)))
                    "search-od: adm_db_open_with_opts with matching OP-OPEN-DEFS succeeds")
         (tf/xfree bdp) (tf/xfree gdp)
@@ -300,7 +275,7 @@
   ;; Run Profile 2 (search) end-to-end suite: OP-SEARCH, keystroke cache, OP-SEARCH-MATCHES, checkpoint/reopen, open-defs, deferred ADMF.
   (def run-search-tests ((chk int) (sh int) (root str) (db-name str) (keep-db bool)) -> i64 (!io !fs-ro !ffi !try)
     (let* ((resp (tf/xalloc 262144)) (rlen (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
-           (salt (rand-salt8 chk "search: random salt"))
+           (salt (a/rand-salt8 chk "search: random salt"))
            (cm (h/build-create-3col-table "docs" salt)) (cp (tf/xalloc-bytes cm)))
       (tf/chk-ok chk (fx= (c-db-create sh db-name 2 8388608 cp (len cm) resp 262144 rlen) 0) "search: adm_db_create")
       (tf/xfree cp)
@@ -403,7 +378,7 @@
   ;; Run Profile 3 (full) E2E suite: search + vector sidecar + ADMH v1 bit-exact reopen + concurrency.
   (def run-full-tests ((chk int) (sh int)) -> i64 (!io !ffi !try !actors)
     (let* ((resp (tf/xalloc 262144)) (rlen (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
-           (salt (rand-salt8 chk "full: random salt"))
+           (salt (a/rand-salt8 chk "full: random salt"))
            (cm (h/build-create-3col-table "items" salt)) (cp (tf/xalloc-bytes cm)))
       (tf/chk-ok chk (fx= (c-db-create sh "full_e2e_db" 2 8388608 cp (len cm) resp 262144 rlen) 0) "full: adm_db_create")
       (tf/xfree cp)
