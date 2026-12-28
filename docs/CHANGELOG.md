@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Register `fd-fchmod`, `proc-spawn-pgrp`, and `proc-kill-pgrp` in the AIR verifier's builtin closure table (restoring Phase 0 parity after `1ac5b8c205`; the `sys` template pin already matches on `main` and passed Z3 checks against live code generation).
 - The Touch clean AOT benchmark uses a shared Pure Alien UIKit entry point for both iOS backends and adds a host-only
   Linux C11 link and first-frame parity self-check. The Swift and Kotlin compiler comparators remain unchanged.
 - **Per-wave checked macro image reuse:** Macro sandbox batches now reuse one checked image per expansion wave instead
