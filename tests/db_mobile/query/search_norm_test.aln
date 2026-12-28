@@ -1,8 +1,5 @@
-;;; Pure tests for lib/db_mobile/search_mods/search_norm.aln: exact 218-code-point fold-v1 conformance vectors (all 26 ASCII A..Z
-;;; and all 192 U+00C0..U+017F code points), +/-1 separator range boundaries across all blocks, 4-byte UTF-8 tokens &
-;;; strict RFC 3629 malformed boundaries, exhaustive 0..255 norm-codec bijection + bucket transitions, and bit-exact
-;;; IEEE-754 golden vectors for bm25-ln, bm25-idf, and bm25-field-score (pure --caps none --strict-types).
-;;; Prints 0 when every group passes, else 1-based failing group index.
+;;; Search fold-v1, RFC 3629 tokenization, field-length norm codec, and bit-exact BM25.
+;;; Pure under --caps none --strict-types. A nonzero result identifies the first failing group.
 
 (import result :as res)
 (import internal_util :as iu)
@@ -12,16 +9,26 @@
 (def- (all-cases-p a) ((check (fn (a) bool)) (rows (list a))) -> bool
   (or (null rows) (and (check (car rows)) (all-cases-p check (cdr rows)))))
 
-;; Check every integer input/expected-output row with the same operation.
-(def- i64-cases-p ((f (fn (i64) i64)) (rows (list (pair i64 i64)))) -> bool
-  (all-cases-p (lambda ((row (pair i64 i64))) -> bool (fx= (f (car row)) (cdr row))) rows))
+;; Check a nonempty table of calls with fixed arity and optional expected fields.
+(defmacro cases (kind op arity &rest rows)
+  (if (null rows) (error "cases: empty table")
+    (let ((row (car rows)))
+      ;; A round trip through reverse rejects dotted rows even if len counts only their pair spine.
+      (if (not (and (pairp row) (fx= (len row) arity) (equal row (reverse (reverse row)))))
+        (error "cases: wrong row arity")
+        (let* ((rev (reverse row))
+               (check (cond
+                        ((equal kind ':pass) `(,op ,@row))
+                        ((equal kind ':integer) `(fx= (,op ,@(reverse (cdr rev))) ,(car rev)))
+                        ((equal kind ':bits)
+                         `(f64-bits-eq-p (,op ,@(reverse (cddr rev))) ,(cadr rev) ,(car rev)))
+                        ((equal kind ':bad-arg) `(fx= (err-code (,op ,@row)) 2))
+                        (t (error "cases: unknown check")))))
+          (if (null (cdr rows)) check `(and ,check (cases ,kind ,op ,arity ,@(cdr rows)))))))))
 
 ;; Check every code point listed as accepted and every one listed as rejected.
 (def- cp-cases-p ((f (fn (i64) bool)) (yes (list i64)) (no (list i64))) -> bool
   (and (all-cases-p f yes) (all-cases-p (lambda ((cp i64)) -> bool (not (f cp))) no)))
-
-;; Fail-closed assertion helper.
-(def- chk ((_name str) (ok bool)) -> bool ok)
 
 ;; Extract NormErr code (0 when Ok).
 (def- (err-code a) ((r (res/Result a sn/NormErr))) -> i64
@@ -35,38 +42,27 @@
      (let ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x))))
        (and (fx= (bytes-u32-at b 0) lo) (fx= (bytes-u32-at b 4) hi))))))
 
-;; Return index of next ASCII space in s[i..n), or n if none (100% tail-recursive).
-(def- next-space ((s str) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) n)
-    ((fx= (char-code-at s i) 32) i)
-    (t (next-space s (fx+ i 1) n))))
-
 ;; Verify exact fold-v1 mapping for every code point in [cp..hi] ("-" denotes separator U+00D7/U+00F7).
 (def- check-fold-table ((cp i64) (hi i64) (exp str) (pos i64) (elen i64)) -> bool
   (if (fx> cp hi)
     (fx>= pos elen)
-    (let* ((sp (next-space exp pos elen))
+    (let* ((space (string-find exp " " pos))
+           (sp (if (fx< space 0) elen space))
            (want (sub exp pos sp))
            (nxt (if (fx< sp elen) (fx+ sp 1) elen)))
-      (if (equal want "-")
-        (if (not (sn/is-token-cp-p cp)) (check-fold-table (fx+ cp 1) hi exp nxt elen) nil)
-        (bind (b1 b2) (sn/fold-v1-cp cp)
-          (let ((got (if (not (fx= b2 0)) (cat (bytes-byte b1) (bytes-byte b2)) (bytes-byte b1))))
-            (if (and (sn/is-token-cp-p cp) (equal got want))
-              (check-fold-table (fx+ cp 1) hi exp nxt elen)
-              nil)))))))
+      (and (if (equal want "-")
+             (not (sn/is-token-cp-p cp))
+             (bind (b1 b2) (sn/fold-v1-cp cp)
+               (let ((got (cat (bytes-byte b1) (if (fx= b2 0) "" (bytes-byte b2)))))
+                 (and (sn/is-token-cp-p cp) (equal got want)))))
+           (check-fold-table (fx+ cp 1) hi exp nxt elen)))))
 
 ;; Verify norm-encode(norm-decode(b)) == b and strict monotonicity for every b in [i..255] (100% tail-recursive).
 (def- check-all-norms ((b i64) (prev i64)) -> bool
-  (if (fx> b 255)
-    t
-    (let ((dec (sn/norm-decode b)))
-      (if (and (fx= (sn/norm-encode dec) b)
-               (or (fx= b 0) (fx> dec prev))
-               (fx< dec 16777216))
-        (check-all-norms (fx+ b 1) dec)
-        nil))))
+  (or (fx> b 255)
+      (let ((dec (sn/norm-decode b)))
+        (and (fx= (sn/norm-encode dec) b) (or (fx= b 0) (fx> dec prev)) (fx< dec 16777216)
+             (check-all-norms (fx+ b 1) dec)))))
 
 ;; Group 1a: exact 218-code-point fold-v1 conformance vectors & +/-1 separator boundaries.
 (def- g-fold-table () -> bool
@@ -77,26 +73,22 @@
                        "h h h h i i i i i i i i i i ij ij j j k k k l l l l l l l"))
          (exp-ea2 (cat "l l l n n n n n n n n n o o o o o o oe oe r r r r r r s s s s s s s s "
                        "t t t t t t u u u u u u u u u u u u w w y y y z z z z z z s")))
-    (and (chk "exact 218-entry fold-v1 table (all 26 ASCII A..Z + all 192 U+00C0..U+017F)"
-              (and (fx= (sn/FOLD-VERSION) 1)
-                   (fx= (sn/norm-err-code (sn/NormBadUtf8)) 1)
-                   (fx= (sn/norm-err-code (sn/NormBadArg)) 2)
-                   (fx> (len (sn/norm-err-msg (sn/NormBadUtf8))) 5)
-                   (check-fold-table 65 90 exp-ascii 0 (len exp-ascii))
-                   (check-fold-table 192 255 exp-lat1 0 (len exp-lat1))
-                   (check-fold-table 256 319 exp-ea1 0 (len exp-ea1))
-                   (check-fold-table 320 383 exp-ea2 0 (len exp-ea2))
-                   (cp-cases-p sn/is-combining-mark-p (list 768 879) (list 767 880))))
-         (chk "+/-1 separator & ASCII boundaries across 0..9, a..z, U+0080..00BF, 00D7/00F7, 2000..FF65"
-              (cp-cases-p sn/is-token-cp-p
-                (list 48 57 97 122 192 214 216 246 248 8191 8304 12287 12352 65071 65104
-                      65279 65296 65305 65313 65338 65345 65370 65382 55295 57344 1114111)
-                (list 47 58 96 123 127 128 160 191 215 247 8192 8303 12288 12351 65072 65103
-                      65280 65295 65306 65312 65339 65344 65371 65381 55296 57343 1114112))))))
+    (and (fx= (sn/FOLD-VERSION) 1) (fx= (sn/norm-err-code (sn/NormBadUtf8)) 1)
+         (fx= (sn/norm-err-code (sn/NormBadArg)) 2) (fx> (len (sn/norm-err-msg (sn/NormBadUtf8))) 5)
+         (check-fold-table 65 90 exp-ascii 0 (len exp-ascii))
+         (check-fold-table 192 255 exp-lat1 0 (len exp-lat1))
+         (check-fold-table 256 319 exp-ea1 0 (len exp-ea1))
+         (check-fold-table 320 383 exp-ea2 0 (len exp-ea2))
+         (cp-cases-p sn/is-combining-mark-p (list 768 879) (list 767 880))
+         (cp-cases-p sn/is-token-cp-p
+           (list 48 57 97 122 192 214 216 246 248 8191 8304 12287 12352 65071 65104
+                 65279 65296 65305 65313 65338 65345 65370 65382 55295 57344 1114111)
+           (list 47 58 96 123 127 128 160 191 215 247 8192 8303 12288 12351 65072 65103
+                 65280 65295 65306 65312 65339 65344 65371 65381 55296 57343 1114112)))))
 
-;; Construct malformed byte strings without passing them through a Unicode encoder.
-(def- raw-bytes ((bs (list i64)) (sb !strbuf)) -> str
-  (if (null bs) (strbuf-to-str sb) (raw-bytes (cdr bs) (strbuf-push-byte! sb (car bs)))))
+;; Construct malformed input directly from the byte lanes.
+(def- raw-bytes ((bs (list i64))) -> str
+  (if (null bs) "" (cat (bytes-byte (car bs)) (raw-bytes (cdr bs)))))
 
 ;; Match the text and folded code-point count of every token, in order.
 (def- exact-tokens-p ((xs (list sn/SearchToken)) (want (list (pair str i64)))) -> bool
@@ -106,11 +98,13 @@
                 (fx= (sn/searchtoken-cp-len (car xs)) (cdar want))
                 (exact-tokens-p (cdr xs) (cdr want))))))
 
-;; Check a single-token fixture, including its folded code-point count.
-(def- single-token-p ((row (pair str (pair str i64)))) -> bool
-  (match (sn/tokenize-text (car row))
-    ((res/Ok xs) (exact-tokens-p xs (list (cdr row))))
-    ((res/Err _) nil)))
+;; Tokenize text and compare each token and its folded code-point count.
+(def- tokenize-exact-p ((text str) (want (list (pair str i64)))) -> bool
+  (match (sn/tokenize-text text) ((res/Ok xs) (exact-tokens-p xs want)) ((res/Err _) nil)))
+
+;; Check the folded spelling and length of one token.
+(def- single-token-p ((text str) (want str) (cp-len i64)) -> bool
+  (tokenize-exact-p text (list (cons want cp-len))))
 
 ;; Check the text and count of separator-delimited tokens without asserting their code-point lengths.
 (def- token-texts-p ((xs (list sn/SearchToken)) (want (list str))) -> bool
@@ -124,28 +118,29 @@
        " " (iu/utf8-cp 55295) " " (iu/utf8-cp 57344) " " (iu/utf8-cp 65313) " " (iu/utf8-cp 65535)
        " " (iu/utf8-cp 262143) " " (iu/utf8-cp 1048576)))
 
+;; Check the query length and separator state, plus the token text when provided.
+(def- query-shape-p ((text str) (n i64) (sep bool) (token (? str))) -> bool
+  (match (sn/tokenize-query text)
+    ((res/Ok q) (and (fx= (len (sn/tokenizedquery-tokens q)) n)
+                     (or (null token) (equal (sn/searchtoken-text (car (sn/tokenizedquery-tokens q))) token))
+                     (equal (sn/tokenizedquery-ends-with-sep q) sep)))
+    ((res/Err _) nil)))
+
 ;; End-to-end valid tokenization, including supplementary-plane decoding and trailing combining marks.
 (def- valid-tokenization-p () -> bool
   (let* ((cjk (cat (iu/utf8-cp 26481) (iu/utf8-cp 20140)))
          (tok-4b (cat (iu/utf8-cp 65536) (iu/utf8-cp 128512) (iu/utf8-cp 1114111)))
          (ligs (cat (iu/utf8-cp 223) " " (iu/utf8-cp 198) " " (iu/utf8-cp 338) " " (iu/utf8-cp 254) " " (iu/utf8-cp 306)))
          (seps (cat "ab09" (iu/utf8-cp 215) "cd" (iu/utf8-cp 8212) "EF" (iu/utf8-cp 12288) "g" (iu/utf8-cp 65281) "z")))
-    (and (all-cases-p single-token-p
-           (list (cons (cat "Caf" (iu/utf8-cp 233)) (cons "cafe" 4))
-                 (cons (cat "Cafe" (iu/utf8-cp 769)) (cons "cafe" 4))
-                 (cons tok-4b (cons tok-4b 3))
-                 (cons cjk (cons cjk 2))
-                 (cons (iu/utf8-cp 7680) (cons (iu/utf8-cp 7680) 1))
-                 (cons (iu/utf8-cp 53248) (cons (iu/utf8-cp 53248) 1))
-                 (cons (iu/utf8-cp 262144) (cons (iu/utf8-cp 262144) 1))
-                 (cons (iu/utf8-cp 1048575) (cons (iu/utf8-cp 1048575) 1))
-                 (cons (iu/utf8-cp 192) (cons "a" 1))
-                 (cons (cat "a" (bytes-byte 127)) (cons "a" 1))
-                 ;; U+1F640 kills a 4-byte b1 shift of 11 instead of 12.
-                 (cons (iu/utf8-cp 128576) (cons (iu/utf8-cp 128576) 1))))
-         (match (sn/tokenize-text ligs)
-           ((res/Ok xs) (exact-tokens-p xs (list (cons "ss" 2) (cons "ae" 2) (cons "oe" 2) (cons "th" 2) (cons "ij" 2))))
-           ((res/Err _) nil))
+    (and (cases :pass single-token-p 3
+           ((cat "Caf" (iu/utf8-cp 233)) "cafe" 4) ((cat "Cafe" (iu/utf8-cp 769)) "cafe" 4)
+           (tok-4b tok-4b 3) (cjk cjk 2) ((iu/utf8-cp 7680) (iu/utf8-cp 7680) 1)
+           ((iu/utf8-cp 53248) (iu/utf8-cp 53248) 1) ((iu/utf8-cp 262144) (iu/utf8-cp 262144) 1)
+           ((iu/utf8-cp 1048575) (iu/utf8-cp 1048575) 1) ((iu/utf8-cp 192) "a" 1)
+           ((cat "a" (bytes-byte 127)) "a" 1)
+           ;; U+1F640 kills a 4-byte b1 shift of 11 instead of 12.
+           ((iu/utf8-cp 128576) (iu/utf8-cp 128576) 1))
+         (tokenize-exact-p ligs (list (cons "ss" 2) (cons "ae" 2) (cons "oe" 2) (cons "th" 2) (cons "ij" 2)))
          (match (sn/tokenize-text seps)
            ((res/Ok xs) (token-texts-p xs (list "ab09" "cd" "ef" "g" "z")))
            ((res/Err _) nil))
@@ -154,22 +149,14 @@
                              (equal (sn/searchtoken-text (car (reverse xs))) (iu/utf8-cp 1048576))))
            ((res/Err _) nil))
          (match (sn/count-folded-cps (cat (iu/utf8-cp 223) cjk (iu/utf8-cp 769))) ((res/Ok n) (fx= n 4)) ((res/Err _) nil))
-         (match (sn/tokenize-query (cat "foo " (iu/utf8-cp 879)))
-           ((res/Ok tq) (and (fx= (len (sn/tokenizedquery-tokens tq)) 1) (sn/tokenizedquery-ends-with-sep tq)))
-           ((res/Err _) nil))
-         (match (sn/tokenize-query (cat "foo" (iu/utf8-cp 879)))
-           ((res/Ok tq) (and (fx= (len (sn/tokenizedquery-tokens tq)) 1)
-                             (equal (sn/searchtoken-text (car (sn/tokenizedquery-tokens tq))) "foo")
-                             (not (sn/tokenizedquery-ends-with-sep tq))))
-           ((res/Err _) nil))
-         (match (sn/tokenize-query "")
-           ((res/Ok tq) (and (null (sn/tokenizedquery-tokens tq)) (sn/tokenizedquery-ends-with-sep tq)))
-           ((res/Err _) nil)))))
+         (query-shape-p (cat "foo " (iu/utf8-cp 879)) 1 t nil)
+         (query-shape-p (cat "foo" (iu/utf8-cp 879)) 1 nil "foo")
+         (query-shape-p "" 0 t nil))))
 
 ;; RFC 3629 rejects malformed lead, continuation, range and EOF-truncated byte sequences.
 (def- malformed-utf8-p () -> bool
   (and (all-cases-p
-         (lambda ((row (list i64))) -> bool (fx= (err-code (sn/tokenize-query (raw-bytes row (strbuf-new (len row))))) 1))
+         (lambda ((row (list i64))) -> bool (fx= (err-code (sn/tokenize-query (raw-bytes row))) 1))
          (list (list 128) (list 193 128) (list 194 65) (list 192 175)
                (list 224 128 175) (list 224 159 191) (list 237 160 128) (list 226 65 128) (list 226 130 65)
                (list 240 128 128 175) (list 240 143 191 191) (list 244 144 128 128) (list 241 65 128 128)
@@ -177,47 +164,18 @@
                ;; Incomplete 2-, 3-, and 4-byte sequences following a valid "ab" prefix, and lone 3-byte lead.
                (list 97 98 194) (list 97 98 226 130) (list 97 98 240 144 128) (list 226)))
        (fx= (err-code (sn/tokenize-text (bytes-byte 128))) 1)
-       (fx= (err-code (sn/count-folded-cps (raw-bytes (list 237 160 128) (strbuf-new 3)))) 1)))
+       (fx= (err-code (sn/count-folded-cps (raw-bytes (list 237 160 128)))) 1)))
 
-;; Group 1b: valid tokenization and malformed UTF-8.
-(def- g-tokenize-utf8 () -> bool
-  (and (chk "tokenization: Cafe, ligatures, non-ASCII seps, all valid UTF-8 boundary edges (incl. U+D000)"
-            (valid-tokenization-p))
-       (chk "strict RFC 3629 UTF-8 rejects all malformed & EOF-truncated 2B/3B/4B sequences"
-            (malformed-utf8-p))))
+;; Group 1: run the fold table, then the valid and malformed UTF-8 fixtures.
+(def- g-fold-tokenize () -> bool (and (g-fold-table) (valid-tokenization-p) (malformed-utf8-p)))
 
-;; Group 1 wrapper calling both fold-table and tokenization/UTF-8 checks.
-(def- g-fold-tokenize () -> bool (and (g-fold-table) (g-tokenize-utf8)))
-
-;; Group 2: Integer-exact norm codec (exhaustive 0..255 bijection, bucket transitions, saturation, negative clamp).
+;; Group 2: exhaustive 0..255 bijection, bucket transitions, saturation and negative clamp.
 (def- g-norm-codec () -> bool
-  (and (chk "exhaustive 0..255 norm-encode(norm-decode(b)) == b, strictly monotone, all < 2^24"
-            (check-all-norms 0 -1))
-       (chk "exact bucket boundaries (0, 127, 128, 143/144, 255/256/257/287/288, 255 -> 7864320)"
-            (and (i64-cases-p sn/norm-encode
-                   (list (cons -5 0) (cons 0 0) (cons 127 127) (cons 128 128) (cons 143 128)
-                         (cons 144 129) (cons 255 135) (cons 256 136) (cons 257 136) (cons 287 136)
-                         (cons 288 137) (cons 7864320 255) (cons 100000000 255)))
-                 (i64-cases-p sn/norm-decode
-                   (list (cons -5 0) (cons 0 0) (cons 127 127) (cons 128 128) (cons 129 144)
-                         (cons 137 288) (cons 255 7864320) (cons 300 7864320)))))))
-
-;; Use the same bitwise predicate for all log and IDF goldens.
-(def- (goldens-p a) ((f (fn (a) (res/Result f64 sn/NormErr))) (rows (list (pair a (pair i64 i64))))) -> bool
-  (all-cases-p (lambda ((row (pair a (pair i64 i64)))) -> bool
-                 (f64-bits-eq-p (f (car row)) (cadr row) (cddr row))) rows))
-
-;; BM25 field score inputs shared by golden rows and expected-error rows.
-(struct FieldInput (weight f64) (idf f64) (tf i64) (doc-len i64) (avg-len f64))
-
-;; Score a fixture using its exact input tuple.
-(def- score ((x FieldInput)) -> (res/Result f64 sn/NormErr)
-  (sn/bm25-field-score (FieldInput-weight x) (FieldInput-idf x) (FieldInput-tf x)
-                       (FieldInput-doc-len x) (FieldInput-avg-len x)))
-
-;; Check argument rejection without conflating rejection with a different error code.
-(def- (bad-args-p a) ((f (fn (a) (res/Result f64 sn/NormErr))) (rows (list a))) -> bool
-  (all-cases-p (lambda ((x a)) -> bool (fx= (err-code (f x)) 2)) rows))
+  (and (check-all-norms 0 -1)
+       (cases :integer sn/norm-encode 2 (-5 0) (0 0) (127 127) (128 128) (143 128) (144 129) (255 135)
+         (256 136) (257 136) (287 136) (288 137) (7864320 255) (100000000 255))
+       (cases :integer sn/norm-decode 2 (-5 0) (0 0) (127 127) (128 128) (129 144)
+         (137 288) (255 7864320) (300 7864320))))
 
 ;; Group 3: bit-exact IEEE-754 goldens for BM25 and rejection of out-of-range arguments.
 (def- g-bm25 () -> bool
@@ -226,74 +184,49 @@
          (ninf-val (f64/ -1.0 0.0))
          (neg-zero (f64* -1.0 0.0))
          (sub-val (f64* 1.0e-300 1.0e-15))
-         (i100-10 (match (sn/bm25-idf 100 10) ((res/Ok v) v) ((res/Err _) 0.0)))
-         (idf (lambda ((x (pair i64 i64))) -> (res/Result f64 sn/NormErr) (sn/bm25-idf (car x) (cdr x)))))
-    (and (chk "bm25-ln bit-exact IEEE-754 golden vectors (1, 1.414, 1.45, 2, e, 10, 0.5, 1e100, 1e-315)"
-              (and (goldens-p sn/bm25-ln
-                     (list (cons 1.0 (cons 0 0))
-                           (cons 1.414 (cons 2407106115 1071000521))
-                           (cons 1.45 (cons 2194723946 1071105970))
-                           (cons 2.0 (cons 4277811695 1072049730))
-                           (cons 2.718281828459045 (cons 0 1072693248))
-                           (cons 10.0 (cons 3149223190 1073900465))
-                           (cons 0.5 (cons 4277811695 3219533378))
-                           (cons 1.0e100 (cons 3041613042 1080870981))
-                           (cons sub-val (cons 2985841629 3230050947))))
-                   (bad-args-p sn/bm25-ln (list 0.0 -1.0 nan-val inf-val))))
-         (chk "bm25-idf bit-exact golden vectors (df=0, df=10, df=100, N=2^31-1) & rejects N>2^31-1"
-              (and (goldens-p idf
-                     (list (cons (cons 100 0) (cons 2264596847 1075133354))
-                           (cons (cons 100 10) (cons 2038846508 1073880102))
-                           (cons (cons 100 100) (cons 2663250655 1064588252))
-                           (cons (cons 2147483647 2147483647) (cons 4293918720 1039138815))))
-                   (bad-args-p idf (list (cons 0 0) (cons 2147483648 1) (cons 10 -1) (cons 10 11)))))
-         (chk "bm25-field-score bit-exact operation-order vectors, tf==0 guards, & num/den overflow checks"
-              (and (goldens-p score
-                     (list
-                       (cons (make-FieldInput 2.5 i100-10 3 4 12.5) (cons 3026302454 1076154885))
-                       (cons (make-FieldInput 2.5 i100-10 3 30 12.5) (cons 296025545 1075535148))
-                       ;; Exact 1-ULP operation-order vectors distinguishing BOTH numerator & denominator reassociations!
-                       (cons (make-FieldInput 2.5 i100-10 1 7 12.5) (cons 1641423528 1075551053))
-                       (cons (make-FieldInput 1.0 i100-10 10 30 3.0) (cons 477015267 1074046139))
-                       (cons (make-FieldInput 1.0 i100-10 1 7 10.0) (cons 477015266 1074046139))
-                       (cons (make-FieldInput 2.5 i100-10 7 2 5.3) (cons 34043318 1076285693))
-                       ;; Pin w*(idf*tf), (w*tf)*idf, and (b/avg)*dlf reassociation killers:
-                       (cons (make-FieldInput 2.5 1.1 7 7 12.5) (cons 4123256661 1075164401))
-                       (cons (make-FieldInput 2.5 1.1 7 2 5.3) (cons 3222551407 1075195010))
-                       (cons (make-FieldInput 0.3 1.7 3 7 12.5) (cons 3509137319 1072451777))
-                       (cons (make-FieldInput 1.0 1.1 1 9 10.0) (cons 814211810 1072847304))
-                       (cons (make-FieldInput 0.0 2.0 3 4 12.5) (cons 0 0))
-                       (cons (make-FieldInput neg-zero 1.0 1 1 1.0) (cons 0 0))
-                       (cons (make-FieldInput 2.0 2.0 0 0 0.0) (cons 0 0))))
-                   (fx= (err-code (score (make-FieldInput 1000.0 1.0 1 1 1.0))) 0)
-                   (bad-args-p score
-                     (list
-                       ;; tf==0 still validates weight, idf, doc-len, and avg-len finiteness & sign!
-                       (make-FieldInput nan-val 1.0 0 0 0.0)
-                       (make-FieldInput 1.0 nan-val 0 0 0.0)
-                       (make-FieldInput 1.0 inf-val 0 0 0.0)
-                       (make-FieldInput 1.0 1.0 0 -1 1.0)
-                       (make-FieldInput 1.0 1.0 0 0 -1.0)
-                       (make-FieldInput 1.0 1.0 0 0 nan-val)
-                       ;; Intermediate numerator OR denominator overflow to +Inf / NaN rejected (2):
-                       (make-FieldInput 1000.0 1.0e308 1 1 1.0)
-                       (make-FieldInput 1000.0 1.0e308 1 7864320 5.0e-324)
-                       (make-FieldInput 1.0 1.0 1 1 5.0e-324)
-                       (make-FieldInput 1.0 1.0 1 100 1.0e-308)
-                       ;; Non-finite idf / avg-len / weight & out-of-range doc-len rejected (2):
-                       (make-FieldInput -0.1 1.0 1 5 5.0)
-                       (make-FieldInput 1000.1 1.0 1 5 5.0)
-                       (make-FieldInput nan-val 1.0 1 5 5.0)
-                       (make-FieldInput 1.0 nan-val 1 5 5.0)
-                       (make-FieldInput 1.0 inf-val 1 5 5.0)
-                       (make-FieldInput 1.0 ninf-val 1 5 5.0)
-                       (make-FieldInput 1.0 -0.1 1 5 5.0)
-                       (make-FieldInput 1.0 1.0 -1 5 5.0)
-                       (make-FieldInput 1.0 1.0 1 0 5.0)
-                       (make-FieldInput 1.0 1.0 1 16777216 5.0)
-                       (make-FieldInput 1.0 1.0 1 5 0.0)
-                       (make-FieldInput 1.0 1.0 1 5 nan-val)
-                       (make-FieldInput 1.0 1.0 1 5 inf-val))))))))
+         (i100-10 (match (sn/bm25-idf 100 10) ((res/Ok v) v) ((res/Err _) 0.0))))
+    (and (cases :bits sn/bm25-ln 3
+           (1.0 0 0) (1.414 2407106115 1071000521) (1.45 2194723946 1071105970)
+           (2.0 4277811695 1072049730) (2.718281828459045 0 1072693248) (10.0 3149223190 1073900465)
+           (0.5 4277811695 3219533378) (1.0e100 3041613042 1080870981) (sub-val 2985841629 3230050947))
+         (cases :bad-arg sn/bm25-ln 1 (0.0) (-1.0) (nan-val) (inf-val))
+         (cases :bits sn/bm25-idf 4
+           (100 0 2264596847 1075133354) (100 10 2038846508 1073880102)
+           (100 100 2663250655 1064588252) (2147483647 2147483647 4293918720 1039138815))
+         (cases :bad-arg sn/bm25-idf 2 (0 0) (2147483648 1) (10 -1) (10 11))
+         (cases :bits sn/bm25-field-score 7
+           (2.5 i100-10 3 4 12.5 3026302454 1076154885)
+           (2.5 i100-10 3 30 12.5 296025545 1075535148)
+           ;; One-ULP differences pin numerator and denominator operation order.
+           (2.5 i100-10 1 7 12.5 1641423528 1075551053)
+           (1.0 i100-10 10 30 3.0 477015267 1074046139)
+           (1.0 i100-10 1 7 10.0 477015266 1074046139)
+           (2.5 i100-10 7 2 5.3 34043318 1076285693)
+           ;; Pin w*(idf*tf), (w*tf)*idf, and (b/avg)*dlf.
+           (2.5 1.1 7 7 12.5 4123256661 1075164401)
+           (2.5 1.1 7 2 5.3 3222551407 1075195010)
+           (0.3 1.7 3 7 12.5 3509137319 1072451777)
+           (1.0 1.1 1 9 10.0 814211810 1072847304)
+           (0.0 2.0 3 4 12.5 0 0)
+           (neg-zero 1.0 1 1 1.0 0 0)
+           (2.0 2.0 0 0 0.0 0 0))
+         (res/ok-p (sn/bm25-field-score 1000.0 1.0 1 1 1.0))
+         (cases :bad-arg sn/bm25-field-score 5
+           ;; tf=0 still validates weight, idf, document length and average length.
+           (nan-val 1.0 0 0 0.0) (1.0 nan-val 0 0 0.0)
+           (1.0 inf-val 0 0 0.0) (1.0 1.0 0 -1 1.0)
+           (1.0 1.0 0 0 -1.0) (1.0 1.0 0 0 nan-val)
+           ;; Overflow or NaN in the numerator or denominator.
+           (1000.0 1.0e308 1 1 1.0) (1000.0 1.0e308 1 7864320 5.0e-324)
+           (1.0 1.0 1 1 5.0e-324) (1.0 1.0 1 100 1.0e-308)
+           ;; Invalid weights, IDF, frequencies and lengths.
+           (-0.1 1.0 1 5 5.0) (1000.1 1.0 1 5 5.0)
+           (nan-val 1.0 1 5 5.0) (1.0 nan-val 1 5 5.0)
+           (1.0 inf-val 1 5 5.0) (1.0 ninf-val 1 5 5.0)
+           (1.0 -0.1 1 5 5.0) (1.0 1.0 -1 5 5.0)
+           (1.0 1.0 1 0 5.0) (1.0 1.0 1 16777216 5.0)
+           (1.0 1.0 1 5 0.0) (1.0 1.0 1 5 nan-val)
+           (1.0 1.0 1 5 inf-val)))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
