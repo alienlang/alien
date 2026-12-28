@@ -4,7 +4,6 @@
   (import sh :as sh)
   (import str :as s)
   (import ios_leaf_s_common :as common)
-  (import ios_uikit_leaf_s_fixtures_b :as ufxb)
   (export mock-leaf-obj mock-leaf-for leaf-cases-check)
 
   ;; Compile ext/touch/ios/am_mock_leaf_s.aln for `tgt` once into `wd`, and return the object path whether or
@@ -64,16 +63,16 @@
 
   ;; Faults in the JSON string scanner, in the same form for ios_nsv_cases.aln.
   (def- nsv-mutants () -> (list (vec str))
-    (list
-          (vec "hex digits" "11" "(u<= q 5)" "(u<= q 6)")
+    (list (vec "hex digits" "11" "(u<= q 5)" "(u<= q 6)")
           (vec "escape n" "9" "((= c 110) (set! c 10))" "((= c 110) (set! c 11))")
           (vec "surrogate pair" "10" "0x10000)))" "0x10001)))")
-          (vec "lone low" "29" "(= (shr c 10) 55)) (return 0))" "(= (shr c 10) 99)) (return 0))")
+          (vec "lone low" "29" "(= (shr c 10) 55))" "(= (shr c 10) 99))")
           (vec "nul escape" "11" "(<= c 0)" "(< c 0)")
-          (vec "raw control" "12" "(if (< c 32) (return 0))" "(if (< c 0) (return 0))")
-          (vec "utf8 check" "13" "(= (call-leaf am_ios_s_utf8_ok out n 0) 0)" "(= (call-leaf am_ios_s_utf8_ok out n 0) 999)")
-          (vec "string cap" "15" "(>= (+ n more) cap)" "(> (+ n more) cap)")
-          (vec "hex4 bound" "30" "(> p (- n 4))" "(> p (- n 3))")))
+          (vec "raw control" "12" "(< c 32)" "(< c 0)")
+          (vec "utf8 check" "13" "(= (call-leaf nsv-utf8 out n) 0)" "(= (call-leaf nsv-utf8 out n) 999)")
+          (vec "string cap" "15" "(>= more (- (len out) n))" "(>= (+ more 1) (- (len out) n))")
+          (vec "hex4 bound" "30" "(if (> p (- (len s) 4)) (return -1))"
+               "(if (> p (- (len s) 4)) (return (if (= p (- (len s) 3)) 65 -1)))")))
 
   ;; Link one pure Alien case driver to a leaf object, run it plainly and under Valgrind, then require each
   ;; planted fault in that leaf to fail its own check.
@@ -86,7 +85,7 @@
                (rel (if (equal stem "ios_publish_cases") "ios_publish/ios_publish_cases" stem))
                (drv (sh/path-join wd (cat stem ".o")))
                (bin (sh/path-join wd stem))
-               (co (sh/exec-cmd (list alien "--target" target "--lib-dir" (sh/path-join root "lib")
+               (co (sh/exec-cmd (list alien "--no-macro-cache" "--target" target "--lib-dir" (sh/path-join root "lib")
                                       "--strict-types" "--caps" "ffi,io" "-O2"
                                       "--file" (sh/path-join root (cat "tests/touch/leaf_s/" rel ".aln"))
                                       "--out-obj" drv) ""))
@@ -106,112 +105,39 @@
                         (progn (print (cat "[SKIP] test_ios_leaf_s (" stem ", Valgrind): valgrind not found")) 1)
                         0))))))))
 
-  ;; Faults in the C header, in the same form for ios_nsv_c_cases.aln.
-  (def- nsv-c-mutants () -> (list (vec str))
-    (list
-          (vec "url scheme" "1" "am_memcmp(s, \"https://\"" "am_memcmp(s, \"https:/x\"")
-          (vec "label dot" "3" "(lbl == 0U || lbl > 63U" "(lbl == 999U || lbl > 63U")
-          (vec "single label" "3" "labels < 1U" "labels < 0U")
-          (vec "tld letter" "4" "last_first < 'a'" "last_first < '0'")
-          (vec "label cap" "6" "(++lbl > 63U)" "(++lbl > 64U)")
-          (vec "host cap" "7" "i - 8U > 253U" "i - 8U > 255U")
-          (vec "url cap" "8" "len > 2048U" "len > 2049U")
-          (vec "percent escape" "5" "i + 2U >= len" "i + 2U > len")
-          (vec "rest chars" "5" "case '#': return true;" "case '#': case ' ': return true;")
-          (vec "service id" "18" "\"native.clipboard\") ? 2" "\"native.clipboare\") ? 2")
-          (vec "key reuse" "19" "((seen & 2U)" "((seen & 8U)")
-          (vec "share text cap" "24" "? 1024U" "? 1025U")
-          (vec "clipboard cap" "25" ": 7800U;" ": 7801U;")
-          (vec "url value cap" "26" "out->url, 2048U" "out->url, 2049U")
-          (vec "title cap" "27" "out->title, 120U" "out->title, 121U")
-          (vec "clipboard empty" "22" "(svc == 2 && out->text_len == 0U)" "(svc == 9 && out->text_len == 0U)")
-          (vec "required args" "22" "!out->has_text && !out->has_url" "!out->has_title && !out->has_url")
-          (vec "trailing" "20" "i + 1U) != body_len" "i + 1U) == 999999U")
-          (vec "url check in json" "23" "!am_https_url_valid(out->url" "0 && !am_https_url_valid(out->url")))
+  ;; URL and object admission faults retained from the retired C scanner.
+  (def- nsv-object-mutants () -> (list (vec str))
+    (list (vec "url scheme" "1" "(bytes \"https://\")" "(bytes \"https:/x\")")
+          (vec "label dot" "3" "(or (= label 0) (= prev 45))" "(or (= label 999) (= prev 45))")
+          (vec "single label" "3" "(= labels 0)" "(< labels 0)")
+          (vec "tld letter" "4" "(u> (- first 97) 25)" "(u> (- first 48) 74)")
+          (vec "label cap" "6" "(> label 63)" "(> label 64)")
+          (vec "host cap" "7" "(> (- i 8) 253)" "(> (- i 8) 255)")
+          (vec "url cap" "8" "(> (len s) 2048)" "(> (len s) 2049)")
+          (vec "percent escape" "5" "(if (>= (+ i 2) (len s)) (return 0))" "(if (>= (+ i 2) (len s)) (return 1))")
+          (vec "rest chars" "5" "(= c 45) (= c 46)" "(= c 32) (= c 45) (= c 46)")
+          (vec "service id" "18" "(bytes \"native.clipboard\")" "(bytes \"native.clipboare\")")
+          (vec "key reuse" "19" "(!= (bit-and seen flag) 0)" "(!= (bit-and seen (shl flag 3)) 0)")
+          (vec "share text cap" "24" "(if (= svc 1) 1024 7800)" "(if (= svc 1) 1025 7800)")
+          (vec "clipboard cap" "25" "(if (= svc 1) 1024 7800)" "(if (= svc 1) 1024 7801)")
+          (vec "url value cap" "26" "s i url 2048 2" "s i url 2049 2")
+          (vec "title cap" "27" "s i title 120 0" "s i title 121 0")
+          (vec "clipboard empty" "22" "(and (= svc 2) (= n 0))" "(and (= svc 9) (= n 0))")
+          (vec "required args" "22" "(ptr-load-i64 result 3) 6" "(ptr-load-i64 result 3) 7")
+          (vec "trailing" "20" "(and (= i (len s)) (!=" "(and (<= i (len s)) (!=")
+          (vec "url check in json" "23" "(= (call-leaf am_https_url_valid url) 0)" "(= (call-leaf am_https_url_valid url) 9)")))
 
-  ;; The C probe includes the header as a host does, and pins the argument layout the driver reads.
-  (def- nsv-probe-src () -> str
-    (cat "#include \"am_native_service_val.h\"\n"
-         "#include <stddef.h>\n"
-         "_Static_assert(offsetof(AmNativeServiceArgs, title_len) == 128, \"title_len\");\n"
-         "_Static_assert(offsetof(AmNativeServiceArgs, text) == 136, \"text\");\n"
-         "_Static_assert(offsetof(AmNativeServiceArgs, text_len) == 7944, \"text_len\");\n"
-         "_Static_assert(offsetof(AmNativeServiceArgs, url_len) == 10008, \"url_len\");\n"
-         "int64_t am_test_https(const uint8_t *s, int64_t n) { return am_https_url_valid(s, (size_t)n); }\n"
-         "int64_t am_test_json(const char *id, const uint8_t *s, int64_t n, void *g) {\n"
-         "  return am_validate_native_service_json(id, s, (size_t)n, g) == AM_OK; }\n"))
-
-  ;; Compile the probe against the header in `hdr-dir`, which holds a planted fault for a mutant.
-  (def- nsv-probe ((root str) (wd str) (cc str) (hdr-dir str) (out str)) -> any (!io !fs !exec)
-    (let ((src (sh/path-join wd "nsv_probe.c")))
-      (write-file src (nsv-probe-src))
-      (sh/exec-cmd (list cc "-std=c11" "-O2" (cat "-I" hdr-dir)
-                         (cat "-I" (sh/path-join root "ext/touch/core")) "-c" src "-o" out) "")))
-
-  ;; Plant one fault in a copy of the header, and require its own driver check to fail.
-  (def- nsv-c-mutant-one ((root str) (wd str) (cc str) (hdr str) (drv str) (leaf str) (sp (vec str)) (i i64)) -> i64
-    (!io !fs !exec)
-    (let* ((old (at sp 2))
-           (id (or (s/parse-pos-int (at sp 1)) -1))
-           (a (s/index-of hdr old))
-           (dir (sh/path-join wd (cat "nsv_c_mut_" (str i))))
-           (ok-src (and (fx> id 0) (fx>= a 0) (fx= a (s/last-index-of hdr old))))
-           (_d (sh/mkdir-p dir))
-           (_w (if ok-src
-                 (write-file (sh/path-join dir "am_native_service_val.h") (s/replace-all hdr old (at sp 3)))
-                 nil))
-           (rb (if ok-src (nsv-probe root wd cc dir (cat dir ".o"))
-                 (list 1 "" "mutation site not unique or bad check id")))
-           (rl (if (fx= (at rb 0) 0)
-                 (sh/exec-cmd (list cc drv (cat dir ".o") leaf "-lm" "-o" (cat dir ".bin")) "")
-                 (list 1 "" "")))
-           (rr (if (fx= (at rl 0) 0) (ufxb/mutant-run-raw (list (cat dir ".bin"))) (list 0 "" "")))
-           (want (cat "IOS LEAF FAIL " (str id) " line " (str id))))
-      (if (and (fx= (at rr 0) id) (equal (at rr 1) "") (equal (s/trim (at rr 2)) want))
-        (progn (print (cat "[OK] test_ios_leaf_s native-service C mutant killed: " (at sp 0) " (" want ")")) 0)
-        (progn (print-err (cat "[FAIL] native-service C mutant survived or missed " want ": " (at sp 0)
-                               " (exit " (str (at rr 0)) ", stdout " (at rr 1) ", stderr " (s/trim (at rr 2))
-                               ")\n" (at rb 2) (at rl 2)))
-               -1))))
-
-  ;; Run every header mutant; returns how many survived.
-  (def- nsv-c-mutant-loop ((root str) (wd str) (cc str) (hdr str) (drv str) (leaf str)
-                            (xs (list (vec str))) (i i64) (bad i64)) -> i64 (!io !fs !exec)
-    (if (null xs)
-      bad
-      (nsv-c-mutant-loop root wd cc hdr drv leaf (cdr xs) (fx+ i 1)
-                         (fx+ bad (if (fx< (nsv-c-mutant-one root wd cc hdr drv leaf (car xs) i) 0) 1 0)))))
-
-  ;; The URL and object cases against the header's own code, then the faults replayed against it.
-  (def- nsv-c-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((target (common/host-target)) (cc (or (common/find-tool "clang") (common/find-tool "gcc"))))
-      (if (or (equal target "") (null cc))
-        (progn (print "[SKIP] test_ios_leaf_s (ios_nsv_c_cases): no host target or C compiler") 1)
-        (let* ((alien (sh/path-join root "build/alien"))
-               (drv (sh/path-join wd "ios_nsv_c_cases.o"))
-               (bin (sh/path-join wd "ios_nsv_c_cases"))
-               (leaf (sh/path-join wd (cat "am_ios_leaf_s_" target ".o")))
-               (probe (sh/path-join wd "nsv_probe.o"))
-               (core (sh/path-join root "ext/touch/core"))
-               (co (sh/exec-cmd (list alien "--target" target "--lib-dir" (sh/path-join root "lib")
-                                      "--strict-types" "--caps" "ffi,io" "-O2"
-                                      "--file" (sh/path-join root "tests/touch/leaf_s/ios_nsv_c_cases.aln")
-                                      "--out-obj" drv) ""))
-               (pb (if (fx= (at co 0) 0) (nsv-probe root wd cc core probe) co))
-               (li (if (fx= (at pb 0) 0) (sh/exec-cmd (list cc drv probe leaf "-lm" "-o" bin) "") pb))
-               (rr (if (fx= (at li 0) 0) (sh/exec-cmd (list bin) "") li))
-               (vg (common/find-tool "valgrind"))
-               (vr (if (or (null vg) (not (fx= (at rr 0) 0))) rr
-                     (sh/exec-cmd (list vg "--error-exitcode=99" "-q" bin) ""))))
-          (cond
-            ((not (fx= (at vr 0) 0))
-             (progn (print-err (cat "[FAIL] ios_nsv_c_cases:\n" (at vr 1) (at vr 2))) -1))
-            ((not (fx= (nsv-c-mutant-loop root wd cc (read-file (sh/path-join core "am_native_service_val.h"))
-                                          drv leaf (nsv-c-mutants) 0 0) 0)) -1)
-            (t (progn (print (s/trim (at rr 1)))
-                      (if (null vg)
-                        (progn (print "[SKIP] test_ios_leaf_s (ios_nsv_c_cases, Valgrind): valgrind not found") 1)
-                        0))))))))
+  ;; Compile the shipped leaf, then run the string and object corpora and each family's faults.
+  (def- native-service-cases ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src "ext/touch/core/am_native_service.als")
+           (o (sh/path-join wd "am_native_service.o"))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--hidden" "--target" (common/host-target)
+                                "-O2" "--verify-ir" "--file" (sh/path-join root src) "--out-obj" o) "")))
+      (if (not (fx= (at r 0) 0))
+        (progn (print-err (at r 2)) -1)
+        (let* ((a (cases-check root wd "ios_nsv_cases" o src (nsv-mutants) 400))
+               (b (if (fx< a 0) -1 (cases-check root wd "ios_nsv_c_cases" o src (nsv-object-mutants) 450))))
+          (if (fx< b 0) -1 (fx+ a b))))))
 
   ;; Faults in publication, discard, pass-2 dispatch and the reserve bounds, in the same form for
   ;; ios_publish_cases.aln. Its oracle is the C those leaves replaced, so a fault has to show as a difference
@@ -255,19 +181,14 @@
           (vec "published node marks" "7" "(set! ign (call-leaf ios_commit d))" "(set! ign 0)")
           (vec "whole tree swap" "8" "(while (< i 40)" "(while (< i 39)")))
 
-  ;; The mock cases against their own object, then the other cases against the app leaf.
+  ;; Run the mock, native-service and publication corpora against their shipped leaves.
   (def leaf-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((m (cases-check root wd "ios_mock_cases" (mock-leaf-obj root wd)
-                          "ext/touch/ios/am_mock_leaf_s.aln" (mock-mutants) 300)))
-      (if (fx< m 0) -1
-        (let ((n (cases-check root wd "ios_nsv_cases"
-                              (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
-                              "lib/touch/am_ios_leaf_s.aln" (nsv-mutants) 400)))
-          (if (fx< n 0) -1
-            (let ((c (nsv-c-check root wd)))
-              (if (fx< c 0) -1
-                (let ((p (cases-check root wd "ios_publish_cases"
-                                      (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
-                                      "lib/touch/am_ios_leaf_s.aln" (publish-mutants) 500)))
-                  (if (fx< p 0) -1 (fx+ m (fx+ n (fx+ c p))))))))))))
+    (let* ((m (cases-check root wd "ios_mock_cases" (mock-leaf-obj root wd)
+                           "ext/touch/ios/am_mock_leaf_s.aln" (mock-mutants) 300))
+           (n (if (fx< m 0) -1 (native-service-cases root wd)))
+           (p (if (fx< n 0) -1
+                (cases-check root wd "ios_publish_cases"
+                             (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
+                             "lib/touch/am_ios_leaf_s.aln" (publish-mutants) 500))))
+      (if (fx< p 0) -1 (fx+ m (fx+ n p)))))
 )

@@ -4,9 +4,8 @@ int am_uikit_host_ios_shim_object(void) { return 0; }
 
 #elif defined(__APPLE__)
 #include "AMUIKitHost.h"
-#include "am_uikit_node_map.h"
 #include "am_ios_leaf_s.h"
-#include "../core/am_native_service_val.h"
+#include <stdlib.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -153,6 +152,60 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) UIColor *fgColor;
 @end
 @implementation AMUIKitNode @end
+
+/* The registry borrows key bytes to Alien; only UIKit assigns strong slots. */
+typedef struct { uint32_t key; AMUIKitNode *__strong value; } AMUIKitNodeEntry;
+typedef struct { AMUIKitNodeEntry *entries; uint32_t cap, count; } AMUIKitNodeMap;
+
+static int64_t node_map_index(const AMUIKitNodeMap *map, int64_t a, int64_t op) {
+  const size_t stride = sizeof(*map->entries), off = offsetof(AMUIKitNodeEntry, key);
+  return am_uikit_s_node_index(map->entries ? (uint8_t *)map->entries + off : NULL,
+                               map->cap ? (int64_t)map->cap * (int64_t)stride - (int64_t)off : 0,
+                               map->cap, stride, a, op);
+}
+static AMUIKitNode *node_map_get(const AMUIKitNodeMap *map, uint32_t key) {
+  int64_t i = map->count ? node_map_index(map, key, 0) : -1;
+  return i >= 0 ? map->entries[i].value : nil;
+}
+static void node_map_add(AMUIKitNodeMap *map, uint32_t key, AMUIKitNode *value) {
+  int64_t i = node_map_index(map, key, 0);
+  if (i < 0) return;
+  map->entries[i].key = key; map->entries[i].value = value;
+  ++map->count;
+}
+static AMUIKitNode *node_map_next(const AMUIKitNodeMap *map, uint32_t *i) {
+  int64_t k = map->count ? node_map_index(map, *i, 2) : -1;
+  *i = k < 0 ? map->cap : (uint32_t)k + 1;
+  return k < 0 ? nil : map->entries[k].value;
+}
+static void node_map_clear(AMUIKitNodeMap *map) {
+  if (!map->count) return;
+  map->count = 0;
+  for (uint32_t i = 0; i < map->cap; ++i)
+    if (map->entries[i].key) { map->entries[i].key = 0; map->entries[i].value = nil; }
+}
+static bool node_map_reserve_insert(AMUIKitNodeMap *map) {
+  int64_t cap = am_uikit_s_map_cap(map->count, map->cap);
+  AMUIKitNodeEntry *entries = cap > 0 ? calloc((size_t)cap, sizeof(*entries)) : NULL;
+  if (!entries) return cap == 0;
+  AMUIKitNodeMap old = *map, grown = {entries, (uint32_t)cap, 0};
+  for (uint32_t i = 0; i < old.cap; ++i)
+    if (old.entries[i].key) node_map_add(&grown, old.entries[i].key, old.entries[i].value);
+  *map = grown;
+  node_map_clear(&old);
+  free(old.entries);
+  return true;
+}
+static void node_map_erase(AMUIKitNodeMap *map, uint32_t key) {
+  int64_t hole = map->count ? node_map_index(map, key, 0) : -1;
+  if (hole < 0 || !map->entries[hole].key) return;
+  __attribute__((objc_precise_lifetime, unused)) AMUIKitNode *removed = map->entries[hole].value;
+  for (int64_t i; (i = node_map_index(map, hole, 1)) >= 0; hole = i)
+    map->entries[hole].value = map->entries[i].value;
+  map->entries[hole].value = nil;
+  --map->count;
+}
+
 #define PS_HAS(n, p) (((n)->_ps[0] >> ((p) - 1)) & 1U)
 #define PS_VAL(n, p) ((int32_t)(n)->_ps[p])
 
@@ -1537,7 +1590,8 @@ static bool pendingScroll(AmIosHost *host, uint32_t node, int64_t *y) {
       if ([applied isEqual:heldLabel(hv, base)]) hv.accessibilityLabel = own;
     });
   }
-  node_map_dispose(&_nodes);
+  node_map_clear(&_nodes);
+  free(_nodes.entries);
 }
 @end
 

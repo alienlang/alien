@@ -300,7 +300,7 @@
       (if (or (fx< n 11) (fx> n 2048) (not (string-eq-at s 0 "https://"))) nil
         (let ((he (find-host-end s 8 n)))
           (and (fx> he 8) (fx<= (fx- he 8) 253) (check-https-host s 8 he 0 0 0 nil) (check-url-tail s he n img?))))))
-  ;; Return true iff s is a valid strict https:// URL matching am_native_service_val.h.
+  ;; Return true iff s is a valid strict https:// URL matching am_native_service.als.
   (def kit-https-url-valid? ((s str)) -> bool (https-valid-inner? s nil))
   ;; Validate bundle:// identifier suffix matching [a-z0-9_]+.
   (def- check-bundle-id ((s str) (i i64) (n i64)) -> bool

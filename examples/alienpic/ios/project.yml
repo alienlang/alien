@@ -50,6 +50,8 @@ targets:
         "OTHER_LDFLAGS[sdk=iphoneos*]":
           - "$(SRCROOT)/build/am_ios_leaf_s_ios_arm64.o"
           - "$(SRCROOT)/build/am_uikit_leaf_s_ios_arm64.o"
+          - "$(SRCROOT)/build/am_uikit_node_index_ios_arm64.o"
+          - "$(SRCROOT)/build/am_native_service_ios_arm64.o"
           - "$(SRCROOT)/build/am_core_leaf_s_ios_arm64.o"
           - "$(SRCROOT)/build/am_core_aot_leaf_s_ios_arm64.o"
           - "$(SRCROOT)/build/am_anim_leaf_s_ios_arm64.o"
@@ -61,6 +63,8 @@ targets:
         "OTHER_LDFLAGS[sdk=iphonesimulator*]":
           - "$(SRCROOT)/build/am_ios_leaf_s_sim_arm64.o"
           - "$(SRCROOT)/build/am_uikit_leaf_s_sim_arm64.o"
+          - "$(SRCROOT)/build/am_uikit_node_index_sim_arm64.o"
+          - "$(SRCROOT)/build/am_native_service_sim_arm64.o"
           - "$(SRCROOT)/build/am_core_leaf_s_sim_arm64.o"
           - "$(SRCROOT)/build/am_core_aot_leaf_s_sim_arm64.o"
           - "$(SRCROOT)/build/am_anim_leaf_s_sim_arm64.o"

@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/touch_kit/test_device_caps.aln -- Exact am_native_service_val.h wire corpus,
+;;; tests/touch_kit/test_device_caps.aln -- Exact native-service wire corpus,
 ;;; KitCapSet attenuation, real C11 am_runtime.c -23 cap denial, and AM_SLAB_FEED
 ;;; composed-turn stress test (512 B route across 32 patterns + collapse-step + max tk-device-* JSON),
 ;;; plus boundary pins for the kit scanners that share its byte-level fast paths (icons, int ranges, routes).
@@ -431,11 +431,11 @@
          "                           pk\n"
          "                           (tk-text-body 3 th (str-cat (if (= (State-ok-mask st) 511) \"STRESS=OK:\" \"STRESS=MASK:\") (str-cat (int->str (State-ok-mask st)) \":\" (int->str (State-hits st)))))))))\n")))
 
-;; C11 harness source validating am_native_service_val.h, real -23 cap denial, and AM_SLAB_FEED budgets.
+;; C11 harness source validating native-service leaf, real -23 cap denial, and AM_SLAB_FEED budgets.
 (def- c11-harness-src () -> str
   (cat "#define _POSIX_C_SOURCE 200809L\n"
        "#include \"am_runtime.h\"\n"
-       "#include \"am_native_service_val.h\"\n"
+       "#include \"am_ios_leaf_s.h\"\n"
        "#include <stdio.h>\n"
        "#include <stdlib.h>\n"
        "#include <string.h>\n\n"
@@ -585,24 +585,25 @@
   (let ((nl (bytes-find-byte payload 0 10)))
     (if (fx< nl 0) "" (sub payload (fx+ nl 1) (len payload)))))
 
-;; Compile the iOS leaf, which now holds the JSON string scanner both C11 harnesses call.
-(def- ios-leaf-obj ((dir str)) -> str (!io !exec)
-  (let* ((o (cat dir "/am_ios_leaf_s.o"))
+;; Compile the shared native-service leaf that both C11 harnesses call.
+(def- nsv-leaf-obj ((dir str)) -> str (!io !exec)
+  (let* ((o (cat dir "/am_native_service.o"))
          (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
          (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
          (tgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
                     ((or (equal m "aarch64") (equal m "arm64")) "aarch64-linux")
                     (t "x86-64-linux")))
          (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                               "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" o) "")))
-    (if (not (fx= (at r 0) 0)) (error (cat "iOS leaf build: " (at r 2))) nil)
+                               "--file" "ext/touch/core/am_native_service.als" "--out-obj" o
+                               "--emit-header" (cat dir "/am_native_service.h")) "")))
+    (if (not (fx= (at r 0) 0)) (error (cat "native service leaf build: " (at r 2))) nil)
     o))
 
-;; Compile and run the real C11 am_native_service_val.h + am_vm -23 + AM_SLAB_FEED stress harness.
+;; Compile and run the real C11 native-service leaf + am_vm -23 + AM_SLAB_FEED stress harness.
 (def- test-c11-runtime-and-stress () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((clang (sh/sys-which "clang")))
     (if (null clang)
-      (progn (print "[SKIP] C11 am_native_service_val / am_vm -23 / AM_SLAB_FEED stress: clang not found") 0)
+      (progn (print "[SKIP] C11 native-service leaf / am_vm -23 / AM_SLAB_FEED stress: clang not found") 0)
       (sh/with-temp-dir "tk-dev-c11"
         (lambda ((dir str)) -> i64
           (let* ((frags (list (cons "tk_nav.aln" (read-file "lib/touch_kit/mob/tk_nav.aln"))
@@ -619,7 +620,8 @@
                  ((inc/IncErr c m)
                   (progn (print-err (cat "[FAIL] stress app (nocap) compile err " (str c) ": " m)) 1))
                  ((inc/IncOk _ bc-nocap _ _)
-                  (let* ((bc1 (cat dir "/stress_cap.ambc"))
+                  (let* ((nsv-o (nsv-leaf-obj dir))
+                         (bc1 (cat dir "/stress_cap.ambc"))
                          (bc2 (cat dir "/stress_nocap.ambc"))
                          (csrc (cat dir "/harness.c"))
                          (bin (cat dir "/harness"))
@@ -661,12 +663,13 @@
                          (_cf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                                  "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o) ""))
                          (cc (sh/exec-cmd
-                               (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" csrc
+                               (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"
+                                     "-include" (cat dir "/am_native_service.h") csrc
                                      "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
                                      "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
                                      "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
                                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-                                     "ext/touch/core/am_vm.c" core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o (ios-leaf-obj dir)
+                                     "ext/touch/core/am_vm.c" core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o nsv-o
                                      "-o" bin) ""))
                          (caps (dev/kit-cap-set (p/AM-CAP-NATIVE) 255))
                          (j-sh (native-json-body (ok-payload (dev/device-share caps "Title" "Hello\nWorld" ""))))
@@ -679,7 +682,7 @@
                                    (if (fx> (len (at run 2)) 0) (print-err (s/trim (at run 2))) nil)
                                    (at run 0)))
                                (progn (print-err (cat "[FAIL] clang compile failed:\n" (at cc 2))) 1))))
-                    (chk (fx= rc 0) "C11 am_native_service_val.h + -23 cap denial + AM_SLAB_FEED stress"))))))))))))
+                    (chk (fx= rc 0) "C11 native-service leaf + -23 cap denial + AM_SLAB_FEED stress"))))))))))))
 
 ;; C11 source exercising production AMTouchKitAdapter.h flat-JSON, vault (2048B limit), and notify parsers.
 (def- ios-flat-json-harness-src () -> str
@@ -739,14 +742,14 @@
     "  return 0;\n"
     "}\n"))
 
-;; Verify production AMTouchKitAdapter.h flat-JSON/vault/notify helpers against am_native_service_val.h in C11.
+;; Verify production AMTouchKitAdapter.h flat-JSON/vault/notify helpers against native-service leaf in C11.
 (def- test-ios-adapter-flat-json () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((hdr (read-file "ext/touch_kit/ios/AMTouchKitAdapter.h"))
-         (f-hdr (chk (and (s/contains hdr "am_nsv_decode_str")
+         (f-hdr (chk (and (s/contains hdr "am_nsv_string")
                           (s/contains hdr "am_nsv_ws")
                           (s/contains hdr "am_tk_parse_vault_req")
                           (s/contains hdr "tkJsonDict"))
-                     "AMTouchKitAdapter.h delegates flat-JSON to am_native_service_val.h"))
+                     "AMTouchKitAdapter.h delegates flat-JSON to native-service leaf"))
          (cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
     (if (null cc)
       (progn (print "[SKIP] C11 AMTouchKitAdapter flat-JSON harness: no C compiler found") f-hdr)
@@ -758,7 +761,7 @@
                       (_ (write-file csrc (ios-flat-json-harness-src)))
                       (cr (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                              "-Iext/touch_kit/ios" "-Iext/touch/ios" "-Iext/touch/core"
-                                             csrc (ios-leaf-obj dir) "-o" bin) ""))
+                                             csrc (nsv-leaf-obj dir) "-o" bin) ""))
                       (er (if (fx= (at cr 0) 0) (sh/exec-cmd (list bin) "") (list 1 "" (at cr 2)))))
                  (chk (fx= (at er 0) 0)
                       (cat "C11 AMTouchKitAdapter flat-JSON harness failed:\n" (at er 1) (at er 2))))))))))
@@ -768,5 +771,5 @@
   (let ((fails (fx+ (fx+ (test-pure-device-corpus) (test-scanner-boundaries))
                     (fx+ (test-ios-adapter-flat-json) (test-c11-runtime-and-stress)))))
     (if (fx= fails 0)
-      (progn (print "[PASS] test_device_caps (am_native_service_val.h + iOS flat-JSON + -23 denial + 255/256/257/258 esc + AM_SLAB_FEED)") 0)
+      (progn (print "[PASS] test_device_caps (native-service leaf + iOS flat-JSON + -23 denial + 255/256/257/258 esc + AM_SLAB_FEED)") 0)
       (progn (print-err (cat "[FAIL] test_device_caps: " (str fails) " failures")) 1))))

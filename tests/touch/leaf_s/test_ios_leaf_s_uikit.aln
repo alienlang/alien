@@ -43,7 +43,7 @@
 (import ios_leaf_s_common)
 (import ios_mock_leaf_common :as mockleaf)
 
-;; Return the 65 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 63 expected `am_uikit_s_*` leaf names in the UIKit kernel object, excluding the separate node index.
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
@@ -61,8 +61,8 @@
         "am_uikit_s_sf_symbol" "am_uikit_s_nav_anim" "am_uikit_s_frame_geom" "am_uikit_s_xform"
         "am_uikit_s_list_window" "am_uikit_s_view_slot" "am_uikit_s_pres_plan" "am_uikit_s_img_src"
         "am_uikit_s_prop_write" "am_uikit_s_focus" "am_uikit_s_bind" "am_uikit_s_bound_fire" "am_uikit_s_feedback"
-        "am_uikit_s_prop_route" "am_uikit_s_node_index" "am_uikit_s_tint_step" "am_uikit_s_delta_cap"
-        "am_uikit_s_map_cap" "am_uikit_s_deep_route" "am_uikit_s_sort_samples" "am_uikit_s_visible_step"))
+        "am_uikit_s_prop_route" "am_uikit_s_tint_step" "am_uikit_s_delta_cap"
+        "am_uikit_s_deep_route" "am_uikit_s_sort_samples" "am_uikit_s_visible_step"))
 
 ;; Hosted (libc/libm) prelude for the am_uikit_s_* parity driver; includes real reconciler ABI headers.
 (def- uikit-drv-pre-host ((emit-h str) (rgb str) (fp str) (nbytes str)) -> str
@@ -825,13 +825,13 @@
          (hdr (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h"))
          (rec (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h"))
          (rp (proto-lines (s/split-lines (read-file rec)) nil))
-         (up (proto-lines (s/split-lines (read-file hdr)) nil))
+         (up (proto-lines (s/split-lines (cat (read-file hdr) "\n" (read-file (sh/path-join wd "am_uikit_node_index_x86-64-linux.h")))) nil))
          (protos (append rp up))
          (checked (read-file (sh/path-join ios-dir "am_ios_leaf_s.h")))
          (index (proto-index (s/split-char checked ";") (map)))
          (miss (missing-norm-protos protos index 0))
          (tu (sh/path-join wd "uikit_hdr_tu.c"))
-         (_w (write-file tu (cat "#include \"" rec "\"\n#include \"" hdr "\"\n#include \"am_ios_leaf_s.h\"\n#include \"am_native_service_val.h\"\n"
+         (_w (write-file tu (cat "#include \"" rec "\"\n#include \"" hdr "\"\n#include \"am_ios_leaf_s.h\"\n"
                                  "#include \"" rec "\"\n#include \"" hdr "\"\n"
                                  "double (*g_u0)(double, double, double, double, double) = am_uikit_s_kb_inset;\n"
                                  "int64_t (*g_u1)(const uint32_t *, int64_t, const uint32_t *, int64_t, int64_t,"
@@ -844,13 +844,13 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (and (fx= (len rp) 29) (fx= (len up) 65)))
-       (progn (print-err (cat "[FAIL] expected 29 + 65 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
+      ((not (and (fx= (len rp) 28) (fx= (len up) 65)))
+       (progn (print-err (cat "[FAIL] expected 28 + 65 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] leaf header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] leaf header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (29 reconciler + 65 UIKit, "
+      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (28 reconciler + 65 UIKit, "
                             (if (null cxx) "C99/C11)" "C99/C11/C++20)")))
                 (if (null cxx) (progn (print "[SKIP] C++20 header: clang++ not found") 1) 0))))))
 
@@ -880,6 +880,17 @@
           (progn (print (cat "[OK] test_ios_leaf_s " label ": " (s/trim (at rr 1)))) 0)
           (progn (print-err (cat "[FAIL] " label " run rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2))) -1))))))
 
+;; Path of the separately built UIKit key leaf.
+(def- node-obj ((wd str) (tgt str)) -> str (sh/path-join wd (cat "am_uikit_node_index_" tgt ".o")))
+
+;; Require the new registry teardown in place before adapting its delimiter for the shared accessibility checks.
+(def- a11y-host-source ((m str)) -> str
+  (let* ((tail "\n  node_map_clear(&_nodes);\n  free(_nodes.entries);\n}\n@end")
+         (i (s/index-of m tail)))
+    (if (and (fx>= i 0) (fx= i (s/last-index-of m tail)))
+      (s/replace-all m tail "\n  node_map_dispose(&_nodes);\n}\n@end")
+      (error "UIKit accessibility: expected one registry teardown"))))
+
 ;; Hosted x86-64/AArch64 parity: exhaustive -O2 (-ffp-contract=off), ASan/UBSan, then sampled Valgrind Memcheck.
 (def- uikit-hosted-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((htgt (host-target))
@@ -887,14 +898,14 @@
          (emit-h (sh/path-join wd (cat "am_uikit_leaf_s_" htgt ".h")))
          (full (sh/path-join wd "uikit_drv_full.c"))
          (lite (sh/path-join wd "uikit_drv_lite.c"))
-         (sync (accessibility-source (read-file (sh/path-join root "ext/touch/ios/AMUIKitHost.m"))))
+         (sync (accessibility-source (a11y-host-source (read-file (sh/path-join root "ext/touch/ios/AMUIKitHost.m")))))
          (_a (write-file full (uikit-drv-src (uikit-drv-pre-host emit-h "1" "2000000" "400000") sync)))
          (_b (write-file lite (uikit-drv-src (uikit-drv-pre-host emit-h "97" "40000" "20000") sync)))
          (flags (list "-std=c11" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                       (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
          (b-o2 (sh/path-join wd "uikit_drv_o2"))
          (r1 (uikit-build-run "uikit parity -O2 (exhaustive 2^24 rgba + 2M FP)"
-                              (append (list cc "-O2") (append flags (list full obj "-lm" "-o" b-o2))) (list b-o2)))
+                              (append (list cc "-O2") (append flags (list full obj (node-obj wd htgt) "-lm" "-o" b-o2))) (list b-o2)))
          (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
          (b-san (sh/path-join wd "uikit_drv_asan"))
          (r2 (cond
@@ -902,7 +913,7 @@
                ((not (probe-san cc wd san-fl)) (progn (print "[SKIP] test_ios_leaf_s uikit ASan/UBSan: no runtime") 1))
                (t (uikit-build-run "uikit parity ASan+UBSan"
                                    (append (list cc "-O1")
-                                           (append san-fl (append flags (list full obj "-lm" "-o" b-san))))
+                                           (append san-fl (append flags (list full obj (node-obj wd htgt) "-lm" "-o" b-san))))
                                    (list b-san)))))
          (b-vg (sh/path-join wd "uikit_drv_vg"))
          (vg (find-tool "valgrind"))
@@ -910,7 +921,7 @@
                ((fx< r2 0) -1)
                ((null vg) (progn (print "[SKIP] test_ios_leaf_s uikit Valgrind: valgrind not found") 1))
                (t (uikit-build-run "uikit parity Valgrind Memcheck (sampled)"
-                                   (append (list cc "-O1" "-g") (append flags (list lite obj "-lm" "-o" b-vg)))
+                                   (append (list cc "-O1" "-g") (append flags (list lite obj (node-obj wd htgt) "-lm" "-o" b-vg)))
                                    (list vg "-q" "--error-exitcode=99" "--leak-check=full" b-vg))))))
     (if (or (fx< r1 0) (fx< r2 0) (fx< r3 0)) -1 (fx+ r2 r3))))
 
@@ -952,18 +963,23 @@
          (rc (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-w")
                                   (append inc (list "-c" (sh/path-join wd "uikit_drv_lite.c") "-o" drv-o))) ""))
          (src (read-file (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln")))
+         (idx-src (read-file (sh/path-join root "ext/touch/ios/am_uikit_node_index.als")))
+         (idx-o (node-obj wd (host-target)))
+         (ui-o (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))
          (st (ufxb/mutant-matcher-selftest)))
     (cond
       ((fx< st 0) -1)
       ((not (fx= (at rc 0) 0))
        (progn (print-err (cat "[FAIL] uikit mutant driver build:\n" (at rc 2))) -1))
       ((fx< (uikit-mutant-baseline cc wd drv-o) 0) -1)
-      ((not (fx= (leaf-mutant-loop alien cc wd src drv-o
+      ((not (fx= (leaf-mutant-loop-with alien cc wd src drv-o (list idx-o)
                                   (append (append (effect-mutants) (ufxb/uikit-mutant-specs))
                                           (append (ufxb/uikit-w13j-mutants)
                                                     (append (ufxb/uikit-w13n-mutants)
                                                             (append (ufxc/uikit-w13t-mutants)
                                                                     (append (ufxc/uikit-write-mutants) (a11y-leaf-mutants)))))) t 0 0) 0)) -1)
+      ((not (fx= (leaf-mutant-loop-with alien cc wd idx-src drv-o (list ui-o)
+                                        (ufxb/uikit-node-mutants) t 400 0) 0)) -1)
       ((fx= (uikit-host-mutant-loop cc wd inc (read-file (sh/path-join wd "uikit_drv_lite.c"))
                                     (append (ufxb/uikit-host-mutant-specs)
                                             (append (ufxb/uikit-w13j-host-mutants)
@@ -988,7 +1004,7 @@
          (leaf (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))
          (rb (if ok-src
                (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-w")
-                                    (append inc (list m-c leaf "-lm" "-o" m-x)))
+                                    (append inc (list m-c leaf (node-obj wd (host-target)) "-lm" "-o" m-x)))
                             "")
                (list 1 "" "mutation site not unique or bad check id")))
          (rr (if (fx= (at rb 0) 0) (ufxb/mutant-run-raw (list m-x)) (list 0 "[PASS] uikit_leaf_s parity" "")))
@@ -1013,7 +1029,7 @@
 ;; it via raw sys-exec; 0 only on raw exit 0 with the [PASS] line and no "UIKIT PARITY FAIL" line, else -1.
 (def- uikit-mutant-baseline ((cc str) (wd str) (drv-o str)) -> i64 (!io !exec)
   (let* ((exe (sh/path-join wd "uikit_mut_base"))
-         (rl (sh/exec-cmd (list cc drv-o (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")) "-lm" "-o" exe)
+         (rl (sh/exec-cmd (list cc drv-o (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")) (node-obj wd (host-target)) "-lm" "-o" exe)
                           ""))
          (rr (if (fx= (at rl 0) 0) (ufxb/mutant-run-raw (list exe)) (list -1 "" (at rl 2)))))
     (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] uikit_leaf_s parity")
@@ -1039,7 +1055,7 @@
                                "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-ffreestanding" "-fno-builtin"
                                "-fno-stack-protector" "-nostdlib" "-static" "-fuse-ld=lld" "-Wl,-e,_start"
                                (cat "-I" (sh/path-join root "ext/touch/ios")) drv
-                               (sh/path-join wd "am_uikit_leaf_s_aarch64-linux.o") "-o" exe)
+                               (sh/path-join wd "am_uikit_leaf_s_aarch64-linux.o") (node-obj wd "aarch64-linux") "-o" exe)
                          (list qemu exe))))))
 
 ;; Live UIKit compile of AMUIKitHost.m needs an Apple SDK: syntax-check via xcrun on macOS, else honest [SKIP].
@@ -1248,14 +1264,31 @@
              (fx>= (s/index-of drv b) 0) (fx= (s/index-of drv b) (s/last-index-of drv b))
              (w13e-pins-ok ios drv (cdr pins))))))
 
-;; Wave 13E host pins: the node map / delta cap blocks the parity driver compiles verbatim, the walkDescendantColors
-;; step, snapScroll order, ui_bind guard, refresh bind and clearChromeRole tint tail shapes the t_w13e models mirror,
-;; and no removed walker, physicalOffset or recognizer re-validation survives; plus the Wave 13J node map / deep link
-;; blocks, the deferred walker class query, the pool refill gate and no unprefixed reloaded: selector.
+;; Pin production ARC ownership and dispatch around the independently tested key leaf.
+(def- node-registry-wired ((m str)) -> bool
+  (and (host-order (c-fn-body m "static int64_t node_map_index(")
+                   (list "sizeof(*map->entries)" "offsetof(AMUIKitNodeEntry, key)" "am_uikit_s_node_index(" "stride, a, op") 0)
+       (host-order (c-fn-body m "static AMUIKitNode *node_map_get(")
+                   (list "node_map_index(map, key, 0)" "map->entries[i].value") 0)
+       (host-order (c-fn-body m "static void node_map_add(")
+                   (list "node_map_index(map, key, 0)" "if (i < 0) return" "entries[i].key = key"
+                         "entries[i].value = value" "++map->count") 0)
+       (host-order (c-fn-body m "static void node_map_erase(")
+                   (list "node_map_index(map, key, 0)" "objc_precise_lifetime" "node_map_index(map, hole, 1)"
+                         "entries[hole].value = map->entries[i].value" "entries[hole].value = nil" "--map->count") 0)
+       (host-order (c-fn-body m "static AMUIKitNode *node_map_next(")
+                   (list "node_map_index(map, *i, 2)" "*i = k < 0 ? map->cap : (uint32_t)k + 1"
+                         "k < 0 ? nil : map->entries[k].value") 0)
+       (host-order (c-fn-body m "static bool node_map_reserve_insert(")
+                   (list "am_uikit_s_map_cap(map->count, map->cap)" "if (!entries) return cap == 0"
+                         "node_map_add(&grown" "*map = grown" "node_map_clear(&old)" "free(old.entries)") 0)))
+
+;; Pin the live registry, delta cap, deep-link route, and UIKit walker, scroll and reuse adapters.
 (def- w13e-pinned ((ios str) (m str) (h str)) -> bool (!fs-ro)
   (let ((p (read-file (sh/path-join ios "AMUIKitHostPresent.h")))
         (drv (cat (ufxb/uikit-drv-ref-21) (ufxb/uikit-drv-ref-24))))
     (and (ufxc/uikit-write-pins m p)
+         (node-registry-wired m)
          (w13e-pins-ok ios drv (ufxb/uikit-w13e-pins))
          (w13e-pins-ok ios (ufxb/uikit-drv-ref-25) (ufxb/uikit-w13j-pins))
          (w13e-pins-ok ios (ufxb/uikit-drv-ref-26) (ufxb/uikit-w13n-pins))
@@ -1290,7 +1323,7 @@
          (cache-ok (sf-cache-isolated h m))
          (effects (effects-wired m))
          (src (lambda ((n str)) -> str (read-file (sh/path-join ios n))))
-         (reuse (and (reuse-wired m)
+         (reuse (and (reuse-wired (a11y-host-source m))
                      (fx= (pool/view-pool-check m h (cat (src "AMUIKitHostPresent.h") (src "AMUIKitHostAnim.h"))) 0)))
          (_ (print (cat "[CHECK] UIKit effects / reentry: " (str effects) ", VoiceOver / reuse / focus: " (str reuse))))
          (pins-ok (and effects reuse (s/contains m "UIImageSymbolWeightMedium == 5")
@@ -1393,10 +1426,13 @@
 ;; ObjC.
 (def- run-uikit-checks ((root str) (alien str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln"))
+         (idx (sh/path-join root "ext/touch/ios/am_uikit_node_index.als"))
+         (idx-names (leaf-set (list "am_uikit_s_node_index" "am_uikit_s_map_cap") (map)))
+         (idx-ok (leaf-targets alien idx wd (ios-targets) idx-names t))
          (s0 (let ((a (amc-header-scan root))) (if (fx< a 0) -1 (sf-header-scan root))))
          (specs (ios-targets))
          (names (leaf-set (expected-uikit-names) (map)))
-         (s1 (if (or (fx< s0 0) (not (fx= (len names) 65))) -1 (leaf-targets alien src wd specs names t)))
+         (s1 (if (or (fx< idx-ok 0) (fx< s0 0) (not (fx= (len names) 63))) -1 (leaf-targets alien src wd specs names t)))
          (d2 (if (fx< s1 0) -1 (audit-targets wd "am_uikit_leaf_s_" specs 0)))
          (cc (or (find-tool "clang") (find-tool "gcc")))
          (s2 (cond ((fx< d2 0) -1)
@@ -1435,7 +1471,7 @@
   (let* ((specs (link-specs (ios-targets) (host-target)))
          (names (leaf-set (expected-leaf-names) (map)))
          (src (sh/path-join root "lib/touch/am_ios_leaf_s.aln")))
-    (if (fx= (len names) 29) (leaf-targets alien src wd specs names nil) -1)))
+    (if (fx= (len names) 28) (leaf-targets alien src wd specs names nil) -1)))
 
 ;; Run UIKit independently of the reconciler suite's scratch directory and execution order.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

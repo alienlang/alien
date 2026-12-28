@@ -4,7 +4,7 @@
 ;;; Strictly pure (--caps none --strict-types, 0 external imports): importing nothing from
 ;;; this module adds zero bytes to AM_SLAB_WIDGET or Release binaries. Every descriptor
 ;;; validates its fields fail-closed and serializes to a flat <=3-key JSON payload
-;;; compatible with ext/touch/core/am_native_service_val.h and AM_VIEW_NATIVE.
+;;; compatible with ext/touch/core/am_native_service.als and AM_VIEW_NATIVE.
 
 (module touch.bridges
   (export
@@ -90,7 +90,7 @@
         ((not (valid-id-chars? s 0 n 0)) (BRIDGE-ERR-BAD-CHARS))
         (t (BRIDGE-OK)))))
 
-  ;; Encode a flat 3-key JSON object matching am_native_service_val.h constraints (<=3 ASCII string keys).
+  ;; Encode a flat 3-key JSON object matching am_native_service.als constraints (<=3 ASCII string keys).
   ;; All inputs are already validated to safe ASCII identifier/numeric subsets (no quotes/escapes/ctrl).
   (def- flat-json3 ((k1 str) (v1 str) (k2 str) (v2 str) (k3 str) (v3 str)) -> str
     (cat "{\"" k1 "\":\"" v1 "\",\"" k2 "\":\"" v2 "\",\"" k3 "\":\"" v3 "\"}"))

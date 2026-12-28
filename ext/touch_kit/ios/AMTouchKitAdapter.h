@@ -2,22 +2,22 @@
 #ifndef ALIEN_TOUCH_KIT_IOS_ADAPTER_H
 #define ALIEN_TOUCH_KIT_IOS_ADAPTER_H
 #include "../../touch/ios/AMUIKitHost.h"
-#include "../../touch/core/am_native_service_val.h"
+#include "../../touch/ios/am_ios_leaf_s.h"
 enum { AM_TK_FLAT_MAX_KEYS = 4, AM_TK_FLAT_VAL_MAX = 2056 };
 typedef struct { uint8_t vals[AM_TK_FLAT_MAX_KEYS][AM_TK_FLAT_VAL_MAX + 1]; size_t lens[AM_TK_FLAT_MAX_KEYS]; uint32_t mask; } AmTkFlatJson;
 static inline int am_tk_eq(const uint8_t *b, size_t n, const char *lit) { size_t i = 0; while (lit[i] && i < n && b[i] == (uint8_t)lit[i]) i++; return i == n && !lit[i]; }
-static inline int am_tk_parse_flat_json(const uint8_t *s, size_t n, const char *const *keys, size_t nkeys, AmTkFlatJson *out) {
-  if (!s || !n || n > AM_NATIVE_EFF_BODY_MAX || !keys || nkeys > AM_TK_FLAT_MAX_KEYS || !out) return 0;
-  out->mask = 0u; size_t i = am_nsv_ws(s, n, 0); if (i >= n || s[i] != '{') return 0;
+static inline int am_tk_parse_flat_json(const uint8_t *s, int64_t n, const char *const *keys, size_t nkeys, AmTkFlatJson *out) {
+  if (!s || n <= 0 || n > AM_NATIVE_EFF_BODY_MAX || !keys || nkeys > AM_TK_FLAT_MAX_KEYS || !out) return 0;
+  out->mask = 0; int64_t i = am_nsv_ws(s, n, 0); if (i >= n || s[i] != '{') return 0;
   i = am_nsv_ws(s, n, i + 1); if (i < n && s[i] == '}') return am_nsv_ws(s, n, i + 1) == n;
   for (uint8_t kbuf[32];;) {
-    size_t klen = 0, vlen = 0; int ki = -1;
-    if (!am_nsv_decode_str(s, n, &i, kbuf, sizeof(kbuf), &klen)) return 0;
-    for (size_t j = 0; j < nkeys; j++) if (am_tk_eq(kbuf, klen, keys[j])) { ki = (int)j; break; }
+    int64_t io[2] = {i, 0}; int ki = -1;
+    if (!am_nsv_string(s, n, kbuf, sizeof(kbuf), io)) return 0;
+    for (size_t j = 0; j < nkeys; j++) if (am_tk_eq(kbuf, (size_t)io[1], keys[j])) { ki = (int)j; break; }
     if (ki < 0 || (out->mask & (1u << (unsigned)ki))) return 0;
-    out->mask |= (1u << (unsigned)ki); i = am_nsv_ws(s, n, i); if (i >= n || s[i] != ':') return 0; i = am_nsv_ws(s, n, i + 1);
-    if (!am_nsv_decode_str(s, n, &i, out->vals[ki], AM_TK_FLAT_VAL_MAX, &vlen)) return 0;
-    out->vals[ki][vlen] = 0; out->lens[ki] = vlen; i = am_nsv_ws(s, n, i); if (i >= n) return 0;
+    out->mask |= 1u << ki; i = am_nsv_ws(s, n, io[0]); if (i >= n || s[i] != ':') return 0;
+    io[0] = am_nsv_ws(s, n, i + 1); if (!am_nsv_string(s, n, out->vals[ki], AM_TK_FLAT_VAL_MAX, io)) return 0;
+    out->vals[ki][io[1]] = 0; out->lens[ki] = io[1]; i = am_nsv_ws(s, n, io[0]); if (i >= n) return 0;
     if (s[i] == ',') { i = am_nsv_ws(s, n, i + 1); continue; } return s[i] == '}' && am_nsv_ws(s, n, i + 1) == n;
   } }
 static inline int am_tk_has_bad_ctrl(const uint8_t *b, size_t n, int multi) { for (size_t i = 0; i < n; i++) if (b[i] == 0x7F || (b[i] < 0x20 && !(multi && (b[i] == '\n' || b[i] == '\r' || b[i] == '\t')))) return 1; return 0; }

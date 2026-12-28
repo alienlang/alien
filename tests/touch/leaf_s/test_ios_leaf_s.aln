@@ -891,7 +891,7 @@
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                (hdr (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h"))
                (names (leaf-set (expected-leaf-names) (map)))
-               (s1 (if (fx= (len names) 29) (leaf-targets alien src wd specs names nil) -1))
+               (s1 (if (fx= (len names) 28) (leaf-targets alien src wd specs names nil) -1))
                (s1b (if (fx>= s1 0) (check-elf-hi-bit-reject wd names) -1))
                (s2 (if (fx>= s1b 0)
                      (audit-targets wd "am_ios_leaf_s_" specs 0)
@@ -903,7 +903,7 @@
           (cond
             ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0) (fx< s3b 0) (fx< s3c 0) (fx< s4 0)) 1)
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 (fx+ s3b (fx+ s3c s4)))))) 0)
-             (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 29 hidden, 0 x18/x28,"
+             (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 28 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11 + GCC)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (7 targets; see [SKIP] lines above)")

@@ -84,7 +84,7 @@
 (def- core-extra-files () -> (list str)
   (list "am_ambp_stream.h" "am_anim.c" "am_anim.h" "am_aot_rt.h" "am_arena.h"
         "am_bc_spec.h" "am_layout_leaf_s.aln" "am_reconcile_leaf_s.aln"
-        "am_layout_v2.h" "am_mem.h" "am_native_service_val.h"
+        "am_layout_v2.h" "am_mem.h"
         "am_primitives.h" "am_protocol.h" "am_rt_gc.h" "am_rt_slab.h"
         "am_runtime.h" "am_val.h" "am_vm_leaf_s.aln"))
 
