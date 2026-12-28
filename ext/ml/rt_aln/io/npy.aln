@@ -286,12 +286,12 @@
     (and (write-meta! w off header)
          (transfer! (writer-fd w) (rt/tensorslot-host-ptr slot) (fx+ off (len header)) (rt/tensorslot-nbytes slot) t)))
 
-  ;; Calculate ZIP CRC over bounded views of native buffers, never a whole tensor string.
+  ;; Hash the validated wire bytes in place. Keep each call within the native CRC limit.
   (def- crc-native ((ptr i64) (n i64) (crc i64)) -> i64 !ffi
     (if (fx= n 0) crc
-      (let* ((take (if (fx> n 65536) 65536 n))
-             (raw (ffi-read-str ptr take)))
-        (crc-native (fx+ ptr take) (fx- n take) (crc32-ieee-str crc raw 0 take)))))
+      (let ((take (if (fx> n 268435456) 268435456 n)))
+        (if (fx= n take) (ffi-crc32 ptr take crc)
+          (crc-native (fx+ ptr take) (fx- n take) (ffi-crc32 ptr take crc))))))
 
   ;; Pair each nontrivial axis with its C-order byte stride in Fortran traversal order.
   ;; Only call for a nonempty tensor whose total slot extent has been checked.
@@ -307,12 +307,15 @@
       (if (null (cdr axes)) (fx+ off (fx* i stride))
         (c-offset (fx/ i d) (cdr axes) (fx+ off (fx* (fxmod i d) stride))))))
 
-  ;; Reverse one lane without interpreting it as a number or relying on alignment.
-  (def- copy-reversed! ((src i64) (at i64) (dst i64) (to i64) (left i64)) -> i64 !ffi
-    (if (fx= left 0) 0
-      (progn
-        (ffi-write-u8 dst to (ffi-read-u8 src (fx+ at (fx- left 1))))
-        (copy-reversed! src at dst (fx+ to 1) (fx- left 1)))))
+  ;; Swap complete 2-, 4- or 8-byte lanes as integer bits, including NaN payloads.
+  (def- copy-reversed! ((src i64) (at i64) (dst i64) (to i64) (width i64)) -> i64 !ffi
+    (cond ((fx= width 2)
+           (let ((word (ffi-read-u16 src at)))
+             (ffi-write-u16 dst to (fxor (fxshr word 8) (fxshl (fxand word 255) 8)))))
+          ((fx= width 4) (ffi-write-u32-be dst to (ffi-read-u32 src at)))
+          (t (ffi-write-u32-be dst to (ffi-read-u32 src (fx+ at 4)))
+             (ffi-write-u32-be dst (fx+ to 4) (ffi-read-u32 src at))))
+    0)
 
   ;; I8/I16/U16 have no matching slot dtype; widen without changing the integer value.
   (def- widen-int! ((src i64) (at i64) (dst i64) (to i64) (desc NpyDescr)) -> i64 !ffi
