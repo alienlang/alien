@@ -34,8 +34,7 @@
            (st-bad (ir/make-step "n" (ir/SKFrame) 1 1
                      (list (ir/SStore f32 "bad_st" (ir/IConst 0) (ir/XIn 0))
                            (ir/SOut 0 (ir/XLoad f32 "bad_st" (ir/IConst 0))))))
-           (k-bad (ir/make-kernel "k_bad_fin" 16 1 1 (list 48000) 4 4 4 nil 100000 (list r-bad) (list st-bad)))
-           (p-bad (sc/program-build k-bad 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (p-bad (fx/mono-program (fx/frame16-kernel "k_bad_fin" 1 1 nil 100000 (list r-bad) (list st-bad)) 0))
            (_2 (fx/need (not (or (map-get (ecom/prog-finite-regions p-bad) "bad_st") nil))
                      "unguarded XIn store to KState must not be proven finite"))
            ;; `expr-safe32-noop-p` positive on +0.0, 1.0, and `max(s14 - 1.0, +0.0)`; negative on -0.0 & subnormal.
@@ -54,9 +53,9 @@
            (_4 (fx/need (equal (xops/simplify-iexpr ib-wp ix-m) (ir/IVar "wp"))
                      "IMask 4 (wp + 16) with wp in [0, 15] must simplify to wp"))
            ;; Verify compacted x86-64 ELF sizes from `vroundss` + proven-finite + AVX2 8-wide LUT gather.
-           (w6-bs (match (ex/emit-x64-elf pw6) ((res/Ok bs) bs) ((res/Err m) (error m))))
-           (fm-bs (match (ex/emit-x64-elf (nsp3/fm4-synth-program t)) ((res/Ok bs) bs) ((res/Err m) (error m))))
-           (wt-bs (match (ex/emit-x64-elf (nsp3/wt-synth-program t)) ((res/Ok bs) bs) ((res/Err m) (error m))))
+           (w6-bs (fx/emitted-bytes (ex/emit-x64-elf pw6) ""))
+           (fm-bs (fx/emitted-bytes (ex/emit-x64-elf (nsp3/fm4-synth-program t)) ""))
+           (wt-bs (fx/emitted-bytes (ex/emit-x64-elf (nsp3/wt-synth-program t)) ""))
            (_5 (fx/need (and (fx<= (len w6-bs) 19000) (fx<= (len fm-bs) 42500) (fx<= (len wt-bs) 22000))
                      "W6/fm4/wt x86-64 ELF sizes must stay within optimized SoC budgets")))
       0))
@@ -72,13 +71,20 @@
   (def- mk-nested-imask ((d i64) (ix ir/IExpr)) -> ir/IExpr
     (if (fx<= d 0) ix (mk-nested-imask (fx- d 1) (ir/IMask 8 ix))))
 
+  ;; Encode the biased integer exponent in the bits of an f32 expression.
+  (def- exponent-bits ((k ir/Expr)) -> ir/Expr
+    (let ((i32 (ir/TI32)))
+      (ir/XCvt (ir/BitsIF) i32 (ir/TF32) (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 k (ir/XInt i32 127)) (ir/XInt i32 23)))))
+
+  ;; Select k - 1 on the mask's true arm, with a fresh integer expression in each arm.
+  (def- select-decrement ((mask ir/Expr) (make-k (fn () ir/Expr))) -> ir/Expr
+    (let ((i32 (ir/TI32)))
+      (ir/XSelect i32 mask (ir/XIBin (ir/ISubW) i32 (funcall make-k) (ir/XInt i32 1)) (funcall make-k))))
+
   ;; Build depth-`d` nested `BitsIF(((CvtFI32(g) + 127) << 23))` chain to verify linear O(|e|) `facts-cvt`.
   (def- mk-nested-bits-exp ((d i64) (base ir/Expr)) -> ir/Expr
     (if (fx<= d 0) base
-      (let* ((i32 (ir/TI32))
-             (k (ir/XCvt (ir/CvtFI32) (ir/TF32) i32 base))
-             (sh (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 k (ir/XInt i32 127)) (ir/XInt i32 23))))
-        (mk-nested-bits-exp (fx- d 1) (ir/XCvt (ir/BitsIF) i32 (ir/TF32) sh)))))
+      (mk-nested-bits-exp (fx- d 1) (exponent-bits (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) base)))))
 
   ;; Verify SoC x86-64 soundness & complexity regressions: exponent/decrement Inf rejection, O(|e|) clamp & IMask, xf_state exclusion.
   (def test-x64-soc-audit-regressions () -> i64
@@ -87,35 +93,29 @@
            (exp-raw (ir/XCvt (ir/CvtS) i32 f32
                       (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar "u") (ir/XInt i32 23)) (ir/XInt i32 127))))
            (k-raw (ir/XCvt (ir/CvtFI32) f32 i32 exp-raw))
-           (inf-raw (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 k-raw (ir/XInt i32 127)) (ir/XInt i32 23))))
+           (inf-raw (exponent-bits k-raw))
            (_1 (fx/need (not (xops/expr-finite-p (map) inf-raw))
                      "unchecked (u >>> 23) - 127 exp shift must NOT be proven finite (+Inf/-Inf leak)"))
            ;; 2. Chained `select(_, k - 1, k)` depth > 1 must NOT stay proven finite (can reach -128 -> -Inf), while depth 1 IS finite!
            (mtrue (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 0) (ir/XInt i32 1)))
            (nn0 (xops/nn-update-var (map) "k0" (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XF32 3271163904)))) ; -125.0f
-           (k1-e (ir/XSelect i32 mtrue (ir/XIBin (ir/ISubW) i32 (ir/XVar "k0") (ir/XInt i32 1)) (ir/XVar "k0")))
+           (k1-e (select-decrement mtrue (lambda () -> ir/Expr (ir/XVar "k0"))))
            (nn1 (xops/nn-update-var nn0 "k1" k1-e))
-           (k2-e (ir/XSelect i32 mtrue (ir/XIBin (ir/ISubW) i32 (ir/XVar "k1") (ir/XInt i32 1)) (ir/XVar "k1")))
+           (k2-e (select-decrement mtrue (lambda () -> ir/Expr (ir/XVar "k1"))))
            (nn2 (xops/nn-update-var nn1 "k2" k2-e))
-           (p1 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "k1") (ir/XInt i32 127)) (ir/XInt i32 23))))
-           (p2 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "k2") (ir/XInt i32 127)) (ir/XInt i32 23))))
+           (p1 (exponent-bits (ir/XVar "k1")))
+           (p2 (exponent-bits (ir/XVar "k2")))
            (_2 (fx/need (and (xops/expr-finite-p nn1 p1) (not (xops/expr-finite-p nn2 p2)))
                      "1x floor decrement on [-125,0] is finite, 2x chained decrement must NOT be proven finite"))
            ;; 2b. Round-2 CvtS -> CvtFI32 -> XSelect(-1) chain must NOT restore E125 across stages (-126 -> -127 -> -128 = -Inf)!
-           (ct1 (ir/XSelect i32 mtrue
-                  (ir/XIBin (ir/ISubW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XF32 3271163904)) (ir/XInt i32 1))
-                  (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XF32 3271163904))))
+           (ct1 (select-decrement mtrue (lambda () -> ir/Expr (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XF32 3271163904)))))
            (cy1 (ir/XCvt (ir/CvtS) i32 f32 ct1))
-           (ct2 (ir/XSelect i32 mtrue
-                  (ir/XIBin (ir/ISubW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 cy1) (ir/XInt i32 1))
-                  (ir/XCvt (ir/CvtFI32) f32 i32 cy1)))
+           (ct2 (select-decrement mtrue (lambda () -> ir/Expr (ir/XCvt (ir/CvtFI32) f32 i32 cy1))))
            (cy2 (ir/XCvt (ir/CvtS) i32 f32 ct2))
-           (ct3 (ir/XSelect i32 mtrue
-                  (ir/XIBin (ir/ISubW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 cy2) (ir/XInt i32 1))
-                  (ir/XCvt (ir/CvtFI32) f32 i32 cy2)))
-           (cb1 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 ct1 (ir/XInt i32 127)) (ir/XInt i32 23))))
-           (cb2 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 ct2 (ir/XInt i32 127)) (ir/XInt i32 23))))
-           (cb3 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 ct3 (ir/XInt i32 127)) (ir/XInt i32 23))))
+           (ct3 (select-decrement mtrue (lambda () -> ir/Expr (ir/XCvt (ir/CvtFI32) f32 i32 cy2))))
+           (cb1 (exponent-bits ct1))
+           (cb2 (exponent-bits ct2))
+           (cb3 (exponent-bits ct3))
            (_2b (fx/need (and (xops/expr-finite-p (map) cb1)
                            (not (xops/expr-finite-p (map) cb2))
                            (not (xops/expr-finite-p (map) cb3)))
@@ -143,13 +143,6 @@
            (_5 (fx/need (and (not (equal xf-st "")) (not (or (map-get fregs1 xf-st) nil)))
                      "crossfade target xf_state must be excluded from prog-finite-regions")))
       0))
-
-  ;; Build depth-`d` shared `denan(prev, 0.0f)` DAG of type `ty` (`TF32` or `TF32x4`; 3^d paths if bit-eq is unbounded).
-  (def- mk-shared-denan-dag ((d i64) (ty ir/Ty) (base ir/Expr)) -> ir/Expr
-    (if (fx<= d 0) base
-      (let ((p (mk-shared-denan-dag (fx- d 1) ty base))
-            (z (if (equal ty (ir/TF32)) (ir/XF32 0) (ir/XSplat ty (ir/XF32 0)))))
-        (ir/XSelect ty (ir/XFCmp (ir/FEq) ty p p) p z))))
 
   ;; Build depth-`d` shared `i32` clamp DAG `min(max(prev, 0), 10)` (4^d paths if bit-eq is unbounded).
   (def- mk-shared-i32-clamp-dag ((d i64) (base ir/Expr)) -> ir/Expr
@@ -206,16 +199,25 @@
         (ir/SLet rf-nm f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "x")
                              (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kf")))))))
 
+  ;; Check the last spill's width and displacement and the fraction's unit-interval fact.
+  (def- floor4-spill-ok ((fraction str) (stride i64) (disp i64) (unit-expected bool)) -> bool
+    (let* ((ss (mk-floor4-stmts fraction))
+           (emit (xfold/try-emit-floor4 (xenc/buf-new) 160 stride t (xra/lp-new)
+                   (map-put (map) "x" (xra/make-locslot t 4 (ir/TF32))) (map)
+                   (map-put (map-put (map) "x" t) "__s14_x" t) ss 0 t 0 0 (xra/compute-last-use ss) (map))))
+      (if (null emit) nil
+        (let* ((bs (car (xenc/buf-finish (car emit) 0)))
+               (si (last-store-info bs 0 (len bs) 0 0))
+               (nn-out (car (cdr (cdr (cdr (cdr emit)))))))
+          (and (fx= (car si) 4) (fx= (cdr si) disp)
+               (eq (or (map-get nn-out (cat "__unit_" fraction)) nil) unit-expected))))))
+
   ;; Regression test: `try-emit-lut8` remat slab slot, `try-emit-floor4` 4B scalar spill width (stride 16 & prod stride 32),
   ;; depth-24 shared DAG precision & O(1) `eq` fast-path, and 74-node `denan` fusion (72 `vaddss`, not 216).
   (def test-x64-soc-peephole-and-o1-eq () -> i64
     (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
            ;; 1. `try-emit-lut8` with remat slab `LocSlot(nil, -65, TF32x4)` MUST load `[RBX+64]` into `ymm0` (base=3, disp=64, width=32, dst=0).
-           (r-tbl (ir/make-region "tbl" (ir/EF32) 16 16 (ir/KConst) ""))
-           (st-l (ir/make-step "n" (ir/SKFrame) 0 1 (list (ir/SOut 0 (ir/XF32 0)))))
-           (k-l (ir/make-kernel "rt_lut8_rm" 16 0 1 (list 48000) 4 4 4 t 100000 (list r-tbl) (list st-l)))
-           (p-l (sc/program-build k-l 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil
-                                  (list (sc/make-constinit "tbl" (fx/mk-f32-vals 16 nil))) nil))
+           (p-l (fx/tbl-frame-program "rt_lut8_rm" t 100000 nil (list (ir/SOut 0 (ir/XF32 0)))))
            (ss-l (append (mk-lut8-lane 0) (append (mk-lut8-lane 1) (append (mk-lut8-lane 2) (append (mk-lut8-lane 3)
                    (append (list (ir/SLet "vflo" v4 (mk-pack4-vars "f0" "f1" "f2" "f3"))
                                  (ir/SLet "vlo" v4 (mk-pack4-vars "v0" "v1" "v2" "v3")))
@@ -236,37 +238,16 @@
                                  (fx= (xdec/decinsn-width ins) 32) (fx= (xdec/decinsn-dst ins) 0)))))))
            (_1 (fx/need remat-ok "try-emit-lut8 with remat slab LocSlot must load [RBX+64] into ymm0"))
            ;; 2. `try-emit-floor4` spilled scalar `sl-rf` MUST emit 4B `vmovss` for both stride-16 (reserved name) & prod stride-32 (normal name).
-           (ss-f1 (mk-floor4-stmts "__fin_z"))
-           (fl-r1 (xfold/try-emit-floor4 (xenc/buf-new) 160 16 t (xra/lp-new)
-                                         (map-put (map) "x" (xra/make-locslot t 4 f32)) (map)
-                                         (map-put (map-put (map) "x" t) "__s14_x" t) ss-f1 0 t 0 0 (xra/compute-last-use ss-f1) (map)))
-           (fl-ok1 (if (null fl-r1) nil
-                     (let* ((bs (car (xenc/buf-finish (car fl-r1) 0)))
-                            (si (last-store-info bs 0 (len bs) 0 0))
-                            (nn-out (car (cdr (cdr (cdr (cdr fl-r1)))))))
-                       (and (fx= (car si) 4) (fx= (cdr si) 176)
-                            (not (or (map-get nn-out "__unit___fin_z") nil))))))
-           (ss-f2 (mk-floor4-stmts "rf"))
-           (fl-r2 (xfold/try-emit-floor4 (xenc/buf-new) 160 32 t (xra/lp-new)
-                                         (map-put (map) "x" (xra/make-locslot t 4 f32)) (map)
-                                         (map-put (map-put (map) "x" t) "__s14_x" t) ss-f2 0 t 0 0 (xra/compute-last-use ss-f2) (map)))
-           (fl-ok2 (if (null fl-r2) nil
-                     (let* ((bs (car (xenc/buf-finish (car fl-r2) 0)))
-                            (si (last-store-info bs 0 (len bs) 0 0))
-                            (nn-out (car (cdr (cdr (cdr (cdr fl-r2)))))))
-                       (and (fx= (car si) 4) (fx= (cdr si) 192)
-                            (or (map-get nn-out "__unit_rf") nil)))))
+           (fl-ok1 (floor4-spill-ok "__fin_z" 16 176 nil))
+           (fl-ok2 (floor4-spill-ok "rf" 32 192 t))
            (_2 (fx/need (and fl-ok1 fl-ok2) "try-emit-floor4 must emit 4B vmovss (stride 16 & prod stride 32) and guard __unit_ fact"))
            ;; 3. Depth-24 shared DAGs MUST finish in O(1) via `eq` fast-path AND return exact precise answers!
-           (dag24 (mk-shared-denan-dag 24 f32 (ir/XIn 0)))
+           (dag24 (fx/denan-dag 24 f32 (ir/XIn 0)))
            (ld-i (ir/XLoad v4 "st" (ir/IMask 2 (ir/IVar "i"))))
-           (dag24-v4 (mk-shared-denan-dag 24 v4 ld-i))
+           (dag24-v4 (fx/denan-dag 24 v4 ld-i))
            (idag24-ix (mk-shared-iexpr-dag 34 (ir/IVar "i")))
            (cl24 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 dag24 (ir/XF32 0)) (ir/XF32 1065353216)))
-           (r-st (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n"))
-           (st-d (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SStore f32 "st" (ir/IConst 0) cl24) (ir/SOut 0 (ir/XLoad f32 "st" (ir/IConst 0))))))
-           (k-d (ir/make-kernel "rt_dag24" 16 1 1 (list 48000) 4 4 4 t 500000 (list r-st) (list st-d)))
-           (p-d (sc/program-build k-d 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (p-d (fx/store-reload-program "rt_dag24" cl24))
            (dn-bad (ir/XFBin (ir/FAdd) f32 dag24 (ir/XIn 0)))
            (dn-wrap (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 dn-bad dn-bad) dn-bad (ir/XF32 0)))
            (idag20 (mk-shared-i32-clamp-dag 20 (ir/XVar "x")))
@@ -292,10 +273,10 @@
                         (ir/SOut 0 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XVar "be") (ir/XVar "be")) (ir/XVar "be") (ir/XF32 0)))))
            (p-smf (fx/mk-tbl-out-prog "rt_bigdn_f" t st-sm))
            (p-sms (fx/mk-tbl-out-prog "rt_bigdn_s" nil st-sm))
-           (x64-bs (match (ex/emit-x64-elf p-bf) ((res/Ok bs) bs) ((res/Err _) "")))
-           (x64-sm (match (ex/emit-x64-elf p-smf) ((res/Ok bs) bs) ((res/Err _) "")))
-           (wasm-bs (match (ew/emit-wasm p-bs nil) ((res/Ok bs) bs) ((res/Err _) "")))
-           (wasm-sm (match (ew/emit-wasm p-sms nil) ((res/Ok bs) bs) ((res/Err _) "")))
+           (x64-bs (res/result-unwrap-or (ex/emit-x64-elf p-bf) ""))
+           (x64-sm (res/result-unwrap-or (ex/emit-x64-elf p-smf) ""))
+           (wasm-bs (res/result-unwrap-or (ew/emit-wasm p-bs nil) ""))
+           (wasm-sm (res/result-unwrap-or (ew/emit-wasm p-sms nil) ""))
            (_4 (fx/need (and (ecom/expr-o1-bit-eq-p big-e1 big-e2)
                           (not (ecom/expr-o1-bit-eq-p big-e1 big-ed))
                           (fx> (len x64-bs) 0) (null (xau/audit-x64-elf p-bf x64-bs))

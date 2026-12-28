@@ -48,6 +48,14 @@
            (_3 (fx/need (fx= (len (cdr (cdr kp2))) 8) "W2 svf16 must flush all 8 KState slots")))
       0))
 
+  ;; Seed the accumulator, run the case's statements, then emit the accumulator.
+  (def- accumulator-body ((seed ir/Expr) (ss (list ir/Stmt))) -> (list ir/Stmt)
+    (cons (ir/SLet "acc" (ir/TF32) seed) (append ss (list (ir/SOut 0 (ir/XVar "acc"))))))
+
+  ;; The one-input interchange matcher must reject this statement sequence.
+  (def- need-rejected-interchange ((ss (list ir/Stmt)) (msg str)) -> i64
+    (fx/need (null (opt/step-match-sfor-interchange (mk-kern ss) 1 nil ss)) msg))
+
   ;; Negative 1: Biased accumulator seed `1.0f` and signed `-0.0f` must be rejected!
   (def test-neg-biased-seed () -> i64
     (let* ((f32 (ir/TF32))
@@ -55,64 +63,55 @@
                     (list (ir/SLet "x" f32 (ir/XLoad f32 "st" (ir/IVar "vg")))
                           (ir/SStore f32 "st" (ir/IVar "vg") (ir/XVar "x"))
                           (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "x"))))))
-           (b-one (list (ir/SLet "acc" f32 (ir/XF32 (fe/f32-bits 1.0))) loop1 (ir/SOut 0 (ir/XVar "acc"))))
-           (b-neg0 (list (ir/SLet "acc" f32 (ir/XF32 2147483648)) loop1 (ir/SOut 0 (ir/XVar "acc"))))
-           (k1 (mk-kern b-one)) (k2 (mk-kern b-neg0))
-           (_1 (fx/need (null (opt/step-match-sfor-interchange k1 1 nil b-one)) "biased 1.0f seed must be rejected"))
-           (_2 (fx/need (null (opt/step-match-sfor-interchange k2 1 nil b-neg0)) "signed -0.0f seed must be rejected")))
+           (b-one (accumulator-body (ir/XF32 (fe/f32-bits 1.0)) (list loop1)))
+           (b-neg0 (accumulator-body (ir/XF32 2147483648) (list loop1)))
+           (_1 (need-rejected-interchange b-one "biased 1.0f seed must be rejected"))
+           (_2 (need-rejected-interchange b-neg0 "signed -0.0f seed must be rejected")))
       0))
 
   ;; Negative 2: Intervening pre-loop `SSet acc = 1.0f` must be rejected!
   (def test-neg-intervening-sset () -> i64
     (let* ((f32 (ir/TF32))
-           (bd (list (ir/SLet "acc" f32 (ir/XF32 0))
-                     (ir/SSet "acc" (ir/XF32 (fe/f32-bits 1.0)))
-                     (ir/SFor "vg" 4
-                       (list (ir/SLet "x" f32 (ir/XLoad f32 "st" (ir/IVar "vg")))
-                             (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "x")))))
-                     (ir/SOut 0 (ir/XVar "acc"))))
-           (k (mk-kern bd)))
-      (fx/need (null (opt/step-match-sfor-interchange k 1 nil bd)) "intervening SSet before SFor must be rejected")))
+           (bd (accumulator-body (ir/XF32 0)
+                 (list (ir/SSet "acc" (ir/XF32 (fe/f32-bits 1.0)))
+                       (ir/SFor "vg" 4
+                         (list (ir/SLet "x" f32 (ir/XLoad f32 "st" (ir/IVar "vg")))
+                               (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "x")))))))))
+      (need-rejected-interchange bd "intervening SSet before SFor must be rejected")))
 
   ;; Negative 3: Outer `TI32` loop-carry (`SLet carry = 0; SFor ... carry = carry + 1`) must be rejected!
   (def test-neg-outer-carry () -> i64
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (bd (list (ir/SLet "acc" f32 (ir/XF32 0))
-                     (ir/SLet "carry" i32 (ir/XInt i32 0))
-                     (ir/SFor "vg" 4
-                       (list (ir/SSet "carry" (ir/XIBin (ir/IAddW) i32 (ir/XVar "carry") (ir/XInt i32 1)))
-                             (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "carry"))))))
-                     (ir/SOut 0 (ir/XVar "acc"))))
-           (k (mk-kern bd)))
-      (fx/need (null (opt/step-match-sfor-interchange k 1 nil bd)) "outer TI32 loop-carry must be rejected")))
+           (bd (accumulator-body (ir/XF32 0)
+                 (list (ir/SLet "carry" i32 (ir/XInt i32 0))
+                       (ir/SFor "vg" 4
+                         (list (ir/SSet "carry" (ir/XIBin (ir/IAddW) i32 (ir/XVar "carry") (ir/XInt i32 1)))
+                               (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "carry"))))))))))
+      (need-rejected-interchange bd "outer TI32 loop-carry must be rejected")))
 
   ;; Negative 4: Sibling second `SFor` mutating `KState` must be rejected!
   (def test-neg-sibling-sfor () -> i64
     (let* ((f32 (ir/TF32))
-           (bd (list (ir/SLet "acc" f32 (ir/XF32 0))
-                     (ir/SFor "vg" 4
-                       (list (ir/SLet "x" f32 (ir/XLoad f32 "st" (ir/IVar "vg")))
-                             (ir/SStore f32 "st" (ir/IVar "vg") (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XF32 (fe/f32-bits 1.0))))
-                             (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "x")))))
-                     (ir/SFor "vg" 4
-                       (list (ir/SStore f32 "st" (ir/IVar "vg")
-                               (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "st" (ir/IVar "vg")) (ir/XF32 (fe/f32-bits 2.0))))))
-                     (ir/SOut 0 (ir/XVar "acc"))))
-           (k (mk-kern bd)))
-      (fx/need (null (opt/step-match-sfor-interchange k 1 nil bd)) "sibling state-writing SFor must be rejected")))
+           (bd (accumulator-body (ir/XF32 0)
+                 (list (ir/SFor "vg" 4
+                         (list (ir/SLet "x" f32 (ir/XLoad f32 "st" (ir/IVar "vg")))
+                               (ir/SStore f32 "st" (ir/IVar "vg") (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XF32 (fe/f32-bits 1.0))))
+                               (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "x")))))
+                       (ir/SFor "vg" 4
+                         (list (ir/SStore f32 "st" (ir/IVar "vg")
+                                 (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "st" (ir/IVar "vg")) (ir/XF32 (fe/f32-bits 2.0))))))))))
+      (need-rejected-interchange bd "sibling state-writing SFor must be rejected")))
 
   ;; Negative 5: Overlapping `KState` linear accesses (`4*vg` and `4*vg + 2`) must be rejected!
   (def test-neg-overlap () -> i64
     (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
-           (bd (list (ir/SLet "acc" f32 (ir/XF32 0))
-                     (ir/SFor "vg" 4
-                       (list (ir/SLet "a" v4 (ir/XLoad v4 "st" (ir/IMulc 4 (ir/IVar "vg"))))
-                             (ir/SLet "b" v4 (ir/XLoad v4 "st" (ir/IAdd (ir/IMulc 4 (ir/IVar "vg")) (ir/IConst 2))))
-                             (ir/SStore v4 "st" (ir/IMulc 4 (ir/IVar "vg")) (ir/XVar "b"))
-                             (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XExtract v4 0 (ir/XVar "a"))))))
-                     (ir/SOut 0 (ir/XVar "acc"))))
-           (k (mk-kern bd)))
-      (fx/need (null (opt/step-match-sfor-interchange k 1 nil bd)) "overlapping KState linear indices must be rejected")))
+           (bd (accumulator-body (ir/XF32 0)
+                 (list (ir/SFor "vg" 4
+                         (list (ir/SLet "a" v4 (ir/XLoad v4 "st" (ir/IMulc 4 (ir/IVar "vg"))))
+                               (ir/SLet "b" v4 (ir/XLoad v4 "st" (ir/IAdd (ir/IMulc 4 (ir/IVar "vg")) (ir/IConst 2))))
+                               (ir/SStore v4 "st" (ir/IMulc 4 (ir/IVar "vg")) (ir/XVar "b"))
+                               (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XExtract v4 0 (ir/XVar "a"))))))))))
+      (need-rejected-interchange bd "overlapping KState linear indices must be rejected")))
 
   ;; Negative 6: `step-promote-kstate` rejects dynamic indices, mixed types on same region, and excluded regions.
   (def test-neg-kstate-promo () -> i64
@@ -131,13 +130,16 @@
   ;; Negative 7: Shadowed loop counter `SLet vn` inside `SFor` rejected; rebound `SLet` not hoisted out of order.
   (def test-neg-shadowing () -> i64
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (bd-vn (list (ir/SLet "acc" f32 (ir/XF32 0))
-                        (ir/SFor "vg" 4
+           (bd-vn (accumulator-body (ir/XF32 0)
+                        (list (ir/SFor "vg" 4
                           (list (ir/SLet "vg" i32 (ir/XInt i32 0))
-                                (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XLoad f32 "st" (ir/IVar "vg"))))))
-                        (ir/SOut 0 (ir/XVar "acc"))))
-           (_1 (fx/need (null (opt/step-match-sfor-interchange (mk-kern bd-vn) 1 nil bd-vn)) "shadowing SLet vn rejected")))
-      0))
+                                (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XLoad f32 "st" (ir/IVar "vg"))))))))))
+      (need-rejected-interchange bd-vn "shadowing SLet vn rejected")))
+
+  ;; Cast a parameter load to the live integer local for this slot.
+  (def- hoisted-param ((i i64)) -> ir/Stmt
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (ir/SLet (cat "h" (str i)) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XLoad f32 "p" (ir/IConst i))))))
 
   ;; Regression H1 + M1: AArch64 interchanged loop handles BOTH spilled `vg` (6 live hoisted `TI32`s) AND `n > 4095`.
   (def test-a64-sfi-spill-and-large-n () -> i64
@@ -147,12 +149,7 @@
            (p-reg (ir/make-region "p" (ir/EF32) 8 16 (ir/KParam) ""))
            (st-reg (ir/make-region "st" (ir/EF32) 16 16 (ir/KState) "t"))
            (hs-stmts
-             (list (ir/SLet "h0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XLoad f32 "p" (ir/IConst 0))))
-                   (ir/SLet "h1" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XLoad f32 "p" (ir/IConst 1))))
-                   (ir/SLet "h2" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XLoad f32 "p" (ir/IConst 2))))
-                   (ir/SLet "h3" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XLoad f32 "p" (ir/IConst 3))))
-                   (ir/SLet "h4" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XLoad f32 "p" (ir/IConst 4))))
-                   (ir/SLet "h5" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XLoad f32 "p" (ir/IConst 5))))
+             (list (hoisted-param 0) (hoisted-param 1) (hoisted-param 2) (hoisted-param 3) (hoisted-param 4) (hoisted-param 5)
                    (ir/SLet "acc" f32 (ir/XF32 0))
                    (ir/SFor "vg" 10
                      (list (ir/SLet "x" f32 (ir/XLoad f32 "st" (ir/IVar "vg")))
@@ -174,9 +171,8 @@
            (sp-sp (opt/step-split-licm k-sp (car (ir/kernel-steps k-sp))))
            (_0 (fx/need (not (null (opt/step-match-sfor-interchange k-sp 1 (car sp-sp) (cdr sp-sp))))
                      "H1 n=10 spilled-vg kernel MUST match step-match-sfor-interchange"))
-           (p-sp (sc/program-build k-sp 128 ps nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
-           (_1 (match (ea/emit-a64-elf p-sp) ((res/Ok bs) (fx/need (fx> (len bs) 100) "spilled vg a64 elf"))
-                                             ((res/Err m) (error (cat "H1 spill emit_a64 failed: " m)))))
+           (p-sp (fx/single-step-program k-sp 128 ps nil nil))
+           (_1 (fx/need-emitted-size (ea/emit-a64-elf p-sp) 100 "spilled vg a64 elf" "H1 spill emit_a64 failed: "))
            ;; Large trip count `n = 4200 > 4095` -> must match interchange & use `b-mov-u32` compare cleanly!
            (st-lg (ir/make-region "st" (ir/EF32) 4200 16 (ir/KState) "t"))
            (lg-stmts (list (ir/SLet "acc" f32 (ir/XF32 0))
@@ -190,9 +186,8 @@
            (sp-lg (opt/step-split-licm k-lg (car (ir/kernel-steps k-lg))))
            (_1b (fx/need (not (null (opt/step-match-sfor-interchange k-lg 1 (car sp-lg) (cdr sp-lg))))
                       "M1 n=4200 kernel MUST match step-match-sfor-interchange"))
-           (p-lg (sc/program-build k-lg 128 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
-           (_2 (match (ea/emit-a64-elf p-lg) ((res/Ok bs) (fx/need (fx> (len bs) 100) "n=4200 a64 elf"))
-                                             ((res/Err m) (error (cat "M1 n=4200 emit_a64 failed: " m))))))
+           (p-lg (fx/single-step-program k-lg 128 nil nil nil))
+           (_2 (fx/need-emitted-size (ea/emit-a64-elf p-lg) 100 "n=4200 a64 elf" "M1 n=4200 emit_a64 failed: ")))
       0))
 
   ;; Build a `ci`-in / `co`-out 1-step kernel with `KState` `st` (64 f32) and `KParam` `p` (32 f32) for cascade tests.
@@ -201,6 +196,10 @@
                        (ir/make-region "st" (ir/EF32) 64 16 (ir/KState) "t")))
            (step (ir/make-step "t" (ir/SKFrame) ci co ss)))
       (ir/make-kernel nm 128 ci co (list 48000) 6 8 4 fused 262144 regs (list step))))
+
+  ;; Frame statements for one cascade channel, with its loop body supplied by the case.
+  (def- cascade-channel ((channel i64) (carry str) (stage str) (n i64) (body (list ir/Stmt))) -> (list ir/Stmt)
+    (list (ir/SLet carry (ir/TF32) (ir/XIn channel)) (ir/SFor stage n body) (ir/SOut channel (ir/XVar carry))))
 
   ;; Positive Cascade-Stage Interchange & Wavefront tests: W1_biquad8 (lockstep 2-ch) + mono n=5 (wf + tail) + n=3 (scalar).
   (def test-cascade-positives () -> i64
@@ -213,94 +212,78 @@
            (_2 (fx/need (fx= (len cs1) 2) "W1 biquad8 cascade plan must have 2 channels"))
            (_3 (fx/need (opt/cas-lockstep-p hs1 (car cs1) (car (cdr cs1))) "W1 biquad8 channels must match 2-ch lockstep wavefront"))
            ;; Verify W1 compiles & audits cleanly on all 3 backends (C11, AArch64 ELF, Wasm32 unshared + shared)
-           (_4 (match (ec/emit-c11 p1f) ((res/Ok s) (fx/need (fx> (len s) 100) "W1 c11")) ((res/Err m) (error m))))
-           (_5 (match (ea/emit-a64-elf p1f) ((res/Ok bs) (fx/need (fx> (len bs) 100) "W1 a64")) ((res/Err m) (error m))))
+           (_4 (fx/need-emitted-size (ec/emit-c11 p1f) 100 "W1 c11" ""))
+           (_5 (fx/need-emitted-size (ea/emit-a64-elf p1f) 100 "W1 a64" ""))
            (p1u (kw1/w1-biquad8 nil))
-           (_6 (match (ew/emit-wasm p1u nil) ((res/Ok bs) (fx/need (fx> (len bs) 100) "W1 wasm u")) ((res/Err m) (error m))))
-           (_7 (match (ew/emit-wasm p1u t) ((res/Ok bs) (fx/need (fx> (len bs) 100) "W1 wasm s")) ((res/Err m) (error m))))
+           (_6 (fx/need-emitted-size (ew/emit-wasm p1u nil) 100 "W1 wasm u" ""))
+           (_7 (fx/need-emitted-size (ew/emit-wasm p1u t) 100 "W1 wasm s" ""))
            ;; Mono n=5 (1 wavefront group + 1 scalar tail stage) and n=3 (pure scalar cascade)
            (mk-body
              (lambda ((n i64)) -> (list ir/Stmt)
-               (list (ir/SLet "x" f32 (ir/XIn 0))
-                     (ir/SFor "s" n
-                       (list (ir/SLet "g" f32 (ir/XLoad f32 "p" (ir/IVar "s")))
-                             (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IVar "s")))
-                             (ir/SLet "y" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "g") (ir/XVar "x")) (ir/XVar "z")))
-                             (ir/SStore f32 "st" (ir/IVar "s") (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "x") (ir/XF32 0))))
-                             (ir/SSet "x" (ir/XVar "y"))))
-                     (ir/SOut 0 (ir/XVar "x")))))
+               (cascade-channel 0 "x" "s" n
+                 (list (ir/SLet "g" f32 (ir/XLoad f32 "p" (ir/IVar "s")))
+                       (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IVar "s")))
+                       (ir/SLet "y" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "g") (ir/XVar "x")) (ir/XVar "z")))
+                       (ir/SStore f32 "st" (ir/IVar "s") (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "x") (ir/XF32 0))))
+                       (ir/SSet "x" (ir/XVar "y"))))))
            (k5f (mk-cas-kern "adsp_cas5" 1 1 t (funcall mk-body 5)))
            (k5u (mk-cas-kern "adsp_cas5" 1 1 nil (funcall mk-body 5)))
            (k3f (mk-cas-kern "adsp_cas3" 1 1 t (funcall mk-body 3)))
            (k3u (mk-cas-kern "adsp_cas3" 1 1 nil (funcall mk-body 3)))
            (_8 (fx/need (not (null (opt/step-match-cascade-interchange k5f 1 1 (ir/step-body (car (ir/kernel-steps k5f)))))) "n=5 cascade matches"))
            (_9 (fx/need (not (null (opt/step-match-cascade-interchange k3f 1 1 (ir/step-body (car (ir/kernel-steps k3f)))))) "n=3 cascade matches"))
-           (p5f (sc/program-build k5f 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-           (p5u (sc/program-build k5u 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-           (p3f (sc/program-build k3f 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-           (p3u (sc/program-build k3u 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-           (_10 (match (ea/emit-a64-elf p5f) ((res/Ok bs) (fx/need (fx> (len bs) 100) "n=5 a64")) ((res/Err m) (error m))))
-           (_11 (match (ew/emit-wasm p5u nil) ((res/Ok bs) (fx/need (fx> (len bs) 100) "n=5 wasm")) ((res/Err m) (error m))))
-           (_12 (match (ea/emit-a64-elf p3f) ((res/Ok bs) (fx/need (fx> (len bs) 100) "n=3 a64")) ((res/Err m) (error m))))
-           (_13 (match (ew/emit-wasm p3u nil) ((res/Ok bs) (fx/need (fx> (len bs) 100) "n=3 wasm")) ((res/Err m) (error m)))))
+           (p5f (fx/mono-program k5f 128))
+           (p5u (fx/mono-program k5u 128))
+           (p3f (fx/mono-program k3f 128))
+           (p3u (fx/mono-program k3u 128))
+           (_10 (fx/need-emitted-size (ea/emit-a64-elf p5f) 100 "n=5 a64" ""))
+           (_11 (fx/need-emitted-size (ew/emit-wasm p5u nil) 100 "n=5 wasm" ""))
+           (_12 (fx/need-emitted-size (ea/emit-a64-elf p3f) 100 "n=3 a64" ""))
+           (_13 (fx/need-emitted-size (ew/emit-wasm p3u nil) 100 "n=3 wasm" "")))
       0))
 
   ;; Adversarial Negative Cascade-Stage Interchange tests: shared KState, overlapping affine slots, cross-channel deps, extra SSet.
   (def test-cascade-negatives () -> i64
     (let* ((f32 (ir/TF32))
            ;; Neg 1: Stage writes shared non-`s`-indexed KState slot `st[0]` -> MUST REJECT!
-           (b-shared-ks (list (ir/SLet "x" f32 (ir/XIn 0))
-                              (ir/SFor "s" 4
-                                (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IConst 0)))
-                                      (ir/SStore f32 "st" (ir/IConst 0) (ir/XVar "x"))
-                                      (ir/SSet "x" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "z")))))
-                              (ir/SOut 0 (ir/XVar "x"))))
+           (b-shared-ks (cascade-channel 0 "x" "s" 4
+                          (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IConst 0)))
+                                (ir/SStore f32 "st" (ir/IConst 0) (ir/XVar "x"))
+                                (ir/SSet "x" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "z"))))))
            (_1 (fx/need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n1" 1 1 t b-shared-ks) 1 1 b-shared-ks))
                      "shared constant-index KState write MUST be rejected"))
            ;; Neg 2: Same-channel overlapping affine KState (`2*s + 0` and `2*s + 2` collide at s=1 vs s=0) -> MUST REJECT!
-           (b-ovl-same (list (ir/SLet "x" f32 (ir/XIn 0))
-                             (ir/SFor "s" 4
-                               (list (ir/SLet "a" f32 (ir/XLoad f32 "st" (ir/IMulc 2 (ir/IVar "s"))))
-                                     (ir/SStore f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s")) (ir/IConst 2)) (ir/XVar "x"))
-                                     (ir/SSet "x" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "a")))))
-                             (ir/SOut 0 (ir/XVar "x"))))
+           (b-ovl-same (cascade-channel 0 "x" "s" 4
+                         (list (ir/SLet "a" f32 (ir/XLoad f32 "st" (ir/IMulc 2 (ir/IVar "s"))))
+                               (ir/SStore f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s")) (ir/IConst 2)) (ir/XVar "x"))
+                               (ir/SSet "x" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "a"))))))
            (_2 (fx/need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n2" 1 1 t b-ovl-same) 1 1 b-ovl-same))
                      "same-channel aliasing 2*s+0 / 2*s+2 MUST be rejected"))
            ;; Neg 3: Cross-channel KState overlap (ch0 uses 2*s+0..15, ch1 uses 2*s+14..29) -> MUST REJECT!
-           (b-ovl-xch (list (ir/SLet "x0" f32 (ir/XIn 0))
-                            (ir/SFor "s0" 8
-                              (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IMulc 2 (ir/IVar "s0"))))
-                                    (ir/SStore f32 "st" (ir/IMulc 2 (ir/IVar "s0")) (ir/XVar "x0"))
-                                    (ir/SSet "x0" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x0") (ir/XVar "z")))))
-                            (ir/SOut 0 (ir/XVar "x0"))
-                            (ir/SLet "x1" f32 (ir/XIn 1))
-                            (ir/SFor "s1" 8
-                              (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s1")) (ir/IConst 14))))
-                                    (ir/SStore f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s1")) (ir/IConst 14)) (ir/XVar "x1"))
-                                    (ir/SSet "x1" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x1") (ir/XVar "z")))))
-                            (ir/SOut 1 (ir/XVar "x1"))))
+           (b-ovl-xch (append (cascade-channel 0 "x0" "s0" 8
+                               (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IMulc 2 (ir/IVar "s0"))))
+                                     (ir/SStore f32 "st" (ir/IMulc 2 (ir/IVar "s0")) (ir/XVar "x0"))
+                                     (ir/SSet "x0" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x0") (ir/XVar "z")))))
+                             (cascade-channel 1 "x1" "s1" 8
+                               (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s1")) (ir/IConst 14))))
+                                     (ir/SStore f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s1")) (ir/IConst 14)) (ir/XVar "x1"))
+                                     (ir/SSet "x1" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x1") (ir/XVar "z")))))))
            (_3 (fx/need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n3" 2 2 t b-ovl-xch) 2 2 b-ovl-xch))
                      "cross-channel KState overlap MUST be rejected"))
            ;; Neg 4: Cross-channel lexical dependency (ch1 reads `x0` from ch0!) -> MUST REJECT!
-           (b-dep-xch (list (ir/SLet "x0" f32 (ir/XIn 0))
-                            (ir/SFor "s0" 4
-                              (list (ir/SStore f32 "st" (ir/IVar "s0") (ir/XVar "x0"))
-                                    (ir/SSet "x0" (ir/XLoad f32 "st" (ir/IVar "s0")))))
-                            (ir/SOut 0 (ir/XVar "x0"))
-                            (ir/SLet "x1" f32 (ir/XIn 1))
-                            (ir/SFor "s1" 4
-                              (list (ir/SStore f32 "st" (ir/IAdd (ir/IVar "s1") (ir/IConst 16)) (ir/XVar "x0"))
-                                    (ir/SSet "x1" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x1") (ir/XVar "x0")))))
-                            (ir/SOut 1 (ir/XVar "x1"))))
+           (b-dep-xch (append (cascade-channel 0 "x0" "s0" 4
+                               (list (ir/SStore f32 "st" (ir/IVar "s0") (ir/XVar "x0"))
+                                     (ir/SSet "x0" (ir/XLoad f32 "st" (ir/IVar "s0")))))
+                             (cascade-channel 1 "x1" "s1" 4
+                               (list (ir/SStore f32 "st" (ir/IAdd (ir/IVar "s1") (ir/IConst 16)) (ir/XVar "x0"))
+                                     (ir/SSet "x1" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x1") (ir/XVar "x0")))))))
            (_4 (fx/need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n4" 2 2 t b-dep-xch) 2 2 b-dep-xch))
                      "cross-channel lexical dependency on x0 MUST be rejected"))
            ;; Neg 5: Extra `SSet` to variable other than `x` -> MUST REJECT!
-           (b-extra-set (list (ir/SLet "c" f32 (ir/XF32 0))
-                              (ir/SLet "x" f32 (ir/XIn 0))
-                              (ir/SFor "s" 4
+           (b-extra-set (cons (ir/SLet "c" f32 (ir/XF32 0))
+                              (cascade-channel 0 "x" "s" 4
                                 (list (ir/SSet "c" (ir/XFBin (ir/FAdd) f32 (ir/XVar "c") (ir/XVar "x")))
-                                      (ir/SSet "x" (ir/XVar "c"))))
-                              (ir/SOut 0 (ir/XVar "x"))))
+                                      (ir/SSet "x" (ir/XVar "c"))))))
            (_5 (fx/need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n5" 1 1 t b-extra-set) 1 1 b-extra-set))
                      "extra SSet outside x-var MUST be rejected")))
       0))
@@ -369,14 +352,10 @@
            ;; Verify all delay-line + dynamics + studio kernels pass fail-closed AArch64 + Wasm32 (unshared+shared) + C11!
            (check-pair
              (lambda ((nm str) (pf sc/Program) (pu sc/Program)) -> i64
-               (let* ((_a (match (ea/emit-a64-elf pf) ((res/Ok bs) (fx/need (fx> (len bs) 100) (cat nm " a64")))
-                                                      ((res/Err m) (error (cat nm " a64: " m)))))
-                      (_b (match (ew/emit-wasm pu nil) ((res/Ok bs) (fx/need (fx> (len bs) 100) (cat nm " wasm-u")))
-                                                       ((res/Err m) (error (cat nm " wasm-u: " m)))))
-                      (_c (match (ew/emit-wasm pu t) ((res/Ok bs) (fx/need (fx> (len bs) 100) (cat nm " wasm-s")))
-                                                     ((res/Err m) (error (cat nm " wasm-s: " m)))))
-                      (_d (match (ec/emit-c11 pf) ((res/Ok s) (fx/need (fx> (len s) 100) (cat nm " c11")))
-                                                  ((res/Err m) (error (cat nm " c11: " m))))))
+               (let* ((_a (fx/need-emitted-size (ea/emit-a64-elf pf) 100 (cat nm " a64") (cat nm " a64: ")))
+                      (_b (fx/need-emitted-size (ew/emit-wasm pu nil) 100 (cat nm " wasm-u") (cat nm " wasm-u: ")))
+                      (_c (fx/need-emitted-size (ew/emit-wasm pu t) 100 (cat nm " wasm-s") (cat nm " wasm-s: ")))
+                      (_d (fx/need-emitted-size (ec/emit-c11 pf) 100 (cat nm " c11") (cat nm " c11: "))))
                  0)))
            (_4 (funcall check-pair "W6_comp_lim" p6f p6u))
            (_5 (funcall check-pair "W1_delay" (kw1/w1-delay t) (kw1/w1-delay nil)))
@@ -403,8 +382,8 @@
                        (ir/SOut 0 (ir/XVar "x"))))
            (k-cp-f (mk-cas-kern "adsp_cp_xidx" 1 1 t b-cp))
            (k-cp-u (mk-cas-kern "adsp_cp_xidx" 1 1 nil b-cp))
-           (p-cp-f (sc/program-build k-cp-f 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-           (p-cp-u (sc/program-build k-cp-u 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (p-cp-f (fx/mono-program k-cp-f 128))
+           (p-cp-u (fx/mono-program k-cp-u 128))
            (_1 (fx/need (null (sc/program-violations p-cp-f)) "copy-prop XIdx kernel must be valid IR"))
            (_2 (fx/need (not (null (opt/step-match-cascade-interchange k-cp-f 1 1 b-cp))) "copy-prop XIdx kernel matches cascade"))
            (_3 (match (ec/emit-c11 p-cp-f)
@@ -413,10 +392,8 @@
                     (fx/need (and (fx>= pos 0) (fx< (string-find cs "v_qidx" pos) 0))
                           "copy-prop XIdx C11 _adsp_i_run_core must not reference deleted v_qidx")))
                  ((res/Err m) (error (cat "copy-prop XIdx c11: " m)))))
-           (_4 (match (ew/emit-wasm p-cp-u nil) ((res/Ok bs) (fx/need (fx> (len bs) 100) "copy-prop XIdx wasm"))
-                                                ((res/Err m) (error (cat "copy-prop XIdx wasm: " m)))))
-           (_5 (match (ea/emit-a64-elf p-cp-f) ((res/Ok bs) (fx/need (fx> (len bs) 100) "copy-prop XIdx a64"))
-                                               ((res/Err m) (error (cat "copy-prop XIdx a64: " m)))))
+           (_4 (fx/need-emitted-size (ew/emit-wasm p-cp-u nil) 100 "copy-prop XIdx wasm" "copy-prop XIdx wasm: "))
+           (_5 (fx/need-emitted-size (ea/emit-a64-elf p-cp-f) 100 "copy-prop XIdx a64" "copy-prop XIdx a64: "))
            ;; Case 2: `try-fuse-slet-sset` where `tmp` is read inside `XIdx(IMask 3 (IVar "tmp"))` before `SStore "ist" (XVar "tmp")`!
            (b-fu (list (ir/SLet "x" f32 (ir/XIn 0))
                        (ir/SFor "s" 4
@@ -432,8 +409,8 @@
                           (ir/make-region "ist" (ir/EI32) 16 16 (ir/KState) "t")))
            (k-fu-f (ir/make-kernel "adsp_fu_xidx" 128 1 1 (list 48000) 6 8 4 t 262144 regs-fu (list (ir/make-step "t" (ir/SKFrame) 1 1 b-fu))))
            (k-fu-u (ir/make-kernel "adsp_fu_xidx" 128 1 1 (list 48000) 6 8 4 nil 262144 regs-fu (list (ir/make-step "t" (ir/SKFrame) 1 1 b-fu))))
-           (p-fu-f (sc/program-build k-fu-f 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-           (p-fu-u (sc/program-build k-fu-u 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (p-fu-f (fx/mono-program k-fu-f 128))
+           (p-fu-u (fx/mono-program k-fu-u 128))
            (_6 (fx/need (null (sc/program-violations p-fu-f)) "fuse XIdx kernel must be valid IR"))
            (_7 (fx/need (not (null (opt/step-match-cascade-interchange k-fu-f 1 1 b-fu))) "fuse XIdx kernel matches cascade"))
            (_8 (match (ec/emit-c11 p-fu-f)
@@ -442,10 +419,8 @@
                     (fx/need (and (fx>= pos 0) (fx>= (string-find cs "int32_t v_tmp" pos) 0))
                           "fuse XIdx C11 _adsp_i_run_core must keep v_tmp declaration")))
                  ((res/Err m) (error (cat "fuse XIdx c11: " m)))))
-           (_9 (match (ew/emit-wasm p-fu-u nil) ((res/Ok bs) (fx/need (fx> (len bs) 100) "fuse XIdx wasm"))
-                                                ((res/Err m) (error (cat "fuse XIdx wasm: " m)))))
-           (_10 (match (ea/emit-a64-elf p-fu-f) ((res/Ok bs) (fx/need (fx> (len bs) 100) "fuse XIdx a64"))
-                                                ((res/Err m) (error (cat "fuse XIdx a64: " m))))))
+           (_9 (fx/need-emitted-size (ew/emit-wasm p-fu-u nil) 100 "fuse XIdx wasm" "fuse XIdx wasm: "))
+           (_10 (fx/need-emitted-size (ea/emit-a64-elf p-fu-f) 100 "fuse XIdx a64" "fuse XIdx a64: ")))
       0))
 
   ;; Regression: hoisted CSE (`dedup-hoist`), subexpression LICM, `step-out-safe-p`, `bits-if-finite-p`,
@@ -482,7 +457,7 @@
                             (ir/SLet "b" f32 (ir/XLoad f32 "p" (ir/IConst 0)))
                             (ir/SLet "a" f32 (ir/XIn 0))
                             (ir/SOut 0 (ir/XVar "b")))))
-           (k-cap1 (ir/make-kernel "k_cap1" 16 1 1 (list 48000) 4 4 4 nil 100000 (list rp) (list st-cap1)))
+           (k-cap1 (fx/frame16-kernel "k_cap1" 1 1 nil 100000 (list rp) (list st-cap1)))
            (sp-cap1 (opt/step-split-licm k-cap1 st-cap1))
            (_c1 (fx/need (equal (nth 1 (cdr sp-cap1)) (ir/SOut 0 (ir/XVar "b")))
                       "LICM dedup must not capture shadowed hoisted target 'a'"))
@@ -490,7 +465,7 @@
                       (list (ir/SLet "a" f32 (ir/XLoad f32 "p" (ir/IConst 0)))
                             (ir/SLet "a" f32 (ir/XIn 0))
                             (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XLoad f32 "p" (ir/IConst 0)))))))
-           (k-cap2 (ir/make-kernel "k_cap2" 16 1 1 (list 48000) 4 4 4 nil 100000 (list rp) (list st-cap2)))
+           (k-cap2 (fx/frame16-kernel "k_cap2" 1 1 nil 100000 (list rp) (list st-cap2)))
            (sp-cap2 (opt/step-split-licm k-cap2 st-cap2))
            (_c2 (fx/need (not (equal (nth 1 (cdr sp-cap2))
                                   (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XVar "a")))))
@@ -500,7 +475,7 @@
                            (ir/SLet "zn" (ir/TF64) (ir/XF64 (bits->f64 9223372036854775808)))
                            (ir/SOut 0 (ir/XCvt (ir/CvtF64F32) (ir/TF64) f32 (ir/XVar "zp")))
                            (ir/SOut 1 (ir/XCvt (ir/CvtF64F32) (ir/TF64) f32 (ir/XVar "zn"))))))
-           (k-z64 (ir/make-kernel "k_z64" 16 0 2 (list 48000) 4 4 4 nil 100000 nil (list st-z64)))
+           (k-z64 (fx/frame16-kernel "k_z64" 0 2 nil 100000 nil (list st-z64)))
            (sp-z64 (opt/step-split-licm k-z64 st-z64))
            (_c3 (fx/need (and (fx>= (len (car sp-z64)) 2)
                            (match (nth 0 (cdr sp-z64))
@@ -512,7 +487,7 @@
                            (ir/SLet "ib" i32 (ir/XInt i32 7))
                            (ir/SLet "" f32 (ir/XIn 0))
                            (ir/SOut 0 (ir/XVar "")))))
-           (k-emp (ir/make-kernel "k_emp" 16 1 1 (list 48000) 4 4 4 nil 100000 nil (list st-emp)))
+           (k-emp (fx/frame16-kernel "k_emp" 1 1 nil 100000 nil (list st-emp)))
            (sp-emp (opt/step-split-licm k-emp st-emp))
            (_c4 (fx/need (equal (nth 1 (cdr sp-emp)) (ir/SOut 0 (ir/XVar "")))
                       "LICM subst-ren-stmts must NOT substitute empty-name local '' with 0"))
@@ -541,15 +516,13 @@
            (st-dn-bad (ir/SLet "bdv" v2 (ir/XSelect v2 (ir/XFCmp (ir/FEq) v2 vp0 vp0) vn0 (ir/XSplat v2 (ir/XF64 0.0)))))
            (st-v2 (ir/make-step "s0" (ir/SKFrame) 0 1
                     (list (ir/SFor "ii" 4 (list st-dn-ok st-dn-bad)) (ir/SOut 0 (ir/XF32 0)))))
-           (p-v2 (sc/program-build
-                   (ir/make-kernel "k_v2_rdi" 16 0 1 (list 48000) 4 4 4 t 100000 (list r-vb) (list st-v2))
-                   0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
+           (p-v2 (fx/single-step-program (fx/frame16-kernel "k_v2_rdi" 0 1 t 100000 (list r-vb) (list st-v2)) 0 nil nil nil))
            (ib-ii (map-put (map) "ii" (cons 0 3)))
            (rdi-ok (xfold/update-rdi-ixc p-v2 (map) (map) (map) ib-ii (map) nil st-dn-ok))
            (rdi-bad (xfold/update-rdi-ixc p-v2 (map) (map) (map) ib-ii (map) nil st-dn-bad))
            (_c6a (fx/need (fx= (len rdi-ok) 1) "true vector denan SLet must cache dynamic index in RDI"))
            (_c6b (fx/need (fx= (len rdi-bad) 0) "signed-zero vector near-denan SLet must NOT cache RDI via equal"))
-           (_c6c (match (ex/emit-x64-elf p-v2) ((res/Ok bs) (fx/need (fx> (len bs) 0) "p-v2 x64 elf")) ((res/Err m) (error m))))
+           (_c6c (fx/need-emitted-size (ex/emit-x64-elf p-v2) 0 "p-v2 x64 elf" ""))
            (sf0 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XIn 0) (ir/XF32 0))))
            (sf2 (ir/XFBin (ir/FAdd) f32 sf0 sf0))
            (sf4 (ir/XFBin (ir/FAdd) f32 sf2 sf2))
@@ -557,7 +530,7 @@
            (mk-w-prog (lambda ((s0-safe bool) (fused bool)) -> sc/Program
                         (let* ((b0 (list (ir/SOut 0 (if s0-safe sf0 (ir/XIn 0)))))
                                (b1 (list (ir/SOut 0 sf8)))
-                               (k (ir/make-kernel (if s0-safe "k_wsafe" "k_wunsf") 16 1 1 (list 48000) 4 4 4 fused 65536 nil
+                               (k (fx/frame16-kernel (if s0-safe "k_wsafe" "k_wunsf") 1 1 fused 65536 nil
                                     (list (ir/make-step "n0" (ir/SKFrame) 1 1 b0) (ir/make-step "n1" (ir/SKFrame) 1 1 b1)))))
                           (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)) (list (sc/WireOut 0 0)))
                             (list (sc/WireOut 1 0)) nil nil nil))))
@@ -569,23 +542,23 @@
                       "safe-in-ports-for-wires must propagate upstream safe32 WireOut 0 0"))
            (_c8 (fx/need (not (or (map-get (ecom/safe-in-ports-for-wires (ecom/precompute-step-safe-outs p-wu-u) (list (sc/WireOut 0 0))) 0) nil))
                       "safe-in-ports-for-wires must NOT mark unguarded WireOut 0 0 safe"))
-           (w-sf (match (ew/emit-wasm p-ws-u nil) ((res/Ok bs) bs) ((res/Err m) (error m))))
-           (w-un (match (ew/emit-wasm p-wu-u nil) ((res/Ok bs) bs) ((res/Err m) (error m))))
+           (w-sf (fx/emitted-bytes (ew/emit-wasm p-ws-u nil) ""))
+           (w-un (fx/emitted-bytes (ew/emit-wasm p-wu-u nil) ""))
            (_c9 (fx/need (fx< (len w-sf) (len w-un)) "upstream WireOut safety must shrink emitted Wasm32 code"))
-           (a-sf (match (ea/emit-a64-elf p-ws-f) ((res/Ok bs) bs) ((res/Err m) (error m))))
-           (a-un (match (ea/emit-a64-elf p-wu-f) ((res/Ok bs) bs) ((res/Err m) (error m))))
+           (a-sf (fx/emitted-bytes (ea/emit-a64-elf p-ws-f) ""))
+           (a-un (fx/emitted-bytes (ea/emit-a64-elf p-wu-f) ""))
            (_c10 (fx/need (fx< (len a-sf) (len a-un)) "upstream WireOut safety must shrink emitted AArch64 ELF"))
-           (x-sf (match (ex/emit-x64-elf p-ws-f) ((res/Ok bs) bs) ((res/Err m) (error m))))
-           (x-un (match (ex/emit-x64-elf p-wu-f) ((res/Ok bs) bs) ((res/Err m) (error m))))
+           (x-sf (fx/emitted-bytes (ex/emit-x64-elf p-ws-f) ""))
+           (x-un (fx/emitted-bytes (ex/emit-x64-elf p-wu-f) ""))
            (_c11 (fx/need (fx< (len x-sf) (len x-un)) "upstream WireOut safety must shrink emitted x86-64 ELF"))
            ;; 6. Audited AArch64 + x86-64 + Wasm32 emission on `tape_sat`, `wt_synth`, `W7_rnn_vad`, `W6_comp_lim`.
            (pwt (nsp3/wt-synth-program t))
            (pw7 (nvad/w7-rnn-vad-program 48000 t))
-           (_9 (match (ea/emit-a64-elf ptp) ((res/Ok bs) (fx/need (fx> (len bs) 100) "tape_sat a64")) ((res/Err m) (error m))))
-           (_10 (match (ea/emit-a64-elf pwt) ((res/Ok bs) (fx/need (fx> (len bs) 100) "wt_synth a64")) ((res/Err m) (error m))))
-           (_11 (match (ea/emit-a64-elf pw7) ((res/Ok bs) (fx/need (fx> (len bs) 100) "w7_rnn_vad a64")) ((res/Err m) (error m))))
-           (_12 (match (ex/emit-x64-elf pw6) ((res/Ok bs) (fx/need (fx> (len bs) 100) "w6 x64")) ((res/Err m) (error m))))
-           (_13 (match (ew/emit-wasm (kw2/w6-comp-lim nil) nil) ((res/Ok bs) (fx/need (fx> (len bs) 100) "w6 wasm")) ((res/Err m) (error m)))))
+           (_9 (fx/need-emitted-size (ea/emit-a64-elf ptp) 100 "tape_sat a64" ""))
+           (_10 (fx/need-emitted-size (ea/emit-a64-elf pwt) 100 "wt_synth a64" ""))
+           (_11 (fx/need-emitted-size (ea/emit-a64-elf pw7) 100 "w7_rnn_vad a64" ""))
+           (_12 (fx/need-emitted-size (ex/emit-x64-elf pw6) 100 "w6 x64" ""))
+           (_13 (fx/need-emitted-size (ew/emit-wasm (kw2/w6-comp-lim nil) nil) 100 "w6 wasm" "")))
       0))
 
   ;; Regression test for `collect-xf-steps` / `precompute-step-safe-outs` crossfading exclusion and multi-step banks:

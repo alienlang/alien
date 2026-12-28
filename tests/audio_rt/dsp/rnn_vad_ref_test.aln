@@ -12,7 +12,7 @@
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_rnn_vad :as nrv)
 (import audio_rt.nodes_rnn_vad_weights :as rvw)
-(import audio_rt_ref_helpers :only (lcg lcg-unit noise-list f64v start))
+(import audio_rt_ref_helpers :only (lcg lcg-unit noise-list f64v start out-chan))
 (import audio_rt_test_helpers :only (first-fail fabs))
 
 ;; ---- Numbers ----
@@ -54,6 +54,11 @@
 (def- speech ((p Net) (h f64-vec) (o i64) (acc f64)) -> f64 (if (fx>= o 24) (logistic acc) (speech p h (fx+ o 1) (f64+ acc (f64* (f64-vec-ref h o) (f64-vec-ref (net-wo p) o))))))
 (def- zeros24 () -> f64-vec (f64-vec-make 24 0.0))
 
+;; Advance the scalar network with the same dense and recurrent steps in both test groups.
+(def- net-step ((p Net) (x f64-vec) (h f64-vec)) -> f64-vec
+  (let ((u (dense p x 0 (f64-vec-make 24 0.0))))
+    (advance p u h (scaled p u h 0 (f64-vec-make 24 0.0)) 0 (f64-vec-make 24 0.0))))
+
 ;; Runs the block program on random blocks. A block's result appears during the next one. Every seventh block is flagged as silent. want is
 ;; the result that the previous block should have, and wide counts results away from 0 and 1, where errors would hide.
 (def- net-run ((prog sc/Program) (p Net) (st sc/SchedState) (k i64) (s i64) (h f64-vec) (want f64) (wide i64)) -> bool
@@ -62,7 +67,7 @@
            (o (sc/sched-process prog (cdr (sc/sched-param-set prog st 0 (if silent 1.0 0.0))) (list (car pr)) 42)) (got (car (car (sc/schedout-outs o)))))
       (and (f64< (fabs (f64- got want)) 0.0006)
         (if silent (net-run prog p (sc/schedout-state o) (fx+ k 1) (cdr pr) (zeros24) 0.0 wide)
-          (let* ((x (f64v (car pr))) (u (dense p x 0 (f64-vec-make 24 0.0))) (h1 (advance p u h (scaled p u h 0 (f64-vec-make 24 0.0)) 0 (f64-vec-make 24 0.0))) (v (speech p h1 0 (rvw/output-dense-bias-f64))))
+          (let* ((h1 (net-step p (f64v (car pr)) h)) (v (speech p h1 0 (rvw/output-dense-bias-f64))))
             (net-run prog p (sc/schedout-state o) (fx+ k 1) (cdr pr) h1 v (if (and (f64> v 0.02) (f64< v 0.98)) (fx+ wide 1) wide))))))))
 ;; Group 1, with and without fused multiply-add.
 (def- t-net ((fused bool)) -> bool
@@ -107,14 +112,14 @@
 ;; Runs the detector. hist holds the last eight cepstra, newest first, h the reference state of the network. n counts frames with speech.
 (def- trace-run ((prog sc/Program) (p Net) (st sc/SchedState) (k i64) (hist (list f64-vec)) (h f64-vec) (n i64)) -> bool
   (if (fx>= k 42) (fx>= n 26)
-    (let* ((o (sc/sched-process prog st (list (tone k 0 (fx+ 5 (fx* k 977)) nil)) 240)) (tr (f64v (car (sc/schedout-outs o)))))
+    (let* ((o (sc/sched-process prog st (list (tone k 0 (fx+ 5 (fx* k 977)) nil)) 240)) (tr (out-chan o 0)))
       (cond
         ((fx= k 0) (trace-run prog p (sc/schedout-state o) 1 hist h n))
         ((f64= (f64-vec-ref tr 62) 1.0)
          (and (f64= (f64-vec-ref tr 63) 0.0) (trace-run prog p (sc/schedout-state o) (fx+ k 1) hist (zeros24) n)))
         (t
-         (let* ((all (cons (cepstrum tr 0 (f64-vec-make 22 0.0)) (first8 hist 7))) (x (features tr 0 (f64-vec-make 42 0.0)))
-                (u (dense p x 0 (f64-vec-make 24 0.0))) (h1 (advance p u h (scaled p u h 0 (f64-vec-make 24 0.0)) 0 (f64-vec-make 24 0.0))))
+         (let* ((all (cons (cepstrum tr 0 (f64-vec-make 22 0.0)) (first8 hist 7)))
+                (h1 (net-step p (features tr 0 (f64-vec-make 42 0.0)) h)))
            (and (delays-ok tr (car hist) (car (cdr hist)) 0) (near (feat tr 41) (spread all 0 all 0.0))
                 (f64< (fabs (f64- (f64-vec-ref tr 63) (speech p h1 0 (rvw/output-dense-bias-f64)))) 0.0006)
                 (trace-run prog p (sc/schedout-state o) (fx+ k 1) all h1 (fx+ n 1)))))))))

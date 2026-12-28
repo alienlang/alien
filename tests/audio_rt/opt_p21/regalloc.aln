@@ -1,9 +1,7 @@
 ;;; P2-1 register allocation analysis and ownership regressions.
 
 (module opt_p21.regalloc
-  (import result :as res)
   (import audio_rt.ir :as ir)
-  (import audio_rt.sched :as sc)
   (import audio_rt.regalloc_common :as rc)
   (import audio_rt.a64_regalloc :as ra)
   (import audio_rt.x64_regalloc :as xra)
@@ -13,16 +11,18 @@
   (import opt_p21.fixtures :as fx)
   (export test-a64-linear-passes test-x64-linear-passes test-x64-gowners-soundness)
 
-  ;; Build depth-`d` nested `select(FEq(e, e), e, 0.0f)` DAG (`E_{k+1} = select(FEq(E_k, E_k), E_k, 0.0f)`).
-  (def- mk-select-dag ((d i64) (e ir/Expr)) -> ir/Expr
-    (if (fx<= d 0) e
-      (let ((f32 (ir/TF32)))
-        (mk-select-dag (fx- d 1) (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 e e) e (ir/XF32 0))))))
+  ;; Build ordered statements for indices 0 through n - 1.
+  (def- indexed-stmts ((n i64) (make-stmt (fn (i64) ir/Stmt))) -> (list ir/Stmt)
+    (indexed-stmts-loop 0 n make-stmt nil))
 
-  ;; Build `n` distinct live finite `SLet` locals (`1.0f + i * 2^-23`, so LICM never deduplicates them).
-  (def- mk-fin-sifs ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  ;; Evaluate every constructor in index order so each statement is fresh.
+  (def- indexed-stmts-loop ((i i64) (n i64) (make-stmt (fn (i64) ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
     (if (fx>= i n) (reverse acc)
-      (mk-fin-sifs (fx+ i 1) n (cons (ir/SLet (cat "fv" (str i)) (ir/TF32) (ir/XF32 (fx+ 1065353216 i))) acc))))
+      (indexed-stmts-loop (fx+ i 1) n make-stmt (cons (funcall make-stmt i) acc))))
+
+  ;; A finite local whose unique f32 value keeps LICM from deduplicating it.
+  (def- finite-let ((i i64)) -> ir/Stmt
+    (ir/SLet (cat "fv" (str i)) (ir/TF32) (ir/XF32 (fx+ 1065353216 i))))
 
   ;; Chain sum `fv0 + fv1 + ... + fv(n-1)` so all `n` distinct finite locals stay genuinely live across joins.
   (def- mk-sum-fvs ((i i64) (n i64) (acc ir/Expr)) -> ir/Expr
@@ -33,11 +33,9 @@
   (def- mk-clamp-ix ((d i64) (ix ir/IExpr)) -> ir/IExpr
     (if (fx<= d 0) ix (mk-clamp-ix (fx- d 1) (ir/IClamp 0 15 ix))))
 
-  ;; Build `n` distinct `XGuard(XIn 0, 0.0f)` non-NaN `SLet`s (`nn0..nn{n-1}`) exercising O(1) map-backed `nn-vars`.
-  (def- mk-nn-slets ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= i n) (reverse acc)
-      (mk-nn-slets (fx+ i 1) n
-        (cons (ir/SLet (cat "nn" (str i)) (ir/TF32) (ir/XGuard (ir/TF32) (ir/XIn 0) (ir/XF32 0))) acc))))
+  ;; A guarded input local tracked by the non-NaN facts.
+  (def- guarded-let ((i i64)) -> ir/Stmt
+    (ir/SLet (cat "nn" (str i)) (ir/TF32) (ir/XGuard (ir/TF32) (ir/XIn 0) (ir/XF32 0))))
 
   ;; Chain sum `FCanon(pfx0) + ... + FCanon(pfx(n-1))` to verify `nn-vars` fact preservation via matched-AST ELF size.
   (def- mk-sum-fcanon-pfx ((pfx str) (i i64) (n i64) (acc ir/Expr)) -> ir/Expr
@@ -45,15 +43,13 @@
       (mk-sum-fcanon-pfx pfx (fx+ i 1) n
         (ir/XFBin (ir/FAdd) (ir/TF32) acc (ir/XFUn (ir/FCanon) (ir/TF32) (ir/XVar (cat pfx (str i))))))))
 
-  ;; Build `n` distinct non-finite locals (`XIn 0 + i * 2^-23`) and `SSet`s for nested-`SIf` join complexity regression.
-  (def- mk-other-slets ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= i n) (reverse acc)
-      (mk-other-slets (fx+ i 1) n
-        (cons (ir/SLet (cat "ov" (str i)) (ir/TF32) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XF32 (fx+ 1065353216 i)))) acc))))
+  ;; A local whose sum with an unguarded input has no non-NaN fact.
+  (def- unproven-let ((i i64)) -> ir/Stmt
+    (ir/SLet (cat "ov" (str i)) (ir/TF32) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XF32 (fx+ 1065353216 i)))))
 
-  (def- mk-other-ssets ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= i n) (reverse acc)
-      (mk-other-ssets (fx+ i 1) n (cons (ir/SSet (cat "ov" (str i)) (ir/XIn 0)) acc))))
+  ;; Write an unguarded input into an unproven local.
+  (def- unproven-set ((i i64)) -> ir/Stmt
+    (ir/SSet (cat "ov" (str i)) (ir/XIn 0)))
 
   ;; Wrap `inner` in `d` nested `SIf` blocks (exercises O(N log N) `SLetUndo` + small-to-large `killed` joins).
   (def- mk-nested-sifs ((d i64) (inner (list ir/Stmt))) -> (list ir/Stmt)
@@ -68,10 +64,9 @@
         (list (ir/SLoopExit (cat "le" (str d)) 1
                 (ir/XFCmp (ir/FEq) (ir/TF32) (ir/XIn 0) (ir/XF32 0)) inner)))))
 
-  (def- mk-empty-sifs ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= i n) (reverse acc)
-      (mk-empty-sifs (fx+ i 1) n
-        (cons (ir/SIf (ir/XFCmp (ir/FEq) (ir/TF32) (ir/XIn 0) (ir/XF32 0)) nil nil) acc))))
+  ;; A branch with empty arms for join analysis.
+  (def- empty-branch ((_i i64)) -> ir/Stmt
+    (ir/SIf (ir/XFCmp (ir/FEq) (ir/TF32) (ir/XIn 0) (ir/XF32 0)) nil nil))
 
   ;; Verify AArch64 linear-pass correctness & non-tautological peak-reg counts: `rc/precompute-block-info` matches
   ;; independent hand-computed peak counts + `ra/compute-last-use` on shadowed nested `SIf`/`SFor`, and depth-8
@@ -98,43 +93,39 @@
                           (fx= (rc/BlockInfo-pk-v b2) 1) (fx= (rc/BlockInfo-pk-g b2) 0)
                           (fx= (rc/BlockInfo-pk-v b3) 1) (fx= (rc/BlockInfo-pk-g b3) 0))
                      "precompute-block-info must match exact hand-computed peak regs for root/SFor/SIf blocks"))
-           (dag-e (mk-select-dag 8 (ir/XIn 0)))
+           (dag-e (fx/denan-dag 8 (ir/TF32) (ir/XIn 0)))
            (clamp-f (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (mk-clamp-ix 60 (ir/IConst 1)))))
            (fvs-sum (mk-sum-fvs 0 40 (ir/XFBin (ir/FAdd) f32 dag-e clamp-f)))
            (st-lin (ir/make-step "n0" (ir/SKFrame) 1 1
-                     (append (mk-fin-sifs 0 40 nil)
-                             (append (mk-nn-slets 0 40 nil)
-                                     (append (mk-other-slets 0 40 nil)
-                                             (append (mk-other-ssets 0 40 nil)
-                                                     (append (mk-nested-sifs 40 (mk-other-ssets 0 40 nil))
-                                                             (append (mk-nested-loop-exits 10 (mk-other-ssets 0 40 nil))
-                                                                     (append (mk-empty-sifs 0 40 nil)
+                     (append (indexed-stmts 40 finite-let)
+                             (append (indexed-stmts 40 guarded-let)
+                                     (append (indexed-stmts 40 unproven-let)
+                                             (append (indexed-stmts 40 unproven-set)
+                                                     (append (mk-nested-sifs 40 (indexed-stmts 40 unproven-set))
+                                                             (append (mk-nested-loop-exits 10 (indexed-stmts 40 unproven-set))
+                                                                     (append (indexed-stmts 40 empty-branch)
                                                                              (list (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 fvs-sum (ir/XVar "ov39")))))))))))))
-           (k-lin (ir/make-kernel "k_a64_lin" 16 1 1 (list 48000) 4 4 4 t 1000000 nil (list st-lin)))
-           (p-lin (sc/program-build k-lin 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-           (_3 (match (ea/emit-a64-elf p-lin) ((res/Ok bs) (fx/need (fx> (len bs) 0) "a64 linear pass emit")) ((res/Err m) (error m))))
+           (p-lin (fx/mono-program (fx/frame16-kernel "k_a64_lin" 1 1 t 1000000 nil (list st-lin)) 0))
+           (_3 (fx/need-emitted-size (ea/emit-a64-elf p-lin) 0 "a64 linear pass emit" ""))
            ;; Verify non-NaN facts on `nn0..nn39` survive 40 unrelated `SSet`s via IDENTICAL-statement-count matched ASTs
            ;; differing solely in `FCanon(nn0..39)` (elided) vs `FCanon(ov0..39)` (40 canonicalization sequences emitted).
-           (nn-base (append (mk-nn-slets 0 40 nil) (append (mk-other-slets 0 40 nil) (mk-other-ssets 0 40 nil))))
+           (nn-base (append (indexed-stmts 40 guarded-let) (append (indexed-stmts 40 unproven-let) (indexed-stmts 40 unproven-set))))
            (st-nn-elide (ir/make-step "n0" (ir/SKFrame) 1 1
                           (append nn-base (list (ir/SOut 0 (mk-sum-fcanon-pfx "nn" 0 40 (ir/XVar "ov39")))))))
            (st-nn-keep (ir/make-step "n0" (ir/SKFrame) 1 1
                          (append nn-base (list (ir/SOut 0 (mk-sum-fcanon-pfx "ov" 0 40 (ir/XVar "nn39")))))))
-           (p-elide (sc/program-build (ir/make-kernel "k_nn_e" 16 1 1 (list 48000) 4 4 4 t 1000000 nil (list st-nn-elide))
-                                      0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-           (p-keep (sc/program-build (ir/make-kernel "k_nn_k" 16 1 1 (list 48000) 4 4 4 t 1000000 nil (list st-nn-keep))
-                                     0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-           (sz-elide (match (ea/emit-a64-elf p-elide) ((res/Ok bs) (len bs)) ((res/Err m) (error m))))
-           (sz-keep (match (ea/emit-a64-elf p-keep) ((res/Ok bs) (len bs)) ((res/Err m) (error m))))
+           (p-elide (fx/mono-program (fx/frame16-kernel "k_nn_e" 1 1 t 1000000 nil (list st-nn-elide)) 0))
+           (p-keep (fx/mono-program (fx/frame16-kernel "k_nn_k" 1 1 t 1000000 nil (list st-nn-keep)) 0))
+           (sz-elide (len (fx/emitted-bytes (ea/emit-a64-elf p-elide) "")))
+           (sz-keep (len (fx/emitted-bytes (ea/emit-a64-elf p-keep) "")))
            (_4 (fx/need (fx<= (fx+ sz-elide 320) sz-keep)
                      (cat "nn-vars must survive 40 unrelated SSet writes and elide 40 FCanons: elide="
                           (str sz-elide) " keep=" (str sz-keep)))))
       0))
 
-  ;; Build `n` distinct tracked `TI32` `SLet`s (`iv0..iv{n-1} = i`) exercising x86-64 `ldelta` + `gowners`.
-  (def- mk-i32-slets ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= i n) (reverse acc)
-      (mk-i32-slets (fx+ i 1) n (cons (ir/SLet (cat "iv" (str i)) (ir/TI32) (ir/XInt (ir/TI32) i)) acc))))
+  ;; A distinct integer local for ldelta and register ownership tracking.
+  (def- i32-let ((i i64)) -> ir/Stmt
+    (ir/SLet (cat "iv" (str i)) (ir/TI32) (ir/XInt (ir/TI32) i)))
 
   ;; Wrap `inner` in `d` nested `SIf` blocks each introducing a fresh XMM-mask candidate `m<d>` (`O(N log^2 N)`).
   (def- mk-nested-mask-sifs ((d i64) (inner (list ir/Stmt))) -> (list ir/Stmt)
@@ -145,15 +136,12 @@
         (mk-nested-mask-sifs (fx- d 1)
           (list (ir/SIf (ir/XFCmp (ir/FEq) f32 (ir/XIn 0) (ir/XF32 0)) arm nil))))))
 
-  ;; Build `n` sequential pressured `SFor` loops exercising O(1) 5-GPR `gowners` eviction under 40 outer `TI32` locals.
-  (def- mk-pressured-loops ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= i n) (reverse acc)
-      (mk-pressured-loops (fx+ i 1) n
-        (cons (ir/SFor (cat "pl" (str i)) 2
-                (list (ir/SLet (cat "t" (str i)) (ir/TI32)
-                        (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XIdx (ir/IVar (cat "pl" (str i)))) (ir/XVar "iv0")))
-                      (ir/SSet "iv1" (ir/XVar (cat "t" (str i))))))
-              acc))))
+  ;; A two-iteration loop that adds local integer pressure.
+  (def- pressured-loop ((i i64)) -> ir/Stmt
+    (ir/SFor (cat "pl" (str i)) 2
+      (list (ir/SLet (cat "t" (str i)) (ir/TI32)
+              (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XIdx (ir/IVar (cat "pl" (str i)))) (ir/XVar "iv0")))
+            (ir/SSet "iv1" (ir/XVar (cat "t" (str i)))))))
 
   ;; Verify x86-64 single-pass `precompute-xmm-masks` parity against `find-xmm-mask-vars` across nested/shadowed `SIf`s,
   ;; plus O(N log^2 N) nested `SIf` joins + nested XMM-mask candidates + O(1) `gowners` GPR eviction under 40 outer locals.
@@ -180,16 +168,15 @@
            ;; Stress x86-64 emitter with 40 outer tracked `TI32` `SLet`s + 40 unrelated `SSet`s inside 40 nested XMM-mask `SIf`s
            ;; + 15 pressured sequential loops, compiling cleanly through full `x64_audit`.
            (st-x64 (ir/make-step "n0" (ir/SKFrame) 1 1
-                     (append (mk-i32-slets 0 40 nil)
-                             (append (mk-other-slets 0 40 nil)
-                                     (append (mk-nested-mask-sifs 40 (mk-other-ssets 0 40 nil))
-                                             (append (mk-pressured-loops 0 15 nil)
+                     (append (indexed-stmts 40 i32-let)
+                             (append (indexed-stmts 40 unproven-let)
+                                     (append (mk-nested-mask-sifs 40 (indexed-stmts 40 unproven-set))
+                                             (append (indexed-stmts 15 pressured-loop)
                                                      (list (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "ov39")
                                                                         (ir/XCvt (ir/CvtS) (ir/TI32) f32
                                                                           (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "iv1") (ir/XVar "iv39"))))))))))))
-           (k-x64 (ir/make-kernel "k_x64_lin" 16 1 1 (list 48000) 4 4 4 t 1000000 nil (list st-x64)))
-           (p-x64 (sc/program-build k-x64 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-           (_4 (match (ex/emit-x64-elf p-x64) ((res/Ok bs) (fx/need (fx> (len bs) 0) "x64 linear pass emit")) ((res/Err m) (error m)))))
+           (p-x64 (fx/mono-program (fx/frame16-kernel "k_x64_lin" 1 1 t 1000000 nil (list st-x64)) 0))
+           (_4 (fx/need-emitted-size (ex/emit-x64-elf p-x64) 0 "x64 linear pass emit" "")))
       0))
 
   ;; Verify `gowners` GPR ownership tracking across fresh alloc, copy-alias (`src-alias`), dest-coalesce (`coal-dnm`),
@@ -262,9 +249,7 @@
            (_9 (fx/need (fx= (len (xra/gowners-bind (xra/gowners-bind (map) "c" sls8) "d" sls12)) 0)
                      "gowners-bind must ignore spill slots even with indices 8..12"))
            ;; 8. Eviction fast path preserves production x86-64 code size (catches suppressed evictions).
-           (vad-bs (match (ex/emit-x64-elf (nvad/w7-rnn-vad-program 16000 t))
-                     ((res/Ok bs) bs)
-                     ((res/Err m) (error m))))
+           (vad-bs (fx/emitted-bytes (ex/emit-x64-elf (nvad/w7-rnn-vad-program 16000 t)) ""))
            (_10 (fx/need (fx<= (len vad-bs) 86888)
                       "w7-rnn-vad x86-64 ELF size must not regress from suppressed GPR evictions")))
       0)))

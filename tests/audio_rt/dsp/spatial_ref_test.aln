@@ -18,7 +18,7 @@
 (import audio_rt.hrtf_synth :as hs)
 (import audio_rt.nodes_spatial :as nsp)
 (import audio_rt.nodes_studio :as nst)
-(import audio_rt_ref_helpers :only (lcg noise-list f64v region start run-block out-chan near-abs memory-safe))
+(import audio_rt_ref_helpers :only (lcg noise-list f64v region start run-block out-chan near-abs memory-safe setp))
 (import audio_rt_test_helpers :only (first-fail rep-f))
 
 ;; ---- 1. Binaural filter ----
@@ -167,11 +167,14 @@
 ;; Band b at full gain and the other two at 0.1: nothing comes out before frame 32. A quiet click is below every threshold.
 (def- bands ((sr i64) (b i64)) -> bool
   (or (fx> b 2)
-    (let* ((p (nst/multiband-comp3-program sr t)) (st0 (start p sr)) (st1 (sets p st0 b 0)) (o (run-block p st1 (list (cons 0.0005 (rep-f 127 0.0 nil)) (cons 0.0005 (rep-f 127 0.0 nil))) 128)))
+    (let* ((p (nst/multiband-comp3-program sr t)) (click (cons 0.0005 (rep-f 127 0.0 nil)))
+           (o (run-block p (sets p (start p sr) b 0) (list click click) 128)))
       (and (fx= (sc/program-latency p) 32) (fx= (first-sound (out-chan o 0) 0) 32) (fx= (first-sound (out-chan o 1) 0) 32) (bands sr (fx+ b 1))))))
 ;; Ratio 1 everywhere, make-up gain 1 for band b, or for all with b = 3, and 0.1 for the others.
 (def- sets ((p sc/Program) (st sc/SchedState) (b i64) (i i64)) -> sc/SchedState
-  (if (fx> i 2) st (sets p (cdr (sc/sched-param-set p (cdr (sc/sched-param-set p st (fx+ (fx* 5 i) 1) 1.0)) (fx+ (fx* 5 i) 4) (if (or (fx= i b) (fx= b 3)) 1.0 0.1))) b (fx+ i 1))))
+  (if (fx> i 2) st
+    (let ((base (fx* 5 i)) (gain (if (or (fx= i b) (fx= b 3)) 1.0 0.1)))
+      (sets p (setp p st (list (cons (fx+ base 1) 1.0) (cons (fx+ base 4) gain))) b (fx+ i 1)))))
 
 ;; A steady 250 Hz tone sits half in the low band and half in the middle one. It keeps its level only when both are equally late.
 (def- tone ((i i64) (n i64)) -> (list f64) (if (fx= n 0) nil (cons (f64* 0.2 (mp/sin (f64* 0.032724923474893676 (f64 i)))) (tone (fx+ i 1) (fx- n 1)))))
