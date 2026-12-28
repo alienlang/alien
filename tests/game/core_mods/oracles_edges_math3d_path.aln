@@ -1,0 +1,104 @@
+;;; tests/game/core_mods/oracles_edges_math3d_path.aln -- Math3D shade/depth, RNG seeding, and BFS path oracles.
+
+(module core_mods.oracles_edges_math3d_path
+  (import game.core :as gcore)
+  (import game.draw :as gdraw)
+  (import game.soa :as gsoa)
+  (import game.grid_path :as gpath)
+  (import game.math3d :as gm3)
+  (export check-math3d-shade-depth check-seed-and-path-oracles)
+
+  ;; Count gray codes 0..255 (alpha carries the same code) that unit shade fails to return bit-identical.
+  (def- count-shade-lost ((v i64) (lost i64)) -> i64
+    (if (fx> v 255) lost
+      (let ((px (gm3/m3-pack-rgba v v v v)))
+        (count-shade-lost (fx+ v 1) (if (fx= (gm3/m3-shade-rgba px 1.0) px) lost (fx+ lost 1))))))
+
+  ;; Verify exact unit shade, shade clamping, and average-of-three triangle depth in the upright Z octahedron.
+  (def check-math3d-shade-depth () -> i64
+    (let* ((px (gm3/m3-pack-rgba 33 148 244 127))
+           (db (gm3/m3-emit-octahedron-z (gdraw/agdl-begin 360 640 0 1 1 0 1024)
+                                         0.0 0.0 40.0 3.0 0.0 0.0 px px 180.0 320.0 300.0 1.0 0.0))
+           (raw (gdraw/agdl-finish db)))
+      (cond
+        ((not (fx= (gm3/m3-shade-rgba px 1.0) px)) 950)
+        ((not (fx= (count-shade-lost 0 0) 0)) 951)
+        ((not (fx= (gm3/m3-shade-rgba px 0.0) 127)) 952)
+        ((not (fx= (gm3/m3-shade-rgba px -1.0) 127)) 953)
+        ((not (fx= (gm3/m3-shade-rgba px (f64/ 0.0 0.0)) 127)) 954)
+        ((not (fx= (gm3/m3-shade-rgba px 2.0) (gm3/m3-pack-rgba 66 255 255 127))) 955)
+        ;; k = 1 - 2^-53: ch*k lies just below ch for powers of two, so a second rounding step would restore ch.
+        ((not (fx= (gm3/m3-shade-rgba (gm3/m3-pack-rgba 1 2 128 127) (f64- 1.0 (f64/ 1.0 9007199254740992.0)))
+                   (gm3/m3-pack-rgba 0 1 127 127))) 959)
+        ((not (fx= (len raw) 296)) 956)
+        ((not (fx= (bytes-u16-at raw 42) (gm3/m3-depth-u16 41.0))) 957)
+        ((not (fx< (gm3/m3-depth-u16 40.998) (bytes-u16-at raw 42))) 958)
+        (t 0))))
+
+  ;; Count seeded coordinates i..n-1 that differ from drawing X then Y for each entity from one RNG stream.
+  (def- seed-pair-errors ((xs f64-vec) (ys f64-vec) (i i64) (n i64) (rng i64) (w f64) (h f64) (bad i64)) -> i64
+    (if (fx>= i n)
+      bad
+      (let* ((r1 (gcore/ag-rng-next rng))
+             (r2 (gcore/ag-rng-next r1)))
+        (seed-pair-errors xs ys (fx+ i 1) n r2 w h
+          (if (and (f64= (f64-vec-ref xs i) (f64* (gcore/ag-rng-f64 r1) w))
+                   (f64= (f64-vec-ref ys i) (f64* (gcore/ag-rng-f64 r2) h)))
+            bad
+            (fx+ bad 1))))))
+
+  ;; Reference reverse BFS on a 4x4 grid held as a wall bitmask: q lists cells 4 * y + x in visit order, and neighbors
+  ;; join in the order up, down, left, right. Returns the first visited neighbor of si, or -1.
+  (def- ref-visit ((v i64) (edge bool) (st (pair i64 (list i64)))) -> (pair i64 (list i64))
+    (if (or edge (not (fx= (fxand (fxshr (car st) (fxand v 15)) 1) 0)))
+      st
+      (cons (fxor (car st) (fxshl 1 v)) (append (cdr st) (list v)))))
+
+  ;; Visit the front of the queue in st = (walls-and-visited . queue) until a neighbor of si comes up.
+  (def- ref-bfs4 ((st (pair i64 (list i64))) (si i64)) -> i64
+    (if (null (cdr st))
+      -1
+      (let* ((c (car (cdr st)))
+             (x (fxand c 3)) (y (fxshr c 2))
+             (dx (fx- x (fxand si 3))) (dy (fx- y (fxshr si 2))))
+        (if (fx= (fx+ (fx* dx dx) (fx* dy dy)) 1)
+          c
+          (ref-bfs4 (->> (cons (car st) (cdr (cdr st)))
+                         (ref-visit (fx- c 4) (fx= y 0))
+                         (ref-visit (fx+ c 4) (fx= y 3))
+                         (ref-visit (fx- c 1) (fx= x 0))
+                         (ref-visit (fx+ c 1) (fx= x 3)))
+                    si)))))
+
+  ;; Expand wall bitmask m into a 16-byte grid; walls hold any non-zero byte.
+  (def- mask-grid ((v !u8-vec) (m i64) (i i64)) -> u8-vec
+    (if (fx>= i 16) v (mask-grid (u8-vec-set v i (if (fx= (fxand (fxshr m i) 1) 0) 0 (fx+ 1 (fx* i 16)))) m (fx+ i 1))))
+
+  ;; Every 4x4 wall layout from m up takes exactly the reference step between two endpoints that vary with the layout.
+  (def- bfs-matches-ref? ((m i64)) -> bool
+    (if (fx>= m 65536)
+      t
+      (let* ((si (fxand (fx* m 7) 15)) (ti (fxand (fxshr (fx* m 13) 3) 15))
+             (walls (fxor (fxand (fxshr m si) 1) (fxand (fxshr m ti) 1)))
+             (want (cond ((fx= walls 1) -1) ((fx= si ti) si) (t (ref-bfs4 (cons (fxor m (fxshl 1 ti)) (list ti)) si)))))
+        (mv-let (ok nx ny) (gpath/grid-bfs-next-step 4 4 (mask-grid (u8-vec-make 16 0) m 0)
+                                                     (fxand si 3) (fxshr si 2) (fxand ti 3) (fxshr ti 2))
+          (and (if (fx< want 0)
+                 (and (not ok) (fx= (fx+ (fx* ny 4) nx) si))
+                 (and ok (fx= (fx+ (fx* ny 4) nx) want)))
+               (bfs-matches-ref? (fx+ m 1)))))))
+
+  ;; Oracles for the shared seeding stream and the BFS tie-break, plus the widest, tallest, and one-column grids.
+  (def check-seed-and-path-oracles () -> i64
+    (let* ((p (gsoa/soa-seed-pair 257 0 640.0 360.0))
+           (line (u8-vec-make 4096 0)))
+      (mv-let (o1 x1 y1) (gpath/grid-bfs-next-step 4096 1 line 0 0 4095 0)
+        (mv-let (o2 x2 y2) (gpath/grid-bfs-next-step 1 4096 line 0 4095 0 0)
+          (cond
+            ((not (fx= (seed-pair-errors (at p 0) (at p 1) 0 257 0 640.0 360.0 0) 0)) 961)
+            ((not (bfs-matches-ref? 0)) 962)
+            ((not (and o1 (fx= x1 1) (fx= y1 0))) 963)
+            ((not (and o2 (fx= x2 0) (fx= y2 4094))) 964)
+            ((gpath/grid-bfs-reachable? 4096 1 (u8-vec-set (u8-vec-make 4096 0) 2048 7) 0 0 4095 0) 965)
+            (t 0))))))
+)

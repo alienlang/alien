@@ -1,0 +1,52 @@
+;;; tests/media/runner/hygiene_mods/checks.aln -- Media source size-cap walk and golden inventory checks.
+
+(module runner.hygiene_mods.checks
+  (export size-caps golden-inventory)
+  (import golden_set :as gs)
+  (import test_tree :as tt)
+  (import runner.support :only (lines-of dir-files with-ext))
+  (import runner.hygiene_mods.scanner_edges :only (longest-def-src))
+  (import runner.hygiene_mods.scanner_selftest :only (size-caps-scanner-selftest))
+
+  ;; The size caps of design Section 10.3 on every media source file: at most 2,000 lines per file, and at most 150
+  ;; lines per top-level definition of an .aln file (from its "(def" line to the next top-level form or docblock).
+  ;; Phase 0 lints lib/, src/, and tools/ only, so this check covers bench/media/, bench/verify/media/, and tests/media/
+  ;; at any depth, including every .aln module under tests/media/runner/.
+  (def size-caps () -> i64 (!io !fs-ro !exec !try)
+    (let* ((w (tt/walk "tests/media"))
+           (files (append (dir-files "bench/media" ".aln")
+                    (append (dir-files "bench/media/c" ".c")
+                      (append (dir-files "bench/media/c" ".h")
+                        (append (dir-files "bench/media/jpeg_simd" ".aln")
+                          (append (dir-files "bench/media/jpeg_scalar" ".aln")
+                            (append (dir-files "bench/verify/media" ".aln") (with-ext "tests/media" ".aln" (car w) nil))))))))
+           (bad (cat (size-caps-scanner-selftest) (cap-loop files ""))))
+      (cond ((not (null (cdr w))) (progn (tt/report "media size caps" (cdr w)) 1))
+            ((fx= (len bad) 0)
+             (progn (print (cat "[PASS] media size caps: " (str (length files)) " files within 2,000 lines, every definition within 150")) 0))
+            (t (progn (print (cat "[FAIL] media size caps: " bad)) 1)))))
+
+  ;; The first cap violation among the files, or "".
+  (def- cap-loop ((fs (list str)) (acc str)) -> str (!fs-ro)
+    (if (or (null fs) (fx> (len acc) 0))
+      acc
+      (let* ((raw (read-file (car fs)))
+             (ls (lines-of raw))
+             (long (if (string-eq-at (car fs) (fx- (len (car fs)) 4) ".aln") (longest-def-src raw) "")))
+        (cap-loop (cdr fs) (cond ((fx> (length ls) 2000) (cat (car fs) " has " (str (length ls)) " lines")) ((fx> (len long) 0) (cat (car fs) ": " long)) (t ""))))))
+
+  ;; The golden inventory (Section 9.5): every file under tests/data/media is a manifest row's file in its folder or one of
+  ;; the set's own files, none is missing, and the whole set is at most 1 MiB.
+  (def golden-inventory () -> i64 (!io !fs-ro !try)
+    (let ((g (gs/golden-set "tests/data/media")))
+      (if (null (cdr g))
+        (let ((bytes (total-bytes (car g) 0)))
+          (if (fx> bytes 1048576)
+            (progn (print (cat "[FAIL] golden inventory: " (str bytes) " bytes, over the 1 MiB budget")) 1)
+            (progn (print (cat "[PASS] golden inventory: " (str (length (car g))) " files, " (str bytes) " bytes (budget 1 MiB), none unlisted")) 0)))
+        (progn (tt/report "golden inventory" (cdr g)) 1))))
+
+  ;; The total size of the files.
+  (def- total-bytes ((fs (list str)) (n i64)) -> i64 (!fs-ro)
+    (if (null fs) n (total-bytes (cdr fs) (if (fx= (len (car fs)) 0) n (fx+ n (len (read-file (cat "tests/data/media/" (car fs)))))))))
+)
