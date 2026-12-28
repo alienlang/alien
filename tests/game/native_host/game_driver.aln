@@ -1,17 +1,19 @@
-;;; tests/game/native_host/game_driver.aln -- Plays the three shipped 3D games through ag_native_bridge.c.
+;;; tests/game/native_host/game_driver.aln -- Plays the three shipped 3D games through the iOS thread bridge.
 ;;;
-;;; The game side is the real serve loop of examples/games/hyperion_3d/hyperion_3d_native.aln on its own
-;;; thread. Every return code and rendered byte goes into the digest. The last line is
+;;; Both sides of the queue are the shipped object of examples/games/hyperion_3d/hyperion_3d_native.aln. The
+;;; digest was recorded from the C bridge that this object replaced. Every return code and rendered byte goes into the digest. The last line is
 ;;; `GAME_OK frames=<n> records=<n> digest=<d>`. Usage: game_driver [--dump]
 
 (import nh_trace :as nt)
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c frame-ok "ag_jni_frame_ok" ((out c-ptr) (cap i64) (n i64)) -> i64)
-(extern-c b-init "ag_bridge_init" ((seed i32) (vw i32) (vh i32)) -> i32)
-(extern-c b-step "ag_bridge_step" ((p c-ptr) (n i32) (dt i32)) -> i32)
-(extern-c b-ovr "ag_bridge_step_ovr" ((p c-ptr) (n i32) (o c-ptr) (m i32) (dt i32)) -> i32)
-(extern-c b-render "ag_bridge_render" ((p c-ptr) (n i32)) -> i32)
+(extern-c b-open "ag_bridge_open" ((mu-size i32) (cv-size i32)) -> c-ptr)
+(extern-c b-close "ag_bridge_close" ((q c-ptr)) -> i32)
+(extern-c b-init "ag_bridge_init" ((q c-ptr) (seed i32) (vw i32) (vh i32)) -> i32)
+(extern-c b-step "ag_bridge_step" ((q c-ptr) (p c-ptr) (n i32) (dt i32)) -> i32)
+(extern-c b-ovr "ag_bridge_step_ovr" ((q c-ptr) (p c-ptr) (n i32) (o c-ptr) (m i32) (dt i32)) -> i32)
+(extern-c b-render "ag_bridge_render" ((q c-ptr) (p c-ptr) (n i32)) -> i32)
 
 ;; Input frame at 4096, override frame at 8192.
 (def- in-p () -> int !ffi (ffi-ptr-add (nt/nh-ctx) 4096))
@@ -29,28 +31,28 @@
 
 ;; Play n frames, with an override frame on every fourth step and a render on every tenth. Returns the
 ;; number of rendered frames, or -1 when a render is not one complete display list.
-(def- play ((out int) (i i64) (n i64) (seed i64) (shown i64)) -> i64 (!io !ffi)
+(def- play ((q int) (out int) (i i64) (n i64) (seed i64) (shown i64)) -> i64 (!io !ffi)
   (if (fx= i n) shown
     (let ((_ (put-input! seed)))
-      (nt/nh-rec "step" (list (if (fx= (fxand i 3) 0) (b-ovr (in-p) 64 (ovr-p) 528 16667) (b-step (in-p) 64 16667))))
+      (nt/nh-rec "step" (list (if (fx= (fxand i 3) 0) (b-ovr q (in-p) 64 (ovr-p) 528 16667) (b-step q (in-p) 64 16667))))
       (if (fx= (fxmod i 10) 0)
-        (let ((rc (b-render out 524288)))
+        (let ((rc (b-render q out 524288)))
           (nt/nh-rec "frame" (list rc (nt/nh-sum out rc)))
-          (if (fx= (frame-ok out 524288 rc) 1) (play out (fx+ i 1) n (nt/nh-rnd seed) (fx+ shown 1)) -1))
-        (play out (fx+ i 1) n (nt/nh-rnd seed) shown)))))
+          (if (fx= (frame-ok out 524288 rc) 1) (play q out (fx+ i 1) n (nt/nh-rnd seed) (fx+ shown 1)) -1))
+        (play q out (fx+ i 1) n (nt/nh-rnd seed) shown)))))
 
 ;; Play each game from its own seed: the serve loop picks the game from seed modulo three.
-(def- games ((out int) (g i64) (shown i64)) -> i64 (!io !ffi)
+(def- games ((q int) (out int) (g i64) (shown i64)) -> i64 (!io !ffi)
   (if (fx= g 3) shown
-    (let ((_ (nt/nh-rec "init" (list (b-init (fx+ 300 g) 360 640)))) (n (play out 0 240 (fx+ 17 g) 0)))
-      (nt/nh-rec "short" (list (b-render out 16)))
-      (if (fx< n 0) -1 (games out (fx+ g 1) (fx+ shown n))))))
+    (let ((_ (nt/nh-rec "init" (list (b-init q (fx+ 300 g) 360 640)))) (n (play q out 0 240 (fx+ 17 g) 0)))
+      (nt/nh-rec "short" (list (b-render q out 16)))
+      (if (fx< n 0) -1 (games q out (fx+ g 1) (fx+ shown n))))))
 
-;; Play all games, then print the digest.
+;; Play all games on one queue, then print the digest. 128 bytes hold a mutex or a condition of any host.
 (def main () -> i64 (!io !ffi)
   (progn
     (nt/nh-open (not (null (member "--dump" (sys-argv)))))
     (nt/nh-w32! (ovr-p) 0 1448036161) (nt/nh-w32! (ovr-p) 4 1)
-    (let* ((out (c-calloc 1 524288)) (n (games out 0 0)))
-      (if (fx= n 72) (progn (print (cat "GAME_OK frames=" (str n) " " (nt/nh-digest))) 0)
+    (let* ((out (c-calloc 1 524288)) (q (b-open 128 128)) (n (if (= q 0) -2 (games q out 0 0))))
+      (if (and (fx= n 72) (fx= (b-close q) 0)) (progn (print (cat "GAME_OK frames=" (str n) " " (nt/nh-digest))) 0)
         (progn (print (cat "MISMATCH frame " (str n))) 1)))))

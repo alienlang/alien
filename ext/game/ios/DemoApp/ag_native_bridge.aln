@@ -1,0 +1,239 @@
+;;; POSIX request queue for the native AlienGames demo. A caller owns its input
+;;; and output buffers until the game thread publishes a reply.
+
+(module ag_native_bridge
+  (export allocate release thread-slot close wait-request reply stopped command-word input write-output init-game step step-override render)
+
+  (import game.core :as gcore)
+  (import game.ffi_native :as gnat)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c mutex-init "pthread_mutex_init" ((p c-ptr) (attr c-ptr)) -> i32)
+  (extern-c mutex-destroy "pthread_mutex_destroy" ((p c-ptr)) -> i32)
+  (extern-c mutex-lock "pthread_mutex_lock" ((p c-ptr)) -> i32)
+  (extern-c mutex-unlock "pthread_mutex_unlock" ((p c-ptr)) -> i32)
+  (extern-c cond-init "pthread_cond_init" ((p c-ptr) (attr c-ptr)) -> i32)
+  (extern-c cond-destroy "pthread_cond_destroy" ((p c-ptr)) -> i32)
+  (extern-c cond-wait "pthread_cond_wait" ((p c-ptr) (mu c-ptr)) -> i32)
+  (extern-c cond-signal "pthread_cond_signal" ((p c-ptr)) -> i32)
+  (extern-c thread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+
+  ;; Queue layout on LP64: two mutex pointers (0,8), two condition pointers
+  ;; (16,24), pthread_t (32), state/rc (40,44), command words (48..60),
+  ;; borrowed AGIN/AGOV/AGDL pointers (64,72,80) and their sizes (88,92,96),
+  ;; the stop flag (100) and the number of calls inside submit (104).
+  ;; State 0 is idle, 1 is a request, 2 is a reply and 4 is a worker that has
+  ;; exited. Shutdown has its own flag, so a reply can never overwrite it. Only
+  ;; the caller holding the first mutex submits a request or sets the flag.
+  ;; Every function reads the pointers and the pthread_t that it needs before it
+  ;; takes a mutex: a 64-bit value with high tag bits needs a heap allocation,
+  ;; and an allocation can fail.
+
+  ;; Initialize an opaque POSIX object in separately allocated, aligned storage.
+  (def- make-sync ((n i64) (mutex bool)) -> int !ffi
+    (let ((p (c-calloc 1 n)))
+      (cond
+        ((ffi-ptr-null? p) 0)
+        ((fx= (if mutex (mutex-init p 0) (cond-init p 0)) 0) p)
+        (t (c-free p) 0))))
+
+  ;; Build the queue with the platform's actual mutex and condition sizes.
+  ;; A partially initialized queue retains the non-null objects for cleanup.
+  (def- init-sync ((ctx int) (off i64) (mu-size i64) (cv-size i64)) -> bool !ffi
+    (if (fx= off 32)
+      t
+      (let* ((mutex (fx< off 16))
+             (p (make-sync (if mutex mu-size cv-size) mutex)))
+        (if (ffi-ptr-null? p)
+          nil
+          (progn
+            (ffi-write-ptr ctx off p)
+            (init-sync ctx (fx+ off 8) mu-size cv-size))))))
+
+  ;; Destroy initialized POSIX objects in reverse order, then release the queue.
+  (def- drop-sync ((ctx int) (off i64)) -> i64 !ffi
+    (if (fx< off 0)
+      (progn (c-free ctx) 0)
+      (let ((p (ffi-read-ptr ctx off)))
+        (if (not (ffi-ptr-null? p))
+          (progn (if (fx< off 16) (mutex-destroy p) (cond-destroy p)) (c-free p))
+          0)
+        (drop-sync ctx (fx- off 8)))))
+
+  ;; Allocate the queue and unwind partial platform initialization on error.
+  (def allocate ((mu-size i64) (cv-size i64)) -> int !ffi
+    (if (or (fx<= mu-size 0) (fx<= cv-size 0))
+      0
+      (let ((ctx (c-calloc 1 112)))
+        (cond
+          ((ffi-ptr-null? ctx) 0)
+          ((init-sync ctx 0 mu-size cv-size) ctx)
+          (t (drop-sync ctx 24) 0)))))
+
+  ;; Release a queue that has no worker.
+  (def release ((ctx int)) -> i64 !ffi (drop-sync ctx 24))
+
+  ;; Address of the opaque pthread_t written once by pthread_create.
+  (def thread-slot ((ctx int)) -> int !ffi (ffi-ptr-add ctx 32))
+
+  ;; Wait under the queue mutex for a request (t) or for the end of the worker (nil).
+  (def- await-request ((ctx int) (cv int) (mu int)) -> bool !ffi
+    (let ((state (ffi-read-i32 ctx 40)))
+      (cond
+        ((or (not (fx= (ffi-read-i32 ctx 100) 0)) (fx= state 4)) nil)
+        ((fx= state 1) t)
+        (t (cond-wait cv mu) (await-request ctx cv mu)))))
+
+  ;; The worker borrows the pending command until it posts a reply.
+  (def wait-request ((ctx int)) -> bool !ffi
+    (let ((mu (ffi-read-ptr ctx 8)) (cv (ffi-read-ptr ctx 16)))
+      (mutex-lock mu)
+      (let ((ready (await-request ctx cv mu)))
+        (mutex-unlock mu)
+        ready)))
+
+  ;; Publish the result and wake the one serialized submitting thread.
+  (def reply ((ctx int) (rc i64)) -> i64 !ffi
+    (let ((mu (ffi-read-ptr ctx 8)) (cv (ffi-read-ptr ctx 24)))
+      (mutex-lock mu)
+      (ffi-write-i32 ctx 44 rc)
+      (ffi-write-i32 ctx 40 2)
+      (cond-signal cv)
+      (mutex-unlock mu)
+      0))
+
+  ;; Wake a blocked caller if the worker exits or its Alien code traps.
+  (def stopped ((ctx int)) -> i64 !ffi
+    (let ((mu (ffi-read-ptr ctx 8)) (cv (ffi-read-ptr ctx 24)))
+      (mutex-lock mu)
+      (ffi-write-i32 ctx 40 4)
+      (cond-signal cv)
+      (mutex-unlock mu)
+      0))
+
+  ;; Wait under the call mutex until every call inside submit has left. The
+  ;; worker is gone, so its condition is free to pair with the call mutex.
+  (def- drain-calls ((ctx int) (cv int) (call-mu int)) -> i64 !ffi
+    (if (fx= (ffi-atomic-load-acq-u32 ctx 104) 0)
+      0
+      (progn (cond-wait cv call-mu) (drain-calls ctx cv call-mu))))
+
+  ;; Stop the worker, join it, drain the calls counted inside submit and free the
+  ;; queue. A failed join returns -1 and keeps the queue, so the host can retry.
+  ;; The count does not cover a caller that has entered submit but has not yet
+  ;; incremented it, so the host must externally quiesce the queue before it calls
+  ;; close and keep every other caller out of the bridge until close returns. The
+  ;; Swift app's nativeGameLock already does this: it holds that lock around every
+  ;; bridge call and around close. Concurrent close calls, and calling close from
+  ;; the worker thread, are not supported.
+  (def close ((ctx int)) -> i64 !ffi
+    (if (ffi-ptr-null? ctx)
+      -2
+      (let ((call-mu (ffi-read-ptr ctx 0))
+            (mu (ffi-read-ptr ctx 8))
+            (cv (ffi-read-ptr ctx 16))
+            (th (ffi-read-u64 ctx 32)))
+        (mutex-lock call-mu)
+        (mutex-lock mu)
+        (ffi-write-i32 ctx 100 1)
+        (cond-signal cv)
+        (mutex-unlock mu)
+        (let ((joined (fx= (thread-join th 0) 0)))
+          (if joined (drain-calls ctx cv call-mu) 0)
+          (mutex-unlock call-mu)
+          (if joined (progn (drop-sync ctx 24) 0) -1)))))
+
+  ;; Wait under the queue mutex for the reply (2) or for the end of the worker (4).
+  (def- await-reply ((ctx int) (cv int) (mu int)) -> i64 !ffi
+    (let ((state (ffi-read-i32 ctx 40)))
+      (if (or (fx= state 2) (fx= state 4))
+        state
+        (progn (cond-wait cv mu) (await-reply ctx cv mu)))))
+
+  ;; Leave submit. The last call out wakes a close that waits in drain-calls.
+  (def- leave ((ctx int) (cv int) (call-mu int)) -> i64 !ffi
+    (if (and (fx= (ffi-atomic-xadd-u32! ctx 104 -1) 1) (not (fx= (ffi-read-i32 ctx 100) 0)))
+      (cond-signal cv)
+      0)
+    (mutex-unlock call-mu)
+    0)
+
+  ;; Submit one complete command and keep all borrowed buffers live until the reply.
+  ;; The unlocks are explicit because a deferred one would allocate its closure
+  ;; with the mutex already held.
+  (def- submit ((ctx int) (op i64) (a0 i64) (a1 i64) (a2 i64)
+               (in-ptr int) (in-len i64) (ovr-ptr int) (ovr-len i64)
+               (out-ptr int) (out-cap i64)) -> i64 !ffi
+    (if (ffi-ptr-null? ctx)
+      -3
+      (let ((call-mu (ffi-read-ptr ctx 0))
+            (mu (ffi-read-ptr ctx 8))
+            (cv-request (ffi-read-ptr ctx 16))
+            (cv-reply (ffi-read-ptr ctx 24)))
+        (ffi-atomic-xadd-u32! ctx 104 1)
+        (mutex-lock call-mu)
+        (mutex-lock mu)
+        (let ((rc (if (or (not (fx= (ffi-read-i32 ctx 100) 0)) (fx= (ffi-read-i32 ctx 40) 4))
+                    -3
+                    (progn
+                      (ffi-write-i32 ctx 48 op)
+                      (ffi-write-i32 ctx 52 a0)
+                      (ffi-write-i32 ctx 56 a1)
+                      (ffi-write-i32 ctx 60 a2)
+                      (ffi-write-ptr ctx 64 in-ptr)
+                      (ffi-write-ptr ctx 72 ovr-ptr)
+                      (ffi-write-ptr ctx 80 out-ptr)
+                      (ffi-write-i32 ctx 88 in-len)
+                      (ffi-write-i32 ctx 92 ovr-len)
+                      (ffi-write-i32 ctx 96 out-cap)
+                      (ffi-write-i32 ctx 40 1)
+                      (cond-signal cv-request)
+                      (if (fx= (await-reply ctx cv-reply mu) 2)
+                        (ffi-read-i32 ctx 44)
+                        -3)))))
+          (mutex-unlock mu)
+          (leave ctx cv-request call-mu)
+          rc))))
+
+  ;; Read command arguments while the submitting caller waits.
+  (def command-word ((ctx int) (i i64)) -> i64 !ffi
+    (ffi-read-u32 ctx (fx+ 48 (fx* i 4))))
+
+  ;; Read one borrowed input, copying into an Alien string on the worker.
+  (def input ((ctx int) (override bool)) -> str !ffi
+    (let* ((size (ffi-read-i32 ctx (if override 92 88)))
+           (p (ffi-read-ptr ctx (if override 72 64))))
+      (if (fx= size 0) "" (ffi-read-str p size))))
+
+  ;; Write a reply only if it fits, preserving the short-buffer ABI.
+  (def write-output ((ctx int) (out str) (rc i64)) -> i64 !ffi
+    (let ((n (len out)) (cap (ffi-read-i32 ctx 96)))
+      (cond
+        ((or (fx< rc 0) (fx= n 0)) rc)
+        ((fx> n cap) (gcore/ag-err-buf-too-small))
+        (t (ffi-write-bytes (ffi-read-ptr ctx 80) cap out) n))))
+
+  ;; Start a new game on the existing worker.
+  (def init-game ((ctx int) (seed i64) (vw i64) (vh i64)) -> i64 !ffi
+    (submit ctx (gnat/AG_CMD_INIT) seed vw vh 0 0 0 0 0 0))
+
+  ;; Submit a bounded AGIN buffer, optionally with a valid AGOV buffer.
+  (def step ((ctx int) (p int) (n i64) (op int) (on i64) (dt i64)) -> i64 !ffi
+    (cond
+      ((or (fx< n 0) (fx> n 128) (and (fx> n 0) (ffi-ptr-null? p))) -2)
+      ((or (ffi-ptr-null? op) (fx<= on 0) (fx> on 2320))
+       (submit ctx (gnat/AG_CMD_STEP) dt 0 0 p n 0 0 0 0))
+      (t (submit ctx (gnat/AG_CMD_STEP) dt 0 0 p n op on 0 0))))
+
+  ;; The override entry point requires a full AGIN buffer even with no override.
+  (def step-override ((ctx int) (p int) (n i64) (op int) (on i64) (dt i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? p) (fx< n 64))
+      -2
+      (step ctx p n op on dt)))
+
+  ;; Submit an AGDL render into host-owned storage.
+  (def render ((ctx int) (p int) (n i64)) -> i64 !ffi
+    (if (or (fx< n 0) (and (fx> n 0) (ffi-ptr-null? p)))
+      -2
+      (submit ctx (gnat/AG_CMD_RENDER) 0 0 0 0 0 0 0 p n))))

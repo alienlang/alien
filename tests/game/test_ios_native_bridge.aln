@@ -1,0 +1,122 @@
+#!/usr/bin/env alien-run
+;;; Exercise the native game's hosted pthread bridge from the C ABI used by Swift.
+;;;
+;;; Links the shipped game object with native_host/bridge_driver.aln, whose Alien functions are the host's threads.
+;;; Runs it plain, with lazy runtime start and under ASan. A second object has a Void Sentinel with a planted error,
+;;; which ends the real worker while calls wait for it.
+
+(import san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+
+;; Print a failure and return false.
+(def- fail ((what str) (r (tuple i64 str str))) -> bool !io
+  (progn (print-err (cat "[FAIL] test_ios_native_bridge: " what ": exit=" (str (at r 0)) ": " (at r 1) (at r 2))) nil))
+
+;; Run a build step.
+(def- step ((what str) (argv (list str))) -> bool (!io !exec !try)
+  (let ((r (sh/exec-timeout 120 nil argv ""))) (or (fx= (at r 0) 0) (fail what r))))
+
+;; Run one build of the driver. A deadlock ends as a timeout.
+(def- run-host ((bin str) (args (list str))) -> bool (!io !exec !try)
+  (let ((r (sh/exec-timeout 120
+             ;; Alien code is not instrumented, so fill freed memory to make it crash on a stale queue.
+             (list (cons "ASAN_OPTIONS" "detect_leaks=1:max_free_fill_size=4096:free_fill_byte=85"))
+             (cons bin args) "")))
+    (or (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "BRIDGE_OK")) (fail (cat (sh/basename bin) " " (str args)) r))))
+
+;; The native entry point with the three games. The first directory with a game wins.
+(def- build-games ((target str) (sentinel-dir str) (obj str)) -> bool (!io !exec !try)
+  (step obj
+    (list "build/alien" "-Os" "--target" target "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi"
+      "--lib-dir" "lib" "--lib-dir" "ext/game/ios/DemoApp" "--lib-dir" "examples/games/hyperion_3d"
+      "--lib-dir" "examples/games/aether_drift_3d" "--lib-dir" sentinel-dir
+      "--file" "examples/games/hyperion_3d/hyperion_3d_native.aln" "--out-obj" obj)))
+
+;; Copy Void Sentinel to dir with an error in the step that bridge_driver.aln calls trap-dt.
+(def- plant-trap ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (read-file "examples/games/void_sentinel_3d/void_sentinel_3d.aln"))
+         (def-at (string-find src "(def vs-step " 0))
+         (site "(let* (")
+         (i (if (fx< def-at 0) -1 (string-find src site def-at))))
+    (if (fx< i 0)
+      (progn (print-err "[FAIL] test_ios_native_bridge: no place for the planted error in vs-step") nil)
+      (let ((end (fx+ i (len site))))
+        (sh/mkdir-p dir)
+        (write-file (cat dir "/void_sentinel_3d.aln")
+          (cat (sub src 0 end) "(_trap (if (fx= dt-us 4919) (error \"planted\") 0))\n           " (sub src end (len src))))
+        t))))
+
+;; Build the driver and the slot that holds its context.
+(def- build-driver ((target str) (wd str)) -> bool (!io !exec !try)
+  (and (step "driver"
+         (list "build/alien" "-O2" "--target" target "--lib" "--lib-prefix" "h_" "--strict-types" "--strict-c-abi"
+           "--verify-ir" "--caps" "ffi,io,try" "--lib-dir" "lib" "--lib-dir" "tests/game/native_host"
+           "--file" "tests/game/native_host/bridge_driver.aln" "--out-obj" (cat wd "/driver.o")))
+       (step "context slot"
+         (list "build/alien" "--hidden" "--target" target "-O2" "--allow-static-mut" "--verify-ir"
+           "--file" "tests/media/sdk_c_state.als" "--out-obj" (cat wd "/slot.o")))))
+
+;; C calls of the bridge that the driver can fail or count.
+(def- hooked-calls () -> (list str)
+  (list "calloc" "free" "pthread_mutex_init" "pthread_mutex_destroy" "pthread_cond_init" "pthread_cond_destroy"
+    "pthread_create" "pthread_join"))
+
+;; Prefix and join each call to make a linker flag.
+(def- hook-flags ((names (list str)) (wrap bool)) -> (list str)
+  (if (null names) nil
+    (cons (if wrap (cat "-Wl,--wrap=" (car names)) (cat "-Wl,--defsym=__wrap_" (car names) "=h_" (car names)))
+          (hook-flags (cdr names) wrap))))
+
+;; Link the driver with a game object. Its h_main becomes the C main.
+(def- link-host ((cc str) (target str) (wd str) (obj str) (bin str) (flags (list str))) -> bool (!io !exec !try)
+  (step (cat "link " bin)
+    (append (list cc (if (equal target "aarch64-apple-darwin") "-Wl,-alias,_h_main,_main" "-Wl,--defsym=main=h_main"))
+      (append flags (list (cat wd "/driver.o") (cat wd "/slot.o") obj "-pthread" "-lm" "-o" bin)))))
+
+;; Link and run the shipped and the planted game with one compiler. The shipped object runs in each mode.
+(def- check-with ((cc str) (target str) (wd str) (tag str) (hooks bool) (flags (list str)) (modes (list str)))
+  -> bool (!io !exec !try)
+  (let ((bin (cat wd "/bridge" tag)) (trap (cat wd "/worker-exit" tag)))
+    (and (link-host cc target wd (cat wd (if hooks "/hooked.o" "/games.o")) bin
+           (append flags (if hooks (hook-flags (hooked-calls) nil) nil)))
+         (link-host cc target wd (cat wd "/trap.o") trap flags)
+         (run-modes bin modes hooks)
+         (run-host trap (list "trap")))))
+
+;; Run the shipped object in each mode.
+(def- run-modes ((bin str) (modes (list str)) (hooks bool)) -> bool (!io !exec !try)
+  (or (null modes)
+      (and (run-host bin (cons (car modes) (if hooks (list "hooks") nil))) (run-modes bin (cdr modes) hooks))))
+
+;; Build the objects once, then run them plain and under ASan. The Apple linker has no --wrap, so hooks need Linux.
+(def- run-bridge ((wd str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((games (cat wd "/games.o")) (hooks (not (equal target "aarch64-apple-darwin"))) (san (sp/probe-sanitizer-cc 'asan nil)))
+    (cond
+      ((not (and (build-games target "examples/games/void_sentinel_3d" games)
+                 (plant-trap (cat wd "/planted"))
+                 (build-games target (cat wd "/planted") (cat wd "/trap.o"))
+                 (build-driver target wd)
+                 (or (not hooks)
+                     (step "hooks" (append (list cc "-nostdlib" "-r" "-o" (cat wd "/hooked.o") games) (hook-flags (hooked-calls) t))))
+                 (check-with cc target wd "" hooks nil (list "plain" "lazy"))
+                 (or (not (eq (car san) 'ok))
+                     (check-with (cdr san) target wd "-asan" hooks (sp/sanitizer-flags 'asan) (list "lazy")))))
+       1)
+      (t (if hooks 0 (print "[SKIP] test_ios_native_bridge: failed starts and joins need a linker with --wrap"))
+         (if (eq (car san) 'ok) 0 (print (cat "[SKIP] test_ios_native_bridge: ASan: " (cdr san))))
+         (print "[PASS] test_ios_native_bridge") 0))))
+
+;; Check the real hosted object on a supported Linux or Apple Silicon host.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (target (cond
+                   ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+                   ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+                   ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+                   (t "")))
+         (cc (sh/which "cc")))
+    (if (or (equal target "") (null cc))
+      (progn (print "[SKIP] test_ios_native_bridge: no supported hosted target or C linker") 0)
+      (sh/with-temp-dir "ag-native-bridge-" (lambda ((wd str)) -> i64 (run-bridge wd cc target))))))
