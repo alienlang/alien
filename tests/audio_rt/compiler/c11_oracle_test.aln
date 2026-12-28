@@ -12,6 +12,10 @@
 ;;;      full persistent slab state, split invariance, rejected-entry snapshots, and hostile MXCSR restoration.
 ;;;   3. Live AArch64 differential oracle linking the exact audited freestanding aarch64-linux-gnu objects with
 ;;;      oracle_a64_start.o (mmap slabs, hostile FPCR+FPSR) and executing under qemu-aarch64.
+;;;   4. GCC gate, which needs no Clang: every kernel compiles under -Wall -Wextra -Werror; the unfused kernel stays
+;;;      unfused under -ffp-contract=fast, with a control that must fuse once fp-contract=off is removed, and the fused
+;;;      kernel still fuses; and freestanding AGC2 defines a real process entry, with no libc calls or `rep` string
+;;;      loops, on x86-64 and AArch64.
 
 (import result :as res)
 (import sh :as sh)
@@ -25,6 +29,7 @@
 (import audio_rt.lower :as lw)
 (import audio_rt.gain_kernel :as gk)
 (import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.kernels_w5 :as kw5)
 (import audio_rt.emit_c11 :as c11)
 
 ;; Build the comprehensive `adsp_ops` kernel exercising every IR operation, type, vector (incl. i16x8 wrapping
@@ -440,9 +445,10 @@
        (match (c11/emit-c11-header p)
          ((res/Err m) m)
          ((res/Ok hdr)
-          (progn (write-file (sh/path-join dir (cat nm ".c")) src)
-                 (write-file (sh/path-join dir (cat nm ".h")) hdr)
-                 "")))))))
+          (if (equal src "") (cat "emit-c11 returned empty C for " nm)
+            (progn (write-file (sh/path-join dir (cat nm ".c")) src)
+                   (write-file (sh/path-join dir (cat nm ".h")) hdr)
+                   ""))))))))
 
 ;; Build a freestanding C11 object with the exact section 7.2 flags plus -Wframe-larger-than=4096 (section 6.1/6.5).
 (def- build-freestanding ((clang str) (triple str) (extra (list str)) (src str) (obj str)) -> str !exec
@@ -1361,14 +1367,145 @@
                            "cmd[10] = adsp_a64_read_fpsr() ^ 1ull;")
               e1)))))))
 
-;; Entry point: runs audits, x86-64 audited SW-FMA and HW-FMA oracles, UBSan-trap, clang ASan+UBSan (or [SKIP]),
+;; True when GCC assembly text `s` holds a fused multiply-add of any x86-64 or AArch64 form.
+(def- has-fused-p ((s str)) -> bool
+  (or (s/contains s "fmadd") (s/contains s "fmsub") (s/contains s "fnmadd") (s/contains s "fnmsub")
+      (s/contains s "\tfmla\t") (s/contains s "\tfmls\t")))
+
+;; Compile `src` with GCC and `flags` under -Wall -Wextra -Werror; "" on pass.
+(def- gcc-werror-one ((gcc str) (flags (list str)) (src str)) -> str !exec
+  (let ((r (sh/exec-cmd (append (cons gcc flags) (list "-Wall" "-Wextra" "-Werror" "-c" src "-o" (cat src ".o"))) "")))
+    (if (fx= (at r 0) 0) "" (cat "gcc -Werror failed for " src ": " (at r 2)))))
+
+;; Emit each program to `dir` and compile it with GCC under -Werror in ISO and GNU modes; "" on pass.
+(def- gcc-werror-kernels ((gcc str) (fma (list str)) (dir str) (ps (list sc/Program))) -> str (!fs !exec)
+  (if (null ps) ""
+    (let* ((p (car ps))
+           (src (sh/path-join dir (cat (ir/kernel-name (sc/program-kernel p)) ".c")))
+           (e0 (emit-to-dir p dir))
+           (e1 (if (equal e0 "") (gcc-werror-one gcc (list "-std=c11" "-O2") src) e0))
+           (e2 (if (equal e1 "") (gcc-werror-one gcc (append (list "-std=gnu11" "-O3") fma) src) e1)))
+      (if (equal e2 "") (gcc-werror-kernels gcc fma dir (cdr ps)) e2))))
+
+;; Compile C text `src` to assembly with contraction requested, so only the emitted pragma can stop it.
+(def- gcc-fast-asm ((gcc str) (fma (list str)) (dir str) (src str)) -> (pair str str) (!fs !exec)
+  (let* ((c (sh/path-join dir "contract.c"))
+         (_w (write-file c src))
+         (r (sh/exec-cmd (append (list gcc "-std=gnu11" "-O2" "-ffp-contract=fast" "-w") (append fma (list "-S" c "-o" "-"))) "")))
+    (if (fx= (at r 0) 0) (cons "" (at r 1)) (cons (cat "gcc -S failed: " (at r 2)) ""))))
+
+;; Require unfused gain_mix to stay unfused, and to fuse once fp-contract=off is removed from its GCC pragma. Require
+;; fused gain_mix to keep its explicit FMA; "" on pass.
+(def- gcc-contract-check ((gcc str) (fma (list str)) (dir str)) -> str (!fs !fs-ro !exec)
+  (let* ((src (read-file (sh/path-join dir "adsp_gm_u.c")))
+         (bare (replace-once src "\"fp-contract=off\", " ""))
+         (good (gcc-fast-asm gcc fma dir src))
+         (bad (gcc-fast-asm gcc fma dir bare))
+         (fused (gcc-fast-asm gcc fma dir (read-file (sh/path-join dir "adsp_gm_f.c")))))
+    (cond
+      ((equal bare "") "adsp_gm_u.c has no GCC fp-contract=off option")
+      ((not (equal (car good) "")) (car good))
+      ((not (equal (car bad) "")) (car bad))
+      ((not (equal (car fused) "")) (car fused))
+      ((has-fused-p (cdr good)) "GCC fused adsp_gm_u despite the emitted fp-contract=off option")
+      ((not (has-fused-p (cdr bad))) "control: GCC did not fuse adsp_gm_u with fp-contract=off removed")
+      ((not (has-fused-p (cdr fused))) "GCC emitted no fused multiply-add for adsp_gm_f")
+      (t ""))))
+
+;; Count the instruction lines in GCC assembly `lines`: they start with a tab, and directives with a tab and a dot.
+(def- asm-insn-count ((lines (list str)) (n i64)) -> i64
+  (cond ((null lines) n)
+        ((and (s/starts-with (car lines) "\t") (not (s/starts-with (car lines) "\t."))) (asm-insn-count (cdr lines) (fx+ n 1)))
+        (t (asm-insn-count (cdr lines) n))))
+
+;; Require assembly `text` to export function `fn` with at least 16 instructions between its label and its `.size`, so
+;; empty output or a stub that only returns fails. The smallest real AGC2 body has over 100; "" on pass.
+(def- asm-body-check ((text str) (fn str)) -> str
+  (let* ((label (cat "\n" fn ":\n"))
+         (start (s/index-of text label))
+         (rest (if (fx< start 0) "" (sub text (fx+ start (len label)) (len text))))
+         (end (s/index-of rest (cat "\t.size\t" fn ","))))
+    (cond
+      ((equal text "") "the assembly is empty")
+      ((not (or (s/contains text (cat "\t.globl\t" fn "\n")) (s/contains text (cat "\t.global\t" fn "\n"))))
+       (cat fn " is not exported"))
+      ((or (fx< start 0) (fx< end 0)) (cat fn " has no label or no .size"))
+      ((fx< (asm-insn-count (s/split-lines (sub rest 0 end)) 0) 16) (cat fn " has an empty or stub body"))
+      (t ""))))
+
+;; Compile C file `src` freestanding with GCC at each level in `opts`. Require a real body for entry `fn`, no undefined
+;; symbols, and no x86 `rep stos` or `rep movs`, which GCC emits when it turns a loop into memset or memcpy; "" on pass.
+(def- gcc-freestanding-check ((gcc str) (src str) (fn str) (opts (list str))) -> str (!fs-ro !exec)
+  (if (null opts) ""
+    (let* ((tag (cat gcc " " (car opts) " " src))
+           ;; One output pair per compiler and level, so a run that writes nothing cannot pass on an earlier level's files.
+           (out (cat src "." (sh/basename gcc) (car opts)))
+           (asm (cat out ".s"))
+           (obj (cat out ".o"))
+           ;; Release flags, in release order: GCC's -fno-fast-math turns math errno back on, and then calls sqrtf to set it.
+           (c (sh/exec-cmd (list gcc "-std=c11" (car opts) "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-fno-builtin"
+                                 "-fno-fast-math" "-fno-math-errno" "-fno-stack-protector" "-S" src "-o" asm) ""))
+           (a (if (fx= (at c 0) 0) (sh/exec-cmd (list gcc "-c" asm "-o" obj) "") c)))
+      (if (not (fx= (at a 0) 0)) (cat "freestanding compile failed for " tag ": " (at a 2))
+        (let* ((nm (s/trim (at (sh/exec-cmd (list gcc "-print-prog-name=nm") "") 1)))
+               (u (sh/exec-cmd (list nm "-u" obj) ""))
+               (text (if (sh/file-p asm) (read-file asm) ""))
+               (body (asm-body-check text fn)))
+          (cond
+            ((not (equal body "")) (cat "bad assembly for " tag ": " body))
+            ((not (fx= (at u 0) 0)) (cat "nm failed for " tag ": " (at u 2)))
+            ((not (equal (s/trim (at u 1)) "")) (cat "undefined symbols in " tag ": " (s/trim (at u 1))))
+            ((or (s/contains text "rep stos") (s/contains text "rep movs")) (cat "x86 rep string loop in " tag))
+            (t (gcc-freestanding-check gcc src fn (cdr opts)))))))))
+
+;; Emit the AGC2 kernel that AlienPic Studio ships and check it freestanding with host GCC, then with the AArch64 cross
+;; GCC, or print [SKIP] when that is missing; "" on pass.
+(def- gcc-agc2-check ((gcc str) (dir str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((p (kw5/agc2-standalone 48000 nil))
+         (nm (ir/kernel-name (sc/program-kernel p)))
+         (src (sh/path-join dir (cat nm ".c")))
+         (fn (cat nm "_process"))
+         (opts (list "-O2" "-O3" "-Os"))
+         (cross (or (sh/which "aarch64-linux-gnu-gcc") ""))
+         (e0 (emit-to-dir p dir))
+         (e1 (if (equal e0 "") (gcc-freestanding-check gcc src fn opts) e0)))
+    (cond
+      ((not (equal e1 "")) e1)
+      ((equal cross "") (progn (print "[SKIP] C11 GCC freestanding AGC2 on AArch64: aarch64-linux-gnu-gcc not found") ""))
+      (t (gcc-freestanding-check cross src fn opts)))))
+
+;; Run the GCC gate over the 9 kernels `ps` and AGC2, or print [SKIP] when `gcc` is missing or is Clang; "" on pass or skip.
+(def- run-gcc-gate ((ps (list sc/Program))) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((gcc (or (sh/which "gcc") ""))
+         (ver (if (equal gcc "") "" (at (sh/exec-cmd (list gcc "--version") "") 1)))
+         (mach (if (equal gcc "") "" (at (sh/exec-cmd (list gcc "-dumpmachine") "") 1)))
+         (x64 (s/starts-with mach "x86_64"))
+         (fma (if x64 (list "-mfma") nil)))
+    (cond
+      ((not (s/contains ver "Free Software Foundation"))
+       (progn (print "[SKIP] C11 GCC -Werror, contraction and freestanding gate: gcc not found") ""))
+      (t
+       (sh/with-temp-dir "adsp-c11-gcc"
+         (lambda ((dir str)) -> str
+           (let* ((e0 (gcc-werror-kernels gcc fma dir ps))
+                  (e (if (equal e0 "") (gcc-agc2-check gcc dir) e0)))
+             (cond
+               ((not (equal e "")) e)
+               ((or x64 (s/starts-with mach "aarch64")) (gcc-contract-check gcc fma dir))
+               (t (progn (print (cat "[SKIP] C11 GCC contraction check: no fused-instruction scan for " (s/trim mach))) ""))))))))))
+
+;; Entry point: runs the GCC gate, audits, x86-64 audited SW-FMA and HW-FMA oracles, UBSan-trap, clang ASan+UBSan (or [SKIP]),
 ;; Valgrind, live qemu-aarch64 over the audited release objects, and planted floating-point and
 ;; layout faults on both targets. Returns 0 on pass.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-repo-root))
-         (clang (or (sh/which "clang") "")))
+         (clang (or (sh/which "clang") ""))
+         (e-gcc (run-gcc-gate (list (gk/gain-mix-program "adsp_gm_f" t) (gk/gain-mix-program "adsp_gm_u" nil) (ops-program)
+                                    (kw1/w1-gain-mix t) (kw1/w1-biquad8 t) (kw1/w2-svf16 t) (kw1/w1-delay t)
+                                    (core-chain-program) (xf-fb-program)))))
     (cond
       ((equal root "") (progn (print-err "[FAIL] c11_oracle: cannot locate repo root") 1))
+      ((not (equal e-gcc "")) (progn (print-err (cat "[FAIL] c11_oracle GCC gate: " e-gcc)) 1))
       ((equal clang "")
        (progn (print "[SKIP] C11 backend audits and differential oracle: clang not found") 0))
       (t
