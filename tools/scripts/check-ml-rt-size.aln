@@ -18,7 +18,8 @@
 ;;;   3. Compiled ext/ml/build/alien-ml-rt and ext/ml/build/libalien_ml_rt.so budgets when built ([SKIP] otherwise).
 ;;; Fails closed on unreadable/unsearchable directories, symlinked directories (including ext/ml itself), nested git
 ;;; repositories, broken non-.aln symlinks, non-regular non-.aln entries (FIFOs/devices), unmerged git index stages,
-;;; missing/sparse tracked worktree files, git warnings/errors, and missing tracked budget files under ext/ml/.
+;;; missing/sparse tracked worktree files, nested TOPIC-FOLDERS markers, imports of ignored or untracked ext/ml modules,
+;;; git warnings/errors, and missing tracked budget files under ext/ml/.
 ;;; Usage: tools/scripts/check-ml-rt-size.aln [--check] [--require-packed] [--root DIR] [--bin PATH] [--lib PATH]
 ;;;   --require-packed  fail when a built alien-ml-rt or libalien_ml_rt.so carries no packed PTX
 ;;;   --check           exit 1 when any footprint exceeds its budget or a tracked file is missing (default: report only)
@@ -372,36 +373,108 @@
 (def- ml-path-exists-p ((ml-dir str) (rel str)) -> bool (!fs-ro !try)
   (let ((lr (xa-try (lambda () -> any (sys-lstat (sh/path-join ml-dir rel))))))
     (and (eq (at lr 0) 'ok) (not (null (at lr 1))))))
-;; Pushes resolved direct imports of `u`.
+;; Import state of one run: `dirs` keeps the two `mod_path` searches of each entry directory, `mods` the parsed `lib/` modules, `topics` the topic folders of each package below `kernels/`. Separate maps, so no module name can hit a directory key. `known` holds the files an import may reach: the tracked ones, or every walked one outside git.
+(struct ImpCache (dirs (map str (pair mp/Search mp/Search))) (mods (map str any)) (topics (map str (list str))) (known (map str bool)))
+;; Directory `dir` (relative to `ml-dir`, "" for itself) as a path on disk.
+(def- ml-abs ((ml-dir str) (dir str)) -> str (if (equal dir "") ml-dir (sh/path-join ml-dir dir)))
+;; Prepends the real subdirectories of `dir` among `names` to `work`, each tagged with `marked`.
+(def- push-subdirs ((ml-dir str) (dir str) (names (list str)) (marked bool) (work (list (pair str bool)))) -> (list (pair str bool)) (!fs-ro !try)
+  (if (null names) work
+    (let* ((nm (car names)) (rel (rel-join dir nm))
+           (lr (if (or (equal nm ".") (equal nm "..")) (vec 'ok nil) (xa-try (lambda () -> any (sys-lstat (sh/path-join ml-dir rel)))))))
+      (push-subdirs ml-dir dir (cdr names) marked (if (and (eq (at lr 0) 'ok) (dir-stat-p (at lr 1))) (cons (cons rel marked) work) work)))))
+;; Refuses every `TOPIC-FOLDERS` entry of any kind (file, link or directory) below a directory that holds one. `work` lists `(dir . marked)`, where `marked` tells whether a directory above `dir` holds one. The other scans refuse linked and unreadable directories.
+(def- check-nested-markers ((ml-dir str) (work (list (pair str bool))) (fails i64)) -> i64 (!io !fs-ro !try)
+  (if (null work) fails
+    (let* ((dir (car (car work))) (above (cdr (car work))) (rel (rel-join dir "TOPIC-FOLDERS"))
+           (here (ml-path-exists-p ml-dir rel))
+           (bad (and here above))
+           (dr (xa-try (lambda () -> (list str) (sys-readdir (ml-abs ml-dir dir))))))
+      (if bad (print (cat "[FAIL] " rel ": nested topic folder marker, a directory above it holds TOPIC-FOLDERS too (fail-closed)")) nil)
+      (check-nested-markers ml-dir (push-subdirs ml-dir dir (if (eq (at dr 0) 'ok) (at dr 1) nil) (or here above) (cdr work))
+                            (if bad (fx+ fails 1) fails)))))
+;; Import search of entry directory `ed` in the order of `alien-run --lib-dir lib --lib-dir ext/ml/kernels`: `ed` itself by exact path only, then `lib/`, then `kernels/`. The builds pass these roots for every entry, wherever a `TOPIC-FOLDERS` file is.
+(def- ml-open-imports ((ml-dir str) (lib-dir str) (ed str)) -> (pair mp/Search mp/Search) (!fs-ro !try)
+  (cons (mp/open-search (ml-abs ml-dir ed) nil) (mp/open-search "" (list lib-dir (ml-abs ml-dir "kernels")))))
+;; Combines the lookups beside the entry (`e`) and in the library roots (`l`). The entry wins, as in the compiler. Stricter than the compiler, a stop in a library root or the other extension there is refused even then.
+(def- ml-settle-import ((e mp/Lookup) (l mp/Lookup)) -> mp/Lookup
+  (if (mp/stop-text l) l
+    (match e ((mp/Absent _) l)
+      ((mp/Found p) (match l
+         ((mp/Found q) (if (equal (s/ends-with p ".als") (s/ends-with q ".als")) e
+            (mp/Ambiguous (cat "Module error: two files hold the same module: " p " and " q))))
+         (_ e)))
+      (_ e))))
+;; Topic folders of package directory `pkg` in name order, or nil when `kernels/` does not opt in.
+(def- ml-topic-dirs ((ml-dir str) (pkg str)) -> (list str) (!fs-ro !try)
+  (let ((dr (if (ml-path-exists-p ml-dir "kernels/TOPIC-FOLDERS") (xa-try (lambda () -> (list str) (sys-readdir (ml-abs ml-dir pkg)))) (vec 'ok nil))))
+    (s/sort-strings (if (eq (at dr 0) 'ok) (keep-topics (at dr 1) nil) nil))))
+;; Topic folder names among `names`.
+(def- keep-topics ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc (keep-topics (cdr names) (if (mp/topic-p (car names)) (cons (car names) acc) acc))))
+;; Paths of module file `leaf` (no extension) in the topic folders `dirs` of `pkg`, last one first.
+(def- topic-copies ((ml-dir str) (pkg str) (dirs (list str)) (leaf str) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null dirs) acc
+    (let* ((stem (rel-join (rel-join pkg (car dirs)) leaf)) (a (cat stem ".aln")) (b (cat stem ".als"))
+           (acc1 (if (ml-path-exists-p ml-dir a) (cons (ml-abs ml-dir a) acc) acc)))
+      (topic-copies ml-dir pkg (cdr dirs) leaf (if (ml-path-exists-p ml-dir b) (cons (ml-abs ml-dir b) acc1) acc1)))))
+;; Finds import `imp` of entry directory `ed`, opening the searches of each directory once. Stricter than the compiler, two topic folders of `kernels/` that hold the module are refused even when a file at an exact path wins.
+(def- ml-find-import ((ml-dir str) (lib-dir str) (ed str) (imp str) (cache ImpCache)) -> (pair mp/Lookup ImpCache) (!fs-ro !try)
+  (let* ((dirs (impcache-dirs cache))
+         (ss (if (has dirs ed) (get dirs ed) (ml-open-imports ml-dir lib-dir ed)))
+         (e (mp/find-module (car ss) imp))
+         (l (mp/find-module (cdr ss) imp))
+         (r (ml-settle-import (cdr e) (cdr l)))
+         (rel (rel-join "kernels" (aln-imp-to-rel-loop imp 0 (len imp) nil)))
+         (pkg (aln-rel-dir rel))
+         (topics (impcache-topics cache))
+         (tds (if (has topics pkg) (get topics pkg) (ml-topic-dirs ml-dir pkg)))
+         (hits (if (mp/stop-text r) nil (reverse (topic-copies ml-dir pkg tds (sub rel (fx+ (len pkg) 1) (len rel)) nil)))))
+    (cons (if (or (null hits) (null (cdr hits))) r
+            (mp/Ambiguous (cat "Module error: two topic folders hold the same module file: " (car hits) " and " (car (cdr hits)))))
+          (make-impcache (put dirs ed (cons (car e) (car l))) (impcache-mods cache) (put topics pkg tds) (impcache-known cache)))))
+;; Short name of the first file or folder that `txt` (a path, or a `mod_path` stop text) names: relative to `ml-dir`, or `lib/...`. The path ends at `end`. Returns `other` when there is none.
+(def- ml-show-path ((txt str) (end str) (ml-dir str) (lib-dir str) (other str)) -> str
+  (let* ((m (string-find txt (cat ml-dir "/") 0)) (l (string-find txt (cat lib-dir "/") 0))
+         (in-lib (and (fx>= l 0) (or (fx< m 0) (fx< l m)))))
+    (if (and (fx< m 0) (fx< l 0)) other
+      (let* ((i (if in-lib (fx+ l (fx+ (len lib-dir) 1)) (fx+ m (fx+ (len ml-dir) 1)))) (j (string-find txt end i)))
+        (cat (if in-lib "lib/" "") (sub txt i (if (fx< j 0) (len txt) j)))))))
+;; Pushes resolved direct imports of `u`. A `lib/` module is keyed `lib//<path>`, which no path under `ext/ml/` can equal.
 (def- dir-reach-step ((u str) (ed str) (imps (list str)) (ml-dir str) (mods-by (map str (list str))) (ov-alns (map str i64))
-                      (lib-dir str) (lib-cache (map str any)) (imps-by (map str (list str)))
+                      (lib-dir str) (lib-cache ImpCache) (imps-by (map str (list str)))
                       (fwd (map str (list str))) (rev (map str (list str)))
                       (vis (map str bool)) (wl (list str)) (seeds (map str bool)) (rfails i64)) -> (list any) (!io !fs-ro !try)
   (if (null imps) (list fwd rev vis wl lib-cache imps-by seeds rfails)
     (let* ((imp (car imps))
-           (stem (aln-imp-to-rel-loop imp 0 (len imp) nil))
-           (ir (cat stem ".aln"))
-           (c1a (if (fx= (len ed) 0) ir (cat ed "/" ir)))
-           (c1b (if (fx= (len ed) 0) (cat stem ".als") (cat ed "/" stem ".als")))
-           (ha (or (ml-path-exists-p ml-dir c1a) (has ov-alns c1a) (has mods-by c1a)))
-           (hb (or (ml-path-exists-p ml-dir c1b) (has ov-alns c1b) (has mods-by c1b)))
-           (c1 (if hb c1b c1a)))
-      (cond ((and ha hb)
-         (print (cat "[FAIL] " c1a " and " c1b ": duplicate .aln/.als module imported by " u " (fail-closed)"))
+           (ir (cat (aln-imp-to-rel-loop imp 0 (len imp) nil) ".aln"))
+           (fr (ml-find-import ml-dir lib-dir ed imp lib-cache))
+           (lib-cache (cdr fr))
+           (stop (mp/stop-text (car fr)))
+           (hit (match (car fr) ((mp/Found p) p) (_ "")))
+           (c1 (if (s/starts-with hit (cat ml-dir "/")) (sub hit (fx+ (len ml-dir) 1) (len hit)) "")))
+      (cond (stop
+         (let ((dup (match (car fr) ((mp/Ambiguous _) t) (_ nil))))
+           (print (cat "[FAIL] " (ml-show-path stop (if dup " and " " (error ") ml-dir lib-dir u) ": "
+                       (if dup "duplicate .aln/.als module" "refused module path") " imported by " u " (fail-closed): " stop)))
          (dir-reach-step u ed (cdr imps) ml-dir mods-by ov-alns lib-dir lib-cache imps-by fwd rev vis wl seeds (fx+ rfails 1)))
         ((has ov-alns c1)
          (print (cat "[FAIL] " c1 ": oversized .aln/.als module (> 1 MiB) imported by " u " (fail-closed)"))
+         (dir-reach-step u ed (cdr imps) ml-dir mods-by ov-alns lib-dir lib-cache imps-by fwd rev vis wl seeds (fx+ rfails 1)))
+        ((and (not (equal c1 "")) (not (has (impcache-known lib-cache) c1)))
+         (print (cat "[FAIL] " c1 ": ignored or untracked .aln/.als module imported by " u " (fail-closed)"))
          (dir-reach-step u ed (cdr imps) ml-dir mods-by ov-alns lib-dir lib-cache imps-by fwd rev vis wl seeds (fx+ rfails 1)))
         ((aln-declares-mod-p c1 imp mods-by) (if (equal u c1)
            (dir-reach-step u ed (cdr imps) ml-dir mods-by ov-alns lib-dir lib-cache imps-by fwd rev vis wl seeds rfails)
            (let ((nfwd (adj-push fwd u c1)) (nrev (adj-push rev c1 u))) (if (has vis c1)
                (dir-reach-step u ed (cdr imps) ml-dir mods-by ov-alns lib-dir lib-cache imps-by nfwd nrev vis wl seeds rfails)
                (dir-reach-step u ed (cdr imps) ml-dir mods-by ov-alns lib-dir lib-cache imps-by nfwd nrev (put vis c1 t) (cons c1 wl) seeds rfails)))))
-        (t (let* ((lr (load-lib-aln-mod lib-dir ir lib-cache)) (ent (car lr)) (nlc (cdr lr))) (cond ((nth 3 ent)
-              (print (cat "[FAIL] lib/" ir ": " (if (stringp (nth 3 ent)) (nth 3 ent) "oversized library .aln/.als module (> 1 MiB)")
+        (t (let* ((lr (load-lib-aln-mod lib-dir ir (impcache-mods lib-cache))) (ent (car lr))
+                (nlc (make-impcache (impcache-dirs lib-cache) (cdr lr) (impcache-topics lib-cache) (impcache-known lib-cache)))) (cond ((nth 3 ent)
+              (print (cat "[FAIL] " (if (equal c1 "") (ml-show-path hit "\n" ml-dir lib-dir (cat "lib/" ir)) (cat "lib/" ir)) ": " (if (stringp (nth 3 ent)) (nth 3 ent) "oversized library .aln/.als module (> 1 MiB)")
                           " imported by " u " (fail-closed)"))
               (dir-reach-step u ed (cdr imps) ml-dir mods-by ov-alns lib-dir nlc imps-by fwd rev vis wl seeds (fx+ rfails 1)))
-             ((and (nth 0 ent) (str-list-mem-p (ptx/ascii-lower imp) (nth 1 ent))) (let* ((lk (cat "lib:" ir))
+             ((and (nth 0 ent) (str-list-mem-p (ptx/ascii-lower imp) (nth 1 ent))) (let* ((lk (cat "lib//" ir))
                      (nseeds (if (nth 4 ent) (put seeds lk t) seeds)))
                 (if (equal u lk)
                   (dir-reach-step u ed (cdr imps) ml-dir mods-by ov-alns lib-dir nlc imps-by fwd rev vis wl nseeds rfails)
@@ -413,7 +486,7 @@
               (dir-reach-step u ed (cdr imps) ml-dir mods-by ov-alns lib-dir nlc imps-by fwd rev vis wl seeds rfails)))))))))
 ;; Directed reachability BFS from all `.aln` entries in fixed entry directory `ed`.
 (def- dir-reach-bfs ((ed str) (wl (list str)) (ml-dir str) (imps-by (map str (list str))) (mods-by (map str (list str)))
-                     (ov-alns (map str i64)) (lib-dir str) (lib-cache (map str any))
+                     (ov-alns (map str i64)) (lib-dir str) (lib-cache ImpCache)
                      (fwd (map str (list str))) (rev (map str (list str))) (vis (map str bool))
                      (seeds (map str bool)) (rfails i64))
   -> (list any) (!io !fs-ro !try)
@@ -452,7 +525,7 @@
   (map-fold (lambda ((ks (list str)) (k str) (_v any)) -> (list str) (cons k ks)) nil m))
 ;; Propagates PTX emitter status per unique entry directory `ed` (searching `ed` + `--lib-dir lib` via `lib-cache`!).
 (def- propagate-dir-ptx ((dirs (list str)) (ml-dir str) (by-dir (map str (list str))) (imps-by (map str (list str)))
-                         (mods-by (map str (list str))) (ov-alns (map str i64)) (lib-dir str) (lib-cache (map str any))
+                         (mods-by (map str (list str))) (ov-alns (map str i64)) (lib-dir str) (lib-cache ImpCache)
                          (seed-set (map str bool)) (ptx-set (map str bool)) (rfails i64))
   -> (pair (map str bool) i64) (!io !fs-ro !try)
   (if (null dirs) (cons ptx-set rfails) (let* ((ed (car dirs)) (es (get by-dir ed)) (emp-adj (make-map))
@@ -471,21 +544,21 @@
         (append-ptx-aln-rows (cdr alns) ptx-set (cons (list rel (nth 1 a) (nth 2 a) (nth 2 a) t t) rows))
         (append-ptx-aln-rows (cdr alns) ptx-set rows)))))
 ;; Phase 2 classifier over collected `(rel . src)` pairs, threading memoized `inc-cache`, aggregating `global-contrib`, and propagating PTX emitter status + oversized-import validation unconditionally across compiler-exact `ed` + `--lib-dir lib` `.aln` `(import ...)` graphs (Sol R50 H1 & H3: never skip reachability when `seed-set` is empty!).
-(def- classify-collected-files ((files (list (pair str any))) (file-map (map str str)) (ml-dir str) (lib-dir str)
+(def- classify-collected-files ((files (list (pair str any))) (file-map (map str str)) (ml-dir str) (lib-dir str) (known (map str bool))
                                 (inc-cache (map str any)) (gcon (map str i64)) (rows (list (list any)))
                                 (alns (list (list any))) (ov-alns (map str i64)) (rfails i64))
   -> (pair (list (list any)) i64) (!io !fs-ro !try)
   (if (null files) (let* ((seed-set (build-seed-set alns gcon (make-map))) (pr (if (null alns) (cons seed-set rfails)
                  (let ((mods-by (build-aln-mods-by-rel alns (make-map)))
                        (dt (build-aln-dir-tables alns (make-map) (make-map))))
-                   (propagate-dir-ptx (str-map-keys (cdr dt)) ml-dir (cdr dt) (car dt) mods-by ov-alns lib-dir (make-map)
+                   (propagate-dir-ptx (str-map-keys (cdr dt)) ml-dir (cdr dt) (car dt) mods-by ov-alns lib-dir (make-impcache (map) (map) (map) known)
                                       seed-set seed-set rfails))))
            (ptx-set (car pr))
            (all-rows (append-ptx-aln-rows alns ptx-set rows)))
       (cons (finalize-classified-rows all-rows gcon ptx-set nil) (cdr pr)))
     (let* ((f (car files)) (rel (car f)) (src-or-pf (cdr f))) (if (pairp src-or-pf)
         (let ((nov (if (aln-src-p (ptx/ascii-lower rel)) (put ov-alns rel (cdr src-or-pf)) ov-alns)))
-          (classify-collected-files (cdr files) file-map ml-dir lib-dir inc-cache gcon
+          (classify-collected-files (cdr files) file-map ml-dir lib-dir known inc-cache gcon
                                     (cons (list rel (cdr src-or-pf) 0 0 nil nil) rows) alns nov rfails))
         (let* ((src src-or-pf) (cls (classify-file-ptx rel src file-map inc-cache)) (kind (nth 0 cls))
                (ptx-b (nth 1 cls))
@@ -497,22 +570,22 @@
                (nov (if (and (aln-src-p rel) (fx> (len src) 1048576)) (put ov-alns rel (len src)) ov-alns)))
           (cond ((fx= ptx-b -5)
              (print (cat "[FAIL] " rel ": PTX frontier state ceiling (> 256 states) exceeded (fail-closed)"))
-             (classify-collected-files (cdr files) file-map ml-dir lib-dir nc ngcon rows alns nov (fx+ rfails 1)))
+             (classify-collected-files (cdr files) file-map ml-dir lib-dir known nc ngcon rows alns nov (fx+ rfails 1)))
             ((fx= ptx-b -4)
              (print (cat "[FAIL] " rel ": cumulative uncached #include work budget (> 128 MiB) exceeded (fail-closed)"))
-             (classify-collected-files (cdr files) file-map ml-dir lib-dir nc ngcon rows alns nov (fx+ rfails 1)))
+             (classify-collected-files (cdr files) file-map ml-dir lib-dir known nc ngcon rows alns nov (fx+ rfails 1)))
             ((fx= ptx-b -3) (print (cat "[FAIL] " rel ": local #include depth > 64 exceeded (fail-closed)"))
-             (classify-collected-files (cdr files) file-map ml-dir lib-dir nc ngcon rows alns nov (fx+ rfails 1)))
+             (classify-collected-files (cdr files) file-map ml-dir lib-dir known nc ngcon rows alns nov (fx+ rfails 1)))
             ((fx= ptx-b -2)
              (print (cat "[FAIL] " rel ": macro variant limit (> 64 sibling definitions) exceeded (fail-closed)"))
-             (classify-collected-files (cdr files) file-map ml-dir lib-dir nc ngcon rows alns nov (fx+ rfails 1)))
+             (classify-collected-files (cdr files) file-map ml-dir lib-dir known nc ngcon rows alns nov (fx+ rfails 1)))
             ((fx< ptx-b 0) (print (cat "[FAIL] " rel ": macro expansion budget exceeded (fail-closed)"))
-             (classify-collected-files (cdr files) file-map ml-dir lib-dir nc ngcon rows alns nov (fx+ rfails 1)))
-            ((or (fx= kind 0) (fx= kind 1)) (classify-collected-files (cdr files) file-map ml-dir lib-dir nc ngcon rows
+             (classify-collected-files (cdr files) file-map ml-dir lib-dir known nc ngcon rows alns nov (fx+ rfails 1)))
+            ((or (fx= kind 0) (fx= kind 1)) (classify-collected-files (cdr files) file-map ml-dir lib-dir known nc ngcon rows
                                        (cons (list rel (len src) own-lit has-ptx (car mi) (cdr mi) t) alns) nov rfails))
             (t
              (let ((nalns (if (null mi) alns (cons (list rel (len src) own-lit has-ptx (car mi) (cdr mi) nil) alns))))
-               (classify-collected-files (cdr files) file-map ml-dir lib-dir nc ngcon
+               (classify-collected-files (cdr files) file-map ml-dir lib-dir known nc ngcon
                                          (cons (list rel (len src) ptx-b own-lit has-ptx nil) rows) nalns nov rfails)))))))))
 ;; O(1)-stack tail-recursive scan for nested `.git` entries and unreadable/unsearchable dirs under `ext/ml/**`.
 (def- scan-git-entries ((cur-dir str) (pfx str) (entries (list str)) (work (list (pair str str))) (rfails i64))
@@ -684,11 +757,11 @@
                    (r2 (inspect-git-paths ml-dir (split-nul-loop (at or1 1) 0 (len (at or1 1)) nil)
                                           nil (nth 1 st) (reverse (car r1)) (cdr r1)))
                    (fmap (build-file-map (car r2) (make-map))))
-              (classify-collected-files (car r2) fmap ml-dir (sh/path-join root "lib") (make-map) (make-map) nil nil (make-map) (cdr r2)))))))
+              (classify-collected-files (car r2) fmap ml-dir (sh/path-join root "lib") (nth 1 st) (make-map) (make-map) nil nil (make-map) (cdr r2)))))))
       ((and (or (and (fx= grc 128) (s/contains (ptx/ascii-lower gerr) "not a git repository")) (fx= grc 127))
             (eq (at rgit 0) 'ok) (null (at rgit 1)))
        (let* ((raw (walk-dirs (list (cons ml-dir "")) nil 0)) (fmap (build-file-map (car raw) (make-map))))
-         (classify-collected-files (car raw) fmap ml-dir (sh/path-join root "lib") (make-map) (make-map) nil nil (make-map) (cdr raw))))
+         (classify-collected-files (car raw) fmap ml-dir (sh/path-join root "lib") (list-to-str-set (str-map-keys fmap) (make-map)) (make-map) (make-map) nil nil (make-map) (cdr raw))))
       (t (print (cat "[FAIL] ext/ml: git worktree probe failed (rc=" (str grc) "): " gerr)) (cons nil 1)))))
 ;; Row (rel bytes ptx) for rel path `name`, or nil.
 (def- row-of ((rows (list (list any))) (name str)) -> (? (list any))
@@ -773,7 +846,7 @@
       ((null (at lr 1)) (print "[FAIL] ext/ml: scan root is missing") 1)
       ((lnk-stat-p (at lr 1)) (print "[FAIL] ext/ml: symlinked directory under ext/ml is forbidden (fail-closed)") 1)
       ((not (dir-stat-p (at lr 1))) (print "[FAIL] ext/ml: scan root is not a directory") 1)
-      (t (let* ((mr (collect-ext-ml root dir)) (rows (car mr)) (rfails (cdr mr)) (bs (tracked-budgets))
+      (t (let* ((mr (collect-ext-ml root dir)) (rows (car mr)) (rfails (check-nested-markers dir (list (cons "" nil)) (cdr mr))) (bs (tracked-budgets))
               (top-h-b (sum-col-mode rows 1 2 0))
               (ptx-src-b (sum-col-mode rows 1 1 0))
               (ptx-lit-b (sum-col-mode rows 2 1 0))

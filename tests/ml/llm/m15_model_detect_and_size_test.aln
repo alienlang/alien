@@ -1747,6 +1747,208 @@
       (check-probes d "size-lex-r51: Sol R50 M3 4096 closed alternating #undef blocks scale linearly (0 B)"
         ("sub/r51_m3.c" (r51-mk-alt-undef 4096 0 nil) z0?)))))
 
+;; Plain-data module `mod` holding one n-byte string: no PTX and no import, so only the import graph can charge it.
+(def- topic-mod ((mod str) (n i64)) -> str
+  (cat "(module " mod " (export big) (def big () -> str \"" (s/repeat "x" n) "\"))\n"))
+
+;; Marked `ext/ml/kernels` package whose PTX entry `emit_ml_ptx.aln` imports module `mod`, plus the files `fx` below it.
+(def- topic-pkg ((mod str) (fx (list (pair str str)))) -> (list (pair str str))
+  (cons (cons "ext/ml/kernels/TOPIC-FOLDERS" "alien-topic-folders 1\n")
+        (cons (cons "ext/ml/kernels/emit_ml_ptx.aln"
+                    (cat "(import " mod " :as h)\n(def main () -> str (cat \".version 8.0\\n.target sm_80\\n.entry k() {}\" (h/big)))\n"))
+              fx)))
+
+;; PTX entry module `tf_e` that imports module `imp`.
+(def- topic-entry ((imp str)) -> str
+  (cat "(module tf_e (import " imp ") (def p () -> str \".version 8.0\\n.target sm_80\\n\"))\n"))
+
+;; Module `mod` that only imports module `imp`: no PTX and no strings of its own.
+(def- topic-wrap ((mod str) (imp str)) -> str
+  (cat "(module " mod " (export big) (import " imp " :as i) (def big () -> str (i/big)))\n"))
+
+;; Topic folders: imports of a `TOPIC-FOLDERS` package reach `<topic>_mods/`, so a duplicate `.aln`/`.als` module, a
+;; module over the 64 KiB per-file ceiling, and a bad topic folder all fail closed. `tf_h` is the imported helper.
+(def-size-test test-size-topic-folders "m15-size-topic" (d ml subd)
+  (let* ((ok (topic-mod "tf_h" 100))
+         (big (topic-mod "tf_h" 70000))
+         (in-a "ext/ml/kernels/a_mods/tf_h.aln")
+         (over "a_mods/tf_h.aln: Pure-Alien .aln PTX emitter exceeds per-file ceiling")
+         (dup "[FAIL] kernels/a_mods/tf_h.aln: duplicate .aln/.als module imported by kernels/emit_ml_ptx.aln"))
+    (check-list
+      (check-probes d "size-topic: small topic-folder helper passes and is counted as reached"
+        (:root-bin (topic-pkg "tf_h" (list (cons in-a ok))) (:ok "2 .aln PTX emitters")))
+      (check-probes d "size-topic: duplicate .aln/.als module in one topic folder is refused"
+        (:root-bin (topic-pkg "tf_h" (list (cons in-a ok) (cons "ext/ml/kernels/a_mods/tf_h.als" ok))) (:rc1 dup)))
+      (check-probes d "size-topic: duplicate .aln/.als module across flat and topic folder is refused (both orders)"
+        (:root-bin (topic-pkg "tf_h" (list (cons in-a ok) (cons "ext/ml/kernels/tf_h.als" ok))) (:rc1 dup))
+        (:root-bin (topic-pkg "tf_h" (list (cons "ext/ml/kernels/tf_h.aln" ok) (cons "ext/ml/kernels/a_mods/tf_h.als" ok)))
+                   (:rc1 "[FAIL] kernels/a_mods/tf_h.als: duplicate .aln/.als module imported by kernels/emit_ml_ptx.aln")))
+      (check-probes d "size-topic: duplicate module across two topic folders is refused (.aln/.als and .aln/.aln)"
+        (:root-bin (topic-pkg "tf_h" (list (cons in-a ok) (cons "ext/ml/kernels/b_mods/tf_h.als" ok))) (:rc1 dup))
+        (:root-bin (topic-pkg "tf_h" (list (cons in-a ok) (cons "ext/ml/kernels/b_mods/tf_h.aln" ok))) (:rc1 dup)))
+      (check-probes d "size-topic: 70 KB and 300 KB plain-data topic-folder modules are reached and refused"
+        (:root-bin (topic-pkg "tf_h" (list (cons in-a big))) (:rc1 over))
+        (:root-bin (topic-pkg "tf_h" (list (cons in-a (topic-mod "tf_h" 300000)))) (:rc1 over)))
+      (check-probes d "size-topic: >1 MiB topic-folder module is refused as oversized"
+        (:root-bin (topic-pkg "tf_h" (list (cons in-a (topic-mod "tf_h" 1100000)))) (:rc1 "a_mods/tf_h.aln: oversized .aln/.als module")))
+      (check-probes d "size-topic: a topic-folder PTX entry reaches a 70 KB flat module and a 70 KB module of another topic"
+        (:root-bin (list (cons "ext/ml/kernels/TOPIC-FOLDERS" "alien-topic-folders 1\n") (cons "ext/ml/kernels/tf_h.aln" big)
+                         (cons "ext/ml/kernels/b_mods/tf_e.aln" "(module tf_e (import tf_h) (def p () -> str \".version 8.0\\n.target sm_80\\n\"))\n"))
+                   (:rc1 "kernels/tf_h.aln: Pure-Alien .aln PTX emitter exceeds"))
+        (:root-bin (list (cons "ext/ml/kernels/TOPIC-FOLDERS" "alien-topic-folders 1\n") (cons in-a big)
+                         (cons "ext/ml/kernels/b_mods/tf_e.aln" "(module tf_e (import tf_h) (def p () -> str \".version 8.0\\n.target sm_80\\n\"))\n"))
+                   (:rc1 over)))
+      (check-probes d "size-topic: dotted import reaches pkg/ and pkg/<topic>_mods/ modules"
+        (:root-bin (topic-pkg "pkg.tf_h" (list (cons "ext/ml/kernels/pkg/tf_h.aln" (topic-mod "pkg.tf_h" 70000)))) (:rc1 "pkg/tf_h.aln: Pure-Alien .aln PTX emitter exceeds"))
+        (:root-bin (topic-pkg "pkg.tf_h" (list (cons "ext/ml/kernels/pkg/a_mods/tf_h.aln" (topic-mod "pkg.tf_h" 70000)))) (:rc1 "pkg/a_mods/tf_h.aln: Pure-Alien .aln PTX emitter exceeds")))
+      (check-probes d "size-topic: an unknown marker version is refused"
+        (:root-bin (append (topic-pkg "tf_h" (list (cons in-a ok))) (list (cons "ext/ml/kernels/TOPIC-FOLDERS" "alien-topic-folders 2\n")))
+                   (:rc1 "[FAIL] kernels/TOPIC-FOLDERS: refused module path" "unsupported topic folder marker")))
+      (let* ((lnk (sh/path-join ml "kernels/l_mods"))
+             (ln (sh/exec-cmd (list "ln" "-s" subd lnk) ""))
+             (r (probe-root-fx d (topic-pkg "tf_h" (list (cons in-a ok))) t)))
+        (sh/rm-rf lnk)
+        (check "size-topic: a symlinked topic folder stops the import lookup"
+               (and (fx= (at ln 0) 0) (rc1-all? r (list "[FAIL] kernels/l_mods: refused module path" "topic folder is not a real directory")))))
+      (check-probes d "size-topic: an invalid topic folder name is refused"
+        (:root-bin (topic-pkg "tf_h" (list (cons in-a ok) (cons "ext/ml/kernels/Bad_mods/x.txt" "x\n"))) (:rc1 "[FAIL] kernels/Bad_mods: refused module path" "invalid topic folder name"))))))
+
+;; Search order of `alien-run --lib-dir lib --lib-dir ext/ml/kernels`: the entry directory by exact path, `lib/`, then
+;; `ext/ml/kernels`. In each check a small module or a cache key would hide a 70 KB module from a wrong order.
+(def-size-test test-size-import-order "m15-size-order" (d ml subd)
+  (let* ((ok (topic-mod "tf_h" 100))
+         (big (topic-mod "tf_h" 70000))
+         (mark (cons "ext/ml/kernels/TOPIC-FOLDERS" "alien-topic-folders 1\n"))
+         (flat (cons "ext/ml/kernels/tf_h.aln" big))
+         (in-b (cons "ext/ml/kernels/b_mods/tf_h.aln" big))
+         (lib-big (list (cons "lib/tf_h.aln" (topic-wrap "tf_h" "tf_b"))
+                        (cons "ext/ml/kernels/c_mods/tf_b.aln" (topic-mod "tf_b" 70000))))
+         (over "tf_h.aln: Pure-Alien .aln PTX emitter exceeds per-file ceiling")
+         (nested (lambda ((pkg str)) -> str (cat "[FAIL] kernels/" pkg "TOPIC-FOLDERS: nested topic folder marker"))))
+    (check-list
+      (check-probes d "size-order: lib/ wins over a topic folder, and a file beside the entry wins over lib/"
+        (:root-bin (topic-pkg "tf_h" (cons (cons "ext/ml/kernels/a_mods/tf_h.aln" ok) lib-big))
+                   (:rc1 "kernels/c_mods/tf_b.aln: Pure-Alien .aln PTX emitter exceeds per-file ceiling"))
+        (:root-bin (topic-pkg "tf_h" (cons (cons "ext/ml/kernels/tf_h.aln" ok) lib-big)) (:ok "2 .aln PTX emitters")))
+      (check-probes d "size-order: a TOPIC-FOLDERS file in a folder below a marked root is refused, and kernels/ is searched"
+        (:root-bin (list mark (cons "ext/ml/kernels/pkg/TOPIC-FOLDERS" "alien-topic-folders 1\n")
+                         (cons "ext/ml/kernels/helper.aln" (topic-mod "helper" 70000))
+                         (cons "ext/ml/kernels/pkg/a_mods/helper.aln" (topic-mod "helper" 1))
+                         (cons "ext/ml/kernels/pkg/entry.aln" (topic-entry "helper")))
+                   (:rc1 (nested "pkg/") "[FAIL] kernels/helper.aln: Pure-Alien .aln PTX emitter exceeds per-file ceiling")))
+      (check-probes d "size-order: a TOPIC-FOLDERS file in a topic folder, deeper down, or with no module near it is refused"
+        (:root-bin (list mark flat (cons "ext/ml/kernels/a_mods/TOPIC-FOLDERS" "alien-topic-folders 1\n")
+                         (cons "ext/ml/kernels/a_mods/tf_e.aln" (topic-entry "tf_h"))
+                         (cons "ext/ml/kernels/a_mods/b_mods/tf_h.aln" ok))
+                   (:rc1 (nested "a_mods/") (cat "[FAIL] kernels/" over)))
+        (:root-bin (list mark (cons "ext/ml/kernels/a_mods/TOPIC-FOLDERS" "alien-topic-folders 2\n")) (:rc1 (nested "a_mods/")))
+        (:root-bin (list mark (cons "ext/ml/kernels/x/y/TOPIC-FOLDERS" "")) (:rc1 (nested "x/y/")))
+        (:root-bin (list mark (cons "ext/ml/TOPIC-FOLDERS" "alien-topic-folders 1\n")) (:rc1 (nested ""))))
+      (check-probes d "size-order: TOPIC-FOLDERS files in two sibling folders pass"
+        (:root-bin (list mark (cons "ext/ml/other/TOPIC-FOLDERS" "alien-topic-folders 1\n")) (:ok "[PASS]")))
+      (let* ((pkg (sh/path-join ml "kernels/pkg"))
+             (tf (sh/path-join pkg "TOPIC-FOLDERS"))
+             (mk (sh/exec-cmd (list "mkdir" "-p" tf) ""))
+             (r1 (probe-root-fx d (list mark) t))
+             (_ (sh/rm-rf tf))
+             (l2 (sh/exec-cmd (list "ln" "-s" "../TOPIC-FOLDERS" tf) ""))
+             (r2 (probe-root-fx d (list mark) t))
+             (l3 (sh/exec-cmd (list "ln" "-sfn" "nowhere" tf) ""))
+             (r3 (probe-root-fx d (list mark) t))
+             (want (list (nested "pkg/"))))
+        (sh/rm-rf pkg)
+        (check "size-order: a nested TOPIC-FOLDERS directory, link, or dangling link is refused"
+               (and (fx= (fx+ (at mk 0) (fx+ (at l2 0) (at l3 0))) 0)
+                    (rc1-all? r1 want) (rc1-all? r2 want) (rc1-all? r3 want))))
+      (check-probes d "size-order: entries in pkg/ and pkg/a_mods/ search the marked kernels/ root"
+        (:root-bin (list mark flat (cons "ext/ml/kernels/pkg/tf_e.aln" (topic-entry "tf_h"))) (:rc1 (cat "[FAIL] kernels/" over)))
+        (:root-bin (list mark in-b (cons "ext/ml/kernels/pkg/tf_e.aln" (topic-entry "tf_h"))) (:rc1 (cat "[FAIL] kernels/b_mods/" over)))
+        (:root-bin (list mark in-b (cons "ext/ml/kernels/pkg/a_mods/tf_e.aln" (topic-entry "tf_h"))) (:rc1 (cat "[FAIL] kernels/b_mods/" over))))
+      (check-probes d "size-order: the other extension in a library root is refused even when a file beside the entry wins"
+        (:root-bin (topic-pkg "tf_h" (list (cons "ext/ml/kernels/tf_h.aln" ok) (cons "lib/tf_h.als" ok)))
+                   (:rc1 "[FAIL] kernels/tf_h.aln: duplicate .aln/.als module"))
+        (:root-bin (list mark (cons "ext/ml/kernels/pkg/tf_e.aln" (topic-entry "tf_h")) (cons "ext/ml/kernels/pkg/tf_h.aln" ok)
+                         (cons "ext/ml/kernels/b_mods/tf_h.als" ok))
+                   (:rc1 "[FAIL] kernels/pkg/tf_h.aln: duplicate .aln/.als module")))
+      (check-probes d "size-order: modules named dir:tf_d and lib:tf_w do not collide with cache or graph keys"
+        (:root-bin (list (cons "ext/ml/tf_d.aln/tf_e.aln" (topic-entry "dir:tf_d")) (cons "ext/ml/tf_d.aln/tf_h.aln" big)
+                         (cons "lib/dir:tf_d.aln" (topic-wrap "dir:tf_d" "tf_h")))
+                   (:rc1 (cat "[FAIL] tf_d.aln/" over)))
+        (:root-bin (list (cons "ext/ml/tf_e.aln" (topic-entry "tf_w")) (cons "ext/ml/tf_h.aln" big)
+                         (cons "ext/ml/lib:tf_w.aln" "(module lib:tf_w (def z () -> i64 0))\n")
+                         (cons "lib/tf_w.aln" (topic-wrap "tf_w" "tf_h")))
+                   (:rc1 (cat "[FAIL] " over)))))))
+
+;; The builds search `ext/ml/kernels` for every entry, wherever a `TOPIC-FOLDERS` file is. Two topic folders that hold one
+;; module are refused even when a file at an exact path wins. Each 70 KB helper stands for bytes the compiler would load.
+(def-size-test test-size-kernels-root "m15-size-kroot" (d ml subd)
+  (let* ((ok (topic-mod "tf_h" 100))
+         (mark (cons "ext/ml/kernels/TOPIC-FOLDERS" "alien-topic-folders 1\n"))
+         (up (cons "ext/ml/TOPIC-FOLDERS" "alien-topic-folders 1\n"))
+         (flat (cons "ext/ml/kernels/tf_h.aln" (topic-mod "tf_h" 70000)))
+         (pkg-e (cons "ext/ml/kernels/pkg/tf_e.aln" (topic-entry "tf_h")))
+         (sib-e (cons "ext/ml/other/tf_e.aln" (topic-entry "tf_h")))
+         (in-a (cons "ext/ml/kernels/a_mods/tf_h.aln" ok))
+         (in-b (cons "ext/ml/kernels/b_mods/tf_h.aln" ok))
+         (over "tf_h.aln: Pure-Alien .aln PTX emitter exceeds per-file ceiling")
+         (dup "[FAIL] kernels/a_mods/tf_h.aln: duplicate .aln/.als module imported by "))
+    (check-list
+      (check-probes d "size-kroot: kernels/pkg/ and sibling entries reach kernels/tf_h.aln with the only marker in ext/ml/"
+        (:root-bin (list up flat pkg-e) (:rc1 (cat "[FAIL] kernels/" over)))
+        (:root-bin (list up flat sib-e) (:rc1 (cat "[FAIL] kernels/" over))))
+      (check-probes d "size-kroot: kernels/pkg/ and sibling entries reach kernels/tf_h.aln without any marker"
+        (:root-bin (list flat pkg-e) (:rc1 (cat "[FAIL] kernels/" over)))
+        (:root-bin (list flat sib-e) (:rc1 (cat "[FAIL] kernels/" over))))
+      (check-probes d "size-kroot: a sibling entry reaches a topic folder of kernels/"
+        (:root-bin (list mark sib-e (cons "ext/ml/kernels/b_mods/tf_h.aln" (topic-mod "tf_h" 70000))) (:rc1 (cat "[FAIL] kernels/b_mods/" over))))
+      (check-probes d "size-kroot: two topic copies are refused beside a flat module of the entry, of kernels/ or of lib/"
+        (:root-bin (topic-pkg "tf_h" (list (cons "ext/ml/kernels/tf_h.aln" ok) in-a in-b)) (:rc1 (cat dup "kernels/emit_ml_ptx.aln")))
+        (:root-bin (list mark sib-e (cons "ext/ml/kernels/tf_h.aln" ok) in-a in-b) (:rc1 (cat dup "other/tf_e.aln")))
+        (:root-bin (topic-pkg "tf_h" (list (cons "lib/tf_h.aln" ok) (cons "ext/ml/kernels/tf_h.aln" ok) in-a in-b)) (:rc1 (cat dup "kernels/emit_ml_ptx.aln")))
+        (:root-bin (topic-pkg "pkg.tf_h" (pkg-copies (list "" "a_mods/" "b_mods/"))) (:rc1 "[FAIL] kernels/pkg/a_mods/tf_h.aln: duplicate .aln/.als module")))
+      (check-probes d "size-kroot: a flat module beside one topic copy passes, as the compiler takes the flat one"
+        (:root-bin (topic-pkg "tf_h" (list (cons "ext/ml/kernels/tf_h.aln" ok) in-a)) (:ok "2 .aln PTX emitters"))))))
+
+;; Small module `pkg.tf_h` in each folder `dirs` of `ext/ml/kernels/pkg/`.
+(def- pkg-copies ((dirs (list str))) -> (list (pair str str))
+  (if (null dirs) nil
+    (cons (cons (cat "ext/ml/kernels/pkg/" (car dirs) "tf_h.aln") (topic-mod "pkg.tf_h" 100)) (pkg-copies (cdr dirs)))))
+
+;; Exit code of `git -C d` with arguments `args`.
+(def- git-rc ((d str) (args (list str))) -> i64 !exec
+  (at (sh/exec-cmd (append (list "git" "-C" d) args) "") 0))
+
+;; The compiler loads a module that git ignores or does not track, so an import that reaches one is refused.
+(def-size-test test-size-unlisted "m15-size-unlisted" (d ml subd)
+  (let* ((big (topic-mod "__pycache__.tf_h" 70000))
+         (in-pc "ext/ml/kernels/__pycache__/a_mods/tf_h.aln")
+         (hid (topic-pkg "__pycache__.tf_h" (list (cons in-pc big))))
+         (want (list "[FAIL] kernels/__pycache__/a_mods/tf_h.aln: ignored or untracked .aln/.als module imported by kernels/emit_ml_ptx.aln"))
+         (r-walk (probe-root-fx d hid t))
+         (has-git (fx= (at (sh/exec-cmd (list "git" "--version") "") 0) 0)))
+    (check-list
+      (check "size-unlisted: a reached module in kernels/__pycache__/a_mods/ is refused outside git" (rc1-all? r-walk want))
+      (if (not has-git) (progn (print "[SKIP] size-unlisted: git unavailable") 0)
+        (let* ((_ (wr! d ".gitignore" "__pycache__/\next/ml/kernels/gen.als\n"))
+               (g1 (git-rc d (list "init" "-q")))
+               (g2 (git-rc d (list "add" ".")))
+               (r-ign (probe-root-fx d hid t))
+               (r-als (probe-root-fx d (topic-pkg "gen" (list (cons "ext/ml/kernels/gen.als" (topic-mod "gen" 100)))) t))
+               (r-new (probe-root-fx d (topic-pkg "tf_h" (list (cons "ext/ml/kernels/a_mods/tf_h.aln" (topic-mod "tf_h" 100)))) t))
+               (r-idle (probe-root-fx d (list (cons in-pc big)) t))
+               (_ (wr-many! d hid))
+               (g3 (git-rc d (list "add" "-f" in-pc)))
+               (r-trk (run-size-d d)))
+          (check-list
+            (check "size-unlisted: reached modules that git ignores are refused (topic folder and flat .als)"
+                   (and (fx= (fx+ g1 g2) 0) (rc1-all? r-ign want)
+                        (rc1-all? r-als (list "[FAIL] kernels/gen.als: ignored or untracked .aln/.als module"))))
+            (check "size-unlisted: a reached module that git does not track is refused"
+                   (rc1-all? r-new (list "[FAIL] kernels/a_mods/tf_h.aln: ignored or untracked .aln/.als module")))
+            (check "size-unlisted: an ignored module that no import reaches passes, and a tracked one is measured"
+                   (and (ok? r-idle "[PASS]") (fx= g3 0)
+                        (rc1-all? r-trk (list "__pycache__/a_mods/tf_h.aln: Pure-Alien .aln PTX emitter exceeds per-file ceiling"))))))))))
+
 ;; Runs every section; raises on any failure so the process exit status reports it.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((fails (check-list (test-arch) (test-formats) (test-sizes) (test-select) (test-errors)
@@ -1759,7 +1961,8 @@
                            (test-size-lexer-r39) (test-size-lexer-r42) (test-size-lexer-r43) (test-size-lexer-r44)
                            (test-size-lexer-r45) (test-size-lexer-r46) (test-size-lexer-r47) (test-size-lexer-r48)
                            (test-size-lexer-r49a) (test-size-lexer-r49b) (test-size-lexer-r50a) (test-size-lexer-r50b)
-                           (test-size-lexer-r51) (test-size-fs) (test-size-nogit) (test-size-git))))
+                           (test-size-lexer-r51) (test-size-topic-folders) (test-size-import-order) (test-size-kernels-root)
+                           (test-size-unlisted) (test-size-fs) (test-size-nogit) (test-size-git))))
     (if (fx= fails 0)
       (progn (print "M15_MODEL_DETECT_AND_SIZE_PASSED") 0)
       (error (cat "m15 model detect & size: " (str fails) " check(s) failed")))))
