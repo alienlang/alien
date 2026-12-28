@@ -1694,6 +1694,12 @@ vsubnE:10955+65024 yucy:1102")
       (lambda () -> bool (let ((xs (split-on (legacy-names) 32 0 0 nil))) (and (fx= (length xs) 106) (names-ok? xs t)))))
     (probe "semicolon-only references of every length bucket"
       (lambda () -> bool (let ((xs (split-on (semi-names) 32 0 0 nil))) (and (fx= (length xs) 135) (names-ok? xs nil)))))
+    (probe "compressed name records skip whole suffixes and keep the code-point ordinal"
+      (lambda () -> bool
+        (and (equal (em "CounterClockwiseContourIntegral;") "8755 0 32")
+             (equal (em "NotEqualTilde;") "8770 824 14")
+             (equal (em "CounterClockwiseContourIntegra;") "0 0 0")
+             (equal (em "NotEqualTildeX;") "0 0 0"))))
     (probe "reference matching on random strings" (lambda () -> bool (fx= (em-random 20261227 30000 7) 381683934602)))
     (probe "unmatched and unfinished references"
       (lambda () -> bool
@@ -1742,6 +1748,35 @@ vsubnE:10955+65024 yucy:1102")
                            "<html><head></head><frameset><frame></frameset></html>" "<html><head></head><body><template><td>x</template></body></html>" "<html><head"
                            "<html><head></head><body>&notit; &ampx <a title=\"&amp;&lt\">y</a></body></html>" (cat "<html><head></head><body>" (bytes-byte 0) "</body></html>"))))))))
 
+;; True when the fast path and the standard tree builder agree on each tag name of xs followed directly by each delimiter, a
+;; slash or more name bytes.
+(def- name-ends-same? ((xs (list str))) -> bool
+  (or (null xs)
+      (let* ((nm (car xs))
+             (go (lambda ((end str)) -> bool
+                   (same-parse? (cat "<!DOCTYPE html><html><head></head><body><p>a</p><" nm end "b</" nm "><p>c</p></body></html>")))))
+        (and (go ">") (go " >") (go "\n>") (go "/>") (go "/ id=q>") (go "/x>") (go " id=q>") (go "x>") (go "x >") (go "x/>") (go "xy>") (go "->")
+             (name-ends-same? (cdr xs))))))
+
+;; The byte right after a 5 to 7 byte tag name on the fast path: only a delimiter ends the name, and a slash is never kept as text.
+(def- tag-name-end-regress ((fails (list str))) -> (list str) !try
+  (let ((body? (lambda ((src str) (want str)) -> bool
+                 (let ((hd "<!DOCTYPE html><html><head></head><body>") (tl "</body></html>"))
+                   (equal (out-of (h/html-serialize (doc-of (h/html-parse (cat hd src tl))))) (cat hd want tl))))))
+    (->> fails
+      (probe "a longer name that starts like a known tag is its own element"
+        (lambda () -> bool
+          (and (body? "<sectionx>a</sectionx>" "<sectionx>a</sectionx>") (body? "<tablex>a</tablex>" "<tablex>a</tablex>")
+               (body? "<inputx>a</inputx>" "<inputx>a</inputx>") (body? "<sectionx id=\"q\">a</sectionx>" "<sectionx id=\"q\">a</sectionx>"))))
+      (probe "a slash right after a known name ends the name and is dropped"
+        (lambda () -> bool
+          (and (body? "<input/>a" "<input>a") (body? "<section/>a</section>b" "<section>a</section>b")
+               (body? "<table/><tr><td>a</table>b" "<table><tbody><tr><td>a</td></tr></tbody></table>b")
+               (body? "<input/id=\"q\">a" "<input id=\"q\">a"))))
+      (probe "fast and standard parses agree on every byte after a 5 to 7 byte name"
+        (lambda () -> bool
+          (name-ends-same? (list "table" "tbody" "thead" "title" "style" "input" "script" "button" "header" "footer" "section")))))))
+
 ;; Element handles of xs, in order.
 (def- elements-of ((d h/HtmlDoc) (xs (list i64)) (acc (list i64))) -> (list i64)
   (if (null xs) (reverse acc) (elements-of d (cdr xs) (if (eq (h/html-node-kind d (car xs)) 'element) (cons (car xs) acc) acc))))
@@ -1755,6 +1790,12 @@ vsubnE:10955+65024 yucy:1102")
       (probe "elements of moved nodes in document order"
         (lambda () -> bool (and (walk? (h/html-parse s)) (walk? (h/html-parse (cat "<!DOCTYPE html>" s))) (walk? (h/html-parse-fragment s)) (walk? (h/html-parse ""))
                                 (null (h/html-elements (doc-of (h/html-parse-fragment "")))))))
+      (probe "standard tree numbering excludes non-elements and keeps ancestor signatures"
+        (lambda () -> bool
+          (let* ((src "<div><p CLASS='a' id=one>x</p><!-- c -->gap<p class=b id=two><i>y</i></p></div>")
+                 (d (doc-of (h/html-parse-opts-std src (h/html-default-limits))))
+                 (xs (ids (css/css-query-all d "p.a#one:first-child + p.b#two:nth-child(2) > i"))))
+            (and (fx= (length xs) 1) (equal (h/html-text-content d (car xs)) "y")))))
       (probe "character tokens next to each other make one text node"
         (lambda () -> bool
           (let* ((d (doc-of (h/html-parse-fragment (cat "a</x>&amp;b<!--c-->d" (bytes-byte 0) "e")))) (xs (h/html-children d (h/html-document d))))
@@ -1776,6 +1817,6 @@ vsubnE:10955+65024 yucy:1102")
                              (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)
                              (fp-unpacked-regress) (strarr-bigo-regress) (tok-fuel-regress)
                              (ser-escape-regress) (ser-buffer-regress) (svg-case-regress) (ent-names-regress)
-                             (no-doctype-regress) (elements-regress)))))
+                             (no-doctype-regress) (tag-name-end-regress) (elements-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

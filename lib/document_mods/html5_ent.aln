@@ -1,6 +1,6 @@
 ;;; WHATWG HTML named character references (the complete 2,231-entry table, stored as 2,125 names with a flag for
-;;; the legacy names that may omit `;`) and numeric reference decoding, expanded at compile time into 40-byte sorted
-;;; records searched without allocation.
+;;; the legacy names that may omit `;`) and numeric reference decoding. The compressed tables are built at compile
+;;; time and searched without allocation.
 (module html5_ent
   (export html-entity-match html-numeric-ref html-push-utf8 html-decode-refs html-ref-needs-decode?
           html-decode-refs-i64 html-ref-needs-decode-i64? html-decode-into-buf html-decode-into-u8 html-decode-into-u8-fast
@@ -271,7 +271,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; Expands the packed text table (name, `=` for a legacy name that may omit `;`, else `:`, then one or two hex
   ;; code points joined by `.`) into a compact split-legacy + Upper/Lower-folded delta-varint blob (100% lossless):
   ;;   [0..2)         u16le leg-end    (byte offset after the 106 legacy records)
-  ;;   [2..4)         u16le ul-end     (byte offset after the 101 Char-0 Upper/Lower-paired names, d=+1 if cp<512 else +32)
+  ;;   [2..4)         u16le ul-end     (byte offset after the 99 Char-0 Upper/Lower-paired names, d=+1 if cp<512 else +32)
   ;;   [4..6)         u16le d-base     (byte offset where 7-bit LEB128 cp1 deltas begin)
   ;;   [6..8)         u16le ul-d-base  (delta offset where ul-pair deltas begin, equal to d-base)
   ;;   [8..10)        u16le ul-d-end   (delta offset where remaining single-cp deltas begin)
@@ -280,7 +280,8 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;;   [20..56)       u16le name and delta offsets of the 8 length buckets and their end
   ;;   [56..115)      number of legacy records whose first byte is below `A` + k, for k in 0..58
   ;;   [115..leg-end) legacy records in name order: 6 name bytes padded with NUL, then the scalar (all are below 256)
-  ;;   [leg-end..d-base) names (`nmu` padded with NUL to 7 bytes, fixed buckets `0..6`, token-compressed `b=7` & `nm2`)
+  ;;   [leg-end..d-base) names (`nmu` padded with NUL to 7 bytes, fixed buckets `0..6`, token-compressed `b=7` & `nm2`).
+  ;;   Each token-compressed record begins with its first letter and the byte length of its encoded suffix.
   ;;   [d-base..end)  7-bit LEB128 cp1 deltas within each sorted run.
   (defmacro ent-records ()
     (let* ((src (cat (ent-src-1) "\n" (ent-src-2)))
@@ -294,7 +295,9 @@ zscr:1D4CF zwj:200D zwnj:200C")
                       (if (>= di edn) s
                         (let* ((sep (bytes-find-byte eds di 124)) (e (if (< sep 0) edn sep)))
                           (self self (rep1 rep1 s (sub eds di e) (bytes-byte code) 0 nil) (+ e 1) (+ code 1))))))
-           (enc-tail (lambda (nm) (if (<= (len nm) 1) nm (cat (sub nm 0 1) (enc-sub enc-sub (sub nm 1 (len nm)) 0 1)))))
+           (enc-name (lambda (nm)
+                       (let ((tail (enc-sub enc-sub (sub nm 1 (len nm)) 0 1)))
+                         (cat (sub nm 0 1) (cat (bytes-byte (len tail)) tail)))))
            (hexd (lambda (c) (if (<= c 57) (- c 48) (- c 55))))
            (hexn (lambda (self i b acc)
                    (if (or (>= i b) (= (byte src i) 46)) acc (self self (+ i 1) b (+ (* acc 16) (hexd (byte src i)))))))
@@ -393,13 +396,13 @@ zscr:1D4CF zwj:200D zwnj:200C")
                        (if (null xs) (cons nms dts)
                          (let* ((e (car xs)) (g (car e)) (cp (car (cdr e))) (nm (cdr (cdr e)))
                                 (p0 (if (= g lgrp) prev 0))
-                                (n1 (if (= g 7) (cons " " (cons (enc-tail nm) nms)) (cons nm nms))))
+                                (n1 (cons (if (= g 7) (enc-name nm) nm) nms)))
                            (self self (cdr xs) cp g n1 (cons (enc-var enc-var (- cp p0) nil) dts))))))
            (emit-prs (lambda (self xs prev prev-g nms ds)
                        (if (null xs) (cons nms ds)
                          (let* ((e (car xs)) (g (car e)) (cp1 (car (cdr e))) (nm (cdr (cdr e)))
                                 (p0 (if (= g prev-g) prev 0)))
-                           (self self (cdr xs) cp1 g (cons (cat (enc-tail nm) " ") nms)
+                           (self self (cdr xs) cp1 g (cons (enc-name nm) nms)
                                  (cons (enc-var enc-var (- cp1 p0) nil) ds))))))
            (gu (emit-grp emit-grp (retag retag s-ul  0 nil) 0 0 nil nil))
            (g1 (emit-sng emit-sng t-sng 0 -1 nil nil))
@@ -419,7 +422,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
                         ((>= b 8) (bytes-concat (reverse acc)))
                         ((and (< b 8) (not (null xs)) (= (car (car xs)) b))
                          (let* ((e (car xs)) (cp (car (cdr e))) (nm (cdr (cdr e))) (d (- cp prev))
-                                (step (if (= b 7) (+ (len (enc-tail nm)) 1) (len nm))))
+                                (step (if (= b 7) (len (enc-name nm)) (len nm))))
                            (self self (cdr xs) b (+ no step) (+ do (vlen d)) cp acc)))
                         (t (let ((a1 (cons (u16b do) (cons (u16b no) acc))))
                              (self self xs (+ b 1) no do 0 a1))))))
@@ -477,24 +480,21 @@ zscr:1D4CF zwj:200D zwnj:200C")
           (let* ((d (ent-tok-dict)) (offs (make-dict-offs)) (a (b-at offs (fx- b 1))) (dl (fx- (fx- (b-at offs b) a) 1)))
             (and (fx<= (fx+ k dl) ln) (ent-eq? d a s (fx+ i k) dl 0) (ent-eq-tok? tb (fx+ off 1) end s i ln (fx+ k dl))))))))
 
-  ;; First name of the space-delimited names `tb[nm..hi)` that starts with byte `c0`, as `start | end << 16 | ordinal << 32` with
-  ;; ordinals from `idx` at nm, or -1. The space that ends the name at nm is sought from pos, seven bytes at a time: name bytes are
-  ;; ASCII, so nothing before that space sets a high bit, and the deltas after the names keep the reads in range.
-  (def- next-name ((tb str) (nm i64) (pos i64) (hi i64) (idx i64) (c0 i64)) -> i64
+  ;; Skips compressed records by length until the first letter matches. Packs the suffix bounds and
+  ;; delta-stream ordinal, or returns -1 at the end of the bucket.
+  (def- next-name ((tb str) (nm i64) (hi i64) (idx i64) (c0 i64)) -> i64
     (if (fx>= nm hi) -1
-      (let ((h (fxand (fx- (fxxor (bytes-u56-at tb pos) 9042521604759584) 282578800148737) 36170086419038336)))
-        (if (fx= h 0) (next-name tb nm (fx+ pos 7) hi idx c0)
-          (let ((e (fx+ pos (fxshr (i64-ctz h) 3))))
-            (if (fx= (b-at tb nm) c0) (fxor nm (fxor (fxshl e 16) (fxshl idx 32)))
-              (next-name tb (fx+ e 1) (fx+ e 1) hi (fx+ idx 1) c0)))))))
+      (let* ((w (bytes-u16-at tb nm)) (a (fx+ nm 2)) (b (fx+ a (fxshr w 8))))
+        (if (fx= (fxand w 255) c0) (fxor a (fxor (fxshl b 16) (fxshl idx 32)))
+          (next-name tb b hi (fx+ idx 1) c0)))))
 
-  ;; Zero-alloc search among the token-encoded names `tb[nm..hi)` for first byte `c0` followed by `s[i+1..i+r)`, returning its
-  ;; ordinal (counted from `idx` at nm) or `-1`.
+  ;; Compares the suffix of each candidate and returns its ordinal in the delta stream, or -1.
   (def- find-ent-idx ((tb str) (nm i64) (hi i64) (idx i64) (s str) (i i64) (r i64) (c0 i64)) -> i64
-    (let ((w (next-name tb nm nm hi idx c0)))
+    (let ((w (next-name tb nm hi idx c0)))
       (if (fx< w 0) -1
-        (let ((e (fxand (fxshr w 16) 65535)) (k (fxshr w 32)))
-          (if (ent-eq-tok? tb (fx+ (fxand w 65535) 1) e s (fx+ i 1) (fx- r 1) 0) k (find-ent-idx tb (fx+ e 1) hi (fx+ k 1) s i r c0))))))
+        (let ((b (fxand (fxshr w 16) 65535)) (k (fxshr w 32)))
+          (if (ent-eq-tok? tb (fxand w 65535) b s (fx+ i 1) (fx- r 1) 0) k
+            (find-ent-idx tb b hi (fx+ k 1) s i r c0))))))
 
   ;; Little-endian word of the r (at most 7) bytes of s[i..), with zero above them.
   (def- name-key ((s str) (i i64) (r i64) (acc i64)) -> i64
