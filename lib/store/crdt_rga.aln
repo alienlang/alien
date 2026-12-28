@@ -817,7 +817,12 @@
             (bind ((ci i64) (bi i64) (ser i64) (off i64) (b u8-vec))
                   (skip-blk-doc d ci0 bi0 s0b (d-buf d s0b) (if (fx>= qci 0) (fx+ qoff 1) 0) l r key)
               (if (fx<= (fx+ (blk-cnt b) k) (bmax))
-                (integrate-ins-flush d r rsl rm01 rm23 s l k orig txt ci bi ser b (d-meta d ser) off nvis nall)
+                (if (and (fx= rsl 0) (fx= l (fx+ (rgatext-clock d) 1)) (fx< ci 131072) (fx< ser 65534))
+                  ;; Readiness established the next local seq. Reuse the local overlay when its implied stamp also
+                  ;; matches, so replay does not clone the block directories for each insert.
+                  (let ((vp (fxor (fxshl k 53) (fxor (fxshl ser 29) (fxor (fxshl ci 12) (fxor (fxshl bi 6) off))))))
+                    (integrate-ins-local-cold d vp orig b (d-meta d ser) (d-chunk-vis32 d ci) txt))
+                  (integrate-ins-flush d r rsl rm01 rm23 s l k orig txt ci bi ser b (d-meta d ser) off nvis nall))
                 (let* ((ol0 (flush-lolog d))
                        (ol1 (if (and (not (blk-wide b)) (compact-ins-ok? r last-s last-l orig))
                               (cons (list (pack-o48 r s orig)) ol0) ol0)))
