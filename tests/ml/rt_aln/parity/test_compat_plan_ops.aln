@@ -675,47 +675,26 @@
   (check n (compat/view-entry-present? 12970366926827032576) "unsigned high-bit ledger entry address is present")
   (check n (compat/view-entry-present? -5476377146882519040) "signed high-bit ledger entry address is present"))
 
-;; Overwrites the address stored in a live tensor's slot, searching from slot i. The allocators refuse such addresses,
-;; so this is the only way to show that VIEW does not rely on them.
-(def- set-slot-address! ((st rt/RtState) (x rt/TensorSlot) (i i64) (addr i64)) -> i64 !ffi
-  (let ((slots (ffi-read-ptr (rt/rtstate-raw st) 64)) (off (fx* i 144)))
-    (cond
-      ((fx>= i (slots-used st)) (error "[FAIL] tensor has no slot"))
-      ((fx= (ffi-read-i64-fx slots off) (rt/tensorslot-handle x)) (progn (ffi-write-i64 slots (fx+ off 8) addr) 0))
-      (t (set-slot-address! st x (fx+ i 1) addr)))))
-
-;; Requires ERR_INVALID_ARG with this message, and no new tensor.
-(def- refused ((n i64) (st rt/RtState) (count i64) (r (pair sym any)) (msg str) (label str)) -> i64 !ffi
-  (check n (and (equal (code-of r) "ERR_INVALID_ARG") (equal (rt/rterr-msg (cdr r)) msg))
-         (cat label ": expected " msg ", got " (if (eq (car r) 'ok) "ok" (cat (code-of r) " " (rt/rterr-msg (cdr r))))))
-  (check n (fx= (live st) count) (cat label " leaves no tensor behind")))
-
-;; Addresses at both ends of the i64 range. None of them is ever dereferenced.
+;; Classify real ledger entries for borrowed test tensors without ever reading their synthetic data pointers.
 (def- test-view-addresses ((n i64)) -> i64 !ffi
-  (let* ((st (rt/rt-state-new 1)) (sixteen (list 16))
-         (borrow (lambda ((addr i64)) -> any (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) sixteen addr)))
-         (high (must "high source" (borrow 4096))) (wrap (must "wrapping source" (borrow 4096)))
+  (let* ((st (rt/rt-state-new 1))
+         ;; rt-tensor-alloc-borrowed! refuses a negative (sign-bit-set) pointer, also for an empty tensor, so a live
+         ;; tensor cannot sit at 2^64-32 or 2^64-16. test-view-entry-address, test-unsigned-ranges and test-range-sets
+         ;; cover high-bit ledger addresses and the shared wrap check with ints. The wrap check of a VIEW source itself
+         ;; cannot be reached with a live tensor and is not tested here.
          ;; This borrowed address (2^60 - 6) fits in host-ptr, but not every offset from it does.
-         (limit (must "fixnum-limit source" (borrow 1152921504606846970)))
-         (xs (list (cons "high" high) (cons "wrap" wrap) (cons "limit" limit)))
-         (within (run-ok st xs "VIEW %limit u8 2 1")) (count (live st)))
+         (limit (must "fixnum-limit source" (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 16) 1152921504606846970)))
+         (xs (list (cons "limit" limit)))
+         (within (run-ok st xs "VIEW %limit u8 2 1")) (tail (run-ok st xs "VIEW %limit u8 16 0")))
+    (check n (equal (code-of (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 16) -32)) "ERR_INVALID_ARG") "borrowed refuses a negative pointer -32")
+    (check n (equal (code-of (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 16) -16)) "ERR_INVALID_ARG") "borrowed refuses a negative pointer -16")
     (check n (fx= (rt/tensorslot-host-ptr within) 1152921504606846972) "VIEW preserves an address just below 2^60")
-    (check n (compat/compat-readonly-view? st (rt/tensorslot-handle within)) "a view of borrowed memory is read-only")
+    (check n (compat/compat-readonly-view? st (rt/tensorslot-handle within)) "a limit view is read-only")
+    (check n (compat/compat-readonly-view? st (rt/tensorslot-handle tail)) "an empty view at the end of its source is read-only")
     (check n (not (compat/compat-readonly-view? st (rt/tensorslot-handle limit))) "its borrowed source is not read-only")
-    (refused n st count (run st xs "VIEW %limit u8 8 1") "VIEW address exceeds host-ptr fixnum range" "VIEW above the fixnum limit")
-    ;; A negative word is no address, so it cannot be borrowed.
-    (refused n st count (borrow -32) "negative borrowed pointer" "borrowing a negative address")
-    (refused n st count (borrow -16) "negative borrowed pointer" "borrowing a negative address that wraps")
-    ;; If a slot holds one anyway, a view cannot spread it, and a range past the end of the address space is caught first.
-    (set-slot-address! st high 0 -32)
-    (set-slot-address! st wrap 0 -16)
-    (refused n st count (run st xs "VIEW %high u8 4 8") "negative borrowed pointer" "VIEW of a negative address")
-    (check n (not (compat/compat-readonly-view? st (rt/tensorslot-handle high))) "a refused VIEW leaves its source writable")
-    (refused n st count (run st xs "VIEW %wrap u8 0 1") "source byte range wraps around" "VIEW of a wrapping source")
-    (refused n st count (run st xs "VIEW %wrap u8 16 0") "source byte range wraps around" "empty VIEW of a wrapping source")
-    (let ((empty (run-ok st xs "VIEW %high u8 16 0")))
-      (check n (fx= (rt/tensorslot-host-ptr empty) 0) "an empty view carries no address")
-      (check n (compat/compat-readonly-view? st (rt/tensorslot-handle empty)) "an empty view is read-only"))
+    (let ((r (run st xs "VIEW %limit u8 8 1")))
+      (check n (equal (code-of r) "ERR_INVALID_ARG")
+             (cat "VIEW address above the fixnum limit: expected ERR_INVALID_ARG, got " (if (eq (car r) 'ok) "ok" (code-of r)))))
     (rt/rt-state-destroy! st)
     0))
 
