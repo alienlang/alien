@@ -1,28 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/alloc_test.aln -- allocation regressions for AlienDB Mobile's codecs (a script suite)
 ;;; Usage: build/alien-run --lib-dir lib tests/db_mobile/alloc_test.aln
-;;; Each check builds two pure probes over the same input, one that only builds it (k = 0) and one that also runs
-;;; the operation under test (k = 1), compiles both with --gc-stats, and bounds the operation's extra ALLOC_BYTES.
-;;; The counter is deterministic, unlike an out-of-memory test. The checks:
-;;; - log: a skip-only ADML scan of 100,000 empty frames at or below the checkpoint cut (frame budget 0) adds less
-;;;   than 64 KiB: skipping checkpointed frames allocates nothing per frame (an allocating skip adds about 8 MB);
-;;; - proto-reserve / proto-reserve-deep / proto-blob-reserve: malformed bodies (nested lists and 1 MiB blobs
-;;;   encroaching on bytes owed to later siblings, one and two levels down) are rejected by the zero-allocation
-;;;   pre-scan (less than 64 KiB);
-;;; - proto-budget / proto-late-budget / proto-late-utf8 / proto-late-real: over-budget, invalid-UTF-8, and
-;;;   non-finite-f64 messages (after a 60,000-element leading list, including at -O1 for reals) are rejected by the
-;;;   zero-allocation pre-scan (less than 64 KiB);
-;;; - proto-kept: for all 7 Mv kinds, a decoded 50,000-value list kept live adds no more PEAK_LIVE (sampled by
-;;;   collections every 64 KiB) or ALLOC_BYTES than the codec's heap charge for it;
-;;; - search-merge: a merge call that refuses a pair of segments next to the 64 MiB format limit (35 MB of terms with 1 MiB
-;;;   shared prefixes) adds less than 8 MiB, for mapped segments and for segments in memory: it counts the merged size,
-;;;   and neither builds the merged segment nor encodes one of the pair;
-;;; - proto-web: compiled as a wasm32-web -O2 --wasm-no-eh --lib module using the host ffi-read-str path over ONE
-;;;   reused 16 MiB FFI buffer in ONE persistent WebAssembly.Instance under Node >= 20 (explicit [SKIP] when absent,
-;;;   too old, or --no-wasm): 30 alternating rounds (420 decodes) across 14 diverse shapes under `admq-wasm-budget`
-;;;   (`len(raw) + decoded <= 12 MiB`, covering an exact-at-cap 6 MiB single blob, an over-cap 6 MiB blob,
-;;;   16B/50B/200B/4KB strings, realistic row batches, multi-MiB strings with dense reals, 1..4 MiB blobs with dense
-;;;   reals, and rejected bombs including a 15.9 MiB blob and a joint-only >34 MiB bomb under 1 GiB) without trapping.
+;;; Each check compiles two pure probes over the same input with --gc-stats, one that only builds it and one that
+;;; also runs the operation, then bounds the extra ALLOC_BYTES. The counter is deterministic, unlike an
+;;; out-of-memory test. A skip-only scan of 100,000 checkpointed log frames, and the codec pre-scan rejecting
+;;; sibling-encroaching, over-budget, invalid-UTF-8 and non-finite bodies, each add less than 64 KiB. A decoded
+;;; 50,000-value list of any kind stays within the codec's heap charge, and a refused merge next to the 64 MiB
+;;; format limit adds less than 8 MiB whether segments are mapped or in memory. The web check soaks one reused
+;;; 16 MiB FFI buffer in one wasm instance under Node >= 20, skipping explicitly when it can't run.
 ;;; Prints 0 on success, else a nonzero failure code.
 
 (import db_mobile.proto :as p)
@@ -30,118 +15,67 @@
 (import sh :as sh)
 (import str :as s)
 
+;; One codec check: the same probe at k = 0 and k = 1, under any extra compiler flags.
+(def- check-proto ((root str) (tmp str) (name str) (body str) (budget i64) (want str) (extra (list str))) -> i64
+  (!io !fs !exec)
+  (check-one-flags root tmp name (proto-probe body budget want 0) (proto-probe body budget want 1) extra))
+
+;; The first nonzero failure code in a list of check results, or 0 when every check passed.
+(def- first-failure ((codes (list i64))) -> i64
+  (cond ((null codes) 0) ((fx> (car codes) 0) (car codes)) (t (first-failure (cdr codes)))))
+
 ;; Source of the log probe: it builds the dense log and runs k skip-only scans; its main prints 0 when all succeed.
 (def- log-probe ((k i64)) -> str
   (s/join-nonempty
-    (list
-      "(import result :as res)"
-      "(import db_mobile.log :as lg)"
-      ";; Unwrap an Ok string or return the empty string."
-      "(def- ok-str ((r (res/Result str str))) -> str (match r ((res/Ok v) v) ((res/Err _) \"\")))"
-      ";; Encoded empty frames lsn..n, reversed."
-      "(def- frames ((lsn i64) (n i64) (acc (list str))) -> (list str)"
-      "  (if (fx> lsn n) acc"
-      "    (frames (fx+ lsn 1) n (cons (ok-str (lg/adml-frame-encode \"SALT-AAA\" 1 lsn \"\")) acc))))"
-      ";; True iff k skip-only scans of log all return no frames and reach LSN n."
-      "(def- scans ((log str) (n i64) (k i64)) -> bool"
-      "  (if (fx= k 0) t"
-      "    (match (lg/adml-scan log 1 \"SALT-AAA\" 1 n n -1 nil 0)"
-      "      ((res/Ok sc) (and (null (lg/scan-frames sc)) (fx= (lg/scan-last-lsn sc) n) (scans log n (fx- k 1))))"
-      "      ((res/Err _) nil))))"
-      ";; Build the log once, then scan it."
-      "(def main () -> i64"
-      "  (let* ((hdr (ok-str (lg/adml-header-encode 1 \"SALT-AAA\" 1)))"
-      "         (log (bytes-concat (cons hdr (reverse (frames 1 100000 nil))))))"
-      (cat "    (if (scans log 100000 " (str k) ") 0 1)))"))
-    "\n"))
+    (list "(import result :as res)" "(import db_mobile.log :as lg)"
+          ";; Unwrap an Ok string or return the empty string."
+          "(def- ok-str ((r (res/Result str str))) -> str (match r ((res/Ok v) v) ((res/Err _) \"\")))"
+          ";; Encoded empty frames lsn..n, reversed."
+          "(def- frames ((lsn i64) (n i64) (acc (list str))) -> (list str)" "  (if (fx> lsn n) acc"
+          "    (frames (fx+ lsn 1) n (cons (ok-str (lg/adml-frame-encode \"SALT-AAA\" 1 lsn \"\")) acc))))"
+          ";; True iff k skip-only scans of log all return no frames and reach LSN n."
+          "(def- scans ((log str) (n i64) (k i64)) -> bool" "  (if (fx= k 0) t"
+          "    (match (lg/adml-scan log 1 \"SALT-AAA\" 1 n n -1 nil 0)"
+          "      ((res/Ok sc) (and (null (lg/scan-frames sc)) (fx= (lg/scan-last-lsn sc) n) (scans log n (fx- k 1))))"
+          "      ((res/Err _) nil))))" ";; Build the log once, then scan it." "(def main () -> i64"
+          "  (let* ((hdr (ok-str (lg/adml-header-encode 1 \"SALT-AAA\" 1)))"
+          "         (log (bytes-concat (cons hdr (reverse (frames 1 100000 nil))))))"
+          (cat "    (if (scans log 100000 " (str k) ") 0 1)))")) "\n"))
 
 ;; Source of a codec probe: it builds body (an expression for the request body bytes), seals it as a write request,
 ;; and with k = 1 decodes it under budget, expecting the rejection message want; its main prints 0 on success.
 (def- proto-probe ((body str) (budget i64) (want str) (k i64)) -> str
   (s/join-nonempty
-    (list
-      "(import result :as res)"
-      "(import db_mobile.proto :as p)"
-      ";; n copies of the null value's tag byte, built by doubling."
-      "(def- nulls ((n i64)) -> str"
-      "  (cond ((fx= n 0) \"\") ((fx= (fxand n 1) 1) (cat (nulls (fx- n 1)) (bytes-byte 0)))"
-      "        (t (let ((h (nulls (fxshr n 1)))) (cat h h)))))"
-      ";; A correctly sealed write request with the given body bytes."
-      "(def- seal ((b str)) -> str"
-      "  (let ((u (cat \"ADMQ\" (bytes-u32 1) (bytes-u32 (fx+ (len b) 20)) (bytes-u32 16) b)))"
-      "    (cat u (bytes-u32 (bytes-crc32c u 0 (len u))))))"
-      ";; Build the request, then decode it if k is 1."
-      "(def main () -> i64"
-      (cat "  (let ((raw (seal " body ")))")
-      (cat "    (if (fx= " (str k) " 0) (if (fx> (len raw) 0) 0 1)")
-      (cat "      (match (p/admq-decode raw " (str budget) ")")
-      (cat "        ((res/Ok _) 1) ((res/Err e) (if (equal (p/proto-err-msg e) \"" want "\") 0 1))))))"))
-    "\n"))
-
-;; The body of the reservation probe: an outer list of two values whose first is a list claiming 60,000 values
-;; with 59,999 nulls after it, then the sibling's null (so the claim fits only by taking the sibling's byte).
-(def- reserve-body () -> str
-  "(cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 60000) (nulls 59999) (bytes-byte 0))")
-
-;; The body of the two-levels-down reservation probe: [list 2: [list 1: [list 60000, 59,999 nulls]], null].
-(def- reserve-deep-body () -> str
-  (cat "(cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 1) (bytes-byte 7) (bytes-u32 60000)"
-       " (nulls 59999) (bytes-byte 0))"))
-
-;; The body of the blob-reservation probe: an outer list of two values whose first is a 1 MiB byte string that
-;; consumes the entire remaining body, leaving zero bytes for its sibling.
-(def- blob-reserve-body () -> str
-  "(cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 6) (bytes-u32 1048576) (nulls 1048576))")
-
-;; The body of the late-budget probe: two lists of 60,000 nulls; first fits a 4 MiB budget, second overflows it,
-;; proving scan-mv rejects before materializing the first list.
-(def- late-budget-body () -> str
-  (cat "(cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 60000) (nulls 60000)"
-       " (bytes-byte 7) (bytes-u32 60000) (nulls 60000))"))
-
-;; Late invalid-UTF-8 probe: 60,000 valid nulls followed by an invalid UTF-8 string (rejected by scan-mv before
-;; allocating the 60,000-element vector).
-(def- late-utf8-body () -> str
-  (cat "(cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 60000) (nulls 60000)"
-       " (bytes-byte 5) (bytes-u32 2) (bytes-byte 195) (bytes-byte 40))"))
-
-;; Late non-finite-f64 probe: 60,000 finite reals (9 B each, 540 KB) followed by NaN; rejected by scan-word's raw
-;; u32 exponent check without boxing any f64 even at -O1.
-(def- late-real-body () -> str
-  (cat "(let* ((r (cat (bytes-byte 4) (bytes-u32 0) (bytes-u32 1073217536)))"
-       " (r4 (cat r r r r)) (r16 (cat r4 r4 r4 r4)) (r64 (cat r16 r16 r16 r16))"
-       " (r256 (cat r64 r64 r64 r64)) (r1k (cat r256 r256 r256 r256))"
-       " (r4k (cat r1k r1k r1k r1k)) (r16k (cat r4k r4k r4k r4k))"
-       " (r60k (cat r16k r16k r16k r4k r4k r4k)))"
-       " (cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 61440) r60k"
-       " (bytes-byte 4) (bytes-u32 0) (bytes-u32 2146959360)))"))
+    (list "(import result :as res)" "(import db_mobile.proto :as p)"
+          ";; n copies of the null value's tag byte, built by doubling." "(def- nulls ((n i64)) -> str"
+          "  (cond ((fx= n 0) \"\") ((fx= (fxand n 1) 1) (cat (nulls (fx- n 1)) (bytes-byte 0)))"
+          "        (t (let ((h (nulls (fxshr n 1)))) (cat h h)))))"
+          ";; A correctly sealed write request with the given body bytes." "(def- seal ((b str)) -> str"
+          "  (let ((u (cat \"ADMQ\" (bytes-u32 1) (bytes-u32 (fx+ (len b) 20)) (bytes-u32 16) b)))"
+          "    (cat u (bytes-u32 (bytes-crc32c u 0 (len u))))))" ";; Build the request, then decode it if k is 1."
+          "(def main () -> i64" (cat "  (let ((raw (seal " body ")))")
+          (cat "    (if (fx= " (str k) " 0) (if (fx> (len raw) 0) 0 1)")
+          (cat "      (match (p/admq-decode raw " (str budget) ")")
+          (cat "        ((res/Ok _) 1) ((res/Err e) (if (equal (p/proto-err-msg e) \"" want "\") 0 1))))))")) "\n"))
 
 ;; Source of a kept-memory probe: a 50,000-value list of copies of value (an expression), encoded; with k = 1 it is
 ;; decoded and the result kept live until main returns. Its main returns 0 on success.
 (def- kept-probe ((value str) (k i64)) -> str
   (s/join-nonempty
-    (list
-      "(import result :as res)"
-      "(import db_mobile.proto :as p)"
-      ";; Decode raw if k is 1, keeping the message; nil otherwise or on failure."
-      "(def- kept ((raw str) (k i64)) -> (? p/Msg)"
-      "  (if (fx= k 0) nil (match (p/admq-decode raw 1073741824) ((res/Ok m) m) ((res/Err _) nil))))"
-      ";; Build the request, then decode it (k = 1) and check the result after the peak."
-      "(def main () -> i64"
-      (cat "  (let* ((v (p/MvList (vec-make 50000 " value ")))")
-      "         (raw (match (p/admq-encode 16 v) ((res/Ok r) r) ((res/Err _) \"\")))"
-      (cat "         (m (kept raw " (str k) ")))")
-      (cat "    (cond ((fx= (len raw) 0) 1) ((fx= " (str k) " 0) 0) ((null m) 1) ((fx= (p/msg-code m) 16) 0) (t 1))))"))
-    "\n"))
-
-;; The body of the budget probe: one list of 60,000 nulls.
-(def- budget-body () -> str
-  "(cat (bytes-byte 7) (bytes-u32 60000) (nulls 60000))")
+    (list "(import result :as res)" "(import db_mobile.proto :as p)"
+          ";; Decode raw if k is 1, keeping the message; nil otherwise or on failure."
+          "(def- kept ((raw str) (k i64)) -> (? p/Msg)"
+          "  (if (fx= k 0) nil (match (p/admq-decode raw 1073741824) ((res/Ok m) m) ((res/Err _) nil))))"
+          ";; Build the request, then decode it (k = 1) and check the result after the peak." "(def main () -> i64"
+          (cat "  (let* ((v (p/MvList (vec-make 50000 " value ")))")
+          "         (raw (match (p/admq-encode 16 v) ((res/Ok r) r) ((res/Err _) \"\")))"
+          (cat "         (m (kept raw " (str k) ")))")
+          (cat "    (cond ((fx= (len raw) 0) 1) ((fx= " (str k)
+               " 0) 0) ((null m) 1) ((fx= (p/msg-code m) 16) 0) (t 1))))")) "\n"))
 
 ;; The --gc-stats lines of a run, in order.
 (def- gc-lines ((lines (list str)) (acc (list str))) -> (list str)
-  (cond
-    ((null lines) (reverse acc))
+  (cond ((null lines) (reverse acc))
     ((s/starts-with (s/trim (car lines)) "GC_COLLECTIONS=") (gc-lines (cdr lines) (cons (s/trim (car lines)) acc)))
     (t (gc-lines (cdr lines) acc))))
 
@@ -149,18 +83,13 @@
 ;; gc-stats counter key, or #(-1 stdout) on any failure. extra are further compiler flags. The run clears
 ;; ALIEN_GC_STATS, so only the probe reports: exactly one stats line, and the result line 0 on stdout.
 (def- probe-stat ((root str) (dir str) (tag str) (source str) (key str) (extra (list str))) -> (vec any) (!fs !exec)
-  (let* ((src (sh/path-join dir (cat "probe_" tag ".aln")))
-         (_w (write-file src source))
+  (let* ((src (sh/path-join dir (cat "probe_" tag ".aln"))) (_w (write-file src source))
          (r (sh/exec-env (list (cons "ALIEN_GC_STATS" nil))
-                         (append (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file"
-                                       src "--run" "main" "-O2" "--caps" "none" "--strict-types" "--gc-stats")
-                                 extra)
-                         nil))
+              (append (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file" src
+                            "--run" "main" "-O2" "--caps" "none" "--strict-types" "--gc-stats") extra) nil))
          (stats (gc-lines (s/split-lines (cat (at r 1) "\n" (at r 2))) nil))
          (kv (if (fx= (len stats) 1) (assoc key (pf/parse-gc-stats (car stats))) nil)))
-    (if (and (fx= (at r 0) 0) (not (null kv)) (s/contains (at r 1) "\n0\n"))
-      (vec (cdr kv) (at r 1))
-      (vec -1 (at r 1)))))
+    (if (and (fx= (at r 0) 0) (not (null kv)) (s/contains (at r 1) "\n0\n")) (vec (cdr kv) (at r 1)) (vec -1 (at r 1)))))
 
 ;; The ALLOC_BYTES of a probe (see probe-stat), or -1.
 (def- probe-alloc ((root str) (dir str) (tag str) (source str)) -> i64 (!fs !exec)
@@ -171,100 +100,76 @@
 ;; budgeted merge, which must refuse the pair; its main prints 0 on success. With `mem` both segments stay in memory.
 (def- merge-probe ((k i64) (mem bool)) -> str
   (s/join-nonempty
-    (list
-      "(import result :as res)"
-      "(import db.types :as dbt)"
-      "(import db_mobile.search :as sr)"
-      "(import db_mobile.search_attach :as sa)"
-      "(import db_mobile.search_merge :as smg)"
-      "(import db_mobile.search_seg :as sseg)"
-      ";; s doubled n times."
-      "(def- twice ((s str) (n i64)) -> str (if (fx= n 0) s (twice (cat s s) (fx- n 1))))"
-      ";; Text of block g: the short terms, then the two long ones."
-      "(def- text ((g str) (base str) (i i64) (acc str)) -> str"
-      "  (if (fx>= i 24) (cat acc g \"b\" base \"c \" g \"b\" base \"d\") (text g base (fx+ i 1) (cat acc g \"a\" (str i) \" \"))))"
-      ";; The only segment of the docs with the given texts, mapped from its stored bytes under ID id."
-      "(def- mapped ((sd sr/SearchDef) (n i64) (id i64) (f (fn (i64) str))) -> (? sr/SearchSeg)"
-      "  (match (sr/search-bulk-load-stream sd n 0 (lambda ((i i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))"
-      "           (cons st (cons (fx+ (fx* id 100) i) (vec (dbt/DbText (f i)))))))"
-      "    ((res/Err _) nil)"
-      "    ((res/Ok x)"
-      "     (let ((sg (car (sr/search-index-segs x))))"
-      "       (match (sseg/search-seg-encode sd sg)"
-      "         ((res/Err _) nil)"
-      "         ((res/Ok b)"
-      "          (match (sa/search-seg-open-view b)"
-      "            ((res/Err _) nil)"
-      "            ((res/Ok v)"
-      "             (match (sseg/search-del-encode sd sg)"
-      "               ((res/Err _) nil)"
-      "               ((res/Ok d)"
-      "                (match (sa/search-del-decode d)"
-      "                  ((res/Err _) nil)"
-      "                  ((res/Ok dr)"
-      "                   (sr/make-mapped-searchseg (sa/make-searchsegattached (with-id v id) dr))))))))))))))"
-      ";; v under segment ID id."
-      "(def- with-id ((v sa/SearchSegView) (id i64)) -> sa/SearchSegView"
-      "  (sa/make-searchsegview (sa/searchsegview-raw v) (sa/searchsegview-crc v) (sa/searchsegview-tid v)"
-      "    (sa/searchsegview-def-version v) id (sa/searchsegview-nfields v) (sa/searchsegview-rank-has-col v)"
-      "    (sa/searchsegview-rank-desc v) (sa/searchsegview-doc-count v) (sa/searchsegview-term-count v)"
-      "    (sa/searchsegview-block-count v) (sa/searchsegview-pref12-count v) (sa/searchsegview-doc-table-off v)"
-      "    (sa/searchsegview-term-blocks-off v) (sa/searchsegview-block-index-off v) (sa/searchsegview-postings-off v)"
-      "    (sa/searchsegview-pref12-index-off v) (sa/searchsegview-pref12-data-off v) nil))"
-      ";; Docs of the large segment."
-      "(def- big-text ((base str)) -> (fn (i64) str) (lambda ((i i64)) -> str (text (cat \"b\" (str (fx+ 10 i))) base 10 \"\")))"
-      ";; Both segments mapped, in one index."
-      "(def- both-mapped ((sd sr/SearchDef) (base str)) -> (? sr/SearchIndex)"
-      "  (let ((big (mapped sd 33 1 (big-text base))) (small (mapped sd 1 2 (lambda ((_i i64)) -> str \"a\"))))"
-      "    (if (or (null big) (null small)) nil"
-      "      (match (sr/search-index-from-segs sd t 1 3 (list small big)) ((res/Err _) nil) ((res/Ok x) x)))))"
-      ";; Both segments in memory, in one index."
-      "(def- both-in-memory ((sd sr/SearchDef) (base str)) -> (? sr/SearchIndex)"
-      "  (match (sr/search-bulk-load-stream sd 33 0 (lambda ((i i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))"
-      "           (cons st (cons (fx+ 100 i) (vec (dbt/DbText ((big-text base) i)))))))"
-      "    ((res/Err _) nil)"
-      "    ((res/Ok x) (match (sr/search-put x 1 (vec (dbt/DbText \"a\")) t)"
-      "                  ((res/Err _) nil) ((res/Ok y) (sr/search-flush-delta y))))))"
-      ";; Build the index, then call the merge if k is 1."
-      "(def main () -> i64"
-      "  (let* ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) (sr/make-staticrankspec nil 0 nil)))"
-      (cat "         (x (both-" (if mem "in-memory" "mapped") " sd (sub (twice \"a\" 20) 0 1048000))))")
-      "    (if (null x) 1"
-      (cat "      (let ((y (if (fx= " (str k) " 0) x (smg/search-merge-budgeted x 100))))")
-      (cat "        (if (and (fx= (sr/search-index-gen y) (sr/search-index-gen x))"
-           " (fx= " (str k) " (if (null (sr/search-index-mark y)) 0 1))) 0 3)))))"))
-    "\n"))
+    (list "(import result :as res)" "(import db.types :as dbt)" "(import db_mobile.search :as sr)"
+          "(import db_mobile.search_attach :as sa)" "(import db_mobile.search_merge :as smg)"
+          "(import db_mobile.search_seg :as sseg)" ";; s doubled n times."
+          "(def- twice ((s str) (n i64)) -> str (if (fx= n 0) s (twice (cat s s) (fx- n 1))))"
+          ";; Text of block g: the short terms, then the two long ones."
+          "(def- text ((g str) (base str) (i i64) (acc str)) -> str"
+          "  (if (fx>= i 24) (cat acc g \"b\" base \"c \" g \"b\" base \"d\") (text g base (fx+ i 1) (cat acc g \"a\" (str i) \" \"))))"
+          ";; A step that must succeed, or the probe fails."
+          "(def- (must a e) ((r (res/Result a e))) -> a (match r ((res/Ok x) x) ((res/Err _) (error \"probe step\"))))"
+          ";; Docs with the given texts, as a bulk-load source under ID id."
+          "(def- docs ((id i64) (f (fn (i64) str))) -> (fn (i64 i64) (pair i64 (pair i64 (vec dbt/DbVal))))"
+          "  (lambda ((i i64) (st i64)) (cons st (cons (fx+ (fx* id 100) i) (vec (dbt/DbText (f i)))))))"
+          ";; The only segment of the docs, mapped from its stored bytes under ID id."
+          "(def- mapped ((sd sr/SearchDef) (n i64) (id i64) (f (fn (i64) str))) -> sr/SearchSeg"
+          "  (let* ((x (must (sr/search-bulk-load-stream sd n 0 (docs id f)))) (sg (car (sr/search-index-segs x)))"
+          "         (v (must (sa/search-seg-open-view (must (sseg/search-seg-encode sd sg)))))"
+          "         (dr (must (sa/search-del-decode (must (sseg/search-del-encode sd sg))))))"
+          "    (sr/make-mapped-searchseg (sa/make-searchsegattached (with-id v id) dr))))" ";; v under segment ID id."
+          "(def- with-id ((v sa/SearchSegView) (id i64)) -> sa/SearchSegView"
+          "  (sa/make-searchsegview (sa/searchsegview-raw v) (sa/searchsegview-crc v) (sa/searchsegview-tid v)"
+          "    (sa/searchsegview-def-version v) id (sa/searchsegview-nfields v) (sa/searchsegview-rank-has-col v)"
+          "    (sa/searchsegview-rank-desc v) (sa/searchsegview-doc-count v) (sa/searchsegview-term-count v)"
+          "    (sa/searchsegview-block-count v) (sa/searchsegview-pref12-count v) (sa/searchsegview-doc-table-off v)"
+          "    (sa/searchsegview-term-blocks-off v) (sa/searchsegview-block-index-off v) (sa/searchsegview-postings-off v)"
+          "    (sa/searchsegview-pref12-index-off v) (sa/searchsegview-pref12-data-off v) nil))"
+          ";; Docs of the large segment."
+          "(def- big-text ((base str)) -> (fn (i64) str) (lambda ((i i64)) -> str (text (cat \"b\" (str (fx+ 10 i))) base 10 \"\")))"
+          ";; Both segments mapped, in one index."
+          "(def- both-mapped ((sd sr/SearchDef) (base str)) -> sr/SearchIndex"
+          "  (must (sr/search-index-from-segs sd t 1 3"
+          "          (list (mapped sd 1 2 (lambda ((_i i64)) -> str \"a\")) (mapped sd 33 1 (big-text base))))))"
+          ";; Both segments in memory, in one index."
+          "(def- both-in-memory ((sd sr/SearchDef) (base str)) -> sr/SearchIndex"
+          "  (sr/search-flush-delta (must (sr/search-put (must (sr/search-bulk-load-stream sd 33 0 (docs 1 (big-text base))))"
+          "                                       1 (vec (dbt/DbText \"a\")) t))))"
+          ";; Build the index, then call the merge if k is 1." "(def main () -> i64"
+          "  (let* ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) (sr/make-staticrankspec nil 0 nil)))"
+          (cat "         (x (both-" (if mem "in-memory" "mapped") " sd (sub (twice \"a\" 20) 0 1048000))))")
+          "    (if (null x) 1" (cat "      (let ((y (if (fx= " (str k) " 0) x (smg/search-merge-budgeted x 100))))")
+          (cat "        (if (and (fx= (sr/search-index-gen y) (sr/search-index-gen x))" " (fx= " (str k)
+               " (if (null (sr/search-index-mark y)) 0 1))) 0 3)))))")) "\n"))
+
+;; Compare a baseline and operation allocation: 2 when a probe failed, less-code when the operation allocated
+;; implausibly less, 3 when its extra bytes reach limit, else 0.
+(def- compare-alloc ((name str) (what str) (a0 i64) (a1 i64) (slack i64) (less-code i64) (limit i64)) -> i64 !io
+  (cond ((or (fx< a0 0) (fx< a1 0) (and (fx= less-code 2) (fx< a1 a0)))
+         (progn (print (cat "[FAIL] alloc " name ": a probe failed (" (str a0) ", " (str a1) ")")) 2))
+    ((fx< (fx+ a1 slack) a0)
+     (progn (print (cat "[FAIL] alloc " name ": the operation probe allocated less (" (str a0) ", " (str a1) ")"))
+       less-code))
+    ((fx>= (fx- a1 a0) limit)
+     (progn (print (cat "[FAIL] alloc " name ": " what " allocated " (str (fx- a1 a0)) " bytes")) 3))
+    (t 0)))
 
 ;; Compare the merge probe with its baseline; 0 when the refused merge allocated less than 8 MiB.
 (def- check-merge ((root str) (tmp str) (name str) (mem bool)) -> i64 (!io !fs !exec)
-  (let* ((a0 (probe-alloc root tmp (cat name "_0") (merge-probe 0 mem))) (a1 (probe-alloc root tmp (cat name "_1") (merge-probe 1 mem))))
-    (cond
-      ((or (fx< a0 0) (fx< a1 a0))
-       (progn (print (cat "[FAIL] alloc " name ": a probe failed (" (str a0) ", " (str a1) ")")) 2))
-      ((fx>= (fx- a1 a0) 8388608)
-       (progn (print (cat "[FAIL] alloc " name ": the refused merge allocated " (str (fx- a1 a0)) " bytes")) 3))
-      (t 0))))
+  (compare-alloc name "the refused merge" (probe-alloc root tmp (cat name "_0") (merge-probe 0 mem))
+    (probe-alloc root tmp (cat name "_1") (merge-probe 1 mem)) 0 2 8388608))
 
 ;; Locate the Alien checkout root from candidate directories.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
-  (cond
-    ((or (null dir) (equal dir "")) nil)
+  (cond ((or (null dir) (equal dir "")) nil)
     ((sh/file-p (sh/path-join dir "tests/db_mobile/alloc_test.aln")) dir)
-    (t (let ((p (sh/dirname dir)))
-         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
 ;; Run one check with extra compiler flags (e.g. -O1) and return 0 when extra allocation stays under 64 KiB.
-(def- check-one-flags ((root str) (tmp str) (name str) (src0 str) (src1 str) (extra (list str))) -> i64 (!io !fs !exec)
-  (let* ((a0 (at (probe-stat root tmp (cat name "_0") src0 "ALLOC_BYTES" extra) 0))
-         (a1 (at (probe-stat root tmp (cat name "_1") src1 "ALLOC_BYTES" extra) 0)))
-    (cond
-      ((or (fx< a0 0) (fx< a1 0))
-       (progn (print (cat "[FAIL] alloc " name ": a probe failed (" (str a0) ", " (str a1) ")")) 2))
-      ((fx< (fx+ a1 1024) a0)
-       (progn (print (cat "[FAIL] alloc " name ": the operation probe allocated less (" (str a0) ", " (str a1) ")")) 4))
-      ((fx>= (fx- a1 a0) 65536)
-       (progn (print (cat "[FAIL] alloc " name ": the operation allocated " (str (fx- a1 a0)) " bytes")) 3))
-      (t 0))))
+(def- check-one-flags ((root str) (tmp str) (name str) (src0 str) (src1 str) (extra (list str))) -> i64
+  (!io !fs !exec)
+  (compare-alloc name "the operation" (at (probe-stat root tmp (cat name "_0") src0 "ALLOC_BYTES" extra) 0)
+    (at (probe-stat root tmp (cat name "_1") src1 "ALLOC_BYTES" extra) 0) 1024 4 65536))
 
 ;; Run one check (its baseline and operation probes at -O2).
 (def- check-one ((root str) (tmp str) (name str) (src0 str) (src1 str)) -> i64 (!io !fs !exec)
@@ -280,17 +185,14 @@
          (a0 (probe-alloc root tmp (cat name "_a0") (kept-probe value 0)))
          (a1 (probe-alloc root tmp (cat name "_a1") (kept-probe value 1)))
          (charge (p/mv-heap-charge (p/MvList (vec-make 50000 mv)) 1073741824)))
-    (cond
-      ((or (fx< (at p0 0) 0) (fx< (at p1 0) 0) (fx< a0 0) (fx< a1 0))
-       (progn (print (cat "[FAIL] alloc " name ": a probe failed")) 2))
+    (cond ((or (fx< (at p0 0) 0) (fx< (at p1 0) 0) (fx< a0 0) (fx< a1 0))
+           (progn (print (cat "[FAIL] alloc " name ": a probe failed")) 2))
       ((fx> (fx- (at p1 0) (at p0 0)) charge)
        (progn (print (cat "[FAIL] alloc " name ": the decoded list keeps " (str (fx- (at p1 0) (at p0 0)))
-                          " bytes, over its charge of " (str charge)))
-              5))
+                          " bytes, over its charge of " (str charge))) 5))
       ((fx> (fx- a1 a0) charge)
-       (progn (print (cat "[FAIL] alloc " name ": decode allocated " (str (fx- a1 a0))
-                          " bytes, over its charge of " (str charge)))
-              5))
+       (progn (print (cat "[FAIL] alloc " name ": decode allocated " (str (fx- a1 a0)) " bytes, over its charge of "
+                          (str charge))) 5))
       (t 0))))
 
 ;; Source of the wasm32-web admission probe compiled with the shipped Web library flags: exercises the exact host
@@ -298,75 +200,49 @@
 ;; refusing wires below ADMP-VALUE-CHARGE before `ffi-read-str` as recommended) and raw caller budget (mode 0).
 (def- web-probe-src () -> str
   (s/join-nonempty
-    (list
-      "(import result :as res)"
-      "(import db_mobile.proto :as p)"
-      "(def dec-ffi ((ptr i64) (n i64) (budget i64) (wasm-cap i64)) -> i64 !ffi"
-      "  (let ((eff (if (fx= wasm-cap 1) (p/admq-wasm-budget n budget) budget)))"
-      "    (if (and (fx= wasm-cap 1) (fx< eff (p/ADMP-VALUE-CHARGE)))"
-      "      (p/proto-err-code (p/ProtoOverBudget))"
-      "      (let ((raw (ffi-read-str ptr n)))"
-      "        (match (p/admq-decode raw eff) ((res/Ok _) 0) ((res/Err e) (p/proto-err-code e)))))))"
-      "(export-c \"dec_ffi\" dec-ffi ((ptr i64) (n i64) (budget i64) (wasm-cap i64)) -> i64)")
-    "\n"))
+    (list "(import result :as res)" "(import db_mobile.proto :as p)"
+          "(def dec-ffi ((ptr i64) (n i64) (budget i64) (wasm-cap i64)) -> i64 !ffi"
+          "  (let ((eff (if (fx= wasm-cap 1) (p/admq-wasm-budget n budget) budget)))"
+          "    (if (and (fx= wasm-cap 1) (fx< eff (p/ADMP-VALUE-CHARGE)))"
+          "      (p/proto-err-code (p/ProtoOverBudget))" "      (let ((raw (ffi-read-str ptr n)))"
+          "        (match (p/admq-decode raw eff) ((res/Ok _) 0) ((res/Err e) (p/proto-err-code e)))))))"
+          "(export-c \"dec_ffi\" dec-ffi ((ptr i64) (n i64) (budget i64) (wasm-cap i64)) -> i64)") "\n"))
 
 ;; Node runner script for the wasm32-web admission soak: instantiates the module ONCE, allocates ONE reused 16 MiB
 ;; FFI exchange buffer, and runs 30 alternating rounds (420 decodes) across 14 shapes including exact-at-12-MiB-cap
 ;; and +60B-over-cap single blobs, 16B/50B/200B/4KB strings, row batches, multi-MiB strings + reals, 1..4 MiB blobs
 ;; + reals, and rejected bombs (10k rows, 2-string+reals, 50B strings, 15.9 MiB blob, 32x65536 bools, joint >34 MiB).
 (def- web-runner-js () -> str
-  (cat "import fs from 'node:fs';\n"
-       "const tbl = new Uint32Array(256);\n"
-       "for (let i = 0; i < 256; i++) {\n"
-       "  let c = i;\n"
-       "  for (let k = 0; k < 8; k++) c = (c & 1) ? (0x82f63b78 ^ (c >>> 1)) : (c >>> 1);\n"
-       "  tbl[i] = c >>> 0;\n"
-       "}\n"
-       "function crc32c(b, n) {\n"
-       "  let c = 0xffffffff;\n"
-       "  for (let i = 0; i < n; i++) c = tbl[(c ^ b[i]) & 0xff] ^ (c >>> 8);\n"
-       "  return (c ^ 0xffffffff) >>> 0;\n"
-       "}\n"
-       "function seal(body) {\n"
+  (cat "import fs from 'node:fs';\n" "const tbl = new Uint32Array(256);\n" "for (let i = 0; i < 256; i++) {\n"
+       "  let c = i;\n" "  for (let k = 0; k < 8; k++) c = (c & 1) ? (0x82f63b78 ^ (c >>> 1)) : (c >>> 1);\n"
+       "  tbl[i] = c >>> 0;\n" "}\n" "function crc32c(b, n) {\n" "  let c = 0xffffffff;\n"
+       "  for (let i = 0; i < n; i++) c = tbl[(c ^ b[i]) & 0xff] ^ (c >>> 8);\n" "  return (c ^ 0xffffffff) >>> 0;\n"
+       "}\n" "function seal(body) {\n"
        "  const t = body.length + 20, o = new Uint8Array(t), dv = new DataView(o.buffer);\n"
        "  o[0]=65; o[1]=68; o[2]=77; o[3]=81;\n"
        "  dv.setUint32(4, 1, true); dv.setUint32(8, t, true); dv.setUint32(12, 16, true);\n"
-       "  o.set(body, 16); dv.setUint32(t - 4, crc32c(o, t - 4), true); return o;\n"
-       "}\n"
-       "function encList(items) {\n"
-       "  let len = 5; for (const it of items) len += it.length;\n"
+       "  o.set(body, 16); dv.setUint32(t - 4, crc32c(o, t - 4), true); return o;\n" "}\n"
+       "function encList(items) {\n" "  let len = 5; for (const it of items) len += it.length;\n"
        "  const b = new Uint8Array(len), dv = new DataView(b.buffer);\n"
        "  b[0] = 7; dv.setUint32(1, items.length, true); let off = 5;\n"
-       "  for (const it of items) { b.set(it, off); off += it.length; }\n"
-       "  return b;\n"
-       "}\n"
-       "function encBlob(tag, n) {\n"
-       "  const b = new Uint8Array(5 + n), dv = new DataView(b.buffer);\n"
-       "  b[0] = tag; dv.setUint32(1, n, true); b.fill(65, 5); return b;\n"
-       "}\n"
-       "function encRep(cnt, el) {\n"
+       "  for (const it of items) { b.set(it, off); off += it.length; }\n" "  return b;\n" "}\n"
+       "function encBlob(tag, n) {\n" "  const b = new Uint8Array(5 + n), dv = new DataView(b.buffer);\n"
+       "  b[0] = tag; dv.setUint32(1, n, true); b.fill(65, 5); return b;\n" "}\n" "function encRep(cnt, el) {\n"
        "  const b = new Uint8Array(5 + cnt * el.length), dv = new DataView(b.buffer);\n"
        "  b[0] = 7; dv.setUint32(1, cnt, true); let off = 5;\n"
-       "  for (let i = 0; i < cnt; i++) { b.set(el, off); off += el.length; }\n"
-       "  return b;\n"
-       "}\n"
+       "  for (let i = 0; i < cnt; i++) { b.set(el, off); off += el.length; }\n" "  return b;\n" "}\n"
        "function rows(nrows) {\n"
        "  const rlen = 5 + 9 + 305 + 30 * 9, b = new Uint8Array(5 + nrows * rlen), dv = new DataView(b.buffer);\n"
-       "  b[0] = 7; dv.setUint32(1, nrows, true); let off = 5;\n"
-       "  for (let r = 0; r < nrows; r++) {\n"
+       "  b[0] = 7; dv.setUint32(1, nrows, true); let off = 5;\n" "  for (let r = 0; r < nrows; r++) {\n"
        "    b[off]=7; dv.setUint32(off+1, 32, true); off+=5;\n"
        "    b[off]=3; dv.setUint32(off+1, r, true); off+=9;\n"
        "    b[off]=5; dv.setUint32(off+1, 300, true); b.fill(97, off+5, off+305); off+=305;\n"
-       "    for (let j = 0; j < 30; j++) { b[off]=4; dv.setFloat64(off+1, 1.5, true); off+=9; }\n"
-       "  }\n"
-       "  return seal(b);\n"
-       "}\n"
+       "    for (let j = 0; j < 30; j++) { b[off]=4; dv.setFloat64(off+1, 1.5, true); off+=9; }\n" "  }\n"
+       "  return seal(b);\n" "}\n"
        "const re = new Uint8Array(9); re[0]=4; new DataView(re.buffer).setFloat64(1, 1.5, true);\n"
-       "const iv = new Uint8Array([3,1,0,0,0,0,0,0,0]);\n"
-       "const el = new Uint8Array([7,0,0,0,0]);\n"
+       "const iv = new Uint8Array([3,1,0,0,0,0,0,0,0]);\n" "const el = new Uint8Array([7,0,0,0,0]);\n"
        "const s16 = encBlob(5, 16), s50 = encBlob(5, 50), s200 = encBlob(5, 200), s4k = encBlob(5, 4096);\n"
-       "const msgs = [\n"
-       "  ['blob6M_at_cap', seal(encBlob(6, 6291390)), 1, 0],\n"
+       "const msgs = [\n" "  ['blob6M_at_cap', seal(encBlob(6, 6291390)), 1, 0],\n"
        "  ['blob6M_over_cap', seal(encBlob(6, 6291420)), 1, 14],\n"
        "  ['str_mix', seal(encList([encRep(15000, s16), encRep(15000, s50),\n"
        "                            encRep(8000, s200), encRep(350, s4k)])), 1, 0],\n"
@@ -383,107 +259,97 @@
        "  ['bomb_15_9M', seal(encBlob(6, 16672358)), 1, 14],\n"
        "  ['bomb_bools32', seal(encList(Array.from({length: 32}, () => encRep(65536, new Uint8Array([2]))))), 0, 14],\n"
        "  ['bomb_joint34', seal(encList([encRep(65536, iv), encRep(65536, iv),\n"
-       "                                 encRep(65536, iv), encBlob(6, 11500000)])), 0, 14]\n"
-       "];\n"
+       "                                 encRep(65536, iv), encBlob(6, 11500000)])), 0, 14]\n" "];\n"
        "const mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
-       "const inst = await WebAssembly.instantiate(mod, {});\n"
-       "inst.exports.alien_lib_init();\n"
-       "const ptr = inst.exports.alien_wasm_alloc(16777216);\n"
-       "for (let r = 0; r < 30; r++) {\n"
+       "const inst = await WebAssembly.instantiate(mod, {});\n" "inst.exports.alien_lib_init();\n"
+       "const ptr = inst.exports.alien_wasm_alloc(16777216);\n" "for (let r = 0; r < 30; r++) {\n"
        "  for (const [nm, buf, wcap, want] of msgs) {\n"
        "    new Uint8Array(inst.exports.memory.buffer, ptr, buf.length).set(buf);\n"
        "    const got = Number(inst.exports.dec_ffi(\n"
        "      BigInt(ptr), BigInt(buf.length), BigInt(1073741824), BigInt(wcap)));\n"
-       "    if (got !== want) { console.error(`r=${r} ${nm}: got ${got}, want ${want}`); process.exit(1); }\n"
-       "  }\n"
+       "    if (got !== want) { console.error(`r=${r} ${nm}: got ${got}, want ${want}`); process.exit(1); }\n" "  }\n"
        "}\n"))
 
 ;; Compile and run the wasm32-web admission regression under Node >= 20 (explicit [SKIP] when absent, too old, or
 ;; --no-wasm).
 (def- check-web-admission ((root str) (tmp str)) -> i64 (!io !fs !exec)
   (let* ((node (sh/sys-which "node"))
-         (ver-rc (if (or (equal (sh/getenv "DB_MOBILE_NO_WASM") "1") (null node))
-                   0
+         (ver-rc (if (or (equal (sh/getenv "DB_MOBILE_NO_WASM") "1") (null node)) 0
                    (let ((code "process.exit(parseInt(process.versions.node,10)>=20?0:2)"))
-                     (at (sh/exec-cmd (list "/usr/bin/env" "-i" "/bin/sh" "-c"
-                                            "exec \"$1\" --no-warnings -e \"$2\"" "_" (or node "") code)
-                                      nil)
-                         0)))))
+                     (at (sh/exec-cmd (list "/usr/bin/env" "-i" "/bin/sh" "-c" "exec \"$1\" --no-warnings -e \"$2\""
+                                            "_" (or node "") code) nil) 0)))))
     (cond
-      ((equal (sh/getenv "DB_MOBILE_NO_WASM") "1")
-       (progn (print "[SKIP] alloc proto-web: skipped by --no-wasm") 0))
-      ((null node)
-       (progn (print "[SKIP] alloc proto-web: node not found") 0))
-      ((fx= ver-rc 2)
-       (progn (print "[SKIP] alloc proto-web: node >= 20 required") 0))
+      ((equal (sh/getenv "DB_MOBILE_NO_WASM") "1") (progn (print "[SKIP] alloc proto-web: skipped by --no-wasm") 0))
+      ((null node) (progn (print "[SKIP] alloc proto-web: node not found") 0))
+      ((fx= ver-rc 2) (progn (print "[SKIP] alloc proto-web: node >= 20 required") 0))
       ((not (fx= ver-rc 0))
        (progn (print (cat "[FAIL] alloc proto-web: node probe failed (exit " (str ver-rc) ")")) 6))
-      (t (let* ((src (sh/path-join tmp "web_probe.aln"))
-                (wasm (sh/path-join tmp "web_probe.wasm"))
-                (js (sh/path-join tmp "web_run.mjs"))
-                (_w1 (write-file src (web-probe-src)))
+      (t (let* ((src (sh/path-join tmp "web_probe.aln")) (wasm (sh/path-join tmp "web_probe.wasm"))
+                (js (sh/path-join tmp "web_run.mjs")) (_w1 (write-file src (web-probe-src)))
                 (_w2 (write-file js (web-runner-js)))
-                (comp (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                                         "-O2" "--strict-types" "--target" "wasm32-web" "--wasm-no-eh"
-                                         "--lib" "--file" src "--out-obj" wasm)
-                                   nil))
+                (comp (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "-O2"
+                                         "--strict-types" "--target" "wasm32-web" "--wasm-no-eh" "--lib" "--file" src
+                                         "--out-obj" wasm) nil))
                 (run (if (fx= (at comp 0) 0)
-                       (sh/exec-cmd (list "/usr/bin/env" "-i" "/bin/sh" "-c"
-                                          "exec \"$1\" --no-warnings \"$2\" \"$3\"" "_" (or node "") js wasm)
-                                    nil)
-                       comp)))
-           (if (and (fx= (at comp 0) 0) (fx= (at run 0) 0))
-             0
+                       (sh/exec-cmd (list "/usr/bin/env" "-i" "/bin/sh" "-c" "exec \"$1\" --no-warnings \"$2\" \"$3\""
+                                          "_" (or node "") js wasm) nil) comp)))
+           (if (and (fx= (at comp 0) 0) (fx= (at run 0) 0)) 0
              (progn (print (cat "[FAIL] alloc proto-web: " (s/trim (cat (at run 1) " " (at run 2))))) 6)))))))
 
 ;; The kept-memory checks, one per value kind given as #(name expression value); 0 when all pass, else the first
 ;; failure code.
 (def- check-kept-all ((root str) (tmp str) (kinds (list (vec any)))) -> i64 (!io !fs !exec)
-  (if (null kinds)
-    0
-    (let* ((k (car kinds))
-           (r (check-kept root tmp (at k 0) (at k 1) (at k 2))))
+  (if (null kinds) 0
+    (let* ((k (car kinds)) (r (check-kept root tmp (at k 0) (at k 1) (at k 2))))
       (if (fx> r 0) r (check-kept-all root tmp (cdr kinds))))))
 
-;; Run every check and return 0 when all pass, else the first failure code.
+;; Run every check and return 0 when all pass, else the first failure code. The codec bodies below claim values
+;; owed to later siblings, overflow the budget late, or hide bad UTF-8 and NaN after 60,000 valid values.
 (def- run-check ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-db-mobile-alloc"
     (lambda ((tmp str)) -> i64
-      (let* ((over "admp: value runs past the body")
-             (budget "admp: decoding would exceed the heap budget")
-             (bad-u "admp: string is not valid UTF-8")
-             (bad-r "admp: non-finite f64")
+      (let* ((over "admp: value runs past the body") (budget "admp: decoding would exceed the heap budget")
+             (bad-u "admp: string is not valid UTF-8") (bad-r "admp: non-finite f64")
              (r1 (check-one root tmp "log" (log-probe 0) (log-probe 1)))
-             (r2 (check-one root tmp "proto_reserve" (proto-probe (reserve-body) 1073741824 over 0)
-                            (proto-probe (reserve-body) 1073741824 over 1)))
-             (r2d (check-one root tmp "proto_reserve_deep" (proto-probe (reserve-deep-body) 1073741824 over 0)
-                             (proto-probe (reserve-deep-body) 1073741824 over 1)))
-             (r2b (check-one root tmp "proto_blob_reserve" (proto-probe (blob-reserve-body) 1073741824 over 0)
-                             (proto-probe (blob-reserve-body) 1073741824 over 1)))
-             (r3 (check-one root tmp "proto_budget" (proto-probe (budget-body) 1000 budget 0)
-                            (proto-probe (budget-body) 1000 budget 1)))
-             (r3b (check-one root tmp "proto_late_budget" (proto-probe (late-budget-body) 4194304 budget 0)
-                             (proto-probe (late-budget-body) 4194304 budget 1)))
-             (r3u (check-one root tmp "proto_late_utf8" (proto-probe (late-utf8-body) 1073741824 bad-u 0)
-                             (proto-probe (late-utf8-body) 1073741824 bad-u 1)))
-             (r3r (check-one-flags root tmp "proto_late_real_o1" (proto-probe (late-real-body) 1073741824 bad-r 0)
-                                   (proto-probe (late-real-body) 1073741824 bad-r 1) (list "-O1")))
+             (r2 (check-proto root tmp "proto_reserve"
+                   "(cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 60000) (nulls 59999) (bytes-byte 0))"
+                   1073741824 over nil))
+             (r2d (check-proto root tmp "proto_reserve_deep"
+                    (cat "(cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 1) (bytes-byte 7) (bytes-u32 60000)"
+                         " (nulls 59999) (bytes-byte 0))") 1073741824 over nil))
+             (r2b (check-proto root tmp "proto_blob_reserve"
+                    "(cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 6) (bytes-u32 1048576) (nulls 1048576))" 1073741824
+                    over nil))
+             (r3 (check-proto root tmp "proto_budget" "(cat (bytes-byte 7) (bytes-u32 60000) (nulls 60000))" 1000
+                   budget nil))
+             (r3b (check-proto root tmp "proto_late_budget"
+                    (cat "(cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 60000) (nulls 60000)"
+                         " (bytes-byte 7) (bytes-u32 60000) (nulls 60000))") 4194304 budget nil))
+             (r3u (check-proto root tmp "proto_late_utf8"
+                    (cat "(cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 60000) (nulls 60000)"
+                         " (bytes-byte 5) (bytes-u32 2) (bytes-byte 195) (bytes-byte 40))") 1073741824 bad-u nil))
+             (r3r (check-proto root tmp "proto_late_real_o1"
+                    (cat "(let* ((r (cat (bytes-byte 4) (bytes-u32 0) (bytes-u32 1073217536)))"
+                         " (r4 (cat r r r r)) (r16 (cat r4 r4 r4 r4)) (r64 (cat r16 r16 r16 r16))"
+                         " (r256 (cat r64 r64 r64 r64)) (r1k (cat r256 r256 r256 r256))"
+                         " (r4k (cat r1k r1k r1k r1k)) (r16k (cat r4k r4k r4k r4k))"
+                         " (r60k (cat r16k r16k r16k r4k r4k r4k)))"
+                         " (cat (bytes-byte 7) (bytes-u32 2) (bytes-byte 7) (bytes-u32 61440) r60k"
+                         " (bytes-byte 4) (bytes-u32 0) (bytes-u32 2146959360)))") 1073741824 bad-r (list "-O1")))
              (r4 (check-kept-all root tmp
-                                 (list (vec "kept_null" "(p/MvNull)" (p/MvNull))
-                                       (vec "kept_bool" "(p/MvBool t)" (p/MvBool t))
-                                       (vec "kept_int" "(p/MvInt -7)" (p/MvInt -7))
-                                       (vec "kept_real" "(p/MvReal 1.5)" (p/MvReal 1.5))
-                                       (vec "kept_str" "(p/MvStr \"hi\")" (p/MvStr "hi"))
-                                       (vec "kept_bytes" "(p/MvBytes \"123456789\")" (p/MvBytes "123456789"))
-                                       (vec "kept_list" "(p/MvList (vec))" (p/MvList (vec))))))
-             (rm (check-merge root tmp "search_merge" nil)) (rn (check-merge root tmp "search_merge_mem" t)) (r5 (check-web-admission root tmp)))
-        (cond ((fx> r1 0) r1) ((fx> r2 0) r2) ((fx> r2d 0) r2d) ((fx> r2b 0) r2b) ((fx> r3 0) r3) ((fx> r3b 0) r3b)
-              ((fx> r3u 0) r3u) ((fx> r3r 0) r3r) ((fx> r4 0) r4) ((fx> rm 0) rm) ((fx> rn 0) rn) ((fx> r5 0) r5) (t 0))))))
+                   (list (vec "kept_null" "(p/MvNull)" (p/MvNull)) (vec "kept_bool" "(p/MvBool t)" (p/MvBool t))
+                         (vec "kept_int" "(p/MvInt -7)" (p/MvInt -7))
+                         (vec "kept_real" "(p/MvReal 1.5)" (p/MvReal 1.5))
+                         (vec "kept_str" "(p/MvStr \"hi\")" (p/MvStr "hi"))
+                         (vec "kept_bytes" "(p/MvBytes \"123456789\")" (p/MvBytes "123456789"))
+                         (vec "kept_list" "(p/MvList (vec))" (p/MvList (vec))))))
+             (rm (check-merge root tmp "search_merge" nil)) (rn (check-merge root tmp "search_merge_mem" t))
+             (r5 (check-web-admission root tmp)))
+        (first-failure (list r1 r2 r2d r2b r3 r3b r3u r3r r4 rm rn r5))))))
 
 ;; Entry point: print the outcome code (0 on success).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
-    (if (null root)
-      (progn (print "[FAIL] alloc: run from the Alien checkout") (print 1) 1)
+    (if (null root) (progn (print "[FAIL] alloc: run from the Alien checkout") (print 1) 1)
       (let ((rc (run-check root))) (progn (print rc) rc)))))
