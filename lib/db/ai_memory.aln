@@ -14,7 +14,6 @@
   (import db.branch :as br)
   (import db.vector :as vx)
   (import db.fts :as fts)
-  (import db.graph :as gr)
   (import ml.math_pure :as math)
 
   ;; Typed projection of a memory row; metadata is an opaque, equality-filterable string.
@@ -31,8 +30,11 @@
   ;; Expose the best entity path length (0 if none) alongside the final score.
   (struct MemHit (item MemItem) (score f64) (hops i64))
 
+  ;; Memory only needs membership and traversal, not edge timestamps or versions.
+  (struct MemEdges (mentions (map i64 (list i64))) (related (map i64 (map i64 bool))))
+
   ;; Keep separate adjacency for metadata-filtered traversals without reading excluded paths.
-  (struct GraphScope (all gr/GraphStore) (by-meta (map str gr/GraphStore)))
+  (struct GraphScope (all MemEdges) (by-meta (map str MemEdges)))
 
   ;; An index slot corresponds to the same position in items, dense and lexical.
   (struct MemView (snap st/DbSnap) (dim i64) (items (vec MemItem)) (norms f64-vec)
@@ -56,10 +58,6 @@
         (dt/make-coldef "timestamp_ms" 'i64 nil "") (dt/make-coldef "importance" 'f64 nil "")
         (dt/make-coldef "entity_ids" 'bytes nil "") (dt/make-coldef "metadata" 'str nil "")) nil 'full))
 
-  ;; Serialize finite float32 lanes without a decimal round trip.
-  (def- encode-dense ((v f32-vec) (i i64) (out !strbuf)) -> str
-    (if (fx= i (len v)) (strbuf-to-str out) (encode-dense v (fx+ i 1) (strbuf-push-f32! out (at v i)))))
-
   ;; Encode nonnegative IDs as fixed-width little-endian integers.
   (def- encode-entities ((ids (list i64)) (out !strbuf)) -> str
     (if (null ids) (strbuf-to-str out) (encode-entities (cdr ids) (strbuf-push-u64! out (car ids)))))
@@ -72,9 +70,13 @@
   (def- valid-entities ((ids (list i64)) (left i64)) -> bool
     (or (null ids) (and (fx> left 0) (fx>= (car ids) 0) (valid-entities (cdr ids) (fx- left 1)))))
 
+  ;; A shape mismatch or nonfinite squared norm cannot enter cosine scoring.
+  (def- embedding-norm2 ((v f32-vec) (dim i64)) -> f64
+    (if (fx= (len v) dim) (f32-vec-dot v v) 0.0))
+
   ;; Require a finite, nonzero norm before handing an embedding to cosine HNSW.
-  (def- valid-embedding ((v f32-vec) (dim i64)) -> bool
-    (and (fx= (len v) dim) (let ((norm (f32-vec-dot v v))) (and (dt/db-f64-finite-p norm) (f64> norm 0.0)))))
+  (def- valid-norm2 ((norm f64)) -> bool
+    (and (dt/db-f64-finite-p norm) (f64> norm 0.0)))
 
   ;; Widen before dividing so the inverse norm itself never overflows f32.
   (def- unit-lanes ((v f32-vec) (norm f64) (i i64) (out !f32-vec)) -> f32-vec
@@ -90,51 +92,50 @@
     (if (not (and (fx>= (memitem-id m) 0) (fx>= (memitem-timestamp-ms m) 0)
                   (dt/db-f64-finite-p (memitem-importance m))
                   (not (f64< (memitem-importance m) 0.0)) (not (f64> (memitem-importance m) 1.0))
-                  (valid-embedding (memitem-embedding m) dim) (valid-entities (memitem-entity-ids m) 64)))
+                  (valid-norm2 (embedding-norm2 (memitem-embedding m) dim)) (valid-entities (memitem-entity-ids m) 64)))
       (r/Err (dt/DbErrConstraint "invalid memory id, timestamp, importance, embedding or entities"))
       (r/Ok (dt/make-dbrow (memitem-id m)
               (vec (dt/DbInt (memitem-id m)) (dt/DbText (memitem-namespace m)) (dt/DbText (memitem-text m))
-                (dt/DbBytes (encode-dense (memitem-embedding m) 0 (strbuf-new (fx* dim 4))))
+                (dt/DbBytes (bytes-from-tvec (memitem-embedding m) 0 dim))
                 (dt/DbInt (memitem-timestamp-ms m)) (dt/DbReal (memitem-importance m))
                 (dt/DbBytes (encode-entities (memitem-entity-ids m) (strbuf-new 64)))
                 (dt/DbText (memitem-metadata m)))))))
 
   ;; Decode a schema-owned row. Only the memory API can publish a root to MemSpace.
   (def- decode-item ((row dt/DbRow) (dim i64)) -> MemItem
-    (let ((v (dt/dbrow-vals row)))
-      (match (vec (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7))
-        ((vec (dt/DbText ns) (dt/DbText text) (dt/DbBytes emb) (dt/DbInt ts)
-           (dt/DbReal imp) (dt/DbBytes es) (dt/DbText meta))
-         (make-memitem (dt/dbrow-pk row) ns text (bytes-to-f32-vec emb 0 dim) ts imp
-           (decode-entities es (fx- (len es) 8) nil) meta))
-        (_ (error "invalid internal memory row")))))
+    (match (dt/dbrow-vals row)
+      ((vec _ (dt/DbText ns) (dt/DbText text) (dt/DbBytes emb) (dt/DbInt ts)
+         (dt/DbReal imp) (dt/DbBytes es) (dt/DbText meta))
+       (make-memitem (dt/dbrow-pk row) ns text (bytes-to-f32-vec emb 0 dim) ts imp
+         (decode-entities es (fx- (len es) 8) nil) meta))
+      (_ (error "invalid internal memory row"))))
 
-  ;; Use negative graph vertices for entities, leaving nonnegative slots for memories.
-  (def- entity-node ((id i64)) -> i64 (fx- -1 id))
+  ;; Co-mentioned entities form a directed relation; repeated IDs do not add edges.
+  (def- relate ((peers (map i64 bool)) (a i64) (others (list i64))) -> (map i64 bool)
+    (if (null others) peers
+      (let ((b (car others)))
+        (relate (if (or (fx= a b) (has peers b)) peers (put peers b t)) a (cdr others)))))
 
-  ;; Co-mentioned entities form a directed relation within the item's namespace.
-  (def- relate ((g gr/GraphStore) (a i64) (others (list i64))) -> gr/GraphStore
-    (if (null others) g
-      (let ((b (entity-node (car others))))
-        (relate (if (or (fx= a b) (not (null (gr/graph-edge-state g a 'related b)))) g
-                    (gr/graph-edge-add-single g a 'related b 0 "")) a (cdr others)))))
-
-  ;; Add direct entity-to-memory links and namespace-local co-occurrences.
-  (def- link-item ((g gr/GraphStore) (slot i64) (ids (list i64)) (all (list i64))) -> gr/GraphStore
+  ;; Link each entity once per row. The newest mention is the current slot on duplicates.
+  (def- link-item ((g MemEdges) (slot i64) (ids (list i64)) (all (list i64))) -> MemEdges
     (if (null ids) g
-      (let ((a (entity-node (car ids))))
-        (link-item (relate (gr/graph-edge-add-single g a 'mentions slot 0 "") a all) slot (cdr ids) all))))
+      (let* ((a (car ids)) (mentions (memedges-mentions g)) (prior (get mentions a)))
+        (if (and (not (null prior)) (fx= (car prior) slot)) (link-item g slot (cdr ids) all)
+          (let* ((related (memedges-related g)) (peers (get related a))
+                 (next (relate (if (null peers) (map) peers) a all)))
+            (link-item (make-memedges (put mentions a (cons slot prior))
+                         (if (or (eq next peers) (fx= (len next) 0)) related (put related a next)))
+              slot (cdr ids) all))))))
 
   ;; Build graph views scoped to namespace and, when requested, metadata.
   (def- add-graph ((graphs (map str GraphScope)) (m MemItem) (slot i64)) -> (map str GraphScope)
     (let ((ids (memitem-entity-ids m)))
       (if (null ids) graphs
         (let* ((ns (memitem-namespace m)) (meta (memitem-metadata m)) (prev (get graphs ns))
-               (all (if (null prev) (gr/graph-empty) (graphscope-all prev)))
                (ms (if (null prev) (map) (graphscope-by-meta prev))) (mg (get ms meta))
-               (filtered (link-item (if (null mg) (gr/graph-empty) mg) slot ids ids))
-               (all-next (if (or (fx= (len ms) 0) (and (fx= (len ms) 1) (not (null mg))))
-                           filtered (link-item all slot ids ids))))
+               (filtered (link-item (if (null mg) (make-memedges (map) (map)) mg) slot ids ids))
+               (all-next (if (or (null prev) (and (fx= (len ms) 1) (not (null mg))))
+                           filtered (link-item (graphscope-all prev) slot ids ids))))
           (put graphs ns (make-graphscope all-next (put ms meta filtered)))))))
 
   ;; Bulk-build all modalities in canonical PK slot order, with one pass over rows.
@@ -183,14 +184,18 @@
     (match (st/db-snap-get (memview-snap v) (mem-table-id) id)
       ((r/Err _) nil) ((r/Ok row) (decode-item row (memview-dim v)))))
 
-  ;; Commit the DB revision and its HNSW, BM25 and graph views atomically.
-  ;; Batch writes pay one bulk reindex, leaving older relational roots structurally shared.
-  (def- publish ((s MemSpace) (snap st/DbSnap) (lsn i64) (ts i64)) -> (r/Result MemSpace dt/DbErr)
+  ;; Publish the DB revision and its indexes atomically, reusing only bit-identical row views.
+  (def- publish ((s MemSpace) (snap st/DbSnap) (reuse (? MemView)) (lsn i64) (ts i64))
+      -> (r/Result MemSpace dt/DbErr)
     (if (not (dt/db-u60-valid-p lsn)) (r/Err (dt/DbErrRange "memory LSN outside u60"))
       (match (br/branch-commit (memspace-branch s) snap lsn ts)
         ((r/Err e) (r/Err e))
         ((r/Ok b)
-         (let ((v (index-snap (br/branch-head b) (memview-dim (mem-head s)))))
+         (let* ((head (mem-head s)) (root (br/branch-head b))
+                (old (if (eq snap (memview-snap head)) head reuse))
+                (v (if (null old) (index-snap root (memview-dim head))
+                     (make-memview root (memview-dim old) (memview-items old) (memview-norms old)
+                       (memview-dense old) (memview-lexical old) (memview-graphs old)))))
            (r/Ok (make-memspace b v (memspace-identity s) (memspace-parent s) (memspace-fork-base s))))))))
 
   ;; Validate a batch fully before mutating any candidate snapshot.
@@ -217,7 +222,7 @@
         ((r/Ok rows)
          (match (if (fx= (len (memview-items v)) 0)
                   (st/db-snap-bulk-put-rows snap (mem-table-id) rows) (upsert-rows snap rows 0))
-           ((r/Err e) (r/Err e)) ((r/Ok next) (publish s next lsn ts)))))))
+           ((r/Err e) (r/Err e)) ((r/Ok next) (publish s next nil lsn ts)))))))
 
   ;; Insert or replace one memory in a new revision.
   (def mem-put ((s MemSpace) (item MemItem) (lsn i64) (ts i64)) -> (r/Result MemSpace dt/DbErr)
@@ -226,7 +231,7 @@
   ;; Retract a memory and rebuild all modalities before publication.
   (def mem-delete ((s MemSpace) (id i64) (lsn i64) (ts i64)) -> (r/Result MemSpace dt/DbErr)
     (match (st/db-snap-del (memview-snap (mem-head s)) (mem-table-id) id)
-      ((r/Err e) (r/Err e)) ((r/Ok snap) (publish s snap lsn ts))))
+      ((r/Err e) (r/Err e)) ((r/Ok snap) (publish s snap nil lsn ts))))
 
   ;; Fork in O(1): the child shares the DB, index slabs and branch history verbatim.
   (def mem-fork-episode ((s MemSpace) (name str)) -> MemSpace
@@ -252,7 +257,10 @@
            (match outcome
              ((br/Conflicted cs) (r/Ok (MemConflicted cs)))
              ((br/Merged snap)
-              (match (publish parent snap lsn ts) ((r/Err e) (r/Err e)) ((r/Ok next) (r/Ok (MemCommitted next)))))))))))
+              ;; With an unchanged parent, a successful merge has the episode's exact rows.
+              (let ((reuse (if (eq base (memview-snap (mem-head parent))) (mem-head episode) nil)))
+                (match (publish parent snap reuse lsn ts)
+                  ((r/Err e) (r/Err e)) ((r/Ok next) (r/Ok (MemCommitted next))))))))))))
 
   ;; Apply both optional filters at the candidate boundary and again before returning hits.
   (def- eligible ((q MemQuery) (m MemItem)) -> bool
@@ -260,26 +268,22 @@
          (or (null (memquery-metadata q)) (equal (memquery-metadata q) (memitem-metadata m)))))
 
   ;; Retain only the shortest graph path for any slot reached by multiple seeds.
-  (def- mark-hops ((edges (list gr/GraphEdge)) (hops i64) (out (map i64 i64))) -> (map i64 i64)
-    (if (null edges) out
-      (let* ((slot (gr/graphedge-id2 (car edges))) (prior (get out slot)))
-        (mark-hops (cdr edges) hops (if (or (null prior) (fx< hops prior)) (put out slot hops) out)))))
-
-  ;; Follow an entity's mentions, bounded by the actual adjacency count.
-  (def- mentions ((g gr/GraphStore) (a i64) (hops i64) (out (map i64 i64))) -> (map i64 i64)
-    (mark-hops (gr/graph-edge-range g a 'mentions 0 (gr/graph-edge-count g a 'mentions)) hops out))
+  (def- mark-hops ((slots (list i64)) (hops i64) (out (map i64 i64))) -> (map i64 i64)
+    (if (null slots) out
+      (let* ((slot (car slots)) (prior (get out slot)))
+        (mark-hops (cdr slots) hops (if (or (null prior) (fx< hops prior)) (put out slot hops) out)))))
 
   ;; Expand each related entity one hop further to the memories that mention it.
-  (def- expand-related ((g gr/GraphStore) (edges (list gr/GraphEdge)) (out (map i64 i64))) -> (map i64 i64)
-    (if (null edges) out (expand-related g (cdr edges) (mentions g (gr/graphedge-id2 (car edges)) 2 out))))
+  (def- expand-related ((mentions (map i64 (list i64))) (peers (list i64)) (out (map i64 i64))) -> (map i64 i64)
+    (if (null peers) out
+      (expand-related mentions (cdr peers) (mark-hops (get mentions (car peers)) 2 out))))
 
   ;; Expand one and two graph edges per seed within a single namespace.
-  (def- seed-hops ((g gr/GraphStore) (seeds (list i64)) (out (map i64 i64))) -> (map i64 i64)
+  (def- seed-hops ((g MemEdges) (seeds (list i64)) (out (map i64 i64))) -> (map i64 i64)
     (if (null seeds) out
-      (let ((a (entity-node (car seeds))))
-        (seed-hops g (cdr seeds)
-          (expand-related g (gr/graph-edge-range g a 'related 0 (gr/graph-edge-count g a 'related))
-            (mentions g a 1 out))))))
+      (let* ((a (car seeds)) (mentions (memedges-mentions g)) (peers (get (memedges-related g) a))
+             (direct (mark-hops (get mentions a) 1 out)))
+        (seed-hops g (cdr seeds) (if (null peers) direct (expand-related mentions (map-keys peers) direct))))))
 
   ;; Search namespaces independently, applying metadata to both graph hops.
   (def- graph-hops ((graphs (map str GraphScope)) (keys (list str)) (meta (? str)) (seeds (list i64))
@@ -290,14 +294,18 @@
                       (t (get (graphscope-by-meta scope) meta)))))
         (graph-hops graphs (cdr keys) meta seeds (if (null g) out (seed-hops g seeds out))))))
 
-  ;; Keep scores for all lexical matches (including dense/graph hits below lexical top K).
-  ;; Count only eligible rows towards the lexical candidate budget. BM25 statistics are global.
+  ;; Keep lexical scores for exact reranking, including eligible hits beyond the pool budget.
+  ;; Packed slots store every hit; sparse queries store only eligible hits to avoid unused map entries.
   (def- lexical-scores ((items (vec MemItem)) (q MemQuery) (hits (list (pair i64 f64))) (left i64)
-      (scores (map i64 f64)) (pool (map i64 bool))) -> (pair (map i64 f64) (map i64 bool))
-    (if (null hits) (cons scores pool)
-      (let* ((slot (car (car hits))) (ok (eligible q (at items slot))) (take (and ok (fx> left 0))))
+      (packed !f64-vec) (scores (map i64 f64)) (pool (map i64 bool)))
+      -> (tuple f64-vec (map i64 f64) (map i64 bool))
+    (if (null hits) (vec packed scores pool)
+      (let* ((hit (car hits)) (slot (car hit)) (score (cdr hit)) (flat (fx> (len packed) 0))
+             (ok (and (or (not flat) (fx> left 0)) (eligible q (at items slot))))
+             (take (and ok (fx> left 0))))
         (lexical-scores items q (cdr hits) (if take (fx- left 1) left)
-          (if ok (put scores slot (cdr (car hits))) scores) (if take (put pool slot t) pool)))))
+          (if flat (put packed slot score) packed) (if (and (not flat) ok) (put scores slot score) scores)
+          (if take (put pool slot t) pool)))))
 
   ;; Union HNSW slots with lexical candidates, discarding distances for exact cosine reranking.
   (def- dense-pool ((hits (list (pair i64 f64))) (pool (map i64 bool))) -> (map i64 bool)
@@ -328,8 +336,10 @@
     (let* ((emb (memquery-embedding q))
            (cosine (if (null emb) 0.0
                      (f64/ (f32-vec-dot emb (memitem-embedding m)) (f64* qn (at (memview-norms v) slot)))))
-           (age (imax 0 (fx- (memquery-now-ms q) (memitem-timestamp-ms m))))
-           (recency (math/exp (f64- 0.0 (f64* (memquery-lambda-per-ms q) (f64 age)))))
+           (age (fx- (memquery-now-ms q) (memitem-timestamp-ms m)))
+           (lam (memquery-lambda-per-ms q))
+           (recency (if (or (fx<= age 0) (f64= lam 0.0)) 1.0
+                      (math/exp (f64- 0.0 (f64* lam (f64 age))))))
            (graph (cond ((fx= hops 1) 0.5) ((fx= hops 2) 0.25) (t 0.0))))
       (f64+ (f64+ cosine lex) (f64+ graph (f64+ recency (memitem-importance m))))))
 
@@ -380,7 +390,7 @@
   ;; Score either a sparse candidate union or the complete corpus into an O(K) affine min-heap
   ;; with O(1) root-threshold rejection (O(N + K log K) overall).
   (def- rank ((v MemView) (q MemQuery) (qn f64) (slots (list i64)) (i i64) (n i64)
-      (lex (map i64 f64)) (hops (map i64 i64)) (hv (!vec MemHit)) (sz i64) (cap i64)
+      (packed f64-vec) (lex (map i64 f64)) (hops (map i64 i64)) (hv (!vec MemHit)) (sz i64) (cap i64)
       (root-sc f64) (root-id i64)) -> (list MemHit)
     (let ((use-slot (not (null slots))))
       (if (and (not use-slot) (fx>= i n))
@@ -389,46 +399,49 @@
                (ni (if use-slot i (fx+ i 1)))
                (m (at (memview-items v) slot)))
           (if (not (eligible q m))
-            (rank v q qn nslots ni n lex hops hv sz cap root-sc root-id)
-            (let* ((hv-hops (get-or hops slot 0)) (sc (score-val v q qn slot m (get-or lex slot 0.0) hv-hops))
-                   (id (memitem-id m)))
+            (rank v q qn nslots ni n packed lex hops hv sz cap root-sc root-id)
+            (let* ((h (get hops slot)) (hv-hops (if (null h) 0 h))
+                   (score (if (fx= (len packed) 0) (let ((l (get lex slot))) (if (null l) 0.0 l))
+                            (at packed slot)))
+                   (sc (score-val v q qn slot m score hv-hops)) (id (memitem-id m)))
               (cond
                 ((fx< sz cap)
                  (let* (((h1 (!vec MemHit)) (put hv sz (make-memhit m sc hv-hops)))
                         ((h2 (!vec MemHit)) (heap-sift-up h1 sz))
                         (rt (at h2 0)))
-                   (rank v q qn nslots ni n lex hops h2 (fx+ sz 1) cap
+                   (rank v q qn nslots ni n packed lex hops h2 (fx+ sz 1) cap
                      (memhit-score rt) (memitem-id (memhit-item rt)))))
                 ((or (f64> sc root-sc) (and (f64= sc root-sc) (fx< id root-id)))
                  (let* (((h1 (!vec MemHit)) (put hv 0 (make-memhit m sc hv-hops)))
                         ((h2 (!vec MemHit)) (heap-sift-down h1 0 sz))
                         (rt (at h2 0)))
-                   (rank v q qn nslots ni n lex hops h2 sz cap
+                   (rank v q qn nslots ni n packed lex hops h2 sz cap
                      (memhit-score rt) (memitem-id (memhit-item rt)))))
-                (t (rank v q qn nslots ni n lex hops hv sz cap root-sc root-id)))))))))
+                (t (rank v q qn nslots ni n packed lex hops hv sz cap root-sc root-id)))))))))
 
   ;; Compose all modalities in one pure query. Positive pool is approximate; zero is exhaustive.
   (def mem-recall ((v MemView) (q MemQuery)) -> (r/Result (list MemHit) dt/DbErr)
     (let* ((emb (memquery-embedding q)) (ns (memquery-namespace q)) (lam (memquery-lambda-per-ms q))
-           (items (memview-items v)) (n (len items)) (k (memquery-k q)) (pool (memquery-pool q)))
+           (items (memview-items v)) (n (len items)) (k (memquery-k q)) (pool (memquery-pool q))
+           (valid (and (fx>= k 0) (fx>= pool 0) (fx>= (memquery-now-ms q) 0)
+                    (not (f64< lam 0.0)) (dt/db-f64-finite-p lam) (valid-entities (memquery-entity-ids q) 64)))
+           (norm2 (cond ((not valid) 0.0) ((null emb) 1.0) (t (embedding-norm2 emb (memview-dim v))))))
       (cond
-        ((not (and (fx>= k 0) (fx>= pool 0) (fx>= (memquery-now-ms q) 0)
-                   (not (f64< lam 0.0)) (dt/db-f64-finite-p lam) (valid-entities (memquery-entity-ids q) 64)
-                   (or (null emb) (valid-embedding emb (memview-dim v)))))
-         (r/Err (dt/DbErrConstraint "invalid recall parameters")))
+        ((not (valid-norm2 norm2)) (r/Err (dt/DbErrConstraint "invalid recall parameters")))
         ((or (fx= k 0) (fx= n 0)) (r/Ok nil))
         (t
          (let* ((budget (imin n (imax k pool))) (graphs (memview-graphs v))
                 (keys (if (null ns) (map-keys graphs) (list ns)))
                 (hops (graph-hops graphs keys (memquery-metadata q) (memquery-entity-ids q) (map)))
-                (qn (if (null emb) 1.0 (f64sqrt (f32-vec-dot emb emb))))
-                (lex (lexical-scores items q (fts/fts-search-bm25 (memview-lexical v) (memquery-text q) n)
-                       (if (fx= pool 0) 0 budget) (map) (map)))
+                (qn (f64sqrt norm2))
+                (hits (fts/fts-search-bm25 (memview-lexical v) (memquery-text q) n))
+                (lex (lexical-scores items q hits (if (fx= pool 0) 0 budget)
+                       (f64-vec-make (if (fx> (len hits) (fxshr n 2)) n 0) 0.0) (map) (map)))
                 (slots (if (fx= pool 0) nil
                          (map-keys (graph-pool items q (map-keys hops) (dense-pool
-                           (if (null emb) nil (dense-search v q (dense-input emb qn) budget)) (cdr lex))))))
+                           (if (null emb) nil (dense-search v q (dense-input emb qn) budget)) (at lex 2))))))
                 (exhaustive (or (fx= pool 0) (fx< (len slots) k)))
                 (cap (imin k n))
                 ((hv (!vec MemHit)) (vec-make cap (make-memhit (at items 0) 0.0 0))))
            (r/Ok (rank v q qn (if exhaustive nil slots) 0 (if exhaustive n 0)
-                   (car lex) hops hv 0 cap 0.0 0))))))))
+                   (at lex 0) (at lex 1) hops hv 0 cap 0.0 0))))))))
