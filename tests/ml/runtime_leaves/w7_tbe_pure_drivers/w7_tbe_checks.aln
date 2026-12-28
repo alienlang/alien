@@ -1,0 +1,413 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_tbe_checks.aln -- Differential checks for the
+;;; freestanding TBE leaves, called through their C interface on exact-size blocks.
+;;;
+;;; The cases are the ones the embedded driver ran, in its order and with its counts and seed: parsing
+;;; and planners at their boundaries, stochastic rounding against an independent Philox, the descending
+;;; radix table sort against an obvious sort, and row counting for every index width, thread count and
+;;; shift. Buffers are separate blocks so Memcheck sees each extent.
+
+(module w7_tbe_checks
+  (import w7_drv_common)
+  (import w7_ref)
+  (import w7_leaf_api)
+  (export tbe-checks!)
+
+  ;; Calls a one-buffer parser on exactly the bytes of s and frees the block.
+  (def- parse-str ((f (fn (int int) int (!io !ffi))) (s str)) -> int (!io !ffi)
+    (let* ((p (bstr s))
+           (r (f p (len s))))
+      (free! p)
+      r))
+
+  ;; Environment parsing, thread and range planning, finite checks, and the growth planners at the
+  ;; values where their arithmetic would overflow.
+  (def- basics! () -> bool (!io !ffi)
+    (chk! "prefetch env"
+          (and (= (parse-str w7-tbe-parse-prefetch-env "  +12") 12)
+               (= (parse-str w7-tbe-parse-prefetch-env "999") 64)
+               (= (parse-str w7-tbe-parse-prefetch-env "-5") 0)
+               (= (parse-str w7-tbe-parse-prefetch-env "-9223372036854775808") 0)
+               (= (parse-str w7-tbe-parse-prefetch-env "9223372036854775808") -2)))
+    (chk! "prefetch dist" (and (= (w7-tbe-prefetch-dist -2 1024) 0) (= (w7-tbe-prefetch-dist -2 524288) 12)))
+    (chk! "choose threads"
+          (and (= (w7-tbe-choose-threads 10000 10 8192 4 8 16) 8)
+               (= (w7-tbe-choose-threads 100 10 8192 4 8 16) 1)))
+    (let ((rng2 (alloc! 16)) (fv (alloc! 12)) (sc (zalloc! 1040)))
+      (chk! "partition" (and (= (w7-tbe-partition-range 10 1 3 rng2 16) 0)
+                             (= (g64 rng2 0) 4) (= (g64 rng2 1) 7)))
+      (setfs! fv (list 1.0 -2.5 0.0))
+      (chk! "finite ok" (= (w7-tbe-check-finite-f32 fv 12 3) 1))
+      (pbits! fv 2 2139095040)
+      (chk! "finite inf" (= (w7-tbe-check-finite-f32 fv 12 3) 0))
+      (chk! "quant mode"
+            (and (= (parse-str w7-tbe-parse-quant-mode "4") 4)
+                 (= (parse-str w7-tbe-parse-quant-mode "08") 8)
+                 (= (parse-str w7-tbe-parse-quant-mode "e4m3fn") 9)
+                 (= (parse-str w7-tbe-parse-quant-mode "6") -1)))
+      ;; A scratch image of 130 words: two thread arenas, the last one, and the table arena.
+      (p64! sc 1 4096) (p64! sc 9 8192) (p64! sc 121 512) (p64! sc 129 1152)
+      (chk! "scratch bytes" (= (w7-tbe-scratch-bytes sc 1040 16 1032 1040) (+ 1040 1152 4096 8192 512)))
+      (chk! "scratch bytes short" (= (w7-tbe-scratch-bytes sc 1032 16 1032 1040) -1))
+      (frees! (list rng2 fv sc)))
+    (chk! "plan tables"
+          (and (= (w7-tbe-plan-tables-grow 0 0) 0) (= (w7-tbe-plan-tables-grow 0 10) 1152)
+               (= (w7-tbe-plan-tables-grow 1152 20) 0) (= (w7-tbe-plan-tables-grow 1152 40) 2304)
+               (= (w7-tbe-plan-tables-grow 1152 100) 3600) (= (w7-tbe-plan-tables-grow -1 1) -1)
+               (= (w7-tbe-plan-tables-grow 0 9223372036854775807) -1)))
+    (let ((ab0 (+ 320 (* 32 16) (* 10 8) (* 940 4))))
+      (chk! "plan arena"
+            (and (= (w7-tbe-plan-arena-grow 0 32 10 640 300) ab0)
+                 (= (w7-tbe-plan-arena-grow ab0 32 10 640 300) 0)
+                 (= (w7-tbe-plan-arena-grow ab0 32 10 1000 300) (* 2 ab0))
+                 (= (w7-tbe-plan-arena-grow 0 0 0 0 0) 320)
+                 (= (w7-tbe-plan-arena-grow 320 0 0 0 0) 0)))
+      (chk! "plan arena overflow"
+            (and (= (w7-tbe-plan-arena-grow -1 0 0 0 0) -1)
+                 (= (w7-tbe-plan-arena-grow 0 -1 0 0 0) -1)
+                 (= (w7-tbe-plan-arena-grow 0 (- 144115188075855872 31) 0 0 0) -1)
+                 (= (w7-tbe-plan-arena-grow 0 0 288230376151711744 0 0) -1)
+                 (= (w7-tbe-plan-arena-grow 0 0 0 576460752303423488 0) -1)
+                 (= (w7-tbe-plan-arena-grow 0 0 0 0 -9223372036854775808) -1)))
+      (chk! "plan arena largest"
+            (> (w7-tbe-plan-arena-grow 0 (- 144115188075855872 32) 288230376151711743
+                                       576460752303423487 576460752303423487)
+               0))))
+
+  ;; One row of four midpoint values under two keys. Counts how often the first key rounds down, how
+  ;; often it rounds up, and how often the keys disagree, in the three cells of acc.
+  (def- sr-row! ((mid int) (sk int) (sk2 int) (acc int) (rr i64)) -> bool (!io !ffi)
+    (let ((out-a (zalloc! 8)) (out-b (zalloc! 8)) (prnd (zalloc! 16)))
+      (chk! "sr pack midpoint"
+            (= (w7-tbe-sr-pack-row16 mid 16 out-a 8 rr 0 4 0 (gu32 sk 0) (gu32 sk 1)) 0))
+      (chk! "sr pack midpoint second key"
+            (= (w7-tbe-sr-pack-row16 mid 16 out-b 8 rr 0 4 0 (gu32 sk2 0) (gu32 sk2 1)) 0))
+      (ref-philox! prnd 0 rr 0 1397899846 (gu32 sk 0) (gu32 sk 1))
+      (each 0 4
+            (lambda ((j i64))
+              (chk! "sr pack exact"
+                    (fx= (g16 out-a j)
+                         (sm (u64-shr (u32-of (+ 1065385984 (u64-and (gu32 prnd j) 65535))) 16))))
+              (cond ((fx= (g16 out-a j) 16256) (bump! acc 1))
+                    ((fx= (g16 out-a j) 16257) (bump! (+ acc 8) 1))
+                    (t t))
+              (if (fx= (g16 out-a j) (g16 out-b j)) t (bump! (+ acc 16) 1))))
+      (frees! (list out-a out-b prnd))))
+
+  ;; Philox itself, the step key a leaf derives from it, and stochastic rounding of midpoint rows and
+  ;; of every binary32 boundary that matters, each under sixteen random words.
+  (def- stochastic! ((rng int)) -> bool (!io !ffi)
+    (let ((ph (zalloc! 16)) (sk (zalloc! 8)) (sk2 (zalloc! 8)) (ref (zalloc! 16))
+          (mid (alloc! 16)) (acc (zalloc! 24)))
+      (ref-philox! ph 0 0 0 0 0 0)
+      (chk! "philox reference" (fx= (gu32 ph 0) 1713891541))
+      (ref-philox! ref 7 0 1397771348 1262836016 42 0)
+      (chk! "step key exact"
+            (and (= (w7-tbe-sr-step-key 42 7 sk 8) 0)
+                 (fx= (gu32 sk 0) (gu32 ref 0)) (fx= (gu32 sk 1) (gu32 ref 1))
+                 (or (not (fx= (gu32 sk 0) 0)) (not (fx= (gu32 sk 1) 0)))))
+      (chk! "step key changes with step"
+            (and (= (w7-tbe-sr-step-key 42 8 sk2 8) 0)
+                 (or (not (fx= (gu32 sk2 0) (gu32 sk 0))) (not (fx= (gu32 sk2 1) (gu32 sk 1))))))
+      (each 0 4 (lambda ((i i64)) (pbits! mid i 1065385984)))
+      (each 0 16 (lambda ((rr i64)) (sr-row! mid sk sk2 acc rr)))
+      (chk! "sr pack sensitivity"
+            (and (> (get acc) 0) (> (get (+ acc 8)) 0) (> (get (+ acc 16)) 0)))
+      ;; Zero, subnormals, the tiny and normal seams, overflow, infinity and NaN, in both signs where
+      ;; the sign can change the answer.
+      (let ((cases (list 0 2147483648 1 8388607 8388608 855638016 864026624 947912703 947912704
+                         1065353216 1199562752 1199570944 2139095040 2143294004 3212841524)))
+        (each 0 (length cases)
+              (lambda ((i i64))
+                (each 0 16
+                      (lambda ((r i64))
+                        (let ((rb (cond ((fx= r 0) 0) ((fx= r 1) 4294967295) (t (u32-of (nxt rng))))))
+                          (chk! "f16 stochastic rounding"
+                                (= (u64-and (w7-tbe-f32-to-f16-sr (nth i cases) rb) 65535)
+                                   (ref-f16-sr (nth i cases) rb)))))))))
+      (let ((row (alloc! 20)) (dst (zalloc! 10)))
+        (setfs! row (list 1.0 -2.0 0.5 3.25 0.125))
+        (chk! "sr pack bf16"
+              (and (= (w7-tbe-sr-pack-row16 row 20 dst 10 3 0 5 0 (gu32 sk 0) (gu32 sk 1)) 0)
+                   (fx= (g16 dst 0) 16256)))
+        (chk! "sr pack f16"
+              (and (= (w7-tbe-sr-pack-row16 row 20 dst 10 3 0 5 1 (gu32 sk 0) (gu32 sk 1)) 0)
+                   (fx= (g16 dst 0) 15360)))
+        (frees! (list row dst)))
+      (frees! (list ph sk sk2 ref mid acc))))
+
+  ;; Sparse structure validation in both index widths, plus the forward and quantized planners.
+  ;; Returns the bag offsets, which the backward checks below reuse exactly as the old driver did.
+  (def- csr-and-plans! () -> int (!io !ffi)
+    (let ((meta (alloc! 80)) (ro (alloc! 24)) (idx (alloc! 32)) (bo (alloc! 40)) (out (alloc! 16)))
+      (set64s! meta (list 4 3 4 4 4 5 0 0 0 0))
+      (set64s! ro (list 0 5 10))
+      (set64s! idx (list 0 4 1 3))
+      (set64s! bo (list 0 1 2 3 4))
+      (chk! "csr i64" (and (= (w7-tbe-validate-csr meta 80 ro 24 idx 32 bo 40 2 2 out 16) 0)
+                           (= (g64 out 0) 10) (= (g64 out 1) 0)))
+      (p64! ro 0 1)
+      (chk! "csr row offsets must start at zero"
+            (= (w7-tbe-validate-csr meta 80 ro 24 idx 32 bo 40 2 2 out 16) 8))
+      (p64! ro 0 0) (p64! ro 2 4)
+      (chk! "csr row offsets must not decrease"
+            (= (w7-tbe-validate-csr meta 80 ro 24 idx 32 bo 40 2 2 out 16) 9))
+      (p64! ro 2 10) (p64! bo 0 5)
+      (chk! "csr bag offsets out of range"
+            (= (w7-tbe-validate-csr meta 80 ro 24 idx 32 bo 40 2 2 out 16) 10))
+      (p64! bo 0 0)
+      (let ((ro32 (alloc! 12)) (idx32 (alloc! 16)) (bo32 (alloc! 20)) (m32 (alloc! 80)))
+        (set32s! ro32 (list 0 5 10))
+        (set32s! idx32 (list 0 4 1 3))
+        (set32s! bo32 (list 0 1 2 3 4))
+        (set64s! m32 (list 2 3 2 4 2 5 0 0 0 0))
+        (chk! "csr i32" (and (= (w7-tbe-validate-csr m32 80 ro32 12 idx32 16 bo32 20 2 2 out 16) 0)
+                             (= (g64 out 0) 10) (= (g64 out 1) 0)))
+        (frees! (list ro32 idx32 bo32 m32)))
+      (let ((fpl (zalloc! 32)) (qpl (zalloc! 48)) (mmb (cell 0)) (path (bstr "/tmp/x")))
+        (chk! "plan fwd" (and (= (w7-tbe-plan-fwd 0 1 0 0 640 2 2 16 0 10 4 fpl 32) 0)
+                              (= (g64 fpl 2) 64)))
+        (chk! "plan quant pack"
+              (and (= (w7-tbe-plan-quant-pack 0 1 0 0 160 10 16 4 qpl 48) 0)
+                   (= (g64 qpl 0) 8) (= (g64 qpl 1) 80) (= (g64 qpl 2) 20)))
+        (chk! "plan quant fwd"
+              (and (= (w7-tbe-plan-quant-fwd (+ 2 8 16 64) 80 20 2 2 16 4 0 10 4 qpl 48) 0)
+                   (= (g64 qpl 4) 64)))
+        (chk! "mmap open" (and (= (w7-tbe-validate-mmap-open path 6 0 0 100 1024 mmb 8) 0)
+                               (= (gu64 mmb 0) 400)))
+        (chk! "mmap stat" (and (= (w7-tbe-validate-mmap-stat 1 1 0 1000 1000 400 400) 0)
+                               (= (w7-tbe-validate-mmap-stat 1 1 0 1001 1000 400 400) 2)))
+        (frees! (list fpl qpl mmb path)))
+      (frees! (list meta ro idx out))
+      bo))
+
+  ;; Backward validation, where the learning rate and epsilon sit in the metadata as doubles. The
+  ;; epsilon boundary is the exact power of two and the next double past it.
+  (def- bwd-validate! ((bo int)) -> bool (!io !ffi)
+    (let ((bm (alloc! 136)) (spans (zalloc! 168)) (bpo (zalloc! 16)) (hk (zalloc! 128))
+          (nem (alloc! 16)))
+      (set64s! bm (list (+ 2 16 128) 0 0 0 640 10 64 2 2 16 0 0 0 0 0 10 4))
+      (ffi-write-f64 bm 96 0.01)
+      (ffi-write-f64 bm 104 0.000001)
+      (ffi-write-f64 bm 112 0.0)
+      (chk! "bwd pre" (= (w7-tbe-bwd-validate-pre bm 136 spans 168) 0))
+      (ffi-write-f64 bm 96 1.0e300)
+      (chk! "bwd pre huge learning rate" (= (w7-tbe-bwd-validate-pre bm 136 spans 168) 2))
+      (ffi-write-f64 bm 96 0.01)
+      (p64! bm 13 3931642474694443008)
+      (chk! "bwd pre epsilon at the boundary" (= (w7-tbe-bwd-validate-pre bm 136 spans 168) 4))
+      (p64! bm 13 3931642474694443009)
+      (chk! "bwd pre epsilon past the boundary" (= (w7-tbe-bwd-validate-pre bm 136 spans 168) 0))
+      (chk! "bwd post" (and (= (w7-tbe-bwd-validate-post bm 136 spans 168 bpo 16) 0)
+                            (= (g64 bpo 0) 64) (= (g64 bpo 1) 0)))
+      (chk! "hash table clear"
+            (and (= (w7-tbe-ht-clear hk 128 16) 0) (= (g64 hk 0) -1) (= (g64 hk 15) -1)))
+      (set64s! nem (list -1 -1))
+      (chk! "nonempty fast path"
+            (and (= (w7-tbe-bwd-count-nonempty bo 8 1 0 1000000000 nem 16) 0)
+                 (= (g64 nem 0) 0) (= (g64 nem 1) 0)))
+      (chk! "nonempty" (and (= (w7-tbe-bwd-count-nonempty bo 40 1 2 2 nem 16) 0)
+                            (= (g64 nem 0) 2) (= (g64 nem 1) 2)))
+      (frees! (list bm spans bpo hk nem))))
+
+  ;; The reference order of tables: more entries first, then the lower table. Keys are two words each.
+  (def- cmp-table ((a int) (b int)) -> i64 (!io !ffi)
+    (cond ((not (= (g64 a 1) (g64 b 1))) (if (> (g64 a 1) (g64 b 1)) -1 1))
+          ((< (g64 a 0) (g64 b 0)) -1)
+          ((> (g64 a 0) (g64 b 0)) 1)
+          (t 0)))
+
+  ;; The descending radix table sort on counts that span several bytes and tie often, then on 256
+  ;; generated tables against the reference sort. sched stays alive for the caller, as it did before.
+  (def- table-sort! ((rng int) (sched int)) -> bool (!io !ffi)
+    (let ((ro (alloc! 72)) (bo (alloc! 72)) (nnz (alloc! 64)) (cap (alloc! 64)) (ord (alloc! 64))
+          (tt (alloc! 64)) (own (alloc! 32)) (big 1099511627776))
+      (set64s! ro (list 0 10 20 30 40 50 60 70 80))
+      (set64s! bo (list 0 256 256 512 513 (+ 513 big) (+ 513 big 256) (+ 513 big 256 65537)
+                        (+ 513 big 256 65537 big)))
+      (chk! "fill multi-byte counts"
+            (= (w7-tbe-bwd-fill-tables ro 72 bo 72 3 1 8 nnz 64 cap 64 ord 64) 7))
+      (chk! "radix multi-byte counts"
+            (= (w7-tbe-bwd-assign-tables nnz 64 cap 64 ord 64 7 16 2 own 32 tt 64 sched 1024) 0))
+      ;; Counts are 256, 0, 256, 1, 2^40, 256, 65537 and 2^40, so ties must keep table order.
+      (chk! "radix ties"
+            (and (= (g64 ord 0) 4) (= (g64 ord 1) 7) (= (g64 ord 2) 6) (= (g64 ord 3) 0)
+                 (= (g64 ord 4) 2) (= (g64 ord 5) 5) (= (g64 ord 6) 3)))
+      (frees! (list ro bo nnz cap ord tt own)))
+    (let ((ro (alloc! 2056)) (bo (alloc! 2056)) (nnz (alloc! 2048)) (cap (alloc! 2048))
+          (ord (alloc! 2048)) (tt (alloc! 2048)) (own (alloc! 1024)) (ref (alloc! 4096))
+          (ne (cell 0)))
+      (p64! ro 0 0) (p64! bo 0 0)
+      (each 0 256
+            (lambda ((tb i64))
+              (p64! ro (fx+ tb 1) (+ (g64 ro tb) 1000))
+              (let ((c (if (= (u64-rem (nxt rng) 7) 0)
+                         0
+                         (let* ((a (u64-rem (nxt rng) 13)) (b (u64-and (nxt rng) 15)))
+                           (+ (* a 257) b)))))
+                (p64! bo (fx+ tb 1) (+ (g64 bo tb) c))
+                (if (> c 0)
+                  (progn (p64! ref (fx* (sm (get ne)) 2) tb)
+                         (p64! ref (fx+ (fx* (sm (get ne)) 2) 1) c)
+                         (bump! ne 1))
+                  t))))
+      (sort! ref (sm (get ne)) 16 cmp-table)
+      (chk! "fill 256 tables"
+            (= (w7-tbe-bwd-fill-tables ro 2056 bo 2056 3 1 256 nnz 2048 cap 2048 ord 2048) (get ne)))
+      (chk! "radix 256 tables"
+            (= (w7-tbe-bwd-assign-tables nnz 2048 cap 2048 ord 2048 (get ne) 16 4 own 1024 tt 2048
+                                         sched 1024)
+               0))
+      (each 0 (sm (get ne))
+            (lambda ((i i64)) (chk! "radix order equals reference" (= (g64 ord i) (g64 ref (fx* i 2))))))
+      (frees! (list ro bo nnz cap ord tt own ref ne))))
+
+  ;; Table assignment and row planning on a case small enough to read the whole answer.
+  (def- assign-and-rows! () -> bool (!io !ffi)
+    (let ((own (alloc! 16)) (tt (alloc! 32)) (sched (alloc! 1024)) (nnz (alloc! 32)) (cap (alloc! 32))
+          (ord (alloc! 32)) (rp (zalloc! 24)) (thn (alloc! 16)) (oht (alloc! 16)) (ocp (alloc! 16))
+          (oge (alloc! 16)))
+      (set64s! nnz (list 5 20 1 12))
+      (set64s! cap (list 5 10 1 8))
+      (set64s! ord (list 0 1 2 3))
+      (chk! "assign tables"
+            (and (= (w7-tbe-bwd-assign-tables nnz 32 cap 32 ord 32 4 64 2 own 16 tt 32 sched 1024) 0)
+                 (= (g64 ord 0) 1) (= (g64 ord 1) 3) (= (g64 ord 2) 0) (= (g64 ord 3) 2)
+                 (= (g64 sched 0) 0) (= (g64 sched 2) 4)))
+      (set64s! thn (list 10 5))
+      (chk! "plan rows pre"
+            (and (= (w7-tbe-bwd-plan-rows-pre 1000 4 rp 24) 0) (= (g64 rp 0) 4) (= (g64 rp 1) 4)))
+      (chk! "plan rows post"
+            (and (= (w7-tbe-bwd-plan-rows-post thn 16 2 100 16 oht 16 ocp 16 oge 16) 0)
+                 (= (g64 oht 0) 32) (= (g64 oge 0) 160)))
+      (frees! (list own tt sched nnz cap ord rp thn oht ocp oge))))
+
+  ;; How many indices from lo to hi-1 satisfy f.
+  (def- count-if ((lo i64) (hi i64) (f (fn (i64) bool (!io !ffi))) (acc int)) -> int (!io !ffi)
+    (if (fx>= lo hi) acc (count-if (fx+ lo 1) hi f (+ acc (if (f lo) 1 0)))))
+
+  ;; One combination of index widths, thread count and shift. Every thread's rows must match a scalar
+  ;; count, and the threads together must account for every entry exactly once.
+  (def- count-rows-case! ((b (list int)) (f i64) (cnt i64) (sh i64)) -> bool (!io !ffi)
+    (let ((cro (nth 0 b)) (cbo (nth 1 b)) (ci (nth 2 b)) (tot (cell 0)))
+      (each 0 cnt
+            (lambda ((id i64))
+              (let* ((rows (+ (count-if (sm (g64 cbo 0)) (sm (g64 cbo 3))
+                                        (lambda ((i i64))
+                                          (= (u64-rem (u64-shr (+ (g64 cro 0) (g64 ci i)) sh) cnt) id))
+                                        0)
+                              (count-if (sm (g64 cbo 3)) (sm (g64 cbo 6))
+                                        (lambda ((i i64))
+                                          (= (u64-rem (u64-shr (+ (g64 cro 1) (g64 ci i)) sh) cnt) id))
+                                        0)))
+                     (got (w7-tbe-bwd-count-rows (if (fx= (fxand f 1) 0) (nth 3 b) cro)
+                                                 (if (fx= (fxand f 1) 0) 12 24)
+                                                 (if (fx= (fxand f 2) 0) (nth 4 b) cbo)
+                                                 (if (fx= (fxand f 2) 0) 28 56)
+                                                 (if (fx= (fxand f 4) 0) (nth 5 b) ci)
+                                                 (if (fx= (fxand f 4) 0) 520 1040)
+                                                 f 3 2 cnt sh id)))
+                (chk! "count rows parity" (= got rows))
+                (bump! tot got))))
+      (let ((ok (chk! "count rows total" (= (get tot) 127)))) (free! tot) ok)))
+
+  ;; Rows near 2^32 and far past it, placed in each half of the paired loops and in the odd tail, for
+  ;; one thread count and shift. The 32-bit indices sit on a base so high that a narrow sum would wrap.
+  (def- count-rows-wide! ((b (list int)) (nt i64) (sh i64)) -> bool (!io !ffi)
+    (let ((base (if (fx= sh 0) 4294967290 (+ 72057594037927936 21)))
+          (bro-hi (alloc! 16)) (tot64 (cell 0)) (tot32 (cell 0)))
+      (set64s! bro-hi (list base (+ base 2147483648)))
+      (each 0 nt
+            (lambda ((id i64))
+              (let* ((ref64 (count-if 0 19
+                                      (lambda ((i i64))
+                                        (= (u64-rem (u64-shr (u64+ (gu64 (nth 1 b) 0) (gu64 (nth 0 b) i)) sh) nt)
+                                           id))
+                                      0))
+                     (ref32 (count-if 0 9
+                                      (lambda ((i i64))
+                                        (= (u64-rem (u64-shr (+ (g64 bro-hi 0) (g32 (nth 3 b) i)) sh) nt) id))
+                                      0))
+                     (g64r (w7-tbe-bwd-count-rows (nth 1 b) 16 (nth 2 b) 16 (nth 0 b) 152 7 1 1 nt sh id))
+                     (g32r (w7-tbe-bwd-count-rows bro-hi 16 (nth 4 b) 16 (nth 3 b) 36 3 1 1 nt sh id)))
+                (chk! "count rows wide i64" (= g64r ref64))
+                (chk! "count rows wide i32" (= g32r ref32))
+                (bump! tot64 g64r)
+                (bump! tot32 g32r))))
+      (let ((ok (chk! "count rows wide totals" (and (= (get tot64) 19) (= (get tot32) 9)))))
+        (frees! (list bro-hi tot64 tot32)) ok)))
+
+  ;; Negative 32-bit indices, which must sign-extend in both the power-of-two and the general loop.
+  (def- count-rows-negative! () -> bool (!io !ffi)
+    (let ((nro (alloc! 8)) (nbo (alloc! 12)) (ni (alloc! 32)))
+      (set32s! nro (list 100 200))
+      (set32s! nbo (list 0 4 8))
+      (set32s! ni (list -1 -17 -100 -101 -2147483648 0 15 -33))
+      (each 1 9
+            (lambda ((cnt i64))
+              (each 0 3
+                    (lambda ((si i64))
+                      (let ((sh (nth si (list 0 4 32))))
+                        (each 0 cnt
+                              (lambda ((id i64))
+                                (let ((ref (count-if 0 8
+                                                     (lambda ((i i64))
+                                                       (= (u64-rem (u64-shr (+ (g32 nro 0) (g32 ni i)) sh) cnt)
+                                                          id))
+                                                     0)))
+                                  (chk! "count rows negative i32"
+                                        (= (w7-tbe-bwd-count-rows nro 8 nbo 12 ni 32 0 2 1 cnt sh id)
+                                           ref))))))))))
+      (frees! (list nro nbo ni))))
+
+  ;; Row counting across every index width, thread count and shift, the short-buffer refusals, and the
+  ;; wide and negative cases above.
+  (def- count-rows! ((rng int)) -> bool (!io !ffi)
+    (let ((cro (alloc! 24)) (cbo (alloc! 56)) (ci (alloc! 1040)) (cro4 (alloc! 12)) (cbo4 (alloc! 28))
+          (ci4 (alloc! 520)))
+      (set64s! cro (list 0 700 1000))
+      (set64s! cbo (list 3 3 40 90 97 97 130))
+      (each 0 130
+            (lambda ((i i64)) (let ((v (u64-rem (nxt rng) 300))) (p64! ci i v) (p32! ci4 i v))))
+      (each 0 3 (lambda ((i i64)) (p32! cro4 i (g64 cro i))))
+      (each 0 7 (lambda ((i i64)) (p32! cbo4 i (g64 cbo i))))
+      (let ((b (list cro cbo ci cro4 cbo4 ci4)))
+        (each 0 8
+              (lambda ((f i64))
+                (each 1 17
+                      (lambda ((cnt i64))
+                        (count-rows-case! b f cnt 0)
+                        (count-rows-case! b f cnt 4))))))
+      (chk! "count rows short indices"
+            (= (w7-tbe-bwd-count-rows cro 24 cbo 56 ci 1032 7 3 2 4 0 0) -1))
+      (chk! "count rows short bag offsets"
+            (= (w7-tbe-bwd-count-rows cro 24 cbo 48 ci 1040 7 3 2 4 0 0) -1))
+      (chk! "count rows bad thread"
+            (= (w7-tbe-bwd-count-rows cro 24 cbo 56 ci 1040 7 3 2 4 0 4) -1))
+      (frees! (list cro cbo ci cro4 cbo4 ci4)))
+    (let ((bix64 (alloc! 152)) (bro64 (alloc! 16)) (bbo64 (alloc! 16)) (bix32 (alloc! 36))
+          (bbo32 (alloc! 16)) (hi (+ 4503599627370496 1)))
+      (set64s! bix64 (list 0 1 2 5 6 11 12 13 254 255 4294967294 4294967295 4294967296 7 hi 3 3 hi -1))
+      (set64s! bro64 (list 0 1000))
+      (set64s! bbo64 (list 0 19))
+      (set32s! bix32 (list -1 0 4 5 6 7 -2147483648 2147483647 6))
+      (set64s! bbo32 (list 0 9))
+      (let ((b (list bix64 bro64 bbo64 bix32 bbo32))
+            (nts (list 1 2 3 6 7 8 12 14 16 255)))
+        (each 0 (length nts)
+              (lambda ((i i64)) (count-rows-wide! b (nth i nts) 0) (count-rows-wide! b (nth i nts) 4))))
+      (chk! "count rows too many threads"
+            (= (w7-tbe-bwd-count-rows bro64 16 bbo64 16 bix64 152 7 1 1 257 0 0) -1))
+      (frees! (list bix64 bro64 bbo64 bix32 bbo32)))
+    (count-rows-negative!))
+
+  ;; Every TBE leaf check, in the order the generator draws expect.
+  (def tbe-checks! ((rng int)) -> bool (!io !ffi)
+    (basics!)
+    (stochastic! rng)
+    (let ((bo (csr-and-plans!)) (sched (alloc! 1024)))
+      (bwd-validate! bo)
+      (table-sort! rng sched)
+      (free! sched)
+      (free! bo))
+    (assign-and-rows!)
+    (count-rows! rng)))

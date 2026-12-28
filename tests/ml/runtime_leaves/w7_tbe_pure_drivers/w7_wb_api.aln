@@ -1,0 +1,154 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_wb_api.aln -- The production functions the
+;;; white-box driver calls, and the C library calls around them.
+;;;
+;;; The production names here are static in ext/ml/alien_ml_rt.c. The runner compiles that translation
+;;; unit as it stands, at the optimization levels the old gate used, and objcopy makes these names
+;;; global in the object under a w7prod_ prefix, because Alien reserves rt_ for its own runtime.
+;;; Nothing is stubbed and no test version of any of them exists, so the driver
+;;; exercises the allocator, the pool and the guards a daemon actually runs.
+
+(module w7_wb_api
+  (export rt-ann-alloc-index rt-ann-train rt-ann-add rt-ann-search rt-ann-save rt-ann-load
+          rt-ann-load-materialize rt-ann-read-crc-guarded rt-ann-validate-guarded rt-ann-crc-update
+          rt-ann-make-handle rt-ann-hnsw-links rt-ann-hnsw-greedy rt-ann-hnsw-reserve
+          rt-ann-hnsw-up-reserve rt-ann-release rt-ann-release-all rt-ann-dispatch-impl rt-alloc-slot
+          rt-free-slot-idx rt-handle-slot rt-write-file-all rt-pool-init rt-pool-destroy
+          rt-tbe-scratch-bytes rt-tbe-scratch-free rt-host-pool-drain rt-sigbus-fini rt-bwd-core
+          rt-bwd-ex rt-quant-pack rt-quant-fwd c-mmap c-munmap c-mprotect c-getpagesize c-sigaltstack
+          c-malloc-real c-pthread-join c-sched-yield c-feclearexcept c-dlsym c-posix-memalign
+          w7-word w7-word-set)
+
+  ;; Index lifecycle, training, adding, searching and persistence.
+  (extern-c x-alloc-index "w7prod_rt_ann_alloc_index" ((st c-ptr)) -> i32)
+  (def rt-ann-alloc-index ((st int)) -> i64 !ffi (x-alloc-index st))
+  (extern-c x-train "w7prod_rt_ann_train" ((st c-ptr) (ix c-ptr) (x c-ptr) (n i64) (ec c-ptr) (eb c-ptr) (esz u64)) -> bool)
+  (def rt-ann-train ((st int) (ix int) (x int) (n i64) (ec int) (eb int)) -> bool !ffi
+    (x-train st ix x n ec eb 256))
+  (extern-c x-add "w7prod_rt_ann_add" ((st c-ptr) (ix c-ptr) (x c-ptr) (n i64) (ids c-ptr) (ec c-ptr) (eb c-ptr) (esz u64)) -> bool)
+  (def rt-ann-add ((st int) (ix int) (x int) (n i64) (ids int) (ec int) (eb int)) -> bool !ffi
+    (x-add st ix x n ids ec eb 256))
+  (extern-c x-search "w7prod_rt_ann_search" ((st c-ptr) (ix c-ptr) (c c-ptr) (ec c-ptr) (eb c-ptr) (esz u64)) -> bool)
+  (def rt-ann-search ((st int) (ix int) (c int) (ec int) (eb int)) -> bool !ffi (x-search st ix c ec eb 256))
+  (extern-c x-save "w7prod_rt_ann_save" ((st c-ptr) (ix c-ptr) (p c-ptr) (out c-ptr) (ec c-ptr) (eb c-ptr) (esz u64)) -> bool)
+  (def rt-ann-save ((st int) (ix int) (p int) (out int) (ec int) (eb int)) -> bool !ffi
+    (x-save st ix p out ec eb 256))
+  (extern-c x-load "w7prod_rt_ann_load" ((st c-ptr) (p c-ptr) (mm bool) (out c-ptr) (ec c-ptr) (eb c-ptr) (esz u64)) -> bool)
+  (def rt-ann-load ((st int) (p int) (mm bool) (out int) (ec int) (eb int)) -> bool !ffi
+    (x-load st p mm out ec eb 256))
+  (extern-c x-materialize "w7prod_rt_ann_load_materialize"
+            ((ix c-ptr) (b c-ptr) (fsz u64) (h c-ptr) (pl c-ptr) (mm bool) (why c-ptr)) -> bool)
+  (def rt-ann-load-materialize ((ix int) (b int) (fsz i64) (h int) (pl int) (mm bool) (why int)) -> bool !ffi
+    (x-materialize ix b fsz h pl mm why))
+  (extern-c x-crc-guarded "w7prod_rt_ann_read_crc_guarded" ((p c-ptr)) -> bool)
+  (def rt-ann-read-crc-guarded ((p int)) -> bool !ffi (x-crc-guarded p))
+  (extern-c x-val-guarded "w7prod_rt_ann_validate_guarded" ((p c-ptr)) -> bool)
+  (def rt-ann-validate-guarded ((p int)) -> bool !ffi (x-val-guarded p))
+  (extern-c x-crc "w7prod_rt_ann_crc_update" ((crc u32) (b c-ptr) (n u64)) -> u32)
+  (def rt-ann-crc-update ((crc i64) (b int) (n i64)) -> int !ffi (x-crc crc b n))
+  (extern-c x-handle "w7prod_rt_ann_make_handle" ((slot i32) (gen u64)) -> u64)
+  (def rt-ann-make-handle ((slot i64) (gen int)) -> int !ffi (x-handle slot gen))
+
+  ;; HNSW internals and index teardown.
+  (extern-c x-links "w7prod_rt_ann_hnsw_links" ((g c-ptr) (pos i32) (level i32)) -> c-ptr)
+  (def rt-ann-hnsw-links ((g int) (pos i64) (level i64)) -> int !ffi (x-links g pos level))
+  (extern-c x-greedy "w7prod_rt_ann_hnsw_greedy" ((ix c-ptr) (q c-ptr) (level i32) (cur c-ptr) (score c-ptr)) -> void)
+  (def rt-ann-hnsw-greedy ((ix int) (q int) (level i64) (cur int) (score int)) -> bool !ffi
+    (x-greedy ix q level cur score) t)
+  (extern-c x-reserve "w7prod_rt_ann_hnsw_reserve" ((ix c-ptr) (need i64)) -> bool)
+  (def rt-ann-hnsw-reserve ((ix int) (need i64)) -> bool !ffi (x-reserve ix need))
+  (extern-c x-up-reserve "w7prod_rt_ann_hnsw_up_reserve" ((g c-ptr) (p0 i64) (p1 i64)) -> bool)
+  (def rt-ann-hnsw-up-reserve ((g int) (p0 i64) (p1 i64)) -> bool !ffi (x-up-reserve g p0 p1))
+  (extern-c x-release "w7prod_rt_ann_release" ((ix c-ptr)) -> void)
+  (def rt-ann-release ((ix int)) -> bool !ffi (x-release ix) t)
+  (extern-c x-release-all "w7prod_rt_ann_release_all" () -> void)
+  (def rt-ann-release-all () -> bool !ffi (x-release-all) t)
+  (extern-c x-dispatch "w7prod_rt_ann_dispatch_impl"
+            ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (pay c-ptr) (psz u64) (ec c-ptr) (eb c-ptr) (esz u64)) -> i32)
+  (def rt-ann-dispatch-impl ((st int) (verb int) (toks int) (n i64) (pay int) (psz i64) (ec int) (eb int)) -> i64 !ffi
+    (x-dispatch st verb toks n pay psz ec eb 256))
+
+  ;; Slots, files, the thread pool, scratch and the signal guard: all production code, including the
+  ;; allocator whose pool and slot recycling the old stubs never had.
+  (extern-c x-alloc-slot "w7prod_rt_alloc_slot" ((st c-ptr) (dt i32) (n i64) (out c-ptr) (eb c-ptr) (esz u64)) -> i32)
+  (def rt-alloc-slot ((st int) (dt i64) (n i64) (out int) (eb int)) -> i64 !ffi (x-alloc-slot st dt n out eb 256))
+  (extern-c x-free-slot "w7prod_rt_free_slot_idx" ((st c-ptr) (slot i32)) -> void)
+  (def rt-free-slot-idx ((st int) (slot i64)) -> bool !ffi (x-free-slot st slot) t)
+  (extern-c x-handle-slot "w7prod_rt_handle_slot" ((h u64)) -> i32)
+  (def rt-handle-slot ((h int)) -> i64 !ffi (x-handle-slot h))
+  (extern-c x-write-all "w7prod_rt_write_file_all" ((fd i32) (b c-ptr) (n u64)) -> bool)
+  (def rt-write-file-all ((fd i64) (b int) (n i64)) -> bool !ffi (x-write-all fd b n))
+  (extern-c x-pool-init "w7prod_rt_pool_init" ((p c-ptr)) -> void)
+  (def rt-pool-init ((p int)) -> bool !ffi (x-pool-init p) t)
+  (extern-c x-pool-destroy "w7prod_rt_pool_destroy" ((p c-ptr)) -> void)
+  (def rt-pool-destroy ((p int)) -> bool !ffi (x-pool-destroy p) t)
+  (extern-c x-scratch-bytes "w7prod_rt_tbe_scratch_bytes" ((st c-ptr)) -> u64)
+  (def rt-tbe-scratch-bytes ((st int)) -> int !ffi (x-scratch-bytes st))
+  (extern-c x-scratch-free "w7prod_rt_tbe_scratch_free" ((st c-ptr)) -> void)
+  (def rt-tbe-scratch-free ((st int)) -> bool !ffi (x-scratch-free st) t)
+  (extern-c x-pool-drain "w7prod_rt_host_pool_drain" ((st c-ptr)) -> void)
+  (def rt-host-pool-drain ((st int)) -> bool !ffi (x-pool-drain st) t)
+  (extern-c x-sigbus-fini "w7prod_rt_sigbus_fini" () -> bool)
+  (def rt-sigbus-fini () -> bool !ffi (x-sigbus-fini))
+
+  ;; The embedding backward pass, in its ordinary and extended forms, and the quantized pack and
+  ;; forward passes. Slot arguments are addresses inside the state.
+  (extern-c x-bwd-core "w7prod_rt_op_tbe_bwd_adagrad_core"
+            ((st c-ptr) (w c-ptr) (a c-ptr) (d c-ptr) (ro c-ptr) (ix c-ptr) (bo c-ptr) (psw c-ptr)
+             (bb i64) (tb i64) (dd i64) (lr f64) (eps f64) (wd f64) (mode i32) (ip bool)
+             (ow c-ptr) (oa c-ptr) (nact c-ptr) (ec c-ptr) (eb c-ptr) (esz u64)) -> bool)
+  (def rt-bwd-core ((st int) (slots (list int)) (bb i64) (tb i64) (dd i64) (lr f64) (eps f64) (wd f64)
+                    (mode i64) (ip bool) (outs (list int)) (ec int) (eb int)) -> bool !ffi
+    (x-bwd-core st (nth 0 slots) (nth 1 slots) (nth 2 slots) (nth 3 slots) (nth 4 slots) (nth 5 slots)
+                (nth 6 slots) bb tb dd lr eps wd mode ip (nth 0 outs) (nth 1 outs) (nth 2 outs)
+                ec eb 256))
+  (extern-c x-bwd-ex "w7prod_rt_op_tbe_bwd_adagrad_ex"
+            ((st c-ptr) (w c-ptr) (a c-ptr) (d c-ptr) (ro c-ptr) (ix c-ptr) (bo c-ptr) (psw c-ptr)
+             (bb i64) (tb i64) (dd i64) (lr f64) (eps f64) (wd f64) (mode i32) (ip bool)
+             (sr i32) (seed u64) (step u64) (ow c-ptr) (oa c-ptr) (nact c-ptr)
+             (ec c-ptr) (eb c-ptr) (esz u64)) -> bool)
+  (def rt-bwd-ex ((st int) (slots (list int)) (bb i64) (tb i64) (dd i64) (lr f64) (eps f64) (wd f64)
+                  (ec int) (eb int)) -> bool !ffi
+    (x-bwd-ex st (nth 0 slots) (nth 1 slots) (nth 2 slots) (nth 3 slots) (nth 4 slots) (nth 5 slots)
+              (nth 6 slots) bb tb dd lr eps wd 0 t 0 0 0 0 0 0 ec eb 256))
+  (extern-c x-qpack "w7prod_rt_op_tbe_quant_pack"
+            ((st c-ptr) (w c-ptr) (rows i64) (dd i64) (bits i32) (oq c-ptr) (op c-ptr)
+             (ec c-ptr) (eb c-ptr) (esz u64)) -> bool)
+  (def rt-quant-pack ((st int) (w int) (rows i64) (dd i64) (bits i64) (oq int) (op int) (ec int) (eb int)) -> bool !ffi
+    (x-qpack st w rows dd bits oq op ec eb 256))
+  (extern-c x-qfwd "w7prod_rt_op_tbe_quant_fwd"
+            ((st c-ptr) (q c-ptr) (qp c-ptr) (ro c-ptr) (ix c-ptr) (bo c-ptr) (psw c-ptr)
+             (bb i64) (tb i64) (dd i64) (bits i32) (mode i32) (out c-ptr) (ec c-ptr) (eb c-ptr) (esz u64)) -> bool)
+  (def rt-quant-fwd ((st int) (slots (list int)) (bb i64) (tb i64) (dd i64) (bits i64) (mode i64)
+                     (out int) (ec int) (eb int)) -> bool !ffi
+    (x-qfwd st (nth 0 slots) (nth 1 slots) (nth 2 slots) (nth 3 slots) (nth 4 slots) (nth 5 slots)
+            bb tb dd bits mode out ec eb 256))
+
+  ;; Mappings, the alternate signal stack, one thread, floating-point exceptions and dynamic lookup.
+  ;; Files themselves go through Alien's own descriptors, which are not variadic and need no host
+  ;; constants of their own.
+  (extern-c x-mmap "mmap" ((a c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (def c-mmap ((n i64) (prot i64) (flags i64) (fd i64)) -> int !ffi (x-mmap 0 n prot flags fd 0))
+  (extern-c x-munmap "munmap" ((a c-ptr) (n u64)) -> i32)
+  (def c-munmap ((a int) (n i64)) -> i64 !ffi (x-munmap a n))
+  (extern-c x-mprotect "mprotect" ((a c-ptr) (n u64) (prot i32)) -> i32)
+  (def c-mprotect ((a int) (n i64) (prot i64)) -> i64 !ffi (x-mprotect a n prot))
+  (extern-c x-pagesize "getpagesize" () -> i32)
+  (def c-getpagesize () -> i64 !ffi (x-pagesize))
+  (extern-c x-sigaltstack "sigaltstack" ((ss c-ptr) (old c-ptr)) -> i32)
+  (def c-sigaltstack ((ss int)) -> i64 !ffi (x-sigaltstack ss 0))
+  (extern-c x-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+  (def c-pthread-join ((th int)) -> i64 !ffi (x-join th 0))
+  (extern-c x-yield "sched_yield" () -> i32)
+  (def c-sched-yield () -> i64 !ffi (x-yield))
+  (extern-c x-feclear "feclearexcept" ((e i32)) -> i32)
+  (def c-feclearexcept ((e i64)) -> i64 !ffi (x-feclear e))
+  (extern-c x-dlsym "dlsym" ((h c-ptr) (nm c-str)) -> c-ptr)
+  (def c-dlsym ((h int) (nm str)) -> int !ffi (x-dlsym h nm))
+  (extern-c x-memalign "posix_memalign" ((out c-ptr) (align u64) (n u64)) -> i32)
+  (def c-posix-memalign ((out int) (align int) (n int)) -> i64 !ffi (x-memalign out align n))
+  (extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
+  (def c-malloc-real ((n int)) -> int !ffi (x-malloc n))
+  (extern-c x-word "w7_word" ((i i64)) -> u64)
+  (def w7-word ((i i64)) -> int !ffi (x-word i))
+  (extern-c x-word-set "w7_word_set" ((i i64) (v u64)) -> i64)
+  (def w7-word-set ((i i64) (v int)) -> i64 !ffi (x-word-set i v)))

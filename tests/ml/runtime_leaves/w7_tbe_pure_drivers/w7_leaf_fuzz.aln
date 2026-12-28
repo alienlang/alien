@@ -1,0 +1,162 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_leaf_fuzz.aln -- Hostile calls to every freestanding
+;;; TBE and ANN leaf, on separate exact-size blocks.
+;;;
+;;; Each of 512 rounds fills three blocks from the seeded generator, then gives every leaf some mix of
+;;; real buffers, NULL, lengths that fit, and lengths that do not. A length past a real block becomes
+;;; -1 first, because the leaves promise to refuse a bad length rather than to survive being lied to
+;;; about where memory ends. Memcheck decides whether they keep that promise.
+
+(module w7_leaf_fuzz
+  (import w7_drv_common)
+  (import w7_leaf_api)
+  (export leaf-fuzz!)
+
+  ;; A generated small argument, shifted so it crosses zero.
+  (def- draw ((r int) (n i64) (off i64)) -> int !ffi (- (u64-rem (nxt r) n) off))
+
+  ;; Folds a result into the sink, so no call can be dropped as dead.
+  (def- sink! ((s int) (v int)) -> bool !ffi (ffi-write-u64 s 0 (u64-xor (gu64 s 0) v)) t)
+
+  ;; The TBE leaves of one round. The context list carries the generator, the sink, the spare
+  ;; blocks, and this round's buffers, lengths and scalars.
+  (def- fuzz-tbe! ((x (list int))) -> bool (!io !ffi)
+    (let (
+      (r (nth 0 x)) (s (nth 1 x)) (b5 (nth 2 x)) (b6 (nth 3 x)) (b7 (nth 4 x))
+      (z4 (nth 5 x)) (hlv (nth 6 x)) (ho (nth 7 x)) (hoff (nth 8 x))
+      (p0 (nth 9 x)) (l0 (nth 10 x)) (p1 (nth 11 x)) (l1 (nth 12 x)) (p2 (nth 13 x))
+      (l2 (nth 14 x)) (p3 (nth 15 x)) (l3 (nth 16 x)) (p4 (nth 17 x)) (l4 (nth 18 x))
+      (a0 (nth 19 x)) (a1 (nth 20 x)) (a2 (nth 21 x)) (a3 (nth 22 x)))
+    (sink! s (w7-tbe-parse-prefetch-env p0 l0))
+    (sink! s (w7-tbe-prefetch-dist a0 a1))
+    (sink! s (w7-tbe-choose-threads a0 a1 a2 a3 (draw r 32 4) (draw r 32 4)))
+    (sink! s (w7-tbe-partition-range a0 a1 a2 p3 l3))
+    (sink! s (w7-tbe-check-finite-f32 p0 l0 a0))
+    (sink! s (w7-tbe-parse-quant-mode p0 l0))
+    (sink! s (w7-tbe-scratch-bytes p0 l0 a0 a1 a2))
+    (sink! s (w7-tbe-plan-tables-grow a0 a1))
+    (sink! s (w7-tbe-plan-arena-grow a0 a1 a2 a3 (s64 (nxt r))))
+    (sink! s (w7-tbe-bwd-count-rows p0 l0 p1 l1 p2 l2 (u64-and a0 7) (draw r 8 1) (draw r 8 1) (draw r 20 2) a1 (draw r 20 2)))
+    (sink! s (w7-tbe-sr-step-key a0 a1 p3 l3))
+    (sink! s (w7-tbe-f32-to-f16-sr a0 a1))
+    (sink! s (w7-tbe-sr-pack-row16 p0 l0 p3 l3 a0 (draw r 64 8) (draw r 64 8) (u64-and a1 1) a2 a3))
+    (sink! s (w7-tbe-validate-csr p0 l0 p1 l1 p2 l2 p3 l3 (draw r 16 2) (draw r 16 2) p4 l4))
+    (sink! s (w7-tbe-plan-fwd (u64-and a0 1) (u64-and a1 1) (u64-and a2 1) (u64-and a3 15) a0 a1 a2 a3 (u64-and a0 3) a1 a2 p3 l3))
+    (sink! s (w7-tbe-plan-quant-pack (u64-and a0 1) (u64-and a1 1) (u64-and a2 1) (u64-and a3 15) a0 a1 a2 (u64-and a3 15) p3 l3))
+    (sink! s (w7-tbe-plan-quant-fwd a0 a1 a2 a3 (draw r 32 4) (draw r 32 4) (u64-and a0 15) (u64-and a1 3) a2 a3 p3 l3))
+    (sink! s (w7-tbe-validate-mmap-open p0 l0 (u64-and a0 1) (u64-and a1 15) a2 a3 p3 l3))
+    (sink! s (w7-tbe-validate-mmap-stat (u64-and a0 1) (u64-and a1 1) (u64-and a2 1) a0 a1 a2 a3))
+    (sink! s (w7-tbe-bwd-validate-pre p0 l0 p1 l1))
+    (sink! s (w7-tbe-bwd-validate-post p0 l0 p1 l1 p3 l3))
+    (sink! s (w7-tbe-ht-clear p3 l3 (draw r 64 8)))
+    (sink! s (w7-tbe-bwd-count-nonempty p0 l0 (u64-and a0 1) (draw r 8 1) (draw r 8 1) p3 l3))
+    (sink! s (w7-tbe-bwd-fill-tables p0 l0 p1 l1 (u64-and a0 3) (draw r 8 1) (draw r 8 1) p3 l3 p4 l4 b5 512))
+    (sink! s (w7-tbe-bwd-assign-tables p0 l0 p1 l1 b6 512 (draw r 16 2) (draw r 32 4) (draw r 20 2) p3 l3 p4 l4 b5 1024))
+    (sink! s (w7-tbe-bwd-plan-rows-pre a0 a1 p3 l3))
+    (sink! s (w7-tbe-bwd-plan-rows-post p0 l0 (draw r 20 2) a0 a1 p3 l3 p4 l4 b5 256))))
+
+  ;; The ANN leaves of the same round, including edge collection over offsets that point nowhere.
+  (def- fuzz-ann! ((x (list int))) -> bool (!io !ffi)
+    (let (
+      (r (nth 0 x)) (s (nth 1 x)) (b5 (nth 2 x)) (b6 (nth 3 x)) (b7 (nth 4 x))
+      (z4 (nth 5 x)) (hlv (nth 6 x)) (ho (nth 7 x)) (hoff (nth 8 x))
+      (p0 (nth 9 x)) (l0 (nth 10 x)) (p1 (nth 11 x)) (l1 (nth 12 x)) (p2 (nth 13 x))
+      (l2 (nth 14 x)) (p3 (nth 15 x)) (l3 (nth 16 x)) (p4 (nth 17 x)) (l4 (nth 18 x))
+      (a0 (nth 19 x)) (a1 (nth 20 x)) (a2 (nth 21 x)) (a3 (nth 22 x)))
+    (sink! s (w7-ann-check-finite-f32 p0 l0 a0))
+    (sink! s (w7-ann-crc32c-init-tabs p3 l3))
+    (sink! s (w7-ann-crc32c-sw-update a0 p0 l0 p1 l1))
+    (sink! s (w7-ann-make-handle a0 a1))
+    (sink! s (w7-ann-decode-handle a0 p3 l3))
+    (sink! s (w7-ann-next-gen a0 a1))
+    (sink! s (w7-ann-ptr-in-range a0 a1 a2))
+    (sink! s (w7-ann-splitmix64 a0))
+    (sink! s (w7-ann-emit-sorted p0 l0 p1 l1 (draw r 32 4) (draw r 32 4) (u64-and a0 1) p3 l3 p4 l4))
+    (sink! s (w7-ann-minq-grow-plan a0 p3 l3))
+    (sink! s (w7-ann-pack-t16-u32 p0 l0 p3 l3 (draw r 32 4) (draw r 16 2)))
+    (sink! s (w7-ann-put-t16-u8-one p0 l0 p3 l3 (draw r 32 4) (draw r 16 2)))
+    (sink! s (w7-ann-kmeans-init-perm p3 l3 p0 l0 p4 l4 (draw r 16 2) (draw r 8 1) (draw r 8 1) a0))
+    (sink! s (w7-ann-kmeans-build-csr p0 l0 p3 l3 p4 l4 b5 512 (draw r 16 2) (draw r 8 1)))
+    (sink! s (w7-ann-kmeans-find-splits p3 l3 (draw r 16 2) b5 512 p4 l4))
+    (sink! s (w7-ann-ivf-count-assign p0 l0 p3 l3 (draw r 16 2) (draw r 16 2)))
+    (sink! s (w7-ann-plan-list-reserve a0 a1 a2 (u64-and a3 3) (draw r 32 4) (u64-and a0 1) (u64-and a1 1) p3 l3))
+    (sink! s (w7-ann-plan-hnsw-reserve a0 a1 a2 a3 (u64-and a0 1) p3 l3))
+    (sink! s (w7-ann-plan-hnsw-up p0 l0 p3 l3 (draw r 16 2) (draw r 16 2) a0 a1 p4 l4))
+    (sink! s (w7-ann-plan-flat-tile a0 a1 a2 a3 p3 l3))
+    (sink! s (w7-ann-bytes-lists p0 l0 (draw r 16 2) a0 a1))
+    (sink! s (w7-ann-bytes-hnsw (draw r 16 2) a0 a1 a2 a3))
+    (sink! s (w7-ann-validate-ids p0 l0 p3 l3 (draw r 16 2) a0 a1 a2 (u64-and a3 1) p4 l4))
+    (sink! s (w7-ann-hnsw-sort-levels p0 l0 (draw r 16 2) (draw r 16 2) p3 l3 p4 l4))
+    (sink! s (w7-ann-hnsw-batch-end a0 a1 a2 a3))
+    (sink! s (w7-ann-hnsw-sort-group-edges p3 l3 b6 2048 p4 l4 b7 1024 (draw r 32 4)))
+    (sink! s (w7-ann-hnsw-link-fast-add p3 l3 a0 (draw r 32 4)))
+    (sink! s (w7-ann-visited-next-tag p3 l3 a0))
+    (sink! s (w7-ann-validate-path p0 l0 a0))
+    (sink! s (w7-ann-encode-file-hdr p0 l0 a0 a1 a2 p3 l3))
+    (sink! s (w7-ann-encode-sec-hdr a0 a1 a2 p3 l3))
+    (sink! s (w7-ann-encode-trailer a0 a1 p3 l3))
+    (sink! s (w7-ann-hnsw-collect-edges z4 z4 z4 0 hoff (draw r 4 1) (draw r 3 1) (draw r 3 1) a0 a1 p3 l3))
+    (sink! s (w7-ann-hnsw-collect-edges ho hlv z4 0 hoff 2 0 2 2 2 p3 l3))
+    (sink! s (w7-ann-hnsw-collect-edges ho hlv z4 z4 hoff 2 0 2 2 2 p3 l3))
+    (sink! s (w7-ann-load-check-hdr p0 l0 a0 p3 l3))
+    (sink! s (w7-ann-load-validate p0 l0 p1 l1 p3 l3))
+    (sink! s (w7-ann-match-verb p0 l0))
+    (sink! s (w7-ann-parse-handle-tok p0 l0 p3 l3))
+    (sink! s (w7-ann-parse-create-base p0 l0 p1 l1 p2 l2 p3 l3))
+    (sink! s (w7-ann-parse-create-opt p0 l0 p3 l3))
+    (sink! s (w7-ann-finalize-create p0 l0))
+    (sink! s (w7-ann-parse-load-opt p0 l0 p3 l3))
+    (sink! s (w7-ann-parse-search-opt p0 l0 p3 l3))
+    (sink! s (w7-ann-validate-search (u64-and a0 3) (u64-and a1 1) a2 a3 a0 (u64-and a1 1) a2 p3 l3))
+    (sink! s (w7-ann-validate-train-add (u64-and a0 1) (u64-and a1 1) a2 a3 p3 l3))
+    (sink! s (w7-ann-validate-export p0 l0 (u64-and a0 1) (u64-and a1 1) (u64-and a2 1) a0 a1 a2 a3 p3 l3))))
+
+  ;; One buffer and length for a round: sometimes NULL, sometimes a length that fits the block, and
+  ;; otherwise a hostile one. A hostile length past a real block becomes -1.
+  (def- pick ((r int) (b int)) -> (list int) !ffi
+    (let* ((p (if (not (= (u64-and (nxt r) 3) 0)) b 0))
+           (l (if (not (= p 0))
+                (if (not (= (u64-and (nxt r) 1) 0)) (u64-rem (nxt r) 1024) (hlen r))
+                (hlen r))))
+      (list p (if (and (not (= p 0)) (> l 4096)) -1 l))))
+
+  ;; The explicit refusals first, then 512 generated rounds over all 72 leaves.
+  (def leaf-fuzz! ((r int)) -> bool (!io !ffi)
+    (let ((b0 (zalloc! 4096)) (b1 (zalloc! 4096)) (b2 (zalloc! 4096)) (b3 (zalloc! 4096))
+          (b4 (zalloc! 4096)) (b5 (zalloc! 4096)) (b6 (zalloc! 4096)) (b7 (zalloc! 4096))
+          (z4 (zalloc! 16)) (hlv (alloc! 16)) (ho (alloc! 8)) (hoff (alloc! 32)) (s (cell 0)))
+      (chk! "logical length past buffer, finite"
+            (and (= (w7-tbe-check-finite-f32 b0 12 1000) -1)
+                 (= (w7-ann-check-finite-f32 b0 12 1000) -1)))
+      (chk! "logical length past buffer, hash table" (= (w7-tbe-ht-clear b3 16 100) -1))
+      (chk! "logical length past buffer, pack" (= (w7-ann-pack-t16-u32 b0 16 b3 16 64 4) -1))
+      (chk! "logical length past buffer, splits"
+            (= (w7-ann-kmeans-find-splits b3 16 100 b4 16 b5 16) -1))
+      (chk! "logical length past buffer, edges"
+            (= (w7-ann-hnsw-sort-group-edges b3 32 b4 32 b5 32 b6 1024 100) -1))
+      (chk! "null with the largest length"
+            (and (= (w7-ann-crc32c-init-tabs 0 9223372036854775807) -1)
+                 (= (w7-ann-crc32c-sw-update 0 0 9223372036854775807 b0 4096) -1)
+                 (= (w7-tbe-parse-prefetch-env 0 9223372036854775807) -2)))
+      (each 0 512
+            (lambda ((iter i64))
+              (each 0 256
+                    (lambda ((k i64))
+                      (ffi-write-u64 b0 (fx* k 8) (nxt r))
+                      (ffi-write-u64 b1 (fx* k 8) (nxt r))
+                      (ffi-write-u64 b2 (fx* k 8) (nxt r))))
+              (memset! z4 0 16)
+              (set32s! hlv (list 1 1 2 25))
+              (set32s! ho (list 0 2))
+              (set64s! hoff (list -1 0 2 9223372036854775807))
+              (let* ((x0 (pick r b0)) (x1 (pick r b1)) (x2 (pick r b2)) (x3 (pick r b3))
+                     (x4 (pick r b4))
+                     (d0 (s64 (nxt r))) (d1 (s64 (nxt r))) (d2 (s64 (nxt r))) (d3 (s64 (nxt r)))
+                     (odd (not (fx= (fxand iter 1) 0)))
+                     (a0 (if odd (hlen r) d0)) (a1 (if odd (hlen r) d1))
+                     (a2 (if odd (hlen r) d2)) (a3 (if odd (hlen r) d3))
+                     (x (list r s b5 b6 b7 z4 hlv ho hoff (nth 0 x0) (nth 1 x0) (nth 0 x1) (nth 1 x1)
+                              (nth 0 x2) (nth 1 x2) (nth 0 x3) (nth 1 x3) (nth 0 x4) (nth 1 x4)
+                              a0 a1 a2 a3)))
+                (fuzz-tbe! x)
+                (fuzz-ann! x))))
+      (frees! (list b0 b1 b2 b3 b4 b5 b6 b7 z4 hlv ho hoff s)))))

@@ -1,0 +1,190 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_dwarf_layout.aln -- Struct layout of a compiled
+;;; production object, read from its own DWARF.
+;;;
+;;; The white-box driver needs field offsets and widths for structures the production headers keep
+;;; private. Hardcoding them would turn a header change into a driver that quietly reads the wrong
+;;; word, so the runner dumps the DWARF of the object it just compiled and this module picks out the
+;;; structures, enumerators and sizes the driver asks for. Anything missing is an error, never a
+;;; guess. Simple numeric defines come from the headers themselves, for the same reason.
+
+(module w7_tbe_pure_drivers.w7_dwarf_layout
+  (import str :as s)
+  (export dwarf-layout header-define)
+
+  ;; Whether the text at i starts with needle.
+  (def- at? ((text str) (i i64) (needle str)) -> bool
+    (and (fx>= i 0) (fx<= (fx+ i (len needle)) (len text))
+         (equal (sub text i (fx+ i (len needle))) needle)))
+
+  ;; The decimal integer that starts at or after i, skipping the punctuation of a DWARF attribute.
+  (def- number-from ((text str) (i i64)) -> i64
+    (cond
+      ((fx>= i (len text)) 0)
+      ((at? text i "0x") (hex-digits text (fx+ i 2) 0))
+      ((and (fx>= (byte text i) 48) (fx<= (byte text i) 57)) (number-digits text i 0))
+      ((and (fx= (byte text i) 45) (fx< (fx+ i 1) (len text))
+            (fx>= (byte text (fx+ i 1)) 48) (fx<= (byte text (fx+ i 1)) 57))
+       (fx- 0 (number-digits text (fx+ i 1) 0)))
+      (t (number-from text (fx+ i 1)))))
+  (def- number-digits ((text str) (i i64) (acc i64)) -> i64
+    (if (and (fx< i (len text)) (fx>= (byte text i) 48) (fx<= (byte text i) 57))
+      (number-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte text i) 48)))
+      acc))
+
+  ;; Hexadecimal digits from i, which is how the dump spells a large size or offset.
+  (def- hex-digits ((text str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len text))
+      acc
+      (let ((c (byte text i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57)) (hex-digits text (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48))))
+          ((and (fx>= c 97) (fx<= c 102)) (hex-digits text (fx+ i 1) (fx+ (fx* acc 16) (fx- c 87))))
+          ((and (fx>= c 65) (fx<= c 70)) (hex-digits text (fx+ i 1) (fx+ (fx* acc 16) (fx- c 55))))
+          (t acc)))))
+
+  ;; The text after the last ": " of a line, which is where a DWARF name sits whether or not the
+  ;; dump spelled out where it found the string.
+  (def- after-colon ((line str)) -> str
+    (let ((i (s/last-index-of line ": ")))
+      (s/trim (if (fx< i 0) line (sub line (fx+ i 2) (len line))))))
+
+  ;; The hexadecimal offset inside the first <0x...> at or after i, as text.
+  (def- hex-ref ((text str) (i i64)) -> str
+    (let* ((a (string-find text "<0x" i))
+           (b (if (fx< a 0) -1 (string-find text ">" a))))
+      (if (or (fx< a 0) (fx< b 0)) "" (sub text (fx+ a 3) b))))
+
+  ;; Where the entry with hexadecimal offset h begins. An entry header is the one place that offset
+  ;; follows a depth, so a reference to it cannot be mistaken for the entry.
+  (def- die-at ((text str) (h str)) -> i64
+    (let ((i (string-find text (cat "><" h ">:") 0)))
+      (if (fx< i 0) (error (cat "DWARF entry <" h "> not found")) i)))
+
+  ;; One entry: from its header to the next header of any depth.
+  (def- die-text ((text str) (h str)) -> str
+    (let* ((a (die-at text h)) (b (string-find text "\n <" (fx+ a 1))))
+      (sub text a (if (fx< b 0) (len text) b))))
+
+  ;; The byte size of a type, following typedefs and qualifiers. Arrays answer 0: the driver only
+  ;; takes their address, and an element size here would look like a scalar width. A pointer stops
+  ;; the walk at eight bytes because every hosted target here is 64-bit, while Clang gives pointer
+  ;; entries no size of their own and following one would report the pointee's width.
+  (def- type-size ((text str) (h str) (depth i64)) -> i64
+    (if (or (equal h "") (fx> depth 12))
+      0
+      (let ((d (die-text text h)))
+        (cond
+          ((s/contains d "DW_TAG_array_type") 0)
+          ((s/contains d "DW_TAG_pointer_type") 8)
+          ((s/contains d "DW_AT_byte_size")
+           (number-from d (fx+ (string-find d "DW_AT_byte_size" 0) 15)))
+          ((s/contains d "DW_AT_type") (type-size text (hex-ref d (string-find d "DW_AT_type" 0))
+                                                  (fx+ depth 1)))
+          (t 0)))))
+
+  ;; The entry that defines structure name. Most are typedefs of an anonymous structure, while a few,
+  ;; such as the system stat, name the structure itself. GCC and Clang order a typedef's name and
+  ;; type differently, so the scan searches the whole typedef entry and chooses whichever entry tag
+  ;; sits nearest the name.
+  (def- struct-at ((text str) (name str) (from i64)) -> i64
+    (let ((i (string-find text (cat ": " name "\n") from)))
+      (cond
+        ((fx< i 0) (error (cat "DWARF structure " name " not found")))
+        (t (let* ((before (sub text (if (fx> i 400) (fx- i 400) 0) i))
+                  (after (sub text i (if (fx< (fx+ i 600) (len text)) (fx+ i 600) (len text))))
+                  (td (s/last-index-of before "DW_TAG_typedef"))
+                  (st (s/last-index-of before "DW_TAG_structure_type")))
+             (cond
+               ((fx> td st)
+                (let ((entry (cat (sub before td (len before)) after)))
+                  (die-at text (hex-ref entry (string-find entry "DW_AT_type" 0)))))
+               ((fx>= st 0)
+                (fx- i (fx- (len before) (s/last-index-of before "><"))))
+               (t (struct-at text name (fx+ i 1)))))))))
+
+  ;; Lines of a structure, from its header to the next entry at the same depth. Nested definitions
+  ;; would sit deeper, and the member scan below ignores anything that is not a direct member.
+  (def- struct-lines ((text str) (name str)) -> (list str)
+    (let* ((a (struct-at text name 0)) (b (string-find text "\n <1><" (fx+ a 1))))
+      (s/split-lines (sub text a (if (fx< b 0) (len text) b)))))
+
+  ;; Members of one structure as "Name.field offset width" lines. A member's name, type and location
+  ;; arrive in that order, so the scan carries the first two until the location completes it.
+  (def- members ((text str) (name str) (lines (list str)) (field str) (ty str) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((line (car lines)))
+        (cond
+          ((s/contains line "(DW_TAG_member)")
+           (members text name (cdr lines) (if (s/contains line "<2><") "?" "") "" acc))
+          ((equal field "") (members text name (cdr lines) "" "" acc))
+          ((s/contains line "DW_AT_name") (members text name (cdr lines) (after-colon line) ty acc))
+          ((s/contains line "DW_AT_type")
+           (members text name (cdr lines) field (hex-ref line 0) acc))
+          ((s/contains line "DW_AT_data_member_location")
+           (members text name (cdr lines) "" ""
+                    (cons (cat name "." field " "
+                               (str (number-from line (fx+ (string-find line ":" 0) 1))) " "
+                               (str (type-size text ty 0)))
+                          acc)))
+          (t (members text name (cdr lines) field ty acc))))))
+
+  ;; The byte size a structure's own header claims, before any member can confuse the search.
+  (def- struct-size ((lines (list str))) -> i64
+    (cond
+      ((null lines) 0)
+      ((s/contains (car lines) "DW_AT_byte_size")
+       (number-from (car lines) (fx+ (string-find (car lines) "DW_AT_byte_size" 0) 15)))
+      ((s/contains (car lines) "DW_TAG_member") 0)
+      (t (struct-size (cdr lines)))))
+
+  ;; Size and member lines for every structure named.
+  (def- structures ((text str) (names (list str))) -> (list str)
+    (if (null names)
+      nil
+      (let* ((lines (struct-lines text (car names))) (size (struct-size lines))
+             (fields (members text (car names) lines "" "" nil)))
+        (if (or (fx<= size 0) (null fields))
+          (error (cat "DWARF structure " (car names) " has no usable size or members"))
+          (append (cons (cat "size." (car names) " " (str size) " 0") fields)
+                  (structures text (cdr names)))))))
+
+  ;; One enumerator's value. The name has to be an enumerator, not a field or a function that happens
+  ;; to share it.
+  (def- enumerator ((text str) (name str) (from i64)) -> i64
+    (let ((i (string-find text (cat ": " name "\n") from)))
+      (cond
+        ((fx< i 0) (error (cat "DWARF enumerator " name " not found")))
+        ((s/contains (sub text (if (fx> i 200) (fx- i 200) 0) i) "DW_TAG_enumerator")
+         (let ((j (string-find text "DW_AT_const_value" i)))
+           (if (or (fx< j 0) (fx> j (fx+ i 300)))
+             (error (cat "DWARF enumerator " name " has no value"))
+             (number-from text (fx+ j 17)))))
+        (t (enumerator text name (fx+ i 1))))))
+
+  ;; Layout lines for every enumerator named.
+  (def- enumerators ((text str) (names (list str))) -> (list str)
+    (if (null names)
+      nil
+      (cons (cat "const." (car names) " " (str (enumerator text (car names) 0)) " 0")
+            (enumerators text (cdr names)))))
+
+  ;; Layout lines for the named structures and enumerators of a DWARF dump.
+  (def dwarf-layout ((text str) (structs (list str)) (enums (list str))) -> str
+    (string-join
+      (append (structures text structs)
+              (enumerators text enums))
+      "\n"))
+
+  ;; The value of a simple numeric define in a header. A define that grew an expression fails here
+  ;; rather than handing the driver half of it.
+  (def header-define ((text str) (name str)) -> i64
+    (let* ((i (string-find text (cat "#define " name " ") 0))
+           (_ (if (fx< i 0) (error (cat "header define " name " not found")) 0))
+           (j (fx+ i (fx+ 9 (len name))))
+           (e (string-find text "\n" j))
+           (v (s/trim (sub text j (if (fx< e 0) (len text) e)))))
+      (if (and (fx> (len v) 0) (fx>= (byte v 0) 48) (fx<= (byte v 0) 57)
+               (fx= (len (str (number-from v 0))) (len v)))
+        (number-from v 0)
+        (error (cat "header define " name " is not a plain number: " v))))))

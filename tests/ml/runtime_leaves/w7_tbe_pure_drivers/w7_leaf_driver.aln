@@ -1,0 +1,37 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_leaf_driver.aln -- Program that runs the TBE and ANN
+;;; leaf checks and the hostile fuzz, linked against the freestanding leaf objects.
+;;;
+;;;   w7_leaf_driver <host target> [--bench]
+;;;
+;;; The runner names the host target because CLOCK_MONOTONIC differs between Linux and macOS, and it
+;;; asks for the throughput gate only on the run that is not under a checker. One seeded generator
+;;; runs through all three parts in order, so the generated cases stay the cases they were.
+
+(import w7_drv_common)
+(import w7_tbe_checks)
+(import w7_ann_checks)
+(import w7_leaf_fuzz)
+
+;; The i-th argument, or the empty string.
+(def- arg ((argc i64) (argv int) (i i64)) -> str !ffi
+  (if (fx< i argc) (rstr (ffi-read-ptr argv (fx* i 8)) 256) ""))
+
+;; Runs every part; 0 after the marker, else 1 with the failed check on stderr.
+(def drv-main ((argc i64) (argv int)) -> i64 (!io !ffi !try)
+  (let ((r (xa-try
+            (lambda ()
+              (let* ((host (arg argc argv 1))
+                     (clk (cond ((equal host "aarch64-apple-darwin") 6)
+                                ((or (equal host "x86-64-linux") (equal host "aarch64-linux")) 1)
+                                (t (error (cat "FAIL: unknown host target " host)))))
+                     (rng (cell 536904438683598849)))
+                (tbe-checks! rng)
+                (ann-checks! rng clk (equal (arg argc argv 2) "--bench"))
+                (leaf-fuzz! rng)
+                (free! rng)
+                t)))))
+    (if (eq (at r 0) 'ok)
+      (progn (print "W7_TBE_ANN_PARITY_AND_FUZZ_OK") 0)
+      (progn (print-err (str (at r 1))) 1))))
+
+(export-c "w7_leaf_driver_main" drv-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

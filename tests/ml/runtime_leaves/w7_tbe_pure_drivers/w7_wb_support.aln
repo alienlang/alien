@@ -1,0 +1,126 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_wb_support.aln -- Layout access, files, mappings and
+;;; index builders for the white-box driver.
+;;;
+;;; Field access goes through the layout the runner read from the production object's DWARF, width
+;;; included. A field the layout does not name, or one whose width is not a scalar this driver can
+;;; store, fails the run at the point of use rather than reading a neighbouring word.
+
+(module w7_wb_support
+  (import str :as s)
+  (import w7_drv_common)
+  (import w7_wb_api)
+  (import w7_leaf_api)
+  (export lay-read lay-off lay-size lay-const fld fld! faddr slot-at slot-ptr ann-at new-index!
+          read-whole! page-size err-code tokens! free-tokens! zero-index search-ctx!)
+
+  ;; One layout line into the map. Lines are "key offset width", with sizes and constants using the
+  ;; offset column for their value.
+  (def- lay-lines ((lines (list str)) (m (map str (list i64)))) -> (map str (list i64))
+    (if (null lines)
+      m
+      (let ((w (s/split-ws (car lines))))
+        (lay-lines (cdr lines)
+                   (if (fx= (length w) 3)
+                     (map-put m (nth 0 w) (list (sm (s/parse-int-strict (nth 1 w))) (sm (s/parse-int-strict (nth 2 w)))))
+                     m)))))
+
+  ;; The layout file the runner wrote beside the production object.
+  (def lay-read ((path str)) -> (map str (list i64)) !fs-ro
+    (lay-lines (s/split-lines (read-file path)) (map)))
+
+  ;; A layout row, which must exist.
+  (def- row ((lay (map str (list i64))) (key str)) -> (list i64)
+    (if (map-has lay key) (map-get lay key) (error (cat "FAIL: layout has no " key))))
+  (def lay-off ((lay (map str (list i64))) (key str)) -> i64 (nth 0 (row lay key)))
+  (def lay-size ((lay (map str (list i64))) (name str)) -> i64 (lay-off lay (cat "size." name)))
+  (def lay-const ((lay (map str (list i64))) (name str)) -> i64 (lay-off lay (cat "const." name)))
+
+  ;; A scalar field of the structure at p, read and stored at the width DWARF gave it. Booleans are a
+  ;; byte, enumerations and ints four, and everything else this driver touches is eight.
+  (def fld ((lay (map str (list i64))) (p int) (key str)) -> int !ffi
+    (let ((r (row lay key)))
+      (cond ((fx= (nth 1 r) 1) (ffi-read-u8 p (nth 0 r)))
+            ((fx= (nth 1 r) 4) (ffi-read-i32 p (nth 0 r)))
+            ((fx= (nth 1 r) 8) (ffi-read-i64 p (nth 0 r)))
+            (t (error (cat "FAIL: layout width of " key " is not a scalar"))))))
+  (def fld! ((lay (map str (list i64))) (p int) (key str) (v int)) -> bool !ffi
+    (let ((r (row lay key)))
+      (cond ((fx= (nth 1 r) 1) (ffi-write-u8 p (nth 0 r) (u64-and v 255)) t)
+            ((fx= (nth 1 r) 4) (p32! (+ p (nth 0 r)) 0 v))
+            ((fx= (nth 1 r) 8) (ffi-write-i64 p (nth 0 r) v) t)
+            (t (error (cat "FAIL: layout width of " key " is not a scalar"))))))
+  (def faddr ((lay (map str (list i64))) (p int) (key str)) -> int (+ p (lay-off lay key)))
+
+  ;; Slot i of a state, and the buffer the production allocator gave it.
+  (def slot-at ((lay (map str (list i64))) (st int) (i i64)) -> int
+    (+ (faddr lay st "RtState.slots") (* i (lay-size lay "RtSlot"))))
+  (def slot-ptr ((lay (map str (list i64))) (st int) (i i64)) -> int !ffi
+    (fld lay (slot-at lay st i) "RtSlot.host_ptr"))
+
+  ;; Index i of the production table. The runner links the program so its own symbols are visible to
+  ;; dynamic lookup, because hosted foreign calls name functions and this is data.
+  (def ann-at ((lay (map str (list i64))) (i i64)) -> int !ffi
+    (let ((base (c-dlsym (lay-const lay "RTLD_DEFAULT") "g_rt_ann")))
+      (chk! "production index table" (not (= base 0)))
+      (+ base (* i (lay-size lay "RtAnnIndex")))))
+
+  ;; A fresh index of the given kind, with the fields every fixture sets before it diverges. The
+  ;; production allocator chooses the slot, which may be one an earlier fixture released.
+  (def new-index! ((lay (map str (list i64))) (st int) (ty i64) (d i64)) -> (list int) !ffi
+    (let* ((slot (rt-ann-alloc-index st))
+           (_ (chk! "alloc index" (fx> slot 0)))
+           (ix (ann-at lay slot)))
+      (fld! lay ix "RtAnnIndex.type" ty)
+      (fld! lay ix "RtAnnIndex.metric" (lay-const lay "RT_ANN_L2"))
+      (fld! lay ix "RtAnnIndex.d" d)
+      (list slot ix)))
+
+  ;; The system's page size, with the old fallback when it will not say.
+  (def page-size () -> i64 !ffi (let ((p (c-getpagesize))) (if (fx> p 0) p 4096)))
+
+  ;; Reads a whole file into its own exact block and returns the block and its size.
+  (def read-whole! ((path str)) -> (list int) (!io !fs !fs-ro !ffi)
+    (let* ((fd (fd-open path 0 0))
+           (_ (chk! "open whole file" (fx>= fd 0)))
+           (sz (fd-size fd))
+           (_s (chk! "size whole file" (fx> sz 0)))
+           (buf (alloc! sz))
+           (got (sys-fd-read-ptr fd buf sz)))
+      (chk! "read whole file" (fx= got sz))
+      (fd-close fd)
+      (list buf sz)))
+
+  ;; The error code a production call left in ec.
+  (def err-code ((ec int)) -> str !ffi (rstr ec 64))
+
+  ;; A token array for the dispatcher: one block of pointers and one block per token, so a dispatcher
+  ;; that reads past a token or past the array is caught. Returns the array and the blocks to free.
+  (def- token-blocks ((words (list str))) -> (list int) !ffi
+    (if (null words) nil (cons (cstr (car words)) (token-blocks (cdr words)))))
+  (def tokens! ((words (list str))) -> (list int) (!io !ffi)
+    (let* ((blocks (token-blocks words)) (arr (alloc! (fx* 8 (length words)))))
+      (each 0 (length words) (lambda ((i i64)) (ffi-write-ptr arr (fx* i 8) (nth i blocks))))
+      (cons arr blocks)))
+  (def free-tokens! ((toks (list int))) -> bool !ffi (frees! toks))
+
+  ;; A zeroed index standing on its own, marked in use the way a load leaves it before it fills it.
+  (def zero-index ((lay (map str (list i64)))) -> int !ffi
+    (let ((ix (zalloc! (lay-size lay "RtAnnIndex"))))
+      (fld! lay ix "RtAnnIndex.in_use" 1)
+      (fld! lay ix "RtAnnIndex.max_id" -1)
+      (fld! lay (faddr lay ix "RtAnnIndex.hnsw") "RtAnnHnsw.entry" -1)
+      ix))
+
+  ;; A zeroed search context over ix, with the fields the fixtures set. The rest stay zero, which is
+  ;; what tells the production search there is no filter and no rerank source.
+  (def search-ctx! ((lay (map str (list i64))) (ix int) (q int) (nq i64) (k i64) (ef i64)
+                    (od int) (ol int)) -> int !ffi
+    (let ((c (zalloc! (lay-size lay "RtAnnSearchCtx"))))
+      (fld! lay c "RtAnnSearchCtx.ix" ix)
+      (fld! lay c "RtAnnSearchCtx.q" q)
+      (fld! lay c "RtAnnSearchCtx.nq" nq)
+      (fld! lay c "RtAnnSearchCtx.k" k)
+      (fld! lay c "RtAnnSearchCtx.ef" ef)
+      (fld! lay c "RtAnnSearchCtx.out_d" od)
+      (fld! lay c "RtAnnSearchCtx.out_l" ol)
+      c)))

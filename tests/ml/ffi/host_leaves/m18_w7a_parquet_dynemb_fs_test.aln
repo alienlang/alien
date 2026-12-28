@@ -7,8 +7,8 @@
 ;;;   2. Strict symbol hygiene (53 GLOBAL HIDDEN exports = 15 de_as_ + 11 pq_as_ + 5 pqw_ + 22 pqa_,
 ;;;      0 UND, 0 leaked dynsyms in libalien_ml_rt.so/.dylib, ELF & Darwin Mach-O aware).
 ;;;   3. Fail-closed #ifndef ALIEN_ML_HAVE_W7A_LEAVES #error guards on both C headers.
-;;;   4. C11 differential & adversarial oracle (GCC -fstack-protector-all, trapping UBSan, Valgrind
-;;;      Memcheck 0 errors/0 leaks) exercising the leaves + live rt_parquet_ops.h (pq_emit_dense n==0 NULL,
+;;;   4. Typed Alien-S differential & adversarial driver (Valgrind Memcheck, plus trapping UBSan on the
+;;;      production object the probe calls) exercising the leaves + live rt_parquet_ops.h (pq_emit_dense n==0 NULL,
 ;;;      i32/i64/f32/f64/FLT_MAX/PP_PREP, pq_dispatch row>rows & list final offset) including a naive-model
 ;;;      differential of the DynEmb table engine, checked-in Parquet V1/V2/Dict/Snappy/CRC32/List fixtures,
 ;;;      checked-in Arrow File/Stream fixtures, PT_MAP bit-63 varint rejection, Arrow OPEN vs READ_BATCH
@@ -174,1155 +174,371 @@
       (progn (print "[PASS] Fail-closed #error guards verified for rt_dyn_emb.h and rt_parquet_ops.h") t)
       nil)))
 
-;; C oracle part 1: ABI typedefs, extern declarations, and reference CRC/Philox helpers.
-(def- w7a-oracle-part1 () -> str
-  (string-join
-    (list
-      "#include <assert.h>"
-      "#include <float.h>"
-      "#include <math.h>"
-      "#include <stddef.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "typedef struct { uint64_t freq, tick; int32_t p0, p1; } DeRowMeta;"
-      "typedef struct { int64_t in_use; uint64_t gen; int64_t epoch; const void *owner; uint64_t total_bytes;"
-      "  int64_t max_rows, dim, dtype, policy; uint64_t scale_bits, seed, w_bytes; int64_t ht_cap, size; uint64_t tick;"
-      "  int64_t head, tail; uint64_t hits, misses, inserts, evictions; uint8_t *weights; float *row_acc; uint8_t *slot_keys, *row_meta, *ht_keys, *ht_slots; uint64_t exact_bytes; } DeTab;"
-      "_Static_assert(sizeof(DeTab) == 224 && offsetof(DeTab, size) == 104 && offsetof(DeTab, evictions) == 160, \"DeTab\");"
-      "typedef struct { uint64_t lrf_bits, epsf_bits, wdf_bits; int64_t cap_act; uint64_t ht_cap, grad_elems; } DeBwdPlan;"
-      "typedef struct { uint64_t pos, end, p_off, p_len, left, bit_pos, repeated, remaining; uint32_t width, flags; } PqRunState;"
-      "typedef struct { uint64_t cur_pos, cur_end, max_lv, n_vals; uint32_t is_v2, bad_in; int64_t v2_bytes; } PqLevelsReq;"
-      "typedef struct { uint64_t name_off, name_len, p0_off, p0_len, p1_off, p1_len, p2_off, p2_len; uint32_t type_id, list_w, depth, def, empty_lv, arrow_null; uint64_t bits; } PqColDesc;"
-      "typedef struct { uint64_t row, rows, meta_off, meta_len; } PqGroupDesc;"
-      "typedef struct { int64_t status; uint64_t ncols, ngroups, total_rows, groups_off; uint8_t scratch[952]; PqColDesc cols[64]; } PqFooterWork;"
-      "typedef struct { uint64_t col_idx, col_type, g_rows, data_end; int64_t start_off; PqColDesc col; int64_t codec, type, cells, size, data, dict, external, status; uint8_t scratch[632]; } PqChunkWork;"
-      "typedef struct { int64_t kind, raw, compressed, n, enc, def, rep, rows, nulls; uint32_t crc, flags; uint64_t head_len; int64_t status; uint8_t scratch[616]; } PqPageWork;"
-      "typedef struct { int64_t status, rec_status, kind; uint64_t header_pos, body_size, rows; int64_t nodes_off, nodes_len, bufs_off, bufs_len; uint8_t scratch[128]; } PqaMsgWork;"
-      "typedef struct { int64_t status; uint64_t ncols, blocks_off, blocks_len, schema_pos; uint8_t scratch[216]; PqColDesc cols[64]; } PqaSchemaWork;"
-      "typedef struct { int64_t nodes_off, nodes_len, bufs_off, bufs_len; uint64_t ncols, g_rows; int64_t status; uint64_t pad; } PqaViewsReq;"
-      "typedef struct { uint32_t type_id, list_w, depth, arrow_null; uint64_t bits; } PqaColMini;"
-      "typedef struct { uint64_t data_off, data_len, str_off, str_len, list_off, list_len; uint32_t sw, lw; uint64_t count, nulls; } PqaViewOut;"
-      "typedef struct { PqaViewsReq req; PqaColMini cols[64]; PqaViewOut views[64]; } PqaViewsWork;"
-      "typedef struct { uint64_t lw, start, n, first, last; } PqaOffReq;"
-      "typedef struct { uint64_t w, mode, alg, first, last, seed, buckets; } PqaIntProjReq;"
-      "typedef struct { int64_t status; uint64_t col; uint32_t mode, alg; uint64_t seed, buckets, a[8]; } PqaProjOut;"
-      "typedef struct { int64_t is_i64, offs_numel, ids_numel; } DeBagReq;"
-      "typedef struct { int64_t b_cnt, off0, nnz; } DeBagOut;"
-      "typedef struct { uint64_t row, rows; const uint8_t *mp; size_t mn; size_t at; } PqGroupEnt;"
-      "extern int64_t de_as_advance_gen(int64_t);"
-      "extern int64_t de_as_make_handle(int64_t, int64_t);"
-      "extern int64_t de_as_parse_handle(int64_t, uint8_t *, int64_t);"
-      "extern int64_t de_as_validate_bags(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t de_as_tab_init(uint8_t *, int64_t, int64_t);"
-      "extern int64_t de_as_tab_plan_bwd(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t de_as_tab_ok(const uint8_t *, int64_t);"
-      "extern int64_t de_as_find(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t);"
-      "extern int64_t de_as_use_lru(uint8_t *, int64_t, uint8_t *, int64_t, int64_t);"
-      "extern int64_t de_as_use_lfu(uint8_t *, int64_t, uint8_t *, int64_t, int64_t);"
-      "extern int64_t de_as_insert(uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t de_as_dedup(uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t de_as_fmt_stats(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t de_as_parse_policy(const uint8_t *, int64_t);"
-      "extern int64_t de_as_match_verb(const uint8_t *, int64_t);"
-      "extern int64_t pq_as_snappy(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pq_as_crc32(const uint8_t *, int64_t);"
-      "extern int64_t pq_as_run_init(uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pq_as_run_next(uint8_t *, int64_t, const uint8_t *, int64_t);"
-      "extern int64_t pq_as_run_end(const uint8_t *, int64_t);"
-      "extern int64_t pq_as_parse_footer_meta(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pq_as_parse_footer_groups(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pq_as_index_group_chunks(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t);"
-      "extern int64_t pq_as_parse_chunk(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pq_as_parse_page_hdr(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pq_as_grow_cap(int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "#define RO const void *, int64_t"
-      "#define RW void *, int64_t"
-      "extern int64_t pqw_page_extent(RO, int64_t, RW);"
-      "extern int64_t pqw_page_body(RO, RO, RO, int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t pqw_decode_page(RW, RO, RO, RO, RO, RW, RW, RW);"
-      "extern int64_t pqa_project_column(RO, RO, RW);"
-      "extern int64_t pqa_batch_plan(RO, RO, RO, int64_t, int64_t, int64_t, RW);"
-      "extern int64_t pqa_csr_plan(RO, RW, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t pqa_csr_bytes(RO, RO, int64_t, RO, RW);"
-      "extern int64_t pqa_as_arrow_parse_msg(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_arrow_parse_schema(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_arrow_parse_footer(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_arrow_validate_views(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_hash_bytes_bucket(const uint8_t *, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t pqa_as_emit_offsets(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_emit_int_proj(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_parse_projection(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_parse_hex_path(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_find_group(const uint8_t *, int64_t, int64_t, int64_t);"
-      "extern int64_t pqa_as_match_verb(const uint8_t *, int64_t);"
-      "extern int64_t pqa_as_arrow_msg_hdr(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_arrow_block_check(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_format_schema(int64_t, const uint8_t *, int64_t, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pqa_as_err_code(int64_t, int64_t, int64_t);"
-      "extern int64_t pqa_as_parse_cmd(int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
-      "static uint32_t ref_mur32(const uint8_t *p, size_t n, uint32_t seed) {"
-      "  uint32_t h = seed; size_t nb = n / 4;"
-      "  for (size_t i = 0; i < nb; ++i) { uint32_t k; memcpy(&k, p + i * 4, 4); k *= 0xcc9e2d51u; k = (k << 15) | (k >> 17); k *= 0x1b873593u; h ^= k; h = (h << 13) | (h >> 19); h = h * 5u + 0xe6546b64u; }"
-      "  uint32_t t = 0; const uint8_t *tl = p + nb * 4;"
-      "  switch (n & 3) { case 3: t ^= (uint32_t)tl[2] << 16; /* fallthrough */ case 2: t ^= (uint32_t)tl[1] << 8; /* fallthrough */ case 1: t ^= tl[0]; t *= 0xcc9e2d51u; t = (t << 15) | (t >> 17); t *= 0x1b873593u; h ^= t; }"
-      "  h ^= (uint32_t)n; h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16; return h;"
-      "}"
-      "static uint32_t ref_crc32(const uint8_t *p, size_t n) {"
-      "  uint32_t c = 0xFFFFFFFFu;"
-      "  for (size_t i = 0; i < n; ++i) { c ^= p[i]; for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & -(c & 1u)); }"
-      "  return ~c;"
-      "}"
-      "static uint8_t *slurp(const char *path, size_t *out_n) {"
-      "  FILE *f = fopen(path, \"rb\"); assert(f); assert(fseek(f, 0, SEEK_END) == 0);"
-      "  long sz = ftell(f); assert(sz > 0); rewind(f);"
-      "  uint8_t *b = (uint8_t *)malloc((size_t)sz); assert(b);"
-      "  assert(fread(b, 1, (size_t)sz, f) == (size_t)sz); fclose(f); *out_n = (size_t)sz; return b;"
-      "}"
-      "static uint32_t u32le(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }"
-      "static uint64_t u64le(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }")
-    "\n"))
+;; A driver build failure stops the leg, because later steps would only report it again.
+(def- dchk! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "FAIL: " msg))))
 
-;; C oracle part 2: DynEmb codecs, bag validator, and the create (per_row=36) and backward (error precedence) planners.
-(def- w7a-oracle-part2 () -> str
-  (string-join
-    (list
-      "static void test_dyn_emb(void) {"
-      "  /* 1. Handle codecs, policy/verb parsers, bag validator */"
-      "  assert(de_as_advance_gen(274877906943LL) == 1 && de_as_advance_gen(41) == 42);"
-      "  assert(de_as_parse_policy((const uint8_t *)\"lru\", 3) == 0 && de_as_parse_policy((const uint8_t *)\"lfu\", 3) == 1 && de_as_parse_policy((const uint8_t *)\"bad\", 3) == -1);"
-      "  assert(de_as_match_verb((const uint8_t *)\"DYN_EMB_CREATE\", 14) == 1 && de_as_match_verb((const uint8_t *)\"DYN_EMB_FREE\", 12) == 7);"
-      "  int64_t bag_offs[3] = {0, 2, 5}; DeBagReq bgr = {1, 3, 5}; DeBagOut bgo = {0};"
-      "  assert(de_as_validate_bags((const uint8_t *)bag_offs, sizeof(bag_offs), (const uint8_t *)&bgr, sizeof(bgr), (uint8_t *)&bgo, sizeof(bgo)) == 0 && bgo.b_cnt == 2 && bgo.nnz == 5);"
-      "  uint64_t g = 0; int64_t h = de_as_make_handle(17, 123456789ULL);"
-      "  assert(de_as_parse_handle(h, (uint8_t *)&g, 8) == 17 && g == 123456789ULL);"
-      "  /* 2. Create planner: 36 B per LFU row just fits in 64 GiB, a few more rows do not, and an error leaves tab alone */"
-      "  double sc = 0.05; DeTab big = {0}; big.max_rows = 254697793LL; big.dim = 104; big.dtype = 8; big.policy = 1; memcpy(&big.scale_bits, &sc, 8);"
-      "  DeTab t = big; assert(de_as_tab_init((uint8_t *)&t, sizeof(t), 0) == 0);"
-      "  assert(t.w_bytes == 52977140944ULL && t.ht_cap == 536870912LL && t.total_bytes == 68588712484ULL && t.head == -1 && t.tail == -1);"
-      "  { float f = 0.05f; uint32_t u; memcpy(&u, &f, 4); assert(t.scale_bits == u); }"
-      "  static const struct { int64_t rows, dim, dtype, policy; double scale; int cuda, want; } plans[] = {"
-      "    {256697793LL, 104, 8, 1, 0.05, 0, 5}, {536870912LL, 65536, 0, 0, 0.05, 0, 3}, {536870913LL, 1, 0, 0, 0.05, 0, 2}, {0, 1, 0, 0, 0.05, 0, 2},"
-      "    {8, 0, 0, 0, 0.05, 0, 2}, {8, 65537, 0, 0, 0.05, 0, 2}, {8, 4, 1, 0, 0.05, 0, 2}, {8, 4, 0, 2, 0.05, 0, 2}, {8, 4, 0, 0, -0.05, 0, 2},"
-      "    {8, 4, 0, 0, 1e300, 0, 2}, {8, 4, 0, 0, NAN, 0, 2}, {0, 0, 9, 9, NAN, 1, 1}, {8, 4, 0, 0, -0.0, 0, 0}, {8, 4, 0, 0, FLT_MAX, 0, 0}};"
-      "  for (size_t i = 0; i < sizeof(plans) / sizeof(plans[0]); ++i) {"
-      "    DeTab a = {0}; a.max_rows = plans[i].rows; a.dim = plans[i].dim; a.dtype = plans[i].dtype; a.policy = plans[i].policy; memcpy(&a.scale_bits, &plans[i].scale, 8);"
-      "    DeTab was = a; assert(de_as_tab_init((uint8_t *)&a, sizeof(a), plans[i].cuda) == plans[i].want);"
-      "    assert(plans[i].want == 0 || memcmp(&a, &was, sizeof(a)) == 0);"
-      "  }"
-      "  assert(de_as_tab_init((uint8_t *)&t, sizeof(t) - 1, 0) == 2);"
-      "  /* 3. STATS reply against snprintf, over every digit count and the widest values */"
-      "  for (int i = 0; i < 200; ++i) {"
-      "    uint64_t v[6]; for (int k = 0; k < 6; ++k) { v[k] = 0; for (int d = (i * 7 + k * 5) % 21; d > 0; --d) v[k] = v[k] * 10 + (uint64_t)((i + d * 3 + k) % 10); }"
-      "    for (int k = 0; k < 6 && i < 2; ++k) v[k] = i ? UINT64_MAX : 0;"
-      "    DeTab a = {0}; a.size = (int64_t)(v[0] >> 1); a.max_rows = (int64_t)(v[1] >> 1); a.hits = v[2]; a.misses = v[3]; a.inserts = v[4]; a.evictions = v[5];"
-      "    char want[256], got[192]; memset(got, 'x', sizeof(got));"
-      "    int n = snprintf(want, sizeof(want), \"size=%lld cap=%lld hits=%llu misses=%llu inserts=%llu evictions=%llu\", (long long)a.size, (long long)a.max_rows,"
-      "                     (unsigned long long)a.hits, (unsigned long long)a.misses, (unsigned long long)a.inserts, (unsigned long long)a.evictions);"
-      "    assert(de_as_fmt_stats((const uint8_t *)&a, sizeof(a), (uint8_t *)got, sizeof(got)) == n && strcmp(want, got) == 0);"
-      "    memset(got, 'x', sizeof(got)); assert(de_as_fmt_stats((const uint8_t *)&a, sizeof(a), (uint8_t *)got, 191) == -1 && got[0] == 'x');"
-      "  }"
-      "  /* 4. Backward planner: b_cnt = -1 checks only the scalars that precede bag validation, then sizes and codes */"
-      "  static const struct { double lr, eps, wd; int64_t f32, numel, mode, b, nnz, size; int want; } bw[] = {"
-      "    {-0.1, 1e-8, 0, 1, 16, 0, -1, 0, 4, 1}, {0.01, 1e-46, 0, 1, 16, 0, -1, 0, 4, 2}, {0.01, 1e-8, 0, 1, 16, 0, -1, 0, 4, 0}, {0.01, 0, 0, 1, 16, 0, -1, 0, 4, 1},"
-      "    {0.01, 1e-8, NAN, 1, 16, 0, -1, 0, 4, 1}, {0.01, 1e-8, 0, 0, 16, 0, -1, 0, 4, 1}, {0.01, 1e-8, 0, 1, 16, 2, -1, 0, 4, 1}, {0.01, 1e-8, 0, 1, 16, 1, 4, 30, 9, 0},"
-      "    {0.01, 1e-8, 0, 1, 15, 1, 4, 30, 9, 3}, {0.01, 1e-8, 0, 1, 16, 1, INT64_MAX, 30, 9, 3}, {0.01, 1e-8, 0, 1, 16, 1, 4, 0, 9, 5}, {0.01, 1e-8, 0, 1, 16, 1, 4, 30, 0, 5},"
-      "    {0.01, 1e-8, 0, 1, 16, 1, 4, 600000000LL, 600000000LL, 4}};"
-      "  for (size_t i = 0; i < sizeof(bw) / sizeof(bw[0]); ++i) {"
-      "    DeTab a = {0}; a.dim = 4; a.size = bw[i].size; DeBwdPlan bp; memset(&bp, 0, sizeof(bp)); double hy[3] = {bw[i].lr, bw[i].eps, bw[i].wd};"
-      "    assert(de_as_tab_plan_bwd((const uint8_t *)&a, sizeof(a), (const uint8_t *)hy, 24, bw[i].f32, bw[i].numel, bw[i].mode, bw[i].b, bw[i].nnz, (uint8_t *)&bp, sizeof(bp)) == bw[i].want);"
-      "    float lr = 0.01f, ep = 1e-8f; uint32_t lu, eu; memcpy(&lu, &lr, 4); memcpy(&eu, &ep, 4);"
-      "    if (bw[i].want == 0) assert(bp.lrf_bits == lu && bp.epsf_bits == eu && bp.wdf_bits == 0);"
-      "    if (bw[i].want == 0 && bw[i].b >= 0) assert(bp.cap_act == 9 && bp.ht_cap == 32 && bp.grad_elems == 36);"
-      "    assert(de_as_tab_plan_bwd((const uint8_t *)&a, sizeof(a), (const uint8_t *)hy, 23, 1, 16, 0, 4, 9, (uint8_t *)&bp, sizeof(bp)) == 1);"
-      "  }"
-      "}")
-    "\n"))
+;; The drivers below are Typed Alien-S parts in w7a_pure_drivers/, joined into one module per gate
+;; because the dialect compiles one file. This suite holds no C driver or reference function in a string: the
+;; only C it compiles is the production runtime itself, plus the fail-closed header check in Gate 1.
 
-;; C oracle for the DynEmb table engine, part 1: a naive reference table (linear key search, victims by scanning use
-;; stamps, no hash table, list or heap) beside a leaf-backed table, with the full-state comparison.
-(def- w7a-engine-model () -> str
-  (string-join
-    (list
-      "enum { EM = 40, ED = 5, EN = 90 };"
-      "typedef struct { int64_t max_rows, size, policy, dtype; uint64_t seed, tick, hits, misses, inserts, evictions;"
-      "  uint32_t scale; int64_t key[EM]; uint64_t freq[EM], used[EM], ord[EM], uses; float acc[EM]; uint8_t w[EM * ED * 4]; } Ref;"
-      "static uint64_t e_rng = 0x9E3779B97F4A7C15ULL;"
-      "static uint64_t e_rnd(void) { e_rng ^= e_rng << 13; e_rng ^= e_rng >> 7; e_rng ^= e_rng << 17; return e_rng; }"
-      "/* Philox-4x32-10 (Salmon et al. 2011) of one element: counter {col / 4, key lo, key hi, tag}, key {seed lo, seed hi}. */"
-      "static float ref_init(uint64_t seed, int64_t key, int64_t col, float scale) {"
-      "  uint32_t c[4] = {(uint32_t)(col / 4), (uint32_t)(uint64_t)key, (uint32_t)((uint64_t)key >> 32), 0x44594E45u}, k0 = (uint32_t)seed, k1 = (uint32_t)(seed >> 32);"
-      "  for (int r = 0; r < 10; ++r, k0 += 0x9E3779B9u, k1 += 0xBB67AE85u) {"
-      "    uint64_t a = (uint64_t)0xD2511F53u * c[0], b = (uint64_t)0xCD9E8D57u * c[2];"
-      "    uint32_t n0 = (uint32_t)(b >> 32) ^ c[1] ^ k0, n2 = (uint32_t)(a >> 32) ^ c[3] ^ k1; c[0] = n0; c[1] = (uint32_t)b; c[2] = n2; c[3] = (uint32_t)a;"
-      "  }"
-      "  return ((float)((int32_t)(c[col & 3] >> 8) - 8388608) * 0x1p-23f) * scale;"
-      "}"
-      "static void ref_row(Ref *r, int64_t s, int64_t key) {"
-      "  float scale; memcpy(&scale, &r->scale, 4);"
-      "  for (int64_t d = 0; d < ED; ++d) {"
-      "    float v = ref_init(r->seed, key, d, scale); uint32_t u; memcpy(&u, &v, 4);"
-      "    if (r->dtype == 0) { memcpy(r->w + (s * ED + d) * 4, &u, 4); continue; }"
-      "    uint16_t b = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); memcpy(r->w + (s * ED + d) * 2, &b, 2);"
-      "  }"
-      "}"
-      "/* 1 iff a probe from the home bucket of key meets no empty bucket before the one that holds slot. */"
-      "static int ref_reachable(const DeTab *t, int64_t key, int64_t slot) {"
-      "  const int64_t *hk = (const int64_t *)(void *)t->ht_keys; const int32_t *hs = (const int32_t *)(void *)t->ht_slots;"
-      "  uint64_t x = (uint64_t)key; x ^= x >> 33; x *= 0xFF51AFD7ED558CCDULL; x ^= x >> 33; x *= 0xC4CEB9FE1A85EC53ULL; x ^= x >> 33;"
-      "  for (int64_t n = 0, p = (int64_t)(x & (uint64_t)(t->ht_cap - 1)); n < t->ht_cap && hs[p] >= 0; ++n, p = (p + 1) & (t->ht_cap - 1)) if (hk[p] == key) return hs[p] == slot;"
-      "  return 0;"
-      "}"
-      "static int64_t ref_find(const Ref *r, int64_t key) { for (int64_t i = 0; i < r->size; ++i) if (r->key[i] == key) return i; return -1; }"
-      "static int64_t ref_victim(const Ref *r) {"
-      "  int64_t v = 0;"
-      "  for (int64_t i = 1; i < r->size; ++i) {"
-      "    int less = r->policy == 0 ? r->ord[i] < r->ord[v] : (r->freq[i] < r->freq[v] || (r->freq[i] == r->freq[v] && r->used[i] < r->used[v]));"
-      "    if (less) v = i;"
-      "  }"
-      "  return v;"
-      "}"
-      "/* One id: flags 0 = lookup, 1 = lookup with insert, 2 = import. Returns its slot, or -1 if absent. */"
-      "static int64_t ref_step(Ref *r, int64_t key, int flags) {"
-      "  int64_t s = ref_find(r, key);"
-      "  if (s >= 0) { if (flags != 2) r->hits++; r->freq[s]++; r->used[s] = ++r->tick; r->ord[s] = ++r->uses; return s; }"
-      "  if (flags != 2) r->misses++;"
-      "  if (flags == 0) return -1;"
-      "  if (r->size < r->max_rows) s = r->size++;"
-      "  else { s = ref_victim(r); r->evictions++; }"
-      "  r->inserts++; r->key[s] = key; r->freq[s] = 1; r->used[s] = ++r->tick; r->ord[s] = ++r->uses; r->acc[s] = 0.0f;"
-      "  if (flags == 1) ref_row(r, s, key);"
-      "  return s;"
-      "}"
-      "static int64_t e_find(const DeTab *t, int64_t key) { return de_as_find(t->ht_keys, t->ht_cap * 8, t->ht_slots, t->ht_cap * 4, t->ht_cap - 1, key); }"
-      "/* The same on t, as rt_dyn_emb_step calls the leaves. Returns -2 if t is corrupt. */"
-      "static int64_t e_step(DeTab *t, int64_t key, int flags) {"
-      "  if (de_as_tab_ok((const uint8_t *)t, sizeof(*t)) != 1) return -2;"
-      "  int64_t s = e_find(t, key), n = t->max_rows;"
-      "  if (s >= 0) {"
-      "    t->hits += flags != 2;"
-      "    return (t->policy == 0 ? de_as_use_lru : de_as_use_lfu)((uint8_t *)t, sizeof(*t), t->row_meta, n * 24, s) == 1 ? s : -2;"
-      "  }"
-      "  t->misses += flags != 2;"
-      "  if (flags == 0) return -1;"
-      "  s = de_as_insert((uint8_t *)t, sizeof(*t), t->row_meta, n * 24, t->slot_keys, n * 8, t->ht_keys, t->ht_cap * 8, t->ht_slots, t->ht_cap * 4,"
-      "                   t->weights, (int64_t)t->w_bytes, key, -1 - s, flags == 1);"
-      "  if (s >= 0) t->row_acc[s] = 0.0f;"
-      "  return s;"
-      "}"
-      "static void e_alloc(DeTab *t) {"
-      "  size_t n = (size_t)t->max_rows, c = (size_t)t->ht_cap;"
-      "  t->weights = (uint8_t *)calloc(1, (size_t)t->w_bytes); t->row_acc = (float *)malloc(n * 4); t->slot_keys = (uint8_t *)malloc(n * 8);"
-      "  t->row_meta = (uint8_t *)malloc(n * 24); t->ht_keys = (uint8_t *)malloc(c * 8); t->ht_slots = (uint8_t *)malloc(c * 4);"
-      "  assert(t->weights && t->row_acc && t->slot_keys && t->row_meta && t->ht_keys && t->ht_slots);"
-      "  memset(t->row_acc, 0xA5, n * 4); memset(t->slot_keys, 0xA5, n * 8); memset(t->row_meta, 0xA5, n * 24); memset(t->ht_keys, 0xA5, c * 8); memset(t->ht_slots, 0xFF, c * 4);"
-      "}"
-      "static void e_free(DeTab *t) { free(t->weights); free(t->row_acc); free(t->slot_keys); free(t->row_meta); free(t->ht_keys); free(t->ht_slots); }"
-      "/* Counters, rows, accumulators, weights, hash reachability, and the exact LRU order or LFU heap invariant. */"
-      "static void e_compare(DeTab *t, const Ref *r) {"
-      "  assert(t->size == r->size && t->tick == r->tick && t->hits == r->hits && t->misses == r->misses);"
-      "  assert(t->inserts == r->inserts && t->evictions == r->evictions);"
-      "  const DeRowMeta *m = (const DeRowMeta *)(void *)t->row_meta;"
-      "  const int64_t *keys = (const int64_t *)(const void *)t->slot_keys;"
-      "  const int32_t *hs = (const int32_t *)(void *)t->ht_slots;"
-      "  int64_t live = 0; for (int64_t i = 0; i < t->ht_cap; ++i) live += hs[i] >= 0;"
-      "  assert(live == t->size);"
-      "  for (int64_t i = 0; i < t->size; ++i) {"
-      "    assert(keys[i] == r->key[i] && m[i].freq == r->freq[i] && m[i].tick == r->used[i] && t->row_acc[i] == r->acc[i]);"
-      "    assert(ref_reachable(t, keys[i], i));"
-      "    if (t->policy == 1) {"
-      "      int32_t p = m[i].p0; assert(p >= 0 && p < t->size && m[p].p1 == (int32_t)i);"
-      "      if (p > 0) { const DeRowMeta *u = &m[m[(p - 1) / 2].p1]; assert(u->freq < m[i].freq || (u->freq == m[i].freq && u->tick < m[i].tick)); }"
-      "    }"
-      "  }"
-      "  if (t->policy == 0) {"
-      "    int64_t n = 0, prev = -1;"
-      "    for (int64_t i = t->head; i >= 0; prev = i, i = m[i].p1, ++n) assert(n < t->size && m[i].p0 == prev && (prev < 0 || r->ord[i] < r->ord[prev]));"
-      "    assert(n == t->size && t->tail == prev);"
-      "  }"
-      "  assert(memcmp(t->weights, r->w, (size_t)t->w_bytes) == 0);"
-      "}")
-    "\n"))
+;; Text of one driver part, ending in a blank line.
+(def- driver-part ((name str)) -> str !fs-ro
+  (cat (read-file (cat "tests/ml/ffi/host_leaves/w7a_pure_drivers/" name ".als")) "\n"))
 
-;; C oracle for the DynEmb table engine, part 2: random lookups, inserts, imports and backward dedup under eviction
-;; pressure for both policies and dtypes, with extreme keys, init scales that round and a use clock that wraps, then
-;; every kind of corrupt table.
-(def- w7a-engine-oracle () -> str
-  (string-join
-    (list
-      "/* Backward dedup of ids against a naive scan, then a scratch table that is too short or holds an index of 2^32 */"
-      "static void e_backward(DeTab *t, const Ref *r, const int64_t *ids, int64_t n) {"
-      "  _Alignas(8) uint8_t ht[256 * 12]; memset(ht, 0xFF, 256 * 4);"
-      "  int32_t act[EM], act2[EM]; int64_t n_act = 0;"
-      "  for (int64_t i = 0; i < n; ++i) {"
-      "    int64_t s = e_find(t, ids[i]), at = 0; if (s < 0) s = -1;"
-      "    assert(s == ref_find(r, ids[i])); if (s < 0) continue;"
-      "    while (at < n_act && act[at] != s) ++at;"
-      "    int64_t got = de_as_dedup(ht, sizeof(ht), (uint8_t *)act2, sizeof(act2), 255, s, n_act);"
-      "    assert(got == at * 2 + (at == n_act)); if (at == n_act) act[n_act++] = (int32_t)s;"
-      "  }"
-      "  assert(memcmp(act, act2, (size_t)n_act * 4) == 0); if (n_act == 0) return;"
-      "  const int32_t *sl = (const int32_t *)(void *)ht; int64_t at = 0, big[] = {1LL << 32, -1, n_act}; while (sl[at] != act[0]) ++at;"
-      "  for (int i = 0; i < 3; ++i) { memcpy(ht + 1024 + at * 8, &big[i], 8); assert(de_as_dedup(ht, sizeof(ht), (uint8_t *)act2, sizeof(act2), 255, act[0], n_act) == -1); }"
-      "  assert(de_as_dedup(ht, sizeof(ht) - 1, (uint8_t *)act2, sizeof(act2), 255, act[0], n_act) == -1);"
-      "  memset(ht, 0xFF, 1024); assert(de_as_dedup(ht, sizeof(ht), (uint8_t *)act2, 3, 255, act[0], 0) == -1);"
-      "}"
-      "static void test_engine(void) {"
-      "  int64_t evictions = 0, wraps = 0;"
-      "  static const double scales[] = {0.125, 0.0137, 1.5, 1.0 / 3.0, 3.1e38, 1e-39, 0.0}; /* 1.5: exact rounding ties */"
-      "  static const int64_t ends[] = {INT32_MIN, INT32_MAX, INT32_MIN + 1LL, -1, INT64_MIN, INT64_MAX, INT64_MIN + 1};"
-      "  for (int it = 0; it < 1200; ++it) {"
-      "    static Ref r; memset(&r, 0, sizeof(r));"
-      "    double scale = scales[it / 4 % 7]; float sf = (float)scale; DeTab t = {0};"
-      "    t.max_rows = r.max_rows = 1 + (int64_t)(e_rnd() % EM); t.dim = ED; t.policy = r.policy = it & 1; t.dtype = r.dtype = (it & 2) ? 8 : 0;"
-      "    t.seed = r.seed = e_rnd(); memcpy(&t.scale_bits, &scale, 8); memcpy(&r.scale, &sf, 4);"
-      "    assert(de_as_tab_init((uint8_t *)&t, sizeof(t) - 1, 0) == 2 && de_as_tab_init((uint8_t *)&t, sizeof(t), 1) == 1);"
-      "    assert(de_as_tab_init((uint8_t *)&t, sizeof(t), 0) == 0 && t.scale_bits == r.scale && t.head == -1 && t.tail == -1);"
-      "    assert(t.ht_cap >= 16 && t.ht_cap >= 2 * t.max_rows && (t.ht_cap & (t.ht_cap - 1)) == 0);"
-      "    assert(t.w_bytes == (uint64_t)(t.max_rows * ED * (t.dtype == 0 ? 4 : 2)));"
-      "    assert(t.total_bytes == ((t.w_bytes + 63) & ~63ULL) + (uint64_t)(t.max_rows * 36 + t.ht_cap * 12));"
-      "    e_alloc(&t); int64_t row_b = (int64_t)t.w_bytes / t.max_rows; int64_t ids[EN];"
-      "    if (it % 5 == 0) t.tick = r.tick = UINT64_MAX - e_rnd() % 400; /* the use clock wraps within this table */"
-      "    for (int op = 0; op < 14; ++op) {"
-      "      int64_t n = 1 + (int64_t)(e_rnd() % EN), range = 1 + (int64_t)(e_rnd() % (uint64_t)(2 * t.max_rows + 3)); uint64_t start = t.tick;"
-      "      int wide = (int)(e_rnd() & 1), flags = (int)(e_rnd() % 5); flags = flags > 2 ? 1 : flags;"
-      "      for (int64_t i = 0; i < n; ++i) {"
-      "        ids[i] = ((int64_t)(e_rnd() % (uint64_t)range) - 3) * (wide ? 1000000007LL : 1); if (e_rnd() % 9 == 0) ids[i] = ends[e_rnd() % 7];"
-      "        int64_t s = e_step(&t, ids[i], flags); assert(s == ref_step(&r, ids[i], flags));"
-      "        for (int64_t b = 0; b < row_b && flags == 2; ++b) t.weights[s * row_b + b] = r.w[s * row_b + b] = (uint8_t)(i + b);"
-      "      }"
-      "      wraps += t.tick < start; e_compare(&t, &r); e_backward(&t, &r, ids, n);"
-      "      for (int64_t i = 0; i < t.size; ++i) r.acc[i] = t.row_acc[i] = (float)(1 + i);"
-      "    }"
-      "    evictions += (int64_t)t.evictions; e_free(&t);"
-      "  }"
-      "  assert(wraps > 100 && evictions > 10000);"
-      "}"
-      "/* A table of rows rows holding keys 10 .. 9 + n in slots 0 .. n - 1. */"
-      "static DeTab e_small(int64_t policy, int64_t rows, int64_t n, uint32_t scale) {"
-      "  DeTab t = {0}; double sc = 0.5; t.max_rows = rows; t.dim = ED; t.policy = policy; t.seed = 42; memcpy(&t.scale_bits, &sc, 8);"
-      "  assert(de_as_tab_init((uint8_t *)&t, sizeof(t), 0) == 0); if (scale) t.scale_bits = scale;"
-      "  e_alloc(&t); for (int64_t i = 0; i < n; ++i) assert(e_step(&t, 10 + i, 1) == i);"
-      "  return t;"
-      "}"
-      "static int64_t e_bucket(const DeTab *t, int64_t slot) { int64_t p = 0; while (((const int32_t *)(void *)t->ht_slots)[p] != slot) ++p; return p; }"
-      "/* Every field that a table operation reads back, set to every kind of bad value: refused, and never a trap */"
-      "static void test_corrupt(void) {"
-      "  /* NaN scale payload survives row init bit for bit */"
-      "  DeTab t = e_small(0, 4, 4, 0xFFC12345u); for (int i = 0; i < 4 * ED; ++i) { uint32_t u; memcpy(&u, t.weights + i * 4, 4); assert(u == 0xFFC12345u); }"
-      "  e_free(&t);"
-      "  static const int64_t bad[] = {4, 5, 7, 8, 99, 1LL << 29, INT32_MAX, INT32_MIN, -5, INT64_MAX, INT64_MIN, 1LL << 32};"
-      "  for (int v = 0; v < 12; ++v) for (int policy = 0; policy < 2; ++policy) {"
-      "    /* LRU ends out of range, of a part-full and of an empty table. The rows from size to max_rows are not live. */"
-      "    for (int n = 0; n < 8; n += 4) for (int tail = 0; tail < 2 && policy == 0; ++tail) {"
-      "      t = e_small(0, 8, n, 0); DeTab was = t; *(tail ? &t.tail : &t.head) = bad[v]; if (n && v == 0) *(tail ? &t.tail : &t.head) = -1;"
-      "      for (int f = 0; f < 3; ++f) assert(e_step(&t, 10, f) == -2 && e_step(&t, 99, f) == -2);"
-      "      if (n == 0) { t.head = tail ? -1 : 0; t.tail = tail ? 0 : -1; assert(e_step(&t, 10, 1) == -2); }"
-      "      assert(t.tick == was.tick && t.size == n); e_free(&t);"
-      "    }"
-      "    /* One shape field that differs from what create set */"
-      "    for (int f = 0; f < 7; ++f) {"
-      "      t = e_small(policy, 8, 4, 0); int64_t *g = f == 0 ? &t.max_rows : f == 1 ? &t.dim : f == 2 ? &t.dtype : f == 3 ? &t.ht_cap : f == 4 ? (int64_t *)&t.w_bytes : f == 5 ? (int64_t *)&t.total_bytes : (int64_t *)&t.exact_bytes, o = *g;"
-      "      int64_t xs[] = {bad[v], 0, -1, o - 1, o + 1, o * 2, o / 2, o * 4}; DeTab was = t;"
-      "      for (int i = 0; i < 8; ++i) { *g = xs[i]; assert(xs[i] == o || de_as_tab_ok((const uint8_t *)&t, sizeof(t)) == 0); }"
-      "      t = was; assert(de_as_tab_ok((const uint8_t *)&t, sizeof(t)) == 1 && de_as_tab_ok((const uint8_t *)&t, sizeof(t) - 1) == 0); e_free(&t);"
-      "    }"
-      "    /* Several fields that agree with each other but that create never sets: max_rows, dim, dtype, ht_cap, bytes per element */"
-      "    static const int64_t odd[][5] = {{(1LL << 29) + 1, 1, 0, 1LL << 31, 4}, {0, 5, 0, 16, 4}, {8, 65537, 0, 16, 4}, {8, 0, 0, 16, 4}, {8, 5, 1, 16, 2}, {16, 5, 0, 16, 4}, {1, 5, 0, 8, 4}, {2, 5, 0, 4, 4}, {16, 5, 8, 64, 2}, {20, 5, 8, 48, 2}};"
-      "    static const int64_t fine[][5] = {{1, 1, 0, 16, 4}, {8, 65536, 8, 16, 2}, {9, 5, 0, 32, 4}, {16, 5, 8, 32, 2}, {1LL << 29, 1, 0, 1LL << 30, 4}};"
-      "    for (int i = 0; i < 15; ++i) {"
-      "      const int64_t *g = i < 10 ? odd[i] : fine[i - 10]; DeTab z = {0}; z.max_rows = g[0]; z.dim = g[1]; z.dtype = g[2]; z.ht_cap = g[3]; z.w_bytes = (uint64_t)(g[0] * g[1] * g[4]); z.policy = policy; z.head = z.tail = -1; z.exact_bytes = z.w_bytes + (uint64_t)(g[0] * 36 + g[3] * 12); z.total_bytes = ((z.w_bytes + 63) & ~63ULL) + (uint64_t)(g[0] * 36 + g[3] * 12);"
-      "      assert(de_as_tab_ok((const uint8_t *)&z, sizeof(z)) == (i >= 10));"
-      "    }"
-      "    /* Two fields that still agree with each other: rows and dim traded at the same weight size, and a dim that grew with it, also within one rounded size */"
-      "    static const int64_t trade[][4] = {{6, 8, 8, 6}, {5, 8, 8, 5}, {4, 2, 8, 1}, {1, 64, 8, 8}, {8, 4, 8, 8}, {8, 5, 7, 5}, {2, 1, 2, 2}, {1, 3, 1, 16}};"
-      "    for (int i = 0; i < 8; ++i) {"
-      "      const int64_t *g = trade[i]; double sc = 0.5; DeTab z = {0}; z.max_rows = g[0]; z.dim = g[1]; z.policy = policy; memcpy(&z.scale_bits, &sc, 8);"
-      "      assert(de_as_tab_init((uint8_t *)&z, sizeof(z), 0) == 0 && de_as_tab_ok((const uint8_t *)&z, sizeof(z)) == 1);"
-      "      z.max_rows = g[2]; z.dim = g[3]; z.w_bytes = (uint64_t)(g[2] * g[3] * 4); assert(de_as_tab_ok((const uint8_t *)&z, sizeof(z)) == 0);"
-      "    }"
-      "    /* A size past max_rows, or an unknown policy */"
-      "    t = e_small(policy, 4, 4, 0); t.size = bad[v] == 4 ? 5 : bad[v]; assert(e_step(&t, 10, 0) == -2 && e_step(&t, 99, 1) == -2);"
-      "    t.size = 4; t.policy = bad[v]; assert(e_step(&t, 10, 0) == -2); e_free(&t);"
-      "    /* A hash slot that is not live, in a part-full and in an empty table. The dead rows have links in range. */"
-      "    t = e_small(policy, 8, 4, 0); int32_t *hs = (int32_t *)(void *)t.ht_slots, x = (int32_t)bad[v]; DeTab was = t; int64_t p = e_bucket(&t, 1);"
-      "    for (int i = 4; i < 8; ++i) { DeRowMeta *m = (DeRowMeta *)(void *)t.row_meta + i; m->p0 = 0; m->p1 = 1; }"
-      "    if (x >= 4) {"
-      "      hs[p] = x; for (int f = 0; f < 3; ++f) assert(e_step(&t, 11, f) == -2);"
-      "      assert(e_find(&t, 11) == x && t.tick == was.tick && t.size == 4);"
-      "    }"
-      "    hs[p] = 1; t.size = 0; t.head = t.tail = -1; for (int f = 0; f < 3; ++f) assert(e_step(&t, 11, f) == -2);"
-      "    e_free(&t);"
-      "    /* Bad links: LRU prev and next of a hit and of the evicted tail, LFU heap position, root and children */"
-      "    for (int k = 0; k < 2; ++k) {"
-      "      if (x == -1 || (x >= 0 && x < 4)) continue;"
-      "      t = e_small(policy, 4, 4, 0); DeRowMeta *m = (DeRowMeta *)(void *)t.row_meta; DeRowMeta was_m[4];"
-      "      *(k ? &m[1].p1 : &m[1].p0) = x; if (policy == 0) memcpy(was_m, m, sizeof(was_m));"
-      "      assert(e_step(&t, policy == 1 && k ? 10 : 11, 0) == -2); if (policy == 0) assert(memcmp(was_m, m, sizeof(was_m)) == 0);"
-      "      e_free(&t);"
-      "      if (policy == 0 && k == 0) { /* the list head must have no previous row */"
-      "        t = e_small(0, 4, 4, 0); m = (DeRowMeta *)(void *)t.row_meta; assert(t.head == 3); m[3].p0 = x; assert(e_step(&t, 13, 0) == -2);"
-      "        m[3].p0 = 1; assert(e_step(&t, 13, 0) == -2 && t.head == 3); e_free(&t);"
-      "      }"
-      "      t = e_small(policy, 4, 4, 0); m = (DeRowMeta *)(void *)t.row_meta; *(k && policy == 0 ? &m[0].p0 : &m[0].p1) = x; assert(e_step(&t, 99, 1) == -2); e_free(&t);"
-      "      t = e_small(policy, 8, 4, 0); m = (DeRowMeta *)(void *)t.row_meta; for (int i = 0; i < 8; ++i) m[i].p1 = x; if (policy == 1) { assert(e_step(&t, 10, 0) == -2 && e_step(&t, 99, 1) == -2); } e_free(&t);"
-      "    }"
-      "  }"
-      "  /* Links in range but wrong: a last row that is not the tail, a heap position (with a child) of another row, and only the right child bad */"
-      "  t = e_small(0, 4, 4, 0); { DeRowMeta *m = (DeRowMeta *)(void *)t.row_meta; m[1].p1 = -1; assert(e_step(&t, 11, 0) == -2 && t.tail == 0); } e_free(&t);"
-      "  t = e_small(1, 4, 4, 0); { DeRowMeta *m = (DeRowMeta *)(void *)t.row_meta, was[4]; const uint64_t tick = t.tick; m[1].p0 = 0; memcpy(was, m, sizeof(was)); assert(e_step(&t, 11, 0) == -2 && t.tick == tick && memcmp(was, m, sizeof(was)) == 0); } e_free(&t);"
-      "  t = e_small(1, 8, 4, 0); { DeRowMeta *m = (DeRowMeta *)(void *)t.row_meta; m[2].p1 = 4; assert(e_step(&t, 10, 0) == -2); } e_free(&t);"
-      "  for (int policy = 0; policy < 2; ++policy) {"
-      "    /* No empty bucket: a miss is not reported as absent, and an insert writes nowhere */"
-      "    t = e_small(policy, 8, 4, 0); for (int64_t p = 0; p < t.ht_cap; ++p) if (((int32_t *)(void *)t.ht_slots)[p] < 0) { ((int32_t *)(void *)t.ht_slots)[p] = 0; ((int64_t *)(void *)t.ht_keys)[p] = -99 - p; }"
-      "    for (int f = 0; f < 3; ++f) assert(e_step(&t, 12345, f) == -2);"
-      "    e_free(&t);"
-      "    /* The victim's key is missing from the hash table, or maps to another row */"
-      "    t = e_small(policy, 4, 4, 0); ((int64_t *)(void *)t.slot_keys)[0] = 777; assert(e_step(&t, 99, 1) == -2 && t.evictions == 0);"
-      "    ((int64_t *)(void *)t.slot_keys)[0] = 11; assert(e_step(&t, 99, 2) == -2 && t.evictions == 0); e_free(&t);"
-      "    /* Weights shorter than the table says, for a new row of a part-full table and a reused one of a full table, with and without row init: no byte of the table changes */"
-      "    for (int full = 0; full < 2; ++full) for (int init = 0; init < 2; ++init) {"
-      "      t = e_small(policy, 8, full ? 8 : 4, 0); size_t rb[4] = {192, 64, (size_t)t.ht_cap * 8, (size_t)t.ht_cap * 4}; uint8_t *part[4] = {t.row_meta, t.slot_keys, t.ht_keys, t.ht_slots}, *was[4]; DeTab wt = t;"
-      "      for (int i = 0; i < 4; ++i) { was[i] = (uint8_t *)malloc(rb[i]); assert(was[i]); memcpy(was[i], part[i], rb[i]); }"
-      "      int64_t victim = !full ? 4 : 0, at = -1 - e_find(&t, 99); assert(at >= 0);"
-      "      assert(de_as_insert((uint8_t *)&t, sizeof(t), t.row_meta, 192, t.slot_keys, 64, t.ht_keys, t.ht_cap * 8, t.ht_slots, t.ht_cap * 4, t.weights, (int64_t)t.w_bytes - 1, 99, at, init) == -2);"
-      "      assert(memcmp(&wt, &t, sizeof(t)) == 0); for (int i = 0; i < 4; ++i) { assert(memcmp(was[i], part[i], rb[i]) == 0); free(was[i]); }"
-      "      assert(de_as_insert((uint8_t *)&t, sizeof(t), t.row_meta, 192, t.slot_keys, 64, t.ht_keys, t.ht_cap * 8, t.ht_slots, t.ht_cap * 4, t.weights, (int64_t)t.w_bytes, 99, at, init) == victim); e_free(&t);"
-      "    }"
-      "    /* A bucket index past the hash table */"
-      "    t = e_small(policy, 8, 4, 0); assert(de_as_insert((uint8_t *)&t, sizeof(t), t.row_meta, 192, t.slot_keys, 64, t.ht_keys, t.ht_cap * 8, t.ht_slots, t.ht_cap * 4, t.weights, (int64_t)t.w_bytes, 99, t.ht_cap, 1) == -2);"
-      "    assert(de_as_insert((uint8_t *)&t, sizeof(t), t.row_meta, 192, t.slot_keys, 64, t.ht_keys, t.ht_cap * 8, t.ht_slots, t.ht_cap * 4, t.weights, (int64_t)t.w_bytes, 99, -1, 1) == -2 && t.size == 4); e_free(&t);"
-      "  }"
-      "}")
-    "\n"))
+;; Joined text of the named driver parts, in order.
+(def- driver-text ((names (list str))) -> str !fs-ro
+  (if (null names) "" (cat (driver-part (car names)) (driver-text (cdr names)))))
 
-;; C oracle part 3: Parquet wire leaves (CRC32, Snappy fixtures, RLE fail-closed, PT_MAP bit-63, checked-in Parquet fixtures).
-(def- w7a-oracle-part3 () -> str
-  (string-join
-    (list
-      "static void test_parquet_wire(void) {"
-      "  /* 1. CRC32 across 0..515 bytes */"
-      "  uint8_t buf[520]; for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = (uint8_t)(i * 73u + 19u);"
-      "  for (size_t n = 0; n <= 515; n += (n < 17 ? 1 : 17)) assert((uint32_t)pq_as_crc32(buf, (int64_t)n) == ref_crc32(buf, n));"
-      "  /* 2. Checked-in Snappy corpus (4 pairs) */"
-      "  const char *sn_names[4] = {\"ints\", \"mixed\", \"random\", \"repeat\"};"
-      "  for (int i = 0; i < 4; ++i) {"
-      "    char ps[128], pr[128]; snprintf(ps, sizeof(ps), \"tests/data/parquet/snappy_%s.snappy\", sn_names[i]);"
-      "    snprintf(pr, sizeof(pr), \"tests/data/parquet/snappy_%s.raw\", sn_names[i]);"
-      "    size_t ns = 0, nr = 0; uint8_t *bs = slurp(ps, &ns), *br = slurp(pr, &nr);"
-      "    uint8_t *out = (uint8_t *)malloc(nr); assert(out);"
-      "    assert(pq_as_snappy(bs, (int64_t)ns, out, (int64_t)nr) == 1 && memcmp(out, br, nr) == 0);"
-      "    free(bs); free(br); free(out);"
-      "  }"
-      "  /* 3. RLE & Snappy fail-closed direct C-ABI (negative lens, max_lv, n_vals=UINT64_MAX, p_off, run_end) */"
-      "  uint8_t s_in[2] = {1, 0}; uint8_t s_out[4] = {0};"
-      "  assert(pq_as_snappy(s_in, 2, s_out, -1) == 0 && pq_as_snappy(s_in, -1, s_out, 4) == 0);"
-      "  PqRunState rst = {0}; PqLevelsReq lreq = {0, 8, UINT64_MAX, 1, 0, 0, 0}; uint8_t zsrc[16] = {0};"
-      "  assert(pq_as_run_init((uint8_t *)&rst, sizeof(rst), zsrc, sizeof(zsrc), (uint8_t *)&lreq, sizeof(lreq)) == 0);"
-      "  lreq = (PqLevelsReq){0, 8, 1, UINT64_MAX, 0, 0, 0};"
-      "  assert(pq_as_run_init((uint8_t *)&rst, sizeof(rst), zsrc, sizeof(zsrc), (uint8_t *)&lreq, sizeof(lreq)) == 0);"
-      "  lreq = (PqLevelsReq){0, 8, 1, 1, 0, 0, 0};"
-      "  assert(pq_as_run_init((uint8_t *)&rst, sizeof(rst), zsrc, -1, (uint8_t *)&lreq, sizeof(lreq)) == 0);"
-      "  memset(&rst, 0, sizeof(rst)); rst.end = 8; rst.remaining = 1; rst.left = 8; rst.width = 8; rst.flags = 1; rst.p_off = UINT64_MAX; rst.p_len = 8;"
-      "  assert(pq_as_run_next((uint8_t *)&rst, sizeof(rst), zsrc, sizeof(zsrc)) == 0 && (rst.flags & 2u));"
-      "  /* Valid RLE run (3 x value 1): test negative src_len on FRESH valid state, then three values, run_end=1 and a rejected fourth value */"
-      "  const uint8_t rle_ok[6] = {2, 0, 0, 0, 6, 1}; lreq = (PqLevelsReq){0, 6, 1, 3, 0, 0, 0};"
-      "  assert(pq_as_run_init((uint8_t *)&rst, sizeof(rst), rle_ok, 6, (uint8_t *)&lreq, sizeof(lreq)) == 1 && !(rst.flags & 2u));"
-      "  assert(pq_as_run_next((uint8_t *)&rst, sizeof(rst), rle_ok, -1) == 0);"
-      "  lreq = (PqLevelsReq){0, 6, 1, 3, 0, 0, 0};"
-      "  assert(pq_as_run_init((uint8_t *)&rst, sizeof(rst), rle_ok, 6, (uint8_t *)&lreq, sizeof(lreq)) == 1);"
-      "  for (int i = 0; i < 3; ++i) assert(pq_as_run_next((uint8_t *)&rst, sizeof(rst), rle_ok, 6) == 1 && !(rst.flags & 2u));"
-      "  assert(pq_as_run_end((const uint8_t *)&rst, sizeof(rst)) == 1);"
-      "  assert(pq_as_run_next((uint8_t *)&rst, sizeof(rst), rle_ok, 6) == 0 && (rst.flags & 2u));"
-      "  /* 4. Thrift PT_MAP (valid kv=0x55 I32->I32) & PT_LIST (elem=5 I32) bit-63 varint counts MUST reject */"
-      "  const uint8_t bad_map_pg[] = {0x15, 0x02, 0x15, 0x00, 0x15, 0x00, 0x6B, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x55, 0x00};"
-      "  const uint8_t bad_list_pg[] = {0x15, 0x02, 0x15, 0x00, 0x15, 0x00, 0x69, 0xF5, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x00};"
-      "  PqPageWork pw; memset(&pw, 0, sizeof(pw));"
-      "  assert(pq_as_parse_page_hdr(bad_map_pg, (int64_t)sizeof(bad_map_pg), (uint8_t *)&pw, sizeof(pw)) == 0);"
-      "  memset(&pw, 0, sizeof(pw));"
-      "  assert(pq_as_parse_page_hdr(bad_list_pg, (int64_t)sizeof(bad_list_pg), (uint8_t *)&pw, sizeof(pw)) == 0);"
-      "  /* 5. Checked-in Parquet fixtures (V1, V2, Dict, Snappy, CRC32, Multi-RowGroup, unsupported schema/codec) */"
-      "  const char *pqs[5] = {\"flat_plain_v1\", \"flat_dict_snappy_v2\", \"encodings_snappy_v1\", \"encodings_v2\", \"groups_crc_v2\"};"
-      "  for (int i = 0; i < 5; ++i) {"
-      "    char pp[128]; snprintf(pp, sizeof(pp), \"tests/data/parquet/%s.parquet\", pqs[i]);"
-      "    size_t n = 0; uint8_t *f = slurp(pp, &n); assert(n > 12 && memcmp(f, \"PAR1\", 4) == 0 && memcmp(f + n - 4, \"PAR1\", 4) == 0);"
-      "    uint32_t mlen = u32le(f + n - 8); assert(mlen <= n - 12);"
-      "    const uint8_t *meta = f + n - 8 - mlen;"
-      "    PqFooterWork *fw = (PqFooterWork *)calloc(1, sizeof(*fw)); assert(fw);"
-      "    assert(pq_as_parse_footer_meta(meta, (int64_t)mlen, (uint8_t *)fw, sizeof(*fw)) == 0);"
-      "    assert(fw->ncols > 0 && fw->ngroups > 0 && fw->total_rows > 0);"
-      "    PqGroupDesc *gd = (PqGroupDesc *)calloc(fw->ngroups, sizeof(*gd)); assert(gd);"
-      "    assert(pq_as_parse_footer_groups(meta, (int64_t)mlen, (uint8_t *)gd, (int64_t)(fw->ngroups * sizeof(*gd)), (uint8_t *)fw, sizeof(*fw)) == 0);"
-      "    uint64_t choffs[64] = {0}; uint8_t sc[552] = {0};"
-      "    const uint8_t *gm = meta + gd[0].meta_off;"
-      "    assert(pq_as_index_group_chunks(gm, (int64_t)gd[0].meta_len, (uint8_t *)choffs, (int64_t)(fw->ncols * 8), sc, sizeof(sc), (int64_t)fw->ncols) == 0);"
-      "    if (i == 0) { PqChunkWork bad_cw; memset(&bad_cw, 0, sizeof(bad_cw)); bad_cw.col = fw->cols[0]; bad_cw.col_idx = UINT64_MAX; bad_cw.col_type = fw->cols[0].type_id; bad_cw.g_rows = gd[0].rows; bad_cw.data_end = n - 8 - mlen; bad_cw.start_off = (int64_t)choffs[0];"
-      "      assert(pq_as_parse_chunk(gm, (int64_t)gd[0].meta_len, meta, (int64_t)mlen, (uint8_t *)&bad_cw, sizeof(bad_cw)) == 1); }"
-      "    for (uint64_t ci = 0; ci < fw->ncols; ++ci) {"
-      "      if (fw->cols[ci].type_id == 0) continue;"
-      "      PqChunkWork cw; memset(&cw, 0, sizeof(cw));"
-      "      cw.col_idx = ci; cw.col_type = fw->cols[ci].type_id; cw.g_rows = gd[0].rows; cw.data_end = n - 8 - mlen; cw.start_off = (int64_t)choffs[ci]; cw.col = fw->cols[ci];"
-      "      assert(pq_as_parse_chunk(gm, (int64_t)gd[0].meta_len, meta, (int64_t)mlen, (uint8_t *)&cw, sizeof(cw)) == 0);"
-      "      size_t poff = (size_t)(cw.dict >= 0 ? cw.dict : cw.data);"
-      "      memset(&pw, 0, sizeof(pw));"
-      "      assert(pq_as_parse_page_hdr(f + poff, (int64_t)(n - 8 - mlen - poff), (uint8_t *)&pw, sizeof(pw)) == 1);"
-      "      int64_t extent = (int64_t)pw.head_len + pw.compressed; PqPageWork cut = {0};"
-      "      assert(pqw_page_extent(f + poff, pw.head_len - 1, extent, &cut, sizeof(cut)) == 0);"
-      "      assert(pqw_page_extent(f + poff, pw.head_len, extent, &pw, sizeof(pw)) == extent);"
-      "      assert(pqw_page_extent(f + poff, pw.head_len, extent - 1, &pw, sizeof(pw)) == -1);"
-      "      assert(pqw_page_body(f + poff + pw.head_len, pw.compressed, &pw, sizeof(pw), &cw.codec, 64, poff, 0, 0, 0, 0) >= 0);"
-      "    }"
-      "    free(gd); free(fw); free(f);"
-      "  }"
-      "  /* Nested struct/map fixtures must return PQ_SCHEMA (5) */"
-      "  const char *npqs[2] = {\"nested_snappy_v1\", \"nested_v2\"};"
-      "  for (int i = 0; i < 2; ++i) {"
-      "    char pp[128]; snprintf(pp, sizeof(pp), \"tests/data/parquet/%s.parquet\", npqs[i]);"
-      "    size_t n = 0; uint8_t *f = slurp(pp, &n); uint32_t mlen = u32le(f + n - 8);"
-      "    PqFooterWork *fw = (PqFooterWork *)calloc(1, sizeof(*fw)); assert(fw);"
-      "    assert(pq_as_parse_footer_meta(f + n - 8 - mlen, (int64_t)mlen, (uint8_t *)fw, sizeof(*fw)) == 5);"
-      "    free(fw); free(f);"
-      "  }"
-      "}")
-    "\n"))
+;; First position at or after i that is not a character of a C name.
+(def- c-name-end ((o str) (i i64)) -> i64
+  (if (fx>= i (len o)) i
+    (let ((c (at o i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122))
+              (and (fx>= c 65) (fx<= c 90)) (fx= c 95))
+        (c-name-end o (fx+ i 1))
+        i))))
 
-;; Exercise the page continuation ABI across allocation yields, copy batches and the CSR endpoints.
-(def- window-cabi () -> str
-  (string-join
-    (list
-      "static void test_window(void) {"
-      "  uint64_t page[185] = {3, 7, 7, 1, 0, 0, 2, 1, 0, UINT64_C(4)<<32}, *q = page + 12;"
-      "  const uint8_t level[] = {2, 0}, str[] = {1,0,0,0,42};"
-      "  uint64_t list[1] = {0}, offsets[2] = {0,1}; uint8_t data[1] = {42};"
-      "  q[0] = 5; q[1] = q[5] = q[7] = q[8] = 1; q[14] = 8;"
-      "  #define STEP(n,ls,cap) pqw_decode_page(page,n,level,2,str,5,NULL,0,NULL,0,NULL,0,offsets,8,ls,cap)"
-      "  assert(STEP(-1,NULL,0)==1 && STEP(1479,NULL,0)==1 && STEP(1480,NULL,8)==1);"
-      "  assert(STEP(1480,NULL,0)==-2 && q[12]==0); q[15]=8;"
-      "  assert(STEP(1480,list,8)==-1 && q[16]==4 && q[17]==1 && q[12]==1);"
-      "  q[13]=1; q[14]=16;"
-      "  assert(pqw_decode_page(page,1480,level,2,str,5,NULL,0,NULL,0,data,1,offsets,16,list,8)==0);"
-      "  assert(q[10]==1 && q[12]==1 && q[19]==1 && q[15]==8);"
-      "  memset(q,0,224); q[0]=1; q[2]=q[5]=1; page[5]=2; page[6]=0; page[4]=99;"
-      "  assert(STEP(1480,NULL,0)==8); page[4]=0; q[18]=0;"
-      "  assert(STEP(1480,NULL,0)==9); page[5]=3; q[18]=0; assert(STEP(1480,NULL,0)==1);"
-      "  q[18]=1; q[19]=UINT64_C(1)<<63; q[27]=4; assert(STEP(1480,NULL,0)==1);"
-      "  q[19]=0; q[27]=UINT64_MAX; assert(STEP(1480,NULL,0)==1);"
-      "  /* Optional strings: without nulls they are read like a required column. A null reports 9. */"
-      "  const uint8_t all[] = {2, 1}; memset(q,0,224); q[0]=5; q[2]=q[5]=q[7]=q[8]=1; page[5]=2;"
-      "  assert(pqw_decode_page(page,1480,all,2,str,5,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==-1 && q[18]==3 && q[16]==4 && q[17]==1); q[10]=q[12]=0;"
-      "  /* Packed levels are never scanned ahead: the first bad value fails with the definition cursor still at one id. */"
-      "  const uint8_t deep[] = {5,255,255}; q[18]=0; q[5]=q[7]=q[8]=page[3]=page[7]=16; page[5]=3;"
-      "  assert(pqw_decode_page(page,1480,deep,3,str,3,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==1 && page[56]==15);"
-      "  q[5]=q[7]=q[8]=page[3]=page[7]=1; page[5]=2;"
-      "  q[18]=0; assert(STEP(1480,NULL,0)==9);"
-      "  /* A V1 level prefix longer than the value slice must fail before any cursor is handed out. */"
-      "  const uint8_t v1[] = {2,0,0,0,2,1,0,0,0,0}; q[18]=0; page[5]=3; page[9]=UINT64_C(2)<<32;"
-      "  assert(pqw_decode_page(page,1480,v1,6,v1,2,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==1);"
-      "  q[18]=0; assert(pqw_decode_page(page,1480,v1,6,v1,10,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==-1 && q[20]==10 && q[17]==0);"
-      "  page[9]=UINT64_C(4)<<32;"
-      "  #undef STEP"
-      "  /* Forty 1,025-byte list strings: 32 deferred copies fill the batch, the rest land in the next call. */"
-      "  const uint8_t forty[] = {80, 0}; static uint8_t text[41160], sink[41000]; uint64_t ends[41] = {0}, starts[40];"
-      "  for (int i=0;i<40;++i) { text[i*1029]=1; text[i*1029+1]=4; memset(text+i*1029+4,i+1,1025); }"
-      "  memset(q,0,224); q[0]=5; q[1]=1; q[5]=q[7]=q[8]=40; q[14]=8; page[3]=page[7]=40; page[5]=0; page[6]=2;"
-      "  #define BATCH() pqw_decode_page(page,1480,forty,2,text,41160,NULL,0,NULL,0,sink,41000,ends,328,starts,320)"
-      "  #define FLUSH(src) for (uint64_t k=0;k<page[88];++k) memcpy(sink+page[89+3*k],(src)+page[90+3*k],page[91+3*k])"
-      "  assert(BATCH()==-5 && page[88]==32 && page[89]==0 && page[90]==4 && page[182]==31*1025 && page[183]==31*1029+4 && page[184]==1025); FLUSH(text);"
-      "  assert(BATCH()==0 && page[88]==8 && page[89]==32*1025 && q[13]==41000 && ends[40]==41000 && starts[39]==39); FLUSH(text);"
-      "  for (int i=0;i<41000;++i) assert(sink[i]==i/1025+1);"
-      "  #undef BATCH"
-      "  /* Dictionary pages: 24 packed 3-bit ids span the in-place reader and its tail, and resume after one growth yield. */"
-      "  const uint8_t ids[] = {3,7,0x88,0xc6,0xfa,0x88,0xc6,0xfa,0x88,0xc6,0xfa}, runs[] = {1,80,1};"
-      "  uint32_t dict[8], out[24] = {0}; for (int i=0;i<8;++i) dict[i]=(uint32_t)i*10+7;"
-      "  #define GATHER(dn,cap) pqw_decode_page(page,1480,NULL,0,ids,11,dict,dn,NULL,0,out,cap,NULL,0,NULL,0)"
-      "  memset(q,0,224); q[0]=q[4]=1; q[5]=q[7]=q[8]=24; page[3]=page[7]=24; page[4]=8; page[5]=page[6]=0;"
-      "  assert(GATHER(32,40)==-1 && q[13]==40 && q[16]==8 && q[17]==4 && q[19]==11);"
-      "  memcpy((uint8_t *)out+q[13],(uint8_t *)dict+q[16],q[17]); q[13]+=q[17];"
-      "  assert(GATHER(32,96)==0 && q[13]==96 && q[12]==24 && q[10]==24);"
-      "  for (int i=0;i<24;++i) assert(out[i]==(uint32_t)(i%8)*10+7);"
-      "  q[18]=q[10]=q[12]=q[13]=0; assert(GATHER(28,96)==1);"
-      "  /* A corrupted packed run past the input, or a row past the limit, must return an error instead of trapping. */"
-      "  const uint64_t bad_run[] = {11,11,3,12,24,0,0,24,UINT64_C(1)<<32|3};"
-      "  q[19]=q[10]=q[21]=q[23]=q[13]=0; memcpy(page+58,bad_run,72); assert(GATHER(32,96)==1);"
-      "  page[61]=UINT64_C(1)<<60; page[62]=page[65]=24; assert(GATHER(32,96)==1);"
-      "  q[10]=25; page[61]=8; assert(GATHER(32,96)==1);"
-      "  #undef GATHER"
-      "  /* Repeated string ids batch their copies too; a value past the dictionary bytes is rejected. */"
-      "  uint64_t word[3] = {0,1,1026}; memset(sink,0,41000);"
-      "  #define REPEAT(dn) pqw_decode_page(page,1480,NULL,0,runs,3,text+3,dn,word,24,sink,41000,ends,328,NULL,0)"
-      "  memset(q,0,224); q[0]=5; q[4]=1; q[5]=q[7]=q[8]=40; q[9]=UINT64_MAX; q[14]=8; page[3]=page[7]=40;"
-      "  assert(REPEAT(1026)==-5 && page[88]==32 && page[90]==1 && page[91]==1025); FLUSH(text+3);"
-      "  assert(REPEAT(1026)==0 && page[88]==8 && q[13]==41000 && ends[40]==41000); FLUSH(text+3);"
-      "  for (int i=0;i<41000;++i) assert(sink[i]==1);"
-      "  q[18]=q[10]=q[12]=q[13]=0; q[14]=8; assert(REPEAT(1025)==1);"
-      "  #undef REPEAT"
-      "  #undef FLUSH"
-      "  page[4]=0;"
-      "  /* A 64 MiB + 1 raw size is a page limit error, not a request for more input. */"
-      "  const uint8_t big[] = {0x15,0,0x15,0x82,0x80,0x80,0x40,0x15,0,0x2c,0x15,2,0x15,0,0x15,6,0x15,6,0,0};"
-      "  uint64_t work[89] = {0}; assert(pqw_page_extent(big,sizeof(big),sizeof(big),work,712)==-13);"
-      "  uint64_t chunk[8]={1,0,1}; page[1]=UINT64_MAX;"
-      "  assert(pqw_page_body(NULL,0,page,96,chunk,64,0,0,0,0,0)==-1);"
-      "  page[1]=page[5]=0; chunk[2]=UINT64_MAX; assert(pqw_page_body(NULL,0,page,96,chunk,64,0,0,0,0,0)==-1);"
-      "  PqColDesc col = {.type_id=1}; PqaProjOut proj = {0}; uint64_t plan[5];"
-      "  uint64_t groups[] = {0,0,0,0,0,90000,0,0};"
-      "  assert(pqa_project_column(\"0,dense\",7,&col,96,&proj,104)==0 && proj.mode==1);"
-      "  assert(pqa_project_column(NULL,7,&col,96,&proj,104)==1);"
-      "  assert(pqa_batch_plan(groups,64,&col,96,&proj,104,65535,10,0,plan,40)==1 && plan[2]==1 && plan[3]==1);"
-      "  assert(plan[0]==65535 && plan[1]==1 && plan[4]==8388608);"
-      "  assert(pqa_batch_plan(groups,64,&col,96,&proj,104,90000,10,1,plan,40)==-1);"
-      "  /* 64 string projections over 63 distinct columns: the duplicate must not shrink the cache share. */"
-      "  static PqColDesc wide[64]; static PqaProjOut many[64];"
-      "  for (int i=0;i<64;++i) { wide[i].type_id=5; many[i].col=(uint64_t)(i%63); many[i].mode=5; }"
-      "  assert(pqa_batch_plan(groups,64,wide,sizeof(wide),many,sizeof(many),0,10,0,plan,40)==1);"
-      "  assert(plan[2]==10 && plan[3]==0 && plan[4]==(64u<<20)/63);"
-      "  groups[0]=UINT64_MAX; groups[1]=10; assert(pqa_batch_plan(groups,32,&col,96,&proj,104,0,1,0,plan,40)==-1);"
-      "  uint64_t csr[12]={0,0,1,0,0,0,5,0,0,0,17,97}, v;"
-      "  assert(pqa_csr_plan(NULL,0,csr,96,1,1,8,16)==1 && csr[9]==1);"
-      "  assert(pqa_csr_bytes(data,1,offsets,16,8,csr+5,56,&v,8)==1 && v==ref_mur32(data,1,17)%97);"
-      "  offsets[1]=2; assert(pqa_csr_bytes(data,1,offsets,16,8,csr+5,56,&v,8)==0);"
-      "  csr[1]=INT64_MAX; assert(pqa_csr_plan(NULL,0,csr,96,1,1,8,16)==-1);"
-      "}")
-    "\n"))
+;; How many times needle occurs in o between i and end.
+(def- count-in ((o str) (needle str) (i i64) (end i64) (acc i64)) -> i64
+  (let ((k (string-find o needle i)))
+    (if (or (fx< k 0) (fx>= k end)) acc
+      (count-in o needle (fx+ k (len needle)) end (fx+ acc 1)))))
 
-;; C oracle part 4: Arrow IPC File & Stream fixtures, M2 parse-timing regression, hash/mod/projection leaves, main().
-(def- w7a-oracle-part4 () -> str
-  (string-join
-    (list
-      "static void test_arrow_and_proj(void) {"
-      "  /* 1. Checked-in Arrow File fixtures: Footer + Schema + Message + ValidateViews + error codes */"
-      "  const char *afiles[4] = {\"ints.arrow\", \"multi.arrow\", \"floats.arrow\", \"bools.arrow\"};"
-      "  for (int fi = 0; fi < 4; ++fi) {"
-      "    char ap[128]; snprintf(ap, sizeof(ap), \"tests/data/arrow/%s\", afiles[fi]);"
-      "    size_t n = 0; uint8_t *f = slurp(ap, &n); assert(n > 18 && memcmp(f, \"ARROW1\", 6) == 0 && memcmp(f + n - 6, \"ARROW1\", 6) == 0);"
-      "    uint32_t flen = u32le(f + n - 10); const uint8_t *meta = f + n - 10 - flen;"
-      "    PqaSchemaWork *sw = (PqaSchemaWork *)calloc(1, sizeof(*sw)); assert(sw);"
-      "    assert(pqa_as_arrow_parse_footer(meta, (int64_t)flen, (uint8_t *)sw, sizeof(*sw)) == 0);"
-      "    assert(sw->ncols > 0 && sw->blocks_len >= 24);"
-      "    uint64_t boff = u64le(meta + sw->blocks_off), bml = u32le(meta + sw->blocks_off + 8), bbl = u64le(meta + sw->blocks_off + 16);"
-      "    const uint8_t *mp = f + boff; uint32_t mlen = u32le(mp); size_t moff = 4;"
-      "    if (mlen == 0xFFFFFFFFu) { mlen = u32le(mp + 4); moff = 8; }"
-      "    PqaMsgWork mw; memset(&mw, 0, sizeof(mw));"
-      "    assert(pqa_as_arrow_parse_msg(mp + moff, (int64_t)mlen, (int64_t)(n - 10 - flen), (int64_t)(boff + bml), (uint8_t *)&mw, sizeof(mw)) == 0);"
-      "    assert(mw.kind == 3 && mw.rec_status == 0 && mw.body_size == bbl);"
-      "    PqaViewsWork *vw = (PqaViewsWork *)calloc(1, sizeof(*vw)); assert(vw);"
-      "    vw->req = (PqaViewsReq){mw.nodes_off, mw.nodes_len, mw.bufs_off, mw.bufs_len, sw->ncols, mw.rows, 0, 0};"
-      "    for (uint64_t ci = 0; ci < sw->ncols; ++ci) vw->cols[ci] = (PqaColMini){sw->cols[ci].type_id, sw->cols[ci].list_w, sw->cols[ci].depth, sw->cols[ci].arrow_null, sw->cols[ci].bits};"
-      "    assert(pqa_as_arrow_validate_views(mp + moff, (int64_t)mlen, f + boff + bml, (int64_t)bbl, (uint8_t *)vw, sizeof(*vw)) == 0);"
-      "    /* M2 parse-timing regression: corrupt nodes vector in RecordBatch -> parse_msg still rec_status==0 (nodes_off==-1), validate_views rejects */"
-      "    if (fi == 0 && mw.nodes_off >= 4) {"
-      "      uint8_t *mut_m = (uint8_t *)malloc(mlen); assert(mut_m); memcpy(mut_m, mp + moff, mlen);"
-      "      uint32_t bad_cnt = 0x7FFFFFFFu; memcpy(mut_m + mw.nodes_off - 4, &bad_cnt, 4);"
-      "      PqaMsgWork mw2; memset(&mw2, 0, sizeof(mw2));"
-      "      assert(pqa_as_arrow_parse_msg(mut_m, (int64_t)mlen, (int64_t)(n - 10 - flen), (int64_t)(boff + bml), (uint8_t *)&mw2, sizeof(mw2)) == 0);"
-      "      assert(mw2.kind == 3 && mw2.rec_status == 0 && mw2.nodes_off == -1);"
-      "      vw->req.nodes_off = mw2.nodes_off; vw->req.nodes_len = mw2.nodes_len;"
-      "      assert(pqa_as_arrow_validate_views(mut_m, (int64_t)mlen, f + boff + bml, (int64_t)bbl, (uint8_t *)vw, sizeof(*vw)) == 1);"
-      "      free(mut_m);"
-      "    }"
-      "    free(vw); free(sw); free(f);"
-      "  }"
-      "  /* Verify unsupported nested Arrow File schema (lists.arrow -> PQ_SCHEMA=5) and layout (empty.arrow -> 16) */"
-      "  { size_t n1 = 0; uint8_t *f1 = slurp(\"tests/data/arrow/lists.arrow\", &n1); uint32_t fl1 = u32le(f1 + n1 - 10);"
-      "    PqaSchemaWork *sw1 = (PqaSchemaWork *)calloc(1, sizeof(*sw1)); assert(sw1);"
-      "    assert(pqa_as_arrow_parse_footer(f1 + n1 - 10 - fl1, (int64_t)fl1, (uint8_t *)sw1, sizeof(*sw1)) == 5);"
-      "    free(sw1); free(f1); }"
-      "  { size_t n2 = 0; uint8_t *f2 = slurp(\"tests/data/arrow/empty.arrow\", &n2); uint32_t fl2 = u32le(f2 + n2 - 10);"
-      "    PqaSchemaWork *sw2 = (PqaSchemaWork *)calloc(1, sizeof(*sw2)); assert(sw2);"
-      "    assert(pqa_as_arrow_parse_footer(f2 + n2 - 10 - fl2, (int64_t)fl2, (uint8_t *)sw2, sizeof(*sw2)) == 16);"
-      "    free(sw2); free(f2); }"
-      "  /* 2. Checked-in Arrow Stream fixture (ints.arrows) */"
-      "  size_t sn = 0; uint8_t *sf = slurp(\"tests/data/arrow/ints.arrows\", &sn);"
-      "  uint32_t sl0 = u32le(sf); size_t so0 = 4; if (sl0 == 0xFFFFFFFFu) { sl0 = u32le(sf + 4); so0 = 8; }"
-      "  PqaMsgWork smw; memset(&smw, 0, sizeof(smw));"
-      "  assert(pqa_as_arrow_parse_msg(sf + so0, (int64_t)sl0, (int64_t)sn, (int64_t)(so0 + sl0), (uint8_t *)&smw, sizeof(smw)) == 0 && smw.kind == 1);"
-      "  PqaSchemaWork *ssw = (PqaSchemaWork *)calloc(1, sizeof(*ssw)); assert(ssw); ssw->schema_pos = smw.header_pos;"
-      "  assert(pqa_as_arrow_parse_schema(sf + so0, (int64_t)sl0, (uint8_t *)ssw, sizeof(*ssw)) == 0 && ssw->ncols > 0);"
-      "  free(ssw); free(sf);"
-      "  /* 3. Hash, Euclidean mod (pow2 + non-pow2 + INT64_MIN), PP_IDS, negative direct-ABI lengths, projection, hex path, verbs */"
-      "  int64_t ids[4] = {INT64_MIN, -17, 0, 100}; uint64_t outv[4] = {0};"
-      "  PqaIntProjReq pr0 = {8, 3, 0, 0, 4, 0, 0};"
-      "  assert(pqa_as_emit_int_proj((const uint8_t *)ids, sizeof(ids), (const uint8_t *)&pr0, sizeof(pr0), (uint8_t *)outv, sizeof(outv)) == 1 && outv[3] == 100u);"
-      "  assert(pqa_as_emit_int_proj((const uint8_t *)ids, -1, (const uint8_t *)&pr0, sizeof(pr0), (uint8_t *)outv, sizeof(outv)) == 0);"
-      "  assert(pqa_as_emit_int_proj((const uint8_t *)ids, sizeof(ids), (const uint8_t *)&pr0, sizeof(pr0), (uint8_t *)outv, -1) == 0);"
-      "  PqaIntProjReq pr1 = {8, 4, 0, 0, 4, 0, 16};"
-      "  assert(pqa_as_emit_int_proj((const uint8_t *)ids, sizeof(ids), (const uint8_t *)&pr1, sizeof(pr1), (uint8_t *)outv, sizeof(outv)) == 1);"
-      "  assert(outv[0] == 0 && outv[1] == 15 && outv[2] == 0 && outv[3] == 4);"
-      "  PqaIntProjReq pr2 = {8, 4, 0, 0, 4, 0, 13};"
-      "  assert(pqa_as_emit_int_proj((const uint8_t *)ids, sizeof(ids), (const uint8_t *)&pr2, sizeof(pr2), (uint8_t *)outv, sizeof(outv)) == 1);"
-      "  assert(outv[0] == 5 && outv[1] == 9 && outv[2] == 0 && outv[3] == 9);"
-      "  const uint8_t b8[8] = {0x2A,0,0,0,0,0,0,0};"
-      "  int64_t id42 = 42; uint64_t hv = 0; PqaIntProjReq pr3 = {8, 5, 0, 0, 1, 7, 1000};"
-      "  assert(pqa_as_emit_int_proj((const uint8_t *)&id42, 8, (const uint8_t *)&pr3, sizeof(pr3), (uint8_t *)&hv, 8) == 1);"
-      "  assert(hv == (uint64_t)(ref_mur32(b8, 8, 7u) % 1000u));"
-      "  assert((uint64_t)pqa_as_hash_bytes_bucket(b8, 8, 0, 7, 1000) == (uint64_t)(ref_mur32(b8, 8, 7u) % 1000u));"
-      "  /* Remaining direct leaves: emit_offsets, parse_projection, parse_hex_path, find_group, match_verb */"
-      "  uint32_t loffs[4] = {10, 12, 15, 19}; int64_t csr[4] = {0}; PqaOffReq oreq = {4, 0, 3, 10, 19};"
-      "  assert(pqa_as_emit_offsets((const uint8_t *)loffs, sizeof(loffs), (const uint8_t *)&oreq, sizeof(oreq), (uint8_t *)csr, sizeof(csr)) == 1);"
-      "  assert(csr[0] == 0 && csr[1] == 2 && csr[2] == 5 && csr[3] == 9);"
-      "  uint32_t cmeta[2] = {1, 0}; PqaProjOut pout; memset(&pout, 0, sizeof(pout));"
-      "  assert(pqa_as_parse_projection((const uint8_t *)\"0,mod,7\", 7, (const uint8_t *)cmeta, sizeof(cmeta), (uint8_t *)&pout, sizeof(pout)) == 0 && pout.mode == 4 && pout.buckets == 7);"
-      "  char hpath[32] = {0};"
-      "  assert(pqa_as_parse_hex_path((const uint8_t *)\"2f746d70\", 8, (uint8_t *)hpath, sizeof(hpath)) == 4 && memcmp(hpath, \"/tmp\", 4) == 0);"
-      "  PqGroupEnt grps[3] = {{0, 10, NULL, 0, 0}, {10, 20, NULL, 0, 0}, {30, 5, NULL, 0, 0}};"
-      "  assert(pqa_as_find_group((const uint8_t *)grps, sizeof(grps), 3, 0) == 0 && pqa_as_find_group((const uint8_t *)grps, sizeof(grps), 3, 25) == 1 && pqa_as_find_group((const uint8_t *)grps, sizeof(grps), 3, 34) == 2);"
-      "  assert(pqa_as_match_verb((const uint8_t *)\"PARQUET_READ_BATCH\", 18) == 4);"
-      "  assert(pqa_as_match_verb((const uint8_t *)\"ARROW_OPEN\", 10) == 5);"
-      "  /* 4. BD8 new pq_as_* & pqa_as_* leaves: grow_cap (incl. exact-cap u<= boundary), msg_hdr, block_check, format_schema, err_code, parse_cmd + hostile totality */"
-      "  assert(pq_as_grow_cap(10, 64, 64, 20, 1024) == 0 && pq_as_grow_cap(32, 64, 64, 32, 1024) == 0 && pq_as_grow_cap(32, 64, 64, 33, 1024) == 128);"
-      "  assert(pq_as_grow_cap(0, 0, 0, 10, 1024) == 64);"
-      "  assert(pq_as_grow_cap(64, 64, 64, 10, 80) == 80 && pq_as_grow_cap(0, 0, 268435456, 1, 268435456) == -1);"
-      "  uint8_t mpfx[8] = {0xff,0xff,0xff,0xff,32,0,0,0}; int64_t mho[3];"
-      "  assert(pqa_as_arrow_msg_hdr(mpfx, 8, 16, 128, (uint8_t *)mho, 24) == 1 && mho[0] == 24 && mho[1] == 32 && mho[2] == 56);"
-      "  uint8_t eos4[4] = {0,0,0,0}; assert(pqa_as_arrow_msg_hdr(eos4, 4, 100, 104, (uint8_t *)mho, 24) == 0);"
-      "  uint8_t blk[24] = {0}; uint64_t b_off = 32, b_bsz = 64; uint32_t b_msz = 16;"
-      "  memcpy(blk, &b_off, 8); memcpy(blk + 8, &b_msz, 4); memcpy(blk + 16, &b_bsz, 8); int64_t bat = 0;"
-      "  assert(pqa_as_arrow_block_check(blk, 24, 0, 0, 8, 256, 0, 0, (uint8_t *)&bat, 8) == 0 && bat == 32);"
-      "  assert(pqa_as_arrow_block_check(blk, 24, 0, 1, 0, 0, 16, 64, NULL, 0) == 0);"
-      "  assert(pqa_as_arrow_block_check(blk, 24, 0, 1, 0, 0, 17, 64, NULL, 0) == -1);"
-      "  /* M2-P1: Arrow block body_size mismatch MUST reject! */"
-      "  assert(pqa_as_arrow_block_check(blk, 24, 0, 1, 0, 0, 16, 65, NULL, 0) == -1);"
-      "  /* M2-P5: metadata-limit exact -12 (PQ_META_LIMIT) vs 64 MiB exact ok! */"
-      "  { uint8_t mh64[4] = {0,0,0,4}, mh65[4] = {1,0,0,4};"
-      "    assert(pqa_as_arrow_msg_hdr(mh64, 4, 0, 70000000, (uint8_t *)mho, 24) == 1);"
-      "    assert(pqa_as_arrow_msg_hdr(mh65, 4, 0, 70000000, (uint8_t *)mho, 24) == -12);"
-      "    assert(pqa_as_err_code(12, 0, 1) == ((3 << 8) | 12));"
-      "    assert(pqa_as_err_code(12, 1, 1) == ((3 << 8) | 12)); }"
-      "  /* Hostile totality regressions (Neon H2 + Opus M1): boff=INT64_MAX, neg meta/out lens, huge nl! */"
-      "  assert(pqa_as_arrow_block_check(blk, 24, INT64_MAX, 0, 0, 256, 0, 0, (uint8_t *)&bat, 8) == -1);"
-      "  assert(pqa_as_arrow_block_check(blk, -4, 0, 0, 0, 256, 0, 0, (uint8_t *)&bat, 8) == -1);"
-      "  assert(pqa_as_arrow_block_check(NULL, 24, 0, 0, 0, 256, 0, 0, (uint8_t *)&bat, 8) == -1);"
-      "  /* format_schema, err_code, parse_cmd */"
-      "  { const uint8_t smeta[] = \"ab\"; PqColDesc scols[2] = {{0, 1, 0,0,0,0,0,0, 1, 0, 0,0,0,0, 0}, {1, 1, 0,0,0,0,0,0, 5, 4, 0,0,0,0, 0}};"
-      "    char sout[128] = {0};"
-      "    assert(pqa_as_format_schema(42, (const uint8_t *)scols, sizeof(scols), 2, smeta, 2, (uint8_t *)sout, sizeof(sout)) > 0);"
-      "    assert(strcmp(sout, \"42 2 61 i32 0 62 bytes 1\") == 0);"
-      "    assert(pqa_as_format_schema(42, (const uint8_t *)scols, sizeof(scols), 2, smeta, 2, (uint8_t *)sout, 8) == -1);"
-      "    assert(pqa_as_format_schema(42, (const uint8_t *)scols, sizeof(scols), 2, smeta, -4, (uint8_t *)sout, sizeof(sout)) == -1);"
-      "    assert(pqa_as_format_schema(42, (const uint8_t *)scols, sizeof(scols), 2, smeta, 2, (uint8_t *)sout, -4) == -1);"
-      "    PqColDesc hcol = {0, (UINT64_C(1) << 62), 0,0,0,0,0,0, 1, 0, 0,0,0,0, 0};"
-      "    assert(pqa_as_format_schema(42, (const uint8_t *)&hcol, sizeof(hcol), 1, smeta, 2, (uint8_t *)sout, sizeof(sout)) == -1);"
-      "    PqColDesc ncol = {0, UINT64_MAX, 0,0,0,0,0,0, 1, 0, 0,0,0,0, 0};"
-      "    assert(pqa_as_format_schema(42, (const uint8_t *)&ncol, sizeof(ncol), 1, smeta, 2, (uint8_t *)sout, sizeof(sout)) == -1);"
-      "    assert(pqa_as_err_code(7, 1, 0) == ((3 << 8) | 17) && pqa_as_err_code(7, 0, 0) == ((3 << 8) | 7));"
-      "    assert(pqa_as_err_code(1, 0, 1) == 0 && pqa_as_err_code(1, 0, 0) == 1 && pqa_as_err_code(2, 0, 0) == ((1 << 8) | 2));"
-      "    uint64_t chdr[4] = {0}; char cpath[32] = {0};"
-      "    assert(pqa_as_parse_cmd(1, (const uint8_t *)\"  2f746d70  \", 12, (uint8_t *)chdr, 32, (uint8_t *)cpath, 32) == 0 && strcmp(cpath, \"/tmp\") == 0);"
-      "    assert(pqa_as_parse_cmd(4, (const uint8_t *)\"7 10 64 0,raw 1,dense\", 21, (uint8_t *)chdr, 32, NULL, 0) == 0 && chdr[0] == 7 && chdr[1] == 10 && chdr[2] == 64 && chdr[3] == 8);"
-      "    assert(pqa_as_parse_cmd(4, (const uint8_t *)\"7 10 0 0,raw\", 12, (uint8_t *)chdr, 32, NULL, 0) == 1 && chdr[0] == 7);"
-      "    /* M2-P4: exact want == 1048576 accepted, 1048577 rejected! */"
-      "    assert(pqa_as_parse_cmd(4, (const uint8_t *)\"7 10 1048576 0,raw\", 18,"
-      "           (uint8_t *)chdr, 32, NULL, 0) == 0 && chdr[2] == 1048576);"
-      "    assert(pqa_as_parse_cmd(4, (const uint8_t *)\"7 10 1048577 0,raw\", 18,"
-      "           (uint8_t *)chdr, 32, NULL, 0) == 1 && chdr[0] == 7);"
-      "    { uint64_t bgrp[4] = {0, 2000000, 0, 0}, bpl[5] = {0};"
-      "      PqaProjOut bpj = {0}; bpj.col = 0; bpj.mode = 0;"
-      "      assert(pqa_batch_plan((const uint8_t *)bgrp, 32, (const uint8_t *)scols, sizeof(scols),"
-      "             (const uint8_t *)&bpj, sizeof(bpj), 0, 1048576, 1, (uint8_t *)bpl, 40) == 0);"
-      "      assert(pqa_batch_plan((const uint8_t *)bgrp, 32, (const uint8_t *)scols, sizeof(scols),"
-      "             (const uint8_t *)&bpj, sizeof(bpj), 0, 1048577, 1, (uint8_t *)bpl, 40) == -1); }"
-      "    assert(pqa_as_parse_cmd(4, (const uint8_t *)\"0 10 64 0,raw\", 13, (uint8_t *)chdr, 32, NULL, 0) == -1);"
-      "  }"
-      "}"
-      "int main(void) { test_dyn_emb(); test_engine(); test_corrupt(); test_parquet_wire(); test_arrow_and_proj(); test_window(); printf(\"W7A_ORACLE_OK\\n\"); return 0; }")
-    "\n"))
+;; The --allow-extern-leaf list for driver source o, read from its own declarations so the two cannot drift.
+;; Every driver parameter is one integer word, which is why a count of them is the whole specification.
+(def- extern-allow ((o str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find o "(extern-leaf " i)))
+    (if (fx< k 0) (reverse acc)
+      (let* ((ns (fx+ k 13))
+             (ne (c-name-end o ns))
+             (q (fx= (at o (fx+ ne 1)) 34))
+             (sym (if q
+                    (sub o (fx+ ne 2) (string-find o "\"" (fx+ ne 2)))
+                    (sub o ns ne)))
+             (ps (string-find o "((" ne))
+             (pe (string-find o "-> " ne))
+             (n (if (or (fx< ps 0) (fx> ps pe)) 0 (count-in o " i64)" ps pe 0))))
+        (extern-allow o pe (cons (cat sym ":" (str n) ":gpr") acc))))))
 
-;; Real-header C11 UBSan + Valgrind probe for ext/ml/rt_parquet_ops.h (pq_emit_dense n==0 NULL, dense casts, PP_PREP, pq_dispatch row>rows).
-(def- w7a-hdr-probe-src () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include <assert.h>"
-      "#include <errno.h>"
-      "#include <fcntl.h>"
-      "#include <float.h>"
-      "#include <inttypes.h>"
-      "#include <limits.h>"
-      "#include <math.h>"
-      "#include <stdbool.h>"
-      "#include <stddef.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include <sys/stat.h>"
-      "#include <unistd.h>"
-      "#define RT_NOINLINE __attribute__((noinline))"
-      "#define ALIEN_ML_HAVE_W7A_LEAVES 1"
-      "typedef enum { DT_F32 = 0, DT_F64 = 1, DT_I32 = 2, DT_I64 = 4 } RtDtype;"
-      "typedef enum { FP_MUR32 = 0, FP_MUR128 = 1, FP_XXH64 = 2 } FpHash;"
-      "typedef struct { double fill, lo, hi, center, denom; bool log, norm; } FpDenseCol;"
-      "typedef struct { void *host_ptr; } RtSlot;"
-      "typedef struct { bool is_cuda; RtSlot slots[64]; int next_slot; } RtState;"
-      "typedef struct { char path[4096]; } RtPathRef;"
-      "static const void *g_rt_reg_owner = NULL;"
-      "static char g_last_code[64], g_last_msg[256], g_last_ok[512];"
-      "static uint32_t fp_le32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }"
-      "static uint64_t fp_le64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }"
-      "static float rt_f32_from_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }"
-      "static double rt_f64_from_bits(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }"
-      "static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t n, bool cu, uint64_t *h, char *eb, size_t es) {"
-      "  (void)cu; (void)eb; (void)es;"
-      "  if (st->next_slot >= 64) return -1;"
-      "  size_t w = (dt == DT_F32 || dt == DT_I32) ? 4 : 8;"
-      "  void *p = calloc((size_t)(n ? n : 1), w); if (!p) return -1;"
-      "  int s = st->next_slot++; st->slots[s].host_ptr = p; *h = (uint64_t)(s + 1); return s;"
-      "}"
-      "static void rt_free_slot_idx(RtState *st, int s) { free(st->slots[s].host_ptr); st->slots[s].host_ptr = NULL; }"
-      "static bool rt_pg_resolve(RtState *st, const char *p, bool wr, RtPathRef *ref, const char **c, const char **m) {"
-      "  (void)st; (void)wr; (void)c; (void)m; snprintf(ref->path, sizeof(ref->path), \"%s\", p); return true;"
-      "}"
-      "static int rt_pg_open_read(const RtPathRef *ref) { return open(ref->path, O_RDONLY); }"
-      "static void rt_pg_release(RtPathRef *ref) { (void)ref; }"
-      "static void send_err(int fd, uint64_t r, int fl, const char *c, const char *m) { (void)fd; (void)r; (void)fl; snprintf(g_last_code, sizeof(g_last_code), \"%s\", c); snprintf(g_last_msg, sizeof(g_last_msg), \"%s\", m); }"
-      "static void send_ok(int fd, uint64_t r, const char *p) { (void)fd; (void)r; snprintf(g_last_ok, sizeof(g_last_ok), \"%s\", p ? p : \"\"); }"
-      "static void send_ok_u64(int fd, uint64_t r, uint64_t v) { (void)fd; (void)r; snprintf(g_last_ok, sizeof(g_last_ok), \"%\" PRIu64, v); }"
-      "#include \"ext/ml/rt_parquet_ops.h\""
-      "extern int64_t pqa_as_arrow_parse_footer(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "int main(void) {"
-      "  /* 1. Opus L1: n==0 with NULL data pointer must return true with ZERO NULL+0 UBSan! */"
-      "  PqView nv = {{NULL, 0}, {NULL, 0}, {NULL, 0}, 8, 0, 0, false};"
-      "  PqProject dp = {.mode = PP_DENSE};"
-      "  volatile size_t zn = 0, zs = 0;"
-      "  assert(pq_emit_dense(PQ_I32, nv, &dp, zs, zn, NULL, 1));"
-      "  assert(pq_emit_dense(PQ_I64, nv, &dp, zs, zn, NULL, 1));"
-      "  assert(pq_emit_dense(PQ_F64, nv, &dp, zs, zn, NULL, 1));"
-      "  /* 2. Hardware C cast bit-exact checks for i32, i64, f32, f64 (+ FLT_MAX reject, NaN/Inf, PP_PREP). */"
-      "  int32_t i32v[4] = {INT32_MIN, -17, 0, INT32_MAX}; float fo[12] = {0};"
-      "  PqView vi32 = {{(const uint8_t *)i32v, sizeof(i32v)}, {NULL, 0}, {NULL, 0}, 8, 0, 4, false};"
-      "  assert(pq_emit_dense(PQ_I32, vi32, &dp, 0, 4, fo, 3));"
-      "  for (int i = 0; i < 4; ++i) { float ref = (float)i32v[i]; assert(memcmp(&fo[i * 3], &ref, 4) == 0); }"
-      "  int64_t i64v[4] = {INT64_MIN, -1, (1LL << 24) + 1, INT64_MAX};"
-      "  PqView vi64 = {{(const uint8_t *)i64v, sizeof(i64v)}, {NULL, 0}, {NULL, 0}, 8, 0, 4, false};"
-      "  assert(pq_emit_dense(PQ_I64, vi64, &dp, 0, 4, fo, 2));"
-      "  for (int i = 0; i < 4; ++i) { float ref = (float)i64v[i]; assert(memcmp(&fo[i * 2], &ref, 4) == 0); }"
-      "  double f64v[5] = {0.0, -0.0, (double)FLT_MAX, INFINITY, NAN};"
-      "  PqView vf64 = {{(const uint8_t *)f64v, sizeof(f64v)}, {NULL, 0}, {NULL, 0}, 8, 0, 5, false};"
-      "  assert(pq_emit_dense(PQ_F64, vf64, &dp, 0, 5, fo, 1));"
-      "  assert(fo[2] == FLT_MAX && isinf(fo[3]) && isnan(fo[4]));"
-      "  double ovf = (double)FLT_MAX * 2.0;"
-      "  PqView vovf = {{(const uint8_t *)&ovf, 8}, {NULL, 0}, {NULL, 0}, 8, 0, 1, false};"
-      "  assert(!pq_emit_dense(PQ_F64, vovf, &dp, 0, 1, fo, 1));"
-      "  PqProject pp = {.mode = PP_PREP, .cfg = {0.0, -10.0, 10.0, 1.0, 2.0, false, true}};"
-      "  assert(pq_emit_dense(PQ_I32, vi32, &pp, 1, 2, fo, 1) && fabsf(fo[0] - (-5.5f)) < 1e-6f && fabsf(fo[1] - (-0.5f)) < 1e-6f);"
-      "  /* 3. Live pq_dispatch + pq_cleanup_owner under trapping UBSan + Valgrind. */"
-      "  RtState st = {0}; char c1[32] = \"999\";"
-      "  assert(!pq_dispatch(&st, 0, 1, \"NOT_A_PQ_VERB\", c1));"
-      "  st.is_cuda = true; assert(pq_dispatch(&st, 0, 2, \"PARQUET_CLOSE\", c1) && strcmp(g_last_code, \"ERR_UNSUPPORTED\") == 0);"
-      "  st.is_cuda = false; assert(pq_dispatch(&st, 0, 3, \"PARQUET_CLOSE\", c1) && strcmp(g_last_code, \"ERR_STALE_HANDLE\") == 0);"
-      "  /* 4. M2-P1/P2/P3/P5 live rt_parquet_ops.h checks under UBSan + Valgrind! */"
-      "  /* M2-P5: live pq_error on the metadata limit (12) -> ERR_UNSUPPORTED + 64 MiB. */"
-      "  pq_error(0, 9, (PqStatus)12, false, true);"
-      "  assert(strcmp(g_last_code, \"ERR_UNSUPPORTED\") == 0 && strstr(g_last_msg, \"64 MiB\") != NULL);"
-      "  /* M2-P2: PQ_FILL overlapping memmove shift (skip=1000, keep=3096). */"
-      "  { char tpath[128]; snprintf(tpath, sizeof(tpath), \"/tmp/w7a_pb_%ld.bin\", (long)getpid());"
-      "    uint8_t *ref = (uint8_t *)malloc(16384); assert(ref);"
-      "    for (size_t i = 0; i < 16384; ++i) ref[i] = (uint8_t)((i * 37u + 13u) & 255u);"
-      "    int fd = open(tpath, O_CREAT | O_TRUNC | O_RDWR, 0600); assert(fd >= 0);"
-      "    assert(write(fd, ref, 16384) == 16384);"
-      "    PqReader pr = {.fd = fd, .file_size = 16384, .cached = SIZE_MAX};"
-      "    PqWork w = {.buf = 1, .n = 4096};"
-      "    assert(pq_step(&pr, &w, PQ_FILL) == PQ_OK && pr.buf[1].n == 4096 && memcmp(pr.buf[1].p, ref, 4096) == 0);"
-      "    w.skip = 1000; w.keep = 3096; w.at = 4096; w.n = 1000;"
-      "    assert(pq_step(&pr, &w, PQ_FILL) == PQ_OK && pr.buf[1].n == 4096 && memcmp(pr.buf[1].p, ref + 1000, 4096) == 0);"
-      "    w.skip = w.keep = 0; w.at = 16000; w.n = 384;"
-      "    assert(pq_step(&pr, &w, PQ_FILL) == PQ_OK && pr.buf[1].n == 384 && memcmp(pr.buf[1].p, ref + 16000, 384) == 0);"
-      "    w.n = 385; assert(pq_step(&pr, &w, PQ_FILL) == PQ_INVALID);"
-      "    pq_destroy(&pr); unlink(tpath); free(ref); }"
-      "  /* M2-P1 (C header): corrupt Arrow block bodyLength -> pq_open_ref returns PQ_INVALID! */"
-      "  { RtPathRef ok_ref; snprintf(ok_ref.path, sizeof(ok_ref.path), \"tests/data/arrow/ints.arrow\");"
-      "    PqReader ar = {.fd = -1, .cached = SIZE_MAX};"
-      "    assert(pq_open_ref(&ar, true, &ok_ref) == PQ_OK);"
-      "    static uint64_t sw[800]; /* PqaSchemaIO: blocks_off is word 2, blocks_len word 3 */"
-      "    assert(pqa_as_arrow_parse_footer(ar.buf[0].p, (int64_t)ar.buf[0].n, (uint8_t *)sw, sizeof(sw)) == 0 && sw[3] >= 24);"
-      "    size_t fsz = ar.file_size, bl_off = ar.data_end + (size_t)sw[2] + 16u;"
-      "    uint8_t *cp = (uint8_t *)malloc(fsz); assert(cp);"
-      "    assert(pread(ar.fd, cp, fsz, 0) == (ssize_t)fsz);"
-      "    pq_destroy(&ar);"
-      "    uint64_t bad_bl = fp_le64(cp + bl_off) + 8u; memcpy(cp + bl_off, &bad_bl, 8);"
-      "    RtPathRef bad_ref; snprintf(bad_ref.path, sizeof(bad_ref.path),"
-      "                                \"/tmp/w7a_bad_arw_%ld.arrow\", (long)getpid());"
-      "    int fd = open(bad_ref.path, O_CREAT | O_TRUNC | O_WRONLY, 0600); assert(fd >= 0);"
-      "    assert(write(fd, cp, fsz) == (ssize_t)fsz); close(fd);"
-      "    PqReader ar2 = {.fd = -1, .cached = SIZE_MAX};"
-      "    assert(pq_open_ref(&ar2, true, &bad_ref) == PQ_INVALID);"
-      "    unlink(bad_ref.path); free(cp); }"
-      "  pq_cleanup_owner(NULL); pq_cleanup(); puts(\"W7A_HDR_PROBE_OK\"); return 0;"
-      "}")
-    "\n"))
+;; Signature symbols the driver object names, once each. An imported leaf refers to one and only an Alien-S
+;; module can define it, so the link supplies those of the C library and of the leaves under test.
+(def- leaf-sigs ((o str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find o "xa_leafsig_" i)))
+    (if (fx< k 0) (reverse acc)
+      (let* ((e (c-name-end o k)) (nm (sub o k e)))
+        (leaf-sigs o e (if (null (member nm acc)) (cons nm acc) acc))))))
 
-;; C helpers of the white-box program: dispatch, slots, a guarded malloc, and the empty-bag and two-owner checks.
-(def- w7a-whitebox-fixture-src () -> str
-  (string-join
-    (list
-      "#define main w7a_daemon_main"
-      "#include \"alien_ml_rt.c\""
-      "#undef main"
-      "#include <fenv.h>"
-      "static RtState *S; static char out[512], code[64], msg[256];"
-      "#ifndef W7A_NO_WRAP"
-      "/* Linked with --wrap: the one malloc of guard_n bytes ends at an unmapped page. */"
-      "extern void *__real_malloc(size_t n); extern void __real_free(void *p);"
-      "static size_t guard_n, guard_k, guard_pg; static uint8_t *guard_p, *guard_m; static int guarded;"
-      "void *__wrap_malloc(size_t n) {"
-      "  if (n == 0 || n != guard_n) return __real_malloc(n);"
-      "  const long p = sysconf(_SC_PAGESIZE); if (p <= 0 || (p & (p - 1))) abort(); guard_pg = (size_t)p;"
-      "  guard_k = (n + guard_pg - 1) & ~(guard_pg - 1); guard_m = (uint8_t *)mmap(NULL, guard_k + guard_pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);"
-      "  if (guard_m == MAP_FAILED || mprotect(guard_m + guard_k, guard_pg, PROT_NONE)) abort();"
-      "  ++guarded; return guard_p = guard_m + guard_k - n;"
-      "}"
-      "void __wrap_free(void *p) { if (p && p == guard_p) { munmap(guard_m, guard_k + guard_pg); guard_p = NULL; } else __real_free(p); }"
-      "#endif"
-      "static int run(const char *fmt, ...) {"
-      "  char line[256], *t[16], *sv = NULL; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof(line), fmt, ap); va_end(ap);"
-      "  int n = 2; t[0] = t[1] = line; for (char *w = strtok_r(line, \" \", &sv); w && n < 16; w = strtok_r(NULL, \" \", &sv)) t[n++] = w;"
-      "  code[0] = msg[0] = 0; return rt_dyn_emb_try_dispatch(S, t[2], t, n, out, sizeof(out), code, msg, sizeof(msg));"
-      "}"
-      "#define NEED(c) do { if (!(c)) { printf(\"line %d: %s %s\\n\", __LINE__, code, msg); return 1; } } while (0)"
-      "static uint64_t up(RtDtype dt, int64_t n, void **p) { uint64_t h = 0; int s = rt_alloc_slot_ex(S, dt, n, true, &h, msg, sizeof(msg)); if (s < 0) exit(2); *p = S->slots[s].host_ptr; return h; }"
-      "static int export_hash(uint64_t h, uint64_t *hash) {"
-      "  char *q; if (run(\"DYN_EMB_EXPORT %\" PRIu64, h) != 1) return 0;"
-      "  uint64_t two[2]; two[0] = strtoull(out, &q, 10); two[1] = strtoull(q, NULL, 10); *hash = 1469598103934665603ull;"
-      "  for (int i = 0; i < 2; ++i) { RtSlot *s = rt_lookup_handle(S, two[i]); const uint8_t *b = (const uint8_t *)s->host_ptr; for (size_t k = 0; k < s->nbytes; ++k) *hash = (*hash ^ b[k]) * 1099511628211ull; rt_free_slot_idx(S, (int)(s - S->slots)); }"
-      "  return 1;"
-      "}"
-      "/* Empty bags read as zero in memory that was not: first, between and last, on one thread and with ids resolved first */"
-      "static int empty_bags(uint64_t k) {"
-      "  static float dirty[7 * 2048]; void *p;"
-      "  for (int d = 5; d <= 2048; d += 2043) for (int mode = 0; mode < 2; ++mode) {"
-      "    NEED(run(\"DYN_EMB_CREATE 8 %d f32 lru 0.5 7\", d) == 1); uint64_t h = strtoull(out, NULL, 10), of = up(DT_I64, 8, &p);"
-      "    static const int64_t off[8] = {0, 0, 1, 1, 1, 3, 4, 4}; memcpy(p, off, sizeof(off));"
-      "    memset(dirty, 0x7F, sizeof(dirty)); S->arena_bind_ptr = dirty; S->arena_bind_nbytes = (size_t)(7 * d) * 4; /* the lookup writes its reply here */"
-      "    NEED(run(\"DYN_EMB_LOOKUP %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %d 1\", h, k, of, mode) == 1);"
-      "    RtSlot *r = rt_lookup_handle(S, strtoull(out, NULL, 10)); NEED(r->host_ptr == (void *)dirty);"
-      "    for (int b = 0; b < 7; ++b) { int zero = 1; for (int i = 0; i < d; ++i) zero &= dirty[b * d + i] == 0.0f; NEED(zero == (off[b] == off[b + 1])); }"
-      "    rt_free_slot_idx(S, (int)(r - S->slots)); RtSlot *os = rt_lookup_handle(S, of); rt_free_slot_idx(S, (int)(os - S->slots)); NEED(run(\"DYN_EMB_FREE %\" PRIu64, h) == 1);"
-      "  }"
-      "  return 0;"
-      "}"
-      "/* The count, the byte total, the epoch sweep and a closing context see the tables of one owner and leave the other's alone */"
-      "static int two_owners(void) {"
-      "  const void *was = g_rt_reg_owner; static int own[2]; uint64_t h[2];"
-      "  for (int round = 0; round < 2; ++round) {"
-      "    for (int i = 0; i < 2; ++i) { g_rt_reg_owner = (void *)&own[i]; NEED(run(\"DYN_EMB_CREATE %d 5 f32 lru 0.5 7\", 4 << i) == 1); h[i] = strtoull(out, NULL, 10); }"
-      "    for (int i = 0; i < 2; ++i) { g_rt_reg_owner = (void *)&own[i]; const RtDynEmb *e = rt_dyn_emb_lookup(h[i]); NEED(e && e->total_bytes != e->exact_bytes && rt_dyn_emb_active_count() == 1 && rt_dyn_emb_active_bytes() == e->total_bytes); }"
-      "    g_rt_reg_owner = (void *)&own[0]; if (round) rt_dyn_emb_release_owner(&own[0]); else NEED(rt_dyn_emb_epoch_sweep(S, 1) == 0 && rt_dyn_emb_epoch_sweep(S, 0) == 1);"
-      "    NEED(rt_dyn_emb_lookup(h[0]) == NULL && rt_dyn_emb_active_count() == 0 && rt_dyn_emb_active_bytes() == 0);"
-      "    g_rt_reg_owner = (void *)&own[1]; NEED(rt_dyn_emb_lookup(h[1]) != NULL && rt_dyn_emb_active_count() == 1);"
-      "    rt_dyn_emb_release_owner(&own[1]); NEED(rt_dyn_emb_active_count() == 0);"
-      "  }"
-      "  g_rt_reg_owner = (void *)was; return 0;"
-      "}"
-      "")
-    "\n"))
+;; Linker flags that name one symbol as another, in the spelling each platform's linker takes.
+(def- alias-flag ((darwin bool) (sym str) (entry str)) -> str
+  (if darwin
+    (cat "-Wl,-alias,_" entry ",_" sym)
+    (cat "-Wl,--defsym=" sym "=" entry)))
 
-;; White-box program for rt_dyn_emb.h: the daemon source with its own main, run on damaged registry entries.
-(def- w7a-whitebox-src () -> str
-  (string-join
-    (list
-      (w7a-whitebox-fixture-src)
-      "/* Every operation on table contents refuses an entry with one damaged field, and the restored table is unchanged */"
-      "int main(int argc, char **argv) {"
-      "  const int memcheck = argc > 1 && argv[1][0] == 'm'; /* Valgrind does not keep the exception flags */"
-      "  S = (RtState *)calloc(1, sizeof(*S)); S->handle_seed = 5; void *p; int refused = 0;"
-      "  uint64_t k = up(DT_I64, 6, &p); for (int i = 0; i < 6; ++i) ((int64_t *)p)[i] = 10 + i;"
-      "  uint64_t o4 = up(DT_I64, 2, &p); ((int64_t *)p)[1] = 4; uint64_t o6 = up(DT_I64, 2, &p); ((int64_t *)p)[1] = 6;"
-      "  uint64_t w = up(DT_F32, 64, &p); int live = (int)S->active_handles;"
-      "  for (int lfu = 0; lfu < 2; ++lfu) {"
-      "    NEED(run(\"DYN_EMB_CREATE 8 5 f32 %s 0.5 7\", lfu ? \"lfu\" : \"lru\") == 1); uint64_t h = strtoull(out, NULL, 10), before = 0, after = 0;"
-      "    NEED(run(\"DYN_EMB_LOOKUP %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0 1\", h, k, o4) == 1);"
-      "    RtSlot *r = rt_lookup_handle(S, strtoull(out, NULL, 10)); rt_free_slot_idx(S, (int)(r - S->slots));"
-      "    RtDynEmb *e = rt_dyn_emb_lookup(h); NEED(export_hash(h, &before)); const RtDynEmb was = *e;"
-      "    int64_t *field[] = {&e->max_rows, &e->dim, &e->dtype, &e->ht_cap, (int64_t *)&e->w_bytes, &e->size, &e->evict_policy, (int64_t *)&e->total_bytes, (int64_t *)&e->exact_bytes};"
-      "    for (int f = 0; f < 9; ++f) {"
-      "      const int64_t v = *field[f], bad[] = {v - 1, v + 1, v * 2, v / 2, 0, -1, INT64_MAX, INT64_MIN};"
-      "      for (int i = 0; i < 8; ++i) for (int op = 0; op < 6; ++op) {"
-      "        const int64_t x = bad[i]; if (x == v || (f == 5 && x >= 0 && x <= 8) || (f == 6 && (x == 0 || x == 1))) continue;"
-      "        *field[f] = x; int rc = op < 2 ? run(\"DYN_EMB_LOOKUP %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0 %d\", h, k, o6, op)"
-      "          : op == 2 ? run(\"DYN_EMB_IMPORT %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64, h, k, w)"
-      "          : op == 3 ? run(\"DYN_EMB_BWD_ADAGRAD %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0.1 1e-5 0 0\", h, w, k, o6)"
-      "          : run(op == 4 ? \"DYN_EMB_EXPORT %\" PRIu64 : \"DYN_EMB_STATS %\" PRIu64, h);"
-      "        /* An import first compares its own weights with dim */"
-      "        if (rc != -1 || (strcmp(code, \"ERR_INVALID_ARG\") && !(op == 2 && f == 1 && !strcmp(code, \"ERR_RANGE\")))) { printf(\"field %d = %lld op %d: rc %d %s %s\\n\", f, (long long)x, op, rc, code, msg); return 1; }"
-      "        *field[f] = v; NEED(memcmp(e, &was, sizeof(was)) == 0 && (int)S->active_handles == live); ++refused;"
-      "      }"
-      "    }"
-      "    NEED(export_hash(h, &after) && before == after); NEED(run(\"DYN_EMB_FREE %\" PRIu64, h) == 1);"
-      "  }"
-      "  /* The third of four ids maps to a row that is not live: one thread stepping, all resolved first, and backward */"
-      "  uint64_t o1 = up(DT_I64, 5, &p); for (int i = 0; i < 5; ++i) ((int64_t *)p)[i] = i;"
-      "  uint64_t dg = up(DT_F32, 4 * 2048, &p); live = (int)S->active_handles;"
-      "  for (int d = 5; d <= 2048; d += 2043) for (int lfu = 0; lfu < 2; ++lfu) {"
-      "    NEED(run(\"DYN_EMB_CREATE 8 %d f32 %s 0.5 7\", d, lfu ? \"lfu\" : \"lru\") == 1); uint64_t h = strtoull(out, NULL, 10);"
-      "    NEED(run(\"DYN_EMB_LOOKUP %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0 1\", h, k, o4) == 1);"
-      "    RtSlot *r = rt_lookup_handle(S, strtoull(out, NULL, 10)); rt_free_slot_idx(S, (int)(r - S->slots));"
-      "    RtDynEmb *e = rt_dyn_emb_lookup(h); int32_t *hs = (int32_t *)(void *)e->ht_slots; int64_t at = 0; while (hs[at] != 2) ++at;"
-      "    for (int op = 0; op < 4; ++op) {"
-      "      const uint64_t tick = e->clock_tick, hits = e->hits;"
-      "      hs[at] = 4 + op; int rc = op < 2 ? run(\"DYN_EMB_LOOKUP %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0 %d\", h, k, o1, op)"
-      "        : op == 2 ? run(\"DYN_EMB_BWD_ADAGRAD %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0.1 1e-5 0 0\", h, dg, k, o1) : run(\"DYN_EMB_IMPORT %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64, h, k, dg);"
-      "      hs[at] = 2; if (d == 2048 && op == 3) continue; /* 6 rows of this dim do not fit dg */"
-      "      /* The two ids before it count as used, and the fourth does not. The third is found, so it counts as a hit. */"
-      "      NEED(e->clock_tick - tick == (op == 2 ? 0u : 2u) && e->hits - hits == (op < 2 ? 3u : 0u));"
-      "      if (rc != -1 || strcmp(code, \"ERR_INVALID_ARG\") || (int)S->active_handles != live) { printf(\"dead row, dim %d op %d: rc %d %s %s\\n\", d, op, rc, code, msg); return 1; } ++refused;"
-      "    }"
-      "    NEED(run(\"DYN_EMB_FREE %\" PRIu64, h) == 1);"
-      "  }"
-      "  NEED(empty_bags(k) == 0); NEED(two_owners() == 0);"
-      "  /* A new row of any dim starts like one of dim 16, and nothing past its end is written */"
-      "  for (int bf = 0; bf < 2; ++bf) {"
-      "    uint8_t want[64]; size_t es = bf ? 2 : 4;"
-      "    for (int d = 16; d >= 1; --d) {"
-      "      NEED(run(\"DYN_EMB_CREATE 2 %d %s lfu 0.7 9\", d, bf ? \"bf16\" : \"f32\") == 1); uint64_t h = strtoull(out, NULL, 10), one = up(DT_I64, 2, &p); ((int64_t *)p)[1] = 1;"
-      "      NEED(run(\"DYN_EMB_LOOKUP %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0 1\", h, k, one) == 1); RtSlot *r = rt_lookup_handle(S, strtoull(out, NULL, 10)); rt_free_slot_idx(S, (int)(r - S->slots));"
-      "      const uint8_t *row = rt_dyn_emb_lookup(h)->weights; if (d == 16) memcpy(want, row, 16 * es);"
-      "      for (int i = 0; i < d; ++i) { uint32_t v = 0; memcpy(&v, row + i * es, es); NEED(v != 0); }"
-      "      NEED(memcmp(row, want, d * es) == 0); for (size_t i = d * es; i < 2 * d * es; ++i) NEED(row[i] == 0);"
-      "      r = rt_lookup_handle(S, one); rt_free_slot_idx(S, (int)(r - S->slots)); NEED(run(\"DYN_EMB_FREE %\" PRIu64, h) == 1);"
-      "    }"
-      "  }"
-      "  /* Rows with NaN of different payload and sign: a pooled element is NaN exactly where a row of the bag is, else exact */"
-      "  for (int bf = 0; bf < 2; ++bf) for (int d = 1; d <= 40; ++d) for (int nb = 1; nb <= 600; nb += 599) for (int mode = 0; mode < 2; ++mode) {"
-      "    NEED(run(\"DYN_EMB_CREATE 3 %d %s lru 0 7\", d, bf ? \"bf16\" : \"f32\") == 1); uint64_t h = strtoull(out, NULL, 10), k3 = up(DT_I64, 3, &p); for (int i = 0; i < 3; ++i) ((int64_t *)p)[i] = i;"
-      "    uint64_t rows = up(bf ? DT_BF16 : DT_F32, 3 * d, &p); float sum[40] = {0}; int nan_at[40] = {0};"
-      "    for (int i = 0; i < 3 * d; ++i) {"
-      "      int r = i / d, e = i % d, bad = (7 * e + 3 * r) % 5 == 0; float v = (float)(r + 1) + 0.5f * (float)e; uint32_t u;"
-      "      memcpy(&u, &v, 4); if (bad) u = (r % 2 ? 0xFFC10000u : 0x7FC20000u) + ((uint32_t)r << 17); else sum[e] += v;"
-      "      nan_at[e] |= bad; if (bf) ((uint16_t *)p)[i] = (uint16_t)(u >> 16); else memcpy((uint32_t *)p + i, &u, 4);"
-      "    }"
-      "    NEED(run(\"DYN_EMB_IMPORT %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64, h, k3, rows) == 1);"
-      "    uint64_t ids = up(DT_I64, 3 * nb, &p); for (int i = 0; i < 3 * nb; ++i) ((int64_t *)p)[i] = i % 3;"
-      "    uint64_t of = up(DT_I64, nb + 1, &p); for (int i = 0; i <= nb; ++i) ((int64_t *)p)[i] = 3 * i;"
-      "    NEED(run(\"DYN_EMB_LOOKUP %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %d 0\", h, ids, of, mode) == 1); uint64_t res = strtoull(out, NULL, 10);"
-      "    const float *got = (const float *)rt_lookup_handle(S, res)->host_ptr;"
-      "    for (int i = 0; i < nb * d; ++i) { float g = got[i]; NEED(nan_at[i % d] ? g != g : g == (mode ? sum[i % d] * (1.0f / 3.0f) : sum[i % d])); }"
-      "    uint64_t all[5] = {k3, rows, ids, of, res}; for (int i = 0; i < 5; ++i) rt_free_slot_idx(S, (int)(rt_lookup_handle(S, all[i]) - S->slots));"
-      "    NEED(run(\"DYN_EMB_FREE %\" PRIu64, h) == 1);"
-      "  }"
-      "  /* Backward on bf16 rows wider than the row buffer on the stack: weights 1 and gradients 1 give 1 - lr */"
-      "  for (int d = 255; d <= 300; d += d < 257 ? 1 : 43) {"
-      "    NEED(run(\"DYN_EMB_CREATE 2 %d bf16 lru 0 7\", d) == 1); uint64_t h = strtoull(out, NULL, 10), k2 = up(DT_I64, 2, &p); ((int64_t *)p)[1] = 1;"
-      "    uint64_t one = up(DT_BF16, 2 * d, &p); for (int i = 0; i < 2 * d; ++i) ((uint16_t *)p)[i] = 0x3F80; uint64_t g = up(DT_F32, 2 * d, &p); for (int i = 0; i < 2 * d; ++i) ((float *)p)[i] = 1.0f;"
-      "    uint64_t o2 = up(DT_I64, 3, &p); ((int64_t *)p)[1] = 1; ((int64_t *)p)[2] = 2;"
-      "    NEED(run(\"DYN_EMB_IMPORT %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64, h, k2, one) == 1 && run(\"DYN_EMB_BWD_ADAGRAD %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0.5 1e-12 0 0\", h, g, k2, o2) == 1 && !strcmp(out, \"2\"));"
-      "    const uint16_t *got = (const uint16_t *)(const void *)rt_dyn_emb_lookup(h)->weights; for (int i = 0; i < 2 * d; ++i) NEED(got[i] == 0x3F00);"
-      "    /* No id is present: nothing to update. This build is not optimized, so 1 / d raises FE_INEXACT unless d is a power of two */"
-      "    const int want_fe = d & (d - 1) ? FE_INEXACT : 0;"
-      "    ((int64_t *)rt_lookup_handle(S, k2)->host_ptr)[0] = 77; ((int64_t *)rt_lookup_handle(S, k2)->host_ptr)[1] = 78; feclearexcept(FE_ALL_EXCEPT);"
-      "    NEED(run(\"DYN_EMB_BWD_ADAGRAD %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0.5 1 0 0\", h, g, k2, o2) == 1 && !strcmp(out, \"0\") && (memcheck || fetestexcept(FE_ALL_EXCEPT) == want_fe));"
-      "    uint64_t all[4] = {k2, one, g, o2}; for (int i = 0; i < 4; ++i) rt_free_slot_idx(S, (int)(rt_lookup_handle(S, all[i]) - S->slots)); NEED(run(\"DYN_EMB_FREE %\" PRIu64, h) == 1);"
-      "  }"
-      "  /* Offsets past the ids, and an EXPORT that gets its keys but no slot for its weights */"
-      "  { NEED(run(\"DYN_EMB_CREATE 8 5 f32 lru 0.5 7\") == 1); uint64_t h = strtoull(out, NULL, 10), of = up(DT_I64, 3, &p), g = up(DT_F32, 10, &p); live = (int)S->active_handles;"
-      "    int64_t *off = (int64_t *)rt_lookup_handle(S, of)->host_ptr;"
-      "    for (int i = 0; i < 3; ++i) for (int op = 0; op < 2; ++op) {"
-      "      off[0] = 0; off[1] = i == 0 ? 7 : 3; off[2] = i == 1 ? 7 : i == 2 ? INT64_MAX : 7;"
-      "      int rc = op ? run(\"DYN_EMB_BWD_ADAGRAD %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0.5 1 0 0\", h, g, k, of) : run(\"DYN_EMB_LOOKUP %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0 1\", h, k, of);"
-      "      NEED(rc == -1 && !strcmp(code, \"ERR_RANGE\") && (int)S->active_handles == live);"
-      "    }"
-      "    NEED(run(\"DYN_EMB_LOOKUP %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0 1\", h, k, o4) == 1); RtSlot *r = rt_lookup_handle(S, strtoull(out, NULL, 10)); rt_free_slot_idx(S, (int)(r - S->slots));"
-      "    const int head = S->free_slot_head, last = S->last_new_slot; S->free_slot_head = 0; S->last_new_slot = RT_MAX_SLOTS - 2;"
-      "    NEED(run(\"DYN_EMB_EXPORT %\" PRIu64, h) == -1 && !strcmp(code, \"ERR_OOM\") && (int)S->active_handles == live);"
-      "    S->free_slot_head = head; S->last_new_slot = last; NEED(run(\"DYN_EMB_EXPORT %\" PRIu64, h) == 1); NEED(run(\"DYN_EMB_FREE %\" PRIu64, h) == 1); }"
-      "#ifndef W7A_NO_WRAP"
-      "  /* Resolved rows end at an unmapped page, and the first offset is far past their number: the prefetch must count from it */"
-      "  { const int n = 4099, d = 1100; NEED(run(\"DYN_EMB_CREATE 64 %d f32 lru 0.5 7\", d) == 1); uint64_t h = strtoull(out, NULL, 10), ids = up(DT_I64, 3 * n, &p); for (int i = 0; i < 3 * n; ++i) ((int64_t *)p)[i] = i % 64;"
-      "    uint64_t of = up(DT_I64, 5, &p); for (int i = 0; i < 5; ++i) ((int64_t *)p)[i] = 2 * n + (int64_t)n * i / 4;"
-      "    guard_n = (size_t)n * 4; NEED(run(\"DYN_EMB_LOOKUP %\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" 0 0\", h, ids, of) == 1 && guarded == 1 && guard_p == NULL); guard_n = 0; NEED(run(\"DYN_EMB_FREE %\" PRIu64, h) == 1); }"
-      "#endif"
-      "  printf(\"W7A_WHITEBOX_OK %d\\n\", refused); return 0;"
-      "}")
-    "\n"))
+;; Flags for the entry point and every signature symbol. A leaf cannot be called main, so the link names it.
+(def- driver-flags ((darwin bool) (entry str) (sigs (list str))) -> (list str)
+  (if (null sigs) (list (alias-flag darwin "main" entry))
+    (cons (alias-flag darwin (car sigs) entry) (driver-flags darwin entry (cdr sigs)))))
 
-;; Builds the white-box program against the runtime and its leaves, and runs it.
-(def- verify-header-whitebox! ((cc (list str)) (tmp str) (odir str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join tmp "w7a_whitebox.c"))
-         (exe (sh/path-join tmp "w7a_whitebox"))
-         (_w (write-file src (w7a-whitebox-src)))
-         (ar (sh/path-join tmp "w7a_leaves.a"))
-         ;; The leaves of the built daemon, with this run's DynEmb leaves in front of its own.
-         (ra (sh/exec-cmd (list "sh" "-c" (cat "ar rcs " ar " ext/ml/build/*_leaves*.o ext/ml/build/rt_hstu_ops.o")) ""))
-         (rc (if (fx= (at ra 0) 0)
-               (sh/exec-cmd (append (append cc (list "-std=c11" "-O0" "-w" "-I" (sh/abs-path "ext/ml"))) (rb/cpu-leaf-defs)
-                                    (list src (sh/path-join odir "rt_dyn_emb_leaves.o") ar "-o" exe "-pthread" "-ldl" "-lm")
-                                    (if (darwin-p) (list "-DW7A_NO_WRAP") (list "-Wl,--wrap=malloc,--wrap=free"))) "")
-               ra))
-         (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list exe) "") rc))
-         (vg (sh/which "valgrind"))
-         (rv (cond
-               ((not (fx= (at rr 0) 0)) rr)
-               ((stringp vg) (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
-                                            (list "-q" "--error-exitcode=99" "--track-origins=yes" exe "memcheck")) ""))
-               (t rr))))
-    (if (and (chk! (cat "white-box build failed: " (at rc 2)) (fx= (at rc 0) 0))
-             (chk! (cat "white-box run failed: " (at rr 1) (at rr 2))
-                   (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7A_WHITEBOX_OK")))
-             (chk! (cat "white-box Memcheck run failed: " (at rv 1) (at rv 2))
-                   (and (fx= (at rv 0) 0) (s/contains (at rv 1) "W7A_WHITEBOX_OK"))))
-      (progn
-        (print (cat "[PASS] rt_dyn_emb.h white-box, damaged entries refused: " (s/trim (at rr 1))))
-        (print (if (stringp vg) "[PASS] rt_dyn_emb.h white-box under Memcheck"
-                 "[SKIP] rt_dyn_emb.h white-box under Memcheck: valgrind not found"))
-        t)
-      nil)))
+;; Compile driver parts at one optimization level and link them with objs and extra flags. A driver that
+;; wraps realloc gets its real-symbol reference renamed in the object, because the dialect rejects a leading
+;; underscore and the linker only rewrites direct references. The driver needs
+;; no --verify-ir claim it cannot keep: the verifier rejects ordinary driver code that keeps a literal's
+;; address in a callee-saved register across an allocation call, which the mock CUDA driver also hits, while
+;; this suite verifies every leaf object under test with alien-ir-verify --strict-unpriv.
+(def- build-driver! ((tmp str) (al str) (cc str) (stem str) (parts (list str)) (extra-src str)
+                     (entry str) (opt str) (objs (list str)) (flags (list str))) -> str (!io !fs !fs-ro !exec)
+  (let* ((text (cat (driver-text parts) extra-src))
+         (src (sh/path-join tmp (cat stem ".als")))
+         (obj (sh/path-join tmp (cat stem ".o")))
+         (exe (sh/path-join tmp stem))
+         (_w (write-file src text))
+         (cr (sh/exec-cmd (list al "--alien-s" "--file" src opt "--allow-fp-simd" "--allow-static-mut" "--allow-tls"
+                                "--allow-extern-leaf" (string-join (extern-allow text 0 nil) ",")
+                                "--out-obj" obj) ""))
+         (_ck (dchk! (cat "driver " stem " compile failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
+         (_rn (if (fx< (string-find text "w7a_real_" 0) 0) t
+                (let ((rr (sh/exec-cmd (list (str (or (sh/which "objcopy") (sh/which "llvm-objcopy"))) "--redefine-sym=w7a_real_malloc=__real_malloc" "--redefine-sym=w7a_real_free=__real_free" obj) "")))
+                  (dchk! (cat "driver " stem " objcopy failed: " (at rr 2)) (fx= (at rr 0) 0)))))
+         (lr (sh/exec-cmd (append (list cc obj) objs flags
+                                  (driver-flags (darwin-p) entry (leaf-sigs (read-file obj) 0 nil))
+                                  (append (list "-o" exe) (if (darwin-p) nil (list "-Wl,--export-dynamic")) (list "-pthread" "-ldl" "-lm"))) "")))
+    (dchk! (cat "driver " stem " link failed: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0))
+    exe))
 
-;; Compiles and executes the C11 differential oracle with GCC, trapping UBSan, and Valgrind Memcheck.
-(def- verify-c-oracle! ((cc (list str)) (tmp str) (odir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((csrc (sh/path-join tmp "w7a_oracle.c"))
-         (exe (sh/path-join tmp "w7a_oracle"))
+;; Run one driver and require its marker.
+(def- run-driver! ((exe str) (marker str) (what str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list exe) "")))
+    (dchk! (cat what " failed: " (at r 1) (at r 2))
+          (and (fx= (at r 0) 0) (s/contains (at r 1) marker)))))
+
+;; The production legs drives production structures by byte offset, and it takes every offset, size and enum value from
+;; the DWARF of the production object the gate just compiled. A layout change therefore moves the driver with
+;; it, and a field that disappears fails the gate instead of leaving a stale number behind.
+
+;; Decimal integer that follows marker at or after from, or -1 when the marker is absent.
+(def- dwarf-int ((dump str) (marker str) (from i64)) -> i64
+  (let ((k (string-find dump marker from)))
+    (if (fx< k 0) -1 (dwarf-int-at dump (fx+ k (len marker)) 0 0))))
+
+;; Integer at i, skipping the punctuation and spaces readelf puts before it. Readelf prints a large size or
+;; offset in hex and a small one in decimal, so both spellings count.
+(def- dwarf-int-at ((dump str) (i i64) (acc i64) (seen i64)) -> i64
+  (let ((c (at dump i)))
+    (cond
+      ((and (fx= seen 0) (fx= c 48) (fx= (at dump (fx+ i 1)) 120)) (dwarf-hex dump (fx+ i 2) 0))
+      ((and (fx>= c 48) (fx<= c 57))
+       (dwarf-int-at dump (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) 1))
+      ((fx= seen 1) acc)
+      ((fx= c 45) (fx- 0 (dwarf-int-at dump (fx+ i 1) 0 0)))
+      (t (dwarf-int-at dump (fx+ i 1) acc seen)))))
+
+;; Hex integer at i.
+(def- dwarf-hex ((dump str) (i i64) (acc i64)) -> i64
+  (let ((c (at dump i)))
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (dwarf-hex dump (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48))))
+      ((and (fx>= c 97) (fx<= c 102)) (dwarf-hex dump (fx+ i 1) (fx+ (fx* acc 16) (fx- c 87))))
+      ((and (fx>= c 65) (fx<= c 70)) (dwarf-hex dump (fx+ i 1) (fx+ (fx* acc 16) (fx- c 55))))
+      (t acc))))
+
+;; Where the structure behind a type name starts in the dump. A named structure carries its size next to its
+;; name, while a typedef points at an anonymous structure elsewhere.
+(def- dwarf-struct ((dump str) (name str)) -> i64
+  (let* ((k (string-find dump (cat ": " name "\n") 0))
+         (_k (if (fx< k 0) (error (cat "The production legs: DWARF has no type " name)) k))
+         (sz (string-find dump "DW_AT_byte_size" k))
+         (ty (string-find dump "DW_AT_type" k)))
+    (if (and (fx>= sz 0) (fx< sz ty)) k
+      (let* ((a (string-find dump "<0x" ty))
+             (b (string-find dump ">" a))
+             (die (string-find dump (cat "<" (sub dump (fx+ a 3) b) ">:") 0)))
+        (if (fx< die 0) (error (cat "The production legs: DWARF structure for " name " not found")) die)))))
+
+;; End of a structure block: its sibling DIE when DWARF names one, else the next top-level DIE.
+(def- dwarf-end ((dump str) (blk i64)) -> i64
+  (let* ((nxt (string-find dump "\n <1><" (fx+ (string-find dump "DW_AT_byte_size" blk) 1)))
+         (sb (string-find dump "DW_AT_sibling" blk)))
+    (if (or (fx< sb 0) (and (fx>= nxt 0) (fx> sb nxt))) (if (fx< nxt 0) (len dump) nxt)
+      (let* ((a (string-find dump "<0x" sb))
+             (b (string-find dump ">" a))
+             (e (string-find dump (cat "<" (sub dump (fx+ a 3) b) ">:") blk)))
+        (if (fx< e 0) (len dump) e)))))
+
+;; Size of a structure, or the offset of one member when field names one. The member search stops at the
+;; end of this structure, so a same-named member of a later structure fails closed instead of answering.
+(def- dwarf-field ((dump str) (name str) (field str)) -> i64
+  (let ((blk (dwarf-struct dump name)))
+    (if (equal field "") (dwarf-int dump "DW_AT_byte_size" blk)
+      (let ((k (string-find dump (cat ": " field "\n") blk)))
+        (if (or (fx< k 0) (fx>= k (dwarf-end dump blk)))
+          (error (cat "The production legs: DWARF has no member " name "." field))
+          (dwarf-int dump "DW_AT_data_member_location" k))))))
+
+;; Value of one enumerator.
+(def- dwarf-enum ((dump str) (name str)) -> i64
+  (let ((k (string-find dump (cat ": " name "\n") 0)))
+    (if (fx< k 0) (error (cat "The production legs: DWARF has no enumerator " name))
+      (dwarf-int dump "DW_AT_const_value" k))))
+
+;; Alien-S definitions for the named layout words, each read from the dump.
+(def- layout-defs ((dump str) (rows (list (list str))) (acc str)) -> str
+  (if (null rows) acc
+    (let* ((r (car rows))
+           (v (if (equal (nth 1 r) "enum")
+                (dwarf-enum dump (nth 2 r))
+                (dwarf-field dump (nth 1 r) (nth 2 r)))))
+      (if (fx< v 0) (error (cat "The production legs: bad DWARF value for " (nth 0 r)))
+        (layout-defs dump (cdr rows)
+                     (cat acc "(def- " (nth 0 r) " () -> i64 (return " (str v) "))\n"))))))
+
+
+;; Every production layout word the probe and white-box drivers use, from this build's DWARF.
+(def- prod-layout ((dump str)) -> str
+  (cat ";;; Generated by the suite from the DWARF of the production object it just compiled.\n"
+       (layout-defs dump
+         (list (list "sz_state" "RtState" "") (list "st_is_cuda" "RtState" "is_cuda")
+               (list "st_slots" "RtState" "slots") (list "st_active" "RtState" "active_handles")
+               (list "st_handle_seed" "RtState" "handle_seed")
+               (list "st_free_head" "RtState" "free_slot_head")
+               (list "st_last_slot" "RtState" "last_new_slot")
+               (list "st_arena_ptr" "RtState" "arena_bind_ptr")
+               (list "st_arena_n" "RtState" "arena_bind_nbytes")
+               (list "st_dir_fd" "RtState" "dir_fd")
+               (list "sz_slot" "RtSlot" "") (list "sl_host" "RtSlot" "host_ptr")
+               (list "sl_nbytes" "RtSlot" "nbytes")
+               (list "sz_dyn" "RtDynEmb" "") (list "dy_in_use" "RtDynEmb" "in_use")
+               (list "dy_gen" "RtDynEmb" "gen") (list "dy_owner" "RtDynEmb" "owner")
+               (list "dy_total" "RtDynEmb" "total_bytes") (list "dy_max_rows" "RtDynEmb" "max_rows")
+               (list "dy_dim" "RtDynEmb" "dim") (list "dy_dtype" "RtDynEmb" "dtype")
+               (list "dy_policy" "RtDynEmb" "evict_policy") (list "dy_w_bytes" "RtDynEmb" "w_bytes")
+               (list "dy_ht_cap" "RtDynEmb" "ht_cap") (list "dy_size" "RtDynEmb" "size")
+               (list "dy_tick" "RtDynEmb" "clock_tick") (list "dy_hits" "RtDynEmb" "hits")
+               (list "dy_weights" "RtDynEmb" "weights") (list "dy_ht_slots" "RtDynEmb" "ht_slots")
+               (list "dy_exact" "RtDynEmb" "exact_bytes")
+               (list "sz_reader" "PqReader" "") (list "rd_fd" "PqReader" "fd")
+               (list "rd_file_size" "PqReader" "file_size") (list "rd_cached" "PqReader" "cached")
+               (list "rd_buf" "PqReader" "buf") (list "rd_data_end" "PqReader" "data_end")
+               (list "sz_pqbuf" "PqBuf" "") (list "sz_work" "PqWork" "")
+               (list "wk_buf" "PqWork" "buf") (list "wk_n" "PqWork" "n")
+               (list "wk_skip" "PqWork" "skip") (list "wk_keep" "PqWork" "keep")
+               (list "wk_at" "PqWork" "at") (list "sz_pathref" "RtPathRef" "")
+               (list "pj_mode" "PqProject" "mode") (list "pj_buckets" "PqProject" "buckets")
+               (list "pq_i32" "enum" "PQ_I32") (list "pq_i64" "enum" "PQ_I64")
+               (list "pq_f64" "enum" "PQ_F64") (list "pp_dense" "enum" "PP_DENSE")
+               (list "pp_prep" "enum" "PP_PREP") (list "pq_ok" "enum" "PQ_OK")
+               (list "pq_invalid" "enum" "PQ_INVALID") (list "pq_fill" "enum" "PQ_FILL"))
+         "")
+       "(def- max_slots () -> i64 (return 32768))\n"))
+
+;; Symbols the drivers call, as production name and the name the dialect accepts.
+(def- prod-symbols () -> (list (list str))
+  (list (list "rt_dyn_emb_try_dispatch" "w7a_dyn_dispatch") (list "rt_alloc_slot_ex" "w7a_alloc_slot")
+        (list "rt_lookup_handle" "w7a_lookup_handle") (list "rt_free_slot_idx" "w7a_free_slot")
+        (list "rt_dyn_emb_active_count" "w7a_dyn_count") (list "rt_dyn_emb_active_bytes" "w7a_dyn_bytes")
+        (list "rt_dyn_emb_epoch_sweep" "w7a_dyn_sweep") (list "rt_dyn_emb_release_owner" "w7a_dyn_release")
+        (list "g_dyn_emb" "w7a_dyn_registry") (list "g_rt_reg_owner" "w7a_owner")
+        (list "pq_dispatch" "w7a_pq_dispatch") (list "pq_error" "w7a_pq_error")
+        (list "pq_step" "w7a_pq_step") (list "pq_open_ref" "w7a_pq_open_ref")
+        (list "pq_destroy" "w7a_pq_destroy") (list "pq_cleanup" "w7a_pq_cleanup")
+        (list "pq_cleanup_owner" "w7a_pq_cleanup_owner") (list "pq_emit_dense" "w7a_pq_emit_dense")
+        (list "rt_pg_resolve" "w7a_pg_resolve") (list "rt_pg_release" "w7a_pg_release")
+        (list "main" "w7a_daemon_main")))
+
+;; Objcopy flags that expose and rename those symbols.
+(def- prod-flags ((rows (list (list str))) (acc (list str))) -> (list str)
+  (if (null rows) acc
+    (prod-flags (cdr rows)
+      (append acc (list (cat "--redefine-sym=" (nth 0 (car rows)) "=" (nth 1 (car rows)))
+                        (cat "--globalize-symbol=" (nth 1 (car rows))))))))
+
+;; Compile the production runtime as it ships, expose what the drivers need, and return its object and
+;; layout. Clang at any level may specialize a static to its callers, so these legs stay at the -O0 the
+;; white-box leg always used, where every static keeps its real interface.
+(def- build-prod! ((cc (list str)) (tmp str) (stem str) (extra (list str))) -> (list str) (!io !fs !fs-ro !exec)
+  (let* ((obj (sh/path-join tmp (cat stem ".o")))
+         (dump-f (sh/path-join tmp (cat stem ".dwarf")))
+         (oc (or (sh/which "objcopy") (sh/which "llvm-objcopy")))
+         (re (sh/which "readelf"))
+         (cr (sh/exec-cmd (append (append cc extra
+                                    (list "-std=c11" "-O0" "-g" "-w" "-I." "-I" (sh/abs-path "ext/ml")))
+                                  (rb/cpu-leaf-defs)
+                                  (list "-c" "ext/ml/alien_ml_rt.c" "-o" obj)) ""))
+         (_c (dchk! (cat "production build failed: " (at cr 2)) (fx= (at cr 0) 0)))
+         (gr (sh/exec-cmd (append (list (str oc)) (prod-flags (prod-symbols) nil) (list obj)) ""))
+         (_g (dchk! (cat "production objcopy failed: " (at gr 2)) (fx= (at gr 0) 0)))
+         (dr (sh/exec-cmd (list "/bin/sh" "-c" "\"$1\" --debug-dump=info \"$2\" > \"$3\" 2>/dev/null"
+                                "--" (str re) obj dump-f) ""))
+         (_d (dchk! (cat "production readelf failed: " (at dr 2)) (fx= (at dr 0) 0))))
+    (list obj (prod-layout (read-file dump-f)))))
+
+;; The production leaves, built by the same helper the daemon uses. The old leg globbed a build directory
+;; that a fresh worktree doesn't have, so it couldn't run there at all.
+(def- leaf-objs () -> (list str) (!fs !fs-ro !exec)
+  (rb/cpu-leaf-objs "."))
+
+
+;; Run one driver under Memcheck when Valgrind is there, keeping its argument.
+(def- memcheck! ((exe str) (arg str) (marker str) (what str) (leaks bool)) -> bool (!io !fs !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (if (not (stringp vg))
+      (progn (print (cat "[SKIP] " what " under Memcheck: valgrind not found")) t)
+      (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) (sh/dirname exe)
+                               (append (append (list "-q" "--error-exitcode=99" "--track-origins=yes")
+                                               (if leaks (list "--leak-check=full") nil) (list exe))
+                                       (if (equal arg "") nil (list arg)))) "")))
+        (chk! (cat what " Memcheck failed: " (at vr 1) (at vr 2))
+              (and (fx= (at vr 0) 0) (s/contains (at vr 1) marker)))))))
+
+;; Tools the production legs need.
+(def- prod-tools-p () -> bool (!fs-ro !exec)
+  (and (stringp (or (sh/which "objcopy") (sh/which "llvm-objcopy"))) (stringp (sh/which "readelf"))))
+
+;; The direct leaf driver and the live header probe. No C file is instrumented in the leaf leg, so it claims
+;; no sanitizer pass; the trapping UBSan build it replaces covered only its own C driver, because the leaves
+;; were plain Alien objects either way. The probe is different: its production object really does carry the
+;; sanitizer, so that pass is a real one.
+(def- verify-oracle! ((cc (list str)) (tmp str) (odir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((al (if (sh/file-p "build/alien") "build/alien" (str (sh/which "alien"))))
          (objs (list (sh/path-join odir "rt_dyn_emb_leaves.o")
                      (sh/path-join odir "rt_parquet_wire_leaves.o")
                      (sh/path-join odir "rt_parquet_arrow_leaves.o")))
-         (_w (write-file csrc (cat (w7a-oracle-part1) "\n" (w7a-oracle-part2) "\n"
-                                   (w7a-engine-model) "\n" (w7a-engine-oracle) "\n"
-                                   (w7a-oracle-part3) "\n" (window-cabi) "\n" (w7a-oracle-part4) "\n")))
-         (rc (sh/exec-cmd (append (append cc (list "-std=c11" "-O2" "-g" "-fstack-protector-all" "-Wall" "-Wextra" "-Werror" csrc))
-                                  objs (list "-o" exe "-lm")) ""))
-         (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list exe) "") rc)))
-    (if (not (and (chk! (cat "GCC oracle build failed: " (at rc 2)) (fx= (at rc 0) 0))
-                  (chk! (cat "GCC oracle run failed: " (at rr 1) (at rr 2))
-                        (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7A_ORACLE_OK")))))
-      nil
+         (parts (list "common" "leaves" "engine" "corpora"))
+         (exe (build-driver! tmp al (car cc) "w7a_oracle" parts "\n" "oracle_entry" "-O1" objs nil))
+         (ok (run-driver! exe "W7A_ORACLE_OK" "leaf driver")))
+    (if (not ok) nil
       (progn
-        (print "[PASS] Wave 7A C differential oracle (table engine vs naive model, Parquet/Arrow corpora, H2/M2/L1/fail-closed)")
-        (let* ((hsrc (sh/path-join tmp "w7a_hdr_probe.c"))
-               (hexe (sh/path-join tmp "w7a_hdr_probe"))
-               (_hw (write-file hsrc (w7a-hdr-probe-src)))
-               (ub-cc (ch/ubsan-cc-command))
-               (uexe (sh/path-join tmp "w7a_oracle_ubsan"))
-               (uok (if (not (pairp ub-cc))
-                      (progn (print "[SKIP] trapping UBSan: host C compiler not found") t)
-                      (let* ((urc (sh/exec-cmd (append (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O1" "-g" "-fstack-protector-all"
-                                                             "-Wall" "-Wextra" "-Werror" csrc))
-                                                       objs (list "-o" uexe "-lm")) ""))
-                             (urr (if (fx= (at urc 0) 0) (sh/exec-cmd (list uexe) "") urc))
-                             (hrc (sh/exec-cmd (append (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O0" "-g" "-fstack-protector-all"
-                                                             "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" hsrc))
-                                                       objs (list "-o" hexe "-lm")) ""))
-                             (hrr (if (fx= (at hrc 0) 0) (sh/exec-cmd (list hexe) "") hrc)))
-                        (if (and (chk! (cat "Trapping UBSan build failed: " (at urc 2)) (fx= (at urc 0) 0))
-                                 (chk! (cat "Trapping UBSan run failed: " (at urr 1) (at urr 2))
-                                       (and (fx= (at urr 0) 0) (s/contains (at urr 1) "W7A_ORACLE_OK")))
-                                 (chk! (cat "Trapping UBSan rt_parquet_ops.h probe build failed: " (at hrc 2)) (fx= (at hrc 0) 0))
-                                 (chk! (cat "Trapping UBSan rt_parquet_ops.h probe run failed: " (at hrr 1) (at hrr 2))
-                                       (and (fx= (at hrr 0) 0) (s/contains (at hrr 1) "W7A_HDR_PROBE_OK"))))
-                          (progn (print "[PASS] trapping UBSan + -fstack-protector-all Wave 7A oracle & rt_parquet_ops.h probe") t)
-                          nil))))
-               (vg (sh/which "valgrind"))
-               (vok (if (or (not uok) (not (stringp vg)))
-                      (if uok (progn (print "[SKIP] Valgrind Memcheck: valgrind not found") t) nil)
-                      (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
-                                               (list "--error-exitcode=99" "--leak-check=full" "--quiet" exe)) ""))
-                            (vhr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
-                                                (list "--error-exitcode=99" "--leak-check=full" "--quiet" hexe)) "")))
-                        (if (and (chk! (cat "Valgrind Memcheck failed: " (at vr 2))
-                                       (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7A_ORACLE_OK")))
-                                 (chk! (cat "Valgrind Memcheck rt_parquet_ops.h probe failed: " (at vhr 2))
-                                       (and (fx= (at vhr 0) 0) (s/contains (at vhr 1) "W7A_HDR_PROBE_OK"))))
-                          (progn (print "[PASS] Valgrind Memcheck (0 errors, 0 leaks) Wave 7A oracle & rt_parquet_ops.h probe") t)
-                          nil)))))
-          (and uok vok))))))
+        (print "[PASS] Wave 7A Alien differential driver (table engine vs naive model, Parquet/Arrow corpora, hostile and fail-closed cases)")
+(memcheck! exe "" "W7A_ORACLE_OK" "leaf driver" t)))))
+
+
+;; The only C these legs compile: a by-value bridge for the 72-byte view Typed Alien-S can't pass, plus
+;; the host constants whose values differ by architecture and operating system.
+(def- bridge-obj! ((cc str) (tmp str)) -> str (!io !fs !exec)
+  (let* ((src (sh/path-join tmp "w7a_bridge.c"))
+         (obj (sh/path-join tmp "w7a_bridge.o"))
+         (_w (write-file src (cat
+           "#define _POSIX_C_SOURCE 200809L\n"
+           "#include <stdint.h>\n"
+           "#include <string.h>\n"
+           "#include <fenv.h>\n"
+           "#include <fcntl.h>\n"
+           "typedef struct { uint64_t w[9]; } W7aView;\n"
+           "_Bool w7a_pq_emit_dense(int t, W7aView v, const void *p,\n"
+           "                         uint64_t s, uint64_t n, float *o, uint64_t st);\n"
+           "int64_t w7a_emit_bridge(int64_t t, const void *v, const void *p,\n"
+           "                        int64_t s, int64_t n, void *o, int64_t st) {\n"
+           "    W7aView x;\n"
+           "    memcpy(&x, v, sizeof(x));\n"
+           "    return w7a_pq_emit_dense((int)t, x, p, (uint64_t)s,\n"
+           "                              (uint64_t)n, o, (uint64_t)st);\n"
+           "}\n"
+           "int64_t w7a_fe_all(void) { return FE_ALL_EXCEPT; }\n"
+           "int64_t w7a_fe_inexact(void) { return FE_INEXACT; }\n"
+           "int64_t w7a_o_directory(void) { return O_DIRECTORY; }\n")))
+         (r (sh/exec-cmd (list cc "-std=c11" "-O1" "-c" src "-o" obj) "")))
+    (dchk! (cat "ABI bridge failed: " (at r 2)) (fx= (at r 0) 0))
+    obj))
+
+;; The probe against production code carrying trapping UBSan, then under Memcheck.
+(def- verify-probe! ((cc (list str)) (tmp str) (odir str) (al str)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (not (prod-tools-p))
+    (progn (print "[SKIP] rt_parquet_ops.h probe: objcopy or readelf not found, so production statics and DWARF layout are unavailable") t)
+    (let* ((ub (ch/ubsan-cc-command))
+           (use-ub (pairp ub))
+           (prod (build-prod! (if use-ub ub cc) tmp "w7a_prod_probe"
+                   (if use-ub (append (ch/ubsan-trap-flags) (list "-fstack-protector-all")) nil)))
+           (exe (build-driver! tmp al (car cc) "w7a_probe" (list "common" "leaves" "probe") (nth 1 prod)
+                  "probe_entry" "-O1"
+                  (append (list (nth 0 prod) (bridge-obj! (car cc) tmp) (sh/path-join odir "rt_dyn_emb_leaves.o")) (leaf-objs))
+                  (list "-Wl,--allow-multiple-definition"))))
+      (and (run-driver! exe "W7A_HDR_PROBE_OK" "header probe")
+           (progn
+             (print (if use-ub
+                      "[PASS] trapping UBSan + -fstack-protector-all production rt_parquet_ops.h probe"
+                      "[PASS] production rt_parquet_ops.h probe (no sanitizer compiler found)"))
+             (memcheck! exe "" "W7A_HDR_PROBE_OK" "header probe" t))))))
+
+;; The registry white-box leg, with the guarded allocation and a Memcheck run.
+(def- verify-whitebox! ((cc (list str)) (tmp str) (odir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (not (prod-tools-p))
+    (progn (print "[SKIP] rt_parquet_ops.h probe and rt_dyn_emb.h white-box: objcopy or readelf not found, so production statics and DWARF layout are unavailable") t)
+    (let* ((al (if (sh/file-p "build/alien") "build/alien" (str (sh/which "alien"))))
+           (prod (build-prod! cc tmp "w7a_prod_wb" nil))
+           (exe (build-driver! tmp al (car cc) "w7a_whitebox" (list "common" "leaves" "whitebox") (nth 1 prod)
+                  "whitebox_entry" "-O1"
+                  (append (list (nth 0 prod) (bridge-obj! (car cc) tmp) (sh/path-join odir "rt_dyn_emb_leaves.o")) (leaf-objs))
+                  (list "-Wl,--allow-multiple-definition"
+                        "-Wl,--wrap=malloc" "-Wl,--wrap=free"
+                        "-Wl,--defsym=__wrap_malloc=w7a_malloc_wrap"
+                        "-Wl,--defsym=__wrap_free=w7a_free_wrap")))
+           (rr (sh/exec-cmd (list exe) "")))
+      (and (chk! (cat "white-box run failed: " (at rr 1) (at rr 2))
+                 (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7A_WHITEBOX_OK")))
+           (progn
+             (print (cat "[PASS] rt_dyn_emb.h white-box, damaged entries refused: " (s/trim (at rr 1))))
+             (and (memcheck! exe "memcheck" "W7A_WHITEBOX_OK" "rt_dyn_emb.h white-box" nil)
+                  (verify-probe! cc tmp odir al)))))))
 
 ;; Pure-Alien helpers to construct a valid Parquet V1 Snappy+CRC32 fixture with 1 i32 col "x" = [10, 20, 30].
 (def- push-u32-le ((acc (list i64)) (v i64)) -> (list i64)
@@ -1665,8 +881,8 @@
              (ok (and ok-b
                       (verify-symbol-hygiene! od-host od-a64)
                       (verify-fail-closed-guards! cc tmp)
-                      (verify-c-oracle! cc tmp od-host)
+                      (verify-oracle! cc tmp od-host)
                       (verify-live-daemon-e2e! tmp)
-                      (verify-header-whitebox! cc tmp od-host))))
+                      (verify-whitebox! cc tmp od-host))))
         (sh/exec-cmd (list "rm" "-rf" tmp) "")
         (if ok (progn (print "M18_W7A_PARQUET_DYNEMB_FS_OK") 0) 1)))))

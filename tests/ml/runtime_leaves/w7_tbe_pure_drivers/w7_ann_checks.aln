@@ -1,0 +1,392 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_ann_checks.aln -- Differential checks for the
+;;; freestanding ANN leaves, called through their C interface on exact-size blocks.
+;;;
+;;; The CRC leaf answers to a bit-at-a-time reference at every length that changes its path, and its
+;;; throughput is timed by a Typed Alien-S loop so the measurement is the leaf's. K-means, the HNSW
+;;; radix order and the persistence and parsing leaves keep the cases, counts and seed they had.
+
+(module w7_ann_checks
+  (import w7_drv_common)
+  (import w7_ref)
+  (import w7_leaf_api)
+  (export ann-checks!)
+
+  ;; A cell holding a double, for a running best time.
+  (def- fcell ((x f64)) -> int !ffi (let ((p (alloc! 8))) (ffi-write-f64 p 0 x) p))
+  (def- keep-best! ((best int) (dt f64)) -> bool !ffi
+    (if (f64< dt (ffi-read-f64 best 0)) (progn (ffi-write-f64 best 0 dt) t) t))
+  (def- best-ms ((best int)) -> f64 !ffi
+    (let ((ms (ffi-read-f64 best 0))) (if (f64< ms 0.000001) 0.000001 ms)))
+
+  ;; Small and large CRC throughput, at the thresholds the C driver enforced. The eight-byte loop runs
+  ;; in Typed Alien-S; four mebibytes a call needs no such help.
+  (def- crc-bench! ((clk i64) (tabs int)) -> bool (!io !ffi)
+    (let ((sbuf (alloc! 64)) (sc (cell 4294967295)) (best (fcell 1.0e30)))
+      (each 0 64 (lambda ((i i64)) (p8! sbuf i (+ (* i 17) 3))))
+      (each 0 3
+            (lambda ((rep i64))
+              (let ((t0 (now-ms clk)))
+                (put! sc (u32-of (crc-bench-loop (get sc) sbuf 8 tabs 2000000)))
+                (keep-best! best (- (now-ms clk) t0)))))
+      (chk! "software CRC32C 8B at least 360 MB/s"
+            (not (f64< (/ (/ (* 2000000.0 8.0) 1048576.0) (/ (best-ms best) 1000.0)) 360.0)))
+      (frees! (list sbuf sc best)))
+    (let ((bb (alloc! 4194304)) (best (fcell 1.0e30)) (cs (cell 0)))
+      (each 0 4194304 (lambda ((i i64)) (p8! bb i (+ (* i 31) 7))))
+      (put! cs (u32-of (w7-ann-crc32c-sw-update 4294967295 bb 4194304 tabs 4096)))
+      (each 0 8
+            (lambda ((r i64))
+              (let ((t0 (now-ms clk)))
+                (put! cs (u64-xor (get cs)
+                                  (u32-of (w7-ann-crc32c-sw-update 4294967295 bb 4194304 tabs 4096))))
+                (keep-best! best (- (now-ms clk) t0)))))
+      (let ((ok (chk! "software CRC32C 4MiB at least 700 MB/s"
+                      (not (f64< (/ 4.0 (/ (best-ms best) 1000.0)) 700.0)))))
+        (frees! (list bb best cs)) ok)))
+
+  ;; The table-driven CRC against the bit-at-a-time reference, then the throughput gate when asked.
+  ;; Returns the tables, which the persistence checks reuse.
+  (def- crc! ((rng int) (clk i64) (do-bench bool)) -> int (!io !ffi)
+    (let ((f2 (alloc! 8)) (tabs (alloc! 4096)) (cb (alloc! 4100)) (std (bstr "123456789")))
+      (pf! f2 0 1.0)
+      (pbits! f2 1 2143289344)
+      (chk! "ann finite" (and (= (w7-ann-check-finite-f32 f2 8 1) 1)
+                              (= (w7-ann-check-finite-f32 f2 8 2) 0)))
+      (memset! tabs 170 4096)
+      (chk! "crc32c tables" (and (= (w7-ann-crc32c-init-tabs tabs 4096) 0)
+                                 (fx= (gu32 tabs 0) 0) (fx= (gu32 tabs 1) 4067132163)))
+      (chk! "crc32c standard check value"
+            (= (u64-xor (u32-of (w7-ann-crc32c-sw-update 4294967295 std 9 tabs 4096)) 4294967295)
+               3808858755))
+      (each 0 4100 (lambda ((i i64)) (p8! cb i (u64-and (nxt rng) 255))))
+      (let ((lens (list 0 1 3 4 7 8 15 32 63 64 65 127 255 256 480 2047 2048 2049 4099)))
+        (each 0 (length lens)
+              (lambda ((i i64))
+                (chk! "crc32c parity at every length"
+                      (= (ref-crc32c 4294967295 cb (nth i lens))
+                         (u32-of (w7-ann-crc32c-sw-update 4294967295 cb (nth i lens) tabs 4096)))))))
+      (frees! (list f2 cb std))
+      (if do-bench (crc-bench! clk tabs) t)
+      tabs))
+
+  ;; Handles, generations, packing, and the exact k-means permutation a MINSTD reference predicts.
+  (def- handles-and-kmeans! () -> bool (!io !ffi)
+    (let ((sg (zalloc! 16)) (hs (alloc! 8)) (hid (alloc! 16)) (od (alloc! 12)) (ol (alloc! 24))
+          (mqp (zalloc! 24)) (ps (alloc! 16)) (pd (zalloc! 128)) (c1 (alloc! 2)) (cd (zalloc! 32)))
+      (let ((h (w7-ann-make-handle 7 42)))
+        (chk! "handle" (and (= (w7-ann-decode-handle h sg 16) 1) (= (g64 sg 0) 7) (= (g64 sg 1) 42))))
+      (chk! "next generation"
+            (and (= (w7-ann-next-gen 0 5) 5) (= (w7-ann-next-gen (- 18014398509481984 1) 0) 1)))
+      (chk! "pointer in range"
+            (and (= (w7-ann-ptr-in-range 1000 64 1063) 1) (= (w7-ann-ptr-in-range 1000 64 1064) 0)))
+      (chk! "splitmix64" (= (w7-ann-splitmix64 0) -2152535657050944081))
+      (setfs! hs (list -1.5 2.0))
+      (set64s! hid (list 9 4))
+      (chk! "emit sorted inner product"
+            (and (= (w7-ann-emit-sorted hs 8 hid 16 2 3 1 od 12 ol 24) 0)
+                 (f64= (gf od 0) 1.5) (f64= (gf od 1) -2.0) (= (g64 ol 2) -1)
+                 (fx= (fbits od 2) 4286578688)))
+      (chk! "min queue growth"
+            (and (= (w7-ann-minq-grow-plan 0 mqp 24) 1) (= (g64 mqp 0) 256) (= (g64 mqp 1) 1024)))
+      (set32s! ps (list 10 20 30 40))
+      (chk! "pack t16" (and (= (w7-ann-pack-t16-u32 ps 16 pd 128 2 2) 0)
+                            (fx= (gu32 pd 0) 10) (fx= (gu32 pd 1) 30)
+                            (fx= (gu32 pd 16) 20) (fx= (gu32 pd 17) 40)))
+      (set8s! c1 (list 7 9))
+      (chk! "put t16 u8" (and (= (w7-ann-put-t16-u8-one c1 2 cd 32 15 2) 0)
+                              (fx= (g8 cd 15) 7) (fx= (g8 cd 31) 9)
+                              (= (w7-ann-put-t16-u8-one c1 2 cd 30 15 2) -1)))
+      (frees! (list sg hs hid od ol mqp ps pd c1 cd)))
+    (let ((perm (alloc! 128)) (ref (alloc! 128)) (seen (zalloc! 128)) (kx (alloc! 192))
+          (kc (zalloc! 60)) (ms (cell (+ (u64-rem 42 2147483646) 1))))
+      (each 0 48 (lambda ((i i64)) (pf! kx i (* (f64 (fx+ i 1)) 0.5))))
+      (each 0 16 (lambda ((i i64)) (p64! ref i i)))
+      (each 0 5
+            (lambda ((i i64))
+              (put! ms (u64-rem (* (get ms) 48271) 2147483647))
+              (let* ((j (fx+ i (sm (u64-rem (get ms) (fx- 16 i))))) (tmp (g64 ref i)))
+                (p64! ref i (g64 ref j)) (p64! ref j tmp))))
+      (chk! "kmeans init"
+            (= (w7-ann-kmeans-init-perm perm 128 kx 192 kc 60 16 3 5 42) 0))
+      (each 0 16
+            (lambda ((i i64))
+              (chk! "kmeans permutation exact"
+                    (and (= (g64 perm i) (g64 ref i)) (>= (g64 perm i) 0) (< (g64 perm i) 16)
+                         (= (g64 seen (sm (g64 perm i))) 0)))
+              (p64! seen (sm (g64 perm i)) 1)))
+      (each 0 5
+            (lambda ((c i64))
+              (each 0 3
+                    (lambda ((j i64))
+                      (chk! "kmeans centroid exact"
+                            (f64= (gf kc (fx+ (fx* c 3) j))
+                                  (gf kx (fx+ (fx* (sm (g64 perm c)) 3) j))))))))
+      (frees! (list perm ref seen kx kc ms))))
+
+  ;; The reference split of one empty cluster: the largest cluster gives up half its rows. Ties keep
+  ;; the lower cluster, because the scan only moves on a strictly larger one.
+  (def- largest ((r int) (b i64) (k i64) (big i64)) -> i64 !ffi
+    (if (fx>= b k) big (largest r (fx+ b 1) k (if (> (g64 r b) (g64 r big)) b big))))
+  (def- ref-splits! ((r int) (k i64) (pairs int) (c i64) (ns int)) -> bool !ffi
+    (if (fx>= c k)
+      t
+      (progn
+        (if (= (g64 r c) 0)
+          (let* ((big (largest r 1 k 0)) (hf (u64-shr (g64 r big) 1)))
+            (p64! r c hf)
+            (p64! r big (- (g64 r big) hf))
+            (p64! pairs (fx* (sm (get ns)) 2) c)
+            (p64! pairs (fx+ (fx* (sm (get ns)) 2) 1) big)
+            (bump! ns 1))
+          t)
+        (ref-splits! r k pairs (fx+ c 1) ns))))
+
+  ;; Cluster assignments, and 32 generated split cases against the reference above. The first case is
+  ;; all zeros, where every cluster is empty and no split can help.
+  (def- clusters! ((rng int)) -> bool (!io !ffi)
+    (let ((kas (alloc! 16)) (kcnt (alloc! 32)) (koff (alloc! 40)) (perm (alloc! 128)))
+      (set32s! kas (list 1 0 1 1))
+      (chk! "kmeans csr"
+            (and (= (w7-ann-kmeans-build-csr kas 16 kcnt 16 koff 24 perm 32 4 2) 0)
+                 (= (g64 koff 1) 1) (= (g64 koff 2) 4)))
+      (each 0 32
+            (lambda ((tc i64))
+              (let* ((k (fx+ 1 (sm (u64-rem (nxt rng) 128))))
+                     (r0 (alloc! (fx* k 8))) (r1 (alloc! (fx* k 8))) (hp (alloc! (fx* k 8)))
+                     (p0 (alloc! (fx* k 16))) (p1 (alloc! (fx* k 16))) (ns (cell 0)))
+                (each 0 k
+                      (lambda ((i i64))
+                        (p64! r0 i (cond ((fx= tc 0) 0)
+                                         ((not (= (u64-and (nxt rng) 1) 0)) 0)
+                                         (t (+ 1 (u64-rem (nxt rng) 6)))))))
+                (memcpy! r1 r0 (fx* k 8))
+                (ref-splits! r0 k p0 0 ns)
+                (let ((ns1 (w7-ann-kmeans-find-splits r1 (fx* k 8) k hp (fx* k 8) p1 (fx* k 16))))
+                  (chk! "splits parity"
+                        (and (= (get ns) ns1) (memeq? r0 r1 (fx* k 8))
+                             (or (= (get ns) 0) (memeq? p0 p1 (* (get ns) 16))))))
+                (frees! (list r0 r1 hp p0 p1 ns)))))
+      (chk! "ivf count" (and (= (w7-ann-ivf-count-assign kas 16 kcnt 16 4 2) 0)
+                             (= (g64 kcnt 0) 1) (= (g64 kcnt 1) 3)))
+      (frees! (list kas kcnt koff perm))))
+
+  ;; Reserve planners at the largest index the format allows, where the logical limit and the physical
+  ;; block capacity differ by one.
+  (def- reserve! () -> bool (!io !ffi)
+    (let ((lpl (zalloc! 40)) (hpl (zalloc! 48)) (tpl (zalloc! 32)) (ldesc (alloc! 48)))
+      (chk! "list reserve largest flat"
+            (and (= (w7-ann-plan-list-reserve 0 2147483583 4 0 0 0 0 lpl 40) 1)
+                 (= (g64 lpl 0) 2147483584) (= (g64 lpl 2) (* 2147483584 16))))
+      (chk! "list reserve largest pq"
+            (and (= (w7-ann-plan-list-reserve 0 2147483583 4 2 4 1 0 lpl 40) 1)
+                 (= (g64 lpl 0) 2147483584)))
+      (chk! "list reserve past largest"
+            (= (w7-ann-plan-list-reserve 0 2147483584 4 0 0 0 0 lpl 40) -1))
+      (chk! "hnsw reserve" (and (= (w7-ann-plan-hnsw-reserve 0 100 16 32 0 hpl 48) 1)
+                                (= (g64 hpl 0) 1024) (= (g64 hpl 5) (* 1025 8))))
+      (let ((ulv (alloc! 12)) (uoff (zalloc! 32)) (upl (zalloc! 24)))
+        (set32s! ulv (list 0 2 1))
+        (chk! "hnsw up growth"
+              (and (= (w7-ann-plan-hnsw-up ulv 12 uoff 32 0 3 2 4 upl 24) 1)
+                   (= (g64 uoff 1) 0) (= (g64 uoff 2) 2) (= (g64 uoff 3) 3)
+                   (= (g64 upl 0) 4) (= (g64 upl 1) (* 4 20)) (= (g64 upl 2) (* 2 20))))
+        (chk! "hnsw up fits" (= (w7-ann-plan-hnsw-up ulv 12 uoff 32 0 3 4 4 upl 24) 0))
+        (p32! ulv 1 25)
+        (chk! "hnsw up bad level" (= (w7-ann-plan-hnsw-up ulv 12 uoff 32 0 3 0 4 upl 24) -1))
+        (frees! (list ulv uoff upl)))
+      (chk! "flat tile" (and (= (w7-ann-plan-flat-tile 12 1000 64 4 tpl 32) 0)
+                             (= (g64 tpl 0) 6) (= (g64 tpl 1) 2)))
+      (set64s! ldesc (list 10 16 1 0 0 1))
+      (chk! "bytes lists" (= (w7-ann-bytes-lists ldesc 48 1 4 0) (+ (* 16 8) (* 16 4 4))))
+      (chk! "bytes hnsw capacity" (= (w7-ann-bytes-hnsw 4 5 4 2 4) 284))
+      (frees! (list lpl hpl tpl ldesc))))
+
+  ;; The reference order of reverse edges: level, then target, then the order they were found in. An
+  ;; edge is four words, and the source does not take part.
+  (def- cmp-edge ((a int) (b int)) -> i64 (!io !ffi)
+    (cond ((not (fx= (g32 a 0) (g32 b 0))) (if (fx< (g32 a 0) (g32 b 0)) -1 1))
+          ((not (fx= (g32 a 1) (g32 b 1))) (if (fx< (g32 a 1) (g32 b 1)) -1 1))
+          ((fx< (g32 a 3) (g32 b 3)) -1)
+          ((fx> (g32 a 3) (g32 b 3)) 1)
+          (t 0)))
+
+  ;; Automatic identifiers, level order, the radix edge order against a reference sort, and link
+  ;; insertion.
+  (def- hnsw-order! ((rng int)) -> bool (!io !ffi)
+    (let ((idi (alloc! 16)) (hlv (alloc! 12)) (hord (zalloc! 12)) (hcs (alloc! 208)))
+      (chk! "automatic ids sorted"
+            (and (= (w7-ann-validate-ids 0 0 0 0 1000000000 10 5 9 1 idi 16) 0)
+                 (= (g64 idi 0) 1000000009) (= (g64 idi 1) 0)))
+      (chk! "automatic ids unsorted"
+            (and (= (w7-ann-validate-ids 0 0 0 0 1000000000 10 5 10 1 idi 16) 0)
+                 (= (g64 idi 1) 1)))
+      (set32s! hlv (list 0 2 1))
+      (chk! "hnsw sort levels"
+            (and (= (w7-ann-hnsw-sort-levels hlv 12 0 3 hord 12 hcs 208) 0)
+                 (fx= (g32 hord 0) 1) (fx= (g32 hord 1) 2) (fx= (g32 hord 2) 0)))
+      (chk! "hnsw batch end overflow"
+            (= (w7-ann-hnsw-batch-end 65536 0 (- 9223372036854775807 10) 9223372036854775807)
+               9223372036854775807))
+      (frees! (list idi hlv hord hcs)))
+    (let ((er (alloc! 1024)) (e2 (alloc! 1024)) (et (alloc! 1024)) (gs (alloc! 520))
+          (rh (alloc! 1024)) (lk (alloc! 16)))
+      (each 0 64
+            (lambda ((i i64))
+              (let* ((lv (- (u64-rem (nxt rng) 7) 1))
+                     (tg (- (u64-rem (nxt rng) 1000) 5))
+                     (sq (- (u64-rem (nxt rng) 300) 50)))
+                (set32s! (+ er (fx* i 16)) (list lv tg i sq))
+                (memcpy! (+ e2 (fx* i 16)) (+ er (fx* i 16)) 16))))
+      (sort! er 64 16 cmp-edge)
+      (let ((ng (w7-ann-hnsw-sort-group-edges e2 1024 et 1024 gs 520 rh 1024 64)))
+        (chk! "radix groups" (and (> ng 0) (= (g64 gs 0) 0) (= (g64 gs (sm ng)) 64))))
+      (each 0 64
+            (lambda ((i i64))
+              (chk! "radix order equals reference"
+                    (and (fx= (g32 e2 (fx* i 4)) (g32 er (fx* i 4)))
+                         (fx= (g32 e2 (fx+ (fx* i 4) 1)) (g32 er (fx+ (fx* i 4) 1)))
+                         (fx= (g32 e2 (fx+ (fx* i 4) 3)) (g32 er (fx+ (fx* i 4) 3)))))))
+      (set32s! lk (list 1 5 99 99))
+      (chk! "link fast add"
+            (and (= (w7-ann-hnsw-link-fast-add lk 16 5 2) 0)
+                 (= (w7-ann-hnsw-link-fast-add lk 16 7 2) 1)
+                 (= (w7-ann-hnsw-link-fast-add lk 16 8 2) 2)))
+      (frees! (list er e2 et gs rh lk))))
+
+  ;; Reverse edge collection: level and node order, the top clamp, counting without filling, and every
+  ;; hostile upper-link offset the leaf must refuse rather than read.
+  (def- collect-edges! () -> bool (!io !ffi)
+    (let ((eo (alloc! 8)) (el (alloc! 12)) (l0 (alloc! 60)) (eu (alloc! 36)) (eoff (alloc! 32))
+          (ce (alloc! 160)) (boff (alloc! 32)) (bel (alloc! 12)) (want (alloc! 128)))
+      (set32s! eo (list 2 0))
+      (set32s! el (list 0 1 2))
+      (set32s! l0 (list 2 1 2 0 0 1 0 0 0 0 3 0 1 0 0))
+      (set32s! eu (list 1 2 0 1 1 0 2 0 1))
+      (set64s! eoff (list 0 0 1 3))
+      (memset! ce 90 160)
+      (chk! "edges count"
+            (and (= (w7-ann-hnsw-collect-edges eo el l0 eu eoff 3 0 2 2 2 0 0) 8)
+                 (= (w7-ann-hnsw-collect-edges eo el l0 eu eoff 3 0 2 2 1 0 0) 6)
+                 (= (w7-ann-hnsw-collect-edges eo el l0 eu eoff 3 1 2 2 2 0 0) 2)))
+      (chk! "edges level zero needs no upper links"
+            (= (w7-ann-hnsw-collect-edges eo el l0 0 eoff 0 1 2 2 2 0 0) 2))
+      (chk! "edges missing upper links"
+            (= (w7-ann-hnsw-collect-edges eo el l0 0 eoff 3 0 2 2 2 0 0) -1))
+      (set64s! boff (list 0 0 -1 3))
+      (chk! "edges negative upper offset"
+            (= (w7-ann-hnsw-collect-edges eo el l0 eu boff 3 0 2 2 2 0 0) -1))
+      (p64! boff 2 2)
+      (chk! "edges upper offset out of range"
+            (= (w7-ann-hnsw-collect-edges eo el l0 eu boff 3 0 2 2 2 0 0) -1))
+      (p64! boff 2 9223372036854775807)
+      (chk! "edges huge upper offset"
+            (= (w7-ann-hnsw-collect-edges eo el l0 eu boff 3 0 2 2 2 0 0) -1))
+      (set32s! bel (list 0 1 25))
+      (chk! "edges bad level" (= (w7-ann-hnsw-collect-edges eo bel l0 eu eoff 3 0 2 2 2 0 0) -1))
+      (chk! "edges bad upper capacity"
+            (and (= (w7-ann-hnsw-collect-edges eo el l0 eu eoff -1 0 2 2 2 0 0) -1)
+                 (= (w7-ann-hnsw-collect-edges eo el l0 eu eoff 68719476737 0 2 2 2 0 0) -1)))
+      (chk! "edges fill" (= (w7-ann-hnsw-collect-edges eo el l0 eu eoff 3 0 2 2 2 ce 128) 8))
+      (set32s! want (list 0 0 2 0 0 1 2 0 0 0 2 0 1 1 2 0 2 0 2 0 2 1 2 0 0 1 0 1 0 2 0 1))
+      (chk! "edges exact" (and (memeq? ce want 128) (fx= (g32 ce 32) 1515870810)))
+      (chk! "edges short output"
+            (= (w7-ann-hnsw-collect-edges eo el l0 eu eoff 3 0 2 2 2 ce 112) -1))
+      (p32! l0 10 5)
+      (chk! "edges bad count" (= (w7-ann-hnsw-collect-edges eo el l0 eu eoff 3 0 2 2 2 0 0) -1))
+      (frees! (list eo el l0 eu eoff ce boff bel want)))
+    (let ((vt (alloc! 64)))
+      (memset! vt 1 64)
+      (chk! "visited tag wrap" (and (= (w7-ann-visited-next-tag vt 64 255) 1)
+                                    (fx= (g8 vt 0) 0) (fx= (g8 vt 63) 0)))
+      (free! vt)))
+
+  ;; Calls a two-argument leaf on exactly the bytes of s.
+  (def- on-str ((f (fn (int int) int (!io !ffi))) (s str)) -> int (!io !ffi)
+    (let* ((p (bstr s))
+           (r (f p (len s))))
+      (free! p)
+      r))
+
+  ;; One option token against a configuration block.
+  (def- opt! ((f (fn (int int int int) int (!io !ffi))) (s str) (cfg int) (n i64)) -> int (!io !ffi)
+    (let* ((p (bstr s))
+           (r (f p (len s) cfg n)))
+      (free! p)
+      r))
+
+  ;; The persistence encoders and validators over one whole file image, then the request parsing
+  ;; leaves: overflow tokens that used to wrap into range, negative zero, and empty option values.
+  (def- persistence-and-parsing! ((tabs int)) -> bool (!io !ffi)
+    (let ((fcfg (alloc! 88)) (ff (zalloc! 512)) (rhdr (zalloc! 120)) (rpl (zalloc! 128)))
+      (let ((p (bstr "/tmp/a")) (q (bstr "rel")))
+        (chk! "validate path" (and (= (w7-ann-validate-path p 6 64) 0)
+                                   (= (w7-ann-validate-path q 3 64) 1)))
+        (frees! (list p q)))
+      (set64s! fcfg (list 0 0 2 1 0 0 0 0 0 1234 10))
+      (chk! "encode header" (= (w7-ann-encode-file-hdr fcfg 88 0 0 -1 ff 128) 0))
+      (chk! "encode section 0" (= (w7-ann-encode-sec-hdr 1514754892 8 128 (+ ff 128) 64) 0))
+      (chk! "encode section 1" (= (w7-ann-encode-sec-hdr 542327881 0 200 (+ ff 256) 64) 56))
+      (chk! "encode section 2" (= (w7-ann-encode-sec-hdr 1413694806 0 320 (+ ff 320) 64) 0))
+      (let ((fcrc (u32-of (w7-ann-crc32c-sw-update 4294967295 ff 384 tabs 4096))))
+        (chk! "encode trailer" (= (w7-ann-encode-trailer 384 fcrc (+ ff 384) 16) 400))
+        (chk! "load header"
+              (= (w7-ann-load-check-hdr ff 400 (u64-xor fcrc 4294967295) rhdr 120) 0))
+        (chk! "load validate" (= (w7-ann-load-validate ff 400 rhdr 120 rpl 128) 0)))
+      (frees! (list fcfg ff rhdr rpl)))
+    (chk! "verbs"
+          (and (= (on-str w7-ann-match-verb "ANN_CREATE") 0)
+               (= (on-str w7-ann-match-verb "ANN_ADD") 5)
+               (= (on-str w7-ann-match-verb "ANN_SEARCH") 6)
+               (= (on-str w7-ann-match-verb "ANN_EXPORT") 8)
+               (= (on-str w7-ann-match-verb "TBE_FWD") -1)))
+    (let ((hp (cell 0)) (ccfg (zalloc! 88)) (mmv (cell -1))
+          (scfg (alloc! 96)) (tcnt (cell 0)))
+      (chk! "handle token" (and (= (opt! w7-ann-parse-handle-tok "h:12345" hp 8) 1)
+                                (= (gu64 hp 0) 12345)))
+      (each 0 2
+            (lambda ((i i64))
+              (let ((a (bstr "flat")) (b (bstr "l2"))
+                    (c (bstr (if (fx= i 0) "922337203685477580816" "92233720368547758081"))))
+                (chk! "create dimension overflow"
+                      (= (w7-ann-parse-create-base a 4 b 2 c (if (fx= i 0) 21 20) ccfg 88) 3))
+                (frees! (list a b c)))))
+      (let ((a (bstr "ivf_pq")) (b (bstr "l2")) (c (bstr "16")))
+        (chk! "create base" (= (w7-ann-parse-create-base a 6 b 2 c 2 ccfg 88) 0))
+        (frees! (list a b c)))
+      (chk! "seed negative zero"
+            (and (= (opt! w7-ann-parse-create-opt "seed=-0" ccfg 88) 0) (= (g64 ccfg 9) 0)))
+      (chk! "store negative zero"
+            (and (= (opt! w7-ann-parse-create-opt "store=-0" ccfg 88) 0) (= (g64 ccfg 6) 0)))
+      (chk! "iters negative zero"
+            (and (= (opt! w7-ann-parse-create-opt "iters=-0" ccfg 88) 0) (= (g64 ccfg 10) 0)))
+      (chk! "option overflow"
+            (= (opt! w7-ann-parse-create-opt "seed=922337203685477580816" ccfg 88) 1))
+      (chk! "finalize create" (= (w7-ann-finalize-create ccfg 88) 0))
+      (chk! "mmap negative zero"
+            (and (= (opt! w7-ann-parse-load-opt "mmap=-0" mmv 8) 0) (= (get mmv) 0)))
+      (set64s! scfg (list 2 1 1 16 0 0 0 0 0 0 0 0))
+      (chk! "rerank negative zero"
+            (and (= (opt! w7-ann-parse-search-opt "rerank=-0" scfg 96) 0) (= (g64 scfg 4) 0)))
+      (chk! "empty filter" (= (opt! w7-ann-parse-search-opt "filter=" scfg 96) 2))
+      (chk! "empty rerank source" (= (opt! w7-ann-parse-search-opt "rerank_src=" scfg 96) 3))
+      (chk! "validate search"
+            (and (= (w7-ann-validate-search 0 1 10 4 1 0 9 scfg 96) 0)
+                 (= (g64 scfg 5) 8) (= (g64 scfg 6) 2)))
+      (chk! "validate train add"
+            (and (= (w7-ann-validate-train-add 1 0 4 5 tcnt 8) 0) (= (get tcnt) 20)))
+      (let ((p (bstr "centroids")))
+        (chk! "validate export"
+              (and (= (w7-ann-validate-export p 9 1 1 0 4 8 0 0 tcnt 8) 1) (= (get tcnt) 32)))
+        (free! p))
+      (frees! (list hp ccfg mmv scfg tcnt))))
+
+  ;; Every ANN leaf check, in the order the generator draws expect.
+  (def ann-checks! ((rng int) (clk i64) (do-bench bool)) -> bool (!io !ffi)
+    (let ((tabs (crc! rng clk do-bench)))
+      (handles-and-kmeans!)
+      (clusters! rng)
+      (reserve!)
+      (hnsw-order! rng)
+      (collect-edges!)
+      (persistence-and-parsing! tabs)
+      (free! tabs))))
