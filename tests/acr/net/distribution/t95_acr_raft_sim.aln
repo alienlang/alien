@@ -21,7 +21,7 @@
 (def- run ((es (list mc/Edit)) (rs (list mc/Run))) -> bool (!io !fs !fs-ro !exec !try)
   (mc/copy-run (mc/script-args)
     (cons
-      (mc/make-edit "acr_raft.aln" "(module acr_raft\n  (export\n"
+      (mc/make-edit "acr_tls_mods/acr_raft.aln" "(module acr_raft\n  (export\n"
         (cat "(module acr_raft\n  (export\n"
              "    RaftNodeControl RaftRouterControl RaftReplyControl RaftTickMsg RaftPendWrite RaftPendRead RaftNodeMsg"
              " RaftRouterMsg RaftReplyMsg RaftRpc RaftResult RaftClientReq RpcVoteReq RpcVoteResp RpcAppendReq"
@@ -33,7 +33,7 @@
 
 ;; Script entry.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (run (list (mc/make-edit "acr_raft_wire.aln" "(def max-batch () -> i64 128)" "(def max-batch () -> i64 2)"))
+  (run (list (mc/make-edit "acr_tls_mods/acr_raft_wire.aln" "(def max-batch () -> i64 128)" "(def max-batch () -> i64 2)"))
     (list (sim 3 700 800 (list 3000 14000 100 500 6000 2500)) (sim 5 500 1200 (list 2000 6000 100 300 1800 1000))
           (sim 2 200 500 (list 400 1200 0 1 400 200)) (sim 4 400 1000 (list 1400 5000 30 200 1800 700))))
   (run nil (list (sim 3 200 800 (list 1000 5000 30 150 2200 900)) (sim 4 100 1000 (list 400 1800 10 60 700 250))))

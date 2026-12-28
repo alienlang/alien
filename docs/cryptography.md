@@ -456,7 +456,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
     canonical checks (`u < p - 1`, strict `s < L`, cofactorless non-torsion `A`/`R`), opaque typed keys,
     AArch64 QEMU, and Wasm32 parity. Public verify is vartime.
 - **ECDSA & ECDH P-256 / P-384 + Wireless Crypto Suite (`C-WL1..C-WL6`):**
-  - **Modules:** [`lib/secret_mods/crypto_p256.aln`](../lib/secret_mods/crypto_p256.aln), [`lib/crypto_wl.aln`](../lib/crypto_wl.aln), [`lib/secret_mods/crypto_wl_ecc.aln`](../lib/secret_mods/crypto_wl_ecc.aln), [`lib/x509_crypto.aln`](../lib/x509_crypto.aln), [`lib/acr_tls_crypto.aln`](../lib/acr_tls_crypto.aln), [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln)
+  - **Modules:** [`lib/secret_mods/crypto_p256.aln`](../lib/secret_mods/crypto_p256.aln), [`lib/crypto_wl.aln`](../lib/crypto_wl.aln), [`lib/secret_mods/crypto_wl_ecc.aln`](../lib/secret_mods/crypto_wl_ecc.aln), [`lib/x509_crypto.aln`](../lib/x509_crypto.aln), [`lib/acr_tls_mods/acr_tls_crypto.aln`](../lib/acr_tls_mods/acr_tls_crypto.aln), [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln)
   - **CT & Verification:** Constant-time P-256 signing/keygen (64-table masked comb) and variable-base ECDH
     (5-bit odd-signed affine window, `T_lo` BMI2+ADX `rt_p256_{dbl,madd}_hw`, native x86-64 half-delta
     59-bit `safegcd` inversion in `rt_p256_mont_sq_hw(n=0)` verified against Fermat `a^(p-2) mod p` KATs and
@@ -482,7 +482,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
     Bleichenbacher-safe RSA public verify, OpenSSL-backed reference parity (`864` PQ Noise checks across all
     36 suites) + hostile CVE fuzz suites.
 - **TLS 1.3, gRPC-TLS & QUIC v1:**
-  - **Modules:** [`lib/acr_tls*.aln`](../lib/acr_tls.aln), [`lib/acr_grpc_tls.aln`](../lib/acr_grpc_tls.aln), [`lib/acr_quic*.aln`](../lib/acr_quic.aln)
+  - **Modules:** [`lib/acr_tls_mods/acr_tls*.aln`](../lib/acr_tls_mods/acr_tls.aln), [`lib/acr_tls_mods/acr_grpc_tls.aln`](../lib/acr_tls_mods/acr_grpc_tls.aln), [`lib/acr_tls_mods/acr_quic*.aln`](../lib/acr_tls_mods/acr_quic.aln)
   - **CT & Verification:** Default `X25519MLKEM768`, ML-DSA certs, single-owner epochs, `SecretSlot` live traffic keys with abort/EOF wipes, Lean 4 `TlsQuicKeyScheduleExtractedProof` (33) + `TlsQuicHelpersExtractedProof` (13) + `QuicKeyUpdateExtractedProof` (4) + `TlsSansIoExtractedProof` (32) + `Asn1DerExtractedProof` (9), live OpenSSL interop on x86-64 & AArch64.
 - **OS CSPRNG, `SecretSlot` & `SecretBuf`:**
   - **Modules:** `sys-random-bytes` ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)), `secret-slot-*` builtins ([`src/air/rt/xa_air_rt_w1_data_siv.aln`](../src/air/rt/xa_air_rt_w1_data_siv.aln) and [`src/air/rt/xa_air_rt_w1_data_hmac.aln`](../src/air/rt/xa_air_rt_w1_data_hmac.aln)), [`lib/secret_mods/crypto_secret.aln`](../lib/secret_mods/crypto_secret.aln)
@@ -590,11 +590,11 @@ Alien strings (`str`) are immutable and managed by Alien's two-generation copyin
     seqlocks and per-entry locks, and DSE-immune `store-rel + fence` wipes.
   - Integrated directly into [`lib/crypto_safe.aln`](../lib/crypto_safe.aln) (`Aead256SlotKey`,
     `GcmSiv256SlotKey`, `SecretSlot`-backed affine `AeadStream`/`AeadOpenStream` wiped on close/final), live
-    TLS 1.3 ([`lib/acr_tls_pqc.aln`](../lib/acr_tls_pqc.aln), [`lib/acr_tls.aln`](../lib/acr_tls.aln) with
+    TLS 1.3 ([`lib/acr_tls_mods/acr_tls_pqc.aln`](../lib/acr_tls_mods/acr_tls_pqc.aln), [`lib/acr_tls_mods/acr_tls.aln`](../lib/acr_tls_mods/acr_tls.aln) with
     lane-scoped duplex slot ownership and abort/EOF wipes), gRPC-TLS
-    ([`lib/acr_grpc_tls.aln`](../lib/acr_grpc_tls.aln)), and QUIC
-    ([`lib/acr_quic_crypto.aln`](../lib/acr_quic_crypto.aln),
-    [`lib/acr_quic_sansio_core.aln`](../lib/acr_quic_sansio_core.aln)).
+    ([`lib/acr_tls_mods/acr_grpc_tls.aln`](../lib/acr_tls_mods/acr_grpc_tls.aln)), and QUIC
+    ([`lib/acr_tls_mods/acr_quic_crypto.aln`](../lib/acr_tls_mods/acr_quic_crypto.aln),
+    [`lib/acr_tls_mods/acr_quic_sansio_core.aln`](../lib/acr_tls_mods/acr_quic_sansio_core.aln)).
   - Verified by [`tests/crypto/secret_slot_residue_test.aln`](../tests/crypto/secret_slot_residue_test.aln) and [`tests/crypto/quic_1rtt_zc_test.aln`](../tests/crypto/quic_1rtt_zc_test.aln), which scan live `/proc/self/mem` to confirm zero traffic-key GC residue and zero unauthenticated plaintext residue on authentication failure.
 - **Opt-in `SecretBuf` pages (`!ffi`, [`lib/secret_mods/crypto_secret.aln`](../lib/secret_mods/crypto_secret.aln)):**
   - Page-aligned private anonymous mappings (`MADV_DONTDUMP`, `MADV_WIPEONFORK`, optional best-effort `mlock` via `secret-new-locked`/`secret-lock!`) with 56-bit generation cookies, RAII `with-secret`, and DSE-immune `rt_ffi_zeroize` wipes (verified by `-O2` `objdump`). Used for arbitrary-size vaults (TLS ticket keys, handshake seeds, QUIC key phases, opt-in `lib/secret_mods/crypto_slhdsa_secret.aln`).
@@ -801,7 +801,7 @@ C and C++ hosts embedding Alien via `--lib` can link [`lib/secret_mods/crypto_ca
     - `alien_hkdf_sha256_extract(salt, salt_len, ikm, ikm_len, prk_out, prk_cap)` (NULL/empty salt defaults to 32 zero bytes per RFC 5869; returns `32`).
     - `alien_hkdf_sha256_expand(prk, prk_len, info, info_len, okm_out, okm_len)` (`prk_len >= 32`, `0 <= okm_len <= 8160`; returns `okm_len`).
     - `alien_hkdf_sha256_expand_label(secret, secret_len, label, label_len, ctx, ctx_len, okm_out, okm_len)` (RFC 8446 / RFC 9001 `"tls13 "` `HkdfLabel` formatted directly on stack, `secret_len >= 32`, `1 <= label_len <= 249`, `ctx_len <= 255`, `okm_len <= 8160`; returns `okm_len`).
-- **Native Alien pre-expanded handles (`lib/crypto.aln`, `lib/acr_quic_crypto.aln`):**
+- **Native Alien pre-expanded handles (`lib/crypto.aln`, `lib/acr_tls_mods/acr_quic_crypto.aln`):**
   - `Aes128EcbKey`, `Aes256EcbKey`, `Aes128GcmKey`, and `Aes256GcmKey` wrap off-heap `SecretSlot` key
     schedules
     (`aes{128,256}-{ecb,gcm}-key-{new,encrypt,hp-mask,encrypt-into,hp-mask-into,seal,open,seal-into,open-into,wipe!}`)

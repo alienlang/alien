@@ -151,7 +151,7 @@ Target modules: [`src/acr/xa_acr_runtime_sched.aln`](../../../src/acr/xa_acr_run
 [`src/acr/xa_acr_reactor_core.aln`](../../../src/acr/xa_acr_reactor_core.aln),
 [`src/acr/xa_acr_reactor_uring.aln`](../../../src/acr/xa_acr_reactor_uring.aln),
 [`lib/acr_mods/acr_ets.aln`](../../../lib/acr_mods/acr_ets.aln),
-[`lib/acr_supervisor.aln`](../../../lib/acr_supervisor.aln),
+[`lib/acr_tls_mods/acr_supervisor.aln`](../../../lib/acr_tls_mods/acr_supervisor.aln),
 [`lib/acr_mods/acr_reload.aln`](../../../lib/acr_mods/acr_reload.aln),
 [`lib/acr_mods/acr_cluster.aln`](../../../lib/acr_mods/acr_cluster.aln).
 
@@ -211,7 +211,7 @@ Target modules: [`src/acr/xa_acr_runtime_sched.aln`](../../../src/acr/xa_acr_run
       successful `demonitor` MUST suppress subsequent notification, while an exit winning the
       race delivers at most ONE notification; connection loss delivers `:noconnection` (verifying
       exact ref, PID, connection generation, and reconnect/stale-notice suppression).
-  - Supervision (`lib/acr_supervisor.aln`): `one-for-one`, `one-for-all`, and `rest-for-one`
+  - Supervision (`lib/acr_tls_mods/acr_supervisor.aln`): `one-for-one`, `one-for-all`, and `rest-for-one`
     crash storms hitting max-restart intensity under active multi-worker traffic.
   - Invariant: zero deadlocks, zero double-DOWN deliveries, zero leaked monitor nodes, and clean
     supervisor shutdown on intensity trips without orphaned actors.
@@ -343,8 +343,8 @@ Target modules: [`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_
 
 Target modules: [`lib/web/h1.aln`](../../../lib/web/h1.aln),
 [`lib/acr_web_mods/acr_http.aln`](../../../lib/acr_web_mods/acr_http.aln),
-[`lib/acr_h2.aln`](../../../lib/acr_h2.aln),
-[`lib/acr_quic.aln`](../../../lib/acr_quic.aln),
+[`lib/acr_tls_mods/acr_h2.aln`](../../../lib/acr_tls_mods/acr_h2.aln),
+[`lib/acr_tls_mods/acr_quic.aln`](../../../lib/acr_tls_mods/acr_quic.aln),
 [`bench/alien_os/uk_web/uk_wire_probe.aln`](../../../bench/alien_os/uk_web/uk_wire_probe.aln),
 [`tests/os/run_os_uk_web_test.aln`](../../../tests/os/run_os_uk_web_test.aln),
 [`tests/web/pure/h1_engine_test.aln`](../../../tests/web/pure/h1_engine_test.aln),
@@ -372,13 +372,13 @@ Target modules: [`lib/web/h1.aln`](../../../lib/web/h1.aln),
     (`lib/web/h1.aln:702,847,1096-1099,1164-1182,1676,1814-1826`). Illegal outcomes: truncated
     committed body followed by clean FIN, unexplained drop of an admitted request, pipeline
     reordering, or leaked slot/FD.
-  - **HTTP/2 (`lib/acr_h2.aln:1656-1678`):** stream-local `RST_STREAM` terminates only the
+  - **HTTP/2 (`lib/acr_tls_mods/acr_h2.aln:1656-1678`):** stream-local `RST_STREAM` terminates only the
     target stream; `GOAWAY(last-sid)` fails streams `> last-sid` and queued requests and forbids
     new streams while preserving completion eligibility for active streams `<= last-sid`, with
     exact per-request terminal delivery, connection-level (`sid == 0`) vs stream-level
     (nonzero `sid`) window backpressure, and HPACK dynamic-table synchronization across
     interleaved frames.
-  - **QUIC (`lib/acr_quic.aln`):** flow-control credit exhaustion and credit return, stream reset
+  - **QUIC (`lib/acr_tls_mods/acr_quic.aln`):** flow-control credit exhaustion and credit return, stream reset
     and final-size verification, out-of-order/loss bursts, and duplicate-delivery accounting.
 - **AlienOS KVM Multi-vCPU, VirtIO-Net, and Guest SPSC Topologies (`[existing]`
   `run_os_uk_web_test.aln`; `[extend]` W2/Tier C):**
@@ -510,7 +510,7 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
   callback thread-safety under `tests/audio_rt/`.
 - **Crypto (Read-Only Functional and Lifecycle Verification):** independent known-answer
   fixtures across `T=8` concurrent threads (`lib/crypto*.aln`), OS-entropy availability checks
-  (`lib/secret_mods/crypto_secret.aln`), and independent single-owner TLS sessions (`lib/acr_tls.aln`
+  (`lib/secret_mods/crypto_secret.aln`), and independent single-owner TLS sessions (`lib/acr_tls_mods/acr_tls.aln`
   per-socket owner epochs) with concurrent teardown. Claims are scoped strictly to observed
   functional correctness and lifecycle isolation (not exhaustive proof of race freedom); any
   defect in `@crypto` modules is reported to the crypto owner without unilateral edits.

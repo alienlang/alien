@@ -2237,7 +2237,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   `bytes-chacha20-xor`, `bytes-hkdf-sha256-{expand,expand-label}`, and
   `secret-slot-aes{128,256}-ecb{,-into}` / `secret-slot-aes128-{ecb-u64,hp-mask5}` are bound in
   `alien-eval`).
-- The TLS 1.3 stack in [`lib/acr_tls.aln`](../lib/acr_tls.aln) uses the AEAD builtins for record protection and [`lib/acr_tls_psk.aln`](../lib/acr_tls_psk.aln) for RFC 8446 session tickets.
+- The TLS 1.3 stack in [`lib/acr_tls_mods/acr_tls.aln`](../lib/acr_tls_mods/acr_tls.aln) uses the AEAD builtins for record protection and [`lib/acr_tls_mods/acr_tls_psk.aln`](../lib/acr_tls_mods/acr_tls_psk.aln) for RFC 8446 session tickets.
 
 ---
 

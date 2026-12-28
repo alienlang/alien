@@ -1181,7 +1181,7 @@
     (print "                            Windows x64 supports --out-obj and --link-exe with -O1/-O2)")
     (print "  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
     (print "  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
-    (print "  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
+    (print "  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_tls_mods/acr_qos.aln enabled (with --acr)")
     (print "  --acr-workers <N>         ACR worker thread count 1..256 (sets ALIEN_ACR_WORKERS=<N>)")
     (print "  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
     (print "  --target <triple>         Target OS/arch (default: package target, macOS arm64 on Apple Silicon, else x86-64-linux)")

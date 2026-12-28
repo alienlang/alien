@@ -138,7 +138,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
 - **[`db.jsonb_gin`](../../lib/db/jsonb_gin.aln)** (`--caps none --strict-types`)
   - Opt-in `JsonbGinIdx` and `jsonb-gin-*` containment index. Intersects sorted path/value postings and confirms with exact `jsonb-contains?`, so matches across distinct array elements never combine into false positives. `put` and `del` return new persistent snapshots copying only affected posting lists.
 - **`lib/db/acr_mtls.aln`** (`!actors !io !fs-ro !try`)
-  - Authenticated loopback/inter-node TLS 1.3 framed RPC adapter over `lib/acr_tls.aln` with pinned server keys, 32-byte PSK transcript MAC, and exact 4 MiB frame cap.
+  - Authenticated loopback/inter-node TLS 1.3 framed RPC adapter over `lib/acr_tls_mods/acr_tls.aln` with pinned server keys, 32-byte PSK transcript MAC, and exact 4 MiB frame cap.
 - **`lib/db/embed_mods/embed_reactive.aln`** (`--lib C-ABI`) over **`lib/db/embed_reactive_core.aln`** (export-free, importable from `--acr` and `--out-elf` programs)
   - Ultra-compact (`214 KiB` arm64 `.o`) zero-dependency reactive query/subscription C-ABI layer (`alndb_react_*`) with dirty-table tracking, exact 128-bit sums, and slot-reusing unsubscribe.
 - **`lib/db/vector_1m.aln`** (`Pure (--caps none)`)
