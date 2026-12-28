@@ -410,6 +410,9 @@
 (def- wasm-leaves ((dir str)) -> (list str)
   (list (cat dir "/ampk_validate_plan_s.o") (cat dir "/layout.o") (cat dir "/ampk_wasm_s.o")))
 
+;; Every runtime profile and the text-kernels component also include the SIMD128 binary32 kernels.
+(def- wasm-fp-leaf ((dir str)) -> str (cat dir "/ampk_wasm_fp_s.o"))
+
 ;; Report per-component stripped wasm32 SIMD128 .wasm sizes; returns failure count.
 (def- report-wasm-comps ((cl str) (wld str) (cs (list (pair str (list (pair str str)))))
                          (wt (list str)) (e10 (list str)) (dir str) (idx i64))
@@ -418,7 +421,8 @@
     0
     (let* ((c (car cs))
            (leaves (component-leaves (car c) (wasm-leaves dir) (cat dir "/piece.wasm.o") wt))
-           (objs (compile-wasm-units cl (cdr c) nil nil nil dir idx leaves))
+           (kernels (if (equal (car c) "text-kernels") (cons (wasm-fp-leaf dir) leaves) leaves))
+           (objs (compile-wasm-units cl (cdr c) nil nil nil dir idx kernels))
            (all-o (if (and (null objs) (pairp (cdr c))) nil (append objs (e10-comp-objs e10 (car c)))))
            (out (cat dir (cat "/w32_" (cat (car c) ".wasm"))))
            (l (if (null all-o)
@@ -498,10 +502,12 @@
               (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                          "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" (cat dir "/layout.o")) ""))
               (_protocol (mwb/protocol-obj dir))
+              (fp (build-e10-leaf-obj "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "" "wasm32-none" (wasm-fp-leaf dir)))
               (wt (build-wt dir "w32" "wasm32-none" ""))
               (fc (cond ((not (fx= (at view 0) 0)) (error (cat "Wasm32 validators: " (at view 2))))
                         ((not (fx= (at piece 0) 0)) (error (cat "Wasm32 tokenizer piece: " (at piece 2))))
                         ((not (fx= (at layout 0) 0)) (error (cat "Wasm32 slab layout: " (at layout 2))))
+                        ((not (fx= (at fp 0) 0)) (error (cat "Wasm32 binary32 kernels: " (at fp 2))))
                         (e10-ok (report-wasm-comps cl wld all-comps wt e10 dir 300))
                         (t (print-err (cat "[FAIL] size_report wasm32 E10 leaves: " (at (car e10b) 2))) 1)))
               (base-us (flatten-wasm (wasm-components)))
@@ -583,7 +589,7 @@
     (reverse acc)
     (let* ((sp (car specs)) (name (wspec-name sp))
            (speech (or (s/contains name "speech") (s/contains name "full")))
-           (leaves (append (wasm-leaves dir) (if speech wt (runtime-int wt))))
+           (leaves (append (cons (wasm-fp-leaf dir) (wasm-leaves dir)) (if speech wt (runtime-int wt))))
            (vision (or (s/contains name "vision") (s/contains name "full")))
            (objs (compile-wasm-units cl (wspec-us sp) (wspec-rel sp) speech vision dir (wspec-idx sp) leaves))
            (all-o (if (null objs) nil (append objs (e10-prof-objs e10 (wspec-prof sp)))))

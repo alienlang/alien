@@ -31,6 +31,7 @@
 # source-checks: ext/ml_mobile/metal/ampk_metal_apple_e3_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_cpu_tiers_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_wasm_s.als fmt,size
+# source-checks: ext/ml_mobile/wasm/ampk_wasm_fp_s.als fmt,size
 # source-checks: tests/ml_mobile/msl/msl_ftz.als fmt,size
 # source-checks: tests/ml_mobile/msl/msl_barrier.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_plan_leaf_s.als fmt,size

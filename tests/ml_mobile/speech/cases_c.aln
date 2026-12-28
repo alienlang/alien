@@ -181,7 +181,7 @@
                   (cerr (cdr co))
                   (wasm-p (cat dir "/ampk_speech_simd128.wasm"))
                   (exps (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
-                              protocol (tc/validators-obj "wasm32-none" dir)
+                              protocol (tc/wasm-fp-obj dir) (tc/validators-obj "wasm32-none" dir)
                               (tc/layout-obj (tc/input-from "open-native" inputs) "wasm32-none" dir)
                               (tc/wt-obj "tok" "wasm32-none" dir) (tc/wt-obj "whisper" "wasm32-none" dir)
                               (tc/wt-obj "xxh64" "wasm32-none" dir) (tc/wt-obj "run" "wasm32-none" dir)

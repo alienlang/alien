@@ -355,6 +355,7 @@
                                 (cons (tc/fenv-obj (HarnessInputs-fenv inputs) "wasm32-none" dir)
                                       (tc/wasm-mem-objs (HarnessInputs-mem inputs) (HarnessInputs-wasm-region inputs) dir))))
            (err (cdr objs))
+           (wasm-fp (if (pairp extra) (list (tc/wasm-fp-obj dir)) nil))
            (e10r (if (null err) (tc/build-e10-leaves-pfx "wasm32-none" "scalar" dir "khw32_") (cons err nil)))
            (lexp
              (s/split-ws
@@ -381,7 +382,7 @@
       (if (not (fx= (at (car e10r) 0) 0))
         (car e10r)
         (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp (list "-o" wasm)
-                                      (car objs) (cdr e10r))) ""))))
+                                      (car objs) wasm-fp (cdr e10r))) ""))))
 
   ;; Probe whether JS engine supports WebAssembly relaxed SIMD using a dedicated known-good 37-byte probe
   ;; (never probes the test artifact itself, so a malformed artifact on a relaxed-capable engine always fails).
