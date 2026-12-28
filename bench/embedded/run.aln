@@ -91,6 +91,76 @@
 (def- has-wasm-ld-p () -> bool (!fs-ro !exec)
   (not (null (sh/which "wasm-ld"))))
 
+;; The six kernel symbols each native sample loop calls, without an arm prefix.
+(def- loop-kernels () -> (list str)
+  '("dsp_ring_fold" "interlock_step" "frame_pack_hdr" "frame_verify_hdr" "power_duty_limit" "power_budget_admit"))
+
+;; Build the shared sample loops for one arm. The source names its kernels with an `arm_` prefix,
+;; so specializing that prefix is the only difference between the three loop objects.
+(def- build-loop ((alien str) (work str) (src str) (loop-prefix str) (kernel-prefix str)) -> str (!io !fs !exec)
+  (let* ((path (cat work "/" loop-prefix "bench_loop.als"))
+         (obj (cat work "/" loop-prefix "bench_loop.o"))
+         (k kernel-prefix)
+         (allowed (cat k "dsp_ring_fold:2," k "interlock_step:2," k "frame_pack_hdr:3,"
+                       k "frame_verify_hdr:1," k "power_duty_limit:2," k "power_budget_admit:3")))
+    (write-file path (s/replace-all src "\"arm_" (cat "\"" k)))
+    (run-ok (list alien "--target" "x86-64-linux" "-O2" "--file" path "--out-obj" obj
+                  "--sym-prefix" loop-prefix "--leaf-align" "64" "--allow-syscall"
+                  "--verify-ir" "--ir-verify-bin" "./build/alien-ir-verify"
+                  "--allow-extern-leaf" allowed))
+    obj))
+
+;; True when sym is the signature companion for one of the kernels this arm is allowed to call.
+(def- expected-signature-p ((sym str) (kernel-prefix str) (kernels (list str))) -> bool
+  (and (pairp kernels)
+       (or (s/starts-with sym (cat "xa_leafsig_" kernel-prefix (car kernels) "_"))
+           (expected-signature-p sym kernel-prefix (cdr kernels)))))
+
+;; Turn one loop object's undefined signature companions into linker definitions.
+;; Typed Alien-S references a hidden companion for every external leaf it calls, which another
+;; Alien-S module would define. No arm here is Alien-S, since the Alien kernels are freestanding
+;; library exports and the other two are Clang and Rust, so none of them carries a companion.
+;; The runner is the integrator that declares these signatures in bench_loop.als and authorizes
+;; their arities with --allow-extern-leaf, and it defines the companions to record that. It
+;; refuses any companion it did not expect, and any count other than one per kernel, so a new
+;; external call cannot slip in under this rule.
+(def- signature-defs ((lines (list str)) (kernel-prefix str) (acc (list str))) -> (list str)
+  (if (null lines)
+    (if (fx= (len acc) 6) acc (error (cat "expected 6 kernel signatures, found " (str (len acc)))))
+    (let* ((cols (s/split-ws (s/trim (car lines))))
+           (sym (if (pairp cols) (nth (fx- (len cols) 1) cols) "")))
+      (cond
+        ((not (s/starts-with sym "xa_leafsig_")) (signature-defs (cdr lines) kernel-prefix acc))
+        ((expected-signature-p sym kernel-prefix (loop-kernels))
+         (signature-defs (cdr lines) kernel-prefix (cons (cat "-Wl,--defsym=" sym "=0") acc)))
+        (t (error (cat "unexpected kernel signature: " sym)))))))
+
+;; Read the undefined symbols of one loop object and define its kernel signature companions.
+(def- loop-signature-defs ((obj str) (kernel-prefix str)) -> (list str) (!io !exec)
+  (signature-defs (s/split-lines (run-ok (list "nm" "-u" obj))) kernel-prefix nil))
+
+;; Build the controller and the three sample loops, then link them with the unchanged kernel
+;; objects. Clang only drives the linker here, and -fno-lto keeps every kernel behind the same
+;; extern "C" boundary the C harness used.
+(def- build-native ((alien str) (work str) (c-o str) (r-o str) (bin str)) -> str (!io !fs !fs-ro !exec)
+  (if (not (sh/file-p "./build/alien-ir-verify")) (error "missing ./build/alien-ir-verify") t)
+  (let* ((src (read-file "bench/embedded/bench_loop.als"))
+         (host-o (cat work "/harness.o"))
+         (_ (run-ok (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" "lib"
+                          "--file" "bench/embedded/harness.aln" "--out-obj" host-o)))
+         (a-o (build-loop alien work src "a_" ""))
+         (cl-o (build-loop alien work src "c_" "c_"))
+         (rs-o (build-loop alien work src "rs_" "rs_"))
+         (defs (append (loop-signature-defs a-o "")
+                       (append (loop-signature-defs cl-o "c_") (loop-signature-defs rs-o "rs_")))))
+    (run-ok (append (list "clang" "-O3" "-fno-lto" host-o a-o cl-o rs-o
+                          (cat work "/alien_fs_dsp_signal.o")
+                          (cat work "/alien_fs_interlock_fsm.o")
+                          (cat work "/alien_fs_crc8_frame.o")
+                          (cat work "/alien_fs_power_budget.o")
+                          c-o r-o)
+                    (append defs (list "-lm" "-pthread" "-o" bin))))))
+
 ;; Execute the full benchmark workflow inside temporary directory `work`.
 (def- run-bench-in-work ((alien str) (rustc str) (work str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((clang-v (first-line (run-ok '("clang" "--version"))))
@@ -107,12 +177,7 @@
          (bin (cat work "/bench_native"))
          (_ (run-ok (list "clang" "-O3" "-fno-lto" "-c" "bench/embedded/c_kernels.c" "-o" c-o)))
          (_ (run-ok (list rustc "-O" "--crate-type=lib" "--emit=obj" "-C" "panic=abort" "-C" "opt-level=3" "bench/embedded/rs_kernels.rs" "-o" r-o)))
-         (_ (run-ok (list "clang" "-O3" "-fno-lto" "bench/embedded/harness.c"
-                      (cat work "/alien_fs_dsp_signal.o")
-                      (cat work "/alien_fs_interlock_fsm.o")
-                      (cat work "/alien_fs_crc8_frame.o")
-                      (cat work "/alien_fs_power_budget.o")
-                      c-o r-o "-lm" "-o" bin)))
+         (_ (build-native alien work c-o r-o bin))
          (native-json (s/trim (run-ok (list bin))))
          (_ (kit/build-kit "." alien work))
          (wasm-json (wr/bench (wr/find-engine "node") (wr/bridge-file) work))
