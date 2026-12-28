@@ -29,28 +29,38 @@
           ((null (cdr xs)) (collapse out (car xs)))
           (t (pair-heaps (cdr (cdr xs)) (cons (meld (car xs) (car (cdr xs))) out)))))
 
-  ;; Identical pieces train once with a multiplicity, so repeated prose is not re-scanned per merge.
-  (def- histogram ((s str) (p pre/Pattern) (i i64) (n i64) (cap i64) (out (!map str i64))) -> (res/Result (map str i64) str)
-    (if (fx= i n) (res/Ok out)
-      (let ((j (pre/next-piece p s i n)))
-        (if (fx> (fx- j i) cap) (res/Err "bpe: training piece exceeds limit")
-          (let ((key (sub s i j)))
-            (histogram s p j n cap (put out key (fx+ 1 (get-or out key 0)))))))))
+  ;; Doubles the counter lanes, copying the live prefix. A count never exceeds the 2^21 input bytes.
+  (def- grow ((src &i32-vec) (i i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx= i (i32-vec-len src)) dst (grow src (fx+ i 1) (i32-vec-set dst i (i32-vec-ref src i)))))
 
-  ;; Sizes the compact corpus links by distinct pieces, not the original corpus length.
-  (def- distinct-bytes ((ks (list str)) (sum i64)) -> i64
-    (if (null ks) sum (distinct-bytes (cdr ks) (fx+ sum (len (car ks))))))
+  ;; Identical pieces train once with a multiplicity. A repeat costs one lookup and a counter
+  ;; increment; only a first sighting inserts the piece and takes the next counter lane. At the end
+  ;; the corpus is laid out in canonical key order, its links sized by distinct piece bytes.
+  (def- histogram ((s str) (p pre/Pattern) (i i64) (n i64) (l m/BpeLimits) (target i64)
+                   (ids (!map str i64)) (counts !i32-vec) (k i64) (size i64)) -> (res/Result m/BpeModel str)
+    (if (fx= i n)
+      (let* ((ks (map-keys ids))
+             ((nodes !i32-vec) (init-corpus ks ids counts 0 (i32-vec-make (fxshl size 2) -1))))
+        (bind ((ents (list (pair str i64))) (rules (list (tuple i64 i64 i64))))
+          (initial-vocab 0 (map) (map) nil ks nodes target (m/bpelimits-token l) (fx- (m/bpelimits-table l) 256))
+          (m/build-model ents nil (reverse rules) p 1 l)))
+      (let ((j (pre/next-piece p s i n)))
+        (if (fx> (fx- j i) (m/bpelimits-piece l)) (res/Err "bpe: training piece exceeds limit")
+          (let* ((key (sub s i j)) (lane (get ids key)))
+            (if (null lane)
+              (let (((c !i32-vec) (if (fx= k (i32-vec-len counts)) (grow counts 0 (i32-vec-make (fxshl k 1) 0)) counts)))
+                (histogram s p j n l target (put ids key k) (i32-vec-set c k 1) (fx+ k 1) (fx+ size (fx- j i))))
+              (histogram s p j n l target ids (i32-vec-set counts lane (fx+ (i32-vec-ref counts lane) 1)) k size)))))))
 
   ;; Each index entry stores weighted frequency and reverse-sorted occurrence positions (affine for in-place updates).
   (type Index (!map i64 (pair i64 (list i64))))
 
-  ;; Borrows lanes, not a frozen alias of the mutable corpus.
-  (defmacro key-at (nodes i)
-    `(let ((idx# ,i))
-       (if (fx< idx# 0) -1
-         (let* ((lane# (fxshl idx# 2)) (j# (i32-vec-ref ,nodes (fx+ lane# 1))))
-           (if (fx< j# 0) -1
-             (m/pair-key (i32-vec-ref ,nodes (fx+ lane# 2)) (i32-vec-ref ,nodes (fx+ (fxshl j# 2) 2))))))))
+  ;; Reads the pair key starting at node i through a borrow of the mutable corpus lanes.
+  (def- key-at ((nodes &i32-vec) (i i64)) -> i64
+    (if (fx< i 0) -1
+      (let* ((lane (fxshl i 2)) (j (i32-vec-ref nodes (fx+ lane 1))))
+        (if (fx< j 0) -1
+          (m/pair-key (i32-vec-ref nodes (fx+ lane 2)) (i32-vec-ref nodes (fx+ (fxshl j 2) 2)))))))
 
   ;; Frequency is a weighted count; stale occurrences remain safely in the saved list.
   (def- remove-pair ((stats Index) (key i64) (w i64)) -> Index
@@ -63,10 +73,10 @@
   ;; A macro, because the affine index cannot travel inside a values result. It binds the
   ;; updated index and pending list to st and p2 around body.
   (defmacro add-pair-m (stats key i w pending st p2 body)
-    `(let* ((key# ,key) (old# (if (fx< key# 0) (cons 0 nil) (get-or ,stats key# (cons 0 nil))))
+    `(let* ((key# ,key) (old# (if (fx< key# 0) nil (get ,stats key#))) (c# (if (null old#) 0 (car old#)))
             ((,st Index) (if (fx< key# 0) ,stats
-                           (put ,stats key# (cons (fx+ (car old#) ,w) (cons ,i (cdr old#))))))
-            (,p2 (if (or (fx< key# 0) (fx> (car old#) 0)) ,pending (cons key# ,pending))))
+                           (put ,stats key# (cons (fx+ c# ,w) (cons ,i (if (null old#) nil (cdr old#)))))))
+            (,p2 (if (or (fx< key# 0) (fx> c# 0)) ,pending (cons key# ,pending))))
        ,body))
 
   ;; Initializes the bytes in one piece; links cannot cross pre-token boundaries.
@@ -83,13 +93,13 @@
         (init-piece s w off j d))))
 
   ;; Builds the weighted corpus in canonical key order for reproducibility.
-  (def- init-corpus ((ks (list str)) (hist (map str i64)) (off i64) (nodes !i32-vec)) -> !i32-vec
+  (def- init-corpus ((ks (list str)) (ids (map str i64)) (counts &i32-vec) (off i64) (nodes !i32-vec)) -> !i32-vec
     (if (null ks) nodes
-      (let* ((s (car ks)) ((v !i32-vec) (init-piece s (get-or hist s 0) off 0 nodes)))
-        (init-corpus (cdr ks) hist (fx+ off (len s)) v))))
+      (let* ((s (car ks)) ((v !i32-vec) (init-piece s (i32-vec-ref counts (get-or ids s 0)) off 0 nodes)))
+        (init-corpus (cdr ks) ids counts (fx+ off (len s)) v))))
 
   ;; Populates the initial inverted index across all corpus pieces in O(1) stack on Wasm32, then enters learn.
-  (def- initial-index ((ks (list str)) (s str) (i i64) (off i64) (w i64) (hist (map str i64))
+  (def- initial-index ((ks (list str)) (s str) (i i64) (off i64) (w i64)
                        (stats Index) (pending (list i64)) (nodes !i32-vec) (target i64) (cap i64)
                        (by-id (!map i64 str)) (known (!map str i64)) (ents0 (list (pair str i64))) (left i64))
     -> (values (list (pair str i64)) (list (tuple i64 i64 i64)))
@@ -97,18 +107,18 @@
       (cond
         ((fx< j (len s))
          (add-pair-m stats (m/pair-key (byte s i) (byte s j)) (fx+ off i) w pending st p2
-           (initial-index ks s j off w hist st p2 nodes target cap by-id known ents0 left)))
+           (initial-index ks s j off w st p2 nodes target cap by-id known ents0 left)))
         ((null ks)
          (let ((q0 (enqueue stats pending (Empty))))
            (learn stats q0 nodes 256 target cap by-id known ents0 nil left nil -1 nil)))
-        (t (let ((ns (car ks)))
-             (initial-index (cdr ks) ns 0 (fx+ off (len s)) (get-or hist ns 0) hist stats pending nodes target cap
+        (t (let ((next (fx+ off (len s))))
+             (initial-index (cdr ks) (car ks) 0 next (i32-vec-ref nodes (fx+ (fxshl next 2) 3)) stats pending nodes target cap
                by-id known ents0 left))))))
 
   ;; Each new key is introduced once; later changes only reduce its count (borrows stats via &map).
   (def- enqueue ((stats (&map i64 (pair i64 (list i64)))) (pending (list i64)) (q Queue)) -> Queue
     (if (null pending) q
-      (let* ((key (car pending)) (count (car (get-or stats key (cons 0 nil)))))
+      (let* ((key (car pending)) (e (get stats key)) (count (if (null e) 0 (car e))))
         (enqueue stats (cdr pending) (if (fx> count 0) (meld q (Branch count key nil)) q)))))
 
   ;; Removes the right neighbor and overwrites the surviving left ID.
@@ -121,13 +131,13 @@
 
   ;; Installs all 256 byte symbols with stable IDs 0..255 into affine vocab maps, then starts indexing.
   (def- initial-vocab ((i i64) (by-id (!map i64 str)) (known (!map str i64)) (entries (list (pair str i64)))
-                       (ks (list str)) (hist (map str i64)) (nodes !i32-vec) (target i64) (cap i64) (left i64))
+                       (ks (list str)) (nodes !i32-vec) (target i64) (cap i64) (left i64))
     -> (values (list (pair str i64)) (list (tuple i64 i64 i64)))
     (if (fx= i 256)
-      (initial-index ks "" 0 0 0 hist (map) nil nodes target cap by-id known entries left)
+      (initial-index ks "" 0 0 0 (map) nil nodes target cap by-id known entries left)
       (let ((s (bytes-byte i)))
         (initial-vocab (fx+ i 1) (put by-id i s) (put known s i) (cons (cons s i) entries)
-          ks hist nodes target cap left))))
+          ks nodes target cap left))))
 
   ;; Self-tail-recursive BPE training and rule-application state machine (O(1) stack on Wasm32 --wasm-no-tail-call).
   ;; When rule-key >= 0, applies that rule across pos left-to-right; otherwise pops the next valid merge from q.
@@ -156,7 +166,7 @@
       (t (match q
            ((Empty) (values entries rules))
            ((Branch old key kids)
-            (let* ((rest (pair-heaps kids nil)) (cur (get-or stats key (cons 0 nil))) (count (car cur)))
+            (let* ((rest (pair-heaps kids nil)) (cur (get stats key)) (count (if (null cur) 0 (car cur))))
               (cond ((fx= count 0) (learn stats rest nodes id target cap by-id known entries rules left nil -1 nil))
                     ((not (fx= count old))
                      (learn stats (meld rest (Branch count key nil)) nodes id target cap by-id known entries rules left nil -1 nil))
@@ -176,11 +186,4 @@
             (fx> (fx- target 1) (m/bpelimits-id l)) (fx> (len s) (m/bpelimits-input l)) (fx> (len s) 2097152)
             (fx< (m/bpelimits-table l) 256))
       (res/Err "bpe: training size or limits out of bounds")
-      (match (histogram s p 0 (len s) (m/bpelimits-piece l) (map))
-        ((res/Err e) (res/Err e))
-        ((res/Ok hist)
-         (let* ((ks (map-keys hist)) (size (distinct-bytes ks 0))
-                ((nodes !i32-vec) (init-corpus ks hist 0 (i32-vec-make (fxshl size 2) -1))))
-           (bind ((ents (list (pair str i64))) (rules (list (tuple i64 i64 i64))))
-             (initial-vocab 0 (map) (map) nil ks hist nodes target (m/bpelimits-token l) (fx- (m/bpelimits-table l) 256))
-             (m/build-model ents nil (reverse rules) p 1 l))))))))
+      (histogram s p 0 (len s) l target (map) (i32-vec-make 256 0) 0 0))))

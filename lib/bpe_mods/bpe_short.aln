@@ -57,11 +57,9 @@
 
   ;; Packs a 3..5-byte key into 42 bits: (len - 3) << 40 | low 8*len bytes.
   (def- key35 ((s str) (slen i64) (i i64) (j i64)) -> i64
-    (let* ((w (fx- j i))
-           (b (if (fx<= (fx+ i 7) slen)
-                (fxand (bytes-u56-at s i) (fx- (fxshl 1 (fxshl w 3)) 1))
-                (fxand (key-tail s i j 0 0) (fx- (fxshl 1 (fxshl w 3)) 1)))))
-      (fxor (fxshl (fx- w 3) 40) b)))
+    (let ((w (fx- j i)))
+      (fxor (fxshl (fx- w 3) 40)
+            (fxand (if (fx<= (fx+ i 7) slen) (bytes-u56-at s i) (key-tail s i j 0 0)) (fx- (fxshl 1 (fxshl w 3)) 1)))))
 
   ;; Counts 3..5-byte tokens whose rank fits in 18 bits (< 262142).
   (def- count35 ((xs (list (pair str i64))) (out i64)) -> i64
@@ -83,14 +81,9 @@
              (s (car p))
              (n (len s))
              (id (cdr p)))
-        (cond
-          ((or (fx< n 3) (fx> n 5)) (fill35 (cdr xs) mask tab))
-          ((or (fx< id 0) (fx>= id 262142))
-           (let ((k42 (key35 s n 0 n)))
-             (fill35 (cdr xs) mask (add35 tab (fxor (fxshl 262143 42) k42) (slot k42 mask) mask 12))))
-          (t
-           (let ((k42 (key35 s n 0 n)))
-             (fill35 (cdr xs) mask (add35 tab (fxor (fxshl (fx+ id 1) 42) k42) (slot k42 mask) mask 12))))))))
+        (if (or (fx< n 3) (fx> n 5)) (fill35 (cdr xs) mask tab)
+          (let ((k42 (key35 s n 0 n)) (hi (if (or (fx< id 0) (fx>= id 262142)) 262143 (fx+ id 1))))
+            (fill35 (cdr xs) mask (add35 tab (fxor (fxshl hi 42) k42) (slot k42 mask) mask 12)))))))
 
   ;; Builds a complete 1-word open-addressed table for 3..5B tokens (1 MiB for ~45k tokens at <= 38% load; 1 load confirms hit OR miss).
   (def short35-index ((xs (list (pair str i64)))) -> i64-vec

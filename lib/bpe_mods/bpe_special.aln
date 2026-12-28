@@ -9,10 +9,10 @@
   (struct Machine (roots i32-vec) (shape i32-vec) (links i32-vec) (terminals i32-vec))
 
   ;; The high bits of a nonzero match record hold its nonempty byte length.
-  (def code-size ((code i64)) -> i64 (fxshr code 20))
+  (defmacro code-size (code) `(fxshr ,code 20))
 
   ;; The low bits hold the special ID. The validated model caps IDs at 20 bits.
-  (def code-id ((code i64)) -> i64 (fxand code 1048575))
+  (defmacro code-id (code) `(fxand ,code 1048575))
 
   ;; Reverses bytes, not Unicode scalars: automaton matching uses literal bytes.
   (def- reversed ((s str) (i i64) (out !strbuf)) -> str
