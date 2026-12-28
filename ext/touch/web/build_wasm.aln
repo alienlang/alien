@@ -161,7 +161,7 @@
 (def- abi-type ((name str)) -> (tuple str str)
   (let ((args
           (cond
-            ((equal name "am_wasm_init") "7f7f7f")
+            ((equal name "am_wasm_init") "7f7f7f7c")
             ((includes name '("am_wasm_buf_ptr" "am_wasm_buf_cap" "am_wasm_load_bytecode" "am_wasm_step"
                               "am_wasm_anim_cancel" "am_wasm_anim_tick"
                               "am_wasm_ambs_admit_direct" "am_wasm_ambs_feed")) "7f")
@@ -786,11 +786,12 @@
                      (list "am_codec.c.o" "am_vm.c.o" "am_runtime.c.o" "am_reconcile_leaf_s.o" "am_wasm_aot_exports.c.o"
                            "am_wasm_exports_s.o" "am_core_leaf_s.o" "am_codec_leaf_s.o" "am_wasm_memory_s.o"
                            "am_layout_leaf_s.o"))))
-      ;; Remove padded LEB slots from the mixed C/Alien-S AOT module. Strength reduction and both kinds of loop
-      ;; invariant motion add bytes to it, so they are off or limited.
+      ;; Remove padded LEB slots from the mixed C/Alien-S AOT module. Both kinds of loop invariant motion add bytes
+      ;; to it, so they are off or limited. So does strength reduction, but without it loops over long texts take 14
+      ;; to 46% more time.
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                              "--strip-debug" "--compress-relocations" "--merge-data-segments" "--lto-O3"
-                             "-mllvm" "-inline-threshold=-25" "-mllvm" "-disable-lsr"
+                             "-mllvm" "-inline-threshold=-25"
                              "-mllvm" "-disable-machine-licm" "-mllvm" "-licm-mssa-optimization-cap=0"
                              (cat "--Map=" tmp "/aot_core.map") "-o" wasm)
                        ;; This object order puts similar code within reach of gzip, which keeps the compressed AlienPic

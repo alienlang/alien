@@ -52,8 +52,10 @@
   (let ((pages i64 (cond ((= mode 0) 7617303) ((= mode 1) 7223574) (else 6172182))))
     (return (bit-and (shr pages (shl tier 3)) 255))))
 
-;; Set the first pending-token epoch above the 32-bit boundary.
-(def am_wasm_s_seed ((a (ptr u64 mut))) -> i64
+;; Set the first pending-token epoch above the 32-bit boundary, and fold the host's random number into the seed of the text
+;; hash. It shares a word with the measuring environment, which is still zero.
+(def am_wasm_s_seed ((a (ptr u64 mut)) (random i64)) -> i64
+  (ptr-put-u64! a 34 (shl (bit-xor random (shr random 32)) 32))
   (ptr-put-u64! a 24403 (bit-or (ptr-load-u64 a 24403) 4294967296))
   (return 0))
 

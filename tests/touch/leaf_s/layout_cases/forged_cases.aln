@@ -2,10 +2,11 @@
 ;;; Real views are built first, and then their bytes are changed in the frame arena. Each case gives its status, or a
 ;;; digest of every measurement request, the status, remaining work, trap, cache hits and staged tree.
 ;;; The expected values come from the replaced C (am_layout.c of 414d948cdb) run by this same driver, except family 3,
-;;; which answers the leaf's own questions: there the C returned -1 for a list that it could not find.
+;;; which answers the leaf's own questions: there the C returned -1 for a list that it could not find. Families 8 and 9
+;;; read the leaf's own hashes.
 ;;; legs.aln builds, links and mutates it.
 ;;; Usage: forged_cases [dump]. Exits with 10 plus the number of the first family that differs. `dump` prints the values
-;;; of all families but the third, so that it also runs against the C.
+;;; of all families but 3, and of 0 to 7 also for the C.
 
 (import touch_ffi_core :as fc)
 (import touch_vnode_helper :as vh)
@@ -14,6 +15,8 @@
   ((slab c-ptr) (n i64) (job c-ptr) (work c-ptr) (rc i64) (v i64)) -> i64)
 
 ;; Offsets in the 64-bit AmApp. am_layout_v2.h pins those that the leaf has too.
+(def- at-mcache () -> i64 416)
+(def- at-seed () -> i64 444)
 (def- at-mreqs () -> i64 448)
 (def- at-mreq-count () -> i64 20928)
 (def- at-events () -> i64 25056)
@@ -375,7 +378,7 @@
 ;; The hash depends on the slab's address, so search for them: lay out batches and read the hashes of their requests.
 ;; Returns the status and the number of requests.
 (def- family-slot () -> (list i64) (!io !ffi)
-  (let* ((app (new-app 3)) (used (fc/c-app-get app 35)) (ids (same-slot app used 0 16))
+  (let* ((app (new-app 3)) (used (fc/c-app-get app 35)) (ids (same-slot app used 0 16 1024))
          (rc (batch app (append (named (ctx-of app) ids) (named (ctx-of app) ids)))) (n (fc/rd-u32 app (at-mreq-count))))
     (fc/c-am-destroy app)
     (list rc n)))
@@ -389,20 +392,86 @@
 (def- named ((ctx int) (ids (list i64))) -> (list int) (!io !ffi)
   (if (null ids) nil (cons (view ctx 4 nil (list (cons 100 (str (car ids)))) nil) (named ctx (cdr ids)))))
 
-;; The first n numbers from i on with the hash bits, a batch of 512 at a time. Each batch reuses the arena from `used` on,
-;; and counts its misses anew.
-(def- same-slot ((app int) (used i64) (i i64) (n i64)) -> (list i64) (!io !ffi)
+;; The first n numbers from i on whose hashes have slot 5 of a table, a batch of 512 at a time. Each batch reuses the arena
+;; from `used` on, and counts its misses anew.
+(def- same-slot ((app int) (used i64) (i i64) (n i64) (slots i64)) -> (list i64) (!io !ffi)
   (fc/c-arena-set-used (fc/c-app-ptr app 4) used)
   (fc/wr-u32! app (at-misses) 0)
   (if (<= n 0) nil
     (progn
       (fc/require! (= (batch app (texts (ctx-of app) i (+ i 512) "")) 1) "batch")
-      (let ((found (slot-ids app i 0 n)))
-        (append found (same-slot app used (+ i 512) (- n (len found))))))))
-(def- slot-ids ((app int) (first i64) (k i64) (n i64)) -> (list i64) !ffi
+      (let ((found (slot-ids app i 0 n slots)))
+        (append found (same-slot app used (+ i 512) (- n (len found)) slots))))))
+(def- slot-ids ((app int) (first i64) (k i64) (n i64) (slots i64)) -> (list i64) !ffi
   (cond ((or (= k 512) (= n 0)) nil)
-        ((= (mod (fc/rd-u32 app (+ (at-mreqs) (+ (* 40 k) 24))) 1024) 5) (cons (+ first k) (slot-ids app first (+ k 1) (- n 1))))
-        (t (slot-ids app first (+ k 1) n))))
+        ((= (mod (hash-low app k) slots) 5) (cons (+ first k) (slot-ids app first (+ k 1) (- n 1) slots)))
+        (t (slot-ids app first (+ k 1) n slots))))
+
+;; The low half of the hash of request k.
+(def- hash-low ((app int) (k i64)) -> i64 !ffi (fc/rd-u32 app (+ (at-mreqs) (+ (* 40 k) 24))))
+
+;; Family 8: 48 texts whose hashes share their first slot in the 2,048 of the cache between turns. Returns the status, the
+;; number of cached texts, their probes if they are more than three each, else 0, and the status and hits of the next turn.
+;; One slot after the other takes 1,176 probes, and a stride from other bits of the hash about 96.
+(def- family-cache () -> (list i64) (!io !ffi)
+  (let* ((app (new-app 2)) (used (fc/c-app-get app 35)) (v (view (ctx-of app) 1 nil nil (named (ctx-of app) (same-slot app used 0 48 2048))))
+         (rc (status app v)) (sum (probes (ffi-read-ptr app (at-mcache)) 0 0 0)) (hits (fc/rd-u32 app (at-hits)))
+         (_ (stage app v 1000000)) (rc2 (fc/c-am-layout-run app)) (hits2 (fc/rd-u32 app (at-hits))))
+    (fc/c-am-destroy app)
+    (list rc (car sum) (if (> (cdr sum) (* 3 (car sum))) (cdr sum) 0) rc2 (- hits2 hits))))
+
+;; Count the used slots from `slot` on, and the probes that find them.
+(def- probes ((table int) (slot i64) (n i64) (sum i64)) -> (pair i64 i64) !ffi
+  (cond ((= slot 2048) (cons n sum))
+        ((= (fc/rd-u32 table (* 40 slot)) 0) (probes table (+ slot 1) n sum))
+        (t (let ((h (fc/rd-u32 table (+ (* 40 slot) 24))))
+             (probes table (+ slot 1) (+ n 1) (+ sum (walk (mod h 2048) (fxor (fxshr h 16) 1) slot 1)))))))
+(def- walk ((at i64) (stride i64) (slot i64) (k i64)) -> i64
+  (if (or (= at slot) (= k 2048)) k (walk (mod (+ at stride) 2048) stride slot (+ k 1))))
+
+;; Family 9: the app's seed. Returns the number of different hashes of one text with four seeds, how many of 16 texts
+;; chosen for slot 5 are there with their own seed and, if more than four, with another one, and the number of different
+;; hashes of 81 twins with three seeds.
+(def- family-seed () -> (list i64) (!io !ffi)
+  (let* ((app (new-app 3)) (ctx (ctx-of app)) (used (fc/c-app-get app 35)) (one (named ctx (list 1)))
+         (n (distinct (append (hashes app 0 one) (hashes app 1 one) (hashes app 2 one) (hashes app 2147483648 one)) (map)))
+         (_ (fc/wr-u32! app (at-seed) 1)) (kids (named ctx (same-slot app used 0 16 1024)))
+         (here (in-slot (hashes app 1 kids))) (left (in-slot (hashes app 2 kids)))
+         (tw (twins ctx 0)) (r (list n here (if (> left 4) left 0) (distinct (hashes app 1 tw) (map)) (distinct (hashes app 2 tw) (map))
+                                     (distinct (hashes app 3 tw) (map)))))
+    (fc/c-am-destroy app)
+    r))
+
+;; Hashes of these texts with this seed, 60 bits each.
+(def- hashes ((app int) (seed i64) (kids (list int))) -> (list i64) (!io !ffi)
+  (fc/wr-u32! app (at-seed) seed)
+  (fc/wr-u32! app (at-misses) 0)
+  (fc/require! (= (batch app kids) 1) "hashes")
+  (read-hashes app 0 (len kids)))
+(def- read-hashes ((app int) (k i64) (n i64)) -> (list i64) !ffi
+  (if (= k n) nil
+    (cons (+ (* 268435456 (hash-low app k)) (fxshr (fc/rd-u32 app (+ (at-mreqs) (+ (* 40 k) 28))) 4))
+          (read-hashes app (+ k 1) n))))
+(def- distinct ((xs (list i64)) (seen (map i64 i64))) -> i64
+  (if (null xs) (len seen) (distinct (cdr xs) (put seen (car xs) 1))))
+
+;; How many of these hashes have slot 5 of a table of 1,024.
+(def- in-slot ((xs (list i64))) -> i64
+  (if (null xs) 0 (+ (if (= (mod (fxshr (car xs) 28) 1024) 5) 1 0) (in-slot (cdr xs)))))
+
+;; 81 texts of 64 bytes with the same hash for each seed if a round only multiplies by a constant. In each of four pairs of
+;; words, the top bits of both differ, or that bit in the first one, and in the second one also bit 31, or nothing. Strings
+;; are UTF-8, so an app can't have these texts, but every other seed is as bad for pairs with "!" for "a".
+(def- twins ((ctx int) (i i64)) -> (list int) (!io !ffi)
+  (if (= i 81) nil
+    (let ((v (view ctx 4 nil (list (cons 100 (letters 64 ""))) nil)))
+      (twin (body (ffi-read-u64 (prop v 0) 8)) i 8)
+      (cons v (twins ctx (+ i 1))))))
+(def- twin ((s int) (i i64) (at i64)) -> i64 !ffi
+  (if (= at 72) 0
+    (progn (if (> (mod i 3) 0) (progn (fc/wr-u8! s (+ at 7) 248) (fc/wr-u8! s (+ at 15) 248)) 0)
+           (if (= (mod i 3) 2) (fc/wr-u8! s (+ at 11) 248) 0)
+           (twin s (fx/ i 3) (+ at 16)))))
 
 ;; Expected values by family.
 (def- pins () -> (list (list i64))
@@ -419,12 +488,15 @@
     ;; Dash, dot, digits, underscore and lowercase letters.
     (list 45 46 48 49 50 51 52 53 54 55 56 57 95 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116
           117 118 119 120 121 122)
-    (list 1 16)))
+    (list 1 16)
+    (list 0 48 0 0 48)
+    (list 4 16 0 81 81 81)))
 
 ;; Values of family f.
 (def- values-of ((f i64)) -> (list i64) (!io !ffi)
   (cond ((= f 0) (family-configs)) ((= f 1) (family-keys)) ((= f 2) (family-children)) ((= f 3) (family-answers))
-        ((= f 4) (family-limits)) ((= f 5) (family-table)) ((= f 6) (family-kinds)) (t (family-slot))))
+        ((= f 4) (family-limits)) ((= f 5) (family-table)) ((= f 6) (family-kinds)) ((= f 7) (family-slot))
+        ((= f 8) (family-cache)) (t (family-seed))))
 
 ;; Compare each family, or print them.
 (def- run-all ((f i64) (rest (list (list i64))) (dump bool)) -> i64 (!io !ffi)

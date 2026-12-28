@@ -35,7 +35,8 @@ _Static_assert(sizeof(AmWasmOut) == 32 && AT(AmWasmOut, status, 0, 4) && AT(AmWa
 #include "am_wasm_exports_s.h"
 #include "am_wasm_memory_s.h"
 
-_Static_assert(sizeof(AmApp) == 197600 && AT(AmApp, turn_state, 195232, 4) && AT(AmApp, turn.token, 195248, 8) &&
+_Static_assert(sizeof(AmApp) == 197600 && AT(AmApp, mcache_seed, 276, 4) &&
+               AT(AmApp, turn_state, 195232, 4) && AT(AmApp, turn.token, 195248, 8) &&
                AT(AmApp, code[0].loaded, 192824, 1) && AT(AmApp, code[1].loaded, 192944, 1) && AT(AmApp, code_active, 193064, 4) &&
                AT(AmApp, has_tree, 193080, 1) && AT(AmApp, unacked_effects, 193082, 1) &&
                AT(AmApp, next_token, 195224, 8) && AM_TURN_IDLE == 0 && AM_TURN_MEASURE == 1 && AM_TURN_PATCH == 2, "AmApp leaf view");
@@ -119,7 +120,7 @@ static void tape_commit(uint64_t token) {
 
 AM_WASM_EXPORT(am_wasm_turn_state) uint32_t am_wasm_turn_state(void) { return (uint32_t)am_wasm_s_state((const uint64_t *)(const void *)app); }
 
-AM_WASM_EXPORT(am_wasm_init) int32_t am_wasm_init(uint32_t profile, uint32_t policy_mask, uint32_t tier) {
+AM_WASM_EXPORT(am_wasm_init) int32_t am_wasm_init(uint32_t profile, uint32_t policy_mask, uint32_t tier, double random) {
     static const AmSlabConfig *const configs[] = {&AM_SLAB_WIDGET, &AM_SLAB_COMPACT, &AM_SLAB_FEED};
 #ifdef AM_WASM_AOT_ONLY
     const int mode = 2;
@@ -132,15 +133,11 @@ AM_WASM_EXPORT(am_wasm_init) int32_t am_wasm_init(uint32_t profile, uint32_t pol
     if (pages < 0) return pages;
     const AmSlabConfig *cfg = configs[tier];
     size_t slab_bytes = am_app_required_bytes_for(cfg);
-#ifdef AM_WASM_AOT_ONLY
-    uint32_t bc_max = 0U;
-#else
-    uint32_t bc_max = cfg->bc_max_bytes;
-#endif
+    uint32_t bc_max = mode == 2 ? 0U : cfg->bc_max_bytes;
     uintptr_t base = (uintptr_t)am_wasm_s_plan(buf.plan, offset(&__heap_base), slab_bytes, bc_max, pages);
     app = am_app_init_with_config_profile(profile, policy_mask, (void *)base, slab_bytes, cfg); /* NULL without memory */
     if (app == NULL) return finish(AM_ERR_OOM);
-    am_wasm_s_seed((void *)app);
+    am_wasm_s_seed((void *)app, ((union { double d; int64_t bits; }){random}).bits);
 #ifndef AM_WASM_AOT_ONLY
     tier_end = (uint64_t)pages * AM_WASM_PAGE_BYTES;
     am_ambs_gate_init(&wasm_ambs_gate, NULL, 0U);

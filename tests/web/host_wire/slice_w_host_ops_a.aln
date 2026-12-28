@@ -442,14 +442,18 @@
                         (b/jinvoke (b/r "$this") "data" (b/jlist (list (b/rp (list "spec" "patch"))))))))))))
           2))))
 
-  ;; Build fixture fake core 2 for the browser boundary.
+  ;; Build fixture fake core 2 for the browser boundary. Its init wants a random number that no core had before it.
   (def- fixture-fake-core-2 () -> any
     (list
       (cons "init"
         (b/jfn
-          (list "p" "pol" "tier")
+          (list "p" "pol" "tier" "random")
           (list
             (b/s-if (b/rp (list "$this" "st")) (list (b/s-return -21)))
+            (b/s-if (b/jor (list (b/jnot (b/jand (list (b/jgt (b/r "random") 0) (b/jlt (b/r "random") 1))))
+                                 (b/jeq (b/r "random") (b/ropt (list "global" "lastSeed")))))
+              (list (b/s-return -1)))
+            (b/s-set (list "global") "lastSeed" (b/r "random"))
             (b/s-if (b/jor (list (b/jgt (b/r "p") 2) (b/jgt (b/r "tier") 2))) (list (b/s-return -1)))
             (b/s-set (list "$this") "st" 1)
             (b/s-set (list "$this") "prof" (b/jlist (list (b/r "p") (b/r "pol") (b/r "tier"))))

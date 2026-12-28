@@ -24,7 +24,7 @@ write(k,b){const p=this.call("buf_ptr",k)>>>0,c=this.call("buf_cap",k)>>>0,m=thi
 guard(fn){try{return fn();}catch(e){if(e!==HALT)try{this.fault("host: "+e);}catch{}return -1;}}
 start(bc){
 return this.guard(()=>{
-if(this.call("init",this.profile,this.policy,this.tier))this.fault("init");
+if(this.call("init",this.profile,this.policy,this.tier,M.random()))this.fault("init");
 this.outPtr=this.call("out_ptr")>>>0;this.instGen=this.call("instance_gen")>>>0;
 if(!this.write(0,bc)||this.call("load_bytecode",bc.length))this.fault("load");
 this.state="READY";

@@ -40,8 +40,8 @@
   (frame AmArena) (nursery (array AmArena 2)) (old_gen (array AmArena 2)) (scratch AmArena) (patch_buf usize)
   (effect_buf usize) (tree_buf (array usize 2)) (mmq_buf usize) (fwd_frame usize) (fwd_nursery usize) (fwd_old usize)
   (fwd_code (array usize 2)) (verify_scratch usize) (reload_buf usize) (mcache usize) (mcache_pool usize)
-  (mcache_pool_used u32) (mcache_count u32) (mcache_env_gen u32) (mreqs (array u64 2560)) (mreq_count u32) (mmq_len u32)
-  (vm_regs usize) (vm_state (array u64 514)) (ev_recs (array u64 8192)) (consumed (array u32 2048))
+  (mcache_pool_used u32) (mcache_count u32) (mcache_env_gen u32) (mcache_seed u32) (mreqs (array u64 2560)) (mreq_count u32)
+  (mmq_len u32) (vm_regs usize) (vm_state (array u64 514)) (ev_recs (array u64 8192)) (consumed (array u32 2048))
   (text_revs (array u32 2048)) (scroll_acks (array u32 3072)) (staged_scroll (array u64 4096)) (staged_sv (array u64 2048))
   (staged_edit (array u64 3072)) (code (array AmCodeSlot 2)) (code_active u32) (state_active u32) (old_active u32)
   (tree_active u32) (has_tree u8) (force_full_reset u8) (unacked_effects u8) (profile u8) (committed_view_epoch u32)
@@ -518,37 +518,44 @@
         (if (!= w 0) (return 0))))
     (return 1)))
 
-;; One round of the hash. A product only carries upwards, so the high half is folded back into the low bits.
+;; Spread a word over all bits. A product only carries upwards, so the high half is folded back into the low bits.
 (def- mix ((h i64)) -> i64
   (let ((p i64 (* h 0x9E3779B97F4A7C15))) (return (bit-xor p (shr p 32)))))
 
+;; One round of the hash: the product of both halves of h, after adding the secret numbers a and b. The products of two
+;; different h differ by a given amount for at most one value of a, or else of b. With a constant factor, a change of only the
+;; top bits would have the same effect in each app, and so would texts made from such changes.
+(def- round ((h i64) (a i64) (b i64)) -> i64
+  (return (* (+ (bit-and h 0xffffffff) a) (+ (shr h 32) b))))
+
 ;; Probe the cache for the text at slab offset `from` with this key. Returns the offset of its entry, or minus that of the
-;; free slot that ends its chain, and the hash. The hash starts with the key, and its low bits pick a slot. It takes two
-;; more rounds to spread the last bytes of a word: with one, "Item 101" to "Item 199" share one slot.
-;; 64-bit code also adds the address of the slab, which differs from run to run, so that a list of texts made to share a
-;; hash does not in another process. In a Wasm memory the address is always the same.
+;; free slot that ends its chain, and the hash. The key and each word of the text take one round. The seed is the address of
+;; the slab, which differs from run to run in 64-bit code, plus the app's own number, which a browser draws. Two more steps
+;; spread the last round: after one, up to 24 of 1,024 short texts shared a slot in trials, and after two 9, against 8 with
+;; random hashes. Probes are double hashed: the low bits of the hash pick a slot, and those from bit 16 on an odd stride,
+;; which reaches every slot. So texts that share a first slot go separate ways after it.
 (def- entry-find ((slab (slice u8)) (k0 i64) (k1 i64) (from i64)) -> (values i64 i64)
   (if (< (len slab) (sizeof AmApp)) (return (values 0 0)))
-  (let* ((h i64 (+ (call-leaf mix k0) k1)) (n i64 (shr k1 48)) (i i64 0) (base i64 (field-get AmApp slab slab 0))
+  (let* ((base i64 (field-get AmApp slab slab 0)) (b i64 (call-leaf mix (+ base (field-get AmApp mcache_seed slab 0))))
+         (a i64 (bit-and b 0xffffffff)) (h i64 k0) (w i64 k1) (n i64 (shr k1 48)) (i i64 0)
          (slots i64 (- (field-get AmApp mcache slab 0) base))
          (texts i64 (- (field-get AmApp mcache_pool slab 0) base)) (mask i64 (field-get AmApp mcache_mask slab 0)))
-    (if (= (sizeof Word) 8) (set! h (+ h base)))
+    (set! b (shr b 32))
+    (set! h (+ (call-leaf round h a b) w))
     (while (< i n)
-      (let ((w i64 (load-u64 slab (+ from i))))
-        (set! i (+ i 8))
-        (if (> i n) (set! w (shl w (* 8 (- i n)))))
-        ;; 64-bit code mixes in place.
-        (set! h (if (= (sizeof Word) 8) (* h 0x9E3779B97F4A7C15) (call-leaf mix h)))
-        (if (= (sizeof Word) 8) (set! h (bit-xor h (shr h 32))))
-        (set! h (bit-xor h w))))
-    (set! h (call-leaf mix (call-leaf mix h)))
-    (set! i 0)
+      (set! w (load-u64 slab (+ from i)))
+      (set! i (+ i 8))
+      (if (> i n) (set! w (shl w (* 8 (- i n)))))
+      ;; A round in place.
+      (set! h (+ (* (+ (bit-and h 0xffffffff) a) (+ (shr h 32) b)) w)))
+    (set! h (call-leaf mix (call-leaf mix (call-leaf round h a b))))
+    (set! i h)
     ;; A free slot ends each chain, because a valid configuration has more slots than entries.
     (while (>= mask 0)
-      (let ((e i64 (+ slots (* 40 (bit-and (+ h i) mask)))))
+      (let ((e i64 (+ slots (* 40 (bit-and i mask)))))
         (if (= (load-u32 slab e) 0) (return (values (- 0 e) h)))
         (if (!= (call-leaf entry-same slab e texts h k0 k1 from) 0) (return (values e h))))
-      (set! i (+ i 1)))
+      (set! i (+ i (bit-or 1 (shr h 16)))))
     (return (values 0 h))))
 
 ;; Cached size of the text at slab offset `from`, height << 32 | width, or -1.

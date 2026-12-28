@@ -723,6 +723,7 @@ struct AmApp {
     uint32_t        mcache_pool_used;
     uint32_t        mcache_count;
     uint32_t        mcache_env_gen;
+    uint32_t        mcache_seed;             /* random number of the browser, for the text hash */
     AmMReq          mreqs[AM_MAX_MEASURE_BATCH];
     uint32_t        mreq_count;
     uint32_t        mmq_len;
