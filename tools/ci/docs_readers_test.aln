@@ -18,7 +18,7 @@
   (list
     (cons "holds the list itself, or tests it"
       (list "d58f01675cb46804 .github/workflows/multi-target.yml"
-            "d15166f2fa3da088 bench/verify/rv_provenance.aln"
+            "3e68dc2ae58d7535 bench/verify/rv_provenance.aln"
             "08bca84c1eecf5f6 tools/ci/changes_job_test.aln"
             "ba74015b6fb4b243 tools/ci/docs_readers_test.aln"
             "d58f01675cb46804 tools/ci/multi-target.yml"))

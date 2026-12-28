@@ -2587,11 +2587,11 @@
           "    needs: [changes]" "    if: needs.changes.outputs.code == 'true'" "    timeout-minutes: *" "    steps:"))
 
   ;; Accepted SHA-256 digests of the `changes` job without the blank and comment lines outside its scripts. It decides
-  ;; whether the other two jobs run at all. Rotate like `ci-step-digests`. The first entry compares a push to main with
-  ;; `event.before` only, so a docs push can hide a replaced code push. Remove it once the workflow carries the second one.
+  ;; whether the other two jobs run at all. Rotate like `ci-step-digests`. With the first entry a docs push to main can
+  ;; take docs-fast. Remove it once the workflow carries the second one, which runs the full matrix on every push.
   (def- ci-changes-digests () -> (list str)
-    (list "663b59fc4f08760954862608a235d0de020a017ba9009d5fa70fd2c32a06ee80"
-          "a2a546e6c9f81342af47f57edc113ee6bd24fc8bf084b9c29472aaae7c283278"))
+    (list "a2a546e6c9f81342af47f57edc113ee6bd24fc8bf084b9c29472aaae7c283278"
+          "1de52db3401c88cc10a0451a628815de528134f74b31cc630b421489e619ff09"))
 
   ;; True iff every byte of x from i is a lowercase letter, a digit, `.` or `-`.
   (def- plain-value-p ((x str) (i i64)) -> bool
@@ -6011,15 +6011,12 @@
          "          git fetch --no-tags --depth=1 origin \"$BASE\"\n"
          "          base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')\n"))
 
-  ;; Canonical `changes` job for self-tests. It also compares a push to main with the last commit whose full matrix is green.
+  ;; Canonical `changes` job for self-tests. Only a pull request can take docs-fast.
   (def- st-changes-job () -> str
     (cat "  changes:\n"
          "    name: Detect changed paths\n"
          "    runs-on: ubuntu-24.04\n"
          "    timeout-minutes: 5\n"
-         "    permissions:\n"
-         "      contents: read\n"
-         "      actions: read\n"
          "    outputs:\n"
          "      code: ${{ steps.filter.outputs.code }}\n"
          "      docs_only: ${{ steps.filter.outputs.docs_only }}\n"
@@ -6034,8 +6031,6 @@
          "        id: filter\n"
          "        shell: bash\n"
          "        env:\n"
-         "          GH_TOKEN: ${{ github.token }}\n"
-         "          BEFORE: ${{ github.event.before || '' }}\n"
          "          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}\n"
          "        run: |\n"
          "          set -euo pipefail\n"
@@ -6046,7 +6041,6 @@
          "          }\n"
          "          # Anything unknown ends here: the full matrix always runs unless every check below passes.\n"
          "          full() { route true false \"$1: running full Multi-Target CI\"; }\n"
-         "          api() { timeout 20 gh api \"$@\" < /dev/null; }\n"
          "\n"
          "          # A fetch without blobs would let later git commands download whatever they miss, history included.\n"
          "          export GIT_NO_LAZY_FETCH=1\n"
@@ -6068,7 +6062,7 @@
          "              # Mode before, mode after: 000000 is no file, and anything else here is a symlink or a submodule.\n"
          "              [[ \"$entry\" =~ ^:(000000|100644|100755)\\ (000000|100644|100755)\\  ]] \\\n"
          "                || full \"Entry that is or was no regular file changed since $base ($shown)\"\n"
-         "              # Only docs that no test outside docs-fast reads are quick. tools/ci/docs_readers_test.aln fails when one does.\n"
+         "              # A test outside docs-fast may still read one of these pages. The full run of the push to main covers that.\n"
          "              case \"$f\" in\n"
          "                docs/CHANGELOG.md|docs/changelog/*.md|docs/reports/*.md|docs/agents/*.md|docs/agent-roles/*.md) ;;\n"
          "                *) full \"Path that needs the full matrix changed since $base ($shown)\" ;;\n"
@@ -6078,81 +6072,10 @@
          "            [ -z \"$entry\" ] || full \"Diff since $base ends early\"\n"
          "          }\n"
          "\n"
-         "          case \"$GITHUB_EVENT_NAME:$GITHUB_REF\" in\n"
-         "            pull_request:*)\n"
-         "              require_docs_only_since \"$PR_BASE\"\n"
-         "              route false true \"Only quick docs in this pull request: routing to docs-fast\"\n"
-         "              ;;\n"
-         "            push:refs/heads/main) require_docs_only_since \"$BEFORE\" ;;\n"
-         "            *) full \"Neither a pull request nor a push to main\" ;;\n"
-         "          esac\n"
-         "\n"
-         "          # This push to main changes quick docs only, but it may have replaced a waiting push whose code never ran. So also\n"
-         "          # compare with the newest commit on main whose full matrix is green. A red run doesn't count: a job stops at its\n"
-         "          # first failed step, so the suites after it never ran. Neither does a manual run, which skips the push policy audit.\n"
-         "          runs=$(api \"repos/${GITHUB_REPOSITORY}/actions/workflows/multi-target.yml/runs?branch=main&status=success&per_page=100\") \\\n"
-         "            || full \"Cannot list green runs\"\n"
-         "          cands=$(jq -ers --arg repo \"$GITHUB_REPOSITORY\" '\n"
-         "            if length != 1 then error(\"not one answer\") else .[0] end\n"
-         "            | if (type != \"object\") or ((.workflow_runs | type) != \"array\") or ((.total_count | type) != \"number\")\n"
-         "               or (.workflow_runs | length) != ([.total_count, 100] | min) then\n"
-         "              error(\"invalid workflow_runs response\")\n"
-         "            elif any(.workflow_runs[];\n"
-         "                     any(.id, .run_number; (type != \"number\") or . < 1 or floor != .)\n"
-         "                     or ((.head_sha | type) != \"string\") or (.head_sha | test(\"\\\\A[0-9a-f]{40}\\\\z\") | not)\n"
-         "                     or ((.path | type) != \"string\") or (.path | split(\"@\")[0]) != \".github/workflows/multi-target.yml\") then\n"
-         "              error(\"malformed workflow_run item\")\n"
-         "            else\n"
-         "              [.workflow_runs[]\n"
-         "               | select(.repository.full_name == $repo and .head_repository.full_name == $repo and .head_branch == \"main\"\n"
-         "                        and .event == \"push\" and .status == \"completed\" and .conclusion == \"success\")]\n"
-         "              | sort_by(-.run_number, -.id) | .[] | \"\\(.id) \\(.head_sha)\"\n"
-         "            end' <<< \"$runs\") || full \"Run list is malformed or has no green run on main\"\n"
-         "\n"
-         "          # Every job of this workflow, shards included. Only quick docs changed since a run that counts, so it had the same jobs.\n"
-         "          want=$(sed -n 's/^    name: //p' .github/workflows/multi-target.yml | jq -Rnc '\n"
-         "            [inputs | (capture(\"^(?<a>.*[(]shard )[$][{][{] matrix[.]shard [}][}](?<b>/(?<n>[0-9]+)[)])$\") // {a: .}) as $j\n"
-         "             | if $j.n then range($j.n | tonumber) | \"\\($j.a)\\(.)\\($j.b)\" else $j.a end] | sort') || full \"Cannot read the job names\"\n"
-         "\n"
-         "          tested=\"\"\n"
-         "          looked=0\n"
-         "          while read -r rid sha; do\n"
-         "            looked=$((looked + 1))\n"
-         "            if [ \"$looked\" -gt 30 ] || [ \"$SECONDS\" -gt 120 ]; then\n"
-         "              full \"No full run among the newest $((looked - 1)) green runs\"\n"
-         "            fi\n"
-         "            jobs=$(api \"repos/${GITHUB_REPOSITORY}/actions/runs/${rid}/jobs?filter=latest&per_page=100\") \\\n"
-         "              || full \"Cannot list the jobs of run $rid\"\n"
-         "            # A green full run skipped docs-fast alone. One page must hold every job, so if this workflow ever has more than 100\n"
-         "            # jobs, every docs push runs the full matrix until this reads more pages. The run id is enough for a rerun: all its\n"
-         "            # attempts test the same commit, and each job may be listed only once, with success as its latest result.\n"
-         "            full_run=$(jq -ers --argjson want \"$want\" --argjson rid \"$rid\" --arg sha \"$sha\" '\n"
-         "              if length != 1 then error(\"not one answer\") else .[0] end\n"
-         "              | if ((.jobs | type) != \"array\") or (.total_count != (.jobs | length))\n"
-         "                 or any(.jobs[]; ((.name | type) != \"string\") or ((.conclusion | type) != \"string\") or .status != \"completed\"\n"
-         "                                 or .run_id != $rid or .head_sha != $sha) then\n"
-         "                error(\"invalid jobs response\")\n"
-         "              else\n"
-         "                \"Docs & SVG fast gate (<1 min cached)\" as $docs\n"
-         "                | if ($want | index($docs)) != null and ([.jobs[].name] | sort) == $want\n"
-         "                     and all(.jobs[]; .conclusion == (if .name == $docs then \"skipped\" else \"success\" end))\n"
-         "                  then \"yes\" else \"no\" end\n"
-         "              end' <<< \"$jobs\") || full \"Job list of run $rid is malformed\"\n"
-         "            if [ \"$full_run\" = \"yes\" ]; then\n"
-         "              tested=\"$sha\"\n"
-         "              break\n"
-         "            fi\n"
-         "          done <<< \"$cands\"\n"
-         "          [ -n \"$tested\" ] || full \"No full run among $looked green runs\"\n"
-         "\n"
-         "          require_docs_only_since \"$tested\"\n"
-         "          head=$(git rev-parse --verify HEAD) || full \"Cannot resolve HEAD\"\n"
-         "          order=$(api \"repos/${GITHUB_REPOSITORY}/compare/${tested}...${head}?per_page=1\") || full \"Cannot compare $tested with HEAD\"\n"
-         "          jq -es --arg base \"$tested\" \\\n"
-         "            'length == 1 and (.[0] | .status == \"ahead\" and (.ahead_by | type == \"number\" and . >= 1 and floor == .)\n"
-         "             and .behind_by == 0 and .merge_base_commit.sha == $base)' \\\n"
-         "            <<< \"$order\" > /dev/null || full \"Last green commit $tested is not an ancestor of HEAD\"\n"
-         "          route false true \"Only quick docs since $tested, the last commit with a green full run: routing to docs-fast\"\n"))
+         "          # Every push runs the full matrix. It may have replaced a waiting push whose code never ran.\n"
+         "          [ \"$GITHUB_EVENT_NAME\" = pull_request ] || full \"Not a pull request\"\n"
+         "          require_docs_only_since \"$PR_BASE\"\n"
+         "          route false true \"Only quick docs in this pull request: routing to docs-fast\"\n"))
 
   ;; Synthesize the canonical post-split `(split-mt . split-lv)` pair from a pre-split `multi-target.yml`.
   (def- synth-split-workflows ((pre-mt str)) -> (pair str str)
@@ -6649,58 +6572,35 @@
                            "  core-and-mt:\n" "  extra:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: 'true'\n\n  extra:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: 'true'\n\n  core-and-mt:\n" nil))))
       f29))
 
-  ;; The `changes` job that looks for the last green full run is accepted, and every change that lets docs-fast through is not.
+  ;; The `changes` job that gives docs-fast to pull requests only is accepted, and every change that lets more through is not.
   (def- ci-changes-controls ((split-mt str)) -> i64 !io
     (let* ((yml (s/replace-all split-mt (slice-between split-mt "  changes:\n" "\n  docs-fast:\n") (st-changes-job)))
            (neg (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-mt-accepts-p (cat "ci-changes negative: " label) yml a b nil)))
-           (docs "route false true \"docs\"") (env "          GH_TOKEN: ${{ github.token }}\n")
-           (f0 (ci-pred-case ci-split-mt-accepts-p "ci-changes positive: job that finds the last green full run accepted" yml "" "" t))
-           (f1 (fx+ f0 (neg "run list error falls back to docs-fast" "full \"Cannot list green runs\"" docs)))
-           (f2 (fx+ f1 (neg "malformed run list falls back to docs-fast" "full \"Run list is malformed or has no green run on main\"" docs)))
-           (f3 (fx+ f2 (neg "jobs error falls back to docs-fast" "full \"Cannot list the jobs of run $rid\"" docs)))
-           (f4 (fx+ f3 (neg "malformed job list falls back to docs-fast" "full \"Job list of run $rid is malformed\"" docs)))
-           (f5 (fx+ f4 (neg "no full run falls back to docs-fast" "full \"No full run among $looked green runs\"" docs)))
-           (f6 (fx+ f5 (neg "comparison error falls back to docs-fast" "full \"Cannot compare $tested with HEAD\"" docs)))
-           (f7 (fx+ f6 (neg "ancestor check ignored" "full \"Last green commit $tested is not an ancestor of HEAD\"" "true")))
-           (f8 (fx+ f7 (neg "diff since the tested commit dropped" "          require_docs_only_since \"$tested\"\n" "")))
-           (f9 (fx+ f8 (neg "back to event.before alone" "push:refs/heads/main) require_docs_only_since \"$BEFORE\" ;;"
-                         (cat "push:refs/heads/main) require_docs_only_since \"$BEFORE\"; " docs " ;;"))))
-           (f10 (fx+ f9 (neg "failed and cancelled jobs count as green" "then \"skipped\" else \"success\" end)" "then \"skipped\" else .conclusion end)")))
-           (f11 (fx+ f10 (neg "manual runs count" ".event == \"push\" and" "(.event == \"push\" or .event == \"workflow_dispatch\") and")))
-           (f11 (fx+ f11 (neg "docs-fast runs count as full" "then \"skipped\" else \"success\" end)" "then .conclusion else \"success\" end)")))
-           (f11 (fx+ f11 (neg "red runs count" "?branch=main&status=success&" "?branch=main&status=completed&")))
-           (f11 (fx+ f11 (neg "red runs pass the filter" " and .conclusion == \"success\")]" ")]")))
-           (f11 (fx+ f11 (neg "run with missing jobs counts" "([.jobs[].name] | sort) == $want" "([.jobs[].name] - $want) == []")))
-           (f11 (fx+ f11 (neg "jobs of another run count" " or .run_id != $rid" "")))
-           (f11 (fx+ f11 (neg "jobs of another commit count" " or .head_sha != $sha" "")))
-           (f11 (fx+ f11 (neg "line break in head_sha passes" "\\\\A[0-9a-f]{40}\\\\z" "[0-9a-f]{40}")))
-           (f11 (fx+ f11 (neg "runs of another workflow count" " != \".github/workflows/multi-target.yml\"" " == \"\"")))
-           (f11 (fx+ f11 (neg "renames hide the old name" "git diff --no-renames" "git diff")))
-           (f11 (fx+ f11 (neg "ignored submodules stay hidden" " --ignore-submodules=none" "")))
-           (f11 (fx+ f11 (neg "docs that tests read pass" "docs/reports/*.md" "docs/*.md")))
-           (f11 (fx+ f11 (neg "symlinks count as pages" "\\ (000000|100644|100755)\\ " "\\ (000000|100644|100755|120000)\\ ")))
-           (f11 (fx+ f11 (neg "former submodules count as pages" "^:(000000|100644|100755)" "^:(000000|100644|100755|160000)")))
-           (f11 (fx+ f11 (neg "names only" "--raw -z" "--name-only -z")))
-           (f11 (fx+ f11 (neg "cut run list passes" "(.workflow_runs | length) != ([.total_count, 100] | min)" "false")))
-           (f11 (fx+ f11 (neg "HEAD ahead by no commit passes" " and . >= 1 and floor" " and floor")))
-           (f11 (fx+ f11 (neg "diff that ends early passes" "            [ -z \"$entry\" ] || full \"Diff since $base ends early\"\n" "")))
-           (f11 (fx+ f11 (neg "raw file name in the log" "($shown)" "($f)")))
-           (f11 (fx+ f11 (neg "comment line in the script" "              printf -v shown" "              # ${{ github.event_name }}\n              printf -v shown")))
-           (f11 (fx+ f11 (neg "two run lists pass" "length != 1 then error(\"not one answer\") else .[0] end\n            | if" "length == 0 then error(\"not one answer\") else .[-1] end\n            | if")))
-           (f11 (fx+ f11 (neg "two comparisons pass" "length == 1 and (.[0] |" "(.[-1] |")))
-           (f11 (fx+ f11 (neg "search without a time limit" " || [ \"$SECONDS\" -gt 120 ]" "")))
-           (f11 (fx+ f11 (neg "failed temporary file ends the script" " || full \"Cannot create a temporary file\"" "")))
-           (f12 (fx+ f11 (neg "empty diff passes" "          [ -s \"$diff_file\" ] || full \"Empty diff since $base\"\n" "")))
-           (f13 (fx+ f12 (neg "pull request runs count" ".event == \"push\" and" "(.event == \"push\" or .event == \"pull_request\") and")))
-           (f14 (fx+ f13 (neg "any push may take docs-fast" "push:refs/heads/main)" "push:*)")))
+           (f0 (ci-pred-case ci-split-mt-accepts-p "ci-changes positive: job that gives docs-fast to pull requests only accepted" yml "" "" t))
+           (f1 (fx+ f0 (neg "push to main takes docs-fast" "[ \"$GITHUB_EVENT_NAME\" = pull_request ] ||" "[[ \"$GITHUB_EVENT_NAME:$GITHUB_REF\" = @(pull_request:*|push:refs/heads/main) ]] ||")))
+           (f2 (fx+ f1 (neg "event check dropped" "          [ \"$GITHUB_EVENT_NAME\" = pull_request ] || full \"Not a pull request\"\n" "")))
+           (f3 (fx+ f2 (neg "base from the push event" "${{ github.event.pull_request.base.sha || '' }}" "${{ github.event.pull_request.base.sha || github.event.before }}")))
+           (f4 (fx+ f3 (neg "diff with the base dropped" "          require_docs_only_since \"$PR_BASE\"\n" "")))
+           (f5 (fx+ f4 (neg "unknown base passes" "full \"Cannot fetch base commit $base\"" "route false true \"docs\"")))
+           (f6 (fx+ f5 (neg "failed diff passes" "full \"Cannot compare with $base\"" "route false true \"docs\"")))
+           (f7 (fx+ f6 (neg "empty diff passes" "            [ -s \"$diff_file\" ] || full \"Empty diff since $base\"\n" "")))
+           (f8 (fx+ f7 (neg "diff that ends early passes" "            [ -z \"$entry\" ] || full \"Diff since $base ends early\"\n" "")))
+           (f9 (fx+ f8 (neg "renames hide the old name" "git diff --no-renames" "git diff")))
+           (f10 (fx+ f9 (neg "ignored submodules stay hidden" " --ignore-submodules=none" "")))
+           (f11 (fx+ f10 (neg "names only" "--raw -z" "--name-only -z")))
+           (f12 (fx+ f11 (neg "symlinks count as pages" "\\ (000000|100644|100755)\\ " "\\ (000000|100644|100755|120000)\\ ")))
+           (f13 (fx+ f12 (neg "former submodules count as pages" "^:(000000|100644|100755)" "^:(000000|100644|100755|160000)")))
+           (f14 (fx+ f13 (neg "every doc is quick" "docs/reports/*.md" "docs/*.md")))
            (f15 (fx+ f14 (neg "code paths allowed" "docs/CHANGELOG.md|" "docs/CHANGELOG.md|lib/*|")))
            (f16 (fx+ f15 (neg "default route is docs-fast" "full() { route true false" "full() { route false true")))
-           (f17 (fx+ f16 (neg "actions permission widened" "      actions: read\n    outputs:\n" "      actions: write\n    outputs:\n")))
-           (f18 (fx+ f17 (neg "extra permission" "      actions: read\n    outputs:\n" "      actions: read\n      checks: write\n    outputs:\n")))
-           (f19 (fx+ f18 (neg "BASH_ENV poison" env (cat env "          BASH_ENV: /tmp/x\n"))))
-           (f20 (fx+ f19 (neg "event text in the script" "\"$BEFORE\" ;;" "\"${{ github.event.before }}\" ;;")))
-           (f21 (fx+ f20 (neg "code output fixed" "      code: ${{ steps.filter.outputs.code }}\n" "      code: 'false'\n"))))
-      (fx+ f21 (neg "step continue-on-error" "        id: filter\n" "        id: filter\n        continue-on-error: true\n"))))
+           (f17 (fx+ f16 (neg "failed temporary file ends the script" " || full \"Cannot create a temporary file\"" "")))
+           (f18 (fx+ f17 (neg "raw file name in the log" "($shown)" "($f)")))
+           (f19 (fx+ f18 (neg "comment line in the script" "              printf -v shown" "              # ${{ github.event_name }}\n              printf -v shown")))
+           (f20 (fx+ f19 (neg "event text in the script" "since \"$PR_BASE\"" "since \"${{ github.event.pull_request.base.sha }}\"")))
+           (f21 (fx+ f20 (neg "extra permission" "    timeout-minutes: 5\n    outputs:\n      code:" "    timeout-minutes: 5\n    permissions:\n      contents: read\n      actions: write\n    outputs:\n      code:")))
+           (f22 (fx+ f21 (neg "BASH_ENV poison" "          PR_BASE:" "          BASH_ENV: /tmp/x\n          PR_BASE:")))
+           (f23 (fx+ f22 (neg "code output fixed" "      code: ${{ steps.filter.outputs.code }}\n" "      code: 'false'\n"))))
+      (fx+ f23 (neg "step continue-on-error" "        id: filter\n" "        id: filter\n        continue-on-error: true\n"))))
 
   ;; Every way to skip, soften or redirect the trusted CI comparison must be rejected.
   (def- ci-step-controls ((root str)) -> i64 (!io !fs-ro)
@@ -7412,5 +7312,5 @@
                (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 907/907 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 886/886 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))
