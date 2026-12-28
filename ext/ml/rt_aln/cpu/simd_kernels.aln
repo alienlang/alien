@@ -508,7 +508,7 @@
   ;; A row holding NaN or +inf, or only -inf, becomes all NaN; -inf in any other row gives exactly 0.
   (def simd-softmax-f32 ((dst i64) (x i64) (n i64)) -> i64 !ffi
     (if (fx<= n 0) 0
-      (let ((sum (softmax-exp dst x (max-f32 x 0 n (f64/ -1.0 0.0)) 0 n 0.0)))
+      (let ((sum (softmax-exp dst x (max-f32 x 0 n (bits->f64 18442240474082181120)) 0 n 0.0)))
         (scale-f32 dst (f64/ 1.0 sum) dst n))))
 
   ;; x * sigmoid(x) = x / (1 + e^-x) in f64. Inputs below -708 act as -708, which rounds to -0.0 in f32, so -inf gives

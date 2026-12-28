@@ -155,7 +155,7 @@
       acc
       (let ((v (fabs (f@ x i))))
         (cond
-          ((not (finite? v)) (f64/ 1.0 0.0))
+          ((not (finite? v)) (bits->f64 9218868437227405312))
           ((f64> v acc) (amax x (fx+ i 1) n v))
           (t (amax x (fx+ i 1) n acc))))))
 
@@ -308,7 +308,7 @@
     (let ((m (mat-m a)) (n (mat-n a)))
       (load-mat! dst (mat-dt a) (mat-at a b) m n trans)
       (let ((big (amax dst 0 (fx* m n) 0.0)))
-        (if (f64< big (f64/ 1.0 0.0)) (rt/ok-val big) (rt/err-val "ERR_INVALID_ARG" "matrix has a NaN or infinite entry")))))
+        (if (f64< big (bits->f64 9218868437227405312)) (rt/ok-val big) (rt/err-val "ERR_INVALID_ARG" "matrix has a NaN or infinite entry")))))
 
   ;; ---- Triangular systems, Cholesky and LU ----
 
@@ -414,7 +414,7 @@
   (def- ldexp ((x f64) (k i64)) -> f64
     (cond
       ((or (fx= k 0) (f64= x 0.0)) x)
-      ((fx> k 2097) (f64* x (f64/ 1.0 0.0)))
+      ((fx> k 2097) (f64* x (bits->f64 9218868437227405312)))
       ((fx< k -2098) (f64* x 0.0))
       ((fx> k 1023) (ldexp (f64* x (pow2 1023)) (fx- k 1023)))
       ((fx< k -1022) (ldexp (f64* x (pow2 -969)) (fx+ k 969)))
@@ -564,7 +564,7 @@
                   (load-mat! ws dt (mat-at a b) n n trans)
                   (mask-triangle! ws n lower unit)
                   (cond
-                    ((not (f64< (amax ws 0 nn 0.0) (f64/ 1.0 0.0)))
+                    ((not (f64< (amax ws 0 nn 0.0) (bits->f64 9218868437227405312)))
                      (rt/err-val "ERR_INVALID_ARG" "matrix has a NaN or infinite entry"))
                     ((zero-diagonal? ws n 0) (rt/err-val "ERR_SINGULAR" "triangular matrix has a zero on its diagonal"))
                     (t

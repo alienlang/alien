@@ -480,7 +480,7 @@
 ;; 1.5e-7. Adding 98431 to k leaves (k + 127) * 128 in the low half of the lane, and moving that half up gives the bits
 ;; of 2^k. The clamp at -127 ln2 makes 2^k zero for every smaller z. It keeps NaN, which is why its bound comes first.
 (def- swf32-softmax-exp ((dst (slice f32 mut)) (x (slice f32)) (o i64) (n i64) (top f32)) -> f64
-  (let ((total f64 0.0) (i i64 o) (e i64 (+ o n)) (ninf f32 (f32/ -1.0 0.0)))
+  (let ((total f64 0.0) (i i64 o) (e i64 (+ o n)) (ninf f32 (bits->f32 0xff800000)))
     (while (< i e)
       (let ((s v128 (v128-splat-f32 0.0)) (stop i64 (if (< e (+ i 2048)) e (+ i 2048))))
         (while (< i stop)
