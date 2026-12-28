@@ -343,6 +343,7 @@
          (i (sym-index syms "getenv" 0))
          (vers (elf/elf-vaddr-to-offset (elf/elffile-phdrs f) (dyn-value (elf/elffile-dynamic f) 1879048176 0)))
          (stripped (patch-int (patch-int b 40 8 0) 60 4 0))
+         (nosh (patch-int (patch-int (patch-int b 40 8 0) 60 2 0) 62 2 0))
          (foreign (if (fx= (w/u16-at b 18 nil) 62) 183 62)))
     (reject-bytes tmp (patch-int b 16 2 2) t "shared library must be ET_DYN")
     (reject-bytes tmp (patch-int b 18 2 foreign) t "e_machine does not match host")
@@ -356,7 +357,10 @@
     (reject-bytes tmp (patch-int b (fx+ o 6) 2 0) t (cat "missing required exports: " name))
     (reject-bytes tmp (patch-int b (fx+ vers (fx* 2 i)) 2 32766) t "unexpected undefined strong symbol: getenv")
     (check "sectionless shared library still verifies from PT_DYNAMIC and the loader symbol table"
-      (eq (car (rb/verify-shared (put-file tmp "verify-fixtures/sectionless.so" stripped))) 'ok))))
+      (eq (car (rb/verify-shared (put-file tmp "verify-fixtures/sectionless.so" stripped))) 'ok))
+    (check "ELF without section headers (e_shnum=0) still verifies"
+      (and (fx= (w/u16-at nosh 60 nil) 0)
+           (eq (car (rb/verify-shared (put-file tmp "verify-fixtures/no-sections.so" nosh))) 'ok)))))
 
 ;; Run the actual launcher, not a second implementation of its argument handling.
 (def- builder-cli ((args (list str))) -> (list str)
@@ -655,6 +659,12 @@
 ;; Rewrite one defsym argument for DW alias faults while leaving other options untouched.
 (def- fault-arg ((arg str) (fault str)) -> str
   (cond
+    ((and (equal fault "dw-first")
+          (equal arg "--defsym=rt_dw_dense_ref=alien_ml_dw_dense_ref"))
+     "--defsym=rt_dw_dense_ref=alien_ml_dw_hash_ref")
+    ((and (equal fault "dw-last")
+          (equal arg "--defsym=rt_dw_uhm_ref=alien_ml_dw_uhm_ref"))
+     "--defsym=rt_dw_uhm_ref=alien_ml_dw_dense_ref")
     ((and (equal fault "dw-single")
           (equal arg "--defsym=rt_dw_stream_destroy=alien_ml_dw_stream_destroy"))
      "--defsym=rt_dw_stream_destroy=alien_ml_dw_stream_start")
@@ -700,6 +710,7 @@
                                    "rt_dw_uhm_ref; " "")))
             (t nil)))
         (run! (cons ld (fault-args args fault nil)))
+        (if (equal fault "no-symtab") (run! (list "strip" "--strip-all" "--" output)) nil)
         (write-file (sh/getenv-or "RT_BUILD_TEST_WITNESS" "") (read-file output)))
       (progn
         (run! (cons ld args))
@@ -753,8 +764,11 @@
                   ((equal fault "leak") "unexpected defined dynamic symbol: alien_ml_internal_fixture")
                   ((equal fault "missing") "missing required exports: alien_ml_bridge_dispose, rt_dw_uhm_ref")
                   ((equal fault "alias") "unexpected defined dynamic symbol: alien_ml_dw_uhm_ref")
+                  ((equal fault "dw-first") "alias address mismatch: rt_dw_dense_ref != alien_ml_dw_dense_ref")
+                  ((equal fault "dw-last") "alias address mismatch: rt_dw_uhm_ref != alien_ml_dw_uhm_ref")
                   ((equal fault "dw-single") "alias address mismatch: rt_dw_stream_destroy != alien_ml_dw_stream_destroy")
                   ((equal fault "dw-all") "alias address mismatch: rt_dw_hash_ref != alien_ml_dw_hash_ref")
+                  ((equal fault "no-symtab") "missing .symtab: unstripped library has no .symtab section")
                   ((equal fault "undef") "unexpected undefined strong symbol: fixture_undefined_strong")
                   (t "missing NODELETE in FLAGS_1")))
            (all (published-names (abi-names) nil))
@@ -783,8 +797,11 @@
     (check-link-fault self tmp readelf ld "leak")
     (check-link-fault self tmp readelf ld "missing")
     (check-link-fault self tmp readelf ld "alias")
+    (check-link-fault self tmp readelf ld "dw-first")
+    (check-link-fault self tmp readelf ld "dw-last")
     (check-link-fault self tmp readelf ld "dw-single")
     (check-link-fault self tmp readelf ld "dw-all")
+    (check-link-fault self tmp readelf ld "no-symtab")
     (check-link-fault self tmp readelf ld "undef")))
 
 ;; Fill a synthetic export table in reverse manifest order to expose quadratic list membership scans.
