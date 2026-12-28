@@ -14,8 +14,8 @@
           CNeg make-cneg cneg-pred-id cneg-srcs
           VarMap make-varmap varmap-vmap varmap-count
           complete-interner lookup-val-id num-body-vars encode-term encode-term-vec encode-conds encode-negs
-          encode-head-srcs split-body load-facts check-plan-valid? filter-query-rows
-          group-idx-specs mark-dedup-preds
+          encode-head-srcs split-body load-facts check-plan-valid?
+          mark-dedup-preds
           list-to-i32 add-lit-bvars plan-order-loop partition-conds partition-negs
           ColSplit colsplit-kcols colsplit-ksrcs colsplit-ccols colsplit-csrcs
           colsplit-bcols colsplit-bvars-out colsplit-bset split-lit-cols
@@ -83,15 +83,6 @@
            ((svs (!vec str)) (vec)))
       (fill-val-table (ast/dlinterner-vals tab) 0 n ks ivs svs)))
 
-  ;; Bytewise string comparison returning -1, 0, or 1.
-  (def- str-cmp ((a str) (b str) (i i64) (la i64) (lb i64)) -> i64
-    (cond
-      ((and (fx>= i la) (fx>= i lb)) 0)
-      ((fx>= i la) -1)
-      ((fx>= i lb) 1)
-      (t (let ((ba (byte a i)) (bb (byte b i)))
-           (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (str-cmp a b (fx+ i 1) la lb)))))))
-
   ;; Returns atom kind (0=Int, 1=Sym, 2=Str) for any base or dynamically interned atom ID.
   (defmacro atom-kind (vt id)
     `(let ((ak--id ,id) (ak--vt ,vt))
@@ -125,7 +116,7 @@
           (t
            (let ((sa (vec-ref (valtable-svals vt) a))
                  (sb (vec-ref (valtable-svals vt) b)))
-             (str-cmp sa sb 0 (len sa) (len sb))))))))
+             (ast/cmp-bytes sa sb)))))))
 
   ;; Read-only comparison opcode evaluator (0:=, 1:!=, 2:<, 3:<=, 4:>, 5:>=) on atom IDs.
   (def eval-cmp ((m &i32-vec) (op i64) (vt ValTable) (a i64) (b i64)) -> bool
@@ -635,14 +626,58 @@
                             (ensure-ght m5 ncnt stride ngk)
                             (i32-vec-set m5 (fx+ ght res) ncnt))))))))))))))
 
+  ;; Join index on the innermost literal of a rule, built while the rule runs. Layout of x: x[0] = rows scanned so
+  ;; far (-1: do not build), x[1] = position in chk-cols of the key column (-1: not built), x[3+v] = start in x of
+  ;; the rows with key ID v, which end at x[4+v]. Rows keep their ascending order.
+
+  ;; First position from i on in csrcs of a variable bound by an earlier literal, or -1. A variable in bvars (searched
+  ;; from j on) is bound by the scanned row itself, so its slot holds no key before the scan.
+  (def- var-chk ((csrcs i32-vec) (bvars i32-vec) (i i64) (j i64)) -> i64
+    (if (fx>= i (i32-vec-len csrcs)) -1
+      (let ((src (i32-vec-ref csrcs i)))
+        (cond
+          ((fx< src 0) (var-chk csrcs bvars (fx+ i 1) 0))
+          ((fx>= j (i32-vec-len bvars)) i)
+          ((fx= (i32-vec-ref bvars j) src) (var-chk csrcs bvars (fx+ i 1) 0))
+          (t (var-chk csrcs bvars i (fx+ j 1)))))))
+
+  ;; Counts the rows i..cnt-1 per key ID v (read at p, p + ar and so on) in x[3+v].
+  (def- lidx-count ((m &i32-vec) (p i64) (ar i64) (i i64) (cnt i64) (x !i32-vec)) -> !i32-vec
+    (if (fx>= i cnt) x
+      (let* ((c (fx+ 3 (i32-vec-ref m p))) (k (fx+ (i32-vec-ref x c) 1)))
+        (lidx-count m (fx+ p ar) ar (fx+ i 1) cnt (i32-vec-set x c k)))))
+
+  ;; Places the rows i..0 at the end of their key's list, moving x[3+v] down to the list start.
+  (def- lidx-fill ((m &i32-vec) (p i64) (ar i64) (i i64) (x !i32-vec)) -> !i32-vec
+    (if (fx< i 0) x
+      (let* ((c (fx+ 3 (i32-vec-ref m p))) (k (fx- (i32-vec-ref x c) 1)))
+        (lidx-fill m (fx- p ar) ar (fx- i 1) (i32-vec-set (i32-vec-set x c k) k i)))))
+
+  ;; Accounts in x for one more scan of the innermost literal sl (cnt rows at tups). Builds the index on a column
+  ;; bound by an earlier literal once the scans have cost as much as building it does.
+  (def- lidx-enter ((m &i32-vec) (sl ScanLit) (tups i64) (cnt i64) (x !i32-vec)) -> !i32-vec
+    (let ((seen (i32-vec-ref x 0)) (d (i32-vec-ref m (ar/h-natoms))))
+      (cond
+        ((fx< seen 0) x)
+        ((fx< seen (fx+ d (fxshl cnt 1))) (i32-vec-set x 0 (fx+ seen cnt)))
+        (t
+         (let ((k (var-chk (scanlit-chk-srcs sl) (scanlit-bind-vars sl) 0 0)))
+           (if (fx< k 0)
+             (i32-vec-set x 0 -1)
+             (let* ((ar (scanlit-arity sl)) (p (fx+ tups (i32-vec-ref (scanlit-chk-cols sl) k))) (base (fx+ d 4))
+                    ((y !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make (fx+ base cnt) 0) 0 -1) 1 k))
+                    ((z !i32-vec) (ast/sum-counts (lidx-count m p ar 0 cnt y) 3 base base)))
+               (lidx-fill m (fx+ p (fx* (fx- cnt 1) ar)) ar (fx- cnt 1) z))))))))
+
   ;; Scans the innermost literal with its step budget in registers. A leading constant mismatch skips row binding.
-  (def- agg-scan-1lit! ((m !i32-vec) (row i64) (cnt i64) (tups i64) (ar i64) (rem i64) (sl ScanLit)
+  ;; Visits the rows row..cnt-1, or those listed in x[row..cnt) if by-idx.
+  (def- agg-scan-1lit! ((m !i32-vec) (row i64) (cnt i64) (x &i32-vec) (by-idx bool) (tups i64) (ar i64) (rem i64) (sl ScanLit)
                         (conds (vec CCond)) (negs (vec CNeg)) (ap AggPlan) (vt ValTable)) -> !i32-vec
     (cond
       ((or (fx>= row cnt) (not (fx= (i32-vec-ref m (ar/h-err)) 0))) (i32-vec-set m (ar/h-steps) rem))
       ((fx<= rem 0) (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
       (t
-       (let* ((rbase (fx+ tups (fx* row ar)))
+       (let* ((rbase (fx+ tups (fx* (if by-idx (i32-vec-ref x row) row) ar)))
               (ccols (scanlit-chk-cols sl))
               (csrcs (scanlit-chk-srcs sl))
               (ncc (i32-vec-len ccols))
@@ -675,7 +710,7 @@
                             (or (fx= (vec-len negs) 0) (agg-negs-ok? m1 negs 0 (vec-len negs))))
                      (agg-record-in-arena! m1 ap vt)
                      m1)))))
-         (agg-scan-1lit! m3 (fx+ row 1) cnt tups ar (fx- rem 1) sl conds negs ap vt)))))
+         (agg-scan-1lit! m3 (fx+ row 1) cnt x by-idx tups ar (fx- rem 1) sl conds negs ap vt)))))
 
   ;; Explicit continuation frame for O(1)-stack multi-literal aggregation and naive scans on Wasm32.
   (struct ScanFrame (row i64) (cnt i64) (d i64) (ar i64) (li i64))
@@ -688,33 +723,39 @@
          (agg-record-in-arena! avl--m ,ap ,vt)
          avl--m)))
 
-  ;; Self-tail-recursive O(1)-stack agg body scan VM (delegates innermost literal to zero-alloc agg-scan-1lit!).
+  ;; Self-tail-recursive O(1)-stack agg body scan VM (delegates innermost literal to zero-alloc agg-scan-1lit!). An
+  ;; indexed scan of the innermost literal still charges one step for each of its rows.
   (def- agg-scan-vm! ((m !i32-vec) (mode i64) (li i64) (row i64) (cnt i64) (d i64) (ar i64) (rem i64)
                       (stk (list ScanFrame)) (slits (vec ScanLit)) (nli i64)
-                      (conds (vec CCond)) (negs (vec CNeg)) (ap AggPlan) (vt ValTable)) -> !i32-vec
+                      (conds (vec CCond)) (negs (vec CNeg)) (ap AggPlan) (vt ValTable) (x !i32-vec)) -> !i32-vec
     (cond
       ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) (i32-vec-set m (ar/h-steps) rem))
       ((fx= mode 2)
        (if (null stk) (i32-vec-set m (ar/h-steps) rem)
          (let ((f (car stk)))
            (agg-scan-vm! m 1 (scanframe-li f) (scanframe-row f) (scanframe-cnt f)
-             (scanframe-d f) (scanframe-ar f) rem (cdr stk) slits nli conds negs ap vt))))
+             (scanframe-d f) (scanframe-ar f) rem (cdr stk) slits nli conds negs ap vt x))))
       ((fx= mode 0)
        (if (fx>= li nli)
-         (agg-scan-vm! (agg-vm-leaf! m conds negs ap vt) 2 0 0 0 0 0 rem stk slits nli conds negs ap vt)
+         (agg-scan-vm! (agg-vm-leaf! m conds negs ap vt) 2 0 0 0 0 0 rem stk slits nli conds negs ap vt x)
          (let* ((sl (vec-ref slits li)) (d0 (ar/rdesc m (scanlit-pred-id sl)))
                 (cnt0 (i32-vec-ref m (fx+ d0 1))))
            (cond
-             ((fx<= cnt0 0) (agg-scan-vm! m 2 0 0 0 0 0 rem stk slits nli conds negs ap vt))
+             ((fx<= cnt0 0) (agg-scan-vm! m 2 0 0 0 0 0 rem stk slits nli conds negs ap vt x))
              ((fx= li (fx- nli 1))
-              (let* ((tups0 (i32-vec-ref m (fx+ d0 3))) (ar0 (scanlit-arity sl))
-                     ((m1 !i32-vec) (agg-scan-1lit! m 0 cnt0 tups0 ar0 rem sl conds negs ap vt))
+              (let* ((tups0 (i32-vec-ref m (fx+ d0 3)))
+                     ((x1 !i32-vec) (if (fx> li 0) (lidx-enter m sl tups0 cnt0 x) x))
+                     (k (i32-vec-ref x1 1)) (by-idx (and (fx>= k 0) (fx>= rem cnt0)))
+                     (c (if by-idx (fx+ 3 (env-src m (i32-vec-ref (scanlit-chk-srcs sl) k))) 0))
+                     (lo (if by-idx (i32-vec-ref x1 c) 0)) (hi (if by-idx (i32-vec-ref x1 (fx+ c 1)) cnt0))
+                     ((m1 !i32-vec) (agg-scan-1lit! m lo hi x1 by-idx tups0 (scanlit-arity sl)
+                                      (fx- rem (fx- cnt0 (fx- hi lo))) sl conds negs ap vt))
                      (nrem (i32-vec-ref m1 (ar/h-steps))))
-                (agg-scan-vm! m1 2 0 0 0 0 0 nrem stk slits nli conds negs ap vt)))
-             (t (agg-scan-vm! m 1 li 0 cnt0 d0 (scanlit-arity sl) rem stk slits nli conds negs ap vt))))))
+                (agg-scan-vm! m1 2 0 0 0 0 0 nrem stk slits nli conds negs ap vt x1)))
+             (t (agg-scan-vm! m 1 li 0 cnt0 d0 (scanlit-arity sl) rem stk slits nli conds negs ap vt x))))))
       (t
        (cond
-         ((fx>= row cnt) (agg-scan-vm! m 2 0 0 0 0 0 rem stk slits nli conds negs ap vt))
+         ((fx>= row cnt) (agg-scan-vm! m 2 0 0 0 0 0 rem stk slits nli conds negs ap vt x))
          ((fx<= rem 0)
           (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
          (t
@@ -724,9 +765,9 @@
                  ((m1 !i32-vec) (bind-scan-vars! m rbase bcols (scanlit-bind-vars sl) 0 (i32-vec-len bcols)))
                  (ccols (scanlit-chk-cols sl)) (ncc (i32-vec-len ccols)) (nx (fx+ row 1)) (nrem (fx- rem 1)))
             (if (and (fx> ncc 0) (not (check-scan-cols? m1 rbase ccols (scanlit-chk-srcs sl) (fx- ncc 1))))
-              (agg-scan-vm! m1 1 li nx cnt d ar nrem stk slits nli conds negs ap vt)
+              (agg-scan-vm! m1 1 li nx cnt d ar nrem stk slits nli conds negs ap vt x)
               (let ((stk1 (if (fx< nx cnt) (cons (make-scanframe nx cnt d ar li) stk) stk)))
-                (agg-scan-vm! m1 0 (fx+ li 1) 0 0 0 0 nrem stk1 slits nli conds negs ap vt)))))))))
+                (agg-scan-vm! m1 0 (fx+ li 1) 0 0 0 0 nrem stk1 slits nli conds negs ap vt x)))))))))
 
   ;; Materializes group g's finalized head tuple into m[320..320+har), interning count/sum ints in place.
   (def- fill-agg-head! ((m !i32-vec) (gbase i64) (ngk i64) (i i64) (har i64) (ki i64) (ai i64)
@@ -810,7 +851,8 @@
                       (i32-vec-set (i32-vec-set (i32-vec-set mb (h-ght) goff) (h-ghord) dord) (h-gmask) -2))))
                 m0a))
              (rem0 (i32-vec-ref m0 (ar/h-steps)))
-             ((m1 !i32-vec) (agg-scan-vm! m0 0 0 0 0 0 0 rem0 nil slits (vec-len slits) conds cnegs ap vt))
+             ((m1 !i32-vec) (agg-scan-vm! m0 0 0 0 0 0 0 rem0 nil slits (vec-len slits) conds cnegs ap vt
+                                (i32-vec-set (i32-vec-make 2 0) 1 -1)))
              (gcnt (i32-vec-ref m1 (h-gcnt)))
              ((m2 !i32-vec) (if (and (fx= (i32-vec-ref m1 (ar/h-err)) 0) (fx> gcnt 0))
                               (commit-arena-groups! m1 0 gcnt ap (ast/dlinterner-int-ids tab))
@@ -1103,31 +1145,6 @@
            (check-plan-rules rules 0 nr pmap preds np)
            (check-plan-strata strata 0 (vec-len strata) np nr (map)))))
 
-  ;; Matches one decoded DlVal row against a query pattern vector.
-  (def- match-query-row ((row (vec ast/DlVal)) (pat (vec ast/DlTerm)) (i i64) (ar i64)
-                         (env (map str ast/DlVal))) -> bool
-    (if (fx>= i ar)
-      t
-      (let ((rv (vec-ref row i)))
-        (match (vec-ref pat i)
-          ((ast/DlConst cv)
-           (if (ast/dl-val-eq rv cv) (match-query-row row pat (fx+ i 1) ar env) nil))
-          ((ast/DlVar vn)
-            (cond
-              ((equal vn "_") (match-query-row row pat (fx+ i 1) ar env))
-              ((has env vn)
-               (if (ast/dl-val-eq rv (get env vn)) (match-query-row row pat (fx+ i 1) ar env) nil))
-              (t (match-query-row row pat (fx+ i 1) ar (put env vn rv)))))))))
-
-  ;; Filters sorted rows matching pattern pat.
-  (def filter-query-rows ((rows (list (vec ast/DlVal))) (pat (vec ast/DlTerm)) (ar i64)
-                          (acc (list (vec ast/DlVal)))) -> (list (vec ast/DlVal))
-    (if (null rows)
-      (reverse acc)
-      (let ((rw (car rows)))
-        (filter-query-rows (cdr rows) pat ar
-          (if (match-query-row rw pat 0 ar (map)) (cons rw acc) acc)))))
-
   ;; ---------------------------------------------------------------------------
   ;; Compile-time join-order planning & column classification (shared with datalog_eval)
   ;; ---------------------------------------------------------------------------
@@ -1284,32 +1301,6 @@
                        (cc (list i64)) (cs (list i64))
                        (bc (list i64)) (bv (list i64))) -> ColSplit
     (split-lit-cols-loop args i ar allow-idx prev-bvars cur-bvars vmap tab kc ks cc cs bc bv))
-
-  ;; Groups index specs consecutively by pred-id and builds temp-id -> final-id remapping.
-  (def- collect-pred-specs ((specs (list (pair i64 i32-vec))) (orig-id i64) (target-pid i64)
-                            (out-id i64) (remap (map i64 i64)) (acc (list (pair i64 i32-vec))))
-    -> (tuple (list (pair i64 i32-vec)) (map i64 i64) i64)
-    (if (null specs)
-      (vec acc remap out-id)
-      (let ((sp (car specs)))
-        (if (fx= (car sp) target-pid)
-          (collect-pred-specs (cdr specs) (fx+ orig-id 1) target-pid (fx+ out-id 1)
-            (put remap orig-id out-id) (cons sp acc))
-          (collect-pred-specs (cdr specs) (fx+ orig-id 1) target-pid out-id remap acc)))))
-
-  ;; Internal recursive loop grouping index specs across predicates p..np-1.
-  (def- group-idx-specs-core ((rev-specs (list (pair i64 i32-vec))) (p i64) (np i64) (out-id i64)
-                              (remap (map i64 i64)) (acc (list (pair i64 i32-vec))))
-    -> (pair (vec (pair i64 i32-vec)) (map i64 i64))
-    (if (fx>= p np)
-      (cons (apply vec (reverse acc)) remap)
-      (let ((res (collect-pred-specs rev-specs 0 p out-id remap acc)))
-        (group-idx-specs-core rev-specs (fx+ p 1) np (vec-ref res 2) (vec-ref res 1) (vec-ref res 0)))))
-
-  ;; Produces pred-grouped index specs and old->new index ID map for predicates 0..np-1.
-  (def group-idx-specs ((rev-specs (list (pair i64 i32-vec))) (np i64))
-    -> (pair (vec (pair i64 i32-vec)) (map i64 i64))
-    (group-idx-specs-core rev-specs 0 np 0 (map) nil))
 
   ;; Marks rdesc+13=1 for every predicate read in body[i..n) of a rule.
   (def- mark-body-reads ((m !i32-vec) (body (vec ast/DlLit)) (i i64) (n i64) (pmap (map str i64))) -> !i32-vec
