@@ -9,7 +9,8 @@
   (export BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span rfind-byte normalize-code-span
     inline-special-p scan-plain-inline scan-flat-clean flat-clean-special-p
     count-trailing-spaces repeat-byte-loop d-base flank-bits-range match-delims-loop
-    has-inline-syntax-p all-space-p DirectCfg direct-cfg raw-flat-p flat-check-lut stream-raw-inline stream-md-direct)
+    has-inline-syntax-p all-space-p DirectCfg direct-cfg raw-flat-p flat-check-lut stream-raw-inline stream-raw-from
+    stream-md-direct)
   ;; Broadcasts an 8-bit byte constant across all seven lanes of a 56-bit fixnum SWAR mask (zero BigInt).
   (defmacro swar7 (b) (* b 282578800148737))
   ;; Generates a static 256-byte RO-data inline-special LUT at macro-expansion time (\n ! & * < [ \ ] _ ` ~).
@@ -203,6 +204,10 @@
     (let* ((lut (flank-cls-lut)) (bc (if (fx> pos lo) (byte lut (byte s (fx- pos 1))) 1)) (ac (if (fx< run-end hi) (byte lut (byte s run-end)) 1)))
       (fxor (if (and (not (fx= ac 1)) (or (not (fx= ac 2)) (not (fx= bc 0)))) 1 0)
             (if (and (not (fx= bc 1)) (or (not (fx= bc 2)) (not (fx= ac 0)))) 2 0))))
+  ;; True when a run of ch with flanking flags fl can act on side (1 opens, 2 closes). A run that flanks both ways can do
+  ;; either unless ch is '_'; two such runs of one length (1 or 2) always match, since the rule of 3 needs a sum of 3 or 6.
+  (defmacro delim-side? (fl ch side)
+    `(let ((fl# ,fl)) (or (fx= fl# ,side) (and (fx= fl# 3) (not (fx= ,ch 95))))))
   ;; Generates a 256-byte RO-data LUT for simple ASCII URL scanning: 0=valid URL byte, 1=')' or ' ', 2=invalid/bail.
   (defmacro make-url-stop-lut ()
     (let ((go (lambda (self i acc) (if (= i 256) (bytes-concat (reverse acc))
@@ -305,8 +310,13 @@
               ((fx= c 32) (if (or (fx= i start) prev-sp) -1 (scan-norm-ref-tail s (fx+ i 1) lim start t)))
               ((ws-p c) -1) (t (scan-norm-ref-tail s (fx+ i 1) lim start nil))))))
   ;; Pure read-only fallback byte search for scan-delim-end so stream-flat-inline keeps 0 [pwf] proof_killed fallbacks.
+  ;; It steps over code spans. The body streamer rejects a body with a free ch in it, so any hit is safe to try.
   (def- scan-delim-dirty ((s str) (i i64) (hi i64) (ch i64)) -> i64
-    (cond ((fx>= i hi) -1) ((fx= (byte s i) ch) i) (t (scan-delim-dirty s (fx+ i 1) hi ch))))
+    (if (fx>= i hi) -1
+      (let ((b (byte s i)))
+        (cond ((fx= b ch) i)
+              ((fx= b 96) (let ((q (bytes-find-byte-in s (fx+ i 1) hi 96))) (scan-delim-dirty s (fx+ (if (fx< q 0) i q) 1) hi ch)))
+              (t (scan-delim-dirty s (fx+ i 1) hi ch))))))
   ;; Single-pass scanner for emphasis/strikethrough body s[i..hi) up to delimiter ch:
   ;; returns (q | (1<<27)) when every byte in s[i..q) is HTML-clean (skips stream-flat-body), else q or -1.
   (def- scan-delim-end ((s str) (i i64) (hi i64) (ch i64) (lut str)) -> i64
@@ -315,7 +325,7 @@
         (cond
           ((fx= b ch) (fxor i (fxshl 1 27)))
           ((fx= (byte lut b) 0) (scan-delim-end s (fx+ i 1) hi ch lut))
-          (t (scan-delim-dirty s (fx+ i 1) hi ch))))))
+          (t (scan-delim-dirty s i hi ch))))))
   ;; Skips clean 8-byte words of an emphasis/strikethrough body, then runs scan-delim-end from the first special byte.
   (def- scan-delim-words ((s str) (i i64) (hi i64) (ch i64) (lut str)) -> i64
     (if (fx< (fx- hi i) 8) (scan-delim-end s i hi ch lut)
@@ -576,9 +586,6 @@
                 ((s1 !strbuf) (case c (60 (push-lit! sb "&lt;")) (62 (push-lit! sb "&gt;")) (38 (push-lit! sb "&amp;"))
                                 (34 (push-lit! sb "&quot;")) (39 (push-lit! sb "&#39;")) (else (strbuf-push-byte! sb c)))))
            (push-esc-pwf! s1 s (fx+ i 1) hi)))))
-  ;; Bounded SWAR8 HTML escaper delegating to PWF param-0 push-esc-pwf! (strict O(hi - i)).
-  (def- push-esc-u64! ((s str) (i i64) (hi i64) (sb !strbuf)) -> !strbuf
-    (push-esc-pwf! sb s i hi))
   ;; Updates adaptive gate bc[519] and strict O(n) miss-byte budget bc[520] after a cache probe result r (-1/0/1).
   (def- bc-account! ((bc !i64-vec) (r i64) (clen i64)) -> !i64-vec
     (let ((b263 (i64-vec-ref bc 519)) (b264 (i64-vec-ref bc 520)))
@@ -654,9 +661,6 @@
          (if (not (u64= m 0)) (fx+ pos (fxshr (i64-ctz m) 3))
            (let ((nl (bytes-find-byte-in s (fx+ pos 8) n 10))) (if (fx< nl 0) n nl)))))
       (t (let ((nl (bytes-find-byte-in s pos n 10))) (if (fx< nl 0) n nl)))))
-  ;; Bounded byte search delegating directly to SIMD bytes-find-byte-in.
-  (def- find-byte-fast ((s str) (i i64) (end i64) (ch i64)) -> i64
-    (if (fx>= i end) -1 (bytes-find-byte-in s i end ch)))
   ;; Invariant configuration bundle for 1-pass zero-tape streaming with pre-rendered ref link open-tag cache.
   (struct DirectCfg (n i64) (max-tc i64) (exp-refs i64) (md i64) (hb bool) (cap i64) (factor i64)
           (refs (map str (pair str str))) (flut str) (clut str)
@@ -676,10 +680,10 @@
   ;; Pre-formats one `<a href="escaped-url"[ title="escaped-title"]>` string for a ref-def entry.
   (def- format-ref-open-tag ((url str) (title str)) -> str
     (let* (((sb !strbuf) (strbuf-new (fx+ 24 (fx+ (len url) (len title)))))
-           ((s1 !strbuf) (push-esc-u64! url 0 (len url) (push-lit! sb "<a href=\"")))
+           ((s1 !strbuf) (push-esc-pwf! (push-lit! sb "<a href=\"") url 0 (len url)))
            ((s2 !strbuf) (strbuf-push-byte! s1 34))
            ((s3 !strbuf) (if (fx= (len title) 0) s2
-                           (strbuf-push-byte! (push-esc-u64! title 0 (len title) (push-lit! s2 " title=\"")) 34))))
+                           (strbuf-push-byte! (push-esc-pwf! (push-lit! s2 " title=\"") title 0 (len title)) 34))))
       (strbuf-to-str (strbuf-push-byte! s3 62))))
   ;; Populates pre-rendered ref open-tag cache (64-slot direct-mapped vecs + map fallback) and computes max expansion factor.
   (def- build-ref-cache ((ks (list str)) (refs (map str (pair str str)))
@@ -818,7 +822,7 @@
             ((and (fx= b1 91) (not (null (directcfg-rkeys cfg))))
              (let* ((r0 (fx+ p1 1))
                     (rlim (if (fx< (fx+ r0 1000) end) (fx+ r0 1000) end))
-                    (r1 (find-byte-fast s r0 rlim 93)))
+                    (r1 (bytes-find-byte-in s r0 rlim 93)))
                (if (or (fx<= r1 r0) (not (norm-label-range-p s r0 r1 r0 nil))) (sb-bail3 sb)
                  (let ((tag (lookup-ref-tag s r0 r1 cfg)))
                    (if (null tag) (sb-bail3 sb)
@@ -985,10 +989,10 @@
               ((or (fx= c 42) (fx= c 95) (fx= c 126))
                (if (fx> (fx+ (fxshr dcnt-an 1) 2) 500000) (sb-bail3 sb1)
                  (let* ((lo (fxand lodc 268435455)) (k2 (count-123 s j hi c)) (r1 (fx+ j k2)))
-                   (if (or (fx> k2 2) (not (fx= (flank-bits-range s lo hi j r1) 1))) (sb-bail3 sb1)
+                   (if (or (fx> k2 2) (not (delim-side? (flank-bits-range s lo hi j r1) c 1))) (sb-bail3 sb1)
                      (let* ((dpk (if (fx< (fx- hi r1) 8) (scan-delim-end s r1 hi c clut) (scan-delim-words s r1 hi c clut)))
                             (q (if (fx< dpk 0) -1 (fxand dpk 134217727))))
-                       (if (or (fx<= q r1) (not (fx= (count-123 s q hi c) k2)) (not (fx= (flank-bits-range s lo hi q (fx+ q k2)) 2)))
+                       (if (or (fx<= q r1) (not (fx= (count-123 s q hi c) k2)) (not (delim-side? (flank-bits-range s lo hi q (fx+ q k2)) c 2)))
                          (sb-bail3 sb1)
                          (let* (((s1 !strbuf) (cond ((fx= c 126) (push-lit! sb1 "<del>")) ((fx= k2 2) (push-lit! sb1 "<strong>")) (t (push-lit! sb1 "<em>"))))
                                 ((s2 !strbuf) (if (fx> (fxshr dpk 27) 0) (strbuf-push-slice! s1 s r1 q)
@@ -1488,9 +1492,9 @@
   ;; Pure cold non-f3 fence-opener metadata parser returning (values ok il ih fl fmtag) (keeps stream-blocks-loop compact in L1-I).
   (def- parse-fence-open ((s str) (p i64) (eol i64) (ind i64) (ch i64)) -> (values i64 i64 i64 i64 i64)
     (let* ((fl (count-byte-run s p eol ch)) (af (fx+ p fl)))
-      (if (not (and (fx>= fl 3) (or (fx= ch 126) (fx< (find-byte-fast s af eol 96) 0)))) (values 2 0 0 0 0)
+      (if (not (and (fx>= fl 3) (or (fx= ch 126) (fx< (bytes-find-byte-in s af eol 96) 0)))) (values 2 0 0 0 0)
         (let* ((il (d-hws-fwd s af eol)) (ih0 (d-hws-bwd s il eol)) (ih (scan-first-word-end s il ih0)))
-          (if (or (fx> ind 0) (fx>= (find-byte-fast s il ih0 92) 0) (fx>= (find-byte-fast s il ih0 38) 0)) (values 0 0 0 0 0)
+          (if (or (fx> ind 0) (fx>= (bytes-find-byte-in s il ih0 92) 0) (fx>= (bytes-find-byte-in s il ih0 38) 0)) (values 0 0 0 0 0)
             (values 1 il ih fl (fxor 5 (fxor (fxshl ch 4) (fxshl fl 12)))))))))
   ;; Macro handling fenced code block opening via open-ended tail+closing-fence bcache (zero call on common ``` f3!).
   (defmacro sbl-fence! (s pos p eol nxt n ind ch sb bc cfg cap)
@@ -1762,30 +1766,37 @@
                      (t -1))))
           (if (fx< nx 0) nil (raw-flat-p s nx n lut))))))
   ;; Streams the lines of raw inline s[lo..hi) into sb; bails (len <= 3) on any line stream-flat-inline rejects.
+  ;; s[lo..i) is clean text of the first line that sb already holds.
   ;; A line break drops the spaces before it and is hard after two of them or a backslash, which must be unescaped.
   ;; A line that ends in a reference to a space (&#32; or &#x20;) bails too: see raw-flat-p.
-  (def- stream-raw-lines ((sb !strbuf) (s str) (lo i64) (hi i64) (nest i64) (cfg DirectCfg)) -> !strbuf
-    (let* ((e (d-eol s lo hi)) (last (fx>= e hi))
+  (def- stream-raw-lines ((sb !strbuf) (s str) (lo i64) (i i64) (hi i64) (nest i64) (cfg DirectCfg)) -> !strbuf
+    (let* ((e (d-eol s i hi)) (last (fx>= e hi))
            (bs (and (fx> e lo) (fx= (byte s (fx- e 1)) 92)))
            (te (cond (last hi) (bs (fx- e 1)) (t (d-hws-bwd s lo e))))
-           ((s1 !strbuf) (stream-flat-inline sb s lo te (fxor lo nest) cfg)))
+           ((s1 !strbuf) (stream-flat-inline sb s i te (fxor lo nest) cfg)))
       (cond
         ((or last (fx<= (strbuf-len s1) 3)) s1)
-        ((or (fx= te lo) (fx= (byte s (fx- te 1)) 92) (fx>= (bytes-find-byte-in s te e 9) 0)
+        ((or (fx= te lo) (fx= (byte s (fx- te 1)) 92) (and (fx< te e) (fx>= (bytes-find-byte-in s te e 9) 0))
              ;; The last three bytes as a little-endian number: "32;" is 3879475 and "20;" is 3878962.
              (and (fx>= (fx- te lo) 5) (let ((w (fxshr (bytes-u32-at s (fx- te 4)) 8))) (or (fx= w 3879475) (fx= w 3878962)))))
          (sb-bail3 s1))
-        (t (stream-raw-lines (strbuf-push-str! s1 (if (or bs (fx> (fx- e te) 1) (directcfg-hb cfg)) "<br />\n" "\n"))
-             s (d-hws-fwd s (fx+ e 1) hi) hi nest cfg)))))
+        (t (let ((nx (d-hws-fwd s (fx+ e 1) hi)))
+             (stream-raw-lines (strbuf-push-str! s1 (if (or bs (fx> (fx- e te) 1) (directcfg-hb cfg)) "<br />\n" "\n"))
+               s nx nx hi nest cfg))))))
   ;; Renders raw inline s at depth d in one pass: 4 filler bytes and the HTML, or at most 4 bytes when it needs the full
   ;; inline parser. Strings of 256 KiB or more always do, so the delimiter cap stays exact, and so do those whose worst
   ;; case (factor covers the longest reference tag) may not fit the output cap after the used bytes already written.
-  (def- stream-raw-inline ((s str) (d i64) (used i64) (cfg DirectCfg)) -> str
-    (let ((n (string-length s)) (md (directcfg-md cfg)))
+  ;; first is the offset of the first special byte of s. The text before it is copied here, unless a line break is first:
+  ;; the spaces before that one are not output.
+  (def- stream-raw-from ((s str) (first i64) (d i64) (used i64) (cfg DirectCfg)) -> str
+    (let ((n (string-length s)) (md (directcfg-md cfg)) (i (if (and (fx< first (string-length s)) (fx= (byte s first) 10)) 0 first)))
       (if (or (fx>= n 262144) (fx> (fx+ (fx* n (directcfg-factor cfg)) 64) (fx- (directcfg-cap cfg) used))) ""
         (strbuf-to-str
-          (stream-raw-lines (strbuf-push-u32! (strbuf-new (fx+ (fx* n 2) 64)) 0) s 0 n
+          (stream-raw-lines (strbuf-push-slice! (strbuf-push-u32! (strbuf-new (fx+ (fx* n 2) 64)) 0) s 0 i) s 0 i n
             (fxshl (cond ((fx>= d md) 0) ((fx< (fx+ d 1) md) 2) (t 1)) 28) cfg)))))
+  ;; stream-raw-from for a string that has not been scanned yet.
+  (def- stream-raw-inline ((s str) (d i64) (used i64) (cfg DirectCfg)) -> str
+    (stream-raw-from s (scan-flat-clean s 0 (string-length s)) d used cfg))
   ;; Builds the streaming configuration, pre-rendering the open tag of every reference definition.
   ;; exp-refs is the definition count a whole-document stream must see, or -1 for raw inline strings.
   (def- direct-cfg ((n i64) (refs (map str (pair str str))) (exp-refs i64) (md i64) (max-tc i64) (hb bool) (cap i64)) -> DirectCfg
