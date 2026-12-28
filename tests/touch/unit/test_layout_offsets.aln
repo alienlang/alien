@@ -16,7 +16,8 @@
         "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ampw" "ambcheader" "amcodeslot" "amturn" "amappstats" "amapp"
         "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth" "amambpstreamreader" "amambshostgate"
         "amvarlist" "amvarlistwindow" "amanimengine" "amanimout" "amspringconfig" "amprimsection" "amprimpinned"
-        "ambpop"))
+        "ambpop" "amwave3envblock" "amtreehdr" "amtprop" "amtbind" "amtpresent" "ammkey" "ambcview" "amflexitem"
+        "amlazyin" "amlazyout" "amstrobj" "amvecobj" "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj" "nodeidx"))
 
 ;; Force inclusion of the C headers that own the bridge records and constants.
 (def- web-headers () -> (list str)
@@ -55,7 +56,7 @@
         ((and (s/contains line "!DICompositeType(tag: DW_TAG_structure_type,") (has ids id))
          (layout (cdr lines) ids (put m (cat (get ids id) ".size") (number line "size: " -1))))
         ((and (s/contains line "!DIDerivedType(tag: DW_TAG_member,") (not (equal scope "")))
-         (let ((path (cat scope "." (if (equal field "abi_pad") "_pad" field))))
+         (let ((path (cat scope "." (if (member field '("abi_pad" "abi_pad1")) (sub field 3 (len field)) field))))
            (layout (cdr lines) ids (put (put m (cat path ".size") (number line "size: " -1))
                                          (cat path ".offset") (number line "offset: " 0)))))
         (t (layout (cdr lines) ids m))))))
@@ -69,7 +70,8 @@
         (progn (print (cat "[FAIL] " key ": " kind " reports " (str x) " bits, other layout reports " (str y)))
                (compare kind (cdr keys) a b (+ bad 1)))))))
 
-;; Capture Clang's record/member metadata, including otherwise unused types in the headers.
+;; Capture Clang's record/member metadata, including otherwise unused types. am_runtime.c has the engine's private records
+;; and includes every header that declares the others.
 (def- clang-dump ((clang str) (target str) (header str) (flags (list str))) -> str (!exec !io)
   (let ((r (sh/exec-cmd (append (list clang (cat "--target=" target) "-ffreestanding" "-x" "c" "-g"
                                      "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-S" "-emit-llvm"
@@ -179,7 +181,7 @@
                               "--emit-struct-defs" "--emit-header" header "--out-obj" (cat dir "/layouts.o")) "")))
     (if (not (= (at r 0) 0)) (progn (print-err (cat "[FAIL] " atgt ": " (at r 2))) 1)
       (let* ((c-flags (append flags (web-headers)))
-             (dump (clang-dump clang ct "ext/touch/core/am_runtime.h" c-flags))
+             (dump (clang-dump clang ct "ext/touch/core/am_runtime.c" c-flags))
              (release (member "-DALIEN_TOUCH_RELEASE" flags))
              (wanted (if release (release-records (records)) (records)))
              (c (read-dump dump (records))) (alien (read-dump (clang-dump clang ct header nil) wanted))
@@ -202,7 +204,7 @@
     (append (list "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS") flags)))
 
 ;; Emit the shared declarations verbatim, and AmBpOp from the core leaf, which fills one in and is built without them.
-;; Their abi_pad fields are the C ones named _pad.
+;; Their abi_pad and abi_pad1 fields are the C ones named _pad and _pad1.
 (def- check-all ((dir str) (clang str)) -> i64 (!exec !io !fs !fs-ro)
   (let ((src (read-file "ext/touch/core/am_layouts.als"))
         (op (part (read-file "lib/touch/am_core_leaf_s.aln") "(struct-layout AmBpOp " "\n\n")))
