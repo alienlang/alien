@@ -185,35 +185,37 @@
   (def- (opt-req a) ((v (? a))) -> (res/Result a i64)
     (if (null v) (res/Err (STATUS-BAD-REQUEST)) (res/Ok v)))
 
-  ;; Decode an MvList of MvStr into a list of strings (nil on bad request).
-  (def- mv-to-str-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list str))) -> (? (list str))
-    (if (fx>= i n)
-      (reverse acc)
-      (let ((s (mv-as-str (vec-ref xs i))))
-        (if (null s) nil (mv-to-str-loop xs (fx+ i 1) n (cons s acc))))))
+  ;; Walk the vector backward to build the ordered list with one cons per string.
+  (def- mv-to-str-loop ((xs (vec pr/Mv)) (i i64) (acc (list str))) -> (? (list str))
+    (if (fx< i 0)
+      acc
+      (match (vec-ref xs i)
+        ((pr/MvStr s) (mv-to-str-loop xs (fx- i 1) (cons s acc)))
+        (_ nil))))
 
   ;; Decode an MvList of MvStr values.
   (def mv-to-str-list ((v pr/Mv)) -> (res/Result (list str) i64)
-    (let ((xs (mv-as-list v)))
-      (cond
-        ((null xs) (res/Err (STATUS-BAD-REQUEST)))
-        ((fx= (vec-len xs) 0) (res/Ok nil))
-        (t (opt-req (mv-to-str-loop xs 0 (vec-len xs) nil))))))
+    (match v
+      ((pr/MvList xs)
+       (let ((last (fx- (vec-len xs) 1)))
+         (if (fx< last 0) (res/Ok nil) (opt-req (mv-to-str-loop xs last nil)))))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
 
-  ;; Decode an MvList of MvInt into a list of i64 values (nil on bad request).
-  (def- mv-to-i64-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list i64))) -> (? (list i64))
-    (if (fx>= i n)
-      (reverse acc)
-      (let ((k (mv-as-int (vec-ref xs i))))
-        (if (null k) nil (mv-to-i64-loop xs (fx+ i 1) n (cons k acc))))))
+  ;; Walk the vector backward and match MvInt directly to avoid optional boxing.
+  (def- mv-to-i64-loop ((xs (vec pr/Mv)) (i i64) (acc (list i64))) -> (? (list i64))
+    (if (fx< i 0)
+      acc
+      (match (vec-ref xs i)
+        ((pr/MvInt k) (mv-to-i64-loop xs (fx- i 1) (cons k acc)))
+        (_ nil))))
 
   ;; Decode an MvList of MvInt values.
   (def mv-to-i64-list ((v pr/Mv)) -> (res/Result (list i64) i64)
-    (let ((xs (mv-as-list v)))
-      (cond
-        ((null xs) (res/Err (STATUS-BAD-REQUEST)))
-        ((fx= (vec-len xs) 0) (res/Ok nil))
-        (t (opt-req (mv-to-i64-loop xs 0 (vec-len xs) nil))))))
+    (match v
+      ((pr/MvList xs)
+       (let ((last (fx- (vec-len xs) 1)))
+         (if (fx< last 0) (res/Ok nil) (opt-req (mv-to-i64-loop xs last nil)))))
+      (_ (res/Err (STATUS-BAD-REQUEST)))))
 
   ;; ---------------------------------------------------------------------------
   ;; DbVal & DbRow Converters
@@ -291,33 +293,25 @@
       ((fx= tag 0) 'i64) ((fx= tag 1) 'f64) ((fx= tag 2) 'bool)
       ((fx= tag 3) 'str) ((fx= tag 4) 'bytes) (t nil)))
 
-  ;; Decode one column descriptor [col-id, name, type-tag, nullable, has-max-bytes, max-bytes, has-range, min, max].
-  (def- dec-col-item ((v pr/Mv)) -> (? (pair (pair i64 dbt/ColDef) val/ColLimit))
-    (let ((xs (mv-as-list v)))
-      (if (or (null xs) (not (fx= (vec-len xs) 9)))
-        nil
-        (let ((cid (mv-as-int (vec-ref xs 0))) (nm (mv-as-str (vec-ref xs 1))) (tt (mv-as-int (vec-ref xs 2)))
-              (nul (mv-as-bool-tag (vec-ref xs 3))) (hmb (mv-as-bool-tag (vec-ref xs 4))) (mb (mv-as-int (vec-ref xs 5)))
-              (hr (mv-as-bool-tag (vec-ref xs 6))) (mn (mv-as-int (vec-ref xs 7))) (mx (mv-as-int (vec-ref xs 8))))
-          (if (or (null cid) (null nm) (null tt) (fx< nul 0) (fx< hmb 0) (null mb) (fx< hr 0) (null mn) (null mx))
-            nil
-            (let ((sym0 (col-tag-sym tt)))
-              (if (null sym0)
-                nil
-                (cons (cons cid (dbt/make-coldef nm sym0 (fx= nul 1) ""))
-                      (val/make-collimit (fx= hmb 1) mb (fx= hr 1) mn mx)))))))))
-
-  ;; Decode all column descriptors into (cols, col-ids-vec, limits-vec), or nil on error.
-  (def- dec-cols-loop ((xs (vec pr/Mv)) (i i64) (n i64) (cols (list dbt/ColDef))
+  ;; Fill column ids and limits at their wire indexes while building the schema list backward.
+  (def- dec-cols-loop ((xs (vec pr/Mv)) (i i64) (cols (list dbt/ColDef))
                        (cids (!vec i64)) (lims (!vec val/ColLimit)))
       -> (? (pair (list dbt/ColDef) (pair (vec i64) (vec val/ColLimit))))
-    (if (fx>= i n)
-      (cons (reverse cols) (cons cids lims))
-      (let ((pr0 (dec-col-item (vec-ref xs i))))
-        (if (null pr0)
+    (if (fx< i 0)
+      (cons cols (cons cids lims))
+      (let ((item (mv-as-list (vec-ref xs i))))
+        (if (or (null item) (not (fx= (vec-len item) 9)))
           nil
-          (dec-cols-loop xs (fx+ i 1) n (cons (cdr (car pr0)) cols)
-                         (vec-set cids i (car (car pr0))) (vec-set lims i (cdr pr0)))))))
+          (let ((cid (mv-as-int (vec-ref item 0))) (nm (mv-as-str (vec-ref item 1))) (tt (mv-as-int (vec-ref item 2)))
+                (nul (mv-as-bool-tag (vec-ref item 3))) (hmb (mv-as-bool-tag (vec-ref item 4))) (mb (mv-as-int (vec-ref item 5)))
+                (hr (mv-as-bool-tag (vec-ref item 6))) (mn (mv-as-int (vec-ref item 7))) (mx (mv-as-int (vec-ref item 8))))
+            (if (or (null cid) (null nm) (null tt) (fx< nul 0) (fx< hmb 0) (null mb) (fx< hr 0) (null mn) (null mx))
+              nil
+              (let ((sym0 (col-tag-sym tt)))
+                (if (null sym0)
+                  nil
+                  (dec-cols-loop xs (fx- i 1) (cons (dbt/make-coldef nm sym0 (fx= nul 1) "") cols)
+                    (vec-set cids i cid) (vec-set lims i (val/make-collimit (fx= hmb 1) mb (fx= hr 1) mn mx)))))))))))
 
   ;; Decode a MobileTable from [tid, name, version, pk-col, sync-gran-tag, extra-local-structs, cols-list] (nil on err).
   (def- mv-to-mobile-table ((v pr/Mv)) -> (? val/MobileTable)
@@ -333,18 +327,18 @@
             (let* ((n (vec-len cls))
                    (gran (cond ((fx= gt 0) (val/SyncLocal)) ((fx= gt 1) (val/SyncCell)) (t (val/SyncRow))))
                    (smode (cond ((fx= gt 0) 'local) ((fx= gt 1) 'cell) (t 'row)))
-                   (cp (dec-cols-loop cls 0 n nil (vec-make n 0) (vec-make n (val/col-limit-none)))))
+                   (cp (dec-cols-loop cls (fx- n 1) nil (vec-make n 0) (vec-make n (val/col-limit-none)))))
               (if (null cp)
                 nil
                 (val/make-mobiletable (dbt/make-tableschema tid nm ver pkc (car cp) nil smode)
                                       (car (cdr cp)) (cdr (cdr cp)) gran nil ext))))))))
 
   ;; Decode a list of MobileTable descriptors from an MvList (nil on error).
-  (def- dec-tables-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list val/MobileTable))) -> (? (list val/MobileTable))
-    (if (fx>= i n)
-      (reverse acc)
+  (def- dec-tables-loop ((xs (vec pr/Mv)) (i i64) (acc (list val/MobileTable))) -> (? (list val/MobileTable))
+    (if (fx< i 0)
+      acc
       (let ((mt (mv-to-mobile-table (vec-ref xs i))))
-        (if (null mt) nil (dec-tables-loop xs (fx+ i 1) n (cons mt acc))))))
+        (if (null mt) nil (dec-tables-loop xs (fx- i 1) (cons mt acc))))))
 
   ;; Decode a list of MobileTable values from an MvList (0..256 tables).
   (def mv-to-mobile-tables ((v pr/Mv)) -> (res/Result (list val/MobileTable) i64)
@@ -352,7 +346,7 @@
       (cond
         ((or (null xs) (fx> (vec-len xs) (val/MAX-TABLES))) (res/Err (STATUS-BAD-REQUEST)))
         ((fx= (vec-len xs) 0) (res/Ok nil))
-        (t (opt-req (dec-tables-loop xs 0 (vec-len xs) nil))))))
+        (t (opt-req (dec-tables-loop xs (fx- (vec-len xs) 1) nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Query Plan Decoders (AccessPath, QPred, SortKey, PageSpec, AggOp, QryBudget)
@@ -375,11 +369,11 @@
               (t nil)))))))
 
   ;; Decode an MvList of DbVal literals for QPredIn (nil on bad element).
-  (def- dec-in-vals ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list dbt/DbVal))) -> (? (list dbt/DbVal))
-    (if (fx>= i n)
-      (reverse acc)
+  (def- dec-in-vals ((xs (vec pr/Mv)) (i i64) (acc (list dbt/DbVal))) -> (? (list dbt/DbVal))
+    (if (fx< i 0)
+      acc
       (let ((dv (mv-to-dbval-opt (vec-ref xs i))))
-        (if (null dv) nil (dec-in-vals xs (fx+ i 1) n (cons dv acc))))))
+        (if (null dv) nil (dec-in-vals xs (fx- i 1) (cons dv acc))))))
 
   ;; Decode a comparison predicate node [kind, col, dbval] for kinds 1..6 (nil on bad request).
   (def- dec-cmp-pred ((k i64) (xs (vec pr/Mv))) -> (? qr/QPred)
@@ -423,7 +417,7 @@
                     nil)
                    ((fx= (vec-len vs) 0) (qr/QPredIn col nil))
                    (t
-                    (let ((dvs (dec-in-vals vs 0 (vec-len vs) nil))) (if (null dvs) nil (qr/QPredIn col dvs)))))))
+                    (let ((dvs (dec-in-vals vs (fx- (vec-len vs) 1) nil))) (if (null dvs) nil (qr/QPredIn col dvs)))))))
               ((and (or (fx= k 10) (fx= k 11)) (fx= n 3))
                (let ((pa (dec-pred-rec (vec-ref xs 1) (fx+ depth 1))))
                  (if (null pa)
@@ -442,16 +436,16 @@
   (def mv-to-pred ((v pr/Mv)) -> (res/Result qr/QPred i64) (opt-req (dec-pred-rec v 1)))
 
   ;; Decode a list of SortKey descriptors [[col, desc, nulls-last], ...] (nil on bad request).
-  (def- dec-sorts-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list qr/SortKey))) -> (? (list qr/SortKey))
-    (if (fx>= i n)
-      (reverse acc)
+  (def- dec-sorts-loop ((xs (vec pr/Mv)) (i i64) (acc (list qr/SortKey))) -> (? (list qr/SortKey))
+    (if (fx< i 0)
+      acc
       (let ((sk (mv-as-list (vec-ref xs i))))
         (if (or (null sk) (not (fx= (vec-len sk) 3)))
           nil
           (let ((c (mv-as-int (vec-ref sk 0))) (d (mv-as-bool-tag (vec-ref sk 1))) (nl (mv-as-bool-tag (vec-ref sk 2))))
             (if (or (null c) (fx< d 0) (fx< nl 0))
               nil
-              (dec-sorts-loop xs (fx+ i 1) n (cons (qr/make-sortkey c (fx= d 1) (fx= nl 1)) acc))))))))
+              (dec-sorts-loop xs (fx- i 1) (cons (qr/make-sortkey c (fx= d 1) (fx= nl 1)) acc))))))))
 
   ;; Decode an MvList of SortKeys (at most QRY-MAX-SORT-KEYS).
   (def mv-to-sort-keys ((v pr/Mv)) -> (res/Result (list qr/SortKey) i64)
@@ -461,7 +455,7 @@
        (cond
          ((fx> (vec-len xs) (qr/QRY-MAX-SORT-KEYS)) (res/Err (STATUS-BAD-REQUEST)))
          ((fx= (vec-len xs) 0) (res/Ok nil))
-         (t (opt-req (dec-sorts-loop xs 0 (vec-len xs) nil)))))
+         (t (opt-req (dec-sorts-loop xs (fx- (vec-len xs) 1) nil)))))
       (_ (res/Err (STATUS-BAD-REQUEST)))))
 
   ;; Decode PageSpec: [0, limit]=PageAll; [1, has-after, after-pk, limit]=PagePkCursor;
@@ -504,11 +498,11 @@
             (t nil))))))
 
   ;; Decode a list of AggOps (up to QRY-MAX-AGG-OPS; nil on bad request).
-  (def- dec-aggs-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list qr/AggOp))) -> (? (list qr/AggOp))
-    (if (fx>= i n)
-      (reverse acc)
+  (def- dec-aggs-loop ((xs (vec pr/Mv)) (i i64) (acc (list qr/AggOp))) -> (? (list qr/AggOp))
+    (if (fx< i 0)
+      acc
       (let ((op (dec-agg-op (vec-ref xs i))))
-        (if (null op) nil (dec-aggs-loop xs (fx+ i 1) n (cons op acc))))))
+        (if (null op) nil (dec-aggs-loop xs (fx- i 1) (cons op acc))))))
 
   ;; Decode an MvList of AggOp items.
   (def mv-to-agg-ops ((v pr/Mv)) -> (res/Result (list qr/AggOp) i64)
@@ -516,7 +510,7 @@
       (cond
         ((or (null xs) (fx> (vec-len xs) (qr/QRY-MAX-AGG-OPS))) (res/Err (STATUS-BAD-REQUEST)))
         ((fx= (vec-len xs) 0) (res/Ok nil))
-        (t (opt-req (dec-aggs-loop xs 0 (vec-len xs) nil))))))
+        (t (opt-req (dec-aggs-loop xs (fx- (vec-len xs) 1) nil))))))
 
   ;; Decode QryBudget from null (default) or [max-work, max-heap, max-rows].
   (def mv-to-qry-budget ((v pr/Mv)) -> (res/Result qr/QryBudget i64)
@@ -580,9 +574,9 @@
       (if (fx= n 0) (mv-list-0) (pr/MvList (logs-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
 
   ;; Decode a list of StructEntry values from an MvList (nil on bad request).
-  (def- dec-structs-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list sg/StructEntry))) -> (? (list sg/StructEntry))
-    (if (fx>= i n)
-      (reverse acc)
+  (def- dec-structs-loop ((xs (vec pr/Mv)) (i i64) (acc (list sg/StructEntry))) -> (? (list sg/StructEntry))
+    (if (fx< i 0)
+      acc
       (let ((e (mv-as-list (vec-ref xs i))))
         (if (or (null e) (not (fx= (vec-len e) 4)))
           nil
@@ -590,7 +584,7 @@
                 (k (mv-as-int (vec-ref e 2))) (av (mv-as-bool-tag (vec-ref e 3))))
             (if (or (null id) (null dv) (null k) (fx< av 0))
               nil
-              (dec-structs-loop xs (fx+ i 1) n (cons (sg/make-structentry id dv k (fx= av 1)) acc))))))))
+              (dec-structs-loop xs (fx- i 1) (cons (sg/make-structentry id dv k (fx= av 1)) acc))))))))
 
   ;; Decode StructEntry list from MvList (max ADMN-MAX-STRUCTS).
   (def mv-to-struct-entries ((v pr/Mv)) -> (res/Result (list sg/StructEntry) i64)
@@ -600,7 +594,7 @@
        (cond
          ((fx> (vec-len xs) (sg/ADMN-MAX-STRUCTS)) (res/Err (STATUS-BAD-REQUEST)))
          ((fx= (vec-len xs) 0) (res/Ok nil))
-         (t (opt-req (dec-structs-loop xs 0 (vec-len xs) nil)))))
+         (t (opt-req (dec-structs-loop xs (fx- (vec-len xs) 1) nil)))))
       (_ (res/Err (STATUS-BAD-REQUEST)))))
 
   ;; ---------------------------------------------------------------------------
@@ -661,20 +655,24 @@
   (def- push-dbvals-mv! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb (push-dbvals-mv! (push-dbval-mv! sb (vec-ref vs i)) vs (fx+ i 1) n)))
 
+  ;; Push the header of a two-item list and its first item's tag: bytes 7 2 0 0 0 tag, as a u32 and a u16.
+  ;; This and the header macros below keep small replies free of helper calls.
+  (defmacro push-pair-hdr! (sb tag)
+    `(strbuf-push-u16! (strbuf-push-u32! ,sb 519) (fxshl ,tag 8)))
+
+  ;; Push the rest of a DbRow after its pair header: the pk payload and the value list.
+  (def- push-dbrow-rest! ((sb !strbuf) (r dbt/DbRow)) -> !strbuf
+    (let* ((vs (dbt/dbrow-vals r)) (n (vec-len vs)))
+      (push-dbvals-mv! (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! sb (dbt/dbrow-pk r)) 7) n) vs 0 n)))
+
   ;; Push one DbRow directly as ADMR Mv wire [pk, [v0, ...]] into sb.
   (def- push-dbrow-mv! ((sb !strbuf) (r dbt/DbRow)) -> !strbuf
-    (let* ((vs (dbt/dbrow-vals r))
-           (n (vec-len vs))
-           ((s1 !strbuf) (strbuf-push-u32!
-                           (strbuf-push-byte!
-                             (strbuf-push-u64!
-                               (strbuf-push-byte!
-                                 (strbuf-push-u32! (strbuf-push-byte! sb 7) 2)
-                                 3)
-                               (dbt/dbrow-pk r))
-                             7)
-                           n)))
-      (push-dbvals-mv! s1 vs 0 n)))
+    (push-dbrow-rest! (push-pair-hdr! sb 3) r))
+
+  ;; Push the OP-GET hit [true, row]. Its two pair headers, tags 2 then 3, are 12 constant bytes: 7 2 0 0 0 2 7 2 in
+  ;; the u64 and 0 0 0 3 in the u32.
+  (defmacro push-get-hit! (sb r)
+    `(push-dbrow-rest! (strbuf-push-u32! (strbuf-push-u64! ,sb 146087711936086535) 50331648) ,r))
 
   ;; Seal an ADMR strbuf whose first (total - 4) header+body bytes have been pushed by appending CRC32C.
   (def- seal-admr-buf ((sb !strbuf) (total i64)) -> str
@@ -682,33 +680,26 @@
            (crc (bytes-crc32c unsealed 0 (fx- total 4))))
       (strbuf-to-str (strbuf-push-u32! sb crc))))
 
-  ;; Push the 16-byte ADMR OK header for a message of exact total length.
-  (def- push-admr-ok-hdr! ((total i64)) -> !strbuf
-    (strbuf-push-u32!
-      (strbuf-push-u32!
-        (strbuf-push-u32!
-          (strbuf-push-str! (strbuf-new total) "ADMR")
-          (pr/ADMP-VERSION))
-        total)
-      (STATUS-OK)))
+  ;; Push the 16-byte ADMR OK header for a message of exact total length: "ADMR" in little-endian byte order and the
+  ;; version in one u64, then the length and the status in another.
+  (defmacro push-admr-ok-hdr! (sb total)
+    `(strbuf-push-u64! (strbuf-push-u64! ,sb (fxor 1380795457 (fxshl (pr/ADMP-VERSION) 32)))
+                       (fxor ,total (fxshl (STATUS-OK) 32))))
 
-  ;; Directly encode OP-GET OK ADMR response [found-bool, row-or-null] without intermediate Mv allocations.
+  ;; Start an ADMR OK buffer for a query page. Out of line to keep profiles small: the rows cost more than the call.
+  (def- new-admr-ok ((total i64)) -> !strbuf (push-admr-ok-hdr! (strbuf-new total) total))
+
+  ;; Encode the same OP-GET body as the in-process path, in a checked ADMR envelope.
   (def encode-get-ok-resp ((r0 (? dbt/DbRow))) -> str
-    (if (null r0)
-      (let* (((sb0 !strbuf) (push-admr-ok-hdr! 27))
-             ((sb1 !strbuf) (strbuf-push-byte!
-                              (strbuf-push-byte!
-                                (strbuf-push-u32! (strbuf-push-byte! sb0 7) 2)
-                                1)
-                              0)))
-        (seal-admr-buf sb1 27))
-      (let ((total (fx+ 26 (dbrow-mv-size r0))))
-        (if (fx> total (pr/ADMR-MAX-BYTES))
-          (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) "adms: error")
-          (let* (((sb0 !strbuf) (push-admr-ok-hdr! total))
-                 ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! sb0 7) 2) 2))
-                 ((sb2 !strbuf) (push-dbrow-mv! sb1 r0)))
-            (seal-admr-buf sb2 total))))))
+    (let ((total (if (null r0) 27 (fx+ 26 (dbrow-mv-size r0)))))
+      (if (fx> total (pr/ADMR-MAX-BYTES))
+        (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) "adms: error")
+        (let (((header !strbuf) (push-admr-ok-hdr! (strbuf-new total) total)))
+          (seal-admr-buf
+            (if (null r0)
+              (strbuf-push-byte! (push-pair-hdr! header 1) 0)
+              (push-get-hit! header r0))
+            total)))))
 
   ;; Sum encoded ADMR Mv byte sizes of rs (single i64 return: zero _rmv .data entry; 100% tail-recursive).
   (def- dbrows-mv-size-loop ((rs (list dbt/DbRow)) (acc i64)) -> i64
@@ -729,7 +720,7 @@
         ((fx> total (pr/ADMR-MAX-BYTES))
          (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) "adms: error"))
         (t
-         (let* (((sb0 !strbuf) (push-admr-ok-hdr! total))
+         (let* (((sb0 !strbuf) (new-admr-ok total))
                 ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-byte! sb0 7) 7))
                 ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-byte! sb1 3) (qr/snapid-handle-id sid)))
                 ((sb3 !strbuf) (strbuf-push-u64! (strbuf-push-byte! sb2 3) (qr/snapid-lsn sid)))
@@ -744,10 +735,31 @@
   (def- push-i64-list-mv! ((sb !strbuf) (xs (list i64))) -> !strbuf
     (if (null xs) sb (push-i64-list-mv! (strbuf-push-u64! (strbuf-push-byte! sb 3) (car xs)) (cdr xs))))
 
+  ;; Emit the shared ADMR OP-WRITE prefix through the frame byte length.
+  (defmacro push-write-ok-hdr! (sb total lsn flen)
+    `(strbuf-push-u32!
+       (strbuf-push-byte!
+         (strbuf-push-u64!
+           (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! (push-admr-ok-hdr! ,sb ,total) 7) 4) 3)
+           ,lsn)
+         6)
+       ,flen))
+
+  ;; Append an optional frame CRC, the flush flag, the table ids and the ADMR CRC. crc0 covers the bytes already in sb.
+  ;; tlen is the exact tail length without the ADMR CRC. The template repeats has-fcrc and tlen: pass names or literals.
+  (defmacro finish-write-ok (sb crc0 has-fcrc fcrc fbp ntids tids tlen)
+    `(let* (((tail0# !strbuf) (strbuf-new ,tlen))
+            ((tail1# !strbuf) (if ,has-fcrc (strbuf-push-u32! tail0# ,fcrc) tail0#))
+            (tail# (strbuf-to-str
+                     (push-i64-list-mv!
+                       (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! tail1# (if ,fbp 2 1)) 7) ,ntids)
+                       ,tids))))
+       (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! ,sb tail#) (crc32c-str ,crc0 tail# 0 ,tlen)))))
+
   ;; Shared zero-copy OP-WRITE OK ADMR response encoder (supports whole frame or split raw0 + u32 fcrc).
   (def- enc-wok ((lsn i64) (raw0 str) (has-fcrc bool) (fcrc i64) (fbp bool) (tids (list i64))) -> str
-    (let* ((ntids (len tids)) (r0len (len raw0)) (flen (if has-fcrc (fx+ r0len 4) r0len))
-           (tlen (fx+ 6 (fx* ntids 9))) (total (fx+ 45 (fx+ flen (fx* ntids 9)))))
+    (let* ((ntids (len tids)) (r0len (len raw0)) (crc-len (if has-fcrc 4 0)) (flen (fx+ r0len crc-len))
+           (tlen (fx+ (fx+ crc-len 6) (fx* ntids 9))) (total (fx+ (fx+ r0len 39) tlen)))
       (cond
         ((fx< r0len 0) (enc-wok lsn raw0 has-fcrc fcrc fbp tids))
         ((fx> ntids (pr/ADMP-MAX-LIST-ITEMS))
@@ -755,22 +767,10 @@
         ((fx> total (pr/ADMR-MAX-BYTES))
          (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) "adms: error"))
         (t
-         (let* ((hdr (strbuf-to-str
-                       (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-byte!
-                         (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32!
-                           (strbuf-push-u32! (strbuf-push-str! (strbuf-new 35) "ADMR") (pr/ADMP-VERSION))
-                           total) (STATUS-OK)) 7) 4) 3) lsn) 6) flen)))
-                (tail (strbuf-to-str
-                        (push-i64-list-mv!
-                          (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new tlen) (if fbp 2 1)) 7) ntids)
-                          tids)))
-                (c0 (crc32c-str (crc32c-str 0 hdr 0 35) raw0 0 r0len))
-                (c1 (if has-fcrc (crc32c-str c0 (bytes-u32 fcrc) 0 4) c0))
-                (crc (crc32c-str c1 tail 0 tlen))
-                ((sb0 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new total) hdr) raw0))
-                ((sb1 !strbuf) (if has-fcrc (strbuf-push-u32! sb0 fcrc) sb0))
-                ((sb2 !strbuf) (strbuf-push-str! sb1 tail)))
-           (strbuf-to-str (strbuf-push-u32! sb2 crc)))))))
+         (let* ((hdr (strbuf-to-str (push-write-ok-hdr! (strbuf-new 35) total lsn flen)))
+                (crc0 (crc32c-str (crc32c-str 0 hdr 0 35) raw0 0 r0len)))
+           (finish-write-ok (strbuf-push-str! (strbuf-push-str! (strbuf-new total) hdr) raw0)
+                            crc0 has-fcrc fcrc fbp ntids tids tlen))))))
 
   ;; Directly encode OP-WRITE OK ADMR response [lsn, frame-bytes, flush-before-publish, tids] with incremental CRC32C.
   (def encode-write-ok-resp ((lsn i64) (frame str) (fbp bool) (tids (list i64))) -> str
@@ -788,8 +788,7 @@
   ;; Body of encode-write-ok-resp-direct. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
   (def- encode-write-ok-resp-direct-w ((salt str) (lsn i64) (ops (list cd/WriteOp)) (plen i64)
                                        (fbp bool) (tids (list i64))) -> str
-    (let* ((ntids (len tids)) (flen (fx+ plen 24))
-           (total (fx+ 45 (fx+ flen (fx* ntids 9)))))
+    (let* ((ntids (len tids)) (flen (fx+ plen 24)) (tlen (fx+ 10 (fx* ntids 9))) (total (fx+ (fx+ plen 59) tlen)))
       (cond
         ((fx> ntids (pr/ADMP-MAX-LIST-ITEMS))
          (mv-err-resp (status-from-proto (pr/ProtoListTooLong)) "adms: error"))
@@ -800,10 +799,7 @@
                 ((sbh !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) 1) lsn))
                 (h16 (strbuf-to-str sbh))
                 (hcrc (crc32c-str (crc32c-str 0 salt 0 8) h16 0 16))
-                ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-byte!
-                                (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32!
-                                  (strbuf-push-u32! (strbuf-push-str! (strbuf-new total) "ADMR") (pr/ADMP-VERSION))
-                                  total) (STATUS-OK)) 7) 4) 3) lsn) 6) flen))
+                ((s0 !strbuf) (push-write-ok-hdr! (strbuf-new total) total lsn flen))
                 ((s1 !strbuf) (strbuf-push-u32!
                                 (strbuf-push-u32!
                                   (strbuf-push-str!
@@ -814,18 +810,8 @@
                 ((s2 !strbuf) (cd/push-ops-validated! s1 ops))
                 ;; Compute fcrc over ADMW payload [55..55+plen) and incremental ADMR CRC32C (avoids extra 85 KiB copy).
                 (pre (strbuf-to-str s2))
-                (pre-len (fx+ 55 plen))
-                (fcrc (crc32c-str hcrc pre 55 plen))
-                (tlen (fx+ 6 (fx* ntids 9)))
-                (tail (strbuf-to-str
-                        (push-i64-list-mv!
-                          (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new tlen) (if fbp 2 1)) 7) ntids)
-                          tids)))
-                (c0 (crc32c-str 0 pre 0 pre-len))
-                (c1 (crc32c-str c0 (bytes-u32 fcrc) 0 4))
-                (crc (crc32c-str c1 tail 0 tlen))
-                ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u32! s2 fcrc) tail) crc)))
-           (strbuf-to-str s3))))))
+                (fcrc (crc32c-str hcrc pre 55 plen)))
+           (finish-write-ok s2 (crc32c-str 0 pre 0 (fx+ 55 plen)) t fcrc fbp ntids tids tlen))))))
 
   ;; Deferred OP-WRITE OK response specification so native R1 encodes the ADML+ADMR buffer inside with-arena (0 GC!).
   (struct WriteEmitSpec
@@ -847,15 +833,12 @@
     (encode-write-ok-resp-direct (writeemitspec-salt sp) (writeemitspec-lsn sp) (writeemitspec-ops sp)
                                  (writeemitspec-plen sp) (writeemitspec-fbp sp) (writeemitspec-tids sp)))
 
-  ;; Encode raw OP-GET Mv body [found-bool, row-or-null] without ADMR envelope or CRC (for in-process R1 API).
+  ;; Encode the raw OP-GET [found-bool, row-or-null] without an ADMR envelope or CRC.
   (def encode-get-body ((r0 (? dbt/DbRow))) -> str
     (if (null r0)
-      (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 7) 7) 2) 1)
-                                        0))
-      (let* ((sz (fx+ 6 (dbrow-mv-size r0)))
-             ((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! (strbuf-new sz) 7) 2) 2))
-             ((sb1 !strbuf) (push-dbrow-mv! sb0 r0)))
-        (strbuf-to-str sb1))))
+      (strbuf-to-str (strbuf-push-byte! (push-pair-hdr! (strbuf-new 7) 1) 0))
+      (let ((sz (fx+ 6 (dbrow-mv-size r0))))
+        (strbuf-to-str (push-get-hit! (strbuf-new sz) r0)))))
 
   ;; Encode raw OP-QUERY rows Mv body [rows...] without ADMR envelope or CRC (for in-process R1 API).
   (def encode-range-body ((rows (list dbt/DbRow))) -> str
@@ -907,12 +890,19 @@
         (cond
           ((not ok) nil)
           ((fx= cnt eff-lim) s)
-          (t (let ((hdr (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 5) 7) cnt))))
-               (cat hdr (sub s 5 (len s)))))))))
+          (t (bytes-patch-u32 s 1 cnt))))))
 
   ;; Heap charge of a string/bytes payload matching proto.aln blob-charge: (n + 8) & -8.
   (def- fast-blob-charge ((n i64)) -> i64
     (fxand (fx+ n 8) -8))
+
+  ;; Test the redundant sign bits of an i61 whose eight wire bytes are in bounds.
+  (defmacro canonical-i61-hi? (hi)
+    `(fx< (fxand (fx+ ,hi 16) 255) 32))
+
+  ;; Reconstruct a canonical i61 from its checked high byte and the seven low bytes.
+  (defmacro unpack-i61 (raw off hi)
+    `(fxor (bytes-u56-at ,raw ,off) (fxshl ,hi 56)))
 
   ;; Zero-alloc preflight of ncols scalar Mv items from raw[off..end), charging exact proto.aln heap bytes.
   ;; Returns (values next-off rem-budget ok?).
@@ -927,12 +917,9 @@
          (cond
            ((fx<= tag 2) (fast-preflight-dbvals raw p end (fx+ i 1) ncols rem))
            ((fx= tag 3)
-            (if (fx> (fx+ p 8) end)
+            (if (or (fx> (fx+ p 8) end) (not (canonical-i61-hi? (char-code-at raw (fx+ p 7)))))
               (values off rem nil)
-              (bind (_v ok) (cd/read-i61 raw p)
-                (if (not ok)
-                  (values off rem nil)
-                  (fast-preflight-dbvals raw (fx+ p 8) end (fx+ i 1) ncols rem)))))
+              (fast-preflight-dbvals raw (fx+ p 8) end (fx+ i 1) ncols rem)))
            ((or (fx= tag 5) (fx= tag 6))
             (if (fx> (fx+ p 4) end)
               (values off rem nil)
@@ -942,10 +929,10 @@
                   (fast-preflight-dbvals raw s1 end (fx+ i 1) ncols (fx- rem bc))))))
            (t (values off rem nil)))))))
 
-  ;; Parse (and when chk is true, validate tags, monotonicity, and proto.aln budget) one write-op header at raw[off..end).
-  ;; Returns (values kind tid pk nc rem1 ok?).
-  (def- parse-wop-hdr ((raw str) (off i64) (end i64) (cur-tid i64) (has-prev bool) (prev-pk i64) (rem i64) (chk bool))
-      -> (values i64 i64 i64 i64 i64 bool)
+  ;; Parse one write-op header at raw[off..end). When chk is true, validate tags, table id, PK order and heap budget;
+  ;; when it is false, preflight already checked the span. Returns (values kind pk nc rem1 ok?).
+  (def- parse-wop-hdr ((raw str) (off i64) (end i64) (tid i64) (has-prev bool) (prev-pk i64) (rem i64) (chk bool))
+      -> (values i64 i64 i64 i64 bool)
     (let ((p (fx+ off 23)))
       (if (and chk
                (or (fx> (fx+ off 43) end)
@@ -957,41 +944,43 @@
                    (not (fx= (bytes-u32-at raw (fx+ p 1)) 2))
                    (not (fx= (char-code-at raw (fx+ p 5)) 3))
                    (not (fx= (char-code-at raw (fx+ p 14)) 7))))
-        (values 0 0 0 0 rem nil)
-        (bind (kind ok1) (cd/read-i61 raw (fx+ off 6))
-          (bind (tid ok2) (cd/read-i61 raw (fx+ off 15))
-            (bind (pk ok3) (cd/read-i61 raw (fx+ p 6))
-              (let ((nc (bytes-u32-at raw (fx+ p 15))))
-                (if (not chk)
-                  (values kind tid pk nc rem t)
-                  (let* ((same (and has-prev (fx= tid cur-tid)))
-                         (op-charge (fx+ 416 (fx* nc (pr/ADMP-VALUE-CHARGE)))))
-                    (if (or (not ok1) (not ok2) (not ok3)
-                            (not (or (fx= kind 1) (fx= kind 2)))
-                            (fx< nc 1) (fx> nc (val/MAX-COLS))
-                            (and has-prev (not same))
-                            (and same (fx<= pk prev-pk))
-                            (fx> op-charge rem))
-                      (values 0 0 0 0 rem nil)
-                      (values kind tid pk nc (fx- rem op-charge) t)))))))))))
+        (values 0 0 0 rem nil)
+        (let* ((kind-hi (char-code-at raw (fx+ off 13)))
+               (pk-hi (char-code-at raw (fx+ p 13)))
+               (kind (unpack-i61 raw (fx+ off 6) kind-hi))
+               (pk (unpack-i61 raw (fx+ p 6) pk-hi))
+               (nc (bytes-u32-at raw (fx+ p 15))))
+          (if (not chk)
+            (values kind pk nc rem t)
+            (let ((tid-hi (char-code-at raw (fx+ off 22)))
+                  (op-charge (fx+ 416 (fx* nc (pr/ADMP-VALUE-CHARGE)))))
+              (if (or (not (canonical-i61-hi? kind-hi)) (not (canonical-i61-hi? tid-hi))
+                      (not (canonical-i61-hi? pk-hi))
+                      (not (or (fx= kind 1) (fx= kind 2)))
+                      (fx< nc 1) (fx> nc (val/MAX-COLS))
+                      (not (fx= (unpack-i61 raw (fx+ off 15) tid-hi) tid))
+                      (and has-prev (fx<= pk prev-pk))
+                      (fx> op-charge rem))
+                (values 0 0 0 rem nil)
+                (values kind pk nc (fx- rem op-charge) t))))))))
 
-  ;; Zero-alloc complete preflight of nops monotone-PK write ops and exact proto.aln heap charge before reading DB state.
+  ;; Zero-alloc complete preflight of nops monotone-PK write ops on table tid and exact proto.aln heap charge.
   ;; Returns (values next-off ok?).
-  (def- fast-preflight-wops ((raw str) (off i64) (end i64) (i i64) (n i64)
-                             (cur-tid i64) (has-prev bool) (prev-pk i64) (rem i64)) -> (values i64 bool)
+  (def- fast-preflight-wops ((raw str) (off i64) (end i64) (i i64) (n i64) (tid i64) (prev-pk i64) (rem i64))
+      -> (values i64 bool)
     (cond
       ((fx< rem 0) (values off nil))
       ((fx>= i n) (values off t))
       (t
-       (bind (_kind tid pk nc rem1 okh) (parse-wop-hdr raw off end cur-tid has-prev prev-pk rem t)
+       (bind (_kind pk nc rem1 okh) (parse-wop-hdr raw off end tid (fx> i 0) prev-pk rem t)
          (if (not okh)
            (values off nil)
            (bind (p2 rem2 ok4) (fast-preflight-dbvals raw (fx+ off 42) end 0 nc rem1)
              (if (not ok4)
                (values off nil)
-               (fast-preflight-wops raw p2 end (fx+ i 1) n tid t pk rem2))))))))
+               (fast-preflight-wops raw p2 end (fx+ i 1) n tid pk rem2))))))))
 
-  ;; Unified decode of ncols scalar Mv items from raw[off..end) into DbVal vec (with optional 1-pass budget/ASCII checks).
+  ;; Decode scalar Mv items after preflight or with inline bounds, budget and ASCII checks.
   (def- fast-dec-dbvals-u ((raw str) (off i64) (end i64) (i i64) (ncols i64) (rem i64) (chk bool)
                            (out (!vec dbt/DbVal))) -> (values (? (vec dbt/DbVal)) i64 i64)
     (cond
@@ -1000,28 +989,30 @@
       ((fx>= off end) (values nil off rem))
       (t
        (let ((tag (char-code-at raw off)) (p (fx+ off 1)))
-         (cond
-           ((fx<= tag 2)
-            (let ((dv (cond ((fx= tag 0) (dbt/DbNull)) ((fx= tag 1) (dbt/DbBool nil)) (t (dbt/DbBool t)))))
-              (fast-dec-dbvals-u raw p end (fx+ i 1) ncols rem chk (vec-set out i dv))))
-           ((fx= tag 3)
-            (if (and chk (fx> (fx+ p 8) end))
-              (values nil off rem)
-              (bind (v ok) (cd/read-i61 raw p)
-                (if (not ok)
-                  (values nil off rem)
-                  (fast-dec-dbvals-u raw (fx+ p 8) end (fx+ i 1) ncols rem chk (vec-set out i (dbt/DbInt v)))))))
-           ((or (fx= tag 5) (fx= tag 6))
-            (if (and chk (fx> (fx+ p 4) end))
-              (values nil off rem)
-              (let* ((n (bytes-u32-at raw p)) (s0 (fx+ p 4)) (s1 (fx+ s0 n))
-                     (bc (if chk (fast-blob-charge n) 0)))
-                (if (and chk (or (fx> s1 end) (fx> bc rem) (and (fx= tag 5) (not (sl/dbm-ascii-span-p raw s0 s1)))))
-                  (values nil off rem)
-                  (let* ((s (sub raw s0 s1))
-                         (dv (if (fx= tag 5) (dbt/DbText s) (dbt/DbBytes s))))
-                    (fast-dec-dbvals-u raw s1 end (fx+ i 1) ncols (fx- rem bc) chk (vec-set out i dv)))))))
-           (t (values nil off rem)))))))
+         (bind (dv next rem1)
+               (cond
+                 ((fx<= tag 2)
+                  (values (cond ((fx= tag 0) (dbt/DbNull)) ((fx= tag 1) (dbt/DbBool nil)) (t (dbt/DbBool t))) p rem))
+                 ((fx= tag 3)
+                  (if (and chk (fx> (fx+ p 8) end))
+                    (values nil off rem)
+                    (let ((hi (char-code-at raw (fx+ p 7))))
+                      (if (and chk (not (canonical-i61-hi? hi)))
+                        (values nil off rem)
+                        (values (dbt/DbInt (unpack-i61 raw p hi)) (fx+ p 8) rem)))))
+                 ((or (fx= tag 5) (fx= tag 6))
+                  (if (and chk (fx> (fx+ p 4) end))
+                    (values nil off rem)
+                    (let* ((n (bytes-u32-at raw p)) (s0 (fx+ p 4)) (s1 (fx+ s0 n))
+                           (bc (if chk (fast-blob-charge n) 0)))
+                      (if (and chk (or (fx> s1 end) (fx> bc rem) (and (fx= tag 5) (not (sl/dbm-ascii-span-p raw s0 s1)))))
+                        (values nil off rem)
+                        (let ((value (sub raw s0 s1)))
+                          (values (if (fx= tag 5) (dbt/DbText value) (dbt/DbBytes value)) s1 (fx- rem bc)))))))
+                 (t (values nil off rem)))
+           (if (null dv)
+             (values nil off rem)
+             (fast-dec-dbvals-u raw next end (fx+ i 1) ncols rem1 chk (vec-set out i dv))))))))
 
   ;; Decode one row's nc DbVals at raw[q..end) using the 3-col (int, int, str) fast path or fast-dec-dbvals-u.
   (def- fast-dec-row-vals ((raw str) (q i64) (end i64) (nc i64) (rem i64) (chk bool))
@@ -1030,63 +1021,55 @@
              (fx= (char-code-at raw q) 3)
              (fx= (char-code-at raw (fx+ q 9)) 3)
              (fx= (char-code-at raw (fx+ q 18)) 5))
-      (bind (v0 okv0) (cd/read-i61 raw (fx+ q 1))
-        (bind (v1 okv1) (cd/read-i61 raw (fx+ q 10))
-          (let* ((sl (bytes-u32-at raw (fx+ q 19))) (s0 (fx+ q 23)) (s1 (fx+ s0 sl))
-                 (bc (if chk (fast-blob-charge sl) 0)))
-            (if (and chk (or (not okv0) (not okv1) (fx> s1 end) (fx> bc rem) (not (sl/dbm-ascii-span-p raw s0 s1))))
-              (values nil q rem)
-              (values (vec (dbt/DbInt v0) (dbt/DbInt v1) (dbt/DbText (sub raw s0 s1))) s1 (fx- rem bc))))))
+      (let* ((hi0 (char-code-at raw (fx+ q 8))) (hi1 (char-code-at raw (fx+ q 17)))
+             (size (bytes-u32-at raw (fx+ q 19))) (s0 (fx+ q 23)) (s1 (fx+ s0 size))
+             (bc (if chk (fast-blob-charge size) 0)))
+        (if (and chk (or (not (canonical-i61-hi? hi0)) (not (canonical-i61-hi? hi1))
+                         (fx> s1 end) (fx> bc rem) (not (sl/dbm-ascii-span-p raw s0 s1))))
+          (values nil q rem)
+          (values (vec (dbt/DbInt (unpack-i61 raw (fx+ q 1) hi0))
+                       (dbt/DbInt (unpack-i61 raw (fx+ q 10) hi1))
+                       (dbt/DbText (sub raw s0 s1))) s1 (fx- rem bc))))
       (fast-dec-dbvals-u raw q end 0 nc rem chk (vec-make nc (dbt/DbNull)))))
 
-  ;; Unified monotone-PK write-op fast decoder: runs 1-pass delta-only when is-1p is true, else post-preflight with vcache.
-  (def- fast-dec-wops-u ((eng en/Engine) (raw str) (off i64) (end i64) (i i64) (n i64)
-                         (cur-tid i64) (cur-ts (? en/TableSnap)) (has-prev bool) (prev-pk i64)
-                         (rem i64) (is-1p bool) (ops (list cd/WriteOp)) (tids (list i64)) (drops (list (pair i64 i64)))
+  ;; Unified monotone-PK write-op fast decoder for table snapshot ts: validates delta-only ops in one pass when is-1p is
+  ;; true, else decodes preflighted ops with vcache. Returns (values ops drops status vcache dirty? corrupt-id).
+  (def- fast-dec-wops-u ((ts en/TableSnap) (raw str) (off i64) (end i64) (i i64) (n i64) (tid i64) (prev-pk i64)
+                         (rem i64) (is-1p bool) (ops (list cd/WriteOp)) (drops (list (pair i64 i64)))
                          (vc vv/VerifiedCache) (dirty bool))
-      -> (values (list cd/WriteOp) (list i64) (list (pair i64 i64)) i64 i64 vv/VerifiedCache bool (? vv/VerifiedSegId))
+      -> (values (list cd/WriteOp) (list (pair i64 i64)) i64 vv/VerifiedCache bool (? vv/VerifiedSegId))
     (cond
-      ((and is-1p (fx< rem 0)) (values nil nil nil off -1 vc dirty nil))
+      ((and is-1p (fx< rem 0)) (values nil nil -1 vc dirty nil))
       ((fx>= i n)
        (if (and is-1p (not (fx= off end)))
-         (values nil nil nil off -1 vc dirty nil)
-         (values (reverse ops) tids (reverse drops) off 0 vc dirty nil)))
+         (values nil nil -1 vc dirty nil)
+         (values (reverse ops) (reverse drops) 0 vc dirty nil)))
       (t
-       (bind (kind tid pk nc rem1 okh) (parse-wop-hdr raw off end cur-tid has-prev prev-pk rem is-1p)
+       (bind (kind pk nc rem1 okh) (parse-wop-hdr raw off end tid (fx> i 0) prev-pk rem is-1p)
          (if (not okh)
-           (values nil nil nil off -1 vc dirty nil)
-           (let* ((same (and (not (null cur-ts)) (fx= tid cur-tid)))
-                  (ts0 (if same cur-ts (get-or (en/dbsnap-tables (en/engine-staged-head-snap eng)) tid nil))))
-             (cond
-               ((null ts0)
-                (values nil nil nil off (if is-1p -1 (status-from-eng (en/EngNotFound))) vc dirty nil))
-               ((and is-1p (not (null (en/tablesnap-seg-view ts0))))
-                (values nil nil nil off -1 vc dirty nil))
-               (t
-                (bind (vs p2 rem2) (fast-dec-row-vals raw (fx+ off 42) end nc rem1 is-1p)
-                  (if (null vs)
-                    (values nil nil nil off -1 vc dirty nil)
-                    (let ((ntids (if (null tids) (list tid) tids))
-                          (put-op (cd/OpPut tid (dbt/make-dbrow pk vs))))
-                      (if (null (en/tablesnap-seg-view ts0))
-                        (let ((cur (cd/delta-lookup (en/tablesnap-delta-rows ts0) (en/tablesnap-delta-chunks ts0) pk)))
-                          (if (and (fx= kind 1) (not (null cur)))
-                            (values nil nil nil off (if is-1p -1 (STATUS-DUPLICATE-KEY)) vc dirty nil)
-                            (let ((nd (if (and (fx= kind 2) (not (null cur))) (cons (cons tid pk) drops) drops)))
-                              (fast-dec-wops-u eng raw p2 end (fx+ i 1) n tid ts0 t pk rem2 is-1p
-                                               (cons put-op ops) ntids nd vc dirty))))
-                        (let* ((rg (en/tablesnap-get-row-vcache ts0 pk vc))
-                               (vc1 (vv/vblkresult-vcache rg))
-                               (d1 (or dirty (vv/vblkresult-dirty rg))))
-                          (match (vv/vblkresult-val rg)
-                            ((res/Err ee)
-                             (values nil nil nil off (status-from-eng ee) vc1 d1 (vv/vblkresult-corrupt-id rg)))
-                            ((res/Ok cur)
-                             (if (and (fx= kind 1) (not (null cur)))
-                               (values nil nil nil off (STATUS-DUPLICATE-KEY) vc1 d1 nil)
-                               (let ((nd (if (and (fx= kind 2) (not (null cur))) (cons (cons tid pk) drops) drops)))
-                                 (fast-dec-wops-u eng raw p2 end (fx+ i 1) n tid ts0 t pk rem2 is-1p
-                                                  (cons put-op ops) ntids nd vc1 d1))))))))))))))))))
+           (values nil nil -1 vc dirty nil)
+           (bind (vs p2 rem2) (fast-dec-row-vals raw (fx+ off 42) end nc rem1 is-1p)
+             (if (null vs)
+               (values nil nil -1 vc dirty nil)
+               (let ((put-op (cd/OpPut tid (dbt/make-dbrow pk vs))))
+                 (if (null (en/tablesnap-seg-view ts))
+                   (let ((cur (cd/delta-lookup (en/tablesnap-delta-rows ts) (en/tablesnap-delta-chunks ts) pk)))
+                     (if (and (fx= kind 1) (not (null cur)))
+                       (values nil nil (STATUS-DUPLICATE-KEY) vc dirty nil)
+                       (let ((nd (if (and (fx= kind 2) (not (null cur))) (cons (cons tid pk) drops) drops)))
+                         (fast-dec-wops-u ts raw p2 end (fx+ i 1) n tid pk rem2 is-1p (cons put-op ops) nd vc dirty))))
+                   (let* ((rg (en/tablesnap-get-row-vcache ts pk vc))
+                          (vc1 (vv/vblkresult-vcache rg))
+                          (d1 (or dirty (vv/vblkresult-dirty rg))))
+                     (match (vv/vblkresult-val rg)
+                       ((res/Err ee)
+                        (values nil nil (status-from-eng ee) vc1 d1 (vv/vblkresult-corrupt-id rg)))
+                       ((res/Ok cur)
+                        (if (and (fx= kind 1) (not (null cur)))
+                          (values nil nil (STATUS-DUPLICATE-KEY) vc1 d1 nil)
+                          (let ((nd (if (and (fx= kind 2) (not (null cur))) (cons (cons tid pk) drops) drops)))
+                            (fast-dec-wops-u ts raw p2 end (fx+ i 1) n tid pk rem2 is-1p
+                                             (cons put-op ops) nd vc1 d1)))))))))))))))
 
   ;; Zero-Mv-allocation fast decode of a local ADMQ OP-WRITE threading VerifiedCache (7 return values; vr holds vcache/dirty/cid).
   (def fast-decode-write-req-vcache ((eng en/Engine) (raw str) (budget i64) (vc vv/VerifiedCache))
@@ -1112,7 +1095,7 @@
                (tail-off (fx- end tail-need)))
           (if (or (and (not (fx= outer 2)) (not (fx= outer 3)))
                   (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS))
-                  (fx< eff need0) (fx< tail-off 26)
+                  (fx< eff need0) (fx< tail-off 69)
                   (not (fx= (bytes-u32-at raw end) (bytes-crc32c raw 0 end)))
                   (not (fx= (char-code-at raw tail-off) 3))
                   (and (fx= outer 3) (not (fx= (char-code-at raw (fx+ tail-off 9)) 3))))
@@ -1121,22 +1104,28 @@
               (bind (pt ok-pt) (if (fx= outer 2) (values 0 t) (cd/read-i61 raw (fx+ tail-off 10)))
                 (if (or (not ok-fb) (fx< fb 0) (not ok-pt) (fx< pt 0))
                   (values nil nil nil 0 0 -1 no-vr)
-                  (bind (ops1 tids1 drops1 _p1 st1 _vc0 _d0 _cid0)
-                        (fast-dec-wops-u eng raw 26 tail-off 0 nops 0 nil nil 0 (fx- eff need0) t nil nil nil vc nil)
-                    (if (fx= st1 0)
-                      (values ops1 tids1 drops1 fb pt 0 no-vr)
-                      (bind (p1 ok-pre) (fast-preflight-wops raw 26 end 0 nops 0 nil 0 (fx- eff need0))
-                        (if (or (not ok-pre) (not (fx= p1 tail-off)))
-                          (values nil nil nil 0 0 -1 no-vr)
-                          (bind (ops tids drops _p2 st vc1 d1 cid)
-                                (fast-dec-wops-u eng raw 26 end 0 nops 0 nil nil 0 0 nil nil nil nil vc nil)
-                            (let ((vr1 (vv/make-vblkresult vc1 d1 cid (fx= st 0))))
-                              (if (not (fx= st 0))
-                                (values nil nil nil 0 0 st vr1)
-                                (values ops tids drops fb pt 0 vr1))))))))))))))))
-
-  ;; Compatibility wrapper for fast-decode-write-req using eng's attached VerifiedCache.
-  (def- fast-decode-write-req ((eng en/Engine) (raw str) (budget i64))
-      -> (values (list cd/WriteOp) (list i64) (list (pair i64 i64)) i64 i64 i64)
-    (bind (ops tids drops fb pt st _vr) (fast-decode-write-req-vcache eng raw budget (en/engine-vcache eng))
-      (values ops tids drops fb pt st))))
+                  ;; Every op must name the first op's table, so look it up once. The smallest op ends at byte 69, so
+                  ;; the id is in bounds. Header validation later rejects a non-canonical id.
+                  (let* ((tid (unpack-i61 raw 41 (char-code-at raw 48)))
+                         (tids (list tid))
+                         (rem (fx- eff need0))
+                         (ts (get-or (en/dbsnap-tables (en/engine-staged-head-snap eng)) tid nil)))
+                    (bind (ops1 drops1 st1 _vc0 _d0 _cid0)
+                          (if (or (null ts) (not (null (en/tablesnap-seg-view ts))))
+                            (values nil nil -1 vc nil nil)
+                            (fast-dec-wops-u ts raw 26 tail-off 0 nops tid 0 rem t nil nil vc nil))
+                      (if (fx= st1 0)
+                        (values ops1 tids drops1 fb pt 0 no-vr)
+                        (bind (p1 ok-pre) (fast-preflight-wops raw 26 end 0 nops tid 0 rem)
+                          (cond
+                            ((or (not ok-pre) (not (fx= p1 tail-off)))
+                             (values nil nil nil 0 0 -1 no-vr))
+                            ((null ts)
+                             (values nil nil nil 0 0 (status-from-eng (en/EngNotFound)) no-vr))
+                            (t
+                             (bind (ops drops st vc1 d1 cid)
+                                   (fast-dec-wops-u ts raw 26 end 0 nops tid 0 0 nil nil nil vc nil)
+                               (let ((vr1 (vv/make-vblkresult vc1 d1 cid (fx= st 0))))
+                                 (if (not (fx= st 0))
+                                   (values nil nil nil 0 0 st vr1)
+                                   (values ops tids drops fb pt 0 vr1)))))))))))))))))))
