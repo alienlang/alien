@@ -1,0 +1,272 @@
+;;; Shared pure-Alien wire helpers for the db_mobile profile parity suite.
+;;; Builds ADMQ wire frames, reads ADMR headers and fields, writes rows in strict
+;;; LABEL=VALUE format, and packs synchronous commands for the mock serve-loop host.
+
+(module wire_help
+  (import result :as res)
+  (import str :as s)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.step_codec :as sc)
+  (export
+    emit emit-i zero-buf write-buf buf-of-str
+    enc-req crc32c-str admr-info admr-code admr-bytes-of
+    admr-list-int admr-list-bool admr-list-bytes admr-list-str admr-sublen
+    mv-one-int mv-note-row mv-note-insert mv-note-delete
+    req-stats req-persist-failed req-create-notes req-write req-write-op
+    req-persisted req-flushed req-get req-maintain req-checkpoint req-written req-publish
+    req-open-select req-begin-open req-inspect req-load req-end-open
+    req-register-search req-search req-vec-search req-sync-create-group
+    put-cmd read-replies raw-bad-magic raw-short-op-search raw-admq-stats
+    hex-of-bytes
+    oob-pos oob-neg)
+
+  ;; First signed 64-bit integer above the signed 61-bit fixnum limit.
+  (def oob-pos () -> int 1152921504606846976)
+
+  ;; First signed 64-bit integer below the signed 61-bit fixnum limit.
+  (def oob-neg () -> int -1152921504606846977)
+
+  ;; Print one strict LABEL=VALUE output row.
+  (def emit ((label str) (val str)) -> i64 !io
+    (print (cat label "=" val))
+    0)
+
+  ;; Print one integer output row.
+  (def emit-i ((label str) (val i64)) -> i64 !io
+    (emit label (str val)))
+
+  ;; Zero-fill n bytes starting at dst.
+  (def zero-buf ((dst int) (off i64) (n i64)) -> i64 !ffi
+    (if (fx>= off n) 0
+      (progn (ffi-write-u8 dst off 0) (zero-buf dst (fx+ off 1) n))))
+
+  ;; Write raw string s into dst[0..len(s)).
+  (def write-buf ((dst int) (s str)) -> i64 !ffi
+    (let ((n (len s)))
+      (if (fx> n 0) (ffi-write-bytes dst n s) 0)
+      n))
+
+  ;; Allocate a buffer of at least min-cap bytes and copy s into its prefix.
+  (def buf-of-str ((s str) (min-cap i64)) -> int !ffi
+    (let* ((n (len s))
+           (cap (if (fx< n min-cap) min-cap n))
+           (p (ffi-alloc-buf (if (fx< cap 16) 16 cap))))
+      (zero-buf p 0 (if (fx< cap 16) 16 cap))
+      (if (fx> n 0) (ffi-write-bytes p n s) 0)
+      p))
+
+  ;; Encode an ADMQ request frame from opcode and Mv body.
+  (def enc-req ((op i64) (body pr/Mv)) -> str
+    (match (pr/admq-encode op body)
+      ((res/Ok raw) raw)
+      ((res/Err _) (error (cat "admq-encode failed for op " (str op))))))
+
+  ;; Eight reflected CRC-32C steps for one byte.
+  (def- crc-bits ((c i64) (k i64)) -> i64
+    (if (fx= k 0) c
+      (crc-bits (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 2197175160) (fxshr c 1)) (fx- k 1))))
+
+  ;; Byte-by-byte CRC-32C accumulator over str s.
+  (def- crc-loop ((s str) (i i64) (n i64) (c i64)) -> i64
+    (if (fx>= i n) c
+      (crc-loop s (fx+ i 1) n (crc-bits (fxxor c (byte s i)) 8))))
+
+  ;; Independent CRC-32C (Castagnoli) over raw string bytes.
+  (def crc32c-str ((s str)) -> i64
+    (fxxor (crc-loop s 0 (len s) 4294967295) 4294967295))
+
+  ;; Hex representation of a byte string.
+  (def hex-of-bytes ((s str)) -> str (s/bytes-to-hex s))
+
+  ;; Decode an ADMR frame from raw bytes into a Msg, failing loudly on decode error.
+  (def- decode-admr ((raw str)) -> pr/Msg
+    (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES))
+      ((res/Ok m) m)
+      ((res/Err pe) (error (cat "admr-decode failed: " (str pe))))))
+
+  ;; Read n bytes from dst and return the raw ADMR byte string.
+  (def admr-bytes-of ((dst int) (n i64)) -> str !ffi
+    (if (fx<= n 0) "" (ffi-read-str dst n)))
+
+  ;; Summarize an ADMR byte string as "magic=<u32>,ver=<u32>,len=<n>,code=<code>,crc_ok=<0|1>".
+  (def admr-info ((raw str)) -> str
+    (let* ((n (len raw))
+           (magic (if (fx>= n 4) (bytes-u32-at raw 0) -1))
+           (ver (if (fx>= n 8) (bytes-u32-at raw 4) -1))
+           (flen (if (fx>= n 12) (bytes-u32-at raw 8) -1))
+           (code (if (fx>= n 16) (bytes-u32-at raw 12) -1))
+           (crc-ok (if (fx>= n 21)
+                     (fx= (bytes-u32-at raw (fx- n 4)) (crc32c-str (sub raw 0 (fx- n 4))))
+                     nil)))
+      (cat (str magic) "," (str ver) "," (str flen) "," (str code) "," (if crc-ok "1" "0"))))
+
+  ;; Return the status code from an ADMR byte string.
+  (def admr-code ((raw str)) -> i64
+    (pr/msg-code (decode-admr raw)))
+
+  ;; Return element i of an ADMR list body as i64 (or -999999 if wrong type).
+  (def admr-list-int ((raw str) (i i64)) -> i64
+    (let ((xs (sc/mv-as-list (pr/msg-body (decode-admr raw)))))
+      (if (or (null xs) (fx>= i (vec-len xs))) -999999
+        (or (sc/mv-as-int (vec-ref xs i)) -999999))))
+
+  ;; Return element i of an ADMR list body as bool (or nil).
+  (def admr-list-bool ((raw str) (i i64)) -> bool
+    (let ((xs (sc/mv-as-list (pr/msg-body (decode-admr raw)))))
+      (if (or (null xs) (fx>= i (vec-len xs))) nil
+        (let ((v (vec-ref xs i)))
+          (match v ((pr/MvBool b) b) (_ nil))))))
+
+  ;; Return element i of an ADMR list body as bytes (or "").
+  (def admr-list-bytes ((raw str) (i i64)) -> str
+    (let ((xs (sc/mv-as-list (pr/msg-body (decode-admr raw)))))
+      (if (or (null xs) (fx>= i (vec-len xs))) ""
+        (or (sc/mv-as-bytes (vec-ref xs i)) ""))))
+
+  ;; Return element i of an ADMR list body as string (or "").
+  (def admr-list-str ((raw str) (i i64)) -> str
+    (let ((xs (sc/mv-as-list (pr/msg-body (decode-admr raw)))))
+      (if (or (null xs) (fx>= i (vec-len xs))) ""
+        (or (sc/mv-as-str (vec-ref xs i)) ""))))
+
+  ;; Return the length of sublist element i of an ADMR list body (or -1).
+  (def admr-sublen ((raw str) (i i64)) -> i64
+    (let ((xs (sc/mv-as-list (pr/msg-body (decode-admr raw)))))
+      (if (or (null xs) (fx>= i (vec-len xs))) -1
+        (let ((subv (sc/mv-as-list (vec-ref xs i))))
+          (if (null subv) -1 (vec-len subv))))))
+
+  ;; Single-integer MvList [n].
+  (def mv-one-int ((n i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt n))))
+
+  ;; Build a notes row Mv [pk, [pk, title, score]].
+  (def mv-note-row ((pk i64) (title str) (score i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec (pr/MvInt pk) (pr/MvStr title) (pr/MvInt score))))))
+
+  ;; Insert op for notes table 1.
+  (def mv-note-insert ((pk i64) (title str) (score i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (mv-note-row pk title score))))
+
+  ;; Delete op for notes table 1.
+  (def mv-note-delete ((pk i64)) -> pr/Mv (sc/i64-list-to-mv (list 4 1 pk)))
+
+  ;; Column descriptor MvList.
+  (def- col-mv ((cid i64) (nm str) (tt i64) (nul bool) (mb i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tt) (pr/MvBool nul)
+                    (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+
+  ;; Build OP-STATS request.
+  (def req-stats () -> str (enc-req (pr/OP-STATS) (pr/MvNull)))
+
+  ;; Build OP-PERSIST-FAILED request.
+  (def req-persist-failed () -> str (enc-req (pr/OP-PERSIST-FAILED) (pr/MvNull)))
+
+  ;; Build OP-CREATE request for the standard notes table.
+  (def req-create-notes ((gran i64) (mode i64) (cls i64) (rid i64) (salt str) (hid i64)) -> str
+    (let* ((cols (vec (col-mv 1 "id" 0 nil 0) (col-mv 2 "title" 3 nil 256) (col-mv 3 "score" 0 t 0)))
+           (schema (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id")
+                                                   (pr/MvInt gran) (pr/MvInt 0) (pr/MvList cols))))))
+           (body (pr/MvList (vec schema (pr/MvInt 1) (pr/MvInt mode) (pr/MvInt cls)
+                                 (pr/MvInt 16777216) (pr/MvInt 1048576) (pr/MvInt rid) (pr/MvBytes salt) (pr/MvInt hid)))))
+      (enc-req (pr/OP-CREATE) body)))
+
+  ;; Build OP-WRITE request with a batch of write ops.
+  (def req-write ((ops (vec pr/Mv))) -> str
+    (enc-req (pr/OP-WRITE) (pr/MvList (vec (pr/MvList ops) (pr/MvInt 67108864)))))
+
+  ;; Build OP-WRITE request with a single write op.
+  (def req-write-op ((op pr/Mv)) -> str (req-write (vec op)))
+
+  ;; Build OP-PERSISTED request.
+  (def req-persisted ((lsn i64)) -> str (enc-req (pr/OP-PERSISTED) (mv-one-int lsn)))
+
+  ;; Build OP-FLUSHED request.
+  (def req-flushed ((lsn i64)) -> str (enc-req (pr/OP-FLUSHED) (mv-one-int lsn)))
+
+  ;; Build OP-GET request for table 1.
+  (def req-get ((pk i64)) -> str (enc-req (pr/OP-GET) (sc/i64-list-to-mv (list 1 pk))))
+
+  ;; Build OP-MAINTAIN request from an integer argument list.
+  (def req-maintain ((args (list i64))) -> str (enc-req (pr/OP-MAINTAIN) (sc/i64-list-to-mv args)))
+
+  ;; Build checkpoint OP-MAINTAIN request.
+  (def req-checkpoint ((id i64)) -> str (req-maintain (list 1 id 67108864)))
+
+  ;; Build OP-WRITTEN request.
+  (def req-written () -> str (enc-req (pr/OP-WRITTEN) (pr/MvNull)))
+
+  ;; Build OP-MANIFEST-PUBLISHED request.
+  (def req-publish ((gen i64)) -> str (enc-req (pr/OP-MANIFEST-PUBLISHED) (mv-one-int gen)))
+
+  ;; Build OP-OPEN-SELECT request.
+  (def req-open-select ((slot0 str) (slot1 str)) -> str
+    (enc-req (pr/OP-OPEN-SELECT) (pr/MvList (vec (pr/MvBytes slot0) (pr/MvBytes slot1)))))
+
+  ;; Build OP-OPEN-BEGIN request.
+  (def req-begin-open ((schema i64) (writable bool) (cls i64) (free i64) (handle i64)) -> str
+    (enc-req (pr/OP-OPEN-BEGIN)
+      (pr/MvList (vec (pr/MvInt schema) (pr/MvBool writable) (pr/MvBool t) (pr/MvInt cls)
+                      (pr/MvInt free) (pr/MvInt 1048576) (pr/MvInt handle)))))
+
+  ;; Build OP-INSPECT request.
+  (def req-inspect ((names (list str))) -> str
+    (enc-req (pr/OP-INSPECT) (pr/MvList (vec (sc/str-list-to-mv names) (sc/mv-list-0) (pr/MvInt 64)))))
+
+  ;; Build OP-LOAD request.
+  (def req-load ((kind i64) (name str) (bytes str) (final bool)) -> str
+    (enc-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt kind) (pr/MvStr name) (pr/MvBytes bytes) (pr/MvBool final)))))
+
+  ;; Build OP-OPEN-END request.
+  (def req-end-open ((id i64) (salt str)) -> str
+    (enc-req (pr/OP-OPEN-END) (pr/MvList (vec (pr/MvInt id) (pr/MvBytes salt)))))
+
+  ;; Build search index registration OP-MAINTAIN request on notes table 1.
+  (def req-register-search ((weight f64) (cache bool) (prefix i64) (auto bool)) -> str
+    (let ((field (pr/MvList (vec (pr/MvInt 1) (pr/MvReal weight)))))
+      (enc-req (pr/OP-MAINTAIN)
+        (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1) (pr/MvList (vec field))
+                        (pr/MvBool cache) (pr/MvInt prefix) (pr/MvBool auto))))))
+
+  ;; Build OP-SEARCH request on notes table 1.
+  (def req-search ((text str) (limit i64) (matches-only bool)) -> str
+    (enc-req (pr/OP-SEARCH)
+      (pr/MvList (vec (pr/MvInt 1) (pr/MvStr text) (pr/MvInt limit) (pr/MvBool nil) (pr/MvBool matches-only)))))
+
+  ;; Build minimal OP-VECTOR-SEARCH request (rejected on non-full profiles).
+  (def req-vec-search () -> str (enc-req (pr/OP-VECTOR-SEARCH) (pr/MvNull)))
+
+  ;; Build minimal OP-SYNC-CREATE-GROUP request (rejected on local profile).
+  (def req-sync-create-group () -> str (enc-req (pr/OP-SYNC-CREATE-GROUP) (mv-one-int 1)))
+
+  ;; Build a raw 21-byte ADMQ frame with a corrupted magic word (1364018242 = "ADMQ" + 1) and OP-SEARCH opcode.
+  (def raw-bad-magic () -> str
+    (let* ((head (cat (bytes-u32 1364018242) (bytes-u32 1) (bytes-u32 21) (bytes-u32 (pr/OP-SEARCH)) (bytes-byte 0))))
+      (cat head (bytes-u32 (crc32c-str head)))))
+
+  ;; Build a raw 20-byte buffer carrying ADMQ magic and OP-SEARCH opcode (below ADMP-MIN-BYTES=21).
+  (def raw-short-op-search () -> str
+    (cat (bytes-u32 1364018241) (bytes-u32 1) (bytes-u32 20) (bytes-u32 (pr/OP-SEARCH)) (bytes-u32 0)))
+
+  ;; Build a raw 21-byte valid ADMQ OP-STATS frame.
+  (def raw-admq-stats () -> str
+    (let* ((head (cat "ADMQ" (bytes-u32 1) (bytes-u32 21) (bytes-u32 (pr/OP-STATS)) (bytes-byte 0))))
+      (cat head (bytes-u32 (crc32c-str head)))))
+
+  ;; Queue command idx into mock_host context buffer c.
+  (def put-cmd ((c int) (idx i64) (op int) (h int) (n int)) -> i64 !ffi
+    (let ((base (fx+ 64 (fx* idx 24))))
+      (ffi-write-i64 c base op)
+      (ffi-write-i64 c (fx+ base 8) h)
+      (ffi-write-i64 c (fx+ base 16) n)
+      0))
+
+  ;; Read reply log entries [0..cnt) into a comma-separated string.
+  (def- read-rep-loop ((c int) (i i64) (cnt i64) (acc str)) -> str !ffi
+    (if (fx>= i cnt) acc
+      (let ((v (str (ffi-read-i64 c (fx+ 512 (fx* i 8))))))
+        (read-rep-loop c (fx+ i 1) cnt (if (fx= i 0) v (cat acc "," v))))))
+
+  ;; Return the recorded reply log from mock_host context c as a comma-separated string.
+  (def read-replies ((c int)) -> str !ffi
+    (read-rep-loop c 0 (ffi-read-i64 c 24) "")))

@@ -1,0 +1,174 @@
+
+;;; Driver appended verbatim to lib/db_mobile/profile_core_native.aln for Win64/Linux parity.
+(import db_mobile.segment :as drv-sg)
+(import wire_help :as wh)
+
+(extern-c host-init "host_alien_lib_init" () -> i32)
+(extern-c host-detach "host_alien_lib_thread_detach" () -> i32)
+(extern-c host-shutdown "host_alien_lib_shutdown" () -> i32)
+
+;; Execute one ADMQ request via adm-step-r1 + adm-read-r1 and return raw ADMR bytes.
+(def- r1-call ((h i64) (raw str) (dst int) (cap i64)) -> str !ffi
+  (let* ((p (wh/buf-of-str raw 24))
+         (n (adm-step-r1 h p (len raw))))
+    (if (fx< n 0)
+      (error (cat "core_native adm-step-r1 failed: " (str n)))
+      (let ((rn (adm-read-r1 h dst cap)))
+        (if (not (fx= rn n))
+          (error (cat "core_native adm-read-r1 mismatch: " (str rn) " vs " (str n)))
+          (wh/admr-bytes-of dst rn))))))
+
+;; Emit every check result for profile_core_native.aln (all 11 exports).
+(def main () -> i64 (!io !ffi)
+  (let* ((hi (host-init))
+         (dst (ffi-alloc-buf 131072))
+         (stats-raw (wh/req-stats))
+         (stats-p (wh/buf-of-str stats-raw 24)))
+    (wh/emit-i "cn.host_init" hi)
+    (wh/emit-i "cn.profile_level" (adm-profile-level))
+    ;; Open / step / read validation
+    (let ((h (adm-open-r1)))
+      (wh/emit-i "cn.open_h" h)
+      (wh/emit-i "cn.read_idle" (adm-read-r1 h dst 1024))
+      (wh/emit-i "cn.step_bad_h" (adm-step-r1 99999 stats-p (len stats-raw)))
+      (wh/emit-i "cn.step_oob_h" (adm-step-r1 (wh/oob-pos) stats-p (len stats-raw)))
+      (wh/emit-i "cn.step_short" (adm-step-r1 h stats-p 20))
+      (wh/emit-i "cn.step_null_ptr" (adm-step-r1 h 0 (len stats-raw)))
+      (let* ((en (adm-step-r1 h stats-p (len stats-raw)))
+             (pend (adm-step-r1 h stats-p (len stats-raw)))
+             (srd (adm-read-r1 h dst 4))
+             (rd (adm-read-r1 h dst 1024))
+             (rraw (wh/admr-bytes-of dst rd)))
+        (wh/emit "cn.stats_flow" (cat (str en) "," (str pend) "," (str srd) "," (str rd)))
+        (wh/emit "cn.stats_admr" (wh/admr-info rraw))
+        (wh/emit-i "cn.stats_profile" (wh/admr-list-int rraw 1)))
+      ;; Create, fast write via adm-exec-into-r1, persist, adm-get-r1, adm-range-r1
+      (let* ((cr-raw (wh/req-create-notes 0 (drv-sg/DUR-MODE-FULL) (drv-sg/DUR-CLASS-POWER) 1 "saltCN01" 21))
+             (r-cr (r1-call h cr-raw dst 131072))
+             (man0 (wh/admr-list-bytes r-cr 2))
+             (w-raw (wh/req-write (vec (wh/mv-note-insert 10 "alpha" 50) (wh/mv-note-insert 20 "beta" 80))))
+             (wp (wh/buf-of-str w-raw 64))
+             (wn-short (adm-exec-into-r1 h wp (len w-raw) dst 4))
+             (wn-read (adm-read-r1 h dst 1024))
+             (wraw-short (wh/admr-bytes-of dst wn-read))
+             (w2-raw (wh/req-write-op (wh/mv-note-insert 30 "gamma" 95)))
+             (w2p (wh/buf-of-str w2-raw 64))
+             (w2n (adm-exec-into-r1 h w2p (len w2-raw) dst 1024))
+             (w2raw (wh/admr-bytes-of dst w2n))
+             (r-p1 (r1-call h (wh/req-persisted 1) dst 65536))
+             (r-p2 (r1-call h (wh/req-persisted 2) dst 65536))
+             (r-fl (r1-call h (wh/req-flushed 2) dst 65536))
+             (g10 (adm-get-r1 h 1 10 dst 1024))
+             (g10-hex (wh/hex-of-bytes (wh/admr-bytes-of dst g10)))
+             (g30 (adm-get-r1 h 1 30 dst 1024))
+             (g30-hex (wh/hex-of-bytes (wh/admr-bytes-of dst g30)))
+             (g99 (adm-get-r1 h 1 99 dst 1024))
+             (gbad-tid (adm-get-r1 h 99 10 dst 1024))
+             (goob (adm-get-r1 h (wh/oob-pos) 10 dst 1024))
+             (rng (adm-range-r1 h 1 0 100 2 dst 1024))
+             (rng-hex (wh/hex-of-bytes (wh/admr-bytes-of dst rng)))
+             (rng-empty (adm-range-r1 h 1 50 60 10 dst 1024))
+             (rng-oob (adm-range-r1 h 1 0 (wh/oob-neg) 10 dst 1024))
+             (r-srch (r1-call h (wh/req-search "alp" 5 nil) dst 65536))
+             (r-vec (r1-call h (wh/req-vec-search) dst 65536)))
+        (wh/emit "cn.write_fast"
+                 (cat (str (wh/admr-code r-cr)) "," (str wn-short) "," (str (wh/admr-code wraw-short)) ","
+                      (str w2n) "," (wh/admr-info w2raw) "," (str (wh/admr-code r-p1)) ","
+                      (str (wh/admr-code r-p2)) "," (str (wh/admr-code r-fl))))
+        (wh/emit "cn.get_range"
+                 (cat (str g10) "," g10-hex "," (str g30) "," g30-hex "," (str g99) "," (str gbad-tid) "," (str goob) ","
+                      (str rng) "," rng-hex "," (str rng-empty) "," (str rng-oob)))
+        (wh/emit "cn.unsupported"
+                 (cat (str (wh/admr-code r-srch)) "," (str (wh/admr-code r-vec))))
+        ;; Open-select fast path fallback when already open (core-open-select-cb returns nil -> STATUS-ALREADY-OPEN)
+        (let* ((os0-raw (wh/req-open-select man0 ""))
+               (os0p (wh/buf-of-str os0-raw 65600))
+               (os0-open-n (adm-exec-into-r1 h os0p (len os0-raw) dst 4096))
+               (os0-open-raw (wh/admr-bytes-of dst os0-open-n)))
+          (wh/emit "cn.os_already_open" (cat (str (len os0-raw)) "," (wh/admr-info os0-open-raw)))
+          ;; Open-select fast path hit on fresh handle (slot 0 and slot 1)
+          (let* ((h0 (adm-open-r1))
+                 (h0n (adm-exec-into-r1 h0 os0p (len os0-raw) dst 4096))
+                 (h0raw (wh/admr-bytes-of dst h0n))
+                 (os1-raw (wh/req-open-select "" man0))
+                 (os1p (wh/buf-of-str os1-raw 65600))
+                 (h1 (adm-open-r1))
+                 (h1n (adm-exec-into-r1 h1 os1p (len os1-raw) dst 4096))
+                 (h1raw (wh/admr-bytes-of dst h1n)))
+            (wh/emit "cn.os_slot0" (cat (str (wh/admr-code h0raw)) "," (str (wh/admr-sublen h0raw 0)) ","
+                                        (str (wh/admr-sublen h0raw 4)) "," (str (wh/admr-sublen h0raw 5))))
+            (wh/emit "cn.os_slot1" (cat (str (wh/admr-code h1raw)) "," (str (wh/admr-sublen h1raw 0)) ","
+                                        (str (wh/admr-sublen h1raw 4)) "," (str (wh/admr-sublen h1raw 5))))
+            ;; ext attachment preflight (both adm-load-ext-r1 and adm-ckpt-attach-ext-r1)
+            (let ((nm (wh/buf-of-str "genesis.adms" 32)))
+              (wh/emit "cn.load_ext_preflight"
+                       (cat (str (adm-load-ext-r1 99999 nm 12 1 dst 1024)) ","
+                            (str (adm-load-ext-r1 h0 0 12 1 dst 1024)) ","
+                            (str (adm-load-ext-r1 h0 nm 0 1 dst 1024)) ","
+                            (str (adm-load-ext-r1 h0 nm 257 1 dst 1024)) ","
+                            (str (adm-load-ext-r1 h0 nm 12 0 dst 1024)) ","
+                            (str (adm-load-ext-r1 h0 nm 12 -1 dst 1024)) ","
+                            (str (adm-load-ext-r1 h0 nm 12 (wh/oob-pos) dst 1024)) ","
+                            (str (adm-load-ext-r1 h0 nm 12 1 dst -1))))
+              (wh/emit "cn.ckpt_ext_preflight"
+                       (cat (str (adm-ckpt-attach-ext-r1 99999 nm 12 1 dst 1024)) ","
+                            (str (adm-ckpt-attach-ext-r1 h0 0 12 1 dst 1024)) ","
+                            (str (adm-ckpt-attach-ext-r1 h0 nm 0 1 dst 1024)) ","
+                            (str (adm-ckpt-attach-ext-r1 h0 nm 257 1 dst 1024)) ","
+                            (str (adm-ckpt-attach-ext-r1 h0 nm 12 0 dst 1024)) ","
+                            (str (adm-ckpt-attach-ext-r1 h0 nm 12 -1 dst 1024)) ","
+                            (str (adm-ckpt-attach-ext-r1 h0 nm 12 (wh/oob-neg) dst 1024)) ","
+                            (str (adm-ckpt-attach-ext-r1 h0 nm 12 1 dst -1)))))
+            (wh/emit "cn.close_extra" (cat (str (adm-close-r1 h0)) "," (str (adm-close-r1 h1)))))))
+      ;; Add row 40 so range lo, hi, and lim each exclude at least one real row; also check short-buffer capacity 4.
+      (let* ((r-w4 (r1-call h (wh/req-write-op (wh/mv-note-insert 40 "delta" 60)) dst 65536))
+             (r-p3 (r1-call h (wh/req-persisted 3) dst 65536))
+             (r-fl3 (r1-call h (wh/req-flushed 3) dst 65536))
+             (g10-sh (adm-get-r1 h 1 10 dst 4))
+             (g10-ok (adm-get-r1 h 1 10 dst 1024))
+             (rng-sh (adm-range-r1 h 1 10 40 10 dst 4))
+             (rng-ok (adm-range-r1 h 1 10 40 10 dst 1024))
+             (rng-lo (adm-range-r1 h 1 20 40 10 dst 1024))
+             (rng-lo-hex (wh/hex-of-bytes (wh/admr-bytes-of dst rng-lo)))
+             (rng-hi (adm-range-r1 h 1 10 30 10 dst 1024))
+             (rng-hi-hex (wh/hex-of-bytes (wh/admr-bytes-of dst rng-hi)))
+             (rng-lim (adm-range-r1 h 1 10 40 2 dst 1024))
+             (rng-lim-hex (wh/hex-of-bytes (wh/admr-bytes-of dst rng-lim))))
+        (wh/emit "cn.short_cap"
+                 (cat (str (wh/admr-code r-w4)) "," (str (wh/admr-code r-p3)) "," (str (wh/admr-code r-fl3)) ","
+                      (str g10-sh) "," (str g10-ok) "," (str rng-sh) "," (str rng-ok)))
+        (wh/emit "cn.range_bounds"
+                 (cat (str rng-lo) "," rng-lo-hex "," (str rng-hi) "," rng-hi-hex "," (str rng-lim) "," rng-lim-hex)))
+      ;; Synced table creation must succeed under core profile (rejected under local).
+      (let* ((hs (adm-open-r1))
+             (r-sync (r1-call hs (wh/req-create-notes 1 (drv-sg/DUR-MODE-FULL) (drv-sg/DUR-CLASS-POWER) 1 "saltCN02" 22) dst 131072))
+             (cl-s (adm-close-r1 hs)))
+        (wh/emit "cn.sync_create" (cat (str (wh/admr-code r-sync)) "," (str cl-s))))
+      ;; Poison check via OP-PERSIST-FAILED.
+      (let* ((pf-raw (r1-call h (wh/req-persist-failed) dst 65536))
+             (aft (adm-step-r1 h stats-p (len stats-raw))))
+        (wh/emit "cn.poison" (cat (str (wh/admr-code pf-raw)) "," (str aft))))
+      (wh/emit "cn.close_main" (cat (str (adm-close-r1 h)) "," (str (adm-close-r1 h)) "," (str (adm-close-r1 (wh/oob-pos))))))
+    ;; Serve loop test via pure-Alien synchronous mock host (buffer >= 256 bytes for READ command).
+    (wh/emit-i "cn.serve_null_ctx" (adm-serve-loop 0))
+    (let* ((ctx (ffi-alloc-buf 1024))
+           (sreq (wh/buf-of-str (wh/raw-admq-stats) 256)))
+      (ffi-write-i64 ctx 0 0)
+      (ffi-write-i64 ctx 8 8)
+      (ffi-write-i64 ctx 16 sreq)
+      (ffi-write-i64 ctx 24 0)
+      (wh/put-cmd ctx 0 1 0 0)
+      (wh/put-cmd ctx 1 2 (wh/oob-pos) 21)
+      (wh/put-cmd ctx 2 2 1 (wh/oob-neg))
+      (wh/put-cmd ctx 3 2 1 21)
+      (wh/put-cmd ctx 4 2 1 21)
+      (wh/put-cmd ctx 5 3 1 4)
+      (wh/put-cmd ctx 6 3 1 256)
+      (wh/put-cmd ctx 7 4 1 0)
+      (let ((sl (adm-serve-loop ctx)))
+        (wh/emit "cn.serve_replies" (cat (str sl) "|" (wh/read-replies ctx)))
+        (wh/emit "cn.serve_read_admr" (wh/admr-info (wh/admr-bytes-of sreq 63)))))
+    (host-detach)
+    (wh/emit-i "cn.host_shutdown" (host-shutdown))
+    (print "complete")
+    0))

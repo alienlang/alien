@@ -1,0 +1,133 @@
+
+;;; Driver appended verbatim to lib/db_mobile/profile_core.aln for Win64/Linux parity.
+(import db_mobile.segment :as drv-sg)
+(import wire_help :as wh)
+
+;; Execute one ADMQ request on wasm32-profile handle h and return raw ADMR bytes.
+(def- core-call ((h i64) (raw str) (dst int) (cap i64)) -> str !ffi
+  (let* ((p (wh/buf-of-str raw 24))
+         (n (adm-exec h p (len raw))))
+    (if (fx< n 0)
+      (error (cat "core adm-exec failed: " (str n)))
+      (let ((rn (adm-read-response h dst cap)))
+        (if (not (fx= rn n))
+          (error (cat "core adm-read-response mismatch: " (str rn) " vs " (str n)))
+          (wh/admr-bytes-of dst rn))))))
+
+;; Emit every check result for profile_core.aln (all 5 exports + core-step-cb branches).
+(def main () -> i64 (!io !ffi)
+  (let* ((dst (ffi-alloc-buf 131072))
+         (stats-raw (wh/req-stats))
+         (stats-p (wh/buf-of-str stats-raw 24)))
+    ;; 1. adm-profile-level
+    (wh/emit-i "core.profile_level" (adm-profile-level))
+    ;; 2. adm-open up to wasm 4-slot cap and 5th refused
+    (let* ((h1 (adm-open))
+           (h2 (adm-open))
+           (h3 (adm-open))
+           (h4 (adm-open))
+           (h5 (adm-open)))
+      (wh/emit "core.open_slots" (cat (str h1) "," (str h2) "," (str h3) "," (str h4) "," (str h5)))
+      ;; 3. Idle read, bad handle, out-of-i61, short len, wasm total cap overflow, null ptr
+      (wh/emit-i "core.read_idle" (adm-read-response h1 dst 1024))
+      (wh/emit-i "core.exec_bad_h" (adm-exec 99 stats-p (len stats-raw)))
+      (wh/emit-i "core.exec_oob_h" (adm-exec (wh/oob-pos) stats-p (len stats-raw)))
+      (wh/emit-i "core.exec_oob_len" (adm-exec h1 stats-p (wh/oob-neg)))
+      (wh/emit-i "core.exec_short_len" (adm-exec h1 stats-p 20))
+      (wh/emit-i "core.exec_wasm_cap" (adm-exec h1 stats-p 12582913))
+      (wh/emit-i "core.exec_null_ptr" (adm-exec h1 0 (len stats-raw)))
+      ;; 4. Valid stats, pending exec, short read, null dst read, exact read
+      (let* ((en (adm-exec h1 stats-p (len stats-raw)))
+             (pend (adm-exec h1 stats-p (len stats-raw)))
+             (srd (adm-read-response h1 dst 4))
+             (ndst (adm-read-response h1 0 1024))
+             (rd (adm-read-response h1 dst 1024))
+             (rraw (wh/admr-bytes-of dst rd)))
+        (wh/emit "core.stats_flow" (cat (str en) "," (str pend) "," (str srd) "," (str ndst) "," (str rd)))
+        (wh/emit "core.stats_admr" (wh/admr-info rraw))
+        (wh/emit-i "core.stats_profile" (wh/admr-list-int rraw 1)))
+      ;; 5. Decode error branch in core-step-cb (bad magic frame)
+      (let* ((bm (wh/raw-bad-magic))
+             (bmp (wh/buf-of-str bm 24))
+             (bn (adm-exec h1 bmp (len bm)))
+             (br (adm-read-response h1 dst 1024))
+             (braw (wh/admr-bytes-of dst br)))
+        (wh/emit "core.bad_magic_admr" (wh/admr-info braw)))
+      ;; 6. Create, write, persist, flush, get, unsupported search/vec
+      (let* ((r-cr (core-call h1 (wh/req-create-notes 0 (drv-sg/DUR-MODE-FULL) (drv-sg/DUR-CLASS-POWER) 1 "saltC001" 11) dst 131072))
+             (r-w (core-call h1 (wh/req-write (vec (wh/mv-note-insert 10 "alpha" 50) (wh/mv-note-insert 20 "beta" 80))) dst 65536))
+             (lsn1 (wh/admr-list-int r-w 0))
+             (r-p (core-call h1 (wh/req-persisted lsn1) dst 65536))
+             (r-fl (core-call h1 (wh/req-flushed lsn1) dst 65536))
+             (r-g10 (core-call h1 (wh/req-get 10) dst 65536))
+             (r-g99 (core-call h1 (wh/req-get 99) dst 65536))
+             (r-srch (core-call h1 (wh/req-search "alp" 5 nil) dst 65536))
+             (r-vec (core-call h1 (wh/req-vec-search) dst 65536)))
+        (wh/emit "core.crud_codes"
+                 (cat (str (wh/admr-code r-cr)) "," (str (wh/admr-code r-w)) "," (str lsn1) ","
+                      (str (wh/admr-code r-p)) "," (str (wh/admr-code r-fl)) ","
+                      (if (wh/admr-list-bool r-g10 0) "1" "0") ","
+                      (if (wh/admr-list-bool r-g99 0) "1" "0") ","
+                      (str (wh/admr-code r-srch)) "," (str (wh/admr-code r-vec)))))
+      ;; 7. Persist-failed poisons handle h1 after response is read
+      (let* ((pf (wh/req-persist-failed))
+             (pfp (wh/buf-of-str pf 24))
+             (pfn (adm-exec h1 pfp (len pf)))
+             (pfr (adm-read-response h1 dst 1024))
+             (pfraw (wh/admr-bytes-of dst pfr))
+             (aft-exec (adm-exec h1 stats-p (len stats-raw)))
+             (aft-read (adm-read-response h1 dst 1024)))
+        (wh/emit "core.poison"
+                 (cat (str (wh/admr-code pfraw)) "," (if (wh/admr-list-bool pfraw 0) "1" "0") ","
+                      (str aft-exec) "," (str aft-read))))
+      ;; 8. Quarantine write shortcut note: test close / double-close / close poisoned
+      (let* ((cl1 (adm-close h1))
+             (cl1b (adm-close h1))
+             (cl2 (adm-close h2))
+             (cl3 (adm-close h3))
+             (cl4 (adm-close h4))
+             (cl-bad (adm-close 99))
+             (cl-oob (adm-close (wh/oob-pos))))
+        (wh/emit "core.close_codes"
+                 (cat (str cl1) "," (str cl1b) "," (str cl2) "," (str cl3) ","
+                      (str cl4) "," (str cl-bad) "," (str cl-oob)))))
+    ;; 9. Trigger OP-WRITE in quarantined-free vs normal reopen handle
+    (let* ((ha (adm-open))
+           (r-cr (core-call ha (wh/req-create-notes 0 (drv-sg/DUR-MODE-FULL) (drv-sg/DUR-CLASS-POWER) 1 "saltC002" 12) dst 131072))
+           (r-w (core-call ha (wh/req-write-op (wh/mv-note-insert 7 "gamma" 33)) dst 65536))
+           (r-p (core-call ha (wh/req-persisted 1) dst 65536))
+           (r-fl (core-call ha (wh/req-flushed 1) dst 65536))
+           (r-ck (core-call ha (wh/req-checkpoint 1) dst 131072))
+           (gen-bytes (wh/admr-list-bytes r-cr 0))
+           (log-bytes (wh/admr-list-bytes r-cr 1))
+           (seg-name (wh/admr-list-str r-ck 0))
+           (seg-bytes (wh/admr-list-bytes r-ck 1))
+           (man1-bytes (wh/admr-list-bytes r-ck 4))
+           (cl-a (adm-close ha)))
+      (wh/emit "core.ckpt_summary"
+               (cat (str (wh/admr-code r-ck)) "," seg-name "," (str (len seg-bytes)) ","
+                    (str (len man1-bytes)) "," (str cl-a)))
+      ;; Reopen with clean manifest, verify row 7 readable
+      (let* ((hb (adm-open))
+             (s1 (core-call hb (wh/req-open-select "" man1-bytes) dst 131072))
+             (s2 (core-call hb (wh/req-begin-open 1 t (drv-sg/DUR-CLASS-POWER) 67108864 22) dst 65536))
+             (s3 (core-call hb (wh/req-inspect (list "manifest.1" "genesis.adms" seg-name "log-1.adml")) dst 65536))
+             (s4 (core-call hb (wh/req-load 0 "genesis.adms" gen-bytes nil) dst 131072))
+             (s5 (core-call hb (wh/req-load 0 seg-name seg-bytes nil) dst 131072))
+             (s6 (core-call hb (wh/req-load 1 "log-1.adml" log-bytes t) dst 131072))
+             (s7 (core-call hb (wh/req-end-open 2 "saltC003") dst 131072))
+             (s7p (core-call hb (wh/req-publish 3) dst 65536))
+             (s8 (core-call hb (wh/req-get 7) dst 65536))
+             (cl-b (adm-close hb)))
+        (wh/emit "core.reopen_clean"
+                 (cat (str (wh/admr-code r-fl)) "," (str (wh/admr-code s1)) "," (str (wh/admr-code s2)) "," (str (wh/admr-code s3)) ","
+                      (str (wh/admr-code s4)) "," (str (wh/admr-code s5)) "," (str (wh/admr-code s6)) ","
+                      (str (wh/admr-code s7)) "," (str (wh/admr-code s7p)) ","
+                      (str (wh/admr-code s8)) "," (if (wh/admr-list-bool s8 0) "1" "0") "," (str cl-b)))))
+    ;; 10. Synced table creation must succeed under core profile (rejected under local).
+    (let* ((hc (adm-open))
+           (r-sync (core-call hc (wh/req-create-notes 1 (drv-sg/DUR-MODE-FULL) (drv-sg/DUR-CLASS-POWER) 1 "saltC004" 13) dst 131072))
+           (cl-c (adm-close hc)))
+      (wh/emit "core.sync_create" (cat (str (wh/admr-code r-sync)) "," (str cl-c))))
+    (print "complete")
+    0))

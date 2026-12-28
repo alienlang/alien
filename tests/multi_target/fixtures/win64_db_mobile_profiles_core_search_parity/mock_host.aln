@@ -1,0 +1,42 @@
+;;; Pure-Alien synchronous mock host for db_mobile native serve-loop parity checks.
+;;; Compiled with --lib --lib-prefix host_ so its lifecycle exports never collide with the
+;;; profile executable under test. Zero C, zero pthreads, zero CRT; imports only stock DLLs.
+;;;
+;;; Context layout (1024 bytes):
+;;;   0:   cmd_idx (i64)         8:  cmd_cnt (i64)
+;;;   16:  cmd_ptr (c-ptr)       24: reply_cnt (i64)
+;;;   32:  scratch (32 bytes)    64: queued commands (up to 18 x 24 bytes: op, h, n)
+;;;   512: reply log (up to 64 x 8 bytes)
+
+;; Pop the next queued 24-byte command into out, or return 0 to signal clean shutdown.
+(def mock-wait-cmd ((c int) (out int)) -> int !ffi
+  (let ((idx (ffi-read-i64 c 0))
+        (cnt (ffi-read-i64 c 8)))
+    (if (fx>= idx cnt)
+      0
+      (let ((base (fx+ 64 (fx* idx 24))))
+        (ffi-write-i64 c 0 (fx+ idx 1))
+        (ffi-write-i64 out 0 (ffi-read-i64 c base))
+        (ffi-write-i64 out 8 (ffi-read-i64 c (fx+ base 8)))
+        (ffi-write-i64 out 16 (ffi-read-i64 c (fx+ base 16)))
+        1))))
+(export-c "adm_host_wait_cmd" mock-wait-cmd ((c c-ptr) (out c-ptr)) -> i32)
+
+;; Return the current command buffer pointer stored in context slot 16.
+(def mock-cmd-ptr ((c int)) -> int !ffi (ffi-read-ptr c 16))
+(export-c "adm_host_cmd_ptr" mock-cmd-ptr ((c c-ptr)) -> c-ptr)
+
+;; Return the reusable command scratch buffer at context offset 32.
+(def mock-cmd-scratch ((c int)) -> int !ffi (ffi-ptr-add c 32))
+(export-c "adm_host_cmd_scratch" mock-cmd-scratch ((c c-ptr)) -> c-ptr)
+
+;; Append one i64 reply code to the reply log at offset 512 and bump reply_cnt.
+(def mock-post-reply ((c int) (rc int)) -> int !ffi
+  (let ((ridx (ffi-read-i64 c 24)))
+    (if (and (fx>= ridx 0) (fx< ridx 64))
+      (progn
+        (ffi-write-i64 c (fx+ 512 (fx* ridx 8)) rc)
+        (ffi-write-i64 c 24 (fx+ ridx 1)))
+      nil)
+    0))
+(export-c "adm_host_post_reply" mock-post-reply ((c c-ptr) (rc i64)) -> i32)
