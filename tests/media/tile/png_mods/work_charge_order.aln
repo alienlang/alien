@@ -1,0 +1,63 @@
+;;; tests/media/tile/png_mods/work_charge_order.aln -- Pre-work charging order and trailing block accounting checks.
+
+(module tile.png_mods.work_charge_order
+  (export test-png-charge-order)
+  (import media_tile :as mt)
+  (import media_decode_core :as mdc)
+  (import tile.helpers :only (adler32-zeros check empty-dyn-block-bits err-text least-work make-raw-png
+          pack-lsb-bits png-chunk repeat-bits repeat-byte repeat-str u16le u32be work-lim))
+  (import tile.png_mods.common :only (native-ml base-of kernel?))
+
+  ;; Charges come before the work: with too little left, a bad block is never looked at, so the error is the work error. One
+  ;; ledger covers every fallback of the decoder, and blocks after the last row are charged by validate-tail alone.
+  (def test-png-charge-order () -> i64 (!io)
+    (let* ((dyn0 (pack-lsb-bits (repeat-bits (empty-dyn-block-bits) 8 nil) 0 0 (strbuf-new 64)))
+           (hdr (cat (bytes-byte 120) (bytes-byte 156))) (work "tile: work budget exceeded")
+           (sto (cat (bytes-byte 0) (u16le 60000) (u16le 5535) (repeat-byte 0 60000)))
+           (gray (lambda ((w i64) (h i64) (z str)) -> str (make-raw-png w h 8 0 0 (list (png-chunk "IDAT" z)))))
+           (bad1 (gray 4 4 (cat hdr (repeat-byte 7 8)))) (bad "deflate: invalid block type")
+           ;; A dynamic block with 288 litlen codes, two more than DEFLATE allows.
+           (bad2 (gray 4 4 (cat hdr (bytes-byte 252) (repeat-byte 255 8))))
+           (first-err (lambda ((p str) (k i64)) -> str (err-text (mt/media-decode-region p 0 0 1 1 (work-lim k nil)))))
+           ;; Four stored blocks, 320 dynamic ones and a bad one: the fast passes read the 320, the standard one reads all.
+           (late (lambda ((h i64) (fast i64) (tag str)) -> i64
+                   (let* ((p (gray 1023 h (cat hdr (cat (repeat-str sto 4) (repeat-str dyn0 40) (repeat-byte 7 8)))))
+                          (lim (fx+ (base-of p) (fx+ (fx* fast (if (kernel?) (fx* 320 20864) 20864)) (fx+ (fx* 320 24576) (fx* 5 512))))))
+                     (check (equal (err-text (mdc/decode-image p (native-ml lim))) (cat "png: " bad)) (cat tag ", paid"))
+                     (check (equal (err-text (mdc/decode-image p (native-ml (fx- lim 1)))) "png: work limit exceeded") (cat tag ", one under")))))
+           ;; 240,000 stored bytes are all 60 rows of 3,999 pixels; k groups of empty blocks and an empty last block follow.
+           (tl (lambda ((k i64)) -> str
+                 (gray 3999 60 (cat hdr (cat (repeat-str sto 4) (repeat-str dyn0 k) (cat (bytes-byte 3) (bytes-byte 0)) (u32be (adler32-zeros 240000)))))))
+           (t40 (tl 40)) (flood (tl 3400))
+           (row (lambda ((p str) (w i64) (tail bool)) -> str (err-text (mt/media-decode-region p 0 59 1 1 (work-lim w tail))))))
+      ;; 57 for the headers, 512 (2,048) for the block, and one unit each of input and output that the smallest step sets aside.
+      (check (equal (first-err bad1 571) bad) "bad first block, paid")
+      (check (equal (first-err bad1 570) work) "bad first block, one under")
+      (check (equal (first-err bad2 2107) "deflate: too many length or distance codes") "bad dynamic block, paid")
+      (check (equal (first-err bad2 2106) work) "bad dynamic block, one under")
+      ;; The fast pass wants 60,928 before it looks at a dynamic header. With one unit less nobody finds
+      ;; out that this one is bad, although the standard pass could pay for it. The stored block before it costs that pass 512.
+      (let ((big (gray 40 40 (cat hdr (bytes-byte 0) (u16le 9) (u16le 65526) (repeat-byte 0 9) (bytes-byte 252) (repeat-byte 255 60)))))
+        (check (equal (err-text (mdc/decode-image big (native-ml (fx+ (base-of big) 60927)))) "png: work limit exceeded") "bad dynamic header, one under")
+        (check (equal (err-text (mdc/decode-image big (native-ml (fx+ (base-of big) (fx+ 60928 25088))))) "png: deflate: too many length or distance codes")
+               "bad dynamic header, paid twice"))
+      (late 256 1 "bad block after one fast pass")
+      (late 1024 2 "bad block after two fast passes")
+      (let ((k (least-work (lambda ((w i64)) -> bool (equal (row t40 w t) "")) 0 536870912)))
+        (check (fx= k 1626785) (cat "blocks after the last row " (str k))))
+      (check (equal (row flood 55000000 t) work) "block flood after the last row")
+      (check (equal (row flood 536870912 nil) "") "blocks after the last row are not read without validate-tail")
+      ;; A row that ends with its block: the 1,000 empty blocks behind it cost nothing unless the tail is checked.
+      (let* ((sto0 (cat (bytes-byte 0) (u16le 0) (u16le 65535)))
+             (p1 (gray 1 1 (cat hdr (cat (bytes-byte 0) (u16le 2) (u16le 65533) (repeat-byte 0 2)) (repeat-str sto0 1000) (cat (bytes-byte 1) (u16le 0) (u16le 65535)) (u32be (adler32-zeros 2)))))
+             (at (lambda ((w i64) (tail bool)) -> str (err-text (mt/media-decode-region p1 0 0 1 1 (work-lim w tail))))))
+        (check (equal (funcall at 160000 nil) "") "empty blocks behind a full row")
+        (check (equal (funcall at 577 nil) "") "empty blocks behind a full row cost nothing: 57 + 512 + 5 in + 2 out + 1 for the row")
+        (check (equal (funcall at 576 nil) work) "one unit less does not pay for the block of the row")
+        (check (equal (funcall at 160000 t) work) "empty blocks behind a full row, with tail")
+        (check (equal (funcall at 700000 t) "") "empty blocks behind a full row, with tail, paid")
+        ;; A bad block right behind the last wanted row is not looked at, unless the tail is checked.
+        (let ((p2 (gray 1 1 (cat hdr (cat (bytes-byte 0) (u16le 2) (u16le 65533) (repeat-byte 0 2)) (repeat-byte 7 8)))))
+          (check (equal (err-text (mt/media-decode-region p2 0 0 1 1 (work-lim 100000 nil))) "") "bad block behind a full row")
+          (check (equal (err-text (mt/media-decode-region p2 0 0 1 1 (work-lim 100000 t))) bad) "bad block behind a full row, with tail")))))
+)

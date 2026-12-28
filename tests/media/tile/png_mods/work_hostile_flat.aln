@@ -1,0 +1,88 @@
+;;; tests/media/tile/png_mods/work_hostile_flat.aln -- Hostile PNG block charges and flat header-bound work checks.
+
+(module tile.png_mods.work_hostile_flat
+  (export test-png-hostile-charges test-png-flat-bound)
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import media_decode_core :as mdc)
+  (import tile.helpers :only (check empty-dyn-block-bits err-text make-raw-png
+          pack-lsb-bits png-chunk repeat-bits repeat-byte repeat-str unwrap-ok work-lim))
+  (import tile.png_mods.common :only (noise-png full-frame flood-png native-ml flat-of
+          kernel? check-charge dyn-data-bits))
+
+  ;; Every mode refuses p with a work error, not a stream error: thumbnail and decode-image under the default native limits, region
+  ;; and strips under tile units of work.
+  (def- check-flood ((tag str) (p str) (thumb bool) (tile i64)) -> i64 (!io)
+    (let* ((lim (mt/tile-default-limits)) (tl (work-lim tile nil)) (want "tile: work budget exceeded") (over (if thumb "png: work limit exceeded" ""))
+           (h (mt/mediaprobe-height (unwrap-ok (mt/media-probe p lim) (cat tag " probe")))))
+      (check (equal (err-text (mt/media-decode-thumbnail p 8 8 nil lim)) over) (cat tag " thumb"))
+      (check (equal (err-text (mdc/decode-image p (native-ml 536870912))) over) (cat tag " decode-image"))
+      (check (equal (err-text (mt/media-decode-region p 0 (fx- h 1) 1 1 tl)) want) (cat tag " region refused"))
+      (check (equal (err-text (mt/media-decode-strips p 64 tl 0 (lambda ((a i64) (_y i64) (_s mf/Frame)) -> i64 a))) want)
+             (cat tag " strips refused"))))
+
+  ;; The 8-bit gray PNG p as an indexed one with pre before its image data.
+  (def- as-indexed ((p str) (pre (list str))) -> str
+    (let ((f (mt/media-probe p (mt/tile-default-limits))))
+      (match f
+        ((res/Ok m) (make-raw-png (mt/mediaprobe-width m) (mt/mediaprobe-height m) 8 3 0
+                                  (append pre (list (png-chunk "IDAT" (sub p 41 (fx- (len p) 16)))))))
+        ((res/Err _) ""))))
+
+  ;; Hostile shapes: exact charges at small sizes, refusal at the default limits at large ones.
+  (def test-png-hostile-charges () -> i64 (!io)
+    (let* ((dyn0 (pack-lsb-bits (repeat-bits (empty-dyn-block-bits) 8 nil) 0 0 (strbuf-new 64)))
+           (dyn1 (pack-lsb-bits (repeat-bits (dyn-data-bits (empty-dyn-block-bits)) 8 nil) 0 0 (strbuf-new 64)))
+           (fix-bits '(0 1 0 0 0 0 0 0 0 0))
+           (fix0 (pack-lsb-bits (repeat-bits fix-bits 4 nil) 0 0 (strbuf-new 8)))
+           (fix1 (pack-lsb-bits (repeat-bits '(0 1 0 0 0 1 1 0 0 0 0 0 0 0 0 0 0 0) 4 nil) 0 0 (strbuf-new 16)))
+           (alt (pack-lsb-bits (repeat-bits (append (empty-dyn-block-bits) fix-bits) 8 nil) 0 0 (strbuf-new 128)))
+           (sto0 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255)))
+           ;; A dynamic block here has 3 codes. Each needs room for 316, so the last one leaves more than the fixed block takes.
+           (dyn (fx+ 20480 (fx* 128 3))) (room (fx+ 20480 (fx* 128 316))))
+      (check-charge "empty dynamic" (flood-png 4 dyn0 40 0 1023 256 0) (fx+ (fx* 319 dyn) room) 7911808 1671581)
+      (check-charge "1-byte dynamic" (flood-png 4 dyn1 40 8 1023 256 0) (fx+ (fx* 319 dyn) room) 7911808 1671533)
+      (check-charge "empty fixed" (flood-png 4 fix0 400 0 1023 256 0) (fx+ 20480 (fx* 1600 512)) 866304 1832141)
+      (check-charge "1-byte fixed" (flood-png 4 fix1 200 4 1023 256 0) (fx+ 20480 (fx* 800 512)) 456704 1422081)
+      (check-charge "dynamic and fixed in turn" (flood-png 4 alt 40 0 1023 256 0) (fx+ (fx+ (fx* 319 dyn) (fx+ 20480 (fx* 318 2048))) room) 8075648 1836221)
+      (check-charge "empty stored" (flood-png 4 sto0 400 0 1023 256 0) 20480 251904 1217741)
+      (check-charge "long matches" (flood-png 4 "" 0 0 1023 2048 0) 20480 67584 4699989)
+      (check-charge "15-byte IDAT chunks" (flood-png 4 dyn0 40 0 1023 256 15) (fx+ (fx* 319 dyn) room) 7911808 1866787)
+      ;; Indexed images take the palette routes of the streaming decoder; an index past the palette is an error on each.
+      (let* ((pl (png-chunk "PLTE" "abc")) (tr (png-chunk "tRNS" "a")) (q (flood-png 4 dyn0 40 0 1023 256 0))
+             (blk (fx+ (fx* 319 dyn) room)) (nz (noise-png 300 300 8 0 0 nil)))
+        (check-charge "indexed" (as-indexed q (list pl)) blk 7932672 1671596)
+        (check-charge "indexed with tRNS" (as-indexed q (list pl tr)) blk 7932672 1671609)
+        (check (equal (err-text (mdc/decode-image (as-indexed nz (list pl)) (native-ml 536870912))) "png: palette index out of range") "indexed range")
+        (check (equal (err-text (mdc/decode-image (as-indexed nz (list pl tr)) (native-ml 536870912))) "png: palette index out of range") "indexed tRNS range"))
+      ;; 27,200 dynamic blocks cost region and strips 2,048 each, 55.7 million; their default limit buys 262,000.
+      (check-flood "empty dynamic" (flood-png 0 dyn0 3400 0 255 16 0) t 55000000)
+      (check-flood "1-byte dynamic" (flood-png 0 dyn1 3400 8 255 256 0) t 55000000)
+      (check-flood "empty fixed" (flood-png 0 (repeat-str fix0 1000) 263 0 255 16 0) t 536870912)
+      (check-flood "1-byte fixed" (flood-png 0 (repeat-str fix1 1000) 263 4000 1023 1100 0) t 536870912)
+      ;; Empty stored blocks build nothing: the fast decoder pays them per byte, the standard one and the streaming modes per block.
+      (check-flood "empty stored" (flood-png 0 (repeat-str sto0 1000) 1050 0 255 16 0) (not (kernel?)) 536870912)))
+
+  ;; A file whose bound from the headers fits keeps its result or its own error, whatever its blocks cost: 14,000 empty dynamic
+  ;; and fixed blocks in turn, whole and with a bad last block.
+  (def test-png-flat-bound () -> i64 (!io)
+    (let* ((alt (pack-lsb-bits (repeat-bits (append (empty-dyn-block-bits) '(0 1 0 0 0 0 0 0 0 0)) 8 nil) 0 0 (strbuf-new 128)))
+           (p (flood-png 0 alt 1750 0 255 16 0)) (z (sub p 41 (fx- (len p) 16))) (f (full-frame p "alternating"))
+           (bad (make-raw-png 255 16 8 0 0 (list (png-chunk "IDAT" (cat (sub z 0 (fx+ 2 (fx* 1750 (len alt)))) (repeat-byte 7 8))))))
+           (wl (mdc/wasm32-default-limits)) (nl (native-ml 536870912)) (tl (mt/tile-default-limits)) (msg "png: deflate: invalid block type")
+           (metered (if (kernel?) "png: work limit exceeded" msg)))
+      (check (and (fx> (len p) 176000) (fx<= (flat-of p) 536870912)) "the bound from the headers fits")
+      (check (mf/frame-equal? f (unwrap-ok (mdc/decode-image p nl) "alternating native")) "alternating native bytes")
+      (check (mf/frame-equal? f (unwrap-ok (mdc/decode-image p wl) "alternating wasm")) "alternating wasm bytes")
+      (check (mf/frame-equal? f (unwrap-ok (mt/media-decode-thumbnail p 255 16 nil tl) "alternating thumb")) "alternating thumb bytes")
+      (check (equal (err-text (mdc/decode-image bad nl)) msg) "late bad block native")
+      (check (equal (err-text (mdc/decode-image bad wl)) msg) "late bad block wasm")
+      (check (equal (err-text (mt/media-decode-thumbnail bad 255 16 nil tl)) msg) "late bad block thumb")
+      ;; One unit under the bound the blocks are metered, and two passes cannot pay for the bad file; without a kernel there is
+      ;; one. A thumbnail also needs its resize on top of the bound.
+      (check (equal (err-text (mdc/decode-image bad (native-ml (flat-of bad)))) msg) "late bad block at the bound")
+      (check (equal (err-text (mt/media-decode-thumbnail bad 255 16 nil (work-lim (flat-of bad) nil))) msg) "late bad block thumb at the bound")
+      (check (equal (err-text (mt/media-decode-thumbnail bad 8 8 nil (work-lim (flat-of bad) nil))) metered) "late bad block, resize not covered")
+      (check (equal (err-text (mdc/decode-image bad (native-ml (fx- (flat-of bad) 1)))) metered) "late bad block, metered")))
+)

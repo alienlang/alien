@@ -1,0 +1,123 @@
+;;; tests/game/core_mods/oracles_edges_scalar_wire.aln -- Scalar edge, snapshot body, contract, depth, and sector-seed checks.
+
+(module core_mods.oracles_edges_scalar_wire
+  (import game.core :as gcore)
+  (import game.procgen :as gproc)
+  (import game.math3d :as gm3)
+  (export check-scalar-and-wire-edges)
+
+  ;; True when x and y have the same bits, so -0.0 and 0.0 differ.
+  (def- same-bits? ((x f64) (y f64)) -> bool
+    (and (fx= (gcore/ag-f64-hi32 x) (gcore/ag-f64-hi32 y)) (fx= (gcore/ag-f64-lo32 x) (gcore/ag-f64-lo32 y))))
+
+  ;; Signed zeros, non-finite values, and both neighbours of every threshold used by the game.core scalar helpers.
+  (def- edge-values () -> (vec f64)
+    (vec 0.0 -0.0 1.0 -1.0 (f64/ 1.0 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0) 1.7976931348623157e308 -1.7976931348623157e308
+         5.0e-324 -5.0e-324 1.0e-12 -1.0e-12 9.999999999999998e-13 -9.999999999999998e-13 1.0e-30 -1.0e-30
+         9.999999999999999e-31 -9.999999999999999e-31 1.0e12 -1.0e12 1.0000000000000001e12 -1.0000000000000001e12 3.5 -7.25))
+
+  ;; Written from the SDK rules: non-finite input gives 0.0 and no helper returns -0.0.
+  (def- ref-pick ((a f64) (b f64) (r f64)) -> f64
+    (if (and (gcore/ag-f64-finite? a) (gcore/ag-f64-finite? b) (gcore/ag-f64-finite? r) (not (f64= r 0.0))) r 0.0))
+
+  (def- ref-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  (def- ref-div ((a f64) (b f64)) -> f64
+    (let ((q (if (f64< (ref-abs b) 1.0e-12) 0.0 (ref-pick a b (f64/ a b)))))
+      (cond ((f64> q 1.0e12) 1.0e12) ((f64< q -1.0e12) -1.0e12) (t q))))
+
+  (def- pair-edge-ok? ((a f64) (b f64)) -> bool
+    (and
+      (same-bits? (gcore/ag-f64-min a b) (ref-pick a b (if (f64< a b) a b)))
+      (same-bits? (gcore/ag-f64-max a b) (ref-pick a b (if (f64< a b) b a)))
+      (same-bits? (gcore/ag-safe-div a b) (ref-div a b))
+      (same-bits? (gcore/ag-f64-clamp a b 2.0)
+        (if (f64> b 2.0)
+          0.0
+          (ref-pick a
+            b
+            (cond
+              ((f64< a b) b)
+              ((f64> a 2.0) 2.0)
+              (t a)))))
+      (same-bits? (gcore/ag-f64-clamp a -2.0 b)
+        (if (f64< b -2.0)
+          0.0
+          (ref-pick a
+            b
+            (cond
+              ((f64< a -2.0) -2.0)
+              ((f64> a b) b)
+              (t a)))))))
+
+  (def- one-edge-ok? ((x f64)) -> bool
+    (and (same-bits? (gcore/ag-tiny-floor x) (if (f64< (ref-abs x) 1.0e-30) 0.0 (ref-pick x x x)))
+         (same-bits? (gcore/ag-safe-sqrt x) (if (f64> x 0.0) (ref-pick x x (f64sqrt x)) 0.0))
+         (same-bits? (gcore/ag-rng-range 1 x x) (ref-pick x x x))))
+
+  (def- edges-ok? ((xs (vec f64)) (i i64) (j i64)) -> bool
+    (cond ((fx>= i (len xs)) t)
+          ((fx>= j (len xs)) (and (one-edge-ok? (at xs i)) (edges-ok? xs (fx+ i 1) 0)))
+          (t (and (pair-edge-ok? (at xs i) (at xs j)) (edges-ok? xs i (fx+ j 1))))))
+
+  ;; Append the bytes i*37 mod 256 for i in [i, n).
+  (def- ramp-bytes ((sb !strbuf) (i i64) (n i64)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (ramp-bytes (strbuf-push-byte! sb (fxand (fx* i 37) 255)) (fx+ i 1) n)))
+
+  ;; Snapshot bodies of every multiple-of-8 length below n come back byte for byte, and one changed byte is seen.
+  (def- bodies-ok? ((hash str) (n i64)) -> bool
+    (if (fx<= n 0)
+      t
+      (let* ((body (ramp-bytes (strbuf-new n) 0 n))
+             (snap (gcore/ag-encode-agst hash 1 2 3 0 0 0 16667 9 "" body)))
+        (and (equal (gcore/ag-agst-body snap) body)
+             (gcore/ag-bytes-eq? (gcore/ag-agst-body snap) body)
+             (not (gcore/ag-bytes-eq? body (cat (sub body 0 (fx- n 1)) (if (fx= (byte body (fx- n 1)) 0) "1" "\0"))))
+             (bodies-ok? hash (fx- n 8))))))
+
+  ;; A 64-slot contract holding lo, hi, dv in slot 63 and 0.0 elsewhere, written without the encoder's normalization.
+  (def- raw-contract ((sb !strbuf) (i i64) (lo f64) (hi f64) (dv f64)) -> str
+    (if (fx>= i 63)
+      (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb lo) hi) dv))
+      (raw-contract (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb 0.0) 0.0) 0.0) (fx+ i 1) lo hi dv)))
+
+  (def- slot-valid? ((lo f64) (hi f64) (dv f64)) -> bool
+    (let ((head (sub (gcore/ag-param-contract-encode (f64-vec-make 64 0.0) (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)) 0 8)))
+      (gcore/ag-param-contract-valid? (raw-contract (strbuf-push-str! (strbuf-new 1544) head) 0 lo hi dv))))
+
+  ;; Both sectors have the same tiles and the same final RNG state.
+  (def- same-sector? ((s1 i64) (n1 i64) (s2 i64) (n2 i64)) -> bool
+    (mv-let (a ra) (gproc/procgen-sector s1 n1)
+      (mv-let (b rb) (gproc/procgen-sector s2 n2)
+        (and (equal a b) (fx= ra rb)))))
+
+  ;; RNG state after n draws.
+  (def- rng-after ((s i64) (n i64)) -> i64
+    (if (fx<= n 0) s (rng-after (gcore/ag-rng-next s) (fx- n 1))))
+
+  ;; Sectors 0..n each take 91 public RNG draws (7 columns x 13 rows) from seed xor sector * 2654435761 mod 2^32.
+  (def- sector-streams-ok? ((seed i64) (n i64)) -> bool
+    (if (fx< n 0)
+      t
+      (mv-let (_v end) (gproc/procgen-sector seed n)
+        (and (fx= end (rng-after (fxxor seed (fxand (fx* n 2654435761) 4294967295)) 91))
+             (sector-streams-ok? seed (fx- n 1))))))
+
+  ;; Bit-exact scalar edges, snapshot slices, contract canonicality, hardware depth ends, and u32 wrap of sector seeds.
+  (def check-scalar-and-wire-edges () -> i64
+    (let ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+      (cond
+        ((not (edges-ok? (edge-values) 0 0)) 971)
+        ((not (bodies-ok? (ramp-bytes (strbuf-new 32) 0 32) 72)) 972)
+        ((not (and (slot-valid? -1.0 2.0 0.5) (slot-valid? 2.0 2.0 2.0) (slot-valid? -1.0 1.0 0.0))) 973)
+        ((or (slot-valid? -0.0 1.0 0.5) (slot-valid? -1.0 -0.0 -0.5) (slot-valid? -1.0 1.0 -0.0)) 974)
+        ((or (slot-valid? nan 1.0 0.5) (slot-valid? 0.0 inf 0.5) (slot-valid? 0.0 1.0 nan) (slot-valid? (f64- 0.0 inf) 1.0 0.5)) 975)
+        ((or (slot-valid? 1.0 0.0 0.5) (slot-valid? 0.0 1.0 1.5) (slot-valid? 0.0 1.0 -0.5)) 976)
+        ((not (and (fx= (gm3/m3-depth-u16 nan) 1) (fx= (gm3/m3-depth-u16 (f64- 0.0 inf)) 1) (fx= (gm3/m3-depth-u16 0.5) 1)
+                   (fx= (gm3/m3-depth-u16 32.25) 32768) (fx= (gm3/m3-depth-u16 63.99999999999999) 65534)
+                   (fx= (gm3/m3-depth-u16 64.0) 65535) (fx= (gm3/m3-depth-u16 inf) 65535))) 977)
+        ((not (and (same-sector? 99 11 4294967395 4294967307) (same-sector? -1 12 4294967295 576460752303423500)
+                   (same-sector? 7 -3 7 -4294967299))) 978)
+        ((not (and (sector-streams-ok? 1 12) (sector-streams-ok? 4294967295 12) (sector-streams-ok? 0 0))) 979)
+        (t 0))))
+)

@@ -1289,6 +1289,16 @@
     "tests/media/tile/png_mods/streaming_sizes.aln"
     "tests/media/tile/png_mods/streaming_steps.aln"
     "tests/media/tile/png_mods/streaming_trailer.aln"
+    "tests/game/core_mods/oracles_edges_math3d_path.aln"
+    "tests/game/core_mods/oracles_edges_scalar_wire.aln"
+    "tests/media/r5_simd/pixel_rows_mods/extended_neon_w18.aln"
+    "tests/media/r5_simd/pixel_rows_mods/extended_neon_w39_w44.aln"
+    "tests/media/runner/hygiene_mods/checks.aln"
+    "tests/media/runner/hygiene_mods/scanner_edges.aln"
+    "tests/media/runner/hygiene_mods/scanner_selftest.aln"
+    "tests/media/tile/png_mods/work_arguments_edges.aln"
+    "tests/media/tile/png_mods/work_charge_order.aln"
+    "tests/media/tile/png_mods/work_hostile_flat.aln"
 ))
 
 

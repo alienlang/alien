@@ -1,0 +1,52 @@
+;;; tests/media/runner/hygiene_mods/scanner_edges.aln -- Line-cap entry point and edge-case scanner self-test fixtures.
+
+(module runner.hygiene_mods.scanner_edges
+  (export longest-def-src rep-body-lines size-caps-scanner-selftest-b)
+  (import runner.hygiene_mods.scanner :only (bar-unesc-byte kw-at? longest-def-scan))
+
+  ;; "" when every top-level, module-level, or impl-level definition in src is at most 150 lines long, else which one exceeds it.
+  (def longest-def-src ((src str)) -> str
+    (let* ((n (len src))
+           (sheb (and (fx>= n 2) (fx= (byte src 0) 35) (fx= (byte src 1) 33))))
+      (longest-def-scan src 0 n 1 0 0 nil sheb -1 nil nil -1 -1 "")))
+
+  ;; Builds n lines of dummy body text for size-caps scanner self-testing.
+  (def rep-body-lines ((n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (rep-body-lines (fx- n 1) (cat acc "\n  1"))))
+
+  ;; Extra edge-case fixtures for longest-def-src (empty comment/bar, unmatched paren, CR, escaped bar, multiline str).
+  (def size-caps-scanner-selftest-b ((pad str)) -> str
+    (let* ((s-ecmt (cat ";\n(def big ()\n" pad "\n)"))
+           (s-ebar (cat "'|| (def big ()\n" pad "\n)"))
+           (s-upad (cat ")(def big ()\n" pad "\n)"))
+           (s-scmt (cat "(;\ndef big ()\n" pad "\n)"))
+           (s-cr (cat "(\rdef big ()\n" pad "\n)"))
+           (s-buesc (cat "(|def\\un| big ()\n" pad "\n)"))
+           (s-dqd (cat "(def\"a\" ()\n" pad "\n)"))
+           (s-m80 (cat "(def ok () \"" (rep-body-lines 80 "") "\")"))
+           (s-xef (cat "(xef big ()\n" pad "\n)")) (s-dxf (cat "(dxf big ()\n" pad "\n)"))
+           (s-bdn (cat "(|de\\nf| ()\n" pad "\n)")) (s-bdt (cat "(|de\\tf| ()\n" pad "\n)"))
+           (s-bex (cat "(|def\\x| ()\n" pad "\n)")))
+      (cond
+        ((or (fx= (len (longest-def-src s-ecmt)) 0) (fx= (len (longest-def-src s-ebar)) 0)
+             (fx= (len (longest-def-src s-upad)) 0) (fx= (len (longest-def-src s-scmt)) 0)
+             (fx= (len (longest-def-src s-cr)) 0) (fx= (len (longest-def-src s-buesc)) 0)
+             (fx= (len (longest-def-src s-dqd)) 0))
+         "scanner self-test failed: empty comment/bar, unmatched ')', CR, escaped bar, or quote delim hid >150-line def")
+        ((or (fx> (len (longest-def-src s-m80)) 0) (fx> (len (longest-def-src s-xef)) 0)
+             (fx> (len (longest-def-src s-dxf)) 0) (fx> (len (longest-def-src s-bdn)) 0)
+             (fx> (len (longest-def-src s-bdt)) 0) (fx> (len (longest-def-src s-bex)) 0))
+         "scanner self-test failed: false positive on 80-line multiline string, bar escape, or non-def head")
+        ((not (and (fx= (bar-unesc-byte 110) 10) (fx= (bar-unesc-byte 116) 9) (fx= (bar-unesc-byte 114) 13)
+                   (fx= (bar-unesc-byte 109) 109) (fx= (bar-unesc-byte 111) 111) (fx= (bar-unesc-byte 113) 113)
+                   (fx= (bar-unesc-byte 115) 115) (fx= (bar-unesc-byte 117) 117)))
+         "scanner self-test failed: bar-unesc-byte escape mapping mismatch")
+        ((not (and (kw-at? "(def" 1 4 "def") (not (kw-at? "(de" 1 3 "def")) (not (kw-at? "(" 1 1 "def"))
+                   (not (kw-at? "(|" 1 2 "def")) (not (kw-at? "(|def" 1 5 "def")) (not (kw-at? "(|de\\" 1 5 "def"))
+                   (not (kw-at? "(|def\\x|)" 1 9 "def"))
+                   (fx= (len (longest-def-src "(")) 0) (fx= (len (longest-def-src "(de")) 0)
+                   (fx= (len (longest-def-src "(def")) 0) (fx= (len (longest-def-src "(|")) 0)
+                   (fx= (len (longest-def-src "(|def")) 0) (fx= (len (longest-def-src "(|de\\")) 0)))
+         "scanner self-test failed: kw-at?/bar-kw-match? end-of-buffer bounds check failed")
+        (t ""))))
+)
