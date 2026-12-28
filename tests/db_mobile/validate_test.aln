@@ -367,8 +367,22 @@
          (err= (v/validate-table (tbl t nil)) 21) (err= (v/validate-table (tbl nil t)) 21)
          (v/mt-exact-eq-p (tbl t t) (tbl t t)) (not (v/mt-exact-eq-p (tbl t t) (tbl nil nil))))))
 
+;; Group 10: index version endpoints, index names, and bytes-only limits have exact paired controls.
+(def- g-index-and-bytes-bounds () -> bool
+  (let* ((idx (dbt/make-indexdef "ix" "name" nil))
+         (bad-name (dbt/make-indexdef "bad/name" "name" nil)))
+    (and (ok= (v/validate-table (indexed-local "bounds" idx 1 0)) 0)
+         (err= (v/validate-table (indexed-local "bounds" idx 0 0)) 7)
+         (ok= (v/validate-table (indexed-local "bounds" idx 4294967295 0)) 0)
+         (err= (v/validate-table (indexed-local "bounds" idx 4294967296 0)) 7)
+         (ok= (v/validate-table (indexed-local "bounds" idx 1 0)) 0)
+         (err= (v/validate-table (indexed-local "bounds" bad-name 1 0)) 21)
+         (ok= (v/validate-table (mk-lim-t 'bytes (v/col-limit-bytes 8))) 0)
+         (err= (v/validate-table (mk-lim-t 'bytes (v/make-collimit t 8 t 0 1))) 15))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (cond ((not (g-names)) 1) ((not (g-errors)) 2) ((not (g-schema-valid)) 3) ((not (g-schema-reject)) 4)
         ((not (g-row-valid)) 5) ((not (g-row-reject)) 6) ((not (g-fingerprint)) 7)
-        ((not (g-limit-and-index-precedence)) 8) ((not (g-index-order)) 9) (t 0)))
+        ((not (g-limit-and-index-precedence)) 8) ((not (g-index-order)) 9)
+        ((not (g-index-and-bytes-bounds)) 10) (t 0)))
