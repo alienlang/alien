@@ -25,7 +25,7 @@
  *   - Buffers returned by rt_vulkan_alloc have uninitialized contents.
  *   - active_handles returns to 0 once every allocation is freed.
  *
- * Build: cc -std=c11 -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES ext/ml/rt_vulkan_ops.c ext/ml/build/rt_vulkan_ops_leaves.o -ldl
+ * Build: make -C ext/ml sdk-adapters (links rt_aln/core/vulkan_as_helpers.als)
  * ----------------------------------------------------------- */
 
 #include <stdbool.h>

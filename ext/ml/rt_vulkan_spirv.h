@@ -126,7 +126,7 @@ static inline bool rt_spv_emit_kernel(int k, RtSpvModule *out) {
 #endif
 
 /* ------------------------------------------------------------------------- */
-/* Structural & semantic verifier (Typed Alien-S: vulkan_spirv_leaves.aln)   */
+/* Structural & semantic verifier (Typed Alien-S: vulkan_as_helpers.als)     */
 /* ------------------------------------------------------------------------- */
 
 static inline int rt_spv_fail(char *err, size_t errsz, size_t at, const char *msg) {
@@ -145,7 +145,7 @@ static inline void rt_spv_op_shape(uint32_t op, bool *has_type, bool *has_result
 }
 
 #ifdef RT_SPV_HAVE_GENERATED
-/* Freestanding Typed Alien-S SPIR-V 1.0 verifier leaves (vulkan_spirv_leaves.aln). */
+/* Freestanding Typed Alien-S SPIR-V 1.0 verifier (vulkan_as_helpers.als). */
 extern int64_t spv_as_verify_layout(const uint8_t *words, int64_t wbytes, uint8_t *ids, int64_t ibytes,
                                     const uint8_t *lut, int64_t lbytes);
 extern int64_t spv_as_verify_flow(const uint8_t *words, int64_t wbytes, uint8_t *ids, int64_t ibytes,

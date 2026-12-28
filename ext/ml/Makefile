@@ -1,6 +1,7 @@
 # Standalone host checks; no CUDA SDK or GPU needed.
 .DEFAULT_GOAL := test-host
-.PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-host cpu-leaves
+.DELETE_ON_ERROR:
+.PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-host cpu-leaves sdk-adapters sdk-config-changed
 
 ALIEN ?= ../../build/alien
 ALIEN_RUN ?= ../../build/alien-run
@@ -128,3 +129,115 @@ test-hopper-soc:
 		HSOC_LDLIBS='$(subst ','\'',$(LDLIBS))' \
 		ALIEN_BIN="$(ALIEN)" ALIEN_RUN_BIN="$(ALIEN_RUN)" \
 		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/ffi/m30_hopper_soc_ffi_test.aln
+
+# The SDK adapters that stay in C and Objective-C (rt_vulkan_ops.{c,h}, rt_vulkan_spirv.h, rt_metal_ops.{m,h}), each
+# linked with its freestanding Alien helpers from rt_aln/core and the shader overlay the Alien emitters write. No
+# other file in ext/ml is used, and an unresolved helper fails the link. The helpers stay hidden in both libraries.
+# Off macOS the Metal library holds the stubs that report an unavailable backend.
+SDK_OUT ?= build/sdk-adapters
+SDK_CFLAGS ?= -O2
+SDK_MINOS ?= 14.0
+SDK_OS := $(shell uname -s)
+SDK_ARCH := $(patsubst arm64,aarch64,$(shell uname -m))
+SDK_TARGET_ARCH := $(patsubst arm64,aarch64,$(SDK_ARCH))
+SDK_EMPTY :=
+SDK_SPACE := $(SDK_EMPTY) $(SDK_EMPTY)
+SDK_NON_SDK_GOALS := test-host test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc cpu-leaves
+sdk_q = $(subst ','\'',$(1))
+# A bare tool name is looked up on PATH, because a prerequisite has to be a file.
+sdk_find = $(if $(findstring /,$(1)),$(1),$(shell command -v '$(call sdk_q,$(1))' 2>/dev/null))
+ALIEN_RESOLVED := $(call sdk_find,$(ALIEN))
+ALIEN_RUN_RESOLVED := $(call sdk_find,$(ALIEN_RUN))
+SDK_CONFIG_STAMP := $(SDK_OUT)/.sdk_config.stamp
+SDK_OUT_Q := $(call sdk_q,$(SDK_OUT))
+SDK_STAMP_Q := $(call sdk_q,$(SDK_CONFIG_STAMP))
+# Checksums of both tools and of the ones they run, which sit next to their real path. That path may hold spaces.
+SDK_TOOL_SUM = a='$(call sdk_q,$(realpath $(ALIEN_RESOLVED)))'; r='$(call sdk_q,$(realpath $(ALIEN_RUN_RESOLVED)))'; \
+	for d in "$${a%/*}" "$${r%/*}"; do cksum "$$d/alien" "$$d/alien-compiler" "$$d/alien-ir-verify"; done 2>/dev/null; cksum "$$a" "$$r" 2>/dev/null
+SDK_CFG_WRITE = mkdir -p -- '$(SDK_OUT_Q)' && tmp=$$(mktemp '$(SDK_STAMP_Q).tmp.XXXXXX') && trap 'rm -f -- "$$tmp"' EXIT && printf '%s\n' '$(SDK_CFG_Q)' > "$$tmp" && if ! cmp -s -- "$$tmp" '$(SDK_STAMP_Q)' 2>/dev/null; then mv -f -- "$$tmp" '$(SDK_STAMP_Q)'; fi
+ifneq ($(filter-out $(SDK_NON_SDK_GOALS),$(MAKECMDGOALS)),)
+$(if $(strip $(SDK_OUT)),,$(error SDK_OUT must not be empty))
+$(if $(or $(findstring $(SDK_SPACE),$(SDK_OUT)),$(word 2,$(SDK_OUT))),$(error SDK_OUT must not contain whitespace: '$(SDK_OUT)'))
+$(if $(or $(findstring $(SDK_SPACE),$(ALIEN)),$(word 2,$(ALIEN))),$(error ALIEN must not contain whitespace: '$(ALIEN)'))
+$(if $(or $(findstring $(SDK_SPACE),$(ALIEN_RUN)),$(word 2,$(ALIEN_RUN))),$(error ALIEN_RUN must not contain whitespace: '$(ALIEN_RUN)'))
+$(if $(findstring /,$(ALIEN_RESOLVED)),,$(error ALIEN not found on PATH: '$(ALIEN)'))
+$(if $(findstring /,$(ALIEN_RUN_RESOLVED)),,$(error ALIEN_RUN not found on PATH: '$(ALIEN_RUN)'))
+$(if $(word 2,$(ALIEN_RESOLVED)),$(error ALIEN must not contain whitespace: '$(ALIEN_RESOLVED)'))
+$(if $(word 2,$(ALIEN_RUN_RESOLVED)),$(error ALIEN_RUN must not contain whitespace: '$(ALIEN_RUN_RESOLVED)'))
+ifeq ($(SDK_OS),Darwin)
+ifeq ($(filter aarch64 arm64,$(SDK_ARCH)),)
+$(error Metal SDK adapter requires Apple Silicon (arm64/aarch64) on Darwin, got SDK_ARCH=$(SDK_ARCH))
+endif
+endif
+SDK_CONFIG_STR := CC=$(CC)|CPPFLAGS=$(CPPFLAGS)|CFLAGS=$(SDK_CFLAGS)|USER_CFLAGS=$(CFLAGS)|LDFLAGS=$(LDFLAGS)|OS=$(SDK_OS)|ARCH=$(SDK_TARGET_ARCH)|MINOS=$(SDK_MINOS)|TOOLS=$(shell $(SDK_TOOL_SUM))
+SDK_CFG_Q := $(call sdk_q,$(SDK_CONFIG_STR))
+# Only compare here. The stamp's own rule writes it, so make -n sees a changed config too.
+SDK_CFG_STALE := $(shell printf '%s\n' '$(SDK_CFG_Q)' | cmp -s - '$(SDK_STAMP_Q)' 2>/dev/null || echo sdk-config-changed)
+endif
+SDK_DEFS := -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_C1_METAL_LEAVES -DALIEN_ML_HAVE_GENERATED_SPIRV -DALIEN_ML_HAVE_GENERATED_MSL
+SDK_CC = $(CC) $(CPPFLAGS) $(SDK_CFLAGS) $(CFLAGS) $(SDK_MIN) -std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -fPIC $(SDK_DEFS) -I"$(SDK_OUT)" -I.
+SDK_LD = $(CC) $(SDK_CFLAGS) $(CFLAGS) $(LDFLAGS)
+SDK_EMIT = "$(ALIEN_RUN_RESOLVED)" --lib-dir ../../lib --lib-dir kernels kernels/emit_shaders_cli.aln --out-dir
+# The tools run others that sit next to their real path, so replacing one of those rebuilds too. Make splits words at
+# spaces, so a space in that path becomes the wildcard ?, which make expands to the file.
+SDK_TOOL_DIRS := $(sort $(foreach t,$(ALIEN_RESOLVED) $(ALIEN_RUN_RESOLVED),$(dir $(t) $(subst $(SDK_SPACE),?,$(realpath $(t))))))
+ALIEN_COMPILER_DEP := $(foreach d,$(SDK_TOOL_DIRS),$(foreach f,alien alien-compiler alien-ir-verify,$(if $(wildcard $(d)$(f)),$(d)$(f))))
+SDK_SHADER_DEPS := kernels/TOPIC-FOLDERS kernels/emit_shaders_cli.aln \
+	kernels/emit_llm_mods/emit_ml_ptx_path.aln kernels/emit_llm_mods/emit_metal_msl.aln \
+	kernels/emit_vision_mods/emit_vulkan_spirv.aln kernels/emit_vision_mods/emit_vulkan_spirv_core.aln \
+	../../lib/sh.aln ../../lib/str.aln $(ALIEN_RUN_RESOLVED) $(ALIEN_RESOLVED) $(ALIEN_COMPILER_DEP) Makefile
+ifeq ($(SDK_OS),Darwin)
+SDK_TARGET := $(SDK_TARGET_ARCH)-apple-darwin --minos $(SDK_MINOS)
+SDK_SO := dylib
+SDK_MIN := -mmacosx-version-min=$(SDK_MINOS)
+SDK_VULKAN_LINK := -dynamiclib $(SDK_MIN)
+SDK_METAL_LINK := $(SDK_VULKAN_LINK) -framework Metal -framework Foundation
+SDK_METAL_CC := -fobjc-arc
+else
+SDK_TARGET := $(SDK_TARGET_ARCH)-linux
+SDK_SO := so
+SDK_MIN :=
+SDK_VULKAN_LINK := -shared -Wl,--no-undefined -ldl
+SDK_METAL_LINK := -shared -Wl,--no-undefined
+SDK_METAL_CC := -x c
+endif
+SDK_LIBS := $(SDK_OUT)/libalien_ml_vulkan.$(SDK_SO) $(SDK_OUT)/libalien_ml_metal.$(SDK_SO)
+
+sdk-adapters: $(SDK_LIBS)
+
+$(SDK_CONFIG_STAMP): $(SDK_CFG_STALE)
+	@$(SDK_CFG_WRITE)
+
+$(SDK_OUT)/%_as_helpers.o: rt_aln/core/%_as_helpers.als $(ALIEN_RESOLVED) $(ALIEN_COMPILER_DEP) Makefile $(SDK_CONFIG_STAMP)
+	@mkdir -p "$(SDK_OUT)"
+	"$(ALIEN_RESOLVED)" --alien-s --hidden --target $(SDK_TARGET) --verify-ir --file $< --out-obj $@
+
+$(SDK_OUT)/rt_vulkan_spirv_gen.h: $(SDK_SHADER_DEPS) $(SDK_CONFIG_STAMP)
+	@set -eu; mkdir -p -- "$(SDK_OUT)"; \
+	tmp=$$(mktemp -d "$(SDK_OUT)/.gen.XXXXXX"); \
+	tmph="$@.tmp.$$$$"; \
+	trap 'rm -rf -- "$$tmp" "$$tmph"' EXIT; \
+	$(SDK_EMIT) "$$tmp" --only vulkan-spirv; \
+	mv -f -- "$$tmp/$(@F)" "$$tmph"; \
+	mv -f -- "$$tmph" "$@"
+
+$(SDK_OUT)/rt_metal_msl_gen.h: $(SDK_SHADER_DEPS) $(SDK_CONFIG_STAMP)
+	@set -eu; mkdir -p -- "$(SDK_OUT)"; \
+	tmp=$$(mktemp -d "$(SDK_OUT)/.gen.XXXXXX"); \
+	tmph="$@.tmp.$$$$"; \
+	trap 'rm -rf -- "$$tmp" "$$tmph"' EXIT; \
+	$(SDK_EMIT) "$$tmp" --only metal-msl; \
+	mv -f -- "$$tmp/$(@F)" "$$tmph"; \
+	mv -f -- "$$tmph" "$@"
+
+$(SDK_OUT)/rt_vulkan_ops.o: rt_vulkan_ops.c rt_vulkan_ops.h rt_vulkan_spirv.h $(SDK_OUT)/rt_vulkan_spirv_gen.h $(SDK_CONFIG_STAMP)
+	$(SDK_CC) -c $< -o $@
+
+$(SDK_OUT)/rt_metal_ops.o: rt_metal_ops.m rt_metal_ops.h $(SDK_OUT)/rt_metal_msl_gen.h $(SDK_CONFIG_STAMP)
+	$(SDK_CC) $(SDK_METAL_CC) -c $< -o $@
+
+$(SDK_OUT)/libalien_ml_vulkan.$(SDK_SO): $(SDK_OUT)/rt_vulkan_ops.o $(SDK_OUT)/vulkan_as_helpers.o $(SDK_CONFIG_STAMP)
+	$(SDK_LD) $(filter %.o,$^) $(SDK_VULKAN_LINK) -o $@
+
+$(SDK_OUT)/libalien_ml_metal.$(SDK_SO): $(SDK_OUT)/rt_metal_ops.o $(SDK_OUT)/metal_as_helpers.o $(SDK_CONFIG_STAMP)
+	$(SDK_LD) $(filter %.o,$^) $(SDK_METAL_LINK) -o $@

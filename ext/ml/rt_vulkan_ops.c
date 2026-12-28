@@ -2,14 +2,14 @@
  * Zero-dependency Vulkan 1.1 compute driver FFI boundary for Alien-ML
  * (see rt_vulkan_ops.h). Pure host logic (ID/error/device/extension/queue/
  * memory/limits/buffer-size/slot-bitmap/xfer/info/15-op resolve+plan) lives
- * in freestanding Typed Alien-S: ext/ml/kernels/rt_vulkan_ops_leaves.aln.
+ * in freestanding Typed Alien-S: rt_aln/core/vulkan_as_helpers.als.
  * ------------------------------------------------------------------------- */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
 #ifndef ALIEN_ML_HAVE_VULKAN_OPS_LEAVES
-#error "ext/ml/rt_vulkan_ops.c requires -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES + rt_vulkan_ops_leaves.o"
+#error "ext/ml/rt_vulkan_ops.c requires -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES + vulkan_as_helpers.o"
 #endif
 
 #define RT_VULKAN_WANT_ABI 1
@@ -47,7 +47,7 @@ typedef struct {
     uint32_t lost, wait_failed;                      /* +152..+156 */
 } RtVkMeta;
 
-/* Compile-time ABI pins shared with ext/ml/kernels/rt_vulkan_ops_leaves.aln. */
+/* Compile-time ABI pins shared with rt_aln/core/vulkan_as_helpers.als. */
 RT_VK_SA(RT_VK_MIN_ALLOC == 16u && RT_VK_MAX_SLOTS == 4096u && RT_VK_GEN_MASK == UINT64_C(0xFFFFFFFFFFFF) && VK_API_VERSION_1_1 == 4198400u &&
          RT_SPV_MAX_PC_WORDS == 10u && RT_SPV_TILE == 16u && sizeof(bool) == 1u && RT_VULKAN_ERR_INVALID_ARG == -2 &&
          RT_VULKAN_ERR_OOM == -3 && RT_VULKAN_ERR_EXEC == -5 && RT_VULKAN_ERR_BAD_HANDLE == -6 && RT_VULKAN_ERR_OVERFLOW == -7, vk_consts);
@@ -78,7 +78,7 @@ RT_VK_SA(offsetof(VkPhysicalDeviceLimits, maxPushConstantsSize) == 32u &&
          offsetof(RtVulkanInfo, available) == 408u && offsetof(RtVulkanInfo, active_handles) == 416u &&
          offsetof(RtVulkanInfo, live_bytes) == 424u && offsetof(RtVulkanInfo, dispatches) == 432u, vk_info_layouts);
 
-/* Freestanding Typed Alien-S leaves (ext/ml/kernels/rt_vulkan_ops_leaves.aln). */
+/* Freestanding Typed Alien-S helpers (rt_aln/core/vulkan_as_helpers.als). */
 extern int64_t vkops_copy_err(uint8_t *dst, int64_t dcap, const uint8_t *msg, int64_t mlen);
 extern int64_t vkops_format_vk_err(uint8_t *dst, int64_t dcap, const uint8_t *msg, int64_t mlen, int64_t vr);
 extern int64_t vkops_embed_ids_ok(const uint8_t *ids, int64_t ibytes, int64_t t_cnt, int64_t vocab, int64_t kind);

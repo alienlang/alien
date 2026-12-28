@@ -21,11 +21,9 @@
  *   - Buffers returned by rt_metal_alloc (including pooled hits) have
  *     uninitialized contents; callers must upload or overwrite before reading.
  *
- * On macOS (__APPLE__), link with ext/ml/rt_metal_ops.m using:
- *   clang -fobjc-arc -framework Metal -framework Foundation
- * On non-Apple hosts (Linux x86-64 / AArch64), inline no-op stubs return
- * RT_METAL_ERR_UNAVAILABLE (-1) cleanly with zero warnings while exposing
- * the canonical MSL shader source table for static structure checks.
+ * On macOS (__APPLE__), link rt_metal_ops.m (-fobjc-arc -framework Metal -framework Foundation).
+ * Inline callers must link metal_as_helpers.o (libalien_ml_metal hides helper symbols).
+ * Elsewhere, inline stubs return RT_METAL_ERR_UNAVAILABLE (-1) with the MSL table exposed.
  * ------------------------------------------------------------------------- */
 
 #include <stdbool.h>
@@ -34,7 +32,7 @@
 #include <string.h>
 
 #ifndef ALIEN_ML_HAVE_W5A_LEAVES
-#error "ext/ml/rt_metal_ops.h requires -DALIEN_ML_HAVE_W5A_LEAVES + w5a_metal_dw_recsys_leaves.o"
+#error "ext/ml/rt_metal_ops.h requires -DALIEN_ML_HAVE_W5A_LEAVES + metal_as_helpers.o"
 #endif
 
 #ifdef __cplusplus

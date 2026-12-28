@@ -1,0 +1,554 @@
+;;; Builds the SDK adapters that stay in C and Objective-C with `make sdk-adapters` in a scratch tree that holds
+;;; nothing else of ext/ml but their Alien helpers and shader emitters, so each run rehearses the legacy deletion.
+;;; It then checks the helper symbols and prototypes, the exports of both libraries, and calls through the adapters.
+;;; No GPU is needed. Off macOS the Metal library is its stub build, so for rt_metal_ops.m the prototype and symbol
+;;; checks below stand in for a live link.
+(import sh :as sh)
+(import str :as s)
+
+(extern-c dl-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c dl-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c dl-close "dlclose" ((lib c-ptr)) -> i32)
+
+;; Runs a command that must succeed and returns its standard output.
+(def- run! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat (string-join argv " ") ": " (at r 1) "\n" (at r 2))))))
+
+;; Visits rows in order.
+(def- (each a !e) ((f (fn (a) any !e)) (rows (list a))) -> any !e
+  (if (null rows) nil (progn (funcall f (car rows)) (each f (cdr rows)))))
+
+;; Applies f to each element, in order.
+(def- (map1 a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (funcall f (car xs)) (map1 f (cdr xs)))))
+
+;; Counts a passed assertion; a failed one stops the suite.
+(def- expect! ((checks int) (label str) (want any) (got any)) -> any !ffi
+  (if (equal want got)
+    (ffi-write-i64 checks 0 (+ (ffi-read-i64 checks 0) 1))
+    (error (cat label ": expected " (str want) ", got " (str got)))))
+
+;; The five adapter files that survive the deletion.
+(def- adapters () -> (list str)
+  '("rt_vulkan_ops.c" "rt_vulkan_ops.h" "rt_vulkan_spirv.h" "rt_metal_ops.m" "rt_metal_ops.h"))
+
+;; Everything else in ext/ml that their build may read.
+(def- build-inputs () -> (list str)
+  '("Makefile" "rt_aln/core/vulkan_as_helpers.als" "rt_aln/core/metal_as_helpers.als"
+    "kernels/TOPIC-FOLDERS" "kernels/emit_shaders_cli.aln" "kernels/emit_llm_mods/emit_ml_ptx_path.aln"
+    "kernels/emit_llm_mods/emit_metal_msl.aln" "kernels/emit_vision_mods/emit_vulkan_spirv.aln"
+    "kernels/emit_vision_mods/emit_vulkan_spirv_core.aln"))
+
+;; Copies the listed files, and the two library modules the emitters import, to dir/repo; returns its ext/ml.
+(def- scratch-tree! ((root str) (dir str)) -> str (!fs !exec)
+  (each (lambda ((rel str))
+    (let ((dst (sh/path-join dir (cat "repo/" rel))))
+      (sh/mkdir-p (sh/dirname dst))
+      (run! (list "cp" (sh/path-join root rel) dst))))
+    (append '("lib/str.aln" "lib/sh.aln") (under-ext-ml (append (adapters) (build-inputs)))))
+  (sh/path-join dir "repo/ext/ml"))
+
+;; Repository paths of files named relative to ext/ml.
+(def- under-ext-ml ((rels (list str))) -> (list str)
+  (if (null rels) nil (cons (cat "ext/ml/" (car rels)) (under-ext-ml (cdr rels)))))
+
+;; The make command for the scratch tree, free of the flags of any make that runs this suite.
+(def- make-argv ((root str) (ml str) (out str) (opts (list str))) -> (list str)
+  (append (list "env" "-u" "MAKEFLAGS" "-u" "MFLAGS" "-u" "MAKELEVEL" "-u" "CPPFLAGS" "-u" "CFLAGS" "-u" "LDFLAGS"
+                "-u" "SDK_CFLAGS" "-u" "SDK_MINOS" "make" "-C" ml "sdk-adapters" (cat "SDK_OUT=" out)
+                (cat "ALIEN=" root "/build/alien") (cat "ALIEN_RUN=" root "/build/alien-run"))
+          opts))
+
+;; Every `extern int64_t` declaration in text, from the keyword through its semicolon.
+(def- externs ((text str) (from i64) (acc (list str))) -> (list str)
+  (let ((i (string-find text "extern int64_t " from)))
+    (if (< i 0) (reverse acc)
+      (let ((end (+ (string-find text ";" i) 1)))
+        (externs text end (cons (sub text i end) acc))))))
+
+;; Function names of such declarations; the name starts after the `extern int64_t`.
+(def- extern-names ((decls (list str))) -> (list str)
+  (if (null decls) nil
+    (cons (s/trim (sub (car decls) 14 (string-find (car decls) "(" 0))) (extern-names (cdr decls)))))
+
+;; Names of nm -P rows with the given symbol type.
+(def- symbols ((rows (list str)) (type str) (acc (list str))) -> (list str)
+  (if (null rows) (s/sort-strings acc)
+    (let ((f (s/split-ws (car rows))))
+      (symbols (cdr rows) type (if (and (> (len f) 1) (equal (at f 1) type)) (cons (at f 0) acc) acc)))))
+
+;; Runs nm with flags on files and keeps the symbols of one type.
+(def- nm-names ((flags (list str)) (files (list str)) (type str)) -> (list str) !exec
+  (symbols (s/split-lines (run! (append (cons "nm" (append flags (list "-P"))) files))) type nil))
+
+;; Keeps the rows that satisfy pred, in order.
+(def- keep ((pred (fn (str) bool)) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((funcall pred (car xs)) (cons (car xs) (keep pred (cdr xs)))) (t (keep pred (cdr xs)))))
+
+;; Elements of xs that aren't in ys.
+(def- minus ((xs (list str)) (ys (list str))) -> (list str)
+  (keep (lambda ((x str)) (not (member x ys))) xs))
+
+;; True when some name starts with a helper prefix.
+(def- helper-name-p ((name str)) -> bool
+  (or (s/starts-with name "vkops_") (s/starts-with name "spv_as_") (s/starts-with name "mtl_as_") (s/starts-with name "w5a_")))
+
+;; Declarations of all helpers the adapters call; the Metal ones sit in a branch only macOS compiles.
+(def- adapter-externs ((ml str)) -> (list str) !fs-ro
+  (append (externs (read-file (sh/path-join ml "rt_vulkan_ops.c")) 0 nil)
+    (append (externs (read-file (sh/path-join ml "rt_vulkan_spirv.h")) 0 nil)
+      (append (externs (read-file (sh/path-join ml "rt_metal_ops.h")) 0 nil)
+        (externs (read-file (sh/path-join ml "rt_metal_ops.m")) 0 nil)))))
+
+;; Each declared helper is defined once by the two objects. The one extra belongs to the daemon's job dispatcher.
+(def- symbol-cases! ((checks int) (ml str) (out str)) -> any (!fs-ro !exec !ffi)
+  (let* ((want (s/sort-strings (extern-names (adapter-externs ml))))
+         (vk-o (sh/path-join out "vulkan_as_helpers.o")) (mtl-o (sh/path-join out "metal_as_helpers.o"))
+         (have (nm-names nil (list vk-o mtl-o) "T")))
+    (expect! checks "helpers the adapters declare" 29 (len want))
+    (expect! checks "declared helpers are distinct" want (s/uniq-sorted want))
+    (expect! checks "declared helpers without a definition" nil (minus want have))
+    (expect! checks "definitions the adapters don't declare" '("vkops_job_check") (minus have want))
+    (expect! checks "helper objects need nothing" "" (run! (list "nm" "-u" "-P" vk-o)))
+    (expect! checks "Metal helper object needs nothing" "" (run! (list "nm" "-u" "-P" mtl-o)))
+    (expect! checks "rt_vulkan_ops.o calls every Vulkan helper" 19
+      (len (keep helper-name-p (nm-names (list "-u") (list (sh/path-join out "rt_vulkan_ops.o")) "U"))))))
+
+;; Emits the C header of one helper file.
+(def- helper-header! ((root str) (ml str) (dir str) (name str)) -> str !exec
+  (let ((h (sh/path-join dir (cat name ".h"))))
+    (run! (list (cat root "/build/alien") "--alien-s" "--file" (sh/path-join ml (cat "rt_aln/core/" name ".als"))
+                "--emit-header" h "--out-obj" (sh/path-join dir (cat name "_hdr.o"))))
+    h))
+
+;; Lets the C compiler match the adapters' declarations with the prototypes Alien emits, and shows that it can object.
+(def- prototype-cases! ((checks int) (root str) (ml str) (dir str)) -> any (!fs !fs-ro !exec !ffi)
+  (let* ((decls (string-join (adapter-externs ml) "\n")) (src (sh/path-join dir "decls.c"))
+         (argv (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
+                     "-include" (helper-header! root ml dir "vulkan_as_helpers")
+                     "-include" (helper-header! root ml dir "metal_as_helpers") src)))
+    (write-file src (cat decls "\n"))
+    (run! argv)
+    (expect! checks "prototypes agree" t t)
+    (each (lambda ((v (tuple str str)))
+      (let ((drifted (s/replace-all decls (at v 0) (at v 1))))
+        (expect! checks (cat "drift applies: " (at v 0)) nil (equal drifted decls))
+        (write-file src (cat drifted "\n"))
+        (expect! checks (cat "cc rejects drift in " (at v 0)) t (s/contains (at (sh/exec-cmd argv "") 2) "conflicting types"))))
+      (list (vec "mtl_as_round_alloc(int64_t nbytes)" "mtl_as_round_alloc(int32_t nbytes)")
+            (vec "w5a_md_metal_sdpa_auto_split(int64_t rows_per_kv, " "w5a_md_metal_sdpa_auto_split(")
+            (vec "vkops_slot_pop(uint8_t *bmp" "vkops_slot_pop(const uint8_t *bmp")))))
+
+;; Both libraries export their public C functions and none of the helpers.
+(def- export-cases! ((checks int) (out str)) -> any (!exec !ffi)
+  (each (lambda ((v (tuple str str i64)))
+    (let ((names (nm-names '("-D" "--defined-only") (list (sh/path-join out (at v 0))) "T")))
+      (expect! checks (cat (at v 0) " public functions") (at v 2) (len names))
+      (expect! checks (cat (at v 0) " exports outside its API") nil
+        (keep (lambda ((n str)) (not (s/starts-with n (at v 1)))) names))))
+    (list (vec "libalien_ml_vulkan.so" "rt_vulkan_" 28) (vec "libalien_ml_metal.so" "rt_metal_" 34))))
+
+;; Runs make and asserts it fails with want in stderr.
+(def- expect-make-fail! ((checks int) (label str) (argv (list str)) (want str)) -> any (!exec !ffi)
+  (let ((r (sh/exec-cmd argv "")))
+    (expect! checks (cat label " fails") nil (= (at r 0) 0))
+    (expect! checks (cat label " message") t (s/contains (cat (at r 1) (at r 2)) want))))
+
+;; Runs the Makefile's own Vulkan link with an empty helper object. It must fail, so a passing link means they resolved.
+(def- negative-link! ((checks int) (root str) (ml str) (dir str) (out str)) -> any (!exec !ffi)
+  (let* ((bad (sh/path-join dir "bad")) (helpers (sh/path-join bad "vulkan_as_helpers.o")))
+    (run! (list "cp" "-a" out bad))
+    (run! (list "rm" (sh/path-join bad "libalien_ml_vulkan.so")))
+    (run! (list "cc" "-x" "c" "-c" "/dev/null" "-o" helpers))
+    (expect-make-fail! checks "link without helpers" (make-argv root ml bad (list "-o" helpers)) "vkops_slot_find")))
+
+;; Loads path with every symbol bound at once.
+(def- load! ((path str)) -> int !ffi
+  (let ((lib (dl-open path 2))) (if (= lib 0) (error (cat "dlopen failed: " path)) lib)))
+
+;; Runs helpers through rt_vulkan_*: message formatting with truncation, ID checks and argument guards.
+(def- vulkan-cases! ((checks int) (out str) (buf int)) -> any !ffi
+  (let* ((lib (load! (sh/path-join out "libalien_ml_vulkan.so"))) (ctx (ffi-ptr-add buf 256))
+         (init (dl-sym lib "rt_vulkan_init_ex")) (ids (dl-sym lib "rt_vulkan_embed_ids_ok"))
+         (msg "Vulkan loader not found (libvulkan.so.1 / libvulkan.so / libMoltenVK.dylib)"))
+    (each (lambda ((cap i64))
+      (let ((n (if (<= cap (len msg)) (- cap 1) (len msg))))
+        (ffi-memset buf 165 256)
+        (ffi-write-i64 ctx 0 -1)
+        (expect! checks "missing loader is unavailable" -1
+          (call-c-fn (c-fn (c-ptr c-str c-ptr i64) -> i32) init ctx "/nonexistent/libvulkan.so" buf cap))
+        (expect! checks "failed init clears the context" 0 (ffi-read-i64 ctx 0))
+        (expect! checks (cat "init error in " (str cap) " bytes") t
+          (and (ffi-span-eq buf 0 (sub msg 0 n)) (= (ffi-read-u8 buf n) 0) (= (ffi-read-u8 buf (+ n 1)) 165)))))
+      '(1 20 76 77 200))
+    (ffi-write-i64 buf 0 9223372032559808519) ; u32 words 7 and 0x7fffffff
+    (each (lambda ((v (tuple i64 i64 i64 i64)))
+      (expect! checks (cat "Vulkan IDs " (str v)) (at v 3)
+        (fxand 1 (call-c-fn (c-fn (c-ptr i32 i32 i32) -> i32) ids buf (at v 0) (at v 1) (at v 2)))))
+      (list (vec 1 8 0 1) (vec 1 7 0 0) (vec 2 8 0 0) (vec 2 2147483647 1 0) (vec 1 8 2 0) (vec 0 0 0 1)))
+    (expect! checks "allocation without a context" -2
+      (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32) (dl-sym lib "rt_vulkan_alloc") 0 16 buf))
+    (expect! checks "Vulkan dlclose" 0 (dl-close lib))))
+
+;; The stub build reports an unavailable backend and leaves no context behind.
+(def- metal-cases! ((checks int) (out str) (buf int)) -> any !ffi
+  (let ((lib (load! (sh/path-join out "libalien_ml_metal.so"))) (ctx (ffi-ptr-add buf 256)))
+    (ffi-write-i64 ctx 0 -1)
+    (expect! checks "Metal init off macOS" -1
+      (call-c-fn (c-fn (c-ptr c-ptr i64) -> i32) (dl-sym lib "rt_metal_init") ctx buf 200))
+    (expect! checks "Metal init message" t (ffi-span-eq buf 0 "Metal backend requires Apple Silicon / macOS (__APPLE__)"))
+    (expect! checks "Metal init clears the context" 0 (ffi-read-i64 ctx 0))
+    (expect! checks "Metal dlclose" 0 (dl-close lib))))
+
+;; C wrappers that make the headers' inline helper calls reachable from Alien. A flip >= 0 zeroes that SPIR-V word.
+(def- inline-shim () -> str
+  (cat "#include \"rt_metal_ops.h\"\n#include \"rt_vulkan_spirv.h\"\n"
+       "int64_t p_split(int64_t r, int64_t b) { return rt_metal_sdpa_auto_split((uint64_t)r, (uint64_t)b); }\n"
+       "int64_t p_copy(const void *c, int64_t s, int64_t d) { return rt_metal_copy3d_check(c, (uint64_t)s, (uint64_t)d); }\n"
+       "int64_t p_ids(const void *p, int64_t t, int64_t v, int64_t k) {\n"
+       "  return rt_metal_embed_ids_ok(p, (uint32_t)t, (uint32_t)v, (RtMetalIdKind)k); }\n"
+       "int64_t p_spv(int64_t k, int64_t flip, char *err, int64_t n) {\n"
+       "  RtSpvModule m; if (!rt_spv_emit_kernel((int)k, &m)) return -9;\n"
+       "  if (flip >= 0) m.words[flip] = 0;\n"
+       "  int rc = rt_spv_verify(m.words, m.nwords, err, (size_t)n); rt_spv_module_free(&m); return rc; }\n"))
+
+;; Calls the header helpers with the flags and headers of the real build: Metal checks, and all shipped shaders.
+(def- inline-cases! ((checks int) (ml str) (dir str) (out str) (buf int)) -> any (!fs !exec !ffi)
+  (let ((src (sh/path-join dir "shim.c")) (so (sh/path-join dir "shim.so")))
+    (write-file src (inline-shim))
+    (run! (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Wl,--no-undefined"
+                "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" out) (cat "-I" ml) src
+                (sh/path-join out "vulkan_as_helpers.o") (sh/path-join out "metal_as_helpers.o") "-o" so))
+    (let* ((lib (load! so)) (split (dl-sym lib "p_split")) (copy (dl-sym lib "p_copy"))
+           (ids (dl-sym lib "p_ids")) (spv (dl-sym lib "p_spv")))
+      (each (lambda ((v (tuple i64 i64 i64)))
+        (expect! checks (cat "Metal split " (str v)) (at v 2) (call-c-fn (c-fn (i64 i64) -> i64) split (at v 0) (at v 1))))
+        (list (vec 637 1 1) (vec 636 1 2) (vec 318 1 4) (vec -1 1 1)))
+      (ffi-memset buf 0 64)
+      (ffi-write-i64 buf 0 12884901890) (ffi-write-i64 buf 8 4) ; n = 2, 3, 4
+      (ffi-write-i64 buf 24 12) (ffi-write-i64 buf 32 4) (ffi-write-i64 buf 48 12) (ffi-write-i64 buf 56 4)
+      (expect! checks "Metal copy fits" 0 (call-c-fn (c-fn (c-ptr i64 i64) -> i64) copy buf 24 24))
+      (expect! checks "Metal copy past the destination" -2 (call-c-fn (c-fn (c-ptr i64 i64) -> i64) copy buf 24 23))
+      (ffi-write-i64 buf 24 -1)
+      (expect! checks "Metal copy stride overflow" -7 (call-c-fn (c-fn (c-ptr i64 i64) -> i64) copy buf 24 24))
+      (expect! checks "Metal copy without a descriptor" -2 (call-c-fn (c-fn (c-ptr i64 i64) -> i64) copy 0 24 24))
+      (ffi-write-i64 buf 0 7)
+      (expect! checks "Metal IDs in range" 1 (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) ids buf 1 8 2))
+      (expect! checks "Metal ID at the bound" 0 (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) ids buf 1 7 2))
+      (each (lambda ((k i64))
+        (expect! checks (cat "shader " (str k) " verifies") 0 (call-c-fn (c-fn (i64 i64 c-ptr i64) -> i64) spv k -1 buf 160))
+        (expect! checks (cat "shader " (str k) " with a zero instruction") -1
+          (call-c-fn (c-fn (i64 i64 c-ptr i64) -> i64) spv k 5 buf 160))
+        (expect! checks "verifier message" t (ffi-span-eq buf 0 "word 5: bad instruction word count")))
+        '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14))
+      (expect! checks "shim dlclose" 0 (dl-close lib)))))
+
+;; The one command in a make plan that contains marker.
+(def- plan-line ((plan str) (marker str)) -> str
+  (let ((hits (keep (lambda ((l str)) (s/contains l marker)) (s/split-lines plan))))
+    (if (= (len hits) 1) (car hits) (error (cat (str (len hits)) " plan lines have " marker)))))
+
+;; Checks that the command with marker has every word in needs. The stamp rule prints flags too, so a search of the whole plan would prove nothing.
+(def- plan-words! ((checks int) (os str) (plan str) (marker str) (needs (list str))) -> any !ffi
+  (let ((words (s/split-ws (plan-line plan marker))))
+    (each (lambda ((need str)) (expect! checks (cat os " " marker " has " need) t (not (null (member need words))))) needs)))
+
+;; Checks the compile and link commands that the Makefile plans for Linux and for two macOS versions.
+(def- plan-cases! ((checks int) (root str) (ml str) (dir str)) -> any (!exec !ffi)
+  (each (lambda ((v (tuple str str (list str) (list str) (list str) (list str) (list str))))
+    (let* ((os (at v 0)) (out (sh/path-join dir (cat "plan-" os)))
+           (user '("CPPFLAGS=-DP3_CPP" "SDK_CFLAGS=-O1" "CFLAGS=-DP3_USER" "LDFLAGS=-Wl,-z,now" "-n"))
+           (plan (run! (make-argv root ml out (append (at v 2) user))))
+           (cc-words (append (at v 3) '("-DP3_CPP" "-O1" "-DP3_USER" "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall"
+                                        "-Wextra" "-Werror" "-fPIC" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"
+                                        "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_C1_METAL_LEAVES"
+                                        "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_GENERATED_MSL")))
+           (ld-words (append (at v 3) '("-O1" "-DP3_USER" "-Wl,-z,now"))))
+      (plan-words! checks os plan "-c rt_vulkan_ops.c" cc-words)
+      (plan-words! checks os plan "-c rt_metal_ops.m" (append (at v 4) cc-words))
+      (plan-words! checks os plan (cat "/libalien_ml_vulkan." (at v 1))
+        (append (list (cat out "/rt_vulkan_ops.o") (cat out "/vulkan_as_helpers.o")) (append (at v 5) ld-words)))
+      (plan-words! checks os plan (cat "/libalien_ml_metal." (at v 1))
+        (append (list (cat out "/rt_metal_ops.o") (cat out "/metal_as_helpers.o")) (append (at v 6) ld-words)))
+      (each (lambda ((name str))
+        (plan-words! checks os plan (cat "--file rt_aln/core/" name) '("--alien-s" "--hidden" "--verify-ir")))
+        '("vulkan_as_helpers.als" "metal_as_helpers.als"))))
+    (list (vec "Linux" "so" '("SDK_OS=Linux") nil '("-x" "c") '("-shared" "-Wl,--no-undefined" "-ldl")
+               '("-shared" "-Wl,--no-undefined"))
+          (vec "macOS-14" "dylib" '("SDK_OS=Darwin" "SDK_ARCH=arm64") '("-mmacosx-version-min=14.0") '("-fobjc-arc")
+               '("-dynamiclib") '("-dynamiclib" "-framework" "Metal" "Foundation"))
+          (vec "macOS-15" "dylib" '("SDK_OS=Darwin" "SDK_ARCH=arm64" "SDK_MINOS=15.0") '("-mmacosx-version-min=15.0")
+               '("-fobjc-arc") '("-dynamiclib") '("-dynamiclib" "-framework" "Metal" "Foundation")))))
+
+;; The macOS rules can only be planned here, but the helpers they link do build for that target.
+(def- darwin-plan! ((checks int) (root str) (ml str) (dir str)) -> any (!exec !ffi)
+  (let* ((out (sh/path-join dir "mac"))
+         (argv (make-argv root ml out '("SDK_OS=Darwin" "SDK_ARCH=aarch64")))
+         (plan (run! (append argv '("-n")))))
+    (expect! checks "macOS helper target" t (s/contains plan "--target aarch64-apple-darwin --minos 14.0"))
+    (expect! checks "macOS plan has no ELF link flags" nil (s/contains plan "--no-undefined"))
+    (let ((r (sh/exec-cmd (make-argv root ml (sh/path-join dir "mac-x64") '("SDK_OS=Darwin" "SDK_ARCH=x86_64" "-n")) "")))
+      (expect! checks "macOS x86_64 refused" nil (= (at r 0) 0))
+      (expect! checks "macOS x86_64 mentions Apple Silicon" t (s/contains (at r 2) "Apple Silicon")))
+    (run! (append (make-argv root ml out '("SDK_OS=Darwin" "SDK_ARCH=aarch64" "-o" "sdk-adapters"))
+                  (list (cat out "/vulkan_as_helpers.o") (cat out "/metal_as_helpers.o"))))
+    (each (lambda ((name str))
+      (expect! checks (cat name " is 64-bit Mach-O") "cffaedfe"
+        (string-join (s/split-ws (run! (list "od" "-An" "-tx1" "-N4" (sh/path-join out name)))) "")))
+      '("vulkan_as_helpers.o" "metal_as_helpers.o"))))
+
+;; None of the retained files may point a reader or a build at the leaf files that go away.
+(def- text-cases! ((checks int) (ml str)) -> any (!fs-ro !ffi)
+  (each (lambda ((rel str))
+    (let ((text (read-file (sh/path-join ml rel))))
+      (expect! checks (cat rel " names no leaf source or object") nil
+        (or (s/contains text "_leaves.aln") (s/contains text "_leaves.o")))))
+    (append (adapters) '("rt_aln/core/vulkan_as_helpers.als" "rt_aln/core/metal_as_helpers.als"))))
+
+;; Returns the alternate architecture name for cross-arch rebuild checks.
+(def- other-arch () -> str !exec
+  (let ((m (s/trim (run! '("uname" "-m")))))
+    (if (or (equal m "aarch64") (equal m "arm64")) "x86_64" "aarch64")))
+
+;; Which parts a make log or plan rebuilds, as 0/1 digits: Vulkan adapter, Metal adapter, Vulkan helpers, Metal helpers.
+(def- rebuilt ((log str) (out str)) -> str
+  (string-join (map1 (lambda ((mark str)) (if (s/contains log mark) "1" "0"))
+    (list "-c rt_vulkan_ops.c" "-c rt_metal_ops.m" (cat "--out-obj " out "/vulkan_as_helpers.o")
+          (cat "--out-obj " out "/metal_as_helpers.o"))) ""))
+
+;; Backdates files, so that a touched one is the only input newer than the outputs.
+(def- backdate! ((files (list str))) -> any !exec (run! (append '("touch" "-d" "2020-01-01") files)))
+
+;; Checks that nothing is stale, then that touching path alone makes the plan rebuild want, and backdates it again.
+(def- dep-case! ((checks int) (argv (list str)) (out str) (path str) (want str)) -> any (!exec !ffi)
+  (let ((plan-argv (append argv '("-n"))))
+    (expect! checks (cat "nothing stale before touching " path) t (s/contains (run! plan-argv) "Nothing to be done"))
+    (run! (list "touch" path))
+    (expect! checks (cat "rebuilt after touching " path) want (rebuilt (run! plan-argv) out))
+    (backdate! (list path))))
+
+;; Every file that the build reads in the scratch repo, with what it must rebuild (see `rebuilt`).
+(def- dep-rows () -> (list (tuple str str))
+  (list (vec "lib/str.aln" "1100") (vec "lib/sh.aln" "1100")
+        (vec "ext/ml/kernels/TOPIC-FOLDERS" "1100") (vec "ext/ml/kernels/emit_shaders_cli.aln" "1100")
+        (vec "ext/ml/kernels/emit_llm_mods/emit_ml_ptx_path.aln" "1100")
+        (vec "ext/ml/kernels/emit_llm_mods/emit_metal_msl.aln" "1100")
+        (vec "ext/ml/kernels/emit_vision_mods/emit_vulkan_spirv.aln" "1100")
+        (vec "ext/ml/kernels/emit_vision_mods/emit_vulkan_spirv_core.aln" "1100")
+        (vec "ext/ml/Makefile" "1111") (vec "ext/ml/rt_aln/core/vulkan_as_helpers.als" "0010")
+        (vec "ext/ml/rt_aln/core/metal_as_helpers.als" "0001") (vec "ext/ml/rt_vulkan_ops.c" "1000")
+        (vec "ext/ml/rt_vulkan_ops.h" "1000") (vec "ext/ml/rt_vulkan_spirv.h" "1000")
+        (vec "ext/ml/rt_metal_ops.m" "0100") (vec "ext/ml/rt_metal_ops.h" "0100")))
+
+;; Copies the four Alien tools to bin, all backdated.
+(def- copy-tools! ((root str) (bin str)) -> any (!fs !exec)
+  (sh/mkdir-p bin)
+  (each (lambda ((name str))
+    (run! (list "cp" (sh/path-join root (cat "build/" name)) (sh/path-join bin name)))
+    (backdate! (list (sh/path-join bin name))))
+    '("alien" "alien-run" "alien-compiler" "alien-ir-verify")))
+
+;; Puts a compiler with other bytes and an old date in place of the one in bin, so only its content tells them apart.
+(def- old-compiler! ((bin str)) -> any (!fs !exec)
+  (let ((new (sh/path-join bin "new-compiler")))
+    (run! (list "sh" "-c" "cp \"$1/alien-compiler\" \"$2\" && echo >> \"$2\"" "sh" bin new))
+    (backdate! (list new))
+    (run! (list "mv" "-f" new (sh/path-join bin "alien-compiler")))))
+
+;; Touches each source and tool alone, then replaces alien-compiler for real. The tools are copies, which find each other
+;; by their real path, so ALIEN and ALIEN_RUN are also tried apart and through a symlink.
+(def- dep-cases! ((checks int) (root str) (ml str) (dir str)) -> any (!fs !exec !ffi)
+  (let* ((repo (sh/path-join dir "repo")) (bin (sh/path-join dir "bin")) (out (sh/path-join dir "deps"))
+         (tool (lambda ((name str)) (sh/path-join bin name))) (link (sh/path-join dir "link-alien"))
+         (cc-bin (funcall tool "alien-compiler")) (new-cc (funcall tool "new-compiler"))
+         (argv (make-argv root ml out (list (cat "ALIEN=" bin "/alien") (cat "ALIEN_RUN=" bin "/alien-run"))))
+         (link-argv (make-argv root ml out (list (cat "ALIEN=" link)))) (rows (dep-rows)))
+    (expect! checks "every build input has a row" nil
+      (minus (append '("lib/str.aln" "lib/sh.aln") (under-ext-ml (append (adapters) (build-inputs))))
+             (map1 (lambda ((v (tuple str str))) (at v 0)) rows)))
+    (copy-tools! root bin)
+    (run! (list "ln" "-s" (funcall tool "alien") link))
+    (backdate! (map1 (lambda ((v (tuple str str))) (sh/path-join repo (at v 0))) rows))
+    (expect! checks "first build makes every part" "1111" (rebuilt (run! argv) out))
+    (each (lambda ((v (tuple str str))) (dep-case! checks argv out (sh/path-join repo (at v 0)) (at v 1))) rows)
+    (dep-case! checks argv out (funcall tool "alien-run") "1100")
+    (dep-case! checks argv out (funcall tool "alien") "1111")
+    (dep-case! checks argv out (funcall tool "alien-ir-verify") "1111")
+    (dep-case! checks argv out cc-bin "1111")
+    (run! link-argv)
+    (dep-case! checks link-argv out cc-bin "1111")
+    (let ((run-only (make-argv root ml out (list (cat "ALIEN_RUN=" bin "/alien-run")))))
+      (run! run-only)
+      (dep-case! checks run-only out cc-bin "1111")
+      (dep-case! checks run-only out (funcall tool "alien") "1111"))
+    (run! (list "cp" cc-bin new-cc))
+    (run! (list "mv" "-f" new-cc cc-bin))
+    (expect! checks "replaced alien-compiler rebuilds every part" "1111" (rebuilt (run! argv) out))
+    (expect! checks "and then nothing" t (s/contains (run! argv) "Nothing to be done"))
+    (old-compiler! bin)
+    (expect! checks "older alien-compiler with other bytes rebuilds every part" "1111" (rebuilt (run! argv) out))))
+
+;; Tools behind symlinks into a directory with a space in its name, where make would split a plain prerequisite.
+(def- space-link-cases! ((checks int) (root str) (ml str) (dir str)) -> any (!fs !exec !ffi)
+  (let* ((bin (sh/path-join dir "tool dir")) (out (sh/path-join dir "spaced"))
+         (link (lambda ((name str)) (sh/path-join dir (cat "spaced-" name))))
+         (argv (make-argv root ml out (list (cat "ALIEN=" (funcall link "alien"))
+                                            (cat "ALIEN_RUN=" (funcall link "alien-run"))))))
+    (copy-tools! root bin)
+    (each (lambda ((name str)) (run! (list "ln" "-s" (sh/path-join bin name) (funcall link name)))) '("alien" "alien-run"))
+    (expect! checks "build through spaced symlinks" "1111" (rebuilt (run! argv) out))
+    (each (lambda ((v (tuple str str))) (dep-case! checks argv out (sh/path-join bin (at v 0)) (at v 1)))
+      (list (vec "alien-compiler" "1111") (vec "alien-ir-verify" "1111") (vec "alien" "1111") (vec "alien-run" "1100")))
+    (old-compiler! bin)
+    (expect! checks "plan sees the replaced compiler" "1111" (rebuilt (run! (append argv '("-n"))) out))
+    (expect! checks "replaced compiler behind a spaced symlink rebuilds" "1111" (rebuilt (run! argv) out))
+    (expect! checks "spaced symlinks settle" t (s/contains (run! argv) "Nothing to be done"))))
+
+;; Bare tool names come from PATH. A name that isn't there, or that sits in a directory with a space, is refused.
+(def- path-cases! ((checks int) (root str) (ml str) (dir str)) -> any (!fs !exec !ffi)
+  (let* ((bin (sh/path-join dir "path-bin")) (out (sh/path-join dir "path-out"))
+         (with-path (lambda ((p str) (opts (list str)))
+           (append (list "sh" "-c" "PATH=\"$1:$PATH\"; export PATH; shift; exec \"$@\"" "sh" p) (make-argv root ml out opts))))
+         (argv (funcall with-path bin '("ALIEN=alien" "ALIEN_RUN=alien-run"))))
+    (copy-tools! root bin)
+    (let ((log (run! argv)))
+      (expect! checks "bare tool names build" "1111" (rebuilt log out))
+      (expect! checks "bare ALIEN is the one on PATH" t (s/contains log (cat "\"" bin "/alien\" --alien-s"))))
+    (dep-case! checks argv out (sh/path-join bin "alien-compiler") "1111")
+    (dep-case! checks argv out (sh/path-join bin "alien-run") "1100")
+    (run! (list "cp" "-a" bin (sh/path-join dir "path bin")))
+    (each (lambda ((var str))
+      (expect-make-fail! checks (cat "missing bare " var) (funcall with-path bin (list (cat var "=p3-no-such-tool")))
+        (cat var " not found on PATH: 'p3-no-such-tool'"))
+      (expect-make-fail! checks (cat "bare " var " in a spaced directory")
+        (funcall with-path (sh/path-join dir "path bin") (list (cat var "=" (if (equal var "ALIEN") "alien" "alien-run"))))
+        (cat var " must not contain whitespace")))
+      '("ALIEN" "ALIEN_RUN"))))
+
+;; Runs 40 makes at once, each with option tag plus its own number, and returns their logs, with FAILED for each failure.
+(def- parallel-makes! ((tag str) (argv (list str))) -> str !exec
+  (run! (append (list "sh" "-c" (cat "tag=$1; shift; i=0; while [ $i -lt 40 ]; do i=$((i+1)); "
+                                     "{ \"$@\" \"$tag$i\" 2>&1 || echo FAILED; } & done; wait") "sh" tag) argv)))
+
+;; Parallel makes in one built SDK_OUT all succeed: first with nothing to do, then when each has to write its own stamp.
+(def- parallel-cases! ((checks int) (root str) (ml str) (out str)) -> any (!fs-ro !exec !ffi)
+  (let* ((idle (parallel-makes! "P3_JOB=" (make-argv root ml out nil))) (stamp (cat out "/.sdk_config.stamp"))
+         (busy (parallel-makes! "CPPFLAGS=-DP3_JOB=" (append (make-argv root ml out '("-o" "sdk-adapters")) (list stamp)))))
+    (expect! checks "40 idle makes had nothing to do" 41 (len (s/split-str idle "Nothing to be done for 'sdk-adapters'")))
+    (expect! checks "40 idle makes succeed" nil (s/contains idle "FAILED"))
+    (expect! checks "40 makes that write the stamp succeed" "" (if (s/contains busy "FAILED") busy ""))
+    (let ((rows (s/split-lines (s/trim (read-file stamp)))))
+      (expect! checks "the stamp is one whole config" t
+        (and (= (len rows) 1) (s/starts-with (car rows) "CC=") (s/contains (car rows) "|CPPFLAGS=-DP3_JOB=")
+             (s/contains (car rows) "/alien-run"))))
+    (expect! checks "no temporary stamp is left" nil (s/contains (run! (list "ls" "-A" out)) ".tmp."))))
+
+;; Changes one variable that no test above isolates, with every flag the same, in a fresh SDK_OUT. The target must be
+;; rebuilt with the new value and then be up to date, so each of these has to be in the stamp by itself.
+(def- config-field-cases! ((checks int) (root str) (ml str) (dir str)) -> any (!exec !ffi)
+  (let ((alt (other-arch)))
+    (each (lambda ((v (tuple str (list str) str str str)))
+      (let* ((out (sh/path-join dir (cat "field-" (at v 0)))) (target (cat out "/" (at v 3)))
+             (argv (lambda ((opts (list str)))
+               (append (make-argv root ml out (append (at v 1) opts)) (list "-o" "sdk-adapters" target))))
+             (next (funcall argv (list (cat (at v 0) "=" (at v 2))))))
+        (expect! checks (cat (at v 0) " starts from another value") nil (s/contains (run! (funcall argv nil)) (at v 4)))
+        (expect! checks (cat (at v 0) " base is up to date") t (s/contains (run! (funcall argv nil)) "is up to date"))
+        (expect! checks (cat (at v 0) " alone rebuilds") t (s/contains (run! next) (at v 4)))
+        (expect! checks (cat (at v 0) " again is up to date") t (s/contains (run! next) "is up to date"))))
+      (list (vec "SDK_ARCH" nil alt "vulkan_as_helpers.o" (cat "--target " alt "-linux"))
+            (vec "SDK_OS" '("SDK_OS=Linux" "SDK_ARCH=aarch64") "Darwin" "vulkan_as_helpers.o" "--target aarch64-apple-darwin")
+            (vec "SDK_MINOS" '("SDK_OS=Darwin" "SDK_ARCH=aarch64") "15.0" "metal_as_helpers.o" "--minos 15.0")
+            (vec "CC" '("CC=cc") "cc -pipe" "rt_vulkan_ops.o" "cc -pipe ")))))
+
+;; Adds one user flag after another in the same SDK_OUT. Each must rebuild every part and reach the command that make
+;; runs, and then make has nothing to do. The options only grow, so each step changes a single flag.
+(def- flag-cases! ((checks int) (root str) (ml str) (out str) (opts (list str)) (rows (list (tuple str str str)))) -> any
+  (!exec !ffi)
+  (if (null rows) nil
+    (let* ((v (car rows)) (now (append opts (list (at v 0)))) (argv (make-argv root ml out now)) (log (run! argv)))
+      (expect! checks (cat (at v 0) " rebuilds every part") "1111" (rebuilt log out))
+      (expect! checks (cat (at v 0) " takes effect") t (s/contains (plan-line log (at v 1)) (at v 2)))
+      (expect! checks (cat (at v 0) " again is a no-op") t (s/contains (run! argv) "Nothing to be done"))
+      (flag-cases! checks root ml out now (cdr rows)))))
+
+;; Other Makefile regressions: config stamp rebuilds, whitespace refusal, atomic emit.
+(def- make-regression-cases! ((checks int) (root str) (ml str) (dir str)) -> any (!fs !fs-ro !exec !ffi)
+  (let* ((m2-out (sh/path-join dir "m2")) (m2-argv (make-argv root ml m2-out nil))
+         (m4-out (sh/path-join dir "m4")) (fail-sh (sh/path-join dir "fail_emit.sh")))
+    ;; M2: changing a user flag in the same SDK_OUT updates the stamp and rebuilds.
+    (run! m2-argv)
+    (expect! checks "M2 unchanged config is no-op" t (s/contains (run! m2-argv) "Nothing to be done"))
+    (flag-cases! checks root ml m2-out nil
+      (list (vec "SDK_CFLAGS=-O1" "-c rt_vulkan_ops.c" " -O1 ") (vec "CFLAGS=-O0" "-c rt_vulkan_ops.c" " -O1 -O0 ")
+            (vec "CFLAGS=-O0 -g" "-c rt_metal_ops.m" " -O1 -O0 -g ")
+            (vec "CPPFLAGS=-DP3_CPP" "-c rt_vulkan_ops.c" " -DP3_CPP ")
+            (vec "LDFLAGS=-Wl,-z,now" "/libalien_ml_vulkan.so" " -Wl,-z,now ")))
+    ;; M3: whitespace in SDK_OUT, ALIEN, or ALIEN_RUN is refused cleanly.
+    (expect-make-fail! checks "M3 space in SDK_OUT"
+      (make-argv root ml (sh/path-join dir "bad out") nil) "SDK_OUT must not contain whitespace")
+    (expect-make-fail! checks "M3 space in ALIEN"
+      (make-argv root ml (sh/path-join dir "m3") (list (cat "ALIEN=" dir "/bad alien"))) "ALIEN must not contain whitespace")
+    (expect-make-fail! checks "M3 space in ALIEN_RUN"
+      (make-argv root ml (sh/path-join dir "m3") (list (cat "ALIEN_RUN=" dir "/bad run"))) "ALIEN_RUN must not contain whitespace")
+    ;; M4: failing emitter writing partial output leaves no partial header and next make succeeds.
+    (write-file fail-sh
+      (cat "#!/bin/sh\nout=''\nonly=''\nwhile [ $# -gt 0 ]; do\n"
+           "  case \"$1\" in --out-dir) out=\"$2\"; shift 2;; --only) only=\"$2\"; shift 2;; *) shift;; esac\ndone\n"
+           "case \"$only\" in vulkan-spirv) printf '/* partial */' > \"$out/rt_vulkan_spirv_gen.h\";;\n"
+           "  metal-msl) printf '/* partial */' > \"$out/rt_metal_msl_gen.h\";; esac\nexit 1\n"))
+    (run! (list "chmod" "+x" fail-sh))
+    (expect-make-fail! checks "M4 failing emitter"
+      (make-argv root ml m4-out (list (cat "ALIEN_RUN=" fail-sh))) "Error")
+    (expect! checks "M4 no partial vk header" nil (sh/exists-p (sh/path-join m4-out "rt_vulkan_spirv_gen.h")))
+    (expect! checks "M4 no partial msl header" nil (sh/exists-p (sh/path-join m4-out "rt_metal_msl_gen.h")))
+    (let ((entries (run! (list "ls" "-A" m4-out))))
+      (expect! checks "M4 no temp leftovers" nil (or (s/contains entries ".tmp") (s/contains entries ".gen."))))
+    (run! (make-argv root ml m4-out nil))
+    (expect! checks "M4 next make creates vk header" t (sh/exists-p (sh/path-join m4-out "rt_vulkan_spirv_gen.h")))
+    (expect! checks "M4 next make creates msl header" t (sh/exists-p (sh/path-join m4-out "rt_metal_msl_gen.h")))))
+
+;; Builds once, checks that a second make has nothing to do, then runs every group.
+(def- suite! ((checks int) (root str) (dir str)) -> any (!fs !fs-ro !exec !ffi)
+  (let* ((ml (scratch-tree! root dir)) (out (sh/path-join dir "out")) (buf (ffi-alloc-buf 512))
+         (argv (make-argv root ml out nil)))
+    (text-cases! checks ml)
+    (run! argv)
+    (expect! checks "second make has nothing to do" t (s/contains (run! argv) "Nothing to be done"))
+    (symbol-cases! checks ml out)
+    (prototype-cases! checks root ml dir)
+    (export-cases! checks out)
+    (negative-link! checks root ml dir out)
+    (vulkan-cases! checks out buf)
+    (metal-cases! checks out buf)
+    (inline-cases! checks ml dir out buf)
+    (plan-cases! checks root ml dir)
+    (darwin-plan! checks root ml dir)
+    (make-regression-cases! checks root ml dir)
+    (config-field-cases! checks root ml dir)
+    (parallel-cases! checks root ml out)
+    (path-cases! checks root ml dir)
+    (space-link-cases! checks root ml dir)
+    (dep-cases! checks root ml dir)
+    (ffi-free-buf buf 512)))
+
+;; First tool of the list that's missing, or nil.
+(def- missing-tool ((tools (list str))) -> (? str) (!fs-ro !exec)
+  (cond ((null tools) nil) ((null (sh/which (car tools))) (car tools)) (t (missing-tool (cdr tools)))))
+
+;; Entry point of the rt_aln runner. The symbol checks read ELF, so the suite needs Linux.
+(def main () -> i64 (!io !ffi !fs !fs-ro !exec !try)
+  (let ((os (s/trim (run! '("uname" "-s")))) (tool (missing-tool '("cc" "make" "nm" "od"))))
+    (cond
+      ((not (equal os "Linux")) (print "[SKIP-SUITE] SDK adapter link: requires Linux") 0)
+      ((not (null tool)) (print (cat "[SKIP-SUITE] SDK adapter link: " (str tool) " not found")) 0)
+      (t (sh/with-temp-dir "sdk-adapter-link"
+           (lambda ((dir str))
+             (let ((checks (ffi-alloc-buf 8)))
+               (ffi-write-i64 checks 0 0)
+               (suite! checks (str (sh/cwd)) dir)
+               (print (cat "[PASS] SDK adapter link: " (str (ffi-read-i64 checks 0)) " checks; 29 helpers; 2 libraries"))
+               (ffi-free-buf checks 8)
+               0)))))))
