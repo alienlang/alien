@@ -322,6 +322,9 @@
 ;;;         unpadded Base64URL, RFC 3629 UTF-8, RFC 8259 streaming JSON object + alg:none/algorithm-confusion
 ;;;         rejection, and checked compact encoders (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
+;;;   url_checked url_checked RFC 3986 URI wire validator, component span extractor, checked percent
+;;;         encoding, and checked URL assembler (--strict-types --caps none, -O2 --fail-on-opt-fallback,
+;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
 ;;;   ssh_checked  ssh_checked RFC 4251/4253/4252/5656/8332/8709 SSHv2 anti-CVE wire/banner/packet/Terrapin
 ;;;         strict-KEX/KEXINIT/pubkey/sig/mpint validator and checked encoders (--strict-types --caps none,
 ;;;         -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
@@ -6501,6 +6504,7 @@
       (rat run-h2ws-hostile-a64) (rat run-checked-codec "http2_checked" "tests/stdlib/net/http2_checked_test.aln" "HTTP2_CHECKED_OK ALL_TESTS_PASSED")
       (rat run-checked-codec "hpack_checked" "tests/stdlib/net/http2/hpack_checked_test.aln" "HPACK_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "jwt" '((rat run-checked-codec "jwt_checked" "tests/stdlib/net/jwt_checked_test.aln" "JWT_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "url_checked" '((rat run-checked-codec "url_checked" "tests/stdlib/checked/url_checked_test.aln" "URL_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "ssh_checked" '((rat run-checked-codec "ssh_checked" "tests/stdlib/net/ssh_checked_test.aln" "SSH_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "elf_checked" '((rat run-checked-codec "elf_checked" "tests/stdlib/codec/elf_checked_test.aln" "ELF_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section pe_checked: checked Microsoft PE32/PE32+ COFF anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
@@ -7106,7 +7110,7 @@
            (list "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "peg"
+    "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
@@ -7200,7 +7204,7 @@
     "tsdb" "search" "xlsx" "raster" "x509" "gif")
    (append (media-sections)
            (list "automata" "raft" "cryptoproto"
-    "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
+    "ropecrdt" "tls13" "http2" "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
     "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
 
@@ -7850,7 +7854,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|sexp_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|url_checked|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|sexp_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
