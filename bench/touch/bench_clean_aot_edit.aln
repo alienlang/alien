@@ -517,8 +517,7 @@
       (list (toolenv-clang-bin te) "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core"
             src-p
             "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
-            "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
-            "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
+            "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
             "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
             "ext/touch/core/am_vm.c" core-o aot-o rl-o layout-o rec-o delta-o codec-o vm-o
             "-o" bin-p)

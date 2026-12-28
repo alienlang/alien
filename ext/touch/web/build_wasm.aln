@@ -748,7 +748,7 @@
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          (core-eng (if dev (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
                      (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
-         (aux-eng (list "am_ambp_stream.c" "am_anim.c" "am_layout_v2.c" "am_primitives.c"))
+         (aux-eng (list "am_ambp_stream.c" "am_anim.c"))
          (core-src (prefix-names (cat core "/") core-eng))
          (aux-src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") aux-eng)))
          (base-flags (append (list cc "--target=wasm32" "-std=c11" "-ffreestanding" "-fno-builtin"
@@ -809,7 +809,7 @@
          (_ (need (and (>= out 0) (> sym out)) "AOT core linker map has no core leaf in it"))
          (symbols (map-symbols (cdr lines) out sym)))
     (need (includes "am_core_s_vp_admit" symbols) "AOT core linker map has no core leaf in it")
-    (need (not (any-prefix "am_core_s_prim_" symbols)) "AOT core links a gesture leaf")))
+    (need (not (any-prefix "am_prim_" symbols)) "AOT core links a gesture leaf")))
 
 ;; Stage the AOT-only core build (am_vm bytecode verifier/interpreter dead-stripped via -DAM_WASM_AOT_ONLY).
 (def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (alien str))

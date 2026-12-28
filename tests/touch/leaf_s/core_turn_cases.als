@@ -23,26 +23,31 @@
   (let ((v i64 (+ (shl 1 (call-leaf rnd b 64)) (- (call-leaf rnd b 3) 1))))
     (return (if (= (call-leaf rnd b 2) 0) v (- 0 v)))))
 
+;; One register of the target.
+(struct-layout Word (p c-ptr))
+
 ;; Pull, anchor, sheet and swipe steps from any phase. Small ranges make ties and thresholds common.
 (def- gestures ((b (slice u8 mut))) -> i64
   (let* ((s i64 (+ (shl (call-leaf rnd b 4096) 3) (call-leaf rnd b 8))) (e i64 (+ (call-leaf rnd b 8) (if (= (call-leaf rnd b 16) 0) 64 0)))
          (range i64 (shl 16 (call-leaf rnd b 9))) (y i64 (call-leaf length b range)) (view i64 (call-leaf length b range))
          (kb i64 (if (= (call-leaf rnd b 2) 0) 0 (call-leaf length b range))) (peek i64 (call-leaf length b range))
          (top i64 (call-leaf length b range)) (speed i64 (- (call-leaf length b (shl range 4)) (shl range 3)))
-         (hide i64 (call-leaf rnd b 2)) (near i64 (call-leaf rnd b 8)))
-    (call-leaf mix b (call-leaf am_core_s_prim_pull s e (call-leaf length b 4096)))
+         (hide i64 (call-leaf rnd b 2)) (near i64 (call-leaf rnd b 8))
+         ;; A C caller leaves garbage above an enum argument in a 64-bit register.
+         (junk i64 (if (= (sizeof Word) 8) (shl s 32) 0)))
+    (call-leaf mix b (call-leaf am_prim_pull_step s (bit-or e junk) (call-leaf length b 4096)))
     ;; A pull arms at 2,048 and disarms below 1,593.
-    (call-leaf mix b (call-leaf am_core_s_prim_pull s 0 (+ near 1589)))
-    (call-leaf mix b (call-leaf am_core_s_prim_pull s 0 (+ near 2044)))
-    (call-leaf mix b (call-leaf am_core_s_prim_anchor (- (call-leaf rnd b 20) 8) view kb peek top))
-    (call-leaf mix b (call-leaf am_core_s_prim_sheet s 2 y speed view kb peek top hide))
-    (call-leaf mix b (call-leaf am_core_s_prim_sheet s e y speed view kb peek top hide))
-    (call-leaf mix b (call-leaf am_core_s_prim_sheet (bit-and s -4) 1 y 0 view kb peek top hide))
+    (call-leaf mix b (call-leaf am_prim_pull_step s 0 (+ near 1589)))
+    (call-leaf mix b (call-leaf am_prim_pull_step s 0 (+ near 2044)))
+    (call-leaf mix b (call-leaf am_prim_sheet_anchor (- (call-leaf rnd b 20) 8) view kb peek top))
+    (call-leaf mix b (call-leaf am_prim_sheet_step s 2 y speed view kb peek top hide))
+    (call-leaf mix b (call-leaf am_prim_sheet_step s (bit-or e junk) y speed view kb peek top (bit-or hide (shl s 8))))
+    (call-leaf mix b (call-leaf am_prim_sheet_step (bit-and s -4) 1 y 0 view kb peek top hide))
     ;; A release whose 180 ms of travel ends within a unit or two of the tie at 2,700 between two detents.
     (set! y (call-leaf rnd b 2300))
-    (call-leaf mix b (call-leaf am_core_s_prim_sheet 1 1 (+ 2700 y) (- (- near 4) (udiv (* y 50) 9)) 10000 0 1600 400 0))
-    (call-leaf mix b (call-leaf am_core_s_prim_swipe 1 1 (call-leaf rnd b 24) (call-leaf rnd b 40) (call-leaf rnd b 24)))
-    (return (call-leaf mix b (call-leaf am_core_s_prim_swipe s e y view peek)))))
+    (call-leaf mix b (call-leaf am_prim_sheet_step 1 1 (+ 2700 y) (- (- near 4) (udiv (* y 50) 9)) 10000 0 1600 400 0))
+    (call-leaf mix b (call-leaf am_prim_swipe_step 1 1 (call-leaf rnd b 24) (call-leaf rnd b 40) (call-leaf rnd b 24)))
+    (return (call-leaf mix b (call-leaf am_prim_swipe_step s (bit-or e junk) y view peek)))))
 
 ;; Store a Q4 length that is usually small, sometimes the largest valid one and rarely out of range.
 (def- put-q4 ((b (slice u8 mut)) (at-byte i64)) -> i64

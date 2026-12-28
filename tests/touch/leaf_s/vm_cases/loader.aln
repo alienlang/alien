@@ -155,7 +155,7 @@
                                   (sh/path-join root "examples/touch/emit_bytecode.aln")
                                   (sh/path-join root "examples/touch/counter.aln") ambc) ""))
            (_ (write-file (sh/path-join wd "drv_load.c") (drv-load)))
-           (names (list "am_ambp_stream.c" "am_codec.c" "am_layout.c" "am_layout_v2.c" "am_primitives.c"
+           (names (list "am_ambp_stream.c" "am_codec.c" "am_layout.c"
                         "am_reconcile.c" "am_reload.c" "am_runtime.c"))
            (lv (loader-leaves root wd htgt (list "lib/touch/am_core_leaf_s.aln" "lib/touch/am_core_aot_leaf_s.aln"
                                                  "lib/touch/am_core_reload_leaf_s.aln"

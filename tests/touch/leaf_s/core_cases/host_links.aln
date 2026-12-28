@@ -52,7 +52,8 @@
   ;; True iff `txt` names any hidden leaf symbol: core, anim, layout, AMDP reload, reconcile, codec or VM verifier.
   ;; The reconcile leaf exports am_rec_s_*; am_reconcile_s_ also guards a rename to the file stem.
   (def- mentions-leaf-sym ((txt str)) -> bool
-    (or (s/contains txt "am_core_s_") (s/contains txt "am_anim_s_")
+    (or (s/contains txt "am_core_s_") (s/contains txt "am_prim_") (s/contains txt "am_varlist_")
+        (s/contains txt "am_anim_s_")
         (s/contains txt "am_layout_s_") (s/contains txt "am_reload_s_")
         (s/contains txt "am_rec_s_") (s/contains txt "am_reconcile_s_")
         (s/contains txt "am_vm_s_") (s/contains txt "am_codec_s_")))
@@ -70,7 +71,6 @@
            (ext-os (if with-vm (list anim-o vm-o) (list anim-o)))
            (core (append (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
                                "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-                               "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
                                "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
                                "ext/touch/core/am_vm.c")
                          (if with-reload (list "ext/touch/core/am_reload.c") nil)))
@@ -102,7 +102,7 @@
                                  (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")) -1)))
         (if (fx= r2 0)
           (progn
-            (print "[OK] test_core_leaf_s (shared .so dev+rel+aot: 0 JUMP_SLOT, 0 exported am_{core,anim,codec}_s_*)")
+            (print "[OK] test_core_leaf_s (shared .so dev+rel+aot: 0 JUMP_SLOT, 0 exported leaf symbols)")
             0)
           -1))
       (progn (print "[SKIP] test_core_leaf_s (shared .so visibility): readelf not found") 1)))
@@ -132,8 +132,8 @@
                (r-cc (if (fx= (at r-ar 0) 0)
                        (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
                                           "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                                          "-Wl,-y,am_core_s_prim_pull" "-Wl,-y,am_core_s_prim_anchor"
-                                          "-Wl,-y,am_core_s_prim_sheet" "-Wl,-y,am_core_s_prim_swipe"
+                                          "-Wl,-y,am_prim_pull_step" "-Wl,-y,am_prim_sheet_anchor"
+                                          "-Wl,-y,am_prim_sheet_step" "-Wl,-y,am_prim_swipe_step"
                                           "-Wall" "-Wextra" "-Werror" (cat "-I" inc-core)
                                           c-src (sh/path-join root "ext/touch/core/am_runtime.c")
                                           (sh/path-join root "ext/touch/core/am_codec.c")
@@ -149,13 +149,13 @@
             ((not (fx= (at r-nm 0) 0))
              (progn (print-err (cat "[FAIL] AOT-only ELF isolation:\n" (at r-nm 1) (at r-nm 2))) -1))
             ;; The engine must not call the gesture leaves, or the AOT-only Wasm core would link them.
-            ((or (s/contains (at r-cc 1) "reference to am_core_s_prim_") (s/contains (at r-cc 2) "reference to am_core_s_prim_"))
+            ((or (s/contains (at r-cc 1) "reference to am_prim_") (s/contains (at r-cc 2) "reference to am_prim_"))
              (progn (print-err (cat "[FAIL] AOT-only engine calls gesture leaves:\n" (at r-cc 1) (at r-cc 2))) -1))
             ((not (s/contains syms "am_core_s_i59_op"))
              (progn (print-err "[FAIL] AOT-only ELF missing expected am_core_s_i59_op") -1))
             ((or (s/contains syms "am_core_s_reload_auth_op") (s/contains syms "am_reload_s_")
                  (s/contains syms "am_core_s_ambp_next_op")
-                 (s/contains syms "am_core_s_wire_op") (s/contains syms "am_core_s_prim_sticky")
+                 (s/contains syms "am_core_s_wire_op") (s/contains syms "am_prim_")
                  (s/contains syms "am_codec_s_") (s/contains syms "am_layout_s_") (s/contains syms "am_rec_s_"))
              (progn (print-err "[FAIL] AOT-only ELF retained codec/reload/layout/primitives leaves") -1))
             (t (progn (print "[OK] test_core_leaf_s (AOT-only release ELF: am_core_s_i59_op present, 0 codec/reload leaves retained, op18/shr-l verified)")
@@ -168,7 +168,7 @@
           (t (wasm-skip-line (cdr lines)))))
 
   ;; Build the real Wasm AOT core. Its build reads the linker map and refuses a core that links any
-  ;; am_core_s_prim_* gesture leaf, with am_core_s_vp_admit as the positive control, because the published
+  ;; am_prim_* gesture leaf, with am_core_s_vp_admit as the positive control, because the published
   ;; module has its names stripped and this test can't ask it afterwards. The ELF check above only proves
   ;; that the native engine makes no such call, which isn't the same link.
   (def check-aot-wasm-gestures ((root str) (wd str)) -> i64 (!io !fs-ro !exec)

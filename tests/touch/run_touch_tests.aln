@@ -740,6 +740,7 @@
       "tests/touch/leaf_s/leaf_obj_audit.aln"
       "tests/touch/leaf_s/test_layout_leaf_s.aln"
       "tests/touch/leaf_s/test_layout_v2_leaf_s.aln"
+      "tests/touch/leaf_s/varlist_cases/registers.aln"
       "tests/touch/leaf_s/test_reconcile_leaf_s.aln"
       "tests/touch/leaf_s/test_vm_leaf_s.aln"
       "tests/touch/leaf_s/vm_cases/support.aln"
@@ -1747,8 +1748,7 @@
              ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
              (core-ios (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
                                      "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-                                     "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
-                                     "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c")
+                                     "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c")
                                (append (core-leaf-objs dir) (ios-adapter dir))))
              (srcs (append core-ios (list ambs-o "tests/touch/touch_test_abi.c")))
              (compile (if (= f0 0)

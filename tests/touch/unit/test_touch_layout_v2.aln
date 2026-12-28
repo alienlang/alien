@@ -1,5 +1,5 @@
 ;;; tests/touch/unit/test_touch_layout_v2.aln -- Unit + 10K Fenwick LazyList + pinned flex-wrap/RTL
-;;; regressions for lib/touch/layout_v2.aln and AmVarList differential parity vs am_layout_v2.c.
+;;; regressions for lib/touch/layout_v2.aln and AmVarList differential parity vs the C API of am_layout_v2.h.
 
 (import touch.layout_v2 :as lv)
 (import touch.layout :as lay)

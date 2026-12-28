@@ -301,9 +301,8 @@
   ;; AMUIKitMockRuntime plus the am_app_* runtime sources it needs; callers add (or include) am_ios_reconciler.c.
   (def mock-host-srcs () -> (list str)
     (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c" "ext/touch/core/am_codec.c"
-          "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
-          "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-          "ext/touch/core/am_vm.c" "ext/touch/ios/AMUIKitMockRuntime.c"))
+          "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+          "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/ios/AMUIKitMockRuntime.c"))
 
   ;; Prefix every relative path in `ps` with `root`.
   (def prefix-paths ((root str) (ps (list str))) -> (list str)

@@ -4,6 +4,7 @@
 ;;; FP am_uikit_leaf_s.aln adds --allow-fp-simd, the integer-only leaves stay GPR-only).
 ;;; AlienTouchIosLeafS bundles the reconciler, UIKit projection and registry, and native-service leaves.
 ;;; Its single staged header is standalone, with no core header dependency.
+;;; AlienTouchCoreLeafS also defines the C APIs of am_primitives.h (am_prim_*) and am_layout_v2.h (am_varlist_*).
 ;;; AlienTouchCoreLeafS bundles am_core_s_*, am_anim_s_*, am_layout_s_*, am_rec_s_*, am_reload_s_*
 ;;; (AMDP validation), am_vm_s_* (am_vm.c) and the am_codec.c AMEV admission and byte-grammar leaves
 ;;; (am_codec_s_*).

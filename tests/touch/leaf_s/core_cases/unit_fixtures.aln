@@ -6,7 +6,12 @@
   (def unit-c-part1 ((emit-hdr str) (aot-hdr str) (rl-hdr str)) -> str
     (cat
       "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-      "#include \"am_runtime.h\"\n#include \"am_primitives.h\"\n#include \"" emit-hdr "\"\n#include \"" aot-hdr "\"\n#include \"" rl-hdr "\"\n\n"
+      "#include \"am_runtime.h\"\n#include \"am_primitives.h\"\n"
+      ;; The emitted header spells an enum, bool or size_t parameter as the register it fills, so rename those four.
+      "#define am_prim_sticky_header reg_sticky\n#define am_prim_pull_step reg_pull\n"
+      "#define am_prim_sheet_step reg_sheet\n#define am_prim_swipe_step reg_swipe\n#include \"" emit-hdr "\"\n"
+      "#undef am_prim_sticky_header\n#undef am_prim_pull_step\n#undef am_prim_sheet_step\n#undef am_prim_swipe_step\n"
+      "#include \"" aot-hdr "\"\n#include \"" rl-hdr "\"\n\n"
       "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"CORE LEAF FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
       "static int test_le_utf8_prop(void) {\n"
       "  uint8_t b[16]; memset(b, 0, sizeof(b));\n"
@@ -279,9 +284,11 @@
       "  CHK(am_core_s_i59_op(18, (int64_t)am_val_from_i59(50), (int64_t)am_val_from_i59(30), (int64_t)am_val_from_i59(20), &outv) == -1, 67);\n"
       "  /* prim_sticky. */\n"
       "  AmPrimSection secs[3] = {{10, 0, 40}, {20, 100, 30}, {30, 200, 50}}; AmPrimPinned pin = {0, 0};\n"
-      "  CHK(am_core_s_prim_sticky(NULL, 1, 0, (int64_t *)&pin) == 0 && am_core_s_prim_sticky((const int64_t *)secs, 3, -1, (int64_t *)&pin) == 0, 68);\n"
-      "  CHK(am_core_s_prim_sticky((const int64_t *)secs, 3, 80, (int64_t *)&pin) == 1 && pin.id == 10 && pin.y == -20, 69);\n"
-      "  CHK(am_core_s_prim_sticky((const int64_t *)secs, 3, 210, (int64_t *)&pin) == 1 && pin.id == 30 && pin.y == 0, 70);\n"
+      "  CHK(!am_prim_sticky_header(NULL, 1, 0, &pin) && !am_prim_sticky_header(secs, 3, -1, &pin) && !am_prim_sticky_header(secs, 3, 0, NULL), 68);\n"
+      "  CHK(!am_prim_sticky_header(secs, SIZE_MAX, 80, &pin) && !am_prim_sticky_header(secs, (size_t)1 << 63, 80, &pin) && pin.id == 0, 80);\n"
+      "  CHK(am_prim_sticky_header(secs, 3, 80, &pin) == 1 && pin.id == 10 && pin.y == -20, 69);\n"
+      "  CHK(am_prim_sticky_header(secs, 3, 210, &pin) == 1 && pin.id == 30 && pin.y == 0, 70);\n"
+      "  CHK(am_prim_state_kind(-13) == 3 && am_prim_state_offset(-13) == -1 && am_prim_state_offset(8195) == 1024 && am_prim_state_offset(INT64_MIN) == INT64_MIN / 8, 81);\n"
       "  /* A lone VIEWPORT ignores staged insets, even ones no event could have staged. */\n"
       "  static AmApp app; AmEvRec vp = {.kind = AM_EV_VIEWPORT, .arg0 = 16, .arg1 = 7, .aux_seq = 5};\n"
       "  app.turn.measure_env_gen = 4; app.turn.vp.scale = 16; app.turn.vp.safe_left = -1; app.turn.vp.keyboard_bot = INT32_MIN;\n"

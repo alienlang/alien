@@ -102,7 +102,6 @@
            (vm-os (if aot nil (list (sh/path-join wd "am_vm_leaf_s_host.o"))))
            (core (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
                        "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-                       "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
                        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
                        "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
            (cpaths (join-paths root (if aot (drop-suffix core "/am_reload.c") core)))

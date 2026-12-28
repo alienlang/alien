@@ -1,6 +1,7 @@
 /* ext/touch/core/am_layout_v2.h -- C11 host API of the O(log N) Fenwick variable-height LazyList with scroll-anchor
  * stability. Flex-wrap and RTL mirroring live in Pure Alien lib/touch/layout_v2.aln. Freestanding: 0 malloc, 0 libc,
- * 0 static mutable globals, 0 AM_SLAB_WIDGET bytes. Callers own the Fenwick buffers. */
+ * 0 static mutable globals, 0 AM_SLAB_WIDGET bytes. Callers own the Fenwick buffers. Typed Alien-S in
+ * am_layout_leaf_s.aln defines every function, so link its object. */
 #ifndef ALIEN_TOUCH_AM_LAYOUT_V2_H
 #define ALIEN_TOUCH_AM_LAYOUT_V2_H
 
@@ -25,6 +26,26 @@ typedef struct {
     int64_t  max_scroll_q4;
     int64_t  clamped_scroll_q4;
 } AmVarListWindow;
+
+/* The leaf reads and writes these layouts and repeats these limits. */
+#if defined(__STDC_VERSION__) && !defined(__cplusplus)
+#define AM_VL_PIN(T, f, off, type) (offsetof(T, f) == (off) && _Generic(((T *)0)->f, type: 1, default: 0))
+_Static_assert(sizeof(AmVarList) == 2U * sizeof(void *) + 8U && _Alignof(AmVarList) == _Alignof(void *) &&
+               AM_VL_PIN(AmVarList, heights, 0, int32_t *) && AM_VL_PIN(AmVarList, bit, sizeof(void *), int64_t *) &&
+               AM_VL_PIN(AmVarList, cap, 2U * sizeof(void *), uint32_t) &&
+               AM_VL_PIN(AmVarList, count, 2U * sizeof(void *) + 4U, uint32_t), "AmVarList ABI");
+_Static_assert(sizeof(AmVarListWindow) == 40 && _Alignof(AmVarListWindow) == _Alignof(int64_t) &&
+               __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && AM_VL_PIN(AmVarListWindow, first_idx, 0, uint32_t) &&
+               AM_VL_PIN(AmVarListWindow, end_idx, 4, uint32_t) &&
+               AM_VL_PIN(AmVarListWindow, window_origin_y_q4, 8, int64_t) &&
+               AM_VL_PIN(AmVarListWindow, content_h_q4, 16, int64_t) &&
+               AM_VL_PIN(AmVarListWindow, max_scroll_q4, 24, int64_t) &&
+               AM_VL_PIN(AmVarListWindow, clamped_scroll_q4, 32, int64_t), "AmVarListWindow ABI");
+_Static_assert(AM_LAZY_ITEM_H_MIN == 16 && AM_LAZY_ITEM_H_MAX == 65536 && AM_LAZY_OVERSCAN_MAX == 64U &&
+               AM_MAX_LAZY_ROWS == 256U && AM_MAX_LAZY_TOTAL == 16777216U && AM_OK == 0 && AM_ERR_INVALID == -1 &&
+               AM_ERR_OOM == -7 && AM_ERR_VIEWPORT_ROWS == -11, "varlist leaf constants");
+#undef AM_VL_PIN
+#endif
 
 /* Clamps a row height to [AM_LAZY_ITEM_H_MIN, AM_LAZY_ITEM_H_MAX]. */
 int32_t am_varlist_clamp_height(int32_t h);

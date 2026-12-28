@@ -1015,15 +1015,15 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
     [`AMUIKitCallbackProxy`](../../ext/touch/ios/AMUIKitHost.m) to avoid retain cycles. It stops when physics settles.
   - Android uses JNI (`AlienTouchHost.tickPhysics`).
   - Wasm32 uses `AlienWebPhysics` (worst-case stack audited at build time against a `196,608 B` limit, live on `/playground/`).
-- **Layout Engine v2 & 5-Backend Parity (`ext/touch/core/am_layout_v2.{h,c}`, `lib/touch/layout_v2.aln`, `lib/touch/fe.aln`, `lib/touch/fe_emit.aln`)**:
+- **Layout Engine v2 & 5-Backend Parity (`ext/touch/core/am_layout_v2.h`, `lib/touch/layout_v2.aln`, `lib/touch/fe.aln`, `lib/touch/fe_emit.aln`)**:
   - Freestanding 0-malloc 0-libc `O(log N)` Fenwick variable-height `LazyList` (`AmVarList`: `am_varlist_set_height_anchored`, `am_varlist_window_checked`) with scroll-anchor stability.
-    The C file checks handles and ranges. The tree, window and scroll kernels are Typed Alien-S in
-    [`am_layout_leaf_s.aln`](../../ext/touch/core/am_layout_leaf_s.aln).
+    Typed Alien-S in [`am_layout_leaf_s.aln`](../../ext/touch/core/am_layout_leaf_s.aln) defines the whole API and
+    checks its handles and ranges.
   - Multi-line `flex-wrap` (`NOWRAP`/`WRAP`/`WRAP_REVERSE` + all 6 `align-content` and `justify-content` modes) and single-pass clamped RTL/Bidi horizontal mirroring & logical insets (`AmLayoutStyle.layout_flags`, `18`-arg `make-style`).
   - Range-checked dynamic `(pack-layout-flags wrap align-content rtl)` is wired identically across all 5 backends (AMBC VM, C11 AOT, Direct Wasm32 AOT, Direct ARM64 AOT, and `fe_emit`).
   - Hardened against signed overflow and visible-row drops (`AM_MAX_LAZY_ROWS` / `AM_ERR_VIEWPORT_ROWS` matching Section 4.2, flush `space-between` remainder): passes `AmVarList` C11-vs-Alien parity, 50/50 pinned flex-wrap golden vectors (`FWX`, `FWB`, `FW 0..47`) + `NOWRAP`-vs-`touch.layout` equivalence + 61-bit fuzz, 10,000-item stress, trapping UBSan, Valgrind, and ASan+UBSan.
-- **Consumer Mobile Primitives, Host Wiring & CLI `a11y-lint` (`lib/touch/runtime_mods/primitives.aln`, `ext/touch/core/am_primitives.{h,c}`, [`docs/designs/touch/touch-varlist-prim-design.md`](../designs/touch/touch-varlist-prim-design.md))**:
-  - Virtualized 10K 2D Grid (`O(1)`) & Masonry (`O(log N)`), envelope/sort-guarded sticky headers with push-up collision math, rich multiline UTF-8/emoji wrapping, and zero-alloc `pull`/`sheet`/`swipe` gesture reducers (canonical in pure `lib/touch/runtime_mods/primitives.aln`; freestanding C11 bridge retains only live sticky-header and gesture reducers).
+- **Consumer Mobile Primitives, Host Wiring & CLI `a11y-lint` (`lib/touch/runtime_mods/primitives.aln`, `ext/touch/core/am_primitives.h`, [`docs/designs/touch/touch-varlist-prim-design.md`](../designs/touch/touch-varlist-prim-design.md))**:
+  - Virtualized 10K 2D Grid (`O(1)`) & Masonry (`O(log N)`), envelope/sort-guarded sticky headers with push-up collision math, rich multiline UTF-8/emoji wrapping, and zero-alloc `pull`/`sheet`/`swipe` gesture reducers (canonical in pure `lib/touch/runtime_mods/primitives.aln`; [`am_core_leaf_s.aln`](../../lib/touch/am_core_leaf_s.aln) defines the C API of the sticky-header and gesture reducers).
   - Accessibility & form/lifecycle controls: VoiceOver/TalkBack/ARIA focus-trap and WCAG/44pt linter (exact
     44-stop / 46-finding mounted `AlienPic` audit; zero-release-bloat `touch_cli.aln a11y-lint [--strict]`),
     backward-compatible `AM_PROFILE_UI_V1` form props (`AM_PROP_INPUT_TYPE=30`
