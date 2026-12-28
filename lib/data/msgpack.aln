@@ -44,10 +44,14 @@
     `(let ((__p16 ,x)) (strbuf-push-u16! ,sb (fxor (fxshl (fxand __p16 255) 8) (fxand (fxshr __p16 8) 255)))))
   ;; Appends the low 32 bits in network byte order with one inline builder store.
   (defmacro put32 (sb x) `(strbuf-push-u32! ,sb (swap32 ,x)))
-  ;; Combines two packed (byte-size << 8 | depth) summaries inline.
+  ;; Combines two packed (byte-size << 8 | depth) summaries inline; b is usually a scalar of depth 0.
   (defmacro merge-bd (a b)
-    `(let* ((__ba ,a) (__bb ,b) (__da (fxand __ba 255)) (__db (fxand __bb 255)))
-       (fxor (fxshl (fx+ (fxshr __ba 8) (fxshr __bb 8)) 8) (if (fx> __da __db) __da __db))))
+    `(let* ((__ba ,a) (__bb ,b) (__db (fxand __bb 255)))
+       (if (fx= __db 0) (fx+ __ba __bb)
+         (let ((__da (fxand __ba 255)))
+           (fxor (fxshl (fx+ (fxshr __ba 8) (fxshr __bb 8)) 8) (if (fx> __da __db) __da __db))))))
+  ;; Header size of a container of n items.
+  (defmacro cont-head (n) `(let ((__cn ,n)) (cond ((fx< __cn 16) 1) ((fx< __cn 65536) 3) (t 5))))
   ;; Computes a deterministic 59-bit bloom bit for s[p..p+n) to prove string-key uniqueness without a second pass.
   (defmacro str-bit-at (s p n)
     `(let* ((__bs ,s) (__bp ,p) (__bn ,n)
@@ -57,77 +61,51 @@
   ;; Updates a 59-bit key-uniqueness bloom mask, setting -1 on bit collision so the caller falls back to exact unique?.
   (defmacro mark-bit (mask bit)
     `(let ((__mm ,mask) (__mb ,bit)) (if (and (fx>= __mm 0) (fx= (fxand __mm __mb) 0)) (fxor __mm __mb) -1)))
-  ;; Evaluates body with validated MInt limbs h and l, or returns fail if malformed.
+  ;; Tests that a dynamic value is a fixnum in lo..hi; fixnump narrows it, so later uses need no cast.
+  (defmacro in? (x lo hi) `(and (fixnump ,x) (fx>= ,x ,lo) (fx<= ,x ,hi)))
+  ;; Validates the two dynamic limbs of an MInt.
+  (defmacro int-ok? (h l) `(and (in? ,h -2147483648 4294967295) (in? ,l 0 4294967295)))
+  ;; Validates the dynamic width and limbs of an MFloat.
+  (defmacro float-ok? (w h l)
+    `(and (fixnump ,w) (in? ,h 0 4294967295) (in? ,l 0 4294967295) (or (fx= ,w 8) (and (fx= ,w 4) (fx= ,h 0)))))
+  ;; Validates the dynamic spine head and cached budgets of an MArray or MMap.
+  (defmacro cont-ok? (xs n b k d)
+    `(and (or (null ,xs) (pairp ,xs)) (in? ,n 0 200000) (in? ,b 1 67108865) (in? ,k 1 200001) (in? ,d 1 129)))
+  ;; Validates the dynamic seconds limbs and nanoseconds of an MTime.
+  (defmacro time-ok? (h l ns) `(and (in? ,h -2147483648 2147483647) (in? ,l 0 4294967295) (in? ,ns 0 999999999)))
+  ;; Validates the dynamic type code and payload of an MExt.
+  (defmacro ext-ok? (code s) `(and (in? ,code -128 127) (not (fx= ,code -1)) (stringp ,s)))
+  ;; Validates the dynamic fields of an MTape (its root word is checked by mp-tape-root-kind).
+  (defmacro tape-ok? (src tv tlen sz items dep flags)
+    `(and (stringp ,src) (i64-vecp ,tv) (fixnump ,tlen) (fx>= ,tlen 1) (fx<= ,tlen (i64-vec-len ,tv)) (in? ,sz 1 67108865)
+          (in? ,items 1 200001) (in? ,dep 0 129) (in? ,flags 0 7)))
+  ;; Binds the MInt limbs h and l of vector v in body, or returns fail if malformed.
   (defmacro with-int-fields (v h l fail body)
-    `(let ((__ih (vec-ref ,v 1)) (__il (vec-ref ,v 2)))
-       (if (and (fixnump __ih) (fixnump __il))
-         (let (((,h i64) (narrow __ih)) ((,l i64) (narrow __il)))
-           (if (and (fx>= ,h -2147483648) (fx<= ,h 4294967295) (fx>= ,l 0) (fx<= ,l 4294967295)) ,body ,fail))
-         ,fail)))
-  ;; Evaluates body with validated MFloat width and limbs w, h, l, or returns fail if malformed.
+    `(let ((,h (vec-ref ,v 1)) (,l (vec-ref ,v 2))) (if (int-ok? ,h ,l) ,body ,fail)))
+  ;; Binds the MFloat width w and limbs h and l of vector v in body, or returns fail if malformed.
   (defmacro with-float-fields (v w h l fail body)
-    `(let ((__fw (vec-ref ,v 1)) (__fh (vec-ref ,v 2)) (__fl (vec-ref ,v 3)))
-       (if (and (fixnump __fw) (fixnump __fh) (fixnump __fl))
-         (let (((,w i64) (narrow __fw)) ((,h i64) (narrow __fh)) ((,l i64) (narrow __fl)))
-           (if (and (fx>= ,l 0) (fx<= ,l 4294967295)
-                    (or (and (fx= ,w 4) (fx= ,h 0)) (and (fx= ,w 8) (fx>= ,h 0) (fx<= ,h 4294967295))))
-             ,body ,fail))
-         ,fail)))
-  ;; Evaluates body with validated container spine and cached budgets, or returns fail if malformed.
+    `(let ((,w (vec-ref ,v 1)) (,h (vec-ref ,v 2)) (,l (vec-ref ,v 3))) (if (float-ok? ,w ,h ,l) ,body ,fail)))
+  ;; Binds the container spine and cached budgets of vector v in body, or returns fail if malformed.
   (defmacro with-cont-fields (v xs n b k d fail body)
-    `(let ((,xs (vec-ref ,v 1)) (__cn (vec-ref ,v 2)) (__cb (vec-ref ,v 3)) (__ck (vec-ref ,v 4)) (__cd (vec-ref ,v 5)))
-       (if (and (or (null ,xs) (pairp ,xs)) (fixnump __cn) (fixnump __cb) (fixnump __ck) (fixnump __cd))
-         (let (((,n i64) (narrow __cn)) ((,b i64) (narrow __cb)) ((,k i64) (narrow __ck)) ((,d i64) (narrow __cd)))
-           (if (and (fx>= ,n 0) (fx<= ,n 200000) (fx>= ,b 1) (fx<= ,b 67108865)
-                    (fx>= ,k 1) (fx<= ,k 200001) (fx>= ,d 1) (fx<= ,d 129))
-             ,body ,fail))
-         ,fail)))
-  ;; Evaluates body with validated MTime limbs h, l, ns, or returns fail if malformed.
-  (defmacro with-time-fields (v h l ns fail body)
-    `(let ((__th (vec-ref ,v 1)) (__tl (vec-ref ,v 2)) (__tn (vec-ref ,v 3)))
-       (if (and (fixnump __th) (fixnump __tl) (fixnump __tn))
-         (let (((,h i64) (narrow __th)) ((,l i64) (narrow __tl)) ((,ns i64) (narrow __tn)))
-           (if (and (fx>= ,h -2147483648) (fx<= ,h 2147483647) (fx>= ,l 0) (fx<= ,l 4294967295)
-                    (fx>= ,ns 0) (fx<= ,ns 999999999))
-             ,body ,fail))
-         ,fail)))
-  ;; Evaluates body with validated MExt code and payload string, or returns fail if malformed.
-  (defmacro with-ext-fields (v code body-s fail body)
-    `(let ((__ec (vec-ref ,v 1)) (__es (vec-ref ,v 2)))
-       (if (and (fixnump __ec) (stringp __es))
-         (let (((,code i64) (narrow __ec)) (,body-s (as-str __es)))
-           (if (and (fx>= ,code -128) (fx<= ,code 127) (not (fx= ,code -1))) ,body ,fail))
-         ,fail)))
-  ;; Evaluates body with validated MTape fields, or returns fail if malformed or forged.
-  (defmacro with-tape-fields (v src tv tlen sz items dep flags fail body)
-    `(let ((__ts (vec-ref ,v 1)) (__tv (vec-ref ,v 2)) (__tl (vec-ref ,v 3)) (__tb (vec-ref ,v 4))
-           (__tk (vec-ref ,v 5)) (__td (vec-ref ,v 6)) (__tf (vec-ref ,v 7)))
-       (if (and (stringp __ts) (i64-vecp __tv) (fixnump __tl) (fixnump __tb) (fixnump __tk) (fixnump __td) (fixnump __tf))
-         (let ((,src (as-str __ts)) ((,tv i64-vec) (narrow __tv)) ((,tlen i64) (narrow __tl))
-               ((,sz i64) (narrow __tb)) ((,items i64) (narrow __tk)) ((,dep i64) (narrow __td)) ((,flags i64) (narrow __tf)))
-           (if (and (fx>= ,tlen 1) (fx<= ,tlen (i64-vec-len ,tv)) (fx>= ,sz 1) (fx<= ,sz 67108865)
-                    (fx>= ,items 1) (fx<= ,items 200001) (fx>= ,dep 0) (fx<= ,dep 129) (fx>= ,flags 0) (fx<= ,flags 7))
-             ,body ,fail))
-         ,fail)))
-  ;; Reads the item count of an already-validated MpVal in one vec-len check (MArray/MMap have len 6, MTape has len 8).
+    `(let ((,xs (vec-ref ,v 1)) (,n (vec-ref ,v 2)) (,b (vec-ref ,v 3)) (,k (vec-ref ,v 4)) (,d (vec-ref ,v 5)))
+       (if (cont-ok? ,xs ,n ,b ,k ,d) ,body ,fail)))
+  ;; Reads the cached item count of a node that guard-emit accepted (MArray/MMap have len 6, MTape has len 8).
   (defmacro node-items (raw)
-    `(let* ((__nv (narrow ,raw)) (__nl (vec-len __nv)))
-       (cond ((fx= __nl 6) (let (((__ni i64) (narrow (vec-ref __nv 4)))) __ni))
-             ((fx= __nl 8) (let (((__ni i64) (narrow (vec-ref __nv 5)))) __ni))
-             (t 1))))
-  ;; Inline SWAR UTF-8 validator for 0..8 byte spans; delegates longer spans to valid-utf8-span?.
+    `(let ((__nv ,raw))
+       (if (or (not (vecp __nv)) (fx< (vec-len __nv) 6)) 1
+         (let ((__ni (vec-ref __nv (if (fx= (vec-len __nv) 6) 4 5)))) (if (fixnump __ni) __ni 0)))))
+  ;; Loads the n (1..7) in-bounds bytes at s[p..p+n) into one little-endian word, zero above them.
+  (defmacro load-short (s p n)
+    `(cond ((fx>= ,n 4) (fxor (bytes-u32-at ,s ,p) (fxshl (bytes-u32-at ,s (fx- (fx+ ,p ,n) 4)) (fx- (fxshl ,n 3) 32))))
+           ((fx= ,n 2) (bytes-u16-at ,s ,p)) ((fx= ,n 3) (fxor (bytes-u16-at ,s ,p) (fxshl (byte ,s (fx+ ,p 2)) 16))) (t (byte ,s ,p))))
+  ;; Validates 1..7 in-bounds bytes at s[p..p+n): an ASCII word test, then utf8-word?.
+  (defmacro short-utf8? (s p n) `(let ((__w (load-short ,s ,p ,n))) (or (fx= (fxand __w 36170086419038336) 0) (utf8-word? __w))))
+  ;; Inline UTF-8 validator for 0..7 byte spans and 8 ASCII bytes; delegates other spans to valid-utf8-span?.
   (defmacro span-utf8? (s p n)
     `(let ((__us ,s) (__up ,p) (__un ,n))
-       (cond
-         ((fx= __un 0) t)
-         ((fx<= __un 8)
-          (or (cond
-                ((fx>= __un 4) (fx= (fxand (fxor (bytes-u32-at __us __up) (bytes-u32-at __us (fx- (fx+ __up __un) 4))) 2155905152) 0))
-                ((fx= __un 2) (fx= (fxand (bytes-u16-at __us __up) 32896) 0))
-                ((fx= __un 3) (fx= (fxand (fxor (bytes-u16-at __us __up) (byte __us (fx+ __up 2))) 32896) 0))
-                (t (fx< (byte __us __up) 128)))
-              (fx= (scan/scan-utf8 __us __up (fx+ __up __un)) (fx+ __up __un))))
-         (t (valid-utf8-span? __us __up __un)))))
+       (cond ((fx= __un 0) t) ((fx< __un 8) (short-utf8? __us __up __un))
+             ((and (fx= __un 8) (fx= (fxand (fxor (bytes-u32-at __us __up) (bytes-u32-at __us (fx+ __up 4))) 2155905152) 0)) t)
+             (t (valid-utf8-span? __us __up __un)))))
   ;; Pushes a validated 1..8 byte fixstr inline using word stores; caller checked n in [1..8] and UTF-8/budget.
   (defmacro push-fixstr8 (sb s n)
     `(let ((__ps ,s) (__pn ,n))
@@ -136,9 +114,9 @@
          (2 (strbuf-push-u16! (strbuf-push-byte! ,sb 162) (bytes-u16-at __ps 0)))
          (3 (strbuf-push-u32! ,sb (fxor 163 (fxor (fxshl (bytes-u16-at __ps 0) 8) (fxshl (byte __ps 2) 24)))))
          (4 (strbuf-push-u32! (strbuf-push-byte! ,sb 164) (bytes-u32-at __ps 0)))
-         (5 (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! ,sb 165) (bytes-u32-at __ps 0)) (byte __ps 4)))
-         (6 (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-byte! ,sb 166) (bytes-u32-at __ps 0)) (bytes-u16-at __ps 4)))
-         (7 (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-byte! ,sb 167) (bytes-u32-at __ps 0)) (bytes-u16-at __ps 4)) (byte __ps 6)))
+         (5 (strbuf-push-u32! (strbuf-push-u16! ,sb (fxor 165 (fxshl (byte __ps 0) 8))) (bytes-u32-at __ps 1)))
+         (6 (strbuf-push-u56! ,sb (fxor 166 (fxor (fxshl (bytes-u32-at __ps 0) 8) (fxshl (bytes-u16-at __ps 4) 40)))))
+         (7 (strbuf-push-u56! (strbuf-push-byte! ,sb 167) (bytes-u56-at __ps 0)))
          (else (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-byte! ,sb 168) (bytes-u32-at __ps 0)) (bytes-u32-at __ps 4))))))
 
   ;; Minimal encoded size of an integer from its limbs in one dispatch (tag selection and width folded together).
@@ -156,6 +134,9 @@
   (def- mpopts-unique-keys ((o MpOpts)) -> bool (fx= (mpopts-unique-flag o) 1))
   ;; Reads canonical encoding policy from the opaque options record.
   (def- mpopts-canonical ((o MpOpts)) -> bool (fx= (mpopts-canonical-flag o) 1))
+  ;; Packs the encoder policies as canonical << 2 | unique << 1 | utf8; canonical order implies unique keys.
+  (def- mpopts-flags ((o MpOpts)) -> i64
+    (fxor (if (mpopts-utf8 o) 1 0) (if (mpopts-canonical o) 4 (if (mpopts-unique-keys o) 2 0))))
   ;; Inclusive float comparison remains false for NaN.
   (def- f64<= ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
   ;; Reverses the inclusive float comparison without negating a NaN result.
@@ -277,17 +258,20 @@
   ;; Classifies a dynamic value in one arity-indexed dispatch, returning 'invalid for forged vectors.
   (def- (kind-of a) ((raw a)) -> sym
     (if (not (vecp raw)) 'invalid
-      (let (((v (vec a)) (narrow raw)))
-        (case (vec-len v)
-          (2 (cond ((mstr-p raw) (if (stringp (vec-ref v 1)) 'str 'invalid))
-                   ((mbool-p raw) (let ((b (vec-ref v 1))) (cond ((null b) 'false) ((eq b t) 'true) (t 'invalid))))
-                   ((mbin-p raw) (if (stringp (vec-ref v 1)) 'bin 'invalid)) (t 'invalid)))
-          (3 (cond ((mint-p raw) (with-int-fields v _h _l 'invalid 'int)) ((mext-p raw) (with-ext-fields v _c _s 'invalid 'ext)) (t 'invalid)))
-          (4 (cond ((mfloat-p raw) (with-float-fields v _w _h _l 'invalid 'float)) ((mtime-p raw) (with-time-fields v _h _l _ns 'invalid 'timestamp)) (t 'invalid)))
-          (6 (cond ((mmap-p raw) (with-cont-fields v _es _n _b _k _d 'invalid 'map)) ((marray-p raw) (with-cont-fields v _xs _n _b _k _d 'invalid 'array)) (t 'invalid)))
-          (8 (if (mtape-p raw) (with-tape-fields v src tv tlen sz kc dc _f 'invalid (mp-tape-root-kind src tv tlen sz kc dc)) 'invalid))
-          (1 (if (mnil-p raw) 'null 'invalid))
-          (else 'invalid)))))
+      (case (vec-len raw)
+        (2 (match raw
+             ((MStr s) (if (stringp s) 'str 'invalid)) ((MBin s) (if (stringp s) 'bin 'invalid))
+             ((MBool b) (cond ((null b) 'false) ((eq b t) 'true) (t 'invalid))) (_ 'invalid)))
+        (3 (match raw ((MInt h l) (if (int-ok? h l) 'int 'invalid)) ((MExt c s) (if (ext-ok? c s) 'ext 'invalid)) (_ 'invalid)))
+        (4 (match raw
+             ((MFloat w h l) (if (float-ok? w h l) 'float 'invalid)) ((MTime h l ns) (if (time-ok? h l ns) 'timestamp 'invalid)) (_ 'invalid)))
+        (6 (match raw
+             ((MMap es n b k d) (if (cont-ok? es n b k d) 'map 'invalid)) ((MArray xs n b k d) (if (cont-ok? xs n b k d) 'array 'invalid))
+             (_ 'invalid)))
+        (8 (match raw
+             ((MTape src tv tlen sz kc dc f) (if (tape-ok? src tv tlen sz kc dc f) (mp-tape-root-kind src tv tlen sz kc dc) 'invalid)) (_ 'invalid)))
+        (1 (match raw ((MNil) 'null) (_ 'invalid)))
+        (else 'invalid))))
   ;; Identifies a value's MessagePack data model variant without exposing constructors; O(1) on MTape.
   (def mp-kind ((v MpVal)) -> sym (kind-of v))
   ;; Reads the serialized size and expanded complexity without walking a shared subtree.
@@ -307,24 +291,30 @@
   ;; Validates immediate fields and extracts (size items depth) in one arity-indexed dispatch, or (-1 0 0) if malformed.
   (def- (shape-stats a) ((raw a)) -> (values i64 i64 i64)
     (if (not (vecp raw)) (values -1 0 0)
-      (let (((v (vec a)) (narrow raw)))
-        (case (vec-len v)
-          (2 (cond ((mstr-p raw) (if (stringp (vec-ref v 1)) (let ((n (string-length (as-str (vec-ref v 1))))) (values (fx+ n (len-head n 32 t)) 1 0)) (values -1 0 0)))
-                   ((mbool-p raw) (if (or (null (vec-ref v 1)) (eq (vec-ref v 1) t)) (values 1 1 0) (values -1 0 0)))
-                   ((mbin-p raw) (if (stringp (vec-ref v 1)) (let ((n (string-length (as-str (vec-ref v 1))))) (values (fx+ n (len-head n 0 t)) 1 0)) (values -1 0 0)))
-                   (t (values -1 0 0))))
-          (3 (cond ((mint-p raw) (with-int-fields v h l (values -1 0 0) (values (int-size h l) 1 0)))
-                   ((mext-p raw) (with-ext-fields v _c s (values -1 0 0) (let ((n (string-length s))) (values (fx+ n (mc/msgpack-ext-hdr-size n)) 1 0))))
-                   (t (values -1 0 0))))
-          (4 (cond ((mfloat-p raw) (with-float-fields v w _h _l (values -1 0 0) (values (fx+ w 1) 1 0)))
-                   ((mtime-p raw) (with-time-fields v h _l ns (values -1 0 0) (let ((w (time-width h ns))) (values (fx+ w (if (fx= w 12) 3 2)) 1 0))))
-                   (t (values -1 0 0))))
-          (6 (if (or (mmap-p raw) (marray-p raw)) (with-cont-fields v _xs _n b k d (values -1 0 0) (values b k d)) (values -1 0 0)))
-          (8 (if (mtape-p raw) (with-tape-fields v src tv tlen b k d _f (values -1 0 0)
-                                 (if (eq (mp-tape-root-kind src tv tlen b k d) 'invalid) (values -1 0 0) (values b k d)))
-               (values -1 0 0)))
-          (1 (if (mnil-p raw) (values 1 1 0) (values -1 0 0)))
-          (else (values -1 0 0))))))
+      (case (vec-len raw)
+        (2 (match raw
+             ((MStr s) (if (stringp s) (let ((n (string-length s))) (values (fx+ n (len-head n 32 t)) 1 0)) (values -1 0 0)))
+             ((MBin s) (if (stringp s) (let ((n (string-length s))) (values (fx+ n (len-head n 0 t)) 1 0)) (values -1 0 0)))
+             ((MBool b) (if (or (null b) (eq b t)) (values 1 1 0) (values -1 0 0)))
+             (_ (values -1 0 0))))
+        (3 (match raw
+             ((MInt h l) (if (int-ok? h l) (values (int-size h l) 1 0) (values -1 0 0)))
+             ((MExt c s) (if (ext-ok? c s) (let ((n (string-length s))) (values (fx+ n (mc/msgpack-ext-hdr-size n)) 1 0)) (values -1 0 0)))
+             (_ (values -1 0 0))))
+        (4 (match raw
+             ((MFloat w h l) (if (float-ok? w h l) (values (fx+ w 1) 1 0) (values -1 0 0)))
+             ((MTime h l ns) (if (time-ok? h l ns) (let ((w (time-width h ns))) (values (fx+ w (if (fx= w 12) 3 2)) 1 0)) (values -1 0 0)))
+             (_ (values -1 0 0))))
+        (6 (match raw
+             ((MMap es n b k d) (if (cont-ok? es n b k d) (values b k d) (values -1 0 0)))
+             ((MArray xs n b k d) (if (cont-ok? xs n b k d) (values b k d) (values -1 0 0)))
+             (_ (values -1 0 0))))
+        (8 (match raw
+             ((MTape src tv tlen b k d f)
+              (if (and (tape-ok? src tv tlen b k d f) (not (eq (mp-tape-root-kind src tv tlen b k d) 'invalid))) (values b k d) (values -1 0 0)))
+             (_ (values -1 0 0))))
+        (1 (match raw ((MNil) (values 1 1 0)) (_ (values -1 0 0))))
+        (else (values -1 0 0)))))
   ;; Validates only the immediate spine; children already carry expanded size and depth.
   (def- (array-check a b) ((orig a) (xs b) (n i64) (b i64) (k i64) (d i64)) -> (res/Result MpVal str)
     (cond
@@ -594,7 +584,7 @@
                      ((MNil) (strbuf-push-byte! sb 192))
                      ((MBool b) (strbuf-push-byte! sb (if b 195 194)))
                      ((MInt h l) (emit-int-bounded h l 0 67108864 sb))
-                     ((MFloat w0 h l) (if (fx= w0 4) (put32 (strbuf-push-byte! sb 202) l) (put32 (put32 (strbuf-push-byte! sb 203) h) l)))
+                     ((MFloat w h l) (emit-float w h l sb))
                      ((MStr s) (emit-str-checked s (not (fx= (fxand flags 1) 0)) 0 67108864 sb))
                      ((MBin s) (strbuf-push-str! (emit-len (string-length s) 0 0 196 197 198 sb) s))
                      ((MExt code s) (emit-ext code s sb))
@@ -658,83 +648,45 @@
     (cond
       ((fx= rem 0) (if (and (null raw) (fx= krem 0) (fx= l0 cend)) sb (strbuf-clear! sb)))
       ((not (pairp raw)) (strbuf-clear! sb))
-      (t (let* (((xs (pair a a)) (narrow raw)) (item (car xs)))
-           (ge-emit-val item df l0 cend krem sb sb1 l1 k1 (ge-arr (cdr xs) (fx- rem 1) df l1 cend k1 sb1))))))
+      (t (let ((item (car raw)))
+           (ge-emit-val item df l0 cend krem sb sb1 l1 k1 (ge-arr (cdr raw) (fx- rem 1) df l1 cend k1 sb1))))))
+  ;; Text of a well-shaped MStr key, else nil.
+  (def- (key-str a) ((k a)) -> (? str)
+    (if (not (mstr-p k)) nil (let ((s (vec-ref (narrow k) 1))) (if (stringp s) s nil))))
+  ;; Emits a map key: directly when s, its key-str, is text, else through the generic emitter.
+  (defmacro ge-key (key s df l0 cend sb)
+    `(let ((__gs ,s))
+       (if (null __gs) (guard-emit ,key ,df ,l0 ,cend ,sb) (emit-str-checked __gs (not (fx= (fxand ,df 1) 0)) ,l0 ,cend ,sb))))
   ;; Single-pass guarded 1-entry map emitter with minimal live roots across guard-emit for Wasm32 depth-128 parity.
   (def- (ge-pair1 a) ((raw a) (df i64) (l0 i64) (cend i64) (krem i64) (sb !strbuf)) -> !strbuf
-    (if (not (pairp raw))
-      (strbuf-clear! sb)
-      (let* (((xs (pair a a)) (narrow raw))
-             (item (car xs)))
-        (if (or (not (null (cdr xs))) (not (pairp item)))
-          (strbuf-clear! sb)
-          (let* (((ep (pair a a)) (narrow item))
-                 (key (car ep))
-                 (val (cdr ep))
-                 (vk (if (vecp val) (node-items val) -1)))
-            (cond
-              ((fx< vk 0) (strbuf-clear! sb))
-              ((mstr-p key)
-               (let ((s0 (vec-ref (narrow key) 1)))
-                 (if (or (not (stringp s0)) (not (fx= (fx- krem 1) vk))) (strbuf-clear! sb)
-                   (let* ((s (as-str s0)) (sn (string-length s)) (utf8 (not (fx= (fxand df 1) 0))))
-                     (if (and (fx> sn 0) (fx<= sn 8) (fx<= (fx+ (fx+ l0 1) sn) cend) (or (not utf8) (span-utf8? s 0 sn)))
-                       (let (((sb2 !strbuf) (guard-emit val df (fx+ (fx+ l0 1) sn) cend (push-fixstr8 sb s sn))))
-                         (if (fx= (strbuf-len sb2) cend) sb2 (strbuf-clear! sb2)))
-                       (let* (((sb1 !strbuf) (emit-str-checked s utf8 l0 cend sb)) (l1 (strbuf-len sb1)))
-                         (if (fx= l1 0) sb1
-                           (let (((sb2 !strbuf) (guard-emit val df l1 cend sb1)))
-                             (if (fx= (strbuf-len sb2) cend) sb2 (strbuf-clear! sb2))))))))))
-              (t
-               (let* (((sb1 !strbuf) (guard-emit key df l0 cend sb))
-                      (l1 (strbuf-len sb1)))
-                 (cond
-                   ((fx= l1 0) sb1)
-                   ((not (fx= (fx- krem (node-items key)) vk))
-                    (strbuf-clear! sb1))
-                   (t
-                    (let (((sb2 !strbuf) (guard-emit val df l1 cend sb1)))
-                      (if (fx= (strbuf-len sb2) cend) sb2 (strbuf-clear! sb2)))))))))))))
-  ;; Emits the value after a validated map key, then continues ge-pairs with the remaining budgets.
-  (defmacro ge-pairs-val (sb1 val k2 m1)
-    `(let* (((__sb1 !strbuf) ,sb1) (__l1 (strbuf-len __sb1)))
-       (if (fx= __l1 0) __sb1
-         (let* (((__sb2 !strbuf) (guard-emit ,val df __l1 cend __sb1)) (__l2 (strbuf-len __sb2)))
-           (if (fx= __l2 0) __sb2 (ge-pairs orig tail (fx- rem 1) n df __l2 cend ,k2 ,m1 __sb2))))))
+    (if (or (not (pairp raw)) (not (null (cdr raw)))) (strbuf-clear! sb)
+      (let ((ep (car raw)))
+        (if (or (not (pairp ep)) (not (fx= krem (fx+ (node-items (car ep)) (node-items (cdr ep)))))) (strbuf-clear! sb)
+          (let* ((val (cdr ep)) ((sb1 !strbuf) (ge-key (car ep) (key-str (car ep)) df l0 cend sb)) (l1 (strbuf-len sb1)))
+            (if (fx= l1 0) sb1
+              (let (((sb2 !strbuf) (guard-emit val df l1 cend sb1))) (if (fx= (strbuf-len sb2) cend) sb2 (strbuf-clear! sb2)))))))))
   ;; Single-pass guarded map emitter in insertion order (direct self-tail-recursive for O(1) Wasm32 stack). It
   ;; extracts each key once, so the bloom check, item budget, and key emission all share the same slot reads.
-  (def- (ge-pairs a) ((orig a) (raw a) (rem i64) (n i64) (df i64) (l0 i64) (cend i64) (krem i64) (mask i64) (sb !strbuf)) -> !strbuf
+  (def- (ge-pairs a b) ((orig a) (raw b) (rem i64) (n i64) (df i64) (l0 i64) (cend i64) (krem i64) (mask i64) (sb !strbuf)) -> !strbuf
     (cond
       ((fx= rem 0)
        (if (and (null raw) (fx= krem 0) (fx= l0 cend) (or (fx= (fxand df 2) 0) (fx>= mask 0) (unique? (narrow orig) n)))
          sb (strbuf-clear! sb)))
       ((not (pairp raw)) (strbuf-clear! sb))
       (t
-       (let* (((xs (pair a a)) (narrow raw))
-              (item (car xs))
-              (tail (cdr xs)))
-         (if (not (pairp item))
-           (strbuf-clear! sb)
-           (let* (((ep (pair a a)) (narrow item))
-                  (key (car ep))
-                  (val (cdr ep))
-                  (vk (if (vecp val) (node-items val) -1)))
-             (cond
-               ((fx< vk 0) (strbuf-clear! sb))
-               ((mstr-p key)
-                (let ((s0 (vec-ref (narrow key) 1)))
-                  (if (or (not (stringp s0)) (fx< (fx- (fx- krem 1) vk) 0))
-                    (strbuf-clear! sb)
-                    (let* ((s (as-str s0)) (sn (string-length s)) (utf8 (not (fx= (fxand df 1) 0)))
-                           (m1 (if (fx= (fxand df 2) 0) 0 (mark-bit mask (str-bit-at s 0 sn))))
-                           ((sb1 !strbuf) (if (and (fx> sn 0) (fx<= sn 8) (fx<= (fx+ (fx+ l0 1) sn) cend) (or (not utf8) (span-utf8? s 0 sn)))
-                                            (push-fixstr8 sb s sn)
-                                            (emit-str-checked s utf8 l0 cend sb))))
-                      (ge-pairs-val sb1 val (fx- (fx- krem 1) vk) m1)))))
-               ((vecp key)
-                (let ((k2 (fx- (fx- krem (node-items key)) vk)))
-                  (if (fx< k2 0) (strbuf-clear! sb) (ge-pairs-val (guard-emit key df l0 cend sb) val k2 -1))))
-               (t (strbuf-clear! sb)))))))))
+       (let ((ep (car raw)))
+         (if (not (pairp ep)) (strbuf-clear! sb)
+           (let* ((key (car ep)) (val (cdr ep)) (s (key-str key)) (k1 (fx- (fx- krem (if (null s) (node-items key) 1)) (node-items val))))
+             (if (fx< k1 0) (strbuf-clear! sb)
+               (let* ((m1 (cond ((or (null s) (fx< mask 0)) -1) ((fx= (fxand df 2) 0) 0) (t (mark-bit mask (str-bit-at s 0 (string-length s))))))
+                      (sn (if (null s) 0 (string-length s)))
+                      ((sb1 !strbuf)
+                       (if (and (not (null s)) (fx> sn 0) (fx<= sn 8) (fx< (fx+ l0 sn) cend) (or (fx= (fxand df 1) 0) (span-utf8? s 0 sn)))
+                         (push-fixstr8 sb s sn) (ge-key key s df l0 cend sb)))
+                      (l1 (strbuf-len sb1)))
+                 (if (fx= l1 0) sb1
+                   (let* (((sb2 !strbuf) (guard-emit val df l1 cend sb1)) (l2 (strbuf-len sb2)))
+                     (if (fx= l2 0) sb2 (ge-pairs orig (cdr raw) (fx- rem 1) n df l2 cend k1 m1 sb2))))))))))))
   ;; Inserts an MStr entry into an all-MStr sorted prefix v[0..j] with direct slot read (no ADT match per compare).
   (def- insert-str-only ((v (!vec (pair MpVal MpVal))) (j i64) (s str) (ls i64) (b0 i64) (e (pair MpVal MpVal)))
     -> (!vec (pair MpVal MpVal))
@@ -815,74 +767,73 @@
                      (let (((sorted (!vec (pair MpVal MpVal))) (fill-sorted-map (cdr xs) 1 n (vec-make n (narrow p0)))))
                        (if (fx= (vec-len sorted) 0) (strbuf-clear! sb) (emit-sorted-vec sorted 0 n df l0 cend krem sb))))))))))))
   ;; Emits a validated MTape directly inside guard-emit without expanding guard-emit's stack frame on deep trees.
-  (def- (guard-emit-tape a) ((v (vec a)) (df i64) (l0 i64) (bend i64) (sb !strbuf)) -> !strbuf
-    (with-tape-fields v src tv tlen bc kc dc tf (strbuf-clear! sb)
-      (let ((cend (fx+ l0 bc)) (f (fxand df 7)) (dcap (fxshr df 3)))
-        (if (or (eq (mp-tape-root-kind src tv tlen bc kc dc) 'invalid) (fx< dcap dc) (fx> cend bend)
-                (fx> kc 200000) (fx> bc 4194304) (not (fx= (fxand f tf) f)))
-          (strbuf-clear! sb)
-          (mp-tape-emit-top src tv tlen l0 cend f dcap kc sb)))))
+  (def- guard-emit-tape ((src str) (tv i64-vec) (tlen i64) (bc i64) (kc i64) (dc i64) (tf i64) (df i64) (l0 i64) (bend i64) (sb !strbuf)) -> !strbuf
+    (let ((cend (fx+ l0 bc)) (f (fxand df 7)) (dcap (fxshr df 3)))
+      (if (or (eq (mp-tape-root-kind src tv tlen bc kc dc) 'invalid) (fx< dcap dc) (fx> cend bend)
+              (fx> kc 200000) (fx> bc 4194304) (not (fx= (fxand f tf) f)))
+        (strbuf-clear! sb)
+        (mp-tape-emit-top src tv tlen l0 cend f dcap kc sb))))
+  ;; Emits a float's tag and wire bits.
+  (def- emit-float ((w i64) (h i64) (l i64) (sb !strbuf)) -> !strbuf
+    (if (fx= w 4) (put32 (strbuf-push-byte! sb 202) l) (put32 (put32 (strbuf-push-byte! sb 203) h) l)))
+  ;; Emits binary data within the byte limit bend.
+  (def- emit-bin ((s str) (l0 i64) (bend i64) (sb !strbuf)) -> !strbuf
+    (let ((n (string-length s)))
+      (if (fx> (fx+ l0 (fx+ n (len-head n 0 t))) bend) (strbuf-clear! sb)
+        (strbuf-push-str! (if (fx< n 256) (strbuf-push-u16! sb (fxor 196 (fxshl n 8))) (emit-len n 0 0 196 197 198 sb)) s))))
+  ;; Whether a container's dynamic fields are valid and its cached bytes bc, items kc and nesting fit what is left. Each
+  ;; test bounds the operands of the next one, and bend is at most 4 MiB, so no sum can overflow.
+  (defmacro cont-fits? (xs n slots bc kc dc df l0 bend)
+    `(and (or (null ,xs) (pairp ,xs)) (in? ,n 0 200000) (fixnump ,bc) (fixnump ,kc) (in? ,dc 1 129) (fx>= ,df 8)
+          (fx<= ,kc 200000) (fx< ,slots ,kc) (fx<= ,bc (fx- ,bend ,l0)) (fx<= (fx+ ,slots (cont-head ,n)) ,bc)))
+  ;; Emits a 6-slot container node inside guard-emit after checking its cached budgets against the ones left.
+  (def- (guard-emit-node a) ((raw (vec a)) (df i64) (l0 i64) (bend i64) (sb !strbuf)) -> !strbuf
+    (match raw
+      ((MMap es n bc kc dc)
+       (if (and (cont-fits? es n (fx+ n n) bc kc dc df l0 bend) (or (fx= (fxand df 4) 0) (fx<= dc 48)))
+         (let (((sb1 !strbuf) (if (fx< n 16) (strbuf-push-byte! sb (fx+ 128 n)) (emit-len n 16 128 0 222 223 sb)))
+               (l1 (fx+ l0 (cont-head n))) (cend (fx+ l0 bc)) (df1 (fx- df 8)))
+           (cond ((fx= n 1) (ge-pair1 es df1 l1 cend (fx- kc 1) sb1))
+                 ((not (fx= (fxand df 4) 0)) (ge-canon-map es n df1 l1 cend (fx- kc 1) sb1))
+                 (t (ge-pairs es es n n df1 l1 cend (fx- kc 1) 0 sb1))))
+         (strbuf-clear! sb)))
+      ((MArray xs n bc kc dc)
+       (if (cont-fits? xs n n bc kc dc df l0 bend)
+         (ge-arr xs n (fx- df 8) (fx+ l0 (cont-head n)) (fx+ l0 bc) (fx- kc 1)
+                 (if (fx< n 16) (strbuf-push-byte! sb (fx+ 144 n)) (emit-len n 16 144 0 220 221 sb)))
+         (strbuf-clear! sb)))
+      (_ (strbuf-clear! sb))))
   ;; Single-pass fused validator and emitter using arity-indexed dispatch and packed df = (depth << 3 | flags).
   (def- (guard-emit a) ((raw a) (df i64) (l0 i64) (bend i64) (sb !strbuf)) -> !strbuf
     (if (not (vecp raw)) (strbuf-clear! sb)
-      (let (((v (vec a)) (narrow raw)))
-        (case (vec-len v)
-          (2 (cond
-               ((mstr-p raw) (let ((s0 (vec-ref v 1))) (if (stringp s0) (emit-str-checked (as-str s0) (not (fx= (fxand df 1) 0)) l0 bend sb) (strbuf-clear! sb))))
-               ((mbool-p raw) (let ((b0 (vec-ref v 1))) (if (or (not (or (null b0) (eq b0 t))) (fx>= l0 bend)) (strbuf-clear! sb) (strbuf-push-byte! sb (if (null b0) 194 195)))))
-               ((mbin-p raw) (let ((s0 (vec-ref v 1)))
-                               (if (not (stringp s0)) (strbuf-clear! sb)
-                                 (let* ((s (as-str s0)) (n (string-length s)) (cost (fx+ n (len-head n 0 t))))
-                                   (if (fx> (fx+ l0 cost) bend) (strbuf-clear! sb)
-                                     (strbuf-push-str! (if (fx< n 256) (strbuf-push-u16! sb (fxor 196 (fxshl n 8))) (emit-len n 0 0 196 197 198 sb)) s))))))
-               (t (strbuf-clear! sb))))
-          (3 (cond
-               ((mint-p raw)
-                (with-int-fields v h l (strbuf-clear! sb)
-                  (if (and (fx= h 0) (fx< l 65536))
-                    (cond ((fx< l 128) (if (fx>= l0 bend) (strbuf-clear! sb) (strbuf-push-byte! sb l)))
-                          ((fx< l 256) (if (fx> (fx+ l0 2) bend) (strbuf-clear! sb) (strbuf-push-u16! sb (fxor 204 (fxshl l 8)))))
-                          (t (if (fx> (fx+ l0 3) bend) (strbuf-clear! sb) (put16 (strbuf-push-byte! sb 205) l))))
-                    (emit-int-bounded h l l0 bend sb))))
-               ((mext-p raw)
-                (with-ext-fields v code s (strbuf-clear! sb)
-                  (let* ((n (string-length s)) (cost (fx+ n (mc/msgpack-ext-hdr-size n))))
-                    (if (fx> (fx+ l0 cost) bend) (strbuf-clear! sb) (emit-ext code s sb)))))
-               (t (strbuf-clear! sb))))
-          (6 (cond
-               ((mmap-p raw)
-                (with-cont-fields v es n bc kc dc (strbuf-clear! sb)
-                  (let ((head (if (fx< n 16) 1 (len-head n 16 nil))) (slots (fx+ n n)) (cend (fx+ l0 bc)))
-                    (if (or (fx< df 8) (fx> cend bend) (fx> kc 200000) (fx> bc 4194304) (fx> slots (fx- kc 1)) (fx> (fx+ slots head) bc)
-                            (and (not (fx= (fxand df 4) 0)) (fx> dc 48)))
-                      (strbuf-clear! sb)
-                      (let (((sb1 !strbuf) (if (fx< n 16) (strbuf-push-byte! sb (fx+ 128 n)) (emit-len n 16 128 0 222 223 sb)))
-                            (l1 (fx+ l0 head)) (df1 (fx- df 8)))
-                        (cond ((fx= n 1) (ge-pair1 es df1 l1 cend (fx- kc 1) sb1))
-                              ((not (fx= (fxand df 4) 0)) (ge-canon-map es n df1 l1 cend (fx- kc 1) sb1))
-                              (t (ge-pairs es es n n df1 l1 cend (fx- kc 1) 0 sb1))))))))
-               ((marray-p raw)
-                (with-cont-fields v xs n bc kc _dc (strbuf-clear! sb)
-                  (let ((head (if (fx< n 16) 1 (len-head n 16 nil))) (cend (fx+ l0 bc)))
-                    (if (or (fx< df 8) (fx> cend bend) (fx> kc 200000) (fx> bc 4194304) (fx> n (fx- kc 1)) (fx> (fx+ n head) bc))
-                      (strbuf-clear! sb)
-                      (ge-arr xs n (fx- df 8) (fx+ l0 head) cend (fx- kc 1)
-                              (if (fx< n 16) (strbuf-push-byte! sb (fx+ 144 n)) (emit-len n 16 144 0 220 221 sb)))))))
-               (t (strbuf-clear! sb))))
-          (4 (cond
-               ((mfloat-p raw)
-                (with-float-fields v w h l (strbuf-clear! sb)
-                  (if (fx> (fx+ l0 (fx+ w 1)) bend) (strbuf-clear! sb)
-                    (if (fx= w 4) (put32 (strbuf-push-byte! sb 202) l) (put32 (put32 (strbuf-push-byte! sb 203) h) l)))))
-               ((mtime-p raw)
-                (with-time-fields v h l ns (strbuf-clear! sb)
-                  (cond ((and (fx= h 0) (fx= ns 0)) (if (fx> (fx+ l0 6) bend) (strbuf-clear! sb) (put32 (put16 sb 55039) l)))
-                        ((and (fx>= h 0) (fx< h 4)) (if (fx> (fx+ l0 10) bend) (strbuf-clear! sb) (put32 (put32 (put16 sb 55295) (fxor (fxshl ns 2) h)) l)))
-                        (t (if (fx> (fx+ l0 15) bend) (strbuf-clear! sb) (put32 (put32 (put32 (strbuf-push-byte! (put16 sb 50956) 255) ns) h) l))))))
-               (t (strbuf-clear! sb))))
-          (8 (if (mtape-p raw) (guard-emit-tape v df l0 bend sb) (strbuf-clear! sb)))
-          (1 (if (and (mnil-p raw) (fx< l0 bend)) (strbuf-push-byte! sb 192) (strbuf-clear! sb)))
-          (else (strbuf-clear! sb))))))
+      (case (vec-len raw)
+        (2 (match raw
+             ((MStr s) (if (stringp s) (emit-str-checked s (not (fx= (fxand df 1) 0)) l0 bend sb) (strbuf-clear! sb)))
+             ((MBin s) (if (stringp s) (emit-bin s l0 bend sb) (strbuf-clear! sb)))
+             ((MBool b) (if (or (not (or (null b) (eq b t))) (fx>= l0 bend)) (strbuf-clear! sb) (strbuf-push-byte! sb (if (null b) 194 195))))
+             (_ (strbuf-clear! sb))))
+        (3 (match raw
+             ((MInt h l)
+              (cond ((or (not (int-ok? h l)) (fx>= l0 bend)) (strbuf-clear! sb)) ((and (fx= h 0) (fx< l 128)) (strbuf-push-byte! sb l))
+                    (t (emit-int-bounded h l l0 bend sb))))
+             ((MExt code s)
+              (if (and (ext-ok? code s) (let ((n (string-length s))) (fx<= (fx+ l0 (fx+ n (mc/msgpack-ext-hdr-size n))) bend)))
+                (emit-ext code s sb) (strbuf-clear! sb)))
+             (_ (strbuf-clear! sb))))
+        (6 (guard-emit-node raw df l0 bend sb))
+        (4 (match raw
+             ((MFloat w h l)
+              (if (and (float-ok? w h l) (fx<= (fx+ l0 (fx+ w 1)) bend)) (emit-float w h l sb) (strbuf-clear! sb)))
+             ((MTime h l ns)
+              (if (or (not (time-ok? h l ns)) (fx> (fx+ l0 (let ((w (time-width h ns))) (fx+ w (if (fx= w 12) 3 2)))) bend))
+                (strbuf-clear! sb) (emit-time h l ns sb)))
+             (_ (strbuf-clear! sb))))
+        (8 (match raw
+             ((MTape src tv tlen bc kc dc tf)
+              (if (tape-ok? src tv tlen bc kc dc tf) (guard-emit-tape src tv tlen bc kc dc tf df l0 bend sb) (strbuf-clear! sb)))
+             (_ (strbuf-clear! sb))))
+        (1 (match raw ((MNil) (if (fx< l0 bend) (strbuf-push-byte! sb 192) (strbuf-clear! sb))) (_ (strbuf-clear! sb))))
+        (else (strbuf-clear! sb)))))
   ;; Emits guarded output without catch-return, keeping extra snapshot allocation bounded at 4 MiB.
   (def- encode-checked ((v MpVal) (o MpOpts) (size i64)) -> (res/Result str str)
     (let ((flags (fxor (if (mpopts-utf8 o) 1 0) (if (and (mpopts-unique-keys o) (not (mpopts-canonical o))) 2 0))))
@@ -940,49 +891,72 @@
               ((not (mpopts-canonical o)) (encode-checked value o (fx- cap remaining)))
               (t (bind ((ok bool) (v MpVal)) (canon value)
                    (if ok (encode-checked v o (fx- cap remaining)) (res/Err "msgpack: duplicate canonical map key"))))))))
+  ;; Freezes a builder, or returns nil when its emitter cleared it to refuse the value.
+  (def- sb-done ((sb !strbuf)) -> (? str) (if (fx= (strbuf-len sb) 0) nil (strbuf-to-str sb)))
+  ;; Direct encoder for every value except a tape, over plain limits: f = canonical << 2 | unique << 1 | utf8. One-byte
+  ;; values are shared strings. The emitters validate every other record and write exactly the bytes that a container's
+  ;; cached size claims, so the slots read here only size the builder and route large or deep trees. Returns nil to
+  ;; request encode-general.
+  (def- (encode-fast a) ((raw a) (f i64) (dcap i64) (cap i64) (icap i64)) -> (? str)
+    (if (or (not (vecp raw)) (fx< icap 1) (fx< cap 1)) nil
+      (case (vec-len raw)
+        (2 (match raw
+             ((MBool b) (cond ((null b) (bytes-byte 194)) ((eq b t) (bytes-byte 195)) (t nil)))
+             ((MStr s)
+              (if (and (stringp s) (fx<= (string-length s) 4194299))
+                (sb-done (emit-str-checked s (fx= (fxand f 1) 1) 0 cap (strbuf-new (fx+ (string-length s) 5)))) nil))
+             ((MBin s)
+              (if (and (stringp s) (fx<= (string-length s) 4194299))
+                (sb-done (emit-bin s 0 cap (strbuf-new (fx+ (string-length s) 5)))) nil))
+             (_ nil)))
+        (3 (match raw
+             ((MInt h l)
+              (cond ((not (int-ok? h l)) nil) ((fx= (int-size h l) 1) (bytes-byte (fxand l 255)))
+                    (t (sb-done (emit-int-bounded h l 0 cap (strbuf-new 9))))))
+             ((MExt _ s)
+              (if (and (stringp s) (fx<= (string-length s) 4194298))
+                (sb-done (guard-emit raw f 0 cap (strbuf-new (fx+ (string-length s) 6)))) nil))
+             (_ nil)))
+        (6 (let ((b (vec-ref raw 3)) (k (vec-ref raw 4)) (d (vec-ref raw 5)))
+             (if (and (in? b 1 cap) (fx<= b 4194304) (in? k 1 icap) (in? d 1 16) (fx<= d dcap))
+               (sb-done (guard-emit-node raw (fxor (fxshl dcap 3) f) 0 b (strbuf-new b))) nil)))
+        (1 (match raw ((MNil) (bytes-byte 192)) (_ nil)))
+        (4 (match raw
+             ((MFloat w h l) (if (and (float-ok? w h l) (fx< w cap)) (sb-done (emit-float w h l (strbuf-new 9))) nil))
+             (_ (sb-done (guard-emit raw f 0 cap (strbuf-new 15))))))
+        (else nil))))
+  ;; Encodes tapes, large or deep trees, and values that the direct path refused, reporting the exact error.
+  (def- (encode-general a) ((raw a) (o MpOpts)) -> (res/Result str str)
+    (bind ((size i64) (items i64) (dep i64)) (shape-stats raw)
+      (cond
+        ((fx< size 0) (res/Err "msgpack: expected a MessagePack value"))
+        ((fx> size (mpopts-byte-cap o)) (res/Err "msgpack: max-bytes exceeded"))
+        ((fx> items (mpopts-item-cap o)) (res/Err "msgpack: max-items exceeded"))
+        ((fx> dep (mpopts-depth-cap o)) (res/Err "msgpack: max-depth exceeded"))
+        (t
+         (let (((value MpVal) (narrow raw)))
+           (match value
+             ((MTape src tv tlen _ _ _ tf)
+              (let ((f (mpopts-flags o)))
+                (if (not (fx= (fxand f tf) f)) (encode-slow value o)
+                  (let (((out !strbuf) (mp-tape-emit-top src tv tlen 0 size f (mpopts-depth-cap o) items (strbuf-new size))))
+                    (if (fx= (strbuf-len out) size) (res/Ok (strbuf-to-str out)) (encode-slow value o))))))
+             (_ (encode-slow value o))))))))
   ;; Encodes with explicit limits; canonical ordering is optional and recursive (depth > 16 uses O(1)-stack encode-slow).
   (def (mp-encode-opts a) ((raw a) (o MpOpts)) -> (res/Result str str)
-    (cond
-      ((and (vecp raw) (mtape-p raw))
-       (let (((v (vec a)) (narrow raw)))
-         (if (not (fx= (vec-len v) 8))
-           (res/Err "msgpack: expected a MessagePack value")
-           (with-tape-fields v src tv tlen sz kc dc tf (res/Err "msgpack: expected a MessagePack value")
-             (cond
-               ((eq (mp-tape-root-kind src tv tlen sz kc dc) 'invalid) (res/Err "msgpack: expected a MessagePack value"))
-               ((fx> sz (mpopts-byte-cap o)) (res/Err "msgpack: max-bytes exceeded"))
-               ((fx> kc (mpopts-item-cap o)) (res/Err "msgpack: max-items exceeded"))
-               ((fx> dc (mpopts-depth-cap o)) (res/Err "msgpack: max-depth exceeded"))
-               (t (let* ((canon? (mpopts-canonical o))
-                         (f (fxor (if (mpopts-utf8 o) 1 0) (if canon? 4 (if (mpopts-unique-keys o) 2 0)))))
-                    (if (fx= (fxand f tf) f)
-                      (let (((out !strbuf) (mp-tape-emit-top src tv tlen 0 sz f (mpopts-depth-cap o) kc (strbuf-new sz))))
-                        (if (fx= (strbuf-len out) sz) (res/Ok (strbuf-to-str out)) (encode-slow (narrow raw) o)))
-                      (encode-slow (narrow raw) o)))))))))
-      (t
-       ;; Validate the root and extract all cached budgets in one dispatch.
-       (bind ((size i64) (items i64) (dep i64)) (shape-stats raw)
-         (cond
-           ((fx< size 0) (res/Err "msgpack: expected a MessagePack value"))
-           ((fx> size (mpopts-byte-cap o)) (res/Err "msgpack: max-bytes exceeded"))
-           ((fx> items (mpopts-item-cap o)) (res/Err "msgpack: max-items exceeded"))
-           ((fx> dep (mpopts-depth-cap o)) (res/Err "msgpack: max-depth exceeded"))
-           (t
-            (let (((value MpVal) (narrow raw)))
-              (if (and (fx<= size 4194304) (fx<= dep 16))
-                (let* ((canon? (mpopts-canonical o))
-                       (flags (fxor (if (mpopts-utf8 o) 1 0) (if canon? 4 (if (mpopts-unique-keys o) 2 0))))
-                       (df (fxor (fxshl (mpopts-depth-cap o) 3) flags))
-                       ((out !strbuf) (guard-emit value df 0 size (strbuf-new size))))
-                  (if (fx= (strbuf-len out) size) (res/Ok (strbuf-to-str out)) (encode-slow value o)))
-                (encode-slow value o)))))))))
+    (let ((s (encode-fast raw (mpopts-flags o) (mpopts-depth-cap o) (mpopts-byte-cap o) (mpopts-item-cap o))))
+      (if (null s) (encode-general raw o) (res/Ok s))))
   ;; Encodes one value using minimal sizes, preserving map order and explicit IEEE width.
-  (def (mp-encode a) ((v a)) -> (res/Result str str) (mp-encode-opts v (mp-default-opts)))
+  (def (mp-encode a) ((v a)) -> (res/Result str str)
+    (let ((s (encode-fast v 3 128 67108864 200000)))
+      (if (null s) (encode-general v (mp-default-opts)) (res/Ok s))))
 
-  ;; Decoder state shared by all recursive calls. Positions are within this input string.
-  (struct Reader (wire str) (end i64) (byte-cap i64) (utf8 bool) (unique bool))
-  ;; Snapshot flags used for each length-delimited field and map once at the input boundary.
-  (def- reader-for ((s str) (n i64) (o MpOpts)) -> Reader (make-reader s n (mpopts-byte-cap o) (mpopts-utf8 o) (mpopts-unique-keys o)))
+  ;; The recursive decoder takes the wire string and one packed fixnum: cfg = items left to read << 10 | depth budget << 2 |
+  ;; unique << 1 | utf8. A read ends at the end of s. A negative offset is an error code, and -16 - n is a claimed length
+  ;; of n bytes past the end, which wire-error turns into the byte budget or the truncation error.
+  (defmacro cfg-utf8? (cfg) `(fx= (fxand ,cfg 1) 1))
+  ;; Error text for a negative offset of a decode under the byte budget bcap.
+  (def- wire-error ((p i64) (bcap i64)) -> str (decode-error (cond ((fx> p -16) p) ((fx> (fx- -16 p) bcap) -4) (t -1))))
   ;; Uses a dummy value only on the failure path; callers inspect the offset first.
   (def- bad ((p i64)) -> (values MpVal i64 i64 i64) (values (MNil) p 0 0))
   ;; Decodes the reserved extension body after bounds checks, rejecting invalid layouts or nanoseconds.
@@ -996,156 +970,148 @@
                   (l (bytes-u32be-at s (fx+ p (fx- n 4)))) (tw (time-width h ns)))
              (values (MTime h l ns) (fx+ p n) left (fxshl (fx+ tw (if (fx= tw 12) 3 2)) 8))))))
       (t (bad -6))))
-  ;; Validates the claimed payload before copying any bytes or reading a type byte.
-  (def- read-body ((s str) (limit i64) (r Reader) (p i64) (n i64) (family i64) (left i64)) -> (values MpVal i64 i64 i64)
-    (let* ((ext (fx= family 2)) (start (if ext (fx+ p 1) p)) (end (fx+ start n)))
-      (cond
-        ((fx> end limit) (if (fx> n (reader-byte-cap r)) (bad -4) (bad -1)))
-        (ext (let ((code (signed (byte s p) 128)))
-               (if (fx= code -1) (read-time s start n left)
-                 (let ((sz (fx+ n (mc/msgpack-ext-hdr-size n))))
-                   (values (MExt code (if (fx= n 0) "" (sub s start end))) end left (fxshl sz 8))))))
-        ((fx= family 0) (values (MBin (if (fx= n 0) "" (sub s start end))) end left (fxshl (fx+ n (len-head n 0 t)) 8)))
-        ((and (reader-utf8 r) (not (span-utf8? s start n))) (bad -5))
-        (t (values (MStr (if (fx= n 0) "" (sub s start end))) end left (fxshl (fx+ n (len-head n 32 t)) 8))))))
-  ;; Reads n <= 8 array elements without reversing cons cells, packing (depth << 16 | n) into 5 register args.
-  (def- read-small-items ((r Reader) (p i64) (nd i64) (left i64) (bd i64)) -> (values (list MpVal) i64 i64 i64)
-    (if (fx= (fxand nd 65535) 0) (values nil p left bd)
-      (bind ((v MpVal) (q i64) (rem i64) (vbd i64)) (read-one (reader-wire r) (reader-end r) r p left (fxshr nd 16))
+  ;; Reads n bytes of text at p once the claimed length fits the input.
+  (def- read-str ((s str) (cfg i64) (p i64) (n i64) (left i64)) -> (values MpVal i64 i64 i64)
+    (let ((end (fx+ p n)))
+      (cond ((fx> end (string-length s)) (bad (fx- -16 n)))
+            ((and (cfg-utf8? cfg) (not (span-utf8? s p n))) (bad -5))
+            (t (values (MStr (if (fx= n 0) "" (sub s p end))) end left (fxshl (fx+ n (if (fx< n 32) 1 (len-head n 32 t))) 8))))))
+  ;; Reads n bytes of binary data at p once the claimed length fits the input.
+  (def- read-bin ((s str) (p i64) (n i64) (left i64)) -> (values MpVal i64 i64 i64)
+    (let ((end (fx+ p n)))
+      (if (fx> end (string-length s)) (bad (fx- -16 n))
+        (values (MBin (if (fx= n 0) "" (sub s p end))) end left (fxshl (fx+ n (if (fx< n 256) 2 (len-head n 0 t))) 8)))))
+  ;; Reads an extension's type byte at p and n payload bytes once the claimed length fits the input.
+  (def- read-ext ((s str) (p i64) (n i64) (left i64)) -> (values MpVal i64 i64 i64)
+    (let* ((start (fx+ p 1)) (end (fx+ start n)))
+      (if (fx> end (string-length s)) (bad (fx- -16 n))
+        (let ((code (signed (byte s p) 128)))
+          (if (fx= code -1) (read-time s start n left)
+            (values (MExt code (if (fx= n 0) "" (sub s start end))) end left (fxshl (fx+ n (mc/msgpack-ext-hdr-size n)) 8)))))))
+  ;; Reads the cfg >> 10 remaining elements of a short array without reversing cons cells.
+  (def- read-small-items ((s str) (cfg i64) (p i64) (left i64) (bd i64)) -> (values (list MpVal) i64 i64 i64)
+    (if (fx< cfg 1024) (values nil p left bd)
+      (bind ((v MpVal) (q i64) (rem i64) (vbd i64)) (read-one s cfg p left)
         (if (fx< q 0) (values nil q rem 0)
-          (bind ((xs (list MpVal)) (p2 i64) (rem2 i64) (bd2 i64)) (read-small-items r q (fx- nd 1) rem (merge-bd bd vbd))
+          (bind ((xs (list MpVal)) (p2 i64) (rem2 i64) (bd2 i64)) (read-small-items s (fx- cfg 1024) q rem (merge-bd bd vbd))
             (values (if (fx< p2 0) nil (cons v xs)) p2 rem2 bd2))))))
-  ;; Reads n > 8 array elements tail-recursively into an accumulator list without bit-packing n.
-  (def- read-items ((r Reader) (p i64) (n i64) (depth i64) (left i64) (acc (list MpVal)) (bd i64)) -> (values (list MpVal) i64 i64 i64)
-    (if (fx= n 0) (values (rev-onto acc nil) p left bd)
-      (bind ((v MpVal) (q i64) (rem i64) (vbd i64)) (read-one (reader-wire r) (reader-end r) r p left depth)
-        (if (fx< q 0) (values nil q rem 0) (read-items r q (fx- n 1) depth rem (cons v acc) (merge-bd bd vbd))))))
-  ;; Reads n <= 8 map entries in 6 register args with inline fixstr keys, bloom uniqueness, and zero reversal.
-  (def- read-small-pairs ((r Reader) (p i64) (nd i64) (left i64) (bd i64) (mask i64))
+  ;; Reads the cfg >> 10 remaining elements of a long array tail-recursively into an accumulator list.
+  (def- read-items ((s str) (cfg i64) (p i64) (left i64) (acc (list MpVal)) (bd i64)) -> (values (list MpVal) i64 i64 i64)
+    (if (fx< cfg 1024) (values (rev-onto acc nil) p left bd)
+      (bind ((v MpVal) (q i64) (rem i64) (vbd i64)) (read-next s cfg p left)
+        (if (fx< q 0) (values nil q rem 0) (read-items s (fx- cfg 1024) q rem (cons v acc) (merge-bd bd vbd))))))
+  ;; Reads the cfg >> 10 remaining entries of a short map without reversal; mask proves short text keys distinct.
+  (def- read-small-pairs ((s str) (cfg i64) (p i64) (left i64) (bd i64) (mask i64)) -> (values (list (pair MpVal MpVal)) i64 i64 i64)
+    (cond
+      ((fx< cfg 1024) (values nil p left (if (fx< mask 0) (fxor bd 68719476736) bd)))
+      (t
+       (bind ((key MpVal) (q i64) (rem i64) (bd1 i64)) (read-one s cfg p left)
+         (if (fx< q 0) (values nil q rem 0)
+           (let ((m1 (match key ((MStr k) (mark-bit mask (str-bit-at k 0 (string-length k)))) (_ -1))))
+             (bind ((v MpVal) (q2 i64) (rem2 i64) (bd2 i64)) (read-one s cfg q rem)
+               (if (fx< q2 0) (values nil q2 rem2 0)
+                 (bind ((es (list (pair MpVal MpVal))) (p3 i64) (rem3 i64) (bd3 i64))
+                       (read-small-pairs s (fx- cfg 1024) q2 rem2 (merge-bd (merge-bd bd bd1) bd2) m1)
+                   (values (if (fx< p3 0) nil (cons (cons key v) es)) p3 rem3 bd3))))))))))
+  ;; Reads the cfg >> 10 remaining entries of a long map tail-recursively into an accumulator list.
+  (def- read-pairs ((s str) (cfg i64) (p i64) (left i64) (acc (list (pair MpVal MpVal))) (bd i64))
     -> (values (list (pair MpVal MpVal)) i64 i64 i64)
-    (let ((n (fxand nd 65535)) (s (reader-wire r)) (limit (reader-end r)))
-      (cond
-        ((fx= n 0) (values nil p left (if (fx< mask 0) (fxor bd 68719476736) bd)))
-        ((fx>= p limit) (values nil -1 0 0)) ((fx<= left 0) (values nil -2 0 0))
-        (t (let ((ktag (byte s p)) (depth (fxshr nd 16)))
-             (if (and (fx>= ktag 160) (fx< ktag 192))
-               (let* ((kn (fxand ktag 31)) (ks (fx+ p 1)) (ke (fx+ ks kn)))
-                 (cond
-                   ((fx> ke limit) (values nil (if (fx> kn (reader-byte-cap r)) -4 -1) 0 0))
-                   ((and (fx> kn 0) (reader-utf8 r) (not (span-utf8? s ks kn))) (values nil -5 0 0))
-                   (t (let ((key (MStr (if (fx= kn 0) "" (sub s ks ke)))) (m1 (mark-bit mask (str-bit-at s ks kn))))
-                        (bind ((v MpVal) (q2 i64) (rem2 i64) (bd2 i64)) (read-one s limit r ke (fx- left 1) depth)
-                          (if (fx< q2 0) (values nil q2 rem2 0)
-                            (bind ((es (list (pair MpVal MpVal))) (p3 i64) (rem3 i64) (bd3 i64))
-                                  (read-small-pairs r q2 (fx- nd 1) rem2 (merge-bd bd (fx+ bd2 (fxshl (fx+ kn 1) 8))) m1)
-                              (values (if (fx< p3 0) nil (cons (cons key v) es)) p3 rem3 bd3))))))))
-               (bind ((key MpVal) (q i64) (rem i64) (bd1 i64)) (read-one s limit r p left depth)
-                 (if (fx< q 0) (values nil q rem 0)
-                   (bind ((v MpVal) (q2 i64) (rem2 i64) (bd2 i64)) (read-one s limit r q rem depth)
-                     (if (fx< q2 0) (values nil q2 rem2 0)
-                       (bind ((es (list (pair MpVal MpVal))) (p3 i64) (rem3 i64) (bd3 i64))
-                             (read-small-pairs r q2 (fx- nd 1) rem2 (merge-bd (merge-bd bd bd1) bd2) -1)
-                         (values (if (fx< p3 0) nil (cons (cons key v) es)) p3 rem3 bd3))))))))))))
-  ;; Reads n > 8 map entries tail-recursively into an accumulator list without bit-packing n.
-  (def- read-pairs ((r Reader) (p i64) (n i64) (depth i64) (left i64) (acc (list (pair MpVal MpVal))) (bd i64))
-    -> (values (list (pair MpVal MpVal)) i64 i64 i64)
-    (if (fx= n 0) (values (rev-onto acc nil) p left (fxor bd 68719476736))
-      (let ((s (reader-wire r)) (limit (reader-end r)))
-        (bind ((key MpVal) (q i64) (rem i64) (bd1 i64)) (read-one s limit r p left depth)
-          (if (fx< q 0) (values nil q rem 0)
-            (bind ((v MpVal) (q2 i64) (rem2 i64) (bd2 i64)) (read-one s limit r q rem depth)
-              (if (fx< q2 0) (values nil q2 rem2 0) (read-pairs r q2 (fx- n 1) depth rem2 (cons (cons key v) acc) (merge-bd (merge-bd bd bd1) bd2)))))))))
+    (if (fx< cfg 1024) (values (rev-onto acc nil) p left (fxor bd 68719476736))
+      (bind ((key MpVal) (q i64) (rem i64) (bd1 i64)) (read-next s cfg p left)
+        (if (fx< q 0) (values nil q rem 0)
+          (bind ((v MpVal) (q2 i64) (rem2 i64) (bd2 i64)) (read-next s cfg q rem)
+            (if (fx< q2 0) (values nil q2 rem2 0)
+              (read-pairs s (fx- cfg 1024) q2 rem2 (cons (cons key v) acc) (merge-bd (merge-bd bd bd1) bd2))))))))
   ;; Rejects impossible container claims in constant time, before allocating entry storage.
-  (def- read-container ((s str) (limit i64) (r Reader) (p i64) (n i64) (is-map bool) (left i64) (depth i64))
-    -> (values MpVal i64 i64 i64)
+  (def- read-container ((s str) (cfg i64) (p i64) (n i64) (is-map bool) (left i64)) -> (values MpVal i64 i64 i64)
     (let ((slots (if is-map (fx+ n n) n)))
       (cond
-        ((fx> slots left) (bad -2)) ((fx<= depth 0) (bad -3)) ((fx> slots (fx- limit p)) (bad -1))
+        ((fx> slots left) (bad -2)) ((fx= (fxand cfg 1020) 0) (bad -3)) ((fx> slots (fx- (string-length s) p)) (bad -1))
         ((fx= n 0) (values (if is-map (MMap nil 0 1 1 1) (MArray nil 0 1 1 1)) p left 257))
-        (is-map
-         (let ((d1 (fx- depth 1)))
-           (bind ((es (list (pair MpVal MpVal))) (q i64) (rem i64) (bd i64))
-                 (if (fx<= n 8) (read-small-pairs r p (fxor (fxshl d1 16) n) left 0 0) (read-pairs r p n d1 left nil 0))
-             (let ((need-uniq (not (fx= (fxand bd 68719476736) 0))) (bd0 (fxand bd 68719476735)))
-               (cond ((fx< q 0) (bad q)) ((and need-uniq (reader-unique r) (not (unique? es n))) (bad -7))
-                     (t (let ((tb (fx+ (fxshr bd0 8) (len-head n 16 nil))) (td (fx+ (fxand bd0 255) 1)))
-                          (values (MMap es n tb (fx+ 1 (fx- left rem)) td) q rem (fxor (fxshl tb 8) td)))))))))
         (t
-         (let ((d1 (fx- depth 1)))
-           (bind ((xs (list MpVal)) (q i64) (rem i64) (bd i64))
-                 (if (fx<= n 8) (read-small-items r p (fxor (fxshl d1 16) n) left 0) (read-items r p n d1 left nil 0))
-             (if (fx< q 0) (bad q)
-               (let ((tb (fx+ (fxshr bd 8) (len-head n 16 nil))) (td (fx+ (fxand bd 255) 1)))
-                 (values (MArray xs n tb (fx+ 1 (fx- left rem)) td) q rem (fxor (fxshl tb 8) td))))))))))
+         (let ((c1 (fxor (fxshl n 10) (fx- (fxand cfg 1023) 4))))
+           (if is-map
+             (bind ((es (list (pair MpVal MpVal))) (q i64) (rem i64) (bd i64))
+                   (if (fx<= n 8) (read-small-pairs s c1 p left 0 0) (read-pairs s c1 p left nil 0))
+               (let ((need-uniq (not (fx= (fxand bd 68719476736) 0))) (bd0 (fxand bd 68719476735)))
+                 (cond ((fx< q 0) (bad q)) ((and need-uniq (not (fx= (fxand cfg 2) 0)) (not (unique? es n))) (bad -7))
+                       (t (let ((tb (fx+ (fxshr bd0 8) (cont-head n))) (td (fx+ (fxand bd0 255) 1)))
+                            (values (MMap es n tb (fx+ 1 (fx- left rem)) td) q rem (fxor (fxshl tb 8) td)))))))
+             (bind ((xs (list MpVal)) (q i64) (rem i64) (bd i64))
+                   (if (fx<= n 8) (read-small-items s c1 p left 0) (read-items s c1 p left nil 0))
+               (if (fx< q 0) (bad q)
+                 (let ((tb (fx+ (fxshr bd 8) (cont-head n))) (td (fx+ (fxand bd 255) 1)))
+                   (values (MArray xs n tb (fx+ 1 (fx- left rem)) td) q rem (fxor (fxshl tb 8) td)))))))))))
   ;; Decodes an explicit length and dispatches without allocating according to the claim.
-  (def- read-length ((s str) (limit i64) (r Reader) (p i64) (w i64) (family i64) (left i64) (depth i64))
-    -> (values MpVal i64 i64 i64)
+  (def- read-length ((s str) (cfg i64) (p i64) (w i64) (family i64) (left i64)) -> (values MpVal i64 i64 i64)
     (let ((q (fx+ p w)))
-      (if (fx> q limit) (bad -1)
+      (if (fx> q (string-length s)) (bad -1)
         (let ((n (cond ((fx= w 1) (byte s p)) ((fx= w 2) (bytes-u16be-at s p)) (t (bytes-u32be-at s p)))))
-          (if (fx< family 3) (read-body s limit r q n family left) (read-container s limit r q n (fx= family 4) left depth))))))
-  ;; Dispatches non-fix tags (0xc0..0xdf) via jump table, inlining common scalar, bin8, and timestamp formats.
-  (def- read-tag ((s str) (limit i64) (r Reader) (p i64) (tag i64) (left i64) (depth i64)) -> (values MpVal i64 i64 i64)
-    (case tag
-      (192 (values (MNil) p left 256))
-      (193 (bad -8))
-      (194 (values (MBool nil) p left 256))
-      (195 (values (MBool t) p left 256))
-      (196 (if (fx>= p limit) (bad -1)
-             (let* ((n (byte s p)) (st (fx+ p 1)) (end (fx+ st n)))
-               (if (fx> end limit) (if (fx> n (reader-byte-cap r)) (bad -4) (bad -1))
-                 (values (MBin (if (fx= n 0) "" (sub s st end))) end left (fxshl (fx+ n 2) 8))))))
-      (197 (read-length s limit r p 2 0 left depth))
-      (198 (read-length s limit r p 4 0 left depth))
-      (199 (read-length s limit r p 1 2 left depth))
-      (200 (read-length s limit r p 2 2 left depth))
-      (201 (read-length s limit r p 4 2 left depth))
-      (202 (if (fx> (fx+ p 4) limit) (bad -1) (values (MFloat 4 0 (bytes-u32be-at s p)) (fx+ p 4) left 1280)))
-      (203 (if (fx> (fx+ p 8) limit) (bad -1) (values (MFloat 8 (bytes-u32be-at s p) (bytes-u32be-at s (fx+ p 4))) (fx+ p 8) left 2304)))
-      (204 (if (fx>= p limit) (bad -1) (let ((b (byte s p))) (values (MInt 0 b) (fx+ p 1) left (if (fx< b 128) 256 512)))))
-      (205 (if (fx> (fx+ p 2) limit) (bad -1) (let ((b (bytes-u16be-at s p))) (values (MInt 0 b) (fx+ p 2) left (fxshl (cond ((fx< b 128) 1) ((fx< b 256) 2) (t 3)) 8)))))
-      (206 (if (fx> (fx+ p 4) limit) (bad -1) (let ((b (bytes-u32be-at s p))) (values (MInt 0 b) (fx+ p 4) left (fxshl (int-size 0 b) 8)))))
-      (207 (if (fx> (fx+ p 8) limit) (bad -1) (let ((h (bytes-u32be-at s p)) (l (bytes-u32be-at s (fx+ p 4)))) (values (MInt h l) (fx+ p 8) left (fxshl (int-size h l) 8)))))
-      (208 (if (fx>= p limit) (bad -1) (let* ((k (signed (byte s p) 128)) (h (if (fx< k 0) -1 0)) (l (fxand k 4294967295))) (values (MInt h l) (fx+ p 1) left (fxshl (int-size h l) 8)))))
-      (209 (if (fx> (fx+ p 2) limit) (bad -1) (let* ((k (signed (bytes-u16be-at s p) 32768)) (h (if (fx< k 0) -1 0)) (l (fxand k 4294967295))) (values (MInt h l) (fx+ p 2) left (fxshl (int-size h l) 8)))))
-      (210 (if (fx> (fx+ p 4) limit) (bad -1) (let* ((k (signed (bytes-u32be-at s p) 2147483648)) (h (if (fx< k 0) -1 0)) (l (fxand k 4294967295))) (values (MInt h l) (fx+ p 4) left (fxshl (int-size h l) 8)))))
-      (211 (if (fx> (fx+ p 8) limit) (bad -1) (let ((h (signed (bytes-u32be-at s p) 2147483648)) (l (bytes-u32be-at s (fx+ p 4)))) (values (MInt h l) (fx+ p 8) left (fxshl (int-size h l) 8)))))
-      (215
-        (cond
-          ((fx> (fx+ p 9) limit)
-           (if (fx> 8 (reader-byte-cap r)) (bad -4) (bad -1)))
-          ((fx= (byte s p) 255)
-           (let* ((head (bytes-u32be-at s (fx+ p 1))) (ns (fxshr head 2)))
-             (if (fx> ns 999999999) (bad -6)
-               (let* ((h (fxand head 3)) (l (bytes-u32be-at s (fx+ p 5))) (tw (time-width h ns)))
-                 (values (MTime h l ns) (fx+ p 9) left (fxshl (fx+ tw 2) 8))))))
-          (t
-           (values (MExt (signed (byte s p) 128) (sub s (fx+ p 1) (fx+ p 9))) (fx+ p 9) left 2560))))
-      ((212 213 214 216) (read-body s limit r p (fxshl 1 (fx- tag 212)) 2 left))
-      (217 (read-length s limit r p 1 1 left depth))
-      (218 (read-length s limit r p 2 1 left depth))
-      (219 (read-length s limit r p 4 1 left depth))
-      (220 (read-length s limit r p 2 3 left depth))
-      (221 (read-length s limit r p 4 3 left depth))
-      (222 (read-length s limit r p 2 4 left depth))
-      (else (read-length s limit r p 4 4 left depth))))
-  ;; Consumes one value, returning its end position, remaining global item budget, and packed (size << 8 | depth).
-  (def- read-one ((s str) (limit i64) (r Reader) (p i64) (left i64) (depth i64)) -> (values MpVal i64 i64 i64)
-    (cond
-      ((fx>= p limit) (bad -1)) ((fx<= left 0) (bad -2))
-      (t (let ((tag (byte s p)) (q (fx+ p 1)) (k (fx- left 1)))
-           (cond
-             ((fx< tag 128) (values (MInt 0 tag) q k 256))
-             ((fx>= tag 224) (values (MInt -1 (fx+ 4294967040 tag)) q k 256))
-             ((fx< tag 160) (read-container s limit r q (fxand tag 15) (fx< tag 144) k depth))
-             ((fx< tag 192)
-              (let ((n (fxand tag 31)))
-                (if (fx= n 0) (values (MStr "") q k 256)
-                  (let ((end (fx+ q n)))
-                    (cond ((fx> end limit) (if (fx> n (reader-byte-cap r)) (bad -4) (bad -1)))
-                          ((and (reader-utf8 r) (not (span-utf8? s q n))) (bad -5))
-                          (t (values (MStr (sub s q end)) end k (fxshl (fx+ n 1) 8))))))))
-             (t (read-tag s limit r q tag k depth)))))))
+          (case family
+            (0 (read-bin s q n left)) (1 (read-str s cfg q n left)) (2 (read-ext s q n left))
+            (else (read-container s cfg q n (fx= family 4) left)))))))
+  ;; Builds an integer from its limbs with the packed size of its minimal encoding.
+  (defmacro int-item (h l next left)
+    `(let ((__h ,h) (__l ,l)) (values (MInt __h __l) ,next ,left (fxshl (int-size __h __l) 8))))
+  ;; Builds an integer from a sign-extended word of at most 32 bits.
+  (defmacro signed-item (k next left)
+    `(let ((__k ,k)) (int-item (if (fx< __k 0) -1 0) (fxand __k 4294967295) ,next ,left)))
+  ;; Dispatches non-fix tags (0xc0..0xdf) via jump table, inlining the fixed-width scalar formats.
+  (def- read-tag ((s str) (cfg i64) (p i64) (tag i64) (left i64)) -> (values MpVal i64 i64 i64)
+    (let ((limit (string-length s)))
+      (case tag
+        (192 (values (MNil) p left 256))
+        (193 (bad -8))
+        (194 (values (MBool nil) p left 256))
+        (195 (values (MBool t) p left 256))
+        (196 (if (fx>= p limit) (bad -1) (read-bin s (fx+ p 1) (byte s p) left)))
+        (197 (read-length s cfg p 2 0 left))
+        (198 (read-length s cfg p 4 0 left))
+        (199 (read-length s cfg p 1 2 left))
+        (200 (read-length s cfg p 2 2 left))
+        (201 (read-length s cfg p 4 2 left))
+        (202 (if (fx> (fx+ p 4) limit) (bad -1) (values (MFloat 4 0 (bytes-u32be-at s p)) (fx+ p 4) left 1280)))
+        (203 (if (fx> (fx+ p 8) limit) (bad -1) (values (MFloat 8 (bytes-u32be-at s p) (bytes-u32be-at s (fx+ p 4))) (fx+ p 8) left 2304)))
+        (204 (if (fx>= p limit) (bad -1) (int-item 0 (byte s p) (fx+ p 1) left)))
+        (205 (if (fx> (fx+ p 2) limit) (bad -1) (int-item 0 (bytes-u16be-at s p) (fx+ p 2) left)))
+        (206 (if (fx> (fx+ p 4) limit) (bad -1) (int-item 0 (bytes-u32be-at s p) (fx+ p 4) left)))
+        (207 (if (fx> (fx+ p 8) limit) (bad -1) (int-item (bytes-u32be-at s p) (bytes-u32be-at s (fx+ p 4)) (fx+ p 8) left)))
+        (208 (if (fx>= p limit) (bad -1) (signed-item (signed (byte s p) 128) (fx+ p 1) left)))
+        (209 (if (fx> (fx+ p 2) limit) (bad -1) (signed-item (signed (bytes-u16be-at s p) 32768) (fx+ p 2) left)))
+        (210 (if (fx> (fx+ p 4) limit) (bad -1) (signed-item (signed (bytes-u32be-at s p) 2147483648) (fx+ p 4) left)))
+        (211 (if (fx> (fx+ p 8) limit) (bad -1)
+               (int-item (signed (bytes-u32be-at s p) 2147483648) (bytes-u32be-at s (fx+ p 4)) (fx+ p 8) left)))
+        ((212 213 214 215 216) (read-ext s p (fxshl 1 (fx- tag 212)) left))
+        (217 (read-length s cfg p 1 1 left))
+        (218 (read-length s cfg p 2 1 left))
+        (219 (read-length s cfg p 4 1 left))
+        (220 (read-length s cfg p 2 3 left))
+        (221 (read-length s cfg p 4 3 left))
+        (222 (read-length s cfg p 2 4 left))
+        (else (read-length s cfg p 4 4 left)))))
+  ;; Reads a fixstr of n bytes at p; the arguments match read-str.
+  (defmacro fixstr-item (s cfg p n left)
+    `(let* ((__fp ,p) (__fn ,n) (__fe (fx+ __fp __fn)))
+       (cond ((fx> __fe (string-length ,s)) (bad (fx- -16 __fn)))
+             ((and (cfg-utf8? ,cfg) (not (span-utf8? ,s __fp __fn))) (bad -5))
+             (t (values (MStr (if (fx= __fn 0) "" (sub ,s __fp __fe))) __fe ,left (fxshl (fx+ __fn 1) 8))))))
+  ;; Dispatches on the tag at p, reading a fixstr with text (read-str or fixstr-item).
+  (defmacro read-dispatch (s cfg p left text)
+    `(let ((__rp ,p) (__rl ,left))
+       (cond
+         ((fx>= __rp (string-length ,s)) (bad -1)) ((fx<= __rl 0) (bad -2))
+         (t (let ((__tag (byte ,s __rp)) (__q (fx+ __rp 1)) (__k (fx- __rl 1)))
+              (cond
+                ((fx< __tag 128) (values (MInt 0 __tag) __q __k 256))
+                ((fx>= __tag 224) (values (MInt -1 (fx+ 4294967040 __tag)) __q __k 256))
+                ((fx< __tag 160) (read-container ,s ,cfg __q (fxand __tag 15) (fx< __tag 144) __k))
+                ((fx< __tag 192) (,text ,s ,cfg __q (fxand __tag 31) __k))
+                (t (read-tag ,s ,cfg __q __tag __k))))))))
+  ;; Consumes one value, returning its end position, remaining global item budget, and packed (size << 8 | depth). This
+  ;; short body is inlined where a few values are read.
+  (def- read-one ((s str) (cfg i64) (p i64) (left i64)) -> (values MpVal i64 i64 i64) (read-dispatch s cfg p left read-str))
+  ;; read-one for the loops over long containers, which run faster when they call one out-of-line reader.
+  (def- read-next ((s str) (cfg i64) (p i64) (left i64)) -> (values MpVal i64 i64 i64) (read-dispatch s cfg p left fixstr-item))
   ;; Continuation frames for O(1)-stack deep MessagePack decoding on Wasm32 --wasm-no-tail-call.
   (data ReadK
     (RKArr (n i64) (rem i64) (left0 i64) (depth i64) (bd i64) (acc (list MpVal)))
@@ -1153,32 +1119,17 @@
     (RKMapV (n i64) (rem i64) (left0 i64) (depth i64) (bd i64) (key MpVal) (acc (list (pair MpVal MpVal)))))
   ;; Decodes one scalar or container header at p without recursion: returns (values v next left bd kind count)
   ;; where kind=0 is scalar (or error if next<0), kind=1 is array(count), kind=2 is map(count).
-  (def- read-atom-or-hdr ((s str) (limit i64) (r Reader) (p i64) (left i64) (depth i64))
-      -> (values MpVal i64 i64 i64 i64 i64)
-    (cond
-      ((fx>= p limit) (values (MNil) -1 0 0 0 0))
-      ((fx<= left 0) (values (MNil) -2 0 0 0 0))
-      (t (let ((tag (byte s p)) (q (fx+ p 1)) (k (fx- left 1)))
-           (cond
-             ((fx< tag 128) (values (MInt 0 tag) q k 256 0 0))
-             ((fx>= tag 224) (values (MInt -1 (fx+ 4294967040 tag)) q k 256 0 0))
-             ((fx< tag 160) (values (MNil) q k 0 (if (fx< tag 144) 2 1) (fxand tag 15)))
-             ((fx< tag 192)
-              (let ((n (fxand tag 31)))
-                (if (fx= n 0) (values (MStr "") q k 256 0 0)
-                  (let ((end (fx+ q n)))
-                    (cond ((fx> end limit) (values (MNil) (if (fx> n (reader-byte-cap r)) -4 -1) 0 0 0 0))
-                          ((and (reader-utf8 r) (not (span-utf8? s q n))) (values (MNil) -5 0 0 0 0))
-                          (t (values (MStr (sub s q end)) end k (fxshl (fx+ n 1) 8) 0 0)))))))
-             ((and (fx>= tag 220) (fx<= tag 223))
-              (let ((w (if (or (fx= tag 220) (fx= tag 222)) 2 4)))
-                (if (fx> (fx+ q w) limit) (values (MNil) -1 0 0 0 0)
-                  (values (MNil) (fx+ q w) k 0 (if (fx>= tag 222) 2 1)
-                          (if (fx= w 2) (bytes-u16be-at s q) (bytes-u32be-at s q))))))
-             (t (bind ((v MpVal) (nx i64) (nl i64) (bd i64)) (read-tag s limit r q tag k depth)
-                  (values v nx nl bd 0 0))))))))
+  (def- read-atom-or-hdr ((s str) (cfg i64) (p i64) (left i64)) -> (values MpVal i64 i64 i64 i64 i64)
+    (let* ((limit (string-length s)) (tag (if (fx< p limit) (byte s p) 192)) (q (fx+ p 1)) (k (fx- left 1)))
+      (cond
+        ((or (fx>= p limit) (fx<= left 0) (fx< tag 128) (and (fx>= tag 160) (fx< tag 220)) (fx>= tag 224))
+         (bind ((v MpVal) (nx i64) (nl i64) (bd i64)) (read-one s cfg p left) (values v nx nl bd 0 0)))
+        ((fx< tag 160) (values (MNil) q k 0 (if (fx< tag 144) 2 1) (fxand tag 15)))
+        (t (let ((w (if (fx= (fxand tag 1) 0) 2 4)))
+             (if (fx> (fx+ q w) limit) (values (MNil) -1 0 0 0 0)
+               (values (MNil) (fx+ q w) k 0 (if (fx>= tag 222) 2 1) (if (fx= w 2) (bytes-u16be-at s q) (bytes-u32be-at s q)))))))))
   ;; Strictly self-tail-recursive deep decoder (mode 0=read at p, mode 1=deliver v at p to ks).
-  (def- read-iter-loop ((s str) (limit i64) (r Reader) (mode i64) (p i64) (left i64) (depth i64)
+  (def- read-iter-loop ((s str) (cfg i64) (mode i64) (p i64) (left i64) (depth i64)
                         (v MpVal) (bd i64) (ks (list ReadK))) -> (values MpVal i64 i64 i64)
     (if (fx= mode 1)
       (if (null ks) (values v p left bd)
@@ -1188,37 +1139,38 @@
              (let ((acc1 (cons v acc)) (bd1 (merge-bd bd0 bd)))
                (if (fx= rem 1)
                  (let ((tb (fx+ (fxshr bd1 8) (len-head n 16 nil))) (td (fx+ (fxand bd1 255) 1)))
-                   (read-iter-loop s limit r 1 p left (fx+ d0 1) (MArray (rev-onto acc1 nil) n tb (fx+ 1 (fx- left0 left)) td)
+                   (read-iter-loop s cfg 1 p left (fx+ d0 1) (MArray (rev-onto acc1 nil) n tb (fx+ 1 (fx- left0 left)) td)
                                    (fxor (fxshl tb 8) td) tail))
-                 (read-iter-loop s limit r 0 p left d0 (MNil) 0 (cons (RKArr n (fx- rem 1) left0 d0 bd1 acc1) tail)))))
+                 (read-iter-loop s cfg 0 p left d0 (MNil) 0 (cons (RKArr n (fx- rem 1) left0 d0 bd1 acc1) tail)))))
             ((RKMapK n rem left0 d0 bd0 acc)
-             (read-iter-loop s limit r 0 p left d0 (MNil) 0 (cons (RKMapV n rem left0 d0 (merge-bd bd0 bd) v acc) tail)))
+             (read-iter-loop s cfg 0 p left d0 (MNil) 0 (cons (RKMapV n rem left0 d0 (merge-bd bd0 bd) v acc) tail)))
             ((RKMapV n rem left0 d0 bd0 key acc)
              (let ((acc1 (cons (cons key v) acc)) (bd1 (merge-bd bd0 bd)))
                (if (fx= rem 1)
                  (let ((es (rev-onto acc1 nil)))
-                   (if (and (reader-unique r) (not (unique? es n))) (bad -7)
+                   (if (and (not (fx= (fxand cfg 2) 0)) (not (unique? es n))) (bad -7)
                      (let ((tb (fx+ (fxshr bd1 8) (len-head n 16 nil))) (td (fx+ (fxand bd1 255) 1)))
-                       (read-iter-loop s limit r 1 p left (fx+ d0 1) (MMap es n tb (fx+ 1 (fx- left0 left)) td)
+                       (read-iter-loop s cfg 1 p left (fx+ d0 1) (MMap es n tb (fx+ 1 (fx- left0 left)) td)
                                        (fxor (fxshl tb 8) td) tail))))
-                 (read-iter-loop s limit r 0 p left d0 (MNil) 0 (cons (RKMapK n (fx- rem 1) left0 d0 bd1 acc1) tail))))))))
-      (bind ((a MpVal) (q i64) (nl i64) (abd i64) (kind i64) (cnt i64)) (read-atom-or-hdr s limit r p left depth)
+                 (read-iter-loop s cfg 0 p left d0 (MNil) 0 (cons (RKMapK n (fx- rem 1) left0 d0 bd1 acc1) tail))))))))
+      (bind ((a MpVal) (q i64) (nl i64) (abd i64) (kind i64) (cnt i64)) (read-atom-or-hdr s cfg p left)
         (cond
           ((fx< q 0) (bad q))
-          ((fx= kind 0) (read-iter-loop s limit r 1 q nl depth a abd ks))
+          ((fx= kind 0) (read-iter-loop s cfg 1 q nl depth a abd ks))
           (t (let ((is-map (fx= kind 2)) (slots (if (fx= kind 2) (fx+ cnt cnt) cnt)))
                (cond
-                 ((fx> slots nl) (bad -2)) ((fx<= depth 0) (bad -3)) ((fx> slots (fx- limit q)) (bad -1))
-                 ((fx= cnt 0) (read-iter-loop s limit r 1 q nl depth (if is-map (MMap nil 0 1 1 1) (MArray nil 0 1 1 1)) 257 ks))
-                 (is-map (read-iter-loop s limit r 0 q nl (fx- depth 1) (MNil) 0 (cons (RKMapK cnt cnt nl (fx- depth 1) 0 nil) ks)))
-                 (t (read-iter-loop s limit r 0 q nl (fx- depth 1) (MNil) 0 (cons (RKArr cnt cnt nl (fx- depth 1) 0 nil) ks))))))))))
-  ;; Fast path for depth <= 16 with automatic O(1)-stack fallback for deeper nesting on Wasm32 --wasm-compact.
-  (def- read-one-safe ((s str) (limit i64) (r Reader) (p i64) (left i64) (depth i64)) -> (values MpVal i64 i64 i64)
-    (let ((fast-d (if (fx> depth 16) 16 depth)))
-      (bind ((v MpVal) (q i64) (rem i64) (bd i64)) (read-one s limit r p left fast-d)
-        (if (and (fx= q -3) (fx> depth 16))
-          (read-iter-loop s limit r 0 p left depth (MNil) 0 nil)
-          (values v q rem bd)))))
+                 ((fx> slots nl) (bad -2)) ((fx<= depth 0) (bad -3)) ((fx> slots (fx- (string-length s) q)) (bad -1))
+                 ((fx= cnt 0) (read-iter-loop s cfg 1 q nl depth (if is-map (MMap nil 0 1 1 1) (MArray nil 0 1 1 1)) 257 ks))
+                 (is-map (read-iter-loop s cfg 0 q nl (fx- depth 1) (MNil) 0 (cons (RKMapK cnt cnt nl (fx- depth 1) 0 nil) ks)))
+                 (t (read-iter-loop s cfg 0 q nl (fx- depth 1) (MNil) 0 (cons (RKArr cnt cnt nl (fx- depth 1) 0 nil) ks))))))))))
+  ;; Packs decode policies f with the depth budget of the recursive reader, which stops at 16 to bound the Wasm32 stack.
+  (defmacro fast-cfg (f depth) `(let ((__fd ,depth)) (fxor (fxshl (if (fx> __fd 16) 16 __fd) 2) ,f)))
+  ;; Reads a value of any permitted depth: the recursive reader first, then the O(1)-stack one if it ran out of its 16 levels.
+  (def- read-one-safe ((s str) (f i64) (p i64) (left i64) (depth i64)) -> (values MpVal i64 i64 i64)
+    (bind ((v MpVal) (q i64) (rem i64) (bd i64)) (read-one s (fast-cfg f depth) p left)
+      (if (and (fx= q -3) (fx> depth 16))
+        (read-iter-loop s f 0 p left depth (MNil) 0 nil)
+        (values v q rem bd))))
   ;; Continuation frames for one-pass O(1)-stack materialization of deep (depth > 48) MTape values (2 compact constructors).
   (data MpUK
     (MUA (rem i64) (n i64) (acc (list MpVal)) (b i64) (k i64) (d i64))
@@ -1398,39 +1350,49 @@
   ;; Materializes an already-validated MTape into an MpVal tree.
   (def- unroll-val ((v MpVal)) -> MpVal (let ((u (unroll-checked v))) (if (null u) (MNil) u)))
 
+  ;; Decodes a container of at least 256 bytes to a compact tape, or nil when the tape decoder declines it.
+  (def- decode-tape ((s str) (f i64) (bcap i64) (dcap i64) (icap i64)) -> (? (res/Result MpVal str))
+    (match (mp-tape-decode-raw s (string-length s) (make-mptapecfg bcap dcap icap (cfg-utf8? f) (fx>= f 2)))
+      ((res/Ok tr)
+       (res/Ok (MTape s (mptaperes-tv tr) (mptaperes-tlen tr) (mptaperes-size tr)
+                      (mptaperes-items tr) (mptaperes-depth tr) (mptaperes-flags tr))))
+      ((res/Err e) (if (fx= (string-length e) 0) nil (res/Err e)))))
+  ;; Reports why the recursive reader stopped at offset p, reading again with the O(1)-stack reader if it ran out of levels.
+  (def- decode-rest ((s str) (f i64) (p i64) (bcap i64) (dcap i64) (icap i64)) -> (res/Result MpVal str)
+    (if (or (not (fx= p -3)) (fx<= dcap 16)) (res/Err (if (fx< p 0) (wire-error p bcap) "msgpack: trailing bytes"))
+      (bind ((v MpVal) (q i64) (_left i64) (_bd i64)) (read-iter-loop s f 0 0 icap dcap (MNil) 0 nil)
+        (if (fx= q (string-length s)) (res/Ok v) (decode-rest s f q bcap 0 icap)))))
+  ;; Decodes exactly one value under plain limits, rejecting trailing bytes and other types; cfg is fast-cfg of the policies
+  ;; unique << 1 | utf8. The call repeats with tree set when the tape decoder declines a large container; that self call
+  ;; also keeps -O2 from copying this body into every caller.
+  (def- (decode-lim a) ((raw a) (cfg i64) (bcap i64) (dcap i64) (icap i64) (tree bool)) -> (res/Result MpVal str)
+    (cond
+      ((not (stringp raw)) (res/Err "msgpack: expected a byte string"))
+      ((fx> (string-length raw) bcap) (res/Err "msgpack: max-bytes exceeded"))
+      ((and (fx>= (string-length raw) 256) (not tree)
+            (let ((b0 (byte raw 0))) (or (and (fx>= b0 128) (fx< b0 160)) (and (fx>= b0 220) (fx<= b0 223)))))
+       (let ((r (decode-tape raw (fxand cfg 3) bcap dcap icap))) (if (null r) (decode-lim raw cfg bcap dcap icap t) r)))
+      (t
+       (bind ((v MpVal) (p i64) (_left i64) (_bd i64)) (read-one raw cfg 0 icap)
+         (if (fx= p (string-length raw)) (res/Ok v) (decode-rest raw (fxand cfg 3) p bcap dcap icap))))))
+  ;; Decoder policies of an options record as unique << 1 | utf8.
+  (def- decode-flags ((o MpOpts)) -> i64 (fxor (if (mpopts-utf8 o) 1 0) (if (mpopts-unique-keys o) 2 0)))
   ;; Decodes exactly one value, rejecting trailing bytes and invalid input types.
   (def (mp-decode-opts a) ((raw a) (o MpOpts)) -> (res/Result MpVal str)
-    (if (not (stringp raw)) (res/Err "msgpack: expected a byte string")
-      (let* ((s (as-str raw)) (n (string-length s)))
-        (if (fx> n (mpopts-byte-cap o)) (res/Err (decode-error -4))
-          (let ((r (reader-for s n o)))
-            (if (and (fx>= n 256)
-                     (let ((b0 (byte s 0))) (or (and (fx>= b0 128) (fx< b0 160)) (and (fx>= b0 220) (fx<= b0 223)))))
-              (match (mp-tape-decode-raw s n (make-mptapecfg (mpopts-byte-cap o) (mpopts-depth-cap o) (mpopts-item-cap o)
-                                                             (mpopts-utf8 o) (mpopts-unique-keys o)))
-                ((res/Ok tr)
-                 (res/Ok (MTape s (mptaperes-tv tr) (mptaperes-tlen tr) (mptaperes-size tr)
-                                (mptaperes-items tr) (mptaperes-depth tr) (mptaperes-flags tr))))
-                ((res/Err e)
-                 (if (fx= (string-length e) 0)
-                   (bind ((v MpVal) (p i64) (_left i64) (_bd i64)) (read-one-safe s n r 0 (mpopts-item-cap o) (mpopts-depth-cap o))
-                     (cond ((fx< p 0) (res/Err (decode-error p))) ((not (fx= p n)) (res/Err "msgpack: trailing bytes")) (t (res/Ok v))))
-                   (res/Err e))))
-              (bind ((v MpVal) (p i64) (_left i64) (_bd i64)) (read-one-safe s n r 0 (mpopts-item-cap o) (mpopts-depth-cap o))
-                (cond ((fx< p 0) (res/Err (decode-error p))) ((not (fx= p n)) (res/Err "msgpack: trailing bytes")) (t (res/Ok v))))))))))
+    (decode-lim raw (fast-cfg (decode-flags o) (mpopts-depth-cap o)) (mpopts-byte-cap o) (mpopts-depth-cap o) (mpopts-item-cap o) nil))
   ;; Decodes exactly one value with the default error and budget policy.
-  (def (mp-decode a) ((wire a)) -> (res/Result MpVal str) (mp-decode-opts wire (mp-default-opts)))
+  (def (mp-decode a) ((wire a)) -> (res/Result MpVal str) (decode-lim wire 67 67108864 128 200000 nil))
   ;; Processes concatenated values against one shared byte and item budget.
-  (def- read-stream ((s str) (limit i64) (r Reader) (p i64) (left i64) (depth i64) (acc (list MpVal))) -> (res/Result (list MpVal) str)
-    (if (fx= p limit) (res/Ok (rev-onto acc nil))
-      (bind ((v MpVal) (q i64) (rem i64) (_bd i64)) (read-one-safe s limit r p left depth)
-        (if (fx< q 0) (res/Err (decode-error q)) (read-stream s limit r q rem depth (cons v acc))))))
+  (def- read-stream ((s str) (f i64) (bcap i64) (p i64) (left i64) (depth i64) (acc (list MpVal))) -> (res/Result (list MpVal) str)
+    (if (fx= p (string-length s)) (res/Ok (rev-onto acc nil))
+      (bind ((v MpVal) (q i64) (rem i64) (_bd i64)) (read-one-safe s f p left depth)
+        (if (fx< q 0) (res/Err (wire-error q bcap)) (read-stream s f bcap q rem depth (cons v acc))))))
   ;; Decodes a concatenated value stream without copying the unconsumed suffix.
   (def (mp-decode-stream-opts a) ((raw a) (o MpOpts)) -> (res/Result (list MpVal) str)
-    (if (not (stringp raw)) (res/Err "msgpack: expected a byte string")
-      (let* ((s (as-str raw)) (n (string-length s)))
-        (if (fx> n (mpopts-byte-cap o)) (res/Err (decode-error -4))
-          (read-stream s n (reader-for s n o) 0 (mpopts-item-cap o) (mpopts-depth-cap o) nil)))))
+    (cond
+      ((not (stringp raw)) (res/Err "msgpack: expected a byte string"))
+      ((fx> (string-length raw) (mpopts-byte-cap o)) (res/Err "msgpack: max-bytes exceeded"))
+      (t (read-stream raw (decode-flags o) (mpopts-byte-cap o) 0 (mpopts-item-cap o) (mpopts-depth-cap o) nil))))
   ;; Decodes all values in a finite stream (the empty stream is valid).
   (def (mp-decode-stream a) ((wire a)) -> (res/Result (list MpVal) str) (mp-decode-stream-opts wire (mp-default-opts)))
 
