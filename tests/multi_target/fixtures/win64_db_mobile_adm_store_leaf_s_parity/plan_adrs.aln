@@ -1,0 +1,405 @@
+;;; plan_adrs coverage of db_mobile.adm_store_leaf_s: log prefix, slot and open flow,
+;;; sync cap, core op plan, raw loads, ADRS verify, ADMN seal, ADMQ policy, vec encode and seal config.
+;;; Each row holds an actual leaf result and a Python-derived want.
+;;; The leaf is linked as a C object; this program only marshals bytes.
+(import adm_store_rows :as w)
+
+;; C ABI of adm_store_leaf_s (slice = base, len; ptr = base).
+(extern-c leaf-parse "adm_s_parse_log_prefix" ((buf c-ptr) (buflen i64)) -> i64)
+(extern-c leaf-slot "adm_s_slot_plan" ((phase i64) (a i64) (b i64) (hint i64)) -> i64)
+(extern-c leaf-flow "adm_s_open_flow_plan" ((mode i64) (buf c-ptr) (buflen i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c leaf-synccap "adm_s_sync_cap" ((pass i64) (peer i64) (raw i64)) -> i64)
+(extern-c leaf-coreplan "adm_s_core_op_plan" ((mode i64) (buf c-ptr) (buflen i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c leaf-pu16 "adm_s_pu16" ((p c-ptr) (off i64)) -> i64)
+(extern-c leaf-pu32 "adm_s_pu32" ((p c-ptr) (off i64)) -> i64)
+(extern-c leaf-pu64 "adm_s_pu64" ((p c-ptr) (off i64)) -> i64)
+(extern-c leaf-putle "adm_s_put_le" ((dst c-ptr) (off i64) (v i64) (w i64)) -> i64)
+(extern-c leaf-adrs "adm_s_adrs_verify_step" ((mode i64) (p0 c-ptr) (n0 i64) (p1 c-ptr) (n1 i64) (io c-ptr)) -> i64)
+(extern-c leaf-admn "adm_s_admn_seg_meta_and_seal" ((mode i64) (buf c-ptr) (blen i64) (name c-ptr) (nlen i64) (out c-ptr)) -> i64)
+(extern-c leaf-admq "adm_s_admq_policy" ((prof i64) (buf c-ptr) (n i64) (crc i64) (outop c-ptr)) -> i64)
+(extern-c leaf-vecc "adm_s_vec_meta_encode" ((dst c-ptr) (cap i64) (vals c-ptr) (imp c-ptr) (ilen i64)) -> i64)
+(extern-c leaf-sealkey "adm_s_seal_key_cfg_check" ((vals c-ptr)) -> i64)
+
+;; Allocate a zeroed ffi buffer; the process exits, so leaks do not matter.
+(def- alloc ((n i64)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf (if (fx<= n 0) 1 n))))
+    (if (fx> n 0) (ffi-memset p 0 n) nil)
+    p))
+
+;; Copy a hosted byte string into a buffer and return the buffer address.
+(def- buf-of ((bs str)) -> i64 !ffi
+  (let ((p (alloc (len bs))))
+    (if (fx> (len bs) 0) (ffi-write-bytes p (len bs) bs) nil)
+    p))
+
+;; A zeroed buffer of length n for output slots.
+(def- zero-n ((n i64)) -> i64 !ffi (alloc n))
+
+;; Allocate vals array from list of i64 (little-endian 64-bit words).
+(def- vals-of ((xs (list i64)) (isnull bool)) -> i64 !ffi
+  (if isnull 0
+    (let ((p (alloc (fx* (len xs) 8))))
+      (vals-fill p xs 0)
+      p)))
+
+(def- vals-fill ((p i64) (xs (list i64)) (off i64)) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-i64 p off (car xs)) (vals-fill p (cdr xs) (fx+ off 8)))))
+
+;; Read back n i64 words from p as commas.
+(def- read-i64s ((p i64) (n i64) (isnull bool)) -> str !ffi
+  (if isnull "null" (w/csv (read-i64s-go p n 0))))
+
+(def- read-i64s-go ((p i64) (n i64) (off i64)) -> (list i64) !ffi
+  (if (fx>= off n) nil (cons (ffi-read-i64 p (fx* off 8)) (read-i64s-go p n (fx+ off 1)))))
+
+;; Exact-capacity guards: a 0x5a fill plus a check that the bytes after the accepted length (or the whole buffer after a refusal) stay 0x5a.
+(def- rep5a ((n i64)) -> str
+  (cond ((fx<= n 0) "")
+    ((fx= (fxand n 1) 1) (cat (rep5a (fx- n 1)) (bytes-byte 90)))
+    (t (let ((h (rep5a (fxshr n 1)))) (cat h h)))))
+(def- fill-5a ((p i64) (n i64)) -> nil !ffi
+  (if (fx<= n 0) nil (ffi-write-bytes p n (rep5a n))))
+(def- guard-go ((p i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+    ((fx= (ffi-read-u8 p i) 90) (guard-go p (fx+ i 1) n))
+    (t nil)))
+(def- guard-5a ((p i64) (start i64) (n i64)) -> bool !ffi (guard-go p start n))
+
+;; Parse log prefix over hex buffer. The buffer is at least the passed length, so a passed length
+;; beyond the hex only adds zeroes and never reads past the allocation.
+(def- parse-case ((hex str) (buflen i64)) -> str !ffi
+  (let* ((raw (w/raw hex)) (buf (alloc (if (fx< (len raw) buflen) buflen (len raw))))
+         (rc (progn (if (fx> (len raw) 0) (ffi-write-bytes buf (len raw) raw) nil) (leaf-parse buf buflen))))
+    (cat "rc=" (str rc))))
+
+;; Slot plan is pure.
+(def- slot-case ((phase i64) (a i64) (b i64) (hint i64)) -> str !ffi (cat "rc=" (str (leaf-slot phase a b hint))))
+
+;; Open flow: buf hex, vals 8 words, out 2 words. The buf is at least buflen.
+(def- flow-case ((mode i64) (bufhex str) (buflen i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (valsnull bool) (outnull bool)) -> str !ffi
+  (let* ((raw (w/raw bufhex)) (buf (alloc (if (fx< (len raw) buflen) buflen (len raw)))) (vals (vals-of (list v0 v1 v2 v3 v4 v5 v6 v7) valsnull)) (out (alloc 16))
+         (rc (progn (if (fx> (len raw) 0) (ffi-write-bytes buf (len raw) raw) nil) (leaf-flow mode buf buflen vals (if outnull 0 out)))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 2 outnull))))
+
+;; Sync cap pure.
+(def- synccap-case ((pass i64) (peer i64) (raw i64)) -> str !ffi (cat "rc=" (str (leaf-synccap pass peer raw))))
+
+;; Core op plan: buf hex, vals 9 words, out 4 words. The buf is at least buflen.
+(def- coreplan-case ((mode i64) (bufhex str) (buflen i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (v8 i64) (valsnull bool) (outnull bool)) -> str !ffi
+  (let* ((raw (w/raw bufhex)) (buf (alloc (if (fx< (len raw) buflen) buflen (len raw)))) (vals (vals-of (list v0 v1 v2 v3 v4 v5 v6 v7 v8) valsnull)) (out (alloc 32))
+         (rc (progn (if (fx> (len raw) 0) (ffi-write-bytes buf (len raw) raw) nil) (leaf-coreplan mode buf buflen vals (if outnull 0 out)))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 4 outnull))))
+
+;; Raw loads over hex buffer, with room for the widest read at the offset.
+(def- buf-of-size ((raw str) (n i64)) -> i64 !ffi
+  (let ((b (alloc (if (fx< (len raw) n) n (len raw)))))
+    (if (fx> (len raw) 0) (ffi-write-bytes b (len raw) raw) nil)
+    b))
+
+(def- pu16-case ((hex str) (off i64) (isnull bool)) -> str !ffi
+  (let ((p (if isnull 0 (buf-of-size (w/raw hex) (fx+ off 8)))))
+    (cat "rc=" (str (leaf-pu16 p off)))))
+(def- pu32-case ((hex str) (off i64) (isnull bool)) -> str !ffi
+  (let ((p (if isnull 0 (buf-of-size (w/raw hex) (fx+ off 8)))))
+    (cat "rc=" (str (leaf-pu32 p off)))))
+(def- pu64-case ((hex str) (off i64) (isnull bool)) -> str !ffi
+  (let ((p (if isnull 0 (buf-of-size (w/raw hex) (fx+ off 8)))))
+    (cat "rc=" (str (leaf-pu64 p off)))))
+
+;; Put-le over zeroed dst, with room for the written word.
+(def- putle-case ((dstlen i64) (off i64) (v i64) (w i64)) -> str !ffi
+  (let* ((n (if (fx< dstlen (fx+ off w)) (fx+ off w) dstlen)) (dst (alloc (if (fx<= n 0) 1 n))) (rc (leaf-putle dst off v w)))
+    (cat "rc=" (str rc) "|dst=" (w/hex (ffi-read-str dst (if (fx< dstlen 0) 0 dstlen))))))
+
+;; ADRS verify: p0/p1 hex, n0/n1, io 6 words. Both buffers are at least their passed lengths.
+(def- adrs-case ((mode i64) (p0hex str) (n0 i64) (p1hex str) (n1 i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (ionull bool)) -> str !ffi
+  (let* ((r0 (w/raw p0hex)) (r1 (w/raw p1hex))
+         (p0 (alloc (if (fx< (len r0) n0) n0 (len r0)))) (p1 (alloc (if (fx< (len r1) n1) n1 (len r1))))
+         (io (vals-of (list v0 v1 v2 v3 v4 v5) ionull))
+         (rc (progn (if (fx> (len r0) 0) (ffi-write-bytes p0 (len r0) r0) nil)
+                    (if (fx> (len r1) 0) (ffi-write-bytes p1 (len r1) r1) nil)
+                    (leaf-adrs mode p0 n0 p1 n1 io))))
+    (cat "rc=" (str rc) "|io=" (read-i64s io 6 ionull))))
+
+;; ADMN: buf hex, blen, name hex, nlen, out 2 words. Both buffers are at least their passed lengths.
+(def- admn-case ((mode i64) (bufhex str) (blen i64) (namehex str) (nlen i64) (outnull bool)) -> str !ffi
+  (let* ((braw (w/raw bufhex)) (nraw (w/raw namehex))
+         (buf (alloc (if (fx< (len braw) blen) blen (len braw)))) (name (alloc (if (fx< (len nraw) nlen) nlen (len nraw))))
+         (out (alloc 16))
+         (rc (progn (if (fx> (len braw) 0) (ffi-write-bytes buf (len braw) braw) nil)
+                    (if (fx> (len nraw) 0) (ffi-write-bytes name (len nraw) nraw) nil)
+                    (leaf-admn mode buf blen name nlen (if outnull 0 out)))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 2 outnull))))
+
+;; ADMQ: buf hex, n, crc, outop 1 word. The buf is at least n.
+(def- admq-case ((prof i64) (bufhex str) (n i64) (crc i64) (outnull bool)) -> str !ffi
+  (let* ((raw (w/raw bufhex)) (buf (alloc (if (fx< (len raw) n) n (len raw)))) (out (alloc 8))
+         (rc (progn (if (fx> (len raw) 0) (ffi-write-bytes buf (len raw) raw) nil) (leaf-admq prof buf n crc (if outnull 0 out)))))
+    (cat "rc=" (str rc) "|op=" (read-i64s out 1 outnull))))
+
+;; Vec encode: dst cap, vals 5 words, imp hex. The imp is at least ilen.
+(def- vecc-case ((cap i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (imphex str) (ilen i64) (valsnull bool)) -> str !ffi
+  (let* ((dst (alloc (if (fx<= cap 0) 1 cap))) (vals (vals-of (list v0 v1 v2 v3 v4) valsnull)) (iraw (w/raw imphex)) (imp (alloc (if (fx< (len iraw) ilen) ilen (len iraw))))
+         (rc (progn (if (fx> (len iraw) 0) (ffi-write-bytes imp (len iraw) iraw) nil) (leaf-vecc dst cap vals imp ilen))))
+    (cat "rc=" (str rc) "|dst=" (w/hex (ffi-read-str dst (if (fx< cap 0) 0 (if (fx> cap 64) 64 cap)))))))
+
+;; Seal key cfg: vals 8 words.
+(def- sealkey-case ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (valsnull bool)) -> str !ffi
+  (let ((vals (vals-of (list v0 v1 v2 v3 v4 v5 v6 v7) valsnull)))
+    (cat "rc=" (str (leaf-sealkey vals)))))
+
+;; Exact-capacity guard cases: one accepted row at the exact length with 0x5a guards behind it, and one refusal row at length minus one over a 0x5a buffer checked untouched afterwards.
+;; Open flow out is 16 bytes; mode 1 with fsz 100 accepts.
+(def- flow-exact-case () -> str !ffi
+  (let* ((buf (alloc 16)) (vals (vals-of (list 100 0 1 0 0 0 0 0) nil)) (out (alloc 32)) (rc (progn (fill-5a out 32) (leaf-flow 1 buf 0 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 2 nil) "|g=" (w/yn (guard-5a out 16 32)))))
+(def- flow-refuse-case () -> str !ffi
+  (let* ((buf (alloc 16)) (vals (vals-of (list 20000000 0 1 0 0 0 0 0) nil)) (out (alloc 32)) (rc (progn (fill-5a out 32) (leaf-flow 1 buf 0 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 2 nil) "|g=" (w/yn (guard-5a out 0 32)))))
+;; Core op plan out is 32 bytes; mode 1 with all zero accepts.
+(def- coreplan-exact-case () -> str !ffi
+  (let* ((buf (alloc 16)) (vals (vals-of (list 0 0 0 0 0 0 0 0 0) nil)) (out (alloc 48)) (rc (progn (fill-5a out 48) (leaf-coreplan 1 buf 0 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 4 nil) "|g=" (w/yn (guard-5a out 32 48)))))
+(def- coreplan-refuse-case () -> str !ffi
+  (let* ((buf (alloc 16)) (vals (vals-of (list 0 0 0 0 0 0 0 0 0) nil)) (out (alloc 48)) (rc (progn (fill-5a out 48) (leaf-coreplan 9 buf 0 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 4 nil) "|g=" (w/yn (guard-5a out 0 48)))))
+;; Put-le writes w bytes at off; the accepted row uses dst exactly off plus w.
+(def- putle-exact-case () -> str !ffi
+  (let* ((dst (alloc 24)) (rc (progn (fill-5a dst 24) (leaf-putle dst 0 305419896 4))))
+    (cat "rc=" (str rc) "|dst=" (w/hex (ffi-read-str dst 8)) "|g=" (w/yn (guard-5a dst 8 24)))))
+(def- putle-refuse-case () -> str !ffi
+  (let* ((dst (alloc 24)) (rc (progn (fill-5a dst 24) (leaf-putle dst 0 305419896 0))))
+    (cat "rc=" (str rc) "|dst=" (w/hex (ffi-read-str dst 8)) "|g=" (w/yn (guard-5a dst 0 24)))))
+;; ADRS io is 48 bytes (6 words); mode 2 with short buffers accepts with rc 1 and writes nothing, so the exact row checks the guard tail.
+(def- adrs-exact-case () -> str !ffi
+  (let* ((p0 (alloc 16)) (p1 (alloc 16)) (io (alloc 64)) (rc (progn (ffi-write-bytes p0 1 (bytes-byte 0)) (ffi-write-bytes p1 1 (bytes-byte 0)) (fill-5a io 64) (ffi-write-i64 io 0 0) (ffi-write-i64 io 8 0) (ffi-write-i64 io 16 0) (ffi-write-i64 io 24 0) (ffi-write-i64 io 32 0) (ffi-write-i64 io 40 0) (leaf-adrs 2 p0 1 p1 0 io))))
+    (cat "rc=" (str rc) "|io=" (read-i64s io 6 nil) "|g=" (w/yn (guard-5a io 48 64)))))
+(def- adrs-refuse-case () -> str !ffi
+  (let* ((p0 (alloc 16)) (p1 (alloc 16)) (io (alloc 64)) (rc (progn (fill-5a io 64) (leaf-adrs 9 p0 1 p1 0 io))))
+    (cat "rc=" (str rc) "|io=" (read-i64s io 6 nil) "|g=" (w/yn (guard-5a io 0 64)))))
+;; ADMN out is 16 bytes; mode 2 with the ADMS kind bytes accepts with rc 3.
+(def- admn-exact-case () -> str !ffi
+  (let* ((buf (buf-of (w/raw "41444d530000000003"))) (name (alloc 16)) (out (alloc 32)) (rc (progn (fill-5a out 32) (leaf-admn 2 buf 9 name 0 out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 2 nil) "|g=" (w/yn (guard-5a out 16 32)))))
+(def- admn-refuse-case () -> str !ffi
+  (let* ((buf (buf-of (w/raw "00"))) (name (alloc 16)) (out (alloc 32)) (rc (progn (fill-5a out 32) (leaf-admn 0 buf 0 name 0 out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 2 nil) "|g=" (w/yn (guard-5a out 0 32)))))
+;; ADMQ outop is 8 bytes; the framed op accepts with rc 9.
+(def- admq-exact-case () -> str !ffi
+  (let* ((buf (buf-of (w/raw "41444d510100000015000000010000000078563412"))) (out (alloc 24)) (rc (progn (fill-5a out 24) (leaf-admq 1 buf 21 305419896 out))))
+    (cat "rc=" (str rc) "|op=" (read-i64s out 1 nil) "|g=" (w/yn (guard-5a out 8 24)))))
+(def- admq-refuse-case () -> str !ffi
+  (let* ((buf (buf-of (w/raw "00"))) (out (alloc 24)) (rc (progn (fill-5a out 24) (leaf-admq 1 buf 0 0 out))))
+    (cat "rc=" (str rc) "|op=" (read-i64s out 1 nil) "|g=" (w/yn (guard-5a out 8 24)))))
+;; Vec encode accepts at cap exactly 36 plus ilen and refuses at one less over a 0x5a buffer left untouched.
+(def- vecc-exact-case () -> str !ffi
+  (let* ((dst (alloc 54)) (vals (vals-of (list 1 2 3 4 5) nil)) (imp (buf-of (w/raw "0102"))) (rc (progn (fill-5a dst 54) (leaf-vecc dst 38 vals imp 2))))
+    (cat "rc=" (str rc) "|dst=" (w/hex (ffi-read-str dst 38)) "|g=" (w/yn (guard-5a dst 38 54)))))
+(def- vecc-refuse-case () -> str !ffi
+  (let* ((dst (alloc 54)) (vals (vals-of (list 1 2 3 4 5) nil)) (imp (buf-of (w/raw "0102"))) (rc (progn (fill-5a dst 54) (leaf-vecc dst 37 vals imp 2))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a dst 0 54)))))
+
+;; Rows for log prefix, slot plan, sync cap.
+(def- rows-parse-slot () -> (list w/Row) !ffi
+  (list
+    (w/row "parse.ok" (parse-case "6c6f672d3132333439" 8))
+    (w/row "parse.zero" (parse-case "6c6f672d3039" 5))
+    (w/row "parse.empty" (parse-case "6c6f672d" 4))
+    (w/row "parse.bad" (parse-case "6c6f672d41" 5))
+    (w/row "parse.short" (parse-case "6c6f67" 3))
+    (w/row "parse.long" (parse-case "6c6f672d313233343536373839303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a" 64))
+    (w/row "parse.over" (parse-case "6c6f672d31323334" 65))
+    (w/row "parse.neg" (parse-case "6c6f672d31323334" -1))
+    (w/row "slot.p0-a" (slot-case 0 65536 -1 0))
+    (w/row "slot.p0-b" (slot-case 0 -1 65536 0))
+    (w/row "slot.p0-both" (slot-case 0 0 0 0))
+    (w/row "slot.p0-hint" (slot-case 0 0 0 1))
+    (w/row "slot.p1-eq" (slot-case 1 5 5 2))
+    (w/row "slot.p1-gt" (slot-case 1 6 5 2))
+    (w/row "slot.p1-lt" (slot-case 1 5 6 2))
+    (w/row "slot.p1-hint" (slot-case 1 5 6 1))
+    (w/row "slot.p1-neg" (slot-case 1 -1 5 2))
+    (w/row "slot.p2-hint" (slot-case 2 0 0 0))
+    (w/row "slot.p2-neg13" (slot-case 2 0 0 -13))
+    (w/row "slot.p2-65536" (slot-case 2 65536 0 7))
+    (w/row "slot.p2-keep" (slot-case 2 0 0 7))
+    (w/row "slot.badphase" (slot-case 3 0 0 0))
+    (w/row "synccap.pass" (synccap-case 1 0 0))
+    (w/row "synccap.pass-ok" (synccap-case 1 100 0))
+    (w/row "synccap.pass-max" (synccap-case 1 16777168 0))
+    (w/row "synccap.pass-big" (synccap-case 1 16777169 0))
+    (w/row "synccap.ok" (synccap-case 0 100 200))
+    (w/row "synccap.sum-max" (synccap-case 0 100 16777054))
+    (w/row "synccap.big" (synccap-case 0 16777155 0))
+    (w/row "synccap.rawbig" (synccap-case 0 100 16777055))))
+
+;; Rows for open flow and core op plan (shallow guards).
+(def- rows-flow-plan () -> (list w/Row) !ffi
+  (list
+    (w/row "flow.m1-ok" (flow-case 1 "" 0 100 0 1 0 0 0 0 0 nil nil))
+    (w/row "flow.m1-big" (flow-case 1 "" 0 20000000 0 1 0 0 0 0 0 nil nil))
+    (w/row "flow.m1-neg" (flow-case 1 "" 0 -1 0 1 0 0 0 0 0 nil nil))
+    (w/row "flow.m2-ok" (flow-case 2 "" 0 0 10 0 0 0 0 0 0 nil nil))
+    (w/row "flow.m2-neg1" (flow-case 2 "" 0 -1 10 0 0 0 0 0 0 nil nil))
+    (w/row "flow.m2-fit" (flow-case 2 "" 0 0 5 10 0 0 0 0 0 nil nil))
+    (w/row "flow.m3-s0-ok" (flow-case 3 "" 0 0 1 0 0 -1 0 0 0 nil nil))
+    (w/row "flow.m3-s0-ew0" (flow-case 3 "" 0 0 0 0 0 -1 0 0 0 nil nil))
+    (w/row "flow.m3-s1-ok" (flow-case 3 "6c6f672d31" 5 1 1 0 0 0 65536 0 0 nil nil))
+    (w/row "flow.badmode" (flow-case 9 "" 0 0 0 0 0 0 0 0 0 nil nil))
+    (w/row "core.m1-ok" (coreplan-case 1 "" 0 0 0 0 0 0 0 0 0 0 nil nil))
+    (w/row "core.m4-ok" (coreplan-case 4 "" 0 1 100 4096 0 0 0 0 0 0 nil nil))
+    (w/row "core.m4-pg" (coreplan-case 4 "" 0 1 100 8192 0 0 0 0 0 0 nil nil))
+    (w/row "core.badmode" (coreplan-case 9 "" 0 0 0 0 0 0 0 0 0 0 nil nil))))
+
+;; Rows for raw loads and put-le.
+(def- rows-pu () -> (list w/Row) !ffi
+  (list
+    (w/row "pu16.ok" (pu16-case "0102" 0 nil))
+    (w/row "pu16.off1" (pu16-case "0102030405060708" 1 nil))
+    (w/row "pu32.ok" (pu32-case "01020304" 0 nil))
+    (w/row "pu64.ok" (pu64-case "0102030405060708" 0 nil))
+    (w/row "pu64.off0" (pu64-case "ffffffffffffffff" 0 nil))
+    (w/row "putle.w4" (putle-case 8 0 305419896 4))
+    (w/row "putle.w8" (putle-case 8 0 -1 8))
+    (w/row "putle.off" (putle-case 8 1 255 1))))
+
+;; Rows for ADRS, ADMN, ADMQ, vec and seal key (shallow guards).
+(def- rows-adrs () -> (list w/Row) !ffi
+  (list
+    (w/row "adrs.m0-short" (adrs-case 0 "00" 1 "00" 0 0 0 0 0 0 0 nil))
+    (w/row "adrs.m1-short" (adrs-case 1 "00" 1 "00" 0 0 0 0 0 0 0 nil))
+    (w/row "adrs.m2-empty" (adrs-case 2 "00" 1 "00" 0 0 0 0 0 0 0 nil))
+    (w/row "adrs.m3-empty" (adrs-case 3 "00" 1 "00" 0 0 0 0 0 0 0 nil))
+    (w/row "adrs.badmode" (adrs-case 9 "00" 1 "00" 0 0 0 0 0 0 0 nil))
+    (w/row "adrs.ionull" (adrs-case 0 "00" 1 "00" 0 0 0 0 0 0 0 t))
+    (w/row "admn.m0-short" (admn-case 0 "00" 0 "00" 0 nil))
+    (w/row "admn.m2-short" (admn-case 2 "00" 0 "00" 0 nil))
+    (w/row "admn.m1-short" (admn-case 1 "00" 0 "00" 0 nil))
+    (w/row "admn.badmode" (admn-case 9 "00" 0 "00" 0 nil))
+    (w/row "admn.ok" (admn-case 2 "41444d530000000003" 9 "" 0 nil))
+    (w/row "admq.short" (admq-case 1 "00" 0 0 nil))
+    (w/row "admq.badop" (admq-case 1 "00" 16 0 nil))
+    (w/row "admq.ok" (admq-case 1 "41444d510100000015000000010000000078563412" 21 305419896 nil))
+    (w/row "vecc.ok" (vecc-case 38 1 2 3 4 5 "0102" 2 nil))
+    (w/row "vecc.short" (vecc-case 35 1 2 3 4 5 "0102" 2 nil))
+    (w/row "vecc.valsnull" (vecc-case 36 1 2 3 4 5 "0102" 2 t))
+    (w/row "vecc.exact" (vecc-exact-case))
+    (w/row "vecc.refuse" (vecc-refuse-case))
+    (w/row "flow.exact" (flow-exact-case))
+    (w/row "flow.refuse" (flow-refuse-case))
+    (w/row "core.exact" (coreplan-exact-case))
+    (w/row "core.refuse" (coreplan-refuse-case))
+    (w/row "putle.exact" (putle-exact-case))
+    (w/row "putle.refuse" (putle-refuse-case))
+    (w/row "adrs.exact" (adrs-exact-case))
+    (w/row "adrs.refuse" (adrs-refuse-case))
+    (w/row "admn.exact" (admn-exact-case))
+    (w/row "admn.refuse" (admn-refuse-case))
+    (w/row "admq.exact" (admq-exact-case))
+    (w/row "admq.refuse" (admq-refuse-case))
+    (w/row "sealkey.ok" (sealkey-case 1 32 1 32 1 0 0 0 nil))
+    (w/row "sealkey.hd0" (sealkey-case 0 32 1 32 1 0 0 0 nil))
+    (w/row "sealkey.hs" (sealkey-case 1 32 1 32 1 1 32 0 nil))
+    (w/row "sealkey.hs-bad" (sealkey-case 1 32 1 32 1 1 31 0 nil))
+    (w/row "sealkey.null" (sealkey-case 1 32 1 32 1 0 0 0 t))))
+
+;; Assemble every group.
+(def- rows () -> (list w/Row) !ffi
+  (append (append (rows-parse-slot) (rows-flow-plan)) (append (rows-pu) (rows-adrs))))
+
+;; Put one expected value; the map goes last for the threading form.
+(def- put-want ((label str) (want str) (m (map str str))) -> (map str str) (put m label want))
+
+;; Wants from the Python models, never from running the leaf.
+(def- wants () -> (map str str)
+  (->> (map)
+    (put-want "parse.ok" "rc=1234")
+    (put-want "parse.zero" "rc=0")
+    (put-want "parse.empty" "rc=0")
+    (put-want "parse.bad" "rc=0")
+    (put-want "parse.short" "rc=0")
+    (put-want "parse.long" "rc=0")
+    (put-want "parse.over" "rc=0")
+    (put-want "parse.neg" "rc=0")
+    (put-want "slot.p0-a" "rc=0")
+    (put-want "slot.p0-b" "rc=1")
+    (put-want "slot.p0-both" "rc=2")
+    (put-want "slot.p0-hint" "rc=2")
+    (put-want "slot.p1-eq" "rc=2")
+    (put-want "slot.p1-gt" "rc=0")
+    (put-want "slot.p1-lt" "rc=1")
+    (put-want "slot.p1-hint" "rc=1")
+    (put-want "slot.p1-neg" "rc=-17")
+    (put-want "slot.p2-hint" "rc=0")
+    (put-want "slot.p2-neg13" "rc=-13")
+    (put-want "slot.p2-65536" "rc=2")
+    (put-want "slot.p2-keep" "rc=7")
+    (put-want "slot.badphase" "rc=-1")
+    (put-want "synccap.pass" "rc=64")
+    (put-want "synccap.pass-ok" "rc=164")
+    (put-want "synccap.pass-max" "rc=16777232")
+    (put-want "synccap.pass-big" "rc=-11")
+    (put-want "synccap.ok" "rc=362")
+    (put-want "synccap.sum-max" "rc=16777216")
+    (put-want "synccap.big" "rc=-11")
+    (put-want "synccap.rawbig" "rc=-11")
+    (put-want "flow.m1-ok" "rc=1|out=132,0")
+    (put-want "flow.m1-big" "rc=-1|out=0,0")
+    (put-want "flow.m1-neg" "rc=-1|out=0,0")
+    (put-want "flow.m2-ok" "rc=-1|out=0,0")
+    (put-want "flow.m2-neg1" "rc=-1|out=0,0")
+    (put-want "flow.m2-fit" "rc=-1|out=0,0")
+    (put-want "flow.m3-s0-ok" "rc=-2|out=0,0")
+    (put-want "flow.m3-s0-ew0" "rc=0|out=0,0")
+    (put-want "flow.m3-s1-ok" "rc=1|out=0,0")
+    (put-want "flow.badmode" "rc=-1|out=0,0")
+    (put-want "core.m1-ok" "rc=1|out=0,1,1,1")
+    (put-want "core.m4-ok" "rc=1|out=100,4196,0,0")
+    (put-want "core.m4-pg" "rc=1|out=100,8292,0,0")
+    (put-want "core.badmode" "rc=-1|out=0,0,0,0")
+    (put-want "pu16.ok" "rc=513")
+    (put-want "pu16.off1" "rc=770")
+    (put-want "pu32.ok" "rc=67305985")
+    (put-want "pu64.ok" "rc=578437695752307201")
+    (put-want "pu64.off0" "rc=-1")
+    (put-want "putle.w4" "rc=0|dst=8:7856341200000000")
+    (put-want "putle.w8" "rc=0|dst=8:ffffffffffffffff")
+    (put-want "putle.off" "rc=0|dst=8:00ff000000000000")
+    (put-want "adrs.m0-short" "rc=0|io=0,0,0,0,0,0")
+    (put-want "adrs.m1-short" "rc=0|io=0,0,0,0,0,0")
+    (put-want "adrs.m2-empty" "rc=1|io=0,0,0,0,0,0")
+    (put-want "adrs.m3-empty" "rc=1|io=0,0,0,0,0,0")
+    (put-want "adrs.badmode" "rc=0|io=0,0,0,0,0,0")
+    (put-want "adrs.ionull" "rc=0|io=null")
+    (put-want "admn.m0-short" "rc=0|out=0,0")
+    (put-want "admn.m2-short" "rc=0|out=0,0")
+    (put-want "admn.m1-short" "rc=0|out=0,0")
+    (put-want "admn.badmode" "rc=0|out=0,0")
+    (put-want "admn.ok" "rc=3|out=0,0")
+    (put-want "admq.short" "rc=0|op=0")
+    (put-want "admq.badop" "rc=0|op=0")
+    (put-want "admq.ok" "rc=9|op=1")
+    (put-want "vecc.ok" "rc=38|dst=38:0100000000000000020000000000000003000000000000000400000000000000050000000102")
+    (put-want "vecc.short" "rc=0|dst=35:0000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "vecc.valsnull" "rc=0|dst=36:000000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "vecc.exact" "rc=38|dst=38:0100000000000000020000000000000003000000000000000400000000000000050000000102|g=y")
+    (put-want "vecc.refuse" "rc=0|g=y")
+    (put-want "flow.exact" "rc=1|out=132,6510615555426900570|g=y")
+    (put-want "flow.refuse" "rc=-1|out=6510615555426900570,6510615555426900570|g=y")
+    (put-want "core.exact" "rc=1|out=0,1,1,1|g=y")
+    (put-want "core.refuse" "rc=-1|out=6510615555426900570,6510615555426900570,6510615555426900570,6510615555426900570|g=y")
+    (put-want "putle.exact" "rc=0|dst=8:785634125a5a5a5a|g=y")
+    (put-want "putle.refuse" "rc=0|dst=8:5a5a5a5a5a5a5a5a|g=y")
+    (put-want "adrs.exact" "rc=1|io=0,0,0,0,0,0|g=y")
+    (put-want "adrs.refuse" "rc=0|io=6510615555426900570,6510615555426900570,6510615555426900570,6510615555426900570,6510615555426900570,6510615555426900570|g=y")
+    (put-want "admn.exact" "rc=3|out=6510615555426900570,6510615555426900570|g=y")
+    (put-want "admn.refuse" "rc=0|out=6510615555426900570,6510615555426900570|g=y")
+    (put-want "admq.exact" "rc=9|op=1|g=y")
+    (put-want "admq.refuse" "rc=0|op=0|g=y")
+    (put-want "sealkey.ok" "rc=0")
+    (put-want "sealkey.hd0" "rc=-1")
+    (put-want "sealkey.hs" "rc=0")
+    (put-want "sealkey.hs-bad" "rc=-1")
+    (put-want "sealkey.null" "rc=-1")))
+
+(def xa-cli-main () -> i64 (!io !ffi) (w/finish (rows) (wants)))

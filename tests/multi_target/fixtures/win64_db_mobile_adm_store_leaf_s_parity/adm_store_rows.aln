@@ -1,0 +1,67 @@
+;;; Strict rows for the adm_store_leaf_s parity fixtures.
+;;; Every row prints its actual value. A duplicate label, a missing label, an
+;;; unknown label, or a wrong value fails loudly, so dropping a row or adding
+;;; an extra one cannot pass silently.
+(module adm_store_rows
+  (import str :as s)
+  (export Row row row-label row-got finish hex raw csv yn pattern)
+
+  ;; One named result, as computed by the leaf under test.
+  (struct Row (label str) (got str))
+
+  ;; Short constructor for the tables of the programs.
+  (def row ((label str) (got str)) -> Row (make-row label got))
+
+  ;; Lowercase hexadecimal text of a byte string, after its length.
+  (def hex ((raw str)) -> str (cat (str (len raw)) ":" (s/bytes-to-hex raw)))
+
+  ;; Hex to bytes; a damaged literal is a fixture bug, not a leaf result.
+  (def raw ((text str)) -> str
+    (or (s/hex-to-bytes text) (error (cat "fixture hex is damaged: " text))))
+
+  ;; Decimal integers joined with commas.
+  (def csv ((xs (list i64))) -> str
+    (cond ((null xs) "") ((null (cdr xs)) (str (car xs))) (t (cat (str (car xs)) "," (csv (cdr xs))))))
+
+  ;; A decision as a letter.
+  (def yn ((x bool)) -> str (if x "y" "n"))
+
+  ;; Deterministic input bytes from a seed, independent of any leaf code.
+  (def pattern ((seed i64) (n i64)) -> str (strbuf-to-str (pattern-go seed 0 n (strbuf-new n))))
+
+  ;; Append byte i, mixing a shifted square with a linear term.
+  (def- pattern-go ((seed i64) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb
+      (pattern-go seed (fx+ i 1) n
+        (strbuf-push-byte! sb (fxand (fxxor (fxshr (fx* i (fx+ i seed)) 3) (fx* (fx+ i seed) 29)) 255)))))
+
+  ;; Print each row; returns how many differ from their vector.
+  (def- report ((rows (list Row)) (wants (map str str)) (bad i64)) -> i64 !io
+    (if (null rows) bad
+      (let* ((label (row-label (car rows))) (got (row-got (car rows)))
+             (want (if (has wants label) (get wants label) (error (cat "missing label " label " in the vectors"))))
+             (ok (equal got want)))
+        (progn
+          (print (if ok (cat label " = " got) (cat "assertion " label ": got " got "; want " want)))
+          (report (cdr rows) wants (if ok bad (fx+ bad 1)))))))
+
+  ;; The set of row labels; a label that comes twice stops the program.
+  (def- labels ((rows (list Row)) (seen (map str bool))) -> (map str bool)
+    (if (null rows) seen
+      (let ((label (row-label (car rows))))
+        (if (has seen label) (error (cat "duplicate label " label)) (labels (cdr rows) (put seen label t))))))
+
+  ;; The vectors from the first one that has no row.
+  (def- unchecked ((wants (list str)) (seen (map str bool))) -> (list str)
+    (if (or (null wants) (not (has seen (car wants)))) wants (unchecked (cdr wants) seen)))
+
+  ;; Only a run that checked every vector exactly once and without a mismatch
+  ;; ends with the completion marker of the harness. A duplicate or missing
+  ;; label stops the program before its first row; a row without a vector
+  ;; stops it at that row. An unknown label has no vector, so it stops there.
+  (def finish ((rows (list Row)) (wants (map str str))) -> i64 !io
+    (let ((left (unchecked (map-keys wants) (labels rows (map)))))
+      (cond
+        ((not (null left)) (error (cat "missing label " (car left))))
+        ((fx> (report rows wants 0) 0) 1)
+        (t (progn (print "complete") 0))))))

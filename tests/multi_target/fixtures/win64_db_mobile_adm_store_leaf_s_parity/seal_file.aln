@@ -1,0 +1,520 @@
+;;; seal_file coverage of db_mobile.adm_store_leaf_s: edition classify, core guards,
+;;; sealed inner verify, create check, vec heap, seal io, log update, store policy, checkpoint,
+;;; lifecycle, edition flow, prepare, adopt and file step.
+;;; Each row holds an actual leaf result and a Python-derived want.
+;;; The leaf is linked as a C object; this program only marshals bytes.
+(import adm_store_rows :as w)
+
+;; C ABI of adm_store_leaf_s (slice = base, len; ptr = base).
+(extern-c leaf-edclass "adm_s_ed_classify_state" ((vals c-ptr)) -> i64)
+(extern-c leaf-coreguard "adm_s_core_op_guard" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c leaf-sealed "adm_s_verify_sealed_inner_v1" ((pt c-ptr) (n i64) (vals c-ptr)) -> i64)
+(extern-c leaf-create "adm_s_create_check_editions" ((cls c-ptr) (clen i64) (edcnt i64)) -> i64)
+(extern-c leaf-upsert "adm_s_vec_heap_upsert" ((entries c-ptr) (elen i64) (sid i64) (newb i64) (state c-ptr)) -> i64)
+(extern-c leaf-sealio "adm_s_seal_io_plan" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c leaf-logupd "adm_s_store_log_update" ((mode i64) (logs c-ptr) (llen i64) (idx i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c leaf-storepol "adm_s_store_policy" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c leaf-ckpt "adm_s_ckpt_meta_plan" ((man c-ptr) (seg c-ptr) (reg c-ptr) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c leaf-lifecycle "adm_s_core_lifecycle_plan" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c leaf-edflow "adm_s_ed_flow" ((q i64) (rc i64)) -> i64)
+(extern-c leaf-prepare "adm_s_prepare_plan" ((h c-ptr) (hlen i64) (armed i64)) -> i64)
+(extern-c leaf-adopt "adm_s_open_adopt" ((h c-ptr) (hlen i64) (ed c-ptr) (edlen i64) (ro i64) (need i64) (probed i64) (quar i64)) -> i64)
+(extern-c leaf-filestep "adm_s_file_step" ((h c-ptr) (hlen i64) (nm c-ptr) (nmlen i64) (w c-ptr) (wlen i64) (rc i64)) -> i64)
+
+;; Allocate a zeroed ffi buffer; the process exits, so leaks do not matter.
+(def- alloc ((n i64)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf (if (fx<= n 0) 1 n))))
+    (if (fx> n 0) (ffi-memset p 0 n) nil)
+    p))
+
+;; Copy a hosted byte string into a buffer and return the buffer address.
+(def- buf-of ((bs str)) -> i64 !ffi
+  (let ((p (alloc (len bs))))
+    (if (fx> (len bs) 0) (ffi-write-bytes p (len bs) bs) nil)
+    p))
+
+;; A zeroed buffer of length n for output slots.
+(def- zero-n ((n i64)) -> i64 !ffi (alloc n))
+
+;; Allocate vals array from list of i64 (little-endian 64-bit words).
+(def- vals-of ((xs (list i64)) (isnull bool)) -> i64 !ffi
+  (if isnull 0
+    (let ((p (alloc (fx* (len xs) 8))))
+      (vals-fill p xs 0)
+      p)))
+
+(def- vals-fill ((p i64) (xs (list i64)) (off i64)) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-i64 p off (car xs)) (vals-fill p (cdr xs) (fx+ off 8)))))
+
+;; Read back n i64 words from p as commas.
+(def- read-i64s ((p i64) (n i64) (isnull bool)) -> str !ffi
+  (if isnull "null" (w/csv (read-i64s-go p n 0))))
+
+(def- read-i64s-go ((p i64) (n i64) (off i64)) -> (list i64) !ffi
+  (if (fx>= off n) nil (cons (ffi-read-i64 p (fx* off 8)) (read-i64s-go p n (fx+ off 1)))))
+
+;; Exact-capacity guards: a 0x5a fill plus a check that the bytes after the accepted length (or the whole buffer after a refusal) stay 0x5a.
+(def- rep5a ((n i64)) -> str
+  (cond ((fx<= n 0) "")
+    ((fx= (fxand n 1) 1) (cat (rep5a (fx- n 1)) (bytes-byte 90)))
+    (t (let ((h (rep5a (fxshr n 1)))) (cat h h)))))
+(def- fill-5a ((p i64) (n i64)) -> nil !ffi
+  (if (fx<= n 0) nil (ffi-write-bytes p n (rep5a n))))
+(def- guard-go ((p i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+    ((fx= (ffi-read-u8 p i) 90) (guard-go p (fx+ i 1) n))
+    (t nil)))
+(def- guard-5a ((p i64) (start i64) (n i64)) -> bool !ffi (guard-go p start n))
+
+;; Edition classify: 10 words.
+(def- edclass-case ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (v8 i64) (v9 i64) (valsnull bool)) -> str !ffi
+  (let ((vals (vals-of (list v0 v1 v2 v3 v4 v5 v6 v7 v8 v9) valsnull)))
+    (cat "rc=" (str (leaf-edclass vals)))))
+
+;; Core guard: vals 8 words, out 1 word.
+(def- coreguard-case ((mode i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (valsnull bool) (outnull bool)) -> str !ffi
+  (let* ((vals (vals-of (list v0 v1 v2 v3 v4 v5 v6 v7) valsnull)) (out (alloc 8)) (rc (leaf-coreguard mode vals (if outnull 0 out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 1 outnull))))
+
+;; Sealed inner: pt hex, n, vals 4 words.
+(def- sealed-case ((pthex str) (n i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (valsnull bool)) -> str !ffi
+  (let* ((pt (buf-of (w/raw pthex))) (vals (vals-of (list v0 v1 v2 v3) valsnull)) (rc (leaf-sealed pt n vals)))
+    (cat "rc=" (str rc))))
+
+;; Create check: cls hex, clen, edcnt.
+(def- create-case ((clshex str) (clen i64) (edcnt i64)) -> str !ffi
+  (let* ((raw (w/raw clshex)) (n (if (fx< clen 0) (len raw) clen)) (cls (alloc (if (fx<= n 0) 1 n))))
+    (if (fx> (len raw) 0) (ffi-write-bytes cls (len raw) raw) nil)
+    (cat "rc=" (str (leaf-create cls clen edcnt)))))
+
+;; Vec heap upsert: entries hex, elen, sid, newb, state 5 words.
+(def- upsert-case ((enthex str) (elen i64) (sid i64) (newb i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (statenull bool)) -> str !ffi
+  (let* ((ent (buf-of (w/raw enthex))) (st (vals-of (list s0 s1 s2 s3 s4) statenull)) (rc (leaf-upsert ent elen sid newb st)))
+    (cat "rc=" (str rc) "|state=" (read-i64s st 5 statenull) "|ent=" (w/hex (ffi-read-str ent (if (fx< elen 0) 0 (if (fx> elen 64) 64 elen)))))))
+
+;; Seal io plan: vals 3, out 3.
+(def- sealio-case ((mode i64) (v0 i64) (v1 i64) (v2 i64) (valsnull bool) (outnull bool)) -> str !ffi
+  (let* ((vals (vals-of (list v0 v1 v2) valsnull)) (out (alloc 24)) (rc (leaf-sealio mode vals (if outnull 0 out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 3 outnull))))
+
+;; Log update: logs 640 bytes, llen, idx, vals 3, out 1. The 40-byte ledger row the call wrote is printed.
+(def- logupd-case ((mode i64) (idx i64) (llen i64) (v0 i64) (v1 i64) (v2 i64) (valsnull bool) (outnull bool)) -> str !ffi
+  (let* ((logs (alloc (if (fx<= llen 0) 1 llen))) (vals (vals-of (list v0 v1 v2) valsnull)) (out (alloc 8)) (rc (leaf-logupd mode logs llen idx vals (if outnull 0 out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 1 outnull)
+         "|ledger=" (if (and (fx>= idx 0) (fx< idx 16)) (w/hex (ffi-read-str (fx+ logs (fx* idx 40)) 40)) "none"))))
+
+;; Store policy: vals 9, out 1.
+(def- storepol-case ((mode i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (v8 i64) (valsnull bool) (outnull bool)) -> str !ffi
+  (let* ((vals (vals-of (list v0 v1 v2 v3 v4 v5 v6 v7 v8) valsnull)) (out (alloc 8)) (rc (leaf-storepol mode vals (if outnull 0 out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 1 outnull))))
+
+;; Checkpoint meta: man/seg/reg hex, vals 3, out 6.
+(def- ckpt-case ((manhex str) (seghex str) (reghex str) (v0 i64) (v1 i64) (v2 i64) (valsnull bool) (outnull bool)) -> str !ffi
+  (let* ((man (buf-of (w/raw manhex))) (seg (buf-of (w/raw seghex))) (reg (buf-of (w/raw reghex))) (vals (vals-of (list v0 v1 v2) valsnull)) (out (alloc 48)) (rc (leaf-ckpt man seg reg vals (if outnull 0 out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 6 outnull))))
+
+;; Lifecycle: vals 7, out 3.
+(def- lifecycle-case ((mode i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (valsnull bool) (outnull bool)) -> str !ffi
+  (let* ((vals (vals-of (list v0 v1 v2 v3 v4 v5 v6) valsnull)) (out (alloc 24)) (rc (leaf-lifecycle mode vals (if outnull 0 out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 3 outnull))))
+
+;; Ed flow pure.
+(def- edflow-case ((q i64) (rc i64)) -> str !ffi (cat "rc=" (str (leaf-edflow q rc))))
+
+;; Prepare: h hex, hlen, armed.
+(def- prepare-case ((hhex str) (hlen i64) (armed i64)) -> str !ffi
+  (let* ((raw (w/raw hhex)) (n (if (fx< hlen 0) (len raw) hlen)) (h (alloc (if (fx<= n 0) 1 n))))
+    (if (fx> (len raw) 0) (ffi-write-bytes h (len raw) raw) nil)
+    (cat "rc=" (str (leaf-prepare h hlen armed)))))
+
+;; Adopt: h/ed hex with lens.
+(def- adopt-case ((hhex str) (hlen i64) (edhex str) (edlen i64) (ro i64) (need i64) (probed i64) (quar i64)) -> str !ffi
+  (let* ((h (buf-of (w/raw hhex))) (ed (buf-of (w/raw edhex))) (rc (leaf-adopt h hlen ed edlen ro need probed quar)))
+    (cat "rc=" (str rc) "|h=" (w/hex (ffi-read-str h (if (fx< hlen 0) 0 (if (fx> hlen 64) 64 hlen)))))))
+
+;; File step: h/nm/w hex with lens, rc. The w block holds 7 words, all printed after the step.
+(def- filestep-case ((hhex str) (hlen i64) (nmhex str) (nmlen i64) (whex str) (wlen i64) (rc i64)) -> str !ffi
+  (let* ((hraw (w/raw hhex)) (hn (if (fx< hlen 0) (len hraw) hlen)) (h (alloc (if (fx<= hn 0) 1 hn))) (nmraw (w/raw nmhex)) (nn (if (fx< nmlen 0) (len nmraw) nmlen)) (nm (alloc (if (fx<= nn 0) 1 nn))) (wraw (w/raw whex)) (wn (if (fx< wlen 0) (len wraw) wlen)) (w (alloc (if (fx< wn 56) 56 wn))))
+    (if (fx> (len hraw) 0) (ffi-write-bytes h (len hraw) hraw) nil)
+    (if (fx> (len nmraw) 0) (ffi-write-bytes nm (len nmraw) nmraw) nil)
+    (if (fx> (len wraw) 0) (ffi-write-bytes w (len wraw) wraw) nil)
+    (let ((got (leaf-filestep h hlen nm nmlen w wlen rc)))
+    (cat "rc=" (str got) "|w=" (read-i64s w 7 nil)))))
+
+;; Walk the edition protocol kind from its first request to its end, feeding back each result, so the
+;; printed chain is the transition history. When errstep is non-negative that step instead gets rc -6.
+(def- edflow-walk-case ((kind i64) (errstep i64)) -> str !ffi
+  (edflow-walk-go (fx* kind 256) 0 errstep ""))
+
+(def- edflow-walk-go ((q i64) (step i64) (errstep i64) (chain str)) -> str !ffi
+  (let* ((r (leaf-edflow q (if (fx= step errstep) -6 0)))
+        (chain (if (equal chain "") (str r) (cat chain "," (str r)))))
+    (if (fx<= r 0) (cat "rc=" (str r) "|chain=" chain)
+        (edflow-walk-go r (fx+ step 1) errstep chain))))
+
+;; Walk from a start word whose flag byte is 7 (durable, creation barrier and .stable missing all set).
+(def- edflow-walk7-case ((kind i64) (errstep i64)) -> str !ffi
+  (edflow-walk-go (fx+ (fx* kind 256) 117440512) 0 errstep ""))
+
+;; Walk kinds 3, 4 and 5 with the real durability flag bytes the C caller passes, printing step and op
+;; at every step so a dropped or reordered flush fails. Kind 5 (create) uses 1 when durable and 0 without
+;; durability; kind 3 (destroy) uses 9 with preflight, 1 without, and 0 without durability; kind 4 (prepare)
+;; uses the prepare-plan values 63 (durable, barrier, .stable missing) and 123 (durable, barrier, .stable
+;; valid). The err walk feeds one flush a failure so the quarantine path is verified.
+(def- edflow-dur-case ((kind i64) (flags i64)) -> str !ffi
+  (edflow-dur-go (fx+ (fx* kind 256) (fx* flags 16777216)) 0 -1 0 "" ""))
+
+(def- edflow-dur-err-case ((kind i64) (flags i64) (errstep i64)) -> str !ffi
+  (edflow-dur-go (fx+ (fx* kind 256) (fx* flags 16777216)) 0 errstep -6 "" ""))
+
+(def- edflow-dur-go ((q i64) (step i64) (errstep i64) (errrc i64) (steps str) (chain str)) -> str !ffi
+  (let* ((r (leaf-edflow q (if (fx= step errstep) errrc 0)))
+         (op (if (fx> r 0) (fxand r 255) r))
+         (steps (if (equal steps "") (cat (str step) ":" (str op)) (cat steps "," (str step) ":" (str op))))
+         (chain (if (equal chain "") (str r) (cat chain "," (str r)))))
+    (if (fx<= r 0) (cat "rc=" (str r) "|steps=" steps "|chain=" chain)
+        (edflow-dur-go r (fx+ step 1) errstep errrc steps chain))))
+
+;; Exact-capacity guard cases: one accepted row at the exact length with 0x5a guards behind it, and one refusal row at length minus one over a 0x5a buffer checked untouched afterwards.
+;; Core guard out is 8 bytes; mode 3 with vals 0,1 accepts.
+(def- coreguard-exact-case () -> str !ffi
+  (let* ((vals (vals-of (list 0 1 0 0 0 0 0 0) nil)) (out (alloc 24)) (rc (progn (fill-5a out 24) (leaf-coreguard 3 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 1 nil) "|g=" (w/yn (guard-5a out 8 24)))))
+(def- coreguard-refuse-case () -> str !ffi
+  (let* ((vals (vals-of (list 0 1 0 0 0 0 0 0) nil)) (out (alloc 24)) (rc (progn (fill-5a out 24) (leaf-coreguard 9 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 1 nil) "|g=" (w/yn (guard-5a out 0 24)))))
+;; Seal io out is 24 bytes; mode 0 with a 2 accepts.
+(def- sealio-exact-case () -> str !ffi
+  (let* ((vals (vals-of (list 2 0 0) nil)) (out (alloc 40)) (rc (progn (fill-5a out 40) (leaf-sealio 0 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 3 nil) "|g=" (w/yn (guard-5a out 24 40)))))
+(def- sealio-refuse-case () -> str !ffi
+  (let* ((vals (vals-of (list 17 0 0) nil)) (out (alloc 40)) (rc (progn (fill-5a out 40) (leaf-sealio 0 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 3 nil) "|g=" (w/yn (guard-5a out 0 40)))))
+;; Log update out is 8 bytes and the ledger row is 40 bytes; mode 0 with commit 1 accepts but the ledger row is inside logs, so the guard covers out only.
+(def- logupd-exact-case () -> str !ffi
+  (let* ((logs (alloc 640)) (vals (vals-of (list 10 5 1) nil)) (out (alloc 24)) (rc (progn (fill-5a out 24) (leaf-logupd 0 logs 640 0 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 1 nil) "|g=" (w/yn (guard-5a out 8 24)))))
+(def- logupd-refuse-case () -> str !ffi
+  (let* ((logs (alloc 640)) (vals (vals-of (list 10 5 1) nil)) (out (alloc 24)) (rc (progn (fill-5a out 24) (leaf-logupd 0 logs 640 16 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 1 nil) "|g=" (w/yn (guard-5a out 0 24)))))
+;; Store policy out is 8 bytes; mode 2 with a good set accepts with rc 1.
+(def- storepol-exact-case () -> str !ffi
+  (let* ((vals (vals-of (list 1 65536 1 1 1 0 0 0 0) nil)) (out (alloc 24)) (rc (progn (fill-5a out 24) (leaf-storepol 2 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 1 nil) "|g=" (w/yn (guard-5a out 8 24)))))
+(def- storepol-refuse-case () -> str !ffi
+  (let* ((vals (vals-of (list 0 65536 1 1 1 0 0 0 0) nil)) (out (alloc 24)) (rc (progn (fill-5a out 24) (leaf-storepol 2 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 1 nil) "|g=" (w/yn (guard-5a out 0 24)))))
+;; Checkpoint out is 48 bytes; the accepted 64 KiB manifest writes six words.
+(def- ckpt-exact-case () -> str !ffi
+  (let* ((man (alloc 65536)) (seg (buf-of (w/raw "73656731"))) (vals (vals-of (list 65536 4 0) nil)) (out (alloc 64))
+         (rc (progn (ffi-write-i64 man 0 1313686593) (ffi-write-i64 man 88 65536) (ffi-write-i64 man 96 17179869184)
+                    (ffi-write-bytes (fx+ man 102) 4 "seg1") (ffi-write-i64 man 136 4096) (ffi-write-i64 man 144 3735928559)
+                    (ffi-write-i64 man 18 1) (fill-5a out 64) (leaf-ckpt man seg 0 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 6 nil) "|g=" (w/yn (guard-5a out 48 64)))))
+(def- ckpt-refuse-case () -> str !ffi
+  (let* ((man (buf-of (w/raw "00"))) (seg (buf-of (w/raw "00"))) (vals (vals-of (list 0 0 0) nil)) (out (alloc 64))
+         (rc (progn (fill-5a out 64) (leaf-ckpt man seg 0 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 6 nil) "|g=" (w/yn (guard-5a out 0 64)))))
+;; Lifecycle out is 24 bytes; mode 4 with vals 0,0,1 accepts.
+(def- lifecycle-exact-case () -> str !ffi
+  (let* ((vals (vals-of (list 0 0 1 0 0 0 0) nil)) (out (alloc 40)) (rc (progn (fill-5a out 40) (leaf-lifecycle 4 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 3 nil) "|g=" (w/yn (guard-5a out 24 40)))))
+(def- lifecycle-refuse-case () -> str !ffi
+  (let* ((vals (vals-of (list 0 0 0 0 0 0 0) nil)) (out (alloc 40)) (rc (progn (fill-5a out 40) (leaf-lifecycle 9 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 3 nil) "|g=" (w/yn (guard-5a out 0 40)))))
+;; Upsert entries hold at most 64 bytes in these rows and state is 40 bytes (5 words); the accepted insert writes one 16 byte entry.
+;; State is 40 plus 16 guard, so the guard fill stays inside its allocation and is checked.
+(def- upsert-exact-case () -> str !ffi
+  (let* ((ent (alloc 80)) (st (alloc 56)) (rc (progn (vals-fill st (list 0 10 0 0 0) 0) (fill-5a ent 80) (fill-5a (fx+ st 40) 16) (leaf-upsert ent 64 1 10 st))))
+    (cat "rc=" (str rc) "|state=" (read-i64s st 5 nil) "|g=" (w/yn (guard-5a ent 16 80)) "|gs=" (w/yn (guard-5a (fx+ st 40) 0 16)))))
+(def- upsert-refuse-case () -> str !ffi
+  (let* ((ent (alloc 80)) (st (alloc 56)) (rc (progn (vals-fill st (list 0 10 0 0 0) 0) (fill-5a ent 80) (fill-5a (fx+ st 40) 16) (leaf-upsert ent 0 1 10 st))))
+    (cat "rc=" (str rc) "|state=" (read-i64s st 5 nil) "|g=" (w/yn (guard-5a ent 0 80)) "|gs=" (w/yn (guard-5a (fx+ st 40) 0 16)))))
+;; Adopt writes into a 4736 byte handle; the accepted open adopt copies the edition fields.
+(def- adopt-exact-case () -> str !ffi
+  (let* ((h (alloc 4752)) (ed (alloc 944)) (rc (progn (ffi-write-i64 ed 0 3) (ffi-write-i64 ed 296 7) (ffi-write-i64 ed 896 9)
+                    (ffi-write-bytes (fx+ ed 888) 1 (bytes-byte 1)) (ffi-write-bytes (fx+ ed 568) 1 (bytes-byte 1))
+                    (fill-5a (fx+ h 4736) 16) (leaf-adopt h 4736 ed 944 0 0 0 0))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a (fx+ h 4736) 0 16)))))
+(def- adopt-refuse-case () -> str !ffi
+  (let* ((h (alloc 4752)) (rc (progn (fill-5a h 4752) (leaf-adopt h 0 (buf-of (w/raw "00")) 0 0 0 0 0))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a h 0 4752)))))
+;; File step exact caps: handle 4736 and control block 56, both at their exact lengths with 0x5a guards behind them. Kind 8 without durability completes at once, and a 0x5a dirty control block must still fail closed untouched.
+(def- filestep-exact-case () -> str !ffi
+  (let* ((h (alloc 4752)) (nm (alloc 16)) (w (alloc 72)) (rc (progn (ffi-write-i64 w 0 8) (ffi-write-i64 w 16 -1) (ffi-write-i64 w 48 0) (fill-5a (fx+ h 4736) 16) (fill-5a (fx+ w 56) 16) (leaf-filestep h 4736 nm 0 w 56 0))))
+    (cat "rc=" (str rc) "|w=" (read-i64s w 7 nil) "|gh=" (w/yn (guard-5a (fx+ h 4736) 0 16)) "|gw=" (w/yn (guard-5a (fx+ w 56) 0 16)))))
+(def- filestep-refuse-case () -> str !ffi
+  (let* ((h (alloc 4752)) (nm (alloc 16)) (w (alloc 72)) (rc (progn (ffi-write-i64 w 0 99) (ffi-write-i64 w 16 -1) (fill-5a (fx+ h 4736) 16) (fill-5a (fx+ w 56) 16) (leaf-filestep h 4736 nm 0 w 56 0))))
+    (cat "rc=" (str rc) "|w=" (read-i64s w 7 nil) "|gh=" (w/yn (guard-5a (fx+ h 4736) 0 16)) "|gw=" (w/yn (guard-5a (fx+ w 56) 0 16)))))
+(def- filestep-dirty-case () -> str !ffi
+  (let* ((h (alloc 4752)) (nm (alloc 16)) (w (alloc 72)) (rc (progn (fill-5a h 4736) (fill-5a w 56) (fill-5a (fx+ h 4736) 16) (fill-5a (fx+ w 56) 16) (leaf-filestep h 4736 nm 0 w 56 0))))
+    (cat "rc=" (str rc) "|gh=" (w/yn (guard-5a (fx+ h 4736) 0 16)) "|gw=" (w/yn (guard-5a (fx+ w 56) 0 16)))))
+
+;; An accepted checkpoint plan over a hand-built 64 KiB ADMN manifest naming "seg1".
+(def- ckpt-ok-case () -> str !ffi
+  (let* ((man (alloc 65536)) (seg (buf-of (w/raw "73656731"))) (vals (vals-of (list 65536 4 0) nil)) (out (alloc 48))
+         (rc (progn (ffi-write-i64 man 0 1313686593) (ffi-write-i64 man 88 65536) (ffi-write-i64 man 96 17179869184)
+                    (ffi-write-bytes (fx+ man 102) 4 "seg1") (ffi-write-i64 man 136 4096) (ffi-write-i64 man 144 3735928559)
+                    (ffi-write-i64 man 18 1) (leaf-ckpt man seg 0 vals out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 6 nil))))
+
+;; An accepted prepare plan: a writable handle without a map, so its mutation bits are planned.
+;; With sv the edition is stable, so the write-stable bit joins the plan.
+(def- prepare-ok-case ((mapped i64) (sv i64)) -> str !ffi
+  (let* ((h (alloc 4736)) (rc (progn (ffi-write-i64 h 400 1) (ffi-write-i64 h 403 sv) (if (not (fx= mapped 0)) (ffi-write-i64 h 416 1) nil) (leaf-prepare h 4736 1))))
+    (cat "rc=" (str rc))))
+
+;; An accepted open adopt into a fresh handle: the edition fields are copied and the read back is the whole handle.
+(def- adopt-ok-case () -> str !ffi
+  (let* ((h (alloc 4736)) (ed (alloc 944))
+         (rc (progn (ffi-write-i64 ed 0 3) (ffi-write-i64 ed 296 7) (ffi-write-i64 ed 896 9)
+                    (ffi-write-bytes (fx+ ed 888) 1 (bytes-byte 1)) (ffi-write-bytes (fx+ ed 568) 1 (bytes-byte 1))
+                    (leaf-adopt h 4736 ed 944 0 0 0 0))))
+    (cat "rc=" (str rc) "|h=" (w/hex (ffi-read-str h 4736)))))
+
+;; Rows for edition classify, core guard, sealed and create.
+(def- rows-ed-sealed () -> (list w/Row) !ffi
+  (list
+    (w/row "edclass.empty" (edclass-case 0 0 0 0 0 0 0 0 0 0 nil))
+    (w/row "edclass.unr" (edclass-case 1 0 0 0 0 0 0 0 0 0 nil))
+    (w/row "edclass.both3" (edclass-case 0 1 5 6 7 1 5 6 7 0 nil))
+    (w/row "edclass.both5" (edclass-case 0 1 5 6 7 1 5 6 8 0 nil))
+    (w/row "edclass.conly4" (edclass-case 0 1 5 6 7 0 0 0 0 0 nil))
+    (w/row "edclass.conly5" (edclass-case 0 1 5 6 7 0 0 0 0 1 nil))
+    (w/row "edclass.null" (edclass-case 0 0 0 0 0 0 0 0 0 0 t))
+    (w/row "coreguard.m0-op0" (coreguard-case 0 0 0 0 0 0 0 0 0 nil nil))
+    (w/row "coreguard.m0-op1" (coreguard-case 0 1 2 0 0 0 0 0 0 nil nil))
+    (w/row "coreguard.m3-ok" (coreguard-case 3 0 1 0 0 0 0 0 0 nil nil))
+    (w/row "coreguard.m6-s0" (coreguard-case 6 0 0 0 0 0 0 0 0 nil nil))
+    (w/row "coreguard.badmode" (coreguard-case 9 0 0 0 0 0 0 0 0 nil nil))
+    (w/row "sealed.short" (sealed-case "00" 0 0 0 0 0 nil))
+    (w/row "sealed.null" (sealed-case "00" 0 0 0 0 0 t))
+    (w/row "sealed.ok" (sealed-case "41444d5301000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000efbeadde" 84 1 84 3735928559 3735928559 nil))
+    (w/row "create.empty" (create-case "" 0 0))
+    (w/row "create.neg" (create-case "" 0 -1))
+    (w/row "create.over" (create-case "" 0 65))
+    (w/row "create.st1" (create-case "01000000" 944 1))
+    (w/row "create.st2" (create-case "02000000" 944 1))
+    (w/row "create.st3" (create-case "03000000" 944 1))
+    (w/row "create.st4" (create-case "04000000" 944 1))
+    (w/row "create.st5" (create-case "05000000" 944 1))
+    (w/row "create.st6" (create-case "06000000" 944 1))))
+
+;; Rows for upsert, seal io, log update and store policy.
+(def- rows-upsert-policy () -> (list w/Row) !ffi
+  (list
+    (w/row "upsert.insert" (upsert-case "" 0 1 10 0 10 0 0 0 nil))
+    (w/row "upsert.delete" (upsert-case "" 0 1 -1 0 10 0 0 0 nil))
+    (w/row "upsert.null" (upsert-case "" 0 1 10 0 10 0 0 0 t))
+    (w/row "sealio.m0" (sealio-case 0 2 0 0 nil nil))
+    (w/row "sealio.m0-big" (sealio-case 0 17 0 0 nil nil))
+    (w/row "sealio.m1" (sealio-case 1 3 100 20 nil nil))
+    (w/row "sealio.m2-ok" (sealio-case 2 124 100 0 nil nil))
+    (w/row "sealio.m2-bad" (sealio-case 2 100 100 0 nil nil))
+    (w/row "logupd.m0" (logupd-case 0 0 640 10 5 1 nil nil))
+    (w/row "logupd.m0-nocommit" (logupd-case 0 0 640 10 5 0 nil nil))
+    (w/row "logupd.m1" (logupd-case 1 0 640 1 0 0 nil nil))
+    (w/row "logupd.badidx" (logupd-case 0 16 640 10 5 1 nil nil))
+    (w/row "storepol.m0" (storepol-case 0 0 0 0 0 0 0 0 0 0 nil nil))
+    (w/row "storepol.m2-ok" (storepol-case 2 1 65536 1 1 1 0 0 0 0 nil nil))
+    (w/row "storepol.m2-bad" (storepol-case 2 0 65536 1 1 1 0 0 0 0 nil nil))
+    (w/row "storepol.m3-ok" (storepol-case 3 1 100 100 100 0 0 0 0 0 nil nil))
+    (w/row "storepol.m5-ok" (storepol-case 5 1 1 1 1 1 0 0 0 0 nil nil))))
+
+;; Rows for ckpt, lifecycle, ed flow, prepare, adopt and file step.
+(def- rows-ckpt-file () -> (list w/Row) !ffi
+  (list
+    (w/row "ckpt.short" (ckpt-case "00" "00" "00" 0 0 0 nil nil))
+    (w/row "ckpt.null" (ckpt-case "00" "00" "00" 0 0 0 t nil))
+    (w/row "ckpt.ok" (ckpt-ok-case))
+    (w/row "lifecycle.m0-s0" (lifecycle-case 0 0 1 100 1 100 0 0 nil nil))
+    (w/row "lifecycle.m1-s0" (lifecycle-case 1 0 1 0 0 0 0 0 nil nil))
+    (w/row "lifecycle.m2-s0" (lifecycle-case 2 0 0 0 0 0 0 0 nil nil))
+    (w/row "lifecycle.m4-ok" (lifecycle-case 4 0 0 1 0 0 0 0 nil nil))
+    (w/row "lifecycle.m5-s0" (lifecycle-case 5 0 1 1 2 0 0 0 nil nil))
+    (w/row "edflow.start0" (edflow-case 0 0))
+    (w/row "edflow.start1" (edflow-case 256 0))
+    (w/row "edflow.badkind" (edflow-case 1536 0))
+    (w/row "edflow.over" (edflow-case 4294967296 0))
+    (w/row "edflow.walk0" (edflow-walk-case 0 -1))
+    (w/row "edflow.walk0-err" (edflow-walk-case 0 1))
+    (w/row "edflow.walk1" (edflow-walk-case 1 -1))
+    (w/row "edflow.walk1-err" (edflow-walk-case 1 1))
+    (w/row "edflow.walk2" (edflow-walk-case 2 -1))
+    (w/row "edflow.walk3" (edflow-walk-case 3 -1))
+    (w/row "edflow.walk3-err" (edflow-walk-case 3 1))
+    (w/row "edflow.walk4" (edflow-walk-case 4 -1))
+    (w/row "edflow.walk4-err" (edflow-walk-case 4 1))
+    (w/row "edflow.walk5" (edflow-walk-case 5 -1))
+    (w/row "edflow.walk5-err" (edflow-walk-case 5 1))
+    (w/row "edflow.walk5-err2" (edflow-walk-case 5 2))
+    (w/row "prepare.short" (prepare-case "00" 0 0))
+    (w/row "prepare.ok" (prepare-ok-case 0 0))
+    (w/row "prepare.prepared" (prepare-ok-case 1 0))
+    (w/row "prepare.sv" (prepare-ok-case 0 1))
+    (w/row "adopt.short" (adopt-case "00" 0 "00" 0 0 0 0 0))
+    (w/row "adopt.ok" (adopt-ok-case))
+    (w/row "filestep.short" (filestep-case "00" 0 "00" 0 "00" 0 0))
+    (w/row "filestep.badkind" (filestep-case "00" 4736 "00" 0 "6300000000000000" 56 0))
+    (w/row "edflow.fl7-start0" (edflow-case 117440512 0))
+    (w/row "edflow.fl7-start1" (edflow-case 117440768 0))
+    (w/row "edflow.fl7-start3" (edflow-case 117441280 0))
+    (w/row "edflow.fl7-start4" (edflow-case 117441536 0))
+    (w/row "edflow.fl7-start5" (edflow-case 117441792 0))
+    (w/row "edflow.fl7-walk1" (edflow-walk7-case 1 -1))
+    (w/row "edflow.fl7-walk1-err" (edflow-walk7-case 1 1))
+    (w/row "edflow.dur3f1" (edflow-dur-case 3 1))
+    (w/row "edflow.dur3f9" (edflow-dur-case 3 9))
+    (w/row "edflow.dur3f0" (edflow-dur-case 3 0))
+    (w/row "edflow.dur3f9-err" (edflow-dur-err-case 3 9 4))
+    (w/row "edflow.dur4f63" (edflow-dur-case 4 63))
+    (w/row "edflow.dur4f123" (edflow-dur-case 4 123))
+    (w/row "edflow.dur4f63-err" (edflow-dur-err-case 4 63 1))
+    (w/row "edflow.dur5f1" (edflow-dur-case 5 1))
+    (w/row "edflow.dur5f0" (edflow-dur-case 5 0))
+    (w/row "edflow.dur5f1-err" (edflow-dur-err-case 5 1 10))
+    (w/row "coreguard.exact" (coreguard-exact-case))
+    (w/row "coreguard.refuse" (coreguard-refuse-case))
+    (w/row "sealio.exact" (sealio-exact-case))
+    (w/row "sealio.refuse" (sealio-refuse-case))
+    (w/row "logupd.exact" (logupd-exact-case))
+    (w/row "logupd.refuse" (logupd-refuse-case))
+    (w/row "storepol.exact" (storepol-exact-case))
+    (w/row "storepol.refuse" (storepol-refuse-case))
+    (w/row "ckpt.exact" (ckpt-exact-case))
+    (w/row "ckpt.refuse" (ckpt-refuse-case))
+    (w/row "lifecycle.exact" (lifecycle-exact-case))
+    (w/row "lifecycle.refuse" (lifecycle-refuse-case))
+    (w/row "upsert.exact" (upsert-exact-case))
+    (w/row "upsert.refuse" (upsert-refuse-case))
+    (w/row "adopt.exact" (adopt-exact-case))
+    (w/row "adopt.refuse" (adopt-refuse-case))
+    (w/row "filestep.exact" (filestep-exact-case))
+    (w/row "filestep.refuse" (filestep-refuse-case))
+    (w/row "filestep.dirty" (filestep-dirty-case))
+    (w/row "filestep.damaged" (filestep-case "00" 4736 "00" 0 "01000000000000000000000000000000ffffffffffffffff0100000000000000000000000000000000000000000000000000000000000000" 56 1))
+    (w/row "filestep.readonly" (filestep-case "00" 4736 "00" 0 "01000000000000000000000000000000ffffffffffffffff4000000000000000000000000000000000000000000000000000000000000000" 56 1))))
+
+;; Assemble every group.
+(def- rows () -> (list w/Row) !ffi
+  (append (append (rows-ed-sealed) (rows-upsert-policy)) (rows-ckpt-file)))
+
+;; Put one expected value; the map goes last for the threading form.
+(def- put-want ((label str) (want str) (m (map str str))) -> (map str str) (put m label want))
+
+;; Wants from the Python models, never from running the leaf.
+(def- wants () -> (map str str)
+  (->> (map)
+    (put-want "edclass.empty" "rc=6")
+    (put-want "edclass.unr" "rc=2")
+    (put-want "edclass.both3" "rc=3")
+    (put-want "edclass.both5" "rc=5")
+    (put-want "edclass.conly4" "rc=4")
+    (put-want "edclass.conly5" "rc=5")
+    (put-want "edclass.null" "rc=2")
+    (put-want "coreguard.m0-op0" "rc=-3|out=0")
+    (put-want "coreguard.m0-op1" "rc=-6|out=0")
+    (put-want "coreguard.m3-ok" "rc=0|out=0")
+    (put-want "coreguard.m6-s0" "rc=-6|out=0")
+    (put-want "coreguard.badmode" "rc=-1|out=0")
+    (put-want "sealed.short" "rc=0")
+    (put-want "sealed.ok" "rc=1")
+    (put-want "sealed.null" "rc=0")
+    (put-want "create.empty" "rc=0")
+    (put-want "create.neg" "rc=-1")
+    (put-want "create.over" "rc=-1")
+    (put-want "create.st1" "rc=0")
+    (put-want "create.st2" "rc=-7")
+    (put-want "create.st3" "rc=-4")
+    (put-want "create.st4" "rc=-4")
+    (put-want "create.st5" "rc=-4")
+    (put-want "create.st6" "rc=0")
+    (put-want "upsert.insert" "rc=0|state=0,10,0,0,0|ent=0:")
+    (put-want "upsert.delete" "rc=1|state=0,10,0,0,0|ent=0:")
+    (put-want "upsert.null" "rc=0|state=null|ent=0:")
+    (put-want "sealio.m0" "rc=0|out=65628,65536,64")
+    (put-want "sealio.m0-big" "rc=-1|out=0,0,0")
+    (put-want "sealio.m1" "rc=0|out=152,263368,52")
+    (put-want "sealio.m2-ok" "rc=0|out=152,164,100")
+    (put-want "sealio.m2-bad" "rc=-2|out=0,0,0")
+    (put-want "logupd.m0" "rc=0|out=0|ledger=40:000000000000000000000000000000000a0000000000000005000000000000000000000000000000")
+    (put-want "logupd.m0-nocommit" "rc=0|out=0|ledger=40:00000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "logupd.m1" "rc=0|out=0|ledger=40:00000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "logupd.badidx" "rc=-1|out=0|ledger=none")
+    (put-want "storepol.m0" "rc=0|out=0")
+    (put-want "storepol.m2-ok" "rc=1|out=0")
+    (put-want "storepol.m2-bad" "rc=-1|out=0")
+    (put-want "storepol.m3-ok" "rc=0|out=0")
+    (put-want "storepol.m5-ok" "rc=1|out=0")
+    (put-want "ckpt.short" "rc=0|out=0,0,0,0,0,0")
+    (put-want "ckpt.null" "rc=0|out=0,0,0,0,0,0")
+    (put-want "ckpt.ok" "rc=1|out=4096,3735928559,0,0,1,2")
+    (put-want "lifecycle.m0-s0" "rc=1|out=0,0,0")
+    (put-want "lifecycle.m1-s0" "rc=0|out=0,0,0")
+    (put-want "lifecycle.m2-s0" "rc=1|out=0,0,0")
+    (put-want "lifecycle.m4-ok" "rc=0|out=1,2,0")
+    (put-want "lifecycle.m5-s0" "rc=0|out=0,0,0")
+    (put-want "edflow.start0" "rc=16")
+    (put-want "edflow.start1" "rc=132615")
+    (put-want "edflow.badkind" "rc=-1")
+    (put-want "edflow.over" "rc=-1")
+    (put-want "edflow.walk0" "rc=0|chain=16,0")
+    (put-want "edflow.walk0-err" "rc=-7|chain=16,-7")
+    (put-want "edflow.walk1" "rc=0|chain=132615,263691,0")
+    (put-want "edflow.walk1-err" "rc=-6|chain=132615,-6")
+    (put-want "edflow.walk2" "rc=-1|chain=-1")
+    (put-want "edflow.walk3" "rc=0|chain=923137,984071,1049863,1115656,1185537,1316865,1377799,1441801,0")
+    (put-want "edflow.walk3-err" "rc=-6|chain=923137,-6")
+    (put-want "edflow.walk4" "rc=0|chain=2036993,0")
+    (put-want "edflow.walk4-err" "rc=-6|chain=2036993,-6")
+    (put-want "edflow.walk5" "rc=0|chain=2424842,2490634,2556426,2622218,2757121,2819083,2888449,3281921,3343627,0")
+    (put-want "edflow.walk5-err" "rc=-6|chain=2424842,-6")
+    (put-want "edflow.walk5-err2" "rc=-6|chain=2424842,2490634,-6")
+    (put-want "prepare.short" "rc=-1")
+    (put-want "prepare.ok" "rc=62")
+    (put-want "prepare.prepared" "rc=0")
+    (put-want "prepare.sv" "rc=122")
+    (put-want "adopt.short" "rc=-6|h=0:")
+    (put-want "adopt.ok" "rc=0|h=4736:0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000070000000000000001000001000000000900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "filestep.short" "rc=-1|w=0,0,0,0,0,0,0")
+    (put-want "filestep.badkind" "rc=-1|w=99,0,0,0,0,0,0")
+    (put-want "edflow.fl7-start0" "rc=117440528")
+    (put-want "edflow.fl7-start1" "rc=117573127")
+    (put-want "edflow.fl7-start3" "rc=118030338")
+    (put-want "edflow.fl7-start4" "rc=119078914")
+    (put-want "edflow.fl7-start5" "rc=119865354")
+    (put-want "edflow.fl7-walk1" "rc=0|chain=117573127,117704203,117772036,0")
+    (put-want "edflow.fl7-walk1-err" "rc=-6|chain=117573127,-6")
+    (put-want "edflow.dur3f1" "rc=0|steps=0:2,1:3,2:4,3:5,4:6,5:1,6:7,7:7,8:8,9:1,10:4,11:1,12:7,13:9,14:5,15:0|chain=17367042,17434115,17499908,17565701,17631494,17700353,17761287,17827079,17892872,17962753,18026500,18094081,18155015,18219017,18288901,0")
+    (put-want "edflow.dur3f9" "rc=0|steps=0:12,1:16,2:2,3:3,4:4,5:5,6:6,7:1,8:7,9:7,10:8,11:1,12:4,13:1,14:7,15:9,16:5,17:0|chain=151453708,151519248,151584770,151651843,151717636,151783429,151849222,151918081,151979015,152044807,152110600,152180481,152244228,152311809,152372743,152436745,152506629,0")
+    (put-want "edflow.dur3f0" "rc=0|steps=0:1,1:7,2:7,3:8,4:1,5:1,6:7,7:9,8:0|chain=923137,984071,1049863,1115656,1185537,1316865,1377799,1441801,0")
+    (put-want "edflow.dur3f9-err" "rc=-7|steps=0:12,1:16,2:2,3:3,4:15,5:-7|chain=151453708,151519248,151584770,151651843,151650319,-7")
+    (put-want "edflow.dur4f63" "rc=0|steps=0:2,1:3,2:4,3:5,4:6,5:1,6:7,7:11,8:4,9:0|chain=1058603010,1058669571,1058801412,1058867205,1058932998,1059001601,1059063047,1059194123,1059261700,0")
+    (put-want "edflow.dur4f123" "rc=0|steps=0:2,1:3,2:3,3:4,4:5,5:6,6:1,7:0|chain=2065235970,2065302531,2065368323,2065434372,2065500165,2065565958,2065634561,0")
+    (put-want "edflow.dur4f63-err" "rc=-7|steps=0:2,1:14,2:-7|chain=1058603010,1058603022,-7")
+    (put-want "edflow.dur5f1" "rc=0|steps=0:10,1:10,2:10,3:10,4:4,5:1,6:11,7:1,8:2,9:3,10:4,11:5,12:6,13:1,14:11,15:4,16:0|chain=19202058,19267850,19333642,19399434,19466756,19534337,19596299,19665665,19726338,19792899,19859204,19924997,19990790,20059137,20120843,20187908,0")
+    (put-want "edflow.dur5f0" "rc=0|steps=0:10,1:10,2:10,3:10,4:1,5:11,6:1,7:1,8:11,9:0|chain=2424842,2490634,2556426,2622218,2757121,2819083,2888449,3281921,3343627,0")
+    (put-want "edflow.dur5f1-err" "rc=-7|steps=0:10,1:10,2:10,3:10,4:4,5:1,6:11,7:1,8:2,9:3,10:14,11:-7|chain=19202058,19267850,19333642,19399434,19466756,19534337,19596299,19665665,19726338,19792899,19791886,-7")
+    (put-want "coreguard.exact" "rc=0|out=6510615555426900570|g=y")
+    (put-want "coreguard.refuse" "rc=-1|out=6510615555426900570|g=y")
+    (put-want "sealio.exact" "rc=0|out=65628,65536,64|g=y")
+    (put-want "sealio.refuse" "rc=-1|out=6510615555426900570,6510615555426900570,6510615555426900570|g=y")
+    (put-want "logupd.exact" "rc=0|out=0|g=y")
+    (put-want "logupd.refuse" "rc=-1|out=6510615555426900570|g=y")
+    (put-want "storepol.exact" "rc=1|out=6510615555426900570|g=y")
+    (put-want "storepol.refuse" "rc=-1|out=6510615555426900570|g=y")
+    (put-want "ckpt.exact" "rc=1|out=4096,3735928559,0,0,1,2|g=y")
+    (put-want "ckpt.refuse" "rc=0|out=6510615555426900570,6510615555426900570,6510615555426900570,6510615555426900570,6510615555426900570,6510615555426900570|g=y")
+    (put-want "lifecycle.exact" "rc=0|out=1,2,6510615555426900570|g=y")
+    (put-want "lifecycle.refuse" "rc=-1|out=6510615555426900570,6510615555426900570,6510615555426900570|g=y")
+    (put-want "upsert.exact" "rc=1|state=1,10,10,10,0|g=y|gs=y")
+    (put-want "upsert.refuse" "rc=0|state=0,10,0,0,0|g=y|gs=y")
+    (put-want "adopt.exact" "rc=0|g=y")
+    (put-want "adopt.refuse" "rc=-6|g=y")
+    (put-want "filestep.exact" "rc=0|w=8,0,-1,0,0,0,0|gh=y|gw=y")
+    (put-want "filestep.refuse" "rc=-1|w=99,0,-1,0,0,0,0|gh=y|gw=y")
+    (put-want "filestep.dirty" "rc=-1|gh=y|gw=y")
+    (put-want "filestep.damaged" "rc=-13|w=1,0,-1,1,0,0,0")
+    (put-want "filestep.readonly" "rc=-9|w=1,0,-1,64,0,0,0")))
+
+(def xa-cli-main () -> i64 (!io !ffi) (w/finish (rows) (wants)))
