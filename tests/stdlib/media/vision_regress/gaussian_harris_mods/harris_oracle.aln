@@ -2,89 +2,15 @@
 
 (module vision_regress.gaussian_harris_mods.harris_oracle
   (export has-corner-x? corners-match-resp? test-harris-boundary-oracle)
+  (import vision_regress.gaussian_harris_mods.harris_oracle_tensor :as tensor)
+  (import vision_regress.gaussian_harris_mods.harris_oracle_boundaries :as bounds)
   (import vision.vision :as vis)
-  (import vision.vision_core :as vc0)
-  (import vision.vision_conv :as vc)
-  (import vision_regress.common :only (assert! ok-fv ok-cs fill-lcg draw-rect))
 
-  ;; Computes textbook clamped Sobel (Ix, Iy) * (1/2040) on w x h u8 image into f64-vecs (ix2, iy2, ixy).
-  (def- ref-sobel-tensor ((src u8-vec) (w i64) (h i64) (y i64) (x i64)
-                          (ix2 !f64-vec) (iy2 !f64-vec) (ixy !f64-vec)) -> (vec f64-vec)
-    (cond
-      ((fx>= y h) (vec ix2 iy2 ixy))
-      ((fx>= x w) (ref-sobel-tensor src w h (fx+ y 1) 0 ix2 iy2 ixy))
-      (t (let* ((ym (if (fx> y 0) (fx- y 1) 0)) (yp (if (fx< (fx+ y 1) h) (fx+ y 1) (fx- h 1)))
-                (xm (if (fx> x 0) (fx- x 1) 0)) (xp (if (fx< (fx+ x 1) w) (fx+ x 1) (fx- w 1)))
-                (p00 (f64 (u8-vec-ref src (fx+ (fx* ym w) xm)))) (p01 (f64 (u8-vec-ref src (fx+ (fx* ym w) x)))) (p02 (f64 (u8-vec-ref src (fx+ (fx* ym w) xp))))
-                (p10 (f64 (u8-vec-ref src (fx+ (fx* y w) xm)))) (p12 (f64 (u8-vec-ref src (fx+ (fx* y w) xp))))
-                (p20 (f64 (u8-vec-ref src (fx+ (fx* yp w) xm)))) (p21 (f64 (u8-vec-ref src (fx+ (fx* yp w) x)))) (p22 (f64 (u8-vec-ref src (fx+ (fx* yp w) xp))))
-                (sc 4.901960784313726e-4)
-                (gx (f64* (f64+ (f64+ (f64- p02 p00) (f64- p22 p20)) (f64* 2.0 (f64- p12 p10))) sc))
-                (gy (f64* (f64+ (f64+ (f64- p20 p00) (f64- p22 p02)) (f64* 2.0 (f64- p21 p01))) sc))
-                (o (fx+ (fx* y w) x)))
-           (ref-sobel-tensor src w h y (fx+ x 1)
-             (f64-vec-set ix2 o (f64* gx gx)) (f64-vec-set iy2 o (f64* gy gy)) (f64-vec-set ixy o (f64* gx gy)))))))
+  ;; Find whether a corner has the requested x coordinate.
+  (def has-corner-x? ((cs (vec vis/Corner)) (i i64) (n i64) (wx i64)) -> bool (bounds/has-corner-x? cs i n wx))
 
-  ;; Checks Harris response matches independent Gaussian-blurred structure tensor across every pixel [i..n) within tol.
-  (def- ref-resp-match? ((r f64-vec) (sxx f64-vec) (syy f64-vec) (sxy f64-vec) (k f64) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let* ((a (f64-vec-ref sxx i)) (b (f64-vec-ref syy i)) (d (f64-vec-ref sxy i))
-             (tr (f64+ a b))
-             (want (f64- (f64- (f64* a b) (f64* d d)) (f64* k (f64* tr tr))))
-             (got (f64-vec-ref r i)))
-        (if (vc0/f64-le (vc0/f64-abs (f64- got want)) 1.0e-15)
-          (ref-resp-match? r sxx syy sxy k (fx+ i 1) n)
-          nil))))
+  ;; Check each corner against the response at its coordinates.
+  (def corners-match-resp? ((cs (vec vis/Corner)) (rmap f64-vec) (w i64) (i i64) (n i64)) -> bool (bounds/corners-match-resp? cs rmap w i n))
 
-  ;; True iff Corner vector cs contains a corner with exact x coordinate wx.
-  (def has-corner-x? ((cs (vec vis/Corner)) (i i64) (n i64) (wx i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (vis/corner-x (vec-ref cs i)) wx) t)
-      (t (has-corner-x? cs (fx+ i 1) n wx))))
-
-  ;; Checks every corner in cs equals response map rmap at (x, y) bit-for-bit.
-  (def corners-match-resp? ((cs (vec vis/Corner)) (rmap f64-vec) (w i64) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let* ((c (vec-ref cs i))
-             (idx (fx+ (fx* (vis/corner-y c) w) (vis/corner-x c))))
-        (if (= (f64->bits (vis/corner-response c)) (f64->bits (f64-vec-ref rmap idx)))
-          (corners-match-resp? cs rmap w (fx+ i 1) n)
-          nil))))
-
-  ;; Counts lanes in rmap[i..n) strictly greater than thresh.
-  (def- count-resp-gt ((rmap f64-vec) (thresh f64) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc
-      (count-resp-gt rmap thresh (fx+ i 1) n (if (f64> (f64-vec-ref rmap i) thresh) (fx+ acc 1) acc))))
-
-  ;; Pins left/right clamp-pad halos, exact corner x coordinates, and center-range ends [nms-r, w-nms-r) against an independent oracle.
-  (def test-harris-boundary-oracle () -> bool
-    (let* ((w 24) (h 16) (px (fx* w h)) (lim (vis/vision-default-limits))
-           (d (fill-lcg (u8-vec-make px 0) 0 px 98765))
-           (g (vis/make-grayimg w h d))
-           (rmap (ok-fv (vis/vision-harris-response g 1.5 0.04) "harris-oracle-resp"))
-           (ts (ref-sobel-tensor d w h 0 0 (f64-vec-make px 0.0) (f64-vec-make px 0.0) (f64-vec-make px 0.0)))
-           (sxx (ok-fv (vc/vision-gaussian-blur-f64-buf (vec-ref ts 0) w h 1.5 'clamp) "harris-oracle-sxx"))
-           (syy (ok-fv (vc/vision-gaussian-blur-f64-buf (vec-ref ts 1) w h 1.5 'clamp) "harris-oracle-syy"))
-           (sxy (ok-fv (vc/vision-gaussian-blur-f64-buf (vec-ref ts 2) w h 1.5 'clamp) "harris-oracle-sxy"))
-           (cs0 (ok-cs (vis/vision-harris-corners-opts g 1.5 0.04 0.0 0 100000 lim) "harris-oracle-nms0"))
-           (g40 (vis/make-grayimg 40 24 (fill-lcg (u8-vec-make 960 0) 0 960 13579)))
-           (r40 (ok-fv (vis/vision-harris-response g40 1.5 0.04) "harris-oracle-r40"))
-           (c40 (ok-cs (vis/vision-harris-corners-opts g40 1.5 0.04 0.0 0 100000 lim) "harris-oracle-c40"))
-           ;; Symmetric 3x3 bright dot centered at (12, 8) on flat dark background -> unique global max at exact (12, 8).
-           (dot (vis/make-grayimg w h (draw-rect (u8-vec-make px 20) w 11 7 14 10 250 7 11)))
-           (csd (ok-cs (vis/vision-harris-corners-opts dot 1.5 0.04 0.0 1 10 lim) "harris-oracle-dot"))
-           (c0 (vec-ref csd 0)))
-      (assert! (ref-resp-match? rmap sxx syy sxy 0.04 0 px) "Harris response matches independent Sobel+Gauss oracle at all columns including x=0,w-1")
-      (assert! (and (has-corner-x? cs0 0 (vec-len cs0) 0) (has-corner-x? cs0 0 (vec-len cs0) (fx- w 1)))
-               "Harris corners cover exact boundary columns x=0 and x=w-1 at nms=0")
-      (assert! (and (fx= (vec-len cs0) (count-resp-gt rmap 0.0 0 px 0))
-                    (corners-match-resp? cs0 rmap w 0 (vec-len cs0)))
-               "Harris nms=0 24x16 corners match vision-harris-response bit-for-bit at every pixel")
-      (assert! (and (has-corner-x? c40 0 (vec-len c40) 39)
-                    (fx= (vec-len c40) (count-resp-gt r40 0.0 0 960 0))
-                    (corners-match-resp? c40 r40 40 0 (vec-len c40)))
-               "Harris nms=0 40x24 corners match vision-harris-response bit-for-bit including right edge")
-      (assert! (and (fx>= (vec-len csd) 1) (fx= (vis/corner-x c0) 12) (fx= (vis/corner-y c0) 8))
-               "Harris symmetric 3x3 dot peak lands at exact (12, 8)")
-      t)))
+  ;; Run the independent Harris boundary and corner checks.
+  (def test-harris-boundary-oracle () -> bool (bounds/test-harris-boundary-oracle)))

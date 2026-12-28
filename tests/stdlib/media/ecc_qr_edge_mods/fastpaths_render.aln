@@ -1,0 +1,51 @@
+;;; tests/stdlib/media/ecc_qr_edge_mods/fastpaths_render.aln -- QR render boundaries and shared fixed-transcript fixtures.
+
+(module ecc_qr_edge_mods.fastpaths_render
+  (export fp-hex png-row-edges? fp-add fp-pay fp-matrix fp-renders)
+  (import result :as r)
+  (import qr.qr :as qr)
+  (import qr.qr_layout :as q)
+  (import qr.qr_render :as rn)
+
+  ;; Hex for the fixed-output transcript below.
+  (def fp-hex ((x str) (i i64) (out !strbuf)) -> str
+    (if (fx= i (len x)) (strbuf-to-str out)
+      (let ((b (byte x i)) (a "0123456789abcdef"))
+        (fp-hex x (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte a (fxshr b 4))) (byte a (fxand b 15)))))))
+
+  ;; Leaves a light module at row end and a nonbinary dark module at the start of the next row.
+  (def png-row-edges? () -> bool
+    (let ((m (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 441 0) 3 1) 21 2) 440 1)))
+      (match (rn/qr-png 21 m 1 0 (q/qr-default-limits))
+        ((r/Ok raw)
+         (equal (fp-hex (sha256 raw) 0 (strbuf-new 64)) "352a48e97acf5aeb926aee8de8dffbf37f676a5e5443d5dd3355de46a9372a12"))
+        (_ nil))))
+
+  ;; Adds one result, distinguishing an exact error from output.
+  (def fp-add ((out !strbuf) (x (r/Result str str))) -> !strbuf
+    (match x ((r/Ok v) (strbuf-push-str! out (sha256 (cat "O" v))))
+             ((r/Err e) (strbuf-push-str! out (sha256 (cat "E" e))))))
+
+  ;; Deterministic numeric, alphanumeric or arbitrary-byte payload.
+  (def fp-pay ((kind i64) (i i64) (n i64) (seed i64) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out)
+      (fp-pay kind (fx+ i 1) n seed (strbuf-push-byte! out
+        (cond ((fx= kind 0) (fx+ 48 (fxmod (fx+ seed (fx* i 7)) 10)))
+              ((fx= kind 1) (byte "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:" (fxmod (fx+ seed (fx* i 13)) 45)))
+              (t (fxand (fx+ seed (fx* i 37)) 255)))))))
+
+  ;; Patterned render matrix, including values other than 0 and 1.
+  (def fp-matrix ((out !u8-vec) (i i64) (kind i64)) -> u8-vec
+    (if (fx= i (len out)) out
+      (fp-matrix (u8-vec-set out i (cond ((fx= kind 0) (fxand i 1)) ((fx= kind 1) (at (vec 0 1 2 255) (fxmod i 4)))
+                                         ((fx= kind 2) 0) (t 1))) (fx+ i 1) kind)))
+
+  ;; Renderer boundaries: quiet zones around each coordinate width, and scales around each word-store width.
+  (def fp-renders ((i i64) (out !strbuf)) -> !strbuf
+    (if (fx= i 36) out
+      (let* ((n (if (fx< i 24) 21 177)) (m (fp-matrix (u8-vec-make (fx* n n) 0) 0 (fxmod i 4)))
+             (quiet (at (vec 0 1 4 9 10 99 100 1000 8192 3 5 4) (fxmod i 12)))
+             (scale (at (vec 1 2 3 4 5 7 8 9 16 17 6 4) (fxmod i 12))) (lim (qr/qr-default-limits))
+             ((o1 !strbuf) (fp-add out (rn/qr-ascii n m quiet lim)))
+             ((o2 !strbuf) (fp-add o1 (rn/qr-svg n m scale quiet lim))))
+        (fp-renders (fx+ i 1) (fp-add o2 (rn/qr-png n m scale quiet lim)))))))

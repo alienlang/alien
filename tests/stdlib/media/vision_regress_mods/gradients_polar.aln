@@ -1,0 +1,43 @@
+;;; tests/stdlib/media/vision_regress_mods/gradients_polar.aln -- Scalar-versus-vector magnitude and angle checks over ramps and extremes.
+
+(module vision_regress_mods.gradients_polar
+  (export ramp-f64 polar-sweep polar-extremes)
+  (import vision.vision_core :as vc0)
+  (import vision_regress.common :only (assert!))
+
+  ;; Ramp of n lanes from lo by step.
+  (def ramp-f64 ((d !f64-vec) (i i64) (lo f64) (step f64)) -> f64-vec
+    (if (fx>= i (f64-vec-len d)) d (ramp-f64 (f64-vec-set d i (f64+ lo (f64* (f64 i) step))) (fx+ i 1) lo step)))
+
+  ;; Lanes [i, ..) of the vectorized norm and angle have the bits of the scalar functions.
+  (def- polar-same? ((m f64-vec) (a f64-vec) (y f64) (xs f64-vec) (i i64)) -> bool
+    (or (fx>= i (f64-vec-len xs))
+        (let ((x (f64-vec-ref xs i)))
+          (and (u64= (f64->bits (f64-vec-ref m i)) (f64->bits (vc0/f64-hypot x y)))
+               (u64= (f64->bits (f64-vec-ref a i)) (f64->bits (vc0/f64-atan2 y x)))
+               (polar-same? m a y xs (fx+ i 1))))))
+
+  ;; Checks gradient rows y = v, v + 31, ... against every x in a ramp through zero.
+  (def polar-sweep ((v i64) (xs f64-vec)) -> bool
+    (if (fx> v 4080)
+      t
+      (let* ((n (f64-vec-len xs))
+             (y (f64 v))
+             (ys (f64-vec-make n y)))
+        (assert! (polar-same? (vc0/int-hypot-span! (f64-vec-make n 0.0) xs ys 0 n) (vc0/int-atan2-span! (f64-vec-make n 0.0) ys xs 0 n) y xs 0)
+                 "gradient magnitude and angle bits")
+        (polar-sweep
+          (cond
+            ((and (fx>= v -3) (fx< v 3)) (fx+ v 1))
+            ((fx< v -3) (vc0/min-i64 -3 (fx+ v 31)))
+            (t (fx+ v 31)))
+          xs))))
+
+  ;; Norm and angle of every pair of the integers in xs, y taken from lane i on. Some quotients are below 1e-300, where
+  ;; multiplying by 1e300 no longer reaches 1 and so gives no exact sign.
+  (def polar-extremes ((xs f64-vec) (i i64)) -> bool
+    (or (fx>= i (f64-vec-len xs))
+        (let* ((n (f64-vec-len xs)) (y (f64-vec-ref xs i)) (ys (f64-vec-make n y)))
+          (assert! (polar-same? (vc0/int-hypot-span! (f64-vec-make n 0.0) xs ys 0 n) (vc0/int-atan2-span! (f64-vec-make n 0.0) ys xs 0 n) y xs 0)
+                   (cat "magnitude and angle bits of extreme integers, y lane " (str i)))
+          (polar-extremes xs (fx+ i 1))))))

@@ -1292,6 +1292,14 @@
       "tests/stdlib/media/svg_parse_w8q_mods/swar_sweeps_ws.aln"
       "tests/stdlib/media/vision_oracle_mods/dumps_outputs.aln"
       "tests/stdlib/media/vision_oracle_mods/dumps_primitives.aln"
+      "tests/stdlib/media/dsp/spectral_dynamics_mods/dynamics.aln"
+      "tests/stdlib/media/dsp/spectral_dynamics_mods/oscillators.aln"
+      "tests/stdlib/media/ecc_qr_edge_mods/fastpaths_decode.aln"
+      "tests/stdlib/media/ecc_qr_edge_mods/fastpaths_render.aln"
+      "tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_oracle_boundaries.aln"
+      "tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_oracle_tensor.aln"
+      "tests/stdlib/media/vision_regress_mods/gradients_planes.aln"
+      "tests/stdlib/media/vision_regress_mods/gradients_polar.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

@@ -1,95 +1,41 @@
 ;;; tests/stdlib/media/ecc_qr_edge_test.aln ecc_qr_edge_mods.fastpaths -- topic module for ecc_qr_edge_test.aln.
 
 (module ecc_qr_edge_mods.fastpaths
+  (export fp-hex png-row-edges? fp-add fp-pay fp-matrix fp-renders fp-segs
+          fp-round fp-route fp-routes fastpaths?)
+  (import ecc_qr_edge_mods.fastpaths_render :as rend)
+  (import ecc_qr_edge_mods.fastpaths_decode :as dec)
   (import result :as r)
-  (import qr.qr :as qr)
-  (import qr.qr_layout :as q)
-  (import qr.qr_decode :as d)
-  (import qr.qr_segments :as seg)
-  (import qr.qr_render :as rn)
-  (export fp-hex png-row-edges? fp-add fp-pay fp-matrix fp-renders fp-segs fp-round fp-route fp-routes fastpaths?)
 
-  ;; Hex for the fixed-output transcript below.
-  (def fp-hex ((x str) (i i64) (out !strbuf)) -> str
-    (if (fx= i (len x)) (strbuf-to-str out)
-      (let ((b (byte x i)) (a "0123456789abcdef"))
-        (fp-hex x (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte a (fxshr b 4))) (byte a (fxand b 15)))))))
+  ;; Append the fixed transcript bytes as hexadecimal.
+  (def fp-hex ((x str) (i i64) (out !strbuf)) -> str (rend/fp-hex x i out))
 
-  ;; Leaves a light module at row end and a nonbinary dark module at the start of the next row.
-  (def png-row-edges? () -> bool
-    (let ((m (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 441 0) 3 1) 21 2) 440 1)))
-      (match (rn/qr-png 21 m 1 0 (q/qr-default-limits))
-        ((r/Ok raw)
-         (equal (fp-hex (sha256 raw) 0 (strbuf-new 64)) "352a48e97acf5aeb926aee8de8dffbf37f676a5e5443d5dd3355de46a9372a12"))
-        (_ nil))))
+  ;; Check exact PNG bytes at a row boundary.
+  (def png-row-edges? () -> bool (rend/png-row-edges?))
 
-  ;; Adds one result, distinguishing an exact error from output.
-  (def fp-add ((out !strbuf) (x (r/Result str str))) -> !strbuf
-    (match x ((r/Ok v) (strbuf-push-str! out (sha256 (cat "O" v))))
-             ((r/Err e) (strbuf-push-str! out (sha256 (cat "E" e))))))
+  ;; Append the hash of a result, including its success or error tag.
+  (def fp-add ((out !strbuf) (x (r/Result str str))) -> !strbuf (rend/fp-add out x))
 
-  ;; Deterministic numeric, alphanumeric or arbitrary-byte payload.
-  (def fp-pay ((kind i64) (i i64) (n i64) (seed i64) (out !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str out)
-      (fp-pay kind (fx+ i 1) n seed (strbuf-push-byte! out
-        (cond ((fx= kind 0) (fx+ 48 (fxmod (fx+ seed (fx* i 7)) 10)))
-              ((fx= kind 1) (byte "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:" (fxmod (fx+ seed (fx* i 13)) 45)))
-              (t (fxand (fx+ seed (fx* i 37)) 255)))))))
+  ;; Generate deterministic payload bytes for the selected QR mode.
+  (def fp-pay ((kind i64) (i i64) (n i64) (seed i64) (out !strbuf)) -> str (rend/fp-pay kind i n seed out))
 
-  ;; Patterned render matrix, including values other than 0 and 1.
-  (def fp-matrix ((out !u8-vec) (i i64) (kind i64)) -> u8-vec
-    (if (fx= i (len out)) out
-      (fp-matrix (u8-vec-set out i (cond ((fx= kind 0) (fxand i 1)) ((fx= kind 1) (at (vec 0 1 2 255) (fxmod i 4)))
-                                         ((fx= kind 2) 0) (t 1))) (fx+ i 1) kind)))
+  ;; Fill a render matrix with the selected module pattern.
+  (def fp-matrix ((out !u8-vec) (i i64) (kind i64)) -> u8-vec (rend/fp-matrix out i kind))
 
-  ;; Renderer boundaries: quiet zones around each coordinate width, and scales around each word-store width.
-  (def fp-renders ((i i64) (out !strbuf)) -> !strbuf
-    (if (fx= i 36) out
-      (let* ((n (if (fx< i 24) 21 177)) (m (fp-matrix (u8-vec-make (fx* n n) 0) 0 (fxmod i 4)))
-             (quiet (at (vec 0 1 4 9 10 99 100 1000 8192 3 5 4) (fxmod i 12)))
-             (scale (at (vec 1 2 3 4 5 7 8 9 16 17 6 4) (fxmod i 12))) (lim (qr/qr-default-limits))
-             ((o1 !strbuf) (fp-add out (rn/qr-ascii n m quiet lim)))
-             ((o2 !strbuf) (fp-add o1 (rn/qr-svg n m scale quiet lim))))
-        (fp-renders (fx+ i 1) (fp-add o2 (rn/qr-png n m scale quiet lim))))))
+  ;; Append the render boundary cases to the transcript.
+  (def fp-renders ((i i64) (out !strbuf)) -> !strbuf (rend/fp-renders i out))
 
-  ;; Segment streams biased toward every mode, so invalid groups, truncation and budgets all reach the decoder.
-  (def fp-segs ((i i64) (out !strbuf)) -> !strbuf
-    (if (fx= i 360) out
-      (let* ((n (fxmod (fx* i 29) 80)) (s (fp-pay 2 0 n (fx* i 101) (strbuf-new 80)))
-             (s2 (if (fx= n 0) s (cat (bytes-byte (at (vec 16 32 64 112 0 255) (fxmod i 6))) (sub s 1 n)))))
-        (fp-segs (fx+ i 1) (fp-add out (seg/qr-segments s2 (fx+ 1 (fxmod i 40)) (at (vec 0 1 10 100 4096 7000) (fxmod i 6))))))))
+  ;; Append the segment decoder boundary cases to the transcript.
+  (def fp-segs ((i i64) (out !strbuf)) -> !strbuf (dec/fp-segs i out))
 
-  ;; Encodes then decodes boundary lengths in each mode across count-width bands.
-  (def fp-round ((i i64) (out !strbuf)) -> !strbuf
-    (if (fx= i 90) out
-      (let* ((kind (fxmod i 3)) (v (at (vec 1 9 10 26 27 40) (fxmod (fx/ i 3) 6)))
-             (n (fx+ (fxmod i 17) (fx* (fx/ i 18) 300))) (mode (at (vec 'numeric 'alphanumeric 'byte) kind)))
-        (match (qr/qr-options v 'L mode (fxand i 7) (qr/qr-default-limits))
-          ((r/Err e) (fp-round (fx+ i 1) (fp-add out (r/Err e))))
-          ((r/Ok o)
-           (match (qr/qr-encode-opts (fp-pay kind 0 n i (strbuf-new n)) o)
-             ((r/Err e) (fp-round (fx+ i 1) (fp-add out (r/Err e))))
-             ((r/Ok c)
-              (let* (((o1 !strbuf) (strbuf-push-str! out (sha256 (bytes-from-tvec (qr/qrcode-modules c) 0 (len (qr/qrcode-modules c)))))))
-                (fp-round (fx+ i 1) (fp-add o1 (d/qr-decode-matrix (qr/qrcode-size c) (qr/qrcode-modules c))))))))))))
+  ;; Append the boundary-length encode/decode cases to the transcript.
+  (def fp-round ((i i64) (out !strbuf)) -> !strbuf (dec/fp-round i out))
 
-  ;; Routes for every version, plus all-zero and non-binary hostile templates.
-  (def fp-route ((x i32-vec) (i i64) (out !strbuf)) -> !strbuf
-    (if (fx= i (i32-vec-len x)) (strbuf-push-str! out (sha256 (str i)))
-      (fp-route x (fx+ i 1) (strbuf-push-u32! out (i32-vec-ref x i)))))
+  ;; Append a route and the hash of its length to the transcript.
+  (def fp-route ((x i32-vec) (i i64) (out !strbuf)) -> !strbuf (dec/fp-route x i out))
 
-  ;; Walks the route boundaries at each version.
-  (def fp-routes ((v i64) (out !strbuf)) -> !strbuf
-    (if (fx= v 41) out
-      (let* ((n (fx+ 17 (fx* v 4))) (lay (q/qr-layout v (fxand v 3)))
-             ((o1 !strbuf) (fp-route (q/qr-route lay (q/qr-template v n)) 0 out))
-             ((o2 !strbuf) (fp-route (q/qr-route lay (u8-vec-make (fx* n n) 0)) 0 o1)))
-        (fp-routes (fx+ v 1) (fp-route (q/qr-route lay (fp-matrix (u8-vec-make (fx* n n) 0) 0 1)) 0 o2)))))
+  ;; Append route cases for every QR version to the transcript.
+  (def fp-routes ((v i64) (out !strbuf)) -> !strbuf (dec/fp-routes v out))
 
-  ;; Pins exact render, segment, matrix and route bytes so a broken word-wide fast path cannot pass unnoticed.
-  (def fastpaths? () -> bool
-    (let* (((o1 !strbuf) (fp-renders 0 (strbuf-new 8192))) ((o2 !strbuf) (fp-segs 0 o1))
-           ((o3 !strbuf) (fp-round 0 o2)) ((o4 !strbuf) (fp-routes 1 o3)))
-      (equal (fp-hex (sha256 (strbuf-to-str o4)) 0 (strbuf-new 64)) "d6eb96d69c9d516ec9ee17f9dc3b451bad1725b75fc1af58d6046e00180de9b5")))
-
-)
+  ;; Check the combined fixed-output transcript hash.
+  (def fastpaths? () -> bool (dec/fastpaths?)))
