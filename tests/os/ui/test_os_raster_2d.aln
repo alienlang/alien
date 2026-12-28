@@ -216,10 +216,21 @@
                   "dl-stroke-rrect negative rad with positive thick matches direct stroke-rrect!")))
     14))
 
+;; Use fixed digests to check little-endian pixel order, the index mix, and partial-pixel fallback.
+(def- test-fnv56-vectors () -> i64
+  (let* ((_ (need (= (r/rgba-fnv1a-56 (u8-vec-make 0 0)) 60390274594807237) "FNV56 empty buffer"))
+         (_ (need (= (r/rgba-fnv1a-56 (u8-vec-from-list '(255))) 2047574606) "FNV56 one-byte fallback"))
+         (_ (need (= (r/rgba-fnv1a-56 (u8-vec-from-list '(255 128))) 3995003466) "FNV56 two-byte fallback"))
+         (_ (need (= (r/rgba-fnv1a-56 (u8-vec-from-list '(255 128 1))) 631952401) "FNV56 three-byte fallback"))
+         (_ (need (= (r/rgba-fnv1a-56 (u8-vec-from-list '(255 128 1 171))) 69091554902443869) "FNV56 one pixel"))
+         (_ (need (= (r/rgba-fnv1a-56 (u8-vec-from-list '(0 128 255 1 255 128 0 170))) 20633296930643703)
+                  "FNV56 two pixels")))
+    6))
+
 ;; Entrypoint running all os.raster_2d headless tests.
 (def main () -> i64 !io
   (let ((n (fx+ (fx+ (test-basics-and-blending) (test-display-list-parity))
-                (test-alpha-and-bounds-regressions))))
+                (fx+ (test-alpha-and-bounds-regressions) (test-fnv56-vectors)))))
     (progn
       (print (cat "test_os_raster_2d: " (str n) " checks ok"))
       (print "ALL_TESTS_PASSED")

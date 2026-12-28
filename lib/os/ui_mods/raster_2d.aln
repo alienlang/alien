@@ -488,20 +488,20 @@
     (if (fx>= i n) h
       (rgba-fnv32-loop buf (fx+ i 1) n (fxand (fx* (fxxor h (u8-vec-ref buf i)) 16777619) 4294967295))))
   (def rgba-fnv1a-32 ((buf u8-vec)) -> i64 (rgba-fnv32-loop buf 0 (u8-vec-len buf) 2166136261))
+  ;; Hash one little-endian pixel per step. The caller checks four-byte alignment.
+  ;; The upper digest lane only retains 24 bits, so keep its seed and updates reduced.
   (def- rgba-fnv56-loop ((buf u8-vec) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64
     (if (fx>= i n)
-      (fxor (fxshl (fxand h2 16777215) 32) (fxand h1 4294967295))
-      (let* ((px (fxor (u8-vec-ref buf i)
-                       (fxor (fxshl (u8-vec-ref buf (fx+ i 1)) 8)
-                             (fxor (fxshl (u8-vec-ref buf (fx+ i 2)) 16)
-                                   (fxshl (u8-vec-ref buf (fx+ i 3)) 24)))))
-             (x1 (fxand (fx* (fxxor h1 (fxand px 65535)) 16777619) 4294967295))
+      (fxor (fxshl h2 32) h1)
+      (let* ((px (u8-vec-u32-at buf i))
+             (lo (fxand px 65535))
+             (x1 (fxand (fx* (fxxor h1 lo) 16777619) 4294967295))
              (x1b (fxand (fx* (fxxor x1 (fxshr px 16)) 16777619) 4294967295))
-             (x2 (fxand (fx* (fxxor h2 (fxand (fx+ px i) 65535)) 16777619) 4294967295)))
+             (x2 (fxand (fx* (fxxor h2 (fxand (fx+ lo i) 65535)) 16777619) 16777215)))
         (rgba-fnv56-loop buf (fx+ i 4) n x1b x2))))
   (def rgba-fnv1a-56 ((buf u8-vec)) -> i64
     (let ((n (u8-vec-len buf)))
-      (if (fx= (fxand n 3) 0) (rgba-fnv56-loop buf 0 n 2166136261 2463534242) (rgba-fnv1a-32 buf))))
+      (if (fx= (fxand n 3) 0) (rgba-fnv56-loop buf 0 n 2166136261 14060706) (rgba-fnv1a-32 buf))))
   (def- u8v-to-sb-loop ((buf u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
       (u8v-to-sb-loop buf (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref buf i)))))
