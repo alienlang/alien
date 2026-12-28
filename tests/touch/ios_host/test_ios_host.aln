@@ -635,11 +635,12 @@
 
 ;; ---- iOS objects ----
 
-;; Compiles the shipped host for a target and links it beside the SDK app, whose hosted object has a runtime of its own.
+;; Compiles the shipped host and links it beside the typed SDK app to catch symbol collisions.
 (def- ios-object ((tmp str) (target str) (platform str) (ld (? str))) -> i64 (!exec !io)
   (let* ((out (lambda ((n str)) -> str (cat tmp "/" n "-" target ".o"))) (flags (list "--hidden" "--target" target "--minos" "17.0")))
     (command (list "timeout" "300" "build/alien-run" "--lib-dir" "lib" (cat (host-dir) "/join_host.aln") "objects" (s31a) target "17.0" (cat tmp "/" target "-")))
-    (alien (append (strict) (append flags (list "-O2" "--file" "ext/touch/ios/sdk/app_main.aln" "--out-obj" (out "app")))))
+    (command (list "timeout" "180" "build/alien-run" "--lib-dir" "lib" "ext/touch/ios/sdk/build_app.aln"
+                   (s31a) target (out "app") "ext/touch/ios/sdk" "ext/touch/ios/sdk/app_main.als"))
     (alien (append flags (list "--alien-s" "--allow-extern-c" "-O2" "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" (out "sdk"))))
     (if (null ld) nil
       (command (list "timeout" "60" ld "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup" "-dead_strip" "-e" "_am_touch_sdk_main"

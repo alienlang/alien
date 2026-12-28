@@ -8,7 +8,7 @@
   (def- read-sources ((names (list str)) (m (map str str))) -> (map str str) !fs-ro
     (if (null names) m
       (let ((name (car names)))
-        (read-sources (cdr names) (map-put m name (read-file (cat (if (equal name "app_scene.aln") "ext/touch/ios/sdk/" "ext/touch/ios/") name)))))))
+        (read-sources (cdr names) (map-put m name (read-file (cat (if (equal name "app_bench.als") "ext/touch/ios/sdk/" "ext/touch/ios/") name)))))))
 
   (def- space? ((b i64)) -> bool (or (= b 32) (= b 10)))
   (def- word? ((b i64)) -> bool (or (= b 95) (and (>= b 48) (<= b 57)) (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90))))
@@ -60,7 +60,7 @@
 
   ;; Run all source checks.
   (def run-source () -> i64 (!fs-ro !io)
-    (let ((src (read-sources (list "am_ios_reconciler.c" "am_uikit_leaf_s.aln" "app_scene.aln") (map))))
+    (let ((src (read-sources (list "am_ios_reconciler.c" "am_uikit_leaf_s.aln" "app_bench.als") (map))))
       (self-test)
       (pins/check-host-pins src)
       (print (cat "[PASS] UIKit source text: symbol names and " (str (check-rows (c/source-contracts) src 0)) " contracts of code that needs UIKit"))

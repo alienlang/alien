@@ -1,0 +1,69 @@
+#!/usr/bin/env alien-run
+;;; Build the SDK or AlienPic entry without linking the hosted Alien runtime.
+
+(import sh :as sh)
+
+;; Keep only the shared host declarations and leaves that the apps call. The host's
+;; own state, entry point, symbol object and other parts must not enter the app object.
+(def- shared () -> (list str)
+  (list "herorect" "animout" "host" "msg" "c_sel" "c_class" "c_class_of" "c_alloc_pair" "c_register_pair"
+        "c_add_method" "c_protocol" "c_alloc_protocol" "c_register_protocol" "c_adopt"
+        "c_retain" "c_release" "c_mark" "c_marked" "c_pool_push" "c_pool_pop"
+        "c_after_f" "c_time" "c_calloc" "c_free" "c_string" "c_log" "c_log_number"
+        "e_view_epoch" "e_frame_seq" "e_register_aot" "send" "send-1" "send-2" "send-3"
+        "send-f2" "send-f4" "to-host" "to-words" "load-word" "log-text-format" "log-line"
+        "invocation" "fetch" "set-arg" "args-at"))
+
+;; Check every requested form was supplied by the host join.
+(def- remove-name ((name str) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal name (car xs)) (cdr xs)) (t (cons (car xs) (remove-name name (cdr xs))))))
+
+;; The host join owns file order. Select the first definition of each required name.
+(def- select ((forms (list any)) (pending (list str)) (acc (list str))) -> str
+  (if (null forms)
+    (if (null pending) (bytes-concat (reverse acc)) (error (cat "Shared iOS host forms missing: " (str pending))))
+    (let* ((form (car forms)) (name (if (and (pairp form) (symbolp (nth 1 form))) (str (nth 1 form)) "")))
+      (if (member name pending)
+        (select (cdr forms) (remove-name name pending) (cons (cat (format-sexp form) "\n") acc))
+        (select (cdr forms) pending acc)))))
+
+;; A failed subcommand must not leave a successful-looking app build.
+(def- checked ((args (list str))) -> i64 (!exec !io)
+  (let ((r (sh/exec-cmd args "")))
+    (if (= (at r 0) 0) 0 (progn (print-err (cat (str args) "\n" (at r 1) (at r 2))) 1))))
+
+;; Join the selected entry and any test-only bridge leaves.
+(def- entry-source ((paths (list str))) -> str !fs-ro
+  (if (null paths) "" (cat (read-file (car paths)) "\n" (entry-source (cdr paths)))))
+
+;; Join the shared forms with app-local code and one entry file. Tests may supply a different app directory or entry.
+(def- build ((alien str) (target str) (out str) (app str) (entries (list str))) -> i64 (!exec !io !fs !fs-ro !try)
+  (let* ((sdk (sh/getenv-or "IOS_APP_SHARED" "ext/touch/ios/sdk"))
+         (runner (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+         ;; macOS has neither command, and a build does not depend on a limit.
+         (timer (or (sh/which "gtimeout") (sh/which "timeout")))
+         (limit (lambda ((secs str)) -> (list str) (if (null timer) nil (list timer secs)))))
+    (sh/with-temp-dir "ios-app-src"
+      (lambda ((tmp str)) -> i64
+        (let* ((host (cat tmp "/host.als")) (src (cat tmp "/app.als"))
+               (rc (checked (append (limit "60") (list runner "--lib-dir" "lib" "ext/touch/ios/host/join_host.aln" "join" host)))))
+          (if (not (= rc 0)) rc
+            (progn
+              (write-file src (cat (select (parse-lisp (read-file host)) (shared) nil) "\n"
+                                   (read-file (cat sdk "/app_c.als")) "\n" (read-file (cat sdk "/app_rt.als")) "\n"
+                                   (if (sh/file-p (cat app "/app_scene.als"))
+                                     (cat (read-file (cat app "/app_scene.als")) "\n" (read-file (cat app "/app_bench.als")))
+                                     (read-file (cat app "/alienpic_launch.als"))) "\n" (entry-source entries)))
+              (checked (append (limit "120")
+                         (append (list alien "--alien-s" "--allow-extern-c" "--allow-static-mut"
+                                       "--allow-fp-simd" "--hidden" "-Os" "--target" target)
+                                 ;; x86-64 uses the runtime double; the shipped arm64 ABI is verified below.
+                                 (if (equal target "x86-64-linux")
+                                   (list "--file" src "--out-obj" out)
+                                   (list "--verify-ir" "--minos" "17.0" "--file" src "--out-obj" out))))))))))))
+
+;; App, entry, and output paths are relative to the repository root unless absolute.
+(def xa-cli-main () -> i64 (!exec !io !fs !fs-ro !try)
+  (let ((v (sys-argv)))
+    (if (>= (len v) 6) (build (at v 1) (at v 2) (at v 3) (at v 4) (cdr (cdr (cdr (cdr (cdr v))))))
+      (progn (print-err "usage: build_app.aln ALIEN TARGET OUT.o APP_DIR ENTRY.als [EXTRA.als ...]") 2))))

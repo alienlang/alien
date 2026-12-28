@@ -170,7 +170,7 @@ xcodebuild \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-For an embedded AOT app, add the emitted C file, generated with the symbol prefix `alien_touch_aot`, and build `app_aot.aln` instead of `app_main.aln`. Add `--bench-scroll` to the scheme launch arguments to time 3,000 synchronous UIKit scroll turns and print the result.
+For an embedded AOT app, add the emitted C file, generated with the symbol prefix `am_touch_aot`, and build `app_aot.als` instead of `app_main.als`. Add `--bench-scroll` to the scheme launch arguments to time 3,000 synchronous UIKit scroll turns and print the result.
 
 ## Build the Android SDK/NDK app
 

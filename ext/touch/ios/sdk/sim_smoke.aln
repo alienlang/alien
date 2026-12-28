@@ -85,6 +85,7 @@
          (app-o (cat (Tools-out ctx) "/sdk_app_" tag ".o"))
          (symbols-o (cat (Tools-out ctx) "/sdk_symbols_" tag ".o"))
          (sim-symbols-o (cat (Tools-out ctx) "/sdk_sim_symbols.o"))
+         (projection-o (cat (Tools-out ctx) "/sdk_projection.o"))
          (core-leaf-o (cat (Tools-out ctx) "/am_core_leaf_s_" tag ".o"))
          (aot-leaf-o (cat (Tools-out ctx) "/am_core_aot_leaf_s_" tag ".o"))
          (anim-leaf-o (cat (Tools-out ctx) "/am_anim_abi_" tag ".o"))
@@ -114,17 +115,25 @@
          (_ (checked (timed-command (Tools-timeout-bin ctx) "120"
                        (list (if (sh/file-p "build/alien-run") "build/alien-run" (need "alien-run")) "--lib-dir" "lib"
                              "ext/touch/ios/host/join_host.aln" "objects" alien "aarch64-apple-ios-sim" "17.0" uikit-host))))
-         ;; The app itself: the debug build runs the live checks before a smoke report.
-         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
-                       (list alien "--no-macro-cache" "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try"
-                             "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "--lib-dir" "lib" "-O2" "--file"
-                             (cat "ext/touch/ios/sdk/" (if release "app_main" "sim_projection") ".aln") "--out-obj" app-o))))
          ;; What only the shell of a debug build refers to.
          (dev-o (cat uikit-host "uikit_host_dev.o"))
          (_ (if release 0
               (checked (timed-command (Tools-timeout-bin ctx) "120"
                          (list (if (sh/file-p "build/alien-run") "build/alien-run" (need "alien-run")) "--lib-dir" "lib"
                                "ext/touch/ios/host/join_host.aln" "dev" alien "aarch64-apple-ios-sim" "17.0" uikit-host)))))
+         ;; Both legs use the typed app. Only debug links the hosted projection check.
+         (sdk-dir "ext/touch/ios/sdk")
+         (runner (if (sh/file-p "build/alien-run") "build/alien-run" (need "alien-run")))
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "180"
+                       (append (list runner "--lib-dir" "lib" (cat sdk-dir "/build_app.aln")
+                                     (sh/getenv-or "S31A_ALIEN" alien) "aarch64-apple-ios-sim" app-o sdk-dir
+                                     (cat sdk-dir (if release "/app_main.als" "/sim_entry.als")))
+                               (if release nil (list (cat sdk-dir "/sim_access.als")))))))
+         (_ (if release nil
+              (checked (timed-command (Tools-timeout-bin ctx) "60"
+                         (list alien "--no-macro-cache" "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try"
+                               "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "--lib-dir" "lib" "-O2" "--file"
+                               (cat sdk-dir "/sim_projection.aln") "--out-obj" projection-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                              "-O2" "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" symbols-o))))
@@ -197,7 +206,7 @@
                                      (cat uikit-host "uikit_host.o") (cat uikit-host "uikit_host_symbols.o") leaf-o)
                                (if release nil (list dev-o))))))
          (src (append (list stream-o)
-                      (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o sim-symbols-o))
+                      (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o sim-symbols-o projection-o))
                       (list "ext/touch/core/am_runtime.c"
                             core-leaf-o aot-leaf-o anim-leaf-o layout-leaf-o rec-leaf-o codec-leaf-o rt-leaf-o runtime-leaf-o vm-leaf-o
                             comb-o uikit-leaf-o nsv-o node-o app-o symbols-o))))
@@ -243,16 +252,20 @@
         (error (cat "simulator is not available: " udid)))))
 
 ;; Accept only an atomic report with first-window evidence and actual scroll work.
-(def- await-report ((path str) (attempts i64)) -> str (!fs-ro !exec !try)
+(def- await-report ((path str) (attempts i64) (uikit bool)) -> str (!fs-ro !exec !try)
   (let ((report (sh/read-file-or path "")))
     (if (equal report "")
       (if (> attempts 0)
-        (progn (checked (list "/bin/sleep" "1")) (await-report path (- attempts 1)))
+        (progn (checked (list "/bin/sleep" "1")) (await-report path (- attempts 1) uikit))
         (error (cat "timed out waiting for first window and scroll report: " path)))
       (let* ((r (json/decode report))
              (turns (json/jget-int (cdr r) "accepted_scroll_turns" 0)))
         (if (and (eq (car r) 'ok) (json/jget-bool (cdr r) "first_window_ready" nil)
-                 (numberp turns) (not (f64p turns)) (> turns 0))
+                 (numberp turns) (not (f64p turns)) (> turns 0)
+                 (or (not uikit)
+                     (and (= (json/jget-int (cdr r) "warmup" 0) 32)
+                          (= (json/jget-int (cdr r) "runs" 0) 30)
+                          (= (json/jget-int (cdr r) "turns_per_run" 0) 100))))
           (strings/trim report)
           (error (cat "invalid simulator report: " report)))))))
 
@@ -260,7 +273,7 @@
 (def- launch-app ((ctx Tools) (udid str) (id str) (label str)) -> i64 (!io !exec !fs-ro !try)
   (sim ctx "30" (list "launch" udid id "--sim-smoke"))
   (let* ((container (sim ctx "30" (list "get_app_container" udid id "data")))
-         (report (await-report (cat container "/Documents/sim-smoke.json") 30)))
+         (report (await-report (cat container "/Documents/sim-smoke.json") 30 (equal label "UIKit"))))
     (print (cat label ": " report))
     (sim ctx "30" (list "io" udid "screenshot" (cat (Tools-out ctx) "/" label ".png")))
     0))

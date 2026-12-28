@@ -2,7 +2,6 @@
 ;;; uikit_double.aln sets up, and logs what it returns.
 
 (import objc_rt :as o)
-(import app_scene :as a)
 (import sim_host :as h)
 
 ;; One log line.

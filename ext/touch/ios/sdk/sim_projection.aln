@@ -1,9 +1,7 @@
-;;; ext/touch/ios/sdk/sim_projection.aln -- Entry point of the simulator test build of the UIKit SDK app, and the live UIKit
-;;; checks that it runs before a smoke report. app_main.aln describes the link.
+;;; Live UIKit checks linked only into the simulator smoke build.
 (import touch.proto_ids :as p)
 
 (import objc_rt :as o)
-(import app_scene :as a)
 (import sim_host :as h)
 
 (extern-c index-key "am_uikit_s_node_index" ((buf c-ptr) (bytes i64) (cap i64) (stride i64) (key i64) (mode i64)) -> i64)
@@ -157,13 +155,4 @@
   (let ((passed (ffi-alloc-buf 8)))
     (o/guarded "projection check" (lambda () -> i64 (progn (ffi-write-i64 passed 0 (if (= (check-projection) 0) 1 0)) 0)))
     (let ((r (if (= (ffi-read-i64 passed 0) 1) 0 1))) (ffi-free-buf passed 8) r)))
-(def- hooks () -> a/Hooks !ffi (a/make-Hooks (ffi-callback on-tick ((ctx c-ptr)) -> void) (ffi-callback on-smoke () -> i32) 0))
-(def- on-tick ((ctx int)) -> i64 (!ffi !try) (a/tick ctx (hooks)))
-(def- on-scene ((self int) (cmd int) (scene int) (session int) (options int)) -> i64 (!ffi !try) (a/connect self scene (hooks)))
-
-;; Runs the app. UIKit does not return from this.
-(def- app-main ((argc i64) (argv int)) -> i64 !ffi
-  (a/run-app argc argv
-    (ffi-callback on-scene ((self c-ptr) (cmd c-ptr) (scene c-ptr) (session c-ptr) (options c-ptr)) -> void)))
-
-(export-c "am_touch_sdk_main" app-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
+(export-c "am_sdk_run_projection" on-smoke () -> i32 :on-error 1)
