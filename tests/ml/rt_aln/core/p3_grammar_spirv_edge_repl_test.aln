@@ -66,6 +66,159 @@
       '(0 1 0) (sim/buf-i32-to-list (get out "states")))
     (same "grammar advance sequence limit: error bits" '(1) (sim/buf-i32-to-list (get out "err_out")))))
 
+;; M1: advance row_map -1 skips silently while -2 errors, both with B=2.
+;; A third thread past B must stay skipped; the 999 canary must not be read.
+(def- check-advance-rowmap-m1 ((entry str) (row-map (list i64)) (want-err i64) (label str)) -> bool
+  (let ((out (grammar-launch label entry '(1 1 1) '(3 1 1)
+               (list (grammar-buf 'i32 '(0 1 777)) (grammar-buf 'i32 '(0 1))
+                     (grammar-buf 'i32 '(0 2 3 3 0 1 0 0 0 0 0 0))
+                     (grammar-buf 'i32 row-map) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 3)
+                     (sim/sim-arg-scalar 'u32 4) (sim/sim-arg-scalar 'u32 2) (grammar-buf 'u32 '(0))))))
+    (progn
+      (same (cat label ": states") '(2 1 777) (sim/buf-i32-to-list (get out "states")))
+      (same (cat label ": err") (list want-err) (sim/buf-i32-to-list (get out "err_out")))
+      t)))
+
+;; Tail loop must stop at V: with V=1 and four threads, only lane 0 runs.
+;; Bitmask bit 0 keeps lane 0 while bit 1 would mask the canary at index 1.
+(def- check-mask-tail ((entry str) (ty sym) (name str)) -> bool
+  (let ((out (grammar-launch (cat name " tail") entry '(1 1 1) '(4 1 1)
+               (list (grammar-buf ty '(111 222 333)) (grammar-buf 'i32 '(0 0 0)) (grammar-buf 'u32 '(1 555))
+                     (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1)
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 3)
+                     (grammar-buf 'u32 '(0))))))
+    (progn
+      (same (cat name " tail logits") '(111 222 333) (sim/buf-i32-to-list (get out "logits")))
+      (same (cat name " tail err") '(0) (sim/buf-i32-to-list (get out "err_out")))
+      t)))
+
+;; Wrong indexes need distinct rows, sequences, states and strides.
+(def- check-mask-distinct ((entry str) (ty sym) (ninf i64) (name str)) -> bool
+  (let ((out (grammar-launch (cat name " distinct") entry '(1 3 1) '(5 1 1)
+               (list (grammar-buf ty '(10 11 12 13 14 20 21 22 23 24 30 31 32 33 34))
+                     (grammar-buf 'i32 '(0 1 2 0)) (grammar-buf 'u32 '(0 555 31 666 21 777))
+                     (grammar-buf 'i32 '(2 0 1)) (sim/sim-arg-scalar 'u32 3) (sim/sim-arg-scalar 'u32 5)
+                     (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 3) (sim/sim-arg-scalar 'u32 4)
+                     (grammar-buf 'u32 '(0))))))
+    (progn
+      (same (cat name " distinct logits") (list 10 ninf 12 ninf 14 ninf ninf ninf ninf ninf 30 31 32 33 34)
+        (sim/buf-i32-to-list (get out "logits")))
+      (same (cat name " distinct err") '(0) (sim/buf-i32-to-list (get out "err_out")))
+      t)))
+
+;; bf16 V=8 and f32 V=8 use the vector path with mixed masks.
+(def- check-mask-vector ((entry str) (ty sym) (ninf i64) (name str)) -> bool
+  (let ((out (grammar-launch (cat name " vector") entry '(1 2 1) '(2 1 1)
+               (list (grammar-buf ty '(10 11 12 13 14 15 16 17 20 21 22 23 24 25 26 27))
+                     (grammar-buf 'i32 '(0 1 2)) (grammar-buf 'u32 '(170 85 255))
+                     (grammar-buf 'i32 '(1 0)) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 8)
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 3) (sim/sim-arg-scalar 'u32 3)
+                     (grammar-buf 'u32 '(0))))))
+    (progn
+      (same (cat name " vector logits") (list 10 ninf 12 ninf 14 ninf 16 ninf ninf 21 ninf 23 ninf 25 ninf 27)
+        (sim/buf-i32-to-list (get out "logits")))
+      (same (cat name " vector err") '(0) (sim/buf-i32-to-list (get out "err_out")))
+      t)))
+
+;; Multi-thread block shares one row: both threads see the seq error but only the first sets it.
+(def- check-mask-multi ((entry str) (ty sym) (ninf i64) (name str)) -> bool
+  (let ((out (grammar-launch (cat name " multi") entry '(1 2 1) '(2 1 1)
+               (list (grammar-buf ty '(10 11 20 21)) (grammar-buf 'i32 '(0 0 0)) (grammar-buf 'u32 '(0 0))
+                     (grammar-buf 'i32 '(0 2)) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 2)
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 2)
+                     (grammar-buf 'u32 '(0))))))
+    (progn
+      (same (cat name " multi logits") (list ninf ninf 20 21) (sim/buf-i32-to-list (get out "logits")))
+      (same (cat name " multi err") '(1) (sim/buf-i32-to-list (get out "err_out")))
+      t)))
+
+;; row_map is exactly B long: -1 skips silently while -2 errors without masking.
+(def- check-mask-rowmap-exact ((entry str) (ty sym) (ninf i64) (name str)) -> bool
+  (let* ((a (grammar-launch (cat name " row_map -1") entry '(1 2 1) '(1 1 1)
+               (list (grammar-buf ty '(10 20 30)) (grammar-buf 'i32 '(0 0 0 777)) (grammar-buf 'u32 '(0 0))
+                     (grammar-buf 'i32 '(-1 0)) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 1)
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 4)
+                     (grammar-buf 'u32 '(0)))))
+         (b (grammar-launch (cat name " row_map -2") entry '(1 2 1) '(1 1 1)
+               (list (grammar-buf ty '(10 20 30)) (grammar-buf 'i32 '(0 0 0 777)) (grammar-buf 'u32 '(0 0))
+                     (grammar-buf 'i32 '(-2 0)) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 1)
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 4)
+                     (grammar-buf 'u32 '(0))))))
+    (progn
+      (same (cat name " row_map -1 logits") (list 10 ninf 30) (sim/buf-i32-to-list (get a "logits")))
+      (same (cat name " row_map -1 err") '(0) (sim/buf-i32-to-list (get a "err_out")))
+      (same (cat name " row_map -2 logits") (list 10 ninf 30) (sim/buf-i32-to-list (get b "logits")))
+      (same (cat name " row_map -2 err") '(1) (sim/buf-i32-to-list (get b "err_out")))
+      t)))
+
+;; sid equality and negative sid set only the first-thread error bit.
+(def- check-mask-sid ((entry str) (ty sym) (ninf i64) (name str)) -> bool
+  (let* ((a (grammar-launch (cat name " sid==num") entry '(1 2 1) '(1 1 1)
+               (list (grammar-buf ty '(11 22 33 44)) (grammar-buf 'i32 '(1 2 0 777)) (grammar-buf 'u32 '(0 0 0 555))
+                     (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 1)
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 4)
+                     (grammar-buf 'u32 '(0)))))
+         (b (grammar-launch (cat name " sid negative") entry '(1 2 1) '(1 1 1)
+               (list (grammar-buf ty '(11 22 33 44)) (grammar-buf 'i32 '(-1 1 0 777)) (grammar-buf 'u32 '(0 0 0 555))
+                     (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 1)
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 4)
+                     (grammar-buf 'u32 '(0))))))
+    (progn
+      (same (cat name " sid==num logits") (list ninf 22 33 44) (sim/buf-i32-to-list (get a "logits")))
+      (same (cat name " sid==num err") '(1) (sim/buf-i32-to-list (get a "err_out")))
+      (same (cat name " sid negative logits") (list 11 ninf 33 44) (sim/buf-i32-to-list (get b "logits")))
+      (same (cat name " sid negative err") '(1) (sim/buf-i32-to-list (get b "err_out")))
+      t)))
+
+;; Advance with row_map swapped so row and seq differ and V differs from num_states.
+(def- check-advance-distinct ((entry str)) -> bool
+  (let ((out (grammar-launch "grammar advance distinct" entry '(1 1 1) '(2 1 1)
+               (list (grammar-buf 'i32 '(0 1 2 3)) (grammar-buf 'i32 '(1 2))
+                     (grammar-buf 'i32 '(0 0 2 0 3 0 0 0 0 0 0 0 0 0 0))
+                     (grammar-buf 'i32 '(1 0)) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 3)
+                     (sim/sim-arg-scalar 'u32 5) (sim/sim-arg-scalar 'u32 4) (grammar-buf 'u32 '(0))))))
+    (progn
+      (same "grammar advance distinct: states" '(2 3 2 3) (sim/buf-i32-to-list (get out "states")))
+      (same "grammar advance distinct: err" '(0) (sim/buf-i32-to-list (get out "err_out")))
+      t)))
+
+;; Negative current state and negative next state set bits 1 and 4.
+(def- check-advance-negative ((entry str)) -> bool
+  (let* ((a (grammar-launch "grammar advance negative state" entry '(1 1 1) '(1 1 1)
+               (list (grammar-buf 'i32 '(-1 5)) (grammar-buf 'i32 '(0)) (grammar-buf 'i32 '(0 0 0 0))
+                     (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 2)
+                     (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 1) (grammar-buf 'u32 '(0)))))
+         (b (grammar-launch "grammar advance negative next" entry '(1 1 1) '(1 1 1)
+               (list (grammar-buf 'i32 '(0 5)) (grammar-buf 'i32 '(0)) (grammar-buf 'i32 '(-1 1 0 1))
+                     (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 2)
+                     (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 1) (grammar-buf 'u32 '(0))))))
+    (progn
+      (same "grammar advance negative state: states" '(-1 5) (sim/buf-i32-to-list (get a "states")))
+      (same "grammar advance negative state: err" '(1) (sim/buf-i32-to-list (get a "err_out")))
+      (same "grammar advance negative next: states" '(0 5) (sim/buf-i32-to-list (get b "states")))
+      (same "grammar advance negative next: err" '(4) (sim/buf-i32-to-list (get b "err_out")))
+      t)))
+
+;; Runs every folded mask bound case for one precision.
+(def- suite-mask-bounds ((entry str) (ty sym) (ninf i64) (name str)) -> bool
+  (progn
+    (check-mask-tail entry ty name)
+    (check-mask-distinct entry ty ninf name)
+    (check-mask-vector entry ty ninf name)
+    (check-mask-multi entry ty ninf name)
+    (check-mask-rowmap-exact entry ty ninf name)
+    (check-mask-sid entry ty ninf name)
+    t))
+
+;; Runs every folded advance bound case including M1.
+(def- suite-advance-bounds ((entry str)) -> bool
+  (progn
+    (check-advance-rowmap-m1 entry '(-1 0 999) 0 "grammar advance row_map -1")
+    (check-advance-rowmap-m1 entry '(-2 0 999) 1 "grammar advance row_map -2")
+    (check-advance-distinct entry)
+    (check-advance-negative entry)
+    t))
+
 ;; Checks equality at each guard independently so one correct guard cannot mask another.
 (def- check-grammar-edges ((ptx str)) -> bool
   (let ((f32 (grammar-entry ptx "grammar_apply_mask_f32"))
@@ -74,7 +227,10 @@
     (check-mask-edge "grammar bf16 mask" bf16 'u16 65408 nil)
     (check-mask-edge "grammar f32 mask" f32 'u32 4286578688 t)
     (check-mask-edge "grammar bf16 mask" bf16 'u16 65408 t)
-    (check-advance-edge (grammar-entry ptx "grammar_advance_state"))))
+    (check-advance-edge (grammar-entry ptx "grammar_advance_state"))
+    (suite-mask-bounds f32 'u32 4286578688 "grammar f32 mask")
+    (suite-mask-bounds bf16 'u16 65408 "grammar bf16 mask")
+    (suite-advance-bounds (grammar-entry ptx "grammar_advance_state"))))
 
 ;; Copies the prefix through the last block, leaving room for OpFunctionEnd.
 (def- copy-spv-prefix ((w i64-vec) (out !i64-vec) (i i64) (ret i64)) -> !i64-vec
