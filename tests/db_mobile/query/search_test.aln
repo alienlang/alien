@@ -12,7 +12,8 @@
 ;;;    history tid/def-version tests, index-gen assertions, 70 KB / >2800-cand / 950-segment 64 KiB caps, &
 ;;;    last-token rarest-exact permutation/absent checks).
 ;;; 5. Budgeted merges: progress past a clean segment that fills the budget, idle calls that change nothing, and price
-;;;    bounds of mapped segments vs the bytes a merge really stores (search_merge_large_test.aln has the 64 MiB case).
+;;;    bounds of mapped segments vs the bytes a merge really stores (search_merge_large_test.aln has the 64 MiB case
+;;;    and the overlong-term rewrite).
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 (import search_cases_a :as a)
 (import search_cases_b :as b)
@@ -80,8 +81,6 @@
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
-    ;; Exercise the large rewrite on a fresh heap for Wasm32.
-    ((not (d/g-dead-overlong-rewrite)) 22)
     ((not (g-term-pack-limit)) 28)
     ;; A 25-byte term can differ outside both the first and the last comparison word.
     ((not (term-boundary-p "abcde0000000a000000000000" "abcde0000000b000000000000")) 30)
