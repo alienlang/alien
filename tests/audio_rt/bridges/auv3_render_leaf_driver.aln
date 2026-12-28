@@ -2,10 +2,19 @@
 
 (extern-c c-alloc "calloc" ((n u64) (width u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-buffer "auv3_test_buffer" ((bufs c-ptr) (len i64) (channels i64) (out c-ptr)) -> void)
-(extern-c c-param "auv3_test_param" ((desc c-ptr) (len i64) (out c-ptr)) -> void)
+(extern-c c-buffer "auv3_test_buffer" ((bufs c-ptr) (len i64) (channels i64) (out c-ptr)) -> i64)
+(extern-c c-param "auv3_test_param" ((desc c-ptr) (len i64) (out c-ptr)) -> i64)
 (extern-c c-copy "adsp_s_auv3_copy" ((dst c-ptr) (len i64) (src c-ptr) (src_len i64) (kind i64)) -> i64)
-(extern-c c-render "auv3_test_render" ((scratch c-ptr) (output c-ptr) (frames u32) (buses u32)) -> i32)
+(extern-c c-render "adsp_auv3_render_ctx_c" ((ad c-ptr) (ctx c-ptr) (ts i64) (frames u32) (ev c-ptr)
+                                          (overflow i32) (in c-ptr) (out c-ptr)) -> i32)
+(extern-c c-init "adsp_auv3_adapter_init" ((ad c-ptr) (vt c-ptr) (desc c-ptr) (timeout u64)) -> i32)
+(extern-c c-allocate "adsp_auv3_adapter_allocate" ((ad c-ptr) (rate u32) (cap u32)) -> i32)
+(extern-c c-destroy "adsp_auv3_adapter_destroy" ((ad c-ptr)) -> void)
+(extern-c c-enter "adsp_auv3_enter" ((ad c-ptr)) -> c-ptr)
+(extern-c c-wire "adsp_s_auv3_ctx_wire" ((ctx c-ptr) (len i64)) -> i64)
+(extern-c c-pool "auv3_test_pool" ((base c-ptr)) -> i64)
+(extern-c c-fail "auv3_test_fail" ((nth i64)) -> i64)
+(extern-c c-callback "adsp_auv3_render_c" ((ad c-ptr) (ts i64) (frames u32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> i32)
 (extern-c c-zero "memset" ((dst c-ptr) (byte i32) (n u64)) -> c-ptr)
 (extern-c c-move "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
 (extern-c c-copy-ref "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
@@ -27,20 +36,17 @@
          (list-live (not (fx= (fxmod i 13) 0)))
          (desc-live (not (fx= (fxmod i 17) 0)))
          (list-size (if (fx= (fxmod i 19) 0) 15 16))
-         (desc-size (if (fx= (fxmod i 23) 0) 39 56))
+         (desc-size (at (vec 39 40 55 56) (if (fx< (fxmod i 23) 3) (fxmod i 23) 3)))
          (buffer-valid (and list-live (fx= list-size 16) (fx> channels 0) present))
-         (desc-valid (and desc-live (fx= desc-size 56))))
+         (desc-valid (and desc-live (fx>= desc-size 40))))
     (ffi-write-i32 list-p 0 signed-count)
     (ffi-write-ptr list-p 8 bufs)
     (ffi-write-i32 desc 24 signed-count)
     (ffi-write-ptr desc 32 bufs)
-    (c-buffer (if list-live list-p (ffi-null-ptr)) list-size channels out)
-    (and (= (ffi-read-ptr out 0) (if buffer-valid data (ffi-null-ptr)))
-         (= (ffi-read-u64 out 8) (if buffer-valid (fx* count 16) 0))
-         (progn
-           (c-param (if desc-live desc (ffi-null-ptr)) desc-size out)
-           (and (= (ffi-read-u64 out 0) (if desc-valid count 0))
-                (= (ffi-read-u64 out 8) (if (and desc-valid present) (fx* count 40) 0)))))))
+    (and (= (c-buffer (if list-live list-p 0) list-size channels out) (if buffer-valid data 0))
+         (= (ffi-read-u64 out 0) (if buffer-valid (fx* count 16) 0))
+         (= (c-param (if desc-live desc 0) desc-size out) (if desc-valid count 0))
+         (= (ffi-read-u64 out 0) (if (and desc-valid present) (fx* count 40) 0)))))
 
 ;; Give libc and the leaf identical storage, then compare the entire area, including canaries.
 (def- copy-ok ((i i64) (seed i64) (actual int) (expected int) (initial int)) -> bool !ffi
@@ -82,6 +88,47 @@
        (fx= (c-copy actual 16 initial -1 kind) -1)
        (fx= (c-compare actual initial 16448) 0)))
 
+;; C vtable callback for the render test. The slab carries the active buses and call count.
+(def- position ((_slab int) (out int)) -> i64 !ffi
+  (ffi-write-i32 out 0 0)
+  0)
+
+;; Observe precisely the bus pointers passed by the actual C callback dispatcher.
+(def- process ((probe int) (in int) (out int) (_n i64)) -> i64 !ffi
+  (let ((buses (ffi-read-u32 probe 0)))
+    (ffi-write-i32 probe 4 (fx+ 1 (ffi-read-i32 probe 4)))
+    (if (and (eq (ffi-ptr-null? in) (fx= (fxand buses 1) 0))
+             (eq (ffi-ptr-null? out) (fx= (fxand buses 2) 0))) 0 1)))
+
+;; Write an adsp_au_buffer_list and its single descriptor in contiguous native storage.
+(def- mono-buffer! ((list-p int) (data int) (n i64)) -> i64 !ffi
+  (let ((buffer (ffi-ptr-add list-p 16)))
+    (ffi-write-i32 list-p 0 1)
+    (ffi-write-ptr list-p 8 buffer)
+    (ffi-write-i32 buffer 0 1)
+    (ffi-write-i32 buffer 4 n)
+    (ffi-write-ptr buffer 8 data)
+    0))
+
+;; Construct portable C ABI objects in foreign memory and call the live render entry.
+(def- render-probe ((scratch int) (output int) (frames i64) (buses i64)) -> bool !ffi
+  (let* ((ad (c-alloc 1 696)) (ctx (c-alloc 1 83344)) (mem (c-alloc 1 128))
+         (desc mem) (probe (ffi-ptr-add mem 56))
+         (input (ffi-ptr-add mem 64)) (dest (ffi-ptr-add mem 96)))
+    (ffi-write-i32 desc 0 1)
+    (ffi-write-ptr ad 112 (ffi-callback position ((slab c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr ad 128 (ffi-callback process ((slab c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr ad 144 desc)
+    (ffi-write-i32 probe 0 buses)
+    (ffi-write-ptr ctx 16 probe)
+    (ffi-write-i32 ctx 36 frames) (ffi-write-i32 ctx 40 frames)
+    (ffi-write-i32 ctx 48 (fxand buses 1)) (ffi-write-i32 ctx 52 (fxshr buses 1))
+    (ffi-write-ptr ctx 72 scratch) (ffi-write-ptr ctx 328 scratch)
+    (mono-buffer! input scratch (fx* frames 4)) (mono-buffer! dest output (fx* frames 4))
+    (let ((ok (and (fx= (c-render ad ctx 0 frames 0 0 input dest) 0) (fx= (ffi-read-u32 probe 4) 1))))
+      (c-free mem) (c-free ctx) (c-free ad)
+      ok)))
+
 ;; Let the real callback copy its prefilled output scratch into a possibly overlapping host buffer.
 (def- render-ok ((gap i64) (frames i64) (buses i64) (actual int) (expected int) (initial int)) -> bool !ffi
   (let ((src (if (fx< gap 0) (fx- 0 gap) 0))
@@ -91,7 +138,7 @@
     (c-copy-ref expected initial 16448)
     (if (fx= (fxand buses 2) 2)
       (c-move (ffi-ptr-add expected dst) (ffi-ptr-add expected src) bytes))
-    (and (fx= (c-render (ffi-ptr-add actual src) (ffi-ptr-add actual dst) frames buses) 0)
+    (and (render-probe (ffi-ptr-add actual src) (ffi-ptr-add actual dst) frames buses)
          (fx= (c-compare actual expected 16448) 0))))
 
 ;; Exercise fixed and randomized frame offsets in both directions and all inactive-bus combinations.
@@ -116,6 +163,268 @@
            (negative-ok 2 actual initial))
     0
     (progn (print "AUv3 transfer edge mismatch") 1)))
+
+;; Access the test-local kernel state for callbacks whose ABI carries no userdata.
+(def- kernel () -> int !ffi (ffi-state-get))
+
+;; ABI metadata and scripted kernel results read by the real lifecycle entry points.
+(def- k-one () -> i64 1)
+(def- k-hash () -> int 1)
+(def- k-zero () -> i64 0)
+(def- k-align () -> i64 128)
+(def- k-ring () -> i64 77)
+(def- k-slab () -> i64 !ffi (ffi-read-u32 (kernel) 0))
+(def- k-frames () -> i64 !ffi (ffi-read-u32 (kernel) 4))
+(def- k-in () -> i64 !ffi (ffi-read-u32 (kernel) 8))
+(def- k-out () -> i64 !ffi (ffi-read-u32 (kernel) 12))
+(def- k-init ((_slab int) (_rate i64)) -> i64 !ffi (ffi-read-i32 (kernel) 16))
+(def- k-prefault ((_slab int)) -> i64 !ffi (ffi-read-i32 (kernel) 20))
+(def- k-data ((_slab int) (_id i64) (_data int) (_n i64)) -> i64 0)
+(def- k-push ((_slab int) (_ev int) (_n i64)) -> i64 0)
+(def- k-process ((_slab int) (_in int) (_out int) (_n i64)) -> i64 0)
+
+;; Capture every parameter call as an id and an exact double value.
+(def- k-set ((_slab int) (id i64) (value f64)) -> i64 !ffi
+  (let* ((k (kernel)) (n (ffi-read-u32 k 24)) (o (fx+ 32 (fx* 16 n))))
+    (if (fx< n 160)
+      (progn (ffi-write-u64 k o id) (ffi-write-f64 k (fx+ o 8) value)))
+    (ffi-write-i32 k 24 (fx+ n 1))
+    0))
+
+;; Populate the real adsp_kernel_vtable with native entry points.
+(def- kernel-vtable! ((p int)) -> i64 !ffi
+  (ffi-write-ptr p 0 (ffi-callback k-one () -> u32))
+  (ffi-write-ptr p 8 (ffi-callback k-hash () -> u64))
+  (ffi-write-ptr p 16 (ffi-callback k-slab () -> u32))
+  (ffi-write-ptr p 24 (ffi-callback k-align () -> u32))
+  (ffi-write-ptr p 32 (ffi-callback k-frames () -> u32))
+  (ffi-write-ptr p 40 (ffi-callback k-in () -> u32))
+  (ffi-write-ptr p 48 (ffi-callback k-out () -> u32))
+  (ffi-write-ptr p 56 (ffi-callback k-zero () -> u32))
+  (ffi-write-ptr p 64 (ffi-callback k-ring () -> u32))
+  (ffi-write-ptr p 72 (ffi-callback k-init ((slab c-ptr) (rate u32)) -> i32))
+  (ffi-write-ptr p 80 (ffi-callback k-set ((slab c-ptr) (id u32) (value f64)) -> i32))
+  (ffi-write-ptr p 88 (ffi-callback k-data ((slab c-ptr) (id u32) (data c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr p 96 (ffi-callback k-data ((slab c-ptr) (id u32) (data c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr p 104 (ffi-callback k-prefault ((slab c-ptr)) -> i32))
+  (ffi-write-ptr p 112 (ffi-callback position ((slab c-ptr) (out c-ptr)) -> i32))
+  (ffi-write-ptr p 120 (ffi-callback k-push ((slab c-ptr) (ev c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr p 128 (ffi-callback k-process ((slab c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr p 136 (ffi-callback k-process ((slab c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+  0)
+
+;; Preserve the C corpus' PRNG and its consumption order.
+(def- pick ((s int) (n i64)) -> i64 !ffi
+  (let ((r (next-word (ffi-read-u32 s 0))))
+    (ffi-write-u64 s 0 r)
+    (fxmod (fxshr r 16) n)))
+
+;; Generate immutable parameter IDs and defaults.
+(def- params! ((p int) (s int) (n i64)) -> i64 !ffi
+  (if (fx= n 65) 0
+    (let ((o (fx* n 40)))
+      (ffi-write-i32 p o (pick s 60000))
+      (ffi-write-f64 p (fx+ o 16) -1.0) (ffi-write-f64 p (fx+ o 24) 9.0)
+      (ffi-write-f64 p (fx+ o 32) (f64+ (f64 n) 0.25))
+      (params! p s (fx+ n 1)))))
+
+;; Verify both present defaults and unused zero slots.
+(def- defaults? ((ad int) (p int) (i i64) (n i64)) -> bool !ffi
+  (or (fx= i 64)
+      (and (= (ffi-read-u64 ad (fx+ 176 (fx* i 8))) (if (fx< i n) (ffi-read-u64 p (fx+ 32 (fx* i 40))) 0))
+           (defaults? ad p (fx+ i 1) n))))
+
+;; Validate the scratch pointer layout and touch its last audio sample.
+(def- planes? ((ctx int) (start i64) (ptrs i64) (c i64) (n i64) (cap i64)) -> bool !ffi
+  (if (fx= c 32) t
+    (let* ((p (ffi-read-ptr ctx (fx+ ptrs (fx* c 8))))
+           (base (ffi-read-ptr ctx start))
+           (want (if (fx< c n) (ffi-ptr-add base (fx* 4 (fx* c cap))) 0)))
+      (and (= p want)
+           (progn (if (fx= (fx+ c 1) n) (ffi-write-f32 p (fx* 4 (fx- cap 1)) 1.0))
+                  (planes? ctx start ptrs (fx+ c 1) n cap))))))
+
+;; Compare the complete ordered write log, including unsigned pitch-map id wrapping.
+(def- writes? ((k int) (ad int) (p int) (nm int) (i i64) (np i64) (n i64)) -> bool !ffi
+  (if (fx= i n) t
+    (let* ((o (fx+ 32 (fx* i 16)))
+           (id (if (fx< i np) (ffi-read-u32 p (fx* i 40))
+                 (fxand (fx+ (ffi-read-u32 nm 4)
+                             (fx+ (fx* (fx- i np) (ffi-read-u32 nm 8)) (ffi-read-u32 nm 12))) 4294967295)))
+           (bits (if (fx< i np) (ffi-read-u64 ad (fx+ 176 (fx* i 8))) 0)))
+      (and (= (ffi-read-u64 k o) id) (= (ffi-read-u64 k (fx+ o 8)) bits)
+           (writes? k ad p nm (fx+ i 1) np n)))))
+
+;; An open gate still refuses the callback until its context is published as ready.
+(def- not-ready? ((ad int) (ctx int) (out int)) -> bool !ffi
+  (let ((ready (ffi-read-u32 ctx 4)))
+    (ffi-write-i32 ctx 4 0)
+    (let ((rc (c-callback ad 0 0 0 0 out)))
+      (ffi-write-i32 ctx 4 ready)
+      (fx= rc -10863))))
+
+;; Scratch wiring refuses a context that lacks the pointer at offset `field`.
+(def- unwired? ((ctx int) (field i64)) -> bool !ffi
+  (let ((held (ffi-read-ptr ctx field)))
+    (ffi-write-ptr ctx field 0)
+    (let ((rc (c-wire ctx 83344)))
+      (ffi-write-ptr ctx field held)
+      (= rc 0))))
+
+;; Compare one successful allocation's gate, metadata, scratch, and replay. A held gate refuses the
+;; callback, and each zero-frame callback after it is restored must release what it entered.
+(def- live-check ((k int) (ad int) (p int) (nm int) (cap i64) (rate i64) (np i64) (nv i64)) -> i64 !ffi
+  (let* ((ctx (ffi-read-ptr ad 160)) (ci (k-in)) (co (k-out)) (mf (k-frames))
+         (frames (if (fx>= cap mf) cap mf))
+         (open (if (= ctx 0) 0 (ffi-read-u32 ctx 0))))
+    (cond
+      ((or (= ctx 0) (not (= (c-enter ad) ctx)) (not (= (c-enter ad) 0))
+           (not (fx= (c-callback ad 0 0 0 0 k) -10863))) 9)
+      (t
+       (ffi-write-i32 ctx 0 open)
+       (cond
+         ((not (and (fx= (c-callback ad 0 0 0 0 k) 0) (fx= (c-callback ad 0 0 0 0 k) 0)
+                    (fx= (ffi-read-u32 ctx 0) 0) (not-ready? ad ctx k))) 16)
+         ((not (and (fx= (ffi-read-u32 ctx 24) 256) (fx= (ffi-read-u32 ctx 32) rate)
+                    (fx= (ffi-read-u32 ctx 36) mf) (fx= (ffi-read-u32 ctx 40) frames) (fx= (ffi-read-u32 ctx 44) 77)
+                    (fx= (ffi-read-u32 ctx 48) ci) (fx= (ffi-read-u32 ctx 52) co))) 10)
+         ((not (and (planes? ctx 56 72 0 ci frames) (planes? ctx 64 328 0 co frames))) 11)
+         ((and (fx> np 0) (not (= (ffi-read-u64 ad 688) 0))) 12)
+         ((not (fx= (ffi-read-u32 k 24) (fx+ np nv))) 13)
+         ((not (writes? k ad p nm 0 np (fx+ np nv))) 14)
+         ((not (and (unwired? ctx 16) (or (fx= ci 0) (unwired? ctx 56)) (or (fx= co 0) (unwired? ctx 64)))) 17)
+         (t 0))))))
+
+;; Reallocate through the real header entry, including failures after retiring the old context.
+;; Some rounds fail the context, first scratch or second scratch request. No request may follow a failure.
+(def- rounds ((k int) (s int) (ad int) (p int) (nm int) (np i64) (nv i64) (i i64)) -> i64 !ffi
+  (if (fx= i 3) 0
+    (let* ((old (ffi-read-ptr ad 160)) (retired (ffi-read-ptr ad 168))
+           (rate (if (fx= (pick s 9) 0) 0 48000))
+           (cap (at (vec 0 1 64 512 4096 16384 16385) (pick s 7)))
+           (slot (pick s 64)) (set (f64/ (f64 (pick s 100)) 8.0))
+           (slab (if (fx= (pick s 9) 0) 0 256))
+           (mf (if (fx= (pick s 9) 0) 0 (fx+ 1 (pick s 700))))
+           (chans (vec 0 1 2 31 32 33)) (ci (at chans (pick s 6))) (co (at chans (pick s 6)))
+           (init (if (fx= (pick s 9) 0) -1 0)) (pf (if (fx= (pick s 9) 0) -1 0))
+           (args (and (fx> rate 0) (fx> cap 0) (fx<= cap 16384)))
+           (planned (and args (fx> slab 0) (fx> mf 0) (fx<= ci 32) (fx<= co 32)))
+           (need (cond ((not args) 0) (planned (fx+ 1 (fx+ (if (fx> ci 0) 1 0) (if (fx> co 0) 1 0)))) (t 1)))
+           (nth (at (vec 0 0 0 0 0 0 0 1 2 3) (fxmod (fxshr (ffi-read-u32 s 0) 8) 10)))
+           (cut (and (fx> nth 0) (fx<= nth need)))
+           (want (and planned (not cut) (fx= init 0) (fx= pf 0))))
+      (if (fx> np 0)
+        (progn (ffi-write-f64 ad (fx+ 176 (fx* (fxmod slot np) 8)) set)
+               (ffi-write-u64 ad 688 18446744073709551615)))
+      (ffi-write-i32 k 0 slab) (ffi-write-i32 k 4 mf) (ffi-write-i32 k 8 ci) (ffi-write-i32 k 12 co)
+      (ffi-write-i32 k 16 init) (ffi-write-i32 k 20 pf) (ffi-write-i32 k 24 0)
+      (c-fail nth)
+      (let* ((got (c-allocate ad rate cap)) (tries (c-fail 0))
+             (rc (cond
+                   ((not (fx= got (if want 1 0))) 5)
+                   ((not (= tries (if cut nth need))) 18)
+                   ((and args (not (= old 0))
+                         (or (not (= (ffi-read-ptr ad 168) old)) (not (= (ffi-read-ptr old 83336) retired))
+                             (not (= (ffi-read-ptr old 16) 0)) (not (= (ffi-read-ptr old 56) 0))
+                             (not (= (ffi-read-ptr old 64) 0)))) 6)
+                   ((and (not args) (or (not (= (ffi-read-ptr ad 160) old)) (not (= (ffi-read-ptr ad 168) retired)))) 7)
+                   ((not want) (if (or (not (fx= (ffi-read-u32 k 24) 0)) (and args (not (= (ffi-read-ptr ad 160) 0)))) 8 0))
+                   (t (live-check k ad p nm cap rate np nv)))))
+        (if (fx= rc 0) (rounds k s ad p nm np nv (fx+ i 1)) rc)))))
+
+;; Initialize an adapter and check invalid descriptors against a canary copy.
+(def- life ((mem int) (seed i64) (pool int)) -> i64 !ffi
+  (let* ((ad mem) (vt (ffi-ptr-add ad 696)) (d (ffi-ptr-add vt 144))
+         (nm (ffi-ptr-add d 56)) (s (ffi-ptr-add nm 32)) (p (ffi-ptr-add s 8))
+         (ref (ffi-ptr-add p 2600)) (k (ffi-ptr-add ref 696))
+         (_ (ffi-write-u64 s 0 seed)) (counts (vec 0 1 2 7 63 64 65))
+         (np (at counts (pick s 7))) (nv (at counts (pick s 7))) (timeout (fx* (pick s 2) 1000000))
+         (base (pick s 999)) (stride (pick s 9)) (gate (pick s 99)) (freq (fx+ 100 (pick s 99)))
+         (wrap (fx= (pick s 4) 0)) (notes (not (fx= (pick s 4) 0)))
+         (orphan (fx= (pick s 9) 0)) (version (if (fx= (pick s 9) 0) 2 1)))
+    (ffi-state-set k)
+    (c-pool pool)
+    (kernel-vtable! vt)
+    (ffi-write-i32 nm 0 nv) (ffi-write-i32 nm 4 (if wrap -3 base)) (ffi-write-i32 nm 8 stride)
+    (ffi-write-i32 nm 12 gate) (ffi-write-i32 nm 16 freq) (ffi-write-i32 nm 20 7) (ffi-write-i32 nm 24 1)
+    (ffi-write-i32 d 0 version) (ffi-write-i32 d 24 np) (ffi-write-ptr d 32 (if orphan 0 p))
+    (ffi-write-ptr d 40 (if notes nm 0)) (ffi-write-i32 d 48 3)
+    (params! p s 0)
+    (ffi-write-i32 k 0 256) (ffi-write-i32 k 4 (fx+ 1 (pick s 600)))
+    (ffi-write-i32 k 8 1) (ffi-write-i32 k 12 1) (ffi-write-i32 k 16 0) (ffi-write-i32 k 20 0)
+    (c-zero ad 165 696) (c-zero ref 165 696)
+    (let* ((want (and (fx= version 1) (fx<= np 64) (or (fx= np 0) (not orphan)) (or (not notes) (fx<= nv 64))))
+           (got (c-init ad vt d timeout)))
+      (cond
+        ((not (fx= got (if want 1 0))) 1)
+        ((not want) (if (fx= (c-compare ad ref 696) 0) 0 2))
+        (t (let ((rc (cond
+                        ((not (and (fx= (c-compare ad vt 144) 0) (= (ffi-read-ptr ad 144) d)
+                                   (= (ffi-read-u64 ad 152) (if (fx= timeout 0) 500000000 timeout))
+                                   (= (ffi-read-ptr ad 160) 0) (= (ffi-read-ptr ad 168) 0)
+                                   (= (ffi-read-u64 ad 688) 0))) 3)
+                        ((not (defaults? ad p 0 np)) 4)
+                        (t (rounds k s ad p nm np (if notes nv 0) 0)))))
+             (c-destroy ad)
+             (cond ((not (fx= rc 0)) rc)
+                   ((or (not (= (ffi-read-ptr ad 160) 0)) (not (= (ffi-read-ptr ad 168) 0))) 15)
+                   ((not (= (c-pool pool) 0)) 19)
+                   (t 0))))))))
+
+;; Set up, reallocate and tear down 512 scripted kernels through the real C ABI.
+(def- life-cases ((i i64) (seed i64) (mem int) (pool int)) -> i64 (!io !ffi)
+  (if (fx= i 512) 0
+    (let ((rc (life mem seed pool)))
+      (if (fx= rc 0)
+        (life-cases (fx+ i 1) (next-word seed) mem pool)
+        (progn (print (cat "AUv3 lifecycle mismatch at case " (str i) " rule " (str rc))) 1)))))
+
+;; Keep one vtable workspace for the lifecycle corpus, and a pool for its three largest contexts, slabs and scratch.
+;; Entering a null adapter must admit nothing.
+(def- test-life () -> i64 (!io !ffi)
+  (let* ((mem (c-alloc 1 6824)) (pool (c-alloc 1 12834096))
+         (rc (if (= (c-enter 0) 0) (life-cases 0 192837465 mem pool)
+               (progn (print "AUv3 null adapter was admitted") 1))))
+    (ffi-state-set nil)
+    (c-free pool) (c-free mem)
+    rc))
+
+;; Accept the dirty value first, then each prefix event in order. Anything else spoils the count.
+(def- prefix-push ((_slab int) (ev int) (_n i64)) -> i64 !ffi
+  (let* ((k (kernel)) (n (ffi-read-u32 k 0)) (want (if (fx= n 0) 500.0 (f64 (fx- n 1)))))
+    (ffi-write-i32 k 0
+      (if (and (fx= (ffi-read-u32 ev 4) 7) (= (ffi-read-f64 ev 16) want)) (fx+ n 1) 9999))
+    0))
+
+;; Link 257 immediate events that set one parameter to its own index.
+(def- param-events! ((p int) (i i64)) -> i64 !ffi
+  (if (fx= i 257) 0
+    (let ((ev (ffi-ptr-add p (fx* i 40))))
+      (ffi-write-ptr ev 0 (if (fx= i 256) 0 (ffi-ptr-add ev 40)))
+      (ffi-write-u64 ev 8 9223372036854775808)
+      (ffi-write-u8 ev 16 1)
+      (ffi-write-u64 ev 24 7)
+      (ffi-write-f32 ev 32 (f64 i))
+      (param-events! p (fx+ i 1)))))
+
+;; One dirty parameter and exactly 256 prefix events must reach the kernel. The next one is suffix only.
+(def- test-prefix () -> i64 (!io !ffi)
+  (let* ((ad (c-alloc 1 696)) (ctx (c-alloc 1 83344)) (mem (c-alloc 1 10496))
+         (desc mem) (param (ffi-ptr-add mem 56)) (k (ffi-ptr-add mem 96)) (events (ffi-ptr-add mem 128)))
+    (ffi-state-set k)
+    (ffi-write-i32 desc 0 1) (ffi-write-i32 desc 24 1) (ffi-write-ptr desc 32 param)
+    (ffi-write-i32 param 0 7) (ffi-write-f64 param 24 1000.0)
+    (ffi-write-ptr ad 112 (ffi-callback position ((slab c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr ad 120 (ffi-callback prefix-push ((slab c-ptr) (ev c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr ad 128 (ffi-callback k-process ((slab c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr ad 144 desc) (ffi-write-f64 ad 176 500.0) (ffi-write-u64 ad 688 1)
+    (ffi-write-i32 ctx 36 4) (ffi-write-i32 ctx 40 4)
+    (param-events! events 0)
+    (let* ((rc (c-render ad ctx 0 4 events 0 0 k)) (n (ffi-read-u32 k 0)))
+      (ffi-state-set nil)
+      (c-free mem) (c-free ctx) (c-free ad)
+      (if (and (fx= rc 0) (fx= n 257)) 0
+        (progn (print (cat "AUv3 prefix mismatch at case " (str n) " status " (str rc))) 1)))))
 
 ;; Reuse the same buffers across 4,096 cases. Exit 1 only for a differential mismatch.
 (def- compare-cases ((i i64) (seed i64) (headers int) (actual int) (expected int) (initial int)) -> i64 (!io !ffi)
@@ -142,7 +451,9 @@
     (fill-pattern initial 0)
     (let* ((leaf (compare-cases 0 123456789 mem actual expected initial))
            (edges (if (fx= leaf 0) (edge-cases actual expected initial) leaf))
-           (rc (if (fx= edges 0) (render-cases 0 987654321 actual expected initial) edges)))
+           (prefix (if (fx= edges 0) (test-prefix) edges))
+           (life (if (fx= prefix 0) (test-life) prefix))
+           (rc (if (fx= life 0) (render-cases 0 987654321 actual expected initial) life)))
       (c-free mem)
       (print rc)
       rc)))

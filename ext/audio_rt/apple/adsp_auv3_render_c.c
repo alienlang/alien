@@ -1,10 +1,14 @@
-/* AUv3 callback bridge for the Typed Alien-S render machine and byte transfers.
- * C borrows native pointers, calls the kernel vtable and holds the callback gate. */
+/* AUv3 kernel vtable and callback gate boundary. */
+
 #define ADSP_AUV3_RENDER_ONLY 1
 
 #include "adsp_auv3.h"
 #include <adsp_plugin_leaf_s.h>
+#define ALIEN_S_STATIC_ASSERT(cond, tag) _Static_assert((cond), #tag) /* Undefined by the struct definitions. */
 #include <adsp_auv3_render_leaf_s.h>
+#ifdef ALIEN_S_STATIC_ASSERT
+#error "rebuild adsp_auv3_render_leaf_s.h with --emit-struct-defs"
+#endif
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "adsp_auv3_render_c requires a little-endian target"
@@ -12,8 +16,24 @@
 
 #include <stdatomic.h>
 
-/* Every layout and constant the render machine reads by offset. */
-#define AU_F(T, x, o) (offsetof(struct T, x) == (o))
+/* Pin the offset and size of each C field to the layouts generated from the leaves that read it. */
+#define AU_S(T, G) (sizeof(struct T) == G##_SIZEOF)
+#define AU_Z(T, x) sizeof(((T *)0)->x)
+#define AU_X(T, x, G, y) (offsetof(struct T, x) == G##_OFF_##y && AU_Z(struct T, x) == AU_Z(G, y))
+#define AU_F(T, x, G) AU_X(T, x, G, x)
+#define AU_BUF(x) (AU_F(adsp_au_buffer, x, aubuffer) && AU_F(adsp_au_buffer, x, auv3buffer))
+#define AU_EV(x) AU_F(adsp_event, x, pluginevent)
+#define AU_HE(x) AU_F(adsp_au_render_event, x, auhostevent)
+#define AU_VB(x) AU_F(adsp_au_voice_block, x, auvoiceblock)
+#define AU_PD(x) (AU_F(adsp_param_desc, x, auparamdesc) && AU_F(adsp_param_desc, x, auv3param))
+#define AU_NM(x) (AU_F(adsp_note_map, x, aunotemap) && AU_F(adsp_note_map, x, auv3notemap))
+#define AU_AD(x) (AU_F(adsp_auv3_adapter, x, auadapter) && AU_F(adsp_auv3_adapter, x, auv3adapter))
+#define AU_CT(x) (AU_F(adsp_auv3_active_ctx, x, auactivectx) && AU_F(adsp_auv3_active_ctx, x, auv3context))
+#define AU_T(T, x, G) (AU_Z(T, x[0]) == AU_Z(G, x[0]) && AU_Z(T, x) / AU_Z(T, x[0]) == AU_Z(G, x) / AU_Z(G, x[0]))
+#define AU_PT(x) (AU_CT(x) && AU_T(struct adsp_auv3_active_ctx, x, auactivectx) && AU_T(auactivectx, x, auv3context))
+#define AU_DE(x) AU_F(adsp_plugin_desc, x, audescriptor)
+#define AU_W(x) (aurenderview_OFF_##x % 8 == 0 && AU_Z(aurenderview, x) == 8)
+#define AU_VIEW(x) view[aurenderview_OFF_##x / sizeof(view[0])]
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && sizeof(float) == 4 && sizeof(void *) == 8 &&
                ADSP_MAX_PARAMS == 64u && ADSP_MAX_VOICES == 64u && ADSP_AU_EVENT_IMMEDIATE == INT64_MIN &&
                ADSP_EV_PARAM == 1u && ADSP_EV_FLAG_SINGLE == 0u && ADSP_PITCH_DT_NORM == 1u &&
@@ -21,58 +41,49 @@ _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && sizeof(float) == 4 && sizeof(void 
                ADSP_AU_ERR_CANNOT_DO == -10863 && ADSP_AU_ERR_TOO_MANY_FRAMES == -10874 &&
                ADSP_AU_MAX_EVENTS_PER_CALL == 256u && ADSP_AU_MAX_SUFFIX_SCAN == 2048u &&
                ADSP_AU_NOTE_OFF_DRAIN_CAP == 16u && ADSP_AU_MAX_CHANS == 32u && ADSP_AU_EV_PARAM == 1u &&
-               ADSP_AU_EV_PARAM_RAMP == 2u && ADSP_AU_EV_MIDI == 8u && ADSP_OK == 0,
-               "AUv3 constants mismatch with adsp_plugin_leaf_s.aln");
-_Static_assert(sizeof(struct adsp_au_buffer) == 16 && AU_F(adsp_au_buffer, data_byte_size, 4) &&
-               AU_F(adsp_au_buffer, data, 8) && sizeof(struct adsp_param_desc) == 40 &&
-               AU_F(adsp_param_desc, id, 0) && AU_F(adsp_param_desc, min_val, 16) &&
-               AU_F(adsp_param_desc, max_val, 24) && AU_F(adsp_param_desc, default_val, 32) &&
-               sizeof(struct adsp_event) == 24 && AU_F(adsp_event, kind, 0) && AU_F(adsp_event, flags, 2) &&
-               AU_F(adsp_event, target, 4) && AU_F(adsp_event, when, 8) && AU_F(adsp_event, group, 12) &&
-               AU_F(adsp_event, value, 16) && sizeof(struct adsp_note_map) == 28 &&
-               AU_F(adsp_note_map, voice_count, 0) && AU_F(adsp_note_map, base_param_id, 4) &&
-               AU_F(adsp_note_map, param_stride, 8) && AU_F(adsp_note_map, gate_off, 12) &&
-               AU_F(adsp_note_map, freq_off, 16) && AU_F(adsp_note_map, vel_off, 20) &&
-               AU_F(adsp_note_map, pitch_unit, 24) && sizeof(struct adsp_au_render_event) == 40 &&
-               AU_F(adsp_au_render_event, event_sample_time, 8) &&
-               AU_F(adsp_au_render_event, event_type, 16) && AU_F(adsp_au_render_event, length, 18) &&
-               AU_F(adsp_au_render_event, param_address, 24) &&
-               AU_F(adsp_au_render_event, param_value, 32) && AU_F(adsp_au_render_event, midi_data, 36),
-               "AUv3/ABI struct layout mismatch with adsp_plugin_leaf_s.aln");
-_Static_assert(sizeof(struct adsp_auv3_adapter) == 696 && AU_F(adsp_auv3_adapter, param_bits, 176) &&
-               AU_F(adsp_auv3_adapter, param_dirty_mask, 688) &&
-               AU_F(adsp_auv3_active_ctx, sample_rate, 32) && AU_F(adsp_auv3_active_ctx, max_frames, 36) &&
-               AU_F(adsp_auv3_active_ctx, h_max, 40) && AU_F(adsp_auv3_active_ctx, ring_cap, 44) &&
-               AU_F(adsp_auv3_active_ctx, channels_in, 48) && AU_F(adsp_auv3_active_ctx, channels_out, 52) &&
-               AU_F(adsp_auv3_active_ctx, in_ptrs, 72) && AU_F(adsp_auv3_active_ctx, out_ptrs, 328) &&
-               AU_F(adsp_auv3_active_ctx, voices, 584) && sizeof(struct adsp_au_voice_block) == 792 &&
-               AU_F(adsp_au_voice_block, active_voice_mask, 0) &&
-               AU_F(adsp_au_voice_block, pending_note_off_mask, 8) &&
-               AU_F(adsp_au_voice_block, voice_key, 16) && AU_F(adsp_au_voice_block, voice_ch, 144) &&
-               AU_F(adsp_au_voice_block, voice_age, 272) && AU_F(adsp_au_voice_block, age_counter, 784),
-               "AUv3 adapter/context layout mismatch with adsp_plugin_leaf_s.aln");
-#undef AU_F
-
-_Static_assert(sizeof(struct adsp_au_buffer_list) == aubufferlist_SIZEOF &&
-               offsetof(struct adsp_au_buffer_list, num_buffers) == aubufferlist_OFF_count &&
-               offsetof(struct adsp_au_buffer_list, buffers) == aubufferlist_OFF_buffers &&
-               offsetof(struct adsp_plugin_desc, param_count) == audescriptor_OFF_count &&
-               offsetof(struct adsp_plugin_desc, params) == audescriptor_OFF_params,
+               ADSP_AU_EV_PARAM_RAMP == 2u && ADSP_AU_EV_MIDI == 8u && ADSP_OK == 0 && ADSP_ABI_VERSION_V1 == 1u,
+               "AUv3 constants mismatch with the Typed Alien-S leaves");
+_Static_assert(AU_S(adsp_au_buffer, aubuffer) && AU_S(adsp_au_buffer, auv3buffer) && AU_BUF(num_channels) &&
+               AU_BUF(data_byte_size) && AU_BUF(data) && AU_S(adsp_param_desc, auparamdesc) &&
+               AU_S(adsp_param_desc, auv3param) && AU_PD(id) && AU_PD(name) && AU_PD(min_val) && AU_PD(max_val) &&
+               AU_PD(default_val) && AU_S(adsp_event, pluginevent) && AU_EV(kind) && AU_EV(flags) && AU_EV(target) &&
+               AU_EV(when) && AU_EV(group) && AU_EV(value) && AU_S(adsp_note_map, aunotemap) &&
+               AU_S(adsp_note_map, auv3notemap) && AU_NM(voice_count) && AU_NM(base_param_id) && AU_NM(param_stride) &&
+               AU_NM(gate_off) && AU_NM(freq_off) && AU_NM(vel_off) && AU_NM(pitch_unit) &&
+               AU_S(adsp_au_render_event, auhostevent) && AU_F(adsp_au_render_event, next, aueventlink) &&
+               AU_HE(next) && AU_HE(event_sample_time) && AU_HE(event_type) && AU_HE(length) && AU_HE(param_address) &&
+               AU_HE(param_value) && AU_HE(midi_data), "AUv3/ABI struct layout mismatch with the Typed Alien-S leaves");
+_Static_assert(AU_S(adsp_auv3_adapter, auadapter) && AU_S(adsp_auv3_adapter, auv3adapter) && AU_AD(vt) && AU_AD(desc) &&
+               AU_AD(quiesce_timeout_ns) && AU_AD(active_ctx) && AU_AD(retired_list) && AU_AD(param_bits) &&
+               AU_AD(param_dirty_mask) && AU_S(adsp_auv3_active_ctx, auactivectx) && AU_CT(gate) && AU_CT(slab) &&
+               AU_CT(slab_bytes) && AU_CT(slab_mlocked) && AU_CT(sample_rate) && AU_CT(max_frames) && AU_CT(h_max) &&
+               AU_CT(ring_cap) && AU_CT(channels_in) && AU_CT(channels_out) && AU_CT(in_scratch_mem) &&
+               AU_CT(out_scratch_mem) && AU_PT(in_ptrs) && AU_PT(out_ptrs) &&
+               AU_F(adsp_auv3_active_ctx, voices, auactivectx) && auv3context_SIZEOF == auactivectx_OFF_voices &&
+               AU_S(adsp_au_voice_block, auvoiceblock) && AU_VB(active_voice_mask) && AU_VB(pending_note_off_mask) &&
+               AU_VB(voice_key) && AU_VB(voice_ch) && AU_VB(voice_age) && AU_VB(age_counter),
+               "AUv3 adapter/context layout mismatch with the Typed Alien-S leaves");
+_Static_assert(AU_S(adsp_au_buffer_list, aubufferlist) && AU_X(adsp_au_buffer_list, num_buffers, aubufferlist, count) &&
+               AU_F(adsp_au_buffer_list, buffers, aubufferlist) && AU_S(adsp_plugin_desc, audescriptor) &&
+               AU_DE(abi_version) && AU_DE(id) && AU_DE(name) &&
+               AU_X(adsp_plugin_desc, param_count, audescriptor, count) && AU_DE(params) && AU_DE(note_map) &&
+               AU_DE(state_version) && aurenderview_SIZEOF % 8 == 0 && AU_W(params) && AU_W(params_n) &&
+               AU_W(note_map) && AU_W(note_map_n) && AU_W(prefix_n) && AU_W(param_count) && AU_W(desc_ok),
                "AUv3 view layout mismatch with adsp_auv3_render_leaf_s.aln");
 
-/* The machine owns the scalar state; C gives the event and callback arguments their ABI types. */
+/* The machine state is followed by the C callback arguments. */
+struct au_copy { uintptr_t dst, src; int64_t bytes, kind; };
 struct au_render_state {
   aurender machine;
   struct adsp_event ev;
   const float *chunk_in[ADSP_AU_MAX_CHANS];
   float *chunk_out[ADSP_AU_MAX_CHANS];
-  struct { uintptr_t dst, src; int64_t n, kind; } copies[ADSP_AU_MAX_CHANS];
+  struct au_copy copies[ADSP_AU_MAX_CHANS];
 };
-_Static_assert(offsetof(struct au_render_state, ev) == aurender_SIZEOF &&
-               offsetof(struct au_render_state, chunk_in) == aurender_SIZEOF + 24 &&
-               offsetof(struct au_render_state, chunk_out) == aurender_SIZEOF + 280 &&
-               offsetof(struct au_render_state, copies) == aurender_SIZEOF + 536 &&
-               sizeof(struct au_render_state) == aurender_SIZEOF + 1560,
+_Static_assert(AU_S(au_render_state, aurenderframe) && AU_F(au_render_state, ev, aurenderframe) &&
+               AU_F(au_render_state, chunk_in, aurenderframe) && AU_F(au_render_state, chunk_out, aurenderframe) &&
+               AU_F(au_render_state, copies, aurenderframe) && AU_S(au_copy, aucopy) && AU_F(au_copy, dst, aucopy) &&
+               AU_F(au_copy, src, aucopy) && AU_F(au_copy, bytes, aucopy) && AU_F(au_copy, kind, aucopy),
                "AUv3 state tail layout mismatch with adsp_plugin_leaf_s.aln");
 
 uint32_t adsp_auv3_clamp_event_time(int64_t base_sample_time, uint32_t off, uint32_t chunk, int64_t ev_t) {
@@ -87,9 +98,8 @@ int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad, struct adsp_auv3_ac
   struct au_render_state s;
   const struct adsp_au_render_event *prefix[ADSP_AU_MAX_EVENTS_PER_CALL];
   const struct adsp_au_render_event *cur = event_head, *ev = NULL;
-  const uint8_t *params = NULL, *note_map = NULL;
+  int64_t view[aurenderview_SIZEOF / sizeof(int64_t)] = {0};
   adsp_s_auv3_buffer_view_ret_t inb = {0}, outb = {0};
-  int64_t params_n = 0, note_map_n = 0;
   aurender *m = &s.machine;
   m->phase = 0;
   m->base = base_sample_time;
@@ -102,7 +112,9 @@ int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad, struct adsp_auv3_ac
   for (;;) {
     int64_t act = adsp_s_plg_au_render_step(
         (uint8_t *)&s, sizeof(s), (uint8_t *)ad, ad ? sizeof(*ad) : 0,
-        (uint8_t *)ctx, ctx ? sizeof(*ctx) : 0, params, params_n, note_map, note_map_n,
+        (uint8_t *)ctx, ctx ? sizeof(*ctx) : 0,
+        (const uint8_t *)(uintptr_t)AU_VIEW(params), AU_VIEW(params_n),
+        (const uint8_t *)(uintptr_t)AU_VIEW(note_map), AU_VIEW(note_map_n),
         (const uint8_t *)ev, ev ? sizeof(*ev) : 0,
         (const uint8_t *)(uintptr_t)inb.v0, inb.v1, (uint8_t *)(uintptr_t)outb.v0, outb.v1);
     switch (act) {
@@ -126,8 +138,8 @@ int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad, struct adsp_auv3_ac
         break;
       case 4:
         for (int64_t i = 0; i < m->ncopy; ++i)
-          adsp_s_auv3_copy((uint8_t *)s.copies[i].dst, s.copies[i].n,
-                           (const uint8_t *)s.copies[i].src, s.copies[i].n, s.copies[i].kind);
+          adsp_s_auv3_copy((uint8_t *)s.copies[i].dst, s.copies[i].bytes,
+                           (const uint8_t *)s.copies[i].src, s.copies[i].bytes, s.copies[i].kind);
         break;
       case 5:
         ev = prefix[m->arg];
@@ -136,22 +148,14 @@ int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad, struct adsp_auv3_ac
         ev = cur;
         if (cur) cur = cur->next;
         break;
-      case 7: {
-        const struct adsp_au_render_event **slot = prefix;
-        for (; cur && slot != prefix + ADSP_AU_MAX_EVENTS_PER_CALL; cur = cur->next) *slot++ = cur;
-        const struct adsp_plugin_desc *desc = ad->desc;
-        adsp_s_auv3_param_view_ret_t view = adsp_s_auv3_param_view((const uint8_t *)desc, sizeof(*desc));
-        if (desc) {
-          params = (const uint8_t *)desc->params;
-          note_map = (const uint8_t *)desc->note_map;
-          note_map_n = note_map ? sizeof(*desc->note_map) : 0;
-        }
-        m->prefix_n = slot - prefix;
-        m->desc_ok = desc != NULL;
-        m->param_count = view.v0;
-        params_n = view.v1;
+      case 7:
+        cur = (const struct adsp_au_render_event *)(uintptr_t)adsp_s_auv3_prepare(
+            (uint8_t *)view, sizeof(view), (uint8_t *)prefix, sizeof(prefix), (void *)cur,
+            (const uint8_t *)ad->desc, sizeof(*ad->desc));
+        m->prefix_n = AU_VIEW(prefix_n);
+        m->desc_ok = AU_VIEW(desc_ok);
+        m->param_count = AU_VIEW(param_count);
         break;
-      }
       case 8:
         inb = adsp_s_auv3_buffer_view((const uint8_t *)in_opt, sizeof(*in_opt), ctx->channels_in);
         outb = adsp_s_auv3_buffer_view((const uint8_t *)output_data, sizeof(*output_data), ctx->channels_out);
@@ -174,18 +178,15 @@ int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad, int64_t base_sample_tim
                            const struct adsp_au_render_event *event_head,
                            const struct adsp_au_buffer_list *in_opt, struct adsp_au_buffer_list *output_data) {
   ADSP_RT_SCOPE_ENTER();
-  if (!ad || !output_data) {
-    ADSP_RT_SCOPE_LEAVE();
-    return ADSP_AU_ERR_PARAM;
+  int32_t rc = ADSP_AU_ERR_PARAM;
+  if (ad && output_data) {
+    struct adsp_auv3_active_ctx *ctx = adsp_auv3_enter(ad);
+    rc = ADSP_AU_ERR_CANNOT_DO;
+    if (ctx) {
+      rc = adsp_auv3_render_ctx_c(ad, ctx, base_sample_time, frame_count, event_head, 0, in_opt, output_data);
+      adsp_gate_exit(&ctx->gate);
+    }
   }
-  struct adsp_auv3_active_ctx *ctx = __atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE);
-  int gap = 0;
-  if (!ctx || !adsp_gate_is_ready(&ctx->gate) || adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) {
-    ADSP_RT_SCOPE_LEAVE();
-    return ADSP_AU_ERR_CANNOT_DO;
-  }
-  int32_t rc = adsp_auv3_render_ctx_c(ad, ctx, base_sample_time, frame_count, event_head, 0, in_opt, output_data);
-  adsp_gate_exit(&ctx->gate);
   ADSP_RT_SCOPE_LEAVE();
   return rc;
 }

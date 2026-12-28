@@ -1,13 +1,5 @@
-/* ext/audio_rt/apple/adsp_auv3.h -- Apple AUv3 (AUAudioUnit) real-time audio plugin adapter
- * over any audited `audio_rt` kernel (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 4.3).
- *
- * Separates the real-time render helper (the Typed Alien-S render machine in
- * `../native/adsp_plugin_leaf_s.aln` and checked transfers in `adsp_auv3_render_leaf_s.aln`,
- * behind the thin C boundary in `adsp_auv3_render_c.c`,
- * symbol-audited for zero `objc_msgSend`, zero ARC/Swift, zero heap/locks, zero `__atomic_*`
- * libcalls) from the Objective-C
- * `AdspAUAudioUnit : AUAudioUnit` wrapper (`adsp_auv3.m`, macOS 14+ / iOS 17+).
- */
+/* AUAudioUnit adapter for audited audio_rt kernels. The C render bridge is
+ * heap-, lock- and Objective-C-free. The SDK wrapper targets macOS 14 and iOS 17. */
 #ifndef ALIEN_AUDIO_RT_ADSP_AUV3_H
 #define ALIEN_AUDIO_RT_ADSP_AUV3_H
 
@@ -15,7 +7,6 @@
 #include <stddef.h>
 #ifndef ADSP_AUV3_RENDER_ONLY
 #include <stdlib.h>
-#include <string.h>
 #endif
 
 #include "../adsp_abi.h"
@@ -31,10 +22,9 @@ extern "C" {
 #define ADSP_AU_ERR_CANNOT_DO        (-10863)
 #define ADSP_AU_ERR_TOO_MANY_FRAMES  (-10874)
 
-/* Matches Apple's AUEventSampleTimeImmediate == INT64_MIN. */
 #define ADSP_AU_EVENT_IMMEDIATE      INT64_MIN
 
-/* Bounded traversal ceilings (Phase 3 Design section 4.3). */
+/* Bounded callback traversal and channel limits. */
 #define ADSP_AU_MAX_EVENTS_PER_CALL   256u
 #define ADSP_AU_MAX_SUFFIX_SCAN       2048u
 #define ADSP_AU_MAX_SUFFIX_NOTE_OFFS  64u
@@ -48,29 +38,26 @@ struct adsp_au_buffer {
   void *data;
 };
 
-/* Portable AudioBufferList view passed into adsp_auv3_render_c(). */
 struct adsp_au_buffer_list {
   uint32_t num_buffers;
   struct adsp_au_buffer *buffers;
 };
 
-/* Portable AURenderEvent type constants matching Apple AudioToolbox AURenderEventType. */
+/* Apple AudioToolbox AURenderEventType values. */
 #define ADSP_AU_EV_PARAM       1u
 #define ADSP_AU_EV_PARAM_RAMP  2u
 #define ADSP_AU_EV_MIDI        8u
 #define ADSP_AU_EV_MIDI_SYSEX  9u
 
-/* Portable AURenderEvent node (linked list head passed to adsp_auv3_render_c). */
+/* Portable event list passed to adsp_auv3_render_c. */
 struct adsp_au_render_event {
   const struct adsp_au_render_event *next;
   int64_t event_sample_time;
   uint8_t event_type;
   uint8_t cable;
   uint16_t length;
-  /* Parameter event payload (ADSP_AU_EV_PARAM / ADSP_AU_EV_PARAM_RAMP): */
   uint64_t param_address;
   float param_value;
-  /* MIDI 1.0 payload (ADSP_AU_EV_MIDI): */
   uint8_t midi_data[3];
   uint8_t reserved;
 };
@@ -85,7 +72,7 @@ struct adsp_au_voice_block {
   uint64_t age_counter;            /* @784 */
 };
 
-/* Per-allocation active context (retired-list UAF-free adsp_gate lifecycle, identical to section 4.2). */
+/* Context and gate owned by one resource allocation. */
 struct adsp_auv3_active_ctx {
   struct adsp_gate gate;
   void *slab;
@@ -98,9 +85,8 @@ struct adsp_auv3_active_ctx {
   uint32_t channels_in;
   uint32_t channels_out;
 
-  /* Preallocated disjoint planar scratch channels:
-   * - `in_scratch_mem`: channels_in * h_max floats (supports pullInputBlock across full host render!)
-   * - `out_scratch_mem`: channels_out * h_max floats (supports `mData == NULL` assignment across full host render!) */
+  /* Disjoint planar scratch for a full host render, including pullInputBlock
+   * and host output descriptors with a null mData. */
   float *in_scratch_mem;
   float *out_scratch_mem;
   float *in_ptrs[ADSP_AU_MAX_CHANS];
@@ -130,176 +116,116 @@ struct adsp_auv3_adapter {
   uint64_t param_dirty_mask;
 };
 
-/* Overflow-free timestamp clamping into `[0, chunk - 1]` for chunk starting at `base + off` (Phase 3 Design section 4.3). */
+/* Clamp an event into [0, chunk - 1] relative to base + off, without overflow. */
 uint32_t adsp_auv3_clamp_event_time(int64_t base_sample_time, uint32_t off, uint32_t chunk, int64_t ev_t);
 
-/* Real-time AUv3 render helper for a caller that ALREADY holds `ctx->gate`
- * (eliminates TOCTOU ctx-swap UAF between `pullInputBlock` and render on Apple hosts)
- * with explicit `suffix_overflow` propagation for bounded Note-Off pre-filtering. */
-int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad,
-                               struct adsp_auv3_active_ctx *ctx,
-                               int64_t base_sample_time,
-                               uint32_t frame_count,
-                               const struct adsp_au_render_event *event_head,
-                               int suffix_overflow,
-                               const struct adsp_au_buffer_list *in_opt,
-                               struct adsp_au_buffer_list *output_data);
+/* Caller holds ctx->gate across input pull and render. suffix_overflow records
+ * a truncated event list for the bounded Note-Off scan. */
+int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad, struct adsp_auv3_active_ctx *ctx,
+                              int64_t base_sample_time, uint32_t frame_count,
+                              const struct adsp_au_render_event *event_head, int suffix_overflow,
+                              const struct adsp_au_buffer_list *in_opt, struct adsp_au_buffer_list *output_data);
 
-/* Real-time AUv3 render helper (zero ObjC, zero ARC/Swift, zero heap, zero locks, zero __atomic_* libcalls).
- * `in_opt` may be NULL for 0-input instruments; `output_data->buffers[c].data == NULL` assigns preallocated scratch. */
-int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
-                           int64_t base_sample_time,
-                           uint32_t frame_count,
-                           const struct adsp_au_render_event *event_head,
-                           const struct adsp_au_buffer_list *in_opt,
-                           struct adsp_au_buffer_list *output_data);
+/* Acquires the gate. in_opt may be NULL for a zero-input instrument.
+ * A null output data pointer selects the corresponding preallocated plane. */
+int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad, int64_t base_sample_time, uint32_t frame_count,
+                          const struct adsp_au_render_event *event_head,
+                          const struct adsp_au_buffer_list *in_opt, struct adsp_au_buffer_list *output_data);
 
-/* Same as adsp_auv3_render_ctx_c(..., suffix_overflow=0, ...), invoked with `ctx->gate` already admitted so the caller
- * (e.g. AUv3 pullInputBlock trampoline) holds one continuous gate span across input pull and render with zero TOCTOU/UAF window. */
-int32_t adsp_auv3_render_c_locked(struct adsp_auv3_adapter *ad,
-                                  struct adsp_auv3_active_ctx *ctx,
-                                  int64_t base_sample_time,
-                                  uint32_t frame_count,
-                                  const struct adsp_au_render_event *event_head,
-                                  const struct adsp_au_buffer_list *in_opt,
-                                  struct adsp_au_buffer_list *output_data);
+/* Caller holds ctx->gate. Equivalent to adsp_auv3_render_ctx_c with suffix_overflow = 0. */
+int32_t adsp_auv3_render_c_locked(struct adsp_auv3_adapter *ad, struct adsp_auv3_active_ctx *ctx,
+                                 int64_t base_sample_time, uint32_t frame_count,
+                                 const struct adsp_au_render_event *event_head,
+                                 const struct adsp_au_buffer_list *in_opt, struct adsp_au_buffer_list *output_data);
 
 /* Lock-free off-thread parameter setter/getter indexed strictly by descriptor `slot_idx`. */
 int adsp_auv3_set_param_offthread(struct adsp_auv3_adapter *ad, uint32_t param_id, double value);
 int adsp_auv3_get_param(const struct adsp_auv3_adapter *ad, uint32_t param_id, double *out_value);
 
-#ifndef ADSP_AUV3_RENDER_ONLY
-/* Control-thread lifecycle helpers (kept outside adsp_auv3_render_c.o so render object has zero heap symbols). */
-static inline int adsp_auv3_adapter_init(struct adsp_auv3_adapter *ad,
-                                         const struct adsp_kernel_vtable *vt,
-                                         const struct adsp_plugin_desc *desc,
-                                         uint64_t quiesce_timeout_ns) {
-  if (!ad || !vt || !desc) return 0;
-  if (desc->abi_version != ADSP_ABI_VERSION_V1 || desc->param_count > ADSP_MAX_PARAMS) return 0;
-  if (desc->param_count > 0u && !desc->params) return 0;
-  if (desc->note_map && desc->note_map->voice_count > ADSP_MAX_VOICES) return 0;
-  if (!adsp_validate_kernel_vtable(vt, ADSP_DEFAULT_H_MAX)) return 0;
+/* Admit one callback through the active context's gate, or return NULL. The caller exits the gate. */
+#ifndef ADSP_AUV3_INLINE
+#define ADSP_AUV3_INLINE static inline
+#endif
+ADSP_AUV3_INLINE struct adsp_auv3_active_ctx *adsp_auv3_enter(struct adsp_auv3_adapter *ad) {
+  struct adsp_auv3_active_ctx *ctx = ad ? __atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE) : NULL;
+  return ctx && adsp_gate_is_ready(&ctx->gate) && adsp_gate_try_enter(&ctx->gate, NULL) == ADSP_GATE_ADMITTED ? ctx : NULL;
+}
 
-  memset(ad, 0, sizeof(*ad));
-  ad->vt = *vt;
-  ad->desc = desc;
-  ad->quiesce_timeout_ns = (quiesce_timeout_ns > 0u) ? quiesce_timeout_ns : 500000000ull;
-  __atomic_store_n(&ad->active_ctx, NULL, __ATOMIC_RELAXED);
-  __atomic_store_n(&ad->param_dirty_mask, 0ull, __ATOMIC_RELAXED);
-  for (uint32_t s = 0u; s < desc->param_count; ++s) {
-    uint64_t bits = 0u;
-    double dv = desc->params[s].default_val;
-    memcpy(&bits, &dv, sizeof(bits));
-    __atomic_store_n(&ad->param_bits[s], bits, __ATOMIC_RELAXED);
-  }
-  return 1;
+/* Lifecycle leaves in adsp_auv3_render_leaf_s.aln. adsp_auv3_render_c.c also includes their generated header. */
+#pragma GCC visibility push(hidden)
+int64_t adsp_s_auv3_init(uint8_t *ad, int64_t ad_len, const uint8_t *vt, int64_t vt_len, void *desc, int64_t timeout_ns);
+int64_t adsp_s_auv3_ctx_plan(uint8_t *ctx, int64_t ctx_len, int64_t h_max);
+int64_t adsp_s_auv3_ctx_wire(uint8_t *ctx, int64_t ctx_len);
+int64_t adsp_s_auv3_replay(uint8_t *ad, int64_t ad_len, int64_t step, uint32_t *id, double *value);
+#pragma GCC visibility pop
+
+#ifndef ADSP_AUV3_RENDER_ONLY
+/* Control-thread entry points, excluded from the real-time translation unit. */
+ADSP_AUV3_INLINE int adsp_auv3_adapter_init(struct adsp_auv3_adapter *ad, const struct adsp_kernel_vtable *vt,
+                                            const struct adsp_plugin_desc *desc, uint64_t quiesce_timeout_ns) {
+  return ad && desc && adsp_validate_kernel_vtable(vt, ADSP_DEFAULT_H_MAX) &&
+         adsp_s_auv3_init((uint8_t *)ad, sizeof(*ad), (const uint8_t *)vt, sizeof(*vt), (void *)desc,
+                          (int64_t)quiesce_timeout_ns) != 0;
+}
+
+static inline void adsp_auv3_ctx_release(struct adsp_auv3_active_ctx *ctx) {
+  adsp_slab_free(ctx->slab, ctx->slab_bytes, ctx->slab_mlocked);
+  ctx->slab = NULL;
+  free(ctx->in_scratch_mem);
+  ctx->in_scratch_mem = NULL;
+  free(ctx->out_scratch_mem);
+  ctx->out_scratch_mem = NULL;
 }
 
 static inline void adsp_auv3_adapter_deallocate(struct adsp_auv3_adapter *ad) {
   if (!ad) return;
   struct adsp_auv3_active_ctx *ctx = __atomic_exchange_n(&ad->active_ctx, NULL, __ATOMIC_ACQ_REL);
   if (!ctx) return;
-  if (adsp_gate_close_and_wait(&ctx->gate, ad->quiesce_timeout_ns) == 1) {
-    adsp_slab_free(ctx->slab, ctx->slab_bytes, ctx->slab_mlocked);
-    ctx->slab = NULL;
-    free(ctx->in_scratch_mem);
-    ctx->in_scratch_mem = NULL;
-    free(ctx->out_scratch_mem);
-    ctx->out_scratch_mem = NULL;
-  }
+  if (adsp_gate_close_and_wait(&ctx->gate, ad->quiesce_timeout_ns) == 1) adsp_auv3_ctx_release(ctx);
   ctx->retired_next = ad->retired_list;
   ad->retired_list = ctx;
 }
 
-static inline int adsp_auv3_adapter_allocate(struct adsp_auv3_adapter *ad,
-                                             uint32_t sample_rate,
-                                             uint32_t h_max) {
+/* Size, allocate and initialize a zeroed context. Stop at the first failure. The caller releases what it holds. */
+static inline int adsp_auv3_ctx_build(const struct adsp_kernel_vtable *vt, struct adsp_auv3_active_ctx *ctx,
+                                      uint32_t sample_rate, uint32_t h_max) {
+  ctx->slab_bytes = vt->slab_bytes();
+  ctx->max_frames = vt->max_frames();
+  ctx->ring_cap = vt->ring_capacity();
+  ctx->channels_in = vt->channels_in();
+  ctx->channels_out = vt->channels_out();
+  ctx->sample_rate = sample_rate;
+  if (!adsp_s_auv3_ctx_plan((uint8_t *)ctx, sizeof(*ctx), h_max)) return 0;
+  if (!(ctx->slab = adsp_slab_alloc(ctx->slab_bytes, vt->slab_align(), &ctx->slab_mlocked))) return 0;
+  size_t plane = (size_t)ctx->h_max * sizeof(float);
+  if (ctx->channels_in > 0u && !(ctx->in_scratch_mem = (float *)calloc(ctx->channels_in, plane))) return 0;
+  if (ctx->channels_out > 0u && !(ctx->out_scratch_mem = (float *)calloc(ctx->channels_out, plane))) return 0;
+  return adsp_s_auv3_ctx_wire((uint8_t *)ctx, sizeof(*ctx)) && vt->init(ctx->slab, sample_rate) == ADSP_OK &&
+         vt->prefault(ctx->slab) == ADSP_OK;
+}
+
+ADSP_AUV3_INLINE int adsp_auv3_adapter_allocate(struct adsp_auv3_adapter *ad, uint32_t sample_rate, uint32_t h_max) {
   if (!ad || sample_rate == 0u || h_max == 0u || h_max > 16384u) return 0;
   adsp_auv3_adapter_deallocate(ad);
-
   struct adsp_auv3_active_ctx *ctx = (struct adsp_auv3_active_ctx *)calloc(1u, sizeof(*ctx));
   if (!ctx) return 0;
   adsp_gate_init(&ctx->gate);
-
-  ctx->slab_bytes = ad->vt.slab_bytes();
-  uint32_t slab_align = ad->vt.slab_align();
-  ctx->max_frames = ad->vt.max_frames();
-  ctx->h_max = (h_max >= ctx->max_frames) ? h_max : ctx->max_frames;
-  ctx->ring_cap = ad->vt.ring_capacity();
-  ctx->channels_in = ad->vt.channels_in();
-  ctx->channels_out = ad->vt.channels_out();
-  ctx->sample_rate = sample_rate;
-
-  if (ctx->channels_in > ADSP_AU_MAX_CHANS || ctx->channels_out > ADSP_AU_MAX_CHANS || ctx->max_frames == 0u) {
+  if (!adsp_auv3_ctx_build(&ad->vt, ctx, sample_rate, h_max)) {
+    adsp_auv3_ctx_release(ctx);
     free(ctx);
     return 0;
   }
-
-  ctx->slab = adsp_slab_alloc(ctx->slab_bytes, slab_align, &ctx->slab_mlocked);
-  if (!ctx->slab) {
-    free(ctx);
-    return 0;
-  }
-
-  if (ctx->channels_in > 0u) {
-    ctx->in_scratch_mem = (float *)calloc((size_t)ctx->channels_in * (size_t)ctx->h_max, sizeof(float));
-    if (!ctx->in_scratch_mem) {
-      adsp_slab_free(ctx->slab, ctx->slab_bytes, ctx->slab_mlocked);
-      free(ctx);
-      return 0;
-    }
-    for (uint32_t c = 0u; c < ctx->channels_in; ++c) {
-      ctx->in_ptrs[c] = ctx->in_scratch_mem + (size_t)c * (size_t)ctx->h_max;
-    }
-  }
-  if (ctx->channels_out > 0u) {
-    ctx->out_scratch_mem = (float *)calloc((size_t)ctx->channels_out * (size_t)ctx->h_max, sizeof(float));
-    if (!ctx->out_scratch_mem) {
-      free(ctx->in_scratch_mem);
-      adsp_slab_free(ctx->slab, ctx->slab_bytes, ctx->slab_mlocked);
-      free(ctx);
-      return 0;
-    }
-    for (uint32_t c = 0u; c < ctx->channels_out; ++c) {
-      ctx->out_ptrs[c] = ctx->out_scratch_mem + (size_t)c * (size_t)ctx->h_max;
-    }
-  }
-
-  if (ad->vt.init(ctx->slab, sample_rate) != ADSP_OK || ad->vt.prefault(ctx->slab) != ADSP_OK) {
-    free(ctx->in_scratch_mem);
-    free(ctx->out_scratch_mem);
-    adsp_slab_free(ctx->slab, ctx->slab_bytes, ctx->slab_mlocked);
-    free(ctx);
-    return 0;
-  }
-
-  /* Clear dirty mask BEFORE snapshotting param_bits so concurrent off-thread sets are never lost. */
-  (void)__atomic_exchange_n(&ad->param_dirty_mask, 0ull, __ATOMIC_ACQ_REL);
-  uint32_t np = ad->desc->param_count;
-  if (np > ADSP_MAX_PARAMS) np = ADSP_MAX_PARAMS;
-  for (uint32_t s = 0u; s < np; ++s) {
-    uint64_t bits = __atomic_load_n(&ad->param_bits[s], __ATOMIC_RELAXED);
-    double val = 0.0;
-    memcpy(&val, &bits, sizeof(val));
-    (void)ad->vt.param_set(ctx->slab, ad->desc->params[s].id, val);
-  }
-
-  if (ad->desc->note_map) {
-    const struct adsp_note_map *nm = ad->desc->note_map;
-    uint32_t vc = nm->voice_count;
-    if (vc > ADSP_MAX_VOICES) vc = ADSP_MAX_VOICES;
-    for (uint32_t v = 0u; v < vc; ++v) {
-      (void)ad->vt.param_set(ctx->slab, nm->base_param_id + v * nm->param_stride + nm->gate_off, 0.0);
-    }
-  }
-
+  uint32_t id = 0u;
+  double value = 0.0;
+  for (int64_t i = 0; adsp_s_auv3_replay((uint8_t *)ad, sizeof(*ad), i, &id, &value); ++i)
+    (void)ad->vt.param_set(ctx->slab, id, value);
   adsp_gate_publish_ready(&ctx->gate);
   (void)adsp_gate_open(&ctx->gate);
   __atomic_store_n(&ad->active_ctx, ctx, __ATOMIC_RELEASE);
   return 1;
 }
 
-static inline void adsp_auv3_adapter_destroy(struct adsp_auv3_adapter *ad) {
+ADSP_AUV3_INLINE void adsp_auv3_adapter_destroy(struct adsp_auv3_adapter *ad) {
   if (!ad) return;
   adsp_auv3_adapter_deallocate(ad);
   struct adsp_auv3_active_ctx *r = ad->retired_list;
@@ -311,6 +237,8 @@ static inline void adsp_auv3_adapter_destroy(struct adsp_auv3_adapter *ad) {
   ad->retired_list = NULL;
 }
 #endif /* ADSP_AUV3_RENDER_ONLY */
+
+#undef ADSP_AUV3_INLINE
 
 #ifdef __cplusplus
 }

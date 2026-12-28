@@ -127,7 +127,7 @@
   (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
                              "--target" target "--file" (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln")
                              "--out-obj" (sh/path-join tmp "adsp_auv3_render_leaf_s.o")
-                             "--emit-header" (sh/path-join tmp "adsp_auv3_render_leaf_s.h")) "")))
+                             "--emit-header" (sh/path-join tmp "adsp_auv3_render_leaf_s.h") "--emit-struct-defs") "")))
     (if (fx= (at r 0) 0)
       0
       (progn (print-err (cat "[FAIL] compile AUv3 render leaf:\n" (at r 1) (at r 2))) 1))))
