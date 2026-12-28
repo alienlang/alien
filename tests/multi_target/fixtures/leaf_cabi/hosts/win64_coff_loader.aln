@@ -17,6 +17,7 @@
   (extern-c c-mmap-rwx "w64_mmap_rwx" ((sz u64)) -> c-ptr)
   (extern-c c-mprotect "w64_mprotect" ((p c-ptr) (sz u64) (prot i32)) -> i32)
   (extern-c c-lookup-imp "w64_lookup_import" ((nm c-ptr)) -> c-ptr)
+  (extern-c c-check-invalid-handles "w64_check_invalid_handles" () -> i32)
   (extern-c c-call0-i32 "w64_call0_i32" ((fn u64)) -> i32)
   (extern-c c-call4 "w64_call4" ((fn u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64)) -> u64)
   (extern-c c-call12 "w64_call12"
@@ -317,7 +318,8 @@
 
   ;; Load and relocate an x86-64 Win64 PE/COFF .obj file from path into RWX memory; returns an image tuple.
   (def coff-load ((path str)) -> any (!fs-ro !ffi)
-    (let* ((b (read-file path))
+    (let* ((_chk (if (fx= (c-check-invalid-handles) 1) 0 (error "WIN64_FAIL: ReOpenFile/FindFirstFileW must return 64-bit INVALID_HANDLE_VALUE")))
+           (b (read-file path))
            (fsz (len b))
            (mach (u16-le b 0))
            (nsec (u16-le b 2))
