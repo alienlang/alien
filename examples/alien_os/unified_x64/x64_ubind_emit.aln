@@ -1,0 +1,412 @@
+;;; examples/alien_os/unified_x64/x64_ubind_emit.aln -- Pure-Alien EM_X86_64 Ring-3 object emitter for x64_ubind.o: the
+;;; thin entry points of the AlienFS service. Each one passes the static buffers of x64_ustore.o and its own arguments
+;;; to a runner of capstone_ufiles_exec_s.als, or to a policy helper of x64_ufiles.o. No decision is made here
+;;; (0 SIMD/x87, 0 red-zone). The object also carries the link-time signature companions (`xa_leafsig_*`) of every
+;;; helper that the runners import, so a changed `extern-leaf` declaration fails the link.
+
+(module x64_ubind_emit
+  (import x64_asm_lib :as a)
+  (import kabi_files :as fl)
+  (import kabi_render :as r)
+  (export emit-ubind-obj leaf-src-sigs)
+
+  ;; Buffers and pointers of x64_ustore.o.
+  (def- data-exts () -> (list str)
+    '("g_ufs" "g_v21" "S" "G_CKPT" "g_commit_pl" "g_sp3_keys" "g_blk_buf" "g_pend" "g_blk_rb" "g_cache_buf"
+      "g_sha_scratch" "g_st" "g_mt" "g_pub" "g_rpc" "g_v21_seed" "g_req" "g_rep" "g_op" "g_grant" "g_fspol_cfg"))
+
+  ;; Runners, policy helpers, system-call stubs and digest leaves that the entry points call.
+  (def- fn-exts () -> (list str)
+    '("ufx_halt" "ufx_st_begin" "ufx_st_run" "ufx_mt_begin" "ufx_mt_run" "ufx_pub_begin" "ufx_pub_run"
+      "ufx_v21p_begin" "ufx_v21p_run" "ufx_ops_begin" "ufx_ops_run" "ufx_rpc_begin" "ufx_rpc_run"
+      "obj_check" "eff_policy" "fold_add" "count_visible" "mutate_ok" "cap_fs_grant" "cap_sys_send" "cap_sys_recv"
+      "cap_sys_keystore" "u_memcpy" "cap_sha256" "cap_aosb1_leaf"))
+
+  ;; Signatures of the entry points below, by canonical parameter kind (`o`: writable slice, `s`: read-only slice,
+  ;; `i`: i64), as capstone_ufiles_exec_s.als imports them.
+  (def- own-sigs () -> (list (pair str str))
+    '(("fs_sha256" . "so") ("aosb1_leaf_cid" . "so") ("slice_addr" . "s") ("copy_from_addr" . "oi")
+      ("copy_to_addr" . "is") ("ipc_send" . "iiio") ("ipc_recv5" . "o") ("ks_try" . "iio") ("blk_read_4k" . "io")
+      ("blk_write_4k" . "is") ("blk_flush" . "") ("blk_twophase_write_verify" . "is") ("entries_root_live" . "io")
+      ("snap_entries_root" . "io") ("space_root_cid" . "iisso") ("enc_checkpoint" . "o") ("apply_checkpoint" . "s")
+      ("cmp_collect" . "") ("v1_blob_read" . "sio") ("v21_blob_read" . "sio") ("v21_publish_state" . "is")
+      ("rpc_grant" . "iio") ("rpc_obj_check" . "isii") ("rpc_eff_policy" . "iso") ("rpc_fold_add" . "iso")
+      ("rpc_count" . "iio") ("rpc_mutate_ok" . "s")))
+
+  ;; Signatures of the emitted helpers in x64_uapp_rt.o, x64_fspol.o and x64_ufiles.o that the runners call directly.
+  (def- helper-sigs () -> (list (pair str str))
+    '(("sys6" . "iiiiii") ("afs_desc" . "iiii") ("cap_msg_blk_raw_req" . "ii") ("verify_policy_view" . "")
+      ("rebuild_sp3_index" . "") ("enc_commit" . "iii") ("files_reply" . "iiiiiiiiii") ("files_fsm" . "iiiiiiiiii")))
+
+  ;; ---- Signature companions ----
+
+  ;; Join the kind tokens of `ks` from index `i` with commas.
+  (def- kinds-str ((ks str) (i i64) (acc str)) -> str
+    (if (fx>= i (len ks)) acc
+      (kinds-str ks (fx+ i 1)
+        (cat acc (if (fx= i 0) "" ",")
+             (cond ((fx= (byte ks i) 111) "slice:u8:mut") ((fx= (byte ks i) 115) "slice:u8:ro") (t "i64"))))))
+
+  ;; Lowercase hexadecimal text of the first `n` bytes of `b`.
+  (def- hex-prefix ((b str) (i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n) acc
+      (let ((c (byte b i)) (d "0123456789abcdef"))
+        (hex-prefix b (fx+ i 1) n (cat acc (sub d (fxshr c 4) (fx+ (fxshr c 4) 1)) (sub d (fxand c 15) (fx+ (fxand c 15) 1)))))))
+
+  ;; Companion symbol of leaf `nm` with parameter kinds `ks` and an i64 result, spelled as --emit-leaf-sigs spells it.
+  (def- sig-name ((nm str) (ks str)) -> str
+    (cat "xa_leafsig_" nm "_" (hex-prefix (sha256 (cat "(" (kinds-str ks 0 "") ")->i64")) 0 8 "")))
+
+  ;; Absolute zero-size global symbol per signature.
+  (def- sig-syms ((sigs (list (pair str str))) (acc (list (vec any)))) -> (list (vec any))
+    (if (null sigs) (reverse acc)
+      (sig-syms (cdr sigs) (cons (vec (sig-name (car (car sigs)) (cdr (car sigs))) 1 0 65521 0 0) acc))))
+
+  ;; Kind letter of a Typed Alien-S parameter type, or "?" for one that no storage leaf uses.
+  (def- kind-of ((ty any)) -> str
+    (cond ((or (eq ty 'i64) (eq ty 'u64)) "i")
+          ((equal ty '(slice u8)) "s")
+          ((equal ty '(slice u8 mut)) "o")
+          (t "?")))
+
+  ;; Kind letters of a parameter list.
+  (def- kinds-of ((ps any) (acc str)) -> str
+    (if (null ps) acc (kinds-of (cdr ps) (cat acc (kind-of (nth 1 (car ps)))))))
+
+  ;; Signatures of the leaves `names` as the quoted Typed Alien-S forms of a leaf source text define them.
+  (def- form-sigs ((x any) (names (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (cond ((not (pairp x)) acc)
+          ((and (eq (car x) 'def) (pairp (cdr x)) (symbolp (nth 1 x)) (member (str (nth 1 x)) names))
+           (cons (cons (str (nth 1 x)) (kinds-of (nth 2 x) "")) acc))
+          (t (form-sigs (cdr x) names (form-sigs (car x) names acc)))))
+
+  ;; Signatures of the leaves `names` defined in leaf source `text`.
+  (def leaf-src-sigs ((text str) (names (list str))) -> (list (pair str str))
+    (form-sigs (parse-lisp text) names nil))
+
+  ;; ---- Instruction helpers ----
+
+  ;; Byte size of ABI struct `tag` in kabi_files.aln.
+  (def- struct-size ((tag str) (rows (list (list any)))) -> i64
+    (cond ((null rows) (error (cat "x64_ubind_emit: unknown struct " tag)))
+          ((equal (str (car (car rows))) tag) (int (nth 1 (car rows))))
+          (t (struct-size tag (cdr rows)))))
+  (def- sz ((tag str)) -> i64 (struct-size tag (fl/files-structs)))
+
+  ;; Stack arguments from [rsp + off]: `(imm . v)`, `(sym . name)` (address) or `(ind . name)` (loaded pointer) per word.
+  (def- stack-args ((m (map str i64)) (args (list (pair sym any))) (off i64) (acc (list any))) -> (list any)
+    (if (null args) (reverse acc)
+      (let ((k (car (car args))) (v (cdr (car args))))
+        (stack-args m (cdr args) (fx+ off 8)
+          (cond ((eq k 'imm) (cons (a/x-st64-imm (a/RSP) off (int v)) acc))
+                ((eq k 'keep) acc)
+                (t (cons (a/x-st64 (a/RSP) off (a/RAX))
+                     (cons (if (eq k 'sym) (a/x-lea-rip (a/RAX) (get m (str v)) 0) (a/x-ld64-rip (a/RAX) (get m (str v)) 0))
+                           acc))))))))
+
+  ;; Three buffer arguments in rdi:rsi, rdx:rcx and r8:r9, each `(sym|ind name . length)`.
+  (def- reg-bufs ((m (map str i64)) (bs (list any)) (regs (list i64)) (acc (list any))) -> (list any)
+    (if (null bs) (reverse acc)
+      (let* ((b (car bs)) (nm (str (car (cdr b)))) (n (int (cdr (cdr b)))))
+        (reg-bufs m (cdr bs) (cdr (cdr regs))
+          (cons (a/x-mov-imm (nth 1 regs) n)
+            (cons (if (eq (car b) 'sym) (a/x-lea-rip (car regs) (get m nm) 0) (a/x-ld64-rip (car regs) (get m nm) 0)) acc))))))
+  (def- bufs ((m (map str i64)) (bs (list any))) -> (list any)
+    (reg-bufs m bs (list (a/RDI) (a/RSI) (a/RDX) (a/RCX) (a/R8) (a/R9)) nil))
+
+  ;; Clear each register of `rs`.
+  (def- zeros ((rs (list i64)) (acc (list any))) -> (list any)
+    (if (null rs) acc (zeros (cdr rs) (cons (a/x-zero (car rs)) acc))))
+
+  ;; ---- Store operations: mode rdi, arguments rsi rdx rcx r8, input r9:r10, output rax:r11 ----
+
+  ;; ub_st_run: one ufs_st_step run over the static buffers. ub_st_int also cuts the result to an int. The ub_st_out,
+  ;; ub_st_in and ub_st_none entries clear the arguments that their callers do not use.
+  (def- part-st ((m (map str i64))) -> (list any)
+    (a/x-concat (list
+      (list (a/lbl "ub_st_none")) (zeros (list (a/R9) (a/R10)) nil)
+      (list (a/lbl "ub_st_in")) (zeros (list (a/RAX) (a/R11)) nil) (list (a/x-jmp "ub_st_a1"))
+      (list (a/lbl "ub_st_out")) (zeros (list (a/R9) (a/R10)) nil)
+      (list (a/lbl "ub_st_a1") (a/x-zero (a/RDX)))
+      (list (a/lbl "ub_st_int") (a/x-sub-ri (a/RSP) 8) (a/x-zero (a/RCX)) (a/x-zero (a/R8)) (a/x-call-lbl "ub_st_run")
+            (a/x-movsx-32-64 (a/RAX) (a/RAX)) (a/x-add-ri (a/RSP) 8) (a/x-ret))
+      (list (a/lbl "ub_st_run") (a/x-sub-ri (a/RSP) 88)
+            (a/x-st64 (a/RSP) 32 (a/R9)) (a/x-st64 (a/RSP) 40 (a/R10))
+            (a/x-st64 (a/RSP) 48 (a/RAX)) (a/x-st64 (a/RSP) 56 (a/R11))
+            (a/x-lea-rip (a/R9) (get m "g_st") 0))
+      (stack-args m (list (cons 'imm (sz "st_ctx")) (cons 'sym "g_ufs") (cons 'imm (sz "ufs_svc"))) 0 nil)
+      (list (a/x-call-sym (get m "ufx_st_begin")))
+      (stack-args m (list (cons 'sym "g_cache_buf") (cons 'imm 4096) (cons 'sym "g_pend") (cons 'imm 320) (cons 'keep 0)
+                          (cons 'keep 0) (cons 'keep 0) (cons 'keep 0) (cons 'sym "g_ufs") (cons 'imm (sz "ufs_svc"))) 0 nil)
+      (bufs m (list (cons 'ind (cons "S" (sz "afs_core"))) (cons 'sym (cons "g_st" (sz "st_ctx"))) (cons 'sym (cons "g_blk_rb" 4096))))
+      (list (a/x-call-sym (get m "ufx_st_run")) (a/x-add-ri (a/RSP) 88) (a/x-ret)))))
+
+  ;; Block I/O, log and blob reads.
+  (def- part-io ((m (map str i64))) -> (list any)
+    (list
+      ;; blk_read_4k(rel, out)
+      (a/lbl "blk_read_4k") (a/x-mov-rr (a/RAX) (a/RSI)) (a/x-mov-imm (a/R11) 4096)
+      (a/x-mov32-rr (a/RSI) (a/RDI)) (a/x-mov-imm (a/RDI) 4) (a/x-jmp "ub_st_out")
+      ;; blk_write_4k(rel, data) and blk_twophase_write_verify(rel, data)
+      (a/lbl "blk_write_4k") (a/x-mov-imm (a/RAX) 5) (a/x-jmp "ub_wr")
+      (a/lbl "blk_twophase_write_verify") (a/x-mov-imm (a/RAX) 8)
+      (a/lbl "ub_wr") (a/x-mov-rr (a/R9) (a/RSI)) (a/x-mov-imm (a/R10) 4096)
+      (a/x-mov32-rr (a/RSI) (a/RDI)) (a/x-mov32-rr (a/RDI) (a/RAX)) (a/x-jmp "ub_st_in")
+      ;; blk_flush() and blk_flush_recovery()
+      (a/lbl "blk_flush") (a/x-mov-imm (a/RDI) 6) (a/x-zero (a/RSI)) (a/x-jmp "ub_st_none")
+      (a/lbl "blk_flush_recovery") (a/x-mov-imm (a/RDI) 7) (a/x-zero (a/RSI)) (a/x-jmp "ub_st_none")
+      ;; log_read_bytes(off, dst, n)
+      (a/lbl "log_read_bytes") (a/x-mov-rr (a/RAX) (a/RSI)) (a/x-mov-rr (a/R11) (a/RDX)) (a/x-mov-rr (a/RSI) (a/RDI))
+      (a/x-mov-imm (a/RDI) 9) (a/x-zero (a/R9)) (a/x-zero (a/R10)) (a/x-jmp "ub_st_int")
+      ;; v1_blob_read(cid, 32, want, out, cap)
+      (a/lbl "v1_blob_read") (a/x-mov-rr (a/R9) (a/RDI)) (a/x-mov-rr (a/R10) (a/RSI)) (a/x-mov-rr (a/RSI) (a/RDX))
+      (a/x-mov-rr (a/RAX) (a/RCX)) (a/x-mov-rr (a/R11) (a/R8)) (a/x-mov-rr (a/RDX) (a/R8))
+      (a/x-mov-imm (a/RDI) 10) (a/x-jmp "ub_st_int")
+      ;; blob_find(cid) -> &S->blobs[i], or 0
+      (a/lbl "blob_find") (a/x-sub-ri (a/RSP) 8) (a/x-mov-rr (a/R9) (a/RDI)) (a/x-mov-imm (a/R10) 32)
+      (a/x-mov-imm (a/RDI) 11) (a/x-zero (a/RSI)) (a/x-zero (a/RDX)) (a/x-zero (a/RCX)) (a/x-zero (a/R8)) (a/x-zero (a/RAX)) (a/x-zero (a/R11))
+      (a/x-call-lbl "ub_st_run") (a/x-add-ri (a/RSP) 8)
+      (a/x-test-rr (a/RAX) (a/RAX)) (a/x-js "bf_0")
+      (a/x-imul-rri (a/RAX) (a/RAX) 48) (a/x-add-ri (a/RAX) 132352)
+      (a/x-ld64-rip (a/RCX) (get m "S") 0) (a/x-add-rr (a/RAX) (a/RCX)) (a/x-ret)
+      (a/lbl "bf_0") (a/x-zero (a/RAX)) (a/x-ret)
+      ;; blob_index(cid, off, len)
+      (a/lbl "blob_index") (a/x-mov-rr (a/R9) (a/RDI)) (a/x-mov-imm (a/R10) 32) (a/x-mov32-rr (a/RDX) (a/RDX))
+      (a/x-mov-imm (a/RDI) 12) (a/x-zero (a/RAX)) (a/x-zero (a/R11)) (a/x-jmp "ub_st_int")))
+
+  ;; Trie roots, Space roots, quota sums and the checkpoint encoder.
+  (def- part-roots ((m (map str i64))) -> (list any)
+    (list
+      ;; entries_root(sid, cand, cand_len:u16, del_oid, out): root over the live entries, minus del_oid, plus cand
+      (a/lbl "entries_root") (a/x-mov-rr (a/R9) (a/RSI)) (a/x-mov-rr (a/RAX) (a/R8)) (a/x-and-ri (a/RDX) 65535)
+      (a/x-zero (a/R8)) (a/x-zero (a/R10)) (a/x-test-rr (a/R9) (a/R9)) (a/x-setne (a/R8)) (a/x-cmovne (a/R10) (a/RDX))
+      (a/x-mov-rr (a/RSI) (a/RDI)) (a/x-mov-imm (a/RDI) 2) (a/x-mov-imm (a/R11) 32) (a/x-jmp "ub_st_run")
+      ;; entries_root_live(sid, out) and snap_entries_root(snapshot index, out)
+      (a/lbl "entries_root_live") (a/x-mov-imm (a/RAX) 2) (a/x-jmp "ub_root")
+      (a/lbl "snap_entries_root") (a/x-mov-imm (a/RAX) 3)
+      (a/lbl "ub_root") (a/x-mov-rr (a/RCX) (a/RSI)) (a/x-mov-rr (a/RSI) (a/RDI)) (a/x-mov32-rr (a/RDI) (a/RAX))
+      (a/x-mov-rr (a/RAX) (a/RCX)) (a/x-mov-imm (a/R11) 32) (a/x-jmp "ub_st_out")
+      ;; space_root_cid(sid, gen, prev, 32, ents, 32, out, 32): prev and ents go to g_st.tmp[0..64)
+      (a/lbl "space_root_cid") (a/x-mov-rr (a/R10) (a/RDI)) (a/x-mov-rr (a/R11) (a/RSI)) (a/x-mov-rr (a/RSI) (a/RDX))
+      (a/x-lea-rip (a/RDI) (get m "g_st") 17888) (a/x-rep-movsb)
+      (a/x-mov-rr (a/RSI) (a/R8)) (a/x-mov-rr (a/RCX) (a/R9)) (a/x-rep-movsb)
+      (a/x-ld64 (a/RAX) (a/RSP) 8) (a/x-mov-rr (a/RSI) (a/R10)) (a/x-mov-rr (a/RDX) (a/R11)) (a/x-mov-imm (a/RDI) 1)
+      (a/x-mov-imm (a/R11) 32) (a/x-zero (a/R9)) (a/x-zero (a/R10)) (a/x-jmp "ub_st_int")
+      ;; space_snap_bytes(sid) and space_ordinary_bytes(sid)
+      (a/lbl "space_snap_bytes") (a/x-mov-imm (a/R9) 13) (a/x-zero (a/RAX)) (a/x-zero (a/R11)) (a/x-jmp "ub_sum")
+      (a/lbl "space_ordinary_bytes") (a/x-mov-imm (a/R9) 14) (a/x-ld64-rip (a/RAX) (get m "G_CKPT") 0) (a/x-mov-imm (a/R11) 32768)
+      (a/x-jmp "ub_sum")
+      ;; enc_checkpoint(out, cap)
+      (a/lbl "enc_checkpoint") (a/x-mov-rr (a/RAX) (a/RDI)) (a/x-mov-rr (a/R11) (a/RSI)) (a/x-mov-imm (a/R9) 15) (a/x-zero (a/RDI))
+      (a/lbl "ub_sum") (a/x-mov-rr (a/RSI) (a/RDI)) (a/x-mov32-rr (a/RDI) (a/R9)) (a/x-zero (a/RDX)) (a/x-zero (a/RCX))
+      (a/x-zero (a/R8)) (a/x-zero (a/R9)) (a/x-zero (a/R10)) (a/x-jmp "ub_st_run")))
+
+  ;; ---- Mount and replay: mode rdx, Space rcx, record offset r8, input r9:r10, output rax:r11 ----
+
+  (def- part-mt ((m (map str i64))) -> (list any)
+    (a/x-concat (list
+      (list
+        ;; scan_block(blk, r)
+        (a/lbl "scan_block") (a/x-mov-rr (a/R9) (a/RDI)) (a/x-mov-imm (a/R10) 4096) (a/x-mov-rr (a/RAX) (a/RSI))
+        (a/x-mov-imm (a/R11) (sz "sb_scan")) (a/x-mov-imm (a/RDX) 1) (a/x-zero (a/RCX)) (a/x-zero (a/R8)) (a/x-jmp "ub_mt_run")
+        ;; scan_superblocks(sb, int *repair_blk, int *same_gen)
+        (a/lbl "scan_superblocks") (a/x-push (a/RBX)) (a/x-push (a/R12)) (a/x-sub-ri (a/RSP) 8)
+        (a/x-mov-rr (a/RBX) (a/RSI)) (a/x-mov-rr (a/R12) (a/RDX)) (a/x-mov-rr (a/RAX) (a/RDI)) (a/x-mov-imm (a/R11) 100)
+        (a/x-mov-imm (a/RDX) 2) (a/x-zero (a/RCX)) (a/x-zero (a/R8)) (a/x-zero (a/R9)) (a/x-zero (a/R10)) (a/x-call-lbl "ub_mt_run")
+        (a/x-ld32-rip (a/RCX) (get m "g_mt") 704) (a/x-st32 (a/RBX) 0 (a/RCX))
+        (a/x-ld32-rip (a/RCX) (get m "g_mt") 712) (a/x-st32 (a/R12) 0 (a/RCX))
+        (a/x-add-ri (a/RSP) 8) (a/x-pop (a/R12)) (a/x-pop (a/RBX)) (a/x-ret)
+        ;; apply_checkpoint(b, n)
+        (a/lbl "apply_checkpoint") (a/x-mov-rr (a/R9) (a/RDI)) (a/x-mov-rr (a/R10) (a/RSI)) (a/x-mov-imm (a/RDX) 6)
+        (a/x-zero (a/RCX)) (a/x-jmp "ub_mt_ro")
+        ;; apply_space_create(sid, pl, plen), apply_snap_op(sid, pl, plen) and apply_commit(sid, pl, plen, rec_off)
+        (a/lbl "apply_space_create") (a/x-mov-imm (a/RAX) 3) (a/x-zero (a/RCX)) (a/x-jmp "ub_apply")
+        (a/lbl "apply_snap_op") (a/x-mov-imm (a/RAX) 5) (a/x-zero (a/RCX)) (a/x-jmp "ub_apply")
+        (a/lbl "apply_commit") (a/x-mov-imm (a/RAX) 4)
+        (a/lbl "ub_apply") (a/x-mov-rr (a/R8) (a/RCX)) (a/x-mov-rr (a/RCX) (a/RDI)) (a/x-mov-rr (a/R9) (a/RSI))
+        (a/x-mov32-rr (a/R10) (a/RDX)) (a/x-mov32-rr (a/RDX) (a/RAX)) (a/x-jmp "ub_mt_noout")
+        (a/lbl "ub_mt_ro") (a/x-zero (a/R8))
+        (a/lbl "ub_mt_noout") (a/x-zero (a/RAX)) (a/x-zero (a/R11))
+        (a/lbl "ub_mt_run") (a/x-sub-ri (a/RSP) 56)
+        (a/x-st64 (a/RSP) 0 (a/R9)) (a/x-st64 (a/RSP) 8 (a/R10)) (a/x-st64 (a/RSP) 16 (a/RAX)) (a/x-st64 (a/RSP) 24 (a/R11))
+        (a/x-lea-rip (a/RDI) (get m "g_mt") 0) (a/x-mov-imm (a/RSI) (sz "mt_ctx")) (a/x-call-sym (get m "ufx_mt_begin")))
+      (stack-args m (list (cons 'sym "g_ufs") (cons 'imm (sz "ufs_svc"))) 32 nil)
+      (bufs m (list (cons 'ind (cons "S" (sz "afs_core"))) (cons 'sym (cons "g_mt" (sz "mt_ctx"))) (cons 'sym (cons "g_blk_buf" 4096))))
+      (list (a/x-call-sym (get m "ufx_mt_run")) (a/x-add-ri (a/RSP) 56) (a/x-ret)))))
+
+  ;; ---- V1 publication and compaction: mode rdi, arguments rsi rdx, pubop r8 ----
+
+  (def- part-pub ((m (map str i64))) -> (list any)
+    (a/x-concat (list
+      (list
+        ;; store_halt()
+        (a/lbl "store_halt") (a/x-lea-rip (a/RDI) (get m "g_ufs") 0) (a/x-mov-imm (a/RSI) (sz "ufs_svc")) (a/x-jmp-sym (get m "ufx_halt"))
+        ;; write_mirror(m, raw, next, u32 *out_next): *out_next changes only on success
+        (a/lbl "write_mirror") (a/x-push (a/RBX)) (a/x-mov-rr (a/RBX) (a/RCX)) (a/x-mov32-rr (a/R8) (a/RDI)) (a/x-mov32-rr (a/RDX) (a/RDX))
+        (a/x-lea-rip (a/RDI) (get m "g_pub") 4688) (a/x-mov-imm (a/RCX) 100) (a/x-rep-movsb)
+        (a/x-mov-rr (a/RSI) (a/R8)) (a/x-mov-imm (a/RDI) 1) (a/x-zero (a/R8)) (a/x-call-lbl "ub_pub_run")
+        (a/x-mov32-rr (a/RAX) (a/RAX)) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "wm_0")
+        (a/x-ld32-rip (a/RCX) (get m "g_pub") 304) (a/x-st32 (a/RBX) 0 (a/RCX))
+        (a/lbl "wm_0") (a/x-pop (a/RBX)) (a/x-ret)
+        ;; publish_op(op, u64 *blob_off): *blob_off changes for a blob publication (kind 1)
+        (a/lbl "publish_op") (a/x-push (a/RBX)) (a/x-zero (a/RAX)) (a/x-ld8 (a/RCX) (a/RDI) 0) (a/x-cmp-ri (a/RCX) 1)
+        (a/x-cmove (a/RAX) (a/RSI)) (a/x-mov-rr (a/RBX) (a/RAX)) (a/x-mov-rr (a/R8) (a/RDI))
+        (a/x-mov-imm (a/RDI) 2) (a/x-zero (a/RSI)) (a/x-zero (a/RDX)) (a/x-call-lbl "ub_pub_run") (a/x-and-ri (a/RAX) 65535)
+        (a/x-test-rr (a/RBX) (a/RBX)) (a/x-je "po_0") (a/x-ld64-rip (a/RCX) (get m "g_pub") 200) (a/x-st64 (a/RBX) 0 (a/RCX))
+        (a/lbl "po_0") (a/x-pop (a/RBX)) (a/x-ret)
+        ;; maybe_compact(add_blobs)
+        (a/lbl "maybe_compact") (a/x-sub-ri (a/RSP) 8) (a/x-mov32-rr (a/RSI) (a/RDI)) (a/x-mov-imm (a/RDI) 3) (a/x-zero (a/RDX))
+        (a/x-zero (a/R8)) (a/x-call-lbl "ub_pub_run") (a/x-and-ri (a/RAX) 65535) (a/x-add-ri (a/RSP) 8) (a/x-ret)
+        ;; cmp_collect(): reachable blobs, listed in g_pub, or a negative count
+        (a/lbl "cmp_collect") (a/x-mov-imm (a/RDI) 4) (a/x-zero (a/RSI)) (a/x-zero (a/RDX)) (a/x-zero (a/R8))
+        (a/lbl "ub_pub_run") (a/x-push (a/RBX)) (a/x-sub-ri (a/RSP) 64) (a/x-mov-rr (a/RBX) (a/R8))
+        (a/x-st64 (a/RSP) 0 (a/RDI)) (a/x-st64 (a/RSP) 8 (a/RSI)) (a/x-st64 (a/RSP) 16 (a/RDX)) (a/x-mov-imm (a/R9) (sz "pubop"))
+        (a/x-lea-rip (a/RDI) (get m "g_pub") 0) (a/x-mov-imm (a/RSI) (sz "pub_ctx"))
+        (a/x-lea-rip (a/RDX) (get m "g_ufs") 0) (a/x-mov-imm (a/RCX) (sz "ufs_svc")) (a/x-call-sym (get m "ufx_pub_begin"))
+        (a/x-st64 (a/RSP) 16 (a/RBX)))
+      (stack-args m (list (cons 'sym "g_ufs") (cons 'imm (sz "ufs_svc")) (cons 'keep 0) (cons 'imm (sz "pubop"))
+                          (cons 'ind "g_commit_pl") (cons 'imm 4096) (cons 'sym "g_rpc") (cons 'imm (sz "rpc_ctx"))) 0 nil)
+      (bufs m (list (cons 'ind (cons "S" (sz "afs_heap"))) (cons 'sym (cons "g_pub" (sz "pub_ctx"))) (cons 'sym (cons "g_blk_buf" 4096))))
+      (list (a/x-call-sym (get m "ufx_pub_run")) (a/x-add-ri (a/RSP) 64) (a/x-pop (a/RBX)) (a/x-ret)))))
+
+  ;; ---- V2.1 publication, blob read, attach and mount ----
+
+  ;; Clear n qwords at [rsp + off]; clobbers rax, rcx and rdi.
+  (def- clear-frame ((off i64) (n i64)) -> (list any)
+    (list (a/x-lea (a/RDI) (a/RSP) off) (a/x-zero (a/RAX)) (a/x-mov-imm (a/RCX) n) (a/x-rep-stosq)))
+
+  ;; The run contexts (struct v21_pub plus 24 B of new-blob words, struct v21_ops_ctx plus one struct v21_new) live on
+  ;; the stack behind 80 B of outgoing arguments. KS_BUF_VA is the fixed keystore buffer page.
+  (def- part-v21 ((m (map str i64))) -> (list any)
+    (let* ((np (fx+ (sz "v21_pub") 24)) (no (fx+ (sz "v21_ops_ctx") (sz "v21_new"))) (svc (sz "ufs_svc")) (kb 1074806784)
+           (head (list (cons 'sym (cons "g_v21" (sz "v21_state"))) (cons 'ind (cons "S" (sz "afs_heap"))))))
+      (a/x-concat (list
+        ;; v21_publish_state(n_new, const struct v21_new *nb, 40)
+        (list (a/lbl "v21_publish_state") (a/x-sub-ri (a/RSP) (fx+ np 88)) (a/x-mov-rr (a/R10) (a/RDI)) (a/x-mov-rr (a/R11) (a/RSI)))
+        (clear-frame 80 (fxshr np 3))
+        (stack-args m (list (cons 'imm (sz "v21_new")) (cons 'ind "G_CKPT") (cons 'imm 32768)) 0 nil)
+        (list (a/x-lea (a/RDI) (a/RSP) 80) (a/x-mov-imm (a/RSI) np) (a/x-lea-rip (a/RDX) (get m "g_ufs") 0) (a/x-mov-imm (a/RCX) svc)
+              (a/x-mov32-rr (a/R8) (a/R10)) (a/x-mov-rr (a/R9) (a/R11)) (a/x-call-sym (get m "ufx_v21p_begin"))
+              (a/x-test-rr (a/RAX) (a/RAX)) (a/x-jne "vp_ret")
+              (a/x-lea (a/RAX) (a/RSP) 80) (a/x-st64 (a/RSP) 16 (a/RAX)))
+        (stack-args m (list (cons 'imm kb) (cons 'imm 4096) (cons 'keep 0) (cons 'imm np) (cons 'sym "g_ufs") (cons 'imm svc)
+                            (cons 'sym "g_rpc") (cons 'imm (sz "rpc_ctx")) (cons 'sym "g_v21_seed") (cons 'imm 1424)) 0 nil)
+        (bufs m (append head (list (cons 'sym (cons "g_pub" (sz "pub_ctx"))))))
+        (list (a/x-call-sym (get m "ufx_v21p_run")) (a/lbl "vp_ret") (a/x-add-ri (a/RSP) (fx+ np 88)) (a/x-ret)
+              ;; v21_blob_read(cid, 32, want, out, cap)
+              (a/lbl "v21_blob_read") (a/x-mov-rr (a/R11) (a/RDI)) (a/x-mov-rr (a/R9) (a/RDX)) (a/x-mov-rr (a/R10) (a/R8))
+              (a/x-mov-rr (a/RSI) (a/RCX)) (a/x-mov-rr (a/RDX) (a/R8)) (a/x-mov-imm (a/R8) 1) (a/x-jmp "ub_ops_run")
+              ;; v21_wait_attach_keystore()
+              (a/lbl "v21_wait_attach_keystore") (a/x-mov-imm (a/R8) 2) (a/x-zero (a/R9)) (a/x-zero (a/RSI)) (a/x-zero (a/RDX)) (a/x-jmp "ub_ops_nocid")
+              ;; v21_mount_region3(int recovering)
+              (a/lbl "v21_mount_region3") (a/x-mov-imm (a/R8) 3) (a/x-movsx-32-64 (a/R9) (a/RDI))
+              (a/x-lea-rip (a/RSI) (get m "g_v21_seed") 0) (a/x-mov-imm (a/RDX) 1424)
+              (a/lbl "ub_ops_nocid") (a/x-zero (a/R10)) (a/x-zero (a/R11))
+              ;; ub_ops_run: mode r8, arguments r9 r10, CID r11 or 0, aux rsi:rdx
+              (a/lbl "ub_ops_run") (a/x-sub-ri (a/RSP) (fx+ no 88)) (a/x-st64 (a/RSP) 32 (a/RSI)) (a/x-st64 (a/RSP) 40 (a/RDX)))
+        (clear-frame 80 (fxshr no 3))
+        (list (a/x-lea (a/RDI) (a/RSP) 80) (a/x-mov-imm (a/RSI) no) (a/x-lea-rip (a/RDX) (get m "g_ufs") 0) (a/x-mov-imm (a/RCX) svc)
+              (a/x-st64 (a/RSP) 0 (a/R10)) (a/x-st64 (a/RSP) 8 (a/R11)) (a/x-st64-imm (a/RSP) 16 32) (a/x-call-sym (get m "ufx_ops_begin"))
+              (a/x-lea (a/RAX) (a/RSP) 80) (a/x-st64 (a/RSP) 16 (a/RAX))
+              (a/x-ld64-rip (a/RAX) (get m "g_fspol_cfg") 32) (a/x-st64 (a/RSP) 64 (a/RAX))
+              (a/x-ld64-rip (a/RAX) (get m "g_fspol_cfg") 40) (a/x-st64 (a/RSP) 72 (a/RAX)))
+        (stack-args m (list (cons 'sym "g_blk_buf") (cons 'imm 4096) (cons 'keep 0) (cons 'imm no) (cons 'keep 0) (cons 'keep 0)
+                            (cons 'sym "g_ufs") (cons 'imm svc)) 0 nil)
+        (bufs m head)
+        (list (a/x-mov-imm (a/R8) kb) (a/x-mov-imm (a/R9) 4096) (a/x-call-sym (get m "ufx_ops_run"))
+              (a/x-add-ri (a/RSP) (fx+ no 88)) (a/x-ret))))))
+
+  ;; ---- Client requests: the grant of one request never outlives it ----
+
+  (def- part-rpc ((m (map str i64))) -> (list any)
+    (a/x-concat (list
+      ;; handle_request(msg, rdx, page, sender generation, reply ticket)
+      (list (a/lbl "handle_request") (a/x-sub-ri (a/RSP) 88) (a/x-st64 (a/RSP) 0 (a/RDI)) (a/x-st64 (a/RSP) 8 (a/RSI))
+            (a/x-st64 (a/RSP) 16 (a/RDX)) (a/x-st64 (a/RSP) 24 (a/RCX)) (a/x-st64 (a/RSP) 32 (a/R8))
+            (a/x-zero (a/RAX)) (a/x-st64-rip (get m "g_grant") 0 (a/RAX)))
+      (bufs m (list (cons 'sym (cons "g_rpc" (sz "rpc_ctx"))) (cons 'sym (cons "g_ufs" (sz "ufs_svc"))) (cons 'sym (cons "g_req" 4096))))
+      (list (a/x-call-sym (get m "ufx_rpc_begin")))
+      (stack-args m (list (cons 'sym "g_rep") (cons 'imm 4096) (cons 'sym "g_sp3_keys") (cons 'imm 512) (cons 'ind "g_commit_pl")
+                          (cons 'imm 256) (cons 'sym "g_ufs") (cons 'imm (sz "ufs_svc")) (cons 'sym "g_op") (cons 'imm (sz "pubop"))) 0 nil)
+      (bufs m (list (cons 'ind (cons "S" (sz "afs_core"))) (cons 'sym (cons "g_rpc" (sz "rpc_ctx"))) (cons 'sym (cons "g_req" 4096))))
+      (list (a/x-call-sym (get m "ufx_rpc_run")) (a/x-add-ri (a/RSP) 88) (a/x-ret)
+        ;; rpc_grant(dom, sid, row, 16): the request's grant row, copied out; returns 0 without one
+        (a/lbl "rpc_grant") (a/x-push (a/RBX)) (a/x-mov-rr (a/RBX) (a/RDX)) (a/x-call-sym (get m "cap_fs_grant"))
+        (a/x-st64-rip (get m "g_grant") 0 (a/RAX)) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "rg_0")
+        (a/x-ld64 (a/RCX) (a/RAX) 0) (a/x-st64 (a/RBX) 0 (a/RCX)) (a/x-ld64 (a/RCX) (a/RAX) 8) (a/x-st64 (a/RBX) 8 (a/RCX))
+        (a/lbl "rg_0") (a/x-pop (a/RBX)) (a/x-ret)
+        ;; rpc_obj_check(sid, meta, 88, op mask, type mask) -> obj_check(caller, grant, sid, meta, op mask, type mask)
+        (a/lbl "rpc_obj_check") (a/x-mov-rr (a/R9) (a/R8)) (a/x-mov-rr (a/R8) (a/RCX)) (a/x-mov-rr (a/RCX) (a/RSI)) (a/x-mov-rr (a/RDX) (a/RDI))
+        (a/x-ld32-rip (a/RDI) (get m "g_rpc") 372) (a/x-ld64-rip (a/RSI) (get m "g_grant") 0) (a/x-jmp-sym (get m "obj_check"))
+        ;; rpc_eff_policy(sid, meta, 88, out, 32): class, sinks, foreign, epoch
+        (a/lbl "rpc_eff_policy") (a/x-mov-rr (a/RDX) (a/RCX)) (a/x-lea (a/RCX) (a/RDX) 8) (a/x-lea (a/R8) (a/RDX) 16)
+        (a/x-lea (a/R9) (a/RDX) 24) (a/x-jmp-sym (get m "eff_policy"))
+        ;; rpc_fold_add(sid, meta, 88, fold, 24)
+        (a/lbl "rpc_fold_add") (a/x-mov-rr (a/RDX) (a/RSI)) (a/x-mov-rr (a/RSI) (a/RDI)) (a/x-mov-rr (a/RDI) (a/RCX)) (a/x-jmp-sym (get m "fold_add"))
+        ;; rpc_count(sid, op mask, fold, 24) -> count_visible(caller, sid, op mask, fold)
+        (a/lbl "rpc_count") (a/x-mov-rr (a/RCX) (a/RDX)) (a/x-mov-rr (a/RDX) (a/RSI)) (a/x-mov-rr (a/RSI) (a/RDI))
+        (a/x-ld32-rip (a/RDI) (get m "g_rpc") 372) (a/x-jmp-sym (get m "count_visible"))
+        ;; rpc_mutate_ok(ctx, len) -> mutate_ok(&ctx->req, grant, m[10..21))
+        (a/lbl "rpc_mutate_ok") (a/x-sub-ri (a/RSP) 56))
+      (a/x-copy-qwords (a/RSP) 0 (a/RDI) 112 7)
+      (list (a/x-ld64 (a/RDX) (a/RDI) 80) (a/x-ld64 (a/RCX) (a/RDI) 88) (a/x-ld64 (a/R8) (a/RDI) 96) (a/x-ld64 (a/R9) (a/RDI) 104)
+        (a/x-add-ri (a/RDI) 368) (a/x-ld64-rip (a/RSI) (get m "g_grant") 0) (a/x-call-sym (get m "mutate_ok"))
+        (a/x-add-ri (a/RSP) 56) (a/x-ret)))))
+
+  ;; ---- Digests, addresses and system-call stubs ----
+
+  (def- part-sys ((m (map str i64))) -> (list any)
+    (list
+      ;; fs_sha256(msg, len, out) and aosb1_leaf_cid(msg, len, out)
+      (a/lbl "fs_sha256") (a/x-mov-imm (a/RCX) 32) (a/x-lea-rip (a/R8) (get m "g_sha_scratch") 0) (a/x-mov-imm (a/R9) 512)
+      (a/x-jmp-sym (get m "cap_sha256"))
+      (a/lbl "aosb1_leaf_cid") (a/x-mov-imm (a/RCX) 32) (a/x-lea-rip (a/R8) (get m "g_sha_scratch") 0) (a/x-mov-imm (a/R9) 512)
+      (a/x-jmp-sym (get m "cap_aosb1_leaf"))
+      ;; slice_addr(base, len)
+      (a/lbl "slice_addr") (a/x-mov-rr (a/RAX) (a/RDI)) (a/x-ret)
+      ;; copy_from_addr(dst, len, addr) and copy_to_addr(addr, src, len)
+      (a/lbl "copy_from_addr") (a/x-mov-rr (a/RAX) (a/RDX)) (a/x-mov-rr (a/RDX) (a/RSI)) (a/x-mov-rr (a/RSI) (a/RAX))
+      (a/lbl "copy_to_addr") (a/x-jmp-sym (get m "u_memcpy"))
+      ;; ipc_send(cap, msg, page, u64 *ticket, 8): no reply ticket
+      (a/lbl "ipc_send") (a/x-mov-rr (a/R8) (a/RCX)) (a/x-zero (a/RCX)) (a/x-jmp-sym (get m "cap_sys_send"))
+      ;; ipc_recv5(r, 40): blocking receive into {msg, sender, page, generation, ticket}
+      (a/lbl "ipc_recv5") (a/x-push (a/RBX)) (a/x-mov-rr (a/RBX) (a/RDI)) (a/x-zero (a/RAX))
+      (a/x-st64 (a/RBX) 8 (a/RAX)) (a/x-st64 (a/RBX) 16 (a/RAX)) (a/x-st64 (a/RBX) 24 (a/RAX)) (a/x-st64 (a/RBX) 32 (a/RAX))
+      (a/x-mov-imm (a/RDI) 1) (a/x-lea (a/RSI) (a/RBX) 8) (a/x-lea (a/RDX) (a/RBX) 16) (a/x-lea (a/RCX) (a/RBX) 24) (a/x-lea (a/R8) (a/RBX) 32)
+      (a/x-call-sym (get m "cap_sys_recv")) (a/x-st64 (a/RBX) 0 (a/RAX)) (a/x-pop (a/RBX)) (a/x-ret)
+      ;; ks_try(op, n, u64 *outcome, 8): one keystore call on the keystore buffer page
+      (a/lbl "ks_try") (a/x-mov-rr (a/R8) (a/RDX)) (a/x-mov-rr (a/RCX) (a/RSI)) (a/x-mov-rr (a/RSI) (a/RDI)) (a/x-mov-imm (a/RDX) 1074806784)
+      (a/x-ld64-rip (a/RDI) (get m "g_v21") 1320) (a/x-jmp-sym (get m "cap_sys_keystore"))
+      (a/lbl "_end")))
+
+  ;; ---- Object ----
+
+  ;; Function symbols in stream order: every entry point, and the shared `ub_*` tails between them.
+  (def- fn-names () -> (list str)
+    '("ub_st_none" "ub_st_in" "ub_st_out" "ub_st_a1" "ub_st_int" "ub_st_run"
+      "blk_read_4k" "blk_write_4k" "blk_twophase_write_verify" "ub_wr" "blk_flush" "blk_flush_recovery" "log_read_bytes"
+      "v1_blob_read" "blob_find" "blob_index"
+      "entries_root" "entries_root_live" "snap_entries_root" "ub_root" "space_root_cid" "space_snap_bytes"
+      "space_ordinary_bytes" "enc_checkpoint" "ub_sum"
+      "scan_block" "scan_superblocks" "apply_checkpoint" "apply_space_create" "apply_snap_op" "apply_commit" "ub_apply"
+      "ub_mt_ro" "ub_mt_noout" "ub_mt_run"
+      "store_halt" "write_mirror" "publish_op" "maybe_compact" "cmp_collect" "ub_pub_run"
+      "v21_publish_state" "v21_blob_read" "v21_wait_attach_keystore" "v21_mount_region3" "ub_ops_nocid" "ub_ops_run"
+      "handle_request" "rpc_grant" "rpc_obj_check" "rpc_eff_policy" "rpc_fold_add" "rpc_count" "rpc_mutate_ok"
+      "fs_sha256" "aosb1_leaf_cid" "slice_addr" "copy_from_addr" "copy_to_addr" "ipc_send" "ipc_recv5" "ks_try" "_end"))
+
+  ;; Symbol-table index of each external name, counting from `i`.
+  (def- index-names ((names (list str)) (i i64) (m (map str i64))) -> (map str i64)
+    (if (null names) m (index-names (cdr names) (fx+ i 1) (put m (car names) i))))
+
+  ;; Emit x64_ubind.o; `leaf-sigs` are the signatures of the storage leaves that the runners import (leaf-src-sigs).
+  (def emit-ubind-obj ((out-path str) (leaf-sigs (list (pair str str)))) -> bool !fs
+    (let* ((exts (a/ext-pairs (data-exts) (fn-exts)))
+           (m (index-names (append (data-exts) (fn-exts)) (length (fn-names)) (map)))
+           (lk (a/asm-link (a/x-concat (list (part-st m) (part-io m) (part-roots m) (part-mt m) (part-pub m) (part-v21 m)
+                                             (part-rpc m) (part-sys m)))))
+           (syms (append (list (vec "" 0 0 0 0 0))
+                         (append (a/fn-syms-from-lbls (fn-names) (at lk 2) nil)
+                                 (append (a/build-ext-syms exts nil)
+                                         (sig-syms (append (own-sigs) (append (helper-sigs) leaf-sigs)) nil))))))
+      (a/write-elf-secs out-path (list (vec ".text" 1 6 16 (at lk 0) (at lk 1))) syms 1))))

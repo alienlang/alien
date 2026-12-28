@@ -1,0 +1,1057 @@
+;;; examples/alien_os/unified_x64/capstone_fs/test_ufiles_driver.aln -- Host driver of test_capstone_ufiles.aln. It links
+;;; the shipped AlienFS service objects (x64_ufiles.o, x64_ubind.o, x64_ustore.o, the effect runners, the storage FSMs and
+;;; every verified leaf) and replaces only the system-call stubs of x64_uapp_rt.o with the kernel model below: one block
+;;; store, one keystore, one message queue. The guest addresses are mapped at their real values.
+;;;
+;;; Modes (first argument): `direct` checks every entry point and lives through a V2.1 and a V1 store; `boot-v1`,
+;;; `reboot-v1` and `boot-v21` run user_main until its client is done; `script` drives the runners with scripted actions.
+;;; Every system call, message and page is hashed into a trace, so two runs of the same story can be compared.
+
+(extern-c c-mmap "mmap" ((a u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> u64)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c svc-addr "test_svc_addr" ((i i64)) -> u64)
+(extern-c fs-init-heap "fs_files_init_heap" ((base u64) (out u64)) -> i64)
+(extern-c fs-sha256 "fs_sha256" ((m u64) (n u64) (out u64)) -> void)
+(extern-c leaf-cid "aosb1_leaf_cid" ((m u64) (n u64) (out u64)) -> void)
+(extern-c space-root "space_root_cid" ((sid u64) (gen u64) (prev u64) (pn u64) (ents u64) (en u64) (out u64) (on u64)) -> i64)
+(extern-c entries-root "entries_root" ((sid u64) (cand u64) (cn u64) (del u64) (out u64)) -> void)
+(extern-c blk-read "blk_read_4k" ((rel u64) (out u64)) -> i32)
+(extern-c blk-write "blk_write_4k" ((rel u64) (data u64)) -> i32)
+(extern-c blk-2p "blk_twophase_write_verify" ((rel u64) (data u64)) -> i32)
+(extern-c blk-flush "blk_flush" () -> i32)
+(extern-c blk-flush-rec "blk_flush_recovery" () -> i32)
+(extern-c log-read "log_read_bytes" ((off u64) (dst u64) (n u64)) -> i32)
+(extern-c blob-find "blob_find" ((cid u64)) -> u64)
+(extern-c blob-index "blob_index" ((cid u64) (off u64) (n u64)) -> i32)
+(extern-c v1-read "v1_blob_read" ((cid u64) (cn u64) (want u64) (out u64) (cap u64)) -> i32)
+(extern-c v21-read "v21_blob_read" ((cid u64) (cn u64) (want u64) (out u64) (cap u64)) -> i32)
+(extern-c snap-bytes "space_snap_bytes" ((sid u64)) -> i64)
+(extern-c ordinary-bytes "space_ordinary_bytes" ((sid u64)) -> i64)
+(extern-c enc-ckpt "enc_checkpoint" ((out u64) (cap u64)) -> i64)
+(extern-c apply-ckpt "apply_checkpoint" ((b u64) (n u64)) -> i32)
+(extern-c apply-create "apply_space_create" ((sid u64) (pl u64) (n u64)) -> i32)
+(extern-c apply-commit "apply_commit" ((sid u64) (pl u64) (n u64) (off u64)) -> i32)
+(extern-c apply-snap "apply_snap_op" ((sid u64) (pl u64) (n u64)) -> i32)
+(extern-c scan-block "scan_block" ((blk u64) (r u64)) -> void)
+(extern-c scan-sb "scan_superblocks" ((sb u64) (rep u64) (gen u64)) -> i32)
+(extern-c write-mirror "write_mirror" ((m u64) (raw u64) (nxt u64) (out u64)) -> i32)
+(extern-c publish-op "publish_op" ((op u64) (off u64)) -> i32)
+(extern-c maybe-compact "maybe_compact" ((add u64)) -> i32)
+(extern-c store-halt "store_halt" () -> void)
+(extern-c v21-publish "v21_publish_state" ((n u64) (nb u64) (len u64)) -> i32)
+(extern-c v21-attach "v21_wait_attach_keystore" () -> void)
+(extern-c v21-mount "v21_mount_region3" ((rec i32)) -> i32)
+(extern-c handle-request "handle_request" ((msg i64) (rdx u64) (pva u64) (sgen u64) (rtok u64)) -> void)
+(extern-c rebuild-index "rebuild_sp3_index" () -> i32)
+(extern-c user-main "user_main" () -> i64)
+
+;; ---- Memory: guest window at U_HEAP, block store, kernel words, scratch and scripts ----
+
+(def- A-HEAP () -> int 1074790400)
+(def- A-CORE () -> int 1074855936)
+(def- A-PAGES () -> int 1075314688)
+(def- A-DISK () -> int 1342177280)
+(def- A-KW () -> int 1346371584)
+(def- A-TMP () -> int 1346437120)
+(def- A-SCRIPT () -> int 1346502656)
+
+;; Kernel word indices.
+(def- W-V21 () -> i64 0)
+(def- W-TOK () -> i64 1)
+(def- W-CLOCK () -> i64 2)
+(def- W-QHEAD () -> i64 3)
+(def- W-QN () -> i64 4)
+(def- W-EXITS () -> i64 5)
+(def- W-EXIT () -> i64 6)
+(def- W-FENCES () -> i64 7)
+(def- W-FENCE-RC () -> i64 8)
+(def- W-YIELDS () -> i64 9)
+(def- W-UNMAPS () -> i64 10)
+(def- W-REPLIES () -> i64 11)
+(def- W-ERR () -> i64 12)
+(def- W-OUT () -> i64 13)
+(def- W-LEN () -> i64 14)
+(def- W-DESC () -> i64 15)
+(def- W-OID () -> i64 16)
+(def- W-GEN () -> i64 17)
+(def- W-NEXT-GEN () -> i64 18)
+(def- W-WCTR () -> i64 19)
+(def- W-GENESIS () -> i64 20)
+(def- W-SEALING () -> i64 21)
+(def- W-KS-CALLS () -> i64 22)
+(def- W-KS-BUSY () -> i64 23)
+(def- W-KS-FAIL () -> i64 24)
+(def- W-BLK-FAULT () -> i64 25)
+(def- W-SENDS () -> i64 26)
+(def- W-NO-PAGES () -> i64 27)
+(def- W-CALLER () -> i64 28)
+(def- W-CALLER-GEN () -> i64 29)
+(def- W-MINT-RC () -> i64 30)
+(def- W-EFFECTS () -> i64 31)
+(def- W-FAILS () -> i64 32)
+(def- W-CHECKS () -> i64 33)
+(def- W-SERVICE () -> i64 34)
+(def- W-STEP () -> i64 35)
+(def- W-FLUSH-BUSY () -> i64 36)
+(def- W-INJECT () -> i64 37)
+(def- W-CLOCK-STEP () -> i64 38)
+(def- W-ABORTS () -> i64 39)
+(def- W-OBJ () -> i64 40)
+(def- W-PAGE () -> i64 41)
+(def- W-COMMITS () -> i64 42)
+(def- W-SNAP () -> i64 43)
+(def- W-LAST-LEN () -> i64 44)
+(def- W-ROUNDS () -> i64 45)
+(def- W-ATTACHED () -> i64 46)
+(def- W-SENT () -> i64 47)
+(def- W-BRACKET () -> i64 48)
+(def- W-WINDOW () -> i64 49)
+
+;; `v` as a fixnum; a larger number is an error of the model.
+(def- fix ((v int)) -> i64 (if (fixnump v) v (error "number too large")))
+
+;; Little-endian u32 at p + off.
+(def- get32 ((p int) (off i64)) -> i64 !ffi (fx+ (ffi-read-u16 p off) (fx* 65536 (ffi-read-u16 p (fx+ off 2)))))
+(def- put32 ((p int) (off i64) (v int)) -> i64 !ffi
+  (progn (ffi-write-u16 p off (fix (mod v 65536))) (ffi-write-u16 p (fx+ off 2) (fix (mod (/ v 65536) 65536))) 0))
+
+;; Kernel word `i`: value, store and increment.
+(def- kg ((i i64)) -> int !ffi (ffi-read-ptr (A-KW) (fx* i 8)))
+(def- kp ((i i64) (v int)) -> i64 !ffi (progn (ffi-write-ptr (A-KW) (fx* i 8) (u64 v)) 0))
+(def- k+ ((i i64)) -> i64 !ffi (kp i (+ (kg i) 1)))
+
+;; Keystore roots, trace hash, message queue and last reply payload, behind the kernel words.
+(def- A-ROOT () -> int (+ (A-KW) 512))
+(def- A-NEXT-ROOT () -> int (+ (A-KW) 544))
+(def- A-TRACE () -> int (+ (A-KW) 576))
+(def- A-QUEUE () -> int (+ (A-KW) 1024))
+(def- A-REPLY () -> int (+ (A-KW) 8192))
+
+;; Service objects; test_svc_addr returns their addresses in this order.
+(def- G-UFS () -> int !ffi (svc-addr 0))
+(def- G-V21 () -> int !ffi (svc-addr 1))
+(def- G-HEAP-PTR ((i i64)) -> int !ffi (svc-addr (fx+ 2 i)))
+(def- G-GRANT () -> int !ffi (svc-addr 8))
+(def- G-RPC () -> int !ffi (svc-addr 9))
+(def- G-BLK () -> int !ffi (svc-addr 10))
+(def- G-POL () -> int !ffi (svc-addr 11))
+(def- G-FSPOL () -> int !ffi (svc-addr 12))
+(def- G-OP () -> int !ffi (svc-addr 13))
+(def- G-REP () -> int !ffi (svc-addr 14))
+(def- G-REQ () -> int !ffi (svc-addr 15))
+(def- G-PUB () -> int !ffi (svc-addr 16))
+(def- G-SEED () -> int !ffi (svc-addr 17))
+
+;; Scalar state words (struct ufs_regs).
+(def- r64 ((off i64)) -> int !ffi (ffi-read-ptr (G-UFS) off))
+(def- r32 ((off i64)) -> i64 !ffi (get32 (G-UFS) off))
+(def- w64 ((off i64) (v int)) -> i64 !ffi (progn (ffi-write-ptr (G-UFS) off v) 0))
+(def- w32 ((off i64) (v int)) -> i64 !ffi (progn (put32 (G-UFS) off v) 0))
+(def- halted () -> i64 !ffi (r32 104))
+
+;; ---- Checks, bytes and trace ----
+
+;; Count one check and report a failed one.
+(def- check ((name str) (ok bool)) -> i64 (!io !ffi)
+  (progn (k+ (W-CHECKS)) (if ok 0 (progn (k+ (W-FAILS)) (print (cat "[FAIL] " name " (step " (str (kg (W-STEP))) ")")) 1))))
+
+(def- rd ((p int) (n int)) -> str !ffi (ffi-read-str p (fix n)))
+(def- wr ((p int) (b str)) -> i64 !ffi (if (fx= (len b) 0) 0 (ffi-write-bytes p (len b) b)))
+(def- le ((v int) (n i64)) -> str (le-loop v n ""))
+(def- le-loop ((v int) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (le-loop (/ v 256) (fx- n 1) (cat acc (bytes-byte (mod v 256))))))
+(def- rep ((b i64) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) (bytes-byte b))
+    (t (cat (rep b (fx/ n 2)) (rep b (fx- n (fx/ n 2)))))))
+(def- pattern ((n i64) (k i64)) -> str (pattern-loop 0 n k nil))
+(def- pattern-loop ((i i64) (n i64) (k i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc)) (pattern-loop (fx+ i 1) n k (cons (bytes-byte (fxand (fx+ (fx* i k) (fxshr i 8)) 255)) acc))))
+
+;; Two's-complement word of a possibly negative number, and a word as a signed number.
+(def- u64 ((v int)) -> int (if (< v 0) (+ v 18446744073709551616) v))
+(def- s64 ((v int)) -> int (if (>= v 9223372036854775808) (- v 18446744073709551616) v))
+
+;; Fold an event of `xs` words and `page` bytes into the trace.
+(def- trace ((xs (list int)) (page str)) -> i64 !ffi
+  (progn (k+ (W-EFFECTS))
+    (wr (A-TRACE) (sha256 (cat (rd (A-TRACE) 32) (words-le xs "") page)))))
+(def- words-le ((xs (list int)) (acc str)) -> str (if (null xs) acc (words-le (cdr xs) (cat acc (le (u64 (car xs)) 8)))))
+
+;; ---- Message queue and block driver ----
+
+;; Queue a message for the service.
+(def- push ((msg int) (rdx int) (page int) (sgen int) (rtok int)) -> i64 !ffi
+  (let ((q (+ (A-QUEUE) (* 40 (mod (+ (kg (W-QHEAD)) (kg (W-QN))) 64)))))
+    (ffi-write-ptr q 0 msg) (ffi-write-ptr q 8 rdx) (ffi-write-ptr q 16 page) (ffi-write-ptr q 24 sgen) (ffi-write-ptr q 32 rtok)
+    (k+ (W-QN))))
+
+;; Next page of the 16-page receive window.
+(def- next-page () -> int !ffi (progn (kp (W-PAGE) (mod (+ (kg (W-PAGE)) 1) 16)) (+ (A-PAGES) (* 4096 (kg (W-PAGE))))))
+
+;; Client requests that arrive while the service waits for the driver (W-INJECT).
+(def- inject ((n int)) -> i64 !ffi
+  (if (<= n 0) (kp (W-INJECT) 0)
+    (let ((p (next-page)))
+      (ffi-memset p 0 4096) (ffi-write-ptr p 64 (+ 500 n))
+      (push 256 (* 14 4294967296) p 3 (+ 900 n))
+      (inject (- n 1)))))
+
+;; Block driver (domain 40, generation 77). W-BLK-FAULT: 1 fault report from the kernel, 2 reply to another operation,
+;; 3 stale driver generation, 4 failed send.
+(def- k-send ((cap int) (msg int) (va int) (rt int) (tok int)) -> int !ffi
+  (let* ((op (mod msg 65536)) (lba (- (mod (/ msg 4294967296) 1073741824) 1026)) (blk (+ (A-DISK) (* 4096 lba))) (f (kg (W-BLK-FAULT))))
+    (k+ (W-TOK)) (k+ (W-SENDS)) (ffi-write-ptr tok 0 (kg (W-TOK)))
+    (trace (list 27 cap msg va rt) (if (= va 0) "" (rd va 4096)))
+    (cond
+      ((= f 4) -11)
+      ((and (= op 1026) (> (kg (W-FLUSH-BUSY)) 0)) (kp (W-FLUSH-BUSY) (- (kg (W-FLUSH-BUSY)) 1)) -11)
+      (t
+       (inject (kg (W-INJECT)))
+       (let ((rd-ok (and (= op 1024) (not (= f 1)))) (p (if (= op 1024) (next-page) 0)))
+         (if (= op 1025) (ffi-memmove blk va 4096) 0)
+         (if rd-ok (ffi-memmove p blk 4096) 0)
+         (if (= f 1)
+           (push (+ op (+ (* 24 65536) (+ 25769803776 4611686018427387904))) 4294967296 0 0 (kg (W-TOK)))
+           (push (+ (if (= f 2) 1026 op) (+ (if (= op 1024) 4294967296 0) (+ 8589934592 4611686018427387904)))
+                 (* 40 4294967296) p (if (= f 3) 76 77) (kg (W-TOK))))
+         0)))))
+
+;; Blocking receive. With nothing queued, a service run asks its client for the next request, and any other run stops.
+(def- k-recv ((w int) (a int) (b int) (c int) (d int)) -> int (!ffi !io !fs)
+  (progn
+    (if (= (kg (W-QN)) 0) (if (= (kg (W-SERVICE)) 0) (stop "receive with an empty queue") (next-request)) 0)
+    (let ((q (+ (A-QUEUE) (* 40 (kg (W-QHEAD))))))
+      (kp (W-QHEAD) (mod (+ (kg (W-QHEAD)) 1) 64)) (kp (W-QN) (- (kg (W-QN)) 1))
+      (trace (list 29 (ffi-read-ptr q 0) (ffi-read-ptr q 8) (ffi-read-ptr q 24) (ffi-read-ptr q 32)) "")
+      (ffi-write-ptr a 0 (ffi-read-ptr q 8)) (ffi-write-ptr b 0 (ffi-read-ptr q 16))
+      (ffi-write-ptr c 0 (ffi-read-ptr q 24)) (ffi-write-ptr d 0 (ffi-read-ptr q 32))
+      (ffi-read-ptr q 0))))
+
+;; End the process with a failure.
+(def- stop ((why str)) -> i64 (!ffi !io)
+  (progn (print (cat "[FAIL] " why " (step " (str (kg (W-STEP))) ")")) (c-exit 1) 0))
+
+;; ---- System calls ----
+
+;; SYS_CAP32_OP: ticket, mint, mutation, fence, provenance and policy operations.
+(def- k-cap32 ((a int) (b int) (c int)) -> int !ffi
+  (cond
+    ((= a 1) (trace (list 1) (rd b 96)) (s64 (kg (W-MINT-RC))))
+    ;; A mutation bracket over all Spaces opens once and closes once; run_publication closes Space 3 alone.
+    ((= a 4) (if (and (= b 270) (= (kg (W-BRACKET)) 0)) (kp (W-BRACKET) 1) -22))
+    ((and (= a 5) (= b 270)) (if (= (kg (W-BRACKET)) 1) (kp (W-BRACKET) 0) -22))
+    ((= a 6) -22)
+    ((= a 7) 77)
+    ((= a 8) (k+ (W-FENCES)) (s64 (kg (W-FENCE-RC))))
+    ((= a 9)
+     (ffi-memset c 0 64) (put32 c 0 (kg (W-CALLER))) (ffi-write-ptr c 8 (kg (W-CALLER-GEN)))
+     (ffi-write-ptr c 16 1) (ffi-write-ptr c 32 63) 0)
+    ((= a 10)
+     (put32 b 0 1) (put32 b 4 (ffi-read-ptr (G-POL) 16))
+     (ffi-memmove (+ b 8) (ffi-read-ptr (G-POL) 0) 32) (ffi-memmove (+ b 40) (ffi-read-ptr (G-POL) 8) 32) 0)
+    (t 0)))
+
+(def- k-sys6 ((n int) (a int) (b int) (c int) (d int) (e int)) -> int (!ffi !io)
+  (progn
+    (trace (list 26 n a b c d e) "")
+    (cond
+      ((= n 0) (if (> (kg (W-NO-PAGES)) 0) -12 b))
+      ((= n 1) (if (>= a (A-PAGES)) (k+ (W-WINDOW)) 0) (k+ (W-UNMAPS)))
+      ((= n 5) (if (= (kg (W-V21)) 1) 0 -1))
+      ((= n 13) (kp (W-CLOCK) (+ (kg (W-CLOCK)) (kg (W-CLOCK-STEP)))) (kg (W-CLOCK)))
+      ((= n 14) (k+ (W-YIELDS)))
+      ((= n 16) (k+ (W-EXITS)) (kp (W-EXIT) a) (if (= (kg (W-SERVICE)) 1) (stop (cat "service exit " (str a))) 0))
+      ((= n 20) (k-cap32 a b c))
+      ((= n 23)
+       (ffi-memset a 0 136) (ffi-write-ptr a 8 3) (ffi-write-ptr a 16 9) (put32 a 32 1)
+       (put32 a 40 40) (ffi-write-ptr a 48 77) (ffi-write-ptr a 56 1) 0)
+      ((= n 26) 1)
+      (t 0))))
+
+;; ---- Keystore: a sealed block is a 64-byte header, whose tag is the write counter, and the plain bytes ----
+
+;; Seal kb[24..] as an AOSKBLK1 block of the reserved generation.
+(def- ks-seal ((kb int)) -> i64 !ffi
+  (let ((plen (get32 kb 16)))
+    (if (or (> plen 4032) (= (kg (W-SEALING)) 0)) 1
+      (progn
+        (k+ (W-WCTR))
+        (let ((b (cat "AOSKBLK1" (le (kg (W-NEXT-GEN)) 8) (rd (+ kb 8) 4) (rd (+ kb 12) 2) (le 0 2) (le plen 4) (le 0 8)
+                      (le (kg (W-WCTR)) 4) (le 0 8) (le (kg (W-WCTR)) 8) (le 0 8) (rd (+ kb 24) plen))))
+          (wr kb (cat b (rep 0 (fx- 4096 (len b))))) 0)))))
+
+;; Unseal an AOSKBLK1 block to its header words and plain bytes at kb[32..).
+(def- ks-unseal ((kb int)) -> i64 !ffi
+  (let ((plen (get32 kb 24)))
+    (if (or (not (equal (rd kb 8) "AOSKBLK1")) (> plen 4032)) 1
+      (let ((b (cat (rd (+ kb 8) 8) (rd (+ kb 8) 8) (rd (+ kb 16) 4) (rd (+ kb 36) 4) (le plen 4) (rd (+ kb 20) 2) (le 0 2)
+                    (rd (+ kb 64) plen))))
+        (wr kb (cat b (rep 0 (fx- 4096 (len b))))) 0))))
+
+;; One keystore operation on capability 99. W-KS-BUSY counts AOS_EAGAIN answers, W-KS-FAIL refuses one operation number.
+(def- k-keystore ((cap int) (op int) (kb int) (n int) (out int)) -> int !ffi
+  (progn
+    (k+ (W-KS-CALLS))
+    (trace (list 28 cap op kb n) (rd kb 4096))
+    (ffi-write-ptr out 0 0)
+    (cond
+      ((> (kg (W-KS-BUSY)) 0) (kp (W-KS-BUSY) (- (kg (W-KS-BUSY)) 1)) -11)
+      ((or (not (= cap 99)) (= op (kg (W-KS-FAIL)))) -1)
+      ((= op 5) (ffi-write-ptr kb 0 (kg (W-GEN))) (ffi-memmove (+ kb 16) (A-ROOT) 32) (ffi-write-u8 kb 52 (kg (W-GENESIS))) 0)
+      ((= op 12) (kp (W-GENESIS) 1) (kp (W-GEN) 1) (wr (A-ROOT) (sha256 "AOSK-GEN1-EMPTY-V1")) (ffi-write-ptr kb 0 1) 0)
+      ((= op 6) (kp (W-NEXT-GEN) (ffi-read-ptr kb 0)) (kp (W-SEALING) 1) (k+ (W-TOK)) (ffi-write-ptr kb 0 (kg (W-TOK))) 0)
+      ((= op 7) (ffi-write-ptr out 0 (ks-seal kb)) 0)
+      ((= op 8) (ffi-write-ptr out 0 (ks-unseal kb)) 0)
+      ((= op 9) (ffi-memmove (A-NEXT-ROOT) (+ kb 16) 32) 0)
+      ((= op 10) (kp (W-GEN) (kg (W-NEXT-GEN))) (ffi-memmove (A-ROOT) (A-NEXT-ROOT) 32) (kp (W-SEALING) 0) (k+ (W-COMMITS)) 0)
+      ((= op 11) (k+ (W-ABORTS)) (kp (W-SEALING) 0) 0)
+      (t -1))))
+
+;; ---- The other stubs of x64_uapp_rt.o ----
+
+(def- k-memset ((d int) (v int) (n int)) -> int !ffi (progn (if (> n 0) (ffi-memset d (fix (mod v 256)) (fix n)) 0) 0))
+(def- k-memcpy ((d int) (s int) (n int)) -> int !ffi (progn (if (> n 0) (ffi-memmove d s n) 0) 0))
+(def- k-memeq ((a int) (b int) (n int)) -> int !ffi (if (equal (rd a n) (rd b n)) 1 0))
+
+;; uapp_files_sys(act, io, reply payload): system call, receive, or reply with its envelope at U_HEAP + 12288.
+(def- k-files-sys ((act int) (io int) (pl int)) -> int (!ffi !io !fs)
+  (cond
+    ((= act 1)
+     (progn (ffi-write-ptr io 48 (u64 (k-sys6 (ffi-read-ptr io 0) (ffi-read-ptr io 8) (ffi-read-ptr io 16) (ffi-read-ptr io 24)
+                                            (ffi-read-ptr io 32) (ffi-read-ptr io 40)))) 0))
+    ((= act 2) (progn (ffi-write-ptr io 48 (u64 (k-recv 1 (+ io 56) (+ io 64) (+ io 72) (+ io 80)))) 0))
+    (t
+     (let* ((msg (ffi-read-ptr io 0)) (n (ffi-read-ptr io 24)) (env (+ (A-HEAP) 12288)))
+       (if (and (> pl 0) (> n 0)) (ffi-memmove (+ env 72) pl n) 0)
+       (k+ (W-REPLIES)) (kp (W-ERR) (mod (/ msg 65536) 65536)) (kp (W-LEN) n) (kp (W-OUT) (ffi-read-ptr env 40))
+       (kp (W-DESC) (ffi-read-ptr io 16)) (kp (W-OID) (ffi-read-ptr env 64))
+       (ffi-memmove (A-REPLY) (+ env 72) 4024)
+       (trace (list 30 msg (ffi-read-ptr io 8) (ffi-read-ptr io 16) n) (rd env 4096))
+       (ffi-write-ptr io 48 0) 0))))
+
+(export-c "sys6" k-sys6 ((n i64) (a u64) (b u64) (c u64) (d u64) (e u64)) -> i64)
+(export-c "cap_sys_send" k-send ((cap u64) (msg u64) (va u64) (rt u64) (tok u64)) -> i64)
+(export-c "cap_sys_recv" k-recv ((w i32) (a u64) (b u64) (c u64) (d u64)) -> i64)
+(export-c "cap_sys_keystore" k-keystore ((cap u64) (op u64) (kb u64) (n u64) (out u64)) -> i64)
+(export-c "u_memset" k-memset ((d u64) (v i32) (n u64)) -> i64)
+(export-c "u_memcpy" k-memcpy ((d u64) (s u64) (n u64)) -> i64)
+(export-c "u_memeq" k-memeq ((a u64) (b u64) (n u64)) -> i64)
+(export-c "uapp_files_sys" k-files-sys ((act u64) (io u64) (pl u64)) -> i64)
+
+;; ---- Setup ----
+
+;; Map the guest window and the model's memory at their fixed addresses.
+(def- map-memory () -> bool !ffi
+  (and (= (c-mmap (A-HEAP) 589824 3 1048626 -1 0) (A-HEAP)) (= (c-mmap (A-DISK) 4521984 3 1048626 -1 0) (A-DISK))))
+
+;; Publish the heap pointers and the policy digests as files_fsm does at boot, and start with an empty read cache.
+(def- init-service ((v21 i64)) -> i64 !ffi
+  (progn
+    (fs-init-heap (A-CORE) (A-TMP))
+    (init-ptrs 0)
+    (ffi-memset (A-CORE) 0 379472)
+    (w32 92 4294967295) (w64 56 77) (w32 112 v21) (w32 104 0) (w32 100 0)
+    ;; files_fsm asks for the policy digests before a mount (CAP32_OP_POLICY_INFO at U_HEAP + 1536).
+    (k-cap32 10 (+ (A-HEAP) 1536) 0)
+    (kp (W-CALLER-GEN) 5) (kp (W-CLOCK-STEP) 1) (kp (W-MINT-RC) 4242)))
+(def- init-ptrs ((i i64)) -> i64 !ffi
+  (if (fx= i 6) 0 (progn (ffi-write-ptr (G-HEAP-PTR i) 0 (ffi-read-ptr (A-TMP) (fx* 8 i))) (init-ptrs (fx+ i 1)))))
+
+;; ---- Entry tables, objects and the reference trie ----
+
+(def- obj-at ((i i64)) -> int (+ (A-CORE) (+ 864 (* 376 i))))
+(def- put-obj ((i i64) (sid i64) (oid int) (meta str)) -> i64 !ffi
+  (wr (obj-at i) (cat (bytes-byte 1) (bytes-byte sid) (le (len meta) 2) (le 0 4) (le oid 8) meta)))
+
+;; Digests of the wire format: record tag, then the hashed bytes.
+(def- tag ((c str) (k i64)) -> str (cat "AOS" c "1" (bytes-byte k)))
+(def- empty-trie () -> str (sha256 (tag "E" 3)))
+(def- leaf ((meta str)) -> str (sha256 (cat (tag "M" 4) meta)))
+
+;; Entries of `xs` (oid . leaf digest, ascending) whose nibble at `shift` is `nib`.
+(def- nib-of ((oid int) (d i64)) -> i64 (mod (/ oid (pow16 (fx- 15 d))) 16))
+(def- pow16 ((n i64)) -> int (if (fx= n 0) 1 (* 16 (pow16 (fx- n 1)))))
+(def- pick ((xs (list (pair int str))) (d i64) (nib i64) (acc (list (pair int str)))) -> (list (pair int str))
+  (if (null xs) (reverse acc) (pick (cdr xs) d nib (if (fx= (nib-of (car (car xs)) d) nib) (cons (car xs) acc) acc))))
+
+;; Radix-16 node over two or more entries: tag, child bitmap, child digests. A single entry is its own child digest.
+(def- node ((xs (list (pair int str))) (d i64)) -> str
+  (node-loop xs d 0 0 ""))
+(def- node-loop ((xs (list (pair int str))) (d i64) (nib i64) (bits i64) (kids str)) -> str
+  (if (fx= nib 16) (sha256 (cat (tag "N" 6) (le bits 2) kids))
+    (let ((g (pick xs d nib nil)))
+      (cond ((null g) (node-loop xs d (fx+ nib 1) bits kids))
+            (t (node-loop xs d (fx+ nib 1) (fx+ bits (fxshl 1 nib))
+                          (cat kids (if (null (cdr g)) (cdr (car g)) (node g (fx+ d 1))))))))))
+(def- trie ((xs (list (pair int str)))) -> str
+  (cond ((null xs) (empty-trie)) ((null (cdr xs)) (cdr (car xs))) (t (node xs 0))))
+
+;; ---- Digests, roots and encoders ----
+
+(def- t-digests () -> i64 (!io !ffi)
+  (let* ((p (A-TMP)) (o (+ p 8192)) (m (pattern 300 7)) (a (pattern 32 3)) (b (pattern 32 5)))
+    (wr p m)
+    (fs-sha256 p 300 o)
+    (check "fs_sha256" (equal (rd o 32) (sha256 m)))
+    (fs-sha256 p 0 o)
+    (check "fs_sha256 of nothing" (equal (rd o 32) (sha256 "")))
+    (leaf-cid p 300 o)
+    (check "aosb1_leaf_cid" (equal (rd o 32) (sha256 (cat "AOSB1" (bytes-byte 0) (le 300 8) m))))
+    (wr p (cat a b))
+    (space-root 3 9 p 32 (+ p 32) 32 o 32)
+    (check "space_root_cid" (equal (rd o 32) (sha256 (cat (tag "R" 2) (le 3 8) (le 9 8) a b (empty-trie)))))
+    (entries-root 3 0 0 0 o)
+    (check "entries_root of an empty Space" (equal (rd o 32) (empty-trie)))
+    (put-obj 0 3 17 (pattern 100 1)) (put-obj 1 3 1 (pattern 120 2)) (put-obj 2 3 18 (pattern 90 3)) (put-obj 3 2 2 (pattern 90 4))
+    (put-obj 4 3 1099511627776 (pattern 168 5))
+    (let ((e1 (cons 1 (leaf (pattern 120 2)))) (e17 (cons 17 (leaf (pattern 100 1)))) (e18 (cons 18 (leaf (pattern 90 3))))
+          (e40 (cons 1099511627776 (leaf (pattern 168 5)))) (c (cat (le 5 8) (pattern 90 9))))
+      (entries-root 2 0 0 0 o)
+      (check "entries_root of one entry" (equal (rd o 32) (leaf (pattern 90 4))))
+      (entries-root 3 0 0 0 o)
+      (check "entries_root of four entries" (equal (rd o 32) (trie (list e1 e17 e18 e40))))
+      (entries-root 3 0 0 17 o)
+      (check "entries_root without a deleted entry" (equal (rd o 32) (trie (list e1 e18 e40))))
+      (wr p c)
+      (entries-root 3 p (len c) 0 o)
+      (check "entries_root with a candidate" (equal (rd o 32) (trie (list e1 (cons 5 (leaf c)) e17 e18 e40)))))
+    (ffi-memset (A-CORE) 0 156936)
+    (check "space_snap_bytes of an empty Space" (fx= (snap-bytes 3) 0))
+    (check "enc_checkpoint refuses a short buffer" (fx= (enc-ckpt o 100) 0))
+    (check "enc_checkpoint of three empty Spaces" (fx= (enc-ckpt o 32768) (fx+ 16 (fx* 3 (fx+ 382 0)))))
+    (check "space_ordinary_bytes of an empty Space" (fx= (ordinary-bytes 3) 382))
+    (check "space_ordinary_bytes of an unknown Space" (fx= (ordinary-bytes 4) -1))))
+
+;; ---- Block transport, log and blob reads ----
+
+(def- block-at ((b i64)) -> int (+ (A-DISK) (* 4096 b)))
+
+;; Clear the event counters and the store fence.
+(def- calm () -> i64 !ffi
+  (progn (kp (W-FENCES) 0) (kp (W-EXITS) 0) (kp (W-EXIT) 0) (kp (W-SENDS) 0) (kp (W-YIELDS) 0) (kp (W-UNMAPS) 0) (kp (W-WINDOW) 0) (kp (W-ABORTS) 0)
+         (kp (W-KS-CALLS) 0) (kp (W-BLK-FAULT) 0) (kp (W-KS-FAIL) 0) (kp (W-KS-BUSY) 0) (kp (W-NO-PAGES) 0) (w32 104 0)))
+
+;; Run a read of block 5 under driver fault `f`; returns the result.
+(def- faulty-read ((f i64)) -> i64 !ffi
+  (progn (calm) (kp (W-BLK-FAULT) f) (w32 92 4294967295) (blk-read 5 (A-TMP))))
+
+(def- t-blocks () -> i64 (!io !ffi)
+  (let* ((p (A-TMP)) (o (+ p 8192)) (a (pattern 4096 3)) (b (pattern 4096 11)))
+    (calm)
+    (wr (block-at 5) a)
+    (check "blk_read_4k" (and (fx= (blk-read 5 o) 1) (equal (rd o 4096) a) (= (kg (W-UNMAPS)) 1)))
+    (calm)
+    (check "blk_read_4k outside the region" (and (fx= (blk-read 1022 o) 0) (= (kg (W-SENDS)) 0)))
+    (wr p b)
+    (calm)
+    (check "blk_write_4k" (and (fx= (blk-write 6 p) 1) (equal (rd (block-at 6) 4096) b) (= (kg (W-UNMAPS)) 1)))
+    (calm)
+    (check "blk_twophase_write_verify" (and (fx= (blk-2p 5 p) 1) (equal (rd (block-at 5) 4096) b) (= (kg (W-SENDS)) 7)))
+    (check "blk_twophase_write_verify outside the region" (fx= (blk-2p 1022 p) 0))
+    (kp (W-NO-PAGES) 1)
+    (check "a write without a page" (fx= (blk-write 6 p) -1))
+    (check "a two-phase write without a page" (fx= (blk-2p 6 p) -1))
+    (check "a reported driver fault" (and (fx= (faulty-read 1) 0) (fx= (halted) 0)))
+    (check "a refused send" (and (fx= (faulty-read 4) 0) (fx= (halted) 0)))
+    (check "a stale driver generation" (and (fx= (faulty-read 3) 0) (fx= (halted) 0) (= (kg (W-UNMAPS)) 1)))
+    (calm) (kp (W-BLK-FAULT) 4)
+    (check "a refused write" (fx= (blk-write 6 p) -1))
+    (calm)
+    ;; A kernel message that answers another operation breaks the protocol: the store is fenced.
+    (push 4611686018427388930 4294967296 0 0 (+ (kg (W-TOK)) 1))
+    (check "a protocol violation fences the store" (and (fx= (blk-flush) 0) (fx= (halted) 1) (= (kg (W-FENCES)) 1)))
+    (kp (W-QN) 0) (calm)
+    (kp (W-FLUSH-BUSY) 3)
+    (check "blk_flush_recovery waits for the driver" (and (fx= (blk-flush-rec) 1) (= (kg (W-YIELDS)) 3)))
+    (kp (W-FLUSH-BUSY) 1000) (kp (W-CLOCK-STEP) 1000000000)
+    (check "blk_flush_recovery gives up after 3 s" (and (fx= (blk-flush-rec) 0) (> (kg (W-FLUSH-BUSY)) 900)))
+    (kp (W-FLUSH-BUSY) 0) (kp (W-CLOCK-STEP) 1)
+    (t-queue p)
+    (t-log p o)))
+
+;; Requests that arrive during a block read wait in the queue of 8; later ones are refused and answered.
+(def- t-queue ((p int)) -> i64 (!io !ffi)
+  (progn
+    (calm) (w32 96 6) (w32 100 0) (kp (W-REPLIES) 0) (kp (W-INJECT) 10) (kp (W-PAGE) 0) (w32 92 4294967295)
+    (check "a read with waiting requests" (fx= (blk-read 5 p) 1))
+    (check "eight requests wait, two are refused"
+      (and (fx= (r32 100) 8) (= (kg (W-REPLIES)) 2) (= (kg (W-ERR)) 7) (= (kg (W-OID)) 501)))
+    (kp (W-QN) 0) (w32 96 0) (w32 100 0) 0))
+
+(def- t-log ((p int) (o int)) -> i64 (!io !ffi)
+  (let ((a (pattern 4096 3)) (b (pattern 4096 11)) (cid (+ o 9000)))
+    (calm) (wr (block-at 7) a) (wr (block-at 8) b) (w32 92 4294967295)
+    (check "log_read_bytes across a block" (and (fx= (log-read 32700 o 200) 1) (equal (rd o 200) (cat (sub a 4028 4096) (sub b 0 132)))))
+    (check "log_read_bytes keeps the last block" (fx= (r32 92) 8))
+    (kp (W-SENDS) 0)
+    (check "log_read_bytes from the cached block" (and (fx= (log-read 32800 o 50) 1) (= (kg (W-SENDS)) 0) (equal (rd o 50) (sub b 32 82))))
+    (check "log_read_bytes outside the region" (and (fx= (log-read 4186112 o 1) 0) (fx= (log-read 18446744073709551615 o 2) 0)))
+    (leaf-cid (block-at 7) 1000 cid)
+    (check "blob_find of an unknown CID" (= (blob-find cid) 0))
+    (check "blob_index" (fx= (blob-index cid 28672 1000) 1))
+    (check "blob_find" (and (= (blob-find cid) (+ (A-CORE) 132352)) (equal (rd (+ (A-CORE) 132352) 16) (cat (le 1 4) (le 1000 4) (le 28672 8)))))
+    (check "a V1 blob read" (and (fx= (v1-read cid 32 1000 o 4096) 1) (equal (rd o 1000) (sub a 0 1000))))
+    (check "a blob read of another length" (fx= (v1-read cid 32 999 o 4096) 0))
+    (check "a blob read past the buffer" (fx= (v1-read cid 32 1000 o 999) 0))
+    (ffi-write-u8 (block-at 7) 3 99) (w32 92 4294967295)
+    (check "a blob read of changed bytes" (fx= (v1-read cid 32 1000 o 4096) 0))
+    (put32 (A-CORE) 156928 512) (ffi-write-u8 cid 0 1)
+    (check "blob_index into a full table" (fx= (blob-index cid 1 1) 0))
+    (ffi-memset (A-CORE) 0 156936) 0))
+
+(def- t-halt () -> i64 (!io !ffi)
+  (progn
+    (calm) (store-halt)
+    (check "store_halt latches the fence" (and (fx= (halted) 1) (= (kg (W-FENCES)) 1) (= (kg (W-EXITS)) 0)))
+    (calm) (kp (W-FENCE-RC) -1) (store-halt)
+    (check "store_halt exits when the kernel refuses the fence" (and (fx= (halted) 1) (= (kg (W-EXITS)) 1) (= (kg (W-EXIT)) 9)))
+    (kp (W-FENCE-RC) 0) (calm)))
+
+;; ---- Client requests ----
+
+;; Request page of operation `op` from domain `src` with payload `pl`; returns its address.
+(def- request ((op i64) (src i64) (pl str)) -> int !ffi
+  (let ((p (next-page)))
+    (wr p (cat "AOSCIPC1" (le 1 2) (le op 2) (le 0 4) (le src 4) (le 0 4) (le 5 8) (rep 0 32) (le 9 8) pl (rep 0 (fx- 4024 (len pl)))))
+    (kp (W-CALLER) src) p))
+(def- msg-of ((op i64) (pl str)) -> int (+ op (* 4294967296 (len pl))))
+
+;; One client request through handle_request; returns the wire error, or -1 without exactly one reply.
+(def- ask ((op i64) (src i64) (pl str)) -> i64 !ffi
+  (let ((was (kg (W-REPLIES))))
+    (handle-request (msg-of op pl) (* 4294967296 src) (request op src pl) 5 33)
+    (if (= (kg (W-REPLIES)) (+ was 1)) (fix (kg (W-ERR))) -1)))
+
+;; Request payloads.
+(def- p-path ((sid i64) (label str)) -> str (cat (le sid 8) (le (len label) 2) (le 0 2) label))
+(def- p-create ((label str) (data str)) -> str (cat (le 3 8) (le 1 4) (le 31 4) (le (len label) 2) (le (len data) 2) label data))
+(def- p-write ((oid int) (data str)) -> str (cat (le 3 8) (le oid 8) (le (len data) 2) (le 0 2) data))
+(def- p-ids ((xs (list int)) (acc str)) -> str (if (null xs) acc (p-ids (cdr xs) (cat acc (le (car xs) 8)))))
+(def- reply-is ((off i64) (b str)) -> bool !ffi (equal (rd (+ (A-REPLY) off) (len b)) b))
+(def- LONG-LABEL () -> str "logs/a-label-of-sixty-three-bytes-so-the-commit-payload-is-long")
+
+;; Data of write round `i`: 3900..3963 B in an AOSL frame, or 4004 B through the CRC path in every ninth round.
+(def- round-data ((i i64)) -> str (cat (le i 8) (sub (pattern 4096 5) 0 (fx- (if (fx= (fxmod i 9) 8) 4004 (fx+ 3900 (fxmod i 64))) 8))))
+
+;; Write `n` versions of object oid and read each one back.
+(def- writes ((oid int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0
+    (let ((d (round-data i)))
+      (kp (W-STEP) i)
+      (check "write" (fx= (ask 259 2 (p-write oid d)) 0))
+      (check "read the write back" (and (fx= (ask 257 2 (p-path 3 (LONG-LABEL))) 0) (= (kg (W-LEN)) (+ 4 (len d))) (reply-is 4 d)))
+      (kp (W-LAST-LEN) (len d))
+      (writes oid (fx+ i 1) n))))
+
+;; Create, write, read, stat, list, snapshot and delete.
+(def- client ((rounds i64)) -> i64 (!io !ffi)
+  (let ((d (pattern 900 7)))
+    (check "create" (fx= (ask 258 2 (p-create (LONG-LABEL) d)) 0))
+    (kp (W-OBJ) (ffi-read-ptr (A-REPLY) 0))
+    (check "duplicate create" (fx= (ask 258 2 (p-create (LONG-LABEL) "x")) 11))
+    (check "read back" (and (fx= (ask 257 2 (p-path 3 (LONG-LABEL))) 0) (= (kg (W-LEN)) 904) (reply-is 4 d) (> (kg (W-DESC)) 0)))
+    (writes (kg (W-OBJ)) 0 rounds)
+    (check "stat" (and (fx= (ask 256 2 (p-path 3 (LONG-LABEL))) 0) (= (kg (W-LEN)) 56) (reply-is 0 (cat (le (kg (W-OBJ)) 8) (le (kg (W-LAST-LEN)) 8)))))
+    (check "list" (and (fx= (ask 260 2 (le 3 8)) 0) (> (kg (W-LEN)) 8) (reply-is 0 (le 1 4))))
+    (check "snapshot" (fx= (ask 264 2 (p-path 3 "a snapshot")) 0))
+    (kp (W-SNAP) (ffi-read-ptr (A-REPLY) 0))
+    (check "snapshot read" (and (fx= (ask 266 2 (p-ids (list 3 (kg (W-SNAP)) (kg (W-OBJ))) "")) 0) (= (kg (W-LEN)) (+ 4 (kg (W-LAST-LEN))))))
+    (check "a snapshot keeps the overwritten bytes"
+      (and (fx= (ask 259 2 (p-write (kg (W-OBJ)) "new")) 0) (> (snap-bytes 3) 3900)
+           (fx= (ask 266 2 (p-ids (list 3 (kg (W-SNAP)) (kg (W-OBJ))) "")) 0) (= (kg (W-LEN)) (+ 4 (kg (W-LAST-LEN))))))
+    (check "snapshot delete" (fx= (ask 265 2 (p-ids (list 3 (kg (W-SNAP))) "")) 0))
+    (check "create without data" (fx= (ask 258 2 (p-create "empty" "")) 0))
+    (check "delete" (fx= (ask 263 2 (p-ids (list 3 (ffi-read-ptr (A-REPLY) 0)) "")) 0))
+    (check "read a deleted object" (fx= (ask 257 2 (p-path 3 "empty")) 10))
+    (check "rewrite after the snapshot" (fx= (ask 259 2 (p-write (kg (W-OBJ)) d)) 0))))
+
+;; Admission: ticket provenance, grants, envelopes and a fenced store.
+(def- t-admission () -> i64 (!io !ffi)
+  (let ((rd-pl (p-path 3 (LONG-LABEL))) (gen (r64 0)))
+    (calm)
+    (kp (W-CALLER-GEN) 6)
+    (check "a ticket of another caller generation" (fx= (ask 259 2 (p-write (kg (W-OBJ)) "no")) 5))
+    (kp (W-CALLER-GEN) 5)
+    (let ((p (request 259 2 (p-write (kg (W-OBJ)) "no"))))
+      (kp (W-CALLER) 6)
+      (handle-request (msg-of 259 (p-write (kg (W-OBJ)) "no")) 8589934592 p 5 33)
+      (check "a ticket of another caller domain" (= (kg (W-ERR)) 5)))
+    (check "a refused write changes nothing" (and (= (r64 0) gen) (fx= (ask 257 2 rd-pl) 0) (= (kg (W-LEN)) 904)))
+    (check "a request leaves its grant" (> (ffi-read-ptr (G-GRANT) 0) 0))
+    (check "a request without a grant lookup" (and (fx= (ask 999 2 "") 19) (= (ffi-read-ptr (G-GRANT) 0) 0)))
+    (check "a client without a grant" (and (fx= (ask 257 14 rd-pl) 3) (= (ffi-read-ptr (G-GRANT) 0) 0)))
+    (kp (W-WINDOW) 0)
+    (let ((p (request 257 2 rd-pl)))
+      (ffi-write-u8 p 4000 1)
+      (handle-request (msg-of 257 rd-pl) 8589934592 p 5 33)
+      (check "bytes behind the payload" (= (kg (W-ERR)) 1)))
+    (check "the request page is unmapped" (= (kg (W-WINDOW)) 1))
+    (handle-request 257 8589934592 0 5 33)
+    (check "a request without a page" (= (kg (W-ERR)) 1))
+    (w32 104 1) (kp (W-EXITS) 0)
+    (check "a fenced store refuses requests" (fx= (ask 257 2 rd-pl) 24))
+    (check "a fenced V2.1 service exits with a device fault"
+      (= (kg (W-EXITS)) (r32 112)))
+    (calm)))
+
+;; ---- V2.1 store ----
+
+;; Object slot with `label` in Space sid, or -1.
+(def- find-obj ((sid i64) (label str) (i i64)) -> i64 !ffi
+  (if (fx= i 200) -1
+    (let ((o (obj-at i)))
+      (if (and (fx= (ffi-read-u8 o 0) 1) (fx= (ffi-read-u8 o 1) sid) (fx= (ffi-read-u16 o 110) (len label)) (equal (rd (+ o 112) (len label)) label)) i
+        (find-obj sid label (fx+ i 1))))))
+
+;; Bytes of object slot i through the V2.1 read path, or "" on failure.
+(def- v21-bytes ((i i64)) -> str !ffi
+  (let ((n (ffi-read-ptr (obj-at i) 78)))
+    (if (fx= (v21-read (+ (obj-at i) 24) 32 n (+ (A-TMP) 8192) 1500) 1) (rd (+ (A-TMP) 8192) n) "")))
+
+;; Both seed objects carry their bytes.
+(def- t-seeds () -> i64 (!io !ffi)
+  (let ((a (find-obj 1 "etc/os-release" 0)) (b (find-obj 2 "sunset.ppm" 0)))
+    (check "both seed labels" (and (fx>= a 0) (fx>= b 0)))
+    (check "seed bytes" (and (fx>= a 0) (fx>= b 0) (equal (v21-bytes a) "AlienOS Capstone V2\n") (fx= (len (v21-bytes b)) 1309)
+                             (equal (sub (v21-bytes b) 0 13) "P6\n24 18\n255\n")))))
+
+;; Drop a seed object and commit its Space as the service does: new entry root, next generation, new Space root.
+(def- drop-seed ((sid i64) (label str)) -> i64 !ffi
+  (let ((sp (+ (A-CORE) (* 216 sid))) (o (+ (A-TMP) 4096)))
+    (ffi-write-u8 (obj-at (find-obj sid label 0)) 0 0)
+    (entries-root sid 0 0 0 o)
+    (ffi-memmove (+ sp 152) (+ sp 184) 32)
+    (ffi-write-ptr sp 40 (+ (ffi-read-ptr sp 40) 1))
+    (space-root sid (ffi-read-ptr sp 40) (+ sp 152) 32 o 32 (+ sp 184) 32) 0))
+
+;; Attach the keystore: a stray reply is skipped, then the capability of DOM_INIT is taken.
+(def- t-attach () -> i64 (!io !ffi)
+  (let ((p (request 263 2 (le 99 8))))
+    (push 4611686018427387907 0 0 0 0)
+    (push (msg-of 263 (le 99 8)) 8589934592 p 5 44)
+    (v21-attach)
+    (check "keystore capability" (and (= (ffi-read-ptr (G-V21) 1320) 99) (= (kg (W-ERR)) 0) (= (kg (W-OUT)) 1)))))
+
+;; Remount with every set of missing seeds, twice; i mod 3 is 0 for both, 1 for the text, 2 for the picture.
+(def- t-missing ((i i64)) -> i64 (!io !ffi)
+  (if (fx= i 6) 0
+    (let ((was (kg (W-COMMITS))))
+      (kp (W-STEP) i)
+      (if (fx= (fxmod i 3) 1) 0 (drop-seed 2 "sunset.ppm"))
+      (if (fx= (fxmod i 3) 2) 0 (drop-seed 1 "etc/os-release"))
+      (check "checkpoint without the seeds" (fx= (v21-publish 0 (A-TMP) 40) 0))
+      (check "mount restores the seeds" (fx= (v21-mount (fx/ i 3)) 1))
+      (check "one publication restores them" (= (kg (W-COMMITS)) (+ was 2)))
+      (t-seeds)
+      (t-missing (fx+ i 1)))))
+
+;; A keystore that stays busy is asked 256 times, and a lost commit is aborted. Both fence the store.
+(def- t-keystore () -> i64 (!io !ffi)
+  (let ((gen (kg (W-GEN))) (seq (r64 0)))
+    (calm) (kp (W-KS-BUSY) 1000)
+    (check "a busy keystore" (fx= (v21-publish 0 (A-TMP) 40) 24))
+    (check "256 bounded tries" (and (= (kg (W-KS-CALLS)) 256) (= (kg (W-YIELDS)) 256) (= (kg (W-ABORTS)) 0) (fx= (halted) 1) (= (kg (W-FENCES)) 1)))
+    (calm) (kp (W-KS-BUSY) 200)
+    (check "a keystore busy for a while" (and (fx= (v21-publish 0 (A-TMP) 40) 0) (= (kg (W-YIELDS)) 200) (fx= (halted) 0) (= (r64 0) (+ seq 1))))
+    (calm) (kp (W-KS-FAIL) 10)
+    (check "a refused commit" (fx= (v21-publish 0 (A-TMP) 40) 24))
+    (check "aborted and fenced" (and (= (kg (W-ABORTS)) 1) (fx= (halted) 1) (= (kg (W-FENCES)) 1) (= (kg (W-GEN)) (+ gen 1)) (= (r64 0) (+ seq 1))))
+    (calm) (kp (W-FLUSH-BUSY) 1000)
+    (check "a superblock that is not flushed" (and (fx= (v21-publish 0 (A-TMP) 40) 24) (= (kg (W-ABORTS)) 1) (fx= (halted) 1) (= (r64 0) (+ seq 1))))
+    (calm) (kp (W-FLUSH-BUSY) 0) (kp (W-KS-FAIL) 6)
+    (check "a client write on a lost keystore" (fx= (ask 259 2 (p-write (kg (W-OBJ)) "lost")) 24))
+    (check "the service exits" (and (= (kg (W-EXITS)) 1) (= (kg (W-EXIT)) 24)))
+    (calm)
+    (check "remount after the fence" (fx= (v21-mount 1) 1))
+    (calm)))
+
+;; Photo fetch by the kernel and consent mint for the display.
+(def- t-broker () -> i64 (!io !ffi)
+  (let* ((o (obj-at (find-obj 2 "sunset.ppm" 0))) (oid (ffi-read-ptr o 8)) (rev (ffi-read-ptr o 102)) (pep (get32 o 62)) (cid (rd (+ o 24) 32))
+         (mint (cat (le 1 8) (le 6 4) (le pep 4) (le 7 8) (le 2 8) (le oid 8) (le rev 8) (rep 0 16) cid)))
+    (check "broker fetch" (and (fx= (ask 261 1 (cat (le 2 8) (le oid 8) (le rev 8) cid)) 0) (= (kg (W-LEN)) 1337) (reply-is 20 (le 77 8))))
+    (check "broker fetch by a client" (fx= (ask 261 6 (cat (le 2 8) (le oid 8) (le rev 8) cid)) 9))
+    (check "broker fetch of an old revision" (fx= (ask 261 1 (cat (le 2 8) (le oid 8) (le (+ rev 1) 8) cid)) 5))
+    (check "picker" (and (fx= (ask 262 14 (le 2 8)) 0) (reply-is 0 (cat (le 77 8) (le 1 4)))))
+    (check "consent mint" (and (fx= (ask 514 14 mint) 0) (reply-is 0 (le 4242 8))))
+    (kp (W-MINT-RC) -118)
+    (check "a revoked consent" (fx= (ask 514 14 mint) 4))
+    (kp (W-MINT-RC) 4242)
+    (check "a consent for other bytes" (fx= (ask 514 14 (cat (sub mint 0 95) "?")) 5))))
+
+(def- t-v21 () -> i64 (!io !ffi)
+  (progn
+    (calm) (init-service 1) (ffi-memset (A-DISK) 0 4186112) (put32 (G-V21) 1336 1)
+    (t-attach)
+    (check "genesis" (and (fx= (v21-mount 0) 1) (= (kg (W-COMMITS)) 1)))
+    (t-seeds)
+    (check "remount" (and (fx= (v21-mount 0) 1) (= (kg (W-COMMITS)) 1)))
+    (t-seeds)
+    (t-missing 0)
+    (kp (W-STEP) 100)
+    (client 12)
+    (t-broker)
+    (t-admission)
+    (t-keystore)
+    (check "client data survives a remount" (and (fx= (v21-mount 1) 1) (fx>= (find-obj 3 (LONG-LABEL) 0) 0) (fx= (ask 257 2 (p-path 3 (LONG-LABEL))) 0) (reply-is 4 (pattern 900 7))))
+    (t-ckpt)
+    ;; Flip one bit of the committed superblock: the root digest no longer matches and the mount is refused.
+    (let ((sb (block-at (if (= (mod (kg (W-GEN)) 2) 1) 0 1))))
+      (ffi-write-u8 sb 100 (fxxor (ffi-read-u8 sb 100) 1))
+      (check "a changed superblock is refused" (fx= (v21-mount 1) 0)))
+    (calm)))
+
+;; The encoded checkpoint is accepted as it is, and refused after any cut or change.
+(def- t-ckpt () -> i64 (!io !ffi)
+  (let* ((o (+ (A-TMP) 8192)) (n (enc-ckpt o 32768)) (b (rd o n)) (kept (rd (A-CORE) 132352)))
+    (check "apply_checkpoint of its own encoding" (and (fx> n 1000) (fx= (apply-ckpt o n) 1) (equal (rd (A-CORE) 864) (sub kept 0 864))))
+    (check "the checkpoint is a fixed point" (and (fx= (enc-ckpt (+ o 40000) 32768) n) (equal (rd (+ o 40000) n) b)))
+    (check "a cut checkpoint" (fx= (apply-ckpt o (fx- n 1)) 0))
+    (ffi-write-u8 o (fx- n 300) (fxxor (ffi-read-u8 o (fx- n 300)) 1))
+    (check "a changed checkpoint" (fx= (apply-ckpt o n) 0))
+    (wr (A-CORE) kept) 0))
+
+;; ---- V1 store ----
+
+;; 5:SPACE_CREATE payload.
+(def- p-space ((owner i64) (cls i64) (bytes int) (snap int) (objs i64) (ckpt i64)) -> str
+  (cat (le owner 8) (bytes-byte cls) (rep 0 3) (le 63 2) (le 4095 2) (le 31 2) (rep 0 3) (le bytes 8) (le snap 8) (le objs 4) (le 4 2)
+       (le ckpt 4) (le 4096 4) (le 1 2) "s"))
+(def- create-space ((sid i64) (pl str)) -> i64 !ffi (progn (wr (A-TMP) pl) (apply-create sid (A-TMP) (len pl))))
+
+;; Replay of the last commit payload over the state before it gives the live state. `f` applies it.
+(def- replays ((before str) (sid i64) (f (fn (int i64) i64 !ffi))) -> bool !ffi
+  (let* ((live (rd (A-CORE) 120064)) (pl (rd (+ (A-CORE) 380928) (get32 (G-OP) 48))) (blobs (rd (+ (A-CORE) 132352) 24584)))
+    (wr (A-CORE) before) (wr (+ (A-CORE) 132352) blobs) (wr (A-TMP) pl)
+    (let ((ok (and (fx= (funcall f (A-TMP) (len pl)) 1) (equal (rd (A-CORE) 120064) live))))
+      (wr (A-CORE) live) ok)))
+
+(def- t-replay () -> i64 (!io !ffi)
+  (let ((before (rd (A-CORE) 132352)))
+    (check "create for replay" (fx= (ask 258 2 (p-create "notes" "some text")) 0))
+    (check "apply_commit replays a create" (replays before 3 (lambda ((p int) (n i64)) -> i64 (apply-commit 3 p n 0))))
+    (check "apply_commit refuses it twice" (fx= (apply-commit 3 (A-TMP) (get32 (G-OP) 48) 0) 0)))
+  (let ((before (rd (A-CORE) 132352)) (oid (ffi-read-ptr (obj-at (find-obj 3 "notes" 0)) 8)))
+    (check "delete for replay" (fx= (ask 263 2 (p-ids (list 3 oid) "")) 0))
+    (check "apply_commit replays a delete" (replays before 3 (lambda ((p int) (n i64)) -> i64 (apply-commit 3 p n 0)))))
+  (let ((before (rd (A-CORE) 132352)))
+    (check "snapshot for replay" (fx= (ask 264 2 (p-path 3 "again")) 0))
+    (check "a snapshot is a SNAP_OP record" (and (fx= (ffi-read-u8 (G-OP) 0) 3) (fx= (ffi-read-u8 (G-OP) 1) 6)))
+    (check "apply_snap_op replays a snapshot" (replays before 3 (lambda ((p int) (n i64)) -> i64 (apply-snap 3 p n))))
+    (check "apply_snap_op refuses it twice" (fx= (apply-snap 3 (A-TMP) (get32 (G-OP) 48)) 0))
+    (check "apply_snap_op in another Space" (fx= (apply-snap 2 (A-TMP) (get32 (G-OP) 48)) 0))))
+
+;; Both mirrors hold the committed superblock; a torn mirror is repaired from the other one.
+(def- t-mirrors () -> i64 (!io !ffi)
+  (let* ((sb (A-TMP)) (rep-p (+ sb 200)) (gen-p (+ sb 208)) (r (+ sb 256)) (m1 (rd (block-at 1) 4096)) (n0 (r32 120)) (n1 (r32 124)))
+    (check "scan_superblocks" (and (fx= (scan-sb sb rep-p gen-p) 2) (= (ffi-read-ptr sb 8) (r64 0)) (= (ffi-read-ptr sb 16) (r64 8))
+                                   (fx= (get32 rep-p 0) 4294967295)))
+    (scan-block (block-at 0) r)
+    (check "scan_block" (and (= (ffi-read-ptr r 32) (r64 0)) (fx= (get32 r 0) 0) (equal (rd (+ r 40) 100) (rd sb 100))))
+    (check "the next slot of mirror 0" (= n0 (+ 1 (ffi-read-ptr r 24))))
+    (scan-block (block-at 1) r)
+    (check "the next slot of mirror 1" (= n1 (+ 1 (ffi-read-ptr r 24))))
+    (ffi-memset (block-at 1) 255 4096)
+    (check "a blank mirror needs repair" (and (fx= (scan-sb sb rep-p gen-p) 3) (fx= (get32 rep-p 0) 1)))
+    (ffi-memset (block-at 0) 255 4096)
+    (check "two blank mirrors" (fx= (scan-sb sb rep-p gen-p) 0))
+    (w32 108 0) (wr (block-at 0) "AOSKBLK1")
+    (check "an encrypted store is not a V1 store" (and (fx= (scan-sb sb rep-p gen-p) 0) (fx= (r32 108) 1)))
+    (ffi-memset (block-at 0) 255 4096)
+    (wr (+ sb 512) (sub m1 0 100))
+    (check "write_mirror" (and (fx= (write-mirror 0 (+ sb 512) 2 rep-p) 1) (fx= (get32 rep-p 0) 3)
+                               (equal (rd (+ (block-at 0) 1024) 100) (sub m1 0 100))))
+    (put32 rep-p 0 77) (kp (W-NO-PAGES) 1)
+    (check "a failed write_mirror" (and (fx= (write-mirror 0 (+ sb 512) 3 rep-p) 0) (fx= (get32 rep-p 0) 77)))
+    (calm)))
+
+;; A device fault during a V1 publication rolls the request back, fences the store and answers with a device fault.
+(def- t-v1-fault () -> i64 (!io !ffi)
+  (let ((op (+ (A-TMP) 1024)) (seq (r64 0)))
+    (calm)
+    (wr op (cat (bytes-byte 2) (bytes-byte 2) (le 0 6) (le 3 8) (rep 0 24) (le (+ (A-CORE) 380928) 8) (le 119 4) (le 0 4)))
+    (kp (W-BLK-FAULT) 1)
+    (check "publish_op on a failed device" (and (fx= (publish-op op (+ op 64)) 24) (fx= (halted) 1) (= (kg (W-FENCES)) 1) (= (r64 0) seq)))
+    (calm)))
+
+(def- t-v1 () -> i64 (!io !ffi)
+  (progn
+    (calm) (init-service 0) (ffi-memset (A-DISK) 255 4186112)
+    (w64 24 65536) (w64 32 983040) (w64 40 65536) (w64 48 65536) (w64 0 0) (w64 8 0) (w64 16 0) (w32 120 0) (w32 124 0) (w32 72 0)
+    (w32 84 16384) (w32 76 4096) (w32 88 512) (w32 80 1)
+    (check "a Space needs a complete payload" (fx= (create-space 1 (sub (p-space 1 0 16777216 0 16 8192) 0 53)) 0))
+    (check "a Space needs the pinned chunk size" (fx= (create-space 1 (cat (sub (p-space 1 0 1 0 16 8192) 0 47) (le 512 4) (le 1 2) "s")) 0))
+    (check "apply_space_create" (and (fx= (create-space 1 (p-space 1 0 16777216 0 16 8192)) 1) (fx= (create-space 2 (p-space 3 1 67108864 16777216 120 14336)) 1)
+                                     (fx= (create-space 3 (p-space 6 1 4194304 131072 64 8192)) 1)))
+    (check "the genesis root" (equal (rd (+ (A-CORE) 832) 32) (sha256 (cat (tag "R" 2) (le 3 8) (le 0 8) (rep 0 32) (empty-trie) (empty-trie)))))
+    (check "a Space is created once" (fx= (create-space 3 (p-space 6 1 1 0 64 8192)) 0))
+    (rebuild-index)
+    (kp (W-STEP) 200)
+    (client 40)
+    (t-admission)
+    (t-replay)
+    (let ((ck (r64 16)))
+      (check "the log was compacted" (> ck 0))
+      (writes (kg (W-OBJ)) 41 160)
+      (check "the log wrapped" (and (> (r64 16) ck) (>= (r64 48) 65536) (<= (r64 48) 1048576))))
+    (check "maybe_compact with room left" (fx= (maybe-compact 1) 0))
+    (t-v1-fault)
+    (t-mirrors)))
+
+;; ---- Digest of everything a run leaves behind ----
+
+(def- state-digest () -> str !ffi
+  (hex (sha256 (cat (rd (A-TRACE) 32) (rd (G-UFS) 116) (rd (+ (G-UFS) 120) 24) (rd (A-CORE) 379472) (rd (A-DISK) 4186112))) 0 ""))
+(def- hex ((b str) (i i64) (acc str)) -> str
+  (if (fx>= i 16) acc (let ((c (byte b i)) (d "0123456789abcdef")) (hex b (fx+ i 1) (cat acc (sub d (fxshr c 4) (fx+ (fxshr c 4) 1)) (sub d (fxand c 15) (fx+ (fxand c 15) 1)))))))
+
+;; Print the verdict and end the process.
+(def- finish ((what str)) -> i64 (!io !ffi)
+  (let ((f (kg (W-FAILS))))
+    (print (cat "UFILES-" what ": checks=" (str (kg (W-CHECKS))) " failed=" (str f) " effects=" (str (kg (W-EFFECTS))) " state=" (state-digest)))
+    (c-exit (if (= f 0) 0 1)) 0))
+
+;; ---- The whole service: user_main boots, mounts and serves until its client is done ----
+
+;; Client of a service run with `n` write rounds: request k as (operation payload), or nil after the last one. Requests
+;; 0 and 1 create and read an object, 2k and 2k+1 write and read round k-1. With n = 0 it only looks at a used store.
+(def- svc-request ((k i64) (n i64)) -> (? (pair i64 str)) !ffi
+  (let ((e (fx- k (fx+ 2 (fx* 2 n)))) (oid (kg (W-OBJ))))
+    (cond
+      ((fx= n 0) (if (fx= k 0) (cons 257 (p-path 3 (LONG-LABEL))) nil))
+      ((fx= k 0) (cons 258 (p-create (LONG-LABEL) (pattern 900 7))))
+      ((fx< e 0) (if (fx= (fxand k 1) 1) (cons 257 (p-path 3 (LONG-LABEL))) (cons 259 (p-write oid (round-data (fx- (fxshr k 1) 1))))))
+      ((fx= e 0) (cons 264 (p-path 3 "a snapshot")))
+      ((fx= e 1) (cons 266 (p-ids (list 3 (kg (W-SNAP)) oid) "")))
+      ((fx= e 2) (cons 260 (le 3 8)))
+      ((fx= e 3) (cons 258 (p-create "empty" "")))
+      ((fx= e 4) (cons 263 (p-ids (list 3 (ffi-read-ptr (A-REPLY) 0)) "")))
+      ((fx= e 5) (cons 257 (p-path 3 "empty")))
+      ((fx= e 6) (cons 265 (p-ids (list 3 (kg (W-SNAP))) "")))
+      ((fx= e 7) (cons 256 (p-path 3 (LONG-LABEL))))
+      ((fx= e 8) (cons 257 (p-path 2 "sunset.ppm")))
+      (t nil))))
+
+;; Check the reply to request k; the last write of an earlier run is round 449 for n = 0.
+(def- svc-reply-ok ((k i64) (n i64)) -> bool !ffi
+  (let ((e (fx- k (fx+ 2 (fx* 2 n)))) (err (fix (kg (W-ERR)))) (last (round-data (if (fx= n 0) 449 (fx- n 1)))))
+    (cond
+      ((fx= n 0) (and (fx= err 0) (reply-is 4 last)))
+      ((fx= k 0) (kp (W-OBJ) (ffi-read-ptr (A-REPLY) 0)) (fx= err 0))
+      ((fx= k 1) (and (fx= err 0) (reply-is 4 (pattern 900 7))))
+      ((fx< e 0) (and (fx= err 0) (or (fx= (fxand k 1) 0) (reply-is 4 (round-data (fx- (fxshr k 1) 1))))))
+      ((fx= e 0) (kp (W-SNAP) (ffi-read-ptr (A-REPLY) 0)) (fx= err 0))
+      ((fx= e 1) (and (fx= err 0) (reply-is 4 last)))
+      ((fx= e 2) (and (fx= err 0) (reply-is 0 (le 1 4))))
+      ((fx= e 5) (fx= err 10))
+      ((fx= e 7) (and (fx= err 0) (reply-is 0 (cat (le (kg (W-OBJ)) 8) (le (len last) 8)))))
+      ;; Init has no grant on the photos.
+      ((fx= e 8) (fx= err 3))
+      (t (fx= err 0)))))
+
+;; The service waits: check the last reply, then send the next request or end the run.
+(def- next-request () -> i64 (!io !ffi !fs)
+  (let ((k (fix (kg (W-STEP)))) (n (fix (kg (W-ROUNDS)))))
+    (cond
+      ((and (= (kg (W-V21)) 1) (= (kg (W-ATTACHED)) 0))
+       (kp (W-ATTACHED) 1) (push (msg-of 263 (le 99 8)) 8589934592 (request 263 2 (le 99 8)) 5 44))
+      (t
+       (if (> (kg (W-SENT)) 0) (check "service reply" (svc-reply-ok (fx- k 1) n)) 0)
+       (let ((rq (svc-request k n)))
+         (if (null rq) (end-service)
+           (progn (k+ (W-STEP)) (kp (W-SENT) 1)
+                  (push (msg-of (car rq) (cdr rq)) 8589934592 (request (car rq) 2 (cdr rq)) 5 33))))))))
+
+;; Leave the block store in the output file of an 8 MiB disk image and print the verdict.
+(def- end-service () -> i64 (!io !ffi !fs)
+  (let ((out (nth 3 (sys-argv))))
+    (check "a V1 run compacts its log" (or (= (kg (W-V21)) 1) (fx< (fix (kg (W-ROUNDS))) 400) (> (r64 16) 0)))
+    (if (equal out "-") 0 (write-file out (cat (rep 0 4202496) (rd (A-DISK) 4186112))))
+    (finish (if (= (kg (W-V21)) 1) "BOOT-V21" "BOOT-V1"))))
+
+;; Boot the service on the Region 3 of disk image `in`, or on a blank store for "-".
+(def- boot ((v21 i64) (in str) (rounds i64)) -> i64 (!io !ffi !fs)
+  (progn
+    (if (equal in "-") 0 (wr (A-DISK) (sub (read-file in) 4202496 8388608)))
+    (kp (W-V21) v21) (kp (W-SERVICE) 1) (kp (W-ROUNDS) rounds) (kp (W-CALLER-GEN) 5) (kp (W-CLOCK-STEP) 1)
+    (stop (cat "user_main returned " (str (user-main))))))
+
+;; ---- Scripted FSM actions: every limit at its last good and first bad value ----
+
+;; Script of FSM queue `k` (test_ufiles_script_s.als): records (action index value index value ...).
+(def- script-words ((recs (list (list int))) (acc str)) -> str
+  (if (null recs) acc
+    (let ((r (car recs)))
+      (script-words (cdr recs) (cat acc (le (u64 (car r)) 8) (le (fx/ (length (cdr r)) 2) 8) (words-le (cdr r) ""))))))
+(def- play ((k i64) (recs (list (list int)))) -> i64 !ffi
+  (let ((b (script-words recs "")) (q (+ (A-SCRIPT) (* 4096 k))))
+    (wr q (cat (le 0 8) (le 3 8) (le (fx+ 3 (fx/ (len b) 8)) 8) b))))
+
+;; Scalar state without the store_halted latch.
+(def- regs-image () -> str !ffi (cat (rd (G-UFS) 104) (rd (+ (G-UFS) 108) 36)))
+
+;; Queue numbers of the six FSMs.
+(def- Q-ST () -> i64 0)
+(def- Q-MT () -> i64 1)
+(def- Q-PUB () -> i64 2)
+(def- Q-V21P () -> i64 3)
+(def- Q-OPS () -> i64 4)
+(def- Q-RPC () -> i64 5)
+
+;; One run of FSM `k` through the entry point that reaches its runner with the buffers that the limits talk about.
+(def- drive ((k i64) (arg i64)) -> i64 !ffi
+  (cond
+    ((fx= k 0) (if (fx= arg 0) (blk-flush) (v1-read (A-TMP) 32 0 (+ (A-TMP) 4096) arg)))
+    ((fx= k 1) (if (fx= arg 0) (scan-sb (A-TMP) (+ (A-TMP) 200) (+ (A-TMP) 208)) (apply-ckpt (+ (A-TMP) 4096) arg)))
+    ((fx= k 2) (if (fx= arg 0) (maybe-compact 1) (publish-op (+ (A-TMP) 1024) (+ (A-TMP) 1100))))
+    ((fx= k 3) (v21-publish 2 (+ (A-TMP) 1200) 40))
+    ((fx= k 4) (if (fx= arg 0) (v21-mount 0) (v21-read (A-TMP) 32 0 (+ (A-TMP) 4096) arg)))
+    (t (handle-request 0 0 0 5 33) 0)))
+
+;; Play one record; `good` runs go on to the next step. A bad one fences the store, exits with a device fault, takes no
+;; further step, sends nothing and leaves the scalar state as it was.
+(def- limit ((name str) (k i64) (arg i64) (good bool) (rec (list int))) -> i64 (!io !ffi)
+  (let ((was (regs-image)))
+    (calm) (play 0 nil) (play 1 nil) (play 2 nil) (play 3 nil) (play 4 nil) (play 5 nil) (play k (list rec))
+    (drive k arg)
+    (let ((steps (ffi-read-ptr (+ (A-SCRIPT) (* 4096 k)) 0)))
+      (check (cat name " " (format-sexp rec))
+        (if good (and (= (kg (W-EXITS)) 0) (= (kg (W-FENCES)) 0) (= steps (if (= (car rec) 0) 1 2)))
+          (and (= (kg (W-EXITS)) 1) (= (kg (W-EXIT)) 24) (= (kg (W-FENCES)) 1) (fx= (halted) 1) (= steps 1) (= (kg (W-SENDS)) 0)
+               (= (kg (W-KS-CALLS)) 0) (equal (regs-image) was)))))))
+
+;; The same FSM and buffers for a list of good and of bad records.
+(def- limits ((name str) (k i64) (arg i64) (good (list (list int))) (bad (list (list int)))) -> i64 (!io !ffi)
+  (cond ((not (null good)) (limit name k arg t (car good)) (limits name k arg (cdr good) bad))
+        ((not (null bad)) (limit name k arg nil (car bad)) (limits name k arg nil (cdr bad)))
+        (t 0)))
+
+(def- t-limits-v1 () -> i64 (!io !ffi)
+  (let ((op (+ (A-TMP) 1024)) (rpc (G-RPC)) (com (+ (A-CORE) 380928)) (ids (+ (G-PUB) 4808)))
+    (limits "store" (Q-ST) 4096 '((2 20 4096) (1 20 1 21 18287 22 1) (1 20 1 21 18288 22 0) (1) (3 20 1 22 1) (4 20 1 21 0) (5) (5 20 1))
+      '((2 20 4097) (2 20 -1) (1 20 1 21 18287 22 2) (1 20 1 21 -1 22 1) (3 20 1) (6) (99) (-1)))
+    (limits "store, short output" (Q-ST) 32 '((2 20 32) (4 20 1 21 1) (4 20 1 21 2)) '((2 20 33) (4 20 1 21 0)))
+    (limits "store, no output" (Q-ST) 0 nil '((2)))
+    (limits "mount" (Q-MT) 40 '((1) (2 16 0 17 40) (2 16 40 17 0) (3 17 9) (3 16 1 17 3) (4 17 3) (4 17 4 18 1) (4 16 1 17 3) (4 16 1 17 3 19 1) (4 16 1 17 4))
+      '((2 16 0 17 41) (2 16 1 17 40) (2 16 -1 17 1) (3 16 1 17 4) (4 17 4) (4 16 1 17 4 19 1) (5) (99) (-1)))
+    (limits "mount, short record" (Q-MT) 39 nil '((4 16 1 17 3)))
+    (limits "mount, no record" (Q-MT) 0 nil '((2)))
+    (limits "publication" (Q-PUB) 0 '((1) (2 38 1) (2) (3) (4 37 64 38 64) (5 39 65536) (6 38 32) (6 38 16416) (6 37 1 38 16416) (8) (9 37 4))
+      '((6 38 16417) (6 38 -1) (6 37 1 38 16417) (7 37 512) (7 37 -1) (10) (10 37 1) (11) (99) (-1)))
+    ;; The word behind the CID list looks like a live CID, so only the index check stops index 512.
+    (ffi-write-ptr ids 4096 (+ (A-CORE) 888))
+    (limits "CID index" (Q-PUB) 0 nil '((7 37 512)))
+    (limit-ids (list (cons (+ (A-CORE) 888) t) (cons (+ (A-CORE) 156904) t) (cons (+ (A-CORE) 156905) nil) (cons (- (A-CORE) 8) nil) (cons 0 nil)) (+ ids 4088))
+    ;; Metadata payload (pointer length): only the commit page may own it.
+    (limit-ops op 1 (list (list com 0 1) (list com 4096 1) (list com 4097 -1) (list (+ com 1) 4096 -1) (list 0 0 -1) (list 0 100 -1) (list rpc 100 -1)))
+    ;; Blob (pointer length CID): only the request context may own them. Without a blob or CID the action reports 0.
+    (limit-ops op 0 (list (list (+ rpc 520) 4008 1 (+ rpc 488)) (list 0 0 1 (+ rpc 488)) (list 0 5 0 (+ rpc 488)) (list (+ rpc 520) 5 0 0)
+                          (list (+ rpc 520) 4009 -1 (+ rpc 488)) (list com 5 -1 (+ rpc 488)) (list (+ rpc 520) 5 -1 (+ rpc 4497))
+                          (list (+ rpc 520) 5 -1 (A-CORE)) (list rpc 100000 -1 rpc)))))
+
+;; Live CID pointers (address . good?) at list slot 511 of the publication context.
+(def- limit-ids ((xs (list (pair int bool))) (slot int)) -> i64 (!io !ffi)
+  (if (null xs) 0
+    (progn (ffi-write-ptr slot 0 (car (car xs))) (limit "live CID" (Q-PUB) 0 (cdr (car xs)) '(7 37 511 38 9)) (limit-ids (cdr xs) slot))))
+
+;; Stage requests (pointer length result [CID]) in pubop `op`; result -1 stands for a fault.
+(def- limit-ops ((op int) (meta i64) (xs (list (list int)))) -> i64 (!io !ffi)
+  (if (null xs) 0
+    (let* ((x (car xs)) (r (nth 2 x)))
+      (ffi-memset op 0 56)
+      (if (fx= meta 1) (progn (ffi-write-ptr op 40 (car x)) (put32 op 48 (nth 1 x)))
+        (progn (ffi-write-ptr op 16 (car x)) (put32 op 24 (nth 1 x)) (ffi-write-ptr op 32 (nth 3 x)) 0))
+      (limit (cat "stage " (format-sexp x)) (Q-PUB) 1 (>= r 0) (list 10 37 meta))
+      (if (>= r 0) (check "stage result" (= (ffi-read-ptr (G-PUB) 320) r)) 0)
+      (limit-ops op meta (cdr xs)))))
+
+;; New blobs of a V2.1 publication: (pointer length good?), copied to the keystore buffer at 40.
+(def- limit-blobs ((xs (list (list int)))) -> i64 (!io !ffi)
+  (if (null xs) 0
+    (let ((x (car xs)) (nb (+ (A-TMP) 1200)))
+      (ffi-memset nb 0 40) (ffi-write-ptr nb 16 (car x)) (put32 nb 32 (nth 1 x))
+      (limit (cat "new blob " (format-sexp x)) (Q-V21P) 0 (= (nth 2 x) 1) '(3 13 0 14 40))
+      (limit-blobs (cdr xs)))))
+
+(def- t-limits-v21 () -> i64 (!io !ffi)
+  (let ((d (+ (G-RPC) 520)) (sd (G-SEED)))
+    (limits "keystore publication" (Q-V21P) 0 '((2 13 7 14 4096) (4 13 261881956) (3 13 1 14 4096) (5) (7 13 64) (8))
+      '((2 13 7 14 4097) (2 13 7 14 1099511627776) (2 13 7 14 -1) (3 13 2 14 40) (3 13 1 14 4097) (4 13 261947492) (9) (99) (-1)))
+    (limit-blobs (list (list d 4004 1) (list d 4008 1) (list d 4009 0) (list (+ sd 24) 1400 1) (list (+ sd 24) 1401 0) (list sd 1424 1) (list 0 0 1)
+                       (list 0 1 0) (list (- (G-RPC) 1) 1 0) (list (+ sd 1424) 1 0) (list (+ (G-RPC) 4527) 2 0)))
+    (limits "keystore mount" (Q-OPS) 0
+      '((1 21 1 22 12288) (2 20 8 21 4096) (2 20 5 21 56) (3 20 4064) (3 21 4064) (4 21 4036) (4 20 1 21 16416) (5 20 4048) (6 22 1424) (6 20 1 21 24 22 4040)
+        (6 20 2 21 24 22 1400) (7) (7 20 1 21 12320) (8 20 2) (8 21 3) (8 20 1 21 3) (9 20 32768) (11) (13) (14)
+        (10 20 1 10 24 12 1309 11 4032 13 42) (10 20 1 10 0 12 1424 11 -1 13 -1) (10 20 2 10 0 12 20 11 24 13 1400) (10 10 4032 12 42 11 4032 13 42))
+      '((1 21 1 22 12321) (1 21 1 22 -1) (2 20 8 21 4097) (2 20 5 21 4097) (2 20 5 21 -1) (3 20 4065) (3 21 4065) (3 21 -1) (4 21 4037) (4 20 1 21 16417) (5 20 4049)
+        (6 22 1425) (6 20 1 21 24 22 4041) (6 20 1 21 4097) (6 20 2 21 24 22 1401) (7 20 1 21 12321) (8 21 4) (8 20 1 21 4) (9 20 32769) (9 20 1000000) (9 20 -1)
+        (10 20 2 2 7 3 8 4 9 10 24 12 1309 11 4032 13 42) (10 20 1 2 7 10 24 12 1401) (10 20 1 10 4032 12 42) (10 20 2 10 0 12 20 11 24 13 1401) (10 20 3 12 20 13 20)
+        (10 20 -1) (15) (99) (-1)))
+    (limits "keystore read" (Q-OPS) 300 '((6 22 300)) '((6 22 301) (6 20 2 22 1) (10 20 1 12 1)))
+    (check "a reconcile resets the store geometry"
+      (progn (w32 84 1) (w32 76 1) (w32 88 1) (w32 80 7) (limit "reconcile" (Q-OPS) 0 t '(2 20 5 21 56))
+             (and (fx= (r32 84) 16384) (fx= (r32 76) 4096) (fx= (r32 88) 512) (fx= (r32 80) 1) (fx= (r32 92) 4294967295))))))
+
+(def- t-limits-rpc () -> i64 (!io !ffi)
+  (let ((ctx (G-RPC)))
+    (ffi-memset ctx 0 4528) (put32 ctx 372 2) (ffi-write-ptr ctx 392 (+ (G-REQ) 72))
+    (wr (+ (obj-at 199) 2) (le 360 2)) (wr (+ (obj-at 7) 2) (le 361 2))
+    (limits "request" (Q-RPC) 0
+      '((0) (0 20 1 21 5) (0 20 2 22 4096) (1) (2 20 3) (3 21 4004) (3 20 1 21 4012) (3 20 2 21 9) (4 20 156848) (5 22 156848) (5 20 1 22 156848) (5 20 2) (6)
+        (7 20 156904 22 4 19 4092) (9 20 4008) (11) (11 20 1))
+      '((0 20 2 22 4097) (3 21 4005) (3 20 1 21 4013) (3 21 -1) (4 20 156849) (4 20 -1) (5 22 156849) (5 20 1 22 156849) (7 20 156905 22 4 19 9) (7 20 888 22 4 19 4093)
+        (7 20 888 22 -1 19 1) (9 20 4009) (12) (99) (-1)))
+    (limits "publication request" (Q-RPC) 0 nil
+      '((10 20 2 21 257) (10 20 2 21 4000) (10 20 2 21 123 22 4097) (10 21 199 22 4008 19 4097) (10 21 199 22 4009) (10 21 200) (10 21 -1) (10 21 7 22 9)))
+    (ffi-write-ptr ctx 392 0)
+    (limits "request without a payload address" (Q-RPC) 0 '((3 20 2 21 9) (11)) '((3 21 9) (11 20 1)))))
+
+;; A V2.1 publication without a checkpoint or with too many blobs is refused before its first step, and a received page
+;; reaches the block buffer only when it is a request.
+(def- t-edges () -> i64 (!io !ffi)
+  (let ((nb (+ (A-TMP) 1200)) (p (next-page)) (blk (pattern 4096 3)) (pg (pattern 4096 11)))
+    ;; Scripted sends left driver replies behind.
+    (kp (W-QN) 0) (ffi-memset nb 0 40) (calm)
+    (play 0 '((0 20 0))) (play 2 nil) (play 3 nil)
+    (check "no room for a checkpoint" (and (fx= (v21-publish 0 nb 40) 13) (= (ffi-read-ptr (+ (A-SCRIPT) 12288) 0) 0)))
+    (play 0 nil) (play 2 '((0 37 -1)))
+    (check "too many reachable blobs" (and (fx= (v21-publish 0 nb 40) 13) (= (ffi-read-ptr (A-SCRIPT) 0) 0)))
+    (play 2 nil)
+    (wr (G-BLK) blk) (wr p pg) (play 4 '((12)))
+    (push 4611686018427387904 0 p 0 0)
+    (v21-attach)
+    (check "the page of a reply is dropped" (and (equal (rd (G-BLK) 4096) blk) (= (kg (W-WINDOW)) 1)))
+    (play 4 '((12)))
+    (push 263 0 p 0 0)
+    (v21-attach)
+    (check "the page of a request is taken" (and (equal (rd (G-BLK) 4096) pg) (= (kg (W-WINDOW)) 2)))))
+
+;; A grant belongs to one request: a request that never looks one up is checked without any.
+(def- t-grants () -> i64 (!io !ffi)
+  (progn
+    (calm)
+    (play 5 '((2 20 3)))
+    (handle-request 0 0 0 5 33)
+    (check "a grant lookup keeps the caller's row" (and (> (ffi-read-ptr (G-GRANT) 0) 0) (equal (rd (ffi-read-ptr (G-GRANT) 0) 8) (cat (le 2 4) (le 3 4)))))
+    (check "the fold starts from the grant's sinks" (equal (rd (+ (G-RPC) 464) 24) (cat (le 0 16) (le 31 8))))
+    (play 5 '((4 20 880 21 3 22 1) (6)))
+    (handle-request 0 0 0 5 33)
+    (check "the next request has no grant" (and (= (ffi-read-ptr (G-GRANT) 0) 0) (= (ffi-read-ptr (G-RPC) 184) 0)))))
+
+(def- t-script () -> i64 (!io !ffi)
+  (progn
+    (init-service 1) (ffi-memset (A-SCRIPT) 0 32768) (ffi-write-ptr (G-V21) 1320 99)
+    (t-limits-v1) (t-limits-v21) (t-limits-rpc) (t-edges) (t-grants)))
+
+;; Modes: direct | boot-v1 IN OUT | reboot-v1 IN OUT | boot-v21 IN OUT | script; "-" stands for a blank store or no output.
+(def main () -> i64 (!io !ffi !fs)
+  (let* ((av (sys-argv)) (mode (if (null (cdr av)) "direct" (nth 1 av))))
+    (if (map-memory) 0 (progn (print "[SKIP] fixed guest addresses unavailable") (c-exit 77) 0))
+    (cond
+      ((equal mode "boot-v1") (boot 0 (nth 2 av) 450))
+      ((equal mode "reboot-v1") (boot 0 (nth 2 av) 0))
+      ((equal mode "boot-v21") (boot 1 (nth 2 av) 20))
+      ((equal mode "script") (t-script) (finish "SCRIPT"))
+      (t (init-service 0) (t-digests) (t-blocks) (t-halt) (t-v21) (t-v1) (finish "DIRECT")))))

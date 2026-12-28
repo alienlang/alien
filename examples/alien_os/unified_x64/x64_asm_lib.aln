@@ -5,7 +5,7 @@
 (module x64_asm_lib
   (export RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15
           u16le u32le u64le bs zero-bytes align8
-          lbl rel32 sym-rel sym-rel-bs x-lea-rip-bs x-mov-imm32 asm-link
+          lbl rel32 sym-rel sym-rel-bs x-lea-rip-bs x-mov-imm32 asm-link enc-rela
           fn-syms-from-lbls loc-fn-syms-from-lbls build-ext-syms build-ext-or-def-syms pair-names
           tag-syms ext-pairs ro-cstrs bss-def-map x-concat
           x-cmp-je-tbl x-lea-st64-run x-copy-qwords x-idx-lea-chain
@@ -421,7 +421,7 @@
                         (cons (cat pfx (zero-bytes w)) acc) (cons r relas))))))))
 
   ;; Encode one ELF64 RELA entry (24 B).
-  (def- enc-rela ((off i64) (sym i64) (rtype i64) (add i64)) -> str
+  (def enc-rela ((off i64) (sym i64) (rtype i64) (add i64)) -> str
     (bytes-concat (list (u64le off) (u64le (fxor (fxshl sym 32) rtype)) (u64le add))))
 
   ;; Serialize RELA tuples #(off sym-idx rtype addend).

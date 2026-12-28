@@ -394,7 +394,7 @@ dedicated IST stack using either `-> never`, `:gs none` or `:db-ist` (Section 4.
 
 - **Secondary results:** `(let-mv ((r0 i64) (r1 i64) [(r2 i64) [(r3 i64) [(r4 i64)]]]) (x64-syscall-mv nr a0 ... a5)
   body...)` returns up to 5 words in `(RAX, RDX, R8, R9, R10)`, matching `cap_sys_recv` (`msg`, `out_rdx`, `out_page`,
-  `out_src_gen`, `out_rtok`) in `user_cap_files.c`. `(a64-svc-mv nr a0 ... a3)` returns up to 5 words in
+  `out_src_gen`, `out_rtok`) in `x64_uapp_rt.o`. `(a64-svc-mv nr a0 ... a3)` returns up to 5 words in
   `(X0, X1, X2, X3, X4)`, matching `el1-entry :ret svc`.
 - **Software interrupt:** `(x64-int-syscall vec nr a0)` emits `INT vec` for a constant `vec` in `32..255`, with `nr`
   in `RAX`. The desktop guest uses vector `0x80`.
@@ -1068,16 +1068,13 @@ Assembly, 12 files and `1,480` lines, which is all of it:
 - `unified_a64/entry_a64.S` (397): S3-8a, S3-8b, S3-8c.
 - `unified_a64/user_a64_start.S` (7): S3-8c.
 
-C, 2 files and `109` lines, plus the code they include:
+C, 1 file and `73` lines, plus the code it includes:
 
 - `unified_x64/kcapstone.c` (73): S3-8a, with S3-7 atomics.
-- `unified_x64/capstone_fs/user_cap_files.c` (36): S3-8a, and S3-8b for secondary system-call results.
-- Included files, 10 and `2,294` lines, which the command above does not count:
+- Included files, 5 and `1,628` lines, which the command above does not count:
   - `unified_x64/kcapstone_afs.inc` (579).
   - `unified_x64/capstone_ktest/`: `kcapstone_fs_tests.inc` (395), `kcapstone_w1_tests.inc` (287),
     `kcapstone_w2_tests.inc` (18), and `kcapstone_w3_tests.inc` (349).
-  - `unified_x64/capstone_fs/`: `user_cap_files_store.inc` (175), `user_cap_files_mount.inc` (72),
-    `user_cap_files_pub.inc` (119), `user_cap_files_v21.inc` (196), and `user_cap_files_rpc.inc` (104).
 
 Two conversions change a frame layout that `.aln` code also reads. The desktop dispatcher moves from its 160-byte
 frame to `TrapFrame`, and the boot guest's saved user registers move to `TrapFrame` order. Those readers change in the

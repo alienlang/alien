@@ -1571,6 +1571,76 @@
          "static const struct cap_fs_sealed_row CAP_FS_SEALED[] = {\n" (render-fs-sealed-rows sealed "") "};\n"
          "#define CAP_FS_SEALED_LEN " (str (len sealed)) "u\n\n")))
 
+;; ---- Binary filesystem policy (--emit-fs-policy) ----
+
+;; Little-endian integer of `n` bytes.
+(def- le-bytes ((v i64) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (le-bytes (fxshr v 8) (fx- n 1) (cat acc (bytes-byte (fxand v 255))))))
+
+;; One `struct cap_fs_space_row` (40 B) per signed SpacePolicy.
+(def- fs-space-rows-bin ((sps (list aprof/SpacePolicy)) (acc str)) -> str
+  (if (null sps) acc
+    (let ((p (car sps)))
+      (fs-space-rows-bin (cdr sps)
+        (cat acc (le-bytes (aprof/spacepolicy-space-id p) 4 "") (le-bytes (aprof/spacepolicy-owner-dom p) 4 "")
+             (le-bytes (aprof/spacepolicy-min-cls p) 8 "") (le-bytes (aprof/spacepolicy-max-bytes p) 8 "")
+             (le-bytes (aprof/spacepolicy-max-snap-bytes p) 8 "") (le-bytes (aprof/spacepolicy-max-objs p) 4 "")
+             (le-bytes (aprof/spacepolicy-max-ckpt-bytes p) 4 ""))))))
+
+;; One `struct cap_fs_grant_row` (16 B) per signed grant.
+(def- fs-grant-rows-bin ((gs (list aprof/AppGrantSpec)) (acc str)) -> str
+  (if (null gs) acc
+    (let ((g (car gs)))
+      (fs-grant-rows-bin (cdr gs)
+        (cat acc (le-bytes (aprof/appgrantspec-dom-id g) 4 "") (le-bytes (aprof/appgrantspec-space-id g) 4 "")
+             (le-bytes (aprof/appgrantspec-cap-kind g) 1 "") (le-bytes (aprof/appgrantspec-op-mask g) 1 "")
+             (le-bytes (aprof/appgrantspec-type-mask g) 2 "") (le-bytes (aprof/appgrantspec-sink-mask g) 1 "")
+             (le-bytes (aprof/appgrantspec-meta-mask g) 1 "") (le-bytes (aprof/appgrantspec-max-cls g) 1 "")
+             (le-bytes (aprof/appgrantspec-flags g) 1 ""))))))
+
+;; `struct cap_fs_sealed_row` (72 B) per boot-sealed object, whose label word is an offset into the returned
+;; NUL-terminated labels: (rows . labels). An empty CID marks a payload that the certificate codec rejects.
+(def- fs-sealed-rows-bin ((xs (list aprof/BootSealedSpec)) (rows str) (labels str)) -> (pair str str)
+  (if (null xs) (cons rows labels)
+    (let* ((b (car xs))
+           (label (aprof/bootsealedspec-label b))
+           (cid (acert/os-cert-blob-cid-raw (aprof/bootsealedspec-payload b) 4096)))
+      (fs-sealed-rows-bin (cdr xs)
+        (cat rows (le-bytes (aprof/bootsealedspec-space-id b) 4 "") (le-bytes (aprof/bootsealedspec-type-bit b) 4 "")
+             (le-bytes (aprof/bootsealedspec-conf-cls b) 8 "") (le-bytes (len (aprof/bootsealedspec-payload b)) 8 "")
+             (le-bytes (len label) 8 "") (le-bytes (len labels) 8 "") (if (res/err-p cid) "" (res/ok-val cid)))
+        (cat labels label (bytes-byte 0))))))
+
+;; `x` after its length as a little-endian u32.
+(def- len-prefixed ((x str)) -> str (cat (le-bytes (len x) 4 "") x))
+
+;; Filesystem policy of the Files service as x64_ustore_emit.aln reads it: "AOSFPOL1", then length-prefixed AOSP1 bytes,
+;; AOSBS1 bytes, Space rows, grant rows, sealed rows, labels, AOSP1 digest and AOSBS1 digest.
+(def- render-fs-policy-bin ((d CapDigests)) -> str
+  (let ((sealed (fs-sealed-rows-bin (cap-aosbs1-specs) "" "")))
+    (cat "AOSFPOL1" (len-prefixed (canonical-aosp1)) (len-prefixed (canonical-aosbs1))
+         (len-prefixed (fs-space-rows-bin (cap-aosp1-spaces) "")) (len-prefixed (fs-grant-rows-bin (cap-aosp1-grants) ""))
+         (len-prefixed (car sealed)) (len-prefixed (cdr sealed))
+         (len-prefixed (capdigests-aosp1 d)) (len-prefixed (capdigests-aosbs1 d)))))
+
+;; Handle --emit-fs-policy OUT.bin.
+(def- cmd-emit-fs-policy ((out-path str)) -> i64 (!io !fs)
+  (let ((r-pol (validate-all-policies)))
+    (if (res/err-p r-pol)
+      (progn (print-err (cat "[FAIL] " (res/err-err r-pol))) 1)
+      (progn (write-file out-path (render-fs-policy-bin (res/ok-val r-pol)))
+             (print (cat "[PASS] emitted " out-path))
+             0))))
+
+;; Handle --emit-fs-image OUT.img: an 8 MiB disk image that holds only the seeded Region 3.
+(def- cmd-emit-fs-image ((out-path str)) -> i64 (!io !fs)
+  (let ((r (build-region3-fs nil 0 nil)))
+    (if (res/err-p r)
+      (progn (print-err (cat "[FAIL] " (res/err-err r))) 1)
+      (progn (write-file out-path (cat (repeat-byte 0 (cap-fs-off)) (res/ok-val r)))
+             (print (cat "[PASS] emitted " out-path))
+             0))))
+
 ;; Render capstone_policy_tables.h with pinned keys, digests, peer MAC, and AOSI1 descriptor table.
 (def- render-policy-header ((d CapDigests) (anc CapAnchors)) -> str
   (let* ((rel (capanchors-rel anc))
@@ -2163,7 +2233,8 @@
                  (progn (print-err (cat "[FAIL] --verify-disk: " (res/err-err r-v))) 1)
                  (progn (print (cat "[PASS] verified " disk-path " (" (res/ok-val r-v) ")")) 0))))))))))
 
-;; CLI entrypoint supporting --self-test, --emit-policy-header, --pack-disk, --verify-disk, and --verify-fs-region.
+;; CLI entrypoint supporting --self-test, --emit-policy-header, --emit-fs-policy, --emit-fs-image, --pack-disk,
+;; --verify-disk, and --verify-fs-region.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((args (cdr (sys-argv)))
          (arch (flag-val args "--arch" "x86_64")))
@@ -2175,6 +2246,10 @@
            (progn (print-err (cat "[FAIL] os_capstone_pack self-test: " (res/err-err r))) 1))))
       ((not (null (member "--emit-policy-header" args)))
        (cmd-emit-header (flag-val args "--emit-policy-header" "") arch))
+      ((not (null (member "--emit-fs-policy" args)))
+       (cmd-emit-fs-policy (flag-val args "--emit-fs-policy" "")))
+      ((not (null (member "--emit-fs-image" args)))
+       (cmd-emit-fs-image (flag-val args "--emit-fs-image" "")))
       ((not (null (member "--pack-disk" args)))
        (cmd-pack-disk args))
       ((not (null (member "--verify-disk" args)))
@@ -2184,5 +2259,5 @@
                       (flag-val args "--aosk-key" "")))
       (t
        (progn
-         (print-err "Usage: os_capstone_pack.aln [--self-test | --emit-policy-header OUT.h [--arch A] | --pack-disk OUT.img [--arch A] ... | --verify-disk DISK.img [--arch A] | --verify-fs-region DISK.img [--aosk-key HEX32]]")
+         (print-err "Usage: os_capstone_pack.aln [--self-test | --emit-policy-header OUT.h [--arch A] | --emit-fs-policy OUT.bin | --emit-fs-image OUT.img | --pack-disk OUT.img [--arch A] ... | --verify-disk DISK.img [--arch A] | --verify-fs-region DISK.img [--aosk-key HEX32]]")
          1)))))

@@ -1,0 +1,43 @@
+;;; examples/alien_os/unified_x64/capstone_fs/test_ufiles_tools.aln -- Emitter side of test_capstone_ufiles.aln, run with
+;;; `--lib-dir examples/alien_os/unified_x64` so that it sees the ABI tables and object emitters (or with a directory of
+;;; changed copies). Commands: `syms OUT.o` emits test_svc_addr, `defsyms` prints the linker options of the g_* names,
+;;; `drift HEADER.h` prints the first layout difference of a leaf header, `ubind OUT.o` emits x64_ubind.o.
+
+(import str :as s)
+(import kabi_files :as kf)
+(import kabi_spec :as abi)
+(import x64_asm_lib :as a)
+(import x64_ubind_emit :as ub)
+
+;; Service objects in the order of test_ufiles_driver.aln.
+(def- svc-names () -> (list str)
+  '("g_ufs" "g_v21" "S" "B" "G_CKPT" "G_FRAME" "G_PAD" "g_commit_pl" "g_grant" "g_rpc" "g_blk_buf" "g_ufiles_pol" "g_fspol_cfg"
+    "g_op" "g_rep" "g_req" "g_pub" "g_v21_seed"))
+
+;; test_svc_addr(i): address of service object i, or 0.
+(def- emit-syms ((out str)) -> bool !fs
+  (let* ((n (length (svc-names)))
+         (lk (a/asm-link (a/x-concat (list (a/x-idx-lea-chain (a/RDI) "s" 0 (fx- n 1) 2 (list (a/x-ret)))
+                                           (list (a/lbl (cat "s" (str n))) (a/x-zero (a/RAX)) (a/x-ret)))))))
+    (a/write-elf-secs out (list (vec ".text" 1 6 16 (at lk 0) (at lk 1)))
+      (append (list (vec "" 0 0 0 0 0) (vec "test_svc_addr" 1 2 1 0 (len (str (at lk 0)))))
+              (a/build-ext-syms (a/tag-syms (svc-names) t) nil))
+      1)))
+
+;; Storage leaves that the effect runners import, with their signatures from the leaf sources.
+(def- leaf-sigs () -> (list (pair str str)) !fs-ro
+  (let ((ns '("cap_crc32c" "afs_frame_seal" "afs_frame_check" "afs_blob_check" "afs_pad_split" "afs_pad_plan" "afs_wrap_need"
+              "afs_idx_lower" "afs_label_ok" "afs_name_ok")))
+    (append (ub/leaf-src-sigs (read-file "examples/alien_os/unified_x64/capstone_leaves.aln") ns)
+            (ub/leaf-src-sigs (read-file "examples/alien_os/unified_x64/capstone_fs/capstone_fs_leaves.aln") ns))))
+
+(def xa-cli-main () -> i64 (!fs-ro !fs !io)
+  (let* ((av (cdr (sys-argv))) (cmd (if (null av) "" (car av))) (arg (if (fx< (length av) 2) "" (nth 1 av))))
+    (cond
+      ((equal cmd "syms") (emit-syms arg) 0)
+      ((equal cmd "defsyms") (print (string-join (kf/regs-defsyms) "\n")) 0)
+      ((equal cmd "drift")
+       (let ((r (abi/leaf-layout-drift (abi/leaf-layout-index) (s/split-lines (read-file arg)))))
+         (print (cat "matched=" (str (at r 0)) " drift=" (str (at r 2)))) 0))
+      ((equal cmd "ubind") (ub/emit-ubind-obj arg (leaf-sigs)) 0)
+      (t (print-err "usage: test_ufiles_tools.aln syms OUT.o | defsyms | drift HEADER.h | ubind OUT.o") 2))))

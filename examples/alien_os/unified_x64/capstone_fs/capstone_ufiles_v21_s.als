@@ -1,5 +1,5 @@
 ;;; AlienOS Capstone Ring-3 AlienFS: freestanding MIR-verified Typed Alien-S leaves
-;;; for V2.1 TPM / AOSKBLK1 encrypted Region-3 CoW backend (user_cap_files_v21.inc).
+;;; for V2.1 TPM / AOSKBLK1 encrypted Region-3 CoW backend (run by capstone_ufiles_exec_s.als).
 ;;; Zero GC, zero SIMD/x87, zero external symbols.
 
 ;; Copy all bytes of src into dst[doff..doff+len(src)).

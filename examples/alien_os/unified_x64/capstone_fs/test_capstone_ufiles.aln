@@ -1,0 +1,391 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/unified_x64/capstone_fs/test_capstone_ufiles.aln -- Tests the ring-3 AlienFS service behind
+;;; cap_files.elf: the effect runners (capstone_ufiles_exec_s.als) with the real storage FSMs, verified leaves, entry
+;;; points and policy helpers. Usage: build/alien-run --lib-dir lib <this file> [WORKDIR of build_unified.aln --files-only]
+;;;   1. cap_files.elf builds with no C compiler and passes its link audit.
+;;;   2. The runners verify on x86-64 and AArch64, import nothing outside their allowlist and use no SIMD.
+;;;   3. Every struct-layout offset equals its kabi_*.aln row, swapped fields are reported, and a changed import
+;;;      signature fails the link.
+;;;   4. test_ufiles_driver.aln, a hosted Alien program, links the service objects with a kernel model and checks every
+;;;      entry point, a V2.1 and a V1 store, whole service runs, and each limit of each FSM action.
+;;;   5. The Alien reference implementation of AlienFS mounts the store that the V1 service leaves behind.
+;;;   6. Mutants of the runners and of the entry points must each fail a check.
+;;; The run digests below come from the C service that this one replaced (353b9cb5), driven by the same driver: every
+;;; system call, message and page, the scalar state, the heap and the block store are the same.
+
+(import sh :as sh)
+(import str :as s)
+
+(def- u64-dir () -> str "examples/alien_os/unified_x64")
+(def- src-dir () -> str "examples/alien_os/unified_x64/capstone_fs")
+(def- exec-src () -> str (cat (src-dir) "/capstone_ufiles_exec_s.als"))
+
+;; Trace and state digests of the replaced C service: a V1 store with 450 writes, a reboot of that store, a V2.1 store.
+(def- c-digest-v1 () -> str "UFILES-BOOT-V1: checks=912 failed=0 effects=48945 state=f7c9ff3f667b4eac181bc135641a2376")
+(def- c-digest-v1-again () -> str "UFILES-BOOT-V1: checks=2 failed=0 effects=470 state=590126a13c53567b9e1ed3e068e41c0b")
+(def- c-digest-v21 () -> str "UFILES-BOOT-V21: checks=52 failed=0 effects=954 state=72890cf51f7553ca55381ab3a16f08f0")
+
+;; Print one check result and return it.
+(def- check ((name str) (ok bool) (why str)) -> bool !io
+  (progn (if ok (print (cat "[PASS] " name)) (print-err (cat "[FAIL] " name ": " why))) ok))
+
+;; Run a bounded command; returns #(rc stdout stderr).
+(def- run ((argv (list str))) -> (vec any) (!fs-ro !exec) (sh/exec-timeout 300 nil argv ""))
+(def- rc0 ((r (vec any))) -> bool (fx= (at r 0) 0))
+(def- out ((r (vec any))) -> str (str (at r 1)))
+
+;; Tail of a command's diagnostics.
+(def- why ((r (vec any))) -> str
+  (let ((o (cat "rc=" (str (at r 0)) " " (s/trim (cat (str (at r 1)) (str (at r 2)))))))
+    (if (fx> (len o) 900) (sub o (fx- (len o) 900) (len o)) o)))
+
+;; Run test_ufiles_tools.aln with the emitters of `dir`.
+(def- tools ((dir str) (args (list str))) -> (vec any) (!fs-ro !exec)
+  (run (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" dir (cat (src-dir) "/test_ufiles_tools.aln")) args)))
+
+;; ---- Object inspection ----
+
+;; Little-endian integer of `n` bytes at `o`.
+(def- rd ((b str) (o i64) (n i64)) -> i64
+  (if (fx<= n 0) 0 (fx+ (byte b o) (fxshl (rd b (fx+ o 1) (fx- n 1)) 8))))
+
+;; NUL-terminated string at `o`.
+(def- cstr ((b str) (o i64)) -> str (sub b o (string-find b (bytes-byte 0) o)))
+
+;; Named undefined symbols between symbol-table offsets `o` and `e`, with names at `st`.
+(def- und-loop ((b str) (o i64) (e i64) (st i64) (acc (list str))) -> (list str)
+  (if (fx>= o e) (reverse acc)
+    (und-loop b (fx+ o 24) e st
+      (if (and (fx> (rd b o 4) 0) (fx= (rd b (fx+ o 6) 2) 0)) (cons (cstr b (fx+ st (rd b o 4))) acc) acc))))
+
+;; Undefined symbols of a relocatable ELF64 object.
+(def- undefs ((b str) (i i64)) -> (list str)
+  (let ((sh (fx+ (rd b 40 8) (fx* i 64))))
+    (cond ((fx>= i (rd b 60 2)) (error "object without a symbol table"))
+          ((fx= (rd b (fx+ sh 4) 4) 2)
+           (let ((o (rd b (fx+ sh 24) 8)) (str-sh (fx+ (rd b 40 8) (fx* (rd b (fx+ sh 40) 4) 64))))
+             (und-loop b o (fx+ o (rd b (fx+ sh 32) 8)) (rd b (fx+ str-sh 24) 8) nil)))
+          (t (undefs b (fx+ i 1))))))
+
+;; ABI words of a parameter list: a slice is an address and a length.
+(def- abi-words ((ps any) (n i64)) -> i64
+  (if (null ps) n (abi-words (cdr ps) (fx+ n (if (pairp (nth 1 (car ps))) 2 1)))))
+
+;; `NAME:WORDS:gpr:0` for each `(extern-leaf NAME PARAMS -> i64)` among the forms of the runner source.
+(def- extern-specs ((forms (list any)) (acc (list str))) -> (list str)
+  (cond ((null forms) (reverse acc))
+        ((and (pairp (car forms)) (eq (car (car forms)) 'extern-leaf))
+         (let ((f (car forms))) (extern-specs (cdr forms) (cons (cat (str (nth 1 f)) ":" (str (abi-words (nth 2 f) 0)) ":gpr:0") acc))))
+        (t (extern-specs (cdr forms) acc))))
+
+;; Names in front of the first colon of each spec.
+(def- spec-names ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (spec-names (cdr xs) (cons (sub (car xs) 0 (string-find (car xs) ":" 0)) acc))))
+
+;; First name of `xs` that is neither an import of `ok` nor a signature companion, or "".
+(def- stranger ((xs (list str)) (ok (list str))) -> str
+  (cond ((null xs) "")
+        ((or (member (car xs) ok) (s/starts-with (car xs) "xa_leafsig_")) (stranger (cdr xs) ok))
+        (t (car xs))))
+
+;; ---- 1..3. Build, verification and layouts ----
+
+;; Compile the runners at `src` for one target.
+(def- build-exec ((src str) (target str) (obj str) (extra (list str))) -> (vec any) (!fs-ro !exec)
+  (run (append (list "build/alien" "--target" target "--alien-s" "-Os" "--file" src "--out-obj" obj "--emit-leaf-sigs") extra)))
+
+;; Build cap_files.elf with `cc` and `gcc` replaced by a program that leaves a mark, so a C compiler cannot take part.
+(def- check-build ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((bin (cat work "/nocc")) (mark (cat work "/cc-was-called")) (shim (cat "#!/bin/sh\necho \"$@\" >> " mark "\nexit 1\n")))
+    (sh/mkdir-p bin)
+    (write-file (cat bin "/cc") shim) (write-file (cat bin "/gcc") shim)
+    (run (list "chmod" "755" (cat bin "/cc") (cat bin "/gcc")))
+    (let ((r (sh/exec-timeout 600 (list (cons "PATH" (cat bin ":" (or (sh/getenv "PATH") ""))))
+               (list "build/alien-run" "--lib-dir" "lib" (cat (u64-dir) "/build_unified.aln") "--files-only" work) "")))
+      (and (check "cap_files.elf: link audit" (and (rc0 r) (s/contains (out r) "CAPSTONE-FS-LINK PASS")) (why r))
+           (check "cap_files.elf: no C compiler call" (not (sh/file-p mark)) "cc ran")))))
+
+;; Both targets verify, the x86-64 object imports only declared leaves, and it holds no SIMD or x87 instruction.
+(def- check-verify ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((specs (extern-specs (parse-lisp (read-file (exec-src))) nil)) (names (spec-names specs nil)) (allow (string-join specs ","))
+         (v (list "--verify-ir" "--allow-extern-leaf" allow))
+         (rx (build-exec (exec-src) "x86-64-none" (cat work "/exec.o")
+                         (append v (list "--emit-header" (cat work "/exec.h") "--emit-mir" (cat work "/exec.mir")))))
+         (ra (build-exec (exec-src) "aarch64-none" (cat work "/exec.a64.o") (append v (list "--emit-mir" (cat work "/exec.a64.mir")))))
+         (sx (run (list "build/alien-ir-verify" "--strict-unpriv" "--target" "x86-64-none" "--allow-extern-leaf" allow "--air-file"
+                        (cat work "/exec.mir") "--obj-file" (cat work "/exec.o"))))
+         (sa (run (list "build/alien-ir-verify" "--strict-unpriv" "--target" "aarch64-none" "--allow-extern-leaf" allow "--air-file"
+                        (cat work "/exec.a64.mir") "--obj-file" (cat work "/exec.a64.o"))))
+         (z (run (list "build/alien-run" "--lib-dir" "lib" (cat (u64-dir) "/build_unified.aln") "--check-zero-simd" (cat work "/exec.o") "-" "ufiles.exec.s"))))
+    (and (check "runners: --verify-ir on x86-64 and AArch64" (and (rc0 rx) (rc0 ra)) (cat (why rx) (why ra)))
+         (check "runners: --strict-unpriv on both dumps" (and (rc0 sx) (rc0 sa)) (cat (why sx) (why sa)))
+         (let ((x (stranger (undefs (read-file (cat work "/exec.o")) 0) names)))
+           (check (cat "runners: no import outside the " (str (length names)) " declared leaves") (equal x "") x))
+         (check "runners: zero SIMD and x87 instructions" (and (rc0 z) (s/contains (out z) "simd_fp_insns=0")) (why z))
+         (check "runners: no import without --allow-extern-leaf"
+           (not (rc0 (build-exec (exec-src) "x86-64-none" (cat work "/x.o") '("--verify-ir")))) "an unlisted import was accepted"))))
+
+;; One swap of two neighbouring fields per struct-layout: (from . to).
+(def- layout-swaps () -> (list (pair str str))
+  '(("(ring_head u64) (ring_tail u64)" . "(ring_tail u64) (ring_head u64)") ("(pend_head u32) (pend_n u32)" . "(pend_n u32) (pend_head u32)")
+    ("(dig u64) (dig1 u64) (dig2 u64) (dig3 u64)\n  (prev u64)" . "(prev u64) (dig1 u64) (dig2 u64) (dig3 u64)\n  (dig u64)")
+    ("(owner u64) (gen u64)" . "(gen u64) (owner u64)") ("(sp3 UfxSpace)\n  (objs u64)" . "(objs u64)\n  (sp3 UfxSpace)")
+    ("(used u8) (sid u8)" . "(sid u8) (used u8)") ("(kind u8) (rtype u8)" . "(rtype u8) (kind u8)")
+    ("(cid1 u64) (data0 u64)" . "(data0 u64) (cid1 u64)") ("(dom_hwm u64) (dom_fhwm u64)" . "(dom_fhwm u64) (dom_hwm u64)")
+    ("(op_id u64) (rtok u64)" . "(rtok u64) (op_id u64)") ("(cls u64) (fgn u64)" . "(fgn u64) (cls u64)")
+    ("(cap_kind u8) (op_mask u8)" . "(op_mask u8) (cap_kind u8)")))
+
+;; Number of swaps that the layout check reports; -1 at the first one it misses.
+(def- swaps-reported ((work str) (text str) (sw (list (pair str str))) (n i64)) -> i64 (!fs-ro !fs !exec !io)
+  (if (null sw) n
+    (let ((src (cat work "/swap.als")) (hdr (cat work "/swap.h")))
+      (write-file src (s/replace-all text (car (car sw)) (cdr (car sw))))
+      (let* ((r (build-exec src "x86-64-none" (cat work "/swap.o") (list "--emit-header" hdr))) (d (tools (u64-dir) (list "drift" hdr))))
+        (if (and (fx>= (string-find text (car (car sw)) 0) 0) (rc0 r) (rc0 d) (s/contains (out d) " in the leaf, "))
+          (swaps-reported work text (cdr sw) (fx+ n 1))
+          (progn (print-err (cat "layout swap not reported: " (car (car sw)) " " (why r) (why d))) -1))))))
+
+;; Offsets match the ABI tables, and a swapped field in any layout does not.
+(def- check-layouts ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((d (tools (u64-dir) (list "drift" (cat work "/exec.h")))) (n (length (layout-swaps))))
+    (and (check "layouts: every offset and size equals its kabi_*.aln row" (and (rc0 d) (s/ends-with (s/trim (out d)) "drift=")) (why d))
+         (check (cat "layouts: " (str n) "/" (str n) " swapped fields reported")
+                (fx= (swaps-reported work (read-file (exec-src)) (layout-swaps) 0) n) "a swapped field went unnoticed"))))
+
+;; ---- 4. Driver ----
+
+;; Object paths `names` in `dir`.
+(def- objs ((dir str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc) (objs dir (cdr names) (cons (cat dir "/" (car names) ".o") acc))))
+
+;; Everything of cap_files.elf except its entry stub, x64_uapp_rt.o, the runners, the entry points and the storage FSMs.
+(def- base-objs ((work str)) -> (list str)
+  (objs work '("driver" "syms" "x64_ufiles" "x64_ustore" "x64_fspol" "capstone-fs-cabi" "capstone-fs-leaves" "capstone-fspol-leaves"
+               "capstone-uapp-leaves" "capstone-uapp-rt-leaves") nil))
+(def- fsm-objs ((work str)) -> (list str)
+  (objs work '("capstone-ufiles-store-s" "capstone-ufiles-mount-s" "capstone-ufiles-rpc-s" "capstone-ufiles-v21-s") nil))
+
+;; `-Wl,`-prefixed linker options.
+(def- wl ((opts (list str)) (acc (list str))) -> (list str)
+  (if (null opts) (reverse acc) (wl (cdr opts) (cons (cat "-Wl," (car opts)) acc))))
+
+;; Link a driver program from the runners `exec`, the entry points `bind` and the FSM objects `fsms`.
+(def- link ((work str) (cc str) (exe str) (exec str) (bind str) (fsms (list str))) -> (vec any) (!fs-ro !exec)
+  (run (append (list cc "-no-pie" "-o" exe exec bind)
+               (append fsms (append (base-objs work) (append (wl (s/split-lines (s/trim (read-file (cat work "/defsyms")))) nil) (list "-lm")))))))
+
+;; Compile the driver, the scripted FSMs and the address table, and link the real and the scripted program.
+(def- build-driver ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((d (run (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--caps" "ffi,io,fs,fs-ro" "--file"
+                      (cat (src-dir) "/test_ufiles_driver.aln") "--out-obj" (cat work "/driver.o"))))
+        (sc (build-exec (cat (src-dir) "/test_ufiles_script_s.als") "x86-64-none" (cat work "/script.o") nil))
+        (sy (tools (u64-dir) (list "syms" (cat work "/syms.o")))) (ds (tools (u64-dir) (list "defsyms"))))
+    (write-file (cat work "/defsyms") (out ds))
+    (let ((l1 (link work cc (cat work "/real") (cat work "/exec.o") (cat work "/x64_ubind.o") (fsm-objs work)))
+          (l2 (link work cc (cat work "/scripted") (cat work "/exec.o") (cat work "/x64_ubind.o") (list (cat work "/script.o")))))
+      (check "driver: compiled and linked without C source" (and (rc0 d) (rc0 sc) (rc0 sy) (rc0 ds) (rc0 l1) (rc0 l2))
+             (cat (why d) (why sc) (why sy) (why l1) (why l2))))))
+
+;; Last output line of a driver run that must pass.
+(def- driver-ok ((name str) (argv (list str)) (want str)) -> bool (!fs-ro !exec !io)
+  (let* ((r (run argv)) (line (s/trim (out r))))
+    (check (cat name ": " (if (fx> (string-find line " effects=" 0) 0) (sub line 0 (string-find line " effects=" 0)) "no summary"))
+           (and (rc0 r) (s/starts-with line want) (s/contains line " failed=0 ")) (why r))))
+
+;; Every driver mode, and the reference mount of the store that the V1 service wrote.
+(def- check-driver ((work str)) -> bool (!fs-ro !exec !io)
+  (let* ((exe (cat work "/real")) (img (cat work "/region3.img")) (o (cat work "/served.img"))
+         (im (run (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln" "--emit-fs-image" img))))
+    (and (driver-ok "entry points, V2.1 store and V1 store on the real FSMs" (list exe "direct") "UFILES-DIRECT: ")
+         (driver-ok "limits of every FSM action" (list (cat work "/scripted") "script") "UFILES-SCRIPT: ")
+         (check "a seeded Region 3 image" (rc0 im) (why im))
+         (driver-ok "V1 service, same digest as the C service" (list exe "boot-v1" img o) (c-digest-v1))
+         (driver-ok "V1 service rebooted, same digest as the C service" (list exe "reboot-v1" o "-") (c-digest-v1-again))
+         (driver-ok "V2.1 service, same digest as the C service" (list exe "boot-v21" "-" "-") (c-digest-v21))
+         (let ((r (run (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln" "--verify-fs-region" o))))
+           (check "the reference AlienFS mounts the served store" (and (rc0 r) (s/contains (out r) "space=3 obj_id=1 label=logs/")) (why r))))))
+
+;; Runners that declare another signature for an FSM and for an entry point must not link.
+(def- check-signature ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((src (cat work "/sig.als")) (obj (cat work "/sig.o")) (text (read-file (exec-src)))
+         (t1 (s/replace-all text "(ctx (slice u8 mut)) (blk (slice u8 mut))) -> i64)" "(ctx (slice u8 mut)) (blk (slice u8))) -> i64)"))
+         (t2 (s/replace-all t1 "(extern-leaf ipc_recv5 ((r (slice u8 mut)))" "(extern-leaf ipc_recv5 ((r (slice u8)))")))
+    (write-file src t2)
+    (let* ((b (build-exec src "x86-64-none" obj nil)) (l (link work cc (cat work "/sig") obj (cat work "/x64_ubind.o") (fsm-objs work))) (e (str (at l 2))))
+      (check "changed import signatures fail the link"
+        (and (rc0 b) (not (rc0 l)) (s/contains e "xa_leafsig_ufs_pub_step") (s/contains e "xa_leafsig_ipc_recv5")) (cat (why b) (why l))))))
+
+;; ---- 6. Mutants ----
+
+;; Runner mutants: (name from to). Each `from` occurs in the source, and each mutant compiles.
+(def- exec-mutants () -> (list (list str))
+  '(("region upper bound" "(> n (- (len s) off))" "(> n (len s))")
+    ("null buffer" "(or (slice-null? s) (< off 0)" "(or (< off 0)")
+    ("halt latch" "store_halted regs 0 1)" "store_halted regs 0 0)")
+    ("store fence" "(if (!= (call-leaf sys 20 8 0 0) 0)" "(if (!= 0 0)")
+    ("refused fence" "(call-leaf sys 16 9 0 0)" "(call-leaf sys 14 9 0 0)")
+    ("fault exit code" "(return (call-leaf sys 16 24 0 0))" "(return (call-leaf sys 16 0 0 0))")
+    ("fault without a fence" "  (call-leaf ufx_halt regs)\n  (return (call-leaf sys 16 24 0 0))" "  (return (call-leaf sys 16 24 0 0))")
+    ("unknown store action" "(else (call-leaf ufx_halt regs)))\n       (return 1))\n      (else (return -1))" "(else (call-leaf ufx_halt regs)))\n       (return 1))\n      (else (return 1))")
+    ("unknown mount action" "in regs a0 a1 a2)))\n      (else (return -1))" "in regs a0 a1 a2)))\n      (else (return 1))")
+    ("domain tag byte" "(put! buf (+ off 5) 3)" "(put! buf (+ off 5) 2)")
+    ("sequence commit" "(call-leaf cp regs 0 m at0 24)" "(call-leaf cp regs 0 m at0 16)")
+    ("keystore retry bound" "(< tries 256)" "(< tries 257)")
+    ("keystore retry without a yield" "(if (= rc -11) (call-leaf sys 14 0 0 0))" "")
+    ("refused keystore call" "(if (!= rc 0) (return -1))" "")
+    ("Space generation step" "(+ (field-get UfxSpace gen sp 0) 1)" "(+ (field-get UfxSpace gen sp 0) 2)")
+    ("previous root" "(call-leaf cp sp (offsetof UfxSpace prev_root) prev 0 32)" "")
+    ("storage mode of a blob read" "(if (!= (field-get UfxRegs v21_mode regs 0) 0) (return" "(if (= (field-get UfxRegs v21_mode regs 0) 0) (return")
+    ("failed page allocation" "(put-u64! ctx 184 -2)" "(put-u64! ctx 184 0)")
+    ("sent page kept mapped" "(if (!= paged 0) (call-leaf page_drop va))" "")
+    ("received page kept mapped" "  (call-leaf copy_from_addr pg va)\n  (call-leaf page_drop va)" "  (call-leaf copy_from_addr pg va)")
+    ("refused request id" "(call-leaf copy_from_addr oid (+ va 64))" "(call-leaf copy_from_addr oid (+ va 56))")
+    ("full-queue error" "(load-u16 ctx 88) 7 0" "(load-u16 ctx 88) 1 0")
+    ("read cache tag" "cache_blk regs 0 (load-u32 ctx 48)" "cache_blk regs 0 (load-u32 ctx 64)")
+    ("pending count" "pend_n regs 0 (load-u32 ctx 64)" "pend_n regs 0 (load-u32 ctx 56)")
+    ("Region-3 base LBA" "(+ a1 1026)" "(+ a1 1025)")
+    ("verify buffer" "((= a1 1) (return (call-leaf page_take blk_rb va)))" "((= a1 1) (return (call-leaf page_take cache va)))")
+    ("unknown Space of a root" "(if (and (= from_sp 1) (u>= sid 4)) (return -1))" "(if (and (= from_sp 1) (u>= sid 5)) (return -1))")
+    ("replay parent root" "core (+ sp (offsetof UfxSpace prev_root)) 32)" "core (+ sp (offsetof UfxSpace root)) 32)")
+    ("snapshot index" "(if (u>= a1 4) (return -1))" "(if (u>= a1 5) (return -1))")
+    ("encrypted store seen by the V1 scan" "(field-put! UfxRegs v1_saw_aosk regs 0 1)" "(field-put! UfxRegs v1_saw_aosk regs 0 0)")
+    ("pubop blob length" "(put-u64! ctx 144 (field-get UfxPubop blob_len op 0))" "(put-u64! ctx 144 (field-get UfxPubop meta_len op 0))")
+    ("null pubop" "(if (slice-null? op) (return -1))" "(if (slice-null? op) (return 1))")
+    ("commit payload source" "(- (field-get UfxPubop meta_pl op 0) (call-leaf slice_addr commit))" "0")
+    ("missing blob" "(if (or (= cid 0) (and (!= n 0) (= blob 0))) (return 0))" "(if (= cid 0) (return 0))")
+    ("blob CID source" "(return (call-leaf copy_in frame 28 rpc (- cid own) 32))" "(return (call-leaf copy_in frame 28 rpc 488 32))")
+    ("live CID index" "(if (u>= i 512) (return -1))" "(if (u>= i 513) (return -1))")
+    ("live CID source" "(> off (- 156936 32))" "(> off (- 156936 31))")
+    ("ring cursors" "(call-leaf cp regs (offsetof UfxRegs ring_head) ctx 56 16)" "(call-leaf cp regs (offsetof UfxRegs ring_head) ctx 56 8)")
+    ("next mirror slots" "(bit-or (load-u32 ctx 112) (shl (load-u64 ctx 120) 32))" "(load-u32 ctx 112)")
+    ("store fence of a publication" "ctx 120) 32)))))\n       (if (!= (bit-and a2 2) 0) (call-leaf ufx_halt regs))" "ctx 120) 32)))))")
+    ("pad unit" "(call-leaf afs_pad_plan a0 a1 4096 a2 sizes)" "(call-leaf afs_pad_plan a0 a1 512 a2 sizes)")
+    ("frame length" "(if (u> a1 16416) (return -1))" "(if (u> a1 16417) (return -1))")
+    ("pad frame sequence" "(if (!= a0 0) 0 (load-u64 ctx 168))" "(load-u64 ctx 168)")
+    ("mutation bracket" "((= act 9) (set! r (call-leaf sys 20 a0 0x10e a1)))" "((= act 9) (set! r (call-leaf sys 20 a0 3 a1)))")
+    ("checkpoint quota" "(if (= n 0) (return 13))" "")
+    ("new blob index" "(if (u> k 1) (return -1))" "(if (u> k 2) (return -1))")
+    ("new blob source" "(call-leaf copy_in kb off seed (- src (call-leaf slice_addr seed)) n)" "(call-leaf copy_in kb off seed 0 n)")
+    ("AOSKBLB2 CRC threshold" "(if (> n 3963)" "(if (> n 4100)")
+    ("keystore length of a publication" "       (if (u> a1 4096) (return -1))\n       (set! r (if (=" "       (set! r (if (=")
+    ("keystore verdict" "(= (call-leaf ks_call regs a0 a1) 0) 1 0)" "(= (call-leaf ks_call regs a0 a1) 0) 0 1)")
+    ("superblock flush" "(set! r (if (!= (call-leaf blk_flush) 0) 1 0))" "(set! r 1)")
+    ("abort error code" "(put-u64! pub 1424 24)" "(put-u64! pub 1424 0)")
+    ("transaction abort" "(if (!= a0 0) (call-leaf ks_call regs 11 16))" "")
+    ("abort without a fence" "(call-leaf ks_call regs 11 16))\n       (call-leaf ufx_halt regs)" "(call-leaf ks_call regs 11 16))")
+    ("seed bytes outside a mount" "((= mode 3) (return (call-leaf digest_at aux a1 a2 out 1)))" "((> a0 1) (return (call-leaf digest_at aux a1 a2 out 1)))")
+    ("keystore length of a mount" "       (if (u> a1 4096) (return -1))\n       (if (= a0 5)" "       (if (= a0 5)")
+    ("reconcile program unit" "prog_unit regs 0 512" "prog_unit regs 0 4096")
+    ("unknown Space of an advance" "    (if (u>= sid 4) (return -1))\n    (slice-sub sp heap" "    (if (u>= sid 5) (return -1))\n    (slice-sub sp heap")
+    ("three seed blobs" "(if (u> n_new 2) (return -1))" "(if (u> n_new 3) (return -1))")
+    ("seed blob range" "(= (call-leaf fits seed off n) 0)) (return -1))" "(= 1 0)) (return -1))")
+    ("sequences of a seed publication" "(call-leaf cp ops 16 regs 0 24)\n    (return 1)" "(return 1)")
+    ("reply page taken as a request" "(= (bit-and msg 0x4000000000000000) 0)" "(= 0 0)")
+    ("frame buffer range" "(> a2 (- 16416 4096))" "(> a2 (- 20000 4096))")
+    ("checkpoint length" "(if (u> a0 32768) (return -1))" "(if (u> a0 32769) (return -1))")
+    ("policy verdict" "(if (!= (call-leaf verify_policy_view) 0) (set! r" "(if (= (call-leaf verify_policy_view) 0) (set! r")
+    ("request page kept mapped" "(if (!= pva 0) (call-leaf page_take req_pg pva))" "(if (!= pva 0) (call-leaf copy_from_addr req_pg pva))")
+    ("fence state of a request" "(put-u64! ctx 48 (field-get UfxRegs store_halted regs 0))" "")
+    ("ticket caller check" "(!= (field-get UfxProv caller_id pv 0) (field-get UfxReq src ctx 368))" "(= 1 0)")
+    ("ticket generation check" "(!= (field-get UfxProv caller_gen pv 0) (load-u64 ctx 32))" "(= 1 0)")
+    ("grant sinks" "(field-get UfxGrant sink_mask row 0)" "(field-get UfxGrant meta_mask row 0)")
+    ("grant valid bit" "(shl 1 63)" "(shl 1 62)")
+    ("fault exit in V1 mode" "(and (!= a2 0) (!= (field-get UfxRegs v21_mode regs 0) 0))" "(!= a2 0)")
+    ("fault exit in V2.1 mode" "v21_mode regs 0) 0)) (call-leaf sys 16 24 0 0)" "v21_mode regs 0) 0)) (call-leaf sys 14 24 0 0)")
+    ("reply length" "(if (> n (len rep_pg)) (return -1))" "(if (> n 5000) (return -1))")
+    ("client blob limit" "(u> a2 4008)" "(u> a2 4096)")
+    ("object slot" "(or (u>= a1 200)" "(or (u>= a1 201)")
+    ("object metadata length" "(if (> mlen 360) (return -1))" "(if (> mlen 65535) (return -1))")
+    ("commit payload length" "(if (> ml 256) (return -1))" "(if (> ml 4096) (return -1))")
+    ("publication reply length" "(if (> rlen (len rep_pg)) (return -1))" "(if (> rlen 5000) (return -1))")
+    ("pubop kind" "(if (!= a2 0) (field-put! UfxPubop kind op 0 1))" "")
+    ("snapshot record type" "(field-put! UfxPubop rtype op 0 6)" "(field-put! UfxPubop rtype op 0 2)")
+    ("root advance" "(call-leaf space_advance 3 regs sp3)" "")
+    ("deleted object" "((= kind 1) (set! del a1))" "((= kind 1) (set! del 0))")
+    ("label offset" "(if (= a0 0) 20 12)" "12")
+    ("object metadata range" "(if (= (call-leaf fits core off 88) 0) (return -1))" "(if (= (call-leaf fits core off 1) 0) (return -1))")
+    ("reply range of a read" "(= (call-leaf fits rep_pg a2 cap) 0)" "(= 1 0)")
+    ("uploaded blob length" "(if (u> a0 4008) (return -1))" "(if (u> a0 4009) (return -1))")
+    ("swapped ring fields" "(ring_head u64) (ring_tail u64)" "(ring_tail u64) (ring_head u64)")))
+
+;; Entry-point mutants of x64_ubind_emit.aln: (name from to).
+(def- bind-mutants () -> (list (list str))
+  '(("grant kept for the next request" "(a/x-zero (a/RAX)) (a/x-st64-rip (get m \"g_grant\") 0 (a/RAX))" "(a/x-zero (a/RAX))")
+    ("grant not passed to the mutation check" "(a/x-add-ri (a/RDI) 368) (a/x-ld64-rip (a/RSI) (get m \"g_grant\") 0)" "(a/x-add-ri (a/RDI) 368) (a/x-zero (a/RSI))")
+    ("log read mode" "(a/x-mov-imm (a/RDI) 9)" "(a/x-mov-imm (a/RDI) 10)")
+    ("two-phase write mode" "(a/lbl \"blk_twophase_write_verify\") (a/x-mov-imm (a/RAX) 8)" "(a/lbl \"blk_twophase_write_verify\") (a/x-mov-imm (a/RAX) 5)")
+    ("entry root candidate" "(a/x-setne (a/R8))" "(a/x-sete (a/R8))")
+    ("repair block word" "(get m \"g_mt\") 704)" "(get m \"g_mt\") 712)")
+    ("blob offset word" "(get m \"g_pub\") 200)" "(get m \"g_pub\") 192)")
+    ("next mirror slot word" "(get m \"g_pub\") 304)" "(get m \"g_pub\") 296)")
+    ("keystore capability" "(get m \"g_v21\") 1320)" "(get m \"g_v21\") 1328)")
+    ("previous root slot" "(get m \"g_st\") 17888)" "(get m \"g_st\") 17920)")
+    ("Space table length" "(get m \"g_fspol_cfg\") 40)" "(get m \"g_fspol_cfg\") 56)")))
+
+;; A mutant dies when a driver program reports a failed check, or when a trap or an early exit stops it.
+(def- died ((r (vec any))) -> bool (or (s/contains (out r) "[FAIL] ") (fx> (at r 0) 1) (fx< (at r 0) 0)))
+
+;; Run a mutated pair of runners and entry points through the scripted limits and then through the real stories.
+(def- killed ((work str) (cc str) (exec str) (bind str) (acc str)) -> bool (!fs-ro !exec)
+  (let ((l (link work cc (cat acc ".s") exec bind (list (cat work "/script.o")))))
+    (and (rc0 l)
+         (or (died (run (list (cat acc ".s") "script")))
+             (and (rc0 (link work cc (cat acc ".r") exec bind (fsm-objs work)))
+                  (or (died (run (list (cat acc ".r") "direct"))) (died (run (list (cat acc ".r") "boot-v21" "-" "-")))))))))
+
+;; Kill every runner mutant; returns the number killed.
+(def- kill-exec ((work str) (cc str) (text str) (ms (list (list str))) (n i64)) -> i64 (!fs-ro !fs !exec !io)
+  (if (null ms) n
+    (let* ((m (car ms)) (src (cat work "/mut.als")) (obj (cat work "/mut.o")))
+      (write-file src (s/replace-all text (nth 1 m) (nth 2 m)))
+      (let* ((b (build-exec src "x86-64-none" obj nil))
+             (ok (and (fx>= (string-find text (nth 1 m) 0) 0) (rc0 b) (killed work cc obj (cat work "/x64_ubind.o") (cat work "/mut")))))
+        (if ok t (print-err (cat "[FAIL] runner mutant survived: " (nth 0 m) " " (why b))))
+        (kill-exec work cc text (cdr ms) (if ok (fx+ n 1) n))))))
+
+;; Kill every entry-point mutant through a copy of the emitter modules; returns the number killed.
+(def- kill-bind ((work str) (cc str) (text str) (ms (list (list str))) (n i64)) -> i64 (!fs-ro !fs !exec !io)
+  (if (null ms) n
+    (let* ((m (car ms)) (dir (cat work "/emit")) (obj (cat work "/mut_bind.o")))
+      (write-file (cat dir "/x64_ubind_emit.aln") (s/replace-all text (nth 1 m) (nth 2 m)))
+      (let* ((b (tools dir (list "ubind" obj)))
+             (ok (and (fx>= (string-find text (nth 1 m) 0) 0) (rc0 b) (killed work cc (cat work "/exec.o") obj (cat work "/mut")))))
+        (if ok t (print-err (cat "[FAIL] entry-point mutant survived: " (nth 0 m) " " (why b))))
+        (kill-bind work cc text (cdr ms) (if ok (fx+ n 1) n))))))
+
+;; Copy the modules that test_ufiles_tools.aln imports into `dir`.
+(def- copy-mods ((dir str) (names (list str))) -> bool (!fs-ro !fs)
+  (if (null names) t
+    (progn (write-file (cat dir "/" (car names) ".aln") (read-file (cat (u64-dir) "/" (car names) ".aln"))) (copy-mods dir (cdr names)))))
+
+;; Both mutant sets.
+(def- check-mutants ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
+  (progn
+    (sh/mkdir-p (cat work "/emit"))
+    (copy-mods (cat work "/emit") '("x64_asm_lib" "kabi_files" "kabi_kernel" "kabi_pins" "kabi_render" "kabi_spec"))
+    (let ((ne (length (exec-mutants))) (nb (length (bind-mutants)))
+          (ke (kill-exec work cc (read-file (exec-src)) (exec-mutants) 0))
+          (kb (kill-bind work cc (read-file (cat (u64-dir) "/x64_ubind_emit.aln")) (bind-mutants) 0)))
+      (check (cat "mutants killed: runners " (str ke) "/" (str ne) ", entry points " (str kb) "/" (str nb))
+             (and (fx= ke ne) (fx= kb nb)) "a mutant survived"))))
+
+;; Every check in WORKDIR; `built` skips the image build when --files-only already filled it.
+(def- run-all ((work str) (built bool)) -> i64 (!fs-ro !fs !exec !io)
+  (let* ((cc (sh/which "cc")) (host (or (null cc) (and (build-ready work built) (build-driver work cc) (check-driver work) (check-signature work cc) (check-mutants work cc)))))
+    (cond
+      ((not (and (or (not (null cc)) (build-ready work built)) host)) (print "UFILES: FAIL") 1)
+      ((null cc) (print "[SKIP] driver runs and mutants: cc not found, which links the host programs") (print "UFILES: PASSED-WITH-SKIPS") 77)
+      (t (print "UFILES: PASS") 0))))
+
+;; Checks 1 to 3.
+(def- build-ready ((work str) (built bool)) -> bool (!fs-ro !fs !exec !io)
+  (and (or built (check-build work)) (check-verify work) (check-layouts work)))
+
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-ir-verify")))
+       (print-err "[FAIL] build/alien or build/alien-ir-verify not found (build them with make)") 1)
+      ((or (null (sh/which "as")) (null (sh/which "ld"))) (print "[SKIP] files service build: as or ld not found") (print "UFILES: PASSED-WITH-SKIPS") 77)
+      ((pairp args) (run-all (car args) t))
+      (t (sh/with-temp-dir "ufiles" (lambda ((work str)) -> i64 (run-all work nil)))))))
