@@ -2760,8 +2760,54 @@
                        (f10 (chk (and (fx= (cdr r-l) 1) (str-has (car r-l) want) (not (str-has (car r-l) "LispError")))
                               (cat "GZ53a_x64_sym_name_oob (--leaf) fails closed: " (car r-l)) f9)))
                   (chk (and (fx= (cdr r-a) 1) (str-has (car r-a) want) (not (str-has (car r-a) "LispError")))
-                    (cat "GZ53b_x64_sym_name_oob (no --leaf) fails closed: " (car r-a)) f10)))))
-    (cons f11 11)))
+                    (cat "GZ53b_x64_sym_name_oob (no --leaf) fails closed: " (car r-a)) f10))))
+         (r15 (check-a64-bool-slow-rel alien ivf dir f11)))
+    (cons (car r15) (fx+ 11 (cdr r15)))))
+
+;; A real relocatable AArch64 `--out-obj` bool slow path (`GZ54..GZ56`). The guarded fast shim reads all six
+;; arguments, and renaming the compiler's six-argument bool trampoline over its paired slow symbol (as `GZ29`
+;; does on x86-64) makes the count observable, since the parser returns the header count only after marshalling
+;; every argument and the fast shim reads x5. Retargeting either half of the `adrp`/`ldr` relocation pair eight bytes away from `rt_val_t` must then fail closed.
+(def- check-a64-bool-slow-rel ((alien str) (ivf str) (dir str) (f0 (list str))) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+  (let* ((src (cat dir "/gz_bool_a64.aln"))
+         (_w (write-file src
+               (cat "(def g-v6 ((a int) (sp int) (op int) (ol int) (x5 int) (x6 int)) -> int !ffi\n"
+                    "  (if (and (fixnump a) (fixnump x5) (fixnump x6) (fixnump ol) (fx< a 5) (fx< x5 9) (fx< x6 9)\n"
+                    "           (fx>= ol 1) (fx<= ol 32)) (ffi-hkdf-sha256-expand sp 32 0 0 op ol) -5))\n"
+                    "(def m-v6 ((a int) (b int) (c int) (d int) (e int) (f bool)) -> int (+ (+ a b) (+ (+ c d) (+ e (if f 1 0)))))\n"
+                    "(export-c \"g_v6\" g-v6 ((a i64) (sp c-ptr) (op c-ptr) (ol i64) (x5 i64) (x6 i64)) -> int :on-error -99)\n"
+                    "(export-c \"m_v6\" m-v6 ((a i64) (b u64) (c c-ptr) (d i32) (e u32) (f bool)) -> int :on-error -99)\n")))
+         (o0 (cat dir "/gz_bool_a64_raw.o")) (obj (cat dir "/gz_bool_a64.o"))
+         (bld (run (list alien "--target" "aarch64-linux" "-O2" "--lib" "--lib-prefix" "gz_" "--strict-types"
+                         "--strict-c-abi" "--caps" "ffi" "--file" src "--out-obj" o0)))
+         (raw (if (fx= (cdr bld) 0) (read-file o0) ""))
+         (ig (string-find raw (cat "xa_lf_slow_g_v6" (bytes-byte 0)) 0))
+         (im (string-find raw (cat "xa_lf_slow_m_v6" (bytes-byte 0)) 0))
+         (elf (if (and (fx>= ig 0) (fx>= im 0))
+                (let ((b1 (cat (sub raw 0 ig) "xa_lf_slow_z_v6" (sub raw (fx+ ig 15) (len raw)))))
+                  (cat (sub b1 0 im) "xa_lf_slow_g_v6" (sub b1 (fx+ im 15) (len b1))))
+                ""))
+         (shoff (if (fx> (len elf) 64) (bytes-u64-at elf 40) 0))
+         (shnum (if (fx> (len elf) 64) (bytes-u16-at elf 60) 0))
+         (shsi (if (fx> (len elf) 64) (bytes-u16-at elf 62) 0))
+         (shso (if (fx> shnum 0) (bytes-u64-at elf (fx+ (fx+ shoff (fx* shsi 64)) 24)) 0))
+         (se (if (fx> shnum 0) (find-elf-sym-rec elf shoff shnum shso "xa_lf_slow_g_v6") (vec -1 -1 -1 0)))
+         (pat (hex-bytes "10000090100240f9f10080d21f0000f10012919a" 0 nil))
+         (pos (if (fx>= (at se 0) 0) (string-find (sub elf (at se 1) (fx+ (at se 1) (at se 3))) pat 0) -1))
+         (bad (lambda ((tag str) (want-off i64) (acc (list str))) -> (list str)
+                (let ((mut (patch-text-rela-m8 elf shoff shnum 0 want-off)))
+                  (if (fx= (len mut) 0)
+                    (cons (cat tag " rela entry not found") acc)
+                    (run-elf-patch ivf dir tag mut "xa_lf_fast_g_v6" "CT-LEAF FAIL aarch64 xa_lf_fast_g_v6" tag acc))))))
+    (if (or (fx< pos 0) (not (fx= (cdr bld) 0)))
+      (cons (cons (cat "GZ54_a64_bool_o setup failed: " (car bld)) f0) 3)
+      (let* ((_wo (write-file obj elf))
+             (r (run (list ivf "--ct-leaf" obj "--leaf" "xa_lf_fast_g_v6")))
+             (f1 (chk (and (fx= (cdr r) 0) (str-has (car r) "CT-LEAF PASS aarch64 xa_lf_fast_g_v6"))
+                   (cat "GZ54_a64_bool_o relocatable bool slow path verifies exactly six arguments: " (car r)) f0))
+             (f2 (bad "GZ55_a64_bool_adrp_wrong_sym" (fx+ (at se 2) pos) f1))
+             (f3 (bad "GZ56_a64_bool_ldr_wrong_sym" (fx+ (fx+ (at se 2) pos) 4) f2)))
+        (cons f3 3)))))
 
 ;; Run every group inside a private temporary directory: (pair fails count).
 (def- run-all ((repo str) (alien str) (ivf str) (compiler str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)

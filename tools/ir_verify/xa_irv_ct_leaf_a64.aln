@@ -56,11 +56,15 @@
      (xcl-ins 4 18 nil nil nil (fx+ addr (fx* 4 (xcl-asx (xcl-ab w 0 26) 26))) "bl"))
     (t (xcl-bad 4 (cat "unmodeled branch/system word 0x" (xcl-hex w))))))
 
-;; Data processing (immediate): add/sub (stack and bound tracking), logical, move wide, bitfield, extract, adr.
+;; Data processing (immediate): add/sub (stack and bound tracking), logical, move wide, bitfield, extract, adr. Slot 9
+;; keeps the signed `adr`/`adrp` byte offset (page-scaled for `adrp`); slot 12 keeps the add/sub shift flag or `movz` sf.
 (def xcl-a64-dpi ((w i64))
   (let ((rd (fxand w 31)) (rn (xcl-ab w 5 5)) (k (xcl-ab w 23 3)) (s (fx= (xcl-ab w 29 1) 1)))
     (cond
-      ((fx< k 2) (xcl-ins 4 12 (xcl-az rd) nil (vec -2 -1 0 8 0 1) -1 (if (fx= (xcl-ab w 31 1) 1) "adrp" "adr")))
+      ((fx< k 2)
+       (let ((imm (xcl-asx (fxor (fxshl (xcl-ab w 5 19) 2) (xcl-ab w 29 2)) 21)) (pg (fx= (xcl-ab w 31 1) 1)))
+         (vec-set (xcl-ins 4 12 (xcl-az rd) nil (vec -2 -1 0 8 0 1) -1 (if pg "adrp" "adr")) 9
+           (if pg (fxshl imm 12) imm))))
       ((fx= k 2)
        (let* ((sh (fx= (xcl-ab w 22 1) 1))
               (imm (fxshl (xcl-ab w 10 12) (if sh 12 0))) (sub (fx= (xcl-ab w 30 1) 1))
@@ -69,7 +73,7 @@
               (ins (if sf
                      (vec-set (xcl-ins 4 11 ds (list rn) nil -1 (cond (sub "sub") (s "adds") (sh "add-s12") (t "add"))) 9 (if sub (fx- 0 imm) imm))
                      (xcl-a4 ds (list rn) (if sub "sub" "add")))))
-         (if (and s sub (fx= rd 31) (not (fx= rn 31)) sf) (vec-set ins 10 (vec rn -1 imm)) ins)))
+         (vec-set (if (and s sub (fx= rd 31) (not (fx= rn 31)) sf) (vec-set ins 10 (vec rn -1 imm)) ins) 12 (xcl-ab w 22 1))))
       ((fx= k 4)
        (let ((opc (xcl-ab w 29 2)))
          (cond
@@ -79,7 +83,7 @@
       ((fx= k 5)
        (let ((opc (xcl-ab w 29 2)) (hw (xcl-ab w 21 2)) (i16 (xcl-ab w 5 16)))
          (cond
-           ((fx= opc 2) (xcl-pub 4 (xcl-az rd) (if (fx< hw 2) (fxshl i16 (fx* 16 hw)) -1) "movz"))
+           ((fx= opc 2) (vec-set (xcl-pub 4 (xcl-az rd) (if (fx< hw 2) (fxshl i16 (fx* 16 hw)) -1) "movz") 12 (xcl-ab w 31 1)))
            ((fx= opc 0) (xcl-pub 4 (xcl-az rd) -1 "movn"))
            ((fx= opc 3) (xcl-a4 (xcl-az rd) (xcl-az rd) "movk"))
            (t (xcl-bad 4 "unallocated move wide")))))
@@ -89,7 +93,8 @@
       ((fx= k 6) (xcl-a4 (xcl-az rd) (xav-append-fast (xcl-az rn) (if (fx= (xcl-ab w 29 2) 1) (xcl-az rd) nil)) "bitfield"))
       (t (xcl-a4 (xcl-az rd) (xav-append-fast (xcl-az rn) (xcl-az (xcl-ab w 16 5))) "extr")))))
 
-;; Data processing (register): logical / add / sub shifted, add/sub extended, adc, csel, ccmp, 1/2/3-source.
+;; Data processing (register): logical / add / sub shifted, add/sub extended, adc, csel, ccmp, 1/2/3-source. The
+;; conditional-select family records slot 12 as `(vec sf op s cond op2 rn rm)`, so `csel` never aliases `csinv`/`csinc`.
 (def xcl-a64-dpr ((w i64))
   (let ((rd (fxand w 31)) (rn (xcl-ab w 5 5)) (rm (xcl-ab w 16 5)) (s (fx= (xcl-ab w 29 1) 1)) (sh0 (fx= (xcl-ab w 10 6) 0)))
     (cond
@@ -123,7 +128,9 @@
        (xcl-a4 (if s (cons 80 (xcl-az rd)) (xcl-az rd))
          (cons 80 (xav-append-fast (xcl-az rn) (xcl-az rm))) (if s "adcs/sbcs" "adc/sbc")))
       ((fx= (fxand w 534773760) 440401920) (xcl-a4 (list 80) (cons 80 (xav-append-fast (xcl-az rn) (if (fx= (xcl-ab w 11 1) 0) (xcl-az rm) nil))) "ccmp"))
-      ((fx= (fxand w 534773760) 444596224) (xcl-a4 (xcl-az rd) (cons 80 (xav-append-fast (xcl-az rn) (xcl-az rm))) "csel"))
+      ((fx= (fxand w 534773760) 444596224)
+       (vec-set (xcl-a4 (xcl-az rd) (cons 80 (xav-append-fast (xcl-az rn) (xcl-az rm))) "csel") 12
+         (vec (xcl-ab w 31 1) (xcl-ab w 30 1) (xcl-ab w 29 1) (xcl-ab w 12 4) (xcl-ab w 10 2) rn rm)))
       (t (xcl-a64-dpr2 w rd rn rm)))))
 
 ;; Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
@@ -630,6 +637,48 @@
                    (aud "aarch64" "1c0080d2 c0035fd6" "TC-free shim must not read or write x28/x18"))))
     (and pol-ok wb-ok r-ok neg-ok (xcl-shim-guarded-bnd-selftest-ok-p))))
 
+;; Decode a seven-instruction bool marshalling fixture and return the marshalling parser's verdict.
+(def- xcl-a64-bool-fixture ((code str) (addr i64) (et-rel bool) cm gobjs) -> i64
+  (let ((d (xcl-dec-loop code 0 (len code) 0 addr "aarch64" 0 (map) (map) nil)))
+    (if (and (fx= (at d 2) 7) (null (at d 3)))
+      (xcl-sl-a64-marshal1 (at d 0) 0 7 addr et-rel cm gobjs 0 32 480 nil) -99)))
+
+;; Require every `(byte-offset word-hex)` mutation of the linked bool fixture to fail the marshalling parser.
+(def- xcl-a64-bool-neg-ok-p ((code str) cases gobjs) -> bool
+  (if (null cases)
+    t
+    (let ((off (caar cases)))
+      (and (fx= (xcl-a64-bool-fixture (cat (sub code 0 off) (xcl-unhex (cadr (car cases)) 0 nil)
+                                         (sub code (fx+ off 4) (len code))) 65536 nil (map) gobjs) -1)
+           (xcl-a64-bool-neg-ok-p code (cdr cases) gobjs)))))
+
+;; Bool slow path: linked page and relocatable `rt_val_t` pair pass; every near miss loses (see neg list inline).
+;; Relocatable form also loses with either relocation retargeted, alone, or missing. 286 shape needs exact x16/x16;
+;; dst and base are mutated alone; 286 is refused by the audit, accepted only by the count; jumps into the bool span are refused by the slow-shim walk.
+(def- xcl-a64-bool-selftest-ok-p () -> bool
+  (let* ((linked (xcl-unhex "e0034c38 100000d0 10a241f9 f10080d2 1f0000f1 0012919a a0031ff8" 0 nil)) (rel (xcl-unhex "e0034c38 10000090 100240f9 f10080d2 1f0000f1 0012919a a0031ff8" 0 nil))
+         (lg (put (map) "rt_val_t" (vec 2 74560))) (rg (put (map) "rt_val_t" (vec 2 24)))
+         (cm (put (put (map) 1 (cons 'data-adrp (cons 2 24))) 2 (cons 'data-ldst64 (cons 2 24))))
+         (neg '((0 "e0038339") (4 "10000010") (4 "100000b0") (8 "10a641f9") (8 "100240f8") (12 "f1008052") (12 "110180d2") (16 "00000091") (16 "000000d1") (16 "1f000091")
+                (16 "1f0000d1") (16 "1f0000b1") (16 "1f000071") (16 "1f0040f1") (20 "0002919a") (20 "2012909a") (20 "001291da") (20 "0016919a") (20 "000211aa") (20 "0012911a") (24 "a0031ff9")))
+         (mk (lambda ((dst list) (b i64)) -> any (vec-set (xcl-ins 4 1 dst nil (vec b -1 0 8 1 1) -1 "ldr/str") 11 8)))
+         (fld (lambda ((ins any)) -> bool (xcl-shim-rela-field-ok-p t 286 3 2 1 8 4 ins 6 t rg 24)))
+         (ok-ins (mk (list 16) 16)) (dst-x0 (mk (list 0) 16)) (base-sp (mk (list 16) 31)) (base-x29 (mk (list 16) 29))
+         (dst-d16 (mk (list 48) 16)) (base-x0 (mk (list 16) 0)) (fld0 (lambda ((ins any)) -> bool (xcl-shim-rela-field-ok-p t 286 3 2 1 0 4 ins 6 t rg 24))) (flda (lambda ((ins any)) -> bool (xcl-shim-rela-field-ok-p t 286 3 2 1 8 4 ins 6 nil rg 24)))
+         (stray (xcl-dec-loop (xcl-unhex "100240f9" 0 nil) 0 4 0 0 "aarch64" 0 (map) (map) nil)) (jf (xcl-dec-loop (xcl-unhex "02000014 e0034c38 100000d0 10a241f9 f10080d2 1f0000f1 0012919a a0031ff8" 0 nil) 0 32 0 65536 "aarch64" 0 (map) (map) nil))
+         (jb (xcl-dec-loop (xcl-unhex "e0034c38 100000d0 10a241f9 f10080d2 1f0000f1 0012919a a0031ff8 fbffff17" 0 nil) 0 32 0 65536 "aarch64" 0 (map) (map) nil)))
+    (and (fx= (xcl-a64-bool-fixture linked 65536 nil (map) lg) 7)
+         (fx= (xcl-a64-bool-fixture rel 0 t cm rg) 7)
+         (xcl-a64-bool-neg-ok-p linked neg lg)
+         (fx= (xcl-a64-bool-fixture rel 0 t (put cm 1 (cons 'data-adrp (cons 2 16))) rg) -1)
+         (fx= (xcl-a64-bool-fixture rel 0 t (put cm 2 (cons 'data-ldst64 (cons 2 16))) rg) -1)
+         (fx= (xcl-a64-bool-fixture rel 0 t (put (map) 1 (cons 'data-adrp (cons 2 24))) rg) -1)
+         (fx= (xcl-a64-bool-fixture rel 0 t (put (map) 2 (cons 'data-ldst64 (cons 2 24))) rg) -1)
+         (fx= (xcl-a64-bool-fixture rel 0 t (map) rg) -1)
+         (not (null (fld ok-ins))) (null (fld dst-x0)) (null (fld base-sp)) (null (fld base-x29)) (null (fld dst-d16)) (null (fld base-x0)) (null (flda ok-ins))
+         (not (null (fld0 (get (at stray 0) 0))))
+         (xcl-sl-a64-bool-branch-ok-p (at (xcl-dec-loop linked 0 (len linked) 0 65536 "aarch64" 0 (map) (map) nil) 0) (at (xcl-dec-loop linked 0 (len linked) 0 65536 "aarch64" 0 (map) (map) nil) 1) 7 65536 nil (map) lg 0 1 32 480 nil) (null (xcl-sl-a64-bool-branch-ok-p (at jf 0) (at jf 1) (at jf 2) 65536 nil (map) lg 1 1 32 480 nil)) (null (xcl-sl-a64-bool-branch-ok-p (at jb 0) (at jb 1) (at jb 2) 65536 nil (map) lg 0 1 32 480 nil)))))
+
 ;; Boundary-contract unit tests for guarded ZC shims: entry UNDEF initialization (extra GPRs + caller-saved SIMD)
 ;; from validated `c-nargs`, opaque callee-saved (`rbx`/`x19`) rejection at BOTH call and tail-jump boundaries
 ;; (direct move and post-arithmetic), `c-nargs == 0` hard rejection even with constant-only args, single-pass
@@ -691,10 +740,11 @@
                      " 1f2003d5 1f2003d5 1f2003d5 1f2003d5 fd430191 bf0300f9 300180d2 b0831ff8 f00080d2"
                      " b0031ff8 b0831ef8 b0031ef8 b0831df8 b0031df8 b0831cf8 b0031cf8 b0831bf8 b0031bf8"
                      " f30080d2 c0035fd6") 0 nil))
+         (bool-ok (xcl-a64-bool-selftest-ok-p))
          (sn-ok (and (fx= (xcl-shim-slow-nargs sp1 "x86-64" (vec 0 0 (len sp1) 1) nil nil (map) (map) (map)) 0)
                      (fx= (xcl-shim-slow-nargs sp2 "x86-64" (vec 0 0 (len sp2) 1) nil nil (map) (map) (map)) 0)
                      (fx= (xcl-shim-slow-nargs sp3 "aarch64" (vec 0 0 (len sp3) 1) nil nil (map) (map) (map)) 0))))
-    (and x-ok x-neg a-ok a-neg idx-ok sn-ok (xcl-shim-r10-selftest-ok-p))))
+    (and x-ok x-neg a-ok a-neg idx-ok bool-ok sn-ok (xcl-shim-r10-selftest-ok-p))))
 
 ;; Build little-endian 2-byte string for synthetic ELF64 self-test images.
 (def- xcl-st-u16 ((v i64)) -> str
