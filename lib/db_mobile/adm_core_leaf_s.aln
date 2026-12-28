@@ -43,12 +43,6 @@
           (= st -9) (= st -10) (= st -21) (= st -14)) (return 1))
   (return 0))
 
-;; Return maximum mmap segment file size in bytes for seg_kind (v2 rows cap vs v1 cap).
-(def adm_s_mmap_seg_max_bytes ((seg_kind i64)) -> i64
-  (let ((is_v2 i64 (bit-and seg_kind 256)) (base_kind i64 (bit-and seg_kind 255)))
-    (if (and (!= is_v2 0) (= base_kind 2)) (return 67113060))
-    (return 67108948)))
-
 ;; ---------------------------------------------------------------------------
 ;; Section 2: ADMP / ADMQ / ADMR Framing, Unified Mv Readers & Depth-16 Skip
 ;; ---------------------------------------------------------------------------
