@@ -328,6 +328,143 @@
 (def- dw-tmp-path ((tmp-root str) (prefix str) (suffix str)) -> str (!io !fs-ro)
   (cat tmp-root "/" prefix "_" (crypto/hex-encode (sys-random-bytes 8)) "_" (str (sys-time-ns)) suffix))
 
+
+;; ---------------------------------------------------------------------------
+;; Wave 8 lakehouse and SQL performance edges: exact values for the paths that
+;; stopped building intermediate bytes, lists and per-row lookups.
+;; ---------------------------------------------------------------------------
+
+;; Ingest chunks as separate delta stripes, starting at lsn.
+(def- w8-ingest-chunks ((sc s/DwSchema) (dt htap/DwDeltaTable) (chs (list col/DwChunk)) (lsn i64)) -> htap/DwDeltaTable
+  (if (null chs)
+    dt
+    (w8-ingest-chunks sc (must (htap/dw-delta-ingest-stripe dt lsn (stripe-of sc (car chs)))) (cdr chs) (fx+ lsn 1))))
+
+;; The sole compacted column produced from chunks of a one-column schema.
+(def- w8-compacted-col ((sc s/DwSchema) (chs (list col/DwChunk))) -> col/DwColChunk
+  (let* ((dt (w8-ingest-chunks sc (htap/dw-delta-open (empty-table sc) 0 100) chs 1))
+         (snap (htap/dw-delta-snapshot (htap/dw-delta-compact dt))))
+    (pvec-ref (col/dwchunk-cols (pvec-ref (col/dwstripe-chunks (stripe0 snap)) 0)) 0)))
+
+;; True when col[i..] holds exactly want, with neither side running long.
+(def- w8-strs-are ((col col/DwColChunk) (i i64) (want (list str))) -> bool
+  (if (null want)
+    (fx= i (col/dw-col-len col))
+    (and (fx< i (col/dw-col-len col)) (equal (col/dw-col-str-at col i) (car want))
+         (w8-strs-are col (fx+ i 1) (cdr want)))))
+
+;; Repeated source codes must reuse the code their chunk resolved, not code 0. The second
+;; chunk also spells "d" twice in its own dictionary, so duplicate entries meet the cache too.
+;; A fourth chunk spells two fresh strings the stripe has never seen, rows "n" "m", so a
+;; reversed-code read swaps them and this check notices.
+(def dw-w8-dict-cache () -> i64
+  (let* ((sc (dw-schema "w8_dict" ("tag" (? dict))))
+         (c1 (dw-chunk 5 (col/ChunkStrDict (i32s 0 1 1 2 2) (pv "a" "b" "c") nil)))
+         (c2 (dw-chunk 6 (col/ChunkStrDict (i32s 0 1 2 3 3 1) (pv "c" "a" "d" "d") nil)))
+         (c3 (dw-chunk 2 (col/ChunkStrDict (i32s 1 0) (pv "d" "b") nil)))
+         (c4 (dw-chunk 2 (col/ChunkStrDict (i32s 1 0) (pv "m" "n") nil)))
+         (out (w8-compacted-col sc (list c1 c2 c3 c4)))
+         (ok (and (w8-strs-are out 0 (list "a" "b" "b" "c" "c" "c" "a" "d" "d" "d" "a" "b" "d" "n" "m"))
+                  (match out
+                    ((col/ChunkStrDict codes dict _)
+                     (and (equal (s/dw-pvec-to-list dict) (list "a" "b" "c" "d" "n" "m"))
+                          (fx= (i32-vec-ref codes 2) 1) (fx= (i32-vec-ref codes 4) 2)
+                          (fx= (i32-vec-ref codes 8) 3) (fx= (i32-vec-ref codes 9) 3)
+                          (fx= (i32-vec-ref codes 13) 4) (fx= (i32-vec-ref codes 14) 5)))
+                    (_ nil)))))
+    (if ok 1 0)))
+
+;; True when every row of bm below n is valid except null-i, which is NULL when it is in range.
+(def- w8-bits-ok ((bm (? i64-vec)) (i i64) (n i64) (null-i i64)) -> bool
+  (or (fx>= i n)
+      (and (eq (col/dw-valid-get bm i) (not (fx= i null-i))) (w8-bits-ok bm (fx+ i 1) n null-i))))
+
+;; A present bitmap with no NULLs compacts away entirely, while a fill that starts at bit 3
+;; and crosses the 56-bit word leaves the earlier NULL exactly where it was.
+(def dw-w8-validity-words () -> i64
+  (let* ((sc (dw-schema "w8_valid" ("x" (? i64))))
+         (full (w8-compacted-col sc
+                 (list (dw-chunk 60 (col/ChunkI64 (i64-for (i 60) i) (col/dw-valid-make-all 60)))
+                       (dw-chunk 5 (col/ChunkI64 (i64-for (i 5) (fx+ 60 i)) nil)))))
+         (mixed (w8-compacted-col sc
+                  (list (dw-chunk 3 (col/ChunkI64 (i64s 10 11 12)
+                                      (i64s 5)))
+                        (dw-chunk 60 (col/ChunkI64 (i64-for (i 60) (fx+ 13 i)) nil)))))
+         (ok (and (null (col/dw-col-valid full)) (fx= (col/dw-col-len full) 65)
+                  (fx= (col/dw-col-i64-at full 64) 64)
+                  (not (null (col/dw-col-valid mixed)))
+                  (w8-bits-ok (col/dw-col-valid mixed) 0 63 1)
+                  (fx= (col/dw-col-i64-at mixed 3) 13) (fx= (col/dw-col-i64-at mixed 62) 72))))
+    (if ok 1 0)))
+
+;; Printed Dec64 result: the exact value, or the exact error message.
+(def- w8-dec-str ((r (result/Result i64 s/DwErr))) -> str
+  (match r ((result/Ok v) (str v)) ((result/Err e) (s/dw-err-msg e))))
+
+;; One Dec64 table row. Op is "add", "sub" or "mul", and scale only matters for a multiply.
+(def- w8-dec-is ((op str) (a i64) (b i64) (scale i64) (want str)) -> bool
+  (equal (w8-dec-str (cond ((equal op "add") (s/dw-dec-add a b))
+                           ((equal op "sub") (s/dw-dec-sub a b))
+                           (t (s/dw-dec-mul a b scale))))
+         want))
+
+;; Add and subtract stop exactly at both symmetric limits, in both operand orders. The
+;; multiplies carry out of every product limb (2^53 * 2^52 leaves only the top limb) and
+;; round up through one, then two, quotient limbs.
+(def dw-w8-dec-edges () -> i64
+  (let* ((mx 1152921504606846975)
+         (mn (fx- 0 mx))
+         (add-ovf "overflow: Dec64 addition overflow")
+         (sub-ovf "overflow: Dec64 subtraction overflow")
+         (mul-ovf "overflow: Dec64 multiply overflow")
+         (rows (list
+                 (w8-dec-is "add" mx 1 0 add-ovf) (w8-dec-is "add" 1 mx 0 add-ovf)
+                 (w8-dec-is "add" mn -1 0 add-ovf) (w8-dec-is "add" -1 mn 0 add-ovf)
+                 (w8-dec-is "add" (fx- mx 1) 1 0 (str mx))
+                 (w8-dec-is "add" (fx+ mn 1) -1 0 (str mn))
+                 (w8-dec-is "sub" mx -1 0 sub-ovf) (w8-dec-is "sub" 1 mn 0 sub-ovf)
+                 (w8-dec-is "sub" mn 1 0 sub-ovf) (w8-dec-is "sub" -1 mx 0 sub-ovf)
+                 (w8-dec-is "sub" (fx- mx 1) -1 0 (str mx))
+                 (w8-dec-is "sub" (fx+ mn 1) 1 0 (str mn))
+                 (w8-dec-is "mul" mx 1000000000 9 (str mx))
+                 (w8-dec-is "mul" mx 999999937 9 "1152921431972792185")
+                 (w8-dec-is "mul" mn 999999937 9 "-1152921431972792185")
+                 (w8-dec-is "mul" 9007199254740992 4503599627370496 0 mul-ovf)
+                 (w8-dec-is "mul" 4294967295 21474836485 1 mul-ovf)
+                 (w8-dec-is "mul" 4398046511104 4398046511104 0 mul-ovf)
+                 (w8-dec-is "mul" 20971515 1 1 "2097152")
+                 (w8-dec-is "mul" 43980465111035 1 1 "4398046511104")
+                 (w8-dec-is "mul" -43980465111035 1 1 "-4398046511104"))))
+    (if (w8-all-true rows) 1 0)))
+
+;; True when every table row held.
+(def- w8-all-true ((xs (list bool))) -> bool (or (null xs) (and (car xs) (w8-all-true (cdr xs)))))
+
+;; True when v[i..] holds exactly want.
+(def- w8-f64s-are ((v f64-vec) (i i64) (want (list f64))) -> bool
+  (if (null want)
+    (fx= i (f64-vec-len v))
+    (and (fx< i (f64-vec-len v)) (f64= (f64-vec-ref v i) (car want)) (w8-f64s-are v (fx+ i 1) (cdr want)))))
+
+;; Packed f64 merges keep every lane and leave both inputs alone. Finalizing keeps empty
+;; SafeNeumaier slots at 0.0 and preserves the compensated 1.0 that plain addition loses.
+(def dw-w8-direct-f64 () -> i64
+  (let* ((a (f64s 1.5 -2.0 0.0 10000000000000000.0))
+         (b (f64s 2.25 2.0 -3.5 2.0))
+         (merged (dw.query_dsl/dw-morsel-direct-merge-f64 a b))
+         (arr0 (dw.query_dsl/dw-sn-direct-make 4))
+         (arr1 (dw.query_dsl/dw-sn-direct-add arr0 0 10000000000000000.0))
+         (arr2 (dw.query_dsl/dw-sn-direct-add arr1 0 1.0))
+         (arr3 (dw.query_dsl/dw-sn-direct-add arr2 0 -10000000000000000.0))
+         (arr4 (dw.query_dsl/dw-sn-direct-add arr3 2 -3.5))
+         (arr5 (dw.query_dsl/dw-sn-direct-add arr4 2 1.25))
+         (fin (dw.query_dsl/dw-sn-direct-finalize arr5))
+         (ok (and (w8-f64s-are merged 0 (list 3.75 0.0 -3.5 10000000000000002.0))
+                  (w8-f64s-are a 0 (list 1.5 -2.0 0.0 10000000000000000.0))
+                  (w8-f64s-are b 0 (list 2.25 2.0 -3.5 2.0))
+                  (w8-f64s-are fin 0 (list 1.0 0.0 -2.25 0.0)))))
+    (if ok 1 0)))
+
 ;; 1. SBBF golden vectors + Castagnoli CRC32C.
 (def test-sbbf-and-crc () -> i64 (!io)
   (let* ((tbl (s/dw-sbbf-make-table))
@@ -344,6 +481,11 @@
          (rsha (crypto/sha256-hex raw))
          (ok (and (equal sha "dbe2aee2b200d771b6e90780020e17c41943cf1e2f0fb2ca432e1e5f13f9c094")
                   (fx= h42 19899015681006741) (fx= hm7 58652314930184486) (fx= hnan 22606848904672681)
+                  (fx= (s/dw-sbbf-hash-f64 tbl 1.5) 53087880444761494)
+                  (fx= (s/dw-sbbf-hash-bool tbl t) 15188852369902418)
+                  (fx= (s/dw-sbbf-hash-bool tbl nil) 61929582299177947)
+                  (fx= (s/dw-sbbf-hash-i64 tbl -7) 45841678747724602)
+                  (fx= (s/dw-str-prefix7 "abcdefg") 27411251766584935)
                   (fx= hstr 63766024614964103) (fx= (s/dw-sbbf-block h42 16) 2) (fx= (s/dw-sbbf-block hm7 16) 15)
                   (fx= (s/dw-sbbf-block hnan 16) 0) (fx= (s/dw-sbbf-block hstr 64) 10)
                   (equal hex "4000200010020000010080000000c00000040100000001400100040002000080")
@@ -388,7 +530,7 @@
                       (fx< (s/dw-f64-cmp-total (s/dw-f64-inf) (s/dw-f64-nan)) 0)
                       (fx= (s/dw-f64-cmp-total (s/dw-f64-nan) (s/dw-f64-nan)) 0))))
     (check "arithmetic-int117-dec64-safeneumaier"
-      (and is-ok dec-ovf1 dec-ovf2 dec-ovf3 dec-ovf4 dec-exact dec-ovf5 rhe1 rhe2 rhe3 sn1-ok sn2-ok sn3-ok tot-ok))))
+      (and (fx= (dw-w8-dec-edges) 1) (fx= (dw-w8-direct-f64) 1) is-ok dec-ovf1 dec-ovf2 dec-ovf3 dec-ovf4 dec-exact dec-ovf5 rhe1 rhe2 rhe3 sn1-ok sn2-ok sn3-ok tot-ok))))
 
 ;; 3. 3VL, Bag, Empty GlobalAgg vs Grouped, NullAwareAnti (NOT IN), LEFT residual_on & Optimizer.
 (def test-3vl-joins-optimizer () -> i64 (!io)
@@ -2279,7 +2421,7 @@
                             (w10-check-mix-row dc0 0 0) (w10-check-mix-row dc0 2047 2047)
                             (w10-check-mix-row dc1 0 2048)
                             (w10-check-mix-row dc1 last-i (fx- tot-rows 1)))))))
-    (and odd-rej bm-rej li-nm-rej li-oob-rej sd-oob-rej grid-ok alndw-ok)))
+    (and (fx= (dw-w8-dict-cache) 1) (fx= (dw-w8-validity-words) 1) odd-rej bm-rej li-nm-rej li-oob-rej sd-oob-rej grid-ok alndw-ok)))
 
 ;; Helper: encode a synthetic single-column FileMetaData for fast vs reference footer parity checks.
 (def- w10-mk-fmd ((nv i64) (rwsz i64) (dict i64) (gr i64) (with-enc bool) (path-nm (? str)) (with-frows bool)

@@ -72,15 +72,16 @@
     (let ((n (i64-vec-len a)))
       (direct-merge-i64-loop a b (i64-vec-make n 0) 0 n)))
 
-  ;; Element-wise merge of two f64-vec DirectArray accumulators into a fresh young list/f64-vec.
-  (def- direct-merge-f64-rev ((a f64-vec) (b f64-vec) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
-      (direct-merge-f64-rev a b (fx- i 1) (cons (f64+ (f64-vec-ref a i) (f64-vec-ref b i)) acc))))
+  ;; Element-wise merge of two f64-vec DirectArray accumulators into a fresh young f64-vec.
+  (def- direct-merge-f64-loop ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (direct-merge-f64-loop a b (f64-vec-set out i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) (fx+ i 1) n)))
 
-  ;; Merge two immutable DirectArray f64 vectors into a fresh young vector.
+  ;; Merge two immutable DirectArray f64 vectors into a fresh young vector (never mutating old-gen!).
   (def dw-morsel-direct-merge-f64 ((a f64-vec) (b f64-vec)) -> f64-vec
-    (f64-vec-from-list (direct-merge-f64-rev a b (fx- (f64-vec-len a) 1) nil)))
+    (let ((n (f64-vec-len a)))
+      (direct-merge-f64-loop a b (s/dw-make-f64-vec-mut n 0.0) 0 n)))
 
   ;; Initialize a cap-slot SafeNeumaier DirectArray pvec.
   (def- sn-direct-make-loop ((rem i64) (acc (pvec s/SafeNeumaier))) -> (pvec s/SafeNeumaier)
@@ -106,16 +107,17 @@
   (def dw-sn-direct-merge ((a (pvec s/SafeNeumaier)) (b (pvec s/SafeNeumaier))) -> (pvec s/SafeNeumaier)
     (sn-direct-merge-loop a b 0 (pvec-len a) (pvec-empty)))
 
-  ;; Finalize a cap-slot SafeNeumaier DirectArray into canonical f64 (0.0 for empty slots).
-  (def- sn-direct-fin-rev ((a (pvec s/SafeNeumaier)) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
+  ;; Finalize a cap-slot SafeNeumaier DirectArray into canonical f64 lanes (0.0 for empty slots).
+  (def- sn-direct-fin-loop ((a (pvec s/SafeNeumaier)) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      out
       (let ((fv (s/dw-sn-finalize (pvec-ref a i))))
-        (sn-direct-fin-rev a (fx- i 1) (cons (if (null fv) 0.0 fv) acc)))))
+        (sn-direct-fin-loop a (fx+ i 1) n (f64-vec-set out i (if (null fv) 0.0 fv))))))
 
-  ;; Finalize SafeNeumaier DirectArray into packed f64-vec.
+  ;; Finalize SafeNeumaier DirectArray into a packed f64-vec, with no intermediate list.
   (def dw-sn-direct-finalize ((a (pvec s/SafeNeumaier))) -> f64-vec
-    (f64-vec-from-list (sn-direct-fin-rev a (fx- (pvec-len a) 1) nil)))
+    (let ((n (pvec-len a)))
+      (sn-direct-fin-loop a 0 n (s/dw-make-f64-vec-mut n 0.0))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Hygienic (deftable ...) & (defquery-* ...) Staged Macros

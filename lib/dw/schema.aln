@@ -56,9 +56,9 @@
   (def- hex-enc-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
       (let* ((b (byte s i))
-             ((s1 !strbuf) (strbuf-push-byte! sb (_cu/hex-nib (fxshr b 4))))
-             ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-nib (fxand b 15)))))
-        (hex-enc-lp s (fx+ i 1) n s2))))
+             ((s1 !strbuf) (strbuf-push-u16! sb (fxor (_cu/hex-nib (fxshr b 4))
+                                                       (fxshl (_cu/hex-nib (fxand b 15)) 8)))))
+        (hex-enc-lp s (fx+ i 1) n s1))))
 
   (def- dw-hex-encode ((s str)) -> str (hex-enc-lp s 0 (len s) (strbuf-new (fxshl (len s) 1))))
   (import ml.num :as mlnum)
@@ -489,7 +489,7 @@
 
   ;; Return 0-based column index matching name in schema in O(1), or -1 if not found.
   (def dw-schema-col-idx ((sc DwSchema) (nm str)) -> i64
-    (map-get-or (dwschemarep-col-idx sc) nm -1))
+    (let ((v (map-get (dwschemarep-col-idx sc) nm))) (if (null v) -1 v)))
 
   ;; Return number of columns in schema sc.
   (def dw-schema-col-count ((sc DwSchema)) -> i64
@@ -588,43 +588,29 @@
       ((fx= scale 9) 1000000000)
       (t -1)))
 
-  ;; Checked symmetric Dec64 addition via widened exact arithmetic.
+  ;; Checked symmetric Dec64 addition. The bounds are tested before the fixnum add, so no
+  ;; widened exact value is ever allocated and the overflow edge stays exactly symmetric.
   (def dw-dec-add ((a i64) (b i64)) -> (res/Result i64 DwErr)
-    (if (or (not (dw-dec-valid-p a)) (not (dw-dec-valid-p b)))
-      (res/Err (DwErrOverflow "Dec64 operand outside symmetric domain"))
-      (let ((s (+ a b)))
-        (if (or (< s -1152921504606846975) (> s 1152921504606846975))
-          (res/Err (DwErrOverflow "Dec64 addition overflow"))
-          (res/Ok (if (fixnump s) s 0))))))
+    (cond
+      ((or (not (dw-dec-valid-p a)) (not (dw-dec-valid-p b)))
+       (res/Err (DwErrOverflow "Dec64 operand outside symmetric domain")))
+      ((or (and (fx> b 0) (fx> a (fx- 1152921504606846975 b)))
+           (and (fx< b 0) (fx< a (fx- -1152921504606846975 b))))
+       (res/Err (DwErrOverflow "Dec64 addition overflow")))
+      (t (res/Ok (fx+ a b)))))
 
-  ;; Checked symmetric Dec64 subtraction via widened exact arithmetic.
+  ;; Checked symmetric Dec64 subtraction, with the same pre-add bounds as dw-dec-add.
   (def dw-dec-sub ((a i64) (b i64)) -> (res/Result i64 DwErr)
-    (if (or (not (dw-dec-valid-p a)) (not (dw-dec-valid-p b)))
-      (res/Err (DwErrOverflow "Dec64 operand outside symmetric domain"))
-      (let ((d (- a b)))
-        (if (or (< d -1152921504606846975) (> d 1152921504606846975))
-          (res/Err (DwErrOverflow "Dec64 subtraction overflow"))
-          (res/Ok (if (fixnump d) d 0))))))
-
-  ;; Propagate +1 round-half-even carry through 6 base-2^21 quotient limbs.
-  (def- dec-add1-limbs ((q !i64-vec) (i i64)) -> i64-vec
-    (if (fx>= i 6)
-      q
-      (let ((v (fx+ (i64-vec-ref q i) 1)))
-        (if (fx>= v 2097152)
-          (dec-add1-limbs (i64-vec-set q i 0) (fx+ i 1))
-          (i64-vec-set q i v)))))
-
-  ;; Schoolbook long division of 6 base-2^21 limbs (high to low) by d (< 2^30).
-  (def- dec-div6-loop ((p i64-vec) (q !i64-vec) (i i64) (rem i64) (d i64)) -> (pair i64-vec i64)
-    (if (fx< i 0)
-      (cons q rem)
-      (let* ((cur (fx+ (fxshl rem 21) (i64-vec-ref p i)))
-             (qi (fx/ cur d))
-             (ri (fxmod cur d)))
-        (dec-div6-loop p (i64-vec-set q i qi) (fx- i 1) ri d))))
+    (cond
+      ((or (not (dw-dec-valid-p a)) (not (dw-dec-valid-p b)))
+       (res/Err (DwErrOverflow "Dec64 operand outside symmetric domain")))
+      ((or (and (fx< b 0) (fx> a (fx+ 1152921504606846975 b)))
+           (and (fx> b 0) (fx< a (fx+ -1152921504606846975 b))))
+       (res/Err (DwErrOverflow "Dec64 subtraction overflow")))
+      (t (res/Ok (fx- a b)))))
 
   ;; Checked 3-limb 21-bit sign-magnitude DwDec64 multiply with exact round-half-even rescaling.
+  ;; Every product, quotient and carry limb stays in a scalar, so a multiply allocates only its Result.
   (def dw-dec-mul ((a i64) (b i64) (scale i64)) -> (res/Result i64 DwErr)
     (let ((d (dw-dec-scale-pow10 scale)))
       (cond
@@ -654,37 +640,33 @@
                 (c4 (fx+ (fxshr c3 21) (fx* a2 b2)))
                 (l4 (fxand c4 m21))
                 (l5 (fxshr c4 21))
-                ((p0 !i64-vec) (i64-vec-make 6 0))
-                ((p1 !i64-vec) (i64-vec-set p0 0 l0))
-                ((p2 !i64-vec) (i64-vec-set p1 1 l1))
-                ((p3 !i64-vec) (i64-vec-set p2 2 l2))
-                ((p4 !i64-vec) (i64-vec-set p3 3 l3))
-                ((p5 !i64-vec) (i64-vec-set p4 4 l4))
-                (pv (i64-vec-set p5 5 l5))
-                (qr (dec-div6-loop pv (i64-vec-make 6 0) 5 0 d))
-                (qv0 (car qr))
-                (rem (cdr qr))
-                (r2 (fxshl rem 1))
-                (round-up (or (fx> r2 d) (and (fx= r2 d) (fx= (fxand (i64-vec-ref qv0 0) 1) 1))))
-                (qv (if round-up
-                      (let* (((qc !i64-vec) (i64-vec-make 6 0))
-                             ((qc1 !i64-vec) (i64-vec-set qc 0 (i64-vec-ref qv0 0)))
-                             ((qc2 !i64-vec) (i64-vec-set qc1 1 (i64-vec-ref qv0 1)))
-                             ((qc3 !i64-vec) (i64-vec-set qc2 2 (i64-vec-ref qv0 2)))
-                             ((qc4 !i64-vec) (i64-vec-set qc3 3 (i64-vec-ref qv0 3)))
-                             ((qc5 !i64-vec) (i64-vec-set qc4 4 (i64-vec-ref qv0 4)))
-                             ((qc6 !i64-vec) (i64-vec-set qc5 5 (i64-vec-ref qv0 5))))
-                        (dec-add1-limbs qc6 0))
-                      qv0))
-                (q2 (i64-vec-ref qv 2)))
-           (if (or (not (fx= (i64-vec-ref qv 5) 0))
-                   (not (fx= (i64-vec-ref qv 4) 0))
-                   (not (fx= (i64-vec-ref qv 3) 0))
-                   (fx>= q2 262144))
+                (q5 (fx/ l5 d))
+                (v4 (fx+ (fxshl (fxmod l5 d) 21) l4))
+                (q4 (fx/ v4 d))
+                (v3 (fx+ (fxshl (fxmod v4 d) 21) l3))
+                (q3 (fx/ v3 d))
+                (v2 (fx+ (fxshl (fxmod v3 d) 21) l2))
+                (q2 (fx/ v2 d))
+                (v1 (fx+ (fxshl (fxmod v2 d) 21) l1))
+                (q1 (fx/ v1 d))
+                (v0 (fx+ (fxshl (fxmod v1 d) 21) l0))
+                (q0 (fx/ v0 d))
+                (r2 (fxshl (fxmod v0 d) 1))
+                (up (if (or (fx> r2 d) (and (fx= r2 d) (fx= (fxand q0 1) 1))) 1 0))
+                (t0 (fx+ q0 up))
+                (n0 (fxand t0 m21))
+                (t1 (fx+ q1 (fxshr t0 21)))
+                (n1 (fxand t1 m21))
+                (t2 (fx+ q2 (fxshr t1 21)))
+                (n2 (fxand t2 m21))
+                (t3 (fx+ q3 (fxshr t2 21)))
+                (n3 (fxand t3 m21))
+                (t4 (fx+ q4 (fxshr t3 21)))
+                (n4 (fxand t4 m21))
+                (n5 (fxand (fx+ q5 (fxshr t4 21)) m21)))
+           (if (or (not (fx= n5 0)) (not (fx= n4 0)) (not (fx= n3 0)) (fx>= n2 262144))
              (res/Err (DwErrOverflow "Dec64 multiply overflow"))
-             (let ((mag (fxor (i64-vec-ref qv 0)
-                              (fxor (fxshl (i64-vec-ref qv 1) 21)
-                                    (fxshl q2 42)))))
+             (let ((mag (fxor n0 (fxor (fxshl n1 21) (fxshl n2 42)))))
                (res/Ok (if neg (fx- 0 mag) mag)))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -850,7 +832,9 @@
 
   ;; Compute 7-byte big-endian unsigned prefix in [0, 2^56 - 1] for string s.
   (def dw-str-prefix7 ((s str)) -> i64
-    (prefix7-loop s 0 (len s) 0 0))
+    (if (fx>= (len s) 7)
+      (fxor (fxshl (bytes-u32be-at s 0) 24) (fxor (fxshl (bytes-u16be-at s 4) 8) (byte s 6)))
+      (prefix7-loop s 0 (len s) 0 0)))
 
   ;; Unsigned bytewise lexicographic compare of a[ao..ao+al) vs b[bo..bo+bl).
   (def- str-cmp-loop ((a str) (ao i64) (al i64) (b str) (bo i64) (bl i64) (i i64) (m i64)) -> i64
@@ -1089,18 +1073,31 @@
   (def dw-sbbf-table-sha256-hex ((tbl i64-vec)) -> str
     (dw-hex-encode (sha256 (sbbf-tbl-bytes-loop tbl 0 2048 nil))))
 
-  ;; Hash an 8-byte little-endian canonical key (DwI64, DwTsUs, DwDec64, DwF64) via 8x256 table.
-  (def- sbbf-hash-8bytes ((tbl i64-vec) (b str)) -> i64
-    (let* ((h0 (i64-vec-ref tbl (byte b 0)))
-           (h1 (fxxor h0 (i64-vec-ref tbl (fx+ 256 (byte b 1)))))
-           (h2 (fxxor h1 (i64-vec-ref tbl (fx+ 512 (byte b 2)))))
-           (h3 (fxxor h2 (i64-vec-ref tbl (fx+ 768 (byte b 3)))))
-           (h4 (fxxor h3 (i64-vec-ref tbl (fx+ 1024 (byte b 4)))))
-           (h5 (fxxor h4 (i64-vec-ref tbl (fx+ 1280 (byte b 5)))))
-           (h6 (fxxor h5 (i64-vec-ref tbl (fx+ 1536 (byte b 6))))))
-      (fxxor h6 (i64-vec-ref tbl (fx+ 1792 (byte b 7))))))
+  ;; Hash eight canonical little-endian bytes, b0 first, through the 8x256 tabulation table.
+  ;; Callers split their scalars in registers, so hashing a key never builds its byte string.
+  (def- sbbf-tab8 ((tbl i64-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64)
+                    (b4 i64) (b5 i64) (b6 i64) (b7 i64)) -> i64
+    (let* ((h1 (fxxor (i64-vec-ref tbl b0) (i64-vec-ref tbl (fx+ 256 b1))))
+           (h2 (fxxor h1 (i64-vec-ref tbl (fx+ 512 b2))))
+           (h3 (fxxor h2 (i64-vec-ref tbl (fx+ 768 b3))))
+           (h4 (fxxor h3 (i64-vec-ref tbl (fx+ 1024 b4))))
+           (h5 (fxxor h4 (i64-vec-ref tbl (fx+ 1280 b5))))
+           (h6 (fxxor h5 (i64-vec-ref tbl (fx+ 1536 b6)))))
+      (fxxor h6 (i64-vec-ref tbl (fx+ 1792 b7)))))
 
-  ;; Fold variable/1B/4B canonical bytes b[pos..end) using slice-relative position rel into u56 state h.
+  ;; Hash the eight two's-complement little-endian bytes of fixnum k through the table. The
+  ;; arithmetic shifts sign-extend, so negative keys get exactly their stored high bytes.
+  (def- sbbf-tab-word ((tbl i64-vec) (k i64)) -> i64
+    (sbbf-tab8 tbl (fxand k 255) (fxand (fxshr k 8) 255) (fxand (fxshr k 16) 255)
+               (fxand (fxshr k 24) 255) (fxand (fxshr k 32) 255) (fxand (fxshr k 40) 255)
+               (fxand (fxshr k 48) 255) (fxand (fxshr k 56) 255)))
+
+  ;; Fold one canonical byte b at slice-relative position rel into u56 state h.
+  (def- sbbf-fold1 ((tbl i64-vec) (h i64) (rel i64) (b i64)) -> i64
+    (fxand (fxxor (i64-vec-ref tbl (fx+ (fxshl (fxand rel 7) 8) (fxand (fxxor h b) 255))) (fxshr h 8))
+           72057594037927935))
+
+  ;; Fold variable canonical bytes b[pos..end) using slice-relative position rel into u56 state h.
   (def- sbbf-fold-var-loop ((tbl i64-vec) (b str) (pos i64) (rel i64) (end i64) (h i64)) -> i64
     (if (fx>= pos end)
       h
@@ -1109,31 +1106,40 @@
              (h1 (fxand (fxxor (i64-vec-ref tbl (fx+ row idx)) (fxshr h 8)) 72057594037927935)))
         (sbbf-fold-var-loop tbl b (fx+ pos 1) (fx+ rel 1) end h1))))
 
+  ;; Fold the four little-endian bytes of x into the seeded u56 state at positions 0..3.
+  (def- sbbf-fold-u32 ((tbl i64-vec) (x i64)) -> i64
+    (let* ((h1 (sbbf-fold1 tbl 44534042262981244 0 (fxand x 255)))
+           (h2 (sbbf-fold1 tbl h1 1 (fxand (fxshr x 8) 255)))
+           (h3 (sbbf-fold1 tbl h2 2 (fxand (fxshr x 16) 255))))
+      (sbbf-fold1 tbl h3 3 (fxand (fxshr x 24) 255))))
+
   ;; Normative SBBF u56 hash for 8-byte signed integer / timestamp / Dec64.
   (def dw-sbbf-hash-i64 ((tbl i64-vec) (x i64)) -> i64
-    (sbbf-hash-8bytes tbl (bytes-u64 x)))
+    (sbbf-tab-word tbl x))
 
   ;; Normative SBBF u56 hash for 4-byte DwI32 / DwDate32.
   (def dw-sbbf-hash-i32 ((tbl i64-vec) (x i64)) -> i64
-    (sbbf-fold-var-loop tbl (bytes-u32 x) 0 0 4 44534042262981244))
+    (sbbf-fold-u32 tbl x))
 
   ;; Normative SBBF u56 hash for 1-byte DwBool.
   (def dw-sbbf-hash-bool ((tbl i64-vec) (b bool)) -> i64
-    (sbbf-fold-var-loop tbl (bytes-byte (if b 1 0)) 0 0 1 44534042262981244))
+    (sbbf-fold1 tbl 44534042262981244 0 (if b 1 0)))
 
   ;; Normative SBBF u56 hash for canonical DwF64.
   (def dw-sbbf-hash-f64 ((tbl i64-vec) (x f64)) -> i64
-    (let ((pr (dw-f64-canon-bits x)))
-      (sbbf-hash-8bytes tbl (cat (bytes-u32 (car pr)) (bytes-u32 (cdr pr))))))
+    (let* ((pr (dw-f64-canon-bits x)) (lo (car pr)) (hi (cdr pr)))
+      (sbbf-tab8 tbl (fxand lo 255) (fxand (fxshr lo 8) 255) (fxand (fxshr lo 16) 255)
+                 (fxand (fxshr lo 24) 255) (fxand hi 255) (fxand (fxshr hi 8) 255)
+                 (fxand (fxshr hi 16) 255) (fxand (fxshr hi 24) 255))))
 
   ;; Normative SBBF u56 hash for canonical DwF32.
   (def dw-sbbf-hash-f32 ((tbl i64-vec) (x f64)) -> i64
-    (sbbf-fold-var-loop tbl (bytes-u32 (dw-f32-canon-bits x)) 0 0 4 44534042262981244))
+    (sbbf-fold-u32 tbl (dw-f32-canon-bits x)))
 
-  ;; Normative SBBF u56 hash for DwStr* / DwBytes with explicit u32_le(len) framing.
+  ;; Normative SBBF u56 hash for DwStr* / DwBytes with explicit u32_le(len) framing. The length
+  ;; folds first and the payload folds in place at relative position 4, with no framed copy.
   (def dw-sbbf-hash-bytes ((tbl i64-vec) (s str)) -> i64
-    (let ((framed (cat (bytes-u32 (len s)) s)))
-      (sbbf-fold-var-loop tbl framed 0 0 (len framed) 44534042262981244)))
+    (sbbf-fold-var-loop tbl s 0 4 (len s) (sbbf-fold-u32 tbl (len s))))
 
   ;; Compute normative SBBF u56 hash strictly matching target DwType & exact Dec64 scale (else -1 = no-prune!).
   (def dw-sbbf-hash-val ((tbl i64-vec) (ty DwType) (v DwVal)) -> i64
@@ -1189,15 +1195,7 @@
 
   ;; Per-query keyed u56 hash for 64-bit integer keys (zero multiply overflow).
   (def dw-query-hash-i64 ((tbl i64-vec) (seed i64) (x i64)) -> i64
-    (let* ((k (fxxor x seed))
-           (h0 (i64-vec-ref tbl (fxand k 255)))
-           (h1 (fxxor h0 (i64-vec-ref tbl (fx+ 256 (fxand (fxshr k 8) 255)))))
-           (h2 (fxxor h1 (i64-vec-ref tbl (fx+ 512 (fxand (fxshr k 16) 255)))))
-           (h3 (fxxor h2 (i64-vec-ref tbl (fx+ 768 (fxand (fxshr k 24) 255)))))
-           (h4 (fxxor h3 (i64-vec-ref tbl (fx+ 1024 (fxand (fxshr k 32) 255)))))
-           (h5 (fxxor h4 (i64-vec-ref tbl (fx+ 1280 (fxand (fxshr k 40) 255)))))
-           (h6 (fxxor h5 (i64-vec-ref tbl (fx+ 1536 (fxand (fxshr k 48) 255))))))
-      (fxxor h6 (i64-vec-ref tbl (fx+ 1792 (fxand (fxshr k 56) 255))))))
+    (sbbf-tab-word tbl (fxxor x seed)))
 
   ;; Fast overflow-free 3-limb multiplicative hash over all 61 fixnum bits for internal open-addressed HTs.
   ;; Max sum: (2^28-1)*265443579 + (2^28-1)*224682251 + 31*32664899 < 2^57.1 < 2^60 - 1 (always fixnum).

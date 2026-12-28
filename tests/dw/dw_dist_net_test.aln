@@ -3,6 +3,7 @@
 
 (import result :as res)
 (import sh :as sh)
+(import crypto :as crypto)
 (import acr_net :as net)
 (import dw.schema :as s)
 (import dw.column :as c)
@@ -418,6 +419,69 @@
                           "write failure reported")
              (assert-true (null (sys-stat (cat ren "/metadata/version-hint.text"))) "failed write commits no table"))))))
 
+;; Message type that is never sent, so a recv-match on it only waits.
+(data W8Nap (W8NapNever))
+
+;; Block this actor for ms milliseconds, giving the mock time to read a partial header.
+(def- w8-nap ((ms i64)) -> bool !actors (recv-match ((W8NapNever) nil) ((:after ms) t)))
+
+;; Read a mock reply until it closes the connection or the first read times out.
+(def- w8-read-reply ((fd i64) (acc str)) -> str !io
+  (let ((ch (net/acr-tcp-read-opt fd 4096 2000)))
+    (if (or (null ch) (fx= (len ch) 0)) acc (w8-read-reply fd (cat acc ch)))))
+
+;; Send one signed PUT whose header terminator is split after k of its four bytes.
+;; The pause between writes is what makes the server see two reads, not one lucky buffer.
+(def- w8-split-put ((cfg lh/DwS3Config) (k i64)) -> bool (!io !actors)
+  (let* ((key (cat "probe/split-" (str k) ".bin"))
+         (body "0123456789")
+         (uri (cat "/" (lh/dws3config-bucket cfg) "/" key))
+         (date (lh/dw-s3-epoch-to-amz-date 1700000000))
+         (psha (crypto/sha256-hex body))
+         (auth (lh/dw-s3-sigv4-auth cfg "PUT" uri date psha))
+         (head (bytes-concat
+                 (list "PUT " uri " HTTP/1.1\r\nHost: 127.0.0.1:" (str (lh/dws3config-port cfg))
+                       "\r\nx-amz-date: " date "\r\nx-amz-content-sha256: " psha
+                       "\r\nAuthorization: " auth "\r\nContent-Length: 10\r\nConnection: close")))
+         (term "\r\n\r\n")
+         (fd (net/acr-tcp-connect-opt "127.0.0.1" (lh/dws3config-port cfg) 2000)))
+    (if (null fd)
+      nil
+      (let* ((_w1 (net/acr-tcp-write-opt fd (cat head (sub term 0 k)) 2000))
+             (_n (w8-nap 150))
+             (_w2 (net/acr-tcp-write-opt fd (cat (sub term k 4) body) 2000))
+             (reply (w8-read-reply fd ""))
+             (_c (net/acr-tcp-close fd)))
+        (string-eq-at reply 0 "HTTP/1.1 200 ")))))
+
+;; Try every split position of the four-byte header terminator, both ends included.
+(def- w8-split-puts ((cfg lh/DwS3Config) (k i64)) -> bool (!io !actors)
+  (or (fx> k 4) (and (w8-split-put cfg k) (w8-split-puts cfg (fx+ k 1)))))
+
+;; The mock joins header chunks only once, so every split terminator must still end the
+;; header at the right byte and leave the signed body intact. The same case pins a known
+;; SigV4 signature and rejects an empty key segment.
+(def dw-w8-lakehouse-edges () -> i64 (!io !actors)
+  (let* ((fixed (lh/make-dws3config "127.0.0.1" 9000 "aliendw-lake" "us-east-1" "AKIAALIEN001"
+                                    "super-secret-s3-key-2026" 1700000000 0))
+         (auth (lh/dw-s3-sigv4-auth fixed "GET" "/aliendw-lake/t/v_0.alndwc" "20231114T221320Z"
+                                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+         (want (cat "AWS4-HMAC-SHA256 Credential=AKIAALIEN001/20231114/us-east-1/s3/aws4_request"
+                    ", SignedHeaders=host;x-amz-content-sha256;x-amz-date"
+                    ", Signature=057be932a765418c98a05a9ca5ba9b17d25de457eb6fb877781e1483b1a7ae7a"))
+         (pure-ok (and (equal auth want)
+                       (lh/dw-s3-valid-key-p "sales/snapshots/v_0.alndwc")
+                       (not (lh/dw-s3-valid-key-p "sales//snapshots/v_0.alndwc"))
+                       (not (lh/dw-s3-valid-key-p "sales//"))))
+         (net-ok (match (lh/dw-s3-mock-start "aliendw-lake" "AKIAALIEN001" "super-secret-s3-key-2026" 1700000000 8)
+                   ((res/Err _) nil)
+                   ((res/Ok cfg)
+                    (and (w8-split-puts cfg 0)
+                         (match (lh/dw-s3-get cfg "probe/split-3.bin")
+                           ((res/Ok body) (equal body "0123456789"))
+                           ((res/Err _) nil)))))))
+    (if (and pure-ok net-ok) 1 0)))
+
 ;; Entrypoint for dw_dist_net_test.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((tbl (sample-table)))
@@ -434,5 +498,6 @@
     (test-flight-frame-sizes)
     (test-exact-frame-sizes tbl)
     (test-iceberg-parity-and-write-errors)
+    (assert-true (fx= (dw-w8-lakehouse-edges) 1) "split S3 headers, known SigV4 signature and empty key segment")
     (print "DW_DIST_NET_OK ALL_TESTS_PASSED")
     0))

@@ -91,21 +91,17 @@
            (mid (fx+ (fx* ahi blo) (fx* alo bhi))))
       (u32 (fx+ lo (fxshl (fxand mid 65535) 16)))))
 
+  ;; Mix one 32-bit little-endian block k into Murmur3-32 state h.
+  (def- mm3-block ((h i64) (k i64)) -> i64
+    (let* ((k3 (mul32 (rotl32 (mul32 k 3432918353) 15) 461845907))
+           (h2 (rotl32 (u32 (fxxor h k3)) 13)))
+      (u32 (fx+ (mul32 h2 5) 3864292196))))
+
   ;; Murmur3-32 body loop processing 4-byte little-endian blocks bs[i..lim).
   (def- mm3-blocks-lp ((bs str) (i i64) (lim i64) (h i64)) -> i64
     (if (fx>= i lim)
       h
-      (let* ((k0 (fxor (byte bs i)
-                       (fxor (fxshl (byte bs (fx+ i 1)) 8)
-                             (fxor (fxshl (byte bs (fx+ i 2)) 16)
-                                   (fxshl (byte bs (fx+ i 3)) 24)))))
-             (k1 (mul32 k0 3432918353))
-             (k2 (rotl32 k1 15))
-             (k3 (mul32 k2 461845907))
-             (h1 (u32 (fxxor h k3)))
-             (h2 (rotl32 h1 13))
-             (h3 (u32 (fx+ (mul32 h2 5) 3864292196))))
-        (mm3-blocks-lp bs (fx+ i 4) lim h3))))
+      (mm3-blocks-lp bs (fx+ i 4) lim (mm3-block h (bytes-u32-at bs i)))))
 
   ;; Murmur3-32 finalization avalanche (fmix32).
   (def- mm3-fmix32 ((h i64)) -> i64
@@ -132,23 +128,11 @@
                  h0)))
       (mm3-fmix32 (u32 (fxxor h1 n)))))
 
-  ;; Encode 64-bit signed integer `v` as 8 little-endian bytes for Iceberg v2 Murmur3-32 bucket hashing.
-  (def- i64-to-le8 ((v i64)) -> str
-    (let* ((b0 (fxand v 255))
-           (b1 (fxand (fxshr v 8) 255))
-           (b2 (fxand (fxshr v 16) 255))
-           (b3 (fxand (fxshr v 24) 255))
-           (b4 (fxand (fxshr v 32) 255))
-           (b5 (fxand (fxshr v 40) 255))
-           (b6 (fxand (fxshr v 48) 255))
-           (b7 (fxand (fxshr v 56) 255))
-           (lo (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24)))))
-           (hi (fxor b4 (fxor (fxshl b5 8) (fxor (fxshl b6 16) (fxshl b7 24))))))
-      (cat (bytes-u32 lo) (bytes-u32 hi))))
-
-  ;; Compute exact Apache Iceberg v2 Murmur3-32 hash for a 64-bit integer key.
+  ;; Compute exact Apache Iceberg v2 Murmur3-32 hash for a 64-bit integer key. Its low and
+  ;; high two's-complement words feed the block mixer directly, with no byte string built.
   (def dw-iceberg-murmur3-32-i64 ((v i64)) -> i64
-    (dw-iceberg-murmur3-32-bytes (i64-to-le8 v)))
+    (mm3-fmix32 (u32 (fxxor (mm3-block (mm3-block 0 (fxand v 4294967295))
+                                       (fxand (fxshr v 32) 4294967295)) 8))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Hidden Partition Transforms & Exact Date / Bucket / Truncate Evaluation
@@ -174,12 +158,12 @@
         ((equal lo "year") (res/Ok (IcePartYear)))
         ((equal lo "month") (res/Ok (IcePartMonth)))
         ((equal lo "day") (res/Ok (IcePartDay)))
-        ((and (fx> n 8) (equal (sub lo 0 7) "bucket[") (fx= (byte lo (fx- n 1)) 93))
+        ((and (fx> n 8) (string-eq-at lo 0 "bucket[") (fx= (byte lo (fx- n 1)) 93))
          (let ((nb (parse-pos-int-lp lo 7 (fx- n 1) 0)))
            (if (or (fx< nb 1) (fx> nb 65536))
              (res/Err (s/DwErrInvalidArg "iceberg: bucket[N] requires N in 1..65536"))
              (res/Ok (IcePartBucket nb)))))
-        ((and (fx> n 10) (equal (sub lo 0 9) "truncate[") (fx= (byte lo (fx- n 1)) 93))
+        ((and (fx> n 10) (string-eq-at lo 0 "truncate[") (fx= (byte lo (fx- n 1)) 93))
          (let ((w (parse-pos-int-lp lo 9 (fx- n 1) 0)))
            (if (or (fx< w 1) (fx> w 1048576))
              (res/Err (s/DwErrInvalidArg "iceberg: truncate[W] requires W in 1..1048576"))
@@ -288,7 +272,8 @@
       acc
       (let* ((f (pvec-ref files i))
              (pm (dwicepartfile-part-vals f))
-             (keep (or (not (map-has pm part-field)) (equal (map-get-or pm part-field "") target))))
+             (pv (map-get pm part-field))
+             (keep (or (null pv) (equal pv target))))
         (prune-files-lp files part-field target (fx+ i 1) n (if keep (pvec-push acc f) acc)))))
 
   ;; Prune Iceberg partitioned data files on an equality predicate over `part-field` using transform `tf`.
@@ -414,30 +399,50 @@
                                 -> (list (pvec s/DwVal))
     (let* ((pmap (build-pos-del-map pos-dels file-path data-seq 0 (pvec-len pos-dels) (make-map)))
            (epr (build-eq-del-map eq-dels data-seq 0 (pvec-len eq-dels) nil (make-map) (make-map))))
-      (filter-deletes-lp rows 0 pmap (car epr) (cdr epr) nil)))
+      (if (and (fx= (map-len pmap) 0) (null (car epr)))
+        rows
+        (filter-deletes-lp rows 0 pmap (car epr) (cdr epr) nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Apache Iceberg REST Catalog Wire Protocol Codec (`v1/config`, `load-table`, CAS commit)
   ;; ---------------------------------------------------------------------------
 
-  ;; Escape JSON string special characters (`\"`, `\\`, and all control bytes < 0x20).
-  (def- json-esc-lp ((st str) (i i64) (n i64) (acc (list str))) -> str
+  ;; First byte at or after i that JSON escaping treats specially (a control byte, quote or
+  ;; backslash), or n. A direct scan serves both long plain paths and escape-dense strings,
+  ;; and it pulls no SIMD scanner into a compact client.
+  (def- json-plain-end ((st str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
-      (bytes-concat (reverse acc))
+      n
       (let ((b (byte st i)))
-        (cond
-          ((fx= b 34) (json-esc-lp st (fx+ i 1) n (cons "\\\"" acc)))
-          ((fx= b 92) (json-esc-lp st (fx+ i 1) n (cons "\\\\" acc)))
-          ((fx= b 10) (json-esc-lp st (fx+ i 1) n (cons "\\n" acc)))
-          ((fx= b 13) (json-esc-lp st (fx+ i 1) n (cons "\\r" acc)))
-          ((fx= b 9) (json-esc-lp st (fx+ i 1) n (cons "\\t" acc)))
-          ((fx< b 32)
-           (json-esc-lp st (fx+ i 1) n (cons (cat "\\u00" (_cu/hex-digit (fxshr b 4)) (_cu/hex-digit (fxand b 15))) acc)))
-          (t (json-esc-lp st (fx+ i 1) n (cons (sub st i (fx+ i 1)) acc)))))))
+        (if (or (fx< b 32) (fx= b 34) (fx= b 92)) i (json-plain-end st (fx+ i 1) n)))))
+
+  ;; Escape JSON string special characters (`\"`, `\\`, and all control bytes < 0x20) into sb,
+  ;; copying each plain span in one piece.
+  (def- json-esc-lp ((st str) (i i64) (n i64) (sb !strbuf)) -> str
+    (let ((j (if (fx< i n) (json-plain-end st i n) n)))
+      (if (fx>= j n)
+        (strbuf-to-str (if (fx> j i) (strbuf-push-slice! sb st i j) sb))
+        (let* ((b (byte st j))
+               ((s1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb st i j) sb))
+               (esc (cond
+                      ((fx= b 34) "\\\"")
+                      ((fx= b 92) "\\\\")
+                      ((fx= b 10) "\\n")
+                      ((fx= b 13) "\\r")
+                      ((fx= b 9) "\\t")
+                      (t (cat "\\u00" (_cu/hex-digit (fxshr b 4)) (_cu/hex-digit (fxand b 15)))))))
+          (json-esc-lp st (fx+ j 1) n (strbuf-push-str! s1 esc))))))
+
+  ;; Escape st for a JSON string, returning it untouched when nothing needs escaping.
+  (def- json-esc ((st str)) -> str
+    (let ((n (len st)))
+      (if (fx>= (if (fx> n 0) (json-plain-end st 0 n) 0) n)
+        st
+        (json-esc-lp st 0 n (strbuf-new (fx+ n 16))))))
 
   ;; Encode Iceberg REST Catalog `GET /v1/config` response JSON.
   (def dw-iceberg-rest-encode-config ((prefix str)) -> str
-    (cat "{\"defaults\":{\"prefix\":\"" (json-esc-lp prefix 0 (len prefix) nil) "\"},\"overrides\":{}}"))
+    (cat "{\"defaults\":{\"prefix\":\"" (json-esc prefix) "\"},\"overrides\":{}}"))
 
   ;; Encode Iceberg REST Catalog `GET /v1/namespaces/{ns}/tables/{tbl}` response JSON.
   (def dw-iceberg-rest-encode-load-table ((meta-loc str) (meta ice/DwIcebergMeta)) -> (res/Result str s/DwErr)
@@ -446,7 +451,7 @@
       (match (ice/dw-iceberg-encode-metadata meta)
         ((res/Err e) (res/Err e))
         ((res/Ok mj)
-         (res/Ok (cat "{\"metadata-location\":\"" (json-esc-lp meta-loc 0 (len meta-loc) nil)
+         (res/Ok (cat "{\"metadata-location\":\"" (json-esc meta-loc)
                       "\",\"metadata\":" mj "}"))))))
 
   ;; Find top-level (depth 1 inside outer `{...}`) JSON key `"key":`, returning value offset,
@@ -468,7 +473,7 @@
              ((or (fx= b 125) (fx= b 93)) (find-top-json-key js key (fx+ i 1) n (fx- depth 1) nil found))
              ((and (fx= depth 1) (fx= b 34))
               (let ((endq (fx+ (fx+ i 1) kl)))
-                (if (and (fx< (fx+ endq 1) n) (fx= (byte js endq) 34) (equal (sub js (fx+ i 1) endq) key))
+                (if (and (fx< (fx+ endq 1) n) (fx= (byte js endq) 34) (string-eq-at js (fx+ i 1) key))
                   (let ((p1 (_cu/sri-skip-ws js (fx+ endq 1) n)))
                     (if (and (fx< p1 n) (fx= (byte js p1) 58))
                       (if (fx>= found 0)
@@ -500,7 +505,7 @@
     (cond
       ((fx= pos -2) (res/Err (s/DwErrCorrupt "iceberg rest: duplicate top-level key in commit JSON")))
       ((or (fx< pos 0) (fx>= pos n)) (res/Err (s/DwErrCorrupt "iceberg rest: missing integer field")))
-      ((and allow-null (fx<= (fx+ pos 4) n) (equal (sub js pos (fx+ pos 4)) "null"))
+      ((and allow-null (fx<= (fx+ pos 4) n) (string-eq-at js pos "null"))
        (if (json-val-delim-ok-p js (fx+ pos 4) n)
          (res/Ok -1)
          (res/Err (s/DwErrCorrupt "iceberg rest: trailing characters after null"))))
@@ -537,32 +542,34 @@
 
   ;; Loop reading JSON string characters per RFC 8259: rejects unescaped control bytes (< 0x20), fails closed on
   ;; unknown or unsupported escapes (e.g. `\uXXXX`) instead of mis-decoding them, and requires a JSON value
-  ;; delimiter after the closing quote (like parse-jint), never trailing garbage.
+  ;; delimiter after the closing quote (like parse-jint), never trailing garbage. Plain spans copy in one
+  ;; piece, and a string without escapes is one slice of the request.
   (def- parse-jstr-lp ((js str) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
-    (if (fx>= i n)
-      (res/Err (s/DwErrCorrupt "iceberg rest: unterminated JSON string"))
-      (let ((b (byte js i)))
-        (cond
-          ((fx= b 34)
-           (if (json-val-delim-ok-p js (fx+ i 1) n)
-             (res/Ok (bytes-concat (reverse acc)))
-             (res/Err (s/DwErrCorrupt "iceberg rest: trailing characters after JSON string"))))
-          ((fx< b 32) (res/Err (s/DwErrCorrupt "iceberg rest: unescaped control byte in JSON string")))
-          ((fx= b 92)
-           (if (fx>= (fx+ i 1) n)
-             (res/Err (s/DwErrCorrupt "iceberg rest: dangling escape in JSON string"))
-             (let ((e (byte js (fx+ i 1))))
+    (let ((j (if (fx< i n) (json-plain-end js i n) n)))
+      (if (fx>= j n)
+        (res/Err (s/DwErrCorrupt "iceberg rest: unterminated JSON string"))
+        (let* ((b (byte js j))
+               (a1 (if (fx> j i) (cons (sub js i j) acc) acc)))
+          (cond
+            ((fx= b 34)
+             (if (json-val-delim-ok-p js (fx+ j 1) n)
+               (res/Ok (if (null acc) (sub js i j) (bytes-concat (reverse a1))))
+               (res/Err (s/DwErrCorrupt "iceberg rest: trailing characters after JSON string"))))
+            ((fx< b 32) (res/Err (s/DwErrCorrupt "iceberg rest: unescaped control byte in JSON string")))
+            ((fx>= (fx+ j 1) n)
+             (res/Err (s/DwErrCorrupt "iceberg rest: dangling escape in JSON string")))
+            (t
+             (let ((e (byte js (fx+ j 1))))
                (cond
-                 ((fx= e 34) (parse-jstr-lp js (fx+ i 2) n (cons "\"" acc)))
-                 ((fx= e 92) (parse-jstr-lp js (fx+ i 2) n (cons "\\" acc)))
-                 ((fx= e 47) (parse-jstr-lp js (fx+ i 2) n (cons "/" acc)))
-                 ((fx= e 98) (parse-jstr-lp js (fx+ i 2) n (cons (sub (bytes-u32 8) 0 1) acc)))
-                 ((fx= e 102) (parse-jstr-lp js (fx+ i 2) n (cons (sub (bytes-u32 12) 0 1) acc)))
-                 ((fx= e 110) (parse-jstr-lp js (fx+ i 2) n (cons "\n" acc)))
-                 ((fx= e 114) (parse-jstr-lp js (fx+ i 2) n (cons "\r" acc)))
-                 ((fx= e 116) (parse-jstr-lp js (fx+ i 2) n (cons "\t" acc)))
-                 (t (res/Err (s/DwErrUnsupported "iceberg rest: unsupported JSON escape sequence")))))))
-          (t (parse-jstr-lp js (fx+ i 1) n (cons (sub js i (fx+ i 1)) acc)))))))
+                 ((fx= e 34) (parse-jstr-lp js (fx+ j 2) n (cons "\"" a1)))
+                 ((fx= e 92) (parse-jstr-lp js (fx+ j 2) n (cons "\\" a1)))
+                 ((fx= e 47) (parse-jstr-lp js (fx+ j 2) n (cons "/" a1)))
+                 ((fx= e 98) (parse-jstr-lp js (fx+ j 2) n (cons (sub (bytes-u32 8) 0 1) a1)))
+                 ((fx= e 102) (parse-jstr-lp js (fx+ j 2) n (cons (sub (bytes-u32 12) 0 1) a1)))
+                 ((fx= e 110) (parse-jstr-lp js (fx+ j 2) n (cons "\n" a1)))
+                 ((fx= e 114) (parse-jstr-lp js (fx+ j 2) n (cons "\r" a1)))
+                 ((fx= e 116) (parse-jstr-lp js (fx+ j 2) n (cons "\t" a1)))
+                 (t (res/Err (s/DwErrUnsupported "iceberg rest: unsupported JSON escape sequence")))))))))))
 
   ;; True when byte b is an ASCII hexadecimal digit.
   (def- hexd-p ((b i64)) -> bool
