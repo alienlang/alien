@@ -82,7 +82,30 @@
                    ((res/Ok _) nil))))))
        (and ok-post ok-dup)))))
 
-;; Verifies 1500-entry O(1)-stack TAR roundtrip, PAX/USTAR-prefix/UTF-8, rehash fallback, dup/path checks, and ZIP roundtrip.
+;; Mirrors archive.aln zip-path-hash for 8-byte names.
+(def- w-zip-hash8 ((s str)) -> i64
+  (let* ((k 861740826845236827)
+         (x (fx* (fxxor 8 (fxxor (bytes-u32-at s 0) (fxshl (bytes-u32-at s 4) 29))) k)))
+    (fxand (fxshr (fx* (fxxor x (fxshr x 31)) k) 28) 4294967295)))
+
+;; Collects need 8-byte names probing from slot 120 of a 128-slot ZIP duplicate table, so probes wrap and exhaust their cap.
+(def- w-zip-colliding ((i i64) (need i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx<= need 0) (reverse acc)
+    (let ((nm (cat "n" (sub (str (fx+ 10000000 i)) 1 8))))
+      (if (fx= (fxand (w-zip-hash8 nm) 127) 120)
+        (w-zip-colliding (fx+ i 1) (fx- need 1) (cons (arc/archive-file nm "z") acc))
+        (w-zip-colliding (fx+ i 1) need acc)))))
+
+;; Roundtrips es through a stored ZIP and returns the entry count, or -1 on a duplicate path and -2 on any other failure.
+(def- w-zip-count ((es (list arc/ArchiveEntry))) -> i64
+  (match (arc/zip-pack-opts es (arc/make-zippackopts 0 0 ""))
+    ((res/Err _) -2)
+    ((res/Ok raw)
+     (match (arc/zip-unpack raw)
+       ((res/Ok out) (if (equal (arc/archiveentry-path (nth (fx- (length es) 1) out)) (arc/archiveentry-path (nth (fx- (length es) 1) es))) (length out) -2))
+       ((res/Err m) (if (fx>= (string-find m "duplicate path" 0) 0) -1 -2))))))
+
+;; Verifies 1500-entry O(1)-stack TAR roundtrip, PAX/USTAR-prefix/UTF-8, rehash fallback, dup/path checks, and ZIP roundtrips.
 (def main () -> i64 !io
   (let* ((es (mk-many 0 1500 nil))
          (ok-many
@@ -115,7 +138,10 @@
               (match (arc/zip-unpack raw)
                 ((res/Ok out) (and (fx= (len out) 1) (equal (arc/archiveentry-data (car out)) "zip-data")))
                 ((res/Err _) nil)))))
-         (all-ok (and ok-many dup-ok meta-ok zip-ok (check-lens 1 34) (check-rehash-fallback)
+         (hot (w-zip-colliding 0 44 nil))
+         (zip-dup-ok (and (fx= (w-zip-count es) 1500) (fx= (w-zip-count hot) 44)
+                          (fx= (w-zip-count (append hot (list (nth 12 hot)))) -1) (fx= (w-zip-count (append hot (list (nth 43 hot)))) -1)))
+         (all-ok (and ok-many dup-ok meta-ok zip-ok zip-dup-ok (check-lens 1 34) (check-rehash-fallback)
                       (not (arc/archive-safe-path? "../escape"))
                       (not (arc/archive-safe-path? "a//b")))))
     (if all-ok (progn (print "ARCHIVE_WASM32_OK") 0) (progn (print "ARCHIVE_WASM32_FAIL") 1))))

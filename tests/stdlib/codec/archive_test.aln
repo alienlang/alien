@@ -1866,6 +1866,263 @@
 (def- first-accepted ((ps (list str))) -> str
   (cond ((null ps) "") ((arc/archive-safe-path? (car ps)) (car ps)) (t (first-accepted (cdr ps)))))
 
+;; Maps f over xs in order on constant stack.
+(def- (map-onto a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+  (if (null xs) (reverse acc) (map-onto f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Days in month m of year y under the full Gregorian leap rule (reference calendar for the DOS date sweeps).
+(def- ref-month-days ((y i64) (m i64)) -> i64
+  (if (and (fx= m 2) (fx= (fxmod y 4) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))) 29
+    (nth (fx- m 1) (list 31 28 31 30 31 30 31 31 30 31 30 31))))
+
+;; Walks 1980-01-01 .. 2107-12-31 one day at a time, consing (unix-time . packed-dos) with a varied even time of day.
+(def- ref-dos-days ((k i64) (y i64) (m i64) (d i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx> y 2107)
+    (reverse acc)
+    (let* ((s (cond ((fx= (fxand k 7) 0) 0) ((fx= (fxand k 7) 1) 86398) (t (fx* 2 (fxmod (fx* k 7919) 43200)))))
+           (date (fxor (fxshl (fx- y 1980) 9) (fxor (fxshl m 5) d)))
+           (time (fxor (fxshl (fx/ s 3600) 11) (fxor (fxshl (fx/ (fxmod s 3600) 60) 5) (fx/ (fxmod s 60) 2))))
+           (e (cons (fx+ (fx+ 315532800 (fx* k 86400)) s) (fxor (fxshl date 16) time)))
+           (last-d (fx= d (ref-month-days y m)))
+           (last-m (and last-d (fx= m 12))))
+      (ref-dos-days (fx+ k 1)
+        (if last-m (fx+ y 1) y)
+        (cond
+          (last-m 1)
+          (last-d (fx+ m 1))
+          (t m))
+        (if last-d 1 (fx+ d 1))
+        (cons e acc)))))
+
+;; Turns reference days into empty files, using odd seconds on odd entries to pin the two-second truncation.
+(def- dos-day-files ((days (list (pair i64 i64))) (i i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (null days) (reverse acc)
+    (dos-day-files (cdr days) (fx+ i 1)
+      (cons (arc/archive-file-meta (cat "d" (str i)) "" 420 (fx+ (car (car days)) (fxand i 1))) acc))))
+
+;; Compares every central-directory DOS stamp from pos on with the reference days.
+(def- dos-stamps-ok? ((raw str) (pos i64) (days (list (pair i64 i64)))) -> bool
+  (cond
+    ((null days) (fx= (bytes-u32-at raw pos) 101010256))
+    ((not (fx= (bytes-u32-at raw (fx+ pos 12)) (cdr (car days)))) nil)
+    (t (dos-stamps-ok? raw (fx+ (fx+ pos 46) (fx+ (bytes-u16-at raw (fx+ pos 28)) (bytes-u16-at raw (fx+ pos 30)))) (cdr days)))))
+
+;; Joins stored entries and a central directory with a matching end record.
+(def- join-zip ((locals (list str)) (cds (list str))) -> str
+  (let* ((loc (bytes-concat locals)) (cd (bytes-concat cds)) (n (length cds)))
+    (bytes-concat (list loc cd (u32-le 101010256) (u16-le 0) (u16-le 0) (u16-le n) (u16-le n)
+                        (u32-le (len cd)) (u32-le (len loc)) (u16-le 0)))))
+
+;; Builds a stored archive with one empty file per packed DOS stamp and no extended timestamps.
+(def- dos-stamp-zip ((stamps (list i64)) (i i64) (off i64) (locals (list str)) (cds (list str))) -> str
+  (if (null stamps) (join-zip (reverse locals) (reverse cds))
+    (let* ((nm (cat "d" (str i))) (l (mk-stored-local nm "")) (c (mk-stored-cd nm "" off)))
+      (dos-stamp-zip (cdr stamps) (fx+ i 1) (fx+ off (len l)) (cons l locals)
+        (cons (patch-u32-at c 12 (car stamps)) cds)))))
+
+;; Lists entry mtimes, or nil on failure.
+(def- zip-mtimes ((r (res/Result (list arc/ArchiveEntry) str))) -> (list i64)
+  (match r ((res/Ok xs) (map-onto (lambda ((e arc/ArchiveEntry)) -> i64 (arc/archiveentry-mtime e)) xs nil)) ((res/Err _) nil)))
+
+;; Pins both DOS date conversions on every representable day, plus out-of-range clamps and invalid calendar fields.
+(def- t-zip-dos-calendar ((tl th/Tally)) -> th/Tally
+  (let* ((days (ref-dos-days 0 1980 1 1 nil))
+         (stored (arc/make-zippackopts 0 0 ""))
+         (packed (unwrap-str (arc/zip-pack-opts (dos-day-files days 0 nil) stored)))
+         (wide (arc/make-archiveunpackopts 65534 16 16 t))
+         (bare (dos-stamp-zip (map-onto (lambda ((p (pair i64 i64))) -> i64 (cdr p)) days nil) 0 0 nil nil))
+         (clamped (unwrap-str (arc/zip-pack-opts
+                    (dos-day-files (list (cons 0 0) (cons -2147483649 0) (cons 315532798 0) (cons 4354819198 0) (cons 4354819200 0) (cons 1152921504606846000 0)) 0 nil) stored)))
+         (stamp (lambda ((y i64) (m i64) (d i64) (hms i64)) -> i64
+                  (fxor (fxshl (fxor (fxshl (fx- y 1980) 9) (fxor (fxshl m 5) d)) 16) hms)))
+         (bad (list (funcall stamp 2100 2 29 0) (funcall stamp 2000 2 30 0) (funcall stamp 2001 2 29 0) (funcall stamp 2024 4 31 0)
+                    (funcall stamp 2024 6 31 0) (funcall stamp 2024 9 31 0) (funcall stamp 2024 11 31 0) (funcall stamp 2024 0 1 0)
+                    (funcall stamp 2024 13 1 0) (funcall stamp 2024 1 0 0) (funcall stamp 2024 1 1 (fxshl 24 11))
+                    (funcall stamp 2024 1 1 (fxshl 60 5)) (funcall stamp 2024 1 1 30)))
+         (lo 2162688) (hi (fxor (fxshl (funcall stamp 2107 12 31 0) 0) 49021)))
+    (->> tl
+      (th/ck "zip: calendar reference covers 46751 days" (fx= (length days) 46751))
+      (th/ck "zip: every DOS day packs to the reference stamp"
+        (dos-stamps-ok? packed (string-find packed (bytes-u32 33639248) 0) days))
+      (th/ck "zip: every DOS day unpacks to the reference Unix time"
+        (equal (zip-mtimes (arc/zip-unpack-opts bare wide)) (map-onto (lambda ((p (pair i64 i64))) -> i64 (car p)) days nil)))
+      (th/ck "zip: times outside 1980..2107 clamp to the first and last DOS stamps"
+        (dos-stamps-ok? clamped (string-find clamped (bytes-u32 33639248) 0)
+          (list (cons 0 lo) (cons 0 lo) (cons 0 lo) (cons 0 hi) (cons 0 hi) (cons 0 hi))))
+      (th/ck "zip: invalid DOS calendar fields decode to 0"
+        (equal (zip-mtimes (arc/zip-unpack (dos-stamp-zip bad 0 0 nil nil))) (map-onto (lambda ((_v i64)) -> i64 0) bad nil))))))
+
+;; Mirrors zip-path-hash for 8-byte names, so crafted names can share one duplicate-table slot.
+(def- zip-hash8 ((s str)) -> i64
+  (let* ((k 861740826845236827)
+         (x (fx* (fxxor 8 (fxxor (bytes-u32-at s 0) (fxshl (bytes-u32-at s 4) 29))) k)))
+    (fxand (fxshr (fx* (fxxor x (fxshr x 31)) k) 28) 4294967295)))
+
+;; Collects need distinct 8-byte names that start probing at slot want of a 128-slot table.
+(def- zip-colliding-names ((i i64) (need i64) (want i64) (acc (list str))) -> (list str)
+  (if (fx<= need 0) (reverse acc)
+    (let ((nm (cat "n" (sub (str (fx+ 10000000 i)) 1 8))))
+      (if (fx= (fxand (zip-hash8 nm) 127) want)
+        (zip-colliding-names (fx+ i 1) (fx- need 1) want (cons nm acc))
+        (zip-colliding-names (fx+ i 1) need want acc)))))
+
+;; Packs names as empty stored files and unpacks them, returning "ok <count>" or the error.
+(def- zip-names-result ((names (list str))) -> str
+  (let ((raw (unwrap-str (arc/zip-pack-opts (map-onto (lambda ((nm str)) -> arc/ArchiveEntry (arc/archive-file nm "")) names nil)
+                                            (arc/make-zippackopts 0 0 "")))))
+    (match (arc/zip-unpack raw)
+      ((res/Ok xs) (if (equal (map-onto (lambda ((e arc/ArchiveEntry)) -> str (arc/archiveentry-path e)) xs nil) names) (cat "ok " (str (length xs))) "wrong paths"))
+      ((res/Err m) m))))
+
+;; Checks that an n-byte path is a duplicate only of itself for every length lo..hi, on each side of the hash and tag cutoffs.
+;; fill adds distinct entries first: with none the archive is small enough for the list scan, with 6 it uses the hashed table.
+(def- zip-dup-lengths-ok? ((n i64) (hi i64) (fill (list str))) -> bool
+  (if (fx> n hi) t
+    (let* ((a (rep "k" n)) (b (cat (rep "k" (fx- n 1)) "j")) (c (cat "j" (rep "k" (fx- n 1))))
+           (uniq (append fill (if (fx= n 1) (list a b) (list a b c)))))
+      (and (equal (zip-names-result (append fill (list a "filler-name" a))) (cat "archive: duplicate path: " a))
+           (equal (zip-names-result uniq) (cat "ok " (str (length uniq))))
+           (zip-dup-lengths-ok? (fx+ n 1) hi fill)))))
+
+;; Pins the ZIP duplicate table (probe wrap, probe cap, overflow map), first-error order across decode passes, spans that
+;; overlap, and extended-timestamp fallback.
+(def- t-zip-index-pins ((tl th/Tally)) -> th/Tally
+  (let* ((fill (list "fill-1" "fill-2" "fill-3" "fill-4" "fill-5" "fill-6"))
+         (mid (zip-colliding-names 0 44 5 nil)) (wrap (zip-colliding-names 0 44 120 nil))
+         (stored (arc/make-zippackopts 0 0 ""))
+         (no-dup (arc/make-archiveunpackopts 100 100 100 nil))
+         (two (unwrap-str (arc/zip-pack-opts (list (arc/archive-file "one" "11111") (arc/archive-file "two" "22222")) stored)))
+         (c1 (find-sig-k two (bytes-u32 33639248) 0 1)) (l1 (find-sig-k two (bytes-u32 67324752) 0 1))
+         (bad-crc (patch-xor-byte two (string-find two "11111" 0) 1))
+         (la (mk-stored-local "a.txt" "alpha")) (lb (mk-stored-local "b.txt" "bravo"))
+         (ut (unwrap-str (arc/zip-pack-opts (list (arc/archive-file-meta "t" "" 420 1700000001)) stored)))
+         (ux (fx+ (string-find ut (bytes-u32 33639248) 0) 47)))
+    (->> tl
+      (th/ck "zip: 44 colliding paths pass the probe cap" (equal (zip-names-result mid) "ok 44"))
+      (th/ck "zip: 44 colliding paths wrap past the last slot" (equal (zip-names-result wrap) "ok 44"))
+      (th/ck "zip: duplicate of a table path is rejected"
+        (equal (zip-names-result (append mid (list (nth 31 mid)))) (cat "archive: duplicate path: " (nth 31 mid))))
+      (th/ck "zip: duplicate of the first and last overflow paths is rejected"
+        (and (equal (zip-names-result (append mid (list (nth 32 mid)))) (cat "archive: duplicate path: " (nth 32 mid)))
+             (equal (zip-names-result (append wrap (list (nth 43 wrap)))) (cat "archive: duplicate path: " (nth 43 wrap)))))
+      (th/ck "zip: duplicate of a path stored past the slot wrap is rejected"
+        (equal (zip-names-result (append wrap (list (nth 12 wrap)))) (cat "archive: duplicate path: " (nth 12 wrap))))
+      (th/ck "zip: a path is not a duplicate of a longer path with its prefix, by list scan or with one slot and tag"
+        (and (equal (zip-names-result (list "abcdefgh796538" "abcdefgh")) "ok 2")
+             (equal (zip-names-result (append fill (list "abcdefgh796538" "abcdefgh"))) "ok 8")))
+      (th/ck "zip: duplicates are exact for path lengths 1..80" (and (zip-dup-lengths-ok? 1 80 nil) (zip-dup-lengths-ok? 1 80 fill)))
+      (th/ck "zip: a directory and a file with one canonical path are duplicates"
+        (match (arc/zip-unpack (unwrap-str (arc/zip-pack-opts (list (arc/archive-dir "same/x") (arc/archive-file "same/x" "")) stored)))
+          ((res/Err m) (equal m "archive: duplicate path: same/x")) ((res/Ok _) nil)))
+      (ck-ok-ents "zip: duplicates are kept when the caller allows them" (list (arc/archive-file-meta "a.txt" "alpha" 420 315532800) (arc/archive-file-meta "a.txt" "alpha" 420 315532800))
+        (arc/zip-unpack-opts (join-zip (list la la) (list (mk-stored-cd "a.txt" "alpha" 0) (mk-stored-cd "a.txt" "alpha" (len la)))) no-dup))
+      (ck-err-ents "zip: two central headers sharing one local entry overlap" "archive: zip overlapping entries"
+        (arc/zip-unpack-opts (join-zip (list la lb) (list (mk-stored-cd "a.txt" "alpha" 0) (mk-stored-cd "a.txt" "alpha" 0))) no-dup))
+      (ck-err-ents "zip: a repeated last entry overlaps even though it ends at the central directory" "archive: zip overlapping entries"
+        (arc/zip-unpack-opts (join-zip (list la lb) (list (mk-stored-cd "a.txt" "alpha" 0) (mk-stored-cd "b.txt" "bravo" (len la)) (mk-stored-cd "b.txt" "bravo" (len la)))) no-dup))
+      (th/ck "zip: distinct paths with one slot and one tag are not duplicates"
+        (and (fx= (fxand (fxxor (zip-hash8 "n0000047") (zip-hash8 "n0001558")) 4294836255) 0)
+             (equal (zip-names-result (append fill (list "n0000047" "n0001558"))) "ok 8")))
+      (th/ck "zip: stored archive bytes with a directory, set-id bits, UTF-8 name, and pre-1980 and post-2038 times match the golden crc"
+        (let ((g (unwrap-str (arc/zip-pack-opts
+                               (list (arc/archive-dir-meta "d" 493 1700000000) (arc/archive-file-meta "d/a.txt" "hello" 420 1)
+                                     (arc/archive-file-meta (cat "caf" (bytes-byte 195) (bytes-byte 169)) "x" 2541 4000000000))
+                               (arc/make-zippackopts 0 0 "note")))))
+          (and (fx= (len g) 324) (fx= (z/crc32 g) 1764080176))))
+      (ck-err-ents "zip: a skipped local entry is a gap" "archive: zip unreferenced data or polyglot gap"
+        (arc/zip-unpack (join-zip (list la lb) (list (mk-stored-cd "b.txt" "bravo" (len la))))))
+      (ck-err-ents "zip: payload crc fails alone" "archive: zip crc-32 mismatch" (arc/zip-unpack bad-crc))
+      (ck-err-ents "zip: a later local header error precedes an earlier crc error" "archive: zip bad local header signature"
+        (arc/zip-unpack (patch-xor-byte bad-crc l1 1)))
+      (ck-err-ents "zip: a later central header error precedes an earlier local error" "archive: zip bad central directory signature"
+        (arc/zip-unpack (patch-xor-byte (patch-xor-byte bad-crc 0 1) c1 1)))
+      (th/ck "zip: extended timestamp wins, then DOS time without its flag or id"
+        (and (equal (zip-mtimes (arc/zip-unpack ut)) (list 1700000001))
+             (equal (zip-mtimes (arc/zip-unpack (patch-xor-byte ut (fx+ ux 4) 1))) (list 1700000000))
+             (equal (zip-mtimes (arc/zip-unpack (patch-xor-byte ut ux 1))) (list 1700000000)))))))
+
+;; Appends extra bytes ex to an empty-payload ZIP header whose u16 extra length sits at at.
+(def- with-extra ((hdr str) (at i64) (ex str)) -> str
+  (cat (patch-str hdr at (u16-le (len ex))) ex))
+
+;; Unpacks one empty stored file "e" with extra ex in both headers.
+(def- unpack-extra ((ex str)) -> (res/Result (list arc/ArchiveEntry) str)
+  (arc/zip-unpack (join-zip (list (with-extra (mk-stored-local "e" "") 28 ex)) (list (with-extra (mk-stored-cd "e" "" 0) 30 ex)))))
+
+;; Pins each ZIP rejection that only one header field triggers, with every other field valid.
+(def- t-zip-header-mutations ((tl th/Tally)) -> th/Tally
+  (let* ((la (mk-stored-local "a.txt" "alpha")) (lb (mk-stored-local "b.txt" "bravo"))
+         (ca (mk-stored-cd "a.txt" "alpha" 0)) (cb (mk-stored-cd "b.txt" "bravo" (len la)))
+         (ok (join-zip (list la lb) (list ca cb))) (p (fx- (len ok) 22))
+         (try-ab (lambda ((l str) (c str)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack (join-zip (list l lb) (list c cb)))))
+         (lim (lambda ((n i64) (eb i64) (tb i64)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack-opts ok (arc/make-archiveunpackopts n eb tb t))))
+         (dir-attr (fxshl 16877 16)) (cdir (lambda ((nm str)) -> str (patch-u32-at (mk-stored-cd nm "" 0) 38 dir-attr)))
+         (dd (cat (patch-str (mk-stored-local "a.txt" "alpha") 6 (u16-le 8)) (u32-le (z/crc32 "alpha")) (u32-le 5) (u32-le 5)))
+         (cdd (patch-str ca 8 (u16-le 8)))
+         (sdd (cat (sub dd 0 (fx- (len dd) 12)) (u32-le 134695760) (sub dd (fx- (len dd) 12) (len dd))))
+         (dd-bad "archive: zip invalid or mismatched data descriptor") (m1 (z/deflate-compress "alpha"))
+         (upath (lambda ((crc i64) (nm str)) -> str (cat (u16-le 28789) (u16-le (fx+ 5 (len nm))) (bytes-byte 1) (u32-le crc) nm)))
+         (sig (bytes-u32 101010256)) (cmt (unwrap-str (arc/zip-pack-opts (list (arc/archive-file "c" "")) (arc/make-zippackopts 0 0 "abcdefghijkl")))))
+    (->> tl
+      (ck-ok-ents "zip: unmutated header fixture decodes"
+        (list (arc/archive-file-meta "a.txt" "alpha" 420 315532800) (arc/archive-file-meta "b.txt" "bravo" 420 315532800)) (arc/zip-unpack ok))
+      (ck-err-ents "zip: max-entries applies to the end record" "archive: entry count exceeds max-entries" (funcall lim 1 5 10))
+      (ck-err-ents "zip: max-entry-bytes applies per entry" "archive: entry size exceeds max-entry-bytes" (funcall lim 2 4 100))
+      (ck-err-ents "zip: max-total-bytes applies to the sum" "archive: total size exceeds max-total-bytes" (funcall lim 2 5 9))
+      (th/ck "zip: exact limits are allowed" (match (funcall lim 2 5 10) ((res/Ok xs) (fx= (length xs) 2)) ((res/Err _) nil)))
+      (ck-err-ents "zip: central directory disk number must be 0" "archive: zip multi-disk" (arc/zip-unpack (patch-xor-byte ok (fx+ p 6) 1)))
+      (ck-err-ents "zip: an undercounted central directory has trailing bytes" "archive: zip trailing bytes inside central directory"
+        (arc/zip-unpack (patch-str ok (fx+ p 8) (cat (u16-le 1) (u16-le 1)))))
+      (ck-err-ents "zip: a zero-entry archive must hold no data" "archive: zip unreferenced data or polyglot gap"
+        (arc/zip-unpack (patch-str ok (fx+ p 8) (cat (u16-le 0) (u16-le 0)))))
+      (ck-err-ents "zip: a comment may not start with the end record signature" "archive: zip comment contains EOCD signature"
+        (arc/zip-unpack (patch-str cmt (fx- (len cmt) 12) sig)))
+      (ck-err-ents "zip: a comment may not end with the end record signature" "archive: zip comment contains EOCD signature"
+        (arc/zip-unpack (patch-str cmt (fx- (len cmt) 4) sig)))
+      (ck-err-ents "zip: compression method 1 is rejected even when its payload is valid DEFLATE" "archive: zip unsupported compression method: 1"
+        (arc/zip-unpack (raw-zip-1 "m" "m" 0 0 1 1 (z/crc32 "alpha") (z/crc32 "alpha") (len m1) (len m1) 5 5 m1 "" 0 "" "" "")))
+      (ck-err-ents "zip: a socket entry is rejected" "archive: zip unsupported special or symlink entry"
+        (funcall try-ab la (patch-u32-at ca 38 (fxshl 49572 16))))
+      (ck-err-ents "zip: encryption in the local header alone is rejected" "archive: zip encrypted local header unsupported"
+        (funcall try-ab (patch-xor-byte la 6 1) ca))
+      (ck-err-ents "zip: payload may not run into the central directory" "archive: zip local entry payload exceeds central directory offset"
+        (arc/zip-unpack (join-zip (list la (patch-str lb 18 (cat (u32-le 6) (u32-le 6)))) (list ca (patch-str cb 20 (cat (u32-le 6) (u32-le 6)))))))
+      (ck-err-ents "zip: a local name may not swap a directory slash" "archive: zip local/central header filename mismatch"
+        (arc/zip-unpack (join-zip (list (mk-stored-local "dx" "")) (list (funcall cdir "d/")))))
+      (ck-err-ents "zip: a local name may not add a directory slash" "archive: zip local/central header filename mismatch"
+        (arc/zip-unpack (join-zip (list (mk-stored-local "d/" "")) (list (funcall cdir "d")))))
+      (ck-ok-ents "zip: a data descriptor may leave local sizes set"
+        (list (arc/archive-file-meta "a.txt" "alpha" 420 315532800)) (arc/zip-unpack (join-zip (list dd) (list cdd))))
+      (ck-ok-ents "zip: a data descriptor may leave local sizes zero"
+        (list (arc/archive-file-meta "a.txt" "alpha" 420 315532800)) (arc/zip-unpack (join-zip (list (patch-str dd 14 (zeros 12))) (list cdd))))
+      (th/ck "zip: a data descriptor does not excuse any nonzero mismatched local crc or size"
+        (and (zip-dd-mismatch? dd cdd 14) (zip-dd-mismatch? dd cdd 18) (zip-dd-mismatch? dd cdd 22)))
+      (th/ck "zip: a data descriptor with a signature must repeat the central crc and both sizes"
+        (and (zip-sig-dd-is? sdd cdd 0 "") (zip-sig-dd-is? sdd cdd 12 dd-bad) (zip-sig-dd-is? sdd cdd 8 dd-bad) (zip-sig-dd-is? sdd cdd 4 dd-bad)))
+      (ck-ok-ents "zip: a matching Unicode Path field is accepted"
+        (list (arc/archive-file-meta "e" "" 420 315532800)) (unpack-extra (funcall upath (z/crc32 "e") "e")))
+      (ck-err-ents "zip: a stale Unicode Path crc is rejected" "archive: zip unicode path extra field mismatch"
+        (unpack-extra (funcall upath (fxxor 1 (z/crc32 "e")) "e")))
+      (ck-err-ents "zip: a different Unicode Path name is rejected" "archive: zip unicode path extra field mismatch"
+        (unpack-extra (funcall upath (z/crc32 "e") "f")))
+      (ck-err-ents "zip: a 9-byte extra that is not a timestamp is still bounds-checked" "archive: zip extra field out of bounds"
+        (unpack-extra (cat (u16-le 21589) (u16-le 6) "vwxyz")))
+      (th/ck "zip: a timestamp field too short for an mtime falls back to DOS time"
+        (equal (zip-mtimes (unpack-extra (cat (u16-le 21589) (u16-le 1) (bytes-byte 1) (u16-le 7) (u16-le 0)))) (list 315532800)))
+      (th/ck "zip: a timestamp after another extra field is found, before trailing zero padding"
+        (equal (zip-mtimes (unpack-extra (cat (u16-le 7) (u16-le 2) "zz" (u16-le 21589) (u16-le 5) (bytes-byte 1) (u32-le 4294967295) (zeros 3)))) (list -1))))))
+
+;; Flips one bit of the local u32 at at and requires the size or crc mismatch error.
+(def- zip-dd-mismatch? ((l str) (c str) (at i64)) -> bool
+  (match (arc/zip-unpack (join-zip (list (patch-xor-byte l at 2)) (list c)))
+    ((res/Err m) (equal m "archive: zip local/central header size or crc mismatch")) ((res/Ok _) nil)))
+
+;; Flips one bit of the u32 that starts back bytes before the end of local entry l (0 flips nothing) and requires want,
+;; where "" means the archive unpacks.
+(def- zip-sig-dd-is? ((l str) (c str) (back i64) (want str)) -> bool
+  (match (arc/zip-unpack (join-zip (list (if (fx= back 0) l (patch-xor-byte l (fx- (len l) back) 2))) (list c)))
+    ((res/Err m) (equal m want)) ((res/Ok _) (equal want ""))))
+
 ;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
 (def main () -> str
   (let* ((t0 (th/make-tally 0 nil))
@@ -1892,7 +2149,10 @@
                (t-r5-r2-audit-mutant-pins)
                (t-zip-par)
                (t-span-and-header-pins)
-               (t-windows-device-names))))
+               (t-windows-device-names)
+               (t-zip-dos-calendar)
+               (t-zip-index-pins)
+               (t-zip-header-mutations))))
     (if (null (th/tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n t1)))
       (cat "FAIL (" (str (length (th/tally-fails t1))) "/" (str (th/tally-n t1)) "): "
