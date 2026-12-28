@@ -2,6 +2,10 @@
 ;;; them into the table. A shared-runtime object cannot make its own callbacks, and a static link cannot find
 ;;; its exports with dlsym, so the linker fills this table instead.
 
+;; Shared JNI and GLES3 fixture words. Word 11 starts at ABI version 1; word 10 holds the init fault.
+(static-data state (array i64 17) (0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0))
+(const-ptr-table state-address ((static-addr state)))
+
 (const-ptr-table callbacks
   ((link-addr mock_exception_clear) (link-addr mock_get_array_length) (link-addr mock_new_byte_array)
    (link-addr mock_get_byte_region) (link-addr mock_set_byte_region) (link-addr mock_set_short_region)
@@ -9,3 +13,12 @@
 
 ;; Address of callback i. The table reference checks the index.
 (def jni_test_callback ((i i64)) -> i64 (return (table-ref callbacks i)))
+
+;; Return the same process-wide recorder and fault controls to every mock.
+(def jni_test_state () -> i64 (return (table-ref state-address 0)))
+
+;; Mark initialization on success. The C ABI caller reads the result as an int32_t.
+(def jni_test_init () -> i64
+  (let ((status i64 (table-ref state 10)))
+    (if (= status 0) (table-set! state 0 1))
+    (return (sar (shl status 32) 32))))
