@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_dlpack
 ;;; tests/ml/rt_aln/cuda/cuda_dlpack_ops_test.aln -- DLPack import, export and tensor lifecycle against a strict mock.
 ;;;
 ;;; The mock logs every call that can reach a driver, so a test can compare the reply with the exact call
