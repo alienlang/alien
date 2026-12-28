@@ -292,7 +292,9 @@
     (and (check (fx= (m/rule-at m -1 0) -1) "rule-at negative a rejected")
          (check (fx= (m/rule-at m 0 -1) -1) "rule-at negative b rejected")
          (check (fx= (m/rule-at m 1048576 0) -1) "rule-at a>=2^20 rejected")
-         (check (fx= (m/rule-at m 0 1048576) -1) "rule-at b>=2^20 rejected"))))
+         (check (fx= (m/rule-at m 0 1048576) -1) "rule-at b>=2^20 rejected")
+         ;; These would alias the trained rule 97,98 if bit 20 of either ID leaked into the packed pair key.
+         (check (and (fx> (m/rule-at m 97 98) -1) (fx= (m/rule-at m 96 1048674) -1) (fx= (m/rule-at m 1048673 98) -1)) "oversized ID aliases no rule"))))
 
 ;; Builds n distinct valid 4-char Base64 .tiktoken rank lines starting at ID 1000 for O(1)-stack loader stress.
 (def- mk-tiktoken-lines ((i i64) (n i64) (sb !strbuf)) -> str
@@ -682,12 +684,250 @@
          (check (packed-ids? m (cat (sub fill 0 10) inv "a") (b/Ordinary) (list 610 97)) "punctuation outside ASCII joins the run before it")
          (runs m fill tails 0 0) (runs m (cat " " fill) tails 0 0))))
 
-;; Runs all cases under the same no-capabilities compile and execution path.
+;; Picks the lowest-ranked adjacent pair of xs, leftmost on a tie, as (rank . index). An empty sep looks up the
+;; joined bytes, as rank BPE does, and a newline looks up an explicit left-right rule.
+(def- naive-best ((r (map str i64)) (sep str) (xs (list str)) (i i64) (best (pair i64 i64))) -> (pair i64 i64)
+  (if (or (null xs) (null (cdr xs))) best
+    (let ((rank (get-or r (cat (car xs) sep (cadr xs)) 1048576)))
+      (naive-best r sep (cdr xs) (fx+ i 1) (if (fx< rank (car best)) (cons rank i) best)))))
+
+;; Joins the pair at index k.
+(def- naive-join ((xs (list str)) (k i64) (left (list str))) -> (list str)
+  (if (fx= k 0) (append (reverse left) (cons (cat (car xs) (cadr xs)) (cddr xs)))
+    (naive-join (cdr xs) (fx- k 1) (cons (car xs) left))))
+
+;; Packs the ID of each remaining symbol.
+(def- naive-pack ((ids (map str i64)) (xs (list str)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (naive-pack ids (cdr xs) (strbuf-push-u32! out (get-or ids (car xs) 0)))))
+
+;; Textbook quadratic BPE over immutable lists. It shares no table, scratch buffer or cache with the encoder.
+(def- naive-bpe ((r (map str i64)) (ids (map str i64)) (sep str) (xs (list str))) -> str
+  (let ((best (naive-best r sep xs 0 (cons 1048576 0))))
+    (if (fx= (car best) 1048576) (naive-pack ids xs (strbuf-new 16))
+      (naive-bpe r ids sep (naive-join xs (cdr best) nil)))))
+
+;; Splits a piece into its single-byte symbols.
+(def- symbols ((s str) (i i64) (out (list str))) -> (list str)
+  (if (fx< i 0) out (symbols s (fx- i 1) (cons (sub s i (fx+ i 1)) out))))
+
+;; One word of w letters from a..h. A linear congruential sequence keeps words of one width distinct.
+(def- cache-word ((w i64) (x i64) (out !strbuf)) -> str
+  (if (fx= w 0) (strbuf-to-str out)
+    (cache-word (fx- w 1) (fxand (fx+ (fx* x 1103515245) 12345) 2147483647) (strbuf-push-byte! out (fx+ 97 (fxand (fxshr x 16) 7))))))
+
+;; Newline-separated words of every width up to top, and the IDs the reference gives them. whole enables the
+;; whole-piece shortcut of the rank and ignore_merges modes.
+(def- cache-doc ((r (map str i64)) (ids (map str i64)) (sep str) (whole bool) (w i64) (top i64)
+                 (doc !strbuf) (want !strbuf)) -> (pair str str)
+  (if (fx> w top) (cons (strbuf-to-str doc) (strbuf-to-str want))
+    (let* ((s (cache-word w (fx* w 7919) (strbuf-new w))) (id (if whole (get-or ids s -1) -1))
+           (packed (if (fx>= id 0) (bytes-u32 id) (naive-bpe r ids sep (symbols s (fx- w 1) nil)))))
+      (cache-doc r ids sep whole (fx+ w 1) top (strbuf-push-byte! (strbuf-push-str! doc s) 10)
+        (strbuf-push-u32! (strbuf-push-str! want packed) 10)))))
+
+;; Pads the vocabulary past 512 IDs with two-byte tokens no word contains, which turns on the direct pair table.
+(def- pair-filler ((i i64) (out (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx= i 300) out
+    (pair-filler (fx+ i 1) (cons (cons (cat (bytes-byte (fx+ 200 (fx/ i 20))) (bytes-byte (fx+ 200 (fxmod i 20)))) (fx+ 700 i)) out))))
+
+;; Every width around the cache limits (7/8, 48/49 and 96/97 bytes), three times over, so each piece is solved once
+;; and then replayed as one, two, three or more IDs. A special between copies must not disturb the cache, and
+;; copies padded across each cache size must agree too.
+(def- replay? ((m b/BpeModel) (doc str) (want str) (what str)) -> bool
+  (let* ((sp (ok (b/bpe-with-specials m (list (cons "<|x|>" 2000))))) (mark (bytes-u32 2000))
+         (again (ok (b/bpe-decode-binary (ok (b/bpe-encode-binary sp)) (b/bpe-default-limits))))
+         (doc3 (cat doc doc doc)) (want3 (cat want want want)))
+    (and (check (equal (ok (b/bpe-encode-packed m doc3 (b/Ordinary))) want3) (cat what " replays every width"))
+         (check (equal (ok (b/bpe-encode-packed sp (cat doc "<|x|>" doc "<|x|><|x|>" doc) (b/AllowAll))) (cat want mark want mark mark want))
+           (cat what " replays across specials"))
+         (check (equal (ok (b/bpe-encode-packed again (cat doc "<|x|>" doc) (b/AllowAll))) (cat want mark want)) (cat what " after a wire round trip"))
+         (check (equal (ok (b/bpe-encode-packed m (th/rep-into doc3 9 (strbuf-new 140000)) (b/Ordinary))) (th/rep-into want3 9 (strbuf-new 400000)))
+           (cat what " with the largest cache"))
+         (check (equal doc3 (ok (b/bpe-decode-bytes m (bm/packed-to-ids want3)))) (cat what " decodes"))
+         (check (and (equal (ok (b/bpe-encode-packed m "" (b/Ordinary))) "") (equal (ok (b/bpe-encode-packed m "a" (b/Ordinary))) (bytes-u32 97)))
+           (cat what " on empty and one-byte text")))))
+
+;; Checks the piece cache of both encode loops against the quadratic reference in every model mode and split.
+(def- piece-cache-tests ((l b/BpeLimits)) -> bool
+  (let* ((w10 (cache-word 10 79190 (strbuf-new 10))) (w60 (cache-word 60 475140 (strbuf-new 60)))
+         (toks (list (cons "ab" 256) (cons "cd" 257) (cons "abcd" 258) (cons "ef" 259) (cons "gh" 260) (cons "efgh" 261) (cons "ha" 262)
+                     (cons "bab" 263) (cons "dd" 264) (cons "ddd" 265) (cons "ca" 266) (cons "cab" 267) (cons w10 268) (cons w60 269)))
+         (sparse (byte-ranks 0 toks)) (dense (byte-ranks 0 (pair-filler 0 toks))) (ids (map-of sparse (map)))
+         (rules (list (vec 101 102 259) (vec 97 98 256) (vec 99 100 257) (vec 256 257 258) (vec 103 104 260) (vec 259 260 261)
+                      (vec 104 97 262) (vec 98 256 263) (vec 100 100 264) (vec 264 100 265) (vec 99 97 266) (vec 99 256 267)))
+         (rkeys (map-of (list (cons "e\nf" 0) (cons "a\nb" 1) (cons "c\nd" 2) (cons "ab\ncd" 3) (cons "g\nh" 4) (cons "ef\ngh" 5)
+                              (cons "h\na" 6) (cons "b\nab" 7) (cons "d\nd" 8) (cons "dd\nd" 9) (cons "c\na" 10) (cons "c\nab" 11)) (map)))
+         (rank (cache-doc ids ids "" t 1 100 (strbuf-new 5200) (strbuf-new 20800)))
+         (rule (cache-doc rkeys ids "\n" nil 1 100 (strbuf-new 5200) (strbuf-new 20800)))
+         (ign (cache-doc rkeys ids "\n" t 1 100 (strbuf-new 5200) (strbuf-new 20800))))
+    (and (check (and (not (equal (cdr rank) (cdr rule))) (not (equal (cdr rule) (cdr ign)))) "the three references differ")
+         (replay? (ok (m/build-model sparse nil nil (pre/Cl100k) 0 l)) (car rank) (cdr rank) "sparse cl100k")
+         (replay? (ok (m/build-model dense nil nil (pre/Cl100k) 0 l)) (car rank) (cdr rank) "dense cl100k")
+         (replay? (ok (m/build-model sparse nil nil (pre/Gpt2) 0 l)) (car rank) (cdr rank) "sparse GPT-2")
+         (replay? (ok (m/build-model dense nil nil (pre/O200k) 0 l)) (car rank) (cdr rank) "dense o200k")
+         (replay? (ok (m/build-model sparse nil rules (pre/Gpt2) 1 l)) (car rule) (cdr rule) "explicit rules")
+         (replay? (ok (m/build-model sparse nil rules (pre/Cl100k) 2 l)) (car ign) (cdr ign) "ignore_merges"))))
+
+;; Collects entries into a lookup map.
+(def- map-of ((xs (list (pair str i64))) (out (!map str i64))) -> (map str i64)
+  (if (null xs) out (map-of (cdr xs) (put out (car (car xs)) (cdr (car xs))))))
+
+;; A cached piece never hides an error: every width of a word with a missing byte fails after the cache is warm,
+;; and piece limits inside the cached range still reject the first byte past them.
+(def- cache-error-tests ((l b/BpeLimits) (w i64)) -> bool
+  (if (fx> w 100) t
+    (let* ((m (ok (m/build-model (list (cons "a" 0) (cons "b" 1) (cons "ab" 2) (cons " " 3)) nil (list (vec 0 1 2)) (pre/Gpt2) 1 l)))
+           (warm (th/rep-into " abab" 40 (strbuf-new 200))) (word (sub (th/rep-pow2 "ab" 6) 0 w))
+           (lim (b/make-bpe-limits 4096 4096 w 300 300 16 4096 8 4096))
+           (cl (ok (m/build-model (byte-ranks 0 nil) nil nil (pre/Cl100k) 0 lim))) (p (if (fx< w 3) w 3))
+           (pad (th/rep-into (cat "\n" (sub "abc" 0 p)) 32 (strbuf-new 128))))
+      (and (check (fails-with (b/bpe-encode-packed m (cat warm " " word "z" warm) (b/Ordinary)) "bpe: byte is absent from the vocabulary")
+             (cat "missing byte after " (str w)))
+           (check (fails-with (b/bpe-encode-packed cl (cat pad "\n" word "a" pad) (b/Ordinary)) "bpe: piece exceeds limit") (cat "piece limit " (str w)))
+           (check (match (b/bpe-encode-packed cl (cat pad "\n" word pad) (b/Ordinary)) ((res/Ok ids) (fx= (len ids) (fx* 4 (fx+ (fx+ w 1) (fxshl (fx+ p 1) 6))))) ((res/Err _) nil))
+             (cat "piece at limit " (str w)))
+           (cache-error-tests l (fx+ w 1))))))
+
+;; Doubles a row and its IDs six times, so a cached copy decides almost every piece.
+(def- repeats? ((m b/BpeModel) (s str) (ids (list i64)) (what str)) -> bool
+  (let ((one (cat-ids ids (strbuf-new 32))))
+    (check (equal (ok (b/bpe-encode-packed m (th/rep-pow2 s 6) (b/Ordinary))) (th/rep-pow2 one 6)) what)))
+
+;; Packs a list of IDs.
+(def- cat-ids ((ids (list i64)) (out !strbuf)) -> str
+  (if (null ids) (strbuf-to-str out) (cat-ids (cdr ids) (strbuf-push-u32! out (car ids)))))
+
+;; Cached values must keep ID 0 in second place and every bit of a large third ID. Words that share the cache hash
+;; must stay apart: one pair differs only between the hashed ends, the other only in width.
+(def- cache-value-tests ((l b/BpeLimits) (p pre/Pattern)) -> bool
+  (let* ((ranks (map-swap (byte-ranks 0 (list (cons "wx" 256) (cons "qr" 20001) (cons "st" 20002) (cons "abcdefghi" 300) (cons "abcdefghiinhodba" 301))) nil))
+         (m (ok (m/build-model ranks nil nil p 0 l))))
+    (and (repeats? m "wxz\n" (list 256 0 10) "cached pair ending in ID 0")
+         (repeats? m "wxzqr\n" (list 256 0 20001 10) "cached triple with a large last ID")
+         (repeats? m "stqrz\nqrzwxst\n" (list 20002 20001 0 10 20001 0 256 20002 10) "cached triple and quadruple")
+         (repeats? m "ABCDEFGHIwxKLMNOPQ\nABCDEFGHIstKLMNOPQ\n"
+           (list 65 66 67 68 69 70 71 72 73 256 75 76 77 78 79 80 81 10 65 66 67 68 69 70 71 72 73 20002 75 76 77 78 79 80 81 10) "same hash, different middle")
+         (repeats? m "abcdefghi\nabcdefghiinhodba\n" (list 300 10 301 10) "same hash, different width"))))
+
+;; A cached long piece is confirmed at its stored position. In each text a second word of the same width spells the bytes
+;; one place before or after the first, so a key that is off by one replays the wrong IDs. The first two pairs share a
+;; hash. The last two only collide when the hashed bytes shift along with the position.
+(def- shifted-key-tests ((m b/BpeModel) (sp (list (pair str i64))) (k i64)) -> bool
+  (if (fx= k 4) t
+    (let* ((pad (th/rep-into "\nabc" 16 (strbuf-new 64))) (tabs (sub (th/rep-pow2 "\t" 4) 0 9))
+           (body (at (vec "\nit'shalwawqd\nshalwawq" "\nvapqnaepXYZ\napqnaepX" "\nit'ssssssssb\nit'sssssssss"
+                       (cat " " (sub tabs 0 8) "a" tabs "a")) k))
+           (s (cat pad body pad)))
+      (and (check (equal (ok (b/bpe-encode-packed m s (b/AllowAll))) (naive-packed sp s 0 (strbuf-new 1024))) (cat "cached position off by one, text " (str k)))
+           (shifted-key-tests m sp (fx+ k 1))))))
+
+;; Runs the shifted texts on a byte vocabulary, whose expected IDs are the bytes themselves.
+(def- shifted-keys ((l b/BpeLimits) (p pre/Pattern)) -> bool
+  (let ((sp (list (cons "XYZ" 300)))) (shifted-key-tests (ok (m/build-model (byte-ranks 0 nil) sp nil p 0 l)) sp 0)))
+
+;; Exchanges the IDs of the bytes NUL and z.
+(def- map-swap ((xs (list (pair str i64))) (out (list (pair str i64)))) -> (list (pair str i64))
+  (if (null xs) (reverse out)
+    (let ((id (cdr (car xs))))
+      (map-swap (cdr xs) (cons (cons (car (car xs)) (cond ((fx= id 0) 122) ((fx= id 122) 0) (t id))) out)))))
+
+;; A one-byte piece limit also binds the two-byte pieces that a dense model reads straight from its pair table.
+(def- one-byte-limit-test ((l b/BpeLimits)) -> bool
+  (let ((m (ok (m/build-model (byte-ranks 0 (pair-filler 0 (list (cons "ab" 256)))) nil nil (pre/Cl100k) 0
+                 (b/make-bpe-limits 4096 64 1 2000 2000 16 4096 8 64)))))
+    (check (and (fails-with (b/bpe-encode-packed m "ab" (b/Ordinary)) "bpe: piece exceeds limit") (packed-ids? m "a" (b/Ordinary) (list 97)))
+      "piece limit of one byte")))
+
+;; Vocabulary of one token for every length 2..40 plus 1024, with IDs 256 + length and 1280.
+(def- length-tokens ((n i64) (base str) (out (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx> n 40) (cons (cons base 1280) out)
+    (length-tokens (fx+ n 1) base (cons (cons (sub base 0 n) (fx+ 256 n)) out))))
+
+;; One long token at the start, middle or end of a short-token stream must leave both sides intact, and an error
+;; after it must keep its own message. at counts the short tokens before it out of 300.
+(def- lone-long-decode ((m b/BpeModel) (base str) (n i64) (at i64)) -> bool
+  (cond
+    ((fx> n 41) t)
+    ((fx> at 300) (lone-long-decode m base (fx+ n 1) 0))
+    (t (let* ((id (if (fx= n 41) 1280 (fx+ 256 n))) (tok (if (fx= n 41) base (sub base 0 n)))
+              (ids (i32-vec-set (fill-ids (i32-vec-make 301 0) 0 0 301 0 65) at id))
+              (as (th/rep-into "A" 300 (strbuf-new 300))) (want (cat (sub as 0 at) tok (sub as at 300))))
+         (and (check (equal (ok (b/bpe-decode-bytes m ids)) want) (cat "token of length " (str n) " at " (str at)))
+              (check (or (fx= at 300)
+                         (and (err-eq? (b/bpe-decode-bytes m (i32-vec-set ids 300 5000)) "bpe: token ID is out of range")
+                              (err-eq? (b/bpe-decode-bytes m (i32-vec-set ids 300 1000)) "bpe: token ID is not assigned"))) "error after a long token")
+              (lone-long-decode m base n (fx+ at 75)))))))
+
+;; Decodes streams whose average token length sits on each side of the long-token switch, at an exact byte limit
+;; and one byte past it.
+(def- mean-length-decode ((ranks (list (pair str i64))) (base str) (n i64)) -> bool
+  (if (fx> n 20) t
+    (let* ((want (th/rep-into (sub base 0 n) 400 (strbuf-new 8000))) (ids (fill-ids (i32-vec-make 400 0) 0 0 400 0 (fx+ 256 n)))
+           (exact (ok (m/build-model ranks nil nil (pre/Raw) 0 (b/make-bpe-limits 4096 4096 64 2000 2000 1024 (fx* 400 n) 8 4096))))
+           (tight (ok (m/build-model ranks nil nil (pre/Raw) 0 (b/make-bpe-limits 4096 4096 64 2000 2000 1024 (fx- (fx* 400 n) 1) 8 4096)))))
+      (and (check (equal (ok (b/bpe-decode-bytes exact ids)) want) (cat "mean token length " (str n)))
+           (check (err-eq? (b/bpe-decode-bytes tight ids) "bpe: decoded bytes exceed limit") (cat "byte limit at mean length " (str n)))
+           (mean-length-decode ranks base (fx+ n 1))))))
+
+;; Covers the word-at-a-time token copy for every length and its return to the short-token loop.
+(def- long-token-decode-tests ((l b/BpeLimits)) -> bool
+  (let* ((base (cache-word 1024 4242 (strbuf-new 1024))) (ranks (byte-ranks 0 (length-tokens 2 base nil))))
+    (and (lone-long-decode (ok (m/build-model ranks nil nil (pre/Raw) 0 l)) base 2 0)
+         (mean-length-decode (byte-ranks 0 (length-tokens 2 (sub base 0 41) nil)) base 7))))
+
+;; Letter runs that switch between ASCII and other scripts at every offset of the eight-byte scan. The expected ends
+;; follow from the split patterns: a capital after an uncased letter starts a new o200k word.
+(def- mixed-runs ((k i64) (n i64)) -> bool
+  (cond
+    ((fx> k 17) t)
+    ((fx> n 17) (mixed-runs (fx+ k 1) 0))
+    (t (let* ((up (sub (th/rep-pow2 "Q" 5) 0 k)) (lo (sub (th/rep-pow2 "q" 5) 0 n)) (up2 (sub (th/rep-pow2 "Q" 5) 0 n))
+              (zh (th/fixture-bytes (list 228 184 173))) (ea (th/fixture-bytes (list 195 137))) (mark (th/fixture-bytes (list 204 129)))
+              (a (cat up zh zh lo)) (c (cat up ea up2)) (d (cat up zh up2)) (e (cat up "q" mark lo zh lo)) (tail "!") (o (pre/O200k)))
+         (and (check (and (equal (pieces a (pre/pretokenize o a)) (list a)) (equal (pieces c (pre/pretokenize o c)) (list c))
+                          (equal (pieces e (pre/pretokenize o e)) (list e))
+                          (equal (pieces d (pre/pretokenize o d)) (if (fx= n 0) (list d) (list (cat up zh) up2)))) "o200k mixed-script run")
+              (check (and (equal (pieces (cat d tail) (pre/pretokenize (pre/Cl100k) (cat d tail))) (list d tail))
+                          (equal (pieces (cat a tail) (pre/pretokenize (pre/Gpt2) (cat a tail))) (list a tail))
+                          (equal (pieces e (pre/pretokenize (pre/Cl100k) e)) (list (cat up "q") (cat mark lo zh lo)))) "letter run across scripts")
+              (mixed-runs k (fx+ n 1)))))))
+
+;; Runs of the first and last letter of each case keep every letter and stop at the byte just outside the range, in all
+;; three splits and at every offset of the eight-byte scan. k picks the letter.
+(def- letter-bounds ((n i64) (k i64)) -> bool
+  (cond
+    ((fx> n 20) t)
+    ((fx= k 4) (letter-bounds (fx+ n 1) 0))
+    (t (let* ((run (sub (th/rep-pow2 (at (vec "A" "Z" "a" "z") k) 5) 0 n)) (out (at (vec "@" "[" "`" "{") k)) (far (sub (th/rep-pow2 out 4) 0 9))
+              (up (sub (th/rep-pow2 "Z" 5) 0 n)) (lo (sub (th/rep-pow2 "z" 5) 0 n)) (s (cat run out)) (w (cat run far)) (o (pre/O200k)))
+         (and (check (and (equal (pieces s (pre/pretokenize (pre/Gpt2) s)) (list run out)) (equal (pieces w (pre/pretokenize (pre/Gpt2) w)) (list run far))
+                          (equal (pieces s (pre/pretokenize (pre/Cl100k) s)) (list run out)) (equal (pieces w (pre/pretokenize (pre/Cl100k) w)) (list run far))
+                          (equal (pieces s (pre/pretokenize o s)) (list run out)) (equal (pieces w (pre/pretokenize o w)) (list run far)))
+                (cat "letter range ends at " out " after " (str n)))
+              (check (and (equal (pieces (cat up lo) (pre/pretokenize o (cat up lo))) (list (cat up lo)))
+                          (equal (pieces (cat lo up) (pre/pretokenize o (cat lo up))) (list lo up))) "o200k case change at Z and z")
+              (letter-bounds n (fx+ k 1)))))))
+
+;; The cl100k encoder has its own letter scan. Tokens for each run length, for a letter joined to its outside
+;; neighbor and for a pair of neighbors turn a run that is cut short or read too far into different IDs.
+(def- letter-bound-encodes ((l b/BpeLimits)) -> bool
+  (let* ((rows (run-ranks 2 "AA" "A" "" 300 (run-ranks 2 "ZZ" "Z" "" 400 (run-ranks 2 "aa" "a" "" 500 (run-ranks 2 "zz" "z" "" 600 nil)))))
+         (m (ok (m/build-model (byte-ranks 0 (cons (cons "A@" 290) (cons (cons "Z[" 291) (cons (cons "a`" 292) (cons (cons "z{" 293)
+              (cons (cons "@@" 294) (cons (cons "[[" 295) (cons (cons "``" 296) (cons (cons "{{" 297) rows)))))))))
+                  (list (cons "<x>" 299)) nil (pre/Cl100k) 0 l)))
+         (tails (vec "" "@" "[" "`" "{" "@@ 12345678" "[[ 12345678" "`` 12345678" "{{ 12345678")))
+    (and (runs m (th/rep-pow2 "A" 6) tails 0 0) (runs m (th/rep-pow2 "Z" 6) tails 0 0)
+         (runs m (th/rep-pow2 "a" 6) tails 0 0) (runs m (th/rep-pow2 "z" 6) tails 0 0))))
+
+;; Runs all cases under the same no-capabilities compile and execution path. The oversized-piece tests nearly fill
+;; the 256 MiB wasm32 heap, so the small fixtures run first.
 (def main () -> str
   (let* ((data (ranks 0 (strbuf-new 2048))) (l (b/bpe-default-limits))
          (gpt (ok (b/bpe-load-tiktoken data (pre/Gpt2) l))) (cl (ok (b/bpe-load-tiktoken data (pre/Cl100k) l)))
          (o (ok (b/bpe-load-tiktoken data (pre/O200k) l))) (raw (ok (b/bpe-load-tiktoken data (pre/Raw) l))))
-    (if (and (split-tests) (roundtrips (vec gpt cl o) 0) (codec-tests raw cl) (long-test raw)
+    (if (and (piece-cache-tests l) (cache-value-tests l (pre/Cl100k)) (cache-value-tests l (pre/Gpt2)) (cache-error-tests l 2) (one-byte-limit-test l) (long-token-decode-tests l) (mixed-runs 0 0)
+             (shifted-keys l (pre/Cl100k)) (shifted-keys l (pre/Gpt2)) (letter-bounds 1 0) (letter-bound-encodes l)
+             (split-tests) (roundtrips (vec gpt cl o) 0) (codec-tests raw cl) (long-test raw)
              (files data l) (training l) (explicit-rule-tests l) (rerank-mutant-tests l) (wordpiece) (w3f-wordpiece-par-tests) (review-allowlist) (review-hf) (review-blank) (review-range) (review-nbsp)
              (special-automaton) (review-rule-bounds) (wasm-o1-stack) (decode-edge-tests) (oversized-piece-tests raw)
              (four-byte-cache-tests l) (training-count-tests l) (id-conflict-tests l) (short-rank-boundary l)

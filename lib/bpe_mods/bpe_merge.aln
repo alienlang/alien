@@ -1,6 +1,6 @@
 ;;; Piece-level BPE. Affine buffers keep heap and linked-list updates in place.
 (module bpe_merge
-  (export encode-piece encode-flat! flat-result flat-solve-ctx! flat-emit! packed-to-ids)
+  (export encode-piece encode-long-piece encode-flat! flat-result flat-solve-ctx! flat-emit! packed-to-ids)
   (import result :as res)
   (import bpe_model :as m)
 
@@ -330,7 +330,7 @@
   (def- rule-rank ((model m/BpeModel) (a i64) (b i64)) -> i64
     (let ((p (m/rule-at model a b))) (if (fx< p 0) (flat-inf) (fxshr p 20))))
 
-  ;; Solves a 5..48-byte explicit-rule piece into caller-owned scratch. The seed
+  ;; Solves a 2..48-byte explicit-rule piece into caller-owned scratch. The seed
   ;; overwrites every live lane for this width, but lane 194 only records a missing
   ;; byte, so a reused buffer needs that flag cleared before seeding.
   (def- flat-rule-solve! ((model m/BpeModel) (s str) (off i64) (n i64) (scr !i32-vec)) -> !i32-vec
@@ -390,13 +390,14 @@
         ((fx= n 3) (res/Ok (finish-rule3 model a b c (rule-key model a b) (rule-key model b c))))
         (t (res/Ok (finish-rule4 model a b c d))))))
 
-  ;; Heap-based merge path for pieces that the 2..4-byte rank-mode solver does not take. Its allocations stay out of
-  ;; encode-piece, whose short path would otherwise pay for a rooted frame on every call.
-  (def- heap-piece ((model m/BpeModel) (s str) (off i64) (n i64)) -> (res/Result str str)
-    (emit (make-nodes (i32-vec-make (fx* 3 n) 0) model s (m/bpemodel-initial model) off (fx- n 1)) 0
-      (strbuf-new (if (fx< n 32) (fxshl n 2) 128))))
+  ;; Heap-based merge path for pieces of any length, meant for those over the 48 bytes of the flat solvers. Its
+  ;; allocations stay out of encode-piece, whose short path would otherwise pay for a rooted frame on every call.
+  (def encode-long-piece ((model m/BpeModel) (s str) (off i64) (end i64)) -> (res/Result str str)
+    (let ((n (fx- end off)))
+      (emit (make-nodes (i32-vec-make (fx* 3 n) 0) model s (m/bpemodel-initial model) off (fx- n 1)) 0
+        (strbuf-new (if (fx< n 32) (fxshl n 2) 128)))))
 
-  ;; Solves one 5..48-byte piece of either mode, reusing caller-owned scratch
+  ;; Solves one 2..48-byte piece of either mode, reusing caller-owned scratch
   ;; when it already has 196 lanes. Only explicit rules can leave a missing-byte
   ;; flag in lane 194.
   (def encode-flat! ((model m/BpeModel) (s str) (off i64) (end i64) (scr !i32-vec)) -> !i32-vec
@@ -418,7 +419,7 @@
   (def encode-piece ((model m/BpeModel) (s str) (off i64) (end i64)) -> (res/Result str str)
     (let ((n (fx- end off)))
       (cond ((fx= n 1) (res/Err "bpe: byte is absent from the vocabulary"))
-            ((or (fx< n 2) (fx> n 48)) (heap-piece model s off n))
+            ((or (fx< n 2) (fx> n 48)) (encode-long-piece model s off end))
             ((fx> n 4) (flat-result (encode-flat! model s off end (i32-vec-make 0 0)) n))
             ((fx> (m/bpemodel-mode model) 0) (short-rule-piece model s off n))
             (t (pack-scr (flat-solve-ctx! model s off end (i32-vec-make 0 0)) n)))))

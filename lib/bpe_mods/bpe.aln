@@ -6,7 +6,6 @@
   (import result :as res)
   (import bpe_model :as m)
   (import bpe_pretok :as pre)
-  (import bpe_short :as short)
   (import bpe_merge :as merge)
   (import bpe_special :as special)
   (import bpe_wire :as wire)
@@ -49,73 +48,46 @@
   (def bpe-train ((s str) (size i64) (p pre/Pattern) (l BpeLimits)) -> (res/Result BpeModel str)
     (train/train s size p l))
 
-  ;; Exact key for a three- or four-byte piece. The length tag keeps trailing zero bytes distinct.
-  (def- short-piece-key ((s str) (i i64) (width i64)) -> i64
-    (if (fx= width 4) (fxor 4294967296 (bytes-u32-at s i))
-      (fxor 16777216 (fxor (bytes-u16-at s i) (fxshl (byte s (fx+ i 2)) 16)))))
-
-  ;; Selects an even slot in a table of key/value pairs.
-  (def- short-piece-slot ((pc &i64-vec) (k i64)) -> i64
-    (let ((h (fx* (fxxor k (fxshr k 27)) 2654435761)))
-      (fxand (fxshr h 29) (fx- (i64-vec-len pc) 2))))
-
-  ;; Encodes one pre-token at a time, keeping flat scratch and memo entries across special boundaries.
-  ;; The short rank cache starts empty and stores solved three- or four-byte misses.
+  ;; Encodes one pre-token at a time, keeping the solver scratch and the piece cache across special boundaries.
+  ;; Every model that encode-cl100k-fast does not cover comes here, as does any text with a special match.
   ;; split is nil for cl100k, whose piece ends come from this module's own ASCII scanner.
-  (def- encode-range ((b BpeModel) (split (? pre/Pattern)) (mode i64) (max-piece i64)
+  (def- encode-range ((b BpeModel) (split (? pre/Pattern)) (max-piece i64)
                       (s str) (i i64) (end i64) (n i64) (code i64)
-                      (matches i32-vec) (out !strbuf) (memo (!map str str)) (scr !i32-vec) (pc !i64-vec)) -> (res/Result str str)
+                      (matches i32-vec) (out !strbuf) (scr !i32-vec) (pc !i64-vec)) -> (res/Result str str)
     (cond
       ((fx= i end)
        (if (fx= code 0) (res/Ok (strbuf-to-str out))
          (let* ((ni (fx+ end (special/code-size code))) (j (first-match matches ni n)))
-           (encode-range b split mode max-piece s ni j n (if (fx= j n) 0 (i32-vec-ref matches j))
-             matches (strbuf-push-u32! out (special/code-id code)) memo scr pc))))
+           (encode-range b split max-piece s ni j n (if (fx= j n) 0 (i32-vec-ref matches j))
+             matches (strbuf-push-u32! out (special/code-id code)) scr pc))))
       (t
        (let* ((j (if (null split) (cl-end s end i) (pre/next-piece split s i end))) (width (fx- j i))
-              (key (if (and (fx= mode 0) (fx>= width 3) (fx<= width 4)) (short-piece-key s i width) 0))
-              (slot (if (and (fx> key 0) (fx> (i64-vec-len pc) 0)) (short-piece-slot pc key) -1)))
-         (cond
-           ((fx> width max-piece) (res/Err "bpe: piece exceeds limit"))
-           ((and (fx>= slot 0) (fx= (i64-vec-ref pc slot) key))
-            (encode-range b split mode max-piece s j end n code matches
-              (pc-emit-range! out (i64-vec-ref pc (fx+ slot 1)) (m/bpemodel-initial b) key) memo scr pc))
-           (t
-            (let ((hit (cond ((fx= width 1) (i32-vec-ref (m/bpemodel-initial b) (byte s i)))
-                             ((not (fx= mode 1)) (m/rank-at-fast b s n i j))
-                             (t -1))))
-              (cond
-                ((fx>= hit 0)
-                 (encode-range b split mode max-piece s j end n code matches (strbuf-push-u32! out hit) memo scr pc))
-                ((and (fx= mode 0) (fx<= width 4))
-                 (let* (((scr1 !i32-vec) (merge/flat-solve-ctx! b s i j scr))
-                        (used (i32-vec-ref scr1 191))
-                        ((pc1 !i64-vec)
-                         (if (fx> key 0)
-                           (let (((started !i64-vec) (pc-start pc n width used)))
-                             (if (fx= (i64-vec-len started) 0) started
-                               (let ((slot1 (short-piece-slot started key)))
-                                 (pc-put started slot1 key scr1 width))))
-                           pc)))
-                   (encode-range b split mode max-piece s j end n code matches (merge/flat-emit! scr1 out) memo scr1 pc1)))
-                (t
-                 (let* ((keep (and (fx> width 1) (fx<= width 96))) (piece (if keep (sub s i j) ""))
-                        (cached (if keep (get memo piece) nil)))
-                   (if (not (null cached))
-                     (encode-range b split mode max-piece s j end n code matches (strbuf-push-str! out cached) memo scr pc)
-                     (let* ((flat (and (fx> width 4) (fx<= width 48)))
-                            ((scr1 !i32-vec) (if flat (merge/encode-flat! b s i j scr) scr))
-                            (space (fx< (len memo) 4096)))
-                       ;; Only a result the memo will keep needs its own packed string.
-                       (if (and flat (fx>= (i32-vec-ref scr1 194) 0)
-                                (not (and space (or (fx= mode 1) (fx> (i32-vec-ref scr1 191) 1)))))
-                         (encode-range b split mode max-piece s j end n code matches (merge/flat-emit! scr1 out) memo scr1 pc)
-                         (match (if flat (merge/flat-result scr1 width) (merge/encode-piece b s i j))
+              (one (if (fx= width 1) (i32-vec-ref (m/bpemodel-initial b) (byte s i)) -1)))
+         (if (fx>= one 0)
+           (encode-range b split max-piece s j end n code matches (strbuf-push-u32! out one) scr pc)
+           (let* ((key (if (fx> (i64-vec-len pc) 0) (pc-key s i width n) 0)) (slot (pc-slot pc key)))
+             (cond
+               ((fx> width max-piece) (res/Err "bpe: piece exceeds limit"))
+               ((and (not (fx= key 0)) (pc-match? s i width key (i64-vec-ref pc slot)))
+                (encode-range b split max-piece s j end n code matches (pc-emit! out (i64-vec-ref pc (fx+ slot 1))) scr pc))
+               (t
+                (let ((hit (if (fx= (m/bpemodel-mode b) 1) -1 (m/rank-at-fast b s n i j))))
+                  (if (fx>= hit 0)
+                    (let* (((o1 !strbuf) (strbuf-push-u32! out hit))
+                           ((pc1 !i64-vec) (if (fx= key 0) (pc-start pc n width) (pc-pack pc slot key scr 0 hit))))
+                      (encode-range b split max-piece s j end n code matches o1 scr pc1))
+                    (let* (((scr1 !i32-vec) (solve-miss b s i j scr)) (used (i32-vec-ref scr1 191)))
+                      (cond
+                        ((fx< (i32-vec-ref scr1 194) 0) (res/Err "bpe: byte is absent from the vocabulary"))
+                        ((fx>= used 0)
+                         (let (((pc1 !i64-vec) (if (fx= key 0) (pc-start pc n width)
+                                                 (pc-pack pc slot key scr1 used (strbuf-len out)))))
+                           (encode-range b split max-piece s j end n code matches (merge/flat-emit! scr1 out) scr1 pc1)))
+                        (t
+                         (match (merge/encode-long-piece b s i j)
                            ((res/Err e) (res/Err e))
                            ((res/Ok ids)
-                            (encode-range b split mode max-piece s j end n code matches (strbuf-push-str! out ids)
-                              (if (and keep space (or (fx= mode 1) (fx> (len ids) 4)))
-                                (put memo piece ids) memo) scr1 pc))))))))))))))))
+                            (encode-range b split max-piece s j end n code matches (strbuf-push-str! out ids) scr1 pc))))))))))))))))
 
   ;; Finds the first recorded match still at or after the unconsumed input.
   (def- first-match ((matches i32-vec) (i i64) (n i64)) -> i64
@@ -134,13 +106,45 @@
         (if (fx< id 0) (res/Err "bpe: unknown allowed special")
           (allow-map (cdr xs) known (put out id t))))))
 
-  ;; Inline 30-bit hash of an 8..48-byte piece for the per-document piece cache (zero allocations).
-  (def- pc-hash ((s str) (i i64) (j i64) (w i64)) -> i64
-    (let* ((w0 (bytes-u56-at s i)) (w1 (bytes-u56-at s (fx- j 7)))
-           (x (fxxor (fx* (fxxor w0 (fxshl w 48)) 2654435761) (fx* w1 2246822519))))
-      (fxand (fxxor x (fxshr x 25)) 1073741823)))
+  ;; Inline 22-bit hash of an 8..96-byte piece for the per-document piece cache (zero allocations). The second
+  ;; multiply spreads the width and both ends, so indent runs and shared prefixes do not crowd the same slots.
+  (def- pc-hash ((s str) (i i64) (w i64)) -> i64
+    (let ((x (fxxor (fx* (bytes-u56-at s i) 2654435761)
+               (fxxor (bytes-u56-at s (fx- (fx+ i w) 7)) (fxshl w 40)))))
+      (fxand (fxshr (fx* (fxxor x (fxshr x 32)) 2246822519) 30) 4194303)))
 
-  ;; Compares two 8..48-byte pieces in seven-byte chunks, with overlap at the end.
+  ;; A 2..7-byte piece is its own positive cache key behind a length bit. Needs seven readable bytes at i.
+  (defmacro pc-short-key (s i w)
+    `(let ((sep# (fxshl 1 (fxshl ,w 3)))) (fxor sep# (fxand (bytes-u56-at ,s ,i) (fx- sep# 1)))))
+
+  ;; An 8..96-byte piece packs -(position << 29 | width << 22 | hash), which is confirmed by comparing bytes.
+  (defmacro pc-long-key (s i w)
+    `(let ((i# ,i) (w# ,w)) (fx- 0 (fxor (fxshl i# 29) (fxor (fxshl w# 22) (pc-hash ,s i# w#))))))
+
+  ;; Cache key of the piece at s[i..i+w), or 0 when it cannot be cached.
+  (def- pc-key ((s str) (i i64) (w i64) (slen i64)) -> i64
+    (cond
+      ((fx<= w 7)
+       (if (or (fx> (fx+ i 7) slen) (fx< w 2)) 0 (pc-short-key s i w)))
+      ((fx<= w 96) (pc-long-key s i w))
+      (t 0)))
+
+  ;; Selects an even slot in the table of key/value pairs. Short keys use product bits above their shared prefix.
+  (defmacro pc-slot (pc key)
+    `(let ((k# ,key))
+       (fxand (if (fx< k# 0) (fxshl (fx- 0 k#) 1) (fxshr (fx* (fxxor k# (fxshr k# 27)) 2654435761) 29))
+         (fx- (i64-vec-len ,pc) 2))))
+
+  ;; Tests a stored key ek against the nonzero key of the w bytes at i. Long keys also compare the source bytes.
+  (defmacro pc-match? (s i w key ek)
+    `(let ((k# ,key) (e# ,ek)) (or (fx= k# e#) (and (fx< k# 0) (pc-long-match? ,s ,i ,w k# e#)))))
+
+  ;; Compares width and hash first, then the bytes at the position packed in the stored key.
+  (def- pc-long-match? ((s str) (i i64) (w i64) (key i64) (ek i64)) -> bool
+    (let ((u (fx- 0 ek)))
+      (and (fx> u 0) (fx= (fxand (fxxor u (fx- 0 key)) 536870911) 0) (pc-same-loop s i (fxshr u 29) w))))
+
+  ;; Compares two 8..96-byte pieces in seven-byte chunks, with overlap at the end.
   ;; @opt-hot
   (def- pc-same-loop ((s str) (a i64) (b i64) (w i64)) -> bool
     (and (fx= (bytes-u56-at s a) (bytes-u56-at s b))
@@ -148,18 +152,19 @@
            (fx= (bytes-u56-at s (fx- (fx+ a w) 7)) (bytes-u56-at s (fx- (fx+ b w) 7)))
            (pc-same-loop s (fx+ a 7) (fx+ b 7) (fx- w 7)))))
 
-  ;; Both multi-ID formats use bits 0..19 and 32..51 for the first two IDs.
-  ;; A triple sets the sign bit and puts its last ID in bits 20..31 and 52..59.
-  (defmacro pc-emit-multi! (out val)
-    `(let (((o# !strbuf) (strbuf-push-u64! ,out (fxand ,val 4503595333451775))))
-       (if (fx< ,val 0)
-         (strbuf-push-u32! o# (fxor (fxand (fxshr ,val 20) 4095) (fxand (fxshr ,val 40) 1044480)))
-         o#)))
+  ;; Emits a cached value. One ID is stored as itself. Two IDs use bits 0..19 and 32..51 under bit 21. A triple sets
+  ;; the sign bit and puts its last ID in bits 20..31 and 52..59. Longer results set bit 22 and point back at their
+  ;; first copy in this same output, with the ID count in bits 0..19 and the byte offset from bit 24 up.
+  (def- pc-emit-multi! ((out !strbuf) (val i64)) -> !strbuf
+    (if (and (fx> val 0) (fx> (fxand val 4194304) 0))
+      (let ((at (strbuf-len out))) (strbuf-push-backref! out (fx- at (fxshr val 24)) (fxshl (fxand val 1048575) 2)))
+      (let (((o !strbuf) (strbuf-push-u64! out (fxand val 4503595333451775))))
+        (if (fx< val 0) (strbuf-push-u32! o (fxor (fxand (fxshr val 20) 4095) (fxand (fxshr val 40) 1044480))) o))))
 
   ;; Keeps the single-ID store in the caller's tail loop.
-  (defmacro pc-emit-pack! (out val)
-    `(if (fx= (fxand ,val -1048576) 0) (strbuf-push-u32! ,out ,val)
-       (pc-emit-multi! ,out ,val)))
+  (defmacro pc-emit! (out val)
+    `(let ((v# ,val))
+       (if (fx= (fxand v# -1048576) 0) (strbuf-push-u32! ,out v#) (pc-emit-multi! ,out v#))))
 
   ;; Four output IDs from four bytes can only be the model's original byte IDs.
   (def- pc-emit-byte4! ((out !strbuf) (initial i32-vec) (key i64)) -> !strbuf
@@ -175,40 +180,21 @@
                  (fxand (i32-vec-ref p2# (fxand (fxshr ,raw 8) 65535))
                    (i32-vec-ref p2# (fxshr ,raw 16)))))))
 
-  ;; Four-byte keys preserve the input bytes needed to emit an unmerged result.
-  (defmacro pc-emit-short! (out val initial key)
-    `(let ((v# ,val))
-       (cond ((fx= (fxand v# -1048576) 0) (strbuf-push-u32! ,out v#))
-             ((fx= v# 1048576) (pc-emit-byte4! ,out ,initial ,key))
-             (t (pc-emit-multi! ,out v#)))))
-
-  ;; The generic cache is inserted only after a whole-piece miss.
-  (def- pc-emit-range! ((out !strbuf) (val i64) (initial i32-vec) (key i64)) -> !strbuf
-    (if (fx= val 1048576) (pc-emit-byte4! out initial key) (pc-emit-multi! out val)))
-
-  ;; The last argument starts as the width. For triples it carries the sign
-  ;; marker and final ID into the shared packing step.
+  ;; Stores value val under key when used is 0. Otherwise it first packs the used solved IDs of scr into that value,
+  ;; and val is the output offset where the caller is about to emit them.
   ;; @opt-hot
-  (def- pc-pack ((pc !i64-vec) (slot i64) (key i64) (scr &i32-vec) (used i64) (width-or-high i64)) -> !i64-vec
-    (cond
-      ((fx= used 3)
-       (let ((c (i32-vec-ref scr 2)))
-         (pc-pack pc slot key scr 2
-           (fxor -1152921504606846976 (fxor (fxshl (fxand c 4095) 20) (fxshl (fxand c 1044480) 40))))))
-      ((or (fx<= used 2) (and (fx= used 4) (fx= width-or-high 4)))
-       (let ((val (cond ((fx= used 1) (i32-vec-ref scr 0))
-                        ((fx= used 4) 1048576)
-                        (t (fxor (if (fx< width-or-high 0) width-or-high 2097152)
-                             (fxor (i32-vec-ref scr 0) (fxshl (i32-vec-ref scr 1) 32)))))))
-         (i64-vec-set (i64-vec-set pc slot key) (fx+ slot 1) val)))
-      (t pc)))
-
-  ;; The solver leaves the output count at lane 191.
-  (defmacro pc-put (pc slot key scr width)
-    `(pc-pack ,pc ,slot ,key ,scr (i32-vec-ref ,scr 191) ,width))
+  (def- pc-pack ((pc !i64-vec) (slot i64) (key i64) (scr &i32-vec) (used i64) (val i64)) -> !i64-vec
+    (if (fx= used 0) (i64-vec-set (i64-vec-set pc slot key) (fx+ slot 1) val)
+      (let* ((a (i32-vec-ref scr 0)) (ab (fxor a (fxshl (i32-vec-ref scr 1) 32))) (c (i32-vec-ref scr 2)))
+        (pc-pack pc slot key scr 0
+          (cond ((fx= used 1) a)
+                ((fx= used 2) (fxor 2097152 ab))
+                ((fx= used 3)
+                 (fxor -1152921504606846976 (fxor ab (fxor (fxshl (fxand c 4095) 20) (fxshl (fxand c 1044480) 40)))))
+                (t (fxor 4194304 (fxor used (fxshl val 24)))))))))
 
   ;; Bundles the invariant Cl100k encoding tables once per document.
-  (struct EncCtx (b BpeModel) (initial i32-vec) (p2 i32-vec) (s35 i64-vec) (m35 i64) (stab i64-vec) (smask i64))
+  (struct EncCtx (b BpeModel) (initial i32-vec) (p2 i32-vec) (s35 i64-vec) (m35 i64))
 
   ;; Resolves the first short35 slot from the already extracted 3..5 bytes.
   (defmacro probe35-from-raw-m (s35 m35 raw width)
@@ -315,25 +301,33 @@
   (def- cl-end ((s str) (end i64) (i i64)) -> i64
     (if (fx< end 0) (cl-end s 0 i) (fast-cl100k-next s end i)))
 
-  ;; Cold cache-miss piece solver for encode-cl100k-fast: stores 1 token (scr[0]=hit, scr[191]=1) on rank hit,
-  ;; runs flat-solve-ctx! for width <= 48 misses, or stores scr[191]=-1 when width > 48 needs heap-piece.
-  (def- cold-solve ((ctx EncCtx) (s str) (slen i64) (i i64) (j i64) (width i64) (scr !i32-vec)) -> !i32-vec
-    (let* ((b (encctx-b ctx))
-           (hit (m/rank-at-fast b s slen i j)))
+  ;; Copies n packed IDs into scr and stores the count in lane 191.
+  (def- unpack-ids ((scr !i32-vec) (ids str) (i i64) (n i64)) -> !i32-vec
+    (if (fx= i n) (i32-vec-set scr 191 n)
+      (unpack-ids (i32-vec-set scr i (bytes-u32-at ids (fxshl i 2))) ids (fx+ i 1) n)))
+
+  ;; Solves a piece with no whole-piece rank for both encode loops. Leaves the IDs in scr[0..] and their count in
+  ;; scr[191], or scr[191]=-1 when a piece over 96 bytes needs its own output string. Lane 194 turns negative on a
+  ;; byte that an explicit-rule vocabulary lacks. The first miss of a text allocates scr.
+  (def- solve-miss ((b BpeModel) (s str) (i i64) (j i64) (scr0 !i32-vec)) -> !i32-vec
+    (let* ((width (fx- j i)) ((scr !i32-vec) (if (fx> (i32-vec-len scr0) 0) scr0 (i32-vec-make 196 0))))
       (cond
-        ((fx>= hit 0) (i32-vec-set (i32-vec-set scr 0 hit) 191 1))
-        ((fx<= width 48) (merge/flat-solve-ctx! b s i j scr))
+        ((fx<= width 48)
+         (if (fx= (m/bpemodel-mode b) 0) (merge/flat-solve-ctx! b s i j scr) (merge/encode-flat! b s i j scr)))
+        ((fx<= width 96)
+         (match (merge/encode-long-piece b s i j)
+           ((res/Err _) (i32-vec-set scr 194 -1))
+           ((res/Ok ids) (unpack-ids scr ids 0 (fxshr (len ids) 2)))))
         (t (i32-vec-set scr 191 -1)))))
 
   ;; Starts the cache on a short, cacheable piece and sizes it by the document length.
-  (def- pc-start ((pc !i64-vec) (slen i64) (width i64) (used i64)) -> !i64-vec
-    (if (and (fx= (i64-vec-len pc) 0) (fx>= slen 64) (fx>= width 3) (fx<= width 48)
-          (fx>= used 1) (fx<= used (if (fx= width 4) 4 3)))
-      (i64-vec-make (cond ((fx>= slen 131072) 8192) ((fx>= slen 512) 4096) (t 64)) 0)
+  (def- pc-start ((pc !i64-vec) (slen i64) (width i64)) -> !i64-vec
+    (if (and (fx= (i64-vec-len pc) 0) (fx>= slen 64) (fx>= width 3) (fx<= width 96))
+      (i64-vec-make (cond ((fx>= slen 131072) 32768) ((fx>= slen 16384) 8192) ((fx>= slen 512) 4096) (t 64)) 0)
       pc))
 
-  ;; Fast 6-param self-tail Cl100k rank-BPE encoder (requires max-piece >= 48 so width <= 48 needs zero max-piece struct check).
-  ;; Positive pc[slot] stores exact 57-bit key for 3..7B pieces (1-load hit check!); negative pc[slot] stores -(i<<28|w<<22|h22) for 8..48B.
+  ;; Fast 6-param self-tail Cl100k rank-BPE encoder (requires max-piece >= 2). Only a cache miss checks the piece
+  ;; limit, since an oversized piece ends the encode before it can be cached. pc-key describes the cache keys.
   ;; @opt-hot
   (def- encode-cl100k-fast ((out !strbuf) (ctx EncCtx) (s str) (i i64) (pc !i64-vec) (scr !i32-vec)) -> (res/Result str str)
     (let ((slen (string-length s)))
@@ -344,77 +338,45 @@
           (cond
             ((fx= width 1)
              (encode-cl100k-fast (strbuf-push-u32! out (i32-vec-ref (encctx-initial ctx) (byte s i))) ctx s j pc scr))
-            ((fx= width 2)
-             (let* ((p2 (encctx-p2 ctx))
-                    (hit (if (fx> (i32-vec-len p2) 0)
-                           (i32-vec-ref p2 (bytes-u16-at s i))
-                           (short/short-rank-fast (encctx-stab ctx) (encctx-smask ctx) s slen i j))))
-               (cond
-                 ((fx>= hit 0) (encode-cl100k-fast (strbuf-push-u32! out hit) ctx s j pc scr))
-                 ((fx= hit -2)
-                  (let* (((scr1 !i32-vec) (cold-solve ctx s slen i j 2 scr))
-                         ((o1 !strbuf) (merge/flat-emit! scr1 out)))
-                    (encode-cl100k-fast o1 ctx s j pc scr1)))
-                 (t (let ((init (encctx-initial ctx)) (w (bytes-u16-at s i)))
-                      (encode-cl100k-fast
-                        (strbuf-push-u64! out (fxor (i32-vec-ref init (fxand w 255)) (fxshl (i32-vec-ref init (fxshr w 8)) 32)))
-                        ctx s j pc scr))))))
-            ((and (fx<= width 7) (fx<= (fx+ i 7) slen) (fx> (i64-vec-len pc) 0))
-             (let* ((sep (fxshl 1 (fxshl width 3)))
-                    (raw (fxand (bytes-u56-at s i) (fx- sep 1)))
-                    (k57 (fxor sep raw))
-                    (hx (fx* (fxxor k57 (fxshr k57 27)) 2654435761))
-                    ;; Use product bits above the shared prefix rather than folding its low bits back into the slot.
-                    (slot (fxand (fxshr hx 29) (fx- (i64-vec-len pc) 2))))
-               (if (fx= (i64-vec-ref pc slot) k57)
-                 (let ((val (i64-vec-ref pc (fx+ slot 1))))
+            ((and (fx= width 2) (fx> (i32-vec-len (encctx-p2 ctx)) 0))
+             (let* ((w (bytes-u16-at s i)) (hit (i32-vec-ref (encctx-p2 ctx) w)))
+               (if (fx>= hit 0) (encode-cl100k-fast (strbuf-push-u32! out hit) ctx s j pc scr)
+                 (let ((init (encctx-initial ctx)))
                    (encode-cl100k-fast
-                     (pc-emit-short! out val (encctx-initial ctx) k57)
-                     ctx s j pc scr))
-                 (let ((r0 (if (and (fx<= width 5) (fx>= (encctx-m35 ctx) 0))
-                             (probe35-from-raw-m (encctx-s35 ctx) (encctx-m35 ctx) raw width)
-                             -2)))
+                     (strbuf-push-u64! out (fxor (i32-vec-ref init (fxand w 255)) (fxshl (i32-vec-ref init (fxshr w 8)) 32)))
+                     ctx s j pc scr)))))
+            (t
+             (let* ((b (encctx-b ctx))
+                    (key (cond ((fx= (i64-vec-len pc) 0) 0)
+                               ((fx<= width 7) (if (fx<= (fx+ i 7) slen) (pc-short-key s i width) 0))
+                               ((fx<= width 96) (pc-long-key s i width))
+                               (t 0)))
+                    (slot (pc-slot pc key)))
+               (if (and (not (fx= key 0)) (pc-match? s i width key (i64-vec-ref pc slot)))
+                 (encode-cl100k-fast (pc-emit! out (i64-vec-ref pc (fx+ slot 1))) ctx s j pc scr)
+                 (let* ((raw (if (and (fx> key 0) (fx<= width 5) (fx>= (encctx-m35 ctx) 0)) (fxxor key (fxshl 1 (fxshl width 3))) -1))
+                        (r0 (if (fx>= raw 0) (probe35-from-raw-m (encctx-s35 ctx) (encctx-m35 ctx) raw width) -2))
+                        (hit (if (fx= r0 -2) (m/rank-at-fast b s slen i j) r0)))
                    (cond
-                     ((fx>= r0 0)
-                      (let (((pc1 !i64-vec) (i64-vec-set (i64-vec-set pc slot k57) (fx+ slot 1) r0)))
-                        (encode-cl100k-fast (strbuf-push-u32! out r0) ctx s j pc1 scr)))
+                     ((fx> width (m/bpelimits-piece (m/bpemodel-limits b))) (res/Err "bpe: piece exceeds limit"))
+                     ((fx>= hit 0)
+                      (let* (((o1 !strbuf) (strbuf-push-u32! out hit))
+                             ((pc1 !i64-vec) (if (fx= key 0) (pc-start pc slen width) (pc-pack pc slot key scr 0 hit))))
+                        (encode-cl100k-fast o1 ctx s j pc1 scr)))
                      ;; The inline short35 probe is only used on models with a direct pair table.
-                     ((and (fx= r0 -1) (fx= width 4) (no-pair4? (encctx-p2 ctx) raw))
+                     ((and (fx= width 4) (fx>= raw 0) (no-pair4? (encctx-p2 ctx) raw))
                       (encode-cl100k-fast (pc-emit-byte4! out (encctx-initial ctx) raw) ctx s j pc scr))
                      (t
-                      (let* (((scr1 !i32-vec) (if (fx= r0 -2)
-                                                (cold-solve ctx s slen i j width scr)
-                                                (merge/flat-solve-ctx! (encctx-b ctx) s i j scr)))
-                             ((pc1 !i64-vec) (pc-put pc slot k57 scr1 width))
-                             ((o1 !strbuf) (merge/flat-emit! scr1 out)))
-                        (encode-cl100k-fast o1 ctx s j pc1 scr1))))))))
-            ((and (fx>= width 8) (fx<= width 48) (fx> (i64-vec-len pc) 0))
-             (let* ((h (pc-hash s i j width))
-                    (slot (fxand (fxshl h 1) (fx- (i64-vec-len pc) 2)))
-                    (ek (i64-vec-ref pc slot))
-                    (tag (fxor (fxshl width 22) (fxand h 4194303)))
-                    (matched (and (fx< ek 0)
-                                  (let ((u (fx- 0 ek)))
-                                    (and (fx= (fxand u 268435455) tag) (pc-same-loop s i (fxshr u 28) width))))))
-               (if matched
-                 (let ((val (i64-vec-ref pc (fx+ slot 1))))
-                   (encode-cl100k-fast
-                     (pc-emit-pack! out val)
-                     ctx s j pc scr))
-                 (let* ((nk (fx- 0 (fxor (fxshl i 28) tag)))
-                        ((scr1 !i32-vec) (cold-solve ctx s slen i j width scr))
-                        ((pc1 !i64-vec) (pc-put pc slot nk scr1 0))
-                        ((o1 !strbuf) (merge/flat-emit! scr1 out)))
-                   (encode-cl100k-fast o1 ctx s j pc1 scr1)))))
-            ((fx> width (m/bpelimits-piece (m/bpemodel-limits (encctx-b ctx)))) (res/Err "bpe: piece exceeds limit"))
-            (t
-             (let* (((scr1 !i32-vec) (cold-solve ctx s slen i j width scr))
-                    (used (i32-vec-ref scr1 191)))
-               (if (fx>= used 0)
-                 (encode-cl100k-fast (merge/flat-emit! scr1 out) ctx s j (pc-start pc slen width used) scr1)
-                 (match (merge/encode-piece (encctx-b ctx) s i j)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok ids) (encode-cl100k-fast (strbuf-push-str! out ids) ctx s j pc scr1)))))))))))
+                      (let* (((scr1 !i32-vec) (if (fx>= raw 0) (merge/flat-solve-ctx! b s i j scr) (solve-miss b s i j scr)))
+                             (used (i32-vec-ref scr1 191)))
+                        (if (fx>= used 0)
+                          (let* (((pc1 !i64-vec) (if (fx= key 0) (pc-start pc slen width)
+                                                   (pc-pack pc slot key scr1 used (strbuf-len out))))
+                                 ((o1 !strbuf) (merge/flat-emit! scr1 out)))
+                            (encode-cl100k-fast o1 ctx s j pc1 scr1))
+                          (match (merge/encode-long-piece b s i j)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok ids) (encode-cl100k-fast (strbuf-push-str! out ids) ctx s j pc scr1))))))))))))))))
 
   ;; Grows packed output on demand. Long whole-piece hits can emit far fewer bytes than the input.
   (def- out-cap ((n i64)) -> i64
@@ -425,12 +387,12 @@
     (let* ((n (len s)) (pat (m/bpemodel-pattern b)) (split (match pat ((pre/Cl100k) nil) (_ pat))) (mode (m/bpemodel-mode b))
            (max-piece (m/bpelimits-piece (m/bpemodel-limits b)))
            (cap (out-cap n)))
-      (if (and (fx= mode 0) (fx>= max-piece 48) (null split))
-        (let* ((stab (m/bpemodel-short b)) (s35 (m/bpemodel-hot35 b))
-               (m35 (fx- (i64-vec-len s35) 1)) (sm (fx- (fxshr (i64-vec-len stab) 1) 1))
-               (ctx (make-encctx b (m/bpemodel-initial b) (m/bpemodel-pair2 b) s35 m35 stab sm)))
-          (encode-cl100k-fast (strbuf-new cap) ctx s 0 (i64-vec-make 0 0) (i32-vec-make 196 0)))
-        (encode-range b split mode max-piece s 0 n n 0 (i32-vec-make 0 0) (strbuf-new cap) (map) (i32-vec-make 0 0) (i64-vec-make 0 0)))))
+      (if (and (fx= mode 0) (fx>= max-piece 2) (null split))
+        (let* ((s35 (m/bpemodel-hot35 b))
+               (m35 (fx- (i64-vec-len s35) 1))
+               (ctx (make-encctx b (m/bpemodel-initial b) (m/bpemodel-pair2 b) s35 m35)))
+          (encode-cl100k-fast (strbuf-new cap) ctx s 0 (i64-vec-make 0 0) (i32-vec-make 0 0)))
+        (encode-range b split max-piece s 0 n n 0 (i32-vec-make 0 0) (strbuf-new cap) (i32-vec-make 0 0) (i64-vec-make 0 0)))))
 
   ;; Checks forbidden literals before producing any text or special IDs, including overlapping shorter literals.
   (def- checked-packed ((b BpeModel) (s str) (bad u8-vec) (reject bool)) -> (res/Result str str)
@@ -439,9 +401,9 @@
       ((res/Ok hits)
        (if (fx= (i32-vec-len hits) 0) (ordinary-packed b s)
          (let* ((n (len s)) (j (first-match hits 0 n)) (pat (m/bpemodel-pattern b)))
-           (encode-range b (match pat ((pre/Cl100k) nil) (_ pat)) (m/bpemodel-mode b) (m/bpelimits-piece (m/bpemodel-limits b))
+           (encode-range b (match pat ((pre/Cl100k) nil) (_ pat)) (m/bpelimits-piece (m/bpemodel-limits b))
              s 0 j n (if (fx= j n) 0 (i32-vec-ref hits j)) hits
-             (strbuf-new (out-cap n)) (map) (i32-vec-make 0 0) (i64-vec-make 0 0)))))))
+             (strbuf-new (out-cap n)) (i32-vec-make 0 0) (i64-vec-make 0 0)))))))
 
   ;; Encodes bytes into little-endian u32 IDs, failing closed on unlisted specials. A model without
   ;; specials takes the ordinary path under every policy once its allowlist validates.
@@ -503,7 +465,8 @@
                   4)))
         (decode-sample ids dtab tlen (fx+ idx step) step (fx- left 1) (fx+ acc k)))))
 
-  ;; Chooses initial capacity and 1-bit dispatch mode ((cap << 1) | long?): 0=wide4, 1=long-sb (>=7 B/tok).
+  ;; Chooses initial capacity and 1-bit dispatch mode ((cap << 1) | long?): 0=wide4, 1=long-sb. The switch sits at
+  ;; 14 bytes per token, the widest copy the wide4 leaf makes inline.
   (def- decode-plan ((ids i32-vec) (dtab i64-vec) (n i64) (max i64)) -> i64
     (if (fx< n 256)
       (let* ((e (fxshl n 2)) (e1 (if (fx< e 64) 64 e)) (cap (if (fx< e1 max) e1 max)))
@@ -513,7 +476,7 @@
              (pad (fx+ raw (fx+ (fxshr raw 3) 256)))
              (est (if (fx< pad n) n pad))
              (cap (if (fx< est max) est max))
-             (long-mode (if (fx>= sum64 448) 1 0)))
+             (long-mode (if (fx>= sum64 896) 1 0)))
         (fxor (fxshl cap 1) long-mode))))
 
   ;; Pushes a packed 1..7-byte short decode-tab entry onto sb without consulting the spans vector.
@@ -527,7 +490,7 @@
           ((fx= k 6) (strbuf-push-u16! (strbuf-push-u32! sb (fxand e 4294967295)) (fxand (fxshr e 32) 65535)))
           (t (strbuf-push-u56! sb e))))
 
-  ;; 2x-unrolled strbuf decoder for long-average streams (avg >= 7 B/tok): zero-copy freeze and direct slice copies.
+  ;; 2x-unrolled strbuf decoder for long-average streams (avg >= 14 B/tok): zero-copy freeze and direct slice copies.
   ;; @opt-hot
   (def- decode-long-sb ((sb !strbuf) (ids i32-vec) (dtab i64-vec) (s str) (end2 i64) (i i64)
                         (rem i64)) -> (res/Result str str)
@@ -639,7 +602,14 @@
                      (u8-vec-set-u64 (u8-vec-set-u64 out (fx+ cap 16) i) (fx+ cap 24) pos))))))
             (u8-vec-set-u64 (u8-vec-set-u64 out (fx+ cap 16) i) (fx+ cap 24) pos))))))
 
-  ;; Self-tail outer driver over decode-u8-short4: handles tail, 8..16B u64 pairs, >=17B handoff, errors, and cap handoff.
+  ;; Copies k >= 8 token bytes from s at st with overlapping 8-byte stores that never write past pos + k.
+  (def- copy-words ((out !u8-vec) (s str) (pos i64) (st i64) (k i64)) -> !u8-vec
+    (let (((o !u8-vec) (u8-vec-set-u64 out pos (bytes-u64-at s st))))
+      (if (fx> k 16) (copy-words o s (fx+ pos 8) (fx+ st 8) (fx- k 8))
+        (u8-vec-set-u64 o (fx- (fx+ pos k) 8) (bytes-u64-at s (fx- (fx+ st k) 8))))))
+
+  ;; Self-tail outer driver over decode-u8-short4: handles the tail, tokens over 14 bytes, errors, and cap handoff.
+  ;; A long token rejoins the fast leaf, so one rare token cannot slow the rest of the stream.
   ;; @opt-hot
   (def- decode-u8-fast ((out !u8-vec) (ids i32-vec) (dtab i64-vec) (s str) (i i64) (pos i64)) -> (res/Result str (pair i64 str))
     (let* ((n (i32-vec-len ids)) (cap (fx- (u8-vec-len out) 32))
@@ -662,11 +632,9 @@
                      (decode-u8-fast (u8-vec-set-u64 out1 pos1 e) ids dtab s (fx+ i1 1) np))))
                 ((fx<= e -8)
                  (let* ((u (fx- 0 e)) (k (fxand u 2047)) (st (fxshr u 11)) (np (fx+ pos1 k)))
-                   (if (or (fx> np cap) (fx> k 16))
+                   (if (fx> np cap)
                      (res/Err (cons i1 (bytes-from-tvec out1 0 pos1)))
-                     (let (((o1 !u8-vec) (u8-vec-set-u64 out1 pos1 (bytes-u64-at s st))))
-                       (decode-u8-fast (u8-vec-set-u64 o1 (fx- np 8) (bytes-u64-at s (fx- (fx+ st k) 8)))
-                         ids dtab s (fx+ i1 1) np)))))
+                     (decode-u8-fast (copy-words out1 s pos1 st k) ids dtab s (fx+ i1 1) np))))
                 (t (res/Err (cons -1 "bpe: token ID is not assigned"))))))))))
 
   ;; Decodes exact bytes, including invalid UTF-8 or fragments of a scalar.
