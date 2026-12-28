@@ -1484,10 +1484,11 @@ i64))->()(attrs noguard)($x9(old(xadd i64(i64->ptr(sym-addr\"acr_wake_stats\"))(
 \"rt_acr_wake_stats_probe\"))(if(== st 2)(call-void\"rt_acr_wake_stat\"3))))(routine
 \"rt_acr_wake_stat_ok\"(($x7 tc srsp hb hlen pairs))->()(attrs noguard)($x9(st(@gl\"acr_wake_stats\"))(
 $x15(== st 0)st(call\"rt_acr_wake_stats_probe\"))(if(== st 2)($x8(x64(if(==(arch-id)0)1 0)rs(+ srsp(if(!=
-x64 0)0 16))rr(call\"rt_acr_count_range\"rs(+ rs(if(!= x64 0)16 32))hb hlen))($x12 x64($x23 rr(call
-\"rt_acr_count_range\"(+ srsp 32)(+ srsp 40)hb hlen)))($x23 rr(call\"rt_acr_count_range\"(+ tc 232)(+ tc
+x64 0)0 16))rr(call\"rt_acr_count_range\"rs(+ rs(if(!= x64 0)16 32))hb hlen))
+($x12 x64($x23 rr(call\"rt_acr_count_range\"(+ srsp 32)(+ srsp 40)hb hlen)))($x23 rr(call\"rt_acr_count_range\"(+ tc 232)(+ tc
 264)hb hlen))($x23 rr(call\"rt_acr_count_range\"(+ tc 65480)(+ tc 65488)hb hlen))($x23 rr(call
-\"rt_acr_count_range\"(+ tc 69744)(+ tc 69800)hb hlen))(call-void\"rt_acr_wake_stat\"0)($x12 pairs(
+\"rt_acr_count_range\"(+ tc 69744)(+ tc 69800)hb hlen))($x9(fp(@l(+ srsp(if(!= x64 0)40 0))0))(while(and(!= fp 0)(==(and fp 7)0))($x8(n(@l(- fp 8)0))(if(and(> n
+0)(< n 65536))($x23 rr(call\"rt_acr_count_range\"(- fp(shl(+ n 1)3))(- fp 8)hb hlen))))(set! fp(@l fp 0))))(call-void\"rt_acr_wake_stat\"0)($x12 pairs(
 call-void\"rt_acr_wake_stat\"1))($x12 rr(call-void\"rt_acr_wake_stat\"2))))))"))
 
 ;; Poll local and peer shards before stealing work; closed actor-only images have no shard deadlines.
