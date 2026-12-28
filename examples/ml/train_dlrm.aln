@@ -1,6 +1,6 @@
 ;;; examples/ml/train_dlrm.aln -- Lean CPU Pure-Alien DLRM training example
 ;;; (RowWiseAdagrad + Adam + .safetensors round-trip, zero GPU/PTX runtime bloat).
-;;; For native GPU runtime RecSys training, see bench/ml/bench_a100_recsys_inproc.aln.
+;;; For native GPU runtime RecSys training, see bench/ml/a100/bench_a100_recsys_inproc.aln.
 ;;; Run from repo root:
 ;;;   ./build/alien -O1 --lib-dir lib --file examples/ml/train_dlrm.aln --run main
 ;;; Render as Python:

@@ -3,6 +3,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import sjson :as j)
 
 ;; Checks a child verdict and retains its diagnostics when behavior changes.
 (def- expect ((res (tuple i64 str str)) (rc i64) (text str)) -> bool
@@ -364,6 +365,50 @@
       "PASS parity row exceeds tolerance")
     t))
 
+;; Returns the leading path in text, up to the first shell or JSON delimiter.
+(def- path-prefix ((text str) (i i64)) -> str
+  (if (or (fx>= i (len text)) (s/contains " \t\n\"'\\;&|()<>" (sub text i (fx+ i 1))))
+    (sub text 0 i)
+    (path-prefix text (fx+ i 1))))
+
+;; Requires every bench/ml/ path to be a real file and returns the number checked.
+;; Each part is the text that follows one "bench/ml/" occurrence.
+(def- check-repro-paths ((repo str) (parts (list str)) (n i64)) -> i64 !fs-ro
+  (if (null parts)
+    n
+    (let ((path (cat "bench/ml/" (path-prefix (car parts) 0))))
+      (if (sh/file-p (sh/path-join repo path))
+        (check-repro-paths repo (cdr parts) (fx+ n 1))
+        (error (cat "merge_a100_recsys CLI: provenance.reproduce names a missing file: " path))))))
+
+;; Merges with the given --parity arguments and checks every file its reproduce commands name.
+;; The six are two built harnesses, the PyTorch script twice, the merge script and its result file.
+(def- expect-repro-paths ((repo str) (dir str) (mbin str) (args (list str))) -> bool (!fs-ro !exec !try)
+  (let ((out (sh/path-join dir "m_out_repro.json")))
+    (expect (invoke dir mbin nil (append args (list "--git-commit" "abc1234" "--date-utc" "2026-12-17T00:00:00Z"
+                                                    "--out" out)))
+      0 "MERGED ")
+    (let* ((res (j/decode (sh/read-file-or out "")))
+           (doc (if (eq (car res) 'ok) (cdr res) (error (cat "merge_a100_recsys CLI: bad report: " (format-sexp res)))))
+           (repro (j/encode (get (get doc "provenance") "reproduce")))
+           (n (check-repro-paths repo (cdr (s/split-str repro "bench/ml/")) 0)))
+      (if (fx>= n 6)
+        t
+        (error (cat "merge_a100_recsys CLI: provenance.reproduce names only " (str n) " bench/ml files: " repro))))))
+
+;; Covers the three fused_parity command forms: no parity pass, one pass, and a loop over several.
+(def- test-merge-repro-paths ((repo str) (dir str) (mbin str) (aln-ok str) (pt-ok str) (int-ok str))
+  -> bool (!fs !fs-ro !exec !try)
+  (let ((par (sh/path-join dir "m_par_ok.json"))
+        (base (list "--alien" aln-ok "--pytorch" pt-ok "--interleaved" int-ok)))
+    (if (not (sh/write-atomic par (merge-pt-json 1 1 1 1 "false" "PASS" "1.0e-7" "1.0e-5"
+                                    "{\"eager\":180.0,\"cudagraph\":150.0}") 384))
+      (error "merge_a100_recsys CLI: could not install the parity fixture")
+      nil)
+    (expect-repro-paths repo dir mbin base)
+    (expect-repro-paths repo dir mbin (append base (list "--parity" par)))
+    (expect-repro-paths repo dir mbin (append base (list "--parity" par "--parity" par)))))
+
 ;; Compiles bench/ml/standalone/merge_a100_recsys.aln and pins positive/negative Sol M1/M2/L3 and Opus L1-L3 assertions.
 (def- test-merge-a100-recsys-cli ((repo str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((alien-bin (resolve-alien-bin repo))
@@ -445,6 +490,7 @@
                (not (s/contains txt3 "5 passes"))
                (s/contains txt3 "\"interleaved_retained\": \"retained verbatim 5-round median\""))
         t (error (cat "merge_a100_recsys CLI: valid interleaved_retained missing expected wording: " txt3))))
+    (test-merge-repro-paths repo dir mbin aln-ok pt-ok int-ok1)
     (test-merge-a100-recsys-r8 dir mbin aln-ok pt-ok int-ok1)))
 
 ;; Verifies CLI codes, fresh JSON, caller-relative paths, matching backends and scratch cleanup.

@@ -1,4 +1,4 @@
-;;; bench/ml/bench_m45_san_inproc.aln -- In-process GPU sanitizer, full-tensor parity, and causal NaN-V harness.
+;;; bench/ml/standalone/bench_m45_san_inproc.aln -- In-process GPU sanitizer, full-tensor parity, and causal NaN-V harness.
 ;;;
 ;;; Built via --out-obj + -lalien_ml_rt for direct 4-tool compute-sanitizer runs on A100 (sm_80) and H100 (sm_90a):
 ;;;   --mode san-a100: bounded A100 sm_80 full-tensor parity (SDPA bf16, RSE sum & mean) + 0 handle leaks.

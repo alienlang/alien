@@ -1216,11 +1216,11 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/recsys/ml-recsys-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/recsys/ml-recsys-4-light.svg"><img src="assets/bench/ml/recsys/ml-recsys-4-light.svg" alt="A100-40GB: Interleaved PLAN_RUN" width="390"></picture>
 </p>
 
-- **Interleaved `PLAN_RUN` DLRM & HSTU (`10/10` wins, retained `A100-40GB` / PyTorch `2.17.0a0`, [`bench_gpu_recsys_inproc.aln`](../bench/ml/bench_gpu_recsys_inproc.aln)):**
+- **Interleaved `PLAN_RUN` DLRM & HSTU (`10/10` wins, retained `A100-40GB` / PyTorch `2.17.0a0`, [`bench_gpu_recsys_inproc.aln`](../bench/ml/standalone/bench_gpu_recsys_inproc.aln)):**
   - **DLRM `B=32` (`26` tables x `20k` x `64`):** **58.14 us** (`FP32`, **1.21x** vs `70.41 us`), **59.62 us** (`INT8`, **1.21x** vs `72.03 us`), **263.04 us** (sparse-Adagrad train, **13.37x** vs `3,515.87 us` eager).
   - **DLRM `B=256`:** **82.63 us** (`FP32`, **1.26x** vs `104.50 us`), **82.20 us** (`INT8`, **1.40x** vs `115.11 us`), **383.14 us** (sparse-Adagrad train, **9.11x** vs `3,488.71 us` eager).
   - **Jagged HSTU (`Dm=128`, `H=2`, `Dh=64`):** **75.11 us** (`B=16 S=32` infer, **1.42x** vs `106.85 us`) / **224.55 us** (train, **1.58x** vs `353.96 us`); **313.84 us** (`B=64 S=128` infer, **1.40x** vs `439.03 us`) / **958.40 us** (train, **1.27x** vs `1,219.07 us`).
-- **23 Fused RecSys Model Cells (`23/23` wins on `A100-80GB` vs Best-of-6 PyTorch `2.8.0+cu128`, [`bench_a100_recsys_inproc.aln`](../bench/ml/bench_a100_recsys_inproc.aln)):**
+- **23 Fused RecSys Model Cells (`23/23` wins on `A100-80GB` vs Best-of-6 PyTorch `2.8.0+cu128`, [`bench_a100_recsys_inproc.aln`](../bench/ml/a100/bench_a100_recsys_inproc.aln)):**
   - **DLRM Fused (`6/6` wins, `B=4096`, `26` tables, `D=64`):**
     - `BF16` infer: **168.04 us** (**2.60x**).
     - `BF16` train: **318.23 us** (**2.97x**).
