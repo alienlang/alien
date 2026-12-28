@@ -1,0 +1,65 @@
+;;; tests/media/w5_camera/cases_c_mods/stride_huge.aln -- Huge-stride resize regressions for w5_camera cases C.
+
+(module w5_camera.cases_c_mods.stride_huge
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_resize :as mres)
+  (import w5_camera.common :as h)
+  (export test-huge-stride-resize)
+
+  ;; Copies h rows of row-bytes from dense src into strided dst at row stride big-stride.
+  (def- scatter-rows ((dst !u8-vec) (big-stride i64) (src &u8-vec) (row-bytes i64) (r i64) (h i64)) -> !u8-vec
+    (if (fx>= r h)
+      dst
+      (scatter-rows (u8-vec-copy dst (fx* r big-stride) src (fx* r row-bytes) row-bytes)
+                    big-stride src row-bytes (fx+ r 1) h)))
+
+  ;; Returns true iff all h rows of big (at big-stride) equal dense (at row-bytes) byte-for-byte.
+  (def- rows-match-dense? ((big &u8-vec) (big-stride i64) (dense &u8-vec) (row-bytes i64) (r i64) (h i64)) -> bool
+    (cond
+      ((fx>= r h) t)
+      ((u8-vec-eq-range big (fx* r big-stride) dense (fx* r row-bytes) row-bytes)
+       (rows-match-dense? big big-stride dense row-bytes (fx+ r 1) h))
+      (t nil)))
+
+  ;; Verifies one >16 MiB stride case via both mf/frame-make + resize-frame and resize-band-into! (src & dst strides >16 MiB).
+  (def- check-huge-stride-case ((sw i64) (sh i64) (dw i64) (dh i64) (mode mres/ResizeMode)
+                                (big-stride i64) (seed i64)) -> bool
+    (let* ((fl (mf/frame-default-limits))
+           (pl (mf/pipeline-default-limits))
+           (srow (fxshl sw 2))
+           (drow (fxshl dw 2))
+           (dense-src (h/synth-u8 (fx* sh srow) seed))
+           (src-big (scatter-rows (u8-vec-make (fx+ (fx* (fx- sh 1) big-stride) srow) 0)
+                                  big-stride dense-src srow 0 sh))
+           (plan (mres/resize-build-plan sw sh dw dh 4 mode))
+           (ref-band (mres/resize-band-into! plan dense-src 0 srow 0 sh 0 dh (u8-vec-make (fx* dh drow) 0) 0 drow))
+           ((db0 !u8-vec) (u8-vec-make (fx+ (fx* (fx- dh 1) big-stride) drow) 0))
+           ((db1 !u8-vec) (mres/resize-band-into! plan src-big 0 big-stride 0 sh 0 dh db0 0 big-stride))
+           (ok-band1 (rows-match-dense? db1 big-stride ref-band drow 0 dh))
+           ((db2 !u8-vec) (mres/resize-band-into! plan dense-src 0 srow 0 sh 0 dh db1 0 big-stride))
+           (ok-band2 (rows-match-dense? db2 big-stride ref-band drow 0 dh))
+           (p-big (mf/plane-make 0 0 big-stride 4 sw sh 4))
+           (ok-frame
+            (match (mf/frame-make-packed sw sh 'rgba8 dense-src fl)
+              ((res/Err _) nil)
+              ((res/Ok f-dense)
+               (match (mres/resize-frame f-dense dw dh mode fl pl)
+                 ((res/Err _) nil)
+                 ((res/Ok ref-fr)
+                  (match (mf/frame-make sw sh 'rgba8 (h/u8v1 src-big) (vec p-big) fl)
+                    ((res/Err _) nil)
+                    ((res/Ok f-big)
+                     (match (mres/resize-frame f-big dw dh mode fl pl)
+                       ((res/Err _) nil)
+                       ((res/Ok got-fr) (mf/frame-equal? ref-fr got-fr)))))))))))
+      (and ok-band1 ok-band2 ok-frame)))
+
+  ;; Regression tests for stride = 16777220 (> 16 MiB) on SWAR fast paths (ResizeArea 8x8->2x2, 6x6->4x4, ResizeBilinear 6x6->4x4).
+  (def test-huge-stride-resize ((errs (list str))) -> (list str)
+    (let ((big-stride 16777220))
+      (->> errs
+        (h/chk (check-huge-stride-case 8 8 2 2 (mres/ResizeArea) big-stride 901) "huge-stride-area-8x8-to-2x2")
+        (h/chk (check-huge-stride-case 6 6 4 4 (mres/ResizeArea) big-stride 902) "huge-stride-area-6x6-to-4x4")
+        (h/chk (check-huge-stride-case 6 6 4 4 (mres/ResizeBilinear) big-stride 903) "huge-stride-bilin-6x6-to-4x4"))))
+)

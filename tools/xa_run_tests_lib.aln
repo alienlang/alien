@@ -2295,7 +2295,18 @@
       "tests/db_mobile/host/swift_host_driver.aln"
       "tests/db_mobile/host/swift_host_native.aln"
       "tests/db_mobile/host/swift_host_typed.aln"
-      "tests/db_mobile/host/swift_host_wire.aln"))
+      "tests/db_mobile/host/swift_host_wire.aln"
+      "tests/media/exif/boundaries_mods/frame_caps_caps.aln"
+      "tests/media/exif/boundaries_mods/frame_caps_png.aln"
+      "tests/media/exif/boundaries_mods/frame_caps_raster.aln"
+      "tests/media/r5_m1i_jdec_mods/prog_ac.aln"
+      "tests/media/r5_m1i_jdec_mods/prog_hostile.aln"
+      "tests/media/r5_m1i_jdec_mods/prog_safe.aln"
+      "tests/media/w5_camera/cases_c_mods/simd_parity.aln"
+      "tests/media/w5_camera/cases_c_mods/stride_huge.aln"
+      "tests/media/web_sdk_suite/observer_mods/bridge_core.aln"
+      "tests/media/web_sdk_suite/observer_mods/bridge_security.aln"
+      "tests/media/web_sdk_suite/observer_mods/bridge_traps.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

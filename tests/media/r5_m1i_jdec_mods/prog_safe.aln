@@ -1,0 +1,33 @@
+;;; tests/media/r5_m1i_jdec_mods/prog_safe.aln -- Progressive safety-boundary checks for the Wave M1I suite.
+
+(module r5_m1i_jdec_mods.prog_safe
+  (import media_simd_helpers :as simd)
+  (import r5_m1i_jdec_mods.fixtures :only (chk))
+  (export test-prog-safe-bounds)
+
+  ;; Runs one flt=19 mode=5 progressive safety check and returns byte 0 (1=safe, 2=unsafe).
+  (def- run-prog-safe ((coef u8-vec) (qv u8-vec)) -> i64
+    (u8-vec-ref (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 coef 0 qv 0 1) 0))
+
+  ;; Verifies flt=19 mode=5 progressive safe check across exact [-1024, +1023] boundaries and DC-only skip.
+  (def test-prog-safe-bounds ((hw-on bool)) -> i64
+    (if (not hw-on) 0
+      (let* ((q1 (simd/fill-m1f-qzz (u8-vec-make 192 0) 0 1))
+             (q2 (simd/fill-m1f-qzz (u8-vec-make 192 0) 0 2))
+             ;; Block with AC=-1024 and +1023 at q=1 -> safe (1)!
+             (c-ok (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 128 0) 2 (fxand -1024 65535)) 4 1023))
+             ;; Block with AC=+1024 at q=1 -> unsafe (2)!
+             (c-hi (u8-vec-set-u16 (u8-vec-make 128 0) 2 1024))
+             ;; Block with AC=-1025 at q=1 -> unsafe (2)!
+             (c-lo (u8-vec-set-u16 (u8-vec-make 128 0) 2 (fxand -1025 65535)))
+             ;; Block with AC=512 at q=2 -> 1024 -> unsafe (2)!
+             (c-q2 (u8-vec-set-u16 (u8-vec-make 128 0) 2 512))
+             ;; DC-only block with DC=5000 (all AC==0) -> safe (1)!
+             (c-dc (u8-vec-set-u16 (u8-vec-make 128 0) 0 5000)))
+        (chk (fx= (run-prog-safe c-ok q1) 1) "prog-safe [-1024,1023] pass")
+        (chk (fx= (run-prog-safe c-hi q1) 2) "prog-safe +1024 reject")
+        (chk (fx= (run-prog-safe c-lo q1) 2) "prog-safe -1025 reject")
+        (chk (fx= (run-prog-safe c-q2 q2) 2) "prog-safe 512*2=1024 reject")
+        (chk (fx= (run-prog-safe c-dc q1) 1) "prog-safe DC-only skip")
+        0)))
+)

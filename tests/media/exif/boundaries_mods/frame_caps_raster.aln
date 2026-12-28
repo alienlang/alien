@@ -1,0 +1,28 @@
+;;; tests/media/exif/boundaries_mods/frame_caps_raster.aln -- Portable raster parity helpers for exif.boundaries.
+
+(module exif.boundaries_mods.frame_caps_raster
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_decode_core :as mdc)
+  (export raster-same? raster-parity?)
+
+  ;; decode-image-raster-portable, the decoder of the Wasm32 SDKs, gives what the general one gives: frame and orientation, or the error.
+  (def raster-same? ((data str) (ml mdc/MediaLimits) (mode sym) (cap bool)) -> bool
+    (match (mdc/decode-image-raster-limits-only-opts data ml mode cap)
+      ((res/Err e) (match (mdc/decode-image-raster-portable data ml mode cap) ((res/Err p) (equal e p)) ((res/Ok _) nil)))
+      ((res/Ok a)
+       (match (mdc/decode-image-raster-portable data ml mode cap)
+         ((res/Err _) nil)
+         ((res/Ok b) (and (mf/frame-equal? (mdc/decodedmedia-frame a) (mdc/decodedmedia-frame b))
+                          (fx= (mdc/decodedmedia-orientation a) (mdc/decodedmedia-orientation b))
+                          (equal (mdc/decodedmedia-orientation-applied a) (mdc/decodedmedia-orientation-applied b))))))))
+
+  ;; Raster parity for one file in every orientation mode, with and without a frame cap, cut short, and under limits that refuse it.
+  (def raster-parity? ((data str)) -> bool
+    (let ((ml (mdc/media-default-limits)))
+      (and (raster-same? data ml 'all t) (raster-same? data ml 'jpeg-only nil) (raster-same? data ml 'none t) (raster-same? data ml 'sideways t)
+           (raster-same? data (mdc/medialimits-with-max-frames ml 0) 'all t) (raster-same? data (mdc/medialimits-with-max-frames ml 1) 'all t)
+           (raster-same? (sub data 0 (fx/ (len data) 2)) ml 'all t)
+           (raster-same? data (mdc/media-limits 16 (mf/frame-default-limits) (mf/pipeline-default-limits)) 'all t)
+           (raster-same? data (mdc/media-limits 1048576 (mf/frame-limits 3 3 9 64) (mf/pipeline-default-limits)) 'all t))))
+)
