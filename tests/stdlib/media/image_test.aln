@@ -141,6 +141,27 @@
          (fx= (img/image-sample-at ga-rgba 0 0 0) 80)
          (fx= (img/image-sample-at ga-rgba 0 0 3) 123))))
 
+;; True when a w x 1 image of raw bytes src converts to exactly rgb in RGB and to rgba in RGBA.
+(def- converts-to? ((w i64) (ch i64) (depth i64) (cs sym) (src (list i64)) (rgb (list i64)) (rgba (list i64))) -> bool
+  (let ((im (ok-img (img/image-make-cs w 1 ch depth cs (u8-vec-from-list src)) "conv-src")))
+    (and (equal (img/image-bytes (ok-img (img/image-to-rgb im) "conv-rgb")) (u8-vec-from-list rgb))
+         (equal (img/image-bytes (ok-img (img/image-to-rgba im) "conv-rgba")) (u8-vec-from-list rgba)))))
+
+;; Tests every byte of the RGB and RGBA conversions, which share one row loop, for each colorspace and depth.
+(def- test-rgbx-conversions () -> bool
+  (and (converts-to? 2 1 8 'gray (list 7 200) (list 7 7 7 200 200 200) (list 7 7 7 255 200 200 200 255))
+       (converts-to? 2 2 8 'gray-alpha (list 7 9 200 3) (list 7 7 7 200 200 200) (list 7 7 7 9 200 200 200 3))
+       (converts-to? 2 3 8 'rgb (list 1 2 3 4 5 6) (list 1 2 3 4 5 6) (list 1 2 3 255 4 5 6 255))
+       (converts-to? 2 4 8 'rgba (list 1 2 3 4 5 6 7 8) (list 1 2 3 5 6 7) (list 1 2 3 4 5 6 7 8))
+       (converts-to? 2 4 8 'cmyk (list 50 100 150 40 0 255 0 0) (list 173 131 89 255 0 255) (list 173 131 89 255 255 0 255 255))
+       (converts-to? 1 1 16 'gray (list 7 8) (list 7 8 7 8 7 8) (list 7 8 7 8 7 8 255 255))
+       (converts-to? 1 2 16 'gray-alpha (list 7 8 9 10) (list 7 8 7 8 7 8) (list 7 8 7 8 7 8 9 10))
+       (converts-to? 2 3 16 'rgb (list 1 2 3 4 5 6 7 8 9 10 11 12) (list 1 2 3 4 5 6 7 8 9 10 11 12)
+                     (list 1 2 3 4 5 6 255 255 7 8 9 10 11 12 255 255))
+       (converts-to? 2 4 16 'rgba (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16) (list 1 2 3 4 5 6 9 10 11 12 13 14)
+                     (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))
+       (converts-to? 1 4 16 'cmyk (list 50 50 100 100 150 150 40 40) (list 173 133 131 50 88 224) (list 173 133 131 50 88 224 255 255))))
+
 ;; Tests crop, bilinear resize, area resize, and constant-image preservation.
 (def- test-crop-resize () -> bool
   (let* ((im (make-rgb 16 12))
@@ -588,6 +609,7 @@
     ((not (test-image-core)) "FAIL: test-image-core")
     ((not (test-limits)) "FAIL: test-limits")
     ((not (test-conversions)) "FAIL: test-conversions")
+    ((not (test-rgbx-conversions)) "FAIL: test-rgbx-conversions")
     ((not (test-crop-resize)) "FAIL: test-crop-resize")
     ((not (test-area-exact)) "FAIL: test-area-exact")
     ((not (test-normalize)) "FAIL: test-normalize")

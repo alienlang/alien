@@ -2573,6 +2573,29 @@
            ((res/Err e) (equal e k1-e0))
            ((res/Ok _) nil)))))
 
+;; RFC 9649 Figure 20 as bytes (dy << 4) | (8 - dx) in the order of the distance codes.
+(def- rfc-dist-map () -> str
+  (hex (cat "1807171928062729161a262a38053739151b363a252b48044749141c353b464a242c58454b343c035759131d565a232d444c555b333d68026769121e"
+            "666a222e545c434d656b323e78017779535d111f646c424e767a212f757b313f636d525e00747c414f1020626e30737d515f40727e616f50717f6070")))
+
+;; Counts the entries of map from code i+1 on whose slot (dy << 4) | (dx + 7) of lut does not hold their code.
+(def- dist-lut-misses ((map str) (lut str) (i i64) (n i64)) -> i64
+  (if (fx>= i 120) n
+    (let* ((v (byte map i)) (dx (fx- 8 (fxand v 15))))
+      (dist-lut-misses map lut (fx+ i 1) (if (fx= (byte lut (fx+ (fx* 16 (fxshr v 4)) (fx+ dx 7))) (fx+ i 1)) n (fx+ n 1))))))
+
+;; Counts the zero bytes of s.
+(def- zero-bytes ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i (len s)) n (zero-bytes s (fx+ i 1) (if (fx= (byte s i) 0) (fx+ n 1) n))))
+
+;; Verifies the distance map that the VP8L decoder and encoder share, and the encoder's inverse of it, against the RFC.
+(def- vp8l-distance-tables () -> bool
+  (let ((lut (wep/dist-2d-lut)))
+    (and (equal (wep/dist-map-str) (rfc-dist-map))
+         (fx= (len lut) 128)
+         (fx= (zero-bytes lut 0 0) 8)
+         (fx= (dist-lut-misses (rfc-dist-map) lut 0 0) 0))))
+
 ;; Verifies R2 tight-budget anim encode error parity (Neon Repro 1 & 2, Opus M2, work-before-mem), anim decode
 ;; running budget re-checks, and VP8L/VP8 batch encode first-error order across T=1..16 (Opus M3).
 (def- webp-par-tight-budgets-and-mutants () -> bool
@@ -2661,6 +2684,7 @@
         (let ((w4b (vp8l-w4b-d-regressions)))
           (if (not (equal w4b "OK")) (cat "FAIL: Wave 4B-D VP8L regressions: " w4b)
             (first-fail (cat "ALL_TESTS_PASSED " (crypto/sha256-hex (cat (gif-encoded-fixture) (webp-encoded-fixture))))
+              ("FAIL: VP8L distance tables" (vp8l-distance-tables))
               ("FAIL: Wave M2G VP8L Preset-0 fast-path regressions" (vp8l-m2g-p0-fast-regressions))
               ("FAIL: Wave M2H anim & fast-path regressions" (vp8l-m2h-anim-and-fast-regressions))
               ("FAIL: Wave M2J animated WebP regressions" (vp8l-m2j-anim-regressions))

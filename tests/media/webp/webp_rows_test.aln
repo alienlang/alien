@@ -710,7 +710,7 @@
          (turned (riff (cat (vp8x 8 640 480) vp8 (exif 6)))) (a (unwrap (thumb turned 200 lim) "raster")) (b (unwrap (thumb turned 200 low) "rows"))
          (e (unwrap (thumb (with-alpha s 640 480 4 (noise 0 9 (u8-vec-make 307200 0)) (exif 8)) 200 lim) "alpha")) (whole-e (unwrap (whole (with-alpha s 640 480 4 (noise 0 9 (u8-vec-make 307200 0)) "")) "alpha"))
          (f8 (unwrap (mf/frame-orient (unwrap (mi/image-to-frame whole-e (wide-lim)) "frame") 8 (wide-lim) (wide-plim)) "orient")))
-    (check (and (fx= (mt/thumbresult-orientation b) 6) (mt/thumbresult-orient-applied b) (fx= (mf/frame-width (mt/thumbresult-frame b)) 150)
+    (check (and (eq (mf/frame-format (mt/thumbresult-frame b)) 'rgba8) (fx= (mt/thumbresult-orientation b) 6) (mt/thumbresult-orient-applied b) (fx= (mf/frame-width (mt/thumbresult-frame b)) 150)
                 (equal (bytes-of (mt/thumbresult-frame a)) (bytes-of (mt/thumbresult-frame b)))) "turned rows equal the turned raster")
     (check (equal (bytes-of (mt/thumbresult-frame e)) (bytes-of (unwrap (mr/resize-frame f8 150 200 (mr/ResizeBilinear) (wide-lim) (wide-plim)) "resize"))) "turned picture with alpha")
     (refused s (limits 200000 536870912) "tile: working memory budget exceeded" "three macroblock rows need more")
