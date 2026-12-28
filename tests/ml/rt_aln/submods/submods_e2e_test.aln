@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/rt_aln/submods_e2e_test.aln -- Tests of the unified submods verbs through submods_registry.
+;;; tests/ml/rt_aln/submods/submods_e2e_test.aln -- Tests of the unified submods verbs through submods_registry.
 ;;;
 ;;; The source part checks that ext/ml/rt_aln/submods/ imports no leaf module, holds no C, C++ or Objective-C text, and
 ;;; declares contract names only in its shim, and that no verb takes a name the ML library or the C runtime already uses.
@@ -9,7 +9,7 @@
 ;;; real effects, so the driver only compiles while those can reach the engine calls past the shader emitters. The driver
 ;;; needs a C linker and is reported as a skip without one.
 ;;;
-;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods_e2e_test.aln
+;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods/submods_e2e_test.aln
 
 (import sh :as sh)
 (import str :as s)

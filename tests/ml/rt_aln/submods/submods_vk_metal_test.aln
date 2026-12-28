@@ -1,12 +1,12 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/rt_aln/submods_vk_metal_test.aln -- Tests of the Vulkan and Metal backends in ext/ml/rt_aln/submods/.
+;;; tests/ml/rt_aln/submods/submods_vk_metal_test.aln -- Tests of the Vulkan and Metal backends in ext/ml/rt_aln/submods/.
 ;;;
 ;;; The pure part checks the struct layouts against literal Khronos registry offsets, the packed bytes, device
 ;;; selection, both op planners and the Metal encoder planner. The native part links a driver (the quoted forms at the
 ;;; end of this file) against the vendor doubles of submods_gpu_doubles.aln. It needs a C linker and reports a skip
 ;;; without one.
 ;;;
-;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods_vk_metal_test.aln
+;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods/submods_vk_metal_test.aln
 
 (import sh :as sh)
 (import str :as s)

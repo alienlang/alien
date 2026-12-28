@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/dist
-;;; tests/ml/rt_aln/dist_nccl_core_test.aln -- Multi-rank tests of the distributed runtime on a pure mock driver.
+;;; tests/ml/rt_aln/dist/dist_nccl_core_test.aln -- Multi-rank tests of the distributed runtime on a pure mock driver.
 ;;;
 ;;; Every rank runs the real dispatcher against one shared board: NCCL calls that meet there, TCP streams and shared
 ;;; memory. A rank that has to wait stops with return-val and is run again later. The results of operations that saw the

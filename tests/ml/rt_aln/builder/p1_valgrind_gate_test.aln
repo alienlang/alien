@@ -1,7 +1,7 @@
-;;; tests/ml/rt_aln/p1_valgrind_gate_test.aln -- Checks the Valgrind gate of ext/ml/rt_aln/builder/valgrind_gate.aln.
+;;; tests/ml/rt_aln/builder/p1_valgrind_gate_test.aln -- Checks the Valgrind gate of ext/ml/rt_aln/builder/valgrind_gate.aln.
 ;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone, also with -O1 and with
 ;;; -O1 --gc-size 65536:
-;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/p1_valgrind_gate_test.aln --link-exe BIN && BIN
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/builder/p1_valgrind_gate_test.aln --link-exe BIN && BIN
 ;;;
 ;;; The judge gets written reports. A stand-in for Valgrind checks the options and the environment it is started with, and
 ;;; decides what each rerun reports. Another one leaves processes behind, for the time limit and for a signal. A caller that

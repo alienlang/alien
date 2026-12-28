@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines --lib-dir ext/ml/kernels
-;;; tests/ml/rt_aln/engine_dw_gpu_link_test.aln -- One program with the DW-GPU engine, a driver with real effects and the
+;;; tests/ml/rt_aln/engines/engine_dw_gpu_link_test.aln -- One program with the DW-GPU engine, a driver with real effects and the
 ;;; PTX emitters of ext/ml/kernels.
 ;;;
 ;;; The emitters emit_ann and emit_cuda_cast make dynamic calls that must stay pure. The compiler rejects them in a
@@ -10,7 +10,7 @@
 ;;;
 ;;; Run from the repository root:
 ;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines --lib-dir ext/ml/kernels \
-;;;     tests/ml/rt_aln/engine_dw_gpu_link_test.aln
+;;;     tests/ml/rt_aln/engines/engine_dw_gpu_link_test.aln
 
 (import engine_dw_gpu_plan :as p)
 (import engine_dw_gpu_ops :as o)

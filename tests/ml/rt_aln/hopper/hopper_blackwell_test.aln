@@ -1,7 +1,7 @@
-;;; tests/ml/rt_aln/hopper_blackwell_test.aln -- Mock-driver parity tests for
+;;; tests/ml/rt_aln/hopper/hopper_blackwell_test.aln -- Mock-driver parity tests for
 ;;; Blackwell SM100 FA4/CG2, 4D P2P, 8-GPU scale, MoE EP-N, and CUDA cast.
 ;;;
-;;; Run: ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/hopper tests/ml/rt_aln/hopper_blackwell_test.aln
+;;; Run: ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/hopper tests/ml/rt_aln/hopper/hopper_blackwell_test.aln
 ;;; The mock records module loads, tensor maps, launches, collectives, events,
 ;;; allocations, and copy spans, so checks can pin PTX entry names, all grid and
 ;;; block sizes, and every argument in order. It refuses handle 0, handles that it

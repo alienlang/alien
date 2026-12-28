@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/hopper_wgmma_tma_test.aln -- Mock-Hopper parity suite for
+;;; tests/ml/rt_aln/hopper/hopper_wgmma_tma_test.aln -- Mock-Hopper parity suite for
 ;;; the Pure-Alien SM90a WGMMA, TMA, microkernel, driver, and Batch hosts.
 ;;;
 ;;; The mock records every module load, shared-memory opt-in, tensor map,
@@ -7,7 +7,7 @@
 ;;; and error codes without a GPU. The mock refuses handle 0 and operations it
 ;;; does not know. Run with:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/hopper \
-;;;     tests/ml/rt_aln/hopper_wgmma_tma_test.aln
+;;;     tests/ml/rt_aln/hopper/hopper_wgmma_tma_test.aln
 
 (import hopper_wgmma_ctx :as c)
 (import hopper_wgmma_tma :as w)

@@ -1,8 +1,8 @@
-;;; tests/ml/rt_aln/p1_abba_stats_test.aln -- Checks the paired A-B-B-A gate of ext/ml/rt_aln/builder/abba_stats.aln.
+;;; tests/ml/rt_aln/builder/p1_abba_stats_test.aln -- Checks the paired A-B-B-A gate of ext/ml/rt_aln/builder/abba_stats.aln.
 ;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone, also with -O1 and with
 ;;; -O1 --gc-size 65536:
 ;;;   build/alien -O2 --caps io --lib-dir lib --lib-dir ext/ml/rt_aln \
-;;;     --file tests/ml/rt_aln/p1_abba_stats_test.aln --run xa-cli-main
+;;;     --file tests/ml/rt_aln/builder/p1_abba_stats_test.aln --run xa-cli-main
 ;;; Expected bounds come from a separate Python program with its own SplitMix64, resampling and quantile code.
 (import builder.abba_stats :as ab)
 (import ml.math_pure :as mp)

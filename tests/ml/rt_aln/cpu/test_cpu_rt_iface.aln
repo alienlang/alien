@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/test_cpu_rt_iface.aln -- Unit suite for cpu.rt_iface contract adapter
+;;; tests/ml/rt_aln/cpu/test_cpu_rt_iface.aln -- Unit suite for cpu.rt_iface contract adapter
 ;;;
 ;;; Verifies:
 ;;; - Disjoint cross-session handle blocks and fail-closed FFI handle exhaustion

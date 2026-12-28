@@ -1,7 +1,7 @@
 ;;; Standalone CPU runtime benchmarks. Build and run from the repository root:
 ;;;   dir=$(mktemp -d)
 ;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
-;;;     --file tests/ml/rt_aln/bench_cpu_rt.aln --link-exe "$dir/bench_cpu_rt" \
+;;;     --file tests/ml/rt_aln/cpu/bench_cpu_rt.aln --link-exe "$dir/bench_cpu_rt" \
 ;;;     --link-lib dl --link-lib pthread --link-lib m
 ;;;   "$dir/bench_cpu_rt"     # or pass --full for larger fixtures
 ;;;   rm -r -- "$dir"
