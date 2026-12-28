@@ -6,6 +6,8 @@
 (import acr_net :as net)
 (import dw.schema :as s)
 (import dw.column :as c)
+(import dw.codec_arrow :as arrow)
+(import dw.codec_parquet :as pq)
 (import dw.dist_net :as dn)
 (import dw.lakehouse :as lh)
 (import dw.server_wire :as sw)
@@ -248,6 +250,174 @@
          (assert-true (match big-dec ((res/Ok pr) (fx= (car pr) 1)) ((res/Err _) nil))
                       "ALNR frame exceeding max-frame-bytes rejected with status 1"))))
 
+;; Build an n-row (id, amount, tag) DwTable with a NULL amount every 7 rows; row 0 carries a `pad`-byte tag.
+(def- wide-rows-lp ((i i64) (n i64) (pad i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (wide-rows-lp (fx+ i 1) n pad
+      (pvec-push acc (s/dw-pvec-from-list
+                       (list (s/DwValI64 (fx- (fx* i 3) 5))
+                             (if (fx= (fxmod i 7) 6) (s/DwValNull) (s/DwValF64 (f64* (f64 i) 0.5)))
+                             (s/DwValStr (if (fx= i 0) (th/repeat-str "p" pad) (cat "t" (str (fxmod i 5)))))))))))
+
+;; Build the wide DwTable for the frame-size and decode-parity tests.
+(def- wide-table ((n i64) (pad i64)) -> c/DwTable
+  (let* ((cols (s/dw-pvec-from-list
+                 (list (s/make-dwcoldef "id" (s/DwI64) nil)
+                       (s/make-dwcoldef "amount" (s/DwF64) t)
+                       (s/make-dwcoldef "tag" (s/DwStrView) nil))))
+         (sc (th/ok-or-ctx (s/dw-make-schema "wide" cols (s/dw-pvec-from-list nil)) "wide schema err")))
+    (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (wide-rows-lp 0 n pad (pvec-empty)) 0)))
+
+;; Encode a table as the Arrow IPC stream a worker serves.
+(def- ipc-of ((tbl c/DwTable)) -> str
+  (th/ok-or-ctx (arrow/dw-table->arrow-ipc-stream tbl nil) "ipc encode err"))
+
+;; Read from fd until EOF, returning every byte received. A peer that keeps the connection open fails the test.
+(def- read-to-eof ((fd i64) (acc (list str))) -> str !io
+  (let ((ch (net/acr-tcp-read-opt fd 65536 5000)))
+    (cond
+      ((null ch) (error "dw_dist_net_test FAIL: connection not closed after the reply"))
+      ((fx= (len ch) 0) (bytes-concat (reverse acc)))
+      (t (read-to-eof fd (cons ch acc))))))
+
+;; Send one raw authenticated FLIGHT-GET frame and return the exact reply bytes.
+(def- raw-flight-reply ((w dn/DwNetWorkerHandle)) -> str !io
+  (let* ((tok (dn/dwnetworkerhandle-auth-token w))
+         (body (cat (bytes-u32 (len tok)) tok))
+         (fd (net/acr-tcp-connect-opt "127.0.0.1" (dn/dwnetworkerhandle-port w) 5000)))
+    (if (null fd)
+      ""
+      (let* ((_w (net/acr-tcp-write-opt fd (cat "ALNX1" (bytes-byte 2) (bytes-u32 (len body)) body) 5000))
+             (r (read-to-eof fd nil))
+             (_c (net/acr-tcp-close fd)))
+        r))))
+
+;; Check one served table: exact reply bytes on the wire, and a decode equal to one given the real Bloom hash table.
+(def- check-flight-size ((tbl c/DwTable) (label str)) -> bool (!io !fs-ro !actors !try)
+  (match (dn/dw-net-worker-start-synth 5 0 10 tbl 8)
+    ((res/Err e) (assert-true nil (cat label ": start failed: " (s/dw-err-msg e))))
+    ((res/Ok w)
+     (let* ((ipc (ipc-of tbl))
+            (raw (raw-flight-reply w))
+            (got (dn/dw-net-rpc-flight-get w "wide"))
+            (q1 (dn/dw-net-rpc-q1 w 0 9 0 0.0))
+            (st (dn/dw-net-worker-stop w))
+            (want (arrow/dw-arrow-ipc->table (s/dw-sbbf-make-table) "wide" ipc)))
+       (and (assert-true (equal raw (cat "ALNX1" (bytes-byte 0) (bytes-u32 (len ipc)) ipc)) (cat label ": reply bytes"))
+            (assert-true (and (res/ok-p want) (equal got want)) (cat label ": decoded table"))
+            (assert-true (res/ok-p q1) (cat label ": Q1 after flight"))
+            (assert-true (res/ok-p st) (cat label ": stop")))))))
+
+;; Flight replies on both sides of the 64 KiB split between one-write and header-then-payload frames.
+(def- test-flight-frame-sizes () -> bool (!io !fs-ro !actors !try)
+  (let* ((ipc-len (lambda ((pad i64)) -> i64 (len (ipc-of (wide-table 1 pad)))))
+         ;; IPC buffers grow in 64-byte steps, so this pad gives the largest payload that fits in 65,536 bytes.
+         (pad (fx- 65536 (fxand (fx- (ipc-len 65536) 65473) -64))))
+    (and (assert-true (and (fx<= (ipc-len pad) 65536) (fx> (ipc-len (fx+ pad 64)) 65536)) "pads straddle 65,536 bytes")
+         (check-flight-size (wide-table 0 0) "empty")
+         (check-flight-size (wide-table 100 3) "small")
+         (check-flight-size (wide-table 1 pad) "at most 65536 bytes")
+         (check-flight-size (wide-table 1 (fx+ pad 64)) "over 65536 bytes")
+         (check-flight-size (wide-table 70000 3) "two stripes"))))
+
+;; Read `need` bytes from fd, or fewer when the peer closes or stalls first.
+(def- read-upto ((fd i64) (need i64) (acc (list str))) -> str !io
+  (let ((ch (if (fx> need 0) (net/acr-tcp-read-opt fd (if (fx> need 65536) 65536 need) 5000) nil)))
+    (if (or (null ch) (fx= (len ch) 0)) (bytes-concat (reverse acc)) (read-upto fd (fx- need (len ch)) (cons ch acc)))))
+
+;; Accept one client on lfd, reply OK once `n` payload bytes are in, and report the frame it sent up to its close.
+(def- capture-frame ((lfd i64) (n i64)) -> str !io
+  (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+    (if (null cfd)
+      "no client"
+      (let* ((got (read-upto cfd (fx+ n 10) nil))
+             (_w (if (fx< (len got) (fx+ n 10)) nil
+                   (net/acr-tcp-write-opt cfd (cat "ALNX1" (bytes-byte 0) (bytes-u32 0)) 5000)))
+             (extra (read-to-eof cfd nil))
+             (_c (net/acr-tcp-close cfd)))
+        (cat got extra)))))
+
+;; Listen on `port`, retrying for up to about 5 s while its previous listener closes.
+(def- relisten ((port i64) (tries i64)) -> i64 (!io !actors)
+  (match (net/acr-tcp-listen-opt port)
+    (nil (if (fx<= tries 0) (error "dw_dist_net_test FAIL: capture listen failed")
+           (let ((_t (recv-timeout 10))) (relisten port (fx- tries 1)))))
+    (lp (car lp))))
+
+;; Send a STOP frame of exactly `n` payload bytes (4-byte token length, then the token) to the listener that took over
+;; the port of `w`. It must arrive byte for byte when `fits`. Otherwise the call must fail and send nothing.
+(def- check-exact-frame ((w dn/DwNetWorkerHandle) (lfd i64) (n i64) (fits bool)) -> bool (!io !actors)
+  (let* ((tok (th/repeat-str "k" (fx- n 4)))
+         (want (if fits (bytes-concat (list "ALNX1" (bytes-byte 3) (bytes-u32 n) (bytes-u32 (fx- n 4)) tok)) ""))
+         (me (self))
+         (_p (spawn (lambda ((lfd i64) (n i64) (want str)) -> i64
+                      (let ((_s (send me (equal (capture-frame lfd n) want)))) 0))
+                    (list lfd n want)))
+         (r (dn/dw-net-worker-stop (dn/dw-net-worker-with-token w tok)))
+         (seen (recv-timeout 20000)))
+    (and (assert-true (equal (res/ok-p r) fits) (cat (str n) "-byte payload: call result"))
+         (assert-true (and (pairp seen) (cdr seen)) (cat (str n) "-byte payload: bytes on the wire")))))
+
+;; Exact payload lengths on both sides of the 64 KiB split and of the 32 MiB cap.
+(def- test-exact-frame-sizes ((tbl c/DwTable)) -> bool (!io !fs-ro !actors !try)
+  (match (dn/dw-net-worker-start-synth 6 0 10 tbl 8)
+    ((res/Err e) (assert-true nil (cat "exact frames: start failed: " (s/dw-err-msg e))))
+    ((res/Ok w)
+     (let* ((st (dn/dw-net-worker-stop w))
+            (lfd (relisten (dn/dwnetworkerhandle-port w) 500)))
+       (and (assert-true (res/ok-p st) "exact frames: stop")
+            (check-exact-frame w lfd 65536 t)
+            (check-exact-frame w lfd 65537 t)
+            (check-exact-frame w lfd 33554432 t)
+            (check-exact-frame w lfd 33554433 nil)
+            (net/acr-tcp-close lfd))))))
+
+;; True when no `.tmp` file is left in the names `fs`.
+(def- no-tmp-p ((fs (list str))) -> bool
+  (cond ((null fs) t) ((fx>= (string-find (car fs) ".tmp" 0) 0) nil) (t (no-tmp-p (cdr fs)))))
+
+;; Iceberg read-back equals a Parquet decode given the real Bloom hash table. Failed writes report why and clean up.
+(def- test-iceberg-parity-and-write-errors () -> bool (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "dw-dist-net-par"
+    (lambda ((root str)) -> bool
+      (let* ((uuid "00000000-0000-4000-8000-000000000003")
+             (tbl (wide-table 5000 9))
+             (good (cat root "/good"))
+             (w (dn/dw-iceberg-write-dir! good uuid tbl))
+             (got (dn/dw-iceberg-read-dir good "wide"))
+             (pqb (read-file (cat good "/data/part-0.parquet")))
+             (want (th/ok-or-ctx (pq/dw-parquet->table (s/dw-sbbf-make-table) "wide" pqb) "parquet decode err"))
+             ;; 1) The rename target is a directory.
+             (ren (cat root "/ren"))
+             (_m1 (sys-mkdir ren))
+             (_m2 (sys-mkdir (cat ren "/data")))
+             (_m3 (sys-mkdir (cat ren "/data/part-0.parquet")))
+             (r-ren (dn/dw-iceberg-write-dir! ren uuid tbl))
+             ;; 2) `data` is a regular file, so the temp file cannot be created.
+             (wr (cat root "/wr"))
+             (_m4 (sys-mkdir wr))
+             (_w (write-file (cat wr "/data") "x"))
+             (r-wr (dn/dw-iceberg-write-dir! wr uuid tbl)))
+        (and (assert-true (res/ok-p w) "parity table written")
+             (match got
+               ((res/Err e) (assert-true nil (cat "parity read failed: " (s/dw-err-msg e))))
+               ((res/Ok g)
+                (and (assert-true (equal (c/dwtable-stripes g) (c/dwtable-stripes want)) "iceberg stripes")
+                     (assert-true (fx= (c/dwtable-total-rows g) 5000) "iceberg rows=5000"))))
+             (assert-true (match r-ren
+                            ((res/Err e) (string-eq-at (s/dw-err-msg e) (string-find (s/dw-err-msg e) "atomic " 0)
+                                                       (cat "atomic rename failed on " ren "/data/part-0.parquet")))
+                            ((res/Ok _) nil))
+                          "rename failure reported")
+             (assert-true (no-tmp-p (sys-readdir (cat ren "/data"))) "temp file removed after rename failure")
+             (assert-true (match r-wr
+                            ((res/Err e) (fx>= (string-find (s/dw-err-msg e)
+                                                            (cat "atomic write failed on " wr "/data/part-0.parquet: ") 0) 0))
+                            ((res/Ok _) nil))
+                          "write failure reported")
+             (assert-true (null (sys-stat (cat ren "/metadata/version-hint.text"))) "failed write commits no table"))))))
+
 ;; Entrypoint for dw_dist_net_test.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((tbl (sample-table)))
@@ -261,5 +431,8 @@
     (test-server-wire-quota tbl)
     (test-server-wire-smuggle-and-frame-cap tbl)
     (test-alnx-nonfixnum-and-s3-guards tbl)
+    (test-flight-frame-sizes)
+    (test-exact-frame-sizes tbl)
+    (test-iceberg-parity-and-write-errors)
     (print "DW_DIST_NET_OK ALL_TESTS_PASSED")
     0))
