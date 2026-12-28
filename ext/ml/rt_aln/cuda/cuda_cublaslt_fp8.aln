@@ -1,0 +1,373 @@
+;;; Plans native FP8, FP8-to-F32, dequantized F32 GEMM, and guarded E4M3 QGEMM.
+;;; A CublasLtDriver adapter supplies the native kernel effects, including module
+;;; loading and capture readiness. The C runtime's SM90a dense shortcut, device
+;;; capability discovery, output allocation, and event-based tuning stay in C.
+
+(module cuda_cublaslt_fp8
+  (import cuda_cublaslt_model :as m)
+  (import cuda_cublaslt :as rt)
+  (import cuda_cublaslt_cache :as cache)
+  (export Fp8Request make-Fp8Request Fp8Request-m Fp8Request-n Fp8Request-k
+    Fp8Request-a Fp8Request-b Fp8Request-d Fp8Request-with-a Fp8Request-with-b Fp8Request-with-d
+    Fp8Request-with-ad Fp8Request-with-bd Fp8Request-with-dd Fp8Request-with-ep Fp8Request-with-sm
+    Fp8Request-with-scales Fp8Request-with-amax Fp8Request-with-row-amax Fp8Request-with-beta
+    Fp8Request-with-c Fp8Request-with-bias Fp8Request-with-fast Fp8Request-with-ta Fp8Request-with-tb
+    fp8-bytes fp8-cu fp8-validate fp8-validation-error fp8-wire-error fp8-wire-message fp8-plan fp8-key-id fp8-descriptor fp8-bindings
+    Fp8Plan Fp8Plan-direct Fp8Plan-hw32 Fp8Plan-stage-a Fp8Plan-stage-b Fp8Plan-acc
+    Fp8Plan-af32 Fp8Plan-bf32 Fp8Plan-scratch Fp8Plan-key Fp8Plan-post Fp8Plan-native-amax
+    Fp8Plan-flags Fp8Plan-path Fp8Key Fp8Key-ad Fp8Key-bd Fp8Key-cd Fp8Key-dd Fp8Key-sm Fp8Key-fast
+    fp8-capabilities fp8-execute qgemm-buffers qgemm-execute)
+
+  ;; Scalars are host float values; all device quantities remain exact integers.
+  ;; GEMM takes ordinary tensor views; QGEMM owns its separate packed activation.
+  (struct Fp8Request (m int) (n int) (k int) (ta bool) (tb bool)
+    (ad int) (bd int) (dd int) (bid int) (ep int) (sm int) (fast bool) (alpha f64) (beta f64)
+    (a m/Tensor) (b m/Tensor) (c (? m/Tensor)) (d m/Tensor) (bias (? m/Tensor))
+    (scales (list (? m/Tensor))) (amax (? m/Tensor)) (row-amax (? m/Tensor)))
+  ;; This is the 52-byte cache identity in native field order, with six presence bytes.
+  (struct Fp8Key (m int) (n int) (k int) (ad int) (bd int) (cd int) (dd int) (bid int)
+    (ep int) (sm int) (fast int) (presence (list bool)))
+  ;; Ordered path: direct=0, hardware F32 accumulator=1, dequantized F32=2.
+  (struct Fp8Plan (direct bool) (hw32 bool) (path int) (stage-a int) (stage-b int)
+    (acc int) (af32 int) (bf32 int) (scratch int) (key Fp8Key) (post bool) (native-amax bool) (flags int))
+
+  ;; FP8 descriptor dtypes 0/1 are bytes; 2/3 are BF16/FP16; 4 is F32.
+  (def fp8-bytes ((dt int)) -> int (cond ((or (= dt 0) (= dt 1)) 1) ((or (= dt 2) (= dt 3)) 2) ((= dt 4) 4) (t 0)))
+  ;; CUDA's dtype ids are not the runtime's enum ids.
+  (def fp8-cu ((dt int)) -> int (case dt (0 28) (1 29) (2 14) (3 2) (4 0) (else -1)))
+  ;; Runtime slot dtype for a typed FP8 request.
+  (def- slot-dtype ((dt int)) -> int (case dt (0 9) (1 9) (2 8) (3 7) (4 0) (else -1)))
+  ;; Version 12.9 enables native outer-vector scaling on FP8-capable devices.
+  (def fp8-capabilities ((major int) (minor int) (version int) (force-fallback bool)) -> (pair bool bool)
+    (let ((hw (and (not force-fallback) (or (> major 8) (and (= major 8) (>= minor 9))))))
+      (cons hw (and hw (>= version 120900)))))
+  ;; NaN, infinity, and values overflowing binary32 cannot reach scalar marshalling.
+  (def- finite-f32? ((x f64)) -> bool
+    (< (mod (f64->f32-bits x) 2147483648) 2139095040))
+  ;; Optional scale/amax pointers require complete F32 storage and natural alignment.
+  (def- scalar-valid? ((x (? m/Tensor)) (n int)) -> bool
+    (or (null x) (m/tensor-fits? x 0 n 4)))
+  ;; Scale slots always have fixed order: A, B, C, D, including absent entries.
+  (def- scales-valid? ((xs (list (? m/Tensor))) (sm int) (m0 int) (n int)) -> bool
+    (and (= (len xs) 4)
+      (scalar-valid? (nth 0 xs) (if (= sm 2) m0 1))
+      (scalar-valid? (nth 1 xs) (if (= sm 2) n 1))
+      (scalar-valid? (nth 2 xs) 1) (scalar-valid? (nth 3 xs) 1)
+      (or (not (= sm 2)) (and (not (null (nth 0 xs))) (not (null (nth 1 xs)))))))
+  ;; Writable outputs must be disjoint from all source and scale ranges.
+  (def- no-alias-list? ((dst m/Tensor) (xs (list (? m/Tensor)))) -> bool
+    (if (null xs) t
+      (let ((x (car xs)))
+        (and (or (null x) (m/disjoint? dst (m/Tensor-nbytes dst) x (m/Tensor-nbytes x)))
+          (no-alias-list? dst (cdr xs))))))
+  ;; Alias checks for user views use the bytes the operation touches, not the
+  ;; larger allocation tail advertised by Tensor-nbytes. Storage is checked separately.
+  (def- disjoint-views? ((dst m/Tensor) (nb int) (xs (list (pair (? m/Tensor) int)))) -> bool
+    (if (null xs) t
+      (let* ((view (car xs)) (x (car view)))
+        (and (or (null x) (m/disjoint? dst nb x (cdr view))) (disjoint-views? dst nb (cdr xs))))))
+  ;; Optional tensors carry their exact logical lengths, even when views share a slot.
+  (def- outputs-disjoint? ((r Fp8Request)) -> bool
+    (let* ((m0 (Fp8Request-m r)) (n (Fp8Request-n r)) (k (Fp8Request-k r)) (sc (Fp8Request-scales r))
+           (db (* m0 n (fp8-bytes (Fp8Request-dd r)))) (rb (* m0 4)) (row (= (Fp8Request-sm r) 2))
+           (d (Fp8Request-d r)) (am (Fp8Request-amax r)) (ram (Fp8Request-row-amax r))
+           (inputs (list (cons (Fp8Request-a r) (* m0 k)) (cons (Fp8Request-b r) (* n k))
+                     (cons (Fp8Request-bias r) (* n (fp8-bytes (Fp8Request-bid r))))
+                     (cons (nth 0 sc) (if row rb 4)) (cons (nth 1 sc) (if row (* n 4) 4))
+                     (cons (nth 2 sc) 4) (cons (nth 3 sc) 4)))
+           (cd (cons (cons (Fp8Request-c r) db) (cons (cons d db) inputs))))
+      (and (disjoint-views? d db (cons (cons am 4) (cons (cons ram rb) inputs)))
+        (or (null am) (disjoint-views? am 4 (cons (cons ram rb) cd)))
+        (or (null ram) (disjoint-views? ram rb cd)))))
+  ;; Equal spans permit in-place accumulation. The rest must be disjoint.
+  (def- c-d-compatible? ((c (? m/Tensor)) (d m/Tensor)) -> bool
+    (or (null c) (and (= (m/Tensor-ptr c) (m/Tensor-ptr d)) (= (m/Tensor-nbytes c) (m/Tensor-nbytes d)))
+      (no-alias-list? d (list c))))
+  ;; Validate every operand before any driver call, with a stable failure reason.
+  (def fp8-validation-error ((r Fp8Request)) -> (? sym)
+    (let* ((m0 (Fp8Request-m r)) (n (Fp8Request-n r)) (k (Fp8Request-k r))
+           (dd (Fp8Request-dd r)) (dt (slot-dtype dd)) (ep (Fp8Request-ep r))
+           (bias (Fp8Request-bias r)) (c (Fp8Request-c r)) (am (Fp8Request-amax r)) (ram (Fp8Request-row-amax r))
+           (sc (Fp8Request-scales r)) (d (Fp8Request-d r)))
+      (cond ((not (and (> m0 0) (> n 0) (> k 0) (<= m0 2147483647) (<= n 2147483647) (<= k 2147483647))) 'fp8-dimensions)
+        ((not (and (member (Fp8Request-ad r) '(0 1)) (member (Fp8Request-bd r) '(0 1)))) 'fp8-input-dtype)
+        ((and (= (Fp8Request-ad r) 1) (= (Fp8Request-bd r) 1)) 'fp8-e5m2-pair)
+        ((<= (fp8-bytes dd) 0) 'fp8-output-dtype)
+        ((or (< ep 0) (> ep 7)) 'fp8-epilogue)
+        ((or (< (Fp8Request-sm r) 0) (> (Fp8Request-sm r) 2)) 'fp8-scale-mode)
+        ((not (and (finite-f32? (Fp8Request-alpha r)) (finite-f32? (Fp8Request-beta r)))) 'fp8-nonfinite-alpha-or-beta)
+        ((not (m/tensor-fits? (Fp8Request-a r) 9 (* m0 k) 1)) 'fp8-a-storage)
+        ((not (m/tensor-fits? (Fp8Request-b r) 9 (* n k) 1)) 'fp8-b-storage)
+        ((not (m/tensor-fits? d dt (* m0 n) (fp8-bytes dd))) 'fp8-d-storage)
+        ((m/Tensor-readonly d) 'fp8-d-readonly)
+        ((and (null c) (not (beta-zero? r))) 'fp8-beta-requires-c)
+        ((and c (not (m/tensor-fits? c dt (* m0 n) (fp8-bytes dd)))) 'fp8-c-storage)
+        ((not (if (= (mod ep 2) 0) (null bias) (and bias (>= (fp8-bytes (Fp8Request-bid r)) 2)
+                (m/tensor-fits? bias (slot-dtype (Fp8Request-bid r)) n (fp8-bytes (Fp8Request-bid r)))))) 'fp8-bias-storage)
+        ((not (scales-valid? sc (Fp8Request-sm r) m0 n)) 'fp8-scale-storage)
+        ((and am (or (not (scalar-valid? am 1)) (m/Tensor-readonly am))) 'fp8-amax-storage)
+        ((and ram (or (not (scalar-valid? ram m0)) (m/Tensor-readonly ram))) 'fp8-row-amax-storage)
+        ((not (c-d-compatible? c d)) 'fp8-partial-c-d-overlap)
+        ((not (outputs-disjoint? r)) 'fp8-output-overlap)
+        (t nil))))
+  ;; Translate planner reasons and raw driver errors for the FP8 wire boundary.
+  ;; The symbolic reason stays available to the adapter for diagnostics.
+  (def fp8-wire-error ((error (? sym)) (reason any)) -> (? sym)
+    (case error
+      (ERR_INVALID_ARG (case reason (fp8-dimensions 'BAD_SHAPE)
+                         (fp8-input-dtype 'BAD_DTYPE) (fp8-e5m2-pair 'BAD_DTYPE) (fp8-output-dtype 'BAD_DTYPE)
+                         (fp8-scratch-size 'OVERFLOW) (fp8-qgemm-grid 'BAD_SHAPE) (else 'BAD_ARGS)))
+      (ERR_DRIVER 'ERR_CUDA) (ERR_INVALID_POINTER 'ERR_CUDA) (ERR_INVALID_HANDLE 'ERR_CUDA) (else error)))
+  ;; Provide useful diagnostics without making the planner format a wire reply.
+  (def fp8-wire-message ((error (? sym)) (reason any)) -> str
+    (cond ((null error) "")
+      ((and (eq (fp8-wire-error error reason) 'ERR_CUDA) (integerp reason)) (cat "FP8 CUDA/cuBLASLt status " (str reason)))
+      (t (case reason
+        (fp8-dimensions "FP8 GEMM dimensions must be in [1, INT_MAX]")
+        (fp8-e5m2-pair "E5M2 x E5M2 is unsupported on FP8 tensor cores")
+        (fp8-scratch-size "FP8 scratch byte size overflow")
+        (fp8-output-overlap "FP8 GEMM writable output must not alias another operand")
+        (fp8-qgemm-grid "FP8 QGEMM grid too large")
+        (else (str (or reason error)))))))
+  ;; Pure predicate for callers who do not need the detailed reason.
+  (def fp8-validate ((r Fp8Request)) -> bool (null (fp8-validation-error r)))
+  ;; Pure cache identity excludes pointer addresses and includes presence/scale/math fields.
+  (def fp8-key-id ((x Fp8Key)) -> str
+    (str (list 'fp8 (Fp8Key-m x) (Fp8Key-n x) (Fp8Key-k x) (Fp8Key-ad x) (Fp8Key-bd x)
+      (Fp8Key-cd x) (Fp8Key-dd x) (Fp8Key-bid x) (Fp8Key-ep x) (Fp8Key-sm x) (Fp8Key-fast x) (Fp8Key-presence x))))
+  ;; Native epilogue ids, with SiLU deferred until the F32 accumulator post pass.
+  (def- epi-native ((ep int)) -> int (case ep (0 1) (1 4) (2 2) (3 6) (4 32) (5 36) (6 1) (7 4) (else 1)))
+  ;; cuBLASLt consumes binary32 beta; underflow to signed zero is still beta=0.
+  (def- beta-zero? ((r Fp8Request)) -> bool
+    (= (mod (f64->f32-bits (Fp8Request-beta r)) 2147483648) 0))
+  ;; Mixed formats, non-native scales, and post-epilogues retain a F32 fallback.
+  (def fp8-plan ((r Fp8Request) (hw bool) (outer bool)) -> (? Fp8Plan)
+    (if (fp8-validate r) (plan-from r hw outer 0) nil))
+  ;; Build the next admissible attempt after a rejected descriptor or Lt refusal.
+  (def- plan-from ((r Fp8Request) (hw bool) (outer bool) (start int)) -> (? Fp8Plan)
+    (let* ((m0 (Fp8Request-m r)) (n (Fp8Request-n r)) (k (Fp8Request-k r)) (dd (Fp8Request-dd r))
+           (sc (Fp8Request-scales r)) (sa (nth 0 sc)) (sb (nth 1 sc)) (sd (nth 3 sc))
+           (bias (Fp8Request-bias r)) (c (Fp8Request-c r)) (sm (Fp8Request-sm r))
+           (am (Fp8Request-amax r)) (ram (Fp8Request-row-amax r)) (silu (>= (Fp8Request-ep r) 6))
+           (fp8 (< dd 2)) (nz (not (beta-zero? r)))
+           (tr-a (if (Fp8Request-ta r) (m/round-up (* m0 k) 256) 0))
+           (tr-b (if (not (Fp8Request-tb r)) (m/round-up (* n k) 256) 0))
+           (aok (or (> tr-a 0) (m/aligned? (m/Tensor-ptr (Fp8Request-a r)) 16)))
+           (bok (or (> tr-b 0) (m/aligned? (m/Tensor-ptr (Fp8Request-b r)) 16)))
+           (hwok (and hw (= (mod k 16) 0) (= (mod (* n (fp8-bytes dd)) 16) 0) aok bok
+             (m/aligned? (m/Tensor-ptr (Fp8Request-d r)) 16) (or (not nz) (and c (m/aligned? (m/Tensor-ptr c) 16)))))
+           (biasok (or (null bias) (and (m/aligned? (m/Tensor-ptr bias) 16)
+             (or (and (or (= dd 2) (= dd 3)) (= (Fp8Request-bid r) dd))
+               (and (= dd 4) (= (Fp8Request-bid r) 2)) (and fp8 (or (= (Fp8Request-bid r) 2) (= (Fp8Request-bid r) 3)))))))
+           (scok (or (not (= sm 2)) (and outer sa sb (m/aligned? (m/Tensor-ptr sa) 16) (m/aligned? (m/Tensor-ptr sb) 16))))
+           (direct (and hwok biasok scok (not (and fp8 nz)) (not (and silu (not (= dd 4))))
+             (not (and ram (not (= dd 4)))) (not (and (not fp8) am (not (= dd 4))))))
+           (hw32 (and hw (= (mod k 16) 0) (= (mod n 4) 0) aok bok))
+           (path (cond ((and (<= start 0) direct) 0) ((and (<= start 1) hw32) 1) (t 2)))
+           (acc (m/round-up (* m0 n 4) 256)) (af (m/round-up (* m0 k 4) 256)) (bf (m/round-up (* n k 4) 256))
+           (scratch (+ tr-a tr-b (if (= path 0) 0 acc) (if (= path 2) (+ af bf) 0)))
+           (native-am (and (= path 0) fp8 (not (null am))))
+           (pres (if (= path 0) (list (and (not (= sm 0)) (not (null sa))) (and (not (= sm 0)) (not (null sb)))
+             (and fp8 nz (not (null (nth 2 sc)))) (and fp8 (not (null sd))) native-am (not (null bias))) '(nil nil nil nil nil nil)))
+           (key (make-Fp8Key m0 n k (if (= path 2) 0 (fp8-cu (Fp8Request-ad r))) (if (= path 2) 0 (fp8-cu (Fp8Request-bd r)))
+             (if (= path 0) (if (and fp8 (not nz)) (if (and bias (= (Fp8Request-bid r) 3)) 2 14) (fp8-cu dd)) 0)
+             (if (= path 0) (fp8-cu dd) 0) (if (and (= path 0) bias) (fp8-cu (Fp8Request-bid r)) 4294967295)
+             (if (= path 0) (epi-native (Fp8Request-ep r)) 1) (if (and (= path 0) (= sm 2)) 3 0)
+             (if (and (not (= path 2)) (Fp8Request-fast r)) 1 0) pres))
+           (post (or (not (= path 0)) silu (and am (not native-am)) (not (null ram))))
+           (flags (post-flags r (if (= path 0) dd 4) (if (= path 0) (if silu 6 0) (Fp8Request-ep r))
+                    (not (= path 0)) (and am (not native-am)))))
+      (if (> scratch 18446744073709551615) nil
+        (make-Fp8Plan direct hw32 path tr-a tr-b acc af bf scratch key post native-am flags))))
+  ;; Bit layout matches the native post pass, preserving exactly one final rounding.
+  (def- post-flags ((r Fp8Request) (in-dt int) (ep int) (full bool) (do-am bool)) -> int
+    (let ((sc (Fp8Request-scales r)) (fp8 (< (Fp8Request-dd r) 2)))
+      (+ in-dt (* (Fp8Request-dd r) 8) (* (mod (Fp8Request-bid r) 8) 64) (* ep 512) (* (Fp8Request-sm r) 4096)
+        (if (and full (Fp8Request-bias r)) 16384 0) (if full 32768 0)
+        (if (and (not (= (Fp8Request-sm r) 0)) (nth 0 sc)) 65536 0)
+        (if (and (not (= (Fp8Request-sm r) 0)) (nth 1 sc)) 131072 0)
+        (if (and fp8 (nth 2 sc)) 262144 0) (if (and fp8 (nth 3 sc)) 524288 0)
+        (if do-am 1048576 0) (if (Fp8Request-row-amax r) 2097152 0)
+        (if (not (beta-zero? r)) 4194304 0) (if (or full (>= (Fp8Request-ep r) 6)) 8388608 0))))
+  ;; Placeholder 256 tells heuristics which pointer attributes are present; bind before launch.
+  (def fp8-descriptor ((key Fp8Key)) -> m/DescPlan
+    (let* ((p (Fp8Key-presence key)) (attrs (append (list (m/make-Attr 3 4 1) (m/make-Attr 4 4 0) (m/make-Attr 7 4 (Fp8Key-ep key)))
+                  (append (if (or (= (Fp8Key-ad key) 28) (= (Fp8Key-ad key) 29)) (list (m/make-Attr 25 1 (Fp8Key-fast key))) nil)
+                    (append (if (nth 5 p) (list (m/make-Attr 8 8 256) (m/make-Attr 26 4 (Fp8Key-bid key))) nil)
+                      (append (if (not (= (Fp8Key-sm key) 0)) (list (m/make-Attr 31 4 (Fp8Key-sm key)) (m/make-Attr 32 4 (Fp8Key-sm key))) nil)
+                        (pointer-attrs (cons (nth 1 p) (cons (nth 0 p) (cdr (cdr p)))) '(17 18 19 20 21) '(256 256 256 256 256)))))))
+           (m0 (Fp8Key-m key)) (n (Fp8Key-n key)) (k (Fp8Key-k key)))
+      (m/make-DescPlan 68 0 attrs (list (m/make-Layout (Fp8Key-bd key) k n k) (m/make-Layout (Fp8Key-ad key) k m0 k)
+        (m/make-Layout (Fp8Key-cd key) n m0 n) (m/make-Layout (Fp8Key-dd key) n m0 n)) 0 0 0)))
+  ;; A/B scale attributes reverse at the driver because the operands reverse.
+  (def- pointer-attrs ((presence (list bool)) (ids (list int)) (values (list int))) -> (list m/Attr)
+    (if (null ids) nil
+      (append (if (car presence) (list (m/make-Attr (car ids) 8 (car values))) nil)
+        (pointer-attrs (cdr presence) (cdr ids) (cdr values)))))
+  ;; Project optional pointer values in a linear tail traversal.
+  (def- pointer-values ((xs (list (? m/Tensor))) (acc (list int))) -> (list int)
+    (if (null xs) (reverse acc)
+      (let ((x (car xs))) (pointer-values (cdr xs) (cons (if x (m/Tensor-ptr x) 0) acc)))))
+  ;; Runtime pointer bindings retain exact addresses, never a fixnum conversion.
+  (def fp8-bindings ((r Fp8Request) (p Fp8Plan)) -> (list m/Attr)
+    (let* ((sc (Fp8Request-scales r)) (pres (Fp8Key-presence (Fp8Plan-key p))) (bias (Fp8Request-bias r))
+           (order (list (nth 1 sc) (nth 0 sc) (nth 2 sc) (nth 3 sc) (Fp8Request-amax r)))
+           (vals (pointer-values order nil)))
+      (append (if (and bias (nth 5 pres)) (list (m/make-Attr 8 8 (m/Tensor-ptr bias))) nil)
+        (pointer-attrs (cons (nth 1 pres) (cons (nth 0 pres) (cdr (cdr pres)))) '(17 18 19 20 21) vals))))
+  ;; Check runtime allocations against all borrowed device ranges before enqueueing.
+  (def- disjoint-region? ((p int) (nb int) (xs (list (? m/Tensor)))) -> bool
+    (if (null xs) t
+      (let ((x (car xs)))
+        (and (or (null x) (not (m/overlap? p nb (m/Tensor-ptr x) (m/Tensor-nbytes x))))
+          (disjoint-region? p nb (cdr xs))))))
+  ;; Workspace and transpose/accumulator scratch cannot overlap either operands or each other.
+  (def- buffers-disjoint? ((ready rt/Reservation) (scratch int) (nb int) (inputs (list (? m/Tensor)))) -> bool
+    (let ((w (rt/Reservation-buffer ready)))
+      (and (disjoint-region? scratch nb inputs)
+        (or (null w) (and (disjoint-region? (rt/Buffer-ptr w) (rt/Buffer-bytes w) inputs)
+          (not (m/overlap? scratch nb (rt/Buffer-ptr w) (rt/Buffer-bytes w))))))))
+  ;; Execute a sequence of pure auxiliary operation records, stopping at the first failure.
+  (def (aux-sequence d !e :where (rt/CublasLtDriver d !e))
+      ((s rt/Session) (driver d) (ops (list any))) -> (rt/Outcome d) !e
+    (if (null ops) (rt/make-Outcome s driver nil nil)
+      (let ((v (rt/boundary-call s driver (car (car ops)) (cdr (car ops)))))
+        (if (rt/Outcome-error v) v (aux-sequence (rt/Outcome-session v) (rt/Outcome-driver v) (cdr ops))))))
+  ;; Optional kernel operands use zero only when their bit is disabled.
+  (def- ptr ((x (? m/Tensor))) -> int (if x (m/Tensor-ptr x) 0))
+  ;; Post processing runs on F32 before the single final cast to the requested D dtype.
+  (def (post-run d !e :where (rt/CublasLtDriver d !e))
+      ((s rt/Session) (driver d) (stream int) (r Fp8Request) (p Fp8Plan) (input int)) -> (rt/Outcome d) !e
+    (let* ((am (Fp8Request-amax r)) (clear (and am (not (Fp8Plan-native-amax p))))
+           (q (if clear (rt/boundary-call s driver 'clear-amax (list stream (ptr am)))
+                (rt/make-Outcome s driver nil nil)))
+           (sc (Fp8Request-scales r)))
+      (if (rt/Outcome-error q) q
+        (rt/boundary-call (rt/Outcome-session q) (rt/Outcome-driver q) 'fp8-post
+          (list stream input (ptr (Fp8Request-c r)) (ptr (Fp8Request-d r)) (ptr (Fp8Request-bias r))
+            (ptr (nth 0 sc)) (ptr (nth 1 sc)) (ptr (nth 2 sc)) (ptr (nth 3 sc))
+            (ptr am) (ptr (Fp8Request-row-amax r))
+            (Fp8Request-m r) (Fp8Request-n r) (Fp8Plan-flags p)
+            (f64->f32-bits (Fp8Request-alpha r)) (f64->f32-bits (Fp8Request-beta r)))))))
+  ;; The complete scratch extent is checked before computing any sub-buffer pointer.
+  (def (run-plan d !e :where (rt/CublasLtDriver d !e))
+      ((s rt/Session) (driver d) (stream int) (r Fp8Request) (p Fp8Plan)
+       (v cache/Choice) (ready rt/Reservation) (scratch int)) -> (rt/Outcome d) !e
+    (let* ((nb (Fp8Plan-scratch p))
+           (inputs (append (list (Fp8Request-a r) (Fp8Request-b r) (Fp8Request-c r) (Fp8Request-d r) (Fp8Request-bias r)
+                       (Fp8Request-amax r) (Fp8Request-row-amax r)) (Fp8Request-scales r))))
+      (cond ((and (> nb 0) (not (m/range-valid? scratch nb))) (rt/make-Outcome s driver 'ERR_INVALID_POINTER nil))
+        ((not (buffers-disjoint? ready scratch nb inputs)) (rt/make-Outcome s driver 'ERR_INVALID_ARG 'fp8-workspace-overlap))
+        (t (let* ((path (Fp8Plan-path p)) (a0 (m/Tensor-ptr (Fp8Request-a r))) (b0 (m/Tensor-ptr (Fp8Request-b r)))
+             (a (if (> (Fp8Plan-stage-a p) 0) scratch a0))
+             (b (if (> (Fp8Plan-stage-b p) 0) (+ scratch (Fp8Plan-stage-a p)) b0))
+             (tr-end (+ scratch (Fp8Plan-stage-a p) (Fp8Plan-stage-b p)))
+             (af tr-end) (bf (+ af (Fp8Plan-af32 p)))
+             (acc (if (= path 2) (+ bf (Fp8Plan-bf32 p)) tr-end))
+             (ops (append (if (> (Fp8Plan-stage-a p) 0)
+                      (list (cons 'transpose (list stream a0 a (Fp8Request-k r) (Fp8Request-m r) (Fp8Request-m r) (Fp8Request-k r) 1))) nil)
+                    (append (if (> (Fp8Plan-stage-b p) 0)
+                      (list (cons 'transpose (list stream b0 b (Fp8Request-k r) (Fp8Request-n r) (Fp8Request-n r) (Fp8Request-k r) 1))) nil)
+                      (if (= path 2) (list (cons 'dequant (list stream a af (* (Fp8Request-m r) (Fp8Request-k r)) (Fp8Request-ad r)))
+                        (cons 'dequant (list stream b bf (* (Fp8Request-n r) (Fp8Request-k r)) (Fp8Request-bd r)))) nil))))
+             (prep (aux-sequence s driver ops)))
+        (if (rt/Outcome-error prep) prep
+          (let* ((key (Fp8Plan-key p)) (dptr (if (= path 0) (ptr (Fp8Request-d r)) acc))
+                 (cp (cond ((and (= path 0) (not (beta-zero? r))) (ptr (Fp8Request-c r)))
+                           ((= (Fp8Key-cd key) (Fp8Key-dd key)) dptr) (t 0)))
+                 (q (rt/submit-launch (rt/Outcome-session prep) (rt/Outcome-driver prep) stream 'fp8
+                      v ready (fp8-bindings r p) (if (= path 2) bf b) (if (= path 2) af a) cp dptr
+                      (if (= path 0) (f32-bits->f64 (f64->f32-bits (Fp8Request-alpha r))) 1.0)
+                      (if (= path 0) (f32-bits->f64 (f64->f32-bits (Fp8Request-beta r))) 0.0))))
+            (if (or (rt/Outcome-error q) (not (Fp8Plan-post p))) q
+              (post-run (rt/Outcome-session q) (rt/Outcome-driver q) stream r p dptr)))))))))
+  ;; Reserve the selected algorithm and all scratch before emitting the first kernel.
+  (def (attempt-plan d !e :where (rt/CublasLtDriver d !e))
+      ((s rt/Session) (driver d) (stream int) (lease int) (r Fp8Request) (p Fp8Plan) (det bool)) -> (rt/Outcome d) !e
+    (let* ((key (Fp8Plan-key p)) (q (rt/prepare s driver 'fp8 (fp8-key-id key) (fp8-descriptor key))))
+      (if (rt/Outcome-error q) q
+        (let* ((v (rt/Outcome-value q)) (w (rt/reserve-launch (rt/Outcome-session q) (rt/Outcome-driver q) stream lease v det)))
+          (cond ((rt/Outcome-error w) w)
+            ((> (Fp8Plan-scratch p) 0)
+             (let ((b (rt/scratch-or-rollback (rt/Outcome-session q) (rt/Outcome-session w) (rt/Outcome-driver w)
+                        stream lease 'fp8-scratch (Fp8Plan-scratch p))))
+               (if (rt/Outcome-error b) b
+                 (run-plan (rt/Outcome-session b) (rt/Outcome-driver b) stream r p v (rt/Outcome-value w)
+                   (rt/Buffer-ptr (rt/Outcome-value b))))))
+            (t (run-plan (rt/Outcome-session w) (rt/Outcome-driver w) stream r p v (rt/Outcome-value w) 0)))))))
+  ;; Only a definite refusal can advance the plan, never an execution fault.
+  (def (try-plan d !e :where (rt/CublasLtDriver d !e))
+      ((s rt/Session) (driver d) (stream int) (lease int) (r Fp8Request) (hw bool) (outer bool)
+       (det bool) (p Fp8Plan)) -> (rt/Outcome d) !e
+    (let* ((q (attempt-plan s driver stream lease r p det))
+           (next (if (and (eq (rt/Outcome-error q) 'ERR_UNSUPPORTED) (< (Fp8Plan-path p) 2))
+                     (plan-from r hw outer (+ (Fp8Plan-path p) 1)) nil)))
+      (if (null next) q (try-plan (rt/Outcome-session q) (rt/Outcome-driver q) stream lease r hw outer det next))))
+  ;; Direct and fallback execution share checked scratch, bindings, and fatal boundaries.
+  (def (fp8-execute d !e :where (rt/CublasLtDriver d !e))
+      ((s rt/Session) (driver d) (stream int) (lease int) (r Fp8Request) (hw bool) (outer bool) (det bool)) -> (rt/Outcome d) !e
+    (let* ((reason (fp8-validation-error r)) (p (if reason nil (plan-from r hw outer 0))))
+      (cond ((not (= (rt/Session-poison s) 0)) (rt/make-Outcome s driver 'ERR_SESSION_POISONED nil))
+        ((not (m/handle-valid? stream)) (rt/make-Outcome s driver 'ERR_INVALID_ARG 'fp8-stream))
+        (reason (rt/make-Outcome s driver 'ERR_INVALID_ARG reason))
+        ((null p) (rt/make-Outcome s driver 'ERR_INVALID_ARG 'fp8-scratch-size))
+        (t (try-plan s driver stream lease r hw outer det p)))))
+  ;; QGEMM's F32 result, E4M3 activation and u32 validity word occupy one allocation.
+  ;; The logical tensor has M*N elements; its byte extent must cover all three regions.
+  (def qgemm-buffers ((out m/Tensor) (rows int) (cols int) (k int)) -> (list int)
+    (let* ((mn (* rows cols)) (mk (* rows k)) (base (m/Tensor-ptr out))
+           (packed (+ base (* mn 4))) (guard (+ packed mk)) (total (+ (* mn 4) mk 4)))
+      (if (and (> rows 0) (> cols 0) (> k 0) (<= rows 2147483647) (<= cols 2147483647) (<= k 2147483647)
+            (= (mod rows 16) 0) (= (mod cols 16) 0) (= (mod k 32) 0)
+            (m/tensor-fits? out 0 mn 16) (not (m/Tensor-readonly out)) (>= (m/Tensor-nbytes out) total))
+        (list base packed guard total) nil)))
+  ;; A prepared Lt path writes unscaled F32 and leaves the guard for the last kernel.
+  (def (qgemm-lt d !e :where (rt/CublasLtDriver d !e))
+      ((s rt/Session) (driver d) (stream int) (lease int) (rows int) (cols int) (k int)
+       (a m/Tensor) (w m/Tensor) (sc m/Tensor) (out m/Tensor) (bufs (list int)) (fast bool) (det bool)) -> (rt/Outcome d) !e
+    (let* ((key (make-Fp8Key rows cols k 28 28 0 0 4294967295 1 0 (if fast 1 0) '(nil nil nil nil nil nil)))
+           (id (cat "qgemm:" (fp8-key-id key))) (plan (fp8-descriptor key)) (ls (m/DescPlan-layouts plan))
+           (desc (m/make-DescPlan 68 0 (m/DescPlan-attrs plan) (list (nth 0 ls) (nth 1 ls) (nth 2 ls)) 0 0 0))
+           (q (rt/prepare s driver 'qgemm id desc)))
+      (if (rt/Outcome-error q) q
+        (let* ((v (rt/Outcome-value q)) (ready (rt/reserve-launch (rt/Outcome-session q) (rt/Outcome-driver q) stream lease v det)))
+          (cond ((and (cache/Choice-valid v) (eq (rt/Outcome-error ready) 'ERR_UNSUPPORTED))
+                 (rt/make-Outcome (rt/Outcome-session ready) (rt/Outcome-driver ready) 'ERR_CUDA 'fp8-qgemm-workspace))
+            ((rt/Outcome-error ready) ready)
+            ((not (buffers-disjoint? (rt/Outcome-value ready) 0 0 (list a w sc out)))
+             (rt/make-Outcome (rt/Outcome-session ready) (rt/Outcome-driver ready) 'ERR_INVALID_ARG 'fp8-workspace-overlap))
+            (t (let ((r (aux-sequence (rt/Outcome-session ready) (rt/Outcome-driver ready)
+                         (list (cons 'clear-amax (list stream (nth 2 bufs)))
+                           (cons 'pack-activation (list stream (ptr a) (ptr w) (ptr sc) (nth 1 bufs) (nth 2 bufs)
+                             (* rows k) (* cols k) cols (if (= (m/Tensor-dtype a) 8) 1 0)))))))
+                 (if (rt/Outcome-error r) r
+                   (rt/submit-launch (rt/Outcome-session r) (rt/Outcome-driver r) stream 'qgemm
+                     v (rt/Outcome-value ready) nil (ptr w) (nth 1 bufs) (car bufs) (car bufs) 1.0 0.0)))))))))
+  ;; The last kernel uses a per-column scale pointer, not a host scalar. Guard
+  ;; zero forces the original-input dot product; a nonzero pointer enables the
+  ;; native kernel's scale-only branch when the qualification word stays zero.
+  ;; The adapter launches ceil(rows/16)*nt blocks of 16x16x1, including tails.
+  ;; As in C, a cold captured shape or missing Lt scratch uses the portable
+  ;; kernel alone. The adapter must already have loaded that kernel for capture.
+  (def (qgemm-execute d !e :where (rt/CublasLtDriver d !e))
+      ((s rt/Session) (driver d) (stream int) (lease int) (rows int) (cols int) (k int)
+       (a m/Tensor) (w m/Tensor) (sc m/Tensor) (out m/Tensor) (fast bool) (det bool)) -> (rt/Outcome d) !e
+    (let* ((dt (m/Tensor-dtype a)) (nt (/ (+ cols 15) 16)) (mt (/ (+ rows 15) 16)))
+      (cond ((not (= (rt/Session-poison s) 0)) (rt/make-Outcome s driver 'ERR_SESSION_POISONED nil))
+        ((> (* mt nt) 2147483647) (rt/make-Outcome s driver 'ERR_INVALID_ARG 'fp8-qgemm-grid))
+        ((not (and (m/handle-valid? stream) (> rows 0) (> cols 0) (> k 0)
+                (m/tensor-fits? out 0 (* rows cols) 4) (not (m/Tensor-readonly out)) (or (= dt 0) (= dt 8))
+                (m/tensor-fits? a dt (* rows k) (m/dtype-bytes dt)) (m/tensor-fits? w 9 (* cols k) 1)
+                (m/tensor-fits? sc 0 cols 4) (no-alias-list? out (list a w sc))))
+         (rt/make-Outcome s driver 'ERR_INVALID_ARG 'fp8-qgemm-storage))
+        (t (let* ((bufs (qgemm-buffers out rows cols k))
+                  (r (if (and bufs (m/aligned? (ptr w) 16) (m/handle-valid? (rt/Session-handle s)))
+                       (qgemm-lt s driver stream lease rows cols k a w sc out bufs fast det)
+                       (rt/make-Outcome s driver 'ERR_UNSUPPORTED nil)))
+                  (fallback (or (eq (rt/Outcome-error r) 'ERR_UNSUPPORTED)
+                              (and (eq (rt/Outcome-error r) 'ERR_CAPTURE) (eq (rt/Outcome-value r) 'cold-descriptor)))))
+             (if (and (rt/Outcome-error r) (not fallback)) r
+               (rt/boundary-call (rt/Outcome-session r) (rt/Outcome-driver r) 'alien_fp8_qgemm
+                 (list stream (ptr a) (ptr w) (ptr sc) (ptr out) rows cols k nt (if (= dt 8) 1 0)
+                   (if fallback 0 (nth 2 bufs))))))))))
+)

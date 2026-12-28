@@ -1,0 +1,179 @@
+;;; Pure cuBLASLt descriptor geometry and checked tensor views.
+;;; All driver-sized values are exact int. No driver or generated-code dependency.
+
+(module cuda_cublaslt_model
+  (import str :as s)
+  (export LtKey make-LtKey LtKey-p LtKey-m LtKey-n LtKey-k LtKey-ta LtKey-tb LtKey-lda LtKey-ldb LtKey-ldc LtKey-dtype LtKey-ep LtKey-tf32 LtKey-acc
+    LtKey-with-m LtKey-with-n LtKey-with-k LtKey-with-ta LtKey-with-tb LtKey-with-lda LtKey-with-ldb LtKey-with-ldc LtKey-with-dtype LtKey-with-ep LtKey-with-tf32 LtKey-with-acc
+    Tensor make-Tensor Tensor-p Tensor-handle Tensor-ptr Tensor-numel Tensor-nbytes Tensor-dtype Tensor-readonly
+    Tensor-with-handle Tensor-with-ptr Tensor-with-numel Tensor-with-nbytes Tensor-with-dtype Tensor-with-readonly
+    Attr make-Attr Attr-id Attr-width Attr-value Layout make-Layout Layout-dtype Layout-rows Layout-cols Layout-ld
+    DescPlan make-DescPlan DescPlan-compute DescPlan-scale DescPlan-attrs DescPlan-layouts DescPlan-stage DescPlan-stage-bytes DescPlan-aux-ld
+    u64-limit handle-valid? range-valid? aligned? dtype-bytes round-up tensor-fits? overlap? disjoint? tensor-view
+    ep-valid? ep-forward? ep-bias? ep-bgrad? ep-aux-out? ep-silu? native-ep aux-ld aux-bytes packed-key key-id key-valid? matrix-elems operand-elems operands-valid? operands-valid-aligned? descriptor-plan parse-ep)
+
+  ;; Native key fields, in their pinned 48-byte order (twelve u32 fields).
+  (struct LtKey
+    (m int) (n int) (k int) (ta int) (tb int) (lda int) (ldb int) (ldc int)
+    (dtype int) (ep int) (tf32 int) (acc int))
+  ;; A live device tensor, with its complete accessible byte extent.
+  (struct Tensor (handle int) (ptr int) (numel int) (nbytes int) (dtype int) (readonly bool))
+  ;; Descriptor attributes preserve attribute id, ABI width, and exact value.
+  (struct Attr (id int) (width int) (value int))
+  ;; Column-major matrix layout, matching the 32-byte native layout record.
+  (struct Layout (dtype int) (rows int) (cols int) (ld int))
+  ;; Complete descriptor creation plan and staging policy.
+  (struct DescPlan (compute int) (scale int) (attrs (list Attr)) (layouts (list Layout))
+    (stage int) (stage-bytes int) (aux-ld int))
+
+  ;; Device ranges are half-open, permitting an end exactly equal to 2^64.
+  (def u64-limit () -> int 18446744073709551616)
+  ;; Handles and non-null addresses must fit the driver ABI without narrowing.
+  (def handle-valid? ((h int)) -> bool (and (> h 0) (< h (u64-limit))))
+  ;; Byte arithmetic stays exact, including the one-past-end sentinel.
+  (def range-valid? ((p int) (nb int)) -> bool
+    (and (handle-valid? p) (>= nb 0) (<= nb (u64-limit)) (<= (+ p nb) (u64-limit))))
+  ;; Natural alignment and tensor-core alignment are separately usable guards.
+  (def aligned? ((p int) (alignment int)) -> bool
+    (and (handle-valid? p) (> alignment 0) (= (mod p alignment) 0)))
+  ;; Native runtime dtypes differ from CUDA descriptor dtype ids.
+  (def dtype-bytes ((dt int)) -> int
+    (cond ((= dt 0) 4) ((or (= dt 7) (= dt 8)) 2) ((= dt 9) 1) (t 0)))
+  ;; Round a checked exact byte size to an alignment, without machine-word wrap.
+  (def round-up ((n int) (a int)) -> int (* (/ (+ n (- a 1)) a) a))
+  ;; Full accessible extent, not just element count, is checked before launch.
+  (def tensor-fits? ((x Tensor) (dt int) (elems int) (alignment int)) -> bool
+    (let ((eb (dtype-bytes dt)))
+      (and (handle-valid? (Tensor-handle x)) (> eb 0) (= (Tensor-dtype x) dt)
+        (>= elems 0) (>= (Tensor-numel x) elems) (>= (Tensor-nbytes x) (* elems eb))
+        (range-valid? (Tensor-ptr x) (Tensor-nbytes x))
+        (aligned? (Tensor-ptr x) eb) (aligned? (Tensor-ptr x) alignment))))
+  ;; Check the actual touched ranges, not equality of base addresses alone.
+  (def overlap? ((a int) (an int) (b int) (bn int)) -> bool
+    (and (> an 0) (> bn 0) (< a (+ b bn)) (< b (+ a an))))
+  ;; A writable tensor must not overlap any input range.
+  (def disjoint? ((x Tensor) (xn int) (y Tensor) (yn int)) -> bool
+    (not (overlap? (Tensor-ptr x) xn (Tensor-ptr y) yn)))
+  ;; Resolve element offsets with the original runtime's 256-byte view alignment.
+  (def tensor-view ((x Tensor) (off int)) -> (? Tensor)
+    (let ((bo (* off (dtype-bytes (Tensor-dtype x)))))
+      (if (and (handle-valid? (Tensor-handle x)) (> (dtype-bytes (Tensor-dtype x)) 0)
+            (>= off 0) (<= off (Tensor-numel x)) (<= bo (Tensor-nbytes x))
+            (= (mod bo 256) 0) (range-valid? (Tensor-ptr x) (Tensor-nbytes x))
+            (handle-valid? (+ (Tensor-ptr x) bo)))
+        (make-Tensor (Tensor-handle x) (+ (Tensor-ptr x) bo) (- (Tensor-numel x) off)
+          (- (Tensor-nbytes x) bo) (Tensor-dtype x) (Tensor-readonly x)) nil)))
+
+  ;; Supported native epilogues, including the software SiLU marker.
+  (def ep-valid? ((ep int)) -> bool
+    (not (null (member ep '(1 2 4 6 32 36 134 164 152 208 256 512 65537 65540)))))
+  ;; Only these epilogues accept an accumulator C input.
+  (def ep-forward? ((ep int)) -> bool
+    (not (null (member ep '(1 2 4 6 32 36 65537 65540)))))
+  ;; Bias is a required input or output on every non-plain epilogue.
+  (def ep-bias? ((ep int)) -> bool (not (null (member ep '(4 6 36 134 164 152 208 256 512 65540)))))
+  ;; Backward epilogues produce bias gradients.
+  (def ep-bgrad? ((ep int)) -> bool (not (null (member ep '(152 208 256 512)))))
+  ;; Forward auxiliary epilogues write their auxiliary activation buffer.
+  (def ep-aux-out? ((ep int)) -> bool (or (= ep 134) (= ep 164)))
+  ;; SiLU is deliberately a post-kernel, never an unknown cuBLASLt epilogue.
+  (def ep-silu? ((ep int)) -> bool (or (= ep 65537) (= ep 65540)))
+  ;; The software SiLU bit never reaches cuBLASLt; backward ids stay native.
+  (def native-ep ((ep int)) -> int
+    (cond ((= ep 65537) 1) ((= ep 65540) 4) (t ep)))
+  ;; Packed ReLU masks have 128-bit strides; GELU aux has 8-element strides.
+  (def aux-ld ((ep int) (n int)) -> int
+    (cond ((or (= ep 134) (= ep 152)) (round-up n 128))
+      ((or (= ep 164) (= ep 208)) (round-up n 8)) (t 0)))
+  ;; ReLU stores bits, while GELU stores values in the output dtype.
+  (def aux-bytes ((key LtKey)) -> int
+    (let ((ld (aux-ld (LtKey-ep key) (LtKey-n key))))
+      (* (LtKey-m key) (if (or (= (LtKey-ep key) 134) (= (LtKey-ep key) 152))
+          (/ ld 8) (* ld (dtype-bytes (LtKey-dtype key)))))))
+  ;; Defaults normalize leading dimensions and disable TF32 for non-F32.
+  (def packed-key ((x LtKey)) -> LtKey
+    (make-LtKey (LtKey-m x) (LtKey-n x) (LtKey-k x) (LtKey-ta x) (LtKey-tb x)
+      (if (= (LtKey-lda x) 0) (if (= (LtKey-ta x) 1) (LtKey-m x) (LtKey-k x)) (LtKey-lda x))
+      (if (= (LtKey-ldb x) 0) (if (= (LtKey-tb x) 1) (LtKey-k x) (LtKey-n x)) (LtKey-ldb x))
+      (if (= (LtKey-ldc x) 0) (LtKey-n x) (LtKey-ldc x)) (LtKey-dtype x) (LtKey-ep x)
+      (if (= (LtKey-dtype x) 0) (LtKey-tf32 x) 0) (LtKey-acc x)))
+  ;; Key identity includes every geometry, epilogue, math-mode, and beta field.
+  (def key-id ((x LtKey)) -> str
+    (str (list (LtKey-m x) (LtKey-n x) (LtKey-k x) (LtKey-ta x) (LtKey-tb x)
+      (LtKey-lda x) (LtKey-ldb x) (LtKey-ldc x) (LtKey-dtype x) (LtKey-ep x)
+      (LtKey-tf32 x) (LtKey-acc x))))
+  ;; Bound native int dimensions and validate padded row-major leading dimensions.
+  (def key-valid? ((key LtKey)) -> bool
+    (let ((x (packed-key key)))
+      (and (> (LtKey-m x) 0) (> (LtKey-n x) 0) (> (LtKey-k x) 0)
+        (<= (LtKey-m x) 2147483647) (<= (LtKey-n x) 2147483647) (<= (LtKey-k x) 2147483647)
+        (or (= (LtKey-ta x) 0) (= (LtKey-ta x) 1)) (or (= (LtKey-tb x) 0) (= (LtKey-tb x) 1))
+        (or (= (LtKey-acc x) 0) (= (LtKey-acc x) 1)) (or (= (LtKey-tf32 x) 0) (= (LtKey-tf32 x) 1))
+        (or (= (LtKey-dtype x) 0) (= (LtKey-dtype x) 7) (= (LtKey-dtype x) 8)) (ep-valid? (LtKey-ep x))
+        (>= (LtKey-lda x) (if (= (LtKey-ta x) 1) (LtKey-m x) (LtKey-k x)))
+        (>= (LtKey-ldb x) (if (= (LtKey-tb x) 1) (LtKey-k x) (LtKey-n x)))
+        (>= (LtKey-ldc x) (LtKey-n x))
+        (<= (LtKey-lda x) 2147483647) (<= (LtKey-ldb x) 2147483647) (<= (LtKey-ldc x) 2147483647))))
+  ;; The last row's live columns determine the accessible element extent.
+  (def matrix-elems ((rows int) (cols int) (ld int)) -> int (+ (* (- rows 1) ld) cols))
+  ;; Return A, B, D touched element extents in row-major storage.
+  (def operand-elems ((key LtKey)) -> (list int)
+    (let* ((x (packed-key key)) (m (LtKey-m x)) (n (LtKey-n x)) (k (LtKey-k x)))
+      (list (matrix-elems (if (= (LtKey-ta x) 1) k m) (if (= (LtKey-ta x) 1) m k) (LtKey-lda x))
+        (matrix-elems (if (= (LtKey-tb x) 1) n k) (if (= (LtKey-tb x) 1) k n) (LtKey-ldb x))
+        (matrix-elems m n (LtKey-ldc x)))))
+  ;; Complete tensor validation with caller-chosen pointer alignment (256 for cuBLASLt, 1 for natural dtype fallback).
+  (def operands-valid-aligned? ((key LtKey) (a Tensor) (b Tensor) (c (? Tensor)) (d Tensor)
+                                (bias (? Tensor)) (aux (? Tensor)) (align int)) -> bool
+    (let* ((x (packed-key key)) (ep (LtKey-ep x)) (dt (LtKey-dtype x)) (eb (dtype-bytes dt))
+           (ns (operand-elems x)) (ab (* (nth 0 ns) eb)) (bb (* (nth 1 ns) eb)) (db (* (nth 2 ns) eb))
+           (bi (* (if (= ep 512) (LtKey-m x) (LtKey-n x)) eb)) (au (aux-bytes x))
+           (adt (if (or (= ep 134) (= ep 152)) 9 dt)))
+      (and (key-valid? x) (tensor-fits? a dt (nth 0 ns) align) (tensor-fits? b dt (nth 1 ns) align)
+        (tensor-fits? d dt (nth 2 ns) align) (not (Tensor-readonly d))
+        (= (LtKey-acc x) (if c 1 0))
+        (or (null c) (and (ep-forward? ep) (tensor-fits? c dt (nth 2 ns) align)
+          (or (= (Tensor-ptr c) (Tensor-ptr d)) (disjoint? d db c db))))
+        (if (ep-bias? ep) (and bias (tensor-fits? bias dt (/ bi eb) align)) (null bias))
+        (if (> au 0) (and aux (tensor-fits? aux adt (/ au (dtype-bytes adt)) align)) (null aux))
+        (or (not (and (= ep 256) (= (LtKey-tb x) 1))) (<= (* (LtKey-k x) (LtKey-n x) eb) 68719476736))
+        (or (not (and (= ep 512) (= (LtKey-ta x) 0))) (<= (* (LtKey-m x) (LtKey-k x) eb) 68719476736))
+        (disjoint? d db a ab) (disjoint? d db b bb)
+        (or (null bias) (disjoint? d db bias bi)) (or (null aux) (disjoint? d db aux au))
+        (or (not (ep-bgrad? ep)) (and bias (not (Tensor-readonly bias))
+          (disjoint? bias bi a ab) (disjoint? bias bi b bb) (or (null aux) (disjoint? bias bi aux au))))
+        (or (not (ep-aux-out? ep)) (and aux (not (Tensor-readonly aux))
+          (disjoint? aux au a ab) (disjoint? aux au b bb) (or (null bias) (disjoint? aux au bias bi)))))))
+  ;; Explicit cuBLASLt validation enforces 256-byte pointer alignment on every operand.
+  (def operands-valid? ((key LtKey) (a Tensor) (b Tensor) (c (? Tensor)) (d Tensor)
+                         (bias (? Tensor)) (aux (? Tensor))) -> bool
+    (operands-valid-aligned? key a b c d bias aux 256))
+  ;; Descriptor B,A order and special backward staging match the pinned native geometry.
+  (def descriptor-plan ((key LtKey) (bias (? Tensor)) (aux (? Tensor))) -> DescPlan
+    (let* ((x (packed-key key)) (m (LtKey-m x)) (n (LtKey-n x)) (k (LtKey-k x))
+           (ep (LtKey-ep x)) (dt (cond ((= (LtKey-dtype x) 0) 0) ((= (LtKey-dtype x) 7) 2) (t 14)))
+           (stage (cond ((and (= ep 256) (= (LtKey-tb x) 1)) 1)
+                        ((and (= ep 512) (= (LtKey-ta x) 0)) 2) (t 0)))
+           (t1 (if (and (= (LtKey-tb x) 1) (not (= stage 1))) 1 0))
+           (t2 (if (or (= (LtKey-ta x) 1) (= stage 2)) 1 0))
+           (ld (aux-ld ep n))
+           (attrs (append (list (make-Attr 3 4 t1) (make-Attr 4 4 t2) (make-Attr 7 4 (native-ep ep)))
+             (append (if aux (list (make-Attr 12 8 ld)) nil)
+               (append (if bias (list (make-Attr 8 8 (Tensor-ptr bias))) nil)
+                 (if aux (list (make-Attr 11 8 (Tensor-ptr aux))) nil)))))
+           (layouts (list (make-Layout dt (if (= t1 1) k n) (if (= t1 1) n k) (if (= stage 1) n (LtKey-ldb x)))
+             (make-Layout dt (if (= t2 1) m k) (if (= t2 1) k m) (if (= stage 2) m (LtKey-lda x)))
+             (make-Layout dt n m (LtKey-ldc x)))))
+      (make-DescPlan (if (= (LtKey-tf32 x) 1) 77 68) 0 attrs
+        (append layouts (if (= stage 0) nil
+          (list (make-Layout dt k (if (= stage 2) m n) (if (= stage 2) (LtKey-lda x) (LtKey-ldb x))))))
+        stage (* (cond ((= stage 1) (* n k)) ((= stage 2) (* m k)) (t 0)) (dtype-bytes (LtKey-dtype x))) ld)))
+  ;; Parse named epilogues and the optional TF32 suffix without locale dependence.
+  (def parse-ep ((name str)) -> (pair int int)
+    (let* ((tf (s/ends-with name "_tf32")) (base (if tf (sub name 0 (fx- (len name) 5)) name))
+           (kv (assoc base '(("none" . 1) ("relu" . 2) ("bias" . 4) ("relu_bias" . 6)
+             ("gelu" . 32) ("gelu_bias" . 36) ("relu_aux_bias" . 134) ("gelu_aux_bias" . 164)
+             ("drelu_bgrad" . 152) ("dgelu_bgrad" . 208) ("bgradb" . 256) ("bgrada" . 512)
+             ("silu" . 65537) ("silu_bias" . 65540)))))
+      (cons (if kv (cdr kv) 0) (if tf 1 0))))
+)

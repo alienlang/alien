@@ -1,0 +1,101 @@
+;;; Map-indexed LRU algorithm cache. Lookup, touch, insertion, and eviction use
+;;; a fixed number of map operations, never a scan of the cache or its keys.
+
+(module cuda_cublaslt_cache
+  (export Algorithm make-Algorithm Algorithm-words Algorithm-workspace Algorithm-state Algorithm-waves
+    Choice Choice-selected Choice-no-ws Choice-det Choice-valid Choice-op Choice-layouts
+    Choice-with-op Choice-with-layouts Choice-with-valid Choice-with-det
+    AlgoCache AlgoCache-capacity AlgoCache-nodes AlgoCache-head AlgoCache-tail AlgoCache-hits AlgoCache-misses
+    CacheNode-value CacheResult-cache CacheResult-value CacheResult-evicted
+    cache-new algorithm-valid? choice-rejected cache-get cache-put select-heuristics launch-algorithm
+    merge-no-workspace reject-algorithm)
+
+  ;; The opaque algorithm is exactly eight u64 words (64 bytes), never a handle.
+  (struct Algorithm (words (list int)) (workspace int) (state int) (waves f64))
+  ;; Independent selected, workspace-free, and deterministic choices per descriptor.
+  (struct Choice (selected (? Algorithm)) (no-ws (? Algorithm)) (det (? Algorithm))
+    (valid bool) (op int) (layouts (list int)))
+  ;; Key-linked nodes allow constant-time LRU removal with no array rescans.
+  (struct CacheNode (value Choice) (prev str) (next str))
+  ;; Head is oldest and tail is most recently used. Empty string is the sentinel.
+  (struct AlgoCache (capacity int) (nodes (map str CacheNode)) (head str) (tail str)
+    (hits int) (misses int))
+  ;; Query returns the new cache, optional value, and optional evicted choice.
+  (struct CacheResult (cache AlgoCache) (value (? Choice)) (evicted (? Choice)))
+
+  ;; The session sets separate capacities for epilogue, plain, and FP8 descriptors.
+  (def cache-new ((capacity int)) -> AlgoCache
+    (make-AlgoCache (if (> capacity 0) capacity 1) (make-map) "" "" 0 0))
+  ;; Validate the fixed eight-word payload without narrowing a word.
+  (def- words-valid? ((xs (list int))) -> bool
+    (if (null xs) t (and (>= (car xs) 0) (< (car xs) 18446744073709551616) (words-valid? (cdr xs)))))
+  ;; Validate every opaque algorithm word, exact byte requirement, and result state.
+  (def algorithm-valid? ((x Algorithm) (cap int)) -> bool
+    (and (= (len (Algorithm-words x)) 8)
+      (words-valid? (Algorithm-words x))
+      (= (Algorithm-state x) 0) (>= (Algorithm-workspace x) 0) (<= (Algorithm-workspace x) cap)))
+  ;; A rejected descriptor is cached too, avoiding repeated cold searches.
+  (def choice-rejected () -> Choice (make-Choice nil nil nil nil 0 nil))
+  ;; Unlink a known node by updating its two neighbors and end pointers.
+  (def- unlink-node ((c AlgoCache) (key str)) -> AlgoCache
+    (let* ((ns (AlgoCache-nodes c)) (x (get ns key)) (p (CacheNode-prev x)) (n (CacheNode-next x))
+           (ns1 (if (equal p "") ns (put ns p (CacheNode-with-next (get ns p) n))))
+           (ns2 (if (equal n "") ns1 (put ns1 n (CacheNode-with-prev (get ns1 n) p)))))
+      (make-AlgoCache (AlgoCache-capacity c) (del ns2 key)
+        (if (equal (AlgoCache-head c) key) n (AlgoCache-head c))
+        (if (equal (AlgoCache-tail c) key) p (AlgoCache-tail c))
+        (AlgoCache-hits c) (AlgoCache-misses c))))
+  ;; Attach a value at the MRU end with two map writes at most.
+  (def- append-node ((c AlgoCache) (key str) (value Choice)) -> AlgoCache
+    (let* ((ns (AlgoCache-nodes c)) (tail (AlgoCache-tail c))
+           (ns1 (if (equal tail "") ns (put ns tail (CacheNode-with-next (get ns tail) key)))))
+      (make-AlgoCache (AlgoCache-capacity c) (put ns1 key (make-CacheNode value tail ""))
+        (if (equal (AlgoCache-head c) "") key (AlgoCache-head c)) key
+        (AlgoCache-hits c) (AlgoCache-misses c))))
+  ;; Touch hits; misses leave LRU links unchanged, so capture refusals cannot evict.
+  (def cache-get ((c AlgoCache) (key str)) -> CacheResult
+    (if (has (AlgoCache-nodes c) key)
+      (let* ((v (CacheNode-value (get (AlgoCache-nodes c) key)))
+             (c1 (append-node (unlink-node c key) key v)))
+        (make-CacheResult (AlgoCache-with-hits c1 (+ (AlgoCache-hits c) 1)) v nil))
+      (make-CacheResult (AlgoCache-with-misses c (+ (AlgoCache-misses c) 1)) nil nil)))
+  ;; Insert after successful preparation, evicting exactly the oldest node at capacity.
+  (def cache-put ((c AlgoCache) (key str) (v Choice)) -> CacheResult
+    (let* ((existing (has (AlgoCache-nodes c) key))
+           (victim (if (and (not existing) (>= (len (AlgoCache-nodes c)) (AlgoCache-capacity c))) (AlgoCache-head c) ""))
+           (ev (if (equal victim "") nil (CacheNode-value (get (AlgoCache-nodes c) victim))))
+           (c1 (cond (existing (unlink-node c key)) ((not (equal victim "")) (unlink-node c victim)) (t c))))
+      (make-CacheResult (append-node c1 key v) v ev)))
+  ;; Linear map deduplication of untrusted heuristic results, capped at 64.
+  (def- select-loop ((xs (list Algorithm)) (left int) (cap int) (seen (map str bool))
+                      (first (? Algorithm)) (nw (? Algorithm))) -> Choice
+    (if (or (null xs) (<= left 0))
+      (make-Choice first nw first (not (null first)) 0 nil)
+      (let* ((h (car xs)) (id (str (list (Algorithm-words h) (Algorithm-workspace h))))
+             (ok (and (algorithm-valid? h cap) (not (has seen id)))))
+        (select-loop (cdr xs) (- left 1) cap (if ok (put seen id t) seen)
+          (if (and ok (null first)) h first)
+          (if (and ok (null nw) (= (Algorithm-workspace h) 0)) h nw)))))
+  ;; Counts are clamped before reading returned storage, including negative counts.
+  (def select-heuristics ((xs (list Algorithm)) (count int) (cap int)) -> Choice
+    (select-loop xs (cond ((< count 0) 0) ((> count 64) 64) (t count)) cap (make-map) nil nil))
+  ;; Supplement the normal preference with a separately queried zero-workspace result.
+  (def merge-no-workspace ((best Choice) (zero Choice)) -> Choice
+    (cond ((not (Choice-valid best)) zero)
+      ((Choice-no-ws best) best)
+      ((Choice-no-ws zero) (Choice-with-no-ws best (Choice-no-ws zero)))
+      (t best)))
+  ;; The driver refused this opaque algorithm. Preserve other choices and ownership.
+  (def reject-algorithm ((v Choice) (bad Algorithm)) -> Choice
+    (let* ((words (Algorithm-words bad)) (z (Choice-no-ws v))
+           (nw (if (and z (not (equal (Algorithm-words z) words))) z nil))
+           (a (Choice-selected v)) (d (Choice-det v))
+           (a1 (if (and a (not (equal (Algorithm-words a) words))) a nw))
+           (d1 (if (and d (not (equal (Algorithm-words d) words))) d nw)))
+      (make-Choice a1 nw d1 (or (not (null a1)) (not (null d1))) (Choice-op v) (Choice-layouts v))))
+  ;; Capture uses only a private lease or a preselected zero-workspace algorithm.
+  (def launch-algorithm ((v Choice) (det bool) (private-bytes int)) -> (? Algorithm)
+    (let ((a (if det (Choice-det v) (Choice-selected v))) (nw (Choice-no-ws v)))
+      (cond ((null a) nil) ((<= (Algorithm-workspace a) private-bytes) a)
+        ((and (not (null nw)) (= (Algorithm-workspace nw) 0)) nw) (t nil))))
+)
