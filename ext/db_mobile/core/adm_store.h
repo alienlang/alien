@@ -4,7 +4,7 @@
  * Implements the layout, 6-state edition classifier, durability class detection,
  * S4/S7/S8/S9 lifecycle protocols, flock + in-process exclusion, boot-scoped
  * failed-flush quarantines, 16-handle LRU cache with early-flush & 448-entry
- * table, and deterministic fault-injection hooks (docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md).
+ * table and deterministic fault hooks (docs/designs/db/alien-db-mobile-storage-design.md).
  */
 #ifndef ADM_STORE_H
 #define ADM_STORE_H
