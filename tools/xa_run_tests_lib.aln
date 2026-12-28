@@ -1631,7 +1631,19 @@
       "tests/media/w5_camera/cases_b_mods/oracles_resize.aln"
       "tests/media/webp_vp8_enc/primitives_mods/geom_transform_guards_entry.aln"
       "tests/media/webp_vp8_enc/primitives_mods/geom_transform_guards_ftransform.aln"
-      "tests/media/webp_vp8_enc/primitives_mods/geom_transform_guards_geom.aln"))
+      "tests/media/webp_vp8_enc/primitives_mods/geom_transform_guards_geom.aln"
+      "tests/media/r5_simd/jpeg_rows_mods/scaled_rows_bb.aln"
+      "tests/media/r5_simd/jpeg_rows_mods/scaled_rows_flt16.aln"
+      "tests/media/r5_simd/jpeg_rows_mods/scaled_rows_parity.aln"
+      "tests/media/tile_suite/probe_mods/probe_matrix.aln"
+      "tests/media/tile_suite/probe_mods/probe_strips.aln"
+      "tests/stdlib/media/audio/facade_mods/facade_convert.aln"
+      "tests/stdlib/media/audio/facade_mods/facade_dsp.aln"
+      "tests/stdlib/media/audio/facade_mods/facade_inspect.aln"
+      "tests/stdlib/media/audio/facade_mods/facade_lpc.aln"
+      "tests/stdlib/media/wav_checked_mods/fixtures_bytes.aln"
+      "tests/stdlib/media/wav_checked_mods/fixtures_checks.aln"
+      "tests/stdlib/media/wav_checked_mods/fixtures_fmt.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

@@ -1,0 +1,49 @@
+;;; tests/stdlib/media/wav_checked_mods/fixtures_checks.aln -- Validation helpers and magic/meta probes.
+
+(module wav_checked_mods.fixtures_checks
+  (export val-def sample-pcm16-wav check-magic-flips check-short-meta-loop)
+  (import wav_checked :as wav)
+  (import wav_checked_mods.fixtures_bytes :only (copy-bytes))
+
+  ;; Default permissive validation helper over full buffer buf.
+  (def val-def ((buf u8-vec) (flags i64)) -> i64
+    (wav/wav-validate buf 0 (u8-vec-len buf) flags 64 768000 100000000 1073741824 64))
+
+  ;; Build a minimal valid stereo PCM16 44100 Hz WAV with 4 frames (16 data bytes, 60 total bytes).
+  (def sample-pcm16-wav () -> u8-vec
+    (let ((pcm (u8-vec-make 16 17)))
+      (wav/wav-encode-pcm16-into 2 44100 4 pcm 0 (u8-vec-make 60 170) 0)))
+
+  ;; Verify flipping any byte in "RIFF" (0..3) or "WAVE" (8..11) returns -2.
+  (def check-magic-flips ((base u8-vec) (i i64)) -> bool
+    (cond
+      ((fx>= i 12) t)
+      ((and (fx>= i 4) (fx< i 8)) (check-magic-flips base (fx+ i 1)))
+      (t
+       (let* (((mut !u8-vec) (copy-bytes (u8-vec-make (u8-vec-len base) 0) 0 base 0 (u8-vec-len base)))
+              ((bad !u8-vec) (u8-vec-set mut i (fxxor (u8-vec-ref mut i) 1))))
+         (and (fx= (val-def bad 0) -2)
+              (check-magic-flips base (fx+ i 1)))))))
+
+  ;; Verify all slots [i..n) of an i64-vec equal val.
+  (def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (i64-vec-ref v i) val)) nil)
+      (t (i64-all-eq? v (fx+ i 1) n val))))
+
+  ;; Verify undersized meta lengths 0..9 filled with 170 (0xAA) are cleared to -1
+  ;; by both wav-parse-fmt-into and wav-validate-into while wav-meta-rc returns -1.
+  (def check-short-meta-loop ((n i64) (fmt u8-vec) (wav-buf u8-vec)) -> bool
+    (if (fx>= n 10)
+      t
+      (let* (((m0 !i64-vec) (wav/wav-parse-fmt-into fmt 0 16 0 64 48000 (i64-vec-make n 170)))
+             (ok-fmt (and (fx= (i64-vec-len m0) n)
+                          (fx= (wav/wav-meta-rc m0) -1)
+                          (i64-all-eq? m0 0 n -1)))
+             ((m1 !i64-vec) (wav/wav-validate-into wav-buf 0 (u8-vec-len wav-buf) 0 64 768000 1000 4096 64
+                                                   (i64-vec-make n 170)))
+             (ok-val (and (fx= (i64-vec-len m1) n)
+                          (fx= (wav/wav-meta-rc m1) -1)
+                          (i64-all-eq? m1 0 n -1))))
+        (and ok-fmt ok-val (check-short-meta-loop (fx+ n 1) fmt wav-buf))))))

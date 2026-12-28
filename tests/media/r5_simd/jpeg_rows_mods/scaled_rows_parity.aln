@@ -1,0 +1,22 @@
+;;; tests/media/r5_simd/jpeg_rows_mods/scaled_rows_parity.aln -- Wave M1A flt=10 is_422 parity checks.
+
+(module r5_simd.jpeg_rows_mods.scaled_rows_parity
+  (export test-m1a-r5-parity)
+  (import media_simd_helpers :as simd)
+  (import r5_simd.common :only (chk))
+
+  ;; Non-constant SIMD-vs-scalar parity for Wave M1A flt=10 is_422 (dmode=3 bias swap, w=64 & w=63).
+  (def test-m1a-r5-parity () -> str
+    (let* ((st64 (simd/make-rand-u8 (fx+ (fx* 16 64) (fx* 16 32)) 9101))
+           (c422 (fxor (fxshl 8 8) (fxor 131072 (fxshl 64 24))))
+           (c420 (fxor (fxshl 8 8) (fxshl 64 24)))
+           (o422-64 (u8-vec-png-unfilter-row 10 11 (u8-vec-make (fx* 8 (fx* 64 3)) 0) 0 st64 c422 (u8-vec-make 0 0) 32 64))
+           (o420-64 (u8-vec-png-unfilter-row 10 11 (u8-vec-make (fx* 8 (fx* 64 3)) 0) 0 st64 c420 (u8-vec-make 0 0) 32 64))
+           (o422-63 (u8-vec-png-unfilter-row 10 11 (u8-vec-make (fx* 8 (fx* 63 3)) 0) 0 st64 c422 (u8-vec-make 0 0) 32 63))
+           (h422-64 (sha256 (simd/u8->str o422-64)))
+           (h420-64 (sha256 (simd/u8->str o420-64)))
+           (h422-63 (sha256 (simd/u8->str o422-63))))
+      ;; Deleting dmode=3 (+1/+2 vs +8/+7) bias swap collapses is_422 output onto 4:2:0!
+      (chk (not (equal h422-64 h420-64)) "flt10 is_422 bias swap differs from 4:2:0")
+      (sha256 (cat h422-64 (cat h420-64 h422-63)))))
+)

@@ -1,0 +1,59 @@
+;;; tests/stdlib/media/audio/facade_mods/facade_dsp.aln -- Meter, channel, resample and mixdown checks.
+
+(module audio.facade_mods.facade_dsp
+  (export test-facade-dsp test-mixdown-wide-lanes)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac_lpc :as m)
+  (import audio :as audio)
+  (import audio.fixtures :only (gen fpcm))
+
+  ;; f64 within tol of want.
+  (def- near ((x f64) (want f64) (tol f64)) -> bool
+    (let ((d (f64- x want))) (and (f64< d tol) (f64> d (f64* tol -1.0)))))
+
+  ;; Meters, channel split/merge/mixdown, float and depth conversion, linear and sinc resampling.
+  (def test-facade-dsp () -> bool
+    (let* ((sq (gen 7 1000 2 16 8000))
+           (half (match (audio/convert-bits sq 15) ((res/Ok q) (pcm/make-pcm 8000 2 16 16 1000 nil (pcm/pcm-samples q) (pcm/empty-f64) 0)) ((res/Err _) sq)))
+           (st (gen 2 2000 2 16 44100))
+           (parts (audio/split-channels st))
+           (just (bits->f64 4602678819172646911)))
+      (and (near (audio/peak-dbfs sq) 0.0 0.001)
+        (near (audio/rms-dbfs sq) 0.0 0.001)
+        (near (audio/peak-dbfs half) -6.0206 0.01)
+        (f64< (audio/peak-dbfs (gen 0 100 1 16 8000)) -1.0e300)
+        (near (audio/channel-peak-dbfs st 1) (audio/channel-peak-dbfs st 1) 0.0001)
+        (fx= (len parts) 2)
+        (fx= (pcm/pcm-sample (car (cdr parts)) 7 0) (pcm/pcm-sample st 7 1))
+        (match (audio/merge-channels parts) ((res/Ok q) (pcm/pcm-equal q st)) ((res/Err _) nil))
+        (res/err-p (audio/merge-channels (list (gen 2 10 1 16 8000) (gen 2 11 1 16 8000))))
+        (fx= (pcm/pcm-sample (audio/mixdown st) 5 0)
+             (let ((s (fx+ (pcm/pcm-sample st 5 0) (pcm/pcm-sample st 5 1)))) (if (fx< s 0) (fx- (fx/ (fx+ (fx- s) 1) 2)) (fx/ (fx+ s 1) 2))))
+        (match (audio/to-float st 32) ((res/Ok fq) (match (audio/to-int fq 16) ((res/Ok q) (pcm/pcm-equal q st)) ((res/Err _) nil))) ((res/Err _) nil))
+        (fx= (m/f64-round-int just) 0)
+        (fx= (m/f64-round-int (f64* just -1.0)) 0)
+        (fx= (m/f64-round-int 0.5) 1)
+        (fx= (m/f64-round-int -0.5) -1)
+        (fx= (m/f64-round-int 1.4999999999999998) 1)
+        (fx= (m/f64-round-int -2251799813685248.5) -2251799813685249)
+        (fx= (m/f64-round-int 4503599627370494.5) 4503599627370495)
+        (fx= (m/f64-round-int 4503599627370495.0) 4503599627370495)
+        (match (audio/to-int (fpcm 1 64 (list (f64/ just 32768.0) (f64/ (f64* just -1.0) 32768.0) (f64/ 0.5 32768.0) (f64/ -0.5 32768.0) 1.0 -1.0)) 16)
+          ((res/Ok q) (equal (pcm/pcm-samples q) (i64-vec-from-list (list 0 0 1 -1 32767 -32768)))) ((res/Err _) nil))
+        (match (audio/convert-bits st 24) ((res/Ok q) (match (audio/convert-bits q 16) ((res/Ok r) (pcm/pcm-equal r st)) ((res/Err _) nil))) ((res/Err _) nil))
+        (match (audio/resample-linear st 48000) ((res/Ok q) (and (fx= (pcm/pcm-rate q) 48000) (fx= (pcm/pcm-frames q) 2177))) ((res/Err _) nil))
+        (match (audio/resample-sinc (gen 1 3000 1 16 48000) 16000)
+          ((res/Ok q) (and (fx= (pcm/pcm-frames q) 1000) (fx< (fx- (pcm/pcm-sample q 500 0) (pcm/pcm-sample (gen 1 3000 1 16 48000) 1500 0)) 300)))
+          ((res/Err _) nil))
+        (match (audio/resample-sinc st 32000) ((res/Ok q) (near (audio/rms-dbfs q) (audio/rms-dbfs st) 0.5)) ((res/Err _) nil))
+        (res/err-p (audio/resample-linear st 0)))))
+
+  ;; A wide final lane must keep the preceding channels in the rounded mean.
+  (def test-mixdown-wide-lanes () -> bool
+    (match (pcm/pcm-int 48000 3 32 (i64-vec-from-list (list 10 20 2147483648 -10 -20 -2147483649)))
+      ((res/Err _) nil)
+      ((res/Ok p)
+       (let ((mono (audio/mixdown p)))
+         (and (fx= (pcm/pcm-sample mono 0 0) 715827893)
+              (fx= (pcm/pcm-sample mono 1 0) -715827893)))))))
