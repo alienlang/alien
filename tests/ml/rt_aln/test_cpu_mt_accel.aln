@@ -9,10 +9,15 @@
 (import cpu.bf16 :as bf)
 (import cpu.tbe :as tbe)
 (import cpu.mt_accel :as mt)
+(import sh :as sh)
+(import str :as s)
 
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-feclearexcept "feclearexcept" ((e i32)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((e i32)) -> i32)
 
 ;; ---- Helpers ----
 
@@ -85,10 +90,12 @@
     (gemm-case pool nil nil m n k 0.0 0.5)
     9))
 
-;; Shapes with empty, single, odd and prime sizes, fewer rows than threads, and more than one cache block.
+;; Shapes with empty, single, odd and prime sizes, fewer rows than threads, more than one cache block, several column
+;; blocks of the vector kernels, and both sides of their size limits.
 (def- shapes () -> (list (list i64))
   '((0 5 7) (5 0 7) (5 7 0) (1 1 1) (2 3 5) (13 17 19) (1 257 331) (3 257 131) (7 129 127) (29 131 67)
-    (61 53 97) (131 67 129) (257 31 37)))
+    (61 53 97) (131 67 129) (257 31 37) (67 523 6) (8 32 4) (8 48 4) (15 49 1024) (16 49 1024) (9 33 4096)
+    (9 33 4097)))
 
 ;; Run f on every shape and add up the case counts.
 (def- each-shape ((f any) (xs (list (list i64))) (acc i64)) -> i64 (!actors !ffi !try !dyn)
@@ -171,6 +178,155 @@
       (check-eq "bf16 negative k" '(err "ERR_INVALID_ARG")
         (outcome (mt/mt-bf16-gemm-f32 pool nil nil 2 2 -1 0 0 0)))
       (test-bf16 (cdr pools) (fx+ acc n)))))
+
+;; ---- Special values ----
+
+;; Fill n f32 with NaN, infinity and negative infinity in turn.
+(def- put-specials ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) p
+    (progn
+      (ffi-write-i32 p (fx* i 4) (nth (fxmod i 3) '(2143289344 2139095040 -8388608)))
+      (put-specials p (fx+ i 1) n))))
+
+;; c[i] = beta * c[i], rounded once, or plain zero when beta is zero.
+(def- ref-scale ((c i64) (beta f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-f32 c (fx* i 4) (if (f64= beta 0.0) 0.0 (f64* beta (ffi-read-f32 c (fx* i 4)))))
+      (ref-scale c beta (fx+ i 1) n))))
+
+;; With beta = 0 the old C must not be read, and with alpha = 0 neither must A and B, so specials there leave no trace.
+(def- specials-case ((pool tp/CpuPool) (tb bool) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((mn (fx* m n)) (ldb (if tb k n)) (a (rand-f32 (fx* m k) 3)) (b (rand-f32 (fx* n k) 5))
+         (want (rand-f32 mn 7)) (got (rand-f32 mn 7))
+         (label (cat "specials " (format-sexp (list (tp/cpu-pool-threads pool) tb m n k))))
+         (zero-alpha (lambda ((beta f64))
+           (progn
+             (put-rand-f32 want 0 mn 9)
+             (put-rand-f32 got 0 mn 9)
+             (ref-scale want beta 0 mn)
+             (ok label (mt/mt-gemm-f32 pool nil tb m n k 0.0 a k b ldb beta got n))
+             (check-bytes (cat label " alpha = 0, beta = " (str beta)) want got (fx* mn 4))))))
+    (sk/simd-gemm-f32 nil tb m n k 0.7 a k b ldb 0.0 want n)
+    (put-specials got 0 mn)
+    (ok label (mt/mt-gemm-f32 pool nil tb m n k 0.7 a k b ldb 0.0 got n))
+    (check-bytes (cat label " beta = 0") want got (fx* mn 4))
+    (put-specials a 0 (fx* m k))
+    (put-specials b 0 (fx* n k))
+    (zero-alpha 0.0)
+    (zero-alpha 0.5)
+    (zero-alpha 1.0)
+    (c-free a) (c-free b) (c-free want) (c-free got)
+    0))
+
+;; One small shape for the packed kernel and one that the vector kernel takes at every width.
+(def- test-specials ((pools (list tp/CpuPool))) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) 0
+    (progn
+      (specials-case (car pools) nil 5 7 3) (specials-case (car pools) t 5 7 3)
+      (specials-case (car pools) nil 131 147 65) (specials-case (car pools) t 131 147 65)
+      (test-specials (cdr pools)))))
+
+;; ---- IEEE exception flags ----
+
+;; These checks cover the vector kernels and both bf16 paths. The f32 shapes take the vector kernel, except 8x36x4,
+;; which fills every panel of simd-gemm-f32. That kernel pads narrow panels with zeros, which can raise FE_INVALID,
+;; so its narrow shapes are left out.
+
+;; FE_INVALID | FE_OVERFLOW. Overflow is bit 8 on x86-64 and bit 4 on AArch64. The spare bit is division by zero or
+;; underflow, which nothing below causes either.
+(def- FE-BAD () -> i64 13)
+
+;; Flags of FE-BAD that f raises on this thread.
+(def- flags-of ((f any)) -> i64 (!actors !ffi !try !dyn)
+  (progn (c-feclearexcept (FE-BAD)) (f) (c-fetestexcept (FE-BAD))))
+
+;; Write bf16 bits, or the f32 with bf16 bits v as its top half, to elements [i, n) of p, st elements apart.
+(def- put-top ((bf bool) (p i64) (i i64) (n i64) (st i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) p
+    (progn
+      (if bf (ffi-write-u16 p (fx* i 2) v) (ffi-write-i32 p (fx* i 4) (fx* v 65536)))
+      (put-top bf p (fx+ i st) n st v))))
+
+;; Flags of one product on one thread. A is `other` except for `hot` in column 1, and B is `rest` except for `row0` in
+;; row 0. All values are bf16 bits.
+(def- gemm-flags ((bf bool) (pool tp/CpuPool) (ta bool) (tb bool) (m i64) (n i64) (k i64)
+                  (other i64) (hot i64) (rest i64) (row0 i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((na (fx* m k)) (nb (fx* k n))
+         (a (c-malloc (fx* na 4))) (b (c-malloc (fx* nb 4))) (c (c-malloc (fx* (fx* m n) 4))))
+    (put-top bf a 0 na 1 other)
+    (if ta (put-top bf a m (fx* m 2) 1 hot) (put-top bf a 1 na k hot))
+    (put-top bf b 0 nb 1 rest)
+    (if tb (put-top bf b 0 nb k row0) (put-top bf b 0 n 1 row0))
+    (let ((flags (flags-of
+                   (lambda ()
+                     (ok "flags" (if bf (mt/mt-bf16-gemm-f32 pool ta tb m n k a b c)
+                                   (mt/mt-gemm-f32 pool ta tb m n k 1.0 a (if ta m k) b (if tb k n) 0.0 c n)))))))
+      (c-free a) (c-free b) (c-free c)
+      flags)))
+
+;; A product of these shapes may not raise a flag that its own elements do not. In the first case the two hot values
+;; meet only if a lane outside the product pairs them, and in the second infinity meets a zero only in padding.
+(def- check-flags ((bf bool) (pool tp/CpuPool) (ta bool) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try !dyn)
+  (let ((label (cat (if bf "bf16" "f32") " flags " (format-sexp (list ta m n k)) " "))
+        (one 16256) (inf 32640) (big 32639))
+    (check-eq (cat label "largest finite") 0 (gemm-flags bf pool ta nil m n k 0 big 0 big))
+    (check-eq (cat label "largest finite, B transposed") 0 (gemm-flags bf pool ta t m n k 0 big 0 big))
+    (check-eq (cat label "infinity in A") 0 (gemm-flags bf pool ta nil m n k one inf one one))
+    (check-eq (cat label "infinity in A, B transposed") 0 (gemm-flags bf pool ta t m n k one inf one one))
+    (check-eq (cat label "infinity in B") 0 (gemm-flags bf pool ta nil m n k one one one inf))))
+
+;; check-flags for a list of shapes.
+(def- flag-shapes ((bf bool) (pool tp/CpuPool) (ta bool) (xs (list (list i64)))) -> i64 (!actors !ffi !try !dyn)
+  (if (null xs) 0
+    (let ((s (car xs)))
+      (check-flags bf pool ta (nth 0 s) (nth 1 s) (nth 2 s))
+      (flag-shapes bf pool ta (cdr xs)))))
+
+;; True under Valgrind, which preloads its own library and does not model the exception flags.
+(def- under-valgrind? () -> bool !ffi
+  (s/contains (or (ffi-read-cstr (c-getenv "LD_PRELOAD") 65536) "") "/vgpreload_"))
+
+;; Exception flags belong to a thread, so everything here runs on one. The controls show that a real overflow and a
+;; real invalid operation are seen.
+(def- test-flags ((p1 tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (progn
+    (check-eq "control: f32 invalid" 1 (gemm-flags nil p1 nil nil 8 52 4 0 32640 0 0))
+    (check-eq "control: bf16 invalid" 1 (gemm-flags t p1 nil nil 8 52 4 0 32640 0 0))
+    (check-eq "control: f32 overflow" t (fx> (gemm-flags nil p1 nil nil 8 52 4 32639 32639 32639 32639) 1))
+    (check-eq "control: bf16 overflow" t (fx> (gemm-flags t p1 nil nil 8 52 4 32639 32639 32639 32639) 1))
+    (flag-shapes t p1 nil '((8 260 4) (8 36 4) (8 257 5) (9 47 4) (11 303 7) (1 1 2) (2 2 3) (3 7 4) (7 33 4)))
+    (flag-shapes t p1 t '((8 260 4) (5 7 3) (6 5 2) (7 2 4)))
+    (flag-shapes nil p1 nil '((8 36 4) (8 52 4) (8 129 4) (8 135 5) (9 260 6) (11 178 7)))))
+
+;; ---- Small heap ----
+
+;; Element i of a new f64 vector of n ones, or 'err when it does not fit the heap.
+(def- alloc-probe ((n i64) (i i64)) -> any !try
+  (let ((r (xa-try (lambda () (f64-vec-make n 1.0)))))
+    (if (eq (at r 0) 'ok) (f64-vec-ref (at r 1) i) 'err)))
+
+;; Parity in a process whose heap is too small for a packed block of 4 MiB. Every shape but the first reaches the
+;; vector kernels with such a block and must fall back, with beta applied once.
+(def- small-heap-child () -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((p1 (tp/cpu-pool-create 1)) (p8 (tp/cpu-pool-create 8))
+         (reg (mt/register-mt-accel-verbs-on! (bf/register-bf16-verbs! (rt/verb-registry-new)) p8)))
+    (check-eq "control: a packed block does not fit" 'err (alloc-probe 524288 1))
+    (check-eq "f32 chunks" 8 (gemm-case p8 nil nil 64 257 4096 1.0 0.0))
+    (check-eq "f32 packed chunks" 8 (gemm-case p8 nil nil 513 131 4096 1.0 0.0))
+    (gemm-case p8 nil t 513 131 4096 -0.75 0.5)
+    (gemm-case p1 nil nil 65 131 4096 0.3 -1.5)
+    (check-eq "bf16 chunks" 8 (bf16-case p8 reg nil nil 64 257 4096 nil))
+    (bf16-case p8 reg nil t 67 257 4093 t)
+    (tp/cpu-pool-destroy! p1)
+    (check-eq "small heap workers joined" 7 (tp/cpu-pool-destroy! p8))
+    (print "SMALL_HEAP_PASSED")
+    0))
+
+;; The heap limit is read when a process starts, so run this program again under a limit of 1 MiB.
+(def- test-small-heap () -> i64 (!exec !io)
+  (let ((r (sh/exec-cmd (list "/usr/bin/env" "ALIEN_MAX_HEAP=1048576" (car (sys-argv)) "small-heap") "")))
+    (check-eq "small heap process" (list 0 "SMALL_HEAP_PASSED\n" "") (list (at r 0) (at r 1) (at r 2)))))
 
 ;; ---- Elementwise ----
 
@@ -590,12 +746,18 @@
   (if (fx> i n) 0 (progn (put-index x i (fx* i per)) (fill-strides x (fx+ i 1) n per))))
 
 ;; Run every group; a failed check raises and exits nonzero.
-(def main () -> i64 (!actors !ffi !try !dyn !io)
+(def- run-all () -> i64 (!actors !exec !ffi !try !dyn !io)
   (let* ((p1 (tp/cpu-pool-create 1)) (p3 (tp/cpu-pool-create 3)) (p8 (tp/cpu-pool-create 8))
          (pools (list p1 p3 p8)))
     (check-eq "pool width" 8 (tp/cpu-pool-threads p8))
     (print (cat "  f32 GEMM bit-exact cases: " (str (test-gemm pools 0))))
     (print (cat "  bf16 GEMM bit-exact cases: " (str (test-bf16 pools 0))))
+    (test-specials pools)
+    (print "  zero alpha and beta ignore NaN and infinity")
+    (if (under-valgrind?) (print "[SKIP] IEEE exception flags: Valgrind does not model them")
+      (progn (test-flags p1) (print "  no padding raises an IEEE exception")))
+    (test-small-heap)
+    (print "  GEMM matches under ALIEN_MAX_HEAP=1048576")
     (print (cat "  elementwise bit-exact cases: " (str (test-ew pools 0))))
     (print (cat "  TBE bit-exact cases: " (str (test-tbe pools 0))))
     (test-bounds pools)
@@ -612,3 +774,7 @@
     (check-eq "workers joined" '(0 2 7) (list (tp/cpu-pool-destroy! p1) (tp/cpu-pool-destroy! p3) (tp/cpu-pool-destroy! p8)))
     (print "CPU_MT_ACCEL_ALL_PASSED")
     0))
+
+;; The whole suite, or the part that test-small-heap runs in a process of its own.
+(def main () -> i64 (!actors !exec !ffi !try !dyn !io)
+  (if (equal (cdr (sys-argv)) '("small-heap")) (small-heap-child) (run-all)))

@@ -44,6 +44,9 @@
   ;; Smaller of two i64 values.
   (def- fxmin2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
+  ;; Larger of two i64 values.
+  (def- fxmax2 ((a i64) (b i64)) -> i64 (if (fx< a b) b a))
+
   ;; Items per chunk when one item runs x * y steps of ps picoseconds. Dividing in turn cannot overflow.
   (def- grain-for ((ps i64) (x i64) (y i64)) -> i64
     (fx+ 1 (fx/ (fx/ (fx/ (CHUNK-PS) ps) (if (fx< x 1) 1 x)) (if (fx< y 1) 1 y))))
@@ -111,6 +114,96 @@
   (def- bytes-fit? ((dims (list i64))) -> bool
     (let ((b (rt/shape-numel dims))) (and (fx>= b 0) (fx<= b (MAX-BYTES)))))
 
+  ;; ---- Element access ----
+
+  ;; Reads f32 element i + k of p. k is a constant lane, the form whose address checks move out of loops.
+  (def- f32@ ((p i64) (i i64) (k i64)) -> f64 !ffi (ffi-read-f32 p (fx+ (fx* i 4) (fx* k 4))))
+  ;; Writes v to f32 element i + k of p, rounded to nearest even.
+  (def- f32! ((p i64) (i i64) (k i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx+ (fx* i 4) (fx* k 4)) v) 0))
+
+  ;; ---- Vector row kernels ----
+
+  ;; The compiler vectorizes loops over packed vectors but not over raw addresses. For products with enough rows, a
+  ;; chunk therefore copies B a block of columns at a time into a packed vector of its own, and builds each row of C
+  ;; in a second one: acc[j] = acc[j] + a[p] * b[p, j] for p in order. Every element sees the operations of the
+  ;; single-threaded kernels in the same order, so the bits do not change with the vector width or the blocking. A
+  ;; block is exactly as wide as its live columns: a padding lane could multiply infinity by zero, or overflow, and
+  ;; so raise an IEEE exception that no element of C raised. This holds for the vector blocks only. Small,
+  ;; very deep, transposed-A and low-memory f32 chunks use simd-gemm-f32, whose pack-panels in simd_kernels.aln pads
+  ;; narrow panels with zeros, so there infinity times a padding zero can still raise FE_INVALID.
+
+  ;; Most columns of B in a packed block. Wide rows spread the fixed cost of entering a vector loop.
+  (def- F32-COLS () -> i64 128)
+  (def- BF16-COLS () -> i64 256)
+
+  ;; True when a chunk of `rows` rows repays packing B again for itself in the f32 kernel. Packing a deep B costs
+  ;; more per step, since the block outgrows the L2 cache, so it takes a row for every 64 steps. The depth limit
+  ;; keeps a packed block within 4 MiB per thread, here and below.
+  (def- f32-vec-pays? ((rows i64) (n i64) (k i64)) -> bool
+    (and (fx>= rows (fxmax2 8 (fxshr k 6))) (fx>= n 48) (fx>= k 4) (fx<= k 4096)))
+
+  ;; The same for the bf16 kernel, whose scalar tiles are several times slower.
+  (def- bf16-vec-pays? ((rows i64) (n i64) (k i64)) -> bool
+    (and (fx>= rows 8) (fx>= n 32) (fx>= k 4) (fx<= k 4096)))
+
+  ;; bf16 element i of p, widened exactly.
+  (def- bf16@ ((p i64) (i i64)) -> f64 !ffi (f32-bits->f64 (fx* (ffi-read-u16 p (fx* i 2)) 65536)))
+  ;; f32 element i of p.
+  (def- f32-at ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+  ;; acc + x * y with one f32 rounding per operation, as in cpu.bf16. A fused step would change results.
+  (defmacro mac-f32 (acc x y) `(f32-round (f64+ ,acc (f32-round (f64* ,x ,y)))))
+  ;; acc + x * y in f64. The product of two f32 values is exact, so this equals a fused step.
+  (defmacro mac-f64 (acc x y) `(f64+ ,acc (f64* ,x ,y)))
+
+  ;; Defines the row kernels of one accumulator type: name-pack, name-clear and name-row. vec names the packed
+  ;; vector type, elt reads an operand element as f64, and mac is the accumulation step.
+  (defmacro def-row-kernels (name vec elt mac)
+    (let* ((part (lambda ((s str)) (sym (cat (str name) s))))
+           (own (sym (cat "!" (str vec)))) (lent (sym (cat "&" (str vec))))
+           (ref (sym (cat (str vec) "-ref"))) (put (sym (cat (str vec) "-set")))
+           (line (part "-line")) (pack (part "-pack")) (clear (part "-clear"))
+           (add1 (part "-add1")) (add4 (part "-add4")) (row (part "-row")))
+      `(progn
+         (def- ,line ((d ,own) (o i64) (s i64) (i i64) (cs i64) (j i64) (nc i64)) -> ,own !ffi
+           (cond
+             ((fx<= (fx+ j 4) nc)
+              (let* ((q (fx+ o j)) (i1 (fx+ i cs)) (i2 (fx+ i1 cs)) (i3 (fx+ i2 cs))
+                     (v0 (,elt s i)) (v1 (,elt s i1)) (v2 (,elt s i2)) (v3 (,elt s i3)))
+                (,line (,put (,put (,put (,put d q v0) (fx+ q 1) v1) (fx+ q 2) v2) (fx+ q 3) v3)
+                       o s (fx+ i3 cs) cs (fx+ j 4) nc)))
+             ((fx< j nc) (,line (,put d (fx+ o j) (,elt s i)) o s (fx+ i cs) cs (fx+ j 1) nc))
+             (t d)))
+         (def- ,pack ((d ,own) (s i64) (i i64) (rs i64) (cs i64) (nc i64) (p i64) (k i64)) -> ,own !ffi
+           (if (fx>= p k) d
+             (,pack (,line d (fx* p nc) s i cs 0 nc) s (fx+ i rs) rs cs nc (fx+ p 1) k)))
+         (def- ,clear ((acc ,own) (j i64) (w i64)) -> ,own
+           (if (fx>= j w) acc (,clear (,put acc j 0.0) (fx+ j 1) w)))
+         (def- ,add1 ((acc ,own) (b ,lent) (o i64) (x f64) (j i64) (w i64)) -> ,own
+           (if (fx>= j w) acc
+             (,add1 (,put acc j (,mac (,ref acc j) x (,ref b (fx+ o j)))) b o x (fx+ j 1) w)))
+         (def- ,add4 ((acc ,own) (b ,lent) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
+                      (x0 f64) (x1 f64) (x2 f64) (x3 f64) (j i64) (w i64)) -> ,own
+           (if (fx>= j w) acc
+             (,add4 (,put acc j (,mac (,mac (,mac (,mac (,ref acc j) x0 (,ref b (fx+ o0 j)))
+                                                 x1 (,ref b (fx+ o1 j)))
+                                           x2 (,ref b (fx+ o2 j)))
+                                     x3 (,ref b (fx+ o3 j))))
+                    b o0 o1 o2 o3 x0 x1 x2 x3 (fx+ j 1) w)))
+         (def- ,row ((acc ,own) (b ,lent) (w i64) (a i64) (i i64) (p i64) (k i64)) -> ,own !ffi
+           (cond
+             ((fx<= (fx+ p 4) k)
+              (let* ((q (fx+ i p)) (o (fx* p w)))
+                (,row (,add4 acc b o (fx+ o w) (fx+ o (fx* w 2)) (fx+ o (fx* w 3))
+                             (,elt a q) (,elt a (fx+ q 1)) (,elt a (fx+ q 2)) (,elt a (fx+ q 3)) 0 w)
+                      b w a i (fx+ p 4) k)))
+             ((fx< p k) (,row (,add1 acc b (fx* p w) (,elt a (fx+ i p)) 0 w) b w a i (fx+ p 1) k))
+             (t acc))))))
+
+  ;; f32 operands summed in f64, for the f32 GEMM.
+  (def-row-kernels sum64 f64-vec f32-at mac-f64)
+  ;; bf16 operands summed in f32, for the bf16 GEMM.
+  (def-row-kernels sum32 f32-vec bf16@ mac-f32)
+
   ;; ---- f32 GEMM ----
 
   ;; True when `rows` rows of `cols` f32 values, ld apart, are a possible operand. A single row may have any stride.
@@ -125,18 +218,77 @@
                  (and (if trans-a (strided-fits? k m lda) (strided-fits? m k lda))
                       (if trans-b (strided-fits? n k ldb) (strided-fits? k n ldb)))))))
 
+  ;; c[j] = alpha * acc[j] + beta * c[j] for j in [j, nc), never reading c when beta is zero.
+  (def- blend-row ((c i64) (acc &f64-vec) (alpha f64) (beta f64) (j i64) (nc i64)) -> i64 !ffi
+    (if (fx>= j nc) 0
+      (let ((v (f64* alpha (f64-vec-ref acc j))))
+        (f32! c j 0 (if (f64= beta 0.0) v (f64-fma beta (f32@ c j 0) v)))
+        (blend-row c acc alpha beta (fx+ j 1) nc))))
+
+  ;; Rows [i, e) of one column block: a and c are the first elements of row 0, and b holds the packed block.
+  (def- gemm-vec-rows ((acc !f64-vec) (b &f64-vec) (nc i64) (k i64) (alpha f64) (a i64) (lda i64)
+                       (beta f64) (c i64) (ldc i64) (i i64) (e i64)) -> !f64-vec !ffi
+    (if (fx>= i e) acc
+      (let (((acc !f64-vec) (sum64-row (sum64-clear acc 0 nc) b nc a (fx* i lda) 0 k)))
+        (blend-row (fx+ c (fx* (fx* i ldc) 4)) acc alpha beta 0 nc)
+        (gemm-vec-rows acc b nc k alpha a lda beta c ldc (fx+ i 1) e))))
+
+  ;; Column blocks [jc, n) of C = alpha * A * op(B) + beta * C, with the element of row p and column j of op(B) at
+  ;; b[p * brs + j * bcs].
+  (def- gemm-vec-cols ((d !f64-vec) (acc !f64-vec) (step i64) (jc i64) (m i64) (n i64) (k i64) (alpha f64)
+                       (a i64) (lda i64) (b i64) (brs i64) (bcs i64) (beta f64) (c i64) (ldc i64)) -> i64 !ffi
+    (if (fx>= jc n) 0
+      (let* ((nc (fxmin2 step (fx- n jc)))
+             ((d !f64-vec) (sum64-pack d b (fx* jc bcs) brs bcs nc 0 k))
+             ((acc !f64-vec) (gemm-vec-rows acc d nc k alpha a lda beta (fx+ c (fx* jc 4)) ldc 0 m)))
+        (gemm-vec-cols d acc step (fx+ jc step) m n k alpha a lda b brs bcs beta c ldc))))
+
+  ;; gemm-vec-cols with vectors of its own. Sets the word at mark once it has them, before it writes any of C.
+  (def- gemm-vec ((mark i64) (step i64) (m i64) (n i64) (k i64) (alpha f64) (a i64) (lda i64)
+                  (b i64) (brs i64) (bcs i64) (beta f64) (c i64) (ldc i64)) -> i64 !ffi
+    (let* (((d !f64-vec) (f64-vec-make (fx* step k) 0.0))
+           ((acc !f64-vec) (f64-vec-make step 0.0)))
+      (ffi-write-i64 mark 0 1)
+      (gemm-vec-cols d acc step 0 m n k alpha a lda b brs bcs beta c ldc)))
+
+  ;; gemm-vec for a B that may be transposed, or simd-gemm-f32 when the heap of this thread cannot hold the vectors.
+  ;; An error after C was written cannot start over, since beta may already be applied, so it is raised again.
+  (def- gemm-vec-or-packed ((trans-b bool) (m i64) (n i64) (k i64) (alpha f64) (a i64) (lda i64)
+                            (b i64) (ldb i64) (beta f64) (c i64) (ldc i64)) -> i64 (!ffi !try)
+    (let ((mark (c-malloc 8)))
+      (if (= mark 0) (sk/KERR-OOM)
+        (progn
+          (ffi-write-i64 mark 0 0)
+          (let* ((r (xa-try (lambda ()
+                              (gemm-vec mark (fxmin2 (F32-COLS) n) m n k alpha a lda
+                                        b (if trans-b 1 ldb) (if trans-b ldb 1) beta c ldc))))
+                 (started (ffi-read-i64-fx mark 0)))
+            (c-free mark)
+            (cond
+              ((eq (at r 0) 'ok) 0)
+              ((fx= started 0) (sk/simd-gemm-f32 nil trans-b m n k alpha a lda b ldb beta c ldc))
+              (t (error (at r 1)))))))))
+
+  ;; simd-gemm-f32 for one chunk, through the vector kernels when they pay. A transposed A would be read across its
+  ;; rows, so it keeps the packed kernel, as does alpha = 0, which must not read A or B.
+  (def- gemm-part ((trans-a bool) (trans-b bool) (m i64) (n i64) (k i64) (alpha f64) (a i64) (lda i64)
+                   (b i64) (ldb i64) (beta f64) (c i64) (ldc i64)) -> i64 (!ffi !try)
+    (if (or trans-a (f64= alpha 0.0) (not (f32-vec-pays? m n k)))
+      (sk/simd-gemm-f32 trans-a trans-b m n k alpha a lda b ldb beta c ldc)
+      (gemm-vec-or-packed trans-b m n k alpha a lda b ldb beta c ldc)))
+
   ;; One GEMM row tile. An item is `unit` rows; ra and rc are the bytes between rows of op(A) and of C.
-  (def- gemm-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+  (def- gemm-chunk ((lo i64) (hi i64) (job int)) -> i64 (!ffi !try)
     (let* ((unit (job@ job 0)) (m (job@ job 1))
            (r0 (fx* (job-lo job lo) unit))
            (r1 (fxmin2 m (fx* (job-lo job hi) unit))))
       (finish-chunk job
-        (sk/simd-gemm-f32 (fx= (job@ job 4) 1) (fx= (job@ job 5) 1) (fx- r1 r0) (job@ job 2) (job@ job 3)
-                          (ffi-read-f64 job 24)
-                          (fx+ (job@ job 6) (fx* r0 (job@ job 7))) (job@ job 8)
-                          (job@ job 9) (job@ job 10)
-                          (ffi-read-f64 job 32)
-                          (fx+ (job@ job 11) (fx* r0 (job@ job 12))) (job@ job 13)))))
+        (gemm-part (fx= (job@ job 4) 1) (fx= (job@ job 5) 1) (fx- r1 r0) (job@ job 2) (job@ job 3)
+                   (ffi-read-f64 job 24)
+                   (fx+ (job@ job 6) (fx* r0 (job@ job 7))) (job@ job 8)
+                   (job@ job 9) (job@ job 10)
+                   (ffi-read-f64 job 32)
+                   (fx+ (job@ job 11) (fx* r0 (job@ job 12))) (job@ job 13)))))
 
   ;; mt-gemm-f32 on at most width threads. Rows are dealt in fours, the height of the packed panels, unless that
   ;; would leave threads idle.
@@ -165,7 +317,8 @@
   ;; ---- bf16 GEMM ----
 
   ;; Both operands are widened once into f32 panels: four rows of op(A), or four columns of op(B), interleaved
-  ;; along the depth and zero padded. The product then runs in 4x4 tiles, numbered along each row panel.
+  ;; along the depth. A short bf16 panel repeats its first lane, so its padding raises no IEEE exception that a live
+  ;; lane does not raise. The product then runs in 4x4 tiles, numbered along each row panel.
 
   ;; Whole four-lane panels that hold n lanes.
   (def- panels ((n i64)) -> i64 (fx+ (fxshr n 2) (if (fx= (fxand n 3) 0) 0 1)))
@@ -177,18 +330,14 @@
                      (fx* (fx- (fxxor (ffi-read-u16 p (fx* i 2)) 32768) 32768) 65536))
       0))
 
-  ;; Zeroes lane l of depth step q.
-  (def- pad! ((d i64) (q i64) (l i64)) -> i64 !ffi
-    (progn (ffi-write-i32 d (fx+ (fx* q 16) (fx* l 4)) 0) 0))
-
   ;; Packs depth steps [q, k) of `live` lanes, ls elements apart, whose steps are ss elements apart.
   (def- pack-panel ((d i64) (s i64) (ls i64) (ss i64) (live i64) (q i64) (k i64)) -> i64 !ffi
     (if (fx>= q k) 0
       (let ((i (fx* q ss)))
         (widen! d q 0 s i)
-        (if (fx> live 1) (widen! d q 1 s (fx+ i ls)) (pad! d q 1))
-        (if (fx> live 2) (widen! d q 2 s (fx+ i (fx* ls 2))) (pad! d q 2))
-        (if (fx> live 3) (widen! d q 3 s (fx+ i (fx* ls 3))) (pad! d q 3))
+        (widen! d q 1 s (if (fx> live 1) (fx+ i ls) i))
+        (widen! d q 2 s (if (fx> live 2) (fx+ i (fx* ls 2)) i))
+        (widen! d q 3 s (if (fx> live 3) (fx+ i (fx* ls 3)) i))
         (pack-panel d s ls ss live (fx+ q 1) k))))
 
   ;; Packs panels [i, e) of an operand with n lanes.
@@ -211,9 +360,6 @@
   (def- put-bf16 ((c i64) (i i64) (v f64)) -> i64 !ffi
     (progn (ffi-write-u16 c (fx* i 2) (bf/f32-bits-to-bf16 (f64->f32-bits v))) 0))
 
-  ;; Rounds the product and then the sum to f32, as cpu.bf16 does. A fused step would change results.
-  (defmacro mac32 (acc x y) `(f32-round (f64+ ,acc (f32-round (f64* ,x ,y)))))
-
   ;; Four rows by two columns over the whole depth. mr and two say which rows and columns are not padding.
   ;; @opt-hot
   (def- bf16-micro ((a i64) (b i64) (o i64) (e i64)
@@ -231,8 +377,8 @@
             (a0 (ffi-read-f32 a o)) (a1 (ffi-read-f32 a (fx+ o 4)))
             (a2 (ffi-read-f32 a (fx+ o 8))) (a3 (ffi-read-f32 a (fx+ o 12))))
         (bf16-micro a b (fx+ o 16) e
-                    (mac32 c00 a0 b0) (mac32 c01 a0 b1) (mac32 c10 a1 b0) (mac32 c11 a1 b1)
-                    (mac32 c20 a2 b0) (mac32 c21 a2 b1) (mac32 c30 a3 b0) (mac32 c31 a3 b1)
+                    (mac-f32 c00 a0 b0) (mac-f32 c01 a0 b1) (mac-f32 c10 a1 b0) (mac-f32 c11 a1 b1)
+                    (mac-f32 c20 a2 b0) (mac-f32 c21 a2 b1) (mac-f32 c30 a3 b0) (mac-f32 c31 a3 b1)
                     c n mr two))))
 
   ;; Computes the 4x4 tile of row panel i and column panel j, clipped to the output.
@@ -258,6 +404,39 @@
       (bf16-tiles (job@ job 8) (job@ job 9) (job@ job 7) m n k (panels n) (job-lo job lo) (job-lo job hi))
       1))
 
+  ;; Narrows acc[j, nc) to bf16 at c.
+  (def- narrow-row ((c i64) (acc &f32-vec) (j i64) (nc i64)) -> i64 !ffi
+    (if (fx>= j nc) 0
+      (progn (put-bf16 c j (f32-vec-ref acc j)) (narrow-row c acc (fx+ j 1) nc))))
+
+  ;; Rows [i, e) of one column block of the bf16 product.
+  (def- bf16-vec-rows ((acc !f32-vec) (b &f32-vec) (nc i64) (n i64) (k i64) (a i64) (c i64) (i i64) (e i64))
+      -> !f32-vec !ffi
+    (if (fx>= i e) acc
+      (let (((acc !f32-vec) (sum32-row (sum32-clear acc 0 nc) b nc a (fx* i k) 0 k)))
+        (narrow-row (fx+ c (fx* (fx* i n) 2)) acc 0 nc)
+        (bf16-vec-rows acc b nc n k a c (fx+ i 1) e))))
+
+  ;; Column blocks [jc, n) of rows [r0, r1) of the bf16 product.
+  (def- bf16-vec-cols ((d !f32-vec) (acc !f32-vec) (step i64) (jc i64) (n i64) (k i64) (a i64) (b i64) (tb bool)
+                       (c i64) (r0 i64) (r1 i64)) -> i64 !ffi
+    (if (fx>= jc n) 0
+      (let* ((nc (fxmin2 step (fx- n jc)))
+             ((d !f32-vec) (sum32-pack d b (if tb (fx* jc k) jc) (if tb 1 n) (if tb k 1) nc 0 k))
+             ((acc !f32-vec) (bf16-vec-rows acc d nc n k a (fx+ c (fx* jc 2)) r0 r1)))
+        (bf16-vec-cols d acc step (fx+ jc step) n k a b tb c r0 r1))))
+
+  ;; One share of the rows of an untransposed A.
+  (def- bf16-row-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+    (let* ((n (job@ job 1)) (k (job@ job 2)) (step (fxmin2 (BF16-COLS) n)))
+      (bf16-vec-cols (f32-vec-make (fx* step k) 0.0) (f32-vec-make step 0.0) step 0 n k
+                     (job@ job 5) (job@ job 6) (fx= (job@ job 4) 1) (job@ job 7) (job-lo job lo) (job-lo job hi))
+      1))
+
+  ;; Rows in the smallest chunk when the rows of the product are split.
+  (def- bf16-rows-each ((width i64) (pool tp/CpuPool) (m i64) (n i64) (k i64)) -> i64
+    (fx/ m (fxmax2 1 (tp/cpu-chunk-count (fxmin2 width (tp/cpu-pool-threads pool)) m (grain-for 250 n k)))))
+
   ;; Packs both operands into ws and then multiplies, with one dispatch each.
   (def- bf16-packed ((width i64) (pool tp/CpuPool) (trans-a bool) (trans-b bool) (m i64) (n i64) (k i64)
                      (a i64) (b i64) (c i64) (ws i64)) -> (pair sym any) (!actors !ffi !try !dyn)
@@ -268,7 +447,25 @@
         (run-job pool width (fx* pa pb) (grain-for 16000 k 1)
                  (ffi-callback bf16-tile-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) 0.0 0.0 words))))
 
-  ;; mt-bf16-gemm-f32 on at most width threads.
+  ;; The bf16 product through row chunks.
+  (def- bf16-by-rows ((width i64) (pool tp/CpuPool) (trans-b bool) (m i64) (n i64) (k i64)
+                      (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (run-job pool width m (grain-for 250 n k)
+             (ffi-callback bf16-row-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) 0.0 0.0
+             (list m n k 0 (if trans-b 1 0) a b c)))
+
+  ;; The bf16 product through panels of both operands in malloc memory.
+  (def- bf16-by-tiles ((width i64) (pool tp/CpuPool) (trans-a bool) (trans-b bool) (m i64) (n i64) (k i64)
+                       (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (let ((ws (c-malloc (fx+ 16 (fx* (fx* (fx+ (panels m) (panels n)) k) 16)))))
+      (if (= ws 0)
+        (rt/err-val "ERR_OOM" "bf16 GEMM workspace allocation failed")
+        (let ((r (bf16-packed width pool trans-a trans-b m n k a b c ws)))
+          (c-free ws)
+          r))))
+
+  ;; mt-bf16-gemm-f32 on at most width threads. Row chunks fail only when the heap of a thread cannot hold their
+  ;; vectors. The tiles then compute all of C again from memory outside the heap, and report any error of their own.
   (def- bf16-gemm-on ((width i64) (pool tp/CpuPool) (trans-a bool) (trans-b bool) (m i64) (n i64) (k i64)
                       (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try !dyn)
     (cond
@@ -278,13 +475,10 @@
        (bad-arg "bf16 GEMM dimensions are too large"))
       ((not (bytes-fit? (list (fx+ (panels m) (panels n)) k 16)))
        (rt/err-val "ERR_OOM" "bf16 GEMM workspace is too large"))
-      (t
-       (let ((ws (c-malloc (fx+ 16 (fx* (fx* (fx+ (panels m) (panels n)) k) 16)))))
-         (if (= ws 0)
-           (rt/err-val "ERR_OOM" "bf16 GEMM workspace allocation failed")
-           (let ((r (bf16-packed width pool trans-a trans-b m n k a b c ws)))
-             (c-free ws)
-             r))))))
+      ((and (not trans-a) (bf16-vec-pays? (bf16-rows-each width pool m n k) n k))
+       (let ((r (bf16-by-rows width pool trans-b m n k a b c)))
+         (if (eq (car r) 'ok) r (bf16-by-tiles width pool nil trans-b m n k a b c))))
+      (t (bf16-by-tiles width pool trans-a trans-b m n k a b c))))
 
   ;; Dense row-major bf16 C[m,n] = op(A) * op(B). Each sum runs over k in order in f32 with one rounding per
   ;; product and per addition, and is narrowed once to nearest even. C must not overlap A or B.
@@ -293,11 +487,6 @@
     (bf16-gemm-on (tp/cpu-pool-threads pool) pool trans-a trans-b m n k a b c))
 
   ;; ---- Elementwise ----
-
-  ;; Reads f32 element i + k of p. k is a constant lane, the form whose address checks move out of loops.
-  (def- f32@ ((p i64) (i i64) (k i64)) -> f64 !ffi (ffi-read-f32 p (fx+ (fx* i 4) (fx* k 4))))
-  ;; Writes v to f32 element i + k of p, rounded to nearest even.
-  (def- f32! ((p i64) (i i64) (k i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx+ (fx* i 4) (fx* k 4)) v) 0))
 
   ;; dst[i] = a[i] + b[i] for i in [i, n), four lanes at a time while they last.
   ;; @opt-hot
