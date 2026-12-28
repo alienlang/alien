@@ -1,0 +1,24 @@
+;;; Full-profile C ABI NV21 validation checks.
+
+(module sdk_c_driver.full_profile_mods.camera
+  (export test-full-nv21)
+  (import sdk_c_driver.support :only (e-ok e-arg e-limit chk zalloc free-all has-sub fill last-err))
+
+  (extern-c amm-nv21 "amm_camera_nv21_grade"
+            ((nv c-ptr) (n u64) (sw u32) (sh u32) (ys u32) (uvs u32) (dw u32) (dh u32) (preset u32) (seed u32)
+             (out c-ptr) (cap u64)) -> i32)
+
+  ;; NV21 camera grading: exact len, +1 rejection, >256 MiB out_cap, in/out overlap, and bad stride.
+  (def test-full-nv21 () -> i64 (!io !ffi)
+    (let ((nv (zalloc 384)) (extra (zalloc 385)) (out (zalloc 256)))
+      (fill nv 128 384)
+      (fill extra 128 385)
+      (chk (= (amm-nv21 nv 384 16 16 16 16 8 8 1 42 out 256) (e-ok)) "nv21 exact len")
+      (chk (= (amm-nv21 nv 384 16 16 16 16 8 8 1 42 out 255) (e-limit)) "nv21 short out_cap")
+      (chk (and (has-sub (last-err) "out_cap") (has-sub (last-err) "need 256 bytes, have 255)"))
+           "nv21 output limit reports required bytes and the supplied capacity")
+      (chk (= (amm-nv21 extra 385 16 16 16 16 8 8 1 42 out 256) (e-arg)) "nv21 len + 1")
+      (chk (= (amm-nv21 nv 384 16 16 16 16 8 8 1 42 out 314572800) (e-ok)) "nv21 out_cap 300 MiB")
+      (chk (= (amm-nv21 nv 384 16 16 16 16 4 4 0 1 nv 64) (e-arg)) "nv21 in/out overlap")
+      (chk (= (amm-nv21 nv 384 16 16 1 16 8 8 0 1 out 1) (e-arg)) "nv21 bad stride")
+      (free-all (list nv extra out)))))

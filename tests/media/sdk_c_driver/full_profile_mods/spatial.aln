@@ -1,0 +1,96 @@
+;;; Full-profile C ABI probe, region decode, and thumbnail contracts.
+
+(module sdk_c_driver.full_profile_mods.spatial
+  (export test-full-probe test-full-region test-full-thumb-contract thumb-orient)
+  (import sdk_c_driver.support :only (e-ok e-arg e-unsup e-limit m64p1 m256p1 chk zalloc free-all hex-buf hex-step
+          u8@ u32@ u32! u8! img-data img-len img-w img-h img-ch img-ori img-applied img-new lim-new lim-with probe-new))
+
+  (extern-c amm-image-free "amm_image_free" ((img c-ptr)) -> void)
+  (extern-c amm-probe "amm_probe" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c amm-region "amm_decode_region"
+            ((d c-ptr) (n u64) (rx u32) (ry u32) (rw u32) (rh u32) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-thumb "amm_decode_thumbnail"
+            ((d c-ptr) (n u64) (mw u32) (mh u32) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-thumb-ex "amm_decode_thumbnail_ex"
+            ((d c-ptr) (n u64) (mw u32) (mh u32) (preview u32) (lim c-ptr) (out c-ptr)) -> i32)
+
+  ;; One probe row (d n ok fmt w h ch bd prog first?): failures must leave struct_size intact and format 0.
+  (def- probe-row ((d int) (n int) (ok bool) (exp (list i64)) (first bool) (tag str)) -> i64 (!io !ffi)
+    (let* ((pr (probe-new)) (rc (amm-probe d n pr)))
+      (if (not ok)
+        (chk (and (not (= rc 0)) (= (u32@ pr 0) 24) (= (u32@ pr 4) 0)) (cat "probe reject " tag))
+        (progn
+          (chk (and (= rc 0) (= (u32@ pr 4) (at exp 0)) (= (u32@ pr 8) (at exp 1)) (= (u32@ pr 12) (at exp 2))
+                    (= (u8@ pr 16) (at exp 3)) (= (u8@ pr 19) (at exp 5))) (cat "probe " tag))
+          (if (fx> (at exp 4) 0) (chk (= (u8@ pr 17) (at exp 4)) (cat "probe bit_depth " tag)) 0)
+          (if first (chk (and (= (u8@ pr 18) 0) (= (u8@ pr 20) 1)) (cat "probe interlace/orient " tag)) 0)))
+      (free-all (list pr))))
+
+  ;; Probe fixtures: indexed PNG + tRNS, SOF2 / CMYK / 12-bit JPEG headers, GIF, BMP, and animated WebP (VP8X).
+  (def test-full-probe ((png int) (pn int) (w i64) (h i64)) -> i64 (!io !ffi)
+    (let ((idx (hex-buf (cat "89504e470d0a1a0a0000000d" "494844520000000200000003" "080300000000000000000000"
+                             "03504c544511223300000000" "0000000174524e5380000000" "00000000004944415400000000") 73))
+          (sof2 (hex-buf "ffd8ffc20011080006000a03011100021101031101ffd9" 23))
+          (cmyk (hex-buf "ffd8ffc00014080008000c04011100021101031101041100ffd9" 26))
+          (b12 (hex-buf "ffd8ffc100110c0006000a03011100021101031101ffd9" 23))
+          (gif (hex-buf "474946383961040003000000003b" 14))
+          (bmp (zalloc 54))
+          (anim (hex-buf (cat "52494646160000005745425056503858" "0a00000002000000040000030000") 30)))
+      (hex-step bmp (cat "424d36000000000000003600000028000000" "020000000200000001001800") 0 30)
+      (probe-row png pn t (list 1 w h 4 8 0) t "encoded png")
+      (probe-row idx 73 t (list 1 2 3 4 8 0) nil "indexed png")
+      (probe-row sof2 23 t (list 4 10 6 3 0 1) nil "sof2 jpeg")
+      (probe-row cmyk 26 t (list 4 12 8 4 0 0) nil "cmyk jpeg")
+      (probe-row b12 23 nil nil nil "12-bit jpeg")
+      (probe-row gif 14 t (list 5 4 3 4 0 0) nil "gif")
+      (probe-row bmp 54 t (list 6 2 2 3 0 0) nil "bmp")
+      (probe-row anim 30 t (list 7 5 4 4 0 0) nil "webp anim")
+      (free-all (list idx sof2 cmyk b12 gif bmp anim))))
+
+  ;; Compares region pixel (rx, ry) of the 5x3 crop at (2, 1) against the source RGBA raster of width w.
+  (def- region-px-step ((reg int) (rgba int) (w i64) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i 15)
+      0
+      (let ((rx (fxmod i 5)) (ry (fx/ i 5)))
+        (chk (ffi-memeq (img-data reg) (fx* i 4) rgba (fx* (fx+ (fx* (fx+ ry 1) w) (fx+ rx 2)) 4) 4)
+             (cat "region pixel " (str i)))
+        (region-px-step reg rgba w (fx+ i 1)))))
+
+  ;; Region decode: pixel parity, asymmetric AmmLimits, and the exact max_output_bytes cap.
+  (def test-full-region ((png int) (pn int) (rgba int) (w i64)) -> i64 (!io !ffi)
+    (let ((reg (img-new)) (l710 (u32! (lim-with 4 7) 8 10)) (l84 (u32! (lim-with 4 8) 8 4))
+          (l59 (lim-with 40 59)) (l60 (lim-with 40 60)))
+      (chk (and (= (amm-region png pn 2 1 5 3 0 reg) (e-ok)) (= (img-w reg) 5) (= (img-h reg) 3) (= (img-ch reg) 4)
+                (= (img-len reg) 60) (= (img-ori reg) 1) (= (img-applied reg) 0)) "region 5x3")
+      (region-px-step reg rgba w 0)
+      (amm-image-free reg)
+      (chk (and (= (amm-region png pn 0 0 2 2 l710 reg) (e-limit)) (= (img-data reg) 0) (= (u32@ reg 0) 48))
+           "region asymmetric limits reject")
+      (chk (= (amm-region png pn 0 0 2 2 l84 reg) (e-ok)) "region asymmetric limits accept")
+      (amm-image-free reg)
+      (chk (= (amm-region png pn 2 1 5 3 l59 reg) (e-limit)) "region max_output_bytes 59")
+      (chk (= (amm-region png pn 2 1 5 3 l60 reg) (e-ok)) "region max_output_bytes 60")
+      (amm-image-free reg)
+      (free-all (list reg l710 l84 l59 l60))))
+
+  ;; Thumbnail contract: pre-submit validation preserves out, post-submit failure resets it.
+  (def test-full-thumb-contract ((png int) (pn int)) -> i64 (!io !ffi)
+    (let ((th (u32! (img-new) 24 987)) (bad (hex-buf "01020304" 4)))
+      (chk (and (= (amm-thumb png pn 0 8 0 th) (e-arg)) (= (img-w th) 987)) "thumb max_w=0")
+      (chk (and (= (amm-thumb png pn 8 65536 0 th) (e-arg)) (= (img-w th) 987)) "thumb max_h=65536")
+      (chk (and (= (amm-thumb-ex png pn 8 8 2 0 th) (e-arg)) (= (img-w th) 987)) "thumb invalid preview option")
+      (chk (and (= (amm-thumb th 48 8 8 0 th) (e-arg)) (= (img-w th) 987)) "thumb in/out overlap")
+      (chk (and (= (amm-thumb png (m256p1) 8 8 0 th) (e-arg)) (= (img-w th) 987)) "thumb 256 MiB + 1")
+      (chk (and (= (amm-thumb png (m64p1) 8 8 0 th) (e-limit)) (= (img-w th) 987)) "thumb 64 MiB + 1")
+      (chk (and (= (amm-thumb bad 4 8 8 0 th) (e-unsup)) (= (img-w th) 0) (= (img-data th) 0) (= (u32@ th 0) 48))
+           "thumb unsupported resets out")
+      (free-all (list th bad))))
+
+  ;; One auto_orient thumbnail decode (8x6 stored, 6x8 when oriented).
+  (def thumb-orient ((o6 (list int)) (th int) (ao i64)) -> i64 (!io !ffi)
+    (let ((lt (u8! (lim-new) 44 ao)))
+      (chk (and (= (amm-thumb (at o6 0) (at o6 1) 8 8 lt th) (e-ok))
+                (= (img-w th) (if (fx= ao 1) 6 8)) (= (img-h th) (if (fx= ao 1) 8 6)) (= (img-ch th) 3)
+                (= (img-ori th) 6) (= (img-applied th) ao)) (cat "thumb orient-6 auto_orient=" (str ao)))
+      (amm-image-free th)
+      (free-all (list lt)))))

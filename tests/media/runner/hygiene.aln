@@ -1,10 +1,11 @@
 ;;; Recursive media source size caps, scanner self-tests, and golden inventory.
 
 (module runner.hygiene
+  (export size-caps golden-inventory longest-def-src)
   (import golden_set :as gs)
   (import test_tree :as tt)
   (import runner.support :only (lines-of dir-files with-ext))
-  (export size-caps golden-inventory longest-def-src)
+  (import runner.hygiene_mods.scanner :only (bar-unesc-byte kw-at? longest-def-scan))
 
   ;; The size caps of design Section 10.3 on every media source file: at most 2,000 lines per file, and at most 150
   ;; lines per top-level definition of an .aln file (from its "(def" line to the next top-level form or docblock).
@@ -33,129 +34,6 @@
              (long (if (string-eq-at (car fs) (fx- (len (car fs)) 4) ".aln") (longest-def-src raw) "")))
         (cap-loop (cdr fs) (cond ((fx> (length ls) 2000) (cat (car fs) " has " (str (length ls)) " lines")) ((fx> (len long) 0) (cat (car fs) ": " long)) (t ""))))))
 
-  ;; True iff byte b is Alien whitespace or form delimiter following a keyword token.
-  (def- tok-delim? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 40) (fx= b 41) (fx= b 59) (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 44)))
-
-  ;; Advances past whitespace and ';...\n' line comments starting at index p.
-  (def- skip-ws-cmt ((src str) (p i64) (n i64) (in-c bool)) -> i64
-    (if (fx>= p n)
-      p
-      (let ((b (byte src p)))
-        (cond
-          (in-c (skip-ws-cmt src (fx+ p 1) n (not (fx= b 10))))
-          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws-cmt src (fx+ p 1) n nil))
-          ((fx= b 59) (skip-ws-cmt src (fx+ p 1) n t))
-          (t p)))))
-
-  ;; Lowercases an ASCII byte (A-Z -> a-z).
-  (def- ascii-lower-byte ((b i64)) -> i64
-    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-
-  ;; True iff src at index p matches lowercase keyword kw (of length k) under ASCII case folding.
-  (def- kw-ci-match? ((src str) (p i64) (kw str) (i i64) (k i64)) -> bool
-    (cond
-      ((fx>= i k) t)
-      ((fx= (ascii-lower-byte (byte src (fx+ p i))) (byte kw i))
-       (kw-ci-match? src p kw (fx+ i 1) k))
-      (t nil)))
-
-  ;; Unescapes one byte following '\' inside a |...| symbol, matching Alien's reader (n->LF, t->TAB, r->CR, else literal).
-  (def- bar-unesc-byte ((b i64)) -> i64
-    (cond ((fx= b 110) 10) ((fx= b 116) 9) ((fx= b 114) 13) (t b)))
-
-  ;; Matches a |...| bar-quoted symbol starting just after opening '|' against lowercase keyword kw
-  ;; (with '\' unescaping and ASCII case folding), requiring a closing unescaped '|' right after kw.
-  (def- bar-kw-match? ((src str) (p i64) (n i64) (kw str) (i i64) (k i64)) -> bool
-    (if (fx>= p n)
-      nil
-      (let ((b (byte src p)))
-        (cond
-          ((fx= b 124) (fx= i k))
-          ((fx>= i k) nil)
-          ((fx= b 92)
-           (if (fx>= (fx+ p 1) n)
-             nil
-             (and (fx= (ascii-lower-byte (bar-unesc-byte (byte src (fx+ p 1)))) (byte kw i))
-                  (bar-kw-match? src (fx+ p 2) n kw (fx+ i 1) k))))
-          (t (and (fx= (ascii-lower-byte b) (byte kw i))
-                  (bar-kw-match? src (fx+ p 1) n kw (fx+ i 1) k)))))))
-
-  ;; True iff src at index p (after '(' + ws/comments) matches lowercase keyword kw (bare or |...| bar-quoted).
-  (def- kw-at? ((src str) (p i64) (n i64) (kw str)) -> bool
-    (let ((k (len kw)))
-      (if (and (fx< p n) (fx= (byte src p) 124))
-        (bar-kw-match? src (fx+ p 1) n kw 0 k)
-        (and (fx<= (fx+ p k) n) (kw-ci-match? src p kw 0 k)
-             (or (fx= (fx+ p k) n) (tok-delim? (byte src (fx+ p k))))))))
-
-  ;; True iff src at index p (right after '(') begins a definition keyword (def, def-, defun, defun-local, defmacro).
-  (def- def-kw-at? ((src str) (p i64) (n i64)) -> bool
-    (let ((q (skip-ws-cmt src p n nil)))
-      (or (kw-at? src q n "def") (kw-at? src q n "def-") (kw-at? src q n "defun")
-          (kw-at? src q n "defun-local") (kw-at? src q n "defmacro"))))
-
-  ;; True iff '|' at index i starts a quoted symbol token (after BOF, delimiter, ',@', or end of a quoted token).
-  (def- bar-open? ((src str) (i i64) (le i64)) -> bool
-    (or (fx= i 0) (fx= i le) (tok-delim? (byte src (fx- i 1)))
-        (and (fx>= i 2) (fx= (byte src (fx- i 1)) 64) (fx= (byte src (fx- i 2)) 44))))
-
-  ;; Extracts up to 40 chars of a definition header starting at pos (stopping at newline) for error reporting.
-  (def- def-snippet ((src str) (pos i64) (n i64) (i i64)) -> str
-    (if (or (fx>= i n) (fx>= (fx- i pos) 40) (fx= (byte src i) 10))
-      (sub src pos i)
-      (def-snippet src pos n (fx+ i 1))))
-
-  ;; True iff '.' at index i starts a bare-dot token (preceded by whitespace, ')', or end of a quoted token).
-  (def- bare-dot? ((src str) (i i64) (le i64)) -> bool
-    (and (fx> i 0)
-         (or (fx= i le) (let ((p (byte src (fx- i 1))))
-                          (or (fx= p 32) (fx= p 9) (fx= p 10) (fx= p 13) (fx= p 41))))))
-
-  ;; Single-pass paren-depth scanner returning "" when every top-level/module/impl definition in src is <= 150 lines.
-  ;; delim is 0 outside quoted tokens, 34 inside "..." strings, and 124 inside |...| quoted symbols; spliced tracks dotted-tail '('.
-  (def- longest-def-scan ((src str) (i i64) (n i64) (line i64) (depth i64) (delim i64) (esc bool)
-                           (in-cmt bool) (le i64) (spliced (list bool)) (adot bool)
-                           (d-start i64) (d-depth i64) (d-name str)) -> str
-    (if (fx>= i n)
-      (if (and (fx>= d-start 0) (fx> (fx- line d-start) 149))
-        (cat d-name " spans " (str (fx+ 1 (fx- line d-start))) " lines")
-        "")
-      (let ((b (byte src i)))
-        (cond
-          (in-cmt (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth 0 nil (not (fx= b 10)) le spliced adot d-start d-depth d-name))
-          ((not (fx= delim 0))
-           (let ((closed (and (not esc) (fx= b delim))))
-             (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth
-                               (if closed 0 delim) (and (not esc) (fx= b 92)) nil (if closed (fx+ i 1) le) spliced nil d-start d-depth d-name)))
-          ((fx= b 59) (longest-def-scan src (fx+ i 1) n line depth 0 nil t le spliced adot d-start d-depth d-name))
-          ((fx= b 34) (longest-def-scan src (fx+ i 1) n line depth 34 nil nil le spliced nil d-start d-depth d-name))
-          ((and (fx= b 124) (bar-open? src i le)) (longest-def-scan src (fx+ i 1) n line depth 124 nil nil le spliced nil d-start d-depth d-name))
-          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
-           (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth 0 nil nil le spliced adot d-start d-depth d-name))
-          ((and (fx= b 46) (bare-dot? src i le))
-           (longest-def-scan src (fx+ i 1) n line depth 0 nil nil le spliced t d-start d-depth d-name))
-          ((fx= b 40)
-           (cond
-             (adot
-              (longest-def-scan src (fx+ i 1) n line depth 0 nil nil le (cons t spliced) nil d-start d-depth d-name))
-             ((and (fx< d-start 0) (fx<= depth 2) (def-kw-at? src (fx+ i 1) n))
-              (longest-def-scan src (fx+ i 1) n line (fx+ depth 1) 0 nil nil le (cons nil spliced) nil line depth (def-snippet src i n i)))
-             (t
-              (longest-def-scan src (fx+ i 1) n line (fx+ depth 1) 0 nil nil le (cons nil spliced) nil d-start d-depth d-name))))
-          ((fx= b 41)
-           (if (null spliced)
-             (longest-def-scan src (fx+ i 1) n line 0 0 nil nil le nil nil d-start d-depth d-name)
-             (let* ((nd (if (car spliced) depth (fx- depth 1)))
-                    (rs (cdr spliced)))
-               (if (and (fx>= d-start 0) (fx= nd d-depth))
-                 (let ((span (fx+ 1 (fx- line d-start))))
-                   (if (fx> span 150)
-                     (cat d-name " spans " (str span) " lines")
-                     (longest-def-scan src (fx+ i 1) n line nd 0 nil nil le rs nil -1 -1 "")))
-                 (longest-def-scan src (fx+ i 1) n line nd 0 nil nil le rs nil d-start d-depth d-name)))))
-          (t (longest-def-scan src (fx+ i 1) n line depth 0 nil nil le spliced nil d-start d-depth d-name))))))
-
   ;; "" when every top-level, module-level, or impl-level definition in src is at most 150 lines long, else which one exceeds it.
   (def longest-def-src ((src str)) -> str
     (let* ((n (len src))
@@ -174,53 +52,36 @@
            (s-bar (cat "(def big ()\n  '|)|\n" pad "\n)"))
            (s-qbar (cat "(def big ()\n  '|\"|\n" pad "\n)"))
            (s-esc (cat "(def big ()\n  \"\\\")\"\n" pad "\n)"))
-           (s-bt (cat "(def big ()\n  `|)|\n" pad "\n)"))
-           (s-cm (cat "(def big ()\n  `,|)|\n" pad "\n)"))
-           (s-ca (cat "(def big ()\n  `,@|)|\n" pad "\n)"))
-           (s-adj (cat "(def big ()\n  '|a||)|\n" pad "\n)"))
-           (s-ws (cat "(  def big ()\n" pad "\n)"))
-           (s-nl (cat "(\ndef big ()\n" pad "\n)"))
-           (s-tab (cat "(\tdef big ()\n" pad "\n)"))
-           (s-cmt (cat "(; cmt\n  def big ()\n" pad "\n)"))
-           (s-mstr (cat "(def big ()\n  \"" pad "\"\n)"))
-           (s-mbar (cat "(def big ()\n  '|" pad "|\n)"))
-           (s-ci1 (cat "(Def big ()\n" pad "\n)"))
-           (s-ci2 (cat "(DEFUN big ()\n" pad "\n)"))
-           (s-ci3 (cat "(DEFMACRO big ()\n" pad "\n)"))
-           (s-ci4 (cat "(DEF- big ()\n" pad "\n)"))
+           (s-bt (cat "(def big ()\n  `|)|\n" pad "\n)")) (s-cm (cat "(def big ()\n  `,|)|\n" pad "\n)"))
+           (s-ca (cat "(def big ()\n  `,@|)|\n" pad "\n)")) (s-adj (cat "(def big ()\n  '|a||)|\n" pad "\n)"))
+           (s-ws (cat "(  def big ()\n" pad "\n)")) (s-nl (cat "(\ndef big ()\n" pad "\n)"))
+           (s-tab (cat "(\tdef big ()\n" pad "\n)")) (s-cmt (cat "(; cmt\n  def big ()\n" pad "\n)"))
+           (s-mstr (cat "(def big ()\n  \"" pad "\"\n)")) (s-mbar (cat "(def big ()\n  '|" pad "|\n)"))
+           (s-ci1 (cat "(Def big ()\n" pad "\n)")) (s-ci2 (cat "(DEFUN big ()\n" pad "\n)"))
+           (s-ci3 (cat "(DEFMACRO big ()\n" pad "\n)")) (s-ci4 (cat "(DEF- big ()\n" pad "\n)"))
            (s-ci5 (cat "(module m\n  (Def big ()\n" pad "\n))"))
            (s-dl (cat "(Defun-Local big ()\n" pad "\n)"))
            (s-impl (cat "(module m\n  (impl (T X)\n    (def big ()\n" pad "\n)))"))
            (s-b150 (cat "(def ok150 ()" pad148 "\n)"))
            (s-b151 (cat "(def bad151 ()\n  ; comment line" pad148 "\n)"))
-           (s-semi (cat "(def;c\n big ()\n" pad "\n)"))
-           (s-lp (cat "(def(big a) ()\n" pad "\n)"))
-           (s-dtab (cat "(def\tbig ()\n" pad "\n)"))
-           (s-dlf (cat "(def\nbig ()\n" pad "\n)"))
-           (s-dcr (cat "(def\rbig ()\n" pad "\n)"))
-           (s-rpb (cat "(def big ()\n  (a)|)|\n" pad "\n)"))
+           (s-semi (cat "(def;c\n big ()\n" pad "\n)")) (s-lp (cat "(def(big a) ()\n" pad "\n)"))
+           (s-dtab (cat "(def\tbig ()\n" pad "\n)")) (s-dlf (cat "(def\nbig ()\n" pad "\n)"))
+           (s-dcr (cat "(def\rbig ()\n" pad "\n)")) (s-rpb (cat "(def big ()\n  (a)|)|\n" pad "\n)"))
            (s-atbar (cat "(x 'a@|b)\n(def big ()\n" pad "\n)\n(y '|z|)"))
-           (s-bdef (cat "(|def| big ()\n" pad "\n)"))
-           (s-bDEF (cat "(|DEF| big ()\n" pad "\n)"))
-           (s-bdefm (cat "(|def-| big ()\n" pad "\n)"))
-           (s-bdefn (cat "(|defun|big ()\n" pad "\n)"))
+           (s-bdef (cat "(|def| big ()\n" pad "\n)")) (s-bDEF (cat "(|DEF| big ()\n" pad "\n)"))
+           (s-bdefm (cat "(|def-| big ()\n" pad "\n)")) (s-bdefn (cat "(|defun|big ()\n" pad "\n)"))
            (s-bdl (cat "(|defun-local| big ()\n" pad "\n)"))
            (s-bmac (cat "(|defmac\\Ro| big ()\n" pad "\n)"))
            (s-besc (cat "(|\\d\\e\\f| big ()\n" pad "\n)"))
            (s-bimpl (cat "(module m\n  (impl (T X)\n    (|DEF| big ()\n" pad "\n)))"))
-           (s-bnok (cat "(|defu\\n| ()\n" pad "\n)"))
-           (s-brok (cat "(|defmac\\ro| ()\n" pad "\n)"))
-           (s-bxok (cat "(|defx| ()\n" pad "\n)"))
-           (s-bsok (cat "(|de| ()\n" pad "\n)"))
+           (s-bnok (cat "(|defu\\n| ()\n" pad "\n)")) (s-brok (cat "(|defmac\\ro| ()\n" pad "\n)"))
+           (s-bxok (cat "(|defx| ()\n" pad "\n)")) (s-bsok (cat "(|de| ()\n" pad "\n)"))
            (s-unm (cat ")\n(a (b (c (def inner ()\n" pad "\n))))"))
            (s-mid-ok (cat "(def ok () \"x\" a|b)\n" pad "\n"))
            (s-mid-big (cat "\"x\" a|b\n(def big ()\n" pad "\n)"))
-           (s-shq (cat "#!\"\n(def big ()\n" pad "\n)"))
-           (s-shb (cat "#!|\n(def big ()\n" pad "\n)"))
-           (s-sh150 (cat "#!\n(def ok150 ()" pad148 "\n)"))
-           (s-sh151 (cat "#!\n(def bad151 ()\n  ; c" pad148 "\n)"))
-           (s-shx1 (cat "#x (def big ()\n" pad "\n)"))
-           (s-shx2 (cat "x! (def big ()\n" pad "\n)"))
+           (s-shq (cat "#!\"\n(def big ()\n" pad "\n)")) (s-shb (cat "#!|\n(def big ()\n" pad "\n)"))
+           (s-sh150 (cat "#!\n(def ok150 ()" pad148 "\n)")) (s-sh151 (cat "#!\n(def bad151 ()\n  ; c" pad148 "\n)"))
+           (s-shx1 (cat "#x (def big ()\n" pad "\n)")) (s-shx2 (cat "x! (def big ()\n" pad "\n)"))
            (s-dimpl (cat "(module m\n  (impl (T X) . ((def big ()\n" pad "\n))))"))
            (s-dtab2 (cat "(module m\n  (impl (T X)\t. ((def big ()\n" pad "\n))))"))
            (s-dlf2 (cat "(module m\n  (impl (T X)\n. ((def big ()\n" pad "\n))))"))
@@ -317,10 +178,8 @@
            (s-buesc (cat "(|def\\un| big ()\n" pad "\n)"))
            (s-dqd (cat "(def\"a\" ()\n" pad "\n)"))
            (s-m80 (cat "(def ok () \"" (rep-body-lines 80 "") "\")"))
-           (s-xef (cat "(xef big ()\n" pad "\n)"))
-           (s-dxf (cat "(dxf big ()\n" pad "\n)"))
-           (s-bdn (cat "(|de\\nf| ()\n" pad "\n)"))
-           (s-bdt (cat "(|de\\tf| ()\n" pad "\n)"))
+           (s-xef (cat "(xef big ()\n" pad "\n)")) (s-dxf (cat "(dxf big ()\n" pad "\n)"))
+           (s-bdn (cat "(|de\\nf| ()\n" pad "\n)")) (s-bdt (cat "(|de\\tf| ()\n" pad "\n)"))
            (s-bex (cat "(|def\\x| ()\n" pad "\n)")))
       (cond
         ((or (fx= (len (longest-def-src s-ecmt)) 0) (fx= (len (longest-def-src s-ebar)) 0)

@@ -1,0 +1,37 @@
+;;; Direct C ABI encode output slots and the WebP lossless early-stop check.
+
+(module sdk_c_driver.full_profile_mods.encode
+  (export enc-slots enc-expect test-webp-lossless-early-stop)
+  (import media_simd_helpers :as simd)
+  (import sdk_c_driver.support :only (e-ok e-limit pix-rgb fmt-ll chk zalloc free-all last-err u64@ ptr@ ptr! u64! lim-with))
+
+  (extern-c amm-buffer-free "amm_buffer_free" ((b c-ptr)) -> void)
+  ;; Direct C-ABI call: quality is in 0..100, matching uint8_t on SysV x86-64 (stack slot) and AAPCS64 (w6).
+  (extern-c amm-encode "amm_encode"
+            ((px c-ptr) (n u64) (w u32) (h u32) (pf u32) (fmt u32) (q u32) (lim c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
+
+  ;; Encode and read both output slots; cap failures start with a live pointer and positive length.
+  (def enc-slots ((px int) (n i64) (w i64) (h i64) (pf i64) (fmt i64) (q i64) (lim int) (seed bool)) -> (list int) (!io !ffi)
+    (let* ((ob (ptr! (zalloc 8) 0 (if seed px 0))) (ol (u64! (zalloc 8) 0 (if seed n 0)))
+           (rc (amm-encode px n w h pf fmt q lim ob ol))
+           (r (list rc (ptr@ ob 0) (u64@ ol 0))))
+      (free-all (list ob ol))
+      r))
+
+  ;; Asserts an encode result code, and for AMM_OK a non-NULL buffer of 0 < len <= max-len (freed afterwards);
+  ;; for errors the output slots must be reset to NULL/0.
+  (def enc-expect ((r (list int)) (want i64) (max-len i64) (tag str)) -> i64 (!io !ffi)
+    (if (= want (e-ok))
+      (progn (chk (and (= (at r 0) 0) (not (= (at r 1) 0)) (> (at r 2) 0) (<= (at r 2) max-len)) tag)
+             (amm-buffer-free (at r 1)) 0)
+      (chk (and (= (at r 0) want) (= (at r 1) 0) (= (at r 2) 0)) tag)))
+
+  ;; A noisy raster exceeds the encoder's internal floor and stops before it can report a final size.
+  (def test-webp-lossless-early-stop () -> i64 (!io !ffi)
+    (let* ((n 12288) (rgb (zalloc n)) (lim (lim-with 40 64))
+           (noise (simd/make-rand-u8 n 1717)))
+      (ffi-write-bytes rgb n (bytes-from-tvec noise 0 n))
+      (enc-expect (enc-slots rgb n 64 64 (pix-rgb) (fmt-ll) 75 lim t) (e-limit) 0 "webp-ll 64 B early stop")
+      (chk (equal (last-err) "amm: encoder stopped at the output limit (max_output_bytes=64 bytes)")
+           "webp-ll early stop reports the configured cap")
+      (free-all (list rgb lim)))))
