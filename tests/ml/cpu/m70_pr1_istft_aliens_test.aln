@@ -1,8 +1,8 @@
 ;;; Run from the repository root with build/alien-run --lib-dir lib tests/ml/run_ml_tests.aln m70.
 ;;; CPU_ISTFT_F64 window energies, seams and extended range (ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln),
 ;;; called directly and compared exactly with independent definitions. A C caller repeats the table and
-;;; seam checks at guard pages and runs whole ops from ext/ml/rt_cpu_pr1_ops.h, under GCC SSP, trapping
-;;; UBSan (Clang by default) and Valgrind. m43 covers the op through the built runtime.
+;;; seam checks at guard pages and runs whole ops from ext/ml/rt_cpu_pr1_ops.h, under GCC SSP,
+;;; trapping UBSan and Valgrind. m43 covers the op through the built runtime.
 
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
@@ -371,25 +371,6 @@
     (run! (list exe) "ISTFT_DRIVER_OK")
     (print (cat "[PASS] iSTFT kernel numerical and ABI checks " (str flags))) t))
 
-;; Search vetted absolute PATH entries in order for a compiler name.
-(def- compiler-on-path ((name str) (dirs (list str))) -> (? str) (!fs-ro !exec)
-  (if (null dirs) nil
-    (let ((candidate (sh/path-join (car dirs) name)))
-      (if (sh/safe-exe-p candidate) candidate (compiler-on-path name (cdr dirs))))))
-
-;; Parse an explicit CC as argv and resolve its executable without expanding shell syntax.
-(def- explicit-compiler ((raw str) (dirs (list str))) -> (list str) (!io !fs-ro !exec !try)
-  (match (ch/split-shell-words raw)
-    ((ch/WordsErr msg) (error (cat "iSTFT test: invalid CC: " msg)))
-    ((ch/WordsOk words)
-     (if (or (null words) (equal (car words) ""))
-       (error "iSTFT test: empty CC")
-       (let* ((name (car words))
-              (exe (if (s/contains name "/") (ch/resolve-exe-path name) (compiler-on-path name dirs))))
-         (if (null exe)
-           (error (cat "iSTFT test: CC executable not found: " (car words)))
-           (cons exe (cdr words))))))))
-
 ;; Build and run the C caller with a resolved compiler.
 (def- c-caller! ((tmp str) (cc (list str)) (flags (list str)) (valgrind bool)) -> bool (!io !fs-ro !exec)
   (let ((exe (sh/path-join tmp (if valgrind "m70c_ssp" "m70c_ubsan")))
@@ -410,15 +391,9 @@
 
 ;; Exercise the same private W7C object batch used for runtime host compiles.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((dirs (s/split-str (sh/getenv-or "PATH" "") ":"))
-         (override (sh/getenv "CC"))
-         (explicit (if (stringp override) (explicit-compiler override dirs) nil))
-         (gcc (compiler-on-path "gcc" dirs))
-         (clang (if (null explicit) (compiler-on-path "clang" dirs) nil))
-         (ubsan-cc (or explicit (if (null clang) nil (list clang))))
-         (cc (or explicit
-                 (list (or (compiler-on-path "cc" dirs) gcc clang
-                           (error "iSTFT test: cc, gcc or clang required")))))
+  (let* ((gcc (sh/which "gcc"))
+         (cc (or (ch/cc-command) (error "iSTFT test: cc, gcc or clang required")))
+         (ub-cc (ch/ubsan-cc-command))
          (tmp (sh/mktemp-dir "m70_istft_"))
          (r (xa-try (lambda ()
                       (run! (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
@@ -443,8 +418,6 @@
                       (if (null gcc)
                         (print "[SKIP] C caller: gcc not found")
                         (c-caller! tmp (list gcc) '("-O2" "-fstack-protector-all") t))
-                      (if (null ubsan-cc)
-                        (print "[SKIP] C caller UBSan: clang not found")
-                        (c-caller! tmp ubsan-cc '("-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") nil))))))
+                      (c-caller! tmp ub-cc (cons "-O1" (ch/ubsan-trap-flags)) nil)))))
     (sh/rm-rf tmp)
     (if (eq (at r 0) 'ok) (progn (print "M70_PR1_ISTFT_ALIENS_OK") 0) (error (str (at r 1))))))

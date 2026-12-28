@@ -8,8 +8,9 @@
 ;;; portable -O2 U AVX-512_BF16 14/14 compiled-ELF call-liveness probes, optional runtime artifact
 ;;; .symtab/.dynsym/sidecar audit, 14/14 live-call audit (0 dead, 0 (void) discards), 14/14 direct
 ;;; Pure-Alien C-ABI driver, 4-rounding-mode + x87-vs-MXCSR Direct-A IEEE-754 parity under GCC
-;;; SSP+fortify, Clang trapping-UBSan, Valgrind Memcheck (0 errors, 0 leaks), and #error checks.
+;;; SSP+fortify, trapping UBSan, Valgrind Memcheck (0 errors, 0 leaks), and #error checks.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import ml_ffi_test_helpers :only (find-tool))
@@ -208,10 +209,10 @@
 
 ;; Standalone compiled-ELF call-liveness probes (zero reliance on prebuilt alien-ml-rt):
 ;; verifies portable -O2 (3/3) and AVX-512_BF16 (14/14) probes in tmp emit real ELF U call references.
-(def- audit-elf-union-liveness! ((tmp str) (all-syms (list str))) -> bool (!io !fs !fs-ro !exec)
-  (let ((cc (or (sh/which "gcc") (sh/which "clang") (sh/which "cc")))
+(def- audit-elf-union-liveness! ((tmp str) (all-syms (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
         (nm (sh/which "nm")))
-    (if (not (and (stringp cc) (stringp nm)))
+    (if (not (and (pairp cc) (stringp nm)))
       (progn (print "[SKIP] Standalone ELF call-liveness probes: cc/nm not found") t)
       (let* ((pc (sh/path-join tmp "w9a_live_probe.c"))
              (po-port (sh/path-join tmp "w9a_port_live_probe.o"))
@@ -237,15 +238,15 @@
                           "}")
                     "\n")))
         (write-file pc src)
-        (let* ((cp (sh/exec-cmd (list (str cc) "-std=c11" "-O2" "-mno-avx512f"
+        (let* ((cp (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-mno-avx512f"
                                       "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"
-                                      "-Iext/ml" "-c" pc "-o" po-port) ""))
+                                      "-Iext/ml" "-c" pc "-o" po-port)) ""))
                (_cp (chk! (cat "portable -O2 liveness probe compile failed: " (at cp 2)) (fx= (at cp 0) 0)))
                (np (sh/exec-cmd (list (str nm) "-u" po-port) ""))
                (_np (chk! (cat "nm -u on portable probe failed: " (at np 2)) (fx= (at np 0) 0)))
-               (ca (sh/exec-cmd (list (str cc) "-std=c11" "-O2" "-mavx512f" "-mavx512bw" "-mavx512bf16"
+               (ca (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-mavx512f" "-mavx512bw" "-mavx512bf16"
                                       "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"
-                                      "-Iext/ml" "-c" pc "-o" po-avx) ""))
+                                      "-Iext/ml" "-c" pc "-o" po-avx)) ""))
                (_ca (chk! (cat "AVX-512_BF16 liveness probe compile failed: " (at ca 2)) (fx= (at ca 0) 0)))
                (na (sh/exec-cmd (list (str nm) "-u" po-avx) ""))
                (_na (chk! (cat "nm -u on AVX-512 probe failed: " (at na 2)) (fx= (at na 0) 0))))
@@ -407,17 +408,17 @@
     "\n"))
 
 ;; Runs 16/16 direct Pure-Alien C-ABI driver linked with native-format W9A leaf object.
-(def- run-direct-cabi! ((tmp str) (o1 str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-direct-cabi! ((tmp str) (o1 str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((al (find-tool "alien"))
-         (cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
+         (cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
          (drv (sh/path-join tmp "w9a_cabi_drv.aln"))
          (drv-o (sh/path-join tmp "w9a_cabi_drv.o"))
          (bin (sh/path-join tmp "w9a_cabi_drv")))
-    (chk! "C linker required for W9A C-ABI driver" (stringp cc))
+    (chk! "C linker required for W9A C-ABI driver" (pairp cc))
     (write-file drv (cat (cabi-decls) "\n" (cabi-tests-src) "\n"))
     (let ((cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv "--out-obj" drv-o) "")))
       (chk! (cat "compile W9A C-ABI driver failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
-    (let ((lr (sh/exec-cmd (list (str cc) "-O2" drv-o o1 "-lm" "-o" bin) "")))
+    (let ((lr (sh/exec-cmd (append cc (list "-O2" drv-o o1 "-lm" "-o" bin)) "")))
       (chk! (cat "link W9A C-ABI driver failed: " (at lr 2)) (fx= (at lr 0) 0)))
     (let ((rr (sh/exec-cmd (list bin) "")))
       (chk! (cat "run W9A C-ABI driver failed: " (at rr 1) (at rr 2))
@@ -635,15 +636,15 @@
     "\n"))
 
 ;; Verifies fail-closed #error guard on ext/ml/rt_cpu_bf16.h and public client compatibility of ext/ml/rt_ffi_api.h.
-(def- run-fail-closed-checks! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-fail-closed-checks! ((tmp str) (cc (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((n1-c (sh/path-join tmp "w9a_neg_bf16.c"))
          (n1-o (sh/path-join tmp "w9a_neg_bf16.o"))
          (p3-c (sh/path-join tmp "w9a_pub_ffi.c"))
          (p3-o (sh/path-join tmp "w9a_pub_ffi.o")))
     (write-file n1-c "#include <stdint.h>\n#include <stdbool.h>\n#include \"ext/ml/rt_cpu_bf16.h\"\n")
     (write-file p3-c "#include \"ext/ml/rt_ffi_api.h\"\nint w9a_pub_ok(void) { return (int)RT_FFI_ABI_VERSION; }\n")
-    (let ((r1 (sh/exec-cmd (list cc "-std=c11" "-I." "-Iext/ml" "-c" n1-c "-o" n1-o) ""))
-          (r3 (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "-c" p3-c "-o" p3-o) "")))
+    (let ((r1 (sh/exec-cmd (append cc (list "-std=c11" "-I." "-Iext/ml" "-c" n1-c "-o" n1-o)) ""))
+          (r3 (sh/exec-cmd (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "-c" p3-c "-o" p3-o)) "")))
       (chk! "rt_cpu_bf16.h must fail closed (#error) without -DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"
             (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "ALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES")))
       (chk! (cat "public external client #include rt_ffi_api.h must compile cleanly: " (at r3 2))
@@ -652,7 +653,7 @@
       t)))
 
 ;; Compiles a thin TU exporting w9a_prod_fenv_rm() directly wrapping ext/ml/rt_cpu_bf16.h's production rt_bf16_fenv_rm().
-(def- build-prod-fenv-rm-obj! ((tmp str) (cc str) (tag str)) -> str (!fs !fs-ro !exec)
+(def- build-prod-fenv-rm-obj! ((tmp str) (cc (list str)) (tag str)) -> str (!fs !fs-ro !exec)
   (let* ((pc (sh/path-join tmp (cat "w9a_prod_rm_" tag ".c")))
          (po (sh/path-join tmp (cat "w9a_prod_rm_" tag ".o")))
          (src (string-join
@@ -662,23 +663,23 @@
                       "int64_t w9a_prod_fenv_rm(void) { return rt_bf16_fenv_rm(); }")
                 "\n")))
     (write-file pc src)
-    (let ((cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-mavx512f" "-mavx512bw" "-mavx512bf16"
+    (let ((cr (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-mavx512f" "-mavx512bw" "-mavx512bf16"
                                  "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
                                  "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"
-                                 "-Iext/ml" "-c" pc "-o" po) "")))
+                                 "-Iext/ml" "-c" pc "-o" po)) "")))
       (chk! (cat "prod rt_bf16_fenv_rm TU compile failed (" tag "): " (at cr 2)) (fx= (at cr 0) 0))
       po)))
 
-;; Compiles and runs C11 parity/adversarial harness under GCC SSP+fortify, Clang trapping-UBSan, Valgrind, and #error checks.
-(def- run-sanitizers-and-neg! ((tmp str) (o1 str) (is-x64 bool)) -> bool (!io !fs !fs-ro !exec)
-  (let ((csrc (sh/path-join tmp "w9a_parity.c"))
+;; Compiles and runs C11 parity/adversarial harness under GCC SSP+fortify, trapping UBSan, Valgrind, and #error checks.
+(def- run-sanitizers-and-neg! ((tmp str) (o1 str) (is-x64 bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((csrc (sh/path-join tmp "w9a_parity.c"))
         (gcc (sh/which "gcc"))
-        (clang (sh/which "clang"))
+        (ub-cc (ch/ubsan-cc-command))
         (vg (sh/which "valgrind")))
     (write-file csrc (cat (c11-parity-part1) "\n" (c11-parity-part2) "\n"))
     (if (stringp gcc)
       (let* ((bin (sh/path-join tmp "w9a_gcc_ssp"))
-             (po (if is-x64 (build-prod-fenv-rm-obj! tmp (str gcc) "gcc") ""))
+             (po (if is-x64 (build-prod-fenv-rm-obj! tmp (list gcc) "gcc") ""))
              (base-args (list (str gcc) "-std=c11" "-O2" "-g" "-ffp-contract=off" "-frounding-math" "-Wall" "-Wextra" "-Werror"
                               "-D_FORTIFY_SOURCE=2" "-fstack-protector-all" csrc o1))
              (args (append base-args (if is-x64 (list po "-lm" "-o" bin) (list "-lm" "-o" bin))))
@@ -696,22 +697,21 @@
             (print "[OK] Valgrind Memcheck W9A parity harness passed (0 errors, 0 leaks)"))
           (print "[SKIP] Valgrind Memcheck W9A parity harness: valgrind not found")))
       (print "[SKIP] GCC SSP+fortify W9A parity harness: gcc not found"))
-    (if (stringp clang)
-      (let* ((bin (sh/path-join tmp "w9a_clang_ubsan"))
-             (po (if is-x64 (build-prod-fenv-rm-obj! tmp (str clang) "clang") ""))
-             (base-args (list (str clang) "-std=c11" "-O2" "-ffp-contract=off" "-frounding-math" "-Wall" "-Wextra" "-Werror"
-                              "-fsanitize=undefined" "-fsanitize-trap=undefined" csrc o1))
+    (if (pairp ub-cc)
+      (let* ((bin (sh/path-join tmp "w9a_ubsan"))
+             (po (if is-x64 (build-prod-fenv-rm-obj! tmp ub-cc "ubsan") ""))
+             (base-args (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-ffp-contract=off" "-frounding-math" "-Wall" "-Wextra" "-Werror" csrc o1)))
              (args (append base-args (if is-x64 (list po "-lm" "-o" bin) (list "-lm" "-o" bin))))
              (cr (sh/exec-cmd args ""))
-             (_c (chk! (cat "Clang trapping-UBSan compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+             (_c (chk! (cat "Trapping UBSan compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
              (rr (sh/exec-cmd (list bin) "")))
-        (chk! (cat "Clang trapping-UBSan run failed: " (at rr 1) (at rr 2))
+        (chk! (cat "Trapping UBSan run failed: " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9A_C11_PARITY_OK")))
-        (print "[OK] Clang trapping-UBSan W9A parity + prod rt_bf16_fenv_rm x87-vs-MXCSR harness passed"))
-      (print "[SKIP] Clang trapping-UBSan W9A parity harness: clang not found"))
-    (let ((cc (or gcc clang (sh/which "cc"))))
-      (chk! "C compiler required for fail-closed #error checks" (stringp cc))
-      (run-fail-closed-checks! tmp (str cc)))
+        (print "[OK] Trapping UBSan W9A parity + prod rt_bf16_fenv_rm x87-vs-MXCSR harness passed"))
+      (print "[SKIP] Trapping UBSan W9A parity harness: host C compiler not found"))
+    (let ((cc (ch/compiler-command "CC" (list "gcc" "clang" "cc"))))
+      (chk! "C compiler required for fail-closed #error checks" (pairp cc))
+      (run-fail-closed-checks! tmp cc))
     t))
 
 ;; Entrypoint for Wave 9A freestanding Typed Alien-S CPU BF16 + FFI leaf certification suite.

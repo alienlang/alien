@@ -7,9 +7,10 @@
 ;;; 7-source freshness + .o SHA-256 sidecar + 13/13 .symtab binding + 0/13 leaked .dynsym on BOTH
 ;;; alien-ml-rt and libalien_ml_rt.{so,dylib} (explicit [SKIP] when unbuilt), fail-closed #error on ALL 4
 ;;; headers, 13/13 direct Pure-Alien C-ABI driver, GCC -fstack-protector-all -D_FORTIFY_SOURCE=2,
-;;; Clang trapping-UBSan, and Valgrind Memcheck (0 errors, 0 leaks).
+;;; trapping UBSan, and Valgrind Memcheck (0 errors, 0 leaks).
 
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import str :as s)
 (import ml_ffi_test_helpers :only (find-tool))
 (import ml_ffi_effect_helpers :only (path-mtime))
@@ -345,17 +346,17 @@
     "\n"))
 
 ;; Compiles and runs the 13/13 direct Pure-Alien C-ABI driver linked with native W9C leaf object.
-(def- run-direct-cabi! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-direct-cabi! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((al (find-tool "alien"))
-         (cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
+         (cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
          (drv (sh/path-join tmp "w9c_cabi_drv.aln"))
          (drv-o (sh/path-join tmp "w9c_cabi_drv.o"))
          (bin (sh/path-join tmp "w9c_cabi_drv")))
-    (chk! "C linker required for W9C C-ABI driver" (stringp cc))
+    (chk! "C linker required for W9C C-ABI driver" (pairp cc))
     (write-file drv (cat (cabi-driver-src) "\n"))
     (let ((cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv "--out-obj" drv-o) "")))
       (chk! (cat "compile W9C C-ABI driver failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
-    (let ((lr (sh/exec-cmd (list (str cc) "-O2" drv-o obj "-lm" "-o" bin) "")))
+    (let ((lr (sh/exec-cmd (append cc (list "-O2" drv-o obj "-lm" "-o" bin)) "")))
       (chk! (cat "link W9C C-ABI driver failed: " (at lr 2)) (fx= (at lr 0) 0)))
     (let ((rr (sh/exec-cmd (list bin) "")))
       (chk! (cat "run W9C C-ABI driver failed: " (at rr 1) (at rr 2))
@@ -616,24 +617,24 @@
     "\n"))
 
 ;; Verifies all 4 target headers fail closed with #error when -DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES is omitted.
-(def- check-fail-closed-headers! ((tmp str) (cc str) (hdrs (list str))) -> bool (!io !fs !exec)
+(def- check-fail-closed-headers! ((tmp str) (cc (list str)) (hdrs (list str))) -> bool (!io !fs !exec)
   (if (null hdrs) t
     (let* ((h (car hdrs))
            (tag (s/replace-all (s/replace-all h "/" "_") "." "_"))
            (src (sh/path-join tmp (cat "neg_" tag ".c")))
            (obj (sh/path-join tmp (cat "neg_" tag ".o")))
            (_w (write-file src (cat "#include \"rt_common.h\"\n#include \"" h "\"\nint dummy(void) { return 0; }\n")))
-           (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_W2H_LEAVES" "-Iext/ml" "-c" src "-o" obj) "")))
+           (r (sh/exec-cmd (append cc (list "-std=c11" "-DALIEN_ML_HAVE_W2H_LEAVES" "-Iext/ml" "-c" src "-o" obj)) "")))
       (chk! (cat h " must fail closed (#error) without -DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES")
             (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES")))
       (print (cat "[OK] Fail-closed #error verified on ext/ml/" h))
       (check-fail-closed-headers! tmp cc (cdr hdrs)))))
 
-;; Runs GCC SSP+Fortify, Clang trapping-UBSan, Valgrind Memcheck, and 4-header fail-closed #error checks.
-(def- run-sanitizers-and-neg! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((csrc (sh/path-join tmp "w9c_parity.c"))
+;; Runs GCC SSP+Fortify, trapping UBSan, Valgrind Memcheck, and 4-header fail-closed #error checks.
+(def- run-sanitizers-and-neg! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((csrc (sh/path-join tmp "w9c_parity.c"))
         (gcc (sh/which "gcc"))
-        (clang (sh/which "clang"))
+        (ub-cc (ch/ubsan-cc-command))
         (vg (sh/which "valgrind")))
     (write-file csrc (cat (c11-harness-part1) "\n" (c11-harness-part2) "\n" (c11-harness-part3) "\n"))
     (if (stringp gcc)
@@ -653,20 +654,19 @@
             (print "[OK] Valgrind Memcheck W9C adversarial harness passed (0 errors, 0 leaks)"))
           (print "[SKIP] Valgrind Memcheck W9C harness: valgrind not found")))
       (print "[SKIP] GCC SSP+Fortify W9C harness: gcc not found"))
-    (if (stringp clang)
-      (let* ((bin (sh/path-join tmp "w9c_clang_ubsan"))
-             (cr (sh/exec-cmd (list (str clang) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                    "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                    csrc obj "-lm" "-o" bin) ""))
-             (_c (chk! (cat "Clang trapping-UBSan compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+    (if (pairp ub-cc)
+      (let* ((bin (sh/path-join tmp "w9c_ubsan"))
+             (cr (sh/exec-cmd (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                    csrc obj "-lm" "-o" bin)) ""))
+             (_c (chk! (cat "Trapping UBSan compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
              (rr (sh/exec-cmd (list bin) "")))
-        (chk! (cat "Clang trapping-UBSan run failed: " (at rr 1) (at rr 2))
+        (chk! (cat "Trapping UBSan run failed: " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9C_C11_PARITY_OK")))
-        (print "[OK] Clang trapping-UBSan W9C adversarial harness passed"))
-      (print "[SKIP] Clang trapping-UBSan W9C harness: clang not found"))
-    (let ((cc (or gcc clang (sh/which "cc"))))
-      (chk! "C compiler required for fail-closed #error checks" (stringp cc))
-      (check-fail-closed-headers! tmp (str cc)
+        (print "[OK] Trapping UBSan W9C adversarial harness passed"))
+      (print "[SKIP] Trapping UBSan W9C harness: host C compiler not found"))
+    (let ((cc (ch/compiler-command "CC" (list "gcc" "clang" "cc"))))
+      (chk! "C compiler required for fail-closed #error checks" (pairp cc))
+      (check-fail-closed-headers! tmp cc
         (list "rt_cuda_hstu_fast.h" "rt_cuda_tbe_fast.h" "rt_cuda_recsys.h" "rt_cuda_topk_fast.h")))
     t))
 

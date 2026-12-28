@@ -17,9 +17,10 @@
 ;;;           boundary & negative-length probes + 6,000-iter hostile non-NULL fuzz + deferred-completion
 ;;;           mock-CUDA regressions (32 MiB capacity, 64 MiB+4B D2H sync, mixed pinned copy, pinned
 ;;;           UPLOAD_INTO batch 801->DMA 1 fallback, 33-digit zero-padded MoE EP prefix reject,
-;;;           6-verb XFORM handle-before-parse precedence) under Clang trapping UBSan + Valgrind
+;;;           6-verb XFORM handle-before-parse precedence) under trapping UBSan + Valgrind
 ;;;   Gate 4: Live standalone --backend cpu daemon verification (Safetensors + Bulk-IO + Async-Ckpt)
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime :as rt)
@@ -453,21 +454,21 @@
     t))
 
 ;; Gate 1 helper: compiles one header without -DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES and asserts #error.
-(def- gate1-loop! ((cc str) (tmp str) (defs (list str)) (rem (list str)) (i i64)) -> bool (!io !fs !fs-ro !exec)
+(def- gate1-loop! ((cc (list str)) (tmp str) (defs (list str)) (rem (list str)) (i i64)) -> bool (!io !fs !fs-ro !exec)
   (if (null rem)
     t
     (let* ((h (car rem))
            (c (sh/path-join tmp (cat "g1_neg_" (str i) ".c")))
            (o (sh/path-join tmp (cat "g1_neg_" (str i) ".o")))
            (_w (write-file c (cat "#include \"" h "\"\nint x(void){return 0;}\n")))
-           (r (sh/exec-cmd (append (list cc "-std=c11" "-I." "-Iext/ml")
+           (r (sh/exec-cmd (append (append cc (list "-std=c11" "-I." "-Iext/ml"))
                                    (append defs (list "-c" c "-o" o))) "")))
       (check! (cat h " must fail closed without -DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES: " (at r 2))
               (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES")))
       (gate1-loop! cc tmp defs (cdr rem) (fx+ i 1)))))
 
 ;; Gate 1: all 5 target headers must fail closed with #error when -DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES is omitted.
-(def- run-gate1-fail-closed! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-gate1-fail-closed! ((cc (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let ((hdrs (list "ext/ml/rt_safetensors.h" "ext/ml/rt_bulk_io.h" "ext/ml/rt_cuda_async_ckpt.h"
                     "ext/ml/rt_cuda_xform_ops.h" "ext/ml/rt_cuda_moe.h"))
         (defs (list "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
@@ -552,18 +553,18 @@
 
 ;; Compiles alien_ml_rt.c + alien_ml_rt_lib.c at BOTH -O2 and -O2 -march=native, verifying the 34+27 live
 ;; callers SEPARATELY for every (TU, flag) combination and asserting all 4 `nm -u` exit codes == 0.
-(def- verify-live-callers! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !actors !try)
-  (let* ((l-cc (let ((cl (sh/which "clang"))) (if (stringp cl) (str cl) cc)))
+(def- verify-live-callers! ((tmp str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((l-cc (ch/compiler-command "CC" (list "clang" "gcc" "cc")))
          (rt-o (sh/path-join tmp "rt_live_o2.o"))
          (lib-o (sh/path-join tmp "rt_lib_live_o2.o"))
          (rt-n (sh/path-join tmp "rt_live_nat.o"))
          (lib-n (sh/path-join tmp "rt_lib_live_nat.o"))
          (cdefs (append (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
                         (append (rb/cpu-leaf-defs) (list "-Iext/ml/build" "-Iext/ml"))))
-         (jobs (list (vec "rt_o2" (append (cons l-cc cdefs) (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-o)) nil nil 300)
-                     (vec "lib_o2" (append (cons l-cc cdefs) (list "-fPIC" "-c" "ext/ml/alien_ml_rt_lib.c" "-o" lib-o)) nil nil 300)
-                     (vec "rt_nat" (append (cons l-cc (cons "-march=native" cdefs)) (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-n)) nil nil 300)
-                     (vec "lib_nat" (append (cons l-cc (cons "-march=native" cdefs)) (list "-fPIC" "-c" "ext/ml/alien_ml_rt_lib.c" "-o" lib-n)) nil nil 300)))
+         (jobs (list (vec "rt_o2" (append (append l-cc cdefs) (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-o)) nil nil 300)
+                     (vec "lib_o2" (append (append l-cc cdefs) (list "-fPIC" "-c" "ext/ml/alien_ml_rt_lib.c" "-o" lib-o)) nil nil 300)
+                     (vec "rt_nat" (append (append l-cc (cons "-march=native" cdefs)) (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-n)) nil nil 300)
+                     (vec "lib_nat" (append (append l-cc (cons "-march=native" cdefs)) (list "-fPIC" "-c" "ext/ml/alien_ml_rt_lib.c" "-o" lib-n)) nil nil 300)))
          (jrs (sh/run-parallel 2 jobs)))
     (check! (cat "live-caller compile failed: " (str (at (nth 0 jrs) 3)) (str (at (nth 1 jrs) 3))
                  (str (at (nth 2 jrs) 3)) (str (at (nth 3 jrs) 3)))
@@ -582,7 +583,7 @@
       t)))
 
 ;; Gate 2: dual-target binary and mutant audits, live callers (-O2 and -march=native) and zero .so leaks.
-(def- run-gate2-binary-and-liveness! ((cc str) (ar str) (tmp str)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
+(def- run-gate2-binary-and-liveness! ((cc (list str)) (ar str) (tmp str)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
   (let* ((dx64 (sh/path-join tmp "w8e_x64")) (da64 (sh/path-join tmp "w8e_a64"))
          (dwarm (sh/path-join tmp "w8e_warm")) (dnoc (sh/path-join tmp "w8e_noc"))
          (_m (progn (sh/mkdir-p dx64) (sh/mkdir-p da64) (sh/mkdir-p dwarm) (sh/mkdir-p dnoc)))
@@ -630,11 +631,11 @@
            (_ra (check! "ar priv-a failed" (fx= (at ra 0) 0)))
            (rso (sh/exec-cmd
                   (if dar
-                    (list cc "-std=c11" "-O1" "-fPIC" "-shared" "-fvisibility=hidden" stub-c
-                          (cat "-Wl,-force_load," priv-a) "-Wl,-unexported_symbol,_w8e_*" "-o" priv-so)
-                    (list cc "-std=c11" "-O1" "-fPIC" "-shared" "-fvisibility=hidden" stub-c
+                    (append cc (list "-std=c11" "-O1" "-fPIC" "-shared" "-fvisibility=hidden" stub-c
+                          (cat "-Wl,-force_load," priv-a) "-Wl,-unexported_symbol,_w8e_*" "-o" priv-so))
+                    (append cc (list "-std=c11" "-O1" "-fPIC" "-shared" "-fvisibility=hidden" stub-c
                           "-Wl,--whole-archive" priv-a "-Wl,--no-whole-archive"
-                          "-Wl,--exclude-libs,libw8e_priv.a" "-o" priv-so))
+                          "-Wl,--exclude-libs,libw8e_priv.a" "-o" priv-so)))
                   ""))
            (_rso (check! (cat "fresh .so link failed: " (at rso 2)) (fx= (at rso 0) 0)))
            (nm-cmd (if dar (list "nm" "-gU" priv-so) (list "nm" "-D" "--defined-only" priv-so)))
@@ -647,7 +648,7 @@
             (check! (cat "prod .so leaked w8e_ symbol:\n" (at pnm 1))
                     (and (fx= (at pnm 0) 0) (not (s/contains (at pnm 1) "w8e_")))))
           t))
-      (verify-live-callers! cc tmp)
+      (verify-live-callers! tmp)
       (print "[PASS] Gate 2: Pure-Alien ELF64+Mach-O64 (19+6+12=37 HIDDEN/N_PEXT, 0 UND, 0 relocs, 27/27 mutants rejected w/ exact diag, 34 W8E + 27 STIO per-TU live callers at -O2 & -march=native, 0 .so leaks, <=1500/<=150 balanced LOC)")
       host-objs)))
 
@@ -1218,10 +1219,9 @@
       (check! (cat "W3A bundle build failed: " (at r 2)) (and (fx= (at r 0) 0) (sh/file-p obj)))
       (cons obj siblings))))
 
-;; Gate 3: Clang -O2 trapping UBSan + Valgrind Memcheck (0 errors, 0 leaks) over all 37 exports + mock-CUDA regressions.
-(def- run-gate3-ubsan-valgrind! ((ar str) (cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
-  (let* ((clang (sh/which "clang"))
-         (vg (sh/which "valgrind"))
+;; Gate 3: -O2 trapping UBSan + Valgrind Memcheck (0 errors, 0 leaks) over all 37 exports + mock-CUDA regressions.
+(def- run-gate3-ubsan-valgrind! ((ar str) (cc (list str)) (ub-cc (list str)) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((vg (sh/which "valgrind"))
          (csrc (sh/path-join tmp "w8e_gate3.c"))
          (ub-exe (sh/path-join tmp "w8e_gate3_ubsan"))
          (vg-exe (sh/path-join tmp "w8e_gate3_vg"))
@@ -1229,39 +1229,37 @@
          (m-exe (sh/path-join tmp "w8e_gate3_mock_cuda"))
          (_w (write-file csrc (cat (gate3-c-part1) "\n" (gate3-c-part2) "\n" (gate3-c-part3) "\n" (gate3-c-part4) "\n")))
          (_wm (write-file msrc (cat (gate3-mock-cuda-c) "\n" (gate3-mock-cuda-main-c) "\n"))))
-    (check! "clang required for Gate 3 trapping UBSan" (stringp clang))
-    (let ((rc1 (sh/exec-cmd (append (list (str clang) "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
-                                          "-fsanitize=undefined" "-fsanitize-trap=undefined" csrc)
+    (let ((rc1 (sh/exec-cmd (append (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" csrc))
                                     (append objs (list "-o" ub-exe))) "")))
-      (check! (cat "Clang UBSan build failed: " (at rc1 2)) (fx= (at rc1 0) 0)))
+      (check! (cat "Trapping UBSan build failed: " (at rc1 2)) (fx= (at rc1 0) 0)))
     (let ((rr1 (sh/exec-cmd (list ub-exe) "")))
-      (check! (cat "Clang UBSan run failed: " (at rr1 1) (at rr1 2))
+      (check! (cat "Trapping UBSan run failed: " (at rr1 1) (at rr1 2))
               (and (fx= (at rr1 0) 0) (s/contains (at rr1 1) "W8E_GATE3_OK"))))
     ;; Build and run deferred-completion mock-CUDA regression against production leaf objects.
     (let* ((lsr (sh/exec-cmd (list "ls" "ext/ml/build") ""))
            (_lsok (check! "ls ext/ml/build failed" (fx= (at lsr 0) 0)))
            (w8e-filtered (collect-build-objs (s/split-lines (at lsr 1)) nil))
            (link-objs (append (ensure-w3a! ar tmp w8e-filtered) objs))
-           (mdefs (append (list "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                "-fsanitize=undefined" "-fsanitize-trap=undefined")
+           (mdefs (append (list "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math")
+                          (ch/ubsan-trap-flags)
                           (append (rb/cpu-leaf-defs) (list "-Iext/ml/build" "-Iext/ml"))))
            (rcm (sh/exec-cmd (rb/with-cpu-leaves
-                               (append (cons (str clang) mdefs)
+                               (append (append ub-cc mdefs)
                                        (append (list msrc) (append link-objs (list "-o" m-exe "-pthread" "-ldl" "-lm"))))) "")))
       (check! (cat "Mock-CUDA regression build failed: " (at rcm 2)) (fx= (at rcm 0) 0))
       (let ((rrm (sh/exec-cmd (list m-exe) "")))
         (check! (cat "Mock-CUDA regression failed: " (at rrm 1) (at rrm 2))
                 (and (fx= (at rrm 0) 0) (s/contains (at rrm 1) "W8E_MOCK_CUDA_OK")))))
     (if (stringp vg)
-      (let* ((rc2 (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" csrc)
+      (let* ((rc2 (sh/exec-cmd (append (append cc (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" csrc))
                                        (append objs (list "-o" vg-exe))) ""))
              (_c2 (check! (cat "Valgrind harness build failed: " (at rc2 2)) (fx= (at rc2 0) 0)))
              (rr2 (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
                                      "--errors-for-leak-kinds=definite,possible" vg-exe) "")))
         (check! (cat "Valgrind failed: " (at rr2 2))
                 (and (fx= (at rr2 0) 0) (s/contains (at rr2 1) "W8E_GATE3_OK")))
-        (print "[PASS] Gate 3: 37/37 C-ABI parity + valid-selector & negative-len probes + 6,000-iter fuzz + mock-CUDA (32M/64M+4B/mixed/batch801->1/33-digit MoE EP/6-verb XFORM) passed Clang trap-UBSan + Valgrind"))
-      (print "[PASS] Gate 3: 37/37 C-ABI parity + valid-selector boundary probes + 6,000-iter hostile fuzz + deferred mock-CUDA passed Clang trap-UBSan"))
+        (print "[PASS] Gate 3: 37/37 C-ABI parity + valid-selector & negative-len probes + 6,000-iter fuzz + mock-CUDA (32M/64M+4B/mixed/batch801->1/33-digit MoE EP/6-verb XFORM) passed trapping UBSan + Valgrind"))
+      (print "[PASS] Gate 3: 37/37 C-ABI parity + valid-selector boundary probes + 6,000-iter hostile fuzz + deferred mock-CUDA passed trapping UBSan"))
     t))
 
 ;; Resolves live CPU daemon binary via ALIEN_ML_RT_BIN or verified rt/rt-build-daemon cache.
@@ -1331,15 +1329,16 @@
     t))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
-  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
-         (_c (check! "C compiler required" (stringp cc)))
+  (let* ((cc (ch/cc-command))
+         (ub-cc (ch/ubsan-cc-command))
+         (_c (check! "C compiler required" (pairp cc)))
          (ar (find-bin "build/alien-run" "alien-run"))
          (tmp (sh/mktemp-dir "m18_w8e_fs_"))
          (_t (check! "mktemp-dir failed" (stringp tmp)))
          (tr (xa-try (lambda () -> i64
-                       (run-gate1-fail-closed! (str cc) tmp)
-                       (let ((objs (run-gate2-binary-and-liveness! (str cc) ar tmp)))
-                         (run-gate3-ubsan-valgrind! (str ar) (str cc) tmp objs)
+                       (run-gate1-fail-closed! cc tmp)
+                       (let ((objs (run-gate2-binary-and-liveness! cc ar tmp)))
+                         (run-gate3-ubsan-valgrind! (str ar) cc ub-cc tmp objs)
                          (run-gate4-live-cpu-daemon! tmp)
                          (print "M18_W8E_IO_CKPT_FS_OK")
                          0)))))

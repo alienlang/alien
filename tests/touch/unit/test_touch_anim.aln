@@ -2,6 +2,7 @@
 ;;; tests/touch/unit/test_touch_anim.aln -- Pure-Alien lib/touch/runtime_mods/anim.aln unit tests,
 ;;; C11 UBSan test_anim_engine.aln execution, and freestanding zero-libc audit.
 
+(import ml.cabi_harness :as ch)
 (import touch.anim :as a)
 (import sh :as sh)
 (import str :as s)
@@ -255,11 +256,15 @@
       (check-near xi-ext -25.0 1e-9 "interp-piecewise wide inputs extend")
       (check-near nan1 0.0 0.0 "interp-piecewise count=1 rejects NaN input"))))
 
-;; Discover Clang's freestanding builtin-header directory.
-(def- clang-resource-include ((cc str)) -> str (!io !exec)
-  (let* ((r (sh/exec-cmd (list cc "-print-resource-dir") ""))
+;; Discover the host compiler's freestanding builtin-header directory.
+(def- compiler-resource-include ((cc (list str))) -> str !exec
+  (let* ((r (sh/exec-cmd (append cc (list "-print-resource-dir")) ""))
          (raw (s/trim (at r 1))))
-    (if (= (at r 0) 0) (cat raw "/include") "/usr/include")))
+    (if (and (= (at r 0) 0) (not (equal raw "")))
+      (cat raw "/include")
+      (let* ((g (sh/exec-cmd (append cc (list "-print-file-name=include")) ""))
+             (inc (s/trim (at g 1))))
+        (if (and (= (at g 0) 0) (not (equal inc "")) (not (equal inc "include"))) inc "/usr/include")))))
 
 ;; Resolve host --target triple for native Alien --out-obj compiles.
 (def- anim-host-target () -> str !exec
@@ -274,24 +279,24 @@
 ;; Compile and run Pure-Alien tests/touch/c11/test_anim_engine.aln under UBSan + verify freestanding zero-libc symbols.
 ;; The 120 Hz benchmark isn't built here: run_touch_bench.aln --self-check builds its Alien driver and runs it.
 (def- run-c11-checks () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((clang-opt (sh/sys-which "clang")))
-    (if (null clang-opt)
+  (let* ((host-cc (ch/ubsan-cc-command)))
+    (if (null host-cc)
       (progn
-        (print "[SKIP] C11 am_anim UBSan and freestanding checks: clang not found")
+        (print "[SKIP] C11 am_anim UBSan and freestanding checks: host C compiler not found")
         0)
       (sh/with-temp-dir "touch-anim"
         (lambda ((dir str)) -> i64
-          (let* ((cc clang-opt)
-                 (res-inc (clang-resource-include cc))
+          (let* ((cc host-cc)
+                 (res-inc (compiler-resource-include cc))
                  (fs-obj (cat dir "/am_anim_fs.o"))
                  (leaf-o (cat dir "/am_anim_leaf_s.o"))
                  (fs-all (cat dir "/am_anim_fs_all.o"))
                  (test-o (cat dir "/test_anim_engine.o"))
                  (test-bin (cat dir "/test_anim_engine"))
                  (r-fs (sh/exec-cmd
-                         (list cc "-ffreestanding" "-nostdinc" "-isystem" res-inc
+                         (append cc (list "-ffreestanding" "-nostdinc" "-isystem" res-inc
                                "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                               "-Iext/touch/core" "-c" "ext/touch/core/am_anim.c" "-o" fs-obj)
+                               "-Iext/touch/core" "-c" "ext/touch/core/am_anim.c" "-o" fs-obj))
                          ""))
                  (_ (check (= (at r-fs 0) 0)
                            (cat "freestanding compile failed: " (at r-fs 2))))
@@ -301,7 +306,7 @@
                            ""))
                  (_ (check (= (at r-leaf 0) 0) (cat "am_anim_leaf_s compile failed: " (at r-leaf 2))))
                  ;; Relocatable-link am_anim.c with its Typed Alien-S leaf: the pair must have 0 undefined symbols.
-                 (r-rl (sh/exec-cmd (list cc "-r" "-nostdlib" fs-obj leaf-o "-o" fs-all) ""))
+                 (r-rl (sh/exec-cmd (append cc (list "-r" "-nostdlib" fs-obj leaf-o "-o" fs-all)) ""))
                  (_ (check (= (at r-rl 0) 0) (cat "am_anim + leaf relocatable link failed: " (at r-rl 2))))
                  (nm-opt (sh/sys-which "nm"))
                  (_ (if (null nm-opt)
@@ -316,11 +321,10 @@
                  (_ (check (= (at r-aln 0) 0)
                            (cat "Pure-Alien test_anim_engine.aln compile failed: " (at r-aln 2))))
                  (r-cc (sh/exec-cmd
-                         (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                               "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                         (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM"
                                "-Iext/touch/core" "ext/touch/core/am_anim.c" leaf-o
-                               "tests/touch/touch_test_abi.c" test-o "-lm" "-o" test-bin)
+                               "tests/touch/touch_test_abi.c" test-o "-lm" "-o" test-bin))
                          ""))
                  (_ (check (= (at r-cc 0) 0)
                            (cat "C11 UBSan test compile failed: " (at r-cc 2))))

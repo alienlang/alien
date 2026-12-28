@@ -8,9 +8,10 @@
 ;;; (ELF64 HIDDEN + Mach-O64 LC_SYMTAB N_PEXT), --batch-w2 w9b & w1b, runtime artifact freshness +
 ;;; .o.sha256 sidecar + 24/24 .symtab + 0/24 .dynsym (@... stripped), fail-closed #error for BOTH
 ;;; headers, 24/24 direct Pure-Alien C-ABI driver, GCC -fstack-protector-all
-;;; + fortify, Clang trapping-UBSan, and Valgrind Memcheck (0 errors, 0 leaks).
+;;; + fortify, trapping UBSan, and Valgrind Memcheck (0 errors, 0 leaks).
 
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import str :as s)
 (import ml_ffi_test_helpers :only (find-tool))
 (import ml_ffi_effect_helpers :only (path-mtime))
@@ -338,17 +339,17 @@
     "    (if ok (progn (print \"W9B_DIRECT_CABI_OK\") 0) 1)))\n"))
 
 ;; Compiles and executes the direct Pure-Alien C-ABI driver against host rt_cuda_kv_leaves.o.
-(def- run-direct-cabi! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-direct-cabi! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((al (find-tool "alien"))
-         (cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
+         (cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
          (src (sh/path-join tmp "w9b_cabi.aln"))
          (drv-o (sh/path-join tmp "w9b_cabi.o"))
          (exe (sh/path-join tmp "w9b_cabi")))
-    (chk! "C linker required for W9B C-ABI driver" (stringp cc))
+    (chk! "C linker required for W9B C-ABI driver" (pairp cc))
     (write-file src (cabi-driver-src))
     (let ((cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" src "--out-obj" drv-o) "")))
       (chk! (cat "direct C-ABI compile failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
-    (let ((lr (sh/exec-cmd (list (str cc) "-O2" drv-o obj "-o" exe) "")))
+    (let ((lr (sh/exec-cmd (append cc (list "-O2" drv-o obj "-o" exe)) "")))
       (chk! (cat "direct C-ABI link failed: " (at lr 2)) (fx= (at lr 0) 0)))
     (let ((rr (sh/exec-cmd (list exe) "")))
       (chk! (cat "direct C-ABI run failed: " (at rr 1) (at rr 2))
@@ -578,11 +579,11 @@
       "int main(void) { test_kvq(); test_kvx(); puts(\"W9B_C11_PARITY_OK\"); return 0; }")
     "\n"))
 
-;; Runs GCC -fstack-protector-all, Valgrind Memcheck, Clang trapping-UBSan, and #error checks.
-(def- run-sanitizers-and-neg! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((csrc (sh/path-join tmp "w9b_parity.c"))
+;; Runs GCC -fstack-protector-all, Valgrind Memcheck, trapping UBSan, and #error checks.
+(def- run-sanitizers-and-neg! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((csrc (sh/path-join tmp "w9b_parity.c"))
         (gcc (sh/which "gcc"))
-        (clang (sh/which "clang"))
+        (ub-cc (ch/ubsan-cc-command))
         (vg (sh/which "valgrind")))
     (write-file csrc (cat (c11-harness-part1) "\n" (c11-harness-part2) "\n"))
     (if (stringp gcc)
@@ -602,24 +603,23 @@
             (print "[OK] Valgrind Memcheck W9B 24-leaf harness passed (0 errors, 0 leaks)"))
           (print "[SKIP] Valgrind Memcheck W9B harness: valgrind not found")))
       (print "[SKIP] GCC -fstack-protector-all W9B harness: gcc not found"))
-    (if (stringp clang)
-      (let* ((bin (sh/path-join tmp "w9b_clang_ubsan"))
-             (cr (sh/exec-cmd (list (str clang) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                    "-fsanitize=undefined" "-fsanitize-trap=undefined" csrc obj "-o" bin) ""))
-             (_c (chk! (cat "Clang trapping-UBSan compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+    (if (pairp ub-cc)
+      (let* ((bin (sh/path-join tmp "w9b_ubsan"))
+             (cr (sh/exec-cmd (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" csrc obj "-o" bin)) ""))
+             (_c (chk! (cat "Trapping UBSan compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
              (rr (sh/exec-cmd (list bin) "")))
-        (chk! (cat "Clang trapping-UBSan run failed: " (at rr 1) (at rr 2))
+        (chk! (cat "Trapping UBSan run failed: " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9B_C11_PARITY_OK")))
-        (print "[OK] Clang trapping-UBSan W9B 24-leaf harness passed"))
-      (print "[SKIP] Clang trapping-UBSan W9B harness: clang not found"))
-    (let ((cc (or gcc clang (sh/which "cc"))))
-      (chk! "C compiler required for fail-closed #error checks" (stringp cc))
+        (print "[OK] Trapping UBSan W9B 24-leaf harness passed"))
+      (print "[SKIP] Trapping UBSan W9B harness: host C compiler not found"))
+    (let ((cc (ch/compiler-command "CC" (list "gcc" "clang" "cc"))))
+      (chk! "C compiler required for fail-closed #error checks" (pairp cc))
       (let* ((q-c (sh/path-join tmp "w9b_neg_q.c")) (q-o (sh/path-join tmp "w9b_neg_q.o"))
              (x-c (sh/path-join tmp "w9b_neg_x.c")) (x-o (sh/path-join tmp "w9b_neg_x.o"))
              (_w1 (write-file q-c "#include \"ext/ml/rt_cuda_kv_quant.h\"\n"))
              (_w2 (write-file x-c "#include \"ext/ml/rt_cuda_kv_xfer.h\"\n"))
-             (rq (sh/exec-cmd (list (str cc) "-std=c11" "-I." "-Iext/ml" "-c" q-c "-o" q-o) ""))
-             (rx (sh/exec-cmd (list (str cc) "-std=c11" "-I." "-Iext/ml" "-c" x-c "-o" x-o) "")))
+             (rq (sh/exec-cmd (append cc (list "-std=c11" "-I." "-Iext/ml" "-c" q-c "-o" q-o)) ""))
+             (rx (sh/exec-cmd (append cc (list "-std=c11" "-I." "-Iext/ml" "-c" x-c "-o" x-o)) "")))
         (chk! "rt_cuda_kv_quant.h must fail closed (#error) without -DALIEN_ML_HAVE_CUDA_KV_LEAVES"
               (and (not (fx= (at rq 0) 0)) (s/contains (at rq 2) "ALIEN_ML_HAVE_CUDA_KV_LEAVES")))
         (chk! "rt_cuda_kv_xfer.h must fail closed (#error) without -DALIEN_ML_HAVE_CUDA_KV_LEAVES"

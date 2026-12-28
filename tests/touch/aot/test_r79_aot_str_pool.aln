@@ -8,6 +8,7 @@
 ;;; exactly boots on both (tests/touch/c11/test_r79_aot_str_pool_c.aln). Run from the repository root:
 ;;; build/alien-run --no-cache tests/touch/aot/test_r79_aot_str_pool.aln SCRATCH_DIR
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
@@ -100,8 +101,8 @@
       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
       (t "x86-64-linux"))))
 
-;; Build the Pure-Alien probe with clang under trapping UBSan and in release mode, then run both.
-(def- run-probe ((clang str) (dir str)) -> i64 (!io !exec)
+;; Build the Pure-Alien probe with the host C compiler under trapping UBSan and in release mode, then run both.
+(def- run-probe ((cc (list str)) (dir str)) -> i64 (!io !exec)
   (let* ((obj (cat dir "/r79_str_pool.o"))
          (core-o (cat dir "/am_core_leaf_s.o"))
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
@@ -148,15 +149,14 @@
          (rel (cat dir "/r79-str-pool-rel"))
          (f1 (if (= (+ f0 fd fc) 0)
                (run "R79 AOT literal pool UBSan-trap compile"
-                 (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-fsanitize=undefined"
-                               "-fsanitize-trap=undefined" "-DAM_TEST_VTABLES=V(pool601) V(bytes10) V(big10)" "-Iext/touch/core")
+                 (append (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-DAM_TEST_VTABLES=V(pool601) V(bytes10) V(big10)" "-Iext/touch/core"))
                          (append srcs (list delta-o "-o" ubsan))))
                1))
          (f2 (if (= f1 0) (run "R79 AOT literal pool UBSan-trap run" (list ubsan dir)) 1))
          (f3 (if (= (+ f0 fc) 0)
                (run "R79 AOT literal pool release compile"
-                 (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DALIEN_TOUCH_RELEASE"
-                               "-DAM_TEST_VTABLES=V(pool601) V(bytes10) V(big10)" "-Iext/touch/core")
+                 (append (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DALIEN_TOUCH_RELEASE"
+                               "-DAM_TEST_VTABLES=V(pool601) V(bytes10) V(big10)" "-Iext/touch/core"))
                          (append srcs (list "-o" rel))))
                1))
          (f4 (if (= f3 0) (run "R79 AOT literal pool release run" (list rel dir)) 1)))
@@ -164,7 +164,7 @@
 
 ;; Emit the fixtures' AMBC and AOT C11 (601 literals; ten 991 B and ten 4,000 B literals), then build and run the
 ;; VM == AOT probe.
-(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw)
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw !try)
   (let* ((args (cdr (sys-argv)))
          (emit-only (and (not (null args)) (equal (car args) "--emit-only")))
          (rest (if emit-only (cdr args) args))
@@ -173,9 +173,9 @@
          (f (+ (emit-fixture dir "pool601" (fixture-src 600))
                (+ (emit-fixture dir "bytes10" (bytes-fixture-src 10 991))
                   (emit-fixture dir "big10" (bytes-fixture-src 10 4000)))))
-         (clang (sh/which "clang")))
+         (cc (ch/ubsan-cc-command)))
     (cond
       ((> f 0) 1)
       (emit-only (progn (print "[PASS] R79 str-pool fixtures written") 0))
-      ((null clang) (progn (print "[SKIP] R79 AOT literal pool probe: clang not found") 0))
-      (t (run-probe clang dir)))))
+      ((null cc) (progn (print "[SKIP] R79 AOT literal pool probe: host C compiler not found") 0))
+      (t (run-probe cc dir)))))

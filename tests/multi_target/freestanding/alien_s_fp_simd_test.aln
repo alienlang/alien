@@ -6,9 +6,10 @@
 ;;;   2. Portable `v128` SIMD (`f32x4` + `u8x16` saturating add/sub/bitwise/min/max) on x86-64 SSE2 & AArch64 NEON.
 ;;;   3. Freestanding (`x86-64-none`, `aarch64-none`, `aarch64-apple-none`) + hosted `--alien-s`
 ;;;      (`aarch64-apple-{darwin,ios,ios-sim}`, `aarch64-linux-android`) with `--verify-ir`.
-;;;   4. Live execution via `clang` on x86-64 + live `qemu-aarch64` execution + Mach-O64 structural/opcode audit.
+;;;   4. Host C compiler for x86-64 execution, Clang/ld.lld/QEMU for AArch64 execution, and Mach-O64 audits.
 ;;;   5. C11 & C++20 `-Wall -Wextra -Werror` header verification + fail-closed compiler & IRV negative tests.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import runner_fixtures :only (safe-home-exe))
@@ -265,7 +266,7 @@
          " (= (r1 " vty ") (" op " a b)) (ret r1))))\n")))
 
 ;; Write and compile one freestanding AArch64 C harness with `exit_group` + `_start` into `co`.
-(def- compile-a64-harness ((cc str) (hdr str) (body str) (stmt str) (cf str) (co str) (lbl str) (extra (list str))) -> str (!io !fs !exec)
+(def- compile-a64-harness ((cc (list str)) (hdr str) (body str) (stmt str) (cf str) (co str) (lbl str) (extra (list str))) -> str (!io !fs !exec)
   (write-file cf
     (cat "#include \"" hdr "\"\n" body
          (lines!
@@ -276,7 +277,7 @@
            "  for (;;) {}"
            "}"
            "void _start(void) {" (cat "  " stmt) "}")))
-  (fp-ok lbl (append (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2")
+  (fp-ok lbl (append (append cc (list "--target=aarch64-linux-gnu" "-std=c11" "-O2"))
                      (append extra (list "-ffreestanding" "-nostdlib" "-Wall" "-Wextra" "-Werror" "-c" cf "-o" co))))
   co)
 
@@ -604,11 +605,13 @@
       (x64-trap-c-dispatch (cdr specs)
         (cons (cat "  if (argv[1][0] == '" (nth 1 sp) "') return " (nth 3 sp) ";\n") acc)))))
 
-;; Run x86-64 live execution + trap tests via `clang` and C++20 header syntax check via `clang++`.
-(def- run-x64-live ((d str) (obj str) (hdr str)) -> bool (!io !fs !exec)
-  (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")) (specs (fp-trap-specs)))
-    (if (not (stringp cc))
-      (progn (print "[SKIP] x86-64 live C11 exec: clang not found") t)
+;; Run x86-64 live execution and trap tests, and check the generated header with a C++20 compiler.
+(def- run-x64-live ((d str) (obj str) (hdr str)) -> bool (!io !fs !exec !fs-ro !try)
+  (let* ((cc (ch/compiler-command "CC" (list "clang" "gcc" "cc")))
+         (cxx (ch/compiler-command "CXX" (list "clang++" "g++" "c++")))
+         (specs (fp-trap-specs)))
+    (if (not (pairp cc))
+      (progn (print "[SKIP] x86-64 live C11 exec: no C compiler found") t)
       (with-files! d
         ((drv "drv_x64.c"
            (cat "#include \"" hdr "\"\n" (c-test-body)
@@ -623,8 +626,8 @@
             "const float *sf_base, int64_t sf_len, float *df_base, int64_t df_len, const float *pf)"
             "const double *sd_base, int64_t sd_len, double *pd)"
             "element count (float/double elements, NOT bytes)"))
-        (fp-ok "C11 clang -std=c11 -Wall -Wextra -Werror link x86-64-none FP/SIMD .o"
-          (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" drv obj "-o" exe))
+        (fp-ok "C11 -std=c11 -Wall -Wextra -Werror link x86-64-none FP/SIMD .o"
+          (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" drv obj "-o" exe)))
         (fp-ok "x86-64 live execution: all f32/f64/NaN/bitcast/8-arg/slice/ptr/f32x4/u8x16-sat checks pass" (list exe))
         (for-each! (sp specs)
           (let ((rc (at (run-ulimit-exec (list exe (nth 1 sp))) 0)))
@@ -636,24 +639,24 @@
             (and (fx= n15 15) (not (fp-trap-sig-p n15 4))
                  (fx= n1 1) (not (fp-trap-sig-p n1 4))
                  (fx= n132 132) (not (fp-trap-sig-p n132 4)))))
-        (if (stringp cxx)
+        (if (pairp cxx)
           (progn
             (write-file cxxf (cat "#include \"" hdr "\"\nint check_cxx(void) { return 0; }\n"))
-            (fp-ok "C++20 clang++ -std=c++20 -Wall -Wextra -Werror header syntax check"
-              (list cxx "-std=c++20" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" cxxf)) t)
-          (progn (print "[SKIP] C++20 header syntax check: clang++ not found") t))))))
+            (fp-ok "C++20 -std=c++20 -Wall -Wextra -Werror header syntax check"
+              (append cxx (list "-std=c++20" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" cxxf))) t)
+          (progn (print "[SKIP] C++20 header syntax check: no C++ compiler found") t))))))
 
 ;; Build one freestanding AArch64 ELF test binary via `clang` + `ld.lld`.
-(def- build-a64-case ((cc str) (lld str) (d str) (obj str) (hdr str) (with-body bool) (stmt str) (name str)) -> str (!io !fs !exec)
+(def- build-a64-case ((cc (list str)) (lld str) (d str) (obj str) (hdr str) (with-body bool) (stmt str) (name str)) -> str (!io !fs !exec)
   (with-files! d ((cf (cat name ".c")) (co (cat name ".o")) (ex (cat name ".elf")))
     (compile-a64-harness cc hdr (if with-body (c-test-body) "") stmt cf co (cat "AArch64 clang compile " name) nil)
     (fp-ok (cat "AArch64 ld.lld static link " name) (list lld "-static" "-e" "_start" co obj "-o" ex))
     ex))
 
 ;; Run AArch64 live execution + trap tests via freestanding `clang --target=aarch64-linux-gnu` + `ld.lld` + `qemu-aarch64`.
-(def- run-a64-live ((d str) (obj str) (hdr str)) -> bool (!io !fs !exec)
-  (let ((cc (sh/which "clang")) (lld (fp-find-lld)) (qemu (find-qemu-usr-local)))
-    (if (not (and (stringp cc) (stringp lld) (stringp qemu)))
+(def- run-a64-live ((d str) (obj str) (hdr str)) -> bool (!io !fs !exec !fs-ro !try)
+  (let ((cc (ch/compiler-command "" (list "clang"))) (lld (fp-find-lld)) (qemu (find-qemu-usr-local)))
+    (if (not (and (pairp cc) (stringp lld) (stringp qemu)))
       (progn (print "[SKIP] AArch64 live qemu-aarch64 exec: clang, ld.lld, or qemu-aarch64 not found") t)
       (let* ((ex-ok (build-a64-case cc lld d obj hdr t "exit_group(run_all());" "a64_ok"))
              (c-decl "uint8_t buf15[15] = {0}; uint8_t buf16[16] = {0}; float f3[3] = {1.0f, 2.0f, 3.0f}; float of = 0.0f; (void)buf15; (void)buf16; (void)f3; (void)of; ")
@@ -1241,7 +1244,7 @@
     "}"))
 
 ;; Verify Wave #24 (`7..16` ABI words) + Wave #27 (`--allow-fp-simd`) cross-target compilation, live exec, and fail-closed gates.
-(def- run-w24-w27-integration ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+(def- run-w24-w27-integration ((alien str) (irv str) (d str)) -> bool (!io !fs !exec !fs-ro !try)
   (with-files! d
     ((src "w24_w27.aln" (w24-w27-mod-src))
      (x64-o1 "w24_x64_o1.o") (x64-o2 "w24_x64_o2.o") (x64-h "w24_x64.h") (x64-m "w24_x64.mir")
@@ -1268,17 +1271,17 @@
       (all-contains! (read-file a64-m)
         "(xa-air-a64-mir-dump-v2 \"a64-alien-s\"" "(\"isr_wide9\" 0 " " isr\n"
         "(sig (params i64 i64 i64 i64 i64 i64 f32 f32 f32 f32 f64 f64 f64 f64) (rets f64) legacy)"))
-    (let ((cc (sh/which "clang")) (lld (fp-find-lld)) (qemu (find-qemu-usr-local)))
-      (if (stringp cc)
+    (let ((cc (ch/compiler-command "CC" (list "clang" "gcc" "cc"))) (clang (sh/which "clang")) (lld (fp-find-lld)) (qemu (find-qemu-usr-local)))
+      (if (pairp cc)
         (with-files! d
           ((xc "w24_x64_run.c" (cat "#include \"" x64-h "\"\n" (w24-w27-c-body) "int main(void) { return run_w24_w27(); }\n"))
            (xe "w24_x64_run"))
-          (fp-ok "W24+W27: C11 link x86-64-none combined module" (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" xc x64-o2 "-o" xe))
+          (fp-ok "W24+W27: C11 link x86-64-none combined module" (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" xc x64-o2 "-o" xe)))
           (fp-ok "W24+W27: x86-64 live execution (6g+8f, 7g+4f, 10g+8f->f32, 16g+8f+v128, call-leaf chain, ISR 9w)" (list xe)))
-        (print "[SKIP] W24+W27 x86-64 live exec: clang not found"))
-      (if (and (stringp cc) (stringp lld) (stringp qemu))
+        (print "[SKIP] W24+W27 x86-64 live exec: host C compiler not found"))
+      (if (and (stringp clang) (stringp lld) (stringp qemu))
         (with-files! d ((ac "w24_a64_run.c") (ao "w24_a64_run.o") (ae "w24_a64_run.elf"))
-          (compile-a64-harness cc a64-h (w24-w27-c-body) "exit_group(run_w24_w27());" ac ao "W24+W27: AArch64 clang compile harness" nil)
+          (compile-a64-harness (list clang) a64-h (w24-w27-c-body) "exit_group(run_w24_w27());" ac ao "W24+W27: AArch64 clang compile harness" nil)
           (fp-ok "W24+W27: AArch64 ld.lld static link harness" (list lld "-static" "-e" "_start" ao a64-o2 "-o" ae))
           (fp-ok "W24+W27: AArch64 live qemu-aarch64 execution (6g+8f, 7g+4f, 10g+8f->f32, 16g+8f+v128, call-leaf chain, ISR 9w)" (list qemu ae)))
         (print "[SKIP] W24+W27 AArch64 live exec: clang, ld.lld, or qemu-aarch64 not found")))
@@ -1834,7 +1837,7 @@
     (and (fx>= idx 0) (s/contains (substring sl idx (len sl)) op-pat))))
 
 ;; Run the full P1 Hardening Wave compile + --verify-ir + live C-linked execution suite across x86-64, AArch64, Darwin.
-(def- run-p1-call-leaf-hardening ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+(def- run-p1-call-leaf-hardening ((alien str) (irv str) (d str)) -> bool (!io !fs !exec !fs-ro !try)
   (with-files! d
     ((src "p1_call_leaf.aln" (cat (p1-call-leaf-mod-src) (p1-call-leaf-lbuf-src)))
      (x64-o1 "p1_x64_o1.o") (x64-o2 "p1_x64_o2.o") (x64-os "p1_x64_os.o") (x64-none "p1_x64_none.o")
@@ -1857,18 +1860,18 @@
       ("P1: aarch64-linux --alien-s --hidden -Os --allow-fp-simd --verify-ir" "aarch64-linux" a64-os "--alien-s" "--hidden" "-Os" "--allow-fp-simd")
       ("P1: aarch64-linux-android --alien-s --hidden -O2 --allow-fp-simd --verify-ir" "aarch64-linux-android" a64-and "--android-api" "28" "--alien-s" "--hidden" "-O2" "--allow-fp-simd")
       ("P1: aarch64-apple-darwin --alien-s --hidden -O2 --allow-fp-simd --verify-ir" "aarch64-apple-darwin" a64-mac "--minos" "14.2" "--alien-s" "--hidden" "-O2" "--allow-fp-simd"))
-    (let ((cc (sh/which "clang")) (lld (fp-find-lld)) (qemu (find-qemu-usr-local)))
-      (if (stringp cc)
+    (let ((cc (ch/compiler-command "CC" (list "clang" "gcc" "cc"))) (clang (sh/which "clang")) (lld (fp-find-lld)) (qemu (find-qemu-usr-local)))
+      (if (pairp cc)
         (with-files! d
           ((xc "p1_x64_run.c" (cat "#include \"" x64-h "\"\n" (p1-call-leaf-c-body) "int main(void) { return run_p1_hardening(); }\n")))
           (for-each! (c (list (list "-O1" x64-o1 (cat d "/p1_x64_o1")) (list "-O2" x64-o2 (cat d "/p1_x64_o2")) (list "-Os" x64-os (cat d "/p1_x64_os"))))
             (fp-ok (cat "P1: x86-64 live exec (" (nth 0 c) ")")
-              (list cc "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" xc (nth 1 c) "-o" (nth 2 c)))
+              (append cc (list "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" xc (nth 1 c) "-o" (nth 2 c))))
             (fp-ok (cat "P1: x86-64 run (" (nth 0 c) ")") (list (nth 2 c)))))
-        (print "[SKIP] P1 x86-64 live exec: clang not found"))
-      (if (and (stringp cc) (stringp lld) (stringp qemu))
+        (print "[SKIP] P1 x86-64 live exec: host C compiler not found"))
+      (if (and (stringp clang) (stringp lld) (stringp qemu))
         (with-files! d ((ac "p1_a64_run.c") (ao "p1_a64_run.o"))
-          (compile-a64-harness cc a64-h (p1-call-leaf-c-body) "exit_group(run_p1_hardening());" ac ao "P1: AArch64 clang compile harness" (list "-ffp-contract=off"))
+          (compile-a64-harness (list clang) a64-h (p1-call-leaf-c-body) "exit_group(run_p1_hardening());" ac ao "P1: AArch64 clang compile harness" (list "-ffp-contract=off"))
           (for-each! (c (list
                           (list "P1: AArch64 ld.lld link (-O1)" "P1: AArch64 qemu-aarch64 run (-O1)" a64-o1 (cat d "/p1_a64_o1.elf"))
                           (list "P1: AArch64 ld.lld link (-O2)" "P1: AArch64 qemu-aarch64 run (-O2)" a64-o2 (cat d "/p1_a64_o2.elf"))

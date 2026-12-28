@@ -15,6 +15,7 @@
 ;;;      Mach-O64 structural verification (magic, ARM64, _sym exports, 0 UND, 0 x18/x28, LSE/LLSC, mvn w).
 ;;;   5. Negative compile-time tests + negative AIR-L verifier tests (i8/i16/val l.xbor/l.xband, missing/bad ord).
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import runner_fixtures :only (safe-home-glob))
@@ -576,7 +577,7 @@
 
 ;; Phase 1: x86-64-none (-O2 and -Os) compile, --verify-ir, and live C11 + pthread + trap tests.
 ;; Returns `.text` byte size of the compiled object for -Os vs -O2 size comparison.
-(def- run-x64-suite ((alien str) (clang (? str)) (src str) (wd str) (opt str) (tag str)) -> i64 (!io !fs !exec)
+(def- run-x64-suite ((alien str) (cc (list str)) (src str) (wd str) (opt str) (tag str)) -> i64 (!io !fs !exec)
   (let* ((obj (cat wd "/u32a_x64_" tag ".o"))
          (hdr (cat wd "/u32a.h"))
          (cpath (cat wd "/u32a_x64.c"))
@@ -584,12 +585,12 @@
     (u32a-ok (cat "x86-64-none " opt " --verify-ir compile")
       (list alien "--target" "x86-64-none" opt "--verify-ir"
             "--file" src "--out-obj" obj "--emit-header" hdr))
-    (if (null clang)
-      (print (cat "[SKIP] x86-64-none " opt " live C11/pthread suite: clang not found"))
+    (if (null cc)
+      (print (cat "[SKIP] x86-64-none " opt " live C11/pthread suite: host C compiler not found"))
       (progn
         (write-file cpath (cat (u32a-x64-c-part1) (u32a-x64-c-part2)))
         (u32a-ok (cat "x86-64-none " opt " link C11 pthread harness")
-          (list clang "-O2" "-pthread" "-I" wd cpath obj "-o" exe))
+          (append cc (list "-O2" "-pthread" "-I" wd cpath obj "-o" exe)))
         (u32a-ok (cat "x86-64-none " opt " live pthread + high-bit + range/align trap suite")
           (list exe))))
     (len (elf64-text-bytes (read-file obj)))))
@@ -812,19 +813,20 @@
   t)
 
 ;; Entrypoint: execute all Typed Alien-S u32 atomics verification suites inside a private temp dir.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let ((alien (env-file-or "ALIEN_BIN" "build/alien"))
+(def xa-cli-main () -> i64 (!io !fs !exec !try !fs-ro)
+  (let* ((alien (env-file-or "ALIEN_BIN" "build/alien"))
         (irv (env-file-or "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
         (comp (env-file-or "ALIEN_COMPILER" "build/alien-compiler"))
         (clang (find-env-path-or-fallback "CLANG" "clang" "/usr/bin/clang"))
+        (cc (ch/compiler-command "CC" (if clang (list clang "gcc" "cc") (list "gcc" "cc"))))
         (lld (u32a-find-lld))
         (qemu (find-qemu-usr-local)))
     (sh/with-temp-dir "alien-s-u32-atomics"
       (lambda (wd)
         (let ((src (cat wd "/u32a_mod.aln")))
           (write-file src (u32a-aln-source))
-          (let ((sz-o2 (run-x64-suite alien clang src wd "-O2" "o2"))
-                (sz-os (run-x64-suite alien clang src wd "-Os" "os")))
+          (let ((sz-o2 (run-x64-suite alien cc src wd "-O2" "o2"))
+                (sz-os (run-x64-suite alien cc src wd "-Os" "os")))
             (check-x64-opt-size alien src wd sz-o2 sz-os))
           (run-a64-variant alien clang lld qemu src wd "-O2" "--a64-lse" t "o2_lse")
           (run-a64-variant alien clang lld qemu src wd "-Os" "--a64-lse" t "os_lse")

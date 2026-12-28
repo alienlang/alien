@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w3b_cublaslt_fs_test.aln -- Wave 3B freestanding Typed Alien-S C-ABI,
-;;; zero-UND, shared-library leak, Option C fail-closed #error, and Clang trapping UBSan
+;;; zero-UND, shared-library leak, Option C fail-closed #error, and trapping UBSan
 ;;; parity suite for:
 ;;;   - ext/ml/kernels/rt_cublas_leaves.aln      (ext/ml/rt_cublas.h)
 ;;;   - ext/ml/kernels/rt_cublaslt_leaves.aln    (ext/ml/rt_cublaslt.h)
@@ -8,6 +8,7 @@
 ;;;   - ext/ml/kernels/rt_cublaslt_fp4_leaves.aln (ext/ml/rt_cublaslt_fp4.h)
 
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_pure_helpers :only (syms->map))
@@ -104,7 +105,7 @@
 
 ;; Builds a fresh private shared library in tmp force-loading ALL W3B archive members with .hide flags and audits BOTH
 ;; it (self-contained on clean trees, proving all 4 member objects link and export 0) and ext/ml/build/libalien_ml_rt.
-(def- audit-so-no-leaks! ((tmp str) (cc str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+(def- audit-so-no-leaks! ((tmp str) (cc (list str)) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((uname-r (sh/exec-cmd (list "uname" "-s") ""))
          (darwin (and (fx= (at uname-r 0) 0) (s/contains (at uname-r 1) "Darwin")))
          (nm (sh/which "nm"))
@@ -125,7 +126,7 @@
          (_ws (write-file stub-c
                           "extern long cb_as_stream_ws_find(const void*,long,long,long); extern long lt_as_m_bucket(long); extern long fp8_as_qgemm_valid(long,long,long); extern long fp4_as_median3_u32(long,long,long);\n__attribute__((visibility(\"default\"))) long w3b_probe(void){return (long)(cb_as_stream_ws_find(0,0,0,0)==0)+(long)(lt_as_m_bucket(4)>=0)+(long)(fp8_as_qgemm_valid(16,16,16)>=0)+(long)(fp4_as_median3_u32(1,2,3)==2);}\n"))
          (force-a (if darwin (list (cat "-Wl,-force_load," liba)) (list "-Wl,--whole-archive" liba "-Wl,--no-whole-archive")))
-         (lr (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-fPIC" "-shared" "-fvisibility=hidden" stub-c)
+         (lr (sh/exec-cmd (append (append cc (list "-std=c11" "-O1" "-fPIC" "-shared" "-fvisibility=hidden" stub-c))
                                   (append force-a (append hide (list "-o" priv-so)))) ""))
          (_lr (check! (fx= (at lr 0) 0) (cat "build private w3b audit shared lib: " (at lr 2))))
          (_p (audit-one-so! (str nm) darwin priv-so leaf-syms t))
@@ -137,7 +138,7 @@
 
 ;; Verifies unconditional fail-closed #error without -DALIEN_ML_HAVE_W3B_LEAVES (zero silent stubs),
 ;; while non-PTX CPU/Metal build with W3B+W8A leaves compiles cleanly under -Wall -Wextra -Werror.
-(def- check-option-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+(def- check-option-c-guards! ((cc (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((w3-other (list "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
                          "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                          "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
@@ -150,15 +151,15 @@
                          "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                          "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
                          "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
-         (r-err (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX")
+         (r-err (sh/exec-cmd (append (append cc (list "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX"))
                                      (append w3-other (list "-Iext/ml/build" "-fsyntax-only" "ext/ml/alien_ml_rt.c"))) ""))
          (out-e (cat (at r-err 1) (at r-err 2)))
-         (r-err2 (sh/exec-cmd (append (list cc "-std=c11" "-O0")
+         (r-err2 (sh/exec-cmd (append (append cc (list "-std=c11" "-O0"))
                                       (append w3-other (list "-fsyntax-only" "ext/ml/alien_ml_rt.c"))) ""))
          (out-e2 (cat (at r-err2 1) (at r-err2 2)))
          (nonptx-o (sh/path-join tmp "nonptx_rt.o"))
-         (r-ok (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                          "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W3B_LEAVES")
+         (r-ok (sh/exec-cmd (append (append cc (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                          "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W3B_LEAVES"))
                                     (append w3-other (list "-c" "ext/ml/alien_ml_rt.c" "-o" nonptx-o))) "")))
     (check! (not (fx= (at r-err 0) 0))
             "PTX build without -DALIEN_ML_HAVE_W3B_LEAVES unexpectedly succeeded")
@@ -481,7 +482,7 @@
       (print (s/trim (at r 1)))
       t)))
 
-;; C11 Clang trapping-UBSan host-integration & parity harness part 1.
+;; C11 trapping-UBSan host-integration & parity harness part 1.
 (def- ubsan-harness-p1 () -> str
   (string-join
     (list
@@ -1042,7 +1043,7 @@
       "}")
     "\n"))
 
-;; C11 Clang trapping-UBSan host-integration & parity harness part 2.
+;; C11 trapping-UBSan host-integration & parity harness part 2.
 (def- ubsan-harness-p2 () -> str
   (string-join
     (list
@@ -1165,7 +1166,7 @@
       "  f16_acc_call_order_test();"
       "  w3b_seeded_fuzz();"
       "  free(lt); free(st);"
-      "  puts(\"W3B_CLANG_UBSAN_OK\"); return 0; }" )
+      "  puts(\"W3B_UBSAN_OK\"); return 0; }" )
     "\n"))
 
 ;; Seeded hostile C-ABI fuzz helper covering all W3B leaves with SIGILL handler and alarm watchdog.
@@ -1300,16 +1301,14 @@
       "}")
     "\n"))
 
-;; Compiles and runs the host-integration + parity harness under Clang trapping UBSan.
-(def- run-clang-ubsan-parity! ((tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
-  (let* ((clang (sh/which "clang"))
-         (cpath (sh/path-join tmp "w3b_ubsan.c"))
+;; Compiles and runs the host-integration + parity harness under trapping UBSan.
+(def- run-ubsan-parity! ((tmp str) (objs (list str)) (cc (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cpath (sh/path-join tmp "w3b_ubsan.c"))
          (bin (sh/path-join tmp "w3b_ubsan"))
          (cmn (rb/emit-ptx-overlays-into "." tmp "common"))
          (w8a (rb/emit-ptx-overlays-into "." tmp "w8a-cublas"))
          (w11 (rb/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph"))
          (c9e (rb/emit-ptx-overlays-into "." tmp "c9e")))
-    (check! (not (null clang)) "clang required for trapping UBSan parity harness")
     (check! (eq (car cmn) 'ok) (cat "build common leaf for W3B UBSan harness: " (str (cdr cmn))))
     (check! (eq (car w8a) 'ok) (cat "build w8a leaves for W3B UBSan harness: " (str (cdr w8a))))
     (check! (eq (car w11) 'ok) (cat "build w11 leaves for W3B UBSan harness: " (str (cdr w11))))
@@ -1322,19 +1321,18 @@
                            (fp8-simclk-parity-src) "\n" (lt-plain-simclk-parity-src) "\n"
                            (ubsan-harness-p2) "\n"))
     (let* ((link-objs (append (cdr cmn) (append (cdr c9e) (append (cdr w8a) (append (cdr w11) objs)))))
-           (cmd (append (list (str clang) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+           (cmd (append (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                               "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-rdynamic"
-                              "-fsanitize=undefined" "-fsanitize-trap=undefined"
                               "-DALIEN_ML_HAVE_W3B_LEAVES"
-                              (cat "-I" tmp) "-Iext/ml" cpath)
+                              (cat "-I" tmp) "-Iext/ml" cpath))
                         (append link-objs (list "-o" bin "-pthread" "-ldl" "-lm"))))
            (b (sh/exec-cmd cmd "")))
-      (check! (fx= (at b 0) 0) (cat "clang UBSan compile failed: " (at b 2)))
+      (check! (fx= (at b 0) 0) (cat "UBSan compile failed: " (at b 2)))
       (let ((r (sh/exec-cmd (list bin) "")))
-        (check! (and (fx= (at r 0) 0) (s/contains (at r 1) "W3B_CLANG_UBSAN_OK"))
-                (cat "clang UBSan run failed: " (at r 1) (at r 2)))
+        (check! (and (fx= (at r 0) 0) (s/contains (at r 1) "W3B_UBSAN_OK"))
+                (cat "UBSan run failed: " (at r 1) (at r 2)))
         (print (s/trim (at r 1)))
-        (print "[OK] Clang -fsanitize=undefined -fsanitize-trap=undefined host-integration + parity")
+        (print "[OK] Trapping UBSan host-integration + parity")
         (let ((gcc (sh/which "gcc")))
           (if (not (null gcc))
             (let* ((gbin (sh/path-join tmp "w3b_gcc_ssp"))
@@ -1347,26 +1345,27 @@
                    (gb (sh/exec-cmd gcmd "")))
               (check! (fx= (at gb 0) 0) (cat "gcc SSP compile failed: " (at gb 2)))
               (let ((gr (sh/exec-cmd (list gbin) "")))
-                (check! (and (fx= (at gr 0) 0) (s/contains (at gr 1) "W3B_CLANG_UBSAN_OK"))
+                (check! (and (fx= (at gr 0) 0) (s/contains (at gr 1) "W3B_UBSAN_OK"))
                         (cat "gcc SSP run failed: " (at gr 1) (at gr 2)))
                 (print "[OK] GCC -fstack-protector-strong -D_FORTIFY_SOURCE=2 host-integration + parity"))
               (let ((vg (sh/which "valgrind")))
                 (if (not (null vg))
                   (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=1" "--leak-check=full"
                                                "--errors-for-leak-kinds=all" gbin) "")))
-                    (check! (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W3B_CLANG_UBSAN_OK"))
+                    (check! (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W3B_UBSAN_OK"))
                             (cat "valgrind failed: " (at vr 1) (at vr 2)))
                     (print "[OK] Valgrind 0 errors / 0 leaks on GCC SSP host-integration + parity"))
                   (print "[SKIP] valgrind parity: valgrind not found"))))
             (print "[SKIP] gcc SSP parity: gcc not found")))
         t))))
 
-;; Entrypoint: emits all 4 W3B leaves, runs symbol audits, Option C check, direct C-ABI & Clang UBSan parity.
+;; Entrypoint: emits all 4 W3B leaves, runs symbol audits, Option C check, direct C-ABI & trapping UBSan parity.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ar (find-tool "alien-run"))
          (alien (find-tool "alien"))
          (verifier (find-tool "alien-ir-verify"))
-         (cc (let ((c (sh/which "cc"))) (if (not (null c)) (str c) (find-tool "gcc"))))
+         (cc (ch/cc-command))
+         (_cc (check! (pairp cc) "C compiler required for host checks"))
          (tmp (sh/mktemp-dir "m18_w3b_fs_"))
          (r (xa-try
               (lambda ()
@@ -1386,7 +1385,7 @@
                     (audit-so-no-leaks! tmp cc objs)
                     (check-option-c-guards! cc tmp)
                     (run-direct-cabi-driver! alien tmp objs)
-                    (run-clang-ubsan-parity! tmp objs)
+                    (run-ubsan-parity! tmp objs (ch/ubsan-cc-command))
                     t))))))
     (sh/rm-rf tmp)
     (if (and (vecp r) (eq (at r 0) 'ok))

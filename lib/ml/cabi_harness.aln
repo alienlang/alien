@@ -15,6 +15,11 @@
           canonical-temp-dir
           resolve-exe-path
           resolve-cc-cmd
+          cc-command
+          ubsan-cc-command
+          compiler-command
+          ubsan-trap-flags
+          asan-ubsan-flags
           resolve-env-flags
           resolve-flag-quad
           unset-suite-env
@@ -151,32 +156,63 @@
           (CcOk (list p))
           (find-default-cc (cdr names))))))
 
-  ;; Resolve a C11 compiler command list from <prefix>_CC, CC, or default host compilers preserving argv[0] basename.
+  ;; Resolve a configured compiler as argv without interpreting shell expansions.
+  (def- resolve-configured-compiler ((key str) (raw str)) -> CcRes (!fs-ro !exec !try)
+    (match (split-shell-words raw)
+      ((WordsErr msg) (CcErr (cat "invalid " key ": " msg)))
+      ((WordsOk ws)
+       (if (or (null ws) (fx= (len (car ws)) 0))
+         (CcErr (cat "invalid " key ": empty compiler command"))
+         (let ((exe (resolve-exe-path (car ws))))
+           (if (null exe)
+             (CcMissing (cat key " executable not found: " (car ws)))
+             (CcOk (cons exe (cdr ws)))))))))
+
+  ;; Resolve a C11 compiler from <prefix>_CC, CC, or default host compilers.
   (def resolve-cc-cmd ((prefix str)) -> CcRes (!fs-ro !exec !try)
-    (let* ((pref-key (cat prefix "_CC"))
-           (pref-v (sh/getenv pref-key))
-           (cc-v (sh/getenv "CC"))
-           (src-key
-             (cond
-               ((stringp pref-v) pref-key)
-               ((stringp cc-v) "CC")
-               (t "")))
-           (raw
-             (cond
-               ((stringp pref-v) pref-v)
-               ((stringp cc-v) cc-v)
-               (t ""))))
-      (if (fx= (len src-key) 0)
-        (find-default-cc (list "cc" "gcc" "clang"))
-        (match (split-shell-words raw)
-          ((WordsErr msg) (CcErr (cat "invalid " src-key ": " msg)))
-          ((WordsOk ws)
-           (if (or (null ws) (fx= (len (car ws)) 0))
-             (CcErr (cat "invalid " src-key ": empty compiler command"))
-             (let ((abs-exe (resolve-exe-path (car ws))))
-               (if (null abs-exe)
-                 (CcMissing (cat src-key " executable not found: " (car ws)))
-                 (CcOk (cons abs-exe (cdr ws)))))))))))
+    (let* ((key (cat prefix "_CC"))
+           (pref (if (equal prefix "") nil (sh/getenv key)))
+           (cc (sh/getenv "CC")))
+      (cond
+        ((stringp pref) (resolve-configured-compiler key pref))
+        ((stringp cc) (resolve-configured-compiler "CC" cc))
+        (t (find-default-cc (list "cc" "gcc" "clang"))))))
+
+  ;; For optional default compilers, return nil on absence. A bad override fails the test.
+  (def- compiler-argv ((result CcRes) (configured bool)) -> (list str)
+    (match result
+      ((CcOk argv) argv)
+      ((CcMissing reason) (if configured (error reason) nil))
+      ((CcErr msg) (error msg))))
+
+  ;; Resolve the normal host C command, honoring CC before cc, GCC, and Clang.
+  (def cc-command () -> (list str) (!fs-ro !exec !try)
+    (compiler-argv (resolve-cc-cmd "") (stringp (sh/getenv "CC"))))
+
+  ;; Resolve a named override or pick the first executable from an ordered default list.
+  (def compiler-command ((key str) (defaults (list str))) -> (list str) (!fs-ro !exec !try)
+    (let ((raw (if (equal key "") nil (sh/getenv key))))
+      (if (stringp raw)
+        (compiler-argv (resolve-configured-compiler key raw) t)
+        (compiler-argv (find-default-cc defaults) nil))))
+
+  ;; Honor CC and otherwise prefer Clang for UBSan while allowing GCC-only hosts.
+  (def ubsan-cc-command () -> (list str) (!fs-ro !exec !try)
+    (compiler-command "CC" (list "clang" "gcc" "cc")))
+
+  ;; Both compilers accept this trap option. GCC needs the float cast check explicitly.
+  ;; GCC's C coverage differs from Clang's, including checks around pointer arithmetic and returns.
+  (def ubsan-trap-flags () -> (list str)
+    (list "-fsanitize=undefined,float-cast-overflow" "-fsanitize-undefined-trap-on-error"))
+
+  ;; Probe for a working ASan+UBSan runtime before building a larger instrumented fixture.
+  (def asan-ubsan-flags ((cc (list str)) (src str) (bin str)) -> (list str) (!exec !fs)
+    (let ((want (list "-fsanitize=address,undefined,float-cast-overflow" "-fno-sanitize-recover=all"
+                      "-fno-omit-frame-pointer")))
+      (write-file src "int main(void) { return 0; }\n")
+      (if (and (= (at (sh/exec-cmd (append cc want (list src "-o" bin)) "") 0) 0)
+               (= (at (sh/exec-cmd (list bin) "") 0) 0))
+        want nil)))
 
   ;; Parse POSIX shell flags from <prefix>_<suffix> or <suffix>, failing closed on malformed quoting.
   (def resolve-env-flags ((prefix str) (suffix str)) -> WordsRes !exec

@@ -2,6 +2,7 @@
 ;;; tests/touch/aot/test_r79_aot_const_str.aln -- BugSwarm R79 AOT string-literal
 ;;; per-code-slot interning parity harness (VM == AOT on AM_SLAB_WIDGET).
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
@@ -66,7 +67,7 @@
       (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1))))
 
 ;; Emit AMBC + AOT C11 fixture and verify under UBSan-trap, Valgrind, and Release.
-(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw)
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw !try)
   (let* ((args (cdr (sys-argv)))
          (dir (if (null args) "build/r79-const-str" (car args))))
     (progn
@@ -83,9 +84,9 @@
                  (c-path (cat dir "/r79_str_loop.c")))
             (write-file ambc-path (bc/bc-ok-bytes bc-res))
             (write-file c-path (aot/aot-ok-c aot-res))
-            (let ((clang (sh/which "clang")))
-              (if (null clang)
-                (progn (print "[SKIP] R79 const-str intern C probe: clang not found") 0)
+            (let* ((cc (ch/ubsan-cc-command)))
+              (if (null cc)
+                (progn (print "[SKIP] R79 const-str intern C probe: host C compiler not found") 0)
                 (let* ((ubsan-bin (cat dir "/r79-const-str-ubsan"))
                        (rel-bin (cat dir "/r79-const-str-rel"))
                        (obj (cat dir "/r79_const_str.o"))
@@ -134,17 +135,16 @@
                                      (list core-o aot-o rl-o lay-o rec-o codec-o vm-o) (core-srcs)))
                        (f1 (if (= (+ f0 fd fc) 0)
                              (run "R79 const-str intern UBSan-trap compile"
-                               (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                             "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                             "-DAM_TEST_VTABLES=V(r79_str_loop)" "-Iext/touch/core")
+                               (append (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                             "-DAM_TEST_VTABLES=V(r79_str_loop)" "-Iext/touch/core"))
                                        (append srcs (list delta-o "-o" ubsan-bin))))
                              1))
                        (f2 (if (= f1 0) (run "R79 const-str intern UBSan-trap run" (list ubsan-bin dir)) 1))
                        (f3 (if (= (+ f0 fc) 0)
                              (run "R79 const-str intern release compile"
-                               (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                               (append (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                              "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_VTABLES=V(r79_str_loop)"
-                                             "-Iext/touch/core")
+                                             "-Iext/touch/core"))
                                        (append srcs (list "-o" rel-bin))))
                              1))
                        (f4 (if (= f3 0) (run "R79 const-str intern release run" (list rel-bin dir)) 1))
