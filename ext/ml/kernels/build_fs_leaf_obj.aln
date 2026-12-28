@@ -13,6 +13,7 @@
 ;;;     [--format <auto|elf64|macho64>] [--visibility <default|hidden>] \
 ;;;     [--platform <macos|ios|iossim>] [--minos <major[.minor[.patch]]>] [--allow-fp-simd]
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 
@@ -918,16 +919,19 @@
         (string-join defs ",")))))
 
 ;; W3A composes the three existing codecs and the runtime adapters in one relocation-free module.
-;; Keep the sibling names fixed, refuse symlinks and bind the exact joined source to the cache key.
-(def- w3a-part ((src str) (name str)) -> str !fs-ro
-  (let ((p (sh/path-join (sh/dirname src) name)))
+;; Keep the dependency names fixed, refuse symlinks and bind the joined source to the cache key.
+(def- w3a-part ((kdir str) (name str)) -> str !fs-ro
+  (let ((p (sh/path-join kdir (mp/locate-in kdir name))))
     (if (reg-stat-p (sys-lstat p)) (read-file p)
       (error (cat "missing or symlinked W3A source: " p)))))
 
-;; The archive builder also fingerprints these sibling modules before consulting its outer cache.
+;; The archive builder also fingerprints these modules before consulting its outer cache.
 (def- w3a-source ((src str)) -> str !fs-ro
-  (cat (w3a-part src "rt_safetensors_parse_leaves.aln") "\n" (w3a-part src "rt_safetensors_leaves.aln") "\n"
-       (w3a-part src "rt_bulk_io_leaves.aln") "\n" (read-file src)))
+  (let* ((dir (sh/dirname src))
+         (parent (sh/dirname dir))
+         (kdir (if (and (mp/topic-p (sh/basename dir)) (mp/marked-p parent)) parent dir)))
+    (cat (w3a-part kdir "rt_safetensors_parse_leaves.aln") "\n" (w3a-part kdir "rt_safetensors_leaves.aln") "\n"
+         (w3a-part kdir "rt_bulk_io_leaves.aln") "\n" (read-file src))))
 
 ;; A bundle may request a group more than once; include only its first occurrence.
 (def- add-prelude-groups ((names (list str)) (seen (list str))) -> (list str)
@@ -954,6 +958,7 @@
                        (alien str) (comp str) (verifier str) (tgt str)
                        (fmt str) (hidden bool) (allow-fp-simd bool) (plat-id i64) (minos-opt str) (minos-u32 i64)
                        (meta-key str) (no-cache bool) (opt str) (hdr-out str)) -> i64 (!fs !fs-ro !exec !try)
+  (refuse-symlink-ancestors! src 256)
   (if (not (reg-stat-p (sys-lstat src)))
     (error (cat "build_fs_leaf_obj: missing or symlinked freestanding leaf source refused: " src)))
   (let* ((bundle (equal qdef-raw "w3a"))
@@ -963,6 +968,7 @@
          (prelude (if (or explicit (null imports)) prelude-opt
                     (sh/path-join repo "ext/ml/kernels/rt_w3_common_leaves.aln")))
          (has-pre (fx> (len prelude) 0))
+         (_pa (if has-pre (refuse-symlink-ancestors! prelude 256) 0))
          (_pre (if (and has-pre (not (reg-stat-p (sys-lstat prelude))))
                  (error (cat "build_fs_leaf_obj: missing or symlinked leaf prelude: " prelude)) t))
          (pre-text (if has-pre (read-file prelude) ""))
@@ -1002,10 +1008,10 @@
 (def- w2-b1-specs ((sel str)) -> (list (list str))
   (let* ((want-all (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2b1")))
          (e-specs (if (or want-all (equal sel "w2e"))
-                    (list (list "ext/ml/kernels/rt_video_dit_leaves.aln"
+                    (list (list "ext/ml/kernels/rt_cuda_mods/rt_video_dit_leaves.aln"
                                 "xa-vd-layout-src,xa-vd-util-src,xa-vd-gif-mc-src,xa-vd-gif-mc-b-src,xa-vd-gif-lut-src,xa-vd-gif-enc-src,xa-vd-blit-src,xa-vd-dit-a-src,xa-vd-dit-b-src,xa-vd-vae-a-src,xa-vd-vae-b-src,xa-vd-vae-c-src"
                                 "rt_video_dit_leaves.o")
-                          (list "ext/ml/kernels/rt_jagged_attn_leaves.aln"
+                          (list "ext/ml/kernels/rt_cuda_mods/rt_jagged_attn_leaves.aln"
                                 "xa-jag-layout-src,xa-jag-util-a-src,xa-jag-util-b-src,xa-jag-core-a-src,xa-jag-core-b-src,xa-jag-verbs-a-src,xa-jag-verbs-b-src,xa-jag-verbs-c-src"
                                 "rt_jagged_attn_leaves.o")
                           (list "ext/ml/kernels/rt_deltanet_leaves.aln"
@@ -1013,19 +1019,19 @@
                                 "rt_deltanet_leaves.o"))
                     nil))
          (f-specs (if (or want-all (equal sel "w2f"))
-                    (list (list "ext/ml/kernels/rt_nvfp4_leaves.aln"
+                    (list (list "ext/ml/kernels/rt_cuda_mods/rt_nvfp4_leaves.aln"
                                 "xa-nv-layout-src,xa-nv-util-src,xa-nv-quant-ops-src,xa-nv-g4-elem-src,xa-nv-g4-elem-b-src,xa-nv-g4-attn-src"
                                 "rt_nvfp4_leaves.o")
-                          (list "ext/ml/kernels/rt_tts_leaves.aln"
+                          (list "ext/ml/kernels/rt_cuda_mods/rt_tts_leaves.aln"
                                 "xa-tts-layout-src,xa-tts-util-src,xa-tts-util-b-src,xa-tts-mega-src,xa-tts-mega-b-src,xa-tts-dec-ops-src,xa-tts-prefill-src,xa-tts-codec-ops-src,xa-tts-codec-b-src"
                                 "rt_tts_leaves.o")
                           (list "ext/ml/kernels/rt_flux_leaves.aln"
                                 "xa-flx-layout-src,xa-flx-util-src,xa-flx-cache-ops-src,xa-flx-mmdit-src,xa-flx-mmdit-b-src,xa-flx-vae-src,xa-flx-vae-b-src"
                                 "rt_flux_leaves.o")
-                          (list "ext/ml/kernels/rt_vit_leaves.aln"
+                          (list "ext/ml/kernels/rt_cuda_mods/rt_vit_leaves.aln"
                                 "xa-vit-layout-src,xa-vit-util-src,xa-vit-cache-src,xa-vit-adamw-src,xa-vit-ops-src,xa-vit-ops-b-src"
                                 "rt_vit_leaves.o")
-                          (list "ext/ml/kernels/rt_quant_suite_leaves.aln"
+                          (list "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln"
                                 "xa-qs-layout-src,xa-qs-util-src,xa-qs-ops-a-src,xa-qs-ops-b-src"
                                 "rt_quant_suite_leaves.o"))
                     nil))
@@ -1068,7 +1074,7 @@
   (let* ((p "ext/ml/kernels/rt_w3_common_leaves.aln")
          (want-all (or (equal sel "w2") (equal sel "all") (equal sel "w3")))
          (a-specs (if (or want-all (equal sel "w3a"))
-                    (list (list "ext/ml/kernels/rt_st_bulkio_leaves.aln" "w3a" "rt_st_bulkio_leaves.o" p))
+                    (list (list "ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln" "w3a" "rt_st_bulkio_leaves.o" p))
                     nil))
          (b-specs (if (or want-all (equal sel "w3b"))
                     (list (list "ext/ml/kernels/rt_cublas_leaves.aln"
@@ -1094,16 +1100,16 @@
                                 "rt_nccl_p2p_leaves.o" p))
                     nil))
          (d-specs (if (or want-all (equal sel "w3d"))
-                    (list (list "ext/ml/kernels/rt_streams_leaves.aln"
+                    (list (list "ext/ml/kernels/rt_cuda_mods/rt_streams_leaves.aln"
                                 "xa-stm-layout-src,xa-stm-core-src,xa-stm-dag-src,xa-stm-coll-src"
                                 "rt_streams_leaves.o" p)
-                          (list "ext/ml/kernels/rt_llama3_tp4_leaves.aln"
+                          (list "ext/ml/kernels/rt_cuda_mods/rt_llama3_tp4_leaves.aln"
                                 "xa-l3tp-layout-src,xa-l3tp-core-src,xa-l3tp-io-src,xa-l3tp-plan-src"
                                 "rt_llama3_tp4_leaves.o" p)
                           (list "ext/ml/kernels/rt_ep8_train_leaves.aln"
                                 "xa-ep8-layout-src,xa-ep8-util-src,xa-ep8-ops-src,xa-ep8-sched-src"
                                 "rt_ep8_train_leaves.o" p)
-                          (list "ext/ml/kernels/rt_skinny_gemm_leaves.aln"
+                          (list "ext/ml/kernels/rt_cuda_mods/rt_skinny_gemm_leaves.aln"
                                 "xa-sk-layout-src,xa-sk-util-src,xa-sk-plan-src,xa-sk-cache-src"
                                 "rt_skinny_gemm_leaves.o" p))
                     nil)))
@@ -1138,14 +1144,14 @@
   (let* ((all-1b (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w1b") (equal sel "fs-leaves")))
          (ng (if (or all-1b (equal sel "neon-gemm"))
                (list (list "ext/ml/kernels/rt_gemm_leaves.aln" "auto" "rt_gemm_leaves.o")
-                     (list "ext/ml/kernels/rt_neon_leaves.aln" "auto" "rt_neon_leaves.o"))
+                     (list "ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln" "auto" "rt_neon_leaves.o"))
                nil))
          (qd (if (or all-1b (equal sel "qdecode"))
-               (list (list "ext/ml/kernels/rt_qdecode_leaves.aln" "auto" "rt_qdecode_leaves.o")
-                     (list "ext/ml/kernels/rt_qdecode_loop_leaves.aln" "auto" "rt_qdecode_loop_leaves.o"))
+               (list (list "ext/ml/kernels/rt_cuda_mods/rt_qdecode_leaves.aln" "auto" "rt_qdecode_leaves.o")
+                     (list "ext/ml/kernels/rt_cuda_mods/rt_qdecode_loop_leaves.aln" "auto" "rt_qdecode_loop_leaves.o"))
                nil))
          (wc (if (or all-1b (equal sel "w2c"))
-               (list (list "ext/ml/kernels/rt_path_wire_leaves.aln" "auto" "rt_path_wire_leaves.o")
+               (list (list "ext/ml/kernels/rt_cuda_mods/rt_path_wire_leaves.aln" "auto" "rt_path_wire_leaves.o")
                      (list "ext/ml/kernels/rt_ckpt_e2e_leaves.aln" "auto" "rt_ckpt_e2e_leaves.o"))
                nil)))
     (append ng (append qd wc))))
@@ -1167,10 +1173,10 @@
       (list (list "ext/ml/kernels/rt_dyn_emb_leaves.aln"
                   "xa-de-layout-src,xa-de-fp-src,xa-de-ht-src,xa-de-evict-src,xa-de-ops-a-src,xa-de-ops-b-src"
                   "rt_dyn_emb_leaves.o" p)
-            (list "ext/ml/kernels/rt_parquet_wire_leaves.aln"
+            (list "ext/ml/kernels/rt_cuda_mods/rt_parquet_wire_leaves.aln"
                   "xa-pqw-layout-src,xa-pqw-codec-src,xa-pqw-rle-src,xa-pqw-thrift-a-src,xa-pqw-thrift-b-src,xa-pqw-schema-src,xa-pqw-schema-b-src,xa-pqw-footer-src,xa-pqw-chunk-src,xa-pqw-page-src"
                   "rt_parquet_wire_leaves.o" p)
-            (list "ext/ml/kernels/rt_parquet_arrow_leaves.aln"
+            (list "ext/ml/kernels/rt_cuda_mods/rt_parquet_arrow_leaves.aln"
                   "xa-pqa-layout-src,xa-pqa-fb-a-src,xa-pqa-fb-b-src,xa-pqa-fb-c-src,xa-pqa-views-a-src,xa-pqa-views-b-src,xa-pqa-hash-src,xa-pqa-proj-a-src,xa-pqa-proj-b-src"
                   "rt_parquet_arrow_leaves.o" p))
       nil)))
@@ -1184,9 +1190,9 @@
 (def- w7b-leaf-specs ((sel str)) -> (list (list str))
   (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
     (if (w7b-selected-p sel)
-      (list (list "ext/ml/kernels/rt_hybrid_tbe_leaves.aln" "auto" "rt_hybrid_tbe_leaves.o" p)
-            (list "ext/ml/kernels/rt_hstu_ops_leaves.aln" "auto" "rt_hstu_ops_leaves.o" p)
-            (list "ext/ml/kernels/rt_hstu_ops.aln" "auto" "rt_hstu_ops.o" "" "fp-simd"))
+      (list (list "ext/ml/kernels/rt_cuda_mods/rt_hybrid_tbe_leaves.aln" "auto" "rt_hybrid_tbe_leaves.o" p)
+            (list "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops_leaves.aln" "auto" "rt_hstu_ops_leaves.o" p)
+            (list "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops.aln" "auto" "rt_hstu_ops.o" "" "fp-simd"))
       nil)))
 
 ;; Returns Wave 7C (rt_cpu_pr1_ops.h) freestanding Typed Alien-S leaf specs matching sel.
@@ -1228,7 +1234,7 @@
 ;; Returns Wave C7C (rt_vulkan_ops.{h,c} + rt_vulkan_dispatch.{h,c}) freestanding Typed Alien-S leaf specs matching sel.
 (def- c7c-leaf-specs ((sel str)) -> (list (list str))
   (if (c7c-selected-p sel)
-    (list (list "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "auto" "rt_vulkan_ops_leaves.o"))
+    (list (list "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln" "auto" "rt_vulkan_ops_leaves.o"))
     nil))
 
 ;; Returns true iff batch selector sel includes Wave W6-Plan freestanding Typed Alien-S leaves.
@@ -1338,7 +1344,7 @@
   (if (w7-tbe-ann-selected-p sel)
     (list (list "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "auto" "rt_w7_tbe_leaves_a.o")
           (list "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "auto" "rt_w7_tbe_leaves_b.o")
-          (list "ext/ml/kernels/rt_tbe_cpu_leaves.aln" "auto" "rt_tbe_cpu_leaves.o" "" "fp-simd")
+          (list "ext/ml/kernels/rt_cuda_mods/rt_tbe_cpu_leaves.aln" "auto" "rt_tbe_cpu_leaves.o" "" "fp-simd")
           (list "ext/ml/kernels/rt_w7_ann_leaves_a.aln" "auto" "rt_w7_ann_leaves_a.o")
           (list "ext/ml/kernels/rt_w7_ann_leaves_b.aln" "auto" "rt_w7_ann_leaves_b.o")
           (list "ext/ml/kernels/rt_ann_ops_leaves.aln" "auto" "rt_ann_ops_leaves.o" "" "fp-simd"))
@@ -1450,9 +1456,9 @@
 ;; Wave 10-Hopper-Flash freestanding Typed Alien-S leaf specs (WGMMA, Flash FA4/Attn/B128, PagedAttention/DeepSeek MLA).
 (def- w10-hopper-flash-leaf-specs ((sel str)) -> (list (list str))
   (if (w10-hopper-flash-selected-p sel)
-    (list (list "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" "rt_w10_wgmma_leaves.o" "" "fp-simd")
-          (list "ext/ml/kernels/rt_w10_flash_leaves.aln" "auto" "rt_w10_flash_leaves.o")
-          (list "ext/ml/kernels/rt_w10_paged_mla_leaves.aln" "auto" "rt_w10_paged_mla_leaves.o"))
+    (list (list "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "auto" "rt_w10_wgmma_leaves.o" "" "fp-simd")
+          (list "ext/ml/kernels/rt_cuda_mods/rt_w10_flash_leaves.aln" "auto" "rt_w10_flash_leaves.o")
+          (list "ext/ml/kernels/rt_cuda_mods/rt_w10_paged_mla_leaves.aln" "auto" "rt_w10_paged_mla_leaves.o"))
     nil))
 
 ;; Returns true iff batch selector sel includes Wave C7B interact (rt_interact_ops.h) freestanding Typed Alien-S leaves.
@@ -1498,7 +1504,7 @@
 (def- w11-cuda-dist-graph-leaf-specs ((sel str)) -> (list (list str))
   (if (w11-cuda-dist-graph-selected-p sel)
     (list (list "ext/ml/kernels/rt_w11_optim_etbe_leaves.aln" "auto" "rt_w11_optim_etbe_leaves.o")
-          (list "ext/ml/kernels/rt_w11_dist_graph_leaves.aln" "auto" "rt_w11_dist_graph_leaves.o")
+          (list "ext/ml/kernels/rt_cuda_mods/rt_w11_dist_graph_leaves.aln" "auto" "rt_w11_dist_graph_leaves.o")
           (list "ext/ml/kernels/rt_w11_fp8_kv_graph_leaves.aln" "auto" "rt_w11_fp8_kv_graph_leaves.o"))
     nil))
 
@@ -1524,9 +1530,9 @@
 (def- w10b-path-cluster-leaf-specs ((sel str)) -> (list (list str))
   (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
     (if (w10b-path-cluster-selected-p sel)
-      (list (list "ext/ml/kernels/rt_w10b_path_cluster_leaves_a.aln" "auto" "rt_w10b_path_cluster_leaves_a.o" p)
+      (list (list "ext/ml/kernels/rt_cuda_mods/rt_w10b_path_cluster_leaves_a.aln" "auto" "rt_w10b_path_cluster_leaves_a.o" p)
             (list "ext/ml/kernels/rt_w10b_path_cluster_leaves_b.aln" "auto" "rt_w10b_path_cluster_leaves_b.o" p)
-            (list "ext/ml/kernels/rt_w10b_path_cluster_leaves_c.aln" "auto" "rt_w10b_path_cluster_leaves_c.o" p))
+            (list "ext/ml/kernels/rt_cuda_mods/rt_w10b_path_cluster_leaves_c.aln" "auto" "rt_w10b_path_cluster_leaves_c.o" p))
       nil)))
 
 
@@ -1556,9 +1562,9 @@
 ;; Returns Wave 10D (rt_cuda_shampoo + rt_cuda_cg_patch) leaf specs matching sel.
 (def- w10d-shampoo-cg-leaf-specs ((sel str)) -> (list (list str))
   (if (w10d-shampoo-cg-selected-p sel)
-    (list (list "ext/ml/kernels/rt_w10d_cuda_shampoo_cg_leaves_a.aln" "auto"
+    (list (list "ext/ml/kernels/rt_cuda_mods/rt_w10d_cuda_shampoo_cg_leaves_a.aln" "auto"
                 "rt_w10d_cuda_shampoo_cg_leaves_a.o" "" "fp-simd")
-          (list "ext/ml/kernels/rt_w10d_cuda_shampoo_cg_leaves_b.aln" "auto"
+          (list "ext/ml/kernels/rt_cuda_mods/rt_w10d_cuda_shampoo_cg_leaves_b.aln" "auto"
                 "rt_w10d_cuda_shampoo_cg_leaves_b.o"))
     nil))
 
@@ -1634,12 +1640,12 @@
                                 "xa-cgp-layout-src,xa-cgp-math-src,xa-cgp-sort-src,xa-cgp-tree-src,xa-cgp-query-src,xa-cgp-index-src" "rt_cuda_cg_patch_leaves.o"))
                     nil))
          (b-specs (if (or want-all (equal sel "w4b") (equal sel "w4b-leaves"))
-                    (list (list "ext/ml/kernels/rt_sampling_leaves.aln" "xa-w4b-sampling-leaves-src" "rt_sampling_leaves.o")
+                    (list (list "ext/ml/kernels/rt_cuda_mods/rt_sampling_leaves.aln" "xa-w4b-sampling-leaves-src" "rt_sampling_leaves.o")
                           (list "ext/ml/kernels/rt_ann_leaves.aln" "xa-w4b-ann-leaves-src" "rt_ann_leaves.o")
                           (list "ext/ml/kernels/rt_whisper_leaves.aln" "xa-w4b-whisper-leaves-src" "rt_whisper_leaves.o")
                           (list "ext/ml/kernels/rt_w8a8_leaves.aln" "xa-w4b-w8a8-leaves-src" "rt_w8a8_leaves.o")
                           (list "ext/ml/kernels/rt_llama3_leaves.aln" "xa-w4b-llama3-leaves-src" "rt_llama3_leaves.o")
-                          (list "ext/ml/kernels/rt_hstu_prefix_leaves.aln" "xa-w4b-hstu-prefix-leaves-src" "rt_hstu_prefix_leaves.o"))
+                          (list "ext/ml/kernels/rt_cuda_mods/rt_hstu_prefix_leaves.aln" "xa-w4b-hstu-prefix-leaves-src" "rt_hstu_prefix_leaves.o"))
                     nil))
          (c-specs (if (or want-all (equal sel "w4c") (equal sel "w4c-leaves"))
                     (list (list "ext/ml/kernels/rt_w4c_mla_serve_leaves.aln" "xa-w4c-mla-serve-leaves-src" "rt_w4c_mla_serve_leaves.o")
@@ -1892,8 +1898,6 @@
         (if (or (fx= (len src) 0) (fx= (len qdef) 0) (fx= (len out) 0))
           (error "usage: build_fs_leaf_obj.aln --src <file> --quoted-def <def> --out <out.o>"))
         (refuse-symlink-kernel-tree! repo)
-        (refuse-symlink-ancestors! src 256)
-        (if (fx> (len prelude) 0) (refuse-symlink-ancestors! prelude 256) 0)
         (build-one-leaf! repo src qdef out prelude stamp-key alien comp verifier tgt fmt hidden allow-fp-simd
                          plat-id minos-opt minos-u32 (if size-opt (cat meta-key ":-Os") meta-key)
                          no-cache (if size-opt "-Os" "-O2") hdr-out)))))

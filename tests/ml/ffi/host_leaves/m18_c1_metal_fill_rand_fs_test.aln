@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/host_leaves/m18_c1_metal_fill_rand_fs_test.aln -- Wave C1 verification suite for the scoped C1 deliverables that are
 ;;; disjoint from the Wave 7-RT daemon leaves:
-;;;   - ext/ml/kernels/rt_vk_metal_leaves.aln (Metal slot/pool/handle/rounding leaves + unified 15-op planner for
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln (Metal slot/pool/handle/rounding leaves + unified 15-op planner for
 ;;;     ext/ml/rt_metal_ops.m): Pure-Alien ELF64 / Mach-O64 census of the native object plus x86-64 ELF64, AArch64
 ;;;     ELF64 and AArch64 Mach-O64 cross builds (0 UND, 16/16 STV_HIDDEN / N_PEXT), Pure-Alien binary-magic export
 ;;;     auditor (ELF64 .dynsym/.symtab + Mach-O64 dyld export trie/LC_SYMTAB with positive symbol controls, 0 leaked
@@ -58,9 +58,9 @@
       (leaf-def-names (cdr lines)
                       (if (s/starts-with l "    (def ") (cons (car (s/split-ws (substring l 9 (len l)))) acc) acc)))))
 
-;; Names of the 16 leaf entry points of ext/ml/kernels/rt_vk_metal_leaves.aln, sorted.
+;; Names of the 16 leaf entry points of ext/ml/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln, sorted.
 (def- leaf-src-names () -> (list str) !fs-ro
-  (s/sort-strings (leaf-def-names (s/split-lines (read-file "ext/ml/kernels/rt_vk_metal_leaves.aln")) nil)))
+  (s/sort-strings (leaf-def-names (s/split-lines (read-file "ext/ml/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln")) nil)))
 
 ;; ELF64 symtab census from index i: (names . (und-count . non-hidden-count)) of defined globals
 ;; (STV_HIDDEN is st_other & 3 == 2).
@@ -123,7 +123,7 @@
            (macho (equal (nth 1 tf) "macho64"))
            (out (sh/path-join dir (cat "c1_vkm_" (nth 2 tf) ".o")))
            (argv (append (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--src" "ext/ml/kernels/rt_vk_metal_leaves.aln" "--quoted-def" "auto"
+                               "--src" "ext/ml/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln" "--quoted-def" "auto"
                                "--visibility" "hidden" "--target" (nth 0 tf) "--format" (nth 1 tf))
                          (if macho (list "--platform" "macos" "--minos" "11.0") nil)
                          (list "--out" out "--alien" (find-tool "alien") "--compiler" (find-tool "alien-compiler")
@@ -979,7 +979,7 @@
 (def- rt-artifact-stale-p ((bin str)) -> bool !fs-ro
   (any-newer-p (path-mtime bin)
                (list "ext/ml/alien_ml_rt.c" "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_metal_ops.m"
-                     "ext/ml/kernels/rt_vk_metal_leaves.aln" "ext/ml/kernels/rt_daemon_leaves_compute.aln")))
+                     "ext/ml/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln" "ext/ml/kernels/rt_daemon_leaves_compute.aln")))
 
 ;; Audits the repo runtime binary bin when it is built and current, and prints an explicit [SKIP] otherwise. Never builds.
 (def- audit-repo-runtime! ((bin str) (want-syms (list str)) (require-defined bool)) -> i64 (!io !fs-ro)
@@ -1144,7 +1144,7 @@
 (def- test-refuse-typed-one! ((ar str) (al str) (vf str) (out str) (victim str) (bits i64) (what str)) -> i64 (!io !fs-ro !exec)
   (let* ((r (sh/exec-cmd (append (let ((t (sh/which "timeout"))) (if (null t) nil (list (str t) "300")))
                                  (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                       "--src" "ext/ml/kernels/rt_vk_metal_leaves.aln" "--quoted-def" "auto"
+                                       "--src" "ext/ml/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln" "--quoted-def" "auto"
                                        "--visibility" "hidden" "--out" out "--alien" al "--verifier" vf)) "")))
     (check! (cat "build_fs_leaf_obj must refuse an existing " what " destination: " (at r 1) (at r 2))
       (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "refused existing non-regular destination")))
@@ -1223,7 +1223,7 @@
   (let* ((rp (sh/path-join dir tag)) (kd (sh/path-join rp "ext/ml/kernels")) (bd (sh/path-join rp "build"))
          (_k (check! "sandbox kernels dir" (sh/mkdir-p kd))) (_b (check! "sandbox build dir" (sh/mkdir-p bd)))
          (_c (check! "copy C1 leaf sources"
-               (fx= (at (sh-c "for f in build_fs_leaf_obj rt_vk_metal_leaves; do cp \"ext/ml/kernels/$f.aln\" \"$1/$f.aln\" || exit 1; done" (list kd)) 0) 0)))
+               (fx= (at (sh-c "mkdir \"$1/rt_cuda_mods\" && cp ext/ml/kernels/build_fs_leaf_obj.aln \"$1/\" && cp ext/ml/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln \"$1/rt_cuda_mods/\"" (list kd)) 0) 0)))
          (_t (check! "copy leaf tools"
                (fx= (at (sh-c "for t in alien alien-compiler alien-ir-verify alien-run; do cp \"build/$t\" \"$1/$t\" || exit 1; done" (list bd)) 0) 0)))
          (_l (check! "private copy of lib" (fx= (at (sh/exec-cmd (list "cp" "-R" "lib" (sh/path-join rp "lib")) "") 0) 0))))
@@ -1292,12 +1292,12 @@
            (valid-obj-p (nth 1 c1)) (s/ends-with (nth 1 c1) "rt_vk_metal_leaves.o")))
     (check! "second c1-leaf-flags call is a stable cache hit" (equal c1 c1b))
     (check! "w2-leaf-flags carries no C1 define or object" (no-c1-flags-p w2))
-    (let* ((pre (sh/path-join dir "preC1")) (_p (sh/mkdir-p (sh/path-join pre "ext/ml/kernels")))
+    (let* ((pre (sh/path-join dir "preC1")) (_p (sh/mkdir-p (sh/path-join pre "ext/ml/kernels/rt_cuda_mods")))
            (r (try-c1-flags pre)) (r2 (try-c1-flags (sh/path-join dir "does_not_exist"))))
       (check! (cat "pre-C1 repo yields empty C1 flags: " (str r)) (and (eq (car r) 'ok) (null (cdr r))))
       (check! (cat "missing repo yields empty C1 flags: " (str r2)) (and (eq (car r2) 'ok) (null (cdr r2))))
       (let* ((victim (sh/path-join dir "preC1_victim")) (_v (write-file victim "KEEP"))
-             (_l (sh/exec-cmd (list "ln" "-s" victim (sh/path-join pre "ext/ml/kernels/rt_vk_metal_leaves.aln")) ""))
+             (_l (sh/exec-cmd (list "ln" "-s" victim (sh/path-join pre "ext/ml/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln")) ""))
              (r3 (try-c1-flags pre)))
         (check! (cat "symlinked C1 source is refused, not skipped: " (str r3))
           (and (eq (car r3) 'err) (s/contains (cdr r3) "symlinked or non-regular C1 leaf source")))))

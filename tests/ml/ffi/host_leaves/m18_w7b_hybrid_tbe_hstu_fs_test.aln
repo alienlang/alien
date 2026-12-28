@@ -1,9 +1,9 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/m18_w7b_hybrid_tbe_hstu_fs_test.aln
 ;;; Certification suite for Wave 7B freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_hybrid_tbe_leaves.aln (13 ht_as_* leaves for ext/ml/rt_hybrid_tbe.h)
-;;;   - ext/ml/kernels/rt_hstu_ops_leaves.aln   (9 hstu_as_* planner leaves)
-;;;   - ext/ml/kernels/rt_hstu_ops.aln          (9 hstu_as_* portable CPU leaves)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_hybrid_tbe_leaves.aln (13 ht_as_* leaves for ext/ml/rt_hybrid_tbe.h)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_hstu_ops_leaves.aln   (9 hstu_as_* planner leaves)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_hstu_ops.aln          (9 hstu_as_* portable CPU leaves)
 ;;;
 ;;; Verifies:
 ;;;   1. Multi-target --strict-unpriv builds (x86-64-none ELF64, aarch64-none ELF64 & Mach-O 64),
@@ -273,9 +273,9 @@
 (def- artifact-stale-p ((bin str)) -> bool (!fs-ro)
   (any-stale-p (path-mtime bin)
     (list "ext/ml/rt_hybrid_tbe.h" "ext/ml/rt_hstu_ops.h"
-          "ext/ml/kernels/rt_hybrid_tbe_leaves.aln" "ext/ml/kernels/rt_hstu_ops_leaves.aln"
+          "ext/ml/kernels/rt_cuda_mods/rt_hybrid_tbe_leaves.aln" "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops_leaves.aln"
           "ext/ml/kernels/rt_w3_common_leaves.aln" "ext/ml/kernels/build_fs_leaf_obj.aln"
-          "ext/ml/kernels/rt_hstu_ops.aln")))
+          "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops.aln")))
 
 ;; Collects all GLOBAL HIDDEN symbols from readelf -sW lines and fails closed on any non-HIDDEN GLOBAL.
 (def- collect-elf-globals! ((path str) (lines (list str)) (acc (list str))) -> (list str)
@@ -296,7 +296,7 @@
          (al (find-tool "alien"))
          (vf (find-tool "alien-ir-verify"))
          (out-o (sh/path-join tmp (cat stem "_" tgt "_" fmt ".o")))
-         (flags (if (equal src "ext/ml/kernels/rt_hstu_ops.aln") (list "--allow-fp-simd")
+         (flags (if (equal src "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops.aln") (list "--allow-fp-simd")
                   (list "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln")))
          (r (sh/exec-cmd (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                        "--src" src "--quoted-def" "auto" "--visibility" "hidden"
@@ -1625,7 +1625,7 @@
          ;; Compile the emitted header in the same TU as the handwritten host declarations.
          ;; Include it last so stdint.h does not preempt the runtime feature-test macros.
          (emit (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-O2" "--verify-ir"
-                                  "--file" "ext/ml/kernels/rt_hstu_ops.aln" "--quoted-def"
+                                  "--file" "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops.aln" "--quoted-def"
                                   (cat "xa-hstu-matrix-src,xa-hstu-wv-src,xa-hstu-geometry-src,"
                                        "xa-hstu-score-src,xa-hstu-silu-src,xa-hstu-reduce-src")
                                   "--out-obj" (sh/path-join tmp "hstu_abi.o")
@@ -1692,9 +1692,9 @@
            (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
            (is-a64 (or (equal arch "aarch64") (equal arch "arm64")))
            (is-darwin (equal os "Darwin"))
-           (specs (list (vec "ext/ml/kernels/rt_hybrid_tbe_leaves.aln" "ht" (want-ht-syms))
-                        (vec "ext/ml/kernels/rt_hstu_ops_leaves.aln" "hstu" (want-hstu-syms))
-                        (vec "ext/ml/kernels/rt_hstu_ops.aln" "tiles" (want-tile-syms))))
+           (specs (list (vec "ext/ml/kernels/rt_cuda_mods/rt_hybrid_tbe_leaves.aln" "ht" (want-ht-syms))
+                        (vec "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops_leaves.aln" "hstu" (want-hstu-syms))
+                        (vec "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops.aln" "tiles" (want-tile-syms))))
            (aud (audit-leaves-loop! tmp specs (if is-a64 "aarch64-none" "x86-64-none")
                   (if (and is-a64 is-darwin) "macho64" "elf64") t nil))
            (elf-all-audited (car aud))

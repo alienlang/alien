@@ -2,7 +2,7 @@
 ;;; policies live with their regular Alien consumers in rt_recsys_math_leaves.aln.
 
 ;; Shared flat C-ABI struct layouts (C7bGemmPlan matches uint64_t[8] in ext/ml/rt_recsys_e2e_cuda.h; C7bReportMeta
-;; matches the 56 B meta block read by rs_as_report_stats in ext/ml/kernels/rt_recsys_math_leaves.aln).
+;; matches the 56 B meta block read by rs_as_report_stats in ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln).
 (def xa-c7b-rs-layout-src ()
   '(
     ;; cuBLASLt column-major GEMM layout plan for c7b_rs_gemm_layout_plan (64 B, 8 x i64).

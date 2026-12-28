@@ -421,15 +421,14 @@
 
 ;; Refuse non-regular siblings even on a warm W3A archive hit.
 (def- w3a-part-sha ((dir str) (name str)) -> str !fs-ro
-  (let ((p (sh/path-join dir name)))
+  (let ((p (leaf-source dir name)))
     (if (reg-stat-p (sys-lstat p)) (s/bytes-to-hex (sha256 (read-file p))) (error (cat "invalid W3A source: " p)))))
 
 ;; Computes a content-addressed input stamp for one leaf (source bytes + quoted-defs + toolchain SHA-256).
-(def- w3-input-stamp ((src str) (qd str) (tc-sha str)) -> str !fs-ro
-  (let* ((dir (sh/dirname src))
-         (deps (if (equal qd "w3a")
-                 (cat (w3a-part-sha dir "rt_safetensors_parse_leaves.aln") (w3a-part-sha dir "rt_safetensors_leaves.aln")
-                      (w3a-part-sha dir "rt_bulk_io_leaves.aln")) "")))
+(def- w3-input-stamp ((kdir str) (src str) (qd str) (tc-sha str)) -> str !fs-ro
+  (let ((deps (if (equal qd "w3a")
+                (cat (w3a-part-sha kdir "rt_safetensors_parse_leaves.aln") (w3a-part-sha kdir "rt_safetensors_leaves.aln")
+                     (w3a-part-sha kdir "rt_bulk_io_leaves.aln")) "")))
     (s/bytes-to-hex (sha256 (cat deps (s/bytes-to-hex (sha256 (read-file src))) ":" qd ":" tc-sha)))))
 
 ;; True iff dst is a non-symlink regular .o whose content SHA-256 matches its atomically-published .sha256 sidecar.
@@ -456,7 +455,7 @@
     (let* ((sp (car specs))
            (nm (car sp))
            (qd (cdr sp))
-           (src (sh/path-join kdir (cat nm ".aln")))
+           (src (leaf-source kdir (cat nm ".aln")))
            (dst (sh/path-join out-dir (cat nm ".o")))
            (src-st (sys-lstat src))
            (dst-st (sys-lstat dst)))
@@ -466,7 +465,7 @@
         ((or (symlink-stat-p dst-st) (dir-stat-p dst-st))
          (vec "err" (cat "refused symlink or directory Wave 3 leaf destination: " dst)))
         (t
-         (let ((stamp (w3-input-stamp src qd tc-sha)))
+         (let ((stamp (w3-input-stamp kdir src qd tc-sha)))
            (if (w3-obj-fresh-p dst stamp)
              (plan-w3-jobs! (cdr specs) kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt tc-sha
                             alien comp verifier jobs (cons dst objs) (cons (cons dst stamp) stamps))
@@ -798,7 +797,7 @@
                                                         (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dw_stream_leaves.aln")
                                                                        (sh/path-join out-dir "rt_dw_stream_leaves.o"))
                                                         (if with-hsoc
-                                                          (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_hopper_soc_leaves.aln")
+                                                          (compile-leaf! alien lib-dir out-dir target (leaf-source kdir "rt_hopper_soc_leaves.aln")
                                                                          (sh/path-join out-dir "rt_hopper_soc_leaves.o"))
                                                           t)))))))
                                   (ok-w3 (and ok-base

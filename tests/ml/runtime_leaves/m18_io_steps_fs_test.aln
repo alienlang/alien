@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_io_steps_fs_test.aln -- Step programs of the SafeTensors and bulk I/O leaves.
 ;;;
-;;; ext/ml/kernels/rt_st_bulkio_leaves.aln plans every driver and file call and rt_io_step executes it. This suite
+;;; ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln plans every driver and file call and rt_io_step executes it. This suite
 ;;; replaces the driver with one whose copies land only when a join proves them, fails each call in turn, and checks:
 ;;;   Gate 1: x86-64 and AArch64 freestanding objects verify with no relocations or undefined symbols, export only
 ;;;           hidden stio_* / stp_as_* / st_as_* / bio_as_* functions, and their C headers compile without warnings
@@ -1384,7 +1384,7 @@
   (run! (cat "build " out)
         (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--no-cache"
                       "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
-                      "--src" "ext/ml/kernels/rt_st_bulkio_leaves.aln" "--quoted-def" "w3a"
+                      "--src" "ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln" "--quoted-def" "w3a"
                       "--visibility" "hidden" "--out" out)
                 extra)))
 
@@ -1432,10 +1432,10 @@
          (_r (check! (cat target " has relocations: " rel) (s/contains rel "no relocations")))
          (pre (read-file "ext/ml/kernels/rt_w3_common_leaves.aln"))
          (text (cat pre "\n"
-                    (read-file "ext/ml/kernels/rt_safetensors_parse_leaves.aln") "\n"
-                    (read-file "ext/ml/kernels/rt_safetensors_leaves.aln") "\n"
+                    (read-file "ext/ml/kernels/rt_cuda_mods/rt_safetensors_parse_leaves.aln") "\n"
+                    (read-file "ext/ml/kernels/rt_cuda_mods/rt_safetensors_leaves.aln") "\n"
                     (read-file "ext/ml/kernels/rt_bulk_io_leaves.aln") "\n"
-                    (read-file "ext/ml/kernels/rt_st_bulkio_leaves.aln")))
+                    (read-file "ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln")))
          (src (sh/path-join tmp (cat target ".aln")))
          (hdr (sh/path-join tmp (cat target ".h")))
          (cfile (sh/path-join tmp (cat target ".c")))

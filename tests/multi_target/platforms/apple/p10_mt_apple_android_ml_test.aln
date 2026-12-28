@@ -263,12 +263,12 @@
                gr))
          (vkr (if (fx= (nth 0 lr) 0)
                 (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto"
+                               "--src" "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto"
                                "--visibility" "hidden" "--out" vkops-o "--alien" al "--verifier" vf))
                 lr))
          (nr (if (fx= (nth 0 vkr) 0)
                (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                              "--src" "ext/ml/kernels/rt_neon_leaves.aln" "--quoted-def" "auto"
+                              "--src" "ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln" "--quoted-def" "auto"
                               "--visibility" "hidden" "--out" neon-o "--alien" al "--verifier" vf))
                vkr))
          (fl (list "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"

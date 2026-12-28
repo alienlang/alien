@@ -777,7 +777,7 @@ FP environment. `with-fp-ctrl` cannot do that, because it bans calls.
 `-32768` become `-32768`. Scaling by `32767` or `32768` is the caller's choice and stays a separate multiply.
 
 Both rounding modes are needed. Truncation is what a C cast and NEON `fcvtzs` do. The existing PCM encoder in
-[`rt_tts_leaves.aln`](../../../ext/ml/kernels/rt_tts_leaves.aln) specifies ties to even.
+[`rt_tts_leaves.aln`](../../../ext/ml/kernels/rt_cuda_mods/rt_tts_leaves.aln) specifies ties to even.
 
 ### 7.2 Lowering
 

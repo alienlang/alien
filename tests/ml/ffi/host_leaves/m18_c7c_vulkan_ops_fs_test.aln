@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_c7c_vulkan_ops_fs_test.aln
 ;;; Certification suite for Wave C7C freestanding Typed Alien-S Vulkan ops & dispatch leaves:
-;;;   - ext/ml/kernels/rt_vulkan_ops_leaves.aln (17 GLOBAL HIDDEN vkops_* symbols)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln (17 GLOBAL HIDDEN vkops_* symbols)
 ;;; Covers ext/ml/rt_vulkan_ops.{h,c} and ext/ml/rt_vulkan_dispatch.{h,c}:
 ;;;   Gate 1: 3-target --strict-unpriv --verify-ir --visibility hidden
 ;;;           (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O 64), 0 UND, 0 relocs,
@@ -28,7 +28,7 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_c7c_vulkan_ops_fs_test FAIL: " msg))))
 
-;; Exact list of all 17 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_vulkan_ops_leaves.aln.
+;; Exact list of all 17 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln.
 (def- c7c-syms () -> (list str)
   (list "vkops_copy_err" "vkops_format_vk_err" "vkops_embed_ids_ok" "vkops_job_check"
         "vkops_dev_score" "vkops_has_ext" "vkops_compute_family" "vkops_pick_memory"
@@ -153,7 +153,7 @@
          (vf (find-tool "alien-ir-verify"))
          (out-o (sh/path-join tmp name))
          (argv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                     "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
+                     "--src" "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
                      "--target" tgt "--format" fmt "--platform" "macos" "--minos" "14.0"
                      "--out" out-o "--alien" al "--compiler" comp "--verifier" vf))
          (r (sh/exec-cmd argv "")))
@@ -201,7 +201,7 @@
         (s2 (path-mtime "ext/ml/rt_vulkan_ops.c"))
         (s3 (path-mtime "ext/ml/rt_vulkan_dispatch.h"))
         (s4 (path-mtime "ext/ml/rt_vulkan_dispatch.c"))
-        (s5 (path-mtime "ext/ml/kernels/rt_vulkan_ops_leaves.aln"))
+        (s5 (path-mtime "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln"))
         (s6 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln"))
         (s7 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln")))
     (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0) (fx<= s6 0) (fx<= s7 0)
@@ -962,6 +962,24 @@
     (chk! (cat "--batch-w2 c7c failed: " (at r 2)) (fx= (at r 0) 0))
     (chk! "--batch-w2 c7c missing -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (s/contains (at r 1) "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"))
     (chk! "--batch-w2 c7c missing rt_vulkan_ops_leaves.o" (sh/file-p (sh/path-join bdir "rt_vulkan_ops_leaves.o")))
+    (let* ((physical-tmp (ch/canonical-temp-dir tmp))
+           (_t (chk! "canonicalize batch symlink fixture root" (stringp physical-tmp)))
+           (repo (sh/path-join physical-tmp "batch_link_repo"))
+           (kdir (sh/path-join repo "ext/ml/kernels"))
+           (topic (sh/path-join kdir "rt_cuda_mods"))
+           (target (sh/path-join (sys-getcwd) "ext/ml/kernels/rt_cuda_mods"))
+           (out (sh/path-join tmp "batch_link_out")))
+      (chk! "create batch symlink fixture directories" (and (sh/mkdir-p kdir) (sh/mkdir-p out)))
+      (write-file (sh/path-join kdir "rt_w3_common_leaves.aln")
+                  (read-file "ext/ml/kernels/rt_w3_common_leaves.aln"))
+      (chk! "create batch topic symlink" (fx= (at (sh/exec-cmd (list "ln" "-s" target topic) "") 0) 0))
+      (let ((linked (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                       "--batch-w2" "c7c" "--repo-root" repo "--out-dir" out
+                                       "--alien" al "--compiler" comp "--verifier" vf) "")))
+        (chk! (cat "--batch-w2 c7c must refuse the symlinked topic folder (exit "
+                   (str (at linked 0)) "): " (at linked 2))
+              (and (not (fx= (at linked 0) 0))
+                   (s/contains (at linked 2) (cat "symlinked ancestor directory refused: " topic))))))
     (chk! (cat "--batch-w2 vk-ops failed: " (at r2 2)) (fx= (at r2 0) 0))
     (chk! "--batch-w2 vk-ops missing -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (s/contains (at r2 1) "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"))
     (chk! (cat "--batch-w2 w1b failed: " (at r1 2)) (fx= (at r1 0) 0))

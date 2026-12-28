@@ -1196,7 +1196,7 @@
                                  "ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln"
                                  "xa-w4e-metal-ffi-leaves-src" w4e-o nil))
          (ok-w10 (build-fs-leaf! root "build W10 wgmma leaf for dense_bshd probe"
-                                 "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" w10-o
+                                 "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "auto" w10-o
                                  (list "--allow-fp-simd")))
          (inc-ml (if in-ext "-I." "-Iext/ml"))
          (cppf (env-flags "WGMMA_CPPFLAGS"))

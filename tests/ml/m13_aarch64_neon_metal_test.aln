@@ -612,7 +612,7 @@
                "--out" a64-leaf "--alien" (alien-tool "ALIEN" "alien") "--verifier" (alien-tool "ALIEN_IR_VERIFY" "alien-ir-verify")))
        (checked! timer "120"
          (list (alien-tool "ALIEN_RUN" "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-               "--src" "ext/ml/kernels/rt_neon_leaves.aln" "--quoted-def" "auto"
+               "--src" "ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln" "--quoted-def" "auto"
                "--target" "aarch64-none" "--format" "elf64" "--visibility" "hidden"
                "--out" a64-neon "--alien" (alien-tool "ALIEN" "alien") "--verifier" (alien-tool "ALIEN_IR_VERIFY" "alien-ir-verify")))
        (checked! timer "60"

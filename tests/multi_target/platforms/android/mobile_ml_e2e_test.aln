@@ -92,7 +92,7 @@
 ;; Builds freestanding Typed Alien-S NEON leaf object for ext/ml/rt_neon_ops.h (empty tgt uses host target).
 (def- build-neon-leaf ((out str) (tgt str) (fmt str)) -> bool (!exec)
   (let* ((base (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                     "--src" "ext/ml/kernels/rt_neon_leaves.aln" "--quoted-def" "auto"
+                     "--src" "ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln" "--quoted-def" "auto"
                      "--visibility" "hidden" "--out" out
                      "--alien" "build/alien" "--verifier" "build/alien-ir-verify"))
          (a1 (if (fx> (len tgt) 0) (append base (list "--target" tgt)) base))

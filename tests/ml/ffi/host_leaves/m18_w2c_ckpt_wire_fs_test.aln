@@ -3,7 +3,7 @@
 ;;; Direct Pure-Alien C-ABI, bit-exact parity, security & boundary checks,
 ;;; nm -u / portable .so/.dylib symbol-leak audit, negative #error checks,
 ;;; and Clang UBSan host-integration suite for Wave 2C freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_path_wire_leaves.aln (pg_as_*, fp8_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_path_wire_leaves.aln (pg_as_*, fp8_as_*)
 ;;;   - ext/ml/kernels/rt_ckpt_e2e_leaves.aln (ckpt_as_*, rse_as_*)
 
 (import sh :as sh)
@@ -797,7 +797,7 @@
   (let* ((tmp (sh/mktemp-dir "m18_w2c_fs_"))
          (_chk (chk! "mktemp-dir failed" (stringp tmp)))
          (tr (xa-try (lambda () -> i64
-                       (let* ((pw-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_path_wire_leaves.aln"
+                       (let* ((pw-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_cuda_mods/rt_path_wire_leaves.aln"
                                                            "rt_path_wire_leaves.o"))
                               (ce-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_ckpt_e2e_leaves.aln"
                                                            "rt_ckpt_e2e_leaves.o"))

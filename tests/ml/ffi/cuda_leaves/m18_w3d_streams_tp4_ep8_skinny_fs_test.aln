@@ -3,10 +3,10 @@
 ;;; Direct Pure-Alien C-ABI, bit-exact parity, adversarial overflow/bounds, nm -u,
 ;;; required libalien_ml_rt.{so,dylib} defined-leaf-global leak check, fail-closed #error check,
 ;;; and trapping UBSan host-integration suite for Wave 3 Lane D freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_streams_leaves.aln (stm_as_*)
-;;;   - ext/ml/kernels/rt_llama3_tp4_leaves.aln (l3tp_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_streams_leaves.aln (stm_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_llama3_tp4_leaves.aln (l3tp_as_*)
 ;;;   - ext/ml/kernels/rt_ep8_train_leaves.aln (ep8_as_*)
-;;;   - ext/ml/kernels/rt_skinny_gemm_leaves.aln (sk_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_skinny_gemm_leaves.aln (sk_as_*)
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
@@ -2199,11 +2199,11 @@
          (_chk (chk! "mktemp-dir failed" (stringp tmp)))
          (tr (xa-try (lambda () -> i64
                        (let* ((r-stm (build-and-audit-leaf!
-                                       tmp "ext/ml/kernels/rt_streams_leaves.aln"
+                                       tmp "ext/ml/kernels/rt_cuda_mods/rt_streams_leaves.aln"
                                        "xa-stm-layout-src,xa-stm-core-src,xa-stm-dag-src,xa-stm-coll-src"
                                        "rt_streams_leaves.o" darwin))
                               (r-l3 (build-and-audit-leaf!
-                                      tmp "ext/ml/kernels/rt_llama3_tp4_leaves.aln"
+                                      tmp "ext/ml/kernels/rt_cuda_mods/rt_llama3_tp4_leaves.aln"
                                       "xa-l3tp-layout-src,xa-l3tp-core-src,xa-l3tp-io-src,xa-l3tp-plan-src"
                                       "rt_llama3_tp4_leaves.o" darwin))
                               (r-ep8 (build-and-audit-leaf!
@@ -2211,7 +2211,7 @@
                                        "xa-ep8-layout-src,xa-ep8-util-src,xa-ep8-ops-src,xa-ep8-sched-src"
                                        "rt_ep8_train_leaves.o" darwin))
                               (r-sk (build-and-audit-leaf!
-                                      tmp "ext/ml/kernels/rt_skinny_gemm_leaves.aln"
+                                      tmp "ext/ml/kernels/rt_cuda_mods/rt_skinny_gemm_leaves.aln"
                                       "xa-sk-layout-src,xa-sk-util-src,xa-sk-plan-src,xa-sk-cache-src"
                                       "rt_skinny_gemm_leaves.o" darwin))
                               (objs (list (car r-stm) (car r-l3) (car r-ep8) (car r-sk)))

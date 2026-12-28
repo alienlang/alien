@@ -176,7 +176,7 @@
 ;; Exercise the freestanding object directly, including NULLs that a well-formed
 ;; daemon request cannot represent. No C fixture or checked-in generated header.
 (def- abi! ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src "ext/ml/kernels/rt_tbe_cpu_leaves.aln")
+  (let* ((src "ext/ml/kernels/rt_cuda_mods/rt_tbe_cpu_leaves.aln")
          (obj (sh/path-join tmp "leaf.o")) (hdr (sh/path-join tmp "leaf.h"))
          (test (sh/path-join tmp "probe.o")) (exe (sh/path-join tmp "probe")))
     ;; The runtime builder selects ELF or Mach-O for this host. Independently

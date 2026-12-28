@@ -1,9 +1,9 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w10_hopper_flash_fs_test.aln
 ;;; Comprehensive 4-gate freestanding leaf certification test for Wave 10-Hopper-Flash:
-;;;   - ext/ml/kernels/rt_w10_wgmma_leaves.aln     (14 GLOBAL HIDDEN w10_wg_* exports)
-;;;   - ext/ml/kernels/rt_w10_flash_leaves.aln     (25 GLOBAL HIDDEN w10_fl_* exports)
-;;;   - ext/ml/kernels/rt_w10_paged_mla_leaves.aln (24 GLOBAL HIDDEN w10_pm_* exports)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln     (14 GLOBAL HIDDEN w10_wg_* exports)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_w10_flash_leaves.aln     (25 GLOBAL HIDDEN w10_fl_* exports)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_w10_paged_mla_leaves.aln (24 GLOBAL HIDDEN w10_pm_* exports)
 ;;; Total: 63 live exported leaves across 7 consumer headers (0 dead exports, 0 .so leaks).
 ;;;   Gate 1: Fail-closed #error guards on all 7 consumer headers without W10 macro + prior-wave precedence.
 ;;;   Gate 2: Dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64) Pure-Alien binary
@@ -326,9 +326,9 @@
 
 ;; Gate 2: Dual-target build + Pure-Alien ELF64/Mach-O64 audits + zero dead exports + zero .so leaks.
 (def- gate2-audit-and-build! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec)
-  (let* ((swg "ext/ml/kernels/rt_w10_wgmma_leaves.aln")
-         (sfl "ext/ml/kernels/rt_w10_flash_leaves.aln")
-         (spm "ext/ml/kernels/rt_w10_paged_mla_leaves.aln")
+  (let* ((swg "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln")
+         (sfl "ext/ml/kernels/rt_cuda_mods/rt_w10_flash_leaves.aln")
+         (spm "ext/ml/kernels/rt_cuda_mods/rt_w10_paged_mla_leaves.aln")
          (wg-x (build-leaf! tmp swg "w10_wg_x64.o" "x86-64-none" "elf64"))
          (fl-x (build-leaf! tmp sfl "w10_fl_x64.o" "x86-64-none" "elf64"))
          (pm-x (build-leaf! tmp spm "w10_pm_x64.o" "x86-64-none" "elf64"))

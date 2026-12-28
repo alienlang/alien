@@ -3,8 +3,8 @@
 ;;; Direct Pure-Alien C-ABI, bit-exact parity (incl. GIF tied-color byte oracle + exact 64^3 LUT),
 ;;; adversarial edge-case regressions, nm -u / .so full-global leak audit, fail-closed #error checks,
 ;;; and Clang UBSan host-integration suite for Wave 2E freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_video_dit_leaves.aln (vd_as_*)
-;;;   - ext/ml/kernels/rt_jagged_attn_leaves.aln (jag_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_video_dit_leaves.aln (vd_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_jagged_attn_leaves.aln (jag_as_*)
 ;;;   - ext/ml/kernels/rt_deltanet_leaves.aln (dn_as_*)
 
 (import sh :as sh)
@@ -1280,11 +1280,11 @@
                        (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
                               (_cc (wa/chk! "C compiler required" (stringp cc)))
                               (vd-o (wa/build-leaf!
-                                      "ext/ml/kernels/rt_video_dit_leaves.aln"
+                                      "ext/ml/kernels/rt_cuda_mods/rt_video_dit_leaves.aln"
                                       "xa-vd-layout-src,xa-vd-util-src,xa-vd-gif-mc-src,xa-vd-gif-mc-b-src,xa-vd-gif-lut-src,xa-vd-gif-enc-src,xa-vd-blit-src,xa-vd-dit-a-src,xa-vd-dit-b-src,xa-vd-vae-a-src,xa-vd-vae-b-src,xa-vd-vae-c-src"
                                       (sh/path-join tmp "rt_video_dit_leaves.o")))
                               (jag-o (wa/build-leaf!
-                                       "ext/ml/kernels/rt_jagged_attn_leaves.aln"
+                                       "ext/ml/kernels/rt_cuda_mods/rt_jagged_attn_leaves.aln"
                                        "xa-jag-layout-src,xa-jag-util-a-src,xa-jag-util-b-src,xa-jag-core-a-src,xa-jag-core-b-src,xa-jag-verbs-a-src,xa-jag-verbs-b-src,xa-jag-verbs-c-src"
                                        (sh/path-join tmp "rt_jagged_attn_leaves.o")))
                               (dn-o (wa/build-leaf!

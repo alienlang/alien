@@ -2,7 +2,7 @@
 ;;; tests/ml/core/m15_wave3_fs_leaves_test.aln
 ;;; Direct Pure-Alien boundary, host-integration & adversarial unit suite for all Wave 3
 ;;; freestanding Typed Alien-S leaves (--strict-unpriv --verify-ir, 0 undefs, 0 relocs):
-;;;   - Vulkan runtime leaves (ext/ml/kernels/rt_vulkan_ops_leaves.aln) + unaligned PTX-only host fallback
+;;;   - Vulkan runtime leaves (ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln) + unaligned PTX-only host fallback
 ;;;   - AlienServe FSM leaves (ext/ml/serve/as_fsm_leaves.aln); the legacy C++ as_fsm.h is retired (Wave C4 Phase 2), and
 ;;;     the Pure-Alien FSM compiler is covered through the public C ABI by tests/ml/llm/alien_serve_host_core.aln and M40
 
@@ -1335,7 +1335,7 @@
                                         "--out" vk-o "--alien" al "--verifier" vf) ""))
                  (r1b (if (fx= (at r1 0) 0)
                         (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                           "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln"
+                                           "--src" "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln"
                                            "--quoted-def" "auto" "--visibility" "hidden"
                                            "--out" vkops-o "--alien" al "--verifier" vf) "")
                         r1))

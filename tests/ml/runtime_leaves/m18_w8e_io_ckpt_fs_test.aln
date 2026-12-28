@@ -1214,7 +1214,7 @@
     (let* ((obj (sh/path-join tmp "rt_st_bulkio_leaves.o"))
            (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                  "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
-                                 "--src" "ext/ml/kernels/rt_st_bulkio_leaves.aln" "--quoted-def" "w3a"
+                                 "--src" "ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln" "--quoted-def" "w3a"
                                  "--visibility" "hidden" "--out" obj) "")))
       (check! (cat "W3A bundle build failed: " (at r 2)) (and (fx= (at r 0) 0) (sh/file-p obj)))
       (cons obj siblings))))

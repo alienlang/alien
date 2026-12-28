@@ -1,7 +1,7 @@
 ;;; ext/ml/kernels/vulkan_spirv_leaves.aln -- Freestanding Typed Alien-S SPIR-V 1.0 structural
 ;;; and semantic verifier leaves (spv_as_verify_layout, spv_as_verify_flow, spv_as_check_var,
 ;;; spv_as_verify_interface) for ext/ml/rt_vulkan_spirv.h.
-;;; Vulkan runtime host/slot/device/planner leaves live in ext/ml/kernels/rt_vulkan_ops_leaves.aln.
+;;; Vulkan runtime host/slot/device/planner leaves live in ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln.
 ;;;
 ;;; Compiled ahead of time to an ELF64 / Mach-O 64 object via ext/ml/kernels/build_fs_leaf_obj.aln
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (zero undefined symbols,

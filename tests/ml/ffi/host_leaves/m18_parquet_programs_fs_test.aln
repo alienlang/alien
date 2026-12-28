@@ -593,8 +593,8 @@
 (def- arrow-defs () -> str
   "xa-pqa-layout-src,xa-pqa-fb-a-src,xa-pqa-fb-b-src,xa-pqa-fb-c-src,xa-pqa-views-a-src,xa-pqa-views-b-src,xa-pqa-hash-src,xa-pqa-proj-a-src,xa-pqa-proj-b-src")
 
-(def- wire-src () -> str "ext/ml/kernels/rt_parquet_wire_leaves.aln")
-(def- arrow-src () -> str "ext/ml/kernels/rt_parquet_arrow_leaves.aln")
+(def- wire-src () -> str "ext/ml/kernels/rt_cuda_mods/rt_parquet_wire_leaves.aln")
+(def- arrow-src () -> str "ext/ml/kernels/rt_cuda_mods/rt_parquet_arrow_leaves.aln")
 (def- header () -> str "ext/ml/rt_parquet_ops.h")
 
 ;; Digests of the C reader: (first-seed end-seed result). No seeds selects the fault and truncation sweeps.
