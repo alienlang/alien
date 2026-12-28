@@ -1,0 +1,696 @@
+;;; Pure-Alien coverage for the FlashAttention and XFORM launch contract.
+;;; Run from the repo root through the ML rt_aln runner. No CUDA device,
+;;; external trace file, generated PTX header, or C harness is needed.
+;;;
+;;; Check freshly emitted PTX, four Alien launch sources, the verb inventory,
+;;; selected C header constants, and live Blackwell FA4 driver calls, including
+;;; B256 entries that loaded but did not launch in the legacy corpus.
+;;; Until it is deleted, tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_test.aln
+;;; remains the coverage for C launch code, rt_cuda_flash_attn_leaves.aln,
+;;; C header attribute/block-size edits outside the checked constants, daemon
+;;; start-up, and fault paths. cuda_llm_test covers cuda_llm.aln's 10 kernels.
+
+(import str :as s)
+(import crypto :as c)
+(import ptx_emit_cabi :as cg)
+(import emit_flash_attn :as fa)
+(import emit_xform_ops :as xf)
+(import emit_flash_b128 :as b128)
+(import emit_flash_det :as det)
+(import emit_flash_bwd_v2 :as v2)
+(import emit_flash_fa4_sm100 :as fa4)
+(import emit_flash_fa4_cg2_sm100 :as cg2)
+(import emit_skinny_gemm :as sk)
+(import hopper_soc :as hs)
+(import cuda_attn_flash :as flash)
+(import cuda_attn_ops :as xform)
+(import hopper_blackwell :as hb)
+(import hopper_blackwell_ctx :as hc)
+(import p3_flash_xform_fixture :as fix)
+
+;; Assert-and-counts; prints a [FAIL] line and traps on failure.
+(def- chk! ((ok bool) (msg str)) -> i64 !io
+  (if ok 1 (progn (print (cat "[FAIL] " msg)) (error msg))))
+
+;; Extracts the value of key in a space-separated k=v fixture row, or "".
+(def- fld ((row str) (key str)) -> str
+  (let* ((needle (cat " " key "="))
+         (i (s/index-of row needle)))
+    (cond
+      ((fx>= i 0)
+       (let* ((a (+ i (len needle)))
+              (j (bytes-find-byte row a 32)))
+         (if (fx< j 0) (sub row a (len row)) (sub row a j))))
+      ((s/starts-with row (cat key "="))
+       (let* ((a (+ (len key) 1))
+              (j (bytes-find-byte row a 32)))
+         (if (fx< j 0) (sub row a (len row)) (sub row a j))))
+      (t ""))))
+
+;; Parses a non-negative integer field, defaulting to 0 when absent.
+(def- num ((v str)) -> i64
+  (or (s/parse-uint v) 0))
+
+;; Kernel name of fixture row.
+(def- n-of ((row str)) -> str (fld row "n"))
+
+;; Emitting module of fixture row.
+(def- m-of ((row str)) -> str (fld row "m"))
+
+;; PTX target of fixture row.
+(def- t-of ((row str)) -> str (fld row "t"))
+
+;; Recorded launch block shape set of fixture row (|-separated x,y,z triples).
+(def- b-of ((row str)) -> str (fld row "b"))
+
+;; Recorded shared-memory byte set of fixture row (|-separated values).
+(def- s-of ((row str)) -> str (fld row "s"))
+
+;; Parameter count of fixture row.
+(def- a-of ((row str)) -> i64 (num (fld row "a")))
+
+;; Emitter parameter width codes of fixture row (8/4/F per parameter).
+(def- w-of ((row str)) -> str (fld row "w"))
+
+;; Observed width bits of fixture row (1 = a recorded 64-bit value passed).
+(def- o-of ((row str)) -> str (fld row "o"))
+
+;; Recorded architecture mask of fixture row (sm_80=1 sm_89=2 sm_90=4 sm_100=8).
+(def- g-of ((row str)) -> i64 (or (s/parse-uint (fld row "g")) -1))
+
+;; Recorded distinct launch geometry count of fixture row.
+(def- x-of ((row str)) -> i64 (num (fld row "x")))
+
+;; cuLaunchKernelEx flag of fixture row.
+(def- tp-of ((row str)) -> i64 (or (s/parse-uint (fld row "tp")) -1))
+
+;; Finds the first (name . value) pair in pairs whose name matches, or nil.
+(def- find-pair ((pairs (list any)) (name str)) -> any
+  (cond
+    ((null pairs) nil)
+    ((equal (car (car pairs)) name) (car pairs))
+    (t (find-pair (cdr pairs) name))))
+
+;; Width code for one parameter declaration segment: 8 for 8 bytes, F for a
+;; wider array (the 128-byte tensor-map descriptor), else 4.
+(def- width-code ((seg str)) -> str
+  (let ((br (s/index-of seg "[")))
+    (if (fx>= br 0)
+      (let* ((cl (bytes-find-byte seg br 93))
+             (n (if (fx< cl 0) 0 (num (sub seg (fx+ br 1) cl)))))
+        (cond
+          ((fx= n 8) "8")
+          ((fx> n 8) "F")
+          (t "4")))
+      (let* ((toks (s/split-ws seg))
+             (t0 (if (null toks) "" (car toks)))
+             (t1 (if (and (equal t0 ".align") (not (null (cdr toks)))) (cadr toks) t0)))
+        (if (or (equal t1 ".u64") (equal t1 ".s64") (equal t1 ".f64")) "8" "4")))))
+
+;; Returns (arity . widths) for the parameter list spanning [a, b); arity is
+;; the length of the widths string, one code per parameter.
+(def- scan-params ((ptx str) (b i64) (i i64) (acc (list str))) -> (pair i64 str)
+  (let ((k (string-find ptx ".param" i)))
+    (if (or (fx< k 0) (fx>= k b))
+      (cons (len acc) (string-join (reverse acc) ""))
+      (let* ((cm (bytes-find-byte ptx (fx+ k 6) 44))
+             (seg-end (if (or (fx< cm 0) (fx> cm b)) b cm))
+             (seg (sub ptx (fx+ k 6) seg-end)))
+        (scan-params ptx b (fx+ seg-end 1) (cons (width-code seg) acc))))))
+
+;; Scans emitted PTX from position i collecting (name . widths) per entry.
+(def- scan-entries ((ptx str) (i i64) (acc (list any))) -> (list any)
+  (let ((k (string-find ptx ".entry " i)))
+    (if (fx< k 0)
+      (reverse acc)
+      (let* ((name-at (fx+ k 7))
+             (op (bytes-find-byte ptx name-at 40))
+             (cl (if (fx< op 0) -1 (bytes-find-byte ptx op 41))))
+        (if (or (fx< op 0) (fx< cl 0))
+          (scan-entries ptx (fx+ k 7) acc)
+          (let ((pr (scan-params ptx cl (fx+ op 1) nil)))
+            (scan-entries ptx (fx+ cl 1)
+                          (cons (cons (sub ptx name-at op) (cdr pr)) acc))))))))
+
+;; Emission-time SHA-256 pins per module (recomputed from freshly emitted PTX).
+(def- module-hashes () -> (list any)
+  (list
+    (cons "flash" "ba004d7022e1eabf872a5602f9c4aac44ea06adad53633abadd562281c860f89")
+    (cons "splitk" "16564bb373647ca0f2a6e43c9a337a28b8f0d787e281955d768d72b29244a178")
+    (cons "tcgqa" "8485956f71875054d439760ef307c3c28d64a4cf69ff544b2844d4f3b96fcff8")
+    (cons "xform" "8e302b818c6827ca87b816bd4c996b92e15149f4b545127c4a3d802bcd68cf13")
+    (cons "xformdet" "e76ac498f52c62867fd5e68e79b6d8a4ecff301c067b0953dc7c3791e82585a4")
+    (cons "b128bf16" "6dba82fae78fb22177bdf52193d940480d2e2ff6545acc162740b4a0ff100538")
+    (cons "b128fp8" "760cdb3c24c2f1d5af16ae11eb9fd57424ffdb06170e53fa62a2d22738bf2bbd")
+    (cons "det" "0aea2607ec624a32273a06cae6d67c4be338c2e48f1d91b3231dcc10ab48ea24")
+    (cons "bwdv2" "a047a5b93976d8b003ba3656e7af4c8f5d74708a6965513eee6e31a53a26a384")
+    (cons "fa4" "0b3baa5d861a3f89cbf87a56cef1ec2ee0c90dd3c7657c069b9d68413cec7d45")
+    (cons "cg2" "345a69164d61754ca4f1f837038aa4f39fbafe318098b90d4749cbb8ee5e03e2")
+    (cons "skbase" "ce8f946f97899d2f079f3f51be2fd839ba22a6d3357b81f463813b95ca7e6b9b")
+    (cons "skf32" "b76545deed58a31615e44354aaa702709104c9a3e250aa16194e14257333bf42")
+    (cons "sksw" "1e70eeaee03e2699e4a6ec3b09a10e179f92599075ffb0d0e4fe61be6d90fbdd")
+    (cons "hopperrms" "3900066fcedc19f28e87a183a75035d8cf7edc4eb78ada96c0323c33d911454a")))
+
+;; Emits all fifteen modules fresh, in hash-table order, as
+;; (name version target ptx) tuples.
+(def- modules () -> (list (list any))
+  (list
+    (list "flash" "7.0" "sm_80" (fa/emit-flash-attn-ptx))
+    (list "splitk" "7.0" "sm_80" (fa/emit-flash-splitk-ptx))
+    (list "tcgqa" "7.0" "sm_80" (fa/emit-flash-tc-gqa8-ptx))
+    (list "xform" "7.0" "sm_80" (xf/emit-xform-ops-ptx))
+    (list "xformdet" "7.0" "sm_80" (xf/emit-xform-ops-det-ptx))
+    (list "b128bf16" "8.7" "sm_80" (b128/emit-flash-b128-bf16-ptx))
+    (list "b128fp8" "8.7" "sm_89" (b128/emit-flash-b128-fp8-ptx))
+    (list "det" "7.0" "sm_80" (det/emit-flash-det-ptx))
+    (list "bwdv2" "7.0" "sm_80" (v2/emit-flash-bwd-v2-ptx))
+    (list "fa4" "9.0" "sm_100f" (fa4/emit-flash-fa4-sm100-ptx))
+    (list "cg2" "9.0" "sm_100f" (cg2/emit-flash-fa4-cg2-sm100-ptx))
+    (list "skbase" "7.4" "sm_80" (sk/emit-skinny-base-ptx))
+    (list "skf32" "7.4" "sm_80" (sk/emit-skinny-f32-ptx))
+    (list "sksw" "7.4" "sm_80" (sk/emit-skinny-swiglu-ptx))
+    (list "hopperrms" "8.5" "sm_90a" (hs/hopper-soc-rms-ptx))))
+
+;; Index the separately recorded kernel names, refusing duplicates.
+(def- name-index ((names (list str)) (seen (map str bool))) -> (map str bool) !io
+  (if (null names)
+    seen
+    (let ((name (car names)))
+      (chk! (not (has seen name)) (cat "duplicate kernel name " name))
+      (name-index (cdr names) (put seen name t)))))
+
+;; Require exactly one fixture row for each known entry and no unknown rows.
+(def- row-index ((rows (list str)) (known (map str bool)) (index (map str str))) -> (map str str) !io
+  (if (null rows)
+    index
+    (let ((name (n-of (car rows))))
+      (chk! (has known name) (cat "unknown kernel row " name))
+      (chk! (not (has index name)) (cat "duplicate kernel row " name))
+      (row-index (cdr rows) known (put index name (car rows))))))
+
+;; Count expected module entries independently of the PTX parser.
+(def- module-counts ((rows (list str)) (counts (map str i64))) -> (map str i64)
+  (if (null rows)
+    counts
+    (let ((name (m-of (car rows))))
+      (module-counts (cdr rows) (put counts name (fx+ 1 (get-or counts name 0)))))))
+
+;; Match each emitted entry to a unique row on name, module, target and signature.
+(def- check-entries ((entries (list any)) (rows (map str str)) (mod str) (tgt str)
+                     (seen (map str bool)) (n i64)) -> i64 !io
+  (if (null entries)
+    n
+    (let* ((entry (car entries)) (name (car entry)) (row (get-or rows name "")) (widths (cdr entry)))
+      (check-entries (cdr entries) rows mod tgt (put seen name t)
+        (+ n (chk! (not (has seen name)) (cat "duplicate PTX entry " name))
+             (chk! (not (equal row "")) (cat "unknown PTX entry " name))
+             (chk! (and (equal (m-of row) mod) (equal (t-of row) tgt)
+                        (fx= (len widths) (a-of row)) (equal widths (w-of row)))
+                   (cat "PTX row mismatch for " name)))))))
+
+;; Checks one parsed module against its fixture rows: validity, byte count,
+;; hash, header, and per-entry name, arity, and widths. Returns check count.
+(def- check-module ((mo (list any)) (rows (map str str)) (counts (map str i64))) -> i64 !io
+  (let* ((name (nth 0 mo))
+         (ver (nth 1 mo))
+         (tgt (nth 2 mo))
+         (ptx (nth 3 mo))
+         (vr (cg/verify-cabi-ptx ptx))
+         (lines (s/split-lines ptx))
+         (expected (get-or counts name -1))
+         (entries (scan-entries ptx 0 nil))
+         (hp (find-pair (module-hashes) name))
+         (bp (find-pair (fix/module-bytes) name))
+         (l0 (chk! (eq (car vr) 'ok) (cat name " verifies")))
+         (l1 (chk! (and (fx= (cdr vr) expected) (fx= (len entries) expected)) (cat name " entry count")))
+         (l2 (chk! (and hp (equal (c/sha256-hex ptx) (cdr hp))) (cat name " hash")))
+         (l3 (chk! (and (fx>= (len lines) 2)
+                        (equal (car lines) (cat ".version " ver))
+                        (equal (cadr lines) (cat ".target " tgt)))
+                   (cat name " header")))
+         (l4 (chk! (and bp (fx= (len ptx) (cdr bp))) (cat name " byte count")))
+         (l5 (check-entries entries rows name tgt (map) 0)))
+    (+ l0 l1 l2 l3 l4 l5)))
+
+;; Walks all modules. Returns check count.
+(def- count-modules ((mods (list (list any))) (rows (map str str)) (counts (map str i64)) (n i64)) -> i64 !io
+  (if (null mods)
+    n
+    (count-modules (cdr mods) rows counts (fx+ n (check-module (car mods) rows counts)))))
+
+;; Extracts the integer launch dims of a block shape, checking hardware limits.
+(def- block-shape-ok? ((shape str)) -> bool
+  (let ((parts (s/split-char shape ",")))
+    (and (fx= (len parts) 3)
+         (let* ((d0 (num (nth 0 parts)))
+                (d1 (num (nth 1 parts)))
+                (d2 (num (nth 2 parts))))
+           (and (fx>= d0 1) (fx>= d1 1) (fx>= d2 1)
+                (fx<= d0 1024) (fx<= d1 1024) (fx<= d2 1024)
+                (fx<= (fx* (fx* d0 d1) d2) 1024))))))
+
+;; True when every entry of shapes satisfies block limits.
+(def- block-list-ok? ((shapes (list str))) -> bool
+  (cond
+    ((null shapes) t)
+    ((block-shape-ok? (car shapes)) (block-list-ok? (cdr shapes)))
+    (t nil)))
+
+;; True when every shape in the | separated set satisfies block limits.
+(def- block-set-ok? ((set str)) -> bool
+  (block-list-ok? (s/split-char set "|")))
+
+;; True when every byte value in vals fits the device opt-in.
+(def- smem-list-ok? ((vals (list str))) -> bool
+  (cond
+    ((null vals) t)
+    ((let ((n (s/parse-uint (car vals)))) (and n (fx<= n 232448)))
+     (smem-list-ok? (cdr vals)))
+    (t nil)))
+
+;; True when every byte value in the | separated set fits the device opt-in.
+(def- smem-set-ok? ((set str)) -> bool
+  (smem-list-ok? (s/split-char set "|")))
+
+;; True when observed width bits never demand more than the emitter declared
+;; at any parameter position.
+(def- width-compat? ((w str) (o str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len w)) t)
+    ((fx>= i (len o)) t)
+    ((or (not (fx= (byte o i) 49)) (not (fx= (byte w i) 52)))
+     (width-compat? w o (fx+ i 1)))
+    (t nil)))
+
+;; Exact GPU coverage in the legacy corpus. Most entries ran on all four SMs;
+;; eight were emitted but never launched, and the specialized routes ran on fewer.
+(def- expected-mask ((name str) (mod str)) -> i64
+  (cond
+    ((member name '("fa4_fwd_bf16_bhsd_b256_d128" "fa4_fwd_bf16_bshd_b256_d128" "fa4_fwd_fp8_bhsd_b256_d128"
+                    "alien_hopper_res_rmsnorm_bf16_d8192" "alien_sk_bf16_w4" "alien_sk_f32_nn_16x32"
+                    "alien_sk_f32_nt_16x32" "alien_sk_bf16_gemm_swiglu_128x80")) 0)
+    ((member name '("alien_hopper_res_rmsnorm_bf16_gen" "alien_sk_f32_gemv_nn")) 4)
+    ((equal name "alien_sk_bf16_gemm_swiglu_m32") 7)
+    ((member mod '("b128bf16" "fa4" "cg2")) 8)
+    ((equal mod "b128fp8") 14)
+    (t 15)))
+
+;; Checks the launch-contract invariants of one fixture row. Returns count.
+(def- check-row ((row str)) -> i64 !io
+  (let* ((ar (a-of row))
+         (w (w-of row))
+         (o (o-of row))
+         (g (g-of row))
+         (x (x-of row)))
+    (fx+ (fx+ (chk! (and (fx= (len w) ar) (or (fx= (len o) 0) (fx= (len o) ar)))
+                (cat "arity shape of " (n-of row)))
+             (chk! (width-compat? w o 0) (cat "width compat of " (n-of row))))
+         (fx+ (fx+ (chk! (and (fx= g (expected-mask (n-of row) (m-of row)))
+                         (equal (fx= g 0) (fx= x 0)))
+                    (cat "mask of " (n-of row)))
+                  (chk! (block-set-ok? (b-of row)) (cat "blocks of " (n-of row))))
+              (+ (chk! (smem-set-ok? (s-of row)) (cat "smem of " (n-of row)))
+                 (chk! (fx= (tp-of row) (if (equal (m-of row) "cg2") 1 0))
+                       (cat "launch API of " (n-of row))))))))
+
+;; Sums chk! over all fixture rows. Returns check count.
+(def- count-rows ((rows (list str)) (n i64)) -> i64 !io
+  (if (null rows)
+    n
+    (count-rows (cdr rows) (fx+ n (check-row (car rows))))))
+
+;; Count only entries with an observed launch, not those that only loaded.
+(def- launched-count ((rows (list str)) (n i64)) -> i64
+  (if (null rows) n (launched-count (cdr rows) (+ n (if (fx> (g-of (car rows)) 0) 1 0)))))
+
+;; Compare the recorded launching set to both production registries, accounting
+;; for registered names that made no inventory-kernel launch in the corpus.
+(def- check-verbs () -> i64 !io
+  (let* ((verbs (s/sort-strings (fix/record-verbs)))
+         (other '("FLASH_ATTN_PREPARE" "FLASH_ATTN_FP8_PREPARE" "XFORM_BF16_GEMV"
+                  "XFORM_POS_SET" "XFORM_STATIC_WEIGHTS" "XFORM_ZERO"))
+         (live (s/sort-strings (append (flash/flash-verb-names) (xform/xform-verb-names)))))
+    (+ (chk! (fx= (len verbs) 40) "40 launching verbs")
+       (chk! (equal live (s/sort-strings (append verbs other))) "exact FlashAttention/XFORM verb names"))))
+
+;; Snapshot the parsed launch sources, not their formatting or comments. Unlike
+;; the trace reduction, this also sees changes to branches not replayed here.
+(def- check-launch-sources ((pins (list any)) (n i64)) -> i64 (!io !fs-ro)
+  (if (null pins)
+    n
+    (let* ((pin (car pins)) (path (cat "ext/ml/rt_aln/" (car pin) ".aln"))
+           (actual (c/sha256-hex (format-sexp (parse-lisp (read-file path)))))
+           (expected (cdr pin)))
+      (check-launch-sources (cdr pins)
+        (fx+ n (chk! (equal actual expected)
+          (cat "launch source " path ": parsed SHA-256 is " actual ", expected " expected ". "
+               "Review the launch changes with git diff <last-verified-rev> -- " path ". "
+               "If intentional, update affected launch expectations and replace the SHA-256 pin for "
+               (car pin) " in launch-pins with " actual ", then rerun this suite.")))))))
+
+;; Fingerprints of the production FlashAttention/XFORM and Hopper launch ASTs.
+(def- launch-pins () -> (list any)
+  (list
+    (cons "cuda/cuda_attn_flash" "3d57de9c3c352f22f373c1cb6806ef9bffa4d0b0a4442e4155420ebd9b288ba2")
+    (cons "cuda/cuda_attn_ops" "fee9948c60e7f2df6c456487713ab095e76e5bca3cc4d94340778fa445f51d81")
+    (cons "cuda/cuda_attn_ctx" "2e1ea005ae1f9b87983ad27a53fabd5b6b9c12dd026b76196dc825e5d3a83414")
+    (cons "hopper/hopper_wgmma_tma" "5e9be543acb0fd7ecd51c37c022ceb2ffff2b5ff23b1c386ef5b3dea4c2e5ade")))
+
+;; Record the exact function attributes, including kernels that only loaded.
+(def- check-attr-rows ((attrs (list any)) (rows (map str str)) (texts (list str))) -> (list str) !io
+  (if (null attrs)
+    (reverse texts)
+    (let* ((a (car attrs)) (name (car a)) (id (cadr a)) (bytes (nth 2 a))
+           (row (get-or rows name "")) (smem (str bytes)))
+      (chk! (and (not (equal row "")) (= id 8)
+                 (or (fx= (g-of row) 0) (member smem (s/split-char (s-of row) "|"))))
+            (cat "attribute versus launch row for " name))
+      (check-attr-rows (cdr attrs) rows (cons (cat name ":" (str id) ":" smem) texts)))))
+
+;; Replace each C comment with a space, preserving quotes and directive newlines.
+(def- c-uncomment ((src str) (i i64) (n i64) (q i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let* ((j (fx+ i 1)) (ch (byte src i)) (next (if (fx< j n) (byte src j) 0)))
+      (cond
+        ((not (fx= q 0))
+         (let (((out1 !strbuf) (strbuf-push-byte! out ch)))
+           (if (and (fx= ch 92) (fx< j n))
+             (c-uncomment src (fx+ j 1) n q (strbuf-push-byte! out1 next))
+             (c-uncomment src j n (if (fx= ch q) 0 q) out1))))
+        ((and (fx= ch 47) (fx= next 47))
+         (let ((end (bytes-find-byte src (fx+ j 1) 10)))
+           (c-uncomment src (if (fx< end 0) n end) n 0 (strbuf-push-byte! out 32))))
+        ((and (fx= ch 47) (fx= next 42))
+         (let ((end (string-find src "*/" (fx+ j 1))))
+           (if (fx< end 0)
+             (error "unterminated C header comment")
+             (c-uncomment src (fx+ end 2) n 0 (strbuf-push-byte! out 32)))))
+        (t (c-uncomment src j n (if (or (fx= ch 34) (fx= ch 39)) ch 0) (strbuf-push-byte! out ch)))))))
+
+;; Consume one integer token, bounded to the 32-bit CUDA constant domain.
+(def- c-literal-go ((tok str) (i i64) (base i64) (n i64) (seen bool)) -> i64
+  (let* ((ch (if (fx< i (len tok)) (byte tok i) 0))
+         (d (cond ((and (fx>= ch 48) (fx<= ch 57)) (fx- ch 48))
+                  ((and (fx>= ch 65) (fx<= ch 70)) (fx- ch 55))
+                  ((and (fx>= ch 97) (fx<= ch 102)) (fx- ch 87))
+                  (t 16))))
+    (cond
+      ((fx> n 4294967295) -1)
+      ((fx< d base) (c-literal-go tok (fx+ i 1) base (fx+ (fx* n base) d) t))
+      ((and seen (member (sub tok i (len tok))
+                         '("" "u" "U" "l" "L" "ll" "LL" "ul" "uL" "Ul" "UL" "lu" "lU" "Lu" "LU"
+                           "ull" "uLL" "Ull" "ULL" "llu" "llU" "LLu" "LLU"))) n)
+      (t -1))))
+
+;; Accept only a decimal, octal, or hex C integer literal with a standard suffix.
+(def- c-literal ((tok str)) -> i64
+  (cond ((or (s/starts-with tok "0x") (s/starts-with tok "0X")) (c-literal-go tok 2 16 0 nil))
+        ((s/starts-with tok "0") (c-literal-go tok 0 8 0 nil))
+        (t (c-literal-go tok 0 10 0 nil))))
+
+;; Read an entire object-macro or enum assignment line, allowing one enum comma.
+(def- c-constant-line ((line str)) -> (pair str i64)
+  (let ((text (s/trim line)))
+    (if (s/starts-with text "#")
+      (let ((ws (s/split-ws (sub text 1 (len text)))))
+        (if (and (not (null (cdr ws))) (equal (car ws) "define"))
+          (cons (cadr ws) (if (fx= (len ws) 3) (c-literal (nth 2 ws)) -1))
+          (cons "" -1)))
+      (let* ((eq-at (s/index-of text "=")) (start (fx+ eq-at 1)))
+        (if (or (fx< eq-at 0) (string-eq-at text eq-at "=="))
+          (cons "" -1)
+          (let* ((end (if (s/ends-with text ",") (fx- (len text) 1) (len text)))
+                 (rhs (s/trim (sub text start end))))
+            (cons (s/trim (sub text 0 eq-at)) (c-literal rhs))))))))
+
+;; Retain only pinned declarations; a duplicate or malformed RHS cannot match.
+(def- c-constant-lines ((lines (list str)) (pins (map str i64)) (found (map str i64))) -> (map str i64)
+  (if (null lines)
+    found
+    (let* ((kv (c-constant-line (car lines))) (name (car kv)))
+      (c-constant-lines (cdr lines) pins
+        (if (has pins name) (put found name (if (has found name) -1 (cdr kv))) found)))))
+
+;; Join C continuation lines before stripping comments and reading declarations.
+(def- c-constants ((raw str) (pins (map str i64))) -> (map str i64)
+  (let* ((src (s/replace-all (s/replace-all raw "\\\r\n" "") "\\\n" ""))
+         (code (c-uncomment src 0 (len src) 0 (strbuf-new (len src)))))
+    (c-constant-lines (s/split-lines code) pins (map))))
+
+;; Exercise full RHS validation without modifying the legacy headers at runtime.
+(def- check-c-constant-cases () -> i64 !io
+  (let ((pins (map "SMEM" 165888)))
+    (+ (chk! (equal pins (c-constants "/* ignored\n#define SMEM 1\n*/\n# define SMEM 165888u /* block */ // end\n" pins))
+             "C macro accepts suffix and strips comments")
+       (chk! (equal pins (c-constants "  SMEM = 165888ULL, /* block */\n" pins))
+             "C enum accepts suffix and final comma")
+       (chk! (not (equal pins (c-constants "#define SMEM 165888 + 1024\n" pins))) "C macro rejects addition")
+       (chk! (not (equal pins (c-constants "#define SMEM 165888 << 1\n" pins))) "C macro rejects shift")
+       (chk! (not (equal pins (c-constants "  SMEM = 165888 + 4096,\n" pins))) "C enum rejects addition")
+       (chk! (not (equal pins (c-constants "#define SMEM 165888, 1\n" pins))) "C macro rejects comma")
+       (chk! (not (equal pins (c-constants "#define SMEM 165888/**/u\n" pins))) "C comments separate tokens"))))
+
+;; Read the actual legacy declarations and name any missing or changed value.
+(def- check-c-header ((file str) (pins (map str i64))) -> i64 (!io !fs-ro)
+  (let* ((found (c-constants (read-file (cat "ext/ml/" file)) pins))
+         (bad (hc/lfilter (lambda (name) (not (= (get pins name) (get-or found name -1)))) (map-keys pins))))
+    (if (null bad)
+      1
+      (let ((name (car bad)))
+        (chk! nil (cat "exact CUDA constants in " file ": " name ": expected " (str (get pins name))
+                       ", got " (if (has found name) (str (get found name)) "missing")
+                       " (-1 means invalid or duplicate literal)"))))))
+
+;; Compare the recorded attribute tuples and their CUDA/FA4 constants.
+(def- check-function-attrs ((rows (map str str))) -> i64 (!io !fs-ro)
+  (let* ((attrs (fix/function-attrs)) (texts (check-attr-rows attrs rows nil)))
+    (+ (len texts)
+       (chk! (fx= (len attrs) 27) "27 recorded function attributes")
+       (chk! (equal (c/sha256-hex (string-join texts "\n"))
+                    "a1fa7c94dd90346fc87f4bc8421a271c6ee34e6d1bd9991bca0b4913af52e600")
+             "exact recorded function attributes")
+       (check-c-header "rt_device_abi.h"
+         (map "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES" 8
+              "CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT" 9))
+       (check-c-header "rt_cuda_flash_fa4_sm100.h"
+         (map "RT_FA4_ATTR_MAX_DYN_SMEM" 8 "RT_FA4_SMEM_FWD_BF16" 165888 "RT_FA4_SMEM_FWD_BF16_B256" 199680
+              "RT_FA4_SMEM_FWD_FP8" 149504 "RT_FA4_SMEM_FWD_FP8_B256" 166912 "RT_FA4_SMEM_BWD_BF16" 232448))
+       (check-c-header "rt_cuda_flash_fa4_cg2_sm100.h"
+         (map "RT_FA4_CG2_SMEM_FWD_BF16" 231424 "RT_FA4_CG2_SMEM_FWD_FP8" 165888 "RT_FA4_CG2_LAUNCH_ATTR_CLUSTER_DIM" 4))
+       (check-c-header "rt_cuda_flash_bwd_v2.h" (map "RT_FLASH_BWD_V2_SMEM" 150016))
+       (check-c-constant-cases))))
+
+;; Append a driver event to the reverse trace without dropping duplicates.
+(def- trace-add ((state (map sym any)) (event (list any))) -> (map sym any)
+  (put state 'trace (cons event (get-or state 'trace nil))))
+
+;; One actor holds the session bag and the current request's ordered driver log.
+(def- fa4-recorder ((state (map sym any))) -> any !actors
+  (recv-match
+    ((list 'get sender key) (send sender (get-or state key nil)) (fa4-recorder state))
+    ((list 'put sender key value) (send sender t) (fa4-recorder (put state key value)))
+    ((list 'reset-trace sender)
+     (send sender t)
+     (fa4-recorder (put (put state 'trace nil) 'next-tmap 4096)))
+    ((list 'record sender event)
+     (send sender t)
+     (fa4-recorder (trace-add state event)))
+    ((list 'encode sender args)
+     (let ((descriptor (get state 'next-tmap)))
+       (send sender (cons 'ok descriptor))
+       (fa4-recorder (put (trace-add state (cons 'tensor-map args)) 'next-tmap (+ descriptor 128)))))
+    ((list 'stop sender) (send sender t))))
+
+;; Synchronously advances the per-session mock without storing effectful closures.
+(def- record-call ((cell any) (op sym) (args (list any))) -> any !actors
+  (send cell (cons op (cons (self) args)))
+  (recv-match (reply reply)))
+
+;; Bind an actual module lookup to a nonzero handle derived from the fixture.
+(def- entry-handle ((index (map str str)) (mod i64) (name str)) -> i64
+  (let ((row (get-or index name "")))
+    (if (or (and (= mod 1) (equal (m-of row) "fa4"))
+            (and (= mod 2) (equal (m-of row) "cg2")))
+      (+ 1 (flash-name-offset (fix/flash-names) name 0))
+      (error (cat "unexpected FA4 module/entry lookup: " name)))))
+
+;; Offset of a known entry in the stable fixture name list.
+(def- flash-name-offset ((names (list str)) (name str) (n i64)) -> i64
+  (cond ((null names) (error (cat "unresolved FA4 entry " name)))
+        ((equal (car names) name) n)
+        (t (flash-name-offset (cdr names) name (fx+ n 1)))))
+
+;; Translate the mock function handle to its fixture name; keep all other args.
+(def- launch-record ((op sym) (args (list any))) -> (list any)
+  (cons op (cons (nth (- (car args) 1) (fix/flash-names)) (cdr args))))
+
+;; Typed session operation used by production FA4 prepare and launch.
+(def- fa4-driver ((cell any) (index (map str str)) (variant sym) (op sym) (args (list any))) -> any !actors
+  (case op
+    ((rt-is-cuda cu-loaded?) t)
+    ((cu-mock? cu-capturing? deterministic?) nil)
+    (cu-sym? (member (car args) '("cuLaunchKernelEx" "cuTensorMapEncodeTiled" "cuFuncSetAttribute")))
+    (ptx-built? (member (car args) '("fa4_sm100" "fa4_cg2_sm100")))
+    (rt-stream 5)
+    (env (cond ((equal (car args) "ALIEN_ML_FA4_B256") (if (eq variant 'b256) "1" "0"))
+               ((equal (car args) "ALIEN_ML_FA4_CG2") (if (eq variant 'cg2) "1" "0"))
+               (t nil)))
+    (max-smem-optin 232448)
+    (device-attr (cons 'ok (case (car args) (75 10) (76 0) (16 152) (else (error "unexpected device attribute")))))
+    (state-get (record-call cell 'get args))
+    (state-put! (record-call cell 'put args))
+    (cu-module-load (cons 'ok (cond ((equal (car args) "fa4_sm100") 1)
+                                   ((equal (car args) "fa4_cg2_sm100") 2)
+                                   (t (error "unexpected FA4 module")))))
+    (cu-module-get-fn (cons 'ok (entry-handle index (car args) (cadr args))))
+    ((cu-func-set-attr launch-ptx! launch-ptx-ex!)
+     (record-call cell 'record (list (launch-record op args)))
+     0)
+    (cu-tensor-map-encode (record-call cell 'encode (list args)))
+    (cuda-launches++! (record-call cell 'record (list (cons op args))) 0)
+    (else (error (cat "unexpected FA4 driver call: " (str op))))))
+
+;; Use distinct batch, head, and sequence dimensions to expose argument swaps.
+(def- fa4-shape ((variant sym)) -> (list i64)
+  (case variant (cg2 '(3 8 4 1024 1280 128)) (b256 '(3 8 4 512 640 128))
+                (bwd '(3 8 4 256 320 128)) (else '(3 8 4 128 208 128))))
+
+;; Issue one valid request, forcing variants absent from the legacy launches too.
+(def- run-fa4 ((cell any) (index (map str str)) (kind sym) (variant sym) (bshd i64)) -> any !actors
+  (let* ((b16 '(1048576 2097152 3145728 4194304 5242880 6291456))
+         (shape (fa4-shape variant)))
+    (case kind
+      (bf16 (hb/hopper-blackwell-fa4-try-bf16-fwd
+              (lambda (op args) (fa4-driver cell index variant op args)) b16 shape 0.125 1 bshd))
+      (fp8 (hb/hopper-blackwell-fa4-try-fp8-fwd
+             (lambda (op args) (fa4-driver cell index variant op args)) (hc/ltake 5 b16) shape 0.125 2.0 1))
+      (bwd (hb/hopper-blackwell-fa4-try-bf16-bwd
+             (lambda (op args) (fa4-driver cell index variant op args)) (append b16 '(7340032 8388608 9437184)) shape 0.125 1 bshd))
+      (else (error "unknown FA4 request kind")))))
+
+;; One exact driver tuple per kernel. The B256 smem comes from the C launch
+;; plan and attribute, not the placeholder zero in the unlaunched legacy rows.
+(def- fa4-cases () -> (list any)
+  '((bf16 base 0 "fa4_fwd_bf16_bhsd_d128" 24 1 192 165888)
+    (bf16 base 1 "fa4_fwd_bf16_bshd_d128" 24 1 192 165888)
+    (bf16 b256 0 "fa4_fwd_bf16_bhsd_b256_d128" 48 1 320 199680)
+    (bf16 b256 1 "fa4_fwd_bf16_bshd_b256_d128" 48 1 320 199680)
+    (fp8 base 0 "fa4_fwd_fp8_bhsd_d128" 24 1 192 149504)
+    (fp8 b256 0 "fa4_fwd_fp8_bhsd_b256_d128" 48 1 320 166912)
+    (bwd bwd 0 "fa4_bwd_bf16_bhsd_d128" 3 24 320 232448)
+    (bwd bwd 1 "fa4_bwd_bf16_bshd_d128" 3 24 320 232448)
+    (bf16 cg2 0 "fa4_fwd_cg2_bf16_bhsd_d128" 96 1 384 231424)
+    (bf16 cg2 1 "fa4_fwd_cg2_bf16_bshd_d128" 96 1 384 231424)
+    (fp8 cg2 0 "fa4_fwd_cg2_fp8_bhsd_d128" 96 1 384 165888)))
+
+;; Build the expected CUDA encoder call from the case's layout and byte strides.
+(def- want-tmap ((bshd i64) (ptr i64) (heads i64) (seq i64) (dtype i64) (row i64)
+                 (box-d i64) (box-s i64) (swizzle i64) (l2 i64)) -> (list any)
+  (let* ((packed (= bshd 0)) (head-stride (* heads row)))
+    (list 'tensor-map
+      (map 'ptr ptr 'dtype dtype 'rank (if packed 3 4)
+           'gdim (if packed (list 128 seq (* 3 heads)) (list 128 heads seq 3))
+           'gstr (if packed (list row (* seq row)) (list row head-stride (* seq head-stride)))
+           'box (if packed (list box-d box-s 1) (list box-d 1 box-s 1))
+           'estr (if packed '(1 1 1) '(1 1 1 1)) 'interleave 0 'swizzle swizzle 'l2 l2 'oob 0))))
+
+;; CUDA descriptor requests in Q, K, V order, plus dO and dQ for backward.
+(def- want-tmaps ((kind sym) (variant sym) (bshd i64)) -> (list any)
+  (let* ((shape (fa4-shape variant)) (sq (nth 3 shape)) (sk (nth 4 shape))
+         (cg2 (eq variant 'cg2)) (l2 (if cg2 0 2)) (kb (if cg2 64 128)))
+    (if (eq kind 'fp8)
+      (list (want-tmap 0 1048576 8 sq 0 128 128 128 3 l2)
+            (want-tmap 0 2097152 4 sk 0 128 128 kb 3 l2)
+            (want-tmap 0 3145728 4 sk 0 128 (if cg2 64 128) 128 (if cg2 2 3) l2))
+      (let ((qkv (list (want-tmap bshd 1048576 8 sq 9 256 64 128 3 l2)
+                       (want-tmap bshd 2097152 4 sk 9 256 64 kb 3 l2)
+                       (want-tmap bshd 3145728 4 sk 9 256 64 128 3 l2))))
+        (if (eq kind 'bwd)
+          (append qkv (list (want-tmap bshd 4194304 8 sq 9 256 64 128 3 2)
+                            (want-tmap bshd 7340032 8 sq 7 512 32 128 3 0)))
+          qkv)))))
+
+;; Literal CUDA argument order; descriptors get distinct identities from encode.
+(def- want-params ((kind sym) (variant sym)) -> (list any)
+  (let* ((cg2 (eq variant 'cg2))
+         (tmaps (if (eq kind 'bwd) '((tmap 4096) (tmap 4224) (tmap 4352) (tmap 4480) (tmap 4608))
+                   '((tmap 4096) (tmap 4224) (tmap 4352))))
+         (inputs (if cg2 '((ptr 1048576) (ptr 2097152) (ptr 3145728)) nil))
+         (outputs (case kind
+                    (bf16 '((ptr 4194304) (ptr 5242880) (ptr 6291456)))
+                    (fp8 '((ptr 4194304) (ptr 5242880)))
+                    (else '((ptr 5242880) (ptr 6291456) (ptr 8388608) (ptr 9437184)))))
+         (dims (hc/lmap (lambda (n) (list 'i32 n)) (hc/ltake 5 (fa4-shape variant))))
+         (scales (if (eq kind 'fp8) '((f32bits 1040187392) (f32bits 1073741824)) '((f32bits 1040187392)))))
+    (append tmaps inputs outputs dims scales '((i32 1)))))
+
+;; The required attributes come from the historical CUDA fixture, not the mock.
+(def- fa4-attrs ((attrs (list any))) -> (list any)
+  (cond ((null attrs) nil)
+        ((s/starts-with (car (car attrs)) "fa4_")
+         (cons (cons 'cu-func-set-attr (car attrs)) (fa4-attrs (cdr attrs))))
+        (t (fa4-attrs (cdr attrs)))))
+
+;; Compare the attribute prefix as a multiset; order matters across phases.
+(def- check-attr-prefix ((got (list any)) (want (list any)) (name str)) -> i64 !io
+  (let* ((fmt (lambda (a) (format-sexp a)))
+         (prefix (hc/ltake (len want) got)))
+    (chk! (equal (s/sort-strings (hc/lmap fmt prefix)) (s/sort-strings (hc/lmap fmt want)))
+          (cat "CUDA FA4 function attributes before launch for " name ": got " (format-sexp prefix)))))
+
+;; Check ordered descriptor requests, one full launch, then one counter call.
+(def- check-fa4-trace ((c (list any)) (row str) (trace (list any)) (attrs (list any))) -> i64 !io
+  (let* ((kind (car c)) (variant (cadr c)) (name (nth 3 c)) (cg2 (eq variant 'cg2))
+         (maps (want-tmaps kind variant (nth 2 c))) (params (want-params kind variant))
+         (launch (append (list (if cg2 'launch-ptx-ex! 'launch-ptx!)
+                               name (nth 4 c) (nth 5 c) 1 (nth 6 c) 1 1 (nth 7 c) 5)
+                         (if cg2 '(((cluster-dim 2 1 1))) nil) (list params)))
+         (after-attrs (hc/ldrop (len attrs) trace))
+         (got-maps (hc/ltake (len maps) after-attrs))
+         (after-maps (hc/ldrop (len maps) after-attrs)))
+    (+ (if (null attrs) 0 (check-attr-prefix trace attrs name))
+       (chk! (equal got-maps maps) (cat "CUDA tensor maps for " name ": got " (format-sexp got-maps)))
+       (chk! (and (fx= (len params) (a-of row)) (equal (car after-maps) launch))
+             (cat "CUDA launch for " name ": got " (format-sexp (car after-maps))))
+       (chk! (equal (cdr after-maps) '((cuda-launches++!)))
+             (cat "CUDA launch counter after launch for " name ": got " (format-sexp (cdr after-maps)))))))
+
+;; Replay in one session so only the first launch may initialize the modules.
+(def- replay-fa4 ((cases (list any)) (cell any) (index (map str str)) (attrs (list any)) (n i64)) -> i64 (!actors !io)
+  (if (null cases)
+    n
+    (let* ((c (car cases)) (name (nth 3 c)))
+      (record-call cell 'reset-trace nil)
+      (let* ((rc (run-fa4 cell index (car c) (cadr c) (nth 2 c)))
+             (trace (reverse (record-call cell 'get '(trace))))
+             (checks (check-fa4-trace c (get-or index name "") trace attrs)))
+        (replay-fa4 (cdr cases) cell index nil
+          (+ n checks (chk! (equal rc '(ok . 1)) (cat "launch result for " name ": got " (format-sexp rc)))))))))
+
+;; Run and verify all eleven FA4 production paths against the recording driver.
+(def- check-fa4-launches ((index (map str str))) -> i64 (!actors !io)
+  (let* ((cell (spawn (lambda () (fa4-recorder (map))) nil))
+         (n (replay-fa4 (fa4-cases) cell index (fa4-attrs (fix/function-attrs)) 0)))
+    (record-call cell 'stop nil)
+    n))
+
+;; The full check driver. Emit each PTX module only once.
+(def main () -> i64 (!io !fs-ro !actors)
+  (let* ((rows (fix/flash-rows)) (names (fix/flash-names))
+         (n0 (chk! (and (fx= (len rows) 131) (fx= (len names) 131)) "131 kernel rows and names"))
+         (index (row-index rows (name-index names (map)) (map)))
+         (n1 (+ (count-rows rows 0) (chk! (fx= (launched-count rows 0) 123) "123 historically launched kernels")))
+         (n2 (chk! (equal (c/sha256-hex (string-join rows "\n"))
+                          "9c63929046e1ccb324ae1c05e88267df960bf45f9d918e761c5198fe1ead4df3")
+                   "exact historical launch rows"))
+         (n3 (check-verbs))
+         (n4 (check-launch-sources (launch-pins) 0))
+         (n5 (check-function-attrs index))
+         (n6 (check-fa4-launches index))
+         (mods (modules))
+         (n7 (chk! (fx= (len mods) 15) "15 modules emitted"))
+         (n8 (count-modules mods index (module-counts rows (map)) 0)))
+    (print (cat "[PASS] p3_flash_xform_trace_test: "
+                (str (+ n0 n1 n2 n3 n4 n5 n6 n7 n8 (len names) (* 2 (len rows)))) " checks"))
+    0))
