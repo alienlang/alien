@@ -2858,11 +2858,97 @@
          (check-lit-boundary "seq-u8-lit l=257 m=32" 27 8 1 257 32)
          (check-log6-state63))))
 
-;; Tests unsigned XXH64 values as well as parsing and history semantics.
+;; Checks one joined stream through the sequential decoder and the parallel one at 4 and 16 threads: `want` bytes, or the exact error.
+(def- joined-case ((label str) (s str) (cap i64) (ok? bool) (want str)) -> bool
+  (let ((one (z/decompress-limits s cap 8388608)) (four (z/zstd-decompress-opts-par s cap 8388608 4))
+        (many (z/zstd-decompress-opts-par s cap 8388608 16)))
+    (if ok? (and (expect label one want) (expect label four want) (expect label many want))
+      (and (reject label one want) (reject label four want) (reject label many want)))))
+
+;; A `zstd -3 --no-content-size` frame of 512 KiB of repeated text, and a frame of four raw 128 KiB blocks, also without a size.
+(def- joined-text-frame () -> str
+  (hex "28b52ffd00480c0200740354686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f67203031323334353637383920010067fcaf7305054c000008630100fcff3910024c0000086e0100fcff3910024d000008750100fcff391002"))
+(def- joined-raw-frame () -> str
+  (cat (hex "28b52ffd0050000010") (b/repeat-byte 77 131072) (hex "000010") (b/repeat-byte 78 131072)
+       (hex "000010") (b/repeat-byte 79 131072) (hex "010010") (b/repeat-byte 80 131072)))
+
+;; Two raw frames ahead of 100 text frames, 51 MiB in all, whose start hides how much the rest expands. The runner bounds its
+;; allocation: doubling the joined buffer allocates about 250 MB with a 64 KiB nursery, steps of 1/16 over 800 MB.
+(def joined-mixed-start-allocation () -> str
+  (let ((raw (joined-raw-frame)) (txt (joined-text-frame)))
+    (match (z/decompress (cat raw raw (b/repeat-pattern txt (fx* (len txt) 100))))
+      ((res/Ok d) (if (and (fx= (len d) 53477376) (= (z/xxh64 d) 811285262133070040)) "ZSTD_JOINED_BOUNDS_OK" "FAIL mixed start"))
+      ((res/Err e) e))))
+
+;; Two 512 KiB text frames ahead of 2,000 empty ones, 1 MiB in all. The runner bounds the live heap: the ratio of the first two
+;; projects far more than the 64 MiB cap onto the empty frames, and that guess must not size the joined buffer.
+(def joined-small-output-memory () -> str
+  (let ((txt (joined-text-frame)))
+    (match (z/decompress (cat txt txt (b/repeat-pattern (hex "28b52ffd2000010000") 18000)))
+      ((res/Ok d) (if (and (fx= (len d) 1048576) (= (z/xxh64 d) 7133050706380648688)) "ZSTD_JOINED_BOUNDS_OK" "FAIL small output"))
+      ((res/Err e) e))))
+
+;; A header that declares 80 MiB behind 128 RLE frames which fill the 64 MiB cap exactly. The runner bounds the live heap: the
+;; declared size alone proves the overrun, although its window is over the limit too, so no joined output may be held.
+(def joined-declared-bomb-memory () -> str
+  (let* ((rle (mk-zstd-nofcs-512k 65)) (s (cat (b/repeat-pattern rle (fx* (len rle) 128)) (hex "28b52ffda000000005")))
+         (lim (b/limit-message 67108864)))
+    (if (and (reject "declared bomb" (z/decompress s) lim) (reject "declared bomb T4" (z/zstd-decompress-par s 4) lim))
+      "ZSTD_JOINED_BOUNDS_OK" "FAIL declared bomb")))
+
+;; Joined multi-frame output: sized from headers when they prove the total, otherwise grown to at most twice the last size by the
+;; ratio of the latest frame, and never kept for a stream that must overrun its cap, whose earliest frame error still wins.
+(def- joined-output-regressions () -> bool
+  (let* ((txt (joined-text-frame))
+         (txt-exp (b/repeat-pattern "The quick brown fox jumps over the lazy dog 0123456789 " 524288))
+         (rle (mk-zstd-nofcs-512k 65)) (rle-exp (b/repeat-byte 65 524288))
+         ;; The same RLE frame with a checksum flag and a wrong checksum, and one cut inside its last block header.
+         (bad-chk (cat (sub rle 0 4) (bytes-byte 4) (sub rle 5 (len rle)) "ABCD"))
+         (raw (mk-seq-bytes 0 60000 37 13 (u8-vec-make 60000 0)))
+         (sized (match (ze/zstd-compress-opts-par raw 3 65536 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (skip (hex "502a4d180300000058595a")) (empty (hex "28b52ffd2000010000"))
+         (rle6 (b/repeat-pattern rle (fx* (len rle) 6))) (rle129 (b/repeat-pattern rle (fx* (len rle) 129)))
+         (txt3 (cat txt txt txt)) (txt3-exp (cat txt-exp txt-exp txt-exp))
+         (mix (cat txt txt skip sized empty txt rle sized skip)) (mix-exp (cat txt-exp txt-exp raw txt-exp rle-exp raw))
+         ;; A highly compressible start projects far more output than the plain frames behind it deliver.
+         (skew (cat rle rle rle (b/repeat-pattern sized (fx* (len sized) 5)) txt))
+         (skew-exp (cat rle-exp rle-exp rle-exp raw raw raw raw raw txt-exp))
+         ;; Ten compressed 20-byte frames without a size, each block allowed 1 KiB, and 1,040 RLE frames of 64 KiB (65 MiB).
+         (tiny (hex "28b52ffd00002d00004d01005a00")) (tiny-exp (b/repeat-byte 90 20))
+         (small (cat rle (b/repeat-pattern tiny (fx* (len tiny) 10)))) (small-exp (cat rle-exp (b/repeat-pattern tiny-exp 200)))
+         (rle64k (b/repeat-pattern (hex "28b52ffd005003000841") (fx* 10 1040)))
+         ;; Runs of tiny frames around a large one, which the parallel packer reads in batches.
+         (tinies (b/repeat-pattern tiny (fx* (len tiny) 500))) (tinies-exp (b/repeat-byte 90 10000))
+         (raw512 (joined-raw-frame)) (raw512-exp (match (z/decompress raw512) ((res/Ok d) d) ((res/Err e) (error e))))
+         (lim (b/limit-message 0)) (lim64 (b/limit-message 67108864))
+         (huge-fcs (hex "28b52ffda000000005")))
+    (and (joined-case "joined unknown total" txt3 67108864 t txt3-exp)
+         (joined-case "joined total at the cap" txt3 1572864 t txt3-exp)
+         (joined-case "joined total past the cap" txt3 1572863 nil lim)
+         (joined-case "joined mixed frames" mix 67108864 t mix-exp)
+         (joined-case "joined mixed frames at the cap" mix (len mix-exp) t mix-exp)
+         (joined-case "joined mixed frames past the cap" mix (fx- (len mix-exp) 1) nil lim)
+         (joined-case "joined skewed ratio" skew 67108864 t skew-exp)
+         (joined-case "joined exact total at the cap" rle6 3145728 t (b/repeat-byte 65 3145728))
+         (joined-case "joined exact total past the cap" rle6 3145727 nil lim)
+         (joined-case "joined short blocks at the cap" small 524488 t small-exp)
+         (joined-case "joined sized frames at the cap" (cat rle6 sized (hex "28b52ffd2014a300005a")) 3205748 t
+           (cat (b/repeat-byte 65 3145728) raw tiny-exp))
+         (joined-case "bomb of many frames" rle64k 67108864 nil lim64)
+         (joined-case "bomb behind a bad checksum" (cat rle6 bad-chk rle129) 67108864 nil "zstd: content checksum mismatch")
+         (joined-case "bomb ahead of junk" (cat rle129 "junk") 67108864 nil lim64)
+         (joined-case "bomb with a bad checksum past the cap" (cat rle129 bad-chk) 67108864 nil lim64)
+         (joined-case "bomb by declared size" (cat txt3 huge-fcs) 67108864 nil lim64)
+         (joined-case "bomb by declared size past a full cap" (cat (sub rle129 0 (fx* (len rle) 128)) huge-fcs) 67108864 nil lim64)
+         (joined-case "joined raw start" (cat raw512 raw512 txt3 txt3) 67108864 t (cat raw512-exp raw512-exp txt3-exp txt3-exp))
+         (joined-case "joined tiny frames around a large one" (cat tinies txt tinies) 544288 t (cat tinies-exp txt-exp tinies-exp))
+         (joined-case "truncated tail after 1 MiB" (cat txt3 (sub rle 0 12)) 67108864 nil "zstd: truncated block header")
+         (reject "bomb with a dictionary" (z/decompress-dict rle129 "raw-dictionary" 67108864 8388608) lim64)
+         (expect "joined frames with a dictionary" (z/decompress-dict mix "raw-dictionary" 67108864 8388608) mix-exp))))
 
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants) (p9-pair-regressions) (zstd-seq-fast-lit-regressions) (huff-fse-tail-regressions)
+  (if (and (frames) (entropy) (limits) (joined-output-regressions) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants) (p9-pair-regressions) (zstd-seq-fast-lit-regressions) (huff-fse-tail-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

@@ -87,6 +87,28 @@
                                 (b/limit-message 67108864) 5 5000000000)))
       (report "zstd" scale bomb declared))))
 
+;; Best time of five to reject one frame ahead of a million empty blocks with four threads, or -1 for a wrong error.
+(def- scan-bomb ((head str) (cap i64) (message str)) -> i64 !io
+  (best-bomb (lambda ((s str)) -> (r/Result str str) (z/zstd-decompress-opts-par s cap 8388608 4))
+             (cat (hex head) (b/repeat-byte 0 3000000) (hex "010000")) message 5 5000000000))
+
+;; The parallel decoder's size scan must stop at the declared size (1 GiB), block (2 KiB for a 1 KiB cap), block type or
+;; foreign dictionary ID (alone and behind a valid frame) that already dooms a frame. Walking the million empty blocks behind
+;; it takes about 5 ms, stopping takes microseconds.
+(def zstd-scan-bombs () -> str !io
+  (let* ((declared (scan-bomb "28b52ffdc0500000004000000000" 67108864 (b/limit-message 67108864)))
+         (block (scan-bomb "28b52ffd005002400041" 1024 (b/limit-message 0)))
+         (kind (scan-bomb "28b52ffd0050060000" 67108864 "zstd: reserved block type"))
+         (dict (scan-bomb "28b52ffd015001" 67108864 "zstd: missing or mismatched dictionary ID"))
+         (after (scan-bomb "28b52ffd20010900004128b52ffd015001" 67108864 "zstd: missing or mismatched dictionary ID"))
+         (times (cat " declared=" (str declared) "ns block=" (str block) "ns kind=" (str kind)
+                     "ns dict=" (str dict) "ns after=" (str after) "ns")))
+    (cond ((or (fx< declared 0) (fx< block 0) (fx< kind 0) (fx< dict 0) (fx< after 0))
+           (cat "FAIL zstd scan: wrong error" times))
+          ((or (fx> declared 1000000) (fx> block 1000000) (fx> kind 1000000) (fx> dict 1000000) (fx> after 1000000))
+           (cat "FAIL zstd scan: over 1 ms" times))
+          (t (cat "COMPRESSION_SCALE_OK zstd scan" times)))))
+
 ;; Plaintext of `zstd-four-streams`: `n` letters `a`..`d` drawn from a fixed linear congruential sequence.
 (def- skewed-text ((i i64) (n i64) (x i64) (out !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str out)

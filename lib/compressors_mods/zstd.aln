@@ -105,6 +105,7 @@
 
   ;; Stores validated sizes and checksum mode for one frame, with -1 for no content size.
   ;; block-max is 131072 for single-segment frames (RFC 8878 compressed block bound) else min(window, 131072).
+  ;; No decoder builds one: the Lean extraction copies every struct of this module.
   (struct Header (window i64) (block-max i64) (content-size i64) (cap i64) (message str) (checksum bool)
     (empty (? i64)) (caller-cap i64))
 
@@ -118,69 +119,6 @@
   ;; Pure RFC 8878 block-header validator shared with zstd_seq/emit-u8-direct (proved in Lean 4.36.0).
   (def- validate-block-header ((kind i64) (n i64) (max i64) (cmax i64) (end i64) (send i64)) -> i64
     (seq/validate-block-header kind n max cmax end send))
-
-  ;; Validates both encoded and regenerated block sizes within s[..send) before allowing any writes.
-  (def- block-step-in ((s str) (send i64) (p i64) (o i64) (hd Header) (entropy seq/Entropy) (budget i64)) -> (out/Step seq/Cursor)
-    (if (fx> (fx+ p 3) send) (out/Fail "zstd: truncated block header")
-      (let* ((word (if (fx<= (fx+ p 4) send) (fxand (bytes-u32-at s p) 16777215) (b/le s p 3)))
-             (kind (fxand (fxshr word 1) 3)) (n (fxshr word 3))
-             (last (fx= (fxand word 1) 1)) (q (fx+ p 3)) (end (fx+ q (if (fx= kind 1) 1 n)))
-             (max (b/min-size (header-window hd) 131072)) (cmax (header-block-max hd))
-             (cap (b/min-size (fx+ o max) (header-cap hd)))
-             (msg (if (fx< (fx+ o max) (header-cap hd)) "zstd: block exceeds maximum size" (header-message hd)))
-             (typed (not (null (header-empty hd))))
-             (output-limit (and typed (fx= cap (header-caller-cap hd))))
-             (status (validate-block-header kind n max cmax end send)))
-        (cond ((fx= status 1) (out/Fail "zstd: reserved block type"))
-              ((fx= status 2) (out/Fail "zstd: invalid block size"))
-              ((fx< kind 2)
-               (if (fx> (fx+ o n) cap) (if output-limit (out/Stop (out/OutputLimit)) (out/Fail msg))
-                 (let ((next (after-block last end entropy budget)))
-                   (if (or (fx= kind 0) (fx= n 0))
-                     (out/Sequence next s q n 0 0)
-                     (out/Sequence next s q 1 1 (fx- n 1))))))
-              (t (bind ((err str) (start i64) (tree h/Huff) (lit-u8 u8-vec) (k i64))
-                   (h/literals-u8-budget s q end (seq/entropy-huff entropy) (fx- cap o) msg)
-                   (if (fx> (len err) 0) (if (and output-limit (fx< start 0)) (out/Stop (out/OutputLimit)) (out/Fail err))
-                     (seq/start-sequences-u8-budget s start end last o cap msg lit-u8 k entropy tree budget typed output-limit))))))))
-
-  ;; Validates both encoded and regenerated block sizes for whole-string callers.
-  (def- block-step ((s str) (p i64) (o i64) (hd Header) (entropy seq/Entropy) (budget i64)) -> (out/Step seq/Cursor)
-    (block-step-in s (len s) p o hd entropy budget))
-
-  ;; Checks the frame trailer within `s[..send)`, using the low 32 bits of XXH64 as specified in RFC 8878.
-  (def- trailer-in ((s str) (send i64) (p i64) (cs i64) (chk? bool) (data str)) -> out/BudgetEmit
-    (let ((err (cond ((and (fx>= cs 0) (not (fx= (len data) cs))) "zstd: content size mismatch")
-                     ((and chk? (fx> (fx+ p 4) send)) "zstd: truncated content checksum")
-                     ((and chk? (not (fx= (bytes-xxh64-low data 0 (len data) 0) (bytes-u32-at s p)))) "zstd: content checksum mismatch")
-                     (t ""))))
-      (if (fx> (len err) 0) (out/BInvalid err) (out/BDecoded data (if chk? (fx+ p 4) p)))))
-
-  ;; Decodes one direct (non-empty-budget) frame within `s[..send)` using integer `msg-id` (`0` custom limit, `1` 64 MiB default, `2` FCS mismatch).
-  (def- body-in-direct ((s str) (send i64) (p i64) (win i64) (bmax i64) (declared i64) (hcap i64) (msg-id i64) (chk? bool)
-                        (dict Dictionary) (budget i64)) -> out/BudgetEmit
-    (let ((hint (if (fx< declared 0) 32 (b/min-size declared (b/min-size 16777216 (fxshl (fx- send p) 8))))))
-      (match (seq/expand-frame-direct-c s send (dictionary-content dict) (dictionary-content-start dict)
-               (dictionary-content-u8 dict) win bmax hcap msg-id p (dictionary-entropy dict) hint budget)
-        ((out/BDecoded data next) (trailer-in s send next declared chk? data))
-        (failure failure))))
-
-  ;; Decodes one frame within s[..send) after the caller's window and content limits have been checked.
-  (def- body-in ((s str) (send i64) (p i64) (hd Header) (dict Dictionary) (budget i64)) -> out/BudgetEmit
-    (let ((empty (header-empty hd)) (cap (header-caller-cap hd)) (win (header-window hd)))
-      (if (null empty)
-        (let* ((declared (header-content-size hd))
-               (hint (if (fx< declared 0) 32 (b/min-size declared (b/min-size 16777216 (fxshl (fx- send p) 8))))))
-          (match (seq/expand-frame-direct s send (dictionary-content dict) (dictionary-content-start dict)
-                   (dictionary-content-u8 dict) win (header-block-max hd) (header-cap hd) (header-message hd) p (dictionary-entropy dict) hint budget)
-            ((out/BDecoded data next) (trailer-in s send next declared (header-checksum hd) data))
-            (failure failure)))
-        (let ((open (lambda ((q i64) (e seq/Entropy) (o i64) (left i64)) -> (out/Step seq/Cursor)
-                      (block-step-in s send q o hd e left))))
-          (match (seq/expand-budget s win open p (dictionary-entropy dict)
-                   (b/min-size cap (if (fx< send 16) 64 (fx* 4 send))) budget (fx+ 1 (fx/ cap 1024)) empty)
-            ((out/BDecoded data next) (trailer-in s send next (header-content-size hd) (header-checksum hd) data))
-            (failure failure))))))
 
   ;; Reads the window descriptor into a fixnum without allocating the advertised window.
   (def- window-size ((wd i64)) -> i64
@@ -202,53 +140,44 @@
           ((and (not (fx= id 0)) (not (fx= id dict-id))) 5)
           (t 0)))
 
-  ;; Parses optional fields within s[..send) for direct callers (`empty == nil`, integer `lim-id`: `1` = 64 MiB default, `0` = custom).
-  (def- frame-in-direct ((s str) (send i64) (p i64) (cap i64) (window-cap i64) (lim-id i64) (dict Dictionary) (budget i64)) -> out/BudgetEmit
+  ;; Parses the optional fields after a frame descriptor at `p` (in range), for the direct decoder and the size scan.
+  ;; Returns the header end (`-1` on a reserved descriptor bit, `-2` on truncation), content size or `-1`, window and dictionary ID.
+  (def- hdr-fields ((s str) (send i64) (p i64)) -> (values i64 i64 i64 i64)
+    (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (szc (fxshr flags 6))
+           (idc (fxand flags 3)) (ids (if (fx= idc 3) 4 idc))
+           (fs (if (fx= szc 0) (if one 1 0) (fxshl 1 szc)))
+           (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
+      (cond ((fx> (fxand flags 8) 0) (values -1 0 0 0))
+            ((fx> end send) (values -2 0 0 0))
+            (t (let ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
+                              ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs)))))
+                 (values end n (if one n (window-size (byte s (fx+ p 1)))) (b/le s q ids)))))))
+
+  ;; Checks the header of the frame at `p` within `s[..send)` against the output and window caps, decodes its body, then checks its
+  ;; size and the low 32 bits of its XXH64. `tot` is the caller's whole output cap, which picks the overrun message, except that a
+  ;; declared size below `cap` turns an overrun into an FCS mismatch.
+  (def- frame-in-direct ((s str) (send i64) (p i64) (cap i64) (window-cap i64) (tot i64) (dict Dictionary) (budget i64)) -> out/BudgetEmit
     (if (fx>= p send) (out/BInvalid "zstd: missing frame descriptor")
-      (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (size-code (fxshr flags 6))
-             (id-code (fxand flags 3)) (ids (if (fx= id-code 3) 4 id-code))
-             (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
-             (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs))
-             (herr (cond ((fx> (fxand flags 8) 0) "zstd: reserved frame descriptor bit")
-                         ((fx> end send) "zstd: truncated frame header") (t ""))))
-        (if (fx> (len herr) 0) (out/BInvalid herr)
-          (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
-                          ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
-                 (win (if one n (window-size (byte s (fx+ p 1))))) (id (b/le s q ids))
+      (bind ((end i64) (n i64) (win i64) (id i64)) (hdr-fields s send p)
+        (if (fx< end 0)
+          (out/BInvalid (if (fx= end -1) "zstd: reserved frame descriptor bit" "zstd: truncated frame header"))
+          (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0))
                  (st (validate-frame-params nil one n win cap window-cap id (dictionary-dict-id dict))))
             (if (not (fx= st 0))
-              (out/BInvalid (cond ((fx= st 2) (b/limit-message (if (fx= lim-id 1) 67108864 0))) ((fx= st 4) "zstd: window exceeds limit")
+              (out/BInvalid (cond ((fx= st 2) (b/limit-message tot)) ((fx= st 4) "zstd: window exceeds limit")
                                   (t "zstd: missing or mismatched dictionary ID")))
-              (body-in-direct s send end win (block-max-for-frame one win) n (if (fx< n 0) cap n)
-                              (if (and (fx>= n 0) (fx< n cap)) 2 lim-id)
-                              (fx> (fxand flags 4) 0) dict budget)))))))
-
-  ;; Parses optional fields within s[..send) and enforces the aggregate output and per-frame window budgets.
-  (def- frame-in ((s str) (send i64) (p i64) (cap i64) (window-cap i64) (msg str) (dict Dictionary) (budget i64) (empty (? i64))) -> out/BudgetEmit
-    (if (fx>= p send) (out/BInvalid "zstd: missing frame descriptor")
-      (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (size-code (fxshr flags 6))
-             (id-code (fxand flags 3)) (ids (if (fx= id-code 3) 4 id-code))
-             (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
-             (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
-        (cond ((fx> (fxand flags 8) 0) (out/BInvalid "zstd: reserved frame descriptor bit"))
-              ((fx> end send) (out/BInvalid "zstd: truncated frame header"))
-              (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
-                                  ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
-                        (win (if one n (window-size (byte s (fx+ p 1))))) (id (b/le s q ids))
-                        (typed (not (null empty)))
-                        (st (validate-frame-params typed one n win cap window-cap id (dictionary-dict-id dict))))
-                   (cond ((fx= st 1) (out/Stopped (out/Unsupported "zstd: dictionary frame")))
-                         ((fx= st 2) (if typed (out/Stopped (out/OutputLimit)) (out/BInvalid msg)))
-                         ((fx= st 3) (out/Stopped (out/Unsupported "zstd: window exceeds limit")))
-                         ((fx= st 4) (out/BInvalid "zstd: window exceeds limit"))
-                         ((fx= st 5) (out/BInvalid "zstd: missing or mismatched dictionary ID"))
-                         (t (body-in s send end (make-header win (block-max-for-frame one win) n (if (fx< n 0) cap n)
-                                                             (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
-                                                             (fx> (fxand flags 4) 0) empty cap) dict budget)))))))))
-
-  ;; Parses optional fields for whole-string callers.
-  (def- frame ((s str) (p i64) (cap i64) (window-cap i64) (msg str) (dict Dictionary) (budget i64) (empty (? i64))) -> out/BudgetEmit
-    (frame-in s (len s) p cap window-cap msg dict budget empty))
+              (match (seq/expand-frame-direct-c s send (dictionary-content dict) (dictionary-content-start dict)
+                       (dictionary-content-u8 dict) win (block-max-for-frame one win) (if (fx< n 0) cap n)
+                       (cond ((and (fx>= n 0) (fx< n cap)) 2) ((fx= tot 67108864) 1) (t 0)) end (dictionary-entropy dict)
+                       (if (fx< n 0) 32 (b/min-size n (b/min-size 16777216 (fxshl (fx- send end) 8)))) budget)
+                ((out/BDecoded data next)
+                 (let ((k (len data)))
+                   (cond ((and (fx>= n 0) (not (fx= k n))) (out/BInvalid "zstd: content size mismatch"))
+                         ((fx= (fxand flags 4) 0) (out/BDecoded data next))
+                         ((fx> (fx+ next 4) send) (out/BInvalid "zstd: truncated content checksum"))
+                         ((not (fx= (bytes-xxh64-low data 0 k 0) (bytes-u32-at s next))) (out/BInvalid "zstd: content checksum mismatch"))
+                         (t (out/BDecoded data (fx+ next 4))))))
+                (failure failure))))))))
 
   ;; Skips a skippable frame within s[..send), returning the next offset or -1 on truncation.
   (def- skip-frame-in ((s str) (p i64) (send i64)) -> i64
@@ -257,41 +186,95 @@
         (if (fx> n (fx- send (fx+ p 8))) -1 (fx+ (fx+ p 8) n)))))
 
   ;; Decodes the next nonempty standard frame within s[p..send), skipping skippable and zero-byte frames.
-  (def- next-frame-in ((s str) (send i64) (p i64) (cap i64) (win i64) (lim-id i64) (dict Dictionary) (budget i64))
+  (def- next-frame-in ((s str) (send i64) (p i64) (cap i64) (win i64) (tot i64) (dict Dictionary) (budget i64))
     -> (values str str i64)
     (let ((magic (if (fx<= (fx+ p 4) send) (bytes-u32-at s p) -1)))
       (cond ((fx= p send) (values "" "" send))
             ((fx= magic 4247762216)
-             (match (frame-in-direct s send (fx+ p 4) cap win lim-id dict budget)
+             (match (frame-in-direct s send (fx+ p 4) cap win tot dict budget)
                ((out/BDecoded data q)
-                (if (fx= (len data) 0) (next-frame-in s send q cap win lim-id dict budget) (values "" data q)))
+                (if (fx= (len data) 0) (next-frame-in s send q cap win tot dict budget) (values "" data q)))
                ((out/BInvalid err) (values err "" -1))
                (_ (values "" "" -1))))
             ((fx= (fxand magic 4294967280) 407710288)
              (let ((q (skip-frame-in s p send)))
                (if (fx< q 0) (values "zstd: truncated skippable frame" "" -1)
-                 (next-frame-in s send q cap win lim-id dict budget))))
+                 (next-frame-in s send q cap win tot dict budget))))
             (t (values (if (fx< magic 0) "zstd: truncated frame magic" "zstd: invalid frame magic") "" -1)))))
 
-  ;; Appends remaining nonempty frames directly into one affine `strbuf` (`O(total)` live memory, zero intermediate list).
-  (def- frames-acc ((s str) (send i64) (p i64) (cap i64) (win i64) (lim-id i64) (dict Dictionary) (budget i64) (acc !strbuf))
-    -> (res/Result str str)
-    (bind ((err str) (data str) (q i64)) (next-frame-in s send p cap win lim-id dict budget)
-      (cond ((fx< q 0) (res/Err err))
-            ((fx= (len data) 0) (res/Ok (strbuf-to-str acc)))
-            (t (frames-acc s send q (fx- cap (len data)) win lim-id dict budget (strbuf-push-str! acc data))))))
+  ;; Chooses the capacity of the next joined buffer, which has to hold `need` bytes: the `used` bytes of the last buffer, of capacity
+  ;; `prev`, and what `s[p..q)` decoded to, skipped and empty frames included. The first call passes 0 used bytes and `prev` = `need`,
+  ;; so `s[p..q)` spans the first two nonempty frames. It reads headers ahead (at most 2,048 frames and blocks at the start, none
+  ;; until `need` is 1 MiB, then 16,384) and returns 0 for a stream that must overrun `tot`. Otherwise it estimates the total at the
+  ;; ratio of `s[p..q)` plus 1/16 and keeps that between 1.5 and just under 2 times `prev`. So copying stays linear, a high ratio at
+  ;; the start cannot reserve the whole limit, and a buffer filled past the old size is at least half full, as freezing it in place
+  ;; requires. The result is raised to the least total and cut to the greatest total or `tot`, which never goes below `need` and
+  ;; takes an exact total as it is.
+  (def- frames-room ((s str) (send i64) (p i64) (q i64) (tot i64) (win i64) (need i64) (used i64) (prev i64) (did i64)) -> i64
+    (bind ((nx i64) (lo i64) (hi i64))
+          (zstd-scan s send q tot win (cond ((fx= used 0) 2048) ((fx< need 1048576) 0) (t 16384)) need need 0 did)
+      (if (fx> lo tot) 0
+        (let* ((e (fx+ need (fx/ (fx* (fx- need used) (fx- send q)) (fx- q p)))) (e1 (fx+ e (fxshr e 4)))
+               (e2 (fx+ prev (fxshr prev 1))) (guess (b/min-size (fx- (fxshl prev 1) 16) (if (fx< e1 e2) e2 e1))))
+          (b/min-size (if (fx= nx send) (b/min-size hi tot) tot) (if (fx< guess lo) lo guess))))))
 
-  ;; Decodes one or more standard/skippable frames: zero builder alloc on a single frame without trailing skippable/empty frames; pre-sized affine `strbuf` otherwise.
+  ;; Turns a builder into its string in place. A direct call copies in a function that also passes the builder on elsewhere.
+  (def- frames-freeze! ((buf !strbuf)) -> str
+    (strbuf-to-str buf))
+
+  ;; Start a joined builder or byte vector of `room` bytes, plus the slack that lets it freeze in place, with `head` and `data`.
+  (def- frames-sb ((room i64) (head str) (data str)) -> !strbuf
+    (if (fx= room 0) (strbuf-new 0) (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ room 8)) head) data)))
+  (def- frames-u8 ((room i64) (head str) (data str)) -> !u8-vec
+    (u8-vec-copy-str (u8-vec-copy-str (u8-vec-make (fx+ room 8) 0) 0 head) (len head) data))
+
+  ;; Appends remaining nonempty frames to one affine builder of capacity `room` (`O(total)` live memory, no frame list). A `room` of 0
+  ;; marks a stream proven to overrun `tot`: it goes on only for its exact error, so a decompression bomb never holds its joined output.
+  ;; The builder stays out of the young heap, where a mid-size byte vector would push the small per-frame results out of the cache.
+  ;; From 12 MiB up a byte vector takes over, because that size gets a mapping of its own which is never moved.
+  (def- frames-acc ((s str) (send i64) (p i64) (tot i64) (win i64) (dict Dictionary) (budget i64) (used i64) (room i64) (buf !strbuf))
+    -> (res/Result str str)
+    (bind ((err str) (data str) (q i64)) (next-frame-in s send p (fx- tot used) win tot dict budget)
+      (let ((need (fx+ used (len data))))
+        (cond ((fx< q 0) (res/Err err))
+              ((fx= need used) (res/Ok (frames-freeze! buf)))
+              ((fx<= need room) (frames-acc s send q tot win dict budget need room (strbuf-push-str! buf data)))
+              ((fx= room 0) (frames-acc s send q tot win dict budget need 0 buf))
+              (t (let ((r (frames-room s send p q tot win need used room (dictionary-dict-id dict))) (head (frames-freeze! buf)))
+                   (if (fx< r 12582912) (frames-acc s send q tot win dict budget need r (frames-sb r head data))
+                     (frames-big s send q tot win dict budget need (frames-u8 r head data)))))))))
+
+  ;; Goes on like `frames-acc` with a byte vector, which is empty once the stream is proven to overrun `tot`.
+  (def- frames-big ((s str) (send i64) (p i64) (tot i64) (win i64) (dict Dictionary) (budget i64) (used i64) (buf !u8-vec))
+    -> (res/Result str str)
+    (bind ((err str) (data str) (q i64)) (next-frame-in s send p (fx- tot used) win tot dict budget)
+      (let ((need (fx+ used (len data))) (room (fx- (u8-vec-len buf) 8)))
+        (cond ((fx< q 0) (res/Err err))
+              ((fx= need used) (res/Ok (zstd-freeze! buf used)))
+              ((fx<= need room) (frames-big s send q tot win dict budget need (u8-vec-copy-str buf used data)))
+              ((fx< room 0) (frames-big s send q tot win dict budget need buf))
+              (t (let ((r (frames-room s send p q tot win need used room (dictionary-dict-id dict))))
+                   (frames-big s send q tot win dict budget need
+                     (if (fx= r 0) (u8-vec-make 0 0)
+                       (u8-vec-copy-str (u8-vec-copy (u8-vec-make (fx+ r 8) 0) 0 buf 0 used) used data)))))))))
+
+  ;; Decodes one or more standard/skippable frames. A lone nonempty frame returns as decoded, even with skippable or empty frames around
+  ;; it, and two that end the input are appended once. Any bytes after the second, be they a frame or trailing junk that then fails,
+  ;; allocate the joined buffer: a builder when both outputs are small, else (or for a known total from 12 MiB up) a byte vector.
   (def- frames-start ((s str) (send i64) (p i64) (cap i64) (win i64) (dict Dictionary) (budget i64))
     -> (res/Result str str)
-    (let ((lim-id (if (fx= cap 67108864) 1 0)))
-      (bind ((err str) (first str) (q i64)) (next-frame-in s send p cap win lim-id dict budget)
-        (cond ((fx< q 0) (res/Err err))
-              ((fx= (len first) 0) (res/Ok ""))
-              ((fx= q send) (res/Ok first))
-              (t (let* ((d1 (len first)) (init-cap (b/min-size cap (if (fx<= d1 536870912) (fxshl d1 1) d1))))
-                   (frames-acc s send q (fx- cap d1) win lim-id dict budget
-                               (strbuf-push-str! (strbuf-new init-cap) first))))))))
+    (bind ((err str) (f1 str) (q i64)) (next-frame-in s send p cap win cap dict budget)
+      (cond ((fx< q 0) (res/Err err))
+            ((fx= q send) (res/Ok f1))
+            (t (bind ((err2 str) (f2 str) (q2 i64)) (next-frame-in s send q (fx- cap (len f1)) win cap dict budget)
+                 (cond ((fx< q2 0) (res/Err err2))
+                       ((fx= (len f2) 0) (res/Ok f1))
+                       ((fx= q2 send) (res/Ok (cat f1 f2)))
+                       (t (let* ((used (fx+ (len f1) (len f2)))
+                                 (r (frames-room s send p q2 cap win used 0 used (dictionary-dict-id dict))))
+                            (if (or (fx= r 0) (and (fx< used 65536) (fx< r 12582912)))
+                              (frames-acc s send q2 cap win dict budget used r (frames-sb r f1 f2))
+                              (frames-big s send q2 cap win dict budget used (frames-u8 r f1 f2)))))))))))
 
   ;; Decodes with a per-frame sequence ceiling, charged before executing a compressed block.
   (def decompress-budgets ((s str) (dictionary str) (output-limit i64) (window-limit i64) (sequence-limit i64)) -> (res/Result str str)
@@ -1258,82 +1241,57 @@
         ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) z))
         (t ranges))))
 
-  ;; Walks 3-byte block headers of one ZSTD frame from p within s[..send), accumulating RFC 8878 max output
-  ;; (exact bsz for raw/RLE, min(win, 128 KiB) for compressed); cmk packs (cmax << 3) | chk-sz (<= 6 params -> 0 LICM spill).
-  (def- zstd-skip-blocks ((s str) (send i64) (p i64) (win i64) (cmk i64) (out-acc i64)) -> (pair i64 i64)
-    (if (fx> (fx+ p 3) send)
-      (cons -1 0)
-      (let* ((w (if (fx<= (fx+ p 4) send) (fxand (bytes-u32-at s p) 16777215) (b/le s p 3)))
-             (last (fxand w 1))
-             (kind (fxand (fxshr w 1) 3))
-             (bsz (fxshr w 3))
-             (q (fx+ p 3))
-             (nx (fx+ q (if (fx= kind 1) 1 bsz)))
-             (rmax (b/min-size win 131072))
-             (cmax (fxshr cmk 3))
-             (chk-sz (fxand cmk 7))
-             (nout (fx+ out-acc (if (fx< kind 2) bsz rmax))))
-        (cond
-          ((or (fx= kind 3) (fx> nx send) (if (fx< kind 2) (fx> bsz rmax) (fx> bsz cmax)))
-           (cons -1 0))
-          ((fx= last 1) (if (fx> (fx+ nx chk-sz) send) (cons -1 0) (cons (fx+ nx chk-sz) nout)))
-          (t (zstd-skip-blocks s send nx win cmk nout))))))
-
-  ;; Fast O(blocks) RFC 8878 frame boundary scan at p; returns (cons next-pos est-out) or (-1 . 0) on invalid/bomb header.
-  ;; Negative est-out encodes -(block-upper-bound) for valid no-FCS frames so prescan can distinguish exact vs upper-bound.
-  (def- zstd-scan-one-frame ((s str) (send i64) (p i64) (rem-cap i64) (win-cap i64)) -> (pair i64 i64)
-    (if (fx> (fx+ p 4) send) (cons -1 0)
-      (let ((magic (bytes-u32-at s p)))
-        (cond
-          ((fx= (fxand magic 4294967280) 407710288)
-           (let ((q (skip-frame-in s p send))) (if (fx< q 0) (cons -1 0) (cons q 0))))
-          ((fx= magic 4247762216)
-           (let ((ph (fx+ p 4)))
-             (if (fx>= ph send) (cons -1 0)
-               (let* ((flags (byte s ph)) (one (fx> (fxand flags 32) 0)) (szc (fxshr flags 6))
-                      (idc (fxand flags 3)) (ids (if (fx= idc 3) 4 idc))
-                      (fs (if (fx= szc 0) (if one 1 0) (fxshl 1 szc)))
-                      (q (fx+ ph (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
-                 (if (or (fx> (fxand flags 8) 0) (fx> end send))
-                   (cons -1 0)
-                   (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
-                                   ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
-                          (win (if one n (window-size (byte s (fx+ ph 1)))))
-                          (id (b/le s q ids)))
-                     (if (or (not (fx= id 0)) (fx> n rem-cap) (fx> win win-cap))
-                       (cons -1 0)
-                       (let* ((cmk (fxor (fxshl (block-max-for-frame one win) 3) (if (fx> (fxand flags 4) 0) 4 0)))
-                              (br (zstd-skip-blocks s send end win cmk 0))
-                              (ep (car br)) (bout (cdr br)))
-                         (if (fx< ep 0) (cons -1 0)
-                           (cons ep (if (fx>= n 0) n (fx- 0 (b/min-size rem-cap bout)))))))))))))
-          (t (cons -1 0))))))
-
-  ;; Pre-scans up to left valid ZSTD frames to sum output size (>0 exact declared FCS, <0 negated block upper bound, 0 unknown).
-  (def- zstd-prescan-total ((s str) (send i64) (p i64) (cap i64) (win-cap i64) (left i64) (tot i64) (exact? bool)) -> i64
+  ;; Reads `s[p..send)` from headers alone, adding the least and greatest possible output to `lo` and `hi`: declared sizes and
+  ;; raw/RLE blocks count exactly, other compressed blocks from 0 to their RFC 8878 maximum. It reads at most `left` frames and
+  ;; blocks, or exactly one whole frame when `left` is negative, and stops at once when `lo > cap`, inside a frame too, or at a block
+  ;; header or dictionary ID (neither 0 nor `did`) the decoder must reject. So no such frame buys a walk over the blocks behind it.
+  ;; Returns the offset reached, or -1 when it stopped inside a frame or at one that cannot decode, and both bounds, where
+  ;; `lo > cap` is a proof even with -1. `st` is 0 between frames, else for the open frame its checksum bytes, plus 1 for a declared
+  ;; size, 8 for a single segment and 16 times its largest regenerated block.
+  (def- zstd-scan ((s str) (send i64) (p i64) (cap i64) (win-cap i64) (left i64) (lo i64) (hi i64) (st i64) (did i64))
+    -> (values i64 i64 i64)
     (cond
-      ((fx= p send) (if exact? tot (fx- 0 tot)))
-      ((fx<= left 0) 0)
-      (t (let* ((fr (zstd-scan-one-frame s send p (fx- cap tot) win-cap))
-                (nx (car fr)) (raw (cdr fr))
-                (ex1 (and exact? (fx>= raw 0)))
-                (est (if (fx< raw 0) (fx- 0 raw) raw)))
-           (if (or (fx< nx 0) (fx> (fx+ tot est) cap)) 0
-             (zstd-prescan-total s send nx cap win-cap (fx- left 1) (fx+ tot est) ex1))))))
+      ((fx> st 0)
+       (cond
+         ((or (fx= left 0) (fx> lo cap) (fx> (fx+ p 3) send)) (values -1 lo hi))
+         (t (let* ((w (if (fx< (fx+ p 3) send) (fxand (bytes-u32-at s p) 16777215) (b/le s p 3)))
+                   (bsz (fxshr w 3)) (kind (fxand w 6)) (fixed? (fx< kind 4)) (rmax (fxshr st 4)) (open? (fx= (fxand st 1) 0))
+                   (nx (fx+ (fx+ p 3) (if (fx= kind 2) 1 bsz)))
+                   (nl (if (fx> left 0) (fx- left 1) left)) (nlo (if (and fixed? open?) (fx+ lo bsz) lo))
+                   (nhi (if open? (fx+ hi (if fixed? bsz rmax)) hi)))
+              (cond ((or (fx= kind 6) (fx> bsz (if (or fixed? (fx= (fxand st 8) 0)) rmax 131072))) (values -1 lo hi))
+                    ((fx= (fxand w 1) 0) (zstd-scan s send nx cap win-cap nl nlo nhi st did))
+                    (t (zstd-scan s send (fx+ nx (fxand st 4)) cap win-cap (if (fx< nl 0) 0 nl) nlo nhi 0 did)))))))
+      ((or (fx>= p send) (fx= left 0) (fx> lo cap)) (values (if (fx> p send) -1 p) lo hi))
+      (t (let ((magic (if (fx>= (fx+ p 4) send) -1 (bytes-u32-at s p))))
+           (if (fx= magic 4247762216)
+             (bind ((end i64) (n i64) (win i64) (id i64)) (hdr-fields s send (fx+ p 4))
+               (let ((n0 (if (fx< n 0) 0 n)))
+                 (if (or (fx< end 0) (fx> win win-cap) (fx> (fx+ lo n0) cap) (not (or (fx= id 0) (fx= id did))))
+                     (values -1 (fx+ lo n0) (fx+ hi n0))
+                   (let ((flags (byte s (fx+ p 4))))
+                     (zstd-scan s send end cap win-cap (if (fx> left 0) (fx- left 1) left) (fx+ lo n0) (fx+ hi n0)
+                                (fxor (fxshl (b/min-size win 131072) 4)
+                                      (fxor (fxand flags 4) (fxor (fxshr (fxand flags 32) 2) (if (fx< n 0) 0 1)))) did)))))
+             (let ((q (if (fx= (fxand magic 4294967280) 407710288) (skip-frame-in s p send) -1)))
+               (if (fx< q 0) (values -1 lo hi)
+                 (zstd-scan s send q cap win-cap (if (fx> left 0) (fx- left 1) 0) lo hi 0 did))))))))
 
-  ;; Packs consecutive ZSTD frames starting at p into one worker range; returns (cons hi est-sum).
+  ;; Packs consecutive ZSTD frames starting at p into one worker range; returns (cons hi est-sum). It reads one frame at a time
+  ;; (`k` = -1), or 48 frames and blocks once it met a frame of at most 64 bytes. A batch that does not fit is dropped, at most one
+  ;; per range, and the range goes on with single frames only (`k` = -2).
   (def- zstd-pack-range ((s str) (send i64) (p i64) (rem-cap i64) (win-cap i64)
-                         (in-rem i64) (out-rem i64) (cnt i64) (est-sum i64)) -> (pair i64 i64)
+                         (in-rem i64) (out-rem i64) (cnt i64) (est-sum i64) (k i64)) -> (pair i64 i64)
     (if (or (fx>= p send) (fx<= in-rem 0) (fx<= out-rem 0) (fx>= cnt 4096))
       (cons p est-sum)
-      (let* ((fr (zstd-scan-one-frame s send p rem-cap win-cap))
-             (nx (car fr)) (raw (cdr fr)) (est (if (fx< raw 0) (fx- 0 raw) raw)))
-        (if (fx< nx 0) (cons p est-sum)
-          (let ((step (fx- nx p)))
-            (if (and (fx> cnt 0) (or (fx> step in-rem) (fx> est out-rem)))
-              (cons p est-sum)
-              (zstd-pack-range s send nx rem-cap win-cap (fx- in-rem step) (fx- out-rem (b/min-size est out-rem))
-                               (fx+ cnt 1) (fx+ est-sum est))))))))
+      (bind ((nx i64) (lo i64) (hi i64)) (zstd-scan s send p rem-cap win-cap k 0 0 0 0)
+        (let ((step (fx- nx p)) (est (b/min-size rem-cap hi)))
+          (cond
+            ((not (or (fx< nx 0) (fx> lo rem-cap) (and (fx> cnt 0) (or (fx> step in-rem) (fx> est out-rem)))))
+             (zstd-pack-range s send nx rem-cap win-cap (fx- in-rem step) (fx- out-rem (b/min-size est out-rem))
+                              (fx+ cnt (if (fx> k 0) 24 1)) (fx+ est-sum est) (if (and (fx= k -1) (fx<= step 64)) 48 k)))
+            ((fx> k 0) (zstd-pack-range s send p rem-cap win-cap in-rem out-rem cnt est-sum -2))
+            (t (cons p est-sum)))))))
 
   ;; Builds one wave of up to rem-tasks ZSTD frame ranges (O(1) metadata, balanced across rem-tasks, <= 8 MiB est out).
   (def- zstd-wave-ranges ((s str) (send i64) (p i64) (rem-cap i64) (win-cap i64) (rem-tasks i64)
@@ -1343,7 +1301,7 @@
       (let* ((rem-in (b/min-size in-rem (fx- send p)))
              (per-in (let ((t0 (fx/ (fx+ rem-in (fx- rem-tasks 1)) rem-tasks))) (if (fx< t0 1) 1 t0)))
              (per-out (let ((t0 (fx/ out-rem rem-tasks))) (if (fx< t0 262144) 262144 t0)))
-             (pr (zstd-pack-range s send p rem-cap win-cap per-in per-out 0 0))
+             (pr (zstd-pack-range s send p rem-cap win-cap per-in per-out 0 0 -1))
              (hi (car pr))
              (est-sum (cdr pr)))
         (if (fx<= hi p)
@@ -1379,6 +1337,10 @@
                    ((d2 !u8-vec) (if (fx> alen 0) (u8-vec-copy d1 0 dst 0 alen) d1)))
               (u8-vec-copy-str d2 alen chunk)))))))
 
+  ;; Freezes `dst[0..n)` in place as the result. The callers also pass `dst` on elsewhere, where a direct freeze has to copy.
+  (def- zstd-freeze! ((dst !u8-vec) (n i64)) -> str
+    (bytes-from-tvec dst 0 n))
+
   ;; Appends scalar tail decompress-range from s[pos..send) onto !u8-vec dst (exact sequential error & 64 MiB message parity).
   (def- zstd-dec-par-tail ((s str) (pos i64) (send i64) (rem-cap i64) (win-cap i64) (orig64 bool) (dst !u8-vec) (alen i64))
       -> (res/Result str str)
@@ -1391,7 +1353,7 @@
          (let* ((rl (len rest))
                 (tot (fx+ alen rl))
                 ((d1 !u8-vec) (if (fx= rl 0) dst (zstd-u8-push! dst alen rest tot))))
-           (res/Ok (bytes-from-tvec d1 0 tot)))))))
+           (res/Ok (zstd-freeze! d1 tot)))))))
 
   ;; Collects one wave of parallel flat (? str) ZSTD frame results into LOS-backed !u8-vec dst in exact order.
   (def- zstd-dec-par-collect ((s str) (send i64) (next-p i64) (ranges (vec (pair i64 i64))) (parts (vec (? str)))
@@ -1419,14 +1381,19 @@
            (zstd-dec-par-collect s send next-p ranges parts (fx+ k 1) active wcap (fx- rem-cap (len chunk)) win-cap orig64 nc
                                  (zstd-u8-push! dst alen chunk tot-lim) (fx+ alen (len chunk))))))))
 
+  ;; Scans up to 16,384 frames and blocks for the wave-0 buffer size: the exact total when positive, past `cap` when the stream cannot
+  ;; fit, a negated upper bound, or 0 when unknown.
+  (def- zstd-prescan-total ((s str) (send i64) (p i64) (cap i64) (win-cap i64)) -> i64
+    (bind ((nx i64) (lo i64) (hi i64)) (zstd-scan s send p cap win-cap 16384 0 0 0 0)
+      (cond ((fx> lo cap) lo) ((or (not (fx= nx send)) (fx> hi cap)) 0) ((fx= lo hi) lo) (t (fx- 0 hi)))))
+
   ;; Pre-sizes wave-0 LOS !u8-vec dst using exact FCS prescan or Wave-0 empirical ratio (keeping s16 bomb guard when w0 == 0).
-  (def- zstd-init-dst ((s str) (send i64) (pos i64) (next-p i64) (rem-cap i64) (win-cap i64)
-                       (parts (vec (? str))) (active i64) (dst !u8-vec) (alen i64)) -> !u8-vec
-    (if (or (not (fx= alen 0)) (not (fx= (u8-vec-len dst) 0))) dst
+  (def- zstd-init-dst ((send i64) (pos i64) (next-p i64) (rem-cap i64) (ptot i64)
+                       (parts (vec (? str))) (active i64) (dst !u8-vec)) -> !u8-vec
+    (if (not (fx= (u8-vec-len dst) 0)) dst
       (let* ((w0 (zstd-sum-ok parts 0 active 0))
              (w0-in (fx- next-p pos))
              (rem-in (fx- send pos))
-             (ptot (zstd-prescan-total s send pos rem-cap win-cap 4096 0 t))
              (s16 (let ((x (fxshl rem-in 4))) (if (fx> x 1048576) x 1048576)))
              (emp (if (and (fx> w0 0) (fx> w0-in 0)) (fx/ (fx* w0 rem-in) w0-in) 0))
              (init-c
@@ -1446,12 +1413,13 @@
   ;; Wave-bounded parallel multi-frame RFC 8878 Zstandard decompressor (<= 512 KiB/worker, <= 8 MiB/wave, LOS !u8-vec output).
   (def- zstd-dec-par-waves ((s str) (send i64) (pos i64) (rem-cap i64) (win-cap i64) (orig64 bool) (nc i64) (dst !u8-vec) (alen i64))
       -> (res/Result str str)
-    (if (fx>= pos send) (res/Ok (if (fx= alen 0) "" (bytes-from-tvec dst 0 alen)))
+    (if (fx>= pos send) (res/Ok (if (fx= alen 0) "" (zstd-freeze! dst alen)))
       (let* ((wout (b/min-size 8388608 (fx* nc 524288)))
              (win-b (fx+ wout (fxshr wout 4)))
              (wp (zstd-wave-ranges s send pos rem-cap win-cap nc win-b wout nil))
-             (next-p (car wp)) (ranges (cdr wp)) (active (vec-len ranges)))
-        (if (fx< active 2)
+             (next-p (car wp)) (ranges (cdr wp)) (active (vec-len ranges))
+             (ptot (if (and (fx> active 1) (fx= (u8-vec-len dst) 0)) (zstd-prescan-total s send pos rem-cap win-cap) 0)))
+        (if (or (fx< active 2) (fx> ptot rem-cap))
           (zstd-dec-par-tail s pos send rem-cap win-cap orig64 dst alen)
           (let* ((per0 (fx/ 8388608 active))
                  (wcap (b/min-size rem-cap (if (fx< per0 524288) 524288 per0)))
@@ -1463,7 +1431,7 @@
                                   ((res/Ok c) c)
                                   ((res/Err _) nil)))))
                           (zstd-pad-ranges ranges)))
-                 ((d0 !u8-vec) (zstd-init-dst s send pos next-p rem-cap win-cap parts active dst alen)))
+                 ((d0 !u8-vec) (zstd-init-dst send pos next-p rem-cap ptot parts active dst)))
             (zstd-dec-par-collect s send next-p ranges parts 0 active wcap rem-cap win-cap orig64 nc d0 alen))))))
 
   ;; Parallel wave-bounded RFC 8878 Zstandard decompression with explicit output/window caps and exact sequential error order.
