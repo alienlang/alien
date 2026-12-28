@@ -1,0 +1,24 @@
+;;; Verify public iOS package entry addresses from Pure Alien.
+(extern-c ios-pkg-refs "ios_pkg_refs" ((out c-ptr)) -> void)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Poison both 8-byte output slots with 0x77 so skipped or partial writes fail.
+(def main () -> i64 (!ffi !io)
+  (let ((out (c-malloc 16))
+        (poison-u64 8608480567731124087)
+        (poison-u32 2004318071))
+    (if (= out 0) 2
+      (progn
+        (ffi-memset out 119 16)
+        (ios-pkg-refs out)
+        (let ((load (ffi-read-u64 out 0))
+              (invoke (ffi-read-u64 out 8))
+              (hi0 (ffi-read-u32 out 4))
+              (hi1 (ffi-read-u32 out 12)))
+          (c-free out)
+          (if (and (not (= load 0)) (not (= invoke 0)) (not (= load invoke))
+                   (not (= load poison-u64)) (not (= invoke poison-u64))
+                   (not (= hi0 poison-u32)) (not (= hi1 poison-u32)))
+            (progn (print "[PASS] iOS package Release consumer") 0)
+            1))))))

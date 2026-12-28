@@ -1,0 +1,228 @@
+;;; Exercise the live AMBC verifier, slot loader and VM from Pure Alien.
+(import touch_abi :only (abi-off abi-size abi-field abi-const))
+(import touch_ffi_core :as fc)
+(import touch_bc_builder :as bc)
+
+(extern-c engine-init "am_engine_init" ((app c-ptr) (slot c-ptr) (out c-ptr)) -> i32)
+(extern-c engine-update "am_engine_update" ((app c-ptr) (slot c-ptr) (state u64) (ev u64) (out c-ptr)) -> i32)
+(extern-c engine-view "am_engine_view" ((app c-ptr) (slot c-ptr) (state u64) (out c-ptr)) -> i32)
+(extern-c engine-row "am_engine_render_row" ((app c-ptr) (slot c-ptr) (state u64) (id u32) (idx u32) (out c-ptr)) -> i32)
+(extern-c engine-migrate "am_engine_migrate" ((app c-ptr) (slot c-ptr) (old u64) (hex u64) (out c-ptr)) -> i32)
+
+;; Fail immediately at the first mismatched runtime assertion, naming its case.
+(def- need ((label str) (ok bool)) -> i64 (!io !ffi) (progn (fc/require! ok label) 0))
+
+;; Fill n bytes with 0x77: low 3 bits = 7, which never matches any valid AmValTag (0..6).
+(def- poison-bytes ((p int) (n i64)) -> i64 !ffi
+  (ffi-memset p 119 n))
+
+;; Poison an 8-byte output slot so skipped or low-32-bit partial writes fail.
+(def- poison-out ((out int)) -> i64 !ffi
+  (poison-bytes out 8))
+
+;; True when neither the 64-bit word nor its upper 32-bit half holds the 0x77 poison pattern.
+(def- out-written? ((out int)) -> bool !ffi
+  (and (not (= (fc/rd-u64 out 0) 8608480567731124087))
+       (not (= (fc/rd-u32 out 4) 2004318071))))
+
+;; Clear the C runtime sticky error cell before an am_rt_* call.
+(def- clear-err ((err int)) -> i64 !ffi
+  (fc/wr-i32! err 0 0))
+
+;; Read a struct field after clearing err and requiring err == 0.
+(def- struct-field ((ctx int) (st int) (idx i64) (err int)) -> int (!io !ffi)
+  (clear-err err)
+  (let ((v (fc/c-rt-struct-get ctx st idx err)))
+    (need "struct_get err" (= 0 (fc/rd-i32 err 0)))
+    v))
+
+;; Verify into a poisoned AmBcView and materialize an owned copy into slot.
+(def- load-bytes ((app int) (slot int) (ctx int) (bytes (pair int i64)) (label str)) -> i64 (!io !ffi)
+  (let* ((vsz (abi-size "AmBcView"))
+         (view (fc/xalloc vsz))
+         (p (car bytes))
+         (len (cdr bytes)))
+    (poison-bytes view vsz)
+    (let ((vrc (fc/c-am-bc-verify p len 0 (abi-field "AmApp" "verify_scratch" app) view))
+          (vhdr-len (fc/rd-u32 view 8))
+          (vconsts (ffi-read-ptr view 48)))
+      (fc/xfree view)
+      (need (cat label ": verify") (and (= 0 vrc) (= vhdr-len len) (= vconsts (+ p 48)))))
+    (fc/wr-u8! slot (abi-off "AmCodeSlot" "loaded") 0)
+    (let ((lrc (fc/c-am-vm-load-slot app slot p len)))
+      (fc/xfree p)
+      (need (cat label ": load slot") (and (= 0 lrc) (= 1 (fc/rd-u8 slot (abi-off "AmCodeSlot" "loaded"))))))
+    (fc/c-am-ctx-setup app ctx slot)
+    (fc/c-ctx-set-budgets ctx 500000 1000000)
+    (fc/c-ctx-set-trap ctx 0)
+    (fc/c-ctx-set-depth ctx 0)
+    (fc/c-arena-reset (+ app (abi-off "AmApp" "frame")))))
+
+;; Hand-assemble the call window: r[1..3] overlaps the tail callee's registers.
+;; The callee checks that its fourth local was cleared even though the caller filled r[3].
+(def- frame-bytes ((tail bool)) -> (pair int i64) (!io !ffi)
+  (let* ((b (bc/bc-new)) (caller (bc/bc-fn b 0 4 0)) (callee (bc/bc-fn b 3 4 -1))
+         (update (bc/bc-fn b 2 2 1)) (view (bc/bc-fn b 1 1 2)))
+    (bc/bc-desc-list! b (list 0 0 2))
+    (bc/bc-ld! caller 0 11)
+    (bc/bc-ld! caller 1 22)
+    (bc/bc-ld! caller 2 33)
+    (bc/bc-ld! caller 3 44)
+    (bc/bc-emit! caller (bc/enc-call (if tail 24 23) 3 1 1))
+    (if tail 0 (bc/bc-ret! caller 3))
+    (bc/bc-op3! callee 7 0 0 1) ; SUB
+    (bc/bc-op3! callee 8 0 0 2) ; MUL
+    (bc/bc-op3! callee 20 3 3 0) ; NOT
+    (bc/bc-emit! callee (bc/enc-ad-s16 22 3 1)) ; JMP_IF_FALSE
+    (bc/bc-ret! callee 0)
+    (bc/bc-emit! callee (bc/enc-ad-s16 26 0 (abi-const "AM_ERR_INVALID"))) ; TRAP
+    (bc/bc-ret! update 0)
+    (bc/bc-ret! view 0)
+    (let ((bytes (bc/bc-build b))) (bc/bc-free b) bytes)))
+
+;; Decode an AmVal through am_val_get_i64 into a freshly poisoned 8-byte cell.
+(def- i59-is ((out int) (v int) (n i64)) -> bool !ffi
+  (poison-out out)
+  (and (= 1 (fc/c-val-get-i64 v out))
+       (out-written? out)
+       (= (fc/rd-i64 out 0) n)))
+
+;; Require a full 64-bit provenance-checked VNode handle written to out.
+(def- vnode-out-ok? ((ctx int) (rc i64) (out int)) -> bool !ffi
+  (let ((v (fc/rd-u64 out 0))
+        (vtag (abi-const "AM_TAG_VNODE")))
+    (and (= 0 rc)
+         (out-written? out)
+         (= vtag (fc/val-tag v))
+         (not (= 0 (fc/c-val-obj ctx v vtag))))))
+
+;; Poison out, run am_engine_init, and return the written state handle.
+(def- init-slot ((app int) (slot int) (out int) (label str)) -> int (!io !ffi)
+  (poison-out out)
+  (need label (and (= 0 (engine-init app slot out))
+                   (out-written? out)
+                   (not (= 7 (fc/val-tag (fc/rd-u64 out 0))))))
+  (fc/rd-u64 out 0))
+
+;; Both call forms return -484 and restore the native execution depth.
+(def- check-frame ((app int) (slot int) (ctx int) (out int) (tail bool)) -> i64 (!io !ffi)
+  (let ((label (if tail "TAIL_CALL" "CALL")))
+    (load-bytes app slot ctx (frame-bytes tail) label)
+    (fc/c-ctx-set-budgets ctx 100 1000000)
+    (poison-out out)
+    (need label (and (= 0 (fc/c-am-vm-invoke app slot ctx 0 0 0 out))
+                     (out-written? out)
+                     (i59-is (+ out 8) (fc/rd-u64 out 0) -484)
+                     (= 0 (fc/c-ctx-get-depth ctx))))))
+
+;; Pass a Tap with the specified handler to the actual engine update entry.
+(def- update-counter ((app int) (slot int) (ctx int) (state int) (handler i64) (out int) (err int)) -> int (!io !ffi)
+  (let ((fields (fc/xalloc 64)))
+    (ffi-write-u64 fields 0 (fc/val-from-i59 3))
+    (ffi-write-u64 fields 8 (fc/val-from-i59 handler))
+    (ffi-write-u64 fields 56 (fc/k-nil))
+    (clear-err err)
+    (let ((ev (fc/c-rt-mk-struct ctx (fc/struct-tag (abi-const "AM_EVENT_TYPE_ID") 2) fields 8 err)))
+      (fc/xfree fields)
+      (need "counter mk_struct" (= 0 (fc/rd-i32 err 0)))
+      (poison-out out)
+      (need (cat "counter update " (str handler))
+            (and (= 0 (engine-update app slot state ev out))
+                 (out-written? out)
+                 (= (abi-const "AM_TAG_PAIR") (fc/val-tag (fc/rd-u64 out 0)))))
+      (clear-err err)
+      (let ((next (fc/c-rt-car ctx (fc/rd-u64 out 0) err)))
+        (need "counter car" (= 0 (fc/rd-i32 err 0)))
+        next))))
+
+;; Counter state/schema, normal and threaded updates, and VNode result.
+(def- check-counter ((app int) (slot int) (ctx int) (out int) (err int)) -> i64 (!io !ffi)
+  (let ((state (init-slot app slot out "counter init")))
+    (need "counter state conforms" (= 0 (fc/c-am-state-conforms ctx state (abi-field "AmCodeSlot" "desc" slot)
+                                          (abi-field "AmCodeSlot" "desc_len" slot))))
+    (let ((s1 (update-counter app slot ctx state 1 out err)))
+      (need "counter increment" (i59-is out (struct-field ctx s1 0 err) 1))
+      (let ((s2 (update-counter app slot ctx s1 3 out err)))
+        (need "counter threaded bump" (i59-is out (struct-field ctx s2 0 err) -3))
+        (poison-out out)
+        (need "counter VNode" (vnode-out-ok? ctx (engine-view app slot s2 out) out))))))
+
+;; Pin lengths, equality, and the three actual string bytes, including the NUL.
+(def- check-nul ((app int) (slot int) (ctx int) (out int) (err int)) -> i64 (!io !ffi)
+  (let ((state (init-slot app slot out "NUL init"))
+        (n (+ out 8)))
+    (need "NUL byte length" (i59-is out (struct-field ctx state 1 err) 3))
+    (need "NUL codepoints" (i59-is out (struct-field ctx state 2 err) 3))
+    (need "NUL string equality" (= (fc/k-true) (struct-field ctx state 3 err)))
+    (let ((sv (struct-field ctx state 0 err)))
+      (poison-out out)
+      (poison-out n)
+      (need "NUL string result" (and (= 1 (fc/c-val-get-str ctx sv out n))
+                                     (out-written? out)
+                                     (= 3 (fc/rd-u32 n 0))))
+      (let ((p (ffi-read-ptr out 0)))
+        (need "NUL string bytes" (and (not (= p 0))
+                                      (= 97 (fc/rd-u8 p 0))
+                                      (= 0 (fc/rd-u8 p 1))
+                                      (= 98 (fc/rd-u8 p 2))))))))
+
+;; Both LazyList entry points must write a fresh VNode handle into out.
+(def- check-lazy ((app int) (slot int) (ctx int) (out int)) -> i64 (!io !ffi)
+  (let ((state (init-slot app slot out "LazyList init")))
+    (poison-out out)
+    (need "LazyList view" (vnode-out-ok? ctx (engine-view app slot state out) out))
+    (poison-out out)
+    (need "LazyList render-row" (vnode-out-ok? ctx (engine-row app slot state 42 7 out) out))))
+
+;; Migrate a real AmstI59(23) and confirm that the second field becomes 123.
+(def- check-migrate ((app int) (slot int) (ctx int) (out int) (err int)) -> i64 (!io !ffi)
+  (ffi-write-u64 out 0 (fc/val-from-i59 23))
+  (clear-err err)
+  (let* ((old (fc/c-rt-mk-struct ctx (fc/struct-tag (abi-const "AM_AMST_TYPE_ID") 2) out 1 err))
+         (p (fc/alloc-bytes-from-str "0123456789abcdef"))
+         (hex (fc/c-rt-mk-str ctx p 16 err)))
+    (fc/xfree p)
+    (need "migrate inputs" (= 0 (fc/rd-i32 err 0)))
+    (poison-out out)
+    (need "migrate" (and (= 0 (engine-migrate app slot old hex out))
+                         (out-written? out)
+                         (= (abi-const "AM_TAG_STRUCT") (fc/val-tag (fc/rd-u64 out 0)))))
+    (need "migrated field" (i59-is out (struct-field ctx (fc/rd-u64 out 0) 1 err) 123))))
+
+;; Check recursive calls plus ADT, vector and shift operations.
+(def- check-fib ((app int) (slot int) (ctx int) (out int) (err int)) -> i64 (!io !ffi)
+  (let ((state (init-slot app slot out "fib init")))
+    (need "fib result" (i59-is out (struct-field ctx state 0 err) 55))
+    (need "vector and shifts result" (i59-is out (struct-field ctx state 1 err) 74))))
+
+;; Run all six modules and call-frame checks on a single app, reusing its slot.
+(def- run-cases ((dir str) (app int) (slot int) (ctx int) (buf int)) -> i64 (!io !ffi)
+  (let ((err (+ buf 16)))
+    (load-bytes app slot ctx (fc/slurp-file-bytes (cat dir "/app_counter.ambc")) "counter")
+    (check-counter app slot ctx buf err)
+    (check-frame app slot ctx buf nil)
+    (check-frame app slot ctx buf t)
+    (load-bytes app slot ctx (fc/slurp-file-bytes (cat dir "/app_nul_str.ambc")) "NUL")
+    (check-nul app slot ctx buf err)
+    (load-bytes app slot ctx (fc/slurp-file-bytes (cat dir "/app_lazylist.ambc")) "LazyList")
+    (check-lazy app slot ctx buf)
+    (load-bytes app slot ctx (fc/slurp-file-bytes (cat dir "/app_migrate.ambc")) "migrate")
+    (check-migrate app slot ctx buf err)
+    (load-bytes app slot ctx (fc/slurp-file-bytes (cat dir "/app_fib.ambc")) "fib")
+    (check-fib app slot ctx buf err)
+    (load-bytes app slot ctx (fc/slurp-file-bytes (cat dir "/app_inftail.ambc")) "infinite tail loop")
+    (fc/c-ctx-set-budgets ctx 5000 1000000)
+    (poison-out buf)
+    (need "tail loop traps on fuel, not stack" (= (abi-const "AM_ERR_FUEL") (engine-init app slot buf)))))
+
+;; Native entry point: success requires exit zero and one exact marker.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (not (= (len args) 1)) 2
+      (let ((app (fc/c-am-create 0)) (buf (fc/xalloc 24)))
+        (need "app allocation" (not (= app 0)))
+        (run-cases (car args) app (+ app (abi-off "AmApp" "code[0]")) (+ app (abi-off "AmApp" "ctx")) buf)
+        (fc/xfree buf)
+        (fc/c-am-destroy app)
+        (print "[PASS] Wave2A live AMBC verifier and VM")
+        0))))
