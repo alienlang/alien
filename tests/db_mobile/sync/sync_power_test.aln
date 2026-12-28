@@ -19,21 +19,17 @@
 (import db_mobile.segment :as sg)
 (import db_mobile.validate :as val)
 (import db_mobile.codec :as cd)
-(import db_mobile.recover :as rc)
 (import db_mobile.store :as st)
 (import db_mobile.engine :as en)
 (import db_mobile.registers :as rg)
-(import db_mobile.sync_tree :as ft)
 (import db_mobile.sync :as sy)
 (import db_mobile.sim :as sm)
 (import db_mobile.step_codec :as sc)
 (import db_mobile.step_state :as ss)
 (import db_mobile.step_core :as core)
+(import admq_device_fixtures :as fx)
 
-;; ---------------------------------------------------------------------------
 ;; A device: files on the simulated store, plus the core state of its open database
-;; ---------------------------------------------------------------------------
-
 ;; `n` numbers the log salts of the device, `seq` and `ck` are the next log sequence and checkpoint id, `soft` is normal
 ;; durability, `tail` the last frame that is not flushed yet (0 for none), `ahead` how far its wall clock runs ahead, and
 ;; `left` the storage operations until the power goes off (0: it stays on).
@@ -41,23 +37,13 @@
 ;; A device operation returns the device also when it fails: with a status code, or NO-POWER when the power went off.
 (struct Bad (dev Dev) (code i64))
 (type DevR (res/Result Dev Bad))
-;; Reply of one ADMQ operation with the state after it.
-(struct Reply (cs core/CoreState) (code i64) (xs (vec pr/Mv)))
 
-;; Bind the value of an Ok result, or return the Err unchanged.
-(defmacro try-ok (name expr body) `(match ,expr ((res/Err e#) (res/Err e#)) ((res/Ok ,name) ,body)))
 ;; Continue with the reply when the operation succeeded, else fail with its status code.
 (defmacro step-ok (r d expr body)
-  `(let ((,r ,expr)) (if (fx= (reply-code ,r) 0) ,body (res/Err (make-bad (with-cs ,d (reply-cs ,r)) (reply-code ,r))))))
+  `(let ((,r ,expr)) (if (fx= (fx/reply-code ,r) 0) ,body (res/Err (make-bad (with-cs ,d (fx/reply-cs ,r)) (fx/reply-code ,r))))))
 
 ;; Code of an operation that a power cut ended.
 (def- NO-POWER () -> i64 -1)
-;; Database name, edition id and free space.
-(def- DB () -> str "db")
-;; Edition id on the store.
-(def- ED () -> str "0000000000000001")
-;; Free space reported to the engine.
-(def- FREE () -> i64 67108864)
 
 ;; Device with other files, of which `left` more operations work.
 (def- with-fs ((d Dev) (fs st/SimFs) (left i64)) -> Dev
@@ -72,144 +58,99 @@
 (def- with-tail ((d Dev) (l i64)) -> Dev
   (make-dev (dev-fs d) (dev-cs d) (dev-n d) (dev-seq d) (dev-ck d) (dev-soft d) l (dev-ahead d) (dev-left d)))
 
-;; Eight-byte log salt number n, the same on every device: hosts use random ones.
-(def- salt ((n i64)) -> str (let ((s (cat "S0000000" (cd/u60-to-dec n)))) (cat "S" (sub s (fx- (len s) 7) (len s)))))
-;; Name of a log file.
-(def- log-name ((n i64)) -> str (cat "log-" (cd/u60-to-dec n) ".adml"))
-;; File bytes as the running process sees them ("" when absent).
-(def- file ((d Dev) (nm str)) -> str (st/sim-get-pending (dev-fs d) (DB) (ED) nm))
-
+;; File bytes as the running process sees them ("" when absent), and raw put returning an updated device.
+(def- file ((d Dev) (nm str)) -> str (fx/sim-file (dev-fs d) nm))
+(def- put-raw-dev ((d Dev) (nm str) (bs str)) -> Dev (with-fs d (fx/put-raw (dev-fs d) nm bs t) 0))
 ;; One storage operation that leaves fs, or the end when the power goes off before it.
 (def- stored ((d Dev) (fs st/SimFs)) -> DevR
   (let ((k (dev-left d))) (if (fx= k 1) (res/Err (make-bad (with-fs d (dev-fs d) 0) (NO-POWER))) (res/Ok (with-fs d fs (if (fx= k 0) 0 (fx- k 1)))))))
-;; Write one file without flushing it.
-(def- put-only ((d Dev) (nm str) (bs str)) -> DevR (stored d (st/sim-put-raw (dev-fs d) (DB) (ED) nm bs nil)))
-;; Flush one file.
-(def- flush ((d Dev) (nm str)) -> DevR (stored d (st/sim-put-raw (dev-fs d) (DB) (ED) nm (file d nm) t)))
-;; Write one file and flush it.
-(def- put-flush ((d Dev) (nm str) (bs str)) -> DevR (try-ok d1 (put-only d nm bs) (flush d1 nm)))
+;; Write one file without flushing it, flush one file, or both.
+(def- put-only ((d Dev) (nm str) (bs str)) -> DevR (stored d (fx/put-raw (dev-fs d) nm bs nil)))
+(def- flush ((d Dev) (nm str)) -> DevR (stored d (fx/put-raw (dev-fs d) nm (file d nm) t)))
+(def- put-flush ((d Dev) (nm str) (bs str)) -> DevR (fx/try-ok d1 (put-only d nm bs) (flush d1 nm)))
 ;; Delete the obsolete files in xs. Nothing flushes that, so a power cut brings them back.
 (def- drop-files ((d Dev) (xs (list str))) -> DevR
-  (if (null xs) (res/Ok d) (try-ok d1 (stored d (st/sim-del-raw (dev-fs d) (DB) (ED) (car xs) nil)) (drop-files d1 (cdr xs)))))
+  (if (null xs) (res/Ok d) (fx/try-ok d1 (stored d (st/sim-del-raw (dev-fs d) (fx/DB) (fx/ED) (car xs) nil)) (drop-files d1 (cdr xs)))))
 
-;; Run one ADMQ operation through the binary protocol.
-(def- call ((d Dev) (op i64) (args (vec pr/Mv))) -> Reply
-  (match (pr/admq-encode op (pr/MvList args))
-    ((res/Err _) (error "admq-encode"))
-    ((res/Ok raw)
-     (let ((o (core/core-step-raw (dev-cs d) raw)))
-       (match (pr/admr-decode (core/stepout-resp o) (pr/ADMP-MAX-HEAP-BYTES))
-         ((res/Err _) (error "admr-decode"))
-         ((res/Ok m)
-          (let ((xs (sc/mv-as-list (pr/msg-body m))))
-            (make-reply (core/stepout-state o) (pr/msg-code m) (if (null xs) (vec) xs)))))))))
+;; ADMQ call and device handle accessors forwarded to shared fixtures.
+(def- call ((d Dev) (op i64) (args (vec pr/Mv))) -> fx/Reply (fx/call (dev-cs d) op args))
+(def- eng ((d Dev)) -> en/Engine (fx/eng (dev-cs d)))
+(def- rep ((d Dev)) -> sy/SyncReplica (fx/rep (dev-cs d)))
 
-;; Integer field i of a reply.
-(def- r-int ((r Reply) (i i64)) -> i64 (match (vec-ref (reply-xs r) i) ((pr/MvInt n) n) (_ (error "r-int"))))
-;; Bytes or text field i of a reply ("" for null).
-(def- r-str ((r Reply) (i i64)) -> str
-  (match (vec-ref (reply-xs r) i) ((pr/MvBytes b) b) ((pr/MvStr s) s) ((pr/MvNull) "") (_ (error "r-str"))))
-;; Boolean field i of a reply.
-(def- r-bool ((r Reply) (i i64)) -> bool (match (vec-ref (reply-xs r) i) ((pr/MvBool b) b) (_ (error "r-bool"))))
-;; Text list field i of a reply.
-(def- r-strs ((r Reply) (i i64)) -> (list str)
-  (match (sc/mv-to-str-list (vec-ref (reply-xs r) i)) ((res/Ok xs) xs) ((res/Err _) (error "r-strs"))))
-
-;; Engine of an open device.
-(def- eng ((d Dev)) -> en/Engine (let ((e (core/corestate-eng (dev-cs d)))) (if (null e) (error "no engine") e)))
-;; Register store of an open device.
-(def- rep ((d Dev)) -> sy/SyncReplica
-  (let ((r (core/corestate-sync-rep (dev-cs d)))) (if (null r) (error "no register store") r)))
-
-;; ---------------------------------------------------------------------------
 ;; Host operations: commit, checkpoint, open
-;; ---------------------------------------------------------------------------
-
 ;; Append a staged frame and report it: as persisted and flushed, or with normal durability only as persisted unless the
 ;; reply asks for the flush (`first`). It keeps the state d has when nothing was staged.
-(def- commit ((d0 Dev) (r Reply) (lsn i64) (frame str) (first bool)) -> DevR
-  (let ((d (with-cs d0 (reply-cs r))))
+(def- commit ((d0 Dev) (r fx/Reply) (lsn i64) (frame str) (first bool)) -> DevR
+  (let ((d (with-cs d0 (fx/reply-cs r))))
     (if (fx<= lsn 0) (res/Ok d)
-      (let ((nm (log-name (en/engine-active-log-seq (eng d)))) (lv (vec (pr/MvInt lsn))))
-        (try-ok d1 (put-only d nm (cat (file d nm) frame))
+      (let ((nm (fx/log-name (en/engine-active-log-seq (eng d)))) (lv (vec (pr/MvInt lsn))))
+        (fx/try-ok d1 (put-only d nm (cat (file d nm) frame))
           (if (and (dev-soft d) (not first))
-            (step-ok p d1 (call d1 (pr/OP-PERSISTED) lv) (res/Ok (with-tail (with-cs d1 (reply-cs p)) lsn)))
-            (try-ok d2 (flush d1 nm)
+            (step-ok p d1 (call d1 (pr/OP-PERSISTED) lv) (res/Ok (with-tail (with-cs d1 (fx/reply-cs p)) lsn)))
+            (fx/try-ok d2 (flush d1 nm)
               (step-ok p d2 (call d2 (pr/OP-PERSISTED) lv)
-                (let ((d3 (with-cs d2 (reply-cs p))))
-                  (step-ok f d3 (call d3 (pr/OP-FLUSHED) lv) (res/Ok (with-tail (with-cs d3 (reply-cs f)) 0))))))))))))
+                (let ((d3 (with-cs d2 (fx/reply-cs p))))
+                  (step-ok f d3 (call d3 (pr/OP-FLUSHED) lv) (res/Ok (with-tail (with-cs d3 (fx/reply-cs f)) 0))))))))))))
 ;; Flush and report the frames that are only persisted.
 (def- flush-tail ((d Dev)) -> DevR
   (if (fx= (dev-tail d) 0) (res/Ok d)
-    (try-ok d1 (flush d (log-name (en/engine-active-log-seq (eng d))))
-      (step-ok f d1 (call d1 (pr/OP-FLUSHED) (vec (pr/MvInt (dev-tail d)))) (res/Ok (with-tail (with-cs d1 (reply-cs f)) 0))))))
+    (fx/try-ok d1 (flush d (fx/log-name (en/engine-active-log-seq (eng d))))
+      (step-ok f d1 (call d1 (pr/OP-FLUSHED) (vec (pr/MvInt (dev-tail d)))) (res/Ok (with-tail (with-cs d1 (fx/reply-cs f)) 0))))))
 
 ;; Write a checkpoint with its register segment, publish it and delete what it replaces.
 (def- ckpt ((d0 Dev)) -> DevR
-  (try-ok d (flush-tail d0)
-    (step-ok c d (call d (pr/OP-MAINTAIN) (vec (pr/MvInt 1) (pr/MvInt (dev-ck d)) (pr/MvInt (FREE))))
-      (try-ok d1 (put-flush (with-cs (numbered d (dev-seq d) (fx+ (dev-ck d) 1)) (reply-cs c)) (r-str c 0) (r-str c 1))
-        (try-ok d2 (if (equal (r-str c 5) "") (res/Ok d1) (put-flush d1 (r-str c 5) (r-str c 6)))
-          (step-ok w d2 (call d2 (pr/OP-WRITTEN) (vec))
-            (try-ok d3 (put-flush (with-cs d2 (reply-cs w)) (cat "manifest." (cd/u60-to-dec (r-int c 2))) (r-str c 4))
-              (step-ok p d3 (call d3 (pr/OP-MANIFEST-PUBLISHED) (vec (pr/MvInt (r-int c 3))))
-                (drop-files (with-cs d3 (reply-cs p)) (r-strs p 0))))))))))
+  (fx/try-ok d (flush-tail d0)
+    (step-ok c d (call d (pr/OP-MAINTAIN) (fx/ckpt-args (dev-ck d)))
+      (fx/try-ok* ((d1 (put-flush (with-cs (numbered d (dev-seq d) (fx+ (dev-ck d) 1)) (fx/reply-cs c)) (fx/r-str c 0) (fx/r-str c 1)))
+                   (d2 (if (equal (fx/r-str c 5) "") (res/Ok d1) (put-flush d1 (fx/r-str c 5) (fx/r-str c 6)))))
+        (step-ok w d2 (call d2 (pr/OP-WRITTEN) (vec))
+          (fx/try-ok d3 (put-flush (with-cs d2 (fx/reply-cs w)) (fx/manifest-name (fx/r-int c 2)) (fx/r-str c 4))
+            (step-ok p d3 (call d3 (pr/OP-MANIFEST-PUBLISHED) (fx/pub-args (fx/r-int c 3)))
+              (drop-files (with-cs d3 (fx/reply-cs p)) (fx/r-strs p 0)))))))))
 
-;; Show the unlisted higher logs to the inspection one by one until it asks for none, then number on from what it found.
-(def- inspect-higher ((d Dev) (r Reply)) -> DevR
-  (step-ok i d r
-    (let ((d1 (with-cs d (reply-cs i))))
-      (if (null (r-strs i 4)) (res/Ok (numbered d1 (fx+ (r-int i 0) 1) (fx+ (r-int i 1) 1)))
-        (let* ((nm (car (r-strs i 4))) (one (pr/MvList (vec (pr/MvInt (rc/parse-log-seq nm)) (pr/MvBytes (file d nm))))))
-          (inspect-higher d1 (call d1 (pr/OP-INSPECT) (vec (pr/MvNull) (pr/MvList (vec one)) (pr/MvInt 64)))))))))
 ;; Load one file of kind 0 (segment) or 1 (log); "" ends the loading.
 (def- load ((d Dev) (kind i64) (nm str)) -> DevR
-  (step-ok r d (call d (pr/OP-LOAD) (vec (pr/MvInt kind) (pr/MvStr nm) (pr/MvBytes (if (equal nm "") "" (file d nm)))
-                                         (pr/MvBool (equal nm ""))))
-    (res/Ok (with-cs d (reply-cs r)))))
-;; Load the listed segments.
-(def- load-segs ((d Dev) (xs (list sg/SegEntry))) -> DevR
-  (if (null xs) (res/Ok d) (try-ok d1 (load d 0 (sg/segentry-name (car xs))) (load-segs d1 (cdr xs)))))
-;; Load the listed logs and end the loading.
-(def- load-logs ((d Dev) (xs (list sg/LogEntry))) -> DevR
-  (if (null xs) (load d 1 "") (try-ok d1 (load d 1 (sg/logentry-name (car xs))) (load-logs d1 (cdr xs)))))
+  (step-ok r d (if (equal nm "") (fx/load-end-call (dev-cs d))
+                (call d (pr/OP-LOAD) (vec (pr/MvInt kind) (pr/MvStr nm) (pr/MvBytes (file d nm)) (pr/MvBool nil))))
+    (res/Ok (with-cs d (fx/reply-cs r)))))
+;; Load a list of segments or logs (in chunks of `size` bytes when positive, or whole), optionally ending the load.
+(def- (load-list a) ((d Dev) (kind i64) (name (fn (a) str)) (xs (list a)) (size i64) (end? bool)) -> DevR
+  (if (null xs) (if end? (load d 1 "") (res/Ok d))
+    (let ((nm (funcall name (car xs))))
+      (fx/try-ok d1 (if (fx> size 0) (load-pieces d nm size) (load d kind nm))
+        (load-list d1 kind name (cdr xs) size end?)))))
 
 ;; Open the database for writing, as a host does.
-(def- open ((d Dev)) -> DevR (try-ok d1 (load-only d) (open-end d1)))
+(def- open ((d Dev)) -> DevR (fx/try-ok d1 (load-only d) (open-end d1)))
 ;; Select, inspect and load the database.
-(def- load-only ((d Dev)) -> DevR (try-ok d1 (inspected d t) (load-files d1)))
+(def- load-only ((d Dev)) -> DevR (fx/try-ok d1 (inspected d t) (load-files d1)))
 ;; Load everything that the selected manifest lists.
 (def- load-files ((d Dev)) -> DevR
   (let ((m (core/corestate-sel-manifest (dev-cs d))))
-    (if (null m) (error "no manifest") (try-ok d1 (load-segs d (sg/manifest-segs m)) (load-logs d1 (sg/manifest-logs m))))))
-;; Select and inspect the database, for writing or only for reading.
+    (if (null m) (error "no manifest")
+      (fx/try-ok d1 (load-list d 0 sg/segentry-name (sg/manifest-segs m) 0 nil)
+        (load-list d1 1 sg/logentry-name (sg/manifest-logs m) 0 t)))))
+;; Select and inspect the database, for writing or only for reading (with optional open-verify mode).
 (def- inspected ((d Dev) (writable bool)) -> DevR (inspected-as d writable 0))
-;; The same with an open-verify option. For a rescue (3) the host could write, and must be told that it may not.
 (def- inspected-as ((d0 Dev) (writable bool) (verify i64)) -> DevR
-  (let ((d (with-tail (with-cs d0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES))) 0)))
-    (step-ok s d (call d (pr/OP-OPEN-SELECT) (vec (pr/MvBytes (file d "manifest.0")) (pr/MvBytes (file d "manifest.1"))))
-      (let ((d1 (with-cs d (reply-cs s))))
-        (step-ok b d1 (call d1 (pr/OP-OPEN-BEGIN)
-                            (vec (pr/MvInt 99) (pr/MvBool writable) (pr/MvBool (or writable (fx= verify 3))) (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt (FREE))
-                                 (pr/MvInt 1048576) (pr/MvInt 7) (pr/MvInt verify) (pr/MvInt 0)))
-          (let ((d2 (if (and (fx= verify 3) (r-bool b 0)) (error "a rescue may write") (with-cs d1 (reply-cs b))))
-                (files (match (st/sim-list (dev-fs d) (DB) (ED)) ((st/ListOk xs) xs) (_ (error "list")))))
-            (inspect-higher d2 (call d2 (pr/OP-INSPECT) (vec (sc/str-list-to-mv files) (sc/mv-list-0) (pr/MvInt 64))))))))))
+  (let ((d (with-tail (with-cs d0 (fx/new-core-state)) 0)))
+    (step-ok i d (fx/open-select-inspect (dev-fs d) writable verify)
+      (res/Ok (numbered (with-cs d (fx/reply-cs i)) (fx+ (fx/r-int i 0) 1) (fx+ (fx/r-int i 1) 1))))))
 ;; End an open for writing. First flush what it builds on: the log if it has frames that the manifest does not call durable,
 ;; else the selected slot.
 (def- open-end ((d0 Dev)) -> DevR
   (let* ((cs (dev-cs d0)) (m (core/corestate-sel-manifest cs)))
     (if (null m) (error "no manifest")
-      (try-ok d (flush d0 (if (fx> (en/engine-published-lsn (eng d0)) (sg/manifest-durable-frontier m)) (log-name (sg/manifest-active-log-seq m))
-                            (cat "manifest." (cd/u60-to-dec (core/corestate-sel-slot cs)))))
-        (publish-open d (call d (pr/OP-OPEN-END) (vec (pr/MvInt (dev-seq d)) (pr/MvBytes (salt (dev-n d))))))))))
+      (fx/try-ok d (flush d0 (if (fx> (en/engine-published-lsn (eng d0)) (sg/manifest-durable-frontier m)) (fx/log-name (sg/manifest-active-log-seq m))
+                               (fx/manifest-name (core/corestate-sel-slot cs))))
+        (publish-open d (call d (pr/OP-OPEN-END) (fx/open-end-args (dev-seq d) (dev-n d))))))))
 ;; Publish the new log and manifest that reply r of an open gives, and run the checkpoint that it asks for.
-(def- publish-open ((d Dev) (r Reply)) -> DevR
+(def- publish-open ((d Dev) (r fx/Reply)) -> DevR
   (step-ok e d r
-    (try-ok d1 (put-flush (with-cs (numbered d (fx+ (dev-seq d) 1) (dev-ck d)) (reply-cs e)) (r-str e 4) (r-str e 5))
-      (try-ok d2 (put-flush d1 (cat "manifest." (cd/u60-to-dec (r-int e 2))) (r-str e 3))
-        (step-ok p d2 (call d2 (pr/OP-MANIFEST-PUBLISHED) (vec (pr/MvInt (en/engine-manifest-gen (eng d2)))))
-          (try-ok d3 (drop-files (with-cs d2 (reply-cs p)) (r-strs p 0)) (if (r-bool e 7) (ckpt d3) (res/Ok d3))))))))
+    (fx/try-ok* ((d1 (put-flush (with-cs (numbered d (fx+ (dev-seq d) 1) (dev-ck d)) (fx/reply-cs e)) (fx/r-str e 4) (fx/r-str e 5)))
+                 (d2 (put-flush d1 (fx/manifest-name (fx/r-int e 2)) (fx/r-str e 3))))
+      (step-ok p d2 (call d2 (pr/OP-MANIFEST-PUBLISHED) (fx/pub-args (en/engine-manifest-gen (eng d2))))
+        (fx/try-ok d3 (drop-files (with-cs d2 (fx/reply-cs p)) (fx/r-strs p 0)) (if (fx/r-bool e 7) (ckpt d3) (res/Ok d3)))))))
 
 ;; Table 1 merges cells, table 2 whole rows: id, title (required text) and score (nullable integer).
 (def- table ((tid i64)) -> val/MobileTable
@@ -220,23 +161,24 @@
     (vec 1 2 3) (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-none))
     (if (fx= tid 1) (val/SyncCell) (val/SyncRow)) nil 0))
 
+;; Single-row write argument builder and solo world shorthand.
+(def- write-args ((tid i64) (pk i64) (txt str) (n i64)) -> (vec pr/Mv)
+  (vec (fx/mv-list (pr/MvList (put-item tid pk txt n))) (pr/MvInt (fx/FREE)) (pr/MvInt 200000)))
+(def- solo-world ((d Dev) (tid i64)) -> World (make-world d d nil 0 "" 0 tid 1 (map) (map) ""))
+
 ;; An open database with replica id rid that has joined the group.
 (def- new-dev ((rid i64) (soft bool) (ahead i64)) -> Dev
-  (match (sm/sim-db-create (st/sim-fs-new 2 2 nil t "boot-1") (DB) (ED) (list (table 1) (table 2)) 1
-                           (if soft (sg/DUR-MODE-NORMAL) (sg/DUR-MODE-FULL)) (sg/DUR-CLASS-TERM) 16777216 1048576 rid (salt 1) (FREE))
+  (match (fx/sim-create-db (list (table 1) (table 2)) (if soft (sg/DUR-MODE-NORMAL) (sg/DUR-MODE-FULL)) rid)
     ((res/Err _) (error "create"))
     ((res/Ok db)
-     (let* ((c (make-dev (sm/simdb-fs db) (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) 2 2 1 soft 0 ahead 0))
-            (d (must (open c))) (g (call d (pr/OP-SYNC-JOIN) (vec (pr/MvInt 5) (pr/MvInt (FREE))))))
-       (must (commit d g (r-int g 1) (r-str g 2) t))))))
+     (let* ((c (make-dev (sm/simdb-fs db) (fx/new-core-state) 2 2 1 soft 0 ahead 0))
+            (d (must (open c))) (g (call d (pr/OP-SYNC-JOIN) (fx/join-args 5))))
+       (must (commit d g (fx/r-int g 1) (fx/r-str g 2) t))))))
 ;; The device of an operation that cannot fail.
 (def- must ((r DevR)) -> Dev
-  (match r ((res/Ok d) d) ((res/Err b) (error (cat "status " (if (fx< (bad-code b) 0) "cut" (cd/u60-to-dec (bad-code b))))))))
+  (match r ((res/Ok d) d) ((res/Err b) (error (if (fx< (bad-code b) 0) "status cut" (fx/status-msg (bad-code b)))))))
 
-;; ---------------------------------------------------------------------------
 ;; The world: both devices, the message on its way, and what was ever seen
-;; ---------------------------------------------------------------------------
-
 ;; `role` and `wire` are the message on its way: a request to the other side (0) or an answer to it (1), "" for none;
 ;; `to-x` its receiver. `now` is the true time and also numbers the writes. `tid` and `pk` name the row that x wrote last.
 ;; `vers` maps every register version seen anywhere to its value, `rows` holds every row that a write made, and `why`
@@ -262,11 +204,9 @@
   (make-world (world-x w) (world-y w) (world-to-x w) (world-role w) (world-wire w) (world-now w) (world-tid w)
               (world-pk w) vers (world-rows w) (world-why w)))
 
-;; Decimal text, also of negative numbers.
-(def- dec ((n i64)) -> str (if (fx< n 0) (cat "-" (cd/u60-to-dec (fx- 0 n))) (cd/u60-to-dec n)))
 ;; Text of a value.
 (def- val-text ((v dbt/DbVal)) -> str
-  (match v ((dbt/DbNull) "null") ((dbt/DbInt n) (dec n)) ((dbt/DbText s) (cat "'" s)) (_ (error "value"))))
+  (match v ((dbt/DbNull) "null") ((dbt/DbInt n) (fx/dec n)) ((dbt/DbText s) (cat "'" s)) (_ (error "value"))))
 ;; Text of the non-key values of a row.
 (def- vals-text ((vs (vec dbt/DbVal)) (i i64) (acc str)) -> str
   (if (fx>= i (vec-len vs)) acc (vals-text vs (fx+ i 1) (cat acc "," (val-text (vec-ref vs i))))))
@@ -325,18 +265,9 @@
 (def- look ((w World)) -> World (look-at (look-at w (world-x w)) (world-y w)))
 
 ;; Digests of all synced tables.
-(def- roots ((d Dev) (tids (list i64)) (acc str)) -> str
-  (if (null tids) acc
-    (match (sy/sync-replica-root-summary (rep d) (car tids))
-      ((res/Err _) (error "root"))
-      ((res/Ok s)
-       (let ((x (ft/fpsummary-xor s)))
-         (roots d (cdr tids) (cat acc "/" (cd/u60-to-dec (rg/rowdigest-hi60 x)) "." (cd/u60-to-dec (rg/rowdigest-lo60 x)))))))))
+(def- roots ((d Dev) (tids (list i64)) (acc str)) -> str (fx/roots-digest (rep d) tids acc nil))
 
-;; ---------------------------------------------------------------------------
 ;; Steps of a history
-;; ---------------------------------------------------------------------------
-
 ;; A step returns the world also when it fails.
 (struct Stop (w World) (code i64))
 (type WorldR (res/Result World Stop))
@@ -375,28 +306,26 @@
                  ((fx= k 2) (vec (pr/MvInt 3) (pr/MvInt tid) (pr/MvInt pk) (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) title))))))
                  ((fx= k 3) (vec (pr/MvInt 4) (pr/MvInt tid) (pr/MvInt pk)))
                  (t (put-item tid pk name n))))
-         (r (call d (pr/OP-WRITE) (vec (pr/MvList (vec (pr/MvList item))) (pr/MvInt (FREE)) (pr/MvInt (clock w d))))))
-    (if (not (fx= (reply-code r) 0)) (res/Err (make-stop w (reply-code r)))
-      (try-ok w1 (placed w at-x (commit d r (r-int r 0) (r-str r 1) (r-bool r 2)))
+         (r (call d (pr/OP-WRITE) (vec (pr/MvList (vec (pr/MvList item))) (pr/MvInt (fx/FREE)) (pr/MvInt (clock w d))))))
+    (if (not (fx= (fx/reply-code r) 0)) (res/Err (make-stop w (fx/reply-code r)))
+      (fx/try-ok w1 (placed w at-x (commit d r (fx/r-int r 0) (fx/r-str r 1) (fx/r-bool r 2)))
         (res/Ok (look (if (equal (row-text tid (row-vals (dev-of w1 at-x) tid pk)) new) w1 (broken w1 "a write shows another row"))))))))
 
 ;; Commit what a sync operation staged and send its message, if any, to the other device.
-(def- send ((w World) (at-x bool) (d Dev) (r Reply) (role i64) (wire str)) -> WorldR
-  (try-ok w1 (placed w at-x (commit d r (r-int r 3) (r-str r 4) (r-bool r 5))) (res/Ok (look (with-msg w1 (not at-x) role wire)))))
+(def- send ((w World) (at-x bool) (d Dev) (r fx/Reply) (role i64) (wire str)) -> WorldR
+  (fx/try-ok w1 (placed w at-x (commit d r (fx/r-int r 3) (fx/r-str r 4) (fx/r-bool r 5))) (res/Ok (look (with-msg w1 (not at-x) role wire)))))
 ;; Start or resume a pass at device x or y.
 (def- start ((w0 World) (at-x bool)) -> WorldR
   (let* ((w (with-msg w0 nil 0 "")) (d (dev-of w at-x))
-         (r (call d (pr/OP-SYNC-PASS) (vec (pr/MvStr "peer") (pr/MvInt (fx+ 1 (world-now w))) (pr/MvInt 1000)))))
-    (if (fx= (reply-code r) 0) (send w at-x d r 0 (r-str r 1)) (res/Err (make-stop w (reply-code r))))))
+         (r (call d (pr/OP-SYNC-PASS) (fx/pass-args "peer" (fx+ 1 (world-now w)) 1000))))
+    (if (fx= (fx/reply-code r) 0) (send w at-x d r 0 (fx/r-str r 1)) (res/Err (make-stop w (fx/reply-code r))))))
 ;; Hand the message on its way to its receiver, whose own message then replaces it.
 (def- deliver ((w0 World)) -> WorldR
   (if (equal (world-wire w0) "") (res/Ok w0)
     (let* ((at-x (world-to-x w0)) (role (world-role w0)) (w (with-msg w0 nil 0 "")) (d (dev-of w at-x))
-           (r (call d (pr/OP-SYNC-STEP)
-                    (vec (pr/MvInt role) (pr/MvStr "peer") (pr/MvBytes (world-wire w0)) (pr/MvInt (clock w d)) (pr/MvInt 2)
-                         (pr/MvInt (FREE))))))
-      (if (fx= (reply-code r) 0) (send w at-x d r (fx- 1 role) (r-str r (if (fx= role 0) 0 1)))
-        (res/Err (make-stop w (reply-code r)))))))
+           (r (call d (pr/OP-SYNC-STEP) (fx/step-args role "peer" (world-wire w0) (clock w d) 2))))
+      (if (fx= (fx/reply-code r) 0) (send w at-x d r (fx- 1 role) (fx/r-str r (if (fx= role 0) 0 1)))
+        (res/Err (make-stop w (fx/reply-code r)))))))
 
 ;; Run step i of a history.
 (def- run-step ((w World) (seed i64) (i i64)) -> WorldR
@@ -409,18 +338,15 @@
       ((fx< k 13) (deliver w))
       ((fx= k 13) (placed w at-x (ckpt (dev-of w at-x))))
       ((fx= k 14) (placed w at-x (flush-tail (dev-of w at-x))))
-      (t (placed w at-x (try-ok d (flush-tail (dev-of w at-x)) (open d)))))))
+      (t (placed w at-x (fx/try-ok d (flush-tail (dev-of w at-x)) (open d)))))))
 
-;; ---------------------------------------------------------------------------
 ;; The power cut and what follows
-;; ---------------------------------------------------------------------------
-
 ;; Deliver messages until the pass ends.
 (def- finish ((w World) (fuel i64)) -> WorldR
   (cond
     ((equal (world-wire w) "") (res/Ok w))
     ((fx<= fuel 0) (res/Ok (broken w "a pass without end")))
-    (t (try-ok w1 (deliver w) (finish w1 (fx- fuel 1))))))
+    (t (fx/try-ok w1 (deliver w) (finish w1 (fx- fuel 1))))))
 ;; Both replicas must be equal after a pass.
 (def- equal-roots ((w World)) -> World
   (if (equal (roots (world-x w) (list 1 2) "") (roots (world-y w) (list 1 2) "")) w (broken w "replicas differ")))
@@ -436,28 +362,28 @@
       ((res/Err b) (if (fx= (stop-code b) (NO-POWER)) (reopen (power-off (stop-w b) nil) 0) (res/Err b))))))
 ;; Reopen x and let it write the row again that it wrote last.
 (def- again ((w World) (kind i64) (k i64)) -> WorldR
-  (try-ok w1 (reopen w k) (write (look w1) t (world-tid w1) (world-pk w1) kind)))
+  (fx/try-ok w1 (reopen w k) (write (look w1) t (world-tid w1) (world-pk w1) kind)))
 
 ;; Deliver n messages of a pass.
 (def- some-steps ((w World) (n i64)) -> WorldR
-  (if (or (fx<= n 0) (equal (world-wire w) "")) (res/Ok w) (try-ok w1 (deliver w) (some-steps w1 (fx- n 1)))))
+  (if (or (fx<= n 0) (equal (world-wire w) "")) (res/Ok w) (fx/try-ok w1 (deliver w) (some-steps w1 (fx- n 1)))))
 ;; A second cut in the middle of a pass, after n messages.
 (def- cut-in-pass ((w World) (n i64)) -> WorldR
-  (try-ok w1 (start w (fx= (fxand n 1) 0))
-    (try-ok w2 (some-steps w1 n)
-      (let ((w3 (power-off w2 nil)))
-        (try-ok w4 (if (world-to-x w3) (res/Ok w3) (deliver w3)) (again (with-msg w4 nil 0 "") 0 0))))))
+  (fx/try-ok* ((w1 (start w (fx= (fxand n 1) 0))) (w2 (some-steps w1 n)))
+    (let ((w3 (power-off w2 nil)))
+      (fx/try-ok w4 (if (world-to-x w3) (res/Ok w3) (deliver w3)) (again (with-msg w4 nil 0 "") 0 0)))))
 
 ;; What follows a cut: y may still get the last message of x, x reopens and writes, and both sync. Every fourth time the
 ;; power goes off once more in between. Returns the first broken rule, or "".
 (def- after-cut ((w0 World) (delivered bool) (h i64)) -> str
   (let* ((w (if (and delivered (not (world-to-x w0))) w0 (with-msg w0 nil 0 "")))
-         (r (try-ok w1 (deliver w)
-              (try-ok w2 (again (with-msg w1 nil 0 "") (fxand h 3) (if (fx= (fxmod h 7) 0) 0 (fxmod (fx/ h 7) 8)))
-                (try-ok w3 (if (fx= (fxmod h 4) 0) (cut-in-pass w2 (fxmod (fx/ h 4) 6)) (res/Ok w2))
-                  (try-ok w4 (start w3 (fx= (fxmod h 3) 0))
-                    (try-ok w5 (finish w4 200) (res/Ok (equal-roots (look w5))))))))))
-    (match r ((res/Ok w9) (world-why w9)) ((res/Err s) (cat "status " (dec (stop-code s)))))))
+         (r (fx/try-ok* ((w1 (deliver w))
+                         (w2 (again (with-msg w1 nil 0 "") (fxand h 3) (if (fx= (fxmod h 7) 0) 0 (fxmod (fx/ h 7) 8))))
+                         (w3 (if (fx= (fxmod h 4) 0) (cut-in-pass w2 (fxmod (fx/ h 4) 6)) (res/Ok w2)))
+                         (w4 (start w3 (fx= (fxmod h 3) 0)))
+                         (w5 (finish w4 200)))
+              (res/Ok (equal-roots (look w5))))))
+    (match r ((res/Ok w9) (world-why w9)) ((res/Err s) (fx/status-msg (stop-code s))))))
 
 ;; Totals of a run: histories and cuts, and the first broken rule ("" for none).
 (struct Sum (hist i64) (cuts i64) (why str))
@@ -472,24 +398,24 @@
     (match (run-step (with-devs w (with-fs x (dev-fs x) k) (world-y w)) seed i)
       ((res/Ok _) s)
       ((res/Err b)
-       (if (not (fx= (stop-code b) (NO-POWER))) (count-cut s "step" (cat "status " (dec (stop-code b))))
+       (if (not (fx= (stop-code b) (NO-POWER))) (count-cut s "step" (fx/status-msg (stop-code b)))
          (let ((h (rnd seed (fx+ 1000 (fx+ (fx* 64 i) k)) 1000)))
            (cuts-within w seed i (fx+ k 1)
-                        (count-cut s (cat "seed " (dec seed) " step " (dec i) " op " (dec k))
+                        (count-cut s (cat "seed " (fx/dec seed) " step " (fx/dec i) " op " (fx/dec k))
                                    (after-cut (power-off (stop-w b) (fx= (fxmod h 5) 0)) (fx= (fxmod h 2) 0) h)))))))))
 
 ;; Run a history from step i on, cutting the power of x at every point of it.
 (def- run-from ((w World) (seed i64) (i i64) (steps i64) (s Sum)) -> Sum
   (cond
     ((not (equal (sum-why s) "")) s)
-    ((not (equal (world-why w) "")) (count-cut s (cat "seed " (dec seed) " step " (dec i) " no cut") (world-why w)))
+    ((not (equal (world-why w) "")) (count-cut s (cat "seed " (fx/dec seed) " step " (fx/dec i) " no cut") (world-why w)))
     ((fx>= i steps) (make-sum (fx+ (sum-hist s) 1) (sum-cuts s) ""))
     (t
      (let ((s1 (cuts-within w seed i 1 s)))
        (match (run-step w seed i)
-         ((res/Err b) (count-cut s1 (cat "seed " (dec seed) " step " (dec i)) (cat "status " (dec (stop-code b)))))
+         ((res/Err b) (count-cut s1 (cat "seed " (fx/dec seed) " step " (fx/dec i)) (fx/status-msg (stop-code b))))
          ((res/Ok w1)
-          (let ((h (rnd seed (fx+ 9000 i) 1000)) (at (cat "seed " (dec seed) " after step " (dec i))))
+          (let ((h (rnd seed (fx+ 9000 i) 1000)) (at (cat "seed " (fx/dec seed) " after step " (fx/dec i))))
             (run-from w1 seed (fx+ i 1) steps
                       (count-cut (count-cut s1 at (after-cut (power-off w1 nil) t h)) (cat at " undelivered") (after-cut (power-off w1 nil) nil (fx+ h 1)))))))))))
 
@@ -498,7 +424,7 @@
 (def- world ((seed i64) (soft bool)) -> World
   (let* ((ahead (at (vec 0 600000 5000) (rnd seed 500 3)))
          (w (make-world (new-dev 11 soft 0) (new-dev 12 (fx= (rnd seed 501 2) 0) ahead) nil 0 "" 0 1 1 (map) (map) "")))
-    (match (try-ok w1 (write w nil 1 1 0) (write w1 t 2 2 0)) ((res/Ok w2) w2) ((res/Err _) (error "first writes")))))
+    (match (fx/try-ok w1 (write w nil 1 1 0) (write w1 t 2 2 0)) ((res/Ok w2) w2) ((res/Err _) (error "first writes")))))
 
 ;; Run the histories seed, seed + 1, ... below `end`.
 (def- run-seeds ((seed i64) (end i64) (soft bool) (steps i64) (s Sum)) -> Sum
@@ -509,16 +435,12 @@
 ;; its power, writes the row again, and syncs.
 (def- reported ((tid i64)) -> str
   (let* ((w (make-world (new-dev 11 t 0) (new-dev 12 nil 600000) nil 0 "" 0 tid 1 (map) (map) ""))
-         (r (try-ok w1 (write w nil tid 2 0)
-              (try-ok w2 (start w1 t)
-                (try-ok w3 (finish w2 60)
-                  (try-ok w4 (placed w3 t (ckpt (world-x w3)))
-                    (try-ok w5 (write w4 t tid 1 0)
-                      (try-ok w6 (start w5 t)
-                        (try-ok w7 (finish w6 60)
-                          (try-ok w8 (again (power-off w7 nil) 0 0)
-                            (try-ok w9 (start w8 t) (try-ok w10 (finish w9 60) (res/Ok (equal-roots (look w10)))))))))))))))
-    (match r ((res/Ok w11) (world-why w11)) ((res/Err s) (cat "status " (dec (stop-code s)))))))
+         (r (fx/try-ok* ((w1 (write w nil tid 2 0)) (w2 (start w1 t)) (w3 (finish w2 60))
+                         (w4 (placed w3 t (ckpt (world-x w3)))) (w5 (write w4 t tid 1 0))
+                         (w6 (start w5 t)) (w7 (finish w6 60)) (w8 (again (power-off w7 nil) 0 0))
+                         (w9 (start w8 t)) (w10 (finish w9 60)))
+              (res/Ok (equal-roots (look w10))))))
+    (match r ((res/Ok w11) (world-why w11)) ((res/Err s) (fx/status-msg (stop-code s))))))
 
 ;; Id that device d gives to the versions of its writes.
 (def- writer ((d Dev)) -> i64 (sy/syncreplica-replica-id (rep d)))
@@ -541,16 +463,16 @@
          (eq (sy/syncreplica-tables s) (sy/syncreplica-tables r)) (equal (sy/syncreplica-table-ids s) (sy/syncreplica-table-ids r)))))
 
 ;; Id of the session that opening the files of d for writing starts.
-(def- next-id ((d Dev)) -> i64 (let ((l (must (load-only d)))) (session-id 11 (dev-seq l) (salt (dev-n l)))))
+(def- next-id ((d Dev)) -> i64 (let ((l (must (load-only d)))) (session-id 11 (dev-seq l) (fx/salt (dev-n l)))))
 ;; End an open: with a defer flag (`t`) the new log waits for the first change.
-(def- end-args ((d Dev) (third pr/Mv)) -> (vec pr/Mv) (vec (pr/MvInt (dev-seq d)) (pr/MvBytes (salt (dev-n d))) third))
+(def- end-args ((d Dev) (third pr/Mv)) -> (vec pr/Mv) (vec (pr/MvInt (dev-seq d)) (pr/MvBytes (fx/salt (dev-n d))) third))
 ;; Every open for writing has the id of its own new log, also one that leaves that log to its first change. A checkpoint
 ;; keeps the id.
 (def- opens-ok () -> bool
   (let* ((d0 (new-dev 11 nil 0)) (d1 (must (ckpt d0))) (d2 (must (open d1))) (d3 (must (load-only d2)))
-         (e (call d3 (pr/OP-OPEN-END) (end-args d3 (pr/MvBool t)))) (d4 (with-cs d3 (reply-cs e)))
-         (d5 (must (publish-open d4 (call d4 (pr/OP-OPEN-END) (end-args d4 (pr/MvInt (FREE))))))))
-    (and (fx= (reply-code e) 0) (equal (r-str e 4) "") (fx= (writer d4) 11) (fx= (writer d1) (writer d0)) (not (fx= (writer d0) 11))
+         (e (call d3 (pr/OP-OPEN-END) (end-args d3 (pr/MvBool t)))) (d4 (with-cs d3 (fx/reply-cs e)))
+         (d5 (must (publish-open d4 (call d4 (pr/OP-OPEN-END) (end-args d4 (pr/MvInt (fx/FREE))))))))
+    (and (fx= (fx/reply-code e) 0) (equal (fx/r-str e 4) "") (fx= (writer d4) 11) (fx= (writer d1) (writer d0)) (not (fx= (writer d0) 11))
          (fx= (writer d2) (next-id d1)) (fx= (writer d5) (next-id d2)) (not (fx= (writer d2) (writer d5))))))
 
 ;; True when two states have the same rows and the same published and staged register stores, writer id included.
@@ -560,13 +482,13 @@
 ;; True when operation op with each of the bodies is refused on d with code (0: any) and leaves its stores alone.
 (def- refuses ((d Dev) (op i64) (code i64) (xs (list (vec pr/Mv)))) -> bool
   (or (null xs)
-      (let* ((r (call d op (car xs))) (c (reply-code r)))
-        (and (not (fx= c 0)) (or (fx= code 0) (fx= c code)) (same-stores (dev-cs d) (reply-cs r)) (refuses d op code (cdr xs))))))
+      (let* ((r (call d op (car xs))) (c (fx/reply-code r)))
+        (and (not (fx= c 0)) (or (fx= code 0) (fx= c code)) (same-stores (dev-cs d) (fx/reply-cs r)) (refuses d op code (cdr xs))))))
 ;; Device d after an OP-OPEN-END that succeeds.
 (def- ended ((d Dev) (args (vec pr/Mv))) -> Dev
-  (let ((r (call d (pr/OP-OPEN-END) args))) (if (fx= (reply-code r) 0) (with-cs d (reply-cs r)) (error "open-end"))))
+  (let ((r (call d (pr/OP-OPEN-END) args))) (if (fx= (fx/reply-code r) 0) (with-cs d (fx/reply-cs r)) (error "open-end"))))
 ;; Arguments that end an open now.
-(def- now-args ((d Dev)) -> (vec pr/Mv) (vec (pr/MvInt (dev-seq d)) (pr/MvBytes (salt (dev-n d)))))
+(def- now-args ((d Dev)) -> (vec pr/Mv) (fx/open-end-args (dev-seq d) (dev-n d)))
 ;; OP-OPEN-END twice, malformed, too early, with a used sequence or a bad salt, or without room changes nothing: while files
 ;; are missing, while an open is loaded, deferred or waits for its manifest, and on an open database with a write that is
 ;; staged but not stored. That write is then stored as usual.
@@ -574,31 +496,28 @@
   (let* ((d0 (must (ckpt (new-dev 11 nil 0)))) (i (must (inspected d0 t))) (l (must (load-files i))) (op (pr/OP-OPEN-END))
          (bad (list (vec) (vec (pr/MvInt 9)) (vec (pr/MvStr "9") (pr/MvBytes "SALT0009")) (vec (pr/MvInt 9) (pr/MvInt 9))))
          (low (list (vec (pr/MvInt 1) (pr/MvBytes "SALT0009")) (vec (pr/MvInt 9) (pr/MvBytes "SALT")) (vec (pr/MvInt 9) (pr/MvBytes "SALT00009"))))
-         (fits (list (end-args l (pr/MvBool nil)) (end-args l (pr/MvInt (FREE))) (now-args l))) (all (append bad (append low fits)))
+         (fits (list (end-args l (pr/MvBool nil)) (end-args l (pr/MvInt (fx/FREE))) (now-args l))) (all (append bad (append low fits)))
          (room (list (end-args l (pr/MvInt -1)) (end-args l (pr/MvInt 0)))) (wait (ended l (now-args l))) (late (ended l (end-args l (pr/MvBool t))))
-         (w (match (write (make-world d0 d0 nil 0 "" 0 1 1 (map) (map) "") t 1 1 0) ((res/Ok x) x) ((res/Err _) (error "write"))))
-         (d (world-x w)) (r (call d (pr/OP-WRITE) (vec (pr/MvList (vec (pr/MvList (put-item 1 2 "staged" 7)))) (pr/MvInt (FREE)) (pr/MvInt 200000))))
-         (s (with-cs d (reply-cs r))) (again (call s op (car fits)))
-         (z (must (commit s (make-reply (reply-cs again) 0 (vec)) (r-int r 0) (r-str r 1) (r-bool r 2)))))
+         (w (match (write (solo-world d0 1) t 1 1 0) ((res/Ok x) x) ((res/Err _) (error "write"))))
+         (d (world-x w)) (r (call d (pr/OP-WRITE) (write-args 1 2 "staged" 7)))
+         (s (with-cs d (fx/reply-cs r))) (again (call s op (car fits)))
+         (z (must (commit s (fx/make-reply (fx/reply-cs again) 0 (vec)) (fx/r-int r 0) (fx/r-str r 1) (fx/r-bool r 2)))))
     (and (refuses i op 0 all) (refuses l op 0 (append bad low))
          (fx= (core/corestate-phase (dev-cs wait)) (core/PHASE-OPEN-FINISHING)) (refuses wait op 0 (append all room))
          (fx= (core/corestate-phase (dev-cs late)) (core/PHASE-READY-DEFERRED)) (refuses late op 0 (append bad (append low room)))
-         (fx= (reply-code r) 0) (not (eq (core/corestate-sync-rep (dev-cs s)) (ss/corestate-staged-sync-rep (dev-cs s)))) (refuses s op 0 all)
+         (fx= (fx/reply-code r) 0) (not (eq (core/corestate-sync-rep (dev-cs s)) (ss/corestate-staged-sync-rep (dev-cs s)))) (refuses s op 0 all)
          (equal (row-text 1 (row-vals z 1 2)) "1,2,'staged,7") (has (sy/synctable-cell-rows (get (sy/syncreplica-tables (rep z)) 1)) 2))))
 
 ;; World after a step that cannot fail.
-(def- done ((r WorldR)) -> World (match r ((res/Ok w) w) ((res/Err s) (error (cat "status " (dec (stop-code s)))))))
-;; Arguments of a sync step at a device that gets message wire in role `role`.
-(def- step-args ((role i64) (wire str)) -> (vec pr/Mv)
-  (vec (pr/MvInt role) (pr/MvStr "peer") (pr/MvBytes wire) (pr/MvInt 200000) (pr/MvInt 2) (pr/MvInt (FREE))))
+(def- done ((r WorldR)) -> World (match r ((res/Ok w) w) ((res/Err s) (error (fx/status-msg (stop-code s))))))
 ;; True when d neither sends nor stages anything: it refuses to start a pass, to answer or take the message of a peer, to
 ;; write, and to join a group.
 (def- quiet ((d Dev) (ask str) (answer str)) -> bool
   (let ((no (sc/STATUS-NOT-OPEN)))
-    (and (refuses d (pr/OP-SYNC-PASS) no (list (vec (pr/MvStr "peer") (pr/MvInt 1) (pr/MvInt 1000))))
-         (refuses d (pr/OP-SYNC-STEP) no (list (step-args 0 ask) (step-args 1 answer)))
-         (refuses d (pr/OP-WRITE) no (list (vec (pr/MvList (vec (pr/MvList (put-item 1 1 "early" 1)))) (pr/MvInt (FREE)) (pr/MvInt 200000))))
-         (refuses d (pr/OP-SYNC-JOIN) no (list (vec (pr/MvInt 5) (pr/MvInt (FREE))))))))
+    (and (refuses d (pr/OP-SYNC-PASS) no (list (fx/pass-args "peer" 1 1000)))
+         (refuses d (pr/OP-SYNC-STEP) no (list (fx/step-args 0 "peer" ask 200000 2) (fx/step-args 1 "peer" answer 200000 2)))
+         (refuses d (pr/OP-WRITE) no (list (write-args 1 1 "early" 1)))
+         (refuses d (pr/OP-SYNC-JOIN) no (list (fx/join-args 5))))))
 ;; No version of a session may leave before its log and manifest are stored: nothing is sent or staged while an open loads,
 ;; is deferred or waits for its manifest. After that the device syncs.
 (def- quiet-ok () -> bool
@@ -607,7 +526,7 @@
          (l (must (load-only (must (ckpt (world-x w)))))) (e (call l (pr/OP-OPEN-END) (now-args l))) (x (must (publish-open l e)))
          (w1 (done (start (with-devs w x (world-y w)) t))))
     (and (not (equal ask "")) (not (equal answer "")) (quiet l ask answer) (quiet (ended l (end-args l (pr/MvBool t))) ask answer)
-         (quiet (with-cs l (reply-cs e)) ask answer) (not (equal (world-wire w1) ""))
+         (quiet (with-cs l (fx/reply-cs e)) ask answer) (not (equal (world-wire w1) ""))
          (let ((w2 (equal-roots (done (finish w1 60))))) (and (equal (world-why w2) "") (equal (row-text 1 (row-vals (world-x w2) 1 1)) "1,1,'w1,1"))))))
 
 ;; Stored versions of row 1 of table tid: of the row and, with cells, of its title.
@@ -623,7 +542,7 @@
 ;; Versions of row 1 after files d are opened with salt number n and the row is written, always at the same time.
 (def- branch ((d Dev) (n i64) (tid i64)) -> (list rg/RegVer)
   (let ((x (must (open (make-dev (dev-fs d) (dev-cs d) n (dev-seq d) (dev-ck d) (dev-soft d) (dev-tail d) (dev-ahead d) 0)))))
-    (versions (world-x (done (write (make-world x x nil 0 "" 0 tid 1 (map) (map) "") t tid 1 0))) tid)))
+    (versions (world-x (done (write (solo-world x tid) t tid 1 0))) tid)))
 ;; The same files opened twice, as from a restored copy, start logs with one sequence. Only the salt then keeps their writes
 ;; apart, also when the salts differ in a single byte that is not the last.
 (def- copies-ok ((tid i64)) -> bool
@@ -632,14 +551,11 @@
 
 ;; An open for reading keeps the replica id, and its device writes nothing.
 (def- reader-ok () -> bool
-  (let* ((l (must (try-ok i (inspected (must (ckpt (new-dev 11 nil 0))) nil) (load-files i)))) (d (ended l (now-args l))))
+  (let* ((l (must (fx/try-ok i (inspected (must (ckpt (new-dev 11 nil 0))) nil) (load-files i)))) (d (ended l (now-args l))))
     (and (fx= (core/corestate-phase (dev-cs d)) (core/PHASE-READY)) (fx= (writer d) 11)
-         (refuses d (pr/OP-WRITE) 0 (list (vec (pr/MvList (vec (pr/MvList (put-item 1 1 "no" 1)))) (pr/MvInt (FREE)) (pr/MvInt 200000)))))))
+         (refuses d (pr/OP-WRITE) 0 (list (write-args 1 1 "no" 1))))))
 
-;; ---------------------------------------------------------------------------
 ;; A rescue open
-;; ---------------------------------------------------------------------------
-
 ;; What a device shows after its write with log number lsn: all rows, and the digests of its registers.
 (struct Moment (lsn i64) (rows str) (regs str))
 (def- all-rows ((d Dev) (tid i64) (pk i64) (acc str)) -> str
@@ -660,65 +576,63 @@
 
 ;; Load log nm in pieces of `size` bytes, 0 for whole.
 (def- load-pieces ((d Dev) (nm str) (size i64)) -> DevR
-  (let ((b (file d nm))) (if (or (fx= size 0) (fx= (len b) 0)) (load d 1 nm) (pieces d nm b size 0))))
-(def- pieces ((d Dev) (nm str) (b str) (size i64) (off i64)) -> DevR
-  (if (fx>= off (len b)) (res/Ok d)
-    (let ((end (if (fx< (fx+ off size) (len b)) (fx+ off size) (len b))))
-      (step-ok r d (call d (pr/OP-LOAD-CHUNK) (vec (pr/MvStr nm) (pr/MvInt off) (pr/MvInt (len b)) (pr/MvBytes (sub b off end)) (pr/MvBool nil)))
-        (pieces (with-cs d (reply-cs r)) nm b size end)))))
-(def- load-logs-in ((d Dev) (xs (list sg/LogEntry)) (size i64)) -> DevR
-  (if (null xs) (load d 1 "") (try-ok d1 (load-pieces d (sg/logentry-name (car xs)) size) (load-logs-in d1 (cdr xs) size))))
-;; Load whole logs that wait for their segments.
-(def- load-early ((d Dev) (xs (list sg/LogEntry))) -> DevR
-  (if (null xs) (res/Ok d) (try-ok d1 (load d 1 (sg/logentry-name (car xs))) (load-early d1 (cdr xs)))))
+  (let ((b (file d nm)))
+    (if (or (fx= size 0) (fx= (len b) 0)) (load d 1 nm)
+      (step-ok r d (fx/load-chunks-cs (dev-cs d) nm b 0 size) (res/Ok (with-cs d (fx/reply-cs r)))))))
 ;; Load all files for reading, with the logs in pieces of `size` bytes, or before the segments for -1.
 (def- load-read ((d Dev) (m sg/Manifest) (size i64)) -> DevR
   (if (fx< size 0)
-    (try-ok a (load-early d (sg/manifest-logs m)) (try-ok b (load-segs a (sg/manifest-segs m)) (load b 1 "")))
-    (try-ok a (load-segs d (sg/manifest-segs m)) (load-logs-in a (sg/manifest-logs m) size))))
+    (fx/try-ok* ((a (load-list d 1 sg/logentry-name (sg/manifest-logs m) 0 nil))
+                 (b (load-list a 0 sg/segentry-name (sg/manifest-segs m) 0 nil)))
+      (load b 1 ""))
+    (fx/try-ok a (load-list d 0 sg/segentry-name (sg/manifest-segs m) 0 nil)
+      (load-list a 1 sg/logentry-name (sg/manifest-logs m) size t))))
 ;; Open for reading: for a rescue (verify 3) or as usual (0 to 2), with the logs loaded as `size` says.
 (def- open-read ((d Dev) (verify i64) (size i64)) -> DevR
-  (try-ok i (inspected-as d nil verify)
+  (fx/try-ok i (inspected-as d nil verify)
     (let ((m (core/corestate-sel-manifest (dev-cs i))))
       (if (null m) (error "no manifest")
-        (try-ok l (load-read i m size) (step-ok e l (call l (pr/OP-OPEN-END) (now-args l)) (res/Ok (with-cs l (reply-cs e)))))))))
+        (fx/try-ok l (load-read i m size) (step-ok e l (call l (pr/OP-OPEN-END) (now-args l)) (res/Ok (with-cs l (fx/reply-cs e)))))))))
 ;; Number i of the first part of the statistics: 6 is the last one shown, 7 the last one that the manifest calls durable.
-(def- stat ((d Dev) (i i64)) -> i64 (match (vec-ref (reply-xs (call d (pr/OP-STATS) (vec))) 0) ((pr/MvList xs) (match (vec-ref xs i) ((pr/MvInt n) n) (_ -1))) (_ -1)))
+(def- stat ((d Dev) (i i64)) -> i64 (match (vec-ref (fx/reply-xs (call d (pr/OP-STATS) (vec))) 0) ((pr/MvList xs) (match (vec-ref xs i) ((pr/MvInt n) n) (_ -1))) (_ -1)))
 
 ;; Open the files of d with bytes b in log nm for a rescue. It must show a moment of ms that is not earlier than number `low`,
 ;; and call `frontier` durable. Returns the number of that moment, -1 when a rule is broken.
 (def- rescue-at ((d Dev) (nm str) (b str) (ms (list Moment)) (low i64) (frontier i64) (size i64)) -> i64
-  (match (open-read (with-fs d (st/sim-put-raw (dev-fs d) (DB) (ED) nm b t) 0) 3 size)
+  (match (open-read (put-raw-dev d nm b) 3 size)
     ((res/Err _) -1)
     ((res/Ok r)
      (let* ((now (moment r)) (lsn (moment-lsn now)) (was (at-lsn ms lsn)))
        (if (and (fx>= lsn low) (not (null was)) (same-moment now was) (fx= (stat r 6) lsn) (fx= (stat r 7) frontier)
-                (refuses r (pr/OP-WRITE) 0 (list (vec (pr/MvList (vec (pr/MvList (put-item 1 1 "no" 1)))) (pr/MvInt (FREE)) (pr/MvInt 200000)))))
+                (refuses r (pr/OP-WRITE) 0 (list (write-args 1 1 "no" 1))))
          lsn -1)))))
 ;; Cut log nm at every length from k on, with nothing or zeros behind, or with byte k damaged. Each longer part shows the same
 ;; moment or a later one. So do zeros, which can happen to be the bytes that were cut, and a damaged byte, which does not
 ;; matter in a frame that the checkpoint covers. Every other open-verify option refuses the database as long as a number is
 ;; missing. Returns the last number, or -1.
 (def- rescue-cuts ((d Dev) (nm str) (b str) (ms (list Moment)) (k i64) (low i64) (frontier i64)) -> i64
-  (let* ((n (len b)) (size (at (vec 0 1 13 40 1000 -1) (fxmod k 6))) (a (rescue-at d nm (sub b 0 k) ms low frontier size)))
+  (let* ((n (len b)) (pre (sub b 0 k)) (size (at (vec 0 1 13 40 1000 -1) (fxmod k 6)))
+         (a (rescue-at d nm pre ms low frontier size)))
     (cond
       ((fx< a 0) -1)
-      ((fx< (rescue-at d nm (cat (sub b 0 k) (strbuf-to-str (zeros! (strbuf-new 64) (fx- n k)))) ms a frontier 0) 0) -1)
-      ((and (fx< k n) (fx< (rescue-at d nm (cat (sub b 0 k) (strbuf-to-str (strbuf-push-byte! (strbuf-new 8) (fxxor (char-code-at b k) 16))) (sub b (fx+ k 1) n)) ms a frontier size) 0)) -1)
-      ((not (eq (fx< k n) (match (open-read (with-fs d (st/sim-put-raw (dev-fs d) (DB) (ED) nm (sub b 0 k) t) 0) (fxmod k 3) 0) ((res/Err _) t) ((res/Ok _) nil)))) -1)
+      ((fx< (rescue-at d nm (cat pre (strbuf-to-str (zeros! (strbuf-new 64) (fx- n k)))) ms a frontier 0) 0) -1)
+      ((and (fx< k n) (fx< (rescue-at d nm (cat pre (strbuf-to-str (strbuf-push-byte! (strbuf-new 8) (fxxor (char-code-at b k) 16))) (sub b (fx+ k 1) n)) ms a frontier size) 0)) -1)
+      ((not (eq (fx< k n) (match (open-read (put-raw-dev d nm pre) (fxmod k 3) 0) ((res/Err _) t) ((res/Ok _) nil)))) -1)
       ((fx>= k n) a)
       (t (rescue-cuts d nm b ms (fx+ k 1) a frontier)))))
 (def- zeros! ((sb !strbuf) (n i64)) -> !strbuf (if (fx<= n 0) sb (zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
 ;; Three logs, the first two closed, all behind a checkpoint. A gap in the first or the second one hides everything after it.
 (def- rescue-ok () -> bool
-  (let* ((d0 (must (ckpt (new-dev 11 nil 0)))) (n0 (make-noted (make-world d0 d0 nil 0 "" 0 1 1 (map) (map) "") (list (moment d0))))
+  (let* ((d0 (must (ckpt (new-dev 11 nil 0)))) (n0 (make-noted (solo-world d0 1) (list (moment d0))))
          (n1 (note-writes n0 (list (vec 1 1 0) (vec 2 1 0) (vec 1 1 2) (vec 1 2 0)))) (n2 (note-writes (next-session n1) (list (vec 1 1 3) (vec 2 2 0))))
          (n3 (note-writes (next-session n2) (list (vec 1 3 0) (vec 2 1 3)))) (d (world-x (noted-w n3))) (ms (noted-ms n3)) (l0 (moment-lsn (moment d0)))
-         (log1 (log-name (en/engine-active-log-seq (eng (world-x (noted-w n1)))))) (log2 (log-name (en/engine-active-log-seq (eng (world-x (noted-w n2)))))))
-    (and (fx= (moment-lsn (car ms)) (fx+ l0 8)) (not (equal log1 log2))
-         (fx= (rescue-cuts d log1 (file d log1) ms 36 l0 (fx+ l0 6)) (fx+ l0 8)) (fx= (rescue-at d log1 (sub (file d log1) 0 36) ms l0 (fx+ l0 6) 0) l0)
-         (fx= (rescue-cuts d log2 (file d log2) ms 36 (fx+ l0 4) (fx+ l0 6)) (fx+ l0 8))
-         (fx= (rescue-at d log2 (sub (file d log2) 0 36) ms l0 (fx+ l0 6) 0) (fx+ l0 4))
+         (log1 (fx/log-name (en/engine-active-log-seq (eng (world-x (noted-w n1)))))) (log2 (fx/log-name (en/engine-active-log-seq (eng (world-x (noted-w n2))))))
+         (fr (fx+ l0 6)) (end (fx+ l0 8)))
+    (and (fx= (moment-lsn (car ms)) end) (not (equal log1 log2))
+         (fx= (rescue-cuts d log1 (file d log1) ms 36 l0 fr) end)
+         (fx= (rescue-at d log1 (sub (file d log1) 0 36) ms l0 fr 0) l0)
+         (fx= (rescue-cuts d log2 (file d log2) ms 36 (fx+ l0 4) fr) end)
+         (fx= (rescue-at d log2 (sub (file d log2) 0 36) ms l0 fr 0) (fx+ l0 4))
          ;; Never for writing.
          (match (inspected-as d t 3) ((res/Err b) (fx= (bad-code b) (sc/STATUS-BAD-REQUEST))) ((res/Ok _) nil)))))
 
@@ -734,32 +648,32 @@
 ;; the logs in pieces and before their segments: the recorded end bounds the closed log, and the frame behind it is
 ;; not an overlap with the log after it.
 (def- rescue-trailing () -> bool
-  (let* ((d0 (new-dev 11 nil 0)) (w0 (make-world d0 d0 nil 0 "" 0 1 1 (map) (map) ""))
-         (w1 (done (write w0 t 1 1 0))) (log (log-name (en/engine-active-log-seq (eng (world-x w1)))))
+  (let* ((d0 (new-dev 11 nil 0)) (w0 (solo-world d0 1))
+         (w1 (done (write w0 t 1 1 0))) (log (fx/log-name (en/engine-active-log-seq (eng (world-x w1)))))
          (cut (len (file (world-x w1) log))) (w2 (done (write w1 t 1 2 0))) (whole (file (world-x w2) log))
-         (short (with-fs (world-x w2) (st/sim-put-raw (dev-fs (world-x w2)) (DB) (ED) log (sub whole 0 cut) t) 0))
+         (short (put-raw-dev (world-x w2) log (sub whole 0 cut)))
          (w3 (done (write (with-devs w2 (must (open short)) (world-y w2)) t 1 3 0)))
-         (d (with-fs (world-x w3) (st/sim-put-raw (dev-fs (world-x w3)) (DB) (ED) log whole t) 0))
-         (m (core/corestate-sel-manifest (dev-cs (must (inspected-as d nil 3))))) (logs (if (null m) nil (sg/manifest-logs m))))
+         (d (put-raw-dev (world-x w3) log whole))
+         (m (core/corestate-sel-manifest (dev-cs (must (inspected-as d nil 3))))) (logs (if (null m) nil (sg/manifest-logs m)))
+         (open-ok (lambda ((v i64) (sz i64)) -> bool (trailing-open d v sz))))
     (and (fx= (moment-lsn (moment d0)) 1) (fx= (moment-lsn (moment (world-x w2))) 3) (fx< cut (len whole))
          (fx= (len logs) 2) (equal (sg/logentry-name (car logs)) log) (fx= (sg/logentry-first-lsn (car logs)) 1)
          (fx= (sg/logentry-replay-end-lsn (car logs)) 2) (fx= (sg/logentry-first-lsn (car (cdr logs))) 3)
-         (trailing-open d 0 0) (trailing-open d 3 0) (trailing-open d 3 13) (trailing-open d 3 -1))))
+         (fx/cases open-ok 2 (0 0) (3 0) (3 13) (3 -1)))))
 
 ;; Group g passes when nothing broke in at least `cuts` cuts.
 (def- group-ok ((s Sum) (cuts i64)) -> bool (and (equal (sum-why s) "") (fx>= (sum-cuts s) cuts)))
 
 ;; Run every group.
 (def main () -> i64
-  (cond ((not (equal (reported 1) "")) 1)
-        ((not (equal (reported 2) "")) 2)
-        ((not (ids-ok)) 3)
-        ((not (opens-ok)) 4)
-        ((not (refused-ok)) 5)
-        ((not (quiet-ok)) 6)
-        ((not (and (copies-ok 1) (copies-ok 2))) 7)
-        ((not (reader-ok)) 8)
-        ((not (and (rescue-ok) (rescue-trailing))) 11)
-        ((not (group-ok (run-seeds 0 60 t 14 (make-sum 0 0 "")) 2200)) 9)
-        ((not (group-ok (run-seeds 1000 1030 nil 14 (make-sum 0 0 "")) 1000)) 10)
-        (t 0)))
+  (fx/groups (1 (equal (reported 1) ""))
+             (2 (equal (reported 2) ""))
+             (3 (ids-ok))
+             (4 (opens-ok))
+             (5 (refused-ok))
+             (6 (quiet-ok))
+             (7 (and (copies-ok 1) (copies-ok 2)))
+             (8 (reader-ok))
+             (11 (and (rescue-ok) (rescue-trailing)))
+             (9 (group-ok (run-seeds 0 60 t 14 (make-sum 0 0 "")) 2200))
+             (10 (group-ok (run-seeds 1000 1030 nil 14 (make-sum 0 0 "")) 1000))))
