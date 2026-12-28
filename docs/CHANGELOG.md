@@ -63,6 +63,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   A bare `--allow-extern-leaf sym` no longer inherits `:borrowed` from the source, and `sym:bM` grants it without argument
   counts. A leaf may use the module's statics before and after it calls an `extern-leaf`. Windows x64 objects accept the new struct layouts and constant queries. Every other new form is rejected there by
   the compiler and the verifier. The verifiers no longer accept an AArch64 `adr-lbl` that writes the stack pointer.
+- AlienDB Mobile sync reuses push validation, skips redundant row joins and digests, and tracks packed
+  timestamps until the single clock update per message. Regression tests cover merge ties, clock limits,
+  and acknowledgement order.
 - AlienDB Mobile's native conformance tests now attach the mock engine's pthreads through hosted Alien
   callbacks. The integration tests link directly to the engine entry points, removing 74 lines of C test shims.
 - Win64 ACR supports positional ring writes on dirty-I/O workers, with optional file flushing and
