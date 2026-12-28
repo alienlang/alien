@@ -6,11 +6,29 @@
 ;;; Section 9.6 (128-bit StoreStatusWord, 64-slot exact-sequence SubmissionClaim ring, HealthToken with Root 8 & profile
 ;;; boot-identity binding).
 ;;;
-;;; Freestanding (--caps none --check-only), zero crypto, zero os.keystore* imports; imports ONLY result,
-;;; os.boot_access, os.boot_sm, os.boot_codec, os.boot_blob, and os.boot_ctl.
+;;; Freestanding (--caps none --check-only), no crypto module is imported, zero os.keystore* imports; imports ONLY result,
+;;; ct, os.boot_access, os.boot_sm, os.boot_codec, os.boot_blob, and os.boot_ctl.
+;;;
+;;; Two values here are secret. The token digest is one, because presenting it to ClaimPort is what authorizes a
+;;; claim, and the boot nonce is the other, because where a profile provides one its entropy is what makes that digest
+;;; unguessable. Both compare through ct/ct-eq, which scans the whole public length with no early exit. The remaining
+;;; byte strings (AOSU1 digests, the anchor and AOSBS1 SHA-256 pins, formatter commitments and content IDs) are
+;;; authentication values rather than secrets that would authorize anything, but they use the same comparison, so no
+;;; verdict shows where two values first differ. Public guards decide first, in the base order, whether that's
+;;; profile, phase, scalars, tags, field types or length. A guard on a field the base read only after an
+;;; earlier public refusal or string check yields that same refusal, so the outcome matches the base; a
+;;; guard on a field the base would have read then yields that same refusal instead of raising, a fail-closed
+;;; improvement. Fields the base never read on that path (an unused verdict slot, or an aosu1 when the
+;;; peer was not admitted) are never guarded, so the base outcome, including success, stands. Paired
+;;; comparisons the guards leave relevant then both run before either verdict is used (match-bits, or for
+;;; the single digest vs store liveness, both computed from the checked store word and combined with fxand),
+;;; even when they feed different refusal messages, while a comparison the guards made irrelevant isn't read
+;;; at all. A scan over the public CID list may also stop at its first mismatched entry. Plain equal remains
+;;; only for the empty reset-reason and release-confirmed checks, which read public length.
 
 (module os.boot_commit
   (import result :as res)
+  (import ct :as ct)
   (import os.boot_access :as ba)
   (import os.boot_sm :as sm)
   (import os.boot_codec :as bc)
@@ -79,6 +97,28 @@
   (def BPK-MOUNT-GEN-MAX () -> i64 32767)
   ;; Per-boot bounded submission claim ring size (64 slots indexed by (seq - 1) mod 64).
   (def BPK-CLAIM-RING-SIZE () -> i64 64)
+
+  ;; Verdict bits for two byte-string comparisons: bit 0 when a matches a1, bit 1 when b matches b1. Both
+  ;; comparisons always run and the bits combine arithmetically, so one verdict can't skip the other comparison.
+  (def- match-bits ((a str) (a1 str) (b str) (b1 str)) -> i64
+    (let ((x (ct/ct-eq a a1)) (y (ct/ct-eq b b1)))
+      (fx+ (if x 1 0) (if y 2 0))))
+
+  ;; True when raw struct slot i of v (slot 0 is the tag) holds a string. The typed accessors raise on a malformed
+  ;; field before a guard can see it, so C4r and C5 check the slot here and refuse cleanly. The base raised on
+  ;; a non-string field, so this is a fail-closed improvement, not kept behavior.
+  (def- string-slot-p ((v any) (i i64)) -> bool
+    (and (vecp v) (fx>= i 0) (fx< i (vec-len v)) (stringp (vec-ref v i))))
+
+  ;; True when raw struct slot i of v holds an exact integer. The typed accessors raise on a nil or non-integer
+  ;; slot before a guard can see it, so C4r and C5 check in base order: phase and tag refusals first, then
+  ;; each integer guard only for a field the branch will read, then the comparisons via match-bits. Where
+  ;; the base refused at an earlier nonce or peer comparison before reaching a later integer slot, the
+  ;; guard yields that same refusal; where the base would have read the slot first, the guard yields the
+  ;; same refusal instead of raising; where the base never read the slot, there is no guard and the base
+  ;; outcome stands.
+  (def- int-slot-p ((v any) (i i64)) -> bool
+    (and (vecp v) (fx>= i 0) (fx< i (vec-len v)) (fixnump (vec-ref v i))))
 
   ;; Kernel 128-bit store-status word + active (seq . slot) ring entries.
   (struct StoreStatusWord
@@ -156,7 +196,7 @@
           (let* ((sw (car st)) (live (cdr st)))
             (cond
               ((not live) (cons st (res/Err "ERR_STATE: health token invalidated before claim cut")))
-              ((not (equal req-tok-dig auth-dig))
+              ((not (ct/ct-eq req-tok-dig auth-dig))
                (cons st (res/Err "ERR_STATE: stale BootCommitSvc token mismatches live authoritative token")))
               (t (let ((r (bpk-claim-publish sw tok has-store step unit target)))
                    (if (res/err-p r) (cons st r)
@@ -232,7 +272,7 @@
                   "ERR_RIGHTS: health token issued only on MODE-VENDOR system boots")
                  ((and (prof-store-p profile) (not (fx= (len boot-nonce) 16)))
                   "ERR_ARG: 16-byte boot_nonce required on T2/T3-HW profiles")
-                 ((and has-tpm (not (equal boot-nonce (bc/boothandoff-boot-nonce ho))))
+                 ((and has-tpm (not (ct/ct-eq boot-nonce (bc/boothandoff-boot-nonce ho))))
                   "ERR_ARG: TPM boot_nonce must match Stage 1 BootHandoff")
                  ((and (not (prof-store-p profile)) (not (fx= (len boot-nonce) 0)))
                   "ERR_ARG: T0/T1 profiles bind health token to boot_index with empty nonce")
@@ -268,17 +308,20 @@
 
   ;; Section 6.5 watchdog trial confirmation predicate against authoritative live token-live-now, live token digest,
   ;; & StoreStatusWord under LifecycleLock (rejects stale snapshots after same-mount token replacement or unresolved claim!).
+  ;; Public claim and liveness checks decide first; then the store word's readable integer fields are checked,
+  ;; and the digest and liveness comparisons both run and combine with fxand, so timing doesn't show which failed.
   (def bpk-wdt-trial-confirm-ok-p ((svc BootCommitSvc) (sw StoreStatusWord) (token-live-now bool)
                                    (live-tok-digest str)) -> bool
     (let ((rs (bc/boothandoff-running-state (bootcommitsvc-ho svc))))
-      (cond
-        ((or (bootcommitsvc-claim-unresolved svc) (not token-live-now)
-             (not (equal (bpk-token-digest (bootcommitsvc-token svc)) live-tok-digest))
-             (not (token-and-store-live-p svc sw)))
-         nil)
-        ((fx= rs (ctl/BPK-ST-PENDING)) (bootcommitsvc-c2-durable svc))
-        ((fx= rs (ctl/BPK-ST-GOOD)) t)
-        (t nil))))
+      (if (or (bootcommitsvc-claim-unresolved svc) (not token-live-now))
+          nil
+        (let* ((sw-ok (or (not (bootcommitsvc-has-store svc)) (and (int-slot-p sw 1) (int-slot-p sw 3))))
+               (dig (ct/ct-eq (bpk-token-digest (bootcommitsvc-token svc)) live-tok-digest))
+               (live (if sw-ok (token-and-store-live-p svc sw) nil))
+               (both (fxand (if dig 1 0) (if live 1 0))))
+          (if (fx= both 1)
+              (cond ((fx= rs (ctl/BPK-ST-PENDING)) (bootcommitsvc-c2-durable svc)) ((fx= rs (ctl/BPK-ST-GOOD)) t) (t nil))
+            nil)))))
 
   ;; Section 9.6 recovery-boot watchdog confirmation predicate (mode == 3, choice in {2, 3}):
   ;; bound to current boot identity (boot_nonce on T2/T3-HW, boot_index everywhere), recovery critical-service
@@ -291,7 +334,7 @@
     (let* ((ho (bootcommitsvc-ho svc)) (ch (bc/boothandoff-choice ho)) (dl (bc/boothandoff-trial-deadline-ms ho))
            (prof (bootcommitsvc-profile svc))
            (id-ok (and (fx= boot-index (bc/boothandoff-boot-index ho))
-                       (equal boot-nonce (bootcommitsvc-boot-nonce svc))))
+                       (ct/ct-eq boot-nonce (bootcommitsvc-boot-nonce svc))))
            (dl-ok (or (fx<= dl 0)
                       (and (fx>= handoff-ms 0) (fx<= dl (fx- (ba/BA-MAX-ID) handoff-ms))
                            (fx< now-ms (fx+ handoff-ms dl))))))
@@ -512,7 +555,9 @@
                  ((not (bootcommitsvc-bcb-pred-valid svc)) " missing AOSC predecessor")
                  ((not (bootcommitsvc-token-live svc)) " requires live health token")
                  ((not (and (slotcheck-full-ok sc) (fx= (slotcheck-slot-id sc) (bc/boothandoff-choice ho))
-                            (equal (slotcheck-aosu1 sc) au-dig) (fx= (slotcheck-write-gen sc) (slotcheck-exp-write-gen sc))))
+                            (ct/ct-eq (slotcheck-aosu1 sc) au-dig)
+                            (int-slot-p sc 3) (int-slot-p sc 4)
+                            (fx= (slotcheck-write-gen sc) (slotcheck-exp-write-gen sc))))
                   " requires fresh full-slot verification with stable running write-gen")
                  (t nil))))
       (if (null no)
@@ -690,23 +735,39 @@
   (def bpk-commit-c4r ((svc BootCommitSvc) (port ctl/FloorPort) (port-st any) (cp ClaimPort) (cp-st any)
                        (rw RecWitness)) -> (pair (pair any any) CommitRes)
     (let* ((ho (bootcommitsvc-ho svc)) (target (bootcommitsvc-run-rec-floor svc)) (no (phase-block svc 0 nil))
-           (sid (recwitness-slot-id rw)) (ep (bc/boothandoff-committed-epoch ho))
-           (rv (if (fx= sid 2) (bc/boothandoff-rec-a ho) (bc/boothandoff-rec-b ho))))
+           (sid (if (int-slot-p rw 1) (recwitness-slot-id rw) -1)) (ep (bc/boothandoff-committed-epoch ho))
+           (rv (if (fx= sid 2) (bc/boothandoff-rec-a ho) (bc/boothandoff-rec-b ho)))
+           (bad " requires boot/digest/floor-bound verified RecWitness"))
       (cond
+        ((not (int-slot-p rw 1)) (step-no port-st cp-st svc "C4r" bad))
         ((not (bootcommitsvc-has-tpm svc)) (step-out port-st cp-st svc 0 -1 ""))
         ((not (null no)) (step-no port-st cp-st svc "C4r" no))
         ((not (bootcommitsvc-c4-done svc)) (step-no port-st cp-st svc "C4r" " requires C4 system floor step first"))
         ((fx<= target (bc/boothandoff-recovery-floor ho)) (idle-commit svc port-st cp cp-st nil 0))
-        ((not (and (recwitness-full-ok rw) (or (fx= sid 2) (fx= sid 3))
-                   (equal (recwitness-boot-nonce rw) (bootcommitsvc-boot-nonce svc))
+        ;; Every cheap public check decides before either byte string is compared. The string guards sit where the
+        ;; plain-equal calls used to be (RecWitness boot-nonce 6 and aosu1 3, BootCommitSvc boot-nonce 8,
+        ;; RecoveryVerdict aosu1 2), and every integer slot is checked with fixnump before the typed accessor reads
+        ;; it, so a witness with a non-string or nil-integer field gets a clean refusal instead of raising. The base
+        ;; raised on the non-string case, so refusing cleanly is a fail-closed improvement; with a wrong nonce ahead
+        ;; of a bad integer slot the base already refused, and this guard keeps that refusal.
+        ((not (and (int-slot-p rw 1) (int-slot-p rw 2) (int-slot-p rw 4) (int-slot-p rw 5) (int-slot-p rw 7)
+                   (int-slot-p rw 8) (int-slot-p rv 1) (int-slot-p rv 3) (int-slot-p rv 5) (int-slot-p rv 6)
+                   (int-slot-p rv 7) (recwitness-full-ok rw) (or (fx= sid 2) (fx= sid 3))
+                   (string-slot-p rw 6) (string-slot-p svc 8)
                    (fx= (recwitness-boot-index rw) (bc/boothandoff-boot-index ho)) (fx= (recwitness-trust-epoch rw) ep)
                    (fx>= (recwitness-floor-checked rw) target)
                    (fx= (bc/recoveryverdict-tag rv) 0) (fx= (bc/recoveryverdict-slot-id rv) sid)
                    (fx= (bc/recoveryverdict-write-gen rv) (recwitness-write-gen rw))
-                   (equal (bc/recoveryverdict-aosu1 rv) (recwitness-aosu1 rw)) (fx= (bc/recoveryverdict-trust-epoch rv) ep)
+                   (string-slot-p rv 2) (string-slot-p rw 3)
+                   (fx= (bc/recoveryverdict-trust-epoch rv) ep)
                    (fx>= (bc/recoveryverdict-svn rv) target) (fx= (recwitness-svn rw) (bc/recoveryverdict-svn rv))))
-         (step-no port-st cp-st svc "C4r" " requires boot/digest/floor-bound verified RecWitness"))
-        (t (floor-commit svc port port-st cp cp-st t (bc/boothandoff-recovery-bound ho) target (bc/recoveryverdict-aosu1 rv))))))
+         (step-no port-st cp-st svc "C4r" bad))
+        ;; Only a witness that passed them all reaches the comparisons, and then both run together.
+        (t (let ((wm (match-bits (recwitness-boot-nonce rw) (bootcommitsvc-boot-nonce svc)
+                                 (bc/recoveryverdict-aosu1 rv) (recwitness-aosu1 rw))))
+             (if (fx= wm 3)
+                 (floor-commit svc port port-st cp cp-st t (bc/boothandoff-recovery-bound ho) target (bc/recoveryverdict-aosu1 rv))
+               (step-no port-st cp-st svc "C4r" bad)))))))
 
   ;; Execute R0 Anchor-Copy Repair following the full Section 7.4 decision table (permitted on restricted/frozen boots
   ;; with complete steering snapshot; deferred on UNKNOWN scan; atomic ClaimPort per copy write A then B!).
@@ -726,7 +787,7 @@
          (idle-commit svc st cp cp-st t 0))
         ((not (or (fx= ca (ctl/BPK-ANC-FREE)) (fx= cb (ctl/BPK-ANC-FREE))))
          (step-no st cp-st svc "R0" " has no free anchor copy (both reserved)"))
-        ((not (equal (sha256 anc-w) pin))
+        ((not (ct/ct-eq (sha256 anc-w) pin))
          (step-out st cp-st svc 1 0 "ERR_CORRUPT: committed anchor bytes mismatch anchor pin"))
         (t (let ((lv0 ((claimport-check-live cp) cp-st)))
              (r0-repair-loop svc write-copy st cp cp-st anc-w pin (bpk-token-digest (bootcommitsvc-token svc)) 0 ca cb
@@ -769,29 +830,61 @@
   ;; retiring an unchanged Stage-1-admitted fallback peer on non-TPM!), and pre-dispatch REFUSED/INVALID handling!
   (def bpk-commit-c5 ((svc BootCommitSvc) (be ctl/BootBackend) (be-st any) (cp ClaimPort) (cp-st any)
                       (pv PeerVerdict)) -> (pair (pair any any) CommitRes)
-    (let* ((ho (bootcommitsvc-ho svc)) (peer-slot (if (fx= (bc/boothandoff-choice ho) 0) 1 0))
-           (prv (bc/boothandoff-peer ho)) (ep (bc/boothandoff-committed-epoch ho))
-           (ca (bootcommitsvc-copy-a svc)) (cb (bootcommitsvc-copy-b svc)) (has-tpm (bootcommitsvc-has-tpm svc))
-           (exp-floor (if has-tpm (bootcommitsvc-run-svn svc) (bc/boothandoff-svn-floor ho))) (pb (phase-block svc 1 t))
-           (no (cond
-                 ((not (null pb)) pb)
-                 ((and has-tpm (fx>= ep 2) (not (bootcommitsvc-r0-done svc))
-                       (or (fx= ca (ctl/BPK-ANC-FREE)) (fx= cb (ctl/BPK-ANC-FREE))
-                           (not (or (fx= ca (ctl/BPK-ANC-MATCH)) (fx= cb (ctl/BPK-ANC-MATCH))))))
-                  " blocked: run R0 anchor-copy repair first")
-                 ((not (bootcommitsvc-bcb-pred-valid svc)) " missing AOSC predecessor")
-                 ((not (fx= (peerverdict-tag pv) 1)) " requires proven peer failure (tag=1); refuses admitted/skipped")
-                 ((not (and (equal (peerverdict-boot-nonce pv) (bootcommitsvc-boot-nonce svc))
-                            (fx= (peerverdict-boot-index pv) (bc/boothandoff-boot-index ho))
-                            (fx= (peerverdict-floor-checked pv) exp-floor) (fx= (peerverdict-slot-id pv) peer-slot)
-                            (fx= (peerverdict-trust-epoch pv) ep) (fx= (bc/recoveryverdict-slot-id prv) peer-slot)
-                            (fx= (peerverdict-write-gen pv) (bc/recoveryverdict-write-gen prv))))
-                  " refused: peer verdict not bound to this boot/slot/gen/epoch/floor")
-                 ((and (fx= (bc/recoveryverdict-tag prv) 0)
-                       (not (and has-tpm (equal (peerverdict-aosu1 pv) (bc/recoveryverdict-aosu1 prv))
-                                 (fx= (peerverdict-svn pv) (bc/recoveryverdict-svn prv)) (fx< (peerverdict-svn pv) exp-floor))))
-                  " refused: Stage-1-admitted peer still admits at applicable floor")
-                 (t nil))))
+    (let* ((ho (bootcommitsvc-ho svc))
+           (peer-slot (if (fx= (bc/boothandoff-choice ho) 0) 1 0))
+           (prv (bc/boothandoff-peer ho))
+           (ep (bc/boothandoff-committed-epoch ho))
+           (ca (bootcommitsvc-copy-a svc))
+           (cb (bootcommitsvc-copy-b svc))
+           (has-tpm (bootcommitsvc-has-tpm svc))
+           (exp-floor (if has-tpm (bootcommitsvc-run-svn svc) (bc/boothandoff-svn-floor ho)))
+           (pb (phase-block svc 1 t))
+           ;; Public checks decide first, in the old order, with the string guards where plain-equal used to be
+           ;; (PeerVerdict boot-nonce 6 and aosu1 8, BootCommitSvc boot-nonce 8, RecoveryVerdict aosu1 2) and each
+           ;; integer guard only in the branch that reads that slot, so a non-string or nil-integer field the
+           ;; branch needs gets the same refusal instead of raising. The base read the peer aosu1 before the svn
+           ;; checks on the admitted plus TPM path, so the string guards keep that position there; on the
+           ;; not-admitted or non-TPM path the outer tag and has-tpm tests made the inner and empty, so the base
+           ;; never read the aosu1 or svn and only the nonce comparison applies. Slots the branch never reads are
+           ;; never guarded, so success stands. When both comparisons matter, bit 0 binding the verdict to this
+           ;; boot and bit 1 binding it to the Stage 1 peer run together in match-bits before either refusal,
+           ;; where a wrong nonce ahead of a later integer slot already refused and still does.
+           (no
+             (cond
+               ((not (null pb)) pb)
+               ((and has-tpm (fx>= ep 2) (not (bootcommitsvc-r0-done svc))
+                     (or (fx= ca (ctl/BPK-ANC-FREE)) (fx= cb (ctl/BPK-ANC-FREE))
+                         (not (or (fx= ca (ctl/BPK-ANC-MATCH)) (fx= cb (ctl/BPK-ANC-MATCH))))))
+                " blocked: run R0 anchor-copy repair first")
+               ((not (bootcommitsvc-bcb-pred-valid svc)) " missing AOSC predecessor")
+               ((not (and (int-slot-p pv 1) (fx= (peerverdict-tag pv) 1)))
+                " requires proven peer failure (tag=1); refuses admitted/skipped")
+               ((not (and (int-slot-p pv 2) (int-slot-p pv 3) (int-slot-p pv 4) (int-slot-p pv 7)
+                          (int-slot-p pv 9) (int-slot-p prv 6) (int-slot-p prv 7)
+                          (string-slot-p pv 6) (string-slot-p svc 8)
+                          (fx= (peerverdict-boot-index pv) (bc/boothandoff-boot-index ho))
+                          (fx= (peerverdict-floor-checked pv) exp-floor) (fx= (peerverdict-slot-id pv) peer-slot)
+                          (fx= (peerverdict-trust-epoch pv) ep) (fx= (bc/recoveryverdict-slot-id prv) peer-slot)
+                          (fx= (peerverdict-write-gen pv) (bc/recoveryverdict-write-gen prv))))
+                " refused: peer verdict not bound to this boot/slot/gen/epoch/floor")
+               ((not (int-slot-p prv 1))
+                " refused: peer verdict not bound to this boot/slot/gen/epoch/floor")
+               (t
+                (let ((admitted (fx= (bc/recoveryverdict-tag prv) 0)))
+                  (cond
+                    ((and admitted has-tpm (string-slot-p pv 8) (string-slot-p prv 2) (int-slot-p pv 5)
+                          (int-slot-p prv 3)
+                          (fx= (peerverdict-svn pv) (bc/recoveryverdict-svn prv)) (fx< (peerverdict-svn pv) exp-floor))
+                     (let ((pm (match-bits (peerverdict-boot-nonce pv) (bootcommitsvc-boot-nonce svc)
+                                           (peerverdict-aosu1 pv) (bc/recoveryverdict-aosu1 prv))))
+                       (cond
+                         ((not (fx= (fxand pm 1) 1)) " refused: peer verdict not bound to this boot/slot/gen/epoch/floor")
+                         ((not (fx= (fxand pm 2) 2)) " refused: Stage-1-admitted peer still admits at applicable floor")
+                         (t nil))))
+                    ((not (ct/ct-eq (peerverdict-boot-nonce pv) (bootcommitsvc-boot-nonce svc)))
+                     " refused: peer verdict not bound to this boot/slot/gen/epoch/floor")
+                    (admitted " refused: Stage-1-admitted peer still admits at applicable floor")
+                    (t nil)))))))
       (if (null no)
           (bcb-step svc be be-st cp cp-st (BPK-STEP-C5) peer-slot (sha256 (bc/boothandoff-aosu1-wire ho))
                     (ctl/bpk-pub-c5-retire (bootcommitsvc-bcb-pred svc) peer-slot t (bootcommitsvc-first-pub svc)))
@@ -799,23 +892,39 @@
 
   ;; Execute C6 Release Confirmed (RAM-only sticky kernel record, Sections 7.4 & 9.6): revalidates authoritative
   ;; live token-live-now & live-tok-digest under LifecycleLock AND live StoreStatusWord!
+  ;; where the base answered, nothing changes; malformed fields of the store word that raised become a
+  ;; refusal, or status 0 with service unchanged for an already-confirmed C6: there the call answers
+  ;; status 0 and changes nothing. Wrong-typed arguments such as non-record handoff/service/store word,
+  ;; non-string digest, or unconfirmed malformed token/epoch still raise as on base. Public confirmed
+  ;; check runs first; claim, rotation, and rm are read before sw-ok, dig-ok, and live-ok, whose digest
+  ;; and liveness comparisons then both run and combine with fxand.
   (def bpk-commit-c6 ((svc BootCommitSvc) (sw StoreStatusWord) (token-live-now bool) (live-tok-digest str)) -> CommitRes
     (let* ((ho (bootcommitsvc-ho svc)) (cb (claim-block svc 0 " blocked: unresolved claim" " blocked: C3 reboot required"))
-           (no (cond
-                 ((not (null cb)) cb)
-                 ((rotation-uncommitted-p ho) " blocked until C3 rotation commits")
-                 ((not (and (fx= (sm/sm-com-c6-ram-ok (if token-live-now 1 0) 0 (if (bootcommitsvc-bcb-frozen svc) 1 0)) 1)
-                            (equal (bpk-token-digest (bootcommitsvc-token svc)) live-tok-digest) (token-and-store-live-p svc sw)))
-                  " requires matching live health token and eligible store")
-                 ((and (c2-required-p svc) (not (bootcommitsvc-c2-durable svc))) " requires durable C2 first")
-                 ((and (bootcommitsvc-has-tpm svc) (not (and (bootcommitsvc-c4-done svc) (bootcommitsvc-c4r-done svc))))
-                  " requires C4 and C4r floor readbacks on TPM profiles")
-                 (t nil))))
+           (rm (fx= (sm/sm-com-c6-ram-ok (if token-live-now 1 0) 0 (if (bootcommitsvc-bcb-frozen svc) 1 0)) 1))
+           (dig-thunk (lambda () (ct/ct-eq (bpk-token-digest (bootcommitsvc-token svc)) live-tok-digest)))
+           (confirmed (not (equal (bootcommitsvc-rel-confirmed svc) ""))))
       (cond
-        ;; Sticky C6 is idempotent once already latched (intentional early no-op return).
-        ((not (equal (bootcommitsvc-rel-confirmed svc) "")) (make-commitres svc 0 0 ""))
-        ((not (null no)) (make-commitres svc 1 0 (cat "ERR_STATE: C6" no)))
-        (t (make-commitres (svc-token svc sw t (bootcommitsvc-token svc) t (sha256 (bc/boothandoff-aosu1-wire ho)) "") 0 0 "")))))
+        ;; Sticky no-op: already latched, return without digest compare, store-word, or token read.
+        (confirmed (make-commitres svc 0 0 ""))
+        ((not (null cb)) (make-commitres svc 1 0 (cat "ERR_STATE: C6" cb)))
+        ((rotation-uncommitted-p ho)
+         (make-commitres svc 1 0 (cat "ERR_STATE: C6" " blocked until C3 rotation commits")))
+        (t (let* ((sw-ok (or (not (bootcommitsvc-has-store svc)) (and (int-slot-p sw 1) (int-slot-p sw 3))))
+                  (dig-ok (if rm (dig-thunk) nil))
+                  (live-ok (if (and rm sw-ok) (token-and-store-live-p svc sw) nil))
+                  (both (fxand (if dig-ok 1 0) (if live-ok 1 0))))
+             (cond
+               ((not (and rm (fx= both 1)))
+                (make-commitres svc 1 0
+                                  (cat "ERR_STATE: C6" " requires matching live health token and eligible store")))
+               ((and (c2-required-p svc) (not (bootcommitsvc-c2-durable svc)))
+                (make-commitres svc 1 0 (cat "ERR_STATE: C6" " requires durable C2 first")))
+               ((and (bootcommitsvc-has-tpm svc)
+                     (not (and (bootcommitsvc-c4-done svc) (bootcommitsvc-c4r-done svc))))
+                (make-commitres svc 1 0
+                                  (cat "ERR_STATE: C6" " requires C4 and C4r floor readbacks on TPM profiles")))
+               (t (make-commitres (svc-token svc sw t (bootcommitsvc-token svc) t (sha256 (bc/boothandoff-aosu1-wire ho)) "")
+                                   0 0 ""))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Phase-2 factory-reset formatter decision table & AOSFB1 check (8.6, 8.7)
@@ -840,20 +949,25 @@
   ;; allows in-sync KEEP at BA-MAX-ID, and refuses COMMIT-PEND or NEW-GENESIS when no successor is representable.
   (def bpk-format-genesis-decide ((hw-gen i64) (hw-cur str) (hw-pend str) (start-g0 i64)
                                   (img-state i64) (img-commit str)) -> (res/Result i64 str)
+    ;; The public state and generation guards decide first, and only a verified 32-byte commitment reaches the
+    ;; comparisons, so an oversized or unverified input is never scanned. Once those guards pass, both comparisons
+    ;; run together in match-bits, which means KEEP at BA-MAX-ID doesn't skip the pending one either.
     (cond
       ((or (fx< img-state 0) (fx> img-state 3) (fx< hw-gen 0) (fx> hw-gen (ba/BA-MAX-ID))
            (fx< start-g0 0) (fx> start-g0 (ba/BA-MAX-ID)))
        (res/Err "ERR_ARG: formatter verdict or generation out of bounds"))
       ((fx= img-state (FMT-IMG-IOERR)) (res/Err "ERR_IO: formatter I/O error; writing nothing"))
-      ((and (fx= img-state (FMT-IMG-VERIFIED)) (fx= (len img-commit) 32) (equal img-commit hw-cur) (not (bc/bpk-zero32-p hw-cur)))
-       (res/Ok (FMT-ACT-KEEP)))
-      ((fx>= hw-gen (ba/BA-MAX-ID))
-       (res/Err "ERR_LIMIT: AOSK freshness record at terminal BA-MAX-ID; no successor representable"))
-      ((and (fx= img-state (FMT-IMG-VERIFIED)) (fx= (len img-commit) 32) (equal img-commit hw-pend) (not (bc/bpk-zero32-p hw-pend)))
-       (res/Ok (FMT-ACT-COMMIT-PEND)))
-      ((not (fx= hw-gen start-g0))
-       (res/Err "ERR_STATE: single-successor binding forbids reformatting after g0 -> g0 + 1 committed"))
-      (t (res/Ok (FMT-ACT-NEW-GENESIS)))))
+      (t (let ((gm (if (and (fx= img-state (FMT-IMG-VERIFIED)) (fx= (len img-commit) 32))
+                       (match-bits img-commit hw-cur img-commit hw-pend)
+                     0)))
+           (cond
+             ((and (fx= (fxand gm 1) 1) (not (bc/bpk-zero32-p hw-cur))) (res/Ok (FMT-ACT-KEEP)))
+             ((fx>= hw-gen (ba/BA-MAX-ID))
+              (res/Err "ERR_LIMIT: AOSK freshness record at terminal BA-MAX-ID; no successor representable"))
+             ((and (fx= (fxand gm 2) 2) (not (bc/bpk-zero32-p hw-pend))) (res/Ok (FMT-ACT-COMMIT-PEND)))
+             ((not (fx= hw-gen start-g0))
+              (res/Err "ERR_STATE: single-successor binding forbids reformatting after g0 -> g0 + 1 committed"))
+             (t (res/Ok (FMT-ACT-NEW-GENESIS))))))))
 
   ;; Verify every split AOSFB1 object matches expected ascending CID list exactly and passes streaming BlobRef CID check.
   (def- check-fb-objs ((objs (list (pair str str))) (want-cids (list str)) (chunk-size i64)) -> bool
@@ -862,7 +976,7 @@
       ((or (null objs) (null want-cids)) nil)
       (t (let* ((cid (car (car objs))) (bytes (cdr (car objs)))
                 (ck (bb/bpk-blob-check bytes cid chunk-size)))
-           (and (equal cid (car want-cids)) (res/ok-p ck) (res/ok-val ck)
+           (and (ct/ct-eq cid (car want-cids)) (res/ok-p ck) (res/ok-val ck)
                 (check-fb-objs (cdr objs) (cdr want-cids) chunk-size))))))
 
   ;; Verify AOSFB1 factory sealed-bundle against aosbs1_pin FIRST (authenticate-before-parse), then split within cap
@@ -874,7 +988,7 @@
       (let ((sp (bc/bpk-aosfb1-spec aosfb1-wire cap)))
         (cond
           ((res/err-p sp) sp)
-          ((not (equal (sha256 (res/ok-val sp)) expected-aosbs1-pin))
+          ((not (ct/ct-eq (sha256 (res/ok-val sp)) expected-aosbs1-pin))
            (res/Err "ERR_SIG: AOSFB1 BootSealedSpec digest does not match aosbs1_pin"))
           (t (let ((spl (bc/bpk-aosfb1-split aosfb1-wire cap)))
                (cond

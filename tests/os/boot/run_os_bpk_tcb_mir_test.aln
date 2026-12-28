@@ -4,9 +4,38 @@
 ;;; Runs build/alien-ir-verify (--lib-dir lib, full AIR-H/AIR-L CFG/SSA/P1 + post-RA MIR at -O1 and -O2)
 ;;; across 11 core Boot/Packages/Keystore/Init TCB modules on x86-64 AND 6 cross-arch core leaf modules on AArch64
 ;;; (17 full compiler IR/MIR verification runs), asserting non-empty MIR function counts (mir_fns > 0) on every run.
+;;;
+;;; It also covers the byte-string comparisons in os.boot_commit and os.boot_ctl, where the token digest and the
+;;; boot nonce are secret and the digests, pins, records and scan snapshots aren't. Functional rejection of wrong
+;;; values at all 8 sites is enforced by live wrong-value behavioural tests: ClaimPort digest, C2 AOSU1, R0 anchor
+;;; pin, CID list, C4r, C5, SCAN/scan selection, and watchdog recovery confirm, each with its exact refusal checked.
+;;; The oversized refusals and malformed steering records, including nil in svn-a behind differing releases and nil
+;;; in C4r/C5 integer slots (including slot 7), are compiled at both -O1 and -O2, because the public scalars have to
+;;; decide those. Absence of rt_b_str_eq/rt_b_equal in compiled code is enforced by alien-ir-verify --ct-check on
+;;; ct/ct-eq and on both match-bits helpers, on x86-64 and AArch64 at -O1 and -O2, while copies of each module
+;;; with a generic-equality second comparison or with a first verdict that skips the second must exit 1 with the
+;;; expected violation in that function's own report block. A copy whose helper was renamed must not pass for
+;;; either leak, since the analysis never ran on it. The source check is a syntactic inventory only: it parses each
+;;; whole module with try-parse-lisp, counts only evaluated call sites (skipping quoted data), fails closed on
+;;; any quasiquote/unquote/defmacro, verifies the exact ct import alias, and pins the complete operands of every
+;;; ct/ct-eq, match-bits and equal call in every definition, with plain equal left only to the public empty-string
+;;; and ERR_LIMIT checks it names. It doesn't prove whole-language scoping, so a rename, shadowing, macro or lambda
+;;; that weakens a comparison isn't caught there; the live wrong-value tests above are what catch those, because
+;;; they run the shipped code. Callers aren't checked this way, because they branch on a finished verdict to pick a
+;;; refusal or an action, and that outcome is public by design. This is compiler-dump evidence at -O1 and -O2 only:
+;;; -Os isn't covered, and no timing is measured, so a pass isn't a timing guarantee on any machine.
+;;;
+;;; verify-alienboot builds build/alien, build/alien-ir-verify and build/alien-compiler before this suite, so a
+;;; missing or unsafe tool (sh/safe-exe-p) fails here rather than counting as a skip.
 
 (import str :as s)
 (import sh :as sh)
+(import result :as res)
+(import os.boot_access :as ba)
+(import os.boot_codec :as bc)
+(import os.boot_blob :as bb)
+(import os.boot_ctl :as ctl)
+(import os.boot_commit :as cm)
 
 ;; Print failure banner and propagate boolean status.
 (def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
@@ -29,8 +58,1118 @@
       ok
     (verify-list root (cdr mods) arch (verify-one root (car mods) arch ok))))
 
+;; x with bit 0 of byte i flipped, so a mismatch can sit in the first byte or the last one.
+(def- flip ((x str) (i i64)) -> str
+  (cat (sub x 0 i) (bytes-byte (fxxor (byte x i) 1)) (sub x (fx+ i 1) (len x))))
+
+;; x as any, for the malformed steering record below.
+(def- any-id ((x any)) -> any x)
+
+;; r with integers where its release digests belong (vector slots 9 and 10). The constructor won't build such a
+;; record, but a caller handing the function a value it didn't construct can, and reading a release field first
+;; used to raise a runtime type error on it even when the flags already disagreed.
+(def- malformed-rec ((r ctl/BootControl)) -> any
+  (any-id (vec-set (vec-set (any-id r) 9 7) 10 7)))
+
+;; r with raw slot i replaced by v (slot 0 is the tag), for fields the constructor won't build.
+(def- with-slot ((r any) (i i64) (v any)) -> any
+  (any-id (vec-set r i v)))
+
+;; A steering record whose only interesting fields are its sequence and its two release digests.
+(def- rec-with ((seq i64) (ra str) (rb str)) -> ctl/BootControl
+  (ctl/make-bootcontrol 0 seq 1 0 2 2 2 2 ra rb 5 1 5 1))
+
+;; The genesis action for a verified image at generation gen, or -1 when the table refuses.
+(def- genesis ((gen i64) (cur str) (pend str) (img str)) -> i64
+  (let ((r (cm/bpk-format-genesis-decide gen cur pend gen (cm/FMT-IMG-VERIFIED) img)))
+    (if (res/ok-p r) (res/ok-val r) -1)))
+
+;; Minimal BootHandoff fixtures for the commit-site rows below (copied shape from the commit suite).
+(def- sample-aosu1-tcb ((svn i64) (rec-fl i64) (max-tr i64)) -> str
+  (let ((z (bc/bpk-zero32)))
+    (bc/bpk-aosu1-encode
+      (bc/make-releasemanifest 1 2 2 1 svn svn 1 1 4096 max-tr 60000 rec-fl
+                               (sha256 "K") 4096 (sha256 "I") 4096 (sha256 "P") (sha256 "BS")
+                               z (sha256 "IN") z (sha256 "H") z z nil "v2"))))
+
+(def- sample-handoff-tcb ((nonce str) (c3-st i64) (deg i64) (frz i64) (run-st i64)
+                          (pred-tag i64) (pred-bytes str) (aosu1 str) (ca i64) (cb i64) (peer bc/RecoveryVerdict))
+  -> bc/BootHandoff
+  (let* ((d (sha256 "SAMPLE-DIG")) (srk (cat (bytes-byte 0) (bytes-byte 11) (sha256 "SRK")))
+         (evs (list (bc/make-measevent 1 0 d) (bc/make-measevent 2 1 (sha256 "M2"))))
+         (rv (bc/make-recoveryverdict 0 (sha256 "REC-AOSU1") 3 7 2 2 5)))
+    (bc/make-boothandoff
+      aosu1 0 1 2 1 100 100 10 42 1 nonce deg 3 60000 0 0 0 0 0 0 1
+      (sha256 "DEV") (sha256 "LIN") 2 2 c3-st 0 (sha256 "ANC-COMM") "ANC-COMM" "ANC-EFF" ca cb
+      pred-tag pred-bytes run-st frz 0 "" 5000 30000 evs (sha256 "AM") (sha256 "BM")
+      1048576 (list (bc/make-ramspan 1048576 4096)) 2097152 12288 3145728 24576 4096 rv (bc/bpk-empty-rv 3) peer
+      1 2 srk 0 1 1 2 3 4 5 6)))
+
+;; Minimal two-block BCB memory backend for the commit-site rows (uniform storage facts only).
+(struct BcbMT (b0 str) (b1 str))
+
+(def- bcbm-seed-tcb ((r ctl/BootControl)) -> BcbMT
+  (let ((blk (cat (ctl/bpk-aosc-encode r) (s/repeat (bytes-byte 255) (fx- 4096 128)))))
+    (make-bcbmt blk blk)))
+
+(def- bm-rd-tcb ((st any) (off i64) (n i64)) -> (res/Result str str)
+  (let* ((m st) (all (cat (bcbmt-b0 m) (bcbmt-b1 m)))) (res/Ok (sub all off (fx+ off n)))))
+
+(def- bm-wr-tcb ((st any) (off i64) (data str)) -> (pair any (res/Result bool str))
+  (let* ((m st) (all (cat (bcbmt-b0 m) (bcbmt-b1 m)))
+         (nw (cat (sub all 0 off) data (sub all (fx+ off (len data)) (len all)))))
+    (cons (make-bcbmt (sub nw 0 4096) (sub nw 4096 8192)) (res/Ok t))))
+
+(def- bm-er-tcb ((st any) (off i64)) -> (pair any (res/Result bool str))
+  (let ((m st) (ff (s/repeat (bytes-byte 255) 4096)))
+    (cons (make-bcbmt (if (fx= off 0) ff (bcbmt-b0 m)) (if (fx= off 4096) ff (bcbmt-b1 m))) (res/Ok t))))
+
+(def- bm-bl-tcb ((st any) (off i64) (n i64)) -> (res/Result bool str)
+  (let* ((m st) (all (cat (bcbmt-b0 m) (bcbmt-b1 m))))
+    (res/Ok (equal (sub all off (fx+ off n)) (s/repeat (bytes-byte 255) n)))))
+
+(def- bm-fl-tcb ((st any)) -> (pair any (res/Result bool str)) (cons st (res/Ok t)))
+
+(def- bm-be-tcb () -> ctl/BootBackend
+  (ctl/make-bootbackend (ctl/make-bootgeom 4096 128 32 0 4096) 1 255 t t bm-rd-tcb bm-wr-tcb bm-er-tcb bm-bl-tcb bm-fl-tcb))
+
+;; All-blank BCB seed (both blocks erased) for the BCB-RESET SCAN rows below.
+(def- bcbm-blank-tcb () -> BcbMT
+  (let ((blk (s/repeat (bytes-byte 255) 4096))) (make-bcbmt blk blk)))
+
+;; m with 128 damaged zero bytes at off (off is a slot start, so a whole slot is damaged).
+(def- with-damage-tcb ((m BcbMT) (off i64)) -> BcbMT
+  (let* ((dmg (s/repeat (bytes-byte 0) 128)) (all (cat (bcbmt-b0 m) (bcbmt-b1 m)))
+         (nw (cat (sub all 0 off) dmg (sub all (fx+ off 128) (len all)))))
+    (make-bcbmt (sub nw 0 4096) (sub nw 4096 8192))))
+
+;; Normal write, plus 128 zero bytes at 4096 (block 1 slot 0) when the block 0 write lands, so the
+;; re-classification before the second mirror sees block 1 alone damaged while its readback still passes.
+(def- bm-wr-b1-tcb ((st any) (off i64) (data str)) -> (pair any (res/Result bool str))
+  (let ((r (bm-wr-tcb st off data)))
+    (if (fx= off 0) (cons (with-damage-tcb (car r) 4096) (cdr r)) r)))
+
+;; Normal write, plus 128 zero bytes at 128 (block 0 slot 1) when the block 0 write lands, so the
+;; re-classification sees block 0 alone damaged.
+(def- bm-wr-b0-tcb ((st any) (off i64) (data str)) -> (pair any (res/Result bool str))
+  (let ((r (bm-wr-tcb st off data)))
+    (if (fx= off 0) (cons (with-damage-tcb (car r) 128) (cdr r)) r)))
+
+(def- bm-be-b1-tcb () -> ctl/BootBackend
+  (ctl/make-bootbackend (ctl/make-bootgeom 4096 128 32 0 4096) 1 255 t t bm-rd-tcb bm-wr-b1-tcb bm-er-tcb bm-bl-tcb bm-fl-tcb))
+
+(def- bm-be-b0-tcb () -> ctl/BootBackend
+  (ctl/make-bootbackend (ctl/make-bootgeom 4096 128 32 0 4096) 1 255 t t bm-rd-tcb bm-wr-b0-tcb bm-er-tcb bm-bl-tcb bm-fl-tcb))
+
+;; Comparison behaviour a caller can see: only the exact token digest claims, paired verdicts keep their own
+;; meanings and their documented priority, and a last-byte difference refuses just as a first-byte one does.
+(def- test-ct-behaviour ((ok bool)) -> bool !io
+  (let* ((tok (cm/make-healthtoken (cat (s/repeat "N" 15) (bytes-byte 0)) 42 0 (sha256 "AU") (sha256 "C")
+                                   (sha256 "G") 2000 0 0))
+         (cp (cm/bpk-claim-port-from-word tok nil))
+         (st (cons (cm/bpk-store-status-init) t))
+         (dig (cm/bpk-token-digest tok))
+         (claim-r (lambda ((d str)) (cdr ((cm/claimport-claim cp) st d 2 1 (sha256 "AU")))))
+         (claim (lambda ((d str)) -> bool (res/ok-p (claim-r d))))
+         (cur (sha256 "CUR")) (pend (sha256 "PEND")) (mx (ba/BA-MAX-ID))
+         (hw (sha256 "HW")) (rs (sha256 "RES")) (fr (sha256 "FREE"))
+         (both (ctl/bpk-anchor-states 2 hw hw rs rs))
+         (neither (ctl/bpk-anchor-states 2 hw (flip hw 31) (flip rs 31) rs))
+         (prio (ctl/bpk-anchor-states 2 hw hw fr hw))
+         (ra (sha256 "RA")) (rb (sha256 "RB")) (r0 (rec-with 1 ra rb)) (big (s/repeat "B" 4096))
+         (ok (chk (and (claim dig) (not (claim (flip dig 0))) (not (claim (flip dig 31)))
+                       (not (claim (sub dig 0 31))) (not (claim (cat dig "x"))) (not (claim ""))
+                       (equal (res/err-err (claim-r (flip dig 31)))
+                              "ERR_STATE: stale BootCommitSvc token mismatches live authoritative token"))
+                  "ClaimPort accepts only the exact live token digest, with its exact refusal" ok))
+         (ok (chk (and (fx= (genesis 5 cur pend cur) (cm/FMT-ACT-KEEP))
+                       (fx= (genesis 5 (flip cur 31) pend pend) (cm/FMT-ACT-COMMIT-PEND))
+                       (fx= (genesis 5 cur cur cur) (cm/FMT-ACT-KEEP))
+                       (fx= (genesis 5 (flip cur 31) (flip pend 31) cur) (cm/FMT-ACT-NEW-GENESIS))
+                       (fx= (genesis mx cur pend cur) (cm/FMT-ACT-KEEP))
+                       (fx= (genesis mx (flip cur 31) pend pend) -1))
+                  "genesis keeps KEEP priority over COMMIT-PEND, including at BA-MAX-ID" ok))
+         (ok (chk (and (fx= (car both) (ctl/BPK-ANC-MATCH)) (fx= (cdr both) (ctl/BPK-ANC-RESERVED))
+                       (fx= (car neither) (ctl/BPK-ANC-FREE)) (fx= (cdr neither) (ctl/BPK-ANC-FREE))
+                       (fx= (car prio) (ctl/BPK-ANC-MATCH))
+                       (fx= (ctl/anchorplan-w0 (ctl/bpk-anchor-plan 2 hw hw rs rs rs)) (ctl/BPK-ANC-NONE))
+                       (fx= (ctl/anchorplan-w0 (ctl/bpk-anchor-plan 2 hw hw rs rs (flip rs 31))) (ctl/BPK-ANC-REFUSED))
+                       (fx= (ctl/anchorplan-w0 (ctl/bpk-anchor-plan 2 hw hw fr "" hw)) (ctl/BPK-ANC-REFUSED))
+                       (fx= (ctl/anchorplan-w0 (ctl/bpk-anchor-plan 2 hw hw fr "" "")) (ctl/BPK-ANC-NONE)))
+                  "anchor states and plan keep match priority and refuse last-byte prep differences" ok))
+         (ok (chk (and (ctl/bpk-steering-equal-p r0 (rec-with 9 ra rb))
+                       (not (ctl/bpk-steering-equal-p r0 (rec-with 9 (flip ra 31) rb)))
+                       (not (ctl/bpk-steering-equal-p r0 (rec-with 9 ra (flip rb 31))))
+                       (not (ctl/bpk-steering-equal-p r0 (rec-with 9 ra (sub rb 0 31))))
+                       ;; Different flags and integer release fields: the public scalars answer nil, and the
+                       ;; release fields are never read, so there's no runtime type error to raise.
+                       (not (ctl/bpk-steering-equal-p r0 (malformed-rec (ctl/make-bootcontrol 1 9 1 0 2 2 2 2 ra rb 5 1 5 1))))
+                       ;; Equal early scalars, different release-a digests, and nil in slot 11 (svn-a) of the second
+                       ;; record. Plain equal answered nil at the releases and never reached svn-a, so this must
+                       ;; answer nil too, not raise "expected i64, got nil". The rows after it pin the same answer
+                       ;; when the releases agree, when an early scalar is nil, and when the releases aren't strings.
+                       (not (ctl/bpk-steering-equal-p r0 (with-slot (rec-with 9 (flip ra 31) rb) 11 nil)))
+                       (not (ctl/bpk-steering-equal-p r0 (with-slot (rec-with 9 ra rb) 11 nil)))
+                       (not (ctl/bpk-steering-equal-p (with-slot r0 1 nil) (rec-with 9 ra rb)))
+                       (not (ctl/bpk-steering-equal-p r0 (with-slot (rec-with 9 ra rb) 14 "x")))
+                       (not (ctl/bpk-steering-equal-p (malformed-rec r0) (malformed-rec (rec-with 9 ra rb)))))
+                  "steering equality decides the public scalars first, then reads both release digests in full" ok))
+         ;; Oversized values that agree byte for byte still can't match, because each table checks its public
+         ;; guards before it compares anything: a 4096-byte commitment isn't a verified 32-byte one, a copy that
+         ;; long is free rather than matching, and the planner refuses a prepared set of that length.
+         (ok (chk (and (fx= (genesis 5 big big big) (cm/FMT-ACT-NEW-GENESIS)) (fx= (genesis mx big big big) -1)
+                       (fx= (car (ctl/bpk-anchor-states 2 big big big big)) (ctl/BPK-ANC-FREE))
+                       (fx= (cdr (ctl/bpk-anchor-states 2 big big big big)) (ctl/BPK-ANC-FREE))
+                       (fx= (ctl/anchorplan-w0 (ctl/bpk-anchor-plan 2 hw hw fr "" big)) (ctl/BPK-ANC-REFUSED))
+                       (fx= (ctl/anchorplan-w0 (ctl/bpk-anchor-plan 2 hw hw fr big rs)) (ctl/BPK-ANC-REFUSED))
+                       (fx= (ctl/anchorplan-w0 (ctl/bpk-anchor-plan 0 big big big big big)) (ctl/BPK-ANC-REFUSED)))
+                  "oversized commitments, copies and prepared sets are refused by the public guards" ok)))
+    ok))
+
+;; Wrong-value rows for the commit sites: each site gets a correct value that succeeds (or proceeds past the check)
+;; and a last-byte-flipped value that must be refused with its exact text, so any weakened comparison fails.
+(def- test-commit-sites ((ok bool)) -> bool !io
+  (let* ((r0rec (ctl/make-bootcontrol 0 2 2 0 (ctl/BPK-ST-PENDING) 2 (ctl/BPK-ST-PENDING) 2 (sha256 "RA") (sha256 "RB") 5 1 5 1))
+         (aosc0 (ctl/bpk-aosc-encode r0rec)) (au (sample-aosu1-tcb 5 3 3)) (bn16 (s/repeat "N" 16))
+         (ho-n (sample-handoff-tcb bn16 0 0 0 (ctl/BPK-ST-PENDING) 2 aosc0 au 0 0
+                                   (bc/make-recoveryverdict 0 (sha256 "RB") 1 1 2 1 9)))
+         (sw1 (cm/bpk-store-publish-mount (cm/bpk-store-status-init)))
+         (svc-tok (cm/commitres-svc
+                    (cm/bpk-commit-issue-token (res/ok-val (cm/bpk-commit-init ho-n (cm/BPK-PROF-T2-TPM) sw1 "" nil nil)) sw1 t
+                                               3 3 0 2000 1200 500 1000 (sha256 "C") (sha256 "G") t t t t)))
+         (cp (cm/bpk-claim-port-from-word (cm/bootcommitsvc-token svc-tok) t)) (cp-st0 (cons sw1 t))
+         (sc-ok (cm/make-slotcheck 0 (sha256 au) 7 7 t))
+         (sc-bad-au (cm/make-slotcheck 0 (flip (sha256 au) 31) 7 7 t))
+         (c2-ok-r (cm/bpk-commit-c2 svc-tok (bm-be-tcb) (bcbm-seed-tcb r0rec) cp cp-st0 sc-ok))
+         (c2-bad-r (cm/bpk-commit-c2 svc-tok (bm-be-tcb) (bcbm-seed-tcb r0rec) cp cp-st0 sc-bad-au))
+         (dummy-fp (ctl/make-floorport t 100 8
+                       (lambda ((st any) (tgt i64)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 ""))
+                       (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 0 ""))
+                       (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 ""))))
+         (svc-c4r-r (with-slot (with-slot svc-tok 20 t) 21 t))
+         (rw-ok (cm/make-recwitness 2 5 (sha256 "REC-AOSU1") 2 3 bn16 42 3 t))
+         (rw-bad-bn (cm/make-recwitness 2 5 (sha256 "REC-AOSU1") 2 3 (flip bn16 15) 42 3 t))
+         (rw-bad-dg (cm/make-recwitness 2 5 (flip (sha256 "REC-AOSU1") 31) 2 3 bn16 42 3 t))
+         (c4r-bad-bn (cm/bpk-commit-c4r svc-c4r-r dummy-fp 0 cp cp-st0 rw-bad-bn))
+         (c4r-bad-dg (cm/bpk-commit-c4r svc-c4r-r dummy-fp 0 cp cp-st0 rw-bad-dg))
+         (c4r-good (cm/bpk-commit-c4r svc-c4r-r dummy-fp 0 cp cp-st0 rw-ok))
+         (svc-c5-r (with-slot (with-slot (with-slot (with-slot svc-tok 20 t) 21 t) 22 t) 23 t))
+         (pv-bad-bn (cm/make-peerverdict 1 1 9 2 1 (flip bn16 15) 42 (sha256 "RB") 5))
+         (pv-bad-au (cm/make-peerverdict 1 1 9 2 1 bn16 42 (flip (sha256 "RB") 31) 5))
+         (c5-bad-bn (cm/bpk-commit-c5 svc-c5-r (bm-be-tcb) (bcbm-seed-tcb r0rec) cp cp-st0 pv-bad-bn))
+         (c5-bad-au-r (cm/bpk-commit-c5 svc-c5-r (bm-be-tcb) (bcbm-seed-tcb r0rec) cp cp-st0 pv-bad-au))
+         (svc-r0-r (with-slot (with-slot (with-slot svc-tok 20 t) 21 t) 22 t))
+         (svc-bad-pin (with-slot svc-r0-r 1 (with-slot ho-n 28 (flip (sha256 "ANC-COMM") 31))))
+         (wc-t (lambda ((s any) (idx i64) (w str)) -> (pair any bool) (cons s t)))
+         (r0-bad (cm/bpk-commit-r0 svc-bad-pin wc-t nil cp cp-st0))
+         (r0-good (cm/bpk-commit-r0 svc-r0-r wc-t nil cp cp-st0))
+         (ok (chk (and (fx= (cm/commitres-status (cdr c2-ok-r)) 0)
+                       (fx= (cm/commitres-status (cdr c2-bad-r)) 1)
+                       (equal (cm/commitres-err (cdr c2-bad-r))
+                              "ERR_STATE: C2 requires fresh full-slot verification with stable running write-gen"))
+                  "C2 AOSU1: only the exact digest succeeds" ok))
+         (ok (chk (and (fx= (cm/commitres-status (cdr c4r-bad-bn)) 1) (fx= (cm/commitres-status (cdr c4r-bad-dg)) 1)
+                       (equal (cm/commitres-err (cdr c4r-bad-bn))
+                              "ERR_STATE: C4r requires boot/digest/floor-bound verified RecWitness")
+                       (equal (cm/commitres-err (cdr c4r-bad-dg))
+                              "ERR_STATE: C4r requires boot/digest/floor-bound verified RecWitness")
+                       (not (equal (cm/commitres-err (cdr c4r-good)) "ERR_STATE: C4r requires boot/digest/floor-bound verified RecWitness")))
+                  "C4r nonce and digest: only exact values pass the witness check, each with its exact refusal" ok))
+         (ok (chk (and (fx= (cm/commitres-status (cdr c5-bad-bn)) 1) (fx= (cm/commitres-status (cdr c5-bad-au-r)) 1)
+                       (equal (cm/commitres-err (cdr c5-bad-bn))
+                              "ERR_STATE: C5 refused: peer verdict not bound to this boot/slot/gen/epoch/floor")
+                       (equal (cm/commitres-err (cdr c5-bad-au-r))
+                              "ERR_STATE: C5 refused: Stage-1-admitted peer still admits at applicable floor"))
+                  "C5 nonce and digest: wrong values are refused, each with its exact refusal" ok))
+         (ok (chk (and (fx= (cm/commitres-status (cdr r0-bad)) 1)
+                       (equal (cm/commitres-err (cdr r0-bad)) "ERR_CORRUPT: committed anchor bytes mismatch anchor pin")
+                       (fx= (cm/commitres-status (cdr r0-good)) 0))
+                  "R0 anchor pin: only the exact pin succeeds" ok)))
+    ok))
+
+;; Wrong-value rows for the CID list, the scan selection and the watchdog recovery confirm.
+(def- test-cid-scan-watchdog ((ok bool)) -> bool !io
+  (let* ((spec "BOOT-SEALED-SPEC-CANONICAL") (pin (sha256 spec))
+         (o1 "OBJ-ONE") (o2 "OBJ-TWO") (k1 (bb/bpk-blob-cid o1 4096)) (k2 (bb/bpk-blob-cid o2 4096))
+         (objs (if (bc/bpk-bytes-lt-p k1 k2) (list (cons k1 o1) (cons k2 o2)) (list (cons k2 o2) (cons k1 o1))))
+         (cids (if (bc/bpk-bytes-lt-p k1 k2) (list k1 k2) (list k2 k1)))
+         (fb-ok (bc/bpk-aosfb1-encode spec objs))
+         (cid-bad (list (flip (car cids) 31) (car (cdr cids))))
+         (cid-ok-r (cm/bpk-format-check-aosfb1 fb-ok 65536 pin cids 4096))
+         (cid-bad-r (cm/bpk-format-check-aosfb1 fb-ok 65536 pin cid-bad 4096))
+         (g (ctl/make-bootgeom 256 128 2 0 256))
+         (rA (ctl/make-bootcontrol 0 5 5 0 (ctl/BPK-ST-GOOD) 2 (ctl/BPK-ST-GOOD) 2 (sha256 "RA") (sha256 "RB") 5 1 5 1))
+         (rB (ctl/make-bootcontrol 0 5 5 0 (ctl/BPK-ST-GOOD) 2 (ctl/BPK-ST-GOOD) 2 (flip (sha256 "RA") 31) (sha256 "RB") 5 1 5 1))
+         (wA (ctl/bpk-aosc-encode rA)) (wB (ctl/bpk-aosc-encode rB))
+         (sd (lambda ((w str)) -> ctl/SlotRead (ctl/make-slotread 1 w)))
+         (scan-same (ctl/bpk-block-scan g (list (sd wA) (sd wA))))
+         (scan-b (ctl/bpk-block-scan g (list (sd wB) (sd wB))))
+         (sel-same (ctl/bpk-select scan-same scan-same)) (sel-diff (ctl/bpk-select scan-same scan-b))
+         (au2 (sample-aosu1-tcb 5 3 3)) (bn2 (s/repeat "R" 16))
+         (ho-rec (bc/make-boothandoff au2 2 3 0 0 100 100 1 42 1 bn2 0 3 60000 0 0 0 0 0 0 1
+                                     (sha256 "D") (sha256 "L") 1 1 0 0 (sha256 "A1") "A1" "" 0 0 0 "" 0 0 0 ""
+                                     5000 30000 nil (sha256 "AM") (sha256 "BM") 1048576 (list (bc/make-ramspan 1048576 4096))
+                                     2097152 12288 3145728 24576 4096 (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 3) (bc/bpk-empty-rv 1) 1 2
+                                     (cat (bytes-byte 0) (bytes-byte 11) (sha256 "SRK")) 0 1 1 0 0 0 0 0))
+         (sw2 (cm/bpk-store-publish-mount (cm/bpk-store-status-init)))
+         (srec (res/ok-val (cm/bpk-commit-init ho-rec (cm/BPK-PROF-T2-TPM) sw2 "" nil nil)))
+         (wdt-ok (cm/bpk-wdt-recovery-confirm-ok-p srec bn2 42 3 3 0 2000 1200 500 1000 t t t))
+         (wdt-bad (cm/bpk-wdt-recovery-confirm-ok-p srec (flip bn2 15) 42 3 3 0 2000 1200 500 1000 t t t))
+         (ok (chk (and (res/ok-p cid-ok-r) (res/err-p cid-bad-r)
+                       (equal (res/err-err cid-bad-r)
+                              "ERR_CORRUPT: AOSFB1 objects mismatch expected sealed spec CIDs or BlobRef digest"))
+                  "CID list: only the exact expected CIDs succeed, with its exact refusal" ok))
+         (ok (chk (and (fx= (ctl/blockscan-class scan-same) (ctl/BPK-BK-VALID))
+                       (fx= (ctl/blockscan-class scan-b) (ctl/BPK-BK-VALID))
+                       (fx= (ctl/selection-row sel-same) 3) (fx= (ctl/selection-row sel-diff) 4)
+                       (fx= (ctl/selection-outcome sel-same) (ctl/BPK-SEL-DURABLE-DUAL))
+                       (fx= (ctl/selection-outcome sel-diff) (ctl/BPK-SEL-RESET-CONFLICT))
+                       (ctl/bpk-predecessor-ok-p sel-same rA) (not (ctl/bpk-predecessor-ok-p sel-same rB)))
+                  "scan: two valid blocks at seq 5 with the same record are durable-dual (row 3), with different release-a digests they conflict (row 4)" ok))
+         (ok (chk (and wdt-ok (not wdt-bad)) "watchdog recovery confirm: only the exact boot nonce succeeds" ok)))
+    ok))
+
+;; exec-plan SCAN block-0-alone and block-1-alone on a real BCB-RESET. The planning scan sees all-blank blocks,
+;; the first mirror commits, and the re-classification before the second mirror then sees 128 zero bytes in one
+;; block alone (block 0 slot 1 at 128, or block 1 slot 0 at 4096). Both must refuse with the exact mismatch, so a
+;; SCAN that compared only block 0 would let the block-1-alone run succeed.
+(def- test-scan-block-alone ((ok bool)) -> bool !io
+  (let* ((ea (ctl/make-envelope t (sha256 "A") 1 1 nil)) (eb (ctl/make-envelope nil (sha256 "B") 0 0 nil))
+         (r-clean (ctl/bpk-exec-reset (bm-be-tcb) (bcbm-blank-tcb) ea eb nil))
+         (r-b1 (ctl/bpk-exec-reset (bm-be-b1-tcb) (bcbm-blank-tcb) ea eb nil))
+         (r-b0 (ctl/bpk-exec-reset (bm-be-b0-tcb) (bcbm-blank-tcb) ea eb nil))
+         (ok (chk (and (fx= (ctl/execresult-outcome r-clean) (ctl/BPK-EXEC-DUAL))
+                       (not (ctl/execresult-frozen r-clean)) (equal (ctl/execresult-err r-clean) ""))
+                  "SCAN control: clean BCB-RESET succeeds dual" ok))
+         (ok (chk (and (fx= (ctl/execresult-outcome r-b1) (ctl/BPK-EXEC-SINGLE-FROZEN)) (ctl/execresult-frozen r-b1)
+                       (equal (ctl/execresult-err r-b1) "re-classification mismatch"))
+                  "SCAN block-1-alone (128 zero bytes at 4096): refused with its exact mismatch" ok))
+         (ok (chk (and (fx= (ctl/execresult-outcome r-b0) (ctl/BPK-EXEC-SINGLE-FROZEN)) (ctl/execresult-frozen r-b0)
+                       (equal (ctl/execresult-err r-b0) "re-classification mismatch"))
+                  "SCAN block-0-alone (128 zero bytes at 128): refused with its exact mismatch" ok)))
+    ok))
+
+;; Loop i=1..n, v in vals, calling (call i v) -> i64 inside xa-try; true when every case is a caught raise or status 1.
+(def- matrix-status-loop ((n i64) (call (fn (i64 any) i64)) (i i64) (vals (list any)) (ok bool)) -> bool !try
+  (cond
+    ((fx> i n) ok)
+    ((null vals) (matrix-status-loop n call (fx+ i 1) (list nil "x") ok))
+    (t
+     (let ((r (xa-try (lambda () (call i (car vals))))))
+       (matrix-status-loop n call i (cdr vals) (and ok (or (eq (at r 0) 'err) (fx= (at r 1) 1))))))))
+
+;; Loop i=1..n, v in vals, calling (call i v) -> bool inside xa-try; true when every case is a caught raise or nil.
+(def- matrix-bool-loop ((n i64) (call (fn (i64 any) bool)) (i i64) (vals (list any)) (ok bool)) -> bool !try
+  (cond
+    ((fx> i n) ok)
+    ((null vals) (matrix-bool-loop n call (fx+ i 1) (list nil "x") ok))
+    (t
+     (let ((r (xa-try (lambda () (call i (car vals))))))
+       (matrix-bool-loop n call i (cdr vals) (and ok (or (eq (at r 0) 'err) (not (at r 1)))))))))
+
+;; Class-closing matrix: nil and "x" in every slot of SlotCheck, RecWitness, RecoveryVerdict, PeerVerdict,
+;; StoreStatusWord and FloorState, plus the C3 fence slots of the service, never turn a refusal into a success.
+;; Each loop starts from an already refusing witness, so a caught raise also counts as a refusal here; exact
+;; status and text parity with the base is proved by the scratch comparison, not by this loop.
+(def- test-matrix-malformed ((ok bool)) -> bool (!io !try)
+  (let* ((r0rec (ctl/make-bootcontrol 0 2 2 0 (ctl/BPK-ST-PENDING) 2 (ctl/BPK-ST-PENDING) 2 (sha256 "RA") (sha256 "RB") 5 1 5 1))
+         (aosc0 (ctl/bpk-aosc-encode r0rec)) (au (sample-aosu1-tcb 5 3 3)) (bn16 (s/repeat "N" 16))
+         (ho-n (sample-handoff-tcb bn16 0 0 0 (ctl/BPK-ST-PENDING) 2 aosc0 au 0 0
+                                   (bc/make-recoveryverdict 0 (sha256 "RB") 1 1 2 1 9)))
+         (sw1 (cm/bpk-store-publish-mount (cm/bpk-store-status-init)))
+         (svc-tok (cm/commitres-svc
+                   (cm/bpk-commit-issue-token (res/ok-val (cm/bpk-commit-init ho-n (cm/BPK-PROF-T2-TPM) sw1 "" nil nil)) sw1 t
+                                              3 3 0 2000 1200 500 1000 (sha256 "C") (sha256 "G") t t t t)))
+         (cp (cm/bpk-claim-port-from-word (cm/bootcommitsvc-token svc-tok) t)) (cpst (cons sw1 t))
+         (bst (bcbm-seed-tcb r0rec)) (be (bm-be-tcb))
+         (fp (ctl/make-floorport t 100 8
+               (lambda ((st any) (tgt i64)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 ""))
+               (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 0 ""))
+               (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 ""))))
+         (svc-c4 (with-slot (with-slot svc-tok 20 t) 21 t))
+         (svc-c5 (with-slot (with-slot (with-slot (with-slot svc-tok 20 t) 21 t) 22 t) 23 t))
+         (ho-c4 (cm/bootcommitsvc-ho svc-c4)) (rec-a (bc/boothandoff-rec-a ho-c4))
+         (ho-c5 (cm/bootcommitsvc-ho svc-c5)) (peer (bc/boothandoff-peer ho-c5))
+         (fs (cm/bootcommitsvc-fs-svn svc-tok)) (dig (cm/bpk-token-digest (cm/bootcommitsvc-token svc-tok)))
+         (sc-bad (cm/make-slotcheck 0 (flip (sha256 au) 31) 7 7 t))
+         (rw-bad (cm/make-recwitness 2 5 (sha256 "REC-AOSU1") 2 3 (flip bn16 15) 42 3 t))
+         (pv-bad (cm/make-peerverdict 1 1 9 2 1 (flip bn16 15) 42 (sha256 "RB") 5))
+         (ok (chk (matrix-status-loop 5
+                   (lambda ((i i64) (v any)) -> i64 (cm/commitres-status (cdr (cm/bpk-commit-c2 svc-tok be bst cp cpst (with-slot sc-bad i v)))))
+                   1 (list nil "x") t)
+                  "matrix C2 SlotCheck slots 1-5 with nil and x never succeed" ok))
+         (ok (chk (matrix-status-loop 9
+                   (lambda ((i i64) (v any)) -> i64 (cm/commitres-status (cdr (cm/bpk-commit-c4r svc-c4 fp 0 cp cpst (with-slot rw-bad i v)))))
+                   1 (list nil "x") t)
+                  "matrix C4r RecWitness slots 1-9 with nil and x never succeed" ok))
+         (ok (chk (matrix-status-loop 7
+                   (lambda ((i i64) (v any)) -> i64 (cm/commitres-status (cdr (cm/bpk-commit-c4r (with-slot svc-c4 1 (with-slot ho-c4 51 (with-slot rec-a i v))) fp 0 cp cpst rw-bad))))
+                   1 (list nil "x") t)
+                  "matrix C4r RecoveryVerdict rec-a slots 1-7 with nil and x never succeed" ok))
+         (ok (chk (matrix-status-loop 9
+                   (lambda ((i i64) (v any)) -> i64 (cm/commitres-status (cdr (cm/bpk-commit-c5 svc-c5 be bst cp cpst (with-slot pv-bad i v)))))
+                   1 (list nil "x") t)
+                  "matrix C5 PeerVerdict slots 1-9 with nil and x never succeed" ok))
+         (ok (chk (matrix-status-loop 7
+                   (lambda ((i i64) (v any)) -> i64 (cm/commitres-status (cdr (cm/bpk-commit-c5 (with-slot svc-c5 1 (with-slot ho-c5 53 (with-slot peer i v))) be bst cp cpst pv-bad))))
+                   1 (list nil "x") t)
+                  "matrix C5 RecoveryVerdict peer slots 1-7 with nil and x never succeed" ok))
+         (ok (chk (matrix-status-loop 5
+                   (lambda ((i i64) (v any)) -> i64 (cm/commitres-status (cm/bpk-commit-c6 svc-tok (with-slot sw1 i v) t dig)))
+                   1 (list nil "x") t)
+                  "matrix C6 StoreStatusWord slots 1-5 with nil and x never succeed" ok))
+         (ok (chk (matrix-bool-loop 5
+                   (lambda ((i i64) (v any)) -> bool (cm/bpk-wdt-trial-confirm-ok-p svc-tok (with-slot sw1 i v) t dig))
+                   1 (list nil "x") t)
+                  "matrix watchdog trial StoreStatusWord slots 1-5 with nil and x never succeed" ok))
+         (ok (chk (matrix-status-loop 2
+                   (lambda ((i i64) (v any)) -> i64 (cm/commitres-status (cdr (cm/bpk-commit-c4 (with-slot svc-tok 29 (with-slot fs i v)) fp 0 cp cpst))))
+                   1 (list nil "x") t)
+                  "matrix C4 FloorState slots 1-2 with nil and x never succeed" ok))
+         (ok (chk (matrix-status-loop 3
+                   (lambda ((i i64) (v any)) -> i64 (cm/commitres-status (cdr (cm/bpk-commit-c2 (with-slot svc-tok (fx+ 30 i) v) be bst cp cpst sc-bad))))
+                   1 (list nil "x") t)
+                  "matrix C3 fence service slots 31-33 with nil and x never succeed" ok)))
+    ok))
+
+;; Round-4 regressions with exact status and text, run directly (no xa-try), so a raise fails:
+;; C2 wrong aosu1 with nil slots 3/4, watchdog/C6 wrong digest with nil store word, C5 unused-slot
+;; success, and C4r nil slot 1 on both the idle and the non-TPM paths.
+(def- test-r4-regressions ((ok bool)) -> bool (!io !try)
+  (let* ((r0rec (ctl/make-bootcontrol 0 2 2 0 (ctl/BPK-ST-PENDING) 2 (ctl/BPK-ST-PENDING) 2 (sha256 "RA") (sha256 "RB") 5 1 5 1))
+         (aosc0 (ctl/bpk-aosc-encode r0rec)) (au (sample-aosu1-tcb 5 3 3)) (bn16 (s/repeat "N" 16))
+         (ho-n (sample-handoff-tcb bn16 0 0 0 (ctl/BPK-ST-PENDING) 2 aosc0 au 0 0
+                                   (bc/make-recoveryverdict 0 (sha256 "RB") 1 1 2 1 9)))
+         (sw1 (cm/bpk-store-publish-mount (cm/bpk-store-status-init)))
+         (svc-tok (cm/commitres-svc
+                    (cm/bpk-commit-issue-token (res/ok-val (cm/bpk-commit-init ho-n (cm/BPK-PROF-T2-TPM) sw1 "" nil nil)) sw1 t
+                                               3 3 0 2000 1200 500 1000 (sha256 "C") (sha256 "G") t t t t)))
+         (cp (cm/bpk-claim-port-from-word (cm/bootcommitsvc-token svc-tok) t)) (cpst (cons sw1 t))
+         (bst (bcbm-seed-tcb r0rec)) (be (bm-be-tcb))
+         (fp (ctl/make-floorport t 100 8
+               (lambda ((st any) (tgt i64)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 ""))
+               (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 0 ""))
+               (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 ""))))
+         (dig (cm/bpk-token-digest (cm/bootcommitsvc-token svc-tok))) (dig-wrong (flip dig 31))
+         (sc-malf (with-slot (with-slot (cm/make-slotcheck 0 (flip (sha256 au) 31) 7 7 t) 3 nil) 4 nil))
+         (c2-r (cm/bpk-commit-c2 svc-tok be bst cp cpst sc-malf))
+         (sw-malf (with-slot sw1 1 nil))
+         (wdt-r (cm/bpk-wdt-trial-confirm-ok-p svc-tok sw-malf t dig-wrong))
+         (c6-r (cm/bpk-commit-c6 svc-tok sw-malf t dig-wrong))
+         (au1 (sample-aosu1-tcb 5 0 3)) (kn16 (s/repeat "K" 16)) (segs (list (bc/make-ramspan 1048576 4096)))
+         (ho-host (bc/make-boothandoff au1 0 1 1 0 100 100 1 42 0 "" 0 3 60000 0 0 0 0 0 0 1 (bc/bpk-zero32)
+                                           (sha256 "LIN") 1 1 0 0 (sha256 "A1") "A1" "" 0 0 2 aosc0 (ctl/BPK-ST-PENDING)
+                                           0 0 "" 5000 30000 nil (sha256 "AM") (sha256 "BM") 1048576 segs 2097152 12288
+                                           3145728 24576 4096 (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 3)
+                                           (bc/make-recoveryverdict 1 "" 0 0 0 1 9) 1 0 "" 0 0 0 0 0 0 0 0))
+         (svc-host0 (cm/commitres-svc
+                      (cm/bpk-commit-issue-token (res/ok-val (cm/bpk-commit-init ho-host (cm/BPK-PROF-T2-HOST) sw1 kn16 nil nil)) sw1 t
+                                                 3 3 0 2000 1200 500 1000 (sha256 "C") (sha256 "G") t t t t)))
+         (cp-host (cm/bpk-claim-port-from-word (cm/bootcommitsvc-token svc-host0) t))
+         (sc-host (cm/make-slotcheck 0 (sha256 au1) 1 1 t))
+         (c2-host (cm/bpk-commit-c2 svc-host0 be bst cp-host (cons sw1 t) sc-host))
+         (svc-host (cm/commitres-svc (cdr c2-host))) (be-st-host (car (car c2-host))) (cp-st-host (cdr (car c2-host)))
+         (pv-ok (cm/make-peerverdict 1 1 9 1 5 kn16 42 "" 1))
+         (c5-ok (cm/bpk-commit-c5 svc-host be be-st-host cp-host cp-st-host pv-ok))
+         (c5-mal (cm/bpk-commit-c5 svc-host be be-st-host cp-host cp-st-host (with-slot pv-ok 8 7)))
+         (au-h2 (sample-aosu1-tcb 5 1 3))
+         (ho-h2 (sample-handoff-tcb bn16 0 0 0 (ctl/BPK-ST-PENDING) 2 aosc0 au-h2 0 0
+                                     (bc/make-recoveryverdict 0 (sha256 "RB") 1 1 2 1 9)))
+         (svc-h20 (cm/commitres-svc
+                    (cm/bpk-commit-issue-token (res/ok-val (cm/bpk-commit-init ho-h2 (cm/BPK-PROF-T2-TPM) sw1 "" nil nil)) sw1 t
+                                               3 3 0 2000 1200 500 1000 (sha256 "C") (sha256 "G") t t t t)))
+         (svc-h2 (with-slot (with-slot svc-h20 20 t) 21 t))
+         (cp-h2 (cm/bpk-claim-port-from-word (cm/bootcommitsvc-token svc-h20) t))
+         (rw-nil (with-slot (cm/make-recwitness 2 5 (sha256 "REC-AOSU1") 2 3 bn16 42 3 t) 1 nil))
+         (c4r-h2 (cm/bpk-commit-c4r svc-h2 fp 0 cp-h2 (cons sw1 t) rw-nil))
+         (c4r-host (cm/bpk-commit-c4r svc-host0 fp 0 cp-host (cons sw1 t) rw-nil))
+         (tok-mal1 (with-slot svc-tok 13 (with-slot (cm/bootcommitsvc-token svc-tok) 1 nil)))
+         (tok-nil (with-slot svc-tok 13 nil))
+         (c6a1 (cm/bpk-commit-c6 tok-mal1 sw1 nil dig))
+         (c6a2 (cm/bpk-commit-c6 tok-nil sw1 nil dig))
+         (svc-conf-tok (with-slot svc-tok 25 "CONFIRMED"))
+         (svc-conf-mal1 (with-slot (with-slot svc-tok 25 "CONFIRMED") 13 (with-slot (cm/bootcommitsvc-token svc-tok) 1 nil)))
+         (svc-conf-nil (with-slot (with-slot svc-tok 25 "CONFIRMED") 13 nil))
+         (c6b1 (cm/bpk-commit-c6 svc-conf-mal1 sw1 nil dig))
+         (c6b2 (cm/bpk-commit-c6 svc-conf-nil sw1 nil dig))
+         (c6-live-t (cm/bpk-commit-c6 svc-conf-mal1 sw1 t dig))
+         (c6c1 (cm/bpk-commit-c6 svc-conf-tok (with-slot sw1 1 nil) t dig))
+         (c6c3 (cm/bpk-commit-c6 svc-conf-tok (with-slot sw1 3 nil) t dig))
+         (c6c1w (cm/bpk-commit-c6 svc-conf-tok (with-slot sw1 1 nil) t dig-wrong))
+         (c6c3w (cm/bpk-commit-c6 svc-conf-tok (with-slot sw1 3 nil) t dig-wrong))
+         (c6a-ok1 (cm/bpk-commit-c6 svc-conf-tok (with-slot (with-slot sw1 1 nil) 2 nil) t dig))
+         (c6a-ok1w (cm/bpk-commit-c6 svc-conf-tok (with-slot (with-slot sw1 1 nil) 2 nil) t dig-wrong))
+         (svc-conf-notlive (with-slot svc-conf-tok 14 nil))
+         (c6b-ok1 (cm/bpk-commit-c6 svc-conf-notlive (with-slot sw1 1 nil) t dig))
+         (c6b-ok1w (cm/bpk-commit-c6 svc-conf-notlive (with-slot sw1 1 nil) t dig-wrong))
+         (sw-stale (with-slot (with-slot sw1 1 2) 3 nil))
+         (c6c-ok1 (cm/bpk-commit-c6 svc-conf-tok sw-stale t dig))
+         (c6c-ok1w (cm/bpk-commit-c6 svc-conf-tok sw-stale t dig-wrong))
+         (wdt-right (cm/bpk-wdt-trial-confirm-ok-p svc-tok (with-slot sw1 1 nil) t dig))
+         (wdt-right3 (cm/bpk-wdt-trial-confirm-ok-p svc-tok (with-slot sw1 3 nil) t dig))
+         (c6-right (cm/bpk-commit-c6 svc-tok (with-slot sw1 1 nil) t dig))
+         (c6-right3 (cm/bpk-commit-c6 svc-tok (with-slot sw1 3 nil) t dig))
+         (c5-intmal (cm/bpk-commit-c5 svc-host be be-st-host cp-host cp-st-host (with-slot pv-ok 5 nil)))
+         (ok (chk (and (fx= (cm/commitres-status (cdr c2-r)) 1)
+                       (equal (cm/commitres-err (cdr c2-r))
+                              "ERR_STATE: C2 requires fresh full-slot verification with stable running write-gen")
+                       (not wdt-r)
+                       (fx= (cm/commitres-status c6-r) 1)
+                       (equal (cm/commitres-err c6-r)
+                              "ERR_STATE: C6 requires matching live health token and eligible store")
+                       (fx= (cm/commitres-status (cdr c5-ok)) 0)
+                       (fx= (cm/commitres-status (cdr c5-mal)) 0)
+                       (equal (cm/commitres-err (cdr c5-mal)) "")
+                       (fx= (cm/commitres-status (cdr c4r-h2)) 1)
+                       (equal (cm/commitres-err (cdr c4r-h2))
+                              "ERR_STATE: C4r requires boot/digest/floor-bound verified RecWitness")
+                       (not (cm/bootcommitsvc-c4r-done (cm/commitres-svc (cdr c4r-h2))))
+                       (fx= (cm/commitres-status (cdr c4r-host)) 1)
+                       (equal (cm/commitres-err (cdr c4r-host))
+                              "ERR_STATE: C4r requires boot/digest/floor-bound verified RecWitness")
+                       (fx= (cm/commitres-status c6a1) 1)
+                       (equal (cm/commitres-err c6a1)
+                              "ERR_STATE: C6 requires matching live health token and eligible store")
+                       (fx= (cm/commitres-status c6a2) 1)
+                       (equal (cm/commitres-err c6a2)
+                              "ERR_STATE: C6 requires matching live health token and eligible store")
+                       (fx= (cm/commitres-status c6b1) 0)
+                       (fx= (cm/commitres-status c6b2) 0)
+                       (fx= (cm/commitres-status c6-live-t) 0)
+                       (equal (cm/commitres-err c6-live-t) "")
+                       (equal (cm/commitres-svc c6-live-t) svc-conf-mal1)
+                       (fx= (cm/commitres-status c6c1) 0)
+                       (equal (cm/commitres-svc c6c1) svc-conf-tok)
+                       (fx= (cm/commitres-status c6c3) 0)
+                       (equal (cm/commitres-svc c6c3) svc-conf-tok)
+                       (fx= (cm/commitres-status c6c1w) 0)
+                       (equal (cm/commitres-svc c6c1w) svc-conf-tok)
+                       (fx= (cm/commitres-status c6c3w) 0)
+                       (equal (cm/commitres-svc c6c3w) svc-conf-tok)
+                       (fx= (cm/commitres-status c6a-ok1) 0)
+                       (equal (cm/commitres-svc c6a-ok1) svc-conf-tok)
+                       (fx= (cm/commitres-status c6a-ok1w) 0)
+                       (equal (cm/commitres-svc c6a-ok1w) svc-conf-tok)
+                       (fx= (cm/commitres-status c6b-ok1) 0)
+                       (equal (cm/commitres-svc c6b-ok1) svc-conf-notlive)
+                       (fx= (cm/commitres-status c6b-ok1w) 0)
+                       (equal (cm/commitres-svc c6b-ok1w) svc-conf-notlive)
+                       (fx= (cm/commitres-status c6c-ok1) 0)
+                       (equal (cm/commitres-svc c6c-ok1) svc-conf-tok)
+                       (fx= (cm/commitres-status c6c-ok1w) 0)
+                       (equal (cm/commitres-svc c6c-ok1w) svc-conf-tok)
+                       (not wdt-right) (not wdt-right3)
+                       (fx= (cm/commitres-status c6-right) 1)
+                       (equal (cm/commitres-err c6-right)
+                              "ERR_STATE: C6 requires matching live health token and eligible store")
+                       (fx= (cm/commitres-status c6-right3) 1)
+                       (equal (cm/commitres-err c6-right3)
+                              "ERR_STATE: C6 requires matching live health token and eligible store")
+                       (fx= (cm/commitres-status (cdr c5-intmal)) 0)
+                       (equal (cm/commitres-err (cdr c5-intmal)) ""))
+                  "round-4: C2 wrong aosu1 with nil 3/4, watchdog/C6 wrong digest with nil store, C5 unused int aosu1 succeeds, C4r nil slot 1 (idle and non-TPM) refuses, C6 live-nil malformed token plus confirmed store-nil sticky 0, watchdog/C6 right digest with nil store, C5 unused nil svn succeeds" ok)))
+    ok))
+
+;; The malformed steering records as a program of their own, so the suite can compile them at each level. Record c
+;; is the exact regression: equal early scalars, a different release-a digest, and nil in slot 11 (svn-a) of the
+;; second record.
+(def- steering-probe () -> str
+  (cat "(import os.boot_ctl :as ctl)\n"
+       "(def- any-id ((x any)) -> any x)\n"
+       "(def- malformed-rec ((r ctl/BootControl)) -> any (any-id (vec-set (vec-set (any-id r) 9 7) 10 7)))\n"
+       "(def- with-slot ((r any) (i i64) (v any)) -> any (any-id (vec-set r i v)))\n"
+       "(def- rec ((seq i64) (ra str)) -> ctl/BootControl"
+       " (ctl/make-bootcontrol 0 seq 1 0 2 2 2 2 ra (sha256 \"RB\") 5 1 5 1))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* ((a (rec 1 (sha256 \"RA\")))\n"
+       "         (b (malformed-rec (ctl/make-bootcontrol 1 9 1 0 2 2 2 2 (sha256 \"RA\") (sha256 \"RB\") 5 1 5 1)))\n"
+       "         (c (with-slot (rec 9 (sha256 \"OTHER\")) 11 nil))\n"
+       "         (d (with-slot (rec 9 (sha256 \"RA\")) 11 nil))\n"
+       "         (e (with-slot (rec 9 (sha256 \"RA\")) 1 nil))\n"
+       "         (f (with-slot (rec 9 (sha256 \"RA\")) 14 \"x\")))\n"
+       "    (if (and (ctl/bpk-steering-equal-p a (rec 9 (sha256 \"RA\")))\n"
+       "             (not (ctl/bpk-steering-equal-p a b)) (not (ctl/bpk-steering-equal-p a c))\n"
+       "             (not (ctl/bpk-steering-equal-p a d)) (not (ctl/bpk-steering-equal-p a e))\n"
+       "             (not (ctl/bpk-steering-equal-p a f))\n"
+       "             (not (ctl/bpk-steering-equal-p (malformed-rec a) (malformed-rec (rec 9 (sha256 \"RA\"))))))\n"
+       "        (progn (print \"STEERING-MALFORMED nil\") 0) 1)))\n"))
+
+;; Compile and run the steering probe at opt ("-O1" or "-O2"), which must print its nil verdict and exit 0.
+(def- steering-opt-one ((alien str) (root str) (dir str) (opt str) (ok bool)) -> bool (!io !exec)
+  (let* ((exe (cat dir "/steering" opt))
+         (b (sh/exec-cmd (list alien opt "--lib-dir" (sh/path-join root "lib") "--file" (cat dir "/steering.aln")
+                               "--out-elf" exe) ""))
+         (r (if (fx= (at b 0) 0) (sh/exec-cmd (list exe) "") b)))
+    (chk (and (fx= (at b 0) 0) (fx= (at r 0) 0) (s/contains (at r 1) "STEERING-MALFORMED nil"))
+         (cat "malformed steering record didn't return nil at " opt ": rc=" (str (at r 0)) " " (at r 1) (at r 2)) ok)))
+
+;; The malformed steering record at both -O1 and -O2, since an optimizer could otherwise hoist a release read.
+(def- test-steering-opt ((root str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let ((alien (sh/realpath-existing (sh/path-join root "build/alien"))))
+    (if (or (null alien) (not (sh/safe-exe-p alien)))
+        (chk nil "build/alien missing or unsafe, though the target builds it" ok)
+      (sh/with-temp-dir "boot-steering"
+        (lambda ((dir str)) -> bool
+          (let ((_w (write-file (cat dir "/steering.aln") (steering-probe))))
+            (steering-opt-one alien root dir "-O2" (steering-opt-one alien root dir "-O1" ok))))))))
+
+;; C4r and C5 witnesses with wrong nonce and nil in an integer slot (slot 7 boot-index and slot 4 trust-epoch),
+;; built as a program of their own for the -O1/-O2 run.
+(def- commit-probe () -> str
+  (cat "(import result :as res)\n"
+       "(import os.boot_codec :as bc)\n"
+       "(import os.boot_ctl :as ctl)\n"
+       "(import os.boot_commit :as cm)\n"
+       "(def- any-id ((x any)) -> any x)\n"
+       "(def- with-slot ((r any) (i i64) (v any)) -> any (any-id (vec-set r i v)))\n"
+       "(def- sample-aosu1 ((svn i64) (rec-fl i64) (max-tr i64)) -> str\n"
+       "  (let ((z (bc/bpk-zero32)))\n"
+       "    (bc/bpk-aosu1-encode (bc/make-releasemanifest 1 2 2 1 svn svn 1 1 4096 max-tr 60000 rec-fl (sha256 \"K\") 4096 (sha256 \"I\") 4096 (sha256 \"P\") (sha256 \"BS\") z (sha256 \"IN\") z (sha256 \"H\") z z nil \"v2\"))))\n"
+       "(def- sample-handoff ((nonce str) (pred-bytes str) (aosu1 str) (peer bc/RecoveryVerdict)) -> bc/BootHandoff\n"
+       "  (let* ((d (sha256 \"SAMPLE-DIG\")) (srk (cat (bytes-byte 0) (bytes-byte 11) (sha256 \"SRK\")))\n"
+       "         (evs (list (bc/make-measevent 1 0 d) (bc/make-measevent 2 1 (sha256 \"M2\"))))\n"
+       "         (rv (bc/make-recoveryverdict 0 (sha256 \"REC-AOSU1\") 3 7 2 2 5)))\n"
+       "    (bc/make-boothandoff aosu1 0 1 2 1 100 100 10 42 1 nonce 0 3 60000 0 0 0 0 0 0 1 (sha256 \"DEV\") (sha256 \"LIN\") 2 2 0 0 (sha256 \"ANC-COMM\") \"ANC-COMM\" \"ANC-EFF\" 0 0 2 pred-bytes 1 0 0 \"\" 5000 30000 evs (sha256 \"AM\") (sha256 \"BM\") 1048576 (list (bc/make-ramspan 1048576 4096)) 2097152 12288 3145728 24576 4096 rv (bc/bpk-empty-rv 3) peer 1 2 srk 0 1 1 2 3 4 5 6)))\n"
+       "(struct BcbMT (b0 str) (b1 str))\n"
+       "(def- seed ((r ctl/BootControl)) -> BcbMT (let ((blk (cat (ctl/bpk-aosc-encode r) (cat (bytes-byte 255) (bytes-byte 255))))) (make-bcbmt blk blk)))\n"
+       "(def- rd ((st any) (off i64) (n i64)) -> (res/Result str str) (res/Ok (sub (cat (bcbmt-b0 st) (bcbmt-b1 st)) off (fx+ off n))))\n"
+       "(def- wr ((st any) (off i64) (data str)) -> (pair any (res/Result bool str)) (cons st (res/Ok t)))\n"
+       "(def- er ((st any) (off i64)) -> (pair any (res/Result bool str)) (cons st (res/Ok t)))\n"
+       "(def- bl ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok t))\n"
+       "(def- fl ((st any)) -> (pair any (res/Result bool str)) (cons st (res/Ok t)))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* ((r0rec (ctl/make-bootcontrol 0 2 2 0 (ctl/BPK-ST-PENDING) 2 (ctl/BPK-ST-PENDING) 2 (sha256 \"RA\") (sha256 \"RB\") 5 1 5 1))\n"
+       "         (aosc0 (ctl/bpk-aosc-encode r0rec)) (au (sample-aosu1 5 3 3)) (bn16 \"NNNNNNNNNNNNNNNN\") (bnX \"XXXXXXXXXXXXXXXX\")\n"
+       "         (ho-n (sample-handoff bn16 aosc0 au (bc/make-recoveryverdict 0 (sha256 \"RB\") 1 1 2 1 9)))\n"
+       "         (sw1 (cm/bpk-store-publish-mount (cm/bpk-store-status-init)))\n"
+       "         (svc-tok (cm/commitres-svc (cm/bpk-commit-issue-token (res/ok-val (cm/bpk-commit-init ho-n (cm/BPK-PROF-T2-TPM) sw1 \"\" nil nil)) sw1 t 3 3 0 2000 1200 500 1000 (sha256 \"C\") (sha256 \"G\") t t t t)))\n"
+       "         (cp (cm/bpk-claim-port-from-word (cm/bootcommitsvc-token svc-tok) t)) (cp-st0 (cons sw1 t))\n"
+       "         (be (ctl/make-bootbackend (ctl/make-bootgeom 4096 128 32 0 4096) 1 255 t t rd wr er bl fl))\n"
+       "         (fp (ctl/make-floorport t 100 8 (lambda ((st any) (tgt i64)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 \"\")) (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 0 \"\")) (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 \"\"))))\n"
+       "         (svc-c4r (with-slot (with-slot svc-tok 20 t) 21 t))\n"
+       "         (rw (with-slot (cm/make-recwitness 2 5 (sha256 \"REC-AOSU1\") 2 3 bnX 42 3 t) 7 nil))\n"
+       "         (rw4 (with-slot (cm/make-recwitness 2 5 (sha256 \"REC-AOSU1\") 2 3 bnX 42 3 t) 4 nil))\n"
+       "         (c4a (cm/bpk-commit-c4r svc-c4r fp 0 cp cp-st0 rw)) (c4b (cm/bpk-commit-c4r svc-c4r fp 0 cp cp-st0 rw4))\n"
+       "         (svc-c5 (with-slot (with-slot (with-slot (with-slot svc-tok 20 t) 21 t) 22 t) 23 t))\n"
+       "         (pv (with-slot (cm/make-peerverdict 1 1 9 2 1 bnX 42 (sha256 \"RB\") 5) 7 nil))\n"
+       "         (pv4 (with-slot (cm/make-peerverdict 1 1 9 2 1 bnX 42 (sha256 \"RB\") 5) 4 nil))\n"
+       "         (c5a (cm/bpk-commit-c5 svc-c5 be (seed r0rec) cp cp-st0 pv)) (c5b (cm/bpk-commit-c5 svc-c5 be (seed r0rec) cp cp-st0 pv4)))\n"
+       "    (if (and (fx= (cm/commitres-status (cdr c4a)) 1) (fx= (cm/commitres-status (cdr c4b)) 1)\n"
+       "             (equal (cm/commitres-err (cdr c4a)) \"ERR_STATE: C4r requires boot/digest/floor-bound verified RecWitness\")\n"
+       "             (equal (cm/commitres-err (cdr c4b)) (cm/commitres-err (cdr c4a)))\n"
+       "             (fx= (cm/commitres-status (cdr c5a)) 1) (fx= (cm/commitres-status (cdr c5b)) 1)\n"
+       "             (equal (cm/commitres-err (cdr c5a)) \"ERR_STATE: C5 refused: peer verdict not bound to this boot/slot/gen/epoch/floor\")\n"
+       "             (equal (cm/commitres-err (cdr c5b)) (cm/commitres-err (cdr c5a))))\n"
+       "        (progn (print \"COMMIT-NILSLOT refusal\") 0) 1)))\n"))
+
+;; Compile and run the commit probe at opt, which must print its refusal and exit 0.
+(def- commit-opt-one ((alien str) (root str) (dir str) (opt str) (ok bool)) -> bool (!io !exec)
+  (let* ((exe (cat dir "/commit" opt))
+         (b (sh/exec-cmd (list alien opt "--lib-dir" (sh/path-join root "lib") "--file" (cat dir "/commit.aln")
+                               "--out-elf" exe) ""))
+         (r (if (fx= (at b 0) 0) (sh/exec-cmd (list exe) "") b)))
+    (chk (and (fx= (at b 0) 0) (fx= (at r 0) 0) (s/contains (at r 1) "COMMIT-NILSLOT refusal"))
+         (cat "malformed C4r/C5 nil-slot record didn't return normal refusal at " opt ": rc=" (str (at r 0)) " " (at r 1) (at r 2)) ok)))
+
+;; The malformed C4r and C5 records at both -O1 and -O2.
+(def- test-commit-opt ((root str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let ((alien (sh/realpath-existing (sh/path-join root "build/alien"))))
+    (if (or (null alien) (not (sh/safe-exe-p alien)))
+        (chk nil "build/alien missing or unsafe, though the target builds it" ok)
+      (sh/with-temp-dir "boot-commit"
+        (lambda ((dir str)) -> bool
+          (let ((_w (write-file (cat dir "/commit.aln") (commit-probe))))
+            (commit-opt-one alien root dir "-O2" (commit-opt-one alien root dir "-O1" ok))))))))
+
+;; Round-4 regressions as a compiled program at -O1 and -O2, mirroring test-r4-regressions.
+(def- regression-probe () -> str
+  (cat "(import result :as res)\n"
+       "(import str :as s)\n"
+       "(import os.boot_codec :as bc)\n"
+       "(import os.boot_ctl :as ctl)\n"
+       "(import os.boot_commit :as cm)\n"
+       "(def- any-id ((x any)) -> any x)\n"
+       "(def- with-slot ((r any) (i i64) (v any)) -> any (any-id (vec-set r i v)))\n"
+       "(def- flip ((x str) (i i64)) -> str (cat (sub x 0 i) (bytes-byte (fxxor (byte x i) 1)) (sub x (fx+ i 1) (len x))))\n"
+       "(def- sample-aosu1 ((svn i64) (rec-fl i64) (max-tr i64)) -> str\n"
+       "  (let ((z (bc/bpk-zero32)))\n"
+       "    (bc/bpk-aosu1-encode (bc/make-releasemanifest 1 2 2 1 svn svn 1 1 4096 max-tr 60000 rec-fl (sha256 \"K\") 4096 (sha256 \"I\") 4096 (sha256 \"P\") (sha256 \"BS\") z (sha256 \"IN\") z (sha256 \"H\") z z nil \"v2\"))))\n"
+       "(def- sample-handoff ((nonce str) (pred-bytes str) (aosu1 str) (peer bc/RecoveryVerdict)) -> bc/BootHandoff\n"
+       "  (let* ((d (sha256 \"SAMPLE-DIG\")) (srk (cat (bytes-byte 0) (bytes-byte 11) (sha256 \"SRK\")))\n"
+       "         (evs (list (bc/make-measevent 1 0 d) (bc/make-measevent 2 1 (sha256 \"M2\"))))\n"
+       "         (rv (bc/make-recoveryverdict 0 (sha256 \"REC-AOSU1\") 3 7 2 2 5)))\n"
+       "    (bc/make-boothandoff aosu1 0 1 2 1 100 100 10 42 1 nonce 0 3 60000 0 0 0 0 0 0 1 (sha256 \"DEV\") (sha256 \"LIN\") 2 2 0 0 (sha256 \"ANC-COMM\") \"ANC-COMM\" \"ANC-EFF\" 0 0 2 pred-bytes 1 0 0 \"\" 5000 30000 evs (sha256 \"AM\") (sha256 \"BM\") 1048576 (list (bc/make-ramspan 1048576 4096)) 2097152 12288 3145728 24576 4096 rv (bc/bpk-empty-rv 3) peer 1 2 srk 0 1 1 2 3 4 5 6)))\n"
+       "(struct BcbMT (b0 str) (b1 str))\n"
+       "(def- seed ((r ctl/BootControl)) -> BcbMT (let ((blk (cat (ctl/bpk-aosc-encode r) (s/repeat (bytes-byte 255) (fx- 4096 128))))) (make-bcbmt blk blk)))\n"
+       "(def- rd ((st any) (off i64) (n i64)) -> (res/Result str str) (let* ((m st) (all (cat (bcbmt-b0 m) (bcbmt-b1 m)))) (res/Ok (sub all off (fx+ off n)))))\n"
+       "(def- wr ((st any) (off i64) (data str)) -> (pair any (res/Result bool str)) (let* ((m st) (all (cat (bcbmt-b0 m) (bcbmt-b1 m))) (nw (cat (sub all 0 off) data (sub all (fx+ off (len data)) (len all))))) (cons (make-bcbmt (sub nw 0 4096) (sub nw 4096 8192)) (res/Ok t))))\n"
+       "(def- er ((st any) (off i64)) -> (pair any (res/Result bool str)) (let ((m st) (ff (s/repeat (bytes-byte 255) 4096))) (cons (make-bcbmt (if (fx= off 0) ff (bcbmt-b0 m)) (if (fx= off 4096) ff (bcbmt-b1 m))) (res/Ok t))))\n"
+       "(def- bl ((st any) (off i64) (n i64)) -> (res/Result bool str) (let* ((m st) (all (cat (bcbmt-b0 m) (bcbmt-b1 m)))) (res/Ok (equal (sub all off (fx+ off n)) (s/repeat (bytes-byte 255) n)))))\n"
+       "(def- fl ((st any)) -> (pair any (res/Result bool str)) (cons st (res/Ok t)))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* ((r0rec (ctl/make-bootcontrol 0 2 2 0 (ctl/BPK-ST-PENDING) 2 (ctl/BPK-ST-PENDING) 2 (sha256 \"RA\") (sha256 \"RB\") 5 1 5 1))\n"
+       "         (aosc0 (ctl/bpk-aosc-encode r0rec)) (au (sample-aosu1 5 3 3)) (bn16 \"NNNNNNNNNNNNNNNN\")\n"
+       "         (ho-n (sample-handoff bn16 aosc0 au (bc/make-recoveryverdict 0 (sha256 \"RB\") 1 1 2 1 9)))\n"
+       "         (sw1 (cm/bpk-store-publish-mount (cm/bpk-store-status-init)))\n"
+       "         (svc-tok (cm/commitres-svc (cm/bpk-commit-issue-token (res/ok-val (cm/bpk-commit-init ho-n (cm/BPK-PROF-T2-TPM) sw1 \"\" nil nil)) sw1 t 3 3 0 2000 1200 500 1000 (sha256 \"C\") (sha256 \"G\") t t t t)))\n"
+       "         (cp (cm/bpk-claim-port-from-word (cm/bootcommitsvc-token svc-tok) t)) (cp-st0 (cons sw1 t))\n"
+       "         (be (ctl/make-bootbackend (ctl/make-bootgeom 4096 128 32 0 4096) 1 255 t t rd wr er bl fl))\n"
+       "         (fp (ctl/make-floorport t 100 8 (lambda ((st any) (tgt i64)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 \"\")) (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 0 \"\")) (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-CLEAN) 0 \"\"))))\n"
+       "         (dig (cm/bpk-token-digest (cm/bootcommitsvc-token svc-tok))) (dig-wrong (flip dig 31))\n"
+       "         (sc-malf (with-slot (with-slot (cm/make-slotcheck 0 (flip (sha256 au) 31) 7 7 t) 3 nil) 4 nil))\n"
+       "         (c2-r (cm/bpk-commit-c2 svc-tok be (seed r0rec) cp cp-st0 sc-malf))\n"
+       "         (sw-malf (with-slot sw1 1 nil))\n"
+       "         (wdt-r (cm/bpk-wdt-trial-confirm-ok-p svc-tok sw-malf t dig-wrong))\n"
+       "         (c6-r (cm/bpk-commit-c6 svc-tok sw-malf t dig-wrong))\n"
+       "         (au1 (sample-aosu1 5 0 3)) (kn16 \"KKKKKKKKKKKKKKKK\") (segs (list (bc/make-ramspan 1048576 4096)))\n"
+       "         (ho-host (bc/make-boothandoff au1 0 1 1 0 100 100 1 42 0 \"\" 0 3 60000 0 0 0 0 0 0 1 (bc/bpk-zero32) (sha256 \"LIN\") 1 1 0 0 (sha256 \"A1\") \"A1\" \"\" 0 0 2 aosc0 (ctl/BPK-ST-PENDING) 0 0 \"\" 5000 30000 nil (sha256 \"AM\") (sha256 \"BM\") 1048576 segs 2097152 12288 3145728 24576 4096 (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 3) (bc/make-recoveryverdict 1 \"\" 0 0 0 1 9) 1 0 \"\" 0 0 0 0 0 0 0 0))\n"
+       "         (svc-host0 (cm/commitres-svc (cm/bpk-commit-issue-token (res/ok-val (cm/bpk-commit-init ho-host (cm/BPK-PROF-T2-HOST) sw1 kn16 nil nil)) sw1 t 3 3 0 2000 1200 500 1000 (sha256 \"C\") (sha256 \"G\") t t t t)))\n"
+       "         (cp-host (cm/bpk-claim-port-from-word (cm/bootcommitsvc-token svc-host0) t))\n"
+       "         (c2-host (cm/bpk-commit-c2 svc-host0 be (seed r0rec) cp-host (cons sw1 t) (cm/make-slotcheck 0 (sha256 au1) 1 1 t)))\n"
+       "         (svc-host (cm/commitres-svc (cdr c2-host))) (be-st-host (car (car c2-host))) (cp-st-host (cdr (car c2-host)))\n"
+       "         (pv-ok (cm/make-peerverdict 1 1 9 1 5 kn16 42 \"\" 1))\n"
+       "         (c5-ok (cm/bpk-commit-c5 svc-host be be-st-host cp-host cp-st-host pv-ok))\n"
+       "         (c5-mal (cm/bpk-commit-c5 svc-host be be-st-host cp-host cp-st-host (with-slot pv-ok 8 7)))\n"
+       "         (au-h2 (sample-aosu1 5 1 3))\n"
+       "         (ho-h2 (sample-handoff bn16 aosc0 au-h2 (bc/make-recoveryverdict 0 (sha256 \"RB\") 1 1 2 1 9)))\n"
+       "         (svc-h20 (cm/commitres-svc (cm/bpk-commit-issue-token (res/ok-val (cm/bpk-commit-init ho-h2 (cm/BPK-PROF-T2-TPM) sw1 \"\" nil nil)) sw1 t 3 3 0 2000 1200 500 1000 (sha256 \"C\") (sha256 \"G\") t t t t)))\n"
+       "         (svc-h2 (with-slot (with-slot svc-h20 20 t) 21 t))\n"
+       "         (cp-h2 (cm/bpk-claim-port-from-word (cm/bootcommitsvc-token svc-h20) t))\n"
+       "         (rw-nil (with-slot (cm/make-recwitness 2 5 (sha256 \"REC-AOSU1\") 2 3 bn16 42 3 t) 1 nil))\n"
+       "         (c4r-h2 (cm/bpk-commit-c4r svc-h2 fp 0 cp-h2 (cons sw1 t) rw-nil))\n"
+       "         (c4r-host (cm/bpk-commit-c4r svc-host0 fp 0 cp-host (cons sw1 t) rw-nil))\n"
+       "         (tok-mal1 (with-slot svc-tok 13 (with-slot (cm/bootcommitsvc-token svc-tok) 1 nil)))\n"
+       "         (tok-nil (with-slot svc-tok 13 nil))\n"
+       "         (c6a1 (cm/bpk-commit-c6 tok-mal1 sw1 nil dig))\n"
+       "         (c6a2 (cm/bpk-commit-c6 tok-nil sw1 nil dig))\n"
+       "         (svc-conf-tok (with-slot svc-tok 25 \"CONFIRMED\"))\n"
+       "         (svc-conf-mal1 (with-slot (with-slot svc-tok 25 \"CONFIRMED\") 13 (with-slot (cm/bootcommitsvc-token svc-tok) 1 nil)))\n"
+       "         (svc-conf-nil (with-slot (with-slot svc-tok 25 \"CONFIRMED\") 13 nil))\n"
+       "         (c6b1 (cm/bpk-commit-c6 svc-conf-mal1 sw1 nil dig))\n"
+       "         (c6b2 (cm/bpk-commit-c6 svc-conf-nil sw1 nil dig))\n"
+       "         (c6-live-t (cm/bpk-commit-c6 svc-conf-mal1 sw1 t dig))\n"
+       "         (c6c1 (cm/bpk-commit-c6 svc-conf-tok (with-slot sw1 1 nil) t dig))\n"
+       "         (c6c3 (cm/bpk-commit-c6 svc-conf-tok (with-slot sw1 3 nil) t dig))\n"
+       "         (c6c1w (cm/bpk-commit-c6 svc-conf-tok (with-slot sw1 1 nil) t dig-wrong))\n"
+       "         (c6c3w (cm/bpk-commit-c6 svc-conf-tok (with-slot sw1 3 nil) t dig-wrong))\n"
+       "         (c6a-ok1 (cm/bpk-commit-c6 svc-conf-tok (with-slot (with-slot sw1 1 nil) 2 nil) t dig))\n"
+       "         (c6a-ok1w (cm/bpk-commit-c6 svc-conf-tok (with-slot (with-slot sw1 1 nil) 2 nil) t dig-wrong))\n"
+       "         (svc-conf-notlive (with-slot svc-conf-tok 14 nil))\n"
+       "         (c6b-ok1 (cm/bpk-commit-c6 svc-conf-notlive (with-slot sw1 1 nil) t dig))\n"
+       "         (c6b-ok1w (cm/bpk-commit-c6 svc-conf-notlive (with-slot sw1 1 nil) t dig-wrong))\n"
+       "         (sw-stale (with-slot (with-slot sw1 1 2) 3 nil))\n"
+       "         (c6c-ok1 (cm/bpk-commit-c6 svc-conf-tok sw-stale t dig))\n"
+       "         (c6c-ok1w (cm/bpk-commit-c6 svc-conf-tok sw-stale t dig-wrong))\n"
+       "         (wdt-right (cm/bpk-wdt-trial-confirm-ok-p svc-tok (with-slot sw1 1 nil) t dig))\n"
+       "         (wdt-right3 (cm/bpk-wdt-trial-confirm-ok-p svc-tok (with-slot sw1 3 nil) t dig))\n"
+       "         (c6-right (cm/bpk-commit-c6 svc-tok (with-slot sw1 1 nil) t dig))\n"
+       "         (c6-right3 (cm/bpk-commit-c6 svc-tok (with-slot sw1 3 nil) t dig))\n"
+       "         (c5-intmal (cm/bpk-commit-c5 svc-host be be-st-host cp-host cp-st-host (with-slot pv-ok 5 nil))))\n"
+       "    (if (and (fx= (cm/commitres-status (cdr c2-r)) 1)\n"
+       "             (equal (cm/commitres-err (cdr c2-r)) \"ERR_STATE: C2 requires fresh full-slot verification with stable running write-gen\")\n"
+       "             (not wdt-r) (fx= (cm/commitres-status c6-r) 1)\n"
+       "             (equal (cm/commitres-err c6-r) \"ERR_STATE: C6 requires matching live health token and eligible store\")\n"
+       "             (fx= (cm/commitres-status (cdr c5-ok)) 0) (fx= (cm/commitres-status (cdr c5-mal)) 0)\n"
+       "             (equal (cm/commitres-err (cdr c5-mal)) \"\")\n"
+       "             (fx= (cm/commitres-status (cdr c4r-h2)) 1)\n"
+       "             (equal (cm/commitres-err (cdr c4r-h2)) \"ERR_STATE: C4r requires boot/digest/floor-bound verified RecWitness\")\n"
+       "             (not (cm/bootcommitsvc-c4r-done (cm/commitres-svc (cdr c4r-h2))))\n"
+       "             (fx= (cm/commitres-status (cdr c4r-host)) 1)\n"
+       "             (equal (cm/commitres-err (cdr c4r-host)) \"ERR_STATE: C4r requires boot/digest/floor-bound verified RecWitness\")\n"
+       "             (fx= (cm/commitres-status c6a1) 1)\n"
+       "             (equal (cm/commitres-err c6a1) \"ERR_STATE: C6 requires matching live health token and eligible store\")\n"
+       "             (fx= (cm/commitres-status c6a2) 1)\n"
+       "             (equal (cm/commitres-err c6a2) \"ERR_STATE: C6 requires matching live health token and eligible store\")\n"
+       "             (fx= (cm/commitres-status c6b1) 0) (fx= (cm/commitres-status c6b2) 0)\n"
+       "             (fx= (cm/commitres-status c6-live-t) 0)\n"
+       "             (equal (cm/commitres-err c6-live-t) \"\")\n"
+       "             (equal (cm/commitres-svc c6-live-t) svc-conf-mal1)\n"
+       "             (fx= (cm/commitres-status c6c1) 0)\n"
+       "             (equal (cm/commitres-svc c6c1) svc-conf-tok)\n"
+       "             (fx= (cm/commitres-status c6c3) 0)\n"
+       "             (equal (cm/commitres-svc c6c3) svc-conf-tok)\n"
+       "             (fx= (cm/commitres-status c6c1w) 0)\n"
+       "             (equal (cm/commitres-svc c6c1w) svc-conf-tok)\n"
+       "             (fx= (cm/commitres-status c6c3w) 0)\n"
+       "             (equal (cm/commitres-svc c6c3w) svc-conf-tok)\n"
+       "             (fx= (cm/commitres-status c6a-ok1) 0)\n"
+       "             (equal (cm/commitres-svc c6a-ok1) svc-conf-tok)\n"
+       "             (fx= (cm/commitres-status c6a-ok1w) 0)\n"
+       "             (equal (cm/commitres-svc c6a-ok1w) svc-conf-tok)\n"
+       "             (fx= (cm/commitres-status c6b-ok1) 0)\n"
+       "             (equal (cm/commitres-svc c6b-ok1) svc-conf-notlive)\n"
+       "             (fx= (cm/commitres-status c6b-ok1w) 0)\n"
+       "             (equal (cm/commitres-svc c6b-ok1w) svc-conf-notlive)\n"
+       "             (fx= (cm/commitres-status c6c-ok1) 0)\n"
+       "             (equal (cm/commitres-svc c6c-ok1) svc-conf-tok)\n"
+       "             (fx= (cm/commitres-status c6c-ok1w) 0)\n"
+       "             (equal (cm/commitres-svc c6c-ok1w) svc-conf-tok)\n"
+       "             (not wdt-right) (not wdt-right3)\n"
+       "             (fx= (cm/commitres-status c6-right) 1)\n"
+       "             (equal (cm/commitres-err c6-right) \"ERR_STATE: C6 requires matching live health token and eligible store\")\n"
+       "             (fx= (cm/commitres-status c6-right3) 1)\n"
+       "             (equal (cm/commitres-err c6-right3) \"ERR_STATE: C6 requires matching live health token and eligible store\")\n"
+       "             (fx= (cm/commitres-status (cdr c5-intmal)) 0)\n"
+       "             (equal (cm/commitres-err (cdr c5-intmal)) \"\"))\n"
+       "        (progn (print \"R4-REGRESSIONS exact\") 0) 1)))\n"))
+
+;; Compile and run the regression probe at opt, which must print its exact pass and exit 0.
+(def- regression-opt-one ((alien str) (root str) (dir str) (opt str) (ok bool)) -> bool (!io !exec)
+  (let* ((exe (cat dir "/regression" opt))
+         (b (sh/exec-cmd (list alien opt "--lib-dir" (sh/path-join root "lib") "--file" (cat dir "/regression.aln")
+                               "--out-elf" exe) ""))
+         (r (if (fx= (at b 0) 0) (sh/exec-cmd (list exe) "") b)))
+    (chk (and (fx= (at b 0) 0) (fx= (at r 0) 0) (s/contains (at r 1) "R4-REGRESSIONS exact"))
+         (cat "round-4 regression didn't return exact at " opt ": rc=" (str (at r 0)) " " (at r 1) (at r 2)) ok)))
+
+;; The round-4 regressions at both -O1 and -O2.
+(def- test-regression-opt ((root str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let ((alien (sh/realpath-existing (sh/path-join root "build/alien"))))
+    (if (or (null alien) (not (sh/safe-exe-p alien)))
+        (chk nil "build/alien missing or unsafe, though the target builds it" ok)
+      (sh/with-temp-dir "boot-regression"
+        (lambda ((dir str)) -> bool
+          (let ((_w (write-file (cat dir "/regression.aln") (regression-probe))))
+            (regression-opt-one alien root dir "-O2" (regression-opt-one alien root dir "-O1" ok))))))))
+
+;; True when x is a call to one of the three comparisons the audit inventories. A comparison named as a value
+;; also lands here, because the tail of the list holding it looks exactly like a call, and that's the safe side.
+(def- comparison-p ((x any)) -> bool
+  (and (pairp x) (or (eq (car x) 'ct/ct-eq) (eq (car x) 'match-bits) (eq (car x) 'equal))))
+
+;; True when x is a (quote ...) form: its contents are data, never evaluated calls.
+(def- quote-form-p ((x any)) -> bool
+  (and (pairp x) (eq (car x) 'quote)))
+
+;; Every evaluated comparison call in x, outermost first, skipping quoted data so an unlisted site can't hide in
+;; an operand but a quoted one isn't counted.
+(def- comparisons-in ((x any)) -> (list any)
+  (if (or (not (pairp x)) (quote-form-p x))
+      nil
+    (append (if (comparison-p x) (list x) nil) (append (comparisons-in (car x)) (comparisons-in (cdr x))))))
+
+;; True when a comparison name appears in evaluated code outside the head of a call, as it would on the right of a
+;; dotted pair or as a binder. Quoted data doesn't count.
+(def- stray-comparison-p ((x any)) -> bool
+  (cond
+    ((not (pairp x)) (or (eq x 'ct/ct-eq) (eq x 'match-bits) (eq x 'equal)))
+    ((quote-form-p x) nil)
+    ((comparison-p x) (stray-comparison-p (cdr x)))
+    (t (or (stray-comparison-p (car x)) (stray-comparison-p (cdr x))))))
+
+;; True when x or anything inside it is a quasiquote, unquote or defmacro form, anywhere in the module.
+(def- macro-form-p ((x any)) -> bool
+  (cond
+    ((not (pairp x)) nil)
+    ((or (eq (car x) 'quasiquote) (eq (car x) 'unquote) (eq (car x) 'defmacro)) t)
+    (t (or (macro-form-p (car x)) (macro-form-p (cdr x))))))
+
+;; True when f is exactly (import ct :as ct).
+(def- ct-import-exact-p ((f any)) -> bool
+  (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f))))
+       (null (cdr (cdr (cdr (cdr f)))))
+       (eq (car f) 'import) (eq (car (cdr f)) 'ct) (equal (str (car (cdr (cdr f)))) ":as")
+       (eq (car (cdr (cdr (cdr f)))) 'ct)))
+
+;; True when f is any (import ct ...) form.
+(def- ct-import-p ((f any)) -> bool
+  (and (pairp f) (eq (car f) 'import) (pairp (cdr f)) (eq (car (cdr f)) 'ct)))
+
+;; True when the module body fs imports ct exactly once, as (import ct :as ct) and no other ct alias.
+(def- ct-import-ok-p-loop ((fs any) (n i64) (ok bool)) -> bool
+  (cond
+    ((not (pairp fs)) (and ok (fx= n 1)))
+    ((ct-import-p (car fs))
+     (ct-import-ok-p-loop (cdr fs) (fx+ n 1) (and ok (ct-import-exact-p (car fs)))))
+    (t (ct-import-ok-p-loop (cdr fs) n ok))))
+
+(def- ct-import-ok-p ((fs any)) -> bool
+  (ct-import-ok-p-loop fs 0 t))
+
+;; True when f is a definition with a name.
+(def- def-form-p ((f any)) -> bool
+  (and (pairp f) (pairp (cdr f)) (or (eq (car f) 'def) (eq (car f) 'def-))))
+
+;; The audit row for name, (name calls), or nil when name isn't listed and so may not compare anything.
+(def- row-of ((rows (list any)) (name any)) -> any
+  (cond ((null rows) nil) ((eq (car (car rows)) name) (car rows)) (t (row-of (cdr rows) name))))
+
+;; This audit counts evaluated calls only; the live wrong-value tests enforce the behaviour.
+
+;; How many times fs defines name, added to n.
+(def- def-count ((fs any) (name any) (n i64)) -> i64
+  (if (not (pairp fs))
+      n
+    (def-count (cdr fs) name (if (and (def-form-p (car fs)) (eq (car (cdr (car fs))) name)) (fx+ n 1) n))))
+
+;; True when fs defines every function in rows exactly once.
+(def- unique-defs-p ((fs any) (rows (list any))) -> bool
+  (or (null rows) (and (fx= (def-count fs (car (car rows)) 0) 1) (unique-defs-p fs (cdr rows)))))
+
+;; True when every form in fs holds exactly the evaluated comparisons rows lists for it. A definition is audited
+;; past its name, an unlisted definition may hold none evaluated, and imports, exports and structs may hold none
+;; either. This is a syntactic inventory only; it doesn't prove scoping, so the live wrong-value tests are what
+;; catch a renamed or shadowed comparison.
+(def- body-ok-p ((fs any) (rows (list any))) -> bool
+  (cond
+    ((null fs) t)
+    ((not (pairp fs)) nil)
+    (t (let* ((f (car fs)) (row (if (def-form-p f) (row-of rows (car (cdr f))) nil)))
+         (and (if (def-form-p f)
+                  (and (equal (comparisons-in (cdr (cdr f))) (if (null row) nil (car (cdr row))))
+                       (not (stray-comparison-p (cdr (cdr f)))))
+                (and (null (comparisons-in f)) (not (stray-comparison-p f))))
+              (body-ok-p (cdr fs) rows))))))
+
+;; True when src is one (module mod ...) form with the exact ct import, no quasiquote/unquote/defmacro,
+;; and definitions holding the rows comparisons with complete operands and nothing else.
+(def- ct-source-p ((src str) (mod any) (rows (list any))) -> bool
+  (let ((r (try-parse-lisp src)))
+    (and (eq (at r 0) 'ok)
+         (let ((fs (at r 1)))
+           (and (pairp fs) (null (cdr fs))
+                (let ((m (car fs)))
+                  (and (pairp m) (pairp (cdr m)) (eq (car m) 'module) (eq (car (cdr m)) mod)
+                       (not (macro-form-p m)) (ct-import-ok-p (cdr (cdr m)))
+                       (unique-defs-p (cdr (cdr m)) rows) (body-ok-p (cdr (cdr m)) rows))))))))
+
+;; Every evaluated comparison in os.boot_commit, by definition, in the order the walk meets them. The plain equal rows are the empty reset reason and the empty release
+;; confirmation, and nothing else in the module may compare byte strings.
+(def- commit-audit () -> (list any)
+  (list (list 'match-bits '((ct/ct-eq a a1) (ct/ct-eq b b1)))
+        (list 'bpk-claim-port-from-word '((ct/ct-eq req-tok-dig auth-dig)))
+        (list 'bpk-health-issue '((ct/ct-eq boot-nonce (bc/boothandoff-boot-nonce ho))))
+        (list 'bpk-wdt-trial-confirm-ok-p '((ct/ct-eq (bpk-token-digest (bootcommitsvc-token svc)) live-tok-digest)))
+        (list 'bpk-wdt-recovery-confirm-ok-p '((ct/ct-eq boot-nonce (bootcommitsvc-boot-nonce svc))))
+        (list 'svc-next '((equal rr "")))
+        (list 'bpk-commit-c2 '((ct/ct-eq (slotcheck-aosu1 sc) au-dig)))
+        (list 'bpk-commit-c4r
+              '((match-bits (recwitness-boot-nonce rw) (bootcommitsvc-boot-nonce svc)
+                            (bc/recoveryverdict-aosu1 rv) (recwitness-aosu1 rw))))
+        (list 'bpk-commit-r0 '((ct/ct-eq (sha256 anc-w) pin)))
+        (list 'bpk-commit-c5
+              '((match-bits (peerverdict-boot-nonce pv) (bootcommitsvc-boot-nonce svc)
+                            (peerverdict-aosu1 pv) (bc/recoveryverdict-aosu1 prv))
+                (ct/ct-eq (peerverdict-boot-nonce pv) (bootcommitsvc-boot-nonce svc))))
+        (list 'bpk-commit-c6
+              '((ct/ct-eq (bpk-token-digest (bootcommitsvc-token svc)) live-tok-digest)
+                (equal (bootcommitsvc-rel-confirmed svc) "")))
+        (list 'bpk-format-genesis-decide '((match-bits img-commit hw-cur img-commit hw-pend)))
+        (list 'check-fb-objs '((ct/ct-eq cid (car want-cids))))
+        (list 'bpk-format-check-aosfb1 '((ct/ct-eq (sha256 (res/ok-val sp)) expected-aosbs1-pin)))))
+
+;; The same inventory for os.boot_ctl, the SCAN op's two snapshots included, with plain equal left to the empty
+;; digests and the ERR_LIMIT prefix this module produces itself.
+(def- ctl-audit () -> (list any)
+  (list (list 'match-bits '((ct/ct-eq a a1) (ct/ct-eq b b1)))
+        (list 'all-same-p '((ct/ct-eq (bpk-aosc-encode (car rs)) (bpk-aosc-encode r))))
+        (list 'bpk-select '((ct/ct-eq (bpk-aosc-encode (blockscan-record b0)) (bpk-aosc-encode (blockscan-record b1)))))
+        (list 'bpk-predecessor-ok-p '((ct/ct-eq (bpk-aosc-encode (selection-record s0)) (bpk-aosc-encode expected))))
+        (list 'bpk-steering-equal-p
+              '((match-bits (bootcontrol-release-a a) (bootcontrol-release-a b)
+                            (bootcontrol-release-b a) (bootcontrol-release-b b))))
+        (list 'last-holding '((ct/ct-eq (slotread-bytes (car rs)) w)))
+        (list 'exec-plan
+              '((ct/ct-eq (sub (res/ok-val rd) 0 128) w) (match-bits s0 (bootop-sig0 o) s1 (bootop-sig1 o))))
+        (list 'bpk-exec-reset '((equal (sub e 0 9) "ERR_LIMIT")))
+        (list 'copy-state '((match-bits copy hw-aost1 copy res-aost1)))
+        (list 'bpk-anchor-plan
+              '((equal res-aost1 "") (equal prep-aost1 "") (ct/ct-eq prep-aost1 hw-aost1)
+                (match-bits copy-a prep-aost1 copy-b prep-aost1) (equal prep-aost1 "") (equal prep-aost1 "")))))
+
+;; src with the one occurrence of from replaced by to, or "" when from is missing or repeated, so a caller reports
+;; a failure it can name instead of raising while it builds a mutant.
+(def- swap-one ((src str) (from str) (to str)) -> str
+  (let ((k (string-find src from 0)))
+    (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+        ""
+      (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
+
+;; True when the mutant that replacing from with to builds exists and the audit refuses it.
+(def- mutant-fails-p ((src str) (mod any) (rows (list any)) (from str) (to str)) -> bool
+  (let ((m (swap-one src from to))) (and (not (equal m "")) (not (ct-source-p m mod rows)))))
+
+;; The ways a text audit could be talked out of the claim check, each of which the parsed audit has to refuse: equal
+;; split from its operands by a line break, a new ct/ct-eq in a function nobody listed and one more beside a listed
+;; call, the old call left only in a comment, C4r comparing the witness nonce with itself, a second match-bits, a
+;; second top-level form, any quasiquote/unquote/defmacro, and a ct import under any alias but ct. Shadowing
+;; a variable still reads the same here, so the audit does not try to catch that; the live wrong-value tests do.
+(def- commit-mutants-p ((src str)) -> bool
+  (let ((rows (commit-audit)) (mod 'os.boot_commit) (claim "(ct/ct-eq req-tok-dig auth-dig)")
+        (helper "  (def- match-bits ((a str) (a1 str) (b str) (b1 str)) -> i64\n"))
+         (and (mutant-fails-p src mod rows claim (cat "(let ((ct/ct-eq req-tok-dig)) " claim ")"))
+         (mutant-fails-p src mod rows claim "(equal\n req-tok-dig auth-dig)")
+         (mutant-fails-p src mod rows helper (cat "  (def- ct-audit-extra ((x str)) -> bool (ct/ct-eq x x))\n" helper))
+         (mutant-fails-p src mod rows claim (cat "(and " claim " (ct/ct-eq auth-dig auth-dig))"))
+         (mutant-fails-p src mod rows claim (cat "t ;; " claim "\n"))
+         (mutant-fails-p src mod rows "(match-bits (recwitness-boot-nonce rw) (bootcommitsvc-boot-nonce svc)"
+                         "(match-bits (recwitness-boot-nonce rw) (recwitness-boot-nonce rw)")
+         (mutant-fails-p src mod rows helper
+                         (cat "  (def- match-bits ((a str) (a1 str) (b str) (b1 str)) -> i64"
+                              " (let ((x (ct/ct-eq a a1)) (y (ct/ct-eq b b1))) 0))\n" helper))
+         (mutant-fails-p src mod rows helper (cat "  (def- ct-audit-qq () -> i64 (let ((x (quasiquote (1 2)))) 1))\n" helper))
+         (mutant-fails-p src mod rows helper (cat "  (defmacro ct-audit-m (x) x)\n" helper))
+         (mutant-fails-p src mod rows "(import ct :as ct)" "(import ct :as c)")
+         (not (ct-source-p (cat src "\n(def- ct-audit-tail () -> i64 1)\n") mod rows)))))
+
+;; The SCAN op put back on plain equal, the steering releases compared with themselves, and an unlisted site, all of
+;; which the ctl audit has to refuse too.
+(def- ctl-mutants-p ((src str)) -> bool
+  (let ((rows (ctl-audit)) (mod 'os.boot_ctl) (helper "  (def- match-bits ((a str) (a1 str) (b str) (b1 str)) -> i64\n"))
+    (and (mutant-fails-p src mod rows "(match-bits s0 (bootop-sig0 o) s1 (bootop-sig1 o))"
+                         "(if (and (equal\n s0 (bootop-sig0 o)) (equal s1 (bootop-sig1 o))) 3 0)")
+         (mutant-fails-p src mod rows "(match-bits (bootcontrol-release-a a) (bootcontrol-release-a b)"
+                         "(match-bits (bootcontrol-release-a a) (bootcontrol-release-a a)")
+         (mutant-fails-p src mod rows helper (cat "  (def- ct-audit-extra ((x str)) -> bool (ct/ct-eq x x))\n" helper)))))
+
+;; Audit both modules first, and build mutants only from a module that passed. A claim digest put back on equal
+;; therefore reports the drift below, rather than crashing on a mutant anchor that isn't there any more.
+(def- test-ct-sources ((root str) (ok bool)) -> bool (!io !fs-ro)
+  (let* ((cm-src (read-file (sh/path-join root "lib/os/boot_mods/boot_commit.aln")))
+         (ctl-src (read-file (sh/path-join root "lib/os/boot_mods/boot_ctl.aln")))
+         (cm-ok (ct-source-p cm-src 'os.boot_commit (commit-audit)))
+         (ctl-ok (ct-source-p ctl-src 'os.boot_ctl (ctl-audit)))
+         (ok (chk cm-ok
+                  "boot_commit comparisons drifted from the exact ct/ct-eq, match-bits and equal inventory (a claim digest back on equal lands here)" ok))
+         (ok (chk ctl-ok "boot_ctl comparisons drifted from the exact ct/ct-eq, match-bits and equal inventory" ok))
+         (ok (chk (or (not cm-ok) (commit-mutants-p cm-src))
+                  "boot_commit source inventory accepted a line-broken equal, an unlisted site, a comment, a self-compare, a duplicate, a quasiquote/defmacro or a wrong ct alias" ok))
+         (ok (chk (or (not ctl-ok) (ctl-mutants-p ctl-src))
+                  "boot_ctl source inventory accepted a planted equal, a self-compare or an unlisted site" ok))
+         (ok (chk (or (not cm-ok) (ct-source-p (swap-one cm-src "(ct/ct-eq req-tok-dig auth-dig)" "(let ((x (quote (ct/ct-eq a b)))) (ct/ct-eq req-tok-dig auth-dig))") (quote os.boot_commit) (commit-audit)))
+                  "boot_commit source inventory counted a quoted comparison as an evaluated site" ok)))
+    ok))
+
+;; "--ct-check spec" pairs for specs.
+(def- ct-args ((specs (list str))) -> (list str)
+  (if (null specs) nil (cons "--ct-check" (cons (car specs) (ct-args (cdr specs))))))
+
+;; One verifier run over file on arch: (exit code . stdout and stderr).
+(def- ct-run ((ivf str) (comp str) (root str) (arch str) (file str) (specs (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list ivf "--compiler" comp "--arch" arch "--file" file
+                                      "--lib-dir" (sh/path-join root "lib")) (ct-args specs)) "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Start index of the line holding i in s.
+(def- line-start ((s str) (i i64)) -> i64
+  (cond ((fx<= i 0) 0) ((fx= (at s (fx- i 1)) 10) i) (t (line-start s (fx- i 1)))))
+
+;; The report block for spec at tag: its heading line plus the violations under it, up to the next CT-CHECK line, or
+;; "" when the verifier didn't report that function there at all.
+(def- ct-block ((out str) (tag str) (spec str)) -> str
+  (let ((k (string-find out (cat "[" tag "] " spec " ") 0)))
+    (if (fx< k 0)
+        ""
+      (let* ((st (line-start out k)) (en (string-find out "\nCT-CHECK " (fx+ st 1))))
+        (sub out st (if (fx< en 0) (len out) (fx+ en 1)))))))
+
+;; True when block holds every needle, so a violation has to appear under its own function rather than anywhere.
+(def- needles-p ((block str) (ns (list str))) -> bool
+  (or (null ns) (and (s/contains block (car ns)) (needles-p block (cdr ns)))))
+
+;; True when spec's block at one tag reads as kind ("pass" or "fail") at both levels and holds the expected
+;; violation, which is what stops a refusal for some other reason from passing for the planted leak.
+(def- ct-row-p ((out str) (tag str) (kind str) (spec str) (ns (list str))) -> bool
+  (let ((b (ct-block out tag spec)))
+    (and (s/starts-with b (cat "CT-CHECK " (if (equal kind "pass") "PASS" "FAIL") " [" tag "] " spec
+                               " levelA=" kind " levelB=" kind " "))
+         (needles-p b ns))))
+
+;; True when every spec has such a block at both -O1 and -O2, since a leak that shows at one level isn't a control.
+(def- ct-rows-p ((out str) (pre str) (kind str) (specs (list str)) (ns (list str))) -> bool
+  (or (null specs)
+      (and (ct-row-p out (cat pre "O1") kind (car specs) ns) (ct-row-p out (cat pre "O2") kind (car specs) ns)
+           (ct-rows-p out pre kind (cdr specs) ns))))
+
+;; What a planted plain equal has to be reported for, at Level A and again at Level B.
+(def- eq-needles () -> (list str)
+  (list "violation: [A]" "call to non-CT-summarized function rt_b_str_eq with secret input"
+        "violation: [B]" "call to unaudited runtime helper rt_b_str_eq" "class: unaudited call"))
+
+;; What a planted short-circuit has to be reported for. The Level B instruction differs by architecture, but both
+;; name the secret branch and its class.
+(def- sc-needles () -> (list str)
+  (list "violation: [A]" "secret branch condition" "violation: [B]" "(secret branch)" "class: secret branch"))
+
+;; True when one verifier run really analysed the functions it was asked about and answered as kind asks: the
+;; ordinary exit code (0 shipped, 1 planted, never a crash), the full summary line, no missing function, and the
+;; expected violation inside each function's own block at each level.
+(def- ct-output-p ((r (pair i64 str)) (pre str) (kind str) (specs (list str)) (ns (list str)) (want str)) -> bool
+  (and (fx= (car r) (if (equal kind "pass") 0 1)) (s/contains (cdr r) want)
+       (not (s/contains (cdr r) "function not found")) (ct-rows-p (cdr r) pre kind specs ns)))
+
+;; One shipped module or planted leak on one architecture, reported with its whole verifier output when it drifts.
+(def- ct-case ((ivf str) (comp str) (root str) (arch str) (pre str) (file str) (specs (list str)) (kind str)
+                (ns (list str)) (want str) (label str) (ok bool)) -> bool (!io !exec)
+  (let ((r (ct-run ivf comp root arch file specs)))
+    (chk (ct-output-p r pre kind specs ns want) (cat label " (" arch ") rc=" (str (car r)) ":\n" (cdr r)) ok)))
+
+;; A copy whose helper was renamed exits 1 with a failing summary, just as a leak does, so the suite has to show
+;; that it doesn't accept that run as either leak. This is the row that proves the blocks above are doing the work.
+(def- ct-renamed-case ((ivf str) (comp str) (root str) (arch str) (pre str) (dir str) (spec str) (want str)
+                        (ok bool)) -> bool (!io !exec)
+  (let ((r (ct-run ivf comp root arch (cat dir "/commit-renamed.aln") (list spec))))
+    (chk (and (fx= (car r) 1) (s/contains (cdr r) "function not found: os.boot_commit/match-bits")
+              (not (ct-output-p r pre "fail" (list spec) (eq-needles) want))
+              (not (ct-output-p r pre "fail" (list spec) (sc-needles) want)))
+         (cat "renamed match-bits was accepted as a planted leak (" arch ") rc=" (str (car r)) ":\n" (cdr r)) ok)))
+
+;; Shipped helpers, all four planted leaks and the renamed helper on one architecture.
+(def- test-ct-arch ((ivf str) (comp str) (root str) (dir str) (arch str) (pre str) (ok bool)) -> bool (!io !exec)
+  (let* ((cm-spec "os.boot_commit/match-bits:0s,1s,2s,3s")
+         (ctl-spec "os.boot_ctl/match-bits:0s,1s,2s,3s")
+         (eq-spec "ct/ct-eq:0s,1s")
+         (tail (cat " (isa=" arch ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)"))
+         (pass (cat "CT-CHECK SUMMARY PASS: 4 of 4 checks passed, 0 failed" tail))
+         (fail (cat "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed, 2 failed" tail))
+         (ok (ct-case ivf comp root arch pre (sh/path-join root "lib/os/boot_mods/boot_commit.aln")
+                      (list cm-spec eq-spec) "pass" nil pass "boot_commit match-bits and ct/ct-eq" ok))
+         (ok (ct-case ivf comp root arch pre (sh/path-join root "lib/os/boot_mods/boot_ctl.aln")
+                      (list ctl-spec eq-spec) "pass" nil pass "boot_ctl match-bits and ct/ct-eq" ok))
+         (ok (ct-case ivf comp root arch pre (cat dir "/commit-eq.aln") (list cm-spec) "fail" (eq-needles) fail
+                      "planted generic equality in boot_commit went unreported as an unaudited rt_b_str_eq call" ok))
+         (ok (ct-case ivf comp root arch pre (cat dir "/commit-sc.aln") (list cm-spec) "fail" (sc-needles) fail
+                      "planted short-circuit in boot_commit went unreported as a secret branch" ok))
+         (ok (ct-case ivf comp root arch pre (cat dir "/ctl-eq.aln") (list ctl-spec) "fail" (eq-needles) fail
+                      "planted generic equality in boot_ctl went unreported as an unaudited rt_b_str_eq call" ok))
+         (ok (ct-case ivf comp root arch pre (cat dir "/ctl-sc.aln") (list ctl-spec) "fail" (sc-needles) fail
+                      "planted short-circuit in boot_ctl went unreported as a secret branch" ok))
+         (ok (ct-renamed-case ivf comp root arch pre dir cm-spec fail ok)))
+    ok))
+
+;; src from i on with every occurrence of from replaced by to, which is how the renamed helper keeps its callers.
+(def- replace-all ((src str) (from str) (to str) (i i64)) -> str
+  (let ((k (string-find src from i)))
+    (if (fx< k 0) (sub src i (len src)) (cat (sub src i k) to (replace-all src from to (fx+ k (len from)))))))
+
+;; Write the planted leaks and the renamed helper, then check both architectures. Each copy changes only match-bits,
+;; which is the helper every paired site goes through, and a body the suite can't find is a named failure.
+(def- test-ct-static ((root str) (ok bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ivf (sh/realpath-existing (sh/path-join root "build/alien-ir-verify")))
+        (comp (sh/realpath-existing (sh/path-join root "build/alien-compiler"))))
+    (if (or (null ivf) (null comp) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)))
+        (chk nil "build/alien-ir-verify or build/alien-compiler missing or unsafe, though the target builds both" ok)
+      (sh/with-temp-dir "boot-ct"
+        (lambda ((dir str)) -> bool
+          (let* ((body "    (let ((x (ct/ct-eq a a1)) (y (ct/ct-eq b b1)))\n      (fx+ (if x 1 0) (if y 2 0))))")
+                 (eq "    (let ((x (ct/ct-eq a a1)) (y (equal b b1)))\n      (fx+ (if x 1 0) (if y 2 0))))")
+                 (sc "    (if (ct/ct-eq a a1) (if (ct/ct-eq b b1) 3 1) 0))")
+                 (cm-src (read-file (sh/path-join root "lib/os/boot_mods/boot_commit.aln")))
+                 (ctl-src (read-file (sh/path-join root "lib/os/boot_mods/boot_ctl.aln")))
+                 (a (swap-one cm-src body eq)) (b (swap-one cm-src body sc))
+                 (c (swap-one ctl-src body eq)) (d (swap-one ctl-src body sc)))
+            (if (or (equal a "") (equal b "") (equal c "") (equal d ""))
+                (chk nil "match-bits body isn't where the planted leaks expect it, so they would plant nothing" ok)
+              (let* ((_a (write-file (cat dir "/commit-eq.aln") a))
+                     (_b (write-file (cat dir "/commit-sc.aln") b))
+                     (_c (write-file (cat dir "/ctl-eq.aln") c))
+                     (_d (write-file (cat dir "/ctl-sc.aln") d))
+                     (_e (write-file (cat dir "/commit-renamed.aln") (replace-all cm-src "match-bits" "match-bits-renamed" 0))))
+                (test-ct-arch ivf comp root dir "aarch64" "a64-"
+                              (test-ct-arch ivf comp root dir "x86-64" "" ok))))))))))
+
 ;; Main entrypoint auditing 11 x86-64 TCB modules + 6 AArch64 cross-arch TCB leaves via build/alien-ir-verify.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
          (x64-mods (list "lib/os/boot_mods/boot_access.aln" "lib/os/boot_mods/boot_sm.aln" "lib/os/boot_mods/boot_m5_sm.aln"
                          "lib/os/boot_mods/boot_blob.aln" "lib/os/boot_mods/boot_kdf.aln" "lib/os/boot_mods/boot_sig.aln"
@@ -38,8 +1177,15 @@
                          "lib/os/wasm_opfs_env.aln" "lib/os/init.aln"))
          (a64-mods (list "lib/os/boot_mods/boot_access.aln" "lib/os/boot_mods/boot_sm.aln" "lib/os/boot_mods/boot_m5_sm.aln"
                          "lib/os/boot_mods/boot_blob.aln" "lib/os/boot_mods/boot_kdf.aln" "lib/os/boot_mods/boot_sig.aln"))
-         (ok1 (verify-list root x64-mods "x86-64" t))
+         (ok0 (test-ct-static root (test-regression-opt root (test-commit-opt root (test-steering-opt root (test-ct-sources root (test-r4-regressions (test-matrix-malformed (test-scan-block-alone (test-cid-scan-watchdog (test-commit-sites (test-ct-behaviour t))))))))))))
+         (ok1 (verify-list root x64-mods "x86-64" ok0))
          (ok2 (verify-list root a64-mods "aarch64" ok1)))
     (if ok2
-        (progn (print "[PASS] run_os_bpk_tcb_mir_test: 11/11 x86-64 TCB modules + 6/6 AArch64 core leaves passed alien-ir-verify (-O1 & -O2 AIR/MIR, mir_fns>0)") 0)
+        (progn (print (cat "[PASS] run_os_bpk_tcb_mir_test: 11/11 x86-64 TCB modules + 6/6 AArch64 core leaves passed "
+                           "alien-ir-verify (-O1 and -O2 AIR/MIR, mir_fns > 0), and boot_commit/boot_ctl comparisons passed "
+                           "behaviour, source and --ct-check cases on x86-64 and AArch64 at -O1 and -O2 "
+                           "(8 live wrong-value sites plus SCAN block-0-alone and block-1-alone and the malformed-slot matrix, 16 shipped rows, 16 planted-leak "
+                           "failure rows in their own blocks, a renamed helper refused on each architecture, and the malformed steering records nil "
+                           "and the C4r/C5 malformed records refusal (status 1) at -O1 and -O2, plus the round-4 exact regressions "
+                           "at -O1 and -O2; -Os and timing not covered)")) 0)
       1)))
