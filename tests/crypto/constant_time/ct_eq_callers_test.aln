@@ -1,0 +1,192 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/constant_time/ct_eq_callers_test.aln -- checks of the modules that compare secret or integrity text with
+;;; ct/ct-eq (lib/ct.aln) and of the hex encoder that makes the observer's kill token:
+;;; - const-time-eq-p and bytes-to-hex of lib/acr_mods/acr_observer_http.aln;
+;;; - bytes-ct-eq of lib/acr_web_mods/acr_ws_wire.aln;
+;;; - pass-equal-p of lib/os/keystore_mods/keystore_fixture.aln, which is private.
+;;; lib/browser/cors.aln keeps its own loop for SRI digests, because importing ct makes the Wasm browser larger. It is not
+;;; checked here.
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/constant_time/ct_eq_callers_test.aln
+;;; 1. Results: a program compares each function with an independent reference (equal, a digit table) for all lengths from
+;;; 0 to 40, every changed bit, pairs of changes that cancel under XOR and unequal lengths, and checks the JSON escapes
+;;; of control bytes, which share the hex digits. It runs at -O1, -O2 and -O2 with a 64 KiB heap on x86-64, and at -O1
+;;; and -O2 on AArch64 under qemu-aarch64 ([SKIP] without it). The private function is cut out of the source text.
+;;; 2. Static: alien-ir-verify --ct-check on the shipped modules, for x86-64 and AArch64 at -O1 and -O2. Then copies of a
+;;; module with one leak each must be reported with exit code 1, so that no check passes because it reads a stub.
+;;; try-parse-lisp decides where a definition ends: a cut must hold exactly one form, and a leak changes only that form.
+;;; Scope: the static check reads compiler dumps at -O1 and -O2. -Os is not covered, lengths are public, and what the
+;;; callers do with a token (the dashboard page and its JSON escaping, HTTP headers) is not checked. A pass is no
+;;; guarantee about timing.
+
+(import sh :as sh)
+(import str :as s)
+
+;; A leak put into a copy of lib/<src>: in definition name, from becomes to; every spec must then fail. The copy is
+;; written to <mod> in a library folder that is searched before lib.
+(struct Leak (src str) (mod str) (name str) (from str) (to str) (specs (list str)))
+
+;; Number of times x occurs in src from i on, added to n.
+(def- hits ((src str) (x str) (i i64) (n i64)) -> i64
+  (let ((k (string-find src x i))) (if (fx< k 0) n (hits src x (fx+ k (len x)) (fx+ n 1)))))
+
+;; src with the one occurrence of from replaced by to; raises when it is missing or repeated.
+(def- swap-once ((src str) (from str) (to str)) -> str
+  (if (not (fx= (hits src from 0 0) 1))
+    (error (cat "ct_eq_callers_test: anchor missing or repeated: " from))
+    (let ((k (string-find src from 0))) (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
+
+;; The shortest text from k that try-parse-lisp reads as exactly one form, trying each ')' from i on.
+(def- one-form ((src str) (k i64) (i i64)) -> str
+  (let ((e (string-find src ")" i)))
+    (if (fx< e 0)
+      (error "ct_eq_callers_test: form without an end")
+      (let* ((cut (sub src k (fx+ e 1))) (r (try-parse-lisp cut)))
+        (if (and (equal (str (at r 0)) "ok") (fx= (length (at r 1)) 1)) cut (one-form src k (fx+ e 1)))))))
+
+;; The one definition of name in src, by def or def-; raises when it is missing or repeated.
+(def- def-of ((src str) (name str)) -> str
+  (let* ((pub (cat "(def " name " ")) (priv (cat "(def- " name " ")) (n (fx+ (hits src pub 0 0) (hits src priv 0 0)))
+         (k (string-find src (if (fx= (hits src pub 0 0) 1) pub priv) 0)))
+    (if (fx= n 1) (one-form src k k) (error (cat "ct_eq_callers_test: definition missing or repeated: " name)))))
+
+;; Module with the private comparison, exported under its own name.
+(def- private-module () -> str !fs-ro
+  (cat "(module private_eq\n  (export pass-equal-p)\n  (import ct :as ct)\n  "
+       (def-of (read-file "lib/os/keystore_mods/keystore_fixture.aln") "pass-equal-p") ")\n"))
+
+;; Program for part 1. It prints PARITY_OK and the number of checks, or raises at the first difference.
+(def- parity-program () -> str
+  (cat "(import acr_observer_http :as o)\n(import acr_ws_wire :as w)\n(import private_eq :as p)\n"
+       "(def- text ((n i64) (seed i64) (i i64) (out !strbuf)) -> str\n"
+       "  (if (fx>= i n) (strbuf-to-str out) (text n seed (fx+ i 1) (strbuf-push-byte! out (fxand (fx+ seed (fx* i 37)) 255)))))\n"
+       "(def- flip ((s str) (i i64) (m i64)) -> str (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) m)) (sub s (fx+ i 1) (len s))))\n"
+       "(def- same ((got bool) (want bool) (what str)) -> i64\n  (if (eq (if got t nil) (if want t nil)) 1 (error (cat \"PARITY_FAIL \" what))))\n"
+       ;; All three comparisons in both orders against equal.
+       "(def- pair-check ((a str) (b str)) -> i64\n  (let ((q (equal a b)) (full (fx> (len a) 0)))\n"
+       "    (fx+ (fx+ (same (o/const-time-eq-p a b) (and full q) \"const-time-eq-p\") (same (o/const-time-eq-p b a) (and full q) \"const-time-eq-p\"))\n"
+       "         (fx+ (fx+ (same (w/bytes-ct-eq a b) q \"bytes-ct-eq\") (same (w/bytes-ct-eq b a) q \"bytes-ct-eq\"))\n"
+       "              (fx+ (same (p/pass-equal-p a b) q \"pass-equal-p\") (same (p/pass-equal-p b a) q \"pass-equal-p\"))))))\n"
+       ;; Bit k mod 8 of byte k div 8 changed, alone and together with the same bit of the next byte and of the next word.
+       "(def- bits ((s str) (k i64) (acc i64)) -> i64\n  (let ((i (fxshr k 3)) (m (fxshl 1 (fxand k 7))) (n (len s)))\n"
+       "    (if (fx>= i n) acc\n      (let ((c (flip s i m)))\n"
+       "        (bits s (fx+ k 1) (fx+ acc (fx+ (pair-check s c)\n"
+       "          (fx+ (if (fx< (fx+ i 1) n) (pair-check s (flip c (fx+ i 1) m)) 0) (if (fx< (fx+ i 4) n) (pair-check s (flip c (fx+ i 4) m)) 0)))))))))\n"
+       ;; Unequal lengths: s against each of its proper prefixes.
+       "(def- prefixes ((s str) (k i64) (acc i64)) -> i64 (if (fx>= k (len s)) acc (prefixes s (fx+ k 1) (fx+ acc (pair-check s (sub s 0 k))))))\n"
+       "(def- hex-of ((s str) (i i64) (out !strbuf)) -> str\n  (if (fx>= i (len s)) (strbuf-to-str out)\n    (let ((d \"0123456789abcdef\") (c (byte s i)))\n"
+       "      (hex-of s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fx/ c 16))) (byte d (fxand c 15)))))))\n"
+       "(def- hex-check ((s str)) -> i64 (same (equal (o/bytes-to-hex s) (hex-of s 0 (strbuf-new (fx* 2 (len s))))) t \"bytes-to-hex\"))\n"
+       "(def- lengths ((n i64) (acc i64)) -> i64\n  (if (fx> n 40) acc\n    (let ((s (text n (fx* n 11) 0 (strbuf-new n))))\n"
+       "      (lengths (fx+ n 1) (fx+ (fx+ acc (hex-check s)) (fx+ (pair-check s (text n (fx* n 11) 0 (strbuf-new n))) (fx+ (bits s 0 0) (prefixes s 0 0))))))))\n"
+       "(def- all-bytes ((b i64) (acc i64)) -> i64 (if (fx> b 255) acc (all-bytes (fx+ b 1) (fx+ acc (hex-check (bytes-byte b))))))\n"
+       "(def- escapes ((b i64) (acc i64)) -> i64\n  (if (fx> b 31) acc\n    (let ((c (bytes-byte b)))\n"
+       "      (escapes (fx+ b 1) (fx+ acc (same (equal (o/json-escape-str c) (case b (8 \"\\\\b\") (9 \"\\\\t\") (10 \"\\\\n\") (12 \"\\\\f\") (13 \"\\\\r\")\n"
+       "        (else (cat \"\\\\u00\" (hex-of c 0 (strbuf-new 2)))))) t \"json-escape-str\"))))))\n"
+       "(def xa-cli-main () -> i64 !io (progn (print (cat \"PARITY_OK \" (str (fx+ (lengths 0 0) (fx+ (all-bytes 0 0) (escapes 0 0)))))) 0))\n"))
+
+;; Program for part 2: imports the shipped modules, whose definitions are then all compiled.
+(def- static-program () -> str
+  (cat "(import acr_observer_http :as o)\n(import acr_ws_wire :as w)\n(import os.keystore_fixture :as k)\n"
+       "(def main () -> i64 !io\n  (let ((x \"0123456789abcdef\"))\n    (print (o/bytes-to-hex x)) (print (o/const-time-eq-p x x)) (print (w/bytes-ct-eq x x))\n"
+       "    (print (k/os-ks-fixture-new 1)) 0))\n"))
+
+;; The three comparisons, with both texts secret.
+(def- eq-specs () -> (list str)
+  (list "acr_observer_http/const-time-eq-p:0s,1s" "acr_ws_wire/bytes-ct-eq:0s,1s"
+        "os.keystore_fixture/pass-equal-p:0s,1s"))
+
+;; The hex encoder, with its bytes secret.
+(def- hex-specs () -> (list str) (list "acr_observer_http/bytes-to-hex:0s"))
+
+;; Two leaks for the comparison name of a module: equal, and a test of the first bytes before ct/ct-eq.
+(def- eq-leaks ((src str) (mod str) (name str) (spec str) (more (list Leak))) -> (list Leak)
+  (cons (make-leak src mod name "(ct/ct-eq a b)" "(equal a b)" (list spec))
+    (cons (make-leak src mod name "(ct/ct-eq a b)" "(if (fx= (byte a 0) (byte b 0)) (ct/ct-eq a b) nil)" (list spec)) more)))
+
+;; Every leak. The last one stops ct/ct-eq itself at the first difference, which all three callers must show.
+(def- leaks () -> (list Leak)
+  (let ((obs "acr_mods/acr_observer_http.aln") (specs (eq-specs)))
+    (->> (list (make-leak obs "acr_observer_http.aln" "hex-pair" "(fx* 39 (fxand (fxshr (fx+ v 1542) 4) 257))"
+                 "(fx- (byte \"0123456789abcdef\" (fxand v 15)) (fx+ 48 (fxand v 15)))" (hex-specs))
+               (make-leak obs "acr_observer_http.aln" "bytes-to-hex-loop" "(hex-pair (byte b i))"
+                 "(if (fx< (byte b i) 160) (hex-pair (byte b i)) (byte (bytes-byte (byte b i)) 0))" (hex-specs))
+               (make-leak obs "acr_observer_http.aln" "bytes-to-hex-loop" "(if (fx>= i n)" "(if (or (fx>= i n) (fx= (byte b i) 0))" (hex-specs))
+               (make-leak "ct.aln" "ct.aln" "ct-eq-loop" "((fx>= i n) (fx= diff 0))" "((or (fx>= i n) (not (fx= diff 0))) (fx= diff 0))" specs))
+      (eq-leaks "os/keystore_mods/keystore_fixture.aln" "os/keystore_fixture.aln" "pass-equal-p" (nth 2 specs))
+      (eq-leaks "acr_web_mods/acr_ws_wire.aln" "acr_ws_wire.aln" "bytes-ct-eq" (nth 1 specs))
+      (eq-leaks obs "acr_observer_http.aln" "const-time-eq-p" (nth 0 specs)))))
+
+;; Write the module of each leak to leak<k>/ in dir.
+(def- write-leaks ((dir str) (xs (list Leak)) (k i64)) -> i64 (!fs !fs-ro)
+  (if (null xs) k
+    (let* ((x (car xs)) (src (read-file (cat "lib/" (leak-src x)))) (form (def-of src (leak-name x))) (out (cat dir "/leak" (str k) "/" (leak-mod x))))
+      (sh/mkdir-p (sh/dirname out))
+      (write-file out (swap-once src form (swap-once form (leak-from x) (leak-to x))))
+      (write-leaks dir (cdr xs) (fx+ k 1)))))
+
+;; What a run must show: its exit code and a text in its output.
+(struct Want (label str) (code i64) (text str))
+
+;; Job for sh/run-parallel, with what it must show as its id.
+(def- job ((w Want) (argv (list str))) -> any (vec w argv nil nil 600))
+
+;; Checker job for the modules in lib-dir, or for the shipped ones alone when it is "lib".
+(def- ct-job ((ivf str) (comp str) (dir str) (lib-dir str) (arch str) (specs (list str)) (w Want)) -> any
+  (job w (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/static.aln") "--lib-dir" lib-dir "--lib-dir" "lib")
+                 (list "--ct-check" (string-join specs ",")))))
+
+;; Checker jobs for the leaks from number k on, on one target.
+(def- leak-jobs ((ivf str) (comp str) (dir str) (arch str) (xs (list Leak)) (k i64) (acc (list any))) -> (list any)
+  (if (null xs) acc
+    (let* ((x (car xs)) (specs (leak-specs x)) (n (str (fx* 2 (length specs)))))
+      (leak-jobs ivf comp dir arch (cdr xs) (fx+ k 1)
+        (cons (ct-job ivf comp dir (cat dir "/leak" (str k)) arch specs
+                (make-want (cat "leak " (str k) " in " (leak-name x) " reported (" arch ")") 1 (cat "CT-CHECK SUMMARY FAIL: 0 of " n " checks passed")))
+              acc)))))
+
+;; Checker jobs of part 2 on one target.
+(def- static-jobs ((ivf str) (comp str) (dir str) (arch str) (acc (list any))) -> (list any)
+  (let ((specs (append (hex-specs) (eq-specs))))
+    (cons (ct-job ivf comp dir "lib" arch specs
+            (make-want (cat "shipped functions (" arch ", -O1 and -O2)") 0 "CT-CHECK SUMMARY PASS: 8 of 8 checks passed"))
+          (leak-jobs ivf comp dir arch (leaks) 0 acc))))
+
+;; Job of part 1: build the program with these flags and run it, under qemu when that is not nil.
+(def- parity-job ((alien str) (dir str) (label str) (flags (list str)) (qemu (? str))) -> any
+  (let ((bin (cat dir "/parity-" (s/replace-all label " " "-"))))
+    (job (make-want (cat "results equal the references (" label ")") 0 "PARITY_OK 114263")
+      (append (list "/bin/sh" "-c" "b=$1; q=$2; shift 2; \"$@\" --bin \"$b\" >&2 && ${q:+\"$q\"} \"$b\"" "sh" bin (if (null qemu) "" qemu) alien)
+              (append flags (list "--strict-types" "--caps" "io" "--lib-dir" dir "--lib-dir" "lib" "--file" (cat dir "/parity.aln")))))))
+
+;; Jobs of part 1.
+(def- parity-jobs ((alien str) (dir str) (qemu (? str)) (acc (list any))) -> (list any) !io
+  (let ((x86 (cons (parity-job alien dir "x86-64 O1" (list "-O1") nil)
+               (cons (parity-job alien dir "x86-64 O2" (list "-O2") nil)
+                 (cons (parity-job alien dir "x86-64 O2 GC64K" (list "-O2" "--gc-size" "65536") nil) acc)))))
+    (if (null qemu)
+      (progn (print "[SKIP] ct_eq_callers_test: AArch64 results: qemu-aarch64 not found") x86)
+      (cons (parity-job alien dir "AArch64 O1" (list "-O1" "--target" "aarch64-linux") qemu)
+        (cons (parity-job alien dir "AArch64 O2" (list "-O2" "--target" "aarch64-linux") qemu) x86)))))
+
+;; Print a verdict for each result and count the failures.
+(def- judge ((rs (list any)) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let* ((r (car rs)) (w (at r 0)) (out (cat (at r 2) (at r 3))) (ok (and (fx= (at r 1) (want-code w)) (s/contains out (want-text w)))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") (want-label w) (if ok "" (cat ": exit " (str (at r 1)) "\n" out))))
+      (judge (cdr rs) (if ok bad (fx+ bad 1))))))
+
+;; Write the programs and modules to a temporary directory and run all jobs.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")) (alien (sh/realpath-existing "build/alien")))
+    (if (or (null ivf) (null comp) (null alien) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)) (not (sh/safe-exe-p alien)))
+      (progn (print "[SKIP] ct_eq_callers_test: build/alien, build/alien-ir-verify or build/alien-compiler not found") 0)
+      (sh/with-temp-dir "ct-eq-callers"
+        (lambda ((dir str)) -> i64
+          (let* ((_p (write-file (cat dir "/private_eq.aln") (private-module)))
+                 (_r (write-file (cat dir "/parity.aln") (parity-program)))
+                 (_s (write-file (cat dir "/static.aln") (static-program)))
+                 (_l (write-leaks dir (leaks) 0))
+                 (jobs (->> (static-jobs ivf comp dir "aarch64" nil) (static-jobs ivf comp dir "x86-64")
+                            (parity-jobs alien dir (sh/find-qemu-aarch64))))
+                 (bad (judge (sh/run-parallel 8 jobs) 0)))
+            (if (fx= bad 0) (progn (print (cat "CT_EQ_CALLERS_PASSED " (str (length jobs)) " checks")) 0) 1)))))))
