@@ -1,0 +1,200 @@
+;;; tests/multi_target/fixtures/win64_acr_ets_pubsub_parity/otp.aln -- pub/sub fanout and gen-server backpressure under stress
+;;; Forty subscribers share three topics while the boss unsubscribes some of them in the middle of the burst, kills three,
+;;; and brings a few back. The broker handles one sender's commands in order, so every subscriber's event list is exact
+;;; and its digest was worked out outside this program. The gen-server half shows the other side of the same question:
+;;; many clients at once must still see one serial history, and calls and casts that pile up behind a held call must all
+;;; land exactly once when it is released.
+
+(import acr_otp :as otp)
+(import acr_supervisor :as sup)
+(import str :as s)
+(import stress_out :only (chk digest-step workers collect leftover await-tag-within await-down ints sum-ints))
+
+;; Reports are lists, and the boss takes one field out of each of them.
+(def- fields ((rs (list any)) (i i64) acc) (if (null rs) (reverse acc) (fields (cdr rs) i (cons (nth i (car rs)) acc))))
+
+;; One list made of a list of lists, in order.
+(def- join-lists ((xss (list any)) acc) (if (null xss) acc (join-lists (cdr xss) (append acc (car xss)))))
+
+;; The report of subscriber i, or a report that cannot match when there is none.
+(def- report-of ((rs (list any)) (i i64))
+  (cond ((null rs) (list i -1 -1)) ((fx= (car (car rs)) i) (car rs)) (t (report-of (cdr rs) i))))
+
+;; Event counts of subscribers 0 to k-1, in id order.
+(def- counts-in-order (rs (i i64) (k i64) acc)
+  (if (fx= i k) (reverse acc) (counts-in-order rs (fx+ i 1) k (cons (nth 1 (report-of rs i)) acc))))
+
+;;; Pub/sub --------------------------------------------------------------------------------------------
+
+;; Digest code of a topic, so an event on the wrong topic cannot pass for one on the right topic.
+(def- topic-code ((topic sym)) -> i64 (cond ((eq topic 'all) 1) ((eq topic 'even) 2) (t 3)))
+
+;; Digest the events as they arrive, and report the count and digest when the control topic says the burst is over.
+;; The control event goes through the broker like the rest, so it cannot overtake an event that is still queued.
+(def- subscriber ((boss pid) (id i64) (h i64) (c i64)) !actors
+  (recv-match
+    ((otp/PsEvent topic x)
+     (if (eq topic 'ctl) (send boss (list 'heard (list id c h)))
+       (subscriber boss id (digest-step h (fx+ (fx* (topic-code topic) 100000) x)) (fx+ c 1))))))
+
+;; Start subscribers k-1 down to 0 and return their pids in id order.
+(def- start-subscribers ((boss pid) (k i64) acc) !actors
+  (if (fx= k 0) acc
+    (let ((i (fx- k 1))) (start-subscribers boss (fx- k 1) (cons (spawn (lambda () (subscriber boss i 0 0)) nil) acc)))))
+
+;; Subscribe everyone to all (twice, which must not double a single delivery), to the control topic, and to the
+;; topics their id picks out.
+(def- subscribe-all (ps pids (i i64)) !actors
+  (if (fx= i 40) t
+    (let ((p (nth i pids)))
+      (otp/pubsub-subscribe ps 'all p)
+      (otp/pubsub-subscribe ps 'all p)
+      (otp/pubsub-subscribe ps 'ctl p)
+      (if (fx= (mod i 2) 0) (otp/pubsub-subscribe ps 'even p) t)
+      (if (fx= (mod i 3) 0) (otp/pubsub-subscribe ps 'tri p) t)
+      (subscribe-all ps pids (fx+ i 1)))))
+
+;; Publish numbers lo to hi-1 on all, the even ones on even and every third on tri, with a topic nobody reads mixed in.
+(def- publish-burst (ps (n i64) (hi i64)) !actors
+  (if (fx= n hi) t
+    (progn (otp/pubsub-publish ps 'all n)
+      (if (fx= (mod n 2) 0) (otp/pubsub-publish ps 'even (fx+ 10000 n)) t)
+      (if (fx= (mod n 3) 0) (otp/pubsub-publish ps 'tri (fx+ 20000 n)) t)
+      (if (fx= (mod n 17) 0) (otp/pubsub-publish ps 'nobody n) t)
+      (publish-burst ps (fx+ n 1) hi))))
+
+;; Unsubscribe or resubscribe the given ids on a topic.
+(def- move-subs (ps pids (topic sym) (ids (list i64)) (join bool)) !actors
+  (if (null ids) t
+    (progn (if join (otp/pubsub-subscribe ps topic (nth (car ids) pids)) (otp/pubsub-unsubscribe ps topic (nth (car ids) pids)))
+      (move-subs ps pids topic (cdr ids) join))))
+
+;; Kill the given subscribers and wait for each death, so the next burst really is published at dead pids.
+(def- kill-subs (pids (ids (list i64)) acc) !actors
+  (if (null ids) (reverse acc)
+    (let ((p (nth (car ids) pids)))
+      (monitor p)
+      (sup/exit-actor p 'kill)
+      (kill-subs pids (cdr ids) (cons (await-down p) acc)))))
+
+;; Three bursts with the membership changed between them, which is what makes each digest worth checking. The middle burst
+;; is split around the kills on purpose. Its first part is already queued at the broker before any death notice can be, so
+;; a broker that keeps serving a subscriber list cached before the unsubscribes delivers it to subscribers who left, and
+;; the deaths cannot cover that up by making the broker rebuild its lists first.
+(def- test-pubsub () (!io !actors !try)
+  (let* ((me (self)) (ps (otp/pubsub-start)) (pids (start-subscribers me 40 nil)))
+    (subscribe-all ps pids 0)
+    (publish-burst ps 0 160)
+    (move-subs ps pids 'all (list 4 5 6 7 8 9 10 11) nil)
+    (move-subs ps pids 'even (list 10 12) nil)
+    (otp/pubsub-unsubscribe ps 'even (nth 3 pids))
+    (otp/pubsub-unsubscribe ps 'nobody (nth 0 pids))
+    (publish-burst ps 160 200)
+    (chk "pubsub killed subscribers" "(error error error)" (kill-subs pids (list 37 38 39) nil))
+    (publish-burst ps 200 320)
+    (move-subs ps pids 'all (list 4 5 6 7) t)
+    (move-subs ps pids 'even (list 10) t)
+    (publish-burst ps 320 480)
+    (otp/pubsub-publish ps 'ctl -1)
+    (let ((rs (collect 'heard 37 nil)))
+      (chk "pubsub every survivor reports" "t" (equal (s/sort-i64s (fields rs 0 nil)) (ints 0 36 nil)))
+      (chk "pubsub event counts by subscriber"
+        "(880 480 720 640 560 320 720 320 400 320 320 160 720 480 720 640 720 480 880 480 720 640 720 480 880 480 720 640 720 480 880 480 720 640 720 480 880)"
+        (counts-in-order rs 0 37 nil))
+      (chk "pubsub deliveries" "22240" (sum-ints (fields rs 1 nil) 0))
+      (chk "pubsub digest sum" "14211521486" (sum-ints (fields rs 2 nil) 0))
+      (chk "pubsub digests of the moved subscribers" "(601863684 188618215 166730434 320637877 345848472)"
+        (list (nth 2 (report-of rs 0)) (nth 2 (report-of rs 4)) (nth 2 (report-of rs 10)) (nth 2 (report-of rs 11)) (nth 2 (report-of rs 12)))))
+    (monitor ps)
+    (chk "pubsub stop, broker exit, then stop again" "(t normal nil)"
+      (list (otp/pubsub-stop ps) (await-down ps) (otp/pubsub-stop ps)))))
+
+;;; Gen-server -----------------------------------------------------------------------------------------
+
+;; Send m to an actor whose static protocol does not list it.
+(def- post ((p pid) m) !actors (send p m))
+
+;; inc and get answer from the state, hold blocks until a bare release so a timeout does not depend on speed, and
+;; anything else crashes the server in the middle of the call.
+(def- counter-call ((n i64) (req sym)) -> (pair i64 i64) !actors
+  (cond ((eq req 'inc) (cons (fx+ n 1) (fx+ n 1)))
+    ((eq req 'get) (cons n n))
+    ((eq req 'hold) (recv-match ('release (cons n -9))))
+    (t (error "deliberate server crash"))))
+
+;; A cast adds its number to the state.
+(def- counter-cast ((n i64) (d i64)) -> i64 (fx+ n d))
+
+;; Every step of this cast depends on the ones before it, so the final state names the order they ran in.
+(def- order-cast ((n i64) (d i64)) -> i64 (mod (fx+ (fx* n 2) d) 1000000007))
+
+;; Make n inc calls and send the boss every answer.
+(def- client ((boss pid) srv (n i64) acc) (!io !actors)
+  (if (fx= n 0) (send boss (list 'called acc))
+    (let ((v (otp/gen-call srv 'inc 60000))) (client boss srv (fx- n 1) (cons (if (null v) -1 v) acc)))))
+
+;; Start k clients of n calls each.
+(def- start-clients ((boss pid) srv (k i64) (n i64)) (!io !actors)
+  (if (fx= k 0) t (progn (spawn (lambda () (client boss srv n nil)) nil) (start-clients boss srv (fx- k 1) n))))
+
+;; A client that says it is about to call, for the held server where the boss wants the queue to be real.
+(def- queued-client ((boss pid) srv (n i64)) (!io !actors)
+  (send boss (list 'ready 1))
+  (client boss srv n nil))
+
+;; Start k queued clients of n calls each.
+(def- start-queued ((boss pid) srv (k i64) (n i64)) (!io !actors)
+  (if (fx= k 0) t (progn (spawn (lambda () (queued-client boss srv n)) nil) (start-queued boss srv (fx- k 1) n))))
+
+;; Send the order casts j to 63, and plain casts that add one each.
+(def- order-casts (srv (j i64)) !actors
+  (if (fx= j 64) t (progn (otp/gen-cast srv (mod (fx+ (fx* j 7) 3) 11)) (order-casts srv (fx+ j 1)))))
+(def- plain-casts (srv (n i64)) !actors (if (fx= n 0) t (progn (otp/gen-cast srv 1) (plain-casts srv (fx- n 1)))))
+
+;; Crash the server in the middle of a call and report the answer. The call runs in its own actor with a 60 second timeout
+;; so the boss can demand the report well inside that, which only crash detection can manage. A call that merely times
+;; out returns the same nil, but far too late to pass.
+(def- crash-caller ((boss pid) srv) (!io !actors) (send boss (list 'crashed (otp/gen-call srv 'crash 60000))))
+
+;; True when a sorted list never repeats a value and stays inside 1 to hi.
+(def- distinct-in ((xs (list i64)) (hi i64) (prev i64)) -> bool
+  (or (null xs) (and (fx> (car xs) prev) (fx<= (car xs) hi) (distinct-in (cdr xs) hi (car xs)))))
+
+;; Serial history under many clients, cast order, a held call with a long queue behind it, and the failure paths.
+(def- test-gen-server () (!io !actors)
+  (let ((me (self)) (srv (otp/gen-start 0 counter-call counter-cast)))
+    (start-clients me srv 16 128)
+    (chk "gen-server 16 clients see 1 to 2048 once each" "t" (equal (s/sort-i64s (join-lists (collect 'called 16 nil) nil)) (ints 1 2048 nil)))
+    (post srv 'noise)
+    (chk "gen-server ignores unknown mail" "2048" (otp/gen-call srv 'get 60000))
+    (monitor srv)
+    (chk "gen-server stop" "t" (otp/gen-stop srv 60000))
+    (chk "gen-server stop reason" "normal" (await-down srv))
+    (chk "gen-server call and stop when gone" "(nil t)" (list (otp/gen-call srv 'get 60000) (otp/gen-stop srv 60000))))
+  (let ((srv (otp/gen-start 1 counter-call order-cast)))
+    (order-casts srv 0)
+    (chk "gen-server 64 casts run in order before a call" "875802314" (otp/gen-call srv 'get 60000))
+    (otp/gen-stop srv 60000))
+  (let ((me (self)) (srv (otp/gen-start 0 counter-call counter-cast)))
+    (chk "gen-server held call times out" "nil" (otp/gen-call srv 'hold 50))
+    (start-queued me srv 12 32)
+    (chk "gen-server queued clients start" "12" (sum-ints (collect 'ready 12 nil) 0))
+    (plain-casts srv 500)
+    (post srv 'release)
+    (let ((answers (s/sort-i64s (join-lists (collect 'called 12 nil) nil))))
+      (chk "gen-server queued calls each land once" "(384 t)" (list (len answers) (distinct-in answers 884 0))))
+    (chk "gen-server queue drains exactly, late reply dropped" "884" (otp/gen-call srv 'get 60000))
+    (monitor srv)
+    (spawn (lambda () (crash-caller me srv)) nil)
+    (chk "gen-server crash during a call answers within five seconds" "nil" (await-tag-within 'crashed 5000))
+    (chk "gen-server crash reason" "error" (await-down srv))
+    (chk "gen-server dead call" "nil" (otp/gen-call srv 'get 60000))))
+
+;; Pub/sub and gen-server on this schedule. The suite runs the same binary on one worker and on four.
+(def xa-cli-main () -> i64 (!io !actors !exec !try)
+  (print (cat "otp workers " (workers)))
+  (test-pubsub)
+  (test-gen-server)
+  (chk "otp leaves no mail" "none" (leftover))
+  (print "complete")
+  0)

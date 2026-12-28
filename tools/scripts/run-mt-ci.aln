@@ -112,6 +112,7 @@
         "win64_media_audio_image_parity_test.aln"
         "win64_web_net_parity_test.aln"
         "win64_acr_otp_parity_test.aln"
+        "win64_acr_ets_pubsub_parity_test.aln"
         "win64_acr_sockopts_parity_test.aln"
         "win64_acr_timers_supervision_parity_test.aln"
         "macos_host_test.aln"
