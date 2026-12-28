@@ -1,0 +1,56 @@
+;;; Shared command, scratch-directory and leaf-build helpers for the layout leaf suite.
+(module layout_cases.support
+  (import sh :as sh)
+  (import str :as s)
+  (import leaf_obj_audit :as oa)
+  (export source need-run need-written subdir opt-dir compile-leaf c-flags build-output leaves)
+
+  ;; Production source shared by all test legs.
+  (def source () -> str "ext/touch/core/am_layout_leaf_s.aln")
+
+  ;; Preserve tool diagnostics and reject every failure, including build failures in mutant arms.
+  (def need-run ((argv (list str)) (want i64)) -> str (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (if (= (at r 0) want)
+        (at r 1)
+        (error (cat (s/join-nonempty argv " ") ": wanted exit " (str want) ", got " (str (at r 0)) "\n"
+                    (at r 1) (at r 2))))))
+
+  ;; Demand fresh non-empty outputs: an exit 0 that wrote nothing must never pass.
+  (def need-written ((paths (list str))) -> bool !fs-ro
+    (if (oa/outputs-written paths) t (error (cat "missing or empty output: " (s/join-nonempty paths " ")))))
+
+  ;; Create and return a private output subdirectory, so one leg can never read another leg's outputs.
+  (def subdir ((dir str) (name str)) -> str !fs
+    (let ((d (cat dir "/" name)))
+      (if (not (sh/mkdir-p d)) (error (cat "cannot create " d)))
+      d))
+
+  ;; The per-optimization-level output directory.
+  (def opt-dir ((dir str) (opt str)) -> str !fs
+    (subdir dir (if (equal opt "-O2") "o2" "os")))
+
+  ;; Compile and verify the production leaf used by all C ABI checks.
+  (def compile-leaf ((src str) (target str) (opt str) (obj str) (hdr str)) -> str (!io !exec !fs-ro)
+    (oa/need-absent (list obj hdr))
+    (let ((out (need-run (list "build/alien" "--alien-s" "--target" target opt "--hidden" "--verify-ir"
+                               "--file" src "--out-obj" obj "--emit-header" hdr) 0)))
+      (need-written (list obj hdr))
+      out))
+
+  ;; Strict C11 flags at optimization level `opt`.
+  (def c-flags ((cc str) (opt str)) -> (list str)
+    (list cc "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" opt))
+
+  ;; Apply the same freshness checks to compile-only C objects, links and shared libraries.
+  (def build-output ((argv (list str)) (path str)) -> bool (!io !exec !fs-ro)
+    (oa/need-absent (list path))
+    (need-run (append argv (list "-o" path)) 0)
+    (need-written (list path)))
+
+  ;; Keep one required symbol inventory for object, header and shared-link audits.
+  (def leaves () -> (list str)
+    (list "am_layout_s_flex_positions" "am_layout_s_place_lines" "am_layout_s_size" "am_layout_s_scroll"
+          "am_layout_s_flex_resolve" "am_layout_s_flex" "am_layout_s_widths" "am_layout_s_lines" "am_layout_s_place"
+          "am_layout_s_window"
+          "am_layout_s_build" "am_layout_s_add" "am_layout_s_seek" "am_layout_s_anchor" "am_layout_s_rows")))

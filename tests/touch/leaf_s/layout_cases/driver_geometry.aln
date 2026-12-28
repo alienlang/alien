@@ -1,0 +1,227 @@
+;;; Independent scalar geometry, child passes over random siblings, record bounds and placement limits.
+(module layout_cases.driver_geometry
+  (export drv-geometry drv-siblings drv-records drv-limits drv-boundaries drv-geometry-corpus)
+
+  ;; Independent scalar C11 geometry.
+  (def drv-geometry () -> str
+    (cat
+      "#define QMAX 536870911\n"
+      "typedef struct { int32_t w,h,minw,maxw,minh,maxh,top,right,bottom,left; uint32_t rest[5]; } Style;\n"
+      "static int size_same(const Style *s, int height, int64_t content) {\n"
+      "  int64_t v = height ? s->h : s->w, mn = height ? s->minh : s->minw, mx = height ? s->maxh : s->maxw;\n"
+      "  if (v < 0) v = height ? content + s->top + s->bottom : content + s->left + s->right;\n"
+      "  if (mx < mn) mx = mn;\n"
+      "  int64_t clamped = ref_clamp(v, mn, mx);\n"
+      "  int64_t got = am_layout_s_size((const uint32_t *)(const void *)s, height, content, -1, 0);\n"
+      "  if (v < 0 || v > QMAX) return got == -2;\n"
+      "  return got >= 0 && (got >> 32) == v && (uint32_t)got == (uint32_t)clamped;\n}\n"
+      "static int scroll_same(int64_t top, int64_t bot, int64_t extent, int64_t scale) {\n"
+      "  int64_t pads = top + bot, content = extent + bot > pads ? extent + bot : pads;\n"
+      "  if (content < 0 || content > QMAX || content * scale > INT64_C(4194304) * 256) content = -2;\n"
+      "  return am_layout_s_scroll(top, bot, extent, scale) == content;\n}\n"
+      ;; Eight siblings in the engine's record shapes, with the flex scratch and trailing room in one slab.
+      "typedef struct { const uint8_t *vn; int32_t dim[8]; uint16_t line; } Aux;\n"
+      "static struct {\n"
+      "  int64_t tmp[32]; uint32_t node[8][36]; Aux aux[8]; struct { uint64_t head[8]; Style s; } vn[8];\n"
+      "  uint8_t end[144];\n"
+      "} slab;\n"
+      "#define AT8(p) ((int64_t)((uintptr_t)(p) - (uintptr_t)&slab))\n"
+      "#define SLAB (uint8_t *)&slab, sizeof slab, (int64_t)(uintptr_t)&slab\n"
+      "static uint32_t mixed;\n"
+      "static void mix(uint64_t v) { mixed = (mixed ^ (uint32_t)v ^ (uint32_t)(v >> 32)) * 16777619U; }\n"))
+
+  ;; Every child pass over random siblings, and the list window. One digest for all targets: the whole-tree cases tie it
+  ;; to the replaced C on the host. Exit 208, or 209 for a short window block.
+  (def drv-siblings () -> str
+    (cat
+      "static int siblings(void) {\n  stage = 208;\n"
+      "  int64_t sizes[8], pos[8], work = INT64_MAX, q = AT8(slab.node), a = AT8(slab.aux);\n"
+      "  uint32_t idx[8], in[14]; uint8_t fl[8]; uint64_t out[7];\n"
+      "  for (int k = 0; k < 6000; ++k) {\n"
+      "    for (int i = 0; i < 8; ++i) {\n"
+      "      int32_t *st = (int32_t *)(void *)&slab.vn[i].s;\n"
+      "      slab.aux[i].vn = (const uint8_t *)&slab.vn[i];\n"
+      "      slab.aux[i].line = 0;\n"
+      "      for (int j = 0; j < 8; ++j) slab.aux[i].dim[j] = (int32_t)(draw() % 300);\n"
+      "      for (int j = 0; j < 14; ++j) st[j] = (int32_t)(draw() % 200);\n"
+      "      for (int j = 0; j < 2; ++j) if (draw() & 3) st[j] = -1;\n"
+      "      for (int j = 3; j < 6; j += 2) st[j] = (draw() & 3) ? QMAX : st[j] + st[j - 1];\n"
+      "      if (draw() & 1) st[13] = -1;\n"
+      "      const uint32_t r = (uint32_t)(draw() >> 8);\n"
+      "      st[14] = (int32_t)((r & 3) | (r & 4 ? 255 : r >> 3 & 3) << 16);\n"
+      "      for (int j = 0; j < 36; ++j) slab.node[i][j] = 0;\n"
+      "      slab.node[i][13] = (uint32_t)(draw() % 300);\n"
+      "    }\n"
+      "    const uint32_t *s = (const uint32_t *)(const void *)&slab.vn[7].s;\n"
+      "    int64_t n = k % 8, w = (int64_t)(draw() % 900), h = (int64_t)(draw() % 900), lines = 0;\n"
+      "    int kind = (int)(\"\\1\\2\\10\\0\"[draw() & 3]), wrap = (int)(draw() % 3);\n"
+      "    if (kind == 1 || kind == 2) {\n"
+      "      mix((uint64_t)am_layout_s_flex(SLAB, q, a, n, slab.tmp, sizes, pos, idx, fl, &work, kind == 1 ? h : w,\n"
+      "                                     s[10], (int64_t)(draw() % 6), (kind == 1) + 2 * wrap));\n"
+      "      if (n != 0 && wrap != 0) {\n"
+      "        lines = slab.aux[n - 1].line + 1;\n"
+      "        am_layout_s_lines((uint8_t *)&slab, sizeof slab, q, a, n, slab.tmp, lines, kind == 1,\n"
+      "                          kind == 1 ? w : h, s[10], (int64_t)(draw() % 6 * 4) + wrap);\n"
+      "      }\n"
+      "    } else mix((uint64_t)am_layout_s_widths(SLAB, q, a, n, w, (int64_t)(draw() % 4)));\n"
+      "    if (k % 97 == 0) slab.vn[7].s.left = QMAX - 90;\n"
+      "    mix((uint64_t)am_layout_s_place(SLAB, q, a, n, slab.tmp, kind, s, w, h, lines, draw() & 1 ? w : -1));\n"
+      "    for (int i = 0; i < 8 * 36; ++i) mix(slab.node[i / 36][i % 36]);\n"
+      "    for (int j = 0; j < 14; ++j) {\n"
+      "      const uint64_t r = draw();\n"
+      "      in[j] = (uint32_t)(r % 100000) & (r >> 40 & 3 ? UINT32_MAX : 3U);\n"
+      "    }\n"
+      "    in[0] %= 3000; in[1] = 16 + in[1] % 9000; in[3] = 16 + in[3] % 113;\n"
+      "    in[4] = in[4] * 40503 & 0x3f003f; in[5] -= 50000;\n"
+      ;; Offsets need 64 bits in the longest list. The fastest scroll up is INT32_MIN.
+      "    in[2] -= k % 9 == 0 ? 90000 : 0; in[7] %= 300; in[9] %= 300; in[13] %= 300;\n"
+      "    if (k % 5 == 0) { in[0] = 1U << 24; in[1] = 65536; in[5] = 1U << 31; }\n"
+      "    mix((uint64_t)am_layout_s_window((const uint8_t *)in, 56, (uint8_t *)out, 56));\n"
+      "    for (int j = 0; j < 7; ++j) mix(out[j]);\n"
+      "  }\n"
+      "  AT(208, mixed == 3614122415U && work < INT64_MAX);\n"
+      "  AT(209, am_layout_s_window((const uint8_t *)in, 55, (uint8_t *)out, 56) == -1 &&\n"
+      "          am_layout_s_window((const uint8_t *)in, 56, (uint8_t *)out, 55) == -1);\n"
+      "  return 0;\n}\n"))
+
+  ;; Records at both sides of the slab's end or start, forged views and line numbers, and scratch canaries. A kernel that
+  ;; refuses a record must not have charged work. (Exits 210 to 213 and 223 to 227.)
+  (def drv-records () -> str
+    (cat
+      "#define FLEX(q, a, n, mode) am_layout_s_flex(SLAB, q, a, n, slab.tmp, sizes, pos, idx, fl, &work, 9, 0, 0, mode)\n"
+      "#define KERNELS(q, a) (FLEX(q, a, 1, 0) + am_layout_s_widths(SLAB, q, a, 1, 9, 0) + \\\n"
+      "                       am_layout_s_place(SLAB, q, a, 1, slab.tmp, 0, s, 9, 9, 0, -1))\n"
+      "#define LINES(q, a, n, lines, column) \\\n"
+      "  am_layout_s_lines(b, sizeof slab, q, a, n, slab.tmp, lines, column, 9, 0, 1)\n"
+      "static int records(void) {\n"
+      "  int64_t sizes[8], pos[8], work = 100, q = AT8(slab.node), a = AT8(slab.aux), size = (int64_t)sizeof slab;\n"
+      "  uint32_t idx[8]; uint8_t fl[8], *b = (uint8_t *)&slab;\n"
+      "  const uint32_t *s = (const uint32_t *)(const void *)&slab.vn[7].s;\n"
+      "  const int64_t aux_end = size - (int64_t)sizeof(Aux), node_end = size - 144;\n"
+      "  for (int i = 0; i < 8; ++i) slab.aux[i] = (Aux){(const uint8_t *)&slab.vn[i], {7,7,7,7}, 0};\n"
+      "  AT(210, KERNELS(q, a) == 1 && work < 100);\n"
+      "  work = 100;\n"
+      "  AT(210, KERNELS(node_end + 1, a) == -3 && KERNELS(-4, a) == -3 && FLEX(-4, a, 1, 1) == -1);\n"
+      "  AT(210, FLEX(node_end + 1, a, 1, 1) == -1 && FLEX(node_end - 143, a, 2, 0) == -1 && work == 100);\n"
+      "  AT(210, am_layout_s_flex(SLAB, q, a, 1, pos, sizes, pos, idx, fl, &work, 9, 0, 0, 0) == -1);\n"
+      ;; Only three words of this flex item lie in the slab.
+      "  int64_t *part = (int64_t *)(void *)(b + size - 24);\n"
+      "  AT(210, am_layout_s_flex(SLAB, q, a, 1, part, sizes, pos, idx, fl, &work, 9, 0, 0, 0) == -1);\n"
+      ;; The last whole records of the slab are good, and one byte further is not.
+      "  Aux *last = (Aux *)(void *)(b + aux_end), save = slab.aux[0];\n"
+      "  *last = save;\n"
+      "  AT(211, KERNELS(q, aux_end) == 1 && LINES(q, aux_end, 1, 1, 0) == 0 && LINES(q, aux_end, 1, 1, 1) == 0);\n"
+      "  AT(211, KERNELS(q, aux_end + 1) == -3 && KERNELS(q, -1) == -3);\n"
+      "  AT(211, KERNELS(node_end, a) == 1 && FLEX(node_end, a, 1, 1) == 0 && LINES(node_end, a, 1, 1, 1) == 0);\n"
+      ;; vn: before the slab, too close to its end, and 4 GiB further on 64-bit targets.
+      "  slab.aux[0].vn = (const uint8_t *)((uintptr_t)b - 64);\n"
+      "  AT(212, KERNELS(q, a) == -3);\n"
+      "  slab.aux[0].vn = b + size - 143;\n"
+      "  AT(212, KERNELS(q, a) == -3);\n"
+      "  if (sizeof(void *) == 8) {\n"
+      "    slab.aux[0].vn = (const uint8_t *)((uintptr_t)&slab.vn[0] + ((uintptr_t)1 << (sizeof(void *) * 4)));\n"
+      "    AT(212, KERNELS(q, a) == -3);\n"
+      "  }\n"
+      "  slab.aux[0] = save;\n"
+      ;; At offset 0 the scratch stands in for records. Its line number is valid, so only the length is wrong.
+      "  slab.tmp[4] = slab.tmp[5] = 0;\n"
+      "  AT(213, am_layout_s_flex(b, 143, 0, 0, 0, 1, slab.tmp, sizes, pos, idx, fl, &work, 9, 0, 0, 0) == -1 &&\n"
+      "          am_layout_s_widths(b, 143, 0, 0, 0, 1, 9, 0) == -1 &&\n"
+      "          am_layout_s_lines(b, 143, 0, 0, 1, slab.tmp, 1, 0, 9, 0, 1) == -1 &&\n"
+      "          am_layout_s_place(b, 143, 0, 0, 0, 1, slab.tmp, 0, s, 9, 9, 0, -1) == -1);\n"
+      "  AT(223, LINES(node_end + 1, a, 1, 1, 1) == -1 && LINES(-4, a, 1, 1, 1) == -1);\n"
+      "  AT(223, LINES(q, aux_end + 1, 1, 1, 0) == -1 && LINES(q, -1, 1, 1, 0) == -1);\n"
+      ;; Three lines of eight children use nine words. A line number past them must not touch the tenth.
+      "  AT(224, LINES(q, a, 2, 3, 0) == -1 && LINES(q, a, 2, 0, 0) == -1 && LINES(q, a, 2, 2, 0) == 0);\n"
+      "  for (int bad = 3; bad < 12; ++bad) {\n"
+      "    for (int i = 0; i < 32; ++i) slab.tmp[i] = i < 9 ? 1 : -372;\n"
+      "    slab.aux[1].line = (uint16_t)bad;\n"
+      "    AT(225, am_layout_s_place(SLAB, q, a, 2, slab.tmp, 2, s, 9, 9, 3, -1) == -1);\n"
+      "    AT(226, LINES(q, a, 8, 3, 0) == -1 && LINES(q, a, 8, 3, 1) == -1);\n"
+      "    for (int i = 9; i < 32; ++i) AT(226, slab.tmp[i] == -372);\n"
+      "  }\n"
+      "  slab.aux[1].line = 2;\n"
+      "  AT(226, LINES(q, a, 8, 3, 0) == 0 && slab.tmp[8] != -372 && slab.tmp[9] == -372);\n"
+      ;; The resolver's own refusal is not a work error.
+      "  AT(227, am_layout_s_flex(SLAB, q, a, 1, slab.tmp, NULL, pos, idx, fl, &work, 9, 0, 0, 0) == -1);\n"
+      "  return 0;\n}\n"))
+
+  ;; Placement and window limits, one unit apart. (Exits 214 to 222, 228 and 229.)
+  (def drv-limits () -> str
+    (cat
+      "static int limits(void) {\n"
+      "  int64_t sizes[8], pos[8], work = INT64_MAX, q = AT8(slab.node), a = AT8(slab.aux);\n"
+      "  uint32_t idx[8], in[14]; uint8_t fl[8]; uint64_t out[7];\n"
+      "  const uint32_t *s = (const uint32_t *)(const void *)&slab.vn[7].s;\n"
+      ;; A saturated offset, both coordinate bounds, scroll and rows. A refused child keeps its old x and y.
+      "  Style *p = &slab.vn[7].s, *c = &slab.vn[0].s;\n"
+      "  *p = (Style){0,0,0,QMAX,0,QMAX,0,0,0,0,{0}};\n"
+      "  slab.vn[1].s = *c = (Style){QMAX,QMAX,0,QMAX,0,QMAX,0,0,0,0,{0,0,0,UINT32_MAX,0x20000}};\n"
+      "  for (int i = 0; i < 2; ++i) {\n"
+      "    slab.aux[i] = (Aux){(const uint8_t *)&slab.vn[i], {QMAX,QMAX,QMAX,QMAX}, 0};\n"
+      "    slab.node[i][13] = QMAX;\n"
+      "  }\n"
+      "  #define PLACE(n, kind, w, h) am_layout_s_place(SLAB, q, a, n, slab.tmp, kind, s, w, h, 0, -1)\n"
+      "  #define MARK(i) (slab.node[i][11] = 4711, slab.node[i][12] = 4712)\n"
+      "  #define KEPT(i) (slab.node[i][11] == 4711 && slab.node[i][12] == 4712)\n"
+      "  AT(214, am_layout_s_flex(SLAB, q, a, 2, slab.tmp, sizes, pos, idx, fl, &work, 0, 0, 0, 0) == 0 &&\n"
+      "          PLACE(2, 2, 0, QMAX) == 2 && slab.node[1][11] == QMAX);\n"
+      "  AT(215, am_layout_s_flex(SLAB, q, a, 2, slab.tmp, sizes, pos, idx, fl, &work, 0, 1, 0, 0) == 0 &&\n"
+      "          PLACE(2, 2, 0, QMAX) == 1);\n"
+      "  AT(216, PLACE(1, 0, -1, -1) == 1);\n"
+      "  AT(216, (int32_t)slab.node[0][11] == -QMAX - 1 && (int32_t)slab.node[0][12] == -QMAX - 1);\n"
+      "  MARK(0);\n"
+      "  AT(228, PLACE(1, 0, -2, -1) == 0 && KEPT(0) && PLACE(1, 0, -1, -2) == 0 && KEPT(0));\n"
+      ;; A mirrored child is clipped to the coordinate range on both sides.
+      "  AT(229, am_layout_s_place(SLAB, q, a, 1, slab.tmp, 0, s, -1, -1, 0, QMAX) == 1 && slab.node[0][11] == QMAX);\n"
+      "  AT(229, am_layout_s_place(SLAB, q, a, 1, slab.tmp, 0, s, -1, -1, 0, 5) == 1 && slab.node[0][11] == 5U + 1U);\n"
+      "  p->left = p->top = QMAX;\n"
+      "  AT(217, PLACE(1, 0, QMAX, QMAX) == 1 && slab.node[0][11] == QMAX && slab.node[0][12] == QMAX);\n"
+      "  MARK(0);\n"
+      "  AT(218, PLACE(1, 0, QMAX + 1, QMAX) == 0 && KEPT(0) && PLACE(1, 0, QMAX, QMAX + 1) == 0 && KEPT(0));\n"
+      "  p->left = p->top = 0;\n"
+      "  AT(219, PLACE(2, 8, QMAX, 0) == 2);\n"
+      "  p->rest[0] = 1;\n"
+      "  AT(220, PLACE(2, 8, QMAX, 0) == 0 && PLACE(1, 8, QMAX, 0) == 1);\n"
+      "  work = 0;\n"
+      "  AT(221, am_layout_s_flex(SLAB, q, a, 1, slab.tmp, sizes, pos, idx, fl, &work, 9, 0, 0, 0) == -5);\n"
+      "  static const uint32_t rows[4][5] = {{9999,16,4065,16,0},{9999,16,4081,16,1},{9999,65536,4063233,128,0},\n"
+      "                                      {9999,65536,4128769,128,1}};\n"
+      "  for (int i = 0; i < 4; ++i) {\n"
+      "    for (int j = 0; j < 14; ++j) in[j] = j < 4 ? rows[i][j] : 0;\n"
+      "    int64_t rc = am_layout_s_window((const uint8_t *)in, 56, (uint8_t *)out, 56);\n"
+      "    AT(222, rc == (rows[i][4] ? -11 : 0));\n"
+      "  }\n"
+      "  return 0;\n}\n"))
+
+  ;; One-unit witnesses for both sides of each bound, and distinct field values for ABI drift.
+  (def drv-boundaries () -> str
+    (cat
+      "static int boundaries(void) {\n"
+      "  Style s = {-1,-1,6,40,9,60,2,3,5,7,{0}};\n"
+      "  AT(100, size_same(&s, 0, 8));\n"
+      "  AT(101, size_same(&s, 1, 8));\n"
+      "  AT(102, size_same(&s, 0, QMAX - 10));\n"
+      "  AT(103, size_same(&s, 0, QMAX - 9));\n"
+      "  AT(104, size_same(&s, 1, -8));\n"
+      "  s.w = 0; s.h = 11; s.maxw = 2;\n"
+      "  AT(110, size_same(&s, 0, 13));\n"
+      "  AT(127, scroll_same(7, 5, 0, 16));\n"
+      "  AT(128, scroll_same(7, 5, 12, 16));\n"
+      "  AT(129, scroll_same(1, 1, QMAX-1, 1));\n"
+      "  AT(130, scroll_same(1, 1, QMAX, 1));\n"
+      "  AT(131, scroll_same(0, 1, 67108863, 16));\n"
+      "  AT(132, scroll_same(0, 1, 67108864, 16));\n"
+      "  AT(133, scroll_same(0, -1, 0, 16));\n"
+      "  return 0;\n}\n"))
+
+  ;; Preserve the existing RNG stream for every earlier resolver mutant by running geometry last.
+  (def drv-geometry-corpus () -> str
+    (cat
+      "static int geometry_corpus(void) {\n"
+      "  for (int k = 0; k < 4000; ++k) {\n"
+      "    int32_t a = draw() % 100, b = draw() % 100, c = draw() % 100;\n"
+      "    Style s = {k & 1 ? a : -1, k & 2 ? b : -1, b,c,c,a,1,a,3,b,{0}};\n"
+      "    AT(203, size_same(&s, (k >> 2) & 1, c));\n"
+      "    AT(206, scroll_same(a, b, draw() % 100000000, 1 + c));\n"
+      "  }\n  return 0;\n}\n")))
