@@ -2250,6 +2250,10 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   `secret-slot-aes{128,256}-ecb{,-into}` / `secret-slot-aes128-{ecb-u64,hp-mask5}` are bound in
   `alien-eval`).
 - The TLS 1.3 stack in [`lib/acr_tls_mods/acr_tls.aln`](../lib/acr_tls_mods/acr_tls.aln) uses the AEAD builtins for record protection and [`lib/acr_tls_mods/acr_tls_psk.aln`](../lib/acr_tls_mods/acr_tls_psk.aln) for RFC 8446 session tickets.
+- `acr-tls-abort!` cancels a live TLS connection without protocol I/O, and `acr-tls-duplex-abort!` cancels both halves of an `acr-tls-handoff-duplex` pair the same way: both only close the underlying generation-tagged TCP handle, so every read or write waiting on the socket wakes with nil and its owner wipes its own SecretSlots (a duplex read waiting inside its own callback stays there until the callback returns and can still return buffered data). Neither claims a TX/RX lane nor wipes from the cancelling actor.
+  - Abort itself never wipes keys. An owner that is not blocked must call `acr-tls-scrub` to be sure they are gone (on both halves of a duplex pair); other calls may wipe them earlier, but do not rely on it. Plaintext already buffered in the connection can still be returned before the abort is observed.
+  - `nil` returned to a cancelled caller is indistinguishable from a timeout or I/O error; any earlier copy of the `TLSConnection` value (including pre-handoff copies) still closes the live connection.
+  - `t` means this call closed the handle; `nil` means scrubbed, invalid or already closed, and a fresh socket is never touched.
 
 ---
 

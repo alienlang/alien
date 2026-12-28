@@ -39,6 +39,7 @@
     acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-write acr-tls-write-deadline
     acr-tls-write-and-close-notify acr-tls-close acr-tls-close-notify
     acr-tls-scrub acr-tls-close-scrub acr-tls-session-secrets acr-tls-dir-slots
+    acr-tls-abort! acr-tls-duplex-abort!
     TLSServerCfg acr-tls-server-cfg-opts acr-tls-accept-fd-opts
     acr-tls-key-update acr-tls-update-owed acr-tls-cipher acr-tls-alpn acr-tls-peer-cert
     acr-tls-resumed acr-tls-take-ticket
@@ -1781,6 +1782,16 @@
   (def acr-tls-close-scrub ((conn TLSConnection)) -> TLSConnection !io
     (let ((_c (acr-tls-close conn)))
       (acr-tls-scrub conn)))
+  ;; Cancel without protocol I/O: close only the generation-tagged handle. Every read or write waiting on the
+  ;; socket wakes with nil (indistinguishable from a timeout or I/O error). Abort itself never wipes keys: an
+  ;; unblocked owner must call acr-tls-scrub to be sure they are gone (both duplex halves); other calls may wipe
+  ;; earlier, do not rely on it. Buffered plaintext may return first; earlier copies still close; t means closed (nil: scrubbed/invalid/closed).
+  (def acr-tls-abort! ((conn TLSConnection)) -> bool !io
+    (and (fx>= (tlsconnection-fd conn) 0) (acr-tcp-close (tlsconnection-fd conn))))
+
+  ;; Cancel both duplex halves by closing their shared handle; either half alone cancels the same way.
+  (def acr-tls-duplex-abort! ((halves (? (pair TLSConnection TLSConnection)))) -> bool !io
+    (and (not (null halves)) (or (acr-tls-abort! (car halves)) (acr-tls-abort! (cdr halves)))))
 
   ;; Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256), 4866 (TLS_AES_256_GCM_SHA384) or
   ;; 4867 (TLS_CHACHA20_POLY1305_SHA256).
