@@ -1,0 +1,48 @@
+;;; tests/game/web_kernels_mods/codecs_frame_pacer.aln -- Frame pacer windows, ticks, samples and statistics.
+
+(module web_kernels_mods.codecs_frame_pacer
+  (import game.web_codec :as cd)
+  (import game.web_mem :as m)
+  (import web_kernels_mods.frame :only (chk-eq slots-rev nan))
+  (export test-frame-pacer)
+
+  ;; The six statistics.
+  (def- fp-stats ((p int)) -> (list any) !ffi
+    (cd/cd-fp-stats p)
+    (reverse (slots-rev p 1952 0 6 nil)))
+
+  ;; Record samples i to n of a scrambled 1-100 ms cycle.
+  (def- fp-feed ((p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (cd/cd-fp-record p (f64 (fx+ 1 (fxmod (fx* i 7) 100)))) (fp-feed p (fx+ i 1) n))))
+
+  ;; Record the samples i to n ms.
+  (def- fp-count ((p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx> i n) 0 (progn (cd/cd-fp-record p (f64 i)) (fp-count p (fx+ i 1) n))))
+
+  ;; Clamped window of each requested size.
+  (def- windows ((p int) (xs (list i64))) -> (list any) !ffi
+    (if (null xs) nil (progn (cd/cd-fp-init p (car xs)) (let ((v (m/ru p 0))) (cons v (windows p (cdr xs)))))))
+
+  ;; Result of a tick at each time.
+  (def- ticks ((p int) (xs (list f64))) -> (list any) !ffi
+    (if (null xs) nil (let ((v (cd/cd-fp-tick p (car xs)))) (cons v (ticks p (cdr xs))))))
+
+  ;; Sample count after recording each frame time.
+  (def- records ((p int) (xs (list f64))) -> (list any) !ffi
+    (if (null xs) nil (progn (cd/cd-fp-record p (car xs)) (let ((v (m/ru p 4))) (cons v (records p (cdr xs)))))))
+
+  ;; Frame pacer window, ticks and statistics.
+  (def test-frame-pacer ((p int)) -> i64 (!ffi !try)
+    (chk-eq "window" (windows p (list 0 16 17 240 241 -5)) (list 16 16 17 240 240 16))
+    (cd/cd-fp-init p 16)
+    (chk-eq "no samples" (fp-stats p) (list 60.0 16.7 16.7 16.7 0.0 0.0))
+    (chk-eq "ticks" (ticks p (list 100.0 116.5 110.0 116.5 (nan) 116.51 1000.0)) (list 0.0 16.5 0.0 0.0 0.0 0.1 250.0))
+    (chk-eq "bad samples" (records p (list 0.0 -1.0 (nan) 22.0 22.5)) (list 3 3 3 4 5))
+    (chk-eq "stats" (fp-stats p) (list 45.0 22.0 22.5 22.5 2.0 5.0))
+    (cd/cd-fp-init p 16)
+    (fp-count p 1 17)
+    (chk-eq "the oldest sample leaves the window" (fp-stats p) (list 111.0 9.0 16.0 16.0 0.0 16.0))
+    (cd/cd-fp-init p 100)
+    (fp-feed p 0 250)
+    (chk-eq "percentiles over a full window" (fp-stats p) (list 20.0 50.0 95.0 99.0 193.0 100.0)))
+)

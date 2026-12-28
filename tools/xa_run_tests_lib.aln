@@ -1582,7 +1582,20 @@
       "tests/media/jpeg_enc/cases_color_mods/reference_rgb.aln"
       "tests/media/jpeg_enc/cases_color_mods/reference_strip.aln"
       "tests/media/tile_suite/container_mods/parity.aln"
-      "tests/media/tile_suite/container_mods/prealloc.aln"))
+      "tests/media/tile_suite/container_mods/prealloc.aln"
+      "tests/game/web_kernels_mods/codecs_frame_pacer.aln"
+      "tests/game/web_kernels_mods/codecs_packets.aln"
+      "tests/game/web_kernels_mods/codecs_share_links.aln"
+      "tests/game/web_kernels_mods/codecs_text.aln"
+      "tests/media/golden_mods/manifest_bytes.aln"
+      "tests/media/golden_mods/manifest_fields.aln"
+      "tests/media/png_rows_mods/support_checks.aln"
+      "tests/media/png_rows_mods/support_compare.aln"
+      "tests/media/png_rows_mods/support_limits.aln"
+      "tests/media/png_rows_mods/support_png.aln"
+      "tests/media/tile_suite/budget_mods/scan_ctx.aln"
+      "tests/media/tile_suite/budget_mods/step_clamp.aln"
+      "tests/media/tile_suite/budget_mods/step_huff.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

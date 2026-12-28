@@ -1,0 +1,26 @@
+;;; tests/media/golden_mods/manifest_bytes.aln -- Lowercase hex digests, big-endian words and IDAT payloads.
+
+(module golden_mods.manifest_bytes
+  (export hex-of be32 idat-bytes)
+
+  ;; Lowercase hex of the bytes s[i..], prepended by acc (digests are 32 bytes, so plain concatenation is fine).
+  (def- hex-loop ((s str) (i i64) (acc str)) -> str
+    (if (fx>= i (len s))
+      acc
+      (hex-loop s (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte s i) 4) (fx+ (fxshr (byte s i) 4) 1))
+                                 (sub "0123456789abcdef" (fxand (byte s i) 15) (fx+ (fxand (byte s i) 15) 1))))))
+
+  ;; Lowercase hex of the bytes of s.
+  (def hex-of ((s str)) -> str
+    (hex-loop s 0 ""))
+
+  ;; Big-endian u32 at i.
+  (def be32 ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 24) (fxor (fxshl (byte s (fx+ i 1)) 16) (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+
+  ;; Concatenated IDAT payloads from chunk offset pos.
+  (def idat-bytes ((s str) (pos i64) (acc str)) -> str
+    (if (fx> (fx+ pos 12) (len s))
+      acc
+      (let ((n (be32 s pos)))
+        (idat-bytes s (fx+ pos (fx+ 12 n)) (if (string-eq-at s (fx+ pos 4) "IDAT") (cat acc (sub s (fx+ pos 8) (fx+ pos (fx+ 8 n)))) acc))))))

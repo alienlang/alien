@@ -1,0 +1,65 @@
+;;; tests/game/web_kernels_mods/codecs_share_links.aln -- Base64url text and ?replay= logs compared with goldens.
+
+(module web_kernels_mods.codecs_share_links
+  (import game.web_codec :as cd)
+  (import game.web_mem :as m)
+  (import web_kernels_mods.frame :only (chk-eq))
+  (import web_kernels_mods.codecs_text :only (bytes-at put-str))
+  (export test-share-links)
+
+  ;; Base64url text of s.
+  (def- enc ((p int) (s str)) -> str !ffi
+    (bytes-at p 65536 (cd/cd-b64-encode p (put-str p s))))
+
+  ;; Decoded text, or nil when it is refused.
+  (def- dec ((p int) (s str)) -> any !ffi
+    (let ((n (cd/cd-b64-decode p (put-str p s))))
+      (if (fx< n 0) nil (bytes-at p 65536 n))))
+
+  ;; Encoded text of each string.
+  (def- enc-all ((p int) (xs (list str))) -> (list any) !ffi
+    (if (null xs) nil (let ((v (enc p (car xs)))) (cons v (enc-all p (cdr xs))))))
+
+  ;; Decoded text of each string.
+  (def- dec-all ((p int) (xs (list str))) -> (list any) !ffi
+    (if (null xs) nil (let ((v (dec p (car xs)))) (cons v (dec-all p (cdr xs))))))
+
+  ;; Row count of each ?replay= text.
+  (def- rows-all ((p int) (xs (list str))) -> (list any) !ffi
+    (if (null xs) nil (let ((v (cd/cd-replay-decode p (put-str p (car xs))))) (cons v (rows-all p (cdr xs))))))
+
+  ;; One-byte string.
+  (def- byte-str ((b i64)) -> str
+    (let* (((s !strbuf) (strbuf-new 1)) ((s1 !strbuf) (strbuf-push-byte! s b)))
+      (strbuf-to-str s1)))
+
+  ;; Byte values i to 255.
+  (def- bytes-from ((i i64) (acc str)) -> str
+    (if (fx= i 256) acc (bytes-from (fx+ i 1) (cat acc (byte-str i)))))
+
+  ;; Base64url and ?replay= logs.
+  (def test-share-links ((p int)) -> i64 (!ffi !try)
+    (chk-eq "RFC 4648 vectors" (enc-all p (list "" "f" "fo" "foo" "foob" "fooba" "foobar"))
+            (list "" "Zg" "Zm8" "Zm9v" "Zm9vYg" "Zm9vYmE" "Zm9vYmFy"))
+    (chk-eq "all bytes" (dec p (enc p (bytes-from 0 ""))) (bytes-from 0 ""))
+    (chk-eq "alphabets" (list (enc p (cat (byte-str 251) (byte-str 255))) (equal (dec p "-_8") (dec p "+/8")) (len (dec p "-_8"))) (list "-_8" t 2))
+    (chk-eq "accepted as atob does" (dec-all p (list "Zg==" "Zg=" "Zm8=" "Zm9v" "Zm 9\tv \n" "Zh"))
+            (list "f" "f" "fo" "foo" "foo" "f"))
+    (chk-eq "refused as atob does" (dec-all p (list "Z" "Zg===" "Zg=A" "Z=g=" "Zm9vA" "Zm%v" "Zm8==" "Z m9v" "Zm9v===" "Zm9vA   "))
+            (list nil nil nil nil nil nil nil nil nil nil))
+    (cd/cd-replay-row p 0 0 65552 144.0 258.5 16670.0)
+    (cd/cd-replay-row p 1 1 2 -40000.0 -2.5 1.0e9)
+    (let ((text (bytes-at p 65536 (cd/cd-replay-encode p 1337 2))))
+      (chk-eq "replay text" text "OQUAAAIAAAAAABAAkAADAYMGAQACAACA_v___w")
+      (chk-eq "replay rows" (list (cd/cd-replay-decode p (put-str p text)) (m/ru p 0) (m/ru p 8) (m/ru p 12) (m/ru p 16) (m/ru p 20) (m/ru p 24)
+                                  (m/ru p 28) (m/ru p 32) (m/ru p 36) (m/ru p 40) (m/ru p 44))
+              (list 2 1337 0 16 144 259 16670 1 2 4294934528 4294967294 50000))
+      (chk-eq "replay lengths" (rows-all p (list "" "AAAAAAAAAA" "AAAAAAAAAAA" "AAAAAAEAAAA" (cat text "AA") (sub text 0 36)))
+              (list -1 -1 0 -1 -1 -1)))
+    (chk-eq "seed 0 means 2049" (list (cd/cd-replay-decode p (put-str p "AAAAAAAAAAA")) (m/ru p 0)) (list 0 2049))
+    (chk-eq "300 rows at most" (list (cd/cd-replay-decode p (cd-text p 300)) (m/ru p 24) (cd/cd-replay-decode p (cd-text p 301))) (list 300 1000 -1)))
+
+  ;; Stage the text of a log with n zero rows and return its length.
+  (def- cd-text ((p int) (n i64)) -> i64 !ffi
+    (m/zero-words p 0 4096)
+    (put-str p (bytes-at p 65536 (cd/cd-replay-encode p 1 n)))))

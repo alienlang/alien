@@ -1,0 +1,57 @@
+;;; tests/media/tile_suite/budget_mods/step_huff.aln -- Invalid Huffman code errors under budget-clamped scan ends.
+
+(module tile_suite.budget_mods.step_huff
+  (export test-jpeg-budget-step-huff)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_scan :as jscan)
+  (import jpeg_enc :as jenc)
+  (import tile.helpers :only (check fill-lcg-u8! unwrap-ok))
+  (import tile_suite.budget_mods.scan_ctx :only (mk-scan-ctx))
+
+  ;; Return "OK" or the error message from decoding baseline MCU row 0 with work budget `rw`.
+  (def- row0-outcome ((ctx jscan/ScanCtx) (sos i64) (rw i64)) -> str
+    (let* ((rs (jscan/make-mcurowstate sos 0 0 0 rw (i64-vec-make 4 0) 0 0 nil))
+           (r (jscan/decode-base-mcu-row! ctx 0 rs t (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))))
+      (if (res/ok-p r) "OK" (res/err-err r))))
+
+  ;; Overwrite 3 bytes at `p` in `jb` with 0xFE 0xFE 0xFE to inject an invalid Huffman bit pattern.
+  (def- corrupt-fe3 ((jb str) (p i64)) -> str
+    (cat (sub jb 0 p) (bytes-byte 254) (bytes-byte 254) (bytes-byte 254) (sub jb (fx+ p 3) (len jb))))
+
+  ;; Find the first non-marker offset in `[i, n)` where a 3-byte 0xFE overwrite yields an invalid Huffman error.
+  (def- find-huff-corrupt ((jb str) (hdr jpg/JpegHeader) (sos i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((or (fx= (byte jb (fx- i 1)) 255) (fx= (byte jb i) 255) (fx= (byte jb (fx+ i 1)) 255) (fx= (byte jb (fx+ i 2)) 255))
+       (find-huff-corrupt jb hdr sos (fx+ i 1) n))
+      ((equal (row0-outcome (mk-scan-ctx (corrupt-fe3 jb i) hdr) sos 1000000) "jpeg: invalid Huffman code in scan") i)
+      (t (find-huff-corrupt jb hdr sos (fx+ i 1) n))))
+
+  ;; Find the smallest budget in `[rw, hi]` where row-0 decoding returns a non-budget outcome.
+  (def- first-non-budget-rw ((ctx jscan/ScanCtx) (sos i64) (rw i64) (hi i64)) -> i64
+    (cond
+      ((fx> rw hi) -1)
+      ((equal (row0-outcome ctx sos rw) "jpeg: work budget exceeded") (first-non-budget-rw ctx sos (fx+ rw 1) hi))
+      (t rw)))
+
+  ;; Pin budget-clamped invalid Huffman code preservation (err=2) and exact clamped err=5 pass-through.
+  (def test-jpeg-budget-step-huff () -> i64 (!io)
+    (let* ((pix (fill-lcg-u8! (u8-vec-make (fx* 32 (fx* 32 3)) 0) 0 (fx* 32 (fx* 32 3)) 777))
+           (im (unwrap-ok (img/image-make 32 32 3 8 pix) "32x32 image"))
+           (jb (unwrap-ok (jenc/jpeg-encode-fast im 85) "32x32 baseline jpeg"))
+           (hdr (car (unwrap-ok (jpg/jpeg-parse-header jb 4096 4096 67108864 1000000) "parse 32x32 hdr")))
+           (sos (jpg/jpegheader-sos-pos hdr))
+           (p (find-huff-corrupt jb hdr sos (fx+ sos 1) (fx- (len jb) 8)))
+           (jc (if (fx< p 0) jb (corrupt-fe3 jb p)))
+           (ctx (mk-scan-ctx jc hdr))
+           (unclamped (fx+ 400 (fx- (len jc) sos)))
+           (rw (first-non-budget-rw ctx sos 400 unclamped)))
+      (check (fx> p 0) "found a row-0 FE FE FE overwrite giving an invalid Huffman code")
+      (check (and (fx> rw 0) (fx< rw unclamped)) "invalid Huffman code is detected under a budget-clamped scan end")
+      (check (fx= rw 431) "first non-budget row-0 outcome appears at exact clamped budget 431")
+      (check (equal (row0-outcome ctx sos rw) "jpeg: invalid Huffman code in scan")
+             "budget-clamped invalid Huffman code is preserved")
+      0)
+    0))
