@@ -191,8 +191,7 @@
 ;; Create the private staging directory `p`; nil on success. A umask or set-group-ID parent can change the mode mkdir gives.
 (def- xac-batch-mkstage ((p str)) -> any (!fs !exec !try)
   (if (or (xac-batch-private-dir-p p)
-          (let ((_ (sys-exec (list "chmod" "--" "00700" p) ""))) (xac-batch-private-dir-p p))
-          (let ((_ (sys-exec (list "chmod" "--" "0700" p) ""))) (xac-batch-private-dir-p p)))
+          (let ((_ (sys-exec (list "chmod" "--" "u=rwx,go=,a-st" p) ""))) (xac-batch-private-dir-p p)))
     nil
     (cat "failed to make the staging directory private: " p)))
 

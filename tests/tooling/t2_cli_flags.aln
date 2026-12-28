@@ -1863,41 +1863,93 @@
     (chk (and (not (fx= (at r9 0) 0)) (s/contains (combined-out r9) "(values ...) is only allowed as a return type"))
          "--no-typecheck still rejects (values ...) on bind/lambda binders" f8)))
 
-;; Run group 26: a private XAO cache under a setgid parent is mode 2700 (setgid inherited); alien-link and
-;; `alien --auto-xao` must accept it (setgid grants nothing while group bits are 0) and reuse it on the next build.
-(def run-xao-setgid-group (alien alien-link comp tdir env-base fail) (!io !fs !exec)
-  (let* ((d (sh/path-join tdir "xao_sgid"))
-         (_mk (sh/mkdir-p d))
-         (_c1 (sh/chmod "700" d))
-         (_c2 (sh/exec-cmd (list "chmod" "g+s" "--" d) ""))
-         (mode (s/rstrip-nl (at (sh/exec-cmd (list "stat" "-c" "%a" "--" d) "") 1))))
-    (if (not (equal mode "2700"))
-      (progn
-        (print (cat "[SKIP] setgid XAO cache directory: chmod g+s did not stick (mode " mode ")"))
-        fail)
-      (let* ((src (sh/path-join d "sg.aln"))
-             (man (sh/path-join d "sg.manifest"))
-             (cache (sh/path-join d "cache"))
-             (out1 (sh/path-join d "sg1.elf"))
-             (out2 (sh/path-join d "sg2.elf"))
-             (_ws (write-file src "(def xa-cli-main () 7)\n"))
-             (_wm (write-file man (cat src "\n")))
-             (r1 (sh/exec-env env-base
-                   (list alien-link "--manifest" man "--out-elf" out1 "--compiler" comp "--cache-dir" cache) ""))
-             (r2 (sh/exec-env env-base
-                   (list alien-link "--manifest" man "--out-elf" out2 "--compiler" comp "--cache-dir" cache) ""))
-             (o2 (combined-out r2))
-             (cmode (s/rstrip-nl (at (sh/exec-cmd (list "stat" "-c" "%a" "--" cache) "") 1)))
-             (run2 (sh/exec-cmd (list out2) ""))
-             (f1 (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (equal cmode "2700")
-                           (s/contains o2 " hits") (not (s/contains o2 "cache 0/")) (fx= (at run2 0) 7))
-                      "alien-link accepts and reuses a private setgid (2700) XAO cache directory"
-                      fail))
-             (r3 (sh/exec-in-dir d env-base
-                   (list alien "--compiler" comp "--xao-linker" alien-link "--auto-xao" "--file" src "--run" "xa-cli-main") "")))
-        (chk (and (fx= (at r3 0) 7) (not (s/contains (combined-out r3) "XAO cache must be")))
-             "alien --auto-xao builds in a setgid directory"
-             f1)))))
+;; Return all twelve permission bits, including setgid, or -1 when the fixture is missing.
+(def- xao-test-mode ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path)))
+    (if (null st) -1 (fxand (nth 2 st) 4095))))
+
+;; Run sh/mktemp-dir in a child so the setgid TMPDIR is confined to this fixture.
+(def- check-sh-setgid-temp (alien-run dir fail) (!io !fs !fs-ro !exec)
+  (let* ((fixture (sh/path-join dir "mktemp.aln"))
+         (_w (write-file fixture
+              (cat "(import sh)\n"
+                   "(def xa-cli-main () -> i64 (!io !exec)\n"
+                   "  (let ((d (sh/mktemp-dir \"sh-mode\")))\n"
+                   "    (if (stringp d) (progn (print d) 0) 1)))\n")))
+         (run (sh/exec-env (list (cons "TMPDIR" dir) (cons "ALIEN_SCRIPT_NO_CACHE" "1"))
+                (list alien-run "--lib-dir" "lib" fixture) ""))
+         (child (s/rstrip-nl (at run 1))))
+    (chk (and (fx= (at run 0) 0) (equal (sh/dirname child) dir) (fx= (xao-test-mode child) 448))
+         "sh/mktemp-dir creates a mode-0700 directory under a setgid TMPDIR" fail)))
+
+;; Start two first links with separate outputs against one fresh cache directory.
+(def- xao-setgid-first-links (linker compiler manifest dir env) (!fs-ro !exec)
+  (let* ((cache (sh/path-join dir "racing"))
+         (script (cat "link() { \"$1\" --manifest \"$2\" --compiler \"$3\" --cache-dir \"$4\" "
+                      "--out-elf \"$5\" --workers 1; }; "
+                      "link \"$1\" \"$2\" \"$3\" \"$4\" \"$5/a.elf\" & a=$!; "
+                      "link \"$1\" \"$2\" \"$3\" \"$4\" \"$5/b.elf\" & b=$!; "
+                      "rc=0; wait \"$a\" || rc=1; wait \"$b\" || rc=1; exit \"$rc\""))
+         (r (sh/exec-env env (list "/bin/sh" "-c" script "_" linker manifest compiler cache dir) ""))
+         (a (sh/exec-cmd (list (sh/path-join dir "a.elf")) ""))
+         (b (sh/exec-cmd (list (sh/path-join dir "b.elf")) "")))
+    (and (fx= (at r 0) 0) (fx= (at a 0) 7) (fx= (at b 0) 7) (fx= (xao-test-mode cache) 448))))
+
+;; Mode-0700 caches work under setgid parents, including caches that inherited 2700 before the upgrade.
+(def- check-xao-setgid-links (alien alien-link comp d env-base fail) (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join d "sg.aln"))
+         (man (sh/path-join d "sg.manifest"))
+         (cache (sh/path-join d "cache"))
+         (legacy (sh/path-join d "legacy"))
+         (unsafe (sh/path-join d "shared ' cache"))
+         (auto-cache (sh/path-join d ".alien_xao_cache"))
+         (out (sh/path-join d "sg.elf"))
+         (link (list alien-link "--manifest" man "--out-elf" out "--compiler" comp "--workers" "1" "--cache-dir"))
+         (env (cons (cons "ALIEN_XAO_KEY_FILE" (sh/path-join d "link.key")) env-base))
+         (auto (list alien "--compiler" comp "--xao-linker" alien-link "--workers" "1" "--auto-xao" "--file" src "--run" "xa-cli-main"))
+         (_ws (write-file src "(def xa-cli-main () 7)\n"))
+         (_wm (write-file man (cat src "\n")))
+         (legacy-ready (and (sh/mkdir-p legacy) (sh/chmod "2700" legacy) (fx= (xao-test-mode legacy) 1472)))
+         (cold (sh/exec-env env (append link (list legacy)) ""))
+         (r1 (sh/exec-env env (append link (list cache)) ""))
+         (r2 (sh/exec-env env (append link (list cache)) ""))
+         (cmode (xao-test-mode cache))
+         (run2 (sh/exec-cmd (list out) ""))
+         (warm-ready (and (sh/chmod "g+s" cache) (fx= (xao-test-mode cache) 1472)))
+         (warm (sh/exec-env env (append link (list cache)) ""))
+         (ar (sh/exec-in-dir d env auto ""))
+         (auto-ready (and (sh/chmod "g+s" auto-cache) (fx= (xao-test-mode auto-cache) 1472)))
+         (ar-warm (sh/exec-in-dir d env auto ""))
+         (unsafe-ready (and (sh/mkdir-p unsafe) (sh/chmod "u=rwx,g=rx,o=,g+s" unsafe) (fx= (xao-test-mode unsafe) 1512)))
+         (reject (sh/exec-env env (append link (list unsafe)) ""))
+         (diag (combined-out reject)))
+    (->> fail
+      (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= cmode 448)
+                (s/contains (combined-out r2) "cache 3/3 hits") (fx= (at run2 0) 7))
+           "alien-link creates and reuses an exact mode-0700 cache under a setgid parent")
+      (chk (and legacy-ready (fx= (at cold 0) 0) (fx= (xao-test-mode legacy) 448))
+           "cold alien-link upgrades a pre-existing mode-2700 cache")
+      (chk (and warm-ready (fx= (at warm 0) 0) (s/contains (combined-out warm) "cache 3/3 hits")
+                (fx= (xao-test-mode cache) 448))
+           "warm alien-link upgrades a mode-2700 cache and reuses its objects")
+      (chk (and (fx= (at ar 0) 7) auto-ready (fx= (at ar-warm 0) 7) (fx= (xao-test-mode auto-cache) 448))
+           "alien --auto-xao creates and upgrades a mode-0700 cache under a setgid parent")
+      (chk (and unsafe-ready (fx= (at reject 0) 1) (fx= (xao-test-mode unsafe) 1512)
+                (s/contains diag (cat unsafe " (mode 2750)"))
+                (s/contains diag (cat "chmod -- u=rwx,go=,a-st '" d "/shared '\\'' cache'")))
+           "alien-link refuses a shared cache and prints its mode and a shell-quoted repair command")
+      (chk (xao-setgid-first-links alien-link comp man d env)
+           "concurrent first links share a private cache under a setgid parent"))))
+
+;; Skip the inheritance cases when the fixture filesystem cannot retain a setgid directory.
+(def run-xao-setgid-group (alien alien-link alien-run comp tdir env-base fail) (!io !fs !fs-ro !exec)
+  (let ((d (sh/path-join tdir "xao_sgid")))
+    (if (not (sh/mkdir-p d))
+      (chk nil "create setgid XAO cache fixture" fail)
+      (let ((_mode (sh/chmod "u=rwx,go=,g+s" d)))
+        (if (not (fx= (xao-test-mode d) 1472))
+          (progn (print "[SKIP] setgid XAO cache tests: filesystem does not retain directory setgid") fail)
+          (check-xao-setgid-links alien alien-link comp d env-base (check-sh-setgid-temp alien-run d fail)))))))
 
 ;; Assert that every flag vector in cases makes `alien` exit 1 with a "<mode> does not support" diagnostic.
 (def- chk-drop-cases ((alien str) (base (list str)) (mode str) (cases (list (list str))) (env-base (list any)) (fail i64)) -> i64 (!io !exec)
@@ -4811,7 +4863,7 @@
              (f23 (run-assemble-parity alien tdir env-base f22))
              (f24 (run-strict-macro-group alien tdir env-base f23))
              (f25 (run-strict-sandbox-group alien comp tdir env-base f24))
-             (f26 (run-xao-setgid-group alien alien-link comp tdir env-base f25))
+             (f26 (run-xao-setgid-group alien alien-link alien-run comp tdir env-base f25))
              (f27 (run-daemon-flag-drop-group alien tdir env-base f26))
              (f28 (run-acr-case-group alien tdir env-base f27))
              (f29 (run-cli-main-shadow-group alien tdir env-base f28))

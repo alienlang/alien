@@ -277,7 +277,8 @@
                (list "/bin/sh" "-c"
                      (cat "PATH=/usr/bin:/bin; umask 077; d=$1; "
                           "if [ -n \"$d\" ]; then mkdir -p \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; "
-                          "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d \"$d/xa_self_test.XXXXXXXX\"")
+                          "case $d in /*) ;; *) d=$PWD/$d ;; esac; d=$(mktemp -d \"$d/xa_self_test.XXXXXXXX\") || exit 1; "
+                          "chmod -- u=rwx,go=,a-st \"$d\" || { rmdir -- \"$d\"; exit 1; }; printf '%s\\n' \"$d\"")
                      "sh" parent)
                ""))
          (rc (nth 0 ex))

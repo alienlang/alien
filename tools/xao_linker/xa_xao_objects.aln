@@ -689,6 +689,8 @@
        "_raw=$(LC_ALL=C /usr/bin/stat -f \"$_fmt\" -- \"$@\") || return 1; "
        "printf '%s\\n' \"$_raw\" | /usr/bin/sed 's/ @0*\\([0-7]\\)/ \\1/'; }; "
        "_mkdir() { if xp_bsd; then /bin/mkdir -p -- \"$1\"; else /usr/bin/mkdir -p -- \"$1\"; fi; }; "
+       "_mkdir_private() { if xp_bsd; then /bin/mkdir -p -m u=rwx,go=,a-st -- \"$1\"; "
+       "else /usr/bin/mkdir -p -m u=rwx,go=,a-st -- \"$1\"; fi; }; "
        "_key_cat() { if xp_bsd; then /bin/cat -- \"$1\"; else /usr/bin/cat -- \"$1\"; fi; }; "
        "_mktemp() { if xp_bsd; then /usr/bin/mktemp \"$@\"; elif [ $# -eq 1 ]; then /usr/bin/mktemp -- \"$1\"; else /usr/bin/mktemp -d -- \"$2\"; fi; }; "))
 
@@ -729,7 +731,7 @@
   (cat "set -eu; PATH=/usr/bin:/bin; umask 077; " (xal-bsd-host-script) (xal-bsd-stat-script) (xal-bsd-realpath-script) (xal-sh-me-script)
        "if [ -n \"${ALIEN_XAO_KEY_FILE:-}\" ]; then kf=$ALIEN_XAO_KEY_FILE; kd=${kf%/*}; kd=${kd:-/}; else kd=${XDG_CONFIG_HOME:-${HOME:?HOME not set}/.config}/alien; kf=$kd/xao-cache.key; fi; case $kf in /*) ;; *) exit 1;; esac; while [ \"${kd%/}\" != \"$kd\" ] && [ \"$kd\" != / ]; do kd=${kd%/}; done; [ ! -L \"$kd\" ]; directory=$(_rp_m \"$kd\"); "
        (xal-check-ancestors-script)
-       "if [ -z \"${ALIEN_XAO_KEY_FILE:-}\" ] && [ ! -d \"$directory\" ]; then _mkdir \"$directory\"; fi; kd=$directory; kf=$kd/${kf##*/}; [ -d \"$kd\" ] && [ ! -L \"$kd\" ]; "
+       "if [ -z \"${ALIEN_XAO_KEY_FILE:-}\" ] && [ ! -d \"$directory\" ]; then _mkdir_private \"$directory\"; fi; kd=$directory; kf=$kd/${kf##*/}; [ -d \"$kd\" ] && [ ! -L \"$kd\" ]; "
        "if [ ! -e \"$kf\" ] && [ ! -L \"$kf\" ]; then t=$(_mktemp \"$kd/.key.XXXXXX\"); head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \\n' > \"$t\"; { mv -n -- \"$t\" \"$kf\" || true; }; rm -f -- \"$t\"; fi; [ -f \"$kf\" ] && [ ! -L \"$kf\" ]; "
        "_ks=$(st '%u %a %h' \"$kd\" \"$kf\"); _nl=$(printf '\\n_'); _nl=${_nl%_}; _l1=${_ks%%\"$_nl\"*}; _l2=${_ks#*\"$_nl\"}; set -- $_l1; [ \"$1\" = \"$me\" ]; [ $((0$2 & 022)) -eq 0 ]; set -- $_l2; [ \"$1\" = \"$me\" ]; [ $((0$2 & 077)) -eq 0 ]; [ \"$3\" = 1 ]; k=$(_key_cat \"$kf\"); [ ${#k} -ge 32 ]; printf '%s\\0%s' \"$kf\" \"$k\""))
 
@@ -745,12 +747,12 @@
                            (xal-tail-str (nth 2 res) 300))))))
 
 ;; Verify output ancestor permissions and create a private 0700 staging directory beside the final ELF path.
-(def xal-output-staging ((path str)) (!fs !exec)
+(def xal-output-staging ((path str)) !exec
   (let* ((dir (xal-path-dirname path))
          (check (cat
                   "set -eu; umask 077; " (xal-bsd-host-script) (xal-bsd-stat-script) (xal-bsd-realpath-script)
                   "directory=$(_rp_m \"$1\"); " (xal-sh-me-script) (xal-check-ancestors-script)
-                  "[ -d \"$directory\" ] || _mkdir \"$directory\"; _mktemp -d \"$directory/.alien-xao.XXXXXXXX\""))
+                  "[ -d \"$directory\" ] || _mkdir \"$directory\"; d=$(_mktemp -d \"$directory/.alien-xao.XXXXXXXX\"); /bin/chmod -- u=rwx,go=,a-st \"$d\" || { /bin/rmdir -- \"$d\"; exit 1; }; printf '%s\\n' \"$d\""))
          (res (sys-exec (list "/bin/sh" "-c" check "_" dir) ""))
          (out (cadr res)))
     (if (or (not (fx= (car res) 0)) (fx< (len out) 2))

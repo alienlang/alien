@@ -2809,7 +2809,10 @@
                        (cat base "CACHE_PORTABLE_SH := exit 0\n") nil)))
          (f7 (fx+ f6 (assert-mk-wiring tmp "r14 negative: CACHE_SH mutated with bare '; exit' rejected (SHA-256 mismatch)"
                        (cat bad-csh2 "\n" hdr "verify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n") nil)))
-         (f8 (fx+ f7 (assert-mk-wiring tmp "r14 negative: include evil.mk rejected"
+         (bad-script (s/replace-all base "define SCRIPT_CACHE_SH\n" "define SCRIPT_CACHE_SH\nexit 0; \\\n"))
+         (f7b (fx+ f7 (assert-mk-wiring tmp "live SCRIPT_CACHE_SH body with exit 0 is rejected"
+                        bad-script nil)))
+         (f8 (fx+ f7b (assert-mk-wiring tmp "r14 negative: include evil.mk rejected"
                        (cat base "include evil.mk\n") nil)))
          (bad-os (s/replace-all pre "_st_u() { stat -c %u -- \"$$1\"; }; \\" "_st_u() { stat -c %u -- \"$$1\"; };"))
          (f9 (fx+ f8 (assert-mk-wiring tmp "r15 negative: tab after override (override\\tSCRIPT_CACHE_SH := :) rejected"

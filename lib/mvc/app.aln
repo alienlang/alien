@@ -375,6 +375,7 @@
           ((and (not (null id)) (or (has scripts id) (not (string-eq-at mime 0 "text/javascript"))))
            (res/Err "mvc: duplicate script id or non-JavaScript asset"))
           (t (let ((etag (cat "\"" (crypto/base64url-nopad-encode (crypto/sha256 bytes)) "\"")))
+               ;; Embedded assets serve these bytes, so this root only supplies bundle metadata.
                (match (assets/static-bundle-add-asset b (MEMORY-ASSET-ROOT) p bytes etag nil)
                  ((res/Err e) (res/Err e))
                  ((res/Ok next) (build-bundle (cdr xs) next (if (null id) scripts (put scripts id p)))))))))))

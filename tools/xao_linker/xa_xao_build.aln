@@ -1587,8 +1587,33 @@
              path
              (xal-check-abs-symlink-hit (xal-path-join lcwd p)))))))))
 
+;; Validate ownership and clear inherited setgid from an existing mode-2700 directory.
+;; Work from the checked directory inode so a rename cannot redirect chmod.
+(def- xal-cache-mode-script () -> str
+  (cat "_cache_mode() ( [ -d \"$1\" ] && [ ! -L \"$1\" ] && cd -P -- \"$1\" || exit 1; "
+       "[ \"$1\" -ef . ] && [ ! -L \"$1\" ] || exit 1; _ds=$(st '%u %a' .); set -- $_ds; [ \"$1\" = \"$me\" ]; "
+       "case $2 in 700) ;; 2700) /bin/chmod -- u=rwx,go=,a-st .;; *) exit 1;; esac; ); "))
+
+;; Escape a cache path for the repair command printed in a diagnostic.
+(def- xal-cache-quote-loop ((path str) (start i64) (parts xal-StrList)) -> str
+  (let ((quote-at (bytes-find-byte path start 39)))
+    (if (fx< quote-at 0)
+      (bytes-concat (reverse (cons "'" (cons (sub path start (len path)) parts))))
+      (xal-cache-quote-loop path (fx+ quote-at 1) (cons "'\\''" (cons (sub path start quote-at) parts))))))
+
+;; Report the directory mode and a shell-safe repair command when permissions are wrong.
+(def- xal-cache-dir-error ((message str) (path str)) -> str (!fs-ro !exec !try)
+  (let* ((st (if (xal-has-bad-ctrl-p path) nil (xal-lstat-quiet (xal-strip-trail-slashes path))))
+         (mode (if (and st (nth 3 st)) (fxand (nth 2 st) 4095) -1)))
+    (if (or (fx< mode 0) (fx= mode 448) (xal-path-symlink-hit path))
+      (cat message ": " path)
+      (cat message ": " path " (mode "
+           (str (fxand (fxshr mode 9) 7)) (str (fxand (fxshr mode 6) 7))
+           (str (fxand (fxshr mode 3) 7)) (str (fxand mode 7))
+           "). Fix with: chmod -- u=rwx,go=,a-st " (xal-cache-quote-loop path 0 (list "'"))))))
+
 ;; Verify symlink-free prefixes, ancestor ownership/permissions, and 0700 private cache directory integrity;
-;; when `ro-p` is nil, creates the directory if missing and reaps stale temps/legacy files; when `ro-p` is true
+;; when `ro-p` is nil, creates or normalizes the directory and reaps stale temps/legacy files; when `ro-p` is true
 ;; (`--stdlib-cache-verify-ir`), never creates, unlinks, or mutates anything inside `path`.
 (def- xal-prepare-cache-dir-ex (path (ro-p bool)) (!fs-ro !exec !try)
   ;; Strip trailing slashes and reject any symlinked prefix (incremental stack walk + logical $PWD) before touching disk.
@@ -1609,10 +1634,14 @@
                         "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(_rp_m \"$1\"); chk_pfx "
                         "\"$directory\"; "
                         (xal-sh-me-script) (xal-check-ancestors-script)
-                        (if ro-p "[ -d \"$directory\" ]; " "[ -d \"$directory\" ] || _mkdir \"$directory\"; ")
+                        (if ro-p ""
+                          (cat (xal-cache-mode-script)
+                               "[ -d \"$directory\" ] || _mkdir_private \"$directory\"; "
+                               "chk_pfx \"$directory\"; _cache_mode \"$directory\"; "))
+                        "[ -d \"$directory\" ]; "
                         "chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; "
                         "_ds=$(st '%u %a' \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; "
-                        "{ [ \"$2\" = 700 ] || [ \"$2\" = 2700 ]; }; "
+                        "[ \"$2\" = 700 ]; "
                         "_os=L; if xp_bsd; then _os=B; fi; "
                         "printf '%s%s%s' \"$_os\" \"$me\" \"$directory\""))
                (res (sys-exec (list "/bin/sh" "-c" check "_" cpath) ""))
@@ -2044,7 +2073,7 @@
       (xal-sc-anc-ok-p pfd t ps me avoid (fx+ depth 1)))))
 
 ;; Anchor the store and key through verified descriptors: open the store and the key's directory with
-;; `O_DIRECTORY|O_NOFOLLOW` (store: EUID-owned 0700/2700; key dir: EUID-owned, not group/world-writable, not the store),
+;; `O_DIRECTORY|O_NOFOLLOW` (store: EUID-owned 0700; key dir: EUID-owned, not group/world-writable, not the store),
 ;; validate both ancestor chains with `xal-sc-anc-ok-p` (a key at or under the store is rejected), open the key with
 ;; `fd-openat` relative to its anchored directory (EUID-owned 0600/0400 regular, 32 B..64 KiB) and read it through that
 ;; fd (never by pathname), and fingerprint compiler fd `cfd`. Every later store path is `/proc/self/fd/<dfd>/...`.
@@ -2054,7 +2083,7 @@
          (kd (if (stringp kf) (fd-open (xal-path-dirname kf) 576 0) -1)) (kds (xal-sc-fstat kd))
          (kfd (if (fx>= kd 0) (fd-openat kd (xal-path-basename kf) 448 0) -1)) (ks (xal-sc-fstat kfd))
          (ok (and ds kds ks cs (stringp me) (equal (str (at ds 2)) me) (equal (str (at kds 2)) me) (equal (str (at ks 2)) me)
-                  (xal-sc-mode-is-p ds 16384 448 1472) (fx= (fxand (at kds 3) 18) 0) (not (equal (xal-sc-di kds) (xal-sc-di ds)))
+                  (xal-sc-mode-is-p ds 16384 448 448) (fx= (fxand (at kds 3) 18) 0) (not (equal (xal-sc-di kds) (xal-sc-di ds)))
                   (xal-sc-mode-is-p ks 32768 384 256) (fx>= (at ks 4) 32) (fx<= (at ks 4) 65536) (xal-sc-mode-is-p cs 32768 (fxand (at cs 3) 4095) 0)
                   (xal-sc-anc-ok-p dfd nil ds me "" 0) (xal-sc-anc-ok-p kd nil kds me (xal-sc-di ds) 0)))
          (krd (if ok (xa-try (lambda () (fd-pread kfd (at ks 4) 0))) nil))

@@ -175,7 +175,7 @@
 ;; Create one component at a time; never chmod or mark an existing user directory.
 (def- xac-macro-create-dir ((dir str) (leaf bool)) !exec
   (sys-exec (list "/bin/sh" "-c"
-              "PATH=/usr/bin:/bin:/usr/local/bin; unset -f mkdir chmod printf 2>/dev/null; umask 077; if mkdir -- \"$1\"; then chmod -- 00700 \"$1\" 2>/dev/null || chmod -- 0700 \"$1\" || exit; if [ \"$2\" = yes ]; then printf '%s\\n' 'Alien macro cache' > \"$1/.alien-cache-marker\"; fi; fi"
+              "PATH=/usr/bin:/bin:/usr/local/bin; unset -f mkdir chmod printf 2>/dev/null; umask 077; if mkdir -- \"$1\"; then chmod -- u=rwx,go=,a-st \"$1\" || exit; if [ \"$2\" = yes ]; then printf '%s\\n' 'Alien macro cache' > \"$1/.alien-cache-marker\"; fi; fi"
               "_" dir (if leaf "yes" "no")) ""))
 
 ;; Only create the leaf and, for a managed path, its immediate parent. Recheck after each creation.

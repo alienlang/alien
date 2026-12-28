@@ -70,7 +70,7 @@
          (rem1 (if has-c (cdr rem0) rem0)))
     (cond ((or (null r-cd) (null r-kd) (null r-kf) (null r-od)) (values 'fallback nil nil nil nil nil))
       ((not (and (equal (at r-cd 5) "directory") (equal (at r-cd 0) me)
-                 (or (equal (at r-cd 1) "700") (equal (at r-cd 1) "2700"))))
+                 (equal (at r-cd 1) "700")))
        (values 'bad-cache nil nil nil nil nil))
       ((not (and (equal (at r-kd 5) "directory") (equal (at r-kd 0) me) (fx= (fxand (at r-kd 2) 18) 0)))
        (values 'bad-key nil nil nil nil nil))
@@ -88,10 +88,9 @@
              (cond ((or (null sec) (and rk (fx< (len sec) 32))) (values 'bad-key nil nil nil nil nil))
                ((and (equal (at r-od 0) me) (fx= (fxand (at r-od 2) 18) 0))
                 (values 'ok cdir-r kf-r sec (vec 'priv od-r "") comp-sfp))
-               (t (let ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "--" (cat od-r "/.alien-xao.XXXXXXXX")) "")))
-                  (if (and (fx= (car mk) 0) (fx> (len (cadr mk)) 1))
-                    (values 'ok cdir-r kf-r sec (vec 'stage (xal-trim-trail-lf (cadr mk) (len (cadr mk)))) comp-sfp)
-                    (values 'bad-out nil nil nil nil nil))))))))))))
+               (t (bind (stage err) (xal-output-staging (xal-path-join od-r ".alien-xao"))
+                    (if err (values 'bad-out nil nil nil nil nil)
+                      (values 'ok cdir-r kf-r sec (vec 'stage stage) comp-sfp))))))))))))
 ;; Popcount one lowercase/uppercase ASCII hex nibble for `/proc/self/status` `Cpus_allowed:` masks, or -1 if invalid.
 (def- xal-hex-popcnt ((c i64)) -> i64 (let ((v (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
              ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1))))
@@ -287,7 +286,7 @@
                      "")))
     (xal-names-gone-p cdir (xal-names-not-in ents (xal-nul-name-set (cadr r) 0 (map)) nil))))
 
-;; Zero-shell Linux fast-path preflight using one direct deduplicated `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
+;; Zero-shell Linux fast-path preflight using one direct deduplicated `/usr/bin/stat` call (plus staging if `odir` is shared).
 ;; With `.tmp_*` entries present (when `no-reap` is nil), one direct `fbin` find (not the stat batch) vets the entries.
 ;; When `no-reap` is true (`--stdlib-cache-verify-ir`), entries are vetted via `/usr/bin/stat` with zero reaping/mutation.
 ;; A cache directory that cannot be listed in full is `'bad-cache`.
@@ -337,6 +336,9 @@
       (cond ((null env-buf) (values 'fallback nil nil nil nil nil))
         ((or (eq cdir-lst 'err) (and cdir-lst (fx= (fxand (nth 2 cdir-lst) 61440) 40960)))
          (values 'bad-cache nil nil nil nil nil))
+        ;; Let the cold path validate and clear inherited setgid on a mode-2700 cache.
+        ((and cdir-lst (nth 3 cdir-lst) (fx= (fxand (nth 2 cdir-lst) 4095) 1472))
+         (values 'fallback nil nil nil nil nil))
         (t (bind (raw-kf _exp-kf) (xal-default-key-from-env env-buf)
            (let* ((raw-kd (if (and raw-kf (fx> (len raw-kf) 1) (fx= (at raw-kf 0) 47))
                             (xal-strip-trail-slashes (xal-path-dirname raw-kf))
@@ -400,7 +402,7 @@
                "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; "
                "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; "
                "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; "
-               "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; "
+               "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ \"$_a\" = 700 ] || exit 11; "
                "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; "
                "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && "
                "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; "
@@ -418,7 +420,7 @@
                (if need-tmp (xal-reap-stale-tmps-script) "") (if need-old (xal-reap-old-format-script) "")
                "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then "
                "printf 'P%s' \"$odir\"; "
-               "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi"))
+               "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; /bin/chmod -- u=rwx,go=,a-st \"$_sd\" || { /bin/rmdir -- \"$_sd\"; exit 13; }; printf 'S%s' \"$_sd\"; fi"))
            (over (fx> (xal-list-len ents) 200))
            (eps (if over nil (xal-join-dir-entries cdir-r ents nil)))
            (av (list "_" cdir-clean cdir-r raw-kd kdir-r kf-r od-r (if over "1" "0")))
@@ -441,11 +443,11 @@
 
 ;; Diagnose a --cache-dir that exists but cannot be searched, or that sits below a directory that cannot be searched,
 ;; returning a clear error string (nil when the directory is accessible or does not exist yet).
-(def xal-cache-dir-access-err ((cache-dir str)) (!fs-ro !try) (let* ((c (xal-strip-trail-slashes cache-dir))
+(def xal-cache-dir-access-err ((cache-dir str)) (!fs-ro !exec !try) (let* ((c (xal-strip-trail-slashes cache-dir))
          (st (xal-lstat-or-err c)))
     (cond ((eq st 'err) (cat "Cannot access XAO cache directory (permission denied or not a directory): " cache-dir))
       ((and st (nth 3 st) (eq (xal-lstat-or-err (xal-path-join c ".")) 'err))
-       (cat "Cannot access XAO cache directory (permission denied): " cache-dir))
+       (xal-cache-dir-error "Cannot access XAO cache directory (permission denied)" cache-dir))
       (t nil))))
 
 ;; Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key.
@@ -567,7 +569,7 @@
                         (ialias (values nil (cat "XAO output aliases a build input: " ialias)))
                         (t (bind (pstat pdir kp sec sinfo comp-sfp) (xal-preflight-build-ex cache-dir out-elf comp-r)
                            (cond ((eq pstat 'bad-cache)
-                              (values nil "XAO cache must be a private, user-owned directory containing regular cache files"))
+                              (values nil (xal-cache-dir-error "XAO cache must be a private, user-owned directory containing regular cache files" cache-dir)))
                              ((eq pstat 'bad-entry)
                               (values nil "XAO cache entry is a symlink or not a regular single-link user-owned file (remove that entry)"))
                              ((eq pstat 'bad-key)
@@ -590,7 +592,7 @@
                              (t (let ((bytes (xal-read-input compiler-bin))) (if (null bytes)
                                   (values nil (cat "Cannot read native compiler: " compiler-bin))
                                   (let ((private-dir (xal-prepare-cache-dir cache-dir))) (if (null private-dir)
-                                      (values nil "XAO cache must be a private, user-owned directory containing regular cache files")
+                                      (values nil (xal-cache-dir-error "XAO cache must be a private, user-owned directory containing regular cache files" cache-dir))
                                       (bind (secret key-path serr) (xal-resolve-cache-secret-with-path) (if serr
                                           (values nil serr)
                                           (let* ((raw-sha (sha256 bytes))
@@ -2654,10 +2656,11 @@
            (store-dir
              (cond
                ((eq pstat 'ok) pdir)
+               ((eq pstat 'bad-cache) nil)
                (ver-ir (xal-prepare-cache-dir-ro store-dir0))
                (t (xal-prepare-cache-dir store-dir0))))
            (fail-when (or (eq pstat 'bad-cache) (null store-dir))
-             (xal-sc-fail strict "Stdlib cache store must be a private mode-0700 user-owned non-symlink directory"))
+             (xal-sc-fail strict (xal-cache-dir-error "Stdlib cache store must be a private mode-0700 user-owned non-symlink directory" store-dir0)))
            (fail-when (eq pstat 'bad-key) (xal-sc-fail strict "Cannot establish private mode-0600 HMAC authentication key outside stdlib cache store"))
            (fail-when (eq pstat 'bad-out) "Cannot stage output under untrusted directory")
            (bind (_s kp serr1) (if (stringp kp0) (values nil kp0 nil) (xal-resolve-cache-secret-with-path)))
@@ -2704,29 +2707,29 @@
   (let ((me (xal-read-proc-euid)))
     (if (and (stringp me) (fx> (len me) 0)) (xal-sc-dec me 0 (len me) 0) -1)))
 
-;; Directory `st` owned by `euid`, and (`-priv-`) mode 0700, or 2700 when a setgid parent passes its group on.
+;; Directory `st` owned by `euid`, with exact mode 0700 for private directories.
 (def- xal-sc-own-dir-p (st (euid i64)) -> bool (and (vecp st) (fx= (at st 2) euid) (fx= (fxand (at st 3) 61440) 16384)))
-(def- xal-sc-priv-dir-p (st (euid i64)) -> bool (and (xal-sc-own-dir-p st euid) (xal-sc-mode-is-p st 16384 448 1472)))
+(def- xal-sc-priv-dir-p (st (euid i64)) -> bool (and (xal-sc-own-dir-p st euid) (xal-sc-mode-is-p st 16384 448 448)))
 ;; Set already-opened, inode-verified directory fd `fd` to mode 0700 through `/proc/<pid>/fd/<fd>` with zero name lookup.
-;; There is no `fchmod` builtin, so this forks `/bin/chmod` only when owner bits are missing, and callers re-fstat `fd`.
+;; There is no `fchmod` builtin, so this forks `/bin/chmod` when the mode needs normalization, and callers re-fstat `fd`.
 (def- xal-sc-chmod700-fd ((fd i64)) -> any (!fs-ro !exec !try)
   (let ((pid (xal-readlink-quiet "/proc/self")))
     (if (and (fx>= fd 0) (stringp pid))
-      (xa-try (lambda () (sys-exec (list "/bin/chmod" "0700" (cat "/proc/" pid "/fd/" (str fd))) "")))
+      (xa-try (lambda () (sys-exec (list "/bin/chmod" "--" "u=rwx,go=,a-st" (cat "/proc/" pid "/fd/" (str fd))) "")))
       nil)))
 
 ;; Native mode-0700 private temporary directory creation under absolute `base` via `O_DIRECTORY|O_NOFOLLOW` (`576`),
-;; `fd-mkdirat`, `fd-fstatat`, and `fd-openat`; zero forks unless the umask masks owner bits. Returns a pinned handle
+;; `fd-mkdirat`, `fd-fstatat`, and `fd-openat`; zero forks when the new directory already has mode 0700. Returns a pinned handle
 ;; `#(path bfd nm dfd dev ino euid)` whose retained descriptors and `(dev, ino, uid)` identity pin every cleanup step without
 ;; path reopens or `/bin/rm -rf`. A created directory that fails any check is removed again (while `nm` is still its inode).
-;; Shell-free fallback invoking `/bin/mkdir -m 0700` directly inside already-pinned parent fd `bfd` via `/proc/<pid>/fd`
+;; Shell-free fallback invoking `/bin/mkdir -m u=rwx,go=,a-st` directly inside already-pinned parent fd `bfd` via `/proc/<pid>/fd`
 ;; when the caller's umask masked owner-read (`0400`), with zero `/bin/sh`, zero `PATH` lookup, and zero `$TMPDIR` reopen.
 (def- xal-sc-mktemp-umask-fallback ((bfd i64) (base-clean str) (pfx str) (euid i64)) -> any (!io !fs !exec !try)
   (let* ((pid (xal-readlink-quiet "/proc/self"))
          (nm (cat pfx "." (sub (xal-sc-rand-tag) 0 12)))
          (r (if (stringp pid)
               (xa-try (lambda ()
-                        (sys-exec (list "/bin/mkdir" "-m" "0700" "--" (cat "/proc/" pid "/fd/" (str bfd) "/" nm)) "")))
+                        (sys-exec (list "/bin/mkdir" "-m" "u=rwx,go=,a-st" "--" (cat "/proc/" pid "/fd/" (str bfd) "/" nm)) "")))
               nil))
          (ok (and r (eq (at r 0) 'ok) (fx= (car (at r 1)) 0)))
          (st (if ok (fd-fstatat bfd nm 1) -1))

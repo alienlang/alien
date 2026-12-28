@@ -1259,14 +1259,14 @@
 ;; Create a mode-0700 private temporary directory for linker self-tests, validating absolute TMPDIR and passing `--`.
 (def xal-mktemp-dir ((pfx str)) !exec
   (xal-mktemp-result (sys-exec (list "/bin/sh" "-c"
-                                     "PATH=/usr/bin:/bin; td=${TMPDIR:-/tmp}; case \"$td\" in /*) ;; *) td=/tmp;; esac; d=$(mktemp -d -- \"${td%/}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\""
+                                     "PATH=/usr/bin:/bin; td=${TMPDIR:-/tmp}; case \"$td\" in /*) ;; *) td=/tmp;; esac; d=$(mktemp -d -- \"${td%/}/${1}.XXXXXX\") && chmod -- u=rwx,go=,a-st \"$d\" && printf %s \"$d\""
                                      "_" pfx) "")))
 
 ;; Create a mode-0700 private temporary directory under caller-chosen absolute `base` (passed as argv, never interpolated),
 ;; so a caller that already vetted `base` cannot be redirected by `TMPDIR`.
 (def xal-mktemp-dir-in ((pfx str) (base str)) !exec
   (xal-mktemp-result (sys-exec (list "/bin/sh" "-c"
-                                     "PATH=/usr/bin:/bin; td=$2; case \"$td\" in /*) ;; *) exit 1;; esac; d=$(mktemp -d -- \"${td%/}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\""
+                                     "PATH=/usr/bin:/bin; td=$2; case \"$td\" in /*) ;; *) exit 1;; esac; d=$(mktemp -d -- \"${td%/}/${1}.XXXXXX\") && chmod -- u=rwx,go=,a-st \"$d\" && printf %s \"$d\""
                                      "_" pfx base) "")))
 
 ;; Recursively remove a temporary directory created during builds or self-tests.
@@ -1780,7 +1780,7 @@
              (r-man (sys-exec (list bin "--self-test" "--manifest" "/nonexistent") ""))
              (r-o2 (sys-exec (list bin "--self-test" "-O2") ""))
              (r-tmp (sys-exec (list "/bin/sh" "-c"
-                                    "TMPDIR=rel_bad_tmpdir; export TMPDIR; PATH=/usr/bin:/bin; td=${TMPDIR:-/tmp}; case \"$td\" in /*) ;; *) td=/tmp;; esac; d=$(mktemp -d -- \"${td%/}/xal_st_tmp.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\" && rm -rf -- \"$d\"")
+                                    "TMPDIR=rel_bad_tmpdir; export TMPDIR; PATH=/usr/bin:/bin; td=${TMPDIR:-/tmp}; case \"$td\" in /*) ;; *) td=/tmp;; esac; d=$(mktemp -d -- \"${td%/}/xal_st_tmp.XXXXXX\") && chmod -- u=rwx,go=,a-st \"$d\" && printf %s \"$d\" && rm -rf -- \"$d\"")
                               "")))
         (cond
           ((or (not (null o1)) (null e1)) "cli-hardening self-test: --acr --acr-coop was not rejected")

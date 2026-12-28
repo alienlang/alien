@@ -176,11 +176,11 @@
          (s3-hex (xat-path-join td "xa_s3_hex")))
     (xat-bind-ok (ok1 out1 err1)
       (xat-exec-check (list comp "--gc-stats" "--call" "xa-compile-air-m4b-elf-packed"
-                            "--aln-file-arg" all-path "--out-elf" s3-raw)
+                            "--aln-file-arg" all-path "--out-elf" s3-raw "--" "--compiler-host")
                       "" "Phase2 Stage3 RAW")
       (xat-bind-ok (ok2 out2 err2)
         (xat-exec-check (list comp "--call" "xa-compile-air-m4b-elf"
-                              "--aln-file-arg" all-path "--out-elf-hex" s3-hex)
+                              "--aln-file-arg" all-path "--out-elf-hex" s3-hex "--" "--compiler-host")
                         "" "Phase2 Stage3 HEX")
         (let* ((b-s2 (read-file comp))
                (b-raw (read-file s3-raw))

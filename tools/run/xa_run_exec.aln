@@ -27,7 +27,8 @@
                       "[ -d \"$d\" ] || exit 3; "
                       "ow=$(st '%u' -- \"$d\" 2>/dev/null) || exit 1; "
                       "[ \"$ow\" = \"$me\" ] || exit 4; "
-                      "if [ \"$(st '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; "
+                      "mode=$(st '%a' -- \"$d\" 2>/dev/null) || exit 5; "
+                      "case \"$mode\" in 700) ;; 2700) need_purge=1;; [0-7][0-7][0-7]|[0-7]|[0-7][0-7]) need_purge=1;; *) exit 5;; esac; "
                       "cm_d 0700 \"$d\" 2>/dev/null || exit 5; "
                       "else "
                       "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; "
@@ -118,7 +119,51 @@
         (cons t out)
         (cons nil "failed to determine default temporary cache directory")))))
 
-;; Resolve and validate the binary cache directory from --cache-dir, $ALIEN_SCRIPT_CACHE, <repo>/.build_cache/scripts, or $TMPDIR.
+;; Locate the repository's script cache, honoring a build-cache override.
+(def- xar-repo-cache-dir ((repo-root str) (proc-env any)) -> str !exec
+  (let* ((raw (xar-getenv proc-env "BUILD_CACHE_DIR"))
+         (build-dir (if (or (null raw) (equal raw "")) ".build_cache" raw)))
+    (xar-path-join (if (xar-abs-path-p build-dir) build-dir (xar-path-join repo-root build-dir)) "scripts")))
+
+;; Read the effective uid, using the kernel status already loaded where available.
+(def- xar-cache-uid ((proc-st xar-VecRes)) -> any !exec
+  (let* ((raw (vec-get-or proc-st 1 nil))
+         (uid (or raw (let ((r (sys-exec (list "/usr/bin/id" "-u") "")))
+                        (if (fx= (car r) 0) (xar-trim (cadr r)) "")))))
+    (and (xar-uint-str-p uid) (string-to-number uid))))
+
+;; A warm implicit cache needs two private directories. The prefix walk has already checked ancestry.
+(def- xar-private-repo-cache-dir-p ((path str) (uid i64)) -> bool !fs-ro
+  (let ((st (fd-fstatat -100 path 1)))
+    (and (vecp st) (fx= (at st 2) uid) (fx= (at st 3) 16832))))
+
+;; Create a missing private cache or clear setgid on a user-owned mode-2700 directory.
+(def- xar-init-repo-cache ((cache-root str) (scripts str) (uid i64)) -> bool !exec
+  (let* ((cmd (cat "set -eu; PATH=/usr/bin:/bin; " (xar-sh-portable-fns)
+                   "private_dir() ( "
+                   "[ ! -L \"$1\" ] || exit 1; "
+                   "if [ ! -e \"$1\" ]; then (umask 077; mkdir -p -m u=rwx,go=,a-st -- \"$1\"); fi; "
+                   "[ ! -L \"$1\" ] && cd -P -- \"$1\" && [ \"$1\" -ef . ] && [ ! \"$1\" -ef / ] || exit 1; "
+                   "case $(st '%u:%a' -- .) in \"$2:700\") ;; \"$2:2700\") chmod -- u=rwx,go=,a-st .;; *) exit 1;; esac; "
+                   "[ ! -L \"$1\" ] && [ \"$1\" -ef . ] && [ \"$(st '%u:%a' -- .)\" = \"$2:700\" ]; ); "
+                   "private_dir \"$1\" \"$3\" && private_dir \"$2\" \"$3\""))
+         (res (sys-exec (xar-safe-sh-argv cmd (list "_" cache-root scripts (str uid))) "")))
+    (fx= (car res) 0)))
+
+;; Explicit script caches keep their own validation and error reporting.
+(def xar-repo-cache-rejected-p ((explicit any) (repo-root any) (proc-env any) (proc-st xar-VecRes) (disabled bool)) -> bool (!fs-ro !exec !try)
+  (let ((env-c (xar-getenv proc-env "ALIEN_SCRIPT_CACHE")))
+    (and (null explicit) (or (null env-c) (equal env-c "")) (not (null repo-root))
+         (or disabled
+             (let* ((scripts (xar-repo-cache-dir repo-root proc-env)) (cache-root (xar-dirname scripts))
+                    (uid (xar-cache-uid proc-st)))
+               (or (null uid) (xar-repo-cache-unsafe-p scripts uid)
+                   (equal (xar-realpath cache-root) "/")
+                   (not (or (and (xar-private-repo-cache-dir-p cache-root uid)
+                                 (xar-private-repo-cache-dir-p scripts uid))
+                            (xar-init-repo-cache cache-root scripts uid)))))))))
+
+;; Resolve and validate the binary cache directory from --cache-dir, $ALIEN_SCRIPT_CACHE, the build cache, or $TMPDIR.
 (def xar-resolve-cache-dir ((explicit any) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any)) -> xar-Result (!fs-ro !exec !try)
   (if (not (null explicit))
     (xar-ensure-cache-dir explicit proc-env proc-st mnts)
@@ -127,7 +172,7 @@
         ((and (not (null env-c)) (fx> (len env-c) 0))
          (xar-ensure-cache-dir env-c proc-env proc-st mnts))
         ((not (null repo-root))
-         (let* ((repo-c (xar-path-join (xar-path-join repo-root ".build_cache") "scripts"))
+         (let* ((repo-c (xar-repo-cache-dir repo-root proc-env))
                 (r (xar-ensure-cache-dir repo-c proc-env proc-st mnts)))
            (cond
              ((car r) r)
@@ -521,7 +566,7 @@
        (cond
          ((and (not (null env-c)) (fx> (len env-c) 0)) env-c)
          ((not (null repo-root))
-          (xar-path-join (xar-path-join repo-root ".build_cache") "scripts"))
+          (xar-repo-cache-dir repo-root proc-env))
          ((and (vec-get-or proc-st 0 nil) (not (null (vec-get-or proc-st 1 nil))))
           (let* ((td-raw (xar-getenv proc-env "TMPDIR"))
                  (td (if (and (not (null td-raw)) (fx> (len td-raw) 0)) td-raw "/tmp")))
