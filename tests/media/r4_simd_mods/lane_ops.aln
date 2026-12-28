@@ -1,0 +1,83 @@
+;;; tests/media/r4_simd_mods/lane_ops.aln -- Lookup, swizzle, deinterleave and interleave tests for the R4 lane builtins.
+
+(module r4_simd_mods.lane_ops
+  (import media_simd_helpers :as simd)
+  (import r4_simd_mods.support :only (chk chk-err))
+  (export test-lut256 test-swizzle4 test-interleave)
+
+  ;; Verify lut256 result bytes.
+  (def- chk-lut256 ((i i64) (n i64) (d u8-vec) (src u8-vec) (lut u8-vec)) -> i64
+    (if (fx>= i n)
+      0
+      (progn
+        (chk (fx= (u8-vec-ref d (fx+ 3 i)) (u8-vec-ref lut (u8-vec-ref src (fx+ 5 i)))) "lut256 value")
+        (chk-lut256 (fx+ i 1) n d src lut))))
+
+  ;; Test 2: u8-vec-lut256 (lengths, unaligned offsets, dst==lut overlap).
+  (def test-lut256 () -> str (!try)
+    (let* ((lut (simd/make-rand-u8 256 777))
+           (src (simd/make-rand-u8 150 888))
+           (d (u8-vec-lut256 (u8-vec-make 150 0) 3 src 5 lut 131))
+           (lcopy (u8-vec-copy (u8-vec-make 300 0) 0 lut 0 256))
+           (lref (u8-vec-lut256 (u8-vec-copy (u8-vec-make 300 0) 0 lut 0 256) 10 src 0 lut 100))
+           (lgot (u8-vec-lut256 lcopy 10 src 0 lcopy 100)))
+      (chk-lut256 0 131 d src lut)
+      (chk (u8-vec-eq-range lgot 0 lref 0 300) "lut256 dst==lut overlap")
+      (chk-err (lambda () (u8-vec-lut256 (u8-vec-make 10 0) 0 src 0 (u8-vec-make 255 0) 5)) "lut256 short lut")
+      (sha256 (cat (sha256 (simd/u8->str d)) (sha256 (simd/u8->str lgot))))))
+
+  ;; Verify BGRA swizzle4 pixels.
+  (def- chk-swizzle-bgra ((i i64) (n i64) (out u8-vec) (src u8-vec)) -> i64
+    (if (fx>= i n)
+      0
+      (let ((so (fx+ 5 (fxshl i 2))) (do (fx+ 3 (fxshl i 2))))
+        (chk (fx= (u8-vec-ref out do) (u8-vec-ref src (fx+ so 2))) "swizzle4 b")
+        (chk (fx= (u8-vec-ref out (fx+ do 1)) (u8-vec-ref src (fx+ so 1))) "swizzle4 g")
+        (chk (fx= (u8-vec-ref out (fx+ do 2)) (u8-vec-ref src so)) "swizzle4 r")
+        (chk (fx= (u8-vec-ref out (fx+ do 3)) (u8-vec-ref src (fx+ so 3))) "swizzle4 a")
+        (chk-swizzle-bgra (fx+ i 1) n out src))))
+
+  ;; Verify constant-lane swizzle4 pixels.
+  (def- chk-swizzle-const ((i i64) (n i64) (out u8-vec) (src u8-vec)) -> i64
+    (if (fx>= i n)
+      0
+      (let ((o (fxshl i 2)))
+        (chk (fx= (u8-vec-ref out o) (u8-vec-ref src o)) "swizzle4 c0")
+        (chk (fx= (u8-vec-ref out (fx+ o 1)) 0) "swizzle4 c1=0")
+        (chk (fx= (u8-vec-ref out (fx+ o 2)) (u8-vec-ref src (fx+ o 2))) "swizzle4 c2")
+        (chk (fx= (u8-vec-ref out (fx+ o 3)) 255) "swizzle4 c3=255")
+        (chk-swizzle-const (fx+ i 1) n out src))))
+
+  ;; Test 3: u8-vec-swizzle4 (RGBA->BGRA, alpha-255, zero-lane, errors).
+  (def test-swizzle4 () -> str (!try)
+    (let* ((src (simd/make-rand-u8 300 999))
+           (p-bgra (fxor 2 (fxor (fxshl 1 3) (fxor (fxshl 0 6) (fxshl 3 9)))))
+           (p-const (fxor 0 (fxor (fxshl 4 3) (fxor (fxshl 2 6) (fxshl 5 9)))))
+           (out1 (u8-vec-swizzle4 (u8-vec-make 300 0) 3 src 5 p-bgra 37))
+           (out2 (u8-vec-swizzle4 (u8-vec-make 300 0) 0 src 0 p-const 65)))
+      (chk-swizzle-bgra 0 37 out1 src)
+      (chk-swizzle-const 0 65 out2 src)
+      (chk-err (lambda () (u8-vec-swizzle4 (u8-vec-make 32 0) 0 src 0 6 4)) "swizzle4 bad selector=6")
+      (chk-err (lambda () (u8-vec-swizzle4 (u8-vec-make 32 0) 0 src 0 4096 4)) "swizzle4 high bits")
+      (sha256 (cat (sha256 (simd/u8->str out1)) (sha256 (simd/u8->str out2))))))
+
+  ;; Loop over ch in {2, 3, 4} for deinterleave/interleave round-trip.
+  (def- test-interleave-chs ((chs (list i64)) (sb !strbuf)) -> str
+    (if (null chs)
+      (strbuf-to-str sb)
+      (let* ((ch (car chs))
+             (n 67)
+             (strd 73)
+             (src (simd/make-rand-u8 (fx+ 5 (fx* ch n)) (fx+ 1100 ch)))
+             (pl (u8-vec-deinterleave (u8-vec-make (fx+ 3 (fx* ch strd)) 0) 3 strd src 5 ch n))
+             (rt (u8-vec-interleave (u8-vec-make (fx+ 7 (fx* ch n)) 0) 7 pl 3 strd ch n)))
+        (chk (u8-vec-eq-range rt 7 src 5 (fx* ch n)) (cat "deint/int roundtrip ch=" (str ch)))
+        (test-interleave-chs (cdr chs) (strbuf-push-str! sb (sha256 (simd/u8->str pl)))))))
+
+  ;; Test 4 & 5: u8-vec-deinterleave and u8-vec-interleave round-trip for ch in {2, 3, 4}.
+  (def test-interleave () -> str (!try)
+    (let ((dig (test-interleave-chs (list 2 3 4) (strbuf-new 256))))
+      (chk-err (lambda () (u8-vec-deinterleave (u8-vec-make 64 0) 0 16 (u8-vec-make 64 0) 0 1 16)) "deint ch=1")
+      (chk-err (lambda () (u8-vec-interleave (u8-vec-make 64 0) 0 (u8-vec-make 64 0) 0 16 5 16)) "int ch=5")
+      dig))
+)

@@ -1,0 +1,104 @@
+;;; tests/media/r4_simd_mods/byte_ops.aln -- Differential and exhaustive floor-average tests for u8-vec-byte-op.
+
+(module r4_simd_mods.byte_ops
+  (import media_simd_helpers :as simd)
+  (import r4_simd_mods.support :only (chk chk-err))
+  (export test-byte-op)
+
+  ;; Scalar reference for u8-vec-byte-op.
+  (def- ref-byte-op ((op i64) (x i64) (y i64)) -> i64
+    (cond
+      ((fx= op 0) (fxand (fx+ x y) 255))
+      ((fx= op 1) (fxand (fx- x y) 255))
+      ((fx= op 2) (fxshr (fx+ x y) 1))
+      ((fx= op 3) (if (fx>= x y) (fx- x y) (fx- y x)))
+      ((fx= op 4) (if (fx< x y) x y))
+      (t (if (fx> x y) x y))))
+
+  ;; Fill 65536-byte exhaustive pair tables for 256x256 floor avg test.
+  (def- fill-avg64k-a ((i i64) (v !u8-vec)) -> !u8-vec
+    (if (fx>= i 65536) v (fill-avg64k-a (fx+ i 1) (u8-vec-set v i (fxand i 255)))))
+
+  ;; Fill 65536-byte high-byte table for 256x256 floor avg test.
+  (def- fill-avg64k-b ((i i64) (v !u8-vec)) -> !u8-vec
+    (if (fx>= i 65536) v (fill-avg64k-b (fx+ i 1) (u8-vec-set v i (fxshr i 8)))))
+
+  ;; Verify all 65536 (x + y) >> 1 floor averages.
+  (def- chk-avg64k ((i i64) (out u8-vec)) -> i64
+    (if (fx>= i 65536)
+      0
+      (progn
+        (chk (fx= (u8-vec-ref out i) (fxshr (fx+ (fxand i 255) (fxshr i 8)) 1)) (cat "avg256 at " (str i)))
+        (chk-avg64k (fx+ i 1) out))))
+
+  ;; Verify one u8-vec-byte-op result slice against ref-byte-op.
+  (def- chk-byte-op-slice ((i i64) (n i64) (op i64) (off i64) (boff i64) (a u8-vec) (b u8-vec) (res u8-vec)) -> i64
+    (if (fx>= i n)
+      0
+      (let ((exp (ref-byte-op op (u8-vec-ref a (fx+ off i)) (u8-vec-ref b (fx+ boff i)))))
+        (chk (fx= (u8-vec-ref res (fx+ off i)) exp) (cat "byte-op mismatch op=" (str op)))
+        (chk-byte-op-slice (fx+ i 1) n op off boff a b res))))
+
+  ;; Loop over all 6 byte ops for a single length n and explicit offset off.
+  (def- test-byte-op-ops ((op i64) (n i64) (off i64) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> !strbuf
+    (if (fx>= op 6)
+      sb
+      (let* ((boff (fxand (fx+ (fx* off 7) 3) 31))
+             (d0 (u8-vec-make (fx+ n off) 170))
+             (res (if (fx= (fxand op 1) 1)
+                    (u8-vec-byte-op op d0 off a off bs boff n)
+                    (u8-vec-byte-op op d0 off a off b boff n))))
+        (chk-byte-op-slice 0 n op off boff a b res)
+        (test-byte-op-ops (fx+ op 1) n off a b bs (strbuf-push-str! sb (sha256 (simd/u8->str res)))))))
+
+  ;; Sweep lengths lo..hi inclusive for u8-vec-byte-op.
+  (def- test-byte-op-sweep ((n i64) (hi i64) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> !strbuf
+    (if (fx> n hi)
+      sb
+      (test-byte-op-sweep (fx+ n 1) hi a b bs (test-byte-op-ops 0 n (fxand n 31) a b bs sb))))
+
+  ;; Sweep unaligned offsets lo..hi inclusive at length 65 for u8-vec-byte-op.
+  (def- test-byte-op-offs ((off i64) (hi i64) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> !strbuf
+    (if (fx> off hi)
+      sb
+      (test-byte-op-offs (fx+ off 1) hi a b bs (test-byte-op-ops 0 65 off a b bs sb))))
+
+  ;; Loop over extra test lengths for u8-vec-byte-op.
+  (def- test-byte-op-lens ((ls (list i64)) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> str
+    (if (null ls)
+      (strbuf-to-str sb)
+      (let* ((n (car ls))
+             (off (fxand n 31)))
+        (test-byte-op-lens (cdr ls) a b bs (test-byte-op-ops 0 n off a b bs sb)))))
+
+  ;; Test 1: u8-vec-byte-op (ops 0..5, lengths 0..65 + 127/128/129/4096, offsets 0..31, 256x256 avg, str, overlap).
+  (def test-byte-op () -> str (!try)
+    (let* ((av (fill-avg64k-a 0 (u8-vec-make 65536 0)))
+           (bv (fill-avg64k-b 0 (u8-vec-make 65536 0)))
+           (avg-out (u8-vec-byte-op 2 (u8-vec-make 65536 0) 0 av 0 bv 0 65536)))
+      (chk-avg64k 0 avg-out))
+    (let* ((a (simd/make-rand-u8 256 101))
+           (b (simd/make-rand-u8 256 202))
+           (bs (simd/u8->str b))
+           ((sb1 !strbuf) (test-byte-op-sweep 0 65 a b bs (strbuf-new 4096)))
+           ((sb2 !strbuf) (test-byte-op-offs 0 31 a b bs sb1))
+           (ldig (test-byte-op-lens (list 127 128 129) a b bs sb2))
+           (big-a (simd/make-rand-u8 4096 303))
+           (big-b (simd/make-rand-u8 4096 404))
+           (big-o (u8-vec-byte-op 3 (u8-vec-make 4096 0) 0 big-a 0 big-b 0 4096))
+           ;; Conflicting two-source overlap: dst == a == b, aoff=0 < doff=10 < boff=20, count=30.
+           (ov-in (simd/make-rand-u8 80 505))
+           (ov-ref (u8-vec-byte-op 0 (u8-vec-copy (u8-vec-make 80 0) 0 ov-in 0 80) 10 ov-in 0 ov-in 20 30))
+           (ov-got (let ((u (u8-vec-copy (u8-vec-make 80 0) 0 ov-in 0 80)))
+                     (u8-vec-byte-op 0 u 10 u 0 u 20 30)))
+           ;; Backward-only overlap: dst == a, aoff=0 < doff=7, count=35.
+           (bwd-ref (u8-vec-byte-op 1 (u8-vec-copy (u8-vec-make 80 0) 0 ov-in 0 80) 7 ov-in 0 b 3 35))
+           (bwd-got (let ((u (u8-vec-copy (u8-vec-make 80 0) 0 ov-in 0 80)))
+                      (u8-vec-byte-op 1 u 7 u 0 b 3 35))))
+      (chk (u8-vec-eq-range ov-got 0 ov-ref 0 80) "byte-op conflicting overlap")
+      (chk (u8-vec-eq-range bwd-got 0 bwd-ref 0 80) "byte-op backward overlap")
+      (chk-err (lambda () (u8-vec-byte-op 6 ov-in 0 a 0 b 0 10)) "byte-op op=6")
+      (chk-err (lambda () (u8-vec-byte-op -1 ov-in 0 a 0 b 0 10)) "byte-op op=-1")
+      (chk-err (lambda () (u8-vec-byte-op 0 ov-in 75 a 0 b 0 10)) "byte-op oob")
+      (sha256 (cat ldig (sha256 (simd/u8->str big-o)) (sha256 (simd/u8->str ov-got)) (sha256 (simd/u8->str bwd-got))))))
+)

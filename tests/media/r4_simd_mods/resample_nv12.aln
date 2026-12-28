@@ -1,0 +1,159 @@
+;;; tests/media/r4_simd_mods/resample_nv12.aln -- Horizontal and vertical resampling, RGBA32 widths and NV12/NV21 tests.
+
+(module r4_simd_mods.resample_nv12
+  (import media_simd_helpers :as simd)
+  (import r4_simd_mods.support :only (chk chk-err))
+  (import r4_simd_mods.macc :only (chk-macc-rgb))
+  (export test-resample test-m4a-rgba32-nv12)
+
+  ;; Verify resample-h pixel 0 channels 0..3 for both bilinear and area modes.
+  (def- chk-resample-h-px0 ((c i64) (src u8-vec) (h-bilin i32-vec) (h-area i32-vec)) -> i64
+    (if (fx>= c 4)
+      0
+      (let* ((s (fx+ (fx* 12000 (u8-vec-ref src c)) (fx* 4384 (u8-vec-ref src (fx+ 4 c)))))
+             (eb (fxshr (fx+ s 32) 6))
+             (ea (fx/ (fx+ (fxshl s 8) 10) 20)))
+        (chk (fx= (i32-vec-ref h-bilin (fx+ 4 c)) eb) "resample-h bilin")
+        (chk (fx= (i32-vec-ref h-area c) ea) "resample-h area")
+        (chk-resample-h-px0 (fx+ c 1) src h-bilin h-area))))
+
+  ;; Test 7 & 8: u8-vec-resample-h and u8-vec-resample-v16 (full i32 hbuf, negative S+bias, banded y0, errors).
+  (def test-resample () -> str (!try)
+    (let* ((src (simd/make-rand-u8 160 1301))
+           (tidx (i64-vec-from-list (list 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10)))
+           (tw (i64-vec-from-list (list 12000 4384 8192 8192 4096 12288 16384 0 1000 15384
+                                        2000 14384 3000 13384 4000 12384 5000 11384 6000 10384)))
+           (toff (i64-vec-from-list (list 0 2 4 6 8 10 12 14 16 18 20)))
+           (p-bilin (i64-vec-from-list (list 10 4 0 32 6)))
+           (p-area (i64-vec-from-list (list 10 4 1 10 20)))
+           (h-bilin (u8-vec-resample-h (i32-vec-make 44 0) 4 src 0 tidx tw toff p-bilin))
+           (h-area (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 tidx tw toff p-area))
+           (hbuf (i32-vec-from-list (list 200000 -200000 2147483647 -2147483648 65280 32768 100000 -50000
+                                          300000 400000 -1000000 1000000 50000 60000 70000 80000
+                                          123456 -654321 999999 -999999 4096 8192 16384 32768)))
+           (vtidx (i64-vec-from-list (list 10 11 11 12)))
+           (vtw (i64-vec-from-list (list 500000 -300000 100000 200000)))
+           (vtoff (i64-vec-from-list (list 0 0 2 4)))
+           (vp0 (i64-vec-from-list (list 2 2 4 10 1 10 0 0 28)))
+           (vp1 (i64-vec-from-list (list 2 2 4 10 1 10 1 1000 1000000)))
+           (vo0 (u8-vec-resample-v16 (u8-vec-make 24 0) 2 hbuf 8 vtidx vtw vtoff vp0))
+           (vo1 (u8-vec-resample-v16 (u8-vec-make 24 0) 2 hbuf 8 vtidx vtw vtoff vp1))
+           (vp-empty (i64-vec-from-list (list 0 2 4 10 1 0 0 0 0)))
+           (vo-empty (u8-vec-resample-v16 (u8-vec-make 8 77) 0 hbuf 0 vtidx vtw vtoff vp-empty))
+           (s2 (fx+ (fx* 500000 2147483647) (fx* -300000 -1000000)))
+           (e2
+             (let ((v (fxshr s2 28)))
+               (cond
+                 ((fx< v 0) 0)
+                 ((fx> v 255) 255)
+                 (t v)))))
+      (chk-resample-h-px0 0 src h-bilin h-area)
+      (chk (fx= (u8-vec-ref vo-empty 0) 77) "resample-v16 empty dst-w=0")
+      (chk (fx= (u8-vec-ref vo0 4) e2) "resample-v16 64-bit i32 overflow parity")
+      (chk-err (lambda () (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 (i64-vec-from-list (list -1 0)) tw toff
+                            (i64-vec-from-list (list 1 4 0 0 0)))) "resample-h negative tidx")
+      (chk-err (lambda () (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 tidx tw (i64-vec-from-list (list 2 1))
+                            (i64-vec-from-list (list 1 4 0 0 0)))) "resample-h non-monotonic toff")
+      (chk-err (lambda () (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 tidx (i64-vec-from-list (list 1048577 0)) toff
+                            (i64-vec-from-list (list 1 4 0 0 0)))) "resample-h weight > 2^20")
+      (chk-err (lambda () (u8-vec-resample-v16 (u8-vec-make 24 0) 0 hbuf 8 (i64-vec-from-list (list 9 10)) vtw
+                            (i64-vec-from-list (list 0 2)) (i64-vec-from-list (list 2 1 4 10 0 8 0 0 0)))) "resample-v16 tidx < sy0")
+      (sha256 (cat (sha256 (simd/u8->str vo0)) (sha256 (simd/u8->str vo1))
+                   (str (i32-vec-ref h-bilin 4)) ":" (str (i32-vec-ref h-area 0))))))
+
+  ;; Verify one NV12/NV21 libyuv BT.601 multi-row result against exact scalar formula.
+  (def- chk-nv12-libyuv-px ((dst u8-vec) (doff i64) (ybuf u8-vec) (yoff i64) (uvbuf u8-vec) (uvoff i64)
+                            (w i64) (nr i64) (swap bool) (r i64) (x i64)) -> i64
+    (cond
+      ((fx>= r nr) 0)
+      ((fx>= x w) (chk-nv12-libyuv-px dst doff ybuf yoff uvbuf uvoff w nr swap (fx+ r 1) 0))
+      (t
+       (let* ((cw2 (fxand (fx+ w 1) -2))
+              (yv (u8-vec-ref ybuf (fx+ yoff (fx+ (fx* r w) x))))
+              (co (fx+ uvoff (fx+ (fx* (fxshr r 1) cw2) (fxand x -2))))
+              (b0 (u8-vec-ref uvbuf co))
+              (b1 (u8-vec-ref uvbuf (fx+ co 1)))
+              (u (if swap b1 b0))
+              (vv (if swap b0 b1))
+              (y1 (fx- (fxshr (fx* (fx* yv 257) 18997) 16) 1160))
+              (ui (fx- u 128))
+              (vi (fx- vv 128))
+              (r0 (fxshr (fx+ y1 (fx* vi 102)) 6))
+              (g0 (fxshr (fx- y1 (fx+ (fx* ui 25) (fx* vi 52))) 6))
+              (b0c (fxshr (fx+ y1 (fxshl ui 7)) 6))
+              (rc (cond ((fx< r0 0) 0) ((fx> r0 255) 255) (t r0)))
+              (gc (cond ((fx< g0 0) 0) ((fx> g0 255) 255) (t g0)))
+              (bc (cond ((fx< b0c 0) 0) ((fx> b0c 255) 255) (t b0c)))
+              (exp (fxor rc (fxor (fxshl gc 8) (fxor (fxshl bc 16) 4278190080))))
+              (got (u8-vec-u32-at dst (fx+ doff (fxshl (fx+ (fx* r w) x) 2)))))
+         (chk (fx= got exp) (cat "nv12 libyuv r=" (str r) " x=" (str x)))
+         (chk-nv12-libyuv-px dst doff ybuf yoff uvbuf uvoff w nr swap r (fx+ x 1))))))
+
+  ;; Check 32 px/iter RGBA/BGRA narrow non-negative blend across widths and edge coeffs (both exact-end and padded input).
+  (def- chk-rgba32-widths ((ws (list i64)) (acc str)) -> str
+    (if (null ws)
+      acc
+      (let* ((w (car ws))
+             (s0 (simd/make-rand-u8 (fxshl w 2) (fx+ 2100 w)))
+             (src (if (fx>= w 2) (u8-vec-set-u32 (u8-vec-set-u32 s0 0 4278190080) 4 4294967295) s0))
+             (sp0 (simd/make-rand-u8 (fx+ (fxshl w 2) 4) (fx+ 2300 w)))
+             (srcp (if (fx>= w 2) (u8-vec-set-u32 (u8-vec-set-u32 sp0 0 4278190080) 4 4294967295) sp0))
+             (o-rgb (i64-vec-from-list (list 0 1 2 0)))
+             (o-bgr (i64-vec-from-list (list 2 1 0 0)))
+             (g601 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                   (i64-vec-from-list (list 3 w 77 150 29 0 4 4 4 1 128 8))))
+             (g601p (u8-vec-macc-u8 (u8-vec-make w 0) 0 srcp srcp srcp srcp o-rgb
+                                    (i64-vec-from-list (list 3 w 77 150 29 0 4 4 4 1 128 8))))
+             (g709 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                   (i64-vec-from-list (list 3 w 54 183 19 0 4 4 4 1 128 8))))
+             (g2020 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-bgr
+                                    (i64-vec-from-list (list 3 w 67 174 15 0 4 4 4 1 128 8))))
+             (g2020p (u8-vec-macc-u8 (u8-vec-make w 0) 0 srcp srcp srcp srcp o-bgr
+                                     (i64-vec-from-list (list 3 w 67 174 15 0 4 4 4 1 128 8))))
+             (gmax (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                   (i64-vec-from-list (list 3 w 128 127 0 0 4 4 4 1 255 1))))
+             (gfb1 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                   (i64-vec-from-list (list 3 w 130 130 0 0 4 4 4 1 0 8))))
+             (gfb2 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                   (i64-vec-from-list (list 3 w 77 150 29 0 4 4 4 1 0 0)))))
+        (chk-macc-rgb 0 w 4 0 1 2 77 150 29 128 8 src g601)
+        (chk-macc-rgb 0 w 4 0 1 2 77 150 29 128 8 srcp g601p)
+        (chk-macc-rgb 0 w 4 0 1 2 54 183 19 128 8 src g709)
+        (chk-macc-rgb 0 w 4 2 1 0 67 174 15 128 8 src g2020)
+        (chk-macc-rgb 0 w 4 2 1 0 67 174 15 128 8 srcp g2020p)
+        (chk-macc-rgb 0 w 4 0 1 2 128 127 0 255 1 src gmax)
+        (chk-macc-rgb 0 w 4 0 1 2 130 130 0 0 8 src gfb1)
+        (chk-macc-rgb 0 w 4 0 1 2 77 150 29 0 0 src gfb2)
+        (chk-rgba32-widths (cdr ws)
+          (sha256 (cat acc (simd/u8->str g601) (simd/u8->str g601p) (simd/u8->str g709) (simd/u8->str g2020) (simd/u8->str g2020p)
+                       (simd/u8->str gmax) (simd/u8->str gfb1) (simd/u8->str gfb2)))))))
+
+  ;; Test 9: Wave M4A 32 px/iter RGBA-gray AVX2 fast path + flt=10 bpp=13 NV12/NV21 YuvLibyuvBt601 single/multi-row + traps.
+  (def test-m4a-rgba32-nv12 () -> str (!try)
+    (let* ((gdig (chk-rgba32-widths (list 1 15 16 17 31 32 33 47 48 49 64 65 97) ""))
+           (y64 (simd/make-rand-u8 256 2201))
+           (uv64 (simd/make-rand-u8 128 2202))
+           (o-nv12-1 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 264 0) 4 y64 3 uv64 2 (fxor 64 (fxshl 4 16))))
+           (o-nv21-4 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 1024 0) 0 y64 0 uv64 0
+                                              (fxor 64 (fxor (fxshl 6 16) (fxshl 4 19)))))
+           (o-nv12-3 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 400 0) 4 y64 1 uv64 1
+                                              (fxor 32 (fxor (fxshl 4 16) (fxshl 3 19)))))
+           (o-nv21-odd (u8-vec-png-unfilter-row 10 13 (u8-vec-make 400 0) 0 y64 0 uv64 0
+                                                (fxor 33 (fxor (fxshl 6 16) (fxshl 3 19)))))
+           ;; Shared/aliasing immutability: dst == raw must clone and leave original untouched.
+           (sh-buf (simd/make-rand-u8 256 2203))
+           (sh-orig (simd/u8->str sh-buf))
+           (sh-out (u8-vec-png-unfilter-row 10 13 sh-buf 0 sh-buf 0 uv64 0 (fxor 32 (fxshl 4 16)))))
+      (chk-nv12-libyuv-px o-nv12-1 4 y64 3 uv64 2 64 1 nil 0 0)
+      (chk-nv12-libyuv-px o-nv21-4 0 y64 0 uv64 0 64 4 t 0 0)
+      (chk-nv12-libyuv-px o-nv12-3 4 y64 1 uv64 1 32 3 nil 0 0)
+      (chk-nv12-libyuv-px o-nv21-odd 0 y64 0 uv64 0 33 3 t 0 0)
+      (chk-nv12-libyuv-px sh-out 0 sh-buf 0 uv64 0 32 1 nil 0 0)
+      (chk (equal (simd/u8->str sh-buf) sh-orig) "nv12 alias immutability")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 5 16)))) "nv12 subm=5")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 7 16)))) "nv12 subm=7")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 0 16)))) "nv12 subm=0")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 127 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 4 16)))) "nv12 short dst")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 (u8-vec-make 31 0) 0 (fxor 32 (fxshl 4 16)))) "nv12 short uv")
+      (sha256 (cat gdig (simd/u8->str o-nv12-1) (simd/u8->str o-nv21-4) (simd/u8->str o-nv12-3) (simd/u8->str o-nv21-odd) (simd/u8->str sh-out)))))
+)

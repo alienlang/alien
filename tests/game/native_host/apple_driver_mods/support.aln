@@ -1,0 +1,83 @@
+;;; tests/game/native_host/apple_driver_mods/support.aln -- Driver memory, model context and comparisons shared by the Apple host families.
+
+(module apple_driver_mods.support
+  (import nh_trace :as nt)
+  (export Mem make-Mem Mem-dl Mem-fr Mem-verts Rgba make-Rgba Rgba-r Rgba-g Rgba-b Rgba-a View make-View View-m View-w View-h counts tris sound wrong seen lists fget fset! fabs finite fmax miss close same same-word chan rgba ndc-x ndc-y words! refused words-ok)
+
+  ;; Driver memory: the display list, the frame record with a guard behind it, and the vertex streams with a guard.
+  (defstruct Mem (dl int) (fr int) (verts int))
+
+  ;; A color, as the shader sees it.
+  (defstruct Rgba (r f64) (g f64) (b f64) (a f64))
+
+  ;; The viewport of the current list.
+  (defstruct View (m Mem) (w f64) (h f64))
+
+  ;; Context words of the model: four stream counts, triangle commands, sound, the first mismatch, vertices checked and
+  ;; lists checked. Words 20 to 29 hold f64: the expected light uniform, clear color and largest light.
+  (def counts () -> i64 10)
+
+  (def tris () -> i64 14)
+
+  (def sound () -> i64 15)
+
+  (def wrong () -> i64 16)
+
+  (def seen () -> i64 17)
+
+  (def lists () -> i64 18)
+
+  ;; Read or write a model f64 word.
+  (def fget ((w i64)) -> f64 !ffi (ffi-read-f64 (nt/nh-ctx) (fx* w 8)))
+
+  (def fset! ((w i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 (nt/nh-ctx) (fx* w 8) v) 0))
+
+  ;; Absolute value.
+  (def fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; True unless x is infinite or not a number.
+  (def finite ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; The larger number, or b when a is not a number.
+  (def fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Report the first mismatch.
+  (def miss ((what str) (vals (list i64)) (got f64) (want f64)) -> i64 (!io !ffi)
+    (if (fx= (nt/nh-get (wrong)) 0)
+      (progn (print (cat "MISMATCH " what " " (str vals) " got " (str got) " want " (str want))) (nt/nh-set! (wrong) 1))
+      0))
+
+  ;; Compare an f32 in memory with the model, up to f32 rounding of this value and of operands as large as span.
+  (def close ((what str) (vals (list i64)) (p int) (off i64) (want f64) (span f64)) -> i64 (!io !ffi)
+    (let ((got (ffi-read-f32 p off)))
+      (if (f64< (fabs (f64- got want)) (f64* 1e-06 (f64+ (fabs want) span))) 0 (miss what vals got want))))
+
+  (def same ((what str) (vals (list i64)) (p int) (off i64) (want f64)) -> i64 (!io !ffi) (close what vals p off want 1.0))
+
+  ;; Compare a word with the model.
+  (def same-word ((what str) (vals (list i64)) (p int) (off i64) (want i64)) -> i64 (!io !ffi)
+    (let ((got (ffi-read-u32 p off))) (if (fx= got want) 0 (miss what vals (f64 got) (f64 want)))))
+
+  ;; Byte at shift sh of a color, as 0..1.
+  (def chan ((c i64) (sh i64)) -> f64 (f64/ (f64 (fxand (fxshr c sh) 255)) 255.0))
+
+  ;; A packed color with scaled alpha.
+  (def rgba ((c i64) (scale f64)) -> Rgba (make-Rgba (chan c 24) (chan c 16) (chan c 8) (f64* (chan c 0) scale)))
+
+  ;; Normalized device coordinates.
+  (def ndc-x ((v View) (x f64)) -> f64 (f64- (f64* (f64/ x (View-w v)) 2.0) 1.0))
+
+  (def ndc-y ((v View) (y f64)) -> f64 (f64- 1.0 (f64* (f64/ y (View-h v)) 2.0)))
+
+  ;; Append words at off. Returns the end.
+  (def words! ((p int) (off i64) (ws (list i64))) -> i64 !ffi
+    (if (null ws) off (progn (nt/nh-w32! p off (car ws)) (words! p (fx+ off 4) (cdr ws)))))
+
+  ;; Expect a refused list, and a frame record without counts.
+  (def refused ((what str) (rc i64) (want i64)) -> bool (!io !ffi)
+    (or (fx= rc want) (progn (miss what nil (f64 rc) (f64 want)) nil)))
+
+  ;; Compare words from off.
+  (def words-ok ((what str) (p int) (off i64) (ws (list i64))) -> bool (!io !ffi)
+    (or (null ws) (and (fx= (same-word what (list off) p off (car ws)) 0) (fx= (nt/nh-get (wrong)) 0) (words-ok what p (fx+ off 4) (cdr ws)))))
+)

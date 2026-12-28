@@ -1,0 +1,16 @@
+;;; tests/media/r4_simd_mods/support.aln -- Assertions shared by the R4 byte-lane SIMD suites.
+
+(module r4_simd_mods.support
+  (export chk chk-err)
+
+  ;; Assert condition holds, else fail with message.
+  (def chk ((ok bool) (msg str)) -> i64
+    (if ok 0 (error (cat "r4_simd_test FAIL: " msg))))
+
+  ;; Assert thunk raises a catchable runtime error.
+  (def (chk-err a) ((th (fn () a)) (msg str)) -> i64 (!try)
+    (let ((r (xa-try th)))
+      (if (eq (at r 0) 'err)
+        0
+        (error (cat "r4_simd_test expected error: " msg)))))
+)

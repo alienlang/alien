@@ -1,0 +1,100 @@
+;;; tests/stdlib/media/flac_checked_mods/crc_and_errors.aln -- CRC, flags, STREAMINFO and the first checked FLAC errors.
+
+(module flac_checked_mods.crc_and_errors
+  (import flac_crc :as fc)
+  (import flac_checked :as flc)
+  (import flac_checked_mods.fixtures :only (u8-str copy-bytes all-i64-eq? check-crc-all-bytes mk-si-only mk-stream-with-block mk-stream-with-two-blocks check-short-meta-loop))
+  (export test-crc-flags-and-errors-1-to-6)
+
+  ;; 1. Test CRC-8, CRC-16, flags, magic, STREAMINFO parse, and `-1..-6` errors + dirty meta clearing.
+  (def test-crc-flags-and-errors-1-to-6 () -> bool
+    (let* ((tb8 (fc/crc8-table))
+           (tb16 (fc/crc16-table))
+           (msg (u8-str "123456789"))
+           (ok-si (mk-si-only t 48000 2 24 1152 4096 100 500 96000))
+           (bad-magic (u8-vec-set (copy-bytes (u8-vec-make 42 0) 0 ok-si 0 0 42) 0 70))
+           (bad-ty (u8-vec-set (copy-bytes (u8-vec-make 42 0) 0 ok-si 0 0 42) 4 129))
+           (bad-si-len (u8-vec-set (copy-bytes (u8-vec-make 42 0) 0 ok-si 0 0 42) 7 33))
+           (dup-si (mk-stream-with-block 0 t (u8-vec-make 34 0)))
+           (si-minb15 (mk-si-only t 44100 2 16 15 4096 0 0 100))
+           (si-maxltmin (mk-si-only t 44100 2 16 4096 1152 0 0 100))
+           (si-badf (mk-si-only t 44100 2 16 1152 4096 500 400 100))
+           (si-rate0 (mk-si-only t 0 2 16 1152 4096 0 0 100))
+           (si-bps3 (mk-si-only t 44100 2 3 1152 4096 0 0 100))
+           (blk-127 (mk-stream-with-block 127 t (u8-vec-make 4 0)))
+           (blk-res7 (mk-stream-with-block 7 t (u8-vec-make 4 0)))
+           (blk-nolast (mk-stream-with-block 1 nil (u8-vec-make 4 0)))
+           (blk-trunc (u8-vec-set (copy-bytes (u8-vec-make 50 0) 0 blk-res7 0 0 50) 45 99))
+           (blk-pad (mk-stream-with-block 1 t (u8-vec-make 8 0)))
+           (blk-pad-nz (mk-stream-with-block 1 t (u8-vec-set (u8-vec-make 8 0) 5 1)))
+           (blk-two-pad (mk-stream-with-two-blocks 1 (u8-vec-make 4 0) 1 (u8-vec-make 4 0)))
+           ((m-two-pad !i64-vec)
+            (flc/flac-validate-into blk-two-pad 0 (u8-vec-len blk-two-pad) 0
+                                    1152921504606846975 192000 8 65535 1000000 64 65536 (flc/flac-meta-new)))
+           ;; Dirty 10-slot meta cleared to -1 on error
+           ((dirty10 !i64-vec) (flc/flac-validate-into bad-magic 0 42 0 16 192000 8 65535 1000000 64 65536 (i64-vec-make 10 777)))
+           ((m-ok !i64-vec) (flc/flac-validate-into ok-si 0 42 0 16 192000 8 65535 1000000 64 65536 (flc/flac-meta-new))))
+      (and
+        ;; Exact CRC-8 / CRC-16 match against lib/flac_crc.aln
+        (check-crc-all-bytes tb8 tb16 0)
+        (fx= (flc/flac-crc8 msg 0 9) (fc/crc8-with tb8 "123456789" 0 9))
+        (fx= (flc/flac-crc16 msg 0 9) (fc/crc16 tb16 "123456789" 0 9))
+        (fx= (flc/flac-crc8 msg -1 1) -1) (fx= (flc/flac-crc8 msg 5 5) -1)
+        (fx= (flc/flac-crc16 msg -1 1) -1) (fx= (flc/flac-crc16 msg 5 5) -1)
+        ;; Flags
+        (flc/flac-flags-valid? 0) (flc/flac-flags-valid? 1) (flc/flac-flags-valid? 2)
+        (flc/flac-flags-valid? 29) (flc/flac-flags-valid? 30)
+        (not (flc/flac-flags-valid? -1)) (not (flc/flac-flags-valid? 32))
+        (not (flc/flac-flags-valid? 3)) (not (flc/flac-flags-valid? 31))
+        ;; Magic & short dirty meta clearing 0..9 + 10-slot stale clearing
+        (flc/flac-has-magic? ok-si 0 42) (not (flc/flac-has-magic? bad-magic 0 42))
+        (check-short-meta-loop ok-si 0)
+        (fx= (flc/flac-meta-rc dirty10) -2) (all-i64-eq? dirty10 1 9 -1)
+        ;; Valid STREAMINFO meta fields
+        (fx= (flc/flac-meta-rc m-ok) 42)
+        (fx= (i64-vec-ref m-ok 1) 48000) (fx= (i64-vec-ref m-ok 2) 2) (fx= (i64-vec-ref m-ok 3) 24)
+        (fx= (i64-vec-ref m-ok 4) 96000) (fx= (i64-vec-ref m-ok 5) 1152) (fx= (i64-vec-ref m-ok 6) 4096)
+        (fx= (i64-vec-ref m-ok 7) 1) (fx= (i64-vec-ref m-ok 8) 42) (fx= (i64-vec-ref m-ok 9) 1)
+        ;; -1 invalid args/bounds/flags/caps
+        (fx= (flc/flac-validate ok-si -1 42 0 16 192000 8 65535 1000000 64 65536) -1)
+        (fx= (flc/flac-validate ok-si 0 43 0 16 192000 8 65535 1000000 64 65536) -1)
+        (fx= (flc/flac-validate ok-si 0 42 3 16 192000 8 65535 1000000 64 65536) -1)
+        (fx= (flc/flac-validate ok-si 0 42 0 0 192000 8 65535 1000000 64 65536) -1)
+        (fx= (flc/flac-validate ok-si 0 42 0 16 0 8 65535 1000000 64 65536) -1)
+        (fx= (flc/flac-validate ok-si 0 42 0 16 192000 9 65535 1000000 64 65536) -1)
+        (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 15 1000000 64 65536) -1)
+        (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 65535 -1 64 65536) -1)
+        (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 65535 1000000 -1 65536) -1)
+        (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 65535 1000000 64 -1) -1)
+        ;; -2 missing magic / < 42 B truncated
+        (fx= (flc/flac-validate bad-magic 0 42 0 16 192000 8 65535 1000000 64 65536) -2)
+        (fx= (flc/flac-validate ok-si 0 41 0 16 192000 8 65535 1000000 64 65536) -2)
+        ;; -3 first block != STREAMINFO, len != 34, duplicate STREAMINFO
+        (fx= (flc/flac-validate bad-ty 0 42 0 16 192000 8 65535 1000000 64 65536) -3)
+        (fx= (flc/flac-validate bad-si-len 0 42 0 16 192000 8 65535 1000000 64 65536) -3)
+        (fx= (flc/flac-validate dup-si 0 (u8-vec-len dup-si) 0 16 192000 8 65535 1000000 64 65536) -3)
+        ;; -4 invalid STREAMINFO fields & caps
+        (fx= (flc/flac-validate si-minb15 0 42 0 16 192000 8 65535 1000000 64 65536) -4)
+        (fx= (flc/flac-validate si-maxltmin 0 42 0 16 192000 8 65535 1000000 64 65536) -4)
+        (fx= (flc/flac-validate si-badf 0 42 0 16 192000 8 65535 1000000 64 65536) -4)
+        (fx= (flc/flac-validate si-rate0 0 42 0 16 192000 8 65535 1000000 64 65536) -4)
+        (fx= (flc/flac-validate si-bps3 0 42 0 16 192000 8 65535 1000000 64 65536) -4)
+        (fx= (flc/flac-validate ok-si 0 42 0 16 44100 8 65535 1000000 64 65536) -4)
+        (fx= (flc/flac-validate ok-si 0 42 0 16 192000 1 65535 1000000 64 65536) -4)
+        (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 2048 1000000 64 65536) -4)
+        (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 65535 50000 64 65536) -4)
+        ;; -5 type 127, reserved > 6 without flag, truncated block, missing LAST
+        (fx= (flc/flac-validate blk-127 0 50 16 16 192000 8 65535 1000000 64 65536) -5)
+        (fx= (flc/flac-validate blk-res7 0 50 0 16 192000 8 65535 1000000 64 65536) -5)
+        (fx= (flc/flac-validate blk-res7 0 50 16 16 192000 8 65535 1000000 64 65536) 50)
+        (fx= (flc/flac-validate blk-nolast 0 50 0 16 192000 8 65535 1000000 64 65536) -5)
+        (fx= (flc/flac-validate blk-trunc 0 50 16 16 192000 8 65535 1000000 64 65536) -5)
+        (fx= (flc/flac-validate blk-pad-nz 0 54 0 16 192000 8 65535 1000000 64 65536) -5)
+        ;; Two PADDING blocks with MAX_FIXNUM (2^60 - 1) max-meta-blocks: flags_seen preserves PADDING bit (1|2=3)
+        (fx= (flc/flac-meta-rc m-two-pad) 58)
+        (fx= (i64-vec-ref m-two-pad 7) 3)
+        (fx= (i64-vec-ref m-two-pad 9) 3)
+        ;; -6 metadata block storm DoS
+        (fx= (flc/flac-validate blk-pad 0 54 0 1 192000 8 65535 1000000 64 65536) -6)
+        (fx= (flc/flac-validate blk-pad 0 54 0 2 192000 8 65535 1000000 64 65536) 54))))
+)
