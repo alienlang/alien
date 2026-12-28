@@ -1,5 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Run from the checkout: make build/alien-mvc && build/alien-run --lib-dir lib tests/mvc/mvc_cli_test.aln
+;;; Without arguments every part runs, one after the other. run_mvc_tests.aln starts each part as a process of its own with
+;;; `--part <name> <number of parts>`; a wrong number fails, so a part added here cannot be left out there unnoticed.
 (import sh :as sh)
 (import str :as s)
 (import touch.fe :as fe)
@@ -218,8 +220,10 @@
 ;; Let timeout reap the long-running starter preview after checking its real startup line.
 (def- mvc-cli-test-preview ((dir str)) -> bool (!io !exec)
   (let* ((port (str (fx+ 20000 (fxmod (sys-time-ns) 40000))))
+         (new (mvc-cli-test-cli (list "new" "preview" "--dir" dir)))
+         (_ (mvc-cli-test-result new (fx= (at new 0) 0) "new preview"))
          (r (sh/exec-cmd (list "timeout" "-k" "2" "30" "./build/alien-mvc" "dev" "--file"
-                              (sh/path-join dir "myapp/app.aln") "--port" port) "")))
+                              (sh/path-join dir "preview/app.aln") "--port" port) "")))
     (mvc-cli-test-result r (and (fx= (at r 0) 124)
                                (member (cat "Listening on port " port " /") (s/split-lines (at r 1))))
       "starter dev preview prints the listening port and path separately")))
@@ -334,17 +338,24 @@
         (s/contains (at different 2) (cat "drift in " path " at line " (str (mvc-cli-test-byte-line bytes 0 1)))))
         "--check reports one-byte drift at the first differing line"))))
 
-;; Generate JSON and both clients from the same checked-in board app, not a translated route fixture.
-(def- mvc-cli-test-openapi-board ((dir str) (meta str) (board str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((from (list "--file" meta "--routes-from" board)))
+;; The checked-in board app, whose routes and schema the generators read.
+(def- mvc-cli-test-board () -> str "examples/mvc/alienmvc_board.aln")
+
+;; Generate one artifact (kind with its flags) from the board app, not a translated route fixture, and check it.
+(def- mvc-cli-test-board-artifact ((dir str) (kind MvcCliArgs) (name str) (marker str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((meta (sh/path-join dir "metadata.aln")))
     (write-file meta (mvc-cli-test-openapi-meta))
+    (mvc-cli-test-artifact (append (cons "gen" kind) (list "--file" meta "--routes-from" (mvc-cli-test-board)))
+      (sh/path-join dir name) marker)
+    (mvc-cli-test-check (mvc-cli-test-no-stage-p (sys-readdir dir)) "successful generation removes sibling stage")))
+
+;; The board app itself is effectful, and neither an aliased core import nor ordinary helpers change what is generated.
+(def- mvc-cli-test-openapi-board ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((meta (sh/path-join dir "metadata.aln")) (board (mvc-cli-test-board)) (from (list "--file" meta "--routes-from" board)))
     (let ((raw (mvc-cli-test-run (list "./build/alien" "--lib-dir" "lib" "--caps" "none" "--strict-types" "-O2"
                                     "--file" board "--out-elf" (sh/path-join dir "unexpected-board")))))
       (mvc-cli-test-result raw (and (not (fx= (at raw 0) 0)) (s/contains (at raw 2) "Capability error"))
         "effectful board itself cannot compile with --caps none"))
-    (mvc-cli-test-artifact (append (list "gen" "openapi") from) (sh/path-join dir "board.json") "boardctrl_json")
-    (mvc-cli-test-artifact (append (list "gen" "client" "--lang" "ts") from) (sh/path-join dir "board.ts") "Promise<boardpost[]>")
-    (mvc-cli-test-artifact (append (list "gen" "client" "--lang" "aln") from) (sh/path-join dir "board.aln") "/oa-media-json-p")
     (write-file meta (cat "(import mvc.core :as core)\n" (mvc-cli-test-openapi-meta)))
     (let ((r (mvc-cli-test-cli (append (list "gen" "openapi") from))) (helpers (sh/path-join dir "with_helpers.aln")))
       (mvc-cli-test-result r (fx= (at r 0) 0) "staged constructors resolve with an existing aliased core import")
@@ -365,10 +376,10 @@
     (mvc-cli-test-result r (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) message)) message)))
 
 ;; Collision fixtures cover local, generic and macro-generated declarations in the expanded inventory.
-(def- mvc-cli-test-openapi-collisions ((dir str) (meta str) (board str)) -> bool (!io !fs !exec)
-  (let ((from (list "gen" "openapi" "--file" meta "--routes-from" board))
-        (duplicate (sh/path-join dir "duplicate.aln"))
-        (src "(import mvc.schema :as s)\n(s/defschema App (:table-id 20) (:pk id i64))\n"))
+(def- mvc-cli-test-openapi-collisions ((dir str)) -> bool (!io !fs !exec)
+  (let* ((meta (sh/path-join dir "metadata.aln")) (from (list "gen" "openapi" "--file" meta "--routes-from" (mvc-cli-test-board)))
+         (duplicate (sh/path-join dir "duplicate.aln"))
+         (src "(import mvc.schema :as s)\n(s/defschema App (:table-id 20) (:pk id i64))\n"))
     (write-file meta (cat (mvc-cli-test-openapi-meta) "(def- board-routes-table () -> str \"collision\")\n"))
     (mvc-cli-test-openapi-error from "extracted definition board-routes-table")
     (write-file meta (cat (mvc-cli-test-openapi-meta) "(defmacro clash () '(def boardpost-api-fields () -> str \"collision\")) (clash)\n"))
@@ -490,14 +501,11 @@
        (print "[SKIP] generated TS client: node TypeScript stripping not available") t)
       (t (mvc-cli-test-ts-response node dir meta)))))
 
-;; Run the full generator and staging matrix in the same scratch tree as the existing CLI integration suite.
+;; Rejected metadata, the formatter's newline case and both generated clients.
 (def- mvc-cli-test-openapi ((dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((meta (sh/path-join dir "metadata.aln")) (board "examples/mvc/alienmvc_board.aln"))
-    (mvc-cli-test-openapi-board dir meta board)
-    (mvc-cli-test-openapi-collisions dir meta board)
-    (mvc-cli-test-openapi-rejections dir meta)
-    (mvc-cli-test-openapi-newlines dir)
-    (mvc-cli-test-client-responses dir)))
+  (mvc-cli-test-openapi-rejections dir (sh/path-join dir "metadata.aln"))
+  (mvc-cli-test-openapi-newlines dir)
+  (mvc-cli-test-client-responses dir))
 
 ;; Verify CLI commands reject FIFO, symlink loops (ELOOP), and unreadable files (EACCES) cleanly without hanging or trapping.
 (def- mvc-cli-test-io-hardening ((dir str)) -> bool (!io !fs !fs-ro !exec)
@@ -560,27 +568,69 @@
            (mvc-cli-test-result r-h3 (fx= (at r-h3 0) 1) "-h bogus fails closed")))))
 
 ;; Run the CLI against isolated, generated and hand-written fixture apps.
-(def- mvc-cli-test-suite ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((help (mvc-cli-test-cli (list "--help"))) (space (sh/path-join dir "with space")))
+(def- mvc-cli-test-core ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((help (mvc-cli-test-cli (list "--help"))))
     (mvc-cli-test-result help (and (fx= (at help 0) 0) (s/contains (at help 1) "Usage: alien-mvc")) "--help")
-    (mvc-cli-test-check (sys-mkdir space) "private fixture directory with spaces")
-    (mvc-cli-test-negatives space)
-    (mvc-cli-test-io-hardening space)
-    (mvc-cli-test-sec-hardening space)
+    (mvc-cli-test-negatives dir)
+    (mvc-cli-test-io-hardening dir)
+    (mvc-cli-test-sec-hardening dir)
     (mvc-cli-test-collisions)
-    (mvc-cli-test-new space)
-    (mvc-cli-test-scaffold space)
-    (mvc-cli-test-routes space)
-    (mvc-cli-test-module-routes space)
-    (mvc-cli-test-model-and-migration space)
-    (mvc-cli-test-touch space)
-    (mvc-cli-test-app-commands space)
-    (mvc-cli-test-relative-temp space)
-    (mvc-cli-test-toolchain space)
-    (mvc-cli-test-openapi space)
-    (mvc-cli-test-preview space)
-    (print "AlienMVC CLI: all checks passed")
-    0))
+    (mvc-cli-test-new dir)
+    (mvc-cli-test-scaffold dir)
+    (mvc-cli-test-routes dir)
+    (mvc-cli-test-module-routes dir)
+    (mvc-cli-test-model-and-migration dir)
+    (mvc-cli-test-touch dir)
+    (mvc-cli-test-app-commands dir)
+    (mvc-cli-test-relative-temp dir)
+    (mvc-cli-test-toolchain dir)))
+
+;; Every part, in the order of a run without arguments. Parts share nothing but the scratch directory they get.
+(def- mvc-cli-test-parts () -> MvcCliArgs
+  (list "core" "openapi" "openapi-board" "openapi-json" "openapi-ts" "openapi-aln" "openapi-collisions" "preview"))
+
+;; Run the checks of one part.
+(def- mvc-cli-test-part ((name str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (cond
+    ((equal name "core") (mvc-cli-test-core dir))
+    ((equal name "openapi") (mvc-cli-test-openapi dir))
+    ((equal name "openapi-board") (mvc-cli-test-openapi-board dir))
+    ((equal name "openapi-json") (mvc-cli-test-board-artifact dir (list "openapi") "board.json" "boardctrl_json"))
+    ((equal name "openapi-ts")
+     (mvc-cli-test-board-artifact dir (list "client" "--lang" "ts") "board.ts" "Promise<boardpost[]>"))
+    ((equal name "openapi-aln")
+     (mvc-cli-test-board-artifact dir (list "client" "--lang" "aln") "board.aln" "/oa-media-json-p"))
+    ((equal name "openapi-collisions") (mvc-cli-test-openapi-collisions dir))
+    ((equal name "preview") (mvc-cli-test-preview dir))
+    (t (error (cat "[FAIL] mvc_cli_test: no part called " name)))))
+
+;; Run each part; a failed check raises, so the line of a part is printed only when all of its checks passed.
+(def- mvc-cli-test-run-parts ((dir str) (names MvcCliArgs)) -> bool (!io !fs !fs-ro !exec)
+  (if (null names) t
+    (progn
+      (mvc-cli-test-part (car names) dir)
+      (print (cat "AlienMVC CLI " (car names) ": all checks passed"))
+      (mvc-cli-test-run-parts dir (cdr names)))))
+
+;; The parts that the arguments select; nil when they are invalid.
+(def- mvc-cli-test-selected ((args MvcCliArgs)) -> MvcCliArgs
+  (let ((parts (mvc-cli-test-parts)))
+    (cond ((null args) parts)
+          ((and (fx= (len args) 3) (equal (car args) "--part") (equal (nth 2 args) (str (len parts)))
+                (not (null (member (nth 1 args) parts))))
+           (list (nth 1 args)))
+          (t nil))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (sh/with-temp-dir "alien-mvc-cli-test" mvc-cli-test-suite))
+  (let* ((args (cdr (sys-argv))) (parts (mvc-cli-test-selected args)))
+    (if (null parts)
+      (progn (print-err (cat "[FAIL] mvc_cli_test: expected no arguments or --part <name> "
+                             (str (len (mvc-cli-test-parts))) ", got " (str args)))
+             2)
+      (sh/with-temp-dir "alien-mvc-cli-test"
+        (lambda ((dir str)) -> i64
+          (let ((space (sh/path-join dir "with space")))
+            (mvc-cli-test-check (sys-mkdir space) "private fixture directory with spaces")
+            (mvc-cli-test-run-parts space parts)
+            (if (null args) (print "AlienMVC CLI: all checks passed") nil)
+            0))))))

@@ -521,6 +521,16 @@
     (srv/web-server-stop rx)
     ok))
 
+;; The harness may compile the production fixture before this suite runs. Reuse it only for the exact generated source;
+;; standalone runs, missing fixtures and source differences still do the original full compilation with the same flags.
+(def- build-prod-fixture ((tmp-root str) (src str) (bin str)) -> (tuple i64 str str) (!fs !fs-ro !exec)
+  (let ((built-src (sh/getenv "ALIEN_MVC_PROD_SOURCE")) (built-bin (sh/getenv "ALIEN_MVC_PROD_BINARY")))
+    (if (and (not (null built-src)) (not (null built-bin)) (sh/file-p built-src) (sh/exec-p built-bin)
+             (equal (read-file src) (read-file built-src)))
+      (if (sh/cp-file built-bin bin) (vec 0 "" "") (vec 1 "" "could not copy prebuilt production fixture"))
+      (exec-owned (append (list "./build/alien") (compiler-options tmp-root)
+                    (list "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" src "--out-elf" bin))))))
+
 ;; Run full SaaS workflow (DurableTier2Sync blob upload/download, transactional outbox mail,
 ;; live signed webhook delivery, /metrics counter increment, and alien-mvc new --prod compile+self-test).
 (def- test-full-saas-and-cli-prod ((tmp-root str) (cert str) (priv str) (pub str))
@@ -609,9 +619,7 @@
          (cli-new (exec-owned (list "./build/alien-mvc" "new" "saasprod" "--prod" "--dir" tmp-root)))
          (prod-app (cat tmp-root "/saasprod/app.aln"))
          (prod-bin (cat tmp-root "/saasprod/app"))
-         (cli-build (exec-owned (append (list "./build/alien") (compiler-options tmp-root)
-                                  (list "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
-                                    "--file" prod-app "--out-elf" prod-bin))))
+         (cli-build (build-prod-fixture tmp-root prod-app prod-bin))
          (cli-run (if (fx= (at cli-build 0) 0) (exec-owned (list prod-bin "--" "--self-test")) cli-build))
          ;; HIGH-1 & M-3: serve mode MUST fail closed with exit 1 when secret is unset/short or TLS cert/key missing
          (srv-unset (if (fx= (at cli-build 0) 0)
