@@ -346,5 +346,53 @@
          (f/chk "final singleton run" (ft/fpsummary-eq (pages-sum split final 1 1 nil (mk0) (ft/fpsummary-empty))
                                                       (oracle split final))))))
 
+;; Each forged tree changes one invariant only; its valid counterpart must still be accepted.
+(def- invariant-pair ((name str) (good ft/FpTree) (bad ft/FpTree)) -> bool
+  (and (f/want (cat name ": valid tree") 1 (if (ft/fpt-check-invariants good) 1 0))
+       (f/want (cat name ": damaged tree") 0 (if (ft/fpt-check-invariants bad) 1 0))))
+
+;; Test-only corruption of an existing boxed tree, preserving its nominal tag and field types.
+(def- corrupt-tree ((tr ft/FpTree) (root ft/FpNode) (nodes i64)) -> ft/FpTree
+  (funcall vec-set (funcall vec-set tr 1 root) 2 nodes))
+
+;; Pin independent count, XOR, exact-prefix and admission-node-count checks, not just valid trees.
+(def- damaged-trees () -> bool
+  (let* ((leaf (two-key-tree (mk0) (mk0))) (inner (both-tree (change (none) (pks 1 65) 1))))
+    (and
+      (match (ft/fptree-root leaf)
+        ((ft/FpLeaf p c x es)
+         (and (invariant-pair "leaf count" leaf (corrupt-tree leaf (ft/FpLeaf p (fx+ c 1) x es) 1))
+              (invariant-pair "leaf XOR" leaf
+                (corrupt-tree leaf (ft/FpLeaf p c (rg/rowdigest-zero) es) 1))
+              (invariant-pair "leaf exact prefix" leaf
+                (corrupt-tree leaf (ft/FpLeaf (ft/make-prefix 15 (mk0)) c x es) 1))
+              (invariant-pair "admission node count" leaf
+                (corrupt-tree leaf (ft/fptree-root leaf) 2))))
+        (_ (error "FAIL: expected leaf control")))
+      (match (ft/fptree-root inner)
+        ((ft/FpInner p c x ch)
+         (let* ((ks (map-keys ch)) (a (car ks)) (b (car (cdr ks)))
+                (swapped (put (put ch a (get ch b)) b (get ch a))))
+           (and (invariant-pair "inner count" inner
+                  (corrupt-tree inner (ft/FpInner p (fx+ c 1) x ch) (ft/fptree-node-count inner)))
+                (invariant-pair "inner XOR" inner
+                  (corrupt-tree inner (ft/FpInner p c (rg/digest-xor x (rg/make-rowdigest 1 0)) ch)
+                                (ft/fptree-node-count inner)))
+                (invariant-pair "child digit slot" inner
+                  (corrupt-tree inner (ft/FpInner p c x swapped) (ft/fptree-node-count inner))))))
+        (_ (error "FAIL: expected inner control"))))))
+
+;; Negative page sizes are bad arguments; an inactive out-of-range cursor is ignored exactly.
+(def- cursor-arguments () -> bool
+  (let* ((tr (two-key-tree (mk0) (mk0))) (q (ft/prefix-root)) (invalid (mk -1 0))
+         (want (list (ft/make-leafentry (mk0) (rg/unmix-pk (mk0)) (rg/make-rowdigest 33 44)))))
+    (and (f/chk "positive page control" (equal (ft/fpt-range-after tr q nil (mk0) 1) (res/Ok want)))
+         (f/want "negative page size" 2 (code (ft/fpt-range-after tr q nil (mk0) -1)))
+         (f/chk "inactive invalid cursor returns the complete page"
+                (equal (ft/fpt-range-after tr q nil invalid 1) (res/Ok want)))
+         (f/want "active invalid cursor" 2 (code (ft/fpt-range-after tr q t invalid 1))))))
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
-(def main () -> i64 (if (and (g-split-runs) (g-prefixes) (g-split-merge) (g-nested) (g-fast-path-regressions)) 0 1))
+(def main () -> i64
+  (if (and (damaged-trees) (cursor-arguments) (g-split-runs) (g-prefixes) (g-split-merge)
+           (g-nested) (g-fast-path-regressions)) 0 1))

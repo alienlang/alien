@@ -625,8 +625,49 @@
            (_ (error "FAIL: no request after bounded receive")))))
       (_ (error "FAIL: no initial push")))))
 
+;; A rows cursor is validated only when active, with an exact successful payload beside the refusal.
+(def- inactive-cursor () -> bool
+  (let* ((row (body-row 1 3)) (b (with-rows (replica 2 (list (body-table))) 1 (list row)))
+         (q (ft/prefix-root)) (bad (rg/make-mixedkey -1 0))
+         (go (lambda ((active bool)) -> sy/RespondResult
+               (ask b (list (sy/ReqRows 1 q active bad)) (ROOMY))))
+         (good (go nil)) (refused (go t)))
+    (cases :check
+      ("inactive cursor status" 0 (status good))
+      ("inactive cursor exact page"
+       (equal (part-items good) (list (sy/AnsRows 1 q (list row) nil))))
+      ("active invalid cursor status" 6 (status refused))
+      ("active invalid cursor exact refusal"
+       (and (null (part-items refused)) (not (sy/respondresult-changed refused))
+            (equal (sy/respondresult-replica refused) b))))))
+
+;; Three present rows leave exactly room bytes; the next query asks for one absent marker.
+(def- absent-page ((room i64)) -> sy/RespondResult
+  (let* ((empty (body-row 1 0)) (unit (sy/sync-row-est-bytes empty))
+         (payload (fx- (fx- (sy/SYNC-MAX-ROW-BYTES) room) (fx* 3 unit))) (share (fx/ payload 3))
+         (rows (list (body-row 1 share) (body-row 2 share)
+                     (body-row 3 (fx- payload (fx* 2 share)))))
+         (b (with-rows (replica 2 (list (body-table))) 1 rows)))
+    (ask b (list (sy/ReqRowsFor 1 (ordered-keys b)) (sy/ReqRowsFor 1 (list 99999))) (ROOMY))))
+
+;; An absent marker costs 16 budget bytes: exactly 16 succeeds, 15 produces the precise retry tag.
+(def- absent-byte-border () -> bool
+  (let ((full (absent-page 16)) (short (absent-page 15)))
+    (cases :check
+      ("absent marker exact-fit status" 0 (status full))
+      ("absent marker exact-fit output"
+       (match (part-items full)
+         ((list (sy/AnsRowsFor 1 its nil) (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent 99999)) nil))
+          (fx= (len its) 3)) (_ nil)))
+      ("absent marker one-byte-short status" 0 (status short))
+      ("absent marker one-byte-short output"
+       (match (part-items short)
+         ((list (sy/AnsRowsFor 1 its nil) (sy/AnsRetry 5 1 q))
+          (and (fx= (len its) 3) (equal q (ft/prefix-root)))) (_ nil))))))
+
 ;; Run every group; 0 iff all pass.
 (def main () -> i64
-  (if (and (charge-bounds) (chunk-sizes) (widest-row) (joined-row-limit) (page-borders) (refused-push) (repeated-passes)
-           (second-table) (growing-push) (partial-push-queries)
+  (if (and (inactive-cursor) (absent-byte-border) (charge-bounds) (chunk-sizes) (widest-row)
+           (joined-row-limit) (page-borders) (refused-push) (repeated-passes) (second-table)
+           (growing-push) (partial-push-queries)
            (growing-answer) (late-fault) (responder-heap-prefix) (requester-heap-prefix)) 0 1))
