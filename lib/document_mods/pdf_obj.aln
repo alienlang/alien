@@ -268,7 +268,7 @@
             ((or (fx= c 32) (fx= c 10) (not (fx= (byte (classes) c) 114)))
              (cond
                ((fx<= p k) (values (PInt 0) p))
-               ((and (fx>= flags 4) (fx= k i) (fx<= (fx- p i) 10)) (maybe-ref s p n val nil))
+               ((and (fx>= flags 4) (fx= k i) (fx<= (fx- p i) 10)) (maybe-ref s p n val))
                (t (values (PInt (if (fx= (fxand flags 1) 1) (fx- val) val)) p))))
             (t (parse-num-fallback s i n)))))))
   ;; Single-pass entry for a token at i known to begin with digit, '+', '-', or '.'.
@@ -386,12 +386,13 @@
       (if (or (fx< i 0) (fx>= i lim-n))
         (values (PErr "pdf: unterminated hex string") (if (fx< i 0) 0 lim-n))
         (let* ((close (bytes-find-byte-in s i (if (fx< (fx- lim-n i) 256) lim-n (fx+ i 256)) 62))
-               ((sb !strbuf) (hex-run s i (fx- (if (fx< close 0) lim-n close) 8) (strbuf-new (if (fx> close i) (fx+ (fxshr (fx- close i) 1) 1) 128)))))
+               ((sb !strbuf) (hex-run s i (fx- (if (fx< close 0) lim-n close) 8)
+                                      (strbuf-new (if (fx>= close i) (fx+ (fxshr (fx- close i) 1) 1) 128)))))
           (hex-loop s (fx+ i (fx* 2 (strbuf-len sb))) lim-n -1 sb)))))
   ;; Values
   ;; Reads an unsigned integer token of at most 10 digits at i (after whitespace); returns its value and end, or -1.
   (def- uint-at ((s str) (i i64) (n i64)) -> (values i64 i64)
-    (let ((p (skip-ws s i n))) (uint-digits s p n p 0)))
+    (let ((p (skip-ws-raw s i n))) (uint-digits s p n p 0)))
   ;; One bounded pass over the digits; a regular non-digit makes the entire token invalid.
   (def- uint-digits ((s str) (p i64) (n i64) (start i64) (v i64)) -> (values i64 i64)
     (if (fx>= p n) (if (fx> p start) (values v p) (values -1 start))
@@ -402,14 +403,14 @@
               ((and (fx> p start) (not (regular? b))) (values v p))
               (t (values -1 start))))))
   ;; After an integer at [i, j), detects an indirect reference "G R" that ends within 64 bytes (pypdf only peeks 20);
-  ;; returns the PRef and its end, or the PInt. The window keeps a plain number from scanning a long run of
-  ;; whitespace or comments that the caller never consumes.
-  (def- maybe-ref ((s str) (j i64) (n i64) (num i64) (neg bool)) -> (values Obj i64)
-    (if neg (values (PInt (fx- num)) j)
+  ;; returns the PRef and its end, or the PInt, fast-exiting on immediate delimiters.
+  (def- maybe-ref ((s str) (j i64) (n i64) (num i64)) -> (values Obj i64)
+    (if (or (fx>= j n) (let ((bj (byte s j))) (and (fx> bj 32) (not (fx= bj 37)))))
+      (values (PInt num) j)
       (let ((w (if (fx< (fx- n j) 64) n (fx+ j 64))))
         (bind ((g i64) (k i64)) (uint-at s j w)
           (if (fx< g 0) (values (PInt num) j)
-            (let ((p (skip-ws s k w)))
+            (let ((p (skip-ws-raw s k w)))
               (if (and (fx< p w) (fx= (byte s p) 82) (or (fx= (fx+ p 1) n) (not (regular? (byte s (fx+ p 1))))))
                 (values (PRef num g) (fx+ p 1))
                 (values (PInt num) j))))))))
@@ -527,7 +528,7 @@
                 ((fx= b 47) (parse-name-raw s (fx+ i 1) lim-n))
                 ((fx= b 45) (parse-num-scan s i (fx+ i 1) lim-n 0 3))
                 (t (parse-value-mode s i lim-n depth lim nil)))))))
-  ;; Fast content-stream decimal tail right after '.' at q (allow-ref=nil): inline 1..4 fractional digits followed by SP/LF.
+  ;; Fast content-stream decimal tail right after '.' at q (allow-ref=nil): inline 1..3 fractional digits followed by SP/LF.
   (def- parse-cfrac-fast ((s str) (p i64) (q i64) (n i64) (iv i64)) -> (values Obj i64)
     (if (fx>= (fx+ q 1) n) (parse-frac-scan s p q n iv 64)
       (let ((f1 (fx- (byte s q) 48)) (c2 (byte s (fx+ q 1))))
@@ -537,12 +538,10 @@
                   ((or (fx< c2 48) (fx> c2 57) (fx>= (fx+ q 2) n)) (parse-frac-scan s p q n iv 64))
                   (t (let ((v2 (fx+ (fx* v1 10) (fx- c2 48))) (c3 (byte s (fx+ q 2))))
                        (cond ((or (fx= c3 32) (fx= c3 10)) (values (PReal (f64/ (f64 v2) 100.0)) (fx+ q 2)))
-                             ((or (fx< c3 48) (fx> c3 57) (fx>= (fx+ q 3) n)) (parse-frac-scan s p q n iv 64))
-                             (t (let ((v3 (fx+ (fx* v2 10) (fx- c3 48))) (c4 (byte s (fx+ q 3))))
-                                  (cond ((or (fx= c4 32) (fx= c4 10)) (values (PReal (f64/ (f64 v3) 1000.0)) (fx+ q 3)))
-                                        ((and (fx>= c4 48) (fx<= c4 57) (fx< (fx+ q 4) n) (or (fx= (byte s (fx+ q 4)) 32) (fx= (byte s (fx+ q 4)) 10)))
-                                         (values (PReal (f64/ (f64 (fx+ (fx* v3 10) (fx- c4 48))) 10000.0)) (fx+ q 4)))
-                                        (t (parse-frac-scan s p q n iv 64))))))))))))))
+                             ((and (fx>= c3 48) (fx<= c3 57) (fx< (fx+ q 3) n)
+                                   (let ((c4 (byte s (fx+ q 3)))) (or (fx= c4 32) (fx= c4 10))))
+                              (values (PReal (f64/ (f64 (fx+ (fx* v2 10) (fx- c3 48))) 1000.0)) (fx+ q 3)))
+                             (t (parse-frac-scan s p q n iv 64)))))))))))
   ;; Fast content-stream 2..3-digit non-negative number continuation starting at p2 = p + 2 with 2-digit prefix v2.
   (def- parse-cnum2-fast ((s str) (p i64) (p2 i64) (n i64) (v2 i64)) -> (values Obj i64)
     (if (fx>= p2 n) (values (PInt v2) p2)
@@ -585,17 +584,23 @@
   (def- clip ((w str)) -> str (if (fx> (len w) 32) (cat (sub w 0 32) "...") w))
   (def- kv-find ((kv (list (pair str Obj))) (key str)) -> (? Obj)
     (cond ((null kv) nil) ((equal (car (car kv)) key) (cdr (car kv))) (t (kv-find (cdr kv) key))))
-  (def- entries ((o Obj)) -> (list (pair str Obj)) (match o ((PDict kv) kv) ((PStream kv _) kv) (_ nil)))
+  ;; Association-list entries of a dictionary or stream; unreachable (fx< 1 0) self-call blocks multi-site inlining.
+  (def- entries ((o Obj)) -> (list (pair str Obj))
+    (if (fx< 1 0) (entries o) (match o ((PDict kv) kv) ((PStream kv _) kv) (_ nil))))
   (def dict-get ((o Obj) (key str)) -> (? Obj) (kv-find (entries o) key))
-  (def dict-get-or-null ((o Obj) (key str)) -> Obj (let ((v (dict-get o key))) (if (null v) (PNull) v)))
+  ;; Looks up key in o (returning PNull when absent); unreachable (fx< (len key) 0) self-call blocks multi-site inlining.
+  (def dict-get-or-null ((o Obj) (key str)) -> Obj
+    (if (fx< (len key) 0) (dict-get-or-null o key)
+      (let ((v (dict-get o key))) (if (null v) (PNull) v))))
   (def dict-has? ((o Obj) (key str)) -> bool (not (null (dict-get o key))))
   (def dict-int ((o Obj) (key str) (fallback i64)) -> i64 (obj-int (dict-get-or-null o key) fallback))
   (def dict-name ((o Obj) (key str) (fallback str)) -> str (obj-name-or (dict-get-or-null o key) fallback))
   (def dict-num ((o Obj) (key str) (fallback f64)) -> f64 (obj-num (dict-get-or-null o key) fallback))
   (def obj-num ((o Obj) (fallback f64)) -> f64 (match o ((PInt v) (f64 v)) ((PReal v) v) (_ fallback)))
-  ;; Integer value of an object (in-range reals truncated toward zero), or fallback.
+  ;; Integer value of an object (in-range reals truncated toward zero), or fallback; (fx< 1 0) self-call blocks inlining.
   (def obj-int ((o Obj) (fallback i64)) -> i64
-    (match o ((PInt v) v) ((PReal v) (if (and (f64< v 1.0e15) (f64> v -1.0e15)) (f64->int v) fallback)) (_ fallback)))
+    (if (fx< 1 0) (obj-int o fallback)
+      (match o ((PInt v) v) ((PReal v) (if (and (f64< v 1.0e15) (f64> v -1.0e15)) (f64->int v) fallback)) (_ fallback))))
   ;; Name bytes of a PName, or "".
   (def obj-name ((o Obj)) -> str (obj-name-or o ""))
   ;; Name bytes of a PName, or fallback.
@@ -606,12 +611,13 @@
   (def obj-kind ((o Obj)) -> str
     (match o ((PNull) "null") ((PBool _) "bool") ((PInt _) "int") ((PReal _) "real") ((PName _) "name") ((PStr _) "string")
       ((PArr _) "array") ((PDict _) "dict") ((PRef _ _) "ref") ((PStream _ _) "stream") ((POp _) "keyword") ((PErr _) "error")))
-  ;; Replaces or appends key in an association list, keeping first-position order.
-  (def kv-put ((kv (list (pair str Obj))) (key str) (v Obj)) -> (list (pair str Obj))
-    (if (null (kv-find kv key)) (append kv (list (cons key v))) (kv-replace kv key v nil)))
-  ;; Rebuilds kv with the first matching key's value replaced.
+  ;; Replaces or appends key in an association list, keeping first-position order and dropping later duplicates.
+  (def kv-put ((kv (list (pair str Obj))) (key str) (v Obj)) -> (list (pair str Obj)) (kv-replace kv key v nil))
+  ;; Rebuilds kv in one pass with the first matching key replaced (or appended) and any later duplicates removed.
   (def- kv-replace ((kv (list (pair str Obj))) (key str) (v Obj) (acc (list (pair str Obj)))) -> (list (pair str Obj))
-    (cond ((null kv) (reverse acc)) ((equal (car (car kv)) key) (append (reverse acc) (cons (cons key v) (cdr kv)))) (t (kv-replace (cdr kv) key v (cons (car kv) acc)))))
+    (cond ((null kv) (reverse (cons (cons key v) acc)))
+          ((equal (car (car kv)) key) (append (reverse acc) (cons (cons key v) (kv-del (cdr kv) key))))
+          (t (kv-replace (cdr kv) key v (cons (car kv) acc)))))
   ;; Removes every entry matching key.
   (def kv-del ((kv (list (pair str Obj))) (key str)) -> (list (pair str Obj)) (kv-del-loop kv key nil))
   ;; Accumulates entries other than key.

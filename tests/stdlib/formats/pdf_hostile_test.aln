@@ -871,12 +871,277 @@
                                ((r/Err _) nil))))
                      (if (and r1 r2) "OK" "BAD_OBJSTM"))) b))))
 
+;; Packs 9-bit literal LZW codes for a short (< 250 B) payload s followed by EOD 257.
+(def- lzw-lit9 ((s str) (i i64) (acc i64) (nb i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= nb 8)
+     (let ((sh (fx- nb 8)))
+       (lzw-lit9 s i (fxand acc (fx- (fxshl 1 sh) 1)) sh (strbuf-push-byte! sb (fxand (fxshr acc sh) 255)))))
+    ((fx= i -1) (lzw-lit9 s 0 (fxor (fxshl acc 9) 256) (fx+ nb 9) sb))
+    ((fx< i (len s)) (lzw-lit9 s (fx+ i 1) (fxor (fxshl acc 9) (byte s i)) (fx+ nb 9) sb))
+    ((fx= i (len s)) (lzw-lit9 s (fx+ i 1) (fxor (fxshl acc 9) 257) (fx+ nb 9) sb))
+    (t (strbuf-to-str (if (fx> nb 0) (strbuf-push-byte! sb (fxand (fxshl acc (fx- 8 nb)) 255)) sb)))))
+
+;; Builds a 64-section classic /Prev chain where each section names /XRefStm (p3 - k) across 64 leading spaces.
+(def- ws-xrefstm-chain () -> str
+  (let* ((hdr "%PDF-1.7\n")
+         (o1 (th/pdf-object 1 "<< /Type /Catalog /Pages 2 0 R >>"))
+         (o2 (th/pdf-object 2 "<< /Type /Pages /Kids [] /Count 0 >>"))
+         (p1 (len hdr)) (p2 (fx+ p1 (len o1))) (pad (th/rep " " 70)) (p3 (fx+ (fx+ p2 (len o2)) (len pad)))
+         (rows (cat (bytes-byte 1) (bytes-byte p1) (bytes-byte 0) (bytes-byte 1) (bytes-byte p2) (bytes-byte 0)))
+         (xs (th/pdf-object 3 (th/pdf-stream "/Type /XRef /W [1 1 1] /Size 2 /Root 1 0 R /Filter /FlateDecode"
+                                             (pf/flate-encode (cat rows (th/rep (bytes-byte 0) 594)) 9))))
+         (base (cat hdr o1 o2 pad xs)))
+    (ws-xrefstm-secs (strbuf-push-str! (strbuf-new 8192) base) p1 p2 p3 0 64 -1)))
+
+;; Appends n classic xref sections with whitespace-shifted /XRefStm offsets onto sb.
+(def- ws-xrefstm-secs ((sb !strbuf) (p1 i64) (p2 i64) (p3 i64) (k i64) (n i64) (prev i64)) -> str
+  (if (fx>= k n)
+    (strbuf-to-str (strbuf-push-str! sb (cat "startxref\n" (str prev) "\n%%EOF\n")))
+    (let* ((off (strbuf-len sb))
+           (sec (cat "xref\n0 3\n0000000000 65535 f\r\n" (th/pdf-offset p1) " 00000 n\r\n" (th/pdf-offset p2) " 00000 n\r\n"
+                     "trailer\n<< /Size 3 /Root 1 0 R /XRefStm " (str (fx- p3 k))
+                     (if (fx< prev 0) "" (cat " /Prev " (str prev))) " >>\n")))
+      (ws-xrefstm-secs (strbuf-push-str! sb sec) p1 p2 p3 (fx+ k 1) n off))))
+
+;; Builds a 2,000-item outline chain whose items all share one indirect 20 KiB UTF-16BE /Title string.
+(def- shared-title-outlines () -> str
+  (let* ((u16 (cat (bytes-byte 254) (bytes-byte 255) (th/rep (cat (bytes-byte 0) "T") 10000)))
+         (items (shared-outline-items 5 2000 nil)))
+    (raw-doc (append (list "<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R >>"
+                           "<< /Type /Pages /Kids [] /Count 0 >>"
+                           "<< /Type /Outlines /First 5 0 R /Count 2000 >>"
+                           (po/hex-encode u16))
+                     items)
+             "")))
+
+;; Outline item bodies 5..5+n-1 sharing /Title 4 0 R.
+(def- shared-outline-items ((k i64) (rem i64) (acc (list str))) -> (list str)
+  (if (fx<= rem 0) (reverse acc)
+    (shared-outline-items (fx+ k 1) (fx- rem 1)
+                          (cons (cat "<< /Title 4 0 R /Parent 3 0 R"
+                                     (if (fx> rem 1) (cat " /Next " (str (fx+ k 1)) " 0 R") "") " >>") acc))))
+
+;; Regressions for 61-bit xref overflow, whitespace-aliased /XRefStm, nested EOD/ws chain bombs, and shared indirect dicts.
+(def- xref-and-bomb-hardening-cases ((b i64)) -> (list bool) (!io !try)
+  (let* ((lim (po/default-limits))
+         (tlim (tight))
+         (z2 (pf/flate-encode (pf/flate-encode (th/rep " " 1048576) 9) 9))
+         (ws-bomb (doc-with-content (th/pdf-stream "/Filter [/FlateDecode /FlateDecode]" (cat z2 (th/rep " " 20000)))))
+         (eod-bomb (doc-with-content (th/pdf-stream "/Filter [/LZWDecode /FlateDecode /FlateDecode]"
+                                                    (cat (lzw-lit9 z2 -1 0 0 (strbuf-new 128)) (th/rep "X" 20000)))))
+         (rl-step (cat (bytes-byte 129) "A" (bytes-byte 128)))
+         (rl-chain (list (cons "RL" (po/PNull)) (cons "RL" (po/PNull)) (cons "RL" (po/PNull)) (cons "RL" (po/PNull))))
+         (ws-xstm (ws-xrefstm-chain))
+         (shared-act (shared-action-doc))
+         (shared-cnt (raw-doc (list "<< /Type /Catalog /Pages 2 0 R >>"
+                                    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+                                    "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"
+                                    (cat "[" (th/rep "5 0 R " 4096) "]")
+                                    (cat "<< " (string-join (junk-pairs 0 4096 nil) " ") " >>"))
+                              ""))
+         (shared-ttl (shared-title-outlines))
+         (kids-err (raw-doc (append (list "<< /Type /Catalog /Pages 2 0 R >>"
+                                          "<< /Type /Pages /Kids 3 0 R /Count 1 >>")
+                                    (chain-bodies 3 40 nil))
+                            ""))
+         (glued-row (let ((head (cat "%PDF-1.7\n" (th/pdf-object 1 "<< /Type /Catalog /Pages 2 0 R >>")
+                                     (th/pdf-object 2 "<< /Type /Pages /Kids [] /Count 0 >>"))))
+                      (cat head "xref\n0 2\n0000000000 65535 f\r\n0000000009 00000 ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n"
+                           (str (len head)) "\n%%EOF\n")))
+         (repair-cap-stm (let* ((inner "500 0 6 11 (over-cap) (ok)")
+                                (o3 (th/pdf-object 3 (th/pdf-stream "/Type /ObjStm /N 2 /First 11" inner))))
+                           (cat "%PDF-1.7\n" (th/pdf-object 1 "<< /Type /Catalog /Pages 2 0 R >>")
+                                (th/pdf-object 2 "<< /Type /Pages /Kids [] /Count 0 >>") o3 "%%EOF\n"))))
+    (list (check "/W with 18-digit negative ints rejected without fixnum wrap" "pdf: malformed /W"
+                 (lambda () -> str (strict-err (bad-w "[-999999999999999999 -999999999999999999 -999999999999999999]") tlim)) b)
+          (check "/W with fractional real rejected" "pdf: malformed /W"
+                 (lambda () -> str (strict-err (bad-w "[1.5 1 1]") tlim)) b)
+          (check "odd-length /Index rejected" "pdf: malformed /Index"
+                 (lambda () -> str
+                   (let* ((hdr "%PDF-1.7\n") (o1 (th/pdf-object 1 "<< /Type /Catalog >>")) (x2 (len (cat hdr o1)))
+                          (o2 (th/pdf-object 2 (th/pdf-stream "/Type /XRef /W [1 1 1] /Size 2 /Index [0 1 5] /Root 1 0 R" "aaa"))))
+                     (strict-err (cat hdr o1 o2 "startxref\n" (str x2) "\n%%EOF\n") tlim))) b)
+          (check "single-pair /Index [0 999999999999999999] under huge max-xref rejected without fx* wrap"
+                 "pdf: too many cross-reference entries"
+                 (lambda () -> str
+                   (let* ((hdr "%PDF-1.7\n") (o1 (th/pdf-object 1 "<< /Type /Catalog >>")) (x2 (len (cat hdr o1)))
+                          (o2 (th/pdf-object 2 (th/pdf-stream "/Type /XRef /W [1 1 1] /Size 2 /Index [0 999999999999999999] /Root 1 0 R" "aaa")))
+                          (huge-lim (po/limits-with-max-xref tlim 1000000000000000000)))
+                     (strict-err (cat hdr o1 o2 "startxref\n" (str x2) "\n%%EOF\n") huge-lim))) b)
+          (check "negative /Size in xref stream without /Index rejected" "pdf: too many cross-reference entries"
+                 (lambda () -> str
+                   (let* ((hdr "%PDF-1.7\n") (o1 (th/pdf-object 1 "<< /Type /Catalog >>")) (x2 (len (cat hdr o1)))
+                          (o2 (th/pdf-object 2 (th/pdf-stream "/Type /XRef /W [1 1 1] /Size -5 /Root 1 0 R" "aaa"))))
+                     (strict-err (cat hdr o1 o2 "startxref\n" (str x2) "\n%%EOF\n") tlim))) b)
+          (check "classic xref row glued to trailer keyword rejected" "pdf: malformed cross-reference table"
+                 (lambda () -> str (strict-err glued-row tlim)) b)
+          (check "64 whitespace-shifted /XRefStm offsets deduplicated under 1000 B total limit" "OK"
+                 (lambda () -> str (strict-err ws-xstm (po/limits-with-max-total tlim 1000))) b)
+          (check "nested Flate bomb padded with 20 KB trailing spaces still capped" "pdf: decoded stream exceeds limit"
+                 (lambda () -> str (full-read ws-bomb lim)) b)
+          (check "nested LZW+Flate bomb padded with 20 KB post-EOD junk still capped" "pdf: decoded stream exceeds limit"
+                 (lambda () -> str (full-read eod-bomb lim)) b)
+          (check "multi-step RunLength chain capped once cumulative intermediate work exceeds 2x max-out"
+                 "pdf: decoded stream exceeds limit"
+                 (lambda () -> str (match (pf/decode-chain rl-step rl-chain 128) ((r/Ok _) "OK") ((r/Err e) e))) b)
+          (check "page-annots memoizes shared 4096-key /A action dictionary" "OK 1"
+                 (lambda () -> str (full-read shared-act tlim)) b)
+          (check "contents-join memoizes 4096 shared non-stream dictionary refs" "OK 1"
+                 (lambda () -> str (full-read shared-cnt tlim)) b)
+          (check "outlines memoizes shared 20 KiB UTF-16BE /Title across 2000 items" "OK 2000"
+                 (lambda () -> str (outline-read shared-ttl tlim)) (fx* b 4))
+          (check "/Kids indirect reference chain error propagated instead of empty pages" "pdf: reference chain too long"
+                 (lambda () -> str (full-read kids-err tlim)) b)
+          (check "max-pages negative and >2^58 limits clamped without fixnum overflow" "OK"
+                 (lambda () -> str
+                   (let ((s (sample-doc)))
+                     (if (and (equal (full-read s (po/limits-with-max-pages tlim -1)) "pdf: too many pages")
+                              (equal (full-read s (po/limits-with-max-pages tlim 500000000000000000)) "OK 2"))
+                       "OK" "BAD_MAX_PAGES"))) b)
+          (check "repaired ObjStm enforces limits-max-objects cap" "OK"
+                 (lambda () -> str
+                   (match (rd/open-limited repair-cap-stm (po/limits-with-max-objects tlim 100))
+                     ((r/Ok d) (if (and (equal (po/obj-str (rd/load d 6) "") "ok")
+                                        (equal (po/obj-kind (rd/load d 500)) "null"))
+                                 "OK" "LEAKED_OVER_CAP"))
+                     ((r/Err e) e))) b)
+          (check "oversized >16 MiB binary /Info Title returns nil without raising" "OK"
+                 (lambda () -> str
+                   (let* ((big (cat (bytes-byte 127) (th/rep "a" 16777220)))
+                          (pdf-s (cat "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                                      "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+                                      "3 0 obj\n<< /Title (" big ") >>\nendobj\n"
+                                      "trailer\n<< /Root 1 0 R /Info 3 0 R >>\n%%EOF\n")))
+                     (match (rd/open pdf-s)
+                       ((r/Ok d) (if (and (null (rd/info-field d "Title")) (null (rd/metadata d))) "OK" "UNEXPECTED_TITLE"))
+                       ((r/Err e) e)))) (fx* b 40)))))
+
+;; Minimal RunLength encoder (repeats >= 2, literals otherwise) followed by EOD 128.
+(def- rl-enc ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 128))
+    (let* ((b (byte s i)) (r (rl-run s i n b 0)))
+      (if (fx>= r 2)
+        (rl-enc s (fx+ i r) n (strbuf-push-byte! (strbuf-push-byte! sb (fx- 257 r)) b))
+        (let ((l (rl-lit s i n 0)))
+          (rl-enc s (fx+ i l) n (strbuf-push-slice! (strbuf-push-byte! sb (fx- l 1)) s i (fx+ i l))))))))
+
+;; Length of a constant-byte run starting at s[i] (capped at 128).
+(def- rl-run ((s str) (i i64) (n i64) (b i64) (k i64)) -> i64
+  (if (or (fx>= (fx+ i k) n) (fx>= k 128) (not (fx= (byte s (fx+ i k)) b))) k (rl-run s i n b (fx+ k 1))))
+
+;; Length of a non-repeating literal run starting at s[i] (capped at 128).
+(def- rl-lit ((s str) (i i64) (n i64) (k i64)) -> i64
+  (if (or (fx>= (fx+ i k) n) (fx>= k 128)
+          (and (fx< (fx+ (fx+ i k) 1) n) (fx= (byte s (fx+ i k)) (byte s (fx+ (fx+ i k) 1)))))
+    (if (fx= k 0) 1 k)
+    (rl-lit s i n (fx+ k 1))))
+
+;; Wraps s solely in RunLength literal runs + EOD 128 so step 0 preserves full input length.
+(def- rl-lits ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 128))
+    (let* ((k (if (fx> (fx- n i) 128) 128 (fx- n i))) (e (fx+ i k)))
+      (rl-lits s e n (strbuf-push-slice! (strbuf-push-byte! sb (fx- k 1)) s i e)))))
+
+;; Seeds the LZW encoder dictionary with single-byte entries 0..255.
+(def- lzw-seed ((k i64) (m (map str i64))) -> (map str i64)
+  (if (fx>= k 256) m (lzw-seed (fx+ k 1) (put m (bytes-byte k) k))))
+
+;; Flushes the final LZW bit buffer with trailing zero pad bits.
+(def- lzw-finish ((acc i64) (nb i64) (sb !strbuf)) -> str
+  (if (fx>= nb 8)
+    (let ((sh (fx- nb 8)))
+      (lzw-finish (fxand acc (fx- (fxshl 1 sh) 1)) sh (strbuf-push-byte! sb (fxand (fxshr acc sh) 255))))
+    (strbuf-to-str (if (fx> nb 0) (strbuf-push-byte! sb (fxand (fxshl acc (fx- 8 nb)) 255)) sb))))
+
+;; Minimal PDF LZW encoder (EarlyChange=1) starting with clear code 256 and ending with EOD 257.
+(def- lzw-enc-loop ((s str) (i i64) (n i64) (cur str) (dict (map str i64)) (next i64) (w i64) (acc i64) (nb i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= nb 8)
+     (let ((sh (fx- nb 8)))
+       (lzw-enc-loop s i n cur dict next w (fxand acc (fx- (fxshl 1 sh) 1)) sh (strbuf-push-byte! sb (fxand (fxshr acc sh) 255)))))
+    ((fx= i -1) (lzw-enc-loop s 0 n cur dict next w (fxor (fxshl acc w) 256) (fx+ nb w) sb))
+    ((fx>= i n)
+     (if (fx> (len cur) 0)
+       (lzw-enc-loop s (fx+ i 1) n "" dict next w (fxor (fxshl acc w) (get-or dict cur 0)) (fx+ nb w) sb)
+       (lzw-finish (fxor (fxshl acc w) 257) (fx+ nb w) sb)))
+    (t (let* ((ch (sub s i (fx+ i 1))) (cand (cat cur ch)))
+         (if (or (fx= (len cur) 0) (has dict cand))
+           (lzw-enc-loop s (fx+ i 1) n cand dict next w acc nb sb)
+           (let* ((a1 (fxor (fxshl acc w) (get-or dict cur 0))) (n1 (fx+ nb w))
+                  (w1 (if (or (fx= next 511) (fx= next 1023) (fx= next 2047)) (fx+ w 1) w))
+                  (d1 (if (fx< next 4096) (put dict cand next) dict))
+                  (nx1 (if (fx< next 4096) (fx+ next 1) next)))
+             (lzw-enc-loop s (fx+ i 1) n ch d1 nx1 w1 a1 n1 sb)))))))
+
+;; Encodes s using PDF LZW (EarlyChange=1) for span-shrinking filter-chain tests.
+(def- lzw-enc ((s str)) -> str
+  (lzw-enc-loop s -1 (len s) "" (lzw-seed 0 (map)) 258 9 0 0 (strbuf-new 256)))
+
+;; Decodes s with filter name n times to amplify any O(tail) scan well past the per-case time budget.
+(def- decode-n ((s str) (filt str) (cap i64) (k i64) (last str)) -> str
+  (if (fx<= k 0) last
+    (decode-n s filt cap (fx- k 1)
+              (match (pf/decode-one s filt (po/PNull) cap) ((r/Ok o) o) ((r/Err e) e)))))
+
+;; Per-filter consumed-span fault-kill tests (where decoded payload > true consumed span) and no-O(tail) checks.
+(def- span-hardening-cases ((b i64)) -> (list bool) (!io !try)
+  (let* ((z1 (pf/flate-encode (th/rep " " 1048576) 9))
+         (z2 (pf/flate-encode z1 9))
+         (lzw-z1 (lzw-enc z1))
+         (rl-z1 (rl-enc z1 0 (len z1) (strbuf-new 128)))
+         (raw-z2 (cat (sub z2 2 (fx- (len z2) 4)) "X"))
+         (a85-z1 (pf/ascii85-encode z1))
+         (a85-z1-sp (cat (sub a85-z1 0 (fx- (len a85-z1) 2)) (th/rep " " 400) "~>"))
+         (a85-rl-sp (rl-enc a85-z1-sp 0 (len a85-z1-sp) (strbuf-new 128)))
+         (junk20k (th/rep "X" 20000))
+         (sp20k (th/rep " " 20000))
+         (sp4m (th/rep " " 4194304))
+         (ahx-junk (cat "41>" junk20k))
+         (ahx4m (cat "41>" sp4m))
+         (a854m (cat "!+~>" sp4m))
+         (a85-want (match (pf/ascii85-decode "!+~>" 16) ((r/Ok o) o) ((r/Err e) e)))
+         (st-lzw (list (cons "LZWDecode" (po/PNull)) (cons "FlateDecode" (po/PNull))))
+         (st-rl (list (cons "RunLengthDecode" (po/PNull)) (cons "FlateDecode" (po/PNull))))
+         (st-fl (list (cons "FlateDecode" (po/PNull)) (cons "FlateDecode" (po/PNull))))
+         (st-rl-a85 (list (cons "RunLengthDecode" (po/PNull)) (cons "ASCII85Decode" (po/PNull)) (cons "FlateDecode" (po/PNull))))
+         (st-rl-ahx (list (cons "RunLengthDecode" (po/PNull)) (cons "ASCIIHexDecode" (po/PNull)))))
+    (list (check "LZW consumed span ignores 20 KB post-EOD junk in [LZW, Flate]" "pdf: decoded stream exceeds limit"
+                 (lambda () -> str
+                   (match (pf/decode-chain (cat lzw-z1 junk20k) st-lzw 1048576) ((r/Ok _) "OK") ((r/Err e) e))) b)
+          (check "RunLength consumed span ignores 20 KB post-EOD junk in [RL, Flate]" "pdf: decoded stream exceeds limit"
+                 (lambda () -> str
+                   (match (pf/decode-chain (cat rl-z1 junk20k) st-rl 1048576) ((r/Ok _) "OK") ((r/Err e) e))) b)
+          (check "raw DEFLATE consumed span ignores 20 KB trailing spaces in [Flate, Flate]" "pdf: decoded stream exceeds limit"
+                 (lambda () -> str
+                   (match (pf/decode-chain (cat raw-z2 sp20k) st-fl 1048576) ((r/Ok _) "OK") ((r/Err e) e))) b)
+          (check "ASCII85 consumed span ignores 20 KB post-~> junk in [RL, A85, Flate]" "pdf: decoded stream exceeds limit"
+                 (lambda () -> str
+                   (match (pf/decode-chain (rl-lits (cat a85-z1 junk20k) 0 (fx+ (len a85-z1) (len junk20k)) (strbuf-new 21000))
+                                           st-rl-a85 1048576) ((r/Ok _) "OK") ((r/Err e) e))) b)
+          (check "ASCIIHex stops at '>' before 20 KB trailing junk" "OK"
+                 (lambda () -> str
+                   (let ((r1 (match (pf/decode-chain ahx-junk (list (cons "ASCIIHexDecode" (po/PNull))) 1048576)
+                               ((r/Ok o) (equal o "A")) ((r/Err _) nil)))
+                         (r2 (match (pf/decode-chain (rl-lits ahx-junk 0 (len ahx-junk) (strbuf-new 21000)) st-rl-ahx 1048576)
+                               ((r/Ok o) (equal o "A")) ((r/Err _) nil))))
+                     (if (and r1 r2) "OK" "BAD_AHX"))) b)
+          (check "chain-loop keeps min(in-eff, u) when later ASCII85 span exceeds prior RL span"
+                 "pdf: decoded stream exceeds limit"
+                 (lambda () -> str
+                   (match (pf/decode-chain a85-rl-sp st-rl-a85 1048576) ((r/Ok _) "OK") ((r/Err e) e))) b)
+          (check "ASCIIHex 1B + '>' + 4 MiB spaces skips tail scan (x10 under 5 ms)" "OK"
+                 (lambda () -> str (if (equal (decode-n ahx4m "ASCIIHexDecode" 1048576 10 "") "A") "OK" "BAD_AHX4M")) b)
+          (check "ASCII85 1B + '~>' + 4 MiB spaces skips tail scan (x10 under 5 ms)" "OK"
+                 (lambda () -> str (if (equal (decode-n a854m "ASCII85Decode" 1048576 10 "") a85-want) "OK" "BAD_A854M")) b))))
+
 ;; Entry point.
 ;; Runs every hostile case under a per-case budget in ns.
 (def- run-all ((budget i64)) -> str (!io !try)
   (let* ((a (crafted budget)) (b (writer-cap budget)) (c (truncations (sample-doc) 0 nil budget))
-         (d (content-ref-cases budget)) (e (codec-hardening-cases budget))
-         (all (append a (append b (append c (append d e))))) (ok (th/count-true all 0)))
+         (d (content-ref-cases budget)) (e (codec-hardening-cases budget)) (f (xref-and-bomb-hardening-cases budget))
+         (g (span-hardening-cases budget))
+         (all (append a (append b (append c (append d (append e (append f g))))))) (ok (th/count-true all 0)))
     (if (fx= ok (length all)) (cat "ALL_TESTS_PASSED hostile=" (str (length all))) (cat "FAIL " (str (fx- (length all) ok)) " hostile cases"))))
 
 ;; Entry point: 5 ms per case.
