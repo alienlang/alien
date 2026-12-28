@@ -1,0 +1,145 @@
+;;; Measure the tracee's smaps at Linux PTRACE_EVENT_EXIT, before mm teardown.
+;;; The native accounting leaf consumes the same 511-byte chunks as fgets.
+
+(extern-c c-calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-strdup "strdup" ((text c-str)) -> c-ptr)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-dup2 "dup2" ((fd i32) (target i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-ptrace "ptrace" ((request i32) (pid i32) (addr i64) (data i64)) -> i64)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-raise "raise" ((sig i32)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-execvp "execvp" ((path c-ptr) (argv c-ptr)) -> i32)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fclose "fclose" ((stream c-ptr)) -> i32)
+(extern-c c-fgets "fgets" ((line c-ptr) (cap i32) (stream c-ptr)) -> c-ptr)
+(extern-c c-strlen "strlen" ((line c-ptr)) -> u64)
+(extern-c account "smaps_account" ((line c-ptr) (n i64) (totals c-ptr) (size i64)) -> i64)
+
+;; Linux ptrace and signal values shared by the supported LP64 hosts.
+(def- ptrace-traceme () -> i64 0)
+(def- ptrace-cont () -> i64 7)
+(def- ptrace-setoptions () -> i64 16896)
+(def- ptrace-o-traceexit () -> i64 64)
+(def- ptrace-exit-event () -> i64 1541)
+(def- sig-trap () -> i64 5)
+(def- sig-kill () -> i64 9)
+(def- sig-stop () -> i64 19)
+(def- eintr () -> i64 4)
+;; The accounting leaf accepts one fgets chunk and four i64 fields.
+(def- line-cap () -> i64 512)
+(def- totals-size () -> i64 32)
+
+;; Fill a calloc-terminated argv before forking so the child can execvp it directly.
+(def- copy-args ((args (list str)) (argv int) (i i64)) -> bool !ffi
+  (or (null args)
+      (let ((arg (c-strdup (car args))))
+        (and (not (ffi-ptr-null? arg))
+             (progn
+               (ffi-write-ptr argv (fx* i 8) arg)
+               (copy-args (cdr args) argv (fx+ i 1)))))))
+
+;; Release all entries written, including a partially filled argv on OOM.
+(def- free-args ((argv int) (i i64)) -> i64 !ffi
+  (let ((arg (ffi-read-ptr argv (fx* i 8))))
+    (if (ffi-ptr-null? arg)
+      (progn (c-free argv) 0)
+      (progn (c-free arg) (free-args argv (fx+ i 1))))))
+
+;; The child stops before exec so the parent can enable the final exit event.
+(def- child ((argv int)) -> i64 !ffi
+  (let ((fd (c-open "/dev/null" 1 0)))
+    (if (fx>= fd 0)
+      (progn (c-dup2 fd 1) (c-dup2 fd 2) (c-close fd))
+      0))
+  (c-ptrace (ptrace-traceme) 0 0 0)
+  (c-raise (sig-stop))
+  (c-execvp (ffi-read-ptr argv 0) argv)
+  (c-exit 127)
+  127)
+
+;; Wait through interruptions without interpreting stale status bytes.
+(def- wait-child ((pid i64) (status int)) -> bool !ffi
+  (or (fx>= (c-waitpid pid status 0) 0)
+      (and (fx= (ffi-read-u32 (c-errno) 0) (eintr)) (wait-child pid status))))
+
+;; Account for each fgets chunk and preserve the VMA classification between calls.
+(def- read-chunks ((stream int) (line int) (totals int)) -> bool !ffi
+  (if (ffi-ptr-null? (c-fgets line (line-cap) stream))
+    t
+    (progn
+      (account line (c-strlen line) totals (totals-size))
+      (read-chunks stream line totals))))
+
+;; Close the stream after accounting for all available chunks.
+(def- read-smaps ((pid i64) (line int) (totals int)) -> bool !ffi
+  (let ((stream (c-fopen (cat "/proc/" (str pid) "/smaps") "r")))
+    (if (ffi-ptr-null? stream)
+      nil
+      (progn
+        (read-chunks stream line totals)
+        (c-fclose stream)
+        t))))
+
+;; Report the old probe's JSON fields only after opening the tracee's smaps.
+(def- trace-result ((seen bool) (code i64) (totals int)) -> i64 (!io !ffi)
+  (if seen
+    (progn
+      (print (cat "{\"exit_code\":" (str code) ",\"rss_kb\":" (str (ffi-read-i64 totals 0))
+                  ",\"pss_kb\":" (str (ffi-read-i64 totals 8))
+                  ",\"anon_rw_kb\":" (str (ffi-read-i64 totals 16)) "}"))
+      0)
+    1))
+
+;; Suppress ptrace's exec trap and forward ordinary signal stops to the child.
+(def- trace ((pid i64) (status int) (line int) (totals int) (seen bool)) -> i64 (!io !ffi)
+  (if (not (wait-child pid status))
+    (trace-result seen 0 totals)
+    (let* ((st (ffi-read-u32 status 0)) (sig (fxand (fxshr st 8) 255)))
+      (cond
+        ((fx= (fxshr st 8) (ptrace-exit-event))
+         (let ((read (read-smaps pid line totals)))
+           (c-ptrace (ptrace-cont) pid 0 0)
+           (trace pid status line totals (or read seen))))
+        ((fx= (fxand st 255) 127)
+         (c-ptrace (ptrace-cont) pid 0 (if (fx= sig (sig-trap)) 0 sig))
+         (trace pid status line totals seen))
+        (t (trace-result seen (if (fx= (fxand st 127) 0) sig 1) totals))))))
+
+;; Enable exit stops and reap the child if ptrace setup fails.
+(def- parent ((pid i64) (status int) (line int) (totals int)) -> i64 (!io !ffi)
+  (cond
+    ((not (wait-child pid status)) 2)
+    ((or (not (fx= (c-ptrace (ptrace-setoptions) pid 0 (ptrace-o-traceexit)) 0))
+         (not (fx= (c-ptrace (ptrace-cont) pid 0 0) 0)))
+     (c-kill pid (sig-kill))
+     (wait-child pid status)
+     2)
+    (t (trace pid status line totals nil))))
+
+;; Keep the process interface of the original probe, including PATH lookup.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (null args)
+      (progn (print-err "usage: smaps_probe <binary> [args...]") 2)
+      (let* ((argv (c-calloc (fx+ (length args) 1) 8))
+             (status (c-calloc 1 4))
+             (line (c-calloc 1 (line-cap)))
+             (totals (c-calloc 1 (totals-size)))
+             (rc (if (or (ffi-ptr-null? argv) (ffi-ptr-null? status)
+                         (ffi-ptr-null? line) (ffi-ptr-null? totals) (not (copy-args args argv 0)))
+                   2
+                   (let ((pid (c-fork)))
+                     (cond ((fx< pid 0) 2)
+                           ((fx= pid 0) (child argv))
+                           (t (parent pid status line totals)))))))
+        (if (ffi-ptr-null? argv) 0 (free-args argv 0))
+        (c-free status)
+        (c-free line)
+        (c-free totals)
+        rc))))
