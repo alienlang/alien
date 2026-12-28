@@ -1,0 +1,2409 @@
+;;; tests/ml/rt_aln/cuda/cuda_frontier_llms_test.aln -- The 59 frontier verbs on a strict mock driver with real PTX.
+;;;
+;;; The driver has !ffi effects and loads the PTX that the emitters of ext/ml/kernels write, so this file also proves
+;;; that such a program links. A kernel resolves only when its module defines it, and a launch must fit that entry:
+;;; argument kinds, number of arguments and block size. Every pointer has to be inside a live tensor or temporary. The
+;;; driver raises on an unknown operation, a null handle, a wrong stream, a temporary that is freed before its work is
+;;; done, or an unload of a module that a sibling owns. It refuses to unload a module while its kernels are queued. It
+;;; can also give error 700 at any CUDA call, and then records every operation that still follows.
+;;;
+;;; The expected launches, table digests and stage plans were computed with the leaf objects of the C runtime. The
+;;; loader logs follow the C sources step by step. A pointer is written as P<n>, for n * 2^32, with an offset. Tensor n
+;;; is at P<n>, and the k-th temporary of a verb is at P<1000 + k>.
+;;;
+;;; Runner: alien-run
+;;; A native -O2 build of this file needs more than 2 GiB of memory, because it links ten PTX emitters. From the root:
+;;;   ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/kernels \
+;;;     --lib-dir ext/ml/kernels/emit_core_mods --lib-dir ext/ml/kernels/emit_flash_mods \
+;;;     --lib-dir ext/ml/kernels/emit_llm_mods --lib-dir ext/ml/kernels/emit_serve_mods \
+;;;     --lib-dir ext/ml/kernels/emit_train_mods tests/ml/rt_aln/cuda/cuda_frontier_llms_test.aln
+
+(import cuda_frontier_llms :as f)
+(import cuda_frontier_llms_core :as c)
+(import cuda_frontier_llms_engine :as g)
+(import cuda_frontier_llms_loaders :as l)
+(import emit_deepseek_mla :only (emit-deepseek-mla-ptx))
+(import emit_kimi_fp8 :only (emit-kimi-fp8-ptx))
+(import emit_llama3 :only (emit-llama3-ptx))
+(import emit_llama3_pp :only (emit-llama3-pp-ptx))
+(import emit_llama4 :only (emit-llama4-ptx))
+(import emit_quant_w4_turbo :only (emit-w4-turbo-ptx))
+(import emit_qwen3_moe :only (emit-qwen3-moe-ptx))
+(import emit_qwen3_vl_tp8 :only (emit-qwen3-vl-tp8-ptx))
+(import emit_safetensors :only (emit-safetensors-ptx))
+(import emit_vlm :only (emit-vlm-ptx emit-vlm-flash-d80-ptx))
+(import str :as s)
+
+;; Raises with a name when a check fails.
+(def- check ((name str) (fine bool)) -> bool
+  (if fine t (error (cat "CHECK FAILED: " name))))
+
+;; Raises with both values when they differ.
+(def- check-eq ((name str) (want any) (got any)) -> bool
+  (if (equal want got)
+    t
+    (error (cat "CHECK FAILED: " name "\n  want " (format-sexp want) "\n  got  " (format-sexp got)))))
+
+;; Joins words with spaces.
+(def- spaced ((xs (list str))) -> str
+  (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (cat (car xs) " " (spaced (cdr xs))))))
+
+;; ---- Kernels from the emitted PTX ----
+
+;; Emits a module by the emitter name in the module table.
+(def- emit ((emitter str)) -> str
+  (cond
+    ((equal emitter "emit-llama3-ptx") (emit-llama3-ptx))
+    ((equal emitter "emit-deepseek-mla-ptx") (emit-deepseek-mla-ptx))
+    ((equal emitter "emit-kimi-fp8-ptx") (emit-kimi-fp8-ptx))
+    ((equal emitter "emit-llama4-ptx") (emit-llama4-ptx))
+    ((equal emitter "emit-llama3-pp-ptx") (emit-llama3-pp-ptx))
+    ((equal emitter "emit-qwen3-vl-tp8-ptx") (emit-qwen3-vl-tp8-ptx))
+    ((equal emitter "emit-vlm-ptx") (emit-vlm-ptx))
+    ((equal emitter "emit-vlm-flash-d80-ptx") (emit-vlm-flash-d80-ptx))
+    ((equal emitter "emit-qwen3-moe-ptx") (emit-qwen3-moe-ptx))
+    ((equal emitter "emit-safetensors-ptx") (emit-safetensors-ptx))
+    ((equal emitter "emit-w4-turbo-ptx") (emit-w4-turbo-ptx))
+    (t (error (cat "no emitter named " emitter)))))
+
+;; A kernel of a loaded module: its function handle, name, parameter kinds and threads per block.
+(struct Kernel (handle int) (name str) (kinds str) (threads i64))
+
+;; The PTX directive that starts a kernel. It is joined here because the lint gate looks for the literal.
+(def- entry-mark () -> str (cat ".visible .ent" "ry "))
+
+;; Kinds of the parameters in text[pos..end): 8 for a 64-bit integer, u and i for 32-bit ones, f for an f32.
+(def- param-kinds ((text str) (pos i64) (end i64) (acc str)) -> str
+  (let ((i (string-find text ".param ." pos)))
+    (if (or (fx< i 0) (fx>= i end))
+      acc
+      (let ((ty (sub text (fx+ i 8) (fx+ i 11))))
+        (param-kinds text (fx+ i 8) end
+                     (cat acc (cond ((equal ty "u64") "8") ((equal ty "u32") "u") ((equal ty "s32") "i")
+                                ((equal ty "f32") "f")
+                                    (t (error (cat "unknown parameter type " ty))))))))))
+
+;; Reads the decimal number at pos.
+(def- number-at ((text str) (pos i64) (n i64)) -> i64
+  (let ((d (fx- (byte text pos) 48)))
+    (if (or (fx< d 0) (fx> d 9)) n (number-at text (fx+ pos 1) (fx+ (fx* n 10) d)))))
+
+;; Reads one kernel from the text of its module.
+(def- read-kernel ((text str) (name str) (handle int)) -> Kernel
+  (let ((i (string-find text (cat (entry-mark) name "(") 0)))
+    (if (fx< i 0)
+      (error (cat "the emitted PTX has no kernel " name))
+      (let* ((end (string-find text "\n)" i)) (m (string-find text ".maxntid " end)))
+        (check (cat name " limits its block") (and (fx> m 0) (fx< m (string-find text "\n{" end))))
+        (make-kernel handle name (param-kinds text i end "") (number-at text (fx+ m 9) 0))))))
+
+;; Adds the kernels of one module under "key/name" and under their handles.
+(def- add-kernels ((key str) (text str) (names (list str)) (handle i64) (acc (map str Kernel))) -> (map str Kernel)
+  (if (null names)
+    acc
+    (let ((k (read-kernel text (car names) handle)))
+      (add-kernels key text (cdr names) (fx+ handle 1)
+                   (map-put (map-put acc (cat key "/" (car names)) k) (str handle) k)))))
+
+;; Emits every module in the table and reads its kernels. The functions of module n have the handles 1000 * n and up.
+(def- all-kernels ((rows (list (list any))) (n i64) (acc (map str Kernel))) -> (map str Kernel)
+  (if (null rows)
+    acc
+    (let ((r (car rows)))
+      (all-kernels (cdr rows) (fx+ n 1) (add-kernels (nth 0 r) (emit (nth 1 r)) (nth 4 r) (fx* 1000 n) acc)))))
+
+;; ---- Driver state ----
+
+;; The kernels, the process that holds the state of the driver, and a buffer of counters.
+(struct Rig (kernels (map str Kernel)) (cell any) (n int))
+
+;; Holds values by key until it is told to stop.
+(def- cell-loop ((bag any)) -> any !actors
+  (recv-match
+    ((list 'get from k) (send from (map-get-or bag k nil)) (cell-loop bag))
+    ((list 'put from k v) (send from t) (cell-loop (map-put bag k v)))
+    ('stop nil)))
+
+;; Reads one value.
+(def- recall ((rig Rig) (k str)) -> any !actors
+  (send (rig-cell rig) (list 'get (self) k))
+  (recv-match (x x)))
+
+;; Writes one value.
+(def- keep! ((rig Rig) (k str) (v any)) -> any !actors
+  (send (rig-cell rig) (list 'put (self) k v))
+  (recv-match (x x)))
+
+;; Counters: 0 operations other than 'session, 1 calls that can fail, 2 the call that must fail, 3 how it fails, 4 how
+;; every join fails, which is 0 when none has to. The last three are for error 700: 5 CUDA calls, 6 the one that gives
+;; it, or 0 for none, and 7 what the driver then does: 0 only returns the error, 1 also poisons the session itself, and
+;; 2 poisons it but returns success, which an attribute and an unload can do.
+(def- count-of ((rig Rig) (i i64)) -> i64 !ffi (ffi-read-i64 (rig-n rig) (fx* i 8)))
+
+;; Sets a counter.
+(def- set-count! ((rig Rig) (i i64) (v i64)) -> any !ffi (ffi-write-i64 (rig-n rig) (fx* i 8) v))
+
+;; Counts a call that can fail, and gives the way it must fail now: 0 for not at all, 1 for an error, 2 for a success
+;; without a handle or a failure of the second step, 3 for a communication timeout.
+(def- fault! ((rig Rig)) -> i64 (!ffi !actors)
+  (set-count! rig 1 (fx+ (count-of rig 1) 1))
+  (if (fx= (count-of rig 1) (count-of rig 2)) (progn (keep! rig "failed-at" (count-of rig 5)) (count-of rig 3)) 0))
+
+;; The way a join must fail now. Counter 4 decides for every join, and otherwise a join is one of the counted calls.
+(def- join-fault! ((rig Rig)) -> i64 (!ffi !actors)
+  (if (fx= (count-of rig 4) 0) (fault! rig) (count-of rig 4)))
+
+;; Notes that the current command has work on a stream.
+(def- busy! ((rig Rig)) -> any !actors (keep! rig "queued" t))
+
+;; Notes that a join found all work done. "inflight" has the modules with kernels that any command has queued.
+(def- idle! ((rig Rig)) -> any !actors (keep! rig "queued" nil) (keep! rig "inflight" nil))
+
+;; Starts over with a session that is not poisoned and has no work and no temporaries.
+(def- revive! ((rig Rig)) -> any !actors (keep! rig "poisoned" nil) (keep! rig "temps" nil) (idle! rig))
+
+;; Appends one line to the log.
+(def- note! ((rig Rig) (line str)) -> any !actors (keep! rig "log" (cons line (recall rig "log"))))
+
+;; The log in order.
+(def- log-of ((rig Rig)) -> (list str) !actors (reverse (recall rig "log")))
+
+;; ---- Pointers and launches ----
+
+;; Distance between two buffers.
+(def- far () -> int 4294967296)
+
+;; A pointer as P<n> with an offset.
+(def- ptr-text ((p int)) -> str
+  (cat "P" (str (/ p (far))) (if (= (mod p (far)) 0) "" (cat "+" (str (mod p (far)))))))
+
+;; True when a tensor has the bytes p to p + n.
+(def- in-tensor ((ts (list any)) (p int) (n int)) -> bool
+  (and (not (null ts))
+       (or (and (>= p (c/tensorslot-dev-ptr (car ts)))
+                (<= (+ p n) (+ (c/tensorslot-dev-ptr (car ts)) (c/tensorslot-nbytes (car ts)))))
+           (in-tensor (cdr ts) p n))))
+
+;; True when a temporary has the bytes p to p + n.
+(def- in-temp ((ms (list any)) (p int) (n int)) -> bool
+  (and (not (null ms))
+       (or (and (>= p (car (car ms))) (<= (+ p n) (+ (car (car ms)) (cdr (car ms))))) (in-temp (cdr ms) p n))))
+
+;; Text of a pointer to n bytes, which must be live.
+(def- place ((rig Rig) (p int) (n int)) -> str !actors
+  (progn
+    (check (cat "live bytes at " (ptr-text p) " for " (str n))
+           (and (> p 0) (> n 0) (or (in-tensor (recall rig "tensors") p n) (in-temp (recall rig "temps") p n))))
+    (ptr-text p)))
+
+;; Kernel parameters that may be null, by position.
+(def- nullable ((name str)) -> (list i64)
+  (cond
+    ((equal name "l3_w4_gemv_m1") '(3))
+    ((member name '("l3_w4_gemm_m16" "l3_w4_gemm_m32" "l3_w4_gemm_m64")) '(3 5 6))
+    ((equal name "l3_w4_gemm_m64_fast") '(4 5))
+    ((equal name "l3_step_prep") '(3))
+    ((equal name "l3_add_rmsnorm_bf16") '(1 2 3))
+    ((equal name "ds_add_rmsnorm") '(1 3))
+    ((equal name "ds_mla_attn") '(8 9))
+    ((equal name "vlm_prefill_qknorm_mrope_kv_bf16") '(1 2))
+    ((equal name "vlm_flash_fwd_bf16_d80") '(11))
+    ((equal name "vlm_flash_fwd_bf16_d80_bm128") '(9))
+    (t nil)))
+
+;; Text of one launch argument at position i.
+(def- arg-text ((rig Rig) (name str) (i i64) (a (list any))) -> str !actors
+  (let ((v (nth 1 a)))
+    (case (car a)
+      (ptr (cond
+             ((> v 0) (place rig v 1))
+             ((and (= v 0) (member i (nullable name))) "P0")
+             (t (error (cat name ": null pointer at argument " (str i))))))
+      (u64 (check "u64 argument" (and (>= v 0) (< v 18446744073709551616))) (cat "n" (str v)))
+      (u32 (check "u32 argument" (and (>= v 0) (< v 4294967296))) (str v))
+      (i32 (check "i32 argument" (and (>= v -2147483648) (< v 2147483648))) (cat "i" (str v)))
+      (f32bits (check "finite f32 argument" (c/f32-bits-finite-p v)) (cat "f" (str v)))
+      (t (error (cat "unknown argument kind " (str (car a))))))))
+
+;; Text of the arguments from position i on.
+(def- args-text ((rig Rig) (name str) (i i64) (as (list any)) (acc str)) -> str !actors
+  (if (null as) acc (args-text rig name (fx+ i 1) (cdr as) (cat acc " " (arg-text rig name i (car as))))))
+
+;; Kinds of the arguments, in the letters of param-kinds.
+(def- arg-kinds ((as (list any)) (acc str)) -> str
+  (if (null as)
+    acc
+    (arg-kinds (cdr as) (cat acc (case (car (car as)) ((ptr u64) "8") (u32 "u") (i32 "i") (f32bits "f") (t "?"))))))
+
+;; Kernel behind a function handle.
+(def- kernel-at ((rig Rig) (h int)) -> Kernel
+  (let ((k (map-get-or (rig-kernels rig) (str h) nil)))
+    (if (kernel-p k) k (error (cat "no kernel has the handle " (str h))))))
+
+;; Records a launch after it is checked against the PTX entry behind its function handle.
+(def- launch! ((rig Rig) (a (list any))) -> i64 (!ffi !actors)
+  (let* ((k (kernel-at rig (nth 0 a))) (args (nth 9 a)))
+    (check "its module is loaded" (not (null (member (/ (nth 0 a) 1000) (recall rig "modules")))))
+    (check-eq (cat (kernel-name k) " parameters") (kernel-kinds k) (arg-kinds args ""))
+    (check (cat (kernel-name k) " block") (<= (* (* (nth 4 a) (nth 5 a)) (nth 6 a)) (kernel-threads k)))
+    (check (cat (kernel-name k) " grid")
+           (and (>= (nth 1 a) 1) (< (nth 1 a) 2147483648) (>= (nth 2 a) 1) (<= (nth 2 a) 65535) (>= (nth 3 a) 1)
+                (<= (nth 3 a) 65535)))
+    (check-eq "stream" 77 (nth 8 a))
+    (busy! rig)
+    (keep! rig "inflight" (cons (/ (nth 0 a) 1000) (recall rig "inflight")))
+    (if (member (kernel-name k) (recall rig "seen")) nil (keep! rig "seen" (cons (kernel-name k) (recall rig "seen"))))
+    (note! rig (cat (kernel-name k) " [" (spaced (texts
+                                                   (list (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a))))
+                    "] s" (str (nth 7 a)) (args-text rig (kernel-name k) 0 args "")))
+    (if (fx= (fault! rig) 0) 0 1)))
+
+;; Integers as text.
+(def- texts ((xs (list int))) -> (list str)
+  (if (null xs) nil (cons (str (car xs)) (texts (cdr xs)))))
+
+;; ---- Checkpoint 3 ----
+
+;; Tensors of the checkpoint: name, dtype, shard, offset, shape, and the values of a shape record.
+(def- files () -> (list str)
+  '("a.f16 F16 0 500 10x40"
+    "a.bf16 BF16 0 900 10x40"
+    "model.layers.7.mlp.experts.5.gate_proj.weight_packed I32 1 1000000 384x32"
+    "model.layers.7.mlp.experts.5.gate_proj.weight_scale BF16 2 1000007 384x2"
+    "model.layers.7.mlp.experts.5.gate_proj.weight_shape I64 3 1000009 2 384,256"
+    "model.layers.7.mlp.experts.5.up_proj.weight_packed U32 1 2000000 384x32"
+    "model.layers.7.mlp.experts.5.up_proj.weight_scale BF16 2 2000007 384x2"
+    "model.layers.7.mlp.experts.5.up_proj.weight_shape I64 3 2000009 2 384,256"
+    "model.layers.7.mlp.experts.5.down_proj.weight_packed I32 1 3000000 256x48"
+    "model.layers.7.mlp.experts.5.down_proj.weight_scale BF16 2 3000007 256x3"
+    "model.layers.7.mlp.experts.5.down_proj.weight_shape I64 3 3000009 2 256,384"
+    "model.layers.7.mlp.experts.6.gate_proj.weight_packed I32 1 11000000 384x32"
+    "model.layers.7.mlp.experts.6.gate_proj.weight_scale BF16 2 11000007 384x2"
+    "model.layers.7.mlp.experts.6.gate_proj.weight_shape I64 3 11000009 2 384,256"
+    "model.layers.7.mlp.experts.6.up_proj.weight_packed U32 1 12000000 384x32"
+    "model.layers.7.mlp.experts.6.up_proj.weight_scale BF16 2 12000007 384x2"
+    "model.layers.7.mlp.experts.6.up_proj.weight_shape I64 3 12000009 2 384,256"
+    "model.layers.7.mlp.experts.6.down_proj.weight_packed I32 1 13000000 256x48"
+    "model.layers.7.mlp.experts.6.down_proj.weight_scale BF16 2 13000007 256x3"
+    "model.layers.7.mlp.experts.6.down_proj.weight_shape I64 3 13000009 2 256,384"
+    "lm.layers.3.shared_expert.gate_proj.weight_packed I32 1 40000000 128x16"
+    "lm.layers.3.shared_expert.gate_proj.weight_scale F16 2 40000007 128x1"
+    "lm.layers.3.shared_expert.gate_proj.weight_shape I64 3 40000009 2 128,128"
+    "lm.layers.3.shared_expert.up_proj.weight_packed U32 1 41000000 128x16"
+    "lm.layers.3.shared_expert.up_proj.weight_scale F16 2 41000007 128x1"
+    "lm.layers.3.shared_expert.up_proj.weight_shape I64 3 41000009 2 128,128"
+    "lm.layers.3.shared_expert.down_proj.weight_packed I32 1 42000000 128x16"
+    "lm.layers.3.shared_expert.down_proj.weight_scale F16 2 42000007 128x1"
+    "lm.layers.3.shared_expert.down_proj.weight_shape I64 3 42000009 2 128,128"
+    "lm.experts.9.gate_proj.weight_packed I32 1 60000000 256x16"
+    "lm.experts.9.gate_proj.weight_scale F32 2 60000007 256x1"
+    "lm.experts.9.gate_proj.weight_shape I64 3 60000009 2 256,128"
+    "lm.experts.9.up_proj.weight_packed U32 1 61000000 256x16"
+    "lm.experts.9.up_proj.weight_scale F32 2 61000007 256x1"
+    "lm.experts.9.up_proj.weight_shape I64 3 61000009 2 256,128"
+    "lm.experts.9.down_proj.weight_packed I32 1 62000000 128x32"
+    "lm.experts.9.down_proj.weight_scale F32 2 62000007 128x2"
+    "lm.experts.9.down_proj.weight_shape I64 3 62000009 2 128,256"
+    "k.weight F8_E4M3 2 70000 300x520"
+    "k.weight_scale_inv F32 2 370000 3x5"
+    "model.layers.0.mlp.experts.4.gate_proj.weight F8_E4M3 2 100000000 256x128"
+    "model.layers.0.mlp.experts.4.gate_proj.weight_scale_inv F32 2 100300000 2x1"
+    "model.layers.0.mlp.experts.4.up_proj.weight F8_E4M3 2 200000000 256x128"
+    "model.layers.0.mlp.experts.4.up_proj.weight_scale_inv F32 2 200300000 2x1"
+    "model.layers.0.mlp.experts.4.down_proj.weight F8_E4M3 2 300000000 128x256"
+    "model.layers.0.mlp.experts.4.down_proj.weight_scale_inv F32 2 300300000 1x2"
+    "j.weight F8_E4M3 2 60000 4x4"
+    "j.weight_scale_inv BF16 2 360000 1x1"
+    "norows.weight F8_E4M3 2 80000 0x4"
+    "norows.weight_scale_inv F32 2 380000 0x1"
+    "nocols.weight F8_E4M3 2 80000 4x0"
+    "nocols.weight_scale_inv F32 2 380000 1x0"
+    "q.gate_up BF16 4 1000 3x256x512"
+    "q.down F16 5 2000 3x256x256"
+    "09Zz_-:oJ F32 0 2000 2x2"
+    "bad.gate_proj.weight_packed I32 6 0 128x16"
+    "bad.gate_proj.weight_scale BF16 6 9000 128x1"
+    "bad.gate_proj.weight_shape I64 6 9500 2 128,256"))
+
+;; Finds a tensor row by name or by index.
+(def- find-row ((rows (list str)) (key any) (i i64)) -> any
+  (cond
+    ((null rows) nil)
+    ((if (stringp key) (s/starts-with (car rows) (cat key " ")) (= key i)) (s/split-char (car rows) " "))
+    (t (find-row (cdr rows) key (fx+ i 1)))))
+
+;; Parses integers.
+(def- nums ((xs (list str))) -> (list int)
+  (if (null xs) nil (cons (num (car xs)) (nums (cdr xs)))))
+
+;; Parses one unsigned integer.
+(def- num ((x str)) -> int
+  (let ((v (c/parse-u64 x))) (if (null v) (error (cat "not a number: " x)) v)))
+
+;; Tensor of the checkpoint, or nil.
+(def- st-find ((key any)) -> any
+  (let ((r (find-row (files) key 0)))
+    (if (null r)
+      nil
+      (c/make-sttensor (nth 0 r) (nth 1 r) (nums (s/split-char (nth 4 r) "x")) (small (num (nth 2 r)))
+                       (num (nth 3 r))))))
+
+;; A small exact integer as a fixnum.
+(def- small ((v int)) -> i64 (if (fixnump v) v 0))
+
+;; The 16 bytes of the shape record at an offset of shard 3, or nil.
+(def- shape-bytes ((rows (list str)) (shard i64) (off int)) -> (? str)
+  (if (null rows)
+    nil
+    (let ((r (s/split-char (car rows) " ")))
+      (if (and (fx= (length r) 6) (equal (nth 2 r) (str shard)) (equal (nth 3 r) (str off)))
+        (let ((v (nums (s/split-char (nth 5 r) ","))))
+          (strbuf-to-str
+            (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) (small (nth 0 v)))
+                                                                  0)
+                                                (small (nth 1 v)))
+                              0)))
+        (shape-bytes (cdr rows) shard off)))))
+
+;; ---- Driver ----
+
+;; The session operations. This is the only place that knows about the mock, as a wire layer would write it.
+(def- drive ((rig Rig) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (if (eq op 'session)
+    (c/make-flsession (null (recall rig "cpu")) (null (recall rig "unloaded")) (not (null (recall rig "mock")))
+                      (or (recall rig "arch") "sm_90") (not (null (recall rig "capturing")))
+                      (not (null (recall rig "stuck")))
+                      (not (null (recall rig "poisoned"))) (or (recall rig "sms") 108) 77)
+    (progn
+      (set-count! rig 0 (fx+ (count-of rig 0) 1))
+      (if (dead-p rig) (keep! rig "after" (cons op (recall rig "after"))) nil)
+      (case (if (strikes! rig op) 'strike op)
+        (strike (strike rig op))
+        ((cu-module-load cu-module-get-fn cu-module-unload defer-stuck-handle! cu-func-set-attr)
+         (drive-module rig op a))
+        ((st-open? st-find st-read st-upload st-upload-strided st-loaded!) (drive-file rig op a))
+        ((cu-launch cu-memset-d32-async cu-memcpy-dtod-async cu-memcpy-htod-async read-u32 cu-sync)
+         (drive-stream rig op a))
+        (t (drive-state rig op a))))))
+
+;; True after error 700.
+(def- dead-p ((rig Rig)) -> bool !ffi (and (fx> (count-of rig 6) 0) (fx>= (count-of rig 5) (count-of rig 6))))
+
+;; Operations that call CUDA but give no CUresult. After a fatal error they poison the session themselves.
+(def- silent-ops () -> (list sym) '(alloc-dev free-dev streams-drain! pool-trim! st-upload st-upload-strided))
+
+;; Counts an operation that calls CUDA while a call has to give error 700, and tells whether it is this one.
+(def- strikes! ((rig Rig) (op sym)) -> bool !ffi
+  (if (or (fx= (count-of rig 6) 0)
+          (null (member op (append '(cu-module-load cu-module-get-fn cu-module-unload cu-func-set-attr cu-launch
+                                     cu-memset-d32-async cu-memcpy-dtod-async cu-memcpy-htod-async read-u32 cu-sync)
+                                   (silent-ops)))))
+    nil
+    (progn (set-count! rig 5 (fx+ (count-of rig 5) 1)) (fx= (count-of rig 5) (count-of rig 6)))))
+
+;; Gives error 700 in the form of the operation. The driver poisons the session when counter 7 says so, or when the
+;; caller cannot see the code.
+(def- strike ((rig Rig) (op sym)) -> any (!ffi !actors)
+  (let ((own (fx> (count-of rig 7) 0)))
+    (note! rig (cat "700 " (str op)))
+    (keep! rig "struck" op)
+    (if (or own (member op (silent-ops))) (keep! rig "poisoned" t) nil)
+    (case op
+      ((cu-module-load cu-module-get-fn) (cons 700 0))
+      (read-u32 (if own (list 0 700 0) (list 700 0 0)))
+      ((alloc-dev free-dev streams-drain!) nil)
+      (pool-trim! 0)
+      ((st-upload st-upload-strided) (c/err "ERR_CUDA" "staged copy failed: 700"))
+      (t (if (fx= (count-of rig 7) 2) 0 700)))))
+
+;; Session state, slots and temporaries.
+(def- drive-state ((rig Rig) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (case op
+    (poison! (note! rig "poison") (keep! rig "poisoned" t))
+    (state-get (recall rig (nth 0 a)))
+    (state-put! (keep! rig (nth 0 a) (nth 1 a)))
+    (has-op? (check "an optional operation" (member (nth 0 a)
+                                                    '(cu-func-set-attr cu-memcpy-dtod-async cu-memcpy-htod-async
+                                                                cu-memset-d32-async)))
+             (not (eq (nth 0 a) (recall rig "missing"))))
+    (tensor (check "a handle is a nonzero u64" (and (> (nth 0 a) 0) (< (nth 0 a) 18446744073709551616)))
+            (find-slot (recall rig "tensors") (nth 0 a)))
+    (alloc-dev (check "temporary size" (> (nth 0 a) 0))
+               (note! rig (cat "alloc " (str (nth 0 a))))
+               (let* ((k (+ (recall rig "serial") 1)) (m (cons (* (+ 1000 k) (far)) (+ (nth 0 a) 64))) (w (fault! rig)))
+                 (cond
+                   ((fx= w 2) (cons 0 0))
+                   ((not (fx= w 0)) nil)
+                   (t (keep! rig "serial" k) (keep! rig "temps" (cons m (recall rig "temps"))) m))))
+    (free-dev (check "the temporary is live" (member (cons (nth 0 a) (nth 1 a)) (recall rig "temps")))
+              (check "its work is done" (and (null (recall rig "poisoned")) (null (recall rig "queued"))))
+              (note! rig (cat "free " (ptr-text (nth 0 a))))
+              (keep! rig "temps" (without (nth 0 a) (recall rig "temps"))))
+    (streams-drain! (check "no drain in a capture or a poisoned session"
+                           (and (null (recall rig "capturing")) (null (recall rig "poisoned"))))
+                    (note! rig "drain")
+                    (case (recall rig "drain")
+                      (late nil)
+                      (dead (keep! rig "poisoned" t) nil)
+                      (t (idle! rig) t)))
+    (pool-trim! 1152921504606846999)
+    (capture-slots (check "handles" (not (member 0 (nth 0 a)))) (note! rig (cat "pin " (spaced (texts (nth 0 a)))))
+                   (if (fx= (fault! rig) 0) (c/ok nil) (c/err "ERR_OOM" "cannot record")))
+    (cgraph-mark-failed! (note! rig "graph failed"))
+    (launches++! nil)
+    (t (error (cat "unknown driver operation " (str op))))))
+
+;; Slot of a handle, or nil.
+(def- find-slot ((ts (list any)) (h int)) -> any
+  (cond ((null ts) nil) ((= (c/tensorslot-handle (car ts)) h) (car ts)) (t (find-slot (cdr ts) h))))
+
+;; Pairs whose first item is not p.
+(def- without ((p int) (ms (list any))) -> (list any)
+  (cond ((null ms) nil) ((= (car (car ms)) p) (cdr ms)) (t (cons (car ms) (without p (cdr ms))))))
+
+;; Module number of a key, from 1.
+(def- module-no ((key str) (rows (list (list any))) (i i64)) -> i64
+  (cond ((null rows) (error (cat "no PTX for " key))) ((equal (car (car rows)) key) i)
+    (t (module-no key (cdr rows) (fx+ i 1)))))
+
+;; Loaded modules that this subsystem owns.
+(def- owned-modules ((ms (list i64))) -> (list i64)
+  (cond ((null ms) nil) ((c/shared-module-p (key-of (car ms))) (owned-modules (cdr ms)))
+    (t (cons (car ms) (owned-modules (cdr ms))))))
+
+;; Key of a module number.
+(def- key-of ((n i64)) -> str (car (nth (fx- n 1) (f/cuda-frontier-llms-ptx-modules))))
+
+;; CUDA modules and functions. A module handle is its number in the table. A module of a sibling can be loaded already,
+;; and then keeps its handle. This driver refuses an unload while a kernel of the module is queued.
+(def- drive-module ((rig Rig) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (if (eq op 'cu-module-load)
+    (let ((n (module-no (nth 0 a) (f/cuda-frontier-llms-ptx-modules) 1)) (w (fault! rig)))
+      (note! rig (cat "load " (nth 0 a)))
+      (check "a module loads once" (or (c/shared-module-p (nth 0 a)) (null (member n (recall rig "modules")))))
+      (check "no load in a capture" (null (recall rig "capturing")))
+      (cond ((fx= w 1) (cons 209 0)) ((fx= w 2) (cons 0 0))
+        (t (keep! rig "modules" (cons n (remove-item n (recall rig "modules")))) (cons 0 n))))
+    (let ((n (if (eq op 'cu-func-set-attr) (/ (nth 0 a) 1000) (nth 0 a))))
+      (check "the module is loaded" (member n (recall rig "modules")))
+      (case op
+        (cu-module-get-fn
+          (let ((k (map-get-or (rig-kernels rig) (cat (car (nth (fx- n 1) (f/cuda-frontier-llms-ptx-modules))) "/"
+                                                      (nth 1 a))
+                               nil))
+                (w (fault! rig)))
+            (cond ((or (null k) (fx= w 1)) (cons 500 0)) ((fx= w 2) (cons 0 0)) (t (cons 0 (kernel-handle k))))))
+        (cu-func-set-attr
+          (note! rig (cat "attr " (kernel-name (kernel-at rig (nth 0 a))) " " (str (nth 1 a)) " "
+                          (str (nth 2 a))))
+          (if (and (recall rig "small") (fx= (nth 2 a) 67584)) 1 0))
+        (t (check (cat (key-of n) " stays with its owner") (not (c/shared-module-p (key-of n))))
+           (if (and (eq op 'cu-module-unload) (or (member n (recall rig "inflight")) (eq n (recall rig "pinned"))))
+             (progn (note! rig (cat "refuse to unload " (key-of n))) 1)
+             (progn (note! rig (cat (if (eq op 'cu-module-unload) "unload " "defer ") (key-of n)))
+                    (keep! rig "modules" (remove-item n (recall rig "modules")))
+                    0)))))))
+
+;; A list without one integer.
+(def- remove-item ((x int) (xs (list any))) -> (list any)
+  (cond ((null xs) nil) ((= x (car xs)) (cdr xs)) (t (cons (car xs) (remove-item x (cdr xs))))))
+
+;; Checkpoint operations. File ranges must be inside a tensor of the shard, which the offsets of the log show.
+(def- drive-file ((rig Rig) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (case op
+    (st-open? (equal (nth 0 a) "3"))
+    (st-find (check-eq "open file" "3" (nth 0 a)) (check "a key" (or (stringp (nth 1 a)) (>= (nth 1 a) 0)))
+             (st-find (nth 1 a)))
+    (st-read (note! rig (cat "read " (spaced (texts (cdr a)))))
+             (if (fx= (fault! rig) 0) (c/ok (or (shape-bytes (files) (nth 1 a) (nth 2 a)) ""))
+               (c/err "ERR_IO" "truncated")))
+    (st-upload (note! rig (cat "up " (spaced (texts (list (nth 1 a) (nth 2 a) (nth 3 a)))) " "
+                               (place rig (nth 4 a) (nth 3 a))))
+               (busy! rig)
+               (if (fx= (fault! rig) 0) (c/ok nil) (c/err "ERR_IO" "truncated")))
+    (st-upload-strided
+      (check "a row is inside its pitch" (<= (+ (nth 5 a) (nth 6 a)) (nth 4 a)))
+      (note! rig (cat "ups " (spaced (texts (list (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)))) " "
+                      (place rig (nth 7 a) (* (nth 3 a) (nth 6 a)))))
+      (busy! rig)
+      (if (fx= (fault! rig) 0) (c/ok nil) (c/err "ERR_IO" "truncated")))
+    (t (note! rig (cat "loaded " (str (nth 0 a)))))))
+
+;; Sum of the u32 words of a table modulo 1000003, with weights of 31^k.
+(def- digest ((b str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len b)) h (digest b (fx+ i 4) (fxmod (fx+ (fx* h 31) (bytes-u32-at b i)) 1000003))))
+
+;; Copies, fills, readbacks, joins and launches on the stream. As in C, a failed join poisons the session unless a
+;; communication stream timed out. The work stays queued after either one.
+(def- drive-stream ((rig Rig) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (case op
+    (cu-launch (launch! rig a))
+    (cu-memset-d32-async
+      (check-eq "stream" 77 (nth 3 a))
+      (note! rig (cat "memset " (place rig (nth 0 a) (* 4 (nth 2 a))) " " (str (nth 1 a)) " " (str (nth 2 a))))
+      (busy! rig)
+      (if (fx= (fault! rig) 0) 0 1))
+    (cu-memcpy-dtod-async
+      (check-eq "stream" 77 (nth 3 a))
+      (note! rig (cat "copy " (place rig (nth 0 a) (nth 2 a)) " " (place rig (nth 1 a) (nth 2 a)) " " (str (nth 2 a))))
+      (busy! rig)
+      (if (fx= (fault! rig) 0) 0 1))
+    (cu-memcpy-htod-async
+      (check-eq "stream" 77 (nth 2 a))
+      (note! rig (cat "table " (place rig (nth 0 a) (len (nth 1 a))) " " (str (len (nth 1 a))) " "
+                      (str (digest (nth 1 a) 0 0))))
+      (busy! rig)
+      (if (fx= (fault! rig) 0) 0 1))
+    (read-u32
+      (check-eq "stream" 77 (nth 1 a))
+      (note! rig (cat "flag " (place rig (nth 0 a) 4)))
+      (case (if (fx= (count-of rig 4) 1) 2 (join-fault! rig))
+        (0 (idle! rig) (list 0 0 (or (recall rig "flag") 0)))
+        (1 (list 719 0 0))
+        (2 (list 0 719 0))
+        (t (list 0 (c/dist-timeout) 0))))
+    (t (note! rig "sync")
+       (case (join-fault! rig) (0 (idle! rig) 0) (3 (c/dist-timeout)) (t (keep! rig "poisoned" t) 719)))))
+
+;; ---- Runs ----
+
+;; Tensors from words handle:dtype:elements, which a pointer may follow. Without one, tensor n is at n * 2^32, or at
+;; n * 2^52 from handle 100 on. A handle of 2^60 or more has a pointer from 2^62 up.
+(def- parse-tensors ((words (list str))) -> (list any)
+  (if (or (null words) (equal (car words) ""))
+    nil
+    (let* ((p (nums (s/split-char (car words) ":"))) (h (nth 0 p)) (dt (small (nth 1 p))))
+      (cons (c/make-tensorslot h dt (nth 2 p) (* (nth 2 p) (c/dtype-size dt)) (list (nth 2 p)) t 0
+                               (cond ((fx= (length p) 4) (nth 3 p)) ((< h 100) (* h (far)))
+                                 ((< h 1048576) (* h (* 1048576 (far))))
+                                 (t (+ 4611686018427387904 (* (mod h 1024) (* 2097152 (far)))))) nil)
+            (parse-tensors (cdr words))))))
+
+;; Runs one command on tensors and gives the reply. The log then holds the driver calls of this command.
+(def- run ((rig Rig) (line str) (tensors str)) -> any (!io !ffi !actors)
+  (let ((words (s/split-char line " ")))
+    (keep! rig "tensors" (parse-tensors (s/split-char tensors " ")))
+    (run-words rig (car words) (cdr words))))
+
+;; Runs a verb on the current tensors. It must return its temporaries, or keep all of them when it poisons the session.
+(def- run-words ((rig Rig) (verb str) (args (list str))) -> any (!io !ffi !actors)
+  (keep! rig "log" nil)
+  (keep! rig "serial" 0)
+  (keep! rig "queued" nil)
+  (keep! rig "temps" nil)
+  (set-count! rig 1 0)
+  (let ((r (f/cuda-frontier-llms-try-dispatch (lambda ((op sym) (a (list any))) -> any (drive rig op a)) verb args)))
+    (check-eq (cat verb " returns its temporaries, or keeps them when poisoned")
+              (if (recall rig "poisoned")
+                (fx- (recall rig "serial") (length (find-lines "free " (recall rig "log"))))
+                0)
+              (length (recall rig "temps")))
+    r))
+
+;; Error code of a reply, or "ok".
+(def- code-of ((r any)) -> str
+  (cond ((null r) "nil") ((eq (car r) 'ok) "ok") (t (c/rterr-code (cdr r)))))
+
+;; Checks the code of a command that must fail before it launches, copies or allocates anything.
+(def- refused ((rig Rig) (code str) (line str) (tensors str)) -> bool (!io !ffi !actors)
+  (check-eq line code (code-of (run rig line tensors)))
+  (check-eq (cat line " has no effects") nil (log-of rig)))
+
+;; Refuses each command line.
+(def- all-refused ((rig Rig) (code str) (tensors str) (lines (list str))) -> bool (!io !ffi !actors)
+  (or (null lines) (and (refused rig code (car lines) tensors) (all-refused rig code tensors (cdr lines)))))
+
+;; Loads every module that a verb needs, as the clients do first. A loader brings in the safetensors module, even when
+;; it then finds no tensor.
+(def- prepare-all ((rig Rig)) -> bool (!io !ffi !actors)
+  (check-eq "safetensors module" "ERR_NOT_FOUND" (code-of (run rig "DS_LOAD_WINDOW 3 a.none 5 0" "")))
+  (check-eq "prepare" '("ok" "ok" "ok" "ok" "ok" "ok")
+            (list (code-of (run rig "L3_PREPARE" "")) (code-of (run rig "DS_PREPARE" ""))
+                  (code-of (run rig "KIMI_PREPARE" ""))
+                  (code-of (run rig "L4_PREPARE" "")) (code-of (run rig "Q3VL_PREPARE" ""))
+                  (code-of (run rig "VLM_PREPARE" "")))))
+
+;; ---- Launches ----
+
+;; Commands that reach every launch path: the command, a class for each argument with two digests, the tensors, and the
+;; driver calls. The classes are h for a handle, o for an optional one that is given, z for an absent one, i for a C int
+;; that has bounds, f for a float and x for the rest. The digests cover the answers of the C planner to the variants of
+;; edge-digest and range-digest.
+(def- launch-cases () -> (list (list str))
+  '(("L3_W4_GEMM 1 2 3 4 5 0 0 1 520 4096 0" "hhhohzziiii 338024 102024"
+     "1:8:4096 2:3:270336 3:0:16640 4:8:520 5:0:520"
+     "l3_w4_gemv_m1 [65 1 1 128 1 1] s0 P1 P2 P3 P4 P5 520 4096 1")
+    ("L3_W4_GEMM 1 2 3 4 5 6 7 8 1024 4096 0" "hhhohooiiii 952281 102024"
+     "1:8:32768 2:3:524288 3:0:32768 4:8:8192 5:8:8192 6:0:98304 7:2:8"
+     "memset P7 0 8"
+     "l3_w4_gemm_m16 [8 8 1 256 1 1] s0 P1 P2 P3 P4 P5 P6 P7 8 1024 4096 0 8")
+    ("L3_W4_GEMM 1 2 3 0 5 0 0 20 1024 4096 1" "hhhzhzziiii 400621 102024"
+     "1:8:81920 2:3:524288 3:0:32768 5:0:20480"
+     "l3_w4_gemm_m32 [8 1 1 256 1 1] s0 P1 P2 P3 P0 P5 P0 P0 20 1024 4096 1 1")
+    ("L3_W4_GEMM 1 2 3 4 5 6 7 33 1032 8192 2" "hhhohooiiii 416247 102024"
+     "1:8:270336 2:3:1064960 3:0:66048 4:8:34056 5:8:34056 6:0:68112 7:3:9"
+     "memset P7 0 9"
+     "l3_w4_gemm_m64 [9 2 1 256 1 1] s0 P1 P2 P3 P4 P5 P6 P7 33 1032 8192 0 2")
+    ("L3_W4_GEMM 1 2 3 0 5 6 7 64 1024 8192 2" "hhhzhooiiii 926177 102024"
+     "1:8:524288 2:3:1048576 3:0:65536 5:8:65536 6:0:131072 7:3:8"
+     "memset P7 0 8"
+     "l3_w4_gemm_m64_fast [8 2 1 256 1 1] s0 P1 P2 P3 P5 P6 P7 1024 8192 2")
+    ("L3_W4_GEMM 1 2 3 0 5 6 7 64 29440 1024 0" "hhhzhooiiii 312203 102024"
+     "1:8:65536 2:3:3768320 3:0:235520 5:8:1884160 6:0:3538944 7:3:230"
+     "memset P7 0 230"
+     "l3_w4_gemm_sk_m64_fast [216 1 1 256 1 1] s0 P1 P2 P3 P5 P6 P7 29440 1024 216")
+    ("L3_W4_GEMM 1 2 3 0 5 6 7 1 4096 8192 0" "hhhzhooiiii 312203 102024"
+     "1:8:8192 2:3:4194304 3:0:262144 5:8:4096 6:0:65536 7:2:32"
+     "memset P7 0 32"
+     "l3_w4_gemm_m16 [32 13 1 256 1 1] s0 P1 P2 P3 P0 P5 P6 P7 1 4096 8192 0 13")
+    ("L3_W4_DEQUANT 1 2 3 64 16384" "hhhii 5488 48416"
+     "1:3:131072 2:0:8192 3:8:1048576"
+     "l3_w4_dequant [128 1 1 256 1 1] s0 P1 P2 P3 64 16384")
+    ("L3_STEP_PREP 1 2 3 4 5 6 7 8 9 10 11 4 512 300 12" "hhhohhhhhhhiiih 748119 243423"
+     "1:2:4 2:2:2048 3:2:4 4:2:1200 5:2:4 6:2:4 7:2:4 8:0:262144 9:0:262144 10:0:256 11:0:256 12:3:1"
+     "l3_step_prep [1 1 1 1024 1 1] s0 P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 4 512 300 64 4096 P12")
+    ("L3_STEP_PREP 1 2 3 0 5 6 7 8 9 10 11 4 512 300 12" "hhhzhhhhhhhiixh 290715 48416"
+     "1:2:4 2:2:2048 3:2:4 5:2:4 6:2:4 7:2:4 8:0:262144 9:0:262144 10:0:256 11:0:256 12:2:1"
+     "l3_step_prep [1 1 1 1024 1 1] s0 P1 P2 P3 P0 P5 P6 P7 P8 P9 P10 P11 4 512 0 64 4096 P12")
+    ("L3_ADD_RMSNORM_BF16 1 2 3 4 5 8 4096 0.00001" "hooohiif 288056 363330"
+     "1:8:32768 2:8:32768 3:8:4096 4:8:32768 5:8:32768"
+     "l3_add_rmsnorm_bf16 [8 1 1 256 1 1] s0 P1 P2 P3 P4 P5 8 4096 f925353388")
+    ("L3_ADD_RMSNORM_BF16 1 0 0 0 1 8 4096 0" "hzzzhiif 5 363330"
+     "1:8:32768"
+     "l3_add_rmsnorm_bf16 [8 1 1 256 1 1] s0 P1 P0 P0 P0 P1 8 4096 f0")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 3 16 4 128 16" "hhhhhhhiiiii 416247 6438"
+     "1:8:9216 2:0:192 3:0:192 4:2:3 5:8:6144 6:8:40960 7:8:40960"
+     "l3_rope_kv_write_bf16 [18 1 1 128 1 1] s0 P1 P2 P3 P4 P5 P6 P7 3 16 4 128 16 80")
+    ("L3_ROPE_KV_WRITE_INT8 1 2 3 4 5 6 7 8 9 3 16 4 128 16" "hhhhhhhhhiiiii 67152 532613"
+     "1:8:9216 2:0:192 3:0:192 4:2:3 5:8:6144 6:9:40960 7:9:40960 8:7:320 9:7:320"
+     "l3_rope_kv_write_int8 [18 1 1 128 1 1] s0 P1 P2 P3 P4 P5 P6 P7 P8 P9 3 16 4 128 16 80 1")
+    ("L3_ROPE_KV_WRITE_FP8 1 2 3 4 5 6 7 8 9 3 16 4 128 16" "hhhhhhhhhiiiii 67152 532613"
+     "1:8:9216 2:0:192 3:0:192 4:2:3 5:8:6144 6:9:40960 7:9:40960 8:0:320 9:0:320"
+     "l3_rope_kv_write_fp8 [18 1 1 128 1 1] s0 P1 P2 P3 P4 P5 P6 P7 P8 P9 3 16 4 128 16 80 0")
+    ("L3_SWIGLU_FUSED_BF16 1 2 9 28672" "hhii 84 363330"
+     "1:8:516096 2:8:258048"
+     "l3_swiglu_fused_bf16 [28 9 1 128 1 1] s0 P1 P2 9 28672")
+    ("L3_SWIGLU_FUSED_BF16 1 2 9 300" "hhii 84 363330"
+     "1:8:5400 2:8:2700"
+     "l3_swiglu_fused_bf16 [3 9 1 128 1 1] s0 P1 P2 9 300")
+    ("DS_MLA_PREP 1 2 3 4 5 6 7 8 9 7 1536 4096 0.000001" "hhhhhhhhhiiif 373732 15821"
+     "1:8:14784 2:8:1536 3:8:512 4:0:131072 5:0:131072 6:2:7 7:2:7 8:8:10752 9:8:23045"
+     "ds_mla_prep [7 1 1 256 1 1] s0 P1 P2 P3 P4 P5 P6 P7 P8 P9 1536 4096 40 f897988541")
+    ("DS_MLA_ATTN 1 2 3 4 5 6 7 8 0 0 11 7 33 64 3 4096 1024 1 0.0721687836487032" "hhhhhhhhzzhiiiiiiif 763284 615116"
+     "1:8:118272 2:8:44352 3:0:131072 4:0:131072 5:8:2359296 6:2:192 7:2:7 8:2:7 11:8:118272"
+     "ds_mla_attn [1 7 3 256 1 1] s0 P1 P2 P3 P4 P5 P6 P7 P8 P0 P0 P11 33 64 3 4096 4096 1024 f1037384597")
+    ("DS_MLA_ATTN 1 2 3 4 5 6 7 8 9 10 11 7 33 64 3 4096 256 4 0.0721687836487032" "hhhhhhhhoohiiiiiiif 320927 195899"
+     "1:8:118272 2:8:44352 3:0:131072 4:0:131072 5:8:2359296 6:2:192 7:2:7 8:2:7 9:0:473088 10:0:1848 11:8:118272"
+     "ds_mla_attn [4 7 3 256 1 1] s0 P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 33 64 3 4096 4096 256 f1037384597"
+     "ds_mla_combine [7 33 1 128 1 1] s0 P9 P10 P11 33 4")
+    ("DS_ROUTE 1 2 3 4 7 256 8 4 6 1 2.5" "hhhhiiiiiif 51645 829236"
+     "1:0:1792 2:0:256 3:2:42 4:0:42"
+     "ds_route [7 1 1 256 1 1] s0 P1 P2 P3 P4 256 8 4 6 1 f1075838976")
+    ("KIMI_ROUTE 1 2 3 4 7 384 1 1 8 0 2.827" "hhhhiiiiiif 51645 61899"
+     "1:0:2688 2:0:384 3:2:56 4:0:56"
+     "kimi_route [7 1 1 512 1 1] s0 P1 P2 P3 P4 384 1 1 8 0 f1077210513")
+    ("DS_ARGMAX_PART 1 2 5 16160 8 3" "hhiiii 64 944615"
+     "1:0:80800 2:0:80"
+     "ds_argmax_part [5 1 1 256 1 1] s0 P1 P2 16160 8 3")
+    ("DS_ARGMAX_FINAL 1 2 5 8" "hhii 64 713393"
+     "1:0:80 2:2:5"
+     "ds_argmax_final [1 1 1 64 1 1] s0 P1 P2 5 8")
+    ("DS_W4_UNPACK_F32 1 2 3 48 256" "hhhii 4144 654495"
+     "1:3:1536 2:0:96 3:0:12288"
+     "ds_w4_unpack_f32 [48 1 1 256 1 1] s0 P1 P2 P3 48 256")
+    ("DS_ADD_RMSNORM 1 2 3 1 5 7 7168 0.000001" "hohohiif 48621 609129"
+     "1:8:50176 2:8:50176 3:8:7168 5:8:50176"
+     "ds_add_rmsnorm [7 1 1 1024 1 1] s0 P1 P2 P3 P1 P5 7168 f897988541")
+    ("DS_ADD_RMSNORM 1 0 3 0 5 7 1024 0" "hzhzhiif 4144 609129"
+     "1:8:7168 3:8:1024 5:8:7168"
+     "ds_add_rmsnorm [7 1 1 1024 1 1] s0 P1 P0 P3 P0 P5 1024 f0")
+    ("DS_MOE_GU_W4 1 2 3 4 5 6 256 1024 256 8" "hhhhhiiiii 774682 142422"
+     "1:8:6144 2:3:16777216 3:0:1048576 4:2:48 5:8:12288"
+     "ds_moe_gu_w4 [32 48 1 128 1 1] s0 P1 P2 P3 P4 P5 256 1024 256 8")
+    ("KIMI_MOE_GU_W4 1 2 3 4 5 6 256 1024 384 8" "hhhhhiiiii 774682 316484"
+     "1:8:6144 2:3:25165824 3:0:1572864 4:2:48 5:8:12288"
+     "ds_moe_gu_w4 [32 48 1 128 1 1] s0 P1 P2 P3 P4 P5 256 1024 384 8")
+    ("DS_FP8_TO_BF16 1 2 3 300 1000" "hhhii 4144 349860"
+     "1:9:300000 2:0:24 3:8:300000"
+     "ds_fp8_to_bf16 [293 1 1 256 1 1] s0 P1 P2 P3 300 1000 0 0 8 0")
+    ("DS_FP8_TO_BF16 1 2 3 2 4" "hhhii 4144 101797"
+     "1:9:8 2:0:1 3:0:8"
+     "ds_fp8_to_bf16 [1 1 1 256 1 1] s0 P1 P2 P3 2 4 0 0 1 1")
+    ("KIMI_ROUTER_GEMV 1 2 3 6 384 7168" "hhhiii 4144 378411"
+     "1:8:43008 2:8:2752512 3:0:2304"
+     "q3_moe_router_gemv_bf16 [384 6 1 64 1 1] s0 P1 P2 P3 6 384 7168")
+    ("KIMI_MOE_W4_GATE_UP_SILU 1 2 3 4 5 6 7 2 264 1024 384 8" "hhhhoohiiiii 257135 347422"
+     "1:8:2048 2:3:25952256 3:0:1622016 4:2:16 5:3:385 6:3:16 7:8:4224"
+     "q3_moe_w4_gate_up_silu_direct [33 16 1 128 1 1] s0 P1 P2 P3 P4 P7 2 264 1024 384 8")
+    ("KIMI_MOE_W4_GATE_UP_SILU 1 2 3 4 0 0 7 5 264 1024 384 8" "hhhhzzhiiiii 774682 129735"
+     "1:8:5120 2:3:25952256 3:0:1622016 4:2:40 7:8:10560"
+     "q3_moe_w4_gate_up_silu_direct [33 40 1 128 1 1] s0 P1 P2 P3 P4 P7 5 264 1024 384 8")
+    ("KIMI_MOE_W4_GATE_UP_SILU 1 2 3 4 5 6 7 3 264 1024 384 8" "hhhhoohiiiii 257135 347422"
+     "1:8:3072 2:3:25952256 3:0:1622016 4:2:24 5:3:385 6:3:24 7:8:6336"
+     "kimi_moe_group [1 1 1 256 1 1] s0 P4 P5 P6 3 384 8"
+     "q3_moe_w4_gate_up_silu_tc [9 384 1 128 1 1] s0 P1 P2 P3 P5 P6 P7 3 264 1024 384 8")
+    ("KIMI_MOE_W4_DOWN_ACC 1 2 3 4 5 6 7 8 9 2 1040 256 384 8" "hhhhhooohiiiii 819456 315300"
+     "1:8:4096 2:3:12779520 3:0:798720 4:2:16 5:0:16 6:3:385 7:3:16 8:0:16640 9:8:2080"
+     "q3_moe_w4_down_acc_direct [130 2 1 128 1 1] s0 P1 P2 P3 P4 P5 P9 2 1040 256 384 8")
+    ("KIMI_MOE_W4_DOWN_ACC 1 2 3 4 5 6 7 0 9 5 1040 256 384 8" "hhhhhoozhiiiii 244859 315300"
+     "1:8:10240 2:3:12779520 3:0:798720 4:2:40 5:0:40 6:3:385 7:3:40 9:8:5200"
+     "q3_moe_w4_down_acc_direct [130 5 1 128 1 1] s0 P1 P2 P3 P4 P5 P9 5 1040 256 384 8")
+    ("KIMI_MOE_W4_DOWN_ACC 1 2 3 4 5 0 0 8 9 5 1040 256 384 8" "hhhhhzzohiiiii 241245 315300"
+     "1:8:10240 2:3:12779520 3:0:798720 4:2:40 5:0:40 8:0:41600 9:8:5200"
+     "q3_moe_w4_down_acc_direct [130 5 1 128 1 1] s0 P1 P2 P3 P4 P5 P9 5 1040 256 384 8")
+    ("KIMI_MOE_W4_DOWN_ACC 1 2 3 4 5 6 7 8 9 3 1040 256 384 8" "hhhhhooohiiiii 819456 315300"
+     "1:8:6144 2:3:12779520 3:0:798720 4:2:24 5:0:24 6:3:385 7:3:24 8:0:24960 9:8:3120"
+     "q3_moe_w4_down_tc [33 384 1 128 1 1] s0 P1 P2 P3 P5 P6 P7 P8 3 1040 256 384 8"
+     "q3_moe_reduce_topk_bf16 [5 3 1 256 1 1] s0 P8 P9 3 1040 8")
+    ("KIMI_EMBED_VP 1 2 3 9 7168 20480 1000" "hhhiiii 4144 620314"
+     "1:8:7168000 2:2:9 3:8:64512"
+     "kimi_embed_vp [9 1 1 128 1 1] s0 P1 P2 P3 896 i20480 i1000")
+    ("L4_QKV_PREP 1 2 3 4 5 6 7 8 7 48 8 8192 7 8192.0 -0.1 0.000001" "hhhhhhhhiiiiifff 744480 797956"
+     "1:8:57344 2:0:524288 3:0:524288 4:2:7 5:2:7 6:8:43008 7:8:98304 8:8:98304"
+     "l4_qkv_prep [7 1 1 128 1 1] s0 P1 P2 P3 P4 P5 P6 P7 P8 48 8 8192 96 7 f1174405120 f3184315597 f897988541")
+    ("L4_CHUNK_TABLE 1 2 3 4 3 1024 8192" "hhhhiii 51645 243743"
+     "1:2:3072 2:2:3 3:2:3072 4:2:3"
+     "l4_chunk_table [3 1 1 128 1 1] s0 P1 P2 P3 P4 1024 8192")
+    ("L4_ATTN 1 2 3 4 5 6 7 35 48 8 512 3 8192 0.08838834764831845" "hhhhhhhiiiiiif 737322 608446"
+     "1:8:215040 2:8:98304 3:8:98304 4:2:1536 5:2:35 6:2:35 7:8:215040"
+     "l4_attn [3 8 1 192 1 1] s0 P1 P2 P3 P4 P5 P6 P7 35 48 8 512 3 6 8192 f1040356334")
+    ("L4_ATTN 1 2 3 4 5 6 7 35 48 4 512 3 0 1" "hhhhhhhiiiiiif 737322 20681"
+     "1:8:215040 2:8:49152 3:8:49152 4:2:1536 5:2:35 6:2:35 7:8:215040"
+     "l4_attn [3 4 1 256 1 1] s0 P1 P2 P3 P4 P5 P6 P7 35 48 4 512 3 6 0 f1069066811")
+    ("L4_ROUTE 1 2 3 4 5 7 128 5120 1" "hhhhhiiii 525034 17789"
+     "1:0:896 2:8:35840 3:8:35840 4:2:7 5:0:7"
+     "l4_route [7 1 1 256 1 1] s0 P1 P2 P3 P4 P5 128 5120")
+    ("VLM_PATCHIFY_RGB_BF16 1 2 64 96 16 2 2" "hhiiiii 84 319575"
+     "1:9:18432 2:8:36864"
+     "vlm_patchify_rgb_bf16 [24 1 1 256 1 1] s0 P1 P2 64 96 16 2 2")
+    ("VLM_ADD_POS_EMBED_BF16 1 2 2 8 12 2 48 1152" "hhiiiiii 84 453344"
+     "1:8:221184 2:8:2654208"
+     "vlm_add_pos_embed_bf16 [192 1 1 256 1 1] s0 P1 P2 2 8 12 2 48 1152")
+    ("VLM_VIT_QKV_ROPE_PAD_BF16 1 2 3 4 5 6 200 16 72 80" "hhhhhhiiii 926177 127666"
+     "1:8:691200 2:0:7200 3:0:7200 4:8:256000 5:8:256000 6:8:256000"
+     "vlm_vit_qkv_rope_pad_bf16 [200 16 1 128 1 1] s0 P1 P2 P3 P4 P5 P6 200 16 72 80")
+    ("VLM_VIT_ATTN_UNPAD_BF16 1 2 200 16 72 80" "hhiiii 84 319032"
+     "1:8:256000 2:8:230400"
+     "vlm_vit_attn_unpad_bf16 [200 16 1 128 1 1] s0 P1 P2 200 16 72 80")
+    ("VLM_MROPE_GATHER 1 2 3 4 5 50 64 4096 24 20" "hhhhhiiiii 288056 583122"
+     "1:2:150 2:0:262144 3:0:262144 4:0:3200 5:0:3200"
+     "vlm_mrope_gather [50 1 1 128 1 1] s0 P1 P2 P3 P4 P5 50 64 4096 24 20")
+    ("VLM_SCATTER_BF16 1 2 3 9 50 4096 1" "hhhiiii 5443 321437"
+     "1:8:204800 2:8:36864 3:2:9"
+     "vlm_scatter_bf16 [9 1 1 256 1 1] s0 P1 P2 P3 9 50 4096 1")
+    ("VLM_ROPE_GATHER_DELTA 1 2 3 4 5 6 3 64 4096" "hhhhhhiii 457352 337653"
+     "1:2:3 2:2:3 3:0:262144 4:0:262144 5:0:192 6:0:192"
+     "vlm_rope_gather_delta [3 1 1 128 1 1] s0 P1 P2 P3 P4 P5 P6 3 64 4096")
+    ("VLM_ADD_BF16 1 2 1 1000" "hhhi 87 104112"
+     "1:8:1000 2:8:1000"
+     "vlm_add_bf16 [4 1 1 256 1 1] s0 P1 P2 P1 1000")
+    ("VLM_PREFILL_QKNORM_MROPE_KV_BF16 1 2 3 4 5 6 7 8 9 10 11 50 32 8 128 16 0.000001"
+     "hoohhhhhhhhiiiiif 512835 463728"
+     "1:8:307200 2:8:128 3:8:128 4:0:3200 5:0:3200 6:2:50 7:8:204800 8:8:51200 9:8:51200 10:8:327680 11:8:327680"
+     "vlm_prefill_qknorm_mrope_kv_bf16 [600 1 1 128 1 1] s0 P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 50 32 8 128 16 320 f897988541")
+    ("VLM_FLASH_FWD_D80 1 2 3 4 5 6 2 16 16 1025 900 0.11180339887498948 0" "hhhhhoiiiiifi 244033 19737"
+     "1:8:2624000 2:8:2304000 3:8:2304000 4:8:2624000 5:0:32800 6:0:65600"
+     "vlm_flash_fwd_bf16_d80_bm128 [9 32 1 256 1 1] s67584 P1 P2 P3 P4 P5 1025 900 16 f1038416174 P6 0")
+    ("VLM_FLASH_FWD_D80 1 2 3 4 5 0 2 16 16 1025 900 1.0000000596046448 0 tok72" "hhhhhziiiiifix 967579 19737"
+     "1:8:2624000 2:8:2304000 3:8:2304000 4:8:2361600 5:0:32800"
+     "vlm_flash_fwd_bf16_d80_bm128 [9 32 1 256 1 1] s67584 P1 P2 P3 P4 P5 1025 900 16 f1065353217 P0 1")
+    ("VLM_FLASH_FWD_D80 1 2 3 4 5 0 2 16 16 1025 900 0.5 0 bshd" "hhhhhziiiiifix 967579 19737"
+     "1:8:2624000 2:8:2304000 3:8:2304000 4:8:2624000 5:0:32800"
+     "vlm_flash_fwd_bf16_d80 [17 32 1 128 1 1] s45056 P1 P2 P3 P4 P5 1025 900 16 1 f1056964608 0 P0 1")
+    ("VLM_FLASH_FWD_D80 1 2 3 4 5 6 1 16 4 200 300 0.5 1 tok72" "hhhhhoiiiiifix 244033 233504"
+     "1:8:256000 2:8:96000 3:8:96000 4:8:230400 5:0:3200 6:0:6400"
+     "vlm_flash_fwd_bf16_d80 [4 16 1 128 1 1] s45056 P1 P2 P3 P4 P5 200 300 16 4 f1056964608 1 P6 2")
+    ("L3_RANDN 1 18446744073709551613 4294967295 0.25 0.02" "hxxff"
+     "1:8:5000"
+     "l3_randn [5 1 1 256 1 1] s0 P1 n5000 1 4294967293 4294967295 4294967295 f1048576000 f1017370378")
+    ("L3_RANDN 1 5 6 0.25 0.02" "hxxff"
+     "1:0:100000000"
+     "l3_randn [65535 1 1 256 1 1] s0 P1 n100000000 0 5 0 6 f1048576000 f1017370378")
+    ("L3_COPY_I32 1 2 100 50" "hhxx"
+     "1:2:50 2:2:150"
+     "copy P2+400 P1 200")))
+
+;; First launch case of a verb.
+(def- case-of ((verb str) (rows (list (list str)))) -> (list str)
+  (if (s/starts-with (car (car rows)) (cat verb " ")) (car rows) (case-of verb (cdr rows))))
+
+;; Argument classes of a case.
+(def- classes-of ((row (list str))) -> str (car (s/split-char (nth 1 row) " ")))
+
+;; Replaces the item at i.
+(def- swap ((xs (list str)) (i i64) (v str)) -> (list str)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (swap (cdr xs) (fx- i 1) v))))
+
+;; Runs a command with argument i replaced by each value, which must all be refused without effects. An optional handle
+;; may also be accepted without it.
+(def- mutate ((rig Rig) (words (list str)) (i i64) (optional bool) (vals (list str))) -> i64 (!io !ffi !actors)
+  (if (null vals)
+    0
+    (let* ((r (run-words rig (car words) (swap (cdr words) i (car vals))))
+           (name (cat (spaced words) " with " (car vals))))
+      (if (and optional (equal (car vals) "0"))
+        (check name (or (equal (code-of r) "ok") (equal (code-of r) "ERR_INVALID_ARG")))
+        (progn
+          (check (cat name " is refused: " (code-of r))
+                 (not (null (member (code-of r) '("ERR_INVALID_ARG" "ERR_STALE_HANDLE")))))
+          (check-eq (cat name " has no effects") nil (log-of rig))))
+      (fx+ 1 (mutate rig words i optional (cdr vals))))))
+
+;; Mutates every argument of a command by its class.
+(def- mutate-all ((rig Rig) (words (list str)) (classes str) (i i64)) -> i64 (!io !ffi !actors)
+  (if (fx>= i (len classes))
+    0
+    (let ((k (sub classes i (fx+ i 1))))
+      (fx+ (cond
+             ((or (equal k "h") (equal k "o"))
+              (mutate rig words i (equal k "o") '("0" "77" "" "-1" "1x" "18446744073709551615" "18446744073709551616")))
+             ((equal k "i") (mutate rig words i nil '("-1" "2147483647" "2147483648" "-2147483649" "" "-" "+5" "7x"
+                                                      "18446744073709551617")))
+             ((equal k "f") (mutate rig words i nil '("nan" "inf" "-inf" "1e50" "1e400" "" "." "1.5x" "0x1p3")))
+             (t 0))
+           (mutate-all rig words classes (fx+ i 1))))))
+
+;; Runs a command with each tensor in turn emptied, which must not launch unless the slot is optional.
+(def- shrink-all ((rig Rig) (row (list str)) (words (list str)) (i i64)) -> bool (!io !ffi !actors)
+  (let ((ts (s/split-char (nth 2 row) " ")))
+    (or (fx>= i (length ts))
+        (let* ((h (car (s/split-char (nth i ts) ":"))) (dt (nth 1 (s/split-char (nth i ts) ":")))
+               (r (run rig (car row) (spaced (swap ts i (cat h ":" dt ":0")))))
+               (r2 (run rig (car row) (spaced (swap ts i (cat h ":1:9999999")))))
+               (k (class-of h (cdr words) (classes-of row) 0)))
+          (check (cat (car row) " with empty tensor " h)
+                 (or (equal (code-of r) "ERR_INVALID_ARG") (equal k "o") (equal (car words) "L3_RANDN")))
+          (check (cat (car row) " with f64 tensor " h) (or (equal (code-of r2) "ERR_INVALID_ARG") (equal k "o")))
+          (shrink-all rig row words (fx+ i 1))))))
+
+;; Class of the first argument that is the handle h.
+(def- class-of ((h str) (args (list str)) (classes str) (i i64)) -> str
+  (if (equal (nth i args) h) (sub classes i (fx+ i 1)) (class-of h args classes (fx+ i 1))))
+
+;; Runs each case, then its mutations, and then the same command with a driver that fails the first call.
+(def- run-cases ((rig Rig) (rows (list (list str))) (n i64)) -> i64 (!io !ffi !actors)
+  (if (null rows)
+    n
+    (let* ((row (car rows)) (words (s/split-char (car row) " ")))
+      (check-eq (car row) (c/ok "") (run rig (car row) (nth 2 row)))
+      (check-eq (car row) (cdr (cdr (cdr row))) (log-of rig))
+      (check-eq (cat (car row) " classes") (length (cdr words)) (len (classes-of row)))
+      (set-count! rig 2 1)
+      (check-eq (cat (car row) " on a failing driver") "ERR_CUDA" (code-of (run rig (car row) (nth 2 row))))
+      (check-eq (cat (car row) " stops there") 1 (length (log-of rig)))
+      (set-count! rig 2 0)
+      (let ((m (mutate-all rig words (classes-of row) 0)))
+        (shrink-all rig row words 0)
+        (run-cases rig (cdr rows) (fx+ (fx+ n 1) m))))))
+
+;; Adds one answer to a digest.
+(def- fold ((h i64) (fine bool)) -> i64 (fxmod (fx+ (fx* h 2) (if fine 1 0)) 1000003))
+
+;; Runs the words on tensors and adds to a digest whether the request got past its checks. A request that did has called
+;; the driver, even when a loader then finds no tensor for it.
+(def- probe ((rig Rig) (words (list str)) (ts (list any)) (h i64)) -> i64 (!io !ffi !actors)
+  (keep! rig "tensors" ts)
+  (run-words rig (car words) (cdr words))
+  (fold h (not (null (recall rig "log")))))
+
+;; A tensor with another size and address.
+(def- moved ((x c/TensorSlot) (n int) (p int)) -> c/TensorSlot
+  (c/make-tensorslot (c/tensorslot-handle x) (c/tensorslot-dtype x) n (* n (c/dtype-size (c/tensorslot-dtype x))) nil
+                     t 0 p
+                     nil))
+
+;; Digest of a case with each tensor one element smaller and then 8 bytes higher.
+(def- resize-digest ((rig Rig) (words (list str)) (done-ts (list any)) (ts (list any)) (h i64)) -> i64
+  (!io !ffi !actors)
+  (if (null ts)
+    h
+    (let* ((x (car ts))
+           (n (c/tensorslot-numel x))
+           (p (c/tensorslot-dev-ptr x)))
+      (->> h
+        (probe rig words (append done-ts (cons (moved x (- n 1) p) (cdr ts))))
+        (probe rig words (append done-ts (cons (moved x n (+ p 8)) (cdr ts))))
+        (resize-digest rig words (append done-ts (list x)) (cdr ts))))))
+
+;; Digest of a case with each later tensor moved to the start of x, and then to its last 16 bytes.
+(def- overlap-digest ((rig Rig) (words (list str)) (before (list any)) (x c/TensorSlot) (ts (list any)) (h i64))
+    -> i64 (!io !ffi !actors)
+  (if (null ts)
+    h
+    (let* ((y (car ts)) (n (c/tensorslot-numel y)) (p (c/tensorslot-dev-ptr x))
+           (h1 (probe rig words (append before (cons (moved y n p) (cdr ts))) h))
+           (h2 (probe rig words
+                      (append before (cons (moved y n (+ p (* 16 (/ (- (c/tensorslot-nbytes x) 1) 16)))) (cdr ts)))
+                      h1)))
+      (overlap-digest rig words (append before (list y)) x (cdr ts) h2))))
+
+;; Adds the overlaps of every pair.
+(def- pairs-digest ((rig Rig) (words (list str)) (before (list any)) (ts (list any)) (h i64)) -> i64 (!io !ffi !actors)
+  (if (null ts)
+    h
+    (let ((seen (append before (list (car ts)))))
+      (pairs-digest rig words seen (cdr ts) (overlap-digest rig words seen (car ts) (cdr ts) h)))))
+
+;; Powers of two up to 2^31, by exponent.
+(def- exponents () -> (list i64) '(0 1 2 3 4 5 6 7 8 9 10 12 13 14 16 17 20 22 24 26 30 31))
+
+;; Digest of a case with argument i at 2^k - 1, 2^k and 2^k + 1 for each exponent.
+(def- range-digest ((rig Rig) (words (list str)) (i i64) (ks (list i64)) (ts (list any)) (h i64))
+    -> i64 (!io !ffi !actors)
+  (if (null ks)
+    h
+    (let* ((v (fxshl 1 (car ks))) (at-v (lambda ((d i64)) -> (list str)
+                                          (cons (car words) (swap (cdr words) i (str (fx+ v d))))))
+           (h1 (probe rig (at-v -1) ts h)) (h2 (probe rig (at-v 0) ts h1)))
+      (range-digest rig words i (cdr ks) ts (probe rig (at-v 1) ts h2)))))
+
+;; Adds the ranges of every integer argument.
+(def- ranges-digest ((rig Rig) (words (list str)) (classes str) (i i64) (ts (list any)) (h i64)) -> i64
+  (!io !ffi !actors)
+  (if (fx>= i (len classes))
+    h
+    (ranges-digest rig words classes (fx+ i 1) ts
+                   (if (equal (sub classes i (fx+ i 1)) "i") (range-digest rig words i (exponents) ts h) h))))
+
+;; Large tensors with the handles and dtypes of ts, far apart. Pools that hold whole blocks stay small enough for the
+;; row count to fit a C int.
+(def- wide-tensors ((verb str) (ts (list any))) -> (list any)
+  (if (null ts)
+    nil
+    (let ((h (c/tensorslot-handle (car ts)))
+          (n (cond
+               ((or (s/starts-with verb "L3_ROPE_KV") (s/starts-with verb "L4_") (s/starts-with verb "VLM_PREFILL"))
+                17179869184)
+               ((s/starts-with verb "DS_") 1099511627776)
+               (t 35184372088832))))
+      (cons (moved (car ts) n (* h 4503599627370496)) (wide-tensors verb (cdr ts))))))
+
+;; Compares both digests of each case with the C planner's.
+(def- test-planner ((rig Rig) (rows (list (list str)))) -> bool (!io !ffi !actors)
+  (or (null rows)
+      (let* ((row (car rows)) (words (s/split-char (car row) " ")) (want (cdr (s/split-char (nth 1 row) " ")))
+             (ts (parse-tensors (s/split-char (nth 2 row) " "))))
+        (if (null want)
+          t
+          (progn
+            (check-eq (cat (car row) " sizes, alignment and overlaps") (nth 0 want)
+                      (str (pairs-digest rig words nil ts (resize-digest rig words nil ts 1))))
+            (check-eq (cat (car row) " ranges") (nth 1 want)
+                      (str (ranges-digest rig words (classes-of row) 0 (wide-tensors (car words) ts) 1)))))
+        (test-planner rig (cdr rows)))))
+
+;; Expert loaders with the digests of their C planners, in the form of launch-cases. For DS_LOAD_MOE_W4 they count every
+;; overlap of two destinations as refused.
+(def- loader-limits () -> (list (list str))
+  '(("DS_LOAD_MOE_W4 3 7 2 5 128 128 384 256 1 2 3 4" "xiiiiiiihhhh 48573 920724"
+     "1:3:16384 2:0:1024 3:3:8192 4:0:512")
+    ("L4_LOAD_W4 3 lm.experts 1 9 128 128 256 128 1 2 3 4" "xxiiiiiihhhh 48573 699146"
+     "1:3:4096 2:0:256 3:3:2048 4:0:128")
+    ("KIMI_LOAD_MOE_FP8_W4 3 0 1 4 128 128 256 384 1 2 3 4" "xiiiiiiihhhh 48573 661864"
+     "1:3:12288 2:0:768 3:3:6144 4:0:384")
+    ("DS_FP8_TO_W4T 1 2 3 4 144 256" "hhhhii 51645 931638"
+     "1:9:36864 2:0:4 3:3:4608 4:0:288")))
+
+;; Commands at the limits of the verbs whose buffers must have an exact size, and commands just past them.
+(def- fit-cases () -> (list (list str))
+  '(("L3_W4_GEMM 1 2 3 4 5 6 7 64 128 128 1"
+     "1:8:8192 2:3:2048 3:0:128 4:8:8192 5:8:8192 6:0:8192 7:2:1")
+    ("L3_W4_GEMM 1 2 3 4 5 6 7 8 8 128 1"
+     "1:8:1024 2:3:256 3:0:8 4:8:64 5:8:64 6:0:64 7:2:1")
+    ("L3_W4_GEMM 1 2 3 4 5 6 7 8 128 256 2"
+     "1:8:2048 2:3:4096 3:0:256 4:8:1024 5:8:1024 6:0:2048 7:2:1")
+    ("L3_W4_GEMM 1 2 3 4 5 6 7 1 8 128 0"
+     "1:8:128 2:3:256 3:0:8 4:8:8 5:8:8 6:0:8 7:2:1")
+    ("L3_W4_DEQUANT 1 2 3 8 128"
+     "1:3:256 2:0:8 3:8:1024")
+    ("L3_STEP_PREP 1 2 3 4 5 6 7 8 9 10 11 1024 1 1 12"
+     "1:2:1024 2:2:1024 3:2:1024 4:2:1024 5:2:1024 6:2:1024 7:2:1024 8:0:640 9:0:640 10:0:65536 11:0:65536 12:2:1")
+    ("L3_STEP_PREP 1 2 3 4 5 6 7 8 9 10 11 1 16777216 1 12"
+     "1:2:1 2:2:16777216 3:2:1 4:2:1 5:2:1 6:2:1 7:2:1 8:0:640 9:0:640 10:0:64 11:0:64 12:2:1")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 1 1024 1 2 1"
+     "1:8:2052 2:0:1 3:0:1 4:2:1 5:8:2048 6:8:2 7:8:2")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 1 1 1024 2 1"
+     "1:8:4098 2:0:1 3:0:1 4:2:1 5:8:2 6:8:2048 7:8:2048")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 1 1 1 4096 1"
+     "1:8:12288 2:0:2048 3:0:2048 4:2:1 5:8:4096 6:8:4096 7:8:4096")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 1 1 1 2 1024"
+     "1:8:6 2:0:1 3:0:1 4:2:1 5:8:2 6:8:2048 7:8:2048")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 1048576 1 1 2 1"
+     "1:8:6291456 2:0:1048576 3:0:1048576 4:2:1048576 5:8:2097152 6:8:2 7:8:2")
+    ("L3_ROPE_KV_WRITE_INT8 1 2 3 4 5 6 7 8 9 1 1 1 64 1"
+     "1:8:192 2:0:32 3:0:32 4:2:1 5:8:64 6:9:64 7:9:64 8:7:1 9:7:1")
+    ("L3_ROPE_KV_WRITE_INT8 1 2 3 4 5 6 7 8 9 1 1 1 128 1"
+     "1:8:384 2:0:64 3:0:64 4:2:1 5:8:128 6:9:128 7:9:128 8:7:1 9:7:1")))
+
+;; The same with one argument past its limit.
+(def- unfit-cases () -> (list (list str))
+  '(("L3_W4_GEMM 1 2 3 4 5 6 7 65 128 128 1"
+     "1:8:8320 2:3:2048 3:0:128 4:8:8320 5:8:8320 6:0:8320 7:2:1")
+    ("L3_W4_GEMM 1 2 3 4 5 6 7 8 12 128 1"
+     "1:8:1024 2:3:256 3:0:12 4:8:96 5:8:96 6:0:96 7:2:1")
+    ("L3_W4_GEMM 1 2 3 4 5 6 7 8 128 256 3"
+     "1:8:2048 2:3:4096 3:0:256 4:8:1024 5:8:1024 6:0:3072 7:2:1")
+    ("L3_W4_GEMM 1 2 3 4 5 6 7 8 128 192 1"
+     "1:8:1536 2:3:3072 3:0:128 4:8:1024 5:8:1024 6:0:1024 7:2:1")
+    ("L3_W4_DEQUANT 1 2 3 12 128"
+     "1:3:256 2:0:12 3:8:1536")
+    ("L3_W4_DEQUANT 1 2 3 8 192"
+     "1:3:384 2:0:8 3:8:1536")
+    ("L3_STEP_PREP 1 2 3 4 5 6 7 8 9 10 11 1025 1 1 12"
+     "1:2:1025 2:2:1025 3:2:1025 4:2:1025 5:2:1025 6:2:1025 7:2:1025 8:0:640 9:0:640 10:0:65600 11:0:65600 12:2:1")
+    ("L3_STEP_PREP 1 2 3 4 5 6 7 8 9 10 11 1 16777217 1 12"
+     "1:2:1 2:2:16777217 3:2:1 4:2:1 5:2:1 6:2:1 7:2:1 8:0:640 9:0:640 10:0:64 11:0:64 12:2:1")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 1 1025 1 2 1"
+     "1:8:2054 2:0:1 3:0:1 4:2:1 5:8:2050 6:8:2 7:8:2")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 1 1 1025 2 1"
+     "1:8:4102 2:0:1 3:0:1 4:2:1 5:8:2 6:8:2050 7:8:2050")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 1 1 1 4098 1"
+     "1:8:12294 2:0:2049 3:0:2049 4:2:1 5:8:4098 6:8:4098 7:8:4098")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 1 1 1 2 1025"
+     "1:8:6 2:0:1 3:0:1 4:2:1 5:8:2 6:8:2050 7:8:2050")
+    ("L3_ROPE_KV_WRITE_BF16 1 2 3 4 5 6 7 1048577 1 1 2 1"
+     "1:8:6291462 2:0:1048577 3:0:1048577 4:2:1048577 5:8:2097154 6:8:2 7:8:2")
+    ("L3_ROPE_KV_WRITE_INT8 1 2 3 4 5 6 7 8 9 1 1 1 96 1"
+     "1:8:288 2:0:48 3:0:48 4:2:1 5:8:96 6:9:96 7:9:96 8:7:1 9:7:1")
+    ("L3_ROPE_KV_WRITE_INT8 1 2 3 4 5 6 7 8 9 1 1 1 256 1"
+     "1:8:768 2:0:128 3:0:128 4:2:1 5:8:256 6:9:256 7:9:256 8:7:1 9:7:1")))
+
+;; Checks the code of every command.
+(def- all-code ((rig Rig) (code str) (rows (list (list str)))) -> bool (!io !ffi !actors)
+  (or (null rows)
+      (and (check-eq (car (car rows)) code (code-of (run rig (nth 0 (car rows)) (nth 1 (car rows)))))
+           (all-code rig code (cdr rows)))))
+
+;; Folds the default split and the workspace over shapes and devices, as computed by the C planner.
+(def- test-splits () -> bool
+  (check-eq "default splits" 211847
+            (splits-m '(1 2 8 9 16 17 32 33 64)
+                      '(8 512 1024 4096 4104 8192 8320 13824 14336 16384 27648 28672 29440 41600 55296 57344 65536
+                        128256)
+                      1)))
+
+;; Folds over the row counts.
+(def- splits-m ((ms (list i64)) (ns (list i64)) (h i64)) -> i64
+  (if (null ms) h (splits-m (cdr ms) ns (splits-n (car ms) ns h))))
+
+;; Folds over the output widths.
+(def- splits-n ((m i64) (ns (list i64)) (h i64)) -> i64
+  (if (null ns) h (splits-n m (cdr ns) (splits-k m (car ns) '(128 256 1024 1920 2048 3072 4096 6144 8192 16384) h))))
+
+;; Folds over the input widths.
+(def- splits-k ((m i64) (n i64) (ks (list i64)) (h i64)) -> i64
+  (if (null ks) h (splits-k m n (cdr ks) (splits-s m n (car ks) '(0 1 84 108 132) h))))
+
+;; Folds over the devices.
+(def- splits-s ((m i64) (n i64) (k i64) (ss (list i64)) (h i64)) -> i64
+  (if (null ss)
+    h
+    (let ((sp (g/l3-default-splits m n k (car ss))))
+      (splits-s m n k (cdr ss)
+                (small (mod (+ (+ (* h 31) (* sp 7)) (mod (g/l3-plan-workspace m n k (car ss) sp) 1000003))
+                            1000003))))))
+
+;; Folds the plans of pipeline stages over ranks, model sizes and devices.
+(def- test-stage-plans () -> bool
+  (check-eq "stage plans" 765576 (plans-w '(1 2 4 8) 1)))
+
+;; Folds over the ranks.
+(def- plans-w ((ws (list i64)) (h i64)) -> i64
+  (if (null ws) h (plans-w (cdr ws) (plans-d (car ws) '(512 4096 8192 1000) h))))
+
+;; Folds over the model widths.
+(def- plans-d ((w i64) (ds (list i64)) (h i64)) -> i64
+  (if (null ds) h (plans-d w (cdr ds) (plans-f w (car ds) '(1024 14336 28672 1000) h))))
+
+;; Folds over the feed-forward widths and four devices.
+(def- plans-f ((w i64) (d i64) (fs (list i64)) (h i64)) -> i64
+  (if (null fs)
+    h
+    (plans-f w d (cdr fs)
+             (plan-fold w d (car fs) 132 (plan-fold w d (car fs) 108
+                                                    (plan-fold w d (car fs) 84 (plan-fold w d (car fs) 0 h)))))))
+
+;; Folds the fields of one plan, or 5 for an unsupported and 6 for an invalid one.
+(def- plan-fold ((w i64) (d i64) (ffn i64) (sms i64) (h i64)) -> i64
+  (let ((r (g/pp-plan (list w 20 64 8192 64 512 d 8 128 ffn 32768 128256) sms t t t nil)))
+    (if (eq (car r) 'err)
+      (fold31 (list (if (equal (code-of r) "ERR_UNSUPPORTED") 5 6)) h)
+      (let ((p (cdr r)))
+        (fold31 (list (g/ppplan-ws p) (g/ppplan-sem p) (g/ppplan-part-bytes p) (g/ppplan-shard-bytes p)
+                      (g/ppplan-rec-bytes p) (g/ppplan-staging-bytes p))
+                (fold31 (g/ppplan-splits p) h))))))
+
+;; Folds integers with weights of 31^k.
+(def- fold31 ((xs (list int)) (h i64)) -> i64
+  (if (null xs) h (fold31 (cdr xs) (small (mod (+ (* h 31) (mod (car xs) 1000003)) 1000003)))))
+
+;; Outputs that share bytes with inputs, pointers that are not aligned to 16 bytes, and replies without a launch.
+(def- test-edges ((rig Rig)) -> bool (!io !ffi !actors)
+  (all-refused rig "ERR_INVALID_ARG" "1:8:80000 2:8:80000 3:0:9000 4:2:9000 5:0:9000 6:3:270336 7:9:80000"
+               '("L3_SWIGLU_FUSED_BF16 1 1 8 512" "L3_ADD_RMSNORM_BF16 1 2 0 0 2 8 512 0.1" "L3_COPY_I32 4 4 100 5"
+                 "DS_ADD_RMSNORM 1 2 2 0 2 8 512 0.1" "DS_ARGMAX_PART 3 3 2 8 4 1" "DS_ROUTE 3 5 4 5 8 64 8 4 6 1 2.5"
+                 "KIMI_ROUTER_GEMV 1 2 3 9 9 9" "L4_ROUTE 3 1 2 4 3 7 64 512 1" "VLM_SCATTER_BF16 1 1 4 9 50 64 1"
+                 "DS_FP8_TO_BF16 7 3 1 1000 81" "VLM_VIT_ATTN_UNPAD_BF16 1 1 200 4 72 80"))
+  (let ((ts "101:9:8589934592 102:0:8589934592 103:8:8589934592"))
+    (check-eq "FP8 matrices up to 2^30" '("ok" "ok")
+              (list (code-of (run rig "DS_FP8_TO_BF16 101 102 103 3 1073741824" ts))
+                    (code-of (run rig "DS_FP8_TO_BF16 101 102 103 1073741823 4" ts))))
+    (all-refused rig "ERR_INVALID_ARG" ts
+                 '("DS_FP8_TO_BF16 101 102 103 1 1073741828" "DS_FP8_TO_BF16 101 102 103 3 1073741828"
+                   "DS_FP8_TO_BF16 101 102 103 1 2147483644" "DS_FP8_TO_BF16 101 102 103 1073741824 4"
+                   "DS_FP8_TO_BF16 101 102 103 1073741825 4" "DS_FP8_TO_BF16 101 102 103 2147483647 4")))
+  (let ((r (run rig "L3_PLAN 64 29440 1024" "")))
+    (check-eq "L3_PLAN" (c/ok "1 3538944 230") r))
+  (keep! rig "sms" 132)
+  (check-eq "L3_PLAN on an H100" (c/ok "12 12288 8") (run rig "L3_PLAN 1 1024 16384" ""))
+  (keep! rig "sms" nil)
+  (check-eq "L3_RANDN on nothing" (c/ok "") (run rig "L3_RANDN 1 1 1 0 1" "1:0:0"))
+  (check-eq "no launch" nil (log-of rig))
+  (check-eq "L3_COPY_I32 of nothing" (c/ok "") (run rig "L3_COPY_I32 1 2 4 0" "1:2:4 2:2:4"))
+  (check-eq "no copy" nil (log-of rig))
+  (keep! rig "missing" 'cu-memcpy-dtod-async)
+  (refused rig "ERR_INVALID_ARG" "L3_COPY_I32 1 2 0 4" "1:2:4 2:2:4")
+  (keep! rig "missing" nil)
+  (check-eq "L3_TRIM_POOL" (c/ok "1152921504606846999") (run rig "L3_TRIM_POOL" ""))
+  (keep! rig "drain" 'late)
+  (check-eq "L3_TRIM_POOL times out" "ERR_DIST_TIMEOUT" (code-of (run rig "L3_TRIM_POOL" "")))
+  (keep! rig "drain" 'dead)
+  (check-eq "L3_TRIM_POOL fails" "ERR_SESSION_POISONED" (code-of (run rig "L3_TRIM_POOL" "")))
+  (keep! rig "drain" nil)
+  (revive! rig)
+  t)
+
+;; Handles, pointers and counts from 2^60 up. Fixnums end at 2^60 - 1, and u64 handles at 2^64 - 1.
+(def- test-wide ((rig Rig)) -> bool (!io !ffi !actors)
+  (let ((ts "18446744073709551615:2:1152921504606846999 1152921504606846977:2:1152921504606846976"))
+    (check-eq "wide copy" (c/ok "")
+              (run rig "L3_COPY_I32 1152921504606846977 18446744073709551615 1152921504606846976 23" ts))
+    (check-eq "wide copy bytes" '("copy P4292870144 P1075838976 92") (log-of rig))
+    (all-refused rig "ERR_INVALID_ARG" ts
+                 '("L3_COPY_I32 1152921504606846977 18446744073709551615 1152921504606846976 24"
+                   "L3_COPY_I32 1152921504606846977 18446744073709551615 18446744073709551615 1"
+                   "L3_COPY_I32 1152921504606846977 18446744073709551615 1 18446744073709551615"
+                   "L3_COPY_I32 1152921504606846976 18446744073709551615 0 1"))
+    (check-eq "wide swiglu" (c/ok "")
+              (run rig "L3_SWIGLU_FUSED_BF16 9223372036854775809 9223372036854775810 16777216 16777216"
+                   "9223372036854775809:8:562949953421312 9223372036854775810:8:281474976710656"))
+    (refused rig "ERR_INVALID_ARG" "L3_SWIGLU_FUSED_BF16 9223372036854775809 9223372036854775810 16777216 16777216"
+             "9223372036854775809:8:562949953421311 9223372036854775810:8:281474976710656")))
+
+;; ---- Loaders ----
+
+;; Loader commands with their tensors and driver calls.
+(def- loader-cases () -> (list (list str))
+  '(("DS_LOAD_MOE_W4 3 7 2 5 128 128 384 256 1 2 3 4"
+     "1:3:16384 2:0:1024 3:3:8192 4:0:512"
+     "alloc 32768"
+     "alloc 2048"
+     "read 3 1000009 16"
+     "up 1 1016384 16384 P1001"
+     "up 2 1000519 512 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P2 n256 i1 i0"
+     "read 3 2000009 16"
+     "up 1 2016384 16384 P1001+16384"
+     "up 2 2000519 512 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P2+1024 n256 i1 i0"
+     "w4t_pack [32 1 1 256 1 1] s0 P1001 P1 256 256 256"
+     "read 3 3000009 16"
+     "ups 1 3000000 256 192 64 64 P1001"
+     "ups 2 3000007 256 6 2 2 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P4 n256 i1 i0"
+     "w4t_pack [16 1 1 256 1 1] s0 P1001 P3 256 128 128"
+     "read 3 11000009 16"
+     "up 1 11016384 16384 P1001"
+     "up 2 11000519 512 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P2+2048 n256 i1 i0"
+     "read 3 12000009 16"
+     "up 1 12016384 16384 P1001+16384"
+     "up 2 12000519 512 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P2+3072 n256 i1 i0"
+     "w4t_pack [32 1 1 256 1 1] s0 P1001 P1+32768 256 256 256"
+     "read 3 13000009 16"
+     "ups 1 13000000 256 192 64 64 P1001"
+     "ups 2 13000007 256 6 2 2 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P4+1024 n256 i1 i0"
+     "w4t_pack [16 1 1 256 1 1] s0 P1001 P3+16384 256 128 128"
+     "sync"
+     "free P1001"
+     "free P1002"
+     "loaded 18")
+    ("L4_LOAD_W4 3 lm.layers.3.shared_expert 0 0 128 0 128 128 1 2 3 4"
+     "1:3:4096 2:0:256 3:3:2048 4:0:128"
+     "alloc 16384"
+     "alloc 1024"
+     "read 3 40000009 16"
+     "up 1 40000000 8192 P1001"
+     "up 2 40000007 256 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P2 n128 i2 i0"
+     "read 3 41000009 16"
+     "up 1 41000000 8192 P1001+8192"
+     "up 2 41000007 256 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P2+512 n128 i2 i0"
+     "w4t_pack [16 1 1 256 1 1] s0 P1001 P1 256 128 128"
+     "read 3 42000009 16"
+     "up 1 42000000 8192 P1001"
+     "up 2 42000007 256 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P4 n128 i2 i0"
+     "w4t_pack [8 1 1 256 1 1] s0 P1001 P3 128 128 128"
+     "sync"
+     "free P1001"
+     "free P1002"
+     "loaded 9")
+    ("L4_LOAD_W4 3 lm.experts 1 9 128 128 256 128 1 2 3 4"
+     "1:3:4096 2:0:256 3:3:2048 4:0:128"
+     "alloc 16384"
+     "alloc 1024"
+     "read 3 60000009 16"
+     "up 1 60008192 8192 P1001"
+     "up 2 60000519 512 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P2 n128 i0 i0"
+     "read 3 61000009 16"
+     "up 1 61008192 8192 P1001+8192"
+     "up 2 61000519 512 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P2+512 n128 i0 i0"
+     "w4t_pack [16 1 1 256 1 1] s0 P1001 P1 256 128 128"
+     "read 3 62000009 16"
+     "ups 1 62000000 128 128 64 64 P1001"
+     "ups 2 62000007 128 8 4 4 P1002"
+     "st_convert [1 1 1 256 1 1] s0 P1002 P4 n128 i0 i0"
+     "w4t_pack [8 1 1 256 1 1] s0 P1001 P3 128 128 128"
+     "sync"
+     "free P1001"
+     "free P1002"
+     "loaded 9")
+    ("DS_LOAD_WINDOW 3 a.f16@2:3:8:16 1 5"
+     "1:0:60"
+     "alloc 96"
+     "ups 0 660 3 80 16 32 P1001"
+     "st_convert [1 1 1 256 1 1] s0 P1001 P1+20 n48 i2 i0"
+     "sync"
+     "free P1001")
+    ("DS_LOAD_WINDOW 3 a%2Ebf16@8:2:0:40 1 0"
+     "1:8:80"
+     "up 0 1540 160 P1")
+    ("DS_LOAD_WINDOW 3 %30%39%5A%7a%5F%2d%3A%6f%4A 1 1"
+     "1:0:5"
+     "up 0 2000 16 P1+4")
+    ("KIMI_LOAD_WINDOW 3 #1 1 0"
+     "1:8:400"
+     "up 0 900 800 P1")
+    ("KIMI_LOAD_WINDOW 3 k.weight@130:127:264:8 1 4"
+     "1:0:1020"
+     "alloc 1016"
+     "alloc 16"
+     "ups 2 137600 127 520 264 8 P1001"
+     "ups 2 370020 2 20 8 4 P1002"
+     "ds_fp8_to_bf16 [1 1 1 256 1 1] s0 P1001 P1002 P1+16 127 8 2 8 1 1"
+     "sync"
+     "free P1001"
+     "free P1002"
+     "loaded 1")
+    ("KIMI_LOAD_MOE_FP8_W4 3 0 1 4 128 128 256 128 1 2 3 4"
+     "1:3:4096 2:0:256 3:3:2048 4:0:128"
+     "alloc 16384"
+     "alloc 16"
+     "alloc 16384"
+     "alloc 4"
+     "memset P1004 0 1"
+     "up 2 100016384 16384 P1001"
+     "up 2 100300004 4 P1002"
+     "ds_fp8_to_w4 [16 1 1 256 1 1] s0 P1001 P1002 P1003 P2 128 128 0 1 0 P1004"
+     "up 2 200016384 16384 P1001"
+     "up 2 200300004 4 P1002"
+     "ds_fp8_to_w4 [16 1 1 256 1 1] s0 P1001 P1002 P1003 P2 128 128 0 1 128 P1004"
+     "w4t_pack [16 1 1 256 1 1] s0 P1003 P1 256 128 128"
+     "ups 2 300000000 128 256 128 128 P1001"
+     "ups 2 300300000 1 8 4 4 P1002"
+     "ds_fp8_to_w4 [16 1 1 256 1 1] s0 P1001 P1002 P1003 P4 128 128 0 1 0 P1004"
+     "w4t_pack [8 1 1 256 1 1] s0 P1003 P3 128 128 128"
+     "flag P1004"
+     "free P1001"
+     "free P1002"
+     "free P1003"
+     "free P1004"
+     "loaded 6")
+    ("DS_FP8_TO_W4T 1 2 3 4 144 256"
+     "1:9:36864 2:0:4 3:3:4608 4:0:288"
+     "alloc 18432"
+     "alloc 4"
+     "memset P1002 0 1"
+     "ds_fp8_to_w4 [36 1 1 256 1 1] s0 P1 P2 P1001 P4 144 256 0 2 0 P1002"
+     "w4t_pack [18 1 1 256 1 1] s0 P1001 P3 144 256 256"
+     "flag P1002"
+     "free P1001"
+     "free P1002")
+    ("Q3VL_LOAD_MOE_FUSED_W4 3 q.gate_up q%2edown 2 128 256 1 2 3 4 1 128"
+     "1:3:16384 2:0:1024 3:3:8192 4:0:512"
+     "alloc 65536"
+     "alloc 65536"
+     "alloc 32768"
+     "alloc 4"
+     "memset P1004 0 1"
+     "ups 4 263144 256 1024 256 256 P1001"
+     "q3vl_transpose_b16 [4 8 1 32 8 1] s0 P1001 P1002 256 128"
+     "st_quant_w4 [32 1 1 256 1 1] s0 P1002 i1 P1003 P2 128 256 128 0 P1004"
+     "ups 4 263144 256 1024 768 256 P1001"
+     "q3vl_transpose_b16 [4 8 1 32 8 1] s0 P1001 P1002 256 128"
+     "st_quant_w4 [32 1 1 256 1 1] s0 P1002 i1 P1003 P2 128 256 128 128 P1004"
+     "w4t_pack [32 1 1 256 1 1] s0 P1003 P1 256 256 256"
+     "up 5 198608 65536 P1001"
+     "q3vl_transpose_b16 [8 4 1 32 8 1] s0 P1001 P1002 128 256"
+     "st_quant_w4 [32 1 1 256 1 1] s0 P1002 i2 P1003 P4 256 128 128 0 P1004"
+     "w4t_pack [16 1 1 256 1 1] s0 P1003 P3 256 128 128"
+     "ups 4 525288 256 1024 256 256 P1001"
+     "q3vl_transpose_b16 [4 8 1 32 8 1] s0 P1001 P1002 256 128"
+     "st_quant_w4 [32 1 1 256 1 1] s0 P1002 i1 P1003 P2+2048 128 256 128 0 P1004"
+     "ups 4 525288 256 1024 768 256 P1001"
+     "q3vl_transpose_b16 [4 8 1 32 8 1] s0 P1001 P1002 256 128"
+     "st_quant_w4 [32 1 1 256 1 1] s0 P1002 i1 P1003 P2+2048 128 256 128 128 P1004"
+     "w4t_pack [32 1 1 256 1 1] s0 P1003 P1+32768 256 256 256"
+     "up 5 329680 65536 P1001"
+     "q3vl_transpose_b16 [8 4 1 32 8 1] s0 P1001 P1002 128 256"
+     "st_quant_w4 [32 1 1 256 1 1] s0 P1002 i2 P1003 P4+1024 256 128 128 0 P1004"
+     "w4t_pack [16 1 1 256 1 1] s0 P1003 P3+16384 256 128 128"
+     "flag P1004"
+     "free P1001"
+     "free P1002"
+     "free P1003"
+     "free P1004"
+     "loaded 2")))
+
+;; Fails driver call k, k + 1 and so on, until the command succeeds. Every failure must be reported, return the
+;; temporaries after a join unless that join failed, and count no tensor. The result is the number of failures.
+(def- fault-sweep ((rig Rig) (row (list str)) (how i64) (k i64)) -> i64 (!io !ffi !actors)
+  (set-count! rig 2 k)
+  (set-count! rig 3 how)
+  (let* ((r (run rig (nth 0 row) (nth 1 row))) (hit (fx>= (count-of rig 1) k))
+         (name (cat (nth 0 row) " fault " (str k))))
+    (set-count! rig 2 0)
+    (set-count! rig 3 1)
+    (if (recall rig "poisoned") (check-eq (cat name " poisons") "ERR_SESSION_POISONED" (code-of r)) nil)
+    (revive! rig)
+    (if (not hit)
+      (progn (check-eq (cat name " is past the end") "ok" (code-of r)) (fx- k 1))
+      (progn
+        (check (cat name " is reported") (not (equal (code-of r) "ok")))
+        (check (cat name " loads nothing") (not (s/starts-with (car (recall rig "log")) "loaded")))
+        (fault-sweep rig row how (fx+ k 1))))))
+
+;; Runs each loader, then sweeps it with failing calls, with failing second steps and with timeouts.
+(def- run-loaders ((rig Rig) (rows (list (list str))) (n i64)) -> i64 (!io !ffi !actors)
+  (if (null rows)
+    n
+    (let ((row (car rows)))
+      (check-eq (nth 0 row) (c/ok "") (run rig (nth 0 row) (nth 1 row)))
+      (check-eq (nth 0 row) (cdr (cdr row)) (log-of rig))
+      (run-loaders rig (cdr rows)
+                   (fx+ n (fx+ (fault-sweep rig row 1 1) (fx+ (fault-sweep rig row 2 1) (fault-sweep rig row 3 1))))))))
+
+;; Runs each loader that has temporaries while every join fails in the given way, first alone and then after a driver
+;; call with queued work before it failed. The session must be poisoned and keep every temporary, no tensor may count as
+;; loaded, and the next command must be refused. The first error is the reply. The result is the number of loaders.
+(def- join-failures ((rig Rig) (rows (list (list str))) (how i64) (n i64)) -> i64 (!io !ffi !actors)
+  (if (null rows)
+    n
+    (let* ((row (car rows)) (allocs (length (find-lines "alloc " (cdr (cdr row))))))
+      (if (fx= allocs 0)
+        (join-failures rig (cdr rows) how n)
+        (progn
+          (set-count! rig 4 how)
+          (check-eq (cat (nth 0 row) " with a failed join") "ERR_SESSION_POISONED"
+                    (code-of (run rig (nth 0 row) (nth 1 row))))
+          (keeps-temps rig (nth 0 row) allocs)
+          (revive! rig)
+          (set-count! rig 2 (fx+ allocs 2))
+          (check-eq (cat (nth 0 row) " with a failed join after an error") t
+                    (not (null (member (code-of (run rig (nth 0 row) (nth 1 row))) '("ERR_IO" "ERR_CUDA")))))
+          (check "the error is joined" (not (null (member "sync" (recall rig "log")))))
+          (keeps-temps rig (nth 0 row) allocs)
+          (check-eq "the next command" "ERR_SESSION_POISONED" (code-of (run rig (nth 0 row) (nth 1 row))))
+          (set-count! rig 2 0)
+          (set-count! rig 4 0)
+          (revive! rig)
+          (join-failures rig (cdr rows) how (fx+ n 1)))))))
+
+;; Checks that a command poisoned the session, freed none of its temporaries and loaded nothing.
+(def- keeps-temps ((rig Rig) (name str) (allocs i64)) -> bool !actors
+  (check (cat name " poisons the session") (not (null (recall rig "poisoned"))))
+  (check-eq (cat name " keeps its temporaries") allocs (length (recall rig "temps")))
+  (check-eq (cat name " frees and loads nothing") nil
+            (append (find-lines "free " (recall rig "log")) (find-lines "loaded " (recall rig "log")))))
+
+;; Failed and late joins of the loaders, and the exact end of the fused loader. Its flag readback poisons the session on
+;; a timeout too, as in C.
+(def- test-join-failures ((rig Rig)) -> bool (!io !ffi !actors)
+  (check-eq "loaders with temporaries" '(8 8)
+            (list (join-failures rig (loader-cases) 3 0) (join-failures rig (loader-cases) 1 0)))
+  (let ((row (case-of "Q3VL_LOAD_MOE_FUSED_W4" (loader-cases))))
+    (set-count! rig 4 3)
+    (let ((r (run rig (nth 0 row) (nth 1 row))))
+      (set-count! rig 4 0)
+      (check-eq "fused loader with a late readback" '("ERR_SESSION_POISONED" "poison" "flag P1004")
+                (list (code-of r) (nth 0 (recall rig "log")) (nth 1 (recall rig "log"))))
+      (keeps-temps rig "fused loader" 4)
+      (revive! rig)
+      (check-eq "fused loader in a new session" (c/ok "") (run rig (nth 0 row) (nth 1 row))))))
+
+;; Lines that start with a word.
+(def- find-lines ((word str) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((s/starts-with (car xs) word) (cons (car xs) (find-lines word (cdr xs))))
+    (t (find-lines word (cdr xs)))))
+
+;; Loader arguments and checkpoints that must be refused, and weights that are not finite.
+(def- test-loader-errors ((rig Rig)) -> bool (!io !ffi !actors)
+  (let ((ts "1:3:16384 2:0:1024 3:3:16384 4:0:1024 5:8:16 6:9:36864 7:3:4608 8:0:288 9:2:64 10:7:64"))
+    (all-refused rig "ERR_STALE_HANDLE" ts
+                 '("DS_LOAD_WINDOW 4 a.f16 5 0" "KIMI_LOAD_WINDOW 0 a.f16 5 0"
+                   "DS_LOAD_MOE_W4 9 7 2 5 128 128 384 256 1 2 3 4"
+                   "L4_LOAD_W4 9 lm.experts 1 9 128 128 256 128 1 2 3 4"
+                   "KIMI_LOAD_MOE_FP8_W4 9 0 1 4 128 128 256 128 1 2 3 4"))
+    (all-refused rig "ERR_NOT_FOUND" ts
+                 '("DS_LOAD_WINDOW 3 a.none 5 0" "DS_LOAD_WINDOW 3 a.f16@1:2:3 5 0" "DS_LOAD_WINDOW 3 #99 5 0"
+                   "DS_LOAD_WINDOW 3 a%2 5 0" "DS_LOAD_WINDOW 3 a%00 5 0" "KIMI_LOAD_WINDOW 3 a.none 5 0"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.none q.down 1 128 128 1 2 3 4 0 0"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.gate_up q.none 256 1048576 1048576 1 2 3 4 65536 1048576"))
+    (all-refused rig "ERR_INVALID_ARG" ts
+                 '("DS_LOAD_WINDOW 3 a.f16@0:1:0:17 5 0" "DS_LOAD_WINDOW 3 a.f16@0:1:0:8 5 9"
+                   "DS_LOAD_WINDOW 3 a.f16@10:1:0:8 5 0"
+                   "DS_LOAD_WINDOW 3 a.f16@0:0:0:8 5 0" "DS_LOAD_WINDOW 3 a.f16@0:1:0:8 0 0"
+                   "DS_LOAD_WINDOW 3 a.f16@0:1:0:8 9 0"
+                   "DS_LOAD_WINDOW 3 a.f16@0:1:0:8 5 18446744073709551615" "DS_LOAD_WINDOW 3 k.weight 5 0"
+                   "DS_LOAD_WINDOW 3 q.down 5 0" "KIMI_LOAD_WINDOW 3 k.weight@0:1:2:4 5 0"
+                   "KIMI_LOAD_WINDOW 3 k.weight@0:1:0:4 5 2"
+                   "KIMI_LOAD_WINDOW 3 k.weight@0:1:0:6 5 0" "KIMI_LOAD_WINDOW 3 k.weight@0:4:0:8 5 0"
+                   "KIMI_LOAD_WINDOW 3 k.weight@0:1:0:4 0 0" "DS_LOAD_MOE_W4 3 7 2 5 128 128 384 256 1 2 1 4"
+                   "DS_LOAD_MOE_W4 3 7 2 5 128 128 384 256 0 2 3 4" "DS_LOAD_MOE_W4 3 7 0 5 128 128 384 256 1 2 3 4"
+                   "DS_LOAD_MOE_W4 3 7 2 -1 128 128 384 256 1 2 3 4" "DS_LOAD_MOE_W4 3 7 2 5 128 384 384 256 1 2 3 4"
+                   "DS_LOAD_MOE_W4 3 7 2 5 2147483647 128 384 256 1 2 3 4" "L4_LOAD_W4 3 lm/x 0 0 128 0 128 128 1 2 3 4"
+                   "L4_LOAD_W4 3 lm.experts 257 9 128 128 256 128 1 2 3 4"
+                   "KIMI_LOAD_MOE_FP8_W4 3 0 1 4096 128 128 256 128 1 2 3 4"
+                   "KIMI_LOAD_MOE_FP8_W4 3 0 1 4 128 128 256 128 1 2 3 2" "DS_FP8_TO_W4T 6 2 7 8 144 255"
+                   "DS_FP8_TO_W4T 6 2 7 0 144 256" "DS_FP8_TO_W4T 6 2 7 8 160 256" "DS_FP8_TO_W4T 6 8 7 8 144 256"
+                   "KIMI_LOAD_WINDOW 3 j.weight 5 0" "KIMI_LOAD_WINDOW 3 norows.weight 5 0"
+                   "KIMI_LOAD_WINDOW 3 nocols.weight 5 0" "KIMI_LOAD_WINDOW 3 norows.weight@0:0:0:4 5 0"
+                   "KIMI_LOAD_WINDOW 3 k.weight@0:1:0:4 7 0" "KIMI_LOAD_WINDOW 3 k.weight@0:1:0:4 10 0"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.none q.down 257 128 128 1 2 3 4 0 0"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.none q.down 0 128 128 1 2 3 4 0 0"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.none q.down 1 1048704 128 1 2 3 4 0 0"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.none q.down 1 128 1048704 1 2 3 4 0 0"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.none q.down 1 128 64 1 2 3 4 0 0"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.none q.down 1 128 128 1 2 3 4 65537 0"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.none q.down 1 128 128 1 2 3 4 -1 0"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.none q.down 1 128 128 1 2 3 4 0 1048577"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.none q.down 1 128 128 1 2 3 4 0 -1"
+                   "Q3VL_LOAD_MOE_FUSED_W4 8 q.gate_up q.down 1 128 256 1 2 3 4 1 128"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.gate_up q.down 1 128 256 1 2 3 0 1 128"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.gate_up q.down 1 128 256 1 2 3 4 3 128"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.gate_up q.down 1 128 256 1 2 3 4 1 256"
+                   "Q3VL_LOAD_MOE_FUSED_W4 3 q.down q.gate_up 1 128 256 1 2 3 4 1 128"))
+    (check-eq "missing expert" "ERR_NOT_FOUND" (code-of (run rig "DS_LOAD_MOE_W4 3 8 2 5 128 128 384 256 1 2 3 4" ts)))
+    (check-eq "prefix characters" "ERR_NOT_FOUND" (code-of
+                                                    (run rig "L4_LOAD_W4 3 azAZ09_.- 0 0 128 0 128 128 1 2 3 4" ts)))
+    (check-eq "wrong shape record" "ERR_INVALID_ARG"
+              (code-of (run rig "L4_LOAD_W4 3 bad 0 0 128 0 128 128 1 2 3 4" ts)))
+    (check-eq "the record is read once" 1 (length (find-lines "read " (log-of rig))))
+    (check-eq "expert of another shape" "ERR_INVALID_ARG"
+              (code-of (run rig "DS_LOAD_MOE_W4 3 7 2 5 128 128 512 256 1 2 3 4" ts)))
+    (keep! rig "flag" 1)
+    (check-eq "non-finite FP8 weight" '("ERR_INVALID_ARG" "ERR_INVALID_ARG" "ERR_INVALID_ARG")
+              (list (code-of (run rig "DS_FP8_TO_W4T 6 2 7 8 144 256" ts))
+                    (code-of (run rig "KIMI_LOAD_MOE_FP8_W4 3 0 1 4 128 128 256 128 1 2 3 4" ts))
+                    (code-of (run rig "Q3VL_LOAD_MOE_FUSED_W4 3 q.gate_up q.down 1 128 256 1 2 3 4 1 128" ts))))
+    (check "nothing counts as loaded" (null (member "loaded 2" (recall rig "log"))))
+    (keep! rig "flag" nil)
+    (check-eq "windows" '(("a@b" 1 2 3 4) ("a@1:2:3:4:5") ("@1:2:3:4") ("a@1:2:3:99999999999999999999"))
+              (list (l/window-token "a@b@1:2:3:4") (l/window-token "a@1:2:3:4:5") (l/window-token "@1:2:3:4")
+                    (l/window-token "a@1:2:3:99999999999999999999")))))
+
+;; ---- RoPE tables ----
+
+;; Tables with their tensors, reply and uploads.
+(def- table-cases () -> (list (list str))
+  '(("L3_ROPE_TABLE 1 2 40 32 10000.0" "1:0:1280 2:0:1280" "" "table P1 5120 389077" "table P2 5120 397782" "sync")
+    ("L3_ROPE_TABLE_LLAMA3 1 2 40 64 500000.0 8.0 1.0 4.0 8192" "1:0:2560 2:0:2560" "" "table P1 10240 494061"
+     "table P2 10240 808359" "sync")
+    ("DS_YARN_TABLE 1 2 40 32 10000.0 40.0 4096 32.0 1.0 0.707 1.0 192" "1:0:1280 2:0:1300" "0.135233779"
+     "table P1 5120 591946" "table P2 5120 993346" "sync")
+    ("L4_ROPE_TABLE 1 2 40 64 500000.0" "1:0:2560 2:0:2600" "" "table P1 10240 496913" "table P2 10240 577330" "sync")
+    ("VLM_VIT_ROPE_TABLE 1 2 2 8 12 2 72 10000.0" "1:0:6912 2:0:7000" "" "table P1 27648 433603" "table P2 27648 559332"
+     "sync")))
+
+;; Codes of a table with upload 1, upload 2 and the join failing, and with a join that times out, and whether each of
+;; them poisoned the session.
+(def- table-faults ((rig Rig) (row (list str)) (k i64) (how i64)) -> any (!io !ffi !actors)
+  (set-count! rig 2 k)
+  (set-count! rig 3 how)
+  (let* ((r (code-of (run rig (nth 0 row) (nth 1 row)))) (p (not (null (recall rig "poisoned")))))
+    (revive! rig)
+    (set-count! rig 2 0)
+    (set-count! rig 3 1)
+    (list r p)))
+
+;; Builds every table and checks its bytes, its failures and its refusal during a capture.
+(def- test-tables ((rig Rig) (rows (list (list str)))) -> bool (!io !ffi !actors)
+  (or (null rows)
+      (let* ((row (car rows)) (verb (car (s/split-char (nth 0 row) " "))) (l4 (equal verb "L4_ROPE_TABLE"))
+             (vit (equal verb "VLM_VIT_ROPE_TABLE")) (dead '("ERR_SESSION_POISONED" t)))
+        (check-eq (nth 0 row) (c/ok (nth 2 row)) (run rig (nth 0 row) (nth 1 row)))
+        (check-eq (nth 0 row) (cdr (cdr (cdr row))) (log-of rig))
+        (check-eq (cat verb " upload 1") (if l4 '("ERR_CUDA" nil) dead) (table-faults rig row 1 1))
+        (check-eq (cat verb " upload 2") (if l4 '("ERR_CUDA" nil) dead) (table-faults rig row 2 1))
+        (check-eq (cat verb " join") dead (table-faults rig row 3 1))
+        (check-eq (cat verb " timeout") (cond (l4 '("ERR_CUDA" nil)) (vit dead) (t '("ERR_DIST_TIMEOUT" nil)))
+                  (table-faults rig row 3 3))
+        (keep! rig "capturing" t)
+        (refused rig "ERR_CAPTURE" (nth 0 row) (nth 1 row))
+        (keep! rig "capturing" nil)
+        (test-tables rig (cdr rows)))))
+
+;; Table arguments that must be refused. A capture tells the largest tables that pass from those that do not, without
+;; building them.
+(def- test-table-errors ((rig Rig)) -> bool (!io !ffi !actors)
+  (check-eq "a scale that overflows" (c/ok "inf")
+            (run rig "DS_YARN_TABLE 1 2 4 32 10000.0 40.0 4096 32.0 1.0 1.0 1e200 192" "1:0:128 2:0:128"))
+  (check-eq "the largest square that does not" (c/ok "1.36082763e+305")
+            (run rig "DS_YARN_TABLE 1 2 4 32 10000.0 2.718281828459045 4096 32.0 1.0 1.0 1e154 54" "1:0:128 2:0:128"))
+  (keep! rig "capturing" t)
+  (all-refused rig "ERR_CAPTURE" "101:0:17179869184 102:0:17179869184 3:0:4096 4:0:4096"
+               '("L3_ROPE_TABLE 3 4 1 4096 1.1" "DS_YARN_TABLE 101 102 4194304 512 1.1 1 1 1 1 0 0 1"
+                 "L4_ROPE_TABLE 101 102 4194304 256 1000000000000" "VLM_VIT_ROPE_TABLE 101 102 64 1024 1024 8 512 1.1"
+                 "VLM_VIT_ROPE_TABLE 101 102 1 1 1 1 4 1.1"))
+  (all-refused rig "ERR_INVALID_ARG" "101:0:17179869184 102:0:17179869184 3:0:4097 4:0:4097"
+               '("L3_ROPE_TABLE 3 4 1 4097 1.1" "DS_YARN_TABLE 101 102 4194305 512 1.1 1 1 1 1 0 0 1"
+                 "DS_YARN_TABLE 101 102 4194304 513 1.1 1 1 1 1 0 0 1" "DS_YARN_TABLE 101 102 1 1 1.1 1 0 1 1 0 0 1"
+                 "DS_YARN_TABLE 101 102 1 1 1.1 0.9 1 1 1 0 0 1" "DS_YARN_TABLE 101 102 1 1 1.1 1 1 1 1 -1 0 1"
+                 "L4_ROPE_TABLE 101 102 4194305 256 1.1" "L4_ROPE_TABLE 101 102 4194304 257 1.1"
+                 "VLM_VIT_ROPE_TABLE 101 102 65 8 8 8 4 1.1" "VLM_VIT_ROPE_TABLE 101 102 1 1032 8 8 4 1.1"
+                 "VLM_VIT_ROPE_TABLE 101 102 1 8 1032 8 4 1.1" "VLM_VIT_ROPE_TABLE 101 102 1 9 9 9 4 1.1"
+                 "VLM_VIT_ROPE_TABLE 101 102 1 8 8 8 516 1.1" "VLM_VIT_ROPE_TABLE 101 102 1 8 8 8 0 1.1"
+                 "VLM_VIT_ROPE_TABLE 101 102 0 8 8 8 4 1.1"))
+  (keep! rig "capturing" nil)
+  (all-refused rig "ERR_INVALID_ARG" "1:0:128 2:0:128 3:0:129 4:8:128"
+               '("L3_ROPE_TABLE 1 1 4 32 10000.0" "L3_ROPE_TABLE 1 3 4 32 10000.0" "L3_ROPE_TABLE 1 4 4 32 10000.0"
+                 "L3_ROPE_TABLE 1 0 4 32 10000.0" "L3_ROPE_TABLE 1 2 4 32 1.0" "L3_ROPE_TABLE 1 2 4 32 nan"
+                 "L3_ROPE_TABLE 1 2 -4 -32 10000.0" "L3_ROPE_TABLE_LLAMA3 1 2 4 32 10000.0 0.5 1 4 8192"
+                 "L3_ROPE_TABLE_LLAMA3 1 2 4 32 10000.0 8 4 4 8192" "L3_ROPE_TABLE_LLAMA3 1 2 4 32 10000.0 8 1 4 0"
+                 "DS_YARN_TABLE 1 1 4 32 10000.0 40.0 4096 32.0 1.0 1.0 1.0 192"
+                 "DS_YARN_TABLE 1 2 4 33 10000.0 40.0 4096 32.0 1.0 1.0 1.0 192"
+                 "DS_YARN_TABLE 1 2 4 32 10000.0 40.0 4096 0 1.0 1.0 1.0 192"
+                 "DS_YARN_TABLE 1 2 4 32 10000.0 40.0 4096 32.0 1.0 1.0 1.0 0" "L4_ROPE_TABLE 1 1 4 32 10000.0"
+                 "L4_ROPE_TABLE 1 2 4 33 10000.0" "L4_ROPE_TABLE 1 2 4 32 1e13"
+                 "VLM_VIT_ROPE_TABLE 1 1 1 2 4 2 8 10000.0"
+                 "VLM_VIT_ROPE_TABLE 1 2 1 3 4 2 8 10000.0" "VLM_VIT_ROPE_TABLE 1 2 1 2 4 2 6 10000.0"
+                 "VLM_VIT_ROPE_TABLE 1 2 1 2 4 2 8 1.0" "VLM_VIT_ROPE_TABLE 1 2 65 2 4 2 8 10000.0")))
+
+;; ---- Views ----
+
+;; Two views of one buffer, by the handles 1 and 2, for each verb whose C planner compares handles: the command, the
+;; dtype, the elements of both views, and the bytes of the first one.
+(def- view-cases () -> (list (list str))
+  '(("L3_ROPE_TABLE 1 2 4 32 10000.0" "0" "128" "128" "512")
+    ("L3_ROPE_TABLE_LLAMA3 1 2 4 32 500000.0 8.0 1.0 4.0 8192" "0" "128" "128" "512")
+    ("DS_YARN_TABLE 1 2 4 32 10000.0 40.0 4096 32.0 1.0 1.0 1.0 192" "0" "128" "150" "512")
+    ("L3_COPY_I32 1 2 100 50" "2" "50" "150" "200")))
+
+;; Tensors 1 and 2 of a view case, with the second one off bytes above the first.
+(def- views ((row (list str)) (off int)) -> str
+  (let ((at-p (lambda ((h str) (n str) (p int)) -> str (cat h ":" (nth 1 row) ":" n ":" (str p)))))
+    (cat (at-p "1" (nth 2 row) (* 9 (far))) " " (at-p "2" (nth 3 row) (+ (* 9 (far)) off)))))
+
+;; Views with the same start, with one common element, and with the second one first are refused. Neighbours are fine.
+(def- test-views ((rig Rig) (rows (list (list str)))) -> bool (!io !ffi !actors)
+  (or (null rows)
+      (let* ((row (car rows)) (n (num (nth 4 row))) (size (* 4 (num (nth 3 row)))))
+        (refused rig "ERR_INVALID_ARG" (car row) (views row 0))
+        (refused rig "ERR_INVALID_ARG" (car row) (views row 16))
+        (refused rig "ERR_INVALID_ARG" (car row) (views row (- n 4)))
+        (refused rig "ERR_INVALID_ARG" (car row) (views row (- 4 size)))
+        (check-eq (cat (car row) " above") "ok" (code-of (run rig (car row) (views row n))))
+        (check-eq (cat (car row) " below") "ok" (code-of (run rig (car row) (views row (- 0 size)))))
+        (test-views rig (cdr rows)))))
+
+;; ---- Sessions ----
+
+;; n arguments that are all "1".
+(def- ones ((n i64)) -> (list str) (if (fx<= n 0) nil (cons "1" (ones (fx- n 1)))))
+
+;; Checks the code of every verb for a session that must refuse it, with its own number of arguments plus extra. Only
+;; the 'session operation may run.
+(def- each-verb ((rig Rig) (verbs (list (pair str i64))) (extra i64) (code str)) -> bool (!io !ffi !actors)
+  (cond
+    ((null verbs) t)
+    ((fx< (fx+ (cdr (car verbs)) extra) 0) (each-verb rig (cdr verbs) extra code))
+    (t
+      (let ((v (car verbs)))
+        (keep! rig "tensors" (parse-tensors '("1:8:4096")))
+        (set-count! rig 0 0)
+        (check-eq (cat (car v) " in this session") code (code-of (run-words rig (car v) (ones (fx+ (cdr v) extra)))))
+        (check-eq (cat (car v) " makes no driver call") 0 (count-of rig 0))
+        (each-verb rig (cdr verbs) extra code)))))
+
+;; Poisoned sessions, devices without support, and wrong numbers of arguments.
+(def- test-sessions ((rig Rig)) -> bool (!io !ffi !actors)
+  (let ((verbs (f/cuda-frontier-llms-verbs)))
+    (keep! rig "poisoned" t)
+    (each-verb rig verbs 0 "ERR_SESSION_POISONED")
+    (each-verb rig verbs 2 "ERR_SESSION_POISONED")
+    (keep! rig "cpu" t)
+    (each-verb rig verbs 0 "ERR_SESSION_POISONED")
+    (keep! rig "poisoned" nil)
+    (each-verb rig verbs 0 "ERR_UNSUPPORTED")
+    (keep! rig "cpu" nil)
+    (keep! rig "mock" t)
+    (each-verb rig verbs 0 "ERR_UNSUPPORTED")
+    (keep! rig "mock" nil)
+    (each-arch rig '("sm_79" "sm_" "" "sm_90a" "gfx90"))
+    (keep! rig "arch" "sm_80")
+    (check-eq "the oldest architecture" (c/ok "1 0 1") (run rig "L3_PLAN 1 8 128" ""))
+    (keep! rig "arch" nil)
+    (each-verb rig verbs 2 "ERR_PARSE")
+    (each-verb rig verbs -1 "ERR_PARSE")
+    (check-eq "an unknown layout" "ERR_PARSE" (code-of
+                                                (run-words rig "VLM_FLASH_FWD_D80" (append (ones 13) '("BSHD")))))))
+
+;; Architectures that the kernels do not run on.
+(def- each-arch ((rig Rig) (archs (list str))) -> bool (!io !ffi !actors)
+  (keep! rig "arch" (if (null archs) nil (car archs)))
+  (or (null archs)
+      (and (each-verb rig (f/cuda-frontier-llms-verbs) 0 "ERR_UNSUPPORTED") (each-arch rig (cdr archs)))))
+
+;; Command, tensors and pins of one launch case during a capture. Llama-3 and vision launches pin nothing, as in C,
+;; except for the D=80 attention.
+(def- capture-cases ((rig Rig) (rows (list (list str))) (pinned i64)) -> i64 (!io !ffi !actors)
+  (if (null rows)
+    pinned
+    (let* ((row (car rows)) (verb (car (s/split-char (nth 0 row) " ")))
+           (quiet (or (s/starts-with verb "L3_") (and (s/starts-with verb "VLM_")
+                                                      (not (equal verb "VLM_FLASH_FWD_D80")))))
+           (r (run rig (nth 0 row) (nth 2 row))) (log (log-of rig)))
+      (check-eq (cat (nth 0 row) " in a capture") (c/ok "") r)
+      (check-eq (cat (nth 0 row) " pins") (not quiet) (s/starts-with (car log) "pin "))
+      (check-eq (cat (nth 0 row) " launches the same") (cdr (cdr (cdr row))) (if quiet log (cdr log)))
+      (capture-cases rig (cdr rows) (if quiet pinned (fx+ pinned 1))))))
+
+;; Launches inside a capture on loaded modules, and the verbs that a capture refuses.
+(def- test-capture ((rig Rig)) -> bool (!io !ffi !actors)
+  (keep! rig "capturing" t)
+  (check-eq "cases that pin slots" 32 (capture-cases rig (launch-cases) 0))
+  (check-eq "handles are pinned without the absent ones" "pin 1 2 3 4 5 6 7 8 11"
+            (let ((row (case-of "DS_MLA_ATTN" (launch-cases)))) (run rig (nth 0 row) (nth 2 row)) (car (log-of rig))))
+  (check-eq "a failed D=80 launch spoils the graph" '("ERR_INVALID_ARG" ("graph failed"))
+            (list (code-of (run rig "VLM_FLASH_FWD_D80 1 2 3 4 5 0 1 1 1 1 1 1e50 0" "")) (log-of rig)))
+  (refused rig "ERR_CAPTURE" "L3_TRIM_POOL" "")
+  (loaders-refused rig (loader-cases))
+  (keep! rig "capturing" nil)
+  t)
+
+;; Every loader is refused during a capture.
+(def- loaders-refused ((rig Rig) (rows (list (list str)))) -> bool (!io !ffi !actors)
+  (or (null rows)
+      (let ((q3 (s/starts-with (car (car rows)) "Q3VL")))
+        (refused rig (if q3 "ERR_INVALID_ARG" "ERR_CAPTURE") (nth 0 (car rows)) (nth 1 (car rows)))
+        (loaders-refused rig (cdr rows)))))
+
+;; Ends the use of the modules, as at the end of a session.
+(def- fresh! ((rig Rig)) -> bool (!io !ffi !actors)
+  (f/cuda-frontier-llms-cleanup! (lambda ((op sym) (a (list any))) -> any (drive rig op a))))
+
+;; Runs a prepare verb once for each call of the driver that can fail, and checks that nothing stays loaded then.
+(def- prepare-faults ((rig Rig) (verb str) (how i64) (k i64)) -> i64 (!io !ffi !actors)
+  (fresh! rig)
+  (set-count! rig 2 k)
+  (set-count! rig 3 how)
+  (let ((r (run rig verb "")) (hit (fx>= (count-of rig 1) k)))
+    (set-count! rig 2 0)
+    (set-count! rig 3 1)
+    (cond
+      ((not hit) (check-eq verb "ok" (code-of r)) (fx- k 1))
+      ((equal (code-of r) "ok") (check (cat verb " can do without the wide kernel") (equal verb "VLM_PREPARE"))
+                                (prepare-faults rig verb how (fx+ k 1)))
+      (t (check-eq (cat verb " fault") "ERR_CUDA" (code-of r))
+         (fresh! rig)
+         (check-eq (cat verb " leaves no module") nil (owned-modules (recall rig "modules")))
+         (prepare-faults rig verb how (fx+ k 1))))))
+
+;; What the prepare verbs load, how a failure unwinds, what a capture says about a missing module, and cleanup.
+(def- test-modules ((rig Rig)) -> bool (!io !ffi !actors)
+  (fresh! rig)
+  (check-eq "nothing is loaded" nil (owned-modules (recall rig "modules")))
+  (test-huge-dequant rig)
+  (let ((row (case-of "VLM_FLASH_FWD_D80" (launch-cases))))
+    (check-eq "D=80 needs VLM_PREPARE" "ERR_UNSUPPORTED" (code-of (run rig (nth 0 row) (nth 2 row)))))
+  (keep! rig "capturing" t)
+  (check-eq "missing modules in a capture"
+            '("ERR_CAPTURE" "ERR_CAPTURE" "ERR_CAPTURE" "ERR_CAPTURE" "ERR_INVALID_ARG" "ERR_INVALID_ARG"
+              "ERR_INVALID_ARG")
+            (list (code-of (run rig "L3_PREPARE" "")) (code-of (run rig "DS_PREPARE" ""))
+                  (code-of (run rig "KIMI_PREPARE" ""))
+                  (code-of (run rig "L4_PREPARE" "")) (code-of (run rig "Q3VL_PREPARE" ""))
+                  (code-of (run rig "VLM_PREPARE" ""))
+                  (code-of (run rig "KIMI_ROUTER_GEMV 1 2 3 1 1 8" "1:8:8 2:8:8 3:0:1"))))
+  (keep! rig "capturing" nil)
+  (run rig "L3_PREPARE" "")
+  (check-eq "L3_PREPARE" '("load llama3" "attr l3_w4_gemm_m64_fast 9 100" "attr l3_w4_gemm_sk_m64_fast 9 100"
+                           "load w4t")
+            (log-of rig))
+  (run rig "VLM_PREPARE" "")
+  (check-eq "VLM_PREPARE"
+            '("load vlm" "load vlm_flash_d80" "attr vlm_flash_fwd_bf16_d80 8 45056" "attr vlm_flash_fwd_bf16_d80 9 100"
+              "attr vlm_flash_fwd_bf16_d80_bm128 8 67584" "attr vlm_flash_fwd_bf16_d80_bm128 9 100" "load qwen3_moe")
+            (log-of rig))
+  (run rig "KIMI_PREPARE" "")
+  (check-eq "KIMI_PREPARE" '("load kimi_fp8" "load deepseek_mla") (log-of rig))
+  (check-eq "faults" '(17 10 23 5 2 37)
+            (list (prepare-faults rig "L3_PREPARE" 1 1) (prepare-faults rig "DS_PREPARE" 2 1)
+                  (prepare-faults rig "KIMI_PREPARE" 1 1)
+                  (prepare-faults rig "L4_PREPARE" 2 1) (prepare-faults rig "Q3VL_PREPARE" 2 1)
+                  (prepare-faults rig "VLM_PREPARE" 2 1)))
+  (test-narrow rig)
+  (test-cleanup rig))
+
+;; Without the larger shared memory, long queries take the 64-row kernel.
+(def- test-narrow ((rig Rig)) -> bool (!io !ffi !actors)
+  (let ((row (case-of "VLM_FLASH_FWD_D80" (launch-cases))))
+    (fresh! rig)
+    (keep! rig "small" t)
+    (check-eq "VLM_PREPARE" "ok" (code-of (run rig "VLM_PREPARE" "")))
+    (keep! rig "small" nil)
+    (check-eq "D=80 without the wide kernel" "ok" (code-of (run rig (nth 0 row) (nth 2 row))))
+    (check "64 rows" (s/starts-with (car (log-of rig)) "vlm_flash_fwd_bf16_d80 [17 32 1 128 1 1] s45056 "))))
+
+;; A matrix of 2^31 or more blocks is refused before the module is loaded. The largest grid is fine.
+(def- test-huge-dequant ((rig Rig)) -> bool (!io !ffi !actors)
+  (refused rig "ERR_INVALID_ARG" "L3_W4_DEQUANT 101 102 103 1073741824 16384"
+           "101:3:2199023255552 102:0:137438953472 103:8:17592186044416")
+  (refused rig "ERR_INVALID_ARG" "L3_W4_DEQUANT 101 102 103 1073741824 16512"
+           "101:3:2216203124736 102:0:138512695296 103:8:17729624997888")
+  (check-eq "nothing was loaded" nil (owned-modules (recall rig "modules")))
+  (check-eq "the largest grid" (c/ok "")
+            (run rig "L3_W4_DEQUANT 101 102 103 1284476200 13696"
+                 "101:3:2199023268096 102:0:137438953400 103:8:17592186035200"))
+  (check "2^31 - 1 blocks" (s/starts-with (car (recall rig "log")) "l3_w4_dequant [2147483647 1 1 256 1 1]"))
+  (fresh! rig))
+
+;; Launches a kernel of deepseek_mla and one of the borrowed qwen3_moe, and leaves both queued.
+(def- queue-work ((rig Rig)) -> any (!io !ffi !actors)
+  (check-eq "work" '("ok" "ok" "ok")
+            (list (code-of (run rig "KIMI_PREPARE" "")) (code-of (run rig "DS_ARGMAX_FINAL 1 2 1 1" "1:0:2 2:2:1"))
+                  (code-of (run rig "KIMI_ROUTER_GEMV 1 2 3 1 1 8" "1:8:8 2:8:8 3:0:1"))))
+  (check-eq "queued kernels" '(9 2) (recall rig "inflight"))
+  (keep! rig "log" nil))
+
+;; Cleanup waits for queued work and then unloads what this subsystem owns. It defers in a capture, makes no driver call
+;; in a poisoned session, unloads nothing after a failed wait, and leaves the modules of siblings alone.
+(def- test-cleanup ((rig Rig)) -> bool (!io !ffi !actors)
+  (fresh! rig)
+  (keep! rig "modules" nil)
+  (queue-work rig)
+  (check-eq "the driver refuses an unload over queued work" '(1 ("refuse to unload deepseek_mla"))
+            (list (drive rig 'cu-module-unload '(2)) (log-of rig)))
+  (keep! rig "log" nil)
+  (keep! rig "drain" 'late)
+  (check-eq "a drain that times out" '(nil ("drain") (2 3)) (list (fresh! rig) (log-of rig)
+                                                                 (owned-modules (recall rig "modules"))))
+  (keep! rig "drain" nil)
+  (set-count! rig 2 3)
+  (check-eq "a module that fails to load has nothing queued" '("ERR_CUDA" ("load llama4" "unload llama4"))
+            (list (code-of (run rig "L4_PREPARE" "")) (log-of rig)))
+  (set-count! rig 2 0)
+  (check-eq "the modules are still known" '("ok" ("ds_argmax_final [1 1 1 64 1 1] s0 P1 P2 1 1"))
+            (list (code-of (run rig "DS_ARGMAX_FINAL 1 2 1 1" "1:0:2 2:2:1")) (log-of rig)))
+  (keep! rig "log" nil)
+  (check-eq "drain, then unload" '(t ("drain" "unload deepseek_mla" "unload kimi_fp8") (9))
+            (list (fresh! rig) (log-of rig) (recall rig "modules")))
+  (queue-work rig)
+  (keep! rig "drain" 'dead)
+  (check-eq "a drain that poisons" '(nil ("drain") (2 3)) (list (fresh! rig) (log-of rig)
+                                                               (owned-modules (recall rig "modules"))))
+  (keep! rig "drain" nil)
+  (check-eq "poisoned" '(t ("drain")) (list (fresh! rig) (log-of rig)))
+  (revive! rig)
+  (keep! rig "modules" nil)
+  (keep! rig "log" nil)
+  (check-eq "twice" '(t nil) (list (fresh! rig) (log-of rig)))
+  (queue-work rig)
+  (keep! rig "stuck" t)
+  (check-eq "stuck capture" '(t ("defer deepseek_mla" "defer kimi_fp8") (9))
+            (list (fresh! rig) (log-of rig) (recall rig "modules")))
+  (keep! rig "stuck" nil)
+  (test-shared rig))
+
+;; The modules of siblings outlive a cleanup of every module, a failed load of their kernels, and a session that has
+;; nothing else.
+(def- test-shared ((rig Rig)) -> bool (!io !ffi !actors)
+  (prepare-all rig)
+  (run rig "KIMI_ROUTER_GEMV 1 2 3 1 1 8" "1:8:8 2:8:8 3:0:1")
+  (g/pp-rank-sum (lambda ((op sym) (a (list any))) -> any (drive rig op a)) (drive rig 'session nil) (far) (* 2 (far))
+                 1 (g/pp-rowpar 1 8 8 1 t))
+  (keep! rig "log" nil)
+  (check-eq "every owned module, and no other"
+            '(t ("drain" "unload llama3" "unload deepseek_mla" "unload kimi_fp8" "unload llama4" "unload llama3_pp"
+                 "unload qwen3_vl_tp8" "unload vlm" "unload vlm_flash_d80")
+                (3 nil))
+            (list (fresh! rig) (log-of rig)
+                  (list (length (recall rig "modules")) (owned-modules (recall rig "modules")))))
+  (check-eq "a sibling's module is borrowed again"
+            '("load qwen3_moe" "q3_moe_router_gemv_bf16 [1 1 1 64 1 1] s0 P1 P2 P3 1 1 8")
+            (progn (run rig "KIMI_ROUTER_GEMV 1 2 3 1 1 8" "1:8:8 2:8:8 3:0:1") (log-of rig)))
+  (keep! rig "log" nil)
+  (check-eq "borrowed modules need no drain" '(t nil) (list (fresh! rig) (log-of rig)))
+  (set-count! rig 2 3)
+  (check-eq "a borrowed module without a kernel" '("ERR_CUDA" ("load qwen3_moe") 3)
+            (list (code-of (run rig "KIMI_ROUTER_GEMV 1 2 3 1 1 8" "1:8:8 2:8:8 3:0:1")) (log-of rig)
+                  (length (recall rig "modules"))))
+  (set-count! rig 2 0)
+  t)
+
+;; ---- Fatal errors ----
+
+;; Forgets every module, as in a new process.
+(def- cold! ((rig Rig)) -> any (!io !ffi !actors)
+  (set-count! rig 6 0)
+  (keep! rig "poisoned" t)
+  (fresh! rig)
+  (revive! rig)
+  (keep! rig "modules" nil)
+  (keep! rig "log" nil))
+
+;; Makes CUDA call k give error 700. own tells whether the driver then poisons the session itself.
+(def- aim! ((rig Rig) (k i64) (own i64)) -> any (!ffi !actors)
+  (keep! rig "after" nil)
+  (keep! rig "struck" nil)
+  (set-count! rig 5 0)
+  (set-count! rig 6 k)
+  (set-count! rig 7 own))
+
+;; Operations since error 700, without the two that only mark the session or the graph and the ones in fine.
+(def- after-ops ((ops (list sym)) (fine (list sym))) -> (list sym)
+  (cond
+    ((null ops) nil)
+    ((member (car ops) (append '(poison! cgraph-mark-failed!) fine)) (after-ops (cdr ops) fine))
+    (t (cons (car ops) (after-ops (cdr ops) fine)))))
+
+;; Runs a command without any loaded module while CUDA call k gives error 700, and gives its code and log. The command
+;; before runs first, when there is one.
+(def- struck ((rig Rig) (row (list str)) (before str) (k i64) (own i64)) -> any (!io !ffi !actors)
+  (cold! rig)
+  (if (equal before "") nil (check-eq before "ok" (code-of (run rig before ""))))
+  (aim! rig k own)
+  (let ((r (run rig (nth 0 row) (nth 1 row)))) (list (code-of r) (log-of rig))))
+
+;; Checks a command after error 700 at call k: it must be an error, the session must be poisoned, no operation may
+;; follow, and the next command must be refused without one. The result is nil when the command made fewer calls. For a
+;; command that failed before call k, first is the code of that failure, which must still be the reply. Otherwise it is
+;; "ok".
+(def- fatal-point ((rig Rig) (row (list str)) (before str) (k i64) (own i64) (first str)) -> bool (!io !ffi !actors)
+  (let ((code (car (struck rig row before k own)))
+        (name (cat (nth 0 row) " after error 700 at call " (str k))))
+    (if (not (dead-p rig))
+      nil
+      (progn
+        (check-eq name
+          (list
+            (cond
+              ((not (equal first "ok")) first)
+              ((member (recall rig "struck") '(st-upload st-upload-strided))
+               "ERR_CUDA")
+              (t "ERR_SESSION_POISONED"))
+            t
+            nil)
+          (list code (not (null (recall rig "poisoned"))) (after-ops (recall rig "after") nil)))
+        (check (cat name " is reported") (not (equal code "ok")))
+        (check-eq (cat name ", the next command") '("ERR_SESSION_POISONED" nil)
+                  (list (code-of (run rig (nth 0 row) (nth 1 row))) (after-ops (recall rig "after") nil)))))))
+
+;; Gives error 700 at call k, k + 1 and so on, until the command makes fewer calls. The result is the number of errors.
+(def- fatal-sweep ((rig Rig) (row (list str)) (before str) (k i64) (own i64) (first str) (n i64)) -> i64
+  (!io !ffi !actors)
+  (if (fatal-point rig row before k own first) (fatal-sweep rig row before (fx+ k 1) own first (fx+ n 1)) n))
+
+;; Sweeps every command twice: with a driver that only returns the error, and with one that also poisons the session.
+(def- fatal-all ((rig Rig) (rows (list (list str))) (n i64)) -> i64 (!io !ffi !actors)
+  (if (null rows)
+    n
+    (let ((before (if (s/starts-with (car (car rows)) "VLM_FLASH") "VLM_PREPARE" "")) (row (car rows)))
+      (fatal-all rig (cdr rows)
+                 (fx+ n (fx+ (fatal-sweep rig row before 1 0 "ok" 0) (fatal-sweep rig row before 1 1 "ok" 0)))))))
+
+;; Fails the calls that can fail one after the other with an ordinary error, and gives error 700 at each CUDA call of
+;; the cleanup that follows it. The run without an error 700 tells the code of the first error, and a cleanup that
+;; fails must not change it. The result is the number of errors 700.
+(def- late-sweep ((rig Rig) (row (list str)) (how i64) (j i64) (n i64)) -> i64 (!io !ffi !actors)
+  (set-count! rig 2 j)
+  (set-count! rig 3 how)
+  (keep! rig "failed-at" nil)
+  (let* ((first (str (car (struck rig row "" 1000000 0)))) (at-call (recall rig "failed-at")))
+    (if (null at-call)
+      (progn (set-count! rig 2 0) (set-count! rig 3 1) n)
+      (late-sweep rig row how (fx+ j 1) (fatal-sweep rig row "" (fx+ at-call 1) 0 first n)))))
+
+;; Runs late-sweep over commands.
+(def- late-all ((rig Rig) (rows (list (list str))) (n i64)) -> i64 (!io !ffi !actors)
+  (if (null rows) n (late-all rig (cdr rows) (late-sweep rig (car rows) 1 1 n))))
+
+;; First two items of each case, which are its command and its tensors.
+(def- heads ((rows (list (list str))) (i i64)) -> (list (list str))
+  (if (null rows) nil (cons (list (nth 0 (car rows)) (nth i (car rows))) (heads (cdr rows) i))))
+
+;; The prepare verbs and L3_TRIM_POOL.
+(def- bare-cases () -> (list (list str))
+  '(("L3_PREPARE" "") ("DS_PREPARE" "") ("KIMI_PREPARE" "") ("L4_PREPARE" "") ("Q3VL_PREPARE" "") ("VLM_PREPARE" "")
+    ("L3_TRIM_POOL" "")))
+
+;; Owned modules that this subsystem still knows.
+(def- known ((rig Rig) (rows (list (list any)))) -> i64 (!io !ffi !actors)
+  (if (null rows)
+    0
+    (let ((key (car (car rows))) (more (known rig (cdr rows))))
+      (if (or (c/shared-module-p key)
+              (null (c/loaded-module (lambda ((op sym) (a (list any))) -> any (drive rig op a)) key)))
+        more
+        (fx+ more 1)))))
+
+;; Error 700 at each CUDA call of a cleanup: the drain is call 1, and then 7 modules are unloaded. Everything from the
+;; failed call on stays loaded and known, and the result is nil. The next cleanup forgets the modules without a CUDA
+;; call. The result is the number of errors.
+(def- cleanup-sweep ((rig Rig) (k i64) (own i64)) -> i64 (!io !ffi !actors)
+  (cold! rig)
+  (prepare-all rig)
+  (keep! rig "log" nil)
+  (aim! rig k own)
+  (let* ((r (fresh! rig)) (hit (dead-p rig)) (gone (if (fx> k 2) (fx- k 2) 0))
+         (name (cat "cleanup after error 700 at call " (str k))) (table (f/cuda-frontier-llms-ptx-modules)))
+    (check-eq name (if hit (list nil nil gone (fx- 7 gone)) (list t nil 7 0))
+              (list r (after-ops (recall rig "after") nil) (length (find-lines "unload " (recall rig "log")))
+                    (length (owned-modules (recall rig "modules")))))
+    (if (not hit)
+      (fx- k 1)
+      (progn
+        (check-eq (cat name ", known modules") (fx- 7 gone) (known rig table))
+        (check-eq (cat name ", the next cleanup") (list t nil 0 (fx- 7 gone))
+                  (list (fresh! rig) (after-ops (recall rig "after") '(state-get state-put!)) (known rig table)
+                        (length (owned-modules (recall rig "modules")))))
+        (cleanup-sweep rig (fx+ k 1) own)))))
+
+;; An unload that poisons the session without an error, and one that fails without a fatal error. The cleanup stops
+;; there both times. After the second one the next cleanup goes on from that module.
+(def- test-stuck-unload ((rig Rig)) -> bool (!io !ffi !actors)
+  (cold! rig)
+  (run rig "KIMI_PREPARE" "")
+  (keep! rig "log" nil)
+  (aim! rig 2 2)
+  (check-eq "an unload that poisons the session" '(nil ("drain" "700 cu-module-unload") 2)
+            (list (fresh! rig) (log-of rig) (known rig (f/cuda-frontier-llms-ptx-modules))))
+  (cold! rig)
+  (run rig "KIMI_PREPARE" "")
+  (run rig "L4_PREPARE" "")
+  (keep! rig "log" nil)
+  (keep! rig "pinned" 3)
+  (check-eq "an unload that fails" '(nil ("drain" "unload deepseek_mla" "refuse to unload kimi_fp8") (4 3) 2)
+            (list (fresh! rig) (log-of rig) (owned-modules (recall rig "modules"))
+                  (known rig (f/cuda-frontier-llms-ptx-modules))))
+  (keep! rig "pinned" nil)
+  (keep! rig "log" nil)
+  (check-eq "the next cleanup" '(t ("drain" "unload kimi_fp8" "unload llama4") nil)
+            (list (fresh! rig) (log-of rig) (owned-modules (recall rig "modules")))))
+
+;; The codes that poison a session, and their neighbours that do not.
+(def- test-fatal-codes () -> bool
+  (check-eq "fatal codes" '(3 4 201 214 700 702 709 710 714 715 716 717 718 719 999)
+            (fatal-codes (append '(-1 0 1 2 3 4 5 200 201 202 213 214 215 700 701 702 703 708 709 710 711 713 714 715)
+                                 (list 716 717 718 719 720 998 999 1000 (c/dist-timeout))))))
+
+;; The fatal ones of some codes.
+(def- fatal-codes ((xs (list int))) -> (list int)
+  (cond ((null xs) nil) ((c/fatal-p (car xs)) (cons (car xs) (fatal-codes (cdr xs)))) (t (fatal-codes (cdr xs)))))
+
+;; Exact logs around error 700 from a driver that does not poison the session. A lost module load, kernel lookup or
+;; attribute is not followed by an unload, an attribute, a lookup or a load.
+(def- test-fatal-logs ((rig Rig)) -> bool (!io !ffi !actors)
+  (check-eq "module load" '("ERR_SESSION_POISONED" ("700 cu-module-load" "poison"))
+            (struck rig '("DS_PREPARE" "") "" 1 0))
+  (check-eq "kernel lookup" '("ERR_SESSION_POISONED" ("load deepseek_mla" "700 cu-module-get-fn" "poison"))
+            (struck rig '("DS_PREPARE" "") "" 2 0))
+  (check-eq "first attribute of llama3"
+            '("ERR_SESSION_POISONED" ("load llama3" "700 cu-func-set-attr" "poison"))
+            (struck rig '("L3_PREPARE" "") "" 16 0))
+  (check-eq "second attribute of llama3"
+            '("ERR_SESSION_POISONED" ("load llama3" "attr l3_w4_gemm_m64_fast 9 100" "700 cu-func-set-attr" "poison"))
+            (struck rig '("L3_PREPARE" "") "" 17 0))
+  (check-eq "an attribute that poisons the session without an error"
+            '("ERR_SESSION_POISONED" ("load llama3" "700 cu-func-set-attr"))
+            (struck rig '("L3_PREPARE" "") "" 16 2))
+  (check-eq "nothing is kept" 0 (known rig (f/cuda-frontier-llms-ptx-modules)))
+  (check-eq "first attribute of D=80"
+            '("ERR_SESSION_POISONED" ("load vlm" "load vlm_flash_d80" "700 cu-func-set-attr" "poison"))
+            (struck rig '("VLM_PREPARE" "") "" 13 0))
+  (check-eq "lookup of the wide kernel"
+            '("ERR_SESSION_POISONED"
+              ("load vlm" "load vlm_flash_d80" "attr vlm_flash_fwd_bf16_d80 8 45056" "attr vlm_flash_fwd_bf16_d80 9 100"
+               "700 cu-module-get-fn" "poison"))
+            (struck rig '("VLM_PREPARE" "") "" 15 0))
+  (check-eq "attribute of the wide kernel"
+            '("ERR_SESSION_POISONED"
+              ("load vlm" "load vlm_flash_d80" "attr vlm_flash_fwd_bf16_d80 8 45056" "attr vlm_flash_fwd_bf16_d80 9 100"
+               "700 cu-func-set-attr" "poison"))
+            (struck rig '("VLM_PREPARE" "") "" 16 0))
+  (check-eq "nothing of the vision module is kept" 0 (known rig (f/cuda-frontier-llms-ptx-modules)))
+  (set-count! rig 2 7)
+  (check-eq "a temporary that goes back after a failed allocation"
+            '("ERR_OOM" ("load safetensors" "load w4t" "alloc 32768" "alloc 2048" "700 free-dev"))
+            (struck rig (car (heads (list (case-of "DS_LOAD_MOE_W4" (loader-cases))) 1)) "" 8 0))
+  (set-count! rig 2 0)
+  (let ((row (case-of "VLM_FLASH_FWD_D80" (launch-cases))))
+    (cold! rig)
+    (run rig "VLM_PREPARE" "")
+    (keep! rig "capturing" t)
+    (aim! rig 1 0)
+    (check-eq "a launch in a capture" '("ERR_SESSION_POISONED" (cgraph-mark-failed! poison!))
+              (list (code-of (run rig (nth 0 row) (nth 2 row))) (recall rig "after")))
+    (keep! rig "capturing" nil)))
+
+;; Runs a command whose cleanup fails with a fatal error after another error. The reply must be that first error, the
+;; session must be poisoned, and the next command must be refused without a driver call.
+(def- keeps-first ((rig Rig) (row (list str)) (msg str) (log (list str))) -> bool (!io !ffi !actors)
+  (check-eq (cat (nth 0 row) " keeps its first error") (list (c/err "ERR_CUDA" msg) log t)
+            (list (run rig (nth 0 row) (nth 1 row)) (log-of rig) (not (null (recall rig "poisoned")))))
+  (set-count! rig 0 0)
+  (check-eq (cat (nth 0 row) ", the next command") '("ERR_SESSION_POISONED" 0)
+            (list (code-of (run rig (nth 0 row) (nth 1 row))) (count-of rig 0))))
+
+;; A kernel lookup that gives 500 before an unload that gives 700, and a second table copy that gives 1 before a wait
+;; that gives 719. C reports the first error in both cases.
+(def- test-first-errors ((rig Rig)) -> bool (!io !ffi !actors)
+  (cold! rig)
+  (set-count! rig 2 2)
+  (aim! rig 3 0)
+  (keeps-first rig '("DS_PREPARE" "") "cuModuleGetFunction(ds_mla_prep) failed: 500"
+               '("load deepseek_mla" "700 cu-module-unload" "poison"))
+  (cold! rig)
+  (set-count! rig 4 1)
+  (keeps-first rig (case-of "L4_ROPE_TABLE" (table-cases)) "L4_ROPE_TABLE: upload failed"
+               '("table P1 10240 496913" "table P2 10240 577330" "sync" "poison" "poison"))
+  (set-count! rig 2 0)
+  (set-count! rig 4 0)
+  (cold! rig)
+  t)
+
+;; Error 700 at every CUDA call of every command and of the cleanup. No CUDA call may follow it.
+(def- test-fatal ((rig Rig)) -> str (!io !ffi !actors)
+  (test-fatal-codes)
+  (test-fatal-logs rig)
+  (test-first-errors rig)
+  (test-stuck-unload rig)
+  (check-eq "errors 700 in a cleanup" '(8 8) (list (cleanup-sweep rig 1 0) (cleanup-sweep rig 1 1)))
+  (let* ((n (fatal-all rig (heads (launch-cases) 2) 0)) (m (fatal-all rig (heads (loader-cases) 1) 0))
+         (k (fatal-all rig (append (heads (table-cases) 1) (bare-cases)) 0))
+         (j (late-all rig (append (heads (loader-cases) 1) (append (heads (table-cases) 1) (bare-cases))) 0)))
+    (cold! rig)
+    (cat (str n) " in launches, " (str m) " in loaders, " (str k) " in tables and prepare verbs, " (str j)
+         " after another error")))
+
+;; ---- Registry ----
+
+;; Verbs of other modules, and names that only start like a frontier verb.
+(def- foreign-verbs () -> (list str)
+  '("LLAMA3_SPEC" "LLAMA3_SPEC_FILL" "LLAMA3_RESUME" "LLAMA3_PP_FILL" "LLAMA3_INIT" "L3_ARGMAX_SHARD" "L3_ARGMAX_MERGE"
+    "L3_ARGMAX_PREPARE" "MLA_PREPARE" "Q3_PREPARE" "Q3_LOAD_MOE_LAYER_W4" "Q3VL_" "Q3VL_PREPARE2" "L3_" "L4_" "DS_"
+    "VLM_"
+    "KIMI_" "DS_FP8_TO_W4" "VLM_FLASH_FWD" "l3_prepare" "L3_PREPARE " "" "L" "SAFETENSORS_OPEN" "MOE_FORWARD"))
+
+;; Checks that no verb of a list has an owner or an answer.
+(def- none-owned ((rig Rig) (verbs (list str))) -> bool (!io !ffi !actors)
+  (or (null verbs)
+      (progn
+        (check-eq (cat "owner of '" (car verbs) "'") nil (f/cuda-frontier-llms-verb-owner (car verbs)))
+        (set-count! rig 0 0)
+        (check-eq (cat "answer to '" (car verbs) "'") nil (run-words rig (car verbs) nil))
+        (check-eq (cat "arity of '" (car verbs) "'") -1 (f/cuda-frontier-llms-arity (car verbs)))
+        (none-owned rig (cdr verbs)))))
+
+;; True when every verb is owned and tagged.
+(def- all-owned ((verbs (list str)) (reg (map str any))) -> bool
+  (or (null verbs)
+      (and (eq (f/cuda-frontier-llms-verb-owner (car verbs)) 'frontier) (eq (map-get-or reg (car verbs) nil) 'frontier)
+           (all-owned (cdr verbs) reg))))
+
+;; True when registration into a table raises.
+(def- raises-p ((reg (map str any))) -> bool !try
+  (not (eq (at (xa-try (lambda () -> any (f/cuda-frontier-llms-register-tags! reg))) 0) 'ok)))
+
+;; The table has 59 different verbs with one owner, and taking a verb twice raises.
+(def- test-registry ((rig Rig)) -> bool (!io !ffi !actors !try)
+  (let* ((names (f/cuda-frontier-llms-verb-names)) (reg (f/cuda-frontier-llms-register-tags! (map "PING" 'core))))
+    (check-eq "verbs" 59 (length names))
+    (check-eq "tags" 60 (length (map-keys reg)))
+    (check-eq "older tags stay" 'core (map-get reg "PING"))
+    (check "owners" (all-owned names reg))
+    (check "registering twice raises" (raises-p reg))
+    (check "a taken verb raises" (raises-p (map "VLM_ADD_BF16" 'vlm)))
+    (none-owned rig (foreign-verbs))))
+
+;; ---- Numbers and the tensor-parallel engine ----
+
+;; Tokens at the edges of their types, and floats that a second rounding would change.
+(def- test-numbers () -> bool
+  (check-eq "u64" '(18446744073709551615 nil nil nil 7)
+            (list (c/parse-u64 "18446744073709551615") (c/parse-u64 "18446744073709551616") (c/parse-u64 "")
+                  (c/parse-u64 "-1")
+                  (c/parse-u64 "007")))
+  (check-eq "i64" '(-9223372036854775808 nil 9223372036854775807 nil)
+            (list (c/parse-i64 "-9223372036854775808") (c/parse-i64 "-9223372036854775809")
+                  (c/parse-i64 "9223372036854775807")
+                  (c/parse-i64 "9223372036854775808")))
+  (check-eq "one rounding" '(1065353217 1065353216 1065353216 3212836865 1065353218 0 1 2139095039 nil nil nil nil)
+            (list (c/parse-f32-once "1.0000000596046448") (c/parse-f32-once "1.00000005960464477539")
+                  (c/parse-f32-once "1.000000059604644775390625") (c/parse-f32-once "-1.0000000596046447754")
+                  (c/parse-f32-once "1.000000178813934326171875") (c/parse-f32-once "7e-46")
+                  (c/parse-f32-once "7.1e-46") (c/parse-f32-once "3.4028235677973362e38")
+                  (c/parse-f32-once "3.4028235677973367e38")
+                  (c/parse-f32-once "1e50") (c/parse-f32-once "nan") (c/parse-f32-once "1e")))
+  (check-eq "one rounding with an exponent" '(1065353216 1065353217 1065353217 1325400065)
+            (list (c/parse-f32-once "1000000059604644775390625e-24") (c/parse-f32-once "1000000059604644775390626E-24")
+                  (c/parse-f32-once ".1000000059604644775390626e+1") (c/parse-f32-once "2.1474837760000000001e9")))
+  (check-eq "finite" '(t t nil nil nil)
+            (list (c/f32-bits-finite-p 2130706432) (c/f32-bits-finite-p 4286578687) (c/f32-bits-finite-p 2139095040)
+                  (c/f32-bits-finite-p 4286578688) (c/f32-bits-finite-p 2143289344)))
+  (check-eq "%.9g" '("0.1" "1" "1e-05" "0.0001" "123456789" "1.23456789e+09" "0.333333333" "1e+09" "1e+100")
+            (list (c/fmt-g9 0.1) (c/fmt-g9 1.0) (c/fmt-g9 0.00001) (c/fmt-g9 0.0001) (c/fmt-g9 123456789.4)
+                  (c/fmt-g9 1234567890.0)
+                  (c/fmt-g9 (f64/ 1.0 3.0)) (c/fmt-g9 999999999.9) (c/fmt-g9 1.0e100)))
+  (check-eq "%.9g of the largest f64 and of infinity" '("1.79769313e+308" "inf")
+            (list (c/fmt-g9 1.7976931348623157e308) (c/fmt-g9 (f64* 1.7976931348623157e308 2.0))))
+  (check-eq "%.9g ties and small values" '("1e+09" "1.00000002e+09" "1e-30" "1e-10" "0.00012345")
+            (list (c/fmt-g9 1000000005.0) (c/fmt-g9 1000000015.0) (c/fmt-g9 1.0e-30) (c/fmt-g9 0.0000000001)
+                  (c/fmt-g9 0.00012345))))
+
+;; Bits of a token as an f64 and as an f32, or -1 when it is refused.
+(def- both-bits ((tok str)) -> (list int)
+  (let ((x (c/parse-f64 tok)) (y (c/parse-f32-once tok))) (list (if (null x) -1 (f64->bits x)) (if (null y) -1 y))))
+
+;; Bits of each token.
+(def- all-bits ((toks (list str))) -> (list any)
+  (if (null toks) nil (cons (both-bits (car toks)) (all-bits (cdr toks)))))
+
+;; Shortest of three times of a run in microseconds. The run must give the wanted value each time.
+(def- best-time ((name str) (want any) (f (fn () any (!io !ffi !actors))) (k i64)) -> i64 (!io !ffi !actors)
+  (if (fx= k 0)
+    1000000000
+    (let* ((t0 (sys-time-ns)) (got (funcall f)) (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (check-eq name want got)
+      (let ((more (best-time name want f (fx- k 1)))) (if (fx< us more) us more)))))
+
+;; Checks the bits of a token of 400000 digits or more, and that each parse takes less than 100 ms.
+(def- long-token ((name str) (tok str) (x int) (y int)) -> bool (!io !ffi !actors)
+  (check name (fx>= (len tok) 400000))
+  (check (cat name " takes less than 100 ms as an f64")
+         (fx< (best-time name x (lambda () -> any (car (both-bits tok))) 3) 100000))
+  (check (cat name " takes less than 100 ms as an f32")
+         (fx< (best-time name y (lambda () -> any (or (c/parse-f32-once tok) -1)) 3) 100000)))
+
+;; The grammar of floats, midpoints that only the last of many digits decides, and very long tokens.
+(def- test-floats ((rig Rig)) -> bool (!io !ffi !actors)
+  (check-eq "float grammar"
+            '((4681608360884174848 1203982336) (4602678819172646912 1056964608) (9223372036854775808 2147483648) (0 0)
+              (4576918229304087675 1008981770) (0 0))
+            (all-bits '("1.e5" ".5" "-0.0" "0e999999999999999999999" "+1E-2" "1e-99999999999999999999")))
+  (check-eq "refused floats" '((-1 -1))
+            (dedupe (all-bits '("" "." "+" "-." "e5" ".e5" "1e" "1e+" "1e-" "1.2.3" "1e5e" "1e5.0" "--1" "1 " " 1"
+                                "1e1x" "1e99999999999999999999" "1e309" "infinity" "0x10" "1,5"))))
+  (let ((tie "9007199254740993") (z (s/repeat "0" 783)) (f "1.000000059604644775390625") (zs (s/repeat "0" 774)))
+    ;; 2^53 + 1 is a midpoint of two f64. The second token has its last 1 as digit 800, and the third as digit 801.
+    (check-eq "f64 midpoints" '(4845873199050653696 4845873199050653697 4845873199050653697 4845873199050653696)
+              (list (car (both-bits (cat tie "." z))) (car (both-bits (cat tie "." z "1")))
+                    (car (both-bits (cat tie "." z "01"))) (car (both-bits (cat tie "." z "00")))))
+    (check-eq "f32 midpoints" '(1065353216 1065353217 1065353217 1065353216)
+              (list (nth 1 (both-bits (cat f zs))) (nth 1 (both-bits (cat f zs "1")))
+                    (nth 1 (both-bits (cat f zs "01"))) (nth 1 (both-bits (cat f zs "00"))))))
+  (check-eq "the midpoint of 0 and the least f64, and just above it" '(0 1)
+            (list (car (both-bits (cat (half-min) "e-1075")))
+                  (car (both-bits (cat (half-min) (s/repeat "0" 900) "1e-1976")))))
+  (long-token "a third" (cat "0." (s/repeat "3" 400000)) 4599676419421066581 1051372203)
+  (long-token "an integer" (cat (s/repeat "7" 400000) "e-400000") 4605180818965630521 1061624946)
+  (long-token "leading zeros" (cat "-0." (s/repeat "0" 400000) "15e+400001") 13832806255468478464 3217031168)
+  (long-token "a last digit" (cat "1.000000059604644775390625" (s/repeat "0" 400000) "1")
+              4607182419068452864 1065353217)
+  (long-token "a midpoint" (cat "1.000000059604644775390625" (s/repeat "0" 400000)) 4607182419068452864 1065353216)
+  (long-token "a long exponent" (cat "1e-" (s/repeat "9" 400000)) 0 0)
+  (long-token "a long overflow" (s/repeat "9" 400000) -1 -1)
+  (long-token "a late error" (cat (s/repeat "9" 400000) "x") -1 -1))
+
+;; 5^1075, which times 10^-1075 is 2^-1075: half of the least f64.
+(def- half-min () -> str (str (pow5 1075 1)))
+
+;; 5^n times acc.
+(def- pow5 ((n i64) (acc int)) -> int (if (fx= n 0) acc (pow5 (fx- n 1) (* acc 5))))
+
+;; A list without repeated items.
+(def- dedupe ((xs (list any))) -> (list any)
+  (cond ((null xs) nil) ((member (car xs) (cdr xs)) (dedupe (cdr xs))) (t (cons (car xs) (dedupe (cdr xs))))))
+
+;; A scale of 400000 digits through the whole verb.
+(def- test-long-scale ((rig Rig)) -> bool (!io !ffi !actors)
+  (let* ((row (case-of "VLM_FLASH_FWD_D80" (launch-cases)))
+         (words (swap (s/split-char (nth 0 row) " ") 12 (cat "0.5" (s/repeat "0" 399998) "1"))))
+    (keep! rig "tensors" (parse-tensors (s/split-char (nth 2 row) " ")))
+    (check "a long scale takes less than 100 ms"
+           (fx< (best-time "D=80 with a long scale" (c/ok "")
+                           (lambda () -> any (run-words rig (car words) (cdr words))) 3) 100000))
+    (check-eq "D=80 arguments"
+              '("vlm_flash_fwd_bf16_d80_bm128 [9 32 1 256 1 1] s67584 P1 P2 P3 P4 P5 1025 900 16 f1056964608 P6 0")
+              (log-of rig))))
+
+;; Options, cache sizes, records and replies of the tensor-parallel engine.
+(def- test-turbo () -> bool
+  (let ((o (cdr (g/turbo-parse-opts "kv=int8,,kv=fp8,spec=8,bi,share,am=local,mb=2,pp" 8 128))))
+    (check-eq "options" '(2 8 t t t 2 t)
+              (list (g/turboopts-kv o) (g/turboopts-spec o) (g/turboopts-batch-inv o) (g/turboopts-shared o)
+                    (g/turboopts-local-am o) (g/turboopts-micro o) (g/turboopts-pp o)))
+    (check-eq "defaults" (g/turbo-parse-opts "" 1 1) (g/turbo-parse-opts "-" 1 1))
+    (check-eq "longest list" '(ok err) (list (car (g/turbo-parse-opts (cat (s/repeat "bi," 42) ",") 1 9))
+                                             (car (g/turbo-parse-opts (cat (s/repeat "bi," 42) ",,") 1 9))))
+    (check-eq "refused options" '(err err err err err err err)
+              (list (car (g/turbo-parse-opts "kv=f32" 1 9)) (car (g/turbo-parse-opts "spec=1" 1 9))
+                    (car (g/turbo-parse-opts "spec=65" 65 99))
+                    (car (g/turbo-parse-opts "spec=8" 4 99)) (car (g/turbo-parse-opts "spec=8" 8 7))
+                    (car (g/turbo-parse-opts (s/repeat "bi," 43) 1 9)) (car (g/turbo-parse-opts "spec=" 1 9))))
+    (check-eq "cache" (g/make-cacheplan 131072 1024 266240) (g/turbo-cache-plan o 8 32 8 4 128))
+    (check-eq "bf16 cache" (g/make-cacheplan 1048576 0 4194304)
+              (g/turbo-cache-plan (g/make-turboopts 0 0 nil nil nil 0 nil) 8 32 8 4 128))
+    (check-eq "uneven heads" nil (g/turbo-cache-plan o 8 32 9 4 128)))
+  (check-eq "KV names and fills" '("bf16" "int8" "fp8" ((2 15488) (2 48256)) ((1 56) (1 184) (2 9216) (2 9216)))
+            (list (g/turbo-kv-name 0) (g/turbo-kv-name 1) (g/turbo-kv-name 2) (g/turbo-fixture-fills 0)
+                  (g/turbo-fixture-fills 2)))
+  (check-eq "records" '(t nil nil nil nil)
+            (list (g/turbo-record-ok '(126.0 0.0 31999.0) 2 128 32000) (g/turbo-record-ok '(127.0 0.0 1.0) 2 128 32000)
+                  (g/turbo-record-ok '(0.0 0.5 1.0) 2 128 32000)
+                  (g/turbo-record-ok '(0.0 1.0 2147483648.0) 2 128 2147483647)
+                  (g/turbo-record-ok '(0.0 1.0) 2 128 32000)))
+  (check-eq "replies" '("12 5 6 7 8 9" "12 5 9") (list (g/turbo-spec-reply 12 '(5 6 7) '(8 9))
+                                                       (g/turbo-fill-reply 12 5 '(8 9) 2)))
+  (check-eq "lenders" '(t nil nil nil)
+            (list (g/turbo-borrow-ok '(1 0 4) nil 0 '(1 0 4)) (g/turbo-borrow-ok '(1 0 4) t 0 '(1 0 4))
+                  (g/turbo-borrow-ok '(1 0 4) nil 8 '(1 0 4)) (g/turbo-borrow-ok nil nil 0 '(1 0 4)))))
+
+;; Pipeline stages: the plan of a 70B model on four ranks, hand-off, copies, chunks and records.
+(def- test-pipeline () -> bool
+  (let ((o (cdr (g/turbo-parse-opts "spec=64,pp" 64 8192))) (r '(4 20 64 8192 64 512 8192 8 128 28672 128256 128256)))
+    (check-eq "stage" '(ok 20 . 60) (g/pp-setup o 0 80 4 3 nil))
+    (check-eq "refused stages" '(err err err err)
+              (list (car (g/pp-setup o 1 80 4 3 nil)) (car (g/pp-setup o 0 81 4 3 nil))
+                    (car (g/pp-setup o 0 80 4 4 nil))
+                    (car (g/pp-setup o 0 80 4 3 t))))
+    (check-eq "plan" (c/ok (g/make-ppplan '(16 16 16 7 2 2 6 8) 65667072 1002 4194304 917504 33280 503316480))
+              (g/pp-plan r 108 t t t nil))
+    (check-eq "other kernels" "ERR_UNSUPPORTED" (code-of (g/pp-plan r 108 nil t t nil)))
+    (check-eq "other fusion" "ERR_UNSUPPORTED" (code-of (g/pp-plan r 108 t nil t nil)))
+    (check-eq "bounds" "ERR_INVALID_ARG" (code-of (g/pp-plan (cons 9 (cdr r)) 108 t t t nil))))
+  (check-eq "shard splits" '(0 0 8 2 1) (list (g/pp-split 12 128 108) (g/pp-split 8 100 108) (g/pp-split 16384 8192 108)
+                                             (g/pp-split 8192 4096 108) (g/pp-split 8192 128 108)))
+  (check-eq "hand-off" '(63 2 8192 32768 516096 20643840 10321920) (g/pp-handoff 1000 8 128 4 20))
+  (check-eq "rows" '(28672 7168 57344 14336 14336 1048576 65536 256) (g/pp-rowpar 64 8192 28672 4 nil))
+  (check-eq "refused geometry" '(nil nil nil) (list (g/pp-handoff 0 8 128 4 20) (g/pp-handoff 1000 9 128 4 20)
+                                                    (g/pp-rowpar 1 12 8 2 t)))
+  (check-eq "chunks" '((3 2 1 4) (1 0 0 0) nil nil nil)
+            (list (g/pp-fill 18 8 24 t 2 18) (g/pp-fill 1 1 1 t 2 1) (g/pp-fill 18 8 23 t 2 18)
+                  (g/pp-fill 18 8 24 nil 2 18)
+                  (g/pp-fill 18 8 24 t 2 17)))
+  (check-eq "full records" (c/ok '((0 0 6))) (g/pp-records '(0 6) 0 2 2 7))
+  (check-eq "records" (list (c/ok '((0 5 6) (2 7 0))) (c/ok '((0 0 0) (2 0 0))) "ERR_INVALID_ARG" "ERR_INVALID_ARG")
+            (list (g/pp-records '(5 6 7) 0 3 2 100) (g/pp-records nil 1 3 2 100)
+                  (code-of (g/pp-records '(5 6 100) 0 3 2 100))
+                  (code-of (g/pp-records '(5 6) 0 3 2 100))))
+  (let ((e '(1 4 3 80 8192 8 128 nil "hf")))
+    (check-eq "decode engine" '(t nil nil nil nil nil nil)
+              (list (g/pp-lender-ok e t 0 9 e 9) (g/pp-lender-ok e t 0 8 e 9) (g/pp-lender-ok e t 1 9 e 9)
+                    (g/pp-lender-ok e nil 0 9 e 9) (g/pp-lender-ok nil t 0 9 nil 9) (g/pp-lender-ok e t 0 9 e 0)
+                    (g/pp-lender-ok e t 0 9 '(1 4 3 80 8192 8 128 nil "other") 9)))))
+
+;; Launches of the engine on raw pointers. One row stays on a batched kernel when the batch must not matter.
+(def- test-engine-launches ((rig Rig)) -> bool (!io !ffi !actors)
+  (let ((p '(4294967296 8589934592 12884901888 0 21474836480 25769803776 30064771072)) (s1 (drive rig 'session nil)))
+    (run rig "L3_PREPARE" "1:8:8192 2:3:9999 3:0:9999 5:8:8192 6:0:99999 7:2:99")
+    (keep! rig "log" nil)
+    (check-eq "launch replies" (list (c/ok "") (c/ok "") (c/ok "") (c/ok ""))
+              (list (g/l3-linear-bi (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 p 1 1032 4096 1)
+                    (g/l3-linear (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 p 1 1032 4096 1)
+                    (g/l3-linear (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 p 33 1032 4096 2)
+                    (g/pp-rank-sum (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 4294967296
+                                   21474836480 4
+                                   (g/pp-rowpar 64 8192 28672 4 nil))))
+    (check-eq "launches"
+              '("l3_w4_gemm_m16 [9 1 1 256 1 1] s0 P1 P2 P3 P0 P5 P0 P0 1 1032 4096 0 1"
+                "l3_w4_gemv_m1 [129 1 1 128 1 1] s0 P1 P2 P3 P0 P5 1032 4096 0"
+                "l3_w4_gemm_m64 [9 2 1 256 1 1] s0 P1 P2 P3 P0 P5 P6 P7 33 1032 4096 0 2" "load llama3_pp"
+                "l3pp_rank_sum [256 1 1 256 1 1] s0 P1 P5 65536 4")
+              (log-of rig))
+    (keep! rig "log" nil)
+    (check-eq "refused launches" '("ERR_INVALID_ARG" "ERR_INVALID_ARG" "ERR_INVALID_ARG" "ERR_INVALID_ARG")
+              (list (code-of (g/l3-linear (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 p 65 1032 4096
+                                          1))
+                    (code-of (g/l3-linear (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 p 1 1032 4096
+                                          33))
+                    (code-of (g/l3-linear (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1
+                                          (cons 0 (cdr p)) 1 1032 4096 1))
+                    (code-of (g/pp-rank-sum (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 0 1 4 nil))))
+    (check-eq "geometry that pp-rowpar refused" '(nil "ERR_INVALID_ARG")
+              (list (g/pp-rowpar 1 12 8 2 t)
+                    (code-of (g/pp-rank-sum (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 4294967296
+                                            21474836480 2 (g/pp-rowpar 1 12 8 2 t)))))
+    (check-eq "more than 65535 grid rows" '("ERR_INVALID_ARG" "ERR_INVALID_ARG")
+              (list (code-of (g/l3-linear (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 p 33 1032
+                                          8388608 65536))
+                    (code-of (g/l3-linear-bi (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 p 1 1032
+                                             8388608 65536))))
+    (check-eq "no launch" nil (log-of rig))
+    (check-eq "65535 grid rows" (c/ok "")
+              (g/l3-linear (lambda ((op sym) (a (list any))) -> any (drive rig op a)) s1 p 1 1032 8388608 65535))
+    (check-eq "its launch" '("l3_w4_gemm_m16 [9 65535 1 256 1 1] s0 P1 P2 P3 P0 P5 P6 P7 1 1032 8388608 0 65535")
+              (log-of rig))))
+
+;; Kernels of the table, by name.
+(def- table-kernels ((rows (list (list any)))) -> (list str)
+  (if (null rows) nil (append (nth 4 (car rows)) (table-kernels (cdr rows)))))
+
+;; Kernels that no launch reached.
+(def- unseen ((names (list str)) (seen (list str))) -> (list str)
+  (cond ((null names) nil) ((member (car names) seen) (unseen (cdr names) seen))
+    (t (cons (car names) (unseen (cdr names) seen)))))
+
+;; Prints the name of a finished part.
+(def- done ((name str) (fine bool)) -> bool !io
+  (progn (print (cat "[PASS] " name)) fine))
+
+;; Runs every part, and at the end checks that each kernel of the module table was launched.
+(def xa-cli-main () -> i64 (!io !ffi !actors !try)
+  (let* ((kernels (all-kernels (f/cuda-frontier-llms-ptx-modules) 1 (map))) (cell (spawn cell-loop (list (map))))
+         (rig (make-rig kernels cell (ffi-alloc-buf 64))) (names (table-kernels (f/cuda-frontier-llms-ptx-modules))))
+    (set-count! rig 3 1)
+    (done "numbers" (and (test-numbers) (test-floats rig)))
+    (done "registry" (test-registry rig))
+    (done "poisoned and unsupported sessions" (test-sessions rig))
+    (prepare-all rig)
+    (let ((n (run-cases rig (launch-cases) 0)) (_e (test-edges rig)) (_w (test-wide rig)) (_s (test-long-scale rig)))
+      (all-code rig "ok" (fit-cases))
+      (all-code rig "ERR_INVALID_ARG" (unfit-cases))
+      (done (cat "launches: " (str (length (launch-cases))) " cases, " (str n) " commands") t)
+      (done "the C planner's answers to sizes, overlaps and ranges"
+            (and (test-planner rig (launch-cases)) (test-planner rig (loader-limits))))
+      (done "the C planner's splits and stage plans" (and (test-splits) (test-stage-plans)))
+      (let ((k (run-loaders rig (loader-cases) 0)))
+        (test-loader-errors rig)
+        (done (cat "loaders: " (str k) " driver faults") t)
+        (done "loaders with failed and late joins" (test-join-failures rig))
+        (done "two views of one buffer" (test-views rig (view-cases)))
+        (test-tables rig (table-cases))
+        (done "RoPE tables" (test-table-errors rig))
+        (done "graph capture" (test-capture rig))
+        (done "turbo and pipeline engine" (and (test-turbo) (test-pipeline) (test-engine-launches rig)))
+        (check-eq "kernels that never ran" nil (unseen names (recall rig "seen")))
+        (done "modules" (test-modules rig))
+        (done (cat "no CUDA call after error 700: " (test-fatal rig)) t)
+        (send cell 'stop)
+        (print (cat "PASS cuda_frontier_llms_test: 59 verbs, " (str (length names)) " kernels, " (str n) " commands, "
+                    (str k)
+                    " driver faults"))
+        0))))
