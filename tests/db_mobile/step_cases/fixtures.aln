@@ -69,45 +69,30 @@
   (def note-row-mv ((pk i64) (title str) (score i64)) -> pr/Mv
     (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec (pr/MvInt pk) (pr/MvStr title) (pr/MvInt score))))))
 
-  ;; Extract integer at index idx of MvList body (or -999999 on mismatch).
+  ;; Read a reply list element, using MvNull when the body or index does not supply one.
+  (def- body-at ((m pr/Msg) (idx i64)) -> pr/Mv
+    (let ((xs (sc/mv-as-list (pr/msg-body m))))
+      (if (null xs) (pr/MvNull) (or (sc/mv-at xs idx) (pr/MvNull)))))
+
+  ;; Extract an integer, with the sentinel for missing or non-integer cells.
   (def list-int ((m pr/Msg) (idx i64)) -> i64
-    (let ((xs (sc/mv-as-list (pr/msg-body m))))
-      (if (null xs)
-        -999999
-        (let ((v (sc/mv-at xs idx)))
-          (if (null v) -999999 (let ((n (sc/mv-as-int v))) (if (null n) -999999 n)))))))
+    (or (sc/mv-as-int (body-at m idx)) -999999))
 
-  ;; Extract bool at index idx of MvList body (nil on mismatch).
+  ;; Extract a bool, treating a missing or non-bool cell as false.
   (def list-bool ((m pr/Msg) (idx i64)) -> bool
-    (let ((xs (sc/mv-as-list (pr/msg-body m))))
-      (if (null xs)
-        nil
-        (let ((v (sc/mv-at xs idx)))
-          (if (null v) nil (fx= (sc/mv-as-bool-tag v) 1))))))
+    (fx= (sc/mv-as-bool-tag (body-at m idx)) 1))
 
-  ;; Extract bytes at index idx of MvList body ("" on mismatch).
+  ;; Extract bytes or return the empty string.
   (def list-bytes ((m pr/Msg) (idx i64)) -> str
-    (let ((xs (sc/mv-as-list (pr/msg-body m))))
-      (if (null xs)
-        ""
-        (let ((v (sc/mv-at xs idx)))
-          (if (null v) "" (let ((b (sc/mv-as-bytes v))) (if (null b) "" b)))))))
+    (or (sc/mv-as-bytes (body-at m idx)) ""))
 
-  ;; Extract string at index idx of MvList body ("" on mismatch).
+  ;; Extract a string or return the empty string.
   (def list-str ((m pr/Msg) (idx i64)) -> str
-    (let ((xs (sc/mv-as-list (pr/msg-body m))))
-      (if (null xs)
-        ""
-        (let ((v (sc/mv-at xs idx)))
-          (if (null v) "" (let ((s (sc/mv-as-str v))) (if (null s) "" s)))))))
+    (or (sc/mv-as-str (body-at m idx)) ""))
 
-  ;; Extract list vector length at index idx of MvList body (-1 on mismatch).
+  ;; Extract the nested list length, with -1 for missing or non-list cells.
   (def list-sublen ((m pr/Msg) (idx i64)) -> i64
-    (let ((xs (sc/mv-as-list (pr/msg-body m))))
-      (if (null xs)
-        -1
-        (let ((v (sc/mv-at xs idx)))
-          (if (null v) -1 (let ((sub0 (sc/mv-as-list v))) (if (null sub0) -1 (vec-len sub0))))))))
+    (let ((xs (sc/mv-as-list (body-at m idx)))) (if (null xs) -1 (vec-len xs))))
 
   ;; Execute one ADMQ op against LocalState and return (new-state . decoded-Msg).
   (def l-call ((st loc/LocalState) (op i64) (body pr/Mv)) -> (pair loc/LocalState pr/Msg)

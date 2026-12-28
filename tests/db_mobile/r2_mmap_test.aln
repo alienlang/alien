@@ -174,11 +174,18 @@
     ((res/Ok msg) (pr/msg-code msg))
     ((res/Err _) -1)))
 
-;; Execute one ADMQ op on FullState and return (new-state . status-code).
-(def- exec-full ((st fstep/FullState) (op i64) (body pr/Mv)) -> (pair fstep/FullState i64)
+;; Execute a request once and decode its ADMR envelope once for both status and body.
+(def- exec-full-body ((st fstep/FullState) (op i64) (body pr/Mv)) -> (pair fstep/FullState (pair i64 pr/Mv))
   (let* ((req (match (pr/admq-encode op body) ((res/Ok s) s) ((res/Err _) "")))
-         (out (fstep/full-step-raw st req)))
-    (cons (fstep/fullstepout-state out) (resp-status (fstep/fullstepout-resp out)))))
+         (out (fstep/full-step-raw st req))
+         (reply (match (pr/admr-decode (fstep/fullstepout-resp out) (pr/ADMP-MAX-HEAP-BYTES))
+                  ((res/Ok msg) (cons (pr/msg-code msg) (pr/msg-body msg)))
+                  ((res/Err _) (cons -1 (pr/MvNull))))))
+    (cons (fstep/fullstepout-state out) reply)))
+
+;; Return only the response status for calls that do not inspect the body.
+(def- exec-full ((st fstep/FullState) (op i64) (body pr/Mv)) -> (pair fstep/FullState i64)
+  (let ((out (exec-full-body st op body))) (cons (car out) (car (cdr out)))))
 
 ;; Test 4: Single outer active-checkpoint gate (STATUS-BUSY on write/search-10..15/vec-20,27) + uniform normal guard.
 (def- test-ckpt-gate-and-guards () -> i64
@@ -239,19 +246,6 @@
   (if (fx>= i n)
     (strbuf-to-str sb)
     (mk-ascii-loop (fx+ i 1) n seed (strbuf-push-byte! sb (fx+ 65 (fxmod (fx+ i seed) 26))))))
-
-;; Decode ADMR body Mv from raw ADMR bytes (returns MvNull on error).
-(def- resp-body ((raw str)) -> pr/Mv
-  (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES))
-    ((res/Ok msg) (pr/msg-body msg))
-    ((res/Err _) (pr/MvNull))))
-
-;; Execute one ADMQ op on FullState and return (new-state . (status-code . body-mv)).
-(def- exec-full-body ((st fstep/FullState) (op i64) (body pr/Mv)) -> (pair fstep/FullState (pair i64 pr/Mv))
-  (let* ((req (match (pr/admq-encode op body) ((res/Ok s) s) ((res/Err _) "")))
-         (out (fstep/full-step-raw st req))
-         (raw (fstep/fullstepout-resp out)))
-    (cons (fstep/fullstepout-state out) (cons (resp-status raw) (resp-body raw)))))
 
 ;; Stream seg-bytes via OP-LOAD-CHUNK in step-sized chunks; returns (final-state . last-status).
 (def- stream-load-chunks ((st fstep/FullState) (nm str) (bs str) (off i64) (step i64) (sealed bool))
@@ -855,10 +849,10 @@
          (pc (exec-full (car pb) (pr/OP-LOAD-CHUNK)
                         (pr/MvList (vec (pr/MvStr "log-1.adml") (pr/MvInt 2097152) (pr/MvInt tot)
                                         (pr/MvBytes (sub l1-full 2097152 split-off)) (pr/MvBool nil)))))
-         (cc (sstep/searchstate-core (fstep/fullstate-search (car pc))))
-         (ec (or (ss/corestate-eng cc) (error "no ec")))
+         (compacted-core (sstep/searchstate-core (fstep/fullstate-search (car pc))))
+         (ec (or (ss/corestate-eng compacted-core) (error "no ec")))
          (pre-eng-has (vv/vv-cache-has-seg-key-p (en/engine-vcache ec) "seg-1-0.adms"))
-         (pre-r2-has (vv/vv-cache-has-seg-key-p (ss/r2extstate-verified-blocks (ss/corestate-r2 cc)) "seg-1-0.adms"))
+         (pre-r2-has (vv/vv-cache-has-seg-key-p (ss/r2extstate-verified-blocks (ss/corestate-r2 compacted-core)) "seg-1-0.adms"))
          ;; Stream remaining tail bytes of log-1.adml (triggers replay compaction & cache eviction before OP-OPEN-END!):
          (pd (stream-load-chunks (car pc) "log-1.adml" l1-full split-off 1048576 nil))
          (cd1 (sstep/searchstate-core (fstep/fullstate-search (car pd))))

@@ -8,7 +8,7 @@
 (extern-c c-mmap "mmap" ((block c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c c-mprotect "mprotect" ((block c-ptr) (n u64) (prot i32)) -> i32)
 
-;; Declare (o-NAME reference, n-NAME leaf) for one C signature.
+;; Bind the compiled reference and leaf exports with a shared native signature.
 (defmacro pair-c (o n c params ret)
   `(progn (extern-c ,o ,c ,params -> ,ret) (extern-c ,n ,(cat "nw_" c) ,params -> ,ret)))
 
@@ -216,24 +216,32 @@
 (def- budgets () -> (vec int)
   (vec 1 0 67108864 1152921504606846975 1152921504606846976 9223372036854775808 18446744073709551615 4294967296))
 
+;; Call the selected record encoder at raw addresses.
+(def- enc-at ((nw bool) (k i64) (p int) (q int) (cap int) (l int)) -> i64 !ffi
+  (case k
+    ((0) (if nw (n-ek p q cap l) (o-ek p q cap l)))
+    ((1) (if nw (n-et p q cap l) (o-et p q cap l)))
+    ((2) (if nw (n-ee p q cap l) (o-ee p q cap l)))
+    (else (if nw (n-ef p q cap l) (o-ef p q cap l)))))
+
+;; Call the selected record decoder at raw addresses.
+(def- dec-at ((nw bool) (k i64) (p int) (n int) (ed int) (nm int) (q int)) -> i64 !ffi
+  (case k
+    ((0) (if nw (n-dk p n ed nm q) (o-dk p n ed nm q)))
+    ((1) (if nw (n-dt p n ed nm q) (o-dt p n ed nm q)))
+    ((2) (if nw (n-dd p n ed nm q) (o-dd p n ed nm q)))
+    (else (if nw (n-df p n ed nm q) (o-df p n ed nm q)))))
+
 ;; Encode with function k (0..3 = ADMK, ADMT, ADMD, ADMF) of side nw into cap bytes: (rc . output and length bytes).
 (def- encode ((m Mem) (nw bool) (k i64) (p int) (cap i64)) -> (pair i64 str) !ffi
   (let* ((q (place (at m 3) (fill (a5) cap))) (l (place (at m 4) (fill (a5) 8)))
-         (r (case k
-              ((0) (if nw (n-ek p q cap l) (o-ek p q cap l)))
-              ((1) (if nw (n-et p q cap l) (o-et p q cap l)))
-              ((2) (if nw (n-ee p q cap l) (o-ee p q cap l)))
-              (else (if nw (n-ef p q cap l) (o-ef p q cap l))))))
+         (r (enc-at nw k p q cap l)))
     (cons r (cat (if (fx= cap 0) "" (ffi-read-str q cap)) (ffi-read-str l 8)))))
 
 ;; Decode with function k of side nw: (rc . output struct bytes).
 (def- decode ((m Mem) (nw bool) (k i64) (p int) (n int) (ed int) (nm int)) -> (pair i64 str) !ffi
   (let* ((sz (at (vec 280 280 260 388) k)) (q (place (at m 3) (fill (a5) sz)))
-         (r (case k
-              ((0) (if nw (n-dk p n ed nm q) (o-dk p n ed nm q)))
-              ((1) (if nw (n-dt p n ed nm q) (o-dt p n ed nm q)))
-              ((2) (if nw (n-dd p n ed nm q) (o-dd p n ed nm q)))
-              (else (if nw (n-df p n ed nm q) (o-df p n ed nm q))))))
+         (r (dec-at nw k p n ed nm q)))
     (cons r (ffi-read-str q sz))))
 
 ;; b with its last four bytes replaced by the CRC32C of the rest.
@@ -353,20 +361,6 @@
 ;; Run f on the address of image img and return (result . the image afterwards).
 (def- on-image ((m Mem) (img str) (f (fn (int) i64))) -> (pair i64 str) (!ffi !dyn)
   (let* ((p (place (at m 0) img)) (r (funcall f p))) (cons r (ffi-read-str p (len img)))))
-
-;; Encode or decode at raw addresses with function k of side nw.
-(def- enc-at ((nw bool) (k i64) (p int) (q int) (cap int) (l int)) -> i64 !ffi
-  (case k
-    ((0) (if nw (n-ek p q cap l) (o-ek p q cap l)))
-    ((1) (if nw (n-et p q cap l) (o-et p q cap l)))
-    ((2) (if nw (n-ee p q cap l) (o-ee p q cap l)))
-    (else (if nw (n-ef p q cap l) (o-ef p q cap l)))))
-(def- dec-at ((nw bool) (k i64) (p int) (n int) (ed int) (nm int) (q int)) -> i64 !ffi
-  (case k
-    ((0) (if nw (n-dk p n ed nm q) (o-dk p n ed nm q)))
-    ((1) (if nw (n-dt p n ed nm q) (o-dt p n ed nm q)))
-    ((2) (if nw (n-dd p n ed nm q) (o-dd p n ed nm q)))
-    (else (if nw (n-df p n ed nm q) (o-df p n ed nm q)))))
 
 ;; The input at offset 450 of a filled image and the output d bytes from it: both codecs must leave the same image. The
 ;; record kinds also run with the length going into the input struct, and with the expected strings inside the output.

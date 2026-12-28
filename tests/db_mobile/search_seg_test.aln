@@ -1335,54 +1335,20 @@
            ((not (materialized-cross-section-empty-p)) 1611)
            (t 0)))))))
 
-;; Return the first failure code from the original segment groups.
-(def- original-groups () -> i64
-  (let ((r1 (g1-admf-roundtrip-and-adms)))
-    (if (not (fx= r1 0))
-      r1
-      (let ((r2 (g2-zero-copy-inplace-view)))
-        (if (not (fx= r2 0))
-          r2
-          (let ((r3 (g3-admd-deletes-and-attach)))
-            (if (not (fx= r3 0))
-              r3
-              (let ((r4 (g4-reopen-bit-exact-oracle)))
-                (if (not (fx= r4 0))
-                  r4
-                  (let ((r5a (g5a-hostile-admf)))
-                    (if (not (fx= r5a 0))
-                      r5a
-                      (let ((r5b (g5b-hostile-admd-and-reopen)))
-                        (if (not (fx= r5b 0))
-                          r5b
-                          (let ((r6 (g6-wasm32-scale-stress)))
-                            (if (not (fx= r6 0))
-                              r6
-                              (let ((r7 (g7-round2-regressions)))
-                                (if (not (fx= r7 0))
-                                  r7
-                                  (let ((r8 (g8-open-view-and-compact-encode-parity)))
-                                    (if (not (fx= r8 0))
-                                      r8
-                                      (let ((r9 (g9-hostile-view-and-multiblock-m3)))
-                                        (if (not (fx= r9 0))
-                                          r9
-                                          (let ((r10 (g10-search-seg-err-reexports)))
-                                            (if (not (fx= r10 0))
-                                              r10
-                                              (let ((r11 (g11-lean-admf-fixture-parity)))
-                                                (if (not (fx= r11 0))
-                                                  r11
-                                                  (let ((r12 (g12-m5-fast-reopen-and-prefix)))
-                                                    (if (not (fx= r12 0))
-                                                      r12
-                                                      (let ((r13 (g13-wasm-stack-safety)))
-                                                        (if (not (fx= r13 0)) r13 (g14-forged-struct-bounds))))))))))))))))))))))))))))))
+;; Run groups in order and preserve the first failure code.
+(def- run-groups ((groups (list (fn () i64)))) -> i64
+  (if (null groups) 0
+    (let ((rc (funcall (car groups))))
+      (if (fx= rc 0) (run-groups (cdr groups)) rc))))
 
 ;; Run the segment regression suite and return 0 only if every group passes.
 (def main () -> i64
-  (let ((r (original-groups)))
-    (if (not (fx= r 0))
-      r
-      (let ((r15 (g15-delete-term-walk)))
-        (if (fx= r15 0) (g16-materialize-posting-slices) r15)))))
+  (run-groups (list g1-admf-roundtrip-and-adms g2-zero-copy-inplace-view
+                    g3-admd-deletes-and-attach g4-reopen-bit-exact-oracle
+                    g5a-hostile-admf g5b-hostile-admd-and-reopen
+                    g6-wasm32-scale-stress g7-round2-regressions
+                    g8-open-view-and-compact-encode-parity g9-hostile-view-and-multiblock-m3
+                    g10-search-seg-err-reexports g11-lean-admf-fixture-parity
+                    g12-m5-fast-reopen-and-prefix g13-wasm-stack-safety
+                    g14-forged-struct-bounds g15-delete-term-walk
+                    g16-materialize-posting-slices)))
