@@ -1,0 +1,841 @@
+;;; Native parity and memory-boundary tests for simd_v512_optim.als.
+;;; The rt_aln runner auto-discovers this suite. It builds both opt levels and tests each in
+;;; fresh processes with and without ALIEN_NO_AVX512=1 (the CPU probe caches its decision).
+;;; ALIEN_V512_OPTIM_SO selects a prebuilt test DSO for Memcheck or single-fault replay.
+;;; ALIEN_V512_OPTIM_MEMCHECK=1 omits native fenv checks, since Valgrind does not model the flags.
+;;; ALIEN_V512_OPTIM_MUTATIONS=1 also compiles and replays isolated row-sum faults.
+
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+(struct Api (adam int) (sgd int) (norm int) (scale int) (rows int) (overlap int) (wide int)
+  (tiles int) (tails int) (row-grids int) (row-fallbacks int) (addresses int))
+(struct Guard (base int) (size i64) (data int))
+(struct AdamCfg (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64) (bc1 f64) (bc2 f64))
+
+;; Stops on the first failed check and names its case.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_optim: " label))))
+
+;; Resolves an entry point from the test DSO.
+(def- entry ((lib int) (name str)) -> int !ffi
+  (let ((f (c-dlsym lib name)))
+    (must! (not (= f 0)) (cat "missing " name))
+    f))
+
+;; The wrappers below mirror the generated C signatures; all lengths count elements.
+(def- adam! ((a Api) (p int) (g int) (m int) (v int) (n i64) (c AdamCfg)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 f32 f64 f64 f32 f32 f32 f32) -> i64)
+             (api-adam a) p g m v n (adamcfg-lr c) (adamcfg-b1 c) (adamcfg-b2 c) (adamcfg-eps c)
+             (adamcfg-wd c) (adamcfg-bc1 c) (adamcfg-bc2 c)))
+
+;; Reads a test-only counter or the native CPU probe.
+(def- probe ((f int)) -> i64 !ffi
+  (call-c-fn (c-fn () -> i64) f))
+
+;; One SGD step, reading a preexisting momentum buffer unless mu is zero.
+(def- sgd! ((a Api) (p int) (g int) (m int) (n i64) (lr f64) (mu f64) (wd f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 f32 f32 f32) -> i64) (api-sgd a) p g m n lr mu wd))
+
+;; Computes a squared norm to an f64 out cell.
+(def- norm! ((a Api) (x int) (n i64) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i64) (api-norm a) x n out))
+
+;; Applies a caller-computed clip multiplier.
+(def- scale! ((a Api) (x int) (n i64) (s f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 f32) -> i64) (api-scale a) x n s))
+
+;; Reduces a contiguous matrix into an f32 output vector.
+(def- rows! ((a Api) (x int) (out int) (rows i64) (cols i64) (op i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 i64 i64) -> i64) (api-rows a) x out rows cols op))
+
+;; Calls the preflight checker without reading or writing the buffers.
+(def- overlap! ((a Api) (p int) (g int) (m int) (v int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64) -> i64) (api-overlap a) p g m v n))
+
+;; Linux _SC_PAGESIZE = 30. Leave a red-zone word before data and a PROT_NONE page just after it.
+(def- guard ((bytes i64)) -> Guard !ffi
+  (let* ((pg (c-sysconf 30))
+         (_ (must! (fx> pg 0) "sysconf(_SC_PAGESIZE)"))
+         (usable (fx* pg (fx/ (fx+ bytes (fx+ 3 pg)) pg))) (size (fx+ usable pg))
+         (base (c-mmap 0 size 3 34 -1 0)))
+    (must! (and (not (= base -1)) (not (= base 0))) "mmap")
+    (must! (fx= (c-mprotect (ffi-ptr-add base usable) pg 0) 0) "mprotect guard page")
+    (let ((data (ffi-ptr-add base (fx- usable bytes))))
+      (ffi-write-i32 data -4 123456789)
+      (make-guard base size data))))
+
+;; Asserts the left canary and releases the mapping, including the inaccessible page.
+(def- release! ((buf Guard)) -> i64 !ffi
+  (must! (fx= (ffi-read-u32 (guard-data buf) -4) 123456789) "write before start of buffer")
+  (must! (fx= (c-munmap (guard-base buf) (guard-size buf)) 0) "munmap"))
+
+;; Reads a C float as f64 without changing its precision.
+(def- getf ((p int) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Writes a rounded f32 cell.
+(def- putf! ((p int) (i i64) (x f64)) -> any !ffi (ffi-write-f32 p (fx* i 4) x))
+
+;; Absolute value for finite differences and fixture values.
+(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Finite maximum for error bounds and reference reductions.
+(def- max ((x f64) (y f64)) -> f64 (if (f64> x y) x y))
+
+;; Finite minimum for reference reductions.
+(def- min ((x f64) (y f64)) -> f64 (if (f64< x y) x y))
+
+;; Deterministic non-dyadic source values exercise low bits across the f32 mantissa.
+(def- sample ((i i64) (seed i64)) -> f64
+  (let ((k (fx+ i seed)))
+    (f32-round (f64/ (f64 (fx- (fxmod (fx* (fx+ k 47) (fx+ (fx* 13 k) 71)) 991) 495)) 257.0))))
+
+;; Fills a fixture, optionally with all nonnegative values.
+(def- fill! ((p int) (i i64) (n i64) (seed i64) (positive bool)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((x (sample i seed)))
+      (putf! p i (if positive (f64+ 0.125 (f64abs x)) x))
+      (fill! p (fx+ i 1) n seed positive))))
+
+;; Returns a scaled absolute error. NaN in either input fails even if it is not the worst cell.
+(def- gap ((x f64) (y f64)) -> f64
+  (if (or (not (f64= x x)) (not (f64= y y))) (f64/ 1.0 0.0)
+    (f64/ (f64abs (f64- x y)) (max 1.0 (f64abs y)))))
+
+;; Scans all cells, rejecting a nonfinite error before the maximum can hide it.
+(def- worst-gap ((x int) (y int) (i i64) (n i64) (worst f64)) -> f64 !ffi
+  (if (fx>= i n) worst
+    (let ((d (gap (getf x i) (getf y i))))
+      (if (f64< d (f64/ 1.0 0.0)) (worst-gap x y (fx+ i 1) n (max worst d)) (f64/ 1.0 0.0)))))
+
+;; Computes one optimizer step in f64 from the unchanged original fixture.
+(def- optim-ref! ((p int) (m int) (v int) (i i64) (n i64) (adam bool) (c AdamCfg)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((w (sample i 1)) (d (sample i 57)) (u (sample i 143)) (lr (adamcfg-lr c))
+           (b1 (adamcfg-b1 c)) (b2 (adamcfg-b2 c)) (wd (adamcfg-wd c))
+           (a (if adam (f64+ (f64* b1 u) (f64* (f64- 1.0 b1) d)) (f64+ (f64* b1 u) (f64+ d (f64* wd w)))))
+           (b (f64+ (f64* b2 (f64+ 0.125 (f64abs (sample i 70)))) (f64* (f64- 1.0 b2) (f64* d d))))
+           (step (if adam (f64/ (f64/ a (adamcfg-bc1 c)) (f64+ (f64sqrt (f64/ b (adamcfg-bc2 c))) (adamcfg-eps c))) a)))
+      (putf! m i a)
+      (putf! v i b)
+      (putf! p i (f64- (if adam (f64- w (f64* lr (f64* wd w))) w) (f64* lr step)))
+      (optim-ref! p m v (fx+ i 1) n adam c))))
+
+;; A nontrivial step at t=2 and another with zero momentum/decay exercise different coefficient edges.
+(def- config ((alt bool)) -> AdamCfg
+  (if alt (make-adamcfg 0.03125 0.0 0.0 0.00000001 0.0 1.0 1.0)
+    (make-adamcfg 0.125 0.75 0.875 0.0625 0.25 0.4375 0.234375)))
+
+;; Compare all updated state, and check that the gradient and the unused second moment are read-only.
+(def- optim-case! ((a Api) (n i64) (adam bool) (c AdamCfg)) -> f64 !ffi
+  (let* ((bytes (fx* n 4)) (pb (guard bytes)) (gb (guard bytes)) (mb (guard bytes)) (vb (guard bytes))
+         (pr (guard bytes)) (mr (guard bytes)) (vr (guard bytes)) (gr (guard bytes))
+         (p (guard-data pb)) (g (guard-data gb)) (m (guard-data mb)) (v (guard-data vb)))
+    (fill! p 0 n 1 nil) (fill! g 0 n 57 nil) (fill! m 0 n 143 nil) (fill! v 0 n 70 t)
+    (fill! (guard-data gr) 0 n 57 nil)
+    (optim-ref! (guard-data pr) (guard-data mr) (guard-data vr) 0 n adam c)
+    (if adam
+      (let ((tiles (probe (api-tiles a))) (tails (probe (api-tails a)))
+            (wide (and (fx>= n 96) (fx= (probe (api-wide a)) 1))))
+        (must! (fx= (adam! a p g m v n c) 0) "AdamW status")
+        (must! (fx= (fx- (probe (api-tiles a)) tiles) (if wide 1 0)) (cat "AdamW tiled dispatch n=" (str n)))
+        (must! (fx= (fx- (probe (api-tails a)) tails) (if (and wide (not (fx= (fxmod n 16) 0))) 1 0))
+               (cat "AdamW compact tail dispatch n=" (str n))))
+      (must! (fx= (sgd! a p g m n (adamcfg-lr c) (adamcfg-b1 c) (adamcfg-wd c)) 0) "SGD status"))
+    (must! (f64= (worst-gap g (guard-data gr) 0 n 0.0) 0.0) "gradient changed")
+    (if adam nil (fill! (guard-data vr) 0 n 70 t))
+    (let ((e (max (worst-gap p (guard-data pr) 0 n 0.0)
+                  (max (worst-gap m (guard-data mr) 0 n 0.0) (worst-gap v (guard-data vr) 0 n 0.0)))))
+      (release! pb) (release! gb) (release! mb) (release! vb) (release! pr) (release! mr) (release! vr) (release! gr)
+      e)))
+
+;; Update disjoint uneven shards, all above the scalar threshold.
+(def- adam-shards! ((a Api) (p int) (g int) (m int) (v int) (ns (list i64)) (c AdamCfg)) -> i64 !ffi
+  (if (null ns) 0
+    (let* ((n (car ns)) (bytes (fx* n 4)))
+      (must! (fx= (adam! a p g m v n c) 0) "sharded AdamW status")
+      (adam-shards! a (ffi-ptr-add p bytes) (ffi-ptr-add g bytes) (ffi-ptr-add m bytes) (ffi-ptr-add v bytes) (cdr ns) c))))
+
+;; Compare raw words, not numeric equality, so signed zero and one-ULP errors fail.
+(def- adam-bits! ((p int) (pp int) (m int) (v int) (mp int) (vp int) (off i64) (end i64)) -> i64 !ffi
+  (if (fx>= off end) 0
+    (progn
+      (must! (and (fx= (ffi-read-u32 p off) (ffi-read-u32 pp off))
+                  (fx= (ffi-read-u32 m off) (ffi-read-u32 mp off))
+                  (fx= (ffi-read-u32 v off) (ffi-read-u32 vp off)))
+             (cat "AdamW split changed p/m/v bits at element " (str (fx/ off 4))))
+      (adam-bits! p pp m v mp vp (fx+ off 4) end))))
+
+;; Compare one call with seven uneven shards in the same arithmetic mode. A shard's
+;; masked tail can overlap the indices of a full vector in the unsharded call.
+(def- adam-split! ((a Api)) -> i64 !ffi
+  (let* ((n 1000) (bytes (fx* n 4)) (pb (guard bytes)) (gb (guard bytes)) (mb (guard bytes)) (vb (guard bytes))
+         (pr (guard bytes)) (mr (guard bytes)) (vr (guard bytes))
+         (p (guard-data pb)) (g (guard-data gb)) (m (guard-data mb)) (v (guard-data vb))
+         (pp (guard-data pr)) (mp (guard-data mr)) (vp (guard-data vr))
+         (c (make-adamcfg 0.03125 0.9 0.999 1e-8 0.1 0.4375 0.234375)))
+    (fill! p 0 n 1 nil) (fill! pp 0 n 1 nil) (fill! g 0 n 57 nil)
+    (fill! m 0 n 143 nil) (fill! mp 0 n 143 nil) (fill! v 0 n 70 t) (fill! vp 0 n 70 t)
+    ;; Index 96 is tiled in the full call and masked in the first shard. With a zero
+    ;; second moment and this gradient, rounding x*x first changes v by one ULP.
+    (putf! g 96 (f64/ 5.0 257.0)) (putf! v 96 0.0) (putf! vp 96 0.0)
+    (must! (fx= (adam! a p g m v n c) 0) "unsharded AdamW status")
+    (adam-shards! a pp g mp vp (list 97 111 103 128 131 191 239) c)
+    (adam-bits! p pp m v mp vp 0 bytes)
+    (release! pb) (release! gb) (release! mb) (release! vb) (release! pr) (release! mr) (release! vr)))
+
+;; lr and wd straddle 1. Their exact product is 1 - 2^-46; f32 multiplication
+;; first rounds it to 1 and would zero the parameter instead of leaving 2^-46.
+(def- adam-decay! ((a Api)) -> i64 !ffi
+  (let* ((n 97) (bytes (fx* n 4)) (pb (guard bytes)) (gb (guard bytes)) (mb (guard bytes)) (vb (guard bytes))
+         (p (guard-data pb)) (g (guard-data gb)) (m (guard-data mb)) (v (guard-data vb))
+         (c (make-adamcfg 1.00000011920928955078125 0.0 0.0 1.0 0.99999988079071044921875 1.0 1.0))
+         (want (f64->f32-bits 1.4210854715202004e-14)))
+    (fill-constant! p 0 n 1.0)
+    (ffi-memset g 0 bytes) (ffi-memset m 0 bytes) (ffi-memset v 0 bytes)
+    (must! (fx= (adam! a p g m v n c) 0) "AdamW decay precision status")
+    (must! (and (fx= (ffi-read-u32 p 0) want) (fx= (ffi-read-u32 p (fx- bytes 4)) want)) "AdamW decay lost f64 residual")
+    (release! pb) (release! gb) (release! mb) (release! vb)))
+
+;; Isolate each SGD FMA with (1 + 2^-23)*(1 - 2^-23) - 1. Separate f32
+;; operations lose 2^-46. Check both a full vector and its one-lane tail.
+(def- sgd-fma! ((a Api)) -> i64 !ffi
+  (let* ((n 17) (pb (guard 68)) (gb (guard 68)) (mb (guard 68))
+         (p (guard-data pb)) (g (guard-data gb)) (m (guard-data mb))
+         (up 1.00000011920928955078125) (down 0.99999988079071044921875)
+         (res (if (fx= (probe (api-wide a)) 1) 1.4210854715202004e-14 0.0))
+         (neg (f64- 0.0 res)))
+    (fill-constant! p 0 n up) (fill-constant! g 0 n -1.0)
+    (must! (fx= (sgd! a p g m n 0.0 0.0 down) 0) "SGD decay FMA status")
+    (must! (and (f64= (getf m 0) neg) (f64= (getf m 16) neg)) "SGD decay lost FMA residual")
+    (fill-constant! m 0 n up)
+    (must! (fx= (sgd! a p g m n 0.0 down 0.0) 0) "SGD momentum FMA status")
+    (must! (and (f64= (getf m 0) neg) (f64= (getf m 16) neg)) "SGD momentum lost FMA residual")
+    (fill-constant! p 0 n 1.0) (fill-constant! g 0 n up)
+    (must! (fx= (sgd! a p g m n down 0.0 0.0) 0) "SGD parameter FMA status")
+    (must! (and (f64= (getf p 0) res) (f64= (getf p 16) res)) "SGD parameter lost FMA residual")
+    (release! pb) (release! gb) (release! mb)))
+
+;; Independent scalar f64 squared norm for values already rounded to f32.
+(def- norm-ref ((p int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc
+    (let ((x (getf p i))) (norm-ref p (fx+ i 1) n (f64+ acc (f64* x x))))))
+
+;; Independent f64 scale using a rounded f32 output.
+(def- scale-ref! ((p int) (out int) (i i64) (n i64) (r f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (putf! out i (f64* r (getf p i))) (scale-ref! p out (fx+ i 1) n r))))
+
+;; Computes a norm then clips using a known reduction in magnitude. Small and huge inputs
+;; force the f64 reconstruction path rather than permitting underflow or overflow in f32.
+(def- clip-case! ((a Api) (n i64) (magnitude f64)) -> f64 !ffi
+  (let* ((xb (guard (fx* 4 n))) (yb (guard (fx* 4 n))) (ob (guard 8))
+         (x (guard-data xb)) (y (guard-data yb)) (out (guard-data ob)))
+    (fill! y 0 n 121 nil)
+    (scale-ref! y x 0 n magnitude)
+    (let* ((ref (norm-ref x 0 n 0.0)) (scale (f32-bits->f64 (f64->f32-bits 0.273)))
+           (_ (ffi-write-f64 out 0 -37.0)))
+      (must! (fx= (norm! a x n out) 0) "norm status")
+      (let* ((got (ffi-read-f64 out 0))
+             (err (if (fx= n 0) (gap got 0.0) (f64abs (f64- (f64/ got ref) 1.0)))))
+        (if (fx= n 0) (must! (= (f64->bits got) 0) "empty norm must write positive zero") 0)
+        (scale-ref! x y 0 n scale)
+        (must! (fx= (scale! a x n scale) 0) "scale status")
+        (let ((sc (worst-gap x y 0 n 0.0)))
+          (must! (f64= sc 0.0) "scale value")
+          (release! xb) (release! yb) (release! ob)
+          err)))))
+
+;; Independent row oracle on finite fixture values. The result is rounded to f32 at the end.
+(def- row-ref ((x int) (i i64) (end i64) (op i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i end) acc
+    (let ((v (getf x i)))
+      (row-ref x (fx+ i 1) end op (cond ((fx= op 0) (f64+ acc v)) ((fx= op 1) (max acc v)) (t (min acc v)))))))
+
+;; Zero-column sum writes +0.0, whereas empty min/max preserve the sentinel.
+(def- rows-ref! ((x int) (out int) (i i64) (n i64) (cols i64) (op i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((st (fx* i cols))
+           (ini (cond ((fx= op 0) 0.0) ((fx= op 1) (f64/ -1.0 0.0)) (t (f64/ 1.0 0.0)))))
+      (putf! out i (if (and (fx= cols 0) (not (fx= op 0))) 3.0 (row-ref x st (fx+ st cols) op ini)))
+      (rows-ref! x out (fx+ i 1) n cols op))))
+
+;; Runs one axis reduction with an unaligned row stride and the final row ending at a guard page.
+(def- row-case! ((a Api) (rows i64) (cols i64) (op i64) (seed i64)) -> i64 !ffi
+  (let* ((xb (guard (fx* 4 (fx* rows cols)))) (ob (guard (fx* 4 rows))) (rb (guard (fx* 4 rows)))
+         (x (guard-data xb)) (out (guard-data ob)) (ref (guard-data rb)))
+    (fill! x 0 (fx* rows cols) seed nil)
+    (rows-ref! x ref 0 rows cols op)
+    (if (fx= cols 0) (fill-constant! out 0 rows 3.0) 0)
+    (must! (fx= (rows! a x out rows cols op) 0) "rows status")
+    (must! (f64= (worst-gap out ref 0 rows 0.0) 0.0) (cat "rows value op=" (str op) " cols=" (str cols)))
+    (if (and (fx> rows 0) (fx= cols 0) (fx= op 0))
+      (must! (fx= (ffi-read-u32 out 0) 0) "empty row sum must write positive zero") 0)
+    (release! xb) (release! ob) (release! rb)))
+
+;; Exercises every required edge length, plus every mask size for a one-vector tail.
+(def- sweep! ((a Api) (ns (list i64)) (worst f64)) -> f64 !ffi
+  (if (null ns) worst
+    (let* ((n (car ns)) (adam (optim-case! a n t (config nil))) (sgd (optim-case! a n nil (config nil)))
+           (adam0 (optim-case! a n t (config t))) (sgd0 (optim-case! a n nil (config t))) (clip (clip-case! a n 1.0))
+           (e (max (max adam sgd) (max (max adam0 sgd0) clip))))
+      (must! (and (f64< adam 0.000001) (f64< adam0 0.000001)) (cat "AdamW value n=" (str n)))
+      (must! (and (f64< sgd 0.000001) (f64< sgd0 0.000001)) (cat "SGD value n=" (str n)))
+      (must! (f64< clip 0.000001) (cat "norm value n=" (str n)))
+      (row-case! a 3 n 0 3) (row-case! a 3 n 1 57) (row-case! a 3 n 2 101)
+      (sweep! a (cdr ns) (max worst e)))))
+
+;; Tests the wide sum's range fallback and its residuals on a nearly cancelling row.
+(def- row-scales! ((a Api)) -> i64 !ffi
+  (let* ((n 65) (bytes (fx* 4 n)) (xb (guard bytes)) (ob (guard 4)) (x (guard-data xb)) (out (guard-data ob)))
+    (ffi-memset x 0 bytes)
+    (putf! x 0 3.0e38) (putf! x 16 3.0e38) (putf! x 17 -3.0e38) (putf! x 18 -3.0e38) (putf! x 32 0.25)
+    (must! (and (fx= (rows! a x out 1 n 0) 0) (f64= (getf out 0) 0.25)) "row sum overflow recovery")
+    (ffi-memset x 0 bytes)
+    (putf! x 0 16777216.0) (putf! x 16 1.0) (putf! x 32 -16777216.0)
+    (must! (and (fx= (rows! a x out 1 n 0) 0) (f64= (getf out 0) 1.0)) "row sum finite cancellation")
+    (ffi-memset x 0 bytes)
+    (putf! x 0 1.0) (putf! x 16 0.000004) (putf! x 32 -1.0)
+    (must! (and (fx= (rows! a x out 1 n 0) 0) (fx= (ffi-read-u32 out 0) (ffi-read-u32 x 64)))
+           "row sum lost centered residual")
+    (fill! x 0 n 1 t)
+    (let ((sum (row-ref x 0 n 0 0.0)) (small (row-ref x 0 n 2 (f64/ 1.0 0.0))))
+      (must! (and (fx= (rows! a x out 1 n 0) 0) (f64< (gap (getf out 0) sum) 0.000001)) "positive row sum")
+      (must! (and (fx= (rows! a x out 1 n 2) 0) (f64= (getf out 0) small)) "positive row min"))
+    (release! xb) (release! ob)))
+
+;; Checks the rounded scalar answer and that the certified path actually returned it
+;; when required. Otherwise relaxing either guard could leave exact fixtures unchanged.
+(def- row-sum-exact! ((a Api) (x int) (out int) (n i64) (want i64) (grid bool) (label str)) -> i64 !ffi
+  (let ((before (probe (api-row-grids a))) (wide (fx= (probe (api-wide a)) 1)))
+    (must! (fx= (rows! a x out 1 n 0) 0) (cat label " status"))
+    (must! (fx= (ffi-read-u32 out 0) want) (cat label " f32 bits"))
+    (must! (fx= (fx- (probe (api-row-grids a)) before) (if (and wide grid) 1 0)) (cat label " grid dispatch"))))
+
+;; Fill nearly cancelling adjacent pairs near +/-1; every prefix of even length sums to zero.
+(def- fill-pairs! ((x int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (f64+ 1.0 (f64* 0.00001 (sample i 37)))))
+      (putf! x i v) (putf! x (fx+ i 1) (f64- 0.0 v))
+      (fill-pairs! x (fx+ i 2) n))))
+
+;; Check cancellation across vector lanes and across all blocks of a max-width row.
+(def- row-cancellation! ((a Api)) -> i64 !ffi
+  (let* ((n 32768) (xb (guard (fx* 4 n))) (ob (guard 4)) (x (guard-data xb)) (out (guard-data ob))
+         (short (ffi-ptr-add x (fx* 4 (fx- n 64)))) (last (fx- n 128)))
+    (putf! short 0 1e-5) (putf! short 16 1e-13) (putf! short 32 -1e-5)
+    (row-sum-exact! a short out 64 (f64->f32-bits 1e-13) nil "row sum 64-column cancellation")
+    (ffi-memset x 0 (fx* 4 n))
+    (fill-pairs! x 0 last)
+    (putf! x last 1.00001) (putf! x (fx+ last 16) 1e-13)
+    (putf! x (fx+ last 32) -1.00001) (putf! x (fx+ last 64) -5e-14)
+    ;; The left-to-right f64 result is positive. The old grid sum lost the positive
+    ;; residual but retained the later negative one, reversing the sign.
+    (let ((want (f64->f32-bits (row-ref x 0 n 0 0.0))))
+      (must! (fx= want (f64->f32-bits 4.9920073093680586e-14)) "long cancellation oracle drift")
+      (row-sum-exact! a x out n want nil "row sum 32768-column cancellation"))
+    (release! xb) (release! ob)))
+
+;; Exact-grid and narrow-interval rows should stay wide even when the old error
+;; bound covered multiple rounding bins. The tiny term disables the exact-grid shortcut.
+(def- row-certificates! ((a Api)) -> i64 !ffi
+  (let* ((n 32768) (xb (guard (fx* 4 n))) (ob (guard 4)) (x (guard-data xb)) (out (guard-data ob)))
+    (fill-constant! x 0 64 1.0)
+    (putf! x 0 1.000003814697265625)
+    ;; 64 + 2^-18 is exactly halfway; both accumulation orders are exact.
+    (row-sum-exact! a x out 64 (f64->f32-bits 64.0) t "row sum exact-grid tie")
+    (fill-pairs! x 0 (fx- n 4))
+    (putf! x (fx- n 4) 1.0) (putf! x (fx- n 3) -0.90625)
+    (putf! x (fx- n 2) 9.094947017729282e-13) (putf! x (fx- n 1) 0.0)
+    (row-sum-exact! a x out n (f64->f32-bits 0.09375) t "row sum narrow interval")
+    (ffi-memset x 0 (fx* 4 n))
+    (ffi-write-i32 x 0 1) (ffi-write-i32 x 64 -2147483646)
+    (row-sum-exact! a x out 64 2147483649 nil "row sum negative subnormal")
+    (release! xb) (release! ob)))
+
+;; Verify rounding just above a midpoint and the magnitude and width limits.
+(def- row-grid-edges! ((a Api)) -> i64 !ffi
+  (let* ((n 32769) (xb (guard (fx* 4 n))) (ob (guard 4)) (x (guard-data xb)) (out (guard-data ob)))
+    (fill-constant! x 0 n 1.0)
+    (row-sum-exact! a x out 32767 (f64->f32-bits 32767.0) t "row sum below column cap")
+    (row-sum-exact! a x out 32768 (f64->f32-bits 32768.0) t "row sum at column cap")
+    (row-sum-exact! a x out n (f64->f32-bits 32769.0) nil "row sum above column cap")
+    (putf! x 0 3.999999761581421)
+    (row-sum-exact! a x out 64 (f64->f32-bits 67.0) t "row sum below magnitude limit")
+    (putf! x 0 4.0)
+    (row-sum-exact! a x out 64 (f64->f32-bits 67.0) t "row sum at magnitude limit")
+    (putf! x 0 4.000000476837158)
+    (row-sum-exact! a x out 64 (f64->f32-bits 67.0) nil "row sum above magnitude limit")
+    (fill-constant! x 0 128 -4.0)
+    (putf! x 0 -3.9999847412109375) (putf! x 16 -3.999999761581421)
+    (row-sum-exact! a x out 128 (f64->f32-bits -511.999969482421875) t "row sum grid midpoint")
+    (release! xb) (release! ob)))
+
+;; Scalar f64 loses each half-ULP tail term to ties-to-even. The wide block sum
+;; retains enough to land about 1.09e-7 across the f32 midpoint, outside even a tenth
+;; of the certified interval radius. Reversing signs tests both interval endpoints.
+(def- row-midpoint! ((a Api) (sign f64) (want i64) (label str)) -> i64 !ffi
+  (let* ((n 32768) (prefix 16384) (xb (guard (fx* 4 n))) (ob (guard 4))
+         (x (guard-data xb)) (out (guard-data ob))
+         (mid-plus (f64+ 0.00390625 (f64/ 21.0 2147483648.0)))
+         (tail (f64/ (f64- 0.0 sign) 137438953472.0))
+         (before (probe (api-row-fallbacks a))) (wide (probe (api-wide a))))
+    (fill-constant! x 0 prefix (f64* sign 4.0))
+    (putf! x prefix (f64* sign mid-plus))
+    (fill-constant! x (fx+ prefix 1) n tail)
+    (must! (f64= (row-ref x 0 n 0 0.0) (f64* sign (f64+ 65536.0 mid-plus))) (cat label " f64 oracle"))
+    (row-sum-exact! a x out n want nil label)
+    (must! (fx= (fx- (probe (api-row-fallbacks a)) before) wide) (cat label " interval fallback"))
+    (release! xb) (release! ob)))
+
+;; Places tiny terms between large terms in each block. Scalar f64 loses them at 256;
+;; the wide block retains them, so a bound on block-end prefixes alone is unsafe.
+(def- fill-span-blocks! ((x int) (i i64) (end i64)) -> i64 !ffi
+  (if (fx>= i end) 0
+    (let ((p64 (fx+ i 64)) (p192 (fx+ i 192)) (next (fx+ i 256)))
+      (fill-constant! x i p64 4.0)
+      (fill-constant! x p64 p192 (f64/ 1.0 35184372088832.0))
+      (fill-constant! x p192 next -4.0)
+      (fill-span-blocks! x next end))))
+
+;; Interleaves half-f64-ULP residuals at the 65536 prefix without using zeros
+;; or inputs below the shortcut's minimum binade.
+(def- fill-span-pairs! ((x int) (i i64) (end i64)) -> i64 !ffi
+  (if (fx>= i end) 0
+    (let ((small (f64/ 1.0 16384.0)))
+      (putf! x i (f64+ small (f64/ 1.0 137438953472.0)))
+      (putf! x (fx+ i 1) (f64- 0.0 small))
+      (fill-span-pairs! x (fx+ i 2) end))))
+
+;; Compares the live kernel's raw f32 word with an independent left-to-right f64 sum.
+(def- row-fault! ((a Api) (x int) (out int) (n i64) (grid bool) (label str)) -> i64 !ffi
+  (row-sum-exact! a x out n (f64->f32-bits (row-ref x 0 n 0 0.0)) grid (cat "row sum " label)))
+
+;; Prepares equal and opposite blocks with one input just below the positive fill value.
+(def- fill-opposite! ((x int) (block i64) (magnitude f64) (delta f64)) -> i64 !ffi
+  (fill-constant! x 0 block magnitude)
+  (fill-constant! x block (fx* block 2) (f64- 0.0 magnitude))
+  (putf! x 0 (f64- magnitude delta))
+  0)
+
+;; Each row exposes one independent change to the decomposition or its error certificate.
+(def- row-faults! ((a Api)) -> i64 !ffi
+  (let* ((n 32768) (xb (guard (fx* 4 n))) (ob (guard 4)) (x (guard-data xb)) (out (guard-data ob))
+         (tiny (f64/ 1.0 549755813888.0)) (last (fx- n 256)))
+    ;; Without the fine grid, the three same-lane half ULPs are each lost to ties-to-even.
+    (ffi-memset x 0 256)
+    (putf! x 0 (f64/ 1.0 32768.0)) (putf! x 16 tiny) (putf! x 32 tiny) (putf! x 48 tiny)
+    (row-fault! a x out 64 nil "fine grid off")
+    ;; The last block gives an f32 midpoint. Only the wide sum sees the earlier tiny terms.
+    (fill-span-blocks! x 0 last)
+    (ffi-memset (ffi-ptr-add x (fx* last 4)) 0 1024)
+    (putf! x last 0.015625) (putf! x (fx+ last 1) (f64/ 1.0 1073741824.0))
+    (row-fault! a x out n nil "span omits 256 * max")
+    ;; The blocks cancel exactly in f64. Straddle a fine-grid midpoint in the
+    ;; negative block so only the positive block rounds its residual sum in f32.
+    (let* ((small (f64+ (f64/ 1.5 67108864.0) (f64/ 1.0 4294967296.0)))
+           (q (f64/ 1.0 562949953421312.0)))
+      (fill-constant! x 0 256 small)
+      (putf! x 0 (f64+ small q))
+      (fill-constant! x 256 384 (f64- 0.0 (f64+ small q)))
+      (fill-constant! x 384 511 (f64- 0.0 (f64- small q)))
+      (putf! x 511 (f64- 0.0 small)))
+    (row-fault! a x out 512 nil "shortcut below minimum binade")
+    ;; Set the large prefix at an f32 midpoint. The tiny residuals push the wide
+    ;; sum above it, but round away individually in scalar f64 order.
+    (fill-constant! x 0 16384 4.0)
+    (putf! x 16384 0.001953125) (putf! x 16385 0.001953125)
+    (fill-span-pairs! x 16386 n)
+    (row-fault! a x out n nil "shortcut above span cap")
+    ;; The perturbed block needs more than 24 significand bits after each fault.
+    (fill-opposite! x 256 4.0 (f64/ 1.0 32768.0))
+    (row-fault! a x out 512 t "grid bias 384")
+    (fill-opposite! x 256 (f64/ 1.0 16384.0) (f64/ 1.0 2147483648.0))
+    (row-fault! a x out 512 t "grid bias 1536")
+    (fill-opposite! x 512 4.0 (f64/ 1.0 16384.0))
+    (row-fault! a x out 1024 t "512-element blocks")
+    (release! xb) (release! ob)))
+
+;; Fills a constant fixture without rounding more than once per cell.
+(def- fill-constant! ((x int) (i i64) (n i64) (c f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (putf! x i c) (fill-constant! x (fx+ i 1) n c))))
+
+;; A long norm that loses its small increments if accumulated only in f32.
+(def- norm-long! ((a Api)) -> i64 !ffi
+  (let* ((n 131073) (xb (guard (fx* 4 n))) (ob (guard 8)) (x (guard-data xb)) (out (guard-data ob)))
+    (fill-constant! x 0 n 0.0001)
+    (putf! x 0 1.0)
+    (must! (fx= (norm! a x n out) 0) "long norm status")
+    (must! (f64< (gap (ffi-read-f64 out 0) (norm-ref x 0 n 0.0)) 0.000001) "norm lost small increments")
+    (release! xb) (release! ob)))
+
+;; Checks every location of a NaN, including positions overwritten by later vectors or a later tail.
+(def- nan-lanes! ((a Api) (x int) (out int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((bits (if (fx= (fxand i 1) 0) 2143289709 2139095157)))
+      (ffi-write-i32 x (fx* i 4) bits)
+      (must! (and (fx= (rows! a x out 1 n 0) 0) (fx= (ffi-read-u32 out 0) 2143289344)) "row sum lost NaN")
+      (must! (and (fx= (rows! a x out 1 n 1) 0) (fx= (ffi-read-u32 out 0) 2143289344)) "row max lost NaN")
+      (must! (and (fx= (rows! a x out 1 n 2) 0) (fx= (ffi-read-u32 out 0) 2143289344)) "row min lost NaN")
+      (putf! x i (sample i 1))
+      (nan-lanes! a x out (fx+ i 1) n))))
+
+;; Exercises IEEE infinities, canonical extrema NaNs, signed-zero ties, and NaN-safe error checking.
+(def- reduction-special! ((a Api)) -> i64 !ffi
+  (let* ((n 65) (xb (guard (fx* 4 n))) (ob (guard 8)) (x (guard-data xb)) (out (guard-data ob))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+    (fill! x 0 n 1 nil)
+    (nan-lanes! a x out 0 n)
+    (putf! x 0 inf) (putf! x 16 (f64- 0.0 inf))
+    (must! (and (fx= (rows! a x out 1 n 1) 0) (f64= (getf out 0) inf)) "row max infinity")
+    (must! (and (fx= (rows! a x out 1 n 2) 0) (f64= (getf out 0) (f64- 0.0 inf))) "row min infinity")
+    (must! (and (fx= (rows! a x out 1 n 0) 0) (not (f64= (getf out 0) (getf out 0)))) "sum of opposing infinities")
+    (must! (and (fx= (norm! a x n out) 0) (f64= (ffi-read-f64 out 0) inf)) "norm infinity")
+    (putf! x 32 nan)
+    (must! (and (fx= (norm! a x n out) 0) (not (f64= (ffi-read-f64 out 0) (ffi-read-f64 out 0)))) "norm lost NaN")
+    (must! (and (fx= (scale! a x n 0.0) 0) (not (f64= (getf x 0) (getf x 0)))
+                (not (f64= (getf x 32) (getf x 32))) (f64= (getf x 1) 0.0)) "zero scale special values")
+    (must! (f64= (worst-gap x x 1 n 0.0) inf) "worst-gap hid late NaN")
+    (ffi-memset x 0 (fx* 4 n))
+    (ffi-write-i32 x 0 -2147483648)
+    (must! (and (fx= (rows! a x out 1 n 1) 0) (fx= (ffi-read-u32 out 0) 0)) "row max signed zero")
+    (must! (and (fx= (rows! a x out 1 n 2) 0) (fx= (ffi-read-u32 out 0) 2147483648)) "row min signed zero")
+    (release! xb) (release! ob)))
+
+;; Covers optimizer NaN and infinity in a full vector, the second vector, and the final masked element.
+(def- optim-special! ((a Api)) -> i64 !ffi
+  (let* ((n 33) (pb (guard 132)) (gb (guard 132)) (mb (guard 132)) (vb (guard 132))
+         (p (guard-data pb)) (g (guard-data gb)) (m (guard-data mb)) (v (guard-data vb))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+    (fill! p 0 n 1 nil) (fill! g 0 n 57 nil) (fill! m 0 n 143 nil) (fill! v 0 n 70 t)
+    (putf! g 0 nan) (putf! g 17 inf) (putf! g 32 nan)
+    (must! (fx= (adam! a p g m v n (config nil)) 0) "AdamW nonfinite status")
+    (must! (and (not (f64= (getf p 0) (getf p 0))) (not (f64= (getf m 0) (getf m 0)))
+                (not (f64= (getf v 0) (getf v 0))) (not (f64= (getf p 17) (getf p 17)))
+                (f64= (getf m 17) inf) (f64= (getf v 17) inf) (not (f64= (getf p 32) (getf p 32))))
+           "AdamW nonfinite values")
+    (fill! p 0 n 1 nil)
+    (must! (fx= (sgd! a p g m n 0.125 0.0 0.0) 0) "SGD nonfinite status")
+    (must! (and (not (f64= (getf p 0) (getf p 0))) (f64= (getf p 17) (f64- 0.0 inf))
+                (not (f64= (getf m 32) (getf m 32))) (f64= (getf m 1) (getf g 1))) "SGD nonfinite values")
+    ;; Infinity is in the parameter, not the gradient. Evaluating 0*Inf would corrupt momentum.
+    (fill-constant! g 0 n 0.25) (fill-constant! m 0 n 0.5)
+    (fill! p 0 n 1 nil) (putf! p 0 inf) (putf! p 32 inf)
+    (must! (fx= (sgd! a p g m n 0.125 0.5 0.0) 0) "SGD zero weight decay status")
+    (must! (and (f64= (getf m 0) 0.5) (f64= (getf m 32) 0.5)
+                (f64= (getf p 0) inf) (f64= (getf p 32) inf)) "SGD wd=0 must not multiply infinity")
+    (release! pb) (release! gb) (release! mb) (release! vb)))
+
+;; Checks one state vector against a nonzero f32 oracle value, using true relative error.
+(def- adam-relative ((x int) (i i64) (n i64) (ref f64) (worst f64)) -> f64 !ffi
+  (if (fx>= i n) worst
+    (let ((err (f64abs (f64- (f64/ (getf x i) ref) 1.0))))
+      (if (f64< err (f64/ 1.0 0.0)) (adam-relative x (fx+ i 1) n ref (max worst err)) (f64/ 1.0 0.0)))))
+
+;; Reference recurrence uses C's (float)(1.0 - beta) and rounds each moment update to f32.
+;; A power-of-two gradient keeps its products exact; the tolerance also covers fused updates.
+(def- adam-default-loop! ((a Api) (p int) (g int) (m int) (v int) (n i64) (step i64)
+                          (pow1 f64) (pow2 f64) (pr f64) (mr f64) (vr f64) (worst f64)) -> f64 !ffi
+  (if (fx> step 1000) worst
+    (let* ((b1 0.9) (b2 0.999) (pow1-next (f64* pow1 b1)) (pow2-next (f64* pow2 b2))
+           (bc1 (f64- 1.0 pow1-next)) (bc2 (f64- 1.0 pow2-next))
+           (c1 (f32-round (f64- 1.0 b1))) (c2 (f32-round (f64- 1.0 b2)))
+           (nm (f32-round (f64+ (f32-round (f64* (f32-round b1) mr)) (f64* c1 0.25))))
+           (nv (f32-round (f64+ (f32-round (f64* (f32-round b2) vr)) (f64* c2 0.0625))))
+           (np (f32-round (f64- pr (f64* (f64/ 0.0009765625 bc1) (f64/ nm (f64+ (f64sqrt (f64/ nv bc2)) 1e-8)))))))
+      (must! (fx= (adam! a p g m v n (make-adamcfg 0.0009765625 b1 b2 1e-8 0.0 bc1 bc2)) 0) "AdamW default beta status")
+      (let ((e (max (adam-relative v 0 n nv 0.0) (max (adam-relative m 0 n nm 0.0) (adam-relative p 0 n np 0.0)))))
+        (must! (f64< e 5e-7) (cat "AdamW default beta relative error at step " (str step) ": " (str e)))
+        (adam-default-loop! a p g m v n (fx+ step 1) pow1-next pow2-next np nm nv (max worst e))))))
+
+;; Check 1,000-step default-beta drift and count the tiled steps in wide mode.
+(def- adam-defaults! ((a Api) (n i64)) -> f64 !ffi
+  (let* ((bytes (fx* 4 n)) (pb (guard bytes)) (gb (guard bytes)) (mb (guard bytes)) (vb (guard bytes))
+         (p (guard-data pb)) (g (guard-data gb)) (m (guard-data mb)) (v (guard-data vb))
+         (before (probe (api-tiles a))) (wide (and (fx>= n 96) (fx= (probe (api-wide a)) 1))))
+    (fill-constant! p 0 n 8.0) (fill-constant! g 0 n 0.25)
+    (ffi-memset m 0 bytes) (ffi-memset v 0 bytes)
+    (let ((e (adam-default-loop! a p g m v n 1 1.0 1.0 8.0 0.0 0.0 0.0)))
+      (must! (fx= (fx- (probe (api-tiles a)) before) (if wide 1000 0)) (cat "AdamW default beta tiled steps n=" (str n)))
+      (release! pb) (release! gb) (release! mb) (release! vb)
+      e)))
+
+;; Calls the Linux x86-64 libm fenv ABI for FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW.
+(def- fp-flags ((f int)) -> i64 !ffi
+  (call-c-fn (c-fn (i32) -> i32) f 13))
+
+;; Dyadic AdamW inputs make every active operation exact, so FE_ALL_EXCEPT must stay clear.
+(def- adam-exact-fp! ((a Api) (clear int) (test int) (p int) (g int) (m int) (v int) (n i64)) -> i64 !ffi
+  (fill-constant! p 0 n 0.5) (fill-constant! g 0 n 0.5)
+  (fill-constant! m 0 n 0.125) (fill-constant! v 0 n 0.25)
+  (must! (fx= (call-c-fn (c-fn (i32) -> i32) clear 61) 0) "feclearexcept(FE_ALL_EXCEPT)")
+  (must! (and (fx= (adam! a p g m v n (make-adamcfg 0.125 0.0 0.0 0.5 0.0 1.0 1.0)) 0)
+              (fx= (call-c-fn (c-fn (i32) -> i32) test 61) 0)) (cat "AdamW exact FP exceptions n=" (str n))))
+
+;; Finite active values must not pick up FP faults from lanes beyond the logical end.
+(def- tail-fp! ((a Api) (clear int) (test int) (n i64)) -> i64 !ffi
+  (let* ((bytes (fx* n 4)) (pb (guard bytes)) (gb (guard bytes)) (mb (guard bytes)) (vb (guard bytes)) (ob (guard 8))
+         (p (guard-data pb)) (g (guard-data gb)) (m (guard-data mb)) (v (guard-data vb)) (out (guard-data ob))
+         (label (cat " tail n=" (str n))))
+    (fill-constant! p 0 n 0.5) (fill-constant! g 0 n 0.25)
+    (fill-constant! m 0 n 0.125) (fill-constant! v 0 n 0.25)
+    (must! (fx= (fp-flags clear) 0) "feclearexcept")
+    (must! (and (fx= (adam! a p g m v n (make-adamcfg 0.125 0.9 0.999 1e-30 0.25 1.0 1.0)) 0)
+                (fx= (fp-flags test) 0)) (cat "AdamW FP exceptions" label))
+    (must! (and (fx= (sgd! a p g m n 0.125 0.5 0.25) 0) (fx= (fp-flags test) 0)) (cat "SGD FP exceptions" label))
+    (must! (and (fx= (norm! a g n out) 0) (fx= (fp-flags test) 0)) (cat "norm FP exceptions" label))
+    (must! (and (fx= (scale! a g n 0.5) 0) (fx= (fp-flags test) 0)) (cat "scale FP exceptions" label))
+    (must! (and (fx= (rows! a g out 1 n 0) 0) (fx= (fp-flags test) 0)) (cat "row sum FP exceptions" label))
+    (must! (and (fx= (rows! a g out 1 n 1) 0) (fx= (fp-flags test) 0)) (cat "row max FP exceptions" label))
+    (must! (and (fx= (rows! a g out 1 n 2) 0) (fx= (fp-flags test) 0)) (cat "row min FP exceptions" label))
+    (adam-exact-fp! a clear test p g m v n)
+    (release! pb) (release! gb) (release! mb) (release! vb) (release! ob)))
+
+;; Confirms a real active-lane fault is visible through the same FFI boundary, then tests tails.
+(def- masked-tail-fp! ((a Api)) -> i64 !ffi
+  (let* ((lib (c-dlopen "libm.so.6" 2)) (_ (must! (not (= lib 0)) "dlopen libm"))
+         (clear (entry lib "feclearexcept")) (test (entry lib "fetestexcept")) (buf (guard 4)) (x (guard-data buf)))
+    (putf! x 0 2e38)
+    (must! (fx= (fp-flags clear) 0) "feclearexcept control")
+    (must! (and (fx= (scale! a x 1 2.0) 0) (fx= (fp-flags test) 8)) "fetestexcept must see active FE_OVERFLOW")
+    (release! buf)
+    (tail-fp! a clear test 1) (tail-fp! a clear test 15) (tail-fp! a clear test 17)
+    (tail-fp! a clear test 97) (tail-fp! a clear test 111)
+    (must! (fx= (c-dlclose lib) 0) "dlclose libm")))
+
+;; Invalid values for one AdamW argument, keeping all others valid.
+(def- bad-adam ((arg i64) (x f64)) -> AdamCfg
+  (make-adamcfg (if (fx= arg 0) x 0.125) (if (fx= arg 1) x 0.75) (if (fx= arg 2) x 0.875)
+                (if (fx= arg 3) x 0.0625) (if (fx= arg 4) x 0.25) (if (fx= arg 5) x 0.4375)
+                (if (fx= arg 6) x 0.234375)))
+
+;; Checks rejection of the supplied hyperparameters both with data and on an empty call.
+(def- reject-floats! ((a Api) (p int) (g int) (m int) (v int) (i i64)) -> i64 !ffi
+  (if (fx>= i 7) 0
+    (let ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+      (must! (and (fx= (adam! a p g m v 0 (bad-adam i nan)) -1) (fx= (adam! a p g m v 1 (bad-adam i inf)) -1)
+                  (fx= (adam! a p g m v 0 (bad-adam i -0.25)) -1)) (cat "bad AdamW arg " (str i)))
+      (if (or (fx= i 1) (fx= i 2)) (must! (fx= (adam! a p g m v 0 (bad-adam i 1.0)) -1) "beta upper bound") 0)
+      (if (or (fx= i 3) (fx>= i 5)) (must! (fx= (adam! a p g m v 0 (bad-adam i 0.0)) -1) "eps/bias zero") 0)
+      (if (fx>= i 5) (must! (fx= (adam! a p g m v 0 (bad-adam i 1.5)) -1) "bias upper bound") 0)
+      (reject-floats! a p g m v (fx+ i 1)))))
+
+;; Exercises the six AdamW pointer pairings (forward and backward overlaps), plus adjacency.
+(def- aliases! ((a Api) (p int) (g int) (m int) (v int)) -> i64 !ffi
+  (let ((u (ffi-ptr-add p 4)) (c (config nil)))
+    (must! (fx= (overlap! a p (ffi-ptr-add p 8) m v 2) 0) "adjacent byte ranges")
+    (must! (fx= (overlap! a p p p p 0) 0) "empty overlap")
+    (must! (and (fx= (adam! a p u m v 2 c) -1) (fx= (adam! a u g p v 2 c) -1)
+                (fx= (adam! a p g m u 2 c) -1) (fx= (adam! a m u p v 2 c) -1)
+                (fx= (adam! a v p m u 2 c) -1) (fx= (adam! a v g u p 2 c) -1)) "AdamW partial aliases")
+    (must! (and (fx= (sgd! a p u m 2 0.125 0.5 0.25) -1) (fx= (sgd! a u g p 2 0.125 0.5 0.25) -1)
+                (fx= (sgd! a m u p 2 0.125 0.5 0.25) -1)) "SGD partial aliases")
+    (must! (fx= (norm! a u 1 p) -1) "norm output overlaps input only in its upper four bytes")
+    (must! (and (fx= (norm! a p 2 u) -1) (fx= (rows! a p u 1 2 0) -1)
+                (fx= (rows! a u p 2 1 0) -1)) "reduction partial aliases")
+    (must! (fx= (call-c-fn (c-fn () -> i64) (api-addresses a)) 0) "unsigned address boundaries")))
+
+;; Checks all integer and pointer validation before dimension-based exits, without touching outputs.
+(def- reject! ((a Api)) -> i64 !ffi
+  (let* ((pb (guard 16)) (gb (guard 16)) (mb (guard 16)) (vb (guard 16)) (p (guard-data pb))
+         (g (guard-data gb)) (m (guard-data mb)) (v (guard-data vb)) (c (config nil))
+         (huge 1073741825) (inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0)))
+    (putf! p 0 3.0) (putf! g 0 4.0) (putf! m 0 5.0) (putf! v 0 6.0)
+    (aliases! a p g m v)
+    (reject-floats! a p g m v 0)
+    (must! (and (fx= (adam! a 0 g m v 0 c) -1) (fx= (adam! a p 0 m v 0 c) -1)
+                (fx= (adam! a p g 0 v 0 c) -1) (fx= (adam! a p g m 0 0 c) -1)
+                (fx= (adam! a p g m v -1 c) -1) (fx= (adam! a p g m v huge c) -1)
+                (fx= (adam! a p g m v 0 (make-adamcfg 3.0e38 0.75 0.875 0.0625 0.0 0.125 1.0)) -1)
+                (fx= (adam! a p g m v 0 (make-adamcfg 3.0e38 0.75 0.875 0.0625 2.0 1.0 1.0)) -1)) "AdamW bad addresses/count/coefficient overflow")
+    (must! (and (fx= (sgd! a 0 g m 0 0.125 0.5 0.25) -1) (fx= (sgd! a p 0 m 0 0.125 0.5 0.25) -1)
+                (fx= (sgd! a p g 0 0 0.125 0.5 0.25) -1) (fx= (sgd! a p g m -1 0.125 0.5 0.25) -1)
+                (fx= (sgd! a p g m huge 0.125 0.5 0.25) -1)
+                (fx= (sgd! a p g m 0 -0.125 0.5 0.25) -1) (fx= (sgd! a p g m 0 inf 0.5 0.25) -1)
+                (fx= (sgd! a p g m 0 0.125 1.125 0.25) -1) (fx= (sgd! a p g m 0 0.125 nan 0.25) -1)
+                (fx= (sgd! a p g m 0 0.125 -0.5 0.25) -1)
+                (fx= (sgd! a p g m 0 0.125 0.5 -0.25) -1) (fx= (sgd! a p g m 0 0.125 0.5 inf) -1)) "SGD bad arguments")
+    (must! (and (fx= (norm! a 0 0 v) -1) (fx= (norm! a p 0 0) -1) (fx= (norm! a p -1 v) -1)
+                (fx= (norm! a p huge v) -1) (fx= (scale! a 0 0 0.5) -1) (fx= (scale! a p -1 0.5) -1)
+                (fx= (scale! a p huge 0.5) -1) (fx= (scale! a p 0 -0.5) -1)
+                (fx= (scale! a p 0 inf) -1) (fx= (scale! a p 0 nan) -1)) "norm/scale bad arguments")
+    (must! (and (fx= (rows! a 0 v 0 0 0) -1) (fx= (rows! a p 0 0 0 0) -1)
+                (fx= (rows! a p v -1 0 0) -1) (fx= (rows! a p v 0 -1 0) -1) (fx= (rows! a p v 0 huge 0) -1)
+                (fx= (rows! a p v huge 0 0) -1) (fx= (rows! a p v 32769 32768 0) -1)
+                (fx= (rows! a p v 0 0 -1) -1) (fx= (rows! a p v 0 0 3) -1)) "rows bad arguments")
+    (must! (and (f64= (getf p 0) 3.0) (f64= (getf g 0) 4.0) (f64= (getf m 0) 5.0) (f64= (getf v 0) 6.0))
+           "invalid call wrote a buffer")
+    (release! pb) (release! gb) (release! mb) (release! vb)))
+
+;; Runs the parity tests against the DSO selected for this process.
+(def- check! ((so str)) -> i64 (!exec !io !ffi)
+  (let* ((lib (c-dlopen so 2))
+         (_ (must! (not (= lib 0)) "dlopen"))
+         (a (make-api (entry lib "v512_adamw_step_f32") (entry lib "v512_sgd_momentum_f32")
+                      (entry lib "v512_l2_norm_sq_f32") (entry lib "v512_scale_inplace_f32") (entry lib "v512_reduce_rows_f32")
+                      (entry lib "v512_optim_check_overlap") (entry lib "test_v512_cpu")
+                      (entry lib "test_v512_adam_tiles") (entry lib "test_v512_adam_tails")
+                      (entry lib "test_v512_row_grids") (entry lib "test_v512_row_fallbacks") (entry lib "test_v512_addresses")))
+         (wide (probe (api-wide a)))
+         (forced (equal (sh/getenv "ALIEN_NO_AVX512") "1"))
+         (memcheck (equal (sh/getenv "ALIEN_V512_OPTIM_MEMCHECK") "1")))
+    (cond
+      (forced (must! (fx= wide 0) "ALIEN_NO_AVX512=1 ignored"))
+      ((fx= wide 0)
+       (print "[SKIP] AVX-512 execution: CPU/OS support not available"))
+      (t nil))
+    (reject! a)
+    (let ((e (sweep! a (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 31 32 33 95 96 97 127 128 129
+                          208 224 255 256 257 1025) 0.0))
+          (beta-error-17 (adam-defaults! a 17)) (beta-error-96 (adam-defaults! a 96)))
+      (row-case! a 0 1025 1 3)
+      (must! (and (f64< (clip-case! a 1025 1.0e-30) 0.000001) (f64< (clip-case! a 1025 1.0e30) 0.000001)
+                  (f64< (clip-case! a 131073 1.0) 0.000001)) "f64 norm extremes/long reduction")
+      (norm-long! a) (row-scales! a) (row-cancellation! a) (row-grid-edges! a) (row-certificates! a)
+      (row-midpoint! a 1.0 (f64->f32-bits 65536.0078125) "row sum 32768-column positive midpoint")
+      (row-midpoint! a -1.0 (f64->f32-bits -65536.0078125) "row sum 32768-column negative midpoint")
+      (row-faults! a)
+      (reduction-special! a)
+      (optim-special! a) (adam-split! a) (adam-decay! a) (sgd-fma! a)
+      (if memcheck (print "[SKIP] native FP flags: Valgrind does not model fenv") (masked-tail-fp! a))
+      (let ((tiles (probe (api-tiles a))))
+        (must! (if (fx= wide 1) (fx> tiles 0) (fx= tiles 0)) "live AdamW dispatch disagrees with CPU probe")
+        (must! (fx= (c-dlclose lib) 0) "dlclose")
+        (print (cat "[PASS] v512 optimizer parity, " (if (fx> tiles 0) "AVX-512" "scalar") ", worst error " (str e)
+                    "; AdamW 1,000-step relative error n=17 " (str beta-error-17) ", n=96 " (str beta-error-96)
+                    "; 1-call vs 7-shard p/m/v bits match"
+                    (if memcheck "" "; finite tail FP flags clear"))))
+      0)))
+
+;; Adds test-only leaves in the compiled fixture, not in the installed kernel object's ABI.
+(def- probes () -> str
+  (cat "\n(static-i64 test-adam-tiles 0)\n(static-i64 test-adam-tails 0)\n"
+       "(static-i64 test-row-grids 0)\n(static-i64 test-row-fallbacks 0)\n"
+       "(def test_v512_adam_tiles () -> i64 (return (static-get test-adam-tiles)))\n"
+       "(def test_v512_adam_tails () -> i64 (return (static-get test-adam-tails)))\n"
+       "(def test_v512_row_grids () -> i64 (return (static-get test-row-grids)))\n"
+       "(def test_v512_row_fallbacks () -> i64 (return (static-get test-row-fallbacks)))\n"
+       "(def test_v512_cpu () -> i64 (return (if (cpu-has-avx512) 1 0)))\n"
+       "(def- test-ptr ((a i64)) -> (values (ptr f32) i64) (return (values a 0)))\n"
+       "(def test_v512_addresses () -> i64\n"
+       "  (let-mv ((a (ptr f32)) (x i64)) (call-leaf test-ptr 0x7ffffffffffffffc)\n"
+       "    (let-mv ((b (ptr f32)) (y i64)) (call-leaf test-ptr 0x8000000000000000)\n"
+       "      (let-mv ((c (ptr f32)) (z i64)) (call-leaf test-ptr 0xfffffffffffffffc)\n"
+       "        (let-mv ((d (ptr f32)) (w i64)) (call-leaf test-ptr 0x1000000000)\n"
+       "          (if (!= (call-leaf v512_optim_check_overlap a b c d 0) 0) (return 1))\n"
+       "          (if (!= (call-leaf v512_optim_check_overlap a b c d 1) -1) (return 2))\n"
+       "          (let-mv ((e (ptr f32)) (q i64)) (call-leaf test-ptr 0x1000000008)\n"
+       "            (if (!= (call-leaf v512_optim_check_overlap a b d e 1) 0) (return 3))\n"
+       "            (if (!= (call-leaf v512_optim_check_overlap a b d e 2) -1) (return 4))\n"
+       "            (return 0)))))))\n"))
+
+;; Trace actual leaf entries and fast returns in the test DSO, not duplicate dispatch logic.
+(def- trace-point ((src str) (marker str) (before str) (after str) (counter str)) -> str
+  (must! (and (fx>= (s/index-of src marker) 0) (fx= (s/index-of src marker) (s/last-index-of src marker)))
+         (cat "missing or ambiguous trace point: " counter))
+  (s/replace-all src marker (cat before "(static-set! " counter " (+ (static-get " counter ") 1))" after)))
+
+;; Trace actual AdamW paths and both exits from the wide row sum.
+(def- trace-dispatch ((src str)) -> str
+  (let* ((tile "  (local-buf roots 1024)\n") (tail "  (local-buf roots 64)\n")
+         (fallback "    (return (call-leaf v512-row-sum x start end))")
+         (a (trace-point src tile (cat tile "  ") "\n" "test-adam-tiles"))
+         (b (trace-point a tail (cat tail "  ") "\n" "test-adam-tails"))
+         (c (trace-point b "(return lo)" "(progn " " (return lo))" "test-row-grids")))
+    (trace-point c fallback "    " (cat "\n" fallback) "test-row-fallbacks")))
+
+;; Executes one build/test subcommand and prints diagnostics for any failure.
+(def- run! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (must! (fx= (at r 0) 0) (cat (str argv) ": " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; Compiles and links a fresh test object; build failures must never count as mutant kills.
+(def- build-dso! ((alien str) (cc (list str)) (stem str) (src str) (opt str)) -> str !exec
+  (let ((obj (cat stem ".o")) (so (cat stem ".so")))
+    (run! (list alien "--file" src "--target" "x86-64-linux" "--allow-fp-simd" "--allow-static-mut" "--verify-ir" opt "--out-obj" obj))
+    (run! (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))
+    (cat "ALIEN_V512_OPTIM_SO=" so)))
+
+;; Runs the same verified object with both feature settings in fresh native processes.
+(def- parity-opt! ((alien str) (cc (list str)) (stem str) (src str) (opt str) (self str)) -> i64 (!exec !io)
+  (let ((env-so (build-dso! alien cc stem src opt)))
+    (print (cat "v512 optimizer profile " opt))
+    (print (s/rstrip-nl (run! (list "env" "-u" "ALIEN_NO_AVX512" env-so self))))
+    (print (s/rstrip-nl (run! (list "env" "ALIEN_NO_AVX512=1" env-so self))))
+    0))
+
+(struct Fault (id str) (old str) (replacement str) (witness str))
+
+;; Each fault changes exactly one expression in the real kernel fixture.
+(def- row-faults () -> (list Fault)
+  (let ((positive "32768-column positive midpoint") (negative "32768-column negative midpoint"))
+    (list
+      (make-fault "constant-not-times-n" "(i64->f64 (- end start))" "1.0" positive)
+      (make-fault "error-10x-too-small" "2.220446049250313e-16" "2.220446049250313e-17" positive)
+      (make-fault "error-1000x-too-small" "2.220446049250313e-16" "2.220446049250313e-19" positive)
+      (make-fault "lower-ignores-error" "(f64- sum err)" "sum" negative)
+      (make-fault "upper-ignores-error" "(f64+ sum err)" "sum" positive)
+      (make-fault "fine-grid-off" "(v512-sub-f32 (v512-add-f32 r fine) fine)" "(v512-setzero-f32)" "fine grid off")
+      (make-fault "span-omits-block-max" "(f64* 256.0 (f32->f64 max-input))" "0.0" "span omits 256 * max")
+      (make-fault "shortcut-below-min-binade" "2.98023223876953125e-8" "1.490116119384765625e-8" "shortcut below minimum binade")
+      (make-fault "shortcut-above-span-cap" "536870912.0" "2147483648.0" "shortcut above span cap")
+      (make-fault "grid-384" "(v512-set1-f32 768.0)" "(v512-set1-f32 384.0)" "grid bias 384")
+      (make-fault "grid-1536" "(v512-set1-f32 768.0)" "(v512-set1-f32 1536.0)" "grid bias 1536")
+      (make-fault "block-512" "(if (< (- end i) 256) end (+ i 256))" "(if (< (- end i) 512) end (+ i 512))" "512-element blocks"))))
+
+;; Requires the named f32 bit failure after a successful strict build and link.
+(def- kill-fault! ((alien str) (cc (list str)) (dir str) (clean str) (opt str) (self str) (fault Fault)) -> i64 (!exec !io !fs)
+  (let* ((id (fault-id fault)) (old (fault-old fault)) (i (s/index-of clean old))
+         (stem (cat dir "/" id opt)) (src (cat stem ".als")))
+    (must! (and (fx>= i 0) (fx= i (s/last-index-of clean old))) (cat "missing or ambiguous fault: " id))
+    (write-file src (s/replace-all clean old (fault-replacement fault)))
+    (let* ((env-so (build-dso! alien cc stem src opt))
+           (r (sh/exec-cmd (list "env" "-u" "ALIEN_NO_AVX512" env-so self) ""))
+           (want (cat "LispError: test_simd_v512_optim: row sum " (fault-witness fault) " f32 bits\n")))
+      (must! (and (fx= (at r 0) 1) (s/starts-with (at r 2) want))
+             (cat opt " " id " expected " (s/rstrip-nl want) ", exit=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+      (print (cat "[KILLED] " opt " " id " (build OK, exit 1): " (s/rstrip-nl want)))
+      0)))
+
+;; Replays each fault against both verified optimization profiles.
+(def- kill-faults! ((alien str) (cc (list str)) (dir str) (clean str) (self str) (opt str) (faults (list Fault))) -> i64 (!exec !io !fs)
+  (if (null faults) 0
+    (progn
+      (kill-fault! alien cc dir clean opt self (car faults))
+      (kill-faults! alien cc dir clean self opt (cdr faults)))))
+
+;; Builds both optimizer profiles and optionally replays every fault on native AVX-512.
+(def- build! ((alien str) (cc (list str)) (dir str)) -> i64 (!exec !io !ffi !fs !fs-ro)
+  (let* ((stem (cat dir "/optim")) (src (cat stem ".als")) (self (cat "/proc/" (str (c-getpid)) "/exe"))
+         (clean (cat (trace-dispatch (read-file "ext/ml/rt_aln/cpu/simd_v512_optim.als")) (probes))))
+    (write-file src clean)
+    (parity-opt! alien cc (cat stem "-O1") src "-O1" self)
+    (parity-opt! alien cc (cat stem "-O2") src "-O2" self)
+    (if (equal (sh/getenv "ALIEN_V512_OPTIM_MUTATIONS") "1")
+      (let ((faults (row-faults)))
+        (kill-faults! alien cc dir clean self "-O1" faults)
+        (kill-faults! alien cc dir clean self "-O2" faults)
+        (print (cat "[PASS] v512 row-sum mutations: " (str (len faults)) "/" (str (len faults)) " at both -O1 and -O2")))
+      nil)
+    0))
+
+;; Main runs directly against a supplied DSO, or builds it and checks both dispatch modes.
+(def main () -> i64 (!io !exec !ffi !fs !fs-ro !try)
+  (let ((so (sh/getenv "ALIEN_V512_OPTIM_SO")))
+    (if so (check! so)
+      (let ((alien (sh/getenv-or "ALIEN" "build/alien")) (cc (ch/cc-command)))
+        (cond
+          ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] v512 optimizer: x86-64 Linux required") 0)
+          ((not (sh/exec-p alien)) (print "[SKIP-SUITE] v512 optimizer: Alien compiler not found") 0)
+          ((null cc) (print "[SKIP-SUITE] v512 optimizer: C linker not found") 0)
+          (t (sh/with-temp-dir "v512-optim" (lambda ((dir str)) -> i64 (build! alien cc dir)))))))))
