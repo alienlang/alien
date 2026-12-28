@@ -1,0 +1,134 @@
+;;; Parity fixture for data.parquet_bytes (PLAIN, FIXED, BSS, DELTA_LENGTH, DELTA_BYTE_ARRAY, dict/gather, detach/reattach).
+(import data.parquet_bytes :as pb)
+(import pq_check :as c)
+
+(def- seg-text ((name str) (g pb/Seg) (n i64) (want str)) -> str
+  (c/check name
+    (c/seg-summary n
+      (lambda ((i i64)) -> i64 (pb/seg-start g i))
+      (lambda ((i i64)) -> i64 (pb/seg-length g i))
+      (lambda ((i i64)) -> str (pb/seg-value g i)))
+    want))
+
+(def- check-plain-and-fixed () -> str
+  (let* ((pd (c/raw (cat "05000000616c7068610200000062720000000008000000636861726c696539"
+                         "0600000064656c746121010000006507000000666f7874726f7406000000676f6c663432"
+                         "05000000686f74656c020000006967")))
+         (ps (c/raw "050000006e6f7274680a000000736f7574682d776573740400000065617374"))
+         (defs-p (c/mk-i64-vec (list 9 2 1 2 2 0)))
+         (empty-d (i64-vec-make 0 0))
+         (g-dense (c/accepted "plain-dense" (pb/plain-seg pd 0 (len pd) 10 10 empty-d 1 t)))
+         (g-spaced (c/accepted "plain-spaced" (pb/plain-seg ps 0 (len ps) 1 5 defs-p 2 nil)))
+         (flba-s "abc123def456")
+         (g-fixed (pb/fixed-seg flba-s 0 4 1 5 (c/mk-i64-vec (list 9 2 0 2 1 2)) 2 nil)))
+    (cat
+      (c/check "plain-dense-prefixed" (str (pb/seg-prefixed g-dense)) "t")
+      (c/check "plain-spaced-base" (str (pb/seg-base g-spaced)) "1")
+      (c/check "fixed-spaced-base" (str (pb/seg-base g-fixed)) "1")
+      (seg-text "plain-dense" g-dense 10
+        "4:5:alpha|13:2:br|19:0:|23:8:charlie9|35:6:delta!|45:1:e|50:7:foxtrot|61:6:golf42|71:5:hotel|80:2:ig")
+      (seg-text "plain-spaced" g-spaced 5
+        "4:5:north|9:0:|13:10:south-west|27:4:east|31:0:")
+      (seg-text "fixed-spaced" g-fixed 5
+        "0:4:abc1|4:0:|4:4:23de|8:0:|8:4:f456")
+      (c/check "seg-oob-start" (str (pb/seg-start g-dense 10)) "0")
+      (c/check "seg-oob-len" (str (pb/seg-length g-dense -1)) "0")
+      (c/check "seg-oob-val" (cat "[" (pb/seg-value g-dense 99) "]") "[]"))))
+
+(def- check-bss-and-delta () -> str
+  (let* ((bss (c/raw "31417076302148324271773940653343727838236c3444737937246c3545747a36256f"))
+         (bss-off1 (cat (c/raw "ff") bss))
+         (dl (c/raw "80010405080d050000004940000000000000000000000000000000000000706561727175696e63657273747261776265727279666967"))
+         (dba (c/raw (cat "8001040500070400000048700000000000000000000000000000800104050a0b04000000084b"
+                          "00000000000000000000000000006170706c6569636174696f6e7962616e616e6164616e61")))
+         (dbaf (c/raw "80010404000303000000860000000000000000000000800104040a0703000000300100000000000000000000636174303139723132623939"))
+         (empty-d (i64-vec-make 0 0))
+         (g-bss (c/accepted "bss" (pb/bss-seg bss-off1 1 5 7 3 7 empty-d 1 t 35)))
+         (g-dl (c/accepted "dl" (pb/delta-length-seg dl 0 (len dl) 5 1 7 (c/mk-i64-vec (list 9 2 2 1 2 2 0 2)) 2 nil)))
+         (g-dba (c/accepted "dba" (pb/delta-bytes-seg dba 0 (len dba) 5 0 4 5 empty-d 1 t 34)))
+         (g-dbaf (c/accepted "dbaf" (pb/delta-bytes-seg dbaf 0 (len dbaf) 4 5 0 4 empty-d 1 t 20))))
+    (cat
+      (c/check "bss-base" (str (pb/seg-base g-bss)) "3")
+      (seg-text "bss-p1-7x5" g-bss 7
+        "0:5:12345|5:5:ABCDE|10:5:pqrst|15:5:vwxyz|20:5:09876|25:5:!@#$%|30:5:Hello")
+      (c/check "dl-spaced-base" (str (pb/seg-base g-dl)) "1")
+      (seg-text "dl-spaced" g-dl 7
+        "30:4:pear|34:6:quince|40:0:|40:1:r|41:10:strawberry|51:0:|51:3:fig")
+      (c/check "dba-base" (str (pb/seg-base g-dba)) "4")
+      (seg-text "dba-var" g-dba 5
+        "0:5:apple|5:11:application|16:5:apply|21:6:banana|27:7:bandana")
+      (seg-text "dba-fixed5" g-dbaf 4
+        "0:5:cat01|5:5:cat09|10:5:car12|15:5:cab99"))))
+
+(def- check-dict-and-detach () -> str
+  (let* ((dbytes (c/raw "0300000072656405000000677265656e08000000626c75652d736b79"))
+         (dict (c/accepted "dict" (pb/dict-seg dbytes 0 (len dbytes) 3 0)))
+         (defs (c/mk-i64-vec (list 9 2 1 2 2 0 2)))
+         (idx (c/mk-i64-vec (list 2 0 1 2)))
+         (g-gat (c/accepted "gather" (pb/gather-seg dict idx 1 6 defs 2 nil 24)))
+         (g-other (pb/fixed-seg "zzzz" 0 2 0 2 (i64-vec-make 0 0) 0 t))
+         (pair-d (pb/detach-segs (vec dict g-other) dbytes))
+         (detached (car pair-d))
+         (mask (cdr pair-d))
+         (reatt (pb/reattach-segs detached mask dbytes)))
+    (cat
+      (c/check "gather-base" (str (pb/seg-base g-gat)) "1")
+      (seg-text "gather" g-gat 6
+        "0:8:blue-sky|8:0:|8:3:red|11:5:green|16:0:|16:8:blue-sky")
+      (c/check "detach-mask" (cat (str (at mask 0)) "," (str (at mask 1))) "t,nil")
+      (c/check "detached-len0" (str (len (pb/seg-data (at detached 0)))) "0")
+      (c/check "reatt-val2" (pb/seg-value (at reatt 0) 2) "blue-sky")
+      (c/check "reatt-other1" (pb/seg-value (at reatt 1) 1) "zz"))))
+
+(def- check-refusals () -> str
+  (let* ((pd-trunc (c/raw "06000000616263"))
+         (pd-short1 (c/raw "0500000061626364"))
+         (p8-bad (c/raw "01000000610100000061010000006101000000610100000061010000006101000000610500000062626262"))
+         (p3-bad (c/raw "010000006101000000617f0000006101000000610100000061010000006101000000610100000061"))
+         (bss (c/raw "31417076302148324271773940653343727838236c3444737937246c3545747a36256f"))
+         (dl (c/raw "80010405080d050000004940000000000000000000000000000000000000706561727175696e63657273747261776265727279666967"))
+         (dba (c/raw (cat "8001040500070400000048700000000000000000000000000000800104050a0b04000000084b"
+                          "00000000000000000000000000006170706c6569636174696f6e7962616e616e6164616e61")))
+         (dba-bad-pre (c/raw "800104020401000000008001040204000000000061626364"))
+         (dba-pre-p1 (c/raw "80010402000c00000000800104020a09000000006170706c65"))
+         (dbaf (c/raw "80010404000303000000860000000000000000000000800104040a0703000000300100000000000000000000636174303139723132623939"))
+         (dbytes (c/raw "0300000072656405000000677265656e08000000626c75652d736b79"))
+         (dict (c/accepted "dict-r" (pb/dict-seg dbytes 0 (len dbytes) 3 0)))
+         (empty-d (i64-vec-make 0 0)))
+    (cat
+      (c/refused "plain-trunc" (pb/plain-seg pd-trunc 0 (len pd-trunc) 0 1 empty-d 1 t)
+        "parquet: truncated PLAIN byte array")
+      (c/refused "plain-short-1" (pb/plain-seg pd-short1 0 (len pd-short1) 0 1 empty-d 1 t)
+        "parquet: truncated PLAIN byte array")
+      (c/refused "plain-8th-bad" (pb/plain-seg p8-bad 0 (len p8-bad) 0 8 empty-d 1 t)
+        "parquet: truncated PLAIN byte array")
+      (c/refused "plain-3rd-bad" (pb/plain-seg p3-bad 0 (len p3-bad) 0 8 empty-d 1 t)
+        "parquet: truncated PLAIN byte array")
+      (c/refused "plain-short-1-spaced"
+        (pb/plain-seg pd-short1 0 (len pd-short1) 0 2 (c/mk-i64-vec (list 1 0)) 1 nil)
+        "parquet: truncated PLAIN byte array")
+      (c/refused "plain-trunc-spaced" (pb/plain-seg pd-trunc 0 (len pd-trunc) 0 2 (c/mk-i64-vec (list 1 0)) 1 nil)
+        "parquet: truncated PLAIN byte array")
+      (c/refused "bss-room-34" (pb/bss-seg bss 0 5 7 0 7 empty-d 1 t 34)
+        "parquet: read budget exceeded: bytes")
+      (c/refused "bss-short-buf" (pb/bss-seg (sub bss 0 34) 0 5 7 0 7 empty-d 1 t 35)
+        "parquet: read budget exceeded: bytes")
+      (c/refused "dl-short-1" (pb/delta-length-seg dl 0 (fx- (len dl) 1) 5 0 7 (c/mk-i64-vec (list 1 1 0 1 1 0 1)) 1 nil)
+        "parquet: invalid delta byte-array lengths")
+      (c/refused "dba-suf-short-1" (pb/delta-bytes-seg dba 0 (fx- (len dba) 1) 5 0 0 5 empty-d 1 t 34)
+        "parquet: invalid DELTA_BYTE_ARRAY prefixes or lengths")
+      (c/refused "dba-bad-pre" (pb/delta-bytes-seg dba-bad-pre 0 (len dba-bad-pre) 2 0 0 2 empty-d 1 t 20)
+        "parquet: invalid DELTA_BYTE_ARRAY prefixes or lengths")
+      (c/refused "dba-pre-plus1" (pb/delta-bytes-seg dba-pre-p1 0 (len dba-pre-p1) 2 0 0 2 empty-d 1 t 20)
+        "parquet: invalid DELTA_BYTE_ARRAY prefixes or lengths")
+      (c/refused "dba-wrong-wd" (pb/delta-bytes-seg dbaf 0 (len dbaf) 4 6 0 4 empty-d 1 t 20)
+        "parquet: delta fixed-length value has wrong width")
+      (c/refused "dba-room-19" (pb/delta-bytes-seg dbaf 0 (len dbaf) 4 5 0 4 empty-d 1 t 19)
+        "parquet: read budget exceeded: bytes")
+      (c/refused "gather-room-7" (pb/gather-seg dict (c/mk-i64-vec (list 2)) 0 1 empty-d 0 t 7)
+        "parquet: read budget exceeded: bytes")
+      (c/refused "dict-trunc-fixed" (pb/dict-seg "abcd" 0 4 3 2)
+        "parquet: truncated dictionary page"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (c/finish (cat (check-plain-and-fixed) (check-bss-and-delta) (check-dict-and-detach) (check-refusals))))

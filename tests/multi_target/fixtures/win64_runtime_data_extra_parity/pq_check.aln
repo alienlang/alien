@@ -1,0 +1,61 @@
+;;; Shared exact assertion and formatting helpers for Parquet wire/encoding/metadata parity fixtures.
+(module pq_check
+  (import result :as r)
+  (import str :as s)
+  (export check accepted refused raw zeros-bytes mk-i64-vec fmt-i64-vec seg-summary finish)
+
+  ;; Print the observed value, or abort at the named check on mismatch.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name " = " got "\n")
+      (error (cat "wrong " name ": got " got ", expected " want))))
+
+  ;; Require Ok before inspecting fields of the returned value.
+  (def (accepted a) ((name str) (value (r/Result a str))) -> a
+    (match value
+      ((r/Ok v) v)
+      ((r/Err e) (error (cat "wrong " name ": err:" e ", expected Ok")))))
+
+  ;; Require the exact refusal text, not merely any Err.
+  (def (refused a) ((name str) (value (r/Result a str)) (want-err str)) -> str
+    (match value
+      ((r/Err e) (check name (cat "err:" e) (cat "err:" want-err)))
+      ((r/Ok _) (error (cat "wrong " name ": accepted, expected err:" want-err)))))
+
+  ;; Decode fixture hex literals using stdlib str/hex-to-bytes.
+  (def raw ((hex str)) -> str
+    (or (s/hex-to-bytes hex) (error (cat "invalid fixture hex: " hex))))
+
+  ;; Build n zero bytes as a binary string.
+  (def- zeros-loop ((n i64) (buf !strbuf)) -> !strbuf
+    (if (fx<= n 0) buf (zeros-loop (fx- n 1) (strbuf-push-byte! buf 0))))
+
+  (def zeros-bytes ((n i64)) -> str (strbuf-to-str (zeros-loop n (strbuf-new n))))
+
+  (def- fill-i64-vec ((i i64) (ys (list i64)) (v !i64-vec)) -> i64-vec
+    (if (null ys) v (fill-i64-vec (fx+ i 1) (cdr ys) (i64-vec-set v i (car ys)))))
+
+  ;; Materialize a list of i64s into a packed i64-vec.
+  (def mk-i64-vec ((xs (list i64))) -> i64-vec
+    (fill-i64-vec 0 xs (i64-vec-make (len xs) 0)))
+
+  ;; Format all elements of an i64-vec slice [start, stop) as comma-separated decimals.
+  (def- fmt-slice-loop ((v i64-vec) (i i64) (stop i64) (acc str)) -> str
+    (if (fx>= i stop) acc
+      (fmt-slice-loop v (fx+ i 1) stop
+        (if (equal acc "") (str (i64-vec-ref v i)) (cat acc "," (str (i64-vec-ref v i)))))))
+
+  (def fmt-i64-vec ((v i64-vec)) -> str
+    (cat "[" (fmt-slice-loop v 0 (i64-vec-len v) "") "]"))
+
+  ;; Format every entry's start, length, and quoted value from a decoded parquet_bytes segment.
+  (def- seg-loop ((n i64) (i i64) (starts (fn (i64) i64)) (lens (fn (i64) i64)) (vals (fn (i64) str)) (acc str)) -> str
+    (if (fx>= i n) acc
+      (let ((entry (cat (str (funcall starts i)) ":" (str (funcall lens i)) ":" (funcall vals i))))
+        (seg-loop n (fx+ i 1) starts lens vals (if (equal acc "") entry (cat acc "|" entry))))))
+
+  (def seg-summary ((n i64) (starts (fn (i64) i64)) (lens (fn (i64) i64)) (vals (fn (i64) str))) -> str
+    (seg-loop n 0 starts lens vals ""))
+
+  ;; Print complete transcript only after every check passed.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (write-stdout text) (write-stdout "complete\n") 0))
