@@ -1,0 +1,1431 @@
+;;; ext/ml/rt_aln/dist/dist_io_wire_fmt.aln -- Pure half of the I/O wire: tokens, path policy, MLB1 frames,
+;;; safetensors headers, W4T and GGML panel layouts, and columnar projections.
+;;;
+;;; Nothing here has an effect. dist_io_wire.aln owns the session and calls into this module for every decision
+;;; that depends only on bytes, so the byte layouts can be tested without a runtime. Loops over payloads append to
+;;; one string builder, which keeps every codec linear in its input.
+;;;
+;;; Byte layouts and error codes follow the C runtime this module replaces: rt_path_guard.h, rt_bulk_io.h,
+;;; rt_safetensors.h, rt_cuda_quant_w4_turbo.h, rt_qdecode.h and rt_parquet_ops.h.
+
+(module dist_io_wire_fmt
+  (import str :as s)
+  (import json :as j)
+  (import result :as r)
+  (import ml.num :as num)
+  (import ml.featprep :as fp)
+  (import data.parquet :as pq)
+  (import data.parquet_meta :as pqm)
+  (import data.parquet_pages :as pp)
+  (import data.columnar_wire :as cw)
+  (import data.arrow_ipc :as ar)
+  (import data.arrow_ipc_meta :as arm)
+  (import data.arrow_ipc_read :as ard)
+  (export RtErr make-rterr rterr-code rterr-msg rterr-p okv errv bad ok-p
+          arg-i64 arg-u64 arg-f64 arg-str arg-dtype arg-shape arg-tensor args-u64
+          dtype-width float-dtype-p ints-str strs-of pct-encode drop take
+          PathRef pathref-full pathref-root pathref-dirs pathref-leaf path-plan path-deny-dir path-reserved-leaf-p
+          msg-walk msg-deny msg-replace
+          finite-p f64->f16 f64->bf16 convert-floats int-f32-bits f32-payload f32-values i32-at i32-payload
+          BulkDesc bulkdesc-dtype bulkdesc-numel bulkdesc-handle bulkdesc-off bulkdesc-nbytes
+          BulkEntry make-bulkentry bulkentry-dtype bulkentry-numel bulkentry-handle bulkentry-data
+          bulk-cap bulk-count mlb1-table mlb1-scan mlb1-parse mlb1-frame septet-decode ring-tail
+          StEntry make-stentry stentry-name stentry-dtype stentry-shape stentry-numel stentry-begin stentry-end stentry-off
+          stentry-shard stentry-with-shard StFile stfile-entries stfile-data-bytes stfile-header-bytes
+          st-dtype-size st-runtime-dtype st-raw-dtype st-parse st-index-parse st-slice shape-spec max-count shape-numel
+          st-name-ok-p st-escaped-len st-header quant-tok quant-window
+          w4-window w4-codes w4-scales w4-pack
+          QdPlan qdplan-nb qdplan-raw-n qdplan-w-n qdplan-sc-n qd-fmt qd-plan qd-pack-weights qd-pack-scales qd-row
+          qd-quantize qd-acts qd-gemm
+          Col col-name col-dtype col-list-p View schema-tokens group-of
+          reader-cap memory-error memory-error-p metadata-error
+          Opened opened-src opened-cols opened-ends opened-held
+          pq-footer pq-open pq-span pq-view
+          ArFrame arframe-kind arframe-rows arframe-meta arframe-body arframe-schema ArSource
+          ar-prefix ar-frame ar-tail ar-footer ar-footer-schema ar-blocks ar-block count-error ar-kind-error ar-opened ar-span ar-load ar-view
+          Projection projection-col projection-mode parse-projection projection-cost project-dense project-raw project-csr
+          interleave)
+
+  ;; One runtime error, with the code string the C runtime put on the wire.
+  (struct RtErr (code str) (msg str))
+
+  ;; Success and failure follow the (pair sym any) convention everywhere.
+  (def okv (v) (cons 'ok v))
+  ;; A failure with a code and a message.
+  (def errv ((code str) (msg str)) (cons 'err (make-rterr code msg)))
+  ;; The most common failure.
+  (def bad ((msg str)) (errv "ERR_INVALID_ARG" msg))
+  ;; True for a success.
+  (def ok-p (v) (and (pairp v) (eq (car v) 'ok)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Request tokens
+  ;;
+  ;; Integers stay exact. A u64 above the fixnum range is a value, not a syntax error: tickets come from a
+  ;; nanosecond clock, FeatPrep sends raw IEEE bits, and an unknown handle has to report itself as stale.
+  ;; -------------------------------------------------------------------------
+
+  ;; Largest unsigned 64-bit value.
+  (def u64-max () -> int 18446744073709551615)
+
+  ;; Decimal u64 without a sign, or nil.
+  (def arg-u64 ((tok str)) -> any
+    (if (or (fx> (len tok) 63) (not (s/digits-p tok))) nil
+      (let ((v (s/parse-uint tok))) (if (or (null v) (> v (u64-max))) nil v))))
+
+  ;; Decimal i64 with an optional minus sign, or nil.
+  (def arg-i64 ((tok str)) -> any
+    (let ((v (if (fx> (len tok) 63) nil (s/parse-int-strict tok))))
+      (if (or (null v) (> v 9223372036854775807) (< v -9223372036854775808)) nil v)))
+
+  ;; Decimal number as f64, or nil when any byte of the token is not part of it.
+  (def arg-f64 ((tok str)) -> any
+    (let* ((p (j/parse tok)) (v (if (car p) (cdr p) nil)))
+      (cond ((f64p v) v) ((integerp v) (f64 v)) (t nil))))
+
+  ;; Name or path with percent escapes decoded, or nil for a bad escape or an encoded NUL.
+  (def arg-str ((tok str)) -> any (pct-loop tok 0 (len tok) (strbuf-new (len tok))))
+
+  ;; Copies plain runs and decodes escapes between them.
+  (def- pct-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> any
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((p (bytes-find-byte raw i 37)))
+        (if (fx< p 0) (strbuf-to-str (strbuf-push-slice! sb raw i n))
+          (let* (((sb1 !strbuf) (strbuf-push-slice! sb raw i p))
+                 (h (if (fx< (fx+ p 2) n) (hex-val (byte raw (fx+ p 1))) -1))
+                 (l (if (fx< (fx+ p 2) n) (hex-val (byte raw (fx+ p 2))) -1)))
+            (if (or (fx< h 0) (fx< l 0) (fx= (fxor h l) 0)) nil
+              (pct-loop raw (fx+ p 3) n (strbuf-push-byte! sb1 (fxor (fxshl h 4) l)))))))))
+
+  ;; Hex digit value, or -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t -1)))
+
+  ;; Wire dtype names in code order; the order is part of MLB1.
+  (def- dtype-names () -> (vec str)
+    (vec "f32" "f64" "i32" "u32" "i64" "u64" "bool" "f16" "bf16" "u8"))
+
+  ;; Dtype code of a wire name, or nil.
+  (def arg-dtype ((tok str)) -> any (dtype-index tok 0))
+  ;; Linear search over the ten names.
+  (def- dtype-index ((tok str) (i i64)) -> any
+    (cond ((fx>= i 10) nil) ((equal tok (at (dtype-names) i)) i) (t (dtype-index tok (fx+ i 1)))))
+
+  ;; Shape: (ok . dims) with "s" for a scalar and dims joined by x otherwise, or nil.
+  (def arg-shape ((tok str)) -> any
+    (if (equal tok "s") (okv nil)
+      (let ((dims (args-u64 (s/split-char tok "x"))))
+        (if (or (eq dims 'bad) (null dims) (fx> (len dims) 8)) nil (okv dims)))))
+
+  ;; Live-looking tensor handle: a positive fixnum, or nil.
+  (def arg-tensor ((tok str)) -> any
+    (let ((v (arg-u64 tok))) (if (and (fixnump v) (fx> v 0)) v nil)))
+
+  ;; Every token as a u64, or 'bad when one of them is not.
+  (def args-u64 ((toks (list str))) -> any (u64-loop toks nil))
+  ;; Accumulates in order.
+  (def- u64-loop (toks acc)
+    (if (null toks) (reverse acc)
+      (let ((v (arg-u64 (car toks)))) (if (null v) 'bad (u64-loop (cdr toks) (cons v acc))))))
+
+  ;; Element width of a dtype code, or 0 when the code is out of range.
+  (def dtype-width ((dt i64)) -> i64
+    (case dt ((0 2 3) 4) ((1 4 5) 8) ((7 8) 2) ((6 9) 1) (else 0)))
+
+  ;; True for f32, bf16 and f16, the dtypes the convert and quantize kernels accept.
+  (def float-dtype-p ((dt i64)) -> bool (or (fx= dt 0) (fx= dt 7) (fx= dt 8)))
+
+  ;; Integers as one space-joined reply.
+  (def ints-str ((xs (list int))) -> str (string-join (strs-of xs) " "))
+  ;; Decimal spellings in order.
+  (def strs-of ((xs (list int))) -> (list str) (strs-loop xs nil))
+  ;; Accumulates spellings.
+  (def- strs-loop (xs acc) (if (null xs) (reverse acc) (strs-loop (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Drops the first n elements.
+  (def drop (xs (n i64)) (if (or (fx<= n 0) (null xs)) xs (drop (cdr xs) (fx- n 1))))
+  ;; First n elements in order.
+  (def take (xs (n i64)) (take-loop xs n nil))
+  ;; Accumulates a prefix.
+  (def- take-loop (xs (n i64) acc)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Percent-encodes a name into one token. The plain set is [A-Za-z0-9._/-], exactly as in the client.
+  (def pct-encode ((raw str)) -> str (enc-loop raw 0 (len raw) (strbuf-new (len raw))))
+  ;; Bytes that travel unescaped.
+  (def- plain-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 46) (fx= b 95) (fx= b 47) (fx= b 45)))
+  ;; Uppercase hex digit byte.
+  (def- hex-digit ((v i64)) -> i64 (if (fx< v 10) (fx+ v 48) (fx+ v 55)))
+  ;; Encodes byte by byte.
+  (def- enc-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((b (byte raw i)))
+        (enc-loop raw (fx+ i 1) n
+          (if (plain-byte-p b) (strbuf-push-byte! sb b)
+            (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 37) (hex-digit (fxshr b 4))) (hex-digit (fxand b 15))))))))
+
+  ;; Initial capacity for a builder of n bytes, inside the builder limit. Larger outputs grow.
+  (def- cap ((n i64)) -> i64 (cond ((fx< n 0) 0) ((fx> n 268435456) 268435456) (t n)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Path policy (rt_path_guard.h)
+  ;;
+  ;; This half is lexical. It picks the root and splits the rest into directories and a leaf; the caller then
+  ;; checks each directory on disk without following symlinks and applies the name rules below.
+  ;; -------------------------------------------------------------------------
+
+  ;; A path split at its root: the directories to walk below the root, and the file name.
+  (struct PathRef (full str) (root str) (dirs (list str)) (leaf str))
+
+  ;; Fixed messages, so an open failure never tells a client whether something exists.
+  (def msg-policy () -> str
+    "path must be relative to the session dir or under an allowed root (session dir, /tmp, $TMPDIR, $ALIEN_ML_PATH_ROOTS), without '..'")
+  ;; A directory that is missing, not a directory or a symlink.
+  (def msg-walk () -> str "path is not reachable under its root (missing, inaccessible, or crosses a symlink)")
+  ;; A location or name the server keeps for itself.
+  (def msg-deny () -> str
+    "refusing a daemon-owned location (another session, the kernel cache) or a reserved/dot-file name")
+  ;; A save target that must not be replaced.
+  (def msg-replace () -> str "refusing to replace an existing non-regular, symlinked or foreign-owned file")
+
+  ;; Splits a client path under the policy, or refuses it. An operator can lift the policy, not the shape checks.
+  (def path-plan ((path str) (session str) (roots (list str)) (unsafe bool)) -> any
+    (let* ((n (len path)) (cut (last-slash path (fx- n 1))) (leaf (sub path (fx+ cut 1) n)))
+      (cond
+        ((or (fx= n 0) (fx>= n 4096) (fx>= (bytes-find-byte path 0 0) 0) (equal leaf "")
+             (fx> (len leaf) 255) (equal leaf ".") (equal leaf ".."))
+         (bad (msg-policy)))
+        (unsafe (okv (make-pathref path (cond ((fx< cut 0) ".") ((fx= cut 0) "/") (t (sub path 0 cut))) nil leaf)))
+        (t
+         (let* ((absolute (fx= (byte path 0) 47)) (parts (components path))
+                (root (cond ((or (eq parts 'bad) (null parts)) nil)
+                            (absolute (best-root parts (cons session (cons "/tmp" roots)) nil))
+                            ((equal session "") nil)
+                            (t (components session)))))
+           (if (or (null root) (eq root 'bad)) (bad (msg-policy))
+             (let* ((below (if absolute (drop parts (len root)) parts)) (top (joined root)))
+               (okv (make-pathref (cat top (joined below)) top (take below (fx- (len below) 1)) leaf)))))))))
+
+  ;; Index of the last slash at or before i, or -1.
+  (def- last-slash ((p str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte p i) 47) i) (t (last-slash p (fx- i 1)))))
+
+  ;; Path components without empty and "." ones, or 'bad when one is ".." or too long.
+  (def- components ((p str)) -> any (component-loop (s/split-char p "/") nil))
+  ;; Filters and checks components.
+  (def- component-loop (xs acc)
+    (cond ((null xs) (reverse acc))
+          ((or (equal (car xs) "") (equal (car xs) ".")) (component-loop (cdr xs) acc))
+          ((or (equal (car xs) "..") (fx> (len (car xs)) 255)) 'bad)
+          (t (component-loop (cdr xs) (cons (car xs) acc)))))
+
+  ;; "/a/b" for (a b).
+  (def- joined ((parts (list str))) -> str (cat "/" (string-join parts "/")))
+
+  ;; Components of the longest root that holds the path strictly. "/" is never a root, because it allows everything.
+  (def- best-root (parts (roots (list str)) best)
+    (if (null roots) best
+      (let ((c (if (s/starts-with (car roots) "/") (components (car roots)) 'bad)))
+        (best-root parts (cdr roots)
+          (if (and (not (eq c 'bad)) (not (null c)) (fx> (len c) (len best)) (inside-p c parts)) c best)))))
+
+  ;; True when root is a proper prefix of parts.
+  (def- inside-p (root parts) -> bool
+    (cond ((null root) (not (null parts))) ((null parts) nil)
+          (t (and (equal (car root) (car parts)) (inside-p (cdr root) (cdr parts))))))
+
+  ;; True for "alien-ml-<uid>-...", a session directory of any user.
+  (def- session-name-p ((name str)) -> bool
+    (and (s/starts-with name "alien-ml-")
+         (let* ((rest (sub name 9 (len name))) (dash (s/index-of rest "-")))
+           (and (fx> dash 0) (fx<= dash 10) (s/digits-p (sub rest 0 dash))))))
+
+  ;; True when a walked directory must not be entered. place is 'session or 'cache when the directory is this
+  ;; session's own directory or the kernel cache by identity, so an alias cannot hide either.
+  (def path-deny-dir ((name str) place (writing bool)) -> bool
+    (or (and (not (eq place 'session)) (or (s/starts-with name ".alien-ml-init-") (session-name-p name)))
+        (and writing (or (eq place 'cache) (s/starts-with name "alien-ml-cache-")))))
+
+  ;; True for a name the server keeps for itself: dot-files anywhere, and in the session directory the socket, the
+  ;; shared-memory ring, blobs and bulk buffers.
+  (def path-reserved-leaf-p ((leaf str) (in-session bool)) -> bool
+    (or (s/starts-with leaf ".")
+        (and in-session
+             (or (equal leaf "rt.sock") (s/ends-with leaf ".shm")
+                 (and (s/ends-with leaf ".bin")
+                      (or (and (fx> (len leaf) 6) (s/starts-with leaf "b_")) (s/starts-with leaf "bulk-")))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Numeric payloads
+  ;; -------------------------------------------------------------------------
+
+  ;; True for every finite double, up to the largest one.
+  (def finite-p ((x f64)) -> bool (num/f64-finite-p x))
+
+  ;; IEEE half bits to f64, including subnormals and non-finite values.
+  (def f16->f64 ((h i64)) -> f64
+    (let* ((sign (if (fx= (fxand h 32768) 0) 1.0 -1.0)) (exp (fxand (fxshr h 10) 31)) (frac (fxand h 1023)))
+      (cond ((fx= exp 31) (if (fx= frac 0) (f64* sign (f64/ 1.0 0.0)) (f64/ 0.0 0.0)))
+            ((fx= exp 0) (f64* sign (f64* (f64 frac) 0.000000059604644775390625)))
+            (t (f32-bits->f64 (fxor (fxshl (fxand h 32768) 16) (fxor (fxshl (fx+ exp 112) 23) (fxshl frac 13))))))))
+
+  ;; f64 to IEEE half bits with round-to-nearest-even, via the exact f32 bits.
+  (def f64->f16 ((x f64)) -> i64
+    (let* ((bits (f64->f32-bits x)) (sign (fxand (fxshr bits 16) 32768)) (mag (fxand bits 2147483647))
+           (exp (fx- (fxshr mag 23) 112)) (frac (fxand mag 8388607)))
+      (cond
+        ((fx> mag 2139095040) (fxor sign 32256))
+        ((fx>= exp 31) (fxor sign 31744))
+        ((fx< exp -10) sign)
+        ((fx<= exp 0) (fxor sign (round-shift (fxor frac 8388608) (fx- 14 exp))))
+        (t (fxor sign (round-shift (fxor (fxshl exp 23) frac) 13))))))
+
+  ;; Shifts right by sh and rounds to nearest, ties to even. A carry moves into the exponent, as it should.
+  (def- round-shift ((v i64) (sh i64)) -> i64
+    (let* ((q (fxshr v sh)) (rem (fxand v (fx- (fxshl 1 sh) 1))) (mid (fxshl 1 (fx- sh 1))))
+      (if (or (fx> rem mid) (and (fx= rem mid) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
+
+  ;; f64 to bfloat16 bits with round-to-nearest-even. Only a NaN keeps its payload; a large finite value such as
+  ;; f32 0x7f000001 rounds like any other.
+  (def f64->bf16 ((x f64)) -> i64
+    (let ((bits (f64->f32-bits x)))
+      (if (and (fx= (fxand bits 2139095040) 2139095040) (not (fx= (fxand bits 8388607) 0)))
+        (fxor (fxshr bits 16) 64)
+        (round-shift bits 16))))
+
+  ;; Element i of an f32, f16 or bf16 payload as f64.
+  (def- float-at ((data str) (dt i64) (i i64)) -> f64
+    (case dt
+      ((0) (f32-bits->f64 (bytes-u32-at data (fx* i 4))))
+      ((7) (f16->f64 (bytes-u16-at data (fx* i 2))))
+      (else (f32-bits->f64 (fxshl (bytes-u16-at data (fx* i 2)) 16)))))
+
+  ;; Converts a payload between f32, f16 and bf16.
+  (def convert-floats ((data str) (from i64) (to i64)) -> str
+    (if (fx= from to) data
+      (let ((n (fx/ (len data) (dtype-width from))))
+        (convert-loop data from to 0 n (strbuf-new (cap (fx* n (dtype-width to))))))))
+  ;; Converts element by element.
+  (def- convert-loop ((data str) (from i64) (to i64) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((x (float-at data from i)))
+        (convert-loop data from to (fx+ i 1) n
+          (case to
+            ((0) (strbuf-push-u32! sb (f64->f32-bits x)))
+            ((7) (strbuf-push-u16! sb (f64->f16 x)))
+            (else (strbuf-push-u16! sb (f64->bf16 x))))))))
+
+  ;; An exact i64 as f32 bits with one rounding, like a C cast. Past 2^53 the low bits only matter as a sticky bit.
+  (def int-f32-bits ((v int)) -> i64
+    (if (and (< v 9007199254740992) (> v -9007199254740992)) (f64->f32-bits (f64 v))
+      (let ((low (mod v 2048))) (f64->f32-bits (f64 (+ (- v low) (if (= low 0) 0 1024)))))))
+
+  ;; An f32 payload from f64 values.
+  (def f32-payload ((xs (list f64))) -> str (f32-push xs (strbuf-new (cap (fx* 4 (len xs))))))
+  ;; Appends values in order.
+  (def- f32-push ((xs (list f64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (f32-push (cdr xs) (strbuf-push-u32! sb (f64->f32-bits (car xs))))))
+
+  ;; Values of an f32 payload in order.
+  (def f32-values ((data str)) -> (list f64) (f32-pop data (fx- (fx/ (len data) 4) 1) nil))
+  ;; Builds the list from its end.
+  (def- f32-pop ((data str) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (f32-pop data (fx- i 1) (cons (float-at data 0 i) acc))))
+
+  ;; Signed 32-bit word at index i.
+  (def i32-at ((data str) (i i64)) -> i64
+    (let ((v (bytes-u32-at data (fx* i 4)))) (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+
+  ;; An i32 payload from integers.
+  (def i32-payload ((xs (list i64))) -> str (i32-push xs (strbuf-new (cap (fx* 4 (len xs))))))
+  ;; Appends words in order.
+  (def- i32-push ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (i32-push (cdr xs) (strbuf-push-u32! sb (car xs)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; MLB1 frames (rt_bulk_io.h)
+  ;;
+  ;; A frame is the magic, a u32 count, 32-byte descriptors, then payloads in order, each aligned to eight bytes
+  ;; and consuming the frame exactly.
+  ;; -------------------------------------------------------------------------
+
+  ;; Frame ceiling.
+  (def bulk-cap () -> i64 67108864)
+  ;; Tensor ceiling per frame.
+  (def bulk-count () -> i64 256)
+
+  ;; One validated descriptor. The handle stays exact because a peer can send any u64.
+  (struct BulkDesc (dtype i64) (numel i64) (handle int) (off i64) (nbytes i64))
+
+  ;; One tensor of a frame with its bytes.
+  (struct BulkEntry (dtype i64) (numel i64) (handle int) (data str))
+
+  ;; Rounds a cursor up to eight bytes.
+  (def- align8 ((n i64)) -> i64 (fxand (fx+ n 7) -8))
+
+  ;; Bytes before the first payload of a frame of total bytes, from its first eight bytes, or an error.
+  (def mlb1-table ((head str) (total i64)) -> any
+    (if (or (fx< (len head) 8) (fx< total 8) (not (string-eq-at head 0 "MLB1")))
+      (errv "ERR_PARSE" "invalid bulk header")
+      (let ((n (bytes-u32-at head 4)))
+        (cond ((or (fx= n 0) (fx> n (bulk-count))) (errv "ERR_PARSE" "invalid bulk count"))
+              ((fx> (fx+ 8 (fx* n 32)) total) (errv "ERR_PARSE" "truncated bulk descriptors"))
+              (t (okv (fx+ 8 (fx* n 32))))))))
+
+  ;; Walks the descriptors in head for a frame of total bytes. Returns the valid prefix paired with nil or the
+  ;; first error, so an in-place upload can report a stale target that comes before a malformed descriptor.
+  (def mlb1-scan ((head str) (total i64) (into bool)) -> any
+    (let ((table (mlb1-table head total)))
+      (cond ((not (ok-p table)) (cons nil table))
+            ((fx< (len head) (cdr table)) (cons nil (errv "ERR_PARSE" "truncated bulk descriptors")))
+            (t (scan-loop head total into 0 (bytes-u32-at head 4) (cdr table) nil)))))
+  ;; Checks one descriptor after another in the order the C runtime does.
+  (def- scan-loop ((head str) (total i64) (into bool) (i i64) (n i64) (end i64) acc)
+    (if (fx>= i n)
+      (cons (reverse acc) (if (fx= end total) nil (bad "trailing bulk bytes")))
+      (let* ((d (fx+ 8 (fx* 32 i))) (dt (bytes-u32-at head d)) (num (bytes-u64-at head (fx+ d 8)))
+             (h (bytes-u64-at head (fx+ d 24))) (p (align8 end)) (w (dtype-width dt))
+             (fail (cond ((or (fx> dt 9) (not (fx= (bytes-u32-at head (fx+ d 4)) 0))) "invalid bulk dtype/reserved")
+                         ((> num (fx/ (bulk-cap) w)) "bulk numel overflow")
+                         ((or (not (fx= (bytes-u32-at head (fx+ d 16)) p))
+                              (not (fx= (bytes-u32-at head (fx+ d 20)) (fx* num w)))
+                              (fx> (fx+ p (fx* num w)) total))
+                          "invalid bulk byte offset/length")
+                         ((and (not into) (not (= h 0))) "new upload has a target handle")
+                         (t nil))))
+        (if fail (cons (reverse acc) (bad fail))
+          (scan-loop head total into (fx+ i 1) n (fx+ p (fx* num w)) (cons (make-bulkdesc dt num h p (fx* num w)) acc))))))
+
+  ;; Parses a whole frame into entries with their bytes, or an error.
+  (def mlb1-parse ((buf str)) -> any
+    (let ((got (mlb1-scan buf (len buf) t)))
+      (cond ((cdr got) (cdr got))
+            ((fx> (len buf) (bulk-cap)) (errv "ERR_TOO_LARGE" "bulk frame exceeds cap"))
+            (t (okv (entries-of buf (car got) nil))))))
+  ;; Copies payloads out.
+  (def- entries-of ((buf str) ds acc)
+    (if (null ds) (reverse acc)
+      (let* ((d (car ds)) (o (bulkdesc-off d)))
+        (entries-of buf (cdr ds)
+          (cons (make-bulkentry (bulkdesc-dtype d) (bulkdesc-numel d) (bulkdesc-handle d)
+                                (sub buf o (fx+ o (bulkdesc-nbytes d)))) acc)))))
+
+  ;; Builds a frame from entries with zero padding.
+  (def mlb1-frame ((xs (list BulkEntry))) -> str
+    (let ((table (fx+ 8 (fx* 32 (len xs)))))
+      (frame-data xs table (frame-table xs table (strbuf-push-u32! (strbuf-push-str! (strbuf-new (cap (frame-size xs table))) "MLB1")
+                                                   (len xs))))))
+  ;; Frame size once every payload is placed.
+  (def- frame-size ((xs (list BulkEntry)) (end i64)) -> i64
+    (if (null xs) end (frame-size (cdr xs) (fx+ (align8 end) (len (bulkentry-data (car xs)))))))
+  ;; Appends the descriptor table.
+  (def- frame-table ((xs (list BulkEntry)) (end i64) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (let* ((x (car xs)) (off (align8 end)) (n (len (bulkentry-data x)))
+             ((s1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb (bulkentry-dtype x)) (bulkentry-numel x)))
+             ((s2 !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! s1 off) n) (bulkentry-handle x))))
+        (frame-table (cdr xs) (fx+ off n) s2))))
+  ;; Appends aligned payloads.
+  (def- frame-data ((xs (list BulkEntry)) (end i64) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (let* ((d (bulkentry-data (car xs))) (off (align8 end)))
+        (frame-data (cdr xs) (fx+ off (len d)) (strbuf-push-str! (push-zeros sb (fx- off end)) d)))))
+  ;; Appends n zero bytes.
+  (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Decodes the septet spelling of an n-byte frame: eight marked bytes carry seven payload bytes, least significant
+  ;; first. Unmarked bytes are refused.
+  (def septet-decode ((tok str) (n i64)) -> any
+    (if (not (fx= (len tok) (fx* 8 (fx/ (fx+ n 6) 7)))) nil
+      (let ((out (septet-loop tok 0 (len tok) (strbuf-new (len tok))))) (if (null out) nil (sub out 0 n)))))
+  ;; Decodes one group per step.
+  (def- septet-loop ((tok str) (i i64) (end i64) (sb !strbuf)) -> any
+    (if (fx>= i end) (strbuf-to-str sb)
+      (let ((v (septet-group tok i 0 0)))
+        (if (fx< v 0) nil (septet-loop tok (fx+ i 8) end (strbuf-push-u56! sb v))))))
+  ;; Joins eight marked bytes into 56 bits, or -1.
+  (def- septet-group ((tok str) (i i64) (k i64) (acc i64)) -> i64
+    (cond ((fx= k 8) acc)
+          ((fx< (byte tok (fx+ i k)) 128) -1)
+          (t (septet-group tok i (fx+ k 1) (fxor acc (fxshl (fxand (byte tok (fx+ i k)) 127) (fx* 7 k)))))))
+
+  ;; Offset of a ticketed frame at the end of a request ring of cap bytes, or -1 when the 256 KiB lane or the
+  ;; request line before the frame leaves no room.
+  (def ring-tail ((size i64) (ring i64)) -> i64
+    (if (or (fx> size 262144) (fx> (fx+ size 136) ring)) -1 (fx- (fx- ring size) 8)))
+
+  ;; -------------------------------------------------------------------------
+  ;; Safetensors (rt_safetensors.h)
+  ;; -------------------------------------------------------------------------
+
+  ;; One tensor: payload span relative to the data section, and its absolute offset in shard number shard.
+  (struct StEntry (name str) (dtype str) (shape (list any)) (numel i64) (begin i64) (end i64) (off i64) (shard i64))
+
+  ;; One parsed file, tensors in header order.
+  (struct StFile (entries (list StEntry)) (data-bytes i64) (header-bytes i64))
+
+  ;; Header and index ceiling.
+  (def- st-max-header () -> i64 104857600)
+
+  ;; Element width of a safetensors dtype, or 0 for an unknown name.
+  (def st-dtype-size ((dt str)) -> i64
+    (cond ((or (equal dt "F64") (equal dt "I64") (equal dt "U64")) 8)
+          ((or (equal dt "F32") (equal dt "I32") (equal dt "U32")) 4)
+          ((or (equal dt "F16") (equal dt "BF16") (equal dt "I16") (equal dt "U16")) 2)
+          ((or (equal dt "U8") (equal dt "I8") (equal dt "BOOL") (equal dt "F8_E4M3") (equal dt "F8_E5M2")) 1)
+          (t 0)))
+
+  ;; Dtype code of a safetensors dtype, or -1 when no slot dtype holds it.
+  (def st-runtime-dtype ((dt str)) -> i64
+    (cond ((equal dt "F32") 0) ((equal dt "F64") 1) ((equal dt "I32") 2) ((equal dt "U32") 3) ((equal dt "I64") 4)
+          ((equal dt "U64") 5) ((equal dt "BOOL") 6) ((equal dt "F16") 7) ((equal dt "BF16") 8)
+          ((or (equal dt "U8") (equal dt "F8_E4M3")) 9) (t -1)))
+
+  ;; Dtype code for a raw load. Both eight-bit float formats land as bytes.
+  (def st-raw-dtype ((dt str)) -> i64 (if (equal dt "F8_E5M2") 9 (st-runtime-dtype dt)))
+
+  ;; Safetensors name of a dtype code.
+  (def- st-name-of ((dt i64)) -> str (at (vec "F32" "F64" "I32" "U32" "I64" "U64" "BOOL" "F16" "BF16" "U8") dt))
+
+  ;; Members of the JSON object that starts at or after i, in document order, as (key start . end) with the span of
+  ;; each value, or 'bad. The checked parser validates the text; this scan only recovers what a map loses.
+  (def- members ((text str) (i i64)) -> any
+    (let ((p (skip-ws text i)))
+      (if (or (fx>= p (len text)) (not (fx= (byte text p) 123))) 'bad (member-loop text (fx+ p 1) nil))))
+  ;; Reads one member per step.
+  (def- member-loop ((text str) (i i64) acc) -> any
+    (let* ((p (skip-ws text i)) (b (if (fx< p (len text)) (byte text p) 0)))
+      (cond ((fx= b 125) (reverse acc))
+            ((fx= b 44) (member-loop text (fx+ p 1) acc))
+            ((not (fx= b 34)) 'bad)
+            (t (let* ((q (string-end text (fx+ p 1))) (key (if (fx< q 0) (cons nil nil) (j/parse (sub text p (fx+ q 1)))))
+                      (colon (if (fx< q 0) (len text) (skip-ws text (fx+ q 1)))))
+                 (if (or (not (car key)) (fx>= colon (len text)) (not (fx= (byte text colon) 58))) 'bad
+                   (let* ((from (skip-ws text (fx+ colon 1))) (to (value-end text from 0)))
+                     (if (fx< to 0) 'bad (member-loop text to (cons (cons (cdr key) (cons from to)) acc))))))))))
+  ;; First index at or after i that is not JSON whitespace.
+  (def- skip-ws ((text str) (i i64)) -> i64
+    (if (and (fx< i (len text)) (or (fx= (byte text i) 32) (fx= (byte text i) 9) (fx= (byte text i) 10) (fx= (byte text i) 13)))
+      (skip-ws text (fx+ i 1)) i))
+  ;; Index of the closing quote of a string whose body starts at i, or -1.
+  (def- string-end ((text str) (i i64)) -> i64
+    (cond ((fx>= i (len text)) -1)
+          ((fx= (byte text i) 92) (string-end text (fx+ i 2)))
+          ((fx= (byte text i) 34) i)
+          (t (string-end text (fx+ i 1)))))
+  ;; Position just past one value, tracking strings and nesting, or -1.
+  (def- value-end ((text str) (i i64) (depth i64)) -> i64
+    (if (fx>= i (len text)) (if (fx= depth 0) i -1)
+      (let ((b (byte text i)))
+        (cond ((fx= b 34) (let ((e (string-end text (fx+ i 1)))) (if (fx< e 0) -1 (value-end text (fx+ e 1) depth))))
+              ((or (fx= b 123) (fx= b 91)) (value-end text (fx+ i 1) (fx+ depth 1)))
+              ((or (fx= b 125) (fx= b 93)) (if (fx= depth 0) i (value-end text (fx+ i 1) (fx- depth 1))))
+              ((and (fx= depth 0) (fx= b 44)) i)
+              (t (value-end text (fx+ i 1) depth))))))
+
+  ;; True for well-formed UTF-8 (RFC 3629) without NUL bytes.
+  (def- utf8-p ((x str) (i i64)) -> bool
+    (if (fx>= i (len x)) t
+      (let* ((c (byte x i)) (b1 (cont x (fx+ i 1))) (b2 (cont x (fx+ i 2))) (b3 (cont x (fx+ i 3))))
+        (cond ((fx= c 0) nil)
+              ((fx< c 128) (utf8-p x (fx+ i 1)))
+              ((and (fx>= c 194) (fx<= c 223)) (and (fx>= b1 0) (utf8-p x (fx+ i 2))))
+              ((and (fx>= c 224) (fx<= c 239))
+               (and (fx>= b1 0) (fx>= b2 0) (not (and (fx= c 224) (fx< b1 32))) (not (and (fx= c 237) (fx> b1 31)))
+                    (utf8-p x (fx+ i 3))))
+              ((and (fx>= c 240) (fx<= c 244))
+               (and (fx>= b1 0) (fx>= b2 0) (fx>= b3 0) (not (and (fx= c 240) (fx< b1 16))) (not (and (fx= c 244) (fx> b1 15)))
+                    (utf8-p x (fx+ i 4))))
+              (t nil)))))
+  ;; Payload of a continuation byte, or -1.
+  (def- cont ((x str) (i i64)) -> i64
+    (if (and (fx< i (len x)) (fx= (fxand (byte x i) 192) 128)) (fxand (byte x i) 63) -1))
+
+  ;; Parses a file image, or explains the failure. Every failure is the client's file, so there is one code.
+  (def st-parse ((image str) (what str)) -> any
+    (let ((n (len image)))
+      (if (fx< n 8) (bad (cat what ": not a valid regular file"))
+        (let ((hl (bytes-u64-at image 0)))
+          (if (or (< hl 2) (> hl (st-max-header)) (> hl (fx- n 8)))
+            (bad (cat what ": header length invalid for a " (str n) "-byte file"))
+            (let* ((header (sub image 8 (fx+ 8 hl))) (parsed (j/parse-unique header)) (order (members header 0)))
+              (if (or (not (car parsed)) (not (mapp (cdr parsed))) (eq order 'bad) (not (utf8-p header 0)))
+                (bad (cat what ": invalid safetensors header"))
+                (st-entries (cdr parsed) order (fx- (fx- n 8) hl) (fx+ 8 hl) what nil))))))))
+
+  ;; Checks every member, then that the payload spans tile the data section.
+  (def- st-entries (obj order (data i64) (base i64) (what str) acc)
+    (if (null order)
+      (if (tiles-p (sorted (reverse acc) (len acc)) 0 data)
+        (okv (make-stfile (reverse acc) data (fx- base 8)))
+        (bad (cat what ": data_offsets leave a gap, an overlap or unreferenced trailing bytes")))
+      (let* ((name (car (car order))) (v (get-or obj name nil)))
+        (if (equal name "__metadata__")
+          (if (and (mapp v) (all-strings-p (map-keys v) v)) (st-entries obj (cdr order) data base what acc)
+            (bad (cat what ": __metadata__ must map names to strings without NUL")))
+          (let ((e (st-entry name v data base what)))
+            (if (ok-p e) (st-entries obj (cdr order) data base what (cons (cdr e) acc)) e))))))
+  ;; True when every value of the map is a string and no key or value holds a NUL, which a C reader would cut off.
+  (def- all-strings-p (keys m) -> bool
+    (or (null keys)
+        (let ((v (get-or m (car keys) nil)))
+          (and (stringp v) (fx< (bytes-find-byte (car keys) 0 0) 0) (fx< (bytes-find-byte v 0 0) 0) (all-strings-p (cdr keys) m)))))
+
+  ;; One tensor object: exactly dtype, shape and data_offsets, with a span that matches the shape. An empty shape
+  ;; is a scalar with one element.
+  (def- st-entry ((name str) v (data i64) (base i64) (what str)) -> any
+    (let* ((m (if (mapp v) v (map))) (dt (get-or m "dtype" nil)) (shape (json-ints (get-or m "shape" nil)))
+           (span (json-ints (get-or m "data_offsets" nil))) (w (if (stringp dt) (st-dtype-size dt) 0)))
+      (if (or (not (fx= (len (map-keys m)) 3)) (fx= w 0) (eq shape 'bad) (eq span 'bad) (not (fx= (len span) 2))
+              (fx> (len shape) 8) (fx> (len name) 4096) (fx>= (bytes-find-byte name 0 0) 0))
+        (bad (cat what ": invalid tensor entry for " name))
+        (let ((numel (shape-numel shape)) (from (car span)) (to (car (cdr span))))
+          (cond ((null numel) (bad (cat what ": a dimension or the shape product is out of range for " name)))
+                ((or (< to from) (> to data)) (bad (cat what ": data_offsets outside the data section for " name)))
+                ((not (= (- to from) (* numel w))) (bad (cat what ": data_offsets do not match the shape of " name)))
+                (t (okv (make-stentry name dt shape numel from to (fx+ base from) 0))))))))
+
+  ;; A JSON array of unsigned integers as a list, or 'bad. An empty array is an empty list.
+  (def- json-ints (v) -> any (if (vecp v) (json-ints-loop v (fx- (len v) 1) nil) 'bad))
+  ;; Builds the list from its end.
+  (def- json-ints-loop ((v vec) (i i64) acc) -> any
+    (cond ((fx< i 0) acc)
+          ((and (integerp (at v i)) (>= (at v i) 0)) (json-ints-loop v (fx- i 1) (cons (at v i) acc)))
+          (t 'bad)))
+
+  ;; Largest dimension and element count. A slot counts elements, and every later size is computed, in fixnums.
+  (def max-count () -> i64 1152921504606846975)
+
+  ;; Product of the dims (1 for a scalar), or nil for a shape no slot can have. Every dimension must be in range on
+  ;; its own, and so must the product of the nonzero ones, so a zero cannot hide a negative or huge neighbour.
+  (def shape-numel (shape) -> any (numel-loop shape 1 nil))
+  ;; Multiplies the nonzero dims in order and remembers a zero.
+  (def- numel-loop (shape (acc int) (zero bool)) -> any
+    (if (null shape) (if zero 0 acc)
+      (let ((d (car shape)))
+        (cond ((or (not (integerp d)) (< d 0) (> d (max-count))) nil)
+              ((= d 0) (numel-loop (cdr shape) acc t))
+              ((> (* acc d) (max-count)) nil)
+              (t (numel-loop (cdr shape) (* acc d) zero))))))
+
+  ;; Entries by (begin, end). Files are almost always in order already, so only an inversion pays for the sort.
+  (def- sorted (xs (n i64)) (if (ordered-p xs) xs (merge-sort xs n)))
+  ;; True when a tensor does not start after its successor.
+  (def- before-p (a b) -> bool
+    (or (fx< (stentry-begin a) (stentry-begin b))
+        (and (fx= (stentry-begin a) (stentry-begin b)) (fx<= (stentry-end a) (stentry-end b)))))
+  ;; True when the list is already sorted.
+  (def- ordered-p (xs) -> bool
+    (or (null xs) (null (cdr xs)) (and (before-p (car xs) (car (cdr xs))) (ordered-p (cdr xs)))))
+  ;; Sorts the first n entries.
+  (def- merge-sort (xs (n i64))
+    (if (fx<= n 1) (take xs n)
+      (let ((h (fx/ n 2))) (merged (merge-sort xs h) (merge-sort (drop xs h) (fx- n h)) nil))))
+  ;; Merges two sorted lists.
+  (def- merged (a b acc)
+    (cond ((null a) (append (reverse acc) b)) ((null b) (append (reverse acc) a))
+          ((before-p (car a) (car b)) (merged (cdr a) b (cons (car a) acc)))
+          (t (merged a (cdr b) (cons (car b) acc)))))
+  ;; True when the spans cover [cursor, total) without a gap or an overlap.
+  (def- tiles-p (xs (cursor i64) (total i64)) -> bool
+    (if (null xs) (fx= cursor total)
+      (and (fx= (stentry-begin (car xs)) cursor) (tiles-p (cdr xs) (stentry-end (car xs)) total))))
+
+  ;; Parses an index file into (tensor . shard) pairs in document order. Shard names must stay in the directory of
+  ;; the index.
+  (def st-index-parse ((text str)) -> any
+    (let* ((parsed (j/parse-unique text)) (top (members text 0)) (span (if (eq top 'bad) nil (span-of top "weight_map"))))
+      (if (or (not (car parsed)) (not (mapp (cdr parsed))) (null span) (not (utf8-p text 0)))
+        (bad "SAFETENSORS_OPEN_INDEX: index JSON must contain a non-empty weight_map")
+        (index-pairs (cdr parsed) (get-or (cdr parsed) "weight_map" nil) (members text (car span))))))
+  ;; Span of a named member, or nil.
+  (def- span-of (xs (name str)) (cond ((null xs) nil) ((equal (car (car xs)) name) (cdr (car xs))) (t (span-of (cdr xs) name))))
+  ;; Pairs every tensor with its shard after checking the top-level keys.
+  (def- index-pairs (obj weights order) -> any
+    (cond ((not (fx= (len (map-keys obj)) (if (has obj "metadata") 2 1)))
+           (bad "SAFETENSORS_OPEN_INDEX: unknown top-level key in index JSON"))
+          ((or (not (mapp weights)) (eq order 'bad) (null order))
+           (bad "SAFETENSORS_OPEN_INDEX: index JSON must contain a non-empty weight_map"))
+          (t (pair-loop order weights nil))))
+  ;; Accumulates pairs.
+  (def- pair-loop (order weights acc) -> any
+    (if (null order) (okv (reverse acc))
+      (let* ((name (car (car order))) (shard (get-or weights name nil)))
+        (if (or (not (stringp shard)) (equal shard "") (fx> (len shard) 512) (equal shard ".") (equal shard "..")
+                (fx>= (bytes-find-byte shard 0 47) 0) (fx>= (bytes-find-byte shard 0 92) 0) (fx>= (bytes-find-byte shard 0 0) 0))
+          (bad "SAFETENSORS_OPEN_INDEX: unsafe or invalid shard filename in weight_map")
+          (pair-loop (cdr order) weights (cons (cons name shard) acc))))))
+
+  ;; Shape as d0xd1x..., or "s" for a scalar.
+  (def shape-spec ((shape (list int))) -> str (if (null shape) "s" (string-join (strs-of shape) "x")))
+
+  ;; Rows [r0, r0+nr) by columns [c0, c0+nc) of a 2-D tensor whose window was checked before. A window without
+  ;; elements returns at once, however many empty rows it names.
+  (def st-slice ((e StEntry) (image str) (r0 i64) (nr i64) (c0 i64) (nc i64)) -> str
+    (let* ((w (st-dtype-size (stentry-dtype e))) (cols (car (cdr (stentry-shape e)))) (off (stentry-off e)))
+      (cond ((or (fx= nr 0) (fx= nc 0)) "")
+            ((fx= nc cols) (sub image (fx+ off (fx* r0 (fx* cols w))) (fx+ off (fx* (fx+ r0 nr) (fx* cols w)))))
+            (t (slice-rows image (fx+ off (fx* w (fx+ (fx* r0 cols) c0))) nr (fx* cols w) (fx* nc w)
+                           (strbuf-new (cap (fx* nr (fx* nc w)))))))))
+  ;; Copies one row per step.
+  (def- slice-rows ((image str) (p i64) (left i64) (stride i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= left 0) (strbuf-to-str sb)
+      (slice-rows image (fx+ p stride) (fx- left 1) stride n (strbuf-push-slice! sb image p (fx+ p n)))))
+
+  ;; True for a tensor name a save may use.
+  (def st-name-ok-p (name) -> bool
+    (and (stringp name) (fx> (len name) 0) (fx<= (len name) 4096) (not (equal name "__metadata__")) (utf8-p name 0)))
+
+  ;; Length of a name inside its JSON quotes.
+  (def st-escaped-len ((name str)) -> i64 (escaped-loop name 0 0))
+  ;; Counts escapes.
+  (def- escaped-loop ((x str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len x)) acc
+      (let ((c (byte x i))) (escaped-loop x (fx+ i 1) (fx+ acc (cond ((or (fx= c 34) (fx= c 92)) 2) ((fx< c 32) 6) (t 1)))))))
+
+  ;; Length-prefixed header for a save, from (name dtype shape . bytes) entries in file order.
+  (def st-header (entries) -> any
+    (let* ((body (header-loop entries 0 (strbuf-push-str! (strbuf-new 256)
+                                          "{\"__metadata__\":{\"format\":\"pt\",\"writer\":\"alien-ml\"}")))
+           (pad (fxand (fx- 0 (len body)) 7)))
+      (if (fx> (fx+ (len body) pad) (st-max-header)) (bad "header exceeds the 100 MiB loader limit")
+        (okv (cat (bytes-u64 (fx+ (len body) pad)) body (sub "        " 0 pad))))))
+  ;; Appends one tensor object per step.
+  (def- header-loop (xs (off i64) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str (strbuf-push-str! sb "}"))
+      (let* ((x (car xs)) (name (car x)) (dt (car (cdr x))) (shape (car (cdr (cdr x)))) (end (fx+ off (cdr (cdr (cdr x)))))
+             ((s1 !strbuf) (push-escaped (strbuf-push-str! sb ",\"") name 0))
+             ((s2 !strbuf) (strbuf-push-str! s1 (cat "\":{\"dtype\":\"" (st-name-of dt) "\",\"shape\":["
+                                                  (string-join (strs-of shape) ",")))))
+        (header-loop (cdr xs) end (strbuf-push-str! s2 (cat "],\"data_offsets\":[" (str off) "," (str end) "]}"))))))
+  ;; Appends a name with JSON escapes. Control bytes use the six-byte form.
+  (def- push-escaped ((sb !strbuf) (x str) (i i64)) -> !strbuf
+    (if (fx>= i (len x)) sb
+      (let ((c (byte x i)))
+        (push-escaped
+          (cond ((or (fx= c 34) (fx= c 92)) (strbuf-push-byte! (strbuf-push-byte! sb 92) c))
+                ((fx< c 32) (strbuf-push-str! sb (cat "\\u00" (s/bytes-to-hex (bytes-byte c)))))
+                (t (strbuf-push-byte! sb c)))
+          x (fx+ i 1)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; W4T weights (st_quant_w4 and w4t_pack)
+  ;;
+  ;; Each group of a row gets scale = amax / 7 and codes rint(w / scale) clamped to [-8, 7] plus 8, in f32. Codes
+  ;; pack eight to a u32 in row-major order. The packed layout then regroups them for the tensor-core kernels:
+  ;; [padded_n / 8, padded_k / 128, 32, 4] words, with rows padded to 16 and columns to 128 by zero words.
+  ;; -------------------------------------------------------------------------
+
+  ;; Splits "name@r0:nr:c0:nc" at its last @ into (name . window). Any other suffix is part of the name.
+  (def quant-tok ((tok str)) -> any
+    (let* ((cut (s/last-index-of tok "@"))
+           (parts (if (fx> cut 0) (s/split-char (sub tok (fx+ cut 1) (len tok)) ":") nil))
+           (nums (if (and (fx= (len parts) 4) (short-p parts)) (args-u64 parts) 'bad)))
+      (if (eq nums 'bad) (cons tok nil) (cons (sub tok 0 cut) nums))))
+  ;; True when no part is longer than 19 digits.
+  (def- short-p (xs) -> bool (or (null xs) (and (fx<= (len (car xs)) 19) (short-p (cdr xs)))))
+
+  ;; The window of a tensor to quantize as (r0 nr c0 nc). A whole matrix is its own window; 'rank and 'range name
+  ;; the two failures.
+  (def quant-window ((e StEntry) window) -> any
+    (let ((shape (stentry-shape e)))
+      (cond ((not (fx= (len shape) 2)) 'rank)
+            ((null window) (list 0 (car shape) 0 (car (cdr shape))))
+            (t (let ((r0 (nth 0 window)) (nr (nth 1 window)) (c0 (nth 2 window)) (nc (nth 3 window)))
+                 (if (or (= nr 0) (= nc 0) (> nr (car shape)) (> r0 (- (car shape) nr))
+                         (> nc (car (cdr shape))) (> c0 (- (car (cdr shape)) nc)))
+                   'range window))))))
+
+  ;; The window to quantize as (ok r0 nr c0 nc), or the error of a source the W4 layout cannot take. The checks use
+  ;; exact integers, so they hold for any entry and every later size fits a fixnum: rows and columns stay below 2^31
+  ;; and the packed words below 2^32, as in C.
+  (def w4-window ((e StEntry) window (group i64)) -> any
+    (let ((win (quant-window e window)))
+      (cond ((or (eq win 'rank) (not (float-dtype-p (st-runtime-dtype (stentry-dtype e)))))
+             (bad "tensor must be a 2-D f32/bf16/f16 matrix"))
+            ((eq win 'range) (bad "invalid W4 slice geometry"))
+            (t (let ((rows (nth 1 win)) (cols (nth 3 win)))
+                 (cond ((or (> rows 2147483647) (> cols 2147483647)) (bad "total rows N and columns K must stay below 2^31"))
+                       ((= rows 0) (bad "tensors must share K and have rows"))
+                       ((or (= cols 0) (not (= (mod cols group) 0))) (bad "invalid W4 slice geometry"))
+                       ((> (w4-words rows cols) 4294967295) (bad "invalid quant target"))
+                       (t (okv win))))))))
+  ;; Packed words of a matrix below 2^31 rows and columns.
+  (def- w4-words ((n i64) (k i64)) -> i64 (fx* (fx* 16 (fxshr (fx+ n 15) 4)) (fx* 16 (fxshr (fx+ k 127) 7))))
+
+  ;; One f32 scale per group, or nil when a weight is not finite.
+  (def w4-scales ((data str) (dt i64) (group i64)) -> any
+    (let ((n (fx/ (len data) (dtype-width dt)))) (scale-loop data dt group 0 n (strbuf-new (cap (fx* 4 (fx/ n group)))))))
+  ;; Takes one group per step.
+  (def- scale-loop ((data str) (dt i64) (group i64) (i i64) (n i64) (sb !strbuf)) -> any
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((m (amax data dt i (fx+ i group) 0.0)))
+        (if (f64< m 0.0) nil
+          (scale-loop data dt group (fx+ i group) n (strbuf-push-u32! sb (f64->f32-bits (f64/ m 7.0))))))))
+  ;; Largest magnitude of elements [i, end), or -1.0 when one is not finite.
+  (def- amax ((data str) (dt i64) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc
+      (let* ((x (float-at data dt i)) (m (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (if (finite-p x) (amax data dt (fx+ i 1) end (if (f64> m acc) m acc)) -1.0))))
+
+  ;; Row-major code words for elements and their scales.
+  (def w4-codes ((data str) (dt i64) (group i64) (scales str)) -> str
+    (let ((n (fx/ (len data) (dtype-width dt)))) (code-loop data dt group scales 0 n (strbuf-new (cap (fx/ n 2))))))
+  ;; Packs one word of eight codes per step. A word never spans two groups, because groups are multiples of 32.
+  (def- code-loop ((data str) (dt i64) (group i64) (scales str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (code-loop data dt group scales (fx+ i 8) n
+        (strbuf-push-u32! sb (code-word data dt i (float-at scales 0 (fx/ i group)) 0 0)))))
+  ;; Eight codes, first in the low nibble.
+  (def- code-word ((data str) (dt i64) (i i64) (scale f64) (k i64) (acc i64)) -> i64
+    (if (fx= k 8) acc
+      (let ((q (if (f64> scale 0.0) (rint (f32r (f64/ (float-at data dt (fx+ i k)) scale)) -8 7) 0)))
+        (code-word data dt i scale (fx+ k 1) (fxor acc (fxshl (fx+ q 8) (fx* 4 k)))))))
+
+  ;; Rounds to f32. One f64 operation on f32 operands followed by this equals the f32 operation.
+  (def- f32r ((x f64)) -> f64 (num/f32-round x))
+  ;; Nearest integer, ties to even, clamped to [lo, hi].
+  (def- rint ((x f64) (lo i64) (hi i64)) -> i64
+    (cond ((f64< x (f64 lo)) lo) ((f64> x (f64 hi)) hi)
+          (t (let* ((f (int (num/f64-floor x))) (d (f64- x (f64 f))))
+               (if (or (f64> d 0.5) (and (f64= d 0.5) (fx= (fxand f 1) 1))) (fx+ f 1) f)))))
+
+  ;; W4T layout of n rows by k columns of code words.
+  (def w4-pack ((codes str) (n i64) (k i64)) -> str
+    (let* ((chunks (fxshr (fx+ k 127) 7)) (words (w4-words n k)))
+      (pack-loop codes n (fxshr (fx+ k 7) 3) chunks 0 words (strbuf-new (cap (fx* 4 words))))))
+  ;; Emits one packed word per step, exactly as one thread of the pack kernel does.
+  (def- pack-loop ((codes str) (n i64) (wpr i64) (chunks i64) (w i64) (words i64) (sb !strbuf)) -> str
+    (if (fx>= w words) (strbuf-to-str sb)
+      (let* ((lane (fxand (fxshr w 2) 31)) (block (fxshr w 7))
+             (row (fx+ (fx* 8 (fx/ block chunks)) (fxshr lane 2)))
+             (col (fx+ (fx* 16 (fxmod block chunks)) (fxshl (fxand w 3) 2))))
+        (pack-loop codes n wpr chunks (fx+ w 1) words
+          (strbuf-push-u32! sb (if (fx>= row n) 0 (packed-word codes (fx* row wpr) wpr col (fxshl (fxand lane 3) 3) 0 0)))))))
+  ;; Gathers one byte of four neighbouring words, even nibbles into the low half and odd ones into the high half.
+  (def- packed-word ((codes str) (row i64) (wpr i64) (col i64) (sh i64) (k i64) (acc i64)) -> i64
+    (if (fx= k 4) acc
+      (let ((b (if (fx< (fx+ col k) wpr) (fxand (fxshr (bytes-u32-at codes (fx* 4 (fx+ row (fx+ col k)))) sh) 255) 0)))
+        (packed-word codes row wpr col sh (fx+ k 1)
+          (fxor acc (fxor (fxshl (fxand b 15) (fx* 4 k)) (fxshl (fxshr b 4) (fx+ 16 (fx* 4 k)))))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; GGML block weights (rt_qdecode.h)
+  ;;
+  ;; A raw block is an fp16 scale and 32 elements: signed bytes for Q8_0, biased nibbles for Q4_0 with elements
+  ;; 0..15 in the low halves. The panel layout interleaves 16 rows by groups of four bytes, and pairs of panels by
+  ;; block, so one tile reads one cache line per group. Rows are padded to an even number of panels.
+  ;; -------------------------------------------------------------------------
+
+  ;; Sizes of a shape: blocks per row, raw bytes, packed weight bytes and packed scale elements.
+  (struct QdPlan (nb i64) (raw-n i64) (w-n i64) (sc-n i64))
+
+  ;; Format id: 1 for Q8_0, 2 for Q4_0, 0 for anything else.
+  (def qd-fmt ((name str)) -> i64 (cond ((equal name "ggml_q8_0") 1) ((equal name "ggml_q4_0") 2) (t 0)))
+  ;; Raw block bytes.
+  (def- raw-block ((f i64)) -> i64 (if (fx= f 1) 34 18))
+  ;; Four-byte groups per packed block row.
+  (def- groups-of ((f i64)) -> i64 (if (fx= f 1) 8 4))
+
+  ;; Checks a shape and sizes it. Zero heads means no permutation; otherwise the heads must split the rows evenly
+  ;; into an even number of rows each. Anything a slot cannot hold is an overflow.
+  (def qd-plan ((f i64) (n any) (k any) (heads any) (what str)) -> any
+    (cond ((fx= f 0) (errv "BAD_ARGS" (cat what " invalid args/shape/overflow")))
+          ((or (< n 1) (< k 32) (not (= (mod k 32) 0))) (errv "BAD_SHAPE" (cat what " invalid args/shape/overflow")))
+          ((or (< heads 0) (and (> heads 0) (or (not (= (mod n heads) 0)) (not (= (mod (/ n heads) 2) 0)))))
+           (errv "BAD_ARGS" (cat what " invalid args/shape/overflow")))
+          ((or (> n 1099511627776) (> k 1099511627776) (> (* n k) 68719476736))
+           (errv "OVERFLOW" (cat what " invalid args/shape/overflow")))
+          (t (let* ((nb (fx/ k 32)) (rows (fx* 32 (fx/ (fx+ n 31) 32))))
+               (okv (make-qdplan nb (fx* (fx* n nb) (raw-block f)) (fx* (fx* rows nb) (fx* 4 (groups-of f))) (fx* rows nb)))))))
+
+  ;; Source row of packed row r: the inverse of the llama.cpp rotary permutation of Q and K, or r without heads.
+  (def- source-row ((r i64) (n i64) (heads i64)) -> i64
+    (if (fx= heads 0) r
+      (let* ((hd (fx/ n heads)) (half (fx/ hd 2)) (h (fx/ r hd)) (rem (fxmod r hd)))
+        (fx+ (fx* h hd) (if (fx>= rem half) (fx+ (fx* 2 (fx- rem half)) 1) (fx* 2 rem))))))
+
+  ;; Packed weights. Q8_0 bytes are biased by 128; padding rows hold the bias, so they decode to zero.
+  (def qd-pack-weights ((raw str) (f i64) (n i64) (nb i64) (heads i64)) -> str
+    (let ((rows (fx* 32 (fx/ (fx+ n 31) 32))))
+      (weight-loop raw f n nb heads 0 (fx* (fx* rows nb) (groups-of f)) (strbuf-new (cap (fx* 4 (fx* (fx* rows nb) (groups-of f))))))))
+  ;; Emits one four-byte group per step. The counter splits into pair, block, panel, group and row, outermost first.
+  (def- weight-loop ((raw str) (f i64) (n i64) (nb i64) (heads i64) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end) (strbuf-to-str sb)
+      (let* ((gs (groups-of f)) (g (fxmod (fxshr i 4) gs)) (panel (fx/ (fxshr i 4) gs)) (block (fxmod (fxshr panel 1) nb))
+             (row (fx+ (fx* 32 (fx/ (fxshr panel 1) nb)) (fx+ (fx* 16 (fxand panel 1)) (fxand i 15))))
+             (at0 (if (fx< row n) (fx* (raw-block f) (fx+ (fx* (source-row row n heads) nb) block)) -1)))
+        (weight-loop raw f n nb heads (fx+ i 1) end
+          (strbuf-push-u32! sb
+            (cond ((fx< at0 0) (if (fx= f 1) 2155905152 2290649224))
+                  ((fx= f 1) (fxxor (bytes-u32-at raw (fx+ at0 (fx+ 2 (fx* 4 g)))) 2155905152))
+                  (t (bytes-u32-at raw (fx+ at0 (fx+ 2 (fx* 4 g)))))))))))
+
+  ;; Packed fp16 scales in the same row order, or nil when one is Inf or NaN. Padding rows hold zero.
+  (def qd-pack-scales ((raw str) (f i64) (n i64) (nb i64) (heads i64)) -> any
+    (let ((rows (fx* 32 (fx/ (fx+ n 31) 32))))
+      (scale-pack-loop raw f n nb heads 0 (fx* rows nb) (strbuf-new (cap (fx* 2 (fx* rows nb)))))))
+  ;; Emits one scale per step: pair, block, then the 32 rows of the pair.
+  (def- scale-pack-loop ((raw str) (f i64) (n i64) (nb i64) (heads i64) (i i64) (end i64) (sb !strbuf)) -> any
+    (if (fx>= i end) (strbuf-to-str sb)
+      (let* ((block (fxmod (fxshr i 5) nb)) (row (fx+ (fx* 32 (fx/ (fxshr i 5) nb)) (fxand i 31)))
+             (h (if (fx< row n) (bytes-u16-at raw (fx* (raw-block f) (fx+ (fx* (source-row row n heads) nb) block))) 0)))
+        (if (fx= (fxand h 31744) 31744) nil
+          (scale-pack-loop raw f n nb heads (fx+ i 1) end (strbuf-push-u16! sb h))))))
+
+  ;; Signed code of element e in block b of a packed row.
+  (def- packed-code ((w str) (f i64) (nb i64) (row i64) (b i64) (e i64)) -> i64
+    (let* ((pb (fx* 64 (groups-of f))) (base (fx* pb (fx+ (fx* 2 (fx+ (fx* (fxshr row 5) nb) b)) (fxand (fxshr row 4) 1))))
+           (x (if (fx= f 1) e (fxand e 15)))
+           (v (byte w (fx+ base (fx+ (fx* 64 (fxshr x 2)) (fx+ (fx* 4 (fxand row 15)) (fxand x 3)))))))
+      (cond ((fx= f 1) (fx- v 128)) ((fx< e 16) (fx- (fxand v 15) 8)) (t (fx- (fxshr v 4) 8)))))
+  ;; Scale of block b of a packed row.
+  (def- packed-scale ((sc str) (nb i64) (row i64) (b i64)) -> f64
+    (f16->f64 (bytes-u16-at sc (fx* 2 (fx+ (fx* 32 (fx+ (fx* (fxshr row 5) nb) b)) (fxand row 31))))))
+
+  ;; Appends one dequantized packed row as f32.
+  (def qd-row ((sb !strbuf) (w str) (sc str) (f i64) (nb i64) (row i64)) -> !strbuf (row-loop sb w sc f nb row 0 0 0.0))
+  ;; Appends one element per step and reloads the scale at each block.
+  (def- row-loop ((sb !strbuf) (w str) (sc str) (f i64) (nb i64) (row i64) (b i64) (e i64) (d f64)) -> !strbuf
+    (cond ((fx>= b nb) sb)
+          ((fx= e 32) (row-loop sb w sc f nb row (fx+ b 1) 0 0.0))
+          (t (let ((d (if (fx= e 0) (packed-scale sc nb row b) d)))
+               (row-loop (strbuf-push-u32! sb (f64->f32-bits (f64* (f64 (packed-code w f nb row b e)) d))) w sc f nb row b (fx+ e 1) d)))))
+
+  ;; Raw blocks of the llama.cpp reference quantizer for an f32 payload, or nil when a block is not finite or its
+  ;; scale leaves fp16.
+  (def qd-quantize ((data str) (f i64)) -> any
+    (let ((nb (fx/ (len data) 128))) (quantize-loop data f 0 nb (strbuf-new (cap (fx* nb (raw-block f)))))))
+  ;; Quantizes one block per step. The scale of Q4_0 keeps the sign of the largest element, which maps it to -8.
+  (def- quantize-loop ((data str) (f i64) (b i64) (nb i64) (sb !strbuf)) -> any
+    (if (fx>= b nb) (strbuf-to-str sb)
+      (let* ((i (fx* b 32)) (m (amax data 0 i (fx+ i 32) 0.0)))
+        (if (f64< m 0.0) nil
+          (let* ((d (f32r (if (fx= f 1) (f64/ m 127.0) (f64/ (if (f64= m 0.0) 0.0 (signed-max data i 0 m)) -8.0))))
+                 (h (f64->f16 d)) (id (if (f64= d 0.0) 0.0 (f32r (f64/ 1.0 d)))))
+            (if (fx= (fxand h 31744) 31744) nil
+              (let (((s1 !strbuf) (strbuf-push-u16! sb h)))
+                (quantize-loop data f (fx+ b 1) nb
+                  (cond ((not (finite-p id)) (push-zeros s1 (fx- (raw-block f) 2)))
+                        ((fx= f 1) (push-q8 s1 data i 0 id))
+                        (t (push-q4 s1 data i 0 id)))))))))))
+  ;; First element whose magnitude is m.
+  (def- signed-max ((data str) (i i64) (k i64) (m f64)) -> f64
+    (let ((x (float-at data 0 (fx+ i k)))) (if (or (f64= x m) (f64= x (f64- 0.0 m)) (fx= k 31)) x (signed-max data i (fx+ k 1) m))))
+  ;; Appends 32 signed bytes, rounding halves away from zero.
+  (def- push-q8 ((sb !strbuf) (data str) (i i64) (k i64) (id f64)) -> !strbuf
+    (if (fx= k 32) sb
+      (let* ((x (f32r (f64* (float-at data 0 (fx+ i k)) id))) (q (int (if (f64< x 0.0) (f64- x 0.5) (f64+ x 0.5)))))
+        (push-q8 (strbuf-push-byte! sb (fxand q 255)) data i (fx+ k 1) id))))
+  ;; Appends 16 nibble pairs.
+  (def- push-q4 ((sb !strbuf) (data str) (i i64) (k i64) (id f64)) -> !strbuf
+    (if (fx= k 16) sb
+      (push-q4 (strbuf-push-byte! sb (fxor (q4-code (float-at data 0 (fx+ i k)) id)
+                                           (fxshl (q4-code (float-at data 0 (fx+ i (fx+ k 16))) id) 4)))
+               data i (fx+ k 1) id)))
+  ;; Biased nibble of one element.
+  (def- q4-code ((x f64) (id f64)) -> i64
+    (let ((q (int (f32r (f64+ (f32r (f64* x id)) 8.5))))) (cond ((fx< q 0) 0) ((fx> q 15) 15) (t q))))
+
+  ;; Activation blocks of an f32 payload as (codes . scales), one byte per code and one f32 per scale. Nil when a
+  ;; block is not finite or its scale leaves fp16.
+  (def qd-acts ((data str)) -> any
+    (let* ((nb (fx/ (len data) 128))
+           (sc (act-scales data 0 nb (strbuf-new (cap (fx* 4 nb))))))
+      (if (null sc) nil (cons (act-codes data sc 0 (fx* nb 32) 0.0 (strbuf-new (cap (fx* nb 32)))) sc))))
+  ;; One fp16-rounded scale per block.
+  (def- act-scales ((data str) (b i64) (nb i64) (sb !strbuf)) -> any
+    (if (fx>= b nb) (strbuf-to-str sb)
+      (let* ((m (amax data 0 (fx* b 32) (fx* (fx+ b 1) 32) 0.0)) (h (f64->f16 (f32r (f64/ m 127.0)))))
+        (if (or (f64< m 0.0) (fx= (fxand h 31744) 31744)) nil
+          (act-scales data (fx+ b 1) nb (strbuf-push-u32! sb (f64->f32-bits (f16->f64 h))))))))
+  ;; One code per element: rint(x * (127 / amax)), or zero in a block whose scale vanished.
+  (def- act-codes ((data str) (sc str) (i i64) (n i64) (id f64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((id (cond ((not (fx= (fxand i 31) 0)) id)
+                      ((f64= (float-at sc 0 (fxshr i 5)) 0.0) 0.0)
+                      (t (f32r (f64/ 127.0 (amax data 0 i (fx+ i 32) 0.0)))))))
+        (act-codes data sc (fx+ i 1) n id
+          (strbuf-push-byte! sb (fxand (rint (f32r (f64* (float-at data 0 i) id)) -127 127) 255))))))
+
+  ;; m by n product of quantized activations and packed rows, accumulated in f32 block by block.
+  (def qd-gemm (acts (w str) (sc str) (f i64) (m i64) (n i64) (nb i64)) -> str
+    (gemm-loop (car acts) (cdr acts) w sc f n nb 0 (fx* m n) (strbuf-new (cap (fx* 4 (fx* m n))))))
+  ;; One output per step.
+  (def- gemm-loop ((qa str) (da str) (w str) (sc str) (f i64) (n i64) (nb i64) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end) (strbuf-to-str sb)
+      (gemm-loop qa da w sc f n nb (fx+ i 1) end
+        (strbuf-push-u32! sb (f64->f32-bits (dot-blocks qa da w sc f nb (fx* nb (fx/ i n)) (fxmod i n) 0 0.0))))))
+  ;; Adds one block per step: acc + isum * (dw * da), each operation rounded to f32.
+  (def- dot-blocks ((qa str) (da str) (w str) (sc str) (f i64) (nb i64) (a0 i64) (row i64) (b i64) (acc f64)) -> f64
+    (if (fx>= b nb) acc
+      (let ((scale (f32r (f64* (packed-scale sc nb row b) (float-at da 0 (fx+ a0 b)))))
+            (isum (dot-codes qa w f nb (fx* 32 (fx+ a0 b)) row b 0 0)))
+        (dot-blocks qa da w sc f nb a0 row (fx+ b 1) (f32r (f64+ acc (f32r (f64* (f64 isum) scale))))))))
+  ;; Integer dot product of one block.
+  (def- dot-codes ((qa str) (w str) (f i64) (nb i64) (a i64) (row i64) (b i64) (e i64) (acc i64)) -> i64
+    (if (fx= e 32) acc
+      (let ((q (byte qa (fx+ a e))))
+        (dot-codes qa w f nb a row b (fx+ e 1)
+          (fx+ acc (fx* (packed-code w f nb row b e) (if (fx>= q 128) (fx- q 256) q)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Parquet and Arrow columns (rt_parquet_ops.h)
+  ;;
+  ;; A reader keeps the borders of its file: a row group or a record batch decodes on its own into one View per
+  ;; column, and a read never crosses into the next one. A View stores packed little-endian values, so a raw or id
+  ;; projection is a substring and a window never walks the rows before it.
+  ;;
+  ;; The caller reads the file by ranges, so these functions work on pieces: a footer, one frame or one column chunk.
+  ;; One limit covers everything a reader holds at a time. That is its metadata, the piece just read, what decoding
+  ;; makes of it, the cached views and the outputs. Each step gets the bytes that are left as room and checks its
+  ;; size against them before it builds anything.
+  ;; -------------------------------------------------------------------------
+
+  ;; Memory limit of one reader.
+  (def reader-cap () -> i64 268435456)
+  ;; Metadata limit, the footer of a file or one message.
+  (def- meta-cap () -> i64 67108864)
+  ;; Most row groups or record batches in a file.
+  (def- group-cap () -> i64 65536)
+
+  ;; The error of a step that does not fit in the reader's memory.
+  (def memory-error () (errv "ERR_ALLOC" "columnar reader allocation or 256 MiB memory limit"))
+  ;; True for that error.
+  (def memory-error-p (got) -> bool (and (pairp got) (rterr-p (cdr got)) (equal (rterr-code (cdr got)) "ERR_ALLOC")))
+  ;; The error of a file whose metadata makes no sense.
+  (def metadata-error () (bad "invalid columnar file metadata"))
+  ;; The error of a footer or message over the metadata limit.
+  (def- metadata-size-error () (errv "ERR_UNSUPPORTED" "columnar metadata exceeds 64 MiB"))
+  ;; The error of too many row groups or record batches.
+  (def count-error () (errv "ERR_UNSUPPORTED" "columnar row-group/RecordBatch count or total row limit exceeded"))
+  ;; The error of a message that is no record batch.
+  (def ar-kind-error () (errv "ERR_UNSUPPORTED" "Arrow IPC dictionaries or variadic buffers are unsupported"))
+
+  ;; What opening a file yields: the format's own index, schema, end row of each group and the bytes they hold.
+  (struct Opened (src any) (cols (list any)) (ends i64-vec) (held i64))
+
+  ;; Bytes [a, a+n) of a buffer. A single substring ends at the 64 MiB string limit, a builder does not.
+  (def- slice-of ((x str) (a i64) (n i64)) -> str
+    (if (fx<= n (cw/string-limit)) (sub x a (fx+ a n)) (strbuf-to-str (strbuf-push-slice! (strbuf-new (cap n)) x a (fx+ a n)))))
+
+  ;; One schema column.
+  (struct Col (name str) (dtype str) (list-p bool))
+
+  ;; One decoded column of one group. ends holds items + 1 u64 byte offsets for a byte column, starts holds rows + 1
+  ;; u64 item offsets for a list column, and miss marks null items with a 1 byte (it is empty without nulls). strict
+  ;; refuses any projection of a column with nulls, as the Arrow reader does for its whole batch.
+  (struct View (rows i64) (items i64) (data str) (ends str) (starts str) (miss str) (strict bool))
+
+  ;; Schema reply tokens: hex name, dtype and list flag per column.
+  (def schema-tokens (cols) -> (list str) (schema-loop cols nil))
+  ;; Accumulates three tokens per column.
+  (def- schema-loop (cols acc)
+    (if (null cols) (reverse acc)
+      (let ((c (car cols)))
+        (schema-loop (cdr cols) (cons (if (col-list-p c) "1" "0") (cons (col-dtype c) (cons (s/bytes-to-hex (col-name c)) acc)))))))
+
+  ;; Index of the first group that ends after row, by binary search over the end rows.
+  (def group-of ((ends i64-vec) (row i64)) -> i64 (group-search ends row 0 (len ends)))
+  ;; Halves the range; empty groups are skipped because they end where they start.
+  (def- group-search ((ends i64-vec) (row i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fx/ (fx+ lo hi) 2)))
+        (if (fx<= (i64-vec-ref ends mid) row) (group-search ends row (fx+ mid 1) hi) (group-search ends row lo mid)))))
+
+  ;; Schema dtype of a Parquet leaf. Unsigned integers, dates, times and decimals share a physical type with plain
+  ;; numbers but not their meaning, so they are unsupported rather than silently reinterpreted.
+  (def- pq-dtype (leaf) -> str
+    (let* ((conv (pqm/leaf-converted leaf))
+           (odd (match (pqm/leaf-logical leaf)
+                  ((pqm/Decimal _p _s) t) ((pqm/Date) t) ((pqm/Time _u _z) t) ((pqm/Timestamp _u _z) t) ((pqm/Integer _b signed)
+                                                                                                         (not signed)) ((pqm/NullType)
+                                                                                                                        t) (_ nil))))
+      (if (or odd (fx> (pqm/leaf-rep leaf) 1) (and (fx>= conv 5) (fx<= conv 14))) "unsupported"
+        (case (pqm/leaf-type leaf) ((1) "i32") ((2) "i64") ((4) "f32") ((5) "f64") ((6) "bytes") (else "unsupported")))))
+
+  ;; Place of the footer as (ok start . bytes), from the first four and the last eight bytes of a file.
+  (def pq-footer ((head str) (tail str) (size i64)) -> any
+    (let ((n (if (and (equal head "PAR1") (fx= (len tail) 8) (string-eq-at tail 4 "PAR1")) (bytes-u32-at tail 0) 0)))
+      (cond ((or (fx= n 0) (fx> n (fx- size 12))) (metadata-error))
+            ((fx> n (meta-cap)) (metadata-size-error))
+            (t (okv (cons (fx- (fx- size 8) n) n))))))
+
+  ;; Opens a Parquet file from its footer, which starts at a file offset. The nodes of the footer are limited by the
+  ;; memory they take while it is parsed, and each column chunk counts as 256 bytes afterwards.
+  (def pq-open ((footer str) (start i64)) -> any
+    (let ((nodes (fx/ (fx- (reader-cap) (len footer)) 64)))
+      (match (pqm/open-footer-bytes footer start (if (fx< nodes 4000000) nodes 4000000))
+        ((r/Err _) (metadata-error))
+        ((r/Ok f)
+         (let* ((n (len (pq/leaves f))) (groups (pq/group-count f))
+                (held (fx+ (len footer) (fx* groups (fx+ 24 (fx* 256 n))))))
+           (cond ((fx> n 64) (errv "ERR_UNSUPPORTED" "unsupported columnar schema shape, byte order or column count"))
+                 ((fx> groups (group-cap)) (count-error))
+                 ((fx> held (reader-cap)) (memory-error))
+                 (t (okv (make-opened f (pq-cols (pq/leaves f) (fx- n 1) nil) (i64-vec-from-list (pq-ends f 0 groups 0 nil))
+                           held)))))))))
+  ;; Schema columns, named by their top-level field. Only flat fields and lists of plain values have a dtype; the
+  ;; leaves of structs and maps share one name, so none of them can stand for the field.
+  (def- pq-cols (leaves (i i64) acc)
+    (if (fx< i 0) acc
+      (let* ((l (at leaves i)) (path (pqm/leaf-path l)) (name (car path)) (listed (fx> (pqm/leaf-rep l) 0)))
+        (pq-cols leaves (fx- i 1)
+          (cons (make-col name (if (or (fx> (len path) (if listed 3 1)) (named-p leaves (fx- i 1) name) (named-p leaves (fx+ i 1) name))
+                                 "unsupported" (pq-dtype l)) listed) acc)))))
+  ;; True when leaf i exists and belongs to the named field.
+  (def- named-p (leaves (i i64) (name str)) -> bool
+    (and (fx>= i 0) (fx< i (len leaves)) (equal (car (pqm/leaf-path (at leaves i))) name)))
+  ;; End row of every group.
+  (def- pq-ends (f (g i64) (n i64) (end i64) acc)
+    (if (fx>= g n) (reverse acc)
+      (let ((e (fx+ end (pq/group-rows f g)))) (pq-ends f (fx+ g 1) n e (cons e acc)))))
+
+  ;; Place of a column chunk as (ok start . bytes).
+  (def pq-span (f (g i64) (i i64)) -> any
+    (let ((k (pq/chunk-of f g i))) (if (null k) (value-error) (okv (cons (pqm/chunk-start k) (fx- (pqm/chunk-end k) (pqm/chunk-start k)))))))
+
+  ;; Decodes column i of group g from the bytes of its chunk as (ok view . cost). The offsets of the chunk move with
+  ;; its bytes. Decoded pages and values are charged to the room while they exist, and cost is what the view keeps.
+  (def pq-view (f (g i64) (i i64) (c Col) (data str) (room i64)) -> any
+    (let ((k (pq/chunk-of f g i)))
+      (if (null k) (value-error)
+        (match (pq/decode-chunk data (rebased k (len data)) g (pq/group-rows f g) (pp/make-budget room 1048576 268435456) (pqm/file-pow2 f))
+          ((r/Err e) (if (cw/budget-error? e) (memory-error) (value-error)))
+          ((r/Ok x) (pq-pack (car x) c (pp/budget-raw (cdr x))))))))
+  ;; A chunk whose n bytes start at offset zero.
+  (def- rebased ((k pqm/Chunk) (n i64)) -> pqm/Chunk
+    (let ((start (pqm/chunk-start k)) (dict (pqm/chunk-dict k)))
+      (pqm/make-chunk (pqm/chunk-leaf k) (pqm/chunk-codec k) (pqm/chunk-count k) 0 n (fx- (pqm/chunk-data k) start)
+        (if (fx< dict 0) -1 (fx- dict start)) (pqm/chunk-raw-size k) (pqm/chunk-stats k) (pqm/chunk-encodings k) (pqm/chunk-dict-only k))))
+  ;; Packs a decoded column. A null item inside a list is a null; a null or empty list has no items. The offsets of a
+  ;; byte column come first, because a dictionary entry can repeat until its values are far larger than the file.
+  (def- pq-pack (col (c Col) (room i64)) -> any
+    (let* ((n (pq/column-count col)) (defs (pq/column-defs col)) (dt (col-dtype c)) (wide (equal dt "bytes"))
+           (least (if (col-list-p c) (fx+ (pqm/leaf-empty-def (pq/column-leaf col)) 1) 0))
+           (items (if (fx= (len defs) 0) n (count-items defs least 0 n 0)))
+           (side (fx+ (if wide (fx* 8 (fx+ items 1)) 0)
+                   (fx+ (if (col-list-p c) (fx* 8 (fx+ (pq/column-rows col) 1)) 0) (if (fx= (len defs) 0) 0 items))))
+           (ends (if (and wide (fx<= side room))
+                   (pq-byte-ends col defs least 0 n 0 (fx- room side) (strbuf-push-u64! (strbuf-new (cap (fx* 8 (fx+ items 1)))) 0))
+                   ""))
+           (size (cond ((not wide) (fx* items (type-width dt))) ((equal ends "") 0) (t (offset-at ends items)))))
+      (if (or (fx> side room) (and wide (equal ends "")) (fx> size (fx- room side))) (memory-error)
+        (okv (cons (make-view (pq/column-rows col) items (pq-values col dt defs least 0 n (strbuf-new (cap size))) ends
+                     (if (col-list-p c)
+                       (pq-starts defs least (pq/column-reps col) 0 n 0 (strbuf-new (cap (fx* 8 (fx+ (pq/column-rows col) 1))))) "")
+                     (if (fx= (len defs) 0) "" (pq-misses col defs least 0 n (strbuf-new (cap items)) nil)) nil)
+                   (fx+ side size))))))
+  ;; Bytes of one packed value of a fixed-width column.
+  (def- type-width ((dt str)) -> i64 (if (or (equal dt "i32") (equal dt "f32")) 4 8))
+  ;; True when entry k holds an item. Without definition levels every entry does.
+  (def- item-p ((defs i64-vec) (least i64) (k i64)) -> bool (or (fx= (len defs) 0) (fx>= (i64-vec-ref defs k) least)))
+  ;; Entries that hold an item.
+  (def- count-items ((defs i64-vec) (least i64) (k i64) (n i64) (acc i64)) -> i64
+    (if (fx>= k n) acc (count-items defs least (fx+ k 1) n (if (item-p defs least k) (fx+ acc 1) acc))))
+  ;; Packed values; a null item holds zero bytes of its width.
+  (def- pq-values (col (dt str) (defs i64-vec) (least i64) (k i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= k n) (strbuf-to-str sb)
+      (pq-values col dt defs least (fx+ k 1) n
+        (cond ((not (item-p defs least k)) sb)
+              ((equal dt "i32") (strbuf-push-u32! sb (pq/column-int col k)))
+              ((equal dt "i64") (strbuf-push-u64! sb (pq/column-int col k)))
+              ((equal dt "f32") (strbuf-push-u32! sb (f64->f32-bits (pq/column-float col k))))
+              ((equal dt "f64") (strbuf-push-u64! sb (f64->bits (pq/column-float col k))))
+              (t (strbuf-push-str! sb (pq/column-bytes col k)))))))
+  ;; Byte offset after each item, or "" as soon as the bytes pass limit. Reading a length copies the value, so without
+  ;; the early stop a small file with a repeated dictionary entry would cost far more work than the limit allows.
+  (def- pq-byte-ends (col (defs i64-vec) (least i64) (k i64) (n i64) (end i64) (limit i64) (sb !strbuf)) -> str
+    (cond ((fx> end limit) "")
+          ((fx>= k n) (strbuf-to-str sb))
+          ((not (item-p defs least k)) (pq-byte-ends col defs least (fx+ k 1) n end limit sb))
+          (t (let ((e (fx+ end (len (pq/column-bytes col k)))))
+               (pq-byte-ends col defs least (fx+ k 1) n e limit (strbuf-push-u64! sb e))))))
+  ;; Item offset at each row start, then the item count. A repetition level of zero starts a row.
+  (def- pq-starts ((defs i64-vec) (least i64) (reps i64-vec) (k i64) (n i64) (items i64) (sb !strbuf)) -> str
+    (if (fx>= k n) (strbuf-to-str (strbuf-push-u64! sb items))
+      (let ((starts (or (fx= (len reps) 0) (fx= (i64-vec-ref reps k) 0))))
+        (pq-starts defs least reps (fx+ k 1) n (if (item-p defs least k) (fx+ items 1) items) (if starts (strbuf-push-u64! sb items) sb)))))
+  ;; Null marks, or "" when every item is defined.
+  (def- pq-misses (col (defs i64-vec) (least i64) (k i64) (n i64) (sb !strbuf) (any-null bool)) -> str
+    (cond ((fx>= k n) (if any-null (strbuf-to-str sb) ""))
+          ((not (item-p defs least k)) (pq-misses col defs least (fx+ k 1) n sb any-null))
+          (t (let ((ok (pq/column-valid? col k)))
+               (pq-misses col defs least (fx+ k 1) n (strbuf-push-byte! sb (if ok 0 1)) (or any-null (not ok)))))))
+
+  ;; Schema dtype of an Arrow field. Only signed 32 and 64-bit integers, f32, f64 and variable-size bytes have one,
+  ;; and a dictionary column would need its indices resolved first.
+  (def- ar-dtype (f) -> str (if (null (arm/field-dict f)) (ar-type-name (arm/field-type f)) "unsupported"))
+  ;; Dtype of a plain type.
+  (def- ar-type-name (ty) -> str
+    (match ty
+      ((arm/TInt 32 t) "i32") ((arm/TInt 64 t) "i64") ((arm/TFloat 1) "f32") ((arm/TFloat 2) "f64")
+      ((arm/TUtf8) "bytes") ((arm/TLargeUtf8) "bytes") ((arm/TBinary) "bytes") ((arm/TLargeBinary) "bytes") (_ "unsupported")))
+  ;; True for Arrow list types with offsets.
+  (def- ar-list-p (ty) -> bool (match ty ((arm/TList) t) ((arm/TLargeList) t) (_ nil)))
+
+  ;; Limits of the Arrow parser. The batch and row limits have errors of their own, so they are checked here instead.
+  (def- ar-limits ((room i64)) -> arm/Limits (ar/make-limits (max-count) 100000 64 (max-count) room (meta-cap)))
+
+  ;; One message of a file without its body: kind 1 is a schema, 3 a record batch and 0 the end of a stream. meta
+  ;; counts the length prefix and the message, body the bytes behind them.
+  (struct ArFrame (kind i64) (rows i64) (meta i64) (body i64) (schema any))
+
+  ;; The length prefix of a message as (ok prefix-bytes . message-bytes), from its first bytes with left bytes to the
+  ;; end of the messages. Zero message bytes end a stream.
+  (def ar-prefix ((head str) (left i64)) -> any
+    (let* ((word (if (fx< (len head) 4) -1 (bytes-u32-at head 0))) (long (fx= word 4294967295))
+           (n (cond ((not long) word) ((fx< (len head) 8) -1) (t (bytes-u32-at head 4)))) (pre (if long 8 4)))
+      (cond ((or (fx< n 0) (fx> n (fx- left pre))) (metadata-error))
+            ((fx> n (meta-cap)) (metadata-size-error))
+            (t (okv (cons pre n))))))
+
+  ;; Parses a message whose prefix was read. Only schemas and record batches are known.
+  (def ar-frame ((data str) (pre i64) (n i64) (left i64)) -> any
+    (if (fx= n 0) (okv (make-arframe 0 0 pre 0 nil))
+      (match (arm/parse-message data pre (fx+ pre n) (ar-limits (reader-cap)))
+        ((r/Err _) (metadata-error))
+        ((r/Ok msg)
+         (let ((kind (arm/message-kind msg)) (body (arm/message-body msg)) (meta (fx+ pre n)))
+           (cond ((fx> body (fx- left meta)) (metadata-error))
+                 ((fx= kind 1)
+                  (match (arm/parse-schema (arm/message-header msg) (ar-limits (reader-cap)))
+                    ((r/Err _) (metadata-error)) ((r/Ok sc) (okv (make-arframe 1 0 meta body sc)))))
+                 ((not (fx= kind 3)) (ar-kind-error))
+                 (t (match (arm/parse-record-batch (arm/message-header msg) (ar-limits (reader-cap)))
+                      ((r/Err _) (metadata-error))
+                      ((r/Ok h) (if (or (fx> (arm/rbheader-length h) 8388608) (fx> body (reader-cap)))
+                                  (errv "ERR_UNSUPPORTED" "Arrow RecordBatch exceeds 256 MiB or 8,388,608 rows")
+                                  (okv (make-arframe 3 (arm/rbheader-length h) meta body nil))))))))))))
+
+  ;; Place of the footer of an Arrow file as (ok start . bytes), from the last ten bytes.
+  (def ar-tail ((tail str) (size i64)) -> any
+    (let ((n (if (and (fx= (len tail) 10) (string-eq-at tail 4 "ARROW1")) (bytes-u32-at tail 0) 0)))
+      (cond ((or (fx= n 0) (fx> n (fx- size 18))) (metadata-error))
+            ((fx> n (meta-cap)) (metadata-size-error))
+            (t (okv (cons (fx- (fx- size 10) n) n))))))
+  ;; Parses the footer of an Arrow file.
+  (def ar-footer ((data str)) -> any
+    (match (arm/parse-footer data 0 (len data) (ar-limits (reader-cap)))
+      ((r/Err _) (metadata-error))
+      ((r/Ok ft) (cond ((fx> (arm/block-count (arm/footer-dicts ft)) 0) (ar-kind-error))
+                       ((fx> (ar-blocks ft) (group-cap)) (count-error))
+                       (t (okv ft))))))
+  ;; Schema of a footer.
+  (def ar-footer-schema (ft) (arm/footer-schema ft))
+  ;; Record batches a footer names.
+  (def ar-blocks (ft) -> i64 (arm/block-count (arm/footer-batches ft)))
+  ;; Block i as (ok offset meta . body). Blocks go forward from last and start before end.
+  (def ar-block (ft (i i64) (last i64) (end i64)) -> any
+    (match (arm/block-at (arm/footer-batches ft) i)
+      ((r/Err _) (metadata-error))
+      ((r/Ok b) (if (or (fx< (arm/block-offset b) last) (fx> (arm/block-offset b) end)) (metadata-error)
+                  (okv (cons (arm/block-offset b) (cons (arm/block-meta b) (arm/block-body b))))))))
+
+  ;; Index of an open Arrow file: its schema with the offset and size of every record batch.
+  (struct ArSource (schema any) (offs i64-vec) (sizes i64-vec))
+  ;; Opens an Arrow file from its schema and the frames of its batches. Each batch counts as 24 bytes.
+  (def ar-opened (schema (meta i64) (offs (list i64)) (sizes (list i64)) (ends (list i64))) -> any
+    (let ((fields (arm/schema-fields schema)))
+      (if (fx> (len fields) 64) (errv "ERR_UNSUPPORTED" "unsupported columnar schema shape, byte order or column count")
+        (okv (make-opened (make-arsource schema (i64-vec-from-list offs) (i64-vec-from-list sizes)) (ar-cols fields (fx- (len fields) 1) nil)
+               (i64-vec-from-list ends) (fx+ meta (fx* 24 (len offs))))))))
+  ;; Place of record batch g as (offset . bytes).
+  (def ar-span ((src ArSource) (g i64)) (cons (i64-vec-ref (arsource-offs src) g) (i64-vec-ref (arsource-sizes src) g)))
+
+  ;; Loads some columns of a record batch from its frame as (ok batch . bytes). Buffers without compression stay in
+  ;; the frame; the others are charged to the room before they inflate.
+  (def ar-load ((src ArSource) (frame str) (cols (list i64)) (room i64)) -> any
+    (let ((lim (ar-limits room)))
+      (match (ard/read-frame frame 0 (len frame) lim)
+        ((r/Ok (ard/Framed msg body _))
+         (match (arm/parse-record-batch (arm/message-header msg) lim)
+           ((r/Err _) (value-error))
+           ((r/Ok h) (match (ard/load-batch frame body (arm/message-body msg) h (arsource-schema src) (apply vec cols) (ard/empty-dicts) lim 0
+                              (map))
+                       ((r/Err e) (if (equal e "arrow: read exceeds the materialized byte limit") (memory-error) (value-error)))
+                       ((r/Ok x) (okv x))))))
+        (_ (value-error)))))
+  ;; Schema columns. A list must have exactly one supported child.
+  (def- ar-cols (fields (i i64) acc)
+    (if (fx< i 0) acc
+      (let* ((f (at fields i)) (listed (ar-list-p (arm/field-type f))) (kids (arm/field-children f))
+             (dt (cond ((not listed) (ar-dtype f)) ((fx= (len kids) 1) (ar-dtype (at kids 0))) (t "unsupported"))))
+        (ar-cols fields (fx- i 1) (cons (make-col (arm/field-name f) dt listed) acc)))))
+
+  ;; Packs column i of a loaded batch as (ok view . cost). A null list with items counts as a null; one without items
+  ;; is just empty. The items of a list column are one run of its child, because offsets never go back.
+  (def ar-view (batch (i i64) (c Col) (room i64)) -> any
+    (let* ((rows (arm/batch-length batch)) (a (at (arm/batch-columns batch) i)) (listed (col-list-p c))
+           (w (match (arm/array-type a) ((arm/TLargeList) 8) (_ 4))) (lo (if (and listed (fx> rows 0)) (list-offset a 0 w) 0))
+           (hi (cond ((not listed) rows) ((fx> rows 0) (list-offset a rows w)) (t 0))) (from (if listed (ar/child a 0) a)) (n (fx- hi lo))
+           (dt (col-dtype c)) (wide (equal dt "bytes"))
+           (side (fx+ (if wide (fx* 8 (fx+ n 1)) 0) (fx+ (if listed (fx* 8 (fx+ rows 1)) 0) n))))
+      (cond ((or (fx< lo 0) (fx< n 0) (fx> hi (arm/array-length from))) (value-error))
+            ((fx> side room) (memory-error))
+            (t (let* ((ends (if wide (ar-byte-ends from lo hi 0 (strbuf-push-u64! (strbuf-new (cap (fx* 8 (fx+ n 1)))) 0)) ""))
+                      (size (if wide (offset-at ends n) (fx* n (type-width dt)))))
+                 (if (fx> size (fx- room side)) (memory-error)
+                   (let ((miss (ar-misses from lo hi (strbuf-new (cap n)) nil)) (lost (and listed (null-list-p a w 0 rows))))
+                     (okv (cons (make-view rows n (ar-values from dt lo hi (strbuf-new (cap size))) ends
+                                  (if listed (ar-starts a w lo 0 rows (strbuf-new (cap (fx* 8 (fx+ rows 1))))) "")
+                                  (if (and lost (equal miss "")) (bytes-byte 1) miss) t)
+                                (fx+ side size))))))))))
+  ;; Item offset of row i of a list array, or -1.
+  (def- list-offset (a (i i64) (w i64)) -> i64 (ard/offset-at (arm/array-b1 a) i w))
+  ;; Item offset at each row start, then the item count.
+  (def- ar-starts (a (w i64) (lo i64) (i i64) (rows i64) (sb !strbuf)) -> str
+    (if (fx> i rows) (strbuf-to-str sb)
+      (ar-starts a w lo (fx+ i 1) rows (strbuf-push-u64! sb (if (fx= rows 0) 0 (fx- (list-offset a i w) lo))))))
+  ;; True when a null row still spans items.
+  (def- null-list-p (a (w i64) (i i64) (rows i64)) -> bool
+    (and (fx< i rows)
+         (or (and (not (ar/valid? a i)) (fx> (list-offset a (fx+ i 1) w) (list-offset a i w))) (null-list-p a w (fx+ i 1) rows))))
+  ;; Packed values; a null item holds zero bytes of its width.
+  (def- ar-values (a (dt str) (k i64) (hi i64) (sb !strbuf)) -> str
+    (if (fx>= k hi) (strbuf-to-str sb)
+      (let ((ok (ar/valid? a k)))
+        (ar-values a dt (fx+ k 1) hi
+          (cond ((equal dt "bytes") (if ok (strbuf-push-str! sb (ar/bytes-at a k)) sb))
+                ((equal dt "i32") (strbuf-push-u32! sb (if ok (ar/int-at a k) 0)))
+                ((equal dt "i64") (strbuf-push-u64! sb (if ok (ar/int-at a k) 0)))
+                ((equal dt "f32") (strbuf-push-u32! sb (if ok (ar/float-bits a k) 0)))
+                (t (strbuf-push-u64! sb (if ok (ar/float-bits a k) 0))))))))
+  ;; Byte offset after each item.
+  (def- ar-byte-ends (a (k i64) (hi i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= k hi) (strbuf-to-str sb)
+      (let* ((span (ar/bytes-span a k)) (e (fx+ end (fx- (cdr span) (car span))))) (ar-byte-ends a (fx+ k 1) hi e (strbuf-push-u64! sb e)))))
+  ;; Null marks, or "" when every item is valid.
+  (def- ar-misses (a (k i64) (hi i64) (sb !strbuf) (any-null bool)) -> str
+    (if (fx>= k hi) (if any-null (strbuf-to-str sb) "")
+      (let ((ok (ar/valid? a k))) (ar-misses a (fx+ k 1) hi (strbuf-push-byte! sb (if ok 0 1)) (or any-null (not ok))))))
+
+  ;; One projection of a column. params holds the eight FeatPrep doubles; seed and buckets belong to the hashes.
+  (struct Projection (col i64) (mode str) (params any) (seed int) (buckets int))
+
+  ;; Bad projection syntax or a mode its column cannot take.
+  (def- bad-projection () (bad "invalid columnar command or projection"))
+  ;; The error of a null under a projection.
+  (def- null-error () (errv "ERR_UNSUPPORTED" "null value in a projected scalar or list item"))
+  ;; The error of a value that does not fit its projection.
+  (def- value-error () (bad "invalid column data, selected value or batch range"))
+
+  ;; Parses "index,mode[,parameters]" against the schema. Modes are raw, dense, ids, prep with eight IEEE bit
+  ;; patterns, mod with a bucket count, and a hash name with a seed and a bucket count.
+  (def parse-projection ((tok str) cols) -> any
+    (let* ((parts (s/split-char tok ",")) (idx (arg-u64 (car parts))) (n (len parts))
+           (c (if (and (fx>= n 2) idx (< idx (len cols))) (nth idx cols) nil)))
+      (cond
+        ((null c) (bad-projection))
+        ((equal (col-dtype c) "unsupported") (errv "ERR_UNSUPPORTED" "unsupported column type"))
+        (t
+         (let* ((mode (car (cdr parts))) (nums (args-u64 (drop parts 2))) (dt (col-dtype c)) (k (if (eq nums 'bad) -1 (len nums)))
+                (int-p (or (equal dt "i32") (equal dt "i64"))) (scalar-p (not (or (col-list-p c) (equal dt "bytes"))))
+                (hash-p (or (equal mode "xxh64") (equal mode "murmur32") (equal mode "murmur128")))
+                (params (if (and (equal mode "prep") (fx= k 8)) (f64-vec-from-list (doubles nums nil)) nil))
+                (buckets (cond ((and (equal mode "mod") (fx= k 1)) (car nums)) ((and hash-p (fx= k 2)) (nth 1 nums)) (t 0))))
+           (if (cond ((or (equal mode "raw") (equal mode "dense")) (and scalar-p (fx= k 0)))
+                     ((equal mode "ids") (and int-p (fx= k 0)))
+                     ((equal mode "prep") (and scalar-p params (fp/dense-params-valid-p params)))
+                     (t (and (> buckets 0) (<= buckets 9223372036854775807)
+                             (if hash-p (and (or int-p (equal dt "bytes")) (or (equal mode "xxh64") (<= (car nums) 4294967295)))
+                               int-p))))
+             (okv (make-projection idx mode params (if hash-p (car nums) 0) buckets))
+             (bad-projection)))))))
+  ;; Doubles from their exact 64-bit patterns.
+  (def- doubles ((bits (list int)) (acc (list f64))) -> (list f64)
+    (if (null bits) (reverse acc) (doubles (cdr bits) (cons (bits->f64 (car bits)) acc))))
+
+  ;; Bytes the outputs of rows [a, a+n) take, with the copies a matrix column goes through.
+  (def projection-cost ((c Col) (v View) (a i64) (n i64) (p Projection)) -> i64
+    (let ((mode (projection-mode p)) (raw (fx* n (type-width (col-dtype c)))))
+      (cond ((equal mode "raw") raw)
+            ((or (equal mode "dense") (equal mode "prep")) (fx+ raw (fx* 8 n)))
+            (t (fx* 8 (fx+ (fx+ n 1) (if (col-list-p c) (fx- (offset-at (view-starts v) (fx+ a n)) (offset-at (view-starts v) a)) n)))))))
+
+  ;; True when items [a, b) include a null the projection must refuse.
+  (def- null-in-p ((v View) (a i64) (b i64)) -> bool
+    (let ((m (view-miss v)))
+      (cond ((equal m "") nil) ((view-strict v) t)
+            (t (let ((p (bytes-find-byte m a 1))) (and (fx>= p 0) (fx< p b)))))))
+
+  ;; Rows [a, a+n) of a scalar column as packed values of its own dtype.
+  (def project-raw ((c Col) (v View) (a i64) (n i64)) -> any
+    (let ((w (type-width (col-dtype c))))
+      (cond ((null-in-p v a (fx+ a n)) (null-error))
+            ((fx> (fx+ a n) (view-items v)) (value-error))
+            (t (okv (sub (view-data v) (fx* a w) (fx* (fx+ a n) w)))))))
+
+  ;; Rows [a, a+n) as f32, through the FeatPrep transform when the projection carries parameters.
+  (def project-dense ((c Col) (v View) (a i64) (n i64) (p Projection)) -> any
+    (let ((raw (project-raw c v a n)) (params (projection-params p)))
+      (cond ((not (ok-p raw)) raw)
+            ((and (null params) (equal (col-dtype c) "f32")) raw)
+            (t (let ((out (dense-loop (cdr raw) (col-dtype c) params 0 n (strbuf-new (cap (fx* 4 n))))))
+                 (if (null out) (value-error) (okv out)))))))
+  ;; Converts one value per step, or gives up on a finite value that leaves f32.
+  (def- dense-loop ((data str) (dt str) params (i i64) (n i64) (sb !strbuf)) -> any
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((bits (dense-bits data dt params i)))
+        (if (fx< bits 0) nil (dense-loop data dt params (fx+ i 1) n (strbuf-push-u32! sb bits))))))
+  ;; f32 bits of value i, or -1.
+  (def- dense-bits ((data str) (dt str) params (i i64)) -> i64
+    (let* ((v (cond ((equal dt "i32") (i32-at data i)) ((equal dt "i64") (bytes-i64-at data (fx* i 8))) (t 0)))
+           (x (cond ((equal dt "f32") (float-at data 0 i)) ((equal dt "f64") (bits->f64 (bytes-u64-at data (fx* i 8)))) (t (f64 v)))))
+      (cond
+        ((not (null params))
+         (let ((y (fp/dense-transform-ref x params))) (if (finite-p y) (f64->f32-bits y) -1)))
+        ((or (equal dt "f64") (equal dt "f32"))
+         (if (and (finite-p x) (or (f64> x 340282346638528859811704183484516925440.0) (f64< x -340282346638528859811704183484516925440.0)))
+           -1
+           (f64->f32-bits x)))
+        (t (int-f32-bits v)))))
+
+  ;; Row-major matrix from column payloads of n f32 values.
+  (def interleave ((cols (list str)) (n i64)) -> str
+    (if (fx= (len cols) 1) (car cols) (interleave-loop cols cols 0 n (strbuf-new (cap (fx* 4 (fx* n (len cols))))))))
+  ;; Appends one value per step.
+  (def- interleave-loop ((cols (list str)) (left (list str)) (i i64) (n i64) (sb !strbuf)) -> str
+    (cond ((fx>= i n) (strbuf-to-str sb))
+          ((null left) (interleave-loop cols cols (fx+ i 1) n sb))
+          (t (interleave-loop cols (cdr left) i n (strbuf-push-slice! sb (car left) (fx* i 4) (fx* (fx+ i 1) 4))))))
+
+  ;; Rows [a, a+n) as (ok ids . offsets): packed i64 ids and n + 1 packed i64 offsets that start at zero.
+  (def project-csr ((c Col) (v View) (a i64) (n i64) (p Projection)) -> any
+    (let* ((starts (view-starts v)) (listed (col-list-p c)) (lo (if listed (offset-at starts a) a))
+           (hi (if listed (offset-at starts (fx+ a n)) (fx+ a n))))
+      (cond ((null-in-p v lo hi) (null-error))
+            ((fx> hi (view-items v)) (value-error))
+            (t (okv (cons (if (and (equal (projection-mode p) "ids") (equal (col-dtype c) "i64"))
+                            (slice-of (view-data v) (fx* lo 8) (fx* (fx- hi lo) 8))
+                            (id-loop v (col-dtype c) p lo hi (strbuf-new (cap (fx* 8 (fx- hi lo))))))
+                          (offset-loop starts listed a lo 0 n (strbuf-new (cap (fx* 8 (fx+ n 1)))))))))))
+  ;; Packed offset i.
+  (def- offset-at ((xs str) (i i64)) -> i64 (bytes-u64-at xs (fx* i 8)))
+  ;; Rebases the offsets of the window.
+  (def- offset-loop ((starts str) (listed bool) (a i64) (lo i64) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx> i n) (strbuf-to-str sb)
+      (offset-loop starts listed a lo (fx+ i 1) n (strbuf-push-u64! sb (if listed (fx- (offset-at starts (fx+ a i)) lo) i)))))
+  ;; Maps one item per step.
+  (def- id-loop ((v View) (dt str) (p Projection) (i i64) (hi i64) (sb !strbuf)) -> str
+    (if (fx>= i hi) (strbuf-to-str sb) (id-loop v dt p (fx+ i 1) hi (strbuf-push-u64! sb (id-value v dt p i)))))
+  ;; Identity, nonnegative modulo, or a hash of the bytes or of the little-endian i64 id reduced into the buckets.
+  (def- id-value ((v View) (dt str) (p Projection) (i i64)) -> int
+    (let ((mode (projection-mode p)) (b (projection-buckets p)) (seed (limbs (projection-seed p))))
+      (if (equal dt "bytes")
+        (bucket (fp/hash-bytes-ref (sym mode) (sub (view-data v) (offset-at (view-ends v) i) (offset-at (view-ends v) (fx+ i 1))) seed) b)
+        (let ((x (if (equal dt "i32") (i32-at (view-data v) i) (bytes-i64-at (view-data v) (fx* i 8)))))
+          (cond ((equal mode "ids") x)
+                ((equal mode "mod") (let ((m (mod x b))) (if (< m 0) (+ m b) m)))
+                (t (bucket (fp/hash-id-ref (sym mode) (limbs x) seed) b)))))))
+  ;; Low 64 bits as (lo32 . hi32).
+  (def- limbs ((v int)) -> (pair i64 i64)
+    (let ((b (bytes-u64 v))) (cons (bytes-u32-at b 0) (bytes-u32-at b 4))))
+  ;; Unsigned remainder of a hash.
+  (def- bucket ((h (pair i64 i64)) (b int)) -> int (mod (+ (* (cdr h) 4294967296) (car h)) b)))

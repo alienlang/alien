@@ -1,0 +1,1824 @@
+;;; tests/ml/rt_aln/dist_io_wire_test.aln -- Bulk I/O, safetensors, columnar, path guard, QDecode and FFI verbs
+;;; against a strict in-memory core.
+;;;
+;;; The mock core is one actor that holds tensors, host memory, blobs, files and directories. It records a fault for
+;;; an unknown op, a zero or dead handle, and any access outside a buffer, and the suite fails on the first fault,
+;;; so a handler cannot pass by ignoring what core told it. CUDA mode moves tensor bytes only through device
+;;; addresses, which makes an upload that never copies visible. An asynchronous copy reads its source late, when
+;;; something waits for it, so memory freed too early is a fault. Lockstep mode holds the ops of two callers until
+;;; both have arrived, which makes every check that is split from its update fail each time.
+;;;
+;;; Expected bytes come from three places: values written out by hand, small scatter loops that place each element
+;;; with the index formula of the consumer kernels, and FNV digests of tensors that the C runtime produced from the
+;;; same input.
+
+(import str :as s)
+(import result :as r)
+(import data.parquet_write :as pww)
+(import data.arrow_ipc_write :as aw)
+(import data.arrow_ipc_meta :as arm)
+(import data.flatbuffers :as fb)
+(import data.thrift_compact :as tc)
+(import dist_io_wire_fmt :as w)
+(import dist_io_wire :as d)
+
+;; ---------------------------------------------------------------------------
+;; Checks
+;; ---------------------------------------------------------------------------
+
+;; Fails the suite with a named message.
+(def- check ((name str) (ok bool)) -> bool
+  (if ok t (error (cat "DIST_IO_TEST FAILED: " name))))
+
+;; Readable form of a reply.
+(def- show (got) -> str
+  (if (and (pairp got) (w/rterr-p (cdr got))) (cat (d/rterr-code (cdr got)) " " (d/rterr-msg (cdr got))) (format-sexp got)))
+
+;; Fails unless two values are equal, and prints both.
+(def- same ((name str) got want) -> bool
+  (if (equal got want) t (error (cat "DIST_IO_TEST FAILED: " name ": got " (format-sexp got) " want " (format-sexp want)))))
+
+;; Unwraps an ok reply or fails with the error it carried.
+(def- must ((name str) got)
+  (if (and (pairp got) (eq (car got) 'ok)) (cdr got) (error (cat "DIST_IO_TEST FAILED: " name " -> " (show got)))))
+
+;; Fails unless a reply is an error with the named code.
+(def- fails ((name str) got (code str)) -> bool
+  (if (and (pairp got) (eq (car got) 'err) (equal (d/rterr-code (cdr got)) code)) t
+    (error (cat "DIST_IO_TEST FAILED: " name ": want " code ", got " (show got)))))
+
+;; 32-bit FNV-1a, enough to pin a tensor the C runtime produced.
+(def- fnv ((x str)) -> i64 (fnv-loop x 0 (len x) 2166136261))
+;; Folds one byte per step.
+(def- fnv-loop ((x str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (fnv-loop x (fx+ i 1) n (fxand (fx* (fxxor h (byte x i)) 16777619) 4294967295))))
+
+;; ---------------------------------------------------------------------------
+;; Strict mock core
+;; ---------------------------------------------------------------------------
+
+;; Tensors map a handle to (slot . bytes). dirs maps a path to (writable owned place). links names symlinks and
+;; devices names other non-files. oom counts allocations left before one fails, or is negative, and refuse does the
+;; same for tensor writes. A file is a string or, with holes, (size (offset . bytes) ...). copies holds the queued
+;; device copies as (address host . bytes), and stats counts the lookups of each path.
+(struct Mock
+  (next i64) (tensors (map i64 any)) (hosts (map i64 str)) (blobs (map str str)) (files (map str str))
+  (dirs (map str any)) (odd (map str sym)) (kv (map str any)) (faults (list str))
+  (cuda bool) (poisoned bool) (capturing bool) (ring any) (oom i64) (reads i64) (refuse i64) (word i64)
+  (tickets (map str any)) (copies any) (drains bool) (stats (map str i64)))
+
+;; Element width of a dtype code.
+(def- width ((dt i64)) -> i64 (case dt ((0 2 3) 4) ((1 4 5) 8) ((7 8) 2) (else 1)))
+
+;; n copies of one byte.
+(def- fill ((n i64) (b i64)) -> str
+  (if (fx<= n 64) (fill-loop n b (strbuf-new 64)) (let ((h (fill (fx/ n 2) b))) (cat h h (if (fx= (fxand n 1) 1) (bytes-byte b) "")))))
+;; Appends one byte per step.
+(def- fill-loop ((n i64) (b i64) (sb !strbuf)) -> str (if (fx<= n 0) (strbuf-to-str sb) (fill-loop (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Replaces bytes [off, off+len) of a buffer that is long enough.
+(def- splice ((old str) (off i64) (data str)) -> str (cat (sub old 0 off) data (sub old (fx+ off (len data)) (len old))))
+
+;; Records a fault and answers nil.
+(def- fault ((m Mock) (what str)) (cons (mock-with-faults m (cons what (mock-faults m))) nil))
+
+;; True when [off, off+n) lies inside a buffer of size bytes.
+(def- inside ((off i64) (n i64) (size i64)) -> bool (and (fx>= off 0) (fx>= n 0) (fx<= n size) (fx<= off (fx- size n))))
+
+;; Allocates one tensor, or answers 0 when the budget is spent.
+(def- mock-alloc ((m Mock) dt numel shape)
+  (let ((h (mock-next m)) (left (mock-oom m)))
+    (cond ((or (fx< numel 0) (fx> numel 268435456)) (fault m "allocation size"))
+          ((fx= left 0) (cons m 0))
+          (t (let ((n (fx* numel (width dt))))
+               (cons (mock-with-oom (mock-with-next (mock-with-tensors m
+                       (put (mock-tensors m) h (cons (d/make-tensorslot h dt numel n shape (mock-cuda m) 0 (if (mock-cuda m) (fx* h 1048576) 0) nil)
+                                                 (fill n 170))))
+                       (fx+ h 1)) (if (fx< left 0) left (fx- left 1))) h))))))
+
+;; Runs the queued copies in order. Their source has to exist by now.
+(def- flush ((m Mock)) -> Mock (flush-loop (mock-with-copies m nil) (reverse (mock-copies m))))
+;; Runs one copy per step.
+(def- flush-loop ((m Mock) xs) -> Mock
+  (if (null xs) m
+    (let* ((x (car xs)) (dst (car x)) (src (get-or (mock-hosts m) (car (cdr x)) nil)) (n (cdr (cdr x))))
+      (flush-loop (car (if (null src) (fault m "copy from freed host memory")
+                         (mock-write m (fx/ dst 1048576) (fxmod dst 1048576) (sub src 0 n)))) (cdr xs)))))
+
+;; Size of a file.
+(def- file-size (f) -> i64 (if (stringp f) (len f) (car f)))
+;; Bytes [off, off+n) of a file. Holes read as zeros.
+(def- file-bytes (f (off i64) (n i64)) -> str (if (stringp f) (sub f off (fx+ off n)) (overlay (fill n 0) off (cdr f))))
+;; Lays the parts of a file with holes over zeros.
+(def- overlay ((out str) (off i64) parts) -> str
+  (if (null parts) out
+    (let* ((at0 (car (car parts))) (data (cdr (car parts))) (a (if (fx> at0 off) at0 off)) (end (fx+ at0 (len data)))
+           (b (if (fx< end (fx+ off (len out))) end (fx+ off (len out)))))
+      (overlay (if (fx< a b) (splice out (fx- a off) (sub data (fx- a at0) (fx- b at0))) out) off (cdr parts)))))
+
+;; Writes tensor bytes inside the tensor.
+(def- mock-write ((m Mock) h off data)
+  (let ((g (get-or (mock-tensors m) h nil)))
+    (if (or (null g) (not (inside off (len data) (len (cdr g))))) (fault m (cat "tensor write " (str h)))
+      (cons (mock-with-tensors m (put (mock-tensors m) h (cons (car g) (splice (cdr g) off data)))) t))))
+
+;; Allocates and fills an f32 tensor.
+(def- mock-f32 ((m Mock) xs)
+  (let ((a (mock-alloc m 0 (len xs) (list (len xs))))) (cons (car (mock-write (car a) (cdr a) 0 (w/f32-payload xs))) (cdr a))))
+
+;; Plan 1 returns one f32 output. Plan 2 is a decode plan whose probe names token 10 + position, so a wrong or
+;; missing metadata update changes the tokens. Plan 3 reports its own error, plan 4 returns a NaN probe, plan 5
+;; returns no output and plan 6 poisons the session but still reports its output. Plan 7 is plan 2 with that fault.
+(def- mock-plan ((m Mock) plan inputs)
+  (cond
+    ((equal plan 1) (let ((a (mock-f32 m (list 3.0 4.0)))) (cons (car a) (cons 'ok (list (cdr a))))))
+    ((or (equal plan 2) (equal plan 4))
+     (let* ((pos (w/i32-at (cdr (get-or (mock-tensors m) (car inputs) nil)) 1))
+            (a (mock-f32 m (list (if (equal plan 2) (f64- 0.0 (f64 (fx+ 10 pos))) (f64/ 0.0 0.0)) 1.0))) (b (mock-f32 (car a) (list 0.0))))
+       (cons (car b) (cons 'ok (list (cdr a) (cdr b))))))
+    ((equal plan 5) (cons m (cons 'ok nil)))
+    ((equal plan 7) (let ((out (mock-plan m 2 inputs))) (cons (mock-with-poisoned (car out) t) (cdr out))))
+    ((equal plan 6) (let ((a (mock-f32 m (list 1.0)))) (cons (mock-with-poisoned (car a) t) (cons 'ok (list (cdr a))))))
+    (t (cons m (cons 'err (d/make-rterr "ERR_INVALID_ARG" "unknown plan"))))))
+
+;; Stat of a path. Every parent must exist, or the walk skipped a level. The content stands in for the stamp.
+(def- mock-stat ((m Mock) (path str) follow)
+  (let ((dir (get-or (mock-dirs m) path nil)) (file (get-or (mock-files m) path nil)) (odd (get-or (mock-odd m) path nil)))
+    (cond ((not (null odd)) (list odd t t nil 0))
+          ((pairp dir) (list 'dir (nth 0 dir) (nth 1 dir) (nth 2 dir) 0))
+          ((not (null file)) (list 'file t (not (s/contains path "foreign")) nil (file-size file) file))
+          ((and (s/starts-with path "/tmp/sess/") (has (mock-blobs m) (sub path 10 (len path)))) (list 'link t t nil 0))
+          (t nil))))
+
+;; Tensor ops: every handle must be live, except that a lookup may miss. Everything but a lookup waits for copies.
+(def- tensor-op ((m0 Mock) op a)
+  (let* ((m (if (eq op 'rt-tensor-get) m0 (flush m0))) (left (mock-refuse m))
+         (g (if (and (fixnump (nth 0 a)) (fx> (nth 0 a) 0)) (get-or (mock-tensors m) (nth 0 a) nil) nil)))
+    (cond ((or (not (fixnump (nth 0 a))) (fx<= (nth 0 a) 0)) (fault m (cat "handle " (str (nth 0 a)) " in " (str op))))
+          ((eq op 'rt-tensor-get) (cons m (if (null g) nil (car g))))
+          ((null g) (fault m (cat "dead handle in " (str op))))
+          ((eq op 'rt-tensor-free!) (cons (mock-with-tensors m (del (mock-tensors m) (nth 0 a))) t))
+          ((and (eq op 'rt-tensor-write!) (fx= left 0)) (cons m nil))
+          ((eq op 'rt-tensor-write!) (mock-write (mock-with-refuse m (if (fx< left 0) left (fx- left 1))) (nth 0 a) (nth 1 a) (nth 2 a)))
+          ((inside (nth 1 a) (nth 2 a) (len (cdr g))) (cons m (sub (cdr g) (nth 1 a) (fx+ (nth 1 a) (nth 2 a)))))
+          (t (fault m "tensor read range")))))
+
+;; Host memory and the device copy, which stays queued. The destination address names the tensor.
+(def- host-op ((m Mock) op a)
+  (cond
+    ((eq op 'rt-host-alloc!)
+     (let ((p (fx+ 4096 (fx* 65536 (mock-next m)))))
+       (cons (mock-with-next (mock-with-hosts m (put (mock-hosts m) p (fill (nth 0 a) 0))) (fx+ (mock-next m) 1)) p)))
+    ((eq op 'rt-host-free!) (if (has (mock-hosts m) (nth 0 a)) (cons (mock-with-hosts m (del (mock-hosts m) (nth 0 a))) t) (cons m nil)))
+    ((eq op 'rt-host-write!)
+     (let ((b (get-or (mock-hosts m) (nth 0 a) nil)))
+       (if (or (null b) (not (inside (nth 1 a) (len (nth 2 a)) (len b)))) (fault m "host write range")
+         (cons (mock-with-hosts m (put (mock-hosts m) (nth 0 a) (splice b (nth 1 a) (nth 2 a)))) t))))
+    (t
+     (let ((b (get-or (mock-hosts m) (nth 1 a) nil))
+           (h (fx/ (nth 0 a) 1048576)))
+       (cond
+         ((or (null b) (not (equal (nth 3 a) 77)) (fx> (nth 2 a) (len b)))
+          (fault m "device copy source"))
+         ((has (mock-tensors m) h)
+          (cons (mock-with-copies m (cons (cons (nth 0 a) (cons (nth 1 a) (nth 2 a))) (mock-copies m))) 0))
+         (t (fault m "device copy target")))))))
+
+;; Files and blobs. A shared buffer must be reserved before it is written; the two one-shot blobs need not be.
+(def- file-op ((m Mock) op a)
+  (let* ((name (nth 0 a)) (blob (get-or (mock-blobs m) name nil)) (file (get-or (mock-files m) name nil)))
+    (cond
+      ((eq op 'rt-path-stat)
+       (cons (mock-with-stats m (put (mock-stats m) name (fx+ (get-or (mock-stats m) name 0) 1))) (mock-stat m name (nth 1 a))))
+      ((eq op 'rt-file-read)
+       (if (or (null file) (not (inside (nth 1 a) (nth 2 a) (file-size file)))) (fault m (cat "file read " name))
+         (cons (mock-with-reads m (fx+ (mock-reads m) (nth 2 a))) (cons 'ok (file-bytes file (nth 1 a) (nth 2 a))))))
+      ((eq op 'rt-file-write-atomic!)
+       (if (s/contains name "full-disk") (cons m (cons 'err "no space")) (cons (mock-with-files m (put (mock-files m) name (nth 1 a))) (cons 'ok t))))
+      ((eq op 'rt-blob-read)
+       (cons m (if (null blob) nil (sub blob (if (fx< (nth 1 a) (len blob)) (nth 1 a) (len blob))
+                                        (if (fx< (fx+ (nth 1 a) (nth 2 a)) (len blob)) (fx+ (nth 1 a) (nth 2 a)) (len blob))))))
+      ((eq op 'rt-blob-drop!) (cons (mock-with-blobs m (del (mock-blobs m) name)) t))
+      ((eq op 'rt-blob-reserve!) (if (fx< (nth 1 a) 67108872) (fault m "blob capacity")
+                                   (cons (if (null blob) (mock-with-blobs m (put (mock-blobs m) name "")) m) t)))
+      ((and (null blob) (not (equal name "bulk-out.bin"))) (cons m nil))
+      (t (let* ((old (if (null blob) "" blob)) (need (fx+ (nth 1 a) (len (nth 2 a))))
+                (room (if (fx< (len old) need) (cat old (fill (fx- need (len old)) 0)) old)))
+           (cons (mock-with-blobs m (put (mock-blobs m) name (splice room (nth 1 a) (nth 2 a)))) t))))))
+
+;; The atomic steps, the wait for copies and the poison.
+(def- sync-op ((m Mock) op a)
+  (case op
+    ((rt-scratch-cas!) (if (fx= (mock-word m) (nth 0 a)) (cons (mock-with-word m (nth 1 a)) t) (cons m nil)))
+    ((rt-ticket-take!)
+     (if (<= (nth 1 a) (get-or (mock-tickets m) (nth 0 a) 0)) (cons m nil)
+       (cons (mock-with-tickets m (put (mock-tickets m) (nth 0 a) (nth 1 a))) t)))
+    ((rt-ticket-forget!)
+     (if (has (mock-tickets m) (nth 0 a)) (cons (mock-with-tickets m (del (mock-tickets m) (nth 0 a))) t) (cons m nil)))
+    ((rt-async-drain!) (if (mock-drains m) (cons (flush m) t) (cons m nil)))
+    (else (cons (mock-with-poisoned m t) t))))
+
+;; Test controls: they set modes and look inside without going through the contract.
+(def- control-op ((m Mock) op a)
+  (case op
+    ((cuda) (cons (mock-with-cuda m (nth 0 a)) t))
+    ((poison) (cons (mock-with-poisoned m (nth 0 a)) t))
+    ((capture) (cons (mock-with-capturing m (nth 0 a)) t))
+    ((ring) (cons (mock-with-ring m (nth 0 a)) t))
+    ((oom) (cons (mock-with-oom m (nth 0 a)) t))
+    ((refuse) (cons (mock-with-refuse m (nth 0 a)) t))
+    ((drains) (cons (mock-with-drains m (nth 0 a)) t))
+    ((place) (cons (mock-with-tensors m (put (mock-tensors m) (nth 0 a) (placed (get-or (mock-tensors m) (nth 0 a) nil) (nth 1 a)))) t))
+    ((queued) (cons m (len (mock-copies m))))
+    ((stats) (cons m (get-or (mock-stats m) (nth 0 a) 0)))
+    ((tickets) (cons m (len (map-keys (mock-tickets m)))))
+    ((poisoned-p) (cons m (mock-poisoned m)))
+    ((mkdir) (cons (mock-with-dirs m (put (mock-dirs m) (nth 0 a) (cdr a))) t))
+    ((odd) (cons (mock-with-odd m (put (mock-odd m) (nth 0 a) (nth 1 a))) t))
+    ((put-file) (cons (mock-with-files m (put (mock-files m) (nth 0 a) (nth 1 a))) t))
+    ((put-blob) (cons (mock-with-blobs m (put (mock-blobs m) (nth 0 a) (nth 1 a))) t))
+    ((get-file) (cons m (get-or (mock-files m) (nth 0 a) nil)))
+    ((get-blob) (cons m (get-or (mock-blobs m) (nth 0 a) nil)))
+    ((count) (cons m (len (map-keys (mock-tensors m)))))
+    ((hosts) (cons m (len (map-keys (mock-hosts m)))))
+    ((keys) (cons m (len (map-keys (del (mock-kv m) "dist-io")))))
+    ((reads) (cons m (mock-reads m)))
+    ((faults) (cons (mock-with-faults m nil) (mock-faults m)))
+    (else (fault m (cat "unknown op " (str op))))))
+
+;; A tensor whose slot names a host address.
+(def- placed (g (at0 i64))
+  (let ((s (car g)))
+    (cons (d/make-tensorslot (d/tensorslot-handle s) (d/tensorslot-dtype s) (d/tensorslot-numel s) (d/tensorslot-nbytes s) (d/tensorslot-shape s)
+            (d/tensorslot-is-cuda s) at0 (d/tensorslot-dev-ptr s) (d/tensorslot-pinned s)) (cdr g))))
+
+;; One core operation, returning (state . reply).
+(def- mock-op ((m Mock) op a)
+  (case op
+    ((rt-tensor-get rt-tensor-free! rt-tensor-read rt-tensor-write!) (tensor-op m op a))
+    ((rt-tensor-alloc!) (mock-alloc m (nth 0 a) (nth 1 a) (nth 2 a)))
+    ((rt-host-alloc! rt-host-free! rt-host-write! cu-memcpy-h2d-async) (host-op m op a))
+    ((rt-path-stat rt-file-read rt-file-write-atomic! rt-blob-read rt-blob-write! rt-blob-reserve! rt-blob-drop!) (file-op m op a))
+    ((rt-plan-run) (mock-plan (flush m) (nth 0 a) (nth 1 a)))
+    ((rt-scratch-cas! rt-ticket-take! rt-ticket-forget! rt-async-drain! rt-poison!) (sync-op m op a))
+    ((rt-state-get) (cons m (get-or (mock-kv m) (nth 0 a) nil)))
+    ((rt-state-put!) (cons (mock-with-kv m (if (null (nth 1 a)) (del (mock-kv m) (nth 0 a)) (put (mock-kv m) (nth 0 a) (nth 1 a)))) t))
+    ((rt-is-cuda) (cons m (mock-cuda m)))
+    ((rt-stream) (cons m 77))
+    ((rt-ring-geometry) (cons m (mock-ring m)))
+    ((rt-capturing) (cons m (mock-capturing m)))
+    ((poisoned) (cons m (mock-poisoned m)))
+    (else (control-op m op a))))
+
+;; The mock actor: one mailbox, no shared mutation anywhere else. It normally answers one op at a time. In lockstep
+;; it holds ops until one from each of width callers has arrived, and then answers them in order.
+(def- mock-loop ((m Mock) (width i64) held) !actors
+  (let* ((msg (recv)) (op (car msg)))
+    (case op
+      ((lockstep) (progn (send (car (cdr (cdr msg))) t) (mock-loop m (nth 0 (car (cdr msg))) nil)))
+      ((leave) (progn (send (car (cdr (cdr msg))) t)
+                 (if (fx>= (len held) (fx- width 1)) (mock-loop (answer m (reverse held)) (fx- width 1) nil) (mock-loop m (fx- width 1) held))))
+      (else (if (fx< (fx+ (len held) 1) width) (mock-loop m width (cons msg held)) (mock-loop (answer m (reverse (cons msg held))) width nil))))))
+;; Answers messages in order.
+(def- answer ((m Mock) msgs) !actors
+  (if (null msgs) m
+    (let* ((msg (car msgs)) (out (mock-op m (car msg) (car (cdr msg))))) (progn (send (car (cdr (cdr msg))) (cdr out)) (answer (car out) (cdr msgs))))))
+
+;; A fresh core with the session directory and /tmp.
+(def- new-mock () -> Mock
+  (make-mock 1 (map) (map) (map) (map)
+    (put (put (put (put (map) "/tmp" (list t nil nil)) "/tmp/sess" (list t t 'session)) "/tmp/sess/x" (list t t nil)) "/tmp/data" (list t t nil))
+    (map) (map) nil nil nil nil (cons 64 4194304) -1 0 -1 0 (map) nil t (map)))
+
+;; Calls the mock and waits for its reply.
+(def- call (p op args) !actors (progn (send p (list op args (self))) (recv)))
+
+;; Dispatches one verb with a whitespace-split argument line.
+(def- rpc (st (line str)) !actors
+  (let ((toks (s/split-ws line))) (d/dist-io-try-dispatch st (car toks) (cdr toks))))
+
+;; Fails on any fault the core recorded since the last call.
+(def- no-faults ((name str) p) !actors
+  (let ((xs (call p 'faults nil))) (if (null xs) t (error (cat "DIST_IO_TEST FAILED: core faults after " name ": " (format-sexp xs))))))
+
+;; Allocates a tensor with the given bytes.
+(def- tensor (p (dt i64) (data str)) !actors
+  (let* ((n (fx/ (len data) (width dt))) (h (call p 'rt-tensor-alloc! (list dt n (list n)))))
+    (progn (if (fx= n 0) nil (call p 'rt-tensor-write! (list h 0 data))) h)))
+;; Bytes of a tensor.
+(def- bytes-of (p h) !actors
+  (let ((slot (call p 'rt-tensor-get (list h)))) (if (fx= (d/tensorslot-nbytes slot) 0) ""
+                                                   (call p 'rt-tensor-read (list h 0 (d/tensorslot-nbytes slot))))))
+;; Handle in a one-word reply.
+(def- handle-in ((reply str) (i i64)) -> i64 (s/parse-int-strict (nth i (s/split-ws reply))))
+
+;; Every line must fail with one code.
+(def- all-fail (st (code str) lines) !actors
+  (if (null lines) t (progn (fails (car lines) (rpc st (car lines)) code) (all-fail st code (cdr lines)))))
+
+;; u32 words as bytes.
+(def- u32s (xs) -> str (if (null xs) "" (cat (bytes-u32 (car xs)) (u32s (cdr xs)))))
+;; u64 words as bytes.
+(def- u64s (xs) -> str (if (null xs) "" (cat (bytes-u64 (car xs)) (u64s (cdr xs)))))
+;; f32 values as bytes.
+(def- f32s (xs) -> str (w/f32-payload xs))
+
+;; ---------------------------------------------------------------------------
+;; Fixtures
+;; ---------------------------------------------------------------------------
+
+;; Frames a safetensors file from its JSON header and data.
+(def- st-file ((header str) (data str)) -> str
+  (let ((pad (fxand (fx- 0 (len header)) 7))) (cat (bytes-u64 (fx+ (len header) pad)) header (sub "        " 0 pad) data)))
+
+;; A 2x4 f32 weight, an i32 vector and a scalar.
+(def- st-image () -> str
+  (st-file (cat "{\"__metadata__\":{\"format\":\"pt\"},"
+                "\"w\":{\"dtype\":\"F32\",\"shape\":[2,4],\"data_offsets\":[0,32]},"
+                "\"ids\":{\"dtype\":\"I32\",\"shape\":[3],\"data_offsets\":[32,44]},"
+                "\"s\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[44,48]}}")
+           (cat (f32s (list 1.0 -2.0 3.0 4.0 5.0 6.0 -7.0 8.0)) (u32s (list 10 20 30)) (f32s (list 2.5)))))
+
+;; Deterministic weights: ((i * 37 + 11) mod 101 - 50) / 16, with a block of zeros at the front of row 1.
+(def- weight ((i i64) (cols i64)) -> f64
+  (if (and (fx>= i cols) (fx< i (fx+ cols 32))) 0.0 (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) 11) 101) 50)) 16.0)))
+;; First n weights of a matrix with cols columns.
+(def- weights ((n i64) (cols i64)) -> (list f64) (weights-loop (fx- n 1) cols nil))
+;; Builds the list from its end.
+(def- weights-loop ((i i64) (cols i64) acc) -> (list f64) (if (fx< i 0) acc (weights-loop (fx- i 1) cols (cons (weight i cols) acc))))
+
+;; Septet spelling of a frame, mirroring the client encoder.
+(def- septets ((frame str)) -> str
+  (let ((x (cat frame (fill (fxmod (fx- 7 (fxmod (len frame) 7)) 7) 0)))) (septet-loop x 0 (len x) (strbuf-new (len x)))))
+;; Encodes seven bytes per step.
+(def- septet-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (septet-loop x (fx+ i 7) n (septet-group (bytes-u56-at x i) 0 sb))))
+;; Appends eight marked bytes.
+(def- septet-group ((v i64) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx= k 8) sb (septet-group v (fx+ k 1) (strbuf-push-byte! sb (fxor 128 (fxand (fxshr v (fx* 7 k)) 127))))))
+
+;; One-tensor frame.
+(def- frame1 ((dt i64) (n i64) (h int) (data str)) -> str (d/dist-io-mlb1-frame (list (w/make-bulkentry dt n h data))))
+
+;; ---------------------------------------------------------------------------
+;; Registry and numerics
+;; ---------------------------------------------------------------------------
+
+;; The verb table claims exact names only and refuses to overwrite an entry.
+(def- registry (st) (!actors !try)
+  (let* ((names (d/dist-io-verb-names)) (reg (d/dist-io-register-tags! (put (map) "GEMM" 'other))))
+    (check "verb count" (fx= (len names) 42))
+    (check "owner" (and (eq (d/dist-io-verb-owner "UL_RUN_DL") 'io) (null (d/dist-io-verb-owner "SAFETENSORS_NOPE"))
+                     (null (d/dist-io-verb-owner "UPLOAD"))))
+    (check "unknown verbs fall through" (and (null (rpc st "GEMM 1 2")) (null (rpc st "SAFETENSORS_NOPE 1"))))
+    (check "tags" (and (fx= (len (map-keys reg)) 43) (eq (get-or reg "ARROW_OPEN" nil) 'io) (eq (get-or reg "GEMM" nil) 'other)))
+    (check "duplicate tag raises" (eq (at (xa-try (lambda () (d/dist-io-register-tags! (put (map) "ARROW_OPEN" 'x)))) 0) 'err))
+    (check "dtype codes" (and (fx= (d/DT-F32) 0) (fx= (d/DT-U8) 9) (equal (d/arg-dtype "bf16") 8) (null (d/arg-dtype "f8"))))
+    (same "u64 tokens" (list (d/arg-u64 "18446744073709551615") (d/arg-u64 "18446744073709551616") (d/arg-u64 "-1") (d/arg-u64 ""))
+      (list 18446744073709551615 nil nil nil))
+    (same "shape tokens" (list (d/arg-shape "s") (d/arg-shape "2x3") (d/arg-shape "2x") (d/arg-shape ""))
+      (list (cons 'ok nil) (cons 'ok (list 2 3)) nil nil))
+    (same "escapes" (list (d/arg-str "a%23b") (d/arg-str "a%2") (d/arg-str "%00") (d/arg-str "%zz")) (list "a#b" nil nil nil))))
+
+;; Rounding, special values and the finite test at the edges of each format.
+(def- numerics ()
+  (let ((bf (lambda ((bits i64)) -> i64 (w/f64->bf16 (f32-bits->f64 bits)))) (inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0)))
+    ;; 0x7f000001 is finite: it rounds down to 0x7f00. Ties go to even, and the largest f32 rounds up to infinity.
+    (same "bf16 finite" (list (bf 2130706433) (bf 2130739200) (bf 2130804736) (bf 2139095039) (bf 1065353216) (bf 3212836864))
+      (list 32512 32512 32514 32640 16256 49024))
+    (same "bf16 infinities" (list (bf 2139095040) (bf 4286578688)) (list 32640 65408))
+    (check "bf16 nan stays nan" (and (fx= (fxand (w/f64->bf16 nan) 32640) 32640) (fx> (fxand (w/f64->bf16 nan) 127) 0) (fx= (bf 2143289344) 32704)))
+    (same "bf16 subnormals" (list (bf 1) (bf 32769) (bf 65536) (bf 8323073)) (list 0 1 1 127))
+    (same "f16" (map-f16 (list 1.0 -2.0 65504.0 65519.0 65520.0 inf 0.000000059604644775390625 0.000000029802322387695312) nil)
+      (list 15360 49152 31743 31743 31744 31744 1 0))
+    (check "f16 nan" (fx= (fxand (w/f64->f16 nan) 32767) 32256))
+    (same "f32 to bf16 payload" (w/convert-floats (cat (bytes-u32 2130706433) (bytes-u32 1065353216)) 0 8) (s/hex-to-bytes "007f803f"))
+    (check "finite" (and (w/finite-p 1.0e30) (w/finite-p 1.0e300) (w/finite-p 1.7976931348623157e308) (w/finite-p -1.8e20) (w/finite-p 0.0)))
+    (check "not finite" (not (or (w/finite-p inf) (w/finite-p (f64- 0.0 inf)) (w/finite-p nan))))
+    ;; 2^53 + 2^29 + 1 rounds up in one step; through f64 the last bit would be lost and the tie would go to even.
+    (same "i64 to f32 rounds once" (list (w/int-f32-bits 9007199791611905) (w/int-f32-bits 9007199791611904) (w/int-f32-bits -9223372036854775808)
+                                     (w/int-f32-bits 16777217)) (list 1509949441 1509949440 3741319168 1266679808))))
+;; Half bits of each value.
+(def- map-f16 (xs acc) (if (null xs) (reverse acc) (map-f16 (cdr xs) (cons (w/f64->f16 (car xs)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Path guard
+;; ---------------------------------------------------------------------------
+
+;; Lexical rules, the walk on disk, and save targets.
+(def- paths (p st) !actors
+  (progn
+    (call p 'mkdir (list "/tmp/alien-ml-1000-abc" t t nil))
+    (call p 'mkdir (list "/tmp/alien-ml-notes" t t nil))
+    (call p 'mkdir (list "/tmp/.cache" t t nil))
+    (call p 'mkdir (list "/tmp/.alien-ml-init-7" t t nil))
+    (call p 'mkdir (list "/tmp/alien-ml-cache-1" t t nil))
+    (call p 'mkdir (list "/tmp/data/alias" t t 'cache))
+    (call p 'mkdir (list "/tmp/data/bind" t t 'session))
+    (call p 'mkdir (list "/tmp/data/locked" nil t nil))
+    (call p 'mkdir (list "/srv/models" t t nil))
+    (call p 'mkdir (list "/srv/kernels" t t 'cache))
+    (call p 'odd (list "/tmp/data/link" 'link))
+    (call p 'odd (list "/tmp/data/target.bin" 'link))
+    (call p 'odd (list "/tmp/data/fifo" 'other))
+    (call p 'put-file (list "/tmp/data/foreign.bin" "x"))
+    (same "allowed"
+          (list (cdr (d/dist-io-resolve-path st "x/y.bin" nil)) (cdr (d/dist-io-resolve-path st "./x//y.bin" t))
+            (cdr (d/dist-io-resolve-path st "/tmp/./data//a.bin" t)) (cdr (d/dist-io-resolve-path st "/tmp/.cache/m.bin"
+                                                                            nil)) (cdr (d/dist-io-resolve-path st "/tmp/alien-ml-notes/m.bin" t))
+                (cdr (d/dist-io-resolve-path st "/tmp/sess/x/rpc.shm" t)) (cdr (d/dist-io-resolve-path st "/tmp/data/bulk-0.bin"
+                                                                                 t)) (cdr (d/dist-io-resolve-path st "/tmp/alien-ml-cache-1/k.bin"
+                                                                                            nil)))
+          (list "/tmp/sess/x/y.bin" "/tmp/sess/x/y.bin" "/tmp/data/a.bin" "/tmp/.cache/m.bin" "/tmp/alien-ml-notes/m.bin" "/tmp/sess/x/rpc.shm"
+            "/tmp/data/bulk-0.bin" "/tmp/alien-ml-cache-1/k.bin"))
+    (denied st nil "ERR_INVALID_ARG"
+      (list "" "../etc/passwd" "x/../../y" "/etc/passwd" "/tmp/../etc/passwd" "/tmp" "x/" "x/." "/tmp/alien-ml-1000-abc/w.bin"
+        "/tmp/.alien-ml-init-7/w.bin" ".hidden" "rt.sock" "rpc.shm" (cat "a" (bytes-byte 0) "b") "/srv/models/m.bin"
+            (cat "x/" (fill 256 97)) (cat (fill 256 97) "/x")))
+    ;; The server's own files in the session directory, by relative, absolute and aliased names.
+    (denied st t "ERR_INVALID_ARG"
+      (list "rpc.shm" "other.shm" "rt.sock" "b_12.bin" "b_x.bin" "bulk-0.bin" "bulk-in.bin" "bulk-arena-out.bin" "bulk-ulbuf-3.bin"
+        "/tmp/sess/rpc.shm" "/tmp/data/bind/rpc.shm" ".hidden" "/tmp/data/.x"
+            "/tmp/alien-ml-cache-1/k.bin" "/tmp/data/alias/k.bin"))
+    ;; Missing directories, symlinks and targets that must not be replaced.
+    (denied st nil "ERR_IO" (list "nodir/y.bin" "/tmp/data/link/y.bin" "/tmp/data/fifo/y.bin"))
+    (denied st t "ERR_IO" (list "nodir/y.bin" "/tmp/data/link/y.bin" "/tmp/data/target.bin" "/tmp/data/fifo" "/tmp/data/locked/y.bin"
+                            "/tmp/data/foreign.bin" "/tmp/data/alias"))
+    (all-fail st "ERR_INVALID_ARG" (list "SAFETENSORS_SAVE_BEGIN rpc.shm" "SAFETENSORS_SAVE_BEGIN bulk-0.bin"
+                                     "SAFETENSORS_SAVE_BEGIN ../x.safetensors" "SAFETENSORS_SAVE_BEGIN x%2F..%2F..%2Fy" "SAFETENSORS_SAVE_BEGIN %zz" "SAFETENSORS_OPEN rpc.shm"))
+    (all-fail st "ERR_IO" (list "SAFETENSORS_SAVE_BEGIN nodir/x.st" "SAFETENSORS_SAVE_BEGIN /tmp/data/link/x.st"
+                            "SAFETENSORS_SAVE_BEGIN /tmp/data/target.bin" "SAFETENSORS_SAVE_BEGIN /tmp/data/locked/x.st" "SAFETENSORS_OPEN missing.st" "SAFETENSORS_OPEN /tmp/data/target.bin"))
+    (fails "device is not a file" (rpc st "SAFETENSORS_OPEN /tmp/data/fifo") "ERR_INVALID_ARG")
+    (same "no writer was opened" (nth 1 (s/split-ws (must "stat" (rpc st "SAFETENSORS_STAT")))) "open_writers=0")
+    ;; An operator root adds a tree, and unsafe mode drops the policy but not the shape checks.
+    (let ((open-roots (d/make-rtstate (d/make-rtops p "/tmp/sess" (list "" "/" "/srv/models/" "/srv/kernels") nil)))
+          (free (d/make-rtstate (d/make-rtops p "/tmp/sess" nil t))))
+      (same "operator root" (must "root" (d/dist-io-resolve-path open-roots "/srv/models/m.bin" t)) "/srv/models/m.bin")
+      (fails "a root that is the kernel cache" (d/dist-io-resolve-path open-roots "/srv/kernels/k.bin" t) "ERR_INVALID_ARG")
+      (same "reading it is fine" (must "root" (d/dist-io-resolve-path open-roots "/srv/kernels/k.bin" nil)) "/srv/kernels/k.bin")
+      (fails "slash is no root" (d/dist-io-resolve-path open-roots "/etc/passwd" nil) "ERR_INVALID_ARG")
+      (same "unsafe mode" (must "unsafe" (d/dist-io-resolve-path free "/srv/models/.m" t)) "/srv/models/.m")
+      (fails "unsafe shape" (d/dist-io-resolve-path free "/srv/models/" t) "ERR_INVALID_ARG"))
+    (no-faults "paths" p)))
+;; Every path must be refused with one code.
+(def- denied (st writing (code str) xs) !actors
+  (if (null xs) t (progn (fails (cat "path " (car xs)) (d/dist-io-resolve-path st (car xs) writing) code) (denied st writing code (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Bulk frames
+;; ---------------------------------------------------------------------------
+
+;; Writes a ticketed frame into a shared buffer at an offset, as a client would.
+(def- stage (p (name str) (off i64) ticket (frame str)) !actors
+  (let ((old (call p 'get-blob (list name)))) (check (cat "reserved " name) (stringp old))
+    (call p 'put-blob (list name (cat (sub old 0 (if (fx< off (len old)) off (len old))) (fill (if (fx< (len old) off) (fx- off (len old)) 0) 238)
+                                   (bytes-u64 ticket) frame)))))
+
+;; Every upload lane copies the right bytes, once.
+(def- uploads (p st) !actors
+  (let* ((data (u32s (list 1 2 3 4294967295))) (frame (d/dist-io-mlb1-frame (list (w/make-bulkentry 3 4 0 data) (w/make-bulkentry 9 3 0 "abc")
+                                                                              (w/make-bulkentry 0 0 0 "")))) (n (str (len frame)))
+         (big 1798425798123456789) (cap 4194304) (tail (fx+ 64 (fx- (fx- cap (len frame)) 8))))
+    ;; The frame layout is part of the wire: 8 + 3 * 32 header bytes, then payloads aligned to eight.
+    (same "frame" frame (cat "MLB1" (u32s (list 3 3 0 4 0 104 16 0 0 9 0 3 0 120 3 0 0 0 0 0 0 128 0 0 0)) data "abc" (fill 5 0)))
+    (all-fail st "ERR_INVALID_ARG" (list (cat "UPLOAD_MULTI_ARENA " n " 5") (cat "UPLOAD_MULTI_ARENA " n " 5 @9")))
+    (same "reserve" (list (must "in" (rpc st "UPLOAD_MULTI_RESERVE in 65536")) (must "out" (rpc st "UPLOAD_MULTI_RESERVE out"))) (list "" ""))
+    ;; Arena: the ticket must match, only grows, and spends itself. Nanosecond tickets are above the fixnum range.
+    (stage p "bulk-arena-in.bin" 0 big frame)
+    (fails "wrong ticket" (rpc st (cat "UPLOAD_MULTI_ARENA " n " " (str (+ big 1)))) "ERR_INVALID_ARG")
+    (uploaded p "arena" (rpc st (cat "UPLOAD_MULTI_ARENA " n " " (str big))) data)
+    (fails "replayed arena ticket" (rpc st (cat "UPLOAD_MULTI_ARENA " n " " (str big))) "ERR_INVALID_ARG")
+    (stage p "bulk-arena-in.bin" 0 (- big 1) frame)
+    (fails "older ticket" (rpc st (cat "UPLOAD_MULTI_ARENA " n " " (str (- big 1)))) "ERR_INVALID_ARG")
+    ;; Ring: the frame sits at the end of the request area, and offset zero holds the ring header.
+    (call p 'put-blob (list "rpc.shm" (cat (bytes-u64 21) frame (fill 64 0))))
+    (fails "frame at offset zero" (rpc st (cat "UPLOAD_MULTI_RING " n " 21")) "ERR_INVALID_ARG")
+    (stage p "rpc.shm" tail 21 frame)
+    (uploaded p "ring" (rpc st (cat "UPLOAD_MULTI_RING " n " 21")) data)
+    (fails "replayed ring ticket" (rpc st (cat "UPLOAD_MULTI_RING " n " 21")) "ERR_INVALID_ARG")
+    (fails "ring lane limit" (rpc st "UPLOAD_MULTI_RING 262145 22") "ERR_INVALID_ARG")
+    (call p 'ring (list (cons 64 (fx+ (len frame) 135))))
+    (fails "ring without room" (rpc st (cat "UPLOAD_MULTI_RING " n " 22")) "ERR_INVALID_ARG")
+    (call p 'ring (list nil))
+    (fails "no ring" (rpc st (cat "UPLOAD_MULTI_RING " n " 22")) "ERR_INVALID_ARG")
+    (call p 'ring (list (cons 64 cap)))
+    ;; Text and blob lanes. A blob is gone after one request, whatever its result.
+    (uploaded p "text" (d/dist-io-try-dispatch st "UPLOAD_MULTI_TEXT" (list n (septets frame))) data)
+    (fails "bad septets" (rpc st (cat "UPLOAD_MULTI_TEXT " n " abc")) "ERR_PARSE")
+    (fails "text limit" (rpc st "UPLOAD_MULTI_TEXT 65537 abc") "ERR_INVALID_ARG")
+    (call p 'put-blob (list "bulk-in.bin" frame))
+    (uploaded p "blob" (rpc st (cat "UPLOAD_MULTI " n)) data)
+    (fails "blob is consumed" (rpc st (cat "UPLOAD_MULTI " n)) "ERR_IO")
+    (call p 'put-blob (list "bulk-in.bin" (cat frame "x")))
+    (fails "blob length" (rpc st (cat "UPLOAD_MULTI " n)) "ERR_IO")
+    (all-fail st "ERR_PARSE" (list "UPLOAD_MULTI" "UPLOAD_MULTI 7" "UPLOAD_MULTI 67108865" "UPLOAD_MULTI 64 1" "UPLOAD_MULTI_ARENA 64"
+                               "UPLOAD_MULTI_ARENA 64 x" "UPLOAD_MULTI_ARENA 64 1 65" "UPLOAD_MULTI_ARENA 64 1 @0"
+                                   "UPLOAD_MULTI_RING 64 1 2" "UPLOAD_MULTI_INTO_ARENA_OVERLAP 64 1 32" "UPLOAD_MULTI_RESERVE" "UPLOAD_MULTI_RESERVE up" "UPLOAD_MULTI_RESERVE in 67108865" "UPLOAD_MULTI_PROFILE x"))
+    (no-faults "uploads" p)))
+;; Checks the two payloads of an upload reply and frees the tensors.
+(def- uploaded (p (name str) got (data str)) !actors
+  (let ((hs (s/split-ws (must name got))))
+    (same (cat name " count") (len hs) 3)
+    (same (cat name " words") (bytes-of p (s/parse-int-strict (nth 0 hs))) data)
+    (same (cat name " bytes") (bytes-of p (s/parse-int-strict (nth 1 hs))) "abc")
+    (same (cat name " dtype") (d/tensorslot-dtype (call p 'rt-tensor-get (list (s/parse-int-strict (nth 0 hs))))) 3)
+    (free-each p hs)))
+;; Frees handles from a reply.
+(def- free-each (p hs) !actors (if (null hs) t (progn (call p 'rt-tensor-free! (list (s/parse-int-strict (car hs)))) (free-each p (cdr hs)))))
+
+;; Hostile frames are refused as a whole with the code of their first defect.
+(def- hostile (p st) !actors
+  (let* ((a (tensor p 0 (f32s (list 1.0 2.0)))) (b (tensor p 0 (f32s (list 3.0 4.0)))) (two (f32s (list 8.0 9.0))) (live (call p 'count nil))
+         (desc (lambda (dt rsv num off nb h) (cat (u32s (list dt rsv)) (bytes-u64 num) (u32s (list off nb)) (bytes-u64 h)))))
+    (refused p st
+      (list
+        (list "ERR_PARSE" "UPLOAD_MULTI" (cat "MLB2" (bytes-u32 1) (fill 32 0)))
+        (list "ERR_PARSE" "UPLOAD_MULTI" (cat "MLB1" (bytes-u32 0) (fill 32 0)))
+        (list "ERR_PARSE" "UPLOAD_MULTI" (cat "MLB1" (bytes-u32 257) (fill 32 0)))
+        (list "ERR_PARSE" "UPLOAD_MULTI" (cat "MLB1" (bytes-u32 2) (fill 32 0)))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI" (cat "MLB1" (bytes-u32 1) (desc 10 0 0 40 0 0)))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI" (cat "MLB1" (bytes-u32 1) (desc 0 1 0 40 0 0)))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI" (cat "MLB1" (bytes-u32 1) (desc 0 0 4611686018427387905 40 4 0) "abcd"))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI" (cat "MLB1" (bytes-u32 1) (desc 0 0 1 44 4 0) "abcdefgh"))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI" (cat "MLB1" (bytes-u32 1) (desc 0 0 2 40 8 0) "abcd"))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI" (cat "MLB1" (bytes-u32 1) (desc 0 0 1 40 4 7) "abcd"))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI" (cat "MLB1" (bytes-u32 1) (desc 0 0 1 40 4 0) "abcdXXXX"))
+        (list "ERR_STALE_HANDLE" "UPLOAD_MULTI_INTO" (frame1 0 2 0 two))
+        (list "ERR_STALE_HANDLE" "UPLOAD_MULTI_INTO" (frame1 0 2 999 two))
+        (list "ERR_STALE_HANDLE" "UPLOAD_MULTI_INTO" (frame1 0 2 18446744073709551615 two))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI_INTO" (frame1 3 2 a two))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI_INTO" (frame1 0 1 a (f32s (list 8.0))))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI_INTO" (d/dist-io-mlb1-frame (list (w/make-bulkentry 0 2 b two) (w/make-bulkentry 0 2 b two))))
+        ;; A stale target in front of a malformed descriptor is reported first, and a valid one in front is not written.
+        (list "ERR_STALE_HANDLE" "UPLOAD_MULTI_INTO" (cat "MLB1" (bytes-u32 2) (desc 0 0 2 72 8 999) (desc 11 0 0 80 0 b) two))
+        (list "ERR_INVALID_ARG" "UPLOAD_MULTI_INTO" (cat "MLB1" (bytes-u32 2) (desc 0 0 2 72 8 a) (desc 11 0 0 80 0 b) two))))
+    (same "targets untouched" (list (bytes-of p a) (bytes-of p b)) (list (f32s (list 1.0 2.0)) (f32s (list 3.0 4.0))))
+    ;; An allocation that fails half way frees the tensors before it.
+    (call p 'oom (list 1))
+    (refused p st (list (list "ERR_OOM" "UPLOAD_MULTI" (d/dist-io-mlb1-frame (list (w/make-bulkentry 0 2 0 two) (w/make-bulkentry 0 2 0 two))))))
+    (call p 'oom (list -1))
+    (same "nothing leaked" (call p 'count nil) live)
+    (same "parsed" (len (must "parse" (d/dist-io-mlb1-parse (frame1 0 2 7 two)))) 1)
+    (fails "parse" (d/dist-io-mlb1-parse "MLB1") "ERR_PARSE")
+    (no-faults "hostile frames" p)))
+;; Sends each frame through the blob lane and checks its code.
+(def- refused (p st cases) !actors
+  (if (null cases) t
+    (let ((c (car cases)))
+      (call p 'put-blob (list "bulk-in.bin" (nth 2 c)))
+      (fails (cat (nth 1 c) " " (s/bytes-to-hex (nth 2 c))) (rpc st (cat (nth 1 c) " " (str (len (nth 2 c))))) (nth 0 c))
+      (refused p st (cdr cases)))))
+
+;; Downloads carry the exact frame, and a newer download retires the receipt and the view of an older one.
+(def- downloads (p st) !actors
+  (let* ((da (f32s (list 1.0 2.0 3.0))) (a (tensor p 0 da)) (b (tensor p 9 "xyz")) (hs (cat (str a) " " (str b)))
+         (frame (d/dist-io-mlb1-frame (list (w/make-bulkentry 0 3 a da) (w/make-bulkentry 9 3 b "xyz")))) (n (str (len frame))))
+    (same "blob" (list (must "blob" (rpc st (cat "DOWNLOAD_MULTI " hs))) (call p 'get-blob (list "bulk-out.bin"))) (list n frame))
+    (same "a shorter blob replaces a longer one" (list (must "blob" (rpc st (cat "DOWNLOAD_MULTI " (str b))))
+                                                   (call p 'get-blob (list "bulk-out.bin"))) (list "43" (frame1 9 3 b "xyz")))
+    (same "inline" (must "inline" (rpc st (cat "DOWNLOAD_MULTI_INLINE " hs))) (cat frame "."))
+    (same "arena" (must "arena" (rpc st (cat "DOWNLOAD_MULTI_ARENA " hs))) n)
+    (same "arena bytes" (call p 'get-blob (list "bulk-arena-out.bin")) (cat (bytes-u64 1) frame))
+    ;; Async receipts.
+    (same "async" (must "async" (rpc st (cat "DOWNLOAD_MULTI_ARENA_ASYNC " hs))) (cat n " 1"))
+    (fails "wrong token" (rpc st "DOWNLOAD_MULTI_ARENA_WAIT 9") "ERR_INVALID_ARG")
+    (same "wait" (must "wait" (rpc st "DOWNLOAD_MULTI_ARENA_WAIT 1")) (cat n " 1"))
+    (fails "a token joins once" (rpc st "DOWNLOAD_MULTI_ARENA_WAIT 1") "ERR_INVALID_ARG")
+    (same "nothing pending" (must "wait" (rpc st "DOWNLOAD_MULTI_ARENA_WAIT")) "0")
+    (must "second" (rpc st (cat "DOWNLOAD_MULTI_ARENA_ASYNC " hs)))
+    (must "third" (rpc st (cat "DOWNLOAD_MULTI_ARENA_ASYNC " (str b))))
+    (fails "async retires async" (rpc st "DOWNLOAD_MULTI_ARENA_WAIT 2") "ERR_INVALID_ARG")
+    (same "newest token" (must "wait" (rpc st "DOWNLOAD_MULTI_ARENA_WAIT 3")) "43 3")
+    (must "fourth" (rpc st (cat "DOWNLOAD_MULTI_ARENA_ASYNC " hs)))
+    (must "overwrite" (rpc st (cat "DOWNLOAD_MULTI_ARENA " (str b))))
+    (fails "arena retires async" (rpc st "DOWNLOAD_MULTI_ARENA_WAIT 4") "ERR_INVALID_ARG")
+    (same "stamps only grow" (sub (call p 'get-blob (list "bulk-arena-out.bin")) 0 8) (bytes-u64 6))
+    (must "fifth" (rpc st (cat "DOWNLOAD_MULTI_ARENA_ASYNC " hs)))
+    (must "blob keeps receipts" (rpc st (cat "DOWNLOAD_MULTI " (str b))))
+    (same "wait without a token" (must "wait" (rpc st "DOWNLOAD_MULTI_ARENA_WAIT")) n)
+    (all-fail st "ERR_PARSE" (list "DOWNLOAD_MULTI" "DOWNLOAD_MULTI x" "DOWNLOAD_MULTI_ARENA -1" "DOWNLOAD_MULTI_ARENA_ASYNC"
+                               "DOWNLOAD_MULTI_ARENA_WAIT 0" "DOWNLOAD_MULTI_ARENA_WAIT 1 2" "DOWNLOAD_MULTI_ARENA_WAIT x"))
+    (all-fail st "ERR_STALE_HANDLE" (list "DOWNLOAD_MULTI 0" "DOWNLOAD_MULTI 18446744073709551615" (cat "DOWNLOAD_MULTI_ARENA " (str a) " 999")
+                                      "DOWNLOAD_MULTI_ARENA_ASYNC 999" "DOWNLOAD_MULTI_INLINE 999"))
+    (call p 'ring (list nil))
+    (fails "inline needs the ring" (rpc st (cat "DOWNLOAD_MULTI_INLINE " hs)) "ERR_UNSUPPORTED")
+    (call p 'ring (list (cons 64 4194304)))
+    ;; An inline reply over 32 KiB goes to the arena, and a frame over 64 MiB is refused before any byte is read.
+    (let ((big (tensor p 9 (fill 40000 7))) (huge (call p 'rt-tensor-alloc! (list 9 67108864 (list 67108864)))))
+      (same "inline fallback" (must "inline" (rpc st (cat "DOWNLOAD_MULTI_INLINE " (str big)))) "40040")
+      (must "sixth" (rpc st (cat "DOWNLOAD_MULTI_ARENA_ASYNC " hs)))
+      (must "fallback again" (rpc st (cat "DOWNLOAD_MULTI_INLINE " (str big))))
+      (fails "inline fallback retires async" (rpc st "DOWNLOAD_MULTI_ARENA_WAIT 6") "ERR_INVALID_ARG")
+      (same "fallback bytes" (fnv (sub (call p 'get-blob (list "bulk-arena-out.bin")) 8 40048)) (fnv (frame1 9 40000 big (fill 40000 7))))
+      (fails "too large" (rpc st (cat "DOWNLOAD_MULTI " (str huge))) "ERR_TOO_LARGE")
+      (call p 'rt-tensor-free! (list huge)))
+    ;; Profile counts only while it is on.
+    (must "reset" (rpc st "UPLOAD_MULTI_PROFILE reset"))
+    (must "counted" (rpc st (cat "DOWNLOAD_MULTI_ARENA " (str b))))
+    (same "profile" (must "profile" (rpc st "UPLOAD_MULTI_PROFILE")) "0 0 0 0 0 0 / 1 0 0 0 0 0")
+    (same "a reset does not restart stamps" (bytes-u64-at (call p 'get-blob (list "bulk-arena-out.bin")) 0) 11)
+    (no-faults "downloads" p)))
+
+;; Staged parts, upload buffers, and the fused upload, run and download verb.
+(def- fused (p st) !actors
+  (let* ((a (tensor p 0 (f32s (list 1.0 2.0)))) (two (f32s (list 8.0 9.0))) (frame (frame1 0 2 a two)) (n (str (len frame)))
+         (live (call p 'count nil))
+         (into (cat "UPLOAD_MULTI_INTO_ARENA " n " 1800000000000000000 ")))
+    ;; Part one carries the table only. The table is a snapshot, so a peer cannot swap the target afterwards.
+    (stage p "bulk-arena-in.bin" 0 1800000000000000000 (sub frame 0 40))
+    (same "part" (must "part" (rpc st (cat into "40"))) "")
+    (same "no byte moved yet" (bytes-of p a) (f32s (list 1.0 2.0)))
+    (stage p "bulk-arena-in.bin" 0 1800000000000000000 (cat (sub (frame1 0 2 999 two) 0 40) two))
+    (same "last part" (must "last" (rpc st (cat into n))) (str a))
+    (same "staged bytes" (bytes-of p a) two)
+    (fails "staged ticket is spent" (rpc st (cat into n)) "ERR_INVALID_ARG")
+    ;; Another verb abandons an in-place stage, and the ticket stays spent.
+    (stage p "bulk-arena-in.bin" 0 1800000000000000001 (frame1 0 2 a (f32s (list 5.0 5.0))))
+    (must "part" (rpc st (cat "UPLOAD_MULTI_INTO_ARENA " n " 1800000000000000001 40")))
+    (must "other verb" (rpc st "SAFETENSORS_STAT"))
+    (fails "abandoned stage" (rpc st (cat "UPLOAD_MULTI_INTO_ARENA " n " 1800000000000000001")) "ERR_INVALID_ARG")
+    (same "abandoned bytes" (bytes-of p a) two)
+    ;; Fused verb. Plan 1 returns [3, 4].
+    (let* ((uid (must "ulbuf" (rpc st "UPLOAD_MULTI_RESERVE ulbuf 64"))) (name (cat "bulk-ulbuf-" uid ".bin"))
+           (run (lambda ((mode str) (ticket str) (rest str)) (cat "UL_RUN_DL " mode " " n " " ticket " @" uid " " rest)))
+           (new (f32s (list 6.0 7.0))) (stamp0 (bytes-u64-at (call p 'get-blob (list "bulk-arena-out.bin")) 0)))
+      (stage p name 0 5 (frame1 0 2 a new))
+      (must "async" (rpc st (cat "DOWNLOAD_MULTI_ARENA_ASYNC " (str a))))
+      (let ((toks (s/split-ws (must "sync" (rpc st (run "sync" "5" (cat "1 1 " (str a))))))))
+        (same "sync reply" (list (len toks) (nth 0 toks) (nth 1 toks) (nth 2 toks)) (list 4 "48" (str (fx+ stamp0 2)) "1"))
+        (same "sync frame" (sub (call p 'get-blob (list "bulk-arena-out.bin")) 8 56)
+          (frame1 0 2 (s/parse-int-strict (nth 3 toks)) (f32s (list 3.0 4.0)))))
+      (fails "fused run retires async" (rpc st "DOWNLOAD_MULTI_ARENA_WAIT 1") "ERR_INVALID_ARG")
+      (same "sync upload" (bytes-of p a) new)
+      (same "outputs released" (call p 'count nil) live)
+      (fails "fused ticket is spent" (rpc st (run "sync" "5" "1 0")) "ERR_INVALID_ARG")
+      ;; Pipe replies one step late, drain collects the last, and an upload may not hit a pending output.
+      (stage p name 0 6 (frame1 0 2 a two))
+      (same "first pipe step" (must "pipe" (rpc st (run "pipe" "6" "1 0"))) "0 0 0")
+      (let ((pending (fx- (call p 'rt-host-alloc! (list 1 t)) 4096)))
+        (stage p name 0 7 (frame1 0 2 (fx- (fx/ pending 65536) 1) two))
+        (fails "pending output is no target" (rpc st (run "pipe" "7" "1 0")) "ERR_INVALID_ARG"))
+      (stage p name 0 8 (frame1 0 2 a two))
+      (same "second pipe step" (nth 2 (s/split-ws (must "pipe" (rpc st (run "pipe" "8" "1 0"))))) "1")
+      (same "drain" (nth 2 (s/split-ws (must "drain" (rpc st "UL_RUN_DL drain")))) "1")
+      (same "empty drain" (must "drain" (rpc st "UL_RUN_DL drain")) "0 0 0")
+      ;; A failing plan keeps its own code and leaves no output behind.
+      (stage p name 0 9 (frame1 0 2 a two))
+      (must "pipe" (rpc st (run "pipe" "9" "1 0")))
+      (stage p name 0 10 (frame1 0 2 a two))
+      (fails "plan error" (rpc st (run "pipe" "10" "3 0")) "ERR_INVALID_ARG")
+      (same "failed step releases outputs" (call p 'count nil) live)
+      (stage p name 0 11 (frame1 0 2 a two))
+      (fails "plan without outputs" (rpc st (run "sync" "11" "5 0")) "ERR_INVALID_ARG")
+      (all-fail st "ERR_PARSE" (list "UL_RUN_DL" "UL_RUN_DL drain 1" (run "sync" "12" "1 1") (run "sync" "12" "1 1 -1") (run "poll" "12" "1 0")
+                                 (run "sync" "x" "1 0") (cat "UL_RUN_DL sync " n " 12 48 1 0") (run "sync" "12" "x 0")))
+      ;; A removed buffer frees its slot.
+      (call p 'rt-blob-drop! (list name))
+      (reserve-many p st 33)
+      (fails "released buffer" (rpc st (run "sync" "13" "1 0")) "ERR_INVALID_ARG"))
+    (no-faults "fused" p)))
+;; Reserves n buffers and removes each again.
+(def- reserve-many (p st (n i64)) !actors
+  (if (fx<= n 0) t (progn (call p 'rt-blob-drop! (list (cat "bulk-ulbuf-" (must "ulbuf" (rpc st "UPLOAD_MULTI_RESERVE ulbuf")) ".bin")))
+                     (reserve-many p st (fx- n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Safetensors
+;; ---------------------------------------------------------------------------
+
+;; Opens a file that must parse and returns its id.
+(def- opened (p st (name str) (image str)) !actors
+  (progn (call p 'put-file (list (cat "/tmp/sess/" name) image)) (nth 0 (s/split-ws (must name (rpc st (cat "SAFETENSORS_OPEN " name)))))))
+
+;; Lookup, listing and loads on a CPU session. Replies match what the C runtime sends for the same file.
+(def- st-loads (p st) !actors
+  (let* ((fid (opened p st "model.st" (st-image))) (base (fx- (len (st-image)) 48)) (keys (call p 'keys nil)))
+    (same "list" (must "list" (rpc st (cat "SAFETENSORS_LIST " fid " 0 100"))) "3 3 0:w:F32:2x4:32 1:ids:I32:3:12 2:s:F32:s:4")
+    (same "page" (must "page" (rpc st (cat "SAFETENSORS_LIST " fid " 1 1"))) "3 2 1:ids:I32:3:12")
+    (same "empty pages" (list (must "past" (rpc st (cat "SAFETENSORS_LIST " fid " 9 1"))) (must "zero" (rpc st (cat "SAFETENSORS_LIST " fid " 1 0"))))
+      (list "3 9" "3 1"))
+    (same "to the end" (must "end" (rpc st (cat "SAFETENSORS_LIST " fid " 2 18446744073709551615"))) "3 3 2:s:F32:s:4")
+    (same "info" (list (must "s" (rpc st (cat "SAFETENSORS_INFO " fid " s"))) (must "#1" (rpc st (cat "SAFETENSORS_INFO " fid " #1"))))
+          (list (cat "2 F32 0 s 4 " (str (fx+ base 44))) (cat "1 I32 1 3 12 " (str (fx+ base 32)))))
+    ;; A scalar has one element.
+    (let* ((h (handle-in (must "scalar" (rpc st (cat "SAFETENSORS_LOAD " fid " s raw"))) 0)) (slot (call p 'rt-tensor-get (list h))))
+      (same "scalar" (list (d/tensorslot-numel slot) (d/tensorslot-shape slot) (bytes-of p h)) (list 1 nil (f32s (list 2.5)))))
+    (let ((h (handle-in (must "load" (rpc st (cat "SAFETENSORS_LOAD " fid " w f32"))) 0))
+          (i (handle-in (must "load" (rpc st (cat "SAFETENSORS_LOAD " fid " #1 raw"))) 0)))
+      (same "loaded bytes" (list (bytes-of p h) (bytes-of p i)) (list (f32s (list 1.0 -2.0 3.0 4.0 5.0 6.0 -7.0 8.0)) (u32s (list 10 20 30)))))
+    (let ((h (tensor p 0 (f32s (list 0.0 0.0 0.0)))) (i (tensor p 2 (u32s (list 1 2 3)))))
+      (same "into" (list (must "into" (rpc st (cat "SAFETENSORS_LOAD_INTO " fid " s " (str h) " 2"))) (bytes-of p h))
+        (list "" (f32s (list 0.0 0.0 2.5))))
+      (all-fail st "ERR_INVALID_ARG" (list (cat "SAFETENSORS_LOAD_INTO " fid " s " (str h) " 3") (cat "SAFETENSORS_LOAD_INTO " fid " w " (str h) " 0")
+                                       (cat "SAFETENSORS_LOAD_INTO " fid " s " (str h) " 1152921504606846975")
+                                           (cat "SAFETENSORS_LOAD_INTO " fid " s " (str h)
+                                             " 18446744073709551615") "SAFETENSORS_LOAD 99 w raw" "SAFETENSORS_LIST 99" "SAFETENSORS_CLOSE x"))
+      (all-fail st "ERR_DTYPE" (list (cat "SAFETENSORS_LOAD_INTO " fid " s " (str i) " 0") (cat "SAFETENSORS_LOAD " fid " w i32")
+                                 (cat "SAFETENSORS_LOAD " fid " ids f32") (cat "SAFETENSORS_LOAD_SLICE_INTO " fid " w " (str h) " 0 1 0 2")))
+      (all-fail st "ERR_STALE_HANDLE" (list (cat "SAFETENSORS_LOAD_INTO " fid " s 999 0") (cat "SAFETENSORS_LOAD_INTO " fid " s 0 0")
+                                        (cat "SAFETENSORS_LOAD_INTO " fid " s " (str h) " x") (cat "SAFETENSORS_LOAD_SLICE_INTO " fid
+                                                                                                " w 999 0 1 0 2")
+                                            (cat "SAFETENSORS_LOAD_QUANT_W4 " fid " 0 " (str h) " 0 32 w") (cat "SAFETENSORS_LOAD_QUANT_W4_SLICE " fid
+                                                                                                             " 999 " (str h) " 32 0 1 0 2 w")))
+      (all-fail st "ERR_UNSUPPORTED" (list (cat "SAFETENSORS_LOAD " fid " w f16")
+                                       (cat "SAFETENSORS_LOAD_QUANT_W4 " fid " " (str h) " " (str i)
+                                         " 0 32 w") (cat "SAFETENSORS_LOAD_QUANT_W4_SLICE " fid " " (str h) " " (str i) " 32 0 1 0 2 w"))))
+    (all-fail st "ERR_NOT_FOUND" (list (cat "SAFETENSORS_INFO " fid " nope") (cat "SAFETENSORS_INFO " fid " #3")
+                                   (cat "SAFETENSORS_INFO " fid " %23" "1") (cat "SAFETENSORS_LOAD " fid " nope raw") (cat "SAFETENSORS_LOAD_INTO "
+                                                                                                                        fid " nope 1 0")))
+    (all-fail st "ERR_PARSE" (list "SAFETENSORS_OPEN" "SAFETENSORS_OPEN a b" "SAFETENSORS_LIST" (cat "SAFETENSORS_LIST " fid)
+                               (cat "SAFETENSORS_LIST " fid " 0 -1") (cat "SAFETENSORS_INFO " fid) (cat "SAFETENSORS_LOAD " fid
+                                                                                                     " w f99") (cat "SAFETENSORS_LOAD " fid " w")
+                                   (cat "SAFETENSORS_LOAD_INTO " fid " w") (cat "SAFETENSORS_LOAD_SLICE_INTO " fid
+                                                                             " w 1 0 1 0 -2") (cat "SAFETENSORS_LOAD_QUANT_W4 " fid
+                                                                                                " 1 2 0 32") (cat "SAFETENSORS_LOAD_QUANT_W4_SLICE "
+                                                                                                               fid " 1 2 32 0 1 0 2") (cat "SAFETENSORS_CLOSE " fid " 1")))
+    (call p 'oom (list 0))
+    (fails "load without memory" (rpc st (cat "SAFETENSORS_LOAD " fid " w raw")) "ERR_OOM")
+    (call p 'oom (list -1))
+    (must "close" (rpc st (cat "SAFETENSORS_CLOSE " fid)))
+    (fails "closed" (rpc st (cat "SAFETENSORS_LIST " fid " 0 1")) "ERR_INVALID_ARG")
+    (check "close removes every key" (fx< (call p 'keys nil) (fx- keys 7)))
+    (no-faults "loads" p)))
+
+;; Header rules: each defect alone makes a file unusable.
+(def- st-headers (p st) !actors
+  (let ((one (lambda ((entry str) (data str)) -> str (st-file (cat "{\"a\":" entry "}") data))))
+    (same "accepted" (list (header-ok p st (one "{\"dtype\":\"U8\",\"shape\":[],\"data_offsets\":[0,1]}" "x")) (header-ok p st (st-file "{}" ""))
+                       (header-ok p st (one "{\"dtype\":\"F32\",\"shape\":[1099511627776,0],\"data_offsets\":[0,0]}" ""))
+                           (header-ok p st
+                             (st-file "{\"b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]},\"z\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[1,1]},\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}" "xy")))
+          (list "1" "0" "1" "3"))
+    (bad-headers p st
+      (list "" "1234567" (cat (bytes-u64 100) "{}") (cat (bytes-u64 1) "{") (cat (bytes-u64 18446744073709551615) "{}") (st-file "{}" "x")
+        (st-file "[]" "") (st-file "{\"a\":1}" "")
+            (st-file "{\"__metadata__\":{\"k\":1}}" "") (one "{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,1]}"
+                                                          "x") (one "{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}" "xy")
+            (one "{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,2]}" "xy") (one "{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}"
+                                                                                   "xy") (one "{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,0]}" "x")
+            (one "{\"dtype\":\"Q8\",\"shape\":[1],\"data_offsets\":[0,1]}" "x") (one "{\"dtype\":\"U8\",\"shape\":1,\"data_offsets\":[0,1]}"
+                                                                                  "x") (one "{\"dtype\":\"U8\",\"shape\":[1.0],\"data_offsets\":[0,1]}" "x")
+            (one "{\"dtype\":\"U8\",\"shape\":[-1],\"data_offsets\":[0,1]}" "x") (one "{\"dtype\":\"U8\",\"data_offsets\":[0,1]}"
+                                                                                   "x") (one "{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],\"x\":1}" "x")
+            (one "{\"dtype\":\"U8\",\"shape\":[1,1,1,1,1,1,1,1,1],\"data_offsets\":[0,1]}"
+              "x") (one "{\"dtype\":\"U8\",\"shape\":[4294967296,4294967296,0],\"data_offsets\":[0,0]}" "")
+            (st-file "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}"
+              "x")
+            (st-file (cat "{\"a" (bytes-byte 255) "\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}")
+              "x") (st-file "{\"a\\u0000\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}" "x")))
+    (same "no file left open" (nth 0 (s/split-ws (must "stat" (rpc st "SAFETENSORS_STAT")))) "open_files=0")))
+;; Opens and closes a good file and returns its tensor count.
+(def- header-ok (p st (image str)) !actors
+  (progn (call p 'put-file (list "/tmp/sess/h.st" image))
+         (let ((toks (s/split-ws (must "header" (rpc st "SAFETENSORS_OPEN h.st"))))) (must "close" (rpc st (cat "SAFETENSORS_CLOSE " (nth 0 toks))))
+           (nth 1 toks))))
+;; Every image must be refused.
+(def- bad-headers (p st images) !actors
+  (if (null images) t
+    (progn (call p 'put-file (list "/tmp/sess/h.st" (car images)))
+      (fails (cat "header " (format-sexp (car images))) (rpc st "SAFETENSORS_OPEN h.st") "ERR_INVALID_ARG") (bad-headers p st (cdr images)))))
+
+;; A sharded model: index order, shard confinement and tensors that are not where the index says.
+(def- st-index (p st) !actors
+  (let* ((shard (lambda ((name str) (data str)) -> str (st-file (cat "{\"" name "\":{\"dtype\":\"U8\",\"shape\":[" (str (len data))
+                                                                  "],\"data_offsets\":[0," (str (len data)) "]}}") data)))
+         (index (lambda ((body str)) -> str (cat "{\"metadata\":{\"weight_map\":{\"x\":\"y\"}},\"weight_map\":{" body "}}"))))
+    (call p 'put-file (list "/tmp/sess/x/s1.st" (shard "b" "hello")))
+    (call p 'put-file (list "/tmp/sess/x/s2.st" (shard "a" "worlds")))
+    (call p 'put-file (list "/tmp/sess/x/i.json" (index "\"b\":\"s1.st\",\"a\":\"s2.st\"")))
+    (let* ((toks (s/split-ws (must "index" (rpc st "SAFETENSORS_OPEN_INDEX x/i.json")))) (fid (nth 0 toks)))
+      (same "index reply" (cdr toks) (list "2" "11" (str (fx+ (bytes-u32-at (shard "b" "hello") 0) (bytes-u32-at (shard "a" "worlds") 0)))))
+      (same "index order" (must "list" (rpc st (cat "SAFETENSORS_LIST " fid " 0 9"))) "2 2 0:b:U8:5:5 1:a:U8:6:6")
+      (same "second shard" (bytes-of p (handle-in (must "load" (rpc st (cat "SAFETENSORS_LOAD " fid " a raw"))) 0)) "worlds")
+      (must "close" (rpc st (cat "SAFETENSORS_CLOSE " fid))))
+    (bad-index p st "ERR_INVALID_ARG" (list "{}" "[1]" (index "") (index "\"b\":\"../s1.st\"") (index "\"b\":\"..\"") (index "\"b\":\"\"")
+                                        (index "\"b\":7") (index "\"nope\":\"s1.st\"") "{\"weight_map\":{\"b\":\"s1.st\"},\"extra\":1}" "{\"weight_map\":[]}"))
+    (bad-index p st "ERR_IO" (list (index "\"b\":\"missing.st\"")))
+    (same "file table size" (open-many p st 16 nil) 16)
+    (no-faults "index" p)))
+;; Every index must be refused with one code.
+(def- bad-index (p st (code str) xs) !actors
+  (if (null xs) t (progn (call p 'put-file (list "/tmp/sess/x/i.json" (car xs)))
+                    (fails (cat "index " (car xs)) (rpc st "SAFETENSORS_OPEN_INDEX x/i.json") code) (bad-index p st code (cdr xs)))))
+;; Fills the file table, checks that the next open is refused, and closes everything.
+(def- open-many (p st (n i64) ids) !actors
+  (if (fx> n 0) (open-many p st (fx- n 1) (cons (opened p st "m.st" (st-image)) ids))
+    (progn (fails "file table" (rpc st "SAFETENSORS_OPEN m.st") "ERR_OOM") (close-many st ids) (len ids))))
+;; Closes files.
+(def- close-many (st ids) !actors (if (null ids) t (progn (must "close" (rpc st (cat "SAFETENSORS_CLOSE " (car ids)))) (close-many st (cdr ids)))))
+
+;; Saving: exact bytes, checks at each step, and nothing written on failure.
+(def- st-saves (p st) !actors
+  (let* ((a (tensor p 0 (f32s (list 1.0 2.0 3.0 4.0)))) (b (tensor p 6 (s/hex-to-bytes "010001"))) (c (tensor p 8 (u32s (list 131073))))
+         (e (tensor p 0 (f32s (list 9.0)))) (keys (call p 'keys nil))
+         (wid (must "begin" (rpc st "SAFETENSORS_SAVE_BEGIN x/out.st"))) (add (lambda ((spec str) (h i64))
+                                                                                (cat "SAFETENSORS_SAVE_ADD " wid " " spec " " (str h)))))
+    (same "adds" (list (must "w" (rpc st (add "w:2x2" a))) (must "name" (rpc st (add "a%22b%5C%0A%C3%A9" b))) (must "bf" (rpc st (add "bf:1x2" c)))
+                   (must "s" (rpc st (add "s:s" e)))) (list "" "" "" ""))
+    (all-fail st "ERR_INVALID_ARG" (list (add "w" a) (add "z:2x" a) (add "%FF" a) (add "%zz" a) (add "__metadata__" a) (add ":2" a)
+                                     (add "z:1x1x1x1x1x1x1x1x4" a) (cat "SAFETENSORS_SAVE_ADD 99 z "
+                                                                     (str a)) "SAFETENSORS_SAVE_COMMIT 99" "SAFETENSORS_SAVE_ABORT x"))
+    (all-fail st "ERR_STALE_HANDLE" (list (add "z" 999) (add "z" 0) (cat "SAFETENSORS_SAVE_ADD " wid " z x")))
+    (all-fail st "ERR_PARSE" (list (cat "SAFETENSORS_SAVE_ADD " wid " z") "SAFETENSORS_SAVE_BEGIN" "SAFETENSORS_SAVE_COMMIT"
+                               (cat "SAFETENSORS_SAVE_ABORT " wid " 1")))
+    ;; 331 bytes with this digest is the file the C runtime writes for the same four tensors.
+    (same "commit" (must "commit" (rpc st (cat "SAFETENSORS_SAVE_COMMIT " wid))) "331")
+    (same "saved bytes" (fnv (call p 'get-file (list "/tmp/sess/x/out.st"))) 4062005456)
+    (same "saved header" (sub (call p 'get-file (list "/tmp/sess/x/out.st")) 8 118)
+      "{\"__metadata__\":{\"format\":\"pt\",\"writer\":\"alien-ml\"},\"w\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]},\"a")
+    (fails "writer is gone" (rpc st (add "z" a)) "ERR_INVALID_ARG")
+    (same "commit removes every key" (call p 'keys nil) keys)
+    ;; Reading the file back gives the same tensors.
+    (let ((fid (nth 0 (s/split-ws (must "reopen" (rpc st "SAFETENSORS_OPEN x/out.st"))))))
+      (same "round trip" (list (bytes-of p (handle-in (must "w" (rpc st (cat "SAFETENSORS_LOAD " fid " w raw"))) 0))
+                           (bytes-of p (handle-in (must "name" (rpc st (cat "SAFETENSORS_LOAD " fid " a%22b%5C%0A%C3%A9 raw"))) 0))
+                               (bytes-of p (handle-in (must "bf" (rpc st (cat "SAFETENSORS_LOAD " fid " #2 raw"))) 0)) (bytes-of p
+                                                                                                                         (handle-in (must "s" (rpc st (cat "SAFETENSORS_LOAD " fid " s raw"))) 0)))
+            (list (f32s (list 1.0 2.0 3.0 4.0)) (s/hex-to-bytes "010001") (u32s (list 131073)) (f32s (list 9.0))))
+      (must "close" (rpc st (cat "SAFETENSORS_CLOSE " fid))))
+    ;; Commit reports what became wrong since the adds, and never touches the file.
+    (let ((gone (tensor p 0 (f32s (list 1.0)))))
+      (commit-fails st "ERR_INVALID_ARG" "x/no.st" (cat "z:3 " (str a)))
+      (commit-fails st "ERR_IO" "x/full-disk.st" (cat "z " (str a)))
+      (let ((w2 (must "begin" (rpc st "SAFETENSORS_SAVE_BEGIN x/no.st"))))
+        (must "add" (rpc st (cat "SAFETENSORS_SAVE_ADD " w2 " z " (str gone))))
+        (call p 'rt-tensor-free! (list gone))
+        (fails "freed slot" (rpc st (cat "SAFETENSORS_SAVE_COMMIT " w2)) "ERR_STALE_HANDLE")))
+    (same "no partial file" (list (call p 'get-file (list "/tmp/sess/x/no.st")) (call p 'get-file (list "/tmp/sess/x/full-disk.st"))) (list nil nil))
+    (let ((ids (list (must "1" (rpc st "SAFETENSORS_SAVE_BEGIN a1")) (must "2" (rpc st "SAFETENSORS_SAVE_BEGIN a2"))
+                 (must "3" (rpc st "SAFETENSORS_SAVE_BEGIN a3")) (must "4" (rpc st "SAFETENSORS_SAVE_BEGIN a4")))))
+      (fails "writer table" (rpc st "SAFETENSORS_SAVE_BEGIN a5") "ERR_OOM")
+      (abort-many st ids))
+    (same "abort removes every key" (call p 'keys nil) keys)
+    (no-faults "saves" p)))
+;; Opens a writer, adds one tensor and expects the commit to fail.
+(def- commit-fails (st (code str) (path str) (spec str)) !actors
+  (let ((wid (must "begin" (rpc st (cat "SAFETENSORS_SAVE_BEGIN " path))))) (must "add" (rpc st (cat "SAFETENSORS_SAVE_ADD " wid " " spec)))
+    (fails path (rpc st (cat "SAFETENSORS_SAVE_COMMIT " wid)) code)))
+;; Aborts writers.
+(def- abort-many (st ids) !actors (if (null ids) t (progn (must "abort" (rpc st (cat "SAFETENSORS_SAVE_ABORT " (car ids))))
+                                                     (abort-many st (cdr ids)))))
+
+;; ---------------------------------------------------------------------------
+;; W4T
+;; ---------------------------------------------------------------------------
+
+;; Reference code of one weight: rint(w / scale) clamped to [-8, 7], plus 8, with the group scale in f32.
+(def- ref-code (xs (cols i64) (group i64) (r i64) (c i64)) -> i64
+  (let ((scale (ref-scale xs cols group r (fx/ c group))))
+    (if (f64= scale 0.0) 8
+      (let* ((q (f32-bits->f64 (f64->f32-bits (f64/ (at xs (fx+ (fx* r cols) c)) scale)))) (lo (f64-floor q)) (d (f64- q lo)) (n (int lo))
+             (k (if (or (f64> d 0.5) (and (f64= d 0.5) (not (fx= (fxmod n 2) 0)))) (fx+ n 1) n)))
+        (fx+ 8 (cond ((fx< k -8) -8) ((fx> k 7) 7) (t k)))))))
+;; Reference scale of group g in row r.
+(def- ref-scale (xs (cols i64) (group i64) (r i64) (g i64)) -> f64
+  (f32-bits->f64 (f64->f32-bits (f64/ (ref-max xs (fx+ (fx* r cols) (fx* g group)) group 0.0) 7.0))))
+;; Largest magnitude of n weights.
+(def- ref-max (xs (i i64) (n i64) (m f64)) -> f64
+  (if (fx<= n 0) m (let* ((x (at xs i)) (a (if (f64< x 0.0) (f64- 0.0 x) x))) (ref-max xs (fx+ i 1) (fx- n 1) (if (f64> a m) a m)))))
+
+;; Scatters the codes with the index the W4T product kernels read them back with: word ((row / 8 * tiles + tile) *
+;; 128 + (row mod 8) * 16 + (k / 2 mod 4) * 4 + k / 32 mod 4) and nibble (k mod 2) * 4 + k / 8 mod 4.
+(def- ref-packed (xs (rows i64) (cols i64) (group i64) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (fx>= i (fx* rows cols)) out
+    (let* ((r (fx/ i cols)) (c (fxmod i cols)) (tiles (fx/ (fx+ cols 127) 128))
+           (word (fx+ (fx* 128 (fx+ (fx* (fx/ r 8) tiles) (fx/ c 128)))
+                   (fx+ (fx* 16 (fxmod r 8)) (fx+ (fx* 4 (fxmod (fx/ c 2) 4)) (fxmod (fx/ c 32) 4)))))
+           (sh (fx+ (fx* 16 (fxmod c 2)) (fx* 4 (fxmod (fx/ c 8) 4)))) (old (i64-vec-ref out word)))
+      (ref-packed xs rows cols group (fx+ i 1) (i64-vec-set out word (fx+ old (fxshl (ref-code xs cols group r c) sh)))))))
+;; Words as bytes.
+(def- words-str ((v i64-vec) (i i64) (sb !strbuf)) -> str (if (fx>= i (len v)) (strbuf-to-str sb)
+                                                            (words-str v (fx+ i 1) (strbuf-push-u32! sb (i64-vec-ref v i)))))
+;; Reference row-major code words.
+(def- ref-codes (xs (rows i64) (cols i64) (group i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (fx* rows cols)) (strbuf-to-str sb)
+    (let ((c (lambda ((k i64)) -> i64 (ref-code xs cols group (fx/ (fx+ i k) cols) (fxmod (fx+ i k) cols)))))
+      (ref-codes xs rows cols group (fx+ i 2) (strbuf-push-byte! sb (fx+ (c 0) (fx* 16 (c 1))))))))
+;; Reference scales.
+(def- ref-scales (xs (rows i64) (cols i64) (group i64)) -> str (f32s (scale-list xs cols group (fx- (fx* rows (fx/ cols group)) 1) nil)))
+;; Builds the list from its end.
+(def- scale-list (xs (cols i64) (group i64) (i i64) acc) -> (list f64)
+  (let ((per (fx/ cols group))) (if (fx< i 0) acc (scale-list xs cols group (fx- i 1)
+                                                    (cons (ref-scale xs cols group (fx/ i per) (fxmod i per)) acc)))))
+;; Integers 0..n-1.
+(def- range0 ((n i64)) -> (list i64) (range-loop (fx- n 1) nil))
+;; Builds the list from its end.
+(def- range-loop ((i i64) acc) -> (list i64) (if (fx< i 0) acc (range-loop (fx- i 1) (cons i acc))))
+
+;; W4 loads on a CUDA session: exact packed words, codes and scales, whole, sliced and joined from two sources.
+(def- st-quant (p st) !actors
+  (let* ((rows 18) (cols 192) (xs (apply vec (weights (fx* rows cols) cols))) (data (f32s (weights (fx* rows cols) cols)))
+         (image (st-file "{\"m\":{\"dtype\":\"F32\",\"shape\":[18,192],\"data_offsets\":[0,13824]},\"v\":{\"dtype\":\"F32\",\"shape\":[32],\"data_offsets\":[13824,13952]},\"nan\":{\"dtype\":\"F32\",\"shape\":[1,32],\"data_offsets\":[13952,14080]},\"h\":{\"dtype\":\"F16\",\"shape\":[1,32],\"data_offsets\":[14080,14144]},\"e\":{\"dtype\":\"F32\",\"shape\":[1099511627776,0],\"data_offsets\":[14144,14144]}}"
+                         (cat data (fill 128 0) (bytes-u32 2143289344) (fill 124 0)
+                           (w/convert-floats (f32s (weights 32 999)) 0 7)))) (nw (fx* 32 (fx/ 256 8))))
+    (call p 'cuda (list t))
+    (let* ((fid (opened p st "q.st" image)) (packed (tensor p 3 (fill (fx* 4 nw) 85))) (scales (tensor p 0 (fill (fx* 4 (fx* rows 3)) 85)))
+           (codes (tensor p 3 (fill (fx* rows 96) 85)))
+           (verb (cat "SAFETENSORS_LOAD_QUANT_W4 " fid " ")) (slice (cat "SAFETENSORS_LOAD_QUANT_W4_SLICE " fid " ")) (h3 (cat (str packed) " "
+                                                                                                                            (str scales) " " (str codes)))
+           (want (words-str (ref-packed xs rows cols 64 0 (i64-vec-make nw 0)) 0 (strbuf-new 64))) (want-codes (ref-codes xs rows cols 64 0
+                                                                                                                 (strbuf-new 64))) (want-scales (ref-scales xs rows cols 64)))
+      ;; A refused request leaves every slot as it was, whichever check fails.
+      (all-fail st "ERR_INVALID_ARG"
+        (list (cat verb h3 " 32 m") (cat verb h3 " 128 m") (cat verb h3 " 16 m") (cat verb h3 " -64 m") (cat verb h3 " 64 v")
+          (cat verb (str packed) " " (str scales) " " (str scales) " 64 m") (cat verb h3 " 64 m m")
+              (cat verb (str scales) " " (str packed) " " (str codes) " 64 m") (cat verb h3 " 64 m@0:0:0:64") (cat verb h3
+                                                                                                                " 64 m@17:2:0:64") (cat verb h3
+                                                                                                                                     " 64 m@0:1:160:64") (cat verb h3 " 32 m nan") (cat verb h3 " 32 nan") (cat verb h3 " 64 e")
+              (cat slice (str codes) " " (str scales) " 64 18446744073709551615 2 0 64 m") (cat slice (str codes) " " (str scales)
+                                                                                             " 64 0 1 0 32 m") (cat slice (str codes) " " (str codes)
+                                                                                                                 " 64 0 18 0 192 m") (cat slice (str codes) " " (str scales) " 32 0 1 0 32 v")))
+      (all-fail st "ERR_NOT_FOUND" (list (cat verb h3 " 64 nope") (cat verb h3 " 64 m@1:2:3")
+                                     (cat slice (str codes) " " (str scales) " 64 0 1 0 64 m@0:1:0:64")))
+      (same "slots untouched" (list (bytes-of p packed) (bytes-of p scales) (bytes-of p codes))
+        (list (fill (fx* 4 nw) 85) (fill (fx* 4 (fx* rows 3)) 85) (fill (fx* rows 96) 85)))
+      (same "quantize" (must "w4" (rpc st (cat verb h3 " 64 m"))) "")
+      (same "packed words" (bytes-of p packed) want)
+      (same "row-major codes" (bytes-of p codes) want-codes)
+      (same "scales" (bytes-of p scales) want-scales)
+      ;; Digests from a thread-by-thread transcription of the quantize and pack kernels, made outside this suite.
+      (same "kernel digests" (list (fnv (bytes-of p packed)) (fnv (bytes-of p codes)) (fnv (bytes-of p scales)))
+        (list 664660684 1708686033 1458769446))
+      ;; The same rows from two windows give the same tensor.
+      (call p 'rt-tensor-write! (list packed 0 (fill (fx* 4 nw) 0)))
+      (same "two windows" (must "w4" (rpc st (cat verb (str packed) " " (str scales) " 0 64 m@0:5:0:192 #0@5:13:0:192"))) "")
+      (same "joined words" (bytes-of p packed) want)
+      ;; A slice takes i32 or u32 codes in row-major order.
+      (let ((c2 (tensor p 2 (fill 32 0))) (s2 (tensor p 0 (fill 8 0))))
+        (same "slice" (must "slice" (rpc st (cat slice (str c2) " " (str s2) " 32 3 2 64 32 m"))) "")
+        (let ((sub-xs (apply vec (append (row-part xs (fx+ (fx* 3 cols) 64) 32) (row-part xs (fx+ (fx* 4 cols) 64) 32)))))
+          (same "slice bytes" (list (bytes-of p c2) (bytes-of p s2))
+            (list (ref-codes sub-xs 2 32 32 0 (strbuf-new 64)) (ref-scales sub-xs 2 32 32)))))
+      ;; Half precision sources and conversion are exact.
+      (let ((p1 (tensor p 3 (fill 1024 1))) (s1 (tensor p 0 (fill 4 1))) (hx (apply vec (weights 32 999))))
+        (same "f16 source" (must "w4" (rpc st (cat verb (str p1) " " (str s1) " 0 32 h"))) "")
+        (same "f16 words" (list (bytes-of p p1) (bytes-of p s1))
+          (list (words-str (ref-packed hx 1 32 32 0 (i64-vec-make 256 0)) 0 (strbuf-new 64)) (ref-scales hx 1 32 32)))
+        (same "f16 to f32" (bytes-of p (handle-in (must "load" (rpc st (cat "SAFETENSORS_LOAD " fid " h f32"))) 0)) (f32s (weights 32 999))))
+      (st-windows p st fid data)
+      (must "close" (rpc st (cat "SAFETENSORS_CLOSE " fid)))
+      (call p 'cuda (list nil))
+      (no-faults "quantize" p))))
+;; n weights from position i.
+(def- row-part (xs (i i64) (n i64)) -> (list f64) (if (fx<= n 0) nil (cons (at xs i) (row-part xs (fx+ i 1) (fx- n 1)))))
+
+;; Slices into CUDA slots. An empty window fails at once, even over 2^40 rows.
+(def- st-windows (p st (fid str) (data str)) !actors
+  (let* ((h (tensor p 0 (fill 24 0))) (verb (cat "SAFETENSORS_LOAD_SLICE_INTO " fid " ")) (row (fx* 192 4)))
+    (same "slice" (must "slice" (rpc st (cat verb "m " (str h) " 1 2 40 3"))) "")
+    (same "slice bytes" (bytes-of p h) (cat (sub data (fx+ row 160) (fx+ row 172)) (sub data (fx+ (fx* 2 row) 160) (fx+ (fx* 2 row) 172))))
+    (all-fail st "ERR_INVALID_ARG" (list (cat verb "e " (str h) " 0 1099511627776 0 0") (cat verb "m " (str h) " 0 0 0 3")
+                                     (cat verb "m " (str h) " 0 18 0 0") (cat verb "m " (str h) " 0 3 0 3") (cat verb "m " (str h)
+                                                                                                              " 17 2 0 3") (cat verb "m " (str h)
+                                                                                                                             " 1152921504606846975 1 0 3")
+                                         (cat verb "m " (str h) " 0 1 18446744073709551615 1") (cat "SAFETENSORS_LOAD_QUANT_W4 " fid " " (str h) " "
+                                                                                                 (str (tensor p 0
+                                                                                                        (fill 4 0))) " 0 32 e@0:1099511627776:0:0")))
+    (fails "slice of a vector" (rpc st (cat verb "v " (str h) " 0 1 0 1")) "ERR_DTYPE")
+    (same "empty window" (w/st-slice (car (w/stfile-entries (must "parse"
+                                                              (w/st-parse (st-file "{\"e\":{\"dtype\":\"F32\",\"shape\":[1099511627776,0],\"data_offsets\":[0,0]}}" "") "x")))) "" 0 1099511627776 0 0) "")))
+
+;; ---------------------------------------------------------------------------
+;; Columnar readers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps a writer result.
+(def- built (x) (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Five rows in groups of two, with a null in the last row of k.
+(def- parquet-image () -> str
+  (built (pww/write (list (pww/int64-column "id" (i64-vec-from-list (list 1 -2 9007199791611905 4 5)) nil)
+                          (pww/float-column "x" (f64-vec-from-list (list 1.5 2.5 3.5 4.5 5.5)) nil)
+                          (pww/string-column "name" (list "a" "bb" "" "dddd" "e") nil)
+                          (pww/int32-column "k" (i64-vec-from-list (list 7 -8 9 10 11)) (list t t t t nil))
+                          (pww/double-column "d" (f64-vec-from-list (list 1.0 2.0 1.0e300 4.0 5.0)) nil)
+                          (pww/bool-column "b" (list t nil t nil t) nil)) 0 2)))
+
+;; Batches of three, zero, two and two rows, with a null empty list in the first and null items in the last.
+(def- arrow-image () -> str
+  (built (aw/write-stream (aw/schema (list (aw/field "id" (arm/TInt 64 t) t nil)
+                                       (aw/field "tags" (arm/TList) t (list (aw/field "item" (arm/TInt 32 t) t nil)))) nil)
+           (list (arrow-batch (list 4 5 6) nil (list 0 2 2 3) (list 10 11 12) nil (list t nil t)) (arrow-batch nil nil (list 0) nil nil nil)
+                 (arrow-batch (list 7 8) nil (list 0 1 3) (list 20 21 22) nil nil) (arrow-batch (list 1 2) (list t nil) (list 0 1 2) (list 1 2)
+                                                                                     (list t nil) nil))
+           (aw/default-options))))
+;; One batch from ids and list items with their validity.
+(def- arrow-batch (ids id-ok offsets items item-ok list-ok)
+  (aw/batch (len ids) (list (built (aw/int-array (arm/TInt 64 t) ids id-ok))
+                        (built (aw/list-array (arm/TList) (built (aw/int-array (arm/TInt 32 t) items item-ok)) offsets list-ok)))))
+
+;; Bytes behind each handle of a batch reply after the row count: the matrix, then values and offsets per
+;; projection. The tensors are freed, so a leak shows in the live count.
+(def- batch-bytes (p st (line str)) !actors
+  (let ((toks (s/split-ws (must line (rpc st line)))))
+    (cons (nth 0 toks) (cons (nth 2 toks) (append (taken p (list (nth 1 toks))) (triple-bytes p (w/drop toks 3)))))))
+;; Values, count and offsets of each triple.
+(def- triple-bytes (p toks) !actors
+  (if (null toks) nil
+    (let* ((v (taken p (list (nth 0 toks)))) (o (taken p (list (nth 2 toks)))))
+      (append v (append (list (nth 1 toks)) (append o (triple-bytes p (w/drop toks 3))))))))
+;; Reads and frees tensors; handle 0 gives no entry.
+(def- taken (p toks) !actors
+  (if (or (null toks) (equal (car toks) "0")) nil
+    (let* ((h (s/parse-int-strict (car toks))) (b (bytes-of p h))) (progn (call p 'rt-tensor-free! (list h)) (cons b (taken p (cdr toks)))))))
+
+;; Parquet projections and row-group borders. Every byte below is what the C runtime returns for this file.
+(def- parquet (p st) !actors
+  (let ((live (call p 'count nil)) (keys (call p 'keys nil))
+        (prep "1,prep,0,13837309855095848960,9094988921128908188,0,4607182418800017408,13835058055282163712,4611686018427387904,4517329193108106637"))
+    (call p 'put-file (list "/tmp/sess/x/a.parquet" (parquet-image)))
+    (let* ((rid (must "open" (rpc st (cat "PARQUET_OPEN " (s/bytes-to-hex "x/a.parquet"))))) (at-row (cat "PARQUET_READ_BATCH " rid " ")))
+      (same "schema" (must "schema" (rpc st (cat "PARQUET_SCHEMA " rid)))
+        "5 6 6964 i64 0 78 f32 0 6e616d65 bytes 0 6b i32 0 64 f64 0 62 unsupported 0")
+      ;; A read stops at the border of its row group, and the next one starts there.
+      (same "group 0" (batch-bytes p st (cat at-row "0 10 0,ids 1,dense 2,xxh64,7,16 0,raw"))
+            (list "2" "1" (f32s (list 1.5 2.5)) (u64s (list 1 -2)) "2" (u64s (list 0 1 2)) (u64s (list 5 15)) "2" (u64s (list 0 1 2))
+              (u64s (list 1 -2)) "2"))
+      (same "tail of group 0" (batch-bytes p st (cat at-row "1 10 0,raw 3,dense 1,dense")) (list "1" "2" (f32s (list -8.0 2.5)) (u64s (list -2)) "1"))
+      ;; The matrix keeps i64 values that need one exact rounding, and prep takes 64-bit patterns with the top bits set.
+      (same "group 1" (batch-bytes p st (cat at-row "2 10 0,dense 0,mod,5 " prep))
+        (list "2" "2" (u32s (list 1509949441 1076887552 1082130432 1078984704)) (u64s (list 0 4)) "2" (u64s (list 0 1 2))))
+      (same "hashes" (batch-bytes p st (cat at-row "3 1 0,murmur32,1,1000 0,murmur128,1,1000 2,xxh64,18446744073709551615,9223372036854775807 3,ids"))
+            (list "1" "0" (u64s (list 155)) "1" (u64s (list 0 1)) (u64s (list 122)) "1" (u64s (list 0 1)) (u64s (list 6268892553212599056)) "1"
+              (u64s (list 0 1)) (u64s (list 10)) "1" (u64s (list 0 1))))
+      (same "group 2" (batch-bytes p st (cat at-row "4 5 1,raw")) (list "1" "0" (f32s (list 5.5)) "1"))
+      (same "want ends inside a group" (batch-bytes p st (cat at-row "0 1 0,raw")) (list "1" "0" (u64s (list 1)) "1"))
+      (same "wide modulus" (batch-bytes p st (cat at-row "1 1 0,mod,9223372036854775807"))
+        (list "1" "0" (u64s (list 9223372036854775805)) "1" (u64s (list 0 1))))
+      (same "borders by walking" (walk-rows p st at-row 5 0 nil) (list 2 2 1))
+      (same "end" (must "end" (rpc st (cat at-row "5 5 1,raw"))) "0 0 0")
+      (all-fail st "ERR_UNSUPPORTED" (list (cat at-row "4 5 3,raw") (cat at-row "4 5 3,ids") (cat at-row "0 5 5,raw")))
+      (all-fail st "ERR_INVALID_ARG"
+        (list (cat at-row "6 5 1,raw") (cat at-row "5 5 2,raw") (cat at-row "0 5 9,raw") (cat at-row "0 5 2,dense") (cat at-row "0 5 1,ids")
+          (cat at-row "0 5 0,mod,0") (cat at-row "0 5 0,mod,9223372036854775808") (cat at-row "0 5 0,murmur32,4294967296,5")
+              (cat at-row "0 5 0,xxh64,18446744073709551616,5") (cat at-row "0 5 0") (cat at-row "0 5 0,raw,1") (cat at-row
+                                                                                                                  "0 5 1,prep,1,2,3") (cat at-row
+                                                                                                                                        "0 5 1,prep,0,0,0,0,0,0,0,9218868437227405312") (cat at-row "0 5 1,prep,0,4607182418800017408,0,0,0,0,0,4607182418800017408")
+              (cat at-row "0 0 0,raw") (cat at-row "0 1048577 0,raw") (cat at-row "0 5") (cat at-row "-1 5 0,raw") (cat at-row
+                                                                                                                     "2 1 4,dense") "PARQUET_SCHEMA" "PARQUET_SCHEMA x" "PARQUET_SCHEMA 0" "PARQUET_OPEN zz" "PARQUET_OPEN" "PARQUET_OPEN 6100"))
+      (all-fail st "ERR_STALE_HANDLE" (list "PARQUET_READ_BATCH 77 0 5 0,raw" "PARQUET_SCHEMA 18446744073709551615"
+                                        (cat "ARROW_READ_BATCH " rid " 0 5 0,raw") (cat "ARROW_CLOSE " rid)))
+      ;; Running out of memory between two outputs frees the first.
+      (call p 'oom (list 2))
+      (fails "no memory" (rpc st (cat at-row "0 5 1,dense 0,ids")) "ERR_ALLOC")
+      (call p 'oom (list -1))
+      (same "nothing leaked" (call p 'count nil) live)
+      (must "close" (rpc st (cat "PARQUET_CLOSE " rid)))
+      (fails "closed" (rpc st (cat "PARQUET_CLOSE " rid)) "ERR_STALE_HANDLE")
+      (same "close removes every key" (call p 'keys nil) keys))
+    (call p 'put-file (list "/tmp/sess/x/bad.parquet" "PAR1 nope PAR1"))
+    (fails "malformed" (rpc st (cat "PARQUET_OPEN " (s/bytes-to-hex "x/bad.parquet"))) "ERR_INVALID_ARG")
+    (fails "missing" (rpc st (cat "PARQUET_OPEN " (s/bytes-to-hex "x/none.parquet"))) "ERR_IO")
+    (fails "outside" (rpc st (cat "ARROW_OPEN " (s/bytes-to-hex "/etc/passwd"))) "ERR_INVALID_ARG")
+    (call p 'cuda (list t))
+    (all-fail st "ERR_UNSUPPORTED" (list "PARQUET_SCHEMA 1" "ARROW_OPEN 61"))
+    (call p 'cuda (list nil))
+    (no-faults "parquet" p)))
+;; Lists from a file with null lists, empty lists and null items, against the values in nested_v2.expected. A null item
+;; refuses the rows that hold it, while null and empty lists are just empty.
+(def- parquet-lists (p st) (!actors !fs-ro)
+  (progn
+    (call p 'put-file (list "/tmp/sess/x/n.parquet" (read-file "tests/data/parquet/nested_v2.parquet")))
+    (let* ((rid (must "open" (rpc st (cat "PARQUET_OPEN " (s/bytes-to-hex "x/n.parquet"))))) (at-row (cat "PARQUET_READ_BATCH " rid " ")))
+      (same "nested schema" (must "schema" (rpc st (cat "PARQUET_SCHEMA " rid)))
+            "48 11 6c69 i64 1 6c73 bytes 1 6c64 f64 1 6c6c69 unsupported 1 7374 unsupported 0 7374 unsupported 0 6c7374 unsupported 1 6c7374 unsupported 1 6d unsupported 1 6d unsupported 1 726571 i64 0")
+      (same "list rows" (batch-bytes p st (cat at-row "1 2 0,ids")) (list "2" "0" (u64s (list 39 8 -20 -4)) "4" (u64s (list 0 4 4))))
+      (same "more list rows" (batch-bytes p st (cat at-row "7 3 0,ids 0,mod,10"))
+            (list "3" "0" (u64s (list -37 -29 27 -17 -5 39)) "6" (u64s (list 0 1 4 6)) (u64s (list 3 1 7 3 5 9)) "6" (u64s (list 0 1 4 6))))
+      (all-fail st "ERR_UNSUPPORTED" (list (cat at-row "0 1 0,ids") (cat at-row "2 2 0,ids") (cat at-row "0 9 0,ids") (cat at-row "0 1 4,raw")))
+      (all-fail st "ERR_INVALID_ARG" (list (cat at-row "1 1 0,raw") (cat at-row "1 1 2,ids")))
+      (must "close" (rpc st (cat "PARQUET_CLOSE " rid))))
+    (no-faults "parquet lists" p)))
+;; Rows of each batch when a client asks for more than any group holds.
+(def- walk-rows (p st (at-row str) (rows i64) (row i64) acc) !actors
+  (if (fx>= row rows) (reverse acc)
+    (let ((n (s/parse-int-strict (nth 0 (batch-bytes p st (cat at-row (str row) " 1000 0,raw"))))))
+      (walk-rows p st at-row rows (fx+ row n) (cons n acc)))))
+
+;; Arrow record batches, lists and nulls, again with the replies of the C runtime.
+(def- arrow (p st) !actors
+  (let ((keys (call p 'keys nil)))
+    (call p 'put-file (list "/tmp/sess/x/a.arrow" (arrow-image)))
+    (let* ((rid (must "open" (rpc st (cat "ARROW_OPEN " (s/bytes-to-hex "x/a.arrow"))))) (at-row (cat "ARROW_READ_BATCH " rid " ")))
+      (same "schema" (must "schema" (rpc st (cat "ARROW_SCHEMA " rid))) "7 2 6964 i64 0 74616773 i32 1")
+      (same "batch 0" (batch-bytes p st (cat at-row "0 10 0,raw 1,ids"))
+        (list "3" "0" (u64s (list 4 5 6)) "3" (u64s (list 10 11 12)) "3" (u64s (list 0 2 2 3))))
+      (same "empty list" (batch-bytes p st (cat at-row "1 1 0,raw 1,mod,7")) (list "1" "0" (u64s (list 5)) "1" "" "0" (u64s (list 0 0))))
+      (same "end of batch 0" (batch-bytes p st (cat at-row "2 9 1,ids")) (list "1" "0" (u64s (list 12)) "1" (u64s (list 0 1))))
+      (same "the empty batch is skipped" (batch-bytes p st (cat at-row "3 10 0,raw 1,ids"))
+        (list "2" "0" (u64s (list 7 8)) "2" (u64s (list 20 21 22)) "3" (u64s (list 0 1 3))))
+      (same "offsets are rebased" (batch-bytes p st (cat at-row "4 1 1,ids")) (list "1" "0" (u64s (list 21 22)) "2" (u64s (list 0 2))))
+      (same "end" (must "end" (rpc st (cat at-row "7 1 1,ids"))) "0 0 0")
+      ;; A null anywhere in a projected column refuses its batch.
+      (all-fail st "ERR_UNSUPPORTED" (list (cat at-row "5 1 0,raw") (cat at-row "5 1 1,ids")))
+      (all-fail st "ERR_INVALID_ARG" (list (cat at-row "0 1 1,raw") (cat at-row "8 1 0,raw")))
+      (must "close" (rpc st (cat "ARROW_CLOSE " rid)))
+      (same "close removes every key" (call p 'keys nil) keys))
+    (same "reader table" (open-readers p st 8 nil) 8)
+    (no-faults "arrow" p)))
+;; Fills the reader table, checks that the next open is refused, and closes everything.
+(def- open-readers (p st (n i64) ids) !actors
+  (let ((line (cat "ARROW_OPEN " (s/bytes-to-hex "x/a.arrow"))))
+    (if (fx> n 0) (open-readers p st (fx- n 1) (cons (must "open" (rpc st line)) ids))
+      (progn (fails "reader table" (rpc st line) "ERR_ALLOC") (close-readers st ids) (len ids)))))
+;; Closes readers.
+(def- close-readers (st ids) !actors (if (null ids) t (progn (must "close" (rpc st (cat "ARROW_CLOSE " (car ids)))) (close-readers st (cdr ids)))))
+
+;; ---------------------------------------------------------------------------
+;; Block-quantized weights
+;; ---------------------------------------------------------------------------
+
+;; Scatters raw blocks into panels with the forward index formula of the C packer. rows lists the source row of each
+;; packed row.
+(def- ref-panels ((raw str) (f i64) (nb i64) rows (r i64) (out !u8-vec)) -> !u8-vec
+  (if (null rows) out
+    (ref-panels raw f nb (cdr rows) (fx+ r 1) (ref-row raw (if (fx= f 1) 34 18) (if (fx= f 1) 512 256) nb (car rows) r 0 out))))
+;; Places one row, byte by byte.
+(def- ref-row ((raw str) (bs i64) (pb i64) (nb i64) (src i64) (r i64) (i i64) (out !u8-vec)) -> !u8-vec
+  (let* ((per (fx- bs 2)) (b (fx/ i per)) (e (fxmod i per)) (panel (fx/ r 16)))
+    (if (fx>= b nb) out
+      (let ((dst (fx+ (fx* (fx* (fx/ panel 2) nb) (fx* 2 pb))
+                   (fx+ (fx* (fxmod panel 2) pb) (fx+ (fx* b (fx* 2 pb)) (fx+ (fx* (fx/ e 4) 64) (fx+ (fx* (fxmod r 16) 4) (fxmod e 4))))))))
+        (ref-row raw bs pb nb src r (fx+ i 1) (u8-vec-set out dst
+                                                (fxxor (byte raw (fx+ (fx* (fx+ (fx* src nb) b) bs) (fx+ 2 e))) (if (fx= bs 34) 128 0))))))))
+;; Vector as bytes.
+(def- vec-str ((v u8-vec) (i i64) (sb !strbuf)) -> str (if (fx>= i (len v)) (strbuf-to-str sb)
+                                                         (vec-str v (fx+ i 1) (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Both formats against digests of the C runtime for a 40 by 64 matrix, with and without the rotary permutation.
+(def- qdecode (p st) !actors
+  (let* ((src (tensor p 0 (f32s (weights 2560 64)))) (acts (tensor p 0 (f32s (weights 128 64)))) (ids (tensor p 2 (u32s (list 0 39 17))))
+         (wide (tensor p 4 (u64s (list 0 39 17)))))
+    (qd-format p st "ggml_q8_0" src acts ids wide (list 4184080604 37501143 2365110178 3757480359 1855133074 1086806541 175630191))
+    (qd-format p st "ggml_q4_0" src acts ids wide (list 847057007 2018293961 1671915459 4110717341 244600003 958928097 854436505))
+    ;; Eight rows and two heads by hand: packed rows come from source rows 0 2 1 3 4 6 5 7.
+    (let* ((raw (raw-rows 8 0 nil)) (h (tensor p 9 raw)) (order (list 0 2 1 3 4 6 5 7)))
+      (same "permuted panels" (bytes-of p (must "pack" (d/dist-io-qd-pack st t "ggml_q8_0" h 8 32 2)))
+        (vec-str (ref-panels raw 1 1 order 0 (u8-vec-make 1024 128)) 0 (strbuf-new 64)))
+      (same "permuted scales" (bytes-of p (must "pack" (d/dist-io-qd-pack st nil "ggml_q8_0" h 8 32 2)))
+        (cat (s/hex-to-bytes "003c023c013c033c043c063c053c073c") (fill 48 0))))
+    (qd-errors p st src)
+    (no-faults "qdecode" p)))
+;; Raw Q8_0 blocks whose bytes and scales name their row.
+(def- raw-rows ((n i64) (r i64) acc) -> str
+  (if (fx>= r n) (bytes-concat (reverse acc)) (raw-rows n (fx+ r 1)
+                                                (cons (cat (sub (bytes-u32 (fx+ 15360 r)) 0 2) (row-bytes r 0 (strbuf-new 32))) acc))))
+;; 32 distinct bytes.
+(def- row-bytes ((r i64) (e i64) (sb !strbuf)) -> str (if (fx= e 32) (strbuf-to-str sb)
+                                                        (row-bytes r (fx+ e 1) (strbuf-push-byte! sb (fxand (fx+ (fx* 32 r) (fx+ e 3)) 255)))))
+
+;; One format: quantize, pack, pack from a file, gather and multiply.
+(def- qd-format (p st (fmt str) src acts ids wide want) !actors
+  (let* ((raw (must "quantize" (d/dist-io-qd-quantize st fmt src 40 64))) (rb (bytes-of p raw)) (f (if (equal fmt "ggml_q8_0") 1 2))
+         (w0 (must "pack w" (d/dist-io-qd-pack st t fmt raw 40 64 0))) (s0 (must "pack s" (d/dist-io-qd-pack st nil fmt raw 40 64 0)))
+         (w4 (must "pack w" (d/dist-io-qd-pack st t fmt raw 40 64 4))) (s4 (must "pack s"
+                                                                             (d/dist-io-qd-pack st nil fmt raw 40 64 4))) (none (bytes-of p w0)))
+    (same (cat fmt " raw blocks") (fnv rb) (nth 0 want))
+    (same (cat fmt " packed") (list (fnv none) (fnv (bytes-of p s0)) (fnv (bytes-of p w4)) (fnv (bytes-of p s4)))
+      (list (nth 1 want) (nth 2 want) (nth 3 want) (nth 4 want)))
+    (same (cat fmt " panel index") none (vec-str (ref-panels rb f 2 (range0 40) 0 (u8-vec-make (len none) (if (fx= f 1) 128 136))) 0 (strbuf-new 64)))
+    (check (cat fmt " packed bytes are not zeros") (not (fx= (fnv none) (fnv (fill (len none) 0)))))
+    ;; The same file bytes at an offset give the same tensors, and only the range is read.
+    (call p 'put-file (list (cat "/tmp/data/" fmt) (cat "pad!" rb "tail")))
+    (let* ((sc (tensor p 7 (fill 256 90))) (before (call p 'reads nil))
+           (h (handle-in (must "file" (rpc st (cat "CPU_QD_PACK_FILE " fmt " /tmp/data/" fmt " 4 40 64 4 h:" (str sc)))) 0)))
+      (same (cat fmt " packed from a file") (list (bytes-of p h) (bytes-of p sc)) (list (bytes-of p w4) (bytes-of p s4)))
+      (same "bytes read" (fx- (call p 'reads nil) before) (len rb)))
+    (let ((g (must "gather" (d/dist-io-qd-gather st fmt w0 s0 ids 40 64))) (g2 (must "gather" (d/dist-io-qd-gather st fmt w0 s0 wide 40 64)))
+          (y (must "gemm" (d/dist-io-qd-qgemm st fmt acts w0 s0 2 40 64))))
+      (same (cat fmt " gather") (list (fnv (bytes-of p g)) (fnv (bytes-of p g2))) (list (nth 5 want) (nth 5 want)))
+      (same (cat fmt " product") (fnv (bytes-of p y)) (nth 6 want))
+      ;; Zeroed weights must change both results, or neither check would mean anything.
+      (call p 'rt-tensor-write! (list w0 0 (fill (len none) 0)))
+      (check "gather reads the weights" (not (fx= (fnv (bytes-of p (must "gather" (d/dist-io-qd-gather st fmt w0 s0 ids 40 64)))) (nth 5 want))))
+      (check "product reads the weights" (not (fx= (fnv (bytes-of p (must "gemm" (d/dist-io-qd-qgemm st fmt acts w0 s0 2 40 64)))) (nth 6 want)))))))
+
+;; Codes of the GGML ops, and a scale slot that survives every failure.
+(def- qd-errors (p st src) !actors
+  (let* ((raw (must "quantize" (d/dist-io-qd-quantize st "ggml_q8_0" src 40 64))) (sc (tensor p 7 (fill 256 90)))
+         (file "CPU_QD_PACK_FILE ggml_q8_0 /tmp/data/ggml_q8_0 ") (tail (cat " " (str sc)))
+         (inf (tensor p 9 (cat (s/hex-to-bytes "007c") (fill 32 48)))) (hot (tensor p 0
+                                                                              (f32s (append (list 1.0e30) (weights 31 999))))) (nan (tensor p 0
+                                                                                                                                      (cat (bytes-u32 2143289344) (fill 124 0)))))
+    (fails "columns" (d/dist-io-qd-quantize st "ggml_q8_0" src 40 63) "BAD_SHAPE")
+    (fails "format" (d/dist-io-qd-quantize st "zz" src 40 64) "BAD_ARGS")
+    (fails "size" (d/dist-io-qd-quantize st "ggml_q8_0" src 40 32) "BAD_SHAPE")
+    (fails "dtype" (d/dist-io-qd-quantize st "ggml_q8_0" raw 40 64) "BAD_DTYPE")
+    (fails "handle" (d/dist-io-qd-quantize st "ggml_q8_0" 999 40 64) "BAD_HANDLE")
+    (fails "a finite block whose scale leaves fp16" (d/dist-io-qd-quantize st "ggml_q8_0" hot 1 32) "NON_FINITE")
+    (fails "nan" (d/dist-io-qd-quantize st "ggml_q4_0" nan 1 32) "NON_FINITE")
+    (fails "odd heads" (d/dist-io-qd-pack st t "ggml_q8_0" raw 40 64 3) "BAD_ARGS")
+    (fails "odd rows per head" (d/dist-io-qd-pack st t "ggml_q8_0" raw 40 64 8) "BAD_ARGS")
+    (fails "raw size" (d/dist-io-qd-pack st t "ggml_q4_0" raw 40 64 0) "BAD_SHAPE")
+    (fails "infinite scale" (d/dist-io-qd-pack st nil "ggml_q8_0" inf 1 32 0) "NON_FINITE")
+    (fails "overflow" (d/dist-io-qd-pack st t "ggml_q8_0" raw 1152921504606846975 32 0) "OVERFLOW")
+    (let ((w0 (must "w" (d/dist-io-qd-pack st t "ggml_q8_0" raw 40 64 0))) (s0 (must "s" (d/dist-io-qd-pack st nil "ggml_q8_0" raw 40 64 0))))
+      (fails "id range" (d/dist-io-qd-gather st "ggml_q8_0" w0 s0 (tensor p 2 (u32s (list 40))) 40 64) "OOB")
+      (fails "negative id" (d/dist-io-qd-gather st "ggml_q8_0" w0 s0 (tensor p 4 (u64s (list -1))) 40 64) "OOB")
+      (fails "id dtype" (d/dist-io-qd-gather st "ggml_q8_0" w0 s0 hot 40 64) "BAD_DTYPE")
+      (fails "packed size" (d/dist-io-qd-gather st "ggml_q4_0" w0 s0 (tensor p 2 (u32s (list 0))) 40 64) "BAD_SHAPE")
+      (fails "activation" (d/dist-io-qd-qgemm st "ggml_q8_0" (tensor p 0 (cat (bytes-u32 1900671690) (fill 252 0))) w0 s0 1 40 64) "NON_FINITE")
+      (fails "activation size" (d/dist-io-qd-qgemm st "ggml_q8_0" hot w0 s0 1 40 64) "BAD_SHAPE"))
+    (same "file range" (bytes-of p (must "read" (d/dist-io-qd-file-read st "/tmp/data/ggml_q8_0" 2 "u8" 2))) "d!")
+    (fails "file range end" (d/dist-io-qd-file-read st "/tmp/data/ggml_q8_0" 0 "f32" 100000) "BAD_ARGS")
+    (fails "file dtype" (d/dist-io-qd-file-read st "/tmp/data/ggml_q8_0" 0 "f99" 1) "BAD_ARGS")
+    (fails "file missing" (d/dist-io-qd-file-read st "/tmp/data/none" 0 "u8" 1) "IO_ERROR")
+    (fails "file policy" (d/dist-io-qd-file-read st "rpc.shm" 0 "u8" 1) "BAD_ARGS")
+    (all-fail st "BAD_ARGS" (list (cat file "9 40 64 0" tail) (cat file "1152921504606846975 40 64 0" tail)
+                              (cat "CPU_QD_PACK_FILE ggml_q8_0 /etc/passwd 0 40 64 0" tail) (cat file "4 40 64 3"
+                                                                                              tail) (cat "CPU_QD_PACK_FILE nope /tmp/data/ggml_q8_0 4 40 64 0" tail)))
+    (all-fail st "BAD_SHAPE" (list (cat file "4 8 64 0" tail) (cat file "4 40 33 0" tail)))
+    (all-fail st "ERR_INVALID_ARG" (list (cat file "-1 40 64 0" tail) (cat file "4 0 64 0" tail) (cat file "4 40 64 -1" tail)))
+    (all-fail st "ERR_PARSE" (list "CPU_QD_PACK_FILE" (cat file "x 40 64 0" tail) (cat file "4 40 64 0 zz") (cat file "4 40 64 0")))
+    (fails "missing file" (rpc st (cat "CPU_QD_PACK_FILE ggml_q8_0 /tmp/data/none 4 40 64 0" tail)) "IO_ERROR")
+    (fails "stale scales" (rpc st (cat file "4 40 64 0 999")) "ERR_STALE_HANDLE")
+    (fails "scale dtype" (rpc st (cat file "4 40 64 0 " (str src))) "BAD_DTYPE")
+    ;; Out of memory after the file was read: the weights never appear and the scales never move.
+    (let ((live (call p 'count nil)))
+      (call p 'oom (list 0))
+      (fails "no memory" (rpc st (cat file "4 40 64 0" tail)) "OOM")
+      (same "no weights left behind" (call p 'count nil) live))
+    (call p 'oom (list -1))
+    (same "scales untouched" (bytes-of p sc) (fill 256 90))
+    (call p 'cuda (list t))
+    (fails "cuda" (d/dist-io-qd-quantize st "ggml_q8_0" src 40 64) "UNSUPPORTED_BACKEND")
+    (fails "cuda file" (rpc st (cat file "4 40 64 0" tail)) "UNSUPPORTED_BACKEND")
+    (call p 'cuda (list nil))))
+
+;; Greedy decode: tokens follow the position, and each ending reports its own status.
+(def- greedy (p st) !actors
+  (let* ((meta (lambda ((pos i64)) -> str (u32s (list 1 pos 0 pos 5 6)))) (m (tensor p 2 (meta 0)))
+         (run (lambda ((plan i64) (n i64) (rest str)) (cat "PLAN_DECODE_GREEDY " (str plan) " " (str n) " 2 " (str m) " " rest)))
+         (reset (lambda ((pos i64)) (list m 0 (meta pos)))) (live (call p 'count nil)))
+    ;; Two pages of two rows hold positions 0 to 3. The metadata moves between steps only.
+    (same "three tokens" (must "greedy" (rpc st (run 2 3 "0 0"))) "0 3 10 11 12")
+    (same "metadata" (bytes-of p m) (u32s (list 11 2 6 0 5 6)))
+    ;; One token at the last position is finished, not out of context, and leaves the metadata alone.
+    (call p 'rt-tensor-write! (reset 3))
+    (same "last position" (must "greedy" (rpc st (run 2 1 "0 0"))) "0 1 13")
+    (same "last position metadata" (bytes-of p m) (meta 3))
+    (same "one past the end" (must "greedy" (rpc st (run 2 2 "0 0"))) "3 1 13")
+    (call p 'rt-tensor-write! (reset 1))
+    (same "page border" (must "greedy" (rpc st (run 2 1 "0 0"))) "0 1 11")
+    (same "to the end" (must "greedy" (rpc st (run 2 3 "0 0"))) "0 3 11 12 13")
+    (call p 'rt-tensor-write! (reset 0))
+    (same "stop id" (must "greedy" (rpc st (run 2 4 "0 2 -7 11"))) "1 2 10 11")
+    (call p 'rt-tensor-write! (reset 3))
+    (same "stop at the last position" (must "greedy" (rpc st (run 2 1 "0 1 13"))) "1 1 13")
+    (same "bad probe" (must "greedy" (rpc st (run 4 2 "0 0"))) "2 0")
+    (fails "outputs" (rpc st (run 1 1 "0 0")) "ERR_INTERNAL")
+    (fails "plan error" (rpc st (run 3 1 "0 0")) "ERR_INVALID_ARG")
+    (fails "plan zero" (rpc st (run 0 1 "0 0")) "ERR_INVALID_ARG")
+    (all-fail st "ERR_STALE_HANDLE" (list "PLAN_DECODE_GREEDY 2 1 2 999 0 0" "PLAN_DECODE_GREEDY 2 1 2 0 0 0"
+                                      (cat "PLAN_DECODE_GREEDY 2 1 2 " (str (tensor p 0 (fill 24 0))) " 0 0")))
+    (all-fail st "ERR_PARSE" (list "PLAN_DECODE_GREEDY 2" (run 2 0 "0 0") (run 2 1000001 "0 0") (run 2 1 "1152921504606846975 0") (run 2 1 "0 0 7")
+                               (run 2 1 "1 -1 0") (run 2 1 "1 5") (run 2 1 "0 1 x") (run 2 1 "0 65")))
+    (call p 'cuda (list t))
+    (fails "cuda" (rpc st (run 2 1 "0 0")) "ERR_UNSUPPORTED")
+    (call p 'cuda (list nil))
+    (same "outputs released" (call p 'count nil) (fx+ live 1))
+    ;; A step that breaks the session is the last one: the metadata never moves on.
+    (call p 'rt-tensor-write! (reset 0))
+    (fails "poisoned step" (rpc st (run 7 3 "0 0")) "ERR_SESSION_POISONED")
+    (same "no further step" (bytes-of p m) (meta 0))
+    (no-faults "greedy" p)))
+
+;; ---------------------------------------------------------------------------
+;; FFI surface and poisoned sessions
+;; ---------------------------------------------------------------------------
+
+;; FFI return code of each error code.
+(def- codes-of (cs acc) (if (null cs) (reverse acc) (codes-of (cdr cs) (cons (d/ffi-code-of (d/make-rterr (car cs) "")) acc))))
+;; Return codes, exact bytes, and async uploads that really copy.
+(def- ffi (p st) !actors
+  (let* ((h (cdr (d/ffi-upload-f32 st (list 1.0 2.0) (list 2)))) (two (f32s (list 5.0 6.0))))
+    (check "version" (fx= (d/ffi-abi-version) 1))
+    (same "upload" (list (bytes-of p h) (d/ffi-download-f32 st h)) (list (f32s (list 1.0 2.0)) (cons 0 (list 1.0 2.0))))
+    (same "write" (list (car (d/ffi-write st h 4 (f32s (list 9.0)))) (bytes-of p h)) (list 0 (f32s (list 1.0 9.0))))
+    (same "async on cpu" (list (d/ffi-upload-async st h two) (bytes-of p h)) (list (cons 0 0) two))
+    (same "async length" (list (car (d/ffi-upload-async st h "abcd")) (car (d/ffi-upload-async st h (cat two "x"))) (car (d/ffi-upload-async st h ""))
+                           (bytes-of p h)) (list -1 -1 -1 two))
+    (check "last error" (s/contains (d/ffi-last-error st) "ERR_INVALID_ARG write of 0 bytes into a 8-byte tensor"))
+    (same "stale codes" (list (car (d/ffi-free st 999)) (car (d/ffi-write st 0 0 "")) (car (d/ffi-upload-async st 999 ""))
+                          (car (d/ffi-download st 999)) (car (d/ffi-tensor-view st 0)) (car (d/ffi-download-multi st (list h 999)))) (list -7 -7 -7 -7
+                                                                                                                                       -7 -7))
+    (check "stale text" (s/starts-with (d/ffi-last-error st) "ERR_STALE_HANDLE"))
+    (same "argument codes"
+          (list (car (d/ffi-write st h 1152921504606846975 "abcd")) (car (d/ffi-upload st 1 288230376151711744 nil ""))
+            (car (d/ffi-upload st 0 2 (list 3) two)) (car (d/ffi-upload st 11 1 nil "a")) (car (d/ffi-pinned-alloc st -1)) (car (d/ffi-pinned-alloc st
+                                                                                                                                  0)) (car (d/ffi-pinned-free st 12345)) (car (d/ffi-pinned-free st 0)))
+          (list -1 -1 -1 -8 -1 -1 -1 0))
+    (same "dtype code" (car (d/ffi-download-f32 st (cdr (d/ffi-upload st 9 1 nil "a")))) -8)
+    (same "code table" (codes-of (list "ERR_TOO_LARGE" "ERR_OOM" "ERR_UNSUPPORTED" "ERR_CAPTURE" "ERR_SESSION_POISONED" "ERR_CUDA" "ERR_PARSE"
+                                   "BAD_ARGS") nil) (list -4 -6 -9 -9 -10 -11 -5 -5))
+    (check "scratch cas" (and (d/ffi-scratch-cas st 0 9) (not (d/ffi-scratch-cas st 0 3)) (d/ffi-scratch-cas st 9 0)))
+    (same "multi" (list (d/ffi-upload-multi st (frame1 0 2 h (f32s (list 7.0 8.0))) t) (cdr (d/ffi-download-multi st (list h))))
+      (list (cons 0 (list h)) (frame1 0 2 h (f32s (list 7.0 8.0)))))
+    (same "plan" (let ((got (d/ffi-plan-run st 1 nil))) (list (car got) (bytes-of p (car (cdr got))))) (list 0 (f32s (list 3.0 4.0))))
+    (same "plan error" (car (d/ffi-plan-run st 3 nil)) -1)
+    (same "download async" (car (d/ffi-download-async st (list h))) 0)
+    (same "stats" (get-or (cdr (d/ffi-stats st)) "tensors_loaded" -1) (get-or (cdr (d/ffi-stats st)) "tensors_loaded" -2))
+    (call p 'oom (list 0))
+    (same "oom" (car (d/ffi-upload st 9 1 nil "a")) -6)
+    (call p 'oom (list -1))
+    ;; On CUDA the bytes go through pinned memory and the copy targets the tensor's device address.
+    (call p 'cuda (list t))
+    (let* ((g (cdr (d/ffi-upload st 0 2 nil (fill 8 0)))) (hosts (call p 'hosts nil)) (got (d/ffi-upload-async st g two)))
+      (same "async on cuda" (list (car got) (bytes-of p g) (call p 'hosts nil)) (list 0 two (fx+ hosts 1)))
+      (same "staging buffer" (list (car (d/ffi-pinned-free st (cdr got))) (call p 'hosts nil) (car (d/ffi-pinned-free st (cdr got))))
+        (list 0 hosts -1))
+      (same "async length on cuda" (list (car (d/ffi-upload-async st g "abc")) (bytes-of p g) (call p 'hosts nil)) (list -1 two hosts)))
+    ;; Graph capture refuses transfers, with the code each family uses.
+    (call p 'capture (list t))
+    (fails "capture bulk" (rpc st (cat "DOWNLOAD_MULTI " (str h))) "ERR_CAPTURE")
+    (fails "capture safetensors" (rpc st "SAFETENSORS_STAT") "ERR_INVALID_ARG")
+    (call p 'capture (list nil))
+    (call p 'cuda (list nil))
+    (same "free" (list (car (d/ffi-free st h)) (car (d/ffi-free st h))) (list 0 -7))
+    (no-faults "ffi" p)))
+
+;; A poisoned session refuses all 42 verbs and every FFI call that touches it, and changes nothing.
+(def- poison (p st) !actors
+  (let* ((fid (opened p st "p.st" (st-image))) (wid (must "begin" (rpc st "SAFETENSORS_SAVE_BEGIN x/late.st"))) (h (tensor p 0 (f32s (list 1.0))))
+         (live (call p 'count nil)) (keys (call p 'keys nil)))
+    (call p 'poison (list t))
+    (all-poisoned st (d/dist-io-verb-names) (list fid))
+    (same "poisoned ffi" (list (car (d/ffi-upload st 9 1 nil "a")) (car (d/ffi-write st h 0 "")) (car (d/ffi-upload-async st h (f32s (list 2.0))))
+                           (car (d/ffi-download st h)) (car (d/ffi-free st h)) (car (d/ffi-plan-run st 1 nil)) (car (d/ffi-pinned-alloc st 8))
+                               (car (d/ffi-tensor-view st h)) (car (d/ffi-upload-multi st "" nil)) (car (d/ffi-download-multi st
+                                                                                                          (list h))) (car (d/ffi-download-async st
+                                                                                                                            (list h))))
+          (list -10 -10 -10 -10 -10 -10 -10 -10 -10 -10 -10))
+    (check "unknown verbs still fall through" (null (rpc st "SHUTDOWN")))
+    (call p 'poison (list nil))
+    ;; The only new key is the text of the last FFI error.
+    (same "nothing changed" (list (call p 'count nil) (call p 'keys nil)) (list live (fx+ keys 1)))
+    (must "file is still open" (rpc st (cat "SAFETENSORS_CLOSE " fid)))
+    (must "writer is still open" (rpc st (cat "SAFETENSORS_SAVE_ABORT " wid)))
+    ;; A verb that poisons the session does not report success.
+    (must "out" (rpc st "UPLOAD_MULTI_RESERVE out"))
+    (let ((uid (must "ulbuf" (rpc st "UPLOAD_MULTI_RESERVE ulbuf"))))
+      (stage p (cat "bulk-ulbuf-" uid ".bin") 0 5 (frame1 0 1 h (f32s (list 2.0))))
+      (fails "late poison" (rpc st (cat "UL_RUN_DL sync 44 5 @" uid " 6 0")) "ERR_SESSION_POISONED"))
+    (no-faults "poison" p)))
+;; Every verb must be refused, whatever its arguments.
+(def- all-poisoned (st verbs args) !actors
+  (if (null verbs) t (progn (fails (car verbs) (d/dist-io-try-dispatch st (car verbs) args) "ERR_SESSION_POISONED")
+                       (all-poisoned st (cdr verbs) args))))
+
+;; ---------------------------------------------------------------------------
+;; Overlapping requests, partial copies and limits
+;; ---------------------------------------------------------------------------
+
+;; Results of one request sent by two actors in lockstep. Without a line both swap the scratch word from 0 to 9.
+(def- both (p st line) !actors
+  (let* ((main (self)) (_ (call p 'lockstep (list 2))) (_2 (spawn (lambda () (racer p st line main)) nil))
+         (_3 (spawn (lambda () (racer p st line main)) nil)) (x (recv)) (y (recv)))
+    (list x y)))
+;; One of the two: sends its request, leaves the lockstep and reports.
+(def- racer (p st line main) !actors
+  (let ((got (if (null line) (d/ffi-scratch-cas st 0 9) (rpc st line)))) (progn (call p 'leave nil) (send main got))))
+;; Results that mean success.
+(def- wins (xs (n i64)) -> i64
+  (if (null xs) n (wins (cdr xs) (if (or (eq (car xs) t) (and (pairp (car xs)) (eq (car (car xs)) 'ok))) (fx+ n 1) n))))
+;; Fails unless exactly one of two uploads got through and the other one saw a stale ticket.
+(def- one-upload ((name str) got) -> bool
+  (progn (same name (wins got 0) 1)
+    (fails name (if (eq (car (nth 0 got)) 'ok) (nth 1 got) (nth 0 got)) "ERR_INVALID_ARG")))
+
+;; Of two swaps from one value, and of two uploads with one ticket, exactly one gets through on every shared lane.
+(def- atomic (p st) !actors
+  (let* ((frame (frame1 9 3 0 "abc")) (n (str (len frame))) (tail (fx+ 64 (fx- (fx- 4194304 (len frame)) 8))))
+    (same "two swaps, one winner" (wins (both p st nil) 0) 1)
+    (same "swaps in turn" (list (d/ffi-scratch-cas st 0 9) (d/ffi-scratch-cas st 9 5) (d/ffi-scratch-cas st 9 6) (d/ffi-scratch-cas st 5 0))
+      (list nil t nil t))
+    (same "two more swaps, one winner" (wins (both p st nil) 0) 1)
+    (must "in" (rpc st "UPLOAD_MULTI_RESERVE in"))
+    (stage p "bulk-arena-in.bin" 0 7 frame)
+    (one-upload "two arena uploads with ticket 7" (both p st (cat "UPLOAD_MULTI_ARENA " n " 7")))
+    (fails "a third one" (rpc st (cat "UPLOAD_MULTI_ARENA " n " 7")) "ERR_INVALID_ARG")
+    (call p 'put-blob (list "rpc.shm" ""))
+    (stage p "rpc.shm" tail 7 frame)
+    (one-upload "two ring uploads with ticket 7" (both p st (cat "UPLOAD_MULTI_RING " n " 7")))
+    (let* ((uid (must "ulbuf" (rpc st "UPLOAD_MULTI_RESERVE ulbuf"))) (known (call p 'tickets nil)))
+      (stage p (cat "bulk-ulbuf-" uid ".bin") 0 7 frame)
+      (one-upload "two buffer uploads with ticket 7" (both p st (cat "UPLOAD_MULTI_ARENA " n " 7 @" uid)))
+      ;; A removed buffer takes its ticket along, and only its own.
+      (same "one more ticket" (call p 'tickets nil) (fx+ known 1))
+      (call p 'rt-blob-drop! (list (cat "bulk-ulbuf-" uid ".bin")))
+      (must "reap" (rpc st "UPLOAD_MULTI_PROFILE"))
+      (same "ticket forgotten" (call p 'tickets nil) known)
+      (fails "arena ticket stays spent" (rpc st (cat "UPLOAD_MULTI_ARENA " n " 7")) "ERR_INVALID_ARG"))
+    (no-faults "atomic" p)))
+
+;; An update in place that stops half way poisons the session. One that never started leaves it healthy.
+(def- partial (p st) !actors
+  (let* ((one (f32s (list 1.0 2.0))) (two (f32s (list 8.0 9.0))) (a (tensor p 0 one)) (b (tensor p 0 one))
+         (into (d/dist-io-mlb1-frame (list (w/make-bulkentry 0 2 a two) (w/make-bulkentry 0 2 b two))))
+         (new (d/dist-io-mlb1-frame (list (w/make-bulkentry 0 2 0 two) (w/make-bulkentry 0 2 0 two)))) (live (call p 'count nil)))
+    ;; Slots that share memory are refused before the first byte moves; neighbours are fine.
+    (call p 'place (list a 4096))
+    (call p 'place (list b 4100))
+    (refused p st (list (list "ERR_INVALID_ARG" "UPLOAD_MULTI_INTO" into)))
+    (same "overlap wrote nothing" (list (bytes-of p a) (bytes-of p b)) (list one one))
+    (call p 'place (list b 4104))
+    ;; The first copy is refused: nothing changed, nothing is poisoned.
+    (call p 'refuse (list 0))
+    (refused p st (list (list "ERR_INTERNAL" "UPLOAD_MULTI_INTO" into)))
+    (same "clean refusal" (list (call p 'poisoned-p nil) (bytes-of p a) (bytes-of p b)) (list nil one one))
+    ;; New tensors are freed again, so a later failure is clean too.
+    (call p 'refuse (list 1))
+    (refused p st (list (list "ERR_INTERNAL" "UPLOAD_MULTI" new)))
+    (same "new tensors are gone" (list (call p 'poisoned-p nil) (call p 'count nil)) (list nil live))
+    ;; The second copy is refused after the first one landed.
+    (call p 'refuse (list 1))
+    (refused p st (list (list "ERR_SESSION_POISONED" "UPLOAD_MULTI_INTO" into)))
+    (same "torn update" (list (call p 'poisoned-p nil) (bytes-of p a) (bytes-of p b)) (list t two one))
+    (fails "poison sticks" (rpc st (cat "DOWNLOAD_MULTI " (str a))) "ERR_SESSION_POISONED")
+    (call p 'poison (list nil))
+    (call p 'refuse (list 1))
+    (same "torn update in process" (list (d/ffi-upload-multi st into t) (call p 'poisoned-p nil)) (list (cons -10 nil) t))
+    (call p 'poison (list nil))
+    (call p 'refuse (list -1))
+    (same "both targets at once" (list (d/ffi-upload-multi st into t) (bytes-of p b)) (list (cons 0 (list a b)) two))
+    (no-faults "partial" p)))
+
+;; The quantizer writes two or three slots, with the same rule.
+(def- partial-w4 (p st) !actors
+  (let* ((_ (call p 'cuda (list t))) (data (f32s (weights 32 999)))
+         (fid (opened p st "w.st" (st-file "{\"m\":{\"dtype\":\"F32\",\"shape\":[1,32],\"data_offsets\":[0,128]}}" data)))
+         (packed (tensor p 3 (fill 1024 85))) (scales (tensor p 0 (fill 4 85)))
+         (line (cat "SAFETENSORS_LOAD_QUANT_W4 " fid " " (str packed) " " (str scales) " 0 32 m")))
+    (call p 'refuse (list 0))
+    (fails "clean refusal" (rpc st line) "ERR_CUDA")
+    (same "still healthy" (list (call p 'poisoned-p nil) (bytes-of p packed)) (list nil (fill 1024 85)))
+    (call p 'refuse (list 1))
+    (fails "torn slots" (rpc st line) "ERR_SESSION_POISONED")
+    (same "poisoned" (call p 'poisoned-p nil) t)
+    (no-faults "partial w4" p)))
+
+;; Dimensions are checked one by one, so a zero hides nothing, and the W4 path refuses what it cannot index.
+(def- dims (p st) !actors
+  (let* ((head (lambda ((shape str)) -> str (st-file (cat "{\"a\":{\"dtype\":\"F32\",\"shape\":" shape ",\"data_offsets\":[0,0]}}") "")))
+         (entry (lambda ((n int) (k int)) (w/make-stentry "a" "F32" (list n k) 0 0 0 0 0))) (live (call p 'count nil)))
+    (bad-headers p st (list (head "[0,2305843009213693952]") (head "[2305843009213693952,0]") (head "[0,36893488147419103232]")
+                        (head "[36893488147419103232,0]") (head "[0,18446744073709551616]") (head "[0,1152921504606846976]") (head "[0,-1]")
+                        (head "[-1,0]") (head "[0,4294967296,4294967296]") (head "[4294967296,0,4294967296]")))
+    (same "element counts" (list (w/shape-numel nil) (w/shape-numel (list 2 3)) (w/shape-numel (list -2 -3)) (w/shape-numel (list 0 -1))
+                             (w/shape-numel (list 0 2305843009213693952)) (w/shape-numel (list 0 1152921504606846975)))
+      (list 1 6 nil nil nil 0))
+    ;; A shape cannot turn negative dimensions into a count.
+    (same "negative upload shapes" (list (car (d/ffi-upload st 0 6 (list -2 -3) (fill 24 0))) (car (d/ffi-upload st 0 0 (list 0 -1) ""))
+                                     (car (d/ffi-upload st 0 0 (list 0 2305843009213693952) "")) (call p 'count nil)) (list -1 -1 -1 live))
+    (same "positive upload shape" (car (d/ffi-upload st 0 6 (list 2 3) (fill 24 0))) 0)
+    (commit-fails st "ERR_INVALID_ARG" "x/no.st" (cat "z:0x2305843009213693952 " (str (tensor p 0 ""))))
+    ;; The largest legal dimension opens, and quantizing it is an error, not a fault.
+    (call p 'cuda (list t))
+    (let* ((fid (opened p st "z.st" (st-file "{\"wide\":{\"dtype\":\"F32\",\"shape\":[0,1152921504606846975],\"data_offsets\":[0,0]},\"tall\":{\"dtype\":\"F32\",\"shape\":[2147483648,0],\"data_offsets\":[0,0]},\"none\":{\"dtype\":\"F32\",\"shape\":[0,64],\"data_offsets\":[0,0]}}" "")))
+           (h (tensor p 3 (fill 1024 85))) (s (tensor p 0 (fill 4 85))) (verb (cat "SAFETENSORS_LOAD_QUANT_W4 " fid " " (str h) " " (str s) " 0 32 "))
+           (slice (cat "SAFETENSORS_LOAD_QUANT_W4_SLICE " fid " " (str h) " " (str s) " 32 ")))
+      (all-fail st "ERR_INVALID_ARG" (list (cat verb "wide") (cat verb "tall") (cat verb "none") (cat verb "tall@0:2147483648:0:0")
+                                       (cat slice "0 0 0 1152921504606846944 wide") (cat slice "0 2147483648 0 0 tall")))
+      (same "slots untouched" (list (bytes-of p h) (bytes-of p s)) (list (fill 1024 85) (fill 4 85))))
+    (call p 'cuda (list nil))
+    (refused-windows (list (entry 0 2305843009213693952) (entry 0 36893488147419103232) (entry 2305843009213693952 32) (entry 2147483648 32)
+                       (entry 1 2147483648) (entry 268435441 32) (entry 16 48) (entry 16 0)))
+    (same "largest window" (must "window" (w/w4-window (entry 268435440 32) nil 32)) (list 0 268435440 0 32))
+    (no-faults "dims" p)))
+;; Every entry must be refused as a W4 source.
+(def- refused-windows (es) -> bool
+  (or (null es) (progn (fails (format-sexp (w/stentry-shape (car es))) (w/w4-window (car es) nil 32) "ERR_INVALID_ARG") (refused-windows (cdr es)))))
+
+;; Metadata strings with a NUL, in a key or a value.
+(def- st-nuls (p st) !actors
+  (progn
+    (same "plain metadata" (header-ok p st (st-file "{\"__metadata__\":{\"k\":\"a\\u0001b\"}}" "")) "0")
+    (bad-headers p st (list (st-file "{\"__metadata__\":{\"k\":\"a\\u0000b\"}}" "") (st-file "{\"__metadata__\":{\"k\\u0000\":\"a\"}}" "")
+                        (st-file "{\"__metadata__\":{\"j\":\"x\",\"k\":\"\\u0000\"}}" "")))
+    (no-faults "metadata" p)))
+
+;; Saves one tensor under a name.
+(def- save (st (name str) (h i64)) !actors
+  (let ((wid (must name (rpc st (cat "SAFETENSORS_SAVE_BEGIN " name)))))
+    (must name (rpc st (cat "SAFETENSORS_SAVE_ADD " wid " a " (str h)))) (rpc st (cat "SAFETENSORS_SAVE_COMMIT " wid))))
+;; Saves files i to n-1.
+(def- save-many (st (h i64) (i i64) (n i64)) !actors
+  (if (fx>= i n) t (progn (must "save" (save st (cat "f" (str i) ".st") h)) (save-many st h (fx+ i 1) n))))
+
+;; The session directory takes 64 saved names. Other directories, and names it already has, are not limited.
+(def- quota (p st) !actors
+  (let ((h (tensor p 9 "abc")))
+    (call p 'mkdir (list "/tmp/data/bind" t t 'session))
+    (save-many st h 0 62)
+    (must "through an alias" (save st "/tmp/data/bind/f62.st" h))
+    (let ((late (must "late writer" (rpc st "SAFETENSORS_SAVE_BEGIN late.st"))))
+      (must "add" (rpc st (cat "SAFETENSORS_SAVE_ADD " late " a " (str h))))
+      (must "file 64" (save st "f63.st" h))
+      ;; A writer that began before the limit was reached meets it when it commits.
+      (fails "commit of file 65" (rpc st (cat "SAFETENSORS_SAVE_COMMIT " late)) "ERR_IO"))
+    (same "file 65 is not there" (call p 'get-file (list "/tmp/sess/late.st")) nil)
+    (all-fail st "ERR_IO" (list "SAFETENSORS_SAVE_BEGIN f64.st" "SAFETENSORS_SAVE_BEGIN /tmp/sess/f64.st" "SAFETENSORS_SAVE_BEGIN /tmp/data/bind/f64.st"))
+    (check "error text" (s/contains (show (rpc st "SAFETENSORS_SAVE_BEGIN f64.st")) "too many files in the session directory (64)"))
+    (must "save over a name" (save st "f7.st" h))
+    (must "below the session directory" (save st "x/f64.st" h))
+    (must "another root" (save st "/tmp/data/f64.st" h))
+    (no-faults "quota" p)))
+
+;; ---------------------------------------------------------------------------
+;; Columnar limits
+;; ---------------------------------------------------------------------------
+
+;; Replaces field id of a Thrift struct by f of it.
+(def- tweak (v (id i64) x) (match v ((tc/Fields m) (tc/Fields (put m id x))) (_ (error "not a struct"))))
+;; First element of a Thrift list replaced by x.
+(def- tweak-first (v x) (match v ((tc/Seq k tag xs) (tc/Seq k tag (cons x (cdr xs)))) (_ (error "not a list"))))
+;; First element of a Thrift list.
+(def- first-of (v) (match v ((tc/Seq _k _t xs) (car xs)) (_ (error "not a list"))))
+
+;; A Parquet file with its footer moved to the end of size bytes, and the first chunk declared to have chunk bytes
+;; unless that is zero.
+(def- parquet-sparse ((size i64) (chunk i64))
+  (let* ((image (parquet-image)) (n (bytes-u32-at image (fx- (len image) 8))) (at0 (fx- (fx- (len image) 8) n))
+         (old (built (tc/decode (sub image at0 (fx+ at0 n))))) (group (first-of (tc/field old 4))) (col (first-of (tc/field group 1)))
+         (new (if (fx= chunk 0) old
+                (tweak old 4 (tweak-first (tc/field old 4)
+                               (tweak group 1 (tweak-first (tc/field group 1) (tweak col 3 (tweak (tc/field col 3) 7 (tc/Number 6 chunk)))))))))
+         (foot (built (tc/encode new))) (tail (cat foot (bytes-u32 (len foot)) "PAR1")))
+    (list size (cons 0 (sub image 0 at0)) (cons (fx- size (len tail)) tail))))
+
+;; Metadata of one record batch of rows int64 values per column, with body bytes behind it.
+(def- batch-head ((rows i64) (cols i64) (body i64)) -> str
+  (let* ((msg (built (fb/finish (arm/message-fb 3 (arm/record-batch-fb rows (nodes rows cols nil) (buffers rows 0 cols nil) -1) body nil))))
+         (pad (fxand (fx- 0 (len msg)) 7)))
+    (cat (bytes-u32 4294967295) (bytes-u32 (fx+ (len msg) pad)) msg (fill pad 0))))
+;; One node per column.
+(def- nodes ((rows i64) (cols i64) acc) (if (fx= cols 0) acc (nodes rows (fx- cols 1) (cons (cons rows 0) acc))))
+;; An empty validity buffer and the values per column.
+(def- buffers ((rows i64) (i i64) (cols i64) acc)
+  (if (fx= i cols) (reverse acc)
+    (buffers rows (fx+ i 1) cols (cons (cons (fx* i (fx* 8 rows)) (fx* 8 rows)) (cons (cons (fx* i (fx* 8 rows)) 0) acc)))))
+;; Schema message of an Arrow stream with cols int64 columns.
+(def- stream-head ((cols i64)) -> str
+  (let ((x (built (aw/write-stream (aw/schema (int-fields cols nil) nil) nil (aw/default-options))))) (sub x 0 (fx- (len x) 8))))
+;; Fields c1, c2 and so on.
+(def- int-fields ((cols i64) acc) (if (fx= cols 0) acc (int-fields (fx- cols 1) (cons (aw/field (cat "c" (str cols)) (arm/TInt 64 t) t nil) acc))))
+;; A stream with one batch whose body is a hole.
+(def- arrow-sparse ((rows i64) (cols i64) (body i64))
+  (let ((head (cat (stream-head cols) (batch-head rows cols body)))) (list (fx+ (len head) body) (cons 0 head))))
+
+;; Opens a columnar file from its content.
+(def- open-as (p st (kind str) file) !actors
+  (progn (call p 'put-file (list "/tmp/sess/x/big" file)) (rpc st (cat kind "_OPEN " (s/bytes-to-hex "x/big")))))
+
+;; Files are read by ranges, and one limit covers what a reader holds.
+(def- columnar-limits (p st) !actors
+  (let* ((live (call p 'count nil)) (looked (call p 'stats (list "/tmp/sess/x"))) (before (call p 'reads nil))
+         (rid (must "1 TiB parquet" (open-as p st "PARQUET" (parquet-sparse 1099511627776 0)))) (row (cat "PARQUET_READ_BATCH " rid " ")))
+    ;; The path is walked once. Later checks look at the resolved file only.
+    (same "one walk per open" (fx- (call p 'stats (list "/tmp/sess/x")) looked) 1)
+    (same "group 1 of a 1 TiB file" (batch-bytes p st (cat row "2 2 1,raw")) (list "2" "0" (f32s (list 3.5 4.5)) "2"))
+    (same "still one walk" (fx- (call p 'stats (list "/tmp/sess/x")) looked) 1)
+    (check "only ranges were read" (fx< (fx- (call p 'reads nil) before) (len (parquet-image))))
+    (must "close" (rpc st (cat "PARQUET_CLOSE " rid)))
+    ;; A chunk over the limit is refused before any of it is read. The other columns still work.
+    (let* ((big (must "300 MiB chunk" (open-as p st "PARQUET" (parquet-sparse 1099511627776 314572800)))) (at-row (cat "PARQUET_READ_BATCH " big " "))
+           (read0 (call p 'reads nil)))
+      (fails "chunk over the limit" (rpc st (cat at-row "0 1 0,raw")) "ERR_ALLOC")
+      (same "nothing was read" (call p 'reads nil) read0)
+      (same "next column" (batch-bytes p st (cat at-row "0 2 1,raw")) (list "2" "0" (f32s (list 1.5 2.5)) "2"))
+      ;; The file changes behind the reader: cached columns are no longer served either.
+      (call p 'put-file (list "/tmp/sess/x/big" (parquet-image)))
+      (fails "changed file" (rpc st (cat at-row "0 2 1,raw")) "ERR_IO")
+      (must "close" (rpc st (cat "PARQUET_CLOSE " big))))
+    ;; Record batches have a size limit of their own, and one that fits it can still be too much with its metadata.
+    (fails "batch over 256 MiB" (open-as p st "ARROW" (arrow-sparse 8 1 268435464)) "ERR_UNSUPPORTED")
+    (fails "batch over 8388608 rows" (open-as p st "ARROW" (arrow-sparse 8388609 1 67108872)) "ERR_UNSUPPORTED")
+    (let* ((full (must "batch of 256 MiB" (open-as p st "ARROW" (arrow-sparse 8 1 268435456)))) (read0 (call p 'reads nil)))
+      (fails "batch and metadata" (rpc st (cat "ARROW_READ_BATCH " full " 0 1 0,raw")) "ERR_ALLOC")
+      (same "nothing was read" (call p 'reads nil) read0)
+      (must "close" (rpc st (cat "ARROW_CLOSE " full))))
+    ;; Outputs count before they are built: 64 copies of an 8 MiB column are refused as a whole.
+    (let* ((wide (must "8 MiB column" (open-as p st "ARROW" (arrow-sparse 1048576 1 8388608)))) (row (cat "ARROW_READ_BATCH " wide " 0 1048576")))
+      (fails "64 outputs" (rpc st (cat row (repeated " 0,raw" 64))) "ERR_ALLOC")
+      (same "two outputs" (len (batch-bytes p st (cat row " 0,raw 0,raw"))) 6)
+      (must "close" (rpc st (cat "ARROW_CLOSE " wide))))
+    (same "nothing leaked" (call p 'count nil) live)
+    (no-faults "columnar limits" p)))
+
+;; File bytes, decoded columns and cache share the limit. The batch takes 128 MiB and each packed column 72 MiB. One
+;; column fits, a second one fits once the first has left the cache, and both together never fit.
+(def- columnar-cache (p st) !actors
+  (let* ((rid (must "128 MiB batch" (open-as p st "ARROW" (arrow-sparse 8388608 2 134217728)))) (row (cat "ARROW_READ_BATCH " rid " 8388607 1 "))
+         (zero (u64s (list 0))) (read0 (call p 'reads nil)))
+    (same "one column" (batch-bytes p st (cat row "0,raw")) (list "1" "0" zero "1"))
+    (let ((read1 (call p 'reads nil)))
+      (same "from the cache" (batch-bytes p st (cat row "0,raw 0,ids")) (list "1" "0" zero "1" zero "1" (u64s (list 0 1))))
+      (same "no second read" (call p 'reads nil) read1)
+      (same "the cache makes room" (batch-bytes p st (cat row "1,raw")) (list "1" "0" zero "1"))
+      (same "read again after the cache was dropped" (fx- (call p 'reads nil) read1) (fx* 2 (fx- read1 read0)))
+      ;; The replacement has the size of what it replaced, and still has to be kept.
+      (let ((read2 (call p 'reads nil)))
+        (same "the replacement" (batch-bytes p st (cat row "1,raw")) (list "1" "0" zero "1"))
+        (same "is in the cache" (call p 'reads nil) read2)))
+    (fails "both columns" (rpc st (cat row "0,raw 1,raw")) "ERR_ALLOC")
+    (same "and one again" (batch-bytes p st (cat row "0,raw")) (list "1" "0" zero "1"))
+    (no-faults "columnar cache" p)))
+
+;; Every step of a decode asks for room before it builds. Too little is an error at each size, never a fault, and a
+;; view reports at least the bytes it holds.
+(def- decode-room () (!fs-ro)
+  (let* ((image (parquet-image)) (n (bytes-u32-at image (fx- (len image) 8))) (at0 (fx- (fx- (len image) 8) n))
+         (o (must "open" (w/pq-open (sub image at0 (fx+ at0 n)) at0))))
+    (check "metadata counts" (fx> (w/opened-held o) n))
+    (same "text column" (fx>= (least-room o image 2 0) (fx+ 3 24)) t)
+    (same "integer column" (fx>= (least-room o image 0 0) 16) t)
+    ;; One batch of 1000 rows needs 8000 bytes for values and 1000 for null marks once its frame is loaded.
+    (let* ((head (stream-head 1)) (frame (cat (batch-head 1000 1 8000) (fill 8000 1))) (pre (must "prefix" (w/ar-prefix head (len head))))
+           (sc (w/arframe-schema (must "schema" (w/ar-frame head (car pre) (cdr pre) (len head)))))
+           (src (w/opened-src (must "opened" (w/ar-opened sc (len head) (list 0) (list (len frame)) (list 1000)))))
+           (batch (car (must "load" (w/ar-load src frame (list 0) 0)))) (c (car (w/opened-cols (must "opened" (w/ar-opened sc 0 nil nil nil))))))
+      (fails "marks do not fit" (w/ar-view batch 0 c 999) "ERR_ALLOC")
+      (fails "values do not fit" (w/ar-view batch 0 c 8999) "ERR_ALLOC")
+      (same "all fit" (cdr (must "view" (w/ar-view batch 0 c 9000))) 9000))))
+;; Smallest room in which column i of group 0 decodes. All smaller ones must report the limit.
+(def- least-room (o (image str) (i i64) (room i64)) -> i64
+  (let* ((span (must "span" (w/pq-span (w/opened-src o) 0 i)))
+         (view (lambda (most) (w/pq-view (w/opened-src o) 0 i (nth i (w/opened-cols o)) (sub image (car span) (fx+ (car span) (cdr span))) most)))
+         (got (view room)))
+    ;; The first view that fits is the whole one, not one that was cut off.
+    (if (w/ok-p got)
+      (progn (check "cost fits" (fx<= (cdr (cdr got)) room)) (same "whole view" (cdr (cdr got)) (cdr (cdr (view 1048576)))) room)
+      (progn (fails (cat "room " (str room)) got "ERR_ALLOC") (if (fx> room 4096) (error "no room is enough") (least-room o image i (fx+ room 1)))))))
+
+;; Framing: files with a footer, dictionaries, trailing bytes, and at most 65536 record batches.
+(def- arrow-frames (p st) !actors
+  (let* ((sc (aw/schema (int-fields 1 nil) nil)) (ids (lambda (xs) (aw/batch (len xs) (list (built (aw/int-array (arm/TInt 64 t) xs nil))))))
+         (file (built (aw/write-file sc (list (ids (list 1 2 3)) (ids (list 4 5))) (aw/default-options))))
+         (stream (built (aw/write-stream sc (list (ids (list 1 2 3))) (aw/default-options)))) (head (stream-head 1)) (empty (batch-head 0 1 0)))
+    (let* ((rid (must "file" (open-as p st "ARROW" file))) (row (cat "ARROW_READ_BATCH " rid " ")))
+      (same "file schema" (must "schema" (rpc st (cat "ARROW_SCHEMA " rid))) "5 1 6331 i64 0")
+      (same "file batches" (list (batch-bytes p st (cat row "0 9 0,raw")) (batch-bytes p st (cat row "4 9 0,raw")))
+        (list (list "3" "0" (u64s (list 1 2 3)) "3") (list "1" "0" (u64s (list 5)) "1")))
+      (must "close" (rpc st (cat "ARROW_CLOSE " rid))))
+    (must "close" (rpc st (cat "ARROW_CLOSE " (must "no end mark" (open-as p st "ARROW" (sub stream 0 (fx- (len stream) 8)))))))
+    (fails "bytes after the end" (open-as p st "ARROW" (cat stream "12345678")) "ERR_INVALID_ARG")
+    (fails "cut body" (open-as p st "ARROW" (sub stream 0 (fx- (len stream) 16))) "ERR_INVALID_ARG")
+    (fails "cut footer" (open-as p st "ARROW" (cat (sub file 0 (fx- (len file) 11)) (sub file (fx- (len file) 10) (len file)))) "ERR_INVALID_ARG")
+    (fails "no batch first" (open-as p st "ARROW" empty) "ERR_INVALID_ARG")
+    (fails "dictionary" (open-as p st "ARROW" (cat head (dictionary-head))) "ERR_UNSUPPORTED")
+    (let ((most (repeated empty 65536)))
+      (same "65536 batches" (must "schema" (rpc st (cat "ARROW_SCHEMA " (must "open" (open-as p st "ARROW" (cat head most)))))) "0 1 6331 i64 0")
+      (fails "65537 batches" (open-as p st "ARROW" (cat head most empty)) "ERR_UNSUPPORTED"))
+    (let ((foot (built (fb/finish (arm/footer-fb sc nil (blocks 65537 nil) nil)))))
+      (fails "65537 blocks" (open-as p st "ARROW" (cat "ARROW1" (fill 2 0) foot (bytes-u32 (len foot)) "ARROW1")) "ERR_UNSUPPORTED"))
+    (no-faults "arrow frames" p)))
+;; n copies of a string.
+(def- repeated ((x str) (n i64)) -> str (if (fx= n 1) x (let ((h (repeated x (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 1) x "")))))
+;; n footer blocks.
+(def- blocks ((n i64) acc) (if (fx= n 0) acc (blocks (fx- n 1) (cons (arm/make-block 8 8 0) acc))))
+;; An empty dictionary batch.
+(def- dictionary-head () -> str
+  (let* ((msg (built (fb/finish (arm/message-fb 2 (arm/dictionary-batch-fb 1 (arm/record-batch-fb 0 (list (cons 0 0)) (list (cons 0 0) (cons 0 0)) -1) nil)
+                                  0 nil)))) (pad (fxand (fx- 0 (len msg)) 7)))
+    (cat (bytes-u32 4294967295) (bytes-u32 (fx+ (len msg) pad)) msg (fill pad 0))))
+
+;; ---------------------------------------------------------------------------
+;; In-process calls during a capture, pinned memory and broken plans
+;; ---------------------------------------------------------------------------
+
+;; Fails unless a call was refused because of a capture.
+(def- captured (st (name str) got) !actors
+  (progn (same name got (cons -9 nil)) (check (cat name " text") (s/starts-with (d/ffi-last-error st) "ERR_CAPTURE"))))
+
+;; Every in-process call during a graph capture. All that touch device or pinned memory are refused and change
+;; nothing, and argument errors come first, as in C. A plan run is what a capture records.
+(def- capture (p st) !actors
+  (let* ((_ (call p 'cuda (list t))) (one (f32s (list 1.0 2.0))) (two (f32s (list 5.0 6.0))) (g (cdr (d/ffi-upload st 0 2 nil one)))
+         (buf (cdr (d/ffi-pinned-alloc st 8))) (live (call p 'count nil)) (hosts (call p 'hosts nil)))
+    (call p 'capture (list t))
+    (captured st "upload" (d/ffi-upload st 0 2 nil two))
+    (captured st "small upload" (d/ffi-upload st 9 1 nil "a"))
+    (captured st "upload_f32" (d/ffi-upload-f32 st (list 1.0) nil))
+    (captured st "write" (d/ffi-write st g 0 two))
+    (captured st "download" (d/ffi-download st g))
+    (captured st "download_f32" (d/ffi-download-f32 st g))
+    (captured st "tensor_view" (d/ffi-tensor-view st g))
+    (captured st "free" (d/ffi-free st g))
+    (captured st "upload_multi" (d/ffi-upload-multi st (frame1 0 2 0 two) nil))
+    (captured st "upload_multi_into" (d/ffi-upload-multi st (frame1 0 2 g two) t))
+    (captured st "download_multi" (d/ffi-download-multi st (list g)))
+    (captured st "upload_async" (d/ffi-upload-async st g two))
+    (captured st "download_async" (d/ffi-download-async st (list g)))
+    (captured st "pinned_alloc" (d/ffi-pinned-alloc st 8))
+    (captured st "pinned_free" (d/ffi-pinned-free st buf))
+    (same "argument errors come first" (list (car (d/ffi-upload st 0 2 nil "abc")) (car (d/ffi-write st 999 0 "")) (car (d/ffi-upload-async st g "abc"))
+                                         (car (d/ffi-free st 999)) (car (d/ffi-download-async st (list 999))) (car (d/ffi-pinned-alloc st 0)))
+      (list -1 -7 -1 -7 -7 -1))
+    (same "calls without a device" (list (d/ffi-abi-version) (car (d/ffi-stats st)) (d/ffi-scratch-cas st 0 0) (car (d/ffi-pinned-free st 0)))
+      (list 1 0 t 0))
+    (same "nothing happened" (list (call p 'count nil) (call p 'hosts nil) (call p 'queued nil)) (list live hosts 0))
+    (same "plan" (car (d/ffi-plan-run st 1 nil)) 0)
+    (call p 'capture (list nil))
+    (same "after the capture" (list (bytes-of p g) (car (d/ffi-pinned-free st buf)) (car (d/ffi-free st g))) (list one 0 0))
+    ;; Without a device there is nothing to capture.
+    (call p 'cuda (list nil))
+    (call p 'capture (list t))
+    (same "cpu session" (car (d/ffi-upload st 9 1 nil "a")) 0)
+    (no-faults "capture" p)))
+
+;; Pinned memory outlives the copies that read it, and a plan that breaks the session never succeeds.
+(def- pinned (p st) !actors
+  (let* ((_ (call p 'cuda (list t))) (one (f32s (list 1.0 2.0))) (two (f32s (list 5.0 6.0))) (g (cdr (d/ffi-upload st 0 2 nil one)))
+         (h (cdr (d/ffi-upload st 0 2 nil one))) (a (cdr (d/ffi-upload-async st g two))) (b (cdr (d/ffi-upload-async st h two))))
+    (same "both copies wait" (call p 'queued nil) 2)
+    (same "free waits" (list (d/ffi-pinned-free st b) (call p 'queued nil) (call p 'hosts nil)) (list (cons 0 t) 0 1))
+    (same "both copies landed" (list (d/ffi-pinned-free st a) (bytes-of p g) (bytes-of p h) (call p 'hosts nil)) (list (cons 0 t) two two 0))
+    (no-faults "early free" p)
+    ;; Freeing the target of a queued copy is fine as well.
+    (let ((c (cdr (d/ffi-upload-async st h one))))
+      (same "free the target" (list (car (d/ffi-free st h)) (car (d/ffi-pinned-free st c))) (list 0 0)))
+    ;; When the wait fails, the memory stays and the session is broken.
+    (let ((c (cdr (d/ffi-upload-async st g one))))
+      (call p 'drains (list nil))
+      (same "failed wait" (list (d/ffi-pinned-free st c) (call p 'hosts nil) (call p 'poisoned-p nil)) (list (cons -10 nil) 1 t))
+      (check "text" (s/starts-with (d/ffi-last-error st) "ERR_SESSION_POISONED"))
+      (call p 'drains (list t))
+      (call p 'poison (list nil))
+      (same "later" (car (d/ffi-pinned-free st c)) 0))
+    (same "healthy plan" (car (d/ffi-plan-run st 1 nil)) 0)
+    (same "plan that poisons" (list (d/ffi-plan-run st 6 nil) (call p 'poisoned-p nil)) (list (cons -10 nil) t))
+    (check "text" (s/starts-with (d/ffi-last-error st) "ERR_SESSION_POISONED"))
+    (no-faults "pinned" p)))
+
+;; The mock itself must notice misuse, or its silence would prove nothing.
+(def- strictness (p) !actors
+  (let ((h (tensor p 9 "abc")))
+    (call p 'no-such-op nil)
+    (call p 'rt-tensor-get (list 0))
+    (call p 'rt-tensor-read (list h 0 4))
+    (call p 'rt-tensor-write! (list h 2 "xy"))
+    (call p 'rt-tensor-free! (list 999))
+    (call p 'cu-memcpy-h2d-async (list 1 2 3 77))
+    (same "faults seen" (len (call p 'faults nil)) 6)
+    ;; A copy whose source is freed before it ran.
+    (let ((host (call p 'rt-host-alloc! (list 3 t))))
+      (same "queued" (call p 'cu-memcpy-h2d-async (list (fx* h 1048576) host 3 77)) 0)
+      (same "not copied yet" (call p 'queued nil) 1)
+      (call p 'rt-host-free! (list host))
+      (call p 'rt-async-drain! nil)
+      (same "early free seen" (len (call p 'faults nil)) 1))
+    (call p 'rt-tensor-free! (list h))))
+
+;; A fresh core.
+(def- core () !actors (spawn (lambda () (mock-loop (new-mock) 1 nil)) nil))
+;; A session on a core.
+(def- session (p) (d/make-rtstate (d/make-rtops p "/tmp/sess" nil nil)))
+
+;; Suite entrypoint: every section runs on a core of its own.
+(def xa-cli-main () -> i64 (!io !actors !try !fs-ro)
+  (progn
+    (numerics)
+    (strictness (core))
+    (let ((p (core))) (registry-on p (session p)))
+    (let ((p (core))) (paths p (session p)))
+    (let ((p (core))) (uploads p (session p)))
+    (let ((p (core))) (hostile p (session p)))
+    (let ((p (core))) (downloads-on p (session p)))
+    (let ((p (core))) (fused-on p (session p)))
+    (let ((p (core))) (st-loads p (session p)))
+    (let ((p (core))) (st-headers p (session p)))
+    (let ((p (core))) (st-index p (session p)))
+    (let ((p (core))) (st-saves p (session p)))
+    (let ((p (core))) (st-quant p (session p)))
+    (let ((p (core))) (parquet p (session p)))
+    (let ((p (core))) (parquet-lists p (session p)))
+    (let ((p (core))) (arrow p (session p)))
+    (let ((p (core))) (qdecode p (session p)))
+    (let ((p (core))) (greedy p (session p)))
+    (let ((p (core))) (ffi-on p (session p)))
+    (let ((p (core))) (poison p (session p)))
+    (let ((p (core))) (atomic p (session p)))
+    (let ((p (core))) (partial p (session p)))
+    (let ((p (core))) (partial-w4 p (session p)))
+    (let ((p (core))) (dims p (session p)))
+    (let ((p (core))) (st-nuls p (session p)))
+    (let ((p (core))) (quota p (session p)))
+    (decode-room)
+    (let ((p (core))) (columnar-limits p (session p)))
+    (let ((p (core))) (columnar-cache p (session p)))
+    (let ((p (core))) (arrow-frames p (session p)))
+    (let ((p (core))) (capture p (session p)))
+    (let ((p (core))) (pinned p (session p)))
+    (print "DIST_IO_WIRE_TEST_OK")
+    0))
+;; Registry checks need no core state.
+(def- registry-on (p st) (!actors !try) (progn (registry st) (no-faults "registry" p)))
+;; Downloads need the arena.
+(def- downloads-on (p st) !actors (progn (must "out" (rpc st "UPLOAD_MULTI_RESERVE out")) (downloads p st)))
+;; Fused runs need both arenas and one download, so that a stamp exists.
+(def- fused-on (p st) !actors
+  (progn (must "in" (rpc st "UPLOAD_MULTI_RESERVE in")) (fails "arena first" (rpc st "UL_RUN_DL drain") "ERR_INVALID_ARG")
+    (must "out" (rpc st "UPLOAD_MULTI_RESERVE out"))
+         (must "stamp" (rpc st (cat "DOWNLOAD_MULTI_ARENA " (str (tensor p 9 "z"))))) (fused p st)))
+;; The FFI async download needs the arena.
+(def- ffi-on (p st) !actors (progn (must "out" (rpc st "UPLOAD_MULTI_RESERVE out")) (ffi p st)))
