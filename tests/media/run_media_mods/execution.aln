@@ -1,0 +1,73 @@
+;;; tests/media/run_media_mods/execution.aln -- Suite and pool execution and unit dispatch for the media test runner.
+
+(module run_media_mods.execution
+  (export run-suites run-sdk-pool run-fresh-pool run-one-unit)
+  (import runner.freshness :only (run-oracles fresh-units fresh-unit-order run-fresh-unit))
+  (import runner.sdk :only (sdk-units sdk-unit-order run-sdk-unit))
+  (import runner.suites :only (suite-specs collect-suites))
+  (import runner.support :only (media-step! clear-media-step! media-jobs media-mutant-jobs print-unit-result run-pool-children run-unit-stages))
+  (import run_media_mods.registry :only (filter-suites longest-first))
+
+  ;; Runs suite rows ss. Suites carrying the 60 s presubmit deadline always run first in a pool that holds
+  ;; only those codecs (at most three, and serial under the package runner's parallel sections): that budget
+  ;; covers both modes with their builds, so no regular suite may compete with it. Measured together on
+  ;; 4 CPUs, the slowest codec used under a fifth of its budget. The rest then fill one pool longest-first.
+  (def run-suites ((alien str) (tmp str) (full bool) (ss (list (list str))) (jobs i64)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((_ (clear-media-step! "main"))
+           (self (car (sys-argv)))
+           (mut (filter-suites ss "mut" full nil))
+           (rest (filter-suites ss "rest" full nil))
+           (r1 (if (null mut) nil (run-pool-children (media-mutant-jobs jobs) (suite-specs self alien tmp full mut nil))))
+           (r2 (if (null rest) nil (run-pool-children jobs (suite-specs self alien tmp full (longest-first rest) nil)))))
+      (collect-suites (append r1 r2) ss (if full "full" "fast") 0 0)))
+
+  ;; One run-parallel spec per named unit: this runner re-entered with --unit, with the unit name as its
+  ;; step-file worker so parallel units keep separate diagnostic files.
+  (def- unit-specs ((self str) (alien str) (tmp str) (full bool) (names (list str)) (acc (list (vec any))))
+      -> (list (vec any)) (!fs-ro !exec)
+    (if (null names)
+      (reverse acc)
+      (unit-specs self alien tmp full (cdr names)
+                  (cons (vec (car names)
+                             (list self "--unit" (if full "full" "fast") tmp (car names) alien)
+                             (list (cons "ALIEN_MEDIA_WORKER" (car names))
+                                   (cons "MEDIA_TEST_JOBS" (str (media-jobs)))) "." 3600)
+                        acc))))
+
+  ;; names without drop, keeping order.
+  (def- units-without ((names (list str)) (drop str) (acc (list str))) -> (list str)
+    (cond ((null names) (reverse acc))
+          ((equal (car names) drop) (units-without (cdr names) drop acc))
+          (t (units-without (cdr names) drop (cons (car names) acc)))))
+
+  ;; The SDK phase in two stages under one inventory. sdk-build runs a pool of its own (capped at
+  ;; MEDIA_TEST_JOBS inside sdk_build_test.aln), so it gets a stage to itself; nesting it in the outer
+  ;; pool oversubscribed small runners and starved codec parity against its fixed 240 s build limit.
+  (def run-sdk-pool ((alien str) (tmp str) (full bool) (jobs i64)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+    (let ((self (car (sys-argv))))
+      (progn (clear-media-step! "main")
+             (run-unit-stages "sdk" (sdk-units)
+                              (list (vec jobs (unit-specs self alien tmp full (units-without (sdk-unit-order) "sdk-build" nil) nil))
+                                    (vec 1 (unit-specs self alien tmp full (list "sdk-build") nil)))))))
+
+  ;; The freshness phase in two stages: the Lean mutants carry their own pool, capped at MEDIA_TEST_JOBS
+  ;; through --jobs, so they run alone first. The opt-in oracle job joins the outer pool when requested;
+  ;; it is long, so it submits first while its output still follows the freshness checks.
+  (def run-fresh-pool ((alien str) (tmp str) (full bool) (oracles bool) (jobs i64)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((self (car (sys-argv)))
+           (order (if oracles (cons "fresh-oracles" (fresh-unit-order)) (fresh-unit-order))))
+      (progn (print "=== chart and extraction freshness ===") (clear-media-step! "main")
+             (run-unit-stages "freshness"
+                              (if oracles (append (fresh-units) (list "fresh-oracles")) (fresh-units))
+                              (list (vec 1 (unit-specs self alien tmp full (list "fresh-lean-mutants") nil))
+                                    (vec jobs (unit-specs self alien tmp full (units-without order "fresh-lean-mutants" nil) nil)))))))
+
+  ;; One pool unit in this process, dispatched by its canonical name; an unknown name fails closed.
+  (def run-one-unit ((alien str) (tmp str) (name str) (full bool)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((r (cond ((member name (sdk-units)) (run-sdk-unit name alien tmp full))
+                   ((member name (fresh-units)) (run-fresh-unit name alien tmp))
+                   ((equal name "fresh-oracles") (progn (media-step! "main" "media fresh-oracles") (run-oracles tmp alien)))
+                   (t (progn (print (cat "[FAIL] unknown media unit " name)) (list 1 0))))))
+      (progn (clear-media-step! "main") (print-unit-result name r))))
+
+)

@@ -2431,7 +2431,11 @@
       "tests/db_mobile/c_core_shared/c_core_open_scan_end.aln"
       "tests/db_mobile/c_core_shared/c_core_open_scan_oracle.aln"
       "tests/db_mobile/c_core_shared/c_core_open_scan_replay.aln"
-      "tests/db_mobile/c_core_shared/c_core_open_scan_setups.aln"))
+      "tests/db_mobile/c_core_shared/c_core_open_scan_setups.aln"
+      "tests/media/run_media_mods/args.aln"
+      "tests/media/run_media_mods/execution.aln"
+      "tests/media/run_media_mods/registry.aln"
+      "tests/media/run_media_mods/reporting.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

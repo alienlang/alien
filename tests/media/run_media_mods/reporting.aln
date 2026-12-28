@@ -1,0 +1,11 @@
+;;; tests/media/run_media_mods/reporting.aln -- Terminal usage reporting for the media test runner.
+
+(module run_media_mods.reporting
+  (export runner-usage)
+
+  ;; Usage shared by help and argument errors.
+  (def runner-usage () -> str
+    (cat "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt|--require-one-wasm-rt] [--part suites-a|suites-b|wasm-a|wasm-b|sdk|hygiene] SCRATCH_DIR [ALIEN]\n"
+         "environment: MEDIA_TEST_JOBS (1..16, default min(4, nproc), or 2 beside package sections; bounds inner pools too), MEDIA_PART (part name when --part is absent), MEDIA_TIER=full (--fast overrides it)"))
+
+)
