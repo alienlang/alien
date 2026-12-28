@@ -108,10 +108,11 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
       Mach-O and Wasm32 define the table in `ampk_tiers.c`.
     - `sample_e10_native.o` from `ext/ml_mobile/ampk_sample_s.als` implements greedy and top-k sampling.
     - `math_e10_native.o`, `vision_e10_native.o`, and
-      `speech_e10_native.o` (`lib/ml_mobile_mods/ml_mobile_speech_native.aln`: finite scan, fused v128 RELU/SIGMOID,
-      REFLECT_PAD, inline-sqrt MAGNITUDE, 400-pt 5*5*4*4 Stockham STFT_POWER + default twiddles, v128
-      MEL_LOG max/scale, and batched v128 LSTM gates; wrapped by thin C11 `ext/ml_mobile/ampk_ops_speech.c`
-      and excluded from standalone text and vision profiles).
+      `ampk_ops_speech_s.o` (`ext/ml_mobile/ampk_ops_speech_s.als`): speech and VAD program runner plus STFT,
+      log-mel, LSTM and VAD row kernels. Standalone text and vision profiles leave it out.
+      - A bridge at the end of `ampk_whisper.c` stays in C because Typed Alien-S has neither `leaf-addr` nor
+        `extern-fn`. It is the `ampk_run_par` callback, and it runs the shared GEMM, dot product and KV store that a
+        leaf asks for in a tile record, plus the encoder ops shared with vision.
 - **ISA flags & dispatch:** exact per-unit `-march` flags; runtime gating via `getauxval(AT_HWCAP/2)` (Linux/Android) and `sysctl` (Apple); Android linked with `-Wl,-z,max-page-size=16384` ([multi-target guide](../../multi-target.md#2-object-emission-library-mode--host-link-flags)).
 - **Public API & state machines (`ampk.h`):** lifecycle `ampk_open_{path,fd,reader}`, `ampk_budget`, `ampk_verify_hash`, `ampk_close`; errors populate `ampk_err` (`AMPK_ERR_{FORMAT,ARG,UNSUPPORTED,MEMORY,NONFINITE,RANGE,BACKEND,MAP,MASKED}`).
   - Text machine (`EMPTY` / `READY` / `NO_LOGITS` / `POISONED`): `ampk_prefill`, `ampk_append`, `ampk_sample`, `ampk_logits`, `ampk_reset(keep_pos)`. Whisper gates the decoder behind `ENC_NONE` / `ENC_VALID` (`ampk_audio_encode`) and enforces Whisper prompt grammar.

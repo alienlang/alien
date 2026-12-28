@@ -14,7 +14,7 @@
           (cons "ext/ml_mobile/ampk_tier_wasm.c" "") (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "")
           (cons "ext/ml_mobile/ampk_tiers.c" "") (cons "ext/ml_mobile/ampk_cpu.c" "")
           (cons "ext/ml_mobile/ampk_ops_text.c" "") (cons "ext/ml_mobile/ampk_ops_full_attn.c" "")
-          (cons "ext/ml_mobile/ampk_ops_speech.c" "") (cons "ext/ml_mobile/ampk_ops_vision.c" "")
+          (cons "ext/ml_mobile/ampk_ops_vision.c" "")
           (cons "ext/ml_mobile/ampk_validate.c" "") (cons "ext/ml_mobile/ampk_plan.c" "")
           (cons "ext/ml_mobile/ampk_plan_ops.c" "") (cons "ext/ml_mobile/ampk_run.c" "")
           (cons "ext/ml_mobile/ampk_tok.c" "")

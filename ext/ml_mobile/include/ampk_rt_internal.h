@@ -144,46 +144,10 @@ static inline int ampk_check_finite_f32(const float *x, size_t n) {
     for (size_t i = 0u; i < n; i++) if (!ampk_is_finite(x[i])) return AMPK_ERR_NONFINITE;
     return AMPK_OK;
 }
-/* Shared 4x4 weight-reusing F32 GEMM tile used by MEL_LOG, CONV1D, and PATCH_EMBED (0-ULP bit-exact). */
-static inline int ampk_gemm_f32_4x4_tile(const ampk_model *m, const float *w, const float *bias, const float *const *xptrs,
-                                         float *const *outs, uint32_t mt, uint32_t o_begin, uint32_t o_end, uint32_t kdim, float mel_min) {
-    for (uint32_t o = o_begin; o < o_end; ) {
-        uint32_t nr = (mt >= 4u && o + 4u <= o_end) ? 4u : 1u;
-        const float *wptrs[4];
-        for (uint32_t ri = 0u; ri < nr; ri++) wptrs[ri] = w + (size_t)(o + ri) * kdim;
-        for (uint32_t tk = 0u; tk < mt; ) {
-            uint32_t nt = (mt - tk >= 4u) ? 4u : (mt - tk); float y16[16];
-            if (nr == 4u && nt == 4u) ampk_dot_f32_4x4(wptrs, xptrs + tk, kdim, y16);
-            else for (uint32_t ri = 0u; ri < nr; ri++)
-                if (nt == 1u) y16[ri * nt] = m->tier->dot_f32(wptrs[ri], xptrs[tk], kdim);
-                else ampk_dot_f32_mt(wptrs[ri], xptrs + tk, nt, kdim, y16 + ri * nt);
-            for (uint32_t ri = 0u; ri < nr; ri++) {
-                float bv = bias ? bias[o + ri] : 0.0f;
-                for (uint32_t j = 0u; j < nt; j++) {
-                    float acc = bias ? (y16[ri * nt + j] + bv) : y16[ri * nt + j];
-                    if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE;
-                    if (mel_min > 0.0f) { acc = ampk_log10_f32(ampk_fmax(acc, mel_min)); if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE; }
-                    outs[tk + j][o + ri] = acc;
-                }
-            }
-            tk += nt;
-        }
-        o += nr;
-    }
-    return AMPK_OK;
-}
-static inline int ampk_exec_encoder_common_op(const ampk_model *m, const ampk_op_rec *r) {
-    switch (r->op) {
-        case AMPK_OP_LAYERNORM: return ampk_op_norm(m, r->op, r->fl, r->v, r->i[0], r->f0, ampk_view_rows_static(m, r->v[0]));
-        case AMPK_OP_QUANT_A8: return ampk_op_quant_a8(m, r->fl, r->v, r->i[0], ampk_view_rows_static(m, r->v[0]));
-        case AMPK_OP_MATMUL: return ampk_op_matmul(m, r->fl, r->v, ampk_view_rows_static(m, r->v[1]));
-        case AMPK_OP_ADD: case AMPK_OP_GELU: case AMPK_OP_POS_EMBED:
-            return ampk_op_elem(m, r->op, r->fl, r->v, r->i[0], r->i[1], 0u, ampk_view_rows_static(m, r->v[0]));
-        case AMPK_OP_ATTN:
-            return (r->i[1] == 1u) ? ampk_full_attn(m, r->v[0], NULL, r->v[1], r->v[2], r->v[3], ampk_meta32(&m->pi, AMPK_M_T_SRC), r->f0) : AMPK_ERR_UNSUPPORTED;
-        default: return AMPK_ERR_UNSUPPORTED;
-    }
-}
+AMPK_INTERNAL int ampk_gemm_f32_4x4_tile(const ampk_model *m, const float *w, const float *bias, const float *const *xptrs,
+                                       float *const *outs, uint32_t mt, uint32_t o_begin, uint32_t o_end, uint32_t kdim,
+                                       float mel_min);
+AMPK_INTERNAL int ampk_exec_encoder_common_op(const ampk_model *m, const ampk_op_rec *r);
 typedef const uint8_t *(*ampk_img_row_fn)(void *ctx, uint32_t y, uint8_t *scratch);
 int ampk_exec_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, int32_t h, int32_t stride, const float **out_embedding, int32_t *out_dim, ampk_err *e);
 int ampk_image_embed_rows(ampk_model *m, ampk_img_row_fn row, void *ctx, int32_t w, int32_t h, const float **out_embedding, int32_t *out_dim, ampk_err *e);

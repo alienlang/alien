@@ -466,7 +466,9 @@
                 (fc/xfree want)
                 ok)))))))
 
-  ;; Differential CROSS_KV_ATTN (F16 & Q8_0) case: nq tsrc heads kvh hd kv_fmt sc_u(hex32).
+  ;; Differential CROSS_KV_ATTN (F16 & Q8_0) case: nq tsrc heads kvh hd kv_fmt sc_u(hex32). ENCODER_KV holds two layers.
+  ;; CROSS_KV writes layer 1 and must leave layer 0 alone, then CROSS_ATTN reads that layer as its layer 0. Both fail
+  ;; without the role.
   (def- diff-cross-kv-attn ((buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
     (let* ((nq (md/tok-next-u32 buf blen cur okp))
            (ok1 (md/ok-p okp))
@@ -510,14 +512,14 @@
                  (pq (ffi-read-ptr pp 0))
                  (bo (md/mini-add-buf e (fx* nq qrb) pp))
                  (po (ffi-read-ptr pp 0))
-                 (bekv (md/mini-add-buf e ekv-sz pp))
-                 (pekv (ffi-read-ptr pp 0)))
+                 (bekv (md/mini-add-buf e (fx* 2 ekv-sz) pp))
+                 (pekv0 (ffi-read-ptr pp 0))
+                 (pekv (if (= pekv0 0) 0 (ffi-ptr-add pekv0 ekv-sz))))
             (if (or (fx< bk 0) (fx< bv 0) (fx< bq 0) (fx< bo 0) (fx< bekv 0))
               nil
               (let* ((wkv (fc/xalloc ekv-sz))
                      (wo (fc/xalloc (fx* 4 qn)))
                      (ok (and (not (= wkv 0)) (not (= wo 0))
-                              (not (fx= (md/mini-set-role e (role-ekv) pekv ekv-sz) 0))
                               (md/read-hex-u32s buf blen cur okp pk kvn)
                               (md/read-hex-u32s buf blen cur okp pv kvn)
                               (md/read-hex-u32s buf blen cur okp pq qn)
@@ -528,9 +530,16 @@
                                 (and (fx>= v0 0) (fx>= v1 0) (fx>= v2 0) (fx>= v3 0)
                                      (progn
                                        (md/write-u32-2 vs v0 v1)
-                                       (md/write-u32-6 ints 0 0 0 0 0 0)
-                                       (and (md/check-rc "CROSS_KV" (c-sp-exec-op e 1 (op-cross-kv) 0 2 vs ints 0) 0)
+                                       (md/write-u32-6 ints 1 0 0 0 0 0)
+                                       (and (md/check-rc "CROSS_KV without ENCODER_KV"
+                                                         (c-sp-exec-op e 1 (op-cross-kv) 0 2 vs ints 0) 8)
+                                            (md/check-rc "CROSS_ATTN without ENCODER_KV"
+                                                         (c-sp-cross-attn (md/mini-model e) vs sc-u nq) 8)
+                                            (not (fx= (md/mini-set-role e (role-ekv) pekv0 (fx* 2 ekv-sz)) 0))
+                                            (md/check-rc "CROSS_KV" (c-sp-exec-op e 1 (op-cross-kv) 0 2 vs ints 0) 0)
                                             (md/check-u8-exact "CROSS_KV" pekv wkv ekv-sz)
+                                            (fx= (ffi-read-u8 pekv0 0) 165) (fx= (ffi-read-u8 pekv0 (fx- ekv-sz 1)) 165)
+                                            (not (fx= (md/mini-set-role e (role-ekv) pekv ekv-sz) 0))
                                             (md/mini-view-pair e vs v2 v3)
                                             (md/check-rc "CROSS_ATTN"
                                                          (c-sp-cross-attn (md/mini-model e) vs sc-u nq) 0)

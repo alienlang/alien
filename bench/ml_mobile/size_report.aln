@@ -62,8 +62,7 @@
 
 ;; Freestanding AArch64 speech & Whisper component (linked into speech and full profiles only).
 (def- a64-speech-units () -> (list (list str))
-  (list (list "ext/ml_mobile/ampk_ops_speech.c" "-O2" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_whisper.c" "-Oz" "-march=armv8-a")))
+  (list (list "ext/ml_mobile/ampk_whisper.c" "-Oz" "-march=armv8-a")))
 
 ;; Freestanding AArch64 vision component (linked into the vision and full profiles only).
 (def- a64-vision-units () -> (list (list str))
@@ -96,8 +95,7 @@
 
 ;; Freestanding wasm32 speech & Whisper units (linked into speech and full profiles only).
 (def- wasm-speech-units () -> (list (pair str str))
-  (list (cons "ext/ml_mobile/ampk_ops_speech.c" "-Oz")
-        (cons "ext/ml_mobile/ampk_whisper.c" "-Oz")))
+  (list (cons "ext/ml_mobile/ampk_whisper.c" "-Oz")))
 
 ;; Freestanding wasm32 vision unit (linked into the vision and full profiles only).
 (def- wasm-vision-units () -> (list (pair str str))
@@ -193,11 +191,14 @@
          (r (sh/exec-cmd (if (equal minos "") args (append args (list "--minos" minos))) "")))
     (if (fx= (at r 0) 0) out (error (cat name " " target ": " (at r 1) (at r 2))))))
 
-;; Both standalone component links carry the tokenizer leaf, so label them: component sizes do not add up.
+;; Standalone component links can carry shared dependencies. Their sizes do not add up.
 (def- component-label ((name str)) -> str
   (cond
     ((equal name "core-validators-state") (cat name " (standalone, overlaps sampler-tok-decode: tokenizer leaf)"))
     ((equal name "sampler-tok-decode") (cat name " (standalone, overlaps core-validators-state: tokenizer leaf)"))
+    ((equal name "full-attn") (cat name " (includes shared encoder kernels and math leaf)"))
+    ((or (equal name "speech-ops-whisper") (equal name "vision-ops"))
+     (cat name " (includes full-attn and shared encoder kernels)"))
     (t name)))
 
 ;; Attribute each object to its owning component in isolation, not just the final image.
@@ -262,13 +263,14 @@
                          (if (equal qdef "") nil (list "--quoted-def" qdef))))))
     (sh/exec-cmd (append args minos) "")))
 
-;; All profiles use scalar, math and sample; vision/full include vision, speech/full include speech.
+;; All profiles use scalar, math and sample; vision/full include vision, speech/full include speech. An .als file has no
+;; quoted definition to name.
 (def- e10-shipping-specs () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_scalar_s.als" "" "scalar")
         (list "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math")
         (list "ext/ml_mobile/ampk_sample_s.als" "" "sample")
         (list "lib/ml_mobile_mods/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision")
-        (list "lib/ml_mobile_mods/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech")))
+        (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "speech")))
 
 ;; Compile the shipping leaves once per target and propagate the first error.
 (def- build-e10-set-loop ((specs (list (list str))) (tgt str) (dir str) (sfx str) (acc (list str)))
@@ -294,10 +296,10 @@
 (def- e10-comp-objs ((e10 (list str)) (name str)) -> (list str)
   (cond
     ((equal name "text-kernels") (list (nth 0 e10)))
-    ((equal name "attn-norms-ops") (list (nth 1 e10)))
+    ((or (equal name "attn-norms-ops") (equal name "full-attn")) (list (nth 1 e10)))
     ((equal name "speech-ops-whisper") (list (nth 1 e10) (nth 4 e10)))
     ((equal name "sampler-tok-decode") (list (nth 2 e10)))
-    ((equal name "vision-ops") (list (nth 3 e10)))
+    ((equal name "vision-ops") (list (nth 1 e10) (nth 3 e10)))
     (t nil)))
 
 ;; Build the native leaf objects in order, preserving the first failing command and all output paths.
@@ -464,8 +466,8 @@
               (e10 (cdr e10b))
               (all-comps (append (wasm-components)
                                  (list (cons "full-attn" (wasm-attn-units))
-                                       (cons "speech-ops-whisper" (wasm-speech-units))
-                                       (cons "vision-ops" (wasm-vision-units)))))
+                                       (cons "speech-ops-whisper" (append (wasm-attn-units) (wasm-speech-units)))
+                                       (cons "vision-ops" (append (wasm-attn-units) (wasm-vision-units))))))
               (view (build-wasm-view "xa-mlm-view-src" (cat dir "/ampk_view_s.o")))
               (ops (build-wasm-view "xa-mlm-ops-src" (cat dir "/ampk_plan_s.o")))
               (piece (build-wasm-view "xa-mlm-tokenize-view-src" (cat dir "/piece.wasm.o")))
@@ -605,8 +607,8 @@
               (e10 (cdr e10b))
               (all-comps (append (a64-components)
                                  (list (cons "full-attn" (a64-attn-units))
-                                       (cons "speech-ops-whisper" (a64-speech-units))
-                                       (cons "vision-ops" (a64-vision-units)))))
+                                       (cons "speech-ops-whisper" (append (a64-attn-units) (a64-speech-units)))
+                                       (cons "vision-ops" (append (a64-attn-units) (a64-vision-units))))))
               (piece (cat dir "/piece.a64.o"))
               (cp (build-fs-leaf-obj "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-tokenize-view-src" "aarch64-none"
                                      "elf64" "macos" "14.0" piece))

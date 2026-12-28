@@ -996,19 +996,21 @@
     (fc/xfree ca) (fc/xfree cm) (fc/xfree ct)
     ret))
 
-;; Call the production slice ABI directly, bypassing the plan validator and C row dispatch.
-(extern-c sp-finite "ampk_speech_e10_check_finite" ((x c-ptr) (n i64)) -> i64)
-(extern-c sp-unary "ampk_speech_e10_unary" ((x c-ptr) (n i64) (y c-ptr) (yn i64) (sig i64)) -> i64)
+;; Call the row kernels directly, bypassing the plan validator and op decoder. Each slice is a base and an element count,
+;; followed by the offsets and counts to use inside it.
+(extern-c sp-finite "ampk_speech_e10_check_finite" ((x c-ptr) (xn i64) (o i64) (n i64)) -> i64)
+(extern-c sp-unary "ampk_speech_e10_unary" ((a c-ptr) (an i64) (src i64) (dst i64) (n i64) (sig i64)) -> i64)
 (extern-c sp-pad "ampk_speech_e10_reflect_pad"
-  ((x c-ptr) (n i64) (y c-ptr) (yn i64) (l i64) (r i64) (zero i64)) -> i64)
-(extern-c sp-mag "ampk_speech_e10_magnitude" ((x c-ptr) (n i64) (y c-ptr) (yn i64)) -> i64)
+  ((a c-ptr) (an i64) (src i64) (n i64) (dst i64) (l i64) (r i64) (zero i64)) -> i64)
+(extern-c sp-mag "ampk_speech_e10_magnitude" ((a c-ptr) (an i64) (src i64) (dst i64) (n i64)) -> i64)
 (extern-c sp-tw "ampk_speech_e10_fill_twiddles400" ((tw c-ptr) (n i64)) -> i64)
-(extern-c sp-max "ampk_speech_e10_mel_max" ((x c-ptr) (n i64) (cur f32)) -> f32)
-(extern-c sp-scale "ampk_speech_e10_mel_scale" ((x c-ptr) (n i64) (floor-v f32)) -> i64)
+(extern-c sp-max "ampk_speech_e10_mel_max" ((a c-ptr) (an i64) (o i64) (n i64) (cur f32)) -> f32)
+(extern-c sp-scale "ampk_speech_e10_mel_scale" ((a c-ptr) (an i64) (o i64) (n i64) (floor-v f32)) -> i64)
 (extern-c sp-frame "ampk_speech_e10_stft_frame"
-  ((x c-ptr) (n i64) (h c-ptr) (hn i64) (tw c-ptr) (tn i64) (out c-ptr) (on i64) (tmp c-ptr) (sn i64)) -> i64)
+  ((a c-ptr) (an i64) (w c-ptr) (wn i64) (tw c-ptr) (tn i64) (tmp c-ptr) (sn i64) (fo i64) (ho i64) (oo i64) (n i64))
+  -> i64)
 (extern-c sp-gates "ampk_speech_e10_lstm_gates"
-  ((g c-ptr) (gn i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64) (ho c-ptr) (hon i64) (co c-ptr) (con i64)
+  ((g c-ptr) (gn i64) (w c-ptr) (wn i64) (a c-ptr) (an i64) (go i64) (bo i64) (ci i64) (ho i64) (co i64) (cnt i64)
    (hid i64) (j0 i64)) -> i64)
 
 ;; A single negative zero survives. A second zero or an unordered comparison after it produces positive zero.
@@ -1016,38 +1018,268 @@
   (let ((nz (f32-bits->f64 2147483648)))
     (ffi-write-i32 x 0 -2147483648)
     (ffi-write-f32 x 4 -1.0) (ffi-write-f32 x 8 -2.0) (ffi-write-f32 x 12 -3.0)
-    (let ((vec-bits (f64->f32-bits (sp-max x 4 -5.0))) (tail-bits (f64->f32-bits (sp-max x 1 -1.0))))
+    (let ((vec-bits (f64->f32-bits (sp-max x 4 0 4 -5.0))) (tail-bits (f64->f32-bits (sp-max x 1 0 1 -1.0)))
+          (skip-bits (f64->f32-bits (sp-max x 4 1 3 -5.0))))
       (ffi-write-i32 x 4 -2147483648)
-      (let ((tie (f64->f32-bits (sp-max x 2 -1.0))))
+      (let ((tie (f64->f32-bits (sp-max x 2 0 2 -1.0))))
         (ffi-write-i32 x 0 0) (ffi-write-f32 x 4 -1.0)
-        (let ((mix1 (f64->f32-bits (sp-max x 1 nz))) (mix4 (f64->f32-bits (sp-max x 4 nz))))
+        (let ((mix1 (f64->f32-bits (sp-max x 1 0 1 nz))) (mix4 (f64->f32-bits (sp-max x 4 0 4 nz))))
           (ffi-write-i32 x 0 2143289344) (ffi-write-i32 x 4 -2147483648)
-          (and (= vec-bits 2147483648) (= tail-bits 2147483648) (= tie 0) (= mix1 0) (= mix4 0)
-               (= (f64->f32-bits (sp-max x 1 nz)) 0) (= (f64->f32-bits (sp-max x 2 -1.0)) 2147483648)))))))
+          (and (= vec-bits 2147483648) (= tail-bits 2147483648) (= skip-bits (f64->f32-bits -1.0))
+               (= tie 0) (= mix1 0) (= mix4 0) (= (f64->f32-bits (sp-max x 1 0 1 nz)) 0)
+               (= (f64->f32-bits (sp-max x 2 0 2 -1.0)) 2147483648)))))))
+
+;; Slices of eight elements accept a range that ends at the last one, and reject one that starts before the first, ends
+;; past the last, or overflows when its start and length are added.
+(def- row-args-p ((x int)) -> bool !ffi
+  (let ((err (k-err-arg)) (big 9223372036854775807) (bits (f64->f32-bits -5.0)))
+    (and (= (sp-finite x 8 7 1) (k-ok)) (= (sp-finite x 8 -1 1) err) (= (sp-finite x 8 8 1) err)
+         (= (sp-finite x 8 big 1) err) (= (sp-finite x 8 1 big) err) (= (sp-finite x 8 0 -1) err) (= (sp-finite x -1 0 0) err)
+         (= (sp-unary x 8 0 4 4 1) (k-ok)) (= (sp-unary x 8 0 5 4 1) err) (= (sp-unary x 8 5 0 4 0) err)
+         (= (sp-unary x 8 -1 4 4 1) err) (= (sp-unary x 8 0 big 4 1) err)
+         (= (sp-pad x 8 0 2 4 1 1 0) (k-ok)) (= (sp-pad x 8 0 2 4 1 2 1) err) (= (sp-pad x 8 0 2 4 2 0 1) err)
+         (= (sp-pad x 8 0 2 4 0 2 0) err) (= (sp-pad x 8 0 2 -1 1 1 0) err) (= (sp-pad x 8 0 2 4 big 1 0) err)
+         (= (sp-mag x 8 0 4 2) (k-ok)) (= (sp-mag x 8 0 7 2) err) (= (sp-mag x 8 5 0 2) err) (= (sp-mag x 8 0 0 big) err)
+         (= (sp-scale x 8 4 4 0.0) (k-ok)) (= (sp-scale x 8 5 4 0.0) err) (= (sp-scale x 8 -1 4 0.0) err)
+         (= (f64->f32-bits (sp-max x 8 5 4 -5.0)) bits) (= (f64->f32-bits (sp-max x 8 -1 4 -5.0)) bits)
+         (= (sp-tw x -1) err) (= (sp-tw x 799) err))))
 
 ;; Keep every other argument valid so each malformed length or offset is independently observable.
 (def- leaf-args-p ((x int)) -> bool !ffi
-  (let ((y (ffi-ptr-add x 3200)) (tmp (ffi-ptr-add x 4800)) (co (ffi-ptr-add x 3216)) (err (k-err-arg)))
+  (let ((tmp (ffi-ptr-add x 4800)) (gp (ffi-ptr-add x 64)) (err (k-err-arg)) (big 9223372036854775807))
     (ffi-memset x 0 11200)
-    (and (= (sp-finite x -1) err) (= (sp-unary x -1 y 1 1) err) (= (sp-pad x -1 y 1 0 0 0) err)
-         (= (sp-mag x 2 y -1) err) (= (sp-tw x -1) err) (= (sp-scale x -1 0.0) err)
-         (= (f64->f32-bits (sp-max x -1 -5.0)) (f64->f32-bits -5.0))
-         (= (sp-frame x 400 x 400 x 268435457 y 201 tmp 1600) err)
-         (= (sp-frame x 400 x 400 x 800 y -1 tmp 1600) err)
-         (= (sp-gates x 4 x 0 x 1 y 536870913 co 1 1 0) err)
-         (= (sp-gates x 4 x 0 x 1 y 1 co 536870913 1 0) err)
-         (= (sp-gates x 4 x 0 x 1 y 1 co 1 1 9223372036854775807) err)
-         (= (sp-gates x 4 x -1 x 1 y 1 co 1 1 0) err)
-         (= (sp-gates x 4 x 0 (ffi-ptr-add x 16) 1 y 1 co 1 2 1) (k-ok)))))
+    (and (row-args-p x)
+         (= (sp-frame x 601 x 400 x 799 tmp 1600 0 0 400 201) err) (= (sp-frame x 601 x 400 x 800 tmp 1599 0 0 400 201) err)
+         (= (sp-frame x 601 x 400 x 800 tmp 1600 202 0 400 201) err) (= (sp-frame x 601 x 400 x 800 tmp 1600 0 1 400 201) err)
+         (= (sp-frame x 601 x 400 x 800 tmp 1600 0 0 401 201) err) (= (sp-frame x 601 x 400 x 800 tmp 1600 0 0 0 401) err)
+         (= (sp-frame x 601 x 400 x 800 tmp 1600 big 0 400 201) err) (= (sp-frame x 601 x 400 x 800 tmp 1600 0 0 400 -1) err)
+         (= (sp-gates gp 4 x 4 x 3 0 0 0 1 2 1 1 0) (k-ok)) (= (sp-gates gp 4 x 0 x 3 0 -1 0 1 2 1 2 1) (k-ok))
+         (= (sp-gates gp 4 x 0 x 3 1 -1 0 1 2 1 1 0) err) (= (sp-gates gp 4 x 3 x 3 0 0 0 1 2 1 1 0) err)
+         (= (sp-gates gp 4 x 0 x 3 0 -1 3 1 2 1 1 0) err) (= (sp-gates gp 4 x 0 x 3 0 -1 0 3 2 1 1 0) err)
+         (= (sp-gates gp 4 x 0 x 3 0 -1 0 1 3 1 1 0) err) (= (sp-gates gp 4 x 0 x 3 0 -1 0 1 2 0 1 0) err)
+         (= (sp-gates gp 4 x 0 x 3 0 -1 0 1 2 1 1 big) err))))
+
+;; Internal speech ABI from ampk_whisper.c. next returns a status, task returns a negative status on error.
+(extern-c sp-next "ampk_speech_next"
+  ((op c-ptr) (op-n i64) (meta c-ptr) (plan c-ptr) (mem c-ptr) (ten c-ptr)
+   (a c-ptr) (an i64) (w c-ptr) (wn i64) (index i64) (vad i64)) -> i64)
+(extern-c sp-task "ampk_speech_task"
+  ((op c-ptr) (op-n i64) (tile c-ptr) (tile-n i64) (a c-ptr) (an i64)
+   (w c-ptr) (wn i64) (scr c-ptr) (sn i64) (ws c-ptr) (wsn i64)
+   (tw c-ptr) (twn i64) (pos i64) (end i64)) -> i64)
+
+;; Decode a one-row COPY from a PLAN with two views. Reject either malformed span and a length of 19 bytes.
+(def- copy-record-p ((op int) (plan int) (a int)) -> bool !ffi
+  (ffi-write-i32 plan 8 2)   ;; views
+  (ffi-write-i32 plan 20 2)  ;; view 0 is ROWS_ONE
+  (ffi-write-i32 plan 80 14) (ffi-write-i32 plan 84 2)
+  (ffi-write-i32 plan 92 1)  ;; view 1 is the destination
+  (ffi-write-i32 plan 112 16)
+  (ffi-write-u64 plan 56 16)
+  (let ((valid (sp-next op 184 0 plan a 0 a 8 a 0 0 1)))
+    ;; Both spans still fit when the length is rounded down to four floats.
+    (ffi-write-i32 plan 112 19)
+    (let ((unaligned (sp-next op 184 0 plan a 0 a 8 a 0 0 1)))
+      (ffi-write-i32 plan 112 16)
+      (ffi-write-u64 plan 56 20)
+      (let ((bad-dst (sp-next op 184 0 plan a 0 a 8 a 0 0 1)))
+        (ffi-write-u64 plan 24 20) (ffi-write-u64 plan 56 0)
+        (and (= valid (k-ok)) (= unaligned (k-err-arg)) (= bad-dst (k-err-arg))
+             (= (sp-next op 184 0 plan a 0 a 8 a 0 0 1) (k-err-arg)))))))
+
+;; CONCAT returns a failed first copy and rejects either unaligned byte length.
+(def- concat-record-p ((op int) (plan int) (a int)) -> bool !ffi
+  (ffi-memset plan 0 192)
+  (ffi-write-i32 plan 8 3)
+  (ffi-write-i32 plan 20 2)
+  (ffi-write-u64 plan 56 16)
+  (ffi-write-i32 plan 112 15) (ffi-write-i32 plan 116 3)
+  (ffi-write-i32 plan 124 1) (ffi-write-i32 plan 128 2)
+  (ffi-write-i32 plan 144 8) (ffi-write-i32 plan 148 8)
+  (let ((valid (sp-next op 184 0 plan a 0 a 8 a 0 0 1)))
+    (ffi-write-u64 plan 24 28)
+    (let ((first (sp-next op 184 0 plan a 0 a 8 a 0 0 1)))
+      (ffi-write-u64 plan 24 0)
+      (ffi-write-i32 plan 144 9)
+      (let ((unaligned-left (sp-next op 184 0 plan a 0 a 8 a 0 0 1)))
+        (ffi-write-i32 plan 144 8) (ffi-write-i32 plan 148 9)
+        (and (= valid (k-ok)) (= first (k-err-arg)) (= unaligned-left (k-err-arg))
+             (= (sp-next op 184 0 plan a 0 a 8 a 0 0 1) (k-err-arg)))))))
+
+;; Scan two MEL_LOG output rows. Reject an invalid initial load, a truncated row, and a stride that wraps.
+(def- mel-record-p ((op int) (a int)) -> bool !ffi
+  (ffi-memset op 0 184)
+  (ffi-write-i32 op 0 24)
+  (ffi-write-i32 op 12 1) (ffi-write-i32 op 16 2) (ffi-write-i32 op 68 4)
+  (ffi-write-u64 op 120 8)
+  (let ((bad-first (sp-next op 184 0 0 0 0 a 8 a 0 0 0)))
+    (ffi-write-u64 op 120 0)
+    (ffi-write-u64 op 128 5)
+    (let ((bad-last (sp-next op 184 0 0 0 0 a 8 a 0 0 0)))
+      (ffi-write-u64 op 128 18446744073709551615)
+      (let ((bad-step (sp-next op 184 0 0 0 0 a 8 a 0 0 0)))
+        (ffi-write-u64 op 128 4)
+        (ffi-write-i32 op 16 0)
+        (let ((empty (sp-next op 184 0 0 0 0 a 8 a 0 0 0)))
+          (ffi-write-i32 op 16 2)
+          (and (= empty (k-err-arg)) (= bad-first (k-err-arg)) (= bad-last (k-err-arg))
+               (= bad-step (k-err-arg))
+               (= (ffi-read-i32 op 12) 1)
+               (= (sp-next op 184 0 0 0 0 a 8 a 0 0 0) (k-ok))
+               (= (ffi-read-i32 op 12) 2)))))))
+
+;; Run the first task directly on a prepared op, bypassing the PLAN validator.
+(def- first-task ((op int) (tile int) (a int) (an i64) (wn i64) (work int)) -> i64 !ffi
+  (sp-task op 184 tile 584 a an a wn work 8 work 2176 work 800 0 1))
+
+;; Independently fail the source and destination workspace-copy checks for LSTM.
+(def- load-record-p ((op int) (tile int) (a int) (work int)) -> bool (!io !ffi)
+  (ffi-memset op 0 184)
+  (ffi-write-i32 op 0 29) (ffi-write-i32 op 40 4) (ffi-write-i32 op 44 1)
+  (ffi-write-u64 op 88 5)
+  (let ((bad-src (first-task op tile a 8 8 work)))
+    (ffi-write-u64 op 88 0)
+    (ffi-write-i32 op 40 2176)
+    (let* ((bad-dst (first-task op tile a 2176 2177 work))
+           (src-ok (= bad-src (- 0 (k-err-arg)))) (dst-ok (= bad-dst (- 0 (k-err-arg)))))
+      (if src-ok nil (print-err "[FAIL] speech LSTM workspace source bounds"))
+      (if dst-ok nil (print-err "[FAIL] speech LSTM workspace destination bounds"))
+      (and src-ok dst-ok))))
+
+;; A contiguous convolution only prepares pointers. Oversized declared extents expose dimension truncation without
+;; dereferencing them. Cover both an oversized positive product and one that overflows signed i64.
+(def- conv-record-p ((op int) (tile int) (a int) (work int)) -> bool !ffi
+  (ffi-memset op 0 184)
+  (ffi-write-i32 op 0 25)
+  (ffi-write-i32 op 40 65536) (ffi-write-i32 op 44 1)
+  (ffi-write-i32 op 48 65536) (ffi-write-i32 op 56 65536)
+  (ffi-write-u64 op 96 65536)
+  (let ((too-wide (first-task op tile a 4294967296 4294967296 work)))
+    (ffi-write-i32 op 40 -1) (ffi-write-i32 op 48 -1) (ffi-write-i32 op 56 -1)
+    (ffi-write-u64 op 96 4294967295)
+    (let ((negative (first-task op tile a 8 8 work)))
+      (and (= too-wide (- 0 (k-err-arg))) (= negative (- 0 (k-err-arg)))))))
+
+;; A padded convolution needs eight scratch floats. Its one-float output also tests sp_ref at the arena end.
+(def- tile-bounds-p ((op int) (tile int) (a int) (work int)) -> bool !ffi
+  (ffi-memset op 0 184)
+  (ffi-write-i32 op 0 25) (ffi-write-i32 op 4 16)
+  (ffi-write-i32 op 40 4) (ffi-write-i32 op 44 1)
+  (ffi-write-i32 op 48 2) (ffi-write-i32 op 56 1)
+  (ffi-write-u64 op 96 4) (ffi-write-u64 op 120 6) (ffi-write-u64 op 128 1)
+  (let* ((exact (sp-task op 184 tile 584 a 8 a 8 work 16 work 2176 work 800 0 2))
+         (partial (sp-task op 184 tile 584 a 8 a 8 work 15 work 2176 work 800 0 2))
+         (scratch-short (sp-task op 184 tile 584 a 8 a 8 work 7 work 2176 work 800 0 1)))
+    (ffi-write-u64 op 120 8)
+    (and (= exact 2) (= partial 1) (= scratch-short (- 0 (k-err-arg)))
+         (= (first-task op tile a 8 8 work) (- 0 (k-err-arg))))))
+
+;; Run the op with the u64 at byte `field` set to `edge`, the last valid value, then to `past`, which must be rejected.
+;; `edge` is left in place, so one prepared op can test several limits in turn.
+(def- limit-p ((name str) (op int) (tile int) (a int) (an i64) (wn i64) (work int) (field i64) (edge i64) (past i64))
+  -> bool (!io !ffi)
+  (ffi-write-u64 op field past)
+  (let ((over (first-task op tile a an wn work)))
+    (ffi-write-u64 op field edge)
+    (let* ((at-edge (first-task op tile a an wn work)) (ok (and (= at-edge 1) (= over (- 0 (k-err-arg))))))
+      (if ok nil (print-err (bytes-concat (list "[FAIL] speech " name " limit: at " (str at-edge) ", past " (str over)))))
+      ok)))
+
+;; A single-row convolution of eight channels with an arena and weights of eight floats. The source and the output are
+;; moved past the arena one at a time, so neither check can hide the other. An arena or weights of seven floats is too
+;; short for one row, and a bias at the end of the weights is out of range.
+(def- conv-one-bounds-p ((op int) (tile int) (a int) (work int)) -> bool (!io !ffi)
+  (ffi-memset op 0 184)
+  (ffi-write-i32 op 0 25) (ffi-write-i32 op 8 4)
+  (ffi-write-i32 op 40 8) (ffi-write-i32 op 44 1)
+  (let* ((src-ok (limit-p "single-row CONV1D source" op tile a 8 8 work 88 0 1))
+         (err (- 0 (k-err-arg)))
+         (short-arena (first-task op tile a 7 8 work)) (short-weights (first-task op tile a 8 7 work))
+         (out-ok (limit-p "single-row CONV1D output" op tile a 8 8 work 120 7 8)))
+    (ffi-write-i32 op 4 4)
+    (and (limit-p "single-row CONV1D bias" op tile a 8 8 work 136 7 8)
+         src-ok out-ok (= short-arena err) (= short-weights err))))
+
+;; Two output channels of four inputs need eight weights, which end at element 16 of the weights, and two biases.
+(def- conv-weights-p ((op int) (tile int) (a int) (work int)) -> bool (!io !ffi)
+  (ffi-memset op 0 184)
+  (ffi-write-i32 op 0 25) (ffi-write-i32 op 4 4)
+  (ffi-write-i32 op 40 4) (ffi-write-i32 op 44 2)
+  (ffi-write-i32 op 48 1) (ffi-write-i32 op 56 1)
+  (ffi-write-u64 op 96 4)
+  (let ((weights-ok (limit-p "CONV1D weights" op tile a 8 16 work 104 8 9)))
+    (and (limit-p "CONV1D bias" op tile a 8 16 work 136 14 15) weights-ok)))
+
+;; One MEL_LOG row of two mel bins ends at the last float of the arena.
+(def- mel-output-p ((op int) (tile int) (a int) (work int)) -> bool (!io !ffi)
+  (ffi-memset op 0 184)
+  (ffi-write-i32 op 0 24) (ffi-write-i32 op 12 1)
+  (ffi-write-i32 op 64 4) (ffi-write-i32 op 68 2)
+  (limit-p "MEL_LOG output row" op tile a 8 8 work 120 6 7))
+
+;; The first gate of an LSTM with four inputs and one neuron reads five weights.
+(def- lstm-weights-p ((op int) (tile int) (a int) (work int)) -> bool (!io !ffi)
+  (ffi-memset op 0 184)
+  (ffi-write-i32 op 0 29) (ffi-write-i32 op 40 4) (ffi-write-i32 op 44 1)
+  (limit-p "LSTM weight row" op tile a 8 8 work 120 3 4))
+
+;; Two 34-byte Q8_0 rows end at the role boundary, with plenty of arena space beyond it.
+(def- kv-record-p ((op int) (tile int) (a int) (work int)) -> bool !ffi
+  (ffi-memset op 0 184)
+  (ffi-write-i32 op 0 27) (ffi-write-i32 op 16 1)
+  (ffi-write-u64 op 24 256) (ffi-write-u64 op 32 68)
+  (ffi-write-i32 op 72 1) (ffi-write-i32 op 76 32) (ffi-write-i32 op 80 8)
+  (let ((exact (first-task op tile a 128 8 work)))
+    (ffi-write-u64 op 32 67)
+    (and (= exact 1) (= (first-task op tile a 128 8 work) (- 0 (k-err-arg))))))
+
+;; The role starts at byte 256 of a 512-byte arena and may end at its last byte. Each layer stores one row of K and one of
+;; V, so 136 bytes hold layers 0 and 1. A source row of 32 floats may start at element 96.
+(def- kv-limits-p ((op int) (tile int) (a int) (work int)) -> bool (!io !ffi)
+  (ffi-memset op 0 184)
+  (ffi-write-i32 op 0 27) (ffi-write-i32 op 16 1)
+  (ffi-write-u64 op 24 256)
+  (ffi-write-i32 op 72 1) (ffi-write-i32 op 76 32) (ffi-write-i32 op 80 8)
+  (let* ((role-ok (limit-p "CROSS_KV role end" op tile a 128 8 work 32 256 257))
+         (source-ok (limit-p "CROSS_KV source row" op tile a 128 8 work 88 96 97)))
+    (ffi-write-u64 op 32 136)
+    (and (limit-p "CROSS_KV layer" op tile a 128 8 work 40 1 2) role-ok source-ok)))
+
+;; Run the malformed record cases with real storage and require the exact non-trapping status from each entrypoint.
+(def- op-records-p ((x int)) -> bool (!io !ffi)
+  (let* ((plan (ffi-ptr-add x 184)) (tile (ffi-ptr-add x 384))
+         (a (ffi-ptr-add x 968)) (work (ffi-ptr-add x 9712)))
+    (ffi-memset x 0 18432)
+    (ffi-write-u64 tile 0 a) (ffi-write-u64 tile 8 a)
+    (ffi-write-u64 tile 16 work) (ffi-write-u64 tile 24 work)
+    (let* ((copy-ok (copy-record-p x plan a)) (concat-ok (concat-record-p x plan a))
+           (mel-ok (mel-record-p x a)))
+      (if copy-ok nil (print-err "[FAIL] speech COPY range or byte alignment"))
+      (if concat-ok nil (print-err "[FAIL] speech CONCAT range or byte alignment"))
+      (if mel-ok nil (print-err "[FAIL] speech MEL_LOG scan range"))
+      (let* ((load-ok (load-record-p x tile a work)) (conv-ok (conv-record-p x tile a work))
+             (tile-ok (tile-bounds-p x tile a work)) (single-ok (conv-one-bounds-p x tile a work))
+             (kv-ok (kv-record-p x tile a work)) (weights-ok (conv-weights-p x tile a work))
+             (melout-ok (mel-output-p x tile a work)) (lstm-ok (lstm-weights-p x tile a work))
+             (limits-ok (kv-limits-p x tile a work)))
+        (if conv-ok nil (print-err "[FAIL] speech CONV1D tile dimension"))
+        (if tile-ok nil (print-err "[FAIL] speech CONV1D tile span or scratch capacity"))
+        (if single-ok nil (print-err "[FAIL] speech single-row CONV1D bounds"))
+        (if kv-ok nil (print-err "[FAIL] speech CROSS_KV role capacity"))
+        (and copy-ok concat-ok mel-ok load-ok conv-ok tile-ok single-ok kv-ok weights-ok melout-ok lstm-ok limits-ok)))))
 
 ;; Use real backing storage for a full frame and check the scalar return bits without float equality.
 (def- cmd-leaf-checks () -> i64 (!io !ffi)
-  (let* ((x (fc/xalloc 11200)) (ok (not (= x 0)))
+  (let* ((x (fc/xalloc 18432)) (ok (not (= x 0)))
+         (records-ok (and ok (op-records-p x)))
          (args-ok (and ok (leaf-args-p x))) (mel-ok (and ok (mel-zero-p x))))
     (fc/xfree x)
     (cond ((not args-ok) (print-err "[FAIL] speech direct slice or chunk bounds") 1)
           ((not mel-ok) (print-err "[FAIL] speech direct mel_max signed zero / NaN") 1)
-          (t (print "[PASS] speech direct leaves: slice caps, chunk bounds, mel_max signed zero and NaN") 0))))
+          ((not records-ok) 1)
+          (t (print "[PASS] speech direct leaves: slice caps, chunk bounds, mel_max signed zero and NaN")
+             (print "[PASS] speech op records: COPY, CONCAT, MEL_LOG, LSTM, CONV1D and CROSS_KV reject invalid ranges")
+             0))))
 
 ;; Native binary entrypoint: direct leaf, differential and E2E checks.
 (def main () -> i64 (!io !fs !ffi)

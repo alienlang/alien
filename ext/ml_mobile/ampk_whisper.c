@@ -1,5 +1,6 @@
 /* AMPK Whisper META tail validation (keys 5..16), prompt grammar automaton, and greedy LOGIT_RULES
- * (Sections 6.1, 7.2, 9.2, A.7); thin C11 wrapper over lib/ml_mobile_whisper_native.aln. Cold (-Os). */
+ * (Sections 6.1, 7.2, 9.2, A.7); thin C11 wrapper over lib/ml_mobile_whisper_native.aln. Cold (-Os).
+ * Ends with the C calls that the speech and VAD executor in ampk_ops_speech_s.als cannot make itself. */
 #include "ampk_math.h"
 #include "ampk_rt_internal.h"
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -189,6 +190,73 @@ int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len) {
         }
     }
     return AMPK_OK;
+}
+/* Speech and VAD programs. Typed Alien-S can neither call C nor take a leaf's address, so this bridge owns the thread
+ * pool callback, the tier-dispatched GEMM and KV store, and the ops shared with the text and vision executors. */
+typedef struct { uint32_t op, flags, mode, phase, items, floor; int64_t kv; uint64_t kv_size; uint32_t ints[12]; uint64_t views[12]; } ampk_speech_op;
+typedef struct {
+    uint64_t base[4]; uint32_t kind, rows, outs, dim; float floor; uint32_t pad;
+    const float *w, *bias, *x[32]; float *y[32];
+} ampk_speech_tile;
+_Static_assert(sizeof(ampk_speech_op) == 184u && offsetof(ampk_speech_op, kv) == 24u && offsetof(ampk_speech_op, kv_size) == 32u &&
+               offsetof(ampk_speech_op, mode) == 8u && offsetof(ampk_speech_op, phase) == 12u &&
+               offsetof(ampk_speech_op, items) == 16u && offsetof(ampk_speech_op, floor) == 20u &&
+               offsetof(ampk_speech_op, ints) == 40u && offsetof(ampk_speech_op, views) == 88u &&
+               offsetof(ampk_speech_tile, kind) == 32u && offsetof(ampk_speech_tile, rows) == 36u &&
+               offsetof(ampk_speech_tile, outs) == 40u && offsetof(ampk_speech_tile, dim) == 44u &&
+               offsetof(ampk_speech_tile, floor) == 48u && offsetof(ampk_speech_tile, w) == 56u &&
+               offsetof(ampk_speech_tile, y) == 56u + 34u * sizeof(void *) && AMPK_ROWS_ONE == 2 && AMPK_DT_F16 == 1 &&
+               AMPK_OPF_BIAS == 4u && AMPK_OPF_CONV_PAD1 == 16u && AMPK_OPF_PAD_ZERO_R == 16u && AMPK_MEL_MIN_BITS == 0x2EDBE6FFu &&
+               AMPK_STFT_N_FFT == 400u && AMPK_STFT_HOP == 160u && AMPK_OP_RELU == 12 && AMPK_OP_LSTM == 29, "ampk_ops_speech_s ABI");
+AMPK_INTERNAL int64_t ampk_speech_next(void *op, int64_t op_len, const void *meta, const void *plan, const void *mem, const void *ten,
+                                       float *arena, int64_t an, const float *weights, int64_t wn, int64_t index, int64_t vad);
+AMPK_INTERNAL int64_t ampk_speech_task(const void *op, int64_t op_len, void *tile, int64_t tile_len, float *arena, int64_t an,
+                                       const float *weights, int64_t wn, float *scratch, int64_t sn, float *work, int64_t work_n,
+                                       float *twiddles, int64_t tn, int64_t pos, int64_t end);
+typedef struct { ampk_speech_op op; const ampk_model *m; float *arena; int64_t an; const float *weights; int64_t wn; } speech_ctx;
+static int speech_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
+    const speech_ctx *c = (const speech_ctx *)p; const ampk_model *m = c->m; float work[2400]; ampk_speech_tile t;
+    float *scratch = (float *)(void *)(m->r4_scratch + (uint64_t)tid * m->lay.per_thread_scratch);
+    t.base[0] = (uintptr_t)c->arena; t.base[1] = (uintptr_t)c->weights; t.base[2] = (uintptr_t)scratch; t.base[3] = (uintptr_t)work;
+    if (m->record_sp && m->pool && tid > 0u) m->record_sp(m->pool, tid, (uintptr_t)&work[0]);
+    for (int64_t pos = begin; pos < (int64_t)end;) {
+        int rc = AMPK_OK; t.kind = 0u; t.bias = NULL;
+        pos = ampk_speech_task(&c->op, sizeof(c->op), &t, sizeof(t), c->arena, c->an, c->weights, c->wn, scratch,
+                               (int64_t)(m->lay.per_thread_scratch / 4u), work, 2400, work + 1600, 800, pos, end);
+        if (pos < 0) return (int)-pos;
+        if (t.kind == 1u) rc = ampk_gemm_f32_4x4_tile(m, t.w, t.bias, t.x, t.y, t.rows, 0u, t.outs, t.dim, t.floor);
+        else if (t.kind == 3u) ampk_dot_f32_mt(t.w, t.x, t.rows, t.dim, t.y[0]);
+        else if (t.kind == 2u) for (uint32_t k = 0u; k < t.rows && rc == AMPK_OK; k++) rc = ampk_store_kv_row(m, t.x[k], (uint8_t *)t.y[k], t.dim, t.outs);
+        if (rc != AMPK_OK) return rc;
+    }
+    return AMPK_OK;
+}
+static int speech_program(const ampk_model *m, uint32_t first, uint32_t count, int vad) {
+    const uint8_t *kv = m->role_ptr[AMPK_ROLE_ENCODER_KV];
+    speech_ctx c = {.m = m, .arena = (float *)(void *)m->r2_static, .an = (int64_t)(ampk_le64(m->memplan_sec + AMPK_MP_REGION) / 4u),
+                    .weights = (const float *)(const void *)m->weights_base, .wn = (int64_t)(m->weights_size / 4u)};
+    c.op.kv = kv ? (int64_t)(kv - m->r2_static) : -1;
+    c.op.kv_size = m->role_size[AMPK_ROLE_ENCODER_KV];
+    for (uint32_t i = 0u; i < count; i++) {
+        c.op.phase = 0u;
+        do {
+            int rc = (int)ampk_speech_next(&c.op, sizeof(c.op), m->pi.meta, m->plan_sec, m->memplan_sec, m->tensors_sec,
+                                           c.arena, c.an, c.weights, c.wn, (int64_t)first + i, vad);
+            if (rc == AMPK_OK && c.op.mode == 3u) {
+                ampk_op_rec r; ampk_decode_op_rec(ampk_plan_ops_base(m) + 64ull * (first + i), &r); rc = ampk_exec_encoder_common_op(m, &r);
+            } else if (rc == AMPK_OK) rc = (c.op.mode == 2u) ? ampk_run_par(m, c.op.items, speech_worker, &c) : speech_worker(&c, 0u, 0u, c.op.items);
+            if (rc != AMPK_OK) return rc;
+        } while (c.op.phase == 1u);
+    }
+    return AMPK_OK;
+}
+int ampk_exec_audio_encode(ampk_model *m) { return speech_program(m, m->audio_first_op, m->audio_op_count, 0); }
+int ampk_exec_vad_step(ampk_model *m) { return speech_program(m, m->vad_first_op, m->vad_op_count, 1); }
+int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n) {
+    const uint8_t *kv = m->role_ptr[AMPK_ROLE_ENCODER_KV]; uint32_t src = ampk_meta32(&m->pi, AMPK_M_T_SRC), dim = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM);
+    uint64_t row = (ampk_meta32(&m->pi, AMPK_M_KV_FORMAT) == AMPK_DT_F16) ? 2ull * dim : 34ull * (dim / 32u);
+    uint64_t head = src * row, side = ampk_meta32(&m->pi, AMPK_M_KV_HEADS) * head;
+    return kv ? ampk_op_kv_attn(m, v, kv, 2u * side, side, head, row, layer, scale, 0u, n, 0, src) : AMPK_ERR_BACKEND;
 }
 #if defined(__clang__)
 #pragma clang attribute pop

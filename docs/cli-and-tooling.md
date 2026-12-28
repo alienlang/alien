@@ -174,6 +174,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `ampk_run_s.o` ([`ampk_run_s.als`](../ext/ml_mobile/ampk_run_s.als), model state machines),
   `ampk_scalar_s.o` ([`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als), A8 quantization and packed dots),
   `sample_e10_native.o` ([`ampk_sample_s.als`](../ext/ml_mobile/ampk_sample_s.als), greedy and top-k sampling),
+  `ampk_ops_speech_s.o` ([`ampk_ops_speech_s.als`](../ext/ml_mobile/ampk_ops_speech_s.als), speech and VAD programs),
   `tok_native.o` ([`lib/ml_mobile_mods/ml_mobile_tok_native.aln`](../lib/ml_mobile_mods/ml_mobile_tok_native.aln), tokenizer leaves), and
   `whisper_native.o` ([`lib/ml_mobile_mods/ml_mobile_whisper_native.aln`](../lib/ml_mobile_mods/ml_mobile_whisper_native.aln), Whisper control
   leaves), via [`ext/ml/kernels/build_fs_leaf_obj.aln`](../ext/ml/kernels/build_fs_leaf_obj.aln) `--visibility hidden`

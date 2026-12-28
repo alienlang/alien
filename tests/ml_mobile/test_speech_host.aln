@@ -15,7 +15,7 @@
   (def- hosted-c-srcs () -> (list str)
     (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c"
+          "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
           "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
           "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
@@ -464,23 +464,26 @@
       (cons (if (equal (car srcs) orig) mut (car srcs))
             (swap-src (cdr srcs) orig mut))))
 
-  ;; Compile one mutant of orig-path replacing pat with repl at -O0 and confirm diff-ops fails with needle. It must build without
-  ;; warnings in GCC too, which rejects a second statement on the line of an if.
+  ;; Compile one mutant of orig-path replacing pat with repl and confirm diff-ops fails with needle. A C mutant builds at -O0,
+  ;; without warnings in GCC too, which rejects a second statement on the line of an if. An .als mutant replaces its object.
   (def- check-one-poison-canary ((cl str) (harness str) (rt-obj str) (orig str) (pat str) (repl str)
                                  (tag str) (needle str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((src (read-file orig))
            (pos (string-find src pat 0)))
       (if (fx< pos 0)
         (progn (print-err (cat "[FAIL] speech 0xA5 poison canary " (cat tag ": pattern not found"))) 1)
-        (let* ((mut (cat dir (cat "/mut_" (cat tag ".c"))))
+        (let* ((als (s/ends-with orig ".als"))
+               (mut (cat dir "/mut_" tag (if als ".als" ".c")))
                (body (bytes-concat (list (sub src 0 pos) repl (sub src (fx+ pos (len pat)) (len src)))))
                (_w (write-file mut body))
                (pbin (cat dir (cat "/speech_e2e_poison_" tag)))
-               (aux (aux-objs cl "-O0" nil dir (cat "p_" tag)))
+               (objs (aux-objs cl "-O0" nil dir (cat "p_" tag)))
+               (aux (if als (swap-src objs (cat dir "/" (s/replace-all (sh/basename orig) ".als" ".o"))
+                                      (tc/leaf-obj mut (tc/host-alien-target) dir (list "--allow-fp-simd"))) objs))
                (base (append (tc/base-flags) (cons "-O0" (tc/host-isa nil))))
                (defs (list "-DAMPK_SPEECH_STRONG=1"))
                (lflags (append (tc/host-link-libs) (list "-lm")))
-               (srcs (swap-src (hosted-c-srcs) orig mut))
+               (srcs (if als (hosted-c-srcs) (swap-src (hosted-c-srcs) orig mut)))
                (cb (if (null aux) (vec 1 "" "aux")
                      (sh/exec-cmd (cons cl (append base (append defs (cons rt-obj (cons harness (append srcs (append aux (append lflags (list "-o" pbin))))))))) ""))))
           (if (not (fx= (at cb 0) 0))
@@ -490,9 +493,9 @@
                 0
                 (progn (print-err (cat "[FAIL] speech 0xA5 poison canary " (cat tag (cat " rc=" (cat (str (at rp 0)) (cat " err=" (at rp 2))))))) 1))))))))
 
-  ;; Verify both 0xA5 poisoning paths: LOGIT_RULES mask fill (ampk_whisper.c) and r2 arena fill (ampk_ops_speech.c RELU).
-  (def- run-poison-canaries ((cl str) (harness str) (rt-obj str) (whisper-c str) (ops-c str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((unary "rc = (int)ampk_speech_e10_unary(in, ii[0], out, ii[0], op != AMPK_OP_RELU);")
+  ;; Verify both 0xA5 poisoning paths: LOGIT_RULES mask fill (ampk_whisper.c) and r2 arena fill (ampk_ops_speech_s.als RELU).
+  (def- run-poison-canaries ((cl str) (harness str) (rt-obj str) (whisper-c str) (ops str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((unary "(return (call-leaf ampk_speech_e10_unary a in out x (- op 12)))")
           (w-pat (bytes-concat
                    (list "int64_t rc = ampk_whisper_e9_logit_prep(&m->wm, 1096, hist, "
                          "(int64_t)(4u * (uint64_t)total_len),\n"
@@ -500,20 +503,21 @@
       (fx+ (check-one-poison-canary cl harness rt-obj whisper-c
                                     w-pat (cat "if (!m->wpg_tent.valid) return AMPK_OK;\n    " w-pat)
                                     "mask" "got 0xa5 want 0x00" dir)
-           (check-one-poison-canary cl harness rt-obj ops-c unary
-                                    (cat "if (op == AMPK_OP_RELU) { for (uint32_t j = 0u; j < ii[0]; j++) "
-                                         "if (in[j] > 0.0f) out[j] = in[j]; rc = AMPK_OK; } else " unary)
+           (check-one-poison-canary cl harness rt-obj ops unary
+                                    (cat "(if (= op 12) (let ((j i64 0)) (while (< j x) "
+                                         "(if (= (f32-gt (load-f32 a (+ in j)) 0.0) 1) (put-f32! a (+ out j) (load-f32 a (+ in j)))) "
+                                         "(set! j (+ j 1))) (return 0))) " unary)
                                     "r2" "got 0xa5a5a5a5 want 0x00000000" dir))))
 
   ;; Run diff-ops (plus negative/FIFO/hostile-bounds/0xA5-poison-canary checks), whisper-state, and vad-e2e across Clang -O2, GCC -O2, and UBSan.
   (def run-core-checks ((dir str) (ebin str) (eubin str) (egbin str)
-                        (has-gcc bool) (is-linux bool) (cl str) (harness str) (rt-obj str) (whisper-c str) (ops-c str))
+                        (has-gcc bool) (is-linux bool) (cl str) (harness str) (rt-obj str) (whisper-c str) (ops str))
     -> (pair i64 (pair str str)) (!io !fs !fs-ro !exec)
     (let* ((dv (cat dir "/diff_vectors.txt"))
            (leaf (run-pass "speech direct leaf ABI" (list ebin "leaf-checks")))
            (_leaf (if (car leaf) (print (cdr leaf)) nil))
            (fneg (fx+ (if (car leaf) 0 1) (run-diff-negatives eubin dir)))
-           (fpoi (run-poison-canaries cl harness rt-obj whisper-c ops-c dir))
+           (fpoi (run-poison-canaries cl harness rt-obj whisper-c ops dir))
            (rd1 (run-pass "speech diff-ops clang" (list ebin "diff-ops" dv)))
            (rd2 (run-pass "speech diff-ops ubsan" (list eubin "diff-ops" dv)))
            (rd3 (if has-gcc (run-pass "speech diff-ops gcc" (list egbin "diff-ops" dv)) (cons t "")))
