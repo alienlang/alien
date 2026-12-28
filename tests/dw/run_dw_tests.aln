@@ -11,6 +11,12 @@
 ;;;   8. GC64K nursery-budget stress test (nursery_budget = 16 KiB, high skew & 500+ distinct keys)
 ;;;   9. Wave 12 columnar decode & jagged CSR PTX kernels k23..k26 (CPU reference vs SIMT simulator, sm_80 + sm_90)
 
+;; dw.aql_session comes first on purpose. The CLI bundles modules in depth-first post-order seeded by this
+;; list, so this order decides the order in which the compiler sees all 165 modules, and macro expansion
+;; is far cheaper when the session closure (the largest one here, parquet scan and the AQL executors
+;; included) comes before the smaller families. Measured on this file, moving only this line cuts the
+;; -O1 compile from about 48 s to about 28 s with the same modules, checks and output.
+(import dw.aql_session :as sess)
 (import result)
 (import crypto)
 (import sh :as sh)
@@ -36,7 +42,6 @@
 (import dw.aql_exec_fused_join :as fj)
 (import dw.aql_exec_util :as au)
 (import dw.aql_exec_par :as px)
-(import dw.aql_session :as sess)
 (import dw.sql_render :as sql)
 (import dw.server_wire :as wire)
 (import dw.iceberg_ext :as icex)
@@ -4583,22 +4588,52 @@
          (edge-ok (and (w3d-chk-edge-invariants sbbf-t cfg u-sc e-sc) (w3d-chk-q4-ts-eq sbbf-t cfg u-sc e-sc))))
     (check "w3d-par-q3-q4-parity" (and q3-ok q4-ok q1-ok edge-ok))))
 
+;; Start building the alien_dw CLI into alien-run's script cache in a child process, or return nil when the
+;; runner is absent. A cold cache spends several seconds compiling the CLI, and that compile has no input
+;; from any suite, so it can run beside them instead of inside suite 33. The child only warms the cache:
+;; suite 33 still invokes the CLI itself for every check, and a failed warm-up simply leaves it to build
+;; the CLI again and report the real failure there.
+(def- cli-prebuild-spawn () -> (? i64) (!fs-ro !exec !try)
+  (if (null (sys-stat "build/alien-run"))
+    nil
+    (match (result/from-try (xa-try (lambda () -> i64
+                                      (proc-spawn (list "sh" "-c"
+                                                        "exec timeout --foreground -k 2 120 build/alien-run --lib-dir lib --build-only tools/dw/alien_dw.aln >/dev/null 2>&1")))))
+      ((result/Ok h) h)
+      ((result/Err _) nil))))
+
+;; Reap the CLI warm-up child, if one was started, so suite 33 never races it for the script cache.
+(def- cli-prebuild-wait ((h (? i64))) -> i64 (!exec !try)
+  (if (null h)
+    0
+    (match (result/from-try (xa-try (lambda () -> i64 (proc-wait h))))
+      ((result/Ok rc) rc)
+      ((result/Err _) -1))))
+
 ;; Execute all 35 DW test suites in order using a single per-run temporary root directory and count the passes.
+;; The suites themselves stay strictly serial, because several of them time render loops or race writer
+;; actors and would only get flakier beside each other. Only the independent CLI compile runs alongside.
 (def- run-all-suites ((tmp-root str)) -> i64 (!io !fs !fs-ro !actors !exec !try)
-  (+ (test-sbbf-and-crc) (test-arithmetic) (test-3vl-joins-optimizer) (test-asof-complete)
-     (test-format-storage-faults tmp-root) (test-cdc-fence-and-merge) (test-differential-and-gc64k)
-     (test-adversarial-regressions) (test-m1b-compiler-and-fallbacks) (test-m1c-runtime-and-lz4 tmp-root)
-     (test-m2a-multiwriter-vacuum-stream-htap tmp-root)
-     (test-m2b-codecs-ann-udf) (test-m3-lakehouse-and-dst)
-     (test-w5b-codecs-windows-sketches-cbo tmp-root)
-     (test-w5c-multimodal-search-tsdb-asof) (test-w5a-gpu-olap-ptx-verify) (test-w5d-iceberg-v2-gc)
-     (test-w5e-wire-parser-fuzzer) (test-w7-aql-engine-and-sql-render) (test-w7-alnr-spill-gpu-ml tmp-root)
-     (test-w6d-iceberg-ext-and-spill tmp-root) (test-w8a-aql-cte-win-setop-fused)
-     (test-w8b-parquet-pushdown-uring tmp-root) (test-w9-all-frontiers tmp-root) (test-w10a-fused-semi-anti-count)
-     (test-w10b-null-and-empty-semi-anti) (test-w10c-plain-semi-anti-keys) (test-w10-duplicate-merge)
-     (test-w10d-sorted-key-split-cd) (test-w10e-multi-probe-chain) (test-w10-par-fast-paths)
-     (test-w12-jagged-ptx-kernels) (test-m1-storage-net-cli-hardening tmp-root) (test-audit-exec-codec-hardening)
-     (test-w3d-par-q3-q4-parity)))
+  (let* ((cli (cli-prebuild-spawn))
+         (first-32 (+ (test-sbbf-and-crc) (test-arithmetic) (test-3vl-joins-optimizer) (test-asof-complete)
+                      (test-format-storage-faults tmp-root) (test-cdc-fence-and-merge)
+                      (test-differential-and-gc64k) (test-adversarial-regressions)
+                      (test-m1b-compiler-and-fallbacks) (test-m1c-runtime-and-lz4 tmp-root)
+                      (test-m2a-multiwriter-vacuum-stream-htap tmp-root)
+                      (test-m2b-codecs-ann-udf) (test-m3-lakehouse-and-dst)
+                      (test-w5b-codecs-windows-sketches-cbo tmp-root)
+                      (test-w5c-multimodal-search-tsdb-asof) (test-w5a-gpu-olap-ptx-verify)
+                      (test-w5d-iceberg-v2-gc) (test-w5e-wire-parser-fuzzer)
+                      (test-w7-aql-engine-and-sql-render) (test-w7-alnr-spill-gpu-ml tmp-root)
+                      (test-w6d-iceberg-ext-and-spill tmp-root) (test-w8a-aql-cte-win-setop-fused)
+                      (test-w8b-parquet-pushdown-uring tmp-root) (test-w9-all-frontiers tmp-root)
+                      (test-w10a-fused-semi-anti-count) (test-w10b-null-and-empty-semi-anti)
+                      (test-w10c-plain-semi-anti-keys) (test-w10-duplicate-merge)
+                      (test-w10d-sorted-key-split-cd) (test-w10e-multi-probe-chain)
+                      (test-w10-par-fast-paths) (test-w12-jagged-ptx-kernels)))
+         (_cli-rc (cli-prebuild-wait cli)))
+    (+ first-32 (test-m1-storage-net-cli-hardening tmp-root) (test-audit-exec-codec-hardening)
+       (test-w3d-par-q3-q4-parity))))
 
 ;; Entry point: run all 35 suites inside an isolated temporary directory and fail closed unless 35/35 pass.
 (def main () -> i64 (!io !fs !fs-ro !actors !exec !try)
