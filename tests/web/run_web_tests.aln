@@ -1,5 +1,14 @@
 #!/usr/bin/env alien-run
-;;; Run from the checkout: build/alien-run tests/web/run_web_tests.aln [--fast|--full] [-j N]
+;;; Run from the checkout: build/alien-run tests/web/run_web_tests.aln [--fast|--full] [-j N] [--shard K --shards N] [--list]
+;;; Without --shard every suite runs. The shards 0 to N-1 together run each of these suites once; this is checked at start.
+;;; A run has three phases, and no suite runs in two of them:
+;;;   - pool: -j workers build the --acr programs and run the suites that are one command, which compiles what it needs.
+;;;     Those are the pure suites, gates, both w8_compress_acr_test variants, module_copy_test, benchmark and profiler script
+;;;     tests, and Node host/playground/Wasm scripts except browser_e2e_test and wasm_rpc_e2e. Some start servers while other
+;;;     workers compile. Their limits on that are seconds long, or hold for the fastest of several tries.
+;;;   - quiet: the remaining built programs run, -j at a time. No suite of this phase calls a compiler. They wait for clocks and
+;;;     sockets nearly all the time.
+;;;   - alone: the suites of alone-suites run one at a time, with nothing beside them.
 ;;; Set NODE_BIN to an absolute path to select a different Node.js executable.
 
 (import cli :as cli)
@@ -7,22 +16,31 @@
 (import str :as s)
 (import testkit :as tk)
 
-;; Command metadata, kept with the result even when a parallel worker fails: label, success marker, and the suite
-;; name this one job may declare in a whole-suite skip, or "" when the job has no skip allowance at all.
-(type web-case (tuple str str str))
 ;; Environment overrides for a single command.
 (type web-env (list (pair str str)))
-;; A timed sh job and its captured result.
-(type web-job (tuple web-case (list str) (? web-env) str i64))
-(type web-result (tuple web-case i64 str str i64))
+;; An sh/run-parallel job: id, argv, environment, directory and time limit in seconds. Without a limit argv has its own.
+(type web-job (tuple str (list str) (? web-env) str (? i64)))
+;; Its result: id, exit status, stdout, stderr and milliseconds.
+(type web-result (tuple str i64 str str i64))
+;; Results by id.
+(type web-results (map str web-result))
 ;; Passed suites, failed suites, skipped suites, skipped individual checks.
 (type web-counts (tuple i64 i64 i64 i64))
+
+;; One suite. The marker must be in its stdout. The build is the argv of the compiler without --out-elf, and then argv holds
+;; the arguments of the built program. Without a build, argv is the whole command. The phase says when argv runs: 'pool,
+;; 'quiet or 'alone. Builds always run in the pool. The time limit covers build and run together. The allowance is the name
+;; that the suite may declare in a whole-suite skip, or "" when it has no skip allowance at all.
+(struct Suite (name str) (marker str) (allowed str) (phase sym) (build (? (list str))) (argv (list str)) (env (? web-env)) (secs i64))
 
 ;; Declare only web-specific options; bound concurrency to the sh worker pool.
 (def- web-options ()
   (list (list "fast" 'flag nil nil "Run the default regression suite")
         (list "full" 'flag nil nil "Also run long fuzzers and deterministic stress tests")
-        (list "jobs" 'pos-int "-j" 1 "Parallel pure suites (1..32); ACR and Node suites run serially")))
+        (list "jobs" 'pos-int "-j" 1 "Parallel workers (1..32); more than 16 count as 16")
+        (list "shard" 'int nil nil "Run only shard K, 0 <= K < N; needs --shards")
+        (list "shards" 'pos-int nil nil "Number of shards N (1..32); needs --shard")
+        (list "list" 'flag nil nil "Print the names of the selected suites and run nothing")))
 
 ;; Locate the checkout from the working directory or the script path supplied by alien-run.
 (def- web-root ((dir (? str))) -> (? str) !fs-ro
@@ -32,23 +50,66 @@
     ((equal dir (sh/dirname dir)) nil)
     (t (web-root (sh/dirname dir)))))
 
+;; Suites that run alone. Most limit the time that a computation takes: 50 ms for a scan of 512 KiB, or a ratio of two short
+;; measurements. w8_pool_ex_acr_test needs an answer within 15 ms, and acr_web_test reads under a lease that ends after 25 ms.
+;; The browser of w8_browser_test takes every processor when it starts. The last three compile a server, wait for it to start,
+;; and talk to it; the first runs in full mode only.
+(def- alone-suites () -> (list str)
+  (list "server/w8_browser_test.aln" "fuzz/fuzz_w7_adversarial_test.aln" "fuzz/fuzz_w7_adversarial_test.aln -O1"
+        "fuzz/fuzz_ws_html_builder_test.aln" "server/r101_cdc_columns_regress_test.aln"
+        "server/r103_cdc_evict_regress_test.aln" "server/acr_web_test.aln" "server/w8_pool_ex_acr_test.aln"
+        "server/w8_pool_ex_acr_test.aln -O1" "server/h3_server_test.aln" "server/proxy_unified_test.aln"
+        "fuzz/fuzz_http_diff_test.aln" "browser_e2e_test.aln" "wasm_rpc_e2e.aln"))
+
+;; Suites with --acr that call the compiler while they run. They stay in the pool, build and run in one command, so that the
+;; quiet phase is free of compilers.
+(def- compiling-suites () -> (list str)
+  (list "server/w8_compress_acr_test.aln" "server/w8_compress_acr_test.aln -O1"))
+
+;; Number of suites of each mode. Change it together with the lists below: a suite that disappears by mistake stops the run.
+(def- suite-count ((full bool)) -> i64 (if full 110 102))
+
+;; Files that run in more than one variant: what a variant adds to the name of its suite, and the files that have it. The
+;; number of suites stays the same when one variant takes the place of another, so the variants are listed here by name.
+(def- variants () -> (list (pair str (list str)))
+  (list (cons " -O1"
+              (list "pure/w7_http_cond_pure_test" "pure/w7_compress_pure_test" "pure/w7_compress_req_pure_test"
+                    "pure/w7_static_conformance_test" "pure/w8_brotli_pure_test" "pure/w8_compress_stream_pure_test"
+                    "pure/w8_client_pure_test" "pure/web_domain_test" "pure/web_words_test" "pure/web_rules_test"
+                    "pure/wh_guard_width_test" "pure/header_guard_boundary_test" "pure/wh_guard_boundary_test"
+                    "fuzz/fuzz_w8_hostile_test" "pure/w7_cache_ratelimit_pure_test" "pure/h1_engine_test"
+                    "gates/w7_static_gates_test" "gates/w8_verify_neg_test" "server/web_life_test"
+                    "server/w7_compress_acr_test" "server/w8_compress_acr_test" "w75_transport_rfc_test"
+                    "server/w8_pool_ex_acr_test" "server/w8_client_acr_test" "server/w7_cache_ratelimit_acr_test"
+                    "fuzz/fuzz_w7_adversarial_test"))
+        (cons " gc64k"
+              (list "pure/w8_brotli_pure_test" "pure/w8_compress_stream_pure_test" "pure/w8_client_pure_test"
+                    "pure/header_guard_boundary_test" "fuzz/fuzz_w8_hostile_test" "pure/h1_engine_test"))
+        (cons " main-no-env" (list "server/w8_client_acr_test" "server/webhook_acr_test"))))
+
 ;; Set per-suite timeouts around compilation and execution together. A name is a path under tests/web/ without .aln.
-(def- aln-job-opt ((root str) (name str) (opt str) (flags (list str)) (entry str) (marker str) (env (? web-env)) (secs i64)) -> web-job
-  (vec (vec (cat name ".aln" (if (equal opt "-O2") "" (cat " " opt))) marker "")
-       (append (list (sh/path-join root "build/alien") "--lib-dir" "lib" "--strict-types" opt)
-               flags (list "--file" (cat "tests/web/" name ".aln") "--run" entry))
-       env root secs))
+;; Programs with --acr and the suites that run alone are built in the pool and run in a later phase.
+(def- aln-job-opt ((root str) (name str) (opt str) (flags (list str)) (entry str) (marker str) (env (? web-env)) (secs i64)) -> Suite
+  (let* ((label (cat name ".aln" (if (equal opt "-O2") "" (cat " " opt)) (if (member "--gc-size" flags) " gc64k" "")
+                     (if (equal entry "main-no-env") " main-no-env" "")))
+         (argv (append (list (sh/path-join root "build/alien") "--lib-dir" "lib" "--strict-types" opt)
+                       flags (list "--file" (cat "tests/web/" name ".aln")))))
+    (cond
+      ((member label (alone-suites)) (make-Suite label marker "" 'alone argv (list "--call" entry) env secs))
+      ((and (member "--acr" flags) (not (member label (compiling-suites))))
+       (make-Suite label marker "" 'quiet argv (list "--call" entry) env secs))
+      (t (make-Suite label marker "" 'pool nil (append argv (list "--run" entry)) env secs)))))
 
 ;; Default existing regression jobs to the optimizing compiler.
-(def- aln-job ((root str) (name str) (flags (list str)) (entry str) (marker str) (env (? web-env)) (secs i64)) -> web-job
+(def- aln-job ((root str) (name str) (flags (list str)) (entry str) (marker str) (env (? web-env)) (secs i64)) -> Suite
   (aln-job-opt root name "-O2" flags entry marker env secs))
 
 ;; Most main entrypoints print their return value without setting the process status.
-(def- pure-job ((root str) (name str) (marker str)) -> web-job
+(def- pure-job ((root str) (name str) (marker str)) -> Suite
   (aln-job root name (list "--caps" "none") "main" marker nil 120))
 
 ;; Run the Battery 1 semantic regressions with and without the optimizer.
-(def- w7-pure-jobs ((root str) (names (list str))) -> (list web-job)
+(def- w7-pure-jobs ((root str) (names (list str))) -> (list Suite)
   (if (null names) nil
     (let* ((name (car names)) (marker (cat "PASS " (sh/basename name))))
       (cons (pure-job root name marker)
@@ -56,14 +117,11 @@
           (w7-pure-jobs root (cdr names)))))))
 
 ;; Run a pure suite under tight 64 KiB GC nursery stress to catch rooting or write-barrier issues.
-(def- gc64k-pure-job ((root str) (name str) (marker str)) -> web-job
-  (vec (vec (cat name ".aln gc64k") marker "")
-       (list (sh/path-join root "build/alien") "--lib-dir" "lib" "--strict-types" "-O2"
-             "--caps" "none" "--gc-size" "65536" "--file" (cat "tests/web/" name ".aln") "--run" "main")
-       nil root 120))
+(def- gc64k-pure-job ((root str) (name str) (marker str)) -> Suite
+  (aln-job root name (list "--caps" "none" "--gc-size" "65536") "main" marker nil 120))
 
 ;; Pure suites and the upload memory check (which only needs a procfs read).
-(def- pure-jobs ((root str)) -> (list web-job)
+(def- pure-jobs ((root str)) -> (list Suite)
   (append (w7-pure-jobs root (list "pure/w7_http_cond_pure_test" "pure/w7_compress_pure_test"
                                  "pure/w7_compress_req_pure_test" "pure/w7_static_conformance_test"
                                  "pure/w8_brotli_pure_test" "pure/w8_compress_stream_pure_test"
@@ -107,43 +165,47 @@
         (pure-job root "fuzz/fuzz_ws_autobahn_test" ""))))
 
 ;; Run the normal ACR regressions with the entrypoint each suite exports.
-(def- acr-job ((root str) (name str) (entry str) (marker str)) -> web-job
+(def- acr-job ((root str) (name str) (entry str) (marker str)) -> Suite
   (aln-job root name (list "--acr") entry marker nil 120))
 
-;; Keep live and timing-sensitive suites out of the parallel wave.
-(def- acr-jobs ((root str)) -> (list web-job)
-  (list (vec (vec "gates/deploy_oss_playground_test.aln" "[PASS] deploy_oss_playground_test: all checks passed" "")
+;; A suite that is one command. It compiles what it needs itself.
+(def- script ((name str) (marker str) (argv (list str)) (env (? web-env)) (secs i64)) -> Suite
+  (make-Suite name marker "" (if (member name (alone-suites)) 'alone 'pool) nil argv env secs))
+
+;; Live servers, build gates and benchmark runners.
+(def- acr-jobs ((root str)) -> (list Suite)
+  (list (script "gates/deploy_oss_playground_test.aln" "[PASS] deploy_oss_playground_test: all checks passed"
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/gates/deploy_oss_playground_test.aln")
-             nil root 180)
+             nil 180)
         ;; Benchmark runners of bench/web; prints [SKIP] for its live runs when Go is missing.
-        (vec (vec "run_web_bench_runners_test.aln" "PASS run_web_bench_runners_test" "")
+        (script "run_web_bench_runners_test.aln" "PASS run_web_bench_runners_test"
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/run_web_bench_runners_test.aln")
-             nil root 600)
+             nil 600)
         ;; Benchmark runner of the AlienPic playground; prints [SKIP] for checks that need a missing engine.
-        (vec (vec "bench_playground_runner_test.aln" "PASS bench_playground_runner_test" "")
+        (script "bench_playground_runner_test.aln" "PASS bench_playground_runner_test"
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/bench_playground_runner_test.aln")
-             nil root 600)
+             nil 600)
         ;; W7 benchmark (wasm32-web RPC vs. Node.js JSON); prints [SKIP] for all but the pure checks without Node.js.
-        (vec (vec "bench_w7_wasm_test.aln" "PASS bench_w7_wasm_test" "")
+        (script "bench_w7_wasm_test.aln" "PASS bench_w7_wasm_test"
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "--lib-dir" "bench/web" "tests/web/bench_w7_wasm_test.aln")
-             nil root 900)
+             nil 900)
         ;; Profiler of bench/web with stand-in tools; prints [SKIP] for its live run when Go is missing.
-        (vec (vec "profile_web_test.aln" "PASS profile_web_test" "")
+        (script "profile_web_test.aln" "PASS profile_web_test"
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/profile_web_test.aln")
-             nil root 600)
+             nil 600)
         ;; Actors of lib/web that are not public, built from copies of their modules with a longer export list.
-        (vec (vec "module_copy_test.aln" "PASS module_copy_test: 20 runs" "")
+        (script "module_copy_test.aln" "PASS module_copy_test: 20 runs"
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/module_copy_test.aln")
-             nil root 900)
+             nil 900)
         ;; OIDC request-secret comparisons and dev-reload session-id minting, functional cases plus the static
         ;; --ct-check of the shipped forms and their planted-leak controls on x86-64 and AArch64. The test alone
         ;; decides whether build/alien-ir-verify is usable (sh/safe-exe-p), so this runner can't disagree with it
         ;; through a weaker probe; an unusable verifier makes the test declare a whole-suite skip, which
         ;; report-result counts under skipped suites rather than as a pass. This is the one job in the runner whose
         ;; case names a skip allowance, and that allowance covers only its own exact suite name.
-        (vec (vec "gates/web_oidc_token_ct_test.aln" "PASS web_oidc_token_ct_test" "web_oidc_token_ct_test")
+        (make-Suite "gates/web_oidc_token_ct_test.aln" "PASS web_oidc_token_ct_test" "web_oidc_token_ct_test" 'pool nil
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/gates/web_oidc_token_ct_test.aln")
-             nil root 600)
+             nil 600)
         (aln-job root "gates/w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 600)
         (aln-job-opt root "gates/w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 300)
         (aln-job root "gates/w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
@@ -195,7 +257,7 @@
         (aln-job root "server/dst_chaos_test" (list "--acr") "main" "42" (list (cons "ALIEN_ACR_SIM_SEED" "1")) 120)))
 
 ;; Full mode adds the longer fuzzers and pins the full 20-workload DST sweep.
-(def- full-jobs ((root str)) -> (list web-job)
+(def- full-jobs ((root str)) -> (list Suite)
   (list (pure-job root "fuzz/fuzz_proto_huff_test" "42")
         (aln-job root "fuzz_smuggling_test" (list "--acr") "main" "42" nil 240)
         (aln-job root "fuzz/fuzz_http_diff_test" (list "--acr") "xa-cli-main" "[PASS] fuzz_http_diff:" nil 180)
@@ -206,6 +268,8 @@
 (def- wasm-rpc-command () -> str
   (cat "set -eu\n"
        "alien=$1; dir=$2; node=$3; sleep=$4\n"
+       "[ -n \"$sleep\" ] || { echo 'sleep not found' >&2; exit 1; }\n"
+       "mkdir -- \"$dir\"\n"
        "\"$alien\" --target wasm32-web --lib-dir lib --file lib/web/wasm_rpc.aln --out-obj \"$dir/client.wasm\"\n"
        "\"$alien\" --acr --strict-types -O2 --lib-dir lib --file tests/web/wasm_rpc_srv.aln --out-elf \"$dir/server\"\n"
        "\"$alien\" --acr -O2 --lib-dir lib --file tests/web/wasm_rpc_e2e.aln --out-elf \"$dir/e2e\"\n"
@@ -236,6 +300,299 @@
     ((s/digits-p marker) (tk/has-output-line out marker))
     (t (s/contains out marker))))
 
+;; Suites that need Node.js. Two run by default, four more in full mode.
+(def- node-suites ((root str) (full bool) (node str)) -> (list Suite)
+  (let* ((env (list (cons "NODE_BIN" node)))
+         (run (lambda ((name str) (marker str) (secs i64)) -> Suite
+                (script name marker
+                        (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" (cat "tests/web/" name)) env secs)))
+         (base (list
+                 (funcall run "slice_w_host_test.aln" " passed, 0 failed," 120)
+                 (script "browser_e2e_test.aln" " passed, 0 failed,"
+                         (list (sh/path-join root "build/alien") "--acr" "-O2" "--lib-dir" "lib"
+                               "--file" "tests/web/browser_e2e_test.aln" "--run" "xa-cli-main") env 180))))
+    (if (not full) base
+      (append base
+        (list
+          (funcall run "alienpic_e2e_test.aln" "[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!" 240)
+          (funcall run "alienpic_playground_e2e_test.aln"
+                   "[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (" 360)
+          (funcall run "slice_w_wasm_test.aln" "PASS Slice W Wasm ABI" 180)
+          (funcall run "touch_wasm32_aot_test.aln" "touch_wasm32_aot_test" 180))))))
+
+;; The live wasm32-web RPC test builds its client, server and driver in dir, which it creates.
+(def- wasm-rpc-suite ((root str) (node str) (sleep str) (dir str)) -> Suite
+  (script "wasm_rpc_e2e.aln" "[PASS] wasm32-web live E2E"
+          (list "/bin/sh" "-c" (wasm-rpc-command) "wasm-rpc" (sh/path-join root "build/alien") dir node sleep) nil 180))
+
+;; Seconds that the slow suites need for their build, or as one command, and then for their run, measured with four workers.
+;; They only decide the order in each phase and the shards. Other suites count as 4 and 1.
+(def- timings () -> (list (tuple str i64 i64))
+  (list (vec "module_copy_test.aln" 160 0) (vec "gates/w7_static_gates_test.aln" 160 0)
+        (vec "gates/w7_static_gates_test.aln -O1" 53 0) (vec "bench_w7_wasm_test.aln" 107 0)
+        (vec "profile_web_test.aln" 81 0) (vec "bench_playground_runner_test.aln" 50 0)
+        (vec "gates/web_oidc_token_ct_test.aln" 52 0) (vec "gates/deploy_oss_playground_test.aln" 13 0)
+        (vec "run_web_bench_runners_test.aln" 9 0) (vec "slice_w_host_test.aln" 12 0) (vec "browser_e2e_test.aln" 11 0)
+        (vec "fuzz/fuzz_w8_hostile_test.aln" 16 0) (vec "fuzz/fuzz_w8_hostile_test.aln gc64k" 16 0)
+        (vec "fuzz/fuzz_w8_hostile_test.aln -O1" 10 0) (vec "fuzz/fuzz_w7_hostile_test.aln" 8 0)
+        (vec "pure/pure_web_test.aln" 10 0) (vec "pure/h1_engine_test.aln" 9 0) (vec "pure/h1_engine_test.aln gc64k" 9 0)
+        (vec "pure/h1_engine_test.aln -O1" 8 0) (vec "pure/w7_compress_req_pure_test.aln" 8 0)
+        (vec "pure/w8_brotli_pure_test.aln" 8 0) (vec "pure/w8_brotli_pure_test.aln gc64k" 8 0)
+        (vec "server/acr_web_test.aln" 25 85)
+        (vec "w75_transport_rfc_test.aln" 24 20) (vec "w75_transport_rfc_test.aln -O1" 8 20)
+        (vec "server/dst_chaos_test.aln" 15 20) (vec "server/data_perf_test.aln" 3 19)
+        (vec "server/w8_client_acr_test.aln" 13 16) (vec "server/w8_client_acr_test.aln -O1" 6 16)
+        (vec "server/h3_server_test.aln" 17 15) (vec "server/w8_pool_ex_acr_test.aln" 11 14)
+        (vec "server/w8_pool_ex_acr_test.aln -O1" 4 14) (vec "server/perf_http_alnr_test.aln" 3 14)
+        (vec "server/web_life_test.aln" 13 8) (vec "server/web_life_test.aln -O1" 5 8)
+        (vec "server/proxy_unified_test.aln" 27 6) (vec "server/w7_compress_acr_test.aln" 12 6)
+        (vec "server/w7_compress_acr_test.aln -O1" 5 6) (vec "server/w8_compress_acr_test.aln" 28 0)
+        (vec "server/w8_compress_acr_test.aln -O1" 14 0) (vec "server/r101_web_typing_regress_test.aln" 17 2)
+        (vec "server/r101_h3_target_regress_test.aln" 17 1) (vec "fuzz/fuzz_w7_adversarial_test.aln" 21 3)
+        (vec "fuzz/fuzz_w7_adversarial_test.aln -O1" 8 3) (vec "server/w7_cache_ratelimit_acr_test.aln" 11 1)
+        (vec "server/w7_cache_ratelimit_acr_test.aln -O1" 6 1) (vec "tls_perf_test.aln" 12 2)
+        (vec "server/webhook_acr_test.aln" 11 2) (vec "fuzz/fuzz_wave5_adversarial_test.aln" 11 1)
+        (vec "fuzz/fuzz_webhook_adversarial_test.aln" 11 1)))
+
+;; Look up the two times of a suite.
+(def- timing-of ((name str) (rows (list (tuple str i64 i64)))) -> (pair i64 i64)
+  (cond ((null rows) (cons 4 1))
+        ((equal name (at (car rows) 0)) (cons (at (car rows) 1) (at (car rows) 2)))
+        (t (timing-of name (cdr rows)))))
+
+;; Sort keys that put high costs first and keep the order of equal costs; the low 12 bits are the position.
+(def- (cost-keys a) ((xs (list (pair i64 a))) (i i64)) -> (list i64)
+  (if (null xs) nil
+    (cons (fx+ (fx* (fx- 1000000 (car (car xs))) 4096) i) (cost-keys (cdr xs) (fx+ i 1)))))
+
+;; The values at the positions that sorted keys name.
+(def- (at-keys a) ((keys (list i64)) (v (vec (pair i64 a)))) -> (list a)
+  (if (null keys) nil (cons (cdr (at v (fxand (car keys) 4095))) (at-keys (cdr keys) v))))
+
+;; Values by falling cost, so that no slow suite starts last and runs on while the other workers have nothing to do.
+(def- (slowest-first a) ((xs (list (pair i64 a)))) -> (list a)
+  (at-keys (s/sort-i64s (cost-keys xs 0)) (apply vec xs)))
+
+;; ---- Shards ----
+
+;; Suite names in the order given.
+(def- names-of ((suites (list Suite))) -> (list str)
+  (if (null suites) nil (cons (Suite-name (car suites)) (names-of (cdr suites)))))
+
+;; Pair each suite with its whole time.
+(def- by-total ((suites (list Suite))) -> (list (pair i64 Suite))
+  (if (null suites) nil
+    (let ((c (timing-of (Suite-name (car suites)) (timings))))
+      (cons (cons (fx+ (car c) (cdr c)) (car suites)) (by-total (cdr suites))))))
+
+;; Index of the least loaded shard; the first one if several are.
+(def- least ((loads (vec i64)) (i i64) (best i64)) -> i64
+  (cond ((fx>= i (len loads)) best)
+        ((fx< (at loads i) (at loads best)) (least loads (fx+ i 1) i))
+        (t (least loads (fx+ i 1) best))))
+
+;; Give each suite, slowest first, to the shard with the least work so far.
+(def- assign ((suites (list Suite)) (loads (vec i64)) (acc (map str i64))) -> (map str i64)
+  (if (null suites) acc
+    (let* ((name (Suite-name (car suites))) (c (timing-of name (timings))) (k (least loads 1 0)))
+      (assign (cdr suites) (put loads k (fx+ (at loads k) (fx+ (car c) (cdr c)))) (put acc name k)))))
+
+;; The suites that assign gave to shard k, in list order.
+(def- owned ((suites (list Suite)) (shard-of (map str i64)) (k i64)) -> (list Suite)
+  (cond ((null suites) nil)
+        ((equal (get shard-of (Suite-name (car suites))) k) (cons (car suites) (owned (cdr suites) shard-of k)))
+        (t (owned (cdr suites) shard-of k))))
+
+;; Shard k of n. One shard has all suites.
+(def- shard-suites ((suites (list Suite)) (k i64) (n i64)) -> (list Suite)
+  (owned suites (assign (slowest-first (by-total suites)) (vec-make n 0) (map)) k))
+
+;; Count how often each name occurs.
+(def- tally ((names (list str)) (acc (map str i64))) -> (map str i64)
+  (if (null names) acc (tally (cdr names) (put acc (car names) (fx+ 1 (get-or acc (car names) 0))))))
+
+;; The first of names that does not occur exactly once in counts, or "".
+(def- not-once ((names (list str)) (counts (map str i64)) (what str)) -> str
+  (cond ((null names) "")
+        ((fx= (get-or counts (car names) 0) 1) (not-once (cdr names) counts what))
+        (t (cat (car names) " is " (str (get-or counts (car names) 0)) " times in " what))))
+
+;; Names of all suites of the shards from k to n-1, one shard after the other.
+(def- shard-names ((suites (list Suite)) (k i64) (n i64)) -> (list str)
+  (if (fx>= k n) nil (append (names-of (shard-suites suites k n)) (shard-names suites (fx+ k 1) n))))
+
+;; First column of the timings.
+(def- timed-names ((rows (list (tuple str i64 i64)))) -> (list str)
+  (if (null rows) nil (cons (at (car rows) 0) (timed-names (cdr rows)))))
+
+;; "" when the n shards together have each suite exactly once and nothing else. Checked before every run, also of one
+;; shard, so that a mistake in the assignment stops the run instead of dropping a suite.
+(def- shard-problem ((suites (list Suite)) (n i64)) -> str
+  (let* ((names (names-of suites)) (parts (shard-names suites 0 n))
+         (twice (not-once names (tally names (map)) "the list of suites"))
+         (lost (not-once names (tally parts (map)) (cat "the " (str n) " shards"))))
+    (cond ((not (equal twice "")) twice)
+          ((not (equal lost "")) lost)
+          ((not (fx= (len parts) (len names))) "the shards have a suite that is not in the list")
+          (t ""))))
+
+;; The first of several messages that is not "", or "".
+(def- first-problem ((messages (list str))) -> str
+  (cond ((null messages) "") ((equal (car messages) "") (first-problem (cdr messages))) (t (car messages))))
+
+;; "" when suites has as many suites as the mode must have.
+(def- count-problem ((suites (list Suite)) (full bool)) -> str
+  (if (fx= (len suites) (suite-count full)) ""
+    (cat (if full "--full" "--fast") " has " (str (len suites)) " suites instead of " (str (suite-count full)))))
+
+;; Suite names of one variant.
+(def- variant-names ((files (list str)) (suffix str)) -> (list str)
+  (if (null files) nil (cons (cat (car files) ".aln" suffix) (variant-names (cdr files) suffix))))
+
+;; Suite names of all listed variants.
+(def- all-variant-names ((rows (list (pair str (list str))))) -> (list str)
+  (if (null rows) nil (append (variant-names (cdr (car rows)) (car (car rows))) (all-variant-names (cdr rows)))))
+
+;; The first name of a variant, which has a space, that is not in listed, or "".
+(def- unlisted-variant ((names (list str)) (listed (map str i64))) -> str
+  (cond ((null names) "")
+        ((and (s/contains (car names) " ") (not (has listed (car names)))) (cat (car names) " is not in the list of variants"))
+        (t (unlisted-variant (cdr names) listed))))
+
+;; "" when the suites named in names have exactly the listed variants, each once.
+(def- variant-problem ((names (list str))) -> str
+  (let ((listed (all-variant-names (variants))))
+    (first-problem (list (not-once listed (tally listed (map)) "the list of variants")
+                         (not-once listed (tally names (map)) "the list of suites")
+                         (unlisted-variant names (tally listed (map)))))))
+
+;; "" when each suite that names lists has the phase that the list promises.
+(def- phase-problem ((suites (list Suite)) (names (list str)) (phase sym)) -> str
+  (cond ((null suites) "")
+        ((and (member (Suite-name (car suites)) names) (not (eq (Suite-phase (car suites)) phase)))
+         (cat (Suite-name (car suites)) " is listed for the phase " (str phase) " but runs in " (str (Suite-phase (car suites)))))
+        (t (phase-problem (cdr suites) names phase))))
+
+;; "" when the timings and the lists for the phases name only suites of the full list, each once, and those run as listed.
+(def- name-problem ((full-list (list Suite))) -> str
+  (let ((known (tally (names-of full-list) (map))) (timed (timed-names (timings))) (alone (alone-suites)) (own (compiling-suites)))
+    (first-problem
+      (list (not-once (append timed (append alone own)) known "the list of suites")
+            (not-once timed (tally timed (map)) "the timings")
+            (not-once alone (tally alone (map)) "the list of suites that run alone")
+            (not-once own (tally own (map)) "the list of suites that call the compiler")
+            (phase-problem full-list alone 'alone)
+            (phase-problem full-list own 'pool)))))
+
+;; True when one of the top-level forms of a program defines xa-cli-main as public.
+(def- cli-main-p ((forms any)) -> bool
+  (if (not (pairp forms)) nil
+    (let ((f (car forms)))
+      (or (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'defun)) (pairp (cdr f))
+               (or (eq (cadr f) 'xa-cli-main) (and (pairp (cadr f)) (eq (car (cadr f)) 'xa-cli-main))))
+          (cli-main-p (cdr forms))))))
+
+;; Explicit top-level exports restrict public definitions; without them all public definitions are exported.
+(def- cli-export-p ((forms any) (seen bool) (listed bool)) -> bool
+  (if (not (pairp forms)) (or (not seen) listed)
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'export))
+        (cli-export-p (cdr forms) t (or listed (member 'xa-cli-main (cdr f))))
+        (cli-export-p (cdr forms) seen listed)))))
+
+;; "" when every built program runs the entry point that its suite names. A program exporting xa-cli-main runs that and
+;; ignores --call. The compiler refuses such a --run, but not such a --out-elf.
+(def- entry-problem ((suites (list Suite)) (root str)) -> str (!fs-ro !try)
+  (if (null suites) ""
+    (let* ((s (car suites)) (build (Suite-build s)))
+      (if (or (null build) (member "xa-cli-main" (Suite-argv s))) (entry-problem (cdr suites) root)
+        (let* ((file (car (reverse build))) (text (sh/read-file-or (sh/path-join root file) ""))
+               (r (if (s/contains (string-downcase text) "xa-cli-main") (try-parse-lisp text) (vec 'ok nil))))
+          (cond
+            ((equal text "") (cat file " cannot be read"))
+            ((not (eq (at r 0) 'ok)) (cat file " cannot be parsed"))
+            ((and (cli-main-p (at r 1)) (cli-export-p (at r 1) nil nil))
+             (cat file " exports xa-cli-main, which would run instead of " (cadr (Suite-argv s))))
+            (t (entry-problem (cdr suites) root))))))))
+
+;; ---- Running ----
+
+;; Skipped checks of each suite, in list order. Suites that share a program share the output of its build, so what the build
+;; skipped counts for the first of them only. told has the programs whose build was counted.
+(def- skips-of ((suites (list Suite)) (dir str) (done web-results) (told (map str bool))) -> (list (list str))
+  (if (null suites) nil
+    (let* ((s (car suites)) (bin (program-of dir (Suite-build s)))
+           (built (if (has told bin) nil (get done bin))) (ran (get done (Suite-name s)))
+           (out (cat (if (null built) "" (output-of built)) "\n" (if (null ran) "" (output-of ran)))))
+      (cons (tk/skip-scan out) (skips-of (cdr suites) dir done (if (null built) told (put told bin t)))))))
+
+;; Program file of a suite with a build. Suites with equal compiler arguments share it, and so share the build.
+(def- program-of ((dir str) (build (? (list str)))) -> str
+  (if (null build) "" (sh/path-join dir (s/replace-all (string-join (cdr build) "+") "/" "~"))))
+
+;; First phase: the suites of the pool, and one build for each program.
+(def- pool-jobs ((suites (list Suite)) (root str) (dir str) (built (map str bool))) -> (list (pair i64 web-job))
+  (if (null suites) nil
+    (let* ((s (car suites)) (b (Suite-build s)) (cost (car (timing-of (Suite-name s) (timings)))))
+      (cond
+        ((not (null b))
+         (let ((bin (program-of dir b)))
+           (if (has built bin) (pool-jobs (cdr suites) root dir built)
+             (cons (cons cost (vec bin (append b (list "--out-elf" bin)) nil root (Suite-secs s)))
+                   (pool-jobs (cdr suites) root dir (put built bin t))))))
+        ((eq (Suite-phase s) 'pool) (cons (cons cost (command-job s root)) (pool-jobs (cdr suites) root dir built)))
+        (t (pool-jobs (cdr suites) root dir built))))))
+
+;; The job of a suite that is one command.
+(def- command-job ((s Suite) (root str)) -> web-job
+  (vec (Suite-name s) (Suite-argv s) (Suite-env s) root (Suite-secs s)))
+
+;; Milliseconds of its time limit that the build has left to a suite.
+(def- left-ms ((s Suite) (built web-result)) -> i64 (fx- (fx* 1000 (Suite-secs s)) (at built 4)))
+
+;; Milliseconds as seconds with three decimals, as timeout(1) reads them.
+(def- secs-text ((ms i64)) -> str
+  (let ((frac (str (fx+ 1000 (fxmod ms 1000))))) (cat (str (fx/ ms 1000)) "." (sub frac 1 4))))
+
+;; Later phases: the suites of this phase, except those whose build failed or took all their time. sh/run-parallel counts
+;; whole seconds, so a built program gets its own timeout(1), with the signals that sh/run-parallel uses.
+(def- run-jobs ((suites (list Suite)) (phase sym) (timeout str) (root str) (dir str) (done web-results)) -> (list (pair i64 web-job))
+  (if (null suites) nil
+    (let* ((s (car suites)) (bin (program-of dir (Suite-build s))) (built (get done bin)) (c (timing-of (Suite-name s) (timings)))
+           (next (run-jobs (cdr suites) phase timeout root dir done)))
+      (cond
+        ((not (eq (Suite-phase s) phase)) next)
+        ((null (Suite-build s)) (cons (cons (car c) (command-job s root)) next))
+        ((and (not (null built)) (fx= (at built 1) 0) (fx> (left-ms s built) 0))
+         (cons (cons (cdr c) (vec (Suite-name s)
+                                  (append (list timeout "-k" "2" "--" (secs-text (left-ms s built)) bin) (Suite-argv s))
+                                  (Suite-env s) root nil))
+               next))
+        (t next)))))
+
+;; Add results under their ids.
+(def- collect ((results (list web-result)) (acc web-results)) -> web-results
+  (if (null results) acc (collect (cdr results) (put acc (at (car results) 0) (car results)))))
+
+;; Run one phase and report how long it took.
+(def- run-phase ((name str) (workers i64) (jobs (list (pair i64 web-job))) (done web-results)) -> web-results
+  (!io !fs-ro !exec !actors !try)
+  (let* ((start (sys-time-ns))
+         (next (collect (sh/run-parallel workers (slowest-first jobs)) done)))
+    (print (cat "AlienWeb phase " name ": " (str (len jobs)) " jobs, " (str workers) " at a time, "
+                (str (fx/ (fx- (sys-time-ns) start) 1000000)) " ms"))
+    next))
+
+;; The later phases start after the last job of the pool has ended, so no compiler takes processor time from their servers.
+(def- run-phases ((suites (list Suite)) (timeout str) (root str) (dir str) (workers i64)) -> web-results
+  (!io !fs-ro !exec !actors !try)
+  (let* ((pool (run-phase "pool" workers (pool-jobs suites root dir (map)) (map)))
+         (quiet (run-phase "quiet" workers (run-jobs suites 'quiet timeout root dir pool) pool)))
+    (run-phase "alone" 1 (run-jobs suites 'alone timeout root dir quiet) quiet)))
+
+;; Stdout and stderr of a command.
+(def- output-of ((r web-result)) -> str (cat (at r 2) "\n" (at r 3)))
+
 ;; Lines that mention the whole-suite sentinel anywhere, so a child process's sentinel can't hide behind a prefix
 ;; or inside a longer diagnostic line.
 (def- sentinel-lines ((lines (list str)) (n i64)) -> i64
@@ -252,17 +609,19 @@
 ;; can legitimately produce: its case carries a skip allowance, stdout holds exactly one sentinel line naming that
 ;; exact suite, stderr holds none, and neither stream has a failure line or the success marker. Every other
 ;; sentinel is a failure, including one from a job with an empty marker and one a child process printed.
-(def- report-result ((r web-result) (counts web-counts)) -> web-counts !io
-  (let* ((label (cat (at (at r 0) 0) " (" (str (at r 4)) " ms)"))
-         (marker (at (at r 0) 1))
-         (allowed (at (at r 0) 2))
+;; The output of the build before the run counts too, for failures, skipped checks and sentinels, but only the run can print
+;; the marker or declare the allowed skip. skips-of has found the skipped checks.
+(def- report-result ((s Suite) (r web-result) (built (? web-result)) (skips (list str)) (counts web-counts)) -> web-counts !io
+  (let* ((label (cat (Suite-name s) " (" (str (fx+ (at r 4) (if (null built) 0 (at built 4)))) " ms)"))
+         (marker (Suite-marker s))
+         (allowed (Suite-allowed s))
          (rc (at r 1))
-         (out (cat (at r 2) "\n" (at r 3)))
+         (before (if (null built) "" (output-of built)))
+         (out (if (null built) (output-of r) (cat before "\n" (output-of r))))
          (out-lines (s/split-lines (at r 2)))
-         (sentinels (fx+ (sentinel-lines out-lines 0) (sentinel-lines (s/split-lines (at r 3)) 0)))
+         (sentinels (fx+ (sentinel-lines out-lines 0) (sentinel-lines (s/split-lines (cat before "\n" (at r 3))) 0)))
          (exact-skips (if (equal allowed "") 0
                         (prefixed-lines out-lines (cat "[SKIP-SUITE] " allowed ":") 0)))
-         (skips (tk/skip-scan out))
          (skip-count (fx+ (at counts 3) (len skips)))
          (fails (tk/fail-lines out))
          (success-p (passed-output-p (at r 2) marker))
@@ -301,113 +660,129 @@
        (print-lines skips)
        (vec (fx+ (at counts 0) 1) (at counts 1) (at counts 2) skip-count)))))
 
-;; Serial execution reports each result as soon as its timed command finishes.
-(def- run-job ((timeout str) (job web-job) (counts web-counts)) -> web-counts (!io !exec)
-  (let* ((start (sys-time-ns))
-         (argv (append (list timeout "-k" "2" (str (at job 4))) (at job 1)))
-         (r (sh/exec-in-dir (at job 3) (at job 2) argv ""))
-         (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
-    (report-result (vec (at job 0) (at r 0) (at r 1) (at r 2) ms) counts)))
+;; Report all suites in list order. A suite without a run has the result of its failed build, or failed because its build
+;; took all its time. Without either it fails too, so that a suite that no phase picked up cannot pass on the result of its
+;; build.
+(def- report-all ((suites (list Suite)) (skips (list (list str))) (dir str) (done web-results) (counts web-counts)) -> web-counts !io
+  (if (null suites) counts
+    (let* ((s (car suites))
+           (built (get done (program-of dir (Suite-build s)))) (ran (get done (Suite-name s)))
+           (failed (and (not (null built)) (not (fx= (at built 1) 0))))
+           (r (cond ((not (null ran)) ran)
+                    (failed built)
+                    ((and (not (null built)) (fx<= (left-ms s built) 0))
+                     (vec (Suite-name s) 124 "" (cat "the build left no time for the run: the limit is " (str (Suite-secs s)) " s") 0))
+                    (t (vec (Suite-name s) 1 "" "the suite did not run" 0)))))
+      (report-all (cdr suites) (cdr skips) dir done (report-result s r (if failed nil built) (car skips) counts)))))
 
-;; Sequential gates isolate timing assertions and resource-heavy processes.
-(def- run-serial ((timeout str) (jobs (list web-job)) (counts web-counts)) -> web-counts (!io !exec)
-  (if (null jobs) counts
-    (run-serial timeout (cdr jobs) (run-job timeout (car jobs) counts))))
+;; Report whole suites as skipped.
+(def- skip-suites ((suites (list Suite)) (why str) (counts web-counts)) -> web-counts !io
+  (if (null suites) counts
+    (progn (print (cat "[SKIP] " (Suite-name (car suites)) ": " why))
+           (skip-suites (cdr suites) why (put counts 2 (fx+ (at counts 2) 1))))))
 
-;; Preserve manifest order when displaying results from the worker pool.
-(def- report-results ((results (list web-result)) (counts web-counts)) -> web-counts !io
-  (if (null results) counts
-    (report-results (cdr results) (report-result (car results) counts))))
+;; Split the suites that need Node.js off the others: (needing . others).
+(def- split-node ((suites (list Suite)) (needing (map str i64))) -> (pair (list Suite) (list Suite))
+  (if (null suites) (cons nil nil)
+    (let ((rest (split-node (cdr suites) needing)))
+      (if (has needing (Suite-name (car suites)))
+        (cons (cons (car suites) (car rest)) (cdr rest))
+        (cons (car rest) (cons (car suites) (cdr rest)))))))
 
-;; Keep build products private and clean them up even on test failure.
-(def- run-wasm-rpc ((root str) (timeout str) (node str) (sleep str) (counts web-counts)) -> web-counts (!io !fs-ro !exec !try)
-  (sh/with-temp-dir "alien-web-rpc"
-    (lambda ((dir str)) -> web-counts
-      (run-job timeout
-        (vec (vec "wasm_rpc_e2e.aln" "[PASS] wasm32-web live E2E" "")
-             (list "/bin/sh" "-c" (wasm-rpc-command) "wasm-rpc" (sh/path-join root "build/alien") dir node sleep)
-             nil root 180)
-        counts))))
+;; The suites that need Node.js, with the RPC test below dir.
+(def- node-list ((root str) (full bool) (node str) (sleep str) (dir str)) -> (list Suite)
+  (append (node-suites root full node) (list (wasm-rpc-suite root node sleep (sh/path-join dir "wasm-rpc")))))
 
-;; Missing Node skips three (fast) or seven (full) entire suites; other skips are reported by child tests.
-(def- run-node ((root str) (timeout str) (full bool) (counts web-counts)) -> web-counts (!io !fs-ro !exec !try)
-  (let* ((override (sh/getenv "NODE_BIN"))
-         (node (if (null override) (sh/which "node") override))
-         (alien-run (sh/path-join root "build/alien-run"))
-         (node-env (if (null node) nil (list (cons "NODE_BIN" node)))))
+;; Every suite that the mode selects, in the order of the report.
+(def- all-suites ((root str) (full bool) (node-part (list Suite))) -> (list Suite)
+  (append (pure-jobs root) (append (acr-jobs root) (append (if full (full-jobs root) nil) node-part))))
+
+;; names with new in the place of old.
+(def- swap-name ((names (list str)) (old str) (new str)) -> (list str)
+  (cond ((null names) nil)
+        ((equal (car names) old) (cons new (cdr names)))
+        (t (cons (car names) (swap-name (cdr names) old new)))))
+
+;; Number of checks in the lists of skips-of.
+(def- skip-total ((lists (list (list str)))) -> i64
+  (if (null lists) 0 (fx+ (len (car lists)) (skip-total (cdr lists)))))
+
+;; Self-test of the checks above, before every run: "" when they find planted faults. Each pair puts one
+;; name of the full list in the place of another, which keeps the number of suites. The skips are those of two suites that share one build.
+(def- self-test-problem ((names (list str)) (root str)) -> str
+  (let* ((file "server/webhook_acr_test") (o1 "pure/w8_brotli_pure_test.aln -O1")
+         (os (Suite-name (aln-job-opt root "pure/w8_brotli_pure_test" "-Os" nil "main" "" nil 1)))
+         (found (lambda ((old str) (new str)) -> bool
+                  (let ((bad (swap-name names old new)))
+                    (and (fx= (len bad) (len names)) (not (equal bad names)) (not (equal (variant-problem bad) ""))))))
+         (a (aln-job root file (list "--acr") "main" "" nil 1))
+         (b (aln-job root file (list "--acr") "main-no-env" "" nil 1))
+         (bin (program-of "d" (Suite-build a)))
+         (skips (lambda ((rc i64) (runs (list web-result))) -> i64
+                  (skip-total (skips-of (list a b) "d" (collect (cons (vec bin rc "[SKIP] in build\n" "" 1) runs) (map)) (map)))))
+         (ran (list (vec (Suite-name a) 0 "[SKIP] in run\n" "" 1) (vec (Suite-name b) 0 "[SKIP] in run\n" "" 1))))
     (cond
-      ((null node)
-       (print "[SKIP] slice_w_host_test.aln: node not found")
-       (print "[SKIP] browser_e2e_test.aln: node not found")
-       (if full
-         (progn
-           (print "[SKIP] alienpic_e2e_test.aln: node not found")
-           (print "[SKIP] alienpic_playground_e2e_test.aln: node not found")
-           (print "[SKIP] slice_w_wasm_test.aln: node not found")
-           (print "[SKIP] touch_wasm32_aot_test.aln: node not found"))
-         nil)
-       (print "[SKIP] wasm_rpc_e2e.aln: node not found")
-       (vec (at counts 0) (at counts 1) (fx+ (at counts 2) (if full 7 3)) (at counts 3)))
-      ((not (and (s/starts-with node "/") (sh/file-p node) (sh/exec-p node)))
-       (print "[FAIL] NODE_BIN must name an executable at an absolute path")
-       (vec (at counts 0) (fx+ (at counts 1) 1) (at counts 2) (at counts 3)))
-      (t
-       (let* ((base (list
-                      (vec (vec "slice_w_host_test.aln" " passed, 0 failed," "")
-                           (list alien-run "--lib-dir" "lib" "tests/web/slice_w_host_test.aln") node-env root 120)
-                      (vec (vec "browser_e2e_test.aln" " passed, 0 failed," "")
-                           (list (sh/path-join root "build/alien") "--acr" "-O2" "--lib-dir" "lib"
-                                 "--file" "tests/web/browser_e2e_test.aln" "--run" "xa-cli-main")
-                           node-env root 180)))
-              (extra (if full
-                       (list
-                         (vec (vec "alienpic_e2e_test.aln" "[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!" "")
-                              (list alien-run "--lib-dir" "lib" "tests/web/alienpic_e2e_test.aln") node-env root 240)
-                         (vec (vec "alienpic_playground_e2e_test.aln" "[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (" "")
-                              (list alien-run "--lib-dir" "lib" "tests/web/alienpic_playground_e2e_test.aln") node-env root 360)
-                         (vec (vec "slice_w_wasm_test.aln" "PASS Slice W Wasm ABI" "")
-                              (list alien-run "--lib-dir" "lib" "tests/web/slice_w_wasm_test.aln") node-env root 180)
-                         (vec (vec "touch_wasm32_aot_test.aln" "touch_wasm32_aot_test" "")
-                              (list alien-run "--lib-dir" "lib" "tests/web/touch_wasm32_aot_test.aln") node-env root 180))
-                       nil))
-              (jobs (append base extra))
-              (next (run-serial timeout jobs counts))
-              (sleep (sh/which "sleep")))
-         (if (null sleep)
-           (progn (print "[FAIL] wasm_rpc_e2e.aln: sleep not found")
-                  (vec (at next 0) (fx+ (at next 1) 1) (at next 2) (at next 3)))
-           (run-wasm-rpc root timeout node sleep next)))))))
+      ;; Only the search for missing names finds the second fault, and only the one for unlisted names finds the third.
+      ((not (and (funcall found o1 os) (funcall found o1 "new_test.aln")
+                 (funcall found "pure/auth_test.aln" "pure/auth_test.aln -O1")))
+       "self-test: a variant in the place of another was not found")
+      ((not (equal bin (program-of "d" (Suite-build b)))) "self-test: two entry points of a program do not share its build")
+      ((not (and (fx= (funcall skips 0 ran) 3) (fx= (funcall skips 0 nil) 1) (fx= (funcall skips 1 nil) 1)))
+       "self-test: a skipped check of a shared build does not count once")
+      (t ""))))
+
+;; What to run: checkout, mode, workers, shard and number of shards.
+(struct Plan (root str) (full bool) (workers i64) (shard i64) (shards i64) (list-only bool))
 
 ;; Run all selected suites even after a test failure and return a CI-compatible status.
-(def- run-web ((root str) (timeout str) (full bool) (workers i64)) -> i64 (!io !fs-ro !exec !actors !try)
-  (let* ((start (sys-time-ns))
-         (initial (vec 0 0 0 0))
-         (_header (print (cat "AlienWeb " (if full "full" "fast") " (pure jobs: " (str workers) ")")))
-         (pure (if (fx= workers 1)
-                 (run-serial timeout (pure-jobs root) initial)
-                 (report-results (sh/run-parallel workers (pure-jobs root)) initial)))
-         (acr (run-serial timeout (acr-jobs root) pure))
-         (native (if full (run-serial timeout (full-jobs root) acr) acr))
-         (counts (run-node root timeout full native))
-         (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
-    (print (cat "AlienWeb: " (str (at counts 0)) " suites passed, " (str (at counts 1)) " failed, "
-                (str (at counts 2)) " skipped; " (str (at counts 3)) " checks skipped (" (str ms) " ms)"))
-    (if (fx= (at counts 1) 0) 0 1)))
+(def- run-web ((p Plan) (timeout str) (node (? str)) (dir str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((start (sys-time-ns)) (root (Plan-root p)) (n (Plan-shards p))
+         (node-part (node-list root (Plan-full p) (or node "") (or (sh/which "sleep") "") dir))
+         (suites (all-suites root (Plan-full p) node-part))
+         (full-list (all-suites root t (node-list root t "" "" dir)))
+         (bad (first-problem (list (count-problem suites (Plan-full p)) (count-problem full-list t) (name-problem full-list)
+                                   (variant-problem (names-of full-list)) (self-test-problem (names-of full-list) root)
+                                   (shard-problem suites n) (entry-problem full-list root))))
+         (mine (shard-suites suites (Plan-shard p) n)))
+    (cond
+      ((not (equal bad "")) (print-err (cat "[FAIL] AlienWeb suite list: " bad)) 1)
+      ((null mine) (print-err "[FAIL] AlienWeb: this shard has no suite") 1)
+      ((Plan-list-only p) (print-lines (names-of mine)) 0)
+      (t
+       (let* ((_header (print (cat "AlienWeb " (if (Plan-full p) "full" "fast") " (jobs: " (str (Plan-workers p)) ", shard "
+                                   (str (Plan-shard p)) " of " (str n) ": " (str (len mine)) " of " (str (len suites)) " suites)")))
+              (parts (split-node mine (if (null node) (tally (names-of node-part) (map)) (map))))
+              (done (run-phases (cdr parts) timeout root dir (Plan-workers p)))
+              (counts (skip-suites (car parts) "node not found" (report-all (cdr parts) (skips-of (cdr parts) dir done (map)) dir done
+                                                                   (vec 0 0 0 0))))
+              (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
+         (print (cat "AlienWeb: " (str (at counts 0)) " suites passed, " (str (at counts 1)) " failed, "
+                     (str (at counts 2)) " skipped; " (str (at counts 3)) " checks skipped (" (str ms) " ms)"))
+         (if (fx= (at counts 1) 0) 0 1))))))
 
-;; Validate the minimal toolchain before running any suite.
-(def- preflight ((full bool) (workers i64)) -> i64 (!io !fs-ro !exec !actors !try)
+;; Validate the minimal toolchain before running any suite. Programs are built in a private directory. Its real path is used
+;; because the compiler refuses to write below a symbolic link, which TMPDIR may be.
+(def- preflight ((full bool) (workers i64) (shard i64) (shards i64) (list-only bool)) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (web-root (sh/cwd)) (if (null script) nil (web-root (sh/dirname script)))))
-         (timeout (sh/sys-which "timeout")))
+         (timeout (sh/sys-which "timeout"))
+         (override (sh/getenv "NODE_BIN"))
+         (node (if (null override) (sh/which "node") override)))
     (cond
       ((null root) (print-err "[FAIL] AlienWeb: run from the Alien checkout") 1)
       ((let ((alien (sh/path-join root "build/alien")))
          (not (and (sh/file-p alien) (sh/exec-p alien))))
        (print-err "[FAIL] AlienWeb: build/alien not found or not executable") 1)
       ((null timeout) (print-err "[FAIL] AlienWeb: timeout not found (refusing unbounded runs)") 1)
-      (t (run-web root timeout full workers)))))
+      ((not (or (null node) (and (s/starts-with node "/") (sh/file-p node) (sh/exec-p node))))
+       (print-err "[FAIL] NODE_BIN must name an executable at an absolute path") 1)
+      (t (sh/with-temp-dir "alien-web"
+           (lambda ((dir str)) -> i64
+             (let (((real (? str)) (sh/realpath-existing dir)))
+               (if (null real) (progn (print-err (cat "[FAIL] AlienWeb: no real path of " dir)) 1)
+                 (run-web (make-Plan root full workers shard shards list-only) timeout node real)))))))))
 
-;; Select the fast default or the full suite; reject extra arguments and conflicting flags.
+;; Select the fast default or the full suite; reject extra arguments, conflicting flags and shards out of range.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((specs (web-options))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
@@ -416,9 +791,14 @@
       (let* ((opts (cdr parsed))
              (fast (get opts "fast"))
              (full (get opts "full"))
-             (jobs (get opts "jobs")))
+             (jobs (get opts "jobs"))
+             (k (get opts "shard"))
+             (n (get opts "shards")))
         (cond
           ((get opts "help") (print (cli/format-usage "run_web_tests.aln" "AlienWeb test runner" specs)) 0)
-          ((or (get opts "_pos") (and fast full) (< jobs 1) (> jobs 32))
-           (print-err "Usage: run_web_tests.aln [--fast|--full] [-j N (1..32)]") 2)
-          (t (preflight full jobs)))))))
+          ((or (get opts "_pos") (and fast full) (< jobs 1) (> jobs 32) (not (eq (null k) (null n)))
+               (and (not (null k)) (or (< k 0) (>= k n) (> n 32))))
+           (print-err "Usage: run_web_tests.aln [--fast|--full] [-j N (1..32)] [--shard K --shards N (0 <= K < N <= 32)] [--list]") 2)
+          (t
+           (if (> jobs 16) (print-err (cat "AlienWeb: -j " (str jobs) " is more than the 16 workers that sh/run-parallel has; using 16")) nil)
+           (preflight (not (null full)) (if (> jobs 16) 16 jobs) (or k 0) (or n 1) (not (null (get opts "list"))))))))))
