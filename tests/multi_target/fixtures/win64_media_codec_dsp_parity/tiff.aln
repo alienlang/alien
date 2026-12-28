@@ -1,0 +1,171 @@
+;;; Baseline TIFF 6.0: exact RGB bytes, both byte orders, resource limits and one-rule refusals.
+(import tiff_checked :as tc)
+(import str :as s)
+(import media_show :as w)
+(import media_vectors :as ref)
+
+;; Copy raw reference bytes into an affine buffer; the initialized padding stays observable.
+(def- to-u8 ((text str) (i i64) (v !u8-vec)) -> !u8-vec
+  (if (fx= i (len text)) v (to-u8 text (fx+ i 1) (u8-vec-set v i (byte text i)))))
+
+;; Observe a finite wire span, including any guard zones it contains.
+(def- from-u8 ((v &u8-vec) (i i64) (end i64)) -> str
+  (if (fx= i end) "" (cat (bytes-byte (u8-vec-ref v i)) (from-u8 v (fx+ i 1) end))))
+
+;; Load a Python-built wire image, including exact negative variants.
+(def- frame ((hex str)) -> u8-vec
+  (let ((text (w/bytes hex))) (to-u8 text 0 (u8-vec-make (len text) 0))))
+
+;; Inspect the ten public metadata values and the first directory interval.
+(def- metadata ((m &i64-vec) (i i64)) -> (list i64)
+  (if (fx= i 12) nil (cons (i64-vec-ref m i) (metadata m (fx+ i 1)))))
+
+;; Ascending IFDs, sorted tags and baseline-image rules. Defaults leave room for each isolated negative.
+(def- status ((b u8-vec) (flags i64) (ifds i64) (entries i64) (pixels i64) (strip i64)) -> i64
+  (tc/tiff-validate b 0 (u8-vec-len b) flags ifds entries pixels strip))
+
+;; Compare both byte orders, a nonzero input offset, and each exact caller-supplied limit.
+(def- validated () -> str
+  (let* ((le (frame (ref/tiff-hex "rgb-le"))) (be (frame (ref/tiff-hex "rgb-be")))
+         (two (frame (ref/tiff-hex "two-ifds")))
+         (text (cat "tag!" (w/bytes (ref/tiff-hex "rgb-be")) "!!"))
+         (embedded (to-u8 text 0 (u8-vec-make (len text) 0))))
+    (cat (w/check "tiff.le-metadata"
+           (metadata (tc/tiff-validate-into le 0 (u8-vec-len le) 19 4 32 32 32 (tc/tiff-meta-new)) 0)
+           (ref/tiff-meta nil))
+         (w/check "tiff.be-offset-metadata"
+           (metadata (tc/tiff-validate-into embedded 4 (fx- (len text) 2) 19 4 32 32 32 (tc/tiff-meta-new)) 0)
+           (ref/tiff-meta t))
+         (w/check "tiff.ifds-exact" (status two 19 2 32 32 32) 0)
+         (w/check "tiff.ifds-plus-one" (status two 19 1 32 32 32) -4)
+         (w/check "tiff.entries-exact" (status le 19 4 12 32 32) 0)
+         (w/check "tiff.entries-plus-one" (status le 19 4 11 32 32) -4)
+         (w/check "tiff.pixels-exact" (status le 19 4 32 2 32) 0)
+         (w/check "tiff.pixels-plus-one" (status le 19 4 32 1 32) -8)
+         (w/check "tiff.strip-exact" (status be 19 4 32 32 6) 0)
+         (w/check "tiff.strip-plus-one" (status be 19 4 32 32 5) -10))))
+
+;; Each frame changes only the named rule. With sortedness disabled, the swapped tags pass.
+(def- invalid-frames () -> str
+  (let ((unsorted (frame (ref/tiff-hex "unsorted"))))
+    (cat (w/check "tiff.bad-version" (status (frame (ref/tiff-hex "wrong-magic")) 19 4 32 32 32) -2)
+         (w/check "tiff.unsorted-without-sort-flag" (status unsorted 17 4 32 32 32) 0)
+         (w/check "tiff.unsorted-with-sort-flag" (status unsorted 19 4 32 32 32) -6)
+         (w/check "tiff.zero-field-count" (status (frame (ref/tiff-hex "zero-field-count")) 19 4 32 32 32) -7)
+         (w/check "tiff.strip-outside-input" (status (frame (ref/tiff-hex "strip-oob")) 19 4 32 32 32) -10))))
+
+;; Validate independent boundary frames with room for all unrelated resource limits.
+(def- r2-status ((name str) (flags i64) (budget i64)) -> i64
+  (status (frame (ref/tiff-r2-hex name)) flags 4 64 256 budget))
+
+;; Only the named TIFF rule changes. The cycle is tested without the ascending-IFD shortcut.
+(def- directory-rules () -> str
+  (cat (w/check "tiff.cycle-control" (status (frame (ref/tiff-r2-hex "cycle-control")) 18 2 64 256 32) 0)
+       (w/check "tiff.self-loop" (status (frame (ref/tiff-r2-hex "self-loop")) 18 2 64 256 32) -5)
+       (w/check "tiff.unique-tags" (r2-status "unique-tags" 3 32) 0)
+       (w/check "tiff.duplicate-tag" (r2-status "duplicate" 3 32) -6)
+       (w/check "tiff.external-value-oob" (r2-status "value-oob" 19 32) -7)
+       (w/check "tiff.aligned-ifd" (r2-status "odd-ifd-control" 3 32) 0)
+       (w/check "tiff.odd-ifd" (r2-status "odd-ifd" 3 32) -3)
+       (w/check "tiff.overlapping-regions" (r2-status "overlap" 27 32) -5)))
+
+;; Two disjoint 18-byte directories fill [8,26) and [26,44); only flag 1 forbids the descending chain.
+;; Single-byte pointer edits isolate exact-end spans and word-alignment refusals.
+(def- additional-boundaries () -> str
+  (let* ((descending (frame (cat "49492a001a000000010012010300010000000100000000000000"
+                                "010012010300010000000100000008000000")))
+         (ascending (frame (cat "49492a000800000001001201030001000000010000001a000000"
+                               "010012010300010000000100000000000000")))
+         (value-exact (u8-vec-set (frame (ref/tiff-hex "rgb-le")) 126 178))
+         (value-past (u8-vec-set (frame (ref/tiff-hex "rgb-le")) 126 179))
+         (strip-past (u8-vec-set (frame (ref/tiff-r2-hex "multi")) 114 133))
+         (tile-past (u8-vec-set (frame (ref/tiff-r2-hex "tile")) 90 111))
+         (exif-odd (u8-vec-set (frame (ref/tiff-r2-hex "exif")) 102 113)))
+    (cat (w/check "tiff.descending-directory-wire-size" (u8-vec-len descending) 44)
+         (w/check "tiff.descending-directory-without-ascending-flag" (status descending 2 2 64 256 32) 0)
+         (w/check "tiff.descending-directory-with-ascending-flag" (status descending 3 2 64 256 32) -5)
+         (w/check "tiff.aligned-next-ifd" (status ascending 3 2 64 256 32) 0)
+         (w/check "tiff.odd-next-ifd" (status (u8-vec-set ascending 22 27) 3 2 64 256 32) -3)
+         (w/check "tiff.external-value-exact-end" (status value-exact 19 4 64 256 32) 0)
+         (w/check "tiff.external-value-one-byte-past-end" (status value-past 19 4 64 256 32) -7)
+         (w/check "tiff.strip-one-byte-past-end" (status strip-past 19 4 64 256 32) -10)
+         (w/check "tiff.tile-one-byte-past-end" (status tile-past 19 4 64 256 256) -10)
+         (w/check "tiff.odd-exif-ifd" (status exif-odd 27 4 64 256 32) -3))))
+
+;; Both strips together use exactly nine bytes. Each negative alters one bound or field.
+(def- strips () -> str
+  (let ((b (frame (ref/tiff-r2-hex "multi"))))
+    (cat (w/check "tiff.multistrip-metadata"
+           (metadata (tc/tiff-validate-into b 0 (u8-vec-len b) 19 4 64 9 9 (tc/tiff-meta-new)) 0)
+           (list 0 1 1 8 3 3 1 2 9 0 8 110))
+         (w/check "tiff.multistrip-common-budget" (r2-status "multi" 19 8) -10)
+         (w/check "tiff.wrong-strip-count" (r2-status "strip-count" 19 32) -10)
+         (w/check "tiff.strip-one-byte-short" (r2-status "strip-short" 19 32) -10)
+         (w/check "tiff.strip-past-end" (r2-status "strip-past" 19 32) -10))))
+
+;; Section 15 tile span and Exif SubIFD have their own positive layout and isolated refusal.
+(def- tile-and-exif () -> str
+  (let ((tile (frame (ref/tiff-r2-hex "tile"))) (exif (frame (ref/tiff-r2-hex "exif"))))
+    (cat (w/check "tiff.tile-metadata"
+           (metadata (tc/tiff-validate-into tile 0 (u8-vec-len tile) 19 4 64 256 256 (tc/tiff-meta-new)) 0)
+           (list 0 1 1 8 16 16 1 1 256 0 8 110))
+         (w/check "tiff.tile-one-byte-short" (r2-status "tile-short" 19 256) -10)
+         (w/check "tiff.exif-metadata"
+           (metadata (tc/tiff-validate-into exif 0 (u8-vec-len exif) 27 4 64 2 2 (tc/tiff-meta-new)) 0)
+           (list 0 1 2 11 2 1 1 1 2 1 8 110))
+         (w/check "tiff.exif-next-not-zero" (r2-status "exif-next" 27 32) -9))))
+
+;; Observable encoder return values and full output, using a nonzero source/destination offset.
+(def- encoded () -> str
+  (let* ((raw (cat "?" (w/bytes (ref/tiff-pixels-hex)) "!")) (n (ref/tiff-wire-size))
+         (pay (to-u8 raw 0 (u8-vec-make (len raw) 0))) (room (fx+ n 4)))
+    (cat (w/check "tiff.rgb-size" (tc/tiff-encode-baseline-le-size 2 1 3) n)
+         (w/check "tiff.gray-pixel-limit-exact" (tc/tiff-encode-baseline-le-size 4096 4096 1) 16777390)
+         (w/check "tiff.gray-pixel-limit-plus-one" (tc/tiff-encode-baseline-le-size 16777217 1 1) -1)
+         (w/check "tiff.rgb-pixel-limit-exact" (tc/tiff-encode-baseline-le-size 5592405 1 3) 16777395)
+         (w/check "tiff.rgb-pixel-limit-plus-one" (tc/tiff-encode-baseline-le-size 5592406 1 3) -1)
+         (w/check "tiff.dst-exact" (tc/tiff-encode-baseline-le-check 2 1 3 6 (fx+ n 2) 2) n)
+         (w/check "tiff.dst-byte-short" (tc/tiff-encode-baseline-le-check 2 1 3 6 (fx+ n 1) 2) -12)
+         (w/check "tiff.encoded-rgb-and-red-zones"
+           (s/bytes-to-hex (from-u8 (tc/tiff-encode-baseline-le-into 2 1 3 pay 1 6 (u8-vec-make room 165) 2) 0 room))
+           (cat "a5a5" (ref/tiff-hex "rgb-le") "a5a5"))
+         (w/check "tiff.short-dst-untouched"
+           (s/bytes-to-hex (from-u8 (tc/tiff-encode-baseline-le-into 2 1 3 pay 1 6 (u8-vec-make (fx+ n 1) 165) 2) 0 (fx+ n 1)))
+           (s/repeat "a5" (fx+ n 1))))))
+
+;; Nonuniform pixels expose truncation, shifts and incorrect writes anywhere in the strip.
+(def- gray-fill ((dst !u8-vec) (off i64) (i i64)) -> !u8-vec
+  (if (fx= i 76800)
+    dst
+    (gray-fill (u8-vec-set dst (fx+ off i) (fxmod i 251)) off (fx+ i 1))))
+
+;; Compare every returned pixel to the independent raster pattern, not to the encoder output.
+(def- gray-pixels-read ((b &u8-vec) (off i64) (i i64)) -> i64
+  (if (or (fx= i 76800) (not (fx= (u8-vec-ref b (fx+ off i)) (fxmod i 251))))
+    i
+    (gray-pixels-read b off (fx+ i 1))))
+
+;; The independently laid-out fixtures use two wide LONGs: strip offset 65538 and byte count 76800.
+(def- wide-read ((name str) (endian i64)) -> str
+  (let* ((prefix (w/bytes (ref/tiff-r2-hex name))) (end 142338)
+         (b (gray-fill (to-u8 prefix 0 (u8-vec-make end 0)) 65538 0)))
+    (w/check (cat "tiff." name "-metadata")
+      (metadata (tc/tiff-validate-into b 0 end 19 4 64 76800 76800 (tc/tiff-meta-new)) 0)
+      (list 0 endian 1 12 300 256 1 1 76800 0 8 158))))
+
+;; Write a 300x256 picture, compare the full header, then read back metadata and every pixel.
+(def- gray-roundtrip () -> str
+  (let* ((pay (gray-fill (u8-vec-make 76800 0) 0 0)) (end 76974)
+         (b (tc/tiff-encode-baseline-le-into 300 256 1 pay 0 76800 (u8-vec-make end 165) 0)))
+    (cat (w/check "tiff.gray-wide-size" (tc/tiff-encode-baseline-le-size 300 256 1) end)
+         (w/check "tiff.gray-wide-writer-header" (s/bytes-to-hex (from-u8 b 0 174)) (ref/tiff-r2-hex "gray-write"))
+         (w/check "tiff.gray-wide-readback-metadata"
+           (metadata (tc/tiff-validate-into b 0 end 19 4 64 76800 76800 (tc/tiff-meta-new)) 0)
+           (list 0 1 1 12 300 256 1 1 76800 0 8 158))
+         (w/check "tiff.gray-wide-readback-pixels" (gray-pixels-read b 174 0) 76800))))
+
+;; No working directory, files, clocks or platform calls enter the fixture.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (validated) (invalid-frames) (directory-rules) (strips) (tile-and-exif)
+              (additional-boundaries)
+              (encoded) (wide-read "gray-le" 1) (wide-read "gray-be" 2) (gray-roundtrip))))

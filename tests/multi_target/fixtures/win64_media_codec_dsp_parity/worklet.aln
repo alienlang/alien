@@ -1,0 +1,30 @@
+;;; AudioWorklet guard values: quantum size, voice slots, rates, checked spans and clamps.
+(import game.audio_guard :as au)
+(import media_show :as w)
+(import media_vectors :as ref)
+(import str :as s)
+
+;; Report the real predicate result as a bit and clamp results as milli-units or BPM.
+(def- observed ((name str) (a i64) (b i64)) -> i64
+  (cond
+    ((s/starts-with name "voices-") (if (au/au-voice-valid? a) 1 0))
+    ((s/starts-with name "rate-") (if (au/au-sample-rate-ok? a) 1 0))
+    ((s/starts-with name "span-") (if (au/au-wasm-out-valid? a b) 1 0))
+    ((s/starts-with name "gain-") (au/au-clamp-gain-milli a))
+    ((s/starts-with name "bpm-") (au/au-clamp-bpm a))
+    (t (error (cat "unknown worklet reference " name)))))
+
+;; Preserve the independently calculated case order and exact observed values.
+(def- check-cases ((cases (list (tuple str i64 i64 i64)))) -> str
+  (if (null cases)
+    ""
+    (let* ((entry (car cases)) (name (at entry 0)))
+      (cat (w/check (cat "worklet." name) (observed name (at entry 1) (at entry 2)) (at entry 3))
+           (check-cases (cdr cases))))))
+
+;; Emit the layout followed by all guard results.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (w/check "worklet.shape"
+                    (list (au/au-quantum-frames) (au/au-max-voices) (au/au-quantum-bytes))
+                    (ref/worklet-shape))
+                  (check-cases (ref/worklet-cases)))))
