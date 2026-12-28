@@ -141,12 +141,28 @@
   ;; only say that a variable is a fixnum, is not zero, or has a size below a positive number.
   ;; Only a definition of the extraction itself needs no bridge for its fuel, and only when `fuel : Nat` is its first
   ;; parameter after the value model. The compiled extraction decides this: some proof files hold a copy of its text.
-  (def- audit-text () -> str (cat (audit-helpers) (audit-main)))
+  ;; Every type class instance in a bridge, in a claim and in the definitions of the proof file that a claim reaches has to be
+  ;; in the list `instances`.
+  (def- audit-text () -> str
+    (cat "import Lean\nopen Lean\ndef allowed : List String := \"" (instances) "\".splitOn \"; \"\n" (audit-helpers) (audit-main)))
+  ;; The instances that a statement may use. An operator or a number means what its instance says, so an unknown one could make
+  ;; `<` false or 0 one. The audit takes every term whose type is a class, by the class table of Lean and with all definitions
+  ;; unfolded, and writes it as here: the constant and its types, with `_` for values, propositions and other instances, which
+  ;; are looked up on their own. A form that is missing here is refused. Add one only after a review of what it means.
+  (def- instances () -> str
+    (cat "(Array.instGetElem?NatLtSize UInt8); (Int.decLe _ _); (Int.decLt _ _); (Int.instDecidableEq _ _); (Nat.decLe _ _); "
+         "(Nat.decLt _ _); (Std.LinearOrderPackage.toLinearPreorderPackage String _); "
+         "(Std.LinearPreorderPackage.toPreorderPackage String _); (Std.PreorderPackage.toBEq String _); (UInt8.instOfNat _); "
+         "(forall_prop_decidable _ _ _ _); (instDecidableAnd _ _ _ _); (instDecidableEqBool _ _); (instDecidableEqList UInt8 _ _ _); "
+         "(instDecidableEqNat _ _); (instDecidableNot _ _); (instDecidableOr _ _ _ _); (instHAdd Int _); (instHAdd Nat _); "
+         "(instHDiv Int _); (instHDiv Nat _); (instHMod Int _); (instHMod Nat _); (instHMul Int _); (instHMul Nat _); "
+         "(instHPow Nat Nat _); (instHSub Int _); (instHSub Nat _); (instOfNat _); (instOfNatNat _); (instPowNat Nat _); Int.instAdd; "
+         "Int.instDiv; Int.instLEInt; Int.instLTInt; Int.instMax; Int.instMin; Int.instMod; Int.instMul; Int.instNegInt; Int.instSub; "
+         "Nat.instDiv; Nat.instMod; String.instLinearOrderPackage; instAddNat; instDecidableEqUInt8; instDecidableFalse; instLENat; "
+         "instLTNat; instMulNat; instNatCastInt; instNatPowNat; instSubNat; variable (Decidable _); variable AlienPrelude.AValModel"))
   ;; Definitions of the audit: loading, comparing and reading constants, and the shape of a representation bridge.
   (def- audit-helpers () -> str
     (string-join (list
-      "import Lean"
-      "open Lean"
       "def load (dirs : List String) (m : String) : IO Environment := do"
       "  searchPathRef.set (dirs.map System.FilePath.mk ++ [(<- findSysroot) / \"lib\" / \"lean\"])"
       "  importModules #[{ module := m.toName }] {}"
@@ -243,10 +259,43 @@
       "  | .forallE n t b _ => if t.isConstOf `AlienPrelude.AValModel then fuelFirst b else n == `fuel && t.isConstOf ``Nat"
       "  | _ => false"
       "def takesFuel (env : Environment) (ext : String) (f : Name) : Bool := homeOf env f == ext && (env.find? f).any fun c => fuelFirst c.type"
+      "def classes (env : Environment) : NameSet :="
+      "  (List.range env.header.moduleNames.size).foldl (fun s i => (classExtension.getModuleEntries env i).foldl (fun s c => s.insert c.name) s) {}"
+      "partial def ending (t : Expr) : MetaM Expr := do"
+      "  match (<- Meta.whnf t) with"
+      "  | .forallE n d b i => Meta.withLocalDecl n i d fun x => ending (b.instantiate1 x)"
+      "  | r => return r"
+      "def isInstance (cls : NameSet) (e : Expr) : MetaM Bool := return (<- ending (<- Meta.inferType e)).getAppFn.constName?.any cls.contains"
+      "partial def nameOf (e : Expr) : MetaM String := do"
+      "  let args <- e.consumeMData.getAppArgs.toList.mapM fun a => do"
+      "    let s <- ending (<- Meta.inferType a)"
+      "    if s.isSort && !s.isProp then nameOf a else return \"_\""
+      "  let head := match e.consumeMData.getAppFn with | .const n _ => toString n | _ => \"?\""
+      "  return if args.isEmpty then head else s!\"({\" \".intercalate (head :: args)})\""
+      "partial def instancesIn (cls : NameSet) (e : Expr) : MetaM (List String) := do"
+      "  let all (es : List Expr) : MetaM (List String) := return (<- es.mapM (instancesIn cls)).flatten"
+      "  let bound (x b : Expr) : MetaM (List String) := do"
+      "    let t <- Meta.inferType x"
+      "    let own <- if <- isInstance cls x then pure [s!\"variable {<- nameOf t}\"] else pure []"
+      "    return own ++ (<- all [t, b.instantiate1 x])"
+      "  match e with"
+      "  | .mdata _ b => instancesIn cls b"
+      "  | .forallE n t b i | .lam n t b i => Meta.withLocalDecl n i t (bound . b)"
+      "  | .letE _ t v b _ => all [t, v, b.instantiate1 v]"
+      "  | .const .. | .app .. | .proj .. =>"
+      "    let own <- if <- isInstance cls e then pure [<- nameOf e] else pure []"
+      "    return own ++ (<- all (match e with | .proj _ _ b => [b] | _ => (if e.getAppFn.isConst then [] else [e.getAppFn]) ++ e.getAppArgs.toList))"
+      "  | _ => return []"
+      "def inMeta (env : Environment) (x : MetaM a) : IO a := do"
+      "  let (r, _) <- (Meta.withTransparency .all x).run'.toIO { fileName := \"\", fileMap := default, maxHeartbeats := 0 } { env := env }"
+      "  return r"
+      "def foreign (env : Environment) (cls : NameSet) (es : List Expr) : IO (List String) :="
+      "  return (<- inMeta env (es.mapM (instancesIn cls))).flatten.eraseDups.filter fun k => !allowed.contains k"
       "def bridged (env : Environment) (ext proof : String) (own : Name -> Bool) (f g : Name) : IO Bool := do"
       "  for c in constsOf env proof do"
-      "    if isThm c && isBridge env ext f g (unfoldIn env own c.type) then"
-      "      if (<- badAxioms env c.name).isEmpty then return true"
+      "    let type := unfoldIn env own c.type"
+      "    if isThm c && isBridge env ext f g type then"
+      "      if (<- badAxioms env c.name).isEmpty && (<- foreign env (classes env) [type]).isEmpty then return true"
       "  return false"
       "def madeByInductive : List String := [\"mk\", \"rec\", \"recOn\", \"casesOn\", \"below\", \"brecOn\", \"elim\", \"inj\", \"injEq\", \"sizeOf_spec\","
       "  \"noConfusion\", \"noConfusionType\", \"ctorIdx\", \"ctorElim\", \"ctorElimType\"]"
@@ -294,6 +343,10 @@
       "      unless (<- bridged p ext proof (fun n => homeOf p n == proof && homeOf c0 n != ext) (root x ++ \".\" ++ x).toName (root x ++ \".AlienNative.\" ++ x).toName) do"
       "        say s!\"no compiled representation bridge for {x}\""
       "    let used := reach c0 [\"GateClaims\", ext] (names.map (full \"gate_claim_\")) {}"
+      "    let cls := classes c0"
+      "    for n in (reach c0 [\"GateClaims\"] (names.map (full \"gate_claim_\")) {}).toList do if homeOf c0 n == \"GateClaims\" then"
+      "      let some c := c0.find? n | continue"
+      "      for k in <- foreign c0 cls (c.type :: (valueOf c).toList) do say s!\"{n} uses an instance that is not in the list of bind_gate.aln: {k}\""
       "    for x in (loops.splitOn \",\").filter (. != \"\") do"
       "      let native := [ns, ext].map fun m => (m ++ \".AlienNative.\" ++ x).toName"
       "      unless takesFuel c0 ext (root x ++ \".\" ++ x).toName do say s!\"{x} takes no fuel, so it needs a representation bridge\""
