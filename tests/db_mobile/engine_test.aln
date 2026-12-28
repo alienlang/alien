@@ -17,73 +17,41 @@
 (import db_mobile.verified_view :as vv)
 (import db_mobile.engine :as en)
 
-;; Fail-closed monadic Result binding returning bool (nil on Err).
-;; Supports (sym expr), (:let sym expr), and (:check expr); rejects empty lists, bad arity, and unknown tags.
-(defmacro ok-let* (binds body)
-  (if (not (pairp binds))
-    (error "ok-let*: bindings must be a non-empty list")
-    (let ((b (car binds))
-          (rest (cdr binds)))
-      (cond
-        ((not (or (null rest) (pairp rest)))
-         (error "ok-let*: improper bindings list"))
-        ((not (pairp b))
-         (error "ok-let*: binding must be a list"))
-        (t
-         (let ((tail (if (null rest) body `(ok-let* ,rest ,body)))
-               (hd (car b)))
-           (cond
-             ((not (symbolp hd))
-              (error "ok-let*: binding head must be a symbol or tag"))
-             ((equal hd ':let)
-              (if (and (pairp (cdr b)) (pairp (cdr (cdr b))) (null (cdr (cdr (cdr b))))
-                       (symbolp (car (cdr b))) (not (null (car (cdr b)))) (not (equal (car (cdr b)) 't))
-                       (not (equal (sub (str (car (cdr b))) 0 1) ":")))
-                `(let ((,(car (cdr b)) ,(car (cdr (cdr b))))) ,tail)
-                (error "ok-let*: :let requires (:let sym expr)")))
-             ((equal hd ':check)
-              (if (and (pairp (cdr b)) (null (cdr (cdr b))))
-                `(and ,(car (cdr b)) ,tail)
-                (error "ok-let*: :check requires (:check expr)")))
-             ((equal (sub (str hd) 0 1) ":")
-              (error (cat "ok-let*: unknown tag " (str hd))))
-             ((or (null hd) (equal hd 't))
-              (error "ok-let*: invalid binder symbol"))
-             ((and (pairp (cdr b)) (null (cdr (cdr b))))
-              `(match ,(car (cdr b)) ((res/Ok ,hd) ,tail) ((res/Err _) nil)))
-             (t (error "ok-let*: binding requires (sym expr)")))))))))
+;; Require a plain user binding name during expansion (reserved tags start with a colon).
+(defmacro test-binder-p (name then message)
+  (if (and (symbolp name) (not (null name)) (not (equal name 't)) (not (equal (sub (str name) 0 1) ":")))
+    then
+    (error message)))
 
-;; Fail-closed monadic Result binding propagating (res/Err e#) via auto-gensym.
-;; Supports (sym expr) and (:let sym expr); rejects empty lists, bad arity, and unknown tags.
-(defmacro try-let* (binds body)
+;; Expand Result, plain let, and boolean guard rows using the caller's failure branch.
+(defmacro result-steps (binds body mode)
   (if (not (pairp binds))
-    (error "try-let*: bindings must be a non-empty list")
-    (let ((b (car binds))
-          (rest (cdr binds)))
+    (error "result steps require a non-empty binding list")
+    (let* ((b (car binds))
+           (rest (cdr binds))
+           (tail (if (null rest) body `(result-steps ,rest ,body ,mode)))
+           (err `err#)
+           (fail (if (equal mode ':result) `(res/Err ,err) nil)))
       (cond
-        ((not (or (null rest) (pairp rest)))
-         (error "try-let*: improper bindings list"))
-        ((not (pairp b))
-         (error "try-let*: binding must be a list"))
-        (t
-         (let ((tail (if (null rest) body `(try-let* ,rest ,body)))
-               (hd (car b)))
-           (cond
-             ((not (symbolp hd))
-              (error "try-let*: binding head must be a symbol or tag"))
-             ((equal hd ':let)
-              (if (and (pairp (cdr b)) (pairp (cdr (cdr b))) (null (cdr (cdr (cdr b))))
-                       (symbolp (car (cdr b))) (not (null (car (cdr b)))) (not (equal (car (cdr b)) 't))
-                       (not (equal (sub (str (car (cdr b))) 0 1) ":")))
-                `(let ((,(car (cdr b)) ,(car (cdr (cdr b))))) ,tail)
-                (error "try-let*: :let requires (:let sym expr)")))
-             ((equal (sub (str hd) 0 1) ":")
-              (error (cat "try-let*: unknown tag " (str hd))))
-             ((or (null hd) (equal hd 't))
-              (error "try-let*: invalid binder symbol"))
-             ((and (pairp (cdr b)) (null (cdr (cdr b))))
-              `(match ,(car (cdr b)) ((res/Ok ,hd) ,tail) ((res/Err e#) (res/Err e#))))
-             (t (error "try-let*: binding requires (sym expr)")))))))))
+        ((not (or (null rest) (pairp rest))) (error "improper binding list"))
+        ((not (pairp b)) (error "expected a binding row"))
+        ((and (equal (car b) ':let) (pairp (cdr b)) (pairp (cddr b)) (null (cdr (cddr b))))
+         `(test-binder-p ,(cadr b) (let ((,(cadr b) ,(car (cddr b)))) ,tail) "invalid :let binder"))
+        ((and (equal mode ':bool) (equal (car b) ':check) (pairp (cdr b)) (null (cddr b)))
+         `(and ,(cadr b) ,tail))
+        ((and (pairp (cdr b)) (null (cddr b)))
+         `(test-binder-p ,(car b)
+            (match ,(cadr b) ((res/Ok ,(car b)) ,tail) ((res/Err ,err) ,fail))
+            "invalid Result binder"))
+        (t (error "expected (name result), (:let name value), or (:check predicate)"))))))
+
+;; Bind Results and stop with false on an error or failed guard.
+(defmacro ok-let* (binds body)
+  `(result-steps ,binds ,body :bool))
+
+;; Bind Results and propagate the first error.
+(defmacro try-let* (binds body)
+  `(result-steps ,binds ,body :result))
 
 ;; Fail-closed table check for EngErr code mappings (:ctor for en/eng-err-code, :res for err=).
 (defmacro check-err-codes (kind rows)
@@ -315,6 +283,14 @@
   (let ((pay (match (sg/adms-decode seg-b) ((res/Ok s) (sg/segment-payload s)) ((res/Err _) ""))))
     (ok-str (sg/adms-encode (sg/make-segheader kind fp sv 0 0 cut (len pay) cid) pay))))
 
+;; Create one fully durable table with the standard replica and initial log.
+(def- full-db ((tbl val/MobileTable) (budget i64)) -> (res/Result en/CreateResult en/EngErr)
+  (mk-eng (list tbl) 2 budget 7 "SALT0001"))
+
+;; Open a newly created engine for replay using its original genesis record.
+(def- recover-created ((cr en/CreateResult)) -> (res/Result en/Engine en/EngErr)
+  (open-rec (en/createresult-genesis-bytes cr) (en/createresult-engine cr)))
+
 ;; Group 1: EngErr codes, eng-create budget check, distinct local genesis bytes, 40-table snap-ckpt-est, S2 poison.
 (def- g-create-poison-est () -> bool
   (let* ((ta (mk-tbl 1 "local_a" (val/SyncLocal) 'local 64))
@@ -455,6 +431,14 @@
                                (:check (err= (en/eng-stage-write e1 (put1 1 s200) 4000000) 11))
                                (e2 (put-append-flush e1 (del1 1) 4000000)))
                        (err= (put-append-flush e2 (put1 1 s200) 4000000) 0))))))))
+
+;; Check both row presence and exact contents for each table ID and expected row.
+(def- rows-match-p ((eng en/Engine) (cases (list (pair i64 dbt/DbRow)))) -> bool
+  (or (null cases)
+      (let ((row (car cases)))
+        (and (ok-let* ((r (en/eng-get-row eng (car row) (dbt/dbrow-pk (cdr row)))))
+               (and (not (null r)) (equal r (cdr row))))
+             (rows-match-p eng (cdr cases))))))
 
 ;; Helper reading pub-snap total-live-bytes cleanly.
 (def- dbsnap-total-live-bytes-of ((eng en/Engine)) -> i64
@@ -656,7 +640,7 @@
 (def- check-rotate-keeps-cut-schema () -> bool
   (let ((t1 (mk-tbl 1 "notes" (val/SyncCell) 'cell 64))
         (c-tag (dbt/make-coldef "tag" 'str t "")))
-    (ok-let* ((cr (mk-eng (list t1) 2 2097152 7 "SALT0001"))
+    (ok-let* ((cr (full-db t1 2097152))
               (:let gen-b (en/createresult-genesis-bytes cr))
               (ck1 (en/eng-ckpt-start (en/createresult-engine cr) 1 4000000))
               (:let seg1 (en/ckptstartresult-seg-bytes ck1))
@@ -792,15 +776,15 @@
 (def- check-mig-openability () -> bool
   (let ((t1 (mk-tbl 1 "notes" (val/SyncLocal) 'local 64))
         (c-long (dbt/make-coldef "very_long_column_name_for_schema_growth_1234567890" 'str t "")))
-    (ok-let* ((cr0 (mk-eng (list t1) 2 10000 7 "SALT0001"))
+    (ok-let* ((cr0 (full-db t1 10000))
               (:let e00 (en/createresult-engine cr0))
               (:let live0 (hl-live e00))
               (:let est0 (en/snap-ckpt-est (en/engine-pub-snap e00)))
               ;; Exact tight budget that admits empty DB + checkpoint (live0 + est0 + 20)
               ;; but CANNOT fit live(snap1) + post-ckpt(snap1) after adding a 50-byte column name (+~120 B)!
               (:let bud (fx+ (fx+ live0 est0) 20))
-              (cr (mk-eng (list t1) 2 bud 7 "SALT0001"))
-              (ro (open-rec (en/createresult-genesis-bytes cr) (en/createresult-engine cr))))
+              (cr (full-db t1 bud))
+              (ro (recover-created cr)))
       (and ;; Empty DB initial checkpoint succeeds under bud, yet migration exceeding bud+post-ckpt fails 11!
            (err= (en/eng-ckpt-start (en/createresult-engine cr) 1 4000000) 0)
            (err= (en/eng-migrate-add-nullable-col ro 1 c-long 3 (val/col-limit-bytes 32) 4000000) 11)))))
@@ -831,7 +815,7 @@
                           (lims (vec-set (vec-make 3 (val/col-limit-none)) 1 (val/col-limit-bytes 64))))
                      (val/make-mobiletable sc cids lims (val/SyncLocal) nil 0))))
     (ok-let* ((cr (mk-eng (list t1 t2) 2 2097152 7 "SALT0001"))
-              (ro (open-rec (en/createresult-genesis-bytes cr) (en/createresult-engine cr)))
+              (ro (recover-created cr))
               (:check (check-mig-replay ro
                         (;; Control: valid (t1-ok, t2) replays cleanly!
                          (1 2 (list t1-ok t2) 0)
@@ -858,7 +842,7 @@
          (t1-s (mk-tbl 1 "notes" (val/SyncCell) 'cell 64))
          (bad-fp (fill-b 99 32)))
     (and ;; 1. Genesis header cut!=0 (12) and schema-fp mismatch (2), plus load-row-segment schema-fp mismatch (2):
-         (ok-let* ((cr (mk-eng (list t1-s) 2 2097152 7 "SALT0001"))
+         (ok-let* ((cr (full-db t1-s 2097152))
                    (:let e0 (en/createresult-engine cr))
                    (:let gen-b (en/createresult-genesis-bytes cr))
                    (:let fp (en/dbsnap-schema-fp (en/engine-pub-snap e0)))
@@ -906,7 +890,7 @@
                 ;; Pending ckpt heap charge (pinned+seg+unfl) > 25k -> eng-ckpt-start fails 11!
                 (err= (en/eng-ckpt-start e-unfl 1 4000000) 11)))
          ;; 4. Checkpoint publish updates engine-cut-schema-fp after a synced-table migration!
-         (ok-let* ((cr (mk-eng (list t1-s) 2 2097152 7 "SALT0001"))
+         (ok-let* ((cr (full-db t1-s 2097152))
                    (:let e0 (en/createresult-engine cr))
                    (:let fp1 (en/engine-cut-schema-fp e0))
                    (:let c-tag (dbt/make-coldef "tag" 'str t ""))
@@ -934,7 +918,7 @@
          (s1m (fill-b 65 1048548))
          (t1 (mk-tbl 1 "notes" (val/SyncLocal) 'local 64)))
     (and ;; 1. Exact 1 MiB SyncLocal row writes cleanly, then migrating (+1 B DbNull -> 1,048,577 > 1 MiB) fails (2)!
-         (ok-let* ((cr (mk-eng (list max-t) 2 16777216 7 "SALT0001"))
+         (ok-let* ((cr (full-db max-t 16777216))
                    (e1 (put-append-flush (en/createresult-engine cr) (put1 1 s1m) 20000000))
                    (ck (en/eng-ckpt-start e1 1 20000000))
                    (ro0 (open-rec-ex (en/createresult-genesis-bytes cr) e1 "SALT0001" 1 0 1 nil))
@@ -942,7 +926,7 @@
            (err= (en/eng-migrate-add-nullable-col ro1 1 c-i 3 (val/col-limit-none) 20000000) 2))
          ;; 2. Pending PubCkpt in open-phase blocks BOTH eng-load-row-segment (6) & eng-apply-replay-frame (6),
          ;;    AND the original pending checkpoint still completes cleanly afterward!
-         (ok-let* ((cr (mk-eng (list t1) 2 2097152 7 "SALT0001"))
+         (ok-let* ((cr (full-db t1 2097152))
                    (:let e0 (en/createresult-engine cr))
                    (s1 (en/eng-stage-write e0 (put1 1 "hi") 4000000))
                    (ck0 (en/eng-ckpt-start e0 1 4000000))
@@ -968,22 +952,22 @@
          (c-long (dbt/make-coldef "col_name_extended_for_exact_window_check_1234567890123456789012" 'str t ""))
          (l32 (val/col-limit-bytes 32)))
     (and ;; 1. eng-create est window: bud = live0 + 10 (< live0 + est0) fails 11; bud = live0 + est0 succeeds & ckpts!
-         (ok-let* ((cr0 (mk-eng (list t1) 2 10000 7 "SALT0001"))
+         (ok-let* ((cr0 (full-db t1 10000))
                    (:let e0 (en/createresult-engine cr0))
                    (:let live0 (hl-live e0))
                    (:let est0 (en/snap-ckpt-est (en/engine-pub-snap e0))))
-           (and (err= (mk-eng (list t1) 2 (fx+ live0 10) 7 "SALT0001") 11)
-                (ok-let* ((c-ok (mk-eng (list t1) 2 (fx+ live0 est0) 7 "SALT0001")))
+           (and (err= (full-db t1 (fx+ live0 10)) 11)
+                (ok-let* ((c-ok (full-db t1 (fx+ live0 est0))))
                   (err= (en/eng-ckpt-start (en/createresult-engine c-ok) 1 4000000) 0))
                 ;; Write open-pk len(pay) arm (M40): 256 absent deletes (~3.3 KiB payload > ~330 B res-ckpt)
                 ;; on empty DB with bud = live0 + 1000 (covers live0 + res-ckpt, NOT live0 + len(pay) -> 11)!
-                (ok-let* ((c-m40 (mk-eng (list t1) 2 (fx+ live0 1000) 7 "SALT0001")))
+                (ok-let* ((c-m40 (full-db t1 (fx+ live0 1000))))
                   (err= (en/eng-stage-write (en/createresult-engine c-m40) (mk-absent-dels 1000 256 nil) 4000000) 11))))
          ;; 2. Exact finish-mig-stage mig-open-pk window [live0 + post-ckpt, live1 + post-ckpt):
          ;;    Measure live0, live1, post-ckpt from a roomy migration first, then test bud = live0 + post-ckpt + 4
          ;;    (passes admit-rebuild-migration pre-check, MUST fail finish-mig-stage with 11!) and
          ;;    bud = live1 + post-ckpt (MUST succeed & eng-ckpt-start MUST succeed)!
-         (ok-let* ((cr0 (mk-eng (list t1) 2 50000 7 "SALT0001"))
+         (ok-let* ((cr0 (full-db t1 50000))
                    (:let e0 (en/createresult-engine cr0))
                    (:let live0 (hl-live e0))
                    (ro0 (open-rec (en/createresult-genesis-bytes cr0) e0))
@@ -1003,7 +987,7 @@
                   (err= (en/eng-ckpt-start f1 1 4000000) 0))))
          ;; 3. Replay write peak (E48), replay migrate peak (E49), and row-segment decode peak (E52):
          ;;    Budget fits steady-state live(s1) + 500, but NOT live(s1) + transient buffer (~10k) -> all fail 11!
-         (ok-let* ((cr (mk-eng (list t-big) 2 200000 7 "SALT0001"))
+         (ok-let* ((cr (full-db t-big 200000))
                    (:let s10k (fill-b 66 10000))
                    (:let e0 (en/createresult-engine cr))
                    (sw (en/eng-stage-write e0 (put1 1 s10k) 4000000))
@@ -1068,7 +1052,7 @@
          (mt-ptype (mk-twoi-v2 2 "id" c0 c1-type c2 cids1 lims1))
          (mt-pnull (mk-twoi-v2 2 "id" c0 c1-null c2 cids1 lims1))
          (mt-tnull (mk-twoi-v2 2 "id" c0 c1 c2-nonnull cids1 lims1)))
-    (ok-let* ((cr (mk-eng (list mt0) 2 2097152 7 "SALT0001"))
+    (ok-let* ((cr (full-db mt0 2097152))
               (:let e0 (en/createresult-engine cr))
               (:let gen-b (en/createresult-genesis-bytes cr))
               (:let g-cid1 (let* ((n (len gen-b))
@@ -1105,7 +1089,7 @@
          (lims3 (vec-set (vec-set (vec-set (vec-make 4 (val/col-limit-none)) 1 (val/col-limit-bytes 64))
                                   2 (val/col-limit-bytes 32)) 3 (val/col-limit-bytes 32)))
          (mt3 (val/make-mobiletable sc3 cids3 lims3 (val/SyncLocal) nil 0)))
-    (ok-let* ((cr (mk-eng (list mt0) 2 2097152 7 "SALT0001"))
+    (ok-let* ((cr (full-db mt0 2097152))
               (:let e0 (en/createresult-engine cr))
               (:let gen-b (en/createresult-genesis-bytes cr))
               (:let logs-gap (list (sg/make-logentry 2 "log-2.adml" "SALT0002" 10 0)))
@@ -1206,7 +1190,7 @@
     (and
       ;; 1. Empty-chunk eviction on delete churn (both single batch delete and rising queue chunks):
       (chk "empty-chunk eviction frees delta-chunks, packed-chunks, and chunk-heap-bytes on delete churn"
-           (ok-let* ((cr (mk-eng (list t1) 2 16777216 7 "SALT0001"))
+           (ok-let* ((cr (full-db t1 16777216))
                      (e1 (commit-ops-ok (en/createresult-engine cr) (mk-put-ops-range 1 0 15 "v1" nil)))
                      (:let ts1 (tbl1 e1))
                      (e2 (commit-ops-ok e1 (mk-del-ops-range 1 0 15 nil)))
@@ -1226,7 +1210,7 @@
                   (fx= (en/tablesnap-chunk-heap-bytes ts4) 0))))
       ;; 2. Sparse PKs stay out of chunk index; dense chunks charge heap ledger & enforce tight heap budget:
       (chk "sparse PKs skip chunks; dense chunk-heap-bytes charged in HeapLedger and enforced under tight budget"
-           (ok-let* ((cr (mk-eng (list t1) 2 16777216 7 "SALT0001"))
+           (ok-let* ((cr (full-db t1 16777216))
                      (:let sp-ops (list (cd/OpPut 1 (mk-row2 1000003 "s1"))
                                         (cd/OpPut 1 (mk-row2 2000006 "s2"))
                                         (cd/OpPut 1 (mk-row2 3000009 "s3"))))
@@ -1245,7 +1229,7 @@
                   (fx> chb 2000)
                   (fx= chb (exact-ts-chunk-bytes tsd))
                   (fx>= hl (fx+ logical-live chb))
-                  (ok-let* ((crt (mk-eng (list t1) 2 tight-b 7 "SALT0001")))
+                  (ok-let* ((crt (full-db t1 tight-b)))
                     (err= (en/eng-stage-write (en/createresult-engine crt)
                             (mk-put-ops-range 1 0 63 "dense-row-payload" nil) 67108864) 11)))))
       ;; 3. Interleaved multi-table batch + randomized differential check against tablesnap-rows-checked:
@@ -1255,8 +1239,7 @@
                                      (cd/OpPut 1 (mk-row2 2 "c")) (cd/OpDel 1 1) (cd/OpPut 1 (mk-row2 1 "a2"))))
                      (e1 (commit-ops-ok (en/createresult-engine cr) mix))
                      (:let tbls (en/dbsnap-tables (en/engine-pub-snap e1))))
-             (and (ok-let* ((r (en/eng-get-row e1 1 1))) (and (not (null r)) (equal r (mk-row2 1 "a2"))))
-                  (ok-let* ((r (en/eng-get-row e1 2 10))) (and (not (null r)) (equal r (mk-row2 10 "b"))))
+             (and (rows-match-p e1 (list (cons 1 (mk-row2 1 "a2")) (cons 2 (mk-row2 10 "b"))))
                   ;; The heap ledger grows by each table's own rows, not by the running total of both tables.
                   (fx= (fx- (hl-live e1) (hl-live (en/createresult-engine cr)))
                        (fx+ (en/tablesnap-delta-bytes (get tbls 1)) (en/tablesnap-delta-bytes (get tbls 2))))
@@ -1264,7 +1247,7 @@
       ;; 4. Chunk-direct Disjoint Storage Invariant: sparse -> dense promotion, out-of-order revisits, negative PKs,
       ;;    and absent-PK delete preserving PackedChunk with zero superseded bytes:
       (chk "chunk-direct disjoint storage promotes sparse->dense, keeps neg PKs & no-op delete preserves pack"
-           (ok-let* ((cr (mk-eng (list t1) 2 16777216 7 "SALT0001"))
+           (ok-let* ((cr (full-db t1 16777216))
                      (:let b1 (list (cd/OpPut 1 (mk-row2 -7 "neg")) (cd/OpPut 1 (mk-row2 1 "a"))
                                     (cd/OpPut 1 (mk-row2 65 "b")) (cd/OpPut 1 (mk-row2 2 "c"))
                                     (cd/OpPut 1 (mk-row2 3 "d")) (cd/OpPut 1 (mk-row2 4 "e"))))

@@ -12,6 +12,10 @@
 (import db_mobile.log :as lg)
 (import db_mobile.sql_migrate :as sm)
 
+;; Match the expected shape and fail the test for every other result.
+(defmacro expect (pattern value body)
+  `(match ,value (,pattern ,body) (_ nil)))
+
 ;; Build a 2-table list of MobileTables (`users` tid=1, `orders` tid=2) for relational SQL + migration tests.
 (def- mk-test-tables () -> (list val/MobileTable)
   (let* ((ucols (list (dbt/make-coldef "id" 'i64 nil "")
@@ -108,15 +112,11 @@
   (let* ((ro0 (reopen-for-migration (mk-test-tables)))
          (m-bad-order (list (sm/make-migrationstep 3 "v3" (list (sm/MigAddNullableCol 1 (dbt/make-coldef "bio" 'str t "") 4 (val/col-limit-bytes 128))))
                             (sm/make-migrationstep 2 "v2" (list (sm/MigAddNullableCol 1 (dbt/make-coldef "age" 'i64 t "") 5 (val/col-limit-none))))))
-         (rej-order (match (sm/migrate-validate-plan m-bad-order)
-                      ((res/Err e) (fx= (sm/mig-err-code e) 2))
-                      (_ nil)))
+         (rej-order (expect (res/Err e) (sm/migrate-validate-plan m-bad-order) (fx= (sm/mig-err-code e) 2)))
          ;; Reject skipped version jump (cur=1 -> step version=3 with only 1 op -> MigBadPlan = 1).
          (m-jump (list (sm/make-migrationstep 3 "jump_v3"
                          (list (sm/MigAddNullableCol 1 (dbt/make-coldef "jump" 'i64 t "") 88 (val/col-limit-none))))))
-         (rej-jump (match (sm/migrate-apply-plan ro0 m-jump 16777216)
-                     ((res/Err e) (fx= (sm/mig-err-code e) 1))
-                     (_ nil)))
+         (rej-jump (expect (res/Err e) (sm/migrate-apply-plan ro0 m-jump 16777216) (fx= (sm/mig-err-code e) 1)))
          (plan (list (sm/make-migrationstep 1 "initial_already_applied"
                        (list (sm/MigAddNullableCol 1 (dbt/make-coldef "skip_me" 'i64 t "") 99 (val/col-limit-none))))
                      (sm/make-migrationstep 2 "add_users_note"
@@ -130,14 +130,12 @@
               (fx= (sm/migplanresult-version r1) 2)
               (fx= (len (sm/migplanresult-frames r1)) 1)
               ;; Re-running the same plan is a 100% idempotent no-op (applied = 0, version stays 2).
-              (match (sm/migrate-apply-plan e1 plan 16777216)
-                ((res/Ok r2) (and (fx= (sm/migplanresult-applied r2) 0) (fx= (sm/migplanresult-version r2) 2)
-                                  (null (sm/migplanresult-frames r2))))
-                ((res/Err _) nil))
+              (expect (res/Ok r2) (sm/migrate-apply-plan e1 plan 16777216)
+                (and (fx= (sm/migplanresult-applied r2) 0) (fx= (sm/migplanresult-version r2) 2)
+                     (null (sm/migplanresult-frames r2))))
               ;; Migrated existing rows now have 4 columns with NULL in the new column.
-              (match (en/eng-get-row e1 1 1)
-                ((res/Ok rw) (and (not (null rw)) (fx= (vec-len (dbt/dbrow-vals rw)) 4)))
-                ((res/Err _) nil))))))))
+              (expect (res/Ok rw) (en/eng-get-row e1 1 1)
+                (and (not (null rw)) (fx= (vec-len (dbt/dbrow-vals rw)) 4)))))))))
 
 ;; Bypass the plan runner for the reference, checkpointing after each operation.
 (def- migrate-one-at-a-time ((eng en/Engine) (ops (list sm/MigrateOp)) (frames (list str)))
@@ -198,9 +196,7 @@
 
 ;; Check that the old entry point still reports the rebuild fence as an engine error.
 (def- legacy-fence-error ((eng en/Engine) (plan (list sm/MigrationStep))) -> bool
-  (match (sm/migrate-apply-plan eng plan 16777216)
-    ((res/Err (sm/MigEngineErr (en/EngRebuildFenceRequired))) t)
-    (_ nil)))
+  (expect (res/Err (sm/MigEngineErr (en/EngRebuildFenceRequired))) (sm/migrate-apply-plan eng plan 16777216) t))
 
 ;; Start at the same checkpoint, then resume after close or after replaying the durable WAL.
 (def- two-migration-steps ((cr en/CreateResult) (crash bool)) -> bool
@@ -211,27 +207,23 @@
          (b (add-column 1 "age" 5))
          (plan (list (sm/make-migrationstep 2 "note" (list a)) (sm/make-migrationstep 3 "age" (list b))))
          (ref (migrate-one-at-a-time eng (list a b) nil)))
-    (match (sm/migrate-apply-plan-resumable eng plan 16777216)
-      ((res/Ok (sm/MigPlanCheckpointNeeded after-first applied version frames))
-       (and (progress-is after-first version applied frames 2 1 1)
-            (legacy-fence-error eng plan)
-            (let* ((replayed (if crash
-                               (replay-migration-frames (reopen-checkpoint genesis (car initial) (cdr initial)) frames)
-                               after-first))
-                   (retry (sm/migrate-apply-plan-resumable replayed plan 16777216))
-                   (saved (checkpoint replayed))
-                   (resume (if crash (car saved) (reopen-checkpoint genesis (car saved) (cdr saved))))
-                   (last (plan-complete resume plan))
-                   (done (plan-complete (sm/migplanresult-eng last) plan)))
-              (and (match retry
-                     ((res/Ok (sm/MigPlanCheckpointNeeded e n v fs)) (progress-is e v n fs 2 0 0))
-                     (_ nil))
-                   (progress-is (sm/migplanresult-eng last) (sm/migplanresult-version last)
-                                (sm/migplanresult-applied last) (sm/migplanresult-frames last) 3 1 1)
-                   (progress-is (sm/migplanresult-eng done) (sm/migplanresult-version done)
-                                (sm/migplanresult-applied done) (sm/migplanresult-frames done) 3 0 0)
-                   (matches-reference (sm/migplanresult-eng done) (append frames (sm/migplanresult-frames last)) ref)))))
-      (_ nil))))
+    (expect (res/Ok (sm/MigPlanCheckpointNeeded after-first applied version frames)) (sm/migrate-apply-plan-resumable eng plan 16777216)
+      (and (progress-is after-first version applied frames 2 1 1)
+           (legacy-fence-error eng plan)
+           (let* ((replayed (if crash
+                              (replay-migration-frames (reopen-checkpoint genesis (car initial) (cdr initial)) frames)
+                              after-first))
+                  (retry (sm/migrate-apply-plan-resumable replayed plan 16777216))
+                  (saved (checkpoint replayed))
+                  (resume (if crash (car saved) (reopen-checkpoint genesis (car saved) (cdr saved))))
+                  (last (plan-complete resume plan))
+                  (done (plan-complete (sm/migplanresult-eng last) plan)))
+             (and (expect (res/Ok (sm/MigPlanCheckpointNeeded e n v fs)) retry (progress-is e v n fs 2 0 0))
+                  (progress-is (sm/migplanresult-eng last) (sm/migplanresult-version last)
+                               (sm/migplanresult-applied last) (sm/migplanresult-frames last) 3 1 1)
+                  (progress-is (sm/migplanresult-eng done) (sm/migplanresult-version done)
+                               (sm/migplanresult-applied done) (sm/migplanresult-frames done) 3 0 0)
+                  (matches-reference (sm/migplanresult-eng done) (append frames (sm/migplanresult-frames last)) ref)))))))
 
 ;; Check progress at each operation boundary and compare the final result with the reference.
 (def- check-multi-op ((eng en/Engine) (plan (list sm/MigrationStep)) (ref (pair en/Engine (list str)))
@@ -274,9 +266,7 @@
 
 ;; Assert a bad plan independently of the schema setup used by each test.
 (def- bad-resumable-plan-p ((eng en/Engine) (plan (list sm/MigrationStep))) -> bool
-  (match (sm/migrate-apply-plan-resumable eng plan 16777216)
-    ((res/Err (sm/MigBadPlan)) t)
-    (_ nil)))
+  (expect (res/Err (sm/MigBadPlan)) (sm/migrate-apply-plan-resumable eng plan 16777216) t))
 
 ;; A gap in any pending step, an impossible starting version, and an overlap fail closed.
 (def- reject-unmatched-version ((eng en/Engine)) -> bool
@@ -298,9 +288,7 @@
   (let* ((eng (empty-engine-at-version 1))
          (ops (list (add-column 1 "note" 4) (add-column 99 "missing" 5)))
          (plan (list (sm/make-migrationstep 3 "missing table" ops))))
-    (match (sm/migrate-apply-plan-resumable eng plan 16777216)
-      ((res/Err (sm/MigEngineErr (en/EngNotFound))) t)
-      (_ nil))))
+    (expect (res/Err (sm/MigEngineErr (en/EngNotFound))) (sm/migrate-apply-plan-resumable eng plan 16777216) t)))
 
 ;; A genesis version inside a step is insufficient evidence that its first column was added.
 (def- reject-unapplied-genesis ((version i64)) -> bool
@@ -350,16 +338,14 @@
          (age (add-column 1 "age" 5))
          (plan (list (sm/make-migrationstep 3 "canonical note" (list note age))))
          (ref (migrate-one-at-a-time eng (list note age) nil)))
-    (match (sm/migrate-apply-plan-resumable eng plan 16777216)
-      ((res/Ok (sm/MigPlanCheckpointNeeded e _ _ frames))
-       (let* ((saved (checkpoint e))
-              (reopened (reopen-checkpoint genesis (car saved) (cdr saved)))
-              (changed (list (sm/make-migrationstep 3 "changed byte limit"
-                               (list (sm/MigAddNullableCol 1 col 4 (val/col-limit-bytes 65)) age))))
-              (r (plan-complete reopened plan)))
-         (and (bad-resumable-plan-p reopened changed)
-              (matches-reference (sm/migplanresult-eng r) (append frames (sm/migplanresult-frames r)) ref))))
-      (_ nil))))
+    (expect (res/Ok (sm/MigPlanCheckpointNeeded e _ _ frames)) (sm/migrate-apply-plan-resumable eng plan 16777216)
+      (let* ((saved (checkpoint e))
+             (reopened (reopen-checkpoint genesis (car saved) (cdr saved)))
+             (changed (list (sm/make-migrationstep 3 "changed byte limit"
+                              (list (sm/MigAddNullableCol 1 col 4 (val/col-limit-bytes 65)) age))))
+             (r (plan-complete reopened plan)))
+        (and (bad-resumable-plan-p reopened changed)
+             (matches-reference (sm/migplanresult-eng r) (append frames (sm/migplanresult-frames r)) ref))))))
 
 ;; An unappended or unflushed migration cannot be checkpointed; neither can a busy publisher.
 (def- reject-unready-fence ((eng en/Engine)) -> bool
@@ -374,12 +360,12 @@
                      (sm/make-migrationstep 3 "age" (list (add-column 1 "age" 5))))))
     (and (fx> (en/engine-rebuild-fence-lsn staged) (en/engine-durable-frontier staged))
          (legacy-fence-error staged plan)
-         (match (sm/migrate-apply-plan-resumable staged plan 16777216)
-           ((res/Err (sm/MigEngineErr (en/EngInvalidState))) t) (_ nil))
-         (match (sm/migrate-apply-plan-resumable appended plan 16777216)
-           ((res/Err (sm/MigEngineErr (en/EngInvalidState))) t) (_ nil))
-         (match (sm/migrate-apply-plan-resumable (en/rotatestartresult-engine rot) plan 16777216)
-           ((res/Err (sm/MigEngineErr (en/EngInvalidState))) t) (_ nil)))))
+         (expect (res/Err (sm/MigEngineErr (en/EngInvalidState))) (sm/migrate-apply-plan-resumable staged plan 16777216)
+           t)
+         (expect (res/Err (sm/MigEngineErr (en/EngInvalidState))) (sm/migrate-apply-plan-resumable appended plan 16777216)
+           t)
+         (expect (res/Err (sm/MigEngineErr (en/EngInvalidState))) (sm/migrate-apply-plan-resumable (en/rotatestartresult-engine rot) plan 16777216)
+           t))))
 
 ;; Two empty-table operations and one rebuild must return all three WAL frames in append order at the fence.
 (def- multi-frame-fence ((cr en/CreateResult)) -> bool
@@ -392,10 +378,8 @@
                      (sm/make-migrationstep 4 "orders" (list ship))
                      (sm/make-migrationstep 5 "finish users" (list age))))
          (ref (migrate-one-at-a-time eng (list note extra ship) nil)))
-    (match (sm/migrate-apply-plan-resumable eng plan 16777216)
-      ((res/Ok (sm/MigPlanCheckpointNeeded e n v frames))
-       (and (progress-is e v n frames 4 2 3) (matches-reference e frames ref)))
-      (_ nil))))
+    (expect (res/Ok (sm/MigPlanCheckpointNeeded e n v frames)) (sm/migrate-apply-plan-resumable eng plan 16777216)
+      (and (progress-is e v n frames 4 2 3) (matches-reference e frames ref)))))
 
 ;; Give migration failures distinct result codes to identify regressions and mutation kills.
 (def- migration-resume-tests () -> i64
@@ -424,19 +408,15 @@
 ;; Compare row ordering and the complete tuple at the inclusive cap, including duplicate right keys.
 (def- join-order-and-cap-p ((snap en/DbSnap)) -> bool
   (and
-    (match (sm/join-tables-equi snap 1 0 2 1 5)
-      ((res/Ok rows)
-       (equal rows
-         (list (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro") (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 100))
-               (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro") (dbt/DbInt 11) (dbt/DbInt 1) (dbt/DbInt 250))
-               (vec (dbt/DbInt 2) (dbt/DbText "us") (dbt/DbText "free") (dbt/DbInt 12) (dbt/DbInt 2) (dbt/DbInt 40))
-               (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro") (dbt/DbInt 13) (dbt/DbInt 3) (dbt/DbInt 300))
-               (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro") (dbt/DbInt 14) (dbt/DbInt 3) (dbt/DbInt 50)))))
-      ((res/Err _) nil))
+    (expect (res/Ok rows) (sm/join-tables-equi snap 1 0 2 1 5)
+      (equal rows
+        (list (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro") (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 100))
+              (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro") (dbt/DbInt 11) (dbt/DbInt 1) (dbt/DbInt 250))
+              (vec (dbt/DbInt 2) (dbt/DbText "us") (dbt/DbText "free") (dbt/DbInt 12) (dbt/DbInt 2) (dbt/DbInt 40))
+              (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro") (dbt/DbInt 13) (dbt/DbInt 3) (dbt/DbInt 300))
+              (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro") (dbt/DbInt 14) (dbt/DbInt 3) (dbt/DbInt 50)))))
     ;; Both inputs fit in four rows, but joining users to users by tier produces five.
-    (match (sm/join-tables-equi snap 1 2 1 2 4)
-      ((res/Err (sm/SqlBudgetExceeded)) t)
-      (_ nil))))
+    (expect (res/Err (sm/SqlBudgetExceeded)) (sm/join-tables-equi snap 1 2 1 2 4) t)))
 
 ;; Cover integer 0 join keys, cross-type non-matches (int 1 vs text "1" and real 1.0),
 ;; unknown-table precedence over max-rows 0, and first-row key preservation on -0.0 vs 0.0.
@@ -463,146 +443,105 @@
                      (cd/OpPut 12 (dbt/make-dbrow 20 (vec (dbt/DbInt 20) (dbt/DbText "1"))))
                      (cd/OpPut 13 (dbt/make-dbrow 30 (vec (dbt/DbInt 30) (dbt/DbReal 1.0)))))))
          (ks (en/engine-pub-snap e1))
-         (zero-ok (match (sm/join-tables-equi ks 10 1 11 1 10)
-                    ((res/Ok rows)
-                     (equal rows (list (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbInt 10) (dbt/DbInt 0)))))
-                    ((res/Err _) nil)))
-         (no-txt (match (sm/join-tables-equi ks 10 1 12 1 10)
-                   ((res/Ok rows) (null rows))
-                   ((res/Err _) nil)))
-         (no-real (match (sm/join-tables-equi ks 10 1 13 1 10)
-                    ((res/Ok rows) (null rows))
-                    ((res/Err _) nil)))
-         (unk-before-cap (match (sm/join-tables-equi snap 999 0 2 1 0)
-                           ((res/Err (sm/SqlUnknownTable)) t)
-                           (_ nil)))
+         (zero-ok (expect (res/Ok rows) (sm/join-tables-equi ks 10 1 11 1 10)
+                    (equal rows (list (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbInt 10) (dbt/DbInt 0))))))
+         (no-txt (expect (res/Ok rows) (sm/join-tables-equi ks 10 1 12 1 10) (null rows)))
+         (no-real (expect (res/Ok rows) (sm/join-tables-equi ks 10 1 13 1 10) (null rows)))
+         (unk-before-cap (expect (res/Err (sm/SqlUnknownTable)) (sm/join-tables-equi snap 999 0 2 1 0) t))
          (negz-first
            (let ((grs (sm/group-rows-multi (list (vec (dbt/DbReal -0.0)) (vec (dbt/DbReal 0.0)))
                                            (list 0) (list (sm/SqlAggCount -1)))))
              (and (fx= (len grs) 1)
-                  (match (vec-ref (sm/sqlgrouprow-keys (car grs)) 0)
-                    ((dbt/DbReal f) (f64< (f64/ 1.0 f) 0.0))
-                    (_ nil))))))
+                  (expect (dbt/DbReal f) (vec-ref (sm/sqlgrouprow-keys (car grs)) 0) (f64< (f64/ 1.0 f) 0.0))))))
     (and zero-ok no-txt no-real unk-before-cap negz-first)))
+
+;; Execute a query and check its returned rows only on success.
+(defmacro query-rows-p (snap sql rows check)
+  `(expect (res/Ok result#) (sm/sql-exec-snap ,snap ,sql 1000)
+     (let ((,rows (sm/sqlresult-rows result#))) ,check)))
+
+;; A successful query must return the expected number of rows.
+(def- sql-count-p ((snap en/DbSnap) (sql str) (budget i64) (want i64)) -> bool
+  (expect (res/Ok r) (sm/sql-exec-snap snap sql budget) (fx= (len (sm/sqlresult-rows r)) want)))
+
+;; A rejected query must return the expected error code.
+(def- sql-error-p ((snap en/DbSnap) (sql str) (budget i64) (want i64)) -> bool
+  (expect (res/Err e) (sm/sql-exec-snap snap sql budget) (fx= (sm/sql-err-code e) want)))
+
+;; Check (SQL . expected row count) cases with the same snapshot and budget.
+(def- sql-counts-p ((snap en/DbSnap) (budget i64) (cases (list (pair str i64)))) -> bool
+  (or (null cases)
+      (let ((row (car cases)))
+        (and (sql-count-p snap (car row) budget (cdr row))
+             (sql-counts-p snap budget (cdr cases))))))
+
+;; Check (SQL . expected error code) cases with the same snapshot and budget.
+(def- sql-errors-p ((snap en/DbSnap) (budget i64) (cases (list (pair str i64)))) -> bool
+  (or (null cases)
+      (let ((row (car cases)))
+        (and (sql-error-p snap (car row) budget (cdr row))
+             (sql-errors-p snap budget (cdr cases))))))
+
+;; Check the integer columns starting at the supplied index.
+(def- row-ints-p ((row (vec dbt/DbVal)) (col i64) (values (list i64))) -> bool
+  (or (null values)
+      (and (fx= (as-int (vec-ref row col)) (car values))
+           (row-ints-p row (fx+ col 1) (cdr values)))))
 
 ;; Group 2: Multi-table hash INNER EQUI-JOIN + multi-column GROUP BY + ORDER BY + LIMIT via SQL adapter.
 (def- g2-sql-join-groupby () -> bool
-  (let* ((e0 (mk-seeded-engine))
-         (snap (en/engine-pub-snap e0))
-         ;; 1. Direct hash equi-join users.id = orders.uid -> 5 ordered joined rows.
-         (j-ok (and (join-order-and-cap-p snap) (join-keys-and-errors-p snap)))
-         ;; 2. SQL INNER JOIN + WHERE + multi-col GROUP BY (region, tier) + SUM/COUNT + ORDER BY SUM(amount) DESC + LIMIT 2.
-         (q1 "SELECT users.region, users.tier, COUNT(*), SUM(orders.amount) FROM users INNER JOIN orders ON users.id = orders.uid WHERE orders.amount >= 40 GROUP BY users.region, users.tier ORDER BY SUM(orders.amount) DESC LIMIT 2")
-         (q1-ok
-           (match (sm/sql-exec-snap snap q1 1000)
-             ((res/Err _) nil)
-             ((res/Ok sr)
-              (let ((rs (sm/sqlresult-rows sr)))
-                (if (not (fx= (len rs) 2))
-                  nil
-                  (let ((r0 (car rs))
-                        (r1 (car (cdr rs))))
-                    ;; Both ("us","pro") and ("eu","pro") have SUM=350, COUNT=2; ("us","free") has SUM=40 (dropped by LIMIT 2).
-                    (and (fx= (as-int (vec-ref r0 2)) 2)
-                         (fx= (as-int (vec-ref r0 3)) 350)
-                         (fx= (as-int (vec-ref r1 2)) 2)
-                         (fx= (as-int (vec-ref r1 3)) 350))))))))
-         ;; 3. SQL ungrouped aggregates: COUNT(*), SUM, MIN, MAX over orders.
-         (q2 "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders")
-         (q2-ok
-           (match (sm/sql-exec-snap snap q2 1000)
-             ((res/Err _) nil)
-             ((res/Ok sr)
-              (let ((rs (sm/sqlresult-rows sr)))
-                (if (not (fx= (len rs) 1))
-                  nil
-                  (let ((r0 (car rs)))
-                    (and (fx= (as-int (vec-ref r0 0)) 5)
-                         (fx= (as-int (vec-ref r0 1)) 740)
-                         (fx= (as-int (vec-ref r0 2)) 40)
-                         (fx= (as-int (vec-ref r0 3)) 300))))))))
-         ;; 4. SQL single-table WHERE + ORDER BY + LIMIT.
-         (q3 "SELECT id, region FROM users WHERE tier = 'pro' ORDER BY id ASC LIMIT 1;")
-         (q3-ok
-           (match (sm/sql-exec-snap snap q3 1000)
-             ((res/Err _) nil)
-             ((res/Ok sr)
-              (let ((rs (sm/sqlresult-rows sr)))
-                (and (fx= (len rs) 1)
-                     (fx= (as-int (vec-ref (car rs) 0)) 1)
-                     (equal (as-txt (vec-ref (car rs) 1)) "us"))))))
-         ;; 5. GROUP BY respects exact SELECT projection order (`COUNT(*), region`) & rejects ungrouped columns.
-         (q-rev "SELECT COUNT(*), users.region FROM users GROUP BY users.region ORDER BY COUNT(*) DESC")
-         (q-rev-ok
-           (match (sm/sql-exec-snap snap q-rev 1000)
-             ((res/Err _) nil)
-             ((res/Ok sr)
-              (let ((rs (sm/sqlresult-rows sr)))
-                (and (fx= (len rs) 2)
-                     (fx= (vec-len (car rs)) 2)
-                     (fx= (as-int (vec-ref (car rs) 0)) 2)
-                     (equal (as-txt (vec-ref (car rs) 1)) "us"))))))
-         (q-agg-only "SELECT COUNT(*) FROM users GROUP BY users.region ORDER BY COUNT(*) DESC")
-         (q-agg-only-ok
-           (match (sm/sql-exec-snap snap q-agg-only 1000)
-             ((res/Err _) nil)
-             ((res/Ok sr)
-              (let ((rs (sm/sqlresult-rows sr)))
-                (and (fx= (len rs) 2) (fx= (vec-len (car rs)) 1) (fx= (as-int (vec-ref (car rs) 0)) 2))))))
-         (bad-ungrouped (match (sm/sql-exec-snap snap "SELECT users.tier, COUNT(*) FROM users GROUP BY users.region" 1000)
-                          ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         ;; 6. SQL 3-valued NULL semantics in WHERE: `WHERE col = NULL` matches 0 rows; `IS NULL` matches NULL rows.
+  (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
          (ro-mig (reopen-for-migration (mk-test-tables)))
-         (m1 (match (sm/migrate-apply-plan ro-mig
-                      (list (sm/make-migrationstep 2 "add_note"
-                              (list (sm/MigAddNullableCol 1 (dbt/make-coldef "note" 'str t "") 4 (val/col-limit-bytes 64)))))
-                      16777216)
-               ((res/Ok r) (en/engine-pub-snap (sm/migplanresult-eng r)))
-               ((res/Err _) (error "mig-null"))))
-         (null-eq-0 (match (sm/sql-exec-snap m1 "SELECT id FROM users WHERE note = NULL" 1000)
-                      ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 0)) (_ nil)))
-         (null-is-1 (match (sm/sql-exec-snap m1 "SELECT id FROM users WHERE note IS NULL" 1000)
-                      ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 1)) (_ nil)))
-         (null-isnot-0 (match (sm/sql-exec-snap m1 "SELECT id FROM users WHERE note IS NOT NULL" 1000)
-                         ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 0)) (_ nil)))
-         ;; 7. Hostile / malformed SQL fails closed cleanly.
-         (bad1 (match (sm/sql-exec-snap snap "DROP TABLE users" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
-         (bad2 (match (sm/sql-exec-snap snap "SELECT x FROM nope" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 2)) (_ nil)))
-         (bad3 (match (sm/sql-exec-snap snap "SELECT nope FROM users" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 3)) (_ nil)))
-         (bad4 (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE tier = 'unterminated" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
-         ;; 8. Regression checks: mixed SELECT *, col fails closed; injective GROUP BY key; i61 literal & SUM overflow;
-         ;;    invalid WHERE op; trailing tokens after semicolon; non-positive max-rows budget.
-         (star-mix-err
-           (match (sm/sql-exec-snap snap "SELECT *, id FROM users ORDER BY id ASC LIMIT 1" 1000)
-             ((res/Err e) (fx= (sm/sql-err-code e) 5))
-             (_ nil)))
+         (note (sm/MigAddNullableCol 1 (dbt/make-coldef "note" 'str t "") 4 (val/col-limit-bytes 64)))
+         (plan (list (sm/make-migrationstep 2 "add_note" (list note))))
+         (migrated (need-ok (sm/migrate-apply-plan ro-mig plan 16777216) "mig-null"))
+         (note-snap (en/engine-pub-snap (sm/migplanresult-eng migrated)))
          (sep (bytes-byte 31))
-         (gb-no-coll
-           (let* ((rc1 (vec (dbt/DbText (cat "x" sep "T:y")) (dbt/DbText "z")))
-                  (rc2 (vec (dbt/DbText "x") (dbt/DbText (cat "y" sep "T:z"))))
-                  (grs (sm/group-rows-multi (list rc1 rc2) (list 0 1) (list (sm/SqlAggCount -1)))))
-             (fx= (len grs) 2)))
-         (sum-ovf-ok
-           (let* ((bigs (list (vec (dbt/DbInt 1000000000000000000)) (vec (dbt/DbInt 1000000000000000000))))
-                  (grs (sm/group-rows-multi bigs nil (list (sm/SqlAggSum 0)))))
-             (match (vec-ref (sm/sqlgrouprow-aggs (car grs)) 0)
-               ((dbt/DbReal f) (f64= f 2.0e18))
-               (_ nil))))
-         (bad-ovf-lit (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id > 9999999999999999999" 1000)
-                        ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (bad-ovf-lim (match (sm/sql-exec-snap snap "SELECT id FROM users LIMIT 99999999999999999999" 1000)
-                        ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (i61-min-ok (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id > -1152921504606846976" 1000)
-                       ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 3)) (_ nil)))
-         (bad-op (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id == 1" 1000)
-                   ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
-         (bad-semi (match (sm/sql-exec-snap snap "SELECT id FROM users; DROP TABLE users" 1000)
-                     ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
-         (bad-budget (match (sm/sql-exec-snap snap "SELECT id FROM users" 0)
-                       ((res/Err e) (fx= (sm/sql-err-code e) 4)) (_ nil))))
-    (and j-ok q1-ok q2-ok q3-ok q-rev-ok q-agg-only-ok bad-ungrouped null-eq-0 null-is-1 null-isnot-0
-         bad1 bad2 bad3 bad4 star-mix-err gb-no-coll sum-ovf-ok bad-ovf-lit bad-ovf-lim i61-min-ok
-         bad-op bad-semi bad-budget)))
+         (rc1 (vec (dbt/DbText (cat "x" sep "T:y")) (dbt/DbText "z")))
+         (rc2 (vec (dbt/DbText "x") (dbt/DbText (cat "y" sep "T:z"))))
+         (bigs (list (vec (dbt/DbInt 1000000000000000000)) (vec (dbt/DbInt 1000000000000000000)))))
+    (and (join-order-and-cap-p snap) (join-keys-and-errors-p snap)
+         ;; The two matching pro groups each have COUNT=2 and SUM=350. LIMIT drops the free group.
+         (query-rows-p snap
+           (cat "SELECT users.region, users.tier, COUNT(*), SUM(orders.amount) FROM users"
+                " INNER JOIN orders ON users.id = orders.uid WHERE orders.amount >= 40"
+                " GROUP BY users.region, users.tier ORDER BY SUM(orders.amount) DESC LIMIT 2") rows
+           (and (fx= (len rows) 2)
+                (row-ints-p (car rows) 2 (list 2 350))
+                (row-ints-p (cadr rows) 2 (list 2 350))))
+         (query-rows-p snap "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders" rows
+           (and (fx= (len rows) 1) (row-ints-p (car rows) 0 (list 5 740 40 300))))
+         (query-rows-p snap "SELECT id, region FROM users WHERE tier = 'pro' ORDER BY id ASC LIMIT 1;" rows
+           (and (fx= (len rows) 1) (fx= (as-int (vec-ref (car rows) 0)) 1)
+                (equal (as-txt (vec-ref (car rows) 1)) "us")))
+         ;; GROUP BY retains the SELECT projection order and rejects ungrouped columns.
+         (query-rows-p snap "SELECT COUNT(*), users.region FROM users GROUP BY users.region ORDER BY COUNT(*) DESC" rows
+           (and (fx= (len rows) 2) (fx= (vec-len (car rows)) 2)
+                (fx= (as-int (vec-ref (car rows) 0)) 2) (equal (as-txt (vec-ref (car rows) 1)) "us")))
+         (query-rows-p snap "SELECT COUNT(*) FROM users GROUP BY users.region ORDER BY COUNT(*) DESC" rows
+           (and (fx= (len rows) 2) (fx= (vec-len (car rows)) 1) (fx= (as-int (vec-ref (car rows) 0)) 2)))
+         (sql-error-p snap "SELECT users.tier, COUNT(*) FROM users GROUP BY users.region" 1000 5)
+         (sql-counts-p note-snap 1000
+           (list (cons "SELECT id FROM users WHERE note = NULL" 0)
+                 (cons "SELECT id FROM users WHERE note IS NULL" 1)
+                 (cons "SELECT id FROM users WHERE note IS NOT NULL" 0)))
+         (sql-errors-p snap 1000
+           (list (cons "DROP TABLE users" 1) (cons "SELECT x FROM nope" 2) (cons "SELECT nope FROM users" 3)
+                 (cons "SELECT id FROM users WHERE tier = 'unterminated" 1)
+                 (cons "SELECT *, id FROM users ORDER BY id ASC LIMIT 1" 5)))
+         ;; Group keys must stay distinct even when key values contain the separator.
+         (fx= (len (sm/group-rows-multi (list rc1 rc2) (list 0 1) (list (sm/SqlAggCount -1)))) 2)
+         (expect (dbt/DbReal sum)
+           (vec-ref (sm/sqlgrouprow-aggs (car (sm/group-rows-multi bigs nil (list (sm/SqlAggSum 0))))) 0)
+           (f64= sum 2.0e18))
+         (sql-errors-p snap 1000
+           (list (cons "SELECT id FROM users WHERE id > 9999999999999999999" 5)
+                 (cons "SELECT id FROM users LIMIT 99999999999999999999" 5)))
+         (sql-count-p snap "SELECT id FROM users WHERE id > -1152921504606846976" 1000 3)
+         (sql-errors-p snap 1000
+           (list (cons "SELECT id FROM users WHERE id == 1" 1)
+                 (cons "SELECT id FROM users; DROP TABLE users" 1)))
+         (sql-error-p snap "SELECT id FROM users" 0 4))))
 
 ;; Group 3: Audit regressions (length-prefixed GROUP BY keys, i61 overflow, WHERE op, trailing ';', mixed '*').
 (def- g3-sql-hardening () -> bool
@@ -611,45 +550,29 @@
          (e1 (commit-ops e0
                (list (cd/OpPut 1 (dbt/make-dbrow 20 (vec (dbt/DbInt 20) (dbt/DbText (cat "a" (cat sep "T:b"))) (dbt/DbText "c"))))
                      (cd/OpPut 1 (dbt/make-dbrow 21 (vec (dbt/DbInt 21) (dbt/DbText "a") (dbt/DbText (cat "b" (cat sep "T:c")))))))))
-         (snap (en/engine-pub-snap e1))
+         (snap (en/engine-pub-snap e1)))
+    (and
          ;; 1. Multi-column GROUP BY with embedded 0x1F + "T:" must NOT collide across columns (5 distinct groups).
-         (gb-no-col (match (sm/sql-exec-snap snap "SELECT region, tier, COUNT(*) FROM users GROUP BY region, tier" 1000)
-                      ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 5))
-                      ((res/Err _) nil)))
-         ;; 2. 61-bit signed fixnum boundaries accepted; overflow literals fail closed with SqlBadExpr (5).
-         (i61-max-ok (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id <= 1152921504606846975" 1000)
-                       ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 5))
-                       ((res/Err _) nil)))
-         (i61-min-ok (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id >= -1152921504606846976" 1000)
-                       ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 5))
-                       ((res/Err _) nil)))
-         (ovf-pos (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id = 1152921504606846976" 1000)
-                    ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (ovf-neg (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id = -1152921504606846977" 1000)
-                    ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (ovf-wrap (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id = 2305843009213693953" 1000)
-                     ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (ovf-lim (match (sm/sql-exec-snap snap "SELECT id FROM users LIMIT 2305843009213693952" 1000)
-                    ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         ;; 3. Unsupported WHERE operators fail closed with SqlParseErr (1) instead of silently matching 0 rows.
-         (bad-op1 (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id == 1" 1000)
-                    ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
-         (bad-op2 (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id BOGUS 1" 1000)
-                    ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
-         (bad-op3 (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id !> 1" 1000)
-                    ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
-         ;; 4. Trailing tokens after ';' fail closed with SqlParseErr (1).
-         (bad-semi1 (match (sm/sql-exec-snap snap "SELECT id FROM users; DROP TABLE users" 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
-         (bad-semi2 (match (sm/sql-exec-snap snap "SELECT id FROM users;;" 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
-         ;; 5. Mixed wildcard '*' projections fail closed with SqlBadExpr (5) instead of OOB vec-ref -1.
-         (bad-star1 (match (sm/sql-exec-snap snap "SELECT *, id FROM users" 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (bad-star2 (match (sm/sql-exec-snap snap "SELECT id, * FROM users" 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil))))
-    (and gb-no-col i61-max-ok i61-min-ok ovf-pos ovf-neg ovf-wrap ovf-lim
-         bad-op1 bad-op2 bad-op3 bad-semi1 bad-semi2 bad-star1 bad-star2)))
+         (sql-counts-p snap 1000
+              (list (cons "SELECT region, tier, COUNT(*) FROM users GROUP BY region, tier" 5)
+                    ;; 2. 61-bit signed fixnum boundaries accepted; overflow literals fail closed with SqlBadExpr (5).
+                    (cons "SELECT id FROM users WHERE id <= 1152921504606846975" 5)
+                    (cons "SELECT id FROM users WHERE id >= -1152921504606846976" 5)))
+         (sql-errors-p snap 1000
+              (list (cons "SELECT id FROM users WHERE id = 1152921504606846976" 5)
+                    (cons "SELECT id FROM users WHERE id = -1152921504606846977" 5)
+                    (cons "SELECT id FROM users WHERE id = 2305843009213693953" 5)
+                    (cons "SELECT id FROM users LIMIT 2305843009213693952" 5)
+                    ;; 3. Unsupported WHERE operators fail closed with SqlParseErr (1) instead of silently matching 0 rows.
+                    (cons "SELECT id FROM users WHERE id == 1" 1)
+                    (cons "SELECT id FROM users WHERE id BOGUS 1" 1)
+                    (cons "SELECT id FROM users WHERE id !> 1" 1)
+                    ;; 4. Trailing tokens after ';' fail closed with SqlParseErr (1).
+                    (cons "SELECT id FROM users; DROP TABLE users" 1)
+                    (cons "SELECT id FROM users;;" 1)
+                    ;; 5. Mixed wildcard '*' projections fail closed with SqlBadExpr (5) instead of OOB vec-ref -1.
+                    (cons "SELECT *, id FROM users" 5)
+                    (cons "SELECT id, * FROM users" 5))))))
 
 ;; Group 4: Regressions for reversed JOIN ON, SQL '' quote escapes, decimal real literals, and real NULL 3VL.
 (def- g4-sql-join-lit-regress () -> bool
@@ -677,57 +600,36 @@
                      (cd/OpPut 2 (dbt/make-dbrow 11 (vec (dbt/DbInt 11) (dbt/DbNull)))))))
          (snap (en/engine-pub-snap e2))
          ;; 1. NULL never joins with NULL; finite score=1.5 joins -> 1 row.
-         (join-ok (match (sm/sql-exec-snap snap "SELECT id, tid FROM items JOIN tags ON items.score = tags.score" 1000)
-                    ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 1))
-                    ((res/Err _) nil)))
-         ;; 2. Reversed JOIN ON table order (tags.score = items.score) resolves cleanly.
-         (join-rev-on (match (sm/sql-exec-snap snap "SELECT id, tid FROM items JOIN tags ON tags.score = items.score" 1000)
-                        ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 1))
-                        ((res/Err _) nil)))
-         ;; 3. Decimal real comparisons in WHERE respect 3-valued NULL semantics.
-         (real-lt (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score < 10.0" 1000)
-                    ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 2))
-                    ((res/Err _) nil)))
-         (real-gt (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score > -10.0" 1000)
-                    ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 2))
-                    ((res/Err _) nil)))
-         (real-ne (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score != 1.5" 1000)
-                    ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 1))
-                    ((res/Err _) nil)))
-         (real-is-null (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score IS NULL" 1000)
-                         ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 1))
-                         ((res/Err _) nil)))
+         (join-ok-cases (sql-counts-p snap 1000
+           (list (cons "SELECT id, tid FROM items JOIN tags ON items.score = tags.score" 1)
+                 ;; 2. Reversed JOIN ON table order (tags.score = items.score) resolves cleanly.
+                 (cons "SELECT id, tid FROM items JOIN tags ON tags.score = items.score" 1)
+                 ;; 3. Decimal real comparisons in WHERE respect 3-valued NULL semantics.
+                 (cons "SELECT id FROM items WHERE score < 10.0" 2)
+                 (cons "SELECT id FROM items WHERE score > -10.0" 2)
+                 (cons "SELECT id FROM items WHERE score != 1.5" 1)
+                 (cons "SELECT id FROM items WHERE score IS NULL" 1))))
          ;; 4. SQL '' escaped single quotes inside '...' string literals.
-         (esc-quote (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE name = 'O''Reilly'" 1000)
-                      ((res/Ok sr) (and (fx= (len (sm/sqlresult-rows sr)) 1)
-                                        (equal (vec-ref (car (sm/sqlresult-rows sr)) 0) (dbt/DbInt 1))))
-                      ((res/Err _) nil)))
+         (esc-quote (expect (res/Ok sr) (sm/sql-exec-snap snap "SELECT id FROM items WHERE name = 'O''Reilly'" 1000)
+                      (and (fx= (len (sm/sqlresult-rows sr)) 1)
+                           (equal (vec-ref (car (sm/sqlresult-rows sr)) 0) (dbt/DbInt 1)))))
          ;; 5. Negative/positive decimal float literals in WHERE; malformed floats fail closed with SqlBadExpr (5).
-         (neg-real (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = -0.25" 1000)
-                     ((res/Ok sr) (and (fx= (len (sm/sqlresult-rows sr)) 1)
-                                       (equal (vec-ref (car (sm/sqlresult-rows sr)) 0) (dbt/DbInt 2))))
-                     ((res/Err _) nil)))
-         (bad-real1 (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = 1.2.3" 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (bad-real2 (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = .5" 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (bad-real3 (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = 1." 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         ;; 6. LIMIT -0 fails closed with SqlBadExpr (5).
-         (bad-neg0-lim (match (sm/sql-exec-snap snap "SELECT id FROM items LIMIT -0" 1000)
-                         ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         ;; 7. Invalid UTF-8 string literal in WHERE fails closed with SqlBadExpr (5).
-         (bad-utf8-lit (match (sm/sql-exec-snap snap (cat "SELECT id FROM items WHERE name = '" (bytes-byte 255) "'") 1000)
-                         ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         ;; 8. Ambiguous unqualified column in JOIN (both items & tags have score) fails closed with SqlBadExpr (5).
-         (ambig-sel (match (sm/sql-exec-snap snap "SELECT score FROM items JOIN tags ON items.score = tags.score" 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (ambig-whr (match (sm/sql-exec-snap snap "SELECT id FROM items JOIN tags ON items.score = tags.score WHERE score = 1.5" 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (ambig-gb (match (sm/sql-exec-snap snap "SELECT COUNT(*) FROM items JOIN tags ON items.score = tags.score GROUP BY score" 1000)
-                     ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
-         (ambig-ord (match (sm/sql-exec-snap snap "SELECT items.score, tags.score FROM items JOIN tags ON items.score = tags.score ORDER BY score" 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (neg-real (expect (res/Ok sr) (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = -0.25" 1000)
+                     (and (fx= (len (sm/sqlresult-rows sr)) 1)
+                          (equal (vec-ref (car (sm/sqlresult-rows sr)) 0) (dbt/DbInt 2)))))
+         (bad-expr-cases (sql-errors-p snap 1000
+           (list (cons "SELECT id FROM items WHERE score = 1.2.3" 5)
+                 (cons "SELECT id FROM items WHERE score = .5" 5)
+                 (cons "SELECT id FROM items WHERE score = 1." 5)
+                 ;; 6. LIMIT -0 fails closed with SqlBadExpr (5).
+                 (cons "SELECT id FROM items LIMIT -0" 5)
+                 ;; 7. Invalid UTF-8 string literal in WHERE fails closed with SqlBadExpr (5).
+                 (cons (cat "SELECT id FROM items WHERE name = '" (bytes-byte 255) "'") 5)
+                 ;; 8. Ambiguous unqualified column in JOIN (both items & tags have score) fails closed with SqlBadExpr (5).
+                 (cons "SELECT score FROM items JOIN tags ON items.score = tags.score" 5)
+                 (cons "SELECT id FROM items JOIN tags ON items.score = tags.score WHERE score = 1.5" 5)
+                 (cons "SELECT COUNT(*) FROM items JOIN tags ON items.score = tags.score GROUP BY score" 5)
+                 (cons "SELECT items.score, tags.score FROM items JOIN tags ON items.score = tags.score ORDER BY score" 5))))
          ;; 9. Direct group-rows-multi ignores NaN in SUM/MIN/MAX and canonicalizes -0.0 to +0.0.
          (nan-v (f64/ 0.0 0.0))
          (neg0-v (f64- 0.0 0.0))
@@ -742,12 +644,9 @@
          (neg0-rows (list (vec (dbt/DbInt 1) (dbt/DbReal neg0-v))
                           (vec (dbt/DbInt 1) (dbt/DbReal neg0-v))))
          (neg0-grs (sm/group-rows-multi neg0-rows (list 0) (list (sm/SqlAggSum 1))))
-         (neg0-ok (match (vec-ref (sm/sqlgrouprow-aggs (car neg0-grs)) 0)
-                    ((dbt/DbReal r) (and (f64= r 0.0) (= (f64->bits r) 0)))
-                    (_ nil))))
-    (and join-ok join-rev-on real-lt real-gt real-ne real-is-null esc-quote neg-real
-         bad-real1 bad-real2 bad-real3 bad-neg0-lim bad-utf8-lit
-         ambig-sel ambig-whr ambig-gb ambig-ord nan-ok neg0-ok)))
+         (neg0-ok (expect (dbt/DbReal r) (vec-ref (sm/sqlgrouprow-aggs (car neg0-grs)) 0)
+                    (and (f64= r 0.0) (= (f64->bits r) 0)))))
+    (and join-ok-cases esc-quote neg-real bad-expr-cases nan-ok neg0-ok)))
 
 ;; Repeat token `tok` separated by `sep` `n` times into sb (tail-rec).
 (def- repeat-sql-tok ((tok str) (sep str) (n i64) (first bool) (sb !strbuf)) -> str
@@ -769,14 +668,14 @@
   (let* ((e0 (mk-seeded-engine))
          (snap (en/engine-pub-snap e0))
          (q-proj (cat "SELECT " (cat (repeat-sql-tok "id" "," 260 t (strbuf-new 1024)) " FROM users")))
-         (rej-proj (match (sm/sql-exec-snap snap q-proj 1000) ((res/Err e) (fx= (sm/sql-err-code e) 4)) (_ nil)))
+         (rej-proj (sql-error-p snap q-proj 1000 4))
          (q-gb (cat "SELECT id, COUNT(*) FROM users GROUP BY " (repeat-sql-tok "id" "," 260 t (strbuf-new 1024))))
-         (rej-gb (match (sm/sql-exec-snap snap q-gb 1000) ((res/Err e) (fx= (sm/sql-err-code e) 4)) (_ nil)))
+         (rej-gb (sql-error-p snap q-gb 1000 4))
          (q-whr (cat "SELECT id FROM users WHERE " (repeat-sql-tok "id = 1" " AND " 260 t (strbuf-new 4096))))
-         (rej-whr (match (sm/sql-exec-snap snap q-whr 1000) ((res/Err e) (fx= (sm/sql-err-code e) 4)) (_ nil)))
+         (rej-whr (sql-error-p snap q-whr 1000 4))
          (q-big (cat "SELECT id FROM users WHERE region = '"
                      (cat (repeat-sql-tok "aaaaaaaaaa" "" 6600 t (strbuf-new 66500)) "'")))
-         (rej-big (match (sm/sql-exec-snap snap q-big 1000) ((res/Err e) (fx= (sm/sql-err-code e) 4)) (_ nil)))
+         (rej-big (sql-error-p snap q-big 1000 4))
          (t-real (val/make-mobiletable
                    (dbt/make-tableschema 10 "reals" 1 "id"
                      (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "x" 'f64 nil ""))
@@ -788,8 +687,7 @@
          (re1 (commit-ops re0 (list (cd/OpPut 10 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbReal 1.0e308))))
                                     (cd/OpPut 10 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbReal 1.0e308)))))))
          (rsnap (en/engine-pub-snap re1))
-         (rej-inf (match (sm/sql-exec-snap rsnap "SELECT SUM(x) FROM reals" 1000)
-                    ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (rej-inf (sql-error-p rsnap "SELECT SUM(x) FROM reals" 1000 5))
          (grs (sm/group-rows-multi (mk-agg-rows 200 nil) (list 0) (mk-count-aggs 100 nil)))
          (agg-ok (and (fx= (len grs) 1)
                       (equal (vec-ref (sm/sqlgrouprow-aggs (car grs)) 0) (dbt/DbInt 200))
@@ -807,11 +705,9 @@
 
 ;; Verify repeated SELECT items retain their labels and values after sorting.
 (def- check-order ((snap en/DbSnap) (sql str) (label str) (expected (list (vec dbt/DbVal)))) -> bool
-  (match (sm/sql-exec-snap snap sql 1000)
-    ((res/Err _) nil)
-    ((res/Ok sr)
-     (and (equal (sm/sqlresult-cols sr) (vec label label))
-          (equal (sm/sqlresult-rows sr) expected)))))
+  (expect (res/Ok sr) (sm/sql-exec-snap snap sql 1000)
+    (and (equal (sm/sqlresult-cols sr) (vec label label))
+         (equal (sm/sqlresult-rows sr) expected))))
 
 ;; Status of sql: 0 when it runs, else its SqlErr code.
 (def- sql-code ((snap en/DbSnap) (sql str)) -> i64
