@@ -16,8 +16,8 @@
 #     alongside an independent cold Stage-0 bootstrap (`cold-bootstrap-lean`). It pins one immutable ancestor
 #     base SHA per run in `bootstrap-lean-tools`, never cancels an in-progress `main`, tag, schedule, or
 #     dispatch run, and fails `lean-summary` closed unless `bootstrap-lean-tools`, `cold-bootstrap-lean`, all
-#     30/30 `lean-verify` shards, and independent warm == cold SHA-256 identity across every executable in
-#     `build/` all succeed.
+#     30/30 `lean-verify` shards, one shard plan that all 30 computed alike, and independent warm == cold SHA-256
+#     identity across every executable in `build/` all succeed.
 #   - Release gate (enforced fail-closed by `.github/workflows/release.yml`): BOTH `Multi-Target CI` and
 #     `Lean Verification` (30/30 shards + warm == cold provenance) MUST be green on the exact release SHA
 #     before any release cut.
@@ -36,6 +36,9 @@ on:
       - 'tools/xa_lean.aln'
       - '.github/workflows/lean-verify.yml'
       - 'tools/ci/lean-verify.yml'
+      - 'tools/ci/plan_lean_shards.aln'
+      - 'tools/ci/lean_shard_costs.txt'
+      - 'lib/audit_mods/shard_plan.aln'
   schedule:
     - cron: '17 */4 * * *'
   workflow_dispatch:
@@ -233,6 +236,18 @@ jobs:
           restore-keys: |
             lean-4.36.0-x64-
 
+      # The entry above has one key for all shards, so only the first shard to finish saves it. That suits the toolchain,
+      # but each shard compiles other scripts. This entry keeps those per shard, without 30 copies of the toolchain.
+      - name: Cache compiled scripts of this shard
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: |
+            ~/.cache/alien-xao
+            .build_cache
+          key: lean-4.36.0-sh${{ matrix.shard }}-x64-${{ hashFiles('Makefile', 'src/**/*.aln', 'lib/**/*.aln', 'tools/**/*.aln', 'bench/verify/**/*.aln') }}
+          restore-keys: |
+            lean-4.36.0-sh${{ matrix.shard }}-x64-
+
       - name: Install host tools and pinned Lean 4.36.0
         env:
           ALIEN_LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
@@ -322,6 +337,8 @@ jobs:
           set -euo pipefail
           SHARD="${{ matrix.shard }}"
           NUM_SHARDS=30
+          # Only the plan below may set a mutant slice.
+          unset ALIEN_MUTANT_SHARD
           # Query GNU Make's own resolved database under the exact CI variables so multiple rules,
           # continuations, comments, spacing, order-only prerequisites, and expansions stay exact.
           MAKE_ERR="$(mktemp)"
@@ -366,7 +383,27 @@ jobs:
             in_verify && /^$/ { in_verify = 0 }
           ' <<< "$PARENT_FILES")"
           RAW_PREREQS="$RAW_NORM $RAW_OO"
+          # Make prints `a\ b` as `a b`, which reads like two targets. The record of that file still has the whole name, so refuse
+          # it here, and any name that make or the plan could take for something else: no name is ever split or guessed.
+          SPACED="$(PREREQS=" $RAW_PREREQS " awk '
+            (prev == "" || prev == "# Not a target:") && /^[^#\t]/ {
+              name = $0; sub(/:.*/, "", name)
+              if (name ~ /[ \t]/ && index(ENVIRON["PREREQS"], " " name " ")) print name
+            }
+            { prev = $0 }
+          ' <<< "$PARENT_FILES")"
+          if [ -n "$SPACED" ]; then
+            echo "FAIL: verify prerequisite with a space in its name:" >&2
+            printf '%s\n' "$SPACED" >&2
+            exit 1
+          fi
           read -r -a ALL_TARGETS <<< "$RAW_PREREQS"
+          for tgt in "${ALL_TARGETS[@]}"; do
+            if [[ ! "$tgt" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ ]]; then
+              printf 'FAIL: unsupported verify prerequisite name: %q\n' "$tgt" >&2
+              exit 1
+            fi
+          done
           total="${#ALL_TARGETS[@]}"
           if [ "$total" -lt 50 ]; then
             echo "FAIL: parsed unexpectedly few verify prerequisites from GNU Make DB ($total < 50)" >&2
@@ -374,17 +411,42 @@ jobs:
           fi
           targets_sha="$(printf '%s\n' "${ALL_TARGETS[@]}" | sha256sum | awk '{print $1}')"
           echo "Discovered $total verify prerequisite(s) from GNU Make DB (sha256=$targets_sha, shard $SHARD/$NUM_SHARDS)"
-          SHARD_TARGETS=()
-          for i in "${!ALL_TARGETS[@]}"; do
-            if [ $(( i % NUM_SHARDS )) -eq "$SHARD" ]; then
-              SHARD_TARGETS+=("${ALL_TARGETS[$i]}")
-            fi
-          done
-          if [ "${#SHARD_TARGETS[@]}" -lt 1 ]; then
+          # Pack by measured duration, longest first: one `SHARD TARGET K N SUITE` line per item: slice K of N of
+          # TARGET, whose receipt has to name SUITE. The planner refuses a recipe that runs another suite, or a slice of a whole target.
+          PLAN="$(build/alien-run --lib-dir lib tools/ci/plan_lean_shards.aln --shards "$NUM_SHARDS" "${ALL_TARGETS[@]}")"
+          # The planner and its cost table are not trusted here. Fail closed unless every shard has work, no target name could be
+          # an option or a variable of make, each target has one slice count N and N distinct slices below N, so each of 0..N-1
+          # once, with one suite if it is split and `-` if not, and the planned targets are the discovered ones.
+          if ! awk -v shards="$NUM_SHARDS" '
+            function whole(x) { return x ~ /^(0|[1-9][0-9]?)$/ }
+            $2 !~ /^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/ { bad = 1; exit 1 }
+            NF != 5 || !whole($1) || !whole($3) || !whole($4) || $1 + 0 >= shards + 0 || $3 + 0 >= $4 + 0 { bad = 1; exit 1 }
+            ($2 in slices) && (slices[$2] != $4 || suite[$2] != $5) { bad = 1; exit 1 }
+            $4 == 1 ? $5 != "-" : $5 !~ /^[a-z0-9][a-z0-9-]*$/ { bad = 1; exit 1 }
+            seen[$2, $3]++ { bad = 1; exit 1 }
+            { slices[$2] = $4; suite[$2] = $5; items[$2]++; busy[$1] = 1 }
+            END {
+              if (bad) exit 1
+              for (t in slices) if (items[t] != slices[t]) exit 1
+              for (i = 0; i < shards; i++) if (!(i in busy)) exit 1
+            }
+          ' <<< "$PLAN" ||
+             ! diff <(printf '%s\n' "${ALL_TARGETS[@]}" | LC_ALL=C sort) <(awk '{ print $2 }' <<< "$PLAN" | LC_ALL=C sort -u); then
+            echo "FAIL: shard plan does not run every verify prerequisite and slice exactly once:" >&2
+            printf '%s\n' "$PLAN" >&2
+            exit 1
+          fi
+          # `lean-summary` compares this digest between all shards: their parts add up only when the plan is the same everywhere.
+          plan_sha="$(printf '%s\n' "$PLAN" | sha256sum | awk '{print $1}')"
+          printf '%s\n' "$plan_sha" > "$RUNNER_TEMP/lean-plan-$SHARD.txt"
+          echo "Plan covers all $total target(s) in $(wc -l <<< "$PLAN") item(s) (sha256=$plan_sha)"
+          mapfile -t SHARD_ITEMS < <(awk -v s="$SHARD" '$1 == s { print $2, $3, $4, $5 }' <<< "$PLAN")
+          if [ "${#SHARD_ITEMS[@]}" -lt 1 ]; then
             echo "FAIL: shard $SHARD/$NUM_SHARDS received 0 targets" >&2
             exit 1
           fi
-          echo "Shard $SHARD/$NUM_SHARDS assigned ${#SHARD_TARGETS[@]} target(s): ${SHARD_TARGETS[*]}"
+          echo "Shard $SHARD/$NUM_SHARDS assigned ${#SHARD_ITEMS[@]} item(s):"
+          printf '  %s\n' "${SHARD_ITEMS[@]}"
           # Cap per-suite *_MUTANT_JOBS ?= N (N > 4) to 4 on 4-vCPU runners so concurrent Lean compilers do not thrash/timeout.
           MUTANT_JOB_VARS="$(awk -F'[ \t]*\\?=[ \t]*' '/^[A-Z0-9_]+_MUTANT_JOBS[ \t]*\?=[ \t]*[0-9]+/ && ($2 + 0) > 4 { print $1 }' Makefile)"
           CAPPED_MUTANT_JOBS=0
@@ -410,14 +472,46 @@ jobs:
             fi
             echo "::endgroup::"
           fi
-          for tgt in "${SHARD_TARGETS[@]}"; do
+          # A split target is done only when its runner printed one receipt, for this slice of the planned suite, with as many
+          # killed mutants as the slice has: `[MUTANT-SLICE] SUITE K/N killed COUNT of TOTAL`. A recipe that ends before its
+          # mutants has none, and one that runs another suite has the wrong one. A whole target must not have any receipt: it
+          # would mean that only a slice ran.
+          receipt_ok() {
+            awk -v k="$1" -v n="$2" -v suite="$3" '
+              index($0, "[MUTANT-SLICE]") {
+                seen++
+                if (NF == 7 && $1 == "[MUTANT-SLICE]" && $2 == suite && $3 == k "/" n && $4 == "killed" && $5 ~ /^[1-9][0-9]*$/ &&
+                    $6 == "of" && $7 ~ /^[1-9][0-9]*$/ && $5 + 0 == int(($7 - k + n - 1) / n)) good++
+              }
+              END { exit !(n == 1 ? seen == 0 : seen == 1 && good == 1) }
+            ' "$4"
+          }
+          ITEM_LOG="$RUNNER_TEMP/lean-item-$SHARD.log"
+          for item in "${SHARD_ITEMS[@]}"; do
+            read -r tgt slice slices suite <<< "$item"
+            label="$tgt"
+            slice_env=(-u ALIEN_MUTANT_SHARD)
+            if [ "$slices" -gt 1 ]; then
+              label="$tgt slice $slice/$slices"
+              slice_env=("ALIEN_MUTANT_SHARD=$slice/$slices")
+            fi
             t0=$SECONDS
-            echo "::group::[shard $SHARD/$NUM_SHARDS] make $tgt"
-            if UPDATE_BENCH_DOCS=0 make "$tgt" VERIFY_JOBS=4; then
-              echo "[DONE] $tgt ($(( SECONDS - t0 ))s)"
+            echo "::group::[shard $SHARD/$NUM_SHARDS] make $label"
+            # `pipefail` is on, so the status is that of make.
+            if ! env "${slice_env[@]}" UPDATE_BENCH_DOCS=0 make -- "$tgt" VERIFY_JOBS=4 2>&1 | tee "$ITEM_LOG"; then
+              echo "[FAIL] $label ($(( SECONDS - t0 ))s)" >&2
+              FAILED+=("$label")
+            elif receipt_ok "$slice" "$slices" "$suite" "$ITEM_LOG"; then
+              echo "[DONE] $label ($(( SECONDS - t0 ))s)"
             else
-              echo "[FAIL] $tgt ($(( SECONDS - t0 ))s)" >&2
-              FAILED+=("$tgt")
+              if [ "$slices" -eq 1 ]; then
+                echo "FAIL: make $label ran only a mutant slice, but the plan has all of it here:" >&2
+              else
+                echo "FAIL: make $label succeeded without exactly one receipt of this slice of suite $suite:" >&2
+              fi
+              grep -F '[MUTANT-SLICE]' "$ITEM_LOG" >&2 || echo "  no receipt" >&2
+              echo "[FAIL] $label ($(( SECONDS - t0 ))s)" >&2
+              FAILED+=("$label")
             fi
             echo "::endgroup::"
           done
@@ -452,6 +546,14 @@ jobs:
             exit 1
           fi
 
+      - name: Upload the plan digest of this shard
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lean-plan-${{ matrix.shard }}
+          path: ${{ runner.temp }}/lean-plan-${{ matrix.shard }}.txt
+          if-no-files-found: error
+          retention-days: 3
+
   lean-summary:
     name: Lean 4.36.0 Verification Summary (30/30 shards)
     runs-on: ubuntu-24.04
@@ -473,6 +575,14 @@ jobs:
           name: cold-lean-x64-sha256
           path: cold-sha/
 
+      - name: Download the plan digests of all 30 shards
+        if: needs.lean-verify.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lean-plan-*
+          merge-multiple: true
+          path: lean-plans/
+
       - name: Verify bootstrap, all 30 Lean 4.36.0 shards & warm == cold SHA-256 provenance
         shell: bash
         run: |
@@ -488,6 +598,21 @@ jobs:
               exit 1
             fi
           done
+
+          # Every shard computed the whole plan and ran its own part. The parts add up to every target and mutant slice only when
+          # all 30 shards report the same plan.
+          for s in {0..29}; do
+            if ! grep -Exq '[0-9a-f]{64}' "lean-plans/lean-plan-$s.txt"; then
+              echo "FAIL: no plan digest from shard $s" >&2
+              exit 1
+            fi
+          done
+          if [ "$(cat lean-plans/* | wc -l)" -ne 30 ] || [ "$(sort -u lean-plans/* | wc -l)" -ne 1 ]; then
+            echo "FAIL: the 30 shards did not all run the same plan:" >&2
+            grep -H . lean-plans/* >&2
+            exit 1
+          fi
+          echo "[PASS] All 30 shards ran the same plan (sha256=$(cat lean-plans/lean-plan-0.txt))"
 
           # Independently extract EVERY executable in build/ from linux-x64-build.tar.zst, assert
           # exact inventory match against cold-bootstrap-lean, and verify every SHA-256 digest.

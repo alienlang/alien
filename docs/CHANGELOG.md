@@ -64,9 +64,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   IPC splits its 22 runtime kills. Only a complete set of slices covers everything. Runners with their own mutant loop, such as
   Ogg, MP4 and EBML, ignore the variable. `make check` and `make verify` refuse to start with it. Reports name the slice, and one
   that killed all of its mutants prints a `[MUTANT-SLICE]` receipt.
-  A new planner packs the targets of `make verify` and these slices onto CI shards by cost, longest first. It refuses a Makefile
-  recipe that runs another suite than its target owes, or only a slice of a target that is planned whole.
-  The Lean CI workflow switches to it in a follow-up, once its provenance gate accepts the new steps.
+  The 30 Lean CI shards now take their targets and slices from a planner that packs them by cost, longest first. It refuses a
+  Makefile recipe that runs another suite than its target owes, or only a slice of a target that is planned whole. Each shard
+  checks that the plan leaves nothing out, that every slice printed its receipt with the planned suite, and that no whole target
+  printed one. The summary job fails unless all 30 shards computed the same plan.
 - **Thumbnails of progressive JPEG photos work inside the default 16 MiB.** The scaled decoder walks the file once, then
   moves all scans forward together one MCU row at a time, so a 12 or 48 megapixel photo needs one row of coefficients
   and gives the same pixels as libjpeg-turbo. At 1/8 the 48 megapixel test photo takes about half the instructions of

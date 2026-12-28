@@ -246,11 +246,13 @@ such as Ogg, MP4 and EBML, ignore the variable and run every mutant. A slice ref
   slice that killed all of its mutants ends with a receipt such as `[MUTANT-SLICE] elf 0/3 killed 66 of 196`. With `--json` the
   receipt goes to stderr.
 
-[`plan_lean_shards.aln`](../tools/ci/plan_lean_shards.aln) can pack the targets of `make verify` and their slices onto CI
+[`plan_lean_shards.aln`](../tools/ci/plan_lean_shards.aln) packs the targets of `make verify` and their slices onto the CI
 shards by [measured or estimated cost](../tools/ci/lean_shard_costs.txt); `make check-ci-coverage` checks the plan,
 and that the recipe of every split target can't end with success before its slice has run. The planner itself lists the suite
 and the runner that each split target owes. It refuses a recipe that runs another one, and a recipe that runs a slice of a
 target that is planned whole.
+`lean-verify.yml` fails unless the shards run every target and slice exactly once, every slice prints its receipt with the
+planned suite, no whole target prints one, and all shards compute the same plan.
 The ELF kernel corpus always runs. The custom codec, f32 math, Zstd FSE/frame, Ogg, MP4, PCAP and
 network packet runners remain separate; use their existing `verify-*` targets.
 
