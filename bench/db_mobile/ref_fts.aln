@@ -1,21 +1,7 @@
-;;; bench/db_mobile/ref_fts.aln -- SQLite WAL and FTS5, the rival in the search, bulk load and open benchmark that
-;;; run_bench.aln builds and runs. It holds the same deterministic corpus as alien_dbm_bench.aln and answers the same
-;;; typed keystroke queries, which the runner proves from the hashes below.
-;;;
-;;;   sqlite_fts5_bench <db_path> <n_docs> <n_queries> <sync_mode:full|normal|off> [reopen]
-;;;
-;;; A full run loads the documents in one transaction, times every keystroke as a matched search, a static-rank
-;;; search and a BM25 search, then runs point reads, range reads and a batched update. The reopen form opens a
-;;; database that a full run wrote and times the open through the first search.
-;;;
-;;; The loops that make SQLite calls per row or per query are in sqlite_fts5_bench.c, so SQLite pays what it paid
-;;; when this benchmark was C, and the statements, the pragma order, the statement reuse and the points where the
-;;; clock is read are those of that program. Corpus and query generation are in ref_leaf_s.als. Two things differ.
-;;; Generating a document in Typed Alien-S is faster in wall time than it was in C, although it takes about six
-;;; percent more instructions, which is about a tenth of a percent of the bulk load timer. The driver is built with
-;;; the smallest Alien nursery, so the peak memory it reports is close to the C program's at the recorded scales,
-;;; while its compact query records use much less memory for very many queries. The committed results still come
-;;; from the C program.
+;;; SQLite WAL/FTS5 reference for deterministic bulk load, keystroke search and OLTP.
+;;; Arguments: <db_path> <n_docs> <n_queries> <full|normal|off> [reopen]
+;;; The native SQLite loops retain the original timing boundaries. The driver uses a
+;;; small nursery and Typed Alien-S generates the corpus and compressed query records.
 
 (import ref_abi :as a)
 (import ref_host :as h)
@@ -72,8 +58,8 @@
   (h/sq-exec db "CREATE TABLE docs (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);")
   (h/sq-exec db (cat "CREATE VIRTUAL TABLE docs_fts USING fts5(title, body, content='docs', content_rowid='id', "
                      "prefix='1 2 3', tokenize='unicode61');"))
-  (let ((doc (h/sq-prepare db "INSERT INTO docs(id, ts, title, body) VALUES(?1, ?2, ?3, ?4);" (Bufs-slot b)))
-        (fts (h/sq-prepare db "INSERT INTO docs_fts(rowid, title, body) VALUES(?1, ?2, ?3);" (Bufs-slot b))))
+  (let ((doc (prepare db b "INSERT INTO docs(id, ts, title, body) VALUES(?1, ?2, ?3, ?4);"))
+        (fts (prepare db b "INSERT INTO docs_fts(rowid, title, body) VALUES(?1, ?2, ?3);")))
     (let ((t0 (now-ns)))
       (h/sq-exec db "BEGIN;")
       (loop-ok db (t-bulk doc fts n-docs) "bulk load")
@@ -83,16 +69,20 @@
         (h/sq-finalize db fts)
         ns))))
 
+;; Prepare with the existing handle slot, including while the open timer runs.
+(defmacro prepare (db bufs sql)
+  `(h/sq-prepare ,db ,sql (Bufs-slot ,bufs)))
+
 ;; Prepare the matched and product statements, in their old order.
 (def- prepare-all ((db int) (b Bufs)) -> Stmts (!io !ffi)
-  (make-Stmts (h/sq-prepare db "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1 ORDER BY rowid ASC LIMIT 20;" (Bufs-slot b))
-              (h/sq-prepare db (cat "SELECT docs.id FROM docs_fts JOIN docs ON docs.id = docs_fts.rowid "
-                                    "WHERE docs_fts MATCH ?1 ORDER BY docs.ts DESC, docs.id ASC LIMIT 20;") (Bufs-slot b))
-              (h/sq-prepare db (cat "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1 "
-                                    "ORDER BY bm25(docs_fts, 2.0, 1.0), rowid ASC LIMIT 20;") (Bufs-slot b))
-              (h/sq-prepare db "SELECT ts, title FROM docs WHERE id = ?1;" (Bufs-slot b))
-              (h/sq-prepare db "SELECT id, ts FROM docs WHERE id BETWEEN ?1 AND ?2 ORDER BY id ASC LIMIT 50;" (Bufs-slot b))
-              (h/sq-prepare db "UPDATE docs SET ts = ?1 WHERE id = ?2;" (Bufs-slot b))))
+  (make-Stmts (prepare db b "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1 ORDER BY rowid ASC LIMIT 20;")
+              (prepare db b (cat "SELECT docs.id FROM docs_fts JOIN docs ON docs.id = docs_fts.rowid "
+                                    "WHERE docs_fts MATCH ?1 ORDER BY docs.ts DESC, docs.id ASC LIMIT 20;"))
+              (prepare db b (cat "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1 "
+                                    "ORDER BY bm25(docs_fts, 2.0, 1.0), rowid ASC LIMIT 20;"))
+              (prepare db b "SELECT ts, title FROM docs WHERE id = ?1;")
+              (prepare db b "SELECT id, ts FROM docs WHERE id BETWEEN ?1 AND ?2 ORDER BY id ASC LIMIT 50;")
+              (prepare db b "UPDATE docs SET ts = ?1 WHERE id = ?2;")))
 
 (def- finalize-all ((db int) (st Stmts)) -> bool (!io !ffi)
   (h/sq-finalize db (Stmts-match st)) (h/sq-finalize db (Stmts-srank st)) (h/sq-finalize db (Stmts-bm25 st))
@@ -127,6 +117,11 @@
     (h/sq-exec db "COMMIT;")
     (values pk rng (fx- (now-ns) t0))))
 
+;; Format both percentiles for a single search series.
+(def- latency-fields ((key str) (lat int) (n i64)) -> str (!io !ffi)
+  (cat ",\"" key "_p50_us\":" (h/fmt-f64 "%.2f" (h/pct-us lat n 0.50))
+       ",\"" key "_p99_us\":" (h/fmt-f64 "%.2f" (h/pct-us lat n 0.99))))
+
 ;; The JSON line of a full run, with peak memory read before any of it is built.
 (def- report ((b Bufs) (lats Lats) (n-docs i64) (w1 f64) (c12 i64) (c3 i64) (csr i64) (cbm i64) (pk i64) (rng i64)
               (upd i64))
@@ -135,14 +130,10 @@
     (cat "{\"engine\":\"sqlite3-fts5\",\"version\":\"" (h/sq-libversion) "\",\"n_docs\":" (str n-docs)
          ",\"n_keystrokes\":" (str (Bufs-n-ks b))
          ",\"w1_bulk_load_ms\":" (h/fmt-f64 "%.3f" w1)
-         ",\"w2_match_12_p50_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-m12 lats) c12 0.50))
-         ",\"w2_match_12_p99_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-m12 lats) c12 0.99))
-         ",\"w2_match_3p_p50_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-m3 lats) c3 0.50))
-         ",\"w2_match_3p_p99_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-m3 lats) c3 0.99))
-         ",\"w2_srank_12_p50_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-sr lats) csr 0.50))
-         ",\"w2_srank_12_p99_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-sr lats) csr 0.99))
-         ",\"w2_bm25_p50_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-bm lats) cbm 0.50))
-         ",\"w2_bm25_p99_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-bm lats) cbm 0.99))
+         (latency-fields "w2_match_12" (Lats-m12 lats) c12)
+         (latency-fields "w2_match_3p" (Lats-m3 lats) c3)
+         (latency-fields "w2_srank_12" (Lats-sr lats) csr)
+         (latency-fields "w2_bm25" (Lats-bm lats) cbm)
          ",\"w3_pk_read_us\":" (h/fmt-f64 "%.3f" (f64/ (f64/ (f64 pk) 1000.0) 10000.0))
          ",\"w3_range50_us\":" (h/fmt-f64 "%.3f" (f64/ (f64/ (f64 rng) 1000.0) 1000.0))
          ",\"w3_batch1k_upd_ms\":" (h/fmt-f64 "%.3f" (ms upd))

@@ -1,9 +1,6 @@
 #!/usr/bin/env alien-run
-;;; AlienDB Mobile W3 Durable POSIX OLTP & W4 10,000-Row Plaintext Sync Benchmark Runner.
-;;; Compiles the database core, the W3 driver (w3_durable.aln, w3_leaf_s.als, bench_w3_durable.c) and bench_w4_sync.aln at
-;;; -O2 in an isolated mktemp directory (zero sh -c), verifies that AlienDB Mobile (durability=full) and SQLite3 WAL
-;;; (synchronous=FULL) both read the expected W3 rows, verifies W4 post-sync convergence, and writes
-;;; bench/db_mobile/results_w3w4.json.
+;;; Build the native W3 durable OLTP and W4 plaintext sync drivers.
+;;; Check fault handling and engine parity before writing results_w3w4.json.
 
 (import sh :as sh)
 (import str :as s)
@@ -22,15 +19,15 @@
       (cdr dec))))
 
 ;; Replace numeric metric keys in base map m0 with per-field medians across ms.
-(def- median-keys-loop ((ms (list any)) (ks (list str)) (int-keys (list str)) (acc any)) -> any
+(def- median-keys-loop ((ms (list any)) (ks (list str)) (acc any)) -> any
   (if (null ks)
     acc
     (let* ((k (car ks))
            (acc1 (if (has (car ms) k)
                    (let ((mv (median-f64 (col-f64 ms k nil))))
-                     (put acc k (if (not (null (member k int-keys))) (int mv) mv)))
+                     (put acc k (if (equal k "vmhwm_kb") (int mv) mv)))
                    acc)))
-      (median-keys-loop ms (cdr ks) int-keys acc1))))
+      (median-keys-loop ms (cdr ks) acc1))))
 
 ;; Summarize N W3 trial maps into one median JSON map preserving string/metadata fields.
 (def- summarize-w3-trials ((ms (list any))) -> any
@@ -38,9 +35,8 @@
                    "range50_p50_us" "range50_p99_us" "range50_ops_s"
                    "single_commit_p50_ms" "single_commit_p99_ms" "single_commit_ops_s"
                    "batch1000_commit_ms" "batch1000_rows_s"
-                   "reopen_ms" "reopen_full_verify_ms" "reopen_first_commit_ms" "vmhwm_kb"))
-        (iks (list "vmhwm_kb")))
-    (median-keys-loop ms fks iks (car ms))))
+                   "reopen_ms" "reopen_full_verify_ms" "reopen_first_commit_ms" "vmhwm_kb")))
+    (median-keys-loop ms fks (car ms))))
 
 ;; FNV-1a digests of the rows that the fixed W3 workload reads by point, range and full scan. Both engines share the row
 ;; generator and the decoder, so equal digests alone would not show a fault in those.
@@ -60,8 +56,10 @@
            (_m1 (sh/mkdir-p ad))
            (_m2 (sh/mkdir-p sd))
            (even? (fx= (fxmod i 2) 0))
-           (j1 (must-exec-argv (list exe (if even? "alien" "sqlite") (if even? ad sd))))
-           (j2 (must-exec-argv (list exe (if even? "sqlite" "alien") (if even? sd ad))))
+           (alien (list exe "alien" ad))
+           (sqlite (list exe "sqlite" sd))
+           (j1 (must-exec-argv (if even? alien sqlite)))
+           (j2 (must-exec-argv (if even? sqlite alien)))
            (al-m (decode-w3-trial (if even? j1 j2) "alien"))
            (sq-m (decode-w3-trial (if even? j2 j1) "sqlite"))
            (al-d (trial-digests al-m))
@@ -93,8 +91,8 @@
   (let* ((dir (sh/path-join tmp (cat "w3_fault_" name "_" (str nth))))
          (_m (sh/mkdir-p dir))
          (r (sh/exec-cmd (list "env" (cat "W3_FAULT=" name) (cat "W3_FAULT_AT=" (str nth)) faulty "alien" dir) "")))
-    (if (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) (cat "[BENCH-FAIL] " what))) t
-      (error (cat "W3 driver accepted a lost reply length (" name " " (str nth) "): exit " (str (at r 0)) " " (at r 1) (at r 2))))))
+    (or (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) (cat "[BENCH-FAIL] " what)))
+        (error (cat "W3 driver accepted a lost reply length (" name " " (str nth) "): exit " (str (at r 0)) " " (at r 1) (at r 2))))))
 
 ;; Checks every call site that reads a reply length, after a run without a fault. The writes are 10 seed batches, 100 single rows,
 ;; a batch and the first commit after a reopen; the point reads 2,000 lookups and one in each of two reopens; the range reads
@@ -103,20 +101,23 @@
   (let ((dir (sh/path-join tmp "w3_fault_none")))
     (sh/mkdir-p dir)
     (if (not (equal (trial-digests (decode-w3-trial (must-exec-argv (list faulty "alien" dir)) "faulty driver")) (w3-digests)))
-      (error "W3 fault driver fails without a fault")
-      (progn
-        (check-lost-length faulty tmp "create" 0 "adm_db_create reply")
-        (check-lost-length faulty tmp "write" 1 "adm_db_write_raw reply")
-        (check-lost-length faulty tmp "write" 11 "adm_db_write_raw reply")
-        (check-lost-length faulty tmp "write" 111 "adm_db_write_raw reopen first commit reply")
-        (check-lost-length faulty tmp "checkpoint" 0 "adm_db_maintain_checkpoint reply")
-        (check-lost-length faulty tmp "get" 1 "alien point read")
-        (check-lost-length faulty tmp "get" 2000 "alien reopen verify failed")
-        (check-lost-length faulty tmp "get" 2001 "alien reopen verify failed")
-        (check-lost-length faulty tmp "range" 1 "adm_db_range_pk rows")
-        (check-lost-length faulty tmp "range" 501 "adm_db_range_pk rows")
-        (print "[PASS] w3_durable refuses a lost reply length at 10 calls")
-        t))))
+      (error "W3 fault driver fails without a fault"))
+    (check-lost-length faulty tmp "create" 0 "adm_db_create reply")
+    (check-lost-length faulty tmp "write" 1 "adm_db_write_raw reply")
+    (check-lost-length faulty tmp "write" 11 "adm_db_write_raw reply")
+    (check-lost-length faulty tmp "write" 111 "adm_db_write_raw reopen first commit reply")
+    (check-lost-length faulty tmp "checkpoint" 0 "adm_db_maintain_checkpoint reply")
+    (check-lost-length faulty tmp "get" 1 "alien point read")
+    (check-lost-length faulty tmp "get" 2000 "alien reopen verify failed")
+    (check-lost-length faulty tmp "get" 2001 "alien reopen verify failed")
+    (check-lost-length faulty tmp "range" 1 "adm_db_range_pk rows")
+    (check-lost-length faulty tmp "range" 501 "adm_db_range_pk rows")
+    (print "[PASS] w3_durable refuses a lost reply length at 10 calls")
+    t))
+
+;; Build an optimized native object, with per-source flags and optional header output.
+(def- compile-w3 ((alien str) (src str) (obj str) (flags (list str))) -> str (!exec !io)
+  (must-exec-argv (append (list alien "--target" "x86-64-linux" "-O2" "--file" src "--out-obj" obj) flags)))
 
 ;; Build the W3 driver in tmp against the database core and SQLite, run its self-test and fault test and return its path.
 (def- build-w3-driver ((root str) (alien-bin str) (tmp str) (cc str)) -> str (!exec !fs !io)
@@ -131,17 +132,16 @@
                        (append objs (list "-lsqlite3" "-pthread" "-lm"))))
          (exe (sh/path-join tmp "w3_durable"))
          (faulty (sh/path-join tmp "w3_durable_faults")))
-    (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-dir" lib-dir
-                          "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
-                          "--out-obj" (sh/path-join tmp "profile_core_native_o2.o")))
+    (compile-w3 alien-bin (sh/path-join lib-dir "db_mobile/profile_core_native.aln")
+                (sh/path-join tmp "profile_core_native_o2.o")
+                (list "--strict-types" "--strict-c-abi" "--lib" "--lib-dir" lib-dir))
     (must-exec-all (adm-leaf-argvs alien-bin root tmp))
-    (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--hidden" "-O2" "--verify-ir" "--file" (sh/path-join bench "w3_leaf_s.als")
-                          "--out-obj" (sh/path-join tmp "w3_leaf_s.o") "--emit-header" (sh/path-join tmp "w3_leaf_s.h") "--emit-struct-defs"))
-    (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--strict-types" "-O2" "--verify-ir" "--lib-dir" lib-dir
-                          "--file" (sh/path-join bench "w3_durable.aln") "--out-obj" (sh/path-join tmp "w3_durable.o")))
-    (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O2" "--verify-ir" "--lib"
-                          "--lib-prefix" "w3_fault_" "--lib-dir" lib-dir "--file" (sh/path-join bench "w3_faults.aln")
-                          "--out-obj" (sh/path-join tmp "w3_faults.o")))
+    (compile-w3 alien-bin (sh/path-join bench "w3_leaf_s.als") (sh/path-join tmp "w3_leaf_s.o")
+                (list "--hidden" "--verify-ir" "--emit-header" (sh/path-join tmp "w3_leaf_s.h") "--emit-struct-defs"))
+    (compile-w3 alien-bin (sh/path-join bench "w3_durable.aln") (sh/path-join tmp "w3_durable.o")
+                (list "--strict-types" "--verify-ir" "--lib-dir" lib-dir))
+    (compile-w3 alien-bin (sh/path-join bench "w3_faults.aln") (sh/path-join tmp "w3_faults.o")
+                (list "--strict-types" "--strict-c-abi" "--verify-ir" "--lib" "--lib-prefix" "w3_fault_" "--lib-dir" lib-dir))
     (must-exec-argv (append link (list "-o" exe)))
     (must-exec-argv (append link (append (fault-flags (list "adm_db_create" "adm_db_write_raw" "adm_db_maintain_checkpoint"
                                                             "adm_db_get_pk" "adm_db_range_pk"))
@@ -171,47 +171,46 @@
          (_b (must-exec-argv (list alien-bin "--file" src "--bin" exe "-O2" "--lib-dir" lib-dir)))
          (out (must-exec-argv (list exe))))
     (if (not (s/contains out "\"converged\":true"))
-      (error (cat "W4 sync did not report converged=true: " out))
-      (progn
-        (print "[PASS] W4 10,000-row plaintext ADMC sync converged")
-        out))))
+      (error (cat "W4 sync did not report converged=true: " out)))
+    (print "[PASS] W4 10,000-row plaintext ADMC sync converged")
+    out))
 
 ;; Execute the W3 durable and W4 sync benchmarks inside temporary directory tmp.
 (def- run-w3w4-in-tmp ((root str) (alien-bin str) (tmp str) (cc str)) -> i64 (!exec !fs !fs-ro !io !try)
   (if (not (probe-cc-sqlite tmp cc))
     (progn (print "[SKIP] db_mobile w3w4 bench: libsqlite3-dev not found") 0)
-    (let* ((w3 (run-w3-durable root alien-bin tmp cc))
-           (w4 (run-w4-sync root alien-bin tmp))
-           (out-path (sh/path-join root "bench/db_mobile/results_w3w4.json"))
-           (doc (cat "{\n  \"suite\": \"alien-db-mobile-w3-durable-and-w4-sync\",\n"
-                     "  \"w3_durable_oltp\": " w3 ",\n"
-                     "  \"w4_sync_10k\": " w4 "\n}\n"))
-           (_w (sh/write-atomic out-path doc nil)))
+    (let* ((w3 (run-w3-durable root alien-bin tmp cc)) (w4 (run-w4-sync root alien-bin tmp))
+           (out-path (sh/path-join root "bench/db_mobile/results_w3w4.json")))
+      (sh/write-atomic out-path
+        (cat "{\n  \"suite\": \"alien-db-mobile-w3-durable-and-w4-sync\",\n"
+             "  \"w3_durable_oltp\": " w3 ",\n  \"w4_sync_10k\": " w4 "\n}\n") nil)
       (print (cat "[OK] Wrote " out-path))
       0)))
 
+;; Use the default for an omitted or empty argument.
+(def- arg-or ((arg (? str)) (fallback str)) -> str
+  (if (or (null arg) (equal arg "")) fallback arg))
+
 ;; CLI entrypoint: parse optional `-- <root> <alien-bin>`, run W3 + W4 with guaranteed cleanup, write JSON.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
-  (let* ((raw-args (sys-argv))
-         (args0 (if (null raw-args) nil (cdr raw-args)))
-         (args (if (and (not (null args0)) (equal (car args0) "--")) (cdr args0) args0))
-         (root (if (and (not (null args)) (not (equal (car args) ""))) (car args) "."))
-         (alien-bin (if (and (not (null args)) (not (null (cdr args))) (not (equal (car (cdr args)) "")))
-                      (car (cdr args))
-                      (sh/path-join root "build/alien")))
+  (let* ((args0 (cdr (sys-argv)))
+         (args (if (equal (car args0) "--") (cdr args0) args0))
+         (root (arg-or (car args) "."))
+         (alien-bin (arg-or (car (cdr args)) (sh/path-join root "build/alien")))
          (cc (or (sh/sys-which "cc") (sh/sys-which "clang") (sh/sys-which "gcc"))))
     (cond
       ((not (sh/file-p alien-bin))
        (progn (print (cat "[SKIP] db_mobile w3w4 bench: alien binary not found at " alien-bin)) 0))
       ((null cc)
        (progn (print "[SKIP] db_mobile w3w4 bench: no C compiler found") 0))
-      (t
-       (let ((mk (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_dbm_w3w4.XXXXXX") "")))
-         (if (not (fx= (at mk 0) 0))
-           (error "mktemp -d failed")
-           (let* ((tmp (s/trim (at mk 1)))
-                  (tr (xa-try (lambda () -> i64 (run-w3w4-in-tmp root alien-bin tmp cc))))
-                  (_rm (sh/exec-cmd (list "rm" "-rf" "--" tmp) "")))
-             (if (eq (at tr 0) 'ok)
-               (at tr 1)
-               (progn (print-err (cat "[FAIL] run_w3w4_bench: " (str (at tr 1)))) 1)))))))))
+      (t (with-bench-dir root alien-bin cc)))))
+
+;; Run the benchmark and clean up before reporting any failure.
+(def- with-bench-dir ((root str) (alien-bin str) (cc str)) -> i64 (!exec !fs !fs-ro !io !try)
+  (let ((mk (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_dbm_w3w4.XXXXXX") "")))
+    (if (not (fx= (at mk 0) 0)) (error "mktemp -d failed"))
+    (let* ((tmp (s/trim (at mk 1)))
+           (tr (xa-try (lambda () -> i64 (run-w3w4-in-tmp root alien-bin tmp cc)))))
+      (sh/exec-cmd (list "rm" "-rf" "--" tmp) "")
+      (if (eq (at tr 0) 'ok) (at tr 1)
+        (progn (print-err (cat "[FAIL] run_w3w4_bench: " (str (at tr 1)))) 1)))))

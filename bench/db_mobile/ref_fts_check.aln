@@ -1,10 +1,5 @@
-;;; bench/db_mobile/ref_fts_check.aln -- Checks the FTS5 reference before run_bench.aln trusts a number from it.
-;;;
-;;; The digests here came from the C generator that ref_leaf_s.als replaced. They matter because alien_dbm_bench.aln
-;;; generates the same corpus and queries again, so equal search hashes alone would not show a fault that reached
-;;; both generators, and the hashes see only the identifiers that searches returned. The timed loops then run
-;;; against statements built to make them fail: too many rows, an error after the last row, a duplicate key and a
-;;; rejected update.
+;;; Check the FTS5 reference against corpus digests recorded by the former C
+;;; generator, query rendering limits and SQLite statement failures.
 
 (import ref_abi :as a)
 (import ref_host :as h)
@@ -82,14 +77,15 @@
         (cons 3 (cons "ab cd ef" "  ")) (cons 5 (cons "ab cd ef" "ab  ")) (cons 8 (cons "ab cd ef" "ab cd "))
         (cons 11 (cons "ab cd ef" "ab cd ef*")) (cons 0 (cons "ab" "!"))))
 
+;; Test each rendering and check that an unterminated input is refused.
 (def- check-rendering ((xs (list (pair i64 (pair str str))))) -> bool (!io !ffi)
   (if (null xs)
     (let ((q (h/mem 8)))
       (ffi-memset q 97 8)
       (h/check (fx= (l-query q 8 q 8) -1) "a query with no end"))
-    (progn (h/check (equal (rendered (car (cdr (car xs))) (car (car xs))) (cdr (cdr (car xs))))
-                    (cat "rendering '" (car (cdr (car xs))) "' into " (str (car (car xs))) " bytes"))
-           (check-rendering (cdr xs)))))
+    (let* ((test (car xs)) (cap (car test)) (input (car (cdr test))) (expected (cdr (cdr test))))
+      (h/check (equal (rendered input cap) expected) (cat "rendering '" input "' into " (str cap) " bytes"))
+      (check-rendering (cdr xs)))))
 
 ;; ---- The timed loops, against statements built for them ----
 
@@ -124,28 +120,32 @@
     (h/sq-finalize-rc st)
     t))
 
-;; Whether a loop that takes a statement and a size accepts sql, and what it left in the word at w.
+;; Prepare a test statement, perform the assertions, and finalize it.
+(defmacro check-statement (binding &rest body)
+  `(let (,binding)
+     ,@body
+     (h/sq-finalize-rc ,(car binding))))
+
+;; Generate both range statements, including the one with an extra row.
+(def- range-rows ((op str)) -> str
+  (cat "WITH RECURSIVE c(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM c WHERE i "
+       op " ?2) SELECT i FROM c"))
+
+;; Test point and range read success, accumulator values and errors.
 (def- check-reads ((db int) (slot int) (w int)) -> bool (!io !ffi)
-  (let ((st (h/sq-prepare db "SELECT ?1" slot)))
+  (check-statement (st (h/sq-prepare db "SELECT ?1" slot))
     (ffi-write-i64 w 0 0)
-    (h/check (and (fx>= (t-pk st 100 w) 0) (fx= (ffi-read-i64 w 0) 505000)) "point reads")
-    (h/sq-finalize-rc st))
-  (let ((st (h/sq-prepare db "SELECT 7 WHERE 0 AND ?1" slot)))
-    (h/check (and (fx>= (t-pk st 100 w) 0) (fx= (ffi-read-i64 w 0) 505000)) "point reads of keys that are not there")
-    (h/sq-finalize-rc st))
-  (let ((st (h/sq-prepare db "SELECT abs(?1 - ?1 - 9223372036854775807 - 1)" slot)))
-    (h/check (fx= (t-pk st 100 w) -1) "a point read that fails")
-    (h/sq-finalize-rc st))
-  (let ((st (h/sq-prepare db (cat "WITH RECURSIVE c(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM c WHERE i < ?2) "
-                                  "SELECT i FROM c") slot)))
+    (h/check (and (fx>= (t-pk st 100 w) 0) (fx= (ffi-read-i64 w 0) 505000)) "point reads"))
+  (check-statement (st (h/sq-prepare db "SELECT 7 WHERE 0 AND ?1" slot))
+    (h/check (and (fx>= (t-pk st 100 w) 0) (fx= (ffi-read-i64 w 0) 505000)) "point reads of keys that are not there"))
+  (check-statement (st (h/sq-prepare db "SELECT abs(?1 - ?1 - 9223372036854775807 - 1)" slot))
+    (h/check (fx= (t-pk st 100 w) -1) "a point read that fails"))
+  (check-statement (st (h/sq-prepare db (range-rows "<") slot))
     (ffi-write-i64 w 0 0)
-    (h/check (and (fx>= (t-range st 100 w) 0) (fx= (ffi-read-i64 w 0) 2250000)) "range reads")
-    (h/sq-finalize-rc st))
-  (let ((st (h/sq-prepare db (cat "WITH RECURSIVE c(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM c WHERE i <= ?2) "
-                                  "SELECT i FROM c") slot)))
-    (h/check (fx= (t-range st 100 w) -1) "a range read one row past its limit")
-    (h/sq-finalize-rc st)
-    t))
+    (h/check (and (fx>= (t-range st 100 w) 0) (fx= (ffi-read-i64 w 0) 2250000)) "range reads"))
+  (check-statement (st (h/sq-prepare db (range-rows "<=") slot))
+    (h/check (fx= (t-range st 100 w) -1) "a range read one row past its limit"))
+  t)
 
 ;; The bulk load writes the table and its index, refuses to write them twice, and the update refuses a constraint.
 (def- check-writes ((db int) (slot int)) -> bool (!io !ffi)
@@ -167,14 +167,12 @@
     (h/sq-finalize-rc fts))
   (h/sq-exec db "CREATE TABLE guarded (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL CHECK (ts < 100));")
   (h/sq-exec db "INSERT INTO guarded SELECT id, 1 FROM docs;")
-  (let ((upd (h/sq-prepare db "UPDATE guarded SET ts = ?1 WHERE id = ?2;" slot)))
-    (h/check (fx= (t-update upd 200) 0) "an update a constraint refuses")
-    (h/sq-finalize-rc upd))
-  (let ((upd (h/sq-prepare db "UPDATE docs SET ts = ?1 WHERE id = ?2;" slot)))
-    (h/check (fx= (t-update upd 200) 1) "a batched update")
-    (h/sq-finalize-rc upd)
-    ;; A thousand updates over two hundred documents leave every one of them with a known timestamp.
-    (h/check (fx= (scalar db slot "SELECT sum(ts) FROM docs") 180000179900) "which documents the update touched")))
+  (check-statement (upd (h/sq-prepare db "UPDATE guarded SET ts = ?1 WHERE id = ?2;" slot))
+    (h/check (fx= (t-update upd 200) 0) "an update a constraint refuses"))
+  (check-statement (upd (h/sq-prepare db "UPDATE docs SET ts = ?1 WHERE id = ?2;" slot))
+    (h/check (fx= (t-update upd 200) 1) "a batched update"))
+  ;; A thousand updates over two hundred documents leave every one with a known timestamp.
+  (h/check (fx= (scalar db slot "SELECT sum(ts) FROM docs") 180000179900) "which documents the update touched"))
 
 (def main () -> i64 (!io !fs !ffi !try)
   (c/check-host)
