@@ -2,7 +2,7 @@
 ;;; holds no test logic, only what a C compiler alone can make:
 ;;;   typed  one call per kernel signature, whose function type UBSan checks
 ;;;   math   the static inline functions of ampk_math.h as linkable functions, an entry on binary32 words for each one with a
-;;;          float in its signature, and one for the two operations on vector registers
+;;;          float in its signature
 ;;;   pool   the callbacks of the pool audit with the C function type that UBSan checks
 ;;;   jni    the start routine and the NewStringUTF of a thread that runs no Alien code
 ;;;   attn   the stack that the full attention callback of ampk_run.c uses, with what an instrumented AArch64 build without a
@@ -19,11 +19,7 @@
   (def- float-functions () -> (list (list str))
     '(("f16_to_f32" "float" "uint16_t") ("f32_to_f16" "uint32_t" "float")
       ("fmax" "float" "float" "float") ("fmin" "float" "float" "float") ("relu" "float" "float")
-      ("exp_f32" "float" "float") ("silu_f32" "float" "float")
       ("dot_f16_f32" "float" "const uint8_t *" "const float *" "uint32_t")
-      ("sum_f32" "float" "const float *" "uint32_t") ("sum_sq_f32" "float" "const float *" "uint32_t")
-      ("sum_sq_diff_f32" "float" "const float *" "float" "uint32_t")
-      ("attn_rescale_f32" "void" "float *" "const float *" "float" "float" "uint32_t")
       ("math_e10_log_f32" "float" "float") ("math_e10_log10_f32" "float" "float")
       ("math_e10_sqrt_f32" "float" "float") ("math_e10_exp_f32" "float" "float")))
 
@@ -129,15 +125,6 @@
           "int hx_loaded_sections(ampk_model *m, uint8_t *r1, uint64_t end, ampk_err *e) {"
           "    return ampk_validate_loaded_sections(m, r1, end, e); }"))
 
-  ;; An Alien call cannot pass a vector register. Returns 0 when this build has no 4-lane path.
-  (def- quad-lines () -> (list str)
-    (list "#if defined(AMPK_HAVE_V4)"
-          "int hx_quad(const float *x, float *e, float *s) {"
-          "    ampk_v4f_st(e, ampk_exp_f32x4(ampk_v4f_ld(x))); ampk_v4f_st(s, ampk_silu_f32x4(ampk_v4f_ld(x))); return 1; }"
-          "#else"
-          "int hx_quad(const float *x, float *e, float *s) { (void)x; (void)e; (void)s; return 0; }"
-          "#endif"))
-
   ;; A program without a sanitizer runtime defines AMPK_TEST_ASAN_SHADOW as its shadow offset. Instrumented code then needs a
   ;; shadow for the stack and the image, the calls that set it, and something for a report to call. No check may fail here,
   ;; so every report traps.
@@ -210,7 +197,7 @@
   (def- probe-lines ((name str)) -> (list str)
     (cond
       ((equal name "typed") (typed-lines))
-      ((equal name "math") (append (math-lines) (word-lines (float-functions)) (quad-lines)))
+      ((equal name "math") (append (math-lines) (word-lines (float-functions))))
       ((equal name "pool") (pool-lines))
       ((equal name "jni") (jni-lines))
       ((equal name "attn") (attn-lines))

@@ -6,7 +6,7 @@
   (export
     c-calloc c-free c-memset c-memcpy c-memcmp
     c-fmaf c-div-strict c-sqrt-f32 c-f32-to-f16 c-f16-to-f32 c-silu-f32 c-gelu-f32
-    c-expdiff-f32 c-fmax c-sum-f32 c-sum-sq-f32 c-dot-f16-f32 c-q4k-sc-m
+    c-expdiff-f32 c-fmax c-dot-f16-f32 c-q4k-sc-m
     c-probe-p5 c-probe-kv-row c-quant-a8-32 c-quant-a8-256
     c-dot-q4-0 c-dot-q8-0 c-dot-q4-k c-dot-q6-k c-cos-f32 c-sin-f32
     k-err-nonfinite k-err-range
@@ -49,8 +49,6 @@
   (extern-c x-gelu-f32 "ampk_math_e10_gelu_f32" ((u f32) (v i64)) -> f32)
   (extern-c x-expdiff-f32 "ampk_math_e10_expdiff_f32" ((a f32) (b f32)) -> f32)
   (extern-c x-fmax "hx_fmax" ((a u32) (b u32)) -> u32)
-  (extern-c x-sum-f32 "hx_sum_f32" ((p c-ptr) (n u32)) -> u32)
-  (extern-c x-sum-sq-f32 "hx_sum_sq_f32" ((p c-ptr) (n u32)) -> u32)
   (extern-c x-dot-f16-f32 "hx_dot_f16_f32" ((k c-ptr) (q c-ptr) (n u32)) -> u32)
   (extern-c x-q4k-sc-m "ampk_q4_k_decode_sc_m" ((p c-ptr) (idx u32) (sc c-ptr) (m c-ptr)) -> void)
   (extern-c x-probe-p5 "ampk_mtl_e11_ftz_p5" ((o c-ptr) (ol i64)) -> i64)
@@ -94,10 +92,6 @@
   (def c-expdiff-f32 ((a i64) (b i64)) -> i64 !ffi (f64->f32-bits (x-expdiff-f32 (f32-bits->f64 a) (f32-bits->f64 b))))
   ;; Strict ampk_fmax on binary32 bits.
   (def c-fmax ((a i64) (b i64)) -> i64 !ffi (x-fmax a b))
-  ;; Strict ampk_sum_f32 returning binary32 bits.
-  (def c-sum-f32 ((p int) (n i64)) -> i64 !ffi (x-sum-f32 p n))
-  ;; Strict ampk_sum_sq_f32 returning binary32 bits.
-  (def c-sum-sq-f32 ((p int) (n i64)) -> i64 !ffi (x-sum-sq-f32 p n))
   ;; Strict ampk_dot_f16_f32 returning binary32 bits.
   (def c-dot-f16-f32 ((k int) (q int) (n i64)) -> i64 !ffi (x-dot-f16-f32 k q n))
   ;; Decode Q4_K (scale, min) pair at index idx into 8-byte buffer o8.

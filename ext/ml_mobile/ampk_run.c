@@ -380,7 +380,7 @@ AMPK_INTERNAL AMPK_COLD_OP int ampk_gemm_f32_4x4_tile(const ampk_model *m, const
                 for (uint32_t j = 0u; j < nt; j++) {
                     float acc = bias ? (y16[ri * nt + j] + bv) : y16[ri * nt + j];
                     if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE;
-                    if (mel_min > 0.0f) { acc = ampk_log10_f32(ampk_fmax(acc, mel_min)); if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE; }
+                    if (mel_min > 0.0f) { acc = ampk_math_e10_log10_f32(ampk_fmax(acc, mel_min)); if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE; }
                     outs[tk + j][o + ri] = acc;
                 }
             }

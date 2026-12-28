@@ -95,8 +95,8 @@
           (chk-embed-rows slab raw ref dt (fx+ r 1))
           1))))
 
-  ;; Compute 8-lane partial sum-of-squares for norm reference (matches MSL 8-lane reduction order).
-  (def- norm-p8-loop ((xr int) (mean f64) (is-ln bool) (p8 (vec f64)) (j i64) (k i64)) -> f64 !ffi
+  ;; Compute an eight-partial sum with optional centering and squaring.
+  (def- norm-p8-loop ((xr int) (mean f64) (is-ln bool) (square bool) (p8 (vec f64)) (j i64) (k i64)) -> f64 !ffi
     (if (fx>= j k)
       (let* ((a01 (f32-round (f64+ (at p8 0) (at p8 1))))
              (a23 (f32-round (f64+ (at p8 2) (at p8 3))))
@@ -106,8 +106,8 @@
       (let* ((xv (f32-bits->f64 (ffi-read-u32 xr (fx* j 4))))
              (d (if is-ln (f32-round (f64- xv mean)) xv))
              (idx (fxand j 7))
-             (nv (f32-round (f64+ (at p8 idx) (f32-round (f64* d d))))))
-        (norm-p8-loop xr mean is-ln (put p8 idx nv) (fx+ j 1) k))))
+             (nv (f32-round (f64+ (at p8 idx) (if square (f32-round (f64* d d)) d)))))
+        (norm-p8-loop xr mean is-ln square (put p8 idx nv) (fx+ j 1) k))))
 
   ;; Compute reference norm output row into tmp[0..k).
   (def- norm-fill-ref ((xr int) (w int) (b int) (tmp int) (mean f64) (dn-b i64) (has-b bool) (j i64) (k i64)) -> i64 !ffi
@@ -126,8 +126,8 @@
       (let* ((xr (ffi-ptr-add slab (fx+ 256 (fx* r 1024))))
              (is-ln (fx= op (mc/k-op-layernorm)))
              (inv (f32-bits->f64 (mc/c-div-strict 1065353216 (f64->f32-bits 256.0))))
-             (mean (if is-ln (f32-round (f64* (f32-bits->f64 (mc/c-sum-f32 xr 256)) inv)) 0.0))
-             (ssq (norm-p8-loop xr mean is-ln (vec 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0 256))
+             (mean (if is-ln (f32-round (f64* (norm-p8-loop xr 0.0 nil nil (vec 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0 256) inv)) 0.0))
+             (ssq (norm-p8-loop xr mean is-ln t (vec 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0 256))
              (eps (f32-bits->f64 (f64->f32-bits 1.0e-5)))
              (dn-b (mc/c-sqrt-f32 (f64->f32-bits (f32-round (f64+ (f32-round (f64* ssq inv)) eps)))))
              (_ (norm-fill-ref xr wbuf aux tmp mean dn-b (not (fx= (fxand fl 4) 0)) 0 256))
@@ -167,7 +167,7 @@
       ((fx= j 0)
        (let* ((xr (ffi-ptr-add slab (fx+ 256 (fx* (fx+ (fx* r 256) (fx* h 64)) 4))))
               (inv (f32-bits->f64 (mc/c-div-strict 1065353216 (f64->f32-bits 64.0))))
-              (ssq (f32-bits->f64 (mc/c-sum-sq-f32 xr 64)))
+              (ssq (norm-p8-loop xr 0.0 nil t (vec 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0 64))
               (rb (mc/c-sqrt-f32 (f64->f32-bits (f32-round (f64+ (f32-round (f64* ssq inv)) (f32-bits->f64 (f64->f32-bits 1.0e-5)))))))
               (got (ffi-read-u32 slab (fx+ 16384 (fx* (fx+ (fx* r 256) (fx* h 64)) 4))))
               (want (f64->f32-bits (f32-round (f64* (f32-bits->f64 (mc/c-div-strict (ffi-read-u32 xr 0) rb))

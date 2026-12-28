@@ -109,7 +109,7 @@
 
 ;; Static inline functions of ampk_math.h, linkable through the "meta" probe. Each f64 stands for a C float (rt_f32_abi.aln).
 (extern-c c-dot-f16 "ampk_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u64)) -> f64)
-(extern-c c-expdiff "ampk_expdiff_f32" ((a f64) (b f64)) -> f64)
+(extern-c c-expdiff "ampk_math_e10_expdiff_f32" ((a f64) (b f64)) -> f64)
 (extern-c x-dot-f32 "ampk_dot_f32_scalar" ((w c-ptr) (x c-ptr) (n u64)) -> f64)
 
 ;; Convert IEEE binary32 bit pattern to IEEE binary16 bits (bit-exact RNE via lib/ml/bin_codec.aln).

@@ -11,11 +11,11 @@
   (export run-matrix run-sanitized run-ubsan-trap run-khv1-negatives run-aarch64 run-archive-vectors run-wasm write-nan-records run-nan-records run-hostile-native fresh-run-dir run-valgrind-kernels make-inputs)
 
   ;; Sources for the native, freestanding and Wasm harness builds.
-  (struct HarnessInputs (facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str))
+  (struct HarnessInputs (facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str))
 
   ;; Supply the paths resolved by the entry point from its suite input table.
-  (def make-inputs ((facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str)) -> HarnessInputs
-    (make-HarnessInputs facts mem io wasm-region native-aln wasm-aln wasm-driver fenv))
+  (def make-inputs ((facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str)) -> HarnessInputs
+    (make-HarnessInputs facts mem io wasm-region native-aln wasm-aln wasm-driver fenv math-simd))
 
   ;; Strip one trailing newline.
   (def- s-trim ((x str)) -> str
@@ -33,7 +33,8 @@
   ;; What every native harness links besides the executor: the typed calls for UBSan, the header-only operations of
   ;; ampk_math.h, and the target facts of rt_tier_calls.aln.
   (def- bridge-inputs ((inputs HarnessInputs) (tgt str) (dir str)) -> (list str) (!fs !exec)
-    (list (cp/probe "typed" dir) (cp/probe "math" dir) (tc/leaf-obj (HarnessInputs-facts inputs) tgt dir nil)))
+    (list (cp/probe "typed" dir) (cp/probe "math" dir) (tc/leaf-obj (HarnessInputs-facts inputs) tgt dir nil)
+          (tc/leaf-obj (HarnessInputs-math-simd inputs) tgt dir (list "--allow-fp-simd"))))
 
   ;; Compile Pure-Alien rt_kernels_harness.aln once per target per invocation into out (out lives in this run's
   ;; fresh mktemp scratch child, so an existing file can only be this invocation's own build); returns #(rc out err).
@@ -372,10 +373,10 @@
                        " --export=hx_dot --export=__indirect_function_table"
                        " --export=hx_dot_l3 --export=hx_typed_calls --export=hx_quant --export=hx_dot_l1 --export=hx_dot_mt"
                        " --export=hx_f16_to_f32 --export=hx_f32_to_f16 --export=hx_fmax --export=hx_fmin"
-                       " --export=hx_relu --export=hx_exp_f32 --export=hx_silu_f32 --export=hx_dot_f16_f32"
-                       " --export=hx_sum_f32 --export=hx_sum_sq_f32 --export=hx_sum_sq_diff_f32"
-                       " --export=hx_attn_rescale_f32 --export=ampk_tx_rope_head --export=ampk_silu_swiglu_row_f32"
-                       " --export=ampk_tx_kv_row --export=hx_quad"
+                       " --export=hx_relu --export=hx_dot_f16_f32"
+                       " --export=hx_sum_mode_f32"
+                       " --export=hx_attn_rescale_f32 --export=ampk_tx_rope_head --export=ampk_math_e10_silu_swiglu_row_f32"
+                       " --export=ampk_tx_kv_row"
                        " --export=ampk_quant_a8_32_scalar --export=ampk_dot_q8_0_a8_32_scalar"
                        " --export=ampk_dot_q4_0_a8_32_scalar --export=ampk_dot_f32_scalar"
                        " --export=hx_math_e10_log_f32 --export=hx_math_e10_log10_f32"
@@ -383,7 +384,8 @@
       (if (not (fx= (at (car e10r) 0) 0))
         (car e10r)
         (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp (list "-o" wasm)
-                                      (car objs) wasm-fp (cdr e10r))) ""))))
+                                      (car objs) wasm-fp (cdr e10r)
+                                      (list (tc/leaf-obj (HarnessInputs-math-simd inputs) "wasm32-none" dir (list "--allow-fp-simd"))))) ""))))
 
   ;; Probe whether JS engine supports WebAssembly relaxed SIMD using a dedicated known-good 37-byte probe
   ;; (never probes the test artifact itself, so a malformed artifact on a relaxed-capable engine always fails).
