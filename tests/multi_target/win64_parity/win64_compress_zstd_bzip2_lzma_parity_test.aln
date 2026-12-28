@@ -1,0 +1,59 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64/Linux parity for the standalone Zstandard frame writer and Bzip2 RLE1 and LZMA2 chunk leaf APIs.
+;;; The codec suites exercise the public compressors; these programs pin exact leaf results and guard behavior
+;;; separately from the larger codecs. Reference vectors come from an independent offline Python program.
+;;; Run from the repository root with WINEPREFIX unset; the harness owns startup, cleanup and the DLL allowlist.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Each program prints every observed value and ends with the shared completion marker.
+(def- programs () -> (list str) (list "zstd_frame" "bzip2_rle" "lzma_chunks"))
+
+;; Each execution gets its own output base and uses the shared deadline and process supervision.
+(def- jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job) !exec
+  (if (null bs) nil
+    (let* ((b (car bs)) (win (h/build-win b)))
+      (cons (vec (if win (h/wine-vars env tools) nil) 60 (h/file-of env b ".run")
+              (append (if win (list (h/tools-runner tools)) nil) (list (h/file-of env b ".exe"))))
+        (jobs env tools (cdr bs))))))
+
+;; Accept a complete, quiet run only. Check all five forms of transcript tampering on every target and level.
+;; Only successful Linux -O1 output may become a reference; every fixture independently checks its values first.
+(def- outputs ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (out (at r 1)) (name (h/label b)) (key (h/title b))
+           (clean (and (fx= (at r 0) 0) (equal (at r 2) "")))
+           (reference (and (not (h/build-win b)) (equal (h/build-opt b) "-O1")))
+           (st1 (h/check-run st (cat name " passes every named check") r))
+           (st2 (tally3-check st1 (cat name " writes no stderr") (equal (at r 2) "")))
+           (same (h/same? (if reference out (get-or refs key "")) out))
+           (st3 (tally3-check st2 (cat name " gives byte-identical complete output") (and clean same)))
+           (st4 (tally3-check st3 (cat name " refuses all transcript tampering") (h/tampering-refused? out))))
+      (outputs st4 (cdr bs) (cdr rs) (if (and reference clean same) (put refs key out) refs)))))
+
+;; Run the first Windows program before the rest share a newly initialized prefix, with the harness's job budget.
+(def- run-windows ((env h/Env) (tools h/Tools) (n i64) (wins (list h/Build))) -> (list h/Run) (!io !fs-ro !exec !actors !try)
+  (if (null wins) nil
+    (let ((first (h/run-files env n (jobs env tools (list (car wins))))))
+      (append first (h/run-files env n (jobs env tools (cdr wins)))))))
+
+;; Compile and check all four combinations, then run whatever the discovered Windows tools support.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (pure (h/make-more "" (list "--caps" "io") nil nil 0))
+         (linux (h/with-more (append (h/builds names "-O1" nil) (h/builds names "-O2" nil)) pure))
+         (wins (h/with-more (append (h/builds names "-O1" t) (h/builds names "-O2" t)) pure)) (all (append linux wins))
+         (fix "tests/multi_target/fixtures/win64_compress_zstd_bzip2_lzma_parity")
+         (st (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all)))
+         (linked (if (equal (h/tools-no-linker tools) "") (h/link-all st env wins tools) st))
+         (runnable (if (equal (h/missing tools) "") wins nil)) (n (h/compilers))
+         (linux-runs (h/run-files env n (jobs env tools linux))))
+    (outputs linked (append linux runnable) (append linux-runs (run-windows env tools n runnable)) (map))))
+
+;; Never use a caller-owned Wine prefix. Leave time in CI's outer limit for the harness to stop its server.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (or (null args) (equal args (list "--no-skip"))) (not (equal (sh/getenv-or "WINEPREFIX" "") "")))
+      (progn (print-err "[FAIL] win64_compress_zstd_bzip2_lzma_parity: unset WINEPREFIX to let the harness own a private prefix") 1)
+      (h/suite-main "win64_compress_zstd_bzip2_lzma_parity" args 520 suite))))

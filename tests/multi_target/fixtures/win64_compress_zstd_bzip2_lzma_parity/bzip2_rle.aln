@@ -1,0 +1,47 @@
+;;; Direct RLE1 checks against an offline Python group-by-runs oracle, independent of BWT and Huffman coding.
+(import compress.bzip2_rle :as rle)
+(import result :as res)
+(import str :as s)
+(import w :as w)
+
+;; A Result tag is part of the observation; binary successful values are always hex.
+(def- decoded ((wire str) (randomized bool) (cap i64)) -> (list any)
+  (match (rle/decode wire randomized cap)
+    ((res/Ok raw) (list 'ok (w/hex raw)))
+    ((res/Err why) (list 'err why))))
+
+;; Runs take an extra byte starting at four, and the writer splits at 255.
+(def- encoded ((n i64) (want str)) -> str
+  (w/check (cat "rle-encode-" (str n)) (w/hex (rle/encode (s/repeat (bytes-byte 255) n) 0 n)) want))
+
+;; A fixed encoded capacity may stop before a whole run, never halfway through.
+(def- bounded ((cap i64) (wire str) (next i64)) -> str
+  (let* ((input (cat "##abc" (s/repeat "x" 255) "y!"))
+         (got (rle/encode-bounded input 2 261 cap))
+         (label (cat "rle-bounded-" (str cap))))
+    (cat (w/check (cat label "-bytes") (w/hex (car got)) wire)
+         (w/check (cat label "-next") (cdr got) next))))
+
+;; Count expansion and ordinary literals have separate cap guards. At cap=5 only the sixth byte is disallowed.
+(def- decode-edges () -> str
+  (cat (w/check "rle-count-at-cap" (decoded (cat "AAAA" (bytes-byte 1)) nil 5) (list 'ok "4141414141"))
+       (w/check "rle-count-over-cap" (decoded (cat "AAAA" (bytes-byte 2)) nil 5) (list 'err "bzip2: output exceeds limit"))
+       (w/check "rle-literal-at-cap" (decoded "abcde" nil 5) (list 'ok "6162636465"))
+       (w/check "rle-literal-over-cap" (decoded "abcdef" nil 5) (list 'err "bzip2: output exceeds limit"))
+       (w/check "rle-missing-count" (decoded "AAAA" nil 8) (list 'err "bzip2: truncated RLE count"))))
+
+;; The published 619 and 720 countdowns flip bit 0 at offsets 617 and 1337. Flip those input bytes back.
+(def- legacy () -> str
+  (let* ((plain (s/repeat "ab" 670))
+         (wire (cat (sub plain 0 617) "c" (sub plain 618 1337) "c" (sub plain 1338 1340))))
+    (w/check "rle-legacy-two-flips" (decoded wire t 1340) (list 'ok (w/hex plain)))))
+
+;; Exercise the scalar and wide run scanners on known binary values and a nonzero slice.
+(def xa-cli-main () -> i64 !io
+  (w/finish
+    (cat (encoded 3 "ffffff") (encoded 4 "ffffffff00")
+         (encoded 7 "ffffffff03") (encoded 8 "ffffffff04")
+         (encoded 255 "fffffffffb") (encoded 256 "fffffffffbff")
+         (w/check "rle-mixed-slice" (w/hex (rle/encode "123456abcddddXXXXef" 2 18)) "333435366162636464646400585858580065")
+         (bounded 7 "616263" 5) (bounded 8 "61626378787878fb" 260)
+         (decode-edges) (legacy))))
