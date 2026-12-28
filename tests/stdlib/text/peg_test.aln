@@ -1032,6 +1032,218 @@
                      (_ nil))))
     (and ok-diff ok-fp ok-parse)))
 
+;; ---------------------------------------------------------------------------
+;; Bytecode VM golden digests: every value below was computed with the VM that kept its state in six separate vectors,
+;; so these cases pin results, errors, and step counts across changes to the VM's memory layout and scan shortcuts.
+;; ---------------------------------------------------------------------------
+
+;; Folds string s into digest h.
+(def- mix-str ((h i64) (s str) (i i64)) -> i64
+  (if (fx>= i (len s)) (mix-digest h (len s)) (mix-str (mix-digest h (byte s i)) s (fx+ i 1))))
+
+;; Folds a parse error into digest h.
+(def- mix-err ((h i64) (e peg/PegError)) -> i64 (mix-str (mix-digest h (peg/pegerror-offset e)) (peg/peg-format-error e) 0))
+
+;; Folds AST digests into h.
+(def- mix-nodes ((h i64) (xs (list peg/PegNode))) -> i64
+  (if (null xs) (mix-digest h 5) (mix-nodes (mix-digest h (peg/peg-ast-digest (car xs))) (cdr xs))))
+
+;; Digest of one stepped parse (with its step count), one find-all scan, and two match checks.
+(def- vm-digest ((g peg/PegGrammar) (inp str) (o peg/PegParseOpts) (h i64)) -> i64
+  (let* ((pr (pvm/vm-parse-stepped g inp 0 o))
+         (h1 (mix-digest (match (car pr) ((r/Ok nd) (mix-nodes h (list nd))) ((r/Err e) (mix-err h e))) (cdr pr)))
+         (h2 (match (pvm/vm-find-all g inp o) ((r/Ok l) (mix-nodes h1 l)) ((r/Err e) (mix-err h1 e)))))
+    (mix-digest (mix-digest h2 (pvm/vm-match-at g inp 0 o)) (pvm/vm-match-at g inp (fxshr (len inp) 1) o))))
+
+;; Picks one of n choices from an LCG seed.
+(def- pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 7) n))
+
+;; Random expression over rules S, A, B with refs, captures, predicates, cuts, and 1- to 18-byte literals.
+(def- gen-expr ((s0 i64) (d i64)) -> (pair peg/PegExpr i64)
+  (let* ((s (lcg-next s0)) (k (pick s (if (fx<= d 0) 8 26))) (s1 (lcg-next s)))
+    (cond
+      ((fx< k 3) (cons (peg/p-lit (vec-ref (vec "a" "b" "ab" "abc" "abcabca" "abcabcab" "aaaaaaaaaaaaaaaaaa") (pick s1 7))) s1))
+      ((fx< k 5) (cons (peg/p-class (vec-ref (vec "a-c" "ab" "^a" "0-9") (pick s1 4))) s1))
+      ((fx< k 8) (cons (peg/p-ref (vec-ref (vec "S" "A" "B") (pick s1 3))) s1))
+      ((fx= k 8) (cons (if (fx= (pick s1 2) 0) (peg/p-cut) (peg/p-any)) s1))
+      ((fx< k 18)
+       (let* ((a (gen-expr s (fx- d 1))) (b (gen-expr (cdr a) (fx- d 1))) (xs (list (car a) (car b))))
+         (cons (if (fx< k 13) (peg/p-seq xs) (peg/p-choice xs)) (cdr b))))
+      (t
+       (let* ((a (gen-expr s (fx- d 1))) (e (car a)))
+         (cons (case k (18 (peg/p-star e)) (19 (peg/p-plus e)) (20 (peg/p-opt e)) (21 (peg/p-and e)) (22 (peg/p-not e))
+                 (else (peg/p-cap "x" e)))
+           (cdr a)))))))
+
+;; Random text of n words over the generator's alphabet.
+(def- gen-text ((s i64) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (apply cat acc)
+    (gen-text (lcg-next s) (fx- n 1)
+      (cons (vec-ref (vec "a" "a" "a" "b" "b" "c" "abc" "1" "abcabcab" "\n") (pick s 10)) acc))))
+
+;; Random limits: most stay generous, and about one in five is a tight step, stack, memo, node, or depth limit.
+(def- gen-limits ((s i64) (n i64)) -> peg/PegLimits
+  (let ((k (pick s 25)) (v (fx+ 1 (pick (lcg-next s) (fx+ 8 n)))))
+    (peg/make-peglimits 65536 256 4096 8192 1048576 (if (fx< k 2) (fx* v 4) 100000) (if (fx= k 2) v 2000)
+      (if (fx= k 3) v 65536) (if (fx= k 4) v 100000) 1000000 (if (fx= k 5) v 1000))))
+
+;; Runs 4 random inputs (one of them past the find-all skip-table threshold) against g.
+(def- fuzz-inputs ((g peg/PegGrammar) (s i64) (i i64) (h i64)) -> i64
+  (if (fx>= i 4) h
+    (let* ((s1 (lcg-next s)) (s2 (lcg-next s1)) (inp (gen-text s1 (if (fx= i 3) 560 (pick s 24)) nil))
+           (o (peg/make-pegparseopts (gen-limits s2 (len inp)) (if (fx= (pick s2 5) 0) "A" "") (fx= (pick s1 3) 0)
+                (vec-ref (vec 'leaf 'all 'none) (pick s2 3)) (not (fx= (pick s1 7) 0)))))
+      (fuzz-inputs g s2 (fx+ i 1) (vm-digest g inp o h)))))
+
+;; Digest over random grammars seeded lo..hi in every capture mode, optimized and not.
+(def- fuzz-vm ((i i64) (hi i64) (h i64)) -> i64
+  (if (fx>= i hi) h
+    (let* ((a (gen-expr (lcg-next (fx* i 7919)) 4)) (b (gen-expr (cdr a) 3)) (c (gen-expr (cdr b) 3))
+           (co (peg/make-pegcompileopts (peg/default-peg-limits) "" (vec-ref (vec 'auto 'rules 'none 'captures) (fxand i 3))
+                 (not (fx= (fxmod i 3) 0)))))
+      (fuzz-vm (fx+ i 1) hi
+        (match (peg/peg-compile-rules (list (peg/p-rule "S" (car a)) (peg/p-rule "A" (car b)) (peg/p-rule "B" (car c))) co)
+          ((r/Err m) (mix-str h m 0))
+          ((r/Ok g) (fuzz-inputs g (cdr c) 0 (mix-digest h (peg/peg-grammar-insns g)))))))))
+
+;; Digest of find-all over inp for every max-steps (or, when nodes is true, max-nodes) value lo, lo + st, ... below hi.
+(def- sweep-find ((g peg/PegGrammar) (inp str) (nodes bool) (lo i64) (hi i64) (st i64) (h i64)) -> i64
+  (if (fx>= lo hi) h
+    (let* ((l0 (peg/default-peg-limits)) (l (if nodes (peg/peglimits-with-max-nodes l0 lo) (peg/peglimits-with-max-steps l0 lo))))
+      (sweep-find g inp nodes (fx+ lo st) hi st
+        (match (peg/peg-find-all-opts g inp (peg/pegparseopts-with-limits (peg/default-parse-opts) l))
+          ((r/Ok xs) (mix-nodes h xs))
+          ((r/Err e) (mix-err h e)))))))
+
+;; Compiles src and digests it over inp under text mode tm.
+(def- src-digest ((src str) (inp str) (tm sym) (h i64)) -> i64
+  (match (peg/peg-compile src)
+    ((r/Ok g) (vm-digest g inp (peg/pegparseopts-with-text-mode (peg/default-parse-opts) tm) h))
+    ((r/Err m) (mix-str h m 0))))
+
+;; Random grammars: AST, error, step-count, and limit parity. The four short seed ranges were picked because each one
+;; exposes an off-by-one that the first 700 seeds miss: a full memo-capture log under left recursion, memo eviction
+;; between equal offsets, the AST depth limit on a leaf, and a full capture log at the end of a find-all match.
+(def- vm-fuzz-digest () -> i64
+  (fuzz-vm 5941 5961 (fuzz-vm 5061 5081 (fuzz-vm 1741 1761 (fuzz-vm 1361 1381 (fuzz-vm 1 700 7))))))
+
+;; Step sweeps (coarse, then every value around 512, where byte skipping stops) and a node sweep of each grammar in srcs.
+(def- sweep-all ((srcs (list str)) (inp str) (h i64)) -> i64
+  (if (null srcs) h
+    (sweep-all (cdr srcs) inp
+      (match (peg/peg-compile (car srcs))
+        ((r/Ok g) (sweep-find g inp t 1 14 1 (sweep-find g inp nil 1 6000 173 (sweep-find g inp nil 505 530 1 h))))
+        ((r/Err m) (mix-str h m 0))))))
+
+;; Find-all shortcuts: byte skipping past the 1024-byte threshold must charge every skipped probe's exact steps and honor
+;; tight step and node limits, for char, set, span, peek-chain, capture-prefixed, literal, call, and memoized starts.
+(def- vm-scan-digest () -> i64
+  (let ((inp (cat (rep-str "..; x9 " 110) "foobar 12-34 foo " (rep-str "- " 200) "warning: error" (rep-str " " 20) "7")))
+    (sweep-all
+      (list "S <- [0-9]+\n" "S <- 'x' [0-9]\n" "S <- <n: <d: [0-9]> '-'?>\n" "S <- 'error' / 'warning' / [0-9]\n"
+            "S <- 'foobar' / 'foo'\n" "S <- <a: T> / <b: '9'>\nT <- 'foobar 12-34 foo ' / 'x' T / 'w' T?\n"
+            "S <- [fw] 'o'* / '7' / '-' '3'\n" "S <- !'.' [.;] / 'zzzzzzzzzzzzzzzzzzzz'\n" "S <- &[0-9] . / '(' S ')'\n")
+      inp 11)))
+
+;; Digests src over head followed by each of tails.
+(def- tail-digests ((src str) (head str) (tails (list str)) (h i64)) -> i64
+  (if (null tails) h (tail-digests src head (cdr tails) (src-digest src (cat head (car tails)) 'none h))))
+
+;; Cached literals: 6-, 7-, and 8-byte literals, NUL and non-ASCII bytes, and matches ending 0..7 bytes before the end.
+(def- vm-literal-digest () -> i64
+  (tail-digests
+    "S <- (<a: 'abcdef'> / <b: 'abcdefg'> / <c: 'abcdefgh'> / <d: 'ab\\x00'> / <e: '\\xc3\\xa9\\xff'> / <f: 'ab'> / <g: .>)*\n"
+    (cat "abcdefabcdefghabab" (rep-str "abcdefg" 3) "ab\0é")
+    (list "" "a" "ab" "abc" "abcde" "abcdef" "abcdefg" "abcdefgh" "ab\0" "\0ab") 13))
+
+;; Rebuilds a grammar with a supplied byte-set vector and no FastPlan, exercising the public constructor and canonical VM.
+(def- rebuild-with-bsets ((g peg/PegGrammar) (bs u8-vec)) -> peg/PegGrammar
+  (pvm/make-peggrammar (pvm/peggrammar-code g) (pvm/peggrammar-sets g) bs (pvm/peggrammar-lits g)
+    (pvm/peggrammar-labels g) (pvm/peggrammar-rule-names g) (pvm/peggrammar-rule-pcs g) (pvm/peggrammar-rule-lr g)
+    (pvm/peggrammar-rule-index g) (pvm/peggrammar-cap-names g) 0 (pvm/peggrammar-limits g) (pvm/peggrammar-capture-mode g) nil))
+
+;; A missing literal table must still parse; a byte-set vector of any other wrong length must be rejected.
+(def- rebuilt-digest ((g peg/PegGrammar) (nb i64) (inp str) (h i64)) -> i64
+  (vm-digest (rebuild-with-bsets g (u8-vec-make nb 0)) inp (peg/default-parse-opts) h))
+
+;; Rebuilt grammars with a missing, short, and overlong literal table.
+(def- vm-rebuilt-digest () -> i64
+  (match (peg/peg-compile "S <- (<a: 'abcd'> / <b: 'abcdefghij'>)*\n")
+    ((r/Ok g) (let ((inp "abcdefghijabcdabcdefghijabcdabcd"))
+                (rebuilt-digest g 0 inp (rebuilt-digest g 5 inp (rebuilt-digest g 24 inp 23)))))
+    ((r/Err m) (mix-str 0 m 0))))
+
+;; Drops the literal table while keeping any byte set, then checks full match and VM parity.
+(def- rebuilt-literal-match? ((src str) (inp str) (bs u8-vec)) -> bool
+  (let ((co (peg/pegcompileopts-with-optimize (peg/default-compile-opts) nil)) (po (peg/default-parse-opts)))
+    (match (peg/peg-compile-opts src co)
+      ((r/Ok g)
+       (let ((rebuilt (rebuild-with-bsets g bs)))
+         (and (fx= (pvm/vm-match-at rebuilt inp 0 po) (len inp))
+              (fx= (vm-digest rebuilt inp po 23) (vm-digest g inp po 23)))))
+      (_ nil))))
+
+;; A missing table must fall back for literal ids 1 and 2, whether or not a byte set precedes it.
+(def- test-rebuilt-literals () -> bool
+  (let ((empty (u8-vec-make 0 0)) (digits (u8-vec-copy-str (u8-vec-make 256 0) 48 (rep-str (bytes-byte 1) 10))))
+    (and (rebuilt-literal-match? "S <- 'abcd' / 'wxyz'" "wxyz" empty)
+         (rebuilt-literal-match? "S <- 'abcd' / 'wxyz' / 'efghij'" "efghij" empty)
+         (rebuilt-literal-match? "S <- (<d: [0-9]> / <a: 'abcd'> / <b: 'efghij'>)*" "efghij1234abcd" digits)
+         (rebuilt-literal-match? "S <- (<d: [0-9]> / <a: 'abcd'> / <b: 'efghij'> / <c: 'klmnop'>)*" "klmnopefghij1234abcd" digits))))
+
+;; Region growth: captures, call depth, and memoized captures that each outgrow their initial regions, plus the left
+;; recursion that keeps LR entries live while the regions move.
+(def- vm-growth-digest () -> i64
+  (let* ((flat "S <- (<c: .>)*\n")
+         (deep "S <- <p: '(' S ')'> / 'x'\n")
+         (memo "S <- (A ';' / A ',')*\nA <- <v: (<c: [a-z]>)*>\n")
+         (lr "E <- <add: E '+' T> / <sub: E '-' T> / T\nT <- <mul: T '*' F> / F\nF <- '(' E ')' / <n: [0-9]>\n"))
+    (->> (src-digest flat (rep-str "ab" 700) 'none 17)
+      (src-digest deep (cat (rep-str "(" 900) "x" (rep-str ")" 900)) 'none)
+      (src-digest memo (rep-str "abcdefgh,ij;" 200) 'none)
+      (src-digest lr
+        (cat (rep-str "(1+2*3-" 60) "4" (rep-str ")*5" 60) (rep-str "-6*(7+8)" 80))
+        'all))))
+
+;; Digest of g over inp with limit k (0 = stack depth, 1 = memo entries, 2 = nodes, 3 = AST depth) set to each of lo..hi-1.
+(def- sweep-limit ((g peg/PegGrammar) (inp str) (k i64) (lo i64) (hi i64) (h i64)) -> i64
+  (if (fx>= lo hi) h
+    (let* ((l0 (peg/default-peg-limits))
+           (l (case k
+                (0 (peg/peglimits-with-max-stack-depth l0 lo))
+                (1 (peg/peglimits-with-max-memo-entries l0 lo))
+                (2 (peg/peglimits-with-max-nodes l0 lo))
+                (else (peg/peglimits-with-max-ast-depth l0 lo)))))
+      (sweep-limit g inp k (fx+ lo 1) hi
+        (vm-digest g inp (peg/make-pegparseopts l "" t 'none t) h)))))
+
+;; Sweeps all four limits of grammar src over inp.
+(def- limit-digest ((src str) (inp str) (h i64)) -> i64
+  (match (peg/peg-compile src)
+    ((r/Ok g) (sweep-limit g inp 3 1 12 (sweep-limit g inp 2 1 90 (sweep-limit g inp 1 0 40 (sweep-limit g inp 0 8 64 h)))))
+    ((r/Err m) (mix-str h m 0))))
+
+;; Exact stack, memo eviction, capture, memo-capture, and AST depth limits on nested, memoized, and left-recursive input.
+(def- vm-limit-digest () -> i64
+  (->> 19
+    (limit-digest "S <- <p: '(' S ')'> / <x: 'x'>\n" (cat (rep-str "(" 48) "x" (rep-str ")" 48)))
+    (limit-digest "S <- (A B C '1' / A B C '2' / B A C '3' / C A '4' / C B A '5')+\nA <- &'a' <a: .?>\nB <- !'a' <b: .>\nC <- <c: [a-c]>*\n"
+      "abc5acb4abcabc3ab2bca5")
+    (limit-digest "S <- T (';' T)*\nT <- (U ',' / U '.' / U)*\nU <- <u: V>\nV <- W\nW <- <w: [a-z] <d: [0-9]>?>\n" "a1,b2.c,d3;e,f4.g;h9")
+    (limit-digest "E <- <a: E '+' T> / <s: E '-' T> / T\nT <- <m: T '*' F> / F\nF <- '(' E ')' / <n: [0-9]>\n" "1+2*(3-4*5)-6*7+(8-9)*1")))
+
+;; Checks the VM golden digests, naming the first case that differs.
+(def- vm-golden-error () -> str
+  (cond
+    ((not (fx= (vm-fuzz-digest) 2746753893711680)) "FAIL: vm-fuzz-digest")
+    ((not (fx= (vm-scan-digest) 3127008745449946)) "FAIL: vm-scan-digest")
+    ((not (fx= (vm-literal-digest) 3427153988316286)) "FAIL: vm-literal-digest")
+    ((not (fx= (vm-rebuilt-digest) 1347545054683051)) "FAIL: vm-rebuilt-digest")
+    ((not (test-rebuilt-literals)) "FAIL: rebuilt-literal-match")
+    ((not (fx= (vm-growth-digest) 117461988645633)) "FAIL: vm-growth-digest")
+    ((not (fx= (vm-limit-digest) 2521513326952640)) "FAIL: vm-limit-digest")
+    (t "")))
+
 (def main () -> str
   (let* ((r-self (test-self-hosting))
          (r-lr (test-left-recursion))
@@ -1047,6 +1259,7 @@
          (ok-rr (test-fastplan-review-regressions))
          (ok-hb (test-hostile-boundary-seals))
          (ok-nc (test-nc-sweep-tall-chain))
+         (vm-err (vm-golden-error))
          (dig (mix-digest (mix-digest (cdr r-self) (cdr r-lr)) (mix-digest (cdr r-json) (cdr r-deep)))))
     (cond
       ((not (car r-self)) "FAIL: self-hosting")
@@ -1063,4 +1276,5 @@
       ((not ok-rr) "FAIL: fastplan-review-regressions")
       ((not ok-hb) "FAIL: hostile-boundary-seals")
       ((not ok-nc) "FAIL: nc-sweep-tall-chain")
+      ((not (equal vm-err "")) vm-err)
       (t (cat "ALL_TESTS_PASSED digest=" (str dig))))))
