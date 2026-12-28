@@ -1,0 +1,261 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Run the same ACR and native socket peer checks on Linux and Win64 at -O1 and -O2.
+;;; The ACR fixture uses ephemeral loopback listeners, peer lookup, write-side shutdown, reset recovery and actor I/O.
+;;; Native peers check POSIX/Winsock address and option semantics and supply reset and connected UDP operations.
+;;; WIN64_RUN, ALIEN_WINE or WINE select the runner, and WINESERVER selects its matching server.
+;;; WIN64_LINK accepts <obj> <exe>. Otherwise use LLD_LINK or lld-link with WIN64_IMPORT_LIBS or MinGW import libraries.
+;;; An invalid explicit tool or import library override fails even when Wine is optional.
+;;; Wine always runs with a private prefix next to the scratch directory. The supervisor owns both paths.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-or first-exe mingw-import-libs which-or-empty wine-server wine-skips-fail-p))
+
+;; Fixed fixture directory relative to the repository root.
+(def- fixtures () -> str
+  "tests/multi_target/fixtures/win64_acr_sockopts_parity")
+
+;; Find an explicit executable path or resolve a tool name on PATH.
+(def- executable ((name str)) -> str (!fs-ro !exec)
+  (if (s/contains name "/") (first-exe (list name)) (which-or-empty name)))
+
+;; Pick the first nonempty environment override.
+(def- override ((vars (list str))) -> str !exec
+  (if (null vars) ""
+    (let ((value (env-or (car vars) "")))
+      (if (equal value "") (override (cdr vars)) value))))
+
+;; Find the first unresolved explicit tool, including overrides hidden by precedence.
+(def- bad-tool-override ((vars (list str))) -> str (!fs-ro !exec)
+  (if (null vars) ""
+    (let ((value (env-or (car vars) "")))
+      (if (and (not (equal value "")) (equal (executable value) "")) (car vars)
+        (bad-tool-override (cdr vars))))))
+
+;; Check that every explicit import library names a regular file.
+(def- import-libs-exist-p ((libs (list str))) -> bool !fs-ro
+  (or (null libs) (and (sh/file-p (car libs)) (import-libs-exist-p (cdr libs)))))
+
+;; Return the explicit or discovered linker and its import libraries.
+(def- linker ((given (list str))) -> (list str) (!fs-ro !exec)
+  (let ((wrap (env-or "WIN64_LINK" "")))
+    (if (not (equal wrap "")) (let ((tool (executable wrap))) (if (equal tool "") nil (list tool)))
+      (let* ((lld (executable (env-or "LLD_LINK" "lld-link")))
+             (libs (if (pairp given) given
+                 (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc")
+                   (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil))))
+        (if (or (equal lld "") (null libs)) nil
+          (cons lld libs))))))
+
+;; Resolve the current suite PID and its caller before launching the supervisor.
+(def- status-field ((status str) (name str)) -> str
+  (let ((i (s/index-of status (cat "\n" name ":"))))
+    (if (fx< i 0) "" (car (s/split-ws (sub status (fx+ i (fx+ 2 (len name))) (len status)))))))
+
+;; Own both temp directories and the worker process group. When alien-run is killed alone it leaves the suite alive,
+;; so check its original caller as well. A detached session keeps the supervisor alive during group cancellation.
+(def- supervisor () -> str
+  (cat
+    "set -u\n"
+    "suite=$1 caller=$2 program=$3 wine=$4 server=$5; shift 5\n"
+    "scratch= prefix= worker=\n"
+    "alive() { local line; while IFS= read -r line; do case $line in State:*) [[ $line != *$'\\t'Z* && $line != *$'\\t'X* ]]; return ;; esac; done < \"/proc/$1/status\"; return 1; } 2>/dev/null\n"
+    "cleanup() {\n"
+    "  local rc=$? k=0 w=0; trap - EXIT; trap '' HUP INT TERM PIPE\n"
+    "  if [[ -n $worker ]]; then\n"
+    "    kill -TERM -- \"-$worker\" 2>/dev/null || :\n"
+    "    for ((i=0; i<20; ++i)); do kill -0 -- \"-$worker\" 2>/dev/null || break; sleep 0.1; done\n"
+    "    kill -KILL -- \"-$worker\" 2>/dev/null || :\n"
+    "    wait \"$worker\" 2>/dev/null || :\n"
+    "  fi\n"
+    "  if [[ -n $prefix ]]; then\n"
+    "    WINEPREFIX=$prefix timeout -k 5 20 \"$server\" -k >/dev/null 2>&1 || k=$?\n"
+    "    WINEPREFIX=$prefix timeout -k 5 20 \"$server\" -w >/dev/null 2>&1 || w=$?\n"
+    "    if ((k <= 1 && w == 0)); then rm -r -- \"$prefix\" || rc=1\n"
+    "    else echo \"[FAIL] kept Wine prefix $prefix: wineserver -k rc=$k, -w rc=$w\" >&2; rc=1; fi\n"
+    "  fi\n"
+    "  if [[ -n $scratch ]]; then rm -r -- \"$scratch\" || rc=1; fi\n"
+    "  exit \"$rc\"\n"
+    "}\n"
+    "trap cleanup EXIT\n"
+    "trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; trap 'exit 141' PIPE\n"
+    "alive \"$suite\" && alive \"$caller\" || exit 143\n"
+    "root=$(cd -- \"${TMPDIR:-/tmp}\" && pwd -P) || exit 1\n"
+    "scratch=$(mktemp -d -- \"$root/alien-acr-sockopts.XXXXXXXX\") || exit 1\n"
+    "if [[ -n $wine ]]; then\n"
+    "  prefix=$(mktemp -d -- \"$root/alien-acr-sockopts-wine.XXXXXXXX\") || exit 1\n"
+    "  export WINEPREFIX=$prefix WINESERVER=$server WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='mscoree,mshtml='\n"
+    "fi\n"
+    "export TMPDIR=$scratch ALIEN_SOCKOPTS_WORKER=1 ALIEN_ACR_WORKERS=2\n"
+    "setsid \"$program\" --matrix \"$scratch\" \"$wine\" \"$@\" & worker=$!\n"
+    "while alive \"$worker\"; do\n"
+    "  alive \"$suite\" && alive \"$caller\" || exit 143\n"
+    "  sleep 0.1\n"
+    "done\n"
+    "wait \"$worker\"\n"))
+
+;; Run one process within the worker's process group and give it a deadline.
+(def- command-ok ((label str) (secs str) (cmd (list str))) -> bool (!exec !io)
+  (let ((r (sh/exec-cmd (append (list "timeout" "--foreground" "-k" "5" secs) cmd) "")))
+    (if (fx= (at r 0) 0) t
+      (progn (print (cat "[FAIL] " label " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) nil))))
+
+;; Check both endpoints in one run, directing Wine's inherited output descriptors to files.
+;; Bounded readiness observes the first line only, and the Alien driver checks the entire final transcript.
+(def- launch-pair () -> str
+  (cat
+    "set -u\n"
+    "out=$1 acr=$2 peer=$3 wine=$4; run=(); [[ -z $wine ]] || run=(\"$wine\")\n"
+    "pid= other=\n"
+    "cleanup() { for p in \"$pid\" \"$other\"; do if [[ -n $p ]]; then kill -TERM \"$p\" 2>/dev/null || :; wait \"$p\" 2>/dev/null || :; fi; done; }\n"
+    "trap cleanup EXIT; trap 'exit 143' HUP INT TERM\n"
+    ": >\"$out.acr.out\"\n"
+    "\"${run[@]}\" \"$acr\" </dev/null >\"$out.acr.out\" 2>\"$out.acr.err\" & pid=$!\n"
+    "for ((i=0; i<300; ++i)); do\n"
+    "  if read -r line <\"$out.acr.out\"; then\n"
+    "    line=${line%$'\\r'}\n"
+    "    if [[ $line =~ ^ready\\ ([1-9][0-9]{0,4})$ ]]; then port=${BASH_REMATCH[1]}; break; fi\n"
+    "    echo \"invalid ACR readiness: $line\" >&2; exit 1\n"
+    "  fi\n"
+    "  kill -0 \"$pid\" 2>/dev/null || break; sleep 0.05\n"
+    "done\n"
+    "[[ -n ${port:-} ]] && ((port <= 65535)) || { echo 'missing ACR readiness' >&2; exit 1; }\n"
+    "\"${run[@]}\" \"$peer\" \"$port\" </dev/null >\"$out.peer.out\" 2>\"$out.peer.err\" & other=$!\n"
+    "acr_rc=0 peer_rc=0; wait \"$other\" || peer_rc=$?; other=; wait \"$pid\" || acr_rc=$?; pid=\n"
+    "if ((acr_rc || peer_rc)); then echo \"ACR exit=$acr_rc, native peer exit=$peer_rc\" >&2; exit 1; fi\n"))
+
+;; Checked fixture transcript after removing the first (ephemeral port) line.
+(def- expected () -> str
+  (cat
+    "IPv4 ephemeral TCP addresses and native option round trips\n"
+    "IPv4 TCP shutdown, clean EOF, reverse payload\n"
+    "IPv4 100 TCP resets, stale handles refused, slot reused\n"
+    "IPv4 8 TCP echoes, connected/unconnected UDP, timeout and cancellation\n"
+    "IPv6 ephemeral TCP addresses and native option round trips\n"
+    "IPv6 TCP shutdown, clean EOF, reverse payload\n"
+    "IPv6 100 TCP resets, stale handles refused, slot reused\n"
+    "IPv6 8 TCP echoes, connected/unconnected UDP, timeout and cancellation\n"
+    "complete\n"))
+
+;; Permit the console's CRLF line endings while preserving every other byte.
+(def- transcript ((base str) (suffix str)) -> str (!fs-ro !try)
+  (s/replace-all (sh/read-file-or (cat base suffix) "") "\r\n" "\n"))
+
+;; A pass requires both programs to exit 0, complete their transcripts, and write no diagnostics.
+(def- check-pair ((label str) (base str) (acr str) (peer str) (wine str)) -> bool (!exec !fs-ro !try !io)
+  (let* ((ran (command-ok label "60" (list "/bin/bash" "-c" (launch-pair) "sockopts-pair" base acr peer wine)))
+         (out (transcript base ".acr.out")) (peer-out (transcript base ".peer.out"))
+         (acr-err (transcript base ".acr.err")) (peer-err (transcript base ".peer.err"))
+         (line (string-find out "\n" 0)))
+    (if (and ran (fx>= line 0) (equal (sub out (fx+ line 1) (len out)) (expected))
+          (equal peer-out "native peer complete\n") (equal acr-err "") (equal peer-err ""))
+      (progn (print (cat "[PASS] " label " IPv4/IPv6 TCP socket options, half-close, 200 resets, echo and UDP")) t)
+      (progn (print (cat "[FAIL] " label " transcript\n" out acr-err peer-out peer-err)) nil))))
+
+;; Compile one fixture at the selected optimization level and target.
+(def- compile-fixture ((src str) (opt str) (output str) (acr bool) (win bool)) -> bool (!exec !io)
+  (command-ok (cat "compile " output) "90"
+    (append (list "build/alien" "--lib-dir" "lib" opt "--file" src)
+      (if acr (list "--acr") nil)
+      (cond
+        (win (list "--target" "win64" "--out-obj" output))
+        (acr (list "--bin" output))
+        (t (list "--link-exe" output))))))
+
+;; Apply the normal Win64 ACR link flags when using lld-link directly.
+(def- link-fixture ((link (list str)) (obj str) (exe str)) -> bool (!exec !io)
+  (command-ok (cat "link " exe) "60"
+    (if (null (cdr link)) (append link (list obj exe))
+      (append (list (car link) "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib"
+                "/cetcompat" "/stack:8388608" (cat "/out:" exe) obj) (cdr link)))))
+
+;; Exercise the same assertions for both targets at one optimization level.
+(def- check-level ((dir str) (opt str) (wine str) (link (list str))) -> bool (!exec !fs-ro !try !io)
+  (let* ((base (cat dir "/" opt)) (acr-src (cat (fixtures) "/socket_checks.aln"))
+         (win-acr (cat base "-acr.obj")) (win-peer (cat base "-peer.obj"))
+         (acr (cat base "-acr")) (peer (cat base "-peer")))
+    (and
+      (compile-fixture acr-src opt acr t nil)
+      (compile-fixture (cat dir "/peer-linux.aln") opt peer nil nil)
+      (check-pair (cat "Linux " opt) (cat base "-linux") acr peer "")
+      (compile-fixture acr-src opt win-acr t t)
+      (compile-fixture (cat dir "/peer-win64.aln") opt win-peer nil t)
+      (or (equal wine "")
+        (and
+          (link-fixture link win-acr (cat acr ".exe"))
+          (link-fixture link win-peer (cat peer ".exe"))
+          (check-pair (cat "Win64 " opt) (cat base "-win64") (cat acr ".exe") (cat peer ".exe") wine))))))
+
+;; Initialize Wine before the two program launches, so first-run diagnostics cannot look like fixture output.
+(def- initialize-wine ((dir str) (wine str)) -> bool (!exec !io !fs-ro !try)
+  (or (equal wine "")
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                "exec timeout --foreground -k 5 90 \"$1\" wineboot --init </dev/null >\"$2/wineboot.out\" 2>\"$2/wineboot.err\""
+                "sockopts-wineboot" wine dir) "")))
+      (if (fx= (at r 0) 0) t
+        (progn
+          (print (cat "[FAIL] Wine initialization rc=" (str (at r 0)) "\n" (at r 2)
+            (transcript dir "/wineboot.out") (transcript dir "/wineboot.err")))
+          nil)))))
+
+;; Build the native peers with target-specific ABI declarations and one shared implementation.
+(def- assemble-peer ((dir str) (target str)) -> bool (!fs !fs-ro)
+  (write-file (cat dir "/peer-" target ".aln")
+    (cat (read-file (cat (fixtures) "/native_" target ".aln")) "\n" (read-file (cat (fixtures) "/native_peer.aln")))))
+
+;; Run inside the supervisor's private session and scratch directory.
+(def- matrix ((dir str) (wine str) (link (list str))) -> i64 (!exec !io !fs !fs-ro !try)
+  (if (and (assemble-peer dir "linux") (assemble-peer dir "win64")
+        (initialize-wine dir wine) (check-level dir "-O1" wine link) (check-level dir "-O2" wine link))
+    0 1))
+
+;; Discover tools before creating temporary paths. Hosted CI can run the Linux and COFF checks without Wine.
+(def- supervised-matrix ((strict bool) (suite str) (caller str) (given (list str))) -> i64 (!exec !io !fs-ro)
+  (let* ((choice (override (list "WIN64_RUN" "ALIEN_WINE" "WINE")))
+         (wine (if (equal choice "") (first-exe (list (which-or-empty "wine") (which-or-empty "wine64"))) (executable choice)))
+         (server (if (equal wine "") "" (wine-server wine)))
+         (link (if (and (not (equal wine "")) (not (equal server ""))) (linker given) nil))
+         (missing (cond ((equal wine "") "Wine") ((equal server "") "matching wineserver") ((null link) "Win64 linker and import libraries") (t "")))
+         (skipped (not (equal missing "")))
+         (self (or (sys-readlink "/proc/self/exe") "")))
+    (cond
+      ((or (equal self "") (equal suite "") (equal caller "") (equal caller "1"))
+       (print-err "[FAIL] cannot identify the suite and its caller") 1)
+      ((and skipped strict) (print-err (cat "[FAIL] " missing " unavailable")) 1)
+      (t
+        (let ((r (sh/exec-cmd
+                   (append (list "setsid" "-w" "/bin/bash" "-c" (supervisor) "sockopts-supervisor" suite caller self
+                             (if skipped "" wine) server) link) "")))
+          (if (equal (at r 1) "") nil (print (s/rstrip-nl (at r 1))))
+          (if (equal (at r 2) "") nil (print-err (s/rstrip-nl (at r 2))))
+          (cond
+            ((not (fx= (at r 0) 0)) (print (cat "[FAIL] socket parity supervisor rc=" (str (at r 0)))) 1)
+            (skipped
+             (print (cat "[SKIP] Win64 -O1/-O2 execution: " missing " unavailable"))
+             (print "PASSED-WITH-SKIPS win64_acr_sockopts_parity")
+             0)
+            (t (print "PASSED win64_acr_sockopts_parity: 4 passed, 0 failed, 0 skipped") 0)))))))
+
+;; Fail on a misconfigured override before allowing optional tool skips.
+(def- run-suite ((strict bool) (suite str) (caller str)) -> i64 (!exec !io !fs-ro)
+  (let* ((bad-tool (bad-tool-override (list "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER" "WIN64_LINK" "LLD_LINK")))
+         (imports (env-or "WIN64_IMPORT_LIBS" "")) (given (s/split-ws imports)))
+    (cond
+      ((not (equal bad-tool "")) (print-err (cat "[FAIL] " bad-tool " override names no executable")) 1)
+      ((and (not (equal imports "")) (or (null given) (not (import-libs-exist-p given))))
+       (print-err "[FAIL] WIN64_IMPORT_LIBS override must list existing files") 1)
+      (t (supervised-matrix strict suite caller given)))))
+
+;; Return 2 for unknown arguments and respect the shared hosted-CI skip policy.
+(def xa-cli-main () -> i64 (!exec !io !fs !fs-ro !try)
+  (let* ((status (read-file "/proc/self/status")) (suite (status-field status "Pid")) (caller (status-field status "PPid"))
+         (given (cdr (sys-argv))) (args (if (equal (car given) "--") (cdr given) given))
+         (mandatory (equal args (list "--no-skip"))))
+    (cond
+      ((and (equal (env-or "ALIEN_SOCKOPTS_WORKER" "") "1") (equal (car args) "--matrix"))
+       (matrix (nth 1 args) (nth 2 args) (cdr (cdr (cdr args)))))
+      ((or (null args) mandatory)
+       (run-suite
+         (wine-skips-fail-p mandatory (env-or "ALIEN_REQUIRE_WINE" "") (env-or "ALIEN_NO_SKIP" "") (env-or "CI" ""))
+         suite caller))
+      (t (print-err "usage: win64_acr_sockopts_parity_test.aln [--no-skip]") 2))))

@@ -1,0 +1,232 @@
+;;; The same ACR networking assertions run on Linux and Win64.
+;;; A separate native peer supplies Winsock/POSIX controls absent from acr_net.
+
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+
+;; Name the failed assertion in the fixture transcript.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "ACR socket parity: " label))))
+
+;; Require an ACR descriptor before using it.
+(def- stream ((fd (? i64))) -> i64
+  (if (null fd) (error "ACR socket parity: TCP connect or accept failed") fd))
+
+;; Require a nonzero port from a port-zero bind.
+(def- bound ((lp (? (pair i64 i64)))) -> (pair i64 i64)
+  (if (and (pairp lp) (fx> (cdr lp) 0) (fx<= (cdr lp) 65535)) lp
+    (error "ACR socket parity: ephemeral bind failed")))
+
+;; Select the loopback host for a family.
+(def- host ((v6 bool)) -> str
+  (if v6 "::1" "127.0.0.1"))
+
+;; Open an ACR TCP listener on the loopback interface.
+(def- listener ((v6 bool)) -> (pair i64 i64) !io
+  (bound (if v6 (net/acr-tcp6-listen-opt 0) (net/acr-tcp-listen-opt 0))))
+
+;; Connect one ACR client in the requested address family.
+(def- connect-acr ((v6 bool) (port i64)) -> i64 !io
+  (stream (if v6 (net/acr-tcp6-connect-opt (host v6) port 5000)
+      (net/acr-tcp-connect-opt (host v6) port 5000))))
+
+;; Raw ACR write-side shutdown operation, also used by t_web_sendfile_live.aln.
+(def- __acr_rt_tcp_write ((fd i64) (spec (tuple i64 str i64 i64 str)) (timeout-ms i64)) -> (? i64) !io
+  (if (fx= (sys-time-ns) timeout-ms) (fx+ fd (at spec 0)) nil))
+
+;; Read exactly the specified length, since TCP can split even a short message.
+(def- read-exact ((fd i64) (left i64) (parts (list str))) -> str !io
+  (if (fx= left 0) (bytes-concat (reverse parts))
+    (let ((data (net/acr-tcp-read-opt fd left 5000)))
+      (if (or (null data) (fx= (len data) 0)) (error "ACR socket parity: short stream read")
+        (read-exact fd (fx- left (len data)) (cons data parts))))))
+
+;; Verify a whole ACR write.
+(def- write-all ((fd i64) (data str)) -> bool !io
+  (check "short stream write" (equal (net/acr-tcp-write-opt fd data 5000) (len data))))
+
+;; Exercise ACR shutdown in both directions and prove that EOF and nil are distinct.
+(def- half-close ((v6 bool)) -> bool !io
+  (let* ((lp (listener v6)) (client (connect-acr v6 (cdr lp)))
+         (server (stream (net/acr-tcp-accept-opt (car lp) 5000))))
+    (check "ACR client peer address matches listener" (equal (net/acr-tcp-peer-addr client) (endpoint v6 (cdr lp))))
+    (write-all client "before-fin")
+    (check "shutdown client write" (equal (__acr_rt_tcp_write client (vec 6 "" 0 0 "") 0) 0))
+    (check "bytes before FIN" (equal (read-exact server 10 nil) "before-fin"))
+    (check "server sees clean EOF" (equal (net/acr-tcp-read-opt server 1 5000) ""))
+    (check "server sees repeatable EOF" (equal (net/acr-tcp-read-opt server 1 5000) ""))
+    (write-all server "after-fin")
+    (check "reverse direction remains open" (equal (read-exact client 9 nil) "after-fin"))
+    (check "shutdown server write" (equal (__acr_rt_tcp_write server (vec 6 "" 0 0 "") 0) 0))
+    (check "client sees clean EOF" (equal (net/acr-tcp-read-opt client 1 5000) ""))
+    (check "half-close handles close"
+      (and (net/acr-tcp-close server) (net/acr-tcp-close client) (net/acr-tcp-close (car lp))))))
+
+;; Format the ACR peer address, including IPv6 brackets, without using an ephemeral value as a golden answer.
+(def- endpoint ((v6 bool) (port i64)) -> str
+  (cat (if v6 "[::1]" "127.0.0.1") ":" (str port)))
+
+;; Announce a port to the peer over the already established control stream.
+(def- send-port ((ctl i64) (port i64)) -> bool !io
+  (let ((digits (str port)))
+    (write-all ctl (cat (sub "00000" (len digits) 5) digits))))
+
+;; Read back the peer's local port for an independent address check.
+(def- receive-port ((ctl i64)) -> i64 !io
+  (let ((port (int (read-exact ctl 5 nil))))
+    (check "native peer port" (and (fx> port 0) (fx<= port 65535)))
+    port))
+
+;; A port-zero listener must be reachable and its accepted stream must carry the native peer's address.
+(def- names ((ctl i64) (v6 bool)) -> bool !io
+  (let ((l (listener v6)))
+    (send-port ctl (cdr l))
+    (let* ((a (stream (net/acr-tcp-accept-opt (car l) 5000))) (local (receive-port ctl)))
+      (check "ACR getpeername matches native getsockname" (equal (net/acr-tcp-peer-addr a) (endpoint v6 local)))
+      (check "orderly peer close is EOF" (equal (net/acr-tcp-read-opt a 1 5000) ""))
+      (check "name and option handles close" (and (net/acr-tcp-close a) (net/acr-tcp-close (car l)))))))
+
+;; Low 20 bits identify the ACR directory slot on both platforms.
+(def- slot ((fd i64)) -> i64
+  (fxand fd 1048575))
+
+;; Drive 100 resets in one process. Each successor must reuse the previous slot with a new generation.
+(def- resets ((ctl i64) (l (pair i64 i64)) (i i64) (previous i64)) -> bool !io
+  (if (fx= i 100) t
+    (let ((a (stream (net/acr-tcp-accept-opt (car l) 5000))))
+        (if (fx= i 0) nil
+          (progn
+            (check "reactor reuses released slot with a new generation"
+              (and (fx= (slot a) (slot previous)) (not (fx= a previous))))
+            (check "stale generation cannot close successor" (not (net/acr-tcp-close previous)))))
+        (if (fx= (fxand i 1) 1) (write-all a "r") nil)
+        (write-all ctl "r")
+        (check "native peer has aborted" (equal (read-exact ctl 1 nil) "R"))
+        (let* ((start (net/acr-monotonic-ns)) (result (net/acr-tcp-read-opt a 1 10000))
+               (elapsed (fx- (net/acr-monotonic-ns) start)))
+          (check (cat "reset must return nil before the deadline at cycle " (str i))
+            (and (null result) (fx< elapsed 5000000000))))
+        (check "write after reset returns nil" (null (net/acr-tcp-write-opt a "lost" 5000)))
+        (check "release reset handle" (net/acr-tcp-close a))
+        (resets ctl l (fx+ i 1) a))))
+
+;; Echo one framed request on its own ACR actor.
+(def- echo ((fd i64) (parent pid)) -> bool (!io !actors)
+  (write-all fd (read-exact fd 7 nil))
+  (check "echo server close" (net/acr-tcp-close fd))
+  (send parent 'echoed)
+  t)
+
+;; Accept all clients and hand each connection to a separate actor.
+(def- accept-echo ((lfd i64) (parent pid) (remaining i64)) -> bool (!io !actors)
+  (if (fx= remaining 0) t
+    (progn
+      (spawn echo (list (stream (net/acr-tcp-accept-opt lfd 5000)) parent))
+      (accept-echo lfd parent (fx- remaining 1)))))
+
+;; Hold every client at a barrier before echoing its own data.
+(def- echo-client ((v6 bool) (port i64) (parent pid) (id i64)) -> bool (!io !actors)
+  (let* ((fd (connect-acr v6 port)) (payload (cat "echo-" (str id) "!")))
+    (send parent 'connected)
+    (check "echo client barrier" (recv-match ('go t) ((:after 10000) nil)))
+    (write-all fd payload)
+    (check "echo payload matches client" (equal (read-exact fd 7 nil) payload))
+    (check "echo client close" (net/acr-tcp-close fd))
+    (send parent 'received)
+    t))
+
+;; Launch eight pairs, keeping the PIDs to release the barrier.
+(def- clients ((v6 bool) (port i64) (parent pid) (i i64) (pids (list pid))) -> (list pid) (!io !actors)
+  (if (fx= i 8) pids
+    (clients v6 port parent (fx+ i 1) (cons (spawn echo-client (list v6 port parent i)) pids))))
+
+;; Release all clients together.
+(def- release-clients ((pids (list pid))) -> bool !actors
+  (if (null pids) t (progn (send (car pids) 'go) (release-clients (cdr pids)))))
+
+;; Count both sides of each exchange using selective receive.
+(def- echo-notices ((want sym) (remaining i64)) -> bool !actors
+  (if (fx= remaining 0) t
+    (progn
+      (check (cat "missing echo notice " (str want)) (recv-match (msg :when (eq msg want) t) ((:after 10000) nil)))
+      (echo-notices want (fx- remaining 1)))))
+
+;; Run one indefinite reactor wait until its actor is stopped.
+(def- udp-waiter ((fd i64) (parent pid)) -> bool (!io !actors)
+  (send parent 'waiting)
+  (net/acr-udp-recv-from-opt fd 64 -1)
+  (send parent 'returned)
+  (recv)
+  nil)
+
+;; Cancel a parked UDP actor, keeping the socket open for the successor.
+(def- cancel-receiver ((fd i64) (parent pid)) -> bool (!io !actors)
+  (let ((p (spawn udp-waiter (list fd parent))))
+    (monitor p)
+    (check "UDP receiver starts" (recv-match ('waiting t) ((:after 5000) nil)))
+    (check "UDP receiver still parked" (recv-match ('returned nil) ((:after 20) t)))
+    (sup/exit-actor p 'kill)
+    (check "UDP receiver cancelled" (recv-match ((list 'down who 'error) :when (equal who p) t) ((:after 5000) nil)))))
+
+;; Run the unconnected ACR receiver against a connected native peer while TCP echo actors are live.
+(def- udp-exchange ((ctl i64) (v6 bool) (parent pid)) -> bool (!io !actors)
+  (let* ((ip (host v6)) (u (bound (net/acr-udp-bind-opt ip 0))) (decoy (bound (net/acr-udp-bind-opt ip 0)))
+         (start (net/acr-monotonic-ns)) (idle (net/acr-udp-recv-from-opt (car u) 64 40))
+         (elapsed (fx- (net/acr-monotonic-ns) start)))
+    (check "UDP idle receive times out" (and (null idle) (fx>= elapsed 39000000) (fx< elapsed 5000000000)))
+    (cancel-receiver (car u) (self))
+    (send parent 'udp-ready)
+    (check "UDP barrier" (recv-match ('go t) ((:after 10000) nil)))
+    (send-port ctl (cdr u))
+    (let ((port (receive-port ctl)))
+      (check "UDP receive after timeout and cancellation"
+        (equal (net/acr-udp-recv-from-opt (car u) 64 5000) (list "udp" ip port)))
+      (check "decoy datagram sent to connected peer"
+        (equal (net/acr-udp-send-to-opt (car decoy) ip port "bad" 5000) 3))
+      (check "unconnected ACR UDP response"
+        (equal (net/acr-udp-send-to-opt (car u) ip port "ack" 5000) 3))
+      (check "native peer received only the intended datagram" (equal (read-exact ctl 1 nil) "U"))
+      (check "UDP handles close" (and (net/acr-udp-close (car decoy)) (net/acr-udp-close (car u)))))
+    (send parent 'udp-done)
+    t))
+
+;; Hold TCP and UDP actors at a barrier, then let both transports exchange data independently.
+(def- concurrent-loopback ((ctl i64) (v6 bool) (l (pair i64 i64))) -> bool (!io !actors)
+  (let* ((me (self)) (start (net/acr-monotonic-ns)) (idle (net/acr-tcp-accept-opt (car l) 40))
+         (elapsed (fx- (net/acr-monotonic-ns) start)))
+    (check "idle accept times out" (and (null idle) (fx>= elapsed 39000000) (fx< elapsed 5000000000)))
+    (spawn accept-echo (list (car l) me 8))
+    (let ((pids (clients v6 (cdr l) me 0 nil)) (udp (spawn udp-exchange (list ctl v6 me))))
+      (echo-notices 'connected 8)
+      (echo-notices 'udp-ready 1)
+      (send udp 'go)
+      (release-clients pids)
+      (echo-notices 'received 8)
+      (echo-notices 'echoed 8)
+      (echo-notices 'udp-done 1))))
+
+;; Run the same assertions for an entire address family and print stable evidence.
+(def- family ((ctl i64) (v6 bool)) -> bool (!io !actors)
+  (let ((tag (if v6 "IPv6" "IPv4")) (l (listener v6)))
+    (names ctl v6)
+    (print (cat tag " ephemeral TCP addresses and native option round trips"))
+    (half-close v6)
+    (print (cat tag " TCP shutdown, clean EOF, reverse payload"))
+    (send-port ctl (cdr l))
+    (resets ctl l 0 -1)
+    (print (cat tag " 100 TCP resets, stale handles refused, slot reused"))
+    (concurrent-loopback ctl v6 l)
+    (check "listener closes after recovery echo" (net/acr-tcp-close (car l)))
+    (print (cat tag " 8 TCP echoes, connected/unconnected UDP, timeout and cancellation"))
+    t))
+
+;; Publish a loopback control port, complete both families, and close the control stream.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let ((l (listener nil)))
+    (print (cat "ready " (str (cdr l))))
+    (let ((ctl (stream (net/acr-tcp-accept-opt (car l) 15000))))
+      (family ctl nil)
+      (family ctl t)
+      (check "control handles close" (and (net/acr-tcp-close ctl) (net/acr-tcp-close (car l))))))
+  (print "complete")
+  0)

@@ -1,0 +1,17 @@
+;;; Linux ABI boundary for the native loopback peer.
+
+(extern-c linux-socket "socket" ((family i32) (kind i32) (proto i32)) -> i32)
+(extern-c native-close "close" ((fd i32)) -> i32)
+
+;; Return a signed file descriptor or -1.
+(def- native-socket ((family i64) (kind i64) (proto i64)) -> i64 !ffi
+  (linux-socket family kind proto))
+
+;; POSIX uses Linux socket constants, timeval, and two native ints for linger.
+(def- native-windows-p () -> bool nil)
+
+;; POSIX sockets need no process setup.
+(def- native-start () -> bool t)
+
+;; POSIX sockets need no process teardown.
+(def- native-stop () -> bool t)
