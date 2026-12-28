@@ -575,6 +575,9 @@
     "tests/touch/cli_mods/native_eject_fs.aln"
     "tests/touch/cli_mods/alienpic.aln"
     "tests/touch/cli_mods/ios_package.aln"
+    "tests/touch/cli_mods/ios_pkg_driver.aln"
+    "tests/touch/unit/wave2a_vm_driver.aln"
+    "tests/touch/str_prefix/str_prefix_public_helpers.aln"
     "tests/touch/unit/wave1a_mods/common.aln"
     "tests/touch/unit/wave1a_mods/math_layout.aln"
     "tests/touch/unit/wave1a_mods/reconcile.aln"
@@ -585,7 +588,7 @@
     "tests/touch/unit/wave1a_mods/scroll.aln"
     "tests/touch/unit/wave1a_mods/hardening.aln"))
 
-;; List every mobile-adjacent .aln source file under lib/touch,
+;; List every mobile-adjacent .aln and .als source file under lib/touch,
 ;; examples/touch, tests/touch, bench/touch, and bench/touch/workloads
 ;; so alien-fmt --check enforces formatting on the full surface (Neon L1).
 (def- all-mobile-aln-files () -> (list str) !fs-ro

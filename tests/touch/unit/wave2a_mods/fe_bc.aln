@@ -8,6 +8,69 @@
   (import wave2a_mods.plf)
   (export test-fe-bc)
 
+  ;; Compile the Pure-Alien VM driver and Typed Alien-S leaves, then run.
+  (def- run-vm-driver ((dir str)) -> i64 (!io !exec)
+    (let* ((drv-o (cat dir "/wave2a_vm_driver.o"))
+           (bin-path (cat dir "/verify_bc"))
+           (core-o (cat dir "/am_core_leaf_s.o"))
+           (aot-o (cat dir "/am_core_aot_leaf_s.o"))
+           (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+           (lay-o (cat dir "/am_layout_leaf_s.o"))
+           (rec-o (cat dir "/am_reconcile_leaf_s.o"))
+           (delta-o (cat dir "/am_reload_leaf_s.o"))
+           (codec-o (cat dir "/am_codec_leaf_s.o"))
+           (vm-o (cat dir "/am_vm_leaf_s.o"))
+           (os (car (cdr (sys-exec (list "uname" "-s") ""))))
+           (m (car (cdr (sys-exec (list "uname" "-m") ""))))
+           (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
+                      ((or (>= (string-find m "aarch64" 0) 0) (>= (string-find m "arm64" 0) 0)) "aarch64-linux")
+                      (t "x86-64-linux")))
+           (drv-res (sys-exec (list "build/alien" "--target" tgt "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
+                                    "--strict-types" "--caps" "ffi,io" "-O2"
+                                    "--file" "tests/touch/unit/wave2a_vm_driver.aln" "--out-obj" drv-o) ""))
+           (lf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
+           (af-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
+           (rf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
+           (rec (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec-o) ""))
+           (yf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
+           (df-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                   "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o) ""))
+           (vf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o) ""))
+           (cf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                   "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) ""))
+           (f1 (check "vm-driver-obj-compile" (= (car drv-res) 0)))
+           (f2 (check "vm-driver-core-leaf-compile"
+                      (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)
+                           (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0) (= (car cf-res) 0))))
+           (f3 (check "vm-driver-leaf-compile" (= (car vf-res) 0)))
+           (cc-res (if (= (+ f1 f2 f3) 0)
+                     (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
+                                     drv-o "tests/touch/touch_test_abi.c"
+                                     "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                                     "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+                                     "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
+                                     core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o
+                                     "-lm" "-lpthread" "-o" bin-path) "")
+                     (list 1 "" "skip")))
+           (f4 (check "vm-driver-link" (= (car cc-res) 0)))
+           (run-res (if (= (car cc-res) 0) (sys-exec (list bin-path dir) "") (list 1 "" "skip")))
+           (f5 (check "vm-driver-run"
+                      (and (= (car run-res) 0)
+                           (equal (cadr run-res) "[PASS] Wave2A live AMBC verifier and VM\n"))))
+           (fails (+ f1 f2 f3 f4 f5)))
+      (if (> fails 0)
+        (cond ((not (= (car drv-res) 0)) (print-err (nth 2 drv-res)))
+              ((not (= (car cc-res) 0)) (print-err (nth 2 cc-res)))
+              ((not (= (car run-res) 0)) (print-err (cat (cadr run-res) (nth 2 run-res)))))
+        nil)
+      fails))
+
   ;; Run all frontend positive/negative checks and live C AMBC verifier + VM execution checks.
   (def test-fe-bc ((dir str)) -> i64 (!io !fs !exec)
     (let* ((fails 0)
@@ -49,72 +112,14 @@
            (fails (+ fails (check "fe-counter-ok" (fe/fe-ok? fe-ctr))))
            (fails (+ fails (check "fe-schema-hex-16" (= (len (fe/fe-schema-hash-hex (fe/fe-ok-mir fe-ctr))) 16))))
            (fails (+ fails (check "fe-emit-native-nonempty" (> (len (fem/fe-emit-native-alien (fe/fe-ok-mir fe-ctr))) 20))))
-           ;; Emit all 6 AMBC v1 modules to scratch dir.
+           ;; Emit all 6 AMBC v1 modules to scratch dir and verify via Pure-Alien VM driver.
            (fails (+ fails (emit-to-file "counter" (src-counter) (cat dir "/app_counter.ambc"))))
            (fails (+ fails (emit-to-file "nul_str" (src-nul-str) (cat dir "/app_nul_str.ambc"))))
            (fails (+ fails (emit-to-file "lazylist" (src-lazylist) (cat dir "/app_lazylist.ambc"))))
            (fails (+ fails (emit-to-file "migrate" (src-migrate) (cat dir "/app_migrate.ambc"))))
            (fails (+ fails (emit-to-file "fib" (src-fib) (cat dir "/app_fib.ambc"))))
            (fails (+ fails (emit-to-file "inftail" (src-inftail) (cat dir "/app_inftail.ambc"))))
-           ;; Compile and run C verifier + VM execution driver.
-           (c-path (cat dir "/verify_bc.c"))
-           (bin-path (cat dir "/verify_bc"))
-           (core-o (cat dir "/am_core_leaf_s.o"))
-           (aot-o (cat dir "/am_core_aot_leaf_s.o"))
-           (rl-o (cat dir "/am_core_reload_leaf_s.o"))
-           (lay-o (cat dir "/am_layout_leaf_s.o"))
-           (delta-o (cat dir "/am_reload_leaf_s.o"))
-           (vm-o (cat dir "/am_vm_leaf_s.o"))
-           (os (car (cdr (sys-exec (list "uname" "-s") ""))))
-           (m (car (cdr (sys-exec (list "uname" "-m") ""))))
-           (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
-                      ((or (>= (string-find m "aarch64" 0) 0) (>= (string-find m "arm64" 0) 0)) "aarch64-linux")
-                      (t "x86-64-linux")))
-           (lf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                   "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
-           (af-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                   "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
-           (rf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                   "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
-           (rec-o (cat dir "/am_reconcile_leaf_s.o"))
-           (rec (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec-o) ""))
-           (yf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
-                                   "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
-           (df-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                   "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o) ""))
-           (vf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                   "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o) ""))
-           (codec-o (cat dir "/am_codec_leaf_s.o"))
-           (cf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                   "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) ""))
-           (fails (+ fails (check "c-driver-core-leaf-compile"
-                                  (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)
-                                       (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0) (= (car cf-res) 0)))))
-           (fails (+ fails (check "c-driver-vm-leaf-compile" (= (car vf-res) 0))))
-           (_ (write-file c-path (c-driver-src)))
-           (cc-res (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                   "-Iext/touch/core"
-                                   c-path
-                                   "ext/touch/core/am_codec.c"
-                                   "ext/touch/core/am_layout.c"
-                                   "ext/touch/core/am_reconcile.c"
-                                   "ext/touch/core/am_reload.c"
-                                   "ext/touch/core/am_runtime.c"
-                                   "ext/touch/core/am_vm.c"
-                                   core-o
-                                   aot-o
-                                   rl-o
-                                   lay-o rec-o delta-o
-                                   codec-o
-                                   vm-o
-                                   "-o" bin-path)
-                             ""))
-           (fails (+ fails (check "c-driver-compile" (= (car cc-res) 0))))
-           (run-res (if (= (car cc-res) 0)
-                      (sys-exec (list bin-path dir) "")
-                      (cons 1 "skip")))
-           (fails (+ fails (check "c-driver-run" (= (car run-res) 0))))
+           (fails (+ fails (run-vm-driver dir)))
            ;; Wave 19D: duplicate/non-final case defaults & colliding struct accessors fail closed.
            (bad-dup-def (fe/fe-compile "(struct State (n i64))\n(def init () -> State (make-State (case 0 (else 1) (else 2))))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
            (bad-mid-def (fe/fe-compile "(struct State (n i64))\n(def init () -> State (make-State (case 9 (else 1) (9 2))))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
@@ -135,8 +140,6 @@
         (progn (print "[PASS] test_wave2a_fe_bc: all frontend, AMBC verify, and VM execution checks passed") 0)
         (progn
           (print (cat "[FAIL] test_wave2a_fe_bc: " (str fails) " failure(s)"))
-          (print (cat "cc-rc: " (str (car cc-res))))
-          (print (cat "run-rc: " (str (car run-res))))
           1))))
 
   ;; Build a 33-node diamond DAG (Node0..Node32) where each node has two fields referencing its predecessor.

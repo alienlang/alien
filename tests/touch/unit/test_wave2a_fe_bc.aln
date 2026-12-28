@@ -6,7 +6,7 @@
 (import wave2a_mods.reader_depth)
 (import wave2a_mods.str_prefix)
 
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let ((args (cdr (sys-argv))))
     (if (= (len args) 1)
       (let ((f1 (test-fe-bc (car args)))

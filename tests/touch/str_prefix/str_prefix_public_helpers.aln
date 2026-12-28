@@ -1,0 +1,45 @@
+;;; Exhaustive Pure-Alien oracle for the public helpers and macros in am_aot_rt.h.
+(extern-c wrap "sp_layout_wrap" ((f u32)) -> u32)
+(extern-c align-content "sp_layout_align_content" ((f u32)) -> u32)
+(extern-c rtl "sp_layout_rtl" ((f u32)) -> u32)
+(extern-c pack "sp_layout_pack" ((w u32) (c u32) (r u32)) -> u32)
+(extern-c public-facts "sp_public_facts" ((fill u32) (out c-ptr)) -> void)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Poison all nine 8-byte output cells with 0x77 and verify public header macros and layout_flags ABI.
+(def- check-facts () -> bool !ffi
+  (let ((out (c-malloc 72)))
+    (if (= out 0) nil
+      (progn
+        (ffi-memset out 119 72)
+        (public-facts 511 out)
+        (let ((ok (and (= (ffi-read-u64 out 0) 7)
+                       (= (ffi-read-u64 out 8) 1)
+                       (= (ffi-read-u64 out 16) 9)
+                       (= (ffi-read-u64 out 24) 17)
+                       (= (ffi-read-u64 out 32) 1)
+                       (= (ffi-read-u64 out 40) 60)
+                       (= (ffi-read-u64 out 48) 59)
+                       (= (ffi-read-u64 out 56) 1)
+                       (= (ffi-read-u64 out 64) 255))))
+          (c-free out)
+          ok)))))
+
+;; Cover all byte inputs, including the high bits that each u8 parameter and pack argument must ignore.
+(def- check-byte ((f i64)) -> i64 (!ffi !io)
+  (if (= f 256) (progn (print "[PASS] public layout flag helpers: all 256 bytes") 0)
+    (let ((w (wrap f)) (c (align-content f)) (r (rtl f)) (hi (+ f 256)))
+      (if (and (= w (mod f 4)) (= c (mod (/ f 4) 8)) (= r (mod (/ f 32) 2))
+               (= (wrap hi) w) (= (align-content hi) c) (= (rtl hi) r)
+               (= (pack w c r) (mod f 64))
+               (= (pack f 0 0) (mod f 4)) (= (pack 0 f 0) (* (mod f 8) 4))
+               (= (pack 0 0 f) (* (mod f 2) 32)))
+        (check-byte (+ f 1))
+        (progn (print (cat "[FAIL] public layout flag helpers: byte " (str f))) 1)))))
+
+;; Run the constant/field ABI checks and exhaustive 256-byte helper oracle.
+(def main () -> i64 (!ffi !io)
+  (if (check-facts)
+    (check-byte 0)
+    (progn (print "[FAIL] public layout flag helpers: header facts") 1)))

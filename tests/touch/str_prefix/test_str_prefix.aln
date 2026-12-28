@@ -126,17 +126,57 @@
            (must-fail (at f 0) "VM" (list bin (cat dir "/app.ambc") "1000")) 1)
          (run-faults clang dir text (cdr fs) objs)))))
 
-;; Layout helpers of the public header that the core itself does not use. Hosts and apps may, so they stay.
-(def- check-public-helpers ((clang str) (dir str)) -> i64 (!io !fs !exec)
-  (let ((src (cat dir "/public.c")) (bin (cat dir "/public")))
-    (write-file src
-      (cat "#include \"am_aot_rt.h\"\nint main(void) {\n"
-           "  for (uint32_t f = 0; f < 256; ++f) {\n    uint8_t b = (uint8_t)f, w = am_layout_flags_wrap(b), c = am_layout_flags_align_content(b), r = am_layout_flags_rtl(b);\n"
-           "    if (w != f % 4 || c != f / 4 % 8 || r != f / 32 % 2 || am_layout_flags_pack(w, c, r) != f % 64) return 3;\n"
-           "    if (am_layout_flags_pack(b, 0, 0) != f % 4 || am_layout_flags_pack(0, b, 0) != f % 8 * 4 || am_layout_flags_pack(0, 0, b) != f % 2 * 32) return 4;\n  }\n"
-           "  return 0;\n}\n"))
-    (if (all-ok "helpers of the public header" (list (append (cc-base clang) (list "-O2" "-fsanitize=undefined" "-fsanitize-trap=undefined" src "-o" bin)) (list bin)))
-      (ok "helpers of the public header") 1)))
+;; Call the public header's inline layout helpers and read raw ABI constants/field layout.
+(def- public-helpers-c () -> str
+  (cat "#include \"am_aot_rt.h\"\n"
+       "uint32_t sp_layout_wrap(uint32_t f) {\n"
+       "    uint8_t (*fn)(uint8_t) = am_layout_flags_wrap;\n"
+       "    (void)fn;\n"
+       "    return am_layout_flags_wrap(f);\n"
+       "}\n"
+       "uint32_t sp_layout_align_content(uint32_t f) {\n"
+       "    uint8_t (*fn)(uint8_t) = am_layout_flags_align_content;\n"
+       "    (void)fn;\n"
+       "    return am_layout_flags_align_content(f);\n"
+       "}\n"
+       "uint32_t sp_layout_rtl(uint32_t f) {\n"
+       "    uint8_t (*fn)(uint8_t) = am_layout_flags_rtl;\n"
+       "    (void)fn;\n"
+       "    return am_layout_flags_rtl(f);\n"
+       "}\n"
+       "uint32_t sp_layout_pack(uint32_t w, uint32_t c, uint32_t r) {\n"
+       "    uint8_t (*fn)(uint8_t, uint8_t, uint8_t) = am_layout_flags_pack;\n"
+       "    (void)fn;\n"
+       "    return am_layout_flags_pack(w, c, r);\n"
+       "}\n"
+       "void sp_public_facts(uint32_t fill, uint64_t *out) {\n"
+       "    AmLayoutStyle s;\n"
+       "    uint8_t *fp = &s.layout_flags;\n"
+       "    *fp = fill;\n"
+       "    out[0] = AM_TAG_MASK;\n"
+       "    out[1] = AM_NIL;\n"
+       "    out[2] = AM_FALSE;\n"
+       "    out[3] = AM_TRUE;\n"
+       "    out[4] = AM_OBJ_FLAG_FROZEN;\n"
+       "    out[5] = sizeof(AmLayoutStyle);\n"
+       "    out[6] = offsetof(AmLayoutStyle, layout_flags);\n"
+       "    out[7] = sizeof(s.layout_flags);\n"
+       "    out[8] = s.layout_flags;\n"
+       "}\n"))
+
+;; Build the header client from stdin; the exhaustive oracle stays in Alien.
+(def- check-public-helpers ((clang str) (dir str) (tgt str)) -> i64 (!io !exec)
+  (let* ((obj (cat dir "/public.o")) (driver (cat dir "/public_driver.o")) (bin (cat dir "/public"))
+         (built (sh/exec-cmd (append (cc-base clang) (list "-O2" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                                          "-x" "c" "-c" "-" "-o" obj)) (public-helpers-c))))
+    (cond
+      ((not (= (at built 0) 0)) (fail (cat "helpers of the public header:\n" (at built 2))))
+      ((not (all-ok "helpers of the public header"
+              (list (driver-cmd tgt "str_prefix_public_helpers" driver) (list clang driver obj "-o" bin)))) 1)
+      (t (let ((r (sh/exec-cmd (list bin) "")))
+           (if (and (= (at r 0) 0) (equal (at r 1) "[PASS] public layout flag helpers: all 256 bytes\n"))
+             (ok "public layout flag helpers: all 256 bytes")
+             (fail (cat "helpers of the public header:\n" (at r 1) (at r 2)))))))))
 
 ;; The verifier as it was before both operators: six string operations and their arities.
 (def- old-verifier ((text str)) -> str !try (swap (swap text "(if (= op 27) 8 17)" "(if (= op 27) 6 17)") "0xe7a5" "0x7a5"))
@@ -175,7 +215,7 @@
          (must-fail "strict slice in the C11 app" "C11 AOT slice" (list (cat bin "_strict") bc "1000"))
          (run-faults clang dir (read-file "ext/touch/core/am_vm.c") (faults) objs)
          (check-old-vm clang dir htgt objs)
-         (check-public-helpers clang dir)))))
+         (check-public-helpers clang dir htgt)))))
 
 (def- map-list ((f (fn (str) (list str))) (xs (list str))) -> (list (list str))
   (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
@@ -216,7 +256,7 @@
     (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux") (t ""))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((args (cdr (sys-argv))) (clang (sh/sys-which "clang")) (htgt (host-target)))
+  (let ((args (cdr (sys-argv))) (clang (sh/which "clang")) (htgt (host-target)))
     (cond
       ((not (= (len args) 1)) (print-err "usage: test_str_prefix.aln SCRATCH_DIR") 2)
       ((or (null clang) (equal htgt "")) (print "[SKIP] test_str_prefix: clang on Linux not found") 0)

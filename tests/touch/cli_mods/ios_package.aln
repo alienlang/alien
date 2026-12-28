@@ -35,6 +35,22 @@
           ((s/ends-with (car xs) ".c") (cons (cat "ext/touch/" (car xs)) (manifest-c-srcs (cdr xs))))
           (t (manifest-c-srcs (cdr xs)))))
 
+  ;; Bind the public declarations as an outside C client and write raw symbol addresses to out.
+  (def- ios-consumer ((header str) (reload bool)) -> str
+    (cat header
+         "void ios_pkg_refs(uint64_t *out) {\n"
+         "    int (*load)(AmIosHost *, const uint8_t *, size_t) = am_ios_host_load_bytecode;\n"
+         "    int (*invoke)(AmApp *, AmCodeSlot *, AmExecCtx *, uint16_t, const AmVal *, uint32_t, AmVal *) = am_vm_invoke;\n"
+         "    out[0] = (uint64_t)(uintptr_t)load;\n"
+         "    out[1] = (uint64_t)(uintptr_t)invoke;\n"
+         (if reload
+           (cat "    int (*reload_fn)(AmIosHost *, const uint8_t *, size_t, const uint8_t *, size_t) = am_ios_host_hot_reload_diff;\n"
+                "    out[2] = (uint64_t)(uintptr_t)reload_fn;\n") "")
+         "}\n"))
+
+  ;; The same public header is tested by textual inclusion and module import.
+  (def- ios-header () -> str "#include \"am_ios_reconciler.h\"\n")
+
   ;; Link an AMBC consumer from the repository manifest's own C sources and its Release define, so
   ;; dropping a source from the manifest breaks this check rather than only a user's Xcode build.
   (def- ios-ambc-link-check ((out str) (published str)) -> i64 (!io !fs !fs-ro !exec)
@@ -43,10 +59,17 @@
         (progn (print "[SKIP] CLI iOS manifest AMBC link: clang/nm not found") 0)
         (let* ((dir (cat out "/ios_pkg_ambc")) (_ (sh/mkdir-p dir))
                (srcs (manifest-c-srcs (manifest-sources published)))
-               (main (cat dir "/main.c"))
-               (_ (write-file main (cat "#include \"am_ios_reconciler.h\"\n#include <stdio.h>\n"
-                                        "int main(void) { printf(\"%p %p\\n\", (void *)am_ios_host_load_bytecode, "
-                                        "(void *)am_vm_invoke); return 0; }\n")))
+               (consumer (cat dir "/consumer.o"))
+               (driver (cat dir "/driver.o"))
+               (defs (list (if (s/contains published ".when(configuration: .release)") "-DALIEN_TOUCH_RELEASE" "-DAM_MANIFEST_NO_RELEASE")))
+               (base (list cc "-std=c11" "-O1" "-Iext/touch/core" "-Iext/touch/ios"))
+               (built (sh/exec-cmd (append base defs (list "-Wall" "-Wextra" "-Werror" "-x" "c" "-c" "-" "-o" consumer))
+                                   (ios-consumer (ios-header) nil)))
+               (drv (if (= (at built 0) 0)
+                      (sh/exec-cmd (list "build/alien" "--target" (dbm-host-alien-target) "--strict-types"
+                                         "--caps" "ffi,io" "-O2" "--file" "tests/touch/cli_mods/ios_pkg_driver.aln"
+                                         "--out-obj" driver) "")
+                      built))
                (leaves (ios-test-leaves dir
                          (list (vec "lib/touch/am_core_leaf_s.aln" "core") (vec "lib/touch/am_core_aot_leaf_s.aln" "aot")
                                (vec "ext/touch/core/am_anim_abi.als" "anim")
@@ -56,14 +79,19 @@
                                (vec "ext/touch/core/am_codec_leaf_s.als" "codec")
                                (vec "lib/touch/am_ios_leaf_s.aln" "ios")) nil))
                (bin (cat dir "/ambc"))
-               (defs (list (if (s/contains published ".when(configuration: .release)") "-DALIEN_TOUCH_RELEASE" "-DAM_MANIFEST_NO_RELEASE")))
-               (argv (append (append (list cc "-std=c11" "-O1" "-Iext/touch/core" "-Iext/touch/ios") defs)
-                             (append (cons main srcs) (append leaves (list "-lm" "-lpthread" "-o" bin)))))
-               (r (sh/exec-cmd argv ""))
-               (syms (if (= (at r 0) 0) (at (sh/exec-cmd (list nm bin) "") 1) "")))
+               (linked (if (= (at drv 0) 0)
+                         (sh/exec-cmd (append base defs (list driver consumer) srcs leaves (list "-lm" "-lpthread" "-o" bin)) "")
+                         drv))
+               (ran (if (= (at linked 0) 0) (sh/exec-cmd (list bin) "") linked))
+               (r (if (= (at ran 0) 0) (sh/exec-cmd (list nm bin) "") ran))
+               (syms (at r 1)))
           (result "published iOS manifest links an AMBC consumer in Release, with no reload" r
-                  (and (= (at r 0) 0) (= (len leaves) 8) (or (s/contains syms " T am_vm_invoke") (s/contains syms " T _am_vm_invoke"))
+                  (and (= (at r 0) 0)
+                       (equal (at ran 1) "[PASS] iOS package Release consumer\n")
+                       (= (len leaves) 8)
+                       (or (s/contains syms " T am_vm_invoke") (s/contains syms " T _am_vm_invoke"))
                        (or (s/contains syms " T am_ios_host_load_bytecode") (s/contains syms " T _am_ios_host_load_bytecode"))
+                       (not (s/contains syms "am_ios_host_hot_reload_diff"))
                        (not (s/contains syms "am_app_hot_reload"))
                        (not (s/contains syms "am_dev_tape"))))))))
 
@@ -82,37 +110,38 @@
       (if (not gnu)
         (progn (print "[SKIP] CLI iOS public header under GCC: GNU gcc not found")
                (check guarded "iOS public header guards __has_feature for older GCC"))
-        (let* ((src (cat out "/ios_gcc_header.c"))
-               (_ (write-file src "#include \"am_ios_reconciler.h\"\nint main(void) { return 0; }\n"))
-               (r (sh/exec-cmd (list gcc "-std=c11" "-U__has_feature" "-Iext/touch/core" "-Iext/touch/ios"
-                                     "-c" src "-o" (cat out "/ios_gcc_header.o")) ""))
-               (r2 (sh/exec-cmd (list gcc "-std=c11" "-Iext/touch/core" "-Iext/touch/ios"
-                                      "-c" src "-o" (cat out "/ios_gcc_plain.o")) "")))
-          (result "iOS public header compiles under GCC with and without __has_feature" r
-                  (and guarded (= (at r 0) 0) (= (at r2 0) 0)))))))
+        (let* ((base (list gcc "-std=c11" "-Iext/touch/core" "-Iext/touch/ios" "-include" "am_ios_reconciler.h"
+                           "-x" "c" "-c" "-" "-o" (cat out "/ios_gcc_header.o")))
+               (r (sh/exec-cmd (append base (list "-U__has_feature")) ""))
+               (plain (if (= (at r 0) 0) (sh/exec-cmd base "") r)))
+          (result "iOS public header compiles under GCC with and without __has_feature" plain
+                  (and guarded (= (at plain 0) 0)))))))
 
-  ;; The Release state belongs to the module being built, not to modules being enabled. A textual
-  ;; include under -fmodules keeps its own state, while a module import hides reload unless DEBUG is on.
-  (def- ios-module-state-check ((out str)) -> i64 (!io !fs !fs-ro !exec)
+  ;; A hidden declaration must be absent, not just unusable. Compile the same client without
+  ;; the reload reference first in those modes so an unrelated header failure cannot pass.
+  (def- ios-reload-check ((argv (list str)) (header str) (label str) (visible bool)) -> i64 (!io !exec)
+    (let* ((base (if visible (vec 0 "" "") (sh/exec-cmd argv (ios-consumer header nil))))
+           (r (if (= (at base 0) 0) (sh/exec-cmd argv (ios-consumer header t)) base)))
+      (result (cat "iOS " label) r
+              (and (= (at base 0) 0)
+                   (if visible (= (at r 0) 0)
+                     (and (not (= (at r 0) 0))
+                          (s/contains (at r 2) "error: use of undeclared identifier 'am_ios_host_hot_reload_diff'")))))))
+
+  ;; Release state belongs to the module, not to -fmodules. A textual include keeps its own state.
+  (def- ios-module-state-check ((out str)) -> i64 (!io !fs-ro !exec)
     (let ((cc (sh/which "clang")))
       (if (null cc)
         (progn (print "[SKIP] CLI iOS module state: clang not found") 0)
-        (let* ((txt (cat out "/ios_textual.c")) (mod (cat out "/ios_module.m"))
-               (_ (write-file txt "#include \"am_ios_reconciler.h\"\nvoid *p = (void *)am_ios_host_hot_reload_diff;\n"))
-               (_2 (write-file mod "@import AlienTouchUIKit;\nvoid *p = (void *)am_ios_host_hot_reload_diff;\n"))
-               (base (list cc "-std=c11" "-fmodules" (cat "-fmodules-cache-path=" out "/ios_modules")
-                           "-Iext/touch/core" "-Iext/touch/ios"))
-               (mflags (list "-x" "objective-c" "-DALIEN_TOUCH_IOS_SHIM"
-                             "-fmodule-map-file=ext/touch/ios/include/module.modulemap"))
-               (r-txt (sh/exec-cmd (append base (list "-DDEBUG=0" "-c" txt "-o" (cat out "/ios_textual.o"))) ""))
-               (r-rel (sh/exec-cmd (append base (append mflags (list "-DDEBUG=0" "-c" mod "-o" (cat out "/ios_mod_rel.o")))) ""))
-               (r-dbg (sh/exec-cmd (append base (append mflags (list "-DDEBUG=1" "-c" mod "-o" (cat out "/ios_mod_dbg.o")))) ""))
-               (r-empty (sh/exec-cmd (append base (append mflags (list "-DDEBUG=" "-c" mod "-o" (cat out "/ios_mod_e.o")))) "")))
-          (check (and (= (at r-txt 0) 0) (not (= (at r-rel 0) 0)) (= (at r-dbg 0) 0)
-                      (not (= (at r-empty 0) 0))
-                      (s/contains (at r-rel 2) "am_ios_host_hot_reload_diff")
-                      (s/contains (at r-empty 2) "am_ios_host_hot_reload_diff"))
-                 "iOS module import hides reload in Release; textual include keeps its own state")))))
+        (let* ((base (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fmodules" "-fsyntax-only"
+                           (cat "-fmodules-cache-path=" out "/ios_modules") "-Iext/touch/core" "-Iext/touch/ios"))
+               (module-base (append base (list "-x" "objective-c" "-DALIEN_TOUCH_IOS_SHIM"
+                                               "-fmodule-map-file=ext/touch/ios/include/module.modulemap")))
+               (imp "@import AlienTouchUIKit;\n"))
+          (+ (ios-reload-check (append base (list "-x" "c" "-DDEBUG=0" "-")) (ios-header) "textual DEBUG=0 exposes reload" t)
+             (ios-reload-check (append module-base (list "-DDEBUG=0" "-")) imp "module DEBUG=0 hides reload" nil)
+             (ios-reload-check (append module-base (list "-DDEBUG=1" "-")) imp "module DEBUG=1 exposes reload" t)
+             (ios-reload-check (append module-base (list "-DDEBUG=" "-")) imp "module empty DEBUG hides reload" nil))))))
 
   ;; Pin the iOS packages to what real Xcode accepts. Neither package built before: Xcode found no
   ;; AlienTouchCore module in the generated one and the bridge could not see the host, while an umbrella
