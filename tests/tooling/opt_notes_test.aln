@@ -1493,7 +1493,7 @@
                       (on-contains (nth 1 r-o1pl) "\"lp_0\"")
                       (equal (read-file (cat d15 "/o1pl")) (read-file (cat d15 "/o1plo"))))
         (cat "M4b -O1 parallel chunk leaf-loop inlining provenance/parity regressed: " (nth 1 r-o1pl)))
-      (on-assert (and (fx= (nth 0 r-os2) 0) (on-contains (nth 1 r-os2) "\"into\":[\"main\",\"sum-n__fx\"]"))
+      (on-assert (and (fx= (nth 0 r-os2) 0) (on-contains (nth 1 r-os2) "\"into\":[\"main\"]"))
         (cat "M4b -O2 leaf-loop inlining provenance regressed: " (nth 1 r-os2)))
       (on-assert (and (fx= (nth 0 r-os) 0) (on-contains (nth 1 r-os) "\"pass\":\"loop_vec\",\"reason_code\":\"opt_size_disabled\",\"site\":\"entry\""))
         (cat "loop_vec -Os opt_size_disabled info note/site missing: " (nth 1 r-os)))

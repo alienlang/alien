@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fix stale `opt_notes_test` `-O2` leaf-loop provenance expectation: dead integer-specialized twin `sum-n__fx` is pruned (`854f5b33b1`), so `sum-n` inlining now reports `"into":["main"]`.
 - **`alien --file X --run f` keeps finished executables between runs (Linux):** a second run of an unchanged program skips the
   compiler. A web test that takes 1.5 s to build starts in about 11 ms, and a one-line program in 4 ms instead of 11 ms.
   - An entry belongs to the exact sources, options, compiler and `alien` binary. Output, exit codes and executable bytes are those
