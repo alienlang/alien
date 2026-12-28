@@ -1,0 +1,676 @@
+;;; Pure, two-pass (strict UTF-8 validation pass + RFC 4180 state-machine scan) CSV wire
+;;; validator, BOM checker, exact wire-size predictor, and canonical affine `!u8-vec`
+;;; field/row emitters (`--caps none --strict-types --fail-on-opt-fallback`, Wasm32
+;;; `--wasm-no-tail-call` safe).
+;;; `csv-validate-into`, `csv-emit-field-into`, and `csv-emit-row-into` are zero-GC;
+;;; convenience wrappers `csv-validate`, `csv-valid?`, and `csv-validate-checked` allocate
+;;; one 8-slot metadata buffer.
+;;; All loops are self-tail-recursive with explicit `requires`/`decreases` termination bounds
+;;; and bounded `&u8-vec` / `!u8-vec` / `&i64-vec` / `!i64-vec` accessors for Lean extraction.
+;;;
+;;; Flags (strictly 0..31):
+;;;   1  = CSV-FLAG-STRIP-BOM    (detect and skip a single leading UTF-8 BOM EF BB BF)
+;;;   2  = CSV-FLAG-UNIFORM-COLS (require every record to have the same column count as row 0)
+;;;   4  = CSV-FLAG-REJECT-NUL   (reject 0x00 anywhere in payload after optional BOM)
+;;;   8  = CSV-FLAG-STRICT-CTRL  (reject control chars < 0x20 other than delim/CR/LF and 0x7F in unquoted fields)
+;;;   16 = CSV-FLAG-REQUIRE-CRLF (reject bare LF 0x0A outside quoted fields; bare CR is always rejected)
+;;;
+;;; Limits:
+;;;   max-fields, max-rows, max-rec-bytes are inclusive caps in [0, 2^60-1].
+;;;   Plain fixnum arguments >= 2^60 or < -2^60 hit the Alien 61-bit fixnum boundary (matching msgpack_checked);
+;;;   row emitter span vectors (&i64-vec offs/lens) bounds-check full signed 64-bit i64 lanes before narrowing.
+;;;   max-rec-bytes bounds raw wire bytes per record excluding its trailing CRLF/LF terminator.
+;;;
+;;; Error codes (-1..-14):
+;;;   -1  invalid args (flags outside 0..31, OOB [start, end), invalid delim, NUL delim with
+;;;       CSV-FLAG-REJECT-NUL, negative/overflowing caps, or undersized meta buffer)
+;;;   -2  invalid UTF-8 (overlong, surrogate U+D800..U+DFFF, bad continuation, truncated, > U+10FFFF)
+;;;   -3  NUL byte (0x00) rejected under CSV-FLAG-REJECT-NUL
+;;;   -4  bare CR (0x0D not followed by 0x0A) outside quoted field
+;;;   -5  bare LF (0x0A not preceded by 0x0D) under CSV-FLAG-REQUIRE-CRLF
+;;;   -6  control byte (< 0x20 other than delim/CR/LF, or 0x7F) in unquoted field under CSV-FLAG-STRICT-CTRL
+;;;   -7  embedded quote (") in unquoted field (must start at field position 0)
+;;;   -8  unterminated quoted field (EOF reached before closing ")
+;;;   -9  trailing byte after closing quote (closing " not followed by delim, CRLF/LF, or EOF)
+;;;  -10  max fields per row exceeded
+;;;  -11  max rows exceeded
+;;;  -12  max record bytes exceeded
+;;;  -13  uniform column count mismatch across records under CSV-FLAG-UNIFORM-COLS
+;;;  -14  canonical encoder error (invalid delim/nfields/span, overflow, or short dst; leaves dst untouched)
+;;;
+;;; Emitter `-into` contract:
+;;;   `csv-field-wire-size` and `csv-row-wire-size` validate delimiter, span bounds, and quoting only (not UTF-8).
+;;;   Callers advancing `wp` via `csv-row-wire-size` MUST pre-validate each field span via
+;;;   `(= (csv-utf8-check src sp (+ sp slen) nil) 0)` BEFORE calling `csv-emit-row-into` (on invalid UTF-8,
+;;;   `csv-emit-row-into` leaves `out` unchanged), or use `csv-emit-row-checked` which returns `Ok (buf . new-wp)` /
+;;;   `Err -2`. Single-field encoders (`csv-emit-field*`) emit a leading UTF-8 BOM verbatim without quoting;
+;;;   row-level `csv-emit-row*` quotes field 0 when it starts with BOM.
+;;;
+;;; Meta `!i64-vec` layout (8 slots):
+;;;   [0]=rc (total-bytes-consumed >= 0 on OK, -1..-13 on failure), [1]=total-bytes-consumed,
+;;;   [2]=row-count, [3]=total-field-count, [4]=first-row-cols, [5]=max-row-cols,
+;;;   [6]=bom-skipped (0 or 1), [7]=quoted-field-count.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module csv_checked
+  (export CSV-FLAG-STRIP-BOM CSV-FLAG-UNIFORM-COLS CSV-FLAG-REJECT-NUL
+          CSV-FLAG-STRICT-CTRL CSV-FLAG-REQUIRE-CRLF
+          csv-flags-valid? csv-delim-valid?
+          csv-meta-new csv-meta-rc
+          csv-has-bom? csv-utf8-check csv-utf8-valid?
+          csv-validate-into csv-validate csv-valid? csv-validate-checked
+          csv-field-needs-quote? csv-field-wire-size csv-row-wire-size
+          csv-emit-field-into csv-emit-field-checked
+          csv-emit-row-into csv-emit-row-checked)
+  (import result :as res)
+
+  ;; ==========================================================================
+  ;; 1. Bounds, Flags, Delimiter Validation & Reusable Meta Buffer
+  ;; ==========================================================================
+
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; Flag bit 0 (`1`): detect and skip a single leading UTF-8 BOM (`EF BB BF`).
+  (def CSV-FLAG-STRIP-BOM () -> i64 1)
+
+  ;; Flag bit 1 (`2`): require every record to match record 0's column count.
+  (def CSV-FLAG-UNIFORM-COLS () -> i64 2)
+
+  ;; Flag bit 2 (`4`): reject `0x00` bytes anywhere in payload after optional BOM.
+  (def CSV-FLAG-REJECT-NUL () -> i64 4)
+
+  ;; Flag bit 3 (`8`): reject control chars (`< 0x20` other than delim/CR/LF, or `0x7F`) in unquoted fields.
+  (def CSV-FLAG-STRICT-CTRL () -> i64 8)
+
+  ;; Flag bit 4 (`16`): reject bare LF (`0x0A`) outside quoted fields.
+  (def CSV-FLAG-REQUIRE-CRLF () -> i64 16)
+
+  ;; True iff `flags` only sets known bits `0..4` (`0 <= flags <= 31`).
+  (def csv-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; Test whether a single known power-of-two flag bit is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (else nil)))
+
+  ;; True iff `delim` is a single ASCII byte (`0..127`) other than `"`, CR, or LF.
+  (def csv-delim-valid? ((delim i64)) -> bool
+    (and (>= delim 0) (<= delim 127)
+         (not (= delim 34)) (not (= delim 13)) (not (= delim 10))))
+
+  ;; Check inclusive slice bounds `0 <= start <= end <= n`.
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
+    (and (>= n 0) (>= start 0) (<= start end) (<= end n)))
+
+  ;; Check overflow-safe span `pos..pos+k` inside `[0..n)`.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Overflow-safe non-negative addition capped at `max-fixnum`; returns `-1` on overflow.
+  (def- add-bounded ((a i64) (b i64)) -> i64
+    (if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))
+
+  ;; Safe single-byte load from `&u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe `i64` load macro preserving builtin borrow semantics and static bounds for Lean extraction.
+  (defmacro get-i64 (v i)
+    `(let ((__gi ,i)) (if (and (>= __gi 0) (< __gi (i64-vec-len ,v))) (i64-vec-ref ,v __gi) -1)))
+
+  ;; Safe `i64` store into affine `!i64-vec` preserving static bounds for Lean extraction.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Allocate a fresh reusable 8-slot `!i64-vec` metadata buffer for `csv-validate-into`.
+  (def csv-meta-new () -> !i64-vec
+    (i64-vec-make 8 -1))
+
+  ;; Read validator status / `total-bytes-consumed` from `meta[0]` (`-1` if `< 8` slots or outside fixnum range).
+  (def csv-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 8)
+      -1
+      (let ((rc (get-i64 meta 0)))
+        (if (or (< rc -13) (> rc (max-fixnum))) -1 rc))))
+
+  ;; Write all 8 metadata slots atomically into caller-owned `!i64-vec`.
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                    (s4 i64) (s5 i64) (s6 i64) (s7 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 8)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+            5 s5)
+          6 s6)
+        7 s7)))
+
+  ;; Record negative error code in `meta[0]` and clear remaining slots to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1))
+
+  ;; ==========================================================================
+  ;; 2. Strict RFC 3629 UTF-8 Validator & UTF-8 BOM Detection
+  ;; ==========================================================================
+
+  ;; True when `buf[start..end)` starts with the 3-byte UTF-8 BOM `0xEF 0xBB 0xBF`.
+  (def csv-has-bom? ((buf &u8-vec) (start i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) start end)
+         (>= (- end start) 3)
+         (= (get-u8 buf start) 239)
+         (= (get-u8 buf (+ start 1)) 187)
+         (= (get-u8 buf (+ start 2)) 191)))
+
+  ;; True when `buf[i]` is inside `[0..end)` and lies in `[lo, hi]`.
+  (def- utf8-cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (>= b lo) (<= b hi)))
+      nil))
+
+  ;; Return RFC 3629 codepoint byte width (`1..4`) at `buf[i..end)`, or `0` on invalid/truncated UTF-8.
+  (def- utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128) 1)
+          ((< b 194) 0)
+          ((< b 224)
+           (if (and (<= 2 (- end i)) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= 3 (- end i))
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= 4 (- end i))
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Tail-recursive strict RFC 3629 UTF-8 loop with optional NUL rejection (`0`, `-2`, or `-3`).
+  (def- utf8-check-loop ((buf &u8-vec) (i i64) (end i64) (reject-nul bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (if (= i end) 0 -2))
+      ((<= rem 0) -2)
+      ((and reject-nul (= (get-u8 buf i) 0)) -3)
+      (t
+       (let ((st (utf8-step buf i end)))
+         (if (and (> st 0) (<= st (- end i)))
+           (utf8-check-loop buf (+ i st) end reject-nul (- rem 1))
+           -2)))))
+
+  ;; Validate `buf[p..end)` as strict RFC 3629 UTF-8; returns `0` OK, `-1` bad bounds, `-2` bad UTF-8, or `-3` NUL.
+  (def csv-utf8-check ((buf &u8-vec) (p i64) (end i64) (reject-nul bool)) -> i64
+    (if (not (check-bounds (u8-vec-len buf) p end))
+      -1
+      (utf8-check-loop buf p end reject-nul (- end p))))
+
+  ;; True iff `buf[p..end)` is valid RFC 3629 UTF-8 (and NUL-free when `reject-nul` is true).
+  (def csv-utf8-valid? ((buf &u8-vec) (p i64) (end i64) (reject-nul bool)) -> bool
+    (= (csv-utf8-check buf p end reject-nul) 0))
+
+  ;; ==========================================================================
+  ;; 3. Strict RFC 4180 Field & Record State Machine Validator
+  ;; ==========================================================================
+
+  ;; True iff `b` is a forbidden control byte in an unquoted field (caller already handled delim/CR/LF).
+  (def- unquoted-ctrl-bad? ((b i64)) -> bool
+    (or (< b 32) (= b 127)))
+
+  ;; True iff `pos` sits at a CRLF pair (`0x0D 0x0A`) within `[0..end)`.
+  (def- crlf-at? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (< 1 (- end pos)) (= (get-u8 buf (+ pos 1)) 10)))
+
+  ;; Validate finalizing a record of `fcount` fields against row/field/uniformity limits (`0` or `-10/-11/-13`).
+  (def- check-row-finish ((fcount i64) (max-fields i64) (rows i64) (max-rows i64)
+                          (uniform bool) (expected i64)) -> i64
+    (cond
+      ((>= rows max-rows) -11)
+      ((> fcount max-fields) -10)
+      ((and uniform (>= expected 0) (not (= fcount expected))) -13)
+      (t 0)))
+
+  ;; Finalize one record into `meta` at EOF (`pos == end`); returns updated `meta`.
+  (def- finish-eof-meta ((meta !i64-vec) (consumed i64) (rows i64) (tot-fields i64)
+                         (first-cols i64) (max-cols i64) (bom-skip i64) (qcount i64)
+                         (max-fields i64) (max-rows i64) (uniform bool) (expected i64)
+                         (in-row bool) (fcount i64)) -> !i64-vec
+    (if (not in-row)
+      (meta-write meta consumed consumed rows tot-fields first-cols max-cols bom-skip qcount)
+      (let ((rc (check-row-finish fcount max-fields rows max-rows uniform expected)))
+        (if (< rc 0)
+          (meta-fail meta rc)
+          (let ((nfc (if (= rows 0) fcount first-cols))
+                (nmc (if (> fcount max-cols) fcount max-cols)))
+            (meta-write meta consumed consumed (+ rows 1) (+ tot-fields fcount)
+                        nfc nmc bom-skip qcount))))))
+
+  ;; Classify byte `b` as record terminator: `2`=CRLF, `1`=LF, `0`=not-EOL, `-4`=bare CR, `-5`=bare LF.
+  (def- eol-kind ((buf &u8-vec) (pos i64) (end i64) (b i64) (req-crlf bool)) -> i64
+    (cond
+      ((= b 13) (if (crlf-at? buf pos end) 2 -4))
+      ((= b 10) (if req-crlf -5 1))
+      (t 0)))
+
+  ;; Single-pass self-tail-recursive RFC 4180 state machine over pre-UTF-8-validated `buf[pos..end)`.
+  ;; States: `0`=FIELD_START, `1`=IN_UNQUOTED, `2`=IN_QUOTED, `3`=AFTER_QUOTE.
+  (def- scan-csv-loop ((buf &u8-vec) (pos i64) (end i64) (delim i64) (flags i64)
+                       (max-fields i64) (max-rows i64) (max-rec-bytes i64)
+                       (st i64) (in-row bool) (rec-start i64) (fields i64)
+                       (rows i64) (tot-fields i64) (expected i64)
+                       (first-cols i64) (max-cols i64) (bom-skip i64) (qcount i64)
+                       (consumed i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((uniform (flag-set? flags 2))
+          (strict-ctrl (flag-set? flags 8))
+          (req-crlf (flag-set? flags 16)))
+      (cond
+        ((>= pos end)
+         (cond
+           ((not (= pos end)) (meta-fail meta -1))
+           ((= st 2) (meta-fail meta -8))
+           ((= st 0)
+            (finish-eof-meta meta consumed rows tot-fields first-cols max-cols bom-skip qcount
+                             max-fields max-rows uniform expected in-row (+ fields 1)))
+           (t
+            (finish-eof-meta meta consumed rows tot-fields first-cols max-cols bom-skip qcount
+                             max-fields max-rows uniform expected t fields))))
+        ((<= rem 0) (meta-fail meta -1))
+        ((= st 2)
+         (if (>= (- pos rec-start) max-rec-bytes)
+           (meta-fail meta -12)
+           (scan-csv-loop buf (+ pos 1) end delim flags max-fields max-rows max-rec-bytes
+                          (if (= (get-u8 buf pos) 34) 3 2) t rec-start fields rows tot-fields
+                          expected first-cols max-cols bom-skip qcount consumed meta (- rem 1))))
+        (t
+         (let* ((b (get-u8 buf pos))
+                (ek (eol-kind buf pos end b req-crlf))
+                (rec-full (>= (- pos rec-start) max-rec-bytes))
+                (fcount (if (= st 0) (+ fields 1) fields)))
+           (cond
+             ((< ek 0) (meta-fail meta ek))
+             ((> ek 0)
+              (let ((rc (check-row-finish fcount max-fields rows max-rows uniform expected))
+                    (npos (+ pos ek)))
+                (if (< rc 0)
+                  (meta-fail meta rc)
+                  (scan-csv-loop buf npos end delim flags max-fields max-rows max-rec-bytes
+                                 0 nil npos 0 (+ rows 1) (+ tot-fields fcount)
+                                 (if (and uniform (< expected 0)) fcount expected)
+                                 (if (= rows 0) fcount first-cols)
+                                 (if (> fcount max-cols) fcount max-cols)
+                                 bom-skip qcount consumed meta (- rem 1)))))
+             ((= st 3)
+              (cond
+                ((and (not (= b 34)) (not (= b delim))) (meta-fail meta -9))
+                (rec-full (meta-fail meta -12))
+                (t
+                 (scan-csv-loop buf (+ pos 1) end delim flags max-fields max-rows max-rec-bytes
+                                (if (= b 34) 2 0) t rec-start fields rows tot-fields expected
+                                first-cols max-cols bom-skip qcount consumed meta (- rem 1)))))
+             ((= st 1)
+              (cond
+                ((= b 34) (meta-fail meta -7))
+                ((and (not (= b delim)) strict-ctrl (unquoted-ctrl-bad? b)) (meta-fail meta -6))
+                (rec-full (meta-fail meta -12))
+                (t
+                 (scan-csv-loop buf (+ pos 1) end delim flags max-fields max-rows max-rec-bytes
+                                (if (= b delim) 0 1) t rec-start fields rows tot-fields expected
+                                first-cols max-cols bom-skip qcount consumed meta (- rem 1)))))
+             (t
+              (cond
+                ((and (not in-row) (>= rows max-rows)) (meta-fail meta -11))
+                ((>= fields max-fields) (meta-fail meta -10))
+                ((and (not (= b 34)) (not (= b delim)) strict-ctrl (unquoted-ctrl-bad? b))
+                 (meta-fail meta -6))
+                (rec-full (meta-fail meta -12))
+                (t
+                 (scan-csv-loop buf (+ pos 1) end delim flags max-fields max-rows max-rec-bytes
+                                (cond ((= b 34) 2) ((= b delim) 0) (t 1))
+                                t rec-start (+ fields 1) rows tot-fields expected
+                                first-cols max-cols bom-skip
+                                (if (= b 34) (+ qcount 1) qcount)
+                                consumed meta (- rem 1)))))))))))
+
+  ;; Zero-GC RFC 4180 CSV validator populating caller-owned 8-slot `meta` (two-pass: UTF-8 then framing).
+  (def csv-validate-into ((buf &u8-vec) (start i64) (end i64) (delim i64) (flags i64)
+                          (max-fields i64) (max-rows i64) (max-rec-bytes i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (< (i64-vec-len meta) 8)
+           (not (check-bounds (u8-vec-len buf) start end))
+           (not (csv-flags-valid? flags))
+           (not (csv-delim-valid? delim))
+           (and (= delim 0) (flag-set? flags 4))
+           (< max-fields 0) (> max-fields (max-fixnum))
+           (< max-rows 0) (> max-rows (max-fixnum))
+           (< max-rec-bytes 0) (> max-rec-bytes (max-fixnum)))
+       (meta-fail meta -1))
+      (t
+       (let* ((skip-bom (and (flag-set? flags 1) (csv-has-bom? buf start end)))
+              (pos (if skip-bom (+ start 3) start))
+              (urc (csv-utf8-check buf pos end (flag-set? flags 4))))
+         (if (< urc 0)
+           (meta-fail meta urc)
+           (scan-csv-loop buf pos end delim flags max-fields max-rows max-rec-bytes
+                          0 nil pos 0 0 0 -1 0 0 (if skip-bom 1 0) 0
+                          (- end start) meta (- end pos)))))))
+
+  ;; Convenience RFC 4180 validator returning `total-bytes-consumed >= 0` or exact error `-1..-13`.
+  (def csv-validate ((buf &u8-vec) (start i64) (end i64) (delim i64) (flags i64)
+                     (max-fields i64) (max-rows i64) (max-rec-bytes i64)) -> i64
+    (csv-meta-rc (csv-validate-into buf start end delim flags max-fields max-rows
+                                    max-rec-bytes (csv-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[start..end)` is valid RFC 4180 CSV.
+  (def csv-valid? ((buf &u8-vec) (start i64) (end i64) (delim i64) (flags i64)
+                   (max-fields i64) (max-rows i64) (max-rec-bytes i64)) -> bool
+    (>= (csv-validate buf start end delim flags max-fields max-rows max-rec-bytes) 0))
+
+  ;; Result-returning wrapper over `csv-validate` with human-readable error strings.
+  (def csv-validate-checked ((buf &u8-vec) (start i64) (end i64) (delim i64) (flags i64)
+                             (max-fields i64) (max-rows i64) (max-rec-bytes i64)) -> (res/Result i64 str)
+    (let ((rc (csv-validate buf start end delim flags max-fields max-rows max-rec-bytes)))
+      (if (>= rc 0)
+        (res/Ok rc)
+        (res/Err
+          (case rc
+            (-1 "csv_checked: invalid arguments or bounds")
+            (-2 "csv_checked: invalid UTF-8 sequence")
+            (-3 "csv_checked: NUL byte rejected")
+            (-4 "csv_checked: bare CR outside quoted field")
+            (-5 "csv_checked: bare LF rejected under REQUIRE-CRLF")
+            (-6 "csv_checked: control byte rejected in unquoted field")
+            (-7 "csv_checked: embedded quote in unquoted field")
+            (-8 "csv_checked: unterminated quoted field")
+            (-9 "csv_checked: trailing byte after closing quote")
+            (-10 "csv_checked: max fields per row exceeded")
+            (-11 "csv_checked: max rows exceeded")
+            (-12 "csv_checked: max record bytes exceeded")
+            (-13 "csv_checked: uniform column count mismatch")
+            (else "csv_checked: malformed CSV input"))))))
+
+  ;; ==========================================================================
+  ;; 4. Exact Wire-Size Predictor & Canonical Affine `!u8-vec` Field/Row Emitter
+  ;; ==========================================================================
+
+  ;; True iff `src[sp..sp+slen)` begins with a 3-byte UTF-8 BOM `0xEF 0xBB 0xBF`.
+  (def- starts-with-bom? ((src &u8-vec) (sp i64) (slen i64)) -> bool
+    (and (>= slen 3)
+         (= (get-u8 src sp) 239)
+         (= (get-u8 src (+ sp 1)) 187)
+         (= (get-u8 src (+ sp 2)) 191)))
+
+  ;; True iff byte `b` requires quoting the field in canonical RFC 4180 form.
+  (def- quote-trigger? ((b i64) (delim i64)) -> bool
+    (or (= b delim) (= b 34) (= b 13) (= b 10)))
+
+  ;; Scan field computing `(needs-quote, quote-count)` packed as `nq + 2*qcount`; returns `-1` if overflow.
+  (def- scan-field-wire-loop ((src &u8-vec) (i i64) (delim i64) (nq i64) (qcnt i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (if (> qcnt (/ (- (max-fixnum) 1) 2)) -1 (+ nq (* qcnt 2)))
+      (let ((b (get-u8 src i)))
+        (scan-field-wire-loop src (+ i 1) delim
+                              (if (quote-trigger? b delim) 1 nq)
+                              (if (= b 34) (+ qcnt 1) qcnt)
+                              (- rem 1)))))
+
+  ;; True iff `src[sp..sp+slen)` contains `delim`, `"`, CR, or LF and must be quoted.
+  (def csv-field-needs-quote? ((src &u8-vec) (sp i64) (slen i64) (delim i64)) -> bool
+    (if (or (not (csv-delim-valid? delim)) (not (check-span (u8-vec-len src) sp slen)))
+      nil
+      (let ((pk (scan-field-wire-loop src sp delim 0 0 slen)))
+        (and (>= pk 0) (= (mod pk 2) 1)))))
+
+  ;; Private wire-size computation for already-validated delimiter and span (`-1` on overflow).
+  ;; When `force-quote` is true (e.g. first cell starting with UTF-8 BOM), always wraps in quotes.
+  (def- field-wire-size-core ((src &u8-vec) (sp i64) (slen i64) (delim i64) (force-quote bool)) -> i64
+    (let ((pk (scan-field-wire-loop src sp delim (if force-quote 1 0) 0 slen)))
+      (cond
+        ((< pk 0) -1)
+        ((= (mod pk 2) 0) slen)
+        (t
+         (let ((extra (add-bounded (/ pk 2) 2)))
+           (if (< extra 0) -1 (add-bounded slen extra)))))))
+
+  ;; Exact canonical RFC 4180 wire size for single field `src[sp..sp+slen)` with `delim`, or `-1` on invalid args/overflow.
+  ;; Validates delimiter and span bounds only (not UTF-8); a leading UTF-8 BOM is counted verbatim without quoting.
+  (def csv-field-wire-size ((src &u8-vec) (sp i64) (slen i64) (delim i64)) -> i64
+    (if (or (not (csv-delim-valid? delim)) (not (check-span (u8-vec-len src) sp slen)))
+      -1
+      (field-wire-size-core src sp slen delim nil)))
+
+  ;; Tail-recursive pre-flight check computing exact row wire size bounded by `max-body` (and UTF-8 if requested).
+  ;; Bounds-checks full signed 64-bit `offs`/`lens` elements with raw comparisons before narrowing to `i64`.
+  ;; Quotes field 0 when it starts with UTF-8 BOM `EF BB BF` so BOM-stripping readers preserve it.
+  ;; Returns `total-body-bytes >= 0`, `-2` on bad UTF-8, or `-14` on bad span/capacity/overflow.
+  (def- row-size-loop ((src &u8-vec) (offs &i64-vec) (lens &i64-vec)
+                       (idx i64) (nfields i64) (delim i64) (check-utf8 bool)
+                       (max-body i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= idx nfields) acc)
+      ((<= rem 0) -14)
+      (t
+       (let* ((data-len (u8-vec-len src))
+              (off (get-i64 offs idx))
+              (flen (get-i64 lens idx))
+              (sep (if (> idx 0) 1 0))
+              (rem-room (- max-body acc)))
+         (cond
+           ((or (< off 0) (< flen 0) (> off data-len) (> flen (- data-len off))) -14)
+           ((or (< rem-room 0) (> sep rem-room) (> flen (- rem-room sep))) -14)
+           ((and check-utf8 (not (csv-utf8-valid? src off (+ off flen) nil))) -2)
+           (t
+            (let* ((force-q (and (= idx 0) (starts-with-bom? src off flen)))
+                   (fsz (field-wire-size-core src off flen delim force-q)))
+              (if (< fsz 0)
+                -14
+                (let* ((with-sep (add-bounded fsz sep))
+                       (nacc (if (< with-sep 0) -1 (add-bounded acc with-sep))))
+                  (if (or (< nacc 0) (> nacc max-body))
+                    -14
+                    (row-size-loop src offs lens (+ idx 1) nfields delim check-utf8
+                                   max-body nacc (- rem 1))))))))))))
+
+  ;; Exact canonical RFC 4180 wire size for a row described by `offs[0..nfields)` / `lens[0..nfields)`,
+  ;; quoting field 0 if it starts with UTF-8 BOM `EF BB BF`, including delimiters and CRLF/LF.
+  ;; Validates delimiter, full signed 64-bit `offs`/`lens` spans, and overflow (not UTF-8); returns `-1` on error.
+  (def csv-row-wire-size ((src &u8-vec) (offs &i64-vec) (lens &i64-vec)
+                          (nfields i64) (delim i64) (crlf bool)) -> i64
+    (cond
+      ((or (not (csv-delim-valid? delim))
+           (<= nfields 0)
+           (< (i64-vec-len offs) nfields)
+           (< (i64-vec-len lens) nfields))
+       -1)
+      (t
+       (let ((body (row-size-loop src offs lens 0 nfields delim nil (max-fixnum) 0 nfields)))
+         (if (< body 0)
+           -1
+           (add-bounded body (if crlf 2 1)))))))
+
+  ;; Copy `rem` bytes from `src[sp..sp+rem)` into affine `!u8-vec` `out[wp..wp+rem)`.
+  (def- copy-raw-loop ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (copy-raw-loop (put-u8 out wp (get-u8 src sp)) (+ wp 1) src (+ sp 1) (- rem 1))))
+
+  ;; Copy `rem` bytes from `src[sp..)` into `out[wp..)`, doubling every `"` byte (`0x22`).
+  (def- copy-quoted-loop ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (let ((b (get-u8 src sp)))
+        (if (= b 34)
+          (copy-quoted-loop (put-u8 (put-u8 out wp 34) (+ wp 1) 34) (+ wp 2) src (+ sp 1) (- rem 1))
+          (copy-quoted-loop (put-u8 out wp b) (+ wp 1) src (+ sp 1) (- rem 1))))))
+
+  ;; Write canonical RFC 4180 encoding of single field `src[sp..sp+slen)` at `out[wp..)`; leaves `out` untouched on error.
+  ;; Emits a leading UTF-8 BOM verbatim without quoting (row-level `csv-emit-row*` quotes field 0 when it starts with BOM).
+  (def csv-emit-field-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64)
+                            (delim i64)) -> !u8-vec
+    (let ((wsz (csv-field-wire-size src sp slen delim)))
+      (cond
+        ((or (< wsz 0) (< wp 0) (> wp (u8-vec-len out)) (> wsz (- (u8-vec-len out) wp))
+             (not (csv-utf8-valid? src sp (+ sp slen) nil)))
+         out)
+        ((= wsz slen) (copy-raw-loop out wp src sp slen))
+        (t
+         (let* (((o0 !u8-vec) (put-u8 out wp 34))
+                ((o1 !u8-vec) (copy-quoted-loop o0 (+ wp 1) src sp slen)))
+           (put-u8 o1 (+ wp (- wsz 1)) 34))))))
+
+  ;; Checked canonical RFC 4180 single-field emitter returning `Ok (buf . new-wp)` or `Err code` (-2 UTF-8, -14 args/bounds).
+  ;; Emits a leading UTF-8 BOM verbatim without quoting (row-level `csv-emit-row*` quotes field 0 when it starts with BOM).
+  (def csv-emit-field-checked ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64)
+                               (delim i64)) -> (res/Result (pair u8-vec i64) i64)
+    (cond
+      ((or (not (csv-delim-valid? delim))
+           (not (check-span (u8-vec-len src) sp slen)))
+       (res/Err -14))
+      ((not (csv-utf8-valid? src sp (+ sp slen) nil)) (res/Err -2))
+      (t
+       (let ((wsz (csv-field-wire-size src sp slen delim)))
+         (cond
+           ((or (< wsz 0) (< wp 0) (> wp (u8-vec-len out)) (> wsz (- (u8-vec-len out) wp)))
+            (res/Err -14))
+           ((= wsz slen)
+            (res/Ok (cons (copy-raw-loop out wp src sp slen) (+ wp wsz))))
+           (t
+            (let* (((o0 !u8-vec) (put-u8 out wp 34))
+                   ((o1 !u8-vec) (copy-quoted-loop o0 (+ wp 1) src sp slen)))
+              (res/Ok (cons (put-u8 o1 (+ wp (- wsz 1)) 34) (+ wp wsz))))))))))
+
+  ;; Emit all pre-validated fields `idx..nfields` into `out[wp..)` separated by `delim`.
+  ;; Quotes field 0 when it starts with UTF-8 BOM `EF BB BF`.
+  ;; `mode`: `0`=scan field for quote triggers, `1`=copy raw, `2`=copy quoted doubling `"`.
+  ;; Self-contained single loop (no non-inline read calls) so PWF preserves `!u8-vec` uniqueness.
+  (def- emit-row-loop ((out !u8-vec) (wp i64) (src &u8-vec) (offs &i64-vec) (lens &i64-vec)
+                       (idx i64) (nfields i64) (delim i64)
+                       (mode i64) (k i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= idx nfields) out)
+      ((<= rem 0) out)
+      (t
+       (let ((sp (get-i64 offs idx))
+             (slen (get-i64 lens idx)))
+         (cond
+           ((= mode 0)
+            (cond
+              ((and (= idx 0) (= k 0) (starts-with-bom? src sp slen))
+               (emit-row-loop (put-u8 out wp 34) (+ wp 1) src offs lens idx nfields delim
+                              2 0 (- rem 1)))
+              ((>= k slen)
+               (let* (((o0 !u8-vec) (if (> idx 0) (put-u8 out wp delim) out))
+                      (wp0 (if (> idx 0) (+ wp 1) wp)))
+                 (emit-row-loop o0 wp0 src offs lens idx nfields delim 1 0 (- rem 1))))
+              ((quote-trigger? (get-u8 src (+ sp k)) delim)
+               (let* (((o0 !u8-vec) (if (> idx 0) (put-u8 out wp delim) out))
+                      (wp0 (if (> idx 0) (+ wp 1) wp)))
+                 (emit-row-loop (put-u8 o0 wp0 34) (+ wp0 1) src offs lens idx nfields delim
+                                2 0 (- rem 1))))
+              (t
+               (emit-row-loop out wp src offs lens idx nfields delim 0 (+ k 1) (- rem 1)))))
+           ((= mode 1)
+            (if (>= k slen)
+              (emit-row-loop out wp src offs lens (+ idx 1) nfields delim 0 0 (- rem 1))
+              (emit-row-loop (put-u8 out wp (get-u8 src (+ sp k))) (+ wp 1)
+                             src offs lens idx nfields delim 1 (+ k 1) (- rem 1))))
+           (t
+            (if (>= k slen)
+              (emit-row-loop (put-u8 out wp 34) (+ wp 1)
+                             src offs lens (+ idx 1) nfields delim 0 0 (- rem 1))
+              (let ((b (get-u8 src (+ sp k))))
+                (if (= b 34)
+                  (emit-row-loop (put-u8 (put-u8 out wp 34) (+ wp 1) 34) (+ wp 2)
+                                 src offs lens idx nfields delim 2 (+ k 1) (- rem 1))
+                  (emit-row-loop (put-u8 out wp b) (+ wp 1)
+                                 src offs lens idx nfields delim 2 (+ k 1) (- rem 1)))))))))))
+
+  ;; Pre-validate row args, early O(1) min-capacity floor, spans, UTF-8, and exact body size.
+  ;; Returns `body-bytes >= 0`, `-2` on bad UTF-8, or `-14` on bad args/span/capacity/overflow.
+  (def- check-row-emit ((out &u8-vec) (wp i64) (src &u8-vec) (offs &i64-vec) (lens &i64-vec)
+                        (nfields i64) (delim i64) (crlf bool)) -> i64
+    (let ((olen (u8-vec-len out)))
+      (cond
+        ((or (not (csv-delim-valid? delim))
+             (<= nfields 0)
+             (< (i64-vec-len offs) nfields)
+             (< (i64-vec-len lens) nfields)
+             (< wp 0) (> wp olen))
+         -14)
+        (t
+         (let* ((term-len (if crlf 2 1))
+                (room (- olen wp))
+                (min-seps (- nfields 1)))
+           (if (or (< room term-len) (> min-seps (- room term-len)))
+             -14
+             (row-size-loop src offs lens 0 nfields delim t (- room term-len) 0 nfields)))))))
+
+  ;; Zero-GC affine canonical RFC 4180 row emitter writing into `out[wp..)` and returning `!u8-vec`.
+  ;; Quotes field 0 if it starts with UTF-8 BOM `EF BB BF`. Leaves `out` completely untouched on error (including invalid UTF-8).
+  ;; Callers advancing `wp` via `csv-row-wire-size` MUST pre-validate each field span via
+  ;; `(= (csv-utf8-check src sp (+ sp slen) nil) 0)` BEFORE calling `csv-emit-row-into` (because `csv-row-wire-size`
+  ;; validates bounds/quoting only, not UTF-8), or use `csv-emit-row-checked`.
+  (def csv-emit-row-into ((out !u8-vec) (wp i64) (src &u8-vec) (offs &i64-vec) (lens &i64-vec)
+                          (nfields i64) (delim i64) (crlf bool)) -> !u8-vec
+    (let ((body (check-row-emit out wp src offs lens nfields delim crlf)))
+      (if (< body 0)
+        out
+        (let* ((steps (add-bounded (add-bounded body body) (add-bounded nfields nfields)))
+               ((o0 !u8-vec) (emit-row-loop out wp src offs lens 0 nfields delim 0 0
+                                            (if (< steps 0) (max-fixnum) steps)))
+               (end-wp (+ wp body)))
+          (if crlf
+            (put-u8 (put-u8 o0 end-wp 13) (+ end-wp 1) 10)
+            (put-u8 o0 end-wp 10))))))
+
+  ;; Checked canonical RFC 4180 row emitter returning `Ok (buf . new-wp)` or `Err code` (-2 UTF-8, -14 args/bounds).
+  ;; Pre-validates min capacity in O(1), every field span, UTF-8, and total capacity before writing so errors leave `out` untouched.
+  (def csv-emit-row-checked ((out !u8-vec) (wp i64) (src &u8-vec) (offs &i64-vec) (lens &i64-vec)
+                             (nfields i64) (delim i64) (crlf bool)) -> (res/Result (pair u8-vec i64) i64)
+    (let ((body (check-row-emit out wp src offs lens nfields delim crlf)))
+      (if (< body 0)
+        (res/Err body)
+        (let* ((term-len (if crlf 2 1))
+               (total (add-bounded body term-len))
+               (steps (add-bounded (add-bounded body body) (add-bounded nfields nfields)))
+               ((o0 !u8-vec) (emit-row-loop out wp src offs lens 0 nfields delim 0 0
+                                            (if (< steps 0) (max-fixnum) steps)))
+               (end-wp (+ wp body))
+               ((o1 !u8-vec) (if crlf
+                               (put-u8 (put-u8 o0 end-wp 13) (+ end-wp 1) 10)
+                               (put-u8 o0 end-wp 10))))
+          (res/Ok (cons o1 (+ wp total))))))))
