@@ -274,10 +274,6 @@
   ;; Lexicographic unsigned byte compare of a and b.
   (def- bytes-cmp ((a str) (b str)) -> i64 (bytes-cmp-loop a b 0 (len a) (len b)))
 
-  ;; Numeric rank of CellVal (0 = user value, 1 = ERASED).
-  (def- cellval-rank ((cv CellVal)) -> i64
-    (match cv ((CellValVal _) 0) ((CellValErased) 1)))
-
   ;; True iff finite f64 r is negative zero (-0.0, IEEE-754 sign bit set and all other bits zero).
   (def- is-neg-zero-p ((r f64)) -> bool (sl/dbm-neg-zero-p r))
 
@@ -288,8 +284,9 @@
   ;; Canonicalize a CellReg (converts DbReal(-0.0) to +0.0).
   (def- canon-cellreg ((r CellReg)) -> CellReg
     (match (cellreg-val r)
-      ((CellValErased) r)
-      ((CellValVal v) (make-cellreg (cellreg-ver r) (CellValVal (canon-dbval v))))))
+      ((CellValVal (dbt/DbReal x))
+       (if (is-neg-zero-p x) (make-cellreg (cellreg-ver r) (CellValVal (dbt/DbReal 0.0))) r))
+      (_ r)))
 
   ;; Compute length of vals after stripping trailing DbNull entries (section 9.6 canonical tuple rule, tail-rec).
   (def- trimmed-len ((vs (vec dbt/DbVal)) (k i64)) -> i64
@@ -315,24 +312,21 @@
   ;; Commutative, associative, idempotent join on CellReg by `(ver, delete-dominant rank, canonical value)` (Proof P1).
   ;; Always returns canonicalized DbReal (+0.0, never -0.0) so equal-version signed-zero ties are strictly commutative.
   (def cell-reg-join ((a CellReg) (b CellReg)) -> CellReg
-    (let ((vc (regver-cmp (cellreg-ver a) (cellreg-ver b))))
-      (cond
-        ((fx> vc 0) (canon-cellreg a))
-        ((fx< vc 0) (canon-cellreg b))
-        (t (let ((ra (cellval-rank (cellreg-val a))) (rb (cellval-rank (cellreg-val b))))
-             (cond
-               ((fx> ra rb) (canon-cellreg a))
-               ((fx< ra rb) (canon-cellreg b))
-               ((fx= ra 1) a)
-               (t (match (cellreg-val a)
-                    ((CellValVal va)
-                     (match (cellreg-val b)
-                       ((CellValVal vb)
-                        (if (fx>= (bytes-cmp (canon-dbval-bytes va) (canon-dbval-bytes vb)) 0)
-                          (canon-cellreg a)
-                          (canon-cellreg b)))
-                       ((CellValErased) b)))
-                    ((CellValErased) a)))))))))
+    (let* ((vc (regver-cmp (cellreg-ver a) (cellreg-ver b)))
+           (winner (cond
+                     ((fx> vc 0) a)
+                     ((fx< vc 0) b)
+                     (t
+                      (match (cellreg-val a)
+                        ((CellValErased) a)
+                        ((CellValVal va)
+                         (match (cellreg-val b)
+                           ((CellValErased) b)
+                           ((CellValVal vb)
+                            (if (fx>= (bytes-cmp (canon-dbval-bytes va) (canon-dbval-bytes vb)) 0)
+                              a
+                              b)))))))))
+      (canon-cellreg winner)))
 
   ;; ---------------------------------------------------------------------------
   ;; Cell-Granularity Row Model, Join, Read, and Section 9.9 Validation
@@ -344,14 +338,19 @@
   ;; Empty (bottom) cell row for primary key pk.
   (def cell-row-empty ((pk i64)) -> CellRow (make-cellrow pk (livereg-bottom) (map)))
 
-  ;; Copy all non-bottom canonicalized CellRegs from m into acc (100% tail-recursive).
-  (def- copy-nonbottom-cols ((ks (list i64)) (m (map i64 CellReg)) (acc (map i64 CellReg))) -> (map i64 CellReg)
+  ;; Remove bottom entries and rewrite negative zeros, sharing every untouched map entry.
+  (def- canonical-cols ((ks (list i64)) (cols (map i64 CellReg))) -> (map i64 CellReg)
     (if (null ks)
-      acc
-      (let* ((cid (car ks)) (r (get m cid)))
-        (if (regver-bottom-p (cellreg-ver r))
-          (copy-nonbottom-cols (cdr ks) m acc)
-          (copy-nonbottom-cols (cdr ks) m (put acc cid (canon-cellreg r)))))))
+      cols
+      (let* ((cid (car ks))
+             (r (get cols cid))
+             (next (if (regver-bottom-p (cellreg-ver r))
+                     (del cols cid)
+                     (match (cellreg-val r)
+                       ((CellValVal (dbt/DbReal x))
+                        (if (is-neg-zero-p x) (put cols cid (canon-cellreg r)) cols))
+                       (_ cols)))))
+        (canonical-cols (cdr ks) next))))
 
   ;; Join all keys of ks from map b into canonical map acc (100% tail-recursive).
   (def- join-cell-cols ((ks (list i64)) (b (map i64 CellReg)) (acc (map i64 CellReg))) -> (map i64 CellReg)
@@ -367,7 +366,8 @@
   ;; Commutative, associative, idempotent join of two CellRows sharing pk (Proof P1/P2). Drops bottom entries from
   ;; both sides so output maps are strictly canonical and order-independent.
   (def cell-row-join ((a CellRow) (b CellRow)) -> CellRow
-    (let* ((base (copy-nonbottom-cols (map-keys (cellrow-cols a)) (cellrow-cols a) (map)))
+    (let* ((cols (cellrow-cols a))
+           (base (canonical-cols (map-keys cols) cols))
            (merged (join-cell-cols (map-keys (cellrow-cols b)) (cellrow-cols b) base)))
       (make-cellrow (cellrow-pk a) (live-reg-join (cellrow-live a) (cellrow-live b)) merged)))
 
@@ -528,19 +528,21 @@
   ;; Commutative, associative, idempotent join of two RowGranRows sharing pk (Proof P1/P2). Always returns
   ;; canonicalized DbReal (+0.0, never -0.0) so equal-version signed-zero ties are strictly commutative.
   (def row-gran-join ((a RowGranRow) (b RowGranRow)) -> RowGranRow
-    (let ((vc (regver-cmp (rowgranrow-ver a) (rowgranrow-ver b))))
-      (cond
-        ((fx> vc 0) (canon-rowgran a))
-        ((fx< vc 0) (canon-rowgran b))
-        (t (match (rowgranrow-val a)
-             ((RowRegDeleted) a)
-             ((RowRegAlive va)
-              (match (rowgranrow-val b)
-                ((RowRegDeleted) b)
-                ((RowRegAlive vb)
-                 (if (fx>= (bytes-cmp (canon-row-tuple-bytes va) (canon-row-tuple-bytes vb)) 0)
-                   (canon-rowgran a)
-                   (canon-rowgran b))))))))))
+    (let* ((vc (regver-cmp (rowgranrow-ver a) (rowgranrow-ver b)))
+           (winner (cond
+                     ((fx> vc 0) a)
+                     ((fx< vc 0) b)
+                     (t
+                      (match (rowgranrow-val a)
+                        ((RowRegDeleted) a)
+                        ((RowRegAlive va)
+                         (match (rowgranrow-val b)
+                           ((RowRegDeleted) b)
+                           ((RowRegAlive vb)
+                            (if (fx>= (bytes-cmp (canon-row-tuple-bytes va) (canon-row-tuple-bytes vb)) 0)
+                              a
+                              b)))))))))
+      (canon-rowgran winner)))
 
   ;; Expand a non-key tuple nonkey-vs (length <= nc - 1) into a full nc-column DbVal vector, deriving DbInt(pk) at
   ;; pk-idx and padding trailing non-key columns with DbNull (100% tail-recursive; canonicalizes DbReal).
@@ -783,29 +785,25 @@
   (def vec-vals-est-bytes ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc (vec-vals-est-bytes vs (fx+ i 1) n (fx+ acc (dbval-est-bytes (vec-ref vs i))))))
 
-  ;; Highest Hlc across a CellRow's liveness + all column registers (100% tail-recursive).
-  (def- max-hlc-cell-cols ((cids (list i64)) (cols (map i64 CellReg)) (has-h bool) (best Hlc))
-      -> (pair bool Hlc)
+  ;; Return the packed stamp, or a negative value for bottom and invalid stamps.
+  (defmacro valid-packed-hlc (v)
+    `(let* ((v# ,v) (h# (regver-hlc v#)))
+       (if (or (fx>= h# (fxshl (HLC-CEILING-MS) 16)) (regver-bottom-p v#)) -1 h#)))
+
+  ;; Compare packed stamps directly and unpack only the winner.
+  (def- max-hlc-cell-cols ((cids (list i64)) (cols (map i64 CellReg)) (best i64)) -> i64
     (if (null cids)
-      (cons has-h best)
-      (let ((v (cellreg-ver (get cols (car cids)))))
-        (if (regver-bottom-p v)
-          (max-hlc-cell-cols (cdr cids) cols has-h best)
-          (match (hlc-unpack (regver-hlc v))
-            ((res/Err _) (max-hlc-cell-cols (cdr cids) cols has-h best))
-            ((res/Ok h)
-             (if (or (not has-h) (fx> (hlc-cmp h best) 0))
-               (max-hlc-cell-cols (cdr cids) cols t h)
-               (max-hlc-cell-cols (cdr cids) cols has-h best))))))))
+      best
+      (let ((h (valid-packed-hlc (cellreg-ver (get cols (car cids))))))
+        (max-hlc-cell-cols (cdr cids) cols (if (fx> h best) h best)))))
 
   ;; Highest Hlc across a CellRow (liveness + every column register).
   (def highest-hlc-of-cellrow ((cr CellRow)) -> (pair bool Hlc)
-    (let* ((lv (livereg-ver (cellrow-live cr)))
-           (p0 (if (regver-bottom-p lv)
-                 (cons nil (hlc-zero))
-                 (match (hlc-unpack (regver-hlc lv))
-                   ((res/Ok h) (cons t h)) ((res/Err _) (cons nil (hlc-zero)))))))
-      (max-hlc-cell-cols (map-keys (cellrow-cols cr)) (cellrow-cols cr) (car p0) (cdr p0))))
+    (let* ((cols (cellrow-cols cr))
+           (best (max-hlc-cell-cols (map-keys cols) cols (valid-packed-hlc (livereg-ver (cellrow-live cr))))))
+      (if (fx< best 0)
+        (cons nil (hlc-zero))
+        (cons t (make-hlc (fxshr best 16) (fxand best 65535))))))
 
   ;; Build CellReg map setting every non-PK column in mt to its validated row value (or CellValErased if erase=t).
   (def build-cell-cols ((cids (vec i64)) (vals (vec dbt/DbVal)) (pki i64) (i i64) (n i64) (ver RegVer)

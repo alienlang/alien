@@ -372,13 +372,13 @@
       (let ((cap (wirebud-rem-rbytes bud)))
         (match r
           ((sy/SyncRowCell cr)
-           (let* ((cids (map-keys (rg/cellrow-cols cr))) (nc (len cids)))
+           (let* ((cols (rg/cellrow-cols cr)) (nc (map-len cols)))
              (cond
                ((or (not (i61-valid-p (rg/cellrow-pk cr)))
                     (not (regver-valid-p (rg/livereg-ver (rg/cellrow-live cr)))))
                 (bud-err 6))
                ((or (fx> nc (ADMC-MAX-COLS)) (fx> 28 cap)) (bud-err 7))
-               (t (let ((rlen (preflight-cell-cols cids (rg/cellrow-cols cr) 28 cap)))
+               (t (let ((rlen (preflight-cell-cols (map-keys cols) cols 28 cap)))
                     (if (fx< rlen 0) (bud-err (fx- 0 rlen)) (bud-enc-row bud rlen)))))))
           ((sy/SyncRowGran rr)
            (if (or (not (i61-valid-p (rg/rowgranrow-pk rr))) (not (regver-valid-p (rg/rowgranrow-ver rr))))
@@ -534,11 +534,11 @@
   ;; Pure `!strbuf` Pushers (Called Only After Preflight Guarantees Exact Size!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Encode one preflighted DbVal into sb (canonicalizing -0.0 -> +0.0).
+  ;; Encode one preflighted DbVal into sb (canonicalizing -0.0 to +0.0).
   (def- push-dbval! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
     (match v
       ((dbt/DbNull) (strbuf-push-byte! sb 0))
-      ((dbt/DbBool b) (strbuf-push-byte! (strbuf-push-byte! sb 1) (if b 1 0)))
+      ((dbt/DbBool b) (strbuf-push-u16! sb (if b 257 1)))
       ((dbt/DbInt n) (cd/push-i61! (strbuf-push-byte! sb 2) n))
       ((dbt/DbReal x) (strbuf-push-f64! (strbuf-push-byte! sb 3) (if (f64= x 0.0) 0.0 x)))
       ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 4) (len s)) s))
@@ -565,7 +565,7 @@
     (match r
       ((sy/SyncRowCell cr)
        (let* ((cids (map-keys (rg/cellrow-cols cr)))
-              (nc (len cids))
+              (nc (map-len (rg/cellrow-cols cr)))
               (lv (rg/cellrow-live cr))
               (st (match (rg/livereg-state lv) ((rg/LiveAlive) 0) ((rg/LiveDeleted) 1)))
               ((sb1 !strbuf) (cd/push-i61! (strbuf-push-byte! sb 1) (rg/cellrow-pk cr)))
@@ -607,11 +607,11 @@
   (def- push-req-items! ((its (list sy/SyncReqItem)) (sb !strbuf)) -> !strbuf
     (if (null its) sb (push-req-items! (cdr its) (push-req-item! sb (car its)))))
 
-  ;; Append trailing CRC32C to a completed ADMC message buffer (shared by req & resp encoders).
+  ;; Compute CRC32C from the body and append it to the same affine builder.
   (def- finish-admc-crc ((sb !strbuf)) -> (res/Result str AdmcErr)
     (let* ((body (strbuf-to-str sb))
            (crc (bytes-crc32c body 0 (len body))))
-      (res/Ok (sl/dbm-append-u32 body crc))))
+      (res/Ok (strbuf-to-str (strbuf-push-u32! sb crc)))))
 
   ;; Encode a SyncReq into canonical `ADMC` v1 wire bytes with trailing CRC32C (exact preflight before alloc!).
   (def admc-encode-req ((req sy/SyncReq)) -> (res/Result str AdmcErr)
@@ -626,7 +626,7 @@
                 (boff (wirebud-off bf)))
            (if (fx< boff 0)
              (admc-code-err (fx- 0 boff))
-             (let* (((sb0 !strbuf) (strbuf-push-u16! (push-hdr! (strbuf-new boff) 1 0 h) ni)))
+             (let* (((sb0 !strbuf) (strbuf-push-u16! (push-hdr! (strbuf-new (fx+ boff 5)) 1 0 h) ni)))
                (finish-admc-crc (push-req-items! its sb0)))))))))
 
   ;; Encode list of `(tid . FpSummary)` root pairs into sb (100% tail-recursive).
@@ -696,7 +696,7 @@
            ((sy/RespSchemaMismatch rfp)
             (if (not (fx= (len rfp) 32))
               (admc-err (AdmcBadValue))
-              (finish-admc-crc (strbuf-push-u16! (strbuf-push-str! (push-hdr! (strbuf-new 98) 2 sc h) rfp) 0))))
+              (finish-admc-crc (strbuf-push-u16! (strbuf-push-str! (push-hdr! (strbuf-new 103) 2 sc h) rfp) 0))))
            (_
             (let* ((b0 (make-wirebud (fx+ (ADMC-HEADER-BYTES) 2)
                                      (sy/SYNC-MAX-MSG-ROWS) (sy/SYNC-MAX-ROW-BYTES) (sy/SYNC-MAX-FP-KEYS)))
@@ -704,7 +704,7 @@
                    (boff (wirebud-off bf)))
               (if (fx< boff 0)
                 (admc-code-err (fx- 0 boff))
-                (let* (((sb0 !strbuf) (strbuf-push-u16! (push-hdr! (strbuf-new boff) 2 sc h) ni)))
+                (let* (((sb0 !strbuf) (strbuf-push-u16! (push-hdr! (strbuf-new (fx+ boff 5)) 2 sc h) ni)))
                   (finish-admc-crc (push-resp-items! its sb0)))))))))))
 
   ;; ---------------------------------------------------------------------------
