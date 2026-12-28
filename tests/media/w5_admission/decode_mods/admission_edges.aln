@@ -1,0 +1,51 @@
+;;; tests/media/w5_admission/decode_mods/admission_edges.aln -- Missing IDAT, hard width, zero tRNS and gray-alpha edges.
+
+(module w5_admission.decode_mods.admission_edges
+  (export png-admission-edges)
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_decode :as md)
+  (import w5_admission.common :only (chk err-eq? mk-chunk png-sig mk-ihdr unhex))
+
+  ;; Missing and empty IDAT, hard-width cap, zero-length tRNS and gray-alpha rejection.
+  (def png-admission-edges ((ml-def md/MediaLimits) (e0 (list str))) -> (list str)
+    (let* (
+           ;; 2) Missing IDAT -> "png: missing IDAT chunk"; all-empty IDAT -> "png: empty IDAT stream"
+           (png-no-idat (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 2 0)) (mk-chunk "IEND" "")))
+           (png-empty-idat (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 2 0))
+                                (mk-chunk "IDAT" "") (mk-chunk "IDAT" "") (mk-chunk "IEND" "")))
+           (e1 (chk (and (err-eq? (md/png-admit-budget png-no-idat ml-def) "png: missing IDAT chunk")
+                         (err-eq? (md/png-admit-budget png-empty-idat ml-def) "png: empty IDAT stream"))
+                    "png-missing-and-empty-idat" e0))
+           ;; 3) Hard width ceiling 1,048,577x1 rejected in standalone png-admit-budget
+           (png-wide (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1048577 1 8 0 0))
+                          (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+           (e2 (chk (res/err-p (md/png-admit-budget png-wide ml-def)) "png-hard-width-reject" e1))
+           ;; 4) 1x1 indexed PNG with zero-length tRNS accepted at flim.max-bytes = 3 (out-ch = 3, NOT 4!)
+           (z1x1 (unhex "78016360000000020001"))
+           (png-idx-ztrns (cat (png-sig)
+                               (mk-chunk "IHDR" (mk-ihdr 1 1 8 3 0))
+                               (mk-chunk "PLTE" (cat (bytes-byte 10) (bytes-byte 20) (bytes-byte 30)))
+                               (mk-chunk "tRNS" "")
+                               (mk-chunk "IDAT" z1x1)
+                               (mk-chunk "IEND" "")))
+           (ml-3b (md/media-limits 4096 (mf/frame-limits 16 16 16 3) (mf/pipeline-default-limits)))
+           (e3
+            (match (md/decode-image png-idx-ztrns ml-3b)
+              ((res/Err msg) (chk nil (cat "png-zero-trns-3b:" msg) e2))
+              ((res/Ok f)
+               (chk (and (eq (mf/frame-format f) 'rgb8)
+                         (fx= (u8-vec-ref (mf/frame-buffer f 0) 0) 10)
+                         (fx= (u8-vec-ref (mf/frame-buffer f 0) 1) 20)
+                         (fx= (u8-vec-ref (mf/frame-buffer f 0) 2) 30))
+                    "png-zero-trns-rgb8-3b" e2))))
+           ;; 5) 1x1 gray-alpha PNG rejected at flim.max-bytes = 2 before RGBA8 (4-byte) normalization
+           (z-ga (unhex "7801636010010000120004"))
+           (png-ga1x1 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 4 0))
+                           (mk-chunk "IDAT" z-ga) (mk-chunk "IEND" "")))
+           (ml-2b (md/media-limits 4096 (mf/frame-limits 16 16 16 2) (mf/pipeline-default-limits)))
+           (e4 (chk (and (res/err-p (md/decode-image png-ga1x1 ml-2b))
+                         (res/err-p (md/decode-image-raster-limits-only png-ga1x1 ml-2b)))
+                    "png-ga-pre-norm-reject-2b" e3))
+           ) e4))
+)

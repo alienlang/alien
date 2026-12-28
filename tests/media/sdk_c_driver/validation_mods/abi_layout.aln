@@ -1,0 +1,23 @@
+;;; tests/media/sdk_c_driver/validation_mods/abi_layout.aln -- ABI layout and the combined validation entry.
+
+(module sdk_c_driver.validation_mods.abi_layout
+  (export test-abi-layout test-abi-and-validation)
+  (import sdk_c_driver.support :only (chk free-all u32@ img-new lim-new probe-new meta-new))
+  (import sdk_c_driver.validation_mods.args_decode :only (test-validation-args test-validation-decode))
+  (import sdk_c_driver.validation_mods.overlap_encode :only (test-validation-overlap test-validation-encode))
+
+  (extern-c amm-abi-version "amm_abi_version" () -> u32)
+
+  ;; amm_abi_version plus runtime struct_size sanity (compile-time sizeof/offsetof facts are pinned per config by
+  ;; sdk-c-check-header against amm_core.h, including under -fshort-enums).
+  (def test-abi-layout () -> i64 (!io !ffi)
+    (let ((img (img-new)) (pr (probe-new)) (mt (meta-new)) (lim (lim-new)))
+      (chk (= (amm-abi-version) 1) "amm_abi_version")
+      (chk (and (= (u32@ img 0) 48) (= (u32@ pr 0) 24) (= (u32@ mt 0) 56) (= (u32@ lim 0) 48)) "struct_size init")
+      (free-all (list img pr mt lim))))
+
+  ;; ABI layout plus every profile-independent validation group.
+  (def test-abi-and-validation ((png int) (vp8 int)) -> i64 (!io !ffi)
+    (progn (test-abi-layout) (test-validation-args png) (test-validation-decode png vp8)
+           (test-validation-overlap png) (test-validation-encode png)))
+)

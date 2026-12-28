@@ -1,0 +1,71 @@
+;;; tests/media/sdk_c_driver/validation_mods/profile_decode_only.aln -- AMM_PROFILE=0 decode-only validation.
+
+(module sdk_c_driver.validation_mods.profile_decode_only
+  (export test-profile-decode-only)
+  (import sdk_c_driver.support :only (e-arg e-disabled pix-rgb fmt-png png-n chk zalloc free-all u32! u32@
+          u64! u64@ ptr! ptr@ img-w img-data img-new probe-new meta-new))
+
+  (extern-c amm-meta-free "amm_meta_free" ((m c-ptr)) -> void)
+  ;; Direct C-ABI call: quality is in 0..100, matching uint8_t on SysV x86-64 (stack slot) and AAPCS64 (w6).
+  (extern-c amm-encode "amm_encode"
+            ((px c-ptr) (n u64) (w u32) (h u32) (pf u32) (fmt u32) (q u32) (lim c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
+  (extern-c amm-nv21 "amm_camera_nv21_grade"
+            ((nv c-ptr) (n u64) (sw u32) (sh u32) (ys u32) (uvs u32) (dw u32) (dh u32) (preset u32) (seed u32)
+             (out c-ptr) (cap u64)) -> i32)
+  (extern-c amm-probe "amm_probe" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c amm-region "amm_decode_region"
+            ((d c-ptr) (n u64) (rx u32) (ry u32) (rw u32) (rh u32) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-meta "amm_extract_meta" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c amm-thumb "amm_decode_thumbnail"
+            ((d c-ptr) (n u64) (mw u32) (mh u32) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-thumb-ex "amm_decode_thumbnail_ex"
+            ((d c-ptr) (n u64) (mw u32) (mh u32) (preview u32) (lim c-ptr) (out c-ptr)) -> i32)
+
+  ;; AMM_PROFILE=0: encode/grade disabled; probe/region/thumb/meta pre-submit validation then PROFILE_DISABLED.
+  (def test-profile-decode-only ((png int)) -> i64 (!io !ffi)
+    (let* ((px (zalloc 12)) (nv (zalloc 24)) (rgba (zalloc 64)) (dummy (zalloc 1))
+           (ob (zalloc 8)) (ol (zalloc 8)) (pr (u32! (probe-new) 8 777)))
+      (chk (and (= (amm-encode px 12 2 2 (pix-rgb) (fmt-png) 75 0 ob ol) (e-disabled))
+                (= (ptr@ ob 0) 0) (= (u64@ ol 0) 0)) "p0 encode disabled")
+      (chk (= (amm-nv21 nv 24 4 4 4 4 4 4 0 1 rgba 64) (e-disabled)) "p0 nv21 disabled")
+      (chk (= (amm-probe png (png-n) 0) (e-arg)) "p0 probe NULL out")
+      (u32! pr 0 0)
+      (chk (and (= (amm-probe png (png-n) pr) (e-arg)) (= (u32@ pr 8) 777)) "p0 probe bad struct_size")
+      (u32! pr 0 24)
+      (chk (and (= (amm-probe png (png-n) pr) (e-disabled)) (= (u32@ pr 8) 777)) "p0 probe disabled")
+      (chk (and (= (amm-probe pr 24 pr) (e-disabled)) (= (u32@ pr 8) 777)) "p0 probe overlap disabled")
+      (p0-image-entry png dummy 0 555)
+      (p0-image-entry png dummy 1 444)
+      (p0-meta png dummy)
+      (free-all (list px nv rgba dummy ob ol pr))))
+
+  ;; Region (kind 0, 1x1 at 0,0) or thumbnail (kind 1, 8x8) entry on a fresh image or the image itself.
+  (def- p0-image-call ((kind i64) (d int) (n i64) (img int)) -> i64 (!io !ffi)
+    (if (fx= kind 0) (amm-region d n 0 0 1 1 0 img) (amm-thumb d n 8 8 0 img)))
+
+  ;; AMM_PROFILE=0 region/thumbnail: PROFILE_DISABLED preserves out; non-NULL out->data is INVALID_ARG.
+  (def- p0-image-entry ((png int) (dummy int) (kind i64) (w i64)) -> i64 (!io !ffi)
+    (let ((img (u32! (img-new) 24 w)) (tag (if (fx= kind 0) "p0 region" "p0 thumb")))
+      (chk (and (= (p0-image-call kind png (png-n) img) (e-disabled)) (= (img-w img) w)) tag)
+      (if (fx= kind 1)
+        (chk (and (= (amm-thumb-ex png (png-n) 8 8 1 0 img) (e-disabled)) (= (img-w img) w)) "p0 preview disabled")
+        0)
+      (chk (and (= (p0-image-call kind img 48 img) (e-disabled)) (= (img-w img) w)) (cat tag " overlap"))
+      (ptr! img 8 dummy)
+      (chk (and (= (p0-image-call kind png (png-n) img) (e-arg)) (= (img-data img) dummy)) (cat tag " non-NULL data"))
+      (free-all (list img))))
+
+  ;; AMM_PROFILE=0 extract_meta: disabled and non-NULL-buffer rejection, then idempotent meta_free (NULL safe).
+  (def- p0-meta ((png int) (dummy int)) -> i64 (!io !ffi)
+    (let ((mt (u64! (meta-new) 16 333)))
+      (chk (and (= (amm-meta png (png-n) mt) (e-disabled)) (= (u64@ mt 16) 333)) "p0 meta disabled")
+      (chk (and (= (amm-meta mt 56 mt) (e-disabled)) (= (u64@ mt 16) 333)) "p0 meta overlap")
+      (ptr! mt 8 dummy)
+      (chk (and (= (amm-meta png (png-n) mt) (e-arg)) (= (ptr@ mt 8) dummy)) "p0 meta non-NULL icc")
+      (ptr! mt 8 0)
+      (u64! mt 16 0)
+      (amm-meta-free mt)
+      (amm-meta-free mt)
+      (amm-meta-free 0)
+      (free-all (list mt))))
+)

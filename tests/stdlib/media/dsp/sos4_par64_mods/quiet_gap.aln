@@ -1,0 +1,50 @@
+;;; tests/stdlib/media/dsp/sos4_par64_mods/quiet_gap.aln -- Quiet-gap boundary probes, section-4 transient and slow-decay checks.
+
+(module dsp.sos4_par64_mods.quiet_gap
+  (export test-sos4-par64-quiet-gap)
+  (import num.dsp :as dsp)
+  (import num.dsp_filter :as df)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp.fixtures :only (okv oks noise max-diff mk-sos4 fill-range!))
+  (import dsp.sos4_par64_mods.linear_scan :only (test-sos4-par64-linear-scan))
+
+  ;; Verifies quiet-gap boundary probes (V1, V4, V5), section-4 transient (W25), w0/w2 caps, and slow-decay LP.
+  (def test-sos4-par64-quiet-gap () -> bool
+    (let* ((z8 (f64-vec-make 8 0.0))
+           (chk (lambda ((s dsp/Sos) (x f64-vec) (lo i64) (hi i64) (msg str)) -> bool
+                  (assert! (f64< (max-diff (okv (dsp/dsp-sos-filter s x) msg) (okv (df/dsp-sos-filter-zi s x z8) msg) lo hi 0.0) 1.0e-12) msg)))
+           ;; V1: pole-zero-cancelled double pole 0.85 (sec 1) + fast pole 0.01 (sec 4), spike at m-1=2045, burst at off+200..400.
+           (sv1 (mk-sos4 (list 1.0 -1.7 0.7225 1.0 -1.7 0.7225 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.01 0.0)))
+           (xv1 (fill-range! (f64-vec-set (f64-vec-make 131072 0.0) 2045 1.0e20) 2246 2446 1.0e16))
+           (xv4 (f64-vec-set (f64-vec-make 131072 0.0) 2045 1.0e20))
+           ;; V5: generic non-cancelled slow sec 1 driven by 3-sample A(z)-shaped burst ending at 2045 + fast pole 0.01 (sec 4).
+           (sv5 (mk-sos4 (list 1.0 0.5 0.2 1.0 -1.7 0.7225 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.01 0.0)))
+           (xv5 (fill-range!
+                  (f64-vec-set
+                    (f64-vec-set (f64-vec-set (f64-vec-make 131072 0.0) 2043 1.0e20) 2044 -1.7e20)
+                    2045 7.225e19)
+                  2246 2446 1.0e16))
+           ;; W25: transient sitting exclusively in section 4 (pole 0.0005), DC + 1e30 spike at block-0 end.
+           (sw25 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.0005 0.0)))
+           (xw25 (f64-vec-set (f64-vec-make 16384 1.0) 254 1.0e30))
+           ;; C43 / C45: single w0=1e140 and w2=1e150 caps route extreme-gain cascades to exact serial.
+           (sc43 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.25 1.0e140 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sc45 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.25 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0e-100 0.0 0.0 1.0 0.0 0.0 1.0e150 0.0 0.0 1.0 0.0 0.0)))
+           (xn16 (noise 16384 71))
+           ;; C04: slow-decay 8th-order Butterworth LP 1 kHz at n=65536 (exceeds lim=1020 -> serial fallback).
+           (sc04 (oks (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) "b8-1k"))
+           (xc04 (noise 65536 31)))
+      (and (funcall chk sv1 xv1 2046 2100 "par64 V1 cancelled slow-pole quiet-gap burst")
+           (funcall chk sv1 xv4 2046 2100 "par64 V4 silent block control")
+           (funcall chk sv5 xv5 2046 2100 "par64 V5 generic slow-pole A(z) quiet-gap burst")
+           (funcall chk sw25 xw25 255 275 "par64 W25 section-4 transient snorm guard")
+           (funcall chk sc43 xn16 0 16384 "par64 C43 w0 upper cap fallback")
+           (funcall chk sc45 xn16 0 16384 "par64 C45 w2 upper cap fallback")
+           (funcall chk sc04 xc04 0 65536 "par64 C04 slow-decay Butterworth LP 1 kHz")
+           (test-sos4-par64-linear-scan sv1))))
+)
