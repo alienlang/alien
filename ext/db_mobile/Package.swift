@@ -5,7 +5,7 @@ import PackageDescription
 // `ios/build/AlienDBMobileCore.xcframework` containing 3 arm64 Mach-O slices
 // (aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-apple-darwin) linking the
 // compiled Alien engine (`profile_*_native.o`), Typed Alien-S host codec &
-// CRC32C (`adm_codec_s.o`), and C11/ObjC POSIX core with headers `adm_types.h`, `adm_store.h`, `adm_core.h`, and
+// CRC32C (`adm_codec_s.o`), and C11 POSIX core with headers `adm_types.h`, `adm_store.h`, `adm_core.h`, and
 // `module.modulemap`.
 let package = Package(
     name: "AlienDBMobile",
@@ -19,8 +19,6 @@ let package = Package(
             name: "AlienDBMobileCore",
             path: "ios/build/AlienDBMobileCore.xcframework"
         ),
-        // SwiftPM enables -fobjc-arc for Clang targets on Darwin. Do not use
-        // unsafeFlags: that would prevent downstream consumers from depending on the package.
         .target(
             name: "AlienDBMobile",
             dependencies: ["AlienDBMobileCore"],

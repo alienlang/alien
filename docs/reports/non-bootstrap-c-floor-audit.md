@@ -480,7 +480,7 @@ SECTION 4: NON-C HOST / SDK / SCRIPT / JS FLOOR (205 FILES, 65,398 LOC)
        222 LOC | .swift | Shim/Exempt | ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBError.swift
        216 LOC | .swift | Shim/Exempt | ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBExecutor.swift
        179 LOC | .swift | Shim/Exempt | ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBBridge.swift
-       106 LOC | .m     | Shim/Exempt | ext/db_mobile/core/adm_apple_hooks.m
+       106 LOC | .m     | Shim/Exempt | ext/db_mobile/core/adm_apple_hooks.m (retired)
         31 LOC | .swift | Shim/Exempt | ext/db_mobile/Package.swift
 
   Bucket: examples_mobile_mjs (19 files, 5,064 LOC)

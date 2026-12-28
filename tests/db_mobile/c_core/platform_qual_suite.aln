@@ -5,7 +5,8 @@
 ;;;   3. dirflush-check: directory fsync (and Darwin F_FULLFSYNC) after entry creation and unlink.
 ;;;   4. android-class-detect: live durability class probe + 9 /proc/self/mountinfo allowlist cases.
 ;;;   5. apple-hooks-check: Darwin backup exclusion, protection, and available-memory probe ([SKIP] off Darwin).
-;;;   6. touch-bridge-db-smoke: storeId/queryTag validation and zero-payload hint callback emission.
+;;;   6. Typed Alien-S Apple hook policy: exact plist bytes, path validation, boot ID and memory sentinel.
+;;;   7. touch-bridge-db-smoke: storeId/queryTag validation and zero-payload hint callback emission.
 
 (import adm_test_ffi :as tf)
 
@@ -21,6 +22,10 @@
 (extern-c c-apple-excl "adm_apple_exclude_backup" ((p c-str)) -> i32)
 (extern-c c-apple-prot "adm_apple_set_protection" ((p c-str)) -> i32)
 (extern-c c-apple-mem "adm_apple_proc_available_memory" () -> u64)
+(extern-c c-apple-path-status "adm_apple_s_path_status" ((p c-ptr)) -> i64)
+(extern-c c-apple-plist "adm_apple_s_backup_plist" ((out c-ptr) (cap i64)) -> i64)
+(extern-c c-apple-boot-id "adm_apple_s_boot_id" ((out c-ptr) (cap i64) (raw c-ptr) (n i64)) -> i64)
+(extern-c c-apple-memory-value "adm_apple_s_memory" ((avail u64)) -> u64)
 (extern-c c-intent-fn "adm_intent_failed_filename" ((bk bool) (bid c-ptr) (out c-ptr) (cap u64)) -> i32)
 (extern-c c-intent-act "adm_intent_failed_active" ((fn c-ptr) (bk bool) (bid c-ptr)) -> bool)
 (extern-c c-br-sid "adm_bridge_validate_store_id" ((sid c-ptr)) -> i32)
@@ -277,6 +282,68 @@
               0)
             (progn (pq-fail st "apple hooks check failed") 0)))))))
 
+;; Compare each native buffer byte with the independent hex fixture.
+(def- apple-plist-matches ((p int) (hex str) (i i64)) -> bool !ffi
+  (if (fx= (fx* i 2) (len hex))
+    t
+    (let* ((d "0123456789abcdef")
+           (b (ffi-read-u8 p i))
+           (j (fx* i 2)))
+      (and (fx= (char-code-at d (fxshr b 4)) (char-code-at hex j))
+           (fx= (char-code-at d (fxand b 15)) (char-code-at hex (fx+ j 1)))
+           (apple-plist-matches p hex (fx+ i 1))))))
+
+;; Exercise the production Typed Alien-S policy, including when Darwin syscalls are unavailable.
+(def- check-apple-hook-policy ((st int)) -> i64 (!io !ffi)
+  (let* ((empty (tf/xalloc-cstr ""))
+         (raw (tf/xalloc-cstr "AB-12 \r\n"))
+         (boot32 "AB-12.cdAB-12.cdAB-12.cdAB-12.cd")
+         (boot128 (cat boot32 boot32 boot32 boot32))
+         (raw129 (tf/xalloc-cstr boot128))
+         (out (tf/xalloc 129))
+         (path-ok (and (fx= (c-apple-path-status 0) -1)
+                       (fx= (c-apple-path-status empty) -1)
+                       (fx= (c-apple-path-status raw) 0)))
+         (hex (cat "62706c69737430305f1011636f6d2e6170706c652e6261636b757064"
+                   "08000000000000010100000000000000010000000000000000000000000000001c")))
+    (tf/mem-set out 165 129)
+    (let* ((plist-ok (and (fx= (c-apple-plist 0 61) -1)
+                          (fx= (c-apple-plist out 60) -1)
+                          (fx= (ffi-read-u8 out 0) 165)
+                          (fx= (c-apple-plist out 61) 61)
+                          (apple-plist-matches out hex 0)
+                          (fx= (ffi-read-u8 out 61) 165)))
+           (_ (ffi-write-u8 out 0 165))
+           (boot-ok (and (fx= (c-apple-boot-id out 5 raw 9) 0)
+                         (fx= (ffi-read-u8 out 0) 165)
+                         (fx= (c-apple-boot-id out 62 0 9) 0)
+                         (fx= (c-apple-boot-id out 62 raw 0) 0)
+                         (fx= (c-apple-boot-id out 62 raw 130) 0)
+                         (fx= (c-apple-boot-id out 62 raw 9) 1)
+                         (equal (tf/read-cstr out 6) "AB-12")
+                         (fx= (c-apple-boot-id out 62 raw 4) 1)
+                         (equal (tf/read-cstr out 5) "AB-1")))
+           (mem-ok (and (= (c-apple-memory-value 0) 18446744073709551615)
+                        (= (c-apple-memory-value 1024) 1024))))
+      (ffi-write-u8 raw 2 47)
+      (let* ((bad-boot-ok (and boot-ok
+                               (fx= (c-apple-boot-id out 62 raw 9) 0)
+                               (equal (tf/read-cstr out 5) "AB-1")))
+             (max-boot-ok (and (fx= (c-apple-boot-id out 129 raw129 129) 1)
+                               (fx= (ffi-read-u8 out 128) 0)
+                               (equal (tf/read-cstr out 129) boot128))))
+        (tf/xfree empty)
+        (tf/xfree raw)
+        (tf/xfree raw129)
+        (tf/xfree out)
+        (if (and path-ok plist-ok bad-boot-ok max-boot-ok mem-ok)
+          (progn
+            (tf/chk-inc st)
+            (print "[PASS] apple-hook-policy (61 plist bytes, null/empty paths, boot ID, jetsam sentinel)"))
+          (pq-fail st (cat "apple-hook-policy: path=" (str path-ok) " plist=" (str plist-ok)
+                           " boot=" (str (and bad-boot-ok max-boot-ok)) " memory=" (str mem-ok))))
+        0))))
+
 ;; C callback invoked by adm_bridge_emit_hint: records calls, store_id, query_tag, and gen into ctx [calls@0, gen@8, sid@16, qtag@144].
 (def capture-hint-cb ((ctx int) (sid int) (qtag int) (gen int)) -> i64 !ffi
   (tf/will-write ctx 288 8)
@@ -340,7 +407,7 @@
         0)
       (progn (pq-fail st "touch-bridge-db-smoke checks failed") 0))))
 
-;; Entrypoint: run all 6 platform qualification checks in optional argv[1] directory or fresh mkdtemp.
+;; Entrypoint: run the platform qualification checks in optional argv[1] directory or fresh mkdtemp.
 (def main () -> i64 (!io !fs-ro !ffi !try)
   (let* ((args (cdr (sys-argv)))
          (has-arg (and (not (null args)) (not (equal (car args) ""))))
@@ -354,6 +421,7 @@
         (check-dirflush st base-dir)
         (check-android-class-detect st base-dir)
         (check-apple-hooks st base-dir)
+        (check-apple-hook-policy st)
         (check-touch-bridge-smoke st)
         (if (and (not has-arg) (not (tf/rmdir-p base-dir)))
           (pq-fail st "cleanup rmdir base-dir failed")

@@ -374,7 +374,7 @@ had gives no event, so do not wait for one after every commit.
 
 Package root: [`ext/db_mobile/Package.swift`](../ext/db_mobile/Package.swift) (targets `iOS 17+`, zero dependency on `AlienTouchUIKit`, zero `unsafeFlags`, Swift 6 concurrency clean).
 
-Build the self-contained iOS device + iOS Simulator + macOS `ios/build/AlienDBMobileCore.xcframework` (combining the C11 POSIX core, Objective-C Apple hooks, and compiled `profile_*_native.o` engine) on macOS:
+Build the self-contained iOS device + iOS Simulator + macOS `ios/build/AlienDBMobileCore.xcframework` (combining the C11 POSIX core, Typed Alien-S Apple hook helpers, and compiled `profile_*_native.o` engine) on macOS:
 
 ```bash
 ./ext/db_mobile/ios/build_xcframework.aln --profile search
@@ -402,7 +402,7 @@ do {
 }
 ```
 
-Storage lives strictly inside the app's private container at `Library/Application Support/AlienDB-Mobile-v1/` with `NSURLIsExcludedFromBackupKey` applied via [`ext/db_mobile/core/adm_apple_hooks.m`](../ext/db_mobile/core/adm_apple_hooks.m).
+Storage lives strictly inside the app's private container at `Library/Application Support/AlienDB-Mobile-v1/` with backup exclusion applied through the Darwin extended attribute. [Typed Alien-S plist source](../ext/db_mobile/core/adm_apple_hooks_s.als)
 
 ### 3.3 Android (Kotlin + Strict C11 JNI)
 

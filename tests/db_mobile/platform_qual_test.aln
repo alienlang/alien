@@ -32,6 +32,7 @@
          (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
          (pleaf-obj (sh/path-join wd "adm_store_posix_leaf_s.o"))
          (cs-obj (sh/path-join wd "adm_core_s.o"))
+         (apple-obj (sh/path-join wd "adm_apple_hooks_s.o"))
          (pq-obj (sh/path-join wd "platform_qual_suite.o"))
          (state-obj (sh/path-join wd "adm_test_state.o"))
          (tgt (host-alien-target is-darwin))
@@ -50,7 +51,7 @@
                    lf-rc))
          (plf-rc (if (fx= (at slf-rc 0) 0)
                    (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2"
-                                      "--file" (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
+                                      "--emit-leaf-sigs" "--file" (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
                                       "--out-obj" pleaf-obj) "")
                    slf-rc))
          (cs-rc (if (fx= (at plf-rc 0) 0)
@@ -58,7 +59,15 @@
                                      "--file" (sh/path-join root "ext/db_mobile/core/adm_core_s.aln")
                                      "--out-obj" cs-obj) "")
                   plf-rc))
-         (st-rc (if (fx= (at cs-rc 0) 0) (sh/exec-cmd (objs/helper-argv root tgt "adm_test_state" state-obj) "") cs-rc))
+         (apple-rc (if (fx= (at cs-rc 0) 0)
+                     (sh/exec-cmd (list alien-bin "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                        "--allow-extern-leaf" "adm_sp_s_boot_take:4"
+                                        "--file" (sh/path-join root "ext/db_mobile/core/adm_apple_hooks_s.als")
+                                        "--out-obj" apple-obj) "")
+                     cs-rc))
+         (st-rc (if (fx= (at apple-rc 0) 0)
+                  (sh/exec-cmd (objs/helper-argv root tgt "adm_test_state" state-obj) "")
+                  apple-rc))
          (pq-rc (if (fx= (at st-rc 0) 0)
                   (sh/exec-cmd (list alien-bin "--target" tgt "--strict-types" "-O2"
                                      "--lib-dir" lib-dir
@@ -84,14 +93,12 @@
                        (t nil)))
              (exe (sh/path-join wd "platform_qual_checks"))
              (core-dir (sh/path-join root "ext/db_mobile/core"))
-             (base-srcs (list (sh/path-join core-dir "adm_store_posix.c")
+             (srcs (list (sh/path-join core-dir "adm_store_posix.c")
                               (sh/path-join core-dir "adm_core.c")
-                              state-obj pq-obj hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj))
-             (srcs (if is-darwin (append base-srcs (list (sh/path-join core-dir "adm_apple_hooks.m"))) base-srcs))
-             (darw-fl (if is-darwin (list "-fobjc-arc" "-framework" "Foundation") nil))
+                              state-obj pq-obj hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj apple-obj))
              (base-fl (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_NO_NATIVE_ENGINE" (cat "-I" core-dir)))
-             (cmd (append base-fl (append san-fl (append srcs (append darw-fl (list "-pthread" "-lm" "-ldl" "-o" exe))))))
+             (cmd (append base-fl (append san-fl (append srcs (list "-pthread" "-lm" "-ldl" "-o" exe)))))
              (rc (sh/exec-cmd cmd "")))
         (if (not (fx= (at rc 0) 0))
           (progn (print-err (cat "[FAIL] platform_qual_checks compile: " (at rc 2))) 1)

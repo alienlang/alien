@@ -139,9 +139,10 @@
                (list "aarch64-apple-ios" "aarch64-apple-ios-sim" "Info.plist"
                      "xcodebuild" "-create-xcframework" "[SKIP]" "adm_codec_s.als"
                      "adm_core_leaf_s.aln" "adm_store_leaf_s.aln" "adm_store_posix_leaf_s.aln" "\"adm_core_s.aln\""
-                     "(r2e (if (fx= r2d 0)" "(r3 (if (and (fx= r2e 0) with-seal)"
-                     "seal-obj)))\n               r2e)))\n    (if (not (fx= r3 0))")
-               (list "adm_crc32c_simd.c" "host_codec_native.aln" "r2d)))")))
+                     "adm_apple_hooks_s.als" "--emit-leaf-sigs" "--allow-extern-leaf"
+                     "(r2e (if (fx= r2d 0)" "(r2f (if (fx= r2e 0)" "(r3 (if (and (fx= r2f 0) with-seal)"
+                     "seal-obj)))\n               r2f)))\n    (if (not (fx= r3 0))")
+               (list "adm_crc32c_simd.c" "host_codec_native.aln" "r2d)))" "adm_apple_hooks.m" "-fobjc-arc")))
          (alien-run (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
          (xcf-aln (sh/path-join root "ext/db_mobile/ios/build_xcframework.aln"))
