@@ -35,12 +35,11 @@
 
   ;; A family-specific, masked network. The raw constructors stay private.
   (struct Cidr (addr IpAddr) (prefix PrefixLen))
-  ;; Bounded exact integer conversion. f64 is exact throughout the accepted u32 range.
+  ;; Every accepted unsigned word or prefix fits in a tagged fixnum.
   (def- (bounded a) ((x a) (max i64)) -> i64
-    (if (numberp x)
-      (let ((n (f64 x)))
-        (if (and (not (f64< n 0.0)) (f64< n (f64 (fx+ max 1)))) (f64->int n) -1))
-      -1))
+    (match x
+      ((: n i64) (if (and (fx>= n 0) (fx<= n max)) n -1))
+      (_ -1)))
 
   ;; Construct an IPv4 address without narrowing an oversized or non-integer argument.
   (def (ipv4 a) ((n a)) -> (res/Result IpAddr str)

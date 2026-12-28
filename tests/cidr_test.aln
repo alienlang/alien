@@ -94,6 +94,30 @@
       (check "supernet rejects negative BigInt" (cidr-err? (c/cidr-supernet b (- 0 huge))))
       (check "IPv6 split rejects excessive output" (cidr-err? (c/cidr-subnets (net "::/0") 17))))))
 
+;; Exercise the public numeric bounds independently of the text parsers.
+(def- constructor-boundary-tests ((f (list str))) -> (list str)
+  (let* ((max-word 4294967295) (overflow 4294967296)
+         (a4 (r/ok-val (c/ipv4 3221225985)))
+         (a6 (r/ok-val (c/ipv6 max-word max-word max-word max-word)))
+         (host4 (r/ok-val (c/cidr-make a4 32)))
+         (host6 (r/ok-val (c/cidr-make a6 128))))
+    (->> f
+      (check "IPv6 constructor preserves all four maximum words"
+        (and (fx= (c/ipaddr-w0 a6) max-word) (fx= (c/ipaddr-w1 a6) max-word)
+             (fx= (c/ipaddr-w2 a6) max-word) (fx= (c/ipaddr-w3 a6) max-word)))
+      (check "IPv6 constructor rejects overflow in word 0" (cidr-err? (c/ipv6 overflow 0 0 0)))
+      (check "IPv6 constructor rejects overflow in word 1" (cidr-err? (c/ipv6 0 overflow 0 0)))
+      (check "IPv6 constructor rejects overflow in word 2" (cidr-err? (c/ipv6 0 0 overflow 0)))
+      (check "IPv6 constructor rejects overflow in word 3" (cidr-err? (c/ipv6 0 0 0 overflow)))
+      (check "cidr-make rejects IPv4 /33" (equal (c/cidr-make a4 33) (r/Err "cidr: invalid prefix length")))
+      (check "cidr-make rejects IPv6 /129" (equal (c/cidr-make a6 129) (r/Err "cidr: invalid prefix length")))
+      (check "cidr-subnets rejects IPv4 /33"
+        (equal (c/cidr-subnets host4 33) (r/Err "cidr: invalid subnet prefix length")))
+      (check "cidr-subnets rejects IPv6 /129"
+        (equal (c/cidr-subnets host6 129) (r/Err "cidr: invalid subnet prefix length")))
+      (check "cidr-supernet at the original IPv4 prefix" (equal (c/cidr-supernet host4 32) (r/Ok host4)))
+      (check "cidr-supernet at the original IPv6 prefix" (equal (c/cidr-supernet host6 128) (r/Ok host6))))))
+
 ;; Pass an arbitrary value through the public input boundary and require its exact error.
 (def- (collapse-error? a) ((xs a)) -> bool
   (equal (c/cidr-collapse xs) (r/Err "cidr: expected a proper list of at most 262144 CIDRs")))
@@ -405,7 +429,8 @@
 
 ;; Return a unique success marker or all failing assertion labels to the runner.
 (def main () -> str
-  (let ((failures (->> nil (address-tests) (numeric-tests) (prefix-tests) (trie-tests) (policy-tests)
+  (let ((failures (->> nil (address-tests) (numeric-tests) (constructor-boundary-tests) (prefix-tests)
+                    (trie-tests) (policy-tests)
                     (t12-type-tests) (flat-lpm-tests) (wrap-and-wasm-stack-tests)
                     (reg-v6-and-highbit-lpm-tests))))
     (if (null failures) "ALL_TESTS_PASSED" (string-join (reverse failures) "\n"))))
