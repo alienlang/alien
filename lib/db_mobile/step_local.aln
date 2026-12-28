@@ -1086,6 +1086,19 @@
                                  (cons-local-tid-dedup tid tids) (cdr (cdr pr))
                                  (vv/vblkresult-vcache step) (vv/vblkresult-dirty step)))))))))))
 
+  ;; Give eng the cache that the verified read vr recorded, reusing eng when it already holds that cache.
+  (def- (engine-at-cache a) ((eng en/Engine) (vr (vv/VblkResult a))) -> en/Engine
+    (let ((vc (vv/vblkresult-vcache vr))) (if (eq (en/engine-vcache eng) vc) eng (en/eng-with-vcache eng vc))))
+
+  ;; Record a staged write on st, which already holds the cache of every verified read that led to sr.
+  (def- record-local-stage ((st LocalState) (sr en/StageResult) (tids (list i64)) (ops (list cd/WriteOp))
+                             (drops (list (pair i64 i64)))) -> LocalState
+    (let ((lsn (en/stageresult-lsn sr)))
+      (ss/core-state-with-ready-step st (en/stageresult-engine sr) (ss/corestate-live st) 0 0 0
+                                     (ss/corestate-pending-flush-lsn st)
+                                     (put (ss/corestate-staged-tids st) lsn
+                                          (ss/make-stagedwriteinfo tids ops drops 0 0 nil 0)) lsn nil nil)))
+
   ;; Local OP-WRITE handler (zero sync overhead; threads exact VerifiedCache and latches only on non-nil corrupt-id).
   (def- handle-local-write ((st LocalState) (body pr/Mv)) -> LocalStepOut
     (let ((eng (ss/corestate-eng st)))
@@ -1108,49 +1121,47 @@
                         (st-d (ss/core-commit-vr st dr)))
                    (with-status dpr st-d (vv/vblkresult-val dr)
                      (let* ((wops (car (car dpr))) (tids (cdr (car dpr))) (pidxs (cdr dpr))
-                            (eng-d (en/eng-with-vcache eng (vv/vblkresult-vcache dr)))
+                            (eng-d (engine-at-cache eng dr))
                             (svr (en/eng-stage-write-drops-vcache eng-d wops free-b pidxs))
                             (st-s (ss/core-commit-vr st-d svr)))
                        (with-engine sr st-s (vv/vblkresult-val svr)
-                         (let* ((eng1 (en/stageresult-engine sr))
-                                (lsn (en/stageresult-lsn sr))
+                         (let* ((lsn (en/stageresult-lsn sr))
                                 (drops (en/stageresult-dropped-pks sr))
-                                (swi (ss/make-stagedwriteinfo tids wops drops 0 0 nil 0))
-                                (st0 (ss/core-state-with-r2 st-s (ss/r2-with-vcache (ss/corestate-r2 st-s)
-                                                                                    (en/engine-vcache eng1))))
-                                (st1 (ss/core-state-with-ready-step st0 eng1 (ss/corestate-live st0) 0 0 0
-                                                                    (ss/corestate-pending-flush-lsn st0)
-                                                                    (put (ss/corestate-staged-tids st0) lsn swi)
-                                                                    lsn nil nil))
+                                (st1 (record-local-stage st-s sr tids wops drops))
                                 (resp (sc/encode-write-ok-resp lsn (en/stageresult-frame-bytes sr)
                                                                (en/stageresult-flush-before-publish sr) tids)))
                            (ss/make-stepout st1 resp nil))))))))))))))
 
-  ;; Drain published local staged metadata up to pub-lsn.
-  (def- drain-local-staged ((stm (map i64 (ss/StagedWriteInfo i64))) (ks (list i64)) (pub i64)
+  ;; Collect the staged metadata up to pub-lsn from the ascending keys ks, and delete its keys from left.
+  (def- drain-local-staged ((stm (map i64 (ss/StagedWriteInfo i64))) (left (map i64 (ss/StagedWriteInfo i64)))
+                             (ks (list i64)) (pub i64)
                              (tids (list i64)) (ops (list cd/WriteOp)) (drops (list (pair i64 i64))))
       -> (pair (map i64 (ss/StagedWriteInfo i64))
                (pair (list i64) (pair (list cd/WriteOp) (list (pair i64 i64)))))
-    (if (null ks)
-      (cons stm (cons (reverse tids) (cons (reverse ops) (reverse drops))))
-      (let ((k (car ks)))
-        (if (fx<= k pub)
-          (let ((swi (get stm k)))
-            (drain-local-staged (del stm k) (cdr ks) pub (ds/dbm-rev-append (ss/stagedwriteinfo-tids swi) tids)
-                                (ds/dbm-rev-append (ss/stagedwriteinfo-ops swi) ops)
-                                (ds/dbm-rev-append (ss/stagedwriteinfo-drop-pks swi) drops)))
-          (drain-local-staged stm (cdr ks) pub tids ops drops)))))
+    (if (or (null ks) (fx> (car ks) pub))
+      (cons left (cons (reverse tids) (cons (reverse ops) (reverse drops))))
+      (let* ((k (car ks)) (swi (get stm k)))
+        (drain-local-staged stm (del left k) (cdr ks) pub (ds/dbm-rev-append (ss/stagedwriteinfo-tids swi) tids)
+                            (ds/dbm-rev-append (ss/stagedwriteinfo-ops swi) ops)
+                            (ds/dbm-rev-append (ss/stagedwriteinfo-drop-pks swi) drops)))))
 
   ;; Complete local OP-PERSISTED or OP-FLUSHED publication.
   (def- finish-local-publish ((st LocalState) (eng1 en/Engine) (pend-fl i64)) -> LocalStepOut
     (let* ((pub (en/engine-published-lsn eng1))
            (stm (ss/corestate-staged-tids st))
-           (dr (drain-local-staged stm (map-keys stm) pub nil nil nil))
+           (ks (map-keys stm))
+           ;; Share the lists of an only entry, so publishing one write costs the same whatever its size.
+           (dr (if (and (not (null ks)) (null (cdr ks)) (fx<= (car ks) pub))
+                 (let ((swi (get stm (car ks))))
+                   (cons (map) (cons (ss/stagedwriteinfo-tids swi)
+                                     (cons (ss/stagedwriteinfo-ops swi) (ss/stagedwriteinfo-drop-pks swi)))))
+                 ;; Without a staged frame every entry is published, so none has to be deleted one by one.
+                 (drain-local-staged stm (if (null (en/engine-staged eng1)) (map) stm) ks pub nil nil nil)))
            (stm1 (car dr))
            (tids (car (cdr dr)))
            (ops (car (cdr (cdr dr))))
            (drops (cdr (cdr (cdr dr))))
-           (reg1 (if (null tids) (ss/corestate-live st) (lv/live-invalidate-tables (ss/corestate-live st) pub tids)))
+           (reg1 (lv/live-invalidate-tables (ss/corestate-live st) pub tids))
            (st1 (ss/core-state-with-ready-step st eng1 reg1 0 0 0 pend-fl stm1 0 ops drops)))
       (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt pub) (pr/MvInt (en/engine-durable-frontier eng1))
                                           (sc/i64-list-to-mv (lv/live-dirty-ids reg1)))))))
@@ -1334,32 +1345,25 @@
          (ss/core-fail-code (ss/core-state-clear-step-meta st0) (sc/STATUS-CORRUPT)))
         (t
          (let ((vc0 (ss/r2extstate-verified-blocks (ss/corestate-r2 st0))))
-           (bind (wops tids drops free-b _pt fst vr1) (sc/fast-decode-write-req-vcache eng raw budget vc0)
-             (let ((vc1 (vv/vblkresult-vcache vr1)) (d1 (vv/vblkresult-dirty vr1)) (cid (vv/vblkresult-corrupt-id vr1)))
+           (bind (wops tids drops free-b _pt fst vr1)
+             (sc/fast-decode-write-req-vcache eng raw budget vc0)
              (cond
                ((fx< fst 0) nil)
                ((fx> fst 0)
-                (let ((st1 (ss/core-state-commit-vcache (ss/core-state-clear-step-meta st0) vc1 d1 cid)))
-                  (ss/core-fail-code st1 fst)))
+                (ss/core-fail-code (ss/core-state-clear-step-meta (ss/core-commit-vr st0 vr1)) fst))
                (t
-                (let* ((st (ss/core-state-commit-vcache (ss/core-state-clear-step-meta st0) vc1 d1 nil))
-                       (eng-vc (en/eng-with-vcache eng vc1))
+                (let* ((st (ss/core-commit-vr st0 vr1))
+                       (eng-vc (engine-at-cache eng vr1))
                        (svr (en/eng-stage-write-nofb-vcache eng-vc wops free-b))
                        (st-s (ss/core-commit-vr st svr)))
-                  (with-engine pr st-s (vv/vblkresult-val svr)
+                  ;; Recording the write replaces the metadata of the last step, so only a failure has to clear it.
+                  (with-engine pr (ss/core-state-clear-step-meta st-s) (vv/vblkresult-val svr)
                     (let* ((sr (car pr)) (plen (cdr pr))
-                           (eng1 (en/stageresult-engine sr))
                            (lsn (en/stageresult-lsn sr))
-                           (swi (ss/make-stagedwriteinfo tids nil drops 0 0 nil 0))
-                           (st-vc (ss/core-state-with-r2 st-s (ss/r2-with-vcache (ss/corestate-r2 st-s)
-                                                                                 (en/engine-vcache eng1))))
-                           (st1 (ss/core-state-with-ready-step st-vc eng1 (ss/corestate-live st-vc) 0 0 0
-                                                               (ss/corestate-pending-flush-lsn st-vc)
-                                                               (put (ss/corestate-staged-tids st-vc) lsn swi)
-                                                               lsn nil nil))
+                           (st1 (record-local-stage st-s sr tids nil drops))
                            (resp (sc/encode-write-ok-resp-direct (en/engine-active-log-salt eng-vc) lsn wops plen
                                                                  (en/stageresult-flush-before-publish sr) tids)))
-                      (ss/make-stepout st1 resp nil)))))))))))))
+                      (ss/make-stepout st1 resp nil))))))))))))
 
   ;; Zero-GC-response OP-WRITE staging fast path for native R1 LocalState: encodes ADML+ADMR inside with-arena.
   (def local-fast-stage-write ((st0 LocalState) (raw str)) -> (values (? LocalState) i64 i64 (? sc/WriteEmitSpec))
@@ -1376,9 +1380,8 @@
                  (sc/fast-decode-write-req-vcache eng raw (ss/corestate-decode-budget st0) vc0)
              (if (not (fx= fst 0))
                (values nil -1 0 nil)
-               (let* ((vc1 (vv/vblkresult-vcache vr1)) (d1 (vv/vblkresult-dirty vr1))
-                      (st (ss/core-state-commit-vcache (ss/core-state-clear-step-meta st0) vc1 d1 nil))
-                      (eng-vc (en/eng-with-vcache eng vc1))
+               (let* ((st (ss/core-commit-vr st0 vr1))
+                      (eng-vc (engine-at-cache eng vr1))
                       (svr (en/eng-stage-write-nofb-vcache eng-vc wops free-b)))
                  (match (vv/vblkresult-val svr)
                    ((res/Err _) (values nil -1 0 nil))
@@ -1388,15 +1391,8 @@
                       (if (fx< tot 0)
                         (values nil -1 0 nil)
                         (let* ((st-s (ss/core-commit-vr st svr))
-                               (eng1 (en/stageresult-engine sr))
                                (lsn (en/stageresult-lsn sr))
-                               (swi (ss/make-stagedwriteinfo tids nil drops 0 0 nil 0))
-                               (st-vc (ss/core-state-with-r2 st-s (ss/r2-with-vcache (ss/corestate-r2 st-s)
-                                                                                     (en/engine-vcache eng1))))
-                               (st1 (ss/core-state-with-ready-step st-vc eng1 (ss/corestate-live st-vc) 0 0 0
-                                                                   (ss/corestate-pending-flush-lsn st-vc)
-                                                                   (put (ss/corestate-staged-tids st-vc) lsn swi)
-                                                                   lsn nil nil))
+                               (st1 (record-local-stage st-s sr tids nil drops))
                                (spec (sc/make-writeemitspec (en/engine-active-log-salt eng-vc) lsn wops plen
                                                             (en/stageresult-flush-before-publish sr) tids)))
                           (values st1 0 tot spec))))))))))))))
