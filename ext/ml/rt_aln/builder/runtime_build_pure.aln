@@ -3,16 +3,16 @@
 ;;; The repository, its stdlib, and the installed native link tools are trusted.
 
 (module builder.runtime_build_pure
-  (import binfmt_wire :as w)
+  (import builder.runtime_build_elf :as audit)
   (import elf :as elf)
   (import result :as r)
   (import sh :as sh)
   (import str :as s)
-  (export build-daemon build-shared build-fingerprint)
+  (export build-daemon build-shared build-fingerprint build-pair verify-daemon verify-shared verify-pair run-cli)
 
   (type BuildResult (pair sym str))
   (type Toolchain (tuple str str))
-  (type NativeTools (tuple str str str str))
+  (type NativeTools (tuple str str str))
 
   ;; Both native and Typed Alien-S modules can affect a build.
   (def- alien-source-p ((name str)) -> bool
@@ -114,25 +114,27 @@
 
   ;; Version the recipe and stamp the compiler inputs shared by the public and on-disk keys.
   (def- compiler-stamp ((tools Toolchain) (backend str) (env (map str str))) -> str !fs-ro
-    (cat "runtime-build-v3\n" (digest (at tools 0)) "\n" (s/bytes-to-hex backend) "\n"
+    (cat "runtime-build-v4\n" (digest (at tools 0)) "\n" (s/bytes-to-hex backend) "\n"
          (string-join (env-records (build-env-names) env nil) "")))
 
   ;; Include the selected native tools, artifact kind and target in the publication key.
   (def- build-stamp ((tools Toolchain) (backend str) (env (map str str)) (native NativeTools) (shared bool)) -> str !fs-ro
-    (let ((objcopy (at native 3)))
-      (cat (compiler-stamp tools backend env) (if shared "shared\n" "daemon\n") (at native 2) "\n"
-           (digest (at native 0)) "\n" (digest (at native 1)) "\n"
-           (if shared (cat (digest objcopy) "\n") ""))))
+    (cat (compiler-stamp tools backend env) (if shared "shared\n" "daemon\n") (at native 2) "\n"
+         (digest (at native 0)) "\n" (digest (at native 1)) "\n"))
 
   ;; Combine the compiler stamp with a canonical source manifest.
   (def- fingerprint ((stamp str) (entries (list str))) -> str
     (s/bytes-to-hex (sha256 (cat stamp (string-join entries "")))))
 
+  ;; Collect the source-only records without staging; pair builds use them as one common baseline.
+  (def- source-manifest ((root str) (files (list str))) -> (list str) !fs-ro
+    (manifest root files (lambda (_rel _bytes) t) nil))
+
   ;; Hash eligible runtime and library sources, kernel emitters, and the supplied Alien tools plus build settings.
   (def build-fingerprint ((root str) (alien str) (compiler str)) -> str (!fs-ro !exec)
     (let* ((backend (start-compiler-digest compiler))
            (env (sh/getenv-many (build-env-names)))
-           (entries (manifest root (inputs root) (lambda (_rel _bytes) t) nil)))
+           (entries (source-manifest root (inputs root))))
       (fingerprint (compiler-stamp (vec alien compiler) (force backend) env) entries)))
 
   ;; Resolve the selected executable once so the invocation and stamp use the same file.
@@ -168,6 +170,9 @@
         ("Linux aarch64" "aarch64-linux")
         (_ (error "runtime build: requires x86-64 or AArch64 Linux")))))
 
+  ;; Both artifacts must agree with this one host check, so a pair of matching foreign binaries still fails.
+  (def- target-machine ((target str)) -> i64 (if (equal target "x86-64-linux") 62 183))
+
   ;; For fixed tool basenames, probe the same system directories as sh/which without spawning a shell.
   (def- system-tool ((name str) (dirs (list str))) -> (? str) !fs-ro
     (if (null dirs) nil
@@ -180,12 +185,12 @@
       (if (stringp tool) tool (error (cat "runtime build: " name " not found")))))
 
   ;; Select a native driver by name or path, with an empty override treated like no override.
-  (def- native-tools ((override str) (shared bool)) -> NativeTools (!fs-ro !exec)
+  (def- native-tools ((override str)) -> NativeTools (!fs-ro !exec)
     (let ((driver (cond ((equal override "") (require-tool "cc"))
                         ((s/contains override "/") (absolute-path override))
                         (t (sh/which override)))))
       (if (and (stringp driver) (sh/file-p driver) (sys-eaccess-x driver))
-        (vec driver (require-tool "strip") (host-target) (if shared (require-tool "objcopy") ""))
+        (vec driver (require-tool "strip") (host-target))
         (error (cat "runtime build: not an executable C driver: " override)))))
 
   ;; These public artifact names are independent of staging paths and never reuse legacy sidecars.
@@ -222,7 +227,7 @@
                            "--file" (sh/path-join stage (entry-file shared))) (import-flags stage dirs nil)))
            (obj (sh/path-join stage "runtime.o")))
       (run! "compile" (append base (if shared (list "--lib" "--strict-c-abi") nil) (list "--out-obj" obj)))
-      (if shared (progn (rename-dw-exports! (at native 3) stage obj) (link-shared! cc common stage obj tmp))
+      (if shared (link-shared! cc common stage obj tmp)
         (run! "link daemon" (list cc obj "-o" tmp "-pthread" "-ldl" "-lm")))
       (run! "strip" (list (at native 1) "--strip-unneeded" "--" tmp))))
 
@@ -231,17 +236,20 @@
     '("dense_ref" "hash_ref" "source_fd_open" "source_file_open" "source_mem_open" "stream_acquire_gpu_batch"
       "stream_create" "stream_destroy" "stream_release_gpu_batch" "stream_start" "uhm_ref"))
 
-  ;; Derive the ELF allowlist and objcopy map from the same DW names.
-  (def- dw-export-rows ((xs (list str)) (mapping bool) (acc (list str))) -> (list str)
+  ;; Keep one alias manifest for linker definitions, the export allowlist and address verification.
+  (def- dw-aliases ((xs (list str)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null xs) (reverse acc)
-      (let* ((x (car xs)) (name (cat "rt_dw_" x)))
-        (dw-export-rows (cdr xs) mapping (cons (if mapping (cat "alien_ml_dw_" x " " name "\n") name) acc)))))
+      (let ((x (car xs))) (dw-aliases (cdr xs) (cons (cons (cat "rt_dw_" x) (cat "alien_ml_dw_" x)) acc)))))
 
-  ;; Rename the object symbols before linking, so both definitions and relocations keep the same target.
-  (def- rename-dw-exports! ((objcopy str) (stage str) (obj str)) -> str (!fs !exec)
-    (let ((renames (sh/path-join stage "dw-exports.map")))
-      (write-file renames (string-join (dw-export-rows (dw-export-suffixes) t nil) ""))
-      (run! "rename DW ABI exports" (list objcopy "--redefine-syms" renames obj))))
+  ;; Export both spellings while keeping a single underlying function body.
+  (def- alias-names ((pairs (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null pairs) (reverse acc)
+      (alias-names (cdr pairs) (cons (cdar pairs) (cons (caar pairs) acc)))))
+
+  ;; GNU ld's symbol assignment preserves the referenced function type and value.
+  (def- alias-flags ((pairs (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null pairs) (reverse acc)
+      (alias-flags (cdr pairs) (cons (cat "-Wl,--defsym=" (caar pairs) "=" (cdar pairs)) acc))))
 
   ;; The shared artifact must provide the full runtime C ABI and the Pure Alien disposal entry point.
   (def- shared-exports () -> (list str)
@@ -271,7 +279,7 @@
       "alien_ml_ffi_upload_f32" "alien_ml_ffi_upload_f32_from_f64" "alien_ml_ffi_upload_multi"
       "alien_ml_ffi_upload_multi_into" "alien_ml_ffi_wgmma_grouped_gemm" "alien_ml_ffi_wgmma_jagged_attn_fwd"
       "alien_ml_ffi_wgmma_prepare" "alien_ml_ffi_write" "alien_ml_test_shampoo_reg_stats")
-      (dw-export-rows (dw-export-suffixes) nil nil)))
+      (alias-names (dw-aliases (dw-export-suffixes) nil) nil)))
 
   ;; Link the optional Phase 1 Typed Alien-S bridge storage into the DSO with a closed export surface.
   (def- link-shared! ((cc str) (common (list str)) (stage str) (obj str) (tmp str)) -> str (!fs !fs-ro !exec)
@@ -285,92 +293,58 @@
       (run! "link shared library"
         (append (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" "-Wl,-soname,libalien_ml_rt.so"
                       "-Wl,--undefined-version" "-Xlinker" "--version-script" "-Xlinker" exports obj)
+                (alias-flags (dw-aliases (dw-export-suffixes) nil) nil)
                 extra (list "-o" tmp "-pthread" "-ldl" "-lm")))))
 
-  ;; Find the one PT_DYNAMIC segment; no segment or ambiguous segments cannot prove pinning.
-  (def- dynamic-segment ((ps (vec elf/ElfPhdr)) (i i64) (found (? elf/ElfPhdr))) -> (? elf/ElfPhdr)
-    (cond
-      ((fx>= i (len ps)) found)
-      ((not (fx= (elf/elfphdr-type (at ps i)) 2)) (dynamic-segment ps (fx+ i 1) found))
-      ((null found) (dynamic-segment ps (fx+ i 1) (at ps i)))
-      (t nil)))
-
-  ;; Require a terminated dynamic table with one DT_FLAGS_1 entry carrying DF_1_NODELETE (0x8).
-  (def- nodelete-p ((bytes str) (off i64) (end i64) (seen bool)) -> bool
-    (and (w/fits? off 16 end)
-         (let ((tag (w/u64-at bytes off nil)))
-           (cond
-             ((= tag 0) seen)
-             ((= tag 1879048187)
-              (and (not seen) (fx= (fxand (w/u32-at bytes (fx+ off 8) nil) 8) 8)
-                   (nodelete-p bytes (fx+ off 16) end t)))
-             (t (nodelete-p bytes (fx+ off 16) end seen))))))
-
-  ;; Use the loadable bytes, not an ELF section header that the dynamic loader ignores.
-  (def- pinned-p ((bytes str) (ps (vec elf/ElfPhdr))) -> bool
-    (let ((p (dynamic-segment ps 0 nil)))
-      (and (not (null p))
-           (let* ((va (elf/elfphdr-vaddr p)) (off (elf/elfphdr-offset p)) (n (elf/elfphdr-filesz p)))
-             (and (fx>= n 16) (w/fits? off n (len bytes))
-                  (fx= off (elf/elf-vaddr-to-offset ps va))
-                  (fx= (fx- (fx+ off n) 1) (elf/elf-vaddr-to-offset ps (+ va (fx- n 1))))
-                  (nodelete-p bytes off (fx+ off n) nil))))))
-
-  ;; Index the small ABI manifest once before walking the dynamic symbol tables.
-  (def- export-map ((names (list str)) (allowed (map str bool))) -> (map str bool)
-    (if (null names) allowed (export-map (cdr names) (put allowed (car names) t))))
-
-  ;; List all missing names in ABI order; a hidden, local or undefined symbol does not satisfy the ABI.
-  (def- missing-exports ((required (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
-    (if (null required) (reverse acc)
-      (missing-exports (cdr required) seen (if (has seen (car required)) acc (cons (car required) acc)))))
-
-  ;; Reject extras, and check completeness when walking the table used by the loader.
-  (def- export-error ((syms (vec elf/ElfSym)) (allowed (map str bool)) (required (list str))
-                     (i i64) (seen (map str bool))) -> (? str)
-    (if (fx>= i (len syms))
-      (let ((missing (missing-exports required seen nil)))
-        (if (null missing) nil (cat "missing required exports: " (string-join missing ", "))))
-      (let* ((sym (at syms i)) (name (elf/elfsym-name sym))
-             (vis (fxand (elf/elfsym-other sym) 3)))
-        (cond
-          ((fx= (elf/elfsym-shndx sym) 0) (export-error syms allowed required (fx+ i 1) seen))
-          ((not (has allowed name)) (cat "unexpected defined dynamic symbol: " name))
-          (t (export-error syms allowed required (fx+ i 1)
-               (if (and required (not (fx= (elf/elfsym-bind sym) 0)) (or (fx= vis 0) (fx= vis 3)))
-                 (put seen name t) seen)))))))
-
-  ;; Audit the final stripped DSO bytes, including the symbol table the loader will actually use.
-  (def- shared-elf-error ((bytes str)) -> (? str)
-    (match (elf/elf-parse bytes)
+  ;; Reject the wrong image class before asking the general ELF reader to walk the tables.
+  (def- elf-error ((bytes str) (machine i64) (shared bool)) -> (? str) !fs-ro
+    (match (elf/elf-parse-ehdr bytes)
       ((r/Err e) e)
-      ((r/Ok f)
-       (let ((h (elf/elffile-ehdr f)))
-         (cond
-           ((not (and (fx= (elf/elfehdr-class h) 2) (fx= (elf/elfehdr-data h) 1) (fx= (elf/elfehdr-type h) 3)))
-            "expected a little-endian ELF64 shared library")
-           ((not (pinned-p bytes (elf/elffile-phdrs f))) "missing NODELETE in FLAGS_1")
-           (t (match (elf/elf-loader-dynsym bytes f)
-                ((r/Err e) e)
-                ((r/Ok syms)
-                 (let* ((required (shared-exports)) (allowed (export-map required (map))))
-                   (or (export-error syms allowed required 0 (map))
-                       (export-error (elf/elffile-dynsym f) allowed nil 0 (map))))))))))))
+      ((r/Ok h)
+       (or (audit/image-error h machine shared)
+           (match (elf/elf-parse bytes)
+             ((r/Err e) e)
+             ((r/Ok f) (if shared (audit/shared-error bytes f machine (shared-exports) (dw-aliases (dw-export-suffixes) nil))
+                         (audit/daemon-error bytes f machine))))))))
 
-  ;; Reject and unlink a bad staged artifact before any write to the published artifact or its stamp.
-  (def- verify-shared! ((path str)) -> nil (!fs !fs-ro)
-    (let ((why (if (fx= (mode-kind path) 32768) (shared-elf-error (read-file path)) "not a regular file")))
-      (if (null why) nil
-        (progn (sys-unlink path) (error (cat "runtime build: shared ELF audit: " why))))))
+  ;; The same audit guards every final or cached artifact and the read-only public verifier.
+  (def- audit-path ((path str) (machine i64) (shared bool)) -> BuildResult !fs-ro
+    (let ((why (cond ((not (fx= (mode-kind path) 32768)) "not a regular file")
+                     ((and (not shared) (not (sh/exec-p path))) "not executable")
+                     (t (elf-error (read-file path) machine shared)))))
+      (if why (cons 'err (cat "runtime build: " (if shared "shared" "daemon") " ELF audit: " why)) (cons 'ok path))))
+
+  ;; For a pair, use one host machine value and check both images before returning success.
+  (def- audit-pair ((daemon str) (shared str) (machine i64)) -> BuildResult !fs-ro
+    (let ((first (audit-path daemon machine nil)))
+      (if (eq (car first) 'err) first (audit-path shared machine t))))
+
+  ;; Convert filesystem and host errors at the public boundary to the builder's result format.
+  (def- (attempt !e) ((f (fn () BuildResult !e))) -> BuildResult (!try !e)
+    (let ((answer (xa-try (lambda () (funcall f)))))
+      (if (eq (at answer 0) 'ok) (at answer 1) (cons 'err (str (at answer 1))))))
+
+  ;; Audit a native executable without running it or touching its cache.
+  (def verify-daemon ((path str)) -> BuildResult (!fs-ro !exec !try)
+    (attempt (lambda () (audit-path path (target-machine (host-target)) nil))))
+
+  ;; Audit a native DSO without loading it or its dependencies.
+  (def verify-shared ((path str)) -> BuildResult (!fs-ro !exec !try)
+    (attempt (lambda () (audit-path path (target-machine (host-target)) t))))
+
+  ;; Verify both artifacts against the same native machine; success carries the shared path.
+  (def verify-pair ((daemon str) (shared str)) -> BuildResult (!fs-ro !exec !try)
+    (attempt (lambda () (audit-pair daemon shared (target-machine (host-target))))))
 
   ;; On a hit, verify the output bytes as well as the source stamp; legacy or tampered outputs are misses.
   (def- stamp-text ((key str) (path str)) -> str !fs-ro (cat key ":" (digest path) "\n"))
 
   ;; Incomplete pairs left by an interrupted publication never count as cache hits.
-  (def- cached-p ((out str) (stamp str) (key str) (shared bool)) -> bool !fs-ro
-    (and (fx= (mode-kind out) 32768) (or shared (sh/exec-p out)) (fx= (mode-kind stamp) 32768)
-         (let ((saved (read-file stamp)))
-           (and (s/starts-with saved (cat key ":")) (equal saved (stamp-text key out))))))
+  (def- cached-p ((out str) (stamp str) (key str) (machine i64) (shared bool)) -> bool !fs-ro
+    (and (fx= (mode-kind out) 32768) (fx= (mode-kind stamp) 32768)
+         (let ((saved (read-file stamp)) (bytes (read-file out)))
+           (and (equal saved (cat key ":" (s/bytes-to-hex (sha256 bytes)) "\n"))
+                (or shared (sh/exec-p out)) (null (elf-error bytes machine shared))))))
 
   ;; Refuse nonregular destinations before replacing either half of an artifact/stamp pair.
   (def- publishable-p ((path str)) -> bool !fs-ro
@@ -381,11 +355,12 @@
                  (tool-stamp str) (key str) (out str) (stamp str) (shared bool)) -> BuildResult (!fs !fs-ro !exec)
     (let* ((staged-key (fingerprint tool-stamp (manifest root files (lambda (rel bytes) (stage-file stage rel bytes)) nil)))
            (tmp (sh/path-join stage (artifact-name shared))) (tmp-stamp (sh/path-join stage "stamp")))
-      (if (not (equal key staged-key)) (error "runtime build: sources changed while staging; retry") nil)
+      (if (not (equal key staged-key)) (error "runtime build: sources changed during build; retry") nil)
       (if (not (and (sh/mkdir-p (sh/path-join stage "lib")) (sh/mkdir-p (sh/path-join stage "ext/ml/kernels"))))
         (error "runtime build: cannot stage import directories") nil)
       (compile! stage files tools native shared tmp)
-      (if shared (verify-shared! tmp) nil)
+      (let ((checked (audit-path tmp (target-machine (at native 2)) shared)))
+        (if (eq (car checked) 'err) (error (cdr checked)) nil))
       (if (not (equal tool-stamp (build-stamp tools (sha256 (read-file (at tools 1))) env native shared)))
         (error "runtime build: toolchain changed during build; retry") nil)
       (write-file tmp-stamp (stamp-text key tmp))
@@ -393,16 +368,16 @@
         (error (cat "runtime build: cannot publish " out)))))
 
   ;; Recheck only after taking the lock so waiters reuse the winner's output instead of rebuilding.
-  (def- build-locked ((root str) (out str) (shared bool)) -> BuildResult (!fs !fs-ro !exec !try)
+  (def- build-locked ((root str) (out str) (shared bool) (expected (list str))) -> BuildResult (!fs !fs-ro !exec !try)
     (let* ((env (sh/getenv-many (append '("ALIEN_BIN" "ALIEN_COMPILER" "ALIEN_CC") (build-env-names))))
            (tools (toolchain root env)) (backend (start-compiler-digest (at tools 1)))
-           (native (native-tools (get-or env "ALIEN_CC" "") shared)) (files (inputs root)) (stamp (cat out ".pure.sha256"))
-           (entries (manifest root files (lambda (_rel _bytes) t) nil))
+           (native (native-tools (get-or env "ALIEN_CC" ""))) (files (inputs root)) (stamp (cat out ".pure.sha256"))
+           (entries (or expected (source-manifest root files)))
            (tool-stamp (build-stamp tools (force backend) env native shared)) (key (fingerprint tool-stamp entries)))
       (cond
         ((not (and (publishable-p out) (publishable-p stamp)))
          (cons 'err (cat "runtime build: nonregular output or stamp for " out)))
-        ((cached-p out stamp key shared) (cons 'ok out))
+        ((cached-p out stamp key (target-machine (at native 2)) shared) (cons 'ok out))
         (t (sh/with-temp-dir-in (sh/dirname out) ".ml-rt-pure"
              (lambda ((stage str)) (rebuild root stage files tools env native tool-stamp key out stamp shared)))))))
 
@@ -419,23 +394,26 @@
         (if (equal parent dir) nil (check-output-dir! parent)))))
 
   ;; Keep a persistent lock inode; closing the CLOEXEC descriptor also releases the lock on crashes.
-  (def- build-absolute ((root str) (out str) (shared bool)) -> BuildResult (!fs !fs-ro !exec !try)
+  (def- (with-build-lock !e) ((path str) (f (fn () BuildResult !e))) -> BuildResult (!fs !e)
+    ;; RDWR | CREAT | NOFOLLOW | NONBLOCK | REGONLY, with implicit CLOEXEC.
+    (let ((fd (fd-open path 454 384)))
+      (if (fx< fd 0) (error (cat "runtime build: cannot open lock " path))
+        (unwind-protect
+          (if (fx= (fd-flock fd 2) 0) (funcall f) (error (cat "runtime build: cannot lock " path)))
+          (fd-close fd)))))
+
+  ;; Prepare the output directory and hold its artifact lock through verification and rename.
+  (def- build-absolute ((root str) (out str) (shared bool) (expected (list str))) -> BuildResult (!fs !fs-ro !exec !try)
     (let ((dir (sh/dirname out)))
       (check-output-dir! dir)
       (if (not (fx= (mode-kind (sh/path-join root (entry-file shared))) 32768))
         (error (cat "runtime build: missing Pure Alien entry point: " (entry-file shared))) nil)
       (if (not (sh/mkdir-p dir)) (error (cat "runtime build: cannot create output directory for " out)) nil)
-      ;; RDWR | CREAT | NOFOLLOW | NONBLOCK | REGONLY, with implicit CLOEXEC.
-      (let ((fd (fd-open (cat out ".pure.lock") 454 384)))
-        (if (fx< fd 0) (error (cat "runtime build: cannot open lock for " out))
-          (unwind-protect
-            (if (fx= (fd-flock fd 2) 0) (build-locked root out shared)
-              (error (cat "runtime build: cannot lock " out)))
-            (fd-close fd))))))
+      (with-build-lock (cat out ".pure.lock") (lambda () (build-locked root out shared expected)))))
 
   ;; Keep the caller's path spelling in successful results while tools receive absolute argv paths.
   (def- build ((root str) (out str) (shared bool)) -> BuildResult (!fs !fs-ro !exec !try)
-    (let ((r (xa-try (lambda () (build-absolute (absolute-path root) (absolute-path out) shared)))))
+    (let ((r (xa-try (lambda () (build-absolute (absolute-path root) (absolute-path out) shared nil)))))
       (if (eq (at r 0) 'ok)
         (let ((result (at r 1))) (if (eq (car result) 'ok) (cons 'ok out) result))
         (cons 'err (str (at r 1))))))
@@ -449,4 +427,73 @@
 
   ;; Build or reuse the shared ABI bridge at its canonical legacy-compatible output path.
   (def build-shared ((repo-root str)) -> BuildResult (!fs !fs-ro !exec !try)
-    (build repo-root (sh/path-join repo-root "ext/ml/build/libalien_ml_rt.so") t)))
+    (build repo-root (sh/path-join repo-root "ext/ml/build/libalien_ml_rt.so") t))
+
+  ;; Recognize only this builder's generation with the exact expected regular files; never adopt a user directory.
+  (def- owned-pair? ((dir str)) -> bool !fs-ro
+    (let* ((mark (sh/path-join dir ".pure-pair")) (a (artifact-name nil)) (b (artifact-name t)))
+      (and (fx= (mode-kind dir) 16384) (fx= (mode-kind mark) 32768)
+           (equal (s/sort-strings (sys-readdir dir)) (list ".pure-pair" a b))
+           (fx= (mode-kind (sh/path-join dir a)) 32768) (fx= (mode-kind (sh/path-join dir b)) 32768)
+           (equal (read-file mark) "runtime-build-pair-v1\n"))))
+
+  ;; Move both files with one directory rename; an exchanged generation is now inside our private stage.
+  (def- install-pair ((next str) (out str)) -> BuildResult (!fs !fs-ro)
+    (let* ((replace (owned-pair? out))
+           (rc (cond (replace (sys-rename-exchange next out))
+                     ((fx= (mode-kind out) 0) (sys-rename-noreplace next out))
+                     (t -17))))
+      (if (not (fx= rc 0)) (cons 'err (cat "runtime build: cannot publish pair at " out ": " (str rc)))
+        (progn
+          ;; Unlink these known files before the temp-dir cleanup so it need not chmod their inodes.
+          (if replace (progn (sys-unlink (sh/path-join next (artifact-name nil)))
+                             (sys-unlink (sh/path-join next (artifact-name t)))
+                             (sys-unlink (sh/path-join next ".pure-pair"))) nil)
+          (cons 'ok out)))))
+
+  ;; Both staged source sets must match one baseline before either artifact can enter current/.
+  (def- stage-pair ((root str) (stage str) (out str)) -> BuildResult (!fs !fs-ro !exec !try)
+    (let* ((a (artifact-name nil)) (b (artifact-name t))
+           (daemon (sh/path-join stage a)) (shared (sh/path-join stage b))
+           (expected (source-manifest root (inputs root)))
+           (result (build-absolute root daemon nil expected)))
+      (if (eq (car result) 'err) result
+        (let* ((result (build-absolute root shared t expected)) (next (sh/path-join stage "next"))
+               (checked (if (eq (car result) 'err) result (verify-pair daemon shared))))
+          (cond ((eq (car checked) 'err) checked)
+                ((not (and (sh/mkdir-p next) (sys-rename daemon (sh/path-join next a))
+                           (sys-rename shared (sh/path-join next b))))
+                 (cons 'err "runtime build: cannot assemble staged pair"))
+                (t (write-file (sh/path-join next ".pure-pair") "runtime-build-pair-v1\n")
+                   (install-pair next out)))))))
+
+  ;; Publish current/ as one generation without touching the legacy per-artifact paths or other staging names.
+  (def build-pair ((repo-root str) (out-dir str)) -> BuildResult (!fs !fs-ro !exec !try)
+    (attempt (lambda ()
+      (let* ((root (absolute-path repo-root)) (dir (absolute-path out-dir)) (out (sh/path-join dir "current")))
+        (check-output-dir! dir)
+        (if (not (sh/mkdir-p dir)) (error (cat "runtime build: cannot create output directory " dir)) nil)
+        (with-build-lock (sh/path-join dir ".pure-pair.lock") (lambda ()
+          (if (and (not (fx= (mode-kind out) 0)) (not (owned-pair? out)))
+            (cons 'err (cat "runtime build: refusing unowned pair directory " out))
+            (sh/with-temp-dir-in dir ".ml-rt-pair" (lambda (stage) (stage-pair root stage out))))))))))
+
+  ;; Show usage without probing the host or inspecting any artifact.
+  (def- usage () -> str
+    (cat "usage: runtime_build.aln --verify --daemon PATH --lib PATH\n"
+         "       runtime_build.aln --build REPO_ROOT OUT_DIR\n"
+         "Build publishes the verified pair in OUT_DIR/current."))
+
+  ;; Use the same result and process exit convention for read-only verification and atomic publication.
+  (def- show-result ((result BuildResult)) -> i64 !io
+    (if (eq (car result) 'ok) (progn (print (cat "[PASS] runtime build: " (cdr result))) 0)
+      (progn (print-err (cat "[FAIL] " (cdr result))) 1)))
+
+  ;; Dispatch the standalone command using the same exported build and verify functions.
+  (def run-cli ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((mode (car args)))
+      (cond ((equal args '("--help")) (print (usage)) 0)
+            ((and (equal mode "--verify") (fx= (len args) 5) (equal (nth 1 args) "--daemon") (equal (nth 3 args) "--lib"))
+             (show-result (verify-pair (nth 2 args) (nth 4 args))))
+            ((and (equal mode "--build") (fx= (len args) 3)) (show-result (build-pair (nth 1 args) (nth 2 args))))
+            (t (print-err (usage)) 2)))))

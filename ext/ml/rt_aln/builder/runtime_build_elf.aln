@@ -1,0 +1,376 @@
+;;; Loader-facing checks for the native runtime artifacts. Never load or run the image under audit.
+
+(module builder.runtime_build_elf
+  (import binfmt_wire :as w)
+  (import elf :as elf)
+  (import result :as r)
+  (import sh :as sh)
+  (import str :as s)
+  (export image-error daemon-error shared-error abi-error)
+
+  ;; Native Linux expects the on-disk ELF64 header and program-header widths exactly.
+  (def image-error ((h elf/ElfEhdr) (machine i64) (shared bool)) -> (? str)
+    (let ((kind (elf/elfehdr-type h)))
+      (cond
+        ((not (and (fx= (elf/elfehdr-class h) 2) (fx= (elf/elfehdr-data h) 1))) "expected little-endian ELF64")
+        ((not (fx= (elf/elfehdr-machine h) machine)) "e_machine does not match host")
+        ((not (and (fx= (elf/elfehdr-version h) 1) (fx= (elf/elfehdr-ehsize h) 64)
+                   (fx= (elf/elfehdr-phentsize h) 56) (fx>= (elf/elfehdr-phoff h) 64))) "invalid ELF64 header layout")
+        ((not (or (fx= kind 3) (and (not shared) (fx= kind 2))))
+         (if shared "shared library must be ET_DYN" "daemon must be ET_EXEC or ET_DYN"))
+        (t nil))))
+
+  ;; File-backed executable ranges cannot be BSS, nor can their file span exceed their memory span.
+  (def- code-at? ((ps (vec elf/ElfPhdr)) (entry (? int)) (i i64)) -> bool
+    (and (fx< i (len ps))
+         (let* ((p (at ps i)) (n (elf/elfphdr-filesz p)) (va (elf/elfphdr-vaddr p)))
+           (or (and (fx= (elf/elfphdr-type p) 1) (fx= (fxand (elf/elfphdr-flags p) 1) 1)
+                    (fx> n 0) (<= n (elf/elfphdr-memsz p))
+                    (or (null entry) (and (>= entry va) (< (- entry va) n))))
+               (code-at? ps entry (fx+ i 1))))))
+
+  ;; The interpreter starts with '/' and ends with exactly one NUL within Linux PATH_MAX.
+  (def- interp-error ((bytes str) (p elf/ElfPhdr)) -> (? str) !fs-ro
+    (let* ((off (elf/elfphdr-offset p)) (n (elf/elfphdr-filesz p)) (end (fx+ off n)))
+      (if (and (fx>= n 2) (fx<= n 4096) (w/fits? off n (len bytes)) (fx= (byte bytes off) 47))
+        (match (w/read-cstr-at bytes off end 4095)
+          ((r/Ok row)
+           (let ((path (car row)))
+             (cond ((not (fx= (fx+ (len path) 1) n)) "invalid PT_INTERP path")
+                   ((not (and (sh/file-p path) (sh/exec-p path))) (cat "missing or non-executable interpreter: " path))
+                   (t nil))))
+          ((r/Err _) "invalid PT_INTERP path"))
+        "invalid PT_INTERP path")))
+
+  ;; A Linux executable may have no interpreter (static) or exactly one.
+  (def- daemon-interp-error ((bytes str) (ps (vec elf/ElfPhdr)) (i i64) (seen bool)) -> (? str) !fs-ro
+    (cond ((fx>= i (len ps)) nil)
+          ((not (fx= (elf/elfphdr-type (at ps i)) 3)) (daemon-interp-error bytes ps (fx+ i 1) seen))
+          (seen "multiple PT_INTERP segments")
+          (t (or (interp-error bytes (at ps i)) (daemon-interp-error bytes ps (fx+ i 1) t)))))
+
+  ;; Skip the loader audit only for a static executable, not a malformed dynamic one.
+  (def- dynamic-image? ((ps (vec elf/ElfPhdr)) (i i64)) -> bool
+    (and (fx< i (len ps))
+         (or (member (elf/elfphdr-type (at ps i)) '(2 3)) (dynamic-image? ps (fx+ i 1)))))
+
+  ;; Require a file-backed entry point and verify loader-facing imports for dynamic executables.
+  (def daemon-error ((bytes str) (f elf/ElfFile) (machine i64)) -> (? str) !fs-ro
+    (let* ((ps (elf/elffile-phdrs f)) (entry (elf/elfehdr-entry (elf/elffile-ehdr f))))
+      (cond ((not (code-at? ps nil 0)) "missing file-backed executable PT_LOAD")
+            ((or (= entry 0) (not (code-at? ps entry 0))) "entry point is outside file-backed executable PT_LOAD")
+            (t (or (daemon-interp-error bytes ps 0 nil)
+                   (and (dynamic-image? ps 0) (dynamic-audit-error bytes f machine nil nil nil)))))))
+
+  ;; Exact ELF integers need not fit in a tagged machine integer; reject them as file offsets if so.
+  (def- fit-i64 ((x int)) -> i64
+    (if (and (fixnump x) (fx>= x 0)) x -1))
+
+  ;; ELF table spans must live entirely inside the file-backed part of one PT_LOAD.
+  (def- load-span ((ps (vec elf/ElfPhdr)) (va int) (n i64) (i i64)) -> i64
+    (if (or (fx>= i (len ps)) (fx<= n 0)) -1
+      (let* ((p (at ps i)) (d (- va (elf/elfphdr-vaddr p))))
+        (if (and (fx= (elf/elfphdr-type p) 1) (>= d 0) (<= (+ d n) (elf/elfphdr-filesz p)))
+          (fx+ (elf/elfphdr-offset p) (fit-i64 d))
+          (load-span ps va n (fx+ i 1))))))
+
+  ;; Only one canonical PT_DYNAMIC can describe the dynamic image.
+  (def- dynamic-segment ((ps (vec elf/ElfPhdr)) (i i64) (found (? elf/ElfPhdr))) -> (? elf/ElfPhdr)
+    (cond ((fx>= i (len ps)) found)
+          ((not (fx= (elf/elfphdr-type (at ps i)) 2)) (dynamic-segment ps (fx+ i 1) found))
+          ((null found) (dynamic-segment ps (fx+ i 1) (at ps i)))
+          (t nil)))
+
+  (struct Dynamic (tags (map int int)) (needed (list i64)) (str-off i64) (str-end i64))
+
+  ;; Index the loader's singleton tags, retaining all DT_NEEDED offsets in link order.
+  (def- dyn-tags ((bytes str) (off i64) (end i64) (left i64) (tags (map int int)) (needed (list i64))
+                 (ps (vec elf/ElfPhdr))) -> (r/Result Dynamic str)
+    (if (or (fx<= left 0) (not (w/fits? off 16 end))) (r/Err "PT_DYNAMIC missing bounded DT_NULL")
+      (let* ((tag (w/i64-at bytes off nil)) (value (w/u64-at bytes (fx+ off 8) nil)))
+        (cond
+          ((= tag 0)
+           (let* ((n (fit-i64 (get-or tags 10 0))) (start (load-span ps (get-or tags 5 -1) n 0)))
+             (if (fx< start 0) (r/Err "invalid dynamic string table")
+               (r/Ok (make-dynamic tags (reverse needed) start (fx+ start n))))))
+          ((= tag 1) (dyn-tags bytes (fx+ off 16) end (fx- left 1) tags (cons (fit-i64 value) needed) ps))
+          ((or (= tag 4) (= tag 5) (= tag 6) (= tag 10) (= tag 11) (= tag 15) (= tag 29)
+               (= tag 1879047925) (= tag 1879048176) (= tag 1879048187) (and (>= tag 1879048188) (<= tag 1879048191))
+               (= tag 1879047931) (= tag 1879047932) (= tag 2147483645) (= tag 2147483647))
+           (if (has tags tag) (r/Err "duplicate PT_DYNAMIC tag")
+             (dyn-tags bytes (fx+ off 16) end (fx- left 1) (put tags tag value) needed ps)))
+          (t (dyn-tags bytes (fx+ off 16) end (fx- left 1) tags needed ps))))))
+
+  ;; Segment metadata and its mapping must agree even when the section table says something else.
+  (def- read-dynamic ((bytes str) (ps (vec elf/ElfPhdr))) -> (r/Result Dynamic str)
+    (let ((p (dynamic-segment ps 0 nil)))
+      (if (null p) (r/Err "missing or ambiguous PT_DYNAMIC")
+        (let ((n (elf/elfphdr-filesz p)) (off (elf/elfphdr-offset p)))
+          (if (and (fx>= n 16) (fx= (mod n 16) 0) (<= n (elf/elfphdr-memsz p))
+                   (w/fits? off n (len bytes)) (fx= off (load-span ps (elf/elfphdr-vaddr p) n 0)))
+            (dyn-tags bytes off (fx+ off n) 4096 (map) nil ps)
+            (r/Err "invalid PT_DYNAMIC span"))))))
+
+  ;; Read a dynamic string through the checked DT_STRTAB/DT_STRSZ span.
+  (def- dyn-name ((bytes str) (d Dynamic) (off i64)) -> (r/Result str str)
+    (w/read-cstr bytes (dynamic-str-off d) (dynamic-str-end d) off 4096))
+
+  ;; Reject extra host dependencies and alternate search paths; optional accelerator drivers use the runtime API.
+  (def- needed-libs ((bytes str) (d Dynamic) (xs (list i64)) (allowed (list str)) (acc (map str bool))) -> (r/Result (map str bool) str)
+    (if (null xs) (r/Ok acc)
+      (match (dyn-name bytes d (car xs))
+        ((r/Err e) (r/Err e))
+        ((r/Ok name)
+         (if (member name allowed) (needed-libs bytes d (cdr xs) allowed (put acc name t))
+           (r/Err (cat "unexpected DT_NEEDED: " name)))))))
+
+  ;; Only the native GNU/Linux link dependencies are eligible providers.
+  (def- system-sonames ((machine i64)) -> (list str)
+    (list "libc.so.6" "libm.so.6" "libdl.so.2" "libpthread.so.0" "libgcc_s.so.1"
+          (if (fx= machine 62) "ld-linux-x86-64.so.2" "ld-linux-aarch64.so.1")))
+
+  ;; Find system libraries in standard native directories, never candidate paths or environment overrides.
+  (def- system-dirs ((machine i64)) -> (list str)
+    (let ((triplet (if (fx= machine 62) "x86_64-linux-gnu" "aarch64-linux-gnu")))
+      (list (cat "/lib/" triplet) (cat "/usr/lib/" triplet) "/lib64" "/usr/lib64" "/lib" "/usr/lib")))
+
+  ;; Only the fixed system path may report a dependency as present.
+  (def- find-system-lib ((name str) (dirs (list str))) -> (? str) !fs-ro
+    (if (null dirs) nil
+      (let ((path (sh/path-join (car dirs) name)))
+        (if (sh/file-p path) path (find-system-lib name (cdr dirs))))))
+
+  ;; Map version indices to their provider and version name, with an unused empty provider for definitions.
+  (type Versions (map i64 (pair str str)))
+
+  ;; Version record offsets are relative, forward only, and mapped through a load segment before reading.
+  (def- next-record? ((n i64) (step i64) (min-step i64)) -> bool
+    (if (fx= n 1) (fx= step 0) (fx>= step min-step)))
+
+  ;; Elf64_Vernaux: one version requirement of an already approved DT_NEEDED library.
+  (def- need-aux ((b str) (p (vec elf/ElfPhdr)) (d Dynamic) (va int) (n i64) (lib str) (acc Versions)) -> (r/Result Versions str)
+    (if (fx= n 0) (r/Ok acc)
+      (let ((o (load-span p va 16 0)))
+        (if (fx< o 0) (r/Err "invalid version requirement auxiliary span")
+          (let* ((id (w/u16-at b (fx+ o 6) nil)) (step (w/u32-at b (fx+ o 12) nil)))
+            (if (or (fx< id 2) (fx>= id 32768) (has acc id) (not (next-record? n step 16)))
+              (r/Err "invalid version requirement auxiliary entry")
+              (match (dyn-name b d (w/u32-at b (fx+ o 8) nil))
+                ((r/Err e) (r/Err e))
+                ((r/Ok name) (need-aux b p d (+ va step) (fx- n 1) lib (put acc id (cons lib name)))))))))))
+
+  ;; Elf64_Verneed: validate the count, chain, and file name before accounting for its auxiliaries.
+  (def- version-needs ((b str) (p (vec elf/ElfPhdr)) (d Dynamic) (va int) (n i64) (libs (map str bool))
+                      (acc Versions)) -> (r/Result Versions str)
+    (if (fx= n 0) (r/Ok acc)
+      (let ((o (load-span p va 16 0)))
+        (if (fx< o 0) (r/Err "invalid DT_VERNEED span")
+          (let* ((cnt (w/u16-at b (fx+ o 2) nil)) (aux (w/u32-at b (fx+ o 8) nil)) (step (w/u32-at b (fx+ o 12) nil)))
+            (if (or (not (fx= (w/u16-at b o nil) 1)) (fx= cnt 0) (fx< aux 16) (not (next-record? n step 16)))
+              (r/Err "invalid DT_VERNEED entry")
+              (match (dyn-name b d (w/u32-at b (fx+ o 4) nil))
+                ((r/Err e) (r/Err e))
+                ((r/Ok lib)
+                 (if (not (has libs lib)) (r/Err (cat "version requirement outside DT_NEEDED: " lib))
+                   (match (need-aux b p d (+ va aux) cnt lib acc)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok next) (version-needs b p d (+ va step) (fx- n 1) libs next))))))))))))
+
+  ;; Elf64_Verdef and its first Elf64_Verdaux name a version supplied by a trusted system library.
+  (def- version-defs ((b str) (p (vec elf/ElfPhdr)) (d Dynamic) (va int) (n i64) (acc Versions)) -> (r/Result Versions str)
+    (if (fx= n 0) (r/Ok acc)
+      (let ((o (load-span p va 20 0)))
+        (if (fx< o 0) (r/Err "invalid DT_VERDEF span")
+          (let* ((id (w/u16-at b (fx+ o 4) nil)) (aux (w/u32-at b (fx+ o 12) nil))
+                 (a (load-span p (+ va aux) 8 0)) (step (w/u32-at b (fx+ o 16) nil)))
+            (if (or (not (fx= (w/u16-at b o nil) 1)) (fx< a 0) (fx< aux 20) (has acc id)
+                    (not (next-record? n step 20)))
+              (r/Err "invalid DT_VERDEF entry")
+              (match (dyn-name b d (w/u32-at b a nil))
+                ((r/Err e) (r/Err e))
+                ((r/Ok name) (version-defs b p d (+ va step) (fx- n 1) (put acc id (cons "" name)))))))))))
+
+  ;; The version table, when present, has one Elf64_Half per loader dynamic symbol.
+  (def- versym-offset ((d Dynamic) (ps (vec elf/ElfPhdr)) (count i64)) -> i64
+    (if (has (dynamic-tags d) 1879048176)
+      (load-span ps (get (dynamic-tags d) 1879048176) (fx* 2 count) 0) -2))
+
+  ;; No version table means normal global lookup; -1 is a malformed span handled by callers.
+  (def- versym ((b str) (off i64) (i i64)) -> i64
+    (if (fx< off 0) 1 (w/u16-at b (fx+ off (fx* 2 i)) nil)))
+
+  ;; Frame versioned keys separately from unversioned names (which contain no NUL).
+  (def- version-key ((name str) (ver str)) -> str (cat name (sub (bytes-u32 0) 0 1) ver))
+
+  ;; Index both exact versions and ordinary lookup names from each trusted native provider.
+  (def- provider-exports ((b str) (syms (vec elf/ElfSym)) (i i64) (vs i64) (versions Versions)
+                          (acc (map str bool))) -> (map str bool)
+    (if (fx>= i (len syms)) acc
+      (let* ((sym (at syms i)) (name (elf/elfsym-name sym)) (bind (elf/elfsym-bind sym))
+             (vis (fxand (elf/elfsym-other sym) 3)) (raw (versym b vs i)) (id (fxand raw 32767))
+             (row (get versions id)))
+        (provider-exports b syms (fx+ i 1) vs versions
+          (if (and (not (fx= (elf/elfsym-shndx sym) 0)) (not (fx= id 0)) (not (equal name ""))
+                   (or (fx= bind 1) (fx= bind 2) (fx= bind 10)) (or (fx= vis 0) (fx= vis 3)))
+            (let ((exact (if row (put acc (version-key name (cdr row)) t) acc)))
+              (if (fx= (fxand raw 32768) 0) (put exact name t) exact))
+            acc)))))
+
+  ;; Never load a provider: parse installed ELF metadata, then collect its linkable definitions.
+  (def- provider-index ((b str) (machine i64)) -> (r/Result (map str bool) str)
+    (r/result-and-then (elf/elf-parse b) (lambda (f)
+      (let ((p (elf/elffile-phdrs f)))
+        (r/result-and-then (read-dynamic b p) (lambda (d)
+          (let* ((syms (elf/elffile-dynsym f)) (off (versym-offset d p (len syms))) (tags (dynamic-tags d))
+                 (n (fit-i64 (get-or tags 1879048189 0))))
+            (if (or (image-error (elf/elffile-ehdr f) machine t) (fx= off -1) (fx< n 0) (fx> n 32766)
+                    (not (equal (has tags 1879048188) (fx> n 0))) (fx= (len syms) 0))
+              (r/Err "invalid system provider ELF or version definitions")
+              (r/result-map (version-defs b p d (get-or tags 1879048188 -1) n (map))
+                (lambda (versions) (provider-exports b syms 0 off versions (map))))))))))))
+
+  ;; The build host must provide every declared link dependency at its fixed system path.
+  (def- read-providers ((xs (list str)) (dirs (list str)) (machine i64) (acc (map str (map str bool))))
+    -> (r/Result (map str (map str bool)) str) !fs-ro
+    (if (null xs) (r/Ok acc)
+      (let* ((name (car xs)) (path (find-system-lib name dirs)))
+        (if (null path) (r/Err (cat "system dependency not found: " name))
+          (match (provider-index (read-file path) machine)
+            ((r/Err e) (r/Err (cat name ": " e)))
+            ((r/Ok exports) (read-providers (cdr xs) dirs machine (put acc name exports))))))))
+
+  ;; There are at most six approved sonames; each test is a map lookup, never a symbol-table scan.
+  (def- has-unversioned? ((name str) (libs (list str)) (providers (map str (map str bool)))) -> bool
+    (and libs (or (has (get providers (car libs)) name) (has-unversioned? name (cdr libs) providers))))
+
+  ;; SHN_UNDEF + STB_GLOBAL needs a provider; STB_WEAK is deliberately not required to resolve.
+  (def- import-error ((b str) (syms (vec elf/ElfSym)) (i i64) (off i64) (versions Versions)
+                      (libs (list str)) (providers (map str (map str bool)))) -> (? str)
+    (if (fx>= i (len syms)) nil
+      (let ((sym (at syms i)))
+        (if (and (fx= (elf/elfsym-shndx sym) 0) (fx= (elf/elfsym-bind sym) 1))
+          (let* ((name (elf/elfsym-name sym)) (id (fxand (versym b off i) 32767)) (row (get versions id)))
+            (if (and (not (equal name "")) (fx= (fxand (elf/elfsym-other sym) 3) 0)
+                     (or (and (fx= id 1) (has-unversioned? name libs providers))
+                         (and row (has (get providers (car row)) (version-key name (cdr row))))))
+              (import-error b syms (fx+ i 1) off versions libs providers)
+              (cat "unexpected undefined strong symbol: " name)))
+          (import-error b syms (fx+ i 1) off versions libs providers)))))
+
+  ;; Build a closed ABI index once, and collect addresses instead of just recording presence.
+  (def- export-map ((names (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null names) acc (export-map (cdr names) (put acc (car names) t))))
+
+  ;; Require GLOBAL FUNC DEFAULT, defined and nonzero; reject duplicate definitions as ambiguous.
+  (def- record-exports ((syms (vec elf/ElfSym)) (i i64) (allowed (map str bool)) (seen (map str int)))
+    -> (r/Result (map str int) str)
+    (if (fx>= i (len syms)) (r/Ok seen)
+      (let* ((sym (at syms i)) (name (elf/elfsym-name sym)) (va (elf/elfsym-value sym)))
+        (cond
+          ((fx= (elf/elfsym-shndx sym) 0) (record-exports syms (fx+ i 1) allowed seen))
+          ((not (has allowed name)) (r/Err (cat "unexpected defined dynamic symbol: " name)))
+          ((not (and (fx= (elf/elfsym-bind sym) 1) (fx= (elf/elfsym-type sym) 2)
+                     (fx= (fxand (elf/elfsym-other sym) 3) 0) (not (= va 0))))
+           (r/Err (cat "invalid required function export: " name)))
+          ((has seen name) (r/Err (cat "duplicate required export: " name)))
+          (t (record-exports syms (fx+ i 1) allowed (put seen name va)))))))
+
+  ;; Accumulate missing names in manifest order for a stable diagnostic.
+  (def- missing ((names (list str)) (seen (map str int)) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc)
+      (missing (cdr names) seen (if (has seen (car names)) acc (cons (car names) acc)))))
+
+  ;; Each manifest pair must name one actual code address, not merely two exported functions.
+  (def- alias-error ((pairs (list (pair str str))) (seen (map str int))) -> (? str)
+    (if (null pairs) nil
+      (let* ((row (car pairs)) (a (car row)) (b (cdr row)))
+        (if (and (has seen a) (has seen b) (= (get seen a) (get seen b)))
+          (alias-error (cdr pairs) seen)
+          (cat "alias address mismatch: " a " != " b)))))
+
+  ;; Expected O(exports + required + aliases) map work; also used by the large-manifest regression.
+  (def abi-error ((syms (vec elf/ElfSym)) (required (list str)) (aliases (list (pair str str)))) -> (? str)
+    (match (record-exports syms 0 (export-map required (map)) (map))
+      ((r/Err e) e)
+      ((r/Ok seen)
+       (let ((absent (missing required seen nil)))
+         (if absent (cat "missing required exports: " (string-join absent ", ")) (alias-error aliases seen))))))
+
+  ;; A versioned export with the hidden bit (or local index) cannot satisfy the default public ABI.
+  (def- default-versions-error ((b str) (syms (vec elf/ElfSym)) (off i64) (i i64)) -> (? str)
+    (if (fx>= i (len syms)) nil
+      (let ((sym (at syms i)) (raw (versym b off i)))
+        (if (and (not (fx= (elf/elfsym-shndx sym) 0)) (not (fx= raw 1)))
+          (cat "expected unversioned ABI export: " (elf/elfsym-name sym))
+          (default-versions-error b syms off (fx+ i 1))))))
+
+  ;; Audit needs from the same PT_DYNAMIC the loader uses, not its optional section headers.
+  (def- imports-error ((b str) (ps (vec elf/ElfPhdr)) (d Dynamic) (syms (vec elf/ElfSym)) (machine i64) (shared bool)) -> (? str) !fs-ro
+    (let* ((tags (dynamic-tags d)) (off (versym-offset d ps (len syms))) (n (fit-i64 (get-or tags 1879048191 0))))
+      (cond
+        ((or (fx= off -1) (fx< n 0) (fx> n 32766) (not (equal (has tags 1879048190) (fx> n 0)))
+             (and (fx> n 0) (fx< off 0))) "invalid dynamic symbol versions")
+        (t (or (and shared (default-versions-error b syms off 0))
+               (match (needed-libs b d (dynamic-needed d) (system-sonames machine) (map))
+                 ((r/Err e) e)
+                 ((r/Ok needed)
+                  (match (version-needs b ps d (get-or tags 1879048190 -1) n needed (map))
+                    ((r/Err e) e)
+                    ((r/Ok versions)
+                     (let ((libs (map-keys needed)))
+                       (match (read-providers libs (system-dirs machine) machine (map))
+                         ((r/Err e) e)
+                         ((r/Ok providers) (import-error b syms 0 off versions libs providers)))))))))))))
+
+  ;; Both artifacts need canonical loader metadata; only the DSO promises the NODELETE ABI.
+  (def- dynamic-error ((d Dynamic) (shared bool)) -> (? str)
+    (let* ((tags (dynamic-tags d)) (flags (get-or tags 1879048187 0)))
+      (cond ((and shared (not (fx= (fxand (mod flags 16) 8) 8))) "missing NODELETE in FLAGS_1")
+            ((and shared (not (fx= (fxand (mod flags 268435456) 134217728) 0))) "shared object has DF_1_PIE")
+            ((not (= (get-or tags 11 0) 24)) "invalid DT_SYMENT")
+            ((or (has tags 15) (has tags 29) (has tags 1879047931) (has tags 1879047932)
+                 (has tags 2147483645) (has tags 2147483647)) "unsupported dynamic loader search override")
+            ((and shared (has tags 1879048188)) "runtime ABI must not define symbol versions")
+            (t nil))))
+
+  ;; Find the first nonempty dynamic symbol section, as in the strict ELF parser.
+  (def- dynsym-section ((sections (vec elf/ElfShdr)) (i i64)) -> (? elf/ElfShdr)
+    (if (fx>= i (len sections)) nil
+      (let ((h (at sections i)))
+        (if (and (fx= (elf/elfshdr-type h) 11) (> (elf/elfshdr-size h) 0)) h
+          (dynsym-section sections (fx+ i 1))))))
+
+  ;; GNU ld can emit an empty GNU hash for an executable that only imports symbols.
+  ;; In that case require the section view to cover the complete loader-mapped table before DT_STRTAB.
+  (def- daemon-symbols ((f elf/ElfFile) (d Dynamic) (syms (vec elf/ElfSym))) -> (vec elf/ElfSym)
+    (let* ((section (elf/elffile-dynsym f)) (tags (dynamic-tags d)))
+      (if (and (fx<= (len section) (len syms)) (or (has tags 4) (fx> (len syms) 1))) syms
+        (let* ((headers (elf/elffile-shdrs f)) (h (dynsym-section headers 0)) (n (fx* 24 (len section)))
+               (off (load-span (elf/elffile-phdrs f) (get-or tags 6 -1) n 0)))
+          (if (and h (fx>= off 0) (fx= off (elf/elfshdr-offset h)) (fx= (fx+ off n) (dynamic-str-off d))
+                   (let ((strtab (at headers (elf/elfshdr-link h))))
+                     (and (fx= (elf/elfshdr-offset strtab) (dynamic-str-off d))
+                          (= (elf/elfshdr-size strtab) (get tags 10))))) section (vec))))))
+
+  ;; Use one loader-facing dependency and import audit for both native artifacts.
+  (def- dynamic-audit-error ((b str) (f elf/ElfFile) (machine i64) (shared bool)
+                             (required (list str)) (aliases (list (pair str str)))) -> (? str) !fs-ro
+    (let ((ps (elf/elffile-phdrs f)) (section (elf/elffile-dynsym f)))
+      (match (read-dynamic b ps)
+        ((r/Err e) e)
+        ((r/Ok d)
+         (or (dynamic-error d shared)
+             (match (elf/elf-loader-dynsym b f)
+               ((r/Err e) e)
+               ((r/Ok loader-syms)
+                (let ((syms (if shared loader-syms (daemon-symbols f d loader-syms))))
+                  (or (and shared (or (abi-error syms required aliases)
+                                      (and (fx> (len section) 0) (abi-error section required aliases))))
+                      (if (fx= (len syms) 0) "cannot bound daemon dynamic symbols"
+                        (imports-error b ps d syms machine shared)))))))))))
+
+  ;; The shared library also has a closed, unversioned ABI and must not have an interpreter.
+  (def shared-error ((b str) (f elf/ElfFile) (machine i64) (required (list str)) (aliases (list (pair str str)))) -> (? str) !fs-ro
+    (cond ((not (code-at? (elf/elffile-phdrs f) nil 0)) "missing file-backed executable PT_LOAD")
+          ((r/some-p (elf/elffile-interp f)) "shared object has PT_INTERP")
+          (t (dynamic-audit-error b f machine t required aliases)))))
