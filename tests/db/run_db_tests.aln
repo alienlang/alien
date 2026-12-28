@@ -35,6 +35,24 @@
     t
     (progn (print (cat "[FAIL] " name)) nil)))
 
+;; n letters.
+(def- letters ((n i64) (s str)) -> str (if (>= (len s) n) (sub s 0 n) (letters n (cat s s))))
+
+;; The size limits of strings and encoded rows (4 MiB each) and the largest u60, at the limit and one past it.
+(def- test-type-limits () -> bool !io
+  (let* ((lim 4194304) (over (letters (+ lim 1) "abcdefgh")) (full (sub over 0 lim))
+         (row (lambda ((n i64)) -> (res/Result str dbt/DbErr)
+                (dbt/enc-dbrow 1 (dbt/make-dbrow 1 (vec (dbt/DbBytes (sub over 0 n)))))))
+         (head (match (row 0) ((res/Ok bs) (len bs)) (_ 0)))
+         (range-err (lambda ((r (res/Result str dbt/DbErr))) -> bool
+                      (match r ((res/Err (dbt/DbErrRange _)) t) (_ nil)))))
+    (and (chk "string-of-4-mib" (match (dbt/enc-str full) ((res/Ok bs) (= (len bs) (+ lim 4))) (_ nil)))
+         (chk "string-over-4-mib" (range-err (dbt/enc-str over)))
+         (chk "row-of-4-mib" (match (row (- lim head)) ((res/Ok bs) (= (len bs) lim)) (_ nil)))
+         (chk "row-over-4-mib" (range-err (row (+ (- lim head) 1))))
+         (chk "u60-range" (and (dbt/db-u60-valid-p 1152921504606846975) (dbt/db-u60-valid-p 0)
+                               (not (dbt/db-u60-valid-p -1)))))))
+
 ;; 1. Test numeric bounds, CRC32C RFC 3720 vector, LE codecs, UTF-8 & NUL rejection.
 (def- test-types-and-codecs () -> bool !io
   (let* ((c-ok (= (dbt/crc32c "123456789") 3808858755))
@@ -1538,6 +1556,7 @@
 ;; exit via tk/finish!) otherwise, since --run main never maps a returned 1 to the exit status.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t1 (test-types-and-codecs))
+         (t1b (test-type-limits))
          (t2 (test-btree))
          (t2b (test-iord-btree-stress))
          (t3 (test-mvcc-and-si))
@@ -1556,6 +1575,6 @@
          (t15b (test-colseg-edge-and-mutants))
          (t15c (test-colseg-r3-mutants-and-guards))
          (t16 (test-rowpack-schema-str-compat))
-         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t15b t15c t16)))
+         (all (and t1 t1b t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t15b t15c t16)))
     (tk/finish! all "[PASS] AlienDB M0+Tier2+mmap+uring ALL PASSED" "AlienDB M0+Tier2+mmap+uring suite had failures"))
 )

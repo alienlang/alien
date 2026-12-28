@@ -53,13 +53,21 @@
     "      (and (= (r/react-put-i64 h 0 7 v) 1) (= (r/react-poll-dirty h 1) 1)\n"
     "           (= (r/react-result-i64 h 1) v) (= (r/react-result-aux h 1) (if neg -1 0))\n"
     "           (= (r/react-dirty-mask h) 1) (stress h (- n 1))))))\n"
+    ;; Table 0 full of rows must not reach into the record of table 1.
+    "(def fill ((h int) (k i64)) -> bool !ffi\n"
+    "  (or (= k 0) (and (= (r/react-put-i64 h 0 k 300) 1) (fill h (- k 1)))))\n"
+    "(def tables-apart ((h int)) -> bool !ffi\n"
+    "  (and (fill h 256) (= (r/react-put-i64 h 0 257 300) -2) (= (r/react-put-i64 h 1 5 6) 1)\n"
+    "       (= (r/react-put-i64 h 0 256 300) 0) (= (r/react-del h 1 5) 1)))\n"
     "(def xa-cli-main () -> i64 (!io !ffi)\n"
     "  (let* ((h (r/react-open)) (other (r/react-open)) (ok (verify h other)))\n"
     "    (r/react-close h) (r/react-close other)\n"
-    "    (let* ((fresh (r/react-open)) (s (and (register-many fresh 1) (stress fresh 200))))\n"
+    "    (let* ((fresh (r/react-open)) (s (and (register-many fresh 1) (stress fresh 200)))\n"
+    "           (full (r/react-open)) (apart (tables-apart full)))\n"
+    "      (r/react-close full)\n"
     "      (r/react-close fresh)\n"
-    "      (if (and ok s) (progn (print \"REACT_ALIEN_OK\") 0)\n"
-    "        (progn (print (list 'behavior ok 'stress s)) 1)))))\n"))
+    "      (if (and ok s apart) (progn (print \"REACT_ALIEN_OK\") 0)\n"
+    "        (progn (print (list 'behavior ok 'stress s 'tables-apart apart)) 1)))))\n"))
 
 ;; C harness for full-width marshaling, per-query changes, exact sums and capacity.
 (def- c-driver () -> str

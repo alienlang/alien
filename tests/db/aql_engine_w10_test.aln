@@ -390,6 +390,13 @@
                 (match (aq/aql-run snap (aq/AqlPIdxEq 999 "idx" (dbt/DbInt 1))) ((res/Err _) t) (_ nil))))
       nil)))
 
+;; True when sql-quote-ident writes every listed name in quotes (or, with quoted nil, exactly as it is).
+(def- quoted-as? ((names (list str)) (quoted bool)) -> bool
+  (or (null names)
+      (and (match (sr/sql-quote-ident (car names))
+             ((res/Ok s) (equal s (if quoted (cat "\"" (car names) "\"") (car names)))) (_ nil))
+           (quoted-as? (cdr names) quoted))))
+
 ;; Section 9: SQL rendering only (exports to external databases); AlienDB never executes SQL.
 (def- test-sql-render () -> (list str)
   (let ((pg (sr/db-render-ddl (sr/DialectPostgres) (emp-schema)))
@@ -399,6 +406,10 @@
       (list (ck "render-pg-ddl" (match pg ((res/Ok s) (fx>= (string-find s "CREATE TABLE" 0) 0)) (_ nil)))
             (ck "render-sqlite-ddl" (match sq ((res/Ok s) (fx>= (string-find s "INTEGER PRIMARY KEY" 0) 0)) (_ nil)))
             (ck "render-quote-ident" (match evil ((res/Ok s) (equal s "\"a\"\"b; DROP TABLE x;--\"")) (_ nil)))
+            ;; Only A-Z, a-z and _ start a plain name, digits may follow; the neighbors of these ranges need quotes.
+            (ck "render-plain-idents" (quoted-as? (list "A" "Z" "a" "z" "_" "x0" "x9" "xA" "xZ" "x_") nil))
+            (ck "render-quoted-idents"
+                (quoted-as? (list "@" "[" "`" "{" "0" "9" "x/" "x:" "x;" "x@" "x[" "x`" "x{" "x-") t))
             (ck "render-reject-empty-ident" (match (sr/sql-quote-ident "") ((res/Err _) t) (_ nil))))
       nil)))
 
