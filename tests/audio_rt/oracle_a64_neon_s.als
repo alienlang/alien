@@ -1,10 +1,7 @@
-;;; tests/audio_rt/oracle_a64_neon_s.aln -- Freestanding Typed Alien-S AArch64 NEON 18-kernel
-;;; differential oracle driver (`--target aarch64-none --alien-s --hidden -O2 --verify-ir
-;;; --allow-syscall --embed-blob a64_neon_offs=<layout offsets>`).
-;;; This module also decides whether each kernel call kept its callee-saved registers and its
-;;; hostile FPCR/FPSR, and it writes output and exits through `a64-svc0`. The C trampoline only
-;;; maps memory (six syscall arguments), calls kernels indirectly, and reports raw observations
-;;; in `cmd[9..13]`: sentinel difference, then actual and hostile FPCR and FPSR.
+;;; Freestanding Typed Alien-S AArch64 NEON 18-kernel differential oracle.
+;;; Build with --target aarch64-linux --alien-s --hidden -O2 --verify-ir --allow-syscall
+;;; and --embed-blob a64_neon_offs=<layout offsets>. The Alien entry emitter supplies the
+;;; raw ABI observations in cmd[9..13]: callee-save difference, then actual and hostile FPCR/FPSR.
 
 ;; Check low 32 bits of return value `got` against `want`.
 (def- rc_eq ((got i64) (want i64)) -> i64
@@ -561,11 +558,11 @@
 
 ;; Write `n` bytes at integer address `addr` to stdout, ignoring the result as the old harness did.
 (def- sys_write ((addr i64) (n i64)) -> i64
-  (return (a64-svc0 64 1 addr n 0)))
+  (return (linux-syscall 64 1 addr n)))
 
 ;; Exit the process with `code`. The kernel doesn't return from this call.
 (def- sys_exit ((code i64)) -> i64
-  (return (a64-svc0 94 code 0 0 0)))
+  (return (linux-syscall 94 code)))
 
 ;; Print `"A64_NEON_FAIL <decimal4>\n"` for a trampoline failure and exit with `code`.
 (def- fail_dec ((ws (slice u8 mut)) (base i64) (code i64)) -> i64
@@ -579,6 +576,15 @@
     (put! ws (+ p0 4) 10)
     (let ((r i64 (call-leaf sys_write (+ base 32768) 19)))
       (return (+ (call-leaf sys_exit code) (* r 0))))))
+
+;; Anonymous read/write mapping. Zero denotes a Linux mmap error to the launcher.
+(def a64_neon_mmap ((size i64)) -> i64
+  (let ((ret i64 (linux-syscall 222 0 size 3 34 -1 0)))
+    (return (if (and (< ret 0) (>= ret -4095)) 0 ret))))
+
+;; Exit on an invalid command or an unsuccessful workspace mapping.
+(def a64_neon_exit ((code i64)) -> i64
+  (return (call-leaf sys_exit code)))
 
 ;; Decide what the trampoline's raw observations in `cmd[9..13]` mean.
 ;; A register difference fails with the call's code, a changed FPCR adds 1000, and a changed FPSR adds 2000.
@@ -608,7 +614,7 @@
     (return (call-leaf step_r1_xfs ws cmd st))))
 
 ;; Check the previous kernel call, then run states until the trampoline must map memory or call a kernel.
-;; Writes, failures and completion happen here, so the C loop only ever sees commands 2, 3 and 4.
+;; Writes, failures and completion happen here, so the launcher only sees commands 2, 3 and 4.
 (def a64_neon_step ((ws (slice u8 mut)) (slab (slice u8 mut)) (cmd (ptr u64 mut))) -> i64
   (if (or (< (len ws) 65536) (ptr-null? cmd)) (return -1))
   (if (= (load-u32 ws 256) 0)
