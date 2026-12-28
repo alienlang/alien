@@ -21,10 +21,19 @@
     (list "#include \"dw_guards.h\"" "typedef void (*dw_fn)(void);"
           "C9D_PIN(DW_ERR_POISONED == 10);" "C9D_PIN(DW_ERR_CUDA == 11);" "C9D_PIN(DW_TYPE_U32 == 2u);"
           "int dw_host_whitebox_main(void);" "dw_fn dw_test_fn(int i);" "dw_fn dw_test_fn(int i) {"
-          "    static const dw_fn fns[] = {(dw_fn)dw_compute_plan_inline, (dw_fn)dw_arena_plan_equal_inline,"
-          "        (dw_fn)dw_validate_dense_hint_i64, (dw_fn)dw_validate_dense_hint_u64, (dw_fn)dw_mask_valid_tail,"
-          "        (dw_fn)dw_validate_sort_flags, (dw_fn)dw_validate_join_dicts, (dw_fn)dw_validate_bf16_bits,"
-          "        (dw_fn)dw_validate_fp16_bits, (dw_fn)dw_validate_fp8_e4m3_bits, (dw_fn)dw_validate_scale_f32};"
+          "    static const dw_fn fns[] = {"
+          "        (dw_fn)dw_compute_plan_inline,"
+          "        (dw_fn)dw_arena_plan_equal_inline,"
+          "        (dw_fn)dw_validate_dense_hint_i64,"
+          "        (dw_fn)dw_validate_dense_hint_u64,"
+          "        (dw_fn)dw_mask_valid_tail,"
+          "        (dw_fn)dw_validate_sort_flags,"
+          "        (dw_fn)dw_validate_join_dicts,"
+          "        (dw_fn)dw_validate_bf16_bits,"
+          "        (dw_fn)dw_validate_fp16_bits,"
+          "        (dw_fn)dw_validate_fp8_e4m3_bits,"
+          "        (dw_fn)dw_validate_scale_f32,"
+          "        (dw_fn)dw_validate_config};"
           "    return fns[i];" "}" "int main(void) { return dw_host_whitebox_main(); }" "")
     "\n"))
 

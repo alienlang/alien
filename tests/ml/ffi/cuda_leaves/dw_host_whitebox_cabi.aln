@@ -79,6 +79,23 @@
 ;; int dw_validate_scale_f32(s) of the f32 with these bits.
 (def- scale-ok ((bits i64)) -> i64 !ffi (call-c-fn (c-fn (f32) -> i32) (dw-fn 10) (f32-bits->f64 bits)))
 
+;; int dw_validate_config(cfg).
+(def- validate ((c int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (dw-fn 11) c))
+
+;; Config validation wrapper matches the planner admission for admitted and hostile configs.
+(def- validate-configs! ((c int) (p int)) -> bool !ffi
+  (rel-only! c)
+  (chk! "validate admitted" (fx= (validate c) (dw-ok)))
+  (chk! "validate null" (fx= (validate 0) (err-arg)))
+  (hybrid-vec! c)
+  (put-u32s! c '((0 99)))
+  (chk! "validate bad abi" (fx= (validate c) (err-arg)))
+  (rel-only! c)
+  (put-u32s! c '((28 3)))
+  (chk! "validate bad parts" (fx= (validate c) (err-plan)))
+  (chk! "validate matches plan" (fx= (plan! c p) (validate c)))
+  t)
+
 ;; ---------------------------------------------------------------------------
 ;; Configurations
 ;; ---------------------------------------------------------------------------
@@ -313,6 +330,7 @@
   (let ((c (c-malloc (cfg-bytes))) (p (c-malloc (plan-bytes))) (q (c-malloc (plan-bytes))) (w (c-malloc 8)))
     (planner-parity! c p q)
     (negative-configs! c p)
+    (validate-configs! c p)
     (dense-hints! w)
     (valid-tail! w)
     (sort-and-join!)
