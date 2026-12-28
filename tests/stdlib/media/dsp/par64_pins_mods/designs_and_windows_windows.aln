@@ -1,0 +1,70 @@
+;;; tests/stdlib/media/dsp/par64_pins_mods/designs_and_windows_windows.aln -- Tlen/tmin windows, snorm lanes and quiet gaps for the par64 hash battery.
+
+(module dsp.par64_pins_mods.designs_and_windows_windows
+  (export par64-pin-sb-b)
+  (import media_stdlib_helpers :only (gen-loop))
+  (import dsp.fixtures :only (noise mk-sos4 fill-range! affine-vec! hash-par64!))
+
+  ;; Cross-target bit-identical par64 exact-output hash battery (part 2: tlen/tmin windows, snorm lanes, quiet gaps).
+  (def par64-pin-sb-b ((sb !strbuf)) -> !strbuf
+    (let* ((n16 (noise 16384 53))
+           (xneg (affine-vec! (gen-loop (f64-vec-make 16384 0.0) 0 16384 59) 0 16384 0.5 -1.5))
+           ;; tlen == m == 255 (p=0.8492), tlen == 8 (p=0.002), tmin=60/tlen=61 (p=0.5).
+           (st-m (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.8492 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (st-8 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.002 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (s-med (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           ;; Quiet prefix [255..307) + loud [307..324) + silent [325..510) pins wnorm>0, slot+4 init, lo, and hi<bend.
+           (x-qpre (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e5) 307 324 1.0e3))
+           ;; Per-section snorm weights (w0/w1/w2/1) and pure-z2 states (a1=0, a2=0.25).
+           (sn1 (mk-sos4 (list 1.0e-4 0.0 0.0 1.0 -0.5 0.0 1.0e4 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sn2 (mk-sos4 (list 1.0e-4 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.0
+                               1.0e4 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sn3 (mk-sos4 (list 1.0e-4 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 -0.5 0.0 1.0e4 0.0 0.0 1.0 0.0 0.0)))
+           (sn4 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.0)))
+           (sz2-1 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.25 1.0 0.0 0.0 1.0 0.0 0.0
+                                 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sz2-2 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.25
+                                 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sz2-3 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                 1.0 0.0 0.0 1.0 0.0 0.25 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sz2-4 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.25)))
+           (x-sn (f64-vec-set (f64-vec-make 16384 1.0) 254 1.0e4))
+           (x-lo (f64-vec-set (f64-vec-make 16384 1.0) 254 800.0))
+           (x-hi (f64-vec-set (f64-vec-make 16384 1.0) 254 1.0e4))
+           (x-z0 (fill-range! (f64-vec-make 16384 0.0) 510 16384 1.0))
+           ;; Pole-zero-cancelled slow sec 1 (tlen=61) + fast sec 4 (tmin=10): quiet Window 1, quiet Window 2, and quiet y-aft.
+           (s-gap (mk-sos4 (list 1.0 -0.5 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.01 0.0)))
+           (x-gap1 (fill-range!
+                     (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e12) 257 1.0e9)
+                     273 330 1.0e9))
+           (x-gap2 (fill-range!
+                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e12) 257 1.0e9) 265 1.0e9)
+                     281 330 1.0e9))
+           (x-aft (fill-range! (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e12) 257 314 1.0e9) 324 340 1.0e9))
+           ((s1 !strbuf) (hash-par64! sb st-m n16 "c22"))
+           ((s2 !strbuf) (hash-par64! s1 st-8 (f64-vec-set n16 254 1.0e14) "c23"))
+           ((s3 !strbuf) (hash-par64! s2 s-med x-qpre "c24"))
+           ((s4 !strbuf) (hash-par64! s3 s-med xneg "c26"))
+           ((s5 !strbuf) (hash-par64! s4 sn1 x-sn "c27"))
+           ((s6 !strbuf) (hash-par64! s5 sn2 x-sn "c28"))
+           ((s7 !strbuf) (hash-par64! s6 sn3 x-sn "c29"))
+           ((s8 !strbuf) (hash-par64! s7 sn4 x-sn "c30"))
+           ((s9 !strbuf) (hash-par64! s8 sz2-1 x-hi "c31a"))
+           ((s10 !strbuf) (hash-par64! s9 sz2-2 x-hi "c31b"))
+           ((s11 !strbuf) (hash-par64! s10 sz2-3 x-hi "c31c"))
+           ((s12 !strbuf) (hash-par64! s11 sz2-4 x-hi "c31d"))
+           ((s13 !strbuf) (hash-par64! s12 s-med x-lo "c32a"))
+           ((s14 !strbuf) (hash-par64! s13 s-med x-hi "c32b"))
+           ((s15 !strbuf) (hash-par64! s14 s-med x-z0 "c33"))
+           ((s16 !strbuf) (hash-par64! s15 s-gap x-gap1 "c36a"))
+           ((s17 !strbuf) (hash-par64! s16 s-gap x-gap2 "c36b")))
+      (hash-par64! s17 s-gap x-aft "c36c")))
+)

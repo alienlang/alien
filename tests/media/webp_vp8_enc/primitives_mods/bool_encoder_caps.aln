@@ -1,0 +1,37 @@
+;;; tests/media/webp_vp8_enc/primitives_mods/bool_encoder_caps.aln -- Boolean encoder budget, Partition 0 cap and growth checks.
+
+(module webp_vp8_enc.primitives_mods.bool_encoder_caps
+  (export enc-rep! test-bool-caps)
+  (import webp_vp8_enc_bool :as be)
+  (import webp_vp8_enc.images :only (chk))
+
+  ;; Encodes n copies of (prob, bit) into w.
+  (def enc-rep! ((w !u8-vec) (prob i64) (bit i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0)
+      w
+      (enc-rep! (be/vp8-bool-enc-bit! w prob bit) prob bit (fx- n 1))))
+
+  ;; Emits fast (prob=1, bit=0) symbols (7 shifts/call) until writer reaches target-len bytes or sets err.
+  (def- emit-to-len! ((w !u8-vec) (target-len i64)) -> !u8-vec
+    (if (or (fx>= (be/vp8-bool-enc-len w) target-len) (not (fx= (be/vp8-bool-enc-err w) 0)))
+      w
+      (emit-to-len! (be/vp8-bool-enc-bit! w 1 0) target-len)))
+
+  ;; Verifies distinct err=1 (budget) vs err=2 (524,287 Partition 0 cap) and clamped doubling at 8 MiB + 1.
+  (def test-bool-caps () -> i64
+    (let* (;; Budget exhaustion sets err = 1.
+           ((wb1 !u8-vec) (enc-rep! (be/vp8-bool-enc-init 16 100 20) 128 1 200))
+           (f-bud (fx+ (chk (fx= (be/vp8-bool-enc-err wb1) 1))
+                       (chk (fx= (be/vp8-bool-enc-len wb1) 20))))
+           ;; Exact Partition 0 cap boundary: 524,287 bytes succeeds (err=0), 524,288th byte sets err=2.
+           ((wp0 !u8-vec) (emit-to-len! (be/vp8-bool-enc-init 524287 524287 600000) 524287))
+           (f-p0-ok (chk (and (fx= (be/vp8-bool-enc-len wp0) 524287) (fx= (be/vp8-bool-enc-err wp0) 0))))
+           ((wp1 !u8-vec) (emit-to-len! wp0 524288))
+           (f-p0-no (chk (and (fx= (be/vp8-bool-enc-len wp1) 524287) (fx= (be/vp8-bool-enc-err wp1) 2))))
+           ;; Clamped doubling at cap_limit = 8 MiB + 1 (8,388,609): backing u8-vec-len == 32 + 8388609.
+           ((wg0 !u8-vec) (emit-to-len! (be/vp8-bool-enc-init 8388608 8388609 8388609) 8388609))
+           (f-grow (chk (and (fx= (be/vp8-bool-enc-err wg0) 0)
+                             (fx= (be/vp8-bool-enc-len wg0) 8388609)
+                             (fx= (u8-vec-len wg0) 8388641)))))
+      (fx+ (fx+ f-bud f-p0-ok) (fx+ f-p0-no f-grow))))
+)

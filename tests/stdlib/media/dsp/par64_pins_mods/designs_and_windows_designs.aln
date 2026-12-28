@@ -1,0 +1,80 @@
+;;; tests/stdlib/media/dsp/par64_pins_mods/designs_and_windows_designs.aln -- Designs, weights and caps/floors for the par64 hash battery.
+
+(module dsp.par64_pins_mods.designs_and_windows_designs
+  (export par64-pin-sb-a)
+  (import num.dsp :as dsp)
+  (import dsp.fixtures :only (oks noise tone mk-sos4 fill-range! hash-par64!))
+
+  ;; Cross-target bit-identical par64 exact-output hash battery (part 1: designs, weights, zero-weights, caps/floors).
+  (def par64-pin-sb-a ((sb !strbuf)) -> !strbuf
+    (let* ((n16 (noise 16384 17))
+           (n16b (noise 16384 29))
+           (b12 (oks (dsp/dsp-butter-sos 8 12000.0 48000.0 'lowpass) "p1"))
+           (b8k (oks (dsp/dsp-butter-sos 8 8000.0 48000.0 'lowpass) "p2"))
+           (bh4 (oks (dsp/dsp-butter-sos 8 4000.0 48000.0 'highpass) "p3"))
+           (b1k (oks (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) "p4"))
+           (sg0 (mk-sos4 (list 1.0e-19 0.0 0.0 1.0 -0.5 0.25 1.0e19 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sg1 (mk-sos4 (list 0.0 1.0 0.0 1.0 0.0 0.0 0.0 1.0e-19 0.0 1.0 0.0 0.0
+                               1.0e19 0.0 0.0 1.0 -0.5 0.25 1.0 0.0 0.0 1.0 -0.5 0.25)))
+           (sg2 (mk-sos4 (list 0.0 0.0 1.0 1.0 0.0 0.0 0.0 0.0 1.0e-19 1.0 0.0 0.0
+                               0.0 0.0 1.0e19 1.0 -0.5 0.25 0.0 0.0 1.0 1.0 -0.5 0.25)))
+           (smix (mk-sos4 (list 1.0 -0.5 0.25 1.0 -0.3 0.1 -1.0e-5 1.0e-5 0.0 1.0 -0.4 0.12
+                                0.0 -5.0e7 5.0e7 1.0 -0.5 0.15 5.0e-5 0.0 -5.0e-5 1.0 -0.2 0.05)))
+           (sw0d (mk-sos4 (list 1.0e-9 0.0 0.0 1.0 -0.5 0.25 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0e9 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sz1 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 0.0 0.0 0.0 1.0 -0.4 0.0
+                               1.0 0.0 0.0 1.0 -0.3 0.0 1.0 0.0 0.0 1.0 -0.2 0.0)))
+           (sz2 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 -0.4 0.0
+                               0.0 0.0 0.0 1.0 -0.3 0.0 1.0 0.0 0.0 1.0 -0.2 0.0)))
+           (sz3 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 -0.4 0.0
+                               1.0 0.0 0.0 1.0 -0.3 0.0 0.0 0.0 0.0 1.0 -0.2 0.0)))
+           (ssec4 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.25)))
+           (sfir (mk-sos4 (list 1.0 0.3 0.7 1.0 0.0 0.0 1.0 0.1 0.3 1.0 0.0 0.0
+                                1.0 -0.3 0.7 1.0 0.0 0.0 1.0 0.7 -0.1 1.0 0.0 0.0)))
+           (sc-w0h (mk-sos4 (list 1.0e-105 0.0 0.0 1.0 -0.5 0.25 1.0e105 0.0 0.0 1.0 0.0 0.0
+                                  1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sc-w1h (mk-sos4 (list 1.0e-40 0.0 0.0 1.0 0.0 0.0 1.0e-65 0.0 0.0 1.0 -0.5 0.25
+                                  1.0e105 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sc-w2h (mk-sos4 (list 1.0e-50 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                  1.0e-55 0.0 0.0 1.0 -0.5 0.25 1.0e105 0.0 0.0 1.0 0.0 0.0)))
+           (sc-w0l (mk-sos4 (list 1.0e105 0.0 0.0 1.0 -0.5 0.25 1.0e-105 0.0 0.0 1.0 0.0 0.0
+                                  1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sc-w1l (mk-sos4 (list 1.0e40 0.0 0.0 1.0 0.0 0.0 1.0e65 0.0 0.0 1.0 -0.5 0.25
+                                  1.0e-105 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sc-w2l (mk-sos4 (list 1.0e40 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                  1.0e65 0.0 0.0 1.0 -0.5 0.25 1.0e-105 0.0 0.0 1.0 0.0 0.0)))
+           (sc-in1 (mk-sos4 (list 1.0e-95 0.0 0.0 1.0 -0.5 0.25 1.0e95 0.0 0.0 1.0 0.0 0.0
+                                  1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sc-in2 (mk-sos4 (list 1.0e95 0.0 0.0 1.0 -0.5 0.25 1.0e-95 0.0 0.0 1.0 0.0 0.0
+                                  1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sc-in3 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.25 1.0e-95 0.0 0.0 1.0 -0.3 0.0
+                                  1.0e190 0.0 0.0 1.0 -0.2 0.0 1.0e-95 0.0 0.0 1.0 0.0 0.0)))
+           (sc-in4 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.25 1.0e95 0.0 0.0 1.0 -0.3 0.0
+                                  1.0e-190 0.0 0.0 1.0 -0.2 0.0 1.0e95 0.0 0.0 1.0 0.0 0.0)))
+           ((s1 !strbuf) (hash-par64! sb b12 (tone 16384 1000.0 48000.0 1) "c01"))
+           ((s2 !strbuf) (hash-par64! s1 b8k n16 "c02"))
+           ((s3 !strbuf) (hash-par64! s2 bh4 n16b "c03"))
+           ((s4 !strbuf) (hash-par64! s3 b1k (noise 65536 31) "c04"))
+           ((s5 !strbuf) (hash-par64! s4 sg0 n16 "c05"))
+           ((s6 !strbuf) (hash-par64! s5 sg1 n16b "c06"))
+           ((s7 !strbuf) (hash-par64! s6 sg2 n16 "c07"))
+           ((s8 !strbuf) (hash-par64! s7 smix n16b "c08"))
+           ((s9 !strbuf) (hash-par64! s8 sw0d (f64-vec-set n16 254 1.0e9) "c09"))
+           ((s10 !strbuf) (hash-par64! s9 sz1 n16 "c10"))
+           ((s11 !strbuf) (hash-par64! s10 sz2 n16 "c11"))
+           ((s12 !strbuf) (hash-par64! s11 sz3 n16 "c12"))
+           ((s13 !strbuf) (hash-par64! s12 ssec4 n16b "c13"))
+           ((s14 !strbuf) (hash-par64! s13 sfir (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e5) 255 280 1234.567) "c14"))
+           ((s15 !strbuf) (hash-par64! s14 sc-w0h n16 "c15"))
+           ((s16 !strbuf) (hash-par64! s15 sc-w1h n16 "c16"))
+           ((s17 !strbuf) (hash-par64! s16 sc-w2h n16 "c17"))
+           ((s18 !strbuf) (hash-par64! s17 sc-w0l n16 "c18"))
+           ((s19 !strbuf) (hash-par64! s18 sc-w1l n16 "c19"))
+           ((s20 !strbuf) (hash-par64! s19 sc-w2l n16 "c20"))
+           ((s21 !strbuf) (hash-par64! s20 sc-in1 n16 "c21a"))
+           ((s22 !strbuf) (hash-par64! s21 sc-in2 n16 "c21b"))
+           ((s23 !strbuf) (hash-par64! s22 sc-in3 n16 "c21c")))
+      (hash-par64! s23 sc-in4 n16 "c21d")))
+)

@@ -1,144 +1,28 @@
 ;;; Boot, step, draw and play the default native game entry through the production JNI exports, and compare every
 ;;; frame with the pure game module. The second half runs on a new thread, as after an Android Activity restart.
 
-(import android_mock_env :only (arr-len arr-data mock-get-array-length mock-get-byte-region mock-set-byte-region
-                                mock-set-short-region mock-new-byte-array mock-exception-check mock-exception-clear
-                                mk-env free-allocs mk-mock-arr wd))
-(import game_test_helpers :only (agin))
-(import saucer_breaker :as sb)
-
-(extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-state "jni_test_state" () -> c-ptr)
-(extern-c c-dlsym "dlsym" ((scope c-ptr) (name c-str)) -> c-ptr)
-(extern-c c-thread-create "pthread_create" ((out c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
-(extern-c c-thread-join "pthread_join" ((thread u64) (out c-ptr)) -> i32)
-(extern-c c-scan-sfx "ag_agdl_scan_sfx" ((dl c-ptr) (n i64)) -> i64)
-(extern-c state-block "ag_state_block" () -> c-ptr)
-(extern-c set-state-block "ag_state_set_block" ((p c-ptr)) -> i64)
-
-(extern-c jni-boot "Java_org_alienlang_games_AlienGameBridge_nativeBoot"
-          ((env c-ptr) (cls c-ptr) (seed i32) (vw i32) (vh i32)) -> i32)
-(extern-c jni-gl-init "Java_org_alienlang_games_AlienGameBridge_nativeGlInit"
-          ((env c-ptr) (cls c-ptr)) -> c-ptr)
-(extern-c jni-gl-draw "Java_org_alienlang_games_AlienGameBridge_nativeGlDrawAgdl"
-          ((env c-ptr) (cls c-ptr) (h c-ptr) (arr c-ptr) (vw i32) (vh i32)) -> void)
-(extern-c jni-gl-destroy "Java_org_alienlang_games_AlienGameBridge_nativeGlDestroy"
-          ((env c-ptr) (cls c-ptr) (h c-ptr)) -> void)
-(extern-c jni-step "Java_org_alienlang_games_AlienGameBridge_nativeStepAndRender"
-          ((env c-ptr) (cls c-ptr) (agin c-ptr) (dt i32)) -> c-ptr)
-(extern-c jni-step-ovr "Java_org_alienlang_games_AlienGameBridge_nativeStepWithOvr"
-          ((env c-ptr) (cls c-ptr) (agin c-ptr) (agov c-ptr) (dt i32)) -> c-ptr)
+(import android_mock_env :only (mock-get-array-length mock-get-byte-region mock-set-byte-region
+                                mock-set-short-region mock-new-byte-array mock-exception-check mock-exception-clear))
+(import android_native_game_driver_mods.game_loop :as game_loop)
+(import android_native_game_driver_mods.entry :as entry)
 
 (export-c "mock_get_array_length" mock-get-array-length ((env c-ptr) (arr c-ptr)) -> i32)
 (export-c "mock_get_byte_region" mock-get-byte-region
-          ((env c-ptr) (arr c-ptr) (start i32) (n i32) (out c-ptr)) -> void)
+            ((env c-ptr) (arr c-ptr) (start i32) (n i32) (out c-ptr)) -> void)
 (export-c "mock_set_byte_region" mock-set-byte-region
-          ((env c-ptr) (arr c-ptr) (start i32) (n i32) (in c-ptr)) -> void)
+            ((env c-ptr) (arr c-ptr) (start i32) (n i32) (in c-ptr)) -> void)
 (export-c "mock_set_short_region" mock-set-short-region
-          ((env c-ptr) (arr c-ptr) (start i32) (n i32) (in c-ptr)) -> void)
+            ((env c-ptr) (arr c-ptr) (start i32) (n i32) (in c-ptr)) -> void)
 (export-c "mock_new_byte_array" mock-new-byte-array ((env c-ptr) (n i32)) -> c-ptr)
 (export-c "mock_exception_check" mock-exception-check ((env c-ptr)) -> bool)
 (export-c "mock_exception_clear" mock-exception-clear ((env c-ptr)) -> void)
 
-(def- chk ((ok bool) (msg str)) -> i64 !io
-  (if ok 0 (progn (print-err (cat "[FAIL] test_android_native_game: " msg)) 1)))
-
-;; Input packet of frame i: move left and right, and press fire every third frame.
-(def- frame-input ((i i64)) -> str
-  (agin (if (fx< (fxmod i 60) 30) 4 8) (if (fx= (fxmod i 3) 0) 16 0) 180.0 560.0 0))
-
-;; Advance the pure game from frame i to frame end.
-(def- pure-run ((st sb/SbState) (i i64) (end i64)) -> sb/SbState
-  (if (fx>= i end) st (pure-run (cdr (sb/sb-step st (frame-input i) "" 16667)) (fx+ i 1) end)))
-
-;; Step frame i through JNI, using both step entry points in turn. Return the Java array or null.
-(def- jni-frame ((env int) (input int) (i i64)) -> int !ffi
-  (ffi-write-bytes (arr-data input) 64 (frame-input i))
-  (if (fx= (fxmod i 2) 0)
-    (jni-step env 0 input 16667)
-    (jni-step-ovr env 0 input 0 16667)))
-
-;; Compare frames i..end with the pure game and draw every twentieth one, because each vertex store is slow on an
-;; emulated tagged heap. Return the number of frames that carried a sound event, or -1 - i for the first wrong frame i.
-(def- run-frames ((env int) (glh int) (input int) (rec int) (st sb/SbState) (i i64) (end i64) (sfx i64)) -> i64 !ffi
-  (if (fx>= i end)
-    sfx
-    (let* ((next (cdr (sb/sb-step st (frame-input i) "" 16667)))
-           (want (sb/sb-render next))
-           (got (jni-frame env input i))
-           (same (and (not (= got 0)) (fx= (arr-len got) (len want))
-                      (equal (ffi-read-str (arr-data got) (len want)) want)))
-           (_ (ffi-write-i64 rec 0 0))
-           (draw (fx= (fxmod i 20) 0))
-           (_ (if draw (jni-gl-draw env 0 glh got 390 844) nil))
-           (drawn (or (not draw) (fx> (wd rec 0) 0)))
-           (sound (if (and same (fx> (c-scan-sfx (arr-data got) (len want)) 0)) 1 0)))
-      (free-allocs env 0)
-      (if (and same drawn)
-        (run-frames env glh input rec next (fx+ i 1) end (fx+ sfx sound))
-        (fx- -1 i)))))
-
 ;; Thread entry. arg holds env, renderer, input array and recorder pointers, then the result word.
-(def run-second-half ((arg int)) -> int !ffi
-  (ffi-write-i64 arg 32
-    (run-frames (ffi-read-ptr arg 0) (ffi-read-ptr arg 8) (ffi-read-ptr arg 16) (ffi-read-ptr arg 24)
-                (pure-run (sb/sb-init 20263002 390 844) 0 160) 160 320 0))
-  0)
+(def run-second-half ((arg int)) -> int !ffi (game_loop/run-second-half arg))
 
 (export-c "native_game_second_half" run-second-half ((arg c-ptr)) -> c-ptr)
 
-;; Run frames 160..320 on a new thread and return their result, or -1000 when the thread does not start.
-(def- run-on-thread ((arg int)) -> i64 !ffi
-  (ffi-write-i64 arg 32 -1000)
-  (if (fx= (c-thread-create (ffi-ptr-add arg 40) 0 (c-dlsym 0 "native_game_second_half") arg) 0)
-    (c-thread-join (ffi-read-ptr arg 40) 0)
-    -1)
-  (wd arg 32))
-
-;; Boot once with a bad viewport and once for real, then run both halves.
-(def- play ((env int) (input int) (rec int) (arg int)) -> i64 (!io !ffi)
-  (let* ((early (chk (= (jni-frame env input 0) 0) "a step before nativeBoot must fail"))
-         (bad (chk (fx< (jni-boot env 0 20263002 0 844) 0) "nativeBoot must reject a zero viewport"))
-         (boot (chk (fx= (jni-boot env 0 20263002 390 844) 0) "nativeBoot"))
-         (glh (jni-gl-init env 0))
-         (gl (chk (not (= glh 0)) "nativeGlInit")))
-    (if (fx> (fx+ (fx+ early bad) (fx+ boot gl)) 0)
-      1
-      (progn
-        (ffi-write-ptr rec 8 (ffi-read-ptr glh 56))
-        (ffi-write-ptr (c-state) 56 rec)
-        (ffi-write-ptr arg 0 env)
-        (ffi-write-ptr arg 8 glh)
-        (ffi-write-ptr arg 16 input)
-        (ffi-write-ptr arg 24 rec)
-        (let* ((first (run-frames env glh input rec (sb/sb-init 20263002 390 844) 0 160 0))
-               (second (run-on-thread arg)))
-          (ffi-write-ptr (c-state) 56 0)
-          (jni-gl-destroy env 0 glh)
-          (fx+ (chk (and (fx>= first 0) (fx>= second 0))
-                    (cat "frames must match the pure game and draw: " (str first) ", " (str second)))
-               (chk (fx> (fx+ first second) 0) "some frame must carry a sound event")))))))
-
 ;; Allocate the fixtures, play 320 frames and release everything, including the entry's own state block.
-(def main () -> i64 (!io !ffi)
-  (let* ((env (mk-env))
-         (raw (c-calloc 64 1))
-         (input (mk-mock-arr 64 raw))
-         (rec (c-calloc 131 8))
-         (arg (c-calloc 6 8))
-         (fails (if (or (= env 0) (= input 0) (= rec 0) (= arg 0))
-                  (chk nil "fixture allocation")
-                  (play env input rec arg))))
-    (c-free (state-block))
-    (set-state-block 0)
-    (c-free arg)
-    (c-free rec)
-    (c-free input)
-    (c-free raw)
-    (c-free env)
-    (if (fx= fails 0)
-      (progn (print "[PASS] test_android_native_game: 320 frames on two threads match the pure game") 0)
-      1)))
+(def main () -> i64 (!io !ffi) (entry/main))
 
 (export-c "test_android_native_game" main () -> i32 :on-error 1)

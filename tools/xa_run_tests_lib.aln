@@ -1151,6 +1151,15 @@
       "tests/media/jpeg_thumb/parity_mods/public_signatures.aln"
       "tests/media/w5_camera/cases_c_mods/nv21_camera.aln"
       "tests/stdlib/media/jpeg/conformance_mods/portable_parity.aln"
+      "tests/game/android_native_game_driver_mods/entry.aln"
+      "tests/game/android_native_game_driver_mods/game_loop.aln"
+      "tests/media/webp_vp8_enc/primitives_mods/bool_encoder_caps.aln"
+      "tests/media/webp_vp8_enc/primitives_mods/bool_encoder_vectors.aln"
+      "tests/stdlib/media/dsp/par64_pins_mods/designs_and_windows_designs.aln"
+      "tests/stdlib/media/dsp/par64_pins_mods/designs_and_windows_windows.aln"
+      "tests/stdlib/media/webp_checked_mods/fixtures_builders.aln"
+      "tests/stdlib/media/webp_checked_mods/fixtures_bytes.aln"
+      "tests/stdlib/media/webp_checked_mods/fixtures_checks.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
