@@ -113,12 +113,9 @@
           (bind (sid ok1) (ffi-read-i61 raw 8)
             (bind (tid ok2) (ffi-read-i61 raw 16)
               (bind (mb ok3) (ffi-read-i61 raw 24)
-                (let ((fl (bytes-u32-at raw 32))
-                      (imp (sub raw 36 n)))
-                  (if (and ok0 ok1 ok2 ok3 (fx> inc 0) (fx>= (len imp) 11)
-                           (equal (sub imp 0 11) "vec-import-"))
-                    (values t inc sid tid mb fl imp)
-                    (values nil 0 0 0 0 0 ""))))))))))
+                (if (and ok0 ok1 ok2 ok3 (fx> inc 0) (string-eq-at raw 36 "vec-import-"))
+                  (values t inc sid tid mb (bytes-u32-at raw 32) (sub raw 36 n))
+                  (values nil 0 0 0 0 0 "")))))))))
 
   ;; Validate adm_exec byte length against [ADMP-MIN-BYTES, ADMQ-MAX-BYTES] and optional wasm total cap.
   (def ffi-check-exec-len ((n int) (wasm-mode bool)) -> i64
@@ -183,9 +180,12 @@
   ;; response, so they don't have to invent one for commit-exec to measure and then throw away. A handle
   ;; that isn't idle, or isn't there at all, comes back unchanged.
   (def (ffi-table-replace-idle s) ((tbl (FfiSlotTable s)) (h i64) (new-payload s)) -> (FfiSlotTable s)
-    (if (fx= (car (ffi-table-get-for-exec tbl h)) 0)
-      (ffi-table-put-slot tbl h (make-ffislot h (ADM-SLOT-IDLE) "" nil new-payload))
-      tbl))
+    (if (or (not (fixnump h)) (fx< h 1))
+      tbl
+      (let ((slot (get (ffislottable-slots tbl) h)))
+        (if (and (not (null slot)) (fx= (ffislot-state slot) (ADM-SLOT-IDLE)))
+          (ffi-table-put-slot tbl h (make-ffislot h (ADM-SLOT-IDLE) "" nil new-payload))
+          tbl))))
 
   ;; Inspect handle h for adm_read_response with capacity cap; returns (rc . resp-bytes).
   ;; rc > 0 means ready to copy and consume; rc <= -21 means cap < len (do NOT consume); -1..-15 means ABI error.
