@@ -1,0 +1,664 @@
+;;; C-ABI parity for cpu/simd/simd_v512_lora.als. Auto-discovered by run_ml_tests.aln rt_aln.
+;;; Builds verified -O1 and -O2 objects, then checks each dispatch arm against f64 oracles.
+;;; Two separate DSOs give the CPUID probe a fresh cache for each environment setting.
+;;; For external instruments, --prebuilt ON_SO OFF_SO tests two already linked copies;
+;;; --fallback-only OFF_SO tests scalar values and memory without relying on an emulator's FP flags.
+
+(import ml.cabi_harness :as ch)
+(import ml.math_pure :as mp)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((k c-str) (v c-str) (ow i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((k c-str)) -> i32)
+(extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+
+;; Resolved entry points and the Linux x86-64 fenv functions.
+(struct Api (dora i64) (swi i64) (rms i64) (overlap i64) (clear i64) (flags i64))
+;; An allocation with a 4-byte write canary before its data and a guard page after it, or a malloc block.
+(struct Buf (base i64) (data i64) (bytes i64))
+
+;; Abort with the name of the failed assertion.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_lora: " what))))
+
+;; Resolve a mandatory symbol from a loaded object.
+(def- entry ((h i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym h name)))
+    (must! (not (= p 0)) (cat "missing symbol " name))
+    p))
+
+;; Invoke the three kernel signatures with pointers in C-ABI order.
+(def- dora! ((a Api) (r i64) (n i64) (eps f64) (p (list i64))) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr f32) -> i64) (Api-dora a)
+    r n (nth 0 p) (nth 1 p) (nth 2 p) (nth 3 p) eps))
+
+;; Both gradient outputs precede the four read-only SwiGLU inputs.
+(def- swi! ((a Api) (n i64) (p (list i64))) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr) -> i64) (Api-swi a)
+    n (nth 0 p) (nth 1 p) (nth 2 p) (nth 3 p) (nth 4 p) (nth 5 p)))
+
+;; Row-major dx, dy, x and per-column dw, w.
+(def- rms! ((a Api) (r i64) (n i64) (eps f64) (p (list i64))) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr f32) -> i64) (Api-rms a)
+    r n (nth 0 p) (nth 1 p) (nth 2 p) (nth 3 p) (nth 4 p) eps))
+
+;; Allocate an exact-end buffer; page size comes from sysconf(_SC_PAGESIZE), not 4096.
+(def- alloc ((n i64) (guard bool)) -> Buf !ffi
+  (let* ((used (fx* 4 (if (fx> n 0) n 1)))
+         (pg (if guard (c-sysconf 30) 1))
+         (_pg (must! (fx> pg 0) "sysconf(_SC_PAGESIZE)"))
+         (room (if guard (fx* (fx/ (fx+ used (fx+ pg 3)) pg) pg) (fx+ used 4)))
+         (size (if guard (fx+ room pg) room))
+         (base (if guard (c-mmap 0 size 3 34 -1 0) (c-malloc size))))
+    (must! (and (not (= base 0)) (not (= base -1))) "buffer allocation")
+    (must! (or (not guard) (fx= (c-mprotect (ffi-ptr-add base room) pg 0) 0)) "mprotect guard page")
+    (let ((p (ffi-ptr-add base (fx- room used))))
+      (ffi-write-i32 (ffi-ptr-add p -4) 0 123456789)
+      (make-Buf base p (if guard size 0)))))
+
+;; Free an allocation after checking that the preceding word was not touched.
+(def- release! ((b Buf)) -> i64 !ffi
+  (must! (fx= (ffi-read-u32 (ffi-ptr-add (Buf-data b) -4) 0) 123456789) "write before buffer")
+  (if (fx= (Buf-bytes b) 0)
+    (progn (c-free (Buf-base b)) 0)
+    (must! (fx= (c-munmap (Buf-base b) (Buf-bytes b)) 0) "munmap")))
+
+;; Access one f32, widened exactly on reads.
+(def- getf ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Write one f32 through its raw bits, including when v is NaN or infinite.
+(def- putf ((p i64) (i i64) (v f64)) -> i64 !ffi
+  (let ((bits (f64->f32-bits v)))
+    (ffi-write-i32 p (fx* i 4) (if (fx> bits 2147483647) (fx- bits 4294967296) bits))
+    0))
+
+;; Generate irregular signed input values not periodic in a SIMD width or row stride.
+(def- sample ((i i64) (seed i64)) -> f64
+  (let* ((h (fxand (fx* (fx+ i seed) 2654435761) 4294967295))
+         (k (fxand (fxxor h (fxshr h 16)) 1023)))
+    (f64/ (f64 (fx- k 512)) 521.0)))
+
+;; Fill every element; this is an effectful loop, not a discarded map result.
+(def- fill! ((p i64) (i i64) (n i64) (f (fn (i64) f64))) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (putf p i (funcall f i)) (fill! p (fx+ i 1) n f))))
+
+;; Positive infinity without raising an exception in the harness.
+(def- inf () -> f64 (bits->f64 (u64 9218868437227405312)))
+
+;; Quiet NaN without raising an exception in the harness.
+(def- qnan () -> f64 (bits->f64 (u64 9221120237041090560)))
+
+;; The finite oracle never accepts NaN (even if both values are NaN).
+(def- worst-gap ((acc f64) (got f64) (want f64)) -> f64
+  (if (and (f64= acc acc) (f64= got got) (f64= want want))
+    (let* ((dif (f64- got want)) (gap (if (f64< dif 0.0) (f64- 0.0 dif) dif)))
+      (if (f64= gap gap) (if (f64> acc gap) acc gap) (inf)))
+    (inf)))
+
+;; Accumulate the maximum absolute discrepancy with an independent f64 reference.
+(def- compare! ((p i64) (i i64) (n i64) (ref (fn (i64) f64 !ffi)) (gap f64)) -> f64 !ffi
+  (if (fx>= i n) gap
+    (compare! p (fx+ i 1) n ref (worst-gap gap (getf p i) (funcall ref i)))))
+
+;; Compare DoRA on rows with mixed-sign magnitudes and row-distinct norms.
+(def- dora-case! ((a Api) (r i64) (n i64) (guard bool)) -> f64 !ffi
+  (let* ((count (fx* r n)) (ob (alloc count guard)) (xb (alloc count guard))
+         (mb (alloc r guard)) (nb (alloc r guard))
+         (o (Buf-data ob)) (x (Buf-data xb)) (m (Buf-data mb)) (q (Buf-data nb))
+         (eps (f32-bits->f64 (f64->f32-bits 0.027))))
+    (fill! x 0 count (lambda ((i i64)) -> f64 (sample i 17)))
+    (fill! m 0 r (lambda ((i i64)) -> f64 (if (fx= (fxand i 1) 0) -1.25 (sample i 21))))
+    (fill! q 0 r (lambda ((i i64)) -> f64 (f64+ 1.25 (sample i 47))))
+    (fill! o 0 count (lambda ((_i i64)) -> f64 (qnan)))
+    (if (fx= count 0) (putf o 0 81.0) 0)
+    (must! (fx= (dora! a r n eps (list o x m q)) 0) "DoRA status")
+    (must! (or (fx> count 0) (f64= (getf o 0) 81.0)) "empty DoRA wrote out")
+    (let ((gap (compare! o 0 count (lambda ((i i64)) -> f64
+                                    (let ((row (fx/ i n)))
+                                      (f64/ (f64* (getf x i) (getf m row)) (f64+ (getf q row) eps)))) 0.0)))
+      (release! ob) (release! xb) (release! mb) (release! nb)
+      gap)))
+
+;; Independent double-precision sigmoid for the fixtures and oracle.
+(def- sigmoid ((v f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 v)))))
+
+;; Round the saved sigmoid after reading the exact f32 gate values.
+(def- fill-sigmoid! ((sig i64) (g i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (putf sig i (sigmoid (getf g i))) (fill-sigmoid! sig g (fx+ i 1) n))))
+
+;; Check both SwiGLU gradients. The oracle recomputes sigmoid in f64 from g.
+(def- swi-case! ((a Api) (n i64) (guard bool)) -> f64 !ffi
+  (let* ((gb (alloc n guard)) (ub (alloc n guard)) (db (alloc n guard)) (sb (alloc n guard))
+         (dgb (alloc n guard)) (dub (alloc n guard)) (g (Buf-data gb)) (u (Buf-data ub))
+         (d (Buf-data db)) (sig (Buf-data sb)) (dg (Buf-data dgb)) (du (Buf-data dub)))
+    (fill! g 0 n (lambda ((i i64)) -> f64 (f64* 4.0 (sample i 37))))
+    (fill! u 0 n (lambda ((i i64)) -> f64 (sample i 41)))
+    (fill! d 0 n (lambda ((i i64)) -> f64 (sample i 53)))
+    (fill-sigmoid! sig g 0 n)
+    (fill! dg 0 n (lambda ((_i i64)) -> f64 (qnan)))
+    (fill! du 0 n (lambda ((_i i64)) -> f64 (qnan)))
+    (if (fx= n 0) (progn (putf dg 0 81.0) (putf du 0 81.0)) 0)
+    (must! (fx= (swi! a n (list dg du d g u sig)) 0) "SwiGLU status")
+    (must! (or (fx> n 0) (and (f64= (getf dg 0) 81.0) (f64= (getf du 0) 81.0))) "empty SwiGLU wrote out")
+    (let* ((gg (compare! dg 0 n (lambda ((i i64)) -> f64
+                                  (let* ((v (getf g i)) (s (sigmoid v)))
+                                    (f64* (f64* (getf d i) (getf u i)) (f64* s (f64+ 1.0 (f64* v (f64- 1.0 s))))))) 0.0))
+           (gap (compare! du 0 n (lambda ((i i64)) -> f64
+                                   (let ((v (getf g i))) (f64* (getf d i) (f64* v (sigmoid v))))) gg)))
+      (release! gb) (release! ub) (release! db) (release! sb) (release! dgb) (release! dub)
+      gap)))
+
+;; Sum a row moment for the f64 RMSNorm oracle without sharing the leaf's reduction or broadcasting.
+(def- sum-of ((i i64) (end i64) (f (fn (i64) f64 !ffi)) (acc f64)) -> f64 !ffi
+  (if (fx>= i end) acc (sum-of (fx+ i 1) end f (f64+ acc (funcall f i)))))
+
+;; Read the weighted upstream gradient in f64.
+(def- weighted-grad ((dy i64) (w i64) (i i64) (n i64)) -> f64 !ffi
+  (f64* (getf dy i) (getf w (fxmod i n))))
+
+;; Compute reference scales and Jacobian correction factors separately, in f64.
+(def- prepare-rms-ref! ((row i64) (r i64) (n i64) (eps f64) (inv i64) (proj i64) (dy i64) (x i64) (w i64)) -> i64 !ffi
+  (if (fx>= row r) 0
+    (let* ((start (fx* row n)) (end (fx+ start n))
+           (ss (sum-of start end (lambda ((i i64)) -> f64 (let ((v (getf x i))) (f64* v v))) 0.0))
+           (dot (sum-of start end (lambda ((i i64)) -> f64 (f64* (getf x i) (weighted-grad dy w i n))) 0.0))
+           (scale (f64/ 1.0 (f64sqrt (f64+ (f64/ ss (f64 n)) eps)))))
+      (ffi-write-f64 inv (fx* row 8) scale)
+      (ffi-write-f64 proj (fx* row 8) (f64* (f64/ dot (f64 n)) (f64* scale scale)))
+      (prepare-rms-ref! (fx+ row 1) r n eps inv proj dy x w))))
+
+;; Check dx and dw for a nonempty shape; dw ignores its initial contents.
+(def- rms-ref! ((r i64) (n i64) (eps f64) (dx i64) (dw i64) (dy i64) (x i64) (w i64)) -> f64 !ffi
+  (let* ((ib (alloc (fx* 2 r) nil)) (inv (Buf-data ib))
+         (ib2 (alloc (fx* 2 r) nil)) (proj (Buf-data ib2)))
+    (prepare-rms-ref! 0 r n eps inv proj dy x w)
+    (let* ((g (compare! dx 0 (fx* r n) (lambda ((i i64)) -> f64
+                                         (let ((ri (fx* 8 (fx/ i n))))
+                                           (f64* (ffi-read-f64 inv ri)
+                                                 (f64- (weighted-grad dy w i n) (f64* (getf x i) (ffi-read-f64 proj ri)))))) 0.0))
+           (gap (compare! dw 0 n (lambda ((j i64)) -> f64
+                                   (sum-of 0 r (lambda ((row i64)) -> f64
+                                                  (let ((i (fx+ (fx* row n) j)))
+                                                    (f64* (f64* (getf dy i) (getf x i)) (ffi-read-f64 inv (fx* row 8))))) 0.0)) g)))
+      (release! ib) (release! ib2)
+      gap)))
+
+;; Compare RMSNorm, including legitimate empty shapes that must leave dx and dw unchanged.
+(def- rms-case! ((a Api) (r i64) (n i64) (guard bool)) -> f64 !ffi
+  (let* ((count (fx* r n)) (xb (alloc count guard)) (dyb (alloc count guard)) (dxb (alloc count guard))
+         (wb (alloc n guard)) (dwb (alloc n guard))
+         (x (Buf-data xb)) (dy (Buf-data dyb)) (dx (Buf-data dxb)) (w (Buf-data wb)) (dw (Buf-data dwb))
+         (eps (f32-bits->f64 (f64->f32-bits 0.013))))
+    (fill! x 0 count (lambda ((i i64)) -> f64 (sample i 67)))
+    (fill! dy 0 count (lambda ((i i64)) -> f64 (sample i 71)))
+    (fill! w 0 n (lambda ((i i64)) -> f64 (sample i 89)))
+    (fill! dw 0 (if (fx= n 0) 1 n) (lambda ((_i i64)) -> f64 81.0))
+    (fill! dx 0 count (lambda ((_i i64)) -> f64 (qnan)))
+    (if (fx= count 0) (putf dx 0 81.0) 0)
+    (must! (fx= (rms! a r n eps (list dx dw dy x w)) 0) "RMSNorm status")
+    (let ((gap (if (fx= count 0)
+                 (progn
+                   (must! (f64= (getf dx 0) 81.0) "empty RMSNorm wrote dx")
+                   (compare! dw 0 (if (fx= n 0) 1 n) (lambda ((_i i64)) -> f64 81.0) 0.0))
+                 (rms-ref! r n eps dx dw dy x w))))
+      (release! xb) (release! dyb) (release! dxb) (release! wb) (release! dwb)
+      gap)))
+
+;; Run all residues through one full vector plus tail (17); run larger widths across block boundaries.
+(def- accuracy! ((a Api) (widths (list i64)) (guard bool)) -> i64 !ffi
+  (if (null widths) 0
+    (let* ((n (car widths)) (r 5) (gd (dora-case! a r n guard)) (gs (swi-case! a n guard)) (gr (rms-case! a r n guard)))
+      (must! (f64< gd 1.0e-5) (cat "DoRA f64 gap at width " (str n) ": " (str gd)))
+      (must! (f64< gs 1.0e-5) (cat "SwiGLU f64 gap at width " (str n) ": " (str gs)))
+      (must! (f64< gr 1.0e-5) (cat "RMSNorm f64 gap at width " (str n) ": " (str gr)))
+      (accuracy! a (cdr widths) guard))))
+
+;; Absolute value of an f64 scalar.
+(def- f64abs ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
+
+;; Check got matches want within tight relative tolerance, with absolute floor `floor` for cancellation to zero.
+(def- close-tol! ((got f64) (want f64) (tol f64) (floor f64) (what str)) -> i64
+  (let* ((fin (and (f64= got got) (f64= want want) (f64< (f64abs got) (inf)) (f64< (f64abs want) (inf))))
+         (aw (f64abs want))
+         (denom (cond ((f64> aw floor) aw) ((f64> floor 0.0) floor) (t 1.0)))
+         (rel (f64/ (f64abs (f64- got want)) denom)))
+    (must! (and fin (f64< rel tol))
+           (cat what " got=" (str got) " want=" (str want) " rel=" (str rel)))))
+
+;; Check got matches want within tight relative tolerance (fails on NaN/Inf).
+(def- close-rel! ((got f64) (want f64) (tol f64) (what str)) -> i64
+  (close-tol! got want tol 0.0 what))
+
+;; Verify every dx element of an extreme RMSNorm case against the f64 oracle.
+(def- check-dx-rel! ((dx i64) (inv i64) (proj i64) (dy i64) (x i64) (w i64)
+                     (i i64) (count i64) (n i64) (floor f64) (label str)) -> i64 !ffi
+  (if (fx>= i count) 0
+    (let* ((ri (fx* 8 (fx/ i n)))
+           (want (f64* (ffi-read-f64 inv ri)
+                       (f64- (weighted-grad dy w i n) (f64* (getf x i) (ffi-read-f64 proj ri))))))
+      (close-tol! (getf dx i) want 1.0e-4 floor (cat label " dx[" (str i) "]"))
+      (check-dx-rel! dx inv proj dy x w (fx+ i 1) count n floor label))))
+
+;; Verify every dw element of an extreme RMSNorm case against the f64 oracle.
+(def- check-dw-rel! ((dw i64) (inv i64) (dy i64) (x i64)
+                     (j i64) (r i64) (n i64) (label str)) -> i64 !ffi
+  (if (fx>= j n) 0
+    (let ((want (sum-of 0 r (lambda ((row i64)) -> f64
+                              (let ((i (fx+ (fx* row n) j)))
+                                (f64* (f64* (getf dy i) (getf x i)) (ffi-read-f64 inv (fx* row 8))))) 0.0)))
+      (close-rel! (getf dw j) want 1.0e-4 (cat label " dw[" (str j) "]"))
+      (check-dw-rel! dw inv dy x (fx+ j 1) r n label))))
+
+;; Run one extreme RMSNorm backward fixture and verify exact sample values plus f64 oracle parity.
+(def- rms-extreme-case! ((a Api) (r i64) (n i64) (eps-in f64) (dx-floor f64)
+                         (fx (fn (i64) f64)) (fdy (fn (i64) f64)) (fw (fn (i64) f64))
+                         (label str) (check-fn (fn (i64 i64) i64 !ffi))) -> i64 !ffi
+  (let* ((count (fx* r n)) (xb (alloc count nil)) (dyb (alloc count nil)) (dxb (alloc count nil))
+         (wb (alloc n nil)) (dwb (alloc n nil))
+         (x (Buf-data xb)) (dy (Buf-data dyb)) (dx (Buf-data dxb)) (w (Buf-data wb)) (dw (Buf-data dwb))
+         (eps (f32-bits->f64 (f64->f32-bits eps-in)))
+         (ib (alloc (fx* 2 r) nil)) (inv (Buf-data ib))
+         (ib2 (alloc (fx* 2 r) nil)) (proj (Buf-data ib2)))
+    (fill! x 0 count fx) (fill! dy 0 count fdy) (fill! w 0 n fw)
+    (fill! dx 0 count (lambda ((_i i64)) -> f64 (qnan)))
+    (fill! dw 0 n (lambda ((_i i64)) -> f64 (qnan)))
+    (must! (fx= (rms! a r n eps (list dx dw dy x w)) 0) (cat label " status"))
+    (prepare-rms-ref! 0 r n eps inv proj dy x w)
+    (funcall check-fn dx dw)
+    (check-dx-rel! dx inv proj dy x w 0 count n dx-floor label)
+    (check-dw-rel! dw inv dy x 0 r n label)
+    (release! ib) (release! ib2)
+    (release! xb) (release! dyb) (release! dxb) (release! wb) (release! dwb)
+    0))
+
+;; Verify RMSNorm backward matches scalar f64 under both overflow and catastrophic cancellation.
+(def- rms-extreme! ((a Api)) -> i64 !ffi
+  ;; Overflow 1: 1x16, x=2e19, w=1, dy=1 (0.5 every 3rd), eps=0.01 -> dw0=0.5, dx0=-1.5625e-20.
+  (rms-extreme-case! a 1 16 0.01 0.0
+    (lambda ((_i i64)) -> f64 2.0e19)
+    (lambda ((i i64)) -> f64 (if (fx= (fxmod i 3) 0) 0.5 1.0))
+    (lambda ((_i i64)) -> f64 1.0)
+    "overflow-1x16-2e19"
+    (lambda ((dx i64) (dw i64)) -> i64
+      (close-rel! (getf dw 0) 0.5 1.0e-5 "overflow-1x16 dw0")
+      (close-rel! (getf dx 0) -1.5625e-20 1.0e-3 "overflow-1x16 dx0")))
+  ;; Overflow 2: 1x256, x=1.2e18, w=1, dy=1 (0.5 every 3rd), eps=0.01 (sum overflows f32).
+  (rms-extreme-case! a 1 256 0.01 0.0
+    (lambda ((_i i64)) -> f64 1.2e18)
+    (lambda ((i i64)) -> f64 (if (fx= (fxmod i 3) 0) 0.5 1.0))
+    (lambda ((_i i64)) -> f64 1.0)
+    "overflow-1x256-1.2e18"
+    (lambda ((dx i64) (dw i64)) -> i64
+      (close-rel! (getf dw 0) 0.5 1.0e-5 "overflow-1x256 dw0")
+      (must! (and (f64< (getf dx 0) 0.0) (f64< (f64abs (getf dx 0)) 1.0e-18)) "overflow-1x256 dx0")))
+  ;; Overflow 3: 1x17, x=1, w=1, dy=2e38 (1e38 every 3rd), eps=0.01 -> dx0=-6.28e37.
+  (rms-extreme-case! a 1 17 0.01 0.0
+    (lambda ((_i i64)) -> f64 1.0)
+    (lambda ((i i64)) -> f64 (if (fx= (fxmod i 3) 0) 1.0e38 2.0e38))
+    (lambda ((_i i64)) -> f64 1.0)
+    "overflow-1x17-dy2e38"
+    (lambda ((dx i64) (dw i64)) -> i64
+      (close-rel! (getf dx 0) -6.28e37 1.0e-2 "overflow-1x17 dx0")
+      (must! (f64> (getf dw 0) 0.0) "overflow-1x17 dw0")))
+  ;; Overflow 4: 1x17, x=2e19, dy=2e19, w=1, eps=0.01 -> dx=0, dw=2e19.
+  ;; The exact f64 oracle leaves ~2e-16 cancellation noise (1e-16 relative to scale*q=1), so floor=1e-10.
+  (rms-extreme-case! a 1 17 0.01 1.0e-10
+    (lambda ((_i i64)) -> f64 2.0e19)
+    (lambda ((_i i64)) -> f64 2.0e19)
+    (lambda ((_i i64)) -> f64 1.0)
+    "overflow-1x17-both2e19"
+    (lambda ((dx i64) (dw i64)) -> i64
+      (must! (f64= (getf dx 0) 0.0) "overflow-both dx0=0")
+      (close-rel! (getf dw 0) 2.0e19 1.0e-5 "overflow-both dw0")))
+  ;; Cancellation: 1x256, x=1, w=1, dy = +1e8 (0..15), +1 (16..239), -1e8 (240..255), eps=1e-5 -> dx[20]=0.125008.
+  (rms-extreme-case! a 1 256 1.0e-5 0.0
+    (lambda ((_i i64)) -> f64 1.0)
+    (lambda ((i i64)) -> f64 (cond ((fx< i 16) 1.0e8) ((fx>= i 240) -1.0e8) (t 1.0)))
+    (lambda ((_i i64)) -> f64 1.0)
+    "cancel-1x256"
+    (lambda ((dx i64) (_dw i64)) -> i64
+      (must! (f64< (f64abs (f64- (getf dx 20) 0.125008)) 1.0e-5)
+             (cat "cancel-1x256 dx[20]=" (str (getf dx 20)) " want ~0.125008"))))
+  ;; Three magnitudes defeat a double-word f32 sum: 2^48 pushes 1.5*2^23 into the low word, which
+  ;; then loses every 0.25 in that lane. All f64 partial sums are exact.
+  (rms-extreme-case! a 1 256 1.0e-5 0.0
+    (lambda ((_i i64)) -> f64 1.0)
+    (lambda ((i i64)) -> f64 (cond ((fx< i 4) 281474976710656.0) ((fx= (fxand i -4) 16) 12582912.0)
+                                   ((fx= (fxand i -4) 224) -12582912.0) ((fx= (fxand i -4) 240) -281474976710656.0)
+                                   (t 0.25)))
+    (lambda ((_i i64)) -> f64 1.0)
+    "cancel-3-level"
+    (lambda ((dx i64) (_dw i64)) -> i64
+      (must! (f64< (f64abs (f64- (getf dx 40) 0.015627)) 1.0e-5) (cat "cancel-3-level dx[40]=" (str (getf dx 40))))))
+  ;; Narrow enough to stay on the vector path: lane totals cancel only in the final lane sum.
+  (rms-extreme-case! a 1 16 1.0e-5 0.0
+    (lambda ((_i i64)) -> f64 1.0)
+    (lambda ((i i64)) -> f64 (cond ((fx= i 0) 3000.0) ((fx= i 9) -3000.0) (t 0.001)))
+    (lambda ((_i i64)) -> f64 1.0)
+    "cancel-across-lanes"
+    (lambda ((_dx i64) (_dw i64)) -> i64 0))
+  ;; Also on the vector path: each lane cancels, so its low word holds most of the answer's digits.
+  (rms-extreme-case! a 1 64 1.0e-5 0.0
+    (lambda ((_i i64)) -> f64 1.0)
+    (lambda ((i i64)) -> f64 (cond ((fx< i 16) 1000.0) ((fx>= i 48) -1000.0) (t 0.001)))
+    (lambda ((_i i64)) -> f64 1.0)
+    "cancel-within-lane"
+    (lambda ((_dx i64) (_dw i64)) -> i64 0))
+  ;; Products near 1e-45 are subnormal, so the dot floor must send this row to the f64 path.
+  (rms-extreme-case! a 1 17 1.0e-37 0.0
+    (lambda ((_i i64)) -> f64 1.0e-15)
+    (lambda ((i i64)) -> f64 (if (fx= (fxand i 1) 0) 1.0e-30 2.0e-30))
+    (lambda ((_i i64)) -> f64 1.0)
+    "underflow-dot"
+    (lambda ((_dx i64) (_dw i64)) -> i64 0))
+  ;; Squares near 1e-45 are subnormal while the dot is not, so only the square floor can catch them.
+  (rms-extreme-case! a 1 17 (f32-bits->f64 1) 0.0
+    (lambda ((_i i64)) -> f64 3.0e-23)
+    (lambda ((i i64)) -> f64 (if (fx= (fxand i 1) 0) 1.0e8 2.0e8))
+    (lambda ((_i i64)) -> f64 1.0)
+    "underflow-sq"
+    (lambda ((_dx i64) (_dw i64)) -> i64 0))
+  ;; The least positive subnormal epsilon is valid, even when adding it rounds away.
+  (rms-extreme-case! a 1 17 (f32-bits->f64 1) 0.0
+    (lambda ((_i i64)) -> f64 1.0)
+    (lambda ((i i64)) -> f64 (if (fx= (fxand i 1) 0) 1.0 2.0))
+    (lambda ((_i i64)) -> f64 1.0)
+    "subnormal-epsilon"
+    (lambda ((dx i64) (dw i64)) -> i64
+      (close-rel! (getf dx 0) (f64/ -8.0 17.0) 1.0e-5 "subnormal eps dx0")
+      (close-rel! (getf dw 0) 1.0 1.0e-5 "subnormal eps dw0"))))
+
+;; Return a pointer list with exactly one entry substituted.
+(def- replace-at ((p (list i64)) (i i64) (v i64)) -> (list i64)
+  (if (fx= i 0) (cons v (cdr p)) (cons (car p) (replace-at (cdr p) (fx- i 1) v))))
+
+;; Reject NULL in every position starting from a valid call that succeeds when nonempty.
+(def- null-args! ((run (fn ((list i64)) i64 !ffi)) (p (list i64)) (i i64)) -> i64 !ffi
+  (if (fx>= i (length p)) 0
+    (progn (must! (fx= (funcall run (replace-at p i 0)) -1) (cat "NULL argument " (str i)))
+           (null-args! run p (fx+ i 1)))))
+
+;; Build a non-overlapping pointer list with operand `i` at `buf+256` and every other operand at `buf+512+k*80`.
+(def- edge-ptrs ((buf i64) (k i64) (n i64) (i i64)) -> (list i64) !ffi
+  (if (fx>= k n) nil
+    (cons (ffi-ptr-add buf (if (fx= k i) 256 (fx+ 512 (fx* k 80))))
+          (edge-ptrs buf (fx+ k 1) n i))))
+
+;; Test one (output o, operand i) pair bidirectionally: exact adjacent neighbours succeed (0),
+;; while 1-byte and 1-element overlaps on BOTH sides and exact alias reject (-1) without writing.
+(def- edge-pair! ((label str) (run (fn ((list i64)) i64 !ffi)) (buf i64) (n i64)
+                  (o i64) (ob i64) (i i64) (bb i64)) -> i64 !ffi
+  (let* ((base (edge-ptrs buf 0 n i)) (at (ffi-ptr-add buf 256)))
+    (must! (fx= (funcall run (replace-at base o (ffi-ptr-add at (fx- 0 ob)))) 0) (cat label " adj-left"))
+    (must! (fx= (funcall run (replace-at base o (ffi-ptr-add at bb))) 0) (cat label " adj-right"))
+    (fill! buf 0 256 (lambda ((_j i64)) -> f64 3.0))
+    (must! (fx= (funcall run (replace-at base o (ffi-ptr-add at (fx+ (fx- 0 ob) 1)))) -1) (cat label " neg-1b"))
+    (must! (fx= (funcall run (replace-at base o (ffi-ptr-add at (fx+ (fx- 0 ob) 4)))) -1) (cat label " neg-last-elem"))
+    (must! (fx= (funcall run (replace-at base o at)) -1) (cat label " exact-alias"))
+    (must! (fx= (funcall run (replace-at base o (ffi-ptr-add at (fx- bb 4)))) -1) (cat label " pos-last-elem"))
+    (must! (fx= (funcall run (replace-at base o (ffi-ptr-add at (fx- bb 1)))) -1) (cat label " pos-1b"))
+    (must! (f64= (compare! buf 0 256 (lambda ((_j i64)) -> f64 3.0) 0.0) 0.0) (cat label " wrote on reject"))
+    0))
+
+;; Check bidirectional multi-row last-element overlap for one output against all other operands.
+(def- edge-out! ((label str) (run (fn ((list i64)) i64 !ffi)) (buf i64)
+                 (sizes (list i64)) (o i64) (i i64)) -> i64 !ffi
+  (let ((n (length sizes)))
+    (cond ((fx>= i n) 0)
+          ((fx= o i) (edge-out! label run buf sizes o (fx+ i 1)))
+          (t (edge-pair! (cat label ":" (str o) "/" (str i)) run buf n o (nth o sizes) i (nth i sizes))
+             (edge-out! label run buf sizes o (fx+ i 1))))))
+
+;; All three shapes must reject a negative or oversized dimension using widely-spaced non-overlapping pointers.
+(def- bad-dim! ((a Api) (v i64) (dp (list i64)) (sp (list i64)) (rp (list i64))) -> i64 !ffi
+  (must! (and (fx= (dora! a v 0 1.0 dp) -1) (fx= (dora! a 0 v 1.0 dp) -1)
+              (fx= (dora! a v 1 1.0 dp) -1) (fx= (dora! a 1 v 1.0 dp) -1)
+              (fx= (swi! a v sp) -1)
+              (fx= (rms! a v 0 1.0 rp) -1) (fx= (rms! a 0 v 1.0 rp) -1)
+              (fx= (rms! a v 1 1.0 rp) -1) (fx= (rms! a 1 v 1.0 rp) -1))
+         (cat "dimension rejected: " (str v))))
+
+;; Reject every invalid epsilon in both a nonempty call and an empty call.
+(def- bad-eps! ((a Api) (bad (list f64)) (dp (list i64)) (rp (list i64))) -> i64 !ffi
+  (if (null bad) 0
+    (let ((e (car bad)))
+      (must! (and (fx= (dora! a 0 4 e dp) -1) (fx= (dora! a 4 4 e dp) -1)
+                  (fx= (rms! a 4 0 e rp) -1) (fx= (rms! a 4 4 e rp) -1)) "invalid epsilon")
+      (bad-eps! a (cdr bad) dp rp))))
+
+;; Build a list of n synthetic canonical pointers starting at 16 TiB, spaced by 16 GiB (zero overlap for 2^30+1).
+(def- wide-ptrs ((i i64) (n i64)) -> (list i64)
+  (if (fx>= i n) nil
+    (cons (fx+ 17592186044416 (fx* i 17179869184)) (wide-ptrs (fx+ i 1) n))))
+
+;; Validate all public bounds before any work, and leave every buffer bit untouched on rejection.
+(def- rejects! ((a Api)) -> i64 !ffi
+  (let* ((b (alloc 256 nil)) (p (Buf-data b)) (max-dim 1073741824) (big (fx+ max-dim 1))
+         (p1 (ffi-ptr-add p 128)) (p2 (ffi-ptr-add p 256)) (p3 (ffi-ptr-add p 384))
+         (p4 (ffi-ptr-add p 512)) (p5 (ffi-ptr-add p 640))
+         (dp (list p p1 p2 p3)) (rp (list p p1 p2 p3 p4)) (ptrs (list p p1 p2 p3 p4 p5))
+         (wptrs (wide-ptrs 0 6))
+         (wdp (list (nth 0 wptrs) (nth 1 wptrs) (nth 2 wptrs) (nth 3 wptrs)))
+         (wrp (list (nth 0 wptrs) (nth 1 wptrs) (nth 2 wptrs) (nth 3 wptrs) (nth 4 wptrs))))
+    ;; Start every rejection family from valid non-overlapping calls that succeed.
+    (fill! p 0 256 (lambda ((_i i64)) -> f64 3.0))
+    (must! (and (fx= (dora! a 3 5 1.0 dp) 0) (fx= (swi! a 5 ptrs) 0) (fx= (rms! a 3 5 1.0 rp) 0))
+           "valid baseline calls must succeed")
+    (fill! p 0 256 (lambda ((_i i64)) -> f64 3.0))
+    (null-args! (lambda ((q (list i64))) -> i64 (dora! a 0 5 1.0 q)) dp 0)
+    (null-args! (lambda ((q (list i64))) -> i64 (dora! a 3 5 1.0 q)) dp 0)
+    (null-args! (lambda ((q (list i64))) -> i64 (swi! a 0 q)) ptrs 0)
+    (null-args! (lambda ((q (list i64))) -> i64 (swi! a 5 q)) ptrs 0)
+    (null-args! (lambda ((q (list i64))) -> i64 (rms! a 3 0 1.0 q)) rp 0)
+    (null-args! (lambda ((q (list i64))) -> i64 (rms! a 3 5 1.0 q)) rp 0)
+    (bad-eps! a (list 0.0 -0.0 -1.0 (inf) (qnan)) dp rp)
+    (must! (f64= (compare! p 0 256 (lambda ((_i i64)) -> f64 3.0) 0.0) 0.0) "NULL/eps reject wrote memory")
+    ;; Valid non-overlapping synthetic pointers isolate dimension bounds from overlap/wrap checks.
+    (must! (and (fx= (dora! a 0 max-dim 1.0 wdp) 0) (fx= (dora! a max-dim 0 1.0 wdp) 0)
+                (fx= (rms! a 0 max-dim 1.0 wrp) 0) (fx= (rms! a max-dim 0 1.0 wrp) 0))
+           "2^30 empty dimension must be valid")
+    (bad-dim! a -1 wdp wptrs wrp)
+    (bad-dim! a big wdp wptrs wrp)
+    ;; Multi-row (3x5) bidirectional last-element overlap checks for every kernel and operand pair.
+    ;; DoRA: out=60B, x=60B, mag=12B, norm=12B.
+    (edge-out! "dora" (lambda ((q (list i64))) -> i64 (dora! a 3 5 1.0 q)) p (list 60 60 12 12) 0 0)
+    ;; SwiGLU: n=5 -> every operand is 20B.
+    (edge-out! "swi-dg" (lambda ((q (list i64))) -> i64 (swi! a 5 q)) p (list 20 20 20 20 20 20) 0 0)
+    (edge-out! "swi-du" (lambda ((q (list i64))) -> i64 (swi! a 5 q)) p (list 20 20 20 20 20 20) 1 0)
+    ;; RMSNorm: dx=60B, dw=20B, dy=60B, x=60B, w=20B.
+    (edge-out! "rms-dx" (lambda ((q (list i64))) -> i64 (rms! a 3 5 1.0 q)) p (list 60 20 60 60 20) 0 0)
+    (edge-out! "rms-dw" (lambda ((q (list i64))) -> i64 (rms! a 3 5 1.0 q)) p (list 60 20 60 60 20) 1 0)
+    (release! b)))
+
+;; Call the byte-range helper without converting u64 addresses to signed fixnums.
+(def- overlap ((a Api) (p int) (pn i64) (q int) (qn i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (Api-overlap a) (u64 p) pn (u64 q) qn))
+
+;; Exercise unsigned range ordering across the sign bit and reject either endpoint wrapping.
+(def- overlap! ((a Api)) -> i64 !ffi
+  (must! (and (fx= (overlap a 20 8 16 4) 0) (fx= (overlap a 16 4 20 8) 0)
+              (fx= (overlap a 16 4 19 1) 1) (fx= (overlap a 17 1 16 4) 1)
+              (fx= (overlap a 16 8 18 0) 0) (fx= (overlap a 18 0 16 8) 0)
+              (fx= (overlap a 9223372036854775804 8 9223372036854775808 4) 1)
+              (fx= (overlap a 9223372036854775808 4 9223372036854775804 8) 1)
+              (fx= (overlap a 18446744073709551600 16 0 8) -1)
+              (fx= (overlap a 0 8 18446744073709551600 17) -1)
+              (fx= (overlap a 12 0 18446744073709551600 17) -1)) "unsigned half-open overlap"))
+
+;; Clear and read FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW (Linux x86-64 fenv.h).
+(def- clear! ((a Api)) -> i64 !ffi
+  (must! (fx= (call-c-fn (c-fn (i32) -> i32) (Api-clear a) 13) 0) "feclearexcept"))
+
+;; Nonzero bits identify exceptions raised by the kernel, before examining its results.
+(def- flags ((a Api)) -> i64 !ffi (call-c-fn (c-fn (i32) -> i32) (Api-flags a) 13))
+
+;; Read an f32 NaN by bits, separate from the finite error metric.
+(def- nan-at? ((p i64) (i i64)) -> bool !ffi
+  (fx> (fxand (ffi-read-u32 p (fx* i 4)) 2147483647) 2139095040))
+
+;; Exercise active infinities and quiet NaNs in one full vector followed by a one-lane tail.
+(def- specials! ((a Api) (native-fenv bool)) -> i64 !ffi
+  (let* ((b (alloc 192 nil)) (p (Buf-data b)) (q (ffi-ptr-add p 128)) (r (ffi-ptr-add p 256))
+         (s (ffi-ptr-add p 384)) (v (ffi-ptr-add p 512)) (w (ffi-ptr-add p 640))
+         (infinity (inf)) (nan (qnan)))
+    (must! (not (f64< (worst-gap 0.0 nan 0.0) 1.0e-5)) "finite oracle must fail on NaN")
+    (fill! p 0 192 (lambda ((_i i64)) -> f64 2.0))
+    (putf r 0 infinity)
+    (clear! a)
+    (must! (fx= (dora! a 1 17 1.0 (list p q r s)) 0) "DoRA Inf status")
+    (must! (fx= (flags a) 0) "DoRA inactive Inf*0 must not raise FE_INVALID")
+    (must! (fx= (ffi-read-u32 p 64) 2139095040) "DoRA positive Inf must propagate through tail")
+    (putf q 16 nan)
+    (must! (and (fx= (dora! a 1 17 1.0 (list p q r s)) 0) (nan-at? p 16)) "DoRA NaN propagation")
+    (putf q 16 2.0) (putf r 0 1.0) (putf s 0 -1.0)
+    (clear! a)
+    (must! (fx= (dora! a 1 17 1.0 (list p q r s)) 0) "DoRA divide-by-zero status")
+    (must! (or (not native-fenv) (fx= (flags a) 4)) "DoRA real divide by zero must not also raise FE_INVALID")
+    (putf r 0 3.0e38) (putf s 0 0.0)
+    (clear! a)
+    (must! (fx= (dora! a 1 17 1.0 (list p q r s)) 0) "DoRA overflow status")
+    (must! (or (not native-fenv) (fx= (flags a) 8)) "DoRA real overflow must raise only FE_OVERFLOW of the three flags")
+    (putf r 0 infinity) (putf q 16 0.0)
+    (clear! a)
+    (must! (fx= (dora! a 1 17 1.0 (list p q r s)) 0) "DoRA invalid status")
+    (must! (or (not native-fenv) (fx= (flags a) 1)) "DoRA active Inf*0 must raise FE_INVALID")
+    (fill! p 0 192 (lambda ((_i i64)) -> f64 0.5))
+    (putf r 16 infinity) (putf s 15 nan)
+    (clear! a)
+    (must! (fx= (swi! a 17 (list p q r s v w)) 0) "SwiGLU special status")
+    (must! (fx= (flags a) 0) "SwiGLU inactive lanes raised a floating-point exception")
+    (must! (and (nan-at? p 15) (nan-at? q 15) (fx= (ffi-read-u32 p 64) 2139095040)
+                (fx= (ffi-read-u32 q 64) 2139095040)) "SwiGLU NaN/Inf propagation")
+    ;; Infinite dy yields an infinite projection and -Inf dx except where Inf - Inf is active.
+    (putf r 16 0.5) (putf r 0 infinity) (putf s 15 0.5)
+    (must! (and (fx= (rms! a 1 17 0.01 (list p q r s w)) 0) (nan-at? p 0)
+                (fx= (ffi-read-u32 p 64) 4286578688) (fx= (ffi-read-u32 q 0) 2139095040)) "RMSNorm Inf propagation")
+    (putf r 0 0.5) (putf s 16 nan)
+    (must! (and (fx= (rms! a 1 17 0.01 (list p q r s w)) 0) (nan-at? p 0) (nan-at? p 16) (nan-at? q 16)) "RMSNorm NaN propagation")
+    (clear! a)
+    (must! (fx= (rms! a 1 17 0.01 (list p q r s w)) 0) "RMSNorm quiet NaN status")
+    (must! (fx= (flags a) 0) "RMSNorm quiet NaN tail raised a floating-point exception")
+    ;; Finite q can overflow a provisional f32 row sum. The exact fallback and masked
+    ;; pass 2 must not turn padded x=0 into an invalid infinite-projection product.
+    (fill! r 0 17 (lambda ((_i i64)) -> f64 2.0e38))
+    (fill! s 0 17 (lambda ((_i i64)) -> f64 1.0))
+    (fill! w 0 17 (lambda ((_i i64)) -> f64 1.0))
+    (clear! a)
+    (must! (fx= (rms! a 1 17 0.01 (list p q r s w)) 0) "RMSNorm overflow status")
+    (must! (fx= (fxand (flags a) 5) 0) "RMSNorm inactive lanes raised FE_INVALID or FE_DIVBYZERO")
+    (clear! a)
+    (release! b)))
+
+;; Load a fresh kernel object, assert its dispatch decision and exercise every check in the selected arm.
+(def- arm! ((path str) (expected i64) (math i64) (native-fenv bool)) -> i64 (!ffi !io)
+  (let ((h (c-dlopen path 2)))
+    (must! (not (= h 0)) (cat "dlopen " path))
+    (let* ((has (entry h "v512_lora_has_avx512")) (actual (call-c-fn (c-fn () -> i64) has))
+           (a (make-Api (entry h "v512_dora_rescale_f32") (entry h "v512_swiglu_bwd_f32") (entry h "v512_rmsnorm_bwd_f32")
+                (entry h "v512_lora_check_overlap") (entry math "feclearexcept") (entry math "fetestexcept"))))
+      (must! (fx= actual expected) (cat "dispatch expected " (str expected) ", got " (str actual)))
+      (accuracy! a (list 0 1 15 16 17 128 255 256 257 4096) nil)
+      (accuracy! a (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17) t)
+      (must! (and (f64= (dora-case! a 0 17 t) 0.0) (f64= (rms-case! a 0 17 t) 0.0)) "empty batch")
+      (rms-extreme! a) (overlap! a) (rejects! a) (specials! a native-fenv))
+    (must! (fx= (c-dlclose h) 0) "close kernels")
+    (print (if (fx= expected 1) "[PASS] AVX-512 parity" "[PASS] scalar fallback parity"))
+    0))
+
+;; Copy the old environment value before setenv() can invalidate its pointer.
+(def- saved-env () -> (? str) !ffi
+  (let ((p (c-getenv "ALIEN_NO_AVX512")))
+    (if (= p 0) nil (ffi-read-cstr p (fx+ 1 (c-strlen p))))))
+
+;; Distinguish unset from empty, and restore arbitrary non-override values verbatim.
+(def- env! ((v (? str))) -> i64 !ffi
+  (must! (fx= (if (stringp v) (c-setenv "ALIEN_NO_AVX512" v 1) (c-unsetenv "ALIEN_NO_AVX512")) 0) "set/restore environment"))
+
+;; True when token `want` appears as an exact whitespace-separated entry in `flags`.
+(def- has-flag? ((flags (list str)) (want str)) -> bool
+  (cond ((null flags) nil)
+        ((equal (car flags) want) t)
+        (t (has-flag? (cdr flags) want))))
+
+;; Extract whitespace-separated CPU feature tokens from the first flags line in `/proc/cpuinfo`.
+(def- cpu-flags ((lines (list str))) -> (list str)
+  (cond ((null lines) nil)
+        ((and (s/starts-with (car lines) "flags") (fx>= (s/index-of (car lines) ":") 0))
+         (let* ((line (car lines)) (pos (fx+ (s/index-of line ":") 1)))
+           (s/split-ws (sub line pos (len line)))))
+        (t (cpu-flags (cdr lines)))))
+
+;; True when `tokens` includes all AVX-512 features required by the kernel leaves.
+(def- flags-have-wide? ((flags (list str))) -> bool
+  (and (has-flag? flags "avx512f") (has-flag? flags "avx512bw") (has-flag? flags "avx512dq")
+       (has-flag? flags "avx512vl") (has-flag? flags "avx2") (has-flag? flags "fma")))
+
+;; Linux exposes usable x86 features in /proc/cpuinfo. This is independent of the leaf's probe.
+(def- has-wide? () -> bool !fs-ro
+  (flags-have-wide? (cpu-flags (s/split-lines (read-file "/proc/cpuinfo")))))
+
+;; Restore the environment even if an Alien assertion fails in one arm. Returns t when AVX-512 was skipped.
+(def- both! ((on str) (off str) (fallback-only bool)) -> bool (!ffi !io !fs-ro !try)
+  (must! (flags-have-wide? (cpu-flags (list "flags\t: fma avx2 avx512f avx512bw avx512dq avx512vl")))
+         "cpu flag parser must accept final flag without trailing space")
+  (must! (not (flags-have-wide? (cpu-flags (list "flags\t: fma avx2 avx512f avx512bw avx512dq avx512vl_extra"))))
+         "cpu flag parser must match exact tokens")
+  (let* ((old (saved-env)) (math (c-dlopen "libm.so.6" 2)) (wide (and (not fallback-only) (has-wide?)))
+         (skipped (and (not fallback-only) (not wide))))
+    (must! (not (= math 0)) "dlopen libm")
+    (let ((result (xa-try (lambda ()
+                            (if fallback-only 0
+                              (if wide (progn (env! nil) (arm! on 1 math t))
+                                (progn (print "[SKIP] simd_v512_lora: AVX-512 unavailable") 0)))
+                            (env! "1")
+                            (arm! off 0 math (not fallback-only))))))
+      (env! old)
+      (must! (equal old (saved-env)) "environment not restored exactly")
+      (must! (fx= (c-dlclose math) 0) "close libm")
+      (if (eq (at result 0) 'ok) skipped (error (at result 1))))))
+
+;; Run a bounded build step (60 s limit) and preserve both output streams on failure.
+(def- step! ((argv (list str))) -> i64 (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (must! (fx= (at r 0) 0) (cat (car argv) " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2)))))
+
+;; Compile and verify one object, then link two copies to isolate probe state. Returns t when AVX-512 was skipped.
+(def- build-and-test! ((alien str) (cc (list str)) (dir str) (opt str)) -> bool (!io !exec !ffi !fs-ro !try)
+  (let ((obj (cat dir "/" opt ".o")) (on (cat dir "/" opt "-on.so")) (off (cat dir "/" opt "-off.so")))
+    (step! (list alien "--file" "ext/ml/rt_aln/cpu/simd/simd_v512_lora.als" "--target" "x86-64-linux"
+                 opt "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! (append cc (list "-shared" "-Wl,-z,defs" "-o" on obj)))
+    (step! (append cc (list "-shared" "-Wl,-z,defs" "-o" off obj)))
+    (print (cat "[PASS] " opt " --verify-ir"))
+    (both! on off nil)))
+
+;; Run the compiled suite on Linux x86-64, or a prebuilt pair under an external instrument.
+(def main () -> i64 (!io !exec !ffi !fs-ro !try)
+  (let* ((args (cdr (sys-argv))) (arg (car args)) (alien (sh/getenv-or "ALIEN" "build/alien")))
+    (cond
+      ((equal arg "--prebuilt") (progn (both! (nth 1 args) (nth 2 args) nil) 0))
+      ((equal arg "--fallback-only") (progn (both! "" (nth 1 args) t) 0))
+      ((not (equal (s/trim (at (sh/exec-timeout 60 nil (list "uname" "-sm") "") 1)) "Linux x86_64"))
+       (print "[SKIP-SUITE] simd_v512_lora: requires Linux x86-64") 0)
+      ((not (sh/exec-p alien)) (print "[SKIP-SUITE] simd_v512_lora: alien not found") 0)
+      (t (let ((cc (ch/cc-command)))
+           (if (null cc) (progn (print "[SKIP-SUITE] simd_v512_lora: C linker not found") 0)
+             (sh/with-temp-dir "v512-lora" (lambda ((dir str)) -> i64
+                                            (let ((s1 (build-and-test! alien cc dir "-O1"))
+                                                  (s2 (build-and-test! alien cc dir "-O2")))
+                                              (print (if (or s1 s2)
+                                                       "[PASS-WITH-SKIPS] simd_v512_lora"
+                                                       "[PASS] simd_v512_lora"))
+                                              0)))))))))
