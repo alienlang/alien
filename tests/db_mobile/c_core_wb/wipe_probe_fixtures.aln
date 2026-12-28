@@ -1,8 +1,8 @@
-;;; Encode the native wipe probe's create and write requests without a C fixture builder.
+;;; Create and write requests of the native white-box drivers.
 (module wipe_probe_fixtures
   (import result :as res)
   (import db_mobile.proto :as p)
-  (export render)
+  (export create-request write-request)
 
   ;; Express a non-null scalar column in the ADMQ CREATE schema.
   (def- column ((id i64) (name str) (kind i64)) -> p/Mv
@@ -29,27 +29,14 @@
            (insert (p/MvList (vec (p/MvInt 1) (p/MvInt 1) (p/MvList (vec key row))))))
       (p/MvList (vec (p/MvList (vec insert)) (p/MvInt 104857600)))))
 
-  ;; Render raw bytes as a C initializer without repeatedly copying prefixes.
-  (def- emit-bytes ((out !strbuf) (raw str) (i i64)) -> !strbuf
-    (if (fx= i (len raw)) (strbuf-push-str! out "},\n")
-      (emit-bytes (strbuf-push-str! out (cat (str (byte raw i)) ",")) raw (fx+ i 1))))
-
-  ;; Use the production encoder and return an unmistakably invalid build if encoding fails.
-  (def- emit ((out !strbuf) (op i64) (body p/Mv)) -> !strbuf
+  ;; Frame body with the production encoder; an encoding error ends the driver.
+  (def- request ((op i64) (body p/Mv)) -> str
     (match (p/admq-encode op body)
-      ((res/Ok raw) (emit-bytes (strbuf-push-str! out "{") raw 0))
-      ((res/Err _) (strbuf-push-str! out "#error invalid wipe fixture\n"))))
+      ((res/Ok raw) raw)
+      ((res/Err _) (error "wipe_probe_fixtures: invalid request"))))
 
-  ;; Prebuild each of the twelve numbered requests using the same layout.
-  (def- emit-writes ((out !strbuf) (pk i64)) -> !strbuf
-    (if (fx> pk 12) (strbuf-push-str! out "};\n")
-      (emit-writes (emit out (p/OP-WRITE) (write-body pk)) (fx+ pk 1))))
+  ;; The ADMQ request that creates the table.
+  (def create-request () -> str (request (p/OP-CREATE) (create-body)))
 
-  ;; Supply fixed fixtures to an instrumented native allocator/deallocator probe.
-  (def render () -> str
-    (let* (((out !strbuf) (strbuf-new 6000))
-           ((create !strbuf) (emit (strbuf-push-str! out "static const uint8_t wp_create[][512] = {\n")
-                                   (p/OP-CREATE) (create-body)))
-           ((writes !strbuf) (strbuf-push-str! create "};\nstatic const uint8_t wp_writes[12][128] = {\n")))
-      (strbuf-to-str (emit-writes writes 1))))
-)
+  ;; The ADMQ request that writes row pk.
+  (def write-request ((pk i64)) -> str (request (p/OP-WRITE) (write-body pk))))

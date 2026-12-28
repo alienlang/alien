@@ -1,0 +1,34 @@
+;;; tests/db_mobile/c_core_wb/wb_fuzz_smoke_suite.aln -- Driver of the libFuzzer entry c_hostile_fuzz_entry.als. Its argument
+;;; selects one case; c_core_suite.aln has the exit status that each must end with.
+
+(import adm_test_ffi :as tf)
+
+(extern-c c-fuzz "LLVMFuzzerTestOneInput" ((data c-ptr) (size u64)) -> i32)
+(extern-c c-key-new "pthread_key_create" ((key c-ptr) (free c-ptr)) -> i32)
+(extern-c c-key-del "pthread_key_delete" ((key u32)) -> i32)
+
+;; Take every thread key that is left; the last one stays in k.
+(def- take-keys ((k int)) -> i64 !ffi (if (fx= (c-key-new k 0) 0) (take-keys k) 0))
+
+;; Exhaust the thread keys, optionally returning one, and release the output buffer before running the fuzzer.
+(def- exhaust-keys ((return-one bool)) -> i64 !ffi
+  (let ((k (tf/xalloc 4)))
+    (take-keys k)
+    (if return-one (c-key-del (ffi-read-u32 k 0)) nil)
+    (tf/xfree k)))
+
+;; Run the bytes of s.
+(def- run-str ((s str)) -> i64 !ffi
+  (let ((b (ffi-alloc-buf (fx+ (len s) 1)))) (if (equal s "") nil (ffi-write-bytes b (len s) s)) (c-fuzz b (len s))))
+
+;; Entry point: "null" passes a null pointer, "no-start" takes every thread key first, so that the library cannot start, "late-start"
+;; gives one of them back, "one" runs a small input, and "all" the accepted ones: none, short, a mountinfo line and over 1 MiB.
+;; Returns the sum of the results.
+(def main () -> i64 (!io !ffi)
+  (let ((mode (nth 1 (sys-argv))))
+    (cond ((equal mode "null") (c-fuzz 0 1))
+          ((equal mode "one") (run-str "ADMN"))
+          ((equal mode "no-start") (exhaust-keys nil) (run-str "ADMN"))
+          ((equal mode "late-start") (exhaust-keys t) (run-str "ADMN"))
+          (t (fx+ (fx+ (run-str "") (run-str "ADMN"))
+                  (fx+ (run-str "24 1 8:1 / / rw - ext4 /dev/sda1 rw\n") (c-fuzz (ffi-alloc-buf 1048577) 1048577)))))))

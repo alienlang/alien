@@ -1,0 +1,468 @@
+;;; tests/db_mobile/c_core_wb/wb_leaf_unit.aln -- Unit and edge cases of adm_{core,store}_leaf_s through their C ABI (Waves 1
+;;; to 2C). Every check has the number that a failure reports. wb_leaf_unit_store.aln has the later waves.
+
+(module wb_leaf_unit
+  (import adm_test_ffi :as tf)
+  (import wb_base :only (raw z raws bs qs us q qi wq! wd! wb! ws! at+ q= str= crc crcu each upto steps))
+  (export chk-suspect chk-tables chk-parsers chk-enc chk-store chk-w2c i64-max i64-min)
+
+  (extern-c parse-open-end-resp "adm_s_parse_open_end_resp" ((body-base c-ptr) (body-len i64) (out c-ptr)) -> i64)
+  (extern-c parse-rotate-resp "adm_s_parse_rotate_resp" ((body-base c-ptr) (body-len i64) (out c-ptr)) -> i64)
+  (extern-c parse-sync-resp "adm_s_parse_sync_resp" ((body-base c-ptr) (body-len i64) (mode i64) (out c-ptr)) -> i64)
+  (extern-c suspect-log-hdr-ok "adm_s_suspect_log_hdr_ok" ((buf-base c-ptr) (buf-len i64) (calc-hdr-crc i64)) -> i64)
+  (extern-c suspect-log-next-cand "adm_s_suspect_log_next_cand"
+            ((buf-base c-ptr) (buf-len i64) (start-off i64) (out c-ptr)) -> i64)
+  (extern-c adme-log-hdr-valid "adm_s_adme_log_hdr_valid" ((hdr-base c-ptr) (hdr-len i64) (calc-crc i64)) -> i64)
+  (extern-c cstr64-ht-reindex "adm_s_cstr64_ht_reindex"
+            ((items-base c-ptr) (items-len i64) (cnt i64) (stride i64) (ht c-ptr) (ht-cap i64)) -> i64)
+  (extern-c cstr64-ht-probe "adm_s_cstr64_ht_probe"
+            ((items-base c-ptr) (items-len i64) (ht c-ptr) (name-base c-ptr) (name-len i64) (cfg i64)) -> i64)
+  (extern-c quar-mark "adm_s_quar_mark"
+            ((tab-base c-ptr) (tab-len i64) (enc-name-base c-ptr) (enc-name-len i64) (ed-id-base c-ptr) (ed-id-len i64)) -> i64)
+  (extern-c quar-has "adm_s_quar_has"
+            ((tab-base c-ptr) (tab-len i64) (enc-name-base c-ptr) (enc-name-len i64) (ed-id-base c-ptr) (ed-id-len i64)) -> i64)
+  (extern-c inproc-lock-op "adm_s_inproc_lock_op"
+            ((locks-base c-ptr) (locks-len i64) (enc-name-base c-ptr) (enc-name-len i64) (mode i64)) -> i64)
+  (extern-c early-flush-op "adm_s_early_flush_op"
+            ((tab-base c-ptr) (tab-len i64) (fname-base c-ptr) (fname-len i64) (new-seq i64) (mode i64)) -> i64)
+  (extern-c log-ledger-op "adm_s_log_ledger_op"
+            ((logs-base c-ptr) (logs-len i64) (log-seq i64) (active-seq i64) (init-off i64) (mode i64)) -> i64)
+  (extern-c vec-heap-op "adm_s_vec_heap_op"
+            ((entries-base c-ptr) (entries-len i64) (cnt i64) (sid i64) (mode i64) (out-old c-ptr)) -> i64)
+  (extern-c mapped-find-name "adm_s_mapped_find_name"
+            ((segs-base c-ptr) (segs-len i64) (cnt i64) (name-base c-ptr) (name-len i64)) -> i64)
+  (extern-c mapped-find-sid "adm_s_mapped_find_sid"
+            ((segs-base c-ptr) (segs-len i64) (cnt i64) (sid i64) (any-vec i64)) -> i64)
+  (extern-c admq-enc-small "adm_s_admq_enc_small"
+            ((dst-base c-ptr) (dst-len i64) (op i64) (kind i64) (a0 i64) (a1 i64)) -> i64)
+  (extern-c admq-enc-op "adm_s_admq_enc_op"
+            ((dst-base c-ptr) (dst-len i64) (op-mode i64) (vals c-ptr) (s-base c-ptr) (s-len i64)) -> i64)
+  (extern-c frame-single-slot-select "adm_s_frame_single_slot_select"
+            ((slot-alloc-base c-ptr) (slot-alloc-len i64) (slot-idx i64)) -> i64)
+  (extern-c mv-copy-cstr-list "adm_s_mv_copy_cstr_list"
+            ((body-base c-ptr) (body-len i64) (pos i64) (cnt i64) (dst-base c-ptr) (dst-len i64)) -> i64)
+  (extern-c parse-inspect-hdr "adm_s_parse_inspect_hdr"
+            ((body-base c-ptr) (body-len i64) (skip-obs i64) (out c-ptr)) -> i64)
+  (extern-c parse-ckpt-chunk-resp "adm_s_parse_ckpt_chunk_resp"
+            ((body-base c-ptr) (body-len i64) (exp-tot i64) (off i64) (max-tot i64) (out c-ptr)) -> i64)
+  (extern-c parse-open-select-logs "adm_s_parse_open_select_logs"
+            ((body-base c-ptr) (body-len i64) (pos i64) (out c-ptr)) -> i64)
+  (extern-c parse-pub-or-load "adm_s_parse_pub_or_load"
+            ((body-base c-ptr) (body-len i64) (mode i64) (out c-ptr)) -> i64)
+  (extern-c bytes-any-nonzero "adm_s_bytes_any_nonzero" ((buf-base c-ptr) (buf-len i64)) -> i64)
+  (extern-c seal-parse-open-man "adm_s_seal_parse_open_man"
+            ((mout-base c-ptr) (mout-len i64) (logs-base c-ptr) (logs-len i64) (out-meta c-ptr)) -> i64)
+  (extern-c seal-pack-unseal-log-req "adm_s_seal_pack_unseal_log_req"
+            ((logs-base c-ptr) (logs-len i64) (log-cnt i64) (vals c-ptr) (lreq-base c-ptr) (lreq-len i64)) -> i64)
+  (extern-c seal-build-man-salts "adm_s_seal_build_man_salts"
+            ((logs-base c-ptr) (logs-len i64) (seqs c-ptr) (meta c-ptr) (out-pairs-base c-ptr) (out-pairs-len i64)) -> i64)
+  (extern-c seal-commit-man-salts "adm_s_seal_commit_man_salts"
+            ((logs-base c-ptr) (logs-len i64) (pairs-base c-ptr) (pairs-len i64) (new-seq i64) (new-first-lsn i64)) -> i64)
+  (extern-c seal-pack-seg-hdr "adm_s_seal_pack_seg_hdr"
+            ((req-base c-ptr) (req-len i64) (salt-base c-ptr) (salt-len i64) (fname-base c-ptr) (fname-len i64)) -> i64)
+  (extern-c seal-pack-frame-req "adm_s_seal_pack_frame_req"
+            ((frame-base c-ptr) (frame-len i64) (meta c-ptr) (req-base c-ptr) (req-len i64)) -> i64)
+  (extern-c next-pow2-cap "adm_s_next_pow2_cap" ((cur-cap i64) (need i64) (init-cap i64) (max-cap i64)) -> i64)
+  (extern-c admit-check "adm_s_admit_check"
+            ((cur-s i64) (add-s i64) (max-s i64) (cur-b i64) (add-b i64) (budget i64)) -> i64)
+  (extern-c next-staged "adm_s_next_staged" ((segs-base c-ptr) (segs-len i64) (start i64)) -> i64)
+  (extern-c open-can-defer "adm_s_open_can_defer" ((flags i64) (vals c-ptr)) -> i64)
+  (extern-c vec-heap-budget-check "adm_s_vec_heap_budget_check"
+            ((fsz i64) (max-b i64) (res-b i64) (ret-b i64) (out c-ptr)) -> i64)
+  (extern-c pk-args-ok "adm_s_pk_args_ok" ((tid i64) (lo i64) (hi i64) (lim i64) (is-range i64)) -> i64)
+  (extern-c lru-cache-op "adm_s_lru_cache_op"
+            ((cache-base c-ptr) (cache-len i64) (fname-base c-ptr) (fname-len i64) (mode i64) (out c-ptr)) -> i64)
+  (extern-c fmt-log-name "adm_s_fmt_log_name" ((seq i64) (dst-base c-ptr) (dst-len i64)) -> i64)
+  (extern-c log-name-eq "adm_s_log_name_eq" ((fname-base c-ptr) (fname-len i64) (seq i64)) -> i64)
+  (extern-c hex16-encode "adm_s_hex16_encode"
+            ((rnd8-base c-ptr) (rnd8-len i64) (out-base c-ptr) (out-len i64) (with-prefix i64)) -> i64)
+  (extern-c path-norm-and-contain "adm_s_path_norm_and_contain"
+            ((root-base c-ptr) (root-len i64) (rlen i64) (cont-base c-ptr) (cont-len i64) (clen i64)) -> i64)
+  (extern-c path-next-comp "adm_s_path_next_comp" ((rel-base c-ptr) (rel-len i64) (pos i64) (out c-ptr)) -> i64)
+  (extern-c path-split-parent "adm_s_path_split_parent"
+            ((path-base c-ptr) (path-len i64) (leaf-cap i64) (out c-ptr)) -> i64)
+  (extern-c getdents64-next "adm_s_getdents64_next" ((dbuf-base c-ptr) (dbuf-len i64) (pos i64) (out c-ptr)) -> i64)
+  (extern-c ed-scan-classify-name "adm_s_ed_scan_classify_name" ((dn-base c-ptr) (dn-len i64)) -> i64)
+  (extern-c seg-prefetch-spans "adm_s_seg_prefetch_spans" ((ssz i64) (out c-ptr)) -> i64)
+  (extern-c statvfs-avail-bytes "adm_s_statvfs_avail_bytes" ((bavail i64) (frsize i64)) -> i64)
+  (extern-c admq-blob-frame "adm_s_admq_blob_frame"
+            ((dst-base c-ptr) (dst-len i64) (mode i64) (vals c-ptr) (s-base c-ptr) (s-len i64)) -> i64)
+  (extern-c admq-enc-inspect-dir "adm_s_admq_enc_inspect_dir"
+            ((dst-base c-ptr) (dst-len i64) (fnames-base c-ptr) (fnames-len i64) (fcnt i64) (dir-cnt i64)) -> i64)
+  (extern-c admq-enc-inspect-susp "adm_s_admq_enc_inspect_susp"
+            ((dst-base c-ptr) (dst-len i64) (vals c-ptr) (sbuf-base c-ptr) (sbuf-len i64)) -> i64)
+  (extern-c ckpt-state-op "adm_s_ckpt_state_op" ((st-base c-ptr) (st-len i64) (mode i64)) -> i64)
+  (extern-c mapped-put-entry "adm_s_mapped_put_entry"
+            ((segs-base c-ptr) (segs-len i64) (vals c-ptr) (name-base c-ptr) (name-len i64) (stage c-ptr)) -> i64)
+  (extern-c seal-pack-req "adm_s_seal_pack_req"
+            ((dst-base c-ptr) (dst-len i64) (mode i64) (vals c-ptr) (src-base c-ptr) (src-len i64)) -> i64)
+  (extern-c admq-check-op "adm_s_admq_check_op"
+            ((buf-base c-ptr) (buf-len i64) (mode i64) (sealed i64) (allow-sealed i64)) -> i64)
+  (extern-c root-dir-plan "adm_s_root_dir_plan"
+            ((root-base c-ptr) (root-len i64) (cont-base c-ptr) (cont-len i64) (out c-ptr)) -> i64)
+  (extern-c core-policy "adm_s_core_policy" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c live "adm_s_live" ((state i64) (started i64) (eh i64) (api i64) (blocked i64)) -> i64)
+  (extern-c slot-plan "adm_s_slot_plan" ((phase i64) (a i64) (b i64) (hint i64)) -> i64)
+
+  ;; Largest int64_t.
+  (def i64-max () -> int 9223372036854775807)
+
+  ;; Smallest int64_t.
+  (def i64-min () -> int -9223372036854775808)
+
+  ;; Scan like the engine does from off on: 1 clean, 0 suspect. At most cl frames with a valid head and bud bytes of them.
+  (def- scan ((b int) (n i64) (off i64) (sc i64) (bud i64) (cl i64) (c int)) -> i64 !ffi
+    (let ((r (suspect-log-next-cand b n off c)))
+      (cond
+        ((< r 0) 0)
+        ((= r 0) 1)
+        (t
+         (let* ((o (qi c 0)) (ln (qi c 1)) (hc (crcu sc (at+ b o) 16)) (hit (= hc (q c 2))))
+           (cond
+             ((and hit (or (fx= cl 0) (fx> ln bud) (= (crcu hc (at+ b (fx+ o 20)) ln) (q c 3)))) 0)
+             (hit (scan b n (fx+ o 1) sc (fx- bud ln) (fx- cl 1) c))
+             (t (scan b n (fx+ o 1) sc bud cl c))))))))
+
+  ;; Result of the scan of the n-byte log at b and whether its header is valid.
+  (def- suspect ((b int) (n i64)) -> (pair i64 bool) !ffi
+    (if (fx< n 36)
+      (cons 1 nil)
+      (cons (scan b n 36 (crc (at+ b 16) 8) (if (fx> (fx* n 4) 65536) (fx* n 4) 65536) 1024 (raw 32))
+            (not (= (suspect-log-hdr-ok b n (crc b 32)) 0)))))
+
+  ;; Fill frame i of the hostile log bg: a valid head but a wrong body checksum.
+  (def- bad-frame ((bg int) (sc i64) (i i64)) -> i64 !ffi
+    (let* ((o (fx+ 36 (fx* i 24))) (_a (wd! bg (fx+ o 4) 1)) (_b (wq! bg (fx+ o 8) 1)) (h (crcu sc (at+ bg o) 16)))
+      (wd! bg (fx+ o 16) h) (wd! bg (fx+ o 20) (fxxor h 1))))
+
+  ;; Suspect logs: guards, one valid frame, damage, and more damaged frames than the scan accepts.
+  (def chk-suspect () -> i64 !ffi
+    (steps
+      (:= s (raw 128) c (raw 32) adme (raw 100))
+      (is 1 (suspect-log-hdr-ok s -1 0) 0)
+      (is 2 (suspect-log-next-cand s -1 36 c) -1) (is 3 (suspect-log-next-cand s 64 -1 c) -1)
+      (is 4 (suspect-log-next-cand s 64 36 0) -1)
+      (ok 5 (equal (suspect s 0) (cons 1 nil))) (ok 6 (equal (suspect s 35) (cons 1 nil)))
+      (wb! s 0 "ADML") (wd! s 4 1) (wq! s 16 1234605616436508552) (wd! s 32 (crc s 32))
+      (ok 7 (equal (suspect s 64) (cons 1 t)))
+      (wd! s 36 4) (wd! s 40 1) (wq! s 44 7)
+      (:= hc (crcu (crc (at+ s 16) 8) (at+ s 36) 16))
+      (wd! s 52 hc) (wd! s 56 67305985) (wd! s 60 (crcu hc (at+ s 56) 4))
+      (ok 8 (equal (suspect s 64) (cons 0 t)))
+      (ffi-write-u8 s 60 (fxxor (ffi-read-u8 s 60) 1)) (ok 9 (equal (suspect s 64) (cons 1 t)))
+      (ffi-write-u8 s 0 0) (ok 10 (equal (suspect s 64) (cons 1 nil)))
+      (wb! adme 0 "ADME") (wd! adme 4 66049)
+      (:= ac (crc adme 96))
+      (wd! adme 96 ac)
+      (is 11 (adme-log-hdr-valid adme 100 ac) 1) (is 12 (adme-log-hdr-valid adme 100 (fxxor ac 1)) 0)
+      (:= bn (fx+ 36 (fx* 1030 24)) bg (raw bn))
+      (wb! bg 0 "ADML") (wd! bg 4 1) (wd! bg 32 (crc bg 32))
+      (:= sc (crc (at+ bg 16) 8))
+      (sub (upto 0 1026 (lambda ((i i64)) -> i64 (bad-frame bg sc i))))
+      (is 14 (car (suspect bg bn)) 0)))
+
+  ;; The early-flush table when full, and the log ledger when every row is unflushed.
+  (def chk-tables () -> i64 !ffi
+    (steps
+      (:= ef (raw 35840) lg (raw 640))
+      (sub (upto 0 448 (lambda ((i i64)) -> i64
+                         (let ((nm (cat "seg-" (str i) ".adms")))
+                           (if (= (early-flush-op ef 35840 (z nm) (len nm) (fx+ 100 i) 0) 1) 0 27)))))
+      (:= big (tf/repeat-byte 120 65))
+      (sub (each (list (cons "seg-new.adms" (vec 28 999 0 1)) (cons "seg-0.adms" (vec 29 0 1 0)) (cons "seg-new.adms" (vec 30 0 1 1))
+                       (cons "seg-new.adms" (vec 31 0 1 0)) (cons "" (vec 36 1000 0 1)) (cons "" (vec 37 0 1 1)) (cons "" (vec 38 0 1 0))
+                       (cons big (vec 39 1001 0 1)) (cons big (vec 74 0 1 0)))
+                 (lambda ((r (pair str (vec i64)))) -> i64
+                   (let ((v (cdr r)))
+                     (if (= (early-flush-op ef 35840 (z (car r)) (len (car r)) (at v 1) (at v 2)) (at v 3)) 0 (at v 0))))))
+      (is 32 (log-ledger-op lg 640 7 7 0 0) -1)
+      (sub (upto 0 16 (lambda ((i i64)) -> i64 (if (= (log-ledger-op lg 640 (fx+ 10 i) 10 36 1) i) 0 33))))
+      (sub (upto 0 16 (lambda ((i i64)) -> i64 (wq! lg (fx+ 24 (fx* i 40)) 100))))
+      (is 34 (log-ledger-op lg 640 99 10 36 1) -1)
+      (wq! lg 152 100) (is 35 (log-ledger-op lg 640 99 10 36 1) 3)))
+
+  ;; Hash table configuration word: whether chains may be probed, the row width and the capacity.
+  (def- cfg ((live i64) (width i64) (cap i64)) -> int (+ (* live 281474976710656) (* width 4294967296) cap))
+
+  ;; Names of 64- and 80-byte rows in the open-addressed table, and bad capacities.
+  (def- chk-names () -> i64 !ffi
+    (steps
+      (:= a (raw 256) b (raw 240) ht (raw 32))
+      (wb! a 0 "alpha") (wb! a 64 "beta") (wb! a 128 "gamma")
+      (is 40 (cstr64-ht-reindex a 256 3 64 ht 6) 0) (is 41 (cstr64-ht-reindex a 256 3 63 ht 8) 0)
+      (is 42 (cstr64-ht-reindex a 256 3 64 ht 8) 1)
+      (is 43 (cstr64-ht-probe a 256 ht (L "beta") (cfg 0 64 8)) -1)
+      (ok 44 (>= (cstr64-ht-probe a 256 ht (L "delta") (cfg 0 64 8)) 0))
+      (is 45 (cstr64-ht-probe a 256 ht (L "gamma") (cfg 1 64 8)) 2)
+      (is 46 (cstr64-ht-probe a 256 ht (L "delta") (cfg 1 64 8)) -1)
+      (is 47 (cstr64-ht-probe a 256 ht (L "beta") (cfg 0 64 6)) -1)
+      (wb! b 0 "seg-1.adms") (wb! b 80 "seg-2.adms") (wb! b 160 "seg-1.adms")
+      (is 48 (cstr64-ht-reindex b 240 3 80 ht 8) 1)
+      (is 49 (cstr64-ht-probe b 240 ht (L "seg-1.adms") (cfg 1 80 8)) 0)
+      (is 50 (cstr64-ht-probe b 240 ht (L "seg-2.adms") (cfg 1 80 8)) 1)
+      (sub (upto 0 8 (lambda ((i i64)) -> i64 (wd! ht (fx* i 4) 99))))
+      (is 59 (cstr64-ht-probe b 240 ht (L "seg-1.adms") (cfg 1 80 8)) -1)))
+
+  ;; Table leaves given counts and lengths outside their tiny buffer.
+  (def- chk-tiny () -> i64 !ffi
+    (steps
+      (:= p (raw 16) ht (raw 32) uo (raw 8) mx (i64-max))
+      (is 60 (cstr64-ht-reindex p 16 mx 64 ht 8) 0) (is 61 (vec-heap-op p 16 mx 1 0 uo) 0) (is 62 (vec-heap-op p 16 mx 1 1 uo) -1)
+      (is 63 (mapped-find-name p 16 mx (L "a")) -1)
+      (is 64 (mapped-find-sid p 16 mx 1 0) -1) (is 65 (mapped-find-sid p 16 mx 1 1) 0)
+      (is 66 (quar-mark p -1 (L "a") (L "b")) 1) (is 67 (quar-has p -1 (L "a") (L "b")) 1)
+      (is 68 (inproc-lock-op p -1 (L "a") 0) -11) (is 69 (early-flush-op p -1 (L "a") 1 0) 0)
+      (is 70 (log-ledger-op p -1 1 1 0 1) -1)))
+
+  ;; Sync, open-end and rotate replies, valid and damaged; then the hash table and the tiny buffer.
+  (def chk-parsers () -> i64 !ffi
+    (steps
+      (sub (chk-names))
+      (:= out (raw 80)
+          sb-null (bs 32 '(7 4 0 0 0 0 3 1 0 0 0 0 0 0 0 6 0 0 0 0 1))
+          sb-ok (bs 32 '(7 4 0 0 0 3 9 0 0 0 0 0 0 0 3 42 0 0 0 0 0 0 0 6 0 0 0 0 2))
+          oe (bs 32 '(7 8 0 0 0 2 2 3 1 0 0 0 0 0 0 0 6 4 0 0 0 11 22 33 44 99)))
+      (is 51 (parse-sync-resp sb-null 21 0 out) 0)
+      (is 52 (parse-sync-resp sb-ok 29 0 out) 1 (q out 0) 42 (q out 3) 1)
+      (is 53 (parse-open-end-resp oe 26 out) 0)
+      (ok 54 (q= out 0 '(1 1 1 21 4)))
+      (:= lt '(7 5 0 0 0 5 5 0 0 0 108 111 103 45 50 6 0 0 0 0 3 1 0 0 0 0 0 0 0 3 77 0 0 0 0 0 0 0 99))
+      (sub (each (list (cons lt (vec 55 39 -2 77)) (cons '(7 5 0 0 0 99) (vec 56 6 -1 0))
+                       (cons '(7 5 0 0 0 5 0 0 0 0 6 0 0 0 0 3 1 0 0 0 0 0 0 0 3 77 0 0 0 0 0 0 0 6 0 0 0 0) (vec 57 38 -1 0))
+                       (cons '(7 5 0 0 0 5 5 0 0 0 108 111 103 45 50 6 0 0 0 0 3 2 0 0 0 0 0 0 0 3 77 0 0 0 0 0 0 0 6) (vec 58 43 -1 0))
+                       (cons '(7 5 0 0 0 5 5 0 0 0 108 111 103 45 50 6 0 0 0 0 3 1 0 0 0 0 0 0 0 3 0 0 0 0 0 0 0 0 6) (vec 71 43 -2 0)))
+                 (lambda ((r (pair (list i64) (vec i64)))) -> i64
+                   (let ((v (cdr r)))
+                     (if (and (= (parse-rotate-resp (bs 64 (car r)) (at v 1) out) (at v 2)) (= (q out 5) (at v 3))) 0 (at v 0))))))
+      (:= head '(7 5 0 0 0 5 5 0 0 0 108 111 103 45 50 6) rlh (bs 65836 head) rlx (bs 65836 head) rok (bs 65579 lt))
+      (wd! rlh 16 256) (ffi-write-u8 rlh 276 3) (ffi-write-u8 rlh 277 1)
+      (ffi-write-u8 rlh 285 3) (ffi-write-u8 rlh 286 99) (ffi-write-u8 rlh 294 6) (wd! rlh 295 65536)
+      (is 76 (parse-rotate-resp rlh 65835 out) 1 (q out 5) 99 (q out 7) 65536)
+      (wd! rlx 16 257) (ffi-write-u8 rlx 277 3) (ffi-write-u8 rlx 278 1)
+      (ffi-write-u8 rlx 286 3) (ffi-write-u8 rlx 287 99) (ffi-write-u8 rlx 295 6) (wd! rlx 296 65536)
+      (is 75 (parse-rotate-resp rlx 65836 out) -1 (q out 5) 0)
+      (ffi-write-u8 rok 38 6) (wd! rok 39 65536)
+      (is 73 (parse-rotate-resp rok 65579 out) 1 (q out 5) 77 (q out 7) 65536)
+      (sub (chk-tiny))))
+
+  ;; Small and variable ADMQ encoders, and the single-slot frame.
+  (def- chk-encoders () -> i64 !ffi
+    (steps
+      (:= b (raw 256))
+      (sub (each (list (vec 80 20 1 0 0 0 -1) (vec 80 64 66 0 0 0 17) (vec 81 64 64 1 42 0 30) (vec 81 64 70 2 4 99 39)
+                       (vec 82 64 70 3 50 1 40) (vec 82 64 70 4 2 77 48) (vec 83 64 914 5 0 0 17) (vec 83 64 5 6 0 0 41)
+                       (vec 84 44 5 6 0 0 -1) (vec 84 64 1 9 0 0 -1))
+                 (lambda ((r (vec i64))) -> i64
+                   (if (= (admq-enc-small b (at r 1) (at r 2) (at r 3) (at r 4) (at r 5)) (at r 6)) 0 (at r 0)))))
+      (:= ob (qs '(1 1 1 2 1024 0 7 2 2 1)) oe (qs '(5 99 0)) ck (qs '(1 2 3 4)))
+      (ok 85 (> (admq-enc-op b 256 196608 ob 0 0) 21) (= (admq-enc-op b 31 196608 ob 0 0) -1))
+      (is 86 (admq-enc-op b 256 393217 oe 0 0) -1)
+      (wq! oe 8 2) (wq! oe 16 999) (ok 87 (> (admq-enc-op b 256 393217 oe (L "12345678")) 21))
+      (ok 88 (> (admq-enc-op b 256 4587523 ck (L "abcdefgh")) 21))
+      (ok 89 (> (admq-enc-op b 256 4653060 ck (L "seg-1.adms")) 21))
+      (:= sa (raw 65600))
+      (is 91 (frame-single-slot-select sa 65583 0) -1 (frame-single-slot-select sa 65600 2) -1)
+      (is 92 (frame-single-slot-select sa 65600 0) 6 (frame-single-slot-select sa 65600 1) 1)
+      (:= big (tf/xalloc 16777280) rbig (admq-enc-op big 16777280 65540 (qs '(1 2)) big 16777200) freed (tf/xfree big))
+      (is 102 rbig -1 freed 0)))
+
+  ;; Inspect, checkpoint chunk, publish and load replies.
+  (def- chk-replies () -> i64 !ffi
+    (steps
+      (:= o (raw 80) d (raw 64)
+          insp (bs 64 '(7 6 0 0 0 3 5 0 0 0 0 0 0 0 3 2 0 0 0 0 0 0 0 7 1 0 0 0 5 1 0 0 0 97
+                        7 1 0 0 0 5 1 0 0 0 98 7 0 0 0 0 2))
+          ch (bs 32 '(7 3 0 0 0 6 2 0 0 0 9 8 3 10 0 0 0 0 0 0 0 1)))
+      (is 93 (parse-inspect-hdr insp 51 0 o) 1 (q o 0) 5 (q o 1) 2 (q o 2) 1 (q o 4) 1 (q o 6) 0 (q o 8) 1)
+      (ok 94 (>= (mv-copy-cstr-list insp 51 (q o 5) 1 d 64) 0) (str= d "b"))
+      (is 95 (mv-copy-cstr-list insp 51 (q o 5) (i64-max) d 64) -1)
+      (is 96 (parse-ckpt-chunk-resp ch 22 -1 0 100 o) 1 (q o 1) 2 (q o 2) 10 (q o 3) 0)
+      (is 97 (parse-ckpt-chunk-resp ch 22 11 0 100 o) 0 (parse-ckpt-chunk-resp ch 22 10 9 100 o) 0)
+      (is 98 (parse-pub-or-load (bs 32 '(7 1 0 0 0 7 2 0 0 0)) 10 0 o) 1 (q o 0) 2 (q o 1) 10)
+      (is 99 (parse-pub-or-load (bs 16 '(7 1 0 0 0 3 77 0 0 0 0 0 0 0)) 14 1 o) 1 (q o 0) 77)
+      (:= ol (bs 32 '(7 1 0 0 0 7 5 0 0 0 3 1 0 0 0 0 0 0 0 0 0 3 12 0 0 0 0 0 0 0 0))
+          ob (bs 24 '(7 1 0 0 0 7 5 0 0 0 0 0 0 3 12 0 0 0 0 0 0 0 0)))
+      (is 112 (parse-open-select-logs ol 31 0 o) 1 (q o 0) 1 (q o 1) 12)
+      (is 112 (parse-open-select-logs ob 23 0 o) 1 (q o 0) 1 (q o 1) -1)))
+
+  ;; Salts, headers and frames of sealed files, admission and slot plans.
+  (def- chk-seal () -> i64 !ffi
+    (steps
+      (:= b (raw 256) o (raw 80) n24 (raw 24) sl (raw 768) ip (raw 64) req (raw 80) uv (qs '(2 1 5)) pairs (bs 512 '(7)))
+      (is 100 (bytes-any-nonzero n24 24) 0) (ffi-write-u8 n24 23 1) (is 101 (bytes-any-nonzero n24 24) 1)
+      (wq! ip 0 2) (ffi-write-u8 ip 8 3) (wq! ip 32 5) (ffi-write-u8 ip 40 4)
+      (is 102 (seal-commit-man-salts sl 768 ip 64 2 1) 2)
+      (is 103 (seal-pack-unseal-log-req sl 768 2 uv req 72) 1 (seal-pack-unseal-log-req 0 0 -1 uv req 72) 1)
+      (is 104 (seal-build-man-salts sl 768 (qs '(2 99)) (qs '(2 2 99)) pairs 512) 2
+          (seal-commit-man-salts sl 768 pairs 64 99 10) 2)
+      (is 105 (seal-pack-seg-hdr b 256 n24 24 (L "a")) 33 (seal-pack-seg-hdr b 256 0 0 (L "a")) 5)
+      (:= fr (raw 28) fm (qs '(55 1 100)))
+      (wd! fr 0 4) (wd! fr 4 1) (wq! fr 8 55)
+      (is 106 (seal-pack-frame-req fr 28 fm b 256) 56 (seal-pack-frame-req fr 27 fm b 256) -1)
+      (is 107 (next-pow2-cap 0 5 8 448) 8 (next-pow2-cap 8 449 8 448) -1)
+      (is 108 (admit-check 1 1 2 100 50 150) 1 (admit-check 1 1 2 -10 20 1000) 0)
+      (is 109 (slot-plan 2 65536 0 -13) -13 (slot-plan 2 65536 0 -6) 2)
+      (is 110 (pk-args-ok 0 0 10 5 1) 1 (pk-args-ok 0 11 10 5 1) 0)
+      (is 111 (vec-heap-budget-check 100 1000 1000000 0 o) 1 (vec-heap-budget-check -10 1000 1000 0 o) 0)
+      (:= mo (raw 65624))
+      (wq! mo 8 7) (wq! mo 32 1) (wq! mo 40 3)
+      (is 114 (seal-parse-open-man mo 65624 sl 768 o) 1 (q o 1) 7 (q o 5) 88)
+      (wq! mo 32 17) (is 115 (seal-parse-open-man mo 65624 sl 768 o) -1)))
+
+  ;; Encoders, replies, sealing, staged imports and the deferred open.
+  (def chk-enc () -> i64 !ffi
+    (steps
+      (sub (chk-encoders)) (sub (chk-replies)) (sub (chk-seal))
+      (:= ms (raw 448) dv (qs '(0 2 1 10 3 10 10 11 36)))
+      (ffi-write-u8 ms 0 1) (wb! ms 1 "imp-1") (wb! ms 97 "stg-1") (wq! ms 200 77)
+      (ffi-write-u8 ms 224 1) (wb! ms 225 "imp-2") (wq! ms 424 77) (wq! ms 432 4096)
+      (ok 116 (= (next-staged ms 448 0) 0) (= (next-staged ms 448 1) -1) (str= (at+ ms 97) "stg-1"))
+      (is 116 (mapped-find-sid ms 448 2 77 0) 0 (mapped-find-sid ms 448 2 77 2) 1)
+      (is 118 (open-can-defer 21 dv) 1 (open-can-defer 23 dv) 0)))
+
+  ;; The descriptor cache: free slots, hits, the oldest slot, and names that agree in all but a few bytes.
+  (def- chk-lru () -> i64 !ffi
+    (steps
+      (:= c (raw 1408) c2 (raw 1408) out (raw 48))
+      (sub (upto 0 16 (lambda ((i i64)) -> i64
+                        (let ((e (fx* i 88)))
+                          (ffi-write-u8 c e 1) (wd! c (fx+ e 4) i) (wq! c (fx+ e 16) 18446744073709551615)
+                          (ffi-write-u8 c (fx+ e 24) (fx+ 97 i))
+                          (ffi-write-u8 c2 e 1) (wq! c2 (fx+ e 16) (fx+ 10 i))
+                          (ws! c2 (fx+ e 24) (cat "seg-000000" (if (fx< i 10) "0" "") (str i) "-0.adms"))
+                          0))))
+      (is 120 (lru-cache-op c 1408 0 0 2 0) 16)
+      (is 121 (lru-cache-op c 1408 (L "c") 0 out) 1 (q out 0) 2)
+      (ok 122 (= (lru-cache-op c 1408 (L "zzz") 0 out) 0) (>= (q out 0) 0) (< (q out 0) 16))
+      (is 123 (lru-cache-op c 1408 (L "d") 1 0) 3)
+      (is 123 (lru-cache-op c2 1408 (L "seg-00000013-0.adms") 0 out) 1 (q out 0) 13)
+      (is 123 (lru-cache-op c2 1408 (L "seg-00000099-0.adms") 0 out) 0 (q out 0) 0)
+      (ws! c2 464 "seg-0000000000000005.adms")
+      (is 123 (lru-cache-op c2 1408 (L "seg-0000000000000005.adms") 0 out) 1 (q out 0) 5)
+      (is 123 (lru-cache-op c2 1408 (L "seg-0000000000000005.admX") 0 out) 0)))
+
+  ;; Normalized roots, containment, path components and directory entries.
+  (def- chk-paths () -> i64 !ffi
+    (steps
+      (:= out (raw 48) rp (raws 32 "/a/b/c///") cp (raws 32 "/a/b///"))
+      (ok 130 (= (path-norm-and-contain rp 32 9 cp 32 7) 1) (str= rp "/a/b/c") (str= cp "/a/b"))
+      (is 131 (path-norm-and-contain rp 32 6 (raws 32 "/a/bc") 32 5) 0)
+      (sub (each (list (cons "ab" (cons "a" (vec 144 0))) (cons "ab/" (cons "a/" (vec 145 0))) (cons "a/b" (cons "a" (vec 146 1)))
+                       (cons "a" (cons "a" (vec 147 1)))
+                       (cons "/db" (cons "/" (vec 148 1))) (cons "/ab" (cons "/a" (vec 149 0))))
+                 (lambda ((r (pair str (pair str (vec i64))))) -> i64
+                   (let ((a (car r)) (b (cadr r)) (v (cddr r)))
+                     (if (= (path-norm-and-contain (raws 8 a) 8 (len a) (raws 8 b) 8 (len b)) (at v 1)) 0 (at v 0))))))
+      (is 132 (path-next-comp (L "//x/../y") 0 out) 1 (q out 0) 2 (q out 1) 1)
+      (is 133 (path-next-comp (L "//x/../y") (q out 2) out) -1)
+      (is 134 (path-split-parent (L "/dir/f.admh") 64 out) 1 (q out 0) 2 (q out 2) 5 (q out 3) 6)
+      (is 135 (path-split-parent (L "/dir/..") 64 out) 0)
+      (:= gd (raw 32))
+      (ffi-write-u8 gd 16 24) (wb! gd 19 "hi")
+      (is 136 (getdents64-next gd 24 0 out) 1 (q out 0) 19 (q out 1) 2 (q out 2) 24)
+      (is 137 (getdents64-next gd 24 24 out) 0 (getdents64-next gd 24 20 out) -2 (getdents64-next gd 24 -1 out) -2)
+      (is 138 (ed-scan-classify-name (L ".destroying")) 1 (ed-scan-classify-name (L "genesis.adms")) 9)
+      (is 142 (seg-prefetch-spans 300000 out) 1 (q out 0) 65616 (q out 3) 1)
+      (is 143 (statvfs-avail-bytes 1000 4096) 4096000 (statvfs-avail-bytes (i64-max) 4096) 1152921504606846975)))
+
+  ;; Cache, ledger, log names and paths of the store.
+  (def chk-store () -> i64 !ffi
+    (steps
+      (sub (chk-lru))
+      (:= lg (raw 640) nm (raw 64) hex (raw 32))
+      (is 124 (log-ledger-op lg 640 42 42 36 1) 0 (log-ledger-op lg 640 42 0 0 2) 1 (log-ledger-op lg 640 42 0 0 0) -1)
+      (is 125 (fmt-log-name 0 nm 64) -1 (fmt-log-name 1 nm 31) -1)
+      (ok 126 (= (fmt-log-name -1 nm 64) 29) (str= nm "log-18446744073709551615.adml"))
+      (is 127 (log-name-eq nm 29 -1) 1 (log-name-eq (L "log-01.adml") 1) 0)
+      (is 128 (log-name-eq (L "log-18446744073709551616.adml") 0) 0)
+      (ok 129 (= (hex16-encode (bs 8 '(1 35 69 103 137 171 205 239)) 8 hex 32 1) 1) (str= hex "ed-0123456789abcdef"))
+      (sub (chk-paths))))
+
+  ;; Cache names of 25, 32 and 33 bytes that differ in one byte.
+  (def- chk-lru-wide () -> i64 !ffi
+    (steps
+      (:= c (raw 1408) o (raw 80) h32 "0123456789abcdef0123456789abcdef")
+      (ffi-write-u8 c 0 1) (wq! c 16 5) (ws! c 24 "seg-0000000000000007.adms")
+      (ffi-write-u8 c 88 1) (wq! c 104 6) (ws! c 112 h32)
+      (ffi-write-u8 c 176 1) (wq! c 192 7) (ws! c 200 (cat h32 "X"))
+      (sub (each (list (cons "seg-0000000000000007.adms" (vec 150 1 0)) (cons "seg-0000000000009007.adms" (vec 150 0 -1))
+                       (cons h32 (vec 151 1 1)) (cons "0123456789abcdefX123456789abcdef" (vec 151 0 -1))
+                       (cons (cat h32 "X") (vec 152 1 2)) (cons (cat h32 "Y") (vec 152 0 -1)))
+                 (lambda ((r (pair str (vec i64)))) -> i64
+                   (let ((s (car r)) (v (cdr r)))
+                     (if (and (= (lru-cache-op c 1408 (z s) (len s) 0 o) (at v 1)) (or (fx= (at v 1) 0) (= (q o 0) (at v 2))))
+                       0 (at v 0))))))))
+
+  ;; Stores x, y and u in the first words of v.
+  (def- set3 ((v int) (x int) (y int) (u int)) -> i64 !ffi (wq! v 0 x) (wq! v 8 y) (wq! v 16 u))
+
+  ;; ADMQ requests around a blob, and the inspect requests.
+  (def- chk-frames () -> i64 !ffi
+    (steps
+      (:= b (raw 512) v (qs '(10 20 0 0 0 0 0 0 0 0)))
+      (is 153 (admq-blob-frame b 512 0 v 0 0) 61 (q v 2) 26 (q v 3) 41 (ffi-read-u8 b 12) 2)
+      (set3 v 16777182 0 26) (is 154 (admq-blob-frame b 512 0 v 0 0) -1)
+      (set3 v 0 100 12)
+      (is 155 (admq-blob-frame b 512 1 v (L "f.adms")) 68 (q v 3) 55 (ffi-read-u8 b 67) 1 (ffi-read-u8 b 12) 9)
+      (set3 v 1 8 1)
+      (is 156 (admq-blob-frame b 512 2 v (L "log-1.adml")) 59 (q v 3) 50 (ffi-read-u8 b 58) 2 (ffi-read-u8 b 12) 5)
+      (set3 v 0 16 99) (wq! v 24 500)
+      (is 157 (admq-blob-frame b 512 3 v (L "peer1")) 79 (q v 4) 45 (ffi-read-u8 b 12) 51)
+      (set3 v 0 -1 99) (is 158 (admq-blob-frame b 512 3 v (L "p")) -1 (admq-blob-frame b 512 9 v 0 0) -1)
+      (:= fn (raw 128))
+      (wb! fn 0 "manifest.0") (wb! fn 64 "log-1.adml")
+      (is 159 (admq-enc-inspect-dir b 512 fn 128 2 2) 70 (ffi-read-u8 b 12) 4 (ffi-read-u8 b 22) 2)
+      (tf/mem-set fn 97 64)
+      (is 160 (admq-enc-inspect-dir b 512 fn 128 1 1) -1 (admq-enc-inspect-dir b 512 fn 128 (i64-max) 1) -1)
+      (is 161 (admq-enc-inspect-susp b 512 (qs '(0 0 2)) 0 0) 31 (admq-enc-inspect-susp b 512 (qs '(1 31 5)) (L "abcd")) 54
+          (admq-enc-inspect-susp b 512 (qs '(1 54 6)) 0 0) 73 (admq-enc-inspect-susp b 512 (qs '(2 73 10)) 0 0) 82
+          (ffi-read-u8 b 12) 4)
+      (is 162 (admq-enc-inspect-susp b 512 (qs '(0 0 -1)) 0 0) -1)))
+
+  ;; Checkpoint state transitions: number, length, operation, wanted result (-99: any) and wanted state (0: any).
+  (def- chk-ckpt-state () -> i64 !ffi
+    (let ((st (raw 8)))
+      (each (list (vec 163 8 0 0 0) (vec 163 8 1 0 0) (vec 164 8 4 1 0) (vec 164 8 0 1 0) (vec 165 8 4 0 0) (vec 165 8 1 1 4)
+                  (vec 166 8 2 1 6) (vec 166 8 4 0 0) (vec 167 8 3 -99 8) (vec 168 8 4 1 0) (vec 168 8 2 0 12) (vec 169 4 0 -1 0)
+                  (vec 169 8 9 -1 0))
+            (lambda ((x (vec i64))) -> i64
+              (let ((r (ckpt-state-op st (at x 1) (at x 2))))
+                (if (and (or (= (at x 3) -99) (= r (at x 3))) (or (= (at x 4) 0) (= (q st 0) (at x 4)))) 0 (at x 0)))))))
+
+  ;; Mapped rows, sealed requests, operation checks and root plans.
+  (def- chk-rows () -> i64 !ffi
+    (steps
+      (:= ms (raw 224) mv (qs '(0 1 42 8192 99 5)))
+      (is 170 (mapped-put-entry ms 224 mv (L "imp-9") (z "stg-9")) 1)
+      (ok 171 (= (ffi-read-u8 ms 0) 1) (str= (at+ ms 1) "imp-9") (str= (at+ ms 97) "stg-9")
+          (= (mapped-find-name ms 224 1 (L "imp-9")) 0))
+      (is 172 (mapped-put-entry ms 224 mv (L "x") 0) 0)
+      (wq! mv 0 (i64-max)) (is 172 (mapped-put-entry ms 224 mv (L "x") (z "y")) 0)
+      (:= sl (raw 48) ps (raw 64) sa (raw 24) sc (qs '(1)))
+      (tf/mem-set sa 90 24) (wq! sl 0 7) (tf/mem-copy (at+ sl 8) sa 24)
+      (ok 173 (= (seal-pack-req ps 64 0 sc sl 48) 32) (tf/mem-eq (at+ ps 8) sa 24))
+      (ok 174 (= (seal-pack-req ps 64 1 (qs '(4 8)) (L "abcd")) 12) (tf/mem-eq (at+ ps 8) (z "abcd") 4))
+      (ok 175 (= (seal-pack-req ps 64 3 0 sa 24) 32) (= (ffi-read-u8 ps 0) 1) (tf/mem-eq (at+ ps 8) sa 24))
+      (wq! sc 0 17) (is 175 (seal-pack-req ps 64 0 sc sl 48) -1)
+      (:= qb (raws 84 "ADMQ") o (raw 80))
+      (wd! qb 12 16) (is 176 (admq-check-op qb 20 0 0 0) 0 (admq-check-op qb 19 0 0 0) -1)
+      (wd! qb 12 50) (is 177 (admq-check-op qb 20 1 0 0) 50 (admq-check-op qb 20 1 1 0) -17 (admq-check-op qb 20 1 1 1) 50)
+      (wb! qb 0 "ADMS") (wd! qb 4 1) (is 178 (admq-check-op qb 84 2 0 0) 1 (admq-check-op qb 83 2 0 0) 0)
+      (is 179 (root-dir-plan (L "/a/b/db") (L "/a/b") o) 0 (q o 0) 4 (q o 1) 1 (q o 2) 1)
+      (is 180 (root-dir-plan (L "/a/b/..") (L "/a/b") o) 0 (q o 1) 0)
+      (is 181 (root-dir-plan (L "rel/db") (L "/other") o) 2 (q o 0) 0)))
+
+  ;; Wave 2C: cache, frames, checkpoint state, rows and the core policies.
+  (def chk-w2c () -> i64 !ffi
+    (steps
+      (sub (chk-lru-wide)) (sub (chk-frames)) (sub (chk-ckpt-state)) (sub (chk-rows))
+      (:= o (raw 80) p1 (qs '(0 8388608 2097152 262144)) p2 (qs '(1024 1 2 1 2 1024 500)) p3 (qs '(2 2 0 1 0 1 2097152 262144))
+          p4 (qs '(0 0 2 1)) p5 (qs '(0 1 0 4096 3)) p6 (qs '(1 1 3670016 0 0)))
+      (is 182 (core-policy 0 (qs '(0 99 1024)) o) 1 (q o 0) 67107840 (q o 1) 64)
+      (is 183 (core-policy 1 p1 o) 1 (q o 0) 10747904) (wq! p1 16 -1) (is 183 (core-policy 1 p1 o) 0)
+      (is 184 (core-policy 2 p2 o) 0 (q o 0) 1524) (wq! p2 8 2) (is 184 (core-policy 2 p2 o) -6)
+      (is 185 (core-policy 3 p3 o) 0 (q o 1) 2 (q o 2) 1) (wq! p3 16 1) (is 185 (core-policy 3 p3 o) -1)
+      (is 186 (core-policy 4 p4 o) 1 (q o 0) 1 (q o 1) 67113060)
+      (wq! p4 0 1) (wq! p4 8 1) (is 186 (core-policy 4 p4 o) 1 (q o 1) 28311552)
+      (is 187 (core-policy 5 p5 0) 1) (wq! p5 32 4) (is 187 (core-policy 5 p5 0) 0)
+      (is 188 (core-policy 5 p6 0) 1) (wq! p6 16 3670017) (is 188 (core-policy 5 p6 0) 0))))

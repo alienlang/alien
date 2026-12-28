@@ -1,0 +1,93 @@
+;;; tests/db_mobile/c_core_wb/abi_fence_suite.aln -- Opens that fail while they checkpoint free the scratch buffer, and a closed
+;;; handle its pending reply. ASan looks for the leaks where the suite has it (last argument "1"), else mallinfo2 does.
+
+(import adm_test_ffi :as tf)
+(import wb_base :as b)
+(import wipe_probe_fixtures :as wp)
+
+(extern-c c-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
+(extern-c c-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
+(extern-c c-sh-st "adm_shell_store" ((sh c-ptr)) -> c-ptr)
+(extern-c c-reset "adm_store_reset_faults" ((st c-ptr)) -> void)
+(extern-c c-create "adm_db_create"
+          ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+(extern-c c-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+(extern-c c-put "adm_db_write_raw" ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+(extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
+(extern-c c-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
+(extern-c c-mallinfo2 "mallinfo2" ((out c-ptr)) -> c-ptr)
+
+;; The shell, its store, independent ABI outputs, and a struct mallinfo2 (0: ASan counts).
+(struct Env (sh int) (st int) (resp int) (reply-len int) (handle int) (writable int) (degraded int) (mi int))
+
+;; Bytes in use of the C heap (uordblks).
+(def- in-use ((e Env)) -> i64 !ffi (if (= (env-mi e) 0) 0 (progn (c-mallinfo2 (env-mi e)) (b/qi (env-mi e) 7))))
+
+;; Create database nm; the status.
+(def- create ((e Env) (nm str)) -> i64 !ffi
+  (let ((rq (wp/create-request)))
+    (c-create (env-sh e) nm 2 8388608 (b/raws (len rq) rq) (len rq) (env-resp e) 262144 (env-reply-len e))))
+
+;; Open database nm for writing and return the status.
+(def- open ((e Env) (nm str)) -> i64 !ffi
+  (b/wq! (env-handle e) 0 0)
+  (c-open (env-sh e) nm 1 (env-handle e) (env-writable e) (env-degraded e)))
+
+;; Write rows i to n of nm, each in an open of its own. If short, the reply does not fit and stays with the handle until it closes.
+(def- writes ((e Env) (nm str) (i i64) (n i64) (short bool)) -> i64 !ffi
+  (if (fx> i n)
+    0
+    (let* ((rc (open e nm)) (db (b/q (env-handle e) 0)))
+      (if (not (fx= rc 0))
+        (progn (if (= db 0) nil (c-db-close db)) rc)
+        (let* ((rq (wp/write-request i)) (q (tf/xalloc-bytes rq)) (r (env-resp e))
+               (rw (c-put db q (len rq) 0 r (if short 4 65536) (env-reply-len e)))
+               (ok (if short (fx= rw -11) (and (fx= rw 0) (fx= (ffi-read-i32 r 12) 0)))))
+          (tf/xfree q)
+          (if (and (fx= (c-db-close db) 0) ok) (writes e nm (fx+ i 1) n short) -99))))))
+
+;; n opens of fence_leak whose checkpoint finds the disk full when it writes a segment.
+(def- fences ((e Env) (seg int) (n i64)) -> i64 !ffi
+  (if (fx<= n 0)
+    0
+    (progn
+      (tf/arm-fault! (env-st e) (tf/fault-write) seg (tf/enospc))
+      (let* ((rc (open e "fence_leak")) (db (b/q (env-handle e) 0)))
+        (if (and (fx= rc -10) (= db 0))
+          (fences e seg (fx- n 1))
+          (progn (if (= db 0) nil (c-db-close db)) (if (fx= rc 0) -98 rc)))))))
+
+;; Forget the armed failures and force durable storage.
+(def- power! ((e Env)) -> i64 !ffi (c-reset (env-st e)) (tf/set-class! (env-st e) (tf/class-power)))
+
+;; The checks: the number of the first that failed, or 0. The first failed open and the first kept reply may allocate for good.
+(def- checks ((e Env)) -> i64 !ffi
+  (b/steps
+    (is 1 (create e "fence_leak") 0 (create e "pend_leak") 0)
+    (is 2 (writes e "fence_leak" 1 12 nil) 0)
+    (:= seg (b/z "seg-"))
+    (is 3 (fences e seg 1) 0)
+    (:= u0 (in-use e))
+    (is 4 (fences e seg 4) 0)
+    (ok 5 (fx<= (fx- (in-use e) u0) 16384))
+    (power! e)
+    (is 6 (writes e "pend_leak" 1 1 t) 0)
+    (:= p0 (in-use e))
+    (is 7 (writes e "pend_leak" 2 9 t) 0)
+    (ok 8 (fx<= (fx- (in-use e) p0) 64))))
+
+;; Entry point: the root of the store, and "1" under ASan.
+(def main () -> i64 (!io !ffi)
+  (b/arena-open)
+  (let* ((args (cdr (sys-argv))) (root (b/z (car args))) (out (b/raw 8)) (rc (c-sh-new (b/qs (list root root 0 0)) out)) (sh (b/q out 0)))
+    (if (not (fx= rc 0))
+      (progn (b/arena-close) (print-err (cat "[FAIL] wave5a_fence_drv adm_shell_create: " (str rc))) 1)
+      (let ((e (make-env sh (c-sh-st sh) (b/raw 262144) (b/raw 8) (b/raw 8) (b/raw 4) (b/raw 4)
+                         (if (equal (cadr args) "0") (b/raw 80) 0))))
+        (tf/set-class! (env-st e) (tf/class-power))
+        (let ((r (checks e)))
+          (power! e)
+          (c-destroy sh "fence_leak") (c-destroy sh "pend_leak") (c-sh-del sh)
+          (b/arena-close)
+          (if (fx= r 0) (print "[PASS] wave5a_fence_drv") (print-err (cat "[FAIL] wave5a_fence_drv check " (str r))))
+          r)))))

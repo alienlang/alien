@@ -1,0 +1,370 @@
+;;; tests/db_mobile/c_core_wb/wb_leaf_unit_suite.aln -- Unit and edge cases of adm_{core,store}_leaf_s through their C ABI:
+;;; the store, open, recovery and sealing waves, and the entry point. Run by c_core_suite.aln with a scratch directory.
+;;;
+;;; Offsets of AdmEdClass, AdmCacheSlot and AdmLogLedger are those that adm_store_posix.c, which is linked, asserts statically.
+
+(import adm_test_ffi :as tf)
+(import wb_base :only (arena-open arena-reset arena-close raw z raws bs qs us q wq! wd! wb! ws! at+ q= str= crc each upto steps))
+(import wb_leaf_unit :as lu)
+
+(extern-c cstr64-ht-reindex "adm_s_cstr64_ht_reindex"
+          ((items-base c-ptr) (items-len i64) (cnt i64) (stride i64) (ht c-ptr) (ht-cap i64)) -> i64)
+(extern-c boot-id-op "adm_s_boot_id_op"
+          ((dst-base c-ptr) (dst-len i64) (src-base c-ptr) (src-len i64) (mode i64) (flag i64)) -> i64)
+(extern-c store-fmt-name "adm_s_store_fmt_name"
+          ((dst-base c-ptr) (dst-len i64) (mode i64) (vals c-ptr) (avoid-base c-ptr) (avoid-len i64)) -> i64)
+(extern-c ed-scan-step "adm_s_ed_scan_step"
+          ((dn-base c-ptr) (dn-len i64) (eng-base c-ptr) (eng-len i64) (state c-ptr)) -> i64)
+(extern-c ed-fast-slot-plan "adm_s_ed_fast_slot_plan" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c open-ed-eval "adm_s_open_ed_eval" ((ed-base c-ptr) (ed-len i64) (mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c destroy-plan-editions "adm_s_destroy_plan_editions"
+          ((classes-base c-ptr) (classes-len i64) (ed-cnt i64) (adp-cls i64) (strong-cls i64) (out-mc c-ptr)) -> i64)
+(extern-c store-handle-guard "adm_s_store_handle_guard"
+          ((mode i64) (a-base c-ptr) (a-len i64) (b-base c-ptr) (b-len i64) (vals c-ptr)) -> i64)
+(extern-c map-status "adm_s_map_status" ((kind i64) (c i64)) -> i64)
+(extern-c admr-verify-hdr "adm_s_admr_verify_hdr"
+          ((resp-base c-ptr) (resp-len i64) (calc-crc i64) (out-st c-ptr)) -> i64)
+(extern-c classify-abi-reply "adm_s_classify_abi_reply" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c serve-pack-cmd "adm_s_serve_pack_cmd"
+          ((cmd24-base c-ptr) (cmd24-len i64) (scratch-base c-ptr) (scratch-len i64) (vals c-ptr) (meta c-ptr)) -> i64)
+(extern-c ptr-table-op "adm_s_ptr_table_op" ((tab-base c-ptr) (tab-len i64) (val i64) (mode i64)) -> i64)
+(extern-c slot-plan "adm_s_slot_plan" ((phase i64) (a i64) (b i64) (hint i64)) -> i64)
+(extern-c open-flow-plan "adm_s_open_flow_plan"
+          ((mode i64) (buf-base c-ptr) (buf-len i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c core-op-plan "adm_s_core_op_plan"
+          ((mode i64) (buf-base c-ptr) (buf-len i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c open-select-index "adm_s_open_select_index"
+          ((body c-ptr) (blen i64) (segs-base c-ptr) (segs-len i64) (ht c-ptr) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c adrs-verify-step "adm_s_adrs_verify_step"
+          ((mode i64) (p0 c-ptr) (n0 i64) (p1 c-ptr) (n1 i64) (io c-ptr)) -> i64)
+(extern-c admn-seg-meta-and-seal "adm_s_admn_seg_meta_and_seal"
+          ((mode i64) (buf c-ptr) (blen i64) (name c-ptr) (nlen i64) (out c-ptr)) -> i64)
+(extern-c admq-policy "adm_s_admq_policy" ((prof i64) (buf c-ptr) (n i64) (calc-crc i64) (out-op c-ptr)) -> i64)
+(extern-c vec-meta-encode "adm_s_vec_meta_encode" ((dst c-ptr) (cap i64) (vals c-ptr) (imp c-ptr) (ilen i64)) -> i64)
+(extern-c seal-key-cfg-check "adm_s_seal_key_cfg_check" ((vals c-ptr)) -> i64)
+(extern-c ed-classify-state "adm_s_ed_classify_state" ((vals c-ptr)) -> i64)
+(extern-c core-op-guard "adm_s_core_op_guard" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c verify-sealed-inner-v1 "adm_s_verify_sealed_inner_v1" ((pt c-ptr) (n i64) (vals c-ptr)) -> i64)
+(extern-c create-check-editions "adm_s_create_check_editions" ((classes c-ptr) (clen i64) (ed-cnt i64)) -> i64)
+(extern-c vec-heap-upsert "adm_s_vec_heap_upsert"
+          ((entries c-ptr) (elen i64) (sid i64) (new-b i64) (state c-ptr)) -> i64)
+(extern-c seal-io-plan "adm_s_seal_io_plan" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c store-log-update "adm_s_store_log_update"
+          ((mode i64) (logs c-ptr) (llen i64) (idx i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c store-policy "adm_s_store_policy" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c ckpt-meta-plan "adm_s_ckpt_meta_plan" ((man c-ptr) (seg c-ptr) (reg c-ptr) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c core-lifecycle-plan "adm_s_core_lifecycle_plan" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c seal-lookup-seg-meta "adm_s_seal_lookup_seg_meta"
+          ((segs-base c-ptr) (segs-len i64) (ht c-ptr) (name-base c-ptr) (name-len i64) (io c-ptr)) -> i64)
+(extern-c read-small-ro "adm_store_handle_read_small_ro"
+          ((h c-ptr) (nm c-ptr) (mx u64) (buf c-ptr) (cap u64) (osz c-ptr) (ord c-ptr)) -> i32)
+
+;; Boot ids and the names of import and export files.
+(def- chk-boot-names () -> i64 !ffi
+  (steps
+    (:= b (raws 32 "abc-123 \r\n") d (raw 8) fn (raw 96))
+    (ok 204 (= (boot-id-op b 32 0 0 0 10) 7) (str= b "abc-123"))
+    (ok 205 (= (boot-id-op d 8 b 7 1 1) 1) (str= d "abc-123"))
+    (is 206 (boot-id-op b 7 d 7 2 3) 0 (boot-id-op b 7 (L "abc-124") 2 3) 1)
+    (is 207 (boot-id-op b 0 d 0 2 0) 0 (boot-id-op b 7 d 0 2 1) 2)
+    (ok 208 (> (store-fmt-name fn 96 0 (qs (list 42 (lu/i64-min))) 0 0) 0) (str= fn "imp-42--9223372036854775808.admh"))
+    (ok 209 (> (store-fmt-name fn 96 1 (qs '(7 99)) 0 0) 0) (str= fn "vec-import-7-99"))
+    (ok 210 (= (store-fmt-name fn 96 2 (qs '(123 45)) (L ".ADM_VEC_EXP_123_45.TMP")) 1) (str= fn ".adm_vec_exp_123_45_x.tmp"))
+    (ok 211 (= (store-fmt-name fn 96 2 (qs '(123 45)) (L ".ADM_VEC_EXP_123_45_X.TMP")) 1) (str= fn ".adm_vec_exp_123_45.tmp"))))
+
+;; Directory scans, the fast slot choice, and what an open or a destroy decides for an edition.
+(def- chk-editions () -> i64 !ffi
+  (steps
+    (:= eng (raw 2048) st (qs '(0 0 0 0 6 0)) fv (qs '(1 1 0 0 1 1 1)))
+    (ok 212 (= (ed-scan-step (L "manifest.0") eng 2048 st) 0) (not (= (fxand (tf/i64-of (q st 0)) 32) 0)) (= (q st 1) 1))
+    (wq! st 32 0) (wq! st 40 9)
+    (is 213 (ed-scan-step (L "seg-9-0.adms") eng 2048 st) 1 (q st 3) 9 (q st 1) 2)
+    (is 214 (ed-fast-slot-plan 0 (qs '(1 1 10 5 10 6)) 0) 1) (is 215 (ed-fast-slot-plan 1 fv 0) 1)
+    (wq! fv 32 0) (is 216 (ed-fast-slot-plan 1 fv 0) -1)
+    ;; A stable edition: created (288) and stable (576) records and manifest.0 (864) agree on mode, class and budget.
+    (:= eds (raw 1888) eo (raw 24) fo (raw 16) mc (raw 4))
+    (wd! eds 0 3) (ffi-write-u8 eds 283 1) (ffi-write-u8 eds 568 1) (ffi-write-u8 eds 857 1)
+    (ffi-write-u8 eds 288 1) (ffi-write-u8 eds 289 1) (wq! eds 296 1024)
+    (ffi-write-u8 eds 576 1) (ffi-write-u8 eds 577 1) (wq! eds 584 1024)
+    (wq! eds 864 5) (ffi-write-u8 eds 872 1) (ffi-write-u8 eds 873 1) (wq! eds 880 1024)
+    (is 217 (open-ed-eval eds 944 0 0 eo) 0 (q eo 0) 5 (q eo 2) 1)
+    (is 218 (open-ed-eval 0 0 1 (qs '(0 1 0 1 1 0 0)) fo) -8 (q fo 0) 1 (q fo 1) 0)
+    (wd! eds 944 6)
+    (is 219 (destroy-plan-editions eds 1888 2 -1 2 mc) 1)
+    (is 220 (destroy-plan-editions eds 1888 2 0 2 mc) -8 (destroy-plan-editions eds 1888 2 256 2 mc) -1)
+    (is 221 (destroy-plan-editions eds 1888 2 1 2 mc) 0 (ffi-read-u8 mc 0) 1 (ffi-read-u8 mc 1) 1)))
+
+;; True iff engine status s means damage: 112, 207, 402 to 409, 411, 652 to 663, 706 and 914, and no other.
+(def- corrupt-p ((s i64)) -> bool
+  (or (fx= s 112) (fx= s 207) (and (fx>= s 402) (fx<= s 411) (not (fx= s 410))) (and (fx>= s 652) (fx<= s 663)) (fx= s 706)
+      (fx= s 914)))
+
+;; First code of the rows (code status ...) that map-status translates otherwise; column i is the kind i.
+(def- map-rows ((n i64) (kind i64) (col i64) (rows (list (vec i64)))) -> i64 !ffi
+  (cond ((null rows) 0) ((= (map-status kind (at (car rows) 0)) (at (car rows) col)) (map-rows n kind col (cdr rows))) (t n)))
+
+;; Every status that the engine and the seal library return.
+(def- chk-statuses () -> i64 !ffi
+  (steps
+    (:= rows (list (vec 0 0 0) (vec 1 -11 -11) (vec 101 -1 -1) (vec 103 -3 -3) (vec 105 -13 -13) (vec 106 -20 -1) (vec 109 -11 -11)
+                   (vec 110 -10 -10) (vec 111 -11 -11) (vec 113 -11 -11) (vec 114 -2 -2) (vec 115 -17 -17) (vec 201 -1 -1)
+                   (vec 203 -11 -11) (vec 701 -1 -1) (vec 705 -11 -11) (vec 706 -6 -6) (vec 901 -1 -1) (vec 902 -1 -1)
+                   (vec 904 -17 -17) (vec 905 -8 -8) (vec 908 -1 -3) (vec 909 -13 -13) (vec 912 -3 -3) (vec 913 -20 -20)
+                   (vec 999 -2 -2)))
+    (sub (map-rows 222 0 1 rows)) (sub (map-rows 223 1 2 rows))
+    (sub (upto 1 70000 (lambda ((s i64)) -> i64
+                         (let ((a (map-status 0 s)) (b (map-status 1 s)))
+                           (cond ((or (not (eq (= a -6) (corrupt-p s))) (>= a 0)) 222)
+                                 ((or (not (eq (= b -6) (corrupt-p s))) (>= b 0)) 223)
+                                 (t 0))))))
+    (sub (map-rows 222 0 1 (list (vec 14 -11) (vec 2 -2) (vec 401 -1) (vec 410 -11) (vec 412 -11) (vec 515 -10) (vec 516 -11)
+                                 (vec 509 -1) (vec 651 -1) (vec 903 -5) (vec 910 -17) (vec 911 -4) (vec 206 -20))))
+    (sub (map-rows 224 2 1 (list (vec -1 -1) (vec -2 -1) (vec -4 -1) (vec -5 -2) (vec -6 -5) (vec -7 -13) (vec -8 -5) (vec -9 -11)
+                                 (vec -10 -3) (vec -11 -13) (vec -12 -11) (vec -13 -11) (vec -14 -6) (vec -15 -16) (vec -18 -16)
+                                 (vec -19 -16) (vec -20 -16) (vec -101 -16) (vec -104 -16) (vec -999 -16))))
+    (:= seal (vec -17 -19 -19 -6 -2 -19 -18 -18 -6 -6 -6 -6 -6 -6 -6 -6 -6 -17 -19 -18 -6 -6 -11))
+    (sub (upto 0 23 (lambda ((i i64)) -> i64 (if (= (map-status 3 (fx- -1 i)) (at seal i)) 0 225))))
+    (is 225 (map-status 3 -101) -1 (map-status 3 -104) -11 (map-status 3 -999) -2)
+    (is 225 (map-status 4 -14) -2 (map-status 4 0) -2)))
+
+;; Reply headers and classes, serve commands, pointer tables and the plans of an open.
+(def- chk-plans () -> i64 !ffi
+  (steps
+    (:= r (raws 21 "ADMR") ost (raw 8) ro (raw 24) tv (qs '(4 0 0)))
+    (wd! r 4 1) (wd! r 8 21) (wd! r 12 914)
+    (:= c (crc r 17))
+    (wd! r 17 c)
+    (is 226 (admr-verify-hdr r 21 c ost) 1 (q ost 0) 914) (is 227 (admr-verify-hdr r 21 (fxxor c 1) ost) 0)
+    (is 228 (classify-abi-reply 0 (qs '(-100 64 -64 4096 16)) ro) -11 (q ro 0) 36)
+    (is 229 (classify-abi-reply 1 (qs '(0 -15 512 0 0)) ro) -1 (q ro 0) -12 (q ro 2) 1)
+    (is 230 (classify-abi-reply 3 (qs '(-164 100)) ro) 1 (q ro 0) 100)
+    (is 231 (classify-abi-reply 4 tv ro) 0) (wq! tv 0 2) (is 232 (classify-abi-reply 4 tv ro) 1)
+    (:= scr (raw 128) meta (raw 48) tab (raw 32) seq (raw 8) nbb (raw 8) sb (qs '(100 0 0 256)))
+    (tf/mem-set meta 90 48)
+    (is 233 (serve-pack-cmd (raw 24) 24 scr 128 (qs '(23 7 99 48 0)) meta) 1 (ffi-read-u8 scr 28) 90)
+    (is 234 (ptr-table-op tab 32 0 0) 0) (is 235 (ptr-table-op tab 32 4660 1) 0 (ptr-table-op tab 32 0 0) 1)
+    (is 236 (ptr-table-op tab 32 4660 2) 0 (ptr-table-op tab 32 0 0) 0)
+    (is 237 (open-flow-plan 3 (L "log-42.adml") (qs '(0 1 0 0 1 65536 1 0)) seq) 1 (q seq 0) 42)
+    (is 237 (open-flow-plan 1 0 0 sb nbb) 1 (q nbb 0) 388)
+    (wq! sb 0 16777217) (is 237 (open-flow-plan 1 0 0 sb nbb) -1)
+    (wq! sb 0 16776100) (wq! sb 16 1) (wq! sb 24 16776100) (is 237 (open-flow-plan 1 0 0 sb nbb) 0)
+    (:= co (raw 32) vp (qs '(0 2 1 0 1 0 1 1 0)))
+    (is 238 (core-op-plan 2 0 0 vp co) -20)
+    (wq! vp 8 0) (is 239 (core-op-plan 2 0 0 vp co) 0 (q co 0) 1 (q co 1) 1 (q co 2) 1)
+    (is 240 (core-op-plan 4 0 0 (qs '(1 4096 5000 4096)) co) 1 (q co 1) 12288)
+    (is 241 (store-handle-guard 3 0 0 0 0 (qs '(5 1 0 0 5 1024 0))) -11 (store-handle-guard 3 0 0 0 0 (qs '(5 1 0 0 0 1024 0))) 0
+        (store-handle-guard 3 0 0 0 0 (qs '(5 1 0 0 2048 1024 0))) -6)))
+
+;; adm_store_handle_read_small_ro with no room: only an empty file fits, the size is still reported and nothing is written.
+(def- chk-small-reads ((wdir str)) -> i64 !ffi
+  (let ((dfd (tf/fd-open wdir (tf/o-rdonly-dir))) (h (tf/xalloc 1)) (sh (tf/xalloc (tf/sizeof-store-handle))))
+    (ffi-write-u8 h 0 165) (wd! sh (tf/offsetof-ed-fd) dfd)
+    (let ((rc (steps
+                (ok 242 (fx>= dfd 0))
+                (ok 243 (tf/write-file-exact (cat wdir "/log-1.adml") (z "hello") 5) (tf/write-file-exact (cat wdir "/log-2.adml") h 0))
+                (sub (each (list (cons "log-1.adml" (vec 244 0 -11 5)) (cons "log-1.adml" (vec 246 1 -11 5)) (cons "log-2.adml" (vec 247 0 0 0))
+                                 (cons "log-2.adml" (vec 248 1 0 0)))
+                           (lambda ((r (pair str (vec i64)))) -> i64
+                             (let ((v (cdr r)) (osz (qs '(99))) (ord (qs '(99))))
+                               (if (and (= (read-small-ro sh (z (car r)) 1024 (if (fx= (at v 1) 1) h 0) 0 osz ord) (at v 2))
+                                        (= (q osz 0) (at v 3)) (= (q ord 0) 0) (= (ffi-read-u8 h 0) 165))
+                                 0 (at v 0)))))))))
+      (tf/unlinkat-p dfd "log-1.adml" nil) (tf/unlinkat-p dfd "log-2.adml" nil)
+      (tf/fd-close dfd) (tf/xfree h) (tf/xfree sh)
+      rc)))
+
+;; Sets used and the descriptor of cache slot i.
+(def- slot! ((cs int) (i i64) (used i64) (fd i64)) -> i64 !ffi (ffi-write-u8 cs (fx* i 88) used) (wd! cs (fx+ 4 (fx* i 88)) fd))
+
+;; Unsigned limits of the open plans, and the count of used cache slots (fd at 4 of 88 bytes) with an open descriptor.
+(def- chk-bounds () -> i64 !ffi
+  (steps
+    (:= sb (qs '(100 0 1 -16)) nbb (raw 8) mn (lu/i64-min))
+    (is 282 (open-flow-plan 1 0 0 sb nbb) -1) (wq! sb 24 16776193) (is 283 (open-flow-plan 1 0 0 sb nbb) 0)
+    (wq! sb 16 0) (wq! sb 24 -133) (is 284 (open-flow-plan 1 0 0 sb nbb) 1 (q nbb 0) -1)
+    (is 285 (open-flow-plan 1 0 0 sb 0) -1) (wq! sb 24 -132) (is 286 (open-flow-plan 1 0 0 sb nbb) -1)
+    (is 289 (open-flow-plan 2 0 0 (qs '(0 10 5 10)) 0) -1)
+    (sub (each (list (cons '(-1 10 5 10) (vec 287 -1 0 0)) (cons '(0 10 -2 -1) (vec 288 -1 0 0)) (cons '(0 10 5 10) (vec 290 1 10 5))
+                     (cons '(9 10 5 10) (vec 291 -1 0 0)) (cons '(0 10 10 10) (vec 292 -1 0 0)) (cons '(0 10 -3 -1) (vec 293 1 -1 32))
+                     (cons '(1 10 -2 -1) (vec 294 1 10 32)) (cons (list mn -1 5 10) (vec 295 1 -1 5)) (cons (list mn -1 -2 -1) (vec 300 1 -1 32)))
+               (lambda ((r (pair (list int) (vec i64)))) -> i64
+                 (let* ((v (cdr r)) (o (raw 16)) (g (open-flow-plan 2 0 0 (qs (car r)) o)))
+                   (if (and (= g (at v 1)) (or (not (= g 1)) (and (= (q o 0) (at v 2)) (= (q o 1) (at v 3))))) 0 (at v 0))))))
+    (:= cs (raw 1408) fds (qs '(-1 -1 -1 -1 -1 -1)))
+    (slot! cs 0 1 -1) (slot! cs 1 1 7) (is 296 (store-handle-guard 0 cs 1408 0 0 fds) 1)
+    (slot! cs 2 1 0) (slot! cs 3 1 -2147483648) (slot! cs 4 0 5) (slot! cs 15 1 9) (wq! fds 0 3)
+    (is 297 (store-handle-guard 0 cs 1408 0 0 fds) 4)
+    (slot! cs 6 1 1073741824) (is 298 (store-handle-guard 0 cs 1408 0 0 fds) 5)
+    (slot! cs 7 1 2147483647) (is 299 (store-handle-guard 0 cs 1408 0 0 fds) 6)))
+
+;; The segment index of an open reply and the steps that verify a row segment.
+(def- chk-segments () -> i64 !ffi
+  (steps
+    (:= b (raw 96) segs (raw 80) ht (raw 64) si (qs '(0 1 80 16)) so (qs '(0 0 0 0 0 1515870810)))
+    (ffi-write-u8 b 0 7) (ffi-write-u8 b 1 7) (ffi-write-u8 b 5 3) (wq! b 6 2) (ffi-write-u8 b 14 5) (ffi-write-u8 b 15 7) (wb! b 19 "s1.adms")
+    (ffi-write-u8 b 26 3) (wq! b 27 128) (ffi-write-u8 b 39 7) (ffi-write-u8 b 40 1) (ffi-write-u8 b 44 7) (ffi-write-u8 b 45 5)
+    (ffi-write-u8 b 49 3) (wq! b 50 1) (ffi-write-u8 b 60 3) (wq! b 61 77)
+    (ok 250 (not (= (open-select-index b 70 segs 80 ht si so) 0)) (q= so 0 '(1 1 77 80 16 1515870810)) (str= segs "s1.adms"))
+    (is 251 (open-select-index 0 70 segs 80 ht si so) 0 (open-select-index b 70 0 80 ht si so) 0
+        (open-select-index b 70 segs 80 ht 0 so) 0 (open-select-index b 70 segs 80 ht si 0) 0)
+    (wq! si 8 -1) (is 251 (open-select-index b 70 segs 80 ht si so) 0)
+    (:= h (raws 24 "ADRS") sc (raws 8 "ADSC") de (raw 24) pks (qs '(10 20)) ofs (us '(90 95 100))
+        i0 (qs '(100 0 0 0 0 0)) i1 (qs '(0 62 100 0 0 0)) i2 (qs '(0 2 0 0 0 0)) i3 (qs '(0 90 3 100 1 0)))
+    (wd! h 4 2) (wd! h 8 1) (wd! h 12 38) (wd! h 16 62) (wd! h 20 14) (wd! sc 4 1)
+    (wq! de 0 1) (wd! de 8 2) (wd! de 12 62) (wd! de 16 78) (wd! de 20 100)
+    (is 252 (adrs-verify-step 0 0 24 sc 8 i0) 0 (adrs-verify-step 0 h 24 0 8 i0) 0 (adrs-verify-step 0 h 24 sc 8 0) 0)
+    (is 252 (adrs-verify-step 0 h 24 sc 8 i0) 1 (q i0 0) 1 (q i0 1) 38 (q i0 2) 62)
+    (is 252 (adrs-verify-step 1 de 24 0 0 i1) 1 (q i1 0) 1 (q i1 2) 2 (q i1 5) 90)
+    (is 253 (adrs-verify-step 2 pks 16 0 0 i2) 1 (q i2 0) 20)
+    (wq! pks 8 10) (wq! i2 16 0) (is 253 (adrs-verify-step 2 pks 16 0 0 i2) 0)
+    (is 253 (adrs-verify-step 3 ofs 12 0 0 i3) 1 (q i3 0) 100)
+    (wd! ofs 4 89) (wq! i3 0 0) (wq! i3 32 1) (is 253 (adrs-verify-step 3 ofs 12 0 0 i3) 0)))
+
+;; Manifest metadata, the request policy, vector metadata and sealing keys.
+(def- chk-metadata () -> i64 !ffi
+  (steps
+    (:= m (raws 65536 "ADMN") so (raw 16) mc (raw 8))
+    (wd! m 4 1) (wq! m 8 1) (ffi-write-u8 m 90 1) (ffi-write-u8 m 100 7) (wb! m 102 "s1.adms") (wq! m 136 512) (wd! m 144 305419896)
+    (is 254 (admn-seg-meta-and-seal 0 0 65536 (L "s1.adms") so) 0 (admn-seg-meta-and-seal 0 m 65536 0 7 so) 0
+        (admn-seg-meta-and-seal 1 0 65536 0 0 so) 0 (admn-seg-meta-and-seal 2 0 16 0 0 0) 0)
+    (is 254 (admn-seg-meta-and-seal 0 m 65536 (L "s1.adms") so) 1 (q so 0) 512 (q so 1) 305419896)
+    (wd! m 65532 (crc m 65532)) (wq! mc 0 (crc m 65532)) (is 255 (admn-seg-meta-and-seal 1 m 65536 0 0 mc) 0)
+    (ffi-write-u8 m 18 3)
+    (wd! m 65532 (crc m 65532)) (wq! mc 0 (crc m 65532)) (is 255 (admn-seg-meta-and-seal 1 m 65536 0 0 mc) 1)
+    (:= ad (raws 16 "ADMS"))
+    (ffi-write-u8 ad 8 4) (is 256 (admn-seg-meta-and-seal 2 ad 16 0 0 0) 4)
+    (ffi-write-u8 ad 8 99) (is 257 (admn-seg-meta-and-seal 2 ad 16 0 0 0) 0)
+    (:= rq (raws 21 "ADMQ") op (qs '(99)))
+    (wd! rq 4 1) (wd! rq 8 21) (wd! rq 12 16)
+    (:= c1 (crc rq 17))
+    (wd! rq 17 c1) (is 258 (admq-policy 0 0 21 0 op) -1 (q op 0) 0) (is 258 (admq-policy 0 rq 21 c1 op) 9 (q op 0) 16)
+    (wd! rq 12 32)
+    (:= c2 (crc rq 17))
+    (wd! rq 17 c2) (is 259 (admq-policy 0 rq 21 c2 op) 12 (q op 0) 32)
+    (is 260 (fxand (tf/i64-of (admq-policy 2 rq 21 (fxxor c2 1) op)) 8) 0)
+    (:= vm (raw 128) v2 (qs '(7 1 3 128 2 0)) vv (qs '(7 1 3 128 2)) kv (qs '(1 32 1 32 0 0 0 0)))
+    (is 261 (vec-meta-encode 0 128 vv (L "imp-1")) 0 (vec-meta-encode vm 128 vv 0 5) 0 (vec-meta-encode vm 128 0 (L "imp-1")) 0)
+    (wb! v2 36 "imp-1") (ok 261 (= (vec-meta-encode vm 128 vv (L "imp-1")) 41) (tf/mem-eq vm v2 41))
+    (is 262 (vec-meta-encode vm 10 vv (L "imp-1")) 0)
+    (is 263 (seal-key-cfg-check kv) 0) (wq! kv 8 16) (is 264 (seal-key-cfg-check kv) -1)
+    (wq! kv 8 32) (wq! kv 32 1) (wq! kv 40 1) (wq! kv 48 32) (is 265 (seal-key-cfg-check kv) 0)))
+
+;; Status that operation i turns each of the nine error classes into.
+(def- guard-table () -> (vec (vec i64))
+  (vec (vec -3 -7 -6 -6 -7 -7 -7 -7 -7) (vec -7 0 -6 -6 0 0 0 0 0) (vec -3 -16 -6 -16 -6 -6 -16 -16 -16)
+       (vec -7 -10 -7 -7 -7 -7 -7 -7 -7) (vec -16 -16 -16 -16 -16 -16 -16 -11 -16) (vec -3 -16 -1 -1 -16 -16 -16 -16 -16)
+       (vec -16 -16 -16 -1 -1 -16 -1 -16 -16) (vec -3 -16 -6 -16 -16 -6 -16 -16 -16) (vec -3 -16 -1 -16 -1 -1 -16 -16 -16)))
+
+;; Edition states, slot plans and the guards of the core operations.
+(def- chk-guards () -> i64 !ffi
+  (steps
+    (sub (upto 0 81 (lambda ((i i64)) -> i64
+                      (if (= (core-op-guard 0 (qs (list (fx/ i 9) (fxmod i 9))) 0) (at (at (guard-table) (fx/ i 9)) (fxmod i 9))) 0 269))))
+    (:= ev (qs '(0 1 1 1 1024 1 1 1 1024 0)) g3 (qs '(0 1 0 10 2)) g4 (qs '(1 1 32 21 100 1 1 64)) os (raw 8))
+    (is 266 (ed-classify-state ev) 3) (wq! ev 0 1) (is 267 (ed-classify-state ev) 2)
+    (wq! ev 0 0) (wq! ev 8 0) (wq! ev 40 0) (wq! ev 72 0) (is 268 (ed-classify-state ev) 6)
+    (is 270 (slot-plan 0 65536 -1 0) 0) (is 271 (slot-plan 1 -17 0 0) -17)
+    (is 272 (core-op-guard 2 ev 0) -1)
+    (is 273 (core-op-guard 3 g3 0) 1) (wq! g3 24 448) (is 273 (core-op-guard 3 g3 0) 0)
+    (is 274 (core-op-guard 4 g4 0) 0) (wq! g4 16 10) (is 274 (core-op-guard 4 g4 0) -1)
+    (is 275 (core-op-guard 5 (qs '(0 1 0 0 0 0 0)) os) 16 (q os 0) 0) (is 276 (core-op-guard 6 (qs '(0 84 448)) 0) -11)))
+
+;; Seal the first n bytes of pt with their checksum, and verify them as a segment of that kind and n + 4 bytes.
+(def- verify-inner ((pt int) (kind i64) (n i64)) -> int !ffi
+  (let ((c (crc pt n))) (wd! pt n c) (verify-sealed-inner-v1 pt (fx+ n 4) (qs (list kind (fx+ n 4) c c)))))
+
+;; Unsealed plaintext of version 1: a register segment and a row segment with one bad key or offset.
+(def- chk-inner () -> i64 !ffi
+  (steps
+    (:= pt (raws 256 "ADMS"))
+    (wd! pt 4 1) (ffi-write-u8 pt 8 3) (is 277 (verify-inner pt 3 80) 1)
+    (:= c (crc pt 80))
+    (is 277 (verify-sealed-inner-v1 0 84 (qs (list 3 84 c c))) 0 (verify-sealed-inner-v1 pt 84 0) 0)
+    (is 278 (verify-sealed-inner-v1 pt 84 (qs (list 3 84 (fxxor c 1) c))) 0)
+    (:= p (raws 256 "ADMS"))
+    (wd! p 4 1) (ffi-write-u8 p 8 2) (wq! p 64 100)
+    (wb! p 80 "ADRS") (wd! p 84 2) (wd! p 88 1) (wd! p 92 38) (wd! p 96 62) (wd! p 100 14)
+    (wb! p 104 "ADSC") (wd! p 108 1) (wq! p 118 1) (wd! p 126 2) (wd! p 130 62) (wd! p 134 78)
+    (wd! p 138 100) (wq! p 142 10) (wq! p 150 20) (wd! p 158 90) (wd! p 162 95) (wd! p 166 100)
+    (is 279 (verify-inner p 2 180) 1) (wq! p 150 10) (is 280 (verify-inner p 2 180) 0)
+    (wq! p 150 20) (wd! p 162 89) (is 281 (verify-inner p 2 180) 0)))
+
+;; Creation checks, the vector heap table, and I/O plans of sealed files.
+(def- chk-lifecycle () -> i64 !ffi
+  (steps
+    (:= eds (raw 1888) vh (raw 64) st (qs '(0 4 0 0 0)) ov (qs '(1 4 -11 0 0)))
+    (wd! eds 0 6) (wd! eds 944 1) (is 303 (create-check-editions 0 1888 1) -1 (create-check-editions eds 1888 2) 0)
+    (wd! eds 944 3) (is 304 (create-check-editions eds 1888 2) -4) (wd! eds 944 2) (is 305 (create-check-editions eds 1888 2) -7)
+    (is 306 (vec-heap-upsert vh 64 7 100 0) 0 (vec-heap-upsert vh 64 7 100 st) 1 (q st 0) 1 (q st 2) 100)
+    (sub (each (list (vec 7 250 1 1 250 100) (vec 8 10 1 -1 -1 -1) (vec 9 10 1 -1 -1 -1) (vec 10 10 1 4 -1 -1) (vec 11 10 0 4 -1 -1)
+                     (vec 7 300 1 4 330 250))
+               (lambda ((u (vec i64))) -> i64
+                 (if (and (= (vec-heap-upsert vh 64 (at u 0) (at u 1) st) (at u 2)) (or (= (at u 3) -1) (= (q st 0) (at u 3)))
+                          (or (= (at u 4) -1) (and (= (q st 2) (at u 4)) (= (q st 4) (at u 5)))))
+                   0 307))))
+    (is 308 (vec-heap-upsert vh 64 12 20 ov) 0 (q ov 0) 1 (q ov 2) -11)
+    (is 308 (vec-heap-upsert vh 64 7 -1 st) 1 (q st 0) 3 (q st 2) 30 (q st 4) 300)
+    (:= iv (qs '(2 1024 10)) o (raw 24))
+    (is 309 (seal-io-plan 0 0 o) -1 (seal-io-plan 0 iv 0) -1 (seal-io-plan 3 iv o) -1)
+    (is 310 (seal-io-plan 0 iv o) 0 (q o 0) 65628 (q o 1) 65536 (q o 2) 64)
+    (is 311 (seal-io-plan 1 iv o) 0 (q o 0) 1066 (q o 2) 42)
+    ;; Ledger row: active 0, sequence 8, end offset 16, appended LSN 24, flushed LSN 32.
+    (:= lg (raw 640) uv (qs '(20 5 1)) eo (raw 8) tl (raw 8))
+    (ffi-write-u8 lg 0 1) (wq! lg 8 1) (wq! lg 16 36)
+    (is 312 (store-log-update 0 0 640 0 uv eo) -1 (store-log-update 0 lg 640 0 uv eo) 0 (q eo 0) 36 (q lg 2) 56 (q lg 3) 5)
+    (is 313 (store-log-update 1 lg 640 0 (qs '(1)) tl) 0 (q tl 0) 5 (q lg 4) 5)))
+
+;; Store and core policies, checkpoint metadata and the sealed segment index.
+(def- chk-policies () -> i64 !ffi
+  (steps
+    (is 314 (store-policy 0 0 0) -1 (store-policy 0 (qs '(0 1 2 1 1 100 0)) 0) 5)
+    (is 315 (store-policy 1 (qs '(0 1 0 1 0 0 1 1 0)) 0) 47 (store-policy 2 (qs '(1 65536 1 1024 1)) 0) 1)
+    (is 316 (store-policy 3 (qs '(1 100 200 100)) 0) 0 (store-policy 4 (qs '(1 100 1 1 1 1 64)) 0) 1)
+    (is 317 (store-policy 5 (qs '(3 1 1 1 1)) 0) 1 (store-policy 6 (qs '(0 0 0)) 0) -5)
+    (:= m (raws 65536 "ADMN") mo (raw 48) lo (raw 24))
+    (ffi-write-u8 m 18 1) (ffi-write-u8 m 90 2)
+    (ffi-write-u8 m 100 7) (wb! m 102 "s1.adms") (wq! m 136 512) (wd! m 144 287454020)
+    (ffi-write-u8 m 172 7) (wb! m 174 "r1.adms") (wq! m 208 256) (wd! m 216 1432778632)
+    (is 318 (ckpt-meta-plan 0 (z "s1.adms") 0 (qs '(65536 7 7)) mo) 0 (ckpt-meta-plan m (z "s1.adms") 0 (qs '(65536 7 -1)) mo) 0)
+    (ok 319 (= (ckpt-meta-plan m (z "s1.adms") (z "r1.adms") (qs '(65536 7 7)) mo) 1) (q= mo 0 '(512 287454020 256 1432778632 1 2)))
+    (:= l0 (qs '(0 1 100 1 100)))
+    (is 320 (core-lifecycle-plan 0 0 lo) -1 (core-lifecycle-plan 0 l0 0) 1
+        (core-lifecycle-plan 0 (qs '(2 281474976710656 100000 0)) lo) 0)
+    (is 321 (core-lifecycle-plan 1 (qs '(0 2 0 0 10 5 8)) 0) 1 (core-lifecycle-plan 2 (qs '(1 0 0 0 7 0)) 0) 1)
+    (is 323 (core-lifecycle-plan 4 (qs '(0 0 128 1 1 0)) lo) 0 (q lo 0) 1 (q lo 1) 2 (core-lifecycle-plan 5 (qs '(1 5 10 0)) 0) 0)
+    (:= segs (raw 160) ht (raw 64) io (qs '(1 16)))
+    (wb! segs 0 "seg-1.adms") (wq! segs 64 2) (wq! segs 72 4096) (cstr64-ht-reindex segs 160 1 80 ht 16)
+    (is 324 (seal-lookup-seg-meta 0 160 ht (L "seg-1.adms") io) 0 (seal-lookup-seg-meta segs 160 ht 0 10 io) 0
+        (seal-lookup-seg-meta segs 160 ht (L "seg-1.adms") 0) 0)
+    (is 325 (seal-lookup-seg-meta segs 160 ht (L "seg-1.adms") io) 1 (q io 0) 2 (q io 1) 4096)
+    (is 326 (seal-lookup-seg-meta segs 160 0 (L "seg-1.adms") (qs '(1 16))) 0
+        (seal-lookup-seg-meta segs 160 ht (L "seg-1.adms") (qs '(1 -16))) 0
+        (seal-lookup-seg-meta segs 160 ht (L "seg-1.adms") (qs '(1 4294967312))) 0)
+    (is 327 (seal-lookup-seg-meta segs 160 ht (L "missing") (qs '(1 16))) 0)))
+
+;; Pass on the result r of a group, report its first failed check, and empty the arena for the next group.
+(def- group ((name str) (r i64)) -> i64 (!io !ffi)
+  (if (fx= r 0) nil (print-err (cat name " fail " (str r))))
+  (arena-reset)
+  r)
+
+;; Entry point: the argument is a scratch directory.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (null args)
+      99
+      (progn
+        (arena-open)
+        (let ((r (steps
+                   (sub (group "suspect" (lu/chk-suspect))) (sub (group "tables" (lu/chk-tables)))
+                   (sub (group "parsers" (lu/chk-parsers))) (sub (group "w2b_enc" (lu/chk-enc)))
+                   (sub (group "w2b_store" (lu/chk-store))) (sub (group "w2c" (lu/chk-w2c)))
+                   (sub (group "w3b names" (chk-boot-names))) (sub (group "w3b editions" (chk-editions)))
+                   (sub (group "w3b statuses" (chk-statuses))) (sub (group "w3b plans" (chk-plans)))
+                   (sub (group "w3b reads" (chk-small-reads (car args)))) (sub (group "store bounds" (chk-bounds)))
+                   (sub (group "w4a segments" (chk-segments))) (sub (group "w4a metadata" (chk-metadata)))
+                   (sub (group "w4a guards" (chk-guards))) (sub (group "w4a inner" (chk-inner)))
+                   (sub (group "w6a lifecycle" (chk-lifecycle))) (sub (group "w6a policies" (chk-policies))))))
+          (arena-close)
+          (if (fx= r 0) (print "[PASS] adm_{core,store}_leaf_s unit+edge+ABI parity (285 checks)") nil)
+          r)))))

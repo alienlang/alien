@@ -51,7 +51,8 @@
 ;; The folders under tests/db_mobile that hold shared drivers and data but no suite. The C core runner modules sit
 ;; beside c_core rather than in it, because c_core already holds the 50 files a directory may hold.
 (def- support-folders () -> (list str)
-  (list "c_core" "c_core_shared" "c_core_runner" "core_s_helpers" "native_policy_hosts" "playground" "posix_cases" "posix_fixtures" "web_sdk" "posix_fixtures_b" "posix_pure_drivers" "step_cases" "abi_shell_hosts"))
+  (list "c_core" "c_core_shared" "c_core_runner" "c_core_wb" "core_s_helpers" "native_policy_hosts" "playground" "posix_cases"
+        "posix_fixtures" "web_sdk" "posix_fixtures_b" "posix_pure_drivers" "step_cases" "abi_shell_hosts"))
 
 ;; The set of the folders ("" for tests/db_mobile itself) of the suite paths whose file name contains filt.
 (def- matching-folders ((paths (list str)) (filt str) (acc (map str bool))) -> (map str bool)

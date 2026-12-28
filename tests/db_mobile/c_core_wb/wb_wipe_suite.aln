@@ -1,0 +1,115 @@
+;;; tests/db_mobile/c_core_wb/wb_wipe_suite.aln -- A sealed handle overwrites plaintext with zeros before it frees it.
+;;; T1 checkpoint scratch on close, T2 pending reply on close, T3 pending reply before the next write, T4 scratch of a
+;;; failed open, T5 pending reply after it is read. Run by c_core_suite.aln.
+
+(import adm_test_ffi :as tf)
+(import wb_base :as b)
+(import wb_env :as en)
+
+(extern-c c-read "adm_db_read_response" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+(extern-c c-hook "adm_test_set_ckpt_post_flush_hook" ((hook c-ptr) (ctx c-ptr)) -> void)
+(extern-c c-reset "adm_store_reset_faults" ((st c-ptr)) -> void)
+
+;; Watch the n-byte block at p until it is freed.
+(def- watch ((p int) (n int)) -> i64 !ffi
+  (b/w! (b/w-freed) 0) (b/w! (b/w-wiped) 0) (b/w! (b/w-free-len) n) (b/w! (b/w-free-ptr) p) 0)
+
+;; True iff the watched block was freed as zeros; ends the watch.
+(def- wiped-p () -> bool !ffi
+  (let ((ok (and (= (b/w (b/w-freed)) 1) (= (b/w (b/w-wiped)) 1)))) (watch 0 0) ok))
+
+;; Watch the kept reply of db after setting bits in its last byte, and in its first byte if both; returns the last byte.
+(def- watch-pending ((e en/Env) (db int) (both bool)) -> i64 !ffi
+  (let ((p (en/g8 e db "AdmDbHandle.pending_pump_resp")) (n (tf/i64-of (en/g8 e db "AdmDbHandle.pending_pump_len"))))
+    (if (or (= p 0) (fx< n 1))
+      0
+      (progn
+        (if both (ffi-write-u8 p 0 (fxxor 255 (fxand (fxxor 255 (ffi-read-u8 p 0)) 165))) nil)
+        (ffi-write-u8 p (fx- n 1) (fxxor 255 (fxand (fxxor 255 (ffi-read-u8 p (fx- n 1))) 165)))
+        (watch p n)
+        (ffi-read-u8 p (fx- n 1))))))
+
+;; Write row pk with no room for its reply, which db then keeps; t0 is the name of the test.
+(def- stash ((e en/Env) (t0 str) (db int) (pk i64)) -> bool (!io !ffi)
+  (en/ck e (cat t0 ": stash pending") (en/write-short e db pk))
+  (en/ck e (cat t0 ": pending live")
+         (and (not (= (en/g8 e db "AdmDbHandle.pending_pump_resp") 0)) (> (en/g8 e db "AdmDbHandle.pending_pump_len") 0))))
+
+;; Open sealed database nm.
+(def- open ((e en/Env) (label str) (nm str)) -> int (!io !ffi)
+  (let ((db (en/open-db e nm t))) (en/ck e label (not (= db 0))) db))
+
+;; T1: the scratch buffer of a checkpoint.
+(def- scratch-close ((e en/Env)) -> bool (!io !ffi)
+  (en/ck e "T1: create" (en/create e "wipe_t1" t))
+  (let ((db (open e "T1: open" "wipe_t1")))
+    (en/ck e "T1: write" (fx= (en/write-row e db 1) 0))
+    (en/ck e "T1: ckpt" (en/ckpt e db))
+    (let ((p (en/g8 e db "AdmDbHandle.scratch_buf")) (n (tf/i64-of (en/g8 e db "AdmDbHandle.scratch_cap"))))
+      (en/ck e "T1: scratch live" (and (not (= p 0)) (fx> n 0) (fx= (en/g1 e db "AdmDbHandle.scratch_sensitive") 1)))
+      (if (= p 0) nil (progn (tf/mem-set p 165 n) (watch p n))))
+    (en/ck e "T1: close" (en/close-ok db))
+    (en/ck e "T1: sealed close wiped full scratch_buf before free" (wiped-p))))
+
+;; T2, T3 and T5: the reply that a write could not deliver.
+(def- pending ((e en/Env)) -> bool (!io !ffi)
+  (let ((db (open e "T2: open" "wipe_t1")))
+    (stash e "T2" db 2)
+    (watch-pending e db t)
+    (en/ck e "T2: close" (en/close-ok db))
+    (en/ck e "T2: sealed close wiped full pending_pump_resp before free" (wiped-p)))
+  (let ((db (open e "T3: open" "wipe_t1")) (got (b/raw 8)))
+    (stash e "T3" db 3)
+    (watch-pending e db t)
+    (en/ck e "T3: next write" (fx= (en/write-row e db 4) 0))
+    (en/ck e "T3: clear_pending_pump_resp wiped full pending_pump_resp before free" (wiped-p))
+    (stash e "T5" db 5)
+    (let* ((n (tf/i64-of (en/g8 e db "AdmDbHandle.pending_pump_len"))) (last (watch-pending e db nil))
+           (rc (c-read db (en/env-resp e) 262144 got)))
+      (en/ck e "T5: drain" (and (fx= rc 0) (= (b/q got 0) n) (fx= (ffi-read-u8 (en/env-resp e) (fx- n 1)) last))))
+    (en/ck e "T5: db_read_response_locked wiped full pending_pump_resp before free" (wiped-p))
+    (en/ck e "T5: close" (en/close-ok db))))
+
+;; Leave a log of twelve rows in wipe_t4, one row per open.
+(def- prepare ((e en/Env) (pk i64)) -> i64 (!io !ffi)
+  (if (fx> pk 12)
+    0
+    (let ((db (open e "T4: prep open" "wipe_t4")))
+      (en/ck e "T4: prep write" (fx= (en/write-row e db pk) 0))
+      (en/ck e "T4: prep close" (en/close-ok db))
+      (prepare e (fx+ pk 1)))))
+
+;; Called by the checkpoint of an open after its segment is flushed. The words of c are the store, the offsets of scratch_buf
+;; and scratch_cap, and the size of the scratch buffer found. The first call marks and watches it and fills the disk.
+(def- on-flushed ((h int) (_seg int) (c int)) -> i64 !ffi
+  (if (not (= (b/q c 4) 0))
+    0
+    (let ((p (ffi-read-ptr h (b/qi c 1))) (n (tf/i64-of (ffi-read-u64 h (b/qi c 2)))))
+      (b/wq! c 32 1)
+      (if (or (= p 0) (fx< n 1)) nil (progn (b/wq! c 24 n) (ffi-write-u8 p (fx- n 1) 165) (watch p n)))
+      (tf/arm-fault! (b/q c 0) (tf/fault-write) 0 (tf/enospc)))))
+
+;; T4: the scratch buffer of an open whose checkpoint finds the disk full.
+(def- failed-open ((e en/Env)) -> bool (!io !ffi)
+  (en/ck e "T4: create" (en/create e "wipe_t4" t))
+  (prepare e 1)
+  (let ((c (b/qs (list (en/store-of e) (en/off e "AdmDbHandle.scratch_buf") (en/off e "AdmDbHandle.scratch_cap") 0 0))))
+    (c-hook (ffi-callback on-flushed ((h c-ptr) (seg c-ptr) (c c-ptr)) -> void) c)
+    (let ((r (en/open-status e "wipe_t4" t)))
+      (c-hook 0 0)
+      (en/ck e "T4: 13th open fence fails ENOSPC" (and (fx= (car r) -10) (= (cdr r) 0))))
+    (en/ck e "T4: fence hook watched live scratch_buf" (and (= (b/q c 4) 1) (> (b/q c 3) 0)))
+    (en/ck e "T4: open_teardown_db wiped full scratch_buf before free" (wiped-p))))
+
+;; Entry point: the member table and a scratch directory.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (e (en/env-open (car args) (cadr args) "adm_wipe_wb_")))
+    (en/ck e "mkdtemp" t)
+    (en/ck e "shell_create" (not (= (en/env-sh e) 0)))
+    (scratch-close e)
+    (pending e)
+    (failed-open e)
+    (c-reset (en/store-of e)) (en/power! e)
+    (en/ck e "destroy wipe_t1" (en/destroy e "wipe_t1"))
+    (en/ck e "destroy wipe_t4" (en/destroy e "wipe_t4"))
+    (en/env-close e "wave5a_wipe_probe" ", 0 failures")))

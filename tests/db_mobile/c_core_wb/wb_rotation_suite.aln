@@ -1,0 +1,180 @@
+;;; tests/db_mobile/c_core_wb/wb_rotation_suite.aln -- Log rotation on the real engine and seal profiles: plain and sealed
+;;; rotation, refused requests, a deferred open, a failed unlink and replies that name a wrong log. Run by c_core_suite.aln.
+
+(import adm_test_ffi :as tf)
+(import adm_abi :only (abi-const abi-get))
+(import wb_base :as b)
+(import wb_env :as en)
+
+(extern-c c-rotate "pump_rotate_log_locked" ((db c-ptr)) -> i32)
+(extern-c c-materialize "db_ensure_writable_materialized_locked" ((db c-ptr) (out c-ptr)) -> i32)
+(extern-c c-step "adm_db_sync_step_durable" ((db c-ptr) (rq c-ptr) (n u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+(extern-c c-read "adm_db_read_response" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+
+;; Rotate the log of db.
+(def- rotate ((e en/Env) (db int)) -> i64 !ffi
+  (en/locked e db t)
+  (let ((st (c-rotate db))) (en/locked e db nil) st))
+
+;; Open database nm.
+(def- open ((e en/Env) (nm str) (sealed bool)) -> int (!io !ffi)
+  (let ((db (en/open-db e nm sealed))) (en/ck e "w11m: open" (not (= db 0))) db))
+
+;; Sequence number of the active log.
+(def- log-seq ((e en/Env) (db int)) -> int !ffi (en/g8 e db "AdmDbHandle.active_log_seq"))
+
+;; Sequence number that a rotation gives the next log.
+(def- next-seq ((e en/Env) (db int)) -> int !ffi
+  (let ((s (log-seq e db)) (n (en/g8 e db "AdmDbHandle.next_log_seq"))) (if (> n s) n (+ s 1))))
+
+;; Name of the active log.
+(def- log-name ((e en/Env) (db int)) -> str !ffi (tf/read-cstr (en/gp e db "AdmDbHandle.active_log_name") 64))
+
+;; True iff db has file nm.
+(def- file-p ((e en/Env) (db int) (nm str)) -> bool !ffi (>= (en/file-size-of e db (b/z nm)) 0))
+
+;; Rotate, write, reopen and write; hb is the size of the log header.
+(def- rot-ok ((e en/Env) (nm str) (sealed bool) (pk i64) (hb i64)) -> bool (!io !ffi)
+  (let ((db (open e nm sealed)))
+    (if (= db 0)
+      nil
+      (progn
+        (en/ck e "rot: write before" (fx= (en/write-row e db pk) 0))
+        (let* ((g0 (en/g8 e db "AdmDbHandle.manifest_gen")) (nx (next-seq e db)) (old (log-name e db)) (new (cat "log-" (str nx) ".adml")))
+          (en/ck e "rot: pump_rotate_log_locked" (fx= (rotate e db) 0))
+          (en/ck e "rot: canonical active log + manifest generation"
+                 (and (= (log-seq e db) nx) (equal (log-name e db) new) (> (en/g8 e db "AdmDbHandle.manifest_gen") g0)))
+          (en/ck e "rot: new log header written, old log kept" (and (= (en/file-size-of e db (b/z new)) hb) (file-p e db old)))
+          (en/ck e "rot: write after + close" (and (fx= (en/write-row e db (fx+ pk 1)) 0) (en/close-ok db)))
+          (let ((d2 (open e nm sealed)))
+            (if (= d2 0)
+              nil
+              (progn
+                (en/ck e "rot: reopen recovers the rotated log" (and (>= (log-seq e d2) nx) (file-p e d2 new)))
+                (en/ck e "rot: write after reopen" (fx= (en/write-row e d2 (fx+ pk 2)) 0))
+                (en/ck e "rot: close reopened" (en/close-ok d2))))))))))
+
+;; Refuse the first n requests of operation op, and rotations with status st unless it is 0; restart the request count.
+(def- refuse! ((op i64) (n i64) (st i64)) -> i64 !ffi
+  (b/w! (b/w-op) op) (b/w! (b/w-refuse) n) (b/w! (b/w-rotate) st) (b/w! (b/w-sends) 0) 0)
+
+;; Status in the reply buffer.
+(def- reply-status ((e en/Env)) -> i64 !ffi (ffi-read-u32 (en/env-resp e) 12))
+
+;; Number of requests that the hook counted.
+(def- sends () -> int !ffi (b/w (b/w-sends)))
+
+;; Refused writes and sync steps on a sealed log of 8 MiB, which only its cached offset claims.
+(def- refusals ((e en/Env)) -> bool (!io !ffi)
+  (let ((db (open e "w11m_s" t)) (n (b/raw 8)) (rq (b/raws 21 "ADMQ")) (resp (en/env-resp e)))
+    (if (= db 0)
+      nil
+      (let ((seq (log-seq e db)))
+        (refuse! 16 1 0)
+        (en/ck e "durable: no rotation for a small WAL"
+               (and (fx= (en/write-row e db 5) 0) (fx= (reply-status e) 109) (= (sends) 1) (= (log-seq e db) seq)))
+        (en/s8! e db "AdmDbHandle.active_log_offset" 8388608)
+        (refuse! 16 1 1)
+        (en/ck e "durable: soft refusal delivers saved write reply after scratch reuse"
+               (and (fx= (en/write-row e db 5) 0) (= (sends) 1) (fx= (reply-status e) 109)))
+        (refuse! 16 1 914)
+        (en/ck e "durable: fatal rotation precedes reply" (and (fx= (en/write-row e db 5) -6) (= (sends) 1)))
+        (b/wd! rq 4 1) (b/wd! rq 8 21) (b/wd! rq 12 52) (b/wd! rq 17 (b/crc rq 17))
+        (refuse! 52 2 0)
+        (en/ck e "durable: one sync retry on real rotation"
+               (and (fx= (c-step db rq 21 0 0 n) -11) (= (b/q n 0) 21) (= (sends) 2) (> (log-seq e db) seq)))
+        (en/ck e "durable: pending sync reply survives owned buffer wipe"
+               (and (fx= (c-read db resp 21 n) 0) (= (b/q n 0) 21) (fx= (reply-status e) 109)))
+        (en/s8! e db "AdmDbHandle.active_log_offset" 8388608)
+        (refuse! 16 1 0)
+        (en/ck e "durable: real write and publish after retry"
+               (and (fx= (en/write-row e db 5) 0) (= (sends) 2) (fx= (reply-status e) 0)))
+        (refuse! 0 0 0)
+        (en/ck e "durable: close after retries" (en/close-ok db))))))
+
+;; Finish a deferred open without growing the scratch buffer that the handle keeps.
+(def- deferred ((e en/Env)) -> bool (!io !ffi)
+  (let ((d1 (open e "w11m_d" nil)))
+    (if (= d1 0)
+      nil
+      (progn
+        (en/ck e "def: write + ckpt + close" (and (fx= (en/write-row e d1 1) 0) (en/ckpt e d1) (en/close-ok d1)))
+        (let ((db (open e "w11m_d" nil)))
+          (if (= db 0)
+            nil
+            (let ((was (en/g1 e db "AdmDbHandle.open_end_deferred")))
+              (en/locked e db t)
+              (let ((st (c-materialize db 0)))
+                (en/locked e db nil)
+                (en/ck e "def: deferred open-end materializes without growing the retained scratch past 8192 bytes"
+                       (and (fx= was 1) (fx= st 0) (fx= (en/g1 e db "AdmDbHandle.open_end_deferred") 0)
+                            (<= (en/g8 e db "AdmDbHandle.scratch_cap") 8192))))
+              (en/ck e "def: write + close" (and (fx= (en/write-row e db 2) 0) (en/close-ok db))))))))))
+
+;; A log that cannot be unlinked is kept in the retry list and goes with the next checkpoint.
+(def- unlink-retry ((e en/Env)) -> bool (!io !ffi)
+  (let ((db (open e "w11m_u" nil)) (st (en/store-of e)))
+    (if (= db 0)
+      nil
+      (progn
+        (en/ck e "obs: write" (fx= (en/write-row e db 7) 0))
+        (let ((old (log-name e db)) (cnt (fx+ (en/off e "AdmDbHandle.retry_obs") (en/off e "AdmObsSet.cnt"))))
+          (en/ck e "obs: rotate away from old log" (and (fx= (rotate e db) 0) (not (equal (log-name e db) old))))
+          (tf/arm-fault! st 7 (b/z old) (tf/eio))
+          (en/ck e "obs: write 2" (fx= (en/write-row e db 8) 0))
+          (en/ck e "obs: ckpt 1" (en/ckpt e db))
+          (en/ck e "obs: failed unlink retained in retry_obs"
+                 (and (fx= (abi-get "AdmFaultHooks" "fail_op" (tf/faults st)) (abi-const "ADM_FAULT_NONE"))
+                      (fx= (ffi-read-u32 db cnt) 1)
+                      (b/str= (ffi-read-ptr db (fx+ (en/off e "AdmDbHandle.retry_obs") (en/off e "AdmObsSet.items"))) old)
+                      (fx= (en/g1 e db "AdmDbHandle.has_more_obsolete") 1) (file-p e db old)))
+          (en/ck e "obs: write 3" (fx= (en/write-row e db 9) 0))
+          (en/ck e "obs: ckpt 2" (en/ckpt e db))
+          (en/ck e "obs: retry reclaimed old log, active log kept"
+                 (and (fx= (ffi-read-u32 db cnt) 0) (not (file-p e db old)) (file-p e db (log-name e db))))
+          (en/ck e "obs: close" (en/close-ok db)))))))
+
+;; Names that a rotation to log nx must not accept: a skipped number, a segment, a leading zero, a wrong suffix and a NUL.
+(def- bad-names ((nx int)) -> (list str)
+  (list (cat "log-" (str (+ nx 7)) ".adml") "seg-1-0.adms" (cat "log-0" (str nx) ".adml") (cat "log-" (str nx) ".admx")
+        (cat "log-" (str nx) ".adml" (tf/bytes-of (list 0)) "suffix")))
+
+;; Answer the rotation of a fresh handle with bad name v and with those after it.
+(def- reject-from ((e en/Env) (v i64)) -> bool (!io !ffi)
+  (if (fx= v 5)
+    t
+    (let ((db (open e "w11m_u" nil)))
+      (if (= db 0)
+        nil
+        (progn
+          (en/ck e "rej: write" (not (fx= (en/write-row e db (fx+ 10 (fxand v 1))) -13)))
+          (let* ((s0 (log-seq e db)) (bad (nth v (bad-names (next-seq e db)))) (old (log-name e db)) (p (b/z bad)))
+            (b/w! (b/w-bad) p) (b/w! (b/w-bad-len) (len bad)) (b/w! (b/w-failed-ops) 0) (b/w! (b/w-armed) 1)
+            (let ((st (rotate e db)))
+              (b/w! (b/w-armed) 0)
+              (en/ck e "rej: non-canonical rotate-start name poisons after OP-MANIFEST-FAILED"
+                     (and (fx= st -13) (= (b/w (b/w-failed-ops)) 1) (fx= (en/g4 e db "AdmDbHandle.state") 5))))
+            (en/ck e "rej: no log written, active log unchanged"
+                   (and (equal (log-name e db) old) (= (log-seq e db) s0) (= (en/file-size-of e db p) -1))))
+          (en/close-ok db)
+          (reject-from e (fx+ v 1)))))))
+
+;; Entry point: the member table and a scratch directory.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (e (en/env-open (car args) (cadr args) "w11m_rot_")))
+    (en/ck e "create unsealed" (en/create e "w11m_u" nil))
+    (en/ck e "create sealed" (en/create e "w11m_s" t))
+    (rot-ok e "w11m_u" nil 1 36)
+    (rot-ok e "w11m_s" t 1 100)
+    (refusals e)
+    (en/ck e "create deferred" (en/create e "w11m_d" nil))
+    (deferred e)
+    (unlink-retry e)
+    (reject-from e 0)
+    (let ((db (open e "w11m_u" nil)))
+      (if (= db 0) nil (en/ck e "reopen after rejects" (and (fx= (en/write-row e db 12) 0) (en/close-ok db)))))
+    (en/ck e "destroy" (and (en/destroy e "w11m_u") (en/destroy e "w11m_s")))
+    (en/ck e "destroy deferred" (en/destroy e "w11m_d"))
+    (en/env-close e "w11m_rot_drv"
+                  (cat ": in-place unsealed + sealed WAL rotation, failed-unlink retry reclaim, 4 non-canonical rotate-start names "
+                       "rejected, deferred open-end keeps the 8192-byte scratch"))))

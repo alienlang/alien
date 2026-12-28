@@ -1,0 +1,49 @@
+;;; tests/db_mobile/c_core_wb/abi_crc32c_suite.aln -- adm_crc32c[_update] and adm_hc_crc32c[_update]_hw against the runtime: null
+;;; and empty input, the RFC 3720 value, misaligned starts, spans up to 4096 bytes, and continued checksums.
+
+(extern-c c-upd "adm_crc32c_update" ((crc u32) (p c-ptr) (n u64)) -> u32)
+(extern-c c-one "adm_crc32c" ((p c-ptr) (n u64)) -> u32)
+(extern-c c-hwu "adm_hc_crc32c_update_hw" ((crc u32) (p c-ptr) (n i64)) -> u32)
+(extern-c c-hwo "adm_hc_crc32c_hw" ((p c-ptr) (n i64)) -> u32)
+
+;; Fill bytes i to n - 1 of p with a pattern.
+(def- fill ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 131) 37) 255)) (fill p (fx+ i 1) n))))
+
+;; 0 iff both implementations agree with the runtime on the n bytes at p, from seed and from nothing, at once and in two parts.
+(def- span ((p int) (n i64) (seed i64)) -> i64 !ffi
+  (let* ((want (ffi-crc32c-update seed p n)) (one (ffi-crc32c p n)) (k (fx/ n 3)) (q (ffi-ptr-add p k)) (rest (fx- n k)))
+    (if (and (fx= (c-upd seed p n) want) (fx= (c-hwu seed p n) want)
+             (fx= (c-upd (c-upd seed p k) q rest) want) (fx= (c-hwu (c-hwu seed p k) q rest) want)
+             (fx= (c-one p n) one) (fx= (c-hwo p n) one))
+      0 1)))
+
+;; Failed spans of the lengths ns at offset off of buf; i is the position of the first length.
+(def- lengths ((buf int) (off i64) (ns (list i64)) (i i64)) -> i64 !ffi
+  (if (null ns)
+    0
+    (fx+ (span (ffi-ptr-add buf off) (car ns) (fxand (fx* (fx+ (fx* off 17) (fx+ i 1)) 2654435761) 4294967295))
+         (lengths buf off (cdr ns) (fx+ i 1)))))
+
+;; The same for all offsets.
+(def- offsets ((buf int) (offs (list i64))) -> i64 !ffi
+  (if (null offs) 0 (fx+ (lengths buf (car offs) '(0 1 7 16 63 64 65 80 127 128 256 4096) 0) (offsets buf (cdr offs)))))
+
+;; True iff null and empty input change nothing and "123456789" has the checksum of RFC 3720.
+(def- edges-ok ((buf int)) -> bool !ffi
+  (let ((p (ffi-alloc-buf 16)) (sd 3405691582) (rfc 3808858755))
+    (ffi-write-bytes p 9 "123456789")
+    (let ((ok (and (fx= (c-upd sd 0 0) sd) (fx= (c-upd sd 0 16) sd) (fx= (c-upd sd buf 0) sd) (fx= (c-hwu sd buf 0) sd)
+                   (fx= (c-one 0 0) 0) (fx= (c-one 0 32) 0) (fx= (c-one buf 0) 0) (fx= (c-hwo buf 0) 0)
+                   (fx= (c-one p 9) rfc) (fx= (c-hwo p 9) rfc) (fx= (c-upd 0 p 9) rfc) (fx= (c-hwu 0 p 9) rfc))))
+      (ffi-free-buf p 16)
+      ok)))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let ((buf (ffi-alloc-buf 4200)))
+    (fill buf 0 4200)
+    (let ((bad (fx+ (if (edges-ok buf) 0 1) (offsets buf '(0 1 3 7 15)))))
+      (ffi-free-buf buf 4200)
+      (if (fx= bad 0) (print "[PASS] hc_crc32c_drv") (print-err (cat "[FAIL] hc_crc32c_drv fails=" (str bad))))
+      bad)))
