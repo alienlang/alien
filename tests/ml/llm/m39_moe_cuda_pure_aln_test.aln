@@ -20,16 +20,19 @@
 ;;;    `make -n` / `make -q` on a cold tree with an unusable script cache plan correctly and write nothing), and the
 ;;;    per-kernel ptxas gate (fake ptxas: complete records pass; repeated data-less entry lines, spills, stack, extra/missing
 ;;;    entries and wrong counts fail).
-;;; 5. Strict mock libcuda.so.1 + Clang UBSan against the REAL ext/ml/hopper/h100_cu_driver.c shim: the mock REJECTS invented
+;;; 5. Strict mock libcuda.so.1 (moe_drivers/moe_cuda_mock.als) + Clang UBSan against the REAL ext/ml/hopper/h100_cu_driver.c shim: the mock REJECTS invented
 ;;;    module/kernel names, non-PTX, bad attributes, grid/block/.reqntid/stream/context violations, and malformed CUtensorMaps
 ;;;    (dtype, rank, dims, strides, box, swizzle, L2); the engine must trigger zero rejections across guard-page short config,
 ;;;    caller-context preservation on success (foreign AND no current context), zero-alloc warm forward, foreign-stream
 ;;;    rejection, primary-ctx balance, B=1 Split-K GEMV/reduce consistency on two geometries, mixed-device sm_90a fallback,
-;;;    pinned fault readback + drain/poison, caller-stream-only drain failure quarantine, and all 12 exports.
+;;;    pinned fault readback + drain/poison, caller-stream-only drain failure quarantine, and all 12 exports. The caller is the
+;;;    pure Alien program moe_drivers/moe_abi_driver.aln, and no handle or device address of the mock can be dereferenced.
 
 (import sh :as sh)
 (import str :as sx)
 (import devtools.mod_path :as mp)
+(import ml.cabi_harness :only (host-target))
+(import moe_drivers.moe_build :as mb)
 (import ml_llm_test_helpers :only (count-sub has? resolve-cands resolve-tool))
 (import ml_llm_pure_helpers :only (ins-asc))
 
@@ -57,556 +60,6 @@
       (check! (cat mode " must have zero .local") (not (has? ptx ".local")))
       (check! (cat mode " must have zero bra.uni") (not (has? ptx "bra.uni")))
       ptx)))
-
-;; First part of real mock libcuda.so.1: strict state, stream registry, PTX entry parser, and test control accessors.
-(def- mock-libcuda-c-part1 () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <stdint.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <string.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdatomic.h>\n"
-    "#define MAX_K 128\n"
-    "#define MAX_DEV 4\n"
-    "#define MAX_LIB 8\n"
-    "#define MAX_STR 64\n"
-    "typedef struct { char name[80]; int lib; uint32_t static_smem, reqntid, nparams, tm_mask;\n"
-    "                 uint32_t max_dyn[MAX_DEV]; int carveout[MAX_DEV]; } MKern;\n"
-    "typedef struct { int id; int sm90a; } MLib;\n"
-    "static MKern g_kerns[MAX_K]; static int g_nkerns = 0; static MLib g_libs[MAX_LIB]; static int g_nlibs = 0;\n"
-    "static void *g_streams[MAX_STR];\n"
-    "static int g_sm_maj[MAX_DEV] = {9, 8, 9, 7}; static int g_sm_min[MAX_DEV] = {0, 0, 1, 5};\n"
-    "static atomic_int g_retain[MAX_DEV], g_release[MAX_DEV], g_fail_sync = 0, g_fail_memset = 0, g_fail_init = 0;\n"
-    "static atomic_int g_fail_ctx_sync = 0, g_bad = 0, g_ctx_sync_calls = 0;\n"
-    "static atomic_int g_capturing = 0, g_live_dev = 0, g_live_host = 0, g_launches = 0, g_tma_enc = 0;\n"
-    "static atomic_int g_sm90_launches = 0, g_b1_launches = 0, g_shared_launches = 0, g_q_launches = 0, g_pack_launches = 0;\n"
-    "static atomic_int g_sync_calls = 0, g_carveout_100 = 0, g_l2_256b = 0;\n"
-    "static atomic_int g_b1_gu_sk = 0, g_red_sw_sk = 0, g_b1_dn_sk = 0, g_red_dn_sk = 0;\n"
-    "static void *g_cur_ctx = NULL; static int g_cur_dev = 0;\n"
-    "static atomic_int g_fail_get_ctx = 0; static void *g_fail_set_to = NULL; static atomic_int g_set_fail_hits = 0;\n"
-    "static atomic_int g_attr16_calls = 0;\n"
-    "static void *g_ctx_stack[32]; static int g_ctx_sp = 0;\n"
-    "static void *g_foreign_stream = (void*)0x999000; static void *g_fail_stream = NULL;\n"
-    "static void bad(const char *why){ atomic_fetch_add(&g_bad, 1); fprintf(stderr, \"MOCK_CUDA REJECT: %s\\n\", why); }\n"
-    "void amoe_mock_set_dev_cc(int d,int mj,int mn){if(d>=0&&d<MAX_DEV){g_sm_maj[d]=mj;g_sm_min[d]=mn;}}\n"
-    "void amoe_mock_set_fail_sync(int v){atomic_store(&g_fail_sync,v);}\n"
-    "void amoe_mock_set_fail_stream(void *s){g_fail_stream=s;}\n"
-    "void amoe_mock_set_fail_ctx_sync(int v){atomic_store(&g_fail_ctx_sync,v);}\n"
-    "void amoe_mock_set_fail_memset(int v){atomic_store(&g_fail_memset,v);}\n"
-    "void amoe_mock_set_fail_init(int v){atomic_store(&g_fail_init,v);}\n"
-    "void amoe_mock_set_capturing(int v){atomic_store(&g_capturing,v);}\n"
-    "void amoe_mock_set_cur_ctx(void *c,int d){g_cur_ctx=c;g_cur_dev=d;}\n"
-    "void amoe_mock_inject_fail_get_ctx(int v){atomic_store(&g_fail_get_ctx,v);}\n"
-    "void amoe_mock_inject_fail_set_to(void *c){g_fail_set_to=c;}\n"
-    "int amoe_mock_set_fail_hits(void){return atomic_load(&g_set_fail_hits);}\n"
-    "int amoe_mock_attr16_calls(void){return atomic_load(&g_attr16_calls);}\n"
-    "void *amoe_mock_get_cur_ctx(void){return g_cur_ctx;}\n"
-    "void *amoe_mock_primary(int d){return (void*)(uintptr_t)(0x2000u+(unsigned)d*0x100u);}\n"
-    "void *amoe_mock_foreign_stream(void){return g_foreign_stream;}\n"
-    "int amoe_mock_bad_calls(void){return atomic_load(&g_bad);}\n"
-    "int amoe_mock_retains(int d){return atomic_load(&g_retain[d]);}\n"
-    "int amoe_mock_releases(int d){return atomic_load(&g_release[d]);}\n"
-    "int amoe_mock_live_dev(void){return atomic_load(&g_live_dev);}\n"
-    "int amoe_mock_live_host(void){return atomic_load(&g_live_host);}\n"
-    "int amoe_mock_launches(void){return atomic_load(&g_launches);}\n"
-    "int amoe_mock_tma_enc(void){return atomic_load(&g_tma_enc);}\n"
-    "int amoe_mock_l2_256b(void){return atomic_load(&g_l2_256b);}\n"
-    "int amoe_mock_sm90_launches(void){return atomic_load(&g_sm90_launches);}\n"
-    "int amoe_mock_b1_launches(void){return atomic_load(&g_b1_launches);}\n"
-    "int amoe_mock_shared_launches(void){return atomic_load(&g_shared_launches);}\n"
-    "int amoe_mock_q_launches(void){return atomic_load(&g_q_launches);}\n"
-    "int amoe_mock_pack_launches(void){return atomic_load(&g_pack_launches);}\n"
-    "int amoe_mock_sync_calls(void){return atomic_load(&g_sync_calls);}\n"
-    "int amoe_mock_ctx_sync_calls(void){return atomic_load(&g_ctx_sync_calls);}\n"
-    "int amoe_mock_carveout_100(void){return atomic_load(&g_carveout_100);}\n"
-    "int amoe_mock_b1_gu_sk(void){return atomic_load(&g_b1_gu_sk);}\n"
-    "int amoe_mock_red_sw_sk(void){return atomic_load(&g_red_sw_sk);}\n"
-    "int amoe_mock_b1_dn_sk(void){return atomic_load(&g_b1_dn_sk);}\n"
-    "int amoe_mock_red_dn_sk(void){return atomic_load(&g_red_dn_sk);}\n"
-    "static int find_kern(const char *nm, int lib){\n"
-    "  for(int i=0;i<g_nkerns;++i) if(g_kerns[i].lib==lib && !strcmp(g_kerns[i].name,nm)) return i;\n"
-    "  return -1;\n"
-    "}\n"
-    "static int kern_ok(const MKern *k){ return k && k>=g_kerns && k<g_kerns+g_nkerns; }\n"
-    "static int stream_ok(void *s){\n"
-    "  if((uintptr_t)s<=2u) return 1;\n"
-    "  for(int i=0;i<MAX_STR;++i) if(g_streams[i]==s) return 1;\n"
-    "  return 0;\n"
-    "}\n"
-    "/* Registers every `.visible .entry` of one PTX module: name, .reqntid, .param count, 64B-aligned CUtensorMap params, static SMEM. */\n"
-    "static void parse_ptx(const char *ptx, int lib){\n"
-    "  const char *p=ptx;\n"
-    "  while((p=strstr(p,\".visible .entry \"))!=NULL){\n"
-    "    p+=16; char nm[80]={0}; int ni=0;\n"
-    "    while(*p && *p!='(' && *p!=' ' && *p!='\\n' && ni<79) nm[ni++]=*p++;\n"
-    "    const char *lp=strchr(p,'('); const char *rp=lp?strchr(lp,')'):NULL; if(!lp||!rp) break;\n"
-    "    const char *lb=strchr(rp,'{'); if(!lb) break;\n"
-    "    if(g_nkerns>=MAX_K || find_kern(nm,lib)>=0){ p=lb; continue; }\n"
-    "    MKern *k=&g_kerns[g_nkerns++]; memset(k,0,sizeof(*k)); strncpy(k->name,nm,79); k->lib=lib;\n"
-    "    const char *q=lp;\n"
-    "    while((q=strstr(q,\".param \"))!=NULL && q<rp){\n"
-    "      if(!strncmp(q,\".param .align 64 .b8 \",21) && k->nparams<32) k->tm_mask|=1u<<k->nparams;\n"
-    "      k->nparams++; q+=7;\n"
-    "    }\n"
-    "    const char *rq=strstr(rp,\".reqntid \"); if(rq && rq<lb) k->reqntid=(uint32_t)strtoul(rq+9,NULL,10);\n"
-    "    const char *rb=strchr(lb,'}'); if(!rb) break;\n"
-    "    uint32_t ssz=0; q=lb;\n"
-    "    while(q<rb && (q=strstr(q,\".shared \"))!=NULL && q<rb){\n"
-    "      const char *bk=strchr(q,'['); const char *eb=bk?strchr(bk,']'):NULL;\n"
-    "      if(bk && eb && eb<rb){ unsigned long nb=strtoul(bk+1,NULL,10); ssz+=(uint32_t)nb; }\n"
-    "      q+=8;\n"
-    "    }\n"
-    "    k->static_smem=ssz; p=rb+1;\n"
-    "  }\n"
-    "}\n"))
-;; Second part of real mock libcuda.so.1: context, stream, event, and memory Driver API exports with context/stream ownership checks.
-(def- mock-libcuda-c-part2 () -> str
-  (cat
-    "int cuInit(unsigned f){(void)f;return atomic_load(&g_fail_init)?3:0;}\n"
-    "int cuDriverGetVersion(int *v){*v=12080;return 0;}\n"
-    "int cuDeviceGetCount(int *n){*n=MAX_DEV;return 0;}\n"
-    "int cuDeviceGet(int *d,int o){if(o<0||o>=MAX_DEV)return 101;*d=o;return 0;}\n"
-    "int cuDeviceGetAttribute(int *v,int a,int d){\n"
-    "  if(d<0||d>=MAX_DEV)return 101;\n"
-    "  if(a==16)atomic_fetch_add(&g_attr16_calls,1);\n"
-    "  *v=(a==75)?g_sm_maj[d]:(a==76)?g_sm_min[d]:108; return 0;\n"
-    "}\n"
-    "int cuDevicePrimaryCtxRetain(void **c,int d){\n"
-    "  if(d<0||d>=MAX_DEV)return 101;\n"
-    "  atomic_fetch_add(&g_retain[d],1); *c=amoe_mock_primary(d); return 0;\n"
-    "}\n"
-    "int cuDevicePrimaryCtxRelease_v2(int d){if(d<0||d>=MAX_DEV)return 101;atomic_fetch_add(&g_release[d],1);return 0;}\n"
-    "int cuDevicePrimaryCtxRelease(int d){return cuDevicePrimaryCtxRelease_v2(d);}\n"
-    "static int dev_from_ctx(void *c){\n"
-    "  uintptr_t v=(uintptr_t)c; if(v>=0x2000u&&v<0x2000u+MAX_DEV*0x100u) return (int)((v-0x2000u)/0x100u); return 0;\n"
-    "}\n"
-    "int cuCtxGetCurrent(void **c){if(atomic_exchange(&g_fail_get_ctx,0)){*c=NULL;return 999;}*c=g_cur_ctx;return 0;}\n"
-    "int cuCtxSetCurrent(void *c){\n"
-    "  if(g_fail_set_to&&c==g_fail_set_to){g_fail_set_to=NULL;atomic_fetch_add(&g_set_fail_hits,1);return 999;}\n"
-    "  g_cur_ctx=c;if(c)g_cur_dev=dev_from_ctx(c);return 0;\n"
-    "}\n"
-    "int cuCtxPushCurrent_v2(void *c){if(g_ctx_sp<32)g_ctx_stack[g_ctx_sp++]=g_cur_ctx;g_cur_ctx=c;if(c)g_cur_dev=dev_from_ctx(c);return 0;}\n"
-    "int cuCtxPopCurrent_v2(void **o){if(o)*o=g_cur_ctx;g_cur_ctx=(g_ctx_sp>0)?g_ctx_stack[--g_ctx_sp]:NULL;if(g_cur_ctx)g_cur_dev=dev_from_ctx(g_cur_ctx);return 0;}\n"
-    "int cuCtxGetDevice(int *d){if(!g_cur_ctx)return 201;*d=g_cur_dev;return 0;}\n"
-    "int cuCtxGetId(void *c,unsigned long long *id){*id=(unsigned long long)(uintptr_t)(c?c:g_cur_ctx);return 0;}\n"
-    "int cuCtxSynchronize(void){atomic_fetch_add(&g_ctx_sync_calls,1);return atomic_load(&g_fail_ctx_sync)?700:0;}\n"
-    "int cuStreamCreate(void **s,unsigned f){\n"
-    "  (void)f;void **slot=calloc(1,sizeof(void*));*slot=g_cur_ctx;\n"
-    "  for(int i=0;i<MAX_STR;++i) if(!g_streams[i]){g_streams[i]=slot;*s=slot;return 0;}\n"
-    "  free(slot);return 2;\n"
-    "}\n"
-    "int cuStreamDestroy_v2(void *s){\n"
-    "  for(int i=0;i<MAX_STR;++i) if(g_streams[i]==s){g_streams[i]=NULL;free(s);return 0;}\n"
-    "  bad(\"cuStreamDestroy on unknown stream\"); return 400;\n"
-    "}\n"
-    "int cuStreamGetCtx(void *s,void **c){\n"
-    "  if(s==g_foreign_stream){*c=(void*)0x999000;return 0;}\n"
-    "  if((uintptr_t)s<=2u){*c=g_cur_ctx;return 0;}\n"
-    "  if(!stream_ok(s)){bad(\"cuStreamGetCtx on unknown stream\");return 400;}\n"
-    "  *c=*(void**)s; return 0;\n"
-    "}\n"
-    "int cuStreamSynchronize(void *s){\n"
-    "  atomic_fetch_add(&g_sync_calls,1);\n"
-    "  if(s!=g_foreign_stream && !stream_ok(s)){bad(\"cuStreamSynchronize on unknown stream\");return 400;}\n"
-    "  return (atomic_load(&g_fail_sync) || (g_fail_stream && s==g_fail_stream))?700:0;\n"
-    "}\n"
-    "int cuStreamWaitEvent(void *s,void *e,unsigned f){(void)e;(void)f;if(!stream_ok(s)){bad(\"cuStreamWaitEvent on unknown stream\");return 400;}return 0;}\n"
-    "int cuStreamIsCapturing(void *s,int *o){(void)s;*o=atomic_load(&g_capturing);return 0;}\n"
-    "int cuEventCreate(void **e,unsigned f){(void)f;*e=calloc(1,8);return 0;}\n"
-    "int cuEventDestroy_v2(void *e){free(e);return 0;}\n"
-    "int cuEventRecord(void *e,void *s){(void)e;if(!stream_ok(s)){bad(\"cuEventRecord on unknown stream\");return 400;}return 0;}\n"
-    "int cuMemAlloc_v2(uint64_t *p,size_t n){void *m=NULL;if(posix_memalign(&m,256,n?n:256)!=0)return 2;memset(m,0,n?n:256);*p=(uint64_t)(uintptr_t)m;atomic_fetch_add(&g_live_dev,1);return 0;}\n"
-    "int cuMemFree_v2(uint64_t p){if(p){atomic_fetch_sub(&g_live_dev,1);free((void*)(uintptr_t)p);}return 0;}\n"
-    "int cuMemHostAlloc(void **p,size_t n,unsigned f){(void)f;*p=calloc(1,n?n:16);if(!*p)return 2;atomic_fetch_add(&g_live_host,1);return 0;}\n"
-    "int cuMemFreeHost(void *p){if(p){atomic_fetch_sub(&g_live_host,1);free(p);}return 0;}\n"
-    "int cuMemsetD8Async(uint64_t p,unsigned char v,size_t n,void *s){\n"
-    "  if(!stream_ok(s)){bad(\"cuMemsetD8Async on unknown stream\");return 400;}\n"
-    "  if(atomic_load(&g_fail_memset))return 1;if(p&&n)memset((void*)(uintptr_t)p,v,n);return 0;\n"
-    "}\n"
-    "int cuMemcpyDtoHAsync_v2(void *d,uint64_t s,size_t n,void *st){\n"
-    "  if(!stream_ok(st)){bad(\"cuMemcpyDtoHAsync on unknown stream\");return 400;}\n"
-    "  if(d&&s&&n)memcpy(d,(const void*)(uintptr_t)s,n);return 0;\n"
-    "}\n"))
-;; Third part of real mock libcuda.so.1: strict module/kernel/attribute/launch/CUtensorMap validation (rejects invented names).
-(def- mock-libcuda-c-part3 () -> str
-  (cat
-    "/* Strict module API: only real PTX for a compatible device loads, and only names declared in THAT module resolve. */\n"
-    "int cuLibraryLoadData(void **lib,const void *code,int *jo,void **jv,unsigned nj,int *lo,void **lv,unsigned nl){\n"
-    "  (void)jo;(void)jv;(void)nj;(void)lo;(void)lv;(void)nl;\n"
-    "  const char *c=(const char*)code; const char *tg=c?strstr(c,\".target \"):NULL;\n"
-    "  if(!c||strncmp(c,\".version \",9)||!strstr(c,\".address_size 64\")||!tg){bad(\"cuLibraryLoadData: not PTX\");return 200;}\n"
-    "  int s90=!strncmp(tg+8,\"sm_90a\",6), s80=!strncmp(tg+8,\"sm_80\",5);\n"
-    "  if(!s90&&!s80){bad(\"cuLibraryLoadData: unknown .target\");return 200;}\n"
-    "  if(!g_cur_ctx){bad(\"cuLibraryLoadData: no current context\");return 201;}\n"
-    "  if((s90&&!(g_sm_maj[g_cur_dev]==9&&g_sm_min[g_cur_dev]==0))||(s80&&g_sm_maj[g_cur_dev]<8)){bad(\"cuLibraryLoadData: no binary for GPU\");return 209;}\n"
-    "  if(g_nlibs>=MAX_LIB){bad(\"cuLibraryLoadData: module table full\");return 2;}\n"
-    "  int id=g_nlibs++; g_libs[id].id=id+1; g_libs[id].sm90a=s90; parse_ptx(c,id+1); *lib=&g_libs[id]; return 0;\n"
-    "}\n"
-    "int cuLibraryGetKernel(void **k,void *lib,const char *nm){\n"
-    "  MLib *l=(MLib*)lib; if(!l||l<g_libs||l>=g_libs+g_nlibs||!nm){bad(\"cuLibraryGetKernel: unknown module\");return 1;}\n"
-    "  int ki=find_kern(nm,l->id); if(ki<0){bad(\"cuLibraryGetKernel: unknown kernel name (never invented)\");return 500;}\n"
-    "  *k=&g_kerns[ki]; return 0;\n"
-    "}\n"
-    "int cuKernelSetAttribute(int attr,int val,void *k,int dev){\n"
-    "  MKern *mk=(MKern*)k; if(!kern_ok(mk)||dev<0||dev>=MAX_DEV){bad(\"cuKernelSetAttribute: bad kernel/device\");return 1;}\n"
-    "  uint32_t cap=(g_sm_maj[dev]>=9)?232448u:166912u;\n"
-    "  if(attr==8){\n"
-    "    if(val<0||(uint32_t)val>cap||mk->static_smem+(uint32_t)val>cap){bad(\"cuKernelSetAttribute: max dynamic SMEM above device opt-in limit\");return 1;}\n"
-    "    mk->max_dyn[dev]=(uint32_t)val; return 0;\n"
-    "  }\n"
-    "  if(attr==9){\n"
-    "    if(val<0||val>100){bad(\"cuKernelSetAttribute: carveout outside 0..100\");return 1;}\n"
-    "    mk->carveout[dev]=val; if(val==100) atomic_fetch_add(&g_carveout_100,1); return 0;\n"
-    "  }\n"
-    "  bad(\"cuKernelSetAttribute: unknown CUfunction_attribute\"); return 1;\n"
-    "}\n"
-    "int cuLaunchKernel(void *f,unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm,void *st,void **pp,void **ex){\n"
-    "  MKern *mk=(MKern*)f; (void)ex;\n"
-    "  if(!kern_ok(mk)||!pp){bad(\"cuLaunchKernel: bad kernel or params array\");return 1;}\n"
-    "  if(!g_cur_ctx){bad(\"cuLaunchKernel: no current context\");return 201;}\n"
-    "  int dev=g_cur_dev;\n"
-    "  if(!gx||!gy||!gz||gx>2147483647u||gy>65535u||gz>65535u){bad(\"cuLaunchKernel: invalid grid\");return 1;}\n"
-    "  if(!bx||!by||!bz||bx>1024u||by>1024u||bz>64u||bx*by*bz>1024u){bad(\"cuLaunchKernel: invalid block\");return 1;}\n"
-    "  if(mk->reqntid&&(bx!=mk->reqntid||by!=1u||bz!=1u)){bad(\"cuLaunchKernel: block != .reqntid\");return 1;}\n"
-    "  if(!stream_ok(st)){bad(\"cuLaunchKernel: unknown or destroyed stream\");return 400;}\n"
-    "  if((uintptr_t)st>2u&&*(void**)st!=g_cur_ctx){bad(\"cuLaunchKernel: stream belongs to another context\");return 1;}\n"
-    "  if((mk->static_smem+sm)>49152u && (mk->max_dyn[dev]==0u || sm>mk->max_dyn[dev])){\n"
-    "    bad(\"cuLaunchKernel: SMEM_LIMIT_VIOLATION (>48KB without opt-in)\"); return 1;\n"
-    "  }\n"
-    "  for(unsigned i=0;i<mk->nparams;++i){\n"
-    "    if(!pp[i]){bad(\"cuLaunchKernel: null kernel param slot\");return 1;}\n"
-    "    if(mk->tm_mask&(1u<<i)){\n"
-    "      const unsigned char *t=(const unsigned char*)pp[i];\n"
-    "      if(((uintptr_t)t&63u)||t[0]!=0xA5||t[127]!=0xA5){bad(\"cuLaunchKernel: CUtensorMap param is not an encoded 64B-aligned map\");return 1;}\n"
-    "    }\n"
-    "  }\n"
-    "  atomic_fetch_add(&g_launches,1);\n"
-    "  if(strstr(mk->name,\"sm90_\")) atomic_fetch_add(&g_sm90_launches,1);\n"
-    "  if(strstr(mk->name,\"gemv_b1\")) atomic_fetch_add(&g_b1_launches,1);\n"
-    "  if(strstr(mk->name,\"shared_\")) atomic_fetch_add(&g_shared_launches,1);\n"
-    "  if(strstr(mk->name,\"quant_\")) atomic_fetch_add(&g_q_launches,1);\n"
-    "  if(strstr(mk->name,\"pack_w4\")) atomic_fetch_add(&g_pack_launches,1);\n"
-    "  if(!strcmp(mk->name,\"amoe_sm80_gemv_b1_gate_up_kernel\")&&mk->nparams>16) atomic_store(&g_b1_gu_sk,*(int32_t*)pp[16]);\n"
-    "  if(!strcmp(mk->name,\"amoe_splitk_reduce_swiglu_kernel\")&&mk->nparams>15) atomic_store(&g_red_sw_sk,*(int32_t*)pp[15]);\n"
-    "  if(!strcmp(mk->name,\"amoe_sm80_gemv_b1_down_kernel\")&&mk->nparams>14) atomic_store(&g_b1_dn_sk,*(int32_t*)pp[14]);\n"
-    "  if(!strcmp(mk->name,\"amoe_splitk_reduce_down_kernel\")&&mk->nparams>9) atomic_store(&g_red_dn_sk,*(int32_t*)pp[9]);\n"
-    "  return 0;\n"
-    "}\n"
-    "/* Validates every CUtensorMap field the engine sets: dtype, rank, dims, strides, box, element strides, swizzle, L2 promotion. */\n"
-    "int cuTensorMapEncodeTiled(void *tm,int dt,uint32_t rk,void *gp,const uint64_t *gd,const uint64_t *gs,const uint32_t *bd,const uint32_t *es,int il,int sw,int l2,int oob){\n"
-    "  uint64_t eb=(dt==0)?1u:(dt==9)?2u:0u;\n"
-    "  if(!tm||((uintptr_t)tm&63u)||!eb||(rk!=2u&&rk!=3u)||!gp||((uintptr_t)gp&15u)||!gd||!gs||!bd||!es){bad(\"tensormap: dtype/rank/null/alignment\");return 1;}\n"
-    "  if(il!=0||sw!=3||l2!=3||oob!=0){bad(\"tensormap: interleave/swizzle/l2/oob (want NONE/128B/256B/NONE)\");return 1;}\n"
-    "  for(uint32_t i=0;i<rk;++i){\n"
-    "    if(gd[i]<1u||gd[i]>4294967296ull||bd[i]<1u||bd[i]>256u||es[i]!=1u){bad(\"tensormap: global dim/box dim/element stride\");return 1;}\n"
-    "  }\n"
-    "  if(((uint64_t)bd[0]*eb)>128u||(((uint64_t)bd[0]*eb)&15u)){bad(\"tensormap: 128B-swizzle inner box bytes must be <=128 and 16B multiple\");return 1;}\n"
-    "  for(uint32_t i=0;i+1<rk;++i){\n"
-    "    uint64_t min_s=(i==0)?gd[0]*eb:gs[i-1]*gd[i];\n"
-    "    if((gs[i]&15u)||gs[i]>=(1ull<<40)||gs[i]<min_s){bad(\"tensormap: global stride alignment/range/monotonicity\");return 1;}\n"
-    "  }\n"
-    "  memset(tm,0xA5,128); atomic_fetch_add(&g_tma_enc,1); atomic_fetch_add(&g_l2_256b,1); return 0;\n"
-    "}\n"))
-
-;; Returns complete mock libcuda.so.1 C source.
-(def- mock-libcuda-c-src () -> str (cat (mock-libcuda-c-part1) (mock-libcuda-c-part2) (mock-libcuda-c-part3)))
-
-;; First part of C11 E2E ABI test: allocator counter, guard-page probe, ctx preservation, sm_80/B=1 Split-K, foreign stream, and fault drain.
-(def- abi-test-c-head () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <string.h>\n"
-    "#include <math.h>\n"
-    "#include <dlfcn.h>\n"
-    "#include <sys/mman.h>\n"
-    "#include <unistd.h>\n"
-    "#include <stdatomic.h>\n"
-    "#include \"alien_moe_cuda.h\"\n"
-    "static atomic_int g_alloc_watch = 0, g_alloc_hits = 0;\n"
-    "extern int amoe_mock_attr16_calls(void);\n"
-    "static atomic_int g_oom_armed = 0, g_oom_base = 0, g_oom_hits = 0;\n"
-    "static void oom_arm(void){atomic_store(&g_oom_base,amoe_mock_attr16_calls());atomic_store(&g_oom_armed,1);}\n"
-    "extern void *__libc_malloc(size_t); extern void *__libc_calloc(size_t,size_t); extern void *__libc_realloc(void*,size_t);\n"
-    "void *malloc(size_t n){if(atomic_load(&g_alloc_watch))atomic_fetch_add(&g_alloc_hits,1);return __libc_malloc(n);}\n"
-    "void *calloc(size_t a,size_t b){\n"
-    "  if(atomic_load(&g_alloc_watch))atomic_fetch_add(&g_alloc_hits,1);\n"
-    "  /* One-shot OOM for the first calloc(1,8) scratch cell after the cuDeviceGetAttribute(16) query of a create == cu-ctx-get */\n"
-    "  if(a==1&&b==8&&atomic_load(&g_oom_armed)&&amoe_mock_attr16_calls()>atomic_load(&g_oom_base)){atomic_store(&g_oom_armed,0);atomic_fetch_add(&g_oom_hits,1);return NULL;}\n"
-    "  return __libc_calloc(a,b);\n"
-    "}\n"
-    "void *realloc(void *p,size_t n){if(atomic_load(&g_alloc_watch))atomic_fetch_add(&g_alloc_hits,1);return __libc_realloc(p,n);}\n"
-    "extern void amoe_mock_set_dev_cc(int,int,int); extern void amoe_mock_set_fail_sync(int);\n"
-    "extern void amoe_mock_set_fail_memset(int); extern void amoe_mock_set_fail_init(int);\n"
-    "extern void amoe_mock_set_capturing(int); extern void amoe_mock_set_cur_ctx(void*,int);\n"
-    "extern void *amoe_mock_get_cur_ctx(void); extern void *amoe_mock_foreign_stream(void);\n"
-    "extern int amoe_mock_retains(int); extern int amoe_mock_releases(int);\n"
-    "extern void amoe_mock_inject_fail_get_ctx(int); extern void amoe_mock_inject_fail_set_to(void*); extern int amoe_mock_set_fail_hits(void);\n"
-    "extern int amoe_mock_live_dev(void); extern int amoe_mock_live_host(void);\n"
-    "extern int amoe_mock_tma_enc(void); extern int amoe_mock_l2_256b(void);\n"
-    "extern int amoe_mock_sm90_launches(void); extern int amoe_mock_b1_launches(void);\n"
-    "extern int amoe_mock_shared_launches(void); extern int amoe_mock_q_launches(void);\n"
-    "extern int amoe_mock_pack_launches(void); extern int amoe_mock_sync_calls(void);\n"
-    "extern int amoe_mock_carveout_100(void);\n"
-    "extern void amoe_mock_set_fail_stream(void*); extern void amoe_mock_set_fail_ctx_sync(int);\n"
-    "extern void *amoe_mock_primary(int); extern int amoe_mock_bad_calls(void); extern int amoe_mock_ctx_sync_calls(void);\n"
-    "extern int cuStreamCreate(void**,unsigned); extern int cuStreamDestroy_v2(void*); extern int cuDevicePrimaryCtxRelease_v2(int);\n"
-    "extern int cuLibraryLoadData(void**,const void*,int*,void**,unsigned,int*,void**,unsigned);\n"
-    "extern int cuLibraryGetKernel(void**,void*,const char*); extern int cuKernelSetAttribute(int,int,void*,int);\n"
-    "extern int cuLaunchKernel(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);\n"
-    "extern int amoe_mock_b1_gu_sk(void); extern int amoe_mock_red_sw_sk(void);\n"
-    "extern int amoe_mock_b1_dn_sk(void); extern int amoe_mock_red_dn_sk(void);\n"
-    "#define C(cond,msg) do{if(!(cond)){fprintf(stderr,\"MOE_ABI_FAIL: %s (line %d)\\n\",msg,__LINE__);return 1;}}while(0)\n"
-    "static void use(int d){amoe_mock_set_cur_ctx(amoe_mock_primary(d),d);}\n"
-    "static void *a256(size_t n){void *p=NULL;if(posix_memalign(&p,256,n?n:256)!=0)abort();memset(p,0,n?n:256);return p;}\n"
-    "static void fill_cfg(AlienMoeConfig *c,int dev,int B,int E,int K,int D,int I,int Is,int dt,int rm,int sm,int ng,int tkg,int disp){\n"
-    "  memset(c,0,sizeof(*c)); c->struct_size=sizeof(*c); c->abi_version=ALIEN_MOE_ABI_VERSION;\n"
-    "  c->device_id=dev; c->max_tokens=B; c->num_experts=E; c->top_k=K; c->hidden_dim=D;\n"
-    "  c->moe_inter_dim=I; c->shared_inter_dim=Is; c->dtype=dt; c->router_mode=rm;\n"
-    "  c->fp8_scale_mode=sm; c->renorm=1; c->n_group=ng; c->topk_group=tkg; c->dispatch_only=disp;\n"
-    "  c->routed_scaling_factor=1.0f; c->norm_eps=1e-6f;\n"
-    "}\n"
-    "static void fill_w(AlienMoeWeights *w,void *wgu,size_t wgub,void *sgu,size_t sgub,void *wd,size_t wdb,void *sd,size_t sdb,void *wsgu,size_t wsgub,void *ssgu,size_t ssgub,void *wsd,size_t wsdb,void *ssd,size_t ssdb,void *rb,size_t rbb){\n"
-    "  memset(w,0,sizeof(*w)); w->struct_size=sizeof(*w); w->abi_version=ALIEN_MOE_ABI_VERSION;\n"
-    "  w->w_gate_up=wgu; w->w_gate_up_bytes=wgub; w->s_gate_up=sgu; w->s_gate_up_bytes=sgub;\n"
-    "  w->w_down=wd; w->w_down_bytes=wdb; w->s_down=sd; w->s_down_bytes=sdb;\n"
-    "  w->w_shared_gu=wsgu; w->w_shared_gu_bytes=wsgub; w->s_shared_gu=ssgu; w->s_shared_gu_bytes=ssgub;\n"
-    "  w->w_shared_down=wsd; w->w_shared_down_bytes=wsdb; w->s_shared_down=ssd; w->s_shared_down_bytes=ssdb;\n"
-    "  w->router_bias=rb; w->router_bias_bytes=rbb;\n"
-    "}\n"
-    "int main(void){\n"
-    "  /* 1. Guard-page short config header test (mmap + mprotect PROT_NONE) */\n"
-    "  long pgsz=sysconf(_SC_PAGESIZE); size_t ws=0, w4w=0, w4s=0;\n"
-    "  uint8_t *gp=(uint8_t*)mmap(NULL,(size_t)pgsz*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);\n"
-    "  C(gp!=MAP_FAILED,\"mmap guard pages\");\n"
-    "  C(mprotect(gp+pgsz,(size_t)pgsz,PROT_NONE)==0,\"mprotect PROT_NONE\");\n"
-    "  uint32_t *short_hdr=(uint32_t*)(gp+pgsz-8); short_hdr[0]=8u; short_hdr[1]=ALIEN_MOE_ABI_VERSION;\n"
-    "  AlienMoeEngine *eng=NULL;\n"
-    "  C(alien_moe_workspace_bytes((const AlienMoeConfig*)short_hdr,&ws)==AMOE_ERR_INVALID_ARG,\"guard-page workspace_bytes\");\n"
-    "  C(alien_moe_create((const AlienMoeConfig*)short_hdr,NULL,0,&eng)==AMOE_ERR_INVALID_ARG && eng==NULL,\"guard-page create\");\n"
-    "  munmap(gp,(size_t)pgsz*2);\n"
-    "  /* 2. Sizing, cuInit/dev-range AMOE_ERR_CUDA, unsupported arch, and primary-ctx rollback balance */\n"
-    "  AlienMoeConfig cfg;\n"
-    "  fill_cfg(&cfg,1,64,8,2,512,256,128,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
-    "  C(alien_moe_workspace_bytes(&cfg,&ws)==AMOE_OK && ws>0 && (ws%256)==0,\"workspace_bytes\");\n"
-    "  C(alien_moe_w4t_bytes(8,512,256,&w4w,&w4s)==AMOE_OK && w4w==8*512*128 && w4s==8*512*2*4,\"w4t_bytes\");\n"
-    "  amoe_mock_set_fail_init(1); C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_ERR_CUDA,\"cuInit fail -> AMOE_ERR_CUDA\"); amoe_mock_set_fail_init(0);\n"
-    "  cfg.device_id=99; C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_ERR_CUDA,\"dev_id>=count -> AMOE_ERR_CUDA\");\n"
-    "  cfg.device_id=3; C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_ERR_UNSUPPORTED_ARCH,\"sm_75 unsupported\");\n"
-    "  void *caller_ctx=(void*)0x7777; amoe_mock_set_cur_ctx(caller_ctx,0);\n"
-    "  cfg.device_id=1; void *tiny=a256(256);\n"
-    "  C(alien_moe_create(&cfg,tiny,256,&eng)==AMOE_ERR_INVALID_ARG,\"small ext_ws rollback\");\n"
-    "  C(amoe_mock_retains(1)==amoe_mock_releases(1),\"rollback releases primary ctx\");\n"
-    "  C(amoe_mock_get_cur_ctx()==caller_ctx,\"rollback restores caller ctx\"); free(tiny);\n"
-    "  /* 2b. One-shot cuCtxGetCurrent failure: error BEFORE any ctx switch, no engine, caller ctx never cleared, no retain */\n"
-    "  { int r0=amoe_mock_retains(1), l0=amoe_mock_live_dev();\n"
-    "    amoe_mock_set_cur_ctx(caller_ctx,0); eng=(AlienMoeEngine*)0x1; amoe_mock_inject_fail_get_ctx(1);\n"
-    "    C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_ERR_CUDA,\"cuCtxGetCurrent failure -> AMOE_ERR_CUDA\");\n"
-    "    C(eng==NULL,\"cuCtxGetCurrent failure leaves out_engine NULL\");\n"
-    "    C(amoe_mock_get_cur_ctx()==caller_ctx,\"cuCtxGetCurrent failure never clears caller ctx\");\n"
-    "    C(amoe_mock_retains(1)==r0 && amoe_mock_live_dev()==l0,\"cuCtxGetCurrent failure retains nothing\"); }\n"
-    "  /* 2c. One-shot cuCtxSetCurrent failure on the caller-ctx restore: never AMOE_OK, no engine, no leak */\n"
-    "  { int r0=amoe_mock_retains(1), x0=amoe_mock_releases(1), l0=amoe_mock_live_dev(), h0=amoe_mock_live_host();\n"
-    "    amoe_mock_set_cur_ctx(caller_ctx,0); eng=(AlienMoeEngine*)0x1; amoe_mock_inject_fail_set_to(caller_ctx);\n"
-    "    int rc=alien_moe_create(&cfg,NULL,0,&eng);\n"
-    "    C(amoe_mock_set_fail_hits()==1,\"restore fault was injected exactly once\");\n"
-    "    C(rc==AMOE_ERR_CUDA,\"cuCtxSetCurrent restore failure -> AMOE_ERR_CUDA (never AMOE_OK)\");\n"
-    "    C(eng==NULL,\"restore failure leaves out_engine NULL\");\n"
-    "    C(amoe_mock_retains(1)-r0==amoe_mock_releases(1)-x0,\"restore failure releases primary ctx\");\n"
-    "    C(amoe_mock_live_dev()==l0 && amoe_mock_live_host()==h0,\"restore failure frees all device+host resources\");\n"
-    "    amoe_mock_set_cur_ctx(caller_ctx,0); }\n"
-    "  /* 2d. Rollback (undersized ext ws -> INVALID_ARG) whose caller-ctx restore ALSO fails: AMOE_ERR_CUDA, and the primary ctx is\n"
-    "   * NOT released while it may still be current on this thread (leaked on purpose; the test rebalances the mock afterwards). */\n"
-    "  { int r0=amoe_mock_retains(1), x0=amoe_mock_releases(1), l0=amoe_mock_live_dev(), h0=amoe_mock_live_host(), f0=amoe_mock_set_fail_hits();\n"
-    "    void *small=a256(256); amoe_mock_set_cur_ctx(caller_ctx,0); eng=(AlienMoeEngine*)0x1; amoe_mock_inject_fail_set_to(caller_ctx);\n"
-    "    int rc=alien_moe_create(&cfg,small,256,&eng);\n"
-    "    C(amoe_mock_set_fail_hits()==f0+1,\"rollback restore fault was injected exactly once\");\n"
-    "    C(rc==AMOE_ERR_CUDA,\"rollback + failed restore -> AMOE_ERR_CUDA (not INVALID_ARG)\");\n"
-    "    C(eng==NULL,\"rollback + failed restore leaves out_engine NULL\");\n"
-    "    C(amoe_mock_get_cur_ctx()==amoe_mock_primary(1),\"failed restore leaves the primary ctx current\");\n"
-    "    C(amoe_mock_retains(1)-r0==1 && amoe_mock_releases(1)==x0,\"primary ctx NOT released while still current\");\n"
-    "    C(amoe_mock_live_dev()==l0 && amoe_mock_live_host()==h0,\"rollback frees device+host resources\");\n"
-    "    C(cuDevicePrimaryCtxRelease_v2(1)==0 && amoe_mock_retains(1)==amoe_mock_releases(1),\"mock primary-ctx balance restored\");\n"
-    "    amoe_mock_set_cur_ctx(caller_ctx,0); free(small); }\n"
-    "  /* 2e. calloc(1,8) OOM inside cu-ctx-get (first scratch cell after the device queries): AMOE_ERR_OOM, ctx untouched, nothing retained */\n"
-    "  { int r0=amoe_mock_retains(1), x0=amoe_mock_releases(1), l0=amoe_mock_live_dev(), o0=atomic_load(&g_oom_hits);\n"
-    "    int s0=amoe_mock_set_fail_hits(); amoe_mock_set_cur_ctx(caller_ctx,0); eng=(AlienMoeEngine*)0x1; oom_arm();\n"
-    "    int rc=alien_moe_create(&cfg,NULL,0,&eng);\n"
-    "    C(atomic_load(&g_oom_hits)==o0+1,\"scratch-cell OOM was injected exactly once\");\n"
-    "    C(rc==AMOE_ERR_OOM,\"cu-ctx-get calloc OOM -> AMOE_ERR_OOM\");\n"
-    "    C(eng==NULL,\"cu-ctx-get OOM leaves out_engine NULL\");\n"
-    "    C(amoe_mock_get_cur_ctx()==caller_ctx && amoe_mock_set_fail_hits()==s0,\"cu-ctx-get OOM leaves caller ctx untouched\");\n"
-    "    C(amoe_mock_retains(1)==r0 && amoe_mock_releases(1)==x0 && amoe_mock_live_dev()==l0,\"cu-ctx-get OOM retains nothing\"); }\n"))
-;; Second part of C11 E2E ABI test: ctx preservation, sm_80 BF16+shared, B=1 Split-K consistency (two geometries), zero-alloc warm forward, foreign stream, query_fault, gate_dispatch.
-(def- abi-test-c-mid () -> str
-  (cat
-    "  /* 3. sm_80 (dev 1) BF16 + shared: carveout=100, B=1 Split-K boost propagation, warm zero-alloc, foreign stream, fault drain */\n"
-    "  fill_cfg(&cfg,1,64,8,2,512,256,128,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
-    "  /* 3a. create preserves the caller's current ctx on SUCCESS: foreign ctx, and no current ctx at all */\n"
-    "  AlienMoeEngine *eng2=NULL;\n"
-    "  C(alien_moe_create(&cfg,NULL,0,&eng2)==AMOE_OK && eng2!=NULL,\"create with foreign current ctx\");\n"
-    "  C(amoe_mock_get_cur_ctx()==caller_ctx,\"create success preserves foreign current ctx\");\n"
-    "  alien_moe_destroy(eng2); C(amoe_mock_get_cur_ctx()==caller_ctx,\"destroy preserves foreign current ctx\");\n"
-    "  amoe_mock_set_cur_ctx(NULL,0); eng2=NULL;\n"
-    "  C(alien_moe_create(&cfg,NULL,0,&eng2)==AMOE_OK && eng2!=NULL,\"create with NO current ctx\");\n"
-    "  C(amoe_mock_get_cur_ctx()==NULL,\"create success leaves no current ctx when caller had none\");\n"
-    "  alien_moe_destroy(eng2); C(amoe_mock_get_cur_ctx()==NULL,\"destroy leaves no current ctx when caller had none\");\n"
-    "  amoe_mock_set_cur_ctx(caller_ctx,0);\n"
-    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK && eng!=NULL,\"sm_80 create BF16+shared\");\n"
-    "  C(amoe_mock_get_cur_ctx()==caller_ctx,\"create success preserves foreign current ctx (main engine)\");\n"
-    "  C(amoe_mock_carveout_100()>=2,\"BF16 TM16 PreferredSharedMemoryCarveout=100\");\n"
-    "  void *x=a256(64*512*2), *y=a256(64*512*2), *lg=a256(64*8*4), *ti=a256(64*2*4), *tw=a256(64*2*4);\n"
-    "  void *wgu=a256(8*512*512*2), *wd=a256(8*512*256*2), *wsgu=a256(256*512*2), *wsd=a256(512*128*2);\n"
-    "  AlienMoeWeights w; fill_w(&w,wgu,8*512*512*2,NULL,0,wd,8*512*256*2,NULL,0,wsgu,256*512*2,NULL,0,wsd,512*128*2,NULL,0,NULL,0);\n"
-    "  C(alien_moe_set_weights(eng,&w)==AMOE_ERR_DEVICE_MISMATCH,\"foreign current ctx -> DEVICE_MISMATCH\");\n"
-    "  amoe_mock_set_cur_ctx(NULL,0);\n"
-    "  C(alien_moe_set_weights(eng,&w)==AMOE_ERR_DEVICE_MISMATCH,\"no current ctx -> DEVICE_MISMATCH (not AMOE_ERR_CUDA)\");\n"
-    "  use(1);\n"
-    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK,\"set_weights BF16+shared\");\n"
-    "  /* Foreign stream rejection before launch */\n"
-    "  amoe_stream_t fst=(amoe_stream_t)amoe_mock_foreign_stream();\n"
-    "  C(alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,1,fst)==AMOE_ERR_DEVICE_MISMATCH,\"foreign stream forward\");\n"
-    "  int32_t ff=-1;\n"
-    "  C(alien_moe_query_fault(eng,&ff,fst)==AMOE_ERR_DEVICE_MISMATCH,\"foreign stream query_fault\");\n"
-    "  /* B=1 boosted Split-K propagation: GEMV and Split-K reduce receive IDENTICAL boosted sk */\n"
-    "  C(alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,1,NULL)==AMOE_OK && amoe_mock_b1_launches()>=2 && amoe_mock_shared_launches()>=2,\"B=1 GEMV + shared\");\n"
-    "  C(amoe_mock_b1_gu_sk()==4 && amoe_mock_red_sw_sk()==4,\"B=1 boosted sk_gu==4 propagated to splitk_reduce_swiglu\");\n"
-    "  C(amoe_mock_b1_dn_sk()==2 && amoe_mock_red_dn_sk()==2,\"B=1 boosted sk_dn==2 propagated to splitk_reduce_down\");\n"
-    "  /* Warm-forward zero malloc/calloc/realloc check */\n"
-    "  C(alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,8,NULL)==AMOE_OK,\"warmup decode\");\n"
-    "  atomic_store(&g_alloc_hits,0); atomic_store(&g_alloc_watch,1);\n"
-    "  C(alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,8,NULL)==AMOE_OK,\"warm forward decode\");\n"
-    "  C(alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,64,NULL)==AMOE_OK,\"warm forward prefill\");\n"
-    "  C(alien_moe_forward_routed(eng,x,64*512*2,(int32_t*)ti,64*2*4,(float*)tw,64*2*4,y,64*512*2,8,NULL)==AMOE_OK,\"warm forward_routed\");\n"
-    "  atomic_store(&g_alloc_watch,0);\n"
-    "  C(atomic_load(&g_alloc_hits)==0,\"zero malloc/calloc/realloc on warm forward\");\n"
-    "  /* query_fault pinned host buffer + mandatory drain when cuMemsetD8Async fails */\n"
-    "  C(alien_moe_query_fault(eng,&ff,NULL)==AMOE_OK && ff==0,\"query_fault ok\");\n"
-    "  int sync_before=amoe_mock_sync_calls();\n"
-    "  amoe_mock_set_fail_memset(1);\n"
-    "  C(alien_moe_query_fault(eng,&ff,NULL)==AMOE_ERR_CUDA,\"query_fault memset fail -> AMOE_ERR_CUDA\");\n"
-    "  C(amoe_mock_sync_calls()==sync_before+1,\"query_fault drained stream despite memset failure\");\n"
-    "  amoe_mock_set_fail_memset(0);\n"
-    "  /* 25-arg gate_dispatch + aux_loss */\n"
-    "  void *oc=a256(8*4), *oo=a256(9*4), *osm=a256(64*2*4), *owp=a256(64*2*4), *oxp=a256(64*2*512*2), *oax=a256(16);\n"
-    "  C(alien_moe_gate_dispatch(eng,x,64*512*2,lg,64*8*4,0,64,0.01f,(int32_t*)ti,64*2*4,(float*)tw,64*2*4,(int32_t*)oc,8*4,(int32_t*)oo,9*4,(int32_t*)osm,64*2*4,(float*)owp,64*2*4,oxp,64*2*512*2,(float*)oax,4,NULL)==AMOE_OK,\"25-arg gate_dispatch\");\n"
-    "  C(alien_moe_gate_dispatch(eng,x,64*512*2,lg,64*8*4,0,64,0.01f,(int32_t*)ti,64*2*4,(float*)tw,64*2*4,(int32_t*)oc,8*4,(int32_t*)oo,9*4,(int32_t*)osm,64*2*4,(float*)owp,64*2*4,oxp,64*2*512*2,(float*)oax,4,fst)==AMOE_ERR_DEVICE_MISMATCH,\"foreign stream gate_dispatch\");\n"
-    "  alien_moe_destroy(eng);\n"
-    "  /* 3b. Second B=1 geometry (D=256, I=512): sk_gu==2 (capped by D/128), sk_dn==4; GEMV and Split-K reduce must agree exactly.\n"
-    "   * (boost-b1-split-k provably never changes sk for legal configs: it needs sk0 < min(4, K/128) AND n_blks*top_k < 2*nsms,\n"
-    "   * and I,D,E multiples force sk0 >= bn/8 whenever the second term holds, so exact consistency is the observable contract.) */\n"
-    "  use(1); fill_cfg(&cfg,1,64,8,2,256,512,0,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
-    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK,\"B=1 sk geometry create\"); use(1);\n"
-    "  void *wgu2=a256(8*1024*256*2), *wd2=a256(8*256*512*2);\n"
-    "  fill_w(&w,wgu2,8*1024*256*2,NULL,0,wd2,8*256*512*2,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0);\n"
-    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK && alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,1,NULL)==AMOE_OK,\"B=1 sk geometry forward\");\n"
-    "  C(amoe_mock_b1_gu_sk()==2 && amoe_mock_red_sw_sk()==2,\"B=1 sk_gu==2 identical in GEMV and splitk_reduce_swiglu\");\n"
-    "  C(amoe_mock_b1_dn_sk()==4 && amoe_mock_red_dn_sk()==4,\"B=1 sk_dn==4 identical in GEMV and splitk_reduce_down\");\n"
-    "  alien_moe_destroy(eng); free(wgu2); free(wd2);\n"
-    "  C(amoe_mock_retains(1)==amoe_mock_releases(1),\"dev 1 retain==release after destroy\");\n"
-    "  C(amoe_mock_live_host()==0 && amoe_mock_live_dev()==0,\"zero leaked host/dev buffers\");\n"
-    "  free(wgu); free(wd); free(wsgu); free(wsd); free(oc); free(oo); free(osm); free(owp); free(oxp); free(oax);\n"))
-;; Third part of C11 E2E ABI test: FP8-B128, W4A16 pack, Hopper 1WG/2WG, mixed-device fallback, poison, caller-stream fault quarantine, strict-mock probes.
-(def- abi-test-c-tail () -> str
-  (cat
-    "  /* 4. sm_80 (dev 1) FP8-B128 Prefill64 (>48KB static+dynamic SMEM opt-in) + W4A16 + pack_w4 */\n"
-    "  use(1);\n"
-    "  void *ri=a256(8*512*128), *rs=a256(8*512*2*4), *ow=a256(8*512*128), *os=a256(8*512*2*4);\n"
-    "  C(alien_moe_pack_w4((uint8_t*)ri,8*512*128,(float*)rs,8*512*2*4,ow,8*512*128,(float*)os,8*512*2*4,8,512,256,NULL)==AMOE_OK && amoe_mock_pack_launches()>=1,\"pack_w4\");\n"
-    "  fill_cfg(&cfg,1,128,8,2,256,256,0,AMOE_DTYPE_FP8_E4M3,AMOE_ROUTER_SOFTMAX,AMOE_FP8_SCALE_BLOCK_128,0,0,0);\n"
-    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK,\"sm_80 create FP8 B128\"); use(1);\n"
-    "  void *fgu=a256(8*512*256), *fsgu=a256(8*4*2*4), *fdn=a256(8*256*256), *fsdn=a256(8*2*2*4);\n"
-    "  void *hx=a256(128*256*2), *hy=a256(128*256*2), *hlg=a256(128*8*4);\n"
-    "  fill_w(&w,fgu,8*512*256,fsgu,8*4*2*4,fdn,8*256*256,fsdn,8*2*2*4,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0);\n"
-    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK && alien_moe_forward(eng,hx,128*256*2,hlg,128*8*4,0,hy,128*256*2,128,NULL)==AMOE_OK && amoe_mock_q_launches()>=2,\"sm_80 FP8-B128 tm64 >48KB total SMEM opt-in\");\n"
-    "  uint32_t fl=99; C(alien_moe_last_dispatch_flags(eng,&fl)==AMOE_OK && fl==0,\"sm_80 dev 1 flags==0\");\n"
-    "  alien_moe_destroy(eng); free(ri); free(rs); free(ow); free(os);\n"
-    "  /* 5. Hopper sm_90a (dev 0, CC 9.0) BF16 2-WG + FP8 B128 2-WG + FP8 1-WG (D=128) + L2_256B + warm zero-alloc */\n"
-    "  fill_cfg(&cfg,0,128,8,2,256,256,0,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
-    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK && amoe_mock_tma_enc()>=2 && amoe_mock_l2_256b()==amoe_mock_tma_enc(),\"sm_90a create BF16 + L2_256B\"); use(0);\n"
-    "  void *hgu=a256(8*512*256*2), *hdn=a256(8*256*256*2);\n"
-    "  fill_w(&w,hgu,8*512*256*2,NULL,0,hdn,8*256*256*2,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0);\n"
-    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK && alien_moe_forward(eng,hx,128*256*2,hlg,128*8*4,0,hy,128*256*2,128,NULL)==AMOE_OK,\"sm_90a BF16 2-WG\");\n"
-    "  C(alien_moe_last_dispatch_flags(eng,&fl)==AMOE_OK && fl==(AMOE_DISPATCH_SM90_GU|AMOE_DISPATCH_SM90_DOWN|AMOE_DISPATCH_SM90_DOWN_2WG),\"sm_90a BF16 2-WG flags\");\n"
-    "  atomic_store(&g_alloc_hits,0); atomic_store(&g_alloc_watch,1);\n"
-    "  C(alien_moe_forward(eng,hx,128*256*2,hlg,128*8*4,0,hy,128*256*2,128,NULL)==AMOE_OK,\"sm_90a warm forward\");\n"
-    "  atomic_store(&g_alloc_watch,0); C(atomic_load(&g_alloc_hits)==0,\"sm_90a warm forward zero alloc\");\n"
-    "  alien_moe_destroy(eng); free(hgu); free(hdn);\n"
-    "  fill_cfg(&cfg,0,128,8,2,128,128,0,AMOE_DTYPE_FP8_E4M3,AMOE_ROUTER_SOFTMAX,AMOE_FP8_SCALE_PER_CHANNEL,0,0,0);\n"
-    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK,\"sm_90a create FP8 1-WG D=128\"); use(0);\n"
-    "  void *fgu1=a256(8*256*128), *fsgu1=a256(8*256*4), *fdn1=a256(8*128*128), *fsdn1=a256(8*128*4);\n"
-    "  fill_w(&w,fgu1,8*256*128,fsgu1,8*256*4,fdn1,8*128*128,fsdn1,8*128*4,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0);\n"
-    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK && alien_moe_forward(eng,hx,128*128*2,hlg,128*8*4,0,hy,128*128*2,128,NULL)==AMOE_OK,\"sm_90a FP8 1-WG (99,328B SMEM)\");\n"
-    "  C(alien_moe_last_dispatch_flags(eng,&fl)==AMOE_OK && fl==(AMOE_DISPATCH_SM90_GU|AMOE_DISPATCH_SM90_DOWN),\"sm_90a 1-WG flags\");\n"
-    "  alien_moe_destroy(eng); free(fgu1); free(fsgu1); free(fdn1); free(fsdn1);\n"
-    "  C(amoe_mock_retains(0)==amoe_mock_releases(0),\"dev 0 retain==release\");\n"
-    "  /* 6. Mixed-device fallback: dev 2 (CC 9.1, non-sm_90a) MUST NOT use sm_90a even after dev 0 pinned mod 4 */\n"
-    "  int s90_before=amoe_mock_sm90_launches();\n"
-    "  fill_cfg(&cfg,2,128,8,2,256,256,0,AMOE_DTYPE_FP8_E4M3,AMOE_ROUTER_SOFTMAX,AMOE_FP8_SCALE_BLOCK_128,0,0,0);\n"
-    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK,\"dev 2 (9.1) create\"); use(2);\n"
-    "  fill_w(&w,fgu,8*512*256,fsgu,8*4*2*4,fdn,8*256*256,fsdn,8*2*2*4,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0);\n"
-    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK && alien_moe_forward(eng,hx,128*256*2,hlg,128*8*4,0,hy,128*256*2,128,NULL)==AMOE_OK,\"dev 2 (9.1) fallback forward\");\n"
-    "  C(alien_moe_last_dispatch_flags(eng,&fl)==AMOE_OK && fl==0 && amoe_mock_sm90_launches()==s90_before,\"dev 2 (9.1) did not dispatch sm_90a\");\n"
-    "  alien_moe_destroy(eng); C(amoe_mock_retains(2)==amoe_mock_releases(2),\"dev 2 retain==release\");\n"
-    "  /* 7. Create init-drain failure returns AMOE_ERR_POISONED and quarantines device & primary ctx */\n"
-    "  int live_before=amoe_mock_live_dev();\n"
-    "  amoe_mock_set_fail_sync(1);\n"
-    "  fill_cfg(&cfg,1,64,8,2,256,256,0,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
-    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_ERR_POISONED && eng==NULL,\"create drain fail -> POISONED\");\n"
-    "  C(amoe_mock_live_dev()==live_before+1,\"quarantined arena not freed on poison\");\n"
-    "  amoe_mock_set_fail_sync(0);\n"
-    "  /* 8. A caller-stream fault readback that cannot be drained quarantines the pinned buffer + arena unless cuCtxSynchronize\n"
-    "   * proves quiescence (mode 0: ctx sync OK -> freed; mode 1: ctx sync fails -> leaked on purpose, primary ctx kept). */\n"
-    "  fill_cfg(&cfg,1,64,8,2,256,256,0,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
-    "  for(int mode=0;mode<2;++mode){\n"
-    "    int rb=amoe_mock_retains(1), rl=amoe_mock_releases(1), lh=amoe_mock_live_host(), ld=amoe_mock_live_dev();\n"
-    "    use(1); C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK,\"fault-quarantine fixture create\"); use(1);\n"
-    "    void *cs=NULL; C(cuStreamCreate(&cs,1)==0,\"caller stream\");\n"
-    "    amoe_mock_set_fail_stream(cs); amoe_mock_set_fail_ctx_sync(mode);\n"
-    "    C(alien_moe_query_fault(eng,&ff,cs)==AMOE_ERR_POISONED,\"caller-stream drain failure -> POISONED (shared stream healthy)\");\n"
-    "    C(alien_moe_last_dispatch_flags(eng,&fl)==AMOE_ERR_POISONED,\"engine poisoned after caller-stream drain failure\");\n"
-    "    int cs0=amoe_mock_ctx_sync_calls();\n"
-    "    alien_moe_destroy(eng);\n"
-    "    C(amoe_mock_ctx_sync_calls()==cs0+1,\"destroy attempts cuCtxSynchronize on unquiesced caller-stream readback\");\n"
-    "    amoe_mock_set_fail_stream(NULL); amoe_mock_set_fail_ctx_sync(0); cuStreamDestroy_v2(cs);\n"
-    "    if(mode==0){\n"
-    "      C(amoe_mock_live_host()==lh && amoe_mock_live_dev()==ld,\"ctx sync proves quiescence: pinned buffer + arena freed\");\n"
-    "      C(amoe_mock_retains(1)-rb==amoe_mock_releases(1)-rl,\"quiesced destroy releases primary ctx\");\n"
-    "    } else {\n"
-    "      C(amoe_mock_live_host()==lh+1 && amoe_mock_live_dev()==ld+1,\"ctx sync failure: pinned buffer + arena quarantined (leaked, never freed)\");\n"
-    "      C(amoe_mock_retains(1)-rb==amoe_mock_releases(1)-rl+1,\"quarantined destroy keeps primary ctx retained\");\n"
-    "    }\n"
-    "  }\n"
-    "  /* 8b. destroy with cuCtxGetCurrent failure: never switches ctx, quarantines (keeps primary ctx retained, leaks device+host buffers) */\n"
-    "  { int rb=amoe_mock_retains(1), rl=amoe_mock_releases(1), lh=amoe_mock_live_host(), ld=amoe_mock_live_dev(), s0=amoe_mock_set_fail_hits();\n"
-    "    use(1); AlienMoeEngine *e3=NULL; C(alien_moe_create(&cfg,NULL,0,&e3)==AMOE_OK && e3!=NULL,\"destroy-quarantine fixture create\");\n"
-    "    amoe_mock_set_cur_ctx(caller_ctx,0); amoe_mock_inject_fail_set_to(amoe_mock_primary(1)); amoe_mock_inject_fail_get_ctx(1);\n"
-    "    alien_moe_destroy(e3);\n"
-    "    C(amoe_mock_set_fail_hits()==s0,\"destroy with cuCtxGetCurrent failure never binds the engine ctx\");\n"
-    "    C(amoe_mock_get_cur_ctx()==caller_ctx,\"destroy with cuCtxGetCurrent failure leaves caller ctx current\");\n"
-    "    C(amoe_mock_live_host()==lh+1 && amoe_mock_live_dev()==ld+1,\"destroy with cuCtxGetCurrent failure quarantines (never frees) device+host buffers\");\n"
-    "    C(amoe_mock_retains(1)-rb==amoe_mock_releases(1)-rl+1,\"destroy with cuCtxGetCurrent failure keeps primary ctx retained\");\n"
-    "    amoe_mock_inject_fail_set_to(NULL); }\n"
-    "  /* 9. The strict mock rejects invented modules/kernels/attributes/launch geometry, and the engine never triggered a rejection. */\n"
-    "  C(amoe_mock_bad_calls()==0,\"engine issued zero calls the strict mock rejects (names, attrs, grid/block/stream, tensor maps)\");\n"
-    "  use(1);\n"
-    "  { const char *tiny_ptx=\".version 7.4\\n.target sm_80\\n.address_size 64\\n.visible .entry only_one()\\n.reqntid 128, 1, 1\\n{\\nret;\\n}\\n\";\n"
-    "    void *lib=NULL,*lib2=NULL,*k=NULL,*pp[1]={NULL};\n"
-    "    C(cuLibraryLoadData(&lib,tiny_ptx,NULL,NULL,0,NULL,NULL,0)==0 && cuLibraryGetKernel(&k,lib,\"only_one\")==0,\"mock resolves declared kernel\");\n"
-    "    C(cuLibraryGetKernel(&k,lib,\"invented_kernel\")==500,\"mock rejects invented kernel name\");\n"
-    "    C(cuLibraryLoadData(&lib2,\"not ptx\",NULL,NULL,0,NULL,NULL,0)==200,\"mock rejects non-PTX module\");\n"
-    "    C(cuLibraryGetKernel(&k,lib,\"only_one\")==0 && cuLaunchKernel(k,1,1,1,64,1,1,0,NULL,pp,NULL)!=0,\"mock rejects block != .reqntid\");\n"
-    "    C(cuLaunchKernel(k,0,1,1,128,1,1,0,NULL,pp,NULL)!=0,\"mock rejects zero grid\");\n"
-    "    C(cuLaunchKernel(k,1,1,1,128,1,1,0,(void*)0x4242,pp,NULL)!=0,\"mock rejects unknown stream\");\n"
-    "    C(cuKernelSetAttribute(8,1<<24,k,1)!=0 && cuKernelSetAttribute(77,1,k,1)!=0,\"mock rejects over-limit SMEM opt-in and unknown attribute\");\n"
-    "    C(amoe_mock_bad_calls()==7,\"all 7 deliberate probes were counted as rejections\"); }\n"
-    "  free(fgu); free(fsgu); free(fdn); free(fsdn); free(hx); free(hy); free(hlg);\n"
-    "  free(x); free(y); free(lg); free(ti); free(tw); return 0;\n"
-    "}\n"))
-;; Returns complete C11 E2E ABI test source.
-(def- abi-test-c-src () -> str (cat (abi-test-c-head) (abi-test-c-mid) (abi-test-c-tail)))
 
 ;; The exact 12 public C11 ABI symbols exported by libalien_moe.so and libalien_moe.a (sorted).
 (def- expected-exports () -> (list str)
@@ -640,26 +93,36 @@
     (check! (cat what " must define exactly the 12 public alien_moe_* symbols, got: " (join-names got))
             (equal got (expected-exports)))))
 
-;; Builds Pure-Alien libalien_moe.so & libalien_moe.a with REAL h100_cu_driver.c and runs hardened mock-libcuda.so.1 E2E.
+;; Copies the sources and the Makefile of ext/ml/moe to dir/sub, which it returns, so that make writes nothing to the repo.
+(def- copy-moe-tree ((dir str) (sub str)) -> str (!io !fs-ro !exec)
+  (let* ((moe (sh/path-join dir sub))
+         (r0 (sh/exec-timeout 30 nil (list "mkdir" "-p" moe) ""))
+         (r1 (sh/exec-timeout 30 nil (list "sh" "-c" (cat "cp ext/ml/moe/*.aln ext/ml/moe/*.h ext/ml/moe/*.map ext/ml/moe/Makefile '" moe "/'")) "")))
+    (check! "stage Makefile tree" (and (fx= (at r0 0) 0) (fx= (at r1 0) 0)))
+    moe))
+
+;; The object with alien_moe_gate_dispatch, whose 25 parameters no Alien export can take, from the recipe that ships.
+(def- build-gate-abi ((dir str) (cc-flags (list str))) -> str (!io !fs-ro !exec)
+  (let* ((moe (copy-moe-tree dir "gate_abi"))
+         (r (sh/exec-timeout 120 nil
+              (append (list "make" "-s" "-C" moe "amoe_gate_abi.o" (cat "CC=" (string-join cc-flags " "))) (make-overrides)) "")))
+    (check! (cat "build amoe_gate_abi.o: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (sh/path-join moe "amoe_gate_abi.o")))
+
+;; Builds Pure-Alien libalien_moe.so & libalien_moe.a with REAL h100_cu_driver.c and runs the ABI driver on the CUDA mock.
 (def- verify-dso ((alien str) (cc str) (ubsan-cc str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((eng-o (sh/path-join dir "amoe_host_engine.o"))
          (leaves-o (sh/path-join dir "moe_plan_leaves.o"))
          (drv-prod-o (sh/path-join dir "amoe_cu_drv_prod.o"))
-         (gate-c (sh/path-join dir "amoe_gate_abi.c"))
-         (gate-o (sh/path-join dir "amoe_gate_abi.o"))
-         (mock-c (sh/path-join dir "mock_libcuda.c"))
-         (mock-so (sh/path-join dir "libcuda.so.1"))
          (so-p (sh/path-join dir "libalien_moe.so"))
          (ar-all-o (sh/path-join dir "alien_moe_all.o"))
          (ar-pub-o (sh/path-join dir "alien_moe_pub.o"))
          (ar-syms (sh/path-join dir "keep.syms"))
          (ar-p (sh/path-join dir "libalien_moe.a"))
-         (c-src (sh/path-join dir "test_moe_abi.c"))
-         (c-bin (sh/path-join dir "test_moe_abi"))
          (alien-abs (if (and (fx> (len alien) 0) (equal (slice alien 0 1) "/")) alien (sh/path-join (sh/cwd) alien)))
          (ver-abs (sh/path-join (sh/cwd) "build/alien-ir-verify"))
          (r1 (sh/exec-timeout 180 nil
-               (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "amoe_"
+               (list alien "--lib" "--target" (host-target) "-O2" "--strict-c-abi" "--lib-prefix" "amoe_"
                      "--lib-dir" "ext/ml/moe" "--lib-dir" "lib"
                      "--out-obj" eng-o "--file" "ext/ml/moe/amoe_host_engine.aln") ""))
          (r1b (sh/exec-timeout 120 nil
@@ -667,33 +130,16 @@
                       "--src" "ext/ml/moe/moe_plan_leaves.aln" "--quoted-def" "xa-amoe-plan-leaves-src"
                       "--visibility" "hidden" "--out" leaves-o "--alien" alien-abs "--verifier" ver-abs) ""))
          (use-ubsan (and (not (equal ubsan-cc "")) (sh/exec-p ubsan-cc)))
-         (c-cc (if use-ubsan ubsan-cc cc))
-         (ub-flags (if use-ubsan (list "-fsanitize=undefined" "-fsanitize-trap=undefined") nil))
+         (c-cc (if use-ubsan (list ubsan-cc "-fsanitize=undefined" "-fsanitize-trap=undefined") (list cc)))
          (r1c (sh/exec-timeout 60 nil
-                (append (list c-cc "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror")
-                        (append ub-flags (list "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-prod-o))) "")))
+                (append c-cc (list "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror"
+                                   "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-prod-o)) "")))
     (check! (cat "build amoe_host_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
     (check! (cat "build moe_plan_leaves.o: " (at r1b 2)) (fx= (at r1b 0) 0))
     (check! (cat "build prod h100_cu_driver.c: " (at r1c 2)) (fx= (at r1c 0) 0))
-    (write-file gate-c
-      (cat "#include \"alien_moe_cuda.h\"\n"
-           "__attribute__((visibility(\"default\"))) int32_t alien_moe_gate_dispatch("
-           "AlienMoeEngine *e,const void *x,size_t xb,const void *l,size_t lb,int32_t bf,int32_t nt,float aa,"
-           "int32_t *ti,size_t tib,float *tw,size_t twb,int32_t *c,size_t cb,int32_t *o,size_t ob,"
-           "int32_t *sm,size_t smb,float *wp,size_t wpb,void *xp,size_t xpb,float *ax,size_t axb,amoe_stream_t st){\n"
-           "AlienMoeGateDispatchArgs a={x,xb,l,lb,bf,nt,aa,0,ti,tib,tw,twb,c,cb,o,ob,sm,smb,wp,wpb,xp,xpb,ax,axb};\n"
-           "return alien_moe_gate_dispatch_args(e,&a,st);}\n"))
-    (write-file mock-c (mock-libcuda-c-src))
-    (write-file ar-syms
-      (cat "alien_moe_workspace_bytes\nalien_moe_w4t_bytes\nalien_moe_create\nalien_moe_set_weights\n"
-           "alien_moe_last_dispatch_flags\nalien_moe_forward\nalien_moe_forward_routed\nalien_moe_query_fault\n"
-           "alien_moe_gate_dispatch\nalien_moe_gate_dispatch_args\nalien_moe_pack_w4\nalien_moe_destroy\n"))
-    (let* ((r-gt (sh/exec-timeout 60 nil
-                   (append (list c-cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-pedantic")
-                           (append ub-flags (list "-Iext/ml/moe" "-c" gate-c "-o" gate-o))) ""))
-           (r-mk (sh/exec-timeout 60 nil
-                   (append (list c-cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wl,-soname,libcuda.so.1" "-Wall" "-Wextra")
-                           (append ub-flags (list mock-c "-lpthread" "-o" mock-so))) ""))
+    (write-file ar-syms (cat (string-join (expected-exports) "\n") "\n"))
+    (let* ((gate-o (build-gate-abi dir c-cc))
+           (mock-so (mb/build-mock! alien cc dir))
            (r-so (sh/exec-timeout 60 nil
                    (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_moe.so"
                          "-Wl,--version-script=ext/ml/moe/amoe_exports.map"
@@ -702,8 +148,6 @@
            (r-ld (sh/exec-timeout 60 nil (list "ld" "-r" eng-o leaves-o drv-prod-o gate-o "-o" ar-all-o) ""))
            (r-oc (sh/exec-timeout 60 nil (list "objcopy" (cat "--keep-global-symbols=" ar-syms) ar-all-o ar-pub-o) ""))
            (r-ar (sh/exec-timeout 60 nil (list "ar" "rcs" ar-p ar-pub-o) "")))
-      (check! (cat "build amoe_gate_abi.o: " (at r-gt 2)) (fx= (at r-gt 0) 0))
-      (check! (cat "build mock libcuda.so.1: " (at r-mk 2)) (fx= (at r-mk 0) 0))
       (check! (cat "link libalien_moe.so with real h100_cu_driver.c: " (at r-so 2)) (fx= (at r-so 0) 0))
       (check! (cat "ld -r libalien_moe.a: " (at r-ld 2)) (fx= (at r-ld 0) 0))
       (check! (cat "objcopy hide internals: " (at r-oc 2)) (fx= (at r-oc 0) 0))
@@ -717,17 +161,12 @@
         (check! "zero leaked h100_cu_* globals in libalien_moe.a" (not (has? nma-out "h100_cu_")))
         (check! "DF_1_NODELETE required on libalien_moe.so" (has? re-out "NODELETE"))
         (check! "zero libcudart on libalien_moe.so" (not (has? re-out "libcudart"))))
-      (write-file c-src (abi-test-c-src))
-      (let* ((cmd (append (list c-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra")
-                          (append ub-flags
-                                  (list "-Iext/ml/moe" c-src so-p mock-so (cat "-Wl,-rpath," dir)
-                                        "-lpthread" "-ldl" "-lm" "-o" c-bin))))
-             (r-bn (sh/exec-timeout 60 nil cmd ""))
-             (_ (check! (cat "build test_moe_abi: " (at r-bn 2)) (fx= (at r-bn 0) 0)))
-             (rr (sh/exec-timeout 60 (list (cons "LD_LIBRARY_PATH" dir)) (list c-bin) "")))
-        (check! (cat "dynamic DSO ABI run failed rc=" (str (at rr 0)) " err=" (at rr 2)) (fx= (at rr 0) 0))
-        (if use-ubsan (print "[PASS] Clang UBSan + real h100_cu_driver.c + SMEM/ctx/stream/guard-page/zero-alloc E2E suite (12/12 exports)")
-          (print "[SKIP] Clang UBSan: clang not found; ran standard C11 E2E ABI suite"))
+      (let ((rr (sh/exec-timeout 60 (list (cons "LD_LIBRARY_PATH" dir)) (list (mb/build-driver! alien cc dir so-p mock-so)) "")))
+        (check! (cat "dynamic DSO ABI run failed rc=" (str (at rr 0)) " out=" (at rr 1) " err=" (at rr 2))
+                (and (fx= (at rr 0) 0) (equal (sx/trim (at rr 1)) "MOE_ABI_OK checks=128")
+                     (has? (at rr 2) "MOCK_CUDA REJECT: cuLibraryLoadData: kernel with more than 64 parameters\n")))
+        (print (if use-ubsan "[PASS] Clang UBSan + real h100_cu_driver.c + SMEM/ctx/stream/guard-page/zero-alloc E2E suite (12/12 exports)"
+                 "[SKIP] Clang UBSan: clang not found; ran the E2E ABI suite without it"))
         0))))
 
 ;; Fake ptxas script (written by the test): prints realistic `-v` per-kernel records for every `.visible .entry` in its input PTX.
@@ -1380,10 +819,7 @@
 
 ;; Builds a private copy of ext/ml/moe so the REAL Makefile runs without touching the checked-out tree.
 (def- stage-makefile-tree ((dir str)) -> str (!io !fs-ro !fs-rw !exec)
-  (let* ((moe (sh/path-join dir "mk/ext/ml/moe"))
-         (r0 (sh/exec-timeout 30 nil (list "mkdir" "-p" moe) ""))
-         (r1 (sh/exec-timeout 30 nil (list "sh" "-c" (cat "cp ext/ml/moe/*.aln ext/ml/moe/*.h ext/ml/moe/*.map ext/ml/moe/Makefile '" moe "/'")) "")))
-    (check! "stage Makefile tree" (and (fx= (at r0 0) 0) (fx= (at r1 0) 0)))
+  (let ((moe (copy-moe-tree dir "mk/ext/ml/moe")))
     (inject-multiline-fixtures moe)
     (check-fixture-syntax moe)
     moe))
@@ -1635,7 +1071,7 @@
 (def- compile-probe! ((name str) (obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((alien (resolve-tool "ALIEN" (list "build/alien" "alien")))
          (r (sh/exec-timeout 60 nil
-              (list alien "-O2" "--verify-ir" "--out-obj" obj "--file" (cat "tests/ml/w16_pure_drivers/" name)) "")))
+              (list alien "--target" (host-target) "-O2" "--verify-ir" "--out-obj" obj "--file" (cat "tests/ml/w16_pure_drivers/" name)) "")))
     (check! (cat "compile " name ": " (at r 2)) (fx= (at r 0) 0))))
 
 ;; Read one flags line from the real recipe, never a Make diagnostic or a partial result.
@@ -1749,6 +1185,40 @@
                                  "    amoe_stream_t   stream);")
                             "void alien_moe_destroy(AlienMoeEngine *eng);")))
     0))
+
+;; The weights and the other prototypes that moe_drivers/moe_abi_driver.aln writes out by hand, with each run of blanks in
+;; the header as one space. A change there stops this suite until the driver follows.
+(def- check-abi-driver-pins () -> i64 (!io !fs-ro)
+  (check! "alien_moe_cuda.h still says what the ABI driver was written against"
+          (has-all? (string-join (sx/split-ws (read-file "ext/ml/moe/alien_moe_cuda.h")) " ")
+            (list (cat "typedef struct AlienMoeWeights { uint32_t struct_size; uint32_t abi_version; const void "
+                      "*w_gate_up; size_t w_gate_up_bytes; const void *s_gate_up; size_t s_gate_up_bytes; const void "
+                      "*w_down; size_t w_down_bytes; const void *s_down; size_t s_down_bytes; const void *w_shared_gu; "
+                      "size_t w_shared_gu_bytes; const void *s_shared_gu; size_t s_shared_gu_bytes; const void "
+                      "*w_shared_down; size_t w_shared_down_bytes; const void *s_shared_down; size_t "
+                      "s_shared_down_bytes; const void *router_bias; size_t router_bias_bytes; } AlienMoeWeights;")
+                  "int32_t alien_moe_workspace_bytes( const AlienMoeConfig *cfg, size_t *out_bytes);"
+                  (cat "int32_t alien_moe_w4t_bytes( int32_t num_experts, int32_t out_features, int32_t in_features, "
+                      "size_t *out_w_bytes, size_t *out_s_bytes);")
+                  "int32_t alien_moe_set_weights( AlienMoeEngine *eng, const AlienMoeWeights *weights);"
+                  "int32_t alien_moe_last_dispatch_flags( const AlienMoeEngine *eng, uint32_t *out_flags);"
+                  (cat "int32_t alien_moe_forward( AlienMoeEngine *eng, const void *x_bf16, size_t x_bytes, const void "
+                      "*router_logits, size_t logits_bytes, int32_t logits_is_bf16, void *y_out_bf16, size_t "
+                      "y_out_bytes, int32_t num_tokens, amoe_stream_t stream);")
+                  (cat "int32_t alien_moe_forward_routed( AlienMoeEngine *eng, const void *x_bf16, size_t x_bytes, "
+                      "const int32_t *topk_idx, size_t topk_idx_bytes, const float *topk_w, size_t topk_w_bytes, void "
+                      "*y_out_bf16, size_t y_out_bytes, int32_t num_tokens, amoe_stream_t stream);")
+                  (cat "int32_t alien_moe_gate_dispatch( AlienMoeEngine *eng, const void *x_bf16, size_t x_bytes, const "
+                      "void *router_logits, size_t logits_bytes, int32_t logits_is_bf16, int32_t num_tokens, float "
+                      "aux_alpha, int32_t *out_topk_idx, size_t out_topk_idx_bytes, float *out_topk_w, size_t "
+                      "out_topk_w_bytes, int32_t *out_counts, size_t out_counts_bytes, int32_t *out_offsets, size_t "
+                      "out_offsets_bytes, int32_t *out_slot_map, size_t out_slot_map_bytes, float *out_w_perm, size_t "
+                      "out_w_perm_bytes, void *out_x_perm, size_t out_x_perm_bytes, float *out_aux_loss, size_t "
+                      "out_aux_loss_bytes, amoe_stream_t stream);")
+                  (cat "int32_t alien_moe_pack_w4( const uint8_t *raw_int4_rowmajor, size_t raw_int4_bytes, const float "
+                      "*raw_scales, size_t raw_scales_bytes, void *out_w4t, size_t out_w4t_bytes, float *out_scales, "
+                      "size_t out_scales_bytes, int32_t num_experts, int32_t out_features, int32_t in_features, "
+                      "amoe_stream_t stream);")))))
 
 ;; Pins every AlienMoeConfig byte offset the interop driver writes, one verbatim store per
 ;; field. The header struct pinned above earns each offset (sixteen 32-bit fields then two
@@ -1947,7 +1417,7 @@
 ;; sources compiling under --verify-ir on hosts that have no GPU to run them on.
 (def- build-gpu-harness ((alien str) (flags (list str)) (src str) (out str)) -> i64 (!io !fs-ro !exec)
   (let ((r (sh/exec-timeout 300 nil
-             (append (list alien "--no-macro-cache" "-O2") (append flags (list "--strict-types" "--verify-ir" "--file" src "--out-obj" out))) "")))
+             (append (list alien "--no-macro-cache" "--target" (host-target) "-O2") (append flags (list "--strict-types" "--verify-ir" "--file" src "--out-obj" out))) "")))
     (check! (cat "live-GPU Alien harness " src " failed to build: " (at r 1) (at r 2)) (fx= (at r 0) 0))))
 
 ;; The GPU recipe only runs where nvcc and a device exist, so without this the two Alien
@@ -2026,6 +1496,7 @@
             "ext/ml/moe/moe_ptx_all.aln"))
     (sh/with-temp-dir "m39_moe_"
       (lambda ((dir str))
+        (check-abi-driver-pins)
         (verify-alien-gpu-harnesses alien cc dir)
         (check-symlink-refusal dir)
         (check-ptxas-gate dir)

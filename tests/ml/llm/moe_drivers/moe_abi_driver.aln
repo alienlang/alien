@@ -1,0 +1,422 @@
+;;; Calls all 12 exports of libalien_moe.so on the CUDA mock: guard-page headers, every rollback of create, the caller's
+;;; context, one-token split counts, warm calls without allocation, Hopper dispatch, and quarantine after a failed drain.
+;;; m39_moe_cuda_pure_aln_test.aln builds it, runs it and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import moe_drivers.moe_mock :as m)
+
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((at c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((at c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((at c-ptr) (n u64)) -> i32)
+
+(extern-c c-workspace-bytes "alien_moe_workspace_bytes" ((cfg c-ptr) (out c-ptr)) -> i32)
+(extern-c c-w4t-bytes "alien_moe_w4t_bytes" ((experts i32) (outs i32) (ins i32) (w c-ptr) (s c-ptr)) -> i32)
+(extern-c c-create "alien_moe_create" ((cfg c-ptr) (ws c-ptr) (n u64) (out c-ptr)) -> i32)
+(extern-c c-set-weights "alien_moe_set_weights" ((e c-ptr) (w c-ptr)) -> i32)
+(extern-c c-flags "alien_moe_last_dispatch_flags" ((e c-ptr) (out c-ptr)) -> i32)
+(extern-c c-forward "alien_moe_forward"
+  ((e c-ptr) (x c-ptr) (xn u64) (logits c-ptr) (ln u64) (bf16 i32) (y c-ptr) (yn u64) (tokens i32) (stream c-ptr)) -> i32)
+(extern-c c-forward-routed "alien_moe_forward_routed"
+  ((e c-ptr) (x c-ptr) (xn u64) (idx c-ptr) (idn u64) (w c-ptr) (wn u64) (y c-ptr) (yn u64) (tokens i32) (stream c-ptr)) -> i32)
+(extern-c c-query-fault "alien_moe_query_fault" ((e c-ptr) (out c-ptr) (stream c-ptr)) -> i32)
+(extern-c c-gate-dispatch "alien_moe_gate_dispatch"
+  ((e c-ptr) (x c-ptr) (xn u64) (logits c-ptr) (ln u64) (bf16 i32) (tokens i32) (alpha f32) (idx c-ptr) (idn u64)
+   (w c-ptr) (wn u64) (counts c-ptr) (cn u64) (offsets c-ptr) (on u64) (slots c-ptr) (sn u64) (wperm c-ptr) (wpn u64)
+   (xperm c-ptr) (xpn u64) (aux c-ptr) (an u64) (stream c-ptr)) -> i32)
+(extern-c c-pack-w4 "alien_moe_pack_w4"
+  ((raw c-ptr) (rn u64) (scales c-ptr) (sn u64) (w c-ptr) (wn u64) (out c-ptr) (on u64) (experts i32) (outs i32) (ins i32)
+   (stream c-ptr)) -> i32)
+(extern-c c-destroy "alien_moe_destroy" ((e c-ptr)) -> void)
+
+(extern-c cu-stream-create "cuStreamCreate" ((out c-ptr) (flags u32)) -> i32)
+(extern-c cu-stream-destroy "cuStreamDestroy_v2" ((s c-ptr)) -> i32)
+(extern-c cu-release "cuDevicePrimaryCtxRelease_v2" ((d i32)) -> i32)
+(extern-c cu-load "cuLibraryLoadData"
+  ((out c-ptr) (code c-ptr) (jo c-ptr) (jv c-ptr) (jn u32) (lo c-ptr) (lv c-ptr) (ln u32)) -> i32)
+(extern-c cu-kernel "cuLibraryGetKernel" ((out c-ptr) (lib c-ptr) (name c-str)) -> i32)
+(extern-c cu-attribute "cuKernelSetAttribute" ((attr i32) (v i32) (f c-ptr) (d i32)) -> i32)
+(extern-c cu-launch "cuLaunchKernel"
+  ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (s c-ptr) (params c-ptr) (extra c-ptr)) -> i32)
+
+;; Status codes of alien_moe_cuda.h, which the suite pins.
+(def- OK () -> i64 0)
+(def- INVALID-ARG () -> i64 1)
+(def- OOM () -> i64 2)
+(def- CUDA-ERROR () -> i64 3)
+(def- UNSUPPORTED-ARCH () -> i64 4)
+(def- DEVICE-MISMATCH () -> i64 7)
+(def- POISONED () -> i64 8)
+;; Data types, and dispatch flags for gate and up, down, and down in two warp groups.
+(def- BF16 () -> i64 0)
+(def- FP8 () -> i64 1)
+(def- SM90-GU () -> i64 1)
+(def- SM90-DOWN () -> i64 2)
+(def- SM90-DOWN-2WG () -> i64 4)
+
+;; A context of the caller that belongs to no device here.
+(def- CALLER () -> i64 30583)
+
+;; ---- Arguments ----
+
+;; An AlienMoeConfig with 8 experts, 2 of them per token, a softmax router and no groups. block is 1 for FP8 scales per
+;; block of 128 columns.
+(def- config ((dev i64) (tokens i64) (hidden i64) (inter i64) (shared i64) (dtype i64) (block i64)) -> int !ffi
+  (let ((c (k/i32s (list 72 1 dev tokens 8 2 hidden inter shared dtype 0 block 1 0 0 0 0 0))))
+    (k/f32! c 16 1.0)
+    (k/f32! c 17 0.000001)
+    c))
+
+;; A tensor of n bytes on the device as address and size, and the absent one.
+(def- tensor ((n i64)) -> (pair int i64) !ffi (cons (m/tensor n) n))
+(def- none () -> (pair int i64) (cons 0 0))
+
+;; An AlienMoeWeights: gate-up, its scales, down, its scales, then the same four of the shared expert, and no router bias.
+(def- weights ((ts (list (pair int i64)))) -> int !ffi
+  (let ((w (k/zbuf 152)))
+    (k/w32! w 0 152)
+    (k/w32! w 1 1)
+    (fill-weights! w 1 ts)))
+;; Stores address and size of each tensor from word i on.
+(def- fill-weights! ((w int) (i i64) (ts (list (pair int i64)))) -> int !ffi
+  (if (null ts) w
+    (progn (k/w! w i (car (car ts))) (k/w! w (fx+ i 1) (cdr (car ts))) (fill-weights! w (fx+ i 2) (cdr ts)))))
+
+;; ---- Calls ----
+
+;; Status of create and the engine it stored, over a cell that holds 1 before the call.
+(def- create ((cfg int) (ws (pair int i64))) -> (pair i64 int) !ffi
+  (k/scope
+    (let* ((cell (k/i64s (list 1))) (rc (c-create cfg (car ws) (cdr ws) cell)))
+      (cons rc (ffi-read-u64 cell 0)))))
+;; Whether create fails with the status want and stores no engine.
+(def- refused? ((cfg int) (ws (pair int i64)) (want i64)) -> bool !ffi
+  (let ((r (create cfg ws))) (and (fx= (car r) want) (= (cdr r) 0))))
+;; The engine of a create call that must work.
+(def- engine! ((what str) (cfg int)) -> int !ffi
+  (let ((r (create cfg (none)))) (k/chk! what (and (fx= (car r) (OK)) (not (= (cdr r) 0)))) (cdr r)))
+
+;; Status of set-weights.
+(def- set-weights ((e int) (ts (list (pair int i64)))) -> i64 !ffi (k/scope (c-set-weights e (weights ts))))
+;; Status of a forward call on n tokens.
+(def- forward ((e int) (x (pair int i64)) (logits (pair int i64)) (y (pair int i64)) (n i64) (stream int)) -> i64 !ffi
+  (c-forward e (car x) (cdr x) (car logits) (cdr logits) 0 (car y) (cdr y) n stream))
+;; Status and flag of a fault query, over a cell that holds -1.
+(def- query-fault ((e int) (stream int)) -> (pair i64 i64) !ffi
+  (k/scope (let* ((cell (k/i32s (list -1))) (rc (c-query-fault e cell stream))) (cons rc (k/i32-at cell 0)))))
+;; Status and flags of the last dispatch, over a cell that holds 99.
+(def- flags ((e int)) -> (pair i64 i64) !ffi
+  (k/scope (let* ((cell (k/u32s (list 99))) (rc (c-flags e cell))) (cons rc (k/w32 cell 0)))))
+;; Whether the last forward call dispatched exactly the Hopper kernels want.
+(def- dispatched? ((e int) (want i64)) -> bool !ffi (equal (flags e) (cons (OK) want)))
+
+;; ---- Resources ----
+
+;; Retains and releases of device d, and live device and host blocks.
+(def- held ((d i64)) -> (list i64) !ffi (list (m/retains d) (m/releases d) (m/seen (m/LIVE-DEV)) (m/seen (m/LIVE-HOST))))
+;; Whether those four have grown by the numbers of by since they were was.
+(def- grew? ((was (list i64)) (d i64) (by (list i64))) -> bool !ffi (sums? was by (held d)))
+(def- sums? ((a (list i64)) (b (list i64)) (c (list i64))) -> bool
+  (or (null a) (and (fx= (fx+ (car a) (car b)) (car c)) (sums? (cdr a) (cdr b) (cdr c)))))
+;; Whether every retain of device d was released.
+(def- balanced? ((d i64)) -> bool !ffi (fx= (m/retains d) (m/releases d)))
+
+;; Whether host allocations reach alloc_watch.als. They do not under Valgrind.
+(def- watched? () -> bool !ffi (m/watch! 1) (k/scope (k/buf 8)) (fx> (m/watch! 0) 0))
+;; No count is lost when four threads make 50000 calls each.
+(def- check-race () -> bool !ffi
+  (let ((n (m/race 10000))) (k/chk! (cat "4 threads of 50000 allocations count 200000, got " (str n)) (fx= n 200000))))
+
+;; ---- Sizes and failures of create ----
+
+;; Page protections and flags of Linux: read and write, then a private anonymous mapping. 30 is _SC_PAGESIZE.
+(def- check-guard-page () -> bool !ffi
+  (let* ((page (c-sysconf 30)) (p (c-mmap 0 (fx* 2 page) 3 34 -1 0)) (header (+ p (fx- page 8))))
+    (k/chk! "mmap guard pages" (not (= p (k/u64max))))
+    (k/chk! "mprotect PROT_NONE" (fx= (c-mprotect (+ p page) page 0) 0))
+    (k/w32! header 0 8)
+    (k/w32! header 1 1)
+    (k/scope (k/chk! "guard-page workspace_bytes" (fx= (c-workspace-bytes header (k/buf 8)) (INVALID-ARG))))
+    (k/chk! "guard-page create" (refused? header (none) (INVALID-ARG)))
+    (k/chk! "munmap" (fx= (c-munmap p (fx* 2 page)) 0))))
+
+;; Workspace and W4 sizes, a driver that does not start, and devices that are missing or too old.
+(def- check-sizes ((cfg int)) -> bool !ffi
+  (k/scope
+    (let ((a (k/buf 8)) (b (k/buf 8)) (c (k/buf 8)))
+      (k/chk! "workspace_bytes" (and (fx= (c-workspace-bytes cfg a) (OK)) (> (k/w a 0) 0) (= (mod (k/w a 0) 256) 0)))
+      (k/chk! "w4t_bytes" (and (fx= (c-w4t-bytes 8 512 256 b c) (OK)) (= (k/w b 0) 524288) (= (k/w c 0) 32768)))))
+  (m/fail! (m/INIT) 1)
+  (k/chk! "cuInit fail -> AMOE_ERR_CUDA" (refused? cfg (none) (CUDA-ERROR)))
+  (m/fail! (m/INIT) 0)
+  (k/scope
+    (k/chk! "dev_id>=count -> AMOE_ERR_CUDA" (refused? (config 99 64 512 256 128 (BF16) 0) (none) (CUDA-ERROR)))
+    (k/chk! "sm_75 unsupported" (refused? (config 3 64 512 256 128 (BF16) 0) (none) (UNSUPPORTED-ARCH)))))
+
+;; Create fails with status want while the caller's context is current, and grows what device 1 holds by by. Returns
+;; whether the caller's context is still current.
+(def- failed-create ((what str) (cfg int) (ws (pair int i64)) (want i64) (by (list i64))) -> bool !ffi
+  (let ((was (held 1)))
+    (k/chk! what (refused? cfg ws want))
+    (k/chk! (cat what ": resources") (grew? was 1 by))
+    (= (m/context) (CALLER))))
+
+;; Rollbacks of create for device 1. A small workspace is refused after the context switch. A context that cannot be read
+;; stops create before the switch. One that cannot be restored must never give AMOE_OK, and if the rollback cannot restore
+;; it either, the primary context stays current and so must stay retained.
+(def- check-rollbacks ((cfg int)) -> bool !ffi
+  (let ((small (tensor 256)))
+    (m/bind! (CALLER) 0)
+    (k/chk! "rollback restores caller ctx" (failed-create "small ext_ws rollback" cfg small (INVALID-ARG) (list 1 1 0 0)))
+    (k/chk! "rollback releases primary ctx" (balanced? 1))
+    (m/fail! (m/GET-CTX) 1)
+    (k/chk! "cuCtxGetCurrent failure never clears caller ctx"
+      (failed-create "cuCtxGetCurrent failure -> AMOE_ERR_CUDA" cfg (none) (CUDA-ERROR) (list 0 0 0 0)))
+    (m/fail! (m/SET-CTX) (CALLER))
+    (failed-create "cuCtxSetCurrent restore failure -> AMOE_ERR_CUDA" cfg (none) (CUDA-ERROR) (list 1 1 0 0))
+    (k/chk! "restore fault was injected exactly once" (fx= (m/seen (m/SET-HITS)) 1))
+    (m/bind! (CALLER) 0)
+    (m/fail! (m/SET-CTX) (CALLER))
+    (failed-create "rollback + failed restore -> AMOE_ERR_CUDA" cfg small (CUDA-ERROR) (list 1 0 0 0))
+    (k/chk! "rollback restore fault was injected exactly once" (fx= (m/seen (m/SET-HITS)) 2))
+    (k/chk! "failed restore leaves the primary ctx current" (= (m/context) (m/primary 1)))
+    (k/chk! "mock primary-ctx balance restored" (and (fx= (cu-release 1) 0) (balanced? 1)))
+    (m/bind! (CALLER) 0)
+    (if (watched?) (check-refused-cell cfg) t)))
+;; The first scratch cell of create cannot be allocated.
+(def- check-refused-cell ((cfg int)) -> bool !ffi
+  (m/refuse-one!)
+  (k/chk! "cu-ctx-get OOM leaves caller ctx untouched"
+    (and (failed-create "cu-ctx-get calloc OOM -> AMOE_ERR_OOM" cfg (none) (OOM) (list 0 0 0 0)) (fx= (m/seen (m/SET-HITS)) 2)))
+  (k/chk! "scratch-cell OOM was injected exactly once" (fx= (m/refusals) 1)))
+
+;; Create and destroy leave the context c of the caller alone.
+(def- check-context-kept ((what str) (cfg int) (c i64)) -> bool !ffi
+  (m/bind! c 0)
+  (let ((e (engine! (cat "create with " what) cfg)))
+    (k/chk! (cat "create preserves " what) (= (m/context) c))
+    (c-destroy e)
+    (k/chk! (cat "destroy preserves " what) (= (m/context) c))))
+
+;; ---- BF16 with a shared expert on the A100 ----
+
+;; Weights are refused while another context or none is current, and work is refused on a foreign stream.
+(def- check-mismatches ((e int) (ws (list (pair int i64))) (x (pair int i64)) (logits (pair int i64)) (y (pair int i64)))
+    -> bool !ffi
+  (k/chk! "foreign current ctx -> DEVICE_MISMATCH" (fx= (set-weights e ws) (DEVICE-MISMATCH)))
+  (m/bind! 0 0)
+  (k/chk! "no current ctx -> DEVICE_MISMATCH (not AMOE_ERR_CUDA)" (fx= (set-weights e ws) (DEVICE-MISMATCH)))
+  (m/use! 1)
+  (k/chk! "set_weights BF16+shared" (fx= (set-weights e ws) (OK)))
+  (k/chk! "foreign stream forward" (fx= (forward e x logits y 1 (m/foreign)) (DEVICE-MISMATCH)))
+  (k/chk! "foreign stream query_fault" (fx= (car (query-fault e (m/foreign))) (DEVICE-MISMATCH))))
+
+;; For one token, the product kernel and the reduction after it get the same split counts: gu for gate and up, dn for down.
+(def- check-splits ((what str) (gu i64) (dn i64)) -> bool !ffi
+  (k/chk! (cat what ": split count of gate-up in GEMV and reduce")
+    (and (fx= (m/seen (m/GATE-UP-SPLITS)) gu) (fx= (m/seen (m/SWIGLU-SPLITS)) gu)))
+  (k/chk! (cat what ": split count of down in GEMV and reduce")
+    (and (fx= (m/seen (m/DOWN-SPLITS)) dn) (fx= (m/seen (m/DOWN-REDUCE-SPLITS)) dn))))
+
+;; After one call to warm up, forward calls allocate nothing on the host.
+(def- check-warm ((e int) (x (pair int i64)) (logits (pair int i64)) (y (pair int i64)) (idx (pair int i64)) (w (pair int i64)))
+    -> bool !ffi
+  (k/chk! "warmup decode" (fx= (forward e x logits y 8 0) (OK)))
+  (m/watch! 1)
+  (let* ((a (forward e x logits y 8 0)) (b (forward e x logits y 64 0))
+         (c (c-forward-routed e (car x) (cdr x) (car idx) (cdr idx) (car w) (cdr w) (car y) (cdr y) 8 0)) (n (m/watch! 0)))
+    (k/chk! "warm forward decode" (fx= a (OK)))
+    (k/chk! "warm forward prefill" (fx= b (OK)))
+    (k/chk! "warm forward_routed" (fx= c (OK)))
+    (k/chk! "zero malloc/calloc/realloc on warm forward" (fx= n 0))))
+
+;; The fault query drains the stream even if clearing the flag fails.
+(def- check-fault-query ((e int)) -> bool !ffi
+  (k/chk! "query_fault ok" (equal (query-fault e 0) (cons (OK) 0)))
+  (let ((n (m/seen (m/STREAM-SYNCS))))
+    (m/fail! (m/MEMSET) 1)
+    (k/chk! "query_fault memset fail -> AMOE_ERR_CUDA" (fx= (car (query-fault e 0)) (CUDA-ERROR)))
+    (k/chk! "query_fault drained stream despite memset failure" (fx= (m/seen (m/STREAM-SYNCS)) (fx+ n 1)))
+    (m/fail! (m/MEMSET) 0)
+    t))
+
+;; Status of gate-dispatch with new output tensors for 64 tokens.
+(def- gate-dispatch ((e int) (x (pair int i64)) (logits (pair int i64)) (idx (pair int i64)) (w (pair int i64)) (stream int))
+    -> i64 !ffi
+  (c-gate-dispatch e (car x) (cdr x) (car logits) (cdr logits) 0 64 0.01 (car idx) (cdr idx) (car w) (cdr w)
+                   (m/tensor 32) 32 (m/tensor 36) 36 (m/tensor 512) 512 (m/tensor 512) 512 (m/tensor 131072) 131072 (m/tensor 16) 4 stream))
+
+;; The main engine: 8 experts of 512 by 256 with a shared one of 128, then a second shape for one token, where the splits
+;; of gate-up are capped by D / 128.
+(def- check-a100-bf16 ((cfg int)) -> bool !ffi
+  (m/bind! (CALLER) 0)
+  (let ((e (engine! "sm_80 create BF16+shared" cfg)) (x (tensor 65536)) (y (tensor 65536)) (logits (tensor 2048))
+        (idx (tensor 512)) (w (tensor 512)))
+    (k/chk! "create preserves foreign ctx (main engine)" (= (m/context) (CALLER)))
+    (k/chk! "BF16 TM16 PreferredSharedMemoryCarveout=100" (fx>= (m/seen (m/CARVEOUTS)) 2))
+    (check-mismatches e (list (tensor 4194304) (none) (tensor 2097152) (none) (tensor 262144) (none) (tensor 131072) (none))
+                      x logits y)
+    (k/chk! "B=1 GEMV + shared"
+      (and (fx= (forward e x logits y 1 0) (OK)) (fx>= (m/seen (m/B1)) 2) (fx>= (m/seen (m/SHARED)) 2)))
+    (check-splits "512 by 256" 4 2)
+    (check-warm e x logits y idx w)
+    (check-fault-query e)
+    (k/chk! "25-arg gate_dispatch" (fx= (gate-dispatch e x logits idx w 0) (OK)))
+    (k/chk! "foreign stream gate_dispatch" (fx= (gate-dispatch e x logits idx w (m/foreign)) (DEVICE-MISMATCH)))
+    (c-destroy e)
+    (m/use! 1)
+    (let ((e2 (k/scope (engine! "B=1 sk geometry create" (config 1 64 256 512 0 (BF16) 0)))))
+      (m/use! 1)
+      (k/chk! "B=1 sk geometry weights" (fx= (set-weights e2 (list (tensor 4194304) (none) (tensor 2097152))) (OK)))
+      (k/chk! "B=1 sk geometry forward" (fx= (forward e2 x logits y 1 0) (OK)))
+      (check-splits "256 by 512" 2 4)
+      (c-destroy e2)))
+  (k/chk! "dev 1 retain==release after destroy" (balanced? 1))
+  (k/chk! "zero leaked host/dev buffers" (and (fx= (m/seen (m/LIVE-HOST)) 0) (fx= (m/seen (m/LIVE-DEV)) 0))))
+
+;; ---- FP8, W4 and Hopper ----
+
+;; Packs 4-bit weights of 8 experts, 512 by 256.
+(def- check-pack-w4 () -> bool !ffi
+  (m/use! 1)
+  (k/chk! "pack_w4"
+    (and (fx= (c-pack-w4 (m/tensor 524288) 524288 (m/tensor 32768) 32768 (m/tensor 524288) 524288 (m/tensor 32768) 32768 8 512 256 0)
+              (OK))
+         (fx>= (m/seen (m/PACK)) 1))))
+
+;; Runs 128 tokens on a new engine for device dev whose hidden and inner sizes are both n, checks the dispatch flags want,
+;; and returns the engine. Create encodes two tensor maps on device 0, the Hopper one, and none elsewhere. The context of
+;; an earlier device is current until create returns. x and y hold 128 tokens of 256 BF16 values, of which it may use fewer.
+(def- run-128! ((what str) (dev i64) (n i64) (dtype i64) (block i64) (ws (list (pair int i64))) (want i64)
+                (x (pair int i64)) (logits (pair int i64)) (y (pair int i64))) -> int !ffi
+  (let* ((maps (m/seen (m/TENSOR-MAPS))) (e (k/scope (engine! (cat what " create") (config dev 128 n n 0 dtype block)))))
+    (k/chk! (cat what " tensor maps of create") (fx= (m/seen (m/TENSOR-MAPS)) (fx+ maps (if (fx= dev 0) 2 0))))
+    (m/use! dev)
+    (k/chk! (cat what " weights") (fx= (set-weights e ws) (OK)))
+    (k/chk! what (fx= (forward e (cons (car x) (fx* 256 n)) logits (cons (car y) (fx* 256 n)) 128 0) (OK)))
+    (k/chk! (cat what " flags") (dispatched? e want))
+    e))
+
+;; FP8 with a scale per block of 128 needs more than 48 KiB of shared memory on the A100. Device 2 is no sm_90a device, so
+;; it must take the same path even after device 0 has loaded the Hopper module.
+(def- check-block-scales ((what str) (dev i64) (x (pair int i64)) (logits (pair int i64)) (y (pair int i64))) -> bool !ffi
+  (let ((hopper (m/seen (m/SM90))) (quant (m/seen (m/QUANT))))
+    (c-destroy (run-128! what dev 256 (FP8) 1 (list (tensor 1048576) (tensor 256) (tensor 524288) (tensor 128)) 0 x logits y))
+    (k/chk! (cat what " launches quant kernels") (fx>= (m/seen (m/QUANT)) (fx+ quant 2)))
+    (k/chk! (cat what " launches no Hopper kernel") (fx= (m/seen (m/SM90)) hopper))))
+
+;; Hopper kernels for BF16 in two warp groups, whose warm calls allocate nothing, and for FP8 in one.
+(def- check-hopper ((x (pair int i64)) (logits (pair int i64)) (y (pair int i64))) -> bool !ffi
+  (let ((e (run-128! "sm_90a BF16 2-WG" 0 256 (BF16) 0 (list (tensor 2097152) (none) (tensor 1048576))
+                     (fx+ (SM90-GU) (fx+ (SM90-DOWN) (SM90-DOWN-2WG))) x logits y)))
+    (m/watch! 1)
+    (let* ((rc (forward e x logits y 128 0)) (n (m/watch! 0)))
+      (k/chk! "sm_90a warm forward" (fx= rc (OK)))
+      (k/chk! "sm_90a warm forward zero alloc" (fx= n 0)))
+    (c-destroy e))
+  (c-destroy (run-128! "sm_90a FP8 1-WG" 0 128 (FP8) 0 (list (tensor 262144) (tensor 8192) (tensor 131072) (tensor 4096))
+                       (fx+ (SM90-GU) (SM90-DOWN)) x logits y))
+  (k/chk! "dev 0 retain==release" (balanced? 0)))
+
+;; ---- Quarantine ----
+
+;; A create whose first drain fails leaks its buffers and keeps the primary context, since the device may still use them.
+(def- check-poisoned-create ((cfg int)) -> bool !ffi
+  (let ((was (held 1)))
+    (m/fail! (m/SYNC) 1)
+    (k/chk! "create drain fail -> POISONED" (refused? cfg (none) (POISONED)))
+    (k/chk! "quarantined arena not freed on poison" (grew? was 1 (list 1 0 1 1)))
+    (m/fail! (m/SYNC) 0)
+    t))
+
+;; A fault readback on the caller's stream that cannot be drained poisons the engine. Destroy frees everything if the
+;; whole context drains, and leaks the blocks and the context on purpose if ctx-fails.
+(def- check-undrained-query ((cfg int) (ctx-fails bool)) -> bool !ffi
+  (k/scope
+    (let* ((was (held 1)) (_u (m/use! 1)) (e (engine! "fault-quarantine fixture create" cfg)) (cell (k/buf 8)) (_v (m/use! 1)))
+      (k/chk! "caller stream" (fx= (cu-stream-create cell 1) 0))
+      (let ((s (ffi-read-ptr cell 0)) (n (m/seen (m/CTX-SYNCS))))
+        (m/fail! (m/STREAM) s)
+        (m/fail! (m/CTX-SYNC) (if ctx-fails 1 0))
+        (k/chk! "caller-stream drain failure -> POISONED (shared stream healthy)" (fx= (car (query-fault e s)) (POISONED)))
+        (k/chk! "engine poisoned after caller-stream drain failure" (fx= (car (flags e)) (POISONED)))
+        (k/chk! "no context drain before destroy" (fx= (m/seen (m/CTX-SYNCS)) n))
+        (c-destroy e)
+        (k/chk! "destroy attempts cuCtxSynchronize on unquiesced caller-stream readback" (fx= (m/seen (m/CTX-SYNCS)) (fx+ n 1)))
+        (m/fail! (m/STREAM) 0)
+        (m/fail! (m/CTX-SYNC) 0)
+        (k/chk! "caller stream destroyed" (fx= (cu-stream-destroy s) 0)))
+      (if ctx-fails (k/chk! "ctx sync failure: buffers quarantined and primary ctx kept" (grew? was 1 (list 1 0 1 1)))
+        (k/chk! "ctx sync proves quiescence: buffers freed and primary ctx released" (grew? was 1 (list 1 1 0 0)))))))
+
+;; Destroy never switches the context if it cannot read the current one. It leaks everything instead.
+(def- check-blind-destroy ((cfg int)) -> bool !ffi
+  (let* ((was (held 1)) (hits (m/seen (m/SET-HITS))) (_u (m/use! 1)) (e (engine! "destroy-quarantine fixture create" cfg)))
+    (m/bind! (CALLER) 0)
+    (m/fail! (m/SET-CTX) (m/primary 1))
+    (m/fail! (m/GET-CTX) 1)
+    (c-destroy e)
+    (k/chk! "blind destroy never binds the engine ctx" (fx= (m/seen (m/SET-HITS)) hits))
+    (k/chk! "blind destroy leaves caller ctx current" (= (m/context) (CALLER)))
+    (k/chk! "blind destroy quarantines buffers and keeps primary ctx retained" (grew? was 1 (list 1 0 1 1)))
+    (m/fail! (m/SET-CTX) 0)
+    t))
+
+;; ---- The mock itself ----
+
+;; A module with one kernel that takes no parameters and needs blocks of 128 threads.
+(def- tiny-ptx () -> str
+  ".version 7.4\n.target sm_80\n.address_size 64\n.visible .entry only_one()\n.reqntid 128, 1, 1\n{\nret;\n}\n")
+
+;; A module with one kernel of n parameters.
+(def- wide-ptx ((n i64)) -> str !ffi
+  (cat ".version 7.4\n.target sm_80\n.address_size 64\n.visible .entry wide(\n"
+       (string-join (k/listing (lambda ((i i64)) -> any (cat ".param .u64 p" (str i))) n) ",\n") "\n)\n{\nret;\n}\n"))
+
+;; The engine made no call that the mock refuses, and the mock does refuse invented names, foreign text, a kernel with too
+;; many parameters, bad shapes, an unknown stream and bad attributes: eight refusals in all.
+(def- check-mock () -> bool !ffi
+  (k/chk! "engine issued zero calls the strict mock rejects" (fx= (m/seen (m/REFUSED)) 0))
+  (m/use! 1)
+  (k/scope
+    (let* ((lib (k/buf 8)) (cell (k/buf 8)) (params (k/zbuf 8))
+           (loaded (cu-load lib (k/cstr (tiny-ptx)) 0 0 0 0 0 0)))
+      (k/chk! "mock resolves declared kernel" (and (fx= loaded 0) (fx= (cu-kernel cell (ffi-read-ptr lib 0) "only_one") 0)))
+      (let ((f (ffi-read-ptr cell 0)))
+        (k/chk! "mock rejects invented kernel name" (fx= (cu-kernel cell (ffi-read-ptr lib 0) "invented_kernel") 500))
+        (k/chk! "mock rejects non-PTX module" (fx= (cu-load cell (k/cstr "not ptx") 0 0 0 0 0 0) 200))
+        (k/chk! "mock accepts a kernel with 64 parameters" (fx= (cu-load cell (k/cstr (wide-ptx 64)) 0 0 0 0 0 0) 0))
+        (k/chk! "mock rejects a kernel with 65 parameters" (fx= (cu-load cell (k/cstr (wide-ptx 65)) 0 0 0 0 0 0) 218))
+        (k/chk! "mock still resolves the kernel" (fx= (cu-kernel cell (ffi-read-ptr lib 0) "only_one") 0))
+        (k/chk! "mock rejects block != .reqntid" (not (fx= (cu-launch f 1 1 1 64 1 1 0 0 params 0) 0)))
+        (k/chk! "mock rejects zero grid" (not (fx= (cu-launch f 0 1 1 128 1 1 0 0 params 0) 0)))
+        (k/chk! "mock rejects unknown stream" (not (fx= (cu-launch f 1 1 1 128 1 1 0 16962 params 0) 0)))
+        (k/chk! "mock rejects over-limit SMEM opt-in and unknown attribute"
+          (and (not (fx= (cu-attribute 8 16777216 f 1) 0)) (not (fx= (cu-attribute 77 1 f 1) 0))))
+        (k/chk! "all 8 deliberate probes were counted as rejections" (fx= (m/seen (m/REFUSED)) 8))))))
+
+;; Every group in order: the mock keeps its counters from one to the next.
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (let ((cfg (config 1 64 512 256 128 (BF16) 0)) (small (config 1 64 256 256 0 (BF16) 0)) (x (tensor 65536)) (y (tensor 65536))
+          (logits (tensor 4096)))
+      (if (watched?) (check-race) (print "[SKIP] another allocator is in place of alloc_watch.als"))
+      (check-guard-page)
+      (check-sizes cfg)
+      (check-rollbacks cfg)
+      (check-context-kept "foreign current ctx" cfg (CALLER))
+      (check-context-kept "no current ctx" cfg 0)
+      (check-a100-bf16 cfg)
+      (check-pack-w4)
+      (check-block-scales "sm_80 FP8-B128 with over 48 KiB of shared memory" 1 x logits y)
+      (check-hopper x logits y)
+      (check-block-scales "dev 2 (9.1) fallback" 2 x logits y)
+      (k/chk! "dev 2 retain==release" (balanced? 2))
+      (check-poisoned-create small)
+      (check-undrained-query small nil)
+      (check-undrained-query small t)
+      (check-blind-destroy small)
+      (check-mock)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat "MOE_ABI_OK checks=" (str (k/checks))))
+  0)
