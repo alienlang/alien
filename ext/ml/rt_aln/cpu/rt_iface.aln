@@ -1,0 +1,909 @@
+;;; ext/ml/rt_aln/cpu/rt_iface.aln -- Frozen Phase-1 Contract v1 Adapter for CPU & IO Modules
+;;;
+;;; Matches ext/ml/rt_aln/core/tensor_table.aln and ext/ml/rt_aln/wire/verb_registry.aln
+;;; byte-for-byte. Once Phase-1 core/wire lands, this single facade re-exports them directly.
+;;;
+;;; Policies:
+;;; - Handles: each session claims a disjoint 2^24 block from Alien's monotonic global
+;;;   generation counter, so handles never collide across sessions (even after destroy).
+;;; - Tensor table: dynamically growing slot pool (up to 1,048,576 live slots) indexed by
+;;;   an open-addressed O(1) hash table (rehashed at 50% load).
+;;; - Shapes with zero: every dimension is validated in [0, 2^60 - 1] without raising on
+;;;   BigInt dimensions; if all dimensions are valid and any is 0, the tensor is empty (0).
+;;; - arg-f64: locale-independent C-locale strtod_l with full endptr consumption; accepts
+;;;   optional +/- sign and C99 hex floats with or without binary exponent (0x10, 0x1.8,
+;;;   0x1.8p3). IEEE-754 underflow to +/-0.0 is accepted as ok(0.0/-0.0); overflow to
+;;;   +/-inf or NaN is rejected with ERR_INVALID_ARG.
+;;; - Poison gate: a poisoned session permits ONLY exact verb "SHUTDOWN" and returns
+;;;   ERR_SESSION_POISONED for all other verbs. "SHUTDOWN" never falls through to prefixes.
+
+(module cpu.rt_iface
+  (export DT-F32 DT-F64 DT-I32 DT-U32 DT-I64 DT-U64 DT-BOOL DT-F16 DT-BF16 DT-U8
+          dtype-size dtype-from-str dtype-to-str
+          RtErr make-rterr rterr-code rterr-msg ok-val err-val
+          TensorSlot make-tensorslot
+          tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes
+          tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr
+          tensorslot-pinned tensorslot-borrowed
+          RtState make-rtstate rtstate-raw
+          rt-state-new rt-state-destroy!
+          rt-is-cuda rt-device-id rt-num-threads rt-deterministic? rt-poisoned? rt-set-poisoned!
+          rt-tensor-get rt-tensor-alloc! rt-tensor-alloc-from-bytes!
+          rt-tensor-alloc-borrowed! rt-tensor-free!
+          rt-tensor-mark-borrowed! rt-tensor-borrowed?
+          rt-next-handle!
+          rt-host-alloc! rt-host-free! rt-host-ws!
+          VerbRegistry make-verbregistry
+          verb-registry-new verb-register! verb-register-prefix! verb-dispatch verb-names
+          arg-i64 arg-u64 arg-f64 arg-str arg-dtype arg-shape arg-tensor
+          rt-memcpy rt-memset shape-numel)
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c c-newlocale "newlocale" ((mask i32) (locale c-str) (base c-ptr)) -> c-ptr)
+  (extern-c c-freelocale "freelocale" ((loc c-ptr)) -> void)
+  (extern-c c-strtod-l "strtod_l" ((s c-ptr) (endptr c-ptr) (loc c-ptr)) -> f64)
+
+  (def DT-F32 () -> i64 0)
+  (def DT-F64 () -> i64 1)
+  (def DT-I32 () -> i64 2)
+  (def DT-U32 () -> i64 3)
+  (def DT-I64 () -> i64 4)
+  (def DT-U64 () -> i64 5)
+  (def DT-BOOL () -> i64 6)
+  (def DT-F16 () -> i64 7)
+  (def DT-BF16 () -> i64 8)
+  (def DT-U8 () -> i64 9)
+
+  (def- HDR-BYTES () -> i64 512)
+  (def- INIT-SLOT-CAP () -> i64 256)
+  (def- MAX-SLOT-CAP () -> i64 1048576)
+  (def- INIT-HT-CAP () -> i64 512)
+  (def- SLOT-BYTES () -> i64 144)
+  (def- SLOT-OFF ((idx i64)) -> i64 (fx* idx 144))
+  (def- HANDLE-BLOCK-SIZE () -> i64 16777216)
+  (def- MAX-SAFE-I64 () -> i64 1152921504606846975)
+  (def- MAX-ALLOC-BYTES () -> i64 68719476736)
+  (def- LC-NUMERIC-MASK () -> i64 2)
+
+  (def dtype-size ((dt i64)) -> i64
+    (cond
+      ((fx= dt 0) 4)
+      ((fx= dt 1) 8)
+      ((fx= dt 2) 4)
+      ((fx= dt 3) 4)
+      ((fx= dt 4) 8)
+      ((fx= dt 5) 8)
+      ((fx= dt 6) 1)
+      ((fx= dt 7) 2)
+      ((fx= dt 8) 2)
+      ((fx= dt 9) 1)
+      (t -1)))
+
+  (def dtype-from-str ((s str)) -> i64
+    (cond
+      ((or (equal s "f32") (equal s "F32") (equal s "float32")) 0)
+      ((or (equal s "f64") (equal s "F64") (equal s "float64")) 1)
+      ((or (equal s "i32") (equal s "I32") (equal s "int32")) 2)
+      ((or (equal s "u32") (equal s "U32") (equal s "uint32")) 3)
+      ((or (equal s "i64") (equal s "I64") (equal s "int64")) 4)
+      ((or (equal s "u64") (equal s "U64") (equal s "uint64")) 5)
+      ((or (equal s "bool") (equal s "BOOL")) 6)
+      ((or (equal s "f16") (equal s "F16") (equal s "float16")) 7)
+      ((or (equal s "bf16") (equal s "BF16") (equal s "bfloat16")) 8)
+      ((or (equal s "u8") (equal s "U8") (equal s "uint8")) 9)
+      (t -1)))
+
+  (def dtype-to-str ((dt i64)) -> str
+    (cond
+      ((fx= dt 0) "f32")
+      ((fx= dt 1) "f64")
+      ((fx= dt 2) "i32")
+      ((fx= dt 3) "u32")
+      ((fx= dt 4) "i64")
+      ((fx= dt 5) "u64")
+      ((fx= dt 6) "bool")
+      ((fx= dt 7) "f16")
+      ((fx= dt 8) "bf16")
+      ((fx= dt 9) "u8")
+      (t "unknown")))
+
+  (struct RtErr
+    (code str)
+    (msg str))
+
+  (def ok-val ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  (def err-val ((code str) (msg str)) -> (pair sym any)
+    (cons 'err (make-rterr code msg)))
+
+  (struct TensorSlot
+    (handle i64)
+    (dtype i64)
+    (numel i64)
+    (nbytes i64)
+    (shape (list i64))
+    (is-cuda bool)
+    (host-ptr i64)
+    (dev-ptr i64)
+    (pinned bool)
+    (borrowed bool))
+
+  ;; Flat RtState header (512B; bytes 192..511 reserved for sibling IO session anchors):
+  ;;   +0 next_handle, +8 count, +16 slot_cap, +24 num_threads,
+  ;;   +32 flags (bit0=is_cuda, bit1=deterministic, bit2=poisoned),
+  ;;   +40 device_id, +48 ws_ptr, +56 ws_cap,
+  ;;   +64 slots_ptr, +72 ht_ptr, +80 ht_cap, +88 ht_used,
+  ;;   +96 free_head, +104 hwm, +112 handle_end
+  ;; Each slot at slots_ptr + idx*144:
+  ;;   +0 handle, +8 host_ptr, +16 dev_ptr, +24 dtype, +32 numel, +40 nbytes,
+  ;;   +48 ndim, +56 flags (bit0=alive, bit1=is_cuda, bit2=pinned, bit3=borrowed),
+  ;;   +64..+127 shape[0..7] (8 x i64), +128 next_free_idx, +136 pad
+  (struct RtState
+    (raw int))
+
+  (def rt-memcpy ((dst i64) (src i64) (n i64)) -> i64 !ffi
+    (progn
+      (if (fx> n 0) (c-memcpy dst src n) 0)
+      0))
+
+  (def rt-memset ((dst i64) (v i64) (n i64)) -> i64 !ffi
+    (progn
+      (if (fx> n 0) (c-memset dst v n) 0)
+      0))
+
+  ;; Validate every dimension in [0, 2^60 - 1] using polymorphic comparisons so BigInt
+  ;; dimensions (>= 2^60) cleanly return -1 instead of raising a fixnum type error.
+  ;; If all dimensions are valid and any dimension is 0, the tensor is empty (0 elements).
+  (def- shape-check-dims ((xs (list int)) (has-zero bool)) -> i64
+    (if (null xs)
+      (if has-zero 0 1)
+      (let ((d (car xs)))
+        (cond
+          ((or (< d 0) (> d (MAX-SAFE-I64))) -1)
+          ((= d 0) (shape-check-dims (cdr xs) t))
+          (t (shape-check-dims (cdr xs) has-zero))))))
+
+  (def- int-to-i64 ((x any)) -> i64 (fx+ x 0))
+
+  (def- shape-mul-loop ((xs (list int)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (let ((d (int-to-i64 (car xs))))
+        (if (fx> d (fx/ (MAX-SAFE-I64) acc))
+          -1
+          (shape-mul-loop (cdr xs) (fx* acc d))))))
+
+  (def shape-numel ((shape (list int))) -> i64
+    (let ((chk (shape-check-dims shape nil)))
+      (cond
+        ((fx< chk 0) -1)
+        ((fx= chk 0) 0)
+        (t (shape-mul-loop shape 1)))))
+
+  ;; Allocate a process-global monotonic session handle block base via Alien's atomic
+  ;; ffi-handle generation counter (zero retained handles). Returns 0 if the FFI handle
+  ;; table is exhausted (caller must fail closed and never reuse block 1).
+  (def- next-handle-block-start () -> i64 !ffi
+    (let ((tmp (ffi-handle-new 0)))
+      (if (fx<= tmp 0)
+        0
+        (let* ((_ (ffi-handle-free tmp))
+               (gen (fxand (fxshr tmp 8) 34359738367)))
+          (fx+ (fxshl (if (fx> gen 0) (fx- gen 1) 0) 24) 1)))))
+
+  ;; The next handle of this session, or 0 when no new block is left.
+  (def- alloc-handle! ((raw int)) -> i64 !ffi
+    (let ((h (ffi-read-i64-fx raw 0))
+          (end (ffi-read-i64-fx raw 112)))
+      (if (fx< h end)
+        (progn
+          (ffi-write-i64 raw 0 (fx+ h 1))
+          h)
+        (let ((base (next-handle-block-start)))
+          (if (fx<= base 0)
+            0
+            (progn
+              (ffi-write-i64 raw 0 (fx+ base 1))
+              (ffi-write-i64 raw 112 (fx+ base (HANDLE-BLOCK-SIZE)))
+              base))))))
+
+  ;; Exported per-session unique handle allocator for sibling modules (e.g. DLPack, SHM)
+  ;; so auxiliary handles stay inside disjoint monotonic blocks and never collide across sessions.
+  (def rt-next-handle! ((st RtState)) -> i64 !ffi
+    (let ((h (alloc-handle! (rtstate-raw st))))
+      (if (fx<= h 0)
+        (error "rt-next-handle!: exhausted FFI handle table")
+        h)))
+
+  (def- ht-hash ((h i64) (mask i64)) -> i64
+    (let* ((x (fxxor h (fxshr h 16)))
+           (y (fx* (fxand x 268435455) 2654435761)))
+      (fxand (fxxor y (fxshr y 16)) mask)))
+
+  (def- ht-find-probe ((ht int) (h i64) (pos i64) (mask i64) (steps i64)) -> i64 !ffi
+    (if (fx> steps mask)
+      -1
+      (let* ((off (fx* pos 16))
+             (k (ffi-read-i64-fx ht off)))
+        (cond
+          ((fx= k 0) -1)
+          ((fx= k h) (ffi-read-i64-fx ht (fx+ off 8)))
+          (t (ht-find-probe ht h (fxand (fx+ pos 1) mask) mask (fx+ steps 1)))))))
+
+  (def- ht-lookup ((raw int) (h i64)) -> i64 !ffi
+    (if (fx<= h 0)
+      -1
+      (let* ((ht (ffi-read-ptr raw 72))
+             (cap (ffi-read-i64-fx raw 80))
+             (mask (fx- cap 1)))
+        (ht-find-probe ht h (ht-hash h mask) mask 0))))
+
+  (def- ht-insert-raw! ((ht int) (mask i64) (h i64) (idx i64) (pos i64) (first-tomb i64)) -> i64 !ffi
+    (let* ((off (fx* pos 16))
+           (k (ffi-read-i64-fx ht off)))
+      (cond
+        ((fx= k 0)
+         (let ((dst (if (fx>= first-tomb 0) first-tomb pos)))
+           (ffi-write-i64 ht (fx* dst 16) h)
+           (ffi-write-i64 ht (fx+ (fx* dst 16) 8) idx)
+           (if (fx>= first-tomb 0) 0 1)))
+        ((fx= k -1)
+         (ht-insert-raw! ht mask h idx (fxand (fx+ pos 1) mask)
+                         (if (fx>= first-tomb 0) first-tomb pos)))
+        ((fx= k h)
+         (ffi-write-i64 ht (fx+ off 8) idx)
+         0)
+        (t
+         (ht-insert-raw! ht mask h idx (fxand (fx+ pos 1) mask) first-tomb)))))
+
+  (def- ht-rehash-loop! ((old-ht int) (old-cap i64) (new-ht int) (new-mask i64) (i i64) (live i64)) -> i64 !ffi
+    (if (fx>= i old-cap)
+      live
+      (let* ((off (fx* i 16))
+             (k (ffi-read-i64-fx old-ht off)))
+        (if (fx> k 0)
+          (let ((idx (ffi-read-i64-fx old-ht (fx+ off 8))))
+            (ht-insert-raw! new-ht new-mask k idx (ht-hash k new-mask) -1)
+            (ht-rehash-loop! old-ht old-cap new-ht new-mask (fx+ i 1) (fx+ live 1)))
+          (ht-rehash-loop! old-ht old-cap new-ht new-mask (fx+ i 1) live)))))
+
+  (def- ht-ensure-cap! ((raw int)) -> bool !ffi
+    (let* ((used (ffi-read-i64-fx raw 88))
+           (cap (ffi-read-i64-fx raw 80)))
+      (if (fx< (fx* (fx+ used 1) 2) cap)
+        t
+        (let* ((cnt (ffi-read-i64-fx raw 8))
+               (new-cap (if (fx>= (fx* (fx+ cnt 1) 4) cap) (fx* cap 2) cap))
+               (new-ht (c-calloc new-cap 16)))
+          (if (= new-ht 0)
+            nil
+            (let* ((old-ht (ffi-read-ptr raw 72))
+                   (live (ht-rehash-loop! old-ht cap new-ht (fx- new-cap 1) 0 0)))
+              (c-free old-ht)
+              (ffi-write-ptr raw 72 new-ht)
+              (ffi-write-i64 raw 80 new-cap)
+              (ffi-write-i64 raw 88 live)
+              t))))))
+
+  (def- ht-put! ((raw int) (h i64) (idx i64)) -> bool !ffi
+    (if (not (ht-ensure-cap! raw))
+      nil
+      (let* ((ht (ffi-read-ptr raw 72))
+             (cap (ffi-read-i64-fx raw 80))
+             (mask (fx- cap 1))
+             (added (ht-insert-raw! ht mask h idx (ht-hash h mask) -1)))
+        (if (fx> added 0)
+          (ffi-write-i64 raw 88 (fx+ (ffi-read-i64-fx raw 88) 1))
+          0)
+        t)))
+
+  (def- ht-delete-probe! ((ht int) (h i64) (pos i64) (mask i64) (steps i64)) -> i64 !ffi
+    (if (fx> steps mask)
+      0
+      (let* ((off (fx* pos 16))
+             (k (ffi-read-i64-fx ht off)))
+        (cond
+          ((fx= k 0) 0)
+          ((fx= k h)
+           (ffi-write-i64 ht off -1)
+           (ffi-write-i64 ht (fx+ off 8) -1)
+           1)
+          (t (ht-delete-probe! ht h (fxand (fx+ pos 1) mask) mask (fx+ steps 1)))))))
+
+  (def- ht-remove! ((raw int) (h i64)) -> i64 !ffi
+    (let* ((ht (ffi-read-ptr raw 72))
+           (cap (ffi-read-i64-fx raw 80))
+           (mask (fx- cap 1)))
+      (ht-delete-probe! ht h (ht-hash h mask) mask 0)))
+
+  (def- slots-ensure-cap! ((raw int) (need i64)) -> bool !ffi
+    (let ((cap (ffi-read-i64-fx raw 16)))
+      (if (fx<= need cap)
+        t
+        (let ((new-cap (let ((dbl (fx* cap 2)))
+                         (if (fx> dbl (MAX-SLOT-CAP)) (MAX-SLOT-CAP) dbl))))
+          (if (fx< new-cap need)
+            nil
+            (let ((ns (c-calloc new-cap (SLOT-BYTES))))
+              (if (= ns 0)
+                nil
+                (let ((old (ffi-read-ptr raw 64)))
+                  (c-memcpy ns old (fx* cap (SLOT-BYTES)))
+                  (c-free old)
+                  (ffi-write-ptr raw 64 ns)
+                  (ffi-write-i64 raw 16 new-cap)
+                  t))))))))
+
+  (def- acquire-slot-idx! ((raw int)) -> i64 !ffi
+    (let ((fh (ffi-read-i64-fx raw 96)))
+      (if (fx>= fh 0)
+        (let* ((slots (ffi-read-ptr raw 64))
+               (nxt (ffi-read-i64-fx slots (fx+ (SLOT-OFF fh) 128))))
+          (ffi-write-i64 raw 96 nxt)
+          fh)
+        (let ((hwm (ffi-read-i64-fx raw 104)))
+          (if (not (slots-ensure-cap! raw (fx+ hwm 1)))
+            -1
+            (progn
+              (ffi-write-i64 raw 104 (fx+ hwm 1))
+              hwm))))))
+
+  (def- release-slot-idx! ((raw int) (idx i64)) -> i64 !ffi
+    (let* ((slots (ffi-read-ptr raw 64))
+           (off (SLOT-OFF idx))
+           (fh (ffi-read-i64-fx raw 96)))
+      (ffi-write-i64 slots (fx+ off 56) 0)
+      (ffi-write-i64 slots off 0)
+      (ffi-write-i64 slots (fx+ off 128) fh)
+      (ffi-write-i64 raw 96 idx)
+      0))
+
+  (def rt-state-new ((num-threads i64)) -> RtState !ffi
+    (let ((raw (c-calloc 1 (HDR-BYTES))))
+      (if (= raw 0)
+        (error "rt-state-new: header calloc failed")
+        (let ((slots (c-calloc (INIT-SLOT-CAP) (SLOT-BYTES))))
+          (if (= slots 0)
+            (progn (c-free raw) (error "rt-state-new: slots calloc failed"))
+            (let ((ht (c-calloc (INIT-HT-CAP) 16)))
+              (if (= ht 0)
+                (progn (c-free slots) (c-free raw) (error "rt-state-new: hash table calloc failed"))
+                (let ((base (next-handle-block-start)))
+                  (if (fx<= base 0)
+                    (progn
+                      (c-free ht)
+                      (c-free slots)
+                      (c-free raw)
+                      (error "rt-state-new: exhausted FFI handle table"))
+                    (progn
+                      (ffi-write-i64 raw 0 base)
+                      (ffi-write-i64 raw 8 0)
+                      (ffi-write-i64 raw 16 (INIT-SLOT-CAP))
+                      (ffi-write-i64 raw 24 (if (fx> num-threads 0) num-threads 1))
+                      (ffi-write-i64 raw 32 0)
+                      (ffi-write-i64 raw 40 0)
+                      (ffi-write-i64 raw 48 0)
+                      (ffi-write-i64 raw 56 0)
+                      (ffi-write-ptr raw 64 slots)
+                      (ffi-write-ptr raw 72 ht)
+                      (ffi-write-i64 raw 80 (INIT-HT-CAP))
+                      (ffi-write-i64 raw 88 0)
+                      (ffi-write-i64 raw 96 -1)
+                      (ffi-write-i64 raw 104 0)
+                      (ffi-write-i64 raw 112 (fx+ base (HANDLE-BLOCK-SIZE)))
+                      (make-rtstate raw)))))))))))
+
+  (def rt-is-cuda ((st RtState)) -> bool !ffi
+    (fx= (fxand (ffi-read-i64-fx (rtstate-raw st) 32) 1) 1))
+
+  (def rt-device-id ((st RtState)) -> i64 !ffi
+    (ffi-read-i64-fx (rtstate-raw st) 40))
+
+  (def rt-num-threads ((st RtState)) -> i64 !ffi
+    (ffi-read-i64-fx (rtstate-raw st) 24))
+
+  (def rt-deterministic? ((st RtState)) -> bool !ffi
+    (fx= (fxand (ffi-read-i64-fx (rtstate-raw st) 32) 2) 2))
+
+  (def rt-poisoned? ((st RtState)) -> bool !ffi
+    (fx= (fxand (ffi-read-i64-fx (rtstate-raw st) 32) 4) 4))
+
+  (def rt-set-poisoned! ((st RtState)) -> i64 !ffi
+    (let* ((raw (rtstate-raw st))
+           (fl (ffi-read-i64-fx raw 32)))
+      (ffi-write-i64 raw 32 (fxor fl 4))
+      0))
+
+  (def rt-host-alloc! ((st RtState) (nbytes i64)) -> (pair sym any) !ffi
+    (cond
+      ((fx< nbytes 0) (err-val "ERR_INVALID_ARG" "negative host alloc size"))
+      ((fx> nbytes (MAX-ALLOC-BYTES)) (err-val "ERR_OOM" "host allocation exceeds 64 GiB limit"))
+      (t
+       (let* ((sz (if (fx= nbytes 0) 64 nbytes))
+              (p (c-calloc 1 sz)))
+         (if (= p 0)
+           (err-val "ERR_OOM" "host allocation failed")
+           (ok-val p))))))
+
+  (def rt-host-free! ((st RtState) (ptr i64)) -> (pair sym any) !ffi
+    (progn
+      (if (not (= ptr 0)) (c-free ptr) 0)
+      (ok-val 0)))
+
+  (def rt-host-ws! ((st RtState) (nbytes i64)) -> (pair sym any) !ffi
+    (cond
+      ((fx< nbytes 0) (err-val "ERR_INVALID_ARG" "negative workspace size"))
+      ((fx> nbytes (MAX-ALLOC-BYTES)) (err-val "ERR_OOM" "workspace exceeds 64 GiB limit"))
+      (t
+       (let* ((raw (rtstate-raw st))
+              (cur-ptr (ffi-read-i64-fx raw 48))
+              (cur-cap (ffi-read-i64-fx raw 56))
+              (need (if (fx< nbytes 64) 64 nbytes)))
+         (if (and (not (= cur-ptr 0)) (fx>= cur-cap need))
+           (ok-val cur-ptr)
+           (let ((np (c-calloc 1 need)))
+             (if (= np 0)
+               (err-val "ERR_OOM" "workspace allocation failed")
+               (progn
+                 (if (not (= cur-ptr 0)) (c-free cur-ptr) 0)
+                 (ffi-write-i64 raw 48 np)
+                 (ffi-write-i64 raw 56 need)
+                 (ok-val np)))))))))
+
+  (def- write-shape! ((slots int) (base i64) (xs (list int)) (i i64)) -> i64 !ffi
+    (if (or (null xs) (fx>= i 8))
+      0
+      (progn
+        (ffi-write-i64 slots (fx+ base (fx+ 64 (fx* i 8))) (car xs))
+        (write-shape! slots base (cdr xs) (fx+ i 1)))))
+
+  (def- read-shape-loop ((slots int) (base i64) (i i64) (ndim i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx>= i ndim)
+      (reverse acc)
+      (read-shape-loop slots base (fx+ i 1) ndim
+                       (cons (ffi-read-i64-fx slots (fx+ base (fx+ 64 (fx* i 8)))) acc))))
+
+  (def- read-slot ((slots int) (idx i64)) -> TensorSlot !ffi
+    (let* ((off (SLOT-OFF idx))
+           (h (ffi-read-i64-fx slots off))
+           (hp (ffi-read-i64-fx slots (fx+ off 8)))
+           (dp (ffi-read-i64-fx slots (fx+ off 16)))
+           (dt (ffi-read-i64-fx slots (fx+ off 24)))
+           (ne (ffi-read-i64-fx slots (fx+ off 32)))
+           (nb (ffi-read-i64-fx slots (fx+ off 40)))
+           (nd (ffi-read-i64-fx slots (fx+ off 48)))
+           (fl (ffi-read-i64-fx slots (fx+ off 56)))
+           (sh (read-shape-loop slots off 0 (if (fx> nd 8) 8 nd) (list))))
+      (make-tensorslot h dt ne nb sh
+                       (fx= (fxand fl 2) 2) hp dp
+                       (fx= (fxand fl 4) 4)
+                       (fx= (fxand fl 8) 8))))
+
+  (def rt-tensor-get ((st RtState) (handle i64)) -> (pair sym any) !ffi
+    (let* ((raw (rtstate-raw st))
+           (idx (ht-lookup raw handle)))
+      (if (fx< idx 0)
+        (err-val "ERR_NOT_FOUND" (cat "invalid tensor handle: " (str handle)))
+        (ok-val (read-slot (ffi-read-ptr raw 64) idx)))))
+
+  (def- commit-slot! ((raw int) (idx i64) (h i64) (hp i64) (dtype i64) (ne int) (nb int)
+                      (shape (list int)) (nd i64) (flags i64)) -> TensorSlot !ffi
+    (let* ((slots (ffi-read-ptr raw 64))
+           (off (SLOT-OFF idx)))
+      (ffi-write-i64 raw 8 (fx+ (ffi-read-i64-fx raw 8) 1))
+      (ffi-write-i64 slots off h)
+      (ffi-write-i64 slots (fx+ off 8) hp)
+      (ffi-write-i64 slots (fx+ off 16) 0)
+      (ffi-write-i64 slots (fx+ off 24) dtype)
+      (ffi-write-i64 slots (fx+ off 32) ne)
+      (ffi-write-i64 slots (fx+ off 40) nb)
+      (ffi-write-i64 slots (fx+ off 48) nd)
+      (ffi-write-i64 slots (fx+ off 56) flags)
+      (write-shape! slots off shape 0)
+      (read-slot slots idx)))
+
+  (def rt-tensor-alloc! ((st RtState) (dtype i64) (shape (list int)) (is-cuda bool)) -> (pair sym any) !ffi
+    (let* ((raw (rtstate-raw st))
+           (esz (dtype-size dtype))
+           (ne (shape-numel shape))
+           (nd (length shape)))
+      (cond
+        (is-cuda (err-val "ERR_NO_CUDA" "CUDA allocation not supported in CPU adapter"))
+        ((fx< esz 0) (err-val "ERR_DTYPE" "invalid dtype"))
+        ((or (< ne 0) (fx> nd 8)) (err-val "ERR_SHAPE" "invalid shape"))
+        ((and (> ne 0) (> ne (fx/ (MAX-ALLOC-BYTES) esz)))
+         (err-val "ERR_OOM" "tensor exceeds 64 GiB limit"))
+        (t
+         ;; The handle comes first, so running out of handles leaves nothing to undo.
+         (let* ((h (alloc-handle! raw))
+                (idx (if (fx<= h 0) -1 (acquire-slot-idx! raw))))
+           (if (fx< idx 0)
+             (err-val "ERR_OOM" (if (fx<= h 0) "tensor handles exhausted" "tensor table full"))
+             (let* ((nb (* ne esz))
+                    (alloc-nb (if (= nb 0) 64 nb))
+                    (hp (c-calloc 1 alloc-nb)))
+               (cond
+                 ((= hp 0)
+                  (progn
+                    (release-slot-idx! raw idx)
+                    (err-val "ERR_OOM" "tensor host allocation failed")))
+                 ((not (ht-put! raw h idx))
+                  (progn
+                    (c-free hp)
+                    (release-slot-idx! raw idx)
+                    (err-val "ERR_OOM" "tensor hash table growth failed")))
+                 (t
+                  (ok-val (commit-slot! raw idx h hp dtype ne nb shape nd 1)))))))))))
+
+  ;; Atomically creates a tensor slot backed by an externally-owned host pointer (e.g.,
+  ;; DLPack import or mmap view) with the borrowed flag set in the same commit step so no
+  ;; window exists where rt-tensor-free! or rt-state-destroy! could free foreign memory.
+  (def rt-tensor-alloc-borrowed! ((st RtState) (dtype i64) (shape (list int)) (host-ptr i64))
+      -> (pair sym any) !ffi
+    (let* ((raw (rtstate-raw st))
+           (esz (dtype-size dtype))
+           (ne (shape-numel shape))
+           (nd (length shape)))
+      (cond
+        ((fx< esz 0) (err-val "ERR_DTYPE" "invalid dtype"))
+        ((or (< ne 0) (fx> nd 8)) (err-val "ERR_SHAPE" "invalid shape"))
+        ((and (> ne 0) (> ne (fx/ (MAX-ALLOC-BYTES) esz)))
+         (err-val "ERR_OOM" "tensor exceeds 64 GiB limit"))
+        ((and (> ne 0) (= host-ptr 0))
+         (err-val "ERR_INVALID_ARG" "null pointer for non-empty borrowed tensor"))
+        (t
+         ;; The handle comes first, so running out of handles leaves nothing to undo.
+         (let* ((h (alloc-handle! raw))
+                (idx (if (fx<= h 0) -1 (acquire-slot-idx! raw))))
+           (if (fx< idx 0)
+             (err-val "ERR_OOM" (if (fx<= h 0) "tensor handles exhausted" "tensor table full"))
+             (let ((nb (* ne esz)))
+               (if (not (ht-put! raw h idx))
+                 (progn
+                   (release-slot-idx! raw idx)
+                   (err-val "ERR_OOM" "tensor hash table growth failed"))
+                 (ok-val (commit-slot! raw idx h host-ptr dtype ne nb shape nd 9))))))))))
+
+  (def- copy-str-bytes! ((dst i64) (bs str) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-u8 dst i (byte bs i))
+        (copy-str-bytes! dst bs (fx+ i 1) n))))
+
+  (def rt-tensor-alloc-from-bytes! ((st RtState) (dtype i64) (shape (list int)) (bs str)) -> (pair sym any) !ffi
+    (let* ((esz (dtype-size dtype))
+           (ne (shape-numel shape))
+           (nd (length shape)))
+      (cond
+        ((fx< esz 0) (err-val "ERR_DTYPE" "invalid dtype"))
+        ((or (< ne 0) (fx> nd 8)) (err-val "ERR_SHAPE" "invalid shape"))
+        ((and (> ne 0) (> ne (fx/ (MAX-ALLOC-BYTES) esz)))
+         (err-val "ERR_OOM" "tensor exceeds 64 GiB limit"))
+        ((not (= (len bs) (* ne esz)))
+         (err-val "ERR_INVALID_ARG" "byte length does not match tensor nbytes"))
+        (t
+         (let ((r (rt-tensor-alloc! st dtype shape nil)))
+           (if (eq (car r) 'err)
+             r
+             (let* ((slot (cdr r))
+                    (nb (tensorslot-nbytes slot)))
+               (copy-str-bytes! (tensorslot-host-ptr slot) bs 0 nb)
+               (ok-val slot))))))))
+
+  ;; Marks an existing live slot as externally owned; prefer rt-tensor-alloc-borrowed!
+  ;; for new imports so pointer and borrowed ownership are bound in a single step.
+  (def rt-tensor-mark-borrowed! ((st RtState) (handle i64)) -> bool !ffi
+    (let* ((raw (rtstate-raw st))
+           (idx (ht-lookup raw handle)))
+      (if (fx< idx 0)
+        nil
+        (let* ((slots (ffi-read-ptr raw 64))
+               (off (SLOT-OFF idx))
+               (fl (ffi-read-i64-fx slots (fx+ off 56))))
+          (ffi-write-i64 slots (fx+ off 56) (fxor fl 8))
+          t))))
+
+  (def rt-tensor-borrowed? ((st RtState) (handle i64)) -> bool !ffi
+    (let* ((raw (rtstate-raw st))
+           (idx (ht-lookup raw handle)))
+      (if (fx< idx 0)
+        nil
+        (let* ((slots (ffi-read-ptr raw 64))
+               (fl (ffi-read-i64-fx slots (fx+ (SLOT-OFF idx) 56))))
+          (fx= (fxand fl 8) 8)))))
+
+  (def rt-tensor-free! ((st RtState) (handle i64)) -> (pair sym any) !ffi
+    (let* ((raw (rtstate-raw st))
+           (idx (ht-lookup raw handle)))
+      (if (fx< idx 0)
+        (err-val "ERR_NOT_FOUND" (cat "invalid tensor handle: " (str handle)))
+        (let* ((slots (ffi-read-ptr raw 64))
+               (off (SLOT-OFF idx))
+               (hp (ffi-read-i64-fx slots (fx+ off 8)))
+               (fl (ffi-read-i64-fx slots (fx+ off 56))))
+          (if (and (not (= hp 0)) (fx= (fxand fl 8) 0)) (c-free hp) 0)
+          (ht-remove! raw handle)
+          (release-slot-idx! raw idx)
+          (ffi-write-i64 raw 8 (fx- (ffi-read-i64-fx raw 8) 1))
+          (ok-val 0)))))
+
+  (def- destroy-slots! ((slots int) (i i64) (hwm i64)) -> i64 !ffi
+    (if (fx>= i hwm)
+      0
+      (let* ((off (SLOT-OFF i))
+             (fl (ffi-read-i64-fx slots (fx+ off 56))))
+        (if (fx= (fxand fl 1) 1)
+          (let ((hp (ffi-read-i64-fx slots (fx+ off 8))))
+            (if (and (not (= hp 0)) (fx= (fxand fl 8) 0)) (c-free hp) 0)
+            (ffi-write-i64 slots (fx+ off 56) 0))
+          0)
+        (destroy-slots! slots (fx+ i 1) hwm))))
+
+  (def rt-state-destroy! ((st RtState)) -> i64 !ffi
+    (let* ((raw (rtstate-raw st))
+           (hwm (ffi-read-i64-fx raw 104))
+           (slots (ffi-read-ptr raw 64))
+           (ht (ffi-read-ptr raw 72))
+           (ws (ffi-read-i64-fx raw 48)))
+      (if (not (= slots 0))
+        (progn (destroy-slots! slots 0 hwm) (c-free slots))
+        0)
+      (if (not (= ht 0)) (c-free ht) 0)
+      (if (not (= ws 0)) (c-free ws) 0)
+      (c-free raw)
+      0))
+
+  ;; VerbRegistry: exact map + unique non-empty prefix list.
+  (struct VerbRegistry
+    (exact (map str any))
+    (prefixes (list (pair str any))))
+
+  (def verb-registry-new () -> VerbRegistry
+    (make-verbregistry (map) (list)))
+
+  (def verb-register! ((reg VerbRegistry) (name str) (handler any)) -> VerbRegistry
+    (let ((em (verbregistry-exact reg)))
+      (if (map-has em name)
+        (error (cat "duplicate verb registration: " name))
+        (make-verbregistry (map-put em name handler) (verbregistry-prefixes reg)))))
+
+  (def- prefix-exists? ((ps (list (pair str any))) (prefix str)) -> bool
+    (cond
+      ((null ps) nil)
+      ((equal (car (car ps)) prefix) t)
+      (t (prefix-exists? (cdr ps) prefix))))
+
+  (def verb-register-prefix! ((reg VerbRegistry) (prefix str) (handler any)) -> VerbRegistry
+    (cond
+      ((fx= (len prefix) 0)
+       (error "empty verb prefix registration"))
+      ((prefix-exists? (verbregistry-prefixes reg) prefix)
+       (error (cat "duplicate verb prefix registration: " prefix)))
+      (t
+       (make-verbregistry (verbregistry-exact reg) (cons (cons prefix handler) (verbregistry-prefixes reg))))))
+
+  (def verb-names ((reg VerbRegistry)) -> (list str)
+    (map-keys (verbregistry-exact reg)))
+
+  (def- starts-with-loop ((s str) (pfx str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (byte s i) (byte pfx i)) (starts-with-loop s pfx (fx+ i 1) n))
+      (t nil)))
+
+  (def- str-has-prefix ((s str) (pfx str)) -> bool
+    (let ((pn (len pfx)))
+      (if (fx< (len s) pn) nil (starts-with-loop s pfx 0 pn))))
+
+  (def- find-prefix-handler ((ps (list (pair str any))) (verb str)) -> (pair sym any)
+    (cond
+      ((null ps) (cons 'none 0))
+      ((str-has-prefix verb (car (car ps))) (cons 'some (cdr (car ps))))
+      (t (find-prefix-handler (cdr ps) verb))))
+
+  (def verb-dispatch ((reg VerbRegistry) (st RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+    (cond
+      ((and (rt-poisoned? st) (not (equal verb "SHUTDOWN")))
+       (err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+      ((equal verb "SHUTDOWN")
+       (let ((em (verbregistry-exact reg)))
+         (if (map-has em "SHUTDOWN")
+           (let ((h (map-get em "SHUTDOWN")))
+             (h st args))
+           (err-val "ERR_UNKNOWN_VERB" verb))))
+      (t
+       (let ((em (verbregistry-exact reg)))
+         (if (map-has em verb)
+           (let ((h (map-get em verb)))
+             (h st args))
+           (let ((pr (find-prefix-handler (verbregistry-prefixes reg) verb)))
+             (if (eq (car pr) 'some)
+               (let ((h (cdr pr)))
+                 (h st (cons verb args)))
+               (err-val "ERR_UNKNOWN_VERB" verb))))))))
+
+  (def- nth-opt ((xs (list str)) (idx i64)) -> (pair sym any)
+    (cond
+      ((fx< idx 0) (cons 'err "negative index"))
+      ((null xs) (cons 'err "missing arg"))
+      ((fx= idx 0) (cons 'ok (car xs)))
+      (t (nth-opt (cdr xs) (fx- idx 1)))))
+
+  (def arg-str ((args (list str)) (idx i64) (name str)) -> (pair sym any)
+    (let ((r (nth-opt args idx)))
+      (if (eq (car r) 'ok)
+        r
+        (err-val "ERR_INVALID_ARG" (cat "missing arg: " name)))))
+
+  (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> (pair sym any)
+    (if (fx>= i n)
+      (ok-val acc)
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          (cons 'err "bad digit")
+          (let ((d (fx- c 48)))
+            (if (fx> acc (fx/ (fx- (MAX-SAFE-I64) d) 10))
+              (cons 'err "overflow")
+              (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+  (def- parse-i64-pure ((s str)) -> (pair sym any)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (cons 'err "empty"))
+        ((fx= (byte s 0) 45)
+         (if (fx= n 1)
+           (cons 'err "bad int")
+           (let ((r (parse-uint-loop s 1 n 0)))
+             (if (eq (car r) 'err) r (ok-val (fx- 0 (cdr r)))))))
+        (t (parse-uint-loop s 0 n 0)))))
+
+  (def arg-i64 ((args (list str)) (idx i64) (name str)) -> (pair sym any)
+    (let ((r (arg-str args idx name)))
+      (if (eq (car r) 'err)
+        r
+        (let ((pr (parse-i64-pure (cdr r))))
+          (if (eq (car pr) 'ok)
+            pr
+            (err-val "ERR_INVALID_ARG" (cat "invalid i64 for " name)))))))
+
+  (def arg-u64 ((args (list str)) (idx i64) (name str)) -> (pair sym any)
+    (let ((r (arg-i64 args idx name)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((fx< (cdr r) 0)
+         (err-val "ERR_INVALID_ARG" (cat "negative u64 for " name)))
+        (t r))))
+
+  (def- is-dec-digit ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+  (def- is-hex-digit ((c i64)) -> bool
+    (or (is-dec-digit c) (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102))))
+
+  (def- scan-dec-tail ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((is-dec-digit (byte s i)) (scan-dec-tail s (fx+ i 1) n))
+      (t nil)))
+
+  (def- scan-exp ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let* ((c0 (byte s i))
+             (j (if (or (fx= c0 43) (fx= c0 45)) (fx+ i 1) i)))
+        (if (fx>= j n)
+          nil
+          (scan-dec-tail s j n)))))
+
+  (def- scan-dec-float ((s str) (i i64) (n i64) (seen-dot bool) (seen-dig bool)) -> bool
+    (if (fx>= i n)
+      seen-dig
+      (let ((c (byte s i)))
+        (cond
+          ((is-dec-digit c) (scan-dec-float s (fx+ i 1) n seen-dot t))
+          ((and (fx= c 46) (not seen-dot)) (scan-dec-float s (fx+ i 1) n t seen-dig))
+          ((and (or (fx= c 101) (fx= c 69)) seen-dig) (scan-exp s (fx+ i 1) n))
+          (t nil)))))
+
+  ;; Accepts C99 hex floats both with and without a p/P binary exponent (e.g. 0x10, 0x1.8, 0x1.8p3).
+  (def- scan-hex-float ((s str) (i i64) (n i64) (seen-dot bool) (seen-dig bool)) -> bool
+    (if (fx>= i n)
+      seen-dig
+      (let ((c (byte s i)))
+        (cond
+          ((is-hex-digit c) (scan-hex-float s (fx+ i 1) n seen-dot t))
+          ((and (fx= c 46) (not seen-dot)) (scan-hex-float s (fx+ i 1) n t seen-dig))
+          ((and (or (fx= c 112) (fx= c 80)) seen-dig) (scan-exp s (fx+ i 1) n))
+          (t nil)))))
+
+  (def- valid-f64-syntax? ((s str)) -> bool
+    (let ((n (len s)))
+      (if (fx= n 0)
+        nil
+        (let* ((c0 (byte s 0))
+               (i (if (or (fx= c0 45) (fx= c0 43)) 1 0)))
+          (cond
+            ((fx>= i n) nil)
+            ((and (fx>= (fx- n i) 3)
+                  (fx= (byte s i) 48)
+                  (or (fx= (byte s (fx+ i 1)) 120) (fx= (byte s (fx+ i 1)) 88)))
+             (scan-hex-float s (fx+ i 2) n nil nil))
+            (t (scan-dec-float s i n nil nil)))))))
+
+  ;; Locale-independent C-locale parse with explicit endptr consumption verification.
+  ;; Underflow to +/-0.0 returns ok(0.0/-0.0); overflow to +/-inf or NaN returns ERR_INVALID_ARG.
+  (def- parse-f64-c-locale ((s str) (name str)) -> (pair sym any) !ffi
+    (let* ((n (len s))
+           (buf (c-calloc 1 (fx+ n 1)))
+           (endbox (c-calloc 1 8))
+           (loc (c-newlocale (LC-NUMERIC-MASK) "C" 0)))
+      (if (or (= buf 0) (= endbox 0) (= loc 0))
+        (progn
+          (if (not (= loc 0)) (c-freelocale loc) 0)
+          (if (not (= endbox 0)) (c-free endbox) 0)
+          (if (not (= buf 0)) (c-free buf) 0)
+          (err-val "ERR_OOM" (cat "failed to parse f64 for " name)))
+        (progn
+          (copy-str-bytes! buf s 0 n)
+          (let* ((v (c-strtod-l buf endbox loc))
+                 (endp (ffi-read-ptr endbox 0))
+                 (consumed (= endp (+ buf n))))
+            (c-freelocale loc)
+            (c-free endbox)
+            (c-free buf)
+            (cond
+              ((not consumed)
+               (err-val "ERR_INVALID_ARG" (cat "trailing bytes in f64 for " name)))
+              ((f64= (f64- v v) 0.0)
+               (ok-val v))
+              (t
+               (err-val "ERR_INVALID_ARG" (cat "overflow f64 for " name)))))))))
+
+  (def arg-f64 ((args (list str)) (idx i64) (name str)) -> (pair sym any) !ffi
+    (let ((r (arg-str args idx name)))
+      (if (eq (car r) 'err)
+        r
+        (let ((s (cdr r)))
+          (if (not (valid-f64-syntax? s))
+            (err-val "ERR_INVALID_ARG" (cat "invalid f64 for " name))
+            (parse-f64-c-locale s name))))))
+
+  (def arg-dtype ((args (list str)) (idx i64) (name str)) -> (pair sym any)
+    (let ((r (arg-str args idx name)))
+      (if (eq (car r) 'err)
+        r
+        (let ((dt (dtype-from-str (cdr r))))
+          (if (fx< dt 0)
+            (err-val "ERR_DTYPE" (cat "invalid dtype for " name ": " (cdr r)))
+            (ok-val dt))))))
+
+  (def- split-shape-loop ((s str) (i i64) (start i64) (n i64) (acc (list i64))) -> (pair sym any)
+    (cond
+      ((fx> i n) (ok-val (reverse acc)))
+      ((or (fx= i n) (fx= (byte s i) 44) (fx= (byte s i) 120))
+       (let ((tok (sub s start i)))
+         (if (fx= (len tok) 0)
+           (err-val "ERR_SHAPE" "empty shape dim")
+           (let ((d (parse-i64-pure tok)))
+             (if (or (eq (car d) 'err) (fx< (cdr d) 0))
+               (err-val "ERR_SHAPE" (cat "invalid shape dim: " tok))
+               (split-shape-loop s (fx+ i 1) (fx+ i 1) n (cons (cdr d) acc)))))))
+      (t (split-shape-loop s (fx+ i 1) start n acc))))
+
+  (def arg-shape ((args (list str)) (idx i64) (name str)) -> (pair sym any)
+    (let ((r (arg-str args idx name)))
+      (if (eq (car r) 'err)
+        r
+        (let ((s (cdr r)))
+          (if (or (equal s "") (equal s "scalar"))
+            (ok-val (list))
+            (split-shape-loop s 0 0 (len s) (list)))))))
+
+  (def arg-tensor ((st RtState) (args (list str)) (idx i64) (name str)) -> (pair sym any) !ffi
+    (let ((r (arg-i64 args idx name)))
+      (if (eq (car r) 'err)
+        r
+        (rt-tensor-get st (cdr r))))))
