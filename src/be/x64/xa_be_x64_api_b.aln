@@ -2150,7 +2150,7 @@
         (xa-stream-add-fn-ir (nth 0 rw) (nth 2 jc) sst)))))
 ;; Stream normalized JIT IRs and data into `sst` and link the W^X image; tail-called from `xa-be-x64-emit-jit` so
 ;; unnormalized `u-irs`/`top-irs` drop out of GC roots before assembly.
-(def- xa-be-x64-emit-jit-norm (u-n init-n top-n udata-n symalist jitvbase)
+(def- xa-be-x64-prepare-jit-norm (u-n init-n top-n udata-n symalist jitvbase defer-p)
   (let* ((local-lbls (->> (map)
                        (xa-be-x64-jit-collect-irs-lbls u-n)
                        (xa-be-x64-jit-collect-lbls init-n)
@@ -2165,19 +2165,23 @@
          (bp (xa-be-x64-jit-boot-trap-patch top-n udata-n local-lbls need ext-tbl0 symalist))
          (top-n (nth 0 bp)) (udata-n (nth 1 bp)) (local-lbls (nth 2 bp)) (ext-tbl (nth 3 bp))
          (jc (list local-lbls ext-tbl jitvbase))
-         (sst0 (xa-stream-new 0 ext-tbl))
+         (sst0 (xa-stream-new 0 (if defer-p (map) ext-tbl)))
          (r1 (xa-be-x64-jit-stream-irs u-n jc 0 (map) nil sst0))
          (r2 (xa-be-x64-jit-stream-irs (list init-n) jc (nth 1 r1) (nth 2 r1) (nth 3 r1) (nth 0 r1)))
          (r3 (xa-be-x64-jit-stream-irs top-n jc (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 0 r2)))
          (ven-rev (nth 3 r3))
-         (sst4 (if (null ven-rev) (nth 0 r3) (xa-stream-add-ir (reverse ven-rev) jitvbase (nth 0 r3)))))
-    (xa-stream-finish-jit sst4 (xa-be-x64-jit-rewrite-data udata-n local-lbls ext-tbl nil) jitvbase)))
+         (sst4 (if (null ven-rev) (nth 0 r3) (xa-stream-add-ir (reverse ven-rev) jitvbase (nth 0 r3))))
+         (data (xa-be-x64-jit-rewrite-data udata-n local-lbls ext-tbl nil)))
+    (xa-umac-image-x64-finish u-n init-n top-n udata-n sst4 data ext-tbl jitvbase defer-p)))
+;; Ordinary callers receive the unchanged package ABI with zero cache scans or host-binding merge overhead.
+(def- xa-be-x64-emit-jit-norm (u-n init-n top-n udata-n symalist jitvbase)
+  (at (xa-be-x64-prepare-jit-norm u-n init-n top-n udata-n symalist jitvbase nil) 0))
 ;; Link user, init, and top-level IR plus data into a W^X JIT package at `jitvbase`: user functions precede
 ;; `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it. The host-symbol
 ;; table holds only the externals the unit references (per call, so nothing is shared or stale across threads or
 ;; units); it doubles as the assembler seed since no referenced external is a unit-local label.
 (def- xa-be-x64-emit-jit (u-irs init-ir top-irs udata symalist jitvbase)
-  (xa-be-x64-emit-jit-norm (xa-be-x64-jit-norm-irs u-irs nil) (xa-norm-insts init-ir)
+  (xa-umac-image-x64-emit (xa-be-x64-jit-norm-irs u-irs nil) (xa-norm-insts init-ir)
     (xa-be-x64-jit-norm-irs top-irs nil) (xa-norm-insts udata) symalist jitvbase))
 ;; Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
 ;; symbol/bigint/quote init, the rt_w2s_jit_init_freeze hook (non-sandbox units: a multicore CLI unit's constants go

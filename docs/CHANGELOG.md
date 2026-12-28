@@ -8,6 +8,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - The Touch clean AOT benchmark uses a shared Pure Alien UIKit entry point for both iOS backends and adds a host-only
   Linux C11 link and first-frame parity self-check. The Swift and Kotlin compiler comparators remain unchanged.
+- **Per-wave checked macro image reuse:** Macro sandbox batches now reuse one checked image per expansion wave instead
+  of recompiling it at every 512-form boundary or depth/OOM retry. Cache state is returned purely in a fresh slot of
+  `xa-jit-sandbox-stats` only after a valid image installs and is threaded functionally across batches -- the runtime
+  never mutates any caller-supplied `forms` vector, leaving ordinary callers and custom `xa-jit-compile-sandbox` hooks
+  completely untouched. Eligible x86-64 cached images also reuse assembled code across fresh mapping addresses
+  (falling back to normalized IR on near/far layout changes) with zero extra scans on non-cached JIT links. Sandbox
+  mappings, heap, initialization, isolation and fuel limits remain fresh. Wired 520/1100-definition and user-hook
+  immutability regressions cover exact expansion, hygiene, fuel, ELF bytes, relocation and denial.
 - **Open-FD permissions (`fd-fchmod`) and opt-in process-group subprocess lifecycle (`proc-spawn-pgrp`, `proc-kill-pgrp`):**
   Added `(fd-fchmod fd mode) -> i64 !fs` for TOCTOU-free permission updates on already-open descriptors (`-EBADF`/`-EINVAL`
   range validation, `EINTR` retry, `-ENOSYS` on Win64, compile-time rejection on Wasm), plus POSIX opt-in process-group spawning `(proc-spawn-pgrp argv)`

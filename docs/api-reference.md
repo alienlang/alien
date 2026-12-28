@@ -2514,14 +2514,14 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(xa-jit-call forms fn-name args)`
   - **Cap:** `!jit`
   - **Description:** Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here; use `xa-jit-sandbox*` instead.
-- **[`xa-jit-sandbox`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L642):**
+- **[`xa-jit-sandbox`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L677):**
   - **Signature:** `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)`
   - **Cap:** `!jit`
   - **Description:** Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches).
-- **[`xa-jit-sandbox-stats`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L643):**
+- **[`xa-jit-sandbox-stats`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L678):**
   - **Signature:** `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)`
   - **Cap:** `!jit`
-  - **Description:** Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed).
+  - **Description:** Same as `xa-jit-sandbox`, additionally returning execution resource telemetry as a 5-element vector `#(tag payload steps mem ns)` normally, or a 6-element vector with optional slot 5 (host-owned cache state) for authenticated compiler macro-image bundle calls.
 - **[`xa-jit-sandbox-isolated`](../src/xa_air_rt_w2_sb.aln#L443):**
   - **Signature:** `(xa-jit-sandbox-isolated forms fn-name args caps max-bytes max-steps [timeout-ms])`
   - **Cap:** `!jit`

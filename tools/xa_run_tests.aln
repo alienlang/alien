@@ -2075,7 +2075,7 @@
 (def- xrt-wave1-core-tail-jobs ((repo str) (need-cd bool) (env-s any)) -> (list xrt-job)
   (xrt-temp-aln-jobs
     (list
-      #("w13-rodata-mask-bce-nhr" "w13bce" "tests/compiler/loops/w13_rodata_mask_bce_nhr_test.aln")
+      #("umac-batch-image-selftest" "umacimg" "tests/compiler/run_umac_batch_image_test.aln") #("w13-rodata-mask-bce-nhr" "w13bce" "tests/compiler/loops/w13_rodata_mask_bce_nhr_test.aln")
       #("w14-bmi2-bzhi-dsb-sub" "w14bzhi" "tests/compiler/codegen/w14_bmi2_bzhi_dsb_sub_test.aln")
       #("w16-cnt-bce-uiv2" "w16bce" "tests/compiler/loops/w16_cnt_bce_uiv2_test.aln")
       #("zstd-wasm-a64-parity" "zwa64" "tests/zstd_wasm_a64_parity_test.aln")

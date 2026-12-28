@@ -611,6 +611,7 @@ jobs:
         run: |
           build/alien-test --only 0 --dir src
           make air-m2-selftest
+          make test-umac-batch-image
           make test-air-m5a
           make examples
           make check-test-hygiene

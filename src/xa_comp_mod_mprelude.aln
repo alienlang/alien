@@ -341,7 +341,7 @@
                   (mac-fns (car cr-macs))
                   (forms2 (if hasauth (xa-mod-update-privmeta forms (cdr cr-macs) nil) forms))
                   (walker (xa-std-parse-lisp (xa-umac-walker-src)))
-                  (bundle (xa-append-fast helpers (xa-append-fast mac-fns walker)))
+                  (bundle (xa-umac-cache-bundle (xa-append-fast helpers (xa-append-fast mac-fns walker))))
                   (rset (xa-umac-ready-set ready nil))
                   (part (xa-umac-partition forms2 rset 0 nil nil))
                   (smgs (xa-umac-mg-uniq-loop (list forms) nil nil))

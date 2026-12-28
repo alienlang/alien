@@ -1,0 +1,47 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/run_umac_batch_image_test.aln -- Make-free compiler-host runner for the per-wave macro image
+;;; reuse regression (`tests/compiler/selftest/umac_batch_image_cases.aln`).
+;;; Usage: ./tests/compiler/run_umac_batch_image_test.aln [work-dir]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Select the host ELF compiler entry point for Linux x86-64 or AArch64.
+(def- host-elf-fn () !exec
+  (let* ((m (sh/exec-cmd '("uname" "-m") ""))
+         (ms (if (fx= (at m 0) 0) (at m 1) "")))
+    (if (or (s/starts-with ms "aarch64") (s/starts-with ms "arm64"))
+      "xa-compile-air-a64-to-elf-packed"
+      "xa-compile-air-m4b-elf-packed")))
+
+;; Compile build/xa_compiler_all.aln + umac_batch_image_cases.aln with build/alien-compiler and run the selftest.
+(def- run-in-dir (work) (!io !fs !exec)
+  (let* ((all-src (sh/path-join work "umac_batch_all.aln"))
+         (out-bin (sh/path-join work "alien-umac-batch-test"))
+         (src (cat (read-file "build/xa_compiler_all.aln") "\n"
+                   (read-file "tests/compiler/selftest/umac_batch_image_cases.aln") "\n"))
+         (_w (write-file all-src src))
+         (cres (sh/exec-cmd
+                 (list "build/alien-compiler" "--call" (host-elf-fn)
+                       "--aln-file-arg" all-src "--out-elf" out-bin "--" "--compiler-host")
+                 "")))
+    (if (not (fx= (at cres 0) 0))
+      (progn
+        (if (fx> (len (at cres 1)) 0) (print (at cres 1)) nil)
+        (if (fx> (len (at cres 2)) 0) (print-err (at cres 2)) nil)
+        (at cres 0))
+      (let ((rres (sh/exec-cmd (list out-bin "--call" "umac-batch-image-selftest") "")))
+        (if (fx> (len (at rres 1)) 0) (print (s/rstrip-nl (at rres 1))) nil)
+        (if (fx> (len (at rres 2)) 0) (print-err (s/rstrip-nl (at rres 2))) nil)
+        (at rres 0)))))
+
+;; Entry point: reuse an explicit work-dir argument (with or without `--`) or a private auto-cleaned temp dir.
+(def xa-cli-main () (!io !fs !exec !try !dyn)
+  (let* ((a0 (cdr (sys-argv)))
+         (args (if (and (pairp a0) (equal (car a0) "--")) (cdr a0) a0))
+         (w (if (and (pairp args) (stringp (car args)) (fx> (len (car args)) 0)) (car args) nil)))
+    (if (not (null w))
+      (if (sh/mkdir-p w)
+        (run-in-dir w)
+        (progn (print-err (cat "FAIL: cannot create work-dir: " w)) 1))
+      (sh/with-temp-dir "umac_batch_image" (lambda (td) (run-in-dir td))))))
