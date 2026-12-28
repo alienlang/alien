@@ -22,6 +22,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   link the production iOS parsers without generating C source files, pin all four parser signatures and compare
   the native-service leaf's emitted header with the handwritten declarations. Numeric macro values and both
   flat-JSON array dimensions are checked independently of integer suffix spelling.
+- AArch64 `alien-ir-verify` no longer reports a false R1 violation for `lib/num/rational.aln` at `-O2`. Its GC-root check
+  dropped a tag test held in the flags at a `cset`, although `cset` does not write flags, so the guarded `csel` after it
+  looked like a raw word in `x22`. The compiled code was correct: the value is a negated fixnum or zero.
 - Fix stale `opt_notes_test` `-O2` leaf-loop provenance expectation: dead integer-specialized twin `sum-n__fx` is pruned (`854f5b33b1`), so `sum-n` inlining now reports `"into":["main"]`.
 - **`alien --file X --run f` keeps finished executables between runs (Linux):** a second run of an unchanged program skips the
   compiler. A web test that takes 1.5 s to build starts in about 11 ms, and a one-line program in 4 ms instead of 11 ms.

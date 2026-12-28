@@ -68,6 +68,13 @@
     body
     '((ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
 
+;; Body that keeps `-w` in root `x19` across an allocation, where `w` is `x0` when its tag test passed and 0 otherwise,
+;; with a `cset rd` of the same flags and `mid` between the test and the `csel`.
+(def- xav-a64t-cset-csel ((rd i64) (mid list) (cc str)) -> list
+  (xav-a64t-concat
+    '((and-bm 6 0 0 2) (cmp-i 6 0)) (list (list 'cset rd "eq")) mid
+    (list (list 'csel 2 0 31 cc)) '((neg-r 19 2) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
+
 ;; Build the canonical 144-byte callee-saved register save sequence (`x19..x25`, `d8..d15`) for catch frames.
 (def- xav-a64t-catch-saves () -> list
   '((stp-off 20 19 29 -3) (stp-off 22 21 29 -5) (stp-off 24 23 29 -7) (stur-x 25 29 -72)
@@ -1004,6 +1011,9 @@
         (xav-a64t-gc2-fn "xfn_ldci_p" 32 t
           '((and-bm 6 0 0 2) (cmp-i 6 0) (ldur-x 2 29 -24) (bcond "ne" ".Lno")
             (ubfm 2 0 62 61) (stur-x 2 29 -24) (bl "rt_b_cons") (lbl ".Lno")))))
+    ;; `cset` between the tag test and the `csel` it guards (num.decimal_core/dec-is-integer at -O2)
+    (list "a64-pos-gc-cset-keep-ci" nil
+      (xav-a64-csp-t-dump "xfn_cset_p" 2 (xav-a64t-gc2-fn "xfn_cset_p" 32 t (xav-a64t-cset-csel 3 nil "eq"))))
     (list "a64-pos-r1074-sa-find-k48-x19-bl" t
       (xav-a64t-k48-dump "xfn_r1074kp" "xfn_r1074kg" "xfn_r1074h" "xfn_r1074s" 1 19 12104))
     ;; delta `movk` reusing the `:ok` base across the fall-through `bcond` (num.dsp_spectral/fft-conv-blocks)
@@ -1042,6 +1052,17 @@
             '((stur-x 0 29 -24) (ldur-x 6 29 -24) (and-bm 6 6 0 2) (cmp-i 6 0) (cmp-i 1 0) (bcond "ne" ".Lno")
               (ldur-x 0 29 -24) (ubfm 2 0 62 61) (stur-x 2 29 -24) (bl "rt_b_cons") (lbl ".Lno"))))
         "R1 violation")
+      ;; `cset` keeps NZCV, but not when it overwrites the tested word, when `csel` takes the other arm, or when a
+      ;; flag write comes in between.
+      (list "a64-neg-gc-cset-clob-src" nil
+        (xav-a64-csp-t-dump "xfn_cset_n1" 2 (xav-a64t-gc2-fn "xfn_cset_n1" 32 t (xav-a64t-cset-csel 0 nil "eq")))
+        "R1 violation: raw unboxed value in callee-saved GC root reg x19")
+      (list "a64-neg-gc-cset-csel-pol" nil
+        (xav-a64-csp-t-dump "xfn_cset_n2" 2 (xav-a64t-gc2-fn "xfn_cset_n2" 32 t (xav-a64t-cset-csel 3 nil "ne")))
+        "R1 violation: raw unboxed value in callee-saved GC root reg x19")
+      (list "a64-neg-gc-cset-flags-lost" nil
+        (xav-a64-csp-t-dump "xfn_cset_n3" 2 (xav-a64t-gc2-fn "xfn_cset_n3" 32 t (xav-a64t-cset-csel 3 '((cmp-i 1 9)) "eq")))
+        "R1 violation: raw unboxed value in callee-saved GC root reg x19")
       (list "a64-neg-gc-ldur-clob-ci" nil
         (xav-a64-csp-t-dump "xfn_ldci_n" 2
           (xav-a64t-gc2-fn "xfn_ldci_n" 32 t
