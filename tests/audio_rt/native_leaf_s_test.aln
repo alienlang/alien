@@ -1188,6 +1188,10 @@
                (_ (write-file src (unit-c-source hdr)))
                (obj (sh/path-join wd (cat "adsp_leaf_" htgt ".o")))
                (plg-obj (sh/path-join wd (cat "adsp_plugin_leaf_" htgt ".o")))
+               (core-obj (sh/path-join wd "adsp_native_core_leaf_s.o"))
+               (r-core (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" htgt
+                                          "--file" (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
+                                          "--out-obj" core-obj "--emit-header" (sh/path-join wd "adsp_native_core_leaf_s.h")) ""))
                (r-plg (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" htgt
                                          "--file" (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
                                          "--out-obj" plg-obj "--emit-header" (sh/path-join wd "adsp_plugin_leaf_s.h")) ""))
@@ -1200,7 +1204,7 @@
                              (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                              (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
                              (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
-                             obj plg-obj clap-obj))
+                             obj plg-obj clap-obj core-obj))
                (b-o2 (sh/path-join wd "leaf_unit_o2"))
                (r-o2 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" wd))
                                           (append cfiles (list "-pthread" "-lm" "-o" b-o2))) ""))
@@ -1233,6 +1237,7 @@
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
             ((not (fx= (at r-plg 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_plugin_leaf_s.aln:\n" (at r-plg 1) (at r-plg 2))) -1))
             ((not (fx= (at r-clap 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_clap_leaf_s.aln:\n" (at r-clap 1) (at r-clap 2))) -1))
+            ((not (fx= (at r-core 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_native_core_leaf_s.aln:\n" (at r-core 1) (at r-core 2))) -1))
             ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
             ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-w32 0) (fx< r-cxx 0) (fx< r-coff 0)) -1)
             (t (progn (print (s/trim (at e-o2 1))) (fx+ r-san (fx+ r-vg (fx+ r-w32 (fx+ r-cxx r-coff))))))))

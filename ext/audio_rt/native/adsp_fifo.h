@@ -49,7 +49,7 @@ uint32_t adsp_fifo_push(struct adsp_spsc_fifo *f, const float *src, uint32_t n_f
 uint32_t adsp_fifo_pop(struct adsp_spsc_fifo *f, float *dst, uint32_t n_frames);
 
 #if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
-/* Inline copies of the two Typed Alien-S FIFO leaves. Only adsp_fifo.c (and the tests that exercise
+/* Inline copies of the four Typed Alien-S FIFO leaves. Only adsp_fifo.c (and the tests that exercise
  * these copies) defines ADSP_WIN32_INLINE_LEAVES, because Windows links no leaf object unless
  * ADSP_USE_WIN64_COFF_OBJ is set. A plain include of this header stays self-contained C++17.
  * The guarded byte-access helpers are shared with adsp_gate.h, so the two headers work alone or
@@ -82,6 +82,17 @@ static inline int64_t adsp_s_fifo_plan(const uint8_t *f, int64_t fl, int64_t wr,
   out[0] = (int64_t)((uint64_t)take | ((uint64_t)(uint32_t)(idx + take) << 32));
   out[1] = (int64_t)start * (int64_t)ch; out[2] = (int64_t)first * (int64_t)ch; out[3] = (int64_t)(take - first) * (int64_t)ch;
   return 1;
+}
+static inline int64_t adsp_s_core_fifo_avail(const uint8_t *f, int64_t fl, int64_t is_write) {
+  if (!f || fl < 384) return 0;
+  uint32_t wr = __atomic_load_n((const uint32_t *)(f + 128), is_write ? __ATOMIC_RELAXED : __ATOMIC_ACQUIRE);
+  uint32_t rd = __atomic_load_n((const uint32_t *)(f + 256), is_write ? __ATOMIC_ACQUIRE : __ATOMIC_RELAXED);
+  uint32_t used = wr - rd, c = adsp_s_w32_ru32(f, 8); return !is_write ? used : used >= c ? 0 : c - used;
+}
+static inline int64_t adsp_s_core_fifo_clear(uint8_t *f, int64_t fl, int64_t rel) {
+  if (!f || fl < 384) return 0;
+  __atomic_store_n((uint32_t *)(f + 128), 0u, rel ? __ATOMIC_RELEASE : __ATOMIC_RELAXED);
+  __atomic_store_n((uint32_t *)(f + 256), 0u, rel ? __ATOMIC_RELEASE : __ATOMIC_RELAXED); return 0;
 }
 #endif /* _WIN32 && ADSP_WIN32_INLINE_LEAVES */
 

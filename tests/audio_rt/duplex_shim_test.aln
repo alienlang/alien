@@ -68,7 +68,13 @@
     (if (equal tgt "")
       nil
       (let* ((obj (sh/path-join tmp out-name))
-             (fp (if (s/ends-with rel "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs") nil))
+             (fp
+               (cond
+                 ((s/ends-with rel "adsp_shim_leaf_s.aln")
+                  (list "--allow-fp-simd" "--emit-leaf-sigs"))
+                 ((s/ends-with rel "adsp_native_core_leaf_s.aln")
+                  (list "--allow-fp-simd"))
+                 (t nil)))
              (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
                                      (append fp (append (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj
                                                               "--emit-header" (sh/path-join tmp (cat (sub out-name 0 (fx- (len out-name) 1)) "h")))
@@ -209,7 +215,7 @@
     (progn (print (cat "[SKIP] duplex_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (let* ((bin (sh/path-join tmp (cat "dup_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
-           (srcs (list drv-obj leaf-obj shim-obj aa-leaf cb-obj (at xtra 0)
+           (srcs (list drv-obj leaf-obj shim-obj aa-leaf cb-obj (sh/path-join tmp (if (equal tag "tsan") "adsp_native_core_leaf_s_tsan.o" "adsp_native_core_leaf_s.o")) (at xtra 0)
                        (if (equal tag "tsan") (at xtra 2) (at xtra 1))
                        (if (equal tag "tsan") (at xtra 5) (at xtra 4))
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
@@ -312,7 +318,7 @@
                  "}\n"))
          (_ (write-file src code))
          (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
-                                src leaf-obj shim-obj aa-leaf ca-leaf
+                                src leaf-obj shim-obj aa-leaf ca-leaf (sh/path-join tmp "adsp_native_core_leaf_s.o")
                                 (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                 (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                                 (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
@@ -370,7 +376,10 @@
                                       ip-obj ip-leaf-obj "-ldl" "-pthread" "-o" so) "")))
              (preload (if (fx= (at ri 0) 0) so ""))
              (drv-obj (compile-driver-obj root tmp))
-             (leaf-obj (compile-alien-s-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))
+             (leaf-obj0 (compile-alien-s-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))
+             (core-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "adsp_native_core_leaf_s.o" nil))
+             (core-tsan (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "adsp_native_core_leaf_s_tsan.o" (list "--tsan-atomics")))
+             (leaf-obj (if (or (null core-obj) (null core-tsan)) nil leaf-obj0))
              (shim-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o" nil))
              (aa-leaf (compile-aa-duplex-leaf root tmp tgt
                         (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s"))

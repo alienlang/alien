@@ -40,7 +40,7 @@ Because Windows cannot consume Typed Alien-S `.obj` files today:
 
 - The public shim headers carry inline C copies of the 39 leaves from
   [`lib/audio_rt/adsp_native_leaf_s.aln`](../../../lib/audio_rt/adsp_native_leaf_s.aln), split by the shim that calls
-  them, plus the 7 WASAPI/CLAP leaves from the 21-leaf
+  them, the 11 core leaves, plus the 7 WASAPI/CLAP leaves from the 21-leaf
   [`ext/audio_rt/native/adsp_plugin_leaf_s.aln`](../../../ext/audio_rt/native/adsp_plugin_leaf_s.aln). The copies sit
   behind `#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)`, and only each shim's own C file defines that
   macro, so a plain include of a public header stays clean C++17. Other targets link the Typed Alien-S objects and
@@ -101,42 +101,43 @@ distinct from the hosted paths while reusing proven low-level primitives:
 
 ## 3. Target Workload ABI Audit (All 10 Windows-Gated `ext/audio_rt/` Files)
 
-Every ABI and COFF requirement in this specification is grounded in the exact 10 Windows-gated files (`2,698` physical
+Every ABI and COFF requirement in this specification is grounded in the exact 10 Windows-gated files (`2,709` physical
 lines, verified by `wc -l`) from
 [`alien-s-phase3-s3-8-os-unlockers.md`](alien-s-phase3-s3-8-os-unlockers.md#123-audio). In this section, line numbers
 given without a file name refer to the `.c` file of the pair:
 
-- **Native core (6 files, `1,100` lines):**
-  - [`ext/audio_rt/native/adsp_fifo.c`](../../../ext/audio_rt/native/adsp_fifo.c) (`67` lines) and
-    [`ext/audio_rt/native/adsp_fifo.h`](../../../ext/audio_rt/native/adsp_fifo.h) (`92` lines): lock-free SPSC float32
+- **Native core (6 files, `1,113` lines):**
+  - [`ext/audio_rt/native/adsp_fifo.c`](../../../ext/audio_rt/native/adsp_fifo.c) (`50` lines) and
+    [`ext/audio_rt/native/adsp_fifo.h`](../../../ext/audio_rt/native/adsp_fifo.h) (`103` lines): lock-free SPSC float32
     ring FIFO (`struct adsp_spsc_fifo`, `384` bytes, **128-byte aligned** via `_Alignas(128)` / `alignas(128)` with
     `wr_idx @ 128` and `rd_idx @ 256`), 32-bit acquire/release atomics, and 6-argument calls to `adsp_s_fifo_plan`.
     Note: `adsp_fifo.h` is also included by Android (`adsp_aaudio_duplex.h`), Apple (`adsp_coreaudio_duplex.h`), and
     Windows (`adsp_wasapi.h`).
-  - [`ext/audio_rt/native/adsp_gate.c`](../../../ext/audio_rt/native/adsp_gate.c) (`138` lines) and
-    [`ext/audio_rt/native/adsp_gate.h`](../../../ext/audio_rt/native/adsp_gate.h) (`293` lines): single-use atomic
-    callback gate (`struct adsp_gate`, 32-bit CAS and old-value-returning `fetch_or` at lines 64-65 / `fetch_and`),
+  - [`ext/audio_rt/native/adsp_gate.c`](../../../ext/audio_rt/native/adsp_gate.c) (`98` lines) and
+    [`ext/audio_rt/native/adsp_gate.h`](../../../ext/audio_rt/native/adsp_gate.h) (`331` lines): single-use atomic
+    callback gate (`struct adsp_gate`, 32-bit CAS and old-value-returning `fetch_or` / `fetch_and`),
     `struct adsp_producer_gate`, 18-slot `struct adsp_kernel_vtable` (`144` bytes), and `_WIN32` calls to
-    `QueryPerformanceFrequency` / `QueryPerformanceCounter` (returning 32-bit Win32 `BOOL`, lines 51-56),
+    `QueryPerformanceFrequency` / `QueryPerformanceCounter` (returning 32-bit Win32 `BOOL`),
     `SwitchToThread`, `Sleep`, `_aligned_malloc`, and `_aligned_free`. Note: `adsp_gate.h` uses GCC `__atomic_*`
-    builtins in inline helpers (lines 119-133) and is shared by Android, Apple, CLAP, swap-rack, and WASAPI.
-  - [`ext/audio_rt/native/adsp_swap_rack.c`](../../../ext/audio_rt/native/adsp_swap_rack.c) (`232` lines) and
-    [`ext/audio_rt/native/adsp_swap_rack.h`](../../../ext/audio_rt/native/adsp_swap_rack.h) (`278` lines): dual-slot
+    builtins in inline helpers and is shared by Android, Apple, CLAP, swap-rack, and WASAPI.
+  - [`ext/audio_rt/native/adsp_swap_rack.c`](../../../ext/audio_rt/native/adsp_swap_rack.c) (`183` lines) and
+    [`ext/audio_rt/native/adsp_swap_rack.h`](../../../ext/audio_rt/native/adsp_swap_rack.h) (`348` lines): dual-slot
     hot-swap rack (`struct adsp_swap_rack`, `496` bytes), `f32` smoothstep crossfade loop, 32-bit CAS state machine,
     64-bit relaxed atomic telemetry, indirect calls through `vt.process` / `vt.param_set` / `vt.ring_push_n`, and
-    optional dependency on the 5 shim leaves in
-    [`ext/audio_rt/native/adsp_shim_leaf_s.aln`](../../../ext/audio_rt/native/adsp_shim_leaf_s.aln)
-    (`ADSP_SWAP_USE_SHIM_S`, lines 13-19, whose `#else` fallback uses GNU inline `__asm__ __volatile__`).
+    a dependency on the core leaves in
+    [`ext/audio_rt/native/adsp_native_core_leaf_s.aln`](../../../ext/audio_rt/native/adsp_native_core_leaf_s.aln),
+    which own the crossfade blend and the real-time entry state machine. The rack no longer has an optional
+    shim-leaf configuration or a GNU inline assembly fallback, because those leaves aren't optional anymore.
   - Each of those headers ends with the `ADSP_WIN32_INLINE_LEAVES` inline C copies of the leaves its C file calls, and the CLAP and
     WASAPI headers do the same for their 7 plugin leaves. Together they duplicate all 39 leaves from
-    `lib/audio_rt/adsp_native_leaf_s.aln` (up to 6 integer/pointer arguments, `ctz64`, 64-bit
+    `lib/audio_rt/adsp_native_leaf_s.aln`, the 11 core leaves, (up to 6 integer/pointer arguments, `ctz64`, 64-bit
     acquire/release/fetch-add atomics, and volatile page-prefault stores) and the WASAPI/CLAP part of the 21-leaf
     `ext/audio_rt/native/adsp_plugin_leaf_s.aln` (including unboxed `f64` parameters and returns). Note:
     `ext/audio_rt/apple/adsp_auv3_render_c.c` needs the other 14 plugin leaves, so it always includes the
     generated `adsp_plugin_leaf_s.h` and links the object.
-- **CLAP v1.2 plugin adapter (2 files, `1,102` lines):**
-  - [`ext/audio_rt/clap/adsp_clap_adapter.c`](../../../ext/audio_rt/clap/adsp_clap_adapter.c) (`601` lines) and
-    [`ext/audio_rt/clap/adsp_clap_adapter.h`](../../../ext/audio_rt/clap/adsp_clap_adapter.h) (`501` lines):
+- **CLAP v1.2 plugin adapter (2 files, `1,100` lines):**
+  - [`ext/audio_rt/clap/adsp_clap_adapter.c`](../../../ext/audio_rt/clap/adsp_clap_adapter.c) (`503` lines) and
+    [`ext/audio_rt/clap/adsp_clap_adapter.h`](../../../ext/audio_rt/clap/adsp_clap_adapter.h) (`597` lines):
     - Four static `const` function-pointer extension tables (`adsp_clap_ext_audio_ports`, `adsp_clap_ext_note_ports`,
       `adsp_clap_ext_params`, `adsp_clap_ext_state`, lines 427, 436, 500-502, and 537). Every slot has its own C
       signature, so each table needs a typed `c-fn` initializer, not raw words (Section 5.5).
@@ -416,7 +417,7 @@ arguments (unlike SysV's separate integer and FP counters):
       via `movzx r32, r8b` / `movzx r32, byte [entry_rsp + off]` (and normalize `!= 0` to `0`/`1` when consumed as a
       canonical boolean).
   - **CLAP `bool` vs Win32 `BOOL`:** C99/CLAP `bool` is strictly 1-byte (`u8` `0`/`1`), whereas Win32 `BOOL` (e.g.,
-    `QueryPerformanceFrequency`/`QueryPerformanceCounter` in `adsp_gate.c` lines 51-56) is strictly signed 32-bit
+    `QueryPerformanceFrequency`/`QueryPerformanceCounter` in `adsp_gate.c`) is strictly signed 32-bit
     `int32_t` (`0` = FALSE, any non-zero 32-bit integer = TRUE). Win32 `BOOL` MUST be typed as `i32` and tested via
     `(!= x 0)`, never typed as 1-byte `bool`.
   - **Outgoing `bool` canonicalization:** every outgoing C-ABI `bool` argument (in `CL/DL/R8B/R9B` or stack byte) and
@@ -784,8 +785,7 @@ DAW hosts routinely invoke audio callbacks with FTZ (`bit 15`) and/or DAZ (`bit 
   - loads/stores -> `mov` (`mfence` or `xchg` for `:seq-cst` stores),
   - CAS -> `lock cmpxchg`, XCHG -> `xchg`, XADD -> `lock xadd`, fence -> `mfence`.
   - **`fetch_or` / `fetch_and` old-value preservation:** bare `lock or` / `lock and` **cannot** return the previous
-    memory value, and [`ext/audio_rt/native/adsp_gate.c`](../../../ext/audio_rt/native/adsp_gate.c#L64-L65) (lines
-    64-65) requires the returned old value (`(__atomic_fetch_or(word, set_bit, __ATOMIC_ACQ_REL) & wait_bit) == 0u`).
+    memory value, and [`ext/audio_rt/native/adsp_gate.c`](../../../ext/audio_rt/native/adsp_gate.c) requires the returned old value (`(__atomic_fetch_or(word, set_bit, __ATOMIC_ACQ_REL) & wait_bit) == 0u`).
     Win64 freestanding MUST preserve the existing CAS-loop lowering `xa-be-x64-emit-bitwise-atomic` in
     [`src/be/x64/xa_be_x64_media_leaf.aln`](../../../src/be/x64/xa_be_x64_media_leaf.aln#L2913-L2932) (lines
     2913-2932), which emits a `lock cmpxchg` loop returning the exact old value in `rax`.
@@ -1388,7 +1388,7 @@ module is added to all `COMPILER_MODULES` / `IR_VERIFY_MODULES` mirrors.
     policy formats of Section 7.2, `extern-c`, Win64 variadic duplication,
     `call-fn-ptr`, `leaf-addr`, over-aligned slots, typed `c-fn` fields and initializers, `atomic-fetch-or-u64!`, and
     pointer atomics.
-  - Build `adsp_shim_leaf_s.aln` for Windows. `adsp_swap_rack.c` uses 5 of its 44 leaves (lines 13-17).
+  - Build `adsp_shim_leaf_s.aln` and `adsp_native_core_leaf_s.aln` for Windows. The rack takes its blend and state machine from the core leaves, and the shims beside it use the shim leaves.
   - Convert the Windows builds of `adsp_fifo`, `adsp_gate`, `adsp_swap_rack`, and `adsp_clap_adapter`. The CRT formatting
     wrapper `adsp_clap_fmt.c` stays in C (Section 5.2).
   - After the native gate passes with both linkers, delete the inline `_WIN32` leaf copies from the shim headers and stop
@@ -1520,7 +1520,7 @@ cross-build -> Windows native artifact handoff in
   - **LLVM:** the same sources built with `clang-cl` (C11 and C++20, `/W4 /WX`), linked with
     `lld-link /opt:ref /cetcompat`.
   - **C oracles are built with `clang-cl` for both cells.** The existing audio C uses `__atomic_*` builtins
-    (`adsp_gate.h` lines 119-133) and GNU inline assembly (`adsp_swap_rack.c` lines 18-20), which `cl.exe` rejects.
+    (`adsp_gate.h`), which `cl.exe` rejects.
 - **Phase W1 native tests:**
   - **Linkage proof:** audio tests are built with `ADSP_USE_WIN64_COFF_OBJ`, which disables `ADSP_WIN32_INLINE_LEAVES`.
     The test asserts that `dumpbin /symbols` or `llvm-nm` shows undefined `adsp_s_*` references in every shim object

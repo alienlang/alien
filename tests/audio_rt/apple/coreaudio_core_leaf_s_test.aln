@@ -387,7 +387,7 @@
     (and (run-ok (list cc (sh/path-join dir "driver.o") leaf "-o" bin))
          (run-bin bin mutant "[OK] coreaudio core leaf parity: 7168 cases" "[FAIL] coreaudio core leaf"))))
 
-;; Compile the real shell with the gate and all three leaf objects.
+;; Compile the real shell with the gate and all four leaf objects.
 (def- run-adapter ((root str) (dir str) (cc str) (leaf str) (core str) (mutant bool)) -> bool (!exec !io)
   (let* ((bin (sh/path-join dir "core-adapter"))
          (strict (if mutant nil (list "-Werror"))))
@@ -397,7 +397,7 @@
                                  (cat "-I" (sh/path-join root "ext/audio_rt/apple")) (cat "-I" dir)
                                  (sh/path-join dir "adapter.c")
                                  (sh/path-join root "ext/audio_rt/native/adsp_gate.c") core
-                                 (sh/path-join dir "native.o") (sh/path-join dir "shim.o") leaf
+                                 (sh/path-join dir "native.o") (sh/path-join dir "native-core.o") (sh/path-join dir "shim.o") leaf
                                  "-lm" "-pthread" "-o" bin))))
          (run-bin bin mutant "[OK] coreaudio core adapter" "[FAIL] coreaudio core adapter"))))
 
@@ -466,12 +466,15 @@
                                                 ((equal target "aarch64-linux") "a64.o")
                                                 (t "darwin.o"))))
                   (shim (list "--allow-fp-simd" "--emit-header" (sh/path-join dir "adsp_shim_leaf_s.h")))
-                  (native (list "--emit-header" (sh/path-join dir "adsp_native_leaf_s.h"))))
+                  (native (list "--emit-header" (sh/path-join dir "adsp_native_leaf_s.h")))
+                  (ncore (list "--allow-fp-simd" "--emit-header" (sh/path-join dir "adsp_native_core_leaf_s.h"))))
              (write-file (sh/path-join dir "adapter.c") (adapter-source))
              (if (and (compile-checked build target (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
                                        (sh/path-join dir "shim.o") shim)
                       (compile-checked build target (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
                                        (sh/path-join dir "native.o") native)
+                      (compile-checked build target (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
+                                       (sh/path-join dir "native-core.o") ncore)
                       (run-ok (list (sh/path-join build "alien") "--strict-types" "-O2" "--verify-ir"
                                     "--caps" "ffi,io" "--target" target
                                     "--file" (sh/path-join root "tests/audio_rt/bridges/coreaudio_core_leaf_driver.aln")

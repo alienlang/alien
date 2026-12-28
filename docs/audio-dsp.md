@@ -259,6 +259,9 @@ objects, puts them in its own output directory, and adds that directory to the s
 build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
   --file lib/audio_rt/adsp_native_leaf_s.aln \
   --out-obj <out>/adsp_native_leaf_s.o --emit-header <out>/adsp_native_leaf_s.h
+build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
+  --file ext/audio_rt/native/adsp_native_core_leaf_s.aln \
+  --out-obj <out>/adsp_native_core_leaf_s.o --emit-header <out>/adsp_native_core_leaf_s.h
 # Include --emit-leaf-sigs when linking the Android duplex leaf with the shared shim leaf.
 build/alien --alien-s --hidden --allow-fp-simd --emit-leaf-sigs -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_shim_leaf_s.aln \
@@ -292,7 +295,7 @@ build/alien --alien-s --hidden -O2 --verify-ir --target <linux-target> \
   --file ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln --emit-struct-defs \
   --out-obj <out>/adsp_linux_periodic_leaf_s.o --emit-header <out>/adsp_linux_periodic_leaf_s.h
 
-# For Android duplex, compile and link this leaf alongside the two native leaves above.
+# For Android duplex, compile and link this leaf alongside the native, core and shim leaves above.
 duplex_externs=adsp_s_sh_aa_dup_xrun_step:2:gpr:0,adsp_s_sh_copy_u32:5:gpr:0,adsp_s_sh_aa_dup_cap_finish:8:gpr:0
 duplex_externs=$duplex_externs,adsp_s_sh_aa_dup_cap_disconn:5:gpr:0,adsp_s_sh_deinterleave:4:gpr:0
 duplex_externs=$duplex_externs,adsp_s_sh_aa_dup_chunk_ptrs:5:gpr:0,adsp_s_sh_zero_u32:3:gpr:0
@@ -312,7 +315,7 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
   -dynamiclib -O2 -Iext/audio_rt -I<out> \
   <out>/adsp_auv3.o ext/audio_rt/apple/adsp_auv3_render_c.c \
-  ext/audio_rt/native/adsp_gate.c <out>/adsp_native_leaf_s.o \
+  ext/audio_rt/native/adsp_gate.c <out>/adsp_native_leaf_s.o <out>/adsp_native_core_leaf_s.o \
   <out>/adsp_plugin_leaf_s.o <out>/adsp_auv3_render_leaf_s.o \
   <out>/adsp_auv3_objc_leaf_s.o -framework AudioToolbox \
   -framework AVFoundation -framework Foundation -o <out>/libadsp_auv3.dylib
@@ -350,8 +353,7 @@ build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-linux-android --
 Windows is the exception, because its shims still default to C copies of the leaves. A default `_WIN32` build
 compiles no leaf object and needs no generated header. The FIFO, gate, hot-swap rack, CLAP adapter and WASAPI shim each define
 `ADSP_WIN32_INLINE_LEAVES` before their first include, which turns on the inline leaf copies at the end of the
-public header. Nobody else defines the macro, so a plain include of a public header stays clean C++17, and the
-hot-swap rack keeps `ADSP_SWAP_USE_SHIM_S` off. Defining `ADSP_USE_WIN64_COFF_OBJ` instead turns the copies off
+public header. Nobody else defines the macro, so a plain include of a public header stays clean C++17. Defining `ADSP_USE_WIN64_COFF_OBJ` instead turns the copies off
 and includes the generated headers, so the build links real leaf objects compiled with
 `--target x86-64-windows` and without `--hidden`, which COFF doesn't have. The Linux interposer has the same
 shape in miniature: a build with `ADSP_INTERPOSE_USE_S=1` generates `adsp_interpose_s.h` and
@@ -362,13 +364,44 @@ per outside-callback `malloc`/`free` pair with the new linked dispatch leaves ve
 (roughly 28% slower). These timings are development measurements.
 
 - **Lock-free callback gate, SPSC FIFOs & hot-swap rack
-  (`ext/audio_rt/native/adsp_{gate,fifo,swap_rack}.{h,c}` + `lib/audio_rt/adsp_native_leaf_s.aln`)**:
+  (`ext/audio_rt/native/adsp_{gate,fifo,swap_rack}.{h,c}` + `lib/audio_rt/adsp_native_leaf_s.aln` +
+  [`adsp_native_core_leaf_s.aln`](../ext/audio_rt/native/adsp_native_core_leaf_s.aln))**:
   single-word atomic `B | C | GAP` gate guaranteeing zero slab access after close-and-wait, single-producer
   pause/resume handshake, cache-line-padded SPSC audio FIFOs, and dual-slot lock-free hot-swap rack (`C11` &
-  `C++17`). On POSIX/mobile targets, embedders link `adsp_native_leaf_s.o` and the header the same compile
-  generates for it, as shown above (0 UND, hidden visibility for 0 PLT `JUMP_SLOT` entries in shared
-  plugins); `_WIN32` uses the temporary inline leaf copies in the shim headers unless
-  `ADSP_USE_WIN64_COFF_OBJ` is defined.
+  `C++17`). The core leaves own FIFO occupancy, clock conversion, stats extremes,
+  producer admission, slot reuse, abort, event fanout, the real-time entry state machine, and the
+  smoothstep crossfade blend, each with its original C11 memory order, so C keeps the vtable calls,
+  allocation, OS calls, and the atomics beside them. On POSIX/mobile targets, embedders link
+  `adsp_native_leaf_s.o` and `adsp_native_core_leaf_s.o` with the headers the same compiles generate,
+  as shown above (0 UND, hidden visibility for 0 PLT `JUMP_SLOT` entries in shared plugins), and a
+  ThreadSanitizer build compiles the core module with `--tsan-atomics` instead. `_WIN32` uses the
+  temporary inline leaf copies in the shim headers unless `ADSP_USE_WIN64_COFF_OBJ` is defined. The FIFO
+  sample copies stay in C as ordinary `memcpy`, because a race detector has to see them: the core suite
+  relaxes each half of the `wr_idx` pairing in turn, the producer's release store and the consumer's
+  acquire load in pop, and requires ThreadSanitizer to flag the samples both times. Those negative tests
+  don't cover `rd_idx`, whose reuse direction `duplex_shim_test` exercises instead, running a producer
+  thread against a popping driver under ThreadSanitizer without a planted fault. Interleaved medians
+  of fifteen trials on x86-64 (the container ignored the affinity request,
+  which the benchmark verified from the effective mask, so these aren't pinned timings) put a wrapped
+  512-frame stereo push and pop at parity with the old C under both compilers, 1.01x and 1.00x the old
+  time with GCC `-O2` (69.0 and 59.7 ns against 68.6 and 59.6 ns) and 0.99x and 1.00x with Clang `-O2`
+  (64.9 and 61.3 ns against 65.8 and 61.5 ns), and 2,048-frame copies land the same way. The blend was
+  measured the same way, in fifteen interleaved unpinned rounds per size against the old C loop verbatim,
+  post-fade assembly barrier and all, with channels on a 512-float stride. Weights are computed once in
+  v128 registers for all channels instead of once per frame in scalar C, and the remainder under sixteen
+  frames gets the same treatment, so short callbacks aren't a special slow case. A stereo crossfade takes
+  0.91x, 0.64x, 0.51x, 0.46x and 0.40x of the old GCC time at 15, 31, 63, 64 and 256 frames, and fading
+  15 of 64 frames takes 0.41x; Clang gives 1.04x, 0.75x, 0.60x, 0.55x and 0.48x, with 0.40x for the partial
+  fade. Eight channels run between 0.31x and 0.64x with GCC and 0.34x and 0.97x with Clang over those
+  sizes, and sixteen channels land near 0.04x to 0.12x, where the old frame-outer loop also thrashes the
+  cache on the 2 KiB planar channel stride. A 512-frame crossfade takes 0.39x, 0.34x and 0.05x with GCC
+  at stereo, eight and sixteen channels, and 0.47x, 0.41x and 0.04x with Clang. Only the smallest blocks
+  lose, because the leaf validates its plan and channels where the old inline loop validated nothing:
+  eight stereo frames take 1.09x (GCC) and 1.21x (Clang), and one frame takes about 19 ns against about
+  6 ns, which a fade under four frames keeps as low as it can by skipping the vector constants entirely.
+  Blocks of one to four frames are slower too, and so are short partial fades of three to seven frames
+  inside eight to sixteen. They add 10 to 46 ns, which comes to as much as 5x for one frame across eight
+  channels.
 - **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*.{h,c}`)** provides a HAL / RemoteIO render shim and a
   full-duplex capture and render engine (`adsp_coreaudio_duplex.{h,c}`) that pulls element 1 capture on the
   render clock, checks `mSampleTime` continuity, and drives the capture-validity bus into `W9`.
@@ -413,7 +446,7 @@ per outside-callback `malloc`/`free` pair with the new linked dispatch leaves ve
 - **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_mods/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_legacy_mods/web_audio_dsp.aln`](../lib/browser/web_legacy_mods/web_audio_dsp.aln))**:
   - Direct zero-clang Win64 ABI & COFF `.obj` emitter with `.pdata`/`.xdata` unwind generation, independent COFF decoder, software unwind walker, and fail-closed auditor (`audit-x64-coff`, CLI `--target coff`).
   - Real-time plugin and Windows shims: CLAP v1.2 adapter (`ext/audio_rt/clap/adsp_clap_adapter.{h,c}`,
-    linked with `adsp_native_leaf_s.o`, the hidden Typed Alien-S
+    linked with `adsp_native_leaf_s.o` and `adsp_native_core_leaf_s.o`, the hidden Typed Alien-S
     [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln) event-decode and unboxed `f64`
     clamp/MIDI-pitch/sample-rate leaves (compiled with `--allow-fp-simd`), and its own
     [`adsp_clap_leaf_s.aln`](../ext/audio_rt/clap/adsp_clap_leaf_s.aln) bounds, note-off drain, batch
@@ -478,7 +511,7 @@ Apple arm64 is the deployment target and was not timed.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (86 suites: 39 pure and 47 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (87 suites: 39 pure and 48 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Run the AAudio duplex leaf differential suite by itself

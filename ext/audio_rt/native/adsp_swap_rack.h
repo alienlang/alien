@@ -269,6 +269,76 @@ static inline int64_t adsp_s_swap_telemetry_inc(uint8_t *r, int64_t rl, int64_t 
   if (rl < 496 || off < 456 || off > 488 || (off & 7) != 0) return -1;
   adsp_s_w32_xadd(r, (size_t)off, 1); return 0;
 }
+/* The words are really floats, so they move as bytes, since a uint32_t write breaks strict
+ * aliasing and lets the optimizer drop a zeroing that no float read can see. */
+static inline int64_t adsp_s_core_swap_u32_move(uint32_t *d, int64_t doff, const uint32_t *s, int64_t soff, int64_t n) {
+  if (!d || doff < 0 || soff < 0 || n <= 0) return 0;
+  if (s) memcpy((uint8_t *)d + doff * 4, (const uint8_t *)s + soff * 4, (size_t)n * 4u);
+  else memset((uint8_t *)d + doff * 4, 0, (size_t)n * 4u);
+  return n;
+}
+static inline uint64_t adsp_s_chan64(const uint64_t *p, int64_t c) { return adsp_s_w32_ru64((const uint8_t *)p, (size_t)c * 8u); }
+static inline int64_t adsp_s_core_swap_slot_begin(uint8_t *s, int64_t sl, int64_t nb, int64_t na) {
+  if (!s || sl < 192) return 0;
+  adsp_s_w32_wu32(s, 184, 0u); uint64_t slab = adsp_s_w32_ru64(s, 144);
+  return (slab && na > 0 && (int64_t)adsp_s_w32_ru32(s, 156) >= nb && (int64_t)adsp_s_w32_ru32(s, 160) >= na && !(slab & (uint64_t)(na - 1))) ? 1 : 0;
+}
+static inline int64_t adsp_s_core_swap_abort(uint8_t *r, int64_t rl) {
+  if (!r || rl < 496 || adsp_s_w32_ru32(r, 384) == 0u) return -2;
+  if (adsp_s_w32_ru32(r, 440) != 0u) return -7;
+  uint32_t exp = 1u, sb = 1u - (adsp_s_w32_ru32(r, 432) & 1u);
+  if (!__atomic_compare_exchange_n((uint32_t *)(r + 420), &exp, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return -3;
+  adsp_s_w32_wu32(r, 436, adsp_s_w32_ru32(r, sb * 192u + 184u) ? 1u : 0u); return 0;
+}
+static inline int64_t adsp_s_core_swap_push_fanout(const uint8_t *r, int64_t rl, int64_t st, int64_t act) {
+  if (!r || rl < 496 || (st != 1 && st != 2)) return -1;
+  uint32_t sb = 1u - (uint32_t)(act & 1); return adsp_s_w32_ru32(r, sb * 192u + 184u) ? (int64_t)sb : -1;
+}
+/* Leaves round each operation once, so this copy mustn't contract an FMA. Clang honors the STDC
+ * pragma in C and C++ alike; inside the body it ends with the block, so an includer's setting
+ * survives. GCC ignores it and takes its own options pragma, while MSVC's precise model doesn't
+ * fuse. Channel entries are float pointers, hence the memcpy read. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
+static inline int64_t adsp_s_core_swap_blend(const uint64_t *outs, const uint64_t *xfs, int64_t step, int64_t total, int64_t frames, int64_t chans) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+  if (!outs || !xfs || frames < 0 || total < 0 || total > 16777216 || chans <= 0 || chans > 256) return -1;
+  int64_t fade = (int64_t)((uint64_t)step >> 32), f = 0; uint32_t old_pos = (uint32_t)step - 16u;
+  if (fade > frames || (int64_t)old_pos > total || fade > total - (int64_t)old_pos) return -1;
+  for (int64_t c = 0; c < chans; c++) if (!adsp_s_chan64(outs, c) || !adsp_s_chan64(xfs, c)) return -1;
+  float inv = 1.0f / (float)(total + 1);
+  for (; f < fade; f++) {
+    float t = (float)((uint64_t)old_pos + (uint64_t)f + 1ull) * inv, wn = t * t * (3.0f - 2.0f * t), wo = 1.0f - wn;
+    for (int64_t c = 0; c < chans; c++) {
+      float *o = (float *)(uintptr_t)adsp_s_chan64(outs, c);
+      o[f] = wo * o[f] + wn * ((const float *)(uintptr_t)adsp_s_chan64(xfs, c))[f];
+    }
+  }
+  for (int64_t c = 0; c < chans; c++)
+    memcpy((float *)(uintptr_t)adsp_s_chan64(outs, c) + fade, (const float *)(uintptr_t)adsp_s_chan64(xfs, c) + fade, (size_t)(frames - fade) * 4u);
+  return fade;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+static inline int64_t adsp_s_core_swap_proc_begin(uint8_t *r, int64_t rl) {
+  if (!r || rl < 496) return 0;
+  uint32_t st = __atomic_load_n((uint32_t *)(r + 420), __ATOMIC_ACQUIRE), act = __atomic_load_n((uint32_t *)(r + 416), __ATOMIC_RELAXED);
+  if (st == 1u) {
+    uint32_t exp = 1u;
+    if (__atomic_compare_exchange_n((uint32_t *)(r + 420), &exp, 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      if (adsp_s_w32_ru32(r, 428) == 0u) {
+        act = 1u - act; __atomic_store_n((uint32_t *)(r + 416), act, __ATOMIC_RELEASE);
+        __atomic_store_n((uint32_t *)(r + 420), 3u, __ATOMIC_RELEASE); adsp_s_w32_xadd(r, 456, 1); st = 3u;
+      } else { adsp_s_w32_wu32(r, 444, adsp_s_w32_ru32(r, 428)); adsp_s_w32_wu32(r, 448, 0u); st = 2u; }
+    } else st = exp;
+  }
+  return (int64_t)((uint64_t)st | ((uint64_t)act << 32));
+}
 #endif /* _WIN32 && ADSP_WIN32_INLINE_LEAVES */
 
 #ifdef __cplusplus
