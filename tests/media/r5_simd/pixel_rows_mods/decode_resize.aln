@@ -1,0 +1,179 @@
+;;; VP8L pixel-stream guards, VP8 predictor parity, and M4B resize rows for the R5 SIMD suite.
+
+(module r5_simd.pixel_rows_mods.decode_resize
+  (export test-flt17-port test-flt17-m0-guards test-m2d-vp8-pred-yuv-parity test-m4b-resize-simd)
+  (import media_simd_helpers :as simd)
+  (import r5_simd.common :only (dup-u8 chk chk-err chk-canary))
+
+  ;; Counts pixels of the decoded 1-bit-per-pixel G-only image that differ from const 0xFF0000AA | (green << 8).
+  (def- flt17-bad-px ((out u8-vec) (raw str) (i i64) (n i64) (bad i64)) -> i64
+    (if (fx>= i n)
+      bad
+      (let* ((bit (fxand (fxshr (byte raw (fxshr i 3)) (fxand i 7)) 1))
+             (want (fxor 4278190250 (fxshl (if (fx= bit 0) 10 200) 8))))
+        (flt17-bad-px out raw (fx+ i 1) n (if (fx= (u8-vec-u32-at out (fxshl i 2)) want) bad (fx+ bad 1))))))
+
+  ;; Drives the flt=17 VP8L pixel-stream builtin directly on a hand-built 128x128 mode-1 (G-only + const) stream:
+  ;; a hardware leaf (x86-64 asm or the AArch64 port) must finish with status 1, i = p = n and every pixel exact;
+  ;; status 0 (portable fallback, ALIEN_NO_HW_MEDIA=1 or no leaf) leaves the work to the library. Errors on mismatch.
+  (def test-flt17-port () -> i64 (!io !try)
+    (let* ((probe (simd/vp8l-row-probe))
+           (out (at probe 0)) (raw (at probe 1)) (n (at probe 2)) (st-off (at probe 3))
+           (st (u8-vec-u32-at out (fx+ st-off 72)))
+           (i1 (u8-vec-u32-at out (fx+ st-off 8)))
+           (p1 (u8-vec-u32-at out st-off)))
+      (cond
+        ((fx= st 0) (progn (print "R5_FLT17 hw=0 (portable fallback)") 0))
+        ((and (fx= st 1) (fx= i1 n) (fx= p1 n) (fx= (flt17-bad-px out raw 0 n 0) 0))
+         (progn (print "R5_FLT17 hw=1 status=1 exact") 1))
+        (t (error (cat "flt17 port mismatch: status=" (str st) " i=" (str i1) " p=" (str p1)))))))
+
+  ;; Fills 1024 u32 entries at off in affine v with constant val.
+  (def- flt17-fill-tab ((v !u8-vec) (off i64) (val i64) (k i64)) -> !u8-vec
+    (if (fx>= k 1024) v (flt17-fill-tab (u8-vec-set-u32 v (fx+ off (fxshl k 2)) val) off val (fx+ k 1))))
+
+  ;; Regression for crafted Mode-0 entries: bit31+sym<256 (0x80000FF0) must return st=2 immediately (zero hang!),
+  ;; and secondary-pool bit24 (0x01000000) must not fuse R (matches x86-64 primary-only R fusion).
+  (def test-flt17-m0-guards () -> i64 (!io)
+    (let* ((st-off 64) (raw (bytes-from-tvec (u8-vec-make 32 0) 0 32))
+           ((v0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make (fx+ 136 20480) 0) 120 1) 124 136))
+           ((v1 !u8-vec) (u8-vec-set v0 0 7))
+           ((v2 !u8-vec) (flt17-fill-tab (flt17-fill-tab v1 136 2147487728 0) (fx+ 136 16384) 65536 0))
+           ((d0 !u8-vec) (u8-vec-make (fx+ st-off 80) 0))
+           ((d1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 d0 (fx+ st-off 8) 1) (fx+ st-off 16) 1))
+           ((d2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 d1 (fx+ st-off 32) 16) (fx+ st-off 48) 16) (fx+ st-off 64) 16))
+           (out (u8-vec-png-unfilter-row 17 0 d2 st-off raw 32 v2 136 0))
+           (st (u8-vec-u32-at out (fx+ st-off 72))) (i1 (u8-vec-u32-at out (fx+ st-off 8))) (p1 (u8-vec-u32-at out st-off)))
+      (chk (or (fx= st 0) (and (fx= st 2) (fx= i1 1) (fx= p1 0))) "flt17 mode0 crafted bit31+sym<256 returns st=2")
+      0))
+
+  ;; Runs flt=20 mode=0 (fused row recon, mb_w=2) with skip=1, is_i4, mode m, and has_top ht on high-contrast borders.
+  (def- run-m2d-pred-row ((is-i4 i64) (m i64) (ht i64)) -> u8-vec
+    (let* (((d0 !u8-vec) (simd/make-rand-u8-loop 0 2304 (fx+ 2400 (fx+ (fxshl is-i4 5) (fx+ (fxshl m 2) ht))) (u8-vec-make 2560 0)))
+           ;; Inject extreme 0/255 pixels in slot-1 bottom rows (Y row 31, U row 13, V row 16) to force TM_PRED <0 and >255 clamps!
+           ((d1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set d0 992 0) 993 255) 1007 255) 1008 0))
+           ((d2 !u8-vec) (simd/put-i64-le! (simd/put-i64-le! (simd/put-i64-le! d1 2304 0) 2320 255) 2328 0))
+           ((t0 !u8-vec) (u8-vec-make 1500 0))
+           ((t1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set t0 1457 1) 1458 is-i4) 1459 m) 1460 m))
+           ((t2 !u8-vec) (if (fx= is-i4 1) (u8-vec-fill t1 1460 16 m) t1))
+           ((t3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set t2 1477 1) 1478 is-i4) 1479 m) 1480 m))
+           ((t4 !u8-vec) (if (fx= is-i4 1) (u8-vec-fill t3 1480 16 m) t3)))
+      (u8-vec-png-unfilter-row 20 0 d2 ht "0123456789abcdef" 16 t4 0 2)))
+
+  ;; Verifies M2D NEON VP8 intra predictors (16x16/8x8 DC/TM/V/H + 4x4 B_DC/B_TM border & interior) and 16-bit sqdmulh VP8 fancy YUV8.
+  (def test-m2d-vp8-pred-yuv-parity () -> str (!io)
+    (let* ((r0 (run-m2d-pred-row 0 0 0))
+           (st (u8-vec-u32-at r0 2360))
+           (_st (chk (not (fx= st 2)) "m2d vp8 pred hw dispatch failed (st=2)"))
+           (hw-on (fx= st 1))
+           (p-i16 (cat (simd/u8->str r0) (cat (simd/u8->str (run-m2d-pred-row 0 0 1))
+                   (cat (simd/u8->str (run-m2d-pred-row 0 1 0)) (cat (simd/u8->str (run-m2d-pred-row 0 1 1))
+                   (cat (simd/u8->str (run-m2d-pred-row 0 2 0)) (cat (simd/u8->str (run-m2d-pred-row 0 2 1))
+                   (cat (simd/u8->str (run-m2d-pred-row 0 3 0)) (simd/u8->str (run-m2d-pred-row 0 3 1))))))))))
+           (p-i4 (cat (simd/u8->str (run-m2d-pred-row 1 0 0)) (cat (simd/u8->str (run-m2d-pred-row 1 0 1))
+                  (cat (simd/u8->str (run-m2d-pred-row 1 1 0)) (simd/u8->str (run-m2d-pred-row 1 1 1))))))
+           (pdig (sha256 (cat p-i16 p-i4)))
+           ;; VP8 fancy YUV420->RGBA32 (flt=10 bpp=15, fancy + nearest) on extreme (Y,U,V) corners (0/255 saturation in R/G/B!).
+           (w 36) (cw 18) (yst 36)
+           ((yp0 !u8-vec) (simd/make-rand-u8-loop 0 (fx* 16 yst) 2501 (u8-vec-make (fx* 16 yst) 0)))
+           ((yp1 !u8-vec) (u8-vec-fill (u8-vec-fill (u8-vec-fill yp0 0 (fx* 4 yst) 255) (fx* 4 yst) (fx* 4 yst) 0)
+                                       (fx* 8 yst) (fx* 4 yst) 255))
+           ((uv0 !u8-vec) (simd/make-rand-u8-loop 0 (fx* 20 cw) 2502 (u8-vec-make (fx* 20 cw) 0)))
+           ;; Set U rows (0..3) and V rows (10..13) to extreme 0 and 255 to exercise B sqadd saturation & R order!
+           ((uv1 !u8-vec) (u8-vec-fill (u8-vec-fill uv0 0 (fx* 4 cw) 255) (fx* 10 cw) (fx* 4 cw) 255))
+           ((uv2 !u8-vec) (u8-vec-fill (u8-vec-fill uv1 (fx* 4 cw) (fx* 2 cw) 0) (fx* 14 cw) (fx* 2 cw) 0))
+           (rv (fxor 0 (fxor (fxshl 16 8) (fxor 65536 (fxor 131072 (fxshl yst 24))))))
+           (rvn (fxor rv 262144))
+           (f1 (u8-vec-png-unfilter-row 10 15 (u8-vec-make (fx+ 128 (fx* 16 (fxshl w 2))) 165) 64 yp1 rv uv2 cw w))
+           (f3 (u8-vec-png-unfilter-row 10 15 (u8-vec-make (fx+ 128 (fx* 16 (fxshl w 2))) 165) 64 yp1 rvn uv2 cw w)))
+      (chk-canary f1 0 64 165 "m2d vp8f head")
+      (chk-canary f1 (fx+ 64 (fx* 16 (fxshl w 2))) (u8-vec-len f1) 165 "m2d vp8f tail")
+      (chk-canary f3 0 64 165 "m2d vp8n head")
+      (chk-canary f3 (fx+ 64 (fx* 16 (fxshl w 2))) (u8-vec-len f3) 165 "m2d vp8n tail")
+      (if hw-on
+        (let ((phex (simd/to-hex-loop pdig 0 (len pdig) (strbuf-new 64))))
+          (chk (equal phex "3202ee0a852dd89beca4405ff39fceef5b0362ca283c7fda82120fd5fa5ef840")
+               (cat "m2d vp8 pred golden mismatch: " phex))
+          (print (cat "R5_M2D_VP8_PRED hw=1 " phex)))
+        (print "R5_M2D_VP8_PRED hw=0 (portable fallback)"))
+      (sha256 (cat (simd/u8->str f1) (simd/u8->str f3)))))
+
+  ;; Exact scalar reference for flt=12 bpp=5 (4x4 RGBA box downscale) across output pixels [x, w).
+  (def- ref-m4b-box ((src u8-vec) (roff i64) (ss i64) (dst !u8-vec) (doff i64) (x i64) (w i64)) -> !u8-vec
+    (if (fx>= x w) dst
+      (let* ((rc (lambda ((c i64))
+                   (let ((sum (lambda ((r i64))
+                                (let ((p (fx+ roff (fx+ (fx* r ss) (fx+ (fxshl x 4) c)))))
+                                  (fx+ (fx+ (u8-vec-ref src p) (u8-vec-ref src (fx+ p 4)))
+                                       (fx+ (u8-vec-ref src (fx+ p 8)) (u8-vec-ref src (fx+ p 12))))))))
+                     (fxshr (fx+ (fx+ (fx+ (funcall sum 0) (funcall sum 1)) (fx+ (funcall sum 2) (funcall sum 3))) 8) 4))))
+             (px (fxor (funcall rc 0) (fxor (fxshl (funcall rc 1) 8) (fxor (fxshl (funcall rc 2) 16) (fxshl (funcall rc 3) 24))))))
+        (ref-m4b-box src roff ss (u8-vec-set-u32 dst (fx+ doff (fxshl x 2)) px) doff (fx+ x 1) w))))
+
+  ;; Exact scalar reference for flt=12 bpp=6 (3:2 RGBA bilinear) across pairs [j, pairs) and channels [c, 4).
+  (def- ref-m4b-bil ((src u8-vec) (roff i64) (ss i64) (dst !u8-vec) (d0 i64) (ds i64) (j i64) (c i64) (pairs i64)) -> !u8-vec
+    (cond
+      ((fx>= j pairs) dst)
+      ((fx>= c 4) (ref-m4b-bil src roff ss dst d0 ds (fx+ j 1) 0 pairs))
+      (t (let* ((o0 (fx+ roff (fx+ (fx* j 12) c))) (o1 (fx+ o0 ss)) (o2 (fx+ o1 ss))
+                (h0a (fx+ (fx* 3 (u8-vec-ref src o0)) (u8-vec-ref src (fx+ o0 4))))
+                (h0b (fx+ (u8-vec-ref src (fx+ o0 4)) (fx* 3 (u8-vec-ref src (fx+ o0 8)))))
+                (h1a (fx+ (fx* 3 (u8-vec-ref src o1)) (u8-vec-ref src (fx+ o1 4))))
+                (h1b (fx+ (u8-vec-ref src (fx+ o1 4)) (fx* 3 (u8-vec-ref src (fx+ o1 8)))))
+                (h2a (fx+ (fx* 3 (u8-vec-ref src o2)) (u8-vec-ref src (fx+ o2 4))))
+                (h2b (fx+ (u8-vec-ref src (fx+ o2 4)) (fx* 3 (u8-vec-ref src (fx+ o2 8)))))
+                (dx (fxshl j 3)) (d1 (fx+ d0 ds))
+                ((b0 !u8-vec) (u8-vec-set dst (fx+ d0 (fx+ dx c)) (fxshr (fx+ (fx+ (fx* 3 h0a) h1a) 8) 4)))
+                ((b1 !u8-vec) (u8-vec-set b0 (fx+ d0 (fx+ dx (fx+ 4 c))) (fxshr (fx+ (fx+ (fx* 3 h0b) h1b) 8) 4)))
+                ((b2 !u8-vec) (u8-vec-set b1 (fx+ d1 (fx+ dx c)) (fxshr (fx+ (fx+ h1a (fx* 3 h2a)) 8) 4)))
+                ((b3 !u8-vec) (u8-vec-set b2 (fx+ d1 (fx+ dx (fx+ 4 c))) (fxshr (fx+ (fx+ h1b (fx* 3 h2b)) 8) 4))))
+           (ref-m4b-bil src roff ss b3 d0 ds j (fx+ c 1) pairs)))))
+
+  ;; Checks exact parity for flt=12 bpp=5/6 across widths/pair counts (tight & padded strides) and folds SHA-256.
+  (def- chk-m4b-widths ((ws (list i64)) (k i64) (acc str)) -> str
+    (if (null ws) acc
+      (let* ((w (car ws)) (odd (fx= (fxand k 1) 1))
+             (ss5 (fx+ (fxshl w 4) (if odd 19 0))) (ro5 (if odd 7 0)) (do5 (if odd 5 0))
+             (s5 (simd/make-rand-u8 (fx+ ro5 (fx+ (fx* 3 ss5) (fxshl w 4))) (fx+ 600 k)))
+             (d5 (simd/make-rand-u8 (fx+ do5 (fxshl w 2)) (fx+ 700 k)))
+             (g5 (u8-vec-png-unfilter-row 12 5 (dup-u8 d5) do5 s5 ro5 s5 ss5 w))
+             (e5 (ref-m4b-box s5 ro5 ss5 (dup-u8 d5) do5 0 w))
+             (ss6 (fx+ (fx* w 12) (if odd 17 0))) (ds6 (fx+ (fxshl w 3) (if odd 13 0)))
+             (ro6 (if odd 11 0)) (do6 (if odd 9 0))
+             (s6 (simd/make-rand-u8 (fx+ ro6 (fx+ (fxshl ss6 1) (fx* w 12))) (fx+ 800 k)))
+             (d6 (simd/make-rand-u8 (fx+ do6 (fx+ ds6 (fxshl w 3))) (fx+ 900 k)))
+             (g6 (u8-vec-png-unfilter-row 12 6 (dup-u8 d6) do6 s6 ro6 s6 (fxor ss6 (fxshl ds6 24)) w))
+             (e6 (ref-m4b-bil s6 ro6 ss6 (dup-u8 d6) do6 ds6 0 0 w)))
+        (chk (and (equal (simd/u8->str g5) (simd/u8->str e5)) (equal (simd/u8->str g6) (simd/u8->str e6))) (cat "m4b w=" (str w)))
+        (chk-m4b-widths (cdr ws) (fx+ k 1) (sha256 (cat acc (simd/u8->str g5) (simd/u8->str g6)))))))
+
+  ;; Verifies Wave M4B flt=12 bpp=5 (box4x4) and bpp=6 (bilin32) bit-exactness, overlap safety, and bounds traps.
+  (def test-m4b-resize-simd () -> str !try
+    (let* ((d0 (chk-m4b-widths '(1 2 3 4 5 7 8 9 15 16 17 480) 0 ""))
+           (ov (simd/make-rand-u8 512 977))
+           (e5 (ref-m4b-box ov 0 112 (dup-u8 ov) 16 0 7)) ((s5 !u8-vec) (dup-u8 ov))
+           (g5 (u8-vec-png-unfilter-row 12 5 s5 16 s5 0 s5 112 7))
+           (e6 (ref-m4b-bil ov 0 84 (dup-u8 ov) 12 60 0 0 7)) ((s6 !u8-vec) (dup-u8 ov))
+           (g6 (u8-vec-png-unfilter-row 12 6 s6 12 s6 0 s6 (fxor 84 (fxshl 60 24)) 7))
+           (z5 (u8-vec-png-unfilter-row 12 5 ov 0 ov 0 ov 16 0))
+           (z6 (u8-vec-png-unfilter-row 12 6 ov 0 ov 0 ov (fxor 16 (fxshl 8 24)) 0))
+           (d64 (u8-vec-make 64 0)) (s256 (u8-vec-make 256 0)) (iv (i32-vec-make 64 0))
+           (p6 (fxor 48 (fxshl 32 24))))
+      (chk (and (equal (simd/u8->str g5) (simd/u8->str e5)) (equal (simd/u8->str g6) (simd/u8->str e6))
+                (equal (simd/u8->str z5) (simd/u8->str ov)) (equal (simd/u8->str z6) (simd/u8->str ov))) "m4b overlap/rb=0")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 (u8-vec-make 15 0) 0 s256 0 s256 64 4)) "m4b bpp5 dst OOB")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 (u8-vec-make 255 0) 0 s256 64 4)) "m4b bpp5 src OOB")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 -1 4)) "m4b bpp5 neg stride")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 16777216 0)) "m4b bpp5 huge stride")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 (fxshl 1 59) 0)) "m4b bpp5 ovf stride")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 64 288230376151711744)) "m4b bpp5 huge rb")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 iv 0 s256 64 4)) "m4b bpp5 i32-vec")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 (u8-vec-make 63 0) 0 s256 0 s256 p6 4)) "m4b bpp6 dst OOB")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 (u8-vec-make 143 0) 0 s256 p6 4)) "m4b bpp6 src OOB")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 s256 0 s256 (fxor 48 (fxshl 31 24)) 4)) "m4b bpp6 ds<8*rb")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 s256 0 s256 -1 4)) "m4b bpp6 neg poff")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 s256 0 s256 (fxshl 1 48) 0)) "m4b bpp6 huge ds")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 iv 0 s256 p6 4)) "m4b bpp6 i32-vec")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 7 d64 0 s256 0 s256 64 4)) "m4b bpp7 bad")
+      (sha256 (cat d0 (simd/u8->str g5) (simd/u8->str g6)))))
+)

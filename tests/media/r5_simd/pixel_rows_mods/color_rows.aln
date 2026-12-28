@@ -1,0 +1,151 @@
+;;; Palette lookup tables, i32-to-u8 rows, and scalar-verified color conversion rows for the R5 SIMD suite.
+
+(module r5_simd.pixel_rows_mods.color_rows
+  (export mk-pal8-lut chk-i32u8-n chk-color-w)
+  (import media_simd_helpers :as simd)
+  (import r5_simd.common :only (make-rand-i32 chk clamp255))
+
+  ;; Builds a 1024-byte pal8 LUT with valid entries [0..pn) and 0xFFFFFFFF sentinels for [pn..256).
+  ;; For has-a=t, mixes both low alpha (<128) and high alpha (>=128) across entries.
+  (def mk-pal8-lut ((pn i64) (has-a bool) (i i64) (tab !u8-vec)) -> u8-vec
+    (if (fx>= i pn) tab
+      (let* ((r (fxand (fx* i 37) 255)) (g (fxand (fx* i 73) 255)) (b (fxand (fx* i 113) 255))
+             (a (if has-a (fxand (fx* i 17) 255) 0))
+             (v (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))))
+        (mk-pal8-lut pn has-a (fx+ i 1) (u8-vec-set-u32 tab (fxshl i 2) v)))))
+
+  ;; Verifies flt=12 (i32-vec -> u8-vec copy / BGRA->RGBA / SubtractGreen+BGRA->RGBA) for width n.
+  (def chk-i32u8-n ((n i64) (seed i64)) -> i64
+    (let* ((src (make-rand-i32 (fx+ n 4) seed))
+           (emp (u8-vec-make 0 0))
+           (c0 (u8-vec-png-unfilter-row 12 0 (u8-vec-make (fxshl n 2) 0) 0 src 2 emp 0 n))
+           (c1 (u8-vec-png-unfilter-row 12 1 (u8-vec-make (fxshl n 2) 0) 0 src 2 emp 0 n))
+           (c2 (u8-vec-png-unfilter-row 12 2 (u8-vec-make (fxshl n 2) 0) 0 src 2 emp 0 n)))
+      (chk-i32u8-loop src 2 c0 c1 c2 0 n 0)))
+
+  ;; Element-by-element verifier for flt=12 bpp=0/1/2 against scalar bit math.
+  (def- chk-i32u8-loop ((src i32-vec) (so i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((w (i32-vec-ref src (fx+ so i)))
+             (b0 (fxand w 255)) (g0 (fxand (fxshr w 8) 255))
+             (r0 (fxand (fxshr w 16) 255)) (a0 (fxand (fxshr w 24) 255))
+             (o (fxshl i 2))
+             (r2 (fxand (fx+ r0 g0) 255)) (b2 (fxand (fx+ b0 g0) 255)))
+        (chk (and (fx= (u8-vec-ref c0 o) b0) (fx= (u8-vec-ref c0 (fx+ o 1)) g0)
+                  (fx= (u8-vec-ref c0 (fx+ o 2)) r0) (fx= (u8-vec-ref c0 (fx+ o 3)) a0)) "flt12 bpp0 mismatch")
+        (chk (and (fx= (u8-vec-ref c1 o) r0) (fx= (u8-vec-ref c1 (fx+ o 1)) g0)
+                  (fx= (u8-vec-ref c1 (fx+ o 2)) b0) (fx= (u8-vec-ref c1 (fx+ o 3)) a0)) "flt12 bpp1 mismatch")
+        (chk (and (fx= (u8-vec-ref c2 o) r2) (fx= (u8-vec-ref c2 (fx+ o 1)) g0)
+                  (fx= (u8-vec-ref c2 (fx+ o 2)) b2) (fx= (u8-vec-ref c2 (fx+ o 3)) a0)) "flt12 bpp2 mismatch")
+        (chk-i32u8-loop src so c0 c1 c2 (fx+ i 1) n (fx+ acc (fx+ r2 b2))))))
+
+  ;; Independent scalar verifier for flt=9 (IJG 4:4:4 RGB/RGBA + VP8 BT.601 RGBA) across [0..w).
+  (def- chk-flt9-ref ((yp u8-vec) (uv u8-vec) (o9r u8-vec) (o9a u8-vec) (o9v u8-vec) (x i64) (w i64)) -> i64
+    (if (fx>= x w) 0
+      (let* ((y (u8-vec-ref yp x)) (u (u8-vec-ref uv x)) (v (u8-vec-ref uv (fx+ w x)))
+             (du (fx- u 128)) (dv (fx- v 128))
+             (r (clamp255 (fx+ y (fxshr (fx+ (fx* 91881 dv) 32768) 16))))
+             (g (clamp255 (fx+ y (fxshr (fx+ (fx+ (fx* -22554 du) (fx* -46802 dv)) 32768) 16))))
+             (b (clamp255 (fx+ y (fxshr (fx+ (fx* 116130 du) 32768) 16))))
+             (ym (fxshr (fx* 19077 y) 8))
+             (rv (clamp255 (fxshr (fx- (fx+ ym (fxshr (fx* 26149 v) 8)) 14234) 6)))
+             (gv (clamp255 (fxshr (fx+ (fx- (fx- ym (fxshr (fx* 6419 u) 8)) (fxshr (fx* 13320 v) 8)) 8708) 6)))
+             (bv (clamp255 (fxshr (fx- (fx+ ym (fxshr (fx* 33050 u) 8)) 17685) 6)))
+             (o3 (fx* x 3)) (o4 (fxshl x 2)))
+        (chk (and (fx= (u8-vec-ref o9r o3) r) (fx= (u8-vec-ref o9r (fx+ o3 1)) g)
+                  (fx= (u8-vec-ref o9r (fx+ o3 2)) b)) "flt9 RGB mismatch")
+        (chk (and (fx= (u8-vec-ref o9a o4) r) (fx= (u8-vec-ref o9a (fx+ o4 1)) g)
+                  (fx= (u8-vec-ref o9a (fx+ o4 2)) b) (fx= (u8-vec-ref o9a (fx+ o4 3)) 255)) "flt9 RGBA mismatch")
+        (chk (and (fx= (u8-vec-ref o9v o4) rv) (fx= (u8-vec-ref o9v (fx+ o4 1)) gv)
+                  (fx= (u8-vec-ref o9v (fx+ o4 2)) bv) (fx= (u8-vec-ref o9v (fx+ o4 3)) 255)) "flt9 VP8 mismatch")
+        (chk-flt9-ref yp uv o9r o9a o9v (fx+ x 1) w))))
+
+  ;; Independent scalar verifier for flt=10 (IJG 4:2:0 fancy h2v2) across [0..w).
+  (def- chk-flt10-ref ((yp u8-vec) (uv u8-vec) (o10r u8-vec) (o10a u8-vec) (x i64) (w i64) (cw i64)) -> i64
+    (if (fx>= x w)
+      0
+      (let* ((y (u8-vec-ref yp x))
+             (cx (fxshr x 1))
+             (odd (fxand x 1))
+             (nx
+               (cond
+                 ((fx= odd 0) (if (fx> cx 0) (fx- cx 1) 0))
+                 ((fx< (fx+ cx 1) cw) (fx+ cx 1))
+                 (t cx)))
+             (u (fxshr (fx+ (fx+ (fx* 3 (fx+ (fx* 3 (u8-vec-ref uv cx)) (u8-vec-ref uv (fx+ cw cx))))
+                                 (fx+ (fx* 3 (u8-vec-ref uv nx)) (u8-vec-ref uv (fx+ cw nx))))
+                            (if (fx= odd 0) 8 7)) 4))
+             (v (fxshr (fx+ (fx+ (fx* 3 (fx+ (fx* 3 (u8-vec-ref uv (fx+ (fxshl cw 1) cx))) (u8-vec-ref uv (fx+ (fx* 3 cw) cx))))
+                                 (fx+ (fx* 3 (u8-vec-ref uv (fx+ (fxshl cw 1) nx))) (u8-vec-ref uv (fx+ (fx* 3 cw) nx))))
+                            (if (fx= odd 0) 8 7)) 4))
+             (du (fx- u 128))
+             (dv (fx- v 128))
+             (r (clamp255 (fx+ y (fxshr (fx+ (fx* 91881 dv) 32768) 16))))
+             (g (clamp255 (fx+ y (fxshr (fx+ (fx+ (fx* -22554 du) (fx* -46802 dv)) 32768) 16))))
+             (b (clamp255 (fx+ y (fxshr (fx+ (fx* 116130 du) 32768) 16))))
+             (o3 (fx* x 3))
+             (o4 (fxshl x 2)))
+        (chk (and (fx= (u8-vec-ref o10r o3) r) (fx= (u8-vec-ref o10r (fx+ o3 1)) g)
+                  (fx= (u8-vec-ref o10r (fx+ o3 2)) b)) "flt10 RGB mismatch")
+        (chk (and (fx= (u8-vec-ref o10a o4) r) (fx= (u8-vec-ref o10a (fx+ o4 1)) g)
+                  (fx= (u8-vec-ref o10a (fx+ o4 2)) b) (fx= (u8-vec-ref o10a (fx+ o4 3)) 255)) "flt10 RGBA mismatch")
+        (chk-flt10-ref yp uv o10r o10a (fx+ x 1) w cw))))
+
+  ;; Independent scalar verifier for flt=11 (RGB24 pair -> Y0, Y1, h2v2 Cb, h2v2 Cr with IJG +1/+2 bias).
+  (def- chk-flt11-ref ((r0 u8-vec) (r1 u8-vec) (o11 u8-vec) (w i64) (cx i64)) -> i64
+    (let ((w2 (fxshr w 1)))
+      (if (fx>= cx w2)
+        (if (fx= (fxand w 1) 1)
+          (let* ((lx (fx- w 1)) (p0 (fx* lx 3))
+                 (y0 (fxshr (fx+ (fx+ (fx+ (fx* 19595 (u8-vec-ref r0 p0)) (fx* 38470 (u8-vec-ref r0 (fx+ p0 1))))
+                                      (fx* 7471 (u8-vec-ref r0 (fx+ p0 2)))) 32768) 16))
+                 (y1 (fxshr (fx+ (fx+ (fx+ (fx* 19595 (u8-vec-ref r1 p0)) (fx* 38470 (u8-vec-ref r1 (fx+ p0 1))))
+                                      (fx* 7471 (u8-vec-ref r1 (fx+ p0 2)))) 32768) 16)))
+            (chk (and (fx= (u8-vec-ref o11 lx) y0) (fx= (u8-vec-ref o11 (fx+ w lx)) y1)) "flt11 odd tail mismatch"))
+          0)
+        (let* ((px (fxshl cx 1)) (p0 (fx* px 3))
+               (r00 (u8-vec-ref r0 p0)) (g00 (u8-vec-ref r0 (fx+ p0 1))) (b00 (u8-vec-ref r0 (fx+ p0 2)))
+               (r01 (u8-vec-ref r0 (fx+ p0 3))) (g01 (u8-vec-ref r0 (fx+ p0 4))) (b01 (u8-vec-ref r0 (fx+ p0 5)))
+               (r10 (u8-vec-ref r1 p0)) (g10 (u8-vec-ref r1 (fx+ p0 1))) (b10 (u8-vec-ref r1 (fx+ p0 2)))
+               (r11 (u8-vec-ref r1 (fx+ p0 3))) (g11 (u8-vec-ref r1 (fx+ p0 4))) (b11 (u8-vec-ref r1 (fx+ p0 5)))
+               (y00 (fxshr (fx+ (fx+ (fx+ (fx* 19595 r00) (fx* 38470 g00)) (fx* 7471 b00)) 32768) 16))
+               (y01 (fxshr (fx+ (fx+ (fx+ (fx* 19595 r01) (fx* 38470 g01)) (fx* 7471 b01)) 32768) 16))
+               (y10 (fxshr (fx+ (fx+ (fx+ (fx* 19595 r10) (fx* 38470 g10)) (fx* 7471 b10)) 32768) 16))
+               (y11 (fxshr (fx+ (fx+ (fx+ (fx* 19595 r11) (fx* 38470 g11)) (fx* 7471 b11)) 32768) 16))
+               (cb00 (fxshr (fx+ (fx+ (fx+ (fx* -11059 r00) (fx* -21709 g00)) (fxshl b00 15)) 8421375) 16))
+               (cb01 (fxshr (fx+ (fx+ (fx+ (fx* -11059 r01) (fx* -21709 g01)) (fxshl b01 15)) 8421375) 16))
+               (cb10 (fxshr (fx+ (fx+ (fx+ (fx* -11059 r10) (fx* -21709 g10)) (fxshl b10 15)) 8421375) 16))
+               (cb11 (fxshr (fx+ (fx+ (fx+ (fx* -11059 r11) (fx* -21709 g11)) (fxshl b11 15)) 8421375) 16))
+               (cr00 (fxshr (fx+ (fx+ (fx+ (fxshl r00 15) (fx* -27439 g00)) (fx* -5329 b00)) 8421375) 16))
+               (cr01 (fxshr (fx+ (fx+ (fx+ (fxshl r01 15) (fx* -27439 g01)) (fx* -5329 b01)) 8421375) 16))
+               (cr10 (fxshr (fx+ (fx+ (fx+ (fxshl r10 15) (fx* -27439 g10)) (fx* -5329 b10)) 8421375) 16))
+               (cr11 (fxshr (fx+ (fx+ (fx+ (fxshl r11 15) (fx* -27439 g11)) (fx* -5329 b11)) 8421375) 16))
+               (bias (fx+ 1 (fxand cx 1)))
+               (cb (fxshr (fx+ (fx+ (fx+ cb00 cb01) (fx+ cb10 cb11)) bias) 2))
+               (cr (fxshr (fx+ (fx+ (fx+ cr00 cr01) (fx+ cr10 cr11)) bias) 2)))
+          (chk (and (fx= (u8-vec-ref o11 px) y00) (fx= (u8-vec-ref o11 (fx+ px 1)) y01)
+                    (fx= (u8-vec-ref o11 (fx+ w px)) y10) (fx= (u8-vec-ref o11 (fx+ w (fx+ px 1))) y11)
+                    (fx= (u8-vec-ref o11 (fx+ (fxshl w 1) cx)) cb)
+                    (fx= (u8-vec-ref o11 (fx+ (fx+ (fxshl w 1) w2) cx)) cr)) "flt11 mismatch")
+          (chk-flt11-ref r0 r1 o11 w (fx+ cx 1))))))
+
+  ;; Verifies flt=9, flt=10, and flt=11 against independent scalar math across edge/interior widths.
+  (def chk-color-w ((w i64) (seed i64)) -> str
+    (let* ((cw (fxshr (fx+ w 1) 1))
+           (w2 (fxshr w 1))
+           (yp (simd/make-rand-u8 w seed))
+           (uv444 (simd/make-rand-u8 (fxshl w 1) (fx+ seed 17)))
+           (uv420 (simd/make-rand-u8 (fxshl cw 2) (fx+ seed 31)))
+           (rgb0 (simd/make-rand-u8 (fx* w 3) (fx+ seed 47)))
+           (rgb1 (simd/make-rand-u8 (fx* w 3) (fx+ seed 61)))
+           (o9r (u8-vec-png-unfilter-row 9 3 (u8-vec-make (fx* w 3) 99) 0 yp 0 uv444 0 w))
+           (o9a (u8-vec-png-unfilter-row 9 4 (u8-vec-make (fxshl w 2) 99) 0 yp 0 uv444 0 w))
+           (o9v (u8-vec-png-unfilter-row 9 5 (u8-vec-make (fxshl w 2) 99) 0 yp 0 uv444 0 w))
+           (o10r (u8-vec-png-unfilter-row 10 3 (u8-vec-make (fx* w 3) 99) 0 yp 0 uv420 0 w))
+           (o10a (u8-vec-png-unfilter-row 10 4 (u8-vec-make (fxshl w 2) 99) 0 yp 0 uv420 0 w))
+           (o11 (u8-vec-png-unfilter-row 11 3 (u8-vec-make (fx+ (fxshl w 1) (fxshl w2 1)) 99) 0 rgb0 0 rgb1 0 w)))
+      (chk-flt9-ref yp uv444 o9r o9a o9v 0 w)
+      (chk-flt10-ref yp uv420 o10r o10a 0 w cw)
+      (chk-flt11-ref rgb0 rgb1 o11 w 0)
+      (sha256 (cat (simd/u8->str o9r) (simd/u8->str o9a) (simd/u8->str o9v) (simd/u8->str o10r) (simd/u8->str o10a) (simd/u8->str o11)))))
+)
