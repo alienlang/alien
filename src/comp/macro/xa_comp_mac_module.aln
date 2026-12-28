@@ -2615,6 +2615,18 @@
 ;; after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
 (def- xa-expand-type-aliases-lim (forms ifm nodelim) (xa-ta-expand-lim-d (xa-ref-desugar-if forms ifm) ifm nodelim))
 
+;; One-entry Layer-A syntax memo: only a verified refinement-free immutable program is reusable.
+;; No macro result, gensym, lexical binding or definition lookup is retained; refined programs use the ordinary pass.
+(def xa-mac-ref-plan (forms)
+  (if (null (xa-ref-needs-p forms)) (cons forms t) (cons (xa-ref-desugar forms) nil)))
+
+;; Reuse the negative structural scan only for the exact program and empty interface environment that proved it.
+;; Trait rewriting, another program, foreign bindings and refined syntax all miss; storage is one pair per pass.
+(def xa-mac-ref-aliases (forms ifm nodelim plan)
+  (if (and (pairp plan) (cdr plan) (eq forms (car plan)) (null ifm))
+    (xa-ta-expand-lim-d forms ifm nodelim)
+    (xa-expand-type-aliases-lim forms ifm nodelim)))
+
 ;; Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases.
 (def- xa-ta-expand-lim-d (forms ifm nodelim)
   (if (null (xa-ta-has-alias-p forms ifm))
@@ -2702,11 +2714,12 @@
 ;; `(forms . ctx)` or nil when the program uses no trait syntax. The Wave-T14 template planner reads `res0`, the one
 ;; point where every constrained generic is still a template written in fully expanded, module-qualified code.
 (def xa-expand-macros-pre-b (forms00 nodelim)
-  (let* ((forms0 (xa-ref-desugar forms00))
+  (let* ((refplan (xa-mac-ref-plan forms00))
+         (forms0 (car refplan))
          (_pre (xa-mod-chk-privs-pre forms0))
          (need (xa-tr-needs-p forms0))
          (pa (if need (xa-tr-pass-a forms0 (xa-trat-refined-seed forms00)) nil))
-         (forms (xa-expand-type-aliases-lim (if need (car pa) forms0) nil nodelim))
+         (forms (xa-mac-ref-aliases (if need (car pa) forms0) nil nodelim (if need nil refplan)))
          (stbl0 (xa-trat-mac-assoc-map pa (xa-mac-collect-structs forms nil)))
          (stbl (if (> nodelim 0) (xa-avl-put "__sbx_nodelim" nodelim stbl0) stbl0))
          (res0 (let ((rf (xa-nt-rw-forms forms stbl0))) (xa-mac-expand-top-loop rf stbl (cons 1 (cons 'lazy rf)) nil))))

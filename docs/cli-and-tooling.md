@@ -121,7 +121,10 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   minutes wall time and ~1.5 GiB peak process RSS).
 - **`make windows-host`:** Cross-builds the native Windows x64 tools into `build/windows-host` ([host guide](multi-target.md#native-windows-x64-host-build)).
 - **`make test-mt`:** Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin).
-- **`make test-umac-batch-image`:** Builds a compiler-host regression with 520 and 1100 macro-bearing definitions.
+- **`make test-umac-batch-image`:** Runs the [Layer-A structural memo regression](../tests/compiler/macros/macro_memo_soundness_test.aln):
+  verified refinement-free hits, changed-program and foreign-interface misses, pure calls, gensym freshness,
+  local shadowing, module redefinition, rejected effects and exact executable bytes. Also wired into the
+  Make-free native macro runner. Builds a compiler-host regression with 520 and 1100 macro-bearing definitions.
   It compares cached and ordinary expansion, gensym IDs, fuel accounting and exact ELF chunks; asserts one full JIT
   compilation per wave and zero mutation of input descriptors; checks mapping relocation and near/far-layout fallback
   against full assembly; and exercises warm sandbox fuel, memory, capability denial and forged descriptors. A second

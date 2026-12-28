@@ -20,6 +20,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   collection then crashed, never finished, or missed live lists of the surviving frames, at every optimization level. The
   runtime now unlinks those frames as the exception passes each export, as x86-64 already did. A new test throws through
   five nested exports and collects, on both targets.
+- Macro expansion reuses its verified refinement-free syntax scan before type-alias expansion, with a one-entry
+  per-pass structural memo. It never caches user macro results or gensyms. The permanent macro soundness gate
+  covers hits, changed and foreign inputs, pure calls, local shadowing, module redefinition and exact ELF bytes.
 - **Large native libraries compile in 6% to 17% less memory:** for an object with 1,024 or more functions, the compiler now
   collects its heap once between optimization and code generation, when little of it is live. Before, the heap could fill
   up just before exit, and the copying collection then held two large heaps at once, about 100 MiB more. On one worker, the
