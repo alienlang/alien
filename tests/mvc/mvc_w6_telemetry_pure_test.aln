@@ -423,6 +423,92 @@
         (error "FAIL: producer ring exceeded max-bytes")
         (push-ring-loop r1 (fx+ i 1) n)))))
 
+;; Push every event in evs onto ring in FIFO order.
+(def- ring-push-all ((ring tc/ProducerRing) (evs (list tc/TelemetryEvent))) -> tc/ProducerRing
+  (if (null evs) ring (ring-push-all (tc/producer-ring-push ring (car evs)) (cdr evs))))
+
+;; Build a ring that holds exactly evs, failing rather than quietly testing a ring the push cap trimmed.
+(def- ring-of ((evs (list tc/TelemetryEvent))) -> tc/ProducerRing
+  (let ((ring (ring-push-all (tc/producer-ring-new (tc/PRODUCER-RING-MAX-BYTES)) evs)))
+    (if (and (fx= (tc/producerring-event-count ring) (len evs)) (fx= (tc/producerring-dropped-local ring) 0))
+      ring
+      (error "FAIL: ring-of fixture did not fit the ring"))))
+
+;; Check a batch against its exact events and bytes, plus the exact count and bytes left queued.
+(def- chk-batch ((label str) (b tc/ProducerBatch) (evs (list tc/TelemetryEvent)) (bytes i64)
+                 (rest-n i64) (rest-b i64)) -> bool
+  (chk label (and (equal (tc/producerbatch-events b) evs)
+                  (fx= (tc/producerbatch-event-count b) (len evs))
+                  (fx= (tc/producerbatch-bytes b) bytes)
+                  (fx= (tc/producerring-event-count (tc/producerbatch-rest b)) rest-n)
+                  (fx= (tc/producerring-bytes (tc/producerbatch-rest b)) rest-b))))
+
+;; Drain a ring with repeated takes, returning the events in the order they came out, the batch count, and the
+;; total bytes. A batch may pass max-b only by holding one oversize event, and every take must make progress.
+(def- drain-ring ((ring tc/ProducerRing) (max-ev i64) (max-b i64) (evs (list tc/TelemetryEvent))
+                  (batches i64) (bytes i64)) -> (tuple (list tc/TelemetryEvent) i64 i64)
+  (if (fx= (tc/producerring-event-count ring) 0)
+    (vec evs batches bytes)
+    (let* ((b (tc/producer-ring-take-batch ring max-ev max-b)) (n (tc/producerbatch-event-count b))
+           (bb (tc/producerbatch-bytes b)))
+      (cond
+        ((fx<= n 0) (error "FAIL: drain-ring take made no progress on a non-empty ring"))
+        ((and (fx> bb max-b) (not (fx= n 1))) (error "FAIL: drain-ring multi-event batch passed max-bytes"))
+        ((fx> n max-ev) (error "FAIL: drain-ring batch passed max-events"))
+        (t (drain-ring (tc/producerbatch-rest b) max-ev max-b (append evs (tc/producerbatch-events b))
+             (fx+ batches 1) (fx+ bytes bb)))))))
+
+;; Pin the batch byte budget at its boundaries. The smallest event the ring accepts is 32 bytes, so the budget
+;; cases use 96/100, an exact 100/100, and a candidate total of 101 rather than sizes no event can have.
+(def- test-producer-ring-budget () -> bool
+  (let* ((d1 (tc/EvActiveConnsDelta 1)) (d2 (tc/EvActiveConnsDelta 2)) (d3 (tc/EvActiveConnsDelta 3))
+         (d4 (tc/EvActiveConnsDelta 4)) (d5 (tc/EvActiveConnsDelta 5))
+         (ab (tc/EvRepoOp "ab")) (cd (tc/EvRepoOp "cd"))
+         (read (tc/EvRepoOp "read")) (write (tc/EvRepoOp "write"))
+         (big (tc/EvJobDlq (rep-str "q" 64)))
+         (over (tc/producer-ring-take-batch (ring-of (list d1 d2 write)) 10 100))
+         (solo (tc/producer-ring-take-batch (ring-of (list big d1)) 10 50))
+         (head (tc/producer-ring-take-batch (ring-of (list d1 d2 read)) 2 100))
+         ;; Taking two leaves read in the front list, and pushing two more puts them in the back list, so the
+         ;; exact-fit take below has to refill the front from the back in the middle of one batch.
+         (refilled (ring-push-all (tc/producerbatch-rest head) (list d3 d4)))
+         (all (list d1 d2 read write d3 d4 big d5 ab cd))
+         (queued (ring-of all))
+         (drained (drain-ring queued 10 100 nil 0 0)))
+    (and
+      (chk "fixture event bytes 32/34/36/37/96"
+        (and (fx= (tc/telemetry-event-bytes d1) 32) (fx= (tc/telemetry-event-bytes ab) 34)
+             (fx= (tc/telemetry-event-bytes read) 36) (fx= (tc/telemetry-event-bytes write) 37)
+             (fx= (tc/telemetry-event-bytes big) 96)))
+      ;; Counting spent bytes twice stopped this at two events and 64 bytes, because 64 + 32 passed the
+      ;; already-decremented remainder of 36 even though all three fit the 100 byte budget.
+      (chk-batch "three 32-byte events fill 96/100 in one batch"
+        (tc/producer-ring-take-batch (ring-of (list d1 d2 d3)) 10 100) (list d1 d2 d3) 96 0 0)
+      (chk-batch "32+32+36 fills exactly 100/100 in one batch"
+        (tc/producer-ring-take-batch (ring-of (list d1 d2 read)) 10 100) (list d1 d2 read) 100 0 0)
+      (chk-batch "32+32+37 stops at 64 rather than reaching 101" over (list d1 d2) 64 1 37)
+      (chk-batch "event refused at 101 comes out in the next batch"
+        (tc/producer-ring-take-batch (tc/producerbatch-rest over) 10 100) (list write) 37 0 0)
+      (chk-batch "max-events still caps an exact-fit batch" head (list d1 d2) 64 1 36)
+      (chk-batch "front and back refill to an exact 100/100"
+        (tc/producer-ring-take-batch refilled 10 100) (list read d3 d4) 100 0 0)
+      (chk-batch "oversize first event goes out alone" solo (list big) 96 1 32)
+      (chk-batch "event behind the oversize one follows it"
+        (tc/producer-ring-take-batch (tc/producerbatch-rest solo) 10 50) (list d1) 32 0 0)
+      (chk-batch "zero byte budget takes nothing and loses nothing"
+        (tc/producer-ring-take-batch (ring-of (list d1 d2)) 10 0) nil 0 2 64)
+      (chk-batch "negative byte budget takes nothing and loses nothing"
+        (tc/producer-ring-take-batch (ring-of (list d1 d2)) 10 -1) nil 0 2 64)
+      (chk-batch "zero event budget takes nothing and loses nothing"
+        (tc/producer-ring-take-batch (ring-of (list d1 d2)) 0 100) nil 0 2 64)
+      ;; Batches of 100, 69, 32, 96, and 100 bytes: an exact fit, a 101 refusal, an event the 96-byte one
+      ;; cannot join, that event alone, and a second exact fit. Nothing may drop, repeat, or change order.
+      (chk "conservation fixture queues 10 events and 397 bytes"
+        (and (fx= (tc/producerring-event-count queued) 10) (fx= (tc/producerring-bytes queued) 397)))
+      (chk "repeated takes return every event once, in order" (equal (at drained 0) all))
+      (chk "repeated takes use 5 batches for 397 bytes"
+        (and (fx= (at drained 1) 5) (fx= (at drained 2) 397))))))
+
 ;; Verify pure ProducerRing 64 KiB cap, local drop-before-flush, and FIFO batch pop.
 (def- test-producer-ring () -> bool
   (let* ((r0 (tc/producer-ring-new (tc/PRODUCER-RING-MAX-BYTES)))
@@ -431,7 +517,14 @@
     (and
       (chk "ring <= 64 KiB" (fx<= (tc/producerring-bytes r1) (tc/PRODUCER-RING-MAX-BYTES)))
       (chk "ring dropped locally on flood" (fx> (tc/producerring-dropped-local r1) 0))
-      (chk "batch popped <= 64 events" (and (fx> (tc/producerbatch-event-count b1) 0) (fx<= (tc/producerbatch-event-count b1) 64)))
+      ;; 504 events of 130 bytes fit the ring, and the default 64-event, 16 KiB batch is bounded by the event
+      ;; cap. Double-counted bytes used to stop it one event early, at 63 events and 8,190 bytes.
+      (chk "flood ring holds 504 events and 65520 bytes"
+        (and (fx= (tc/producerring-event-count r1) 504) (fx= (tc/producerring-bytes r1) 65520)))
+      (chk "default batch pops a full 64 events and 8320 bytes"
+        (and (fx= (tc/producerbatch-event-count b1) 64) (fx= (tc/producerbatch-bytes b1) 8320)
+             (fx= (tc/producerring-event-count (tc/producerbatch-rest b1)) 440)
+             (fx= (tc/producerring-bytes (tc/producerbatch-rest b1)) 57200)))
       (chk "batch drained dropped count" (and (fx= (tc/producerbatch-dropped b1) (tc/producerring-dropped-local r1))
                                               (fx= (tc/producerring-dropped-local (tc/producerbatch-rest b1)) 0))))))
 
@@ -446,6 +539,7 @@
            (test-metrics-auth-and-host)
            (test-traceparent)
            (test-dev-safehtml)
+           (test-producer-ring-budget)
            (test-producer-ring))
     42
     1))
