@@ -149,19 +149,15 @@
         -1
         (parse-pos-u60 fname 4 (fx- n 5)))))
 
-  ;; Find first index of byte target in s[i..end), or -1 if absent (100% tail-recursive).
-  (def- find-byte ((s str) (i i64) (end i64) (target i64)) -> i64
-    (cond
-      ((fx>= i end) -1)
-      ((fx= (char-code-at s i) target) i)
-      (t (find-byte s (fx+ i 1) end target))))
+  ;; Read the digits before the dash of a segment filename that sg/seg-filename-valid-p already accepted, so the dash
+  ;; exists and the value fits in u60.
+  (def- seg-id-loop ((s str) (i i64) (acc i64)) -> i64
+    (let ((c (char-code-at s i)))
+      (if (fx= c 45) acc (seg-id-loop s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))))))
 
   ;; Parse checkpoint id `<c>` from `seg-<c>-<n>.adms` (validating full segment filename); returns -1 if invalid.
   (def parse-seg-ckpt-id ((fname str)) -> i64
-    (if (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) fname))
-      -1
-      (let ((dash (find-byte fname 4 (fx- (len fname) 5) 45)))
-        (if (fx< dash 5) -1 (parse-pos-u60 fname 4 dash)))))
+    (if (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) fname) (seg-id-loop fname 4 0) -1))
 
   ;; ---------------------------------------------------------------------------
   ;; Genesis Segment Creation-Parameters Payload (section 6.10 S7)
@@ -237,7 +233,7 @@
         (if (eq state 2)
           (inspect-loop (cdr fs) names max-listed-seq max-seq max-cid suspects obs slots more)
           (let* (((seen (!map str i64)) (put names nm 2))
-                 (lseq (parse-log-seq nm)) (scid (parse-seg-ckpt-id nm))
+                 (lseq (parse-log-seq nm)) (scid (if (fx> lseq 0) -1 (parse-seg-ckpt-id nm)))
                  (ms (_cu/max-i64 lseq max-seq)) (mc (_cu/max-i64 scid max-cid)))
             (cond
               ((or (eq state 1) (equal nm "manifest.0") (equal nm "manifest.1") (equal nm "genesis.adms"))
@@ -279,17 +275,21 @@
           (res/Err (RecMissingFile))
           (inspect-listed-segs (sg/manifest-segs m) present m files max-obsolete)))))
 
-  ;; Scan every byte offset in [off .. n - 24] of an unlisted higher log for ANY valid frame with log's salt and
-  ;; LSN >= first-lsn (section 6.8: "whatever surrounds it or precedes it in the log"). 100% tail-recursive.
-  (def- scan-any-valid-frame-p ((b str) (off i64) (n i64) (salt str) (first-lsn i64)) -> bool
-    (if (fx> (fx+ off (lg/ADML-FRAME-OVERHEAD)) n)
-      nil
-      (let ((cand-lsn (sg/read-u60 b (fx+ off 8))))
-        (if (and (fx>= cand-lsn first-lsn) (dbt/db-u60-valid-p cand-lsn))
-          (match (lg/adml-next b off salt cand-lsn)
-            ((lg/NextFrame _) t)
-            (_ (scan-any-valid-frame-p b (fx+ off 1) n salt first-lsn)))
-          (scan-any-valid-frame-p b (fx+ off 1) n salt first-lsn)))))
+  ;; Scan every byte offset in [off .. last] of an unlisted higher log for ANY valid frame with the log's salt and a
+  ;; positive LSN (section 6.8: "whatever surrounds it or precedes it in the log"). A frame needs a known opcode, so that
+  ;; one lane rejects most offsets before the LSN is read. 100% tail-recursive.
+  (def- scan-any-valid-frame-p ((b str) (off i64) (last i64) (salt str)) -> bool
+    (cond
+      ((fx> off last) nil)
+      ((not (lg/adml-op-valid-p (bytes-u32-at b (fx+ off 4))))
+       (scan-any-valid-frame-p b (fx+ off 1) last salt))
+      (t
+       (let ((lsn (sg/read-u60 b (fx+ off 8))))
+         (if (fx< lsn 1)
+           (scan-any-valid-frame-p b (fx+ off 1) last salt)
+           (match (lg/adml-next b off salt lsn)
+             ((lg/NextFrame _) t)
+             (_ (scan-any-valid-frame-p b (fx+ off 1) last salt))))))))
 
   ;; Verify an unlisted log with seq > max_listed_log_seq (sections 6.7 and 6.8; note: in-memory helper operating on
   ;; the complete log buffer; residual risk: if the header's own 8 salt bytes [16..24) were corrupted, frames seeded
@@ -298,11 +298,11 @@
   (def check-higher-unlisted-log ((log-bytes str) (expected-seq i64)) -> (res/Result bool RecErr)
     (let ((n (len log-bytes)))
       (cond
-        ((or (fx< expected-seq 1) (not (dbt/db-u60-valid-p expected-seq))) (res/Err (RecBadArg)))
+        ((or (fx< expected-seq 1) (fx> expected-seq (dbt/DB-U60-MAX))) (res/Err (RecBadArg)))
         ((fx> n (lg/ADML-MAX-LOG-BYTES)) (res/Err (RecManifestCorrupt)))
         ((fx< n (lg/ADML-HEADER-BYTES)) (res/Ok nil))
         (t (let ((raw-salt (sub log-bytes 16 24)))
-             (if (scan-any-valid-frame-p log-bytes (lg/ADML-HEADER-BYTES) n raw-salt 1)
+             (if (scan-any-valid-frame-p log-bytes (lg/ADML-HEADER-BYTES) (fx- n (lg/ADML-FRAME-OVERHEAD)) raw-salt)
                (res/Err (RecManifestCorrupt))
                (res/Ok nil)))))))
 
@@ -334,9 +334,29 @@
   ;; Shared non-acyclic RecErr Result builder (constant tag avoids reloading nm root at every error site).
   (def- (rec-err a) ((e RecErr)) -> (res/Result a RecErr) (sl/dbm-err e ""))
 
+  ;; True iff the n-byte ADMG v1 payload of genesis segment b is valid and records the durability and heap budget of
+  ;; manifest m: the checks of genesis-payload-decode on a copy of the fixed header only, without the initial schema.
+  (def- genesis-matches-p ((m sg/Manifest) (b ext-bytes) (n i64)) -> bool
+    (if (fx<= n (GENESIS-PAYLOAD-HEADER-BYTES))
+      nil
+      (let ((h (ext-bytes-to-str b (sg/ADMS-HEADER-BYTES) (GENESIS-PAYLOAD-HEADER-BYTES)))
+            (mode (sg/manifest-dur-mode m)) (cls (sg/manifest-dur-class m)) (hb (sg/manifest-heap-budget m)))
+        (and (string-eq-at h 0 "ADMG")
+             (fx= (bytes-u32-at h 4) (GENESIS-PAYLOAD-VERSION))
+             ;; One lane holds the mode, the class and two zero bytes.
+             (sg/durability-valid-p mode cls)
+             (fx= (bytes-u32-at h 8) (fx+ mode (fx* cls 256)))
+             (fx>= hb 1)
+             (fx= (sg/read-u60 h 12) hb)
+             (fx>= (sg/read-u60 h 20) 1)
+             (fx= n (fx+ (GENESIS-PAYLOAD-HEADER-BYTES) (bytes-u32-at h 28)))
+             (fx= (bytes-u32-at h 32) 0)))))
+
   ;; Verify header/manifest/genesis/ownership/cut/schema invariants for a validated segment header h.
   (def- verify-seg-header-against-manifest ((m sg/Manifest) (se sg/SegEntry) (b ext-bytes) (h sg/SegHeader)) -> (? RecErr)
-    (let ((nm (sg/segentry-name se)) (k (sg/segentry-kind se)) (mcut (sg/manifest-cut-lsn m)))
+    (let ((nm (sg/segentry-name se))
+          (k (sg/segentry-kind se))
+          (mcut (sg/manifest-cut-lsn m)))
       (cond
         ((or (not (fx= (sg/segheader-kind h) k))
              (not (fx= (sg/segheader-cut-lsn h) (sg/segentry-cut-lsn se)))
@@ -344,15 +364,9 @@
              (not (fx= (sg/segheader-def-version h) (sg/segentry-def-version se))))
          (RecSegmentCorrupt))
         ((fx= k (sg/SEG-KIND-GENESIS))
-         (if (or (not (fx= (sg/segheader-cut-lsn h) 0)) (not (fx= (sg/segheader-checkpoint-id h) 0)))
-           (RecSegmentCorrupt)
-           (match (genesis-payload-decode (ext-bytes-to-str b (sg/ADMS-HEADER-BYTES) (sg/segheader-payload-len h)))
-             ((res/Err e) e)
-             ((res/Ok gp)
-              (if (and (fx= (genesisparams-dur-mode gp) (sg/manifest-dur-mode m))
-                       (fx= (genesisparams-dur-class gp) (sg/manifest-dur-class m))
-                       (fx= (genesisparams-heap-budget gp) (sg/manifest-heap-budget m)))
-                nil (RecSegmentCorrupt))))))
+         (if (and (fx= (sg/segheader-cut-lsn h) 0) (fx= (sg/segheader-checkpoint-id h) 0)
+                  (genesis-matches-p m b (sg/segheader-payload-len h)))
+           nil (RecSegmentCorrupt)))
         ((not (fx= (parse-seg-ckpt-id nm) (sg/segheader-checkpoint-id h))) (RecSegmentCorrupt))
         ((seg-owned-kind-p k)
          (if (or (and (fx= k (sg/SEG-KIND-SEARCH-DEL)) (not (fx= (sg/segheader-cut-lsn h) mcut)))
@@ -366,58 +380,48 @@
          (RecSegmentCorrupt))
         (t nil))))
 
-  ;; Attach the checked header and cache to a verified segment's recovery result.
-  (def- verified-segment-result ((m sg/Manifest) (se sg/SegEntry) (b ext-bytes) (h sg/SegHeader) (ver i64)
-                                  (view (? (pair sg/SegHeader vv/VerifiedView))) (vc vv/VerifiedCache))
-      -> (res/Result (pair i64 (pair (? (pair sg/SegHeader vv/VerifiedView)) vv/VerifiedCache)) RecErr)
-    (let ((err (verify-seg-header-against-manifest m se b h)))
-      (if (null err) (res/Ok (cons ver (cons view vc))) (rec-err err))))
-
-  ;; Verify one listed SegEntry directly in place over an ext-bytes view (ADMS v1 or v2), returning (ver . (opt-vv . vc)).
+  ;; Verify one listed SegEntry directly in place over an ext-bytes view (ADMS v1 or v2), returning its error (nil when
+  ;; valid), version, optional verified view, and cache as separate values.
   (def- verify-one-seg-ext-v2 ((m sg/Manifest) (se sg/SegEntry) (seg-map (map str ext-bytes)) (open-verify i64)
                                (vc vv/VerifiedCache) (keep-lazy bool))
-      -> (res/Result (pair i64 (pair (? (pair sg/SegHeader vv/VerifiedView)) vv/VerifiedCache)) RecErr)
+      -> (values (? RecErr) i64 (? (pair sg/SegHeader vv/VerifiedView)) vv/VerifiedCache)
     (let ((nm (sg/segentry-name se)) (ek (sg/segentry-kind se)))
-      (cond
-        ((fx< (len nm) 0) (verify-one-seg-ext-v2 m se seg-map open-verify vc keep-lazy))
-        ((or (fx< ek (sg/SEG-KIND-GENESIS)) (fx> ek (sg/SEG-KIND-VECTOR))
-             (and (fx= ek (sg/SEG-KIND-GENESIS)) (not (equal nm "genesis.adms"))))
-         (rec-err (RecSegmentCorrupt)))
-        (t
-         (let ((b (map-get-or seg-map nm nil)))
-           (if (null b)
-             (rec-err (RecMissingFile))
-             (let* ((n (ext-bytes-len b))
-                    (ver (sg/adms-envelope-version-ext b))
-                    (is-v2 (fx= ver (sg/ADMS-V2-VERSION)))
-                    (has-feat (not (fx= (fxand (sg/manifest-feat-flags m) (sg/ADMN-FEAT-ADMS-V2)) 0))))
-               (cond
-                 ((or (fx< n (sg/ADMS-MIN-BYTES)) (not (fx= n (sg/segentry-length se))) (fx= ver 0)
-                      (and is-v2 (or (not has-feat) (not (fx= ek (sg/SEG-KIND-ROWS))))))
-                  (rec-err (RecSegmentCorrupt)))
-                 ((and (fx= ek (sg/SEG-KIND-ROWS)) (not (and is-v2 (fx= open-verify 2))))
-                  (match (vv/vv-open-eager b (sg/segentry-crc32c se) ek)
-                    ((res/Err _) (rec-err (RecSegmentCorrupt)))
-                    ((res/Ok pr)
-                     (verified-segment-result m se b (car pr) ver pr vc))))
-                 (is-v2
-                  (match (vv/vv-open-lazy b nm (sg/segentry-crc32c se) vc)
-                    ((res/Err _) (rec-err (RecSegmentCorrupt)))
-                    ((res/Ok lpr)
-                     (let* ((h (car lpr)) (vp (if keep-lazy (cons h (car (cdr lpr))) nil)))
-                       (verified-segment-result m se b h ver vp (cdr (cdr lpr)))))))
-                 (t
-                  (let* ((crc-len (fx- n (sg/ADMS-TRAILER-BYTES)))
-                         (computed (ext-bytes-crc32c 0 b 0 crc-len)))
-                    (if (or (not (fx= computed (ext-bytes-u32-at b crc-len)))
-                            (not (fx= computed (sg/segentry-crc32c se))))
-                      (rec-err (RecSegmentCorrupt))
-                      (match (sg/adms-header-decode-ext b)
-                        ((res/Err _) (rec-err (RecSegmentCorrupt)))
-                        ((res/Ok h)
-                         (if (not (fx= (fx+ (sg/ADMS-MIN-BYTES) (sg/segheader-payload-len h)) n))
-                           (rec-err (RecSegmentCorrupt))
-                           (verified-segment-result m se b h ver nil vc)))))))))))))))
+      (if (or (fx< ek (sg/SEG-KIND-GENESIS)) (fx> ek (sg/SEG-KIND-VECTOR))
+              (and (fx= ek (sg/SEG-KIND-GENESIS)) (not (equal nm "genesis.adms"))))
+        (values (RecSegmentCorrupt) 0 nil vc)
+        (let ((b (map-get-or seg-map nm nil)))
+          (if (null b)
+            (values (RecMissingFile) 0 nil vc)
+            (let* ((n (ext-bytes-len b))
+                   (ver (sg/adms-envelope-version-ext b))
+                   (is-v2 (fx= ver (sg/ADMS-V2-VERSION)))
+                   (has-feat (not (fx= (fxand (sg/manifest-feat-flags m) (sg/ADMN-FEAT-ADMS-V2)) 0))))
+              (cond
+                ((or (fx< n (sg/ADMS-MIN-BYTES)) (not (fx= n (sg/segentry-length se))) (fx= ver 0)
+                     (and is-v2 (or (not has-feat) (not (fx= ek (sg/SEG-KIND-ROWS))))))
+                 (values (RecSegmentCorrupt) 0 nil vc))
+                ((and (fx= ek (sg/SEG-KIND-ROWS)) (not (and is-v2 (fx= open-verify 2))))
+                 (match (vv/vv-open-eager b (sg/segentry-crc32c se) ek)
+                   ((res/Err _) (values (RecSegmentCorrupt) 0 nil vc))
+                   ((res/Ok pr) (values (verify-seg-header-against-manifest m se b (car pr)) ver pr vc))))
+                (is-v2
+                 (match (vv/vv-open-lazy b nm (sg/segentry-crc32c se) vc)
+                   ((res/Err _) (values (RecSegmentCorrupt) 0 nil vc))
+                   ((res/Ok lpr)
+                    (let* ((h (car lpr)) (vp (if keep-lazy (cons h (car (cdr lpr))) nil)))
+                      (values (verify-seg-header-against-manifest m se b h) ver vp (cdr (cdr lpr)))))))
+                (t
+                 (let* ((crc-len (fx- n (sg/ADMS-TRAILER-BYTES)))
+                        (computed (ext-bytes-crc32c 0 b 0 crc-len)))
+                   (if (or (not (fx= computed (ext-bytes-u32-at b crc-len)))
+                           (not (fx= computed (sg/segentry-crc32c se))))
+                     (values (RecSegmentCorrupt) 0 nil vc)
+                     (match (sg/adms-header-decode-ext b)
+                       ((res/Err _) (values (RecSegmentCorrupt) 0 nil vc))
+                       ((res/Ok h)
+                        (values (if (fx= (fx+ (sg/ADMS-MIN-BYTES) (sg/segheader-payload-len h)) n)
+                                  (verify-seg-header-against-manifest m se b h) (RecSegmentCorrupt))
+                                ver nil vc)))))))))))))
 
   ;; Verify every listed segment in manifest against an ext-bytes map, enforcing bidirectional ADMN-FEAT-ADMS-V2
   ;; and returning (vers . (pre-verified-row-views . updated-vcache)) (1x CRC & 1x ADMB footer verify!).
@@ -433,19 +437,14 @@
           ((not (eq has-feat saw-v2)) (res/Err (RecSegmentCorrupt)))
           (t (res/Ok (cons vers (cons views vc))))))
       (let ((se (car segs)))
-        (match (verify-one-seg-ext-v2 m se seg-map open-verify vc keep-lazy)
-          ((res/Err e) (res/Err e))
-          ((res/Ok pr)
-           (let* ((ver (car pr))
-                  (vvc (cdr pr))
-                  (vp (car vvc))
-                  (vc1 (cdr vvc))
-                  (nm (sg/segentry-name se))
-                  (views1 (if (null vp) views (put views nm vp))))
-             (verify-segs-loop-ext-v2 m (cdr segs) seg-map open-verify
-                                      (or saw-gen (fx= (sg/segentry-kind se) (sg/SEG-KIND-GENESIS)))
-                                      (or saw-v2 (fx= ver (sg/ADMS-V2-VERSION)))
-                                      (put vers nm ver) views1 vc1 keep-lazy)))))))
+        (bind (err ver vp vc1) (verify-one-seg-ext-v2 m se seg-map open-verify vc keep-lazy)
+          (if (not (null err))
+            (rec-err err)
+            (let ((nm (sg/segentry-name se)))
+              (verify-segs-loop-ext-v2 m (cdr segs) seg-map open-verify
+                                       (or saw-gen (fx= (sg/segentry-kind se) (sg/SEG-KIND-GENESIS)))
+                                       (or saw-v2 (fx= ver (sg/ADMS-V2-VERSION)))
+                                       (put vers nm ver) (if (null vp) views (put views nm vp)) vc1 keep-lazy)))))))
 
   ;; Verify all listed segments with explicit open-verify mode threading vcache, returning (seg-vers . (views . vc1)).
   (def verify-segments-ext-v2-views-vc ((m sg/Manifest) (seg-map (map str ext-bytes)) (open-verify i64)
@@ -575,13 +574,13 @@
   ;; Open-End Fresh Log & Bumped Manifest Builder (section 6.8 steps 2-4)
   ;; ---------------------------------------------------------------------------
 
-  ;; Partition closed recovered logs into (retained-with-recorded-end . dropped) (100% tail-recursive).
+  ;; Partition closed recovered logs into (retained-with-recorded-end . dropped), the retained ones newest first.
   ;; Drops any recovered log that holds ZERO frames above cut (`last-lsn <= cut` OR `last-lsn < first-lsn`, e.g. an
   ;; empty fresh log from a prior clean open), so clean repeated opens never accumulate log entries (section 6.8).
   (def- partition-closed-logs ((cls (list ClosedLog)) (cut i64) (keep (list sg/LogEntry)) (drop (list str)))
       -> (pair (list sg/LogEntry) (list str))
     (if (null cls)
-      (cons (reverse keep) (reverse drop))
+      (cons keep (reverse drop))
       (let* ((cl (car cls))
              (e (closedlog-entry cl))
              (ll (closedlog-last-lsn cl)))
@@ -590,17 +589,6 @@
           (let ((closed-e (sg/make-logentry (sg/logentry-seq e) (sg/logentry-name e) (sg/logentry-salt e)
                                             (sg/logentry-first-lsn e) ll)))
             (partition-closed-logs (cdr cls) cut (cons closed-e keep) drop))))))
-
-  ;; Append elem to the end of xs (100% tail-recursive).
-  (def- append-log-end ((xs (list sg/LogEntry)) (elem sg/LogEntry) (acc (list sg/LogEntry))) -> (list sg/LogEntry)
-    (if (null xs) (reverse (cons elem acc)) (append-log-end (cdr xs) elem (cons (car xs) acc))))
-
-  ;; True iff salt matches any entry's salt in logs (100% tail-recursive).
-  (def- salt-used-p ((logs (list sg/LogEntry)) (salt str)) -> bool
-    (cond
-      ((null logs) nil)
-      ((equal (sg/logentry-salt (car logs)) salt) t)
-      (t (salt-used-p (cdr logs) salt))))
 
   ;; Build the open-end manifest and fresh active log header (section 6.8 steps 2-4):
   ;; - requires max-seen-seq >= 0, new-log-seq > max-seen-log-seq, and fresh 8-byte new-log-salt not colliding with
@@ -626,14 +614,14 @@
               (dropped (cdr part))
               (fence (fx>= (len kept) 12)))
          (cond
-           ((salt-used-p kept new-log-salt) (res/Err (RecBadArg)))
+           ((salt-in-logs-p kept new-log-salt) (res/Err (RecBadArg)))
            ((fx>= fin (dbt/DB-U60-MAX)) (res/Err (RecInconsistentManifest)))
            ((fx>= (len kept) (sg/ADMN-MAX-LOGS)) (res/Err (RecCheckpointRequired)))
            (t
             (let* ((next-lsn (fx+ fin 1))
                    (new-name (sl/dbm-cat3 "log-" (u60-to-dec new-log-seq) ".adml"))
                    (new-entry (sg/make-logentry new-log-seq new-name new-log-salt next-lsn 0))
-                   (new-logs (append-log-end kept new-entry nil))
+                   (new-logs (reverse (cons new-entry kept)))
                    (new-m (sg/make-manifest-feat (fx+ (sg/manifest-generation m) 1) (sg/manifest-dur-mode m)
                                                  (sg/manifest-dur-class m) (sg/manifest-heap-budget m)
                                                  (sg/manifest-schema-fp m) (sg/manifest-schema-version m) cut fin
@@ -664,6 +652,10 @@
   (def append-seg-end ((xs (list sg/SegEntry)) (e sg/SegEntry) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
     (if (null xs) (reverse (cons e acc)) (append-seg-end (cdr xs) e (cons (car xs) acc))))
 
+  ;; Recorded byte size of log sq, or dflt when it has none (one lookup, present or not).
+  (def- log-size ((lsz (map i64 i64)) (sq i64) (dflt i64)) -> i64
+    (let (((sz (? i64)) (get lsz sq))) (if (null sz) dflt sz)))
+
   ;; Partition logs at cut: drop closed logs fully <= cut into obs-names/obs-bytes, keep active & uncovered closed
   ;; logs, and track exact retained closed-log bytes & filtered log-sizes map (100% tail-recursive).
   (def split-logs-at-cut ((logs (list sg/LogEntry)) (cut i64) (lsz (map i64 i64)) (keep (list sg/LogEntry))
@@ -672,13 +664,13 @@
     (cond
       ((null logs) (values (reverse keep) (reverse obs) obs-b ret-b new-lsz))
       ((null (cdr logs))
-       (let* ((a (car logs)) (sq (sg/logentry-seq a)) (sz (if (has lsz sq) (get lsz sq) 0)))
+       (let* ((a (car logs)) (sq (sg/logentry-seq a)) (sz (log-size lsz sq 0)))
          (values (reverse (cons a keep)) (reverse obs) obs-b ret-b (put new-lsz sq sz))))
       (t
        (let* ((c (car logs))
               (nxt (car (cdr logs)))
               (sq (sg/logentry-seq c))
-              (sz (if (has lsz sq) (get lsz sq) 0)))
+              (sz (log-size lsz sq 0)))
          (if (fx<= (fx- (sg/logentry-first-lsn nxt) 1) cut)
            (split-logs-at-cut (cdr logs) cut lsz keep (cons (sg/logentry-name c) obs) (fx+ obs-b sz) ret-b new-lsz)
            (split-logs-at-cut (cdr logs) cut lsz (cons c keep) obs obs-b (fx+ ret-b sz) (put new-lsz sq sz)))))))
@@ -688,7 +680,7 @@
       -> (values (list str) i64)
     (if (null logs)
       (values (reverse obs) obs-b)
-      (let* ((e (car logs)) (sq (sg/logentry-seq e)) (sz (if (has lsz sq) (get lsz sq) 0)))
+      (let* ((e (car logs)) (sq (sg/logentry-seq e)) (sz (log-size lsz sq 0)))
         (drop-all-logs-loop (cdr logs) lsz (cons (sg/logentry-name e) obs) (fx+ obs-b sz)))))
 
   ;; Partition logs at cut, or (when rot-seq > 0) drop all covered logs and emit fresh single active log rot-seq.
@@ -739,15 +731,13 @@
   (def sum-closed-logs ((logs (list sg/LogEntry)) (active-seq i64) (lsz (map i64 i64)) (acc i64)) -> i64
     (if (null logs)
       acc
-      (let ((sq (sg/logentry-seq (car logs))))
-        (if (not (has lsz sq))
-          -1
-          (let ((sz (get lsz sq)))
-            (cond
-              ((fx< sz 0) -1)
-              ((fx= sq active-seq) (sum-closed-logs (cdr logs) active-seq lsz acc))
-              ((fx> sz (fx- (dbt/DB-U60-MAX) acc)) -1)
-              (t (sum-closed-logs (cdr logs) active-seq lsz (fx+ acc sz)))))))))
+      (let* ((sq (sg/logentry-seq (car logs)))
+             (sz (log-size lsz sq -1)))
+        (cond
+          ((fx< sz 0) -1)
+          ((fx= sq active-seq) (sum-closed-logs (cdr logs) active-seq lsz acc))
+          ((fx> sz (fx- (dbt/DB-U60-MAX) acc)) -1)
+          (t (sum-closed-logs (cdr logs) active-seq lsz (fx+ acc sz)))))))
 
   ;; Active log entry: the last of logs, when it has the active sequence number aseq (nil otherwise).
   (def active-log ((logs (list sg/LogEntry)) (aseq i64)) -> (? sg/LogEntry)
