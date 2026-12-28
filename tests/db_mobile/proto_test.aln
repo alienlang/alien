@@ -339,7 +339,21 @@
          (all-of (list (cons -1 nil) (cons 0 t) (cons top t) (cons (sl/DBM-I61-MIN) nil))
            (lambda (row) (eq (sl/dbm-u60-valid-p (car row)) (cdr row)))))))
 
+;; Group 15: depth 8 charges finitely while depth 9 exceeds the cap, and heap
+;; charge for a zero cap is cap plus one. Controls pin the neighboring caps.
+(def- g-mutation-gaps () -> bool
+  (let ((n7 (nest 7 (p/MvInt 1))) (n8 (nest 8 (p/MvInt 1))))
+    (and (fx= (p/mv-heap-charge n7 (big)) 736)
+         (dec-is (q-raw (p/OP-GET) n7) (big) (p/OP-GET) n7)
+         (fx= (p/mv-heap-charge n8 (big)) (fx+ (big) 1))
+         (fails (p/admq-encode (p/OP-GET) n8) 13)
+         (fx= (p/mv-heap-charge (p/MvNull) 0) 1)
+         (fx= (p/mv-heap-charge (p/MvNull) -5) 64)
+         (fx= (p/mv-heap-charge (p/MvNull) 10) 11)
+         (fx= (p/mv-heap-charge (p/MvNull) 64) 64))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-golden g-roundtrip g-envelope g-damage g-values g-limits g-request-size g-response-size g-bits
-                    g-shared g-ceilings g-utf8-range g-blob-budget-and-sibling-reservation g-smallest-and-u60) 1))
+                    g-shared g-ceilings g-utf8-range g-blob-budget-and-sibling-reservation g-smallest-and-u60
+                    g-mutation-gaps) 1))

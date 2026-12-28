@@ -227,6 +227,40 @@
          (eq (lv/live-invalidate-tables dirty 5 (list 4)) dirty) (eq (lv/live-invalidate-struct dirty 4 7) dirty)
          (not (eq (lv/live-invalidate-tables dirty 6 (list 4)) dirty)))))
 
+;; Group 7: publication at LSN 0 still dirties, the largest structure ID still
+;; invalidates, and the closing and full fences win over bad arguments.
+;; Each refused case sits beside a valid control with its exact error code.
+(def- g-mutation-gaps () -> bool
+  (let* ((rp (must (lv/live-subscribe (must (lv/live-empty 2)) (list 1) nil 1 "a")))
+         (r (lv/subresult-registry rp))
+         (rs (must (lv/live-subscribe (must (lv/live-empty 2)) nil (list 2147483647) 1 "a")))
+         (sr (lv/subresult-registry rs))
+         (rs1 (must (lv/live-subscribe (must (lv/live-empty 2)) nil (list 1) 1 "s1")))
+         (sr1 (lv/subresult-registry rs1))
+         (ro (must (lv/live-empty 2)))
+         (rc (must (lv/live-begin-close ro)))
+         (full (must (lv/live-subscribe (must (lv/live-empty 1)) (list 1) nil 0 "f")))
+         (fr (lv/subresult-registry full)))
+    (and (equal (lv/live-dirty-ids (lv/live-invalidate-tables r 0 (list 1))) (list 1))
+         (equal (lv/live-dirty-ids (lv/live-invalidate-tables r 1 (list 1))) (list 1))
+         (null (lv/live-dirty-ids (lv/live-invalidate-tables r -1 (list 1))))
+         (eq (lv/live-invalidate-tables r -1 (list 1)) r)
+         (eq (lv/live-invalidate-tables r 0 (list 2)) r)
+         (equal (lv/live-dirty-ids (lv/live-invalidate-struct sr 5 2147483647)) (list 1))
+         ;; Unsubscribed structure IDs return the registry unchanged.
+         (eq (lv/live-invalidate-struct sr 5 2147483648) sr)
+         (eq (lv/live-invalidate-struct sr 5 0) sr)
+         (equal (lv/live-dirty-ids (lv/live-invalidate-struct sr1 0 1)) (list 1))
+         (equal (lv/live-dirty-ids (lv/live-invalidate-struct sr1 1 1)) (list 1))
+         (eq (lv/live-invalidate-struct sr1 -1 1) sr1)
+         (err= (lv/live-subscribe ro nil nil 0 "x") 1)
+         (err= (lv/live-subscribe ro (list 1) nil 0 "x") 0)
+         (err= (lv/live-subscribe rc (list 1) nil 0 "x") 4)
+         (err= (lv/live-subscribe rc nil nil 0 "x") 4)
+         (err= (lv/live-subscribe fr (list 1) nil 0 "x") 3)
+         (err= (lv/live-subscribe fr nil nil 0 "x") 3))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
-  (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence g-visible-bytes g-noop-invalidate) 1))
+  (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence
+                    g-visible-bytes g-noop-invalidate g-mutation-gaps) 1))
