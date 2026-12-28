@@ -5435,7 +5435,7 @@
     (only "snappy_checked" '((rat run-named-checked-codec "snappy_checked")))
     ;; Section parquet: zero-caps compile checks, the fixture/API suite in every mode and on AArch64, the native scale and
     ;; bomb gates, the mutation harness and the pyarrow oracle.
-    (sec "parquet" '((r run-marker-check "parquet_write (with the parquet reader) compiles with --caps none --strict-types -O2"
+    (sec "parquet" '((r run-marker-check "parquet_write compiles with --caps none --strict-types -O2"
                        (alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/data/parquet_write.aln" "--bin"
                          (tmp "parquet_core")) nil nil)
       (r run-marker-check "parquet hot kernels -O2 --opt-notes --fail-on-opt-fallback"

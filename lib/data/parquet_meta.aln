@@ -97,7 +97,8 @@
   (def- flag-field ((v t/Compact) (id i64) (dflt bool)) -> bool
     (match (t/field v id) ((t/Flag b) b) (_ dflt)))
 
-  ;; Maps the LogicalType union member present in the struct; unknown members keep their field id.
+  ;; Maps the LogicalType union member present in the struct; unknown members keep their field id. A DECIMAL without its
+  ;; own scale takes the one of the element, and a negative scale stays negative for decimal-ok? to reject.
   (def- logical-union ((u t/Compact) (scale i64) (precision i64)) -> Logical
     (match u
       ((t/Fields m)
@@ -107,7 +108,8 @@
              (case k
                ((1) (Utf8)) ((2) (MapType)) ((3) (ListType)) ((4) (EnumType))
                ((5) (Decimal (let ((p (i32-field v 2))) (if (fx> p 0) p precision))
-                             (let ((sc (i32-field v 1))) (if (fx>= sc 0) sc (if (fx>= scale 0) scale 0)))))
+                             (let ((sc (t/number-field v 1 5)))
+                               (cond ((and (not (null sc)) (fixnump sc)) sc) ((fx>= scale 0) scale) (t 0)))))
                ((6) (Date)) ((7) (Time (time-unit v) (flag-field v 1 nil)))
                ((8) (Timestamp (time-unit v) (flag-field v 1 nil)))
                ((10) (Integer (let ((b (t/number-field v 1 3))) (if (and (not (null b)) (fixnump b)) b 0))
@@ -143,6 +145,11 @@
       ((t/Number k x) (and (fx= k 5) (fixnump x) (fx>= x low) (fx<= x high)))
       (_ nil)))
 
+  ;; A DECIMAL needs 1 <= precision and 0 <= scale <= precision; any other annotation passes. Reading a file with a
+  ;; bad scale as if it were 0 would change every value by a power of ten.
+  (def- decimal-ok? ((l Logical)) -> bool
+    (match l ((Decimal p s) (and (fx> p 0) (fx>= s 0) (fx<= s p))) (_ t)))
+
   ;; Enforces the physical leaf/group distinction and the range of the annotation fields.
   (def- schema-header? ((v t/Compact) (kind i64) (n i64) (mode i64) (root bool)) -> bool
     (and (if root (and (fx= kind -1) (fx>= n 0) (fx<= mode 2))
@@ -167,7 +174,7 @@
       (let* ((v (car xs)) (name (t/binary-field v 4)) (kind (i32-field v 1)) (n (i32-field v 5))
              (mode (i32-field v 3)) (root (fx= depth 0)) (logical (element-logical v)) (conv (i32-field v 6))
              (fid (let ((x (t/number-field v 9 5))) (if (and (not (null x)) (fixnump x)) x nil))))
-        (if (or (null name) (fx> (len name) 65536) (not (schema-header? v kind n mode root))) (values nil acc)
+        (if (or (null name) (fx> (len name) 65536) (not (schema-header? v kind n mode root)) (not (decimal-ok? logical))) (values nil acc)
           (let* ((path (if root nil (cons name parents)))
                  (nd (if (and (not root) (or (fx= mode 1) (fx= mode 2))) (fx+ md 1) md))
                  (nr (if (and (not root) (fx= mode 2)) (fx+ mr 1) mr))

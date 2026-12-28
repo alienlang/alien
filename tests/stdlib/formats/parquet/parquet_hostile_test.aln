@@ -1115,6 +1115,227 @@
          (_ nil)))
       (_ nil))))
 
+;; Opens a written file and returns its first chunk, or nil.
+(def- first-chunk ((x (r/Result str str))) -> (? m/Chunk)
+  (match x ((r/Ok s) (match (pq/open s) ((r/Ok f) (pq/chunk-of f 0 0)) (_ nil))) (_ nil)))
+
+;; Tests which bounds the first chunk of a written file carries.
+(def- bounds? ((x (r/Result str str)) (mn bool) (mx bool)) -> bool
+  (let ((c (first-chunk x)))
+    (and (not (null c)) (equal (null (m/stats-min (m/chunk-stats c))) (not mn))
+         (equal (null (m/stats-max (m/chunk-stats c))) (not mx)) (equal (m/stats-null-count (m/chunk-stats c)) 0))))
+
+;; Writes one row-required byte column and reports the outcome.
+(def- write-bytes ((xs (list str)) (codec i64)) -> (r/Result str str) (pw/write (list (pw/binary-column "b" xs nil)) codec 10))
+
+;; Statistics bounds of up to 4096 bytes are kept and longer ones are dropped one by one, so a value over half the
+;; default footer limit still gives a file that the default limits open and read.
+(def- long-bounds-ok? () -> bool
+  (let ((k4 (rep "k" 4096)) (k5 (rep "k" 4097)) (big (rep "x" 9000000)))
+    (and (bounds? (write-bytes (list k4) 0) t t) (bounds? (write-bytes (list k5) 0) nil nil)
+         (bounds? (write-bytes (list "a" k5) 0) t nil) (bounds? (write-bytes (list k5 "z") 0) nil t)
+         (bounds? (pw/write (list (pw/fixed-column "f" 4097 (list k5) nil)) 0 1) nil nil)
+         (bounds? (pw/write (list (pw/fixed-column "f" 4096 (list k4) nil)) 0 1) t t)
+         (let ((c (first-chunk (write-bytes (list "a" k5) 0)))) (and (not (null c)) (equal (pq/stats-min c) (pq/Binary "a"))))
+         (match (write-bytes (list big) 0)
+           ((r/Ok s) (match (pq/open s)
+                       ((r/Ok f) (match (pq/read-column f 0 0) ((r/Ok c) (equal (pq/column-bytes c 0) big)) (_ nil)))
+                       (_ nil)))
+           (_ nil)))))
+
+;; A list of n copies of x followed by tail.
+(def- copies ((n i64) (x str) (tail (list str))) -> (list str) (if (fx<= n 0) tail (copies (fx- n 1) x (cons x tail))))
+
+;; True when one row x of a STRING column is accepted.
+(def- utf8-write? ((x str)) -> bool (r/ok-p (pw/write (list (pw/string-column "s" (list "a" x) nil)) 0 10)))
+
+;; STRING values and column names must be UTF-8: overlong, surrogate, out-of-range, truncated and stray bytes fail on
+;; the sequential and the parallel path, while binary columns and ignored values at null rows stay free.
+(def- writer-utf8-ok? () -> bool
+  (let* ((bad (bytes-byte 255)) (e-acute (unhex "c3a9" 0 (strbuf-new 8))) (one (i64-vec-from-list (list 1)))
+         (many (lambda ((tail str)) -> (r/Result str str)
+                 (pw/write (list (pw/string-column "s" (copies 70000 "ab" (list tail)) nil)) 1 10000))))
+    (and (utf8-write? "") (utf8-write? e-acute) (utf8-write? (unhex "e282ac" 0 (strbuf-new 8)))
+         (utf8-write? (unhex "f48fbfbf" 0 (strbuf-new 8)))
+         (utf8-write? (rep "y" 200)) (utf8-write? (cat (rep "y" 200) e-acute))
+         (not (utf8-write? bad)) (not (utf8-write? (unhex "c080" 0 (strbuf-new 8)))) (not (utf8-write? (unhex "eda080" 0 (strbuf-new 8))))
+         (not (utf8-write? (unhex "f4908080" 0 (strbuf-new 8)))) (not (utf8-write? (unhex "e282" 0 (strbuf-new 8))))
+         (not (utf8-write? (cat (rep "y" 200) bad)))
+         ;; Two halves of one character in neighboring rows are two bad values.
+         (r/err-p (pw/write (list (pw/string-column "s" (list (sub e-acute 0 1) (sub e-acute 1 2)) nil)) 0 10))
+         (r/ok-p (pw/write (list (pw/string-column "s" (list bad "a" e-acute) (list nil t t))) 0 10))
+         (r/err-p (pw/write (list (pw/string-column "s" (list "a" bad e-acute) (list nil t t))) 0 10))
+         (r/err-p (pw/write (list (pw/string-column "s" (list "a" "b" bad) nil)) 0 2))
+         (r/ok-p (write-bytes (list bad) 0)) (r/ok-p (funcall many e-acute)) (r/err-p (funcall many bad))
+         (r/ok-p (pw/write (list (pw/int64-column e-acute one nil)) 0 1)) (r/err-p (pw/write (list (pw/int64-column bad one nil)) 0 1)))))
+
+;; A table with every column kind and nc extra INT64 columns: 45 rows, some null.
+(def- all-kinds ((nc i64)) -> (list pw/WColumn)
+  (let* ((ints (kind-ints 0 (i64-vec-make 45 0))) (valid (kind-valid 44 nil)) (strs (kind-strs 44 nil))
+         (fs (f64-vec-from-list (kind-floats 44 nil))))
+    (append (list (pw/int32-column "i32" ints valid) (pw/float-column "f" fs nil) (pw/double-column "d" fs valid) (pw/string-column "s" strs valid)
+                  (pw/binary-column "b" strs nil) (pw/fixed-column "x" 3 (copies 45 "xyz" nil) nil) (pw/bool-column "t" valid nil)
+                  (pw/fixed-column "w" 300 (copies 45 (rep "w" 300) nil) valid))
+            (alias-i64-cols 0 nc ints nil))))
+
+;; Values 0, 1000, .. 44000 with alternating signs.
+(def- kind-ints ((i i64) (v !i64-vec)) -> i64-vec
+  (if (fx= i 45) v (kind-ints (fx+ i 1) (i64-vec-set v i (fx* (fx* i 1000) (if (fx= (fxand i 1) 0) 1 -1))))))
+
+;; Every third row is null.
+(def- kind-valid ((i i64) (acc (list bool))) -> (list bool)
+  (if (fx< i 0) acc (kind-valid (fx- i 1) (cons (not (fx= (fxmod i 3) 0)) acc))))
+
+;; Strings of growing length.
+(def- kind-strs ((i i64) (acc (list str))) -> (list str) (if (fx< i 0) acc (kind-strs (fx- i 1) (cons (rep "s" (fx* i 5)) acc))))
+
+;; Quarters around zero.
+(def- kind-floats ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (kind-floats (fx- i 1) (cons (f64/ (f64 (fx- i 20)) 4.0) acc))))
+
+;; The footer of a file is exactly what the general Thrift encoder makes of the decoded footer.
+(def- footer-canonical? ((s str)) -> bool
+  (let* ((end (fx- (len s) 8)) (n (bytes-u32-at s end)) (foot (sub s (fx- end n) end)))
+    (match (tc/decode foot) ((r/Ok v) (equal (enc v) foot)) (_ nil))))
+
+;; Every page header is canonical and every chunk extent, count and size agrees with its page and its neighbors.
+(def- chunks-canonical? ((s str) (f pq/File) (g i64) (i i64) (off i64)) -> bool
+  (cond ((fx= g (pq/group-count f)) (fx= (fx+ off (fx+ 8 (bytes-u32-at s (fx- (len s) 8)))) (len s)))
+        ((fx= i (len (pq/leaves f))) (chunks-canonical? s f (fx+ g 1) 0 off))
+        (t (let ((c (pq/chunk-of f g i)))
+             (and (not (null c)) (fx= (m/chunk-start c) off) (fx= (m/chunk-count c) (pq/group-rows f g))
+                  (match (tc/decode-prefix s off (m/chunk-end c) 100)
+                    ((r/Ok p) (let ((h (cdr p)) (q (car p)))
+                                (and (equal (enc h) (sub s off q)) (fx= (fx+ q (m/i32-field h 3)) (m/chunk-end c))
+                                     (fx= (fx+ (fx- q off) (m/i32-field h 2)) (m/chunk-raw-size c))
+                                     (fx= (m/i32-field (tc/field h 5) 1) (m/chunk-count c)))))
+                    (_ nil))
+                  (chunks-canonical? s f g (fx+ i 1) (m/chunk-end c)))))))
+
+;; Checks one written file against its pinned length and CRC-32 (taken from the writer that built a Thrift tree) and
+;; against the general encoder.
+(def- pinned-file? ((nc i64) (codec i64) (per i64) (n i64) (crc i64)) -> bool
+  (match (pw/write (all-kinds nc) codec per)
+    ((r/Ok s) (and (fx= (len s) n) (fx= (crc32-ieee-str 0 s 0 (len s)) crc) (footer-canonical? s)
+                   (match (pq/open s) ((r/Ok f) (and (chunks-canonical? s f 0 0 4) (group-sizes-ok? f 0) (r/ok-p (pq/read f)))) (_ nil))))
+    (_ nil)))
+
+;; The directly emitted page headers and footer keep the exact bytes of the general Thrift encoder on both sides of the
+;; 15-element list header (14 to 16 schema elements, columns and row groups) and for an empty table.
+(def- writer-bytes-ok? () -> bool
+  (and (pinned-file? 5 0 45 22293 1710863701)
+       (pinned-file? 6 1 3 33594 3487231141)
+       (pinned-file? 7 5 4 30238 1236363676)
+       (pinned-file? 8 7 2 53731 3895924791)
+       (pinned-file? 0 0 1 75796 3204986096)
+       (match (pw/write (list (pw/string-column "e" nil nil)) 5 9)
+         ((r/Ok s) (and (footer-canonical? s) (match (pq/open s) ((r/Ok f) (and (fx= (pq/group-count f) 1) (chunks-canonical? s f 0 0 4))) (_ nil))))
+         (_ nil))))
+
+;; A file of exactly 64 MiB is written, one byte more is a clean error, and so is a table whose names alone
+;; pass it (and the 256 MiB cap of a string builder).
+(def- writer-limit-ok? () -> bool
+  (let* ((size (lambda ((n i64)) -> i64 (match (write-bytes (list (rep "z" n)) 0) ((r/Ok s) (len s)) (_ -1))))
+         (over (fx- (funcall size 60000000) 60000000)) (n (fx- (w/string-limit) over)))
+    (and (fx= (funcall size n) (w/string-limit)) (fx= (funcall size (fx+ n 1)) -1)
+         (r/err-p (pw/write (long-names 0 (rep "n" 65000) (i64-vec-make 1 0) nil) 0 1)))))
+
+;; 4,200 one-row columns with 65,000-byte names: 273 MB, more than a string builder can hold.
+(def- long-names ((i i64) (pre str) (v i64-vec) (acc (list pw/WColumn))) -> (list pw/WColumn)
+  (if (fx= i 4200) acc (long-names (fx+ i 1) pre v (cons (pw/int64-column (cat pre (str i)) v nil) acc))))
+
+;; Decoding every chunk of f against the first k bytes of its file is an Err until k covers the chunk, for each k.
+(def- short-reads? ((s str) (f pq/File) (i i64) (k i64)) -> bool
+  (cond ((fx= i (len (pq/leaves f))) t)
+        ((fx> k (len s)) (short-reads? s f (fx+ i 1) 0))
+        (t (let ((c (pq/chunk-of f 0 i)))
+             (and (not (null c))
+                  (equal (r/ok-p (pq/decode-chunk (sub s 0 k) c 0 45 (pp/make-budget 1000000 100 1000) (m/file-pow2 f))) (fx>= k (m/chunk-end c)))
+                  (short-reads? s f i (fx+ k (if (fx> k 9000) 97 1))))))))
+
+;; Page bytes that are not there: a short read at every length, a File whose footer was read on its own (it holds no
+;; page bytes) and a chunk that starts before the buffer are errors, never a raise.
+(def- missing-pages-ok? () -> bool
+  (let ((cols (list (pw/int64-column "a" (kind-ints 0 (i64-vec-make 45 0)) nil) (pw/binary-column "b" (kind-strs 44 nil) nil))))
+    (and (short-file? (pw/write cols 0 50)) (short-file? (pw/write cols 1 50)) (short-file? (pw/write cols 7 50)) (negative-start-ok?))))
+
+;; byte counts a negative index from the end, so a chunk at -1 whose first header byte is the last one of the buffer
+;; would decode if its start were not checked.
+(def- negative-start-ok? () -> bool
+  (let* ((pg (page-v1 45 0 (rep (bytes-u64 7) 45))) (n (len pg)) (bg (pp/make-budget 1000000 100 1000))
+         (leaf (m/make-leaf (list "a") 0 2 0 0 0 (m/NoLogical) -1 -1))
+         (dec (lambda ((s str) (start i64)) -> bool
+                (r/ok-p (pq/decode-chunk s (m/make-chunk leaf 0 45 start (fx+ start n) start -1 n (m/no-stats) nil -1) 0 45 bg (m/pow2-table))))))
+    (and (funcall dec pg 0) (not (funcall dec (cat (sub pg 1 n) (sub pg 0 1)) -1)))))
+
+;; Runs the missing-page cases on one written file.
+(def- short-file? ((x (r/Result str str))) -> bool
+  (match x
+    ((r/Ok s)
+     (let* ((end (fx- (len s) 8)) (off (fx- end (bytes-u32-at s end))) (lim (pq/default-limits)))
+       (match (pq/open s)
+         ((r/Ok f)
+          (and (short-reads? s f 0 0)
+               (match (m/open-footer-bytes (sub s off end) off 10000)
+                 ((r/Ok g) (and (r/err-p (pq/read g)) (r/err-p (pq/read-parallel g nil nil lim)) (r/err-p (pq/read-column g 0 0))))
+                 (_ nil))))
+         (_ nil))))
+    (_ nil)))
+
+;; A V1 or dictionary (kind 2) page over an uncompressed body whose header declares the CRC-32 crc.
+(def- page-crc ((kind i64) (n i64) (e i64) (body str) (crc i64)) -> str
+  (cat (enc (fields (list (cons 1 (i32f kind)) (cons 2 (i32f (len body))) (cons 3 (i32f (len body)))
+                          (cons 4 (i32f (if (fx< crc 2147483648) crc (fx- crc 4294967296))))
+                          (cons (if (fx= kind 2) 7 5) (fields (list (cons 1 (i32f n)) (cons 2 (i32f e)) (cons 3 (i32f 3)) (cons 4 (i32f 3))) (map))))
+                    (map)))
+       body))
+
+;; Page CRCs cover exactly the page body at its offset in the file: right ones pass on the dictionary and on both data
+;; pages, and a change of one CRC or one body byte on any page is reported as a mismatch.
+(def- page-crc-ok? () -> bool
+  (let* ((dbody (cat (bytes-u64 5) (bytes-u64 6))) (b1 (cat (bytes-byte 1) (rle-run 3 1 nil))) (b2 (cat (bytes-byte 1) (rle-run 2 0 nil)))
+         (crc (lambda ((b str)) -> i64 (crc32-ieee-str 0 b 0 (len b))))
+         (mk (lambda ((bad i64) (flip i64)) -> str
+               (let* ((d (page-crc 2 2 0 dbody (fxxor (funcall crc dbody) (if (fx= bad 0) flip 0)))))
+                 (craft (schema 2 0 nil) 2 (list 5)
+                        (list (make-cchunk 5 0 (cat d (page-crc 0 3 8 b1 (fxxor (funcall crc b1) (if (fx= bad 1) flip 0)))
+                                                    (page-crc 0 2 8 b2 (fxxor (funcall crc b2) (if (fx= bad 2) flip 0)))) (len d)))))))
+         (good (funcall mk -1 0)) (at-d (string-find good dbody 0)) (at-1 (string-find good b1 0)) (at-2 (string-find good b2 0)))
+    (and (match (pq/open good)
+           ((r/Ok f) (match (pq/read-column f 0 0) ((r/Ok c) (and (equal (pq/column-int c 2) 6) (equal (pq/column-int c 3) 5))) (_ nil)))
+           (_ nil))
+         (crc-err? (funcall mk 0 1)) (crc-err? (funcall mk 1 2147483648)) (crc-err? (funcall mk 2 65536))
+         (crc-err? (flip-at good at-d)) (crc-err? (flip-at good (fx+ at-d 15))) (crc-err? (flip-at good at-1)) (crc-err? (flip-at good (fx+ at-2 2))))))
+
+;; s with the low bit of byte p flipped.
+(def- flip-at ((s str) (p i64)) -> str (cat (sub s 0 p) (bytes-byte (fxxor (byte s p) 1)) (sub s (fx+ p 1) (len s))))
+
+;; True when reading fails with the CRC message.
+(def- crc-err? ((s str)) -> bool
+  (match (pq/open s) ((r/Ok f) (match (pq/read f) ((r/Err e) (equal e "parquet: page CRC mismatch")) (_ nil))) (_ nil)))
+
+;; Opens a one-leaf INT64 file with the given DECIMAL fields and returns (precision . scale), or (-1 . -1) on Err.
+(def- decimal-of ((extra (list (pair i64 tc/Compact)))) -> (pair i64 i64)
+  (match (pq/open (craft (schema 2 0 extra) 2 (list 1) (list (make-cchunk 1 0 (page-v1 1 0 (bytes-u64 7)) 0))))
+    ((r/Ok f) (match (m/leaf-logical (at (pq/leaves f) 0)) ((m/Decimal p s) (cons p s)) (_ (cons 0 0))))
+    (_ (cons -1 -1))))
+
+;; A LogicalType DECIMAL element field with the given (id . value) members.
+(def- dec-union ((xs (list (pair i64 tc/Compact)))) -> (pair i64 tc/Compact)
+  (cons 10 (fields (list (cons 5 (fields xs (map)))) (map))))
+
+;; DECIMAL annotations need 1 <= precision and 0 <= scale <= precision: a negative LogicalType scale used to be read as 0.
+(def- decimal-annotation-ok? () -> bool
+  (let ((u (lambda ((s i64) (p i64)) -> (pair i64 i64) (decimal-of (list (dec-union (list (cons 1 (i32f s)) (cons 2 (i32f p))))))))
+        (bad (cons -1 -1)))
+    (and (equal (funcall u 2 9) (cons 9 2)) (equal (funcall u 5 5) (cons 5 5)) (equal (funcall u 0 1) (cons 1 0))
+         (equal (funcall u -3 9) bad) (equal (funcall u -1 9) bad) (equal (funcall u 10 9) bad) (equal (funcall u 0 0) bad) (equal (funcall u 0 -4) bad)
+         (equal (decimal-of (list (cons 7 (i32f 4)) (cons 8 (i32f 9)) (dec-union nil))) (cons 9 4))
+         (equal (decimal-of (list (cons 6 (i32f 5)) (cons 8 (i32f 9)))) (cons 9 0))
+         (equal (decimal-of (list (cons 6 (i32f 5)) (cons 7 (i32f 9)) (cons 8 (i32f 9)))) (cons 9 9))
+         (equal (decimal-of (list (cons 6 (i32f 5)) (cons 7 (i32f 10)) (cons 8 (i32f 9)))) bad)
+         (equal (decimal-of (list (cons 6 (i32f 5)) (cons 7 (i32f 2)))) bad) (equal (decimal-of (list (cons 6 (i32f 5)) (cons 8 (i32f 0)))) bad))))
+
 ;; Runs every check (io only for the clock).
 (def main () -> str !io
   (cond
@@ -1152,4 +1373,11 @@
     ((not (fast-plain-bomb-guards-ok?)) "FAIL: scan-plain-plan ZSTD/Snappy/LZ4_RAW bomb guards")
     ((not (fast-plain-ratio-scope-ok?)) "FAIL: scan-plain-plan ZSTD-only >16x fallback scope")
     ((not (wide-projection-ok?)) "FAIL: wide-schema O(C + K) projection")
+    ((not (long-bounds-ok?)) "FAIL: writer statistics bounds over 4096 bytes")
+    ((not (writer-utf8-ok?)) "FAIL: writer accepts invalid UTF-8")
+    ((not (writer-bytes-ok?)) "FAIL: writer page header or footer bytes")
+    ((not (writer-limit-ok?)) "FAIL: writer 64 MiB limit")
+    ((not (missing-pages-ok?)) "FAIL: chunk extent outside the buffer")
+    ((not (page-crc-ok?)) "FAIL: page CRC")
+    ((not (decimal-annotation-ok?)) "FAIL: DECIMAL precision or scale")
     (t "ALL_TESTS_PASSED")))
