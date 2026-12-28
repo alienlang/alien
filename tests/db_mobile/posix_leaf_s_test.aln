@@ -26,6 +26,20 @@
   (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (if (or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux" "x86-64-linux")))
 
+;; Failures of a check whose programs could not all be prepared: 1 with a report of err, or 0 without one.
+(def- prep-failure ((err (? str))) -> i64 !io
+  (if err (progn (print-err (cat "[FAIL] posix_leaf_s " err)) 1) 0))
+
+;; Checks (2), (3), (4) and (7): prepare their programs, then build and run them together. Returns the failures of the
+;; hosted check, which gates the leaf mutants, and those of the other three.
+(def- run-programs ((root str) (wd str) (cc str) (tgt str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((hosted (leaf/hosted-programs root wd tgt)) (a64 (leaf/a64-programs root wd))
+         (wb (whitebox/whitebox-programs root wd cc tgt)) (del (whitebox/delete-programs root wd cc))
+         (bad (support/build-runs wd (list (cdr hosted) (cdr a64) (cdr wb) del))))
+    (cons (fx+ (prep-failure (car hosted)) (nth 0 bad))
+          (fx+ (fx+ (prep-failure (car a64)) (nth 1 bad))
+               (fx+ (fx+ (prep-failure (car wb)) (nth 2 bad)) (nth 3 bad))))))
+
 ;; Run all checks inside wd; returns the failure count.
 (def- run-all ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((tgt (host-alien-target))
@@ -35,16 +49,13 @@
       ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s host leaf compile: " (at rc 2))) 1))
       ((null cc) (progn (print "[SKIP] posix_leaf_s C11 checks: C compiler not found") 0))
       (t (let* ((r1 (leaf/check-header-parity root wd cc))
-                (r2 (leaf/check-hosted root wd tgt))
-                (r3 (leaf/check-a64 root wd))
-                (r4 (whitebox/check-whitebox root wd cc tgt))
-                (r5 (if (fx= r2 0) (mutants/check-mutants root wd cc tgt) 1))
+                (rp (run-programs root wd cc tgt))
+                (r5 (if (fx= (car rp) 0) (mutants/check-mutants root wd cc tgt) 1))
                 (r6 (mutants/check-zmutants root wd cc tgt))
-                (r7 (whitebox/check-delete root wd cc))
                 (r8 (replay/check-replay root wd "flow" cc tgt (pm/flow-leaf-mutants) (pm/flow-c-mutants)))
                 (r9 (replay/check-replay root wd "io" cc tgt (pm/file-leaf-mutants) (pm/file-c-mutants)))
                 (r10 (whitebox/check-layout root wd cc)))
-           (fx+ (fx+ (fx+ r1 r2) (fx+ r3 r4)) (fx+ (fx+ r5 r6) (fx+ r7 (fx+ r8 (fx+ r9 r10))))))))))
+           (fx+ (fx+ r1 (fx+ (car rp) (cdr rp))) (fx+ (fx+ r5 r6) (fx+ r8 (fx+ r9 r10)))))))))
 
 ;; Overall gate result: 0 on pass (also on a non-Linux [SKIP]), 1 on any failure.
 (def- gate-rc () -> i64 (!io !fs !fs-ro !exec !actors !try)

@@ -1,6 +1,6 @@
 ;;; POSIX adapter whitebox, field layout and guarded deletion checks.
 (module posix_cases.whitebox
-  (export whitebox-src build-wb-deps check-whitebox check-layout check-delete)
+  (export whitebox-src build-wb-deps whitebox-programs check-layout delete-programs)
   (import sh :as sh)
   (import str :as s)
   (import san_probe :as sp)
@@ -742,28 +742,20 @@
          "  return 0;\n}\n"))
 
   ;; Compile host_codec_native.o and the lib/db_mobile + core leaves the whitebox driver links; nil on success.
-  (def build-wb-deps ((root str) (wd str) (tgt str)) -> (? str) !exec
+  (def build-wb-deps ((root str) (wd str) (tgt str)) -> (? str) (!io !fs-ro !exec !actors !try)
     (let* ((alien (sh/path-join root "build/alien"))
-           (r1 (sh/exec-cmd (list alien "--target" tgt "--strict-types" "--strict-c-abi" "-O2" "--lib"
-                                  "--lib-prefix" "adm_hc_" "--lib-dir" (sh/path-join root "lib")
-                                  "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
-                                  "--out-obj" (sh/path-join wd "hc.o")) ""))
-           (r2 (if (fx= (at r1 0) 0)
-                 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2"
-                                    "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
-                                    "--out-obj" (sh/path-join wd "cleaf.o")) "")
-                 r1))
-           (r3 (if (fx= (at r2 0) 0)
-                 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2"
-                                    "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
-                                    "--out-obj" (sh/path-join wd "sleaf.o")) "")
-                 r2))
-           (r4 (if (fx= (at r3 0) 0)
-                 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2"
-                                    "--file" (sh/path-join root "ext/db_mobile/core/adm_core_s.aln")
-                                    "--out-obj" (sh/path-join wd "core_s.o")) "")
-                 r3)))
-      (if (fx= (at r4 0) 0) nil (at r4 2))))
+           (leaf (lambda ((src str) (obj str)) -> (list str)
+                   (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--file" (sh/path-join root src)
+                         "--out-obj" (sh/path-join wd obj)))))
+      (support/first-bad
+        (support/batch wd
+          (list (list alien "--target" tgt "--strict-types" "--strict-c-abi" "-O2" "--lib"
+                      "--lib-prefix" "adm_hc_" "--lib-dir" (sh/path-join root "lib")
+                      "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
+                      "--out-obj" (sh/path-join wd "hc.o"))
+                (leaf "lib/db_mobile/adm_core_leaf_s.aln" "cleaf.o")
+                (leaf "lib/db_mobile/adm_store_leaf_s.aln" "sleaf.o")
+                (leaf "ext/db_mobile/core/adm_core_s.aln" "core_s.o"))))))
 
   ;; Whitebox driver source: prelude, the shared W12F name-class and W12S boot/marker tables, every part, and main.
   (def- whitebox-driver () -> str
@@ -772,27 +764,21 @@
          (plf/s-tables) (plf/s-wb) (plf/z-wb) (plf/q-wb) (plb/h-wb) (plb/n-wb)
          (pst/vec-stat-wb) (pst/reg-wb) (whitebox-batch-a) (ps/state-wb) (whitebox-main)))
 
-  ;; Build the whitebox driver drv with cc and the sanitizer mode, then run it on a fresh tree; 0 on [PASS].
-  (def- wb-run ((root str) (wd str) (cc str) (mode (list str)) (tag str)) -> i64 (!io !fs !exec)
+  ;; The program #(label build-command run-command pass-text) of the whitebox driver built with cc and the sanitizer
+  ;; mode; it runs on a fresh tree.
+  (def- wb-program ((root str) (wd str) (cc str) (mode (list str)) (tag str)) -> (vec any) (!fs !exec)
     (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
-           (label (if (equal tag "") "whitebox" (cat "whitebox " tag)))
            (exe (sh/path-join wd (cat "pleaf_wb" tag)))
            (tree (sh/path-join wd (cat "tree" tag)))
            (_m (sh/mkdir-p tree))
            (args (list "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" (cat "-I" core-dir)
                        (sh/path-join wd "pleaf_wb.c") (sh/path-join core-dir "adm_core.c") (sh/path-join wd "hc.o")
                        (sh/path-join wd "cleaf.o") (sh/path-join wd "sleaf.o") (sh/path-join wd "pleaf_host.o")
-                       (sh/path-join wd "core_s.o") "-Wl,--wrap=fdatasync" "-Wl,--wrap=fsync" "-lpthread" "-lm" "-o" exe))
-           (rc (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic")
-                                    (append mode args))
-                            "")))
-      (if (not (fx= (at rc 0) 0))
-        (progn (print-err (cat "[FAIL] posix_leaf_s " label " build: " (at rc 1) (at rc 2))) 1)
-        (let ((rr (sh/exec-cmd (list exe tree) "")))
-          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] posix_leaf_s whitebox"))
-            (progn (print (if (equal tag "") (s/trim (at rr 1)) (cat "[PASS] posix_leaf_s " label))) 0)
-            (progn (print-err (cat "[FAIL] posix_leaf_s " label " rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2)))
-                   1))))))
+                       (sh/path-join wd "core_s.o") "-Wl,--wrap=fdatasync" "-Wl,--wrap=fsync" "-lpthread" "-lm" "-o" exe)))
+      (vec (cat "posix_leaf_s whitebox " tag)
+           (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic") (append mode args))
+           (list exe tree)
+           "[PASS] posix_leaf_s whitebox")))
 
   ;; Probe system Clang separately: trap instrumentation needs neither an ASan nor a UBSan runtime.
   (def- trap-cc ((wd str) (flags (list str))) -> (? str) (!io !fs-ro !exec)
@@ -806,23 +792,24 @@
             (progn (print (cat "[SKIP] posix_leaf_s whitebox Clang UBSan-trap: probe failed " (at rc 2))) nil))))))
 
   ;; Check (4): cc always runs the plain build, each supported sanitizer runs independently. The plain Clang 23 build holds the 65 KiB C frame budget
-  ;; (Clang inlining once overflowed the 72 KiB pthread) and runs the real destroy codec on a 192 KiB pthread.
-  (def check-whitebox ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+  ;; (Clang inlining once overflowed the 72 KiB pthread) and runs the real destroy codec on a 192 KiB pthread. The result is
+  ;; (error-or-nil . programs).
+  (def whitebox-programs ((root str) (wd str) (cc str) (tgt str)) -> (pair (? str) (list (vec any))) (!io !fs !fs-ro !exec !actors !try)
     (let* ((flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
            (clang (trap-cc wd flags))
            (san (sp/san-cc-or-skip! 'asan-ubsan nil "posix_leaf_s whitebox ASan/UBSan"))
            (err (build-wb-deps root wd tgt)))
       (if err
-        (progn (print-err (cat "[FAIL] posix_leaf_s whitebox deps compile: " err)) 1)
+        (cons (cat "whitebox deps compile: " err) nil)
         (let* ((_w (write-file (sh/path-join wd "pleaf_wb.c") (whitebox-driver)))
-               (p (wb-run root wd cc nil "plain"))
+               (p (wb-program root wd cc nil "plain"))
                (asan (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
-               (a (if (null san) 0 (wb-run root wd san asan "")))
-               (b (if (null clang) 0 (wb-run root wd clang flags "Clang-UBSan-trap")))
+               (a (if (null san) nil (list (wb-program root wd san asan "ASan-UBSan"))))
+               (b (if (null clang) nil (list (wb-program root wd clang flags "Clang-UBSan-trap"))))
                (cc23 (sh/sys-which "clang-23"))
-               (c (if cc23 (wb-run root wd cc23 nil "Clang23-plain-192KiB")
-                    (progn (print "[SKIP] posix_leaf_s 192 KiB plain: clang-23 not found") 0))))
-          (fx+ (fx+ p a) (fx+ b c))))))
+               (c (if cc23 (list (wb-program root wd cc23 nil "Clang23-plain-192KiB"))
+                    (progn (print "[SKIP] posix_leaf_s 192 KiB plain: clang-23 not found") nil))))
+          (cons nil (cons p (append a (append b c))))))))
 
   ;; Check (10): change fields addressed by the file, fault and handle leaves and pin the exact assertion that rejects
   ;; each change. Padding holds offsets and aggregate sizes constant for the narrowed handle fields. The two cached slots,
@@ -862,40 +849,66 @@
           (vec "swapped pins" "    int m1_fd;\n    int active_log_fd;" "    int active_log_fd;\n    int m1_fd;" "offsetof(t, field) == (byte)")
           (vec "swapped slot flags" "    bool writable;\n    bool dirty;" "    bool dirty;\n    bool writable;" "offsetof(t, field) == (byte)")))
 
-  ;; Compile adapter source src against adm_store.h text hdr; the exec result. Only errors count, and a changed field may
-  ;; reach a pointer parameter of its old type.
-  (def- layout-build ((root str) (wd str) (cc str) (hdr str) (src str)) -> (tuple i64 str str) (!io !fs !exec)
-    (let* ((dir (sh/path-join wd "layout")) (_m (sh/mkdir-p dir)) (c (sh/path-join dir "adm_store_posix.c"))
+  ;; Write adapter source src and adm_store.h text hdr to wd/<name>/; returns the command that compiles them. Only errors
+  ;; count, and a changed field may reach a pointer parameter of its old type.
+  (def- layout-argv ((root str) (wd str) (cc str) (name str) (hdr str) (src str)) -> (list str) (!io !fs !exec)
+    (let* ((dir (sh/path-join wd name)) (_m (sh/mkdir-p dir)) (c (sh/path-join dir "adm_store_posix.c"))
            (_h (write-file (sh/path-join dir "adm_store.h") hdr)) (_c (write-file c src)))
-      (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-w" "-Wno-incompatible-pointer-types" (cat "-I" dir)
-                         (cat "-I" (sh/path-join root "ext/db_mobile/core")) c) "")))
+      (list cc "-std=c11" "-fsyntax-only" "-w" "-Wno-incompatible-pointer-types" (cat "-I" dir)
+            (cat "-I" (sh/path-join root "ext/db_mobile/core")) c)))
 
   ;; src with its only occurrence of old replaced by new, or "" when there is not exactly one.
   (def- replace-only ((src str) (old str) (new str)) -> str
     (let ((i (s/index-of src old)))
       (if (or (fx< i 0) (not (fx= i (s/last-index-of src old)))) "" (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src))))))
 
-  ;; Number of faults that compile, or that still do not compile without their own term: then the term is not needed.
-  (def- layout-survivors ((root str) (wd str) (cc str) (hdr str) (src str) (xs (list (vec any))) (bad i64)) -> i64
+  ;; The two commands of each fault from the i-th on: with its own assertion, and with that term replaced by 1.
+  (def- layout-cmds ((root str) (wd str) (cc str) (hdr str) (src str) (xs (list (vec any))) (i i64)) -> (list (list str))
         (!io !fs !exec)
+    (if (null xs)
+      nil
+      (let* ((m (car xs)) (h (replace-only hdr (at m 1) (at m 2))) (dir (cat "layout" (str i))))
+        (cons (layout-argv root wd cc (cat dir "a") h src)
+              (cons (layout-argv root wd cc (cat dir "b") h (replace-only src (at m 3) "1"))
+                    (layout-cmds root wd cc hdr src (cdr xs) (fx+ i 1)))))))
+
+  ;; Number of faults that compile, or that still do not compile without their own term: then the term is not needed. rs
+  ;; holds the results of layout-cmds, and report asks for a line on each survivor. Only the compiler's own diagnostic
+  ;; exit 1 refuses a fault, because a compiler that times out (124) or is killed (137) may already have printed it.
+  (def- layout-survivors ((hdr str) (src str) (xs (list (vec any))) (rs (list any)) (bad i64) (report bool)) -> i64 !io
     (if (null xs)
       bad
       (let* ((m (car xs)) (h (replace-only hdr (at m 1) (at m 2))) (weak (replace-only src (at m 3) "1"))
-             (r (layout-build root wd cc h src)) (q (layout-build root wd cc h weak))
-             (ok (and (not (equal h "")) (not (equal weak "")) (not (fx= (at r 0) 0))
-                      (s/contains (at r 2) "static assertion failed") (fx= (at q 0) 0))))
-        (if ok nil (print-err (cat "[FAIL] posix_leaf_s layout " (at m 0) ": with its assertion rc=" (str (at r 0))
-                                   ", without rc=" (str (at q 0)) " " (at q 2))))
-        (layout-survivors root wd cc hdr src (cdr xs) (if ok bad (fx+ bad 1))))))
+             (r (car rs)) (q (cadr rs))
+             (ok (and (not (equal h "")) (not (equal weak "")) (fx= (car r) 1)
+                      (s/contains (nth 2 r) "static assertion failed") (fx= (car q) 0))))
+        (if (or ok (not report)) nil (print-err (cat "[FAIL] posix_leaf_s layout " (at m 0) ": with its assertion rc=" (str (car r))
+                                                     ", without rc=" (str (car q)) " " (nth 2 q))))
+        (layout-survivors hdr src (cdr xs) (cdr (cdr rs)) (if ok bad (fx+ bad 1)) report))))
+
+  ;; Regression for the exact status above, through layout-survivors itself: a synthetic fault whose weakened build passes
+  ;; must survive at 124 and 137 even though the diagnostic is present. Exit 1 is the control, so a broken probe fails too.
+  (def- check-layout-status () -> i64 !io
+    (let* ((xs (list (vec "status probe" "int field;" "long field;" "LAYOUT_TERM")))
+           (good (layout-survivors "int field;\n" "_Static_assert(LAYOUT_TERM, \"layout\");\n" xs
+                                   (list (list 1 "" "error: static assertion failed") (list 0 "" "")) 0 nil))
+           (timeout (layout-survivors "int field;\n" "_Static_assert(LAYOUT_TERM, \"layout\");\n" xs
+                                      (list (list 124 "" "error: static assertion failed") (list 0 "" "")) 0 nil))
+           (killed (layout-survivors "int field;\n" "_Static_assert(LAYOUT_TERM, \"layout\");\n" xs
+                                     (list (list 137 "" "error: static assertion failed") (list 0 "" "")) 0 nil)))
+      (if (and (fx= good 0) (fx= timeout 1) (fx= killed 1))
+        (progn (print "[PASS] posix_leaf_s layout status: exit 1 refuses, 124 and 137 survive despite the diagnostic") 0)
+        (progn (print-err "[FAIL] posix_leaf_s layout status: only exit 1 may refuse a fault") 1))))
 
   ;; The unchanged adapter must compile before a refused fault counts.
-  (def check-layout ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (def check-layout ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((core (sh/path-join root "ext/db_mobile/core")) (hdr (read-file (sh/path-join core "adm_store.h")))
-           (src (read-file (sh/path-join core "adm_store_posix.c"))) (base (layout-build root wd cc hdr src))
+           (src (read-file (sh/path-join core "adm_store_posix.c"))) (base (sh/exec-cmd (layout-argv root wd cc "layout" hdr src) ""))
            (n (len (layout-faults))))
       (cond
+        ((not (fx= (check-layout-status) 0)) 1)
         ((not (fx= (at base 0) 0)) (print-err (cat "[FAIL] posix_leaf_s layout baseline: " (at base 2))) 1)
-        ((not (fx= (layout-survivors root wd cc hdr src (layout-faults) 0) 0)) 1)
+        ((not (fx= (layout-survivors hdr src (layout-faults) (support/batch wd (layout-cmds root wd cc hdr src (layout-faults) 0)) 0 t) 0)) 1)
         (t (print (cat "[PASS] posix_leaf_s layout: " (str n) " changed fields refused, each by its own assertion")) 0))))
 
   ;; Disable both optional APIs after their headers, not via -U before the headers define them. Inject a real
@@ -934,19 +947,21 @@
          "  puts(\"[PASS] posix_leaf_s guarded 24 KiB pthread delete\");\n  return 0;\n}\n"))
 
   ;; Real native and simulated portable builds without sanitizer stack inflation. Link only the delete dependencies.
-  (def check-delete ((root str) (wd str) (cc str)) -> i64 (!io !fs !exec)
+  (def delete-programs ((root str) (wd str) (cc str)) -> (list (vec any)) (!io !fs !fs-ro !exec)
     (let* ((src (sh/path-join wd "delete.c")) (_w (write-file src (delete-probe)))
-           (exe (sh/path-join wd "delete"))
-           (args (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DADM_NO_NATIVE_ENGINE" "-pthread"
-                               "-ffunction-sections" "-fno-jump-tables" "-Wl,--gc-sections"
-                               (cat "-I" (sh/path-join root "ext/db_mobile/core")) src
-                               (sh/path-join wd "pleaf_host.o") "-o" exe)
-                         (support/oracle-objs wd "host")))
-           (a (support/build-run "Linux getdents64" (cons cc args) (list exe (sh/path-join wd "native"))))
-           (b (support/build-run "portable no-fadvise + readdir EIO" (cons cc (cons "-DTEST_PORTABLE" args))
-                         (list exe (sh/path-join wd "portable"))))
+           (program (lambda ((label str) (ccs (list str)) (exe str) (tree str)) -> (vec any)
+                      (vec label
+                           (append ccs
+                             (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DADM_NO_NATIVE_ENGINE" "-pthread"
+                                           "-ffunction-sections" "-fno-jump-tables" "-Wl,--gc-sections"
+                                           (cat "-I" (sh/path-join root "ext/db_mobile/core")) src
+                                           (sh/path-join wd "pleaf_host.o") "-o" (sh/path-join wd exe))
+                                     (support/oracle-objs wd "host")))
+                           (list (sh/path-join wd exe) (sh/path-join wd tree))
+                           "[PASS] posix_leaf_s")))
            (cc23 (sh/sys-which "clang-23"))
-           (c (if cc23 (support/build-run "Clang 23 plain" (cons cc23 args) (list exe (sh/path-join wd "plain23")))
-                (progn (print "[SKIP] posix_leaf_s 24 KiB plain: clang-23 not found") 0))))
-      (fx+ a (fx+ b c))))
+           (c (if cc23 (list (program "Clang 23 plain" (list cc23) "delete_23" "plain23"))
+                (progn (print "[SKIP] posix_leaf_s 24 KiB plain: clang-23 not found") nil))))
+      (cons (program "Linux getdents64" (list cc) "delete_native" "native")
+            (cons (program "portable no-fadvise + readdir EIO" (list cc "-DTEST_PORTABLE") "delete_portable" "portable") c))))
 )

@@ -1,6 +1,6 @@
 ;;; Shared compilation, process and mutation helpers for the POSIX leaf gate.
 (module posix_cases.support
-  (export compile-leaf compile-s-obj oracle-objs build-run mutant-verdict each batch write-mutant commands)
+  (export compile-leaf s-obj-argv oracle-objs build-runs first-bad mutant-verdict each drop-n batch write-mutant commands)
   (import sh :as sh)
   (import str :as s)
 
@@ -12,25 +12,56 @@
                        "--out-obj" (sh/path-join wd (cat name ".o")))
                  ""))
 
-  ;; Compile Typed Alien-S src for tgt into obj (no header); used for leaf mutants and the legacy oracle leaves.
-  (def compile-s-obj ((root str) (src str) (tgt str) (obj str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                       "--file" src "--out-obj" obj)
-                 ""))
+  ;; Command that compiles Typed Alien-S src for tgt into obj (no header), for leaf mutants and the legacy oracle leaves.
+  (def s-obj-argv ((root str) (src str) (tgt str) (obj str)) -> (list str)
+    (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+          "--file" src "--out-obj" obj))
 
   ;; The two legacy oracle objects for tag, in link order.
   (def oracle-objs ((wd str) (tag str)) -> (list str)
     (list (sh/path-join wd (cat "w12f_cleaf_" tag ".o")) (sh/path-join wd (cat "w12l_sleaf_" tag ".o"))))
 
-  ;; Build drv.c + leaf object with flags into exe and run it (optionally under a runner prefix); 0 on [PASS].
-  (def build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
-    (let ((rc (sh/exec-cmd cmd "")))
-      (if (not (fx= (at rc 0) 0))
-        (progn (print-err (cat "[FAIL] " label " build: " (at rc 1) (at rc 2))) 1)
-        (let ((rr (sh/exec-cmd run "")))
-          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] posix_leaf_s"))
-            (progn (print (cat "[PASS] " label ": " (s/trim (at rr 1)))) 0)
-            (progn (print-err (cat "[FAIL] " label " run rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))) 1))))))
+  ;; Build and run the programs #(label build-command run-command pass-text) of every group. All builds end before the
+  ;; first run. Report the programs in order; returns for each group how many did not build, exit 0 and print their
+  ;; pass-text.
+  (def build-runs ((wd str) (groups (list (list (vec any))))) -> (list i64) (!io !fs-ro !exec !actors !try)
+    (let* ((ps (concat-lists groups))
+           (bs (batch wd (each (lambda ((p (vec any))) -> any (at p 1)) ps)))
+           (rs (batch wd (each (lambda ((p (vec any))) -> any (at p 2)) ps))))
+      (group-counts groups bs rs)))
+
+  ;; The elements of every list of xs, in order.
+  (def- concat-lists ((xs (list (list (vec any))))) -> (list (vec any))
+    (if (null xs) nil (append (car xs) (concat-lists (cdr xs)))))
+
+  ;; xs without its first n elements.
+  (def drop-n ((xs (list any)) (n i64)) -> (list any)
+    (if (fx<= n 0) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; The failures of each group, whose build results bs and run results rs follow one another in program order.
+  (def- group-counts ((groups (list (list (vec any)))) (bs (list any)) (rs (list any))) -> (list i64) !io
+    (if (null groups)
+      nil
+      (let* ((bad (program-failures (car groups) bs rs 0)) (n (len (car groups))))
+        (cons bad (group-counts (cdr groups) (drop-n bs n) (drop-n rs n))))))
+
+  ;; Report each program of ps, adding the failures to bad. A program that did not build has a meaningless run result.
+  (def- program-failures ((ps (list (vec any))) (bs (list any)) (rs (list any)) (bad i64)) -> i64 !io
+    (if (null ps)
+      bad
+      (let* ((label (at (car ps) 0)) (b (car bs)) (r (car rs))
+             (ok (and (fx= (car b) 0) (fx= (car r) 0) (s/contains (cadr r) (at (car ps) 3)))))
+        (cond
+          (ok (print (cat "[PASS] " label ": " (s/trim (cadr r)))))
+          ((not (fx= (car b) 0)) (print-err (cat "[FAIL] " label " build: " (cadr b) (nth 2 b))))
+          (t (print-err (cat "[FAIL] " label " run rc=" (str (car r)) ": " (cadr r) (nth 2 r)))))
+        (program-failures (cdr ps) (cdr bs) (cdr rs) (if ok bad (fx+ bad 1))))))
+
+  ;; The output of the first failed result (status stdout stderr) of rs, or nil.
+  (def first-bad ((rs (list any))) -> (? str)
+    (cond ((null rs) nil)
+          ((fx= (car (car rs)) 0) (first-bad (cdr rs)))
+          (t (cat (cadr (car rs)) (nth 2 (car rs))))))
 
   ;; The first stdout line starting with "[MISMATCH]" exactly as printed (untrimmed), or "" when there is none.
   (def- first-mismatch ((out str)) -> str

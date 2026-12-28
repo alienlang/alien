@@ -92,41 +92,50 @@
                        (sh/path-join wd "pleaf_w12f.c") "-o" (sh/path-join wd "w12_plain.o"))
                  ""))
 
-  ;; Link the plain bridge object with leaf object obj and the host oracle leaves into exe; returns the exec result.
-  (def- w12-link ((wd str) (cc str) (obj str) (exe str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (append (list cc (sh/path-join wd "w12_plain.o") obj) (append (support/oracle-objs wd "host") (list "-o" exe)))
-                 ""))
+  ;; Command that links the plain bridge object with leaf object obj and the host oracle leaves into exe.
+  (def- w12-link ((wd str) (cc str) (obj str) (exe str)) -> (list str)
+    (append (list cc (sh/path-join wd "w12_plain.o") obj) (append (support/oracle-objs wd "host") (list "-o" exe))))
 
-  ;; Kill status of one mutant: 0 when its leaf compiles, the bridge links, the raw sys-exec status is exactly 3 (a
-  ;; signal death reports < 0 and fails), the first [MISMATCH] line equals want byte for byte, and no [PASS] is printed.
-  (def- run-mutant ((root str) (wd str) (cc str) (tgt str) (src str) (i i64) (m (vec any))) -> i64 (!io !fs !exec)
-    (let* ((old (at m 1)) (hit (s/index-of src old)) (tag (cat "w12_mut" (str i)))
-           (label (cat "[FAIL] posix_leaf_s leaf mutant " (str i) " (" (at m 0) ")")))
-      (if (or (fx< hit 0) (not (fx= hit (s/last-index-of src old))))
-        (progn (print-err (cat label ": fragment not unique")) 1)
-        (let* ((msrc (sh/path-join wd (cat tag ".aln")))
-               (mobj (sh/path-join wd (cat tag ".o")))
-               (exe (sh/path-join wd tag))
-               (_w (write-file msrc (cat (sub src 0 hit) (at m 2) (sub src (fx+ hit (len old)) (len src)))))
-               (rc (support/compile-s-obj root msrc tgt mobj))
-               (rb (if (fx= (at rc 0) 0) (w12-link wd cc mobj exe) rc)))
-          (cond
-            ((not (fx= (at rc 0) 0)) (progn (print-err (cat label ": leaf compile failed: " (at rc 2))) 1))
-            ((not (fx= (at rb 0) 0)) (progn (print-err (cat label ": bridge link failed: " (at rb 1) (at rb 2))) 1))
-            (t (support/mutant-verdict label (sys-exec (list exe) "") (cat "[MISMATCH] posix_leaf_s " (at m 3)))))))))
+  ;; File of leaf mutant i with suffix ext ("" for the program), and its failure label.
+  (def- lm-file ((wd str) (i i64) (ext str)) -> str (sh/path-join wd (cat "w12_mut" (str i) ext)))
+  (def- lm-label ((m (vec any)) (i i64)) -> str (cat "[FAIL] posix_leaf_s leaf mutant " (str i) " (" (at m 0) ")"))
 
-  ;; Run every mutant in order; returns the number not killed.
-  (def- run-mutants ((root str) (wd str) (cc str) (tgt str) (src str) (xs (list (vec any))) (i i64) (bad i64)) -> i64
-        (!io !fs !exec)
+  ;; Write every leaf mutant of src; returns the number that could not be written.
+  (def- write-lmutants ((wd str) (src str) (xs (list (vec any))) (i i64) (bad i64)) -> i64 (!io !fs)
     (if (null xs)
       bad
-      (run-mutants root wd cc tgt src (cdr xs) (fx+ i 1) (fx+ bad (run-mutant root wd cc tgt src i (car xs))))))
+      (let ((ok (support/write-mutant src (car xs) (lm-file wd i ".aln") (lm-label (car xs) i))))
+        (write-lmutants wd src (cdr xs) (fx+ i 1) (if ok bad (fx+ bad 1))))))
+
+  ;; Number of leaf mutants without a clean leaf compile (cs), a clean bridge link (ls) and the exact kill in run es: exit
+  ;; status 3, the first [MISMATCH] line equal to the wanted one byte for byte, and no [PASS].
+  (def- lmutant-verdicts ((xs (list (vec any))) (cs (list any)) (ls (list any)) (es (list any)) (i i64) (bad i64)) -> i64 !io
+    (if (null xs)
+      bad
+      (let* ((label (lm-label (car xs) i)) (c (car cs)) (l (car ls))
+             (r (cond
+                  ((not (fx= (car c) 0)) (print-err (cat label ": leaf compile failed: " (nth 2 c))) 1)
+                  ((not (fx= (car l) 0)) (print-err (cat label ": bridge link failed: " (cadr l) (nth 2 l))) 1)
+                  (t (support/mutant-verdict label (car es) (cat "[MISMATCH] posix_leaf_s " (at (car xs) 3)))))))
+        (lmutant-verdicts (cdr xs) (cdr cs) (cdr ls) (cdr es) (fx+ i 1) (fx+ bad r)))))
+
+  ;; Build and run every leaf mutant; returns the number not killed.
+  (def- run-mutants ((root str) (wd str) (cc str) (tgt str) (src str) (xs (list (vec any)))) -> i64
+        (!io !fs !fs-ro !exec !actors !try)
+    (let* ((n (len xs)) (bad (write-lmutants wd src xs 0 0))
+           (all (lambda ((f (fn (i64) (list str)))) -> (list any) (support/batch wd (support/commands 0 n f)))))
+      (if (fx> bad 0)
+        bad
+        (let* ((cs (all (lambda ((i i64)) -> (list str) (support/s-obj-argv root (lm-file wd i ".aln") tgt (lm-file wd i ".o")))))
+               (ls (all (lambda ((i i64)) -> (list str) (w12-link wd cc (lm-file wd i ".o") (lm-file wd i "")))))
+               (es (all (lambda ((i i64)) -> (list str) (list (lm-file wd i ""))))))
+          (lmutant-verdicts xs cs ls es 0 0)))))
 
   ;; Require a passing unmutated bridge before testing leaf mutants against the hosted oracles.
   ;; A broken baseline must never count as a kill, even without sanitizers or Valgrind.
-  (def check-mutants ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (def check-mutants ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((rb (w12-plain-obj wd cc))
-           (rl (if (fx= (at rb 0) 0) (w12-link wd cc (sh/path-join wd "pleaf_host.o") (sh/path-join wd "w12_base")) rb))
+           (rl (if (fx= (at rb 0) 0) (sh/exec-cmd (w12-link wd cc (sh/path-join wd "pleaf_host.o") (sh/path-join wd "w12_base")) "") rb))
            (ex (if (fx= (at rl 0) 0) (sys-exec (list (sh/path-join wd "w12_base")) "") (list -999 "" ""))))
       (cond
         ((not (fx= (at rb 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s plain bridge build: " (at rb 2))) 1))
@@ -146,7 +155,7 @@
                                               (append (pm/n-leaf-mutants)
                                                       (append (pm/f-leaf-mutants) (pm/io-leaf-mutants))))))))
                   (all (append ms (append (pst/vec-stat-mutants) (append (pst/reg-mutants) (ps/state-mutants)))))
-                  (bad (run-mutants root wd cc tgt src all 0 0)))
+                  (bad (run-mutants root wd cc tgt src all)))
              (if (fx= bad 0)
                (progn (print (cat "[PASS] posix_leaf_s W12F to W16X leaf mutants: plain bridge build + "
                                   "unmutated baseline raw exit 0 + [PASS]; " (str (len all)) "/" (str (len all))
