@@ -1,0 +1,346 @@
+;;; Signal graphs and voice scheduling for win64_graph_algo_parity_test.aln.
+;;; The library orders a graph with Kosaraju components and a binary heap. Nothing here trusts that
+;;; machinery, though, because a slow oracle below finds cycles by reachability and then rescans every
+;;; node for the smallest one whose dependencies are all placed. Latencies, refusals and voice stealing
+;;; get hand-worked answers, including the wrap of the 32-bit allocation clock.
+
+(import algo_show :as w)
+(import audio_rt.graph :as g)
+(import audio_rt.voice_alloc :as va)
+
+;; Dependencies of every node, by node id.
+(type Deps (list (list i64)))
+
+;; The two parameters every graph here declares: a plain one and a stable feedback one.
+(def- params () -> (list g/GParam)
+  (list (g/make-gparam 0 "amount" 0.0 100.0 1.0 0.0) (g/make-gparam 1 "feedback" -0.5 0.5 0.25 0.9)))
+
+;; Ports naming output zero of each dependency, or the one kernel input when there are none.
+(def- ports ((ds (list i64))) -> (list g/GPort)
+  (if (null ds) (list (g/GIn 0)) (w/each (lambda ((d i64)) -> g/GPort (g/GNodePort d 0)) ds)))
+
+;; One node per dependency list. Delay ids become integer delay lines and the rest stay gains,
+;; with as many channels as they have inputs, so arity is never the reason a graph is refused.
+(def- nodes ((deps Deps) (delays (list i64)) (i i64)) -> (list g/GNode)
+  (if (null deps) nil
+    (let* ((ds (car deps)) (c (if (null ds) 1 (len ds)))
+           (kind (if (member i delays) (g/NDelayInt c 8 0 1) (g/NGain c 0))))
+      (cons (g/make-gnode i (cat "n" (str i)) kind (ports ds)) (nodes (cdr deps) delays (fx+ i 1))))))
+
+;; A whole graph over nodes, ending at the ports given.
+(def- graph ((ns (list g/GNode)) (outs (list g/GPort))) -> g/Graph
+  (g/make-graph "probe" 128 1 (len outs) (list 44100 48000) 4 16 1 nil 0 (params) nil ns outs))
+
+;; A graph described only by dependencies and delay ids, ending at its last node.
+(def- dep-graph ((deps Deps) (delays (list i64))) -> g/Graph
+  (graph (nodes deps delays 0) (if (null deps) nil (list (g/GNodePort (fx- (len deps) 1) 0)))))
+
+;; True when target is reachable from any node of work by following dependencies.
+(def- reaches ((deps Deps) (work (list i64)) (seen (list i64)) (target i64)) -> bool
+  (cond ((null work) nil)
+        ((fx= (car work) target) t)
+        ((member (car work) seen) (reaches deps (cdr work) seen target))
+        (t (reaches deps (append (nth (car work) deps) (cdr work)) (cons (car work) seen) target))))
+
+;; Delay ids that lie on a directed cycle, found one node at a time rather than by components.
+(def- oracle-cyclic ((deps Deps) (delays (list i64))) -> (list i64)
+  (w/keep (lambda ((d i64)) -> bool (reaches deps (nth d deps) nil d)) delays))
+
+;; True when every dependency is already placed.
+(def- all-placed ((ds (list i64)) (done (list i64))) -> bool
+  (or (null ds) (and (not (null (member (car ds) done))) (all-placed (cdr ds) done))))
+
+;; The smallest unplaced node from i on whose dependencies are placed, or -1. A cyclic delay
+;; reads the past, so its own dependencies don't hold it back.
+(def- smallest-ready ((deps Deps) (cyc (list i64)) (done (list i64)) (i i64)) -> i64
+  (cond ((fx>= i (len deps)) -1)
+        ((and (null (member i done)) (or (not (null (member i cyc))) (all-placed (nth i deps) done))) i)
+        (t (smallest-ready deps cyc done (fx+ i 1)))))
+
+;; Slow topological order by repeated rescanning, or nil when no node is ready before the end.
+(def- oracle-topo ((deps Deps) (cyc (list i64)) (done (list i64))) -> (list i64)
+  (if (fx= (len done) (len deps)) (reverse done)
+    (let ((i (smallest-ready deps cyc done 0)))
+      (if (fx< i 0) nil (oracle-topo deps cyc (cons i done))))))
+
+;; Position of x in xs.
+(def- index-of ((xs (list i64)) (x i64) (i i64)) -> i64
+  (if (fx= (car xs) x) i (index-of (cdr xs) x (fx+ i 1))))
+
+;; A permutation of 0..n-1, when step and n share no factor.
+(def- perm ((n i64) (step i64) (i i64)) -> (list i64)
+  (if (fx>= i n) nil (cons (fxmod (fx+ (fx* i step) 7) n) (perm n step (fx+ i 1)))))
+
+;; Dependencies that respect the permutation while leaving several nodes ready at once, since a
+;; node takes its predecessor only sometimes and a node seven places back only sometimes.
+(def- dag-node ((p (list i64)) (i i64)) -> (list i64)
+  (let ((pos (index-of p i 0)))
+    (append (if (and (fx>= pos 1) (not (fx= (fxmod pos 3) 0))) (list (nth (fx- pos 1) p)) nil)
+            (if (and (fx>= pos 7) (fx= (fxmod pos 2) 0)) (list (nth (fx- pos 7) p)) nil)
+            (if (and (fx>= pos 13) (fx= (fxmod pos 5) 1)) (list (nth (fx- pos 13) p)) nil))))
+
+;; Node ids from i to n - 1.
+(def- ids ((i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons i (ids (fx+ i 1) n))))
+
+;; A generated acyclic graph of n nodes whose ids deliberately aren't in topological order.
+(def- dag ((n i64) (step i64)) -> Deps
+  (let ((p (perm n step 0))) (w/each (lambda ((i i64)) -> (list i64) (dag-node p i)) (ids 0 n))))
+
+;; Order the library gives for one generated graph.
+(def- lib-order ((deps Deps)) -> (list i64) (g/topo-order (dep-graph deps nil)))
+
+;; A1. Every node kind, with the input and output counts its declaration promises.
+(def- a1 () -> str
+  (let ((kinds (list (g/NGain 3 0) (g/NMix 4 2) (g/NPan 0) (g/NDcBlock 2 1) (g/NSmooth 0 0.5)
+                     (g/NBiquad 2 3 0) (g/NSvf 8 0 0 (g/SvfBP) (list 1.0)) (g/NDelayInt 2 8 0 1)
+                     (g/NDelayFrac 1 4 0 1) (g/NPolyBlep 1 0) (g/NPolySine 0) (g/NXorshift 7)
+                     (g/NAdsr 0 0 0 0 0) (g/NWaveshaper 5 0 1)
+                     (g/NVoiceBank 8 0 8 0 0 0 0 0 0 (list 0.0)) (g/NComp 2 8 3 0 0 0 0 0)
+                     (g/NLimiter 2 8 4 0 0) (g/NMeter 6 0) (g/NDelayInt 8 8 0 1) (g/NDelayFrac 8 4 0 1))))
+    (w/check "A1 node arities"
+      (w/each (lambda ((k g/NodeKind)) -> (list i64) (list (g/node-kind-ins k) (g/node-kind-outs k))) kinds)
+      (list (list 3 3) (list 8 2) (list 1 2) (list 2 2) (list 0 1) (list 2 2) (list 1 1) (list 2 2)
+            (list 1 1) (list 0 1) (list 0 1) (list 0 1) (list 0 1) (list 5 5) (list 0 2) (list 2 2)
+            (list 2 2) (list 6 2) (list 8 8) (list 8 8)))))
+
+;; A2. Generated acyclic graphs at several sizes, against the rescanning oracle. Their ids run
+;; against the order, so a heap that pops the wrong child can't pass by printing 0, 1, 2, ...
+(def- a2 () -> str
+  (let ((graphs (list (dag 1 1) (dag 2 1) (dag 17 5) (dag 48 29) (dag 65 12) (dag 64 63) nil)))
+    (w/check "A2 topological orders" (w/each lib-order graphs)
+      (w/each (lambda ((d Deps)) -> (list i64) (oracle-topo d nil nil)) graphs))))
+
+;; Graphs with feedback, a self-looping delay, two separate cycles, and cycles with no delay at all.
+(def- cyclic-cases () -> (list (pair Deps (list i64)))
+  (list (cons (list nil (list 3) (list 1) (list 2) (list 7) (list 4 2) (list 6) (list 6)) (list 1 4 6))
+        (cons (list (list 1) (list 0) (list 3) (list 2) (list 0 2) nil) (list 1 3 5))
+        (cons (list (list 2) (list 0) (list 1) nil) nil)
+        (cons (list nil (list 1) (list 0)) nil)
+        (cons (list (list 0) nil) (list 0))
+        (cons (dag 33 10) nil)))
+
+;; The same nodes with fractional delays, so a cycle broken by NDelayFrac is judged too.
+(def- frac-nodes ((deps Deps) (delays (list i64)) (i i64)) -> (list g/GNode)
+  (if (null deps) nil
+    (let* ((ds (car deps)) (c (if (null ds) 1 (len ds)))
+           (kind (if (member i delays) (g/NDelayFrac c 4 0 1) (g/NGain c 0))))
+      (cons (g/make-gnode i (cat "n" (str i)) kind (ports ds)) (frac-nodes (cdr deps) delays (fx+ i 1))))))
+(def- frac-graph ((deps Deps) (delays (list i64))) -> g/Graph
+  (graph (frac-nodes deps delays 0) (if (null deps) nil (list (g/GNodePort (fx- (len deps) 1) 0)))))
+(def- frac-cases () -> (list (pair Deps (list i64)))
+  (list (cons (list (list 1) (list 0)) (list 0))
+        (cons (list (list 0)) (list 0))
+        (cons (list nil (list 2) (list 1)) (list 1))))
+
+;; A3. Only a delay that really lies on a cycle may be split, and the order then treats just those
+;; delays as reads of the past. An acyclic delay in a cyclic graph keeps its dependencies.
+(def- a3 () -> str
+  (let ((cases (cyclic-cases)) (fracs (frac-cases)))
+    (cat (w/check "A3 cyclic delays"
+           (append (w/each (lambda ((c (pair Deps (list i64)))) -> (list i64) (g/graph-cyclic-delays (dep-graph (car c) (cdr c)))) cases)
+                   (w/each (lambda ((c (pair Deps (list i64)))) -> (list i64) (g/graph-cyclic-delays (frac-graph (car c) (cdr c)))) fracs))
+           (append (w/each (lambda ((c (pair Deps (list i64)))) -> (list i64) (oracle-cyclic (car c) (cdr c))) cases)
+                   (w/each (lambda ((c (pair Deps (list i64)))) -> (list i64) (oracle-cyclic (car c) (cdr c))) fracs)))
+         (w/check "A3 feedback orders"
+           (append (w/each (lambda ((c (pair Deps (list i64)))) -> (list i64) (g/topo-order (dep-graph (car c) (cdr c)))) cases)
+                   (w/each (lambda ((c (pair Deps (list i64)))) -> (list i64) (g/topo-order (frac-graph (car c) (cdr c)))) fracs))
+           (append (w/each (lambda ((c (pair Deps (list i64)))) -> (list i64) (oracle-topo (car c) (oracle-cyclic (car c) (cdr c)) nil)) cases)
+                   (w/each (lambda ((c (pair Deps (list i64)))) -> (list i64) (oracle-topo (car c) (oracle-cyclic (car c) (cdr c)) nil)) fracs))))))
+
+;; A chain whose lookahead adds three frames and then four more.
+(def- latency-nodes () -> (list g/GNode)
+  (list (g/make-gnode 0 "src" (g/NGain 1 0) (list (g/GIn 0)))
+        (g/make-gnode 1 "comp" (g/NComp 1 8 3 0 0 0 0 0) (list (g/GNodePort 0 0)))
+        (g/make-gnode 2 "lim" (g/NLimiter 1 8 4 0 0) (list (g/GNodePort 1 0)))))
+
+;; A graph with no nodes and the header given. The numbers are frames, channels in and out,
+;; ring log2, budget E, group G and ceiling, in that order.
+(def- head-graph ((nm str) (x (list i64)) (rates (list i64)) (outs (list g/GPort))) -> g/Graph
+  (g/make-graph nm (car x) (nth 1 x) (nth 2 x) rates (nth 3 x) (nth 4 x) (nth 5 x) nil (nth 6 x)
+                (params) nil nil outs))
+
+;; The same with no outputs.
+(def- head ((nm str) (x (list i64)) (rates (list i64))) -> g/Graph (head-graph nm x rates nil))
+
+;; n copies of kernel input zero.
+(def- in-ports ((n i64)) -> (list g/GPort) (if (fx<= n 0) nil (cons (g/GIn 0) (in-ports (fx- n 1)))))
+
+;; One header rule per graph, starting from a valid control. In particular the ring cases use
+;; budgets that satisfy every other ring clause, so no clause can hide behind another.
+(def- header-cases () -> (list g/Graph)
+  (let ((r (list 44100 48000)))
+    (list (head "probe" (list 128 1 0 4 16 1 0) r)
+          (head "9bad" (list 128 1 0 4 16 1 0) r)
+          (head "_adsp_i_x" (list 128 1 0 4 16 1 0) r)
+          (head "probe" (list 0 1 0 4 16 1 0) r)
+          (head "probe" (list 4097 1 0 4 16 1 0) r)
+          (head "probe" (list 128 -1 0 4 16 1 0) r)
+          (head "probe" (list 128 65 0 4 16 1 0) r)
+          (head "probe" (list 128 1 -1 4 16 1 0) r)
+          (head-graph "probe" (list 128 1 65 4 16 1 0) r (in-ports 65))
+          (head "probe" (list 128 1 0 4 16 1 0) nil)
+          (head "probe" (list 128 1 0 4 16 1 0) (list 48000 48000))
+          (head "probe" (list 128 1 0 4 16 1 0) (list 0))
+          (head "probe" (list 128 1 0 4 16 1 0) (list 384001))
+          (head "probe" (list 128 1 0 3 8 1 0) r)
+          (head "probe" (list 128 1 0 13 16 1 0) r)
+          (head "probe" (list 128 1 0 4 16 0 0) r)
+          (head "probe" (list 128 1 0 4 16 17 0) r)
+          (head "probe" (list 128 1 0 4 17 1 0) r)
+          (head "probe" (list 128 1 0 4 16 1 -1) r))))
+
+;; One node or output rule per graph. The invalid kinds sit on validly named nodes, because a
+;; reserved name short-circuits the node check before the kind is ever read.
+(def- node-cases () -> (list g/Graph)
+  (list (graph (list (g/make-gnode 0 "_sched" (g/NGain 1 0) (list (g/GIn 0)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "9x" (g/NGain 1 0) (list (g/GIn 0)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "same" (g/NGain 1 0) (list (g/GIn 0)))
+                     (g/make-gnode 1 "same" (g/NGain 1 0) (list (g/GIn 0)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 1 "late" (g/NGain 1 0) (list (g/GIn 0)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "wide" (g/NGain 99 0) (list (g/GIn 0)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "none" (g/NGain 0 0) nil)) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "lost" (g/NGain 1 9) (list (g/GIn 0)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "neg" (g/NGain 1 -1) (list (g/GIn 0)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "short" (g/NGain 2 0) (list (g/GIn 0)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "gone" (g/NGain 1 0) (list (g/GNodePort 9 0)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "over" (g/NGain 1 0) (list (g/GIn 4)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "under" (g/NGain 1 0) (list (g/GIn -1)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "port" (g/NGain 1 0) (list (g/GNodePort 0 5)))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "below" (g/NGain 1 0) (list (g/GNodePort 0 -1)))) (list (g/GIn 0)))
+        (graph (latency-nodes) (list (g/GIn 4)))
+        (graph (list (g/make-gnode 0 "d8" (g/NDelayInt 8 8 0 1) (in-ports 8))) (list (g/GIn 0)))
+        (graph (list (g/make-gnode 0 "d9" (g/NDelayInt 9 8 0 1) (list (g/GIn 0)))) (list (g/GIn 0)))
+        (head "probe" (list 128 1 2 4 16 1 0) (list 48000))))
+
+;; A4. Path latency and the exact refusal for each way of breaking it, plus the header, node and
+;; zero-delay cycle refusals, one rule per graph.
+(def- a4 () -> str
+  (let* ((chain (graph (latency-nodes) (list (g/GNodePort 2 0))))
+         (uneven (graph (append (latency-nodes)
+                                (list (g/make-gnode 3 "mix" (g/NMix 2 1) (list (g/GNodePort 0 0) (g/GNodePort 1 0)))))
+                        (list (g/GNodePort 3 0))))
+         (outs (graph (latency-nodes) (list (g/GNodePort 0 0) (g/GNodePort 2 0))))
+         (fed (graph (list (g/make-gnode 0 "echo" (g/NDelayInt 1 8 0 1) (list (g/GNodePort 1 0)))
+                           (g/make-gnode 1 "comp" (g/NComp 1 8 3 0 0 0 0 0) (list (g/GNodePort 0 0))))
+                     (list (g/GNodePort 0 0))))
+         (ring (dep-graph (list (list 2) (list 0) (list 1)) nil)))
+    (cat (w/check "A4 aligned latency" (list (g/graph-violations chain) (g/graph-output-latency chain)
+                                             (g/graph-output-latency fed)) (list nil 7 0))
+         (w/check "A4 refusals"
+           (list (g/graph-violations uneven) (g/graph-violations outs) (g/graph-violations fed) (g/graph-violations ring))
+           (list (list "node 'mix': multi-input node has unequal input path latencies")
+                 (list "graph outputs have unequal path latencies")
+                 (list "node 'echo': lookahead dynamics node cannot feed a cyclic delay path")
+                 (list "graph contains a zero-delay cycle (every feedback cycle must pass through NDelayInt or NDelayFrac)")))
+         (w/check "A4 header rules" (w/each g/graph-violations (header-cases))
+           (let ((nm (list "graph name must be a C identifier not starting with '_adsp_i_'"))
+                 (fr (list "graph max_frames must be in 1 .. 4096"))
+                 (ch (list "graph channel counts must be in 0 .. 64"))
+                 (rt (list "graph rates must be non-empty, unique, in 1 .. 384000"))
+                 (rg (list "graph ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2")))
+             (list nil nm nm fr fr ch ch
+                   (list (car ch) "graph outputs length must equal channels_out") ch
+                   rt rt rt rt rg rg rg rg rg (list "graph ceiling must be non-negative"))))
+         (w/check "A4 node and output rules" (w/each g/graph-violations (node-cases))
+           (list (list "node '_sched': invalid, reserved, or duplicate name")
+                 (list "node '9x': invalid, reserved, or duplicate name")
+                 (list "node 'same': invalid, reserved, or duplicate name")
+                 (list "node 'late': non-sequential id")
+                 (list "node 'wide': NGain chans must be 1..16")
+                 (list "node 'none': NGain chans must be 1..16")
+                 (list "node 'lost': NGain invalid param id")
+                 (list "node 'neg': NGain invalid param id")
+                 (list "node 'short': input count mismatch")
+                 (list "node 'gone': invalid input port")
+                 (list "node 'over': invalid input port")
+                 (list "node 'under': invalid input port")
+                 (list "node 'port': invalid input port")
+                 (list "node 'below': invalid input port")
+                 (list "graph outputs contain an invalid port")
+                 nil (list "node 'd9': NDelayInt chans must be 1..8")
+                 (list "graph outputs length must equal channels_out"))))))
+
+;; Index of the first x in xs, or -1.
+(def- first-at ((xs (list int)) (x int) (i int)) -> int
+  (cond ((null xs) -1) ((= (car xs) x) i) (t (first-at (cdr xs) x (+ i 1)))))
+
+;; Index of the largest modular age, keeping the earlier voice on a tie.
+(def- oldest ((ages (list int)) (clock int) (i int) (best int) (best-age int)) -> int
+  (if (null ages) best
+    (let ((a (mod (- clock (car ages)) 4294967296)))
+      (if (> a best-age) (oldest (cdr ages) clock (+ i 1) i a) (oldest (cdr ages) clock (+ i 1) best best-age)))))
+
+;; The allocation rule written straight from its statement: reuse, then free, then steal the oldest.
+(def- oracle-pick ((notes (list int)) (ages (list int)) (note int) (clock int)) -> int
+  (cond ((null notes) -1)
+        ((>= (first-at notes note 0) 0) (first-at notes note 0))
+        ((>= (first-at notes -1 0) 0) (first-at notes -1 0))
+        (t (oldest ages clock 0 0 -1))))
+
+;; A generated voice bank: some voices free, some notes repeated, stamps spread over the whole word.
+(def- bank ((n i64) (seed i64) (i i64)) -> (pair (list int) (list int))
+  (if (fx>= i n) (cons nil nil)
+    (let* ((rest (bank n seed (fx+ i 1))) (x (fxmod (fx+ (fx* (fx+ i seed) 37) 11) 97)))
+      (cons (cons (if (fx= (fxmod x 5) 0) -1 (fxmod x 23)) (car rest))
+            (cons (mod (* (+ i seed) 2654435761) 4294967296) (cdr rest))))))
+
+;; Picks, visit counts, and the notes a run of allocations leaves behind, for one bank and clock.
+(def- picks ((b (pair (list int) (list int))) (clock int) (notes (list int))) -> (list int)
+  (w/each (lambda ((note int)) -> int (va/va-pick-voice (car b) (cdr b) note clock (len (car b)))) notes))
+
+;; The same picks from the oracle.
+(def- oracle-picks ((b (pair (list int) (list int))) (clock int) (notes (list int))) -> (list int)
+  (w/each (lambda ((note int)) -> int (oracle-pick (car b) (cdr b) note clock)) notes))
+
+;; Allocate notes one after another, advancing the clock, and return the final bank with its clock.
+(def- allocate ((b (pair (list int) (list int))) (clock int) (notes (list int))) -> any
+  (if (null notes) (list (car b) (cdr b) clock)
+    (let ((slot (va/va-pick-voice (car b) (cdr b) (car notes) clock (len (car b)))))
+      (allocate (cons (va/va-assign-at (car b) slot (car notes)) (va/va-set-age (cdr b) slot clock))
+                (va/va-age-next clock) (cdr notes)))))
+
+;; The same run through the oracle, with list updates written out here.
+(def- replace ((xs (list int)) (i int) (x int)) -> (list int)
+  (cond ((null xs) nil) ((= i 0) (cons x (cdr xs))) (t (cons (car xs) (replace (cdr xs) (- i 1) x)))))
+
+;; Oracle allocation run.
+(def- oracle-allocate ((b (pair (list int) (list int))) (clock int) (notes (list int))) -> any
+  (if (null notes) (list (car b) (cdr b) clock)
+    (let ((slot (oracle-pick (car b) (cdr b) (car notes) clock)))
+      (oracle-allocate (cons (replace (car b) slot (car notes)) (replace (cdr b) slot (mod clock 4294967296)))
+                       (mod (+ clock 1) 4294967296) (cdr notes)))))
+
+;; A5. Voice allocation against the rule itself, over generated banks, a full bank whose clock has
+;; just wrapped, ties, and an empty bank. Visit counts are counted by hand from the bounded scans.
+(def- a5 () -> str
+  (let* ((b1 (bank 16 3 0)) (b2 (bank 64 40 0))
+         (full (cons (list 10 11 12 13) (list 4294967290 4294967295 2 7)))
+         (tied (cons (list 1 2 3 4) (list 100 100 90 90)))
+         (want (list 16 21 12 0 30 2))
+         (run (list 30 31 32 33 34 35 30 36 37 38 39 40 41 42 43 44 45 46 47 48)))
+    (cat (w/check "A5 voice picks"
+           (list (picks b1 1000 want) (picks b2 4294967295 want) (picks full 8 (list 11 99))
+                 (picks tied 100 (list 99 2)) (list (va/va-pick-voice nil nil 1 0 0) (va/va-pick-voice (list 1) (list 0) 1 0 0) (va/va-pick-voice nil (list 0) 1 0 1) (va/va-pick-voice (list 1) nil 1 0 1))
+                 (list (va/va-word32 -1) (va/va-age-next 4294967295) (va/va-age-elapsed 8 4294967290)))
+           (list (oracle-picks b1 1000 want) (oracle-picks b2 4294967295 want) (list 1 0)
+                 (list 2 1) (list -1 -1 -1 -1) (list 4294967295 0 14)))
+         (w/check "A5 allocation run" (list (allocate b1 4294967288 run) (allocate full 8 run))
+           (list (oracle-allocate b1 4294967288 run) (oracle-allocate full 8 run)))
+         (w/check "A5 visit counts"
+           (list (va/va-alloc-steps (list 5 6 7) (list 1 2 3) 6 3)
+                 (va/va-alloc-steps (list 5 -1 7) (list 1 2 3) 9 3)
+                 (va/va-alloc-steps (list 5 6 7) (list 1 2 3) 9 3)
+                 (va/va-alloc-steps (list 5 6 7) (list 1 2 3) 9 2) (va/va-alloc-steps nil nil 9 0))
+           (list 2 5 8 5 0))
+         (w/check "A5 limited voice window"
+           (list (va/va-pick-voice (list 5 6 7 8) (list 100 200 300 400) 7 1000 2)
+                 (va/va-pick-voice (list 5 6 7 8) (list 100 200 300 400) 6 1000 2)
+                 (va/va-pick-voice (list 5 6 -1) (list 100 200 300) 9 1000 2)
+                 (va/va-pick-voice (list 5 -1 6) (list 100 200 300) 9 1000 2)
+                 (va/va-pick-voice (list 1 2 3 4) (list 100 100 90 90) 99 100 2)
+                 (va/va-alloc-steps (list 5 6 7 8) (list 1 2 3 4) 7 2)
+                 (va/va-alloc-steps (list 5 6 7 8) (list 1 2 3 4) 5 2))
+           (list 0 1 0 1 0 5 1)))))
+
+;; Print every checked case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (a1) (a2) (a3) (a4) (a5))))
