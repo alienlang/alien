@@ -706,7 +706,7 @@
                           ins op mkind base disp width rsp framed rbp-saved fpm (xav-amir-fn-t2-in-b rt-tbls fn-name) sib-ok))
                  (fpm1 (xav-s3-step-cs-priv-fpm fpm fpm1a ins op rmask wmask xwm rt-tbls))
                  (fpm1u (xav-amir-us-step ins op mkind base disp width rsp framed fpm fpm1 (xav-rt-raw-s-p rt-tbls)))
-                 (fpm1h0 (xav-amir-t2-step ins prev-ins op wmask mkind base disp width rsp framed code-lbls fpm (xav-amir-efx-step ins op mkind base framed fpm (xav-amir-nz-step ins prev-ins op wmask fpm (xav-amir-hp-step ins op wmask r12-borrowed-p fpm fpm1u)))))
+                 (fpm1h0 (xav-amir-pkv-step ins op wmask fpm (xav-amir-t2-step ins prev-ins op wmask mkind base disp width rsp framed code-lbls fpm (xav-amir-efx-step ins op mkind base framed fpm (xav-amir-nz-step ins prev-ins op wmask fpm (xav-amir-hp-step ins op wmask r12-borrowed-p fpm fpm1u))))))
                  (fpm1h (let ((f0 (if (xav-rt-raw-s-p rt-tbls) (xav-amir-fpm-step-xmm fpm (xav-amir-dyn-al-step ins op rsp framed fpm fpm1h0 (at st 11) (at st 12) wmask t) ins op base disp width rsp framed) fpm1h0)))
                           (if (and (fx= op 53) (xav-rt-syscall-dataflow-p rt-tbls)) (put f0 55 1) f0)))
                  (nhr-seed (if (fx= nhr-cs0 nhr-cs3) 0
@@ -1069,9 +1069,10 @@
                       (xav-amir-llbl-clr
                         (if is-pres (xav-fpm-del-mask fpm wcall) (xav-fpm-catch-changed (xav-fpm-del-mask fpm wcall)))
                         (cond (is-pres wcall) ((equal tgt "rt_tail_guard_chk") 0) (t gclr)))))
-             (nfpm1 (xav-amir-t2-step-call (if is-pres keep 49160) tgt
-                      (xav-amir-call-t2-ret-p tgt fpm fn-name idx rt-tbls)
-                      (if is-gc-call nslots 28) fpm nfpm0))
+             (nfpm1 (xav-amir-pkv-step-call (if is-pres keep 49160) tgt (xav-rt-tbl rt-tbls 28 nil) fpm
+                      (xav-amir-t2-step-call (if is-pres keep 49160) tgt
+                        (xav-amir-call-t2-ret-p tgt fpm fn-name idx rt-tbls)
+                        (if is-gc-call nslots 28) fpm nfpm0)))
              (sys-cal (and (stringp tgt) (xav-rt-syscall-callee-p rt-tbls tgt)))
              (nfpm2 (if (xav-rt-raw-s-p rt-tbls) (xav-amir-fpm-call-xmm (xav-amir-dyn-al-call nfpm1 wcall) xset xclr) nfpm1))
              (fx-sm (xav-rt-fpu-xfer-stale-mask rt-tbls tgt))
@@ -2601,7 +2602,7 @@
                                           (xav-amir-compute-fxpar mir-fns (nth 4 form) icache lmod)
                                           (map)))
                               (fn-strpar (if (and (not (null mir-fns)) (null dup-err) (null b-err))
-                                           (xav-amir-compute-strpar mir-fns (nth 4 form) icache lmod code-lbls) (map)))
+                                           (xav-amir-compute-strpar-pkv mir-fns (nth 4 form) icache hmod lmod (cdr (cdr (cdr (cdr (cdr form))))) code-lbls) (map)))
                               (dump-no-tc (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                             (xav-amir-dump-no-tc-p mir-fns)
                                             nil))

@@ -1,0 +1,390 @@
+;;; tools/ir_verify/xa_irv_mir_pkvec.aln -- Packed-vector parameters of x86-64 functions, proven from machine code.
+;;; The word at +8 of a tagged heap object may be a value (a future's result) or a raw length, so the R2-03 checks read
+;;; `lea d, [w - 1]` of a loaded word `w` as a possible pair untag. A runtime vector constructor writes a length there.
+;;; Closed functions get such vectors without a header test, so their proof is interprocedural: a must-dataflow over the
+;;; MIR of every function, solved as a greatest fixed point over the argument registers of all direct calls and jumps.
+;;; Evidence starts only at the result of a runtime vector constructor. It moves through register copies, counted GC
+;;; frame slots and proven parameters. AIR is read only to take proofs away: a function gets none when it is exported,
+;;; named in static data or absent from AIR-L under its exact name.
+;;; A fact says which object a register holds, not what the object contains. Copies are not linked, so a store that may
+;;; reach the header or length word of a vector, or a call that may make one, ends every fact. As elsewhere in the MIR
+;;; checks, heap contents are otherwise trusted. Two kinds of store are assumed harmless (see xav-pkv-clobber-p): a store
+;;; through an address computed from the vector, and an indexed store that would go below its displacement.
+
+;; State word of the dataflow: bits 0..15 GPRs, bits 16..58 frame slots `[rbp - 16 - 8*k]` (`k = 0..42`), bit 59 set
+;; while rbp is the frame pointer of a whole frame. Returns the bit of slot offset `off`, or 0.
+(def- xav-pkv-slot-bit ((off any)) -> i64
+  (if (and (fixnump off) (fx<= off -16) (fx>= off -352) (fx= (fxand off 7) 0))
+    (fxshl 1 (fx+ 16 (fxshr (fx- -16 off) 3)))
+    0))
+
+;; Bytes that the prologue starting at `i` (after its slot-count push) puts below rbp, counting from `d`.
+(def- xav-pkv-depth ((imap xai-inst-vec) (i i64) (n i64) (d i64)) -> i64
+  (if (fx>= i n)
+    d
+    (let* ((ins (at imap i)) (op (car ins)))
+      (cond
+        ((or (fx= op 18) (fx= op 20)) (xav-pkv-depth imap (fx+ i 1) n (fx+ d 8)))
+        ((and (fx= op 12) (equal (xav-i1 ins) 4) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 1048576))
+         (xav-pkv-depth imap (fx+ i 1) n (fx+ d (xav-i2 ins))))
+        (t d)))))
+
+;; Number of slots usable at frame setup `i` (`mov rbp, rsp`): both counted by its slot-count push and allocated.
+(def- xav-pkv-frame-slots ((imap xai-inst-vec) (i i64) (n i64)) -> i64
+  (if (or (fx< i 1) (fx>= (fx+ i 1) n) (not (equal (at imap (fx- i 1)) '(18 5))))
+    0
+    (let* ((h (at imap (fx+ i 1))) (c (xav-i1 h)))
+      (if (not (and (fx= (car h) 20) (fixnump c) (fx>= c 0) (fx<= c 4096)))
+        0
+        (let ((a (fxshr (fx- (xav-pkv-depth imap (fx+ i 2) n 8) 8) 3))) (if (fx< a c) a c))))))
+
+;; Slots usable in the whole function `imap[i..n)`: the minimum over every frame setup and slot-count store, or 0 when
+;; any other instruction reads or writes rbp or rsp, since the frame could then change through another address.
+(def- xav-pkv-usable-slots ((imap xai-inst-vec) (i i64) (n i64) (m i64)) -> i64
+  (if (or (fx>= i n) (fx<= m 0))
+    m
+    (let* ((ins (at imap i)) (op (car ins)) (a (if (pairp (cdr ins)) (xav-i1 ins) nil)))
+      (bind (rm wm _xr _xw) (xav-amir-rw-masks ins)
+        (bind (mk base _disp _w) (xav-amir-mem-info ins)
+          (let* ((touch (or (not (fx= (fxand (fxor rm wm) 48) 0)) (and (not (fx= mk 0)) (or (equal base 4) (equal base 5)))))
+                 (m1 (cond
+                       ((not touch) m)
+                       ((equal ins '(1 5 4)) (let ((f (xav-pkv-frame-slots imap i n))) (if (fx< f m) f m)))
+                       ((or (equal ins '(1 4 5)) (equal ins '(22 4 11)) (equal ins '(18 5)) (equal ins '(19 5))) m)
+                       ((and (or (fx= op 11) (fx= op 12)) (equal a 4) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0)) m)
+                       ((and (fx= op 2) (equal (xav-i2 ins) 5) (not (or (equal a 4) (equal a 5)))) m)
+                       ((and (fx= op 388) (equal (xav-i2 ins) 5) (not (or (equal a 4) (equal a 5)))) m)
+                       ((and (fx= op 142) (equal a 5) (equal (xav-i2 ins) -8))
+                        (let ((c (xav-i3 ins))) (if (and (fixnump c) (fx>= c 0)) (if (fx< c m) c m) 0)))
+                       ((and (or (fx= op 3) (fx= op 142)) (equal a 5) (not (fx= (xav-pkv-slot-bit (xav-i2 ins)) 0))
+                             (not (and (fx= op 3) (or (equal (xav-i3 ins) 4) (equal (xav-i3 ins) 5))))) m)
+                       (t 0))))
+            (xav-pkv-usable-slots imap (fx+ i 1) n m1)))))))
+
+;; State mask of the usable slots of `imap[0..n)` in state position.
+(def- xav-pkv-slot-mask ((imap xai-inst-vec) (n i64)) -> i64
+  (let ((k (xav-pkv-usable-slots imap 0 n 43)))
+    (if (or (fx<= k 0) (fx= k 43)) 0 (fxshl (fx- (fxshl 1 k) 1) 16))))
+
+;; True when `ins` may write the header word `[v - 5]` or the length word `[v + 3]` of a vector that a GPR of mask `g`
+;; holds, so that every fact must end. Through a proven register each byte range that touches the two words counts, with
+;; any index. Through another register, which may be a copy whose fact was lost, only offsets that no 8-aligned or pair
+;; field has. String stores and system calls write through addresses that are not tracked. So may an address computed
+;; into the two words by a constant offset from a proven register.
+;; Assumed, not checked: indexed stores are assumed not to go below their displacement, because normal element stores
+;; `[v + i*w + 11]` have a displacement of 11 or more and an index of unknown sign. No other computed address is
+;; followed. This whole class includes `lea` with an index, register addition or subtraction, any further offset, index or
+;; arithmetic on a register without the fact, and a constant offset that lands outside the two words before a later
+;; displacement leads back into them (`lea r, [v - 5]`, which every inline type test computes, then `[r + 8]`; or
+;; `lea r, [v + 11]`, then `[r - 8]`).
+(def- xav-pkv-clobber-p ((ins list) (g i64)) -> bool
+  (let ((op (car ins)))
+    (case op
+      ((53 54 55 243 244) t)
+      ((11 12 14)
+       (let ((b (if (fx= op 14) (xav-i2 ins) (xav-i1 ins))) (o (if (fx= op 14) (xav-i3 ins) (xav-i2 ins))))
+         (and (not (fx= (fxand g (xav-bitm b)) 0))
+              (or (not (fixnump o)) (let ((d (if (fx= op 12) (fx- 0 o) o))) (and (fx> d -5) (fx< d 11)))))))
+      (else
+       (bind (k _b _d _w) (xav-amir-mem-info ins)
+         (if (or (fx< k 3) (fx= k 6))
+           nil
+           (bind (is-st b d w sib ix _v) (xav-s3-store-info ins)
+             (cond
+               ((not is-st) t)
+               ((or (fx>= d 11) (and (not sib) (fx<= (fx+ d w) -5))) nil)
+               ((not (fx= (fxand g (fxor (xav-bitm b) (if sib (xav-bitm ix) 0))) 0)) t)
+               (t (or (fx= (fxand d 7) 3) (and (fx< w 8) (not (fx= (fxand d 7) 0)))))))))))))
+
+;; The runtime routines that a fact survives. This is an allowlist: any other name, known or not, ends every fact. Each
+;; entry was read in the runtime source and is needed by a library module or an accepted fixture. The constructors fill
+;; only their new object, the writability test stores only to the thread context, and the error routines never return.
+(def- xav-pkv-rt-keeps-p ((tgt str)) -> bool
+  (if (member tgt '("rt_b_u8_vec_make" "rt_b_i32_vec_make" "rt_b_i64_vec_make" "rt_b_f32_vec_make" "rt_b_f64_vec_make"
+                    "rt_x64_wr_slow"
+                    "rt_sb_stack_err" "rt_prim_oob" "rt_err_type" "rt_err_i64_val" "rt_err_i32_rng"))
+    t nil))
+
+;; True when a call of `tgt` leaves the header and length words of every vector alone: a function of this dump with that
+;; proof (value of `known`), or a runtime routine on the allowlist. An indirect call has no name and never does.
+(def- xav-pkv-keeps-p (tgt (known xai-str-set)) -> bool
+  (cond
+    ((not (stringp tgt)) nil)
+    ((has known tgt) (get known tgt))
+    (t (xav-pkv-rt-keeps-p tgt))))
+
+;; True when `imap[i..n)` itself may write such a word, or transfers control to code outside `known` that may.
+(def- xav-pkv-body-clobbers-p ((imap xai-inst-vec) (i i64) (n i64) (l2b xai-str-int-map) (known xai-str-set)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((ins (at imap i)) (op (car ins))
+           (tgt (cond ((and (fx>= op 7) (fx<= op 9)) (xav-i1 ins)) ((or (fx= op 5) (fx= op 6)) (xav-i2 ins)) (t nil))))
+      (if (or (fx= op 59) (fx= op 60) (xav-pkv-clobber-p ins 0)
+              (and (stringp tgt) (not (has known tgt)) (not (has l2b (xav-lbl-key tgt))) (not (xav-pkv-keeps-p tgt known))))
+        t
+        (xav-pkv-body-clobbers-p imap (fx+ i 1) n l2b known)))))
+
+;; `known` with the xav-pkv-keeps-p proof of each function as its value: neither it nor a function it reaches over the
+;; direct calls and jumps `edges` clobbers.
+(def- xav-pkv-keepers ((fents list) (icache map) (edges map) (known xai-str-set)) -> xai-str-set
+  (let* ((bad0 (xav-list-fold
+                 (lambda ((m xai-str-set) fe) -> xai-str-set
+                   (let* ((nm (str (nth 0 fe))) (ir (if (has icache nm) (get icache nm) (xav-index-fn (nth 4 fe)))))
+                     (if (xav-pkv-body-clobbers-p (nth 1 ir) 0 (nth 0 ir) (nth 4 ir) known) (put m nm t) m)))
+                 (map) fents))
+         (callers (map-fold
+                    (lambda ((m map) (k str) (cs list)) -> map
+                      (xav-list-fold (lambda ((m1 map) (c str)) -> map (put m1 c (cons k (get-or m1 c nil)))) m cs))
+                    (map) edges))
+         (bad (xav-fxpar-bfs (map-keys bad0) nil callers bad0)))
+    (map-fold (lambda ((m xai-str-set) (k str) _t) -> xai-str-set (put m k (not (has bad k)))) (map) known)))
+
+;; State after non-call `ins`: a written register loses its fact and a stored slot takes that of the stored register.
+;; `mov` and slot reloads carry facts. Slots count only from a frame setup until something raises rsp or rewrites rbp:
+;; a slot below rsp may be overwritten by any call. Pushes write below every usable slot. A store that may reach a
+;; header or length word leaves only the frame bit.
+(def- xav-pkv-step ((ins list) (st0 i64) (sm i64)) -> i64
+  (let* ((op (car ins)) (st (if (xav-pkv-clobber-p ins (fxand st0 65535)) (fxand st0 576460752303423488) st0))
+         (wm (xav-gpr-write-superset ins)) (g (fxand st 65535))
+         (g1 (fxand g (fxand (fxxor wm 65535) 65487)))
+         (setup (equal ins '(1 5 4)))
+         (down (or (fx= op 19) (not (fx= (fxand wm 32) 0)) (equal ins '(1 4 5)) (and (fx= op 11) (equal (xav-i1 ins) 4))))
+         (f1 (cond (setup (if (fx> sm 0) 576460752303423488 0)) (down 0) (t (fxand st 576460752303423488))))
+         (s (if (or setup down (fx= f1 0)) 0 (fxand st sm)))
+         (stored (if (and (or (fx= op 3) (fx= op 142)) (equal (xav-i1 ins) 5)) (fxand (xav-pkv-slot-bit (xav-i2 ins)) sm) 0))
+         (s1 (fxand s (fxxor stored sm))))
+    (fxor f1
+      (cond
+        ((and (fx= op 1) (not (fx= (fxand g (xav-bitm (xav-i2 ins))) 0)))
+         (fxor (fxor g1 (fxand (xav-bitm (xav-i1 ins)) 65487)) s1))
+        ((and (fx= op 2) (equal (xav-i2 ins) 5) (not (fx= (fxand s (xav-pkv-slot-bit (xav-i3 ins))) 0)))
+         (fxor (fxor g1 (fxand (xav-bitm (xav-i1 ins)) 65487)) s1))
+        ((and (fx= op 3) (not (fx= f1 0)) (not (fx= (fxand g (xav-bitm (xav-i3 ins))) 0))) (fxor g1 (fxor s1 stored)))
+        (t (fxor g1 s1))))))
+
+;; True when a call of `tgt` returns a packed vector: a runtime constructor that this dump does not define itself.
+(def- xav-pkv-ctor-p (tgt (known xai-str-set)) -> bool
+  (and (stringp tgt) (not (has known tgt))
+       (if (member tgt '("rt_b_u8_vec_make" "rt_b_i32_vec_make" "rt_b_i64_vec_make" "rt_b_f32_vec_make" "rt_b_f64_vec_make"))
+         t nil)))
+
+;; State after a call of `tgt` (nil when indirect). Only registers that every callee preserves keep their facts; the
+;; usable slots are all counted ones, which a collection updates. No fact survives a call that may write a length.
+(def- xav-pkv-step-call (tgt (st i64) (known xai-str-set)) -> i64
+  (let ((km (cond ((not (xav-pkv-keeps-p tgt known)) 0) ((equal tgt "rt_x64_wr_slow") 62463)
+                  ((xav-rt-fpx-pa-p tgt) 65535) (t 49160))))
+    (fxor (fxand st (if (fx= km 0) 576460752303423488 (fxor km 1152921504606781440))) (if (xav-pkv-ctor-p tgt known) 1 0))))
+
+;; Direct transfer to `tgt` in state `st`: its parameters keep only the argument registers that hold a proven vector.
+(def- xav-pkv-xfer (tgt (st i64) (known xai-str-set) (has-ec xai-str-set) (cand xai-str-int-map) (qb list)
+                        (inq xai-str-set) (live xai-str-set))
+  -> (values xai-str-int-map list xai-str-set xai-str-set)
+  (if (not (and (stringp tgt) (has known tgt)))
+    (values cand qb inq live)
+    (bind (c1 qb1 inq1) (xav-fxpar-shrink tgt (fxand st 966) cand has-ec qb inq)
+      (values c1 qb1 inq1 (put live tgt t)))))
+
+;; Run instructions `i..e` of one block: `(values stopped state cand qb inq live)`, `stopped` after a trap call.
+(def- xav-pkv-exec ((i i64) (e i64) (imap xai-inst-vec) (st i64) (sm i64) (known xai-str-set) (has-ec xai-str-set)
+                    (cand xai-str-int-map) (qb list) (inq xai-str-set) (live xai-str-set))
+  -> (values bool i64 xai-str-int-map list xai-str-set xai-str-set)
+  (if (fx>= i e)
+    (values nil st cand qb inq live)
+    (let* ((ins (at imap i)) (op (car ins)))
+      (cond
+        ((fx= op 9)
+         (let ((tgt (xav-i1 ins)))
+           (if (xav-trap-label-p tgt)
+             (values t 0 cand qb inq live)
+             (bind (c1 qb1 inq1 live1) (xav-pkv-xfer tgt st known has-ec cand qb inq live)
+               (xav-pkv-exec (fx+ i 1) e imap (xav-pkv-step-call tgt st known) sm known has-ec c1 qb1 inq1 live1)))))
+        ((fx= op 59) (xav-pkv-exec (fx+ i 1) e imap (xav-pkv-step-call nil st known) sm known has-ec cand qb inq live))
+        (t (xav-pkv-exec (fx+ i 1) e imap (xav-pkv-step ins st sm) sm known has-ec cand qb inq live))))))
+
+;; Must-dataflow worklist of one function; `ok` is nil on a malformed CFG or exhausted `steps`.
+(def- xav-pkv-fn-wl ((wl xai-int-list) (cfg vec) (sm i64) (known xai-str-set) (has-ec xai-str-set) (inm vec)
+                     (cand xai-str-int-map) (qb list) (inq xai-str-set) (live xai-str-set) (steps i64))
+  -> (values bool xai-str-int-map list xai-str-set xai-str-set)
+  (cond
+    ((null wl) (values t cand qb inq live))
+    ((fx<= steps 0) (values nil cand qb inq live))
+    (t
+     (let* ((b (car wl)) (nb (at cfg 0)) (rng (at (at cfg 1) b)) (s (car rng)) (e (cdr rng)))
+       (if (fx>= s e)
+         (bind (inm1 wl1) (if (fx< (fx+ b 1) nb) (xav-fxpar-push (fx+ b 1) (at inm b) inm (cdr wl)) (values inm (cdr wl)))
+           (xav-pkv-fn-wl wl1 cfg sm known has-ec inm1 cand qb inq live (fx- steps 1)))
+         (bind (stop st1 c1 qb1 inq1 live1) (xav-pkv-exec s e (at cfg 2) (at inm b) sm known has-ec cand qb inq live)
+           (if stop
+             (xav-pkv-fn-wl (cdr wl) cfg sm known has-ec inm c1 qb1 inq1 live1 (fx- steps 1))
+             (let* ((last (at (at cfg 2) (fx- e 1))) (lop (car last))
+                    (tgt (cond ((or (fx= lop 7) (fx= lop 8)) (xav-i1 last)) ((or (fx= lop 5) (fx= lop 6)) (xav-i2 last)) (t nil)))
+                    (out (and (stringp tgt) (not (has (at cfg 4) (xav-lbl-key tgt))))))
+               (bind (c2 qb2 inq2 live2)
+                 (if out (xav-pkv-xfer tgt st1 known has-ec c1 qb1 inq1 live1) (values c1 qb1 inq1 live1))
+                 (bind (succs _jt err _d)
+                   (xav-amir-block-succs b nb (at cfg 1) (at cfg 2) (at cfg 3) (at cfg 4) (at cfg 5) (at cfg 6) (at cfg 7))
+                   (if (not (null err))
+                     (values nil c2 qb2 inq2 live2)
+                     (bind (inm1 wl1) (xav-fxpar-push-all succs st1 inm (cdr wl))
+                       (xav-pkv-fn-wl wl1 cfg sm known has-ec inm1 c2 qb2 inq2 live2 (fx- steps 1))))))))))))))
+
+;; Analyze caller `fe` with its own parameters as `cand` has them. When it cannot be analyzed, its callees lose theirs.
+(def- xav-pkv-run-caller (fe (icache map) (edges map) (known xai-str-set) (has-ec xai-str-set)
+                             (cand xai-str-int-map) (qb list) (inq xai-str-set))
+  -> (values xai-str-int-map list xai-str-set list)
+  (let* ((fnm (nth 0 fe)) (ir (if (has icache fnm) (get icache fnm) (xav-index-fn (nth 4 fe))))
+         (n (nth 0 ir)) (imap (nth 1 ir)) (nb (nth 3 ir)) (l2b (nth 4 ir)) (has-jt (fx= (xav-list-len fe) 6)))
+    (if (fx<= nb 0)
+      (values cand qb inq nil)
+      (bind (jok _je jm _cl) (if has-jt (xav-amir-build-jtbl-map (nth 5 fe) l2b fnm (map) (map)) (values t nil (map) nil))
+        (let* ((addr-m (xav-eq-addr-blks imap 0 n l2b (map)))
+               (roots (if (has addr-m 0) (map-keys addr-m) (cons 0 (map-keys addr-m))))
+               (cfg (vec nb (nth 2 ir) imap (nth 5 ir) l2b fnm has-jt (if jok jm (map)))))
+          (bind (ok c1 qb1 inq1 live)
+            (xav-pkv-fn-wl roots cfg (xav-pkv-slot-mask imap n) known has-ec
+              (xav-fxpar-seed-roots roots addr-m (fxand (get-or cand fnm 0) 966) (vec-make nb nil)) cand qb inq (map)
+              (fx+ 1000 (fx* 64 nb)))
+            (if ok
+              (values c1 qb1 inq1 (map-keys live))
+              (bind (c2 qb2 inq2) (xav-fxpar-zero-callees (get-or edges fnm nil) known c1 has-ec qb1 inq1)
+                (values c2 qb2 inq2 nil)))))))))
+
+;; Greatest fixed point over all callers: a caller runs again whenever its own parameters shrink. `(map)` when `steps`
+;; run out. Also returns the calls that reachable code makes.
+(def- xav-pkv-mod-wl ((qf list) (qb list) (inq xai-str-set) (fmap map) (icache map) (edges map) (known xai-str-set)
+                      (has-ec xai-str-set) (cand xai-str-int-map) (live-e map) (steps i64)) -> (values xai-str-int-map map)
+  (cond
+    ((and (null qf) (null qb)) (values cand live-e))
+    ((fx<= steps 0) (values (map) (map)))
+    ((null qf) (xav-pkv-mod-wl (reverse qb) nil inq fmap icache edges known has-ec cand live-e steps))
+    (t
+     (let ((u (car qf)))
+       (bind (c1 qb1 inq1 ts) (xav-pkv-run-caller (get fmap u) icache edges known has-ec cand qb (del inq u))
+         (xav-pkv-mod-wl (cdr qf) qb1 inq1 fmap icache edges known has-ec c1 (put live-e u ts) (fx- steps 1)))))))
+
+;; Add every symbol and string in `stk` to `acc`, with the code labels that a static closure record name stands for.
+(def- xav-pkv-atoms ((stk list) (acc xai-str-set)) -> xai-str-set
+  (if (null stk)
+    acc
+    (let ((x (car stk)))
+      (if (pairp x)
+        (xav-pkv-atoms (cons (car x) (cons (cdr x) (cdr stk))) acc)
+        (let ((nm (xav-air-id x)))
+          (xav-pkv-atoms (cdr stk)
+            (if (stringp nm) (xav-fxpar-put-strs (xav-sclo-code-lbls nm) (put (put acc nm t) (str x) t)) acc)))))))
+
+;; Names in AIR module `m` that code outside its call graph may enter: escape-attributed functions and every name in a
+;; top-level form that is no function (static data, tables, relocations, exports).
+(def- xav-pkv-open-names (m (acc xai-str-set)) -> xai-str-set
+  (if (not (and (pairp m) (pairp (cdr m))))
+    acc
+    (xav-list-fold
+      (lambda ((s xai-str-set) it) -> xai-str-set
+        (if (not (and (pairp it) (equal (xav-air-id (car it)) "func") (pairp (cdr it))))
+          (xav-pkv-atoms (list it) s)
+          (let* ((b0 (if (fx>= (xav-list-len it) 6) (nth 5 it) nil))
+                 (fa (if (and (pairp b0) (equal (xav-air-id (car b0)) "attrs")) (cdr b0) nil))
+                 (nm (xav-air-id (nth 1 it))))
+            (if (and (stringp nm)
+                     (xav-list-fold (lambda ((hit bool) (key str)) -> bool (or hit (xav-air-list-has-id-p fa key)))
+                       nil '("export" "export-c" "isr" "acr-preempt" "entry" "ffi-export" "abi-entry" "no-tc")))
+              (put s nm t) s))))
+      acc (cdr (cdr m)))))
+
+;; Add to `acc` every function or static closure that `imap[i..n)` names in anything but a label or direct transfer.
+(def- xav-pkv-mir-refs ((imap xai-inst-vec) (i i64) (n i64) (acc xai-str-set)) -> xai-str-set
+  (if (fx>= i n)
+    acc
+    (let* ((ins (at imap i)) (op (car ins)))
+      (xav-pkv-mir-refs imap (fx+ i 1) n
+        (if (or (fx= op 0) (and (fx>= op 5) (fx<= op 9))) acc
+          (xav-list-fold (lambda ((s xai-str-set) x) -> xai-str-set (if (stringp x) (xav-pkv-atoms (list x) s) s)) acc (cdr ins)))))))
+
+;; AIR-L name of each MIR label of `raw-fns` (its `air-fn` evidence, else the label itself). There is no positional
+;; guess: a label whose name AIR-L lacks, or that shares its name with another label, gets no entry.
+(def- xav-pkv-air-names ((raw-fns list) (afn-map map)) -> (map str str)
+  (let* ((nms (xav-list-fold
+                (lambda ((m (map str str)) fe) -> (map str str)
+                  (let* ((lbl (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil)) (k (if (pairp fe) (xav-list-len fe) 0))
+                         (ev (cond ((fx>= k 7) (nth 6 fe)) ((and (fx= k 6) (pairp (nth 5 fe)) (eq (car (nth 5 fe)) 'ev)) (nth 5 fe)) (t nil)))
+                         (tag (if (pairp ev) (xav-t2-find-air-fn-tag ev) nil))
+                         (nm (if (stringp tag) tag lbl)))
+                    (if (and (stringp lbl) (stringp nm) (has afn-map nm)) (put m lbl nm) m)))
+                (map) raw-fns))
+         (uses (map-fold (lambda ((m xai-str-int-map) (_l str) (nm str)) -> xai-str-int-map (put m nm (fx+ (get-or m nm 0) 1)))
+                 (map) nms)))
+    (map-fold (lambda ((m (map str str)) (l str) (nm str)) -> (map str str) (if (fx= (get-or uses nm 0) 1) (put m l nm) m)) (map) nms)))
+
+;; Argument GPRs of each function that hold a packed vector at every entry. Functions that anything but a direct
+;; transfer of this dump may enter are never proven, nor are those that no reachable call reaches.
+;; `extra` holds the dump elements after its functions, whose names count as static data. Bit 16 marks a function whose
+;; call leaves headers and lengths alone (xav-pkv-keepers), bit 17 any other; the map is empty when no mask is proven.
+(def xav-pkv-param-masks ((fents list) (raw-fns list) (icache map) hmod lmod (extra list)) -> xai-str-int-map
+  (let* ((afns (if (pairp lmod) (xav-t2-lmod-funcs lmod) nil))
+         (fmap (xav-list-fold (lambda ((m map) fe) -> map (if (and (pairp fe) (stringp (nth 0 fe))) (put m (nth 0 fe) fe) m)) (map) fents))
+         (known0 (map-fold (lambda ((m xai-str-set) (k str) _fe) -> xai-str-set (put m k t)) (map) fmap)))
+    (if (or (null fents) (null afns))
+      (map)
+      (bind (ataken edges nsc) (xav-fxpar-scan-all fents icache known0 (map) (map) (map))
+        (let* ((known (xav-pkv-keepers fents icache edges known0))
+               (nms (xav-pkv-air-names raw-fns (xav-fxpar-air-fn-map afns (map))))
+               (open0 (xav-pkv-atoms (list extra) (xav-pkv-open-names hmod (xav-pkv-open-names lmod (map)))))
+               (open (xav-list-fold
+                       (lambda ((m xai-str-set) fe) -> xai-str-set
+                         (let ((ir (if (has icache (str (nth 0 fe))) (get icache (str (nth 0 fe))) (xav-index-fn (nth 4 fe)))))
+                           (xav-pkv-mir-refs (nth 1 ir) 0 (nth 0 ir) m)))
+                       open0 fents))
+               (root-p (lambda ((k str)) -> bool
+                         (or (not (has nms k)) (has open k) (has open (get-or nms k k)) (has ataken k) (not (has nsc k))
+                             (xav-env-ext-entry-p k) (xav-amir-top-entry-lbl-p k) (not (xav-str-starts-with-p k "xfn_"))
+                             (equal k "xfn_main") (equal (get-or nms k k) "main") (equal (get-or nms k k) "xa-cli-main"))))
+               (roots (map-fold (lambda ((m xai-str-set) (k str) _t) -> xai-str-set (if (funcall root-p k) (put m k t) m)) (map) known))
+               (cand0 (map-fold (lambda ((m xai-str-int-map) (k str) _t) -> xai-str-int-map (if (has roots k) m (put m k 966))) (map) known))
+               (has-ec (map-fold (lambda ((m xai-str-set) (k str) _c) -> xai-str-set (put m k t)) (map) edges))
+               (q0 (map-keys has-ec)))
+          (bind (res live-e) (xav-pkv-mod-wl q0 nil has-ec fmap icache edges known has-ec cand0 (map) (fx+ 256 (fx* 64 (fx+ 1 (xav-list-len q0)))))
+            (let* ((reach (xav-fxpar-bfs (map-keys roots) nil live-e roots))
+                   (pm (map-fold (lambda ((m xai-str-int-map) (k str) (v i64)) -> xai-str-int-map (if (and (fx> v 0) (has reach k)) (put m k v) m))
+                         (map) res)))
+              (if (fx= (map-len pm) 0)
+                pm
+                (map-fold (lambda ((m xai-str-int-map) (k str) (kp bool)) -> xai-str-int-map (put m k (fxor (get-or m k 0) (if kp 65536 131072))))
+                  pm known)))))))))
+
+;; `strp` (xav-amir-compute-strpar masks) with the packed-vector masks in bits 32..47 and the call marks in bits 48, 49.
+(def xav-pkv-merge ((strp xai-str-int-map) (pkv xai-str-int-map)) -> xai-str-int-map
+  (map-fold (lambda ((m xai-str-int-map) (k str) (v i64)) -> xai-str-int-map (put m k (fxor (get-or m k 0) (fxshl v 32)))) strp pkv))
+
+;; GPRs holding a proven packed vector (`fpm[57]`).
+(def xav-fpm-pkv ((fpm xai-fp-map)) -> i64
+  (if (fx= (map-len fpm) 0) 0 (get-or fpm 57 0)))
+
+;; `fpm` with its packed-vector mask replaced by `m`; key 57 is omitted when `m == 0`.
+(def xav-fpm-pkv-put ((fpm xai-fp-map) (m i64)) -> xai-fp-map
+  (cond
+    ((not (fx= m 0)) (if (fx= (get-or fpm 57 0) m) fpm (put fpm 57 m)))
+    ((has fpm 57) (del fpm 57))
+    (t fpm)))
+
+;; Packed-vector mask after `ins` (GPR writes `wmask`): written registers drop out and only `mov d, s` copies the fact.
+;; A store that may reach a header or length word ends all facts.
+(def xav-amir-pkv-step ((ins list) (op i64) (wmask i64) (fpm xai-fp-map) (fpm-out xai-fp-map)) -> xai-fp-map
+  (let ((m0 (xav-fpm-pkv fpm)))
+    (if (or (fx= m0 0) (xav-pkv-clobber-p ins m0))
+      (if (fx= m0 0) fpm-out (xav-fpm-pkv-put fpm-out 0))
+      (let ((m1 (fxand m0 (fxand (fxxor wmask 65535) 65535))))
+        (xav-fpm-pkv-put fpm-out
+          (if (and (fx= op 1) (not (fx= (fxand m0 (xav-bitm (xav-i2 ins))) 0)))
+            (fxor m1 (fxand (xav-bitm (xav-i1 ins)) 65487))
+            m1))))))
+
+;; Packed-vector mask after a call of `tgt` that preserves GPRs `keep-m`: empty when the callee may write a header or
+;; length word. `strp0` is the table of xav-pkv-merge, alone or as the car of a pair.
+(def xav-amir-pkv-step-call ((keep-m i64) tgt strp0 (fpm xai-fp-map) (fpm-out xai-fp-map)) -> xai-fp-map
+  (let ((m0 (xav-fpm-pkv fpm)))
+    (if (fx= m0 0)
+      fpm-out
+      (let* ((strp (if (pairp strp0) (car strp0) strp0))
+             (mark (if (or (null strp) (not (stringp tgt))) 0 (fxand (fxshr (get-or strp tgt 0) 48) 3)))
+             (keeps (or (fx= mark 1) (and (fx= mark 0) (xav-pkv-keeps-p tgt (map))))))
+        (xav-fpm-pkv-put fpm-out (if keeps (fxand m0 keep-m) 0))))))

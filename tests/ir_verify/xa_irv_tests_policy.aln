@@ -2487,7 +2487,7 @@
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)
         (values nil 0 0 erru)
-        (bind (okv errv) (xav-run-vscr-unit-tests)
+        (bind (okv errv) (let ((e (xav-pkt-unit-err))) (if (null e) (xav-run-vscr-unit-tests) (values nil e)))
           (if (null okv)
             (values nil 0 0 errv)
             (bind (okp np errp) (xav-run-pol-pos-loop poss rt-a rt-b 0)

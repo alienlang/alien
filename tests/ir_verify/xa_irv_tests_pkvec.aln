@@ -1,0 +1,306 @@
+;;; tests/ir_verify/xa_irv_tests_pkvec.aln -- MIR fixtures for packed-vector parameters (xa_irv_mir_pkvec.aln).
+;;; Each dump has a root `xfn_main`, the tested callee `xfn_cal` and `xfn_pks`, a leaf that reads its fourth argument.
+;;; The callee loads the word at [v + 3], subtracts one and passes the result on. That is a length only when `v` is a
+;;; packed vector at every call and nothing has rewritten its header or length word since its constructor; otherwise it
+;;; may be an untagged pair pointer and the transfer must be rejected. The AIR functions claim nothing: the proof has to
+;;; come from the instructions.
+
+;; AIR-L (or AIR-H) function `nm` with attributes `fa`.
+(def- xav-pkt-air ((nm str) (fa list)) -> list
+  (list 'func nm '((v val) (k val)) '-> '(val) (cons 'attrs fa) '(block entry () (ret k))))
+
+;; Option `k` of alist `opts`, or nil.
+(def- xav-pkt-opt ((opts list) k) (let ((p (assoc k opts))) (if (null p) nil (cdr p))))
+
+;; Dump of the functions `fns` (rows `(name insts)`, or `(name insts slots)` when not 1) and the sink. Options: `items`
+;; and `hitems` are extra top-level forms of AIR-L and AIR-H, `export` and `hexport` name exported functions, `rename` is
+;; `(label air-name)`.
+(def- xav-pkt-dump ((fns list) (opts list)) -> list
+  (let* ((rows (append fns '(("xfn_pks" ((0 "xfn_pks") (28 1 1) (16 0 "rt_val_t") (21))))))
+         (ex (xav-pkt-opt opts 'export)) (hx (xav-pkt-opt opts 'hexport)) (rn (xav-pkt-opt opts 'rename))
+         (airs (xav-list-fold
+                 (lambda ((acc list) (row list)) -> list
+                   (let ((nm (str (nth 0 row))))
+                     (cons (xav-pkt-air (if (equal nm (car rn)) (nth 1 rn) nm) (if (equal nm (car ex)) '(export) nil)) acc)))
+                 nil (reverse rows)))
+         (hmod (if (and (null (xav-pkt-opt opts 'hitems)) (null hx)) nil
+                 (append (list 'air-module "h") (append (xav-pkt-opt opts 'hitems) (list (xav-pkt-air (if (null hx) "xfn_h" (car hx)) (if (null hx) nil '(export)))))))))
+    (list 'xa-air-mir-dump "air-m4b-o2" hmod (append (list 'air-module "m") (append (xav-pkt-opt opts 'items) airs))
+      (xav-list-fold (lambda ((acc list) (row list)) -> list (cons (list (nth 0 row) (if (null (cdr (cdr row))) 1 (nth 2 row)) 16 t (nth 1 row)) acc)) nil (reverse rows)))))
+
+;; Framed function row: one counted slot, 24 more bytes, then `mid`.
+(def- xav-pkt-fn ((nm str) (mid list)) -> list
+  (list nm (append (list (list 0 nm) '(18 5) '(1 5 4) '(20 1) '(20 7) '(12 4 24)) (append mid '((1 4 5) (19 5) (21))))))
+
+;; Callee row: `mid` leaves the fourth argument of the sink in rcx.
+(def- xav-pkt-cal ((mid list)) -> list
+  (list "xfn_cal"
+    (append '((0 "xfn_cal") (18 5) (1 5 4) (20 1) (18 3) (12 4 16))
+      (append mid '((4 7 7) (4 6 7) (4 2 7) (9 "xfn_pks") (2 3 5 -16) (1 4 5) (19 5) (21))))))
+
+;; `mov rdi, 40; mov rsi, 0; call maker`: a fresh result of `maker` in rax.
+(def- xav-pkt-make ((maker str)) -> list (list '(4 7 40) '(4 6 0) (list 9 maker)))
+
+;; The usual callee body: `rcx = [rdi + 3] - 1`.
+(def- xav-pkt-len1 () -> list '((2 1 7 3) (12 1 1)))
+
+;; Dump where `xfn_main` runs `mid`, which transfers to `xfn_cal`, and the callee body is the usual one.
+(def- xav-pkt-main ((mid list) (opts list)) -> list
+  (xav-pkt-dump (list (xav-pkt-fn "xfn_main" mid) (xav-pkt-cal (xav-pkt-len1))) opts))
+
+;; Dump whose root has a running slot count (stored again before the allocation), keeps the vector in its second slot at
+;; -24 and passes the slot at `off`.
+(def- xav-pkt-running ((off i64)) -> list
+  (xav-pkt-dump
+    (list (list "xfn_main"
+            (append '((0 "xfn_main") (18 5) (1 5 4) (20 2) (20 7) (20 7) (12 4 8))
+              (append (xav-pkt-make "rt_b_i32_vec_make")
+                (append '((3 5 -24 0) (142 5 -8 2))
+                  (append (xav-pkt-make "rt_b_i32_vec_make") (append (list (list 2 7 5 off)) '((4 6 0) (9 "xfn_cal") (1 4 5) (19 5) (21)))))))
+            3)
+          (xav-pkt-cal (xav-pkt-len1))) nil))
+
+;; Direct call of `xfn_cal` with the fresh result of `maker`.
+(def- xav-pkt-direct ((maker str)) -> list (append (xav-pkt-make maker) '((1 7 0) (4 6 0) (9 "xfn_cal"))))
+
+;; Dump where a good call reaches the callee body `mid`.
+(def- xav-pkt-body ((mid list)) -> list
+  (xav-pkt-dump (list (xav-pkt-fn "xfn_main" (xav-pkt-direct "rt_b_i32_vec_make")) (xav-pkt-cal mid)) nil))
+
+;; Dump where the vector waits in a counted slot of `xfn_main` while `mid` runs, next to the functions `fns`.
+(def- xav-pkt-held ((mid list) (fns list)) -> list
+  (xav-pkt-dump
+    (append
+      (list (xav-pkt-fn "xfn_main"
+              (append (xav-pkt-make "rt_b_i32_vec_make") (append '((3 5 -16 0)) (append mid '((2 7 5 -16) (4 6 0) (9 "xfn_cal"))))))
+            (xav-pkt-cal (xav-pkt-len1)))
+      fns)
+    nil))
+
+;; Leaf `nm` that runs `mid` on its first argument and returns nil.
+(def- xav-pkt-leaf ((nm str) (mid list)) -> list (list nm (append (list (list 0 nm)) (append mid '((4 0 7) (21))))))
+
+;; Accepted: the vector waits in a slot while each constructor runs, or while a function runs that may end in each error
+;; routine of the allowlist.
+(def- xav-pkt-pos-allowed () -> list
+  (append
+    (xav-list-fold
+      (lambda ((acc list) maker) -> list
+        (cons (list (cat "x64-pos-pkvec-held-over-" (str maker)) nil (xav-pkt-held (xav-pkt-make (str maker)) nil)) acc))
+      nil '("rt_b_u8_vec_make" "rt_b_i32_vec_make" "rt_b_i64_vec_make" "rt_b_f32_vec_make" "rt_b_f64_vec_make"))
+    (xav-list-fold
+      (lambda ((acc list) trap) -> list
+        (cons (list (cat "x64-pos-pkvec-held-over-check-" (str trap)) nil
+                (xav-pkt-held '((1 7 0) (9 "xfn_chk")) (list (xav-pkt-leaf "xfn_chk" (list '(10 7 7) (list 5 "e" trap))))))
+          acc))
+      nil '("rt_sb_stack_err" "rt_prim_oob" "rt_err_type" "rt_err_i64_val" "rt_err_i32_rng"))))
+
+;; Accepted: every constructor, and the vector passed through copies, a counted slot, a forwarding function, two
+;; constructors that join, a second call and a recursive callee. Element stores, the inline type test, a call of a
+;; function that only stores elements and each routine on the allowlist keep the proof.
+(def xav-pol-pos-pkvec-cases () -> list
+  (append (xav-pkt-pos-allowed) (xav-pkt-pos-plain)))
+
+;; Accepted fixtures that are not generated from a list of routine names.
+(def- xav-pkt-pos-plain () -> list
+  (let ((mk (lambda ((stem str) (d list)) -> list (list (cat "x64-pos-pkvec-" stem) nil d)))
+        (vm "rt_b_i32_vec_make"))
+    (list
+      (funcall mk "i32" (xav-pkt-main (xav-pkt-direct vm) nil))
+      (funcall mk "u8" (xav-pkt-main (xav-pkt-direct "rt_b_u8_vec_make") nil))
+      (funcall mk "i64" (xav-pkt-main (xav-pkt-direct "rt_b_i64_vec_make") nil))
+      (funcall mk "lea" (xav-pkt-body '((2 10 7 3) (14 1 10 -1))))
+      (funcall mk "callee-copy" (xav-pkt-body '((1 8 7) (4 7 7) (2 1 8 3) (12 1 1))))
+      (funcall mk "callee-rbx-call" (xav-pkt-body '((1 3 7) (4 7 40) (4 6 0) (9 "rt_b_i32_vec_make") (2 1 3 3) (12 1 1))))
+      (funcall mk "callee-rdi-over-wr-slow" (xav-pkt-body '((14 10 7 -5) (9 "rt_x64_wr_slow") (2 1 7 3) (12 1 1))))
+      (funcall mk "slot-over-call"
+        (xav-pkt-main (append (xav-pkt-make vm) (append '((3 5 -16 0)) (append (xav-pkt-make vm) '((2 7 5 -16) (4 6 0) (9 "xfn_cal"))))) nil))
+      (funcall mk "slot-running-count" (xav-pkt-running -24))
+      (funcall mk "element-stores"
+        (xav-pkt-main (append (xav-pkt-make vm) '((14 11 0 -5) (2 11 11 0) (4 11 0) (136 0 11 11) (43 0 11 11 11) (142 0 19 0) (1 7 0) (4 6 0) (9 "xfn_cal"))) nil))
+      (funcall mk "body-element-store" (xav-pkt-body '((14 11 7 -5) (142 7 11 0) (2 1 7 3) (12 1 1))))
+      (funcall mk "call-that-stores-elements"
+        (xav-pkt-held '((1 7 0) (9 "xfn_mid")) (list (xav-pkt-leaf "xfn_elt" '((142 7 11 0))) '("xfn_mid" ((0 "xfn_mid") (7 "xfn_elt"))))))
+      (funcall mk "body-rbx-over-that-call"
+        (xav-pkt-dump
+          (list (xav-pkt-fn "xfn_main" (xav-pkt-direct vm)) (xav-pkt-leaf "xfn_elt" '((142 7 11 0)))
+                (xav-pkt-cal '((1 3 7) (9 "xfn_elt") (2 1 3 3) (12 1 1)))) nil))
+      (funcall mk "forwarded"
+        (xav-pkt-dump
+          (list (xav-pkt-fn "xfn_main" (append (xav-pkt-make vm) '((1 6 0) (4 7 0) (9 "xfn_fwd"))))
+                '("xfn_fwd" ((0 "xfn_fwd") (1 7 6) (4 6 0) (7 "xfn_cal"))) (xav-pkt-cal (xav-pkt-len1))) nil))
+      (funcall mk "two-makers-join"
+        (xav-pkt-main (append '((10 7 7) (5 "e" 71)) (append (xav-pkt-make vm) (append '((7 72) (0 71)) (append (xav-pkt-make "rt_b_u8_vec_make") '((0 72) (1 7 0) (4 6 0) (9 "xfn_cal")))))) nil))
+      (funcall mk "two-calls" (xav-pkt-main (append (xav-pkt-direct vm) (xav-pkt-direct "rt_b_f64_vec_make")) nil))
+      (funcall mk "recursive"
+        (xav-pkt-body '((1 3 7) (10 6 7) (5 "e" 73) (4 6 7) (9 "xfn_cal") (0 73) (2 1 3 3) (12 1 1)))))))
+
+;; Rejected: caller-side breaks of the proof, one missing link each.
+(def- xav-pkt-neg-callers ((mk (fn (str list) list))) -> list
+  (let* ((vm "rt_b_i32_vec_make") (call '((4 6 0) (9 "xfn_cal")))
+         (main (lambda ((stem str) (mid list)) -> list (funcall mk stem (xav-pkt-main mid nil))))
+         (slot (lambda ((stem str) (mid list)) -> list
+                 (funcall main stem (append (xav-pkt-make vm) (append '((3 5 -16 0)) (append mid (append '((2 7 5 -16)) call))))))))
+    (list
+      (funcall main "cons" (xav-pkt-direct "rt_b_cons"))
+      (funcall main "vec-make" (xav-pkt-direct "rt_b_vec_make"))
+      (funcall main "second-call-cons" (append (xav-pkt-direct vm) (xav-pkt-direct "rt_b_cons")))
+      (funcall main "root-param" '((4 6 0) (9 "xfn_cal")))
+      (funcall main "arg-reloaded" (append (xav-pkt-make vm) (append '((1 7 0) (2 7 7 11)) call)))
+      (funcall main "one-arm" (append '((10 7 7) (5 "e" 71)) (append (xav-pkt-make vm) (append '((7 72) (0 71)) (append (xav-pkt-make "rt_b_cons") (append '((0 72) (1 7 0)) call))))))
+      (funcall main "other-arm" (append '((10 7 7) (5 "e" 71)) (append (xav-pkt-make "rt_b_cons") (append '((7 72) (0 71)) (append (xav-pkt-make vm) (append '((0 72) (1 7 0)) call))))))
+      (funcall slot "slot-overwritten" (append (xav-pkt-make "rt_b_cons") '((3 5 -16 0))))
+      (funcall slot "slot-immediate" '((142 5 -16 7)))
+      (funcall slot "slot-address-taken" '((14 11 5 -16)))
+      (funcall slot "slot-rsp-copied" '((1 11 4)))
+      (funcall main "slot-beyond-count" (append (xav-pkt-make vm) (append '((3 5 -24 0) (2 7 5 -24)) call)))
+      (funcall main "slot-other" (append (xav-pkt-make vm) (append '((3 5 -24 0)) (append (xav-pkt-make "rt_b_cons") (append '((3 5 -16 0) (2 7 5 -16)) call)))))
+      (funcall mk "slot-other-counted" (xav-pkt-running -16))
+      (funcall mk "forwarded-unproven"
+        (xav-pkt-dump
+          (list (xav-pkt-fn "xfn_main" (append (xav-pkt-make "rt_b_cons") '((1 6 0) (4 7 0) (9 "xfn_fwd"))))
+                '("xfn_fwd" ((0 "xfn_fwd") (1 7 6) (4 6 0) (7 "xfn_cal"))) (xav-pkt-cal (xav-pkt-len1))) nil))
+      (funcall mk "forwarded-other-arg"
+        (xav-pkt-dump
+          (list (xav-pkt-fn "xfn_main" (append (xav-pkt-make vm) '((1 6 0) (4 7 0) (9 "xfn_fwd"))))
+                '("xfn_fwd" ((0 "xfn_fwd") (4 6 0) (7 "xfn_cal"))) (xav-pkt-cal (xav-pkt-len1))) nil))
+      (funcall mk "conditional-tail-jump"
+        (xav-pkt-dump
+          (list (xav-pkt-fn "xfn_main" (append (xav-pkt-direct vm) '((4 7 0) (4 6 0) (9 "xfn_fwd"))))
+                '("xfn_fwd" ((0 "xfn_fwd") (10 6 0) (5 "e" "xfn_cal") (4 0 7) (21))) (xav-pkt-cal (xav-pkt-len1))) nil))
+      (funcall mk "recursive-cons" (xav-pkt-body '((1 3 7) (10 6 7) (5 "e" 73) (4 7 0) (4 6 7) (9 "rt_b_cons") (1 7 0) (4 6 7) (9 "xfn_cal") (0 73) (2 1 3 3) (12 1 1)))))))
+
+;; Rejected: functions that something else than a visible direct call may enter, and unknown names.
+(def- xav-pkt-neg-entries ((mk (fn (str list) list))) -> list
+  (let* ((good (xav-pkt-direct "rt_b_i32_vec_make")) (opt (lambda ((stem str) (opts list)) -> list (funcall mk stem (xav-pkt-main good opts)))))
+    (list
+      (funcall opt "exported" '((export "xfn_cal")))
+      (funcall opt "exported-in-air-h" '((hexport "xfn_cal")))
+      (funcall opt "data-closure" '((items (data d_clo clo (sym xfn_cal)))))
+      (funcall opt "data-closure-in-air-h" '((hitems (data d_clo clo (sym xfn_cal)))))
+      (funcall opt "name-not-in-air" '((rename "xfn_cal" "xfn_unrelated")))
+      (funcall mk "no-air" (xav-pkt-no-air (xav-pkt-main good nil)))
+      (funcall mk "lea-of-entry" (xav-pkt-main (append '((15 11 "xfn_cal")) good) nil))
+      (funcall mk "lea-of-static-closure" (xav-pkt-main (append '((15 11 "xclo_cal")) good) nil)))))
+
+;; Stores that may reach the header or length word of the vector in `r` (never rbx, rsi, r10 or r11): name and instructions.
+(def- xav-pkt-clobbers ((r i64)) -> list
+  (list
+    (list "length" (list (list 3 r 3 r)))
+    (list "header" (list (list 3 r -5 r)))
+    (list "length-imm" (list (list 142 r 3 7)))
+    (list "header-imm" (list (list 142 r -5 7)))
+    (list "length-xchg" (list '(4 11 7) (list 73 r 3 11)))
+    (list "header-xchg" (list '(4 11 7) (list 73 r -5 11)))
+    (list "length-xadd" (list '(4 11 8) (list 72 r 3 11)))
+    (list "length-4-bytes" (list (list 136 r 7 r)))
+    (list "header-1-byte" (list (list 39 r -5 r)))
+    (list "header-and-length-16-bytes" (list (list 98 r -5 0)))
+    (list "length-indexed" (list '(4 11 0) (list 45 r 11 11 3)))
+    (list "length-as-index" (list '(4 11 0) (list 188 11 r 11 0)))
+    (list "header-and-length-unaligned" (list (list 142 r 0 7)))
+    (list "length-through-copy" (list (list 1 11 r) '(142 11 3 7)))
+    (list "length-through-reload" (list (list 3 12 0 r) '(2 11 12 0) '(142 11 3 7)))
+    (list "length-through-address" (list (list 14 11 r 3) '(142 11 0 7)))
+    (list "length-through-sum" (list (list 1 11 r) '(11 11 3) '(142 11 0 7)))
+    (list "length-rep-movsq" (list (list 1 10 r) '(14 6 10 11) '(14 7 10 3) '(4 1 1) '(55)))
+    (list "header-rep-movsb" (list (list 1 10 r) '(14 6 10 11) '(14 7 10 -5) '(4 1 8) '(54)))))
+
+;; Rejected: each store of xav-pkt-clobbers between the constructor and the call, with the vector in a slot, and in the
+;; callee before it reads the length, with the vector in rbx.
+(def- xav-pkt-neg-clobbers ((mk (fn (str list) list))) -> list
+  (append
+    (xav-list-fold
+      (lambda ((acc list) (row list)) -> list
+        (cons (funcall mk (cat "caller-writes-" (str (nth 0 row))) (xav-pkt-held (nth 1 row) nil)) acc))
+      nil (xav-pkt-clobbers 0))
+    (xav-list-fold
+      (lambda ((acc list) (row list)) -> list
+        (cons (funcall mk (cat "body-writes-" (str (nth 0 row))) (xav-pkt-body (cons '(1 3 7) (cons '(1 8 7) (append (nth 1 row) '((2 1 3 3) (12 1 1))))))) acc))
+      nil (xav-pkt-clobbers 8))))
+
+;; Rejected: a call between the constructor and the use that may write the length.
+(def- xav-pkt-neg-calls ((mk (fn (str list) list))) -> list
+  (let* ((leaf (xav-pkt-leaf "xfn_set" '((142 7 3 7)))) (mid '("xfn_mid" ((0 "xfn_mid") (7 "xfn_set"))))
+         (body (lambda ((stem str) (fns list) (tgt str)) -> list
+                 (funcall mk stem
+                   (xav-pkt-dump
+                     (append (list (xav-pkt-fn "xfn_main" (xav-pkt-direct "rt_b_i32_vec_make"))
+                                   (xav-pkt-cal (list '(1 3 7) '(4 6 0) '(4 2 0) (list 9 tgt) '(2 1 3 3) '(12 1 1)))) fns) nil)))))
+    (list
+      (funcall mk "call-that-writes-length" (xav-pkt-held '((1 7 0) (9 "xfn_set")) (list leaf)))
+      (funcall mk "call-that-jumps-to-writer" (xav-pkt-held '((1 7 0) (9 "xfn_mid")) (list leaf mid)))
+      (funcall mk "call-that-runs-a-closure"
+        (xav-pkt-held '((1 7 0) (9 "xfn_run")) (list (xav-pkt-fn "xfn_run" '((4 6 0) (4 2 0) (9 "rt_call_clo"))))))
+      (funcall mk "closure-call" (xav-pkt-held '((1 7 0) (4 6 0) (4 2 0) (9 "rt_call_clo")) nil))
+      (funcall body "body-call-that-writes-length" (list leaf) "xfn_set")
+      (funcall body "body-call-that-jumps-to-writer" (list leaf mid) "xfn_mid")
+      (funcall body "body-closure-call" nil "rt_call_clo"))))
+
+;; Runtime names off the allowlist: routines that run closures, code or tasks, raw memory writers, pure helpers that no
+;; module needs, and names that no runtime has.
+(def- xav-pkt-off-list () -> list
+  '("rt_b_pfold" "rt_b_par_run" "rt_b_future" "rt_b_force" "rt_b_sort" "rt_b_pvec_fold" "rt_b_spawn" "rt_b_eval"
+    "rt_b_pmap" "rt_b_map_fold" "rt_acr_pfold" "rt_acr_spawn" "rt_acr_future" "rt_ffi_write_i64" "rt_ffi_memcpy"
+    "rt_b_eq" "rt_nonexistent_fn" "rt_b_i32_vec_make_nonexistent"))
+
+;; Rejected: a call of each such routine while the vector waits in a slot of the caller, inside a function that the
+;; caller calls meanwhile, and in the callee before it reads the length, with the vector in rbx. The routine check
+;; rejects a name that no user code may call before the length matters; xav-pkt-unit-err shows that its fact ends too.
+(def- xav-pkt-neg-off-list ((want str)) -> list
+  (xav-list-fold
+    (lambda ((acc list) nm0) -> list
+      (let* ((nm (str nm0)) (call (list '(4 7 0) '(4 6 0) '(4 2 0) (list 9 nm)))
+             (w (if (xav-amir-rt-callable-p nm) want (cat "forbidden branch/call to non-user-callable runtime routine: " nm)))
+             (row (lambda ((stem str) (d list)) -> list (list (cat "x64-neg-pkvec-" stem nm) nil d w))))
+        (cons (funcall row "held-over-" (xav-pkt-held call nil))
+          (cons (funcall row "held-over-caller-of-" (xav-pkt-held '((1 7 0) (9 "xfn_run")) (list (xav-pkt-fn "xfn_run" call))))
+            (cons (funcall row "body-over-" (xav-pkt-body (cons '(1 3 7) (append call '((2 1 3 3) (12 1 1)))))) acc)))))
+    nil (xav-pkt-off-list)))
+
+;; True when a call of `nm` ends every packed-vector fact: both dataflows drop all registers and slots, and a function
+;; that calls, jumps or branches to `nm` keeps no fact of its caller either.
+(def- xav-pkt-ends-p ((nm str)) -> bool
+  (let ((none (map)) (frame 576460752303423488) (fpm (put (map) 57 65535))
+        (hit (lambda ((ins list)) -> bool (xav-pkv-body-clobbers-p (vec ins) 0 1 (map) (map)))))
+    (and (fx= (fxand (xav-pkv-step-call nm (fx+ frame 131071) none) -2) frame)
+         (fx= (xav-fpm-pkv (xav-amir-pkv-step-call 65535 nm nil fpm fpm)) 0)
+         (funcall hit (list 9 nm)) (funcall hit (list 7 nm)) (funcall hit (list 8 nm))
+         (funcall hit (list 5 "e" nm)) (funcall hit (list 6 "e" nm)))))
+
+;; Nil when every fact ends at each routine off the allowlist and at an unnamed target, and the allowlist keeps facts;
+;; otherwise a message.
+(def xav-pkt-unit-err () -> any
+  (let ((bad (xav-list-fold (lambda (acc nm) -> any (if (xav-pkt-ends-p (str nm)) acc (str nm))) nil
+               (append '("" "rt_" "rt_sb_unwind_nonexistent" "rt_tail_guard" "rt_call_clo" "rt_b_funcall" "xfn_unknown") (xav-pkt-off-list))))
+        (lost (xav-list-fold (lambda (acc nm) -> any (if (xav-pkt-ends-p (str nm)) (str nm) acc)) nil
+                '("rt_x64_wr_slow" "rt_b_u8_vec_make" "rt_b_i32_vec_make" "rt_b_i64_vec_make" "rt_b_f32_vec_make" "rt_b_f64_vec_make"
+                  "rt_sb_stack_err" "rt_prim_oob" "rt_err_type" "rt_err_i64_val" "rt_err_i32_rng"))))
+    (cond
+      ((not (null bad)) (cat "packed-vector fact survives a call of a routine off the allowlist: " (str bad)))
+      ((not (null lost)) (cat "packed-vector fact ends at a routine on the allowlist: " (str lost)))
+      ((not (fx= (xav-pkv-step-call nil 65535 (map)) 0)) "packed-vector fact survives an indirect call")
+      (t nil))))
+
+;; `dump` without its AIR-L module.
+(def- xav-pkt-no-air ((dump list)) -> list (list (nth 0 dump) (nth 1 dump) nil nil (nth 4 dump)))
+
+;; Rejected: callee bodies that read another word, another register or a register whose fact is gone.
+(def- xav-pkt-neg-bodies ((mk (fn (str list) list))) -> list
+  (xav-list-fold
+    (lambda ((acc list) (row list)) -> list (cons (funcall mk (str (nth 0 row)) (xav-pkt-body (nth 1 row))) acc))
+    nil
+    '(("body-other-word" ((2 1 7 11) (12 1 1)))
+      ("body-base-overwritten" ((2 7 7 11) (2 1 7 3) (12 1 1)))
+      ("body-copy-overwritten" ((1 8 7) (2 8 6 7) (2 1 8 3) (12 1 1)))
+      ("body-other-param" ((2 1 6 3) (12 1 1)))
+      ("body-copy-other-param" ((1 8 6) (2 1 8 3) (12 1 1)))
+      ("body-one-arm" ((1 8 6) (28 6 6) (5 "e" 73) (1 8 7) (0 73) (2 1 8 3) (12 1 1)))
+      ("body-other-arm" ((1 8 7) (28 6 6) (5 "e" 73) (1 8 6) (0 73) (2 1 8 3) (12 1 1)))
+      ("body-call-result" ((1 0 7) (4 6 7) (9 "rt_b_eq") (2 1 0 3) (12 1 1))))))
+
+;; All rejected fixtures, each with the expected diagnostic.
+(def xav-pol-neg-pkvec-cases () -> list
+  (let ((mk (lambda ((stem str) (d list)) -> list
+              (list (cat "x64-neg-pkvec-" stem) nil d "address-derived or raw allocation pointer in rcx passed to xfn_pks"))))
+    (append (xav-pkt-neg-callers mk) (xav-pkt-neg-entries mk) (xav-pkt-neg-bodies mk) (xav-pkt-neg-clobbers mk) (xav-pkt-neg-calls mk) (xav-pkt-neg-off-list "address-derived or raw allocation pointer in rcx passed to xfn_pks"))))

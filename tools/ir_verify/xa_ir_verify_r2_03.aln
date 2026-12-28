@@ -1679,7 +1679,7 @@
         (mngc (if (fixnump meta-ngc) meta-ngc 0)))
     (fx* -8 (fx+ (if (fx> mngc nhi) mngc nhi) 1))))
 
-;; Build function entry MIR state `in0` seeded with MIR-verified fixnum GPR (`aux.fx`), TC extra-arg (`fpm[43]`), and tag-2 string GPR (`fpm[45]`) bits.
+;; Build function entry MIR state `in0` seeded with MIR-verified fixnum GPR (`aux.fx`), TC extra-arg (`fpm[43]`), tag-2 string GPR (`fpm[45]`) and packed-vector GPR (`fpm[57]`) bits.
 (def xav-amir-fxpar-in0 ((ftbls vec) (fn-name str) (am0 i64) (cd0 i64) (cfi-p bool) (reader-p bool)) -> xai-amir-st
   (let* ((fxp (xav-rt-tbl ftbls 26 nil))
          (fp0 (if (and (not (null fxp)) (has fxp fn-name)) (get fxp fn-name) 0))
@@ -1687,12 +1687,11 @@
          (ep0 (fxand (fxshr fp0 16) 4294967295))
          (strp0 (xav-rt-tbl ftbls 28 nil))
          (strp (if (pairp strp0) (car strp0) strp0))
-         (sp0 (if (and (not (null strp)) (has strp fn-name))
-                (fxand (get strp fn-name) 63308742) 0))
+         (spw (if (null strp) 0 (get-or strp fn-name 0))) (sp0 (fxand spw 63308742))
          (vk0 (if (fx= gp0 0) 1515543125 (xav-vk-fx-mask-loop 1515543125 gp0 0)))
          (ax0 (if (fx= gp0 0) 0 (xav-amir-pack-aux 0 gp0 0)))
          (fm0a (if (fx= ep0 0) (map) (put (map) 43 ep0)))
-         (fm0b (if (fx= sp0 0) fm0a (put fm0a 45 sp0)))
+         (fm0b (xav-fpm-pkv-put (if (fx= sp0 0) fm0a (put fm0a 45 sp0)) (fxand (fxshr spw 32) 65535)))
          (ss (xav-rt-tbl ftbls 27 nil))
          (xv0 (if (and (vecp ss) (fx> (vec-len ss) 6) (mapp (at ss 5)) (has (at ss 5) fn-name) (mapp (at ss 6))) (get-or (at ss 6) fn-name 0) 0))
          ;; Raw Alien-S entry XMMs whose dead temp save may be aliased (`fp-in` bits 16..31) but are not live-in start dead,
