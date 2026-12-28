@@ -3185,8 +3185,13 @@ jobs:
           set -euo pipefail
           head=$(git rev-parse --verify HEAD)
           run_ratchet() {
-            local base="$1"
+            local base="$1" base_type="" ls_pv="" pv_mode="" pv_typ="" pv_obj="" _rest="" pv_obj_typ=""
             echo "[ratchet] comparing $base .. $head"
+            base_type=$(git cat-file -t "$base")
+            if [ "$base_type" != "commit" ]; then
+              echo "[FAIL] ratchet base $base is not a commit (got: $base_type)" >&2
+              exit 1
+            fi
             if origin_is_promisor; then
               local pf_dir=""
               pf_dir=$(mktemp -d)
@@ -3199,20 +3204,43 @@ jobs:
               rm -rf -- "$pf_dir"
               trap - EXIT
             fi
-            if git cat-file -e "$base:bench/verify/rv_proof_value.aln"; then
-              local trusted
-              trusted=$(mktemp -d)
-              git archive "$base" -- lib bench/verify | tar -x -C "$trusted"
-              ln -s "$PWD/build" "$trusted/build"
-              local rc=0
-              ALIEN_TRUSTED_TOOL_ROOT="$trusted" build/alien-run --lib-dir "$trusted/lib" \
-                "$trusted/bench/verify/run_verify.aln" --provenance-ratchet "$base" --head "$head" || rc=$?
-              rm -rf -- "$trusted"
-              [ "$rc" -eq 0 ] || exit "$rc"
-            else
-              git diff --exit-code "$base" "$head" -- ':(icase)*.lean'
-              echo '::warning::Pending trusted proof auditor bootstrap; not publication approval'
+            ls_pv=$(git ls-tree "$base" -- bench/verify/rv_proof_value.aln)
+            if [ -z "$ls_pv" ]; then
+              echo "[FAIL] trusted proof auditor bench/verify/rv_proof_value.aln missing in base $base" >&2
+              exit 1
             fi
+            case "$ls_pv" in
+              *$'\n'*)
+                echo "[FAIL] unexpected multi-line ls-tree output for bench/verify/rv_proof_value.aln in base $base" >&2
+                exit 1
+                ;;
+            esac
+            read -r pv_mode pv_typ pv_obj _rest <<< "$ls_pv"
+            case "${pv_mode}:${pv_typ}" in
+              100644:blob|100755:blob) ;;
+              *)
+                echo "[FAIL] trusted proof auditor bench/verify/rv_proof_value.aln in base $base is not a regular file (${pv_mode} ${pv_typ})" >&2
+                exit 1
+                ;;
+            esac
+            if [ "$_rest" != "bench/verify/rv_proof_value.aln" ]; then
+              echo "[FAIL] unexpected ls-tree path for bench/verify/rv_proof_value.aln in base $base (got: $_rest)" >&2
+              exit 1
+            fi
+            pv_obj_typ=$(git cat-file -t "$pv_obj")
+            if [ "$pv_obj_typ" != "blob" ]; then
+              echo "[FAIL] trusted proof auditor object $pv_obj in base $base is not a blob (got: $pv_obj_typ)" >&2
+              exit 1
+            fi
+            local trusted
+            trusted=$(mktemp -d)
+            git archive "$base" -- lib bench/verify | tar -x -C "$trusted"
+            ln -s "$PWD/build" "$trusted/build"
+            local rc=0
+            ALIEN_TRUSTED_TOOL_ROOT="$trusted" build/alien-run --lib-dir "$trusted/lib" \
+              "$trusted/bench/verify/run_verify.aln" --provenance-ratchet "$base" --head "$head" || rc=$?
+            rm -rf -- "$trusted"
+            [ "$rc" -eq 0 ] || exit "$rc"
             build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet "$base" --head "$head"
           }
           git_is_commit() {
