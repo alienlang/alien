@@ -1,0 +1,35 @@
+;;; Exact transcript checks: no fallback values and no unchecked or repeated labels.
+(module parity_values
+  (export finish)
+
+  ;; Build expected-value membership while refusing duplicate oracle labels.
+  (def- index ((rows (list (pair str str))) (out (map str str))) -> (map str str)
+    (if (null rows) out
+      (let ((name (car (car rows))))
+        (if (map-has out name) (error (cat "duplicate expected label " name))
+          (index (cdr rows) (put out name (cdr (car rows))))))))
+
+  ;; Require each oracle label to have been observed exactly once.
+  (def- all-seen ((rows (list (pair str str))) (seen (map str bool))) -> bool
+    (if (null rows) t
+      (let ((name (car (car rows))))
+        (if (map-has seen name) (all-seen (cdr rows) seen) (error (cat "missing label " name))))))
+
+  ;; Print the actual value on every check, then abort at its own named assertion on mismatch.
+  (def- check ((rows (list (pair str str))) (want (map str str)) (seen (map str bool))) -> (map str bool) !io
+    (if (null rows) seen
+      (let* ((row (car rows)) (name (car row)) (got (cdr row)))
+        (cond
+          ((not (map-has want name)) (error (cat "unknown label " name)))
+          ((map-has seen name) (error (cat "duplicate observed label " name)))
+          (t (let ((expected (map-get want name)))
+               (print (cat name " = " got))
+               (if (equal got expected) (check (cdr rows) want (put seen name t))
+                 (error (cat "assertion " name ": got=" got " expected=" expected)))))))))
+
+  ;; Only a nonempty, fully checked transcript may reach its final complete marker.
+  (def finish ((observed (list (pair str str))) (expected (list (pair str str)))) -> i64 !io
+    (if (null expected) (error "empty oracle")
+      (let* ((want (index expected (map))) (seen (check observed want (map))))
+        (if (all-seen expected seen) (progn (print "complete") 0) (error "incomplete labels")))))
+)
