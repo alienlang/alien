@@ -1,0 +1,712 @@
+;;; ext/ml/rt_aln/submods/submods_dw_stream.aln -- Native DW stream workers and lease lifecycle.
+;;; This is the Pure-Alien engine behind rt_dw_stream_start, acquire, release and destroy. Each
+;;; worker step is one iteration of the corresponding C thread loop: the queue transition runs
+;;; under the mutex, a parked worker yields to its scheduler, and reads and transforms run outside
+;;; the lock with their result committed by the next step. The scheduler serializes returned queue
+;;; state and resumes parked workers on broadcasts. Thread/actor adapters must preserve that same
+;;; serialization; independent copies of a stream value are not shared mutable thread state.
+;;; Thin C wrappers can sit on these functions once the compiler allows the legacy rt_ export
+;;; prefix and hosted struct returns; nothing here wants either feature today.
+
+(module submods_dw_stream
+  (import submods_dw_stream_wire :as w)
+  (import submods_dw_stream_core :as c)
+  (export dw-stream-start dw-stream-acquire dw-stream-release dw-stream-destroy dw-stream-force-destroy
+          dw-producer-begin dw-producer-read dw-producer-store dw-producer-step dw-uploader-step
+          dw-stream-pump dw-stream-stop dw-stream-atfork-prepare dw-stream-atfork-parent dw-stream-atfork-child)
+
+  ;;; ---- Producer transitions ----
+
+  ;; Commits a decoded batch, or ends the input. Stopping wins over the callback's own status,
+  ;; so a frame that arrives during shutdown is discarded as STOPPED.
+  (def- (produce-finish s d) ((st (c/DwStream s d)) (rc i64) (commit bool)) -> (pair i64 (c/DwStream s d))
+    (if (and commit (fx= rc 0) (not (c/dwstream-stopping st)))
+      (cons 0 (c/dwstream-with-produced st (+ (c/dwstream-produced st) 1)))
+      (cons 1 (c/dwstream-with-input-ended
+                (c/dwstream-with-input-status st (if (c/dwstream-stopping st) -9 rc)) t))))
+
+  ;; Ends the producer with a status and wakes the uploader.
+  (def- (produce-exit s d) ((st (c/DwStream s d)) (rc i64)) -> (c/DwStream s d)
+    (c/dwstream-with-prod-act (c/dwstream-with-prod-notify (cdr (produce-finish st rc nil)) t) 2))
+
+  ;; Selects the producer's next act from the three-slot host ring.
+  (def- (produce-select s d) ((st (c/DwStream s d))) -> (c/DwStream s d)
+    (cond
+      ((c/dwstream-stopping st) (produce-exit st -9))
+      ((= (- (c/dwstream-produced st) (c/dwstream-host-done st)) 3) (c/dwstream-with-prod-act st 1))
+      ((= (c/dwstream-produced st) 18446744073709551615) (produce-exit st -4))
+      (t (c/dwstream-with-prod-act
+           (c/dwstream-with-prod-host st (w/dw-host-slot (c/dwstream-produced st))) 3))))
+
+  ;; dw_fs_produce_next: commit the last act, rewind a repeated nonempty source at EOF, or exit.
+  ;; An empty repeated source ends at EOF instead of rewinding forever.
+  (def- (produce-next s d) ((st (c/DwStream s d))) -> (c/DwStream s d)
+    (let* ((st0 (c/dwstream-with-prod-notify st nil))
+           (act (c/dwstream-prod-act st0))
+           (rc (c/dwstream-prod-rc st0)))
+      (cond
+        ((fx= act 3)
+         (if (and (fx= rc 2) (not (= (w/dwcfg-repeat (c/dwstream-cfg st0)) 0)) (c/dwstream-prod-nonempty st0))
+           (c/dwstream-with-prod-act st0 4)
+           (let ((f (produce-finish st0 (w/dw-norm-cb-rc rc nil) t)))
+             (if (not (fx= (car f) 0))
+               (c/dwstream-with-prod-act (c/dwstream-with-prod-notify (cdr f) t) 2)
+               (produce-select (c/dwstream-with-prod-notify (c/dwstream-with-prod-nonempty (cdr f) t) t))))))
+        ((fx= act 4)
+         (let ((st1 (c/dwstream-with-prod-nonempty st0 nil)))
+           (if (fx= rc 0) (produce-select st1) (produce-exit st1 (w/dw-norm-cb-rc rc t)))))
+        (t (produce-select st0)))))
+
+  ;; Writes decoded columns into a host slot, skipping empty slices whose offset may end the slot.
+  (def- (write-cols s d !e :where (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (base int) (offs (list int)) (cols (list str))) -> (pair i64 (c/DwStream s d)) !e
+    (cond
+      ((or (null offs) (null cols)) (cons 0 st))
+      ((fx= (len (car cols)) 0) (write-cols st base (cdr offs) (cdr cols)))
+      (t (let* ((r (c/dw-memory-write! (c/dwstream-driver st) (+ base (car offs)) (car cols)))
+                (st1 (c/dwstream-with-driver st (cdr r))))
+           (if (fx= (c/dwret-rc (car r)) 0) (write-cols st1 base (cdr offs) (cdr cols)) (cons -2 st1))))))
+
+  ;; Decodes one frame into the selected host slot and records its id counts on success.
+  (def- (produce-decode s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)) (frame str))
+    -> (pair i64 (c/DwStream s d)) !e
+    (let* ((r (w/dw-decode-frame (c/dwstream-plan st) (c/dwstream-cfg st) frame)) (got (cdr r)))
+      (if (or (not (fx= (car r) 0)) (null got))
+        (cons (car r) st)
+        (let* ((slot (c/dwstream-prod-host st))
+               (wr (write-cols st (nth slot (c/dwstream-host-addrs st))
+                               (w/dwplan-input-at (c/dwstream-plan st)) (w/dwdecoded-columns got))))
+          (cons (car wr)
+                (if (fx= (car wr) 0)
+                  (c/dwstream-with-host-uhm
+                    (c/dwstream-with-host-sparse (cdr wr)
+                                                 (c/dw-set-int (c/dwstream-host-sparse (cdr wr)) slot
+                                                               (w/dwdecoded-sparse-ids got)))
+                    (c/dw-set-int (c/dwstream-host-uhm (cdr wr)) slot (w/dwdecoded-uhm-ids got)))
+                  (cdr wr)))))))
+
+  ;; Producer step 1 (commit + select under the mutex): commits a finished batch or re-checks an
+  ;; incomplete non-blocking read against stopping, broadcasts wakeups, and parks or exits.
+  ;; A frame that was read but not yet stored is guarded by stage 3; starting a new commit in
+  ;; that state would silently drop the pending batch, so it refuses with INVALID instead. When
+  ;; stopping is requested in that state, the unstored staged frame is aborted as STOPPED so
+  ;; the producer exits instead of hanging a later destroy.
+  (def- (producer-begin-tail s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)))
+    -> (c/DwResult s d) !e
+    (let* ((locked (c/dw-lock st))
+           (st1 (if (fx= (c/dwstream-prod-stage locked) 1)
+                  (produce-select (c/dwstream-with-prod-notify locked nil))
+                  (produce-next locked)))
+           (st2 (if (c/dwstream-prod-notify st1) (c/dw-broadcast st1) st1))
+           (act (c/dwstream-prod-act st2))
+           (st3 (c/dwstream-with-prod-stage st2 (if (fx>= act 3) 1 0))))
+      (cond
+        ((fx= act 1)
+         (c/dw-result act (c/dw-unlock (c/dw-park (c/dwstream-with-prod-parked st3 t)))))
+        ((fx= act 2)
+         (c/dw-result act (c/dw-unlock (c/dwstream-with-prod-exited st3 t))))
+        (t (c/dw-result act (c/dw-unlock st3))))))
+
+  (def (dw-producer-begin s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)))
+    -> (c/DwResult s d) !e
+    (cond
+      ((or (not (c/dw-live? st)) (= (c/dwstream-producer st) 0)) (c/dw-result -1 st))
+      ((fx= (c/dwstream-prod-stage st) 3)
+       (if (c/dwstream-stopping st)
+           (producer-begin-tail (c/dwstream-with-prod-stage (c/dwstream-with-prod-rc st -9) 2))
+           (c/dw-result -1 st)))
+      ((c/dwstream-prod-exited st) (c/dw-result 2 st))
+      ((c/dwstream-prod-parked st) (c/dw-result 1 st))
+      (t (producer-begin-tail st))))
+
+  ;; Producer step 2 (I/O outside the lock): checks cancellation before touching the source, then
+  ;; rewinds or reads one frame (yielding status 1 when a non-blocking source is idle). A
+  ;; successful read arms stage 3, the read but not yet stored state, so a second read or a new
+  ;; begin in that state refuses instead of losing the pending frame.
+  (def (dw-producer-read s d !e :where (c/DwSourceOps s !e)) ((st (c/DwStream s d)))
+    -> (pair c/DwSourceRet (c/DwStream s d)) !e
+    (cond
+      ((or (not (c/dw-live? st)) (not (fx= (c/dwstream-prod-stage st) 1)))
+       (cons (c/make-dwsourceret -1 "") st))
+      ((or (c/dwstream-stopping st)
+           (and (fx>= (c/dwstream-cancel-read st) 0) (fx< (c/dwstream-cancel-write st) 0)))
+       (cons (c/make-dwsourceret -9 "") (c/dwstream-with-prod-stage st 3)))
+      ((fx= (c/dwstream-prod-act st) 4)
+       (let ((r (c/dw-source-reset! (c/dwstream-source st))))
+         (cons (c/make-dwsourceret (car r) "")
+               (c/dwstream-with-prod-stage (c/dwstream-with-source st (cdr r)) 3))))
+      (t
+       (let ((r (c/dw-source-next-batch! (c/dwstream-source st) (c/dwstream-scratch st)
+                                         (w/dwcfg-max-frame-bytes (c/dwstream-cfg st))
+                                         (c/dwstream-cancel-read st))))
+         (cons (car r) (c/dwstream-with-prod-stage (c/dwstream-with-source st (cdr r)) 3))))))
+
+  ;; Producer step 3 (decode + host store): checks stopping before writing host memory, keeps
+  ;; non-blocking RT_DW_AGAIN pending without committing, or stages prod-rc for the next commit.
+  ;; Storing requires the read but not yet stored stage 3, so a store without a read refuses
+  ;; instead of committing a stale frame. An AGAIN store returns to stage 1 to re-check.
+  (def (dw-producer-store s d !e :where (c/DwSourceOps s !e)
+                                        (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (rc i64) (frame (or str slice))) -> (c/DwResult s d) !e
+    (cond
+      ((or (not (c/dw-live? st)) (not (fx= (c/dwstream-prod-stage st) 3)))
+       (c/dw-result -1 st))
+      ((c/dwstream-stopping st)
+       (c/dw-result (c/dwstream-prod-act st)
+                    (c/dwstream-with-prod-stage (c/dwstream-with-prod-rc st -9) 2)))
+      ((and (fx= (c/dwstream-prod-act st) 3)
+            (fx= rc 1)
+            (c/dw-source-nonblock? (c/dwstream-source st)))
+       (c/dw-result 1 (c/dwstream-with-prod-stage st 1)))
+      ((and (fx= (c/dwstream-prod-act st) 3) (fx= rc 0))
+       (let ((got (produce-decode st (if (slicep frame) (slice-to-string frame) frame))))
+         (c/dw-result 3 (c/dwstream-with-prod-stage
+                          (c/dwstream-with-prod-rc (cdr got) (car got)) 2))))
+      (t
+       (c/dw-result (c/dwstream-prod-act st)
+                    (c/dwstream-with-prod-stage (c/dwstream-with-prod-rc st rc) 2)))))
+
+  ;; One producer iteration, composing commit/select, non-blocking read and host store.
+  (def (dw-producer-step s d !e :where (c/DwSourceOps s !e)
+                                       (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d))) -> (c/DwResult s d) !e
+    (let ((b (dw-producer-begin st)))
+      (if (fx< (c/dwresult-status b) 3)
+        b
+        (let ((r (dw-producer-read (c/dwresult-stream b))))
+          (dw-producer-store (cdr r) (c/dwsourceret-status (car r)) (c/dwsourceret-frame (car r)))))))
+
+  ;;; ---- Uploader transitions ----
+
+  ;; Ends the uploader; its status commits only after the CUDA context pops.
+  (def- (upload-exit s d) ((st (c/DwStream s d)) (rc i64)) -> (c/DwStream s d)
+    (c/dwstream-with-up-act (c/dwstream-with-up-exit-rc st rc) 2))
+
+  ;; Selects the next host batch and slab. A slab that isn't free parks the uploader, which is
+  ;; what bounds prefetch at two published batches however fast the producer runs.
+  (def- (upload-select s d) ((st (c/DwStream s d))) -> (c/DwStream s d)
+    (if (c/dwstream-stopping st)
+      (upload-exit st 0)
+      (let* ((pub (c/dwstream-published st))
+             (slot (w/dw-slab-slot pub))
+             (o (nth slot (c/dwstream-outputs st))))
+        (cond
+          ((and (= (c/dwstream-host-done st) (c/dwstream-produced st)) (c/dwstream-input-ended st))
+           (upload-exit st (c/dwstream-input-status st)))
+          ((or (= (c/dwstream-host-done st) (c/dwstream-produced st)) (not (fx= (c/dwoutput-state o) 0)))
+           (c/dwstream-with-up-act st 1))
+          (t (c/dwstream-with-up-act
+               (c/dwstream-with-up-seq
+                 (c/dwstream-with-up-out
+                   (c/dwstream-with-up-host
+                     (c/dwstream-with-outputs st (c/dw-set-output (c/dwstream-outputs st) slot
+                                                                  (c/dwoutput-with-state o 1)))
+                     (w/dw-host-slot (c/dwstream-host-done st)))
+                   slot)
+                 pub)
+               3))))))
+
+  ;; Returns the uploaded host slot to the producer and wakes it.
+  (def- (upload-host-done s d) ((st (c/DwStream s d))) -> (c/DwStream s d)
+    (c/dwstream-with-up-notify (c/dwstream-with-host-done st (+ (c/dwstream-host-done st) 1)) t))
+
+  ;; dw_fs_upload_next. The ready mark comes before the host slot returns, and on CUDA the slot
+  ;; returns only after the input DMA event, so the producer can't overwrite pinned bytes early.
+  (def- (upload-next s d) ((st (c/DwStream s d))) -> (c/DwStream s d)
+    (let* ((st0 (c/dwstream-with-up-notify st nil))
+           (act (c/dwstream-up-act st0))
+           (rc (c/dwstream-up-rc st0)))
+      (cond
+        ((fx= act 4)
+         (let ((st1 (upload-host-done st0))) (if (fx= rc 0) (upload-select st1) (upload-exit st1 rc))))
+        ((not (fx= rc 0)) (upload-exit st0 rc))
+        ((fx= act 3)
+         (let* ((slot (c/dwstream-up-out st0))
+                (st1 (c/dwstream-with-published
+                       (c/dwstream-with-outputs
+                         st0 (c/dw-set-output (c/dwstream-outputs st0) slot
+                                              (c/dwoutput-with-state (nth slot (c/dwstream-outputs st0)) 2)))
+                       (+ (c/dwstream-published st0) 1))))
+           (if (c/dw-gpu? st1) (c/dwstream-with-up-act st1 4) (upload-select (upload-host-done st1)))))
+        (t (upload-select st0)))))
+
+  ;; Reads the host columns a CPU transform needs, in wire order.
+  (def- (read-cols s d !e :where (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (base int) (offs (list int)) (sizes (list int)) (acc (list str)))
+    -> (pair i64 (pair (list str) (c/DwStream s d))) !e
+    (cond
+      ((or (null offs) (null sizes)) (cons 0 (cons (reverse acc) st)))
+      ((= (car sizes) 0) (read-cols st base (cdr offs) (cdr sizes) (cons "" acc)))
+      (t (let* ((r (c/dw-memory-read! (c/dwstream-driver st) (+ base (car offs)) (car sizes)))
+                (st1 (c/dwstream-with-driver st (cdr r))))
+           (if (and (fx= (c/dwret-rc (car r)) 0) (= (len (c/dwret-bytes (car r))) (car sizes)))
+             (read-cols st1 base (cdr offs) (cdr sizes) (cons (c/dwret-bytes (car r)) acc))
+             (cons -2 (cons nil st1)))))))
+
+  ;; Host column sizes of one batch, matching the slices the decoder wrote.
+  (def- (host-sizes s d) ((st (c/DwStream s d)) (slot i64)) -> (list int)
+    (let ((p (c/dwstream-plan st)))
+      (list (* (w/dwplan-dense p) 4)
+            (* (+ (w/dwplan-sparse-rows p) 1) (w/dwplan-offset-width p))
+            (* (nth slot (c/dwstream-host-sparse st)) 8)
+            (* (+ (w/dwplan-uhm-rows p) 1) 8)
+            (* (nth slot (c/dwstream-host-uhm st)) 8)
+            (* (w/dwplan-labels p) 4)
+            (* (w/dwplan-labels p) 4))))
+
+  ;; Writes transformed CPU slices at the slab's argument pointers.
+  (def- (write-slices s d !e :where (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (ptrs (list int)) (cols (list str))) -> (pair i64 (c/DwStream s d)) !e
+    (cond
+      ((or (null ptrs) (null cols)) (cons 0 st))
+      ((fx= (len (car cols)) 0) (write-slices st (cdr ptrs) (cdr cols)))
+      (t (let* ((r (c/dw-memory-write! (c/dwstream-driver st) (car ptrs) (car cols)))
+                (st1 (c/dwstream-with-driver st (cdr r))))
+           (if (fx= (c/dwret-rc (car r)) 0) (write-slices st1 (cdr ptrs) (cdr cols)) (cons -2 st1))))))
+
+  ;; The CPU transform from pinned-equivalent host memory into the bound slab. A plan
+  ;; whose outputs would exceed one Alien string reports LIMIT instead of building them.
+  (def- (cpu-upload s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)) (view w/DwSlab))
+    -> (pair i64 (c/DwStream s d)) !e
+    (if (w/dw-cpu-ok? (c/dwstream-plan st))
+      (let* ((slot (c/dwstream-up-host st))
+             (r (read-cols st (nth slot (c/dwstream-host-addrs st))
+                         (w/dwplan-input-at (c/dwstream-plan st)) (host-sizes st slot) nil)))
+        (if (not (fx= (car r) 0))
+          (cons (car r) (cdr (cdr r)))
+          (write-slices (cdr (cdr r))
+                        (list (w/dwslab-dense view) (w/dwslab-sparse-offsets view) (w/dwslab-sparse-ids view)
+                              (w/dwslab-uhm-ids view) (w/dwslab-labels view) (w/dwslab-weights view))
+                        (w/dw-cpu-transform (c/dwstream-plan st) (c/dwstream-cfg st) (car (cdr r))))))
+      (cons -4 st)))
+
+  ;; Asynchronous copies of the submit plan, stopping at the first driver failure.
+  (def- (cuda-copies s d !e :where (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (dst (list int)) (src (list int)) (sizes (list int))) -> (pair i64 (c/DwStream s d)) !e
+    (cond
+      ((or (null dst) (null src) (null sizes)) (cons 0 st))
+      ((= (car sizes) 0) (cuda-copies st (cdr dst) (cdr src) (cdr sizes)))
+      (t (let* ((r (c/dw-cuda-h2d-async! (c/dwstream-driver st) (car dst) (car src) (car sizes)
+                                         (c/dwstream-copy st)))
+                (st1 (c/dwstream-with-driver st (cdr r))))
+           (if (fx= (c/dwret-rc (car r)) 0) (cuda-copies st1 (cdr dst) (cdr src) (cdr sizes)) (cons -6 st1))))))
+
+  ;; Kernel launches with nonzero grids, on the copy stream and in dense, hash, history order.
+  (def- (cuda-launches s d !e :where (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (fns (list int)) (blocks (list i64)) (rows (list (list int))))
+    -> (pair i64 (c/DwStream s d)) !e
+    (cond
+      ((or (null fns) (null blocks) (null rows)) (cons 0 st))
+      ((fx= (car blocks) 0) (cuda-launches st (cdr fns) (cdr blocks) (cdr rows)))
+      (t (let* ((r (c/dw-cuda-launch! (c/dwstream-driver st) (car fns) (car blocks) (car rows)
+                                      (c/dwstream-copy st)))
+                (st1 (c/dwstream-with-driver st (cdr r))))
+           (if (fx= (c/dwret-rc (car r)) 0) (cuda-launches st1 (cdr fns) (cdr blocks) (cdr rows)) (cons -6 st1))))))
+
+  ;; Copies, the input event, launches and the ready event after any consumed wait. A failure
+  ;; skips the ready record too, because the C condition short-circuits there.
+  (def- (cuda-submit-body s d !e :where (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (plan w/DwSubmit) (o c/DwOutput)) -> (pair i64 (c/DwStream s d)) !e
+    (let ((copied (cuda-copies st (w/dwsubmit-copy-dst plan) (w/dwsubmit-copy-src plan)
+                               (w/dwsubmit-copy-bytes plan))))
+      (if (not (fx= (car copied) 0))
+        copied
+        (let* ((r (c/dw-cuda-event-record! (c/dwstream-driver (cdr copied)) (c/dwstream-input-done (cdr copied))
+                                           (c/dwstream-copy (cdr copied))))
+               (st1 (c/dwstream-with-driver (cdr copied) (cdr r))))
+          (if (not (fx= (c/dwret-rc (car r)) 0))
+            (cons -6 st1)
+            (let ((run (cuda-launches st1 (c/dwstream-cuda-fns st1) (w/dwsubmit-blocks plan)
+                                      (list (w/dwsubmit-dense-args plan) (w/dwsubmit-hash-args plan)
+                                            (w/dwsubmit-uhm-args plan)))))
+              (if (not (fx= (car run) 0))
+                run
+                (let* ((q (c/dw-cuda-event-record! (c/dwstream-driver (cdr run)) (c/dwoutput-ready o)
+                                                   (c/dwstream-copy (cdr run))))
+                       (st2 (c/dwstream-with-driver (cdr run) (cdr q))))
+                  (cons (if (fx= (c/dwret-rc (car q)) 0) 0 -6) st2)))))))))
+
+  ;; dw_cuda_submit: a reused slab first makes the copy stream wait for its consumer.
+  (def- (cuda-upload s d !e :where (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (view w/DwSlab) (o c/DwOutput)) -> (pair i64 (c/DwStream s d)) !e
+    (let* ((slot (c/dwstream-up-host st))
+           (plan (w/dw-cuda-submit-plan (c/dwstream-plan st) (c/dwstream-cfg st) (c/dwstream-stage st)
+                                        (c/dwstream-dev-options st) (nth slot (c/dwstream-host-addrs st))
+                                        (nth slot (c/dwstream-host-sparse st))
+                                        (nth slot (c/dwstream-host-uhm st)) view)))
+      (if (c/dwoutput-released o)
+        (let* ((r (c/dw-cuda-stream-wait-event! (c/dwstream-driver st) (c/dwstream-copy st)
+                                                (c/dwoutput-consumed o)))
+               (st1 (c/dwstream-with-driver st (cdr r))))
+          (if (fx= (c/dwret-rc (car r)) 0) (cuda-submit-body st1 plan o) (cons -6 st1)))
+        (cuda-submit-body st plan o))))
+
+  ;; The uploader's work outside the lock. Only this worker waits for DMA, and only so it can
+  ;; return the pinned storage to the reader; publication already happened.
+  (def- (upload-run s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d))) -> (c/DwStream s d) !e
+    (if (fx= (c/dwstream-up-act st) 4)
+      (let* ((r (c/dw-cuda-event-sync! (c/dwstream-driver st) (c/dwstream-input-done st)))
+             (st1 (c/dwstream-with-driver st (cdr r))))
+        (c/dwstream-with-up-rc st1 (if (fx= (c/dwret-rc (car r)) 0) 0 -6)))
+      (let* ((slot (c/dwstream-up-out st))
+             (o (nth slot (c/dwstream-outputs st)))
+             (view (w/dw-bind-view (c/dwstream-plan st) (c/dwstream-cfg st) (w/dwslab-base (c/dwoutput-view o))
+                                   (w/dw-fx (w/dwcfg-backend (c/dwstream-cfg st))) (c/dwstream-up-seq st)
+                                   (nth (c/dwstream-up-host st) (c/dwstream-host-sparse st))))
+             (st1 (c/dwstream-with-outputs st (c/dw-set-output (c/dwstream-outputs st) slot
+                                                               (c/dwoutput-with-view o view))))
+             (r (if (c/dw-gpu? st1) (cuda-upload st1 view (nth slot (c/dwstream-outputs st1)))
+                    (cpu-upload st1 view))))
+        (c/dwstream-with-up-rc (cdr r) (car r)))))
+
+  ;; Worker entry: CUDA adopts the creator's context, while the CPU worker restores the default
+  ;; floating-point mode its scalar transform assumes.
+  (def- (upload-enter s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d))) -> (c/DwStream s d) !e
+    (if (c/dwstream-up-entered st)
+      st
+      (let ((st0 (c/dwstream-with-up-entered st t)))
+        (if (c/dw-gpu? st0)
+          (let* ((r (c/dw-cuda-ctx-push! (c/dwstream-driver st0) (c/dwstream-cuda-ctx st0)))
+                 (st1 (c/dwstream-with-driver st0 (cdr r)))
+                 (bound (fx= (c/dwret-rc (car r)) 0)))
+            (c/dwstream-with-up-rc (c/dwstream-with-up-bound st1 bound) (if bound 0 -6)))
+          (let* ((r (c/dw-fp-default! (c/dwstream-driver st0))) (st1 (c/dwstream-with-driver st0 (cdr r))))
+            (c/dwstream-with-up-rc st1 (if (fx= (c/dwret-rc (car r)) 0) 0 -1)))))))
+
+  ;; Uploader exit under the lock: pop the context, commit the final status, then stop everything.
+  ;; A zero final status takes the worker's status, or STOPPED when the worker had none to report.
+  (def- (upload-finish s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d))) -> (c/DwStream s d) !e
+    (let* ((popped (if (c/dwstream-up-bound st)
+                     (let* ((r (c/dw-cuda-ctx-pop! (c/dwstream-driver st)))
+                            (st1 (c/dwstream-with-driver st (cdr r))))
+                       (if (fx= (c/dwret-rc (car r)) 0) st1 (c/dwstream-with-up-exit-rc st1 -6)))
+                     st))
+           (st2 (if (fx= (c/dwstream-final-status popped) 0)
+                  (c/dwstream-with-final-status popped
+                                                (if (fx= (c/dwstream-up-exit-rc popped) 0) -9
+                                                    (c/dwstream-up-exit-rc popped)))
+                  popped)))
+      (c/dw-stop-locked (c/dwstream-with-stopping (c/dwstream-with-finished st2 t) t))))
+
+  ;; One uploader thread iteration, reporting the act it chose and respecting parked state.
+  (def (dw-uploader-step s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)))
+    -> (c/DwResult s d) !e
+    (cond
+      ((or (not (c/dw-live? st)) (= (c/dwstream-uploader st) 0)) (c/dw-result -1 st))
+      ((c/dwstream-up-exited st) (c/dw-result 2 st))
+      ((c/dwstream-up-parked st) (c/dw-result 1 st))
+      (t
+       (let* ((st1 (upload-next (c/dw-lock (upload-enter st))))
+              (st2 (if (c/dwstream-up-notify st1) (c/dw-broadcast st1) st1))
+              (act (c/dwstream-up-act st2)))
+         (cond
+           ((fx= act 1) (c/dw-result act (c/dw-unlock (c/dw-park (c/dwstream-with-up-parked st2 t)))))
+           ((fx= act 2) (c/dw-result act (c/dw-unlock (c/dwstream-with-up-exited (upload-finish st2) t))))
+           (t (c/dw-result act (upload-run (c/dw-unlock st2)))))))))
+
+  ;; Cooperative scheduling until both workers park, yield on non-blocking I/O, or exit.
+  (def- (pump-rounds s d !e :where (c/DwSourceOps s !e) (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (budget i64)) -> (c/DwStream s d) !e
+    (if (fx<= budget 0)
+      st
+      (let* ((was-parked (c/dwstream-prod-parked st))
+             (a (dw-producer-step st))
+             (b (dw-uploader-step (c/dwresult-stream a)))
+             (st1 (c/dwresult-stream b))
+             (woke-prod (and was-parked
+                             (not (c/dwstream-prod-parked st1))
+                             (not (c/dwstream-prod-exited st1)))))
+        (if (and (fx< (c/dwresult-status a) 3) (fx< (c/dwresult-status b) 3) (not woke-prod))
+          st1
+          (pump-rounds st1 (fx- budget 1))))))
+
+  ;; Runs both workers until no batch can move without a consumer release. A pumped start in
+  ;; the read but not yet stored state would drop the pending batch, so it refuses, unless
+  ;; stopping lets the producer abort the staged frame instead.
+  (def (dw-stream-pump s d !e :where (c/DwSourceOps s !e)
+                                     (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d))) -> (c/DwResult s d) !e
+    (if (or (not (c/dw-live? st)) (not (c/dwstream-started st))
+            (and (fx= (c/dwstream-prod-stage st) 3) (not (c/dwstream-stopping st))))
+      (c/dw-result -1 st)
+      (c/dw-result 0 (pump-rounds st 10000))))
+
+  ;;; ---- Lifecycle and leases ----
+
+  ;; rt_dw_stream_start. If the uploader won't start, the producer is stopped and joined, and the
+  ;; stopping mark stays: the stream can be destroyed, but never started again.
+  (def (dw-stream-start s d !e :where (c/DwSourceOps s !e)
+                                      (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d))) -> (c/DwResult s d) !e
+    (if (not (c/dw-live? st))
+      (c/dw-result -1 st)
+      (let* ((locked (c/dw-lock st))
+             (invalid (or (c/dwstream-started locked) (c/dwstream-stopping locked)))
+             (st1 (c/dw-unlock locked)))
+        (if invalid
+          (c/dw-result -1 st1)
+          (let* ((a (c/dw-thread-create! (c/dwstream-driver st1) 0)) (st2 (c/dwstream-with-driver st1 (cdr a))))
+            (if (or (not (fx= (c/dwret-rc (car a)) 0)) (= (c/dwret-val (car a)) 0))
+              (c/dw-result -2 st2)
+              (let* ((st3 (c/dwstream-with-producer st2 (c/dwret-val (car a))))
+                     (b (c/dw-thread-create! (c/dwstream-driver st3) 1))
+                     (st4 (c/dwstream-with-driver st3 (cdr b))))
+                (if (or (not (fx= (c/dwret-rc (car b)) 0)) (= (c/dwret-val (car b)) 0))
+                  (let* ((st5 (c/dw-unlock (c/dw-stop-locked (c/dw-lock st4))))
+                         (st6 (join-producer st5)))
+                    (c/dw-result -2 (c/dwstream-with-producer st6 0)))
+                  (c/dw-result 0 (c/dwstream-with-started (c/dwstream-with-uploader st4 (c/dwret-val (car b))) t))))))))))
+
+  ;; Steps the producer to its exit, then joins its scheduler handle.
+  (def- (join-producer s d !e :where (c/DwSourceOps s !e)
+                                     (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d))) -> (c/DwStream s d) !e
+    (if (= (c/dwstream-producer st) 0)
+      st
+      (let ((st1 (drain-producer st 16)))
+        (c/dwstream-with-driver st1 (cdr (c/dw-thread-join! (c/dwstream-driver st1)
+                                                            (c/dwstream-producer st1)))))))
+  (def- (drain-producer s d !e :where (c/DwSourceOps s !e)
+                                      (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (n i64)) -> (c/DwStream s d) !e
+    (if (or (fx<= n 0) (c/dwstream-prod-exited st))
+      st
+      (drain-producer (c/dwresult-stream (dw-producer-step st)) (fx- n 1))))
+
+  ;; Steps the uploader to its exit, then joins it. A published CUDA batch still gets its DMA
+  ;; wait here, because stopping doesn't cancel an act already chosen.
+  (def- (join-uploader s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d))) -> (c/DwStream s d) !e
+    (if (= (c/dwstream-uploader st) 0)
+      st
+      (let ((st1 (drain-uploader st 16)))
+        (c/dwstream-with-driver st1 (cdr (c/dw-thread-join! (c/dwstream-driver st1)
+                                                            (c/dwstream-uploader st1)))))))
+  (def- (drain-uploader s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)) (n i64))
+    -> (c/DwStream s d) !e
+    (if (or (fx<= n 0) (c/dwstream-up-exited st))
+      st
+      (drain-uploader (c/dwresult-stream (dw-uploader-step st)) (fx- n 1))))
+
+  ;; Acquire's queue decision: a fault outranks ready batches, ready batches outrank the final
+  ;; status, and an unfinished stream simply has nothing yet.
+  (def- (acquire-step s d) ((st (c/DwStream s d))) -> (pair i64 i64)
+    (cond
+      ((c/dwstream-cuda-faulted st) (cons -6 0))
+      ((not (= (c/dwstream-acquired st) (c/dwstream-published st)))
+       (cons 0 (w/dw-slab-slot (c/dwstream-acquired st))))
+      ((c/dwstream-finished st)
+       (cons (if (fx= (c/dwstream-final-status st) 0) -9 (c/dwstream-final-status st)) 0))
+      (t (cons 1 0))))
+
+  ;; Commits one lease and copies its view for the caller.
+  (def- (acquire-commit s d) ((st (c/DwStream s d)) (slot i64) (stream int)) -> (c/DwResult s d)
+    (let* ((o (nth slot (c/dwstream-outputs st)))
+           (st1 (c/dwstream-with-acquired
+                  (c/dwstream-with-outputs
+                    st (c/dw-set-output (c/dwstream-outputs st) slot
+                                        (c/dwoutput-with-state (c/dwoutput-with-compute o stream) 3)))
+                  (+ (c/dwstream-acquired st) 1))))
+      (c/make-dwresult 0 st1 (c/dwoutput-view o))))
+
+  ;; rt_dw_stream_acquire_gpu_batch, a polling call. Lock contention is AGAIN, CPU streams require
+  ;; stream 0, CUDA readiness inserts one event wait, and a failed wait commits no lease.
+  (def (dw-stream-acquire s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)) (stream int))
+    -> (c/DwResult s d) !e
+    (if (or (not (c/dw-live? st)) (not (c/dwstream-started st)) (not (w/dw-u64? stream))
+            (and (not (= stream 0)) (not (= (w/dwcfg-backend (c/dwstream-cfg st)) 2))))
+      (c/dw-result -1 st)
+      (let* ((r (c/dw-mutex-trylock! (c/dwstream-driver st) (c/dwstream-mutex st)))
+             (st1 (c/dwstream-with-driver st (cdr r))))
+        (cond
+          ((fx= (c/dwret-rc (car r)) 1) (c/dw-result 1 st1))
+          ((not (fx= (c/dwret-rc (car r)) 0)) (c/dw-result -2 st1))
+          (t
+           (let ((step (acquire-step st1)))
+             (if (not (fx= (car step) 0))
+               (c/dw-result (car step) (c/dw-unlock st1))
+               (let* ((slot (cdr step))
+                      ((waited (pair i64 (c/DwStream s d))) (if (c/dw-gpu? st1)
+                                (let ((q (c/dw-cuda-stream-wait-event!
+                                           (c/dwstream-driver st1) stream
+                                           (c/dwoutput-ready (nth slot (c/dwstream-outputs st1))))))
+                                  (cons (c/dwret-rc (car q)) (c/dwstream-with-driver st1 (cdr q))))
+                                (cons 0 st1))))
+                 (if (not (fx= (car waited) 0))
+                   (c/dw-result -6 (c/dw-unlock (cdr waited)))
+                   (let ((got (acquire-commit (cdr waited) slot stream)))
+                     (c/dwresult-with-stream got (c/dw-unlock (c/dwresult-stream got)))))))))))))
+
+  ;; A lease matches by sequence slot, sequence and base; every other slab field may be a copy's.
+  (def- (release-slot s d) ((st (c/DwStream s d)) (slab w/DwSlab)) -> (? i64)
+    (if (not (w/dw-u64? (w/dwslab-sequence slab)))
+      nil
+      (let* ((slot (w/dw-slab-slot (w/dwslab-sequence slab))) (o (nth slot (c/dwstream-outputs st))))
+        (if (and (fx= (c/dwoutput-state o) 3)
+                 (= (w/dwslab-sequence (c/dwoutput-view o)) (w/dwslab-sequence slab))
+                 (= (w/dwslab-base (c/dwoutput-view o)) (w/dwslab-base slab))
+                 (not (= (w/dwslab-base slab) 0)))
+          slot
+          nil))))
+
+  ;; rt_dw_stream_release_gpu_batch. A failed consumed record ends the lease, quarantines the
+  ;; slab and stops the workers, so destroy won't answer BUSY forever.
+  (def (dw-stream-release s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)) (slab w/DwSlab))
+    -> (c/DwResult s d) !e
+    (if (or (not (c/dw-live? st)) (not (c/dwstream-started st)))
+      (c/dw-result -1 st)
+      (let* ((st1 (c/dw-lock st)) (slot (release-slot st1 slab)))
+        (if (null slot)
+          (c/dw-result -1 (c/dw-unlock st1))
+          (let* ((o (nth slot (c/dwstream-outputs st1)))
+                 ((rec (pair bool (c/DwStream s d))) (if (c/dw-gpu? st1)
+                        (let ((q (c/dw-cuda-event-record! (c/dwstream-driver st1) (c/dwoutput-consumed o)
+                                                          (c/dwoutput-compute o))))
+                          (cons (not (fx= (c/dwret-rc (car q)) 0)) (c/dwstream-with-driver st1 (cdr q))))
+                        (cons nil st1)))
+                 (st2 (cdr rec))
+                 (o1 (nth slot (c/dwstream-outputs st2))))
+            (if (car rec)
+              (let ((st3 (c/dwstream-with-stopping
+                           (c/dwstream-with-final-status
+                             (c/dwstream-with-outputs
+                               (c/dwstream-with-cuda-faulted st2 t)
+                               (c/dw-set-output (c/dwstream-outputs st2) slot
+                                                (c/dwoutput-with-state (c/dwoutput-with-released o1 nil) 4)))
+                             -6)
+                           t)))
+                (c/dw-result -6 (c/dw-unlock (c/dw-stop-locked st3))))
+              (c/dw-result 0 (c/dw-unlock
+                               (c/dw-broadcast
+                                 (c/dwstream-with-outputs
+                                   st2 (c/dw-set-output (c/dwstream-outputs st2) slot
+                                                        (c/dwoutput-with-state
+                                                          (c/dwoutput-with-released o1 t) 0))))))))))))
+
+  ;; Public stop for session teardown: mark stopping, close the cancellation writer, wake workers.
+  (def (dw-stream-stop s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d))) -> (c/DwResult s d) !e
+    (if (not (c/dw-live? st)) (c/dw-result -1 st) (c/dw-result 0 (c/dw-unlock (c/dw-stop-locked (c/dw-lock st))))))
+
+  ;; Synchronizes released slab events after the copy stream, keeping the first failure sticky.
+  (def- (drain-events s d !e :where (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (outs (list c/DwOutput)) (failed bool)) -> (pair bool (c/DwStream s d)) !e
+    (cond
+      ((null outs) (cons failed st))
+      ((not (c/dwoutput-released (car outs))) (drain-events st (cdr outs) failed))
+      (t (let* ((r (c/dw-cuda-event-sync! (c/dwstream-driver st) (c/dwoutput-consumed (car outs))))
+                (st1 (c/dwstream-with-driver st (cdr r))))
+           (drain-events st1 (cdr outs) (or failed (not (fx= (c/dwret-rc (car r)) 0))))))))
+
+  ;; dw_cuda_drain: the copy stream first, then every released consumer.
+  (def- (cuda-drain s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)))
+    -> (pair i64 (c/DwStream s d)) !e
+    (let* ((r (c/dw-cuda-stream-sync! (c/dwstream-driver st) (c/dwstream-copy st)))
+           (st1 (c/dwstream-with-driver st (cdr r)))
+           (got (drain-events st1 (c/dwstream-outputs st1) (not (fx= (c/dwret-rc (car r)) 0)))))
+      (cons (if (car got) -6 0) (cdr got))))
+
+  ;; Closes the source when its vtable has a close.
+  (def- (close-source s d !e :where (c/DwSourceOps s !e)) ((st (c/DwStream s d))) -> (c/DwStream s d) !e
+    (if (fx= (fxand (c/dw-source-caps (c/dwstream-source st)) 4) 0)
+      st
+      (c/dwstream-with-source st (c/dw-source-close! (c/dwstream-source st)))))
+
+  ;; Destroy's second half, once no lease can refuse it.
+  (def- (destroy-body s d !e :where (c/DwSourceOps s !e)
+                                    (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d)) (faulted bool) (ctx-ok bool)) -> (c/DwResult s d) !e
+    (let* ((st1 (join-uploader (join-producer st)))
+           (drained (cond
+                      ((not (c/dw-gpu? st1)) (cons 0 st1))
+                      (faulted (cons -6 st1))
+                      (t (cuda-drain st1))))
+           (rc (car drained))
+           (st2 (if (not (fx= rc 0)) (c/dwstream-with-cuda-faulted (cdr drained) t) (cdr drained)))
+           ((copy-ok (pair bool (c/DwStream s d))) (if (and (not (fx= rc 0)) ctx-ok (not (= (c/dwstream-copy st2) 0)))
+                      (let ((r (c/dw-cuda-stream-sync! (c/dwstream-driver st2) (c/dwstream-copy st2))))
+                        (cons (fx= (c/dwret-rc (car r)) 0) (c/dwstream-with-driver st2 (cdr r))))
+                      (cons (and (not (fx= rc 0)) ctx-ok (= (c/dwstream-copy st2) 0)) st2))))
+      (c/dw-result rc (c/dwstream-with-destroyed (c/dw-free (close-source (cdr copy-ok)) (car copy-ok)) t))))
+
+  ;; rt_dw_stream_destroy. A wrong CUDA context refuses a healthy stream, a held lease answers
+  ;; BUSY without tearing anything down, and a faulted stream still joins and quarantines.
+  (def (dw-stream-destroy s d !e :where (c/DwSourceOps s !e)
+                                        (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d))) -> (c/DwResult s d) !e
+    (if (not (c/dw-live? st))
+      (c/dw-result -1 st)
+      (let* ((st1 (c/dw-lock st))
+             (faulted (c/dwstream-cuda-faulted st1))
+             ((ctx (pair bool (c/DwStream s d))) (if (c/dw-gpu? st1)
+                    (let ((r (c/dw-cuda-current-ctx! (c/dwstream-driver st1))))
+                      (cons (and (fx= (c/dwret-rc (car r)) 0) (= (c/dwret-val (car r)) (c/dwstream-cuda-ctx st1)))
+                            (c/dwstream-with-driver st1 (cdr r))))
+                    (cons t st1)))
+             (st2 (cdr ctx))
+             (leased (or (fx= (c/dwoutput-state (nth 0 (c/dwstream-outputs st2))) 3)
+                         (fx= (c/dwoutput-state (nth 1 (c/dwstream-outputs st2))) 3)))
+             (rc (cond
+                   ((and (not (car ctx)) (not faulted)) -1)
+                   (leased -8)
+                   (t 0)))
+             (st3 (c/dw-unlock (if (fx= rc 0) (c/dw-stop-locked st2) st2))))
+        (if (not (fx= rc 0)) (c/dw-result rc st3) (destroy-body st3 faulted (car ctx))))))
+
+  ;; Session teardown when the driver revoked its context: join the host workers, close the
+  ;; source, and leave CUDA objects to the driver instead of freeing them in an unknown context.
+  (def (dw-stream-force-destroy s d !e :where (c/DwSourceOps s !e)
+                                              (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d))) -> (c/DwResult s d) !e
+    (if (not (c/dw-live? st))
+      (c/dw-result -1 st)
+      (let* ((st1 (join-uploader (join-producer (c/dw-unlock (c/dw-stop-locked (c/dw-lock st))))))
+             (st2 (close-source st1))
+             (st3 (if (c/dw-gpu? st2)
+                    (c/dwstream-with-host-ring
+                      (c/dwstream-with-cuda-lib
+                        (c/dwstream-with-driver st2 (cdr (c/dw-cuda-lib-close! (c/dwstream-driver st2)
+                                                                               (c/dwstream-cuda-lib st2))))
+                        0)
+                      0)
+                    st2)))
+        (c/dw-result 0 (c/dwstream-with-destroyed (c/dw-free st3 nil) t)))))
+
+  ;;; ---- Fork handling ----
+
+  ;; Atfork prepare only trylocks, because a prepare handler must never block. The mark records
+  ;; whether the cancellation writer was stable when the snapshot happened.
+  (def (dw-stream-atfork-prepare s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)))
+    -> (c/DwResult s d) !e
+    (if (not (c/dw-live? st))
+      (c/dw-result -1 st)
+      (let* ((r (c/dw-mutex-trylock! (c/dwstream-driver st) (c/dwstream-mutex st)))
+             (st1 (c/dwstream-with-driver st (cdr r))))
+        (c/dw-result 0 (c/dwstream-with-fork-locked st1 (fx= (c/dwret-rc (car r)) 0))))))
+
+  ;; The parent releases exactly the lock prepare obtained.
+  (def (dw-stream-atfork-parent s d !e :where (c/DwStreamDriver d !e)) ((st (c/DwStream s d)))
+    -> (c/DwResult s d) !e
+    (if (c/dwstream-fork-locked st)
+      (c/dw-result 0 (c/dw-unlock (c/dwstream-with-fork-locked st nil)))
+      (c/dw-result 0 st)))
+
+  ;; The child abandons the inherited stream instead of joining vanished threads. It closes the
+  ;; source and read end, and touches the writer only when prepare proved it wasn't recycled.
+  (def (dw-stream-atfork-child s d !e :where (c/DwSourceOps s !e)
+                                             (c/DwStreamDriver d !e))
+    ((st (c/DwStream s d))) -> (c/DwResult s d) !e
+    (if (not (c/dw-live? st))
+      (c/dw-result -1 st)
+      (let* ((st1 (c/dwstream-with-source st (c/dw-source-fork-child! (c/dwstream-source st))))
+             (st2 (if (fx>= (c/dwstream-cancel-read st1) 0)
+                    (c/dwstream-with-cancel-read
+                      (c/dwstream-with-driver st1 (cdr (c/dw-fd-close! (c/dwstream-driver st1)
+                                                                       (c/dwstream-cancel-read st1))))
+                      -1)
+                    st1))
+             (st3 (if (and (c/dwstream-fork-locked st2) (fx>= (c/dwstream-cancel-write st2) 0))
+                    (c/dwstream-with-cancel-write
+                      (c/dwstream-with-driver st2 (cdr (c/dw-fd-close! (c/dwstream-driver st2)
+                                                                       (c/dwstream-cancel-write st2))))
+                      -1)
+                    st2)))
+        (c/dw-result 0 (c/dwstream-with-abandoned st3 t))))))

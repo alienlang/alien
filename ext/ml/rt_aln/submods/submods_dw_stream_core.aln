@@ -1,0 +1,646 @@
+;;; ext/ml/rt_aln/submods/submods_dw_stream_core.aln -- DW stream traits, state and creation.
+;;; The C stream reaches the world through a source vtable, pthreads, POSIX descriptors and typed
+;;; CUDA driver calls. Here both boundaries are effect-polymorphic traits whose methods return the
+;;; next source or driver state, so no struct or map ever stores an effectful closure. A real
+;;; adapter implements the traits over !ffi; tests implement them over strict in-memory doubles.
+;;; Creation, backend selection and teardown follow rt_dw_stream.c call for call, because the
+;;; order decides which status a double failure reports and what a faulted destroy may free.
+
+(module submods_dw_stream_core
+  (import submods_dw_stream_wire :as w)
+  (export DwSourceOps DwStreamDriver dw-source-caps dw-source-nonblock? dw-source-next-batch! dw-source-reset!
+          dw-source-close! dw-source-fork-child! dw-control-alloc! dw-control-free! dw-mutex-init! dw-mutex-destroy!
+          dw-mutex-lock! dw-mutex-trylock! dw-mutex-unlock! dw-cond-init! dw-cond-destroy! dw-cond-broadcast!
+          dw-cond-wait! dw-cond-park! dw-cancel-pipe! dw-fd-close! dw-host-alloc! dw-host-free! dw-memory-write!
+          dw-memory-read! dw-thread-create! dw-thread-join! dw-fp-default! dw-cuda-lib-open!
+          dw-cuda-lib-close! dw-cuda-init! dw-cuda-current-ctx! dw-cuda-ctx-device! dw-cuda-device-major!
+          dw-cuda-ctx-push! dw-cuda-ctx-pop! dw-cuda-module-load! dw-cuda-module-unload!
+          dw-cuda-module-function! dw-cuda-pinned-alloc! dw-cuda-pinned-free! dw-cuda-device-alloc!
+          dw-cuda-device-free! dw-cuda-h2d! dw-cuda-h2d-async! dw-cuda-stream-create! dw-cuda-stream-destroy!
+          dw-cuda-stream-sync! dw-cuda-stream-wait-event! dw-cuda-event-create! dw-cuda-event-destroy!
+          dw-cuda-event-record! dw-cuda-event-sync! dw-cuda-event-query! dw-cuda-launch! dw-file-open!
+          dw-file-stat! dw-fd-dup! dw-socket-type! dw-poll! dw-pread! dw-recv! dw-read! dw-source-can-read
+          dw-source-can-reset dw-source-can-close dw-source-borrowed dw-act-start dw-act-wait dw-act-exit
+          dw-act-run dw-act-finish dw-out-free dw-out-fill dw-out-ready dw-out-leased dw-out-faulted
+          dw-thread-producer dw-thread-uploader dw-lock-busy dw-empty-slab dw-shell dw-result dw-set-int
+          dw-set-output dw-gpu? dw-live? dw-lock dw-unlock dw-broadcast dw-wait dw-park dw-stop-locked dw-free-host
+          dw-free dw-stream-create DwRet make-dwret dwret-rc dwret-with-rc dwret-val dwret-with-val dwret-aux
+          dwret-with-aux dwret-err dwret-with-err dwret-bytes dwret-with-bytes DwSourceRet make-dwsourceret
+          dwsourceret-status dwsourceret-with-status dwsourceret-frame dwsourceret-with-frame DwOutput
+          make-dwoutput dwoutput-view dwoutput-with-view dwoutput-state dwoutput-with-state dwoutput-ready
+          dwoutput-with-ready dwoutput-consumed dwoutput-with-consumed dwoutput-released
+          dwoutput-with-released dwoutput-compute dwoutput-with-compute DwStream make-dwstream dwstream-source
+          dwstream-with-source dwstream-driver dwstream-with-driver dwstream-cfg dwstream-with-cfg
+          dwstream-plan dwstream-with-plan dwstream-valid dwstream-with-valid dwstream-destroyed
+          dwstream-with-destroyed dwstream-abandoned dwstream-with-abandoned dwstream-control
+          dwstream-with-control dwstream-mutex dwstream-with-mutex dwstream-cond dwstream-with-cond
+          dwstream-cancel-read dwstream-with-cancel-read dwstream-cancel-write dwstream-with-cancel-write
+          dwstream-options dwstream-with-options dwstream-indices dwstream-with-indices dwstream-scratch
+          dwstream-with-scratch dwstream-host-ring dwstream-with-host-ring dwstream-cpu-slabs
+          dwstream-with-cpu-slabs dwstream-cuda-lib dwstream-with-cuda-lib dwstream-cuda-ctx
+          dwstream-with-cuda-ctx dwstream-cuda-module dwstream-with-cuda-module dwstream-cuda-fns
+          dwstream-with-cuda-fns dwstream-copy dwstream-with-copy dwstream-input-done dwstream-with-input-done
+          dwstream-slabs dwstream-with-slabs dwstream-stage dwstream-with-stage dwstream-dev-options
+          dwstream-with-dev-options dwstream-host-addrs dwstream-with-host-addrs dwstream-host-sparse
+          dwstream-with-host-sparse dwstream-host-uhm dwstream-with-host-uhm dwstream-outputs
+          dwstream-with-outputs dwstream-produced dwstream-with-produced dwstream-host-done
+          dwstream-with-host-done dwstream-published dwstream-with-published dwstream-acquired
+          dwstream-with-acquired dwstream-input-status dwstream-with-input-status dwstream-final-status
+          dwstream-with-final-status dwstream-started dwstream-with-started dwstream-stopping
+          dwstream-with-stopping dwstream-input-ended dwstream-with-input-ended dwstream-finished
+          dwstream-with-finished dwstream-cuda-faulted dwstream-with-cuda-faulted dwstream-producer
+          dwstream-with-producer dwstream-uploader dwstream-with-uploader dwstream-prod-act
+          dwstream-with-prod-act dwstream-prod-stage dwstream-with-prod-stage dwstream-prod-nonempty
+          dwstream-with-prod-nonempty dwstream-prod-host dwstream-with-prod-host dwstream-prod-rc
+          dwstream-with-prod-rc dwstream-prod-notify dwstream-with-prod-notify dwstream-prod-parked
+          dwstream-with-prod-parked dwstream-prod-exited dwstream-with-prod-exited dwstream-up-act
+          dwstream-with-up-act dwstream-up-host dwstream-with-up-host dwstream-up-out dwstream-with-up-out
+          dwstream-up-seq dwstream-with-up-seq dwstream-up-rc dwstream-with-up-rc dwstream-up-exit-rc
+          dwstream-with-up-exit-rc dwstream-up-notify dwstream-with-up-notify dwstream-up-parked
+          dwstream-with-up-parked dwstream-up-bound dwstream-with-up-bound dwstream-up-entered
+          dwstream-with-up-entered dwstream-up-exited dwstream-with-up-exited dwstream-fork-locked
+          dwstream-with-fork-locked DwResult make-dwresult
+          dwresult-status dwresult-with-status dwresult-stream dwresult-with-stream dwresult-slab
+          dwresult-with-slab)
+
+  ;; One driver result: a CUDA, errno or plain success code, two integer values, an error class
+  ;; for descriptor calls (1 interrupted, 2 would-block, 3 other) and any bytes read.
+  (struct DwRet (rc i64) (val int) (aux int) (err i64) (bytes str))
+
+  ;; One source read: an RT_DW_* status and, on OK, one complete frame.
+  (struct DwSourceRet (status i64) (frame (or str slice)))
+
+  ;; Source capability bits. They stand for the vtable pointers C can leave null, plus the
+  ;; borrowed-frame mark that lets a memory source skip its scratch buffer.
+  (def dw-source-can-read () -> i64 1)
+  (def dw-source-can-reset () -> i64 2)
+  (def dw-source-can-close () -> i64 4)
+  (def dw-source-borrowed () -> i64 8)
+
+  ;; The rt_dw_source_t vtable as a trait. next-batch! gets the scratch address and capacity and
+  ;; the cancellation descriptor; non-blocking sources return status 1 (RT_DW_AGAIN) when idle so
+  ;; cooperative pumps never block. fork-child! abandons inherited descriptors in a forked child.
+  (trait (DwSourceOps s !e)
+    (dw-source-caps ((x s)) -> i64)
+    (dw-source-nonblock? ((x s)) -> bool)
+    (dw-source-next-batch! ((x s) (scratch int) (cap int) (stop i64)) -> (pair DwSourceRet s) !e)
+    (dw-source-reset! ((x s)) -> (pair i64 s) !e)
+    (dw-source-close! ((x s)) -> s !e)
+    (dw-source-fork-child! ((x s)) -> s !e))
+
+  ;; Everything the stream asks of the host, the scheduler and the GPU. Allocation methods return
+  ;; a nonzero address or handle on success and zero on failure, so handle 0 never looks live.
+  ;; Descriptors keep their POSIX range instead, where 0 is a real descriptor and -1 means none.
+  ;; dw-cuda-lib-open! loads every driver symbol or none and reports little-endianness in aux;
+  ;; dw-cuda-module-load! loads the emitter's DW module, whose text the adapter owns.
+  (trait (DwStreamDriver d !e)
+    (dw-control-alloc! ((x d) (n int)) -> (pair DwRet d) !e)
+    (dw-control-free! ((x d) (h int)) -> (pair DwRet d) !e)
+    (dw-mutex-init! ((x d)) -> (pair DwRet d) !e)
+    (dw-mutex-destroy! ((x d) (h int)) -> (pair DwRet d) !e)
+    (dw-mutex-lock! ((x d) (h int)) -> (pair DwRet d) !e)
+    (dw-mutex-trylock! ((x d) (h int)) -> (pair DwRet d) !e)
+    (dw-mutex-unlock! ((x d) (h int)) -> (pair DwRet d) !e)
+    (dw-cond-init! ((x d)) -> (pair DwRet d) !e)
+    (dw-cond-destroy! ((x d) (h int)) -> (pair DwRet d) !e)
+    (dw-cond-broadcast! ((x d) (h int)) -> (pair DwRet d) !e)
+    (dw-cond-wait! ((x d) (h int) (mutex int)) -> (pair DwRet d) !e)
+    ;; Register a cooperative waiter under the mutex, returning immediately without waiting.
+    (dw-cond-park! ((x d) (h int) (mutex int)) -> (pair DwRet d) !e)
+    (dw-cancel-pipe! ((x d)) -> (pair DwRet d) !e)
+    (dw-fd-close! ((x d) (fd i64)) -> (pair DwRet d) !e)
+    (dw-host-alloc! ((x d) (n int) (align int)) -> (pair DwRet d) !e)
+    (dw-host-free! ((x d) (addr int)) -> (pair DwRet d) !e)
+    (dw-memory-write! ((x d) (addr int) (bytes str)) -> (pair DwRet d) !e)
+    (dw-memory-read! ((x d) (addr int) (n int)) -> (pair DwRet d) !e)
+    (dw-thread-create! ((x d) (kind i64)) -> (pair DwRet d) !e)
+    (dw-thread-join! ((x d) (h int)) -> (pair DwRet d) !e)
+    (dw-fp-default! ((x d)) -> (pair DwRet d) !e)
+    (dw-cuda-lib-open! ((x d)) -> (pair DwRet d) !e)
+    (dw-cuda-lib-close! ((x d) (lib int)) -> (pair DwRet d) !e)
+    (dw-cuda-init! ((x d)) -> (pair DwRet d) !e)
+    (dw-cuda-current-ctx! ((x d)) -> (pair DwRet d) !e)
+    (dw-cuda-ctx-device! ((x d) (ctx int)) -> (pair DwRet d) !e)
+    (dw-cuda-device-major! ((x d) (dev int)) -> (pair DwRet d) !e)
+    (dw-cuda-ctx-push! ((x d) (ctx int)) -> (pair DwRet d) !e)
+    (dw-cuda-ctx-pop! ((x d)) -> (pair DwRet d) !e)
+    (dw-cuda-module-load! ((x d)) -> (pair DwRet d) !e)
+    (dw-cuda-module-unload! ((x d) (m int)) -> (pair DwRet d) !e)
+    (dw-cuda-module-function! ((x d) (m int) (name str)) -> (pair DwRet d) !e)
+    (dw-cuda-pinned-alloc! ((x d) (n int)) -> (pair DwRet d) !e)
+    (dw-cuda-pinned-free! ((x d) (addr int)) -> (pair DwRet d) !e)
+    (dw-cuda-device-alloc! ((x d) (n int)) -> (pair DwRet d) !e)
+    (dw-cuda-device-free! ((x d) (addr int)) -> (pair DwRet d) !e)
+    (dw-cuda-h2d! ((x d) (dst int) (src int) (n int)) -> (pair DwRet d) !e)
+    (dw-cuda-h2d-async! ((x d) (dst int) (src int) (n int) (stream int)) -> (pair DwRet d) !e)
+    (dw-cuda-stream-create! ((x d)) -> (pair DwRet d) !e)
+    (dw-cuda-stream-destroy! ((x d) (stream int)) -> (pair DwRet d) !e)
+    (dw-cuda-stream-sync! ((x d) (stream int)) -> (pair DwRet d) !e)
+    (dw-cuda-stream-wait-event! ((x d) (stream int) (ev int)) -> (pair DwRet d) !e)
+    (dw-cuda-event-create! ((x d)) -> (pair DwRet d) !e)
+    (dw-cuda-event-destroy! ((x d) (ev int)) -> (pair DwRet d) !e)
+    (dw-cuda-event-record! ((x d) (ev int) (stream int)) -> (pair DwRet d) !e)
+    (dw-cuda-event-sync! ((x d) (ev int)) -> (pair DwRet d) !e)
+    (dw-cuda-event-query! ((x d) (ev int)) -> (pair DwRet d) !e)
+    (dw-cuda-launch! ((x d) (fn int) (blocks i64) (args (list int)) (stream int)) -> (pair DwRet d) !e)
+    (dw-file-open! ((x d) (path str)) -> (pair DwRet d) !e)
+    (dw-file-stat! ((x d) (fd i64)) -> (pair DwRet d) !e)
+    (dw-fd-dup! ((x d) (fd i64)) -> (pair DwRet d) !e)
+    (dw-socket-type! ((x d) (fd i64)) -> (pair DwRet d) !e)
+    (dw-poll! ((x d) (stop i64) (fd i64) (nfds i64) (timeout i64)) -> (pair DwRet d) !e)
+    (dw-pread! ((x d) (fd i64) (pos int) (n int)) -> (pair DwRet d) !e)
+    ;; recv must use MSG_DONTWAIT; read must also be non-blocking without changing shared flags.
+    ;; Both return err=2 on EAGAIN and err=1 on EINTR, even after a readiness race.
+    (dw-recv! ((x d) (fd i64) (n int)) -> (pair DwRet d) !e)
+    (dw-read! ((x d) (fd i64) (n int)) -> (pair DwRet d) !e))
+
+  ;; Worker acts, in the leaves' numbering: start, wait, exit, run, and the finish act that
+  ;; rewinds the producer's source or waits for the uploader's input DMA.
+  (def dw-act-start () -> i64 0)
+  (def dw-act-wait () -> i64 1)
+  (def dw-act-exit () -> i64 2)
+  (def dw-act-run () -> i64 3)
+  (def dw-act-finish () -> i64 4)
+
+  ;; Slab states: free, filling, ready, leased, and quarantined after a release fault.
+  (def dw-out-free () -> i64 0)
+  (def dw-out-fill () -> i64 1)
+  (def dw-out-ready () -> i64 2)
+  (def dw-out-leased () -> i64 3)
+  (def dw-out-faulted () -> i64 4)
+
+  ;; Thread kinds the scheduler creates, and the trylock codes a driver reports.
+  (def dw-thread-producer () -> i64 0)
+  (def dw-thread-uploader () -> i64 1)
+  (def dw-lock-busy () -> i64 1)
+
+  ;; One slab slot: its view, state, ready and consumed events, lease stream and release mark.
+  (struct DwOutput (view w/DwSlab) (state i64) (ready int) (consumed int) (released bool) (compute int))
+
+  ;; The whole stream. Queue counters only move forward and slots derive from them, which is what
+  ;; keeps the producer, uploader and consumer from ever agreeing on a stale slot. The worker
+  ;; fields hold each thread's last act and result between cooperative steps.
+  (struct (DwStream s d)
+    (source s) (driver d) (cfg w/DwCfg) (plan w/DwPlan)
+    (valid bool) (destroyed bool) (abandoned bool)
+    (control int) (mutex int) (cond int) (cancel-read i64) (cancel-write i64)
+    (options int) (indices int) (scratch int) (host-ring int) (cpu-slabs int)
+    (cuda-lib int) (cuda-ctx int) (cuda-module int) (cuda-fns (list int)) (copy int) (input-done int)
+    (slabs int) (stage int) (dev-options int)
+    (host-addrs (list int)) (host-sparse (list int)) (host-uhm (list int)) (outputs (list DwOutput))
+    (produced int) (host-done int) (published int) (acquired int)
+    (input-status i64) (final-status i64)
+    (started bool) (stopping bool) (input-ended bool) (finished bool) (cuda-faulted bool)
+    (producer int) (uploader int)
+    (prod-act i64) (prod-stage i64) (prod-nonempty bool) (prod-host i64) (prod-rc i64)
+    (prod-notify bool) (prod-parked bool) (prod-exited bool)
+    (up-act i64) (up-host i64) (up-out i64) (up-seq int) (up-rc i64) (up-exit-rc i64) (up-notify bool)
+    (up-parked bool) (up-bound bool) (up-entered bool) (up-exited bool) (fork-locked bool))
+
+  ;; What every stream call returns: a status, the next stream, and a slab when one was acquired.
+  (struct (DwResult s d) (status i64) (stream (DwStream s d)) (slab (? w/DwSlab)))
+
+  ;; A slab view with no identity yet, for slots creation hasn't bound.
+  (def dw-empty-slab () -> w/DwSlab
+    (w/make-dwslab 0 0 0 0 0 0 0 0 0 (list 0 0 0 0 0 0) nil 0))
+
+  ;; A zero plan for streams whose creation failed before planning.
+  (def- zero-plan () -> w/DwPlan
+    (let ((z (list 0 0 0 0 0 0 0)))
+      (w/make-dwplan z z z 0 0 0 0 0 0 0 0 8)))
+
+  ;; Two free slab slots with no events.
+  (def- free-outputs () -> (list DwOutput)
+    (list (make-dwoutput (dw-empty-slab) 0 0 0 nil 0) (make-dwoutput (dw-empty-slab) 0 0 0 nil 0)))
+
+  ;; The calloc'd stream C starts from, with cancellation descriptors at -1.
+  (def (dw-shell s d) ((source s) (driver d) (cfg w/DwCfg)) -> (DwStream s d)
+    (make-dwstream source driver cfg (zero-plan) nil nil nil
+                   0 0 0 -1 -1 0 0 0 0 0 0 0 0 nil 0 0 0 0 0
+                   (list 0 0 0) (list 0 0 0) (list 0 0 0) (free-outputs)
+                   0 0 0 0 0 0 nil nil nil nil nil 0 0
+                   0 0 nil 0 0 nil nil nil 0 0 0 0 0 0 nil nil nil nil nil nil))
+
+  ;; Wraps a status and stream, with no slab.
+  (def (dw-result s d) ((status i64) (st (DwStream s d))) -> (DwResult s d)
+    (make-dwresult status st nil))
+
+  ;; Replaces one integer or output entry in a ring list.
+  (def dw-set-int ((xs (list int)) (i i64) (v int)) -> (list int)
+    (cond ((null xs) nil) ((fx= i 0) (cons v (cdr xs))) (t (cons (car xs) (dw-set-int (cdr xs) (fx- i 1) v)))))
+  (def dw-set-output ((xs (list DwOutput)) (i i64) (v DwOutput)) -> (list DwOutput)
+    (cond
+      ((null xs) nil)
+      ((fx= i 0) (cons v (cdr xs)))
+      (t (cons (car xs) (dw-set-output (cdr xs) (fx- i 1) v)))))
+
+  ;; True when the stream runs on CUDA, which a live library handle proves.
+  (def (dw-gpu? s d) ((st (DwStream s d))) -> bool (not (= (dwstream-cuda-lib st) 0)))
+
+  ;; True when calls may drive the stream at all.
+  (def (dw-live? s d) ((st (DwStream s d))) -> bool
+    (and (dwstream-valid st) (not (dwstream-destroyed st)) (not (dwstream-abandoned st))))
+
+  ;;; ---- Locking and stopping ----
+
+  ;; Takes the queue mutex. A cooperative scheduler serializes steps, so the lock can't contend;
+  ;; the hook still runs, because a real adapter needs the actual mutex for its threads.
+  (def (dw-lock s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d))) -> (DwStream s d) !e
+    (dwstream-with-driver st (cdr (dw-mutex-lock! (dwstream-driver st) (dwstream-mutex st)))))
+
+  ;; Releases the queue mutex.
+  (def (dw-unlock s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d))) -> (DwStream s d) !e
+    (dwstream-with-driver st (cdr (dw-mutex-unlock! (dwstream-driver st) (dwstream-mutex st)))))
+
+  ;; Wakes every queue waiter and clears both parked worker marks.
+  (def (dw-broadcast s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d))) -> (DwStream s d) !e
+    (dwstream-with-up-parked
+      (dwstream-with-prod-parked
+        (dwstream-with-driver st (cdr (dw-cond-broadcast! (dwstream-driver st) (dwstream-cond st))))
+        nil)
+      nil))
+
+  ;; Waits on the queue condition, or records the wait with a scheduler that will step us again.
+  (def (dw-wait s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d))) -> (DwStream s d) !e
+    (dwstream-with-driver st (cdr (dw-cond-wait! (dwstream-driver st) (dwstream-cond st) (dwstream-mutex st)))))
+
+  ;; Registers a cooperative waiter without blocking the pump. A broadcast makes it runnable.
+  (def (dw-park s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d))) -> (DwStream s d) !e
+    (dwstream-with-driver st (cdr (dw-cond-park! (dwstream-driver st) (dwstream-cond st) (dwstream-mutex st)))))
+
+  ;; dw_stop, called with the mutex held. Closing the writer wakes every poller, even a source
+  ;; that hasn't delivered any bytes or still owns its write end.
+  (def (dw-stop-locked s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d))) -> (DwStream s d) !e
+    (let* ((st1 (dwstream-with-stopping st t))
+           (fd (dwstream-cancel-write st1))
+           (st2 (if (fx>= fd 0)
+                  (dwstream-with-cancel-write
+                    (dwstream-with-driver st1 (cdr (dw-fd-close! (dwstream-driver st1) fd))) -1)
+                  st1)))
+      (dw-broadcast st2)))
+
+  ;;; ---- Freeing ----
+
+  ;; Frees a host allocation when one exists, as free(NULL) does nothing in C.
+  (def (dw-free-host s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (addr int))
+    -> (DwStream s d) !e
+    (if (= addr 0) st (dwstream-with-driver st (cdr (dw-host-free! (dwstream-driver st) addr)))))
+
+  ;; Destroys one event when it exists.
+  (def- (free-event s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (ev int)) -> (DwStream s d) !e
+    (if (= ev 0) st (dwstream-with-driver st (cdr (dw-cuda-event-destroy! (dwstream-driver st) ev)))))
+
+  ;; Frees one device allocation when it exists.
+  (def- (free-device s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (addr int)) -> (DwStream s d) !e
+    (if (= addr 0) st (dwstream-with-driver st (cdr (dw-cuda-device-free! (dwstream-driver st) addr)))))
+
+  ;; Releases one output's events unless a fault leaves its slab possibly in flight. A released
+  ;; slab whose consumed event won't synchronize counts as in flight, exactly as in C.
+  (def- (free-output s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (o DwOutput) (faulted bool) (in-flight bool)) -> (pair bool (DwStream s d)) !e
+    (let ((check (and faulted (not (fx= (dwoutput-state o) 4)) (dwoutput-released o)
+                      (not (= (dwoutput-consumed o) 0)))))
+      (cond
+        (check
+         (let* ((r (dw-cuda-event-sync! (dwstream-driver st) (dwoutput-consumed o)))
+                (st1 (dwstream-with-driver st (cdr r))))
+           (if (not (fx= (dwret-rc (car r)) 0))
+             (cons t st1)
+             (cons in-flight (free-event (free-event st1 (dwoutput-ready o)) (dwoutput-consumed o))))))
+        ((and faulted (fx= (dwoutput-state o) 4)) (cons t st))
+        (t
+         (cons in-flight (free-event (free-event st (dwoutput-ready o)) (dwoutput-consumed o)))))))
+
+  ;; dw_cuda_free. A faulted stream frees nothing unless the copy stream drained, and even then
+  ;; it keeps the slabs and events of any output a compute stream may still use.
+  (def- (cuda-free-body s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d))) -> (DwStream s d) !e
+    (let* ((faulted (dwstream-cuda-faulted st))
+           (a (free-output st (nth 0 (dwstream-outputs st)) faulted nil))
+           (b (free-output (cdr a) (nth 1 (dwstream-outputs (cdr a))) faulted (car a)))
+           (st1 (free-event (cdr b) (dwstream-input-done (cdr b))))
+           (st2 (if (= (dwstream-copy st1) 0)
+                  st1
+                  (dwstream-with-driver st1 (cdr (dw-cuda-stream-destroy! (dwstream-driver st1)
+                                                                           (dwstream-copy st1))))))
+           (st3 (free-device (free-device st2 (dwstream-dev-options st2)) (dwstream-stage st2)))
+           (st4 (if (car b) st3 (free-device st3 (dwstream-slabs st3))))
+           (st5 (if (= (dwstream-host-ring st4) 0)
+                  st4
+                  (dwstream-with-driver st4 (cdr (dw-cuda-pinned-free! (dwstream-driver st4)
+                                                                       (dwstream-host-ring st4)))))))
+      (if (= (dwstream-cuda-module st5) 0)
+        st5
+        (dwstream-with-driver st5 (cdr (dw-cuda-module-unload! (dwstream-driver st5)
+                                                               (dwstream-cuda-module st5)))))))
+
+  ;; The CUDA half of teardown, ending with the library close and zeroed CUDA handles.
+  (def- (cuda-free s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (copy-drained bool))
+    -> (DwStream s d) !e
+    (let ((st1 (if (or (not (dwstream-cuda-faulted st)) copy-drained) (cuda-free-body st) st)))
+      (dwstream-with-host-ring
+        (cuda-clear (dwstream-with-driver st1 (cdr (dw-cuda-lib-close! (dwstream-driver st1)
+                                                                       (dwstream-cuda-lib st1)))))
+        0)))
+
+  ;; Closes one descriptor slot when it's still open.
+  (def- (close-fd s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (fd i64)) -> (DwStream s d) !e
+    (if (fx< fd 0) st (dwstream-with-driver st (cdr (dw-fd-close! (dwstream-driver st) fd)))))
+
+  ;; dw_free: device or CPU ring first, then host buffers, descriptors, synchronization and control.
+  (def (dw-free s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (copy-drained bool))
+    -> (DwStream s d) !e
+    (let* ((st1 (if (dw-gpu? st) (cuda-free st copy-drained) (dw-free-host st (dwstream-host-ring st))))
+           (st2 (dw-free-host (dw-free-host (dw-free-host (dw-free-host st1 (dwstream-cpu-slabs st1))
+                                                          (dwstream-indices st1))
+                                            (dwstream-scratch st1))
+                              (dwstream-options st1)))
+           (st3 (close-fd (close-fd st2 (dwstream-cancel-read st2)) (dwstream-cancel-write st2)))
+           (st4 (if (= (dwstream-cond st3) 0)
+                  st3
+                  (dwstream-with-driver st3 (cdr (dw-cond-destroy! (dwstream-driver st3) (dwstream-cond st3))))))
+           (st5 (if (= (dwstream-mutex st4) 0)
+                  st4
+                  (dwstream-with-driver st4 (cdr (dw-mutex-destroy! (dwstream-driver st4)
+                                                                    (dwstream-mutex st4))))))
+           (st6 (if (= (dwstream-control st5) 0)
+                  st5
+                  (dwstream-with-driver st5 (cdr (dw-control-free! (dwstream-driver st5)
+                                                                   (dwstream-control st5)))))))
+      (dwstream-with-control
+        (dwstream-with-mutex
+          (dwstream-with-cond
+            (dwstream-with-cancel-write
+              (dwstream-with-cancel-read
+                (dwstream-with-options
+                  (dwstream-with-scratch
+                    (dwstream-with-indices
+                      (dwstream-with-cpu-slabs (dwstream-with-host-ring st6 0) 0) 0) 0) 0) -1) -1) 0) 0) 0)))
+
+  ;;; ---- CUDA adoption and setup ----
+
+  ;; Clears every CUDA handle, as a failed adoption leaves the struct zeroed.
+  (def- (cuda-clear s d) ((st (DwStream s d))) -> (DwStream s d)
+    (dwstream-with-dev-options
+      (dwstream-with-stage
+        (dwstream-with-slabs
+          (dwstream-with-input-done
+            (dwstream-with-copy
+              (dwstream-with-cuda-fns
+                (dwstream-with-cuda-module (dwstream-with-cuda-ctx (dwstream-with-cuda-lib st 0) 0) 0) nil)
+              0)
+            0)
+          0)
+        0)
+      0))
+
+  ;; Abandons a half-adopted library and reports UNAVAILABLE.
+  (def- (cuda-unavailable s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)))
+    -> (pair i64 (DwStream s d)) !e
+    (cons -7 (cuda-clear (dwstream-with-driver st (cdr (dw-cuda-lib-close! (dwstream-driver st)
+                                                                          (dwstream-cuda-lib st)))))))
+
+  ;; The capability tail of dw_cuda_open: device, major version, then the sm_80 gate.
+  (def- (cuda-check-device s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (little bool))
+    -> (pair i64 (DwStream s d)) !e
+    (let* ((r (dw-cuda-ctx-device! (dwstream-driver st) (dwstream-cuda-ctx st)))
+           (st1 (dwstream-with-driver st (cdr r))))
+      (if (not (fx= (dwret-rc (car r)) 0))
+        (cuda-unavailable st1)
+        (let* ((m (dw-cuda-device-major! (dwstream-driver st1) (dwret-val (car r))))
+               (st2 (dwstream-with-driver st1 (cdr m))))
+          (if (and (fx= (dwret-rc (car m)) 0)
+                   (w/dw-cuda-caps-ok? little (dwstream-cuda-ctx st2) (w/dw-fx (dwret-val (car m)))))
+            (cons 0 st2)
+            (cuda-unavailable st2))))))
+
+  ;; dw_cuda_open: the library, initialization and the caller's current context, short-circuiting
+  ;; in C's order so a missing driver never looks like an allocation failure.
+  (def- (cuda-open s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)))
+    -> (pair i64 (DwStream s d)) !e
+    (let* ((r (dw-cuda-lib-open! (dwstream-driver st))) (st1 (dwstream-with-driver st (cdr r))))
+      (if (= (dwret-val (car r)) 0)
+        (cons -7 st1)
+        (let* ((st2 (dwstream-with-cuda-lib st1 (dwret-val (car r))))
+               (little (not (= (dwret-aux (car r)) 0)))
+               (i (dw-cuda-init! (dwstream-driver st2)))
+               (st3 (dwstream-with-driver st2 (cdr i))))
+          (if (not (fx= (dwret-rc (car i)) 0))
+            (cuda-unavailable st3)
+            (let* ((c (dw-cuda-current-ctx! (dwstream-driver st3))) (st4 (dwstream-with-driver st3 (cdr c))))
+              (if (or (not (fx= (dwret-rc (car c)) 0)) (= (dwret-val (car c)) 0))
+                (cuda-unavailable st4)
+                (cuda-check-device (dwstream-with-cuda-ctx st4 (dwret-val (car c))) little))))))))
+
+  ;; Resolves the dense, hash and history kernels, stopping at the first missing one.
+  (def- (cuda-functions s d !e :where (DwStreamDriver d !e))
+    ((st (DwStream s d)) (names (list str)) (acc (list int))) -> (pair i64 (DwStream s d)) !e
+    (if (null names)
+      (cons 0 (dwstream-with-cuda-fns st (reverse acc)))
+      (let* ((r (dw-cuda-module-function! (dwstream-driver st) (dwstream-cuda-module st) (car names)))
+             (st1 (dwstream-with-driver st (cdr r))))
+        (if (or (not (fx= (dwret-rc (car r)) 0)) (= (dwret-val (car r)) 0))
+          (cons -6 st1)
+          (cuda-functions st1 (cdr names) (cons (dwret-val (car r)) acc))))))
+
+  ;; Creates the ready and consumed events of one slab slot.
+  (def- (cuda-events s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (slot i64))
+    -> (pair i64 (DwStream s d)) !e
+    (let* ((a (dw-cuda-event-create! (dwstream-driver st))) (st1 (dwstream-with-driver st (cdr a))))
+      (if (or (not (fx= (dwret-rc (car a)) 0)) (= (dwret-val (car a)) 0))
+        (cons -6 st1)
+        (let* ((o (dwoutput-with-ready (nth slot (dwstream-outputs st1)) (dwret-val (car a))))
+               (st2 (dwstream-with-outputs st1 (dw-set-output (dwstream-outputs st1) slot o)))
+               (b (dw-cuda-event-create! (dwstream-driver st2)))
+               (st3 (dwstream-with-driver st2 (cdr b))))
+          (if (or (not (fx= (dwret-rc (car b)) 0)) (= (dwret-val (car b)) 0))
+            (cons -6 st3)
+            (cons 0 (dwstream-with-outputs
+                      st3 (dw-set-output (dwstream-outputs st3) slot
+                                         (dwoutput-with-consumed (nth slot (dwstream-outputs st3))
+                                                                 (dwret-val (car b)))))))))))
+
+  ;; The stream, input event and slab events that finish CUDA setup.
+  (def- (cuda-streams s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)))
+    -> (pair i64 (DwStream s d)) !e
+    (let* ((a (dw-cuda-stream-create! (dwstream-driver st))) (st1 (dwstream-with-driver st (cdr a))))
+      (if (or (not (fx= (dwret-rc (car a)) 0)) (= (dwret-val (car a)) 0))
+        (cons -6 st1)
+        (let* ((st2 (dwstream-with-copy st1 (dwret-val (car a))))
+               (b (dw-cuda-event-create! (dwstream-driver st2)))
+               (st3 (dwstream-with-driver st2 (cdr b))))
+          (if (or (not (fx= (dwret-rc (car b)) 0)) (= (dwret-val (car b)) 0))
+            (cons -6 st3)
+            (let ((e0 (cuda-events (dwstream-with-input-done st3 (dwret-val (car b))) 0)))
+              (if (not (fx= (car e0) 0)) e0 (cuda-events (cdr e0) 1))))))))
+
+  ;; Options upload and the slab alignment gate, in the order the C condition evaluates them.
+  (def- (cuda-options s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (sz w/DwAllocSizes))
+    -> (pair i64 (DwStream s d)) !e
+    (cond
+      ((not (= (u64-rem (dwstream-slabs st) 256) 0)) (cons -6 st))
+      ((= (w/dwallocsizes-options sz) 0) (cuda-streams st))
+      (t (let* ((r (dw-cuda-h2d! (dwstream-driver st) (dwstream-dev-options st) (dwstream-options st)
+                                 (w/dwallocsizes-options sz)))
+                (st1 (dwstream-with-driver st (cdr r))))
+           (if (fx= (dwret-rc (car r)) 0) (cuda-streams st1) (cons -6 st1))))))
+
+  ;; Device allocations after the pinned ring: slabs, staging and options when any exist.
+  (def- (cuda-device s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (sz w/DwAllocSizes))
+    -> (pair i64 (DwStream s d)) !e
+    (let* ((a (dw-cuda-device-alloc! (dwstream-driver st) (w/dwallocsizes-slab-ring sz)))
+           (st1 (dwstream-with-driver st (cdr a))))
+      (if (or (not (fx= (dwret-rc (car a)) 0)) (= (dwret-val (car a)) 0))
+        (cons -6 st1)
+        (let* ((st2 (dwstream-with-slabs st1 (dwret-val (car a))))
+               (b (dw-cuda-device-alloc! (dwstream-driver st2) (w/dwallocsizes-stage sz)))
+               (st3 (dwstream-with-driver st2 (cdr b))))
+          (if (or (not (fx= (dwret-rc (car b)) 0)) (= (dwret-val (car b)) 0))
+            (cons -6 st3)
+            (let ((st4 (dwstream-with-stage st3 (dwret-val (car b)))))
+              (if (= (w/dwallocsizes-options sz) 0)
+                (cuda-options st4 sz)
+                (let* ((c (dw-cuda-device-alloc! (dwstream-driver st4) (w/dwallocsizes-options sz)))
+                       (st5 (dwstream-with-driver st4 (cdr c))))
+                  (if (or (not (fx= (dwret-rc (car c)) 0)) (= (dwret-val (car c)) 0))
+                    (cons -6 st5)
+                    (cuda-options (dwstream-with-dev-options st5 (dwret-val (car c))) sz))))))))))
+
+  ;; dw_cuda_setup. A JIT or allocation failure stays CUDA_ERROR; AUTO doesn't hide it as CPU.
+  (def- (cuda-setup s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (sz w/DwAllocSizes))
+    -> (pair i64 (DwStream s d)) !e
+    (let* ((a (dw-cuda-module-load! (dwstream-driver st))) (st1 (dwstream-with-driver st (cdr a))))
+      (if (or (not (fx= (dwret-rc (car a)) 0)) (= (dwret-val (car a)) 0))
+        (cons -6 st1)
+        (let ((f (cuda-functions (dwstream-with-cuda-module st1 (dwret-val (car a)))
+                                 (list "dw_stream_dense_preproc_bf16" "dw_stream_jagged_hash_mod"
+                                       "dw_stream_uhm_trunc_pad")
+                                 nil)))
+          (if (not (fx= (car f) 0))
+            f
+            (let* ((p (dw-cuda-pinned-alloc! (dwstream-driver (cdr f)) (w/dwallocsizes-host-ring sz)))
+                   (st2 (dwstream-with-driver (cdr f) (cdr p))))
+              (if (or (not (fx= (dwret-rc (car p)) 0)) (= (dwret-val (car p)) 0))
+                (cons -6 st2)
+                (cuda-device (dwstream-with-host-ring st2 (dwret-val (car p))) sz))))))))
+
+  ;;; ---- Creation ----
+
+  ;; Binds ring addresses and the two slab identities once a backend owns the memory.
+  (def- (init-slots s d) ((st (DwStream s d))) -> (DwStream s d)
+    (let* ((p (dwstream-plan st))
+           (in (w/dwplan-input-bytes p))
+           (out (w/dwplan-output-bytes p))
+           (base (if (= (dwstream-slabs st) 0) (dwstream-cpu-slabs st) (dwstream-slabs st)))
+           (backend (w/dw-fx (w/dwcfg-backend (dwstream-cfg st))))
+           (view (lambda ((b int)) -> w/DwSlab
+                   (w/make-dwslab b out 0 0 0 0 0 0 0 (list 0 0 0 0 0 0) nil backend))))
+      (dwstream-with-valid
+        (dwstream-with-outputs
+          (dwstream-with-host-addrs st (list (dwstream-host-ring st)
+                                             (+ (dwstream-host-ring st) in)
+                                             (+ (dwstream-host-ring st) (* in 2))))
+          (list (dwoutput-with-view (nth 0 (dwstream-outputs st)) (view base))
+                (dwoutput-with-view (nth 1 (dwstream-outputs st)) (view (+ base out)))))
+        t)))
+
+  ;; The CPU backend allocates both aligned rings before judging either one.
+  (def- (cpu-setup s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (sz w/DwAllocSizes))
+    -> (pair i64 (DwStream s d)) !e
+    (let* ((st0 (dwstream-with-cfg st (w/dwcfg-with-backend (dwstream-cfg st) 1)))
+           (a (dw-host-alloc! (dwstream-driver st0) (w/dwallocsizes-host-ring sz) (u64 256)))
+           (ha (if (fx= (dwret-rc (car a)) 0) (dwret-val (car a)) 0))
+           (st1 (dwstream-with-host-ring (dwstream-with-driver st0 (cdr a)) ha))
+           (b (dw-host-alloc! (dwstream-driver st1) (w/dwallocsizes-slab-ring sz) (u64 256)))
+           (hb (if (fx= (dwret-rc (car b)) 0) (dwret-val (car b)) 0))
+           (st2 (dwstream-with-cpu-slabs (dwstream-with-driver st1 (cdr b)) hb)))
+      (if (and (not (= ha 0)) (not (= hb 0)))
+        (cons 0 st2)
+        (cons -5 st2))))
+
+  ;; Backend selection: CPU never probes CUDA, AUTO falls back only on UNAVAILABLE, and an
+  ;; explicit CUDA request reports that same unavailability to the caller.
+  (def- (select-backend s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (sz w/DwAllocSizes))
+    -> (pair i64 (DwStream s d)) !e
+    (let ((backend (w/dwcfg-backend (dwstream-cfg st))))
+      (if (= backend 1)
+        (cpu-setup st sz)
+        (let ((o (cuda-open st)))
+          (cond
+            ((and (fx= (car o) -7) (not (= backend 2))) (cpu-setup (cdr o) sz))
+            ((fx= (car o) 0)
+             (cuda-setup (dwstream-with-cfg (cdr o) (w/dwcfg-with-backend (dwstream-cfg (cdr o)) 2)) sz))
+            (t o))))))
+
+  ;; Options and optional scratch for external sources. Pure built-ins own their frame builders;
+  ;; decoded indices already live in column bytes, so no unused index allocation is needed.
+  ;; Checks the initial options write before accepting or advancing backend state.
+  (def- (setup-buffers s d !e :where (DwStreamDriver d !e))
+    ((st (DwStream s d)) (sz w/DwAllocSizes) (scratch bool)) -> (pair i64 (DwStream s d)) !e
+    (let* ((a (dw-host-alloc! (dwstream-driver st) (if (= (w/dwallocsizes-options sz) 0) 1
+                                                       (w/dwallocsizes-options sz)) (u64 1)))
+           (oa (if (fx= (dwret-rc (car a)) 0) (dwret-val (car a)) 0))
+           (st1 (dwstream-with-options (dwstream-with-driver st (cdr a)) oa))
+           (st2 st1)
+           (c (if scratch
+                (dw-host-alloc! (dwstream-driver st2) (w/dwcfg-max-frame-bytes (dwstream-cfg st2)) (u64 1))
+                (cons (make-dwret 0 0 0 0 "") (dwstream-driver st2))))
+           (sa (if (fx= (dwret-rc (car c)) 0) (dwret-val (car c)) 0))
+           (st3 (dwstream-with-scratch (dwstream-with-driver st2 (cdr c)) sa)))
+      (if (or (= oa 0) (and scratch (= sa 0)))
+        (cons -5 st3)
+        (let* ((bytes (w/dw-pack-options (dwstream-cfg st3)))
+               ((wr (pair i64 (DwStream s d))) (if (fx= (len bytes) 0)
+                     (cons 0 st3)
+                     (let ((q (dw-memory-write! (dwstream-driver st3) oa bytes)))
+                       (cons (dwret-rc (car q)) (dwstream-with-driver st3 (cdr q)))))))
+          (if (not (fx= (car wr) 0))
+            (cons -2 (cdr wr))
+            (let ((r (select-backend (cdr wr) sz)))
+              (cons (car r) (if (fx= (car r) 0) (init-slots (cdr r)) (cdr r)))))))))
+
+  ;; dw_setup: plan, cancellation pipe, buffers, backend. A borrowed memory source needs no scratch.
+  (def- (setup s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (caps i64))
+    -> (pair i64 (DwStream s d)) !e
+    (let ((p (w/dw-plan (dwstream-cfg st))))
+      (if (not (fx= (car p) 0))
+        (cons (car p) st)
+        (let* ((plan (cdr p)) (st1 (if (null plan) st (dwstream-with-plan st plan))))
+          (if (null plan)
+            (cons -1 st)
+            (let* ((r (dw-cancel-pipe! (dwstream-driver st1))) (st2 (dwstream-with-driver st1 (cdr r))))
+              (if (not (fx= (dwret-rc (car r)) 0))
+                (cons -2 st2)
+                (setup-buffers (dwstream-with-cancel-write
+                                 (dwstream-with-cancel-read st2 (w/dw-fx (dwret-val (car r))))
+                                 (w/dw-fx (dwret-aux (car r))))
+                               (w/dw-alloc-sizes plan (dwstream-cfg st2))
+                               (fx= (fxand caps 8) 0)))))))))
+
+  ;; Synchronization, then setup. Every failure frees what exists and leaves the source unclosed,
+  ;; because a failed create keeps it caller-owned.
+  (def- (create-body s d !e :where (DwStreamDriver d !e)) ((st (DwStream s d)) (caps i64))
+    -> (DwResult s d) !e
+    (let* ((a (dw-control-alloc! (dwstream-driver st) (u64 1024))) (st1 (dwstream-with-driver st (cdr a))))
+      (if (or (not (fx= (dwret-rc (car a)) 0)) (= (dwret-val (car a)) 0))
+        (dw-result -5 st1)
+        (let* ((st2 (dwstream-with-control st1 (dwret-val (car a))))
+               (m (dw-mutex-init! (dwstream-driver st2)))
+               (st3 (dwstream-with-driver st2 (cdr m))))
+          (if (or (not (fx= (dwret-rc (car m)) 0)) (= (dwret-val (car m)) 0))
+            (dw-result -2 (dw-free st3 nil))
+            (let* ((st4 (dwstream-with-mutex st3 (dwret-val (car m))))
+                   (c (dw-cond-init! (dwstream-driver st4)))
+                   (st5 (dwstream-with-driver st4 (cdr c))))
+              (if (or (not (fx= (dwret-rc (car c)) 0)) (= (dwret-val (car c)) 0))
+                (dw-result -2 (dw-free st5 nil))
+                (let ((r (setup (dwstream-with-cond st5 (dwret-val (car c))) caps)))
+                  (dw-result (car r) (if (fx= (car r) 0) (cdr r) (dw-free (cdr r) nil)))))))))))
+
+  ;; rt_dw_stream_create. The read pointer and the repeat/rewind pairing are judged before any
+  ;; allocation, and repeat counts as requested for any nonzero word, valid plan or not.
+  (def (dw-stream-create s d !e :where (DwSourceOps s !e) (DwStreamDriver d !e))
+    ((source s) (driver d) (cfg w/DwCfg)) -> (DwResult s d) !e
+    (let* ((st (dw-shell source driver cfg)) (caps (dw-source-caps source)))
+      (if (or (fx= (fxand caps 1) 0)
+              (and (not (= (w/dwcfg-repeat cfg) 0)) (fx= (fxand caps 2) 0)))
+        (dw-result -1 st)
+        (create-body st caps)))))
